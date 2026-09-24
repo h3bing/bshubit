@@ -1,0 +1,215 @@
+# ================================================================
+# L3 回调形状统一测试（阶段2）
+# 覆盖：RPC 方法注册表（注册-查重-分派-注销）、通道 handler 直调、
+# 消息路由/过滤器/转换 typed fn、管道中间件、状态机 guard/action、
+# 调度器回调、事件订阅派发、命令表执行与帮助回调
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_fn.bs"
+import "L3-interaction/hub_message.bs"
+import "L3-interaction/hub_rpc.bs"
+import "L3-interaction/hub_pipeline.bs"
+import "L3-interaction/hub_statemachine.bs"
+import "L3-interaction/hub_scheduler.bs"
+import "L3-interaction/hub_event.bs"
+import "L3-interaction/hub_command.bs"
+
+let G_FIRED: I32 = 0
+let G_ACTION: I32 = 0
+let G_EVT: I32 = 0
+let G_HELP: I32 = 0
+
+fn m_add(req: Ptr) -> Ptr:
+    # 注册表分派约定：req 即载荷（两个 I64 的操作数对）
+    let out: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    *(out as *I64) = *(req as *I64) + *(ptr_add(req, 8) as *I64)
+    return out
+
+fn m_fail(req: Ptr) -> Ptr:
+    return 0 as Ptr
+
+fn ch_handler(reqp: Ptr) -> Ptr:
+    # 进程内协议：返回堆上的响应消息单元，correlation_id 指向请求
+    let m: HubMessage = *(reqp as *HubMessage)
+    let cell: Ptr = ptr_calloc(1 as U64, HUB_MESSAGE_SIZE as U64)
+    let r: HubMessage = hub_message_create(MSG_REPLY, m.payload)
+    r.correlation_id = m.id
+    *(cell as *HubMessage) = r
+    return cell
+
+fn echo_h(reqp: Ptr) -> Ptr:
+    let m: HubMessage = *(reqp as *HubMessage)
+    return m.payload
+
+fn mw_count(data: Ptr) -> I32:
+    G_FIRED = G_FIRED + 1
+    return 0
+
+fn mw_short(data: Ptr) -> I32:
+    G_FIRED = G_FIRED + 10
+    return 5
+
+fn g_deny() -> I32:
+    return 0
+
+fn a_fire() -> Void:
+    G_ACTION = G_ACTION + 1
+
+fn pass_filter(m: Ptr) -> Bool:
+    let msg: HubMessage = *(m as *HubMessage)
+    return msg.mtype == MSG_EVENT
+
+fn sched_cb(ud: Ptr) -> Void:
+    G_FIRED = G_FIRED + (*(ud as *I32))
+
+fn evt_cb(mp: Ptr) -> Void:
+    G_EVT = G_EVT + 1
+
+fn cmd_h(mp: Ptr) -> Ptr:
+    G_EVT = G_EVT + 100
+    return mp
+
+fn help_cb(name: Ptr, ud: Ptr) -> I32:
+    G_HELP = G_HELP + 1
+    return 0
+
+fn main() -> I32:
+    # ---- RPC 方法注册表 ----
+    let reg: HubRpcRegistry = hub_rpc_registry_create()
+    let nums: Ptr = ptr_calloc(1 as U64, 16 as U64)
+    *(nums as *I64) = 20 as I64
+    *(ptr_add(nums, 8) as *I64) = 22 as I64
+    when hub_rpc_register(reg, "add" as Ptr, m_add) != 0:
+        hub_print_int(-9)
+    hub_print_int(hub_rpc_register(reg, "add" as Ptr, m_add))    # -1 重名
+    hub_print_char(32)
+    hub_rpc_register(reg, "fail" as Ptr, m_fail)
+    hub_print_int(hub_rpc_registry_count(reg))                   # 2
+    hub_print_char(32)
+    let resp: Ptr = hub_rpc_dispatch(reg, "add" as Ptr, nums)
+    hub_print_int((*(resp as *I64)) as I32)                      # 42
+    hub_print_char(32)
+    hub_print_int((hub_rpc_dispatch(reg, "nope" as Ptr, nums) == 0) as I32)  # 1
+    hub_print_char(32)
+    hub_print_int((hub_rpc_dispatch(reg, "fail" as Ptr, nums) == 0) as I32)  # 1
+    hub_print_char(32)
+    let fm: HubRpcMethod = hub_rpc_method_find(reg, "add" as Ptr)
+    hub_print_int((fm.call != 0) as I32)                         # 1
+    hub_print_char(32)
+    hub_print_int(hub_rpc_unregister(reg, "add" as Ptr))         # 0
+    hub_print_char(32)
+    hub_print_int((hub_rpc_dispatch(reg, "add" as Ptr, nums) == 0) as I32)   # 1
+    hub_print_char(32)
+    hub_print_int(hub_rpc_registry_count(reg))                   # 1
+    hub_print_char(32)
+
+    # ---- RPC 通道进程内直调 ----
+    let ch: HubRpcChannel = hub_rpc_channel_create("echo" as Ptr, ch_handler)
+    let reqmsg: HubMessage = hub_message_create(MSG_RPC, nums)
+    reqmsg.id = 7 as U32
+    let cid: U32 = hub_rpc_call(ch, "echo" as Ptr, nums)
+    hub_print_int(cid as I32)                                    # 1
+    hub_print_char(32)
+    hub_print_int(hub_rpc_pending_count(ch))                     # 0（同步配对摘除）
+    hub_print_char(32)
+    let ch2: HubRpcChannel = hub_rpc_channel_create("srv" as Ptr, echo_h)
+    let sresp: HubMessage = hub_rpc_serve(ch2, reqmsg)
+    hub_print_int((sresp.payload == nums) as I32)                # 1
+    hub_print_char(32)
+
+    # ---- 消息过滤器（typed fn 参数）----
+    let emsg: HubMessage = hub_message_create(MSG_EVENT, nums)
+    hub_print_int(hub_message_filter(emsg, pass_filter) as I32)  # 1
+    hub_print_char(32)
+    hub_print_int(hub_message_filter(emsg, 0) as I32)            # 1 空过滤器放行
+    hub_print_char(32)
+
+    # ---- 消息路由 ----
+    let rt: HubMessageRouter = hub_message_router_create(4)
+    hub_print_int(hub_message_route_add(rt, MSG_EVENT, m_add))   # 1
+    hub_print_char(32)
+    let rout: Ptr = hub_message_route_dispatch(rt, MSG_EVENT, nums)
+    hub_print_int((*(rout as *I64)) as I32)                      # 42
+    hub_print_char(32)
+    hub_print_int((hub_message_route_dispatch(rt, MSG_RPC, nums) == 0) as I32) # 1 未注册类型
+    hub_print_char(32)
+
+    # ---- 管道中间件：链式执行 + 短路 ----
+    let p: HubPipeline = hub_pipeline_create()
+    hub_pipeline_use(p, mw_count)
+    hub_pipeline_use(p, mw_short)
+    hub_pipeline_use(p, mw_count)
+    G_FIRED = 0
+    hub_print_int(hub_pipeline_exec(p, 0 as Ptr))                # 5 短路返回
+    hub_print_char(32)
+    hub_print_int(G_FIRED)                                       # 11 第一个 +1、第二个 +10
+    hub_print_char(32)
+    let p2: HubPipeline = hub_pipeline_create()
+    hub_pipeline_use(p2, 0)
+    hub_print_int(hub_pipeline_exec(p2, 0 as Ptr))               # 0 空槽跳过
+    hub_print_char(32)
+
+    # ---- 状态机：guard 拒绝 / guard 通过 + action ----
+    let sm: HubStateMachine = hub_sm_create(0 as U32)
+    hub_sm_add_transition(sm, 0, 1, 1, g_deny, a_fire)
+    hub_sm_add_transition(sm, 0, 2, 2, 0, a_fire)
+    hub_print_int(hub_sm_fire(sm, 1) as I32)                     # 0 guard 拒绝
+    hub_print_char(32)
+    hub_print_int(hub_sm_fire(sm, 2) as I32)                     # 1
+    hub_print_char(32)
+    hub_print_int(hub_sm_current(sm) as I32)                     # 2
+    hub_print_char(32)
+    hub_print_int(G_ACTION)                                      # 1
+    hub_print_char(32)
+
+    # ---- 调度器一次性任务 ----
+    let sc: HubScheduler = hub_scheduler_create()
+    let bump: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    *(bump as *I32) = 5
+    hub_scheduler_add(sc, 0 as U64, sched_cb, bump, 1)
+    G_FIRED = 0
+    hub_print_int(hub_scheduler_tick(sc))                        # 1 执行数
+    hub_print_char(32)
+    hub_print_int(G_FIRED)                                       # 5 回调累加 user_data
+    hub_print_char(32)
+    hub_print_int(hub_scheduler_tick(sc))                        # 0 repeat=1 已完成并摘除
+    hub_print_char(32)
+    hub_print_int(hub_scheduler_count(sc))                       # 0
+    hub_print_char(32)
+
+    # ---- 事件订阅/派发/卸载 ----
+    let et: HubEventTable = hub_event_table_create(4)
+    hub_event_on(et, "ready" as Ptr, evt_cb)
+    hub_event_on(et, "other" as Ptr, evt_cb)
+    G_EVT = 0
+    hub_print_int(hub_event_emit(et, "ready" as Ptr, nums))      # 1 命中数
+    hub_print_char(32)
+    hub_print_int(G_EVT)                                         # 1
+    hub_print_char(32)
+    hub_print_int(hub_event_off(et, "ready" as Ptr, evt_cb))     # 0
+    hub_print_char(32)
+    hub_print_int(hub_event_off(et, "ready" as Ptr, evt_cb))     # -1 已卸载
+    hub_print_char(32)
+
+    # ---- 命令表：执行 + 帮助回调载体 ----
+    let ct: HubCommandTable = hub_command_table_create()
+    hub_print_int(hub_command_register(ct, "ping" as Ptr, cmd_h)) # 0
+    hub_print_char(32)
+    hub_print_int(hub_command_register(ct, "ping" as Ptr, cmd_h)) # -1 重名
+    hub_print_char(32)
+    G_EVT = 0
+    let cres: Ptr = hub_command_execute(ct, "ping" as Ptr, nums)
+    hub_print_int(G_EVT)                                         # 100
+    hub_print_char(32)
+    hub_print_int((cres != 0) as I32)                            # 1
+    hub_print_char(32)
+    let hops: HubEachFn
+    hops.each = help_cb
+    hub_print_int(hub_command_help(ct, hops, 0 as Ptr))          # 1 帮助回调数
+    hub_print_char(32)
+    hub_print_int(G_HELP)                                        # 1
+    hub_print_char(32)
+    hub_print_int(hub_command_unregister(ct, "ping" as Ptr))     # 0
+    hub_print_newline()
+    return 0

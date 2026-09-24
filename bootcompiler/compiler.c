@@ -1,0 +1,5817 @@
+#ifndef _WIN32
+#define _GNU_SOURCE
+#endif
+#include <stddef.h>
+#include <string.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+#include <libtcc.h>
+#include "compiler.h"
+
+/* ---- 可执行文件目录（用于 TCC include 路径解析） ---- */
+static char bscc_bin_dir[1024] = "";
+
+static int bscc_file_exists(const char *p) {
+    FILE *f = fopen(p, "r");
+    if (f) { fclose(f); return 1; }
+    return 0;
+}
+
+/* 若 bscc_bin_dir 是 bin/ 目录（上级含 compiler/bscc_runtime.h），上移一级为项目根；
+   若其自身已含 compiler/bscc_runtime.h，视为项目根直接接受。返回 1 表示找到有效根。 */
+static int bscc_promote_to_root(void) {
+    char check[1280];
+    int n = snprintf(check, sizeof(check), "%s/bootcompiler/bscc_runtime.h", bscc_bin_dir);
+    if (n > 0 && (size_t)n < sizeof(check) && bscc_file_exists(check)) return 1;
+    n = snprintf(check, sizeof(check), "%s/../bootcompiler/bscc_runtime.h", bscc_bin_dir);
+    if (n > 0 && (size_t)n < sizeof(check) && bscc_file_exists(check)) {
+        char *parent = strrchr(bscc_bin_dir, '/');
+        if (parent && parent != bscc_bin_dir) *parent = '\0';  /* /.../bin → /... */
+        else if (parent) bscc_bin_dir[1] = '\0';               /* "/bin" → "/" */
+        return 1;
+    }
+    return 0;
+}
+
+/* 从可执行文件绝对/相对路径提取目录写入 bscc_bin_dir；路径过长返回 0 */
+static int bscc_set_dir_from_exe(const char *exe_path) {
+    int n = snprintf(bscc_bin_dir, sizeof(bscc_bin_dir), "%s", exe_path);
+    if (n <= 0 || (size_t)n >= sizeof(bscc_bin_dir)) return 0;
+    char *slash = strrchr(bscc_bin_dir, '/');
+    if (!slash) return 0;
+    if (slash == bscc_bin_dir) bscc_bin_dir[1] = '\0';
+    else *slash = '\0';
+    return 1;
+}
+
+static void resolve_bin_dir(const char *argv0) {
+#ifdef __APPLE__
+    /* macOS 无 /proc/self/exe，必须走 _NSGetExecutablePath */
+    {
+        char tmp[1024];
+        uint32_t sz = (uint32_t)sizeof(tmp);
+        if (_NSGetExecutablePath(tmp, &sz) == 0 &&
+            bscc_set_dir_from_exe(tmp) && bscc_promote_to_root()) return;
+    }
+#endif
+#ifndef _WIN32
+    /* Linux: /proc/self/exe */
+    {
+        char tmp[1024];
+        ssize_t len = readlink("/proc/self/exe", tmp, sizeof(tmp) - 1);
+        if (len > 0) {
+            tmp[len] = '\0';
+            if (bscc_set_dir_from_exe(tmp) && bscc_promote_to_root()) return;
+        }
+    }
+#endif
+    /* argv[0] 含路径分隔符：相对路径基于当前目录拼绝对路径 */
+    if (argv0 && strchr(argv0, '/')) {
+        char tmp[1024];
+        int n = -1;
+        if (argv0[0] == '/') {
+            n = snprintf(tmp, sizeof(tmp), "%s", argv0);
+        } else {
+            char cwd[1024];
+            if (getcwd(cwd, sizeof(cwd)) != NULL)
+                n = snprintf(tmp, sizeof(tmp), "%s/%s", cwd, argv0);
+        }
+        if (n > 0 && (size_t)n < sizeof(tmp) &&
+            bscc_set_dir_from_exe(tmp) && bscc_promote_to_root()) return;
+    }
+    /* argv[0] 为裸命令名（经 PATH 调用）: 逐目录搜索首个可执行命中 */
+    if (argv0 && argv0[0]) {
+        const char *path_env = getenv("PATH");
+        if (path_env && path_env[0]) {
+            char paths[4096];
+            int n = snprintf(paths, sizeof(paths), "%s", path_env);
+            if (n > 0 && (size_t)n < sizeof(paths)) {
+                char *save = NULL;
+                for (char *dir = strtok_r(paths, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+                    char tmp[1024];
+                    int m = snprintf(tmp, sizeof(tmp), "%s/%s", dir[0] ? dir : ".", argv0);
+                    if (m <= 0 || (size_t)m >= sizeof(tmp)) continue;
+                    if (access(tmp, X_OK) == 0 &&
+                        bscc_set_dir_from_exe(tmp) && bscc_promote_to_root()) return;
+                }
+            }
+        }
+    }
+    /* 最后回退: 当前目录（保持旧行为，拼接失败时编译后续步骤会给出明确报错） */
+    if (getcwd(bscc_bin_dir, sizeof(bscc_bin_dir) - 1) == NULL)
+        strcpy(bscc_bin_dir, ".");
+}
+
+
+
+
+static int c_type_size(const char *ct);
+static int is_view_type(const char *t);
+static int is_numeric_type(const char *t);
+static const char* infer_const_type(ASTNode *expr);
+
+/* ================================================================
+ * ByteStream Compiler (bscc) - 统一实现文件
+ * 包含: 词法分析、语法分析、语义检查、代码生成、TCC编译、CLI
+ * ================================================================ */
+
+/* ---- token 类型转中文名 ---- */
+static const char* token_type_name(TokenType t) {
+    switch(t) {
+        case TOK_IDENT: return "标识符"; case TOK_INTEGER: return "整数";
+        case TOK_FLOAT: return "浮点数"; case TOK_STRING: return "字符串";
+        case TOK_TRUE: return "true"; case TOK_FALSE: return "false";
+        case TOK_NULL: return "null"; case TOK_LET: return "let";
+        case TOK_FN: return "fn"; case TOK_VIEW: return "view";
+        case TOK_AS: return "as"; case TOK_WHEN: return "when";
+        case TOK_ELSE: return "else";
+        case TOK_IMPORT: return "import"; case TOK_EXTERN: return "extern";
+        case TOK_TRAP: return "trap"; case TOK_CONST: return "const";
+        case TOK_LOOP: return "loop";
+        case TOK_BREAK: return "break"; case TOK_CONTINUE: return "continue";
+        case TOK_RETURN: return "return";
+        case TOK_SIZEOF: return "sizeof"; case TOK_OFFSET_OF: return "offset_of";
+        case TOK_STATIC_ASSERT: return "static_assert";
+        case TOK_PLUS: return "'+'"; case TOK_MINUS: return "'-'";
+        case TOK_STAR: return "'*'"; case TOK_SLASH: return "'/'";
+        case TOK_PERCENT: return "'%'"; case TOK_EQ: return "'=='";
+        case TOK_NE: return "'!='"; case TOK_LT: return "'<'";
+        case TOK_GT: return "'>'"; case TOK_LE: return "'<='";
+        case TOK_GE: return "'>='"; case TOK_AND: return "'&&'";
+        case TOK_OR: return "'||'"; case TOK_NOT: return "'!'";
+        case TOK_BIT_AND: return "'&'"; case TOK_BIT_OR: return "'|'";
+        case TOK_BIT_XOR: return "'^'"; case TOK_SHL: return "'<<'";
+        case TOK_SHR: return "'>>'"; case TOK_ASSIGN: return "'='";
+        case TOK_COLON: return "':'"; case TOK_AT: return "'@'";
+        case TOK_ARROW: return "'->'"; case TOK_LPAREN: return "'('";
+        case TOK_RPAREN: return "')'"; case TOK_LBRACE: return "{";
+        case TOK_RBRACE: return "}"; case TOK_LBRACKET: return "[";
+        case TOK_RBRACKET: return "]"; case TOK_COMMA: return ",";
+        case TOK_DOT: return "."; case TOK_SEMICOLON: return ";";
+        case TOK_NEWLINE: return "换行"; case TOK_EOF: return "文件末尾";
+        case TOK_VARIADIC: return "'...'";
+        default: return "未知token";
+    }
+}
+
+/* --emit-tokens 稳定机读标签（自举 lexer.bs 交叉验证契约，改名即破坏契约） */
+static const char* token_label(TokenType t) {
+    switch(t) {
+        case TOK_IDENT: return "IDENT"; case TOK_INTEGER: return "INTEGER";
+        case TOK_FLOAT: return "FLOAT"; case TOK_STRING: return "STRING";
+        case TOK_BYTE_SEQ: return "BYTE_SEQ";
+        case TOK_BOOL: return "BOOL";
+        case TOK_TRUE: return "TRUE"; case TOK_FALSE: return "FALSE";
+        case TOK_NULL: return "NULL"; case TOK_LET: return "LET";
+        case TOK_FN: return "FN"; case TOK_VIEW: return "VIEW";
+        case TOK_AS: return "AS"; case TOK_WHEN: return "WHEN";
+        case TOK_ELSE: return "ELSE"; case TOK_MATCH: return "MATCH";
+        case TOK_IMPORT: return "IMPORT"; case TOK_EXTERN: return "EXTERN";
+        case TOK_TRAP: return "TRAP"; case TOK_CONST: return "CONST";
+        case TOK_MUT: return "MUT"; case TOK_LOOP: return "LOOP";
+        case TOK_BREAK: return "BREAK"; case TOK_CONTINUE: return "CONTINUE";
+        case TOK_RETURN: return "RETURN";
+        case TOK_SIZEOF: return "SIZEOF"; case TOK_OFFSET_OF: return "OFFSET_OF";
+        case TOK_STATIC_ASSERT: return "STATIC_ASSERT";
+        case TOK_PLUS: return "PLUS"; case TOK_MINUS: return "MINUS";
+        case TOK_STAR: return "STAR"; case TOK_SLASH: return "SLASH";
+        case TOK_PERCENT: return "PERCENT"; case TOK_EQ: return "EQ";
+        case TOK_NE: return "NE"; case TOK_LT: return "LT";
+        case TOK_GT: return "GT"; case TOK_LE: return "LE";
+        case TOK_GE: return "GE"; case TOK_AND: return "AND";
+        case TOK_OR: return "OR"; case TOK_NOT: return "NOT";
+        case TOK_BIT_AND: return "BIT_AND"; case TOK_BIT_OR: return "BIT_OR";
+        case TOK_BIT_XOR: return "BIT_XOR"; case TOK_SHL: return "SHL";
+        case TOK_SHR: return "SHR"; case TOK_ASSIGN: return "ASSIGN";
+        case TOK_COLON: return "COLON"; case TOK_AT: return "AT";
+        case TOK_ARROW: return "ARROW"; case TOK_LPAREN: return "LPAREN";
+        case TOK_RPAREN: return "RPAREN"; case TOK_LBRACE: return "LBRACE";
+        case TOK_RBRACE: return "RBRACE"; case TOK_LBRACKET: return "LBRACKET";
+        case TOK_RBRACKET: return "RBRACKET"; case TOK_COMMA: return "COMMA";
+        case TOK_DOT: return "DOT"; case TOK_SEMICOLON: return "SEMICOLON";
+        case TOK_NEWLINE: return "NEWLINE"; case TOK_EOF: return "EOF";
+        case TOK_VARIADIC: return "VARIADIC";
+        default: return "ERROR";
+    }
+}
+
+/* ================================================================
+ * 词法分析器 (Lexer)
+ * ================================================================ */
+
+typedef struct { const char *keyword; TokenType type; } KeywordEntry;
+
+static const KeywordEntry keywords[] = {
+    {"let", TOK_LET}, {"fn", TOK_FN}, {"view", TOK_VIEW}, {"import", TOK_IMPORT}, {"extern", TOK_EXTERN}, {"const", TOK_CONST}, {"false", TOK_FALSE},
+    {"as", TOK_AS}, {"when", TOK_WHEN}, {"else", TOK_ELSE},
+    {"trap", TOK_TRAP}, {"true", TOK_TRUE},
+    {"null", TOK_NULL}, {"loop", TOK_LOOP}, {"break", TOK_BREAK},
+    {"continue", TOK_CONTINUE}, {"return", TOK_RETURN},
+    {"sizeof", TOK_SIZEOF}, {"offset_of", TOK_OFFSET_OF}, {"static_assert", TOK_STATIC_ASSERT},
+    {NULL, TOK_ERROR}
+};
+
+static char peek(CompilerContext *ctx) {
+    if (ctx->pos >= ctx->source_len) return '\0';
+    return ctx->source[ctx->pos];
+}
+
+static char advance(CompilerContext *ctx) {
+    char c = peek(ctx);
+    if (c != '\0') { ctx->pos++; ctx->col++; }
+    return c;
+}
+
+static void skip_spaces(CompilerContext *ctx) {
+    while (peek(ctx) == ' ') advance(ctx);
+    if (peek(ctx) == '\t') {
+        bscc_error(ctx, ctx->line, ctx->col, "[E0003] 禁止使用制表符: 请使用 4 个空格缩进");
+        advance(ctx);
+    }
+}
+
+static void skip_comment(CompilerContext *ctx) {
+    while (peek(ctx) != '\n' && peek(ctx) != '\0') advance(ctx);
+}
+
+static Token make_token(CompilerContext *ctx, TokenType type) {
+    Token tok;
+    memset(&tok, 0, sizeof(Token));
+    tok.type = type;
+    tok.line = ctx->line;
+    tok.col = ctx->col;
+    return tok;
+}
+
+static Token make_token_lexeme(CompilerContext *ctx, TokenType type, const char *lexeme) {
+    Token tok = make_token(ctx, type);
+    snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", lexeme);
+    return tok;
+}
+
+static TokenType lookup_keyword(const char *ident) {
+    for (int i = 0; keywords[i].keyword != NULL; i++)
+        if (strcmp(ident, keywords[i].keyword) == 0) return keywords[i].type;
+    return TOK_IDENT;
+}
+
+static Token read_ident(CompilerContext *ctx) {
+    char buf[MAX_IDENT_LEN];
+    int i = 0, sc = ctx->col;
+    while (isalnum((unsigned char)peek(ctx)) || peek(ctx) == '_') {
+        if (i < MAX_IDENT_LEN - 1) buf[i++] = peek(ctx);
+        advance(ctx);
+    }
+    buf[i] = '\0';
+    Token tok = make_token(ctx, lookup_keyword(buf));
+    tok.col = sc;
+    snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", buf);
+    return tok;
+}
+
+static Token read_number(CompilerContext *ctx) {
+    char buf[MAX_TOKEN_LEN];
+    int i = 0, sc = ctx->col;
+    bool is_float = false;
+    if (peek(ctx) == '0') { buf[i++] = advance(ctx); }
+    if (peek(ctx) == 'x') {
+        buf[i++] = advance(ctx);
+        while (isxdigit((unsigned char)peek(ctx))) {
+            if (i < MAX_TOKEN_LEN - 1) buf[i++] = peek(ctx);
+            advance(ctx);
+        }
+        /* C 风格后缀宽容 (u64/ull...) — 十六进制路径同样处理 */
+        {
+            int in_sfx = 0;
+            while (1) {
+                int sc2 = peek(ctx);
+                if (sc2 == 'u' || sc2 == 'U' || sc2 == 'l' || sc2 == 'L') { advance(ctx); in_sfx = 1; continue; }
+                if (in_sfx && isxdigit((unsigned char)sc2)) { advance(ctx); continue; }
+                break;
+            }
+        }
+    } else {
+        while (isdigit((unsigned char)peek(ctx))) {
+            if (i < MAX_TOKEN_LEN - 1) buf[i++] = peek(ctx);
+            advance(ctx);
+        }
+        if (peek(ctx) == '.' && !is_float) {
+            is_float = true;
+            buf[i++] = advance(ctx);
+            while (isdigit((unsigned char)peek(ctx))) {
+                if (i < MAX_TOKEN_LEN - 1) buf[i++] = peek(ctx);
+                advance(ctx);
+            }
+            /* F32 后缀: 3.14f 或 3.14F */
+            if (peek(ctx) == 'f' || peek(ctx) == 'F') {
+                if (i < MAX_TOKEN_LEN - 1) buf[i++] = peek(ctx);
+                advance(ctx);
+            }
+        }
+    }
+            /* C 风格无符号/长后缀宽容层: 0xFFu / 1UL / 42llu ... 静默吞掉 */
+            int in_suffix = 0;
+            while (1) {
+                int sc2 = peek(ctx);
+                if (sc2 == 'u' || sc2 == 'U' || sc2 == 'l' || sc2 == 'L') { advance(ctx); in_suffix = 1; continue; }
+                if (in_suffix && isdigit((unsigned char)sc2)) { advance(ctx); continue; }
+                break;
+            }
+    buf[i] = '\0';
+    Token tok = make_token(ctx, is_float ? TOK_FLOAT : TOK_INTEGER);
+    tok.col = sc;
+    snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", buf);
+    if (is_float) tok.value.float_val = strtod(buf, NULL);
+    else tok.value.int_val = (long long)strtoull(buf, NULL, 0);
+    return tok;
+}
+
+static Token read_string(CompilerContext *ctx) {
+    char buf[MAX_STRING_LEN];
+    int i = 0, sc = ctx->col;
+    advance(ctx);
+    while (peek(ctx) != '"' && peek(ctx) != '\0' && peek(ctx) != '\n') {
+        if (peek(ctx) == '\\') {
+            advance(ctx);
+            char e = advance(ctx);
+            char c;
+            switch (e) {
+                case 'n': c = '\n'; break; case 't': c = '\t'; break;
+                case 'r': c = '\r'; break; case '\\': c = '\\'; break;
+                case '"': c = '"'; break; case '0': c = '\0'; break;
+                default:
+                    bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法转义序列 '\\%c': 只允许 \\n \\t \\r \\\\ \\\" \\0", e);
+                    c = e; break;
+            }
+            if (i < MAX_STRING_LEN - 1) buf[i++] = c;
+        } else {
+            if (i < MAX_STRING_LEN - 1) buf[i++] = advance(ctx);
+            else advance(ctx);
+        }
+    }
+    buf[i] = '\0';
+    if (peek(ctx) == '"') advance(ctx);
+    else bscc_error(ctx, ctx->line, ctx->col, "[E0001] 未终止的字符串字面量: 缺少结束的双引号 '\"'");
+    Token tok = make_token(ctx, TOK_STRING);
+    tok.col = sc;
+    size_t sl = strlen(buf);
+    if (sl >= MAX_TOKEN_LEN) sl = MAX_TOKEN_LEN - 1;
+    memcpy(tok.lexeme, buf, sl);
+    tok.lexeme[sl] = '\0';
+    return tok;
+}
+
+int lexer_init(CompilerContext *ctx) {
+    ctx->pos = 0; ctx->line = 1; ctx->col = 1;
+    return 0;
+}
+
+/* 标点运算符 token: 记录该运算符首字符的列（在 advance 之前的状态），
+ * 保证语句起始为 '*' 等运算符时缩进/列依然准确 */
+static Token punct_token(CompilerContext *ctx, TokenType type, const char *lexeme, int sc) {
+    Token tok = make_token_lexeme(ctx, type, lexeme);
+    tok.col = sc;
+    return tok;
+}
+
+Token lexer_next_token(CompilerContext *ctx) {
+    skip_spaces(ctx);
+    int sc = ctx->col;
+    char c = peek(ctx);
+    /* 处理 \ 行继续（\ 后跟换行符） */
+    if (c == '\\' && ctx->source[ctx->pos + 1] == '\n') {
+        advance(ctx); advance(ctx); ctx->line++; ctx->col = 1;
+        return lexer_next_token(ctx);
+    }
+    if (c == '\0') {
+        return make_token(ctx, TOK_EOF);
+    }
+    if (c == '\n') {
+        advance(ctx); ctx->line++; ctx->col = 1;
+        while (1) {
+            skip_spaces(ctx);
+            if (peek(ctx) == '#') skip_comment(ctx);
+            if (peek(ctx) == '\n') { advance(ctx); ctx->line++; ctx->col = 1; continue; }
+            break;
+        }
+        if (peek(ctx) == '\0') return make_token(ctx, TOK_EOF);
+        return make_token(ctx, TOK_NEWLINE);
+    }
+    if (c == '#') { skip_comment(ctx); return lexer_next_token(ctx); }
+    if (isalpha((unsigned char)c) || c == '_') return read_ident(ctx);
+    if (isdigit((unsigned char)c)) return read_number(ctx);
+    if (c == '"') return read_string(ctx);
+    if (c == '[') { advance(ctx); return punct_token(ctx, TOK_LBRACKET, "[", sc); }
+    switch (c) {
+       case '+': advance(ctx); if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '+='。改法: 写完整赋值形式 x = x + 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); } return punct_token(ctx, TOK_PLUS, "+", sc);
+       case '*': advance(ctx); if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '*='。改法: 写完整赋值形式 x = x * 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); } return punct_token(ctx, TOK_STAR, "*", sc);
+       case '%': advance(ctx); if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '%='。改法: 写完整赋值形式 x = x % 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); } return punct_token(ctx, TOK_PERCENT, "%", sc);
+        case '(': advance(ctx); return punct_token(ctx, TOK_LPAREN, "(", sc);
+        case ')': advance(ctx); return punct_token(ctx, TOK_RPAREN, ")", sc);
+        case ']': advance(ctx); return punct_token(ctx, TOK_RBRACKET, "]", sc);
+        case ',': advance(ctx); return punct_token(ctx, TOK_COMMA, ",", sc);
+        case '{': advance(ctx); return punct_token(ctx, TOK_LBRACE, "{", sc);
+        case '}': advance(ctx); return punct_token(ctx, TOK_RBRACE, "}", sc);
+        case ';': advance(ctx); return punct_token(ctx, TOK_SEMICOLON, ";", sc);
+        case '@': advance(ctx); return punct_token(ctx, TOK_AT, "@", sc);
+        case '^': advance(ctx); if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '^='。改法: 写完整赋值形式 x = x ^ 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); } return punct_token(ctx, TOK_BIT_XOR, "^", sc);
+        case '-': advance(ctx); if (peek(ctx) == '>') { advance(ctx); return punct_token(ctx, TOK_ARROW, "->", sc); } if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '-='。改法: 写完整赋值形式 x = x - 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); } return punct_token(ctx, TOK_MINUS, "-", sc);
+        case '/': advance(ctx);
+            if (peek(ctx) == '/') { skip_comment(ctx); return lexer_next_token(ctx); }
+            if (peek(ctx) == '*') { advance(ctx); while (ctx->pos < ctx->source_len) { if (peek(ctx) == '*' && ctx->pos + 1 < ctx->source_len && ctx->source[ctx->pos + 1] == '/') { advance(ctx); advance(ctx); break; } advance(ctx); } return lexer_next_token(ctx); }
+            if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '/='。改法: 写完整赋值形式 x = x / 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); }
+            return punct_token(ctx, TOK_SLASH, "/", sc);
+        case '=': advance(ctx); if (peek(ctx) == '=') { advance(ctx); return punct_token(ctx, TOK_EQ, "==", sc); } return punct_token(ctx, TOK_ASSIGN, "=", sc);
+        case '!': advance(ctx); if (peek(ctx) == '=') { advance(ctx); return punct_token(ctx, TOK_NE, "!=", sc); } return punct_token(ctx, TOK_NOT, "!", sc);
+        case '<': advance(ctx); if (peek(ctx) == '=') { advance(ctx); return punct_token(ctx, TOK_LE, "<=", sc); } if (peek(ctx) == '<') { advance(ctx); return punct_token(ctx, TOK_SHL, "<<", sc); } return punct_token(ctx, TOK_LT, "<", sc);
+        case '>': advance(ctx); if (peek(ctx) == '=') { advance(ctx); return punct_token(ctx, TOK_GE, ">=", sc); } if (peek(ctx) == '>') { advance(ctx); return punct_token(ctx, TOK_SHR, ">>", sc); } return punct_token(ctx, TOK_GT, ">", sc);
+        case '&': advance(ctx); if (peek(ctx) == '&') { advance(ctx); return punct_token(ctx, TOK_AND, "&&", sc); } if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '&='。改法: 写完整赋值形式 x = x & 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); } return punct_token(ctx, TOK_BIT_AND, "&", sc);
+        case '|': advance(ctx); if (peek(ctx) == '|') { advance(ctx); return punct_token(ctx, TOK_OR, "||", sc); } if (peek(ctx) == '=') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] BS 不支持复合赋值 '|='。改法: 写完整赋值形式 x = x | 表达式"); return punct_token(ctx, TOK_ASSIGN, "=", sc); } return punct_token(ctx, TOK_BIT_OR, "|", sc);
+        case '.': advance(ctx);
+            if (peek(ctx) == '.') {
+                advance(ctx);
+                if (peek(ctx) == '.') { advance(ctx); return punct_token(ctx, TOK_VARIADIC, "...", sc); }
+                bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法运算符 '..': 不支持范围运算符, 请用显式 loop 循环替代"); return make_token(ctx, TOK_ERROR);
+            }
+            return punct_token(ctx, TOK_DOT, ".", sc);
+        case ':': advance(ctx); if (peek(ctx) == ':') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法运算符 '::': 不支持命名空间, BS 使用平坦命名空间, 用 import 导入"); return make_token(ctx, TOK_ERROR); } return punct_token(ctx, TOK_COLON, ":", sc);
+        case '\'': advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0006] 字符字面量不被支持: 请使用整数 0x41 或字符串 \"A\""); return make_token(ctx, TOK_ERROR);
+        case '?': advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法运算符 '?': 不支持三元运算符, 请使用 when/else 或 match"); return make_token(ctx, TOK_ERROR);
+        default: advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 意外的字符 '%c': 此处不允许出现该字符", c); return make_token(ctx, TOK_ERROR);
+    }
+}
+
+/* ================================================================
+ * 语法分析器 (Parser)
+ * ================================================================ */
+
+static CompilerContext *parser_ctx = NULL;
+static const char *current_source_file = NULL;
+static Token current_token;
+static Token peek_token;
+
+/* ---- 源文件名 intern 池 ----
+ * AST 节点的 source_file 指向池中稳定指针，避免引用被释放的临时路径
+ * （如 merge_imports 中 free(full_path) 后造成的悬空指针）。
+ * 生命周期 = 整个进程（AST arena 不做逐节点释放，池常驻）。 */
+#define MAX_SRC_FILES 256
+static const char *src_file_pool[MAX_SRC_FILES];
+static int src_file_pool_count = 0;
+static const char* intern_source_file(const char *path) {
+    if (!path) return NULL;
+    if (!path[0]) path = "<unknown>";
+    for (int i = 0; i < src_file_pool_count; i++)
+        if (strcmp(src_file_pool[i], path) == 0) return src_file_pool[i];
+    if (src_file_pool_count < MAX_SRC_FILES) {
+        const char *copy = strdup(path);
+        if (copy) return src_file_pool[src_file_pool_count++] = copy;
+    }
+    return path; /* 池满兜底：直接引用（调用方需保证路径存活） */
+}
+
+static void parser_error(const char *fmt, ...) {
+    va_list args; va_start(args, fmt);
+    char buffer[1024]; vsnprintf(buffer, sizeof(buffer), fmt, args); va_end(args);
+    bscc_error(parser_ctx, current_token.line, current_token.col, "%s", buffer);
+}
+
+typedef struct {
+    CompilerContext *ctx;
+    Token current;
+    Token peek;
+} ParserState;
+
+static ParserState save_parser_state(void) {
+    ParserState s = { parser_ctx, current_token, peek_token };
+    return s;
+}
+
+static void restore_parser_state(ParserState s) {
+    parser_ctx = s.ctx;
+    current_token = s.current;
+    peek_token = s.peek;
+}
+
+static void next_token(void) { current_token = peek_token; peek_token = lexer_next_token(parser_ctx); }
+static bool expect_token(TokenType expected) { if (current_token.type == expected) { next_token(); return true; } parser_error("语法错误: 期望 %s, 得到 %s ('%s')", token_type_name(expected), token_type_name(current_token.type), current_token.lexeme); return false; }
+static bool check_token(TokenType t) { return current_token.type == t; }
+static bool check_peek(TokenType t) { return peek_token.type == t; }
+
+/* ---- AST Arena: 批量分配节点，整体释放 ---- */
+typedef struct ASTArenaChunk {
+    struct ASTArenaChunk *next;
+    size_t used;
+    size_t capacity;
+    /* data follows */
+} ASTArenaChunk;
+
+static ASTArenaChunk *ast_arena_head = NULL;
+static int ast_live_nodes = 0;
+
+static ASTNode* arena_alloc_node(void) {
+    size_t need = sizeof(ASTNode);
+    /* 空间对齐到 16 字节 */
+    need = (need + 15) & ~(size_t)15;
+
+    if (!ast_arena_head || ast_arena_head->used + need > ast_arena_head->capacity) {
+        size_t cap = 4096 * sizeof(ASTNode);  /* ~1.3 MB per chunk */
+        ASTArenaChunk *c = malloc(sizeof(ASTArenaChunk) + cap);
+        if (!c) return NULL;
+        c->used = 0;
+        c->capacity = cap;
+        c->next = ast_arena_head;
+        ast_arena_head = c;
+    }
+
+    ASTNode *n = (ASTNode *)((char *)(ast_arena_head + 1) + ast_arena_head->used);
+    ast_arena_head->used += need;
+    return n;
+}
+
+static void ast_arena_free_all(void) {
+    ASTArenaChunk *c = ast_arena_head;
+    while (c) {
+        ASTArenaChunk *next = c->next;
+        free(c);
+        c = next;
+    }
+    ast_arena_head = NULL;
+}
+
+static ASTNode* new_ast_node(ASTNodeType type, Token tok) {
+    ASTNode *n = arena_alloc_node();
+    if (!n) return NULL;
+    ast_live_nodes++;
+    n->type = type; n->token = tok; n->children = NULL;
+    n->child_count = 0; n->child_capacity = 0;
+    n->parent = NULL; n->type_annotation = NULL;
+    n->line = tok.line; n->col = tok.col; n->source_file = (char*)intern_source_file(current_source_file);
+    return n;
+}
+
+static void add_child(ASTNode *p, ASTNode *c) {
+    if (!p || !c) return;
+    if (p->child_count >= p->child_capacity) {
+        int nc = p->child_capacity == 0 ? 4 : p->child_capacity * 2;
+        ASTNode **a = realloc(p->children, nc * sizeof(ASTNode*));
+        if (!a) return;
+        p->children = a; p->child_capacity = nc;
+    }
+    p->children[p->child_count++] = c; c->parent = p;
+}
+
+/* ---- 前向声明 ---- */
+static ASTNode* parse_expr(void);
+static ASTNode* parse_type_expr(void);
+static ASTNode* parse_primary(void);
+static ASTNode* parse_stmt(void);
+static ASTNode* parse_block(int base_indent);
+
+/* ---- 类型表达式解析 ---- */
+static ASTNode* parse_type_expr(void) {
+    if (check_token(TOK_LBRACKET)) {
+        /* v0.5.0 静态表类型: [ViewName; N] 或 [ViewName; _]（_ = 行数由字面量推导） */
+        next_token();
+        if (!check_token(TOK_IDENT)) {
+            parser_error("[E0004] 表类型需要视图元素类型. 改法: let T: [行视图名; 行数或 _] = [...]");
+            return NULL;
+        }
+        ASTNode *n = new_ast_node(AST_TABLE_TYPE, current_token);
+        add_child(n, new_ast_node(AST_TYPE_NAME, current_token));
+        next_token();
+        if (!check_token(TOK_SEMICOLON)) {
+            parser_error("[E0004] 表类型缺少数目分隔. 改法: 写成 [视图名; 行数] 或 [视图名; _]");
+            return NULL;
+        }
+        next_token();
+        int cnt = -1;
+        if (check_token(TOK_INTEGER)) { cnt = (int)current_token.value.int_val; next_token(); }
+        else if (check_token(TOK_IDENT) && strcmp(current_token.lexeme, "_") == 0) { cnt = -1; next_token(); }
+        else {
+            parser_error("[E0004] 表行数须为整数字面量或 _（推导）. 改法: [视图名; 3] 或 [视图名; _]");
+            return NULL;
+        }
+        if (!check_token(TOK_RBRACKET)) {
+            parser_error("[E0004] 表类型未闭合. 改法: 以 ] 收尾, 例如 [视图名; _]");
+            return NULL;
+        }
+        next_token();
+        n->token.value.int_val = cnt;
+        return n;
+    }
+    if (check_token(TOK_BIT_AND)) {
+        next_token();
+        bool is_mut = false;
+        ASTNode *inner = parse_type_expr();
+        if (!inner) return NULL;
+        ASTNode *n = new_ast_node(AST_BORROW_TYPE, current_token);
+        add_child(n, inner);
+        return n;
+    }
+    if (check_token(TOK_STAR)) {
+        next_token();
+        ASTNode *inner = parse_type_expr();
+        if (!inner) return NULL;
+        ASTNode *n = new_ast_node(AST_TYPE_PTR, current_token);
+        add_child(n, inner);
+        return n;
+    }
+    if (check_token(TOK_FN)) {
+        /* 类型化函数指针: fn(Ptr, Ptr, I32) -> I32  (view 字段与形参, v0.3.0) */
+        next_token();
+        ASTNode *n = new_ast_node(AST_TYPE_FN, current_token);
+        expect_token(TOK_LPAREN);
+        while (check_token(TOK_NEWLINE)) next_token();
+        while (!check_token(TOK_RPAREN) && !check_token(TOK_EOF)) {
+            while (check_token(TOK_NEWLINE)) next_token();
+            if (check_token(TOK_RPAREN)) break;
+            ASTNode *pt = parse_type_expr();
+            if (!pt) return NULL;
+            if (pt->type == AST_TYPE_FN) {
+                parser_error("函数指针类型不允许嵌套 fn(...)；参数用基本类型/view/Ptr");
+                return NULL;
+            }
+            add_child(n, pt);
+            while (check_token(TOK_NEWLINE)) next_token();
+            if (check_token(TOK_COMMA)) { next_token(); } else break;
+        }
+        expect_token(TOK_RPAREN);
+        expect_token(TOK_ARROW);
+        ASTNode *rt = parse_type_expr();
+        if (!rt) return NULL;
+        if (rt->type == AST_TYPE_FN) {
+            parser_error("函数指针类型不允许嵌套 fn(...)；返回类型用基本类型/view/Ptr/Void");
+            return NULL;
+        }
+        add_child(n, rt);
+        return n;
+    }
+    if (check_token(TOK_IDENT)) {
+        char *tok_text = current_token.lexeme;
+        if (tok_text && tok_text[0] >= 'a' && tok_text[0] <= 'z') {
+            if (strcmp(tok_text, "string") != 0 && strcmp(tok_text, "bool") != 0 &&
+                strcmp(tok_text, "void") != 0) {
+                /* 先修正, 再用修正后的名字报错 (含正确写法) */
+                tok_text[0] = tok_text[0] - 32;
+                bscc_error(parser_ctx, current_token.line, current_token.col,
+                    "[E0004] 类型名首字母须大写 → %s。改法: 使用大写形式", tok_text);
+            }
+        }
+        ASTNode *n = new_ast_node(AST_TYPE_NAME, current_token);
+        next_token();
+        return n;
+    }
+    parser_error("语法错误: 期望类型表达式, 得到 '%s'. 有效类型: I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Ptr, string, Void, Args 或 view 名称", current_token.lexeme);
+    return NULL;
+}
+
+/* ---- 辅助解析函数 ---- */
+/* 类型 AST → 规范化字符串:
+ *   AST_TYPE_NAME  "I32" / "Ptr" / view名
+ *   AST_TYPE_PTR   "*" + inner
+ *   AST_BORROW_TYPE "&" + inner
+ *   AST_TYPE_FN    "fn(仿,仿...)->返回"
+ * 用于 view 字段类型、签名比较与错误消息。 */
+static char canon_buf[512];
+static size_t canon_pos = 0;
+static void canon_reset(void) { canon_pos = 0; canon_buf[0] = '\0'; }
+static void canon_append(const char *s) {
+    size_t n = strlen(s);
+    if (canon_pos + n + 1 < sizeof(canon_buf)) { memcpy(canon_buf + canon_pos, s, n); canon_pos += n; canon_buf[canon_pos] = '\0'; }
+}
+static void type_ast_to_canon_(ASTNode *t) {
+    if (!t) { canon_append("?"); return; }
+    switch (t->type) {
+        case AST_TYPE_NAME: canon_append(t->token.lexeme); break;
+        case AST_TYPE_PTR:
+            canon_append("*");
+            if (t->child_count > 0) type_ast_to_canon_(t->children[0]);
+            break;
+        case AST_BORROW_TYPE:
+            canon_append("&");
+            if (t->child_count > 0) type_ast_to_canon_(t->children[0]);
+            break;
+        case AST_TYPE_FN: {
+            canon_append("fn(");
+            for (int i = 0; i < t->child_count - 1; i++) {
+                if (i > 0) canon_append(",");
+                type_ast_to_canon_(t->children[i]);
+            }
+            canon_append(")->");
+            if (t->child_count > 0) type_ast_to_canon_(t->children[t->child_count - 1]);
+            break;
+        }
+        default: canon_append("?"); break;
+    }
+}
+static const char *type_ast_to_canon(ASTNode *t) {
+    canon_reset();
+    if (t) type_ast_to_canon_(t);
+    if (t && t->type != AST_TYPE_FN && t->token.lexeme) return t->token.lexeme; /* 单名类型直接用原始名 */
+    return canon_buf;
+}
+/* 判断类型串是否为类型化函数指针 "fn(...)" */
+static int is_fnptr_type(const char *t) { return t && strncmp(t, "fn(", 3) == 0; }
+/* 函数符号 → 规范化签名 "fn(参,参)->返"; 不可取址时返回 NULL */
+static const char *fnptr_sig_of_function(Symbol *s) {
+    if (!s || s->type != SYM_FUNCTION) return NULL;
+    canon_reset();
+    canon_append("fn(");
+    for (int i = 0; i < s->param_count; i++) {
+        if (i > 0) canon_append(",");
+        canon_append(s->param_types[i] ? s->param_types[i] : "Ptr");
+    }
+    canon_append(")->");
+    /* 无返回类型声明的函数存为 "void"，与字段签名的 "Void" 归一（规范 §6.6.1） */
+    const char *frt = s->return_type;
+    canon_append((frt && strcmp(frt, "void") != 0) ? frt : "Void");
+    return canon_buf;
+}
+
+static ASTNode* parse_literal(void) { ASTNode *n = new_ast_node(AST_LITERAL_EXPR, current_token); next_token(); return n; }
+static ASTNode* parse_ident(void) { ASTNode *n = new_ast_node(AST_IDENT_EXPR, current_token); next_token(); return n; }
+
+static ASTNode* parse_paren(void) {
+    expect_token(TOK_LPAREN); ASTNode *e = parse_expr();
+    if (!e) return NULL;
+    expect_token(TOK_RPAREN);
+    return e;
+}
+
+static ASTNode* parse_borrow(void) {
+    ASTNode *n = new_ast_node(AST_BORROW_EXPR, current_token);
+    expect_token(TOK_BIT_AND);
+    ASTNode *e = parse_primary(); if (e) add_child(n, e);
+    return n;
+}
+
+static ASTNode* parse_call(void) {
+    ASTNode *n = new_ast_node(AST_CALL_EXPR, current_token);
+    if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+    expect_token(TOK_LPAREN);
+    while (check_token(TOK_NEWLINE)) next_token();
+    while (!check_token(TOK_RPAREN) && !check_token(TOK_EOF)) {
+        ASTNode *a = parse_expr(); if (a) add_child(n, a);
+        if (check_token(TOK_COMMA)) { next_token(); while (check_token(TOK_NEWLINE)) next_token(); } else break;
+    }
+    expect_token(TOK_RPAREN); return n;
+}
+
+static ASTNode* parse_primary(void);
+static ASTNode* parse_view_construct(void);
+
+static ASTNode* parse_primary(void) {
+
+    ASTNode *node = NULL;
+    switch (current_token.type) {
+        case TOK_IDENT:
+        case TOK_VIEW: case TOK_FN: case TOK_LOOP: case TOK_RETURN:
+        case TOK_BREAK: case TOK_CONTINUE: case TOK_TRAP: case TOK_LET:
+        case TOK_CONST: case TOK_IMPORT: case TOK_EXTERN: case TOK_WHEN: case TOK_ELSE:
+        case TOK_AS:
+            /* 视图构造仅允许 标识符'{' 触发; 关键字后随 '{' 走各自分支, 防止
+             * parse_view_construct 因类型名缺失且不消费 token 而无限互递归 */
+            if (check_peek(TOK_LPAREN)) { node = parse_call(); break; }
+            if (current_token.type == TOK_IDENT && check_peek(TOK_LBRACE)) { node = parse_view_construct(); break; }
+            /* 'when'/'else' 关键字出现在表达式位置: 造 IDENT 节点交由语义层
+             * 报专项 E0004 (parse_ident 对关键字 token 会报语法错) */
+            if (current_token.type == TOK_WHEN || current_token.type == TOK_ELSE) {
+                node = new_ast_node(AST_IDENT_EXPR, current_token); next_token();
+                while (!check_token(TOK_EOF) && !check_token(TOK_NEWLINE) && !check_token(TOK_RBRACE)) next_token();
+                break;
+            }
+            node = parse_ident(); break;
+        case TOK_INTEGER: case TOK_FLOAT: case TOK_STRING:
+        case TOK_TRUE: case TOK_FALSE: case TOK_NULL: return parse_literal();
+        case TOK_LPAREN: node = parse_paren(); break;
+        case TOK_BIT_AND: node = parse_borrow(); break;
+        case TOK_NOT: { Token t = current_token; next_token(); ASTNode *o = parse_primary(); node = new_ast_node(AST_UNARY_EXPR, t); if (o) add_child(node, o); break; }
+        case TOK_MINUS: { Token t = current_token; next_token(); ASTNode *o = parse_primary(); node = new_ast_node(AST_UNARY_EXPR, t); if (o) add_child(node, o); break; }
+        case TOK_STAR: { Token t = current_token; next_token(); ASTNode *o = parse_primary(); node = new_ast_node(AST_DEREF_EXPR, t); if (o) add_child(node, o); break; }
+        case TOK_SIZEOF: { 
+            Token t = current_token; 
+            next_token(); 
+            expect_token(TOK_LPAREN); 
+            ASTNode *type_node = parse_type_expr(); 
+            expect_token(TOK_RPAREN); 
+            node = new_ast_node(AST_SIZEOF_EXPR, t); 
+            if (type_node) add_child(node, type_node); 
+            break; 
+        }
+        case TOK_OFFSET_OF: { 
+            Token t = current_token; 
+            next_token(); 
+            expect_token(TOK_LPAREN); 
+            ASTNode *type_node = parse_type_expr(); 
+            expect_token(TOK_DOT); 
+            ASTNode *field_node = parse_ident(); 
+            expect_token(TOK_RPAREN); 
+            node = new_ast_node(AST_OFFSET_OF_EXPR, t); 
+            if (type_node) add_child(node, type_node); 
+            if (field_node) add_child(node, field_node); 
+            break; 
+        }
+        case TOK_LBRACKET: {
+            /* v0.5.0 静态表字面量: [ ViewName {..}, ViewName {..}, ... ] */
+            ASTNode *tbl = new_ast_node(AST_TABLE_LITERAL, current_token);
+            next_token();
+            while (check_token(TOK_NEWLINE)) next_token();
+            while (!check_token(TOK_RBRACKET) && !check_token(TOK_EOF)) {
+                ASTNode *e = parse_expr();
+                if (!e) { parser_error("[E0004] 静态表元素解析失败. 改法: 每个元素是完整字段初始化的视图构造 ViewName { f1: v1, f2: v2, ... }"); return NULL; }
+                add_child(tbl, e);
+                while (check_token(TOK_NEWLINE)) next_token();
+                if (check_token(TOK_COMMA)) { next_token(); while (check_token(TOK_NEWLINE)) next_token(); continue; }
+                break;
+            }
+            expect_token(TOK_RBRACKET);
+            node = tbl;
+            break;
+        }
+        default: parser_error("语法错误: 意外的 token '%s' ('%s')", token_type_name(current_token.type), current_token.lexeme); return NULL;
+    }
+    while (1) {
+        if (check_token(TOK_DOT)) {
+            next_token(); Token field_tok = current_token; ASTNode *f = parse_ident();
+            ASTNode *a = new_ast_node(AST_FIELD_ACCESS, field_tok);
+            add_child(a, node); add_child(a, f); node = a;
+            /* 检查是否是 module.func(args) 形式 */
+            if (check_token(TOK_LPAREN)) {
+                next_token();
+                while (check_token(TOK_NEWLINE)) next_token();
+                ASTNode *call = new_ast_node(AST_CALL_EXPR, field_tok);
+                add_child(call, node); /* module.func 作为函数名 */
+                while (!check_token(TOK_RPAREN) && !check_token(TOK_EOF)) {
+                    ASTNode *arg = parse_expr();
+                    if (arg) add_child(call, arg);
+                    if (check_token(TOK_COMMA)) { next_token(); while (check_token(TOK_NEWLINE)) next_token(); } else break;
+                }
+                expect_token(TOK_RPAREN);
+                node = call;
+            }
+        }
+        else break;
+    }
+    return node;
+}
+
+static int precedence(TokenType t) {
+    switch (t) {
+        case TOK_OR: return 2; case TOK_AND: return 3;
+        case TOK_EQ: case TOK_NE: return 4;
+        case TOK_LT: case TOK_GT: case TOK_LE: case TOK_GE: return 5;
+        case TOK_BIT_OR: return 6;
+        case TOK_BIT_XOR: return 7;
+        case TOK_BIT_AND: return 8;
+        case TOK_SHL: case TOK_SHR: return 9;
+        case TOK_PLUS: case TOK_MINUS: return 10;
+        case TOK_STAR: case TOK_SLASH: case TOK_PERCENT: return 11;
+        default: return -1;
+    }
+}
+
+static ASTNode* parse_binary(int min_p) {
+    ASTNode *left = parse_primary();
+    if (!left) return NULL;
+    while (1) {
+        /* 处理 as 类型转换（作为后缀操作符） */
+        while (check_token(TOK_AS)) {
+            ASTNode *c = new_ast_node(AST_TYPE_CAST, current_token);
+            add_child(c, left); next_token();
+            /* as 后只接受简单类型名或借用类型，不递归 parse_type_expr 以避免吞噬过多 token */
+            ASTNode *t = NULL;
+            if (check_token(TOK_IDENT)) {
+                t = new_ast_node(AST_TYPE_NAME, current_token); next_token();
+            } else if (check_token(TOK_STAR)) {
+                t = parse_type_expr();
+            } else if (check_token(TOK_BIT_AND)) {
+                t = parse_type_expr();
+            } else if (check_token(TOK_LBRACKET)) {
+                t = parse_type_expr();
+            } else {
+                parser_error("语法错误: 'as' 后需要类型名. 正确写法: 表达式 as 类型, 例如: x as I32, ptr as *ViewType"); break;
+            }
+            if (t) add_child(c, t);
+            left = c;
+        }
+        int p = precedence(current_token.type);
+        if (p < min_p || p < 0) break;
+        Token op = current_token; next_token();
+        ASTNode *right = parse_binary(p + 1);
+        if (!right) return NULL;
+        ASTNode *n = new_ast_node(AST_BINARY_EXPR, op);
+        add_child(n, left); add_child(n, right); left = n;
+    }
+    return left;
+}
+
+static ASTNode* parse_expr(void) {
+    ASTNode *left = parse_binary(0);
+    if (!left) return NULL;
+    return left;
+}
+
+/* ---- 辅助解析函数 ----
+ * match 已从语言中移除（与 when/else 冗余）。此处只发出明确诊断并跳过整个
+ * match 构造，保证后续解析继续；返回一个占位整数字面量避免空节点级联。
+ * 迁移写法: let mut r: T = 缺省值; when 条件: r = A else: r = B */
+
+ static ASTNode* parse_block(int base_indent) {
+     ASTNode *n = new_ast_node(AST_BLOCK, current_token);
+     while (!check_token(TOK_EOF)) {
+         if (current_token.col <= base_indent && current_token.type != TOK_NEWLINE) break;
+         while (check_token(TOK_NEWLINE)) next_token();
+         if (check_token(TOK_EOF)) break;
+         if (current_token.col <= base_indent) break;
+         ASTNode *s = parse_stmt();
+         if (s) add_child(n, s); else next_token();
+         while (check_token(TOK_SEMICOLON)) next_token();
+         while (check_token(TOK_NEWLINE)) next_token();
+     }
+     return n;
+ }
+
+static ASTNode* parse_let(void) {
+    ASTNode *n = new_ast_node(AST_LET_STMT, current_token);
+    expect_token(TOK_LET);
+    /* 统一可变性: let 默认可变; 兼容旧写法 `let mut` (mut 作无操作处理) */
+    if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+    else { parser_error("语法错误: let 语句需要变量名. 正确写法: let 变量名: 类型 = 表达式"); return n; }
+    if (check_token(TOK_COLON)) { next_token(); ASTNode *t = parse_type_expr(); if (t) add_child(n, t); }
+    else { parser_error("语法错误: let 语句缺少类型注解. 正确写法: let 变量名: 类型 = 表达式, 例如: let x: I32 = 42"); }
+    if (check_token(TOK_ASSIGN)) { next_token(); ASTNode *v = parse_expr(); if (v) add_child(n, v); }
+    return n;
+}
+
+static ASTNode* parse_fn(void);
+static ASTNode* parse_import(void) {
+    ASTNode *n = new_ast_node(AST_IMPORT, current_token);
+    expect_token(TOK_IMPORT);
+    if (check_token(TOK_STRING)) { add_child(n, new_ast_node(AST_LITERAL_EXPR, current_token)); next_token(); }
+    // 可选的 as 重命名
+    if (check_token(TOK_AS)) {
+        next_token();
+        if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+        else { parser_error("语法错误: import 的 as 后需要别名. 正确写法: import \"路径.bs\" as 别名"); }
+    }
+    return n;
+}
+
+static ASTNode* parse_extern(void) {
+    ASTNode *n = new_ast_node(AST_EXTERN, current_token);
+    expect_token(TOK_EXTERN);
+    /* Handle extern "path": block form */
+    if (check_token(TOK_STRING)) {
+        add_child(n, new_ast_node(AST_LITERAL_EXPR, current_token)); next_token();
+        expect_token(TOK_COLON);
+        while (check_token(TOK_NEWLINE)) next_token();
+        while (!check_token(TOK_EOF)) {
+            if (current_token.col > 0 && current_token.col <= n->col && current_token.type != TOK_NEWLINE) break;
+            if (check_token(TOK_FN)) { ASTNode *fn = parse_fn(); if (fn) add_child(n, fn); }
+            else next_token();
+            while (check_token(TOK_NEWLINE)) next_token();
+        }
+        return n;
+    }
+    /* Handle extern fn form (flat, like in core.bs)
+     * 只允许一个 fn 属于本条 extern 语句：`extern fn f(...) -> T` 是一个完整的
+     * 顶层声明。继续贪婪消费后续的 `fn` 会把整个下一个函数错误嵌套进 extern 节点，
+     * 导致它在常量/视图注册之前被语义检查（误报 E1005 未定义标识符）。
+     * 多个 extern 由顶层 parse_stmt 对 TOK_EXTERN 的重复分发处理。 */
+    while (check_token(TOK_FN)) {
+        ASTNode *fn = parse_fn();
+        if (fn) add_child(n, fn);
+        break;
+    }
+    while (check_token(TOK_NEWLINE)) next_token();
+    return n;
+}
+
+static ASTNode* parse_const(void) {
+    ASTNode *n = new_ast_node(AST_CONST_DECL, current_token);
+    expect_token(TOK_CONST);
+    if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+    /* 可选类型标注: const NAME: Type = EXPR */
+    if (check_token(TOK_COLON)) { next_token(); ASTNode *t = parse_type_expr(); if (t) add_child(n, t); }
+    expect_token(TOK_ASSIGN);
+    ASTNode *v = parse_expr(); if (v) add_child(n, v);
+    return n;
+}
+
+static ASTNode* parse_fn(void) {
+    ASTNode *n = new_ast_node(AST_FN_DECL, current_token);
+    expect_token(TOK_FN);
+    if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+    if (check_token(TOK_LPAREN)) {
+        next_token();
+        while (!check_token(TOK_RPAREN) && !check_token(TOK_EOF)) {
+            /* Handle variadic ... — §6.4: 支持 ...名字: Args（命名）与 ... （匿名，兼容旧码） */
+            if (check_token(TOK_VARIADIC)) {
+                ASTNode *vp = new_ast_node(AST_PARAM, current_token);
+                add_child(vp, new_ast_node(AST_VARIADIC, current_token)); next_token();
+                if (check_token(TOK_IDENT)) { add_child(vp, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+                if (check_token(TOK_COLON)) { next_token(); ASTNode *t = parse_type_expr(); if (t) add_child(vp, t); }
+                add_child(n, vp);
+                break;
+            }
+            ASTNode *p = new_ast_node(AST_PARAM, current_token);
+            /* 统一可变性: 参数默认可变; 前缀 const 表示不可变 */
+            if (check_token(TOK_CONST)) { add_child(p, new_ast_node(AST_CONST_MARK, current_token)); next_token(); }
+            if (check_token(TOK_IDENT) || current_token.type == TOK_VIEW || current_token.type == TOK_FN) { add_child(p, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+            if (check_token(TOK_COLON)) { next_token(); ASTNode *t = parse_type_expr(); if (t) add_child(p, t); }
+            else { parser_error("语法错误: 函数参数缺少类型注解. 正确写法: fn name(参数名: 类型, ...) -> 返回类型"); }
+            /* 兼容旧写法: 后缀 mut 作无操作处理 (参数已默认可变) */
+            add_child(n, p);
+            if (check_token(TOK_COMMA)) next_token(); else break;
+        }
+        expect_token(TOK_RPAREN);
+    }
+    if (check_token(TOK_ARROW)) { next_token(); ASTNode *r = parse_type_expr(); if (r) add_child(n, r); }
+    /* extern fn has no body - optional colon and no body */
+    if (check_token(TOK_COLON)) {
+        next_token();
+        while (check_token(TOK_NEWLINE)) next_token();
+        if (check_token(TOK_EOF) || current_token.type == TOK_NEWLINE) {
+            ASTNode *body = new_ast_node(AST_BLOCK, current_token);
+            add_child(n, body);
+        } else if (current_token.col > n->col) {
+            ASTNode *body = parse_block(n->col);
+            if (body) add_child(n, body);
+        } else {
+            /* 如果下一个 token 是 fn/view/extern 等顶层声明，不吞入当前函数体 */
+            if (check_token(TOK_FN) || check_token(TOK_VIEW) || check_token(TOK_EXTERN) ||
+                check_token(TOK_CONST) || check_token(TOK_IMPORT)) {
+                ASTNode *body = new_ast_node(AST_BLOCK, current_token);
+                add_child(n, body);
+            } else {
+                ASTNode *body = new_ast_node(AST_BLOCK, current_token);
+                ASTNode *stmt = parse_stmt();
+                if (stmt) add_child(body, stmt);
+                add_child(n, body);
+            }
+        }
+    } else {
+        /* 无冒号 → 前向声明/裸 extern fn：不添加函数体，让 gen_fn 按前向声明处理 */
+        return n;
+    }
+    return n;
+}
+
+static ASTNode* parse_view_construct(void) {
+    ASTNode *n = new_ast_node(AST_VIEW_CONSTRUCT, current_token);
+    if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_TYPE_NAME, current_token)); next_token(); }
+    expect_token(TOK_LBRACE);
+    while (check_token(TOK_NEWLINE)) next_token();
+    while (!check_token(TOK_RBRACE) && !check_token(TOK_EOF)) {
+        if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+        expect_token(TOK_COLON);
+        ASTNode *val = parse_expr();
+        if (val) add_child(n, val);
+        else { break; } /* 失败即止: 交由 expect(RBRACE) 收尾, 不预吞 token */
+        if (check_token(TOK_COMMA)) next_token();
+        while (check_token(TOK_NEWLINE)) next_token();
+    }
+    expect_token(TOK_RBRACE);
+    return n;
+}
+
+static ASTNode* parse_view(void) {
+    ASTNode *n = new_ast_node(AST_VIEW_DECL, current_token);
+    expect_token(TOK_VIEW);
+    if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+    expect_token(TOK_COLON);
+    while (check_token(TOK_NEWLINE)) next_token();
+    int vi = n->col;
+    int guard_line = -1, guard_col = -1;
+    while (!check_token(TOK_EOF)) {
+        while (check_token(TOK_NEWLINE)) next_token();
+        if (current_token.col > 0 && current_token.col <= vi) break;
+        if (check_token(TOK_EOF)) break;
+        /* 进度保护: 同位置重复处理 => 不可解析语法(如数组大小 U32[N]), 强制前进防死循环 */
+        if (current_token.line == guard_line && current_token.col == guard_col) {
+            parser_error("[E0005] view 字段解析无进展: 不支持的语法(例如数组大小 U32[N])");
+            next_token();
+            continue;
+        }
+        guard_line = current_token.line; guard_col = current_token.col;
+        /* [规范 §7.6] 显式 union 字段组: 'union @ N:' + 缩进的 '名: 类型' 成员行
+           union 为上下文关键字: 仅在 view 体内成员位置识别 */
+        if (check_token(TOK_IDENT) && strcmp(current_token.lexeme, "union") == 0 && check_peek(TOK_AT)) {
+            ASTNode *u = new_ast_node(AST_UNION_BLOCK, current_token);
+            int ui = current_token.col;
+            next_token();               /* union */
+            next_token();               /* @ */
+            ASTNode *ob = parse_expr();
+            if (ob) add_child(u, ob);
+            expect_token(TOK_COLON);
+            while (check_token(TOK_NEWLINE)) next_token();
+            int u_guard_line = -1, u_guard_col = -1;
+            while (!check_token(TOK_EOF) && !(current_token.col > 0 && current_token.col <= ui)) {
+                if (current_token.line == u_guard_line && current_token.col == u_guard_col) {
+                    parser_error("[E0005] union 成员解析无进展: 不支持的语法");
+                    next_token();
+                    continue;
+                }
+                u_guard_line = current_token.line; u_guard_col = current_token.col;
+                ASTNode *m = new_ast_node(AST_FIELD_DECL, current_token);
+                if (check_token(TOK_IDENT)) { add_child(m, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+                if (check_token(TOK_COLON)) next_token(); else parser_error("语法错误: union 成员声明缺少 ':' (正确写法: 成员名: 类型)");
+                add_child(m, parse_type_expr());
+                if (check_token(TOK_AT)) parser_error("[E0004] union 成员不能指定 @ 偏移: 成员起点即组起点");
+                add_child(u, m);
+                while (check_token(TOK_NEWLINE)) next_token();
+            }
+            add_child(n, u);
+            continue;
+        }
+        ASTNode *f = new_ast_node(AST_FIELD_DECL, current_token);
+        /* 统一可变性: 字段默认可变; 前缀 const 表示不可变 */
+        if (check_token(TOK_CONST)) { add_child(f, new_ast_node(AST_CONST_MARK, current_token)); next_token(); }
+        if (check_token(TOK_IDENT)) { add_child(f, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
+        if (check_token(TOK_COLON)) next_token(); else parser_error("语法错误: view 字段声明缺少 ':'. 正确写法: 字段名: 类型 @ 偏移量");
+        ASTNode *t = parse_type_expr();
+        add_child(f, t);
+        /* 专项早检: view 字段不支持数组类型 (C 结构体翻译高频误写 U32[256] @0) */
+        int arr_offset_done = 0;
+        if (check_token(TOK_LBRACKET)) {
+            parser_error("[E0004] view 字段不支持数组类型 (如 U32[256])。改法: 字段声明为 Ptr, 用偏移量算术读写元素 hub_ptr_read_u32(hub_ptr_add(base, i*4)); 或在 view 外用 alloc 分配数组");
+            while (!check_token(TOK_AT) && !check_token(TOK_NEWLINE) && !check_token(TOK_EOF) && !check_token(TOK_RBRACE)) next_token();
+            if (check_token(TOK_AT)) { next_token(); parse_expr(); arr_offset_done = 1; }
+        }
+        /* 必需的 @offset 注解 */
+        if (!arr_offset_done) {
+            if (check_token(TOK_AT)) { next_token(); ASTNode *o = parse_expr(); if (o) add_child(f, o); }
+            else { parser_error("语法错误: view 字段必须指定 @ 偏移量. 正确写法: 字段名: 类型 @ 偏移量"); }
+        }
+        add_child(n, f);
+    }
+    return n;
+}
+
+static ASTNode* parse_loop(void) {
+    ASTNode *n = new_ast_node(AST_LOOP_STMT, current_token);
+    expect_token(TOK_LOOP); expect_token(TOK_COLON);
+    while (check_token(TOK_NEWLINE)) next_token();
+    ASTNode *b = parse_block(n->col);
+    if (b) add_child(n, b);
+    return n;
+}
+
+static ASTNode* parse_return(void) {
+    ASTNode *n = new_ast_node(AST_RETURN_STMT, current_token);
+    expect_token(TOK_RETURN);
+    if (!check_token(TOK_NEWLINE) && !check_token(TOK_EOF)) {
+        ASTNode *e = parse_expr(); if (e) add_child(n, e);
+    }
+    return n;
+}
+
+static ASTNode* parse_trap(void) {
+    ASTNode *n = new_ast_node(AST_TRAP_STMT, current_token);
+    expect_token(TOK_TRAP); expect_token(TOK_LPAREN);
+    expect_token(TOK_RPAREN); return n;
+}
+
+
+static ASTNode* parse_when_stmt(void) {
+    ASTNode *n = new_ast_node(AST_WHEN_STMT, current_token);
+    int when_col = current_token.col;
+    expect_token(TOK_WHEN);
+    ASTNode *c = parse_expr(); if (c) add_child(n, c);
+    expect_token(TOK_COLON);
+    ASTNode *then_b = NULL;
+    if (check_token(TOK_NEWLINE)) {
+        while (check_token(TOK_NEWLINE)) next_token();
+        then_b = parse_block(when_col);
+    } else {
+        /* single-line when body — parse all semicolon-separated statements */
+        then_b = new_ast_node(AST_BLOCK, current_token);
+        while (!check_token(TOK_NEWLINE) && !check_token(TOK_EOF)) {
+            ASTNode *single = parse_stmt();
+            if (single) add_child(then_b, single); else next_token();
+            while (check_token(TOK_SEMICOLON)) next_token();
+            if (check_token(TOK_NEWLINE) || check_token(TOK_EOF)) break;
+        }
+    }
+    if (then_b) add_child(n, then_b);
+    while (check_token(TOK_NEWLINE)) next_token();
+    while (check_token(TOK_ELSE)) {
+        /* else 缩进小于 when，属于外层结构 */
+        if (current_token.col < when_col) break;
+        next_token();
+        if (check_token(TOK_COLON)) {
+            /* else: body — 终止链式分支 */
+            next_token();
+            while (check_token(TOK_NEWLINE)) next_token();
+            if (check_token(TOK_EOF) ||
+                (current_token.col > 0 && current_token.col <= when_col && current_token.type != TOK_NEWLINE)) {
+                /* empty else branch - skip */
+            } else {
+                ASTNode *else_b = parse_block(when_col);
+                if (else_b) add_child(n, else_b);
+            }
+            break;
+        } else if (check_token(TOK_WHEN)) {
+            /* else when -> 继续链式分支 */
+            next_token();
+            ASTNode *cond = parse_expr();
+            if (cond) add_child(n, cond);
+            expect_token(TOK_COLON);
+            while (check_token(TOK_NEWLINE)) next_token();
+            ASTNode *wb = parse_block(when_col);
+            if (wb) add_child(n, wb);
+            /* 继续循环处理后续 else when / else */
+        } else {
+            break;
+        }
+        while (check_token(TOK_NEWLINE)) next_token();
+    }
+    return n;
+}
+
+static ASTNode* parse_stmt(void) {
+    switch (current_token.type) {
+        case TOK_SEMICOLON: return NULL;
+        case TOK_LET: return parse_let();
+        case TOK_IMPORT: return parse_import();
+        case TOK_CONST: return parse_const();
+        case TOK_EXTERN: return parse_extern();
+        case TOK_FN: return parse_fn();
+        case TOK_VIEW: return parse_view();
+        case TOK_WHEN: return parse_when_stmt();
+        case TOK_LOOP: return parse_loop();
+        case TOK_BREAK: { ASTNode *n = new_ast_node(AST_BREAK_STMT, current_token); next_token(); return n; }
+        case TOK_CONTINUE: { ASTNode *n = new_ast_node(AST_CONTINUE_STMT, current_token); next_token(); return n; }
+        case TOK_RETURN: return parse_return();
+        case TOK_TRAP: return parse_trap();
+        case TOK_STATIC_ASSERT: { 
+            ASTNode *n = new_ast_node(AST_STATIC_ASSERT, current_token);
+            next_token(); // consume static_assert
+            expect_token(TOK_LPAREN);
+            // Parse condition expression
+            ASTNode *cond = parse_expr();
+            if (cond) add_child(n, cond);
+            expect_token(TOK_COMMA);
+            // Parse message string literal
+            if (check_token(TOK_STRING)) {
+                ASTNode *msg = new_ast_node(AST_LITERAL_EXPR, current_token);
+                next_token();
+                add_child(n, msg);
+            } else {
+                parser_error("static_assert: expected string literal for message (E0011)");
+                return n;
+            }
+            expect_token(TOK_RPAREN);
+            return n; 
+        }
+        default: {
+            /* C 转译宽容: 语句开头的 'static' 修饰符静默跳过 */
+            if (current_token.type == TOK_IDENT && strcmp(current_token.lexeme, "static") == 0) {
+                next_token();
+                return parse_stmt();
+            }
+            /* 定向诊断 (与 BS 自举编译器 frontend.bs 对齐): C 风格循环关键字 */
+            if (current_token.type == TOK_IDENT && (strcmp(current_token.lexeme, "for") == 0 ||
+                                                    strcmp(current_token.lexeme, "while") == 0)) {
+                int is_while = (strcmp(current_token.lexeme, "while") == 0);
+                parser_error(is_while
+                    ? "[E0016] 不支持 while 关键字. 改法: 用 loop + when + break, 例如: loop:\\n    when cond: break\\n    ..."
+                    : "[E0016] 不支持 for 关键字. 改法: 用 loop + when + break, 例如: loop:\\n    when i >= N: break\\n    ...\\n    i = i + 1");
+                /* 行末重同步: 杜绝一条 C 风格 for 向后续语句级联误报 */
+                while (!check_token(TOK_EOF) && !check_token(TOK_NEWLINE) && !check_token(TOK_RBRACE)) next_token();
+                return NULL;
+            }
+            ASTNode *expr = parse_expr();
+            if (!expr) {
+                /* 语句级重同步: 跳至行尾/块边界, 杜绝同一坏语句向后续语句级联 */
+                while (!check_token(TOK_EOF) && !check_token(TOK_NEWLINE) && !check_token(TOK_RBRACE)) next_token();
+                return NULL;
+            }
+            if (check_token(TOK_ASSIGN)) {
+                ASTNode *assign = new_ast_node(AST_ASSIGN_STMT, current_token);
+                add_child(assign, expr);
+                next_token();
+                ASTNode *rhs = parse_expr();
+                if (rhs) add_child(assign, rhs);
+                return assign;
+            }
+            return expr;
+        }
+    }
+}
+
+ASTNode* parser_parse(CompilerContext *ctx) {
+    parser_ctx = ctx;
+    if (lexer_init(ctx) != 0) return NULL;
+    current_token = lexer_next_token(ctx);
+    peek_token = lexer_next_token(ctx);
+    while (check_token(TOK_NEWLINE)) { next_token(); if (check_token(TOK_EOF)) break; }
+    ASTNode *prog = new_ast_node(AST_PROGRAM, current_token);
+    while (!check_token(TOK_EOF)) {
+        ASTNode *s = parse_stmt();
+        if (s) add_child(prog, s); else next_token();
+        while (check_token(TOK_SEMICOLON)) next_token();
+        while (check_token(TOK_NEWLINE)) next_token();
+    }
+    return prog;
+}
+
+/* ================================================================
+ * AST Dump (for --dump-ast)
+ * ================================================================ */
+
+static const char* ast_node_type_name(ASTNodeType t) {
+    switch(t) {
+        case AST_PROGRAM: return "PROGRAM";
+        case AST_IMPORT: return "IMPORT";
+        case AST_EXTERN: return "EXTERN";
+        case AST_CONST_DECL: return "CONST_DECL";
+        case AST_FN_DECL: return "FN_DECL";
+        case AST_VIEW_DECL: return "VIEW_DECL";
+        case AST_LET_STMT: return "LET_STMT";
+        case AST_ASSIGN_STMT: return "ASSIGN_STMT";
+        case AST_WHEN_STMT: return "WHEN_STMT";
+        case AST_LOOP_STMT: return "LOOP_STMT";
+        case AST_BREAK_STMT: return "BREAK_STMT";
+        case AST_CONTINUE_STMT: return "CONTINUE_STMT";
+        case AST_RETURN_STMT: return "RETURN_STMT";
+        case AST_TRAP_STMT: return "TRAP_STMT";
+        case AST_BINARY_EXPR: return "BINARY_EXPR";
+        case AST_UNARY_EXPR: return "UNARY_EXPR";
+        case AST_CALL_EXPR: return "CALL_EXPR";
+        case AST_IDENT_EXPR: return "IDENT_EXPR";
+        case AST_LITERAL_EXPR: return "LITERAL_EXPR";
+        case AST_BLOCK: return "BLOCK";
+        case AST_PARAM: return "PARAM";
+        case AST_FIELD_DECL: return "FIELD_DECL";
+        case AST_TYPE_NAME: return "TYPE_NAME";
+        case AST_TYPE_PTR: return "TYPE_PTR";
+        case AST_BORROW_TYPE: return "BORROW_TYPE";
+        case AST_MATCH_EXPR: return "MATCH_EXPR";
+        case AST_MATCH_GUARD: return "MATCH_GUARD";
+        case AST_TYPE_CAST: return "TYPE_CAST";
+        case AST_MUT: return "MUT";
+        case AST_VIEW_CONSTRUCT: return "VIEW_CONSTRUCT";
+        case AST_TABLE_TYPE: return "TABLE_TYPE";
+        case AST_TABLE_LITERAL: return "TABLE_LITERAL";
+        case AST_FIELD_ACCESS: return "FIELD_ACCESS";
+        case AST_BORROW_EXPR: return "BORROW_EXPR";
+        case AST_DEREF_EXPR: return "DEREF_EXPR";
+        case AST_VARIADIC: return "VARIADIC";
+        default: return "UNKNOWN";
+    }
+}
+
+static void ast_dump_node(ASTNode *n, int depth, FILE *out) {
+    if (!n) return;
+    for (int i = 0; i < depth; i++) fprintf(out, "  ");
+    fprintf(out, "%s", ast_node_type_name(n->type));
+    if (n->token.lexeme[0]) {
+        fprintf(out, " '%s'", n->token.lexeme);
+    }
+    if (n->line > 0) {
+        fprintf(out, " @%d:%d", n->line, n->col);
+    }
+    if (n->type_annotation && strcmp(n->type_annotation, "unknown") != 0) {
+        fprintf(out, " :%s", n->type_annotation);
+    }
+    if (n->child_count > 0) {
+        fprintf(out, " (%d children)\n", n->child_count);
+        for (int i = 0; i < n->child_count; i++) {
+            ast_dump_node(n->children[i], depth + 1, out);
+        }
+    } else {
+        fprintf(out, "\n");
+    }
+}
+void ast_free(ASTNode *n) {
+    if (!n) return;
+    for (int i = 0; i < n->child_count; i++) ast_free(n->children[i]);
+    free(n->children); free(n->type_annotation);
+    ast_live_nodes--;
+    if (ast_live_nodes == 0) ast_arena_free_all();
+}
+
+/* ================================================================
+ * 导入系统 (Import System)
+ * ================================================================ */
+
+typedef struct {
+    char **paths;
+    int count;
+    int capacity;
+} ImportSet;
+
+static ImportSet* import_set_create(void) {
+    ImportSet *s = calloc(1, sizeof(ImportSet));
+    if (!s) return NULL;
+    s->capacity = 8;
+    s->paths = malloc(s->capacity * sizeof(char*));
+    if (!s->paths) { free(s); return NULL; }
+    return s;
+}
+
+static void import_set_free(ImportSet *s) {
+    if (!s) return;
+    for (int i = 0; i < s->count; i++) free(s->paths[i]);
+    free(s->paths); free(s);
+}
+
+static bool import_set_contains(ImportSet *s, const char *path) {
+    for (int i = 0; i < s->count; i++)
+        if (strcmp(s->paths[i], path) == 0) return true;
+    return false;
+}
+
+static void import_set_add(ImportSet *s, const char *path) {
+    if (s->count >= s->capacity) {
+        s->capacity *= 2;
+        char **tmp = realloc(s->paths, s->capacity * sizeof(char*));
+        if (!tmp) return;
+        s->paths = tmp;
+    }
+    s->paths[s->count++] = strdup(path);
+    if (!s->paths[s->count-1]) return;
+}
+
+/* 取路径的目录部分（堆分配，调用方 free）。无 '/' 返回 NULL。 */
+static char* dir_of_path(const char *path) {
+    if (!path) return NULL;
+    const char *slash = strrchr(path, '/');
+    if (!slash) return NULL;
+    size_t n = (size_t)(slash - path);
+    char *d = malloc(n + 1);
+    if (!d) return NULL;
+    memcpy(d, path, n);
+    d[n] = '\0';
+    return d;
+}
+
+static char* resolve_import_path(const char *base_dir, const char *path);
+
+/* 解析 import 路径：优先相对于引用文件自身目录（嵌套 import 的关键），
+   再回退到主源文件目录、cwd 裸路径与 lib/ 回退。 */
+static char* resolve_import_path_from(const char *importer_file, const char *base_dir, const char *path) {
+    char *imp_dir = dir_of_path(importer_file);
+    if (imp_dir) {
+        char buf[8200];
+        snprintf(buf, sizeof(buf), "%s/%s", imp_dir, path);
+        if (access(buf, F_OK) == 0) { free(imp_dir); return strdup(buf); }
+        free(imp_dir);
+    }
+    return resolve_import_path(base_dir, path);
+}
+
+static char* resolve_import_path(const char *base_dir, const char *path) {
+    if (base_dir) {
+        char buf[8200];
+        snprintf(buf, sizeof(buf), "%s/%s", base_dir, path);
+        if (access(buf, F_OK) == 0) return strdup(buf);
+    }
+    if (access(path, F_OK) == 0) return strdup(path);
+    char buf[8200];
+    snprintf(buf, sizeof(buf), "lib/%s", path);
+    if (access(buf, F_OK) == 0) return strdup(buf);
+    /* 曾经这里还有一条 "lib/extlib/<file>" -> 逐个试子目录 的回退。
+       它让 32 条根本不存在的路径也能解析成功，源码里因此积累了 71 处
+       写着 lib/extlib/json.bs 而真实文件在 lib/extlib/format/json.bs 的 import。
+       重组时已把这些路径全部显式改写，回退随之删除：import 路径必须字面存在。 */
+    return NULL;
+}
+
+/* 循环导入检测: 检查当前路径是否已在 visited 中（已导入过） */
+static bool check_circular(ImportSet *visited, const char *current_path, const char *base_dir) {
+    (void)base_dir;
+    return import_set_contains(visited, current_path);
+}
+
+/* 合并导入：解析并合并所有 import 声明 */
+static int merge_imports(ASTNode *prog, const char *base_dir) {
+    ImportSet *visited = import_set_create();
+    ParserState saved = save_parser_state();
+    int result = 0;
+
+    for (int i = 0; i < prog->child_count; i++) {
+        if (!prog->children[i] || prog->children[i]->type != AST_IMPORT) continue;
+        ASTNode *imp = prog->children[i];
+        if (imp->child_count < 1 || imp->children[0]->type != AST_LITERAL_EXPR) continue;
+
+        const char *path = imp->children[0]->token.lexeme;
+
+        /* 解析路径：先相对引用文件自身目录，再回退主文件目录/cwd/lib */
+        char *full_path = resolve_import_path_from(imp->source_file, base_dir, path);
+        if (!full_path) {
+            bscc_error(saved.ctx, imp->line, imp->col, "找不到导入文件: %s", path);
+            result = -1; prog->children[i] = NULL; continue;
+        }
+
+        /* 去重/循环检测：以解析后的规范路径为准，避免同一文件经不同
+           字面路径（如 "hub_header.bs" 与 "L1-base/hub_header.bs"）被重复合并 */
+        if (import_set_contains(visited, full_path)) {
+            ast_free(imp);
+            prog->children[i] = NULL;
+            free(full_path);
+            continue;
+        }
+
+        /* 读取文件 */
+        char *source = bscc_read_file(full_path);
+        if (!source) {
+            bscc_error(saved.ctx, imp->line, imp->col, "无法读取导入文件: %s", full_path);
+            free(full_path); result = -1; prog->children[i] = NULL; continue;
+        }
+
+        /* 解析导入文件 */
+        CompilerContext import_ctx = {0};
+        import_ctx.source = source;
+        import_ctx.source_len = (int)strlen(source);
+        import_ctx.filename = full_path;
+        current_source_file = intern_source_file(full_path);
+
+        ParserState saved2 = save_parser_state();
+        parser_ctx = &import_ctx;
+        lexer_init(&import_ctx);
+        current_token = lexer_next_token(&import_ctx);
+        peek_token = lexer_next_token(&import_ctx);
+        while (check_token(TOK_NEWLINE)) { next_token(); if (check_token(TOK_EOF)) break; }
+
+        ASTNode *imported = new_ast_node(AST_PROGRAM, current_token);
+        while (!check_token(TOK_EOF)) {
+            ASTNode *s = parse_stmt();
+            if (s) add_child(imported, s); else next_token();
+            while (check_token(TOK_NEWLINE)) next_token();
+        }
+        restore_parser_state(saved2);
+        current_source_file = intern_source_file(saved.ctx->filename);
+
+        /* 合并导入文件解析产生的错误到主上下文，避免静默吞掉 import 文件的
+           语法/词法错误（否则残缺 AST 会进入语义/代码生成阶段，以难以理解的
+           底层 C 错误如缺失 '}'、static 冲突等形式爆发） */
+        if (import_ctx.error_count > 0) {
+            for (int e = 0; e < import_ctx.error_count && saved.ctx->error_count < MAX_ERRORS; e++) {
+                if (import_ctx.errors[e]) {
+                    saved.ctx->errors[saved.ctx->error_count++] = import_ctx.errors[e];
+                    import_ctx.errors[e] = NULL;
+                }
+            }
+            import_ctx.error_count = 0;
+            result = -1;
+        }
+
+        /* 插入导入的子节点 */
+        int n_imp = imported->child_count;
+        if (n_imp > 0) {
+            const char *alias = NULL;
+            if (imp->child_count >= 2 && imp->children[1]->type == AST_IDENT_EXPR)
+                alias = imp->children[1]->token.lexeme;
+            if (alias) {
+                for (int j = 0; j < n_imp; j++) {
+                    ASTNode *child = imported->children[j];
+                    if (child->child_count > 0) {
+                        ASTNode *name_node = child->children[0];
+                        if (name_node->type == AST_IDENT_EXPR && name_node->token.lexeme) {
+                            char prefixed[MAX_TOKEN_LEN * 2 + 1];
+                            snprintf(prefixed, sizeof(prefixed), "%s_%s", alias, name_node->token.lexeme);
+                            size_t plen = strlen(prefixed);
+                            if (plen >= MAX_TOKEN_LEN) plen = MAX_TOKEN_LEN - 1;
+                            memcpy(name_node->token.lexeme, prefixed, plen);
+                            name_node->token.lexeme[plen] = '\0';
+                        }
+                    }
+                }
+            }
+            for (int j = 0; j < n_imp; j++) {
+                ASTNode *child = imported->children[j];
+                add_child(prog, child);
+            }
+        }
+
+        import_set_add(visited, full_path);
+        free(source); free(full_path);
+        imported->child_count = 0;
+        ast_free(imported);
+    }
+
+    /* 压缩子节点数组（移除 NULL） */
+    int write = 0;
+    for (int i = 0; i < prog->child_count; i++) {
+        if (prog->children[i]) {
+            prog->children[write++] = prog->children[i];
+        }
+    }
+    prog->child_count = write;
+
+    import_set_free(visited);
+    restore_parser_state(saved);
+    return result;
+}
+
+
+ /* ================================================================
+ * 语义分析 (Semantic)
+ * ================================================================ */
+
+/* 语义错误定位：把 AST 节点自身的 source_file 传给 bscc_error，
+   使 import 文件的错误能正确定位到原文件（而非主文件） */
+static void bscc_sem_error(CompilerContext *ctx, int line, int col, const char *srcfile, const char *fmt, ...);
+
+static const char* bs_type_to_c(const char *t);
+
+static CompilerContext *sem_ctx = NULL;
+static SymbolTable *sem_scope = NULL;
+static int sem_loop_depth = 0;
+static int sem_in_function = 0;
+static const char *sem_return_type = NULL;
+static int sem_has_return = 0;
+
+/* 互递归检测 */
+#define MAX_RECURSION_STACK 256
+static const char *sem_fn_stack[MAX_RECURSION_STACK];
+static int sem_fn_stack_depth = 0;
+
+static void sem_fn_enter(const char *name) {
+    if (sem_fn_stack_depth < MAX_RECURSION_STACK)
+        sem_fn_stack[sem_fn_stack_depth++] = name;
+}
+
+static void sem_fn_leave(void) {
+    if (sem_fn_stack_depth > 0) sem_fn_stack_depth--;
+}
+
+static int sem_fn_is_analyzing(const char *name) {
+    for (int i = 0; i < sem_fn_stack_depth; i++)
+        if (strcmp(sem_fn_stack[i], name) == 0) return 1;
+    return 0;
+}
+
+/* 所有权/借用跟踪 */
+#define MAX_BORROWS 64
+static const char *sem_borrow_vars[MAX_BORROWS];
+static bool sem_borrow_mut[MAX_BORROWS];
+static int sem_borrow_count = 0;
+
+static void sem_borrow_add(const char *name, bool is_mut) {
+    if (sem_borrow_count < MAX_BORROWS) {
+        sem_borrow_vars[sem_borrow_count] = name;
+        sem_borrow_mut[sem_borrow_count] = is_mut;
+        sem_borrow_count++;
+    }
+}
+
+static bool sem_borrow_has_mut(const char *name) {
+    for (int i = 0; i < sem_borrow_count; i++)
+        if (strcmp(sem_borrow_vars[i], name) == 0 && sem_borrow_mut[i]) return true;
+    return false;
+}
+
+static int sem_borrow_count_for(const char *name) {
+    int c = 0;
+    for (int i = 0; i < sem_borrow_count; i++)
+        if (strcmp(sem_borrow_vars[i], name) == 0) c++;
+    return c;
+}
+
+static void sem_borrow_clear(void) { sem_borrow_count = 0; }
+
+/* 移动语义跟踪 (SAL string move) */
+#define MAX_MOVED 64
+static const char *sem_moved_vars[MAX_MOVED];
+static int sem_moved_count = 0;
+
+static void sem_mark_moved(const char *name) {
+    if (sem_moved_count < MAX_MOVED) {
+        sem_moved_vars[sem_moved_count++] = name;
+    }
+}
+
+static bool sem_is_moved(const char *name) {
+    for (int i = 0; i < sem_moved_count; i++)
+        if (strcmp(sem_moved_vars[i], name) == 0) return true;
+    return false;
+}
+
+static void sem_moved_clear(void) { sem_moved_count = 0; }
+
+/* sem_moved_reported removed (unused) */
+
+static unsigned sym_hash(const char *name) {
+    unsigned h = 0;
+    for (const char *p = name; *p; p++) { h = h * 31 + (unsigned char)*p; }
+    return h % SYM_HASH_SIZE;
+}
+
+static SymbolTable* create_scope(SymbolTable *parent) { SymbolTable *t = calloc(1, sizeof(SymbolTable)); if (!t) return NULL; t->parent = parent; return t; }
+
+static void free_scope_local(SymbolTable *t) {
+    if (!t) return;
+    for (int hi = 0; hi < SYM_HASH_SIZE; hi++) {
+        Symbol *s = t->symbols[hi];
+        while (s) { Symbol *nx = s->next; free(s->name); free(s->data_type); free(s->return_type);
+            if (s->param_types) { for (int i = 0; i < s->param_count; i++) free(s->param_types[i]); free(s->param_types); }
+            free(s); s = nx;
+        }
+    }
+    free(t);
+}
+
+void free_scope(SymbolTable *t) {
+    if (!t) return;
+    SymbolTable *cur = t;
+    while (cur) {
+        SymbolTable *parent = cur->parent;
+        for (int hi = 0; hi < SYM_HASH_SIZE; hi++) {
+            Symbol *s = cur->symbols[hi];
+            while (s) { Symbol *nx = s->next; free(s->name); free(s->data_type); free(s->return_type);
+                if (s->param_types) { for (int i = 0; i < s->param_count; i++) free(s->param_types[i]); free(s->param_types); }
+                free(s); s = nx;
+            }
+        }
+        free(cur);
+        cur = parent;
+    }
+}
+
+static Symbol* find_sym(SymbolTable *table, const char *name) {
+    unsigned h = sym_hash(name);
+    for (SymbolTable *t = table; t; t = t->parent)
+        for (Symbol *s = t->symbols[h]; s; s = s->next)
+            if (strcmp(s->name, name) == 0) return s;
+    return NULL;
+}
+
+static int add_sym(SymbolTable *table, const char *name, SymbolType type, const char *dt, int line, int col) {
+    unsigned h = sym_hash(name);
+    for (Symbol *s = table->symbols[h]; s; s = s->next) {
+        if (strcmp(s->name, name) == 0) {
+            /* 同作用域重复定义: 同名同类型非函数 → 报错 */
+            if (s->type == type && type != SYM_FUNCTION && line > 0 && s->line > 0) {
+                bscc_sem_error(sem_ctx, line, col, NULL, "[E0003] 符号 '%s' 在当前作用域已定义. 正确写法: 使用不同变量名", name);
+                return -1;
+            }
+            /* 函数重复定义: 不报错，允许重载 (与 frontend.bs 一致) */
+            if (s->type == SYM_FUNCTION && type == SYM_FUNCTION && line > 0 && s->line > 0) {
+                /* 静默覆盖，不报错 */
+            }
+            /* 不同类型或来自内部代码：静默覆盖 */
+            free(s->data_type);
+            s->data_type = strdup(dt);
+            if (!s->data_type) return -1;
+            s->line = line; s->col = col;
+            return 0;
+        }
+    }
+    Symbol *s = calloc(1, sizeof(Symbol));
+    if (!s) return -1;
+    s->name = strdup(name); if (!s->name) { free(s); return -1; }
+    s->type = type; s->data_type = strdup(dt);
+    if (!s->data_type) { free(s->name); free(s); return -1; }
+    s->line = line; s->col = col;
+    s->next = table->symbols[h]; table->symbols[h] = s;
+    return 0;
+}
+
+static const char* expr_type(ASTNode *e) {
+    if (!e) return "unknown";
+    switch (e->type) {
+        case AST_LITERAL_EXPR:
+            switch (e->token.type) {
+                case TOK_INTEGER: {
+                    /* 与 frontend.expr_type 对齐: 正值>U32MAX→U64, 负值<I32MIN→I64, 其余 I32。
+                       历史: 此处曾硬编码 return "I32", 致 bscc 对大字面量赋值漏检,
+                       而 bshost(frontend) 严格 —— 双后端诊断分歧的根因 */
+                    long long lv = strtoll(e->token.lexeme, NULL, 0);
+                    if (lv > 4294967295LL) return "U64";
+                    if (lv < -2147483648LL) return "I64";
+                    return "I32";
+                }
+                case TOK_FLOAT: {
+                    /* 检查 F32 后缀 */
+                    int slen = strlen(e->token.lexeme);
+                    if (slen > 0 && (e->token.lexeme[slen-1] == 'f' || e->token.lexeme[slen-1] == 'F'))
+                        return "F32";
+                    return "F64";
+                }
+                case TOK_STRING: return "string";
+                case TOK_BOOL: case TOK_TRUE: case TOK_FALSE: return "bool";
+                case TOK_NULL: return "Ptr"; default: return "unknown";
+            }
+        case AST_UNARY_EXPR: {
+            /* 一元负号 + 整数字面量: I64 取负后套用同一阈值 (与 frontend 对齐) */
+            if (e->child_count >= 1 && e->token.type == TOK_MINUS) {
+                ASTNode *c0 = e->children[0];
+                if (c0 && c0->type == AST_LITERAL_EXPR && c0->token.type == TOK_INTEGER) {
+                    long long nv = -strtoll(c0->token.lexeme, NULL, 0);
+                    if (nv > 4294967295LL) return "U64";
+                    if (nv < -2147483648LL) return "I64";
+                    return "I32";
+                }
+                return expr_type(c0);
+            }
+            if (e->child_count >= 1) return expr_type(e->children[0]);
+            return "unknown";
+        }
+        case AST_IDENT_EXPR: { Symbol *s = find_sym(sem_scope, e->token.lexeme); if (s && s->type == SYM_FUNCTION) return "Ptr"; /* 函数名非调用位置 = 函数地址（§6.5） */ return s ? s->data_type : "unknown"; }
+        case AST_BINARY_EXPR:
+            if (e->child_count >= 2) {
+                TokenType op = e->token.type;
+                if (op == TOK_EQ || op == TOK_NE || op == TOK_LT || op == TOK_GT ||
+                    op == TOK_LE || op == TOK_GE || op == TOK_AND || op == TOK_OR)
+                    return "Bool";
+                const char *l = expr_type(e->children[0]);
+                const char *r = expr_type(e->children[1]);
+                /* 数值运算返回更宽类型 */
+                if (l && r && strcmp(l, "unknown") != 0 && strcmp(r, "unknown") != 0) {
+                    int l_size = view_type_size(l);
+                    int r_size = view_type_size(r);
+                    if (l_size > 0 && r_size > 0) {
+                        bool l_float = (strcmp(l, "F32") == 0 || strcmp(l, "F64") == 0);
+                        bool r_float = (strcmp(r, "F32") == 0 || strcmp(r, "F64") == 0);
+                        if (l_float || r_float) return (l_size >= r_size) ? l : r;
+                        return (l_size >= r_size) ? l : r;
+                    }
+                }
+                return l;
+            }
+            return "unknown";
+        case AST_CALL_EXPR: { ASTNode *f = e->children[0]; if (f->type == AST_IDENT_EXPR) { if (strcmp(f->token.lexeme, "countof") == 0) return "I32"; Symbol *s = find_sym(sem_scope, f->token.lexeme); if (s) { if (s->type == SYM_TYPE) return s->data_type; return s->return_type ? s->return_type : "unknown"; } return "unknown"; } return "unknown"; }
+        case AST_TYPE_CAST: if (e->child_count >= 2) { ASTNode *tn = e->children[1]; if (tn->type == AST_TYPE_PTR || tn->type == AST_BORROW_TYPE) return ast_type_to_c(tn); return bs_type_to_c(tn->token.lexeme); } return "unknown";
+        case AST_VIEW_CONSTRUCT:
+            if (e->child_count >= 1 && e->children[0]->type == AST_TYPE_NAME)
+                return e->children[0]->token.lexeme;
+            return "unknown";
+        case AST_TABLE_LITERAL: return "Ptr";
+        case AST_FIELD_ACCESS:
+            return e->type_annotation ? e->type_annotation : "unknown";
+
+        case AST_SIZEOF_EXPR: {
+            if (e->child_count >= 1) {
+                ASTNode *type_node = e->children[0];
+                const char *tn = type_node->type == AST_TYPE_NAME ? type_node->token.lexeme :
+                                 type_node->type == AST_IDENT_EXPR ? type_node->token.lexeme : NULL;
+                if (tn && view_type_size(tn) < 0 && !is_view_type(tn)) {
+                    bscc_sem_error(sem_ctx, e->line, e->col, e->source_file, "sizeof 需要已知类型名, 得到 '%s'", tn);
+                }
+            }
+            return "I32";
+        }
+        case AST_OFFSET_OF_EXPR: {
+            if (e->child_count >= 2) {
+                ASTNode *type_node = e->children[0];
+                if (type_node->type == AST_TYPE_NAME) {
+                    const char *tn = type_node->token.lexeme;
+                    if (view_type_size(tn) < 0 && !is_view_type(tn)) {
+                        bscc_sem_error(sem_ctx, e->line, e->col, e->source_file, "offset_of 需要已知类型名, 得到 '%s'", tn);
+                    } else {
+                        ViewType *vt = view_table_find(&sem_ctx->view_table, tn);
+                        if (vt && e->children[1]->type == AST_IDENT_EXPR) {
+                            const char *fn = e->children[1]->token.lexeme;
+                            if (!view_find_field(vt, fn)) {
+                                bscc_sem_error(sem_ctx, e->line, e->col, e->source_file, "view '%s' 没有字段 '%s'", tn, fn);
+                            }
+                        }
+                    }
+                }
+            }
+            return "I32";
+        }
+
+         case AST_BORROW_EXPR: { const char *inner = e->child_count > 0 ? expr_type(e->children[0]) : "unknown"; static char borrow_buf[256]; snprintf(borrow_buf, 256, "&%s", inner); return borrow_buf; }
+        default: return "unknown";
+    }
+}
+
+
+/* 检查块中 return/break/continue 后的不可达代码 */
+static void check_unreachable(ASTNode *block) {
+    if (!block || block->type != AST_BLOCK) return;
+    ASTNodeType terminator = (ASTNodeType)-1;
+    for (int i = 0; i < block->child_count; i++) {
+        ASTNode *s = block->children[i];
+        if (terminator != (ASTNodeType)-1 && s) {
+            const char *kw = terminator == AST_RETURN_STMT ? "return" : "break/continue";
+            bscc_sem_error(sem_ctx, s->line, s->col, s->source_file, "[E0015] 不可达代码: 此语句位于 %s 之后, 永远不会执行", kw);
+        }
+        if (s && (s->type == AST_RETURN_STMT || s->type == AST_BREAK_STMT || s->type == AST_CONTINUE_STMT))
+            terminator = s->type;
+    }
+}
+
+/* ---- 诊断辅助: 操作数是否视图类型（fnptr/内建/数值/字符串除外） ---- */
+static int is_view_operand(const char *t) {
+    if (!t || strcmp(t, "unknown") == 0) return 0;
+    if (is_fnptr_type(t)) return 0;
+    if (is_numeric_type(t)) return 0;
+    if (strcmp(t, "Ptr") == 0 || strcmp(t, "Ptr32") == 0 || strcmp(t, "char*") == 0 ||
+        strcmp(t, "string") == 0 || strcmp(t, "Args") == 0 || strcmp(t, "char**") == 0 ||
+        strcmp(t, "Void") == 0 || strcmp(t, "void") == 0 || strcmp(t, "void*") == 0 ||
+        strcmp(t, "bool") == 0) return 0;
+    return is_view_type(t);
+}
+/* 整数类型的位移位宽; 非整数返回 0（不参与移位宽度诊断） */
+static int int_bit_width(const char *t) {
+    if (!t) return 0;
+    if (strcmp(t, "I8") == 0 || strcmp(t, "U8") == 0 || strcmp(t, "signed char") == 0 || strcmp(t, "unsigned char") == 0) return 8;
+    if (strcmp(t, "I16") == 0 || strcmp(t, "U16") == 0 || strcmp(t, "short") == 0 || strcmp(t, "unsigned short") == 0) return 16;
+    if (strcmp(t, "I32") == 0 || strcmp(t, "U32") == 0 || strcmp(t, "int") == 0 || strcmp(t, "unsigned int") == 0) return 32;
+    if (strcmp(t, "I64") == 0 || strcmp(t, "U64") == 0 || strcmp(t, "long long") == 0 || strcmp(t, "unsigned long long") == 0) return 64;
+    return 0;
+}
+
+static void check_expr(ASTNode *n) {
+    if (!n) return;
+    switch (n->type) {
+        case AST_BINARY_EXPR: if (n->child_count >= 2) {
+            check_expr(n->children[0]); check_expr(n->children[1]);
+            ASTNode *L = n->children[0], *R = n->children[1];
+            TokenType bop = n->token.type;
+            /* [E1014] 视图是值类型，没有"空"的概念，也不可整体比较（规范 §3.5.4） */
+            if (bop == TOK_EQ || bop == TOK_NE) {
+                const char *lt = expr_type(L), *rt = expr_type(R);
+                int lv = is_view_operand(lt), rv = is_view_operand(rt);
+                int r_is_null_lit = (R->type == AST_LITERAL_EXPR && R->token.type == TOK_NULL);
+                int r_is_int_lit = (R->type == AST_LITERAL_EXPR && R->token.type == TOK_INTEGER);
+                int l_is_null_lit = (L->type == AST_LITERAL_EXPR && L->token.type == TOK_NULL);
+                int l_is_int_lit = (L->type == AST_LITERAL_EXPR && L->token.type == TOK_INTEGER);
+                if ((lv && (rv || r_is_null_lit || r_is_int_lit)) ||
+                    (rv && (l_is_null_lit || l_is_int_lit))) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                        "[E1014] 视图类型 '%s' 不能参与 ==/!= 比较: 视图是值类型没有空语义. 改法: 对指针参数用 ptr == null; 对视图字段逐个比较; 判 union 槽未绑定用字段判空(如 p.fn == 0)",
+                        lv ? lt : rt);
+                }
+            }
+            /* [E1018] 常量移位量越界: 编译期错误（规范 §11.3，trap 语义只适用于变量移位量） */
+            if ((bop == TOK_SHL || bop == TOK_SHR) &&
+                R->type == AST_LITERAL_EXPR && R->token.type == TOK_INTEGER) {
+                long long sh = R->token.value.int_val;
+                int w = int_bit_width(expr_type(L));
+                if (w > 0 && sh >= w) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                        "[E1018] 移位量 %lld 超出左操作数类型 '%s' 的位宽 %d. 改法: 需要 64 位位移时显式写 (x as U64) << n",
+                        sh, expr_type(L), w);
+                }
+            }
+            break; }
+        case AST_IDENT_EXPR:
+            if (strcmp(n->token.lexeme, "_") == 0) break;
+            if (!find_sym(sem_scope, n->token.lexeme)) {
+                /* 专项: 表达式位置的 'when' — 语言无 when 表达式 (双端一致) */
+                if (strcmp(n->token.lexeme, "when") == 0) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E0004] 不支持 when 表达式。改法: 先声明 let mut x: T = 默认值, 再用 when 条件: x = 分支A else: x = 分支B 两步赋值");
+                    break;
+                }
+                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1005] 未定义的标识符 '%s': 变量或函数未声明. 若是扩展库函数, 需先 import 对应模块; 若是局部变量, 需先用 let 声明", n->token.lexeme);
+            } else if (sem_is_moved(n->token.lexeme)) {
+                /* [E1006] 移动后使用: 在表达式访问的唯一路径上检查, 避免 check_stmt 重复遍历导致双报 */
+                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1006] 变量 '%s' 已被移动: 赋值后原变量失效. 字符串使用移动语义", n->token.lexeme);
+            }
+            if (!n->type_annotation) {
+                Symbol *s = find_sym(sem_scope, n->token.lexeme);
+                if (s) { n->type_annotation = strdup(s->data_type); if (!n->type_annotation) return; }
+            }
+            break;
+        case AST_CALL_EXPR:
+            for (int i = 1; i < n->child_count; i++) check_expr(n->children[i]);
+            {
+                ASTNode *f = n->children[0];
+                if (f->type == AST_IDENT_EXPR && strcmp(f->token.lexeme, "countof") == 0) {
+                    /* v0.5.0 内建 countof: 编译期行数，实参必须是静态表全局名 */
+                    ASTNode *arg = n->child_count >= 2 ? n->children[1] : NULL;
+                    Symbol *ts = (arg && arg->type == AST_IDENT_EXPR) ? find_sym(sem_scope, arg->token.lexeme) : NULL;
+                    if (!ts || !ts->is_table) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1024] countof 实参必须是静态表全局名. 改法: 先声明 let 表名: [视图名; _] = [...], 再 countof(表名)");
+                    } else {
+                        if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
+                        n->type_annotation = strdup("I32");
+                        if (!n->type_annotation) return;
+                        n->token.value.int_val = ts->table_count;
+                    }
+                    break;
+                }
+                if (f->type == AST_IDENT_EXPR) {
+                    Symbol *s = find_sym(sem_scope, f->token.lexeme);
+                    /* [E1005] 未定义函数调用: 禁止隐式外部函数声明（规范 §13.4, bug 7.4/幻影调用链接期才爆的根因） */
+                    if (!s) {
+                        bscc_sem_error(sem_ctx, f->line, f->col, f->source_file,
+                            "[E1005] 未定义的函数 '%s': 全项目(含 import 闭包与 runtime.bs)无此声明. 幻影 API 改法: 检索确认实际函数名; 跨模块函数需先 import 其定义模块",
+                            f->token.lexeme);
+                    } else
+                    if (s && s->type != SYM_TYPE) {
+                        /* 重分析同一节点时先释放旧标注，避免覆盖泄漏（LSP 长驻场景） */
+                        if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
+                        n->type_annotation = strdup(s->return_type ? s->return_type : "Void"); if (!n->type_annotation) return;
+                        /* 禁止 free(string): 检查函数名为 free 且参数为 string 类型 */
+                        if ((strcmp(f->token.lexeme, "free") == 0 || strcmp(f->token.lexeme, "hub_free") == 0) && n->child_count >= 2) {
+                            ASTNode *arg = n->children[1];
+                            /* 仅当参数是直接为 string 变量（无 as Ptr 转换）时禁止 */
+                            if (arg->type == AST_IDENT_EXPR) {
+                                const char *arg_type = expr_type(arg);
+                                if (arg_type && (strcmp(arg_type, "string") == 0 || strcmp(arg_type, "char*") == 0)) {
+                                    char _emsg[6208];
+                                    int _en = snprintf(_emsg, sizeof(_emsg), "[E1003] 不能 free string 变量 '%s': string 由编译器自动管理内存. 若需手动释放, 请先用 '%s as Ptr' 转换为裸指针", arg->token.lexeme, arg->token.lexeme);
+                                    if (_en < 0 || (size_t)_en >= sizeof(_emsg)) {
+                                        /* 标识符超长时截断展示，保证诊断仍可用 */
+                                        _emsg[sizeof(_emsg) - 1] = '\0';
+                                    }
+                                    bscc_sem_error(sem_ctx, arg->line, arg->col, arg->source_file, _emsg);
+                                }
+                            }
+                        }
+                        /* 互递归检测: 如果函数体内调用自身或形成循环 */
+                        if (strcmp(f->token.lexeme, "main") != 0 && sem_fn_is_analyzing(f->token.lexeme)) {
+                            /* 允许直接递归，但检测间接互递归 */
+                            if (sem_fn_stack_depth > 1 && sem_fn_stack[sem_fn_stack_depth - 1] != f->token.lexeme) {
+                                /* 构建调用链消息 */
+                                char chain[1024] = "";
+                                for (int si = 0; si < sem_fn_stack_depth; si++) {
+                                    if (si > 0) strcat(chain, " → ");
+                                    strcat(chain, sem_fn_stack[si]);
+                                }
+                                strcat(chain, " → ");
+                                strcat(chain, f->token.lexeme);
+                                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1011] 检测到互递归调用: %s. 互递归可能导致无限代码生成, 请使用单层递归或循环替代", chain);
+                            }
+                        }
+                        /* print 家族类型引导 (LLM 高频陷阱, 双端对齐 frontend) */
+                        if ((strcmp(f->token.lexeme, "print") == 0 || strcmp(f->token.lexeme, "println") == 0) && n->child_count >= 2) {
+                            const char *pt0 = expr_type(n->children[1]);
+                            if (pt0[0]=='I' || pt0[0]=='U' || pt0[0]=='F' || strcmp(pt0,"Bool")==0)
+                                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1002] %s() 只接受 string 实参 (传入 %s)。改法: 整型用 print_int(x); 字符串化用 print(hub_string(x)); 浮点用 print(hub_stringf(x))", f->token.lexeme, pt0);
+                        }
+                        /* 参数数量检查: builtin 有签名(param_count>0)同样纳入
+                         * (对齐 frontend —— core extern 参数个数漏检修复) */
+                        if (s->param_count > 0) {
+                            int arg_count = n->child_count - 1;
+                            int min_args = s->param_count;
+                            if (s->is_variadic) min_args--;  /* 可变参数函数: 最后一个参数是 ... */
+                            bool ok = s->is_variadic ? (arg_count >= min_args) : (arg_count == min_args);
+                            if (!ok)
+                                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E0006] 函数 '%s' 期望 %s %d 个参数, 但传入了 %d 个. 改法: 检查函数调用参数个数",
+                                    f->token.lexeme,
+                                    s->is_variadic ? "至少" : "恰好",
+                                    min_args, arg_count);
+                            /* 参数类型检查 (仅警告; builtin 收窄 —— 与 frontend 对齐,
+                             * 待 lib/compiler 源清偿 I32→U8 债后再全开) */
+                            if (ok && s->param_types && !s->is_builtin) {
+                                int check_count = s->is_variadic ? min_args : arg_count;
+                                for (int ai = 0; ai < check_count && ai < arg_count; ai++) {
+                                    ASTNode *arg = n->children[ai + 1];
+                                    const char *arg_type = expr_type(arg);
+                                    const char *param_type = s->param_types[ai];
+                                    if (strcmp(arg_type, "unknown") == 0 || strcmp(param_type, "unknown") == 0) continue;
+                                    const char *ca = bs_type_to_c(arg_type);
+                                    const char *cp = bs_type_to_c(param_type);
+                                    if (strcmp(ca, cp) == 0) continue;
+                                    /* null 可传给指针类型 */
+                                    if (strcmp(arg_type, "Ptr") == 0 && strstr(cp, "char*")) continue;
+                                    /* 整数字面量可传给整数类型 */
+                                    if (arg->type == AST_LITERAL_EXPR && arg->token.type == TOK_INTEGER) {
+                                        if (strstr(cp, "int") || strstr(cp, "char") || strstr(cp, "short") || strstr(cp, "long"))
+                                            continue;
+                                    }
+                                    bscc_sem_error(sem_ctx, arg->line, arg->col, arg->source_file, "函数 '%s' 的第 %d 个参数类型不匹配: 期望 %s, 传入 %s. 请使用 'as' 显式转换",
+                                        f->token.lexeme, ai + 1, param_type, arg_type);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        case AST_BORROW_EXPR:
+            if (n->child_count > 0) {
+                ASTNode *inner = n->children[0];
+                if (inner->type == AST_IDENT_EXPR) {
+                    if (!find_sym(sem_scope, inner->token.lexeme))
+                        bscc_sem_error(sem_ctx, inner->line, inner->col, inner->source_file, "未定义的标识符: %s", inner->token.lexeme);
+                    bool is_mut = n->child_count > 1 && n->children[1]->type == AST_MUT;
+                    if (is_mut && sem_borrow_count_for(inner->token.lexeme) > 0)
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "不能可变借用 '%s'，已有活跃借用存在", inner->token.lexeme);
+                    if (!is_mut && sem_borrow_has_mut(inner->token.lexeme))
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "不能不可变借用 '%s'，已有可变借用存在", inner->token.lexeme);
+                    sem_borrow_add(inner->token.lexeme, is_mut);
+                } else {
+                    check_expr(inner);
+                }
+            }
+            break;
+        case AST_FIELD_ACCESS: {
+            if (n->child_count >= 2) {
+                check_expr(n->children[0]);
+                const char *base_type = expr_type(n->children[0]);
+                if (base_type && strcmp(base_type, "unknown") != 0) {
+                    ViewType *vt = view_table_find(&sem_ctx->view_table, base_type);
+                    if (vt) {
+                        const char *field_name = n->children[1]->token.lexeme;
+                        ViewField *vf = view_find_field(vt, field_name);
+                        if (vf) {
+                            n->type_annotation = strdup(vf->type); if (!n->type_annotation) return;
+                        } else {
+                            char avail_hint[1024]; avail_hint[0] = '\0';
+                            for (int k = 0; k < vt->field_count; k++) {
+                                if (k > 0) strcat(avail_hint, ", ");
+                                strcat(avail_hint, vt->fields[k].name);
+                                strcat(avail_hint, ": ");
+                                strcat(avail_hint, vt->fields[k].type);
+                            }
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view '%s' 没有字段 '%s'. 可用字段: %s", base_type, field_name, avail_hint);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case AST_VIEW_CONSTRUCT: {
+            for (int i = 1; i < n->child_count; i += 2) {
+                if (i + 1 < n->child_count) check_expr(n->children[i + 1]);
+            }
+            /* 校验字段完整性: 所有字段必须提供，不允许多余字段 */
+            if (n->child_count >= 1 && n->children[0]->type == AST_TYPE_NAME) {
+                const char *vtype = n->children[0]->token.lexeme;
+                ViewType *vt = view_table_find(&sem_ctx->view_table, vtype);
+                if (vt) {
+                    /* 收集提供的字段名 */
+                    int provided = 0;
+                    const char *provided_names[64];
+                    for (int i = 1; i + 1 < n->child_count; i += 2) {
+                        if (n->children[i]->type == AST_IDENT_EXPR && provided < 64)
+                            provided_names[provided++] = n->children[i]->token.lexeme;
+                    }
+                    /* 检查缺失字段 */
+                    for (int i = 0; i < vt->field_count; i++) {
+                        bool found = false;
+                        for (int j = 0; j < provided; j++) {
+                            if (strcmp(vt->fields[i].name, provided_names[j]) == 0) { found = true; break; }
+                        }
+                        if (!found) {
+                            /* 构建正确写法提示 */
+                            char fields_hint[2048]; fields_hint[0] = '\0';
+                            for (int k = 0; k < vt->field_count; k++) {
+                                if (k > 0) strcat(fields_hint, ", ");
+                                strcat(fields_hint, vt->fields[k].name);
+                                strcat(fields_hint, ": ...");
+                            }
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view 构造缺少字段 '%s.%s'. 需要提供所有字段. 正确写法: %s { %s }", vtype, vt->fields[i].name, vtype, fields_hint);
+                        }
+                    }
+                    /* 检查多余字段 */
+                    for (int j = 0; j < provided; j++) {
+                        bool found = false;
+                        for (int i = 0; i < vt->field_count; i++) {
+                            if (strcmp(vt->fields[i].name, provided_names[j]) == 0) { found = true; break; }
+                        }
+                        if (!found) {
+                            char avail_hint[1024]; avail_hint[0] = '\0';
+                            for (int k = 0; k < vt->field_count; k++) {
+                                if (k > 0) strcat(avail_hint, ", ");
+                                strcat(avail_hint, vt->fields[k].name);
+                            }
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view '%s' 没有字段 '%s'. 可用字段: %s", vtype, provided_names[j], avail_hint);
+                        }
+                    }
+                    /* 检查字段类型匹配 */
+                    for (int i = 1; i + 1 < n->child_count; i += 2) {
+                        if (n->children[i]->type != AST_IDENT_EXPR) continue;
+                        const char *fname = n->children[i]->token.lexeme;
+                        ASTNode *fval = n->children[i + 1];
+                        ViewField *vf = view_find_field(vt, fname);
+                        if (!vf) continue;
+                        const char *val_type = expr_type(fval);
+                        if (strcmp(val_type, "unknown") == 0) continue;
+                        const char *fc = bs_type_to_c(vf->type);
+                        const char *vc = bs_type_to_c(val_type);
+                        /* 类型化函数指针字段 (v0.3.0): 绑定具名函数并按签名校验, 0 = 空 */
+                        if (is_fnptr_type(vf->type)) {
+                            if (fval->type == AST_LITERAL_EXPR && fval->token.type == TOK_INTEGER)
+                                continue; /* p.f = 0 */
+                            if (fval->type == AST_IDENT_EXPR) {
+                                Symbol *fs = find_sym(sem_scope, fval->token.lexeme);
+                                if (fs && fs->type == SYM_FUNCTION) {
+                                    const char *fsig = fnptr_sig_of_function(fs);
+                                    if (fsig && strcmp(fsig, vf->type) == 0) continue;
+                                    bscc_sem_error(sem_ctx, fval->line, fval->col, fval->source_file,
+                                        "[E1021] view '%s' 函数指针字段 '%s' 签名不匹配: 字段签名 %s, 函数签名 %s. 参数个数/类型/返回类型必须逐一相等",
+                                        vtype, fname, vf->type, fsig ? fsig : "?");
+                                    continue;
+                                }
+                                bscc_sem_error(sem_ctx, fval->line, fval->col, fval->source_file,
+                                    "view '%s' 函数指针字段 '%s' 只能绑定具名函数或 0 (不能绑定 'as Ptr' 取址)", vtype, fname);
+                                continue;
+                            }
+                        }
+                        if (strcmp(fc, vc) == 0) continue;
+                        /* null 可赋值给指针类型 */
+                        if (strcmp(val_type, "Ptr") == 0 && strstr(fc, "char*")) continue;
+                        /* 整数字面量可赋值给整数类型 */
+                        if (fval->type == AST_LITERAL_EXPR && fval->token.type == TOK_INTEGER) {
+                            if (strstr(fc, "int") || strstr(fc, "char") || strstr(fc, "short") || strstr(fc, "long"))
+                                continue;
+                        }
+                        bscc_sem_error(sem_ctx, fval->line, fval->col, fval->source_file, "view '%s' 字段 '%s' 类型不匹配: 期望 %s, 传入 %s. 请使用 'as' 显式转换",
+                            vtype, fname, vf->type, val_type);
+                    }
+                }
+            }
+            break;
+        }
+
+        case AST_TABLE_LITERAL:
+            for (int i = 0; i < n->child_count; i++) check_expr(n->children[i]);
+            break;
+
+        case AST_TYPE_CAST: if (n->child_count > 0) { check_expr(n->children[0]);
+            /* 禁止的类型转换检查 */
+            if (n->child_count >= 2) {
+                ASTNode *src_expr = n->children[0];
+                ASTNode *target_type = n->children[1];
+                const char *src_t = expr_type(src_expr);
+                const char *tgt_t = NULL;
+                if (target_type->type == AST_TYPE_PTR || target_type->type == AST_BORROW_TYPE) {
+                    tgt_t = ast_type_to_c(target_type);
+                } else {
+                    tgt_t = bs_type_to_c(target_type->token.lexeme);
+                }
+                if (target_type->type == AST_TYPE_PTR || target_type->type == AST_TYPE_NAME || target_type->type == AST_BORROW_TYPE) {
+                /* [E1015] 整数(含 0) as ViewType 一律禁止: NULL 视图实参不存在（规范 §3.5, bug 11.4 根因） */
+                if (is_view_operand(tgt_t) && int_bit_width(src_t) > 0) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                        "[E1015] 禁止的转换: 整数类型 '%s' 不能转换为视图 '%s'. 视图参数必须有真实对象; 传空指针请改用 Ptr 形参 (0 as Ptr)",
+                        src_t, target_type->token.lexeme);
+                }
+                /* [E1017] 非零整数字面量 as Ptr: 值/指针语义混用（规范 §3.5 rule 4, bug 3.5/10.2/11.3 三轮根因） */
+                int tgt_is_ptr = (target_type->type == AST_TYPE_NAME && strcmp(target_type->token.lexeme, "Ptr") == 0);
+                if (tgt_is_ptr && src_expr->type == AST_LITERAL_EXPR && src_expr->token.type == TOK_INTEGER &&
+                    src_expr->token.value.int_val != 0) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                        "[E1017] 非零整数字面量不能转为 Ptr: 切片/缓冲区按地址读取会段错误. 改法: 值语义写入用 slice_wbyte; 需存数值先 ptr_alloc 写入再传指针");
+                }
+                /* [E1001] 32 位及以下整数 as Ptr 必须先链式 as I64（规范 §3.5 rule 4, 编译器强制）
+                   整数字面量源不参与本规则: 0 豁免, 非零字面量由 E1017 定向诊断 */
+                if (tgt_is_ptr && int_bit_width(src_t) > 0 && int_bit_width(src_t) < 64 &&
+                    !(src_expr->type == AST_LITERAL_EXPR && src_expr->token.type == TOK_INTEGER)) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                        "[E1001] 禁止的转换: %s 不能直接转 Ptr. 改法: 先 (x as I64) as Ptr（0 as Ptr 空指针除外）", src_t);
+                }
+                }
+                /* Bool -> Ptr: 禁止 */
+                if ((strcmp(src_t, "Bool") == 0 || strcmp(src_t, "bool") == 0) &&
+                    strstr(tgt_t, "*") != NULL) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: Bool 不能转换为指针类型 %s", tgt_t);
+                }
+                /* Void -> 任何类型: 禁止 */
+                if ((strcmp(src_t, "Void") == 0 || strcmp(src_t, "void") == 0) &&
+                    n->line > 0) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: Void 不能转换为其他类型");
+                }
+                /* Ptr -> Bool: 禁止 */
+                if (strstr(tgt_t, "bool") != NULL && strcmp(tgt_t, "bool") == 0 &&
+                    (strstr(bs_type_to_c(src_t), "*") != NULL || strcmp(src_t, "Ptr") == 0 || strcmp(src_t, "string") == 0)) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: 指针类型不能转换为 Bool");
+                }
+                /* Ptr -> string: 禁止（绕过 SAL 自动生命周期）。
+                   判定须用 BS 源类型名: string 与 Ptr 的 C 映射同为 char*, 在 C 层无法区分 */
+                if ((strcmp(src_t, "Ptr") == 0) &&
+                    target_type->type == AST_TYPE_NAME && strcmp(target_type->token.lexeme, "string") == 0) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: Ptr 不能转换为 string（绕过 SAL 生命周期）. 改法: 用 hub_from_cstr(p) 读取 C 字符串");
+                }
+                /* string -> 整数: 禁止（改用 hub_text_parse_int） */
+                if (strcmp(src_t, "string") == 0 && target_type->type == AST_TYPE_NAME) {
+                    const char *tl = target_type->token.lexeme;
+                    if ((tl[0]=='I' && (strcmp(tl,"I8")==0||strcmp(tl,"I16")==0||strcmp(tl,"I32")==0||strcmp(tl,"I64")==0)) ||
+                        (tl[0]=='U' && (strcmp(tl,"U8")==0||strcmp(tl,"U16")==0||strcmp(tl,"U32")==0||strcmp(tl,"U64")==0))) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: string 不能转换为整数类型 %s. 改法: 用 hub_text_parse_int(s, &out) 解析", tl);
+                    }
+                }
+                /* *ViewType -> string: 禁止（结构化指针不能当字符串使用） */
+                if (strcmp(tgt_t, "char*") == 0 && !strcmp(bs_type_to_c(src_t), "char*") &&
+                    src_t != NULL && src_t[0] != '\0' && src_t[0] != 'I' && src_t[0] != 'U' &&
+                    src_t[0] != 'F' && src_t[0] != 'B' && src_t[0] != 's' && src_t[0] != 'P' &&
+                    src_t[0] != 'V' && src_t[0] != 'A' && strcmp(src_t, "null") != 0) {
+                    /* View type pointer -> string: detect by checking if src is a view type */
+                    if (strcmp(src_t, "string") != 0) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: *%s 不能转换为 string（结构化指针不是字符串）", src_t);
+                    }
+                }
+                /* string -> *ViewType: 禁止（string 不是结构化布局） */
+                if (strcmp(src_t, "string") == 0 && tgt_t != NULL && tgt_t[0] != '\0' &&
+                    strcmp(tgt_t, "char*") != 0 && strstr(tgt_t, "*") != NULL) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: string 不能转换为指针类型（string 不是结构化布局）");
+                }
+                /* 指针 -> 浮点: 禁止 */
+                if ((strcmp(src_t, "Ptr") == 0 || strcmp(src_t, "string") == 0) &&
+                    (strcmp(tgt_t, "float") == 0 || strcmp(tgt_t, "double") == 0)) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1001] 禁止的类型转换: %s 不能转换为浮点类型", src_t);
+                }
+            }
+        } break;
+        case AST_DEREF_EXPR: if (n->child_count > 0) { check_expr(n->children[0]);
+            const char *pt = n->children[0]->type_annotation;
+            if (pt && strlen(pt) > 1 && pt[strlen(pt)-1] == '*') {
+                static char deref_buf[256];
+                size_t len = strlen(pt) - 1;
+                memcpy(deref_buf, pt, len);
+                deref_buf[len] = '\0';
+                n->type_annotation = strdup(deref_buf); if (!n->type_annotation) return;
+            } else {
+                n->type_annotation = pt ? strdup(pt) : strdup("unknown"); if (!n->type_annotation) return;
+            }
+        } break;
+        case AST_SIZEOF_EXPR: {
+            if (n->child_count >= 1) {
+                ASTNode *type_node = n->children[0];
+                const char *tn = (type_node->type == AST_TYPE_NAME) ? type_node->token.lexeme :
+                                 (type_node->type == AST_IDENT_EXPR) ? type_node->token.lexeme : NULL;
+                if (tn && strcmp(tn, "unknown") != 0) {
+                    if (view_type_size(tn) < 0 && !is_view_type(tn) && strcmp(tn, "unknown") != 0) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "sizeof 需要已知类型名, 得到 '%s'", tn);
+                    }
+                }
+            }
+            break;
+        }
+        case AST_OFFSET_OF_EXPR: {
+            if (n->child_count >= 2) {
+                ASTNode *type_node = n->children[0];
+                if (type_node->type == AST_TYPE_NAME) {
+                    const char *tn = type_node->token.lexeme;
+                    if (view_type_size(tn) < 0 && !is_view_type(tn)) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "offset_of 需要已知类型名, 得到 '%s'", tn);
+                    } else {
+                        ViewType *vt = view_table_find(&sem_ctx->view_table, tn);
+                        if (vt && n->children[1]->type == AST_IDENT_EXPR) {
+                            const char *fn = n->children[1]->token.lexeme;
+                            if (!view_find_field(vt, fn)) {
+                                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view '%s' 没有字段 '%s'", tn, fn);
+                            }
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        default: break;
+    }
+    const char *et = expr_type(n);
+    if (strcmp(et, "unknown") != 0) { n->type_annotation = strdup(et); if (!n->type_annotation) return; }
+}
+
+static void check_stmt(ASTNode *n) {
+    if (!n) return;
+    switch (n->type) {
+        case AST_LET_STMT:
+            if (n->child_count > 0) {
+                const char *vn = NULL;
+                for (int i = 0; i < n->child_count; i++)
+                    if (n->children[i]->type == AST_IDENT_EXPR) { vn = n->children[i]->token.lexeme; break; }
+                if (!vn) break;
+                const char *explicit_type = NULL;
+                ASTNode *table_type = NULL;
+                for (int i = 0; i < n->child_count; i++) {
+                    ASTNode *c = n->children[i];
+                    if (c->type == AST_TABLE_TYPE) {
+                        table_type = c; explicit_type = "Ptr"; break;
+                    }
+                    if (c->type == AST_TYPE_NAME) {
+                        explicit_type = c->token.lexeme; break;
+                    }
+                    if (c->type == AST_TYPE_PTR || c->type == AST_BORROW_TYPE) {
+                        explicit_type = ast_type_to_c(c); break;
+                    }
+                    if (c->type == AST_TYPE_FN) {
+                        /* v0.3.0: fn(...) 类型仅用于 view 字段 */
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                            "函数指针类型仅用于 view 字段 (v0.3.0 限制); 局部变量请经字段 p.stage(...) 直接调用或使用 Ptr32 兼容形态");
+                        explicit_type = "Ptr"; break;
+                    }
+                }
+                ASTNode *ie = NULL;
+                for (int i = 0; i < n->child_count; i++) {
+                    ASTNode *c = n->children[i];
+                    if ((c->type == AST_IDENT_EXPR && strcmp(c->token.lexeme, vn) == 0) ||
+                        c->type == AST_TYPE_NAME || c->type == AST_TYPE_PTR || c->type == AST_BORROW_TYPE || c->type == AST_TABLE_TYPE || c->type == AST_MUT)
+                        continue;
+                    ie = c; break;
+                }
+                if (ie) {
+                    check_expr(ie);
+                    /* v0.5.0 静态表: 行数/元素类型一致性校验 + is_table 登记（countof 实参资格） */
+                    if (table_type) {
+                        const char *elem_t = (table_type->child_count >= 1) ? table_type->children[0]->token.lexeme : NULL;
+                        int declared = (int)table_type->token.value.int_val;
+                        if (ie->type != AST_TABLE_LITERAL) {
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1023] 表类型 [T; N] 的初始化式必须是 [ ... ] 表字面量. 改法: let %s: [%s; _] = [ %s {…}, … ]", vn, elem_t ? elem_t : "视图名", elem_t ? elem_t : "视图名");
+                        } else {
+                            if (declared >= 0 && declared != ie->child_count) {
+                                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1023] 表 '%s' 声明行数 %d 与字面量行数 %d 不符. 改法: 改为 %d, 或写 _ 由字面量推导", vn, declared, ie->child_count, ie->child_count);
+                            }
+                            for (int i = 0; i < ie->child_count; i++) {
+                                ASTNode *el = ie->children[i];
+                                const char *el_t = (el->type == AST_VIEW_CONSTRUCT && el->child_count >= 1 && el->children[0]->type == AST_TYPE_NAME)
+                                                       ? el->children[0]->token.lexeme : NULL;
+                                if (!el_t || (elem_t && strcmp(el_t, elem_t) != 0)) {
+                                    bscc_sem_error(sem_ctx, el->line, el->col, el->source_file, "[E1022] 表 '%s' 第 %d 行元素类型 '%s' 与表元素类型 '%s' 不符. 改法: 每行都写成 %s { 全字段 }", vn, i + 1, el_t ? el_t : "非视图构造", elem_t ? elem_t : "?", elem_t ? elem_t : "视图名");
+                                }
+                            }
+                        }
+                    }
+                    /* 检测 string 移动语义: let b: string = a 会使 a 失效 */
+                    if (ie->type == AST_IDENT_EXPR && explicit_type && strcmp(explicit_type, "string") == 0) {
+                        const char *src_name = ie->token.lexeme;
+                        Symbol *src_sym = find_sym(sem_scope, src_name);
+                        if (src_sym && src_sym->type == SYM_VARIABLE && src_sym->data_type &&
+                            strcmp(src_sym->data_type, "string") == 0)
+                            sem_mark_moved(src_name);
+                    }
+                    const char *var_type = explicit_type ? explicit_type : expr_type(ie);
+                    if (!explicit_type) {
+                        /* 类型标注强制: 所有变量绑定必须显式标注类型 */
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "类型标注强制: let 语句必须显式标注类型. 正确写法: let %s: 类型 = 表达式, 例如: let %s: I32 = 42", vn, vn);
+                    }
+                    if (explicit_type) {
+                        const char *init_type = expr_type(ie);
+                        bool type_mismatch = strcmp(init_type, "unknown") != 0 &&
+                            strcmp(bs_type_to_c(init_type), bs_type_to_c(explicit_type)) != 0;
+                        /* null 可赋值给指针类型 */
+                        if (type_mismatch && strcmp(init_type, "Ptr") == 0 && strstr(bs_type_to_c(explicit_type), "char*") != NULL)
+                            type_mismatch = false;
+                        /* 函数指针值可赋给裸指针目标 (兼容) */
+                        if (type_mismatch && is_fnptr_type(init_type) &&
+                            strcmp(bs_type_to_c(explicit_type), "char*") == 0)
+                            type_mismatch = false;
+                        /* Ptr 可赋值给任何 view 类型（解引用初始化） */
+                        if (type_mismatch && explicit_type && is_view_type(explicit_type) &&
+                            (strcmp(init_type, "Ptr") == 0 || strcmp(init_type, "string") == 0 || strcmp(init_type, "char*") == 0))
+                            type_mismatch = false;
+                        /* 整数字面量可赋值给任意整数类型 */
+                        if (type_mismatch && ie->type == AST_LITERAL_EXPR && ie->token.type == TOK_INTEGER) {
+                            const char *et = explicit_type;
+                            if (strcmp(et,"I8")==0||strcmp(et,"I16")==0||strcmp(et,"I32")==0||strcmp(et,"I64")==0||
+                                strcmp(et,"U8")==0||strcmp(et,"U16")==0||strcmp(et,"U32")==0||strcmp(et,"U64")==0)
+                                type_mismatch = false;
+                        }
+                        if (type_mismatch)
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1008] 类型不匹配: 变量 '%s' 声明为 %s, 但初始化表达式类型为 %s. 请使用 'as' 显式转换, 例如: 表达式 as %s", vn, explicit_type, init_type, explicit_type);
+                    }
+                    n->type_annotation = strdup(var_type); if (!n->type_annotation) return;
+                    add_sym(sem_scope, vn, SYM_VARIABLE, var_type, n->line, n->col);
+                    /* 统一可变性: let 默认可变 (const 才不可变) */
+                    { Symbol *vs = find_sym(sem_scope, vn); if (vs) vs->is_mut = 1; }
+                    if (table_type && ie->type == AST_TABLE_LITERAL) {
+                        Symbol *ts = find_sym(sem_scope, vn);
+                        if (ts) { ts->is_table = 1; ts->table_count = ie->child_count; }
+                    }
+                } else {
+                    if (!explicit_type) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "类型标注强制: let 语句必须显式标注类型. 正确写法: let %s: 类型, 例如: let %s: I32", vn, vn);
+                    }
+                    n->type_annotation = strdup(explicit_type ? explicit_type : "unknown"); if (!n->type_annotation) return;
+                    add_sym(sem_scope, vn, SYM_VARIABLE, explicit_type ? explicit_type : "unknown", n->line, n->col);
+                    { Symbol *vs = find_sym(sem_scope, vn); if (vs) vs->is_mut = 1; }
+                }
+            } break;
+        case AST_CONST_DECL: if (n->child_count >= 2) {
+            /* 子节点: [IDENT, TYPE?(可选), VALUE] — 根据第二个子节点类型判断 */
+            const char *ctype = NULL;
+            if (n->child_count >= 3 && n->children[1]->type == AST_TYPE_NAME) {
+                /* 有显式类型标注 */
+                ctype = n->children[1]->token.lexeme;
+            } else {
+                /* 无类型标注，从字面量推断类型 */
+                ASTNode *val = n->children[n->child_count - 1];
+                ctype = infer_const_type(val);
+            }
+            add_sym(sem_scope, n->children[0]->token.lexeme, SYM_CONSTANT, ctype, n->line, n->col);
+        } break;
+        case AST_ASSIGN_STMT:
+            if (n->child_count >= 2) {
+                if (n->children[0]->type == AST_IDENT_EXPR && sem_borrow_count_for(n->children[0]->token.lexeme) > 0)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "不能赋值给 '%s': 已有活跃借用存在", n->children[0]->token.lexeme);
+                /* 统一可变性检查: const 绑定 / const 参数 / const 字段 均不可写 */
+                if (n->children[0]->type == AST_IDENT_EXPR) {
+                    Symbol *ts = find_sym(sem_scope, n->children[0]->token.lexeme);
+                    if (ts && ts->type == SYM_CONSTANT)
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能赋值给常量 '%s' (const 不可变)", n->children[0]->token.lexeme);
+                } else if (n->children[0]->type == AST_FIELD_ACCESS && n->children[0]->child_count >= 2) {
+                    ASTNode *base = n->children[0]->children[0];
+                    const char *fname = n->children[0]->children[1]->token.lexeme;
+                    if (base->type == AST_IDENT_EXPR) {
+                        Symbol *bs = find_sym(sem_scope, base->token.lexeme);
+                        if (bs && bs->type == SYM_CONSTANT) {
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能修改常量 '%s' 的字段 '%s' (const 不可变)", base->token.lexeme, fname);
+                        } else if (bs && bs->type == SYM_VARIABLE && !bs->is_mut) {
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能修改 '%s' 的字段 '%s': 参数声明为 const (不可变)", base->token.lexeme, fname);
+                        } else if (bs && bs->data_type) {
+                            ViewType *vt = view_table_find(&sem_ctx->view_table, bs->data_type);
+                            if (vt) {
+                                for (int fi = 0; fi < vt->field_count; fi++) {
+                                    if (strcmp(vt->fields[fi].name, fname) == 0) {
+                                        if (vt->fields[fi].is_const)
+                                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能修改 view '%s' 的只读字段 '%s' (const 字段)", bs->data_type, fname);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                check_expr(n->children[0]); check_expr(n->children[1]);
+                /* 检测 string 移动语义: b = a 会使 a 失效 */
+                if (n->children[1]->type == AST_IDENT_EXPR) {
+                    const char *src_name = n->children[1]->token.lexeme;
+                    Symbol *src_sym = find_sym(sem_scope, src_name);
+                    if (src_sym && src_sym->type == SYM_VARIABLE && src_sym->data_type &&
+                        strcmp(src_sym->data_type, "string") == 0 &&
+                        !sem_is_moved(src_name))
+                        sem_mark_moved(src_name);
+                }
+                const char *lt = expr_type(n->children[0]); const char *rt = expr_type(n->children[1]);
+                const char *clt = bs_type_to_c(lt); const char *crt = bs_type_to_c(rt);
+                if (strcmp(lt, "unknown") != 0 && strcmp(rt, "unknown") != 0 && strcmp(clt, crt) != 0) {
+                    if (is_fnptr_type(lt)) {
+                        /* 类型化函数指针字段赋值 (v0.3.0): p.f = 函数名 / 0 / 同签名 fn 值 */
+                        ASTNode *rhs = n->children[1];
+                        if (rhs->type == AST_LITERAL_EXPR && rhs->token.type == TOK_INTEGER) {
+                            /* p.f = 0 → 空实现 */
+                        } else if (is_fnptr_type(rt) && strcmp(rt, lt) == 0) {
+                            /* p.f = 同签名 fn 值 */
+                        } else if (rhs->type == AST_IDENT_EXPR) {
+                            Symbol *fs = find_sym(sem_scope, rhs->token.lexeme);
+                            if (fs && fs->type == SYM_FUNCTION) {
+                                const char *fsig = fnptr_sig_of_function(fs);
+                                if (fsig && strcmp(fsig, lt) == 0) {
+                                    /* 签名一致 */
+                                } else {
+                                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                                        "[E1021] 函数指针字段签名不匹配: 字段 %s, 函数 %s. 参数个数/类型/返回类型必须逐一相等",
+                                        lt, fsig ? fsig : "?");
+                                }
+                            } else {
+                                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                                    "函数指针字段只能绑定具名函数、同签名 fn 值或 0; 禁止 '%s as Ptr' 取址存入", rhs->token.lexeme);
+                            }
+                        } else {
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                                "函数指针字段 %s 只能绑定具名函数、同签名 fn 值或 0; 禁止 as Ptr 取址存入", lt);
+                        }
+                    } else if (is_fnptr_type(rt)) {
+                        /* 函数指针值赋给裸指针目标 (兼容: Ptr/Ptr32 显式取用) */
+                        if (strcmp(lt, "Ptr") == 0 || strcmp(lt, "Ptr32") == 0) {
+                            /* ok */
+                        } else {
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                                "[E1007] 类型不匹配: 函数指针类型 %s 不能赋给 %s", rt, lt);
+                        }
+                    } else {
+                        bool null_to_ptr = (strcmp(rt, "Ptr") == 0 && strstr(clt, "char*") != NULL);
+                        if (!null_to_ptr)
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1007] 类型不匹配: 赋值目标类型为 %s, 右侧表达式类型为 %s. 请使用 'as' 显式转换", lt, rt);
+                    }
+                }
+            } break;
+        case AST_FN_DECL:
+            sem_borrow_clear(); sem_moved_clear();
+            if (n->child_count >= 2) { ASTNode *nn = n->children[0]; if (nn->type == AST_IDENT_EXPR) { const char *fn = nn->token.lexeme; const char *rt = "void"; int bi = 1;
+            sem_fn_enter(fn);
+            for (int i = 1; i < n->child_count; i++) { if (n->children[i]->type == AST_TYPE_NAME) { rt = n->children[i]->token.lexeme; bi = i + 1; } else if (n->children[i]->type == AST_PARAM) bi = i + 1; }
+            int pc = 0; int has_variadic = 0; for (int i = 1; i < n->child_count; i++) if (n->children[i]->type == AST_PARAM) {
+                pc++;
+                for (int j = 0; j < n->children[i]->child_count; j++) if (n->children[i]->children[j]->type == AST_VARIADIC) { has_variadic = 1; break; }
+            }
+            char **pt = NULL; if (pc > 0) { pt = malloc(pc * sizeof(char*)); if (!pt) return; int idx = 0;
+                for (int i = 1; i < n->child_count; i++) if (n->children[i]->type == AST_PARAM) { const char *p = "unknown";
+                    for (int j = 0; j < n->children[i]->child_count; j++) if (n->children[i]->children[j]->type == AST_TYPE_NAME) { p = n->children[i]->children[j]->token.lexeme; break; }
+                    pt[idx] = strdup(p); if (!pt[idx]) return; idx++; } }
+                add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
+                Symbol *fs = find_sym(sem_scope, fn);
+                if (fs) { fs->param_count = pc; fs->param_types = pt; fs->return_type = strdup(rt); if (!fs->return_type) return; fs->is_variadic = has_variadic; }
+                SymbolTable *fs_scope = create_scope(sem_scope);
+                for (int i = 1; i < n->child_count; i++) if (n->children[i]->type == AST_PARAM && n->children[i]->child_count >= 1) {
+                    ASTNode *pn = NULL; const char *p = "unknown";
+                    bool param_const = false;
+                    for (int j = 0; j < n->children[i]->child_count; j++) {
+                        if (n->children[i]->children[j]->type == AST_IDENT_EXPR) { pn = n->children[i]->children[j]; }
+                        else if (n->children[i]->children[j]->type == AST_TYPE_NAME) { p = n->children[i]->children[j]->token.lexeme; }
+                        else if (n->children[i]->children[j]->type == AST_CONST_MARK) { param_const = true; }
+                    }
+                    if (!pn) continue;
+                    add_sym(fs_scope, pn->token.lexeme, SYM_VARIABLE, p, pn->line, pn->col);
+                    Symbol *ps2 = find_sym(fs_scope, pn->token.lexeme);
+                    if (ps2) ps2->is_mut = param_const ? 0 : 1; }
+                SymbolTable *ps = sem_scope; sem_scope = fs_scope; int pi = sem_in_function; sem_in_function = 1; const char *pr = sem_return_type; sem_return_type = rt; int prh = sem_has_return; sem_has_return = 0;
+                if (bi < n->child_count) check_stmt(n->children[bi]);
+                /* E0017 (与 BS 自举编译器 frontend.bs 对齐): 非 Void 函数缺少 return。
+                   仅当函数确有函数体(非 extern/前向声明)时才判定, 避免 extern 空体误报 */
+                if (bi < n->child_count && rt && strcmp(rt, "Void") != 0 && strcmp(rt, "void") != 0 && sem_has_return == 0)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E0017] 非 Void 函数缺少 return 语句. 改法: 在函数末尾添加 return 表达式, 例如: return 0");
+                sem_has_return = prh;
+                sem_scope = ps; sem_in_function = pi; sem_return_type = pr; free_scope_local(fs_scope);
+            sem_fn_leave();
+            } } break;
+        case AST_LOOP_STMT: {
+            sem_loop_depth++; sem_borrow_clear(); sem_moved_clear();
+            SymbolTable *ls = create_scope(sem_scope);
+            SymbolTable *save = sem_scope; sem_scope = ls;
+            if (n->child_count > 0) check_stmt(n->children[0]);
+            sem_scope = save; free_scope_local(ls);
+            sem_loop_depth--;
+        } break;
+        case AST_BREAK_STMT: if (sem_loop_depth <= 0) bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E0008] break语句必须在循环内部使用 改法: 将 break 移到 loop 块内部, 或改用 return 退出函数"); break;
+        case AST_CONTINUE_STMT: if (sem_loop_depth <= 0) bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E0009] continue语句必须在循环内部使用 改法: 将 continue 移到 loop 块内部, 或改用 break 跳出当前迭代"); break;
+        case AST_RETURN_STMT:
+            sem_has_return = 1;
+            if (!sem_in_function) bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E0010] return语句必须在函数内部使用 改法: 将 return 移到 fn 定义块内部, 或改用 break 退出循环");
+            else if (n->child_count > 0) {
+                check_expr(n->children[0]);
+                const char *et = expr_type(n->children[0]);
+                /* [E1016] 视图栈地址逃逸: return <view> as Ptr 返回栈帧局部/参数副本地址，悬垂（规范 §3.5 rule 13, bug 3.3/11.5 根因） */
+                ASTNode *re = n->children[0];
+                if (re->type == AST_TYPE_CAST && re->child_count >= 2) {
+                    ASTNode *tt = re->children[1];
+                    if (tt->type == AST_TYPE_NAME && strcmp(tt->token.lexeme, "Ptr") == 0) {
+                        ASTNode *sv = re->children[0];
+                        const char *st = expr_type(sv);
+                        if (is_view_operand(st) && (sv->type == AST_IDENT_EXPR || sv->type == AST_BORROW_EXPR)) {
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                                "[E1016] 悬垂返回: 'return %s as Ptr' 返回栈上视图 '%s' 的地址，调用方读取即悬垂. 改法: 返回堆拷贝 hub_*_clone(%s)",
+                                sv->type == AST_IDENT_EXPR ? sv->token.lexeme : "?", st,
+                                sv->type == AST_IDENT_EXPR ? sv->token.lexeme : "v");
+                        }
+                    }
+                }
+                if (sem_return_type && strcmp(sem_return_type, "Void") != 0 && strcmp(et, "unknown") != 0) {
+                    const char *expected_c = bs_type_to_c(sem_return_type);
+                    const char *actual_c = bs_type_to_c(et);
+                    if (strcmp(expected_c, actual_c) != 0) {
+                        bool null_to_ptr = (strcmp(et, "Ptr") == 0 && strstr(expected_c, "char*") != NULL);
+                        if (!null_to_ptr)
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1009] 返回类型不匹配: 函数声明返回 %s, 但 return 表达式类型为 %s. 请使用 'as' 显式转换或修正返回表达式", sem_return_type, et);
+                    }
+                }
+            } else {
+                if (sem_return_type && strcmp(sem_return_type, "Void") != 0 && strcmp(sem_return_type, "void") != 0)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "函数声明返回类型为 '%s', 但 return 语句没有返回值. 正确写法: return 表达式", sem_return_type);
+            }
+            break;
+        case AST_WHEN_STMT: case AST_TRAP_STMT: {
+            for (int i = 0; i < n->child_count; i++) {
+                SymbolTable *ws = create_scope(sem_scope);
+                SymbolTable *save = sem_scope; sem_scope = ws;
+                check_stmt(n->children[i]);
+                sem_scope = save; free_scope_local(ws);
+            }
+        } break;
+        case AST_VIEW_DECL:
+            if (n->child_count >= 1 && n->children[0]->type == AST_IDENT_EXPR) {
+                const char *vn = n->children[0]->token.lexeme;
+                add_sym(sem_scope, vn, SYM_TYPE, vn, n->line, n->col);
+                ViewType *vt;
+                view_table_add(&sem_ctx->view_table, vn, &vt);
+                if (!vt->decl) vt->decl = n;
+                /* [规范 §7.6] 收集普通字段与 union 组成员 → 区间重叠检查 [E1020] → 注册 */
+                typedef struct { const char *nm; const char *ty; int off; int sz; int is_const; int gid; ASTNode *nd; } VEnt;
+                VEnt ents[128]; int entc = 0;
+                struct { int base; int sz; } grps[16]; int grpc = 0;
+                for (int i = 1; i < n->child_count; i++) {
+                    ASTNode *ch = n->children[i];
+                    if (ch->type == AST_FIELD_DECL) {
+                        const char *fname = NULL;
+                        const char *ftype = "int";
+                        int foffset = 0;
+                        int fconst = 0;
+                        for (int j = 0; j < ch->child_count; j++) {
+                            ASTNode *c = ch->children[j];
+                            if (c->type == AST_IDENT_EXPR) fname = c->token.lexeme;
+                            else if (c->type == AST_TYPE_NAME) ftype = c->token.lexeme;
+                            else if (c->type == AST_TYPE_FN) ftype = strdup(type_ast_to_canon(c)); /* fn(Ptr)->I32 (v0.3.0); 必须拷贝: canon_buf 是共享静态缓冲 */
+                            else if (c->type == AST_CONST_MARK) fconst = 1;
+                            else if (c->type == AST_LITERAL_EXPR && c->token.type == TOK_INTEGER)
+                                foffset = (int)c->token.value.int_val;
+                        }
+                        if (!fname) continue;
+                        if (strcmp(ftype, "Void") == 0 || strcmp(ftype, "Args") == 0) {
+                            bscc_sem_error(sem_ctx, ch->line, ch->col, ch->source_file, "view 字段 '%s' 不能使用类型 '%s' 作为字段类型", fname, ftype);
+                            ftype = "int";
+                        }
+                        int fsz = is_fnptr_type(ftype) ? 8 : view_type_size(ftype);
+                        if (fsz <= 0) {
+                            bscc_sem_error(sem_ctx, ch->line, ch->col, ch->source_file, "view 字段 '%s' 类型 '%s' 大小未知", fname, ftype);
+                            fsz = 4;
+                        }
+                        if (entc < 128) {
+                            VEnt e; e.nm = fname; e.ty = ftype; e.off = foffset; e.sz = fsz;
+                            e.is_const = fconst; e.gid = 0; e.nd = ch;
+                            ents[entc++] = e;
+                        }
+                    } else if (ch->type == AST_UNION_BLOCK) {
+                        int base = -1;
+                        if (ch->child_count >= 1 && ch->children[0]->type == AST_LITERAL_EXPR &&
+                            ch->children[0]->token.type == TOK_INTEGER)
+                            base = (int)ch->children[0]->token.value.int_val;
+                        if (base < 0) {
+                            bscc_sem_error(sem_ctx, ch->line, ch->col, ch->source_file, "[E0004] union 组必须声明起始偏移: union @ N:");
+                            continue;
+                        }
+                        if (grpc >= 16) continue;
+                        grps[grpc].base = base; grps[grpc].sz = 0;
+                        int mc = 0;
+                        for (int j = 1; j < ch->child_count; j++) {
+                            ASTNode *m = ch->children[j];
+                            if (m->type != AST_FIELD_DECL) continue;
+                            const char *fname = NULL; const char *ftype = "int";
+                            for (int k = 0; k < m->child_count; k++) {
+                                ASTNode *c = m->children[k];
+                                if (c->type == AST_IDENT_EXPR) fname = c->token.lexeme;
+                                else if (c->type == AST_TYPE_NAME) ftype = c->token.lexeme;
+                                else if (c->type == AST_TYPE_FN) ftype = strdup(type_ast_to_canon(c)); /* 拷贝: canon_buf 共享 */
+                            }
+                            if (!fname) continue;
+                            if (strcmp(ftype, "Void") == 0 || strcmp(ftype, "Args") == 0) {
+                                bscc_sem_error(sem_ctx, m->line, m->col, m->source_file, "union 成员 '%s' 不能使用类型 '%s'", fname, ftype);
+                                ftype = "int";
+                            }
+                            int msz = is_fnptr_type(ftype) ? 8 : view_type_size(ftype);
+                            if (msz <= 0) {
+                                bscc_sem_error(sem_ctx, m->line, m->col, m->source_file, "union 成员 '%s' 类型 '%s' 大小未知", fname, ftype);
+                                msz = 4;
+                            }
+                            if (msz > grps[grpc].sz) grps[grpc].sz = msz;
+                            if (entc < 128) {
+                                VEnt e; e.nm = fname; e.ty = ftype; e.off = base; e.sz = msz;
+                                e.is_const = 0; e.gid = grpc + 1; e.nd = m;
+                                ents[entc++] = e;
+                                mc++;
+                            }
+                        }
+                        if (mc == 0) grps[grpc].sz = 0; /* 空组宽度 0 */
+                        grpc++;
+                    }
+                }
+                /* [E1020] 区间重叠: union 组外的任何两条目(普通字段/其他组)不得相交;
+                   同组内成员共享起点是合法语义 */
+                for (int a = 0; a < entc; a++) {
+                    int abase = ents[a].gid ? grps[ents[a].gid - 1].base : ents[a].off;
+                    for (int b = 0; b < a; b++) {
+                        if (ents[a].gid && ents[a].gid == ents[b].gid) continue;
+                        int bbase = ents[b].gid ? grps[ents[b].gid - 1].base : ents[b].off;
+                        int bsz = ents[b].gid ? grps[ents[b].gid - 1].sz : ents[b].sz;
+                        int asz = ents[a].gid ? grps[ents[a].gid - 1].sz : ents[a].sz;
+                        if (abase < bbase + bsz && bbase < abase + asz) {
+                            bscc_sem_error(sem_ctx, ents[a].nd->line, ents[a].nd->col, ents[a].nd->source_file,
+                                "[E1020] 字段 '%s' [%d,%d) 与 '%s' [%d,%d) 区间重叠: 重叠布局必须声明为 union @ N 字段组 (规范 §7.6)",
+                                ents[a].nm, abase, abase + asz, ents[b].nm, bbase, bbase + bsz);
+                            break;
+                        }
+                    }
+                }
+                for (int a = 0; a < entc; a++) {
+                    if (vt->field_count >= MAX_VIEW_FIELDS) break;
+                    ViewField *vf = &vt->fields[vt->field_count++];
+                    vf->name = strdup(ents[a].nm); if (!vf->name) return;
+                    vf->type = strdup(ents[a].ty); if (!vf->type) return;
+                    vf->offset = ents[a].off;
+                    vf->is_const = ents[a].is_const;
+                    vf->union_id = ents[a].gid;
+                    int end = (ents[a].gid ? grps[ents[a].gid - 1].base + grps[ents[a].gid - 1].sz
+                                           : ents[a].off + ents[a].sz);
+                    if (end > vt->total_size) vt->total_size = end;
+                }
+            }
+            break;
+        case AST_BINARY_EXPR: case AST_LITERAL_EXPR:
+        case AST_CALL_EXPR: case AST_BORROW_EXPR: case AST_TYPE_CAST:
+        case AST_UNARY_EXPR:
+        case AST_SIZEOF_EXPR: case AST_OFFSET_OF_EXPR:
+            /* check_expr 已递归遍历表达式树全部子节点; 此处不再重走, 否则诊断双报 */
+            check_expr(n); break;
+        case AST_IDENT_EXPR:
+            check_expr(n);
+            for (int i = 0; i < n->child_count; i++) check_stmt(n->children[i]);
+            break;
+        case AST_FIELD_ACCESS:
+            check_expr(n); break;
+        case AST_DEREF_EXPR:
+            check_expr(n); break;
+        case AST_VIEW_CONSTRUCT:
+            check_expr(n);
+            break;
+
+        case AST_FIELD_DECL:
+        case AST_PARAM:
+            /* 字段/参数声明: 不检查字段名作为变量引用 */
+            for (int i = 0; i < n->child_count; i++) {
+                if (n->children[i]->type != AST_IDENT_EXPR)
+                    check_stmt(n->children[i]);
+            }
+            break;
+         case AST_BLOCK:
+             check_unreachable(n);
+             for (int i = 0; i < n->child_count; i++) check_stmt(n->children[i]);
+             break;
+         case AST_STATIC_ASSERT: {
+             // static_assert requires a compile-time constant condition
+             if (n->child_count >= 1) {
+                 check_expr(n->children[0]);
+                 // Check if the condition is a compile-time constant
+                 const char *cond_type = expr_type(n->children[0]);
+                 if (strcmp(cond_type, "unknown") == 0) {
+                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "static_assert: condition must be a compile-time constant expression");
+                 }
+             } else {
+                 bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "static_assert: missing condition");
+             }
+             break;
+         }
+         default: for (int i = 0; i < n->child_count; i++) check_stmt(n->children[i]); break;
+    }
+}
+
+
+int view_type_size(const char *type) {
+    if (!type) return 0;
+    if (strcmp(type, "I8") == 0 || strcmp(type, "U8") == 0 || strcmp(type, "Bool") == 0 || strcmp(type, "bool") == 0) return 1;
+    if (strcmp(type, "I16") == 0 || strcmp(type, "U16") == 0) return 2;
+    if (strcmp(type, "I32") == 0 || strcmp(type, "U32") == 0 || strcmp(type, "F32") == 0 ||
+        strcmp(type, "int") == 0 || strcmp(type, "float") == 0) return 4;
+    if (strcmp(type, "I64") == 0 || strcmp(type, "U64") == 0 || strcmp(type, "F64") == 0 ||
+        strcmp(type, "Ptr") == 0 || strcmp(type, "string") == 0 || strcmp(type, "double") == 0 || strcmp(type, "long long") == 0) return 8;
+    if (is_fnptr_type(type)) return 8; /* 类型化函数指针字段: 与指针同宽 */
+    ViewType *vt = view_table_find(&sem_ctx->view_table, type);
+    if (vt) return vt->total_size;
+    return -1;
+}
+
+/* 检查 view 类型是否有指定名称的字段（用于避免 #define 命名冲突） */
+static int view_has_field(ViewTable *table, const char *type_name, const char *field_name) {
+    if (!table || !type_name || !field_name) return 0;
+    ViewType *vt = view_table_find(table, type_name);
+    if (!vt) return 0;
+    for (int i = 0; i < vt->field_count; i++) {
+        if (vt->fields[i].name && strcmp(vt->fields[i].name, field_name) == 0) return 1;
+    }
+    return 0;
+}
+
+ViewType* view_table_find(ViewTable *table, const char *name) {
+    if (!table || !name) return NULL;
+    unsigned h = 0;
+    for (const char *p = name; *p; p++) h = h * 31 + (unsigned char)*p;
+    h %= VIEW_HASH_SIZE;
+    int idx = table->hash[h];
+    while (idx > 0) {
+        if (strcmp(table->views[idx - 1].name, name) == 0) return &table->views[idx - 1];
+        idx = table->hash_next[idx - 1];
+    }
+    return NULL;
+}
+
+int view_table_add(ViewTable *table, const char *name, ViewType **out) {
+    if (!table || !name) return -1;
+    ViewType *existing = view_table_find(table, name);
+    if (existing) { if (out) *out = existing; return 0; }
+    if (table->count >= MAX_VIEWS) return -1;
+    ViewType *vt = &table->views[table->count];
+    vt->name = strdup(name); if (!vt->name) return -1;
+    vt->field_count = 0;
+    vt->total_size = 0;
+    unsigned h = 0;
+    for (const char *p = name; *p; p++) h = h * 31 + (unsigned char)*p;
+    h %= VIEW_HASH_SIZE;
+    table->hash_next[table->count] = table->hash[h];
+    table->hash[h] = table->count + 1;
+    table->count++;
+    if (out) *out = vt;
+    return 0;
+}
+
+ViewField* view_find_field(ViewType *view, const char *field_name) {
+    if (!view || !field_name) return NULL;
+    for (int i = 0; i < view->field_count; i++) {
+        if (strcmp(view->fields[i].name, field_name) == 0) return &view->fields[i];
+    }
+    return NULL;
+}
+
+int semantic_check(CompilerContext *ctx, ASTNode *ast) {
+    sem_ctx = ctx;
+    sem_scope = create_scope(NULL);
+    add_sym(sem_scope, "int", SYM_TYPE, "int", 0, 0); add_sym(sem_scope, "float", SYM_TYPE, "float", 0, 0);
+    add_sym(sem_scope, "string", SYM_TYPE, "string", 0, 0);
+    add_sym(sem_scope, "bool", SYM_TYPE, "bool", 0, 0);
+    add_sym(sem_scope, "I8", SYM_TYPE, "I8", 0, 0); add_sym(sem_scope, "I16", SYM_TYPE, "I16", 0, 0);
+    add_sym(sem_scope, "I32", SYM_TYPE, "I32", 0, 0); add_sym(sem_scope, "I64", SYM_TYPE, "I64", 0, 0);
+    add_sym(sem_scope, "U8", SYM_TYPE, "U8", 0, 0); add_sym(sem_scope, "U16", SYM_TYPE, "U16", 0, 0);
+    add_sym(sem_scope, "U32", SYM_TYPE, "U32", 0, 0); add_sym(sem_scope, "U64", SYM_TYPE, "U64", 0, 0);
+    add_sym(sem_scope, "F32", SYM_TYPE, "F32", 0, 0); add_sym(sem_scope, "F64", SYM_TYPE, "F64", 0, 0);
+    add_sym(sem_scope, "Bool", SYM_TYPE, "Bool", 0, 0); add_sym(sem_scope, "Ptr", SYM_TYPE, "Ptr", 0, 0);
+    add_sym(sem_scope, "Void", SYM_TYPE, "Void", 0, 0); add_sym(sem_scope, "Args", SYM_TYPE, "Args", 0, 0);
+    /* 运行时函数不再有“内置”特例：compiler/runtime.bs 由 bscc_compile 自动导入并
+       并入 AST，其 extern 声明在下面第二遍 check_stmt 中按普通函数注册。 */
+    /* 预注册所有函数签名，确保跨文件引用可用 */
+    if (ast && ast->type == AST_PROGRAM) {
+        for (int i = 0; i < ast->child_count; i++) {
+            ASTNode *n = ast->children[i];
+            if (n->type == AST_FN_DECL && n->child_count >= 1) {
+                ASTNode *nn = n->children[0];
+                if (nn->type == AST_IDENT_EXPR) {
+                    const char *fn = nn->token.lexeme;
+                    const char *rt = "void";
+                    for (int j = 1; j < n->child_count; j++) {
+                        if (n->children[j]->type == AST_TYPE_NAME) { rt = n->children[j]->token.lexeme; break; }
+                    }
+                    /* 预注册：提取参数类型，确保跨文件函数签名正确 */
+                    if (!find_sym(sem_scope, fn)) {
+                        add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
+                        Symbol *fs = find_sym(sem_scope, fn);
+                        if (!fs) continue;
+                        fs->return_type = strdup(rt);
+                        if (!fs->return_type) return -1;
+                        fs->line = n->line; fs->col = n->col;
+                        /* 提取参数类型 */
+                        int pc = 0;
+                        for (int j = 1; j < n->child_count; j++)
+                            if (n->children[j]->type == AST_PARAM) pc++;
+                        if (pc > 0) {
+                            char **pt = malloc(pc * sizeof(char*));
+                            if (!pt) return -1;
+                            int idx2 = 0;
+                            for (int j = 1; j < n->child_count && idx2 < pc; j++) {
+                                if (n->children[j]->type == AST_PARAM) {
+                                    const char *p2 = "Ptr";
+                                    for (int k = 0; k < n->children[j]->child_count; k++) {
+                                        if (n->children[j]->children[k]->type == AST_TYPE_NAME) { p2 = n->children[j]->children[k]->token.lexeme; break; }
+                                    }
+                                    pt[idx2++] = strdup(p2);
+                                }
+                            }
+                            fs->param_count = pc;
+                            fs->param_types = pt;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    int r = 0;
+    if (ast) {
+        if (ast->type == AST_PROGRAM) {
+            /* 第一遍：按依赖顺序注册所有 view（名称 + 字段 + 大小） */
+            int remaining;
+            do {
+                remaining = 0;
+                int registered_this_round = 0;
+                for (int i = 0; i < ast->child_count; i++) {
+                    ASTNode *c = ast->children[i];
+                    if (c->type != AST_VIEW_DECL) continue;
+                    const char *vn = (c->child_count >= 1 && c->children[0]->type == AST_IDENT_EXPR)
+                        ? c->children[0]->token.lexeme : NULL;
+                    if (!vn) continue;
+                    ViewType *existing = view_table_find(&sem_ctx->view_table, vn);
+                    if (existing && existing->field_count > 0) {
+                        /* 重复视图定义: import 合并已按规范路径去重, 故同名第二次出现必为真实冲突 [E0003] */
+                        if (existing->decl && existing->decl != c) {
+                            bscc_sem_error(sem_ctx, c->line, c->col, c->source_file,
+                                "[E0003] 视图 '%s' 重复定义 (首个定义位于 %s:%d). 改法: 检索确认后删除或重命名其一",
+                                vn, existing->decl->source_file ? existing->decl->source_file : "?", existing->decl->line);
+                        }
+                        continue;
+                    }
+                    /* 检查所有字段类型是否已解析（基本类型或已注册的 view） */
+                    int deps_ok = 1;
+                    for (int fi = 1; fi < c->child_count && deps_ok; fi++) {
+                        if (c->children[fi]->type != AST_FIELD_DECL) continue;
+                        for (int fj = 0; fj < c->children[fi]->child_count; fj++) {
+                            ASTNode *fc = c->children[fi]->children[fj];
+                            if (fc->type == AST_TYPE_NAME) {
+                                const char *ft = fc->token.lexeme;
+                                if (view_type_size(ft) < 0) { deps_ok = 0; break; }
+                            }
+                        }
+                    }
+                    if (deps_ok) {
+                        check_stmt(c);
+                        registered_this_round++;
+                    } else {
+                        remaining++;
+                    }
+                }
+                /* 无进展保护: 依赖永远无法满足(如导入失败的未知视图类型)时退出, 防死循环 */
+                if (registered_this_round == 0) break;
+            } while (remaining > 0);
+            /* 第二遍：完整语义检查（跳过已处理的 view 声明） */
+            for (int i = 0; i < ast->child_count; i++) {
+                if (ast->children[i]->type != AST_VIEW_DECL)
+                    check_stmt(ast->children[i]);
+            }
+        } else {
+            check_stmt(ast);
+        }
+    }
+    if (sem_ctx->lsp_mode) {
+        sem_ctx->lsp_sym_table = sem_scope;
+        sem_ctx->lsp_ast = ast;
+    } else {
+        free_scope(sem_scope); sem_scope = NULL;
+    }
+    return r;
+}
+
+/* ================================================================
+ * 代码生成 (Codegen)
+ * ================================================================ */
+
+static char *out_buf = NULL; static size_t out_size = 0; static size_t out_cap = 0; static int out_level = 0;
+
+/* Forward declarations for codegen helpers */
+static void out_indent(void);
+static int out_format(const char *f, ...);
+static int is_string_type(const char *t);
+static const char* expr_type(ASTNode *e);
+static int is_view_type(const char *t);
+
+/* ================================================================
+ * SAL (String Automatic Lifetime) 跟踪系统
+ * ================================================================ */
+#define SAL_MAX_DEPTH 64
+#define SAL_MAX_OWNED 256
+static int sal_depth = 0;
+static int sal_counts[SAL_MAX_DEPTH];
+static const char *sal_owned[SAL_MAX_DEPTH][SAL_MAX_OWNED];
+
+static void sal_init(void) {
+    sal_depth = 0;
+    memset(sal_counts, 0, sizeof(sal_counts));
+    memset(sal_owned, 0, sizeof(sal_owned));
+}
+
+static void sal_push(void) {
+    if (sal_depth < SAL_MAX_DEPTH - 1) {
+        sal_depth++;
+        sal_counts[sal_depth] = 0;
+    }
+}
+
+static void sal_add(const char *name) {
+    if (sal_depth <= 0 || sal_depth >= SAL_MAX_DEPTH) return;
+    int c = sal_counts[sal_depth];
+    if (c >= SAL_MAX_OWNED) return;
+    sal_owned[sal_depth][c] = name;
+    sal_counts[sal_depth] = c + 1;
+}
+
+static void sal_remove(const char *name) {
+    if (!name || sal_depth <= 0) return;
+    for (int d = 1; d <= sal_depth; d++) {
+        int c = sal_counts[d];
+        for (int i = 0; i < c; i++) {
+            if (sal_owned[d][i] && strcmp(sal_owned[d][i], name) == 0) {
+                for (int j = i; j < c - 1; j++) sal_owned[d][j] = sal_owned[d][j + 1];
+                sal_counts[d] = c - 1;
+                return;
+            }
+        }
+    }
+}
+
+static int sal_is_owned(const char *name) {
+    if (!name || sal_depth <= 0) return 0;
+    for (int d = 1; d <= sal_depth; d++) {
+        int c = sal_counts[d];
+        for (int i = 0; i < c; i++)
+            if (sal_owned[d][i] && strcmp(sal_owned[d][i], name) == 0) return 1;
+    }
+    return 0;
+}
+
+/* 返回借用/静态 string 的函数：调用方不得 free 其返回值 */
+static int is_borrowed_ret_fn(const char *fn) {
+    if (!fn) return 0;
+    if (strcmp(fn, "hub_argv") == 0 || strcmp(fn, "hub_getenv") == 0 || strcmp(fn, "hub_stderr") == 0) return 1;
+    return 0;
+}
+
+static int sal_is_heap_string(ASTNode *expr) {
+    if (!expr || expr->type < 0) return 0;
+    if (expr->type == AST_LITERAL_EXPR && expr->token.type == TOK_STRING) return 0;
+    if (expr->type == AST_IDENT_EXPR) return 0;
+    if (expr->type == AST_CALL_EXPR && expr->child_count >= 1) {
+        ASTNode *func = expr->children[0];
+        if (func->type == AST_IDENT_EXPR) {
+            const char *fn = func->token.lexeme;
+            if (strcmp(fn, "concat") == 0 || strcmp(fn, "str_concat") == 0) return 1;
+            if (is_borrowed_ret_fn(fn)) return 0;
+        }
+        if (expr->type_annotation && is_string_type(expr->type_annotation)) return 1;
+    }
+    if (expr->type == AST_BINARY_EXPR && expr->token.type == TOK_PLUS) {
+        if (expr->type_annotation && is_string_type(expr->type_annotation)) return 1;
+    }
+    return 0;
+}
+
+static void sal_pop_gen_free(void) {
+    if (sal_depth <= 0) return;
+    int c = sal_counts[sal_depth];
+    for (int i = 0; i < c; i++) {
+        const char *name = sal_owned[sal_depth][i];
+        if (name) {
+            out_indent();
+            out_format("if (%s) { hub_free((Ptr)%s); %s = (string)0; }\n", name, name, name);
+        }
+    }
+    sal_counts[sal_depth] = 0;
+}
+
+/* 递归遍历表达式，移除所有 SAL 托管的标识符（防止 return 时被 sal_pop_gen_free 释放导致悬垂指针） */
+static void sal_remove_expr_owned(ASTNode *expr) {
+    if (!expr || expr->type < 0) return;
+    if (expr->type == AST_IDENT_EXPR) {
+        if (sal_is_owned(expr->token.lexeme)) sal_remove(expr->token.lexeme);
+        return;
+    }
+    if (expr->type == AST_TYPE_CAST && expr->child_count >= 1) {
+        sal_remove_expr_owned(expr->children[0]);
+        return;
+    }
+    if (expr->type == AST_UNARY_EXPR && expr->child_count >= 1) {
+        sal_remove_expr_owned(expr->children[0]);
+        return;
+    }
+    if (expr->type == AST_BINARY_EXPR) {
+        for (int i = 0; i < expr->child_count; i++)
+            sal_remove_expr_owned(expr->children[i]);
+        return;
+    }
+    if (expr->type == AST_FIELD_ACCESS || expr->type == AST_DEREF_EXPR ||
+        expr->type == AST_BORROW_EXPR) {
+        if (expr->child_count >= 1) sal_remove_expr_owned(expr->children[0]);
+        return;
+    }
+}
+
+static void sal_pop(void) {
+    sal_pop_gen_free();
+    if (sal_depth > 0) sal_depth--;
+}
+
+static int is_string_type(const char *t) {
+    return t && (strcmp(t, "string") == 0 || strcmp(t, "char*") == 0);
+}
+
+/* 缓冲区：暂存需要在语句级别输出的提升声明 — 声明在 out_append 之后 */
+static const char *current_fn_ret_bs = NULL; /* 当前函数的 BS 返回类型名，用于 view 返回检测 */
+static int current_fn_ret_is_view = 0;       /* 当前函数是否返回 view 类型 */
+
+static int out_init(void) { out_cap = 4096; out_buf = malloc(out_cap); if (!out_buf) return -1; out_buf[0] = '\0'; out_size = 0; return 0; }
+static int out_ensure(size_t n) { if (out_size + n >= out_cap) { size_t nc = out_cap * 2; if (nc < out_size + n) nc = out_size + n + 1; char *nb = realloc(out_buf, nc); if (!nb) return -1; out_buf = nb; out_cap = nc; } return 0; }
+static int out_append(const char *s) { size_t l = strlen(s); if (out_ensure(l + 1) != 0) return -1; memcpy(out_buf + out_size, s, l); out_size += l; out_buf[out_size] = '\0'; return 0; }
+static int out_format(const char *f, ...) { va_list a, b; va_start(a, f); va_copy(b, a); int l = vsnprintf(NULL, 0, f, a); va_end(a); if (l < 0) return -1; if (out_ensure((size_t)l + 1) != 0) return -1; vsnprintf(out_buf + out_size, (size_t)l + 1, f, b); va_end(b); out_size += l; return 0; }
+static void out_indent(void) { for (int i = 0; i < out_level; i++) out_append("    "); }
+
+/* pre_buf: 缓冲区用于暂存需要在语句级别输出的提升声明 */
+static char *pre_buf = NULL; static size_t pre_size = 0; static size_t pre_cap = 0;
+static int pre_append(const char *s) { size_t l = strlen(s); if (pre_size + l + 1 >= pre_cap) { size_t nc = pre_cap * 2; if (nc < pre_size + l + 1) nc = pre_size + l + 2; char *tmp = realloc(pre_buf, nc); if (!tmp) return -1; pre_buf = tmp; pre_cap = nc; } memcpy(pre_buf + pre_size, s, l); pre_size += l; pre_buf[pre_size] = '\0'; return 0; }
+static void pre_insert_at(size_t offset) {
+    if (pre_size == 0) return;
+    size_t tail_len = out_size - offset;
+    char *tail = malloc(tail_len + 1);
+    if (!tail) return;
+    memcpy(tail, out_buf + offset, tail_len);
+    tail[tail_len] = '\0';
+    out_size = offset;
+    out_buf[offset] = '\0';
+    out_append(pre_buf);
+    out_append(tail);
+    free(tail);
+    pre_size = 0; pre_buf[0] = '\0';
+}
+
+/* ---- const 类型推断 ---- */
+static const char* infer_const_type(ASTNode *expr) {
+    if (!expr) return "int";
+    switch (expr->type) {
+        case AST_LITERAL_EXPR:
+            if (expr->token.type == TOK_FLOAT) {
+                int len = strlen(expr->token.lexeme);
+                if (len > 0 && (expr->token.lexeme[len-1] == 'f' || expr->token.lexeme[len-1] == 'F'))
+                    return "float";
+                return "double";
+            }
+            if (expr->token.type == TOK_STRING) return "const char*";
+            if (expr->token.type == TOK_TRUE || expr->token.type == TOK_FALSE) return "bool";
+            if (expr->token.type == TOK_INTEGER) {
+                long long val = expr->token.value.int_val;
+                if (val >= -128 && val <= 127) return "int";
+                if (val >= -32768 && val <= 32767) return "int";
+                if (val >= -2147483648LL && val <= 2147483647LL) return "int";
+                if (val >= 0 && val <= (long long)4294967295ULL) return "unsigned int";
+                return "long long";
+            }
+            return "int";
+        case AST_IDENT_EXPR:
+            if (strcmp(expr->token.lexeme, "true") == 0 || strcmp(expr->token.lexeme, "false") == 0)
+                return "bool";
+            return "int";
+        case AST_UNARY_EXPR:
+            if (expr->token.type == TOK_MINUS) {
+                const char *inner = infer_const_type(expr->children[0]);
+                if (strcmp(inner, "unsigned int") == 0) return "long long";
+                return inner;
+            }
+            return "int";
+        default:
+            return "int";
+    }
+}
+
+static const char* bs_type_to_c_one(const char *t) {
+    if (!t) return "int";
+    /* 小写类型别名自动修正 (LLM 常见误写, E0004 已报但仍继续解析) */
+    if (strcmp(t, "i8") == 0) t = "I8";
+    else if (strcmp(t, "i16") == 0) t = "I16";
+    else if (strcmp(t, "i32") == 0) t = "I32";
+    else if (strcmp(t, "i64") == 0) t = "I64";
+    else if (strcmp(t, "u8") == 0) t = "U8";
+    else if (strcmp(t, "u16") == 0) t = "U16";
+    else if (strcmp(t, "u32") == 0) t = "U32";
+    else if (strcmp(t, "u64") == 0) t = "U64";
+    else if (strcmp(t, "f32") == 0) t = "F32";
+    else if (strcmp(t, "f64") == 0) t = "F64";
+    static const char *bs_names[] = {"Args","Bool","F32","F64","I16","I32","I64","I8","Ptr","U16","U32","U64","U8","Void","bool","bytes","float","int","null","string",NULL};
+    static const char *c_names[]  = {"char**","bool","float","double","short","int","long long","signed char","char*","unsigned short","unsigned int","unsigned long long","unsigned char","void","bool","char*","float","int","void*","char*",NULL};
+    int lo = 0, hi = 19;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        int c = strcmp(t, bs_names[mid]);
+        if (c == 0) return c_names[mid];
+        if (c < 0) hi = mid - 1;
+        else lo = mid + 1;
+    }
+    return t;
+}
+/* 规范化签名 fn(P1,P2)->R → C 函数指针类型 "RET (*)(C1,C2)"。
+ * 参数与返回为单个 BS 类型名 (基本类型/view/Ptr/&View/`*View), 嵌套 fn 已被解析器禁止。 */
+static const char* bs_fnptr_to_c(const char *bs_fn) {
+    static char out[1024];
+    if (strncmp(bs_fn, "fn(", 3) != 0) return bs_fn;
+    const char *start = bs_fn + 3;
+    const char *arrow = strstr(start, ")->");
+    if (!arrow) return bs_fn;
+    char params[512], ret[256];
+    size_t plen = (size_t)(arrow - start);
+    if (plen >= sizeof(params)) plen = sizeof(params) - 1;
+    memcpy(params, start, plen); params[plen] = '\0';
+    size_t rlen = strlen(arrow + 3);
+    if (rlen >= sizeof(ret)) rlen = sizeof(ret) - 1;
+    memcpy(ret, arrow + 3, rlen); ret[rlen] = '\0';
+    const char *cret = bs_type_to_c_one(ret);
+    char cargs[768]; cargs[0] = '\0';
+    size_t cpos = 0;
+    char *save = NULL;
+    char *tok = strtok_r(params, ",", &save);
+    while (tok) {
+        while (*tok == ' ' || *tok == '\t') tok++;
+        char *end = tok + strlen(tok);
+        while (end > tok && (end[-1] == ' ' || end[-1] == '\t')) { end[-1] = '\0'; end--; }
+        char mapped[256] = {0};
+        if (*tok == '&' || *tok == '*') {
+            const char *inner = bs_type_to_c_one(tok + 1);
+            snprintf(mapped, sizeof(mapped), "%s*", inner);
+        } else {
+            const char *cm = bs_type_to_c_one(tok);
+            snprintf(mapped, sizeof(mapped), "%s", cm);
+        }
+        size_t mlen = strlen(mapped);
+        if (cpos + mlen + (cpos ? 2 : 0) + 1 < sizeof(cargs)) {
+            if (cpos) { cargs[cpos++] = ','; cargs[cpos++] = ' '; }
+            memcpy(cargs + cpos, mapped, mlen);
+            cpos += mlen; cargs[cpos] = '\0';
+        }
+        tok = strtok_r(NULL, ",", &save);
+    }
+    snprintf(out, sizeof(out), "%s (*)(%s)", cret, cargs);
+    return out;
+}
+static const char* bs_type_to_c(const char *t) {
+    if (is_fnptr_type(t)) return bs_fnptr_to_c(t); /* 类型化函数指针 (v0.3.0) */
+    return bs_type_to_c_one(t);
+}
+
+/* ---- 前向声明 ---- */
+static int gen_expr(ASTNode *n);
+static int gen_stmt(ASTNode *n);
+
+/* ---- 代码生成辅助函数 ---- */
+static int gen_escaped_str(const char *s) {
+    out_append("\"");
+    for (const char *p = s; *p; p++) {
+        switch (*p) {
+            case '\\': out_append("\\\\"); break;
+            case '"': out_append("\\\""); break;
+            case '\n': out_append("\\n"); break;
+            case '\t': out_append("\\t"); break;
+            case '\r': out_append("\\r"); break;
+            default: { char c[2] = { *p, '\0' }; out_append(c); break; }
+        }
+    }
+    out_append("\"");
+    return 0;
+}
+static int gen_literal(ASTNode *n) { switch (n->token.type) { case TOK_INTEGER: { long long iv = n->token.value.int_val; if (iv < 0) { const char *lx = n->token.lexeme; if (lx && lx[0]=='0' && lx[1]=='x') return out_format("%su", lx); return out_format("(long long)0x%llxULL", (unsigned long long)iv); } return out_format("%lld", iv); } case TOK_FLOAT: { const char *lex = n->token.lexeme; int slen = strlen(lex); if (slen > 0 && (lex[slen-1] == 'f' || lex[slen-1] == 'F')) { char buf[MAX_TOKEN_LEN]; memcpy(buf, lex, slen-1); buf[slen-1] = '\0'; return out_format("%s", buf); } return out_format("%f", n->token.value.float_val); } case TOK_STRING: return gen_escaped_str(n->token.lexeme); case TOK_BOOL: return out_format("%s", n->token.value.bool_val ? "true" : "false"); case TOK_TRUE: return out_append("true"); case TOK_FALSE: return out_append("false"); case TOK_NULL: return out_append("NULL"); default: return -1; } }
+/* C 保留字 → 不冲突的用户符号名: 用户函数若与 C 关键字同名 (如 fn double),
+ * 直接发射 C 标识符会产生非法 C (int double(int x); → tcc: too many basic types).
+ * 统一加 __bs_ 前缀转移, 声明/定义/调用三处必须一致使用。必须定义于 bscc_alias 之前。 */
+static char bscc_mangled_buf[128];
+static int is_c_reserved(const char *name) {
+    if (!name || !*name) return 0;
+    static const char *const reserved[] = {
+        "auto","break","case","char","const","continue","default","do","double","else","enum",
+        "extern","float","for","goto","if","inline","int","long","register","restrict","return",
+        "short","signed","sizeof","static","struct","switch","typedef","union","unsigned","void",
+        "volatile","while","_Bool","_Complex","_Imaginary", NULL
+    };
+    for (int i = 0; reserved[i]; i++)
+        if (strcmp(name, reserved[i]) == 0) return 1;
+    return 0;
+}
+static const char *bscc_mangle(const char *name) {
+    if (!name) return name;
+    if (!is_c_reserved(name)) return name;
+    snprintf(bscc_mangled_buf, sizeof(bscc_mangled_buf), "__bs_%s", name);
+    return bscc_mangled_buf;
+}
+static const char *bscc_alias(const char *name) {
+    if (!name) return name;
+    /* 不再有内置函数别名：运行时函数与 runtime.bs/bscc_runtime.h 一一对应，
+       源码直接按真实名（hub_*）调用，编译器不做裸名到 hub_* 的映射。 */
+    return bscc_mangle(name);
+}
+static int gen_ident(ASTNode *n) {
+    if (is_c_reserved(n->token.lexeme)) {
+        /* 仅当该名字在符号表中登记为函数时转移 (变量声明走 gen_let 原样输出, 不可转移) */
+        Symbol *s = find_sym(sem_scope, n->token.lexeme);
+        if (s && s->type == SYM_FUNCTION) return out_append(bscc_mangle(n->token.lexeme));
+    }
+    return out_append(bscc_alias(n->token.lexeme));
+}
+/* 判断是否为用户定义的结构体类型（非内建类型） */
+static int is_view_type(const char *t) {
+    if (!t || !t[0] || strcmp(t, "unknown") == 0) return 0;
+    /* Quick rejection: builtin types start with specific chars */
+    char c = t[0];
+    if ((c >= 'A' && c <= 'Z') || c == '_') {
+        /* Capitalized: check if it's a known builtin */
+        int len = strlen(t);
+        if (len <= 7) {
+            /* Single-letter: I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Ptr, etc. */
+            if (len == 2 && (c == 'I' || c == 'U')) return 0; /* I8, U8, etc. */
+            if (len == 3 && (c == 'I' || c == 'U')) {
+                if (t[1] == '1' && t[2] == '6') return 0; /* I16, U16 */
+                if (t[1] == '3' && t[2] == '2') return 0; /* I32, U32 */
+                if (t[1] == '6' && t[2] == '4') return 0; /* I64, U64 */
+            }
+            if (len == 3 && c == 'F') {
+                if (t[1] == '3' && t[2] == '2') return 0; /* F32 */
+                if (t[1] == '6' && t[2] == '4') return 0; /* F64 */
+            }
+            if (c == 'P' && (strcmp(t, "Ptr") == 0 || strcmp(t, "Ptr32") == 0)) return 0;
+            if (c == 'V' && strcmp(t, "Void") == 0) return 0;
+            if (c == 'A' && strcmp(t, "Args") == 0) return 0;
+            if (c == 'B' && strcmp(t, "Bool") == 0) return 0;
+        }
+        /* Not a known capitalized builtin → likely a view type */
+        return 1;
+    }
+    /* Lowercase: check builtins */
+    if (c == 'n' && strcmp(t, "null") == 0) return 0;
+    if (c == 'v' && strcmp(t, "void") == 0) return 0;
+    if (c == 'i' && strcmp(t, "int") == 0) return 0;
+    if (c == 'b' && strcmp(t, "bool") == 0) return 0;
+    if (c == 'f' && strcmp(t, "float") == 0) return 0;
+    if (c == 'd' && strcmp(t, "double") == 0) return 0;
+    if (c == 'c' && strcmp(t, "char*") == 0) return 0;
+    if (c == 's') {
+        if (strcmp(t, "string") == 0) return 0;
+        if (strcmp(t, "short") == 0) return 0;
+        if (strcmp(t, "signed char") == 0) return 0;
+    }
+    if (c == 'u') {
+        if (strcmp(t, "unsigned char") == 0) return 0;
+        if (strcmp(t, "unsigned short") == 0) return 0;
+        if (strcmp(t, "unsigned int") == 0) return 0;
+        if (strcmp(t, "unsigned long long") == 0) return 0;
+    }
+    if (c == 'l' && strcmp(t, "long long") == 0) return 0;
+    return 1;
+}
+static const char *view_param_names[32];
+static int view_param_count = 0;
+static int tmp_counter = 0;
+static int is_numeric_type(const char *t) {
+    if (!t) return 0;
+    static const char *nums[] = { "int", "signed int", "unsigned int", "short", "unsigned short", "long",
+        "long long", "unsigned long", "unsigned long long", "signed char", "unsigned char", "char",
+        "float", "double", "I8", "I16", "I32", "I64", "U8", "U16", "U32", "U64", "F32", "F64",
+        "bool", "Bool", NULL };
+    for (int i = 0; nums[i]; i++) if (strcmp(t, nums[i]) == 0) return 1;
+    return 0;
+}
+static int gen_binary(ASTNode *n) { if (n->child_count < 2) return -1;
+    /* 常量折叠：整数常量表达式在编译期求值 */
+    {
+        ASTNode *l = n->children[0], *r = n->children[1];
+        if (l->type == AST_LITERAL_EXPR && l->token.type == TOK_INTEGER &&
+            r->type == AST_LITERAL_EXPR && r->token.type == TOK_INTEGER) {
+            long long lv = l->token.value.int_val, rv = r->token.value.int_val;
+            long long result = 0;
+            int folded = 1;
+            switch (n->token.type) {
+                case TOK_PLUS: result = lv + rv; break;
+                case TOK_MINUS: result = lv - rv; break;
+                case TOK_STAR: result = lv * rv; break;
+                case TOK_SLASH: if (rv == 0) folded = 0; else result = lv / rv; break;
+                case TOK_PERCENT: if (rv == 0) folded = 0; else result = lv % rv; break;
+                case TOK_SHL: result = lv << (int)rv; break;
+                case TOK_SHR: result = (unsigned long long)lv >> (int)rv; break;
+                case TOK_BIT_AND: result = lv & rv; break;
+                case TOK_BIT_OR: result = lv | rv; break;
+                case TOK_BIT_XOR: result = lv ^ rv; break;
+                default: folded = 0; break;
+            }
+            if (folded) return out_format("%lld", result);
+        }
+    }
+    if (n->token.type == TOK_PLUS && n->type_annotation && (strcmp(n->type_annotation, "string") == 0 || strcmp(n->type_annotation, "char*") == 0)) {
+        /* 字符串拼接：数值操作数自动转字符串。仅当左侧是裸指针(非 string)且右侧为数值时才按指针算术 */
+        ASTNode *left = n->children[0], *right = n->children[1];
+        const char *lt0 = left->type_annotation ? left->type_annotation : expr_type(left);
+        const char *rt0 = right->type_annotation ? right->type_annotation : expr_type(right);
+        int left_is_ptr = lt0 && (strcmp(lt0, "Ptr") == 0 || strcmp(lt0, "char*") == 0 || strcmp(lt0, "void*") == 0);
+        int is_ptr_arith = left_is_ptr && is_numeric_type(rt0) && !is_numeric_type(lt0);
+        if (!is_ptr_arith) {
+            out_append("hub_concat(");
+            for (int bi = 0; bi < 2; bi++) {
+                if (bi > 0) out_append(",");
+                ASTNode *child = n->children[bi];
+                const char *ct = child->type_annotation ? child->type_annotation : expr_type(child);
+                bool needs_wrap = false;
+                if (child->type_annotation && (
+                        strcmp(child->type_annotation, "I8") == 0 ||
+                        strcmp(child->type_annotation, "U8") == 0 ||
+                        strcmp(child->type_annotation, "signed char") == 0 ||
+                        strcmp(child->type_annotation, "unsigned char") == 0 ||
+                        strcmp(child->type_annotation, "char") == 0)) {
+                    needs_wrap = true;
+                }
+                if (is_numeric_type(ct) && !needs_wrap) {
+                    if (strcmp(ct, "I64") == 0 || strcmp(ct, "U64") == 0 || strcmp(ct, "long long") == 0 ||
+                        strcmp(ct, "unsigned long long") == 0) {
+                        if (strcmp(ct, "U64") == 0 || strcmp(ct, "unsigned long long") == 0) out_append("hub_string_u64(");
+                        else out_append("hub_string64(");
+                    } else if (strcmp(ct, "F32") == 0 || strcmp(ct, "F64") == 0 || strcmp(ct, "float") == 0 || strcmp(ct, "double") == 0) {
+                        out_append("hub_stringf(");
+                    } else if (strcmp(ct, "bool") == 0 || strcmp(ct, "Bool") == 0) {
+                        out_append("hub_string_bool(");
+                    } else if (strcmp(ct, "U32") == 0 || strcmp(ct, "unsigned int") == 0) {
+                        out_append("hub_string_u32(");
+                    } else {
+                        out_append("hub_string(");
+                    }
+                    gen_expr(child);
+                    out_append(")");
+                    continue;
+                }
+                if (needs_wrap) out_append("((const char[]){(char)(");
+                gen_expr(child);
+                if (needs_wrap) out_append("), 0})");
+            }
+            out_append(")"); return 0;
+        }
+    }
+    /* 结构体 + 整数 → 取地址后按字节偏移 */
+    if (n->token.type == TOK_PLUS) {
+        ASTNode *left = n->children[0];
+        ASTNode *right = n->children[1];
+        if (right->type == AST_LITERAL_EXPR && right->token.type == TOK_INTEGER &&
+            left->type_annotation && is_view_type(left->type_annotation)) {
+            out_append("((unsigned char*)&"); gen_expr(left); out_append(" + "); gen_expr(right); out_append(")"); return 0;
+        }
+    }
+    /* String/Ptr == null: compare pointer addresses directly (per spec).
+     * Content comparison uses xstr_eq() library function. */
+    if ((n->token.type == TOK_EQ || n->token.type == TOK_NE) &&
+        n->children[0]->type_annotation && (strcmp(n->children[0]->type_annotation, "string") == 0 || strcmp(n->children[0]->type_annotation, "char*") == 0) &&
+        n->children[1]->type == AST_LITERAL_EXPR && n->children[1]->token.type == TOK_NULL) {
+        out_append("("); gen_expr(n->children[0]);
+        if (n->token.type == TOK_EQ) out_append(" == NULL)");
+        else out_append(" != NULL)");
+        return 0;
+    }
+    if ((n->token.type == TOK_EQ || n->token.type == TOK_NE) &&
+        n->children[1]->type_annotation && (strcmp(n->children[1]->type_annotation, "string") == 0 || strcmp(n->children[1]->type_annotation, "char*") == 0) &&
+        n->children[0]->type == AST_LITERAL_EXPR && n->children[0]->token.type == TOK_NULL) {
+        out_append("(NULL ");
+        if (n->token.type == TOK_EQ) out_append("== ");
+        else out_append("!= ");
+        gen_expr(n->children[1]); out_append(")");
+        return 0;
+    }
+    /* string == string / string != string: use xstr_eq() for content comparison */
+    if ((n->token.type == TOK_EQ || n->token.type == TOK_NE)) {
+        const char *lt = n->children[0]->type_annotation ? n->children[0]->type_annotation : expr_type(n->children[0]);
+        const char *rt = n->children[1]->type_annotation ? n->children[1]->type_annotation : expr_type(n->children[1]);
+        if (lt && rt && (strcmp(lt, "string") == 0 || strcmp(lt, "char*") == 0) &&
+            (strcmp(rt, "string") == 0 || strcmp(rt, "char*") == 0)) {
+            if (n->token.type == TOK_EQ) out_append("hub_str_eq(");
+            else out_append("!hub_str_eq(");
+            gen_expr(n->children[0]); out_append(", "); gen_expr(n->children[1]); out_append(")");
+            return 0;
+        }
+    }
+    /* F64/F32 取模 → fmod() (TCC 不支持浮点 %) */
+    if (n->token.type == TOK_PERCENT) {
+        int has_float = 0;
+        for (int mi = 0; mi < 2; mi++) {
+            const char *mt = expr_type(n->children[mi]);
+            if (mt && (strcmp(mt, "F32") == 0 || strcmp(mt, "F64") == 0)) { has_float = 1; break; }
+            /* 回退: 检查字面量 token */
+            if (n->children[mi]->type == AST_LITERAL_EXPR && n->children[mi]->token.type == TOK_FLOAT) { has_float = 1; break; }
+            /* 回退: 检查 type_annotation */
+            if (n->children[mi]->type_annotation && (strcmp(n->children[mi]->type_annotation, "F32") == 0 || strcmp(n->children[mi]->type_annotation, "F64") == 0)) { has_float = 1; break; }
+        }
+        if (has_float) {
+            out_append("fmod("); gen_expr(n->children[0]); out_append(", "); gen_expr(n->children[1]); out_append(")");
+            return 0;
+        }
+    }
+    /* [规范 §11.3] 移位: 运算宽度 = 左操作数静态宽度; 变量移位量越界 → 运行时 trap(abort)。
+       常量移位量的越界已由语义层 [E1018] 拦截, 此处只发射宽度包裹。 */
+    if ((n->token.type == TOK_SHL || n->token.type == TOK_SHR)) {
+        const char *lt = n->children[0]->type_annotation ? n->children[0]->type_annotation : expr_type(n->children[0]);
+        int W = int_bit_width(lt);
+        ASTNode *R = n->children[1];
+        int rconst = (R->type == AST_LITERAL_EXPR && R->token.type == TOK_INTEGER);
+        if (W > 0) {
+            const char *cty = bs_type_to_c(lt);
+            if (rconst) {
+                out_format("((%s)((%s)(", cty, cty); gen_expr(n->children[0]);
+                out_format(") %s (%s)(", n->token.type == TOK_SHL ? "<<" : ">>", cty);
+                gen_expr(R);
+                out_append(")))");
+                return 0;
+            }
+            int gsh = tmp_counter++;
+            out_format("(({ long long __bs_sh%d = (long long)", gsh);
+            gen_expr(R);
+            out_format("; (__bs_sh%d < 0 || __bs_sh%d >= %d) ? (abort(), (%s)0) : (%s)((%s)",
+                       gsh, gsh, W, cty, cty, cty);
+            gen_expr(n->children[0]);
+            out_format(") %s (%s)__bs_sh%d; }))",
+                       n->token.type == TOK_SHL ? "<<" : ">>", cty, gsh);
+            return 0;
+        }
+    }
+    /* [规范 §11.2] 整数除零: 除数非常量(或为 0 常量)时发射运行时 trap 守卫; 浮点 IEEE 语义不守卫 */
+    if ((n->token.type == TOK_SLASH || n->token.type == TOK_PERCENT)) {
+        ASTNode *DL = n->children[0], *DR = n->children[1];
+        const char *lt = DL->type_annotation ? DL->type_annotation : expr_type(DL);
+        const char *rt = DR->type_annotation ? DR->type_annotation : expr_type(DR);
+        int li = int_bit_width(lt) > 0, ri = int_bit_width(rt) > 0;
+        /* 字面量适配: 整数字面量按整数处理; F32/F64 排除 */
+        if (DR->type == AST_LITERAL_EXPR && DR->token.type == TOK_INTEGER) ri = 1;
+        if (lt && (strcmp(lt, "F32") == 0 || strcmp(lt, "F64") == 0)) li = 0;
+        if (rt && (strcmp(rt, "F32") == 0 || strcmp(rt, "F64") == 0)) ri = 0;
+        int rconst_nz = (n->children[1]->type == AST_LITERAL_EXPR && n->children[1]->token.type == TOK_INTEGER &&
+                         n->children[1]->token.value.int_val != 0);
+        if (li && ri && !rconst_nz) {
+            /* 除数只求值一次: 存入守卫局部变量后复用, 避免副作用重复执行 */
+            int gdv = tmp_counter++;
+            out_format("(({ long long __bs_dv%d = (long long)", gdv);
+            gen_expr(n->children[1]);
+            out_format("; __bs_dv%d == 0 ? (abort(), (long long)0) : ((long long)(", gdv);
+            gen_expr(n->children[0]);
+            out_format(") %s __bs_dv%d); }))", n->token.type == TOK_SLASH ? "/" : "%", gdv);
+            return 0;
+        }
+    }
+    out_append("("); gen_expr(n->children[0]); out_append(" "); const char *op = n->token.lexeme; if (n->token.type == TOK_AND) op = "&&"; else if (n->token.type == TOK_OR) op = "||"; out_format("%s", op); out_append(" "); gen_expr(n->children[1]); out_append(")"); return 0; }
+static const char *view_ret_target = NULL; /* 由 gen_let/gen_assign 设置在 gen_expr 之前，供 view 返回调用使用 */
+static int view_ret_target_ref = 1;       /* 1: 生成 &(target); 0: target 已是指针，直接使用 */
+
+/* 预扫描函数调用参数，将返回 view 类型的函数调用/类型转换参数提升为独立语句。
+ * 声明和初始化调用写入 pre_buf（不是 out_buf），由调用者在适当时机插入到输出中。 */
+#define MAX_CALL_ARGS 128
+static void hoist_view_ret_call_args(ASTNode *n, int *hoisted_tmp, int *hoisted_as_ptr) {
+    for (int i = 0; i < n->child_count; i++) { hoisted_tmp[i] = -1; hoisted_as_ptr[i] = 0; }
+    for (int i = 1; i < n->child_count; i++) {
+        ASTNode *arg = n->children[i];
+        if (arg->type == AST_BORROW_EXPR) continue;
+        if (!arg->type_annotation || !is_view_type(arg->type_annotation)) continue;
+
+        ASTNode *call_node = NULL;
+        int need_cast = 0;
+        if (arg->type == AST_CALL_EXPR) {
+            call_node = arg;
+        } else if (arg->type == AST_TYPE_CAST && arg->child_count >= 2) {
+            ASTNode *src = arg->children[0];
+            ASTNode *tgt = arg->children[1];
+            if (src->type == AST_CALL_EXPR && src->type_annotation && is_view_type(src->type_annotation)) {
+                const char *tgt_ct;
+                if (tgt->type == AST_TYPE_PTR || tgt->type == AST_BORROW_TYPE) {
+                    tgt_ct = ast_type_to_c(tgt);
+                } else {
+                    tgt_ct = bs_type_to_c(tgt->token.lexeme);
+                }
+                if (strstr(tgt_ct, "*")) {
+                    call_node = src;
+                    need_cast = 1;
+                }
+            }
+        }
+        if (!call_node) continue;
+
+        const char *arg_ct = bs_type_to_c(call_node->type_annotation);
+        int my_tmp = tmp_counter++;
+        hoisted_tmp[i] = my_tmp;
+        hoisted_as_ptr[i] = need_cast;
+
+        /* 写入 pre_buf：声明临时变量（带缩进） */
+        char line[256];
+        snprintf(line, sizeof(line), "%*s%s __tmp_%d;\n", out_level * 4, "", arg_ct, my_tmp);
+        pre_append(line);
+
+        /* 设置 view_ret_target 让内层 gen_call 直接写入 __tmp_N */
+        const char *svt = view_ret_target;
+        int svtr = view_ret_target_ref;
+        char tn[32];
+        snprintf(tn, sizeof(tn), "__tmp_%d", my_tmp);
+        view_ret_target = strdup(tn);
+        if (!view_ret_target) return;
+        view_ret_target_ref = 1;
+
+        /* 生成初始化调用：捕获 gen_expr 输出，加缩进后写入 pre_buf */
+        size_t saved_out_size = out_size;
+        gen_expr(call_node);
+        if (out_size > saved_out_size) {
+            char init_line[4096];
+            snprintf(init_line, sizeof(init_line), "%*s%s;\n", out_level * 4, "", out_buf + saved_out_size);
+            pre_append(init_line);
+            out_size = saved_out_size;
+            out_buf[out_size] = '\0';
+        }
+
+        view_ret_target = svt;
+        view_ret_target_ref = svtr;
+    }
+}
+
+/* 生成调用实参（不含函数名与外层括号）；可变参数按规范 §6.4.2 打包为槽数组：
+   槽 0 = 额外实参个数，槽 1..n = 64 位槽值 */
+/* 可变参数函数注册表（前向声明遍历时登记，codegen 阶段查询） */
+/* Arena 默认启用（§8.8）；--no-arena 时置 1，生成 main 前置代码时跳过 hub_arena_init */
+static int g_no_arena = 0;
+static char *g_variadic_fns[256]; static int g_variadic_fn_count = 0;
+static int fn_is_variadic(const char *name) {
+    for (int i = 0; i < g_variadic_fn_count; i++)
+        if (strcmp(g_variadic_fns[i], name) == 0) return 1;
+    return 0;
+}
+static int emit_call_args(ASTNode *n, int va_named, int *hoisted, int *has_ptr) {
+    int extra = 0, pt = tmp_counter++;
+    if (va_named >= 0 && n->child_count - 1 > va_named)
+        extra = n->child_count - 1 - va_named;
+    int first = 1;
+    for (int i = 1; i < n->child_count; i++) {
+        if (extra > 0 && i == va_named + 1) {
+            if (!first) out_append(", ");
+            first = 0;
+            out_format("({ void* __va_%d = hub_alloc((U64)(8*(%d+1))); ((long long*)__va_%d)[0] = %d;", pt, pt, pt, extra);
+        }
+        if (extra > 0 && i > va_named) {
+            out_format("((long long*)__va_%d)[%d] = (long long)(", pt, i - va_named);
+            gen_expr(n->children[i]);
+            out_append(");");
+            continue;
+        }
+        if (!first) out_append(", ");
+        first = 0;
+        if (n->children[i]->type == AST_VARIADIC) { out_append("..."); continue; }
+        if (hoisted[i] >= 0) {
+            if (has_ptr[i]) out_format("(char*)&__tmp_%d", hoisted[i]);
+            else out_format("&__tmp_%d", hoisted[i]);
+            continue;
+        }
+        if (n->children[i]->type != AST_BORROW_EXPR && n->children[i]->type_annotation && is_view_type(n->children[i]->type_annotation) && !(n->children[i]->type == AST_TYPE_CAST && n->children[i]->child_count >= 2 && n->children[i]->children[1] && (n->children[i]->children[1]->type == AST_TYPE_PTR || n->children[i]->children[1]->type == AST_BORROW_TYPE))) {
+            out_append("&("); gen_expr(n->children[i]); out_append(")");
+            continue;
+        }
+        gen_expr(n->children[i]);
+    }
+    if (extra > 0) out_format("__va_%d; })", pt);
+    return 0;
+}
+static int gen_call(ASTNode *n) {
+    if (n->child_count < 1) return -1;
+    ASTNode *func = n->children[0];
+    /* v0.5.0 内建 countof: 语义阶段已把行数折入 n->token.value.int_val */
+    if (func->type == AST_IDENT_EXPR && strcmp(func->token.lexeme, "countof") == 0) {
+        out_format("%lld", n->token.value.int_val);
+        return 0;
+    }
+    /* SAL: free(x as Ptr) — 从 SAL 跟踪中移除防止双重释放 */
+    if (func->type == AST_IDENT_EXPR && n->child_count >= 2 &&
+        (strcmp(func->token.lexeme, "free") == 0 || strcmp(func->token.lexeme, "xfree") == 0)) {
+        ASTNode *arg = n->children[1];
+        if (arg->type == AST_TYPE_CAST && arg->child_count >= 1) {
+            ASTNode *inner = arg->children[0];
+            if (inner->type == AST_IDENT_EXPR) {
+                const char *inner_type = inner->type_annotation ? inner->type_annotation : expr_type(inner);
+                if (inner_type && is_string_type(inner_type)) sal_remove(inner->token.lexeme);
+            }
+        }
+    }
+    const char *saved_target = view_ret_target;
+    int saved_ref = view_ret_target_ref;
+    view_ret_target = NULL;
+    /* 可变参数（§6.4.2）：识别被调函数，具名参数之外的实参打包为槽数组 */
+    int va_named = -1;
+    if (func->type == AST_IDENT_EXPR && fn_is_variadic(func->token.lexeme)) {
+        Symbol *cs = find_sym(sem_scope, func->token.lexeme);
+        va_named = (cs && cs->param_count >= 1) ? cs->param_count - 1 : 1;
+    }
+    int is_view_ret = (n->type_annotation && is_view_type(n->type_annotation));
+    int is_view_constructor = (func->type == AST_IDENT_EXPR && is_view_ret && isupper((unsigned char)func->token.lexeme[0]));
+    if (is_view_constructor) {
+        out_append("(");
+        gen_expr(func);
+        out_append("){0}");
+        view_ret_target = saved_target;
+        view_ret_target_ref = saved_ref;
+        return 0;
+    }
+    /* view 类型返回值：需要一个临时变量存放结果 */
+    if (is_view_ret) {
+        const char *ct = bs_type_to_c(n->type_annotation);
+        /* 如果有 view_ret_target（从 gen_let/gen_assign 传入），直接使用它 */
+        if (saved_target) {
+            /* 提升参数中的 view 返回调用为独立语句 */
+            int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
+            hoist_view_ret_call_args(n, hoisted, has_ptr);
+            /* 生成函数调用 */
+            gen_expr(func);
+            out_append("(");
+            if (saved_ref) out_format("&%s", saved_target);
+            else out_append(saved_target);
+            if (n->child_count > 1) {
+                out_append(", ");
+                emit_call_args(n, va_named, hoisted, has_ptr);
+            }
+            out_append(")");
+            view_ret_target = saved_target;
+            view_ret_target_ref = saved_ref;
+            return 0;
+        }
+        /* 否则（内联调用），创建临时变量并用 GCC statement expression 包装 */
+        int my_tmp = tmp_counter++;
+        /* 提升参数中的 view 返回调用为独立语句（在 __cret 语句之前） */
+        int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
+        hoist_view_ret_call_args(n, hoisted, has_ptr);
+        out_format("({ %s __cret_%d; ", ct, my_tmp);
+        gen_expr(func);
+        out_format("(&__cret_%d", my_tmp);
+        if (n->child_count > 1) {
+            out_append(", ");
+            emit_call_args(n, va_named, hoisted, has_ptr);
+        }
+        out_format("); __cret_%d; })", my_tmp);
+        view_ret_target = saved_target;
+        view_ret_target_ref = saved_ref;
+        return 0;
+    }
+    /* 提升参数中的 view 返回调用为独立语句 */
+    int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
+    hoist_view_ret_call_args(n, hoisted, has_ptr);
+    gen_expr(func);
+    out_append("(");
+    emit_call_args(n, va_named, hoisted, has_ptr);
+    out_append(")");
+    view_ret_target = saved_target;
+    view_ret_target_ref = saved_ref;
+    return 0;
+}
+static int gen_borrow(ASTNode *n) { if (n->child_count < 1) return -1; out_append("&"); gen_expr(n->child_count > 1 ? n->children[1] : n->children[0]); return 0; }
+static int gen_cast(ASTNode *n) { if (n->child_count < 2) return -1;
+    ASTNode *tn = n->children[1];
+    ASTNode *sv = n->children[0];
+    const char *ct;
+    if (tn->type == AST_TYPE_PTR || tn->type == AST_BORROW_TYPE) {
+        ct = ast_type_to_c(tn);
+    } else {
+        const char *tname = tn->token.lexeme;
+        ct = bs_type_to_c(tname);
+    }
+    /* 当源是 view 类型，目标是 Ptr 时，取地址。排除 borrow 表达式（已含 &） */
+    if (sv->type != AST_BORROW_EXPR && sv->type_annotation && is_view_type(sv->type_annotation) && strstr(ct, "*")) {
+        /* 如果源是函数调用，需要先存到临时变量 */
+        if (sv->type == AST_CALL_EXPR) {
+            const char *vct = bs_type_to_c(sv->type_annotation);
+            int my_tmp = tmp_counter++;
+            out_format("({ %s __vtmp_%d; ", vct, my_tmp);
+            const char *saved_vrt = view_ret_target;
+            int saved_vrtr = view_ret_target_ref;
+            char tmp_name_buf[32];
+            snprintf(tmp_name_buf, sizeof(tmp_name_buf), "__vtmp_%d", my_tmp);
+            view_ret_target = strdup(tmp_name_buf);
+            if (!view_ret_target) return -1;
+            view_ret_target_ref = 1;
+            gen_expr(sv);
+            view_ret_target = saved_vrt;
+            view_ret_target_ref = saved_vrtr;
+            out_format("; (char*)&__vtmp_%d; })", my_tmp);
+        } else if (sv->type == AST_IDENT_EXPR) {
+            /* 检查是否是 view 参数（命名冲突时用局部变量存储） */
+            const char *sv_name = sv->token.lexeme;
+            int is_vp = 0;
+            for (int vi = 0; vi < view_param_count; vi++) {
+                if (view_param_names[vi] && strcmp(view_param_names[vi], sv_name) == 0) {
+                    is_vp = 1;
+                    break;
+                }
+            }
+            if (is_vp) {
+                /* view 参数：用原始指针参数，避免取地址局部变量 */
+                out_format("((char*)(%s__p))", sv_name);
+            } else {
+                out_append("(char*)&(");
+                gen_expr(sv);
+                out_append(")");
+            }
+        } else {
+            out_append("(char*)&(");
+            gen_expr(sv);
+            out_append(")");
+        }
+        return 0;
+    }
+    /* 当目标是 view 类型（非 Ptr），解引用指针获取 view 值 */
+    if (is_view_type(ct) && !strstr(ct, "*")) {
+        int vsz = view_type_size(ct);
+        if (vsz <= 0) vsz = 64;
+        ASTNode *sv = n->children[0];
+        int my_tmp = tmp_counter++;
+        /* view 变量赋值：memcpy 从 lvalue 拷贝 */
+        if ((sv->type == AST_IDENT_EXPR || sv->type == AST_FIELD_ACCESS) && sv->type_annotation && is_view_type(sv->type_annotation)) {
+            out_format("({ %s __vtmp_%d; memcpy(&__vtmp_%d, &(", ct, my_tmp, my_tmp);
+            gen_expr(sv);
+            out_format("), %d); __vtmp_%d; })", vsz, my_tmp);
+        } else {
+            /* Ptr → view：解引用指针。
+             * 特例：源是视图字段访问且其字段类型是 Ptr/指针（如函数指针字段），
+             * 应取字段裸值本身，而非把字段值当地址再解引用。 */
+            int is_ptr_field = 0;
+            if (sv->type == AST_FIELD_ACCESS && sv->type_annotation) {
+                const char *fct = bs_type_to_c(sv->type_annotation);
+                if (strstr(fct, "*")) is_ptr_field = 1;
+            }
+            if (is_ptr_field) {
+                out_append("((");
+                out_append(ct);
+                out_append(")");
+                gen_expr(sv);
+                out_append(")");
+            } else {
+                out_format("((%s*)", ct);
+                gen_expr(sv);
+                out_format(")[0]");
+            }
+        }
+        return 0;
+    }
+    out_append("("); out_format("%s)(", ct); gen_expr(n->children[0]); out_append(")");
+    return 0; }
+static int gen_type_name(ASTNode *n) { return out_append(bs_type_to_c(n->token.lexeme)); }
+
+static int gen_import(ASTNode *n) {
+    (void)n;
+    /* 导入在AST级别由 merge_imports 处理，代码生成时忽略 */
+    return 0;
+}
+
+static int gen_expr(ASTNode *n) {
+    if (!n) return -1;
+    switch (n->type) {
+        case AST_LITERAL_EXPR: return gen_literal(n); case AST_IDENT_EXPR: return gen_ident(n);
+        case AST_BINARY_EXPR: return gen_binary(n); case AST_CALL_EXPR: return gen_call(n);
+        case AST_BORROW_EXPR: return gen_borrow(n); case AST_TYPE_CAST: return gen_cast(n);
+        case AST_FIELD_ACCESS: {
+            if (n->child_count >= 2) {
+                int need_paren = (n->children[0]->type == AST_DEREF_EXPR || n->children[0]->type == AST_TYPE_CAST || n->children[0]->type == AST_BINARY_EXPR);
+                if (need_paren) out_append("(");
+                gen_expr(n->children[0]);
+                if (need_paren) out_append(")");
+                out_append("."); out_append(n->children[1]->token.lexeme);
+            }
+            return 0;
+        }
+        case AST_VIEW_CONSTRUCT: {
+            if (n->child_count >= 1 && n->children[0]->type == AST_TYPE_NAME) {
+                out_format("(%s){", bs_type_to_c(n->children[0]->token.lexeme));
+                for (int i = 1; i < n->child_count; i += 2) {
+                    if (i > 1) out_append(", ");
+                    if (i + 1 < n->child_count) {
+                        out_format(".%s = ", n->children[i]->token.lexeme);
+                        gen_expr(n->children[i + 1]);
+                    }
+                }
+                out_append("}");
+            }
+            return 0;
+        }
+        case AST_UNARY_EXPR: if (n->child_count == 1) { if (n->token.type == TOK_MINUS) { out_append("-"); } else { out_append("!"); } gen_expr(n->children[0]); } return 0;
+        case AST_DEREF_EXPR: if (n->child_count == 1) { out_append("*("); gen_expr(n->children[0]); out_append(")"); } return 0;
+        case AST_TYPE_NAME: return gen_type_name(n);
+         case AST_VARIADIC: return out_append("...");
+case AST_SIZEOF_EXPR: { 
+            // sizeof(type) -> 编译期常量（与 BS 编译器一致）
+            if (n->child_count >= 1) {
+                ASTNode *type_node = n->children[0];
+                const char *type_name = "int";
+                if (type_node->type == AST_TYPE_NAME) {
+                    type_name = type_node->token.lexeme;
+                } else if (type_node->type == AST_IDENT_EXPR) {
+                    type_name = type_node->token.lexeme;
+                }
+                int sz = view_type_size(type_name);
+                if (sz > 0) {
+                    out_format("%d", sz);
+                } else if (is_view_type(type_name)) {
+                    int vsz = view_type_size(type_name);
+                    if (vsz > 0) out_format("%d", vsz);
+                    else out_append("sizeof(void*)");
+                } else {
+                    out_append("sizeof(void*)");
+                }
+            } else {
+                out_append("4");
+            }
+            return 0; 
+        }
+        case AST_OFFSET_OF_EXPR: { 
+            // offset_of(type.field) -> 编译期常量（与 BS 编译器一致）
+            if (n->child_count >= 2) {
+                ASTNode *type_node = n->children[0];
+                ASTNode *field_node = n->children[1];
+                if (type_node->type == AST_TYPE_NAME && field_node->type == AST_IDENT_EXPR) {
+                    const char *type_name = type_node->token.lexeme;
+                    const char *field_name = field_node->token.lexeme;
+                    ViewType *vt = view_table_find(&sem_ctx->view_table, type_name);
+                    if (vt) {
+                        ViewField *vf = view_find_field(vt, field_name);
+                        if (vf) {
+                            out_format("%d", vf->offset);
+                        } else {
+                            out_append("0");
+                        }
+                    } else {
+                        out_append("0");
+                    }
+                } else {
+                    out_append("0");
+                }
+            } else {
+                out_append("0");
+            }
+            return 0; 
+        }
+         case AST_STATIC_ASSERT: {
+             // static_assert(condition, message) - generate C static_assert
+             if (n->child_count >= 1) {
+                 // First child is the condition expression
+                 out_append("static_assert(");
+                 gen_expr(n->children[0]);
+                 // Second child (if exists) is the message string
+                 if (n->child_count >= 2) {
+                     out_append(", \"");
+                     // Extract message string from literal
+                     if (n->children[1]->type == AST_LITERAL_EXPR && n->children[1]->token.type == TOK_STRING) {
+                         out_append(n->children[1]->token.lexeme);
+                     }
+                     out_append("\"");
+                 }
+                 out_append(")");
+             } else {
+                 out_append("static_assert(1)"); // pass by default
+             }
+             return 0;
+         }
+         default: return -1;
+    }
+}
+
+const char* ast_type_to_c(ASTNode *n) {
+    if (!n) return "int";
+    switch (n->type) {
+        case AST_TYPE_NAME: return bs_type_to_c(n->token.lexeme);
+        case AST_BORROW_TYPE:
+        case AST_TYPE_PTR:
+            if (n->child_count >= 1) { const char *et = ast_type_to_c(n->children[0]); static char pbuf[256]; snprintf(pbuf, sizeof(pbuf), "%s*", et); return pbuf; }
+            return "char*";
+        default: return "int";
+    }
+}
+
+static int gen_let(ASTNode *n) {
+    if (n->child_count == 0) return -1;
+    size_t stmt_start = out_size;
+    out_indent();
+    const char *vn = NULL;
+    int name_idx = -1;
+    for (int i = 0; i < n->child_count; i++)
+        if (n->children[i]->type == AST_IDENT_EXPR) { vn = n->children[i]->token.lexeme; name_idx = i; break; }
+    if (!vn) return -1;
+    /* v0.5.0 静态表全局: T name[N] = { 复合字面量, … }; 变量使用处按 Ptr 自然衰减 */
+    {
+        ASTNode *tt = NULL;
+        for (int i = 0; i < n->child_count; i++)
+            if (n->children[i]->type == AST_TABLE_TYPE) { tt = n->children[i]; break; }
+        if (tt) {
+            ASTNode *lit = NULL;
+            for (int i = 0; i < n->child_count; i++)
+                if (n->children[i]->type == AST_TABLE_LITERAL) { lit = n->children[i]; break; }
+            if (!lit || lit->child_count == 0 || tt->child_count < 1) { out_size = stmt_start; if (out_buf) out_buf[out_size] = '\0'; return -1; }
+            const char *elem_c = bs_type_to_c(tt->children[0]->token.lexeme);
+            out_format("%s %s[%d] = {", elem_c, vn, lit->child_count);
+            /* 行用嵌套花括号而非复合字面量: libtcc 0.9.27 对静态初始化器中的
+               复合字面量会丢失首个重定位 (行首字符串指针被置 0) */
+            for (int i = 0; i < lit->child_count; i++) {
+                ASTNode *row = lit->children[i];
+                if (i > 0) out_append(", ");
+                if (!row || row->type != AST_VIEW_CONSTRUCT) { out_size = stmt_start; if (out_buf) out_buf[out_size] = '\0'; return -1; }
+                out_append("{");
+                for (int j = 1; j < row->child_count; j += 2) {
+                    if (j + 1 >= row->child_count) { out_size = stmt_start; if (out_buf) out_buf[out_size] = '\0'; return -1; }
+                    if (j > 1) out_append(", ");
+                    const char *fname = row->children[j]->type_annotation
+                        ? row->children[j]->children[0]->token.lexeme
+                        : row->children[j]->token.lexeme;
+                    out_format(".%s = ", fname);
+                    gen_expr(row->children[j + 1]);
+                }
+                out_append("}");
+            }
+            out_append("}");
+            pre_insert_at(stmt_start);
+            out_append(";\n");
+            return 0;
+        }
+    }
+    const char *ct = "int"; ASTNode *ie = NULL; int has_explicit_type = 0;
+    const char *bs_decl_type = NULL;
+    for (int i = 0; i < n->child_count; i++) {
+        if (n->children[i]->type == AST_TYPE_NAME) { bs_decl_type = n->children[i]->token.lexeme; ct = bs_type_to_c(bs_decl_type); has_explicit_type = 1; }
+        else if (n->children[i]->type == AST_TYPE_PTR || n->children[i]->type == AST_BORROW_TYPE) { ct = ast_type_to_c(n->children[i]); has_explicit_type = 1; }
+        else if (n->children[i]->type == AST_IDENT_EXPR && i != name_idx) ie = n->children[i];
+        else if (n->children[i]->type != AST_IDENT_EXPR && n->children[i]->type != AST_MUT && n->children[i]->type != AST_TYPE_NAME && n->children[i]->type != AST_TYPE_PTR && n->children[i]->type != AST_BORROW_TYPE) ie = n->children[i];
+    }
+    if (!ct) ct = "int";
+    if (!has_explicit_type && n->type_annotation && strcmp(n->type_annotation, "unknown") != 0) {
+        ct = bs_type_to_c(n->type_annotation);
+    }
+    else if (!has_explicit_type && ie) { const char *et = expr_type(ie); if (strcmp(et, "unknown") != 0) ct = bs_type_to_c(et); }
+    if (!ct) ct = "int";
+    int is_view_ret_call = (ie && ie->type == AST_CALL_EXPR && ie->type_annotation && is_view_type(ie->type_annotation) && !(ie->children[0]->type == AST_IDENT_EXPR && isupper((unsigned char)ie->children[0]->token.lexeme[0])));
+    if (is_view_ret_call) {
+        /* view 类型函数返回值 — 先声明变量，再传递 &vn 给 callee */
+        const char *saved_target = view_ret_target;
+        int saved_ref = view_ret_target_ref;
+        out_format("%s %s;\n", ct, vn);
+        view_ret_target = vn;
+        view_ret_target_ref = 1;
+        out_indent(); gen_expr(ie);
+        pre_insert_at(stmt_start);
+        out_append(";\n");
+        view_ret_target = saved_target;
+        view_ret_target_ref = saved_ref;
+        return 0;
+    } else if (ie && ct && is_view_type(ct) && !is_view_ret_call && ie->type != AST_BORROW_EXPR) {
+        /* dereference Ptr→view when RHS type is non-view */
+        int needs_deref = 0;
+        if (ie->type == AST_IDENT_EXPR) {
+            const char *ta = ie->type_annotation;
+            if (ta && strcmp(ta, "unknown") != 0 && !is_view_type(ta)) needs_deref = 1;
+        } else if (ie->type == AST_CALL_EXPR) {
+            const char *ta = ie->type_annotation;
+            if (ta && strcmp(ta, "unknown") != 0 && !is_view_type(ta)) needs_deref = 1;
+        }
+        if (needs_deref) {
+            out_format("%s %s = *(%s*)", ct, vn, ct);
+            gen_expr(ie);
+            pre_insert_at(stmt_start);
+            out_append(";\n");
+            return 0;
+        }
+        out_format("%s %s", ct, vn);
+    } else if (ie && ie->type == AST_BORROW_EXPR) {
+        out_format("%s %s", ct, vn);
+    } else {
+        out_format("%s %s", ct, vn);
+    }
+    if (ie) {
+        /* SAL 只跟踪显式声明为 string 的变量；Ptr 变量由用户手动管理 */
+        int is_sal_string = bs_decl_type ? (strcmp(bs_decl_type, "string") == 0)
+                                         : is_string_type(ct);
+        /* SAL: string-to-string 移动语义 */
+        if (is_sal_string && ie->type == AST_IDENT_EXPR && sal_is_owned(ie->token.lexeme)) {
+            out_append(" = "); gen_expr(ie);
+            out_append("; "); gen_expr(ie);
+            out_append(" = (string)0;\n");
+            sal_remove(ie->token.lexeme);
+            sal_add(vn);
+            return 0;
+        }
+        out_append(" = "); gen_expr(ie);
+        pre_insert_at(stmt_start);
+        /* SAL: 跟踪堆分配的 string 变量 */
+        if (is_sal_string && sal_is_heap_string(ie)) {
+            sal_add(vn);
+        }
+    } else {
+        /* 规范 §4.1: 无初始化式的 let 由编译器零填充, 读取未写字段为已定义行为 */
+        out_append(" = {0}");
+    }
+    out_append(";\n"); return 0;
+}
+
+static int gen_assign(ASTNode *n) {
+    if (n->child_count < 2) return -1;
+    size_t stmt_start = out_size;
+    ASTNode *rhs = n->children[1];
+    if (rhs->type == AST_CALL_EXPR && rhs->type_annotation && is_view_type(rhs->type_annotation) && !(rhs->children[0]->type == AST_IDENT_EXPR && isupper((unsigned char)rhs->children[0]->token.lexeme[0]))) {
+        /* view 类型函数赋值 — 生成 func_name(&lhs, args) 而非 lhs = func_name(lhs, args) */
+        const char *saved_target = view_ret_target;
+        int saved_ref = view_ret_target_ref;
+        /* 提升参数中的 view 返回调用为独立语句 */
+        int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
+        hoist_view_ret_call_args(rhs, hoisted, has_ptr);
+        /* 生成函数名 */
+        out_indent();
+        ASTNode *func = rhs->children[0];
+        gen_expr(func);
+        out_append("(");
+        /* 第一个参数: &lhs */
+        out_append("&(");
+        gen_expr(n->children[0]);
+        out_append(")");
+        /* 剩余参数 */
+        for (int i = 1; i < rhs->child_count; i++) {
+            out_append(", ");
+            if (hoisted[i] >= 0) {
+                if (has_ptr[i]) out_format("(char*)&__tmp_%d", hoisted[i]);
+                else out_format("&__tmp_%d", hoisted[i]);
+            } else if (rhs->children[i]->type != AST_BORROW_EXPR && rhs->children[i]->type_annotation && is_view_type(rhs->children[i]->type_annotation)) {
+                out_append("&("); gen_expr(rhs->children[i]); out_append(")");
+            } else {
+                gen_expr(rhs->children[i]);
+            }
+        }
+        out_append(");\n");
+        pre_insert_at(stmt_start);
+        view_ret_target = saved_target;
+        view_ret_target_ref = saved_ref;
+        return 0;
+    }
+    ASTNode *lhs = n->children[0];
+    /* SAL: string-to-string 移动语义 on assignment */
+    if (is_string_type(expr_type(lhs)) && rhs->type == AST_IDENT_EXPR && sal_is_owned(rhs->token.lexeme)) {
+        out_indent(); gen_expr(lhs); out_append(" = "); gen_expr(rhs);
+        out_append("; "); gen_expr(rhs); out_append(" = (string)0;\n");
+        sal_remove(rhs->token.lexeme);
+        return 0;
+    }
+    /* SAL: 如果 lhs 是 owned string, 先释放旧值再赋值 */
+    if (is_string_type(expr_type(lhs)) && lhs->type == AST_IDENT_EXPR && sal_is_owned(lhs->token.lexeme)) {
+        out_indent(); out_append("{ char* __old = "); gen_expr(lhs);
+        out_append("; "); gen_expr(lhs); out_append(" = "); gen_expr(rhs);
+        out_append("; if (__old) hub_free((Ptr)__old); }\n");
+    } else {
+        out_indent(); gen_expr(lhs); out_append(" = "); gen_expr(rhs);
+        pre_insert_at(stmt_start);
+        out_append(";\n");
+    }
+    /* SAL: 跟踪堆分配的 string */
+    if (is_string_type(expr_type(lhs)) && sal_is_heap_string(rhs) && lhs->type == AST_IDENT_EXPR) {
+        if (!sal_is_owned(lhs->token.lexeme)) sal_add(lhs->token.lexeme);
+    }
+    return 0;
+}
+static int gen_const(ASTNode *n) { 
+    if (n->child_count >= 2) { 
+        out_indent(); 
+        out_format("#define %s ", n->children[0]->token.lexeme); 
+        gen_expr(n->children[n->child_count - 1]); 
+        out_append("\n"); 
+    } 
+    return 0; 
+}
+static int gen_extern(ASTNode *n) {
+    int i;
+    int start = (n->child_count > 0 && n->children[0]->type == AST_LITERAL_EXPR) ? 1 : 0;
+    for (i = start; i < n->child_count; i++) {
+        ASTNode *fn = n->children[i];
+        if (fn->type == AST_FN_DECL && fn->child_count >= 1) {
+            const char *rn = fn->children[0]->token.lexeme;
+            { Symbol *_bs = find_sym(sem_scope, rn); if (_bs && _bs->is_builtin) continue; }
+            /* 运行时函数完全由 runtime.h/runtime.bs 自动导入，不再需要内置函数映射 */
+            /* 注意："hub_" 为 4 字符前缀，strncmp 长度必须为 4，写 5 会因第 5 字节永不相等而使过滤失效 */
+            if (strncmp(rn, "hub_", 4) == 0) continue;
+            const char *rt = "void";
+            int j;
+            for (j = 1; j < fn->child_count; j++) {
+                if (fn->children[j]->type == AST_TYPE_NAME) { rt = bs_type_to_c(fn->children[j]->token.lexeme); break; }
+            }
+            out_append("extern "); out_format("%s %s(", rt, rn);
+            int f = 1;
+            for (j = 1; j < fn->child_count; j++) {
+                if (fn->children[j]->type == AST_PARAM) {
+                    if (!f) out_append(", ");
+                    f = 0;
+                    /* Check if variadic */
+                    int is_variadic = 0;
+                    for (int k = 0; k < fn->children[j]->child_count; k++) {
+                        if (fn->children[j]->children[k]->type == AST_VARIADIC) {
+                            is_variadic = 1;
+                            break;
+                        }
+                    }
+                    if (is_variadic) {
+                        /* §6.4.2: 可变参数按槽数组指针声明，不再透传 C 变参 */
+                        const char *vn = "args";
+                        for (int k = 0; k < fn->children[j]->child_count; k++)
+                            if (fn->children[j]->children[k]->type == AST_IDENT_EXPR) vn = fn->children[j]->children[k]->token.lexeme;
+                        out_format("void* %s", vn);
+                        /* 登记到 codegen 可变参数注册表 */
+                        if (g_variadic_fn_count < 256) {
+                            const char *fname = fn->children[0]->token.lexeme;
+                            g_variadic_fns[g_variadic_fn_count++] = strdup(fname);
+                        }
+                        continue;
+                    }
+                    const char *pt = "int";
+                    for (int k = 0; k < fn->children[j]->child_count; k++) {
+                        if (fn->children[j]->children[k]->type == AST_TYPE_NAME) { pt = bs_type_to_c(fn->children[j]->children[k]->token.lexeme); break; }
+                        else if (fn->children[j]->children[k]->type == AST_TYPE_NAME) { pt = ast_type_to_c(fn->children[j]->children[k]); break; }
+                    }
+                    out_append(pt);
+                }
+            }
+            out_append(");\n");
+        }
+    }
+    return 0;
+}
+
+static int fn_params_count(ASTNode *fn) {
+    int c = 0;
+    for (int j = 1; j < fn->child_count; j++)
+        if (fn->children[j]->type == AST_PARAM) c++;
+    return c;
+}
+static int gen_param_list(ASTNode *fn) {
+    int first = 1;
+    for (int j = 1; j < fn->child_count; j++) {
+        if (fn->children[j]->type != AST_PARAM) continue;
+        if (!first) out_append(", ");
+        first = 0;
+        /* Check if this is a variadic param */
+        int is_variadic = 0;
+        for (int k = 0; k < fn->children[j]->child_count; k++) {
+            if (fn->children[j]->children[k]->type == AST_VARIADIC) {
+                is_variadic = 1;
+                break;
+            }
+        }
+        if (is_variadic) {
+            /* §6.4.2: 可变参数按槽数组指针传递，不再透传 C 变参 */
+            const char *vn = "args";
+            for (int k = 0; k < fn->children[j]->child_count; k++)
+                if (fn->children[j]->children[k]->type == AST_IDENT_EXPR) vn = fn->children[j]->children[k]->token.lexeme;
+            out_format("void* %s", vn);
+            /* 登记到 codegen 可变参数注册表 */
+            if (g_variadic_fn_count < 256) {
+                const char *fname = fn->children[0]->token.lexeme;
+                g_variadic_fns[g_variadic_fn_count++] = strdup(fname);
+            }
+            continue;
+        }
+        const char *pt_bs = NULL;
+        const char *pt = "int";
+        const char *pn = "p";
+        char fnpt[512]; fnpt[0] = '\0';
+        for (int k = 0; k < fn->children[j]->child_count; k++) {
+            ASTNode *child = fn->children[j]->children[k];
+            if (child->type == AST_TYPE_NAME) { pt_bs = child->token.lexeme; pt = bs_type_to_c(pt_bs); }
+            else if (child->type == AST_TYPE_FN) {
+                /* 类型化函数指针形参: fn(P)->R → C "RET (*name)(C P)"，与 view 字段同一转换 (v0.3.0) */
+                const char *cn = type_ast_to_canon(child);
+                snprintf(fnpt, sizeof(fnpt), "%s", cn);
+            }
+            else if (child->type == AST_TYPE_PTR || child->type == AST_BORROW_TYPE) {
+                pt = ast_type_to_c(child);
+                /* 提取基础 BS 类型名用于 view 检测 */
+                if (child->child_count >= 1 && child->children[0]->type == AST_TYPE_NAME)
+                    pt_bs = child->children[0]->token.lexeme;
+            }
+            else if (child->type == AST_IDENT_EXPR) { pn = child->token.lexeme; }
+        }
+        if (fnpt[0]) {
+            /* "RET (*)(ARGS)" → "RET (*name)(ARGS)"，与 view 函数字段同法 */
+            const char *fptr = bs_fnptr_to_c(fnpt);
+            const char *m = strstr(fptr, " (*)(");
+            if (m) {
+                char pret[256];
+                size_t plen3 = (size_t)(m - fptr);
+                if (plen3 >= sizeof(pret)) plen3 = sizeof(pret) - 1;
+                memcpy(pret, fptr, plen3); pret[plen3] = '\0';
+                out_format("%s (*%s)(%s", pret, pn, m + 5);
+            } else {
+                out_format("%s %s", fptr, pn);
+            }
+        } else if (pt_bs && is_view_type(pt_bs)) {
+            /* 检查参数是否已经是 *ViewType（指针到 view）*/
+            int is_already_ptr = 0;
+            for (int k2 = 0; k2 < fn->children[j]->child_count; k2++) {
+                ASTNode *ch2 = fn->children[j]->children[k2];
+                if (ch2->type == AST_TYPE_PTR || ch2->type == AST_BORROW_TYPE) { is_already_ptr = 1; break; }
+            }
+            if (is_already_ptr) {
+                /* *WaitGroup → C: WaitGroup* wg（已是指针，不加额外 * 和 __p） */
+                out_format("%s %s", pt, pn);
+            } else {
+                /* WaitGroup → C: WaitGroup* wg__p（加 * 供 #define 解引用） */
+                out_format("%s* %s__p", pt, pn);
+            }
+        } else {
+            out_format("%s %s", pt, pn);
+        }
+    }
+    return 0;
+}
+
+static int c_type_size(const char *ct) {
+    if (!ct) return 4;
+    if (strcmp(ct, "char") == 0 || strcmp(ct, "signed char") == 0 || strcmp(ct, "unsigned char") == 0 || strcmp(ct, "bool") == 0) return 1;
+    if (strcmp(ct, "short") == 0 || strcmp(ct, "unsigned short") == 0) return 2;
+    if (strcmp(ct, "int") == 0 || strcmp(ct, "unsigned int") == 0 || strcmp(ct, "float") == 0) return 4;
+    if (strcmp(ct, "long long") == 0 || strcmp(ct, "unsigned long long") == 0 || strcmp(ct, "double") == 0) return 8;
+    if (strstr(ct, "*") != NULL) return 8;
+    return 4;
+}
+
+static int gen_view(ASTNode *n) {
+    if (n->child_count < 1) return -1;
+    const char *vn = n->children[0]->token.lexeme;
+    /* 视图字段使用显式 @偏移量 且为紧凑(pack)布局: 例如 Token.lexeme@4
+     * 紧跟在 type@0(I32) 之后, 若不加 packed, C 编译器会把 char* 对齐到 8
+     * 字节边界, 导致结构体实际偏移与 @偏移量不一致。而 bs 源码通过
+     * xptr_write / xptr_read 直接按 @偏移量读写原始内存(如 Symbol.return_type@20),
+     * 因此必须生成 packed 结构体, 让字段严格落在显式偏移上。
+     * 注意: tcc 0.9.27 在包含系统头文件后会忽略 __attribute__((packed)),
+     * 因此必须用 #pragma pack(1) 才能保证 gcc/tcc 布局一致。 */
+    out_format("#pragma pack(1)\ntypedef struct __attribute__((packed)) %s {\n", vn);
+    /* 收集发射单元: 普通字段(kind=0) 与显式 union 组(kind=1, 规范 §7.6)。
+       [v0.4.0] 同址普通字段已改由语义层报 [E1020], 此处不再自动分组。
+       ft 需拷贝保存: type_ast_to_canon 返回共享静态缓冲。 */
+    typedef struct { const char *fn2; char ft[280]; int off; int kind; int gsz; char mem[8][280]; int memc; } VField;
+    static VField vfs[128];
+    int vfc = 0;
+    int i;
+    for (i = 1; i < n->child_count; i++) {
+        if (n->children[i]->type == AST_UNION_BLOCK) {
+            ASTNode *u = n->children[i];
+            int base = -1, gsz = 0;
+            if (u->child_count >= 1 && u->children[0]->type == AST_LITERAL_EXPR &&
+                u->children[0]->token.type == TOK_INTEGER)
+                base = (int)u->children[0]->token.value.int_val;
+            if (base < 0 || vfc >= 128) continue;
+            vfs[vfc].fn2 = NULL; vfs[vfc].ft[0] = '\0'; vfs[vfc].off = base;
+            vfs[vfc].kind = 1; vfs[vfc].gsz = 0; vfs[vfc].memc = 0;
+            for (int j = 1; j < u->child_count; j++) {
+                ASTNode *m = u->children[j];
+                if (m->type != AST_FIELD_DECL) continue;
+                const char *mfn = "m"; char mft[280] = "int";
+                for (int k = 0; k < m->child_count; k++) {
+                    ASTNode *c = m->children[k];
+                    if (c->type == AST_IDENT_EXPR) mfn = c->token.lexeme;
+                    else if (c->type == AST_TYPE_NAME) snprintf(mft, sizeof(mft), "%s", bs_type_to_c(c->token.lexeme));
+                    else if (c->type == AST_TYPE_FN) { const char *cn = type_ast_to_canon(c); snprintf(mft, sizeof(mft), "%s", cn); }
+                }
+                int s2 = view_type_size(mft);
+                if (s2 <= 0) s2 = c_type_size(mft);
+                if (s2 > gsz) gsz = s2;
+                if (vfs[vfc].memc < 8) snprintf(vfs[vfc].mem[vfs[vfc].memc++], 280, "%s %s;", mft, mfn);
+            }
+            vfs[vfc].gsz = gsz;
+            vfc++;
+            continue;
+        }
+        if (n->children[i]->type != AST_FIELD_DECL) continue;
+        const char *fn2 = "int";
+        const char *ft = "int";
+        int field_offset = -1;
+        int j;
+        for (j = 0; j < n->children[i]->child_count; j++) {
+            ASTNode *c = n->children[i]->children[j];
+            if (c->type == AST_IDENT_EXPR) fn2 = c->token.lexeme;
+            else if (c->type == AST_TYPE_NAME) ft = bs_type_to_c(c->token.lexeme);
+            else if (c->type == AST_TYPE_FN) ft = type_ast_to_canon(c); /* fn(Ptr)->I32 → 完整原型 */
+            else if (c->type == AST_LITERAL_EXPR && c->token.type == TOK_INTEGER)
+                field_offset = (int)c->token.value.int_val;
+        }
+        if (vfc < 128) {
+            vfs[vfc].fn2 = fn2;
+            snprintf(vfs[vfc].ft, sizeof(vfs[vfc].ft), "%s", ft);
+            vfs[vfc].off = field_offset;
+            vfs[vfc].kind = 0;
+            vfc++;
+        }
+    }
+    int current_offset = 0;
+    for (i = 0; i < vfc; i++) {
+        if (vfs[i].kind == 1) {
+            /* 显式 union 组: 补齐起点 padding 后发射匿名联合体, 组宽推进偏移 */
+            if (vfs[i].off > current_offset) {
+                out_format("    char _pad%d[%d];\n", i, vfs[i].off - current_offset);
+                current_offset = vfs[i].off;
+            }
+            out_format("    union {\n");
+            for (int j = 0; j < vfs[i].memc; j++) out_format("        %s\n", vfs[i].mem[j]);
+            out_format("    };\n");
+            current_offset = vfs[i].off + vfs[i].gsz;
+            continue;
+        }
+        const char *fn2 = vfs[i].fn2;
+        const char *ft = vfs[i].ft;
+        int field_offset = vfs[i].off;
+        const char *ct = bs_type_to_c(ft);
+        int is_fn = is_fnptr_type(ft);
+        int fsz = is_fn ? 8 : view_type_size(ft);
+        if (!is_fn && fsz <= 0) fsz = c_type_size(ct);
+        /* Add padding if field offset is greater than current offset */
+        if (field_offset >= 0 && field_offset > current_offset) {
+            int pad_size = field_offset - current_offset;
+            out_format("    char _pad%d[%d];\n", i, pad_size);
+            current_offset = field_offset;
+        }
+        /* 函数指针字段: bs_fnptr_to_c 生成 "RET (*)(ARGS)"，需转为 "RET (*name)(ARGS)" */
+        if (is_fn) {
+            const char *fptr = bs_fnptr_to_c(ft);
+            const char *m = strstr(fptr, " (*)(");
+            if (m) {
+                char tmp[1024];
+                size_t plen3 = (size_t)(m - fptr);
+                if (plen3 >= sizeof(tmp)) plen3 = sizeof(tmp) - 1;
+                memcpy(tmp, fptr, plen3); tmp[plen3] = '\0';
+                out_format("    %s (*%s)(%s;\n", tmp, fn2, m + 5);
+            } else {
+                out_format("    %s %s;\n", fptr ? fptr : ct, fn2);
+            }
+        } else {
+            out_format("    %s %s;\n", ct, fn2);
+        }
+        current_offset += fsz;
+    }
+    out_format("} %s __attribute__((packed));\n#pragma pack()\n", vn);
+    return 0;
+}
+
+static int gen_fn_body(ASTNode *block, const char *rt) {
+    (void)rt;
+    if (!block || block->type != AST_BLOCK) return 0;
+    sal_push();
+    for (int i = 0; i < block->child_count; i++) {
+        if (gen_stmt(block->children[i]) < 0) { sal_pop(); return -1; }
+    }
+    sal_pop();
+    return 0;
+}
+
+/* 函数定义去重记录 */
+static char generated_fns[512][MAX_TOKEN_LEN];
+static int generated_fn_count = 0;
+
+static int gen_fn(ASTNode *n) {
+    if (n->child_count < 1) return -1;
+    const char *fn_name = n->children[0]->token.lexeme;
+    /* 无函数体的 fn 是前向声明：原型已由 gen_forward_declarations 输出，
+     * 这里只返回，不生成空函数体、也不占去重名额，否则真实定义会被跳过 */
+    int has_body = 0;
+    for (int i = 1; i < n->child_count; i++) { if (n->children[i]->type == AST_BLOCK) { has_body = 1; break; } }
+    if (!has_body) return 0;
+    /* 函数定义去重: 同名函数只生成一次 */
+    for (int di = 0; di < generated_fn_count; di++) {
+        if (strcmp(generated_fns[di], fn_name) == 0) return 0;
+    }
+    if (generated_fn_count < 512) { snprintf(generated_fns[generated_fn_count], MAX_TOKEN_LEN, "%s", fn_name); generated_fn_count++; }
+    const char *fn = n->children[0]->token.lexeme; const char *rt = "void"; const char *rt_bs = NULL; int bi = -1;
+    for (int i = 1; i < n->child_count; i++) {
+        if (n->children[i]->type == AST_TYPE_NAME) { rt_bs = n->children[i]->token.lexeme; rt = bs_type_to_c(rt_bs); }
+        else if (n->children[i]->type == AST_BLOCK) bi = i;
+    }
+    current_fn_ret_bs = rt_bs;
+    current_fn_ret_is_view = rt_bs && is_view_type(rt_bs);
+    if (strcmp(fn, "main") == 0) { rt = "int"; out_append(g_no_arena ? "int main(int __bscc_argc, char **__bscc_argv) {\n_bscc_set_args(__bscc_argc, __bscc_argv);\nsignal(SIGPIPE, SIG_IGN);\nsrand((unsigned int)((unsigned long)time(NULL) ^ ((unsigned long)getpid() << 16)));\n" : "int main(int __bscc_argc, char **__bscc_argv) {\n_bscc_set_args(__bscc_argc, __bscc_argv);\nhub_arena_init();\nsignal(SIGPIPE, SIG_IGN);\nsrand((unsigned int)((unsigned long)time(NULL) ^ ((unsigned long)getpid() << 16)));\n"); }
+    else if (current_fn_ret_is_view) {
+        /* view 类型返回值：void + __ret_0 参数，与 forward declaration 一致 */
+        const char *ct = bs_type_to_c(rt_bs);
+        out_format("void %s(%s* __ret_0", bscc_mangle(fn), ct);
+        if (fn_params_count(n) > 0) out_append(", ");
+        gen_param_list(n);
+        out_append(") {\n");
+    }
+    else {
+        out_format("%s %s", rt, bscc_mangle(fn)); out_append("("); gen_param_list(n); out_append(") {\n");
+    }
+    out_level++;
+    /* 对于 view 类型的参数，用 #define 将别名映射到指针解引用 */
+    view_param_count = 0;
+    for (int j = 1; j < n->child_count; j++) {
+        if (n->children[j]->type != AST_PARAM) continue;
+        const char *pt_bs = NULL;
+        const char *pn = NULL;
+        for (int k = 0; k < n->children[j]->child_count; k++) {
+            if (n->children[j]->children[k]->type == AST_TYPE_NAME) { pt_bs = n->children[j]->children[k]->token.lexeme; }
+            else if (n->children[j]->children[k]->type == AST_TYPE_PTR && n->children[j]->children[k]->child_count >= 1 && n->children[j]->children[k]->children[0]->type == AST_TYPE_NAME) { pt_bs = n->children[j]->children[k]->children[0]->token.lexeme; }
+            else if (n->children[j]->children[k]->type == AST_IDENT_EXPR) { pn = n->children[j]->children[k]->token.lexeme; }
+        }
+        if (pn && pt_bs && is_view_type(pt_bs)) {
+            /* 检查参数是否已经是 *ViewType（指针到 view），不需要 #define */
+            int is_ptr_param = 0;
+            for (int k3 = 0; k3 < n->children[j]->child_count; k3++) {
+                ASTNode *ch3 = n->children[j]->children[k3];
+                if (ch3->type == AST_TYPE_PTR || ch3->type == AST_BORROW_TYPE) { is_ptr_param = 1; break; }
+            }
+            if (is_ptr_param) {
+                /* *WaitGroup → C: WaitGroup* wg，已经是指针，无需 #define */
+                continue;
+            }
+            /* 检查参数名是否与 view 类型的字段名冲突 */
+            int conflicts = view_has_field(&sem_ctx->view_table, pt_bs, pn);
+            /* 也检查是否与其他 view 参数的字段名冲突 */
+            if (!conflicts) {
+                for (int j2 = 1; j2 < n->child_count; j2++) {
+                    if (j2 == j || n->children[j2]->type != AST_PARAM) continue;
+                    const char *pt2 = NULL;
+                    for (int k2 = 0; k2 < n->children[j2]->child_count; k2++) {
+                        if (n->children[j2]->children[k2]->type == AST_TYPE_NAME) pt2 = n->children[j2]->children[k2]->token.lexeme;
+                        else if (n->children[j2]->children[k2]->type == AST_TYPE_PTR && n->children[j2]->children[k2]->child_count >= 1 && n->children[j2]->children[k2]->children[0]->type == AST_TYPE_NAME) pt2 = n->children[j2]->children[k2]->children[0]->token.lexeme;
+                    }
+                    if (pt2 && is_view_type(pt2) && view_has_field(&sem_ctx->view_table, pt2, pn)) { conflicts = 1; break; }
+                }
+            }
+            if (1) {
+                /* 创建局部变量 + 写回模式，使 mut 参数的修改能传播回调用方 */
+                const char *ct = bs_type_to_c(pt_bs);
+                out_format("#define __bscc_%s (*%s__p)\n", pn, pn);
+                out_format("%s %s = __bscc_%s;\n", ct, pn, pn);
+            }
+            if (view_param_count < 32) { view_param_names[view_param_count++] = pn; }
+        }
+    }
+    if (bi >= 0) { if (gen_fn_body(n->children[bi], rt) < 0) { out_level--; return -1; } }
+    for (int u = 0; u < view_param_count; u++) {
+        const char *pn = view_param_names[u];
+        out_format("#undef __bscc_%s\n", pn);
+                out_format("*%s__p = %s;\n", pn, pn);
+    }
+    out_level--; out_indent(); out_append("}\n\n");
+    current_fn_ret_bs = NULL; current_fn_ret_is_view = 0;
+    return 0;
+}
+
+static int gen_when_stmt(ASTNode *n) {
+    if (n->child_count < 2) return -1;
+    size_t stmt_start = out_size;
+    out_indent(); out_append("if ("); gen_expr(n->children[0]); out_append(") {\n");
+    pre_insert_at(stmt_start);
+    out_level++;
+    sal_push();
+    if (n->children[1]->type == AST_BLOCK) gen_stmt(n->children[1]);
+    else if (n->children[1]->type == AST_RETURN_STMT || n->children[1]->type == AST_BREAK_STMT || n->children[1]->type == AST_CONTINUE_STMT || n->children[1]->type == AST_TRAP_STMT) { out_indent(); gen_stmt(n->children[1]); }
+    else { out_indent(); gen_expr(n->children[1]); out_append(";\n"); }
+    sal_pop();
+    out_level--; out_indent(); out_append("}");
+    for (int i = 2; i < n->child_count; i++) {
+        if (n->children[i]->type == AST_WHEN_STMT) {
+            /* 递归处理嵌套的 else when 分支 */
+            gen_when_stmt(n->children[i]);
+        } else if (i + 1 < n->child_count && n->children[i + 1]->type == AST_BLOCK) {
+            /* else if (cond): body 在 i+1 */
+            out_append(" else if ("); gen_expr(n->children[i]); pre_insert_at(stmt_start); out_append(") {\n");
+            out_level++;
+            sal_push();
+            gen_stmt(n->children[i + 1]);
+            sal_pop();
+            out_level--;
+            out_indent(); out_append("}"); i++;
+        } else if (n->children[i]->type == AST_BLOCK) {
+            /* else: body 在 i */
+            pre_insert_at(stmt_start);
+            out_append(" else {\n"); out_level++;
+            sal_push();
+            gen_stmt(n->children[i]);
+            sal_pop();
+            out_level--; out_indent(); out_append("}");
+        }
+    }
+    out_append("\n"); return 0;
+}
+
+static int gen_loop(ASTNode *n) { out_indent(); out_append("for (;;) {\n"); out_level++; sal_push(); if (n->child_count > 0) gen_stmt(n->children[0]); sal_pop(); out_level--; out_indent(); out_append("}\n"); return 0; }
+static int gen_break(void) { out_indent(); out_append("break;\n"); return 0; }
+static int gen_continue(void) { out_indent(); out_append("continue;\n"); return 0; }
+/* 在任何 return 处，先把 mut view 参数的修改写回调用方。
+ * 原因：函数结尾处虽有 *pn__p = pn 的写回逻辑，但函数体内部的
+ * return 语句会提前退出，绕过那段 epilogue，导致 mut view 参数的
+ * 修改（如 CompilerContext.pos）对调用方不可见，进而造成死循环。 */
+static void gen_view_param_writeback(void) {
+    for (int u = 0; u < view_param_count; u++) {
+        const char *pn = view_param_names[u];
+        out_indent();
+        out_append("*"); out_append(pn); out_append("__p = "); out_append(pn); out_append(";\n");
+    }
+}
+static int gen_return(ASTNode *n) {
+    size_t stmt_start = out_size;
+    out_indent();
+    /* SAL: 如果返回值是 owned string, 从跟踪中移除（防止双重释放） */
+    int ret_var_owned = 0;
+    const char *ret_var = NULL;
+    if (n->child_count > 0 && n->children[0]->type == AST_IDENT_EXPR) {
+        ret_var = n->children[0]->token.lexeme;
+        if (sal_is_owned(ret_var)) { ret_var_owned = 1; sal_remove(ret_var); }
+    }
+    if (current_fn_ret_is_view && n->child_count > 0) {
+        ASTNode *ret_expr = n->children[0];
+        if (ret_expr->type == AST_CALL_EXPR && ret_expr->type_annotation && is_view_type(ret_expr->type_annotation)) {
+            const char *saved_target = view_ret_target;
+            int saved_ref = view_ret_target_ref;
+            view_ret_target = "__ret_0";
+            view_ret_target_ref = 0;
+            gen_expr(ret_expr);
+            view_ret_target = saved_target;
+            view_ret_target_ref = saved_ref;
+            pre_insert_at(stmt_start);
+            out_append(";\n");
+            sal_pop_gen_free();
+            gen_view_param_writeback();
+            out_indent(); out_append("return;\n");
+        } else {
+            /* 先写回 mut view 参数，再赋值返回值，避免两者别名时（__ret_0 与 pn__p 相同）
+             * 参数回写覆盖返回值。返回值（修改值）最后生效。 */
+            gen_view_param_writeback();
+            out_append("*__ret_0 = "); gen_expr(ret_expr);
+            pre_insert_at(stmt_start);
+            out_append(";\n");
+            sal_pop_gen_free();
+            out_indent(); out_append("return;\n");
+        }
+    } else {
+        if (n->child_count > 0) {
+            ASTNode *ret_expr = n->children[0];
+            /* SAL: string 返回函数中，非 owned 的返回值必须拷贝为堆字符串，
+             * 否则调用方会在作用域结束时 free() 静态字面量或借用值 */
+            int wrap = 0;
+            if (current_fn_ret_bs && strcmp(current_fn_ret_bs, "string") == 0 &&
+                is_string_type(ret_expr->type_annotation ? ret_expr->type_annotation : expr_type(ret_expr))) {
+                if (ret_expr->type == AST_IDENT_EXPR && ret_var_owned) {
+                    wrap = 0; /* owned 局部变量 → 移动语义，不拷贝 */
+                } else if (ret_expr->type == AST_CALL_EXPR || ret_expr->type == AST_BINARY_EXPR) {
+                    wrap = 0; /* 函数调用/字符串拼接 → 已返回堆字符串 */
+                } else {
+                    wrap = 1; /* 字面量/借用值/参数 → 必须拷贝 */
+                }
+            }
+            if (ret_var_owned) {
+                /* Simple owned variable: free other strings, return variable */
+                sal_pop_gen_free();
+                gen_view_param_writeback();
+                out_append("return ");
+                out_append(ret_var);
+                pre_insert_at(stmt_start);
+                out_append(";\n");
+            } else {
+                /* Complex expression: save to temp to avoid SAL free before eval */
+                char tmp[64];
+                snprintf(tmp, sizeof(tmp), "__bs_ret_%d", tmp_counter++);
+                const char *ret_type_c = current_fn_ret_bs && strlen(current_fn_ret_bs) > 0 ? 
+                    bs_type_to_c(current_fn_ret_bs) : "char*";
+                if (!ret_type_c || strlen(ret_type_c) == 0) ret_type_c = "char*";
+                out_indent();
+                out_append("{\n");
+                out_level++;
+                out_indent();
+                out_append(ret_type_c);
+                out_append(" ");
+                out_append(tmp);
+                out_append(" = ");
+                if (wrap) out_append("hub_from_cstr(");
+                gen_expr(ret_expr);
+                if (wrap) out_append(")");
+                out_append(";\n");
+                /* 移除返回表达式中的 SAL 托管变量，防止被 sal_pop_gen_free 释放 */
+                sal_remove_expr_owned(ret_expr);
+                sal_pop_gen_free();
+                gen_view_param_writeback();
+                out_indent();
+                out_append("return ");
+                out_append(tmp);
+                out_append(";\n");
+                out_level--;
+                out_indent();
+                out_append("}\n");
+                pre_insert_at(stmt_start);
+            }
+        } else {
+            sal_pop_gen_free();
+            gen_view_param_writeback();
+            out_append("return");
+            pre_insert_at(stmt_start);
+            out_append(";\n");
+        }
+    }
+    return 0;
+}
+static int gen_trap(ASTNode *n) { (void)n; out_indent(); out_append("abort();\n"); return 0; }
+static int gen_block(ASTNode *n) { for (int i = 0; i < n->child_count; i++) gen_stmt(n->children[i]); return 0; }
+
+static int gen_stmt(ASTNode *n) {
+    if (!n) return 0;
+    switch (n->type) {
+        case AST_LET_STMT: return gen_let(n); case AST_ASSIGN_STMT: return gen_assign(n);
+        case AST_IMPORT: return gen_import(n); case AST_CONST_DECL: return gen_const(n);
+        case AST_EXTERN: return gen_extern(n); case AST_FN_DECL: return gen_fn(n);
+        case AST_VIEW_DECL: return gen_view(n);
+        case AST_WHEN_STMT: return gen_when_stmt(n);
+        case AST_LOOP_STMT: return gen_loop(n); case AST_BREAK_STMT: return gen_break(); case AST_CONTINUE_STMT: return gen_continue();
+        case AST_RETURN_STMT: return gen_return(n); case AST_TRAP_STMT: return gen_trap(n);
+        case AST_BLOCK: return gen_block(n);
+        case AST_BINARY_EXPR: case AST_IDENT_EXPR: case AST_LITERAL_EXPR: case AST_CALL_EXPR:
+        case AST_BORROW_EXPR: case AST_TYPE_CAST:
+        case AST_UNARY_EXPR:
+            size_t stmt_start = out_size;
+            out_indent(); gen_expr(n); pre_insert_at(stmt_start); out_append(";\n"); return 0;
+        case AST_VARIADIC: return out_append("...");
+        default: return 0;
+    }
+}
+
+/* 对程序子节点重排：view/extern/const 在前，fn 在后 */
+static void reorder_program(ASTNode *prog) {
+    if (!prog || prog->type != AST_PROGRAM || prog->child_count <= 1) return;
+    ASTNode **tmp = malloc(prog->child_count * sizeof(ASTNode*));
+    if (!tmp) return;
+    int w = 0;
+    /* v0.5.0: 表字面量等顶层 let 的初始化式可在常量位置求值，
+       故 extern/const/view 一律先于 let 登记（let 内部保持原序） */
+    for (int i = 0; i < prog->child_count; i++) {
+        ASTNode *n = prog->children[i];
+        if (!n) continue;
+        if (n->type == AST_VIEW_DECL || n->type == AST_EXTERN || n->type == AST_CONST_DECL)
+            tmp[w++] = n;
+    }
+    for (int i = 0; i < prog->child_count; i++) {
+        ASTNode *n = prog->children[i];
+        if (!n) continue;
+        if (n->type == AST_LET_STMT)
+            tmp[w++] = n;
+    }
+    for (int i = 0; i < prog->child_count; i++) {
+        ASTNode *n = prog->children[i];
+        if (!n) continue;
+        if (n->type == AST_FN_DECL) {
+            bool is_main = n->child_count >= 1 && n->children[0]->type == AST_IDENT_EXPR && strcmp(n->children[0]->token.lexeme, "main") == 0;
+            if (!is_main) tmp[w++] = n;
+        }
+    }
+    for (int i = 0; i < prog->child_count; i++) {
+        ASTNode *n = prog->children[i];
+        if (!n) continue;
+        if (n->type == AST_FN_DECL) {
+            bool is_main = n->child_count >= 1 && n->children[0]->type == AST_IDENT_EXPR && strcmp(n->children[0]->token.lexeme, "main") == 0;
+            if (is_main) tmp[w++] = n;
+        }
+    }
+    for (int i = 0; i < prog->child_count; i++) {
+        ASTNode *n = prog->children[i];
+        if (!n) continue;
+        if (n->type != AST_VIEW_DECL && n->type != AST_EXTERN && n->type != AST_CONST_DECL && n->type != AST_LET_STMT && n->type != AST_FN_DECL)
+            tmp[w++] = n;
+    }
+    memcpy(prog->children, tmp, w * sizeof(ASTNode*));
+    prog->child_count = w;
+    free(tmp);
+}
+
+static int gen_header(void) {
+    out_append("/* Generated by ByteStream Compiler v" BSCC_VERSION " */\n");
+    out_append("#include \"bscc_runtime.h\"\n\n");
+
+    return 0;
+}
+
+/* 检查 view 是否依赖指定的类型名（含 fnptr 字段的参数/返回类型） */
+static int view_depends_on(ASTNode *view, const char *type_name) {
+    if (!view || view->type != AST_VIEW_DECL) return 0;
+    for (int i = 1; i < view->child_count; i++) {
+        if (view->children[i]->type != AST_FIELD_DECL) continue;
+        for (int j = 0; j < view->children[i]->child_count; j++) {
+            ASTNode *c = view->children[i]->children[j];
+            if (c->type == AST_TYPE_NAME && strcmp(c->token.lexeme, type_name) == 0) return 1;
+            /* fnptr 字段: 递归检查参数/返回类型中的视图依赖 */
+            if (c->type == AST_TYPE_FN) {
+                for (int k = 0; k < c->child_count; k++) {
+                    ASTNode *sub = c->children[k];
+                    if (sub && sub->type == AST_TYPE_NAME && strcmp(sub->token.lexeme, type_name) == 0) return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+/* 前向声明：先输出 view 定义（拓扑排序），再为所有顶层 fn 生成前向声明 */
+static void gen_forward_declarations(ASTNode *ast) {
+    if (!ast || ast->type != AST_PROGRAM) return;
+    out_append("/* Type definitions */\n");
+    /* 收集所有 view 节点 */
+    ASTNode *views[256];
+    int view_count = 0;
+    for (int i = 0; i < ast->child_count && view_count < 256; i++) {
+        if (ast->children[i] && ast->children[i]->type == AST_VIEW_DECL)
+            views[view_count++] = ast->children[i];
+    }
+    /* 拓扑排序：迭代输出没有未处理依赖的 view */
+    int emitted[256] = {0};
+    int total_emitted = 0;
+    while (total_emitted < view_count) {
+        int progress = 0;
+        for (int i = 0; i < view_count; i++) {
+            if (emitted[i]) continue;
+            /* 检查所有依赖是否已输出 */
+            int blocked = 0;
+            for (int j = 0; j < view_count; j++) {
+                if (j == i || emitted[j]) continue;
+                const char *dep_name = views[j]->children[0]->token.lexeme;
+                if (view_depends_on(views[i], dep_name)) { blocked = 1; break; }
+            }
+            if (!blocked) {
+                gen_view(views[i]);
+                emitted[i] = 1;
+                total_emitted++;
+                progress = 1;
+            }
+        }
+        if (!progress) {
+            /* 循环依赖或未知类型，按原顺序输出剩余 */
+            for (int i = 0; i < view_count; i++) {
+                if (!emitted[i]) { gen_view(views[i]); emitted[i] = 1; total_emitted++; }
+            }
+            break;
+        }
+    }
+    out_append("\n/* Forward declarations */\n");
+    /* 去重: 记录已输出的函数名，避免重复前向声明 */
+    char declared_names[256][MAX_TOKEN_LEN];
+    int declared_count = 0;
+    for (int i = 0; i < ast->child_count; i++) {
+        ASTNode *n = ast->children[i];
+        if (!n || n->type != AST_FN_DECL || n->child_count < 1) continue;
+        const char *fn_name = n->children[0]->token.lexeme;
+        if (strcmp(fn_name, "main") == 0) continue;
+        { Symbol *_bs = find_sym(sem_scope, fn_name); if (_bs && _bs->is_builtin) continue; }
+        /* 运行时函数经由 extern 声明机制处理；语言层函数（含 hub_ 开头的模块函数）一律生成前向声明 */
+        /* 去重检查 */
+        int already_declared = 0;
+        for (int di = 0; di < declared_count; di++) {
+            if (strcmp(declared_names[di], fn_name) == 0) { already_declared = 1; break; }
+        }
+        if (already_declared) continue;
+        if (declared_count < 256) { snprintf(declared_names[declared_count], MAX_TOKEN_LEN, "%s", fn_name); declared_count++; }
+        /* 跳过 extern "C" 块中声明的函数，避免与 runtime header 中的 static inline 冲突 */
+        int is_extern = 0;
+        for (int e = 0; e < ast->child_count; e++) {
+            ASTNode *en = ast->children[e];
+            if (en && en->type == AST_EXTERN) {
+                int start = (en->child_count > 0 && en->children[0]->type == AST_LITERAL_EXPR) ? 1 : 0;
+                for (int ei = start; ei < en->child_count; ei++) {
+                    if (en->children[ei]->type == AST_FN_DECL && en->children[ei]->child_count >= 1 &&
+                        strcmp(en->children[ei]->children[0]->token.lexeme, fn_name) == 0) {
+                        is_extern = 1; break;
+                    }
+                }
+            }
+            if (is_extern) break;
+        }
+        if (is_extern) continue;
+        /* 提取返回类型 */
+        const char *rt = "void";
+        const char *rt_bs = NULL;
+        for (int j = 1; j < n->child_count; j++) {
+            if (n->children[j]->type == AST_TYPE_NAME) { rt_bs = n->children[j]->token.lexeme; rt = bs_type_to_c(rt_bs); break; }
+        }
+        int ret_is_view = rt_bs && is_view_type(rt_bs);
+        if (ret_is_view) {
+            const char *ct = bs_type_to_c(rt_bs);
+            out_format("void %s(%s* __ret_0", bscc_mangle(fn_name), ct);
+            if (fn_params_count(n) > 0) out_append(", ");
+            gen_param_list(n);
+            out_append(");\n");
+        } else {
+            out_format("%s %s", rt, bscc_mangle(fn_name));
+            out_append("(");
+            gen_param_list(n);
+            out_append(");\n");
+        }
+    }
+    out_append("\n");
+}
+
+/* ================================================================
+ * 常量折叠 — 编译期计算常量表达式
+ * ================================================================ */
+static int is_const_literal(ASTNode *n) {
+    return n->type == AST_LITERAL_EXPR;
+}
+static long long fold_binary(long long a, long long b, const char *op) {
+    if (strcmp(op, "+") == 0) return a + b;
+    if (strcmp(op, "-") == 0) return a - b;
+    if (strcmp(op, "*") == 0) return a * b;
+    if (strcmp(op, "/") == 0) return b != 0 ? a / b : 0;
+    if (strcmp(op, "%") == 0) return b != 0 ? a % b : 0;
+    if (strcmp(op, "<<") == 0) return a << b;
+    if (strcmp(op, ">>") == 0) return a >> b;
+    if (strcmp(op, "&") == 0) return a & b;
+    if (strcmp(op, "|") == 0) return a | b;
+    if (strcmp(op, "^") == 0) return a ^ b;
+    if (strcmp(op, "<") == 0) return a < b;
+    if (strcmp(op, ">") == 0) return a > b;
+    if (strcmp(op, "<=") == 0) return a <= b;
+    if (strcmp(op, ">=") == 0) return a >= b;
+    if (strcmp(op, "==") == 0) return a == b;
+    if (strcmp(op, "!=") == 0) return a != b;
+    if (strcmp(op, "&&") == 0) return a && b;
+    if (strcmp(op, "||") == 0) return a || b;
+    return 0;
+}
+static void constant_fold_expr(ASTNode *n) {
+    if (!n) return;
+    for (int i = 0; i < n->child_count; i++)
+        constant_fold_expr(n->children[i]);
+    if (n->type == AST_BINARY_EXPR && n->child_count >= 2) {
+        ASTNode *l = n->children[0], *r = n->children[1];
+        if (is_const_literal(l) && is_const_literal(r) &&
+            l->token.type == TOK_INTEGER && r->token.type == TOK_INTEGER) {
+            long long lv = l->token.value.int_val;
+            long long rv = r->token.value.int_val;
+            long long res = fold_binary(lv, rv, n->token.lexeme);
+            n->type = AST_LITERAL_EXPR;
+            n->token.type = TOK_INTEGER;
+            n->token.value.int_val = res;
+            snprintf(n->token.lexeme, MAX_TOKEN_LEN, "%lld", res);
+        }
+    }
+    if (n->type == AST_UNARY_EXPR && n->child_count >= 1) {
+        ASTNode *c = n->children[0];
+        if (is_const_literal(c) && c->token.type == TOK_INTEGER && strcmp(n->token.lexeme, "-") == 0) {
+            n->token.type = TOK_INTEGER;
+            n->token.value.int_val = -c->token.value.int_val;
+            snprintf(n->token.lexeme, MAX_TOKEN_LEN, "%lld", n->token.value.int_val);
+            n->type = AST_LITERAL_EXPR;
+        }
+    }
+}
+static void constant_fold(ASTNode *ast) {
+    for (int i = 0; i < ast->child_count; i++)
+        constant_fold_expr(ast->children[i]);
+}
+
+/* ================================================================
+ * 死代码消除 — 移除不可达语句
+ * ================================================================ */
+static int is_terminal_stmt(ASTNode *n) {
+    return n->type == AST_RETURN_STMT || n->type == AST_BREAK_STMT ||
+           n->type == AST_CONTINUE_STMT || n->type == AST_TRAP_STMT;
+}
+static void dce_block(ASTNode *block) {
+    if (!block || block->child_count == 0) return;
+    int reached_terminal = 0;
+    int wi = 0;
+    for (int i = 0; i < block->child_count; i++) {
+        ASTNode *c = block->children[i];
+        if (reached_terminal) {
+            ast_free(c);
+            continue;
+        }
+        if (is_terminal_stmt(c)) reached_terminal = 1;
+        block->children[wi++] = c;
+    }
+    block->child_count = wi;
+}
+static void dce_pass(ASTNode *n) {
+    if (!n) return;
+    for (int i = 0; i < n->child_count; i++)
+        dce_pass(n->children[i]);
+    if (n->type == AST_BLOCK) dce_block(n);
+}
+static void dead_code_elim(ASTNode *ast) {
+    for (int i = 0; i < ast->child_count; i++)
+        dce_pass(ast->children[i]);
+}
+
+int codegen_generate(CompilerContext *ctx, ASTNode *ast) {
+    reorder_program(ast);
+    out_level = 0;
+    if (out_init() != 0) { bscc_error(ctx, 0, 0, "无法初始化代码生成缓冲区"); return -1; }
+    sal_init();
+    gen_header();
+    gen_forward_declarations(ast);
+    if (ast && ast->type == AST_PROGRAM) for (int i = 0; i < ast->child_count; i++) {
+        if (ast->children[i] && ast->children[i]->type == AST_VIEW_DECL) continue;
+        gen_stmt(ast->children[i]);
+    }
+    if (ctx->c_output) free(ctx->c_output);
+    ctx->c_output = out_buf;
+    out_buf = NULL; out_size = 0; out_cap = 0;
+    if (ctx->dump_ast) printf("=== 生成的C代码 ===\n%s\n", ctx->c_output);
+    return 0;
+}
+#ifndef TCC_PATH
+#define TCC_PATH getenv("BSCC_TCC") ? getenv("BSCC_TCC") : "/usr/bin/tcc"
+#endif
+#ifndef GCC_PATH
+#define GCC_PATH getenv("BSCC_GCC") ? getenv("BSCC_GCC") : "/usr/bin/gcc"
+#endif
+#ifndef TCC_LIB
+#define TCC_LIB getenv("BSCC_TCC_LIB") ? getenv("BSCC_TCC_LIB") : "/usr/lib/x86_64-linux-gnu/libtcc.a"
+#endif
+#ifndef TMP_DIR
+#define TMP_DIR getenv("TMPDIR") ? getenv("TMPDIR") : (getenv("TEMP") ? getenv("TEMP") : "/tmp")
+#endif
+
+typedef enum { BACKEND_TCC, BACKEND_GCC } BackendType;
+
+/* ================================================================
+ * C 代码 → 可执行文件（libtcc 内存编译）
+ * ================================================================ */
+
+static char* create_temp(const char *pre, const char *suf);
+static int write_temp(const char *fn, const char *c);
+static void remove_temp(const char *fn);
+static int exec_compiler(const char *cf, const char *of, BackendType backend, const char *cc_path, char **err);
+
+static char* create_temp(const char *pre, const char *suf) {
+    char t[256];
+#ifdef _WIN32
+    char tmpdir[256] = "";
+    DWORD len = GetTempPathA(sizeof(tmpdir), tmpdir);
+    if (len == 0) snprintf(tmpdir, sizeof(tmpdir), ".");
+    snprintf(t, sizeof(t), "%s/%s_XXXXXX%s", tmpdir, pre, suf);
+    if (_mktemp_s(t, sizeof(t)) != 0) return NULL;
+#else
+    snprintf(t, sizeof(t), "%s/%s_XXXXXX%s", TMP_DIR, pre, suf);
+    int fd = mkstemps(t, strlen(suf)); if (fd == -1) return NULL; close(fd);
+#endif
+    return strdup(t);
+}
+
+static int write_temp(const char *fn, const char *c) { FILE *f = fopen(fn, "w"); if (!f) return -1; fputs(c, f); fclose(f); return 0; }
+static void remove_temp(const char *fn) { if (fn) unlink(fn); }
+
+
+static int file_exists(const char *path) {
+#ifdef _WIN32
+    return _access(path, 0) == 0;
+#else
+    return access(path, F_OK) == 0;
+#endif
+}
+
+static int exec_compiler(const char *cf, const char *of, BackendType backend, const char *cc_path, char **err) {
+    const char *compiler;
+    if (backend == BACKEND_GCC) {
+        compiler = (cc_path && cc_path[0]) ? cc_path : GCC_PATH;
+    } else {
+        compiler = TCC_PATH;
+    }
+#ifdef _WIN32
+    char cmd[1024];
+    if (backend == BACKEND_GCC)
+        snprintf(cmd, sizeof(cmd), "\"%s\" -O2 -Icompiler -o \"%s\" \"%s\" -lm -lz -ltcc -ldl", compiler, of, cf);
+    else
+        snprintf(cmd, sizeof(cmd), "\"%s\" -Icompiler -o \"%s\" \"%s\" -lm -lz -ltcc -ldl", compiler, of, cf);
+    STARTUPINFOA si = {0}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {0};
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        if (err) { *err = strdup("CreateProcess失败"); if (!*err) *err = "CreateProcess失败"; }
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD ec; GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    if (ec == 0) return 0;
+    if (err) { *err = strdup("编译失败"); if (!*err) *err = "编译失败"; }
+    return -1;
+#else
+    pid_t pid = fork();
+    if (pid == -1) { if (err) { *err = strdup("fork失败"); if (!*err) *err = "fork失败"; } return -1; }
+    if (pid == 0) {
+        if (backend == BACKEND_GCC) {
+            char *a[] = {(char*)compiler, "-O2", "-Icompiler", "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
+            execvp(compiler, a);
+        } else {
+            char *a[] = {(char*)compiler, "-Icompiler", "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
+            execvp(compiler, a);
+        }
+        fprintf(stderr, "无法执行编译器\n"); exit(127);
+    }
+    int st; waitpid(pid, &st, 0);
+    if (WIFEXITED(st)) { int e = WEXITSTATUS(st); if (e == 0) return 0; if (err) { *err = strdup("编译失败"); if (!*err) *err = "编译失败"; } return -1; }
+    if (err) { *err = strdup("编译器异常终止"); if (!*err) *err = "编译器异常终止"; }
+    return -1;
+#endif
+}
+/* TCC 编译: 内存编译 + 写入可执行文件 或 直接执行 */
+static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char *output) {
+    TCCState *s = tcc_new();
+    if (!s) { bscc_error(ctx, 0, 0, "无法初始化 TCC 状态"); return -1; }
+
+    /* 写文件用 EXE 模式，直接执行用 MEMORY 模式 */
+    tcc_set_output_type(s, (output && strlen(output) > 0) ? TCC_OUTPUT_EXE : TCC_OUTPUT_MEMORY);
+    /* 生成的 C 代码语义已由编译器校验, 关闭 C 层指针转换警告噪音 */
+    tcc_set_options(s, "-w");
+    /* bscc_runtime.h 与 stb_truetype.h 都在 compiler/ 下 — 使用绝对路径确保 TCC 可靠解析 */
+    {
+        char inc_path[1280];
+        int n = snprintf(inc_path, sizeof(inc_path), "%s/bootcompiler", bscc_bin_dir);
+        if (n > 0 && (size_t)n < sizeof(inc_path)) {
+            tcc_add_include_path(s, inc_path);
+        } else {
+            fprintf(stderr, "[E0018] 编译器 include 路径过长被截断 (bin_dir 长度 %zu)，请缩短安装路径\n", strlen(bscc_bin_dir));
+        }
+    }
+
+    if (tcc_compile_string(s, c_code) < 0) {
+        tcc_delete(s);
+        return -1;
+    }
+
+    /* 先编译，后添加库文件（TCC 链接器按需解析符号） */
+    tcc_add_library(s, "m");
+    tcc_add_library(s, "z");
+    tcc_add_file(s, "/usr/lib/x86_64-linux-gnu/libtcc.a");
+    tcc_add_library(s, "dl");
+    tcc_add_library(s, "pthread");
+
+    /* 有输出路径: 写入可执行文件 */
+    if (output && strlen(output) > 0) {
+        if (tcc_output_file(s, output) < 0) {
+            tcc_delete(s);
+            return -1;
+        }
+        tcc_delete(s);
+        return 0;
+    }
+
+    /* 无输出路径: relocate 后直接执行 main */
+    if (tcc_relocate(s, TCC_RELOCATE_AUTO) < 0) {
+        tcc_delete(s);
+        return -1;
+    }
+
+    void *main_ptr = tcc_get_symbol(s, "main");
+    if (!main_ptr) {
+        tcc_delete(s);
+        bscc_error(ctx, 0, 0, "[E0015] 未找到 main 函数: 程序入口必须定义 fn main() -> I32");
+        return -1;
+    }
+
+    int argc = 1;
+    char *argv[] = { "bscc", NULL };
+    ((int(*)(int, char**))main_ptr)(argc, argv);
+
+    tcc_delete(s);
+    return 0;
+}
+
+static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char *output, BackendType backend) {
+    (void)backend;
+    if (!c_code) { bscc_error(ctx, 0, 0, "无效的输入参数"); return -1; }
+
+    /* 仅使用 libtcc 内存编译: 写文件或直接执行, 不降级到 gcc/命令行 tcc, 不产生临时缓存文件 */
+    return compile_with_tcc(ctx, c_code, output);
+}
+
+/* ================================================================
+ * 编译器核心 API
+ * ================================================================ */
+
+
+
+
+#define PROGRESS(...) do { if (ctx->json_errors) fprintf(stderr, __VA_ARGS__); else if (!ctx->quiet) printf(__VA_ARGS__); } while(0)
+
+int bscc_compile(CompilerContext *ctx, const char *filename) {
+    ctx->filename = strdup(filename);
+    if (!ctx->filename) return 1;
+    ctx->source = bscc_read_file(filename);
+    if (!ctx->source) { bscc_error(ctx, 0, 0, "无法读取文件: %s", filename); return 1; }
+    ctx->source_len = (int)strlen(ctx->source); PROGRESS("📖 读取源文件: %zu 字节\n🔤 词法分析...\n", strlen(ctx->source));
+    if (lexer_init(ctx) != 0) { bscc_error(ctx, 0, 0, "词法分析器初始化失败"); return 1; }
+    /* 主源文件节点需带 source_file，嵌套 import 才能相对各自文件目录解析 */
+    current_source_file = intern_source_file(ctx->filename);
+    PROGRESS("🌳 语法分析...\n"); ASTNode *ast = parser_parse(ctx); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
+    if (ctx->dump_ast) { PROGRESS("\n=== AST 结构 ===\n"); ast_dump_node(ast, 0, stdout); PROGRESS("\n"); }
+
+    /* 提取 base_dir 并合并导入 */
+    char *base_dir = NULL;
+    char *last_slash = strrchr(filename, '/');
+    if (last_slash) {
+        base_dir = malloc(last_slash - filename + 1);
+        if (!base_dir) return 1;
+        memcpy(base_dir, filename, last_slash - filename);
+        base_dir[last_slash - filename] = '\0';
+    }
+    /* 自动导入 runtime.bs 中的运行时声明 */
+    {
+        char rt_dir[1024];
+        snprintf(rt_dir, sizeof(rt_dir), "%s", bscc_bin_dir);
+        char rt_path[1280];
+        int rn = snprintf(rt_path, sizeof(rt_path), "%s/bootcompiler/runtime.bs", rt_dir);
+        if (rn <= 0 || (size_t)rn >= sizeof(rt_path) || !bscc_file_exists(rt_path)) {
+            char *parent = strrchr(rt_dir, '/');
+            if (parent && parent != rt_dir) {
+                *parent = '\0';
+                snprintf(rt_path, sizeof(rt_path), "%s/bootcompiler/runtime.bs", rt_dir);
+            }
+        }
+        if (bscc_file_exists(rt_path)) {
+            char *rt_src = bscc_read_file(rt_path);
+            if (rt_src) {
+                CompilerContext rt_ctx = {0};
+                rt_ctx.source = rt_src;
+                rt_ctx.source_len = (int)strlen(rt_src);
+                rt_ctx.filename = strdup(rt_path);
+                rt_ctx.quiet = ctx->quiet;
+                rt_ctx.json_errors = ctx->json_errors;
+                ParserState rt_saved = save_parser_state();
+                current_source_file = intern_source_file(rt_path);
+                parser_ctx = &rt_ctx;
+                lexer_init(&rt_ctx);
+                current_token = lexer_next_token(&rt_ctx);
+                peek_token = lexer_next_token(&rt_ctx);
+                while (check_token(TOK_NEWLINE)) { next_token(); if (check_token(TOK_EOF)) break; }
+                ASTNode *rt_ast = new_ast_node(AST_PROGRAM, current_token);
+                while (!check_token(TOK_EOF)) {
+                    ASTNode *s = parse_stmt();
+                    if (s) add_child(rt_ast, s); else next_token();
+                    while (check_token(TOK_NEWLINE)) next_token();
+                }
+                restore_parser_state(rt_saved);
+                current_source_file = intern_source_file(ctx->filename);
+                int n_rt = rt_ast->child_count;
+                if (n_rt > 0) {
+                    for (int j = 0; j < n_rt; j++) {
+                        ASTNode *rtn = rt_ast->children[j];
+                        /* 将运行时声明的函数注册为 builtin 符号，避免代码生成阶段重复生成 extern */
+                        if (rtn->type == AST_EXTERN) {
+                            int rstart = (rtn->child_count > 0 && rtn->children[0]->type == AST_LITERAL_EXPR) ? 1 : 0;
+                            for (int ri = rstart; ri < rtn->child_count; ri++) {
+                                ASTNode *rfn = rtn->children[ri];
+                                if (rfn->type == AST_FN_DECL && rfn->child_count >= 1) {
+                                    const char *rn = rfn->children[0]->token.lexeme;
+                                    /* sem_scope 在语义分析阶段才创建；语法阶段为 NULL 时跳过注册，
+                                     * 运行时声明节点已挂到主 AST，语义阶段会正常建立符号 */
+                                    if (sem_scope && !find_sym(sem_scope, rn)) {
+                                        const char *rrt = "Void";
+                                        for (int rj = 1; rj < rfn->child_count; rj++) {
+                                            if (rfn->children[rj]->type == AST_TYPE_NAME) { rrt = rfn->children[rj]->token.lexeme; break; }
+                                        }
+                                        add_sym(sem_scope, rn, SYM_FUNCTION, rrt, 0, 0);
+                                        Symbol *rfs = find_sym(sem_scope, rn);
+                                        if (rfs) { rfs->return_type = strdup(rrt); rfs->is_builtin = 1; rfs->param_count = 0; }
+                                    }
+                                }
+                            }
+                        }
+                        add_child(ast, rtn);
+                        rt_ast->children[j] = NULL;
+                    }
+                }
+                ast_free(rt_ast);
+                free(rt_src);
+                free((char*)rt_ctx.filename);
+            }
+        }
+    }
+    if (merge_imports(ast, base_dir) != 0) {
+        fprintf(stderr, "⚠️  导入合并出现警告\n");
+    }
+    free(base_dir);
+
+    /* 解析完成，源代码不再需要，释放以减少内存占用 */
+    /* 在语义分析前重排程序节点，确保 const/view/extern 在 fn 之前处理 */
+    reorder_program(ast);
+    free(ctx->source); ctx->source = NULL; ctx->source_len = 0;
+
+    PROGRESS("🔍 语义分析...\n"); if (semantic_check(ctx, ast) != 0) { bscc_error(ctx, 0, 0, "语义检查失败"); ast_free(ast); return 1; }
+    PROGRESS("🔧 常量折叠...\n"); constant_fold(ast);
+    PROGRESS("🗑️  死代码消除...\n"); dead_code_elim(ast);
+    if (ctx->check_only) {
+        int ec = ctx->error_count;
+        ast_free(ast);
+        if (ec > 0) {
+            return 1;
+        }
+        return 0;
+    }
+    PROGRESS("⚡ 代码生成...\n"); if (codegen_generate(ctx, ast) != 0) { bscc_error(ctx, 0, 0, "代码生成失败"); ast_free(ast); return 1; }
+    ast_free(ast);
+    if (ctx->error_count > 0) return 1;
+    PROGRESS("✅ 编译完成，生成 %zu 字节C代码\n", strlen(ctx->c_output)); return 0;
+}
+
+int bscc_compile_string(CompilerContext *ctx, const char *source, const char *name) {
+    if (!ctx || !source) return 1;
+    ctx->source = strdup(source);
+    if (!ctx->source) return 1;
+    ctx->source_len = (int)strlen(ctx->source); ctx->filename = strdup(name ? name : "<string>");
+    if (!ctx->filename) return 1;
+    if (!ctx->lsp_mode) PROGRESS("📖 编译字符串源: %zu 字节\n🔤 词法分析...\n", strlen(ctx->source));
+    if (lexer_init(ctx) != 0) { bscc_error(ctx, 0, 0, "词法分析器初始化失败"); return 1; }
+    ASTNode *ast = parser_parse(ctx); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
+    if (ctx->dump_ast) { PROGRESS("\n=== AST 结构 ===\n"); ast_dump_node(ast, 0, stdout); PROGRESS("\n"); }
+    if (semantic_check(ctx, ast) != 0) { if (!ctx->lsp_mode) ast_free(ast); return 1; }
+    constant_fold(ast);
+    dead_code_elim(ast);
+    if (!ctx->lsp_mode) {
+        if (codegen_generate(ctx, ast) != 0) { ast_free(ast); return 1; }
+        ast_free(ast);
+        if (ctx->error_count > 0) return 1;
+        PROGRESS("✅ 编译完成，生成 %zu 字节C代码\n", strlen(ctx->c_output));
+    }
+    return 0;
+}
+
+CompilerContext* bscc_init(void) { return calloc(1, sizeof(CompilerContext)); }
+
+void bscc_free(CompilerContext *ctx) { if (!ctx) return; free(ctx->source); free(ctx->filename); free(ctx->c_output); free(ctx->cc_path); for (int i = 0; i < ctx->error_count; i++) free(ctx->errors[i]); free(ctx); }
+
+/* 合并文件源码映射：把合并行号 line 映射回原单元。
+   查 <fname>.srcmap（每行: 合并行<TAB>原基名<TAB>原行），命中返回 1 并写出原基名/原行。
+   找不到 .srcmap 或未命中都返回 0（不标注）。用于重组后多个源文件并入同一 .bs，
+   让诊断信息仍能指出“这段出错代码来自哪个原单元”。 */
+static int bscc_lookup_srcmap(const char *fname, int line, char *obuf, size_t obufsz, int *orig_line) {
+    if (!fname || !fname[0]) return 0;
+    /* LSP 可能以 file:// URI 形式传入文件名，去掉前缀得到真实路径 */
+    if (strncmp(fname, "file://", 7) == 0) fname += 7;
+    char path[2048];
+    snprintf(path, sizeof(path), "%s.srcmap", fname);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char lbuf[1024];
+    int found = 0;
+    while (fgets(lbuf, sizeof(lbuf), f)) {
+        int ml = 0; char base[512]; int ol = 0;
+        if (sscanf(lbuf, "%d\t%511[^\t]\t%d", &ml, base, &ol) == 3 && ml == line) {
+            snprintf(obuf, obufsz, "%s", base);
+            *orig_line = ol;
+            found = 1;
+            break;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
+void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
+    if (!ctx || ctx->error_count >= MAX_ERRORS) return;
+    char buf[2048]; va_list a; va_start(a, fmt); vsnprintf(buf, sizeof(buf), fmt, a); va_end(a);
+    const char *fname = current_source_file ? current_source_file : (ctx->filename ? ctx->filename : "<unknown>");
+    int msglen = strlen(fname) + 32 + strlen(buf);
+    /* 添加源码上下文行 */
+    char context_line[512] = "";
+    if (ctx->source && line > 0) {
+        const char *src = ctx->source;
+        int current_line = 1;
+        const char *line_start = src;
+        while (*src && current_line < line) {
+            if (*src == '\n') { current_line++; line_start = src + 1; }
+            src++;
+        }
+        if (current_line == line) {
+            const char *p = line_start;
+            int ci = 0;
+            while (*p && *p != '\n' && *p != '\r' && ci < 500) {
+                context_line[ci++] = *p;
+                p++;
+            }
+            context_line[ci] = '\0';
+        }
+    }
+    size_t msz = (size_t)msglen + 1024;
+    char *m = malloc(msz);
+    if (m) {
+        int n = snprintf(m, msz, "%s:%d:%d: %s", fname, line, col, buf);
+        /* 源码映射标注：合并文件行号 -> 原单元:原行（紧跟消息，CLI 与 JSON 都可见） */
+        char obase[512]; int ol = 0;
+        if (bscc_lookup_srcmap(fname, line, obase, sizeof(obase), &ol)) {
+            n += snprintf(m + n, msz - n, " (来自 %s:%d)", obase, ol);
+        }
+        if (context_line[0]) {
+            snprintf(m + n, msz - n, "\n  --> %s", context_line);
+        }
+    }
+    ctx->errors[ctx->error_count++] = m;
+}
+
+/* 语义错误定位助手：优先使用 srcfile（AST 节点的 source_file），
+   使 import 文件的错误报告能指向原始源文件，而不会误标为主文件 */
+static void bscc_sem_error(CompilerContext *ctx, int line, int col, const char *srcfile, const char *fmt, ...) {
+    const char *saved_src = current_source_file;
+    if (srcfile) current_source_file = srcfile;
+    va_list a; va_start(a, fmt);
+    char buf[2048]; vsnprintf(buf, sizeof(buf), fmt, a); va_end(a);
+    bscc_error(ctx, line, col, "%s", buf);
+    current_source_file = saved_src;
+}
+
+/* sizeof(Type) 源码级预展开 (与 frontend.bs sizeof_preprocess 行为一致) */
+static char *bscc_sizeof_preprocess(const char *src) {
+    if (!src) return NULL;
+    size_t slen = strlen(src);
+    char *out = malloc(slen * 2 + 16);
+    if (!out) return NULL;
+    size_t w = 0, i = 0;
+    while (i < slen) {
+        if (src[i] == 's' && i + 7 <= slen && strncmp(src + i, "sizeof(", 7) == 0) {
+            size_t j = i + 7; int d = 1;
+            while (j < slen) {
+                if (src[j] == '(') d++;
+                if (src[j] == ')') { d--; if (d == 0) break; }
+                j++;
+            }
+            if (j < slen) {
+                char name_buf[32]; int nb = 0; int is_ptr = 0;
+                for (size_t k = i + 7; k < j && nb < 31; k++) {
+                    char kc = src[k];
+                    if (kc == ' ' || kc == '\t') continue;
+                    if (kc == '*') { is_ptr = 1; continue; }
+                    name_buf[nb++] = kc;
+                }
+                name_buf[nb] = 0;
+                int size = -1;
+                if (!strcmp(name_buf,"I8")||!strcmp(name_buf,"U8")||!strcmp(name_buf,"Bool")||!strcmp(name_buf,"char")||!strcmp(name_buf,"bool")) size = 1;
+                else if (!strcmp(name_buf,"I16")||!strcmp(name_buf,"U16")) size = 2;
+                else if (!strcmp(name_buf,"I32")||!strcmp(name_buf,"U32")||!strcmp(name_buf,"F32")||!strcmp(name_buf,"int")||!strcmp(name_buf,"unsigned")||!strcmp(name_buf,"float")||!strcmp(name_buf,"uint32_t")||!strcmp(name_buf,"int32_t")) size = 4;
+                else if (!strcmp(name_buf,"I64")||!strcmp(name_buf,"U64")||!strcmp(name_buf,"F64")||!strcmp(name_buf,"double")||!strcmp(name_buf,"long")||!strcmp(name_buf,"size_t")||!strcmp(name_buf,"uint64_t")||!strcmp(name_buf,"int64_t")||!strcmp(name_buf,"Ptr")||!strcmp(name_buf,"string")) size = 8;
+                if (size > 0) {
+                    if (is_ptr) size = 8;
+                    w += snprintf(out + w, 16, "%d", size);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out[w++] = src[i++];
+    }
+    out[w] = 0;
+    return out;
+}
+
+char* bscc_read_file(const char *filename) {
+    FILE *f = fopen(filename, "r");
+    if (f) {
+        fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+        if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
+        char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
+        size_t rd = fread(b, 1, sz, f); b[rd] = '\0'; fclose(f);
+        char *p = bscc_sizeof_preprocess(b); free(b); return p;
+    }
+    /* 尝试从项目根目录查找 */
+    const char *roots[] = {"./", "../", "../../", NULL};
+    for (int i = 0; roots[i]; i++) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s%s", roots[i], filename);
+        f = fopen(path, "r");
+        if (f) {
+            fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+            if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
+            char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
+            size_t rd = fread(b, 1, sz, f); b[rd] = '\0'; fclose(f);
+        char *p = bscc_sizeof_preprocess(b); free(b); return p;
+        }
+    }
+    return NULL;
+}
+
+/* ================================================================
+ * JSON 字符串转义（用于 --json-errors 输出）
+ * ================================================================ */
+static char* bslsp_json_escape(const char *s) {
+    if (!s) return strdup("");
+    int len = strlen(s);
+    int cap = len * 2 + 8;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    int pos = 0;
+    for (int i = 0; i < len; i++) {
+        unsigned char c = s[i];
+        if (pos + 8 > cap) { cap *= 2; char *tmp = realloc(out, cap); if (!tmp) { free(out); return NULL; } out = tmp; }
+        if (c == '"') { out[pos++] = '\\'; out[pos++] = '"'; }
+        else if (c == '\\') { out[pos++] = '\\'; out[pos++] = '\\'; }
+        else if (c == '\n') { out[pos++] = '\\'; out[pos++] = 'n'; }
+        else if (c == '\r') { out[pos++] = '\\'; out[pos++] = 'r'; }
+        else if (c == '\t') { out[pos++] = '\\'; out[pos++] = 't'; }
+        else if (c < 0x20) { snprintf(out + pos, 8, "\\u%04x", c); pos += 6; }
+        else { out[pos++] = c; }
+    }
+    out[pos] = '\0';
+    return out;
+}
+
+/* ================================================================
+ * CLI 主入口
+ * ================================================================ */
+static void print_usage(const char *p) {
+printf("ByteStream Compiler v%s (Language v%s)\n", BSCC_VERSION, BSCC_LANG_VERSION);
+printf("用法: %s <source.bs> [选项]\n\n", p);
+printf("选项:\n");
+printf("  -o <file>        输出可执行文件路径 (默认: <source>.out)\n");
+printf("  --emit-c <file>  仅生成 C99 代码到指定文件\n");
+printf("  --dump-ast       输出抽象语法树 (AST) 到标准输出\n");
+printf("  --run            编译并立即执行 (15s 超时)\n");
+printf("  --backend <type> 编译后端: tcc (默认, 内置libtcc), gcc, cc\n");
+  printf("  --cc <path>      外部C编译器路径 (默认: gcc, 与 --backend cc 配合)\n");
+  printf("  --check          仅检查语法和语义，不生成代码 (exit 0=ok, 1=error)\n");
+  printf("  --json-errors    以JSON格式输出错误信息（便于LLM解析）\n");
+  printf("  --quiet          静默模式：不打印编译进度横幅（配合 --run / --json-errors 使用）\n");
+  printf("  -h, --help       显示帮助信息\n");
+  printf("  -v, --version    显示版本信息\n");
+  printf("\n说明: 默认使用内置 libtcc 编译，无需外部依赖。\n");
+  printf("      --backend cc 或 --cc <path> 使用外部编译器。\n");
+  printf("      示例: --backend cc --cc clang\n");
+  printf("      --json-errors 输出JSON格式错误，供AI Agent程序化处理\n");
+}
+
+#ifndef BSCC_NO_MAIN
+int main(int argc, char *argv[]) {
+    resolve_bin_dir(argv[0]);
+    if (argc < 2) { print_usage(argv[0]); return 1; }
+    if (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0) {
+        printf("ByteStream Compiler v%s (Language v%s)\n", BSCC_VERSION, BSCC_LANG_VERSION);
+        return 0;
+    }
+    const char *filename = NULL;
+    const char *output = NULL;
+    const char *emit_c = NULL;
+    const char *emit_tokens = NULL;
+    const char *emit_ast = NULL;
+    bool dump_ast = false;
+    bool run = false;
+    bool check_only = false;
+    bool json_errors = false;
+    bool quiet = false;
+    BackendType backend = BACKEND_TCC;
+    const char *cc_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+            output = argv[++i];
+        } else if (strcmp(argv[i], "--emit-c") == 0 && i + 1 < argc) {
+            emit_c = argv[++i];
+        } else if (strcmp(argv[i], "--emit-tokens") == 0 && i + 1 < argc) {
+            emit_tokens = argv[++i];
+        } else if (strcmp(argv[i], "--emit-ast") == 0 && i + 1 < argc) {
+            emit_ast = argv[++i];
+        } else if (strcmp(argv[i], "--dump-ast") == 0) {
+            dump_ast = true;
+        } else if (strcmp(argv[i], "--run") == 0) {
+            run = true;
+        } else if (strcmp(argv[i], "--no-arena") == 0) {
+            g_no_arena = 1;
+        } else if (strcmp(argv[i], "--cc") == 0 && i + 1 < argc) {
+            cc_path = argv[++i];
+            backend = BACKEND_GCC;
+        } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
+            i++;
+            if (strcmp(argv[i], "gcc") == 0 || strcmp(argv[i], "cc") == 0) backend = BACKEND_GCC;
+            else if (strcmp(argv[i], "tcc") == 0) backend = BACKEND_TCC;
+            else { fprintf(stderr, "未知后端: %s (可选: tcc, gcc, cc)\n", argv[i]); return 1; }
+        } else if (strcmp(argv[i], "--check") == 0) {
+            check_only = true;
+        } else if (strcmp(argv[i], "--json-errors") == 0) {
+            json_errors = true;
+        } else if (strcmp(argv[i], "--quiet") == 0) {
+            quiet = true;
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]); return 0;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            printf("ByteStream Compiler v%s (Language v%s)\n", BSCC_VERSION, BSCC_LANG_VERSION);
+            return 0;
+        } else if (argv[i][0] != '-') {
+            filename = argv[i];
+        }
+    }
+
+    CompilerContext *ctx = bscc_init(); if (!ctx) { fprintf(stderr, "错误: 无法初始化编译器\n"); return 1; }
+    ctx->dump_ast = dump_ast;
+    ctx->json_errors = json_errors;
+    ctx->quiet = quiet;
+    ctx->check_only = check_only;
+    if (cc_path) { ctx->cc_path = strdup(cc_path); if (!ctx->cc_path) return 1; }
+
+    /* --emit-tokens: 独立词法导出（自举 lexer.bs 交叉验证基准）。
+       每行三段 TAB 分隔: 类型名 <TAB> 行号 <TAB> 词素；EOF 终止不落行。
+       字符串词素 = 解码后内容（不含引号）；换行/缩进由 NEWLINE 词形承载。 */
+    if (emit_tokens) {
+        if (!filename) { fprintf(stderr, "--emit-tokens 需要源文件\n"); return 1; }
+        ctx->source = bscc_read_file(filename);
+        if (!ctx->source) { fprintf(stderr, "无法读取文件: %s\n", filename); return 1; }
+        ctx->source_len = (int)strlen(ctx->source);
+        lexer_init(ctx);
+        FILE *tf = (strcmp(emit_tokens, "-") == 0) ? stdout : fopen(emit_tokens, "w");
+        if (!tf) { fprintf(stderr, "无法写入: %s\n", emit_tokens); return 1; }
+        int rcode = 0;
+        for (;;) {
+            Token tk = lexer_next_token(ctx);
+            if (tk.type == TOK_EOF) break;
+            if (tk.type == TOK_ERROR) { rcode = 1; break; }
+            fprintf(tf, "%s\t%d\t%s\n", token_label(tk.type), tk.line, tk.lexeme);
+        }
+        if (tf != stdout) fclose(tf);
+        if (rcode) fprintf(stderr, "词法错误: %s:%d\n", filename, ctx->line);
+        return rcode;
+    }
+
+    /* --emit-ast: 独立语法导出（自举 parser.bs 交叉验证基准）。
+       仅 lex+parse 目标文件（不合并 import、不做语义），ast_dump_node 同款缩进树；
+       语法错误不改写树输出，仅置退出码 1。 */
+    if (emit_ast) {
+        if (!filename) { fprintf(stderr, "--emit-ast 需要源文件\n"); return 1; }
+        ctx->source = bscc_read_file(filename);
+        if (!ctx->source) { fprintf(stderr, "无法读取文件: %s\n", filename); return 1; }
+        ctx->source_len = (int)strlen(ctx->source);
+        if (lexer_init(ctx) != 0) { fprintf(stderr, "词法分析器初始化失败\n"); return 1; }
+        current_source_file = intern_source_file(filename);
+        ASTNode *ast = parser_parse(ctx);
+        FILE *af = (strcmp(emit_ast, "-") == 0) ? stdout : fopen(emit_ast, "w");
+        if (!af) { fprintf(stderr, "无法写入: %s\n", emit_ast); return 1; }
+        int rcode = (!ast || ctx->error_count > 0) ? 1 : 0;
+        if (ast) ast_dump_node(ast, 0, af);
+        if (af != stdout) fclose(af);
+        if (rcode) {
+            fprintf(stderr, "语法错误: %s\n", filename);
+            for (int i = 0; i < ctx->error_count && i < 3; i++)
+                fprintf(stderr, "  %s\n", ctx->errors[i]);
+        }
+        return rcode;
+    }
+
+    int result = bscc_compile(ctx, filename);
+
+    if (ctx->error_count > 0) {
+        if (ctx->json_errors) {
+            fprintf(stdout, "{\"error_count\":%d,\"errors\":[", ctx->error_count);
+            for (int i = 0; i < ctx->error_count; i++) {
+                if (i > 0) fprintf(stdout, ",");
+                char *e = ctx->errors[i];
+                char file[256] = "", msg[2048] = "", context[512] = "";
+                int line = 0, col = 0;
+                if (e) {
+                    char *p = e;
+                    int fi = 0; while (*p && *p != ':' && fi < 255) { file[fi++] = *p; p++; } file[fi] = '\0';
+                    if (*p == ':') { p++; line = atoi(p); }
+                    while (*p && *p != ':') p++;
+                    if (*p == ':') { p++; col = atoi(p); }
+                    while (*p && *p == ' ') p++;
+                    while (*p && *p != ':') p++;
+                    if (*p == ':') { p++; while (*p == ' ') p++; }
+                    int mi = 0;
+                    while (*p && *p != '\n' && mi < 2047) { msg[mi++] = *p; p++; } msg[mi] = '\0';
+                    if (*p == '\n') {
+                        p++; while (*p && *p == ' ') p++;
+                        int ci = 0;
+                        while (*p && ci < 511) { context[ci++] = *p; p++; } context[ci] = '\0';
+                    }
+                }
+                char *escaped_file = bslsp_json_escape(file);
+                char *escaped_msg = bslsp_json_escape(msg);
+                char *escaped_ctx = bslsp_json_escape(context);
+                fprintf(stdout, "{\"file\":\"%s\",\"line\":%d,\"col\":%d,\"message\":\"%s\",\"context\":\"%s\"}",
+                    escaped_file ? escaped_file : "", line, col,
+                    escaped_msg ? escaped_msg : "",
+                    escaped_ctx ? escaped_ctx : "");
+                free(escaped_file); free(escaped_msg); free(escaped_ctx);
+            }
+            fprintf(stdout, "]}\n");
+        } else {
+            fprintf(stderr, "编译错误 (%d):\n", ctx->error_count);
+            for (int i = 0; i < ctx->error_count; i++)
+                fprintf(stderr, "  %s\n", ctx->errors[i]);
+        }
+    }
+
+    if (result == 0 && !check_only) {
+        /* Tier-A prelude 拼接: 纯逻辑运行时函数的 BS 实体 (header 中仅存原型)。
+         * 缓存缺失时静默跳过 —— 首次自举或 prelude 尚未生成场景由 make 顺序保证。 */
+        char *pre = bscc_read_file("lib/runtime/prelude.out.c");
+        if (pre && ctx->c_output) {
+            size_t a = strlen(ctx->c_output), b = strlen(pre);
+            char *nc = (char*)malloc(a + b + 2);
+            if (nc) {
+                memcpy(nc, ctx->c_output, a);
+                nc[a] = '\n';
+                memcpy(nc + a + 1, pre, b + 1);
+                free(ctx->c_output);
+                ctx->c_output = nc;
+            }
+        }
+        if (pre) free(pre);
+    }
+
+    if (result == 0 && emit_c) {
+        FILE *f = fopen(emit_c, "w");
+        if (f) { fputs(ctx->c_output, f); fclose(f); PROGRESS("C代码已生成: %s\n", emit_c); }
+    }
+
+    if (check_only) {
+        /* --check: 只检查语法和语义，不生成任何输出 */
+        result = ctx->error_count > 0 ? 1 : 0;
+    } else if (result == 0 && !emit_c) {
+        const char *out = output;
+        if (!out) {
+            char buf[1024];
+            snprintf(buf, sizeof(buf), "%s.out", filename);
+            char *dot = strrchr(buf, '.');
+            if (dot) strcpy(dot, ".out"); else strcat(buf, ".out");
+            out = buf;
+        }
+        if (run) {
+            if (!ctx->quiet) { printf("--- 运行输出 ---\n"); fflush(stdout); }
+            /* --run: 编译到临时文件再执行，避免 TCC 内存模式 segfault */
+            char *tmp_run = create_temp("bscc_run", ".out");
+            if (tmp_run) {
+                if (compile_c_to_exe(ctx, ctx->c_output, tmp_run, backend) == 0) {
+                    /* 编译成功，执行 */
+                    result = 0;
+#ifdef _WIN32
+                    char cmd[1024];
+                    snprintf(cmd, sizeof(cmd), "\"%s\"", tmp_run);
+                    STARTUPINFOA si = {0}; si.cb = sizeof(si);
+                    PROCESS_INFORMATION pi = {0};
+                    if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                        WaitForSingleObject(pi.hProcess, INFINITE);
+                        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                    }
+#else
+                    pid_t run_pid = fork();
+                    if (run_pid == 0) {
+                        execl(tmp_run, tmp_run, (char*)NULL);
+                        fprintf(stderr, "无法执行: %s\n", tmp_run);
+                        exit(127);
+                    }
+                    int run_st; waitpid(run_pid, &run_st, 0);
+                    if (!WIFEXITED(run_st)) result = 1;
+                    else result = WEXITSTATUS(run_st);
+#endif
+                } else {
+                    result = 1;
+                }
+                remove_temp(tmp_run);
+                free(tmp_run);
+            } else {
+                /* 无法创建临时文件，回退到内存模式 */
+                if (compile_c_to_exe(ctx, ctx->c_output, NULL, backend) == 0) result = 0;
+                else result = 1;
+            }
+        } else {
+            if (compile_c_to_exe(ctx, ctx->c_output, out, backend) == 0) {
+                if (ctx->json_errors) fprintf(stderr, "编译成功: %s\n", out);
+                else if (!ctx->quiet) printf("编译成功: %s\n", out);
+                result = 0;
+            } else {
+                result = 1;
+            }
+        }
+    }
+
+    bscc_free(ctx);
+    return result;
+}
+#endif
+

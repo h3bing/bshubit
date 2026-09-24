@@ -1,0 +1,576 @@
+# ================================================================
+# @title: memory_store 门禁 — 分级记忆存储
+# @layer: tests
+# @category: test
+# @description: 断言 memory/store.bs 的八件事：key 与文本白名单（含渲染行不可被值伪造）、链表恒按 key 升序因而同一批记忆无论何时写入都渲染出同一份字节、三张表各自的溢出策略（bug 按 count/ts/key 淘汰、事实与偏好满了拒收）、渲染的截断必须说话、落盘-装载往返逐字节自洽、坏档不当空档用、退化覆盖保护不动磁盘、字段偏移与 README 一致
+# @related: L6-app/agent/memory/store.bs, tests/expected/memory_store.out
+# @ai_keywords: 测试, memory, 记忆, 淘汰, 持久化, json, 退化保护, 确定性
+# @usage: bash tests/run.sh memory_store
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/memory/store.bs"
+
+const WS = "/tmp/bsh_mem/ws"
+const WA = "/tmp/bsh_mem/wa"
+const WB = "/tmp/bsh_mem/wb"
+const P_BUGS = "/tmp/bsh_mem/ws/.agent/memory/bugs.json"
+const P_FACTS = "/tmp/bsh_mem/ws/.agent/memory/facts.json"
+const P_PREFS = "/tmp/bsh_mem/ws/.agent/memory/prefs.json"
+const P_ABUGS = "/tmp/bsh_mem/wa/.agent/memory/bugs.json"
+const P_BBUGS = "/tmp/bsh_mem/wb/.agent/memory/bugs.json"
+
+let fails: I32 = 0
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn code(tag: Ptr, got: I32, want: I32):
+    let ok: I32 = 1
+    when got != want:
+        ok = 0
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d got=%d want=%d" as Ptr, tag, ok, got, want))
+    return
+
+# 文本相等（两侧都允许空指针，统一按空串处理）
+fn same(tag: Ptr, a: Ptr, b: Ptr):
+    let ok: I32 = 1
+    when hub_strcmp(mem_or_empty(a), mem_or_empty(b)) != 0:
+        ok = 0
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok))
+    return
+
+fn first_at(hay: Ptr, needle: Ptr) -> I32:
+    when hay == 0 || needle == 0:
+        return -1
+    let hl: I32 = hub_strlen(hay)
+    let nl: I32 = hub_strlen(needle)
+    when nl <= 0:
+        return 0
+    when hl < nl:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i + nl > hl:
+            break
+        let j: I32 = 0
+        loop:
+            when j >= nl:
+                break
+            when ptr_read_u8(ptr_add(hay, i + j)) != ptr_read_u8(ptr_add(needle, j)):
+                break
+            j = j + 1
+        when j >= nl:
+            return i
+        i = i + 1
+    return -1
+
+fn has(tag: Ptr, hay: Ptr, needle: Ptr):
+    code(tag, yes(first_at(hay, needle) >= 0), 1)
+    return
+
+# a 严排 in b 之前（两串都得在）
+fn before(tag: Ptr, hay: Ptr, a: Ptr, b: Ptr):
+    let pa: I32 = first_at(hay, a)
+    let pb: I32 = first_at(hay, b)
+    let ok: I32 = 1
+    when pa < 0:
+        ok = 0
+    when pb < 0:
+        ok = 0
+    when pa >= pb:
+        ok = 0
+    fails = fails + (1 - ok)
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok))
+    return
+
+fn read_dup(path: Ptr) -> Ptr:
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0 as Ptr
+    return tool_heap_dup_text(body as Ptr)
+
+fn write_raw(path: Ptr, text: Ptr):
+    hub_writefile(hub_from_cstr(path), hub_from_cstr(text))
+    return
+
+# 数换行：渲染段「一行一条」的判据靠它，半行会少一个 \n
+fn cnt_nl(text: Ptr) -> I32:
+    when text == 0:
+        return 0
+    let n: I32 = hub_strlen(text)
+    let c: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(text, i)) == 10:
+            c = c + 1
+        i = i + 1
+    return c
+
+# 链表是否严格升序（key）；走过头的步数即判否，防环
+fn chain_sorted(head: Ptr) -> I32:
+    let cur: Ptr = head
+    let steps: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        when steps > 4096:
+            return 0
+        let nxt: Ptr = mem_next(cur)
+        when nxt == 0:
+            break
+        when hub_strcmp(mem_key_of(cur), mem_key_of(nxt)) >= 0:
+            return 0
+        cur = nxt
+        steps = steps + 1
+    return 1
+
+# 第 k 条的 key（走不到回空串，让断言自己报失败而不是门禁踩空）
+fn chain_key_at(head: Ptr, k: I32) -> Ptr:
+    let cur: Ptr = head
+    let i: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        when i == k:
+            return mem_key_of(cur)
+        cur = mem_next(cur)
+        i = i + 1
+    return "" as Ptr
+
+# 手工造条目：ts 与 count 由参数给，于是「淘汰选谁」与「字节确定性」都能钉死着测，
+# 不必把门禁拖进 1024 条循环里去碰运气等时间戳相同。
+fn inject(s: Ptr, kind: U8, key: Ptr, cnt: I32, ts: I64) -> I32:
+    let e: Ptr = mem_entry_new(kind, key, "值" as Ptr, "修法" as Ptr, ts)
+    when e == 0:
+        return 0
+    let v: MemEntry = *(e as *MemEntry)
+    v.count = cnt
+    *(e as *MemEntry) = v
+    mem_touch(s, kind, mem_list_ins(mem_head(s, kind), e), mem_n(s, kind) + 1, 1 as U8)
+    return 1
+
+fn note_n(s: Ptr, kind: U8, fmt: Ptr, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let k: Ptr = hub_format(fmt as Ptr, i) as Ptr
+        mem_note(s, kind, k, "v" as Ptr, 0 as Ptr)
+        ptr_free(k)
+        i = i + 1
+    return
+
+fn sweep():
+    hub_file_remove(P_BUGS as Ptr)
+    hub_file_remove(P_FACTS as Ptr)
+    hub_file_remove(P_PREFS as Ptr)
+    hub_file_remove(P_ABUGS as Ptr)
+    hub_file_remove(P_BBUGS as Ptr)
+    hub_file_remove("/tmp/bsh_mem/ws/.agent/memory/nope.json" as Ptr)
+    return
+
+fn main() -> I32:
+    hub_mkdir("/tmp/bsh_mem" as Ptr, 493)
+    hub_mkdir(WS as Ptr, 493)
+    hub_mkdir(WA as Ptr, 493)
+    hub_mkdir(WB as Ptr, 493)
+
+    # ---- 零、尺寸与字段偏移（README §3.5 那张表就是这份契约）----
+    code("t0.entry_size", MEM_ENTRY_SIZE, 48)
+    code("t0.store_size", MEM_STORE_SIZE, 80)
+    let s0: Ptr = mem_store_new()
+    code("t0.new_zeroed", ptr_read_u8(ptr_add(s0, 68)) as I32, 0)
+    mem_note(s0, MEM_BUG, "k1" as Ptr, "v" as Ptr, "f" as Ptr)
+    mem_note(s0, MEM_FACT, "k2" as Ptr, "v" as Ptr, 0 as Ptr)
+    mem_note(s0, MEM_PREF, "k3" as Ptr, "v" as Ptr, 0 as Ptr)
+    code("t0.off_bugs_head", yes(*(ptr_add(s0, 32) as *Ptr) != 0), 1)
+    code("t0.off_prefs_head", yes(*(ptr_add(s0, 48) as *Ptr) != 0), 1)
+    code("t0.off_bug_n", *(ptr_add(s0, 56) as *I32), 1)
+    code("t0.off_fact_n", *(ptr_add(s0, 60) as *I32), 1)
+    code("t0.off_pref_n", *(ptr_add(s0, 64) as *I32), 1)
+    code("t0.off_dirty", ptr_read_u8(ptr_add(s0, 68)) as I32, 1)
+    code("t0.off_dropped", *(ptr_add(s0, 72) as *I32), 0)
+    let p0: Ptr = ptr_calloc(1 as U64, MEM_PATH_MAX as U64)
+    code("t0.path_bugs", mem_path(p0, WS as Ptr, MEM_BUG), 0)
+    same("t0.path_bugs_str", p0, P_BUGS as Ptr)
+    code("t0.path_prefs", mem_path(p0, WS as Ptr, MEM_PREF), 0)
+    same("t0.path_prefs_str", p0, P_PREFS as Ptr)
+    code("t0.path_bad_kind", mem_path(p0, WS as Ptr, 9 as U8), MEM_ERR_ARG)
+    code("t0.path_no_root", mem_path(p0, 0 as Ptr, MEM_BUG), MEM_ERR_ARG)
+    mem_free(s0)
+    ptr_free(p0)
+
+    # ---- 一、判型与空指针：不是 store 的指针进不来 ----
+    code("t1.is_store_null", mem_is_store(0 as Ptr), 0)
+    let stranger: Ptr = ptr_calloc(1 as U64, 96 as U64)
+    code("t1.is_store_stranger", mem_is_store(stranger), 0)
+    code("t1.note_stranger", mem_note(stranger, MEM_BUG, "k" as Ptr, "v" as Ptr, 0 as Ptr), MEM_ERR_ARG)
+    ptr_free(stranger)
+    let s1: Ptr = mem_store_new()
+    code("t1.is_store", mem_is_store(s1), 1)
+    code("t1.note_bad_kind", mem_note(s1, 0 as U8, "k" as Ptr, "v" as Ptr, 0 as Ptr), MEM_ERR_ARG)
+    code("t1.note_null_store", mem_note(0 as Ptr, MEM_BUG, "k" as Ptr, "v" as Ptr, 0 as Ptr), MEM_ERR_ARG)
+    code("t1.count_bad_kind", mem_count(s1, 7 as U8), 0)
+    code("t1.count_null", mem_count(0 as Ptr, MEM_BUG), 0)
+    code("t1.dropped_null", mem_dropped(0 as Ptr), 0)
+    code("t1.dirty_null", mem_dirty(0 as Ptr), 0)
+    code("t1.lookup_null", yes(mem_lookup(0 as Ptr, MEM_BUG, "k" as Ptr) == 0), 1)
+    code("t1.fixof_null", yes(mem_fix_of(0 as Ptr, "k" as Ptr) == 0), 1)
+    code("t1.render_null", yes(mem_render(0 as Ptr, MEM_BUG, 4, 512) == 0), 1)
+    code("t1.save_null", mem_save(0 as Ptr, WS as Ptr, 0 as U8), MEM_ERR_ARG)
+    code("t1.save_no_root", mem_save(s1, 0 as Ptr, 0 as U8), MEM_ERR_ARG)
+    code("t1.load_no_root", yes(mem_load(0 as Ptr) == 0), 1)
+    code("t1.forget_null", mem_forget(0 as Ptr, MEM_BUG, "k" as Ptr), 0)
+    code("t1.hits_bad_key", mem_hits(s1, MEM_BUG, "a b" as Ptr), 0)
+    same("t1.kind_bugs", mem_kind_name(MEM_BUG), "bugs" as Ptr)
+    same("t1.kind_none", mem_kind_name(4 as U8), 0 as Ptr)
+    code("t1.kind_at", mem_kind_at(1) as I32, MEM_FACT as I32)
+    mem_free(s1)
+    mem_free(0 as Ptr)
+
+    # ---- 二、key 与文本白名单：一条记忆不能伪装成两条 ----
+    let s2: Ptr = mem_store_new()
+    code("t2.key_plain", mem_key_ok("bug:E1007" as Ptr), 1)
+    code("t2.key_dash", mem_key_ok("a.b_c-d/1" as Ptr), 1)
+    code("t2.key_space", mem_key_ok("a b" as Ptr), 0)
+    code("t2.key_nl", mem_key_ok("a\nb" as Ptr), 0)
+    code("t2.key_tab", mem_key_ok("a\tb" as Ptr), 0)
+    code("t2.key_quote", mem_key_ok("a\"b" as Ptr), 0)
+    code("t2.key_bslash", mem_key_ok("a\\b" as Ptr), 0)
+    code("t2.key_empty", mem_key_ok("" as Ptr), 0)
+    code("t2.key_null", mem_key_ok(0 as Ptr), 0)
+    code("t2.key_wide", mem_key_ok("键" as Ptr), 0)
+    let kbig: Ptr = ptr_calloc(1 as U64, 200 as U64)
+    let ki: I32 = 0
+    loop:
+        when ki >= 160:
+            break
+        ptr_write_u8(ptr_add(kbig, ki), 97 as U8)
+        ki = ki + 1
+    code("t2.key_too_long", mem_key_ok(kbig), 0)
+    ptr_write_u8(ptr_add(kbig, 126), 0 as U8)
+    code("t2.key_len126", mem_key_ok(kbig), 1)
+    ptr_free(kbig)
+    code("t2.note_bad_key", mem_note(s2, MEM_BUG, "a b" as Ptr, "v" as Ptr, 0 as Ptr), MEM_ERR_ARG)
+    code("t2.note_count_untouched", mem_count(s2, MEM_BUG), 0)
+    code("t2.val_nl", mem_note(s2, MEM_BUG, "k" as Ptr, "第一行\n第二行" as Ptr, 0 as Ptr), MEM_ERR_ARG)
+    code("t2.val_tab", mem_note(s2, MEM_BUG, "k" as Ptr, "a\tb" as Ptr, 0 as Ptr), MEM_ERR_ARG)
+    code("t2.val_wide_ok", mem_note(s2, MEM_BUG, "k" as Ptr, "常量折叠后要再判一次类型" as Ptr, "改用整视图读-改-写回" as Ptr), 0)
+    let vbig: Ptr = ptr_calloc(1 as U64, 600 as U64)
+    let vi: I32 = 0
+    loop:
+        when vi >= 560:
+            break
+        ptr_write_u8(ptr_add(vbig, vi), 97 as U8)
+        vi = vi + 1
+    code("t2.val_too_long", mem_note(s2, MEM_BUG, "k2" as Ptr, vbig, 0 as Ptr), MEM_ERR_ARG)
+    code("t2.val_still_absent", mem_hits(s2, MEM_BUG, "k2" as Ptr), 0)
+    ptr_write_u8(ptr_add(vbig, 510), 0 as U8)
+    code("t2.val_len510", mem_note(s2, MEM_BUG, "k2" as Ptr, vbig, 0 as Ptr), 0)
+    ptr_write_u8(ptr_add(vbig, 300), 0 as U8)
+    code("t2.fix_too_long", mem_note(s2, MEM_BUG, "k3" as Ptr, "v" as Ptr, vbig), MEM_ERR_ARG)
+    ptr_free(vbig)
+    code("t2.lookup_absent", yes(mem_lookup(s2, MEM_BUG, "nope" as Ptr) == 0), 1)
+    code("t2.hits_absent", mem_hits(s2, MEM_BUG, "nope" as Ptr), 0)
+    code("t2.lookup_bad_key", yes(mem_lookup(s2, MEM_BUG, "a b" as Ptr) == 0), 1)
+    mem_free(s2)
+
+    # ---- 三、squeeze：多行压成一行，中文不动 ----
+    let sq: Ptr = ptr_calloc(1 as U64, 128 as U64)
+    code("t3.squeeze_ret", mem_squeeze(sq, "abc" as Ptr, 128), 3)
+    same("t3.squeeze_plain", sq, "abc" as Ptr)
+    mem_squeeze(sq, "a\tb\nc" as Ptr, 128)
+    same("t3.squeeze_flat", sq, "a b c" as Ptr)
+    mem_squeeze(sq, "中文：常量折叠\n完" as Ptr, 128)
+    same("t3.squeeze_wide", sq, "中文：常量折叠 完" as Ptr)
+    mem_squeeze(sq, "0123456789" as Ptr, 5)
+    same("t3.squeeze_cap", sq, "0123" as Ptr)
+    code("t3.squeeze_arg", mem_squeeze(0 as Ptr, "abc" as Ptr, 128), MEM_ERR_ARG)
+    code("t3.squeeze_tiny", mem_squeeze(sq, "abc" as Ptr, 1), MEM_ERR_ARG)
+    code("t3.squeeze_null_src", mem_squeeze(sq, 0 as Ptr, 128), MEM_ERR_ARG)
+    ptr_free(sq)
+
+    # ---- 四、写入与合并：计数是这层唯一的记忆强度 ----
+    let s4: Ptr = mem_store_new()
+    code("t4.first", mem_note(s4, MEM_BUG, "e1" as Ptr, "v1" as Ptr, "f1" as Ptr), 0)
+    code("t4.count1", mem_count(s4, MEM_BUG), 1)
+    code("t4.hits1", mem_hits(s4, MEM_BUG, "e1" as Ptr), 1)
+    code("t4.bump", mem_bump(s4, MEM_BUG, "e1" as Ptr), 0)
+    code("t4.hits2", mem_hits(s4, MEM_BUG, "e1" as Ptr), 2)
+    code("t4.no_new_row", mem_count(s4, MEM_BUG), 1)
+    same("t4.val_kept", mem_lookup(s4, MEM_BUG, "e1" as Ptr), "v1" as Ptr)
+    same("t4.fix_kept", mem_fix_of(s4, "e1" as Ptr), "f1" as Ptr)
+    mem_note(s4, MEM_BUG, "e1" as Ptr, 0 as Ptr, "f2" as Ptr)
+    same("t4.fix_replaced", mem_fix_of(s4, "e1" as Ptr), "f2" as Ptr)
+    same("t4.val_untouched", mem_lookup(s4, MEM_BUG, "e1" as Ptr), "v1" as Ptr)
+    code("t4.hits3", mem_hits(s4, MEM_BUG, "e1" as Ptr), 3)
+    mem_note(s4, MEM_BUG, "e1" as Ptr, "v2" as Ptr, 0 as Ptr)
+    same("t4.val_replaced", mem_lookup(s4, MEM_BUG, "e1" as Ptr), "v2" as Ptr)
+    same("t4.fix_untouched", mem_fix_of(s4, "e1" as Ptr), "f2" as Ptr)
+    code("t4.bump_new", mem_bump(s4, MEM_FACT, "env:arch" as Ptr), 0)
+    code("t4.bump_new_hits", mem_hits(s4, MEM_FACT, "env:arch" as Ptr), 1)
+    code("t4.bump_new_val", yes(mem_lookup(s4, MEM_FACT, "env:arch" as Ptr) == 0), 1)
+    code("t4.dirty", mem_dirty(s4), 1)
+    mem_note(s4, MEM_BUG, "mz" as Ptr, "v" as Ptr, 0 as Ptr)
+    mem_note(s4, MEM_BUG, "ab" as Ptr, "v" as Ptr, 0 as Ptr)
+    mem_note(s4, MEM_BUG, "q7" as Ptr, "v" as Ptr, 0 as Ptr)
+    mem_note(s4, MEM_BUG, "aa" as Ptr, "v" as Ptr, 0 as Ptr)
+    code("t4.chain_sorted", chain_sorted(mem_head(s4, MEM_BUG)), 1)
+    same("t4.chain_head", mem_key_of(mem_head(s4, MEM_BUG)), "aa" as Ptr)
+    # 五注四记之后的完整次序：aa ab e1 mz q7。逐个点位比「链是升序」这条不变量更硬：
+    # 它同时钉住了插入落点（头插 / 中插 / 尾插三条路径都在这串里）
+    same("t4.ord0", chain_key_at(mem_head(s4, MEM_BUG), 0), "aa" as Ptr)
+    same("t4.ord1", chain_key_at(mem_head(s4, MEM_BUG), 1), "ab" as Ptr)
+    same("t4.ord2", chain_key_at(mem_head(s4, MEM_BUG), 2), "e1" as Ptr)
+    same("t4.ord3", chain_key_at(mem_head(s4, MEM_BUG), 3), "mz" as Ptr)
+    same("t4.ord4", chain_key_at(mem_head(s4, MEM_BUG), 4), "q7" as Ptr)
+    same("t4.ord5", chain_key_at(mem_head(s4, MEM_BUG), 5), "" as Ptr)
+    code("t4.forget", mem_forget(s4, MEM_BUG, "mz" as Ptr), 1)
+    code("t4.forget_twice", mem_forget(s4, MEM_BUG, "mz" as Ptr), 0)
+    code("t4.after_forget", mem_count(s4, MEM_BUG), 4)
+    code("t4.sorted_after_del", chain_sorted(mem_head(s4, MEM_BUG)), 1)
+    code("t4.forget_bad_key", mem_forget(s4, MEM_BUG, "a b" as Ptr), 0)
+    code("t4.forget_absent", mem_forget(s4, MEM_FACT, "nope" as Ptr), 0)
+    mem_free(s4)
+
+    # ---- 五、淘汰规则的三条 tiebreak ----
+    let w1: Ptr = mem_entry_new(MEM_BUG, "m1" as Ptr, 0 as Ptr, 0 as Ptr, 100 as I64)
+    let w2: Ptr = mem_entry_new(MEM_BUG, "m2" as Ptr, 0 as Ptr, 0 as Ptr, 300 as I64)
+    let w3: Ptr = mem_entry_new(MEM_BUG, "m3" as Ptr, 0 as Ptr, 0 as Ptr, 200 as I64)
+    let vw2: MemEntry = *(w2 as *MemEntry)
+    vw2.count = 3
+    *(w2 as *MemEntry) = vw2
+    let ch: Ptr = mem_list_ins(0 as Ptr, w1)
+    ch = mem_list_ins(ch, w2)
+    ch = mem_list_ins(ch, w3)
+    code("t5.chain3_sorted", chain_sorted(ch), 1)
+    same("t5.worst_low_count", mem_key_of(mem_list_worst(ch)), "m1" as Ptr)
+    code("t5.worst_head_counts", yes(mem_list_worst(ch) == w1), 1)
+    let vw3: MemEntry = *(w3 as *MemEntry)
+    vw3.count = 1
+    vw3.ts_ms = 100 as I64
+    *(w3 as *MemEntry) = vw3
+    let vw1: MemEntry = *(w1 as *MemEntry)
+    vw1.count = 1
+    vw1.ts_ms = 100 as I64
+    *(w1 as *MemEntry) = vw1
+    # ts 与 key 顺序相反时，必须听 ts 的：只比 key 的实现会挑错人
+    let vw3b: MemEntry = *(w3 as *MemEntry)
+    vw3b.ts_ms = 50 as I64
+    *(w3 as *MemEntry) = vw3b
+    same("t5.tie_ts_beats_key", mem_key_of(mem_list_worst(ch)), "m3" as Ptr)
+    let vw3c: MemEntry = *(w3 as *MemEntry)
+    vw3c.ts_ms = 100 as I64
+    *(w3 as *MemEntry) = vw3c
+    same("t5.tie_ts_then_key", mem_key_of(mem_list_worst(ch)), "m1" as Ptr)
+    code("t5.better_by_count", mem_is_better(w2, w1), 1)
+    code("t5.better_by_key", mem_is_better(w1, w3), 1)
+    code("t5.better_self", mem_is_better(w1, w1), 0)
+    code("t5.worst_empty", yes(mem_list_worst(0 as Ptr) == 0), 1)
+    mem_list_free(ch)
+    mem_entry_free(0 as Ptr)
+
+    # ---- 六、三张表各自的溢出策略 ----
+    let s6: Ptr = mem_store_new()
+    note_n(s6, MEM_FACT, "f%d" as Ptr, 300)
+    code("t6.facts_at_cap", mem_count(s6, MEM_FACT), MEM_FACT_CAP)
+    code("t6.facts_refuse", mem_note(s6, MEM_FACT, "zzz" as Ptr, "v" as Ptr, 0 as Ptr), MEM_ERR_FULL)
+    code("t6.facts_unchanged", mem_count(s6, MEM_FACT), MEM_FACT_CAP)
+    code("t6.facts_merge_ok", mem_note(s6, MEM_FACT, "f7" as Ptr, "v2" as Ptr, 0 as Ptr), 0)
+    code("t6.facts_merge_hits", mem_hits(s6, MEM_FACT, "f7" as Ptr), 2)
+    code("t6.no_drop_yet", mem_dropped(s6), 0)
+    note_n(s6, MEM_BUG, "b%d" as Ptr, 1024)
+    code("t6.bugs_at_cap", mem_count(s6, MEM_BUG), MEM_BUG_CAP)
+    code("t6.bug_new_evicts", mem_note(s6, MEM_BUG, "e1" as Ptr, "v" as Ptr, 0 as Ptr), 0)
+    code("t6.dropped_one", mem_dropped(s6), 1)
+    code("t6.bugs_still_cap", mem_count(s6, MEM_BUG), MEM_BUG_CAP)
+    code("t6.victim_gone", mem_hits(s6, MEM_BUG, "b0" as Ptr), 0)
+    code("t6.newcomer_in", mem_hits(s6, MEM_BUG, "e1" as Ptr), 1)
+    mem_note(s6, MEM_BUG, "e1" as Ptr, "v" as Ptr, "f" as Ptr)
+    code("t6.merge_no_evict", mem_hits(s6, MEM_BUG, "e1" as Ptr), 2)
+    code("t6.merge_keeps_cap", mem_count(s6, MEM_BUG), MEM_BUG_CAP)
+    code("t6.dropped_still_one", mem_dropped(s6), 1)
+    code("t6.bugs_sorted", chain_sorted(mem_head(s6, MEM_BUG)), 1)
+    code("t6.pref_first", mem_note(s6, MEM_PREF, "style:tabs" as Ptr, "缩进用 Tab" as Ptr, 0 as Ptr), 0)
+    mem_free(s6)
+
+    # ---- 七、渲染：截断必须说话 ----
+    let s7: Ptr = mem_store_new()
+    inject(s7, MEM_BUG, "a" as Ptr, 5 as I32, 1 as I64)
+    inject(s7, MEM_BUG, "b" as Ptr, 3 as I32, 2 as I64)
+    inject(s7, MEM_BUG, "c" as Ptr, 9 as I32, 3 as I64)
+    inject(s7, MEM_BUG, "d" as Ptr, 3 as I32, 4 as I64)
+    let r7: Ptr = mem_render(s7, MEM_BUG, 8, 4096)
+    same("t7.whole", r7, "c\t9\t修法\na\t5\t修法\nb\t3\t修法\nd\t3\t修法\n" as Ptr)
+    code("t7.rows", cnt_nl(r7), 4)
+    code("t7.no_marker", yes(first_at(r7, "(+" as Ptr) < 0), 1)
+    tool_heap_free(r7)
+    let r7b: Ptr = mem_render(s7, MEM_BUG, 2, 4096)
+    code("t7.limit_two", cnt_nl(r7b), 3)
+    has("t7.limit_marker", r7b, "(+2 条未列，用 mem_lookup 查)" as Ptr)
+    tool_heap_free(r7b)
+    # 正好卡到最后一格：尾标写完就没有终止符的位置了，这时必须整条不写
+    let r7d: Ptr = mem_render(s7, MEM_BUG, 2, 4096)
+    let blen: I32 = hub_strlen(r7d)
+    tool_heap_free(r7d)
+    code("t7.boundary_known", yes(blen > 0), 1)
+    let r7f: Ptr = mem_render(s7, MEM_BUG, 2, blen)
+    code("t7.boundary_nul", yes(hub_strlen(r7f) < blen), 1)
+    code("t7.boundary_no_marker", yes(first_at(r7f, "(+" as Ptr) < 0), 1)
+    tool_heap_free(r7f)
+    let r7c: Ptr = mem_render(s7, MEM_BUG, 8, 80)
+    code("t7.cap_lines", cnt_nl(r7c), 2)
+    has("t7.cap_speaks", r7c, "(+3 条未列" as Ptr)
+    code("t7.cap_whole", yes(first_at(r7c, "a\t5" as Ptr) < 0), 1)
+    tool_heap_free(r7c)
+    # 逐格扫一遍容量：任何一次渲染的最后一个字节都得留给终止符，不许写满
+    let sweep_bad: I32 = 0
+    let ci: I32 = MEM_MARK + 1
+    loop:
+        when ci >= 260:
+            break
+        let cp: Ptr = mem_render(s7, MEM_BUG, 8, ci)
+        when cp != 0:
+            when hub_strlen(cp) >= ci:
+                sweep_bad = sweep_bad + 1
+            tool_heap_free(cp)
+        ci = ci + 1
+    code("t7.every_cap_terminates", sweep_bad, 0)
+    code("t7.cap_too_small", yes(mem_render(s7, MEM_BUG, 8, MEM_MARK) == 0), 1)
+    code("t7.max_zero", yes(mem_render(s7, MEM_BUG, 0, 4096) == 0), 1)
+    code("t7.empty_store", yes(mem_render(s7, MEM_PREF, 8, 4096) == 0), 1)
+    code("t7.bad_kind", yes(mem_render(s7, 6 as U8, 8, 4096) == 0), 1)
+    mem_note(s7, MEM_PREF, "p1" as Ptr, "缩进用 Tab" as Ptr, 0 as Ptr)
+    let r7e: Ptr = mem_render(s7, MEM_PREF, 8, 4096)
+    same("t7.pref_line", r7e, "p1\t缩进用 Tab\n" as Ptr)
+    tool_heap_free(r7e)
+    mem_free(s7)
+
+    # ---- 八、落盘与装载：字节自洽，插入顺序不渗进文件 ----
+    let s8: Ptr = mem_store_new()
+    mem_note(s8, MEM_BUG, "e:1007" as Ptr, "0 进 Ptr 要 as Ptr" as Ptr, "整视图读-改-写回" as Ptr)
+    mem_bump(s8, MEM_BUG, "e:1007" as Ptr)
+    mem_note(s8, MEM_FACT, "env:os" as Ptr, "linux x64" as Ptr, 0 as Ptr)
+    mem_note(s8, MEM_PREF, "pref:lang" as Ptr, "回答用中文" as Ptr, 0 as Ptr)
+    code("t8.save", mem_save(s8, WS as Ptr, 0 as U8), 0)
+    code("t8.clean", mem_dirty(s8), 0)
+    let f8: Ptr = read_dup(P_BUGS as Ptr)
+    has("t8.file_version", f8, "\"version\":1" as Ptr)
+    has("t8.file_key", f8, "\"key\":\"e:1007\"" as Ptr)
+    has("t8.file_count", f8, "\"count\":2" as Ptr)
+    has("t8.file_fix", f8, "\"fix\":\"整视图读-改-写回\"" as Ptr)
+    tool_heap_free(f8)
+    let before8: Ptr = read_dup(P_BUGS as Ptr)
+    let s8b: Ptr = mem_load(WS as Ptr)
+    code("t8.loaded", yes(s8b != 0), 1)
+    code("t8.load_bugs", mem_count(s8b, MEM_BUG), 1)
+    code("t8.load_facts", mem_count(s8b, MEM_FACT), 1)
+    code("t8.load_prefs", mem_count(s8b, MEM_PREF), 1)
+    code("t8.load_hits", mem_hits(s8b, MEM_BUG, "e:1007" as Ptr), 2)
+    same("t8.load_val", mem_lookup(s8b, MEM_BUG, "e:1007" as Ptr), "0 进 Ptr 要 as Ptr" as Ptr)
+    same("t8.load_fix", mem_fix_of(s8b, "e:1007" as Ptr), "整视图读-改-写回" as Ptr)
+    same("t8.load_pref", mem_lookup(s8b, MEM_PREF, "pref:lang" as Ptr), "回答用中文" as Ptr)
+    code("t8.load_clean", mem_dirty(s8b), 0)
+    code("t8.resave", mem_save(s8b, WS as Ptr, 0 as U8), 0)
+    same("t8.bytes_stable", read_dup(P_BUGS as Ptr), before8)
+    mem_free(s8)
+    mem_free(s8b)
+    tool_heap_free(before8)
+    let sa: Ptr = mem_store_new()
+    let sb: Ptr = mem_store_new()
+    inject(sa, MEM_BUG, "k3" as Ptr, 2 as I32, 77 as I64)
+    inject(sa, MEM_BUG, "k1" as Ptr, 1 as I32, 77 as I64)
+    inject(sa, MEM_BUG, "k2" as Ptr, 3 as I32, 77 as I64)
+    inject(sb, MEM_BUG, "k1" as Ptr, 1 as I32, 77 as I64)
+    inject(sb, MEM_BUG, "k2" as Ptr, 3 as I32, 77 as I64)
+    inject(sb, MEM_BUG, "k3" as Ptr, 2 as I32, 77 as I64)
+    code("t8.save_a", mem_save(sa, WA as Ptr, 0 as U8), 0)
+    code("t8.save_b", mem_save(sb, WB as Ptr, 0 as U8), 0)
+    same("t8.order_free", read_dup(P_ABUGS as Ptr), read_dup(P_BBUGS as Ptr))
+    let ka: Ptr = read_dup(P_ABUGS as Ptr)
+    before("t8.sorted_in_file", ka, "\"k1\"" as Ptr, "\"k2\"" as Ptr)
+    before("t8.sorted_tail", ka, "\"k2\"" as Ptr, "\"k3\"" as Ptr)
+    tool_heap_free(ka)
+    mem_free(sa)
+    mem_free(sb)
+
+    # ---- 九、坏档不当空档用 ----
+    let s9: Ptr = mem_store_new()
+    mem_note(s9, MEM_BUG, "keep" as Ptr, "v" as Ptr, 0 as Ptr)
+    mem_save(s9, WS as Ptr, 0 as U8)
+    mem_free(s9)
+    write_raw(P_FACTS as Ptr, "{\"version\":2,\"entries\":[]}" as Ptr)
+    code("t9.version_ahead", yes(mem_load(WS as Ptr) == 0), 1)
+    write_raw(P_FACTS as Ptr, "{\"version\":1}" as Ptr)
+    code("t9.no_entries", yes(mem_load(WS as Ptr) == 0), 1)
+    write_raw(P_FACTS as Ptr, "{\"version\":1,\"entries\":{}}" as Ptr)
+    code("t9.entries_not_seq", yes(mem_load(WS as Ptr) == 0), 1)
+    write_raw(P_FACTS as Ptr, "{\"version\":1,\"entries\":[{\"key\":\"a b\",\"val\":\"v\"}]}" as Ptr)
+    code("t9.bad_key_in_file", yes(mem_load(WS as Ptr) == 0), 1)
+    write_raw(P_FACTS as Ptr, "{\"version\":1,\"entries\":[{\"key\":\"ok\",\"val\":\"v\"},{\"key\":\"a b\"}]}" as Ptr)
+    code("t9.bad_key_after_good", yes(mem_load(WS as Ptr) == 0), 1)
+    write_raw(P_FACTS as Ptr, "{\"version\":1,\"entries\":[{\"key\":\"ok\",\"val\":\"v\"}]}" as Ptr)
+    let s9c: Ptr = mem_load(WS as Ptr)
+    code("t9.single_row_ok", yes(s9c != 0), 1)
+    code("t9.single_row_val", mem_hits(s9c, MEM_FACT, "ok" as Ptr), 1)
+    code("t9.bugs_survived", mem_hits(s9c, MEM_BUG, "keep" as Ptr), 1)
+    mem_free(s9c)
+    write_raw(P_FACTS as Ptr, "{" as Ptr)
+    code("t9.garbage", yes(mem_load(WS as Ptr) == 0), 1)
+    write_raw(P_FACTS as Ptr, "" as Ptr)
+    code("t9.empty_file", yes(mem_load(WS as Ptr) == 0), 1)
+    hub_file_remove(P_FACTS as Ptr)
+    hub_file_remove(P_PREFS as Ptr)
+    let s9b: Ptr = mem_load(WS as Ptr)
+    code("t9.missing_is_empty", yes(s9b != 0), 1)
+    code("t9.only_bugs", mem_count(s9b, MEM_BUG), 1)
+    code("t9.no_facts", mem_count(s9b, MEM_FACT), 0)
+    mem_free(s9b)
+
+    # ---- 十、退化保护：装载失败之后那一记 save 是最典型的事故路径 ----
+    let s10: Ptr = mem_store_new()
+    note_n(s10, MEM_BUG, "g%d" as Ptr, 20)
+    code("t10.seed", mem_save(s10, WS as Ptr, 0 as U8), 0)
+    let disk10: Ptr = read_dup(P_BUGS as Ptr)
+    mem_free(s10)
+    let fresh: Ptr = mem_store_new()
+    code("t10.degraded", mem_save(fresh, WS as Ptr, 0 as U8), MEM_ERR_DEGRADED)
+    same("t10.disk_intact", read_dup(P_BUGS as Ptr), disk10)
+    code("t10.force", mem_save(fresh, WS as Ptr, 1 as U8), 0)
+    let shrunk: Ptr = mem_load(WS as Ptr)
+    code("t10.disk_shrank", mem_count(shrunk, MEM_BUG), 0)
+    mem_free(shrunk)
+    code("t10.guard_small", mem_guard_ok(7, 0, 0 as U8), 0)
+    code("t10.guard_half", mem_guard_ok(20, 10, 0 as U8), 0)
+    code("t10.guard_under", mem_guard_ok(20, 9, 0 as U8), MEM_ERR_DEGRADED)
+    code("t10.guard_force", mem_guard_ok(20, 0, 1 as U8), 0)
+    mem_free(fresh)
+    tool_heap_free(disk10)
+    hub_file_remove(P_BUGS as Ptr)
+
+    # ---- 十一、remember：记账与落盘的接缝 ----
+    let s11: Ptr = mem_store_new()
+    code("t11.remember", mem_remember(s11, MEM_PREF, "pref:cmd" as Ptr, "编译用 bin/bscc" as Ptr, 0 as Ptr, WS as Ptr), 0)
+    let pf: Ptr = read_dup(P_PREFS as Ptr)
+    has("t11.remember_file", pf, "pref:cmd" as Ptr)
+    tool_heap_free(pf)
+    code("t11.clean_after_save", mem_dirty(s11), 0)
+    code("t11.remember_badkey", mem_remember(s11, MEM_PREF, "a b" as Ptr, "v" as Ptr, 0 as Ptr, WS as Ptr), MEM_ERR_ARG)
+    code("t11.remember_noroot", mem_remember(s11, MEM_PREF, "ok" as Ptr, "v" as Ptr, 0 as Ptr, 0 as Ptr), MEM_ERR_ARG)
+    mem_note(s11, MEM_PREF, "ok" as Ptr, "v" as Ptr, 0 as Ptr)
+    code("t11.dirty_after_note", mem_dirty(s11), 1)
+    code("t11.mkpath_arg", mem_mkpath(0 as Ptr), MEM_ERR_ARG)
+    mem_free(s11)
+
+    hub_println(hub_format("== 记忆门禁完成，失败 %d 项 ==" as Ptr, fails))
+    sweep()
+    return fails

@@ -1,0 +1,545 @@
+# ================================================================
+# @title: RpcFrame — JSON-RPC 2.0 行帧编解码（无 I/O、无状态）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把一行文本解成可判定的请求三态（合法 / 解析错 / 非法请求），再把响应、请求、通知编回一行；协议码与业务码分处两个命名空间，互不覆盖；出帧的键序固定且渲染结果不含裸换行，一条坏帧不许把后续所有帧带偏
+# @related: core.bs, L2-structure/hub_ir.bs, L4-domain/codec/document/json.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/session.bs, L6-app/agent/acp.bs
+# @ai_keywords: hub, jsonrpc, 帧, 协议, 解析, 序列化, rpc, L6, agent
+# @usage: r = rpc_req_parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\"}"); when rpc_req_code(r) == RPC_OK: o = rpc_out_new(RPC_OUT_RESPONSE); rpc_out_carry_id(o, r); rpc_out_set_result(o, h); line = rpc_out_render(o)
+# @complexity: medium
+# ================================================================
+#
+# 这一层只碰**一行**和**一根指针**，不碰 fd、不碰线程、不碰会话。三条刻意的口径：
+#
+# 1) **换行分帧，不长度前缀分帧**。transport_http 里已经手写过一个读环来收「半条 JSON」，
+#    那正是因为对端按块给、不按消息给。长度前缀分帧要么把那份状态机在这里再写一遍，
+#    要么把它交给对端；而行分帧只需要「读到 '\n' 为止」，且 stdio 与 TCP 上同一条规则成立。
+#    代价是载荷里不许出现裸换行 —— 所以 render 在出口处扫一遍并拒发含 0x0A 的帧，
+#    而不是信任每个 setter 都记得转义（IR 的 RAW 节点是逐字节原样吐出的，一条就够了）。
+# 2) **协议码与业务码不互相覆盖**。-32700..-32000 只在线上传输，含义固定；
+#    各家族自己的码（SESS/TOOL/ORCH…）只进 `error.data.code`。
+#    尤其 -32000 只表示「方法跑完了但失败了」，实现内部缺陷一律 -32603 ——
+#    把两者混起来，客户端就没法判断该重试还是该报错。
+# 3) **行是唯一的跨帧载体**。解析出的 RpcReq 与出帧的 RpcOut 都住在 arena 上
+#    （它们包着 json_decode 的节点句柄，句柄不跨 arena），因此**不得跨 hub_arena_reset 存活**。
+#    要留什么，留 render 出来的那一行 Tier-2 文本。
+#
+# 键序 = 渲染序，固定为 `jsonrpc` → `id` → `method` → `params` / `result` / `error`；
+# setter 的调用先后不影响它（值先攒在视图里，render 时才成对挂上 root），所以
+# 「同一个响应渲染两次得到同样字节」是可断言的。只渲染一次：第二次 render 回 0。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# ----------------------------------------------------------------
+# 一、线上传输码（JSON-RPC 2.0 保留段）与本层的两个非线上常量
+# ----------------------------------------------------------------
+
+const RPC_OK = 0                  # 解出来了，可以派给方法表
+const RPC_PARSE = -32700          # 连 JSON 都不是
+const RPC_INVALID = -32600        # 是 JSON，但不是合法请求帧
+const RPC_NO_METHOD = -32601      # 方法不认识
+const RPC_BAD_PARAMS = -32602     # 方法认识，参数不对
+const RPC_INTERNAL = -32603       # 本层实现自己的缺陷
+const RPC_APP_FAIL = -32000       # 方法跑完了、业务失败（真码在 error.data.code）
+
+# 帧长上限：超限不试解析，直接按解析错回。真实请求帧远小于此数，
+# 而一条无界的行足以让 arena 长到把进程挤出去。
+const RPC_FRAME_MAX = 1048576
+
+const RPC_OUT_RESPONSE: U8 = 1    # 带 id，只含 result 或 error 之一
+const RPC_OUT_REQUEST: U8 = 2     # 带 id + method（服务端向客户端要东西，如审批）
+const RPC_OUT_NOTIFY: U8 = 3      # 无 id + method（进度推送）
+
+# id 三态。NULL 单列一档：请求侧的 null id 一律拒（见 §三），
+# 但响应侧必须能表达「认不出这是谁的」，那一档就是 RPC_ID_NONE。
+const RPC_ID_NONE: U8 = 0
+const RPC_ID_INT: U8 = 1
+const RPC_ID_TEXT: U8 = 2
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+
+view RpcReq:                                      # HUB_RPC_REQ = 1232，SIZE 96
+    header: HubHeader @ 0
+    model: Ptr @ 32                               # json_decode 产物；本视图是唯一释放者
+    root: U64 @ 40
+    method: Ptr @ 48                              # Tier-2 副本
+    params: U64 @ 56                              # 句柄：只在 model 活着时有意义
+    id_kind: U8 @ 64
+    id_i: I64 @ 72
+    id_s: Ptr @ 80                                # Tier-2 副本
+    code: I32 @ 88
+
+const RPC_REQ_SIZE = 96
+
+view RpcOut:                                      # HUB_RPC_OUT = 1233，SIZE 112
+    header: HubHeader @ 0
+    arena: Ptr @ 32
+    root: U64 @ 40
+    kind: U8 @ 48
+    id_kind: U8 @ 49
+    has_result: U8 @ 50
+    has_error: U8 @ 51
+    rendered: U8 @ 52
+    reserved: U8 @ 53
+    id_i: I64 @ 56
+    id_s: Ptr @ 64                                # Tier-2 副本
+    method: Ptr @ 72                              # Tier-2 副本
+    params_slot: U64 @ 80
+    result_slot: U64 @ 88
+    error_slot: U64 @ 96
+    err_code: I32 @ 104
+
+const RPC_OUT_SIZE = 112
+
+fn rpc_is_req(r: Ptr) -> I32:
+    when r == 0:
+        return 0
+    when (*(r as *RpcReq)).header.type != HUB_RPC_REQ:
+        return 0
+    return 1
+
+fn rpc_is_out(o: Ptr) -> I32:
+    when o == 0:
+        return 0
+    when (*(o as *RpcOut)).header.type != HUB_RPC_OUT:
+        return 0
+    return 1
+
+# 本层自己的「空即空串」：ir_text 会存下 hub_strlen 的结果，给它裸 0 是踩空指针。
+fn rpc_or_empty(s: Ptr) -> Ptr:
+    when s == 0:
+        return "" as Ptr
+    return s
+
+# ----------------------------------------------------------------
+# 三、入帧：一行 → RpcReq
+# 回 0 只有两种情况：入参指针为空、行本身都装不下。
+# 其余一切（含「不是 JSON」）都回一个带 code 的行 —— 因为客户端还在等那条响应，
+# 而响应要不要发、带不带 id，都取决于我们在哪一步断的。
+# ----------------------------------------------------------------
+
+fn rpc_req_reject(r: Ptr, code: I32) -> Ptr:
+    let v: RpcReq = *(r as *RpcReq)
+    v.code = code
+    *(r as *RpcReq) = v
+    return r
+
+fn rpc_req_parse(line: Ptr) -> Ptr:
+    when line == 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1, RPC_REQ_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let v: RpcReq
+    v.header = hub_header_create(HUB_RPC_REQ, RPC_REQ_SIZE as U32)
+    v.model = 0 as Ptr
+    v.root = 0 as U64
+    v.method = 0 as Ptr
+    v.params = 0 as U64
+    v.id_kind = RPC_ID_NONE
+    v.id_i = 0 as I64
+    v.id_s = 0 as Ptr
+    v.code = RPC_OK
+    *(p as *RpcReq) = v
+
+    let n: I32 = hub_strlen(line)
+    when n <= 0 || n > RPC_FRAME_MAX:
+        return rpc_req_reject(p, RPC_PARSE)
+    # 截断的帧要在解码之前就被认出来。解码器宽容，半条 JSON 常常能解出个像样的 MAP，
+    # 于是「少了尾巴」会被报成 -32600（结构非法）而不是 -32700（不是 JSON）——
+    # 而分帧协议最常见的故障恰恰就是半条消息。所以先剥掉尾随空白，要求结尾是 '}'。
+    # 它不是配对校验（花括号会出现在字符串里），只是一眼可见的截断门。
+    let t: I32 = n - 1
+    loop:
+        when t < 0:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(line, t)) as I32
+        when c != 32 && c != 9 && c != 10 && c != 13:
+            break
+        t = t - 1
+    when t < 0 || ptr_read_u8(ptr_add(line, t)) != 125:
+        return rpc_req_reject(p, RPC_PARSE)
+    let m: Ptr = json_decode(line, n)
+    when m == 0:
+        return rpc_req_reject(p, RPC_PARSE)
+    # 先落 model/root 再校验：任何一步回绝，rpc_req_free 都得能把解码产物收回去
+    let v1: RpcReq = *(p as *RpcReq)
+    v1.model = m
+    v1.root = ir_model_root(m)
+    *(p as *RpcReq) = v1
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = v1.root
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return rpc_req_reject(p, RPC_INVALID)
+
+    # id 第一个判，且判完就落进行。只认 INT 与 TEXT：null / bool / float / map / seq 一律 -32600：
+    # 一条发不回去的响应比一条报错更糟 —— 客户端只能靠超时收尾，而超时在审批里等于拒。
+    # 空串 id 允许（存成 0，渲染回 ""），只有真正拿不到内存才丢这一帧。
+    let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+    let ik: U8 = RPC_ID_NONE
+    let idup: Ptr = 0 as Ptr
+    when idh != 0:
+        let k: U8 = ir_kind(a, idh)
+        when k == IR_KIND_INT:
+            ik = RPC_ID_INT
+            let v3: RpcReq = *(p as *RpcReq)
+            v3.id_i = ir_int_of(a, idh)
+            *(p as *RpcReq) = v3
+        else:
+            when k == IR_KIND_TEXT:
+                ik = RPC_ID_TEXT
+                let raw: Ptr = ir_text_of(a, idh)
+                when raw != 0 && hub_strlen(raw) > 0:
+                    idup = tool_heap_dup_text(raw)
+                    when idup == 0:
+                        return rpc_req_reject(p, RPC_INTERNAL)
+            else:
+                return rpc_req_reject(p, RPC_INVALID)
+
+    # id 判完立刻落进行：后面 params 若把整帧拒了，id 依然是可信的，宿主还得靠它回话。
+    # （首版把 id_kind 留到最后一次写回，于是 params 那一档的拒绝全丢了 id —— 门禁钉住。）
+    let v4: RpcReq = *(p as *RpcReq)
+    v4.id_kind = ik
+    v4.id_s = idup
+    *(p as *RpcReq) = v4
+
+    # 版本与方法在 id 之后判：一条 id 完好、只是版本写错或方法为空的帧，回音认得出主人。
+    # 反过来做就成了「结构有问题 ⇒ 我不知道你在跟谁说话」，客户端那头的待答表只能靠超时收。
+    let ver: U64 = ir_map_find(a, root, "jsonrpc" as Ptr)
+    when ver == 0 || ir_kind(a, ver) != IR_KIND_TEXT:
+        return rpc_req_reject(p, RPC_INVALID)
+    let vs: Ptr = ir_text_of(a, ver)
+    when vs == 0 || hub_strcmp(vs, "2.0" as Ptr) != 0:
+        return rpc_req_reject(p, RPC_INVALID)
+
+    let mh: U64 = ir_map_find(a, root, "method" as Ptr)
+    when mh == 0 || ir_kind(a, mh) != IR_KIND_TEXT:
+        return rpc_req_reject(p, RPC_INVALID)
+    let ms: Ptr = ir_text_of(a, mh)
+    when ms == 0 || hub_strlen(ms) <= 0:
+        return rpc_req_reject(p, RPC_INVALID)
+    let v2: RpcReq = *(p as *RpcReq)
+    v2.method = tool_heap_dup_text(ms)
+    # 复制不动是分配失败，不是对端的错 —— 用实现缺陷码，别把 OOM 报成非法请求
+    *(p as *RpcReq) = v2
+    when v2.method == 0:
+        return rpc_req_reject(p, RPC_INTERNAL)
+
+    # params 缺省合法（无参方法）；给了但不是 MAP/SEQ 则是结构问题，不是取值问题。
+    # 此处不再回收 idup —— 它已经归这一行所有，rpc_req_free 会放。
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph != 0:
+        let pk: U8 = ir_kind(a, ph)
+        when pk != IR_KIND_MAP && pk != IR_KIND_SEQ:
+            return rpc_req_reject(p, RPC_INVALID)
+
+    let v5: RpcReq = *(p as *RpcReq)
+    v5.params = ph
+    v5.code = RPC_OK
+    *(p as *RpcReq) = v5
+    return p
+
+fn rpc_req_free(r: Ptr):
+    when rpc_is_req(r) == 0:
+        return
+    let v: RpcReq = *(r as *RpcReq)
+    when v.model != 0:
+        ir_model_free(v.model)
+    tool_heap_free(v.method)
+    tool_heap_free(v.id_s)
+    ptr_free(r)
+    return
+
+fn rpc_req_code(r: Ptr) -> I32:
+    when rpc_is_req(r) == 0:
+        return RPC_INTERNAL
+    return (*(r as *RpcReq)).code
+
+fn rpc_req_method(r: Ptr) -> Ptr:
+    when rpc_is_req(r) == 0:
+        return 0 as Ptr
+    return (*(r as *RpcReq)).method
+
+fn rpc_req_arena(r: Ptr) -> Ptr:
+    when rpc_is_req(r) == 0:
+        return 0 as Ptr
+    let v: RpcReq = *(r as *RpcReq)
+    when v.model == 0:
+        return 0 as Ptr
+    return ir_model_arena(v.model)
+
+fn rpc_req_root(r: Ptr) -> U64:
+    when rpc_is_req(r) == 0:
+        return 0 as U64
+    return (*(r as *RpcReq)).root
+
+fn rpc_req_params(r: Ptr) -> U64:
+    when rpc_is_req(r) == 0:
+        return 0 as U64
+    return (*(r as *RpcReq)).params
+
+fn rpc_req_id_kind(r: Ptr) -> I32:
+    when rpc_is_req(r) == 0:
+        return RPC_ID_NONE as I32
+    return (*(r as *RpcReq)).id_kind as I32
+
+fn rpc_req_id_int(r: Ptr) -> I64:
+    when rpc_is_req(r) == 0:
+        return 0 as I64
+    return (*(r as *RpcReq)).id_i
+
+fn rpc_req_id_text(r: Ptr) -> Ptr:
+    when rpc_is_req(r) == 0:
+        return 0 as Ptr
+    return (*(r as *RpcReq)).id_s
+
+# 无 id 即通知：不回任何东西。这条判据放在这里，宿主就不必自己拼 id_kind 三态。
+fn rpc_req_is_notify(r: Ptr) -> I32:
+    when rpc_is_req(r) == 0:
+        return 0
+    let v: RpcReq = *(r as *RpcReq)
+    when v.code != RPC_OK:
+        return 0
+    when v.id_kind == RPC_ID_NONE:
+        return 1
+    return 0
+
+# ----------------------------------------------------------------
+# 四、出帧：三种帧共用一个装配体
+# ----------------------------------------------------------------
+
+fn rpc_out_new(kind: U8) -> Ptr:
+    when kind != RPC_OUT_RESPONSE && kind != RPC_OUT_REQUEST && kind != RPC_OUT_NOTIFY:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1, RPC_OUT_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    when a == 0:
+        ptr_free(p)
+        return 0 as Ptr
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    let v: RpcOut
+    v.header = hub_header_create(HUB_RPC_OUT, RPC_OUT_SIZE as U32)
+    v.arena = a
+    v.root = root
+    v.kind = kind
+    v.id_kind = RPC_ID_NONE
+    v.has_result = 0 as U8
+    v.has_error = 0 as U8
+    v.rendered = 0 as U8
+    v.reserved = 0 as U8
+    v.id_i = 0 as I64
+    v.id_s = 0 as Ptr
+    v.method = 0 as Ptr
+    v.params_slot = 0 as U64
+    v.result_slot = 0 as U64
+    v.error_slot = 0 as U64
+    v.err_code = 0
+    *(p as *RpcOut) = v
+    return p
+
+fn rpc_out_arena(o: Ptr) -> Ptr:
+    when rpc_is_out(o) == 0:
+        return 0 as Ptr
+    return (*(o as *RpcOut)).arena
+
+fn rpc_out_set_id_int(o: Ptr, v: I64):
+    when rpc_is_out(o) == 0:
+        return
+    let r: RpcOut = *(o as *RpcOut)
+    r.id_kind = RPC_ID_INT
+    r.id_i = v
+    *(o as *RpcOut) = r
+    return
+
+fn rpc_out_set_id_text(o: Ptr, s: Ptr):
+    when rpc_is_out(o) == 0:
+        return
+    let r: RpcOut = *(o as *RpcOut)
+    r.id_kind = RPC_ID_TEXT
+    r.id_i = 0 as I64
+    r.id_s = tool_heap_dup_text(s)
+    *(o as *RpcOut) = r
+    return
+
+fn rpc_out_set_id_null(o: Ptr):
+    when rpc_is_out(o) == 0:
+        return
+    let r: RpcOut = *(o as *RpcOut)
+    r.id_kind = RPC_ID_NONE
+    r.id_i = 0 as I64
+    tool_heap_free(r.id_s)
+    r.id_s = 0 as Ptr
+    *(o as *RpcOut) = r
+    return
+
+# 把入帧的 id 抄到出帧上。入帧为空 / 没有 id ⇒ 置 null（响应侧的「认不出是谁的」）。
+# 这里**不看 code**：-32601 的帧完全合法，id 可信，回它才连得上；
+# 真正该丢 id 的那些（解析错、结构非法）在上一步就已经被丢掉了。
+fn rpc_out_carry_id(o: Ptr, req: Ptr):
+    when rpc_is_out(o) == 0:
+        return
+    when rpc_is_req(req) == 0:
+        rpc_out_set_id_null(o)
+        return
+    let v: RpcReq = *(req as *RpcReq)
+    let r: RpcOut = *(o as *RpcOut)
+    r.id_kind = v.id_kind
+    r.id_i = v.id_i
+    tool_heap_free(r.id_s)
+    r.id_s = tool_heap_dup_text(v.id_s)
+    *(o as *RpcOut) = r
+    return
+
+fn rpc_out_set_method(o: Ptr, m: Ptr):
+    when rpc_is_out(o) == 0:
+        return
+    let r: RpcOut = *(o as *RpcOut)
+    tool_heap_free(r.method)
+    r.method = tool_heap_dup_text(m)
+    *(o as *RpcOut) = r
+    return
+
+fn rpc_out_set_params(o: Ptr, h: U64):
+    when rpc_is_out(o) == 0:
+        return
+    let r: RpcOut = *(o as *RpcOut)
+    r.params_slot = h
+    *(o as *RpcOut) = r
+    return
+
+fn rpc_out_set_result(o: Ptr, h: U64):
+    when rpc_is_out(o) == 0:
+        return
+    let r: RpcOut = *(o as *RpcOut)
+    r.result_slot = h
+    r.has_result = 1 as U8
+    *(o as *RpcOut) = r
+    return
+
+# 业务码进 data，线上码由调用方给（-32601 / -32602 / -32603 / -32000）。
+# data == 0 ⇒ 整个 data 字段省略，而不是写个 null —— 少一个字段与多一个 null 是不同的响应。
+fn rpc_out_set_error(o: Ptr, code: I32, msg: Ptr, data: U64):
+    when rpc_is_out(o) == 0:
+        return
+    let r: RpcOut = *(o as *RpcOut)
+    let a: Ptr = r.arena
+    when a == 0:
+        return
+    let err: U64 = ir_map(a)
+    ir_append_child(a, err, ir_pair(a, "code" as Ptr, ir_int(a, code as I64)))
+    ir_append_child(a, err, ir_pair(a, "message" as Ptr, ir_text(a, rpc_or_empty(msg))))
+    when data != 0:
+        ir_append_child(a, err, ir_pair(a, "data" as Ptr, data))
+    r.error_slot = err
+    r.has_error = 1 as U8
+    r.err_code = code
+    *(o as *RpcOut) = r
+    return
+
+# error.data 的标准形状：{ code: 家族码, message: 人话 }
+fn rpc_err_data(a: Ptr, domain_code: I32, msg: Ptr) -> U64:
+    when a == 0:
+        return 0 as U64
+    let d: U64 = ir_map(a)
+    ir_append_child(a, d, ir_pair(a, "code" as Ptr, ir_int(a, domain_code as I64)))
+    ir_append_child(a, d, ir_pair(a, "message" as Ptr, ir_text(a, rpc_or_empty(msg))))
+    return d
+
+fn rpc_out_pair(a: Ptr, root: U64, key: Ptr, value: U64):
+    ir_append_child(a, root, ir_pair(a, key, value))
+    return
+
+# 渲染成一行。回 0 = 这一帧不该上线（响应既无 result 也无 error / 请求通知缺 method /
+# 重复渲染 / 正文里混进了裸换行），调用方据此决定发不发。
+fn rpc_out_render(o: Ptr) -> Ptr:
+    when rpc_is_out(o) == 0:
+        return 0 as Ptr
+    let v: RpcOut = *(o as *RpcOut)
+    when v.rendered != 0:
+        return 0 as Ptr
+    let a: Ptr = v.arena
+    when a == 0:
+        return 0 as Ptr
+    when v.kind == RPC_OUT_RESPONSE:
+        when v.has_result == 0 && v.has_error == 0:
+            return 0 as Ptr
+    else:
+        when v.method == 0:
+            return 0 as Ptr
+
+    rpc_out_pair(a, v.root, "jsonrpc" as Ptr, ir_text(a, "2.0" as Ptr))
+    when v.kind != RPC_OUT_NOTIFY:
+        when v.id_kind == RPC_ID_INT:
+            rpc_out_pair(a, v.root, "id" as Ptr, ir_int(a, v.id_i))
+        else:
+            when v.id_kind == RPC_ID_TEXT:
+                rpc_out_pair(a, v.root, "id" as Ptr, ir_text(a, rpc_or_empty(v.id_s)))
+            else:
+                rpc_out_pair(a, v.root, "id" as Ptr, ir_null(a))
+    when v.kind != RPC_OUT_RESPONSE:
+        rpc_out_pair(a, v.root, "method" as Ptr, ir_text(a, v.method))
+        when v.params_slot != 0:
+            rpc_out_pair(a, v.root, "params" as Ptr, v.params_slot)
+    when v.has_result != 0:
+        rpc_out_pair(a, v.root, "result" as Ptr, v.result_slot)
+    else:
+        when v.has_error != 0:
+            rpc_out_pair(a, v.root, "error" as Ptr, v.error_slot)
+
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        return 0 as Ptr
+    let sl: HubSlice = json_encode(m)
+    let n: I32 = slice_len(sl)
+    let out: Ptr = 0 as Ptr
+    when n > 0 && n <= RPC_FRAME_MAX:
+        out = tool_heap_zero(n + 1)
+        when out != 0:
+            ptr_memcpy(out, sl.data, n as U64)
+            let i: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                when ptr_read_u8(ptr_add(out, i)) == 10:
+                    tool_heap_free(out)
+                    out = 0 as Ptr
+                    break
+                i = i + 1
+    slice_free(sl)
+    ir_model_free(m)
+    # 无论成不成，这具装配体的键都挂上 root 了 —— 再渲染一次就是重复键。
+    # 所以失败也置 rendered：一帧一次，是硬约束而不是建议。
+    let v2: RpcOut = *(o as *RpcOut)
+    v2.rendered = 1 as U8
+    *(o as *RpcOut) = v2
+    return out
+
+fn rpc_out_kind(o: Ptr) -> I32:
+    when rpc_is_out(o) == 0:
+        return 0
+    return (*(o as *RpcOut)).kind as I32
+
+fn rpc_out_code(o: Ptr) -> I32:
+    when rpc_is_out(o) == 0:
+        return 0
+    return (*(o as *RpcOut)).err_code
+
+fn rpc_out_free(o: Ptr):
+    when rpc_is_out(o) == 0:
+        return
+    let v: RpcOut = *(o as *RpcOut)
+    tool_heap_free(v.id_s)
+    tool_heap_free(v.method)
+    ir_arena_free(v.arena)
+    ptr_free(o)
+    return

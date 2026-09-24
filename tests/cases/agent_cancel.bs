@@ -1,0 +1,328 @@
+# ================================================================
+# @title: agent_cancel 门禁 — 取消贯穿（轮边界 + 调用之间 + 审批等待中）
+# @layer: tests
+# @category: test
+# @description: 用注册的假传输在请求途中置起会话取消位，钉住「取消之后一个工具都不开工」
+#   「每一条 tool_call_id 都有回执」「轮末快照仍取得到」「作废的一轮不记 turn 也不花额度」
+#   「旗标不进下一轮」，另在宿主那条缝上钉住审批帧发出前与等人答期间被取消各拒一次
+# @related: L6-app/agent/orchestrator.bs, L6-app/agent/agent_host.bs, L6-app/agent/session.bs
+# @ai_keywords: 测试, 取消, cancel, orchestrator, 审批, agent
+# @usage: bash tests/run.sh agent_cancel
+# @complexity: high
+# ================================================================
+#
+# 取消位住在 Session.reserved，只有一个所有者（session.bs）和一个读者（orch_cancelled）。
+# 本例要证的正是「读者真的在看」：老状态是位有人置、没人读 —— 置了也照跑，那比没有
+# 这个位更坏，因为宿主已经回了「已取消」。
+#
+# 取消由**假传输在造响应的时候**置起，等价于宿主在那一刻读到一行 session/cancel：
+# 请求已经在路上，回执到达时位已经立着。三种到法各钉一处 —— 轮顶、两个调用之间
+# （本例是第一与第二个调用同处一条响应，位一到第二个就不许开工）、以及审批等人答的
+# 自旋里。不测的那半（真的进程被 SIGINT）不在门禁里：那是 signal 投递，不是本层的判点。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/session.bs"
+import "L6-app/agent/orchestrator.bs"
+import "L6-app/agent/agent_host.bs"
+
+const GWS = "/tmp/bsh_agent_cancel"
+const FX = "/tmp/bsh_agent_cancel/cx.bs"
+const STORE = "/tmp/bsh_agent_cancel/store"
+const CANCELLED = "已取消，未执行。"
+const SPENT = "额度已尽"
+
+const R_PLAN = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"k1\",\"type\":\"function\",\"function\":{\"name\":\"plan\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
+# 一条响应里两个调用：位一到，第二个就不该开工 —— 只钉轮边界的话，这一格是空的
+const R_TWO = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"k2\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"%s\"}},{\"id\":\"k3\",\"type\":\"function\",\"function\":{\"name\":\"bash\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
+const R_DONE = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"这一轮做完了。\"},\"finish_reason\":\"stop\"}]}"
+
+const A_WRITE_X = "{\\\"path\\\":\\\"cx.bs\\\",\\\"content\\\":\\\"// 不该落盘\\\"}"
+const A_BASH_X = "{\\\"command\\\":\\\"echo hi\\\"}"
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+let G_SES: Ptr = 0 as Ptr
+let G_CTX: Ptr = 0 as Ptr
+let G_BUDGET: Ptr = 0 as Ptr
+let G_LOG: Ptr = 0 as Ptr
+let G_EP: Ptr = 0 as Ptr
+let ROOT: Ptr = 0 as Ptr
+let A_PLAN: Ptr = 0 as Ptr
+let REQ_N: I32 = 0
+let G_MODE: I32 = 0
+
+let R_ST: I32 = 0
+let R_TURNS: I32 = 0
+let R_CALLS: I32 = 0
+let R_WRITES: I32 = 0
+let R_PAS: I32 = 0
+let R_LEFT: I32 = 0
+let R_REJ: I32 = 0
+let R_DEG: I32 = 0
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_println(hub_format("FAIL id=%d" as Ptr, id) as Ptr)
+    return
+
+fn yes(c: Bool) -> I32:
+    when c:
+        return 1
+    return 0
+
+fn log_count(needle: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            return n
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, needle) >= 0:
+                n = n + 1
+        cur = v.next
+    return n
+
+# 把带某个正文的那几条 tool_call_id 串起来，钉「回执挂在正确的 id 上」
+fn log_ids(marker: Ptr) -> Ptr:
+    let out: Ptr = "" as Ptr
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            break
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, marker) >= 0:
+                out = hub_format("%s,%s" as Ptr, out, v.tool_call_id) as Ptr
+        cur = v.next
+    return out
+
+# ----------------------------------------------------------------
+# 假传输：n = 请求里已回填的工具结果数。n==1 时先置取消位再交卷
+# ----------------------------------------------------------------
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+fn mock_body(n: I32) -> Ptr:
+    # G_MODE 决定这一卷收不收口、以及交卷时顺不顺手把取消位置起
+    # （= 模型作答期间宿主读到了一行 session/cancel）
+    when G_MODE == 1:
+        session_cancel(G_SES)
+        return hub_format("%s" as Ptr, R_DONE as Ptr)
+    when G_MODE == 2:
+        return hub_format("%s" as Ptr, R_DONE as Ptr)
+    when n == 0:
+        return hub_format(R_PLAN as Ptr, A_PLAN) as Ptr
+    when n == 1:
+        session_cancel(G_SES)
+        return hub_format(R_TWO as Ptr, A_WRITE_X as Ptr, A_BASH_X as Ptr)
+    return hub_format("%s" as Ptr, R_DONE as Ptr)
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    REQ_N = REQ_N + 1
+    let n: I32 = hub_text_count_sub(req, "\"role\":\"tool\"" as Ptr)
+    *(out as *Ptr) = tool_heap_dup_text(mock_body(n))
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+# ----------------------------------------------------------------
+# 一轮：跑完就把该读的读数一次抄进全局，cfg 随即释放
+# ----------------------------------------------------------------
+
+fn one_round(goal: U8) -> I32:
+    let cfg: Ptr = orch_cfg_new(G_CTX, G_LOG, "cancel-model" as Ptr, "cmock" as Ptr, G_EP, goal)
+    when cfg == 0:
+        return ORCH_ERR_ARG
+    R_ST = orch_run(cfg)
+    R_TURNS = orch_turns(cfg)
+    R_CALLS = orch_calls(cfg)
+    R_WRITES = orch_writes(cfg)
+    R_PAS = orch_plan_passed(cfg)
+    R_LEFT = orch_plan_left(cfg)
+    R_REJ = orch_plan_rejects(cfg)
+    R_DEG = orch_plan_degraded(cfg)
+    orch_cfg_free(cfg)
+    return R_ST
+
+# ----------------------------------------------------------------
+# 宿主那条缝：pump 记发帧次数，ask 在第一次被问到时置起取消位（= 等答期间收到 cancel）
+# ----------------------------------------------------------------
+
+let H: Ptr = 0 as Ptr
+let SENT_N: I32 = 0
+let ASK_N: I32 = 0
+let ASK_CANCEL: I32 = 1
+
+fn h_pump(uctx: Ptr, line: Ptr) -> I32:
+    when line == 0:
+        return 0
+    SENT_N = SENT_N + 1
+    return 1
+
+fn h_ask(uctx: Ptr, p: Ptr) -> I32:
+    ASK_N = ASK_N + 1
+    when ASK_CANCEL != 0:
+        session_cancel((*(p as *HostPerm)).sess)
+    return 1
+
+fn main() -> I32:
+    ROOT = hub_getcwd()
+    hub_mkdir(GWS as Ptr, 493)
+    hub_mkdir(STORE as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_cancel/.agent" as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_cancel/.agent/tmp" as Ptr, 493)
+    hub_unlink(FX as Ptr)
+
+    tool_registry_init()
+    chk(agent_tool_count() == 8, 10)
+    chk(llm_transport_register("cmock" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO) == 0, 11)
+    G_EP = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+    G_SES = session_new("alice" as Ptr, "c1" as Ptr, GWS as Ptr)
+    chk(session_is_session(G_SES) == 1, 12)
+    G_BUDGET = tool_budget_default()
+    G_CTX = tool_ctx_create(GWS as Ptr, G_SES, "alice" as Ptr, G_BUDGET)
+    chk(tool_ctx_session(G_CTX) == G_SES, 13)
+    G_LOG = session_log(G_SES)
+    msg_log_push(G_LOG, MSG_ROLE_USER, "取消测试：新建 cx.bs 并让它过校验" as Ptr, 0 as Ptr)
+    let cmdx: Ptr = hub_format("%s/bin/bscc --check cx.bs" as Ptr, ROOT) as Ptr
+    A_PLAN = hub_format("{\\\"nodes\\\":\\\"w1|produce|新建 cx||cx.bs\\\\nv1|verify|校验 cx|w1|%s\\\"}" as Ptr, cmdx) as Ptr
+
+    # ---- 一、取消落在两个调用之间 --------------------------------------
+    chk(one_round(GOAL_EDIT) == ORCH_ERR_CANCEL, 20)
+    chk(REQ_N == 2, 21)
+    # 一轮请求（plan）+ 一轮请求（被取消那一卷）
+    chk(R_TURNS == 2, 22)
+    chk(R_CALLS == 1, 23)
+    chk((*(G_BUDGET as *LoopBudget)).tool_calls_used == 1, 24)
+    chk((*(G_BUDGET as *LoopBudget)).turns_used == 2, 25)
+    # 「不再开工」的硬证据：write 的产物没落盘，写额度也是 0
+    chk(hub_file_exists(FX as Ptr) == false, 26)
+    chk(R_WRITES == 0, 27)
+    # 两条 tool_call 各有一条回执，id 逐字节对上
+    chk(log_count(CANCELLED as Ptr) == 2, 28)
+    chk(hub_strcmp(log_ids(CANCELLED as Ptr), ",k2,k3" as Ptr) == 0, 29)
+    # 轮末快照在取消那一轮仍然读得到：树是申报过、没跑完的那个样子
+    chk(R_REJ == 0, 30)
+    chk(R_DEG == 0, 31)
+    chk(R_PAS == 0, 32)
+    chk(R_LEFT == 2, 33)
+    # 计划照样只活过这一轮：取消不是把树留在槽里的理由
+    chk(tool_ctx_plan(G_CTX) == 0, 34)
+    # assistant 一条 + tool 三条（plan 回执 + 两条取消回执）
+    chk(session_count(G_SES) == 6, 35)
+    # 取消位是这一程的事，没落盘
+    chk(hub_file_exists(hub_format("%s/alice/c1.json" as Ptr, STORE) as Ptr) == false, 36)
+    hub_print(hub_format("A verdict=%d turns=%d calls=%d backfill=%d left=%d\n" as Ptr,
+                         R_ST, R_TURNS, R_CALLS, log_count(CANCELLED as Ptr), R_LEFT) as Ptr)
+
+    # ---- 二、旗标没清就再来一轮：一次请求都不许发出 ---------------------
+    let req_pre: I32 = REQ_N
+    chk(one_round(GOAL_EDIT) == ORCH_ERR_CANCEL, 40)
+    chk(REQ_N - req_pre == 0, 41)
+    # 作废的一轮既不记 turn 也不动额度，否则遥测会把「被掐了」记成「跑光额度」
+    chk(R_TURNS == 0, 42)
+    chk((*(G_BUDGET as *LoopBudget)).turns_used == 2, 43)
+    chk(log_count(CANCELLED as Ptr) == 2, 44)
+    # 被掐的那一轮不写「额度已尽」：它不是跑光的，是被人叫停的，两句话不能混着说
+    chk(log_count(SPENT as Ptr) == 0, 45)
+    hub_print(hub_format("B verdict=%d reqs=%d turns_used=%d\n" as Ptr,
+                         R_ST, REQ_N - req_pre, (*(G_BUDGET as *LoopBudget)).turns_used) as Ptr)
+
+    # ---- 三、清旗标 = 下一轮不受上一轮牵连（宿主在每次提示词开头就这么做）
+    session_clear_cancel(G_SES)
+    chk(session_cancelled(G_SES) == 0, 50)
+    let req_pre2: I32 = REQ_N
+    chk(one_round(GOAL_READ) == TOOL_ERR_OK, 51)
+    chk(REQ_N - req_pre2 == 1, 52)
+    chk(R_TURNS == 1, 53)
+    chk(log_count("这一轮做完了。" as Ptr) == 1, 54)
+    # P7-5c：这一档原先钉的是 `tool_ctx_bound() == 0`（进程级绑定在轮末解了）。
+    # 那句话现在没有对象可指 —— 全仓再无「本轮 ctx 的进程级绑定」这一格。
+    # 「上一轮不牵连下一轮」这件事由 51/52 直接钉（同一份 ctx 紧接着又跑了一轮干净的）。
+    hub_print(hub_format("C verdict=%d turns=%d reqs=%d\n" as Ptr, R_ST, R_TURNS, REQ_N - req_pre2) as Ptr)
+
+    # ---- 四、取消与「想收口」撞在同一轮 ---------------------------------
+    # 假传输交卷那一瞬把位置起，等价于模型答完的当口用户按了取消。
+    # 这一条走的是 orch_ask 里「没有工具调用」那一支 —— 前面几轮都拦在轮顶，够不到这里
+    session_clear_cancel(G_SES)
+    G_MODE = 1
+    chk(one_round(GOAL_EDIT) == ORCH_ERR_CANCEL, 70)
+    chk(R_TURNS == 1, 71)
+    # 取消不销毁已经生成好的回答，只拦住后面的动作
+    chk(log_count("这一轮做完了。" as Ptr) == 2, 72)
+    # 收尾门一句提醒都不推：给作废的轮次推提醒，就是让下一轮开头多读一句没人说的话
+    chk(log_count("收尾被拒" as Ptr) == 0, 73)
+    hub_print(hub_format("D verdict=%d turns=%d reminders=%d\n" as Ptr,
+                         R_ST, R_TURNS, log_count("收尾被拒" as Ptr)) as Ptr)
+    # 对照组：同样这一卷、旗标清掉，改动类目标就该被门拦下并推两次提醒。
+    # 没有这一组，73 只是一条「门本来就没跑」的空证
+    session_clear_cancel(G_SES)
+    G_MODE = 2
+    chk(one_round(GOAL_EDIT) == ORCH_ERR_GATE, 74)
+    chk(log_count("收尾被拒" as Ptr) == 2, 75)
+    hub_print(hub_format("E verdict=%d turns=%d reminders=%d\n" as Ptr,
+                         R_ST, R_TURNS, log_count("收尾被拒" as Ptr)) as Ptr)
+    G_MODE = 0
+
+    # ---- 五、审批缝上的取消 --------------------------------------------
+    H = host_new(STORE as Ptr, "alice" as Ptr, GWS as Ptr)
+    chk(host_is_host(H) == 1, 60)
+    chk(host_mount(H, G_SES) == G_SES, 61)
+    host_set_approval(H, h_pump, 0 as Ptr, h_ask, 0 as Ptr)
+    host_set_limits(H, 500 as I32, 8 as I32, 4096 as I32)
+    tool_ctx_set_approver(G_CTX, host_approve, H)
+
+    # 帧还没发出去就被取消：一条帧都不许多发（那是在打扰一个已经不等人答的轮次）
+    session_cancel(G_SES)
+    ASK_CANCEL = 1
+    let sent_pre: I32 = SENT_N
+    chk(host_approve(H, G_CTX, "写入 cx.bs" as Ptr) == GUARD_ERR_DENY, 62)
+    chk(SENT_N - sent_pre == 0, 63)
+    let sent_mid: I32 = SENT_N
+    session_clear_cancel(G_SES)
+
+    # 正在等人答的当口被取消：自旋立刻落一个 deny 退出，不等墙钟也不等人回心转意
+    let ask_pre: I32 = ASK_N
+    let deny_pre: I32 = host_deny_count(H)
+    chk(host_approve(H, G_CTX, "写入 cx.bs" as Ptr) == GUARD_ERR_DENY, 64)
+    chk(SENT_N - sent_pre == 1, 65)
+    chk(ASK_N - ask_pre == 1, 66)
+    chk(host_deny_count(H) - deny_pre == 1, 67)
+    # 审批链已空：一句迟到的 session/permission 无处可落，救不活这一轮
+    chk(host_perm_count(H) == 0, 68)
+    chk(session_cancelled(G_SES) == 1, 69)
+    session_clear_cancel(G_SES)
+    hub_print(hub_format("H pre_sent=%d spin_sent=%d spin_ask=%d denies=%d\n" as Ptr,
+                         sent_mid - sent_pre, SENT_N - sent_mid, ASK_N - ask_pre,
+                         host_deny_count(H) - deny_pre) as Ptr)
+
+    tool_ctx_free(G_CTX)
+    tool_budget_free(G_BUDGET)
+    llm_endpoint_free(G_EP)
+    session_free(G_SES)
+    host_free(H)
+    hub_unlink(FX as Ptr)
+
+    hub_print(hub_format("P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    return yes(FAIL > 0)

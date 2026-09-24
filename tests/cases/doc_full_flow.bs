@@ -1,0 +1,159 @@
+# ================================================================
+# 门禁用例：doc 管线全流程（磁盘两端 + IR 查询/编辑 + 统一错误码异常路径）
+# 覆盖：写源文件→读盘→open/validate/parse 解码成 IR→map_find/kind/text_of/
+# int_of/bool_of 查询→set_text/set_int/append_child 编辑（写后读回、编辑日志
+# 精确计数与末条回放）→export 编码→落盘→重读再解码验证持久化→重导出字节恒等；
+# 异常：opts=0→OPEN、未开→NOT_OPENED、未知格式→VALIDATE/PARSE、closed 后
+# 操作→NOT_OPENED、未解析 export→EXPORT、编辑/挂载守卫→-1、convert 防护→CONVERT
+# ================================================================
+import "core.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/system/hub_file.bs"
+import "L5-pipe/doc_pipe.bs"
+
+let IN_PATH: Ptr = 0 as Ptr
+let OUT_PATH: Ptr = 0 as Ptr
+
+fn chk(cond: Bool) -> Void:
+    when cond:
+        hub_print_int(1)
+    else:
+        hub_print_int(0)
+    hub_print_char(32)
+
+# 读入整个文件到堆缓冲（NUL 结尾）；同时回带长度
+fn slurp(path: Ptr, out_len: Ptr) -> Ptr:
+    let h: Ptr = hub_file_open(path, 0 as U8)
+    when h == 0:
+        return 0 as Ptr
+    hub_file_seek(h, 0 as I64, 2)
+    let n: I32 = hub_file_tell(h) as I32
+    hub_file_seek(h, 0 as I64, 0)
+    let buf: Ptr = ptr_calloc(n as U64 + 1, 1 as U64)
+    let got: I32 = hub_file_read_ex(h, buf, n)
+    hub_file_close(h)
+    when got != n:
+        return 0 as Ptr
+    *(out_len as *I32) = n
+    return buf
+
+fn main() -> I32:
+    IN_PATH = "/tmp/bsdoc_in.json" as Ptr
+    OUT_PATH = "/tmp/bsdoc_out.json" as Ptr
+    let src: Ptr = "{\"name\":\"ai\",\"ver\":2,\"ok\":true}" as Ptr
+
+    # ── 0. 布源：把 JSON 写入磁盘（保存方向的基建自证）──────
+    let w0: Ptr = hub_file_open(IN_PATH, 1 as U8)
+    chk(w0 != 0)
+    let wrote: I32 = hub_file_write_ex(w0, src, hub_strlen(src))
+    hub_file_close(w0)
+    chk(wrote == hub_strlen(src))
+
+    # ── 1. 打开读盘 ────────────────────────────────────────
+    let n0: I32 = 0
+    let buf: Ptr = slurp(IN_PATH, &n0 as Ptr)
+    chk(buf != 0 && n0 == hub_strlen(src))
+
+    # ── 2. 解码：create → open → validate → parse（状态机逐级推进）
+    let p: DocPipe = doc_pipe_create("json" as Ptr, buf)
+    chk(doc_pipe_open(p, 0 as Ptr) == DOC_ERR_OK)
+    chk(doc_pipe_state(p) == DOC_PIPE_OPENED)
+    chk(doc_pipe_validate(p) == DOC_ERR_OK)
+    chk(doc_pipe_parse(p) == DOC_ERR_OK)
+    chk(doc_pipe_state(p) == DOC_PIPE_PARSED)
+    let model: Ptr = p.doc
+    chk(model != 0 && *(model as *U16) == HUB_IR_MODEL)
+    let ar: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+
+    # ── 3. 查询：子数 / 按键取句柄 / 各 kind 载荷 / 缺键防护 ─
+    chk(ir_child_count(ar, root) == 3)
+    let vh: U64 = ir_map_find(ar, root, "name" as Ptr)
+    chk(vh != 0 && ir_kind(ar, vh) == IR_KIND_TEXT)
+    chk(hub_str_eq(ir_text_of(ar, vh), "ai" as Ptr))
+    let vi: U64 = ir_map_find(ar, root, "ver" as Ptr)
+    chk(vi != 0 && ir_int_of(ar, vi) == 2)
+    let vb: U64 = ir_map_find(ar, root, "ok" as Ptr)
+    chk(vb != 0 && (ir_bool_of(ar, vb) == true))
+    chk(ir_map_find(ar, root, "nokey" as Ptr) == 0)
+
+    # ── 4. 编辑：写记于树 + 写后读回 + 日志精确计数 ─────────
+    #（decode 自身留有 SET_TEXT 记账，快照基线而非假设零）
+    let e0: I32 = ir_edit_count(ar)
+    chk(ir_set_text(ar, vh, "ByteStream" as Ptr) == 0)
+    chk(hub_str_eq(ir_text_of(ar, vh), "ByteStream" as Ptr))
+    chk(ir_set_int(ar, vi, 3 as I64) == 0)
+    chk(ir_int_of(ar, vi) == 3)
+    let nv: U64 = ir_text(ar, "hub" as Ptr)
+    let np: U64 = ir_pair(ar, "tag" as Ptr, nv)
+    chk(ir_append_child(ar, root, np) == 0)
+    chk(ir_child_count(ar, root) == 4)
+    chk(hub_str_eq(ir_text_of(ar, ir_map_find(ar, root, "tag" as Ptr)), "hub" as Ptr))
+    # ir_pair 内部自记 2 条 APPEND（键、值挂载）+ 外层 append 1 条 ⇒ 共 +5
+    chk(ir_edit_count(ar) == e0 + 5)
+    # 回放契约：末条日志即本次追加（op 码 + 位置）
+    let last: IrEdit = ir_edit_at(ar, ir_edit_count(ar) - 1)
+    chk(last.op == IR_OP_APPEND)
+    # 守卫（拒绝不记账）：非 TEXT 句柄改文本 / 重复挂载 / 越界插入
+    chk(ir_set_text(ar, vi, "x" as Ptr) == -1)
+    chk(ir_append_child(ar, root, np) == -1)
+    let orphp: U64 = ir_int(ar, 0 as I64)
+    chk(ir_insert_child(ar, root, orphp, 99) == -1)   # 越界：节点未挂载、未记账
+    chk(ir_edit_count(ar) == e0 + 5)
+
+    # ── 5. 编码 + 6. 保存落盘 ──────────────────────────────
+    let slot: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    chk(doc_pipe_export(p, slot) == DOC_ERR_OK)
+    let text: Ptr = *(slot as *Ptr)
+    chk(text != 0)
+    let w1: Ptr = hub_file_open(OUT_PATH, 1 as U8)
+    chk(w1 != 0 && hub_file_write_ex(w1, text, hub_strlen(text)) == hub_strlen(text))
+    hub_file_close(w1)
+
+    # ── 7. 重读落盘产物再解码：编辑已持久化 + 重导出字节恒等 ─
+    let n2: I32 = 0
+    let buf2: Ptr = slurp(OUT_PATH, &n2 as Ptr)
+    chk(buf2 != 0 && n2 == hub_strlen(text))
+    let p2: DocPipe = doc_pipe_create("json" as Ptr, buf2)
+    chk(doc_pipe_open(p2, 0 as Ptr) == DOC_ERR_OK && doc_pipe_parse(p2) == DOC_ERR_OK)
+    let ar2: Ptr = ir_model_arena(p2.doc)
+    let root2: U64 = ir_model_root(p2.doc)
+    chk(hub_str_eq(ir_text_of(ar2, ir_map_find(ar2, root2, "name" as Ptr)), "ByteStream" as Ptr))
+    chk(ir_int_of(ar2, ir_map_find(ar2, root2, "ver" as Ptr)) == 3)
+    chk(ir_child_count(ar2, root2) == 4)
+    let slot2: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    chk(doc_pipe_export(p2, slot2) == DOC_ERR_OK)
+    chk(hub_str_eq(text, *(slot2 as *Ptr)))
+    doc_pipe_close(p2)
+    doc_pipe_close(p)
+
+    # ── 8. 异常路径：统一错误码逐一对号 ────────────────────
+    # 8a opts=0：打开失败 → DOC_ERR_OPEN(-1)
+    let q: DocPipe = doc_pipe_create("json" as Ptr, 0 as Ptr)
+    chk(doc_pipe_open(q, 0 as Ptr) == DOC_ERR_OPEN)
+    # 8b NEW 态抢跑 parse/export → DOC_ERR_NOT_OPENED(-6)
+    let r: DocPipe = doc_pipe_create("json" as Ptr, src)
+    chk(doc_pipe_parse(r) == DOC_ERR_NOT_OPENED)
+    chk(doc_pipe_export(r, slot) == DOC_ERR_NOT_OPENED)
+    # 8c 未注册格式：validate 专属码、parse 专属码，不落兜底实现
+    let u: DocPipe = doc_pipe_create("bogus" as Ptr, src)
+    chk(doc_pipe_open(u, 0 as Ptr) == DOC_ERR_OK)
+    chk(doc_pipe_validate(u) == DOC_ERR_VALIDATE)
+    chk(doc_pipe_parse(u) == DOC_ERR_PARSE)
+    # 8d OPENED 未解析即 export（模型为空）→ DOC_ERR_EXPORT(-5)
+    let v: DocPipe = doc_pipe_create("json" as Ptr, src)
+    chk(doc_pipe_open(v, 0 as Ptr) == DOC_ERR_OK)
+    chk(doc_pipe_export(v, slot) == DOC_ERR_EXPORT)
+    doc_pipe_close(v)
+    # 8e CLOSED 后一切阶段闸口拒绝 → NOT_OPENED(-6)
+    chk(doc_pipe_validate(v) == DOC_ERR_NOT_OPENED)
+    chk(doc_pipe_parse(v) == DOC_ERR_NOT_OPENED)
+    chk(doc_pipe_export(v, slot) == DOC_ERR_NOT_OPENED)
+    # 8f 跨格式转换防护：目标未注册 / 空源 → DOC_ERR_CONVERT(-4)
+    chk(doc_pipe_convert("json" as Ptr, "bogus" as Ptr, src, hub_strlen(src), slot) == DOC_ERR_CONVERT)
+    chk(doc_pipe_convert("json" as Ptr, "yaml" as Ptr, src, 0, slot) == DOC_ERR_CONVERT)
+
+    # ── 清理 ───────────────────────────────────────────────
+    chk(hub_file_delete(IN_PATH) == 0 && hub_file_delete(OUT_PATH) == 0)
+    hub_print_newline()
+    return 0

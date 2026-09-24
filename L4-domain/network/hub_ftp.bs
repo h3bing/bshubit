@@ -1,0 +1,518 @@
+# ================================================================
+# @title: HubFTP — FTP 客户端
+# @layer: L4-domain/network
+# @category: network
+# @description: FTP 客户端：被动模式数据通道，目录列表/上传/下载，数据通道用 L2 缓冲自动扩容
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_buffer.bs, net_common.bs
+# @ai_keywords: hub, ftp, 文件传输, 行协议, L4
+# @usage: conn = hub_ftp_connect(server, 21) 后 hub_ftp_login/hub_ftp_list/hub_ftp_retr 操作
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — FTP 客户端（hub_ftp）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_buffer.bs"
+import "L4-domain/network/net_common.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/network/hub_url.bs"
+
+# 说明: 由 tests/test_hub_ftp_mock.bs 覆盖测试
+# ================================================================
+# ByteStream Net 库 — FTP 客户端
+# ================================================================
+# RFC 959 compliant FTP client with control channel over TCP.
+# Supports: USER/PASS, PWD, CWD, TYPE, PASV, LIST, RETR, STOR, DELE, QUIT.
+# 依赖: core.bs, net/url.bs
+# ================================================================
+
+# FTP control connection
+view HubFTPConn:
+    header: HubHeader @ 0   # type = HUB_FTP_CONN
+    sock: I32 @ 32          # control socket fd
+    host: Ptr @ 40          # server hostname
+    port: I32 @ 48          # server port (21)
+    connected: Bool @ 52    # TCP connected
+    logged_in: Bool @ 53    # authenticated
+    buffer: Ptr @ 56        # recv buffer
+    buf_len: I32 @ 64       # buffer size
+    pasv_port: I32 @ 68     # last PASV data port
+    pasv_host: Ptr @ 72     # last PASV data host
+    data_sock: I32 @ 80     # current data socket
+
+# FTP response codes (first digit)
+const FTP_OK: I32 = 2
+const FTP_RETRY: I32 = 3
+const FTP_ERR: I32 = 4
+
+# --------------------------------------------------------
+# 连接 to FTP server
+# --------------------------------------------------------
+fn hub_ftp_connect(server: string, port: I32) -> Ptr:
+    when server == null: return null
+    # TCP 连接建立复用网络公共层
+    let sock: I32 = net_connect_tcp(server, port)
+    when sock < 0: return null
+    let conn: Ptr = ptr_alloc(84 as U64)
+    when conn == null:
+        hub_sys_close(sock)
+        return null
+    # 初始化统一头部（type = HUB_FTP_CONN, size = 84）
+    let conn_header: HubHeader = hub_header_create(HUB_FTP_CONN, 84 as U32)
+    ptr_memcpy(conn, conn_header as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_i32(ptr_add(conn, 32 as I32), sock)
+    ptr_write_ptr(ptr_add(conn, 40 as I32), server)
+    ptr_write_i32(ptr_add(conn, 48 as I32), port)
+    ptr_write_bool(ptr_add(conn, 52 as I32), true)
+    ptr_write_bool(ptr_add(conn, 53 as I32), false)
+    ptr_write_ptr(ptr_add(conn, 56 as I32), ptr_alloc(65536 as U64))
+    ptr_write_i32(ptr_add(conn, 64 as I32), 65536)
+    ptr_write_i32(ptr_add(conn, 68 as I32), 0)
+    ptr_write_ptr(ptr_add(conn, 72 as I32), null)
+    ptr_write_i32(ptr_add(conn, 80 as I32), -1)
+    # Read server greeting (220 ...)
+    let greeting: I32 = hub_ftp_recv_response(conn)
+    when greeting < 200 || greeting >= 400:
+        hub_ftp_close(conn)
+        return null
+    return conn
+
+# --------------------------------------------------------
+# 接收 FTP response (parse 3-digit code)
+# Multiline responses (e.g., 216-...) are consumed.
+# --------------------------------------------------------
+fn hub_ftp_recv_response(conn: Ptr) -> I32:
+    when conn == null: return -1
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    let buf_len: I32 = ptr_read_i32(ptr_add(conn, 64 as I32))
+    when buf == null: return -1
+    let code: I32 = -1
+    # Read lines until we get "NNN " (single space = end of multiline)
+    let pos: I32 = 0
+    loop:
+        when pos >= buf_len - 4: break
+        # 行读取复用网络公共层（自动剥离 CRLF 并追加终止符）
+        let line_len: I32 = net_recv_line(sock, ptr_add(buf, pos as I32), buf_len - pos)
+        when line_len < 0: break
+        let line_pos: I32 = line_len
+        # Parse code from this line
+        when line_pos >= 4:
+            let d1: U8 = ptr_read_u8(ptr_add(buf, pos as I32))
+            let d2: U8 = ptr_read_u8(ptr_add(buf, (pos + 1) as I32))
+            let d3: U8 = ptr_read_u8(ptr_add(buf, (pos + 2) as I32))
+            let d4: U8 = ptr_read_u8(ptr_add(buf, (pos + 3) as I32))
+            when d1 >= 48 && d1 <= 57 && d2 >= 48 && d2 <= 57 && d3 >= 48 && d3 <= 57:
+                code = (d1 - 48) as I32 * 100 + (d2 - 48) as I32 * 10 + (d3 - 48) as I32
+                # If 4th char is space (not dash), this is the final line
+                when d4 == 32:
+                    return code
+        pos = pos + line_pos + 1
+    return code
+
+# --------------------------------------------------------
+# 发送 FTP command
+# --------------------------------------------------------
+fn hub_ftp_send_cmd(conn: Ptr, cmd: string) -> Bool:
+    when conn == null: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    return net_send_all(sock, cmd, hub_bytes(cmd))
+
+# --------------------------------------------------------
+# USER 命令
+# --------------------------------------------------------
+fn hub_ftp_user(conn: Ptr, user: string) -> Bool:
+    when conn == null: return false
+    # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
+    let cmd: Ptr = hub_text_cat2("USER ", user)
+    when cmd == null: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let ok: Bool = net_send_line(sock, cmd)
+    ptr_free(cmd)
+    when ok == false: return false
+    let resp: I32 = hub_ftp_recv_response(conn)
+    return resp == 230 || resp == 331  # 230 = already logged in, 331 = need PASS
+
+# --------------------------------------------------------
+# PASS 命令
+# --------------------------------------------------------
+fn hub_ftp_pass(conn: Ptr, pass: string) -> Bool:
+    when conn == null: return false
+    # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
+    let cmd: Ptr = hub_text_cat2("PASS ", pass)
+    when cmd == null: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let ok: Bool = net_send_line(sock, cmd)
+    ptr_free(cmd)
+    when ok == false: return false
+    let resp: I32 = hub_ftp_recv_response(conn)
+    when resp == 230:
+        ptr_write_bool(ptr_add(conn, 53 as I32), true)
+        return true
+    return false
+
+# --------------------------------------------------------
+# 登录 = USER + PASS
+# --------------------------------------------------------
+fn hub_ftp_login(conn: Ptr, user: string, pass: string) -> Bool:
+    when conn == null: return false
+    when user == null || pass == null: return false
+    let uok: Bool = hub_ftp_user(conn, user)
+    when !uok: return false
+    return hub_ftp_pass(conn, pass)
+
+# --------------------------------------------------------
+# PWD command - hub_print working directory
+# --------------------------------------------------------
+fn hub_ftp_pwd(conn: Ptr) -> Ptr:
+    when conn == null: return null
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return null
+    when hub_ftp_send_cmd(conn, "PWD\r\n") == false: return null
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf == null: return null
+    # Response: 217 "<path>" ...
+    # Read response into buffer（复用网络公共层，自动剥离 CRLF）
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let pos: I32 = net_recv_line(sock, buf, 4096)
+    when pos < 0: return null
+    # Extract path from response: 217 "path"
+    # Skip "217 " (4 chars)
+    let path_start: I32 = 4
+    # Find closing quote
+    let path_end: I32 = path_start
+    loop:
+        when path_end >= pos: break
+        when ptr_read_u8(ptr_add(buf, path_end as I32)) == 34:  # '"'
+            break
+        path_end = path_end + 1
+    let path_len: I32 = path_end - path_start
+    when path_len <= 0: return null
+    let result: Ptr = ptr_alloc((path_len + 1) as U64)
+    when result == null: return null
+    ptr_memcpy(result, ptr_add(buf, path_start as I32), path_len as U64)
+    ptr_write_u8(ptr_add(result, path_len as I32), 0)
+    return result
+
+# --------------------------------------------------------
+# CWD command - change working directory
+# --------------------------------------------------------
+fn hub_ftp_cwd(conn: Ptr, path: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let path_len: I32 = hub_bytes(path)
+    let cmd: Ptr = ptr_alloc((path_len + 7) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "CWD ", 4 as U64)
+    ptr_memcpy(ptr_add(cmd, 4 as I32), path, path_len as U64)
+    ptr_memcpy(ptr_add(cmd, 4 + path_len as I32), "\r\n", 2 as U64)
+    let len: I32 = 4 + path_len + 2
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let sent: I32 = hub_send(sock, cmd, len as U64, 0)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_ftp_recv_response(conn)
+    return resp == 250
+
+# --------------------------------------------------------
+# TYPE command - set transfer type (A=ASCII, I=Binary)
+# --------------------------------------------------------
+fn hub_ftp_type(conn: Ptr, type_code: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let tc_len: I32 = hub_bytes(type_code)
+    let cmd: Ptr = ptr_alloc((tc_len + 8) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "TYPE ", 5 as U64)
+    ptr_memcpy(ptr_add(cmd, 5 as I32), type_code, tc_len as U64)
+    ptr_memcpy(ptr_add(cmd, 5 + tc_len as I32), "\r\n", 2 as U64)
+    let len: I32 = 5 + tc_len + 2
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let sent: I32 = hub_send(sock, cmd, len as U64, 0)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_ftp_recv_response(conn)
+    return resp == 200
+
+# --------------------------------------------------------
+# PASV command - enter passive mode
+# --------------------------------------------------------
+fn hub_ftp_pasv(conn: Ptr) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_ftp_send_cmd(conn, "PASV\r\n") == false: return false
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf == null: return false
+    # Response: 227 Entering Passive Mode (h1,h2,h3,h4,p1,p2).
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    # 行读取复用网络公共层（自动剥离 CRLF）
+    let pos: I32 = net_recv_line(sock, buf, 4096)
+    when pos < 0: return false
+    # Parse "(h1,h2,h3,h4,p1,p2)"
+    # Find opening paren
+    let start: I32 = -1
+    let end: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= pos: break
+        when ptr_read_u8(ptr_add(buf, i as I32)) == 40:  # '('
+            start = i + 1
+        when ptr_read_u8(ptr_add(buf, i as I32)) == 41:  # ')'
+            end = i
+            break
+        i = i + 1
+    when start < 0 || end < 0 || end <= start: return false
+    # Parse comma-separated values
+    let addr_buf: Ptr = ptr_alloc(32 as U64)
+    when addr_buf == null: return false
+    let addr_pos: I32 = 0
+    let comma_count: I32 = 0
+    let num: I32 = 0
+    let h1: I32 = 0
+    let h2: I32 = 0
+    let h3: I32 = 0
+    let h4: I32 = 0
+    let p1: I32 = 0
+    let p2: I32 = 0
+    i = start
+    loop:
+        when i >= end: break
+        let c: U8 = ptr_read_u8(ptr_add(buf, i as I32))
+        when c == 44:  # ','
+            when comma_count == 0: h1 = num
+            else when comma_count == 1: h2 = num
+            else when comma_count == 2: h3 = num
+            else when comma_count == 3: h4 = num
+            else when comma_count == 4: p1 = num
+            comma_count = comma_count + 1
+            num = 0
+        else when c >= 48 && c <= 57:
+            num = num * 10 + (c - 48) as I32
+        i = i + 1
+    p2 = num
+    # Store PASV info
+    ptr_write_i32(ptr_add(conn, 68 as I32), p1 * 256 + p2)
+    # Build host string
+    let host_str: Ptr = ptr_alloc(32 as U64)
+    when host_str == null:
+        ptr_free(addr_buf)
+        return false
+    let h1s: Ptr = hub_string(h1 as I32)
+    let h2s: Ptr = hub_string(h2 as I32)
+    let h3s: Ptr = hub_string(h3 as I32)
+    let h4s: Ptr = hub_string(h4 as I32)
+    ptr_memcpy(host_str, h1s, hub_bytes(h1s) as U64)
+    ptr_write_u8(ptr_add(host_str, hub_bytes(h1s) as I32), 46)  # '.'
+    ptr_memcpy(ptr_add(host_str,  (hub_bytes(h1s) + 1) as I32), h2s, hub_bytes(h2s) as U64)
+    ptr_write_u8(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s)) as I32), 46)
+    ptr_memcpy(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1) as I32), h3s, hub_bytes(h3s) as U64)
+    ptr_write_u8(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1 + hub_bytes(h3s)) as I32), 46)
+    ptr_memcpy(ptr_add(host_str,  (hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1 + hub_bytes(h3s) + 1) as I32), h4s, hub_bytes(h4s) as U64)
+    let total_len: I32 = hub_bytes(h1s) + 1 + hub_bytes(h2s) + 1 + hub_bytes(h3s) + 1 + hub_bytes(h4s)
+    ptr_write_u8(ptr_add(host_str, total_len as I32), 0)
+    ptr_free(h1s)
+    ptr_free(h2s)
+    ptr_free(h3s)
+    ptr_free(h4s)
+    ptr_write_ptr(ptr_add(conn, 72 as I32), host_str)
+    ptr_free(addr_buf)
+    return true
+
+# --------------------------------------------------------
+# 打开 data connection using last PASV info
+# --------------------------------------------------------
+fn hub_ftp_open_data(conn: Ptr) -> I32:
+    when conn == null: return -1
+    let pasv_port: I32 = ptr_read_i32(ptr_add(conn, 68 as I32))
+    let pasv_host: Ptr = ptr_read_ptr(ptr_add(conn, 72 as I32))
+    when pasv_port <= 0 || pasv_host == null: return -1
+    let sock: I32 = hub_socket(2, 1, 0)
+    when sock < 0: return -1
+    let addr: Ptr = ptr_alloc(16 as U64)
+    when addr == null:
+        hub_sys_close(sock)
+        return -1
+    # 使用统一地址解析工具填充 sockaddr_in
+    when net_resolve_sockaddr(pasv_host, pasv_port, addr) != 0:
+        ptr_free(addr)
+        hub_sys_close(sock)
+        return -1
+    let ret: I32 = hub_connect_timeout(sock, addr, 16 as U32, 0)
+    ptr_free(addr)
+    when ret < 0:
+        hub_sys_close(sock)
+        return -1
+    ptr_write_i32(ptr_add(conn, 80 as I32), sock)
+    return sock
+
+# --------------------------------------------------------
+# 关闭 data connection
+# --------------------------------------------------------
+fn hub_ftp_close_data(conn: Ptr) -> Void:
+    when conn == null: return
+    let data_sock: I32 = ptr_read_i32(ptr_add(conn, 80 as I32))
+    when data_sock > 0:
+        hub_sys_close(data_sock)
+    ptr_write_i32(ptr_add(conn, 80 as I32), -1)
+    return
+
+# --------------------------------------------------------
+# LIST command - list directory contents
+# --------------------------------------------------------
+fn hub_ftp_list(conn: Ptr, path: string) -> Ptr:
+    when conn == null: return null
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return null
+    # Enter passive mode
+    when hub_ftp_pasv(conn) == false: return null
+    # Send LIST command
+    when path != null && hub_bytes(path) > 0:
+        let path_len: I32 = hub_bytes(path)
+        let cmd: Ptr = ptr_alloc((path_len + 8) as U64)
+        when cmd == null: return null
+        ptr_memcpy(cmd, "LIST ", 5 as U64)
+        ptr_memcpy(ptr_add(cmd, 5 as I32), path, path_len as U64)
+        ptr_memcpy(ptr_add(cmd, 5 + path_len as I32), "\r\n", 2 as U64)
+        let len: I32 = 5 + path_len + 2
+        let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        let sent: I32 = hub_send(sock, cmd, len as U64, 0)
+        ptr_free(cmd)
+        when sent <= 0: return null
+    else:
+        when hub_ftp_send_cmd(conn, "LIST\r\n") == false: return null
+    # Check response (150 Opening data connection)
+    let resp: I32 = hub_ftp_recv_response(conn)
+    when resp != 150: return null
+    # Read data from data connection（复用 L2 缓冲结构，自动扩容避免截断）
+    let data_sock: I32 = hub_ftp_open_data(conn)
+    when data_sock < 0: return null
+    let data_buf: HubBuffer = buffer_create(65536)
+    loop:
+        buffer_ensure(data_buf, 8192 as U32)
+        let n: I32 = hub_recv(data_sock, ptr_add(data_buf.data, data_buf.write_pos as I32), 8192 as U64, 0)
+        when n <= 0: break
+        data_buf.write_pos = data_buf.write_pos + n as U32
+    hub_ftp_close_data(conn)
+    # Read transfer complete response (226)
+    hub_ftp_recv_response(conn)
+    let data_pos: I32 = data_buf.write_pos as I32
+    buffer_ensure(data_buf, 1 as U32)
+    ptr_write_u8(ptr_add(data_buf.data, data_pos), 0)
+    return data_buf.data
+
+# --------------------------------------------------------
+# RETR command - retrieve file
+# --------------------------------------------------------
+fn hub_ftp_retr(conn: Ptr, path: string) -> Ptr:
+    when conn == null: return null
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return null
+    # Set binary mode
+    hub_ftp_type(conn, "I")
+    # Enter passive mode
+    when hub_ftp_pasv(conn) == false: return null
+    # Send RETR command
+    let path_len: I32 = hub_bytes(path)
+    let cmd: Ptr = ptr_alloc((path_len + 8) as U64)
+    when cmd == null: return null
+    ptr_memcpy(cmd, "RETR ", 5 as U64)
+    ptr_memcpy(ptr_add(cmd, 5 as I32), path, path_len as U64)
+    ptr_memcpy(ptr_add(cmd, 5 + path_len as I32), "\r\n", 2 as U64)
+    let len: I32 = 5 + path_len + 2
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let sent: I32 = hub_send(sock, cmd, len as U64, 0)
+    ptr_free(cmd)
+    when sent <= 0: return null
+    let resp: I32 = hub_ftp_recv_response(conn)
+    when resp != 150: return null
+    # Read data（复用 L2 缓冲结构，自动扩容避免截断）
+    let data_sock: I32 = hub_ftp_open_data(conn)
+    when data_sock < 0: return null
+    let data_buf: HubBuffer = buffer_create(65536)
+    loop:
+        buffer_ensure(data_buf, 8192 as U32)
+        let n: I32 = hub_recv(data_sock, ptr_add(data_buf.data, data_buf.write_pos as I32), 8192 as U64, 0)
+        when n <= 0: break
+        data_buf.write_pos = data_buf.write_pos + n as U32
+    hub_ftp_close_data(conn)
+    hub_ftp_recv_response(conn)  # 226
+    let data_pos: I32 = data_buf.write_pos as I32
+    buffer_ensure(data_buf, 1 as U32)
+    ptr_write_u8(ptr_add(data_buf.data, data_pos), 0)
+    return data_buf.data
+
+# --------------------------------------------------------
+# STOR command - store file
+# --------------------------------------------------------
+fn hub_ftp_stor(conn: Ptr, path: string, data: Ptr, len: I32) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    # Set binary mode
+    hub_ftp_type(conn, "I")
+    # Enter passive mode
+    when hub_ftp_pasv(conn) == false: return false
+    # Send STOR command
+    let path_len: I32 = hub_bytes(path)
+    let cmd: Ptr = ptr_alloc((path_len + 8) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "STOR ", 5 as U64)
+    ptr_memcpy(ptr_add(cmd, 5 as I32), path, path_len as U64)
+    ptr_memcpy(ptr_add(cmd, 5 + path_len as I32), "\r\n", 2 as U64)
+    let cmd_len: I32 = 5 + path_len + 2
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let sent: I32 = hub_send(sock, cmd, cmd_len as U64, 0)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_ftp_recv_response(conn)
+    when resp != 150: return false
+    # Send data
+    let data_sock: I32 = hub_ftp_open_data(conn)
+    when data_sock < 0: return false
+    when data != null && len > 0:
+        hub_send(data_sock, data, len as U64, 0)
+    hub_ftp_close_data(conn)
+    hub_ftp_recv_response(conn)  # 226
+    return true
+
+# --------------------------------------------------------
+# DELE command - delete file
+# --------------------------------------------------------
+fn hub_ftp_dele(conn: Ptr, path: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let path_len: I32 = hub_bytes(path)
+    let cmd: Ptr = ptr_alloc((path_len + 8) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "DELE ", 5 as U64)
+    ptr_memcpy(ptr_add(cmd, 5 as I32), path, path_len as U64)
+    ptr_memcpy(ptr_add(cmd, 5 + path_len as I32), "\r\n", 2 as U64)
+    let len: I32 = 5 + path_len + 2
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let sent: I32 = hub_send(sock, cmd, len as U64, 0)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_ftp_recv_response(conn)
+    return resp == 250
+
+# --------------------------------------------------------
+# QUIT 命令
+# --------------------------------------------------------
+fn hub_ftp_quit(conn: Ptr) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_ftp_send_cmd(conn, "QUIT\r\n") == false: return false
+    hub_ftp_recv_response(conn)  # 221
+    return true
+
+# --------------------------------------------------------
+# 关闭 FTP connection
+# --------------------------------------------------------
+fn hub_ftp_close(conn: Ptr) -> Void:
+    when conn == null: return
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    when sock > 0:
+        hub_sys_close(sock)
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf != null: ptr_free(buf)
+    let pasv_host: Ptr = ptr_read_ptr(ptr_add(conn, 72 as I32))
+    when pasv_host != null: ptr_free(pasv_host)
+    ptr_free(conn)
+    return

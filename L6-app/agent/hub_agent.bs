@@ -1,0 +1,176 @@
+# ================================================================
+# @title: HubAgent — 智能体
+# @layer: agent
+# @category: agent
+# @description: Agent 的统一 Hub 表示与注册表：生命周期（CREATED/RUNNING/SUSPENDED/STOPPED）、能力掩码、会话上下文；输入/输出/记忆皆为 Hub
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ref.bs, L2-structure/hub_map.bs, L2-structure/hub_slice.bs, L3-interaction/hub_message.bs
+# @ai_keywords: hub, agent, 智能体, 生命周期, 注册, 挂载
+# @usage: agent_register(a) 挂载后 agent_send("name", msg) 派发消息
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ref.bs"
+import "L2-structure/hub_map.bs"
+import "L2-structure/hub_slice.bs"
+import "L3-interaction/hub_message.bs"
+
+# ----------------------------------------------------------------
+# 一、生命周期状态与能力常量（hub.md 第十二章定义）
+# ----------------------------------------------------------------
+
+const AGENT_CREATED   = 0
+const AGENT_RUNNING   = 1
+const AGENT_SUSPENDED = 2
+const AGENT_STOPPED   = 3
+
+const AGENT_CAP_TOOL_CALL = 0x01   # 工具调用
+const AGENT_CAP_CONTEXT   = 0x02   # 上下文记忆
+const AGENT_CAP_STREAM    = 0x04   # 流式输出
+const AGENT_CAP_RENDER    = 0x08   # 界面渲染
+
+# ----------------------------------------------------------------
+# 二、布局（第十二章定义的偏移）
+# context 为会话上下文（跨轮次记忆，内嵌 HubMap）；
+# 三个生命周期回调由实现方提供
+# ----------------------------------------------------------------
+
+view HubAgent:
+    header:      HubHeader @ 0    # type = HUB_AGENT
+    name:        Ptr  @ 32        # 全局唯一名称（SAL string）
+    version:     U16  @ 64
+    state:       U8   @ 66        # 生命周期：AGENT_*
+    capabilities: U32 @ 67        # 能力掩码：AGENT_CAP_*
+    context:     HubMap @ 71      # 会话上下文（HubMap 展宽 48：[71,119)）
+    on_start:    fn(Ptr) -> I32 @ 119          # 启动回调（§6.6.1 类型化 fn 字段）
+    on_message:  fn(Ptr) -> Ptr @ 127          # 消息回调：HubMessage → 响应载荷
+    on_stop:     fn() -> I32 @ 135             # 停止回调
+    next:        Ptr  @ 143       # 注册链下一个 Agent
+
+const HUB_AGENT_SIZE = 152
+
+# 全局注册链头
+let HUB_AGENT_HEAD: Ptr = 0 as Ptr
+let HUB_AGENT_COUNT: I32 = 0
+
+# ----------------------------------------------------------------
+# 三、生命周期与注册
+# ----------------------------------------------------------------
+
+# 创建 Agent：状态置 CREATED，上下文按 16 槽预分配
+fn hub_agent_create(name: Ptr, version: U16, capabilities: U32) -> HubAgent:
+    let a: HubAgent
+    a.header = hub_header_create(HUB_AGENT, HUB_AGENT_SIZE as U32)
+    a.name = name
+    a.version = version
+    a.state = AGENT_CREATED as U8
+    a.capabilities = capabilities
+    a.context = hub_map_create(16)
+    a.on_start = 0
+    a.on_message = 0
+    a.on_stop = 0
+    a.next = 0 as Ptr
+    return a
+
+# 挂载 Agent：重名拒绝（返回 -1）；注册即启动——
+# on_start 存在时以空上下文调用一次，成功后状态转 RUNNING
+# 算法：头插挂链 O(1)；启动失败回滚注册，保证链内全是可用 Agent
+fn agent_register(a: HubAgent) -> I32:
+    when agent_find(a.name) != 0:
+        return -1
+    when a.on_start != 0:
+        let rc: I32 = a.on_start(a.context as Ptr)
+        when rc != 0:
+            # 计数与挂载同步回滚（头插未执行，链无需回滚）
+            HUB_AGENT_COUNT = HUB_AGENT_COUNT - 1
+            return rc
+    a.state = AGENT_RUNNING as U8
+    a.next = HUB_AGENT_HEAD
+    HUB_AGENT_HEAD = a as Ptr
+    HUB_AGENT_COUNT = HUB_AGENT_COUNT + 1
+    return 0
+
+# 卸载 Agent：回调 on_stop 后从链中摘除
+# 算法：定位前驱重链；停止失败仍摘除，但返回错误码供诊断
+fn agent_unregister(name: Ptr) -> I32:
+    let prev: Ptr = 0 as Ptr
+    let cur: Ptr = HUB_AGENT_HEAD
+    loop:
+        when cur == 0:
+            return -1
+        when hub_str_eq(*(hub_ptr_add(cur, 32) as *Ptr), name):
+            # 先停止
+            let agent: HubAgent = *(cur as *HubAgent)
+            when agent.on_stop != 0:
+                agent.on_stop()
+            when prev == 0:
+                HUB_AGENT_HEAD = *(hub_ptr_add(cur, 143) as *Ptr)
+            else:
+                *(hub_ptr_add(prev, 143) as *Ptr) = *(hub_ptr_add(cur, 143) as *Ptr)
+            HUB_AGENT_COUNT = HUB_AGENT_COUNT - 1
+            return 0
+        prev = cur
+        cur = *(hub_ptr_add(cur, 143) as *Ptr)
+    return -1
+
+# 按名查找；未命中返回空指针
+fn agent_find(name: Ptr) -> Ptr:
+    let cur: Ptr = HUB_AGENT_HEAD
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        when hub_str_eq(*(hub_ptr_add(cur, 32) as *Ptr), name):
+            return cur
+        cur = *(hub_ptr_add(cur, 143) as *Ptr)
+    return 0 as Ptr
+
+# 发现所有已挂载 Agent：名称装入切片返回（elem 为 SAL string）
+# 算法：遍历注册链逐个收集，供 GUI 侧 CONNECT_ACK 组装
+fn agent_discover() -> HubSlice:
+    let out: HubSlice = slice_create(8, 8)
+    out.elem_type = HUB_V_STRING
+    let cur: Ptr = HUB_AGENT_HEAD
+    loop:
+        when cur == 0:
+            return out
+        slice_push(out, *(hub_ptr_add(cur, 32) as *Ptr))
+        cur = *(hub_ptr_add(cur, 143) as *Ptr)
+    return out
+
+# ----------------------------------------------------------------
+# 四、消息派发与状态管理
+# ----------------------------------------------------------------
+
+# 向指定 Agent 派发消息：仅 RUNNING 状态接收；
+# 响应由 on_message 返回（可为空表示异步处理）
+# 算法：状态门禁 + 回调转调；载荷生命周期归消息层管理
+fn agent_send(name: Ptr, msg: HubMessage) -> Ptr:
+    let a: Ptr = agent_find(name)
+    when a == 0:
+        return 0 as Ptr
+    when *(hub_ptr_add(a, 66) as *U8) != AGENT_RUNNING as U8:
+        return 0 as Ptr
+    let agent: HubAgent = *(a as *HubAgent)
+    when agent.on_message != 0:
+        return agent.on_message(msg as Ptr)
+    return 0 as Ptr
+
+# 暂停/恢复：SUSPENDED 期间 agent_send 直接拒绝
+fn agent_suspend(name: Ptr) -> I32:
+    let a: Ptr = agent_find(name)
+    when a == 0:
+        return -1
+    *(hub_ptr_add(a, 66) as *U8) = AGENT_SUSPENDED
+    return 0
+
+fn agent_resume(name: Ptr) -> I32:
+    let a: Ptr = agent_find(name)
+    when a == 0:
+        return -1
+    *(hub_ptr_add(a, 66) as *U8) = AGENT_RUNNING
+    return 0
+
+# 已挂载 Agent 数
+fn agent_count() -> I32:
+    return HUB_AGENT_COUNT

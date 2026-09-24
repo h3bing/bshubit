@@ -1,0 +1,502 @@
+# ================================================================
+# @title: HubSha2 — SHA-256 / SHA-384 增量摘要
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: FIPS 180-4 的 SHA-256 与 SHA-384（SHA-512/384 变体）：显式上下文、可分段喂入、摘要一律大端输出；TLS 1.2 的握手转录、PRF 与证书验签都以此为底座
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, hub_hmac.bs
+# @ai_keywords: sha256, sha384, 摘要, hash, FIPS, 增量, crypto, L4
+# @usage: c = hub_sha2_new(SHA2_ALG_256); hub_sha2_update(c, p, n); hub_sha2_final(c, out); hub_sha2_free(c)
+# @complexity: high
+# ================================================================
+#
+# 四条写在这里而不是藏在实现里的判断：
+#
+# 1) 常量表由**十六进制串**装载，不写成 64+80 个字面量。FIPS 表里多是高于
+#    2^31 的数，BS 整型字面量按 I32 解析（逐个 `as U32` 抄 144 个值就是 144 次
+#    抄错的机会），串只能整段核对，且装载路径本身被向量门禁钉住。表只读、
+#    进程内共享；任何可写状态一律挂在 ctx 上。
+# 2) 本模块**只有一个字节口径**：进出边界的一切多字节值都是大端，状态字与消息
+#    调度字也按大端存在 ctx 自己的缓冲里 —— 本机端序不参与结果，两套编译器
+#    （bshost/bscc）对同一输入必须给同一摘要。
+# 3) 上下文是显式的，不藏全局游标：TLS 要同时维护「握手转录哈希」与「逐消息
+#    增量」两条线，任何隐式全局状态都会让两条线互相踩。
+# 4) 不追求快：SHA-512 的 80 轮 × 128 字节块在此逐字节装卸，一轮任务里几 KB 的
+#    转录是毫秒量级。密码学的门禁是逐字节相等，不是吞吐。
+#
+# 状态区一律 8 个字（SHA-256 是 8×U32、SHA-384 是 8×U64）；FIPS 里的 T[0..7]
+# 只是轮内临时量，不是第九到第十二个状态字 —— 这里不预留、也就不存在抄错的位。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+
+# 算法选择位（同时是 hub_hmac 的口径参数）
+const SHA2_ALG_256: U8 = 1
+const SHA2_ALG_384: U8 = 2
+
+const SHA256_BLOCK = 64
+const SHA256_SIZE  = 32
+const SHA384_BLOCK = 128
+const SHA384_SIZE  = 48
+
+# 专属码 -81..-85 一段见 L4-domain/crypto/hub_crerr.bs（TOOL -1..-9 / PATH -31 /
+# EDIT -41 / LLM -51 / CMP -61 / ORCH -71 各占一段，码不带家族字段，重叠即误判）
+
+# ----------------------------------------------------------------
+# 一、常量表（FIPS 180-4 §4.2.2 / §4.3.3 的 K 与 IV，大端十六进制）
+# ----------------------------------------------------------------
+
+const SHA2_K256_HEX: Ptr = "428a2f9871374491b5c0fbcfe9b5dba53956c25b59f111f1923f82a4ab1c5ed5d807aa9812835b01243185be550c7dc372be5d7480deb1fe9bdc06a7c19bf174e49b69c1efbe47860fc19dc6240ca1cc2de92c6f4a7484aa5cb0a9dc76f988da983e5152a831c66db00327c8bf597fc7c6e00bf3d5a7914706ca63511429296727b70a852e1b21384d2c6dfc53380d13650a7354766a0abb81c2c92e92722c85a2bfe8a1a81a664bc24b8b70c76c51a3d192e819d6990624f40e3585106aa07019a4c1161e376c082748774c34b0bcb5391c0cb34ed8aa4a5b9cca4f682e6ff3748f82ee78a5636f84c878148cc7020890befffaa4506cebbef9a3f7c67178f2"
+const SHA2_K512_HEX: Ptr = "428a2f98d728ae227137449123ef65cdb5c0fbcfec4d3b2fe9b5dba58189dbbc3956c25bf348b53859f111f1b605d019923f82a4af194f9bab1c5ed5da6d8118d807aa98a303024212835b0145706fbe243185be4ee4b28c550c7dc3d5ffb4e272be5d74f27b896f80deb1fe3b1696b19bdc06a725c71235c19bf174cf692694e49b69c19ef14ad2efbe4786384f25e30fc19dc68b8cd5b5240ca1cc77ac9c652de92c6f592b02754a7484aa6ea6e4835cb0a9dcbd41fbd476f988da831153b5983e5152ee66dfaba831c66d2db43210b00327c898fb213fbf597fc7beef0ee4c6e00bf33da88fc2d5a79147930aa72506ca6351e003826f142929670a0e6e7027b70a8546d22ffc2e1b21385c26c9264d2c6dfc5ac42aed53380d139d95b3df650a73548baf63de766a0abb3c77b2a881c2c92e47edaee692722c851482353ba2bfe8a14cf10364a81a664bbc423001c24b8b70d0f89791c76c51a30654be30d192e819d6ef5218d69906245565a910f40e35855771202a106aa07032bbd1b819a4c116b8d2d0c81e376c085141ab532748774cdf8eeb9934b0bcb5e19b48a8391c0cb3c5c95a634ed8aa4ae3418acb5b9cca4f7763e373682e6ff3d6b2b8a3748f82ee5defb2fc78a5636f43172f6084c87814a1f0ab728cc702081a6439ec90befffa23631e28a4506cebde82bde9bef9a3f7b2c67915c67178f2e372532bca273eceea26619cd186b8c721c0c207eada7dd6cde0eb1ef57d4f7fee6ed17806f067aa72176fba0a637dc5a2c898a6113f9804bef90dae1b710b35131c471b28db77f523047d8432caab7b40c724933c9ebe0a15c9bebc431d67c49c100d4c4cc5d4becb3e42b6597f299cfc657e2a5fcb6fab3ad6faec6c44198c4a475817"
+const SHA2_IV256_HEX: Ptr = "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19"
+const SHA2_IV384_HEX: Ptr = "cbbb9d5dc1059ed8629a292a367cd5079159015a3070dd17152fecd8f70e593967332667ffc00b318eb44a8768581511db0c2e0d64f98fa747b5481dbefa4fa4"
+
+const SHA2_TAB_K256  = 0     # 64 × 4 = 256
+const SHA2_TAB_K512  = 256   # 80 × 8 = 640
+const SHA2_TAB_IV256 = 896   # 8 × 4  = 32
+const SHA2_TAB_IV384 = 928   # 8 × 8  = 64
+const SHA2_TAB_SIZE  = 1024
+
+const SHA2_K256_BYTES  = 256
+const SHA2_K512_BYTES  = 640
+const SHA2_IV256_BYTES = 32
+const SHA2_IV384_BYTES = 64
+
+let SHA2_TAB: Ptr = null
+
+# 惰性装载：任一段没解满就整体失败回 0。带着半张表继续算，输出与全错表一样
+# 难以察觉，而调用方只看得回一个 CR_ERR_TABLE
+fn sha2_tables() -> Ptr:
+    when SHA2_TAB != 0:
+        return SHA2_TAB
+    let t: Ptr = ptr_calloc(1, SHA2_TAB_SIZE as U64)
+    when t == 0:
+        return 0 as Ptr
+    when hub_text_hex_to_bin(SHA2_K256_HEX, ptr_add(t, SHA2_TAB_K256), SHA2_K256_BYTES) != SHA2_K256_BYTES:
+        ptr_free(t)
+        return 0 as Ptr
+    when hub_text_hex_to_bin(SHA2_K512_HEX, ptr_add(t, SHA2_TAB_K512), SHA2_K512_BYTES) != SHA2_K512_BYTES:
+        ptr_free(t)
+        return 0 as Ptr
+    when hub_text_hex_to_bin(SHA2_IV256_HEX, ptr_add(t, SHA2_TAB_IV256), SHA2_IV256_BYTES) != SHA2_IV256_BYTES:
+        ptr_free(t)
+        return 0 as Ptr
+    when hub_text_hex_to_bin(SHA2_IV384_HEX, ptr_add(t, SHA2_TAB_IV384), SHA2_IV384_BYTES) != SHA2_IV384_BYTES:
+        ptr_free(t)
+        return 0 as Ptr
+    SHA2_TAB = t
+    return t
+
+# ----------------------------------------------------------------
+# 二、大端装卸（本模块唯一的字节口径）
+# ----------------------------------------------------------------
+
+fn sha2_be32(p: Ptr, i: I32) -> U32:
+    let b: Ptr = ptr_add(p, i * 4)
+    let v0: U32 = ptr_read_u8(b) as U32
+    let v1: U32 = ptr_read_u8(ptr_add(b, 1 as I32)) as U32
+    let v2: U32 = ptr_read_u8(ptr_add(b, 2 as I32)) as U32
+    let v3: U32 = ptr_read_u8(ptr_add(b, 3 as I32)) as U32
+    return (v0 << 24) | (v1 << 16) | (v2 << 8) | v3
+
+fn sha2_be64(p: Ptr, i: I32) -> U64:
+    let hi: U64 = (sha2_be32(p, i * 2) as U64)
+    let lo: U64 = (sha2_be32(p, i * 2 + 1) as U64)
+    let sh: U64 = 32
+    return (hi << sh) | lo
+
+fn sha2_put_be32(p: Ptr, i: I32, v: U32):
+    let b: Ptr = ptr_add(p, i * 4)
+    let m: U32 = 255
+    ptr_write_u8(b, ((v >> 24) & m) as U8)
+    ptr_write_u8(ptr_add(b, 1 as I32), ((v >> 16) & m) as U8)
+    ptr_write_u8(ptr_add(b, 2 as I32), ((v >> 8) & m) as U8)
+    ptr_write_u8(ptr_add(b, 3 as I32), (v & m) as U8)
+    return
+
+fn sha2_put_be64(p: Ptr, i: I32, v: U64):
+    let m: U64 = 255
+    let b: Ptr = ptr_add(p, i * 8)
+    let k: I32 = 0
+    loop:
+        when k >= 8:
+            break
+        let sh: U64 = ((7 - k) * 8) as U64
+        ptr_write_u8(ptr_add(b, k), ((v >> sh) & m) as U8)
+        k = k + 1
+    return
+
+# 循环右移。移位量走变量而非字面量：BS 在编译期拒「移位量 ≥ 位宽」，而
+# (32 - n) 这类式子写成字面量常量折叠后按 I32 截，是这里最容易被坑的一处
+fn sha2_rotr32(v: U32, n: I32) -> U32:
+    let a: I32 = n
+    let b: I32 = 32 - n
+    return (v >> a) | (v << b)
+
+fn sha2_rotr64(v: U64, n: I32) -> U64:
+    let a: I32 = n
+    let b: I32 = 64 - n
+    return (v >> a) | (v << b)
+
+# ----------------------------------------------------------------
+# 三、上下文（显式载体，非 Hub 对象：不进容器、不落盘，故不挂统一头部）
+# 一次分配四块区：state 96 / buf 128 / w 896（256 用 256，384 用 640）/ save 96
+# ----------------------------------------------------------------
+
+view HubSha2Ctx:
+    alg:    U8  @ 0      # SHA2_ALG_*
+    nword:  U8  @ 1      # 状态字数：恒 8（两种算法都是 8 个字）
+    wsize:  U8  @ 2      # 状态字字节：4 / 8
+    dsize:  U8  @ 3      # 摘要字节：32 / 48
+    bsize:  U8  @ 4      # 块字节：64 / 128
+    buflen: U8  @ 5      # 未满块已缓冲字节
+    fin:    U8  @ 6      # 1 = 已出摘要，须 reset 才能再用
+    pool:   Ptr @ 8      # -> 三块区起始（唯一的分配，free 只收这一个）
+    total:  U64 @ 16     # 已喂入总字节数（填充的长度字段据此来）
+
+const SHA2_CTX_SIZE  = 24
+const SHA2_ST_OFF    = 0
+const SHA2_ST_BYTES  = 96
+const SHA2_BUF_OFF   = 96
+const SHA2_BUF_BYTES = 128
+const SHA2_W_OFF     = 224
+const SHA2_W_BYTES   = 896
+const SHA2_SAVE_OFF  = 1120
+const SHA2_SAVE_BYTES = 96
+const SHA2_POOL      = 1216
+# 状态区的真实字节：SHA-384 是 8 字 × 8 字节 = 64，不是 48 的摘要长
+const SHA2_STATE384_BYTES = 64
+const SHA2_STATE256_BYTES = 32
+
+fn sha2_state(ctx: Ptr) -> Ptr:
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    return ptr_add(v.pool, SHA2_ST_OFF)
+
+fn sha2_buf(ctx: Ptr) -> Ptr:
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    return ptr_add(v.pool, SHA2_BUF_OFF)
+
+fn sha2_w(ctx: Ptr) -> Ptr:
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    return ptr_add(v.pool, SHA2_W_OFF)
+
+fn sha2_save(ctx: Ptr) -> Ptr:
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    return ptr_add(v.pool, SHA2_SAVE_OFF)
+
+# 建上下文：只认 256/384 两档，其余回 0（调用方判 CR_ERR_ARG）
+fn hub_sha2_new(alg: U8) -> Ptr:
+    when alg != SHA2_ALG_256 && alg != SHA2_ALG_384:
+        return 0 as Ptr
+    when sha2_tables() == 0:
+        return 0 as Ptr
+    let pool: Ptr = ptr_calloc(1, SHA2_POOL as U64)
+    when pool == 0:
+        return 0 as Ptr
+    let ctx: Ptr = ptr_calloc(1, SHA2_CTX_SIZE as U64)
+    when ctx == 0:
+        ptr_free(pool)
+        return 0 as Ptr
+    let v: HubSha2Ctx = HubSha2Ctx { alg: alg, nword: 8 as U8, wsize: 0 as U8, dsize: 0 as U8,
+                                      bsize: 0 as U8, buflen: 0 as U8, fin: 0 as U8, pool: pool, total: 0 as U64 }
+    when alg == SHA2_ALG_256:
+        v.wsize = 4 as U8
+        v.dsize = SHA256_SIZE as U8
+        v.bsize = SHA256_BLOCK as U8
+    else:
+        v.wsize = 8 as U8
+        v.dsize = SHA384_SIZE as U8
+        v.bsize = SHA384_BLOCK as U8
+    *(ctx as *HubSha2Ctx) = v
+    when hub_sha2_reset(ctx) != 0:
+        ptr_free(pool)
+        ptr_free(ctx)
+        return 0 as Ptr
+    return ctx
+
+fn hub_sha2_free(ctx: Ptr):
+    when ctx == 0:
+        return
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    when v.pool != 0:
+        ptr_free(v.pool)
+    ptr_free(ctx)
+    return
+
+# 回到 IV、清缓冲与计数：同一种算法可反复用（HMAC 的内层就靠它复用）
+fn hub_sha2_reset(ctx: Ptr) -> I32:
+    when ctx == 0:
+        return CR_ERR_ARG
+    let t: Ptr = sha2_tables()
+    when t == 0:
+        return CR_ERR_TABLE
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    when v.pool == 0:
+        return CR_ERR_ARG
+    let st: Ptr = sha2_state(ctx)
+    ptr_memset(st, 0, SHA2_ST_BYTES as U64)
+    ptr_memset(sha2_buf(ctx), 0, SHA2_BUF_BYTES as U64)
+    ptr_memset(sha2_w(ctx), 0, SHA2_W_BYTES as U64)
+    when v.alg == SHA2_ALG_256:
+        ptr_memcpy(st, ptr_add(t, SHA2_TAB_IV256), SHA2_IV256_BYTES as U64)
+    else:
+        ptr_memcpy(st, ptr_add(t, SHA2_TAB_IV384), SHA2_IV384_BYTES as U64)
+    v.buflen = 0 as U8
+    v.fin = 0 as U8
+    v.total = 0 as U64
+    *(ctx as *HubSha2Ctx) = v
+    return 0
+
+fn hub_sha2_dsize(alg: U8) -> I32:
+    when alg == SHA2_ALG_256:
+        return SHA256_SIZE
+    when alg == SHA2_ALG_384:
+        return SHA384_SIZE
+    return 0
+
+fn hub_sha2_bsize(alg: U8) -> I32:
+    when alg == SHA2_ALG_256:
+        return SHA256_BLOCK
+    when alg == SHA2_ALG_384:
+        return SHA384_BLOCK
+    return 0
+
+# ----------------------------------------------------------------
+# 四、压缩函数（FIPS 180-4 §6.2.2 与 §6.4.2）
+# 状态一律按大端存在 state 区，每轮读回 8 个字再写回：没有八个局部变量在
+# 递归调用里漂移的问题，代价是每轮八次装卸。块尾把入口快照逐字加回（FIPS
+# §6.2.2 步 6）—— 漏这一步的实现连单块消息都「稳定地错」，是最难查的一类
+# ----------------------------------------------------------------
+
+const SHA2_ONES32: U32 = 0xFFFFFFFF
+const SHA2_ONES64: U64 = 0xFFFFFFFFFFFFFFFF
+
+# block 必须是整块（bsize 字节）；save 是入口状态快照区（8 字 × 8 字节足够）
+fn sha2_compress256(state: Ptr, w: Ptr, save: Ptr, block: Ptr, tab: Ptr):
+    ptr_memcpy(save, state, SHA2_STATE256_BYTES as U64)
+    let i: I32 = 0
+    loop:
+        when i >= 16:
+            break
+        sha2_put_be32(w, i, sha2_be32(block, i))
+        i = i + 1
+    i = 16
+    loop:
+        when i >= 64:
+            break
+        let w15: U32 = sha2_be32(w, i - 15)
+        let w2: U32 = sha2_be32(w, i - 2)
+        let s0: U32 = sha2_rotr32(w15, 7) ^ sha2_rotr32(w15, 18) ^ (w15 >> 3)
+        let s1: U32 = sha2_rotr32(w2, 17) ^ sha2_rotr32(w2, 19) ^ (w2 >> 10)
+        sha2_put_be32(w, i, s0 + sha2_be32(w, i - 7) + s1 + sha2_be32(w, i - 16))
+        i = i + 1
+    let t: I32 = 0
+    loop:
+        when t >= 64:
+            break
+        let a: U32 = sha2_be32(state, 0)
+        let b: U32 = sha2_be32(state, 1)
+        let c: U32 = sha2_be32(state, 2)
+        let d: U32 = sha2_be32(state, 3)
+        let e: U32 = sha2_be32(state, 4)
+        let f: U32 = sha2_be32(state, 5)
+        let g: U32 = sha2_be32(state, 6)
+        let h: U32 = sha2_be32(state, 7)
+        let s0: U32 = sha2_rotr32(a, 2) ^ sha2_rotr32(a, 13) ^ sha2_rotr32(a, 22)
+        let s1: U32 = sha2_rotr32(e, 6) ^ sha2_rotr32(e, 11) ^ sha2_rotr32(e, 25)
+        let maj: U32 = (a & b) ^ (a & c) ^ (b & c)
+        let ch: U32 = (e & f) ^ ((SHA2_ONES32 ^ e) & g)
+        let t1: U32 = h + s1 + ch + sha2_be32(ptr_add(tab, SHA2_TAB_K256), t) + sha2_be32(w, t)
+        let t2: U32 = s0 + maj
+        sha2_put_be32(state, 0, t1 + t2)
+        sha2_put_be32(state, 1, a)
+        sha2_put_be32(state, 2, b)
+        sha2_put_be32(state, 3, c)
+        sha2_put_be32(state, 4, d + t1)
+        sha2_put_be32(state, 5, e)
+        sha2_put_be32(state, 6, f)
+        sha2_put_be32(state, 7, g)
+        t = t + 1
+    i = 0
+    loop:
+        when i >= 8:
+            break
+        sha2_put_be32(state, i, sha2_be32(save, i) + sha2_be32(state, i))
+        i = i + 1
+    return
+
+fn sha2_compress512(state: Ptr, w: Ptr, save: Ptr, block: Ptr, tab: Ptr):
+    ptr_memcpy(save, state, SHA2_STATE384_BYTES as U64)
+    let i: I32 = 0
+    loop:
+        when i >= 16:
+            break
+        sha2_put_be64(w, i, sha2_be64(block, i))
+        i = i + 1
+    i = 16
+    loop:
+        when i >= 80:
+            break
+        let w15: U64 = sha2_be64(w, i - 15)
+        let w2: U64 = sha2_be64(w, i - 2)
+        let s0: U64 = sha2_rotr64(w15, 1) ^ sha2_rotr64(w15, 8) ^ (w15 >> 7)
+        let s1: U64 = sha2_rotr64(w2, 19) ^ sha2_rotr64(w2, 61) ^ (w2 >> 6)
+        sha2_put_be64(w, i, s0 + sha2_be64(w, i - 7) + s1 + sha2_be64(w, i - 16))
+        i = i + 1
+    let t: I32 = 0
+    loop:
+        when t >= 80:
+            break
+        let a: U64 = sha2_be64(state, 0)
+        let b: U64 = sha2_be64(state, 1)
+        let c: U64 = sha2_be64(state, 2)
+        let d: U64 = sha2_be64(state, 3)
+        let e: U64 = sha2_be64(state, 4)
+        let f: U64 = sha2_be64(state, 5)
+        let g: U64 = sha2_be64(state, 6)
+        let h: U64 = sha2_be64(state, 7)
+        let s0: U64 = sha2_rotr64(a, 28) ^ sha2_rotr64(a, 34) ^ sha2_rotr64(a, 39)
+        let s1: U64 = sha2_rotr64(e, 14) ^ sha2_rotr64(e, 18) ^ sha2_rotr64(e, 41)
+        let maj: U64 = (a & b) ^ (a & c) ^ (b & c)
+        let ch: U64 = (e & f) ^ ((SHA2_ONES64 ^ e) & g)
+        let t1: U64 = h + s1 + ch + sha2_be64(ptr_add(tab, SHA2_TAB_K512), t) + sha2_be64(w, t)
+        let t2: U64 = s0 + maj
+        sha2_put_be64(state, 0, t1 + t2)
+        sha2_put_be64(state, 1, a)
+        sha2_put_be64(state, 2, b)
+        sha2_put_be64(state, 3, c)
+        sha2_put_be64(state, 4, d + t1)
+        sha2_put_be64(state, 5, e)
+        sha2_put_be64(state, 6, f)
+        sha2_put_be64(state, 7, g)
+        t = t + 1
+    i = 0
+    loop:
+        when i >= 8:
+            break
+        sha2_put_be64(state, i, sha2_be64(save, i) + sha2_be64(state, i))
+        i = i + 1
+    return
+
+fn sha2_save(ctx: Ptr) -> Ptr:
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    return ptr_add(v.pool, SHA2_SAVE_OFF)
+
+# 单块压缩的算法分发：两处调用（update 的满块与 final 的收尾块）都走它
+fn sha2_compress_block(ctx: Ptr, block: Ptr, tab: Ptr):
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    when v.alg == SHA2_ALG_256:
+        sha2_compress256(sha2_state(ctx), sha2_w(ctx), sha2_save(ctx), block, tab)
+    else:
+        sha2_compress512(sha2_state(ctx), sha2_w(ctx), sha2_save(ctx), block, tab)
+    return
+
+# ----------------------------------------------------------------
+# 五、喂入与出摘要
+# ----------------------------------------------------------------
+
+# 整块一律在「缓冲填满」那一刻压；未满的尾巴留在 buf 里等下一段或 final
+fn hub_sha2_update(ctx: Ptr, data: Ptr, len: I32) -> I32:
+    when ctx == 0:
+        return CR_ERR_ARG
+    let v0: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    when v0.fin == 1:
+        return CR_ERR_STATE
+    when len < 0 || (len > 0 && data == 0):
+        return CR_ERR_ARG
+    when len == 0:
+        return 0
+    let tab: Ptr = sha2_tables()
+    when tab == 0:
+        return CR_ERR_TABLE
+    let v: HubSha2Ctx = v0
+    let buf: Ptr = sha2_buf(ctx)
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let take: I32 = (v.bsize - v.buflen) as I32
+        let rest: I32 = len - i
+        when take > rest:
+            take = rest
+        ptr_memcpy(ptr_add(buf, v.buflen as I32), ptr_add(data, i), take as U64)
+        v.buflen = ((v.buflen as I32) + take) as U8
+        v.total = v.total + (take as U64)
+        i = i + take
+        when (v.buflen as I32) >= (v.bsize as I32):
+            sha2_compress_block(ctx, buf, tab)
+            v.buflen = 0 as U8
+    *(ctx as *HubSha2Ctx) = v
+    return 0
+
+# 出摘要：0x80 + 零填充 + 大端位长（SHA-384 的位长占满 128 位，高 8 字节恒零）。
+# 上下文不释放，但 fin 置位后再喂数据一律 CR_ERR_STATE —— 半死不活的状态比
+# 明确的失败更难查
+fn hub_sha2_final(ctx: Ptr, out: Ptr) -> I32:
+    when ctx == 0 || out == 0:
+        return CR_ERR_ARG
+    let v: HubSha2Ctx = *(ctx as *HubSha2Ctx)
+    when v.fin == 1:
+        return CR_ERR_STATE
+    let tab: Ptr = sha2_tables()
+    when tab == 0:
+        return CR_ERR_TABLE
+    let buf: Ptr = sha2_buf(ctx)
+    let bs: I32 = v.bsize as I32
+    let lenb: I32 = 8
+    when v.alg == SHA2_ALG_384:
+        lenb = 16
+    let head: I32 = bs - lenb
+    # 位长占最后 8 字节；SHA-384 的更高 8 字节必须是零 —— 补零要一直补到 zl，
+    # 否则上一块留下的字节会当成位长的高位混进来（只有整块消息才踩得到）
+    let zl: I32 = head + lenb - 8
+    let cur: I32 = v.buflen as I32
+    ptr_write_u8(ptr_add(buf, cur), 0x80)
+    cur = cur + 1
+    # 放不下长度字段就先压掉这一块，下一块从头补零
+    when cur > head:
+        let z: I32 = cur
+        loop:
+            when z >= bs:
+                break
+            ptr_write_u8(ptr_add(buf, z), 0)
+            z = z + 1
+        sha2_compress_block(ctx, buf, tab)
+        cur = 0
+    let z2: I32 = cur
+    loop:
+        when z2 >= zl:
+            break
+        ptr_write_u8(ptr_add(buf, z2), 0)
+        z2 = z2 + 1
+    let bits: U64 = v.total * 8
+    let k: I32 = 0
+    loop:
+        when k >= 8:
+            break
+        let sh: U64 = ((7 - k) * 8) as U64
+        ptr_write_u8(ptr_add(buf, zl + k), ((bits >> sh) & 255) as U8)
+        k = k + 1
+    sha2_compress_block(ctx, buf, tab)
+    let ds: I32 = v.dsize as I32
+    ptr_memcpy(out, sha2_state(ctx), ds as U64)
+    v.fin = 1 as U8
+    *(ctx as *HubSha2Ctx) = v
+    return 0
+
+# 一次性算完（out 至少 dsize 字节）：不留任何需要调用方回收的东西
+fn hub_sha2_oneshot(alg: U8, data: Ptr, len: I32, out: Ptr) -> I32:
+    when out == 0:
+        return CR_ERR_ARG
+    when hub_sha2_dsize(alg) == 0:
+        return CR_ERR_ARG
+    let ctx: Ptr = hub_sha2_new(alg)
+    when ctx == 0:
+        return CR_ERR_TABLE
+    let rc: I32 = hub_sha2_update(ctx, data, len)
+    when rc == 0:
+        rc = hub_sha2_final(ctx, out)
+    hub_sha2_free(ctx)
+    return rc

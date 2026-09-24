@@ -1,0 +1,655 @@
+# ================================================================
+# @title: bs-lexcore — 词法核心（无 main，供 lexer.bs / parser.bs 复用）
+# @layer: L4-domain/compiler
+# @category: compiler
+# @description: sizeof 文本预展开 + 单 token 推进（lex_next），与 bootcompiler 词法层逐字节同构；状态为模块级 LS_*，入口 bs_lex_open(path)
+# @related: L4-domain/compiler/lexer.bs, L4-domain/compiler/parser.bs
+# @ai_keywords: lexer, 词法核心, 自举, bootstrap
+# @usage: import "L4-domain/compiler/lexcore.bs" 后 bs_lex_open + lex_next
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+# token 编码（与 bscc --emit-tokens 标签一一对应，契约稳定）
+const T_IDENT = 1
+const T_INTEGER = 2
+const T_FLOAT = 3
+const T_STRING = 4
+const T_TRUE = 5
+const T_FALSE = 6
+const T_NULL = 7
+const T_LET = 8
+const T_FN = 9
+const T_VIEW = 10
+const T_AS = 11
+const T_WHEN = 12
+const T_ELSE = 13
+const T_IMPORT = 14
+const T_EXTERN = 15
+const T_TRAP = 16
+const T_CONST = 17
+const T_LOOP = 18
+const T_BREAK = 19
+const T_CONTINUE = 20
+const T_RETURN = 21
+const T_SIZEOF = 22
+const T_OFFSET_OF = 23
+const T_STATIC_ASSERT = 24
+const T_PLUS = 25
+const T_MINUS = 26
+const T_STAR = 27
+const T_SLASH = 28
+const T_PERCENT = 29
+const T_EQ = 30
+const T_NE = 31
+const T_LT = 32
+const T_GT = 33
+const T_LE = 34
+const T_GE = 35
+const T_AND = 36
+const T_OR = 37
+const T_NOT = 38
+const T_BIT_AND = 39
+const T_BIT_OR = 40
+const T_BIT_XOR = 41
+const T_SHL = 42
+const T_SHR = 43
+const T_ASSIGN = 44
+const T_COLON = 45
+const T_AT = 46
+const T_ARROW = 47
+const T_LPAREN = 48
+const T_RPAREN = 49
+const T_LBRACE = 50
+const T_RBRACE = 51
+const T_LBRACKET = 52
+const T_RBRACKET = 53
+const T_COMMA = 54
+const T_DOT = 55
+const T_SEMICOLON = 56
+const T_NEWLINE = 57
+const T_VARIADIC = 58
+const T_EOF = 59
+const T_ERROR = 60
+
+# ----------------------------------------------------------------
+# 一、词法状态（模块级）
+# ----------------------------------------------------------------
+
+let LS_SRC: Ptr = 0 as Ptr
+let LS_LEN: I32 = 0
+let LS_POS: I32 = 0
+let LS_LINE: I32 = 1
+let LS_COL: I32 = 1
+let LEX_BUF: Ptr = 0 as Ptr      # 当前 token 词素（4096）
+let LEX_N: I32 = 0
+let LS_TOKCOL: I32 = 1           # 当前 token 记录列（镜像 C 端 token.col 语义）
+
+fn ls_ensure_buf() -> Void:
+    when LEX_BUF == 0:
+        LEX_BUF = ptr_calloc(4096 as U64, 1)
+
+# 全量复位词法游标（供一次进程内多次编译）。
+# LEX_BUF 必须一并释放置 0：长跑宿主在周期末 hub_arena_reset 后 arena
+# 段已整体归还, 保留的旧指针再写入即野指针崩溃；ensure_buf 会重新分配。
+fn ls_reset() -> Void:
+    LS_SRC = 0 as Ptr
+    LS_LEN = 0
+    LS_POS = 0
+    LS_LINE = 1
+    LS_COL = 1
+    LS_TOKCOL = 1
+    LEX_N = 0
+    ptr_free(LEX_BUF)
+    LEX_BUF = 0 as Ptr
+
+# 单字符（越界/真 NUL 都记 0，与 C 词法 peek 语义一致）
+fn peek() -> I32:
+    when LS_POS >= LS_LEN:
+        return 0
+    return ptr_read_u8(ptr_add(LS_SRC, LS_POS)) as I32
+
+fn peek2() -> I32:
+    when LS_POS + 1 >= LS_LEN:
+        return 0
+    return ptr_read_u8(ptr_add(LS_SRC, LS_POS + 1)) as I32
+
+fn adv() -> I32:
+    let c: I32 = peek()
+    when c == 0:
+        return 0
+    LS_POS = LS_POS + 1
+    LS_COL = LS_COL + 1
+    return c
+
+fn is_digit(c: I32) -> Bool:
+    return c >= 48 && c <= 57
+
+fn is_alpha(c: I32) -> Bool:
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+fn is_alnum(c: I32) -> Bool:
+    return is_alpha(c) || is_digit(c)
+
+fn is_xdigit(c: I32) -> Bool:
+    return is_digit(c) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)
+
+fn buf_put(c: I32) -> Void:
+    when LEX_N < 4095:
+        ptr_write_u8(ptr_add(LEX_BUF, LEX_N), c as U8)
+        LEX_N = LEX_N + 1
+
+fn buf_reset() -> Void:
+    LEX_N = 0
+
+fn buf_term() -> Void:
+    when LEX_N < 4096:
+        ptr_write_u8(ptr_add(LEX_BUF, LEX_N), 0)
+
+# 标点分支统一出口：重置并填入该 token 的词素（与 C 端 lexeme 契约一致）
+fn lex_ret1(code: I32, a: I32) -> I32:
+    buf_reset()
+    buf_put(a)
+    return code
+
+fn lex_ret2(code: I32, a: I32, b: I32) -> I32:
+    buf_reset()
+    buf_put(a)
+    buf_put(b)
+    return code
+
+fn lex_ret3(code: I32, a: I32, b: I32, d: I32) -> I32:
+    buf_reset()
+    buf_put(a)
+    buf_put(b)
+    buf_put(d)
+    return code
+
+# token 行/列（列 = C 端 token.col 语义）
+fn tok_line() -> I32:
+    return LS_LINE
+
+fn tok_col() -> I32:
+    return LS_TOKCOL
+
+# ----------------------------------------------------------------
+# 一.5、sizeof 文本预展开（须与 bscc_sizeof_preprocess 逐字节一致）
+# ----------------------------------------------------------------
+
+fn sz_head(i: I32) -> Bool:
+    when i + 7 > LS_LEN:
+        return false
+    when ptr_read_u8(ptr_add(LS_SRC, i)) != 115:
+        return false
+    when ptr_read_u8(ptr_add(LS_SRC, i + 1)) != 105:
+        return false
+    when ptr_read_u8(ptr_add(LS_SRC, i + 2)) != 122:
+        return false
+    when ptr_read_u8(ptr_add(LS_SRC, i + 3)) != 101:
+        return false
+    when ptr_read_u8(ptr_add(LS_SRC, i + 4)) != 111:
+        return false
+    when ptr_read_u8(ptr_add(LS_SRC, i + 5)) != 102:
+        return false
+    when ptr_read_u8(ptr_add(LS_SRC, i + 6)) != 40:
+        return false
+    return true
+
+fn sz_name_lookup(name: Ptr) -> I32:
+    when hub_str_eq(name, "I8" as Ptr) || hub_str_eq(name, "U8" as Ptr) || hub_str_eq(name, "Bool" as Ptr) || hub_str_eq(name, "char" as Ptr) || hub_str_eq(name, "bool" as Ptr):
+        return 1
+    when hub_str_eq(name, "I16" as Ptr) || hub_str_eq(name, "U16" as Ptr):
+        return 2
+    when hub_str_eq(name, "I32" as Ptr) || hub_str_eq(name, "U32" as Ptr) || hub_str_eq(name, "F32" as Ptr) || hub_str_eq(name, "int" as Ptr) || hub_str_eq(name, "unsigned" as Ptr) || hub_str_eq(name, "float" as Ptr) || hub_str_eq(name, "uint32_t" as Ptr) || hub_str_eq(name, "int32_t" as Ptr):
+        return 4
+    when hub_str_eq(name, "I64" as Ptr) || hub_str_eq(name, "U64" as Ptr) || hub_str_eq(name, "F64" as Ptr) || hub_str_eq(name, "double" as Ptr) || hub_str_eq(name, "long" as Ptr) || hub_str_eq(name, "size_t" as Ptr) || hub_str_eq(name, "uint64_t" as Ptr) || hub_str_eq(name, "int64_t" as Ptr) || hub_str_eq(name, "Ptr" as Ptr) || hub_str_eq(name, "string" as Ptr):
+        return 8
+    return 0
+
+fn ls_preprocess() -> Void:
+    when LS_LEN <= 0:
+        return
+    let dst: Ptr = ptr_calloc((LS_LEN as U64) + 8, 1)
+    let nm: Ptr = ptr_calloc(32, 1)    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= LS_LEN:
+            break
+        when sz_head(i):
+            let j: I32 = i + 7
+            let d: I32 = 1
+            loop:
+                when j >= LS_LEN:
+                    break
+                let cj: I32 = ptr_read_u8(ptr_add(LS_SRC, j)) as I32
+                when cj == 40:
+                    d = d + 1
+                when cj == 41:
+                    d = d - 1
+                    when d == 0:
+                        break
+                j = j + 1
+            when j < LS_LEN:
+                let nb: I32 = 0
+                let is_ptr: Bool = false
+                let k: I32 = i + 7
+                loop:
+                    when k >= j || nb >= 31:
+                        break
+                    let kc: I32 = ptr_read_u8(ptr_add(LS_SRC, k)) as I32
+                    when kc == 32 || kc == 9:
+                        k = k + 1
+                        continue
+                    when kc == 42:
+                        is_ptr = true
+                        k = k + 1
+                        continue
+                    ptr_write_u8(ptr_add(nm, nb), kc as U8)
+                    nb = nb + 1
+                    k = k + 1
+                ptr_write_u8(ptr_add(nm, nb), 0)
+                let size: I32 = sz_name_lookup(nm)
+                when size > 0:
+                    when is_ptr:
+                        size = 8
+                    ptr_write_u8(ptr_add(dst, w), ((48 + (size as U64)) as U8))
+                    w = w + 1
+                    i = j + 1
+                    continue
+        ptr_write_u8(ptr_add(dst, w), ptr_read_u8(ptr_add(LS_SRC, i)))
+        w = w + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(dst, w), 0)
+    ptr_free(LS_SRC)
+    LS_SRC = dst
+    LS_LEN = w
+    ptr_free(nm)
+
+# ----------------------------------------------------------------
+# 二、空白与注释
+# ----------------------------------------------------------------
+
+fn skip_spaces() -> Void:
+    loop:
+        when peek() != 32:
+            break
+        adv()
+    when peek() == 9:
+        adv()
+
+fn skip_comment() -> Void:
+    loop:
+        when peek() == 10 || peek() == 0:
+            break
+        adv()
+
+# ----------------------------------------------------------------
+# 三、关键字查表（20 个）
+# ----------------------------------------------------------------
+
+fn kw_code(name: Ptr) -> I32:
+    when hub_str_eq(name, "let" as Ptr):
+        return T_LET
+    when hub_str_eq(name, "fn" as Ptr):
+        return T_FN
+    when hub_str_eq(name, "view" as Ptr):
+        return T_VIEW
+    when hub_str_eq(name, "import" as Ptr):
+        return T_IMPORT
+    when hub_str_eq(name, "extern" as Ptr):
+        return T_EXTERN
+    when hub_str_eq(name, "const" as Ptr):
+        return T_CONST
+    when hub_str_eq(name, "false" as Ptr):
+        return T_FALSE
+    when hub_str_eq(name, "as" as Ptr):
+        return T_AS
+    when hub_str_eq(name, "when" as Ptr):
+        return T_WHEN
+    when hub_str_eq(name, "else" as Ptr):
+        return T_ELSE
+    when hub_str_eq(name, "trap" as Ptr):
+        return T_TRAP
+    when hub_str_eq(name, "true" as Ptr):
+        return T_TRUE
+    when hub_str_eq(name, "null" as Ptr):
+        return T_NULL
+    when hub_str_eq(name, "loop" as Ptr):
+        return T_LOOP
+    when hub_str_eq(name, "break" as Ptr):
+        return T_BREAK
+    when hub_str_eq(name, "continue" as Ptr):
+        return T_CONTINUE
+    when hub_str_eq(name, "return" as Ptr):
+        return T_RETURN
+    when hub_str_eq(name, "sizeof" as Ptr):
+        return T_SIZEOF
+    when hub_str_eq(name, "offset_of" as Ptr):
+        return T_OFFSET_OF
+    when hub_str_eq(name, "static_assert" as Ptr):
+        return T_STATIC_ASSERT
+    return T_IDENT
+
+# ----------------------------------------------------------------
+# 四、词法单元
+# ----------------------------------------------------------------
+
+fn read_ident() -> I32:
+    buf_reset()
+    loop:
+        when !(is_alnum(peek()) || peek() == 95):
+            break
+        buf_put(adv())
+    buf_term()
+    return kw_code(LEX_BUF)
+
+fn read_number() -> I32:
+    buf_reset()
+    let is_float: Bool = false
+    when peek() == 48:
+        buf_put(adv())
+    when peek() == 120:
+        buf_put(adv())
+        loop:
+            when !is_xdigit(peek()):
+                break
+            buf_put(adv())
+        let in_sfx: Bool = false
+        loop:
+            let c: I32 = peek()
+            when c == 117 || c == 85 || c == 108 || c == 76:
+                adv()
+                in_sfx = true
+                continue
+            when in_sfx && is_xdigit(c):
+                adv()
+                continue
+            break
+    else:
+        loop:
+            when !is_digit(peek()):
+                break
+            buf_put(adv())
+        when peek() == 46 && !is_float:
+            is_float = true
+            buf_put(adv())
+            loop:
+                when !is_digit(peek()):
+                    break
+                buf_put(adv())
+            when peek() == 102 || peek() == 70:
+                buf_put(adv())
+    let in_sfx: Bool = false
+    loop:
+        let c2: I32 = peek()
+        when c2 == 117 || c2 == 85 || c2 == 108 || c2 == 76:
+            adv()
+            in_sfx = true
+            continue
+        when in_sfx && is_digit(c2):
+            adv()
+            continue
+        break
+    when is_float:
+        return T_FLOAT
+    return T_INTEGER
+
+fn read_string() -> I32:
+    buf_reset()
+    adv()
+    loop:
+        when peek() == 34 || peek() == 0 || peek() == 10:
+            break
+        when peek() == 92:
+            adv()
+            let e: I32 = adv()
+            when e == 110:
+                buf_put(10)
+            else when e == 116:
+                buf_put(9)
+            else when e == 114:
+                buf_put(13)
+            else when e == 92:
+                buf_put(92)
+            else when e == 34:
+                buf_put(34)
+            else when e == 48:
+                buf_put(0)
+            else:
+                buf_put(e)
+        else:
+            buf_put(adv())
+    when peek() == 34:
+        adv()
+    return T_STRING
+
+# ----------------------------------------------------------------
+# 五、主循环：lex_next
+# ----------------------------------------------------------------
+
+fn lex_next() -> I32:
+    skip_spaces()
+    LS_TOKCOL = LS_COL
+    let c: I32 = peek()
+    when c == 92 && peek2() == 10:
+        adv()
+        adv()
+        LS_LINE = LS_LINE + 1
+        LS_COL = 1
+        return lex_next()
+    when c == 0:
+        return T_EOF
+    when c == 10:
+        adv()
+        LS_LINE = LS_LINE + 1
+        LS_COL = 1
+        loop:
+            skip_spaces()
+            when peek() == 35:
+                skip_comment()
+            when peek() == 10:
+                adv()
+                LS_LINE = LS_LINE + 1
+                LS_COL = 1
+                continue
+            break
+        LS_TOKCOL = LS_COL
+        when peek() == 0:
+            return T_EOF
+        buf_reset()
+        return T_NEWLINE
+    when c == 35:
+        skip_comment()
+        return lex_next()
+    when is_alpha(c) || c == 95:
+        return read_ident()
+    when is_digit(c):
+        return read_number()
+    when c == 34:
+        return read_string()
+    when c == 91:
+        adv()
+        return lex_ret1(T_LBRACKET, 91)
+    when c == 43:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_PLUS, 43)
+    when c == 42:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_STAR, 42)
+    when c == 37:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_PERCENT, 37)
+    when c == 40:
+        adv()
+        return lex_ret1(T_LPAREN, 40)
+    when c == 41:
+        adv()
+        return lex_ret1(T_RPAREN, 41)
+    when c == 93:
+        adv()
+        return lex_ret1(T_RBRACKET, 93)
+    when c == 44:
+        adv()
+        return lex_ret1(T_COMMA, 44)
+    when c == 123:
+        adv()
+        return lex_ret1(T_LBRACE, 123)
+    when c == 125:
+        adv()
+        return lex_ret1(T_RBRACE, 125)
+    when c == 59:
+        adv()
+        return lex_ret1(T_SEMICOLON, 59)
+    when c == 64:
+        adv()
+        return lex_ret1(T_AT, 64)
+    when c == 94:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_BIT_XOR, 94)
+    when c == 45:
+        adv()
+        when peek() == 62:
+            adv()
+            return lex_ret2(T_ARROW, 45, 62)
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_MINUS, 45)
+    when c == 47:
+        adv()
+        when peek() == 47:
+            skip_comment()
+            return lex_next()
+        when peek() == 42:
+            adv()
+            loop:
+                when peek() == 0:
+                    break
+                when peek() == 42 && peek2() == 47:
+                    adv()
+                    adv()
+                    break
+                adv()
+            return lex_next()
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_SLASH, 47)
+    when c == 61:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret2(T_EQ, 61, 61)
+        return lex_ret1(T_ASSIGN, 61)
+    when c == 33:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret2(T_NE, 33, 61)
+        return lex_ret1(T_NOT, 33)
+    when c == 60:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret2(T_LE, 60, 61)
+        when peek() == 60:
+            adv()
+            return lex_ret2(T_SHL, 60, 60)
+        return lex_ret1(T_LT, 60)
+    when c == 62:
+        adv()
+        when peek() == 61:
+            adv()
+            return lex_ret2(T_GE, 62, 61)
+        when peek() == 62:
+            adv()
+            return lex_ret2(T_SHR, 62, 62)
+        return lex_ret1(T_GT, 62)
+    when c == 38:
+        adv()
+        when peek() == 38:
+            adv()
+            return lex_ret2(T_AND, 38, 38)
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_BIT_AND, 38)
+    when c == 124:
+        adv()
+        when peek() == 124:
+            adv()
+            return lex_ret2(T_OR, 124, 124)
+        when peek() == 61:
+            adv()
+            return lex_ret1(T_ASSIGN, 61)
+        return lex_ret1(T_BIT_OR, 124)
+    when c == 46:
+        adv()
+        when peek() == 46:
+            adv()
+            when peek() == 46:
+                adv()
+                return lex_ret3(T_VARIADIC, 46, 46, 46)
+            return T_ERROR
+        return lex_ret1(T_DOT, 46)
+    when c == 58:
+        adv()
+        when peek() == 58:
+            adv()
+            return T_ERROR
+        return lex_ret1(T_COLON, 58)
+    when c == 39 || c == 63:
+        adv()
+        return T_ERROR
+    adv()
+    return T_ERROR
+
+# ----------------------------------------------------------------
+# 六、装载入口：读文件 → 预展开 → 复位状态
+# ----------------------------------------------------------------
+
+fn bs_lex_open(path: Ptr) -> I32:
+    let src: string = hub_readfile(path as Ptr)
+    let sp: Ptr = src as Ptr
+    when sp == 0:
+        return 1
+    ptr_free(LS_SRC)
+    LS_SRC = sp
+    LS_LEN = hub_strlen(sp)
+    LS_POS = 0
+    LS_LINE = 1
+    LS_COL = 1
+    ls_preprocess()
+    ls_ensure_buf()
+    return 0
+
+# 字符串源装载：拷贝入自有缓冲（与文件装载同一预处理/复位语义）
+fn bs_lex_text(text: Ptr) -> I32:
+    when text == 0:
+        return 1
+    let n: I32 = hub_strlen(text)
+    let sp: Ptr = ptr_calloc((n as U64) + 8, 1)
+    ptr_memcpy(sp, text, n as U64)
+    ptr_free(LS_SRC)
+    LS_SRC = sp
+    LS_LEN = n
+    LS_POS = 0
+    LS_LINE = 1
+    LS_COL = 1
+    ls_preprocess()
+    ls_ensure_buf()
+    return 0

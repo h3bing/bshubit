@@ -1,0 +1,185 @@
+# ================================================================
+# @title: NetCommon — 网络公共层
+# @layer: L4-domain/network
+# @category: common
+# @description: 行协议模块共用能力：TCP 连接建立/关闭、完整发送、CRLF 行读取/发送。
+#               收敛 hub_pop3/hub_ftp/hub_smtp/hub_imap 各自重复实现的收发逻辑。
+# @related: core.bs, L1-base/hub_ptr.bs
+# @ai_keywords: 网络, 公共层, TCP, 行协议, CRLF, net_common
+# @usage: sock = net_connect_tcp("host", 110) 后 net_send_line / net_recv_line 操作
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+# ----------------------------------------------------------------
+# 一、TCP 连接建立
+# 算法：socket → 填充 sockaddr_in（AF_INET + 大端端口）→ 域名解析 → connect
+# POP3/FTP/SMTP/IMAP 原实现逐行相同，收敛为一份
+# ----------------------------------------------------------------
+
+# 建立 TCP 连接：返回 socket fd，失败返回 -1
+fn net_connect_tcp(host: string, port: I32) -> I32:
+    when host == null:
+        return -1
+    let sock: I32 = hub_socket(2, 1, 0)  # AF_INET, SOCK_STREAM
+    when sock < 0:
+        return -1
+    let addr: Ptr = ptr_alloc(16 as U64)
+    when addr == null:
+        hub_sys_close(sock)
+        return -1
+    # 使用统一的地址解析工具函数填充 sockaddr_in
+    when net_resolve_sockaddr(host, port, addr) != 0:
+        ptr_free(addr)
+        hub_sys_close(sock)
+        return -1
+    let ret: I32 = hub_connect_timeout(sock, addr, 16 as U32, 0)
+    ptr_free(addr)
+    when ret < 0:
+        hub_sys_close(sock)
+        return -1
+    return sock
+
+# 关闭连接
+fn net_close(sock: I32) -> Void:
+    when sock >= 0:
+        hub_sys_close(sock)
+
+# ----------------------------------------------------------------
+# 二、发送
+# ----------------------------------------------------------------
+
+# 完整发送：把 data 的全部 len 字节发出，失败返回 false
+fn net_send_all(sock: I32, data: Ptr, len: I32) -> Bool:
+    when data == null || len <= 0:
+        return false
+    let off: I32 = 0
+    loop:
+        when off >= len:
+            return true
+        let n: I32 = hub_send(sock, ptr_add(data, off as I32), (len - off) as U64, 0)
+        when n <= 0:
+            return false
+        off = off + n
+    return false
+
+# 发送一行命令：cmd + "\r\n"，返回是否成功
+fn net_send_line(sock: I32, cmd: string) -> Bool:
+    when cmd == null:
+        return false
+    let cmd_len: I32 = hub_bytes(cmd)
+    let buf: Ptr = ptr_alloc((cmd_len + 4) as U64)
+    when buf == null:
+        return false
+    ptr_memcpy(buf, cmd, cmd_len as U64)
+    ptr_memcpy(ptr_add(buf, cmd_len as I32), "\r\n", 2 as U64)
+    let ok: Bool = net_send_all(sock, buf, cmd_len + 2)
+    ptr_free(buf)
+    return ok
+
+# ----------------------------------------------------------------
+# 三、行读取
+# 算法：逐字节接收直到 \n；若行尾为 \r\n 则剥离 \r；
+# 追加 '\0' 终止符；返回写入 buf 的字节数（不含终止符），
+# 连接关闭或缓冲区不足返回 -1
+# ----------------------------------------------------------------
+
+fn net_recv_line(sock: I32, buf: Ptr, cap: I32) -> I32:
+    when buf == null || cap <= 0:
+        return -1
+    let pos: I32 = 0
+    loop:
+        when pos >= cap - 1:
+            return -1
+        let n: I32 = hub_recv(sock, ptr_add(buf, pos as I32), 1 as U64, 0)
+        when n <= 0:
+            when pos == 0:
+                return -1
+            break
+        when ptr_read_u8(ptr_add(buf, pos as I32)) == 10:  # \n
+            break
+        pos = pos + 1
+    # 剥离行尾 \r（CRLF 行协议约定）
+    when pos > 0:
+        when ptr_read_u8(ptr_add(buf, (pos - 1) as I32)) == 13:  # \r
+            pos = pos - 1
+    ptr_write_u8(ptr_add(buf, pos as I32), 0)
+    return pos
+
+# 完整接收：从套接字循环读取直到读满 len 字节或对端关闭，
+# 返回实际读取的字节数（不足 len 表示连接已关闭）
+fn net_recv_all(sock: I32, buf: Ptr, len: I32) -> I32:
+    when buf == null || len <= 0:
+        return -1
+    let off: I32 = 0
+    loop:
+        when off >= len:
+            return off
+        let n: I32 = hub_recv(sock, ptr_add(buf, off as I32), (len - off) as U64, 0)
+        when n <= 0:
+            when off == 0:
+                return -1
+            return off
+        off = off + n
+    return off
+
+# ----------------------------------------------------------------
+# 三、统一地址解析与连接工具（方案 C 下沉运行时逻辑）
+# 将原本重复在各模块中的域名解析 + sockaddr_in 构造逻辑收敛到本处
+# ----------------------------------------------------------------
+# 解析主机名为二进制网络序 IP，并填充 sockaddr_in
+# 返回 0 成功，-1 失败；成功时 addr 已填好 AF_INET + 端口 + IP
+fn net_resolve_sockaddr(host: string, port: I32, addr: Ptr) -> I32:
+    when host == null || addr == null:
+        return -1
+    ptr_write_i16(addr, 2)  # AF_INET
+    let port_be: U16 = hub_htons(port as U16)
+    ptr_write_u16(ptr_add(addr, 2 as I32), port_be)
+    # 解析域名：先获取 IP 字符串，再用 hub_inet_addr 转换为二进制网络序 IP
+    let ip_str: Ptr = ptr_calloc(64, 1)
+    when ip_str == null:
+        return -1
+    let resolved: I32 = hub_gethostbyname(host, ip_str, 64 as U64)
+    when resolved < 0:
+        ptr_free(ip_str)
+        return -1
+    let ip_bin: U32 = hub_inet_addr(ip_str)
+    ptr_write_u32(ptr_add(addr, 4 as I32), ip_bin)
+    ptr_free(ip_str)
+    return 0
+
+# ----------------------------------------------------------------
+# 四、TCP 服务端工具（BS 层封装 bind/listen/accept）
+# 将 WebSocket 等服务端的监听建站逻辑收敛到公共层，消除重复
+# ----------------------------------------------------------------
+# 创建并监听 TCP 服务端：socket + SO_REUSEADDR + bind + listen
+# 返回监听 socket fd，失败返回 -1
+fn net_listen_tcp(port: I32) -> I32:
+    let sock: I32 = hub_socket(2, 1, 0)  # AF_INET, SOCK_STREAM
+    when sock < 0:
+        return -1
+    # SO_REUSEADDR 允许端口快速重用
+    let opt: I32 = 1
+    hub_setsockopt(sock, 1, 2, &opt as Ptr, 4)
+    let addr: Ptr = ptr_alloc(16 as U64)
+    ptr_memset(addr, 0, 16 as U64)
+    ptr_write_i16(addr, 2)  # AF_INET
+    let port_be: U16 = hub_htons(port as U16)
+    ptr_write_u16(ptr_add(addr, 2 as I32), port_be)
+    ptr_write_u32(ptr_add(addr, 4 as I32), 0)  # INADDR_ANY
+    let ret: I32 = hub_bind(sock, addr, 16 as U32)
+    ptr_free(addr)
+    when ret < 0:
+        hub_sys_close(sock)
+        return -1
+    when hub_listen(sock, 128) < 0:
+        hub_sys_close(sock)
+        return -1
+    return sock
+# 接受一个客户端连接：返回客户端 fd，失败返回 -1
+fn net_accept_client(server_sock: I32) -> I32:
+    when server_sock < 0:
+        return -1
+    let client_sock: I32 = hub_accept(server_sock, null, null)
+    return client_sock

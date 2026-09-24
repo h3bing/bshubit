@@ -1,0 +1,331 @@
+# ================================================================
+# @title: XML 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: XML ↔ IR 双向转换：元素/属性/文本解析，同名兄弟并入 SEQ；编码侧按插入序输出（规范 §10.6）。元素 = MAP 节点，保留键 #name（标签名）/#text（文本）/#selfclosed（自闭合），其余字符串值为属性或子元素
+# @related: core.bs, L2-structure/hub_ir.bs, codec_registry.bs
+# @ai_keywords: hub, xml, 编解码, 标记, 文档, ir
+# @usage: codec_register(xml_codec()) 后 codec_decode("xml", data, n) 返回 HubIrModel 信封
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+let X_SRC: Ptr = 0 as Ptr
+let X_POS: I32 = 0
+let X_LEN: I32 = 0
+
+fn x_cur() -> I32:
+    when X_POS >= X_LEN:
+        return 0
+    return hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)) as I32
+
+# 跳过空白、注释与处理指令
+fn x_skip_meta():
+    loop:
+        when X_POS >= X_LEN:
+            return
+        let c: I32 = x_cur()
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            X_POS = X_POS + 1
+            continue
+        when c == 60 && X_POS + 3 < X_LEN:
+            # <!-- 注释
+            when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 33 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 2)) == 45:
+                X_POS = X_POS + 4
+                loop:
+                    when X_POS + 2 >= X_LEN:
+                        return
+                    when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)) == 45 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 45 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 2)) == 62:
+                        X_POS = X_POS + 3
+                        break
+                    X_POS = X_POS + 1
+                continue
+            # <? 处理指令
+            when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 63:
+                X_POS = X_POS + 2
+                loop:
+                    when X_POS + 1 >= X_LEN:
+                        return
+                    when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)) == 63 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 62:
+                        X_POS = X_POS + 2
+                        break
+                    X_POS = X_POS + 1
+                continue
+        return
+
+# 实体还原：&lt; &gt; &amp; 逐段拷贝
+fn x_text_decode(s: Ptr, n: I32) -> Ptr:
+    let out: Ptr = hub_calloc((n + 1) as U64, 1)
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 3 < n:
+            # 尝试两类短实体
+            when hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 108 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 116 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 59:
+                hub_ptr_write_u8(hub_ptr_add(out, w), 60)
+                w = w + 1
+                i = i + 4
+                continue
+            when hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 103 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 116 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 59:
+                hub_ptr_write_u8(hub_ptr_add(out, w), 62)
+                w = w + 1
+                i = i + 4
+                continue
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 4 < n && hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 97 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 109 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 112 && hub_ptr_read_u8(hub_ptr_add(s, i + 4)) == 59:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 38)
+            w = w + 1
+            i = i + 5
+            continue
+        hub_ptr_write_u8(hub_ptr_add(out, w), hub_ptr_read_u8(hub_ptr_add(s, i)))
+        w = w + 1
+        i = i + 1
+    return out
+
+# 读到 <（或可选的第二终止符 stop，0 表示无）为止的文本段
+fn x_read_text(stop: I32) -> Ptr:
+    let raw: Ptr = hub_calloc((X_LEN - X_POS + 1) as U64, 1)
+    let w: I32 = 0
+    loop:
+        when X_POS >= X_LEN:
+            break
+        when x_cur() == 60:
+            break
+        when stop != 0 && x_cur() == stop:
+            break
+        hub_ptr_write_u8(hub_ptr_add(raw, w), x_cur() as U8)
+        w = w + 1
+        X_POS = X_POS + 1
+    let out: Ptr = x_text_decode(raw, w)
+    hub_free(raw)
+    return out
+
+# 读元素名或属性名
+fn x_read_name() -> Ptr:
+    let buf: Ptr = hub_calloc(128, 1)
+    let w: I32 = 0
+    loop:
+        when X_POS >= X_LEN:
+            break
+        let c: I32 = x_cur()
+        when c == 32 || c == 62 || c == 47 || c == 9 || c == 10 || c == 13 || c == 61:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        X_POS = X_POS + 1
+    return buf
+
+# 在 MAP 的 PAIR 子代中按键名找值句柄；未命中返回 0
+fn x_find_child(a: Ptr, h: U64, key: Ptr) -> U64:
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pair: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            when hub_str_eq(ir_text_of(a, ir_child_at(a, pair, 0)), key):
+                return ir_child_at(a, pair, 1)
+        i = i + 1
+    return 0 as U64
+
+# 追加键值：同名已有单值 → 转 SEQ 收集；同名已是 SEQ → 直挂
+fn x_put_child(a: Ptr, h: U64, key: Ptr, value: U64):
+    let exist: U64 = x_find_child(a, h, key)
+    when exist == 0 as U64:
+        let p0: U64 = ir_pair(a, key, value)
+        ir_append_child(a, h, p0)
+        return
+    when ir_kind(a, exist) == IR_KIND_SEQ:
+        ir_append_child(a, exist, value)
+        return
+    let seq: U64 = ir_seq(a)
+    ir_append_child(a, seq, exist)
+    ir_append_child(a, seq, value)
+    let p1: U64 = ir_pair(a, key, seq)
+    ir_append_child(a, h, p1)
+
+# 属性值节点标签：编码侧据此把键值渲染进开标签而非子元素
+const X_TAG_ATTR: U16 = 1
+
+# 解析一个元素：返回 MAP 句柄；属性/子元素按出现序入 MAP，文本末位入 #text
+fn x_parse_element(a: Ptr, name: Ptr) -> U64:
+    let h: U64 = ir_map(a)
+    let pn: U64 = ir_pair(a, "#name", ir_text(a, name))
+    ir_append_child(a, h, pn)
+    # 元素名后可有空白（属性未紧跟时先跳过，与子元素路径同法）
+    loop:
+        when x_cur() == 32 || x_cur() == 9 || x_cur() == 10 || x_cur() == 13:
+            X_POS = X_POS + 1
+        else:
+            break
+    x_skip_meta()
+    # 属性区：直到 > 或 />
+    loop:
+        when X_POS >= X_LEN:
+            break
+        let c: I32 = x_cur()
+        when c == 62:
+            X_POS = X_POS + 1
+            break
+        when c == 47 && X_POS + 1 < X_LEN && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 62:
+            # 自闭合
+            X_POS = X_POS + 2
+            let ps: U64 = ir_pair(a, "#selfclosed", ir_bool(a, true))
+            ir_append_child(a, h, ps)
+            return h
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            X_POS = X_POS + 1
+            continue
+        let an: Ptr = x_read_name()
+        when x_cur() == 61:
+            X_POS = X_POS + 1
+            when x_cur() == 34:
+                X_POS = X_POS + 1
+                let av: Ptr = x_read_text(34)
+                let vh: U64 = ir_text(a, av)
+                ir_set_tag(a, vh, X_TAG_ATTR)
+                let pa: U64 = ir_pair(a, an, vh)
+                ir_append_child(a, h, pa)
+                when x_cur() == 34:
+                    X_POS = X_POS + 1
+                continue
+        hub_free(an)
+    # 子内容：文本与子元素
+    let text: Ptr = 0 as Ptr
+    loop:
+        when X_POS >= X_LEN:
+            break
+        x_skip_meta()
+        when x_cur() != 60:
+            text = x_read_text(0)
+            continue
+        # 闭标签检查
+        when X_POS + 1 < X_LEN && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 47:
+            X_POS = X_POS + 2
+            let cn: Ptr = x_read_name()
+            hub_free(cn)
+            when x_cur() == 62:
+                X_POS = X_POS + 1
+            break
+        # 子元素
+        X_POS = X_POS + 1
+        let en: Ptr = x_read_name()
+        let child: U64 = x_parse_element(a, en)
+        x_put_child(a, h, en, child)
+    when text != 0:
+        let pt: U64 = ir_pair(a, "#text", ir_text(a, text))
+        ir_append_child(a, h, pt)
+    return h
+
+fn xml_decode(data: Ptr, n: I32) -> Ptr:
+    X_SRC = data
+    X_POS = 0
+    X_LEN = n
+    x_skip_meta()
+    when x_cur() != 60:
+        return 0 as Ptr
+    X_POS = X_POS + 1
+    let name: Ptr = x_read_name()
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = x_parse_element(a, name)
+    ir_set_root(a, root)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 编码：IR 元素树 → XML（#name 为标签名，#text 为文本，MAP/SEQ 为子元素）
+# ----------------------------------------------------------------
+
+fn x_puts(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 值节点：MAP → 元素；SEQ → 逐项；其余文本直写
+fn x_enc_value(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        x_enc_element(out, a, h)
+        return
+    when k == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            x_enc_value(out, a, ir_child_at(a, h, i))
+            i = i + 1
+        return
+    when k == IR_KIND_INT:
+        x_puts(out, hub_string64(ir_int_of(a, h)))
+        return
+    x_puts(out, ir_text_of(a, h))
+
+# 元素节点：开标签 → 子元素（插入序） → #text → 闭标签
+fn x_enc_element(out: HubSlice, a: Ptr, h: U64):
+    let name: Ptr = ir_text_of(a, x_find_child(a, h, "#name"))
+    when name == 0 as Ptr:
+        x_puts(out, "<element>")
+    else:
+        slice_wbyte(out, 0x3C)
+        x_puts(out, name)
+    # 属性（tag=attr）以键="值"内联进开标签
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pair: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            let vk: U64 = ir_child_at(a, pair, 1)
+            when ir_tag(a, vk) == X_TAG_ATTR:
+                slice_wbyte(out, 0x20)
+                x_puts(out, ir_text_of(a, ir_child_at(a, pair, 0)))
+                slice_wbyte(out, 0x3D)
+                slice_wbyte(out, 0x22)
+                x_puts(out, ir_text_of(a, vk))
+                slice_wbyte(out, 0x22)
+        i = i + 1
+    slice_wbyte(out, 0x3E)
+    # 子元素（非属性、非保留键）
+    let j: I32 = 0
+    loop:
+        when j >= n:
+            break
+        let pair: U64 = ir_child_at(a, h, j)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            let key: Ptr = ir_text_of(a, ir_child_at(a, pair, 0))
+            let vk: U64 = ir_child_at(a, pair, 1)
+            when ir_tag(a, vk) != X_TAG_ATTR && hub_str_eq(key, "#name") == false && hub_str_eq(key, "#text") == false && hub_str_eq(key, "#selfclosed") == false:
+                x_enc_value(out, a, vk)
+        j = j + 1
+    let tv: U64 = x_find_child(a, h, "#text")
+    when tv != 0 as U64:
+        x_puts(out, ir_text_of(a, tv))
+    when name == 0 as Ptr:
+        x_puts(out, "</element>")
+    else:
+        slice_wbyte(out, 0x3C)
+        slice_wbyte(out, 0x2F)
+        x_puts(out, name)
+        slice_wbyte(out, 0x3E)
+
+fn xml_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) == HUB_IR_MODEL:
+        x_enc_element(out, ir_model_arena(hub), ir_model_root(hub))
+    return out
+
+fn xml_codec() -> Codec:
+    return codec_create("xml", "xml", "xml", xml_decode, xml_encode)

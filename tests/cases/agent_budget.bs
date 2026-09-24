@@ -1,0 +1,353 @@
+# ================================================================
+# @title: agent_budget 门禁 — 预算护栏（跑光是事实，事实得说出口）
+# @layer: tests
+# @category: test
+# @description: 分格钉住 turns / tokens / 墙钟 / compile 四类额度的耗尽现场：各自的负码、
+#   先见底的那一格、轮末那句「额度已尽」、超额的如实读数（3/2 而不夹回 2/2）、
+#   编译额度以工具结果而非中断形式回报，以及那句话真的进了下一轮的请求
+# @related: L6-app/agent/tool_ctx.bs, L6-app/agent/orchestrator.bs, L6-app/agent/tool_guard.bs
+# @ai_keywords: 测试, 预算, budget, 额度, 耗尽, 墙钟, compile, agent
+# @usage: bash tests/run.sh agent_budget
+# @complexity: high
+# ================================================================
+#
+# 额度这本账从前只有一处「说出口」的地方：守卫那两句理由。轮顶与 orch_ask 拿到
+# BUDGET_ERR_EXHAUST 就直接 return，日志断在模型上一轮的半截话上，宿主也只知道「-21」
+# —— 而 -21 既可能是轮次跑光（该加额度重跑），也可能是 token 跑光（该去裁提示词）。
+# 本例钉的就是这两件事：轮末补一句点名格数的收尾，和一个谁都能读的 budget_spent_kind。
+#
+# 每格单独一档，是因为「先见底的是哪格」由查表顺序说了算：只钉 turns 一档的话，
+# 把 tokens 那一行删掉本例照样绿。墙钟不回 -21 而回 -22，为的是宿主能把「等太久」
+# 和「次数花光」分派给不同处置（前者该继续等，后者该收尾）。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/session.bs"
+import "L6-app/agent/orchestrator.bs"
+import "L6-app/agent/agent_host.bs"
+
+const GWS = "/tmp/bsh_agent_budget"
+const NOTE = "/tmp/bsh_agent_budget/note.txt"
+const GOODBS = "/tmp/bsh_agent_budget/good.bs"
+const SPENT = "额度已尽"
+
+# 每轮一次 read：token 10+5=15，轮次与工具次数各加一，永不主动收口 ——
+# 这样「停下来」的原因只剩额度一个，读数才有唯一解释
+const R_READ = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"k1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}"
+const R_DONE = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"读到了。\"},\"finish_reason\":\"stop\"}]}"
+const A_READ = "{\\\"path\\\":\\\"note.txt\\\"}"
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+let G_EP: Ptr = 0 as Ptr
+let ROOT: Ptr = 0 as Ptr
+let REQ_N: I32 = 0
+let REQ_LAST: Ptr = 0 as Ptr
+let G_STOP: I32 = 0
+let G_SES: Ptr = 0 as Ptr
+let G_CTX: Ptr = 0 as Ptr
+let G_BUDGET: Ptr = 0 as Ptr
+let G_LOG: Ptr = 0 as Ptr
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_println(hub_format("FAIL id=%d" as Ptr, id) as Ptr)
+    return
+
+fn yes(c: Bool) -> I32:
+    when c:
+        return 1
+    return 0
+
+fn log_count(needle: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            return n
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, needle) >= 0:
+                n = n + 1
+        cur = v.next
+    return n
+
+# 最后一条记录：那句收尾必须压在轮末 —— 压在中间等于模型下一轮读不到它。
+# 顺带钉住「以 user 身份说」：额度用尽是系统在向模型交代，不是冒充模型讲过的话
+fn log_tail_has(needle: Ptr) -> I32:
+    let last: Ptr = 0 as Ptr
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            break
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            last = v.content
+        cur = v.next
+    when last == 0:
+        return 0
+    when hub_text_find(last, needle) < 0:
+        return 0
+    return 1
+
+fn log_tail_is_user() -> I32:
+    let role: I32 = 0
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            break
+        let v: MsgRecord = *(cur as *MsgRecord)
+        role = v.role as I32
+        cur = v.next
+    when role == MSG_ROLE_USER as I32:
+        return 1
+    return 0
+
+# 四格的读与写共用同一套格号（0 turns / 1 compiles / 2 tools / 3 tokens）：
+# 两套 helper 各排各的号，同一个字面量 2 就变成两个意思，读代码的人只能靠猜
+const SLOT_TURNS: I32 = 0
+const SLOT_COMPILES: I32 = 1
+const SLOT_TOOLS: I32 = 2
+const SLOT_TOKENS: I32 = 3
+
+# 只改额度那一格的上限：预算是一整块视图，写回走视图赋值而不抄偏移
+fn set_cap(b: Ptr, slot: I32, v: I32):
+    let lb: LoopBudget = *(b as *LoopBudget)
+    when slot == SLOT_TURNS:
+        lb.max_turns = v
+    when slot == SLOT_COMPILES:
+        lb.max_compiles = v
+    when slot == SLOT_TOOLS:
+        lb.max_tool_calls = v
+    when slot == SLOT_TOKENS:
+        lb.tokens_cap = v
+    *(b as *LoopBudget) = lb
+    return
+
+# 同一格号的已用量读数
+fn used(b: Ptr, slot: I32) -> I32:
+    let lb: LoopBudget = *(b as *LoopBudget)
+    when slot == SLOT_TURNS:
+        return lb.turns_used
+    when slot == SLOT_COMPILES:
+        return lb.compiles_used
+    when slot == SLOT_TOOLS:
+        return lb.tool_calls_used
+    when slot == SLOT_TOKENS:
+        return lb.tokens_used
+    return 0
+
+# ----------------------------------------------------------------
+# 假传输：G_STOP=0 一直交工具调用，G_STOP=1 交收口句
+# ----------------------------------------------------------------
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    REQ_N = REQ_N + 1
+    tool_heap_free(REQ_LAST)
+    REQ_LAST = tool_heap_dup_text(req)
+    let body: Ptr = 0 as Ptr
+    when G_STOP != 0:
+        body = hub_format("%s" as Ptr, R_DONE as Ptr)
+    else:
+        body = hub_format(R_READ as Ptr, A_READ as Ptr)
+    *(out as *Ptr) = tool_heap_dup_text(body)
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+# ----------------------------------------------------------------
+# 一档一套：新会话 + 新 ctx + 新预算；跑完由 case_free 全量回收
+# ----------------------------------------------------------------
+
+fn case_new(id: Ptr) -> I32:
+    G_SES = session_new("alice" as Ptr, id, GWS as Ptr)
+    when G_SES == 0:
+        return 0
+    G_BUDGET = tool_budget_default()
+    G_CTX = tool_ctx_create(GWS as Ptr, G_SES, "alice" as Ptr, G_BUDGET)
+    when G_CTX == 0:
+        return 0
+    G_LOG = session_log(G_SES)
+    msg_log_push(G_LOG, MSG_ROLE_USER, "预算测试：读 note.txt" as Ptr, 0 as Ptr)
+    return 1
+
+fn case_free():
+    tool_ctx_free(G_CTX)
+    tool_budget_free(G_BUDGET)
+    session_free(G_SES)
+    G_CTX = 0 as Ptr
+    G_BUDGET = 0 as Ptr
+    G_SES = 0 as Ptr
+    G_LOG = 0 as Ptr
+    return
+
+fn case_run(goal: U8) -> I32:
+    let cfg: Ptr = orch_cfg_new(G_CTX, G_LOG, "budget-model" as Ptr, "bmoc" as Ptr, G_EP, goal)
+    when cfg == 0:
+        return ORCH_ERR_ARG
+    let st: I32 = orch_run(cfg)
+    orch_cfg_free(cfg)
+    return st
+
+fn main() -> I32:
+    ROOT = hub_getcwd()
+    hub_mkdir(GWS as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_budget/store" as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_budget/.agent" as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_budget/.agent/tmp" as Ptr, 493)
+    # 会话盘上那份必须先清：sess_save 见「盘上行数 > 内存行数」会拒写，第二次跑就变了故事
+    hub_unlink("/tmp/bsh_agent_budget/store/alice/b6.json" as Ptr)
+    hub_writefile(hub_from_cstr(NOTE as Ptr), hub_from_cstr("一行可以被读的正文\n" as Ptr))
+    hub_writefile(hub_from_cstr(GOODBS as Ptr), hub_from_cstr("fn main() -> I32:\n    return 0\n" as Ptr))
+
+    tool_registry_init()
+    chk(llm_transport_register("bmoc" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO) == 0, 10)
+    G_EP = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+
+    # ---- 一、轮次跑光：停在轮顶，最后一步的请求根本不该发出去 ----------
+    chk(case_new("b1" as Ptr) == 1, 20)
+    set_cap(G_BUDGET, SLOT_TURNS, 2)
+    let req_pre: I32 = REQ_N
+    chk(case_run(GOAL_READ) == BUDGET_ERR_EXHAUST, 21)
+    # 上限 2：第 1、2 轮各发一请求，第 3 轮记账时撞上限即停 —— 多发那一请求就是多花一次网络
+    chk(REQ_N - req_pre == 2, 22)
+    chk(used(G_BUDGET, SLOT_TURNS) == 3, 23)
+    chk(budget_spent_kind(G_BUDGET) == BUDGET_TURN as I32, 24)
+    chk(log_count(SPENT as Ptr) == 1, 25)
+    # 如实抄成 3/2：超出多少正是模型与宿主需要知道的事实，夹回 2/2 就把它抹平了
+    chk(log_tail_has("额度已尽（turns）" as Ptr) == 1, 26)
+    chk(log_tail_has("turns=3/2" as Ptr) == 1, 27)
+    chk(log_tail_is_user() == 1, 28)
+
+    # 加额度再跑：那句收尾得**出现在下一轮的请求里**，否则它只是句自言自语
+    set_cap(G_BUDGET, SLOT_TURNS, 24)
+    G_STOP = 1
+    let rpre2: I32 = REQ_N
+    chk(case_run(GOAL_READ) == TOOL_ERR_OK, 29)
+    chk(REQ_N - rpre2 == 1, 30)
+    chk(hub_text_find(REQ_LAST, SPENT as Ptr) >= 0, 31)
+    chk(hub_text_find(REQ_LAST, "turns=3/2" as Ptr) >= 0, 32)
+    # 那句只补一次：加额度后的正常收口不该再拖一句「额度已尽」
+    chk(log_count(SPENT as Ptr) == 1, 33)
+    G_STOP = 0
+    case_free()
+
+    # ---- 二、token 跑光：同一格 -21，但要点名的是 tokens ---------------
+    # 与一档只差「哪一格先见底」，两档都在才证明 budget_spent_kind 不是照抄 turns 那一行
+    chk(case_new("b2" as Ptr) == 1, 40)
+    set_cap(G_BUDGET, SLOT_TOKENS, 20)
+    chk(case_run(GOAL_READ) == BUDGET_ERR_EXHAUST, 41)
+    chk(used(G_BUDGET, SLOT_TURNS) == 2, 42)
+    chk(used(G_BUDGET, SLOT_TOKENS) == 30, 43)
+    # 撞上限的那一轮**连工具都不许开工**：回执还没生成就 return，token 账已经记上了
+    chk(used(G_BUDGET, SLOT_TOOLS) == 1, 44)
+    chk(budget_spent_kind(G_BUDGET) == BUDGET_TOKEN as I32, 45)
+    chk(log_tail_has("额度已尽（tokens）" as Ptr) == 1, 46)
+    chk(log_tail_has("tokens=30/20" as Ptr) == 1, 47)
+    # 轮次这一格没超额，句子里就得照实是 2/24：点名一格不许顺带把别的格子说错
+    chk(log_tail_has("turns=2/24" as Ptr) == 1, 48)
+    case_free()
+
+    # ---- 三、墙钟超了：专属码 -22，且一格额度都不许多花 ----------------
+    chk(case_new("b3" as Ptr) == 1, 50)
+    let wt: LoopBudget = *(G_BUDGET as *LoopBudget)
+    wt.started_ms = hub_time_now() - 600001 as I64
+    *(G_BUDGET as *LoopBudget) = wt
+    let req_pre3: I32 = REQ_N
+    chk(case_run(GOAL_READ) == BUDGET_ERR_WALL, 51)
+    chk(REQ_N - req_pre3 == 0, 52)
+    chk(used(G_BUDGET, SLOT_TURNS) == 0, 53)
+    chk(budget_spent_kind(G_BUDGET) == BUDGET_WALL as I32, 54)
+    chk(log_tail_has("额度已尽（墙钟）" as Ptr) == 1, 55)
+    # 钟超了不等于任何一格被花掉：其余四格读数是干净的 0/上限，宿主据此判「等太久」
+    chk(log_tail_has("tokens=0/65536" as Ptr) == 1, 56)
+    chk(BUDGET_ERR_WALL != ORCH_ERR_CANCEL, 57)
+    case_free()
+
+    # ---- 四、编译额度：以工具结果回报，不打断这一轮 --------------------
+    # 内循环的裁判不能反过来把选手罚下场。这里绕开编排器直调守卫，只钉记账与那句理由
+    chk(case_new("b4" as Ptr) == 1, 60)
+    set_cap(G_BUDGET, SLOT_COMPILES, 1)
+    tool_ctx_set_cc(G_CTX, hub_format("%s/bin/bscc" as Ptr, ROOT) as Ptr)
+    let args: Ptr = tool_args_new()
+    tool_args_add(args, "path" as Ptr, "good.bs" as Ptr)
+    let r1: Ptr = tool_guard_invoke(G_CTX, "compile" as Ptr, args)
+    chk(r1 != 0, 61)
+    chk((*(r1 as *ToolResult)).code != BUDGET_ERR_EXHAUST, 62)
+    let r2: Ptr = tool_guard_invoke(G_CTX, "compile" as Ptr, args)
+    chk((*(r2 as *ToolResult)).code == BUDGET_ERR_EXHAUST, 63)
+    chk((*(r2 as *ToolResult)).ok == 0, 64)
+    chk(hub_text_find((*(r2 as *ToolResult)).data, "编译额度已耗尽" as Ptr) >= 0, 65)
+    tool_result_free(r1)
+    tool_result_free(r2)
+    tool_args_free(args)
+    chk(used(G_BUDGET, SLOT_COMPILES) == 2, 66)
+    chk(budget_spent_kind(G_BUDGET) == BUDGET_COMPILE as I32, 67)
+    # 超额只在这一格：守卫那两笔工具次数都放行，所以这一轮的其余工具照跑
+    chk(used(G_BUDGET, SLOT_TOOLS) == 2, 68)
+    # 编排层不因编译额度而中断：额度已尽那句是轮末收尾，编译耗尽的话在工具回执里
+    chk(log_count(SPENT as Ptr) == 0, 69)
+    case_free()
+
+    # ---- 五、没跑光 / 没挂预算：一个字都不许多写 -----------------------
+    chk(case_new("b5" as Ptr) == 1, 70)
+    G_STOP = 1
+    chk(case_run(GOAL_READ) == TOOL_ERR_OK, 71)
+    G_STOP = 0
+    chk(log_count(SPENT as Ptr) == 0, 72)
+    chk(budget_spent_kind(G_BUDGET) == 0, 73)
+    let nb: Ptr = tool_ctx_create(GWS as Ptr, G_SES, "alice" as Ptr, 0 as Ptr)
+    chk(budget_spent_kind(0 as Ptr) == 0, 74)
+    let cfg2: Ptr = orch_cfg_new(nb, G_LOG, "budget-model" as Ptr, "bmoc" as Ptr, G_EP, GOAL_READ)
+    G_STOP = 1
+    chk(orch_run(cfg2) == TOOL_ERR_OK, 75)
+    G_STOP = 0
+    orch_cfg_free(cfg2)
+    # 没挂预算的 ctx：编排器一路不记账，也就一路不该说「额度已尽」——那是句假话
+    chk(log_count(SPENT as Ptr) == 0, 76)
+    tool_ctx_free(nb)
+    case_free()
+
+    # ---- 六、宿主读数：session/prompt 的 result 里那一格 budget_spent ---
+    let h: Ptr = host_new("/tmp/bsh_agent_budget/store" as Ptr, "alice" as Ptr, GWS as Ptr)
+    chk(host_is_host(h) == 1, 80)
+    let hs: Ptr = host_mount(h, session_new("alice" as Ptr, "b6" as Ptr, GWS as Ptr))
+    chk(hs != 0, 81)
+    host_set_llm(h, "budget-model" as Ptr, "bmoc" as Ptr, G_EP)
+    host_set_limits(h, 500 as I32, 8 as I32, 4096 as I32)
+    let init0: Ptr = host_serve_line(h, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}" as Ptr)
+    chk(init0 != 0, 84)
+    tool_heap_free(init0)
+    G_STOP = 1
+    let line: Ptr = host_serve_line(h,
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/prompt\",\"params\":{\"id\":\"b6\",\"text\":\"读一遍\",\"goal\":\"read\"}}" as Ptr)
+    G_STOP = 0
+    chk(line != 0, 82)
+    chk(hub_text_find(line, "\"status\":0,\"budget_spent\":0" as Ptr) >= 0, 83)
+    tool_heap_free(line)
+    session_free(hs)
+    host_free(h)
+
+    hub_print(hub_format("P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    return yes(FAIL > 0)

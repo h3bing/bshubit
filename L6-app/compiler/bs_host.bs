@@ -1,0 +1,511 @@
+# ================================================================
+# @title: BSHOST — ByteStream 编译器宿主（L6 最终封装）
+# @layer: L6-app/compiler
+# @category: compiler
+# @description: bs 版编译器的可执行宿主 bin/bshost：经 L5 compile_pipe
+#   注册表管道提供 check / c（emit C99）/ exe（内部集成 libtcc）/ jit
+#   （进程内编译运行）四种阶段；输入支持文件与字符串源。全部可配置项
+#   来自与可执行文件同目录的 JSON 配置 bshost.json（跨平台：不读 env、
+#   不用平台专有目录），缺键取内置默认。--serve 提供 Content-Length
+#   帧 + JSON 请求的长驻模式：单请求=单编译周期, 周期末 arena 整体回收,
+#   跨周期状态走真堆 → 长跑零泄漏。递归深度经管道硬限, 保证小栈平台
+#   （Windows 默认 1MB 线程栈）只报诊断、不栈溢出。
+# @related: L5-pipe/compile_pipe.bs, L4-domain/codec/document/json.bs, L2-structure/hub_ir.bs
+# @ai_keywords: bshost, 编译器宿主, jit, libtcc, json 配置, serve, 长驻, 零泄漏
+# @usage: bshost file.bs -o out | bshost --check file.bs | bshost --emit-c file.bs [-o a.c]
+#   | bshost --jit file.bs | bshost --check --string "code" | bshost --serve
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L5-pipe/compile_pipe.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+
+# ----------------------------------------------------------------
+# 一、配置（bshost.json, 与可执行文件同目录; 键全部可选）
+# ----------------------------------------------------------------
+
+let BH_ROOT: Ptr = 0 as Ptr           # 导入根（默认取进程 cwd）
+let BH_LIBTCC: Ptr = 0 as Ptr         # libtcc 静态库路径（空 = 按名链接）
+let BH_EXPR_DEPTH: I32 = 128          # 表达式递归硬限（语料峰值 8）
+let BH_STMT_DEPTH: I32 = 128          # 语句块递归硬限（语料峰值 13）
+
+fn bh_cfg_str(a: Ptr, root: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0 || ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+fn bh_cfg_int(a: Ptr, root: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0 || ir_kind(a, h) != IR_KIND_INT:
+        return dflt
+    return ir_int_of(a, h) as I32
+
+fn bh_errln(msg: Ptr) -> Void:
+    hub_fprintf(hub_stderr(), "%s\n" as Ptr, msg)
+
+# 读配置并生效；文件缺失/解析失败 = 用内置默认（提示到 stderr, 不致命）
+fn bh_load_config(override: Ptr) -> Void:
+    let path: Ptr = 0 as Ptr
+    when override != 0 && hub_strlen(override) > 0:
+        path = hub_heap_dup(override)
+    else:
+        path = hub_format("%s/bshost.json" as Ptr, hub_exe_dir() as Ptr) as Ptr
+    let raw: Ptr = hub_readfile(path) as Ptr
+    when raw == 0 || hub_strlen(raw) == 0:
+        bh_errln("bshost: 未找到配置文件, 使用内置默认" as Ptr)
+        return
+    let model: Ptr = json_decode(raw, hub_strlen(raw))
+    when model == 0:
+        bh_errln("bshost: 配置 JSON 解析失败, 使用内置默认" as Ptr)
+        return
+    let a: Ptr = ir_model_arena(model)
+    let rt: U64 = ir_model_root(model)
+    let s: Ptr = bh_cfg_str(a, rt, "root" as Ptr)
+    when s != 0:
+        BH_ROOT = hub_heap_dup(s)
+    BH_EXPR_DEPTH = bh_cfg_int(a, rt, "expr_depth" as Ptr, BH_EXPR_DEPTH)
+    BH_STMT_DEPTH = bh_cfg_int(a, rt, "stmt_depth" as Ptr, BH_STMT_DEPTH)
+    s = bh_cfg_str(a, rt, "libtcc_static" as Ptr)
+    when s != 0:
+        BH_LIBTCC = hub_heap_dup(s)
+    compile_pipe_set_depth_limits(BH_EXPR_DEPTH, BH_STMT_DEPTH)
+    compile_pipe_set_libtcc(BH_LIBTCC)
+
+# ----------------------------------------------------------------
+# 二、工具
+# ----------------------------------------------------------------
+
+fn bh_eq(a: Ptr, b: Ptr) -> Bool:
+    when a == 0 || b == 0:
+        return false
+    return hub_str_eq(a, b)
+
+# 输入名去路径去 .bs 扩展 → 默认输出名（POSIX 可执行文件无后缀）
+fn bh_default_out(input: Ptr) -> Ptr:
+    let base: Ptr = input
+    let i: I32 = hub_strlen(input) - 1
+    loop:
+        when i <= 0:
+            break
+        when ptr_read_u8(ptr_add(input, i)) == 47:
+            base = ptr_add(input, i + 1)
+            break
+        i = i - 1
+    let bl: I32 = hub_strlen(base)
+    when bl > 3:
+        when ptr_read_u8(ptr_add(base, bl - 3)) == 46:
+            when ptr_read_u8(ptr_add(base, bl - 2)) == 98:
+                when ptr_read_u8(ptr_add(base, bl - 1)) == 115:
+                    let nm: Ptr = ptr_calloc(bl as U64, 1)
+                    ptr_memcpy(nm, base, (bl - 3) as U64)
+                    return nm
+    return base
+
+fn bh_report(p: CompilePipe) -> Void:
+    hub_fprintf(hub_stderr(), "编译错误 (%d):\n" as Ptr, p.nerr)
+    let i: I32 = 0
+    loop:
+        when i >= p.nerr:
+            break
+        hub_fprintf(hub_stderr(), "  %s\n" as Ptr, compile_pipe_diagnostic(p, i))
+        i = i + 1
+
+# 阶段失败原因（诊断为空时的专属出口: 阶段错误不是"编译错误 0 条"）
+fn bh_err_name(rc: I32) -> Ptr:
+    when rc == COMPILE_ERR_OPEN:
+        return "源不可读或打开失败" as Ptr
+    else when rc == COMPILE_ERR_LEX:
+        return "词法失败" as Ptr
+    else when rc == COMPILE_ERR_PARSE:
+        return "语法失败" as Ptr
+    else when rc == COMPILE_ERR_SEMA:
+        return "语义诊断未清" as Ptr
+    else when rc == COMPILE_ERR_NOT_OPENED:
+        return "前置阶段未运行" as Ptr
+    else when rc == COMPILE_ERR_STAGE:
+        return "阶段不支持或 libtcc 编译失败" as Ptr
+    else when rc == COMPILE_ERR_EMIT:
+        return "无代码生成产物" as Ptr
+    else when rc == COMPILE_ERR_BIND:
+        return "阶段绑定无效" as Ptr
+    else when rc == COMPILE_ERR_JIT:
+        return "JIT relocate/入口解析失败" as Ptr
+    return "未知阶段错误" as Ptr
+
+# ----------------------------------------------------------------
+# 三、单次编译（CLI 与 serve 共用; input=文件路径或诊断名, text≠0 为字符串源）
+#   退出码: 0 成功; 1 编译/产出错误; 2 用法错误; jit 模式 = 目标程序码
+# ----------------------------------------------------------------
+
+fn bh_stage_of(mode: Ptr) -> Ptr:
+    when bh_eq(mode, "check"):
+        return "check" as Ptr
+    else when bh_eq(mode, "c"):
+        return "c" as Ptr
+    else when bh_eq(mode, "exe"):
+        return "exe" as Ptr
+    else when bh_eq(mode, "jit") || bh_eq(mode, "run"):
+        # run ≡ jit: 进程内编译并执行, 目标程序退出码即 bshost 退出码。
+        # 与 bscc --run（落盘临时 exe 后 exec）同义, 区别是 jit 不落盘、
+        # 目标程序看到 argc=0（不用 hub_argv/hub_argc 的程序语义等价）。
+        return "jit" as Ptr
+    return 0 as Ptr
+
+fn bh_compile_one(input: Ptr, text: Ptr, mode: Ptr, outp: Ptr) -> I32:
+    when input == 0 || hub_strlen(input) == 0:
+        bh_errln("bshost: 缺少输入（文件路径或 --string 源码）" as Ptr)
+        return 2
+    let stage: Ptr = bh_stage_of(mode)
+    when stage == 0:
+        bh_errln("bshost: 未知阶段（check/c/exe/jit）" as Ptr)
+        return 2
+    let p: CompilePipe
+    when text != 0:
+        p = compile_pipe_create_str(input, text, BH_ROOT)
+    else:
+        p = compile_pipe_create(input, BH_ROOT)
+    when outp != 0 && hub_strlen(outp) > 0:
+        compile_pipe_set_out(p, outp)
+    let rc: I32 = compile_pipe_to(p, stage)
+    when rc != COMPILE_ERR_OK:
+        when p.nerr > 0:
+            bh_report(p)
+        else:
+            # 诊断为空的失败 = 阶段本身出错（libtcc 未链接、产物缺失等）,
+            # 不是"编译错误 0 条"。
+            bh_errln(hub_format("bshost: %s 失败 (rc=%d): %s" as Ptr, stage, rc, bh_err_name(rc)) as Ptr)
+        compile_pipe_close(p)
+        return 1
+    when bh_eq(stage, "c"):
+        when outp != 0 && hub_strlen(outp) > 0:
+            when compile_pipe_write_c(p, outp) != COMPILE_ERR_OK:
+                bh_errln("bshost: C 源写出失败" as Ptr)
+                compile_pipe_close(p)
+                return 1
+        else:
+            hub_print(compile_pipe_csrc(p))
+            hub_print_newline()
+    when bh_eq(stage, "jit"):
+        let jr: I32 = compile_pipe_jit_rc(p)
+        compile_pipe_close(p)
+        return jr
+    compile_pipe_close(p)
+    return 0
+
+# ----------------------------------------------------------------
+# 四、长驻 serve：Content-Length 帧 + JSON 请求
+#   {"cmd":"check|c|exe|jit","src":"…","text":"…"?(字符串源),
+#    "id":"…"?, "out":"…"?, "libtcc":"…"?, "quit":true?}
+#   应答 {"id":…,"rc":N,"jitrc":N,"ok":bool,"diagnostics":[…]}
+#   每请求一周期: 应答发出后 compile_pipe_cycle_reset() 整体回收
+# ----------------------------------------------------------------
+
+# 从 f 逐字符读一行（去 CR）; arena 串
+fn bh_read_line(f: Ptr) -> Ptr:
+    let cap: I32 = 512
+    let buf: Ptr = ptr_calloc(cap as U64, 1)
+    let n: I32 = 0
+    let eof: Bool = false
+    loop:
+        let c: I32 = hub_getc(f)
+        when c < 0:
+            eof = true
+            break
+        when c == 10:
+            break
+        when c == 13:
+            continue
+        when n >= cap - 2:
+            let nb: Ptr = ptr_calloc((cap as U64) * 2, 1)
+            ptr_memcpy(nb, buf, n as U64)
+            cap = cap * 2
+            buf = nb
+        ptr_write_u8(ptr_add(buf, n), c as U8)
+        n = n + 1
+    ptr_write_u8(ptr_add(buf, n), 0 as U8)
+    when eof && n == 0:
+        return 0 as Ptr
+    return buf
+
+fn bh_read_int(s: Ptr, from: I32) -> I64:
+    let v: I64 = 0
+    let i: I32 = from
+    let n: I32 = hub_strlen(s)
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c < 48 || c > 57:
+            when c == 32 && v == 0:
+                i = i + 1
+                continue
+            break
+        v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+
+# Content-Length: 头部大小写不敏感前缀判别; 命中返回冒号后偏移, 否则 -1
+fn bh_cl_prefix(line: Ptr) -> I32:
+    let pre: Ptr = "Content-Length:" as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= 15:
+            return 15
+        let c: I32 = ptr_read_u8(ptr_add(line, i)) as I32
+        let p: I32 = ptr_read_u8(ptr_add(pre, i)) as I32
+        when c >= 65 && c <= 90:
+            c = c + 32
+        when p >= 65 && p <= 90:
+            p = p + 32
+        when c != p:
+            return -1
+        i = i + 1
+    return -1
+
+fn bh_read_frame(f: Ptr) -> Ptr:
+    let clen: I32 = -1
+    loop:
+        let line: Ptr = bh_read_line(f)
+        when line == 0:
+            return 0 as Ptr
+        when hub_strlen(line) == 0:
+            break
+        when hub_strlen(line) >= 15:
+            let off: I32 = bh_cl_prefix(line)
+            when off > 0:
+                clen = bh_read_int(line, off) as I32
+    when clen <= 0 || clen > 268435456:
+        return 0 as Ptr
+    let body: Ptr = hub_heap_alloc((clen as U64) + 1)
+    let got: U64 = hub_fread(body, 1, clen as U64, f)
+    when got != clen as U64:
+        hub_heap_free(body)
+        return 0 as Ptr
+    ptr_write_u8(ptr_add(body, clen), 0 as U8)
+    return body
+
+fn bh_write_frame(s: Ptr) -> Void:
+    let o: Ptr = hub_stdout()
+    let hdr: Ptr = hub_format("Content-Length: %d\r\n\r\n" as Ptr, hub_strlen(s))
+    hub_fwrite(hdr, 1, hub_strlen(hdr) as U64, o)
+    hub_fwrite(s, 1, hub_strlen(s) as U64, o)
+    hub_fflush(o)
+
+# JSON 字符串转义（arena 串, 本周期内有效）
+fn bh_jesc(s: Ptr) -> Ptr:
+    when s == 0:
+        return "" as Ptr
+    let n: I32 = hub_strlen(s)
+    let out: Ptr = ptr_calloc((n as U64) * 6 + 3, 1)
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c == 34:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 34)
+        else when c == 92:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 92)
+        else when c == 10:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 110)
+        else when c == 13:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 114)
+        else when c == 9:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 116)
+        else when c < 32:
+            let hx: Ptr = hub_format("\\u00%02x" as Ptr, c)
+            ptr_memcpy(ptr_add(out, w), hx, 6 as U64)
+            w = w + 6
+        else:
+            ptr_write_u8(ptr_add(out, w), c as U8)
+        w = w + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(out, w), 0 as U8)
+    return out
+
+fn bh_handle_request(body: Ptr) -> Bool:
+    let model: Ptr = json_decode(body, hub_strlen(body))
+    when model == 0:
+        bh_write_frame("{\"error\":\"parse\"}" as Ptr)
+        return true
+    let a: Ptr = ir_model_arena(model)
+    let rt: U64 = ir_model_root(model)
+    let cmd: Ptr = bh_cfg_str(a, rt, "cmd" as Ptr)
+    when bh_eq(cmd, "quit"):
+        return false
+    let src: Ptr = bh_cfg_str(a, rt, "src" as Ptr)
+    let text: Ptr = bh_cfg_str(a, rt, "text" as Ptr)
+    let outp: Ptr = bh_cfg_str(a, rt, "out" as Ptr)
+    let id: Ptr = bh_cfg_str(a, rt, "id" as Ptr)
+    let lt: Ptr = bh_cfg_str(a, rt, "libtcc" as Ptr)
+    when lt != 0:
+        compile_pipe_set_libtcc(lt)
+    when src == 0:
+        bh_write_frame("{\"error\":\"need src\"}" as Ptr)
+        return true
+    let thp: Ptr = 0 as Ptr
+    when text != 0:
+        thp = hub_heap_dup(text)
+    let p: CompilePipe
+    when thp != 0:
+        p = compile_pipe_create_str(src, thp, BH_ROOT)
+    else:
+        p = compile_pipe_create(src, BH_ROOT)
+    when outp != 0 && hub_strlen(outp) > 0:
+        compile_pipe_set_out(p, outp)
+    let stage: Ptr = bh_stage_of(cmd)
+    when stage == 0:
+        bh_write_frame("{\"error\":\"unknown cmd\"}" as Ptr)
+        compile_pipe_close(p)
+        hub_heap_free(thp)
+        return true
+    let rc: I32 = compile_pipe_to(p, stage)
+    let jr: I32 = compile_pipe_jit_rc(p)
+    let okb: Ptr = "false" as Ptr
+    when rc == COMPILE_ERR_OK:
+        okb = "true" as Ptr
+    # 诊断先转义拼接（仅本周期有效）。每条必须是带引号的 JSON 字符串:
+    # bh_jesc 只做转义不加引号, 引号在此加, 否则诊断非空即产出非法 JSON。
+    let dia: Ptr = ptr_calloc(1, 1)
+    let i: I32 = 0
+    loop:
+        when i >= p.nerr:
+            break
+        let one: Ptr = hub_format("\"%s\"" as Ptr, bh_jesc(compile_pipe_diagnostic(p, i)))
+        let nxt: Ptr = dia
+        when i > 0:
+            nxt = hub_format("%s,%s" as Ptr, dia, one)
+        else:
+            nxt = hub_format("%s" as Ptr, one)
+        dia = nxt
+        i = i + 1
+    let resp: Ptr = hub_format("{\"rc\":%d,\"jitrc\":%d,\"ok\":%s,\"diagnostics\":[%s]}" as Ptr, rc, jr, okb, dia)
+    when id != 0:
+        let iesc: Ptr = bh_jesc(id)
+        resp = hub_format("{\"id\":\"%s\",%s" as Ptr, iesc, ptr_add(resp, 1))
+    bh_write_frame(resp)
+    compile_pipe_close(p)
+    hub_heap_free(thp)
+    return true
+
+fn bh_serve() -> I32:
+    let f: Ptr = hub_stdin()
+    loop:
+        let body: Ptr = bh_read_frame(f)
+        when body == 0:
+            break
+        let cont: Bool = bh_handle_request(body)
+        hub_heap_free(body)
+        compile_pipe_cycle_reset()
+        when cont == false:
+            break
+    return 0
+
+# ----------------------------------------------------------------
+# 五、CLI
+# ----------------------------------------------------------------
+
+fn bh_usage() -> Void:
+    hub_println("用法: bshost [选项] <输入>" as string)
+    hub_println("  --check            仅语义检查, 诊断到 stderr" as string)
+    hub_println("  --emit-c [路径]    产出 C99（缺省打印 stdout; -o 同效）" as string)
+    hub_println("  -o <路径>          exe 输出可执行文件（内部集成 libtcc）" as string)
+    hub_println("  --jit              进程内编译并运行, bshost 以其退出码退出" as string)
+    hub_println("  --run              同 --jit（进程内编译运行, 目标退出码透传）" as string)
+    hub_println("  --quiet            兼容 bscc 参数: bshost 只输出诊断, 接受即忽略" as string)
+    hub_println("  --string           输入为源码文本: bshost --jit --string \"code\"" as string)
+    hub_println("  --root <路径>      覆盖导入根（默认 bshost.json > cwd）" as string)
+    hub_println("  --config <路径>    覆盖配置文件（默认与 bshost 同目录 .json）" as string)
+    hub_println("  --serve            长驻 JSON 服务（Content-Length 帧）" as string)
+    hub_println("配置 bshost.json（全部键可选）:" as string)
+    hub_println("  {\"root\":\".\",\"libtcc_static\":\"\",\"expr_depth\":128,\"stmt_depth\":128}" as string)
+
+fn main() -> I32:
+    let n: I32 = hub_argc()
+    when n < 2:
+        bh_usage()
+        return 2
+    let mode: Ptr = "exe" as Ptr
+    let input: Ptr = 0 as Ptr
+    let outp: Ptr = 0 as Ptr
+    let cfg: Ptr = 0 as Ptr
+    let rootov: Ptr = 0 as Ptr
+    let is_str: Bool = false
+    let serve: Bool = false
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let arg: Ptr = hub_argv(i) as Ptr
+        when bh_eq(arg, "--check"):
+            mode = "check" as Ptr
+        else when bh_eq(arg, "--emit-c"):
+            mode = "c" as Ptr
+        else when bh_eq(arg, "--jit") || bh_eq(arg, "--run"):
+            mode = "jit" as Ptr
+        else when bh_eq(arg, "--string"):
+            is_str = true
+        else when bh_eq(arg, "--serve"):
+            serve = true
+        else when bh_eq(arg, "-o"):
+            i = i + 1
+            when i < n:
+                outp = hub_argv(i) as Ptr
+        else when bh_eq(arg, "--config"):
+            i = i + 1
+            when i < n:
+                cfg = hub_argv(i) as Ptr
+        else when bh_eq(arg, "--root"):
+            i = i + 1
+            when i < n:
+                rootov = hub_argv(i) as Ptr
+        else when bh_eq(arg, "--help") || bh_eq(arg, "-h"):
+            bh_usage()
+            return 0
+        else when bh_eq(arg, "--version"):
+            hub_println("bshost (bs bootstrap compiler host) v0.5" as string)
+            return 0
+        else:
+            # 非 '-' 开头 = 输入路径; 其余未知开关接受即忽略
+            # （bscc 的 --quiet / --json-errors 等在 bshost 上无对应输出）
+            when ptr_read_u8(arg) != 45:
+                input = arg
+        i = i + 1
+    bh_load_config(cfg)
+    when rootov != 0 && hub_strlen(rootov) > 0:
+        hub_heap_free(BH_ROOT)
+        BH_ROOT = hub_heap_dup(rootov)
+    when BH_ROOT == 0 || hub_strlen(BH_ROOT) == 0:
+        hub_heap_free(BH_ROOT)
+        BH_ROOT = hub_heap_dup(hub_getcwd() as Ptr)
+    when serve:
+        return bh_serve()
+    when input == 0:
+        bh_usage()
+        return 2
+    let text: Ptr = 0 as Ptr
+    when is_str:
+        text = input
+        input = "<string>" as Ptr
+    when bh_eq(mode, "exe") && (outp == 0 || hub_strlen(outp) == 0):
+        when text == 0:
+            outp = bh_default_out(input)
+        else:
+            bh_errln("bshost: 字符串源 exe 模式需 -o 指定输出" as Ptr)
+            return 2
+    return bh_compile_one(input, text, mode, outp)

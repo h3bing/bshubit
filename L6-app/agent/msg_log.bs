@@ -1,0 +1,210 @@
+# ================================================================
+# @title: MsgLog — 消息环（provider 与编排器的共同货币）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 角色化消息链，assistant 节点保留解析层定稿的 tool_calls 数组文本以便下一轮 RAW 回填；另有头插与就地改写正文两个口子（P5 的系统行每轮重算）；纯内存，磁盘持久化在 P4 的 session.bs
+# @related: L6-app/agent/tool_ctx.bs, L6-app/agent/llm/llm_provider.bs, L6-app/agent/orchestrator.bs
+# @ai_keywords: 消息, message, role, assistant, tool_calls, 回填, 会话, MsgRecord, agent
+# @usage: msg_log_push(log, MSG_ROLE_ASSISTANT, 文本, 0)；msg_log_head(log) 交给 llm_req_serialize
+# @complexity: low
+# ================================================================
+#
+# 为什么 assistant 节点要存**数组文本**而不是只存解析结果：
+# DeepSeek 系（以及多数兼容端点）要求下一轮把那段调用数组以数组形状原样回填，
+# 自己重新序列化一遍极易在 id 字段、arguments 的转义上漂出一个字节，
+# 表现是「模型坚称它没调用过工具」。老版实测有效，此形状照继承。
+# 定稿只发生一次：解析层重编码出 raw（arguments 字符串逐字节保留），回填层一律 RAW 嵌入。
+#
+# 所有权：节点及其三段文本一律 Tier-2，节点主人（MsgLog）是唯一释放者。
+# 链上任何一段都不得被调用方 free（bug.md §12.2.1 的同一条纪律）。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+const MSG_ROLE_SYSTEM:    U8 = 1
+const MSG_ROLE_USER:      U8 = 2
+const MSG_ROLE_ASSISTANT: U8 = 3
+const MSG_ROLE_TOOL:      U8 = 4
+
+# 链长硬上限：裁剪（保首尾、丢中段）是 P4 会话层的职责，这里只兜住失控增长
+const MSG_LOG_MAX = 4000
+
+view MsgRecord:
+    role:        U8   @ 0
+    content:     Ptr  @ 8
+    tool_call_id: Ptr @ 16       # role=tool 时回填上游给的调用 id
+    tool_calls:  Ptr  @ 24       # role=assistant 时保存回填用数组文本
+    tokens:      I32  @ 32
+    ts_ms:       I64  @ 40
+    next:        Ptr  @ 48
+
+const MSG_RECORD_SIZE = 56
+
+view MsgLog:
+    head:  Ptr @ 0
+    tail:  Ptr @ 8
+    count: I32 @ 16
+
+const MSG_LOG_SIZE = 24
+
+# ----------------------------------------------------------------
+# 一、链操作
+# content / tool_call_id 允许为空；文本非空才拷，空一律存 0（区别「没给」与「给了空」
+# 对上游没有意义，省一格空串）。
+# ----------------------------------------------------------------
+
+fn msg_log_new() -> Ptr:
+    return tool_heap_zero(MSG_LOG_SIZE)
+
+fn msg_log_push(log: Ptr, role: U8, content: Ptr, tool_call_id: Ptr) -> Ptr:
+    when log == 0:
+        return 0 as Ptr
+    let v: MsgLog = *(log as *MsgLog)
+    when v.count >= MSG_LOG_MAX:
+        return 0 as Ptr
+    let node: Ptr = tool_heap_zero(MSG_RECORD_SIZE)
+    when node == 0:
+        return 0 as Ptr
+    *(node as *MsgRecord) = MsgRecord { role: role, content: tool_heap_dup_text(content), tool_call_id: tool_heap_dup_text(tool_call_id), tool_calls: 0 as Ptr, tokens: 0, ts_ms: hub_time_millis(), next: 0 as Ptr }
+    when v.tail == 0:
+        v.head = node
+        v.tail = node
+    else:
+        let tv: MsgRecord = *(v.tail as *MsgRecord)
+        tv.next = node
+        *(v.tail as *MsgRecord) = tv
+        v.tail = node
+    v.count = v.count + 1
+    *(log as *MsgLog) = v
+    return node
+
+# 解析层定稿的数组文本回填到刚产生的 assistant 节点（此处不再加工）
+fn msg_record_set_tool_calls(node: Ptr, raw: Ptr) -> I32:
+    when node == 0:
+        return TOOL_ERR_ROW
+    let v: MsgRecord = *(node as *MsgRecord)
+    when v.tool_calls != 0:
+        tool_heap_free(v.tool_calls)
+    v.tool_calls = tool_heap_dup_text(raw)
+    *(node as *MsgRecord) = v
+    return 0
+
+fn msg_record_set_tokens(node: Ptr, tokens: I32):
+    when node == 0:
+        return
+    let v: MsgRecord = *(node as *MsgRecord)
+    v.tokens = tokens
+    *(node as *MsgRecord) = v
+    return
+
+# 时间戳回填：磁盘档里带的 ts 才是真的发生时间，重建会话时不能换成「现在」
+fn msg_record_set_ts(node: Ptr, ts_ms: I64):
+    when node == 0:
+        return
+    let v: MsgRecord = *(node as *MsgRecord)
+    v.ts_ms = ts_ms
+    *(node as *MsgRecord) = v
+    return
+
+# 头插：只给「系统行」用 —— 它是每轮重算的注入位，位置必须在最前，而内容不属于历史。
+# 与 push 同一套所有权（文本 dup 进 Tier-2，链主是唯一释放者）
+fn msg_log_push_front(log: Ptr, role: U8, content: Ptr, tool_call_id: Ptr) -> Ptr:
+    when log == 0:
+        return 0 as Ptr
+    let v: MsgLog = *(log as *MsgLog)
+    when v.count >= MSG_LOG_MAX:
+        return 0 as Ptr
+    let node: Ptr = tool_heap_zero(MSG_RECORD_SIZE)
+    when node == 0:
+        return 0 as Ptr
+    *(node as *MsgRecord) = MsgRecord { role: role, content: tool_heap_dup_text(content), tool_call_id: tool_heap_dup_text(tool_call_id), tool_calls: 0 as Ptr, tokens: 0, ts_ms: hub_time_millis(), next: v.head }
+    v.head = node
+    when v.tail == 0:
+        v.tail = node
+    v.count = v.count + 1
+    *(log as *MsgLog) = v
+    return node
+
+# ----------------------------------------------------------------
+# 一又分之一：单元访问器
+# 视图字段是公开布局，但**链上的格子只由本模块改**：set_content 与 push 一样
+# 负责「先释放旧文本再存新文本」，绕过它直接 `v.content = …` 就是漏一格 Tier-2。
+# ----------------------------------------------------------------
+
+fn msg_record_role(node: Ptr) -> I32:
+    when node == 0:
+        return 0
+    let v: MsgRecord = *(node as *MsgRecord)
+    return v.role as I32
+
+# 借用的内容指针：只在下一个改动链的操作之前有效
+fn msg_record_content(node: Ptr) -> Ptr:
+    when node == 0:
+        return 0 as Ptr
+    let v: MsgRecord = *(node as *MsgRecord)
+    return v.content
+
+# 借用的回填文本：P5 的系统提示构建器靠它认出「本轮模型点过哪些文件」
+fn msg_record_tool_calls(node: Ptr) -> Ptr:
+    when node == 0:
+        return 0 as Ptr
+    let v: MsgRecord = *(node as *MsgRecord)
+    return v.tool_calls
+
+# 链的下一格：遍历一律经此，别让外部模块直接读视图（那是把布局改动散到全层）
+fn msg_record_next(node: Ptr) -> Ptr:
+    when node == 0:
+        return 0 as Ptr
+    let v: MsgRecord = *(node as *MsgRecord)
+    return v.next
+
+# 就地改写一行的正文（P5 的系统提示词每轮重算，历史其余部分一字不动）
+fn msg_record_set_content(node: Ptr, content: Ptr) -> I32:
+    when node == 0:
+        return TOOL_ERR_ROW
+    let v: MsgRecord = *(node as *MsgRecord)
+    when v.content != 0:
+        tool_heap_free(v.content)
+    v.content = tool_heap_dup_text(content)
+    *(node as *MsgRecord) = v
+    return 0
+
+fn msg_log_head(log: Ptr) -> Ptr:
+    when log == 0:
+        return 0 as Ptr
+    let v: MsgLog = *(log as *MsgLog)
+    return v.head
+
+# 首行是 system 才交出来：注入位只有一个，且必须在最前（provider 按链序序列化）
+fn msg_log_system(log: Ptr) -> Ptr:
+    let h: Ptr = msg_log_head(log)
+    when h == 0:
+        return 0 as Ptr
+    when msg_record_role(h) != MSG_ROLE_SYSTEM as I32:
+        return 0 as Ptr
+    return h
+
+fn msg_log_count(log: Ptr) -> I32:
+    when log == 0:
+        return 0
+    let v: MsgLog = *(log as *MsgLog)
+    return v.count
+
+fn msg_log_free(log: Ptr):
+    when log == 0:
+        return
+    let v: MsgLog = *(log as *MsgLog)
+    let cur: Ptr = v.head
+    loop:
+        when cur == 0:
+            break
+        let n: MsgRecord = *(cur as *MsgRecord)
+        let nxt: Ptr = n.next
+        tool_heap_free(n.content)
+        tool_heap_free(n.tool_call_id)
+        tool_heap_free(n.tool_calls)
+        tool_heap_free(cur)
+        cur = nxt
+    tool_heap_free(log)
+    return

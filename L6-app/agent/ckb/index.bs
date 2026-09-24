@@ -1,0 +1,1736 @@
+# ================================================================
+# @title: CkbIndex — 代码知识库索引底座
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把「模型不知道的 hub API」变成可检索资产：扫源建索引（头注释 + 顶层 fn/view/const），按词打分取前 k，确定性 JSON 存取并带退化覆盖保护。需求 11 的 L0/L1/L2 三层都长在这张表上
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_ir.bs, L4-domain/codec/document/json.bs, L6-app/agent/tool_ctx.bs
+# @ai_keywords: hub, ckb, 索引, 检索, api, 签名, 知识库, 头注释, 扫描, L6, agent
+# @usage: idx = ckb_index_new(8192); ckb_scan_file(idx, "L4-domain/crypto/hub_asn1.bs"); ckb_search(idx, "der read", 10, &out as Ptr)
+# @complexity: high
+# ================================================================
+#
+# 写在这里而不是藏在实现里的判断：
+#
+# 1) **原料是头注释，不是实现体**。老代码从函数体里抽签名，抽出来的是「实现长什么样」；
+#    模型需要的是「调用点该写什么」。G3 每个 `.bs` 必带
+#    `@title/@layer/@category/@description/@related/@ai_keywords/@usage/@complexity`，
+#    这是唯一一处**由人签名的**元数据，比任何自动抽取都准。顶层 `fn/view/const` 只取
+#    声明行本身，绝不跨行拼接 —— 声明行错了模型就编译错，所以它必须是原文。
+# 2) **只读源，不写源**。扫描器改不动任何 `.bs`，索引坏了重扫即可。因此索引永远是
+#    可重建资产（README §七「能随时重建的进索引」），不进红线、不做备份。
+# 3) **重名改名，不做重名拒绝**。同名 `fn` 在不同模块里合法（BS 的符号表事实），
+#    但 `api_detail(name)` 必须是单值的 —— 否则模型拿到哪个都可能编译失败。
+#    于是入库时第二个同名同型者改名 `name#2`、第三个 `name#3`，**首次出现者保留原名**
+#    （它是「惯用写法」的那一个）。改名信息不丢：`file:line` 仍在。
+# 4) **打分只保证「大概率对」，编译器是终审**（README §十）。所以这里不实现同义词、
+#    不实现编辑距离，只有「名字命中 > 名字前缀 > 声明命中 > 关键词命中」四档整数值 +
+#    字典序破平。可预测的次序比聪明的次序有用：模型看得懂为什么是这几条。
+# 5) **检索不写单元**。`CkbUnit.score` 字段留空不用：同一张索引在 P4 之后会被多个会话
+#    并发读，把临时分数写进共享单元是数据竞争。打分结果放调用方拿到的平行数组里。
+# 6) **退化覆盖保护做成纯函数**（`ckb_save_guard_ok`）。判据是「磁盘健全而内存稀疏 ⇒ 拒」，
+#    它只跟两个计数有关；写成纯函数才能把 999/1000/1001 三个边界钉进门禁，
+#    而不必为了测它先造一千个单元。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码（CKB 段唯一持有者）
+# ----------------------------------------------------------------
+
+const CKB_ERR_NOTFOUND = -91   # 查询无命中 / 名字不在索引里
+const CKB_ERR_DEGRADED = -92   # 退化覆盖保护触发（磁盘健全、内存稀疏）
+const CKB_ERR_VERSION  = -93   # 索引文件版本不认识
+
+# ----------------------------------------------------------------
+# 二、单元类型与常量
+# ----------------------------------------------------------------
+
+const CKB_UNIT_MODULE: U8 = 1
+const CKB_UNIT_FN: U8 = 2
+const CKB_UNIT_VIEW: U8 = 3
+const CKB_UNIT_CONST: U8 = 4
+
+const CKB_TRUST_SCAN: U8 = 1   # 由扫描器从源直读（最高可信级）
+const CKB_ACTIVE: U8 = 1
+
+# 2 = 顶层多了 edges 键（L2 import 图，见 §十二）
+const CKB_INDEX_VERSION: U32 = 2
+
+# 退化保护阈值：磁盘上达到这个行数即视为「一份健全索引」
+const CKB_MIN_ROWS = 1000
+
+# 单行/单声明的取样上限（超长声明行截断，绝不无限增长）
+const CKB_LINE_MAX = 900
+
+# 渲染默认预算（与 TOOL_CTX_OUT_CAP 同量级，够 20 条签名行）
+const CKB_RENDER_CAP = 4096
+
+# 检索候选上限（top_k 的硬夹取，防模型递一个 1<<30）
+const CKB_TOP_MAX = 64
+
+# 查询分词：单词 token 缓冲尺寸
+const CKB_TOK_MAX = 64
+const CKB_TOK_MAXN = 12
+
+view CkbUnit:                                      # 载体视图，SIZE 56
+    kind: U8 @ 0
+    scope: U16 @ 2       # 所属模块序号（1 起，0 = 无归属）
+    origin: U8 @ 4       # 预留：0=扫描 1=人工补充
+    trust: U8 @ 5
+    active: U8 @ 6
+    name: Ptr @ 8
+    file: Ptr @ 16
+    sig: Ptr @ 24
+    example: Ptr @ 32    # 模块单元放 @usage；其余为空
+    line: I32 @ 40
+    score: I32 @ 44      # 不用，见判断 5
+    next: Ptr @ 48
+
+const CKB_UNIT_SIZE = 56
+
+view CkbIndex:                                     # HUB_CKB_INDEX = 1227，SIZE 72
+    header: HubHeader @ 0
+    rows: Ptr @ 32
+    count: I32 @ 40
+    cap: I32 @ 44
+    version: U32 @ 48
+    scope_map: Ptr @ 56   # L2 import 边表（§十二）：0=还没有边，追加序，见 ckb_scope_add
+    dirty: U8 @ 64
+
+const CKB_INDEX_SIZE = 72
+
+# ----------------------------------------------------------------
+# 三、索引生命周期
+# 单元与字符串一律 Tier-2 真堆（跨轮存活），瞬态（查询结果数组）由调用方释放
+# ----------------------------------------------------------------
+
+fn ckb_index_new(cap: I32) -> Ptr:
+    let want: I32 = cap
+    when want <= 0:
+        want = 4096
+    let p: Ptr = tool_heap_zero(CKB_INDEX_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: CkbIndex
+    v.header = hub_header_create(HUB_CKB_INDEX, CKB_INDEX_SIZE as U32)
+    v.rows = 0 as Ptr
+    v.count = 0
+    v.cap = want
+    v.version = CKB_INDEX_VERSION
+    v.scope_map = 0 as Ptr
+    v.dirty = 0 as U8
+    *(p as *CkbIndex) = v
+    return p
+
+fn ckb_unit_free(u: Ptr):
+    let v: CkbUnit = *(u as *CkbUnit)
+    tool_heap_free(v.name)
+    tool_heap_free(v.file)
+    tool_heap_free(v.sig)
+    tool_heap_free(v.example)
+    tool_heap_free(u)
+    return
+
+fn ckb_index_free(idx: Ptr):
+    when idx == 0:
+        return
+    let v: CkbIndex = *(idx as *CkbIndex)
+    when v.header.type != HUB_CKB_INDEX:
+        return
+    let cur: Ptr = v.rows
+    loop:
+        when cur == 0:
+            break
+        let nxt: Ptr = (*(cur as *CkbUnit)).next
+        ckb_unit_free(cur)
+        cur = nxt
+    ckb_scope_free(idx)
+    tool_heap_free(idx)
+    return
+
+fn ckb_index_count(idx: Ptr) -> I32:
+    when idx == 0:
+        return 0
+    return (*(idx as *CkbIndex)).count
+
+fn ckb_index_head(idx: Ptr) -> Ptr:
+    when idx == 0:
+        return 0 as Ptr
+    return (*(idx as *CkbIndex)).rows
+
+# 模块单元数 = 下一个模块序号（扫描一批声明前先取它，作为它们的 scope）
+fn ckb_module_next(idx: Ptr) -> U16:
+    when idx == 0:
+        return 1 as U16
+    let n: I32 = 0
+    let cur: Ptr = ckb_index_head(idx)
+    loop:
+        when cur == 0:
+            break
+        when (*(cur as *CkbUnit)).kind == CKB_UNIT_MODULE:
+            n = n + 1
+        cur = (*(cur as *CkbUnit)).next
+    return (n + 1) as U16
+
+# 单元访问器（P3-2 的工具与渲染只走这几个，不直接解视图）
+fn ckb_unit_kind(u: Ptr) -> I32:
+    return (*(u as *CkbUnit)).kind as I32
+
+fn ckb_unit_name(u: Ptr) -> Ptr:
+    return (*(u as *CkbUnit)).name
+
+fn ckb_unit_file(u: Ptr) -> Ptr:
+    return (*(u as *CkbUnit)).file
+
+fn ckb_unit_sig(u: Ptr) -> Ptr:
+    return (*(u as *CkbUnit)).sig
+
+fn ckb_unit_example(u: Ptr) -> Ptr:
+    return (*(u as *CkbUnit)).example
+
+fn ckb_unit_line(u: Ptr) -> I32:
+    return (*(u as *CkbUnit)).line
+
+fn ckb_unit_scope(u: Ptr) -> I32:
+    return (*(u as *CkbUnit)).scope as I32
+
+fn ckb_unit_next(u: Ptr) -> Ptr:
+    return (*(u as *CkbUnit)).next
+
+fn ckb_or_empty(p: Ptr) -> Ptr:
+    when p == 0:
+        return "" as Ptr
+    return p
+
+fn ckb_kind_name(kind: U8) -> Ptr:
+    when kind == CKB_UNIT_MODULE:
+        return "module" as Ptr
+    when kind == CKB_UNIT_FN:
+        return "fn" as Ptr
+    when kind == CKB_UNIT_VIEW:
+        return "view" as Ptr
+    when kind == CKB_UNIT_CONST:
+        return "const" as Ptr
+    return "?" as Ptr
+
+# ----------------------------------------------------------------
+# 四、入库（判断 3：重名改名；字符串一律复制进本单元，调用方保留所有权）
+# ----------------------------------------------------------------
+
+fn ckb_find_name(idx: Ptr, kind: U8, name: Ptr) -> Ptr:
+    let cur: Ptr = ckb_index_head(idx)
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        let v: CkbUnit = *(cur as *CkbUnit)
+        when v.kind == kind:
+            when v.name != 0 && name != 0:
+                when hub_strcmp(v.name, name) == 0:
+                    return cur
+        cur = v.next
+    return 0 as Ptr
+
+# 返回 0=已入库 / CKB_ERR_* 或 TOOL_ERR_FULL
+fn ckb_add_unit(idx: Ptr, kind: U8, name: Ptr, file: Ptr, sig: Ptr, example: Ptr, line: I32, scope: U16) -> I32:
+    when idx == 0 || name == 0:
+        return TOOL_ERR_ARG
+    let iv: CkbIndex = *(idx as *CkbIndex)
+    when iv.count >= iv.cap:
+        return TOOL_ERR_FULL
+    let final: Ptr = name
+    let owned: Ptr = 0 as Ptr
+    when ckb_find_name(idx, kind, name) != 0:
+        let k: I32 = 2
+        loop:
+            let cand: string = hub_format("%s#%d" as Ptr, name, k)
+            let cp: Ptr = tool_heap_dup_text(cand as Ptr)
+            when cp == 0:
+                return TOOL_ERR_ROW
+            when ckb_find_name(idx, kind, cp) == 0:
+                final = cp
+                owned = cp
+                break
+            tool_heap_free(cp)
+            k = k + 1
+    let u: Ptr = tool_heap_zero(CKB_UNIT_SIZE)
+    when u == 0:
+        tool_heap_free(owned)
+        return TOOL_ERR_ROW
+    let v: CkbUnit
+    v.kind = kind
+    v.scope = scope
+    v.origin = 0 as U8
+    v.trust = CKB_TRUST_SCAN
+    v.active = CKB_ACTIVE
+    v.name = tool_heap_dup_text(final)
+    v.file = tool_heap_dup_text(file)
+    v.sig = tool_heap_dup_text(sig)
+    v.example = tool_heap_dup_text(example)
+    v.line = line
+    v.score = 0
+    v.next = 0 as Ptr
+    tool_heap_free(owned)
+    when v.name == 0:
+        tool_heap_free(u)
+        return TOOL_ERR_ROW
+    *(u as *CkbUnit) = v
+    # 追加到链尾：扫描序 = 源文件里的出现序，`ckb_index_head` 走下来就是文档序
+    let now: CkbIndex = *(idx as *CkbIndex)
+    now.count = now.count + 1
+    now.dirty = 1 as U8
+    when now.rows == 0:
+        now.rows = u
+        *(idx as *CkbIndex) = now
+        return TOOL_ERR_OK
+    let tail: Ptr = now.rows
+    loop:
+        let nx: Ptr = (*(tail as *CkbUnit)).next
+        when nx == 0:
+            break
+        tail = nx
+    let tv: CkbUnit = *(tail as *CkbUnit)
+    tv.next = u
+    *(tail as *CkbUnit) = tv
+    *(idx as *CkbIndex) = now
+    return TOOL_ERR_OK
+
+# 越界即截断到 CKB_LINE_MAX（在换行处收刀，不切半个标识符）
+fn ckb_clamp(s: Ptr) -> I32:
+    let n: I32 = hub_strlen(s)
+    when n <= CKB_LINE_MAX:
+        return n
+    let i: I32 = CKB_LINE_MAX
+    loop:
+        when i <= 0:
+            break
+        when ptr_read_u8(ptr_add(s, i)) == 10:
+            return i
+        i = i - 1
+    return CKB_LINE_MAX
+
+# ----------------------------------------------------------------
+# 五、扫源
+# 只认「顶格」的 fn/view/const —— BS 的缩进就是作用域，顶格即模块级。
+# 头注释只在文件顶部那一段里认，函数体内出现的 `# @usage:` 不算。
+# ----------------------------------------------------------------
+
+# 复制 [a,b) 原文（内部换行保留，用于 view 块）
+fn ckb_dup_range(src: Ptr, a: I32, b: I32) -> Ptr:
+    let n: I32 = b - a
+    when n <= 0:
+        return 0 as Ptr
+    let out: Ptr = tool_heap_zero(n + 1)
+    when out == 0:
+        return 0 as Ptr
+    ptr_memcpy(out, ptr_add(src, a), n as U64)
+    return out
+
+# 去首尾空白（含 \r）后复制
+fn ckb_dup_trim(src: Ptr, a: I32, b: I32) -> Ptr:
+    let s: I32 = a
+    let e: I32 = b
+    loop:
+        when s >= e:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(src, s)) as I32
+        when c != 32:
+            when c != 9:
+                break
+        s = s + 1
+    loop:
+        when e <= s:
+            break
+        let d: I32 = ptr_read_u8(ptr_add(src, e - 1)) as I32
+        when d != 32:
+            when d != 9:
+                when d != 13:
+                    when d != 10:
+                        break
+        e = e - 1
+    return ckb_dup_range(src, s, e)
+
+# src 的 [a,b) 是否以字面量 lit 开头（lit 是 C 串，长度自己算）
+fn ckb_has_at(src: Ptr, a: I32, b: I32, lit: Ptr) -> Bool:
+    let m: I32 = hub_strlen(lit)
+    when a + m > b:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= m:
+            break
+        when ptr_read_u8(ptr_add(src, a + i)) != ptr_read_u8(ptr_add(lit, i)):
+            return false
+        i = i + 1
+    return true
+
+# 从 from 起找到下一个换行之后的第一个「非缩进非空行」的行首 —— 块结束位置
+fn ckb_block_end(src: Ptr, n: I32, from: I32) -> I32:
+    let i: I32 = from
+    loop:
+        when i >= n:
+            return n
+        let ls: I32 = i
+        loop:
+            when i >= n:
+                break
+            when ptr_read_u8(ptr_add(src, i)) == 10:
+                break
+            i = i + 1
+        let le: I32 = i
+        when i < n:
+            i = i + 1
+        when le == ls:
+            return ls            # 空行即块尾（不吞空行，让调用方接着走）
+        let c: I32 = ptr_read_u8(ptr_add(src, ls)) as I32
+        when c != 32:
+            when c != 9:
+                return ls        # 顶格（或非缩进）行 = 块已结束
+    return n
+
+# 头注释字段：line 形如 "# @title: X"。命中返回 ':' 之后的起点指针，否则 0
+fn ckb_hdr_field(line: Ptr, key: Ptr) -> Ptr:
+    let p: Ptr = line
+    when ptr_read_u8(p) != 35:                       # '#'
+        return 0 as Ptr
+    p = ptr_add(p, 1)
+    when ptr_read_u8(p) != 32:                       # ' '
+        return 0 as Ptr
+    p = ptr_add(p, 1)
+    when ptr_read_u8(p) != 64:                       # '@'
+        return 0 as Ptr
+    p = ptr_add(p, 1)
+    let i: I32 = 0
+    let klen: I32 = hub_strlen(key)
+    loop:
+        when i >= klen:
+            break
+        when ptr_read_u8(ptr_add(p, i)) != ptr_read_u8(ptr_add(key, i)):
+            return 0 as Ptr
+        i = i + 1
+    let q: Ptr = ptr_add(p, klen)
+    when ptr_read_u8(q) != 58:                       # ':'
+        return 0 as Ptr
+    return ptr_add(q, 1)
+
+# 扫一份源文本：返回新增单元数，负数为失败
+fn ckb_scan_source(idx: Ptr, path: Ptr, src: Ptr) -> I32:
+    when idx == 0 || src == 0 || path == 0:
+        return TOOL_ERR_ARG
+    let sid: U16 = ckb_module_next(idx)
+    let n: I32 = hub_strlen(src)
+    let h_title: Ptr = 0 as Ptr
+    let h_layer: Ptr = 0 as Ptr
+    let h_cat: Ptr = 0 as Ptr
+    let h_desc: Ptr = 0 as Ptr
+    let h_kw: Ptr = 0 as Ptr
+    let h_usage: Ptr = 0 as Ptr
+    let h_rel: Ptr = 0 as Ptr
+    let before: I32 = ckb_index_count(idx)
+    let i: I32 = 0
+    let ln: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ls: I32 = i
+        loop:
+            when i >= n:
+                break
+            when ptr_read_u8(ptr_add(src, i)) == 10:
+                break
+            i = i + 1
+        let le: I32 = i
+        when i < n:
+            i = i + 1
+        ln = ln + 1
+        # --- 头注释（只认文件前半段：一旦出现过顶层声明就不再收） ---
+        when ckb_has_at(src, ls, le, "# @" as Ptr):
+            let raw: Ptr = ckb_dup_trim(src, ls, le)
+            when raw != 0:
+                let v: Ptr = ckb_hdr_field(raw, "title" as Ptr)
+                when v != 0:
+                    when h_title == 0:
+                        h_title = tool_heap_dup_text(ckb_hdr_val(v))
+                v = ckb_hdr_field(raw, "layer" as Ptr)
+                when v != 0:
+                    when h_layer == 0:
+                        h_layer = tool_heap_dup_text(ckb_hdr_val(v))
+                v = ckb_hdr_field(raw, "category" as Ptr)
+                when v != 0:
+                    when h_cat == 0:
+                        h_cat = tool_heap_dup_text(ckb_hdr_val(v))
+                v = ckb_hdr_field(raw, "description" as Ptr)
+                when v != 0:
+                    when h_desc == 0:
+                        h_desc = tool_heap_dup_text(ckb_hdr_val(v))
+                v = ckb_hdr_field(raw, "ai_keywords" as Ptr)
+                when v != 0:
+                    when h_kw == 0:
+                        h_kw = tool_heap_dup_text(ckb_hdr_val(v))
+                v = ckb_hdr_field(raw, "usage" as Ptr)
+                when v != 0:
+                    when h_usage == 0:
+                        h_usage = tool_heap_dup_text(ckb_hdr_val(v))
+                v = ckb_hdr_field(raw, "related" as Ptr)
+                when v != 0:
+                    when h_rel == 0:
+                        h_rel = tool_heap_dup_text(ckb_hdr_val(v))
+                tool_heap_free(raw)
+        # --- 顶层 fn ---
+        when ckb_has_at(src, ls, le, "fn " as Ptr):
+            let one: Ptr = ckb_dup_trim(src, ls, le)
+            when one != 0:
+                let nm: Ptr = ckb_decl_name(one, "fn " as Ptr)
+                when nm != 0:
+                    ckb_add_unit(idx, CKB_UNIT_FN, nm, path, one, 0 as Ptr, ln, sid)
+                    tool_heap_free(nm)
+                tool_heap_free(one)
+        # --- 顶层 view：声明 + 缩进字段块整体入库（模型要的正是偏移表） ---
+        when ckb_has_at(src, ls, le, "view " as Ptr):
+            let be: I32 = ckb_block_end(src, n, i)
+            let blk: Ptr = ckb_dup_trim(src, ls, be)
+            when blk != 0:
+                let nm2: Ptr = ckb_decl_name(blk, "view " as Ptr)
+                when nm2 != 0:
+                    ckb_add_unit(idx, CKB_UNIT_VIEW, nm2, path, blk, 0 as Ptr, ln, sid)
+                    tool_heap_free(nm2)
+                tool_heap_free(blk)
+            # 跳过的整块要补行数，否则块后每一个声明的行号都偏小
+            let k2: I32 = i
+            loop:
+                when k2 >= be:
+                    break
+                when ptr_read_u8(ptr_add(src, k2)) == 10:
+                    ln = ln + 1
+                k2 = k2 + 1
+            i = be
+        # --- 顶层 const ---
+        when ckb_has_at(src, ls, le, "const " as Ptr):
+            let c1: Ptr = ckb_dup_trim(src, ls, le)
+            when c1 != 0:
+                let nm3: Ptr = ckb_decl_name(c1, "const " as Ptr)
+                when nm3 != 0:
+                    ckb_add_unit(idx, CKB_UNIT_CONST, nm3, path, c1, 0 as Ptr, ln, sid)
+                    tool_heap_free(nm3)
+                tool_heap_free(c1)
+        # --- 顶层 import：不是声明，是 L2 的边（§十二）。只记边，不发单元 ---
+        when ckb_has_at(src, ls, le, "import " as Ptr):
+            let one2: Ptr = ckb_dup_trim(src, ls, le)
+            when one2 != 0:
+                let tg: Ptr = ckb_import_target(one2)
+                when tg != 0:
+                    ckb_scope_add(idx, path, tg)
+                    tool_heap_free(tg)
+                tool_heap_free(one2)
+    # --- 模块单元最后加（scope 序号已在开头取好，签名用头注释拼一行） ---
+    let msig: Ptr = hub_format("layer=%s category=%s title=%s keywords=%s desc=%s related=%s" as Ptr,
+                               ckb_or_empty(h_layer), ckb_or_empty(h_cat), ckb_or_empty(h_title),
+                               ckb_or_empty(h_kw), ckb_or_empty(h_desc), ckb_or_empty(h_rel))
+    ckb_add_unit(idx, CKB_UNIT_MODULE, path, path, msig, h_usage, 0, sid)
+    tool_heap_free(h_title)
+    tool_heap_free(h_layer)
+    tool_heap_free(h_cat)
+    tool_heap_free(h_desc)
+    tool_heap_free(h_kw)
+    tool_heap_free(h_usage)
+    tool_heap_free(h_rel)
+    return ckb_index_count(idx) - before
+
+# ':' 之后的值（ckb_hdr_field 已把指针放到冒号后，这里只去掉前导空格）
+fn ckb_hdr_val(v: Ptr) -> Ptr:
+    let p: Ptr = v
+    loop:
+        when ptr_read_u8(p) != 32:
+            break
+        p = ptr_add(p, 1)
+    return p
+
+# 从声明行里取名字：fn 取到 '('，view/const 取到空白或 '='
+fn ckb_decl_name(decl: Ptr, kw: Ptr) -> Ptr:
+    let ks: I32 = hub_strlen(kw)
+    let s: I32 = ks
+    loop:
+        let cs: I32 = ptr_read_u8(ptr_add(decl, s)) as I32
+        when cs == 0:
+            return 0 as Ptr
+        when cs != 32:
+            when cs != 9:
+                break
+        s = s + 1
+    let e: I32 = s
+    loop:
+        let ce: I32 = ptr_read_u8(ptr_add(decl, e)) as I32
+        when ce == 0:
+            break
+        when ckb_is_delim(ce, kw) == 1:
+            break
+        e = e + 1
+    when e <= s:
+        return 0 as Ptr
+    return ckb_dup_range(decl, s, e)
+
+# fn 的名字止于 '('；view/const 止于空白或 '='
+fn ckb_is_delim(c: I32, kw: Ptr) -> I32:
+    when ptr_read_u8(kw) == 102:                    # 'f' -> "fn "
+        when c == 40:                      # '('
+            return 1
+        when c == 32:
+            return 1
+        return 0
+    when c == 32:
+        return 1
+    when c == 9:
+        return 1
+    when c == 61:                          # '='
+        return 1
+    when c == 58:                          # ':'（view 行尾）
+        return 1
+    return 0
+
+# 扫一个文件：读全文再交给 ckb_scan_source
+fn ckb_scan_file(idx: Ptr, path: Ptr) -> I32:
+    when idx == 0 || path == 0:
+        return TOOL_ERR_ARG
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return CKB_ERR_NOTFOUND
+    return ckb_scan_source(idx, path, body as Ptr)
+
+# 扫一批路径（换行分隔的一串，通常来自 `find … -name '*.bs'`）
+fn ckb_scan_paths(idx: Ptr, blob: Ptr) -> I32:
+    when idx == 0 || blob == 0:
+        return TOOL_ERR_ARG
+    let n: I32 = hub_strlen(blob)
+    let got: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ls: I32 = i
+        loop:
+            when i >= n:
+                break
+            when ptr_read_u8(ptr_add(blob, i)) == 10:
+                break
+            i = i + 1
+        let p: Ptr = ckb_dup_trim(blob, ls, i)
+        when p != 0:
+            got = got + ckb_scan_file(idx, p)
+            tool_heap_free(p)
+        when i < n:
+            i = i + 1
+    return got
+
+# ----------------------------------------------------------------
+# 五之二、整树扫描（宿主观赛用：`ckb_scan_tree(idx, ".")` 就是全库索引）
+# 口径三条：只收 `.bs`；名以 '.' 开头的一律跳过（隐藏目录整体出局，隐藏文件同理）；
+# **同目录的文件先扫完再递归子目录** —— 这条次序决定「模块单元按目录连续出现」，
+# L0 能力地图（§十一）才是一趟线性分组而不是先排序再分组。
+# 上限：深度 12、文件 4096，触顶就停（宁可少收也不能被一棵怪目录挂住）。
+# ----------------------------------------------------------------
+
+const CKB_TREE_DEPTH_MAX = 12
+const CKB_TREE_FILE_MAX = 4096
+
+fn ckb_path_is_bs(p: Ptr) -> I32:
+    let n: I32 = hub_strlen(p)
+    when n < 3:
+        return 0
+    when ptr_read_u8(ptr_add(p, n - 3)) != 46:
+        return 0
+    when ptr_read_u8(ptr_add(p, n - 2)) != 98:
+        return 0
+    when ptr_read_u8(ptr_add(p, n - 1)) != 115:
+        return 0
+    return 1
+
+# 名字以 '.' 开头 = 隐藏项（"." 与 ".." 一并跳过）
+fn ckb_name_hidden(nm: Ptr) -> I32:
+    when nm == 0:
+        return 1
+    when hub_strlen(nm) == 0:
+        return 1
+    when ptr_read_u8(nm) == 46:
+        return 1
+    return 0
+
+# 目录段长度：到最后一个 '/' 为止（含该斜杠）；无斜杠则为 0（当前目录）
+fn ckb_dir_len(p: Ptr) -> I32:
+    let n: I32 = hub_strlen(p)
+    let e: I32 = n
+    loop:
+        when e <= 0:
+            break
+        when ptr_read_u8(ptr_add(p, e - 1)) == 47:
+            break
+        e = e - 1
+    return e
+
+# 两条路径的目录段是否同一段
+fn ckb_same_dir(a: Ptr, b: Ptr) -> I32:
+    let ea: I32 = ckb_dir_len(a)
+    let eb: I32 = ckb_dir_len(b)
+    when ea != eb:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= ea:
+            break
+        when ptr_read_u8(ptr_add(a, i)) != ptr_read_u8(ptr_add(b, i)):
+            return 0
+        i = i + 1
+    return 1
+
+# 一个目录：**两趟** readdir —— 头一趟只收文件，第二趟才进子目录。
+# 同目录的文件因此必然连续，L0 分组是一趟线性扫（目录之间的次序另在 §十一 排序）。
+# left 指向剩余文件额度（递归共享一个计数器），触顶即停。
+fn ckb_scan_dir(idx: Ptr, root: Ptr, depth: I32, left: Ptr) -> I32:
+    when idx == 0 || root == 0 || left == 0:
+        return 0
+    when depth > CKB_TREE_DEPTH_MAX:
+        return 0
+    let got: I32 = 0
+    let dir: Ptr = hub_opendir(hub_from_cstr(root))
+    when dir == 0:
+        return 0
+    loop:
+        when *(left as *I32) <= 0:
+            break
+        let ent: Ptr = hub_readdir(dir)
+        when ent == 0:
+            break
+        let nm: Ptr = hub_dir_name(ent)
+        when ckb_name_hidden(nm) == 0:
+            when hub_dir_is_dir(ent) == 0:
+                let full: Ptr = hub_format("%s/%s" as Ptr, root, nm)
+                when ckb_path_is_bs(full) == 1:
+                    got = got + ckb_scan_file(idx, full)
+                    *(left as *I32) = *(left as *I32) - 1
+    hub_closedir(dir)
+    let d2: Ptr = hub_opendir(hub_from_cstr(root))
+    when d2 == 0:
+        return got
+    loop:
+        when *(left as *I32) <= 0:
+            break
+        let e2: Ptr = hub_readdir(d2)
+        when e2 == 0:
+            break
+        let n2: Ptr = hub_dir_name(e2)
+        when ckb_name_hidden(n2) == 0:
+            when hub_dir_is_dir(e2) != 0:
+                let sub: Ptr = hub_format("%s/%s" as Ptr, root, n2)
+                got = got + ckb_scan_dir(idx, sub, depth + 1, left)
+    hub_closedir(d2)
+    return got
+
+# 全库入口：返回新增单元数；一棵都扫不到（根目录打不开或没有 .bs）回 CKB_ERR_NOTFOUND
+fn ckb_scan_tree(idx: Ptr, root: Ptr) -> I32:
+    when idx == 0 || root == 0:
+        return TOOL_ERR_ARG
+    let box: Ptr = ptr_calloc(1, 4 as U64)
+    when box == 0:
+        return TOOL_ERR_ROW
+    *(box as *I32) = CKB_TREE_FILE_MAX
+    let got: I32 = ckb_scan_dir(idx, root, 1, box)
+    when got <= 0:
+        return CKB_ERR_NOTFOUND
+    return got
+
+# ----------------------------------------------------------------
+# 六、检索（判断 4：四档整数分 + 字典序破平；判断 5：分数不落单元）
+# ----------------------------------------------------------------
+
+fn ckb_tolow(c: I32) -> I32:
+    when c >= 65:
+        when c <= 90:
+            return c + 32
+    return c
+
+# 大小写无关的「hay 含 needle 全部字符」（needle 按小写比）
+fn ckb_contains_ci(hay: Ptr, needle: Ptr) -> I32:
+    when hay == 0 || needle == 0:
+        return 0
+    let m: I32 = hub_strlen(needle)
+    when m == 0:
+        return 0
+    let hn: I32 = hub_strlen(hay)
+    when hn < m:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i + m > hn:
+            break
+        let ok: I32 = 1
+        let j: I32 = 0
+        loop:
+            when j >= m:
+                break
+            let a: I32 = ckb_tolow(ptr_read_u8(ptr_add(hay, i + j)) as I32)
+            let b: I32 = ckb_tolow(ptr_read_u8(ptr_add(needle, j)) as I32)
+            when a != b:
+                ok = 0
+                break
+            j = j + 1
+        when ok == 1:
+            return 1
+        i = i + 1
+    return 0
+
+# 整名相等（大小写无关）
+fn ckb_eq_ci(a: Ptr, b: Ptr) -> I32:
+    when a == 0 || b == 0:
+        return 0
+    let i: I32 = 0
+    loop:
+        let ca: I32 = ptr_read_u8(ptr_add(a, i)) as I32
+        let cb: I32 = ptr_read_u8(ptr_add(b, i)) as I32
+        when ca == 0:
+            when cb == 0:
+                return 1
+            return 0
+        when ckb_tolow(ca) != ckb_tolow(cb):
+            return 0
+        i = i + 1
+    return 0
+
+# query 里的一个 token：[s,e) 内的 [a-z0-9_] 串；返回 e，无更多则返回 -1
+fn ckb_token(q: Ptr, from: I32, n: I32, out: Ptr, cap: I32) -> I32:
+    let i: I32 = from
+    loop:
+        when i >= n:
+            return -1
+        when ckb_is_word(ptr_read_u8(ptr_add(q, i)) as I32) == 1:
+            break
+        i = i + 1
+    when i >= n:
+        return -1
+    let s: I32 = i
+    loop:
+        when i >= n:
+            break
+        when ckb_is_word(ptr_read_u8(ptr_add(q, i)) as I32) == 0:
+            break
+        i = i + 1
+    let w: I32 = i - s
+    when w > cap - 1:
+        w = cap - 1
+    let k: I32 = 0
+    loop:
+        when k >= w:
+            break
+        ptr_write_u8(ptr_add(out, k), ckb_tolow(ptr_read_u8(ptr_add(q, s + k)) as I32) as U8)
+        k = k + 1
+    ptr_write_u8(ptr_add(out, w), 0 as U8)
+    return i
+
+fn ckb_is_word(c: I32) -> I32:
+    when c >= 97:
+        when c <= 122:
+            return 1
+    when c >= 48:
+        when c <= 57:
+            return 1
+    when c == 95:
+        return 1
+    return 0
+
+# 一个单元的分数：0 = 不相关
+fn ckb_score_unit(u: Ptr, q: Ptr, qtok: Ptr, ntok: I32) -> I32:
+    let v: CkbUnit = *(u as *CkbUnit)
+    let sc: I32 = 0
+    when ckb_eq_ci(v.name, q) == 1:
+        return 1000
+    when ckb_contains_ci(v.name, q) == 1:
+        sc = sc + 300
+    let hay: Ptr = ckb_or_empty(v.sig)
+    when ntok == 0:
+        # 切不出 token 的查询（中文关键词就是这一类）：整串子串匹配，
+        # 否则模型用中文问「扫描」会一律落空
+        when ckb_contains_ci(hay, q) == 1:
+            sc = sc + 300
+        when v.example != 0:
+            when ckb_contains_ci(v.example, q) == 1:
+                sc = sc + 10
+        return sc
+    let i: I32 = 0
+    loop:
+        when i >= ntok:
+            break
+        let t: Ptr = ptr_add(qtok, i * CKB_TOK_MAX)
+        when ckb_contains_ci(v.name, t) == 1:
+            sc = sc + 40
+        else:
+            when ckb_contains_ci(hay, t) == 1:
+                sc = sc + 15
+        when v.example != 0:
+            when ckb_contains_ci(v.example, t) == 1:
+                sc = sc + 10
+        i = i + 1
+    return sc
+
+# 检索：*out_rows 交回一个 Tier-2 的自描述块（前 8 字节是 I32 计数，其后是 n 个 Ptr），
+# 调用方用 ckb_results_free 释放。返回命中数（0 = 无命中，非错误）。
+fn ckb_search(idx: Ptr, query: Ptr, top_k: I32, out_rows: Ptr) -> I32:
+    when idx == 0 || query == 0 || out_rows == 0:
+        return 0
+    *(out_rows as *Ptr) = 0 as Ptr
+    let k: I32 = top_k
+    when k <= 0:
+        k = 8
+    when k > CKB_TOP_MAX:
+        k = CKB_TOP_MAX
+    let qn: I32 = hub_strlen(query)
+    when qn == 0:
+        return 0
+    let qtok: Ptr = tool_heap_zero(CKB_TOK_MAXN * CKB_TOK_MAX)
+    when qtok == 0:
+        return 0
+    let ntok: I32 = 0
+    let pos: I32 = 0
+    loop:
+        when ntok >= CKB_TOK_MAXN:
+            break
+        pos = ckb_token(query, pos, qn, ptr_add(qtok, ntok * CKB_TOK_MAX), CKB_TOK_MAX)
+        when pos < 0:
+            break
+        ntok = ntok + 1
+    # 选择：链式插入到一条按 (分降, 名升) 有序的候选表
+    let res: Ptr = tool_heap_zero(8 + k * (8 + 4))
+    when res == 0:
+        tool_heap_free(qtok)
+        return 0
+    let rows: Ptr = res                       # 候选表：每条 12 字节（Ptr + I32 分）
+    let got: I32 = 0
+    let cur: Ptr = ckb_index_head(idx)
+    loop:
+        when cur == 0:
+            break
+        let sc: I32 = ckb_score_unit(cur, query, qtok, ntok)
+        when sc > 0:
+            got = ckb_insert_top(rows, k, got, cur, sc)
+        cur = ckb_unit_next(cur)
+    tool_heap_free(qtok)
+    let pack: Ptr = tool_heap_zero(8 + got * 8)
+    when pack == 0:
+        tool_heap_free(res)
+        return 0
+    *(pack as *I32) = got
+    let i: I32 = 0
+    loop:
+        when i >= got:
+            break
+        *(ptr_add(pack, 8 + i * 8) as *Ptr) = *(ptr_add(rows, i * (8 + 4)) as *Ptr)
+        i = i + 1
+    tool_heap_free(res)
+    *(out_rows as *Ptr) = pack
+    return got
+
+fn ckb_res_row(rows: Ptr, i: I32) -> Ptr:
+    return *(ptr_add(rows, i * (8 + 4)) as *Ptr)
+
+fn ckb_res_set_row(rows: Ptr, i: I32, v: Ptr):
+    *(ptr_add(rows, i * (8 + 4)) as *Ptr) = v
+    return
+
+fn ckb_res_score(rows: Ptr, i: I32) -> I32:
+    return *(ptr_add(rows, i * (8 + 4) + 8) as *I32)
+
+fn ckb_res_set_score(rows: Ptr, i: I32, v: I32):
+    *(ptr_add(rows, i * (8 + 4) + 8) as *I32) = v
+    return
+
+# 有序插入 + 溢出丢弃；返回新的条数（永不超过 cap）
+fn ckb_insert_top(rows: Ptr, cap: I32, got: I32, unit: Ptr, sc: I32) -> I32:
+    when cap <= 0:
+        return got
+    let n: I32 = got
+    when n >= cap:
+        # 表已满：比最差一条还差（或同分但名字靠后）就直接丢弃，不得挤掉已入选者
+        let last: I32 = cap - 1
+        when ckb_res_score(rows, last) > sc:
+            return got
+        when ckb_res_score(rows, last) == sc:
+            when ckb_strcmp_unit(ckb_res_row(rows, last), unit) <= 0:
+                return got
+        n = cap - 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ckb_res_score(rows, i) < sc:
+            break
+        when ckb_res_score(rows, i) == sc:
+            when ckb_strcmp_unit(ckb_res_row(rows, i), unit) > 0:
+                break
+        i = i + 1
+    let j: I32 = n
+    loop:
+        when j <= i:
+            break
+        ckb_res_set_row(rows, j, ckb_res_row(rows, j - 1))
+        ckb_res_set_score(rows, j, ckb_res_score(rows, j - 1))
+        j = j - 1
+    ckb_res_set_row(rows, i, unit)
+    ckb_res_set_score(rows, i, sc)
+    let now: I32 = got + 1
+    when now > cap:
+        now = cap
+    return now
+
+# 名字字典序破平：<0 a 在前
+fn ckb_strcmp_unit(a: Ptr, b: Ptr) -> I32:
+    return hub_strcmp(ckb_or_empty(ckb_unit_name(a)), ckb_or_empty(ckb_unit_name(b)))
+
+fn ckb_results_free(pack: Ptr):
+    tool_heap_free(pack)
+    return
+
+# pack 里的条数
+fn ckb_results_n(pack: Ptr) -> I32:
+    when pack == 0:
+        return 0
+    return *(pack as *I32)
+
+fn ckb_results_at(pack: Ptr, i: I32) -> Ptr:
+    return *(ptr_add(pack, 8 + i * 8) as *Ptr)
+
+# ----------------------------------------------------------------
+# 七、渲染（进上下文的就是这段文本，受 out_cap 硬夹）
+# ----------------------------------------------------------------
+
+fn ckb_render_cap(out_cap: I32) -> I32:
+    when out_cap <= 0 || out_cap > CKB_RENDER_CAP:
+        return CKB_RENDER_CAP
+    return out_cap
+
+fn ckb_render(pack: Ptr, out_cap: I32) -> Ptr:
+    let cap: I32 = ckb_render_cap(out_cap)
+    let buf: Ptr = tool_heap_zero(cap)
+    when buf == 0:
+        return 0 as Ptr
+    let w: I32 = 0
+    let n: I32 = ckb_results_n(pack)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let u: Ptr = ckb_results_at(pack, i)
+        let line: string = hub_format("%s %s (%s:%d)\n  %s\n" as Ptr,
+                                      ckb_kind_name(ckb_unit_kind(u) as U8),
+                                      ckb_or_empty(ckb_unit_name(u)),
+                                      ckb_or_empty(ckb_unit_file(u)),
+                                      ckb_unit_line(u),
+                                      ckb_sig_one_line(u))
+        let ln: I32 = hub_strlen(line as Ptr)
+        when w + ln + 1 >= cap:
+            # 一行都没装下时，宁可交回首行的截断前缀也不交回空串：
+            # 命中却渲染成空，模型会当成「查无此物」，这比截断更糟
+            when w > 0:
+                break
+            when ln > cap - 1:
+                ln = cap - 1
+            ptr_memcpy(ptr_add(buf, w), line as Ptr, ln as U64)
+            w = w + ln
+            break
+        ptr_memcpy(ptr_add(buf, w), line as Ptr, ln as U64)
+        w = w + ln
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, w), 0 as U8)
+    return buf
+
+# 多行 sig（view 块）在检索行里压成一行：换行 → " | "，避免撑破 out_cap。
+# 产物是**瞬态**串（ir_text 不复制、hub_format 只借用到本次调用结束），
+# 所以走 arena 的 ptr_calloc，绝不能用 tool_heap_free 去还它。
+fn ckb_sig_one_line(u: Ptr) -> Ptr:
+    let sig: Ptr = ckb_unit_sig(u)
+    when sig == 0:
+        return "" as Ptr
+    let n: I32 = hub_strlen(sig)
+    let out: Ptr = ptr_calloc(1, (n * 3 + 1) as U64)
+    when out == 0:
+        return sig
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(sig, i)) as I32
+        when c == 10:
+            let nl: I32 = ckb_unit_line(u)
+            when nl > 0 && i > 0:
+                ptr_memcpy(ptr_add(out, w), " | " as Ptr, 3 as U64)
+                w = w + 3
+        else:
+            when c != 13:
+                ptr_write_u8(ptr_add(out, w), c as U8)
+                w = w + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(out, w), 0 as U8)
+    return out
+
+fn ckb_render_free(buf: Ptr):
+    tool_heap_free(buf)
+    return
+
+# 名字取完整详情（api_detail 用）：模块→头注释一行 + usage；view→字段表；fn/const→声明行。
+# 产物是 Tier-2，调用方用 ckb_render_free 释放。
+fn ckb_detail(idx: Ptr, name: Ptr, out_cap: I32) -> Ptr:
+    when idx == 0 || name == 0:
+        return 0 as Ptr
+    let cur: Ptr = ckb_index_head(idx)
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        when ckb_eq_ci(ckb_unit_name(cur), name) == 1:
+            break
+        cur = ckb_unit_next(cur)
+    when cur == 0:
+        return 0 as Ptr
+    let cap: I32 = ckb_render_cap(out_cap)
+    let buf: Ptr = tool_heap_zero(cap)
+    when buf == 0:
+        return 0 as Ptr
+    let head: string = hub_format("%s %s\nfile: %s:%d\n" as Ptr,
+                                  ckb_kind_name(ckb_unit_kind(cur) as U8),
+                                  ckb_or_empty(ckb_unit_name(cur)),
+                                  ckb_or_empty(ckb_unit_file(cur)),
+                                  ckb_unit_line(cur))
+    let body: Ptr = ckb_sig_one_line(cur)
+    let hn: I32 = hub_strlen(head as Ptr)
+    let bn: I32 = hub_strlen(body)
+    when hn > cap - 1:
+        hn = cap - 1
+    ptr_memcpy(buf, head as Ptr, hn as U64)
+    when hn + bn + 1 < cap:
+        ptr_memcpy(ptr_add(buf, hn), body, bn as U64)
+        hn = hn + bn
+    ptr_write_u8(ptr_add(buf, hn), 0 as U8)
+    return buf
+
+# ----------------------------------------------------------------
+# 八、退化覆盖保护（纯函数，边界可钉进门禁）
+# 磁盘健全（>= CKB_MIN_ROWS 行）而内存稀疏（< CKB_MIN_ROWS 行）⇒ 一律拒，
+# force 也不例外 —— 这一条防的是「一次坏扫描把 8k 行的库覆成 3 行」。
+# ----------------------------------------------------------------
+
+fn ckb_save_guard_ok(disk_rows: I32, mem_rows: I32) -> I32:
+    when disk_rows >= CKB_MIN_ROWS && mem_rows < CKB_MIN_ROWS:
+        return CKB_ERR_DEGRADED
+    return 0
+
+# ----------------------------------------------------------------
+# 九、确定性 JSON 存取
+# 单元对象键固定按字典序插入：active example file kind line name origin scope sig trust
+# 顶层：count edges rows version —— rows 与 edges 的顺序都是文档序（见 ckb_add_unit /
+# ckb_scope_add 的追加式边表）。版本 2 起才有 edges 键；老档缺键按「无边」处理，不是坏档。
+# ----------------------------------------------------------------
+
+fn ckb_unit_json(a: Ptr, seq: U64, u: Ptr):
+    let m: U64 = ir_map(a)
+    ir_append_child(a, m, ir_pair(a, "active" as Ptr, ir_bool(a, (*(u as *CkbUnit)).active != 0)))
+    ir_append_child(a, m, ir_pair(a, "example" as Ptr, ir_text(a, ckb_or_empty(ckb_unit_example(u)))))
+    ir_append_child(a, m, ir_pair(a, "file" as Ptr, ir_text(a, ckb_or_empty(ckb_unit_file(u)))))
+    ir_append_child(a, m, ir_pair(a, "kind" as Ptr, ir_int(a, ckb_unit_kind(u) as I64)))
+    ir_append_child(a, m, ir_pair(a, "line" as Ptr, ir_int(a, ckb_unit_line(u) as I64)))
+    ir_append_child(a, m, ir_pair(a, "name" as Ptr, ir_text(a, ckb_or_empty(ckb_unit_name(u)))))
+    ir_append_child(a, m, ir_pair(a, "origin" as Ptr, ir_int(a, (*(u as *CkbUnit)).origin as I64)))
+    ir_append_child(a, m, ir_pair(a, "scope" as Ptr, ir_int(a, ckb_unit_scope(u) as I64)))
+    ir_append_child(a, m, ir_pair(a, "sig" as Ptr, ir_text(a, ckb_sig_one_line(u))))
+    ir_append_child(a, m, ir_pair(a, "trust" as Ptr, ir_int(a, (*(u as *CkbUnit)).trust as I64)))
+    ir_append_child(a, seq, m)
+    return
+
+fn ckb_save_index(idx: Ptr, path: Ptr, force: U8) -> I32:
+    when idx == 0 || path == 0:
+        return TOOL_ERR_ARG
+    let mem_rows: I32 = ckb_index_count(idx)
+    let d: Ptr = ckb_load_index(path)
+    let disk_rows: I32 = 0
+    when d != 0:
+        disk_rows = ckb_index_count(d)
+        ckb_index_free(d)
+    let g: I32 = ckb_save_guard_ok(disk_rows, mem_rows)
+    when g != 0:
+        return g
+    when disk_rows > 0:
+        when force == 0:
+            return TOOL_ERR_DUP
+    let a: Ptr = ir_arena_create(64)
+    when a == 0:
+        return TOOL_ERR_ROW
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    ir_append_child(a, root, ir_pair(a, "count" as Ptr, ir_int(a, mem_rows as I64)))
+    let eseq: U64 = ir_seq(a)
+    ir_append_child(a, root, ir_pair(a, "edges" as Ptr, eseq))
+    let eidx: CkbIndex = *(idx as *CkbIndex)
+    let en: I32 = 0
+    when eidx.scope_map != 0:
+        en = *(eidx.scope_map as *I32)
+    let ei: I32 = 0
+    loop:
+        when ei >= en:
+            break
+        let em: U64 = ir_map(a)
+        ir_append_child(a, em, ir_pair(a, "dst" as Ptr,
+                                       ir_text(a, ckb_or_empty(ckb_scope_item(eidx.scope_map, ei, 8)))))
+        ir_append_child(a, em, ir_pair(a, "src" as Ptr,
+                                       ir_text(a, ckb_or_empty(ckb_scope_item(eidx.scope_map, ei, 0)))))
+        ir_append_child(a, eseq, em)
+        ei = ei + 1
+    let seq: U64 = ir_seq(a)
+    ir_append_child(a, root, ir_pair(a, "rows" as Ptr, seq))
+    let cur: Ptr = ckb_index_head(idx)
+    loop:
+        when cur == 0:
+            break
+        ckb_unit_json(a, seq, cur)
+        cur = ckb_unit_next(cur)
+    ir_append_child(a, root, ir_pair(a, "version" as Ptr, ir_int(a, CKB_INDEX_VERSION as I64)))
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        return TOOL_ERR_ROW
+    let sl: HubSlice = json_encode(m)
+    let n: I32 = slice_len(sl)
+    let out: Ptr = tool_heap_zero(n + 1)
+    when out == 0:
+        slice_free(sl)
+        ir_model_free(m)
+        return TOOL_ERR_ROW
+    when n > 0:
+        ptr_memcpy(out, sl.data, n as U64)
+    let ok: Bool = hub_writefile(hub_from_cstr(path), hub_from_cstr(out))
+    slice_free(sl)
+    ir_model_free(m)
+    tool_heap_free(out)
+    when ok == false:
+        return TOOL_ERR_CALL
+    let iv: CkbIndex = *(idx as *CkbIndex)
+    iv.dirty = 0 as U8
+    *(idx as *CkbIndex) = iv
+    return TOOL_ERR_OK
+
+fn ckb_json_str(a: Ptr, m: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, m, key)
+    when h == 0:
+        return 0 as Ptr
+    let s: Ptr = ir_text_of(a, h)
+    when s == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text(s)
+
+fn ckb_json_int(a: Ptr, m: U64, key: Ptr) -> I64:
+    let h: U64 = ir_map_find(a, m, key)
+    when h == 0:
+        return 0 as I64
+    return ir_int_of(a, h)
+
+fn ckb_load_index(path: Ptr) -> Ptr:
+    when path == 0:
+        return 0 as Ptr
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0 as Ptr
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let ver: I64 = ckb_json_int(a, root, "version" as Ptr)
+    when ver as U32 != CKB_INDEX_VERSION:
+        ir_model_free(m)
+        return 0 as Ptr
+    let rows: U64 = ir_map_find(a, root, "rows" as Ptr)
+    when rows == 0 || ir_kind(a, rows) != IR_KIND_SEQ:
+        ir_model_free(m)
+        return 0 as Ptr
+    let cnt: I32 = ir_child_count(a, rows) as I32
+    let idx: Ptr = ckb_index_new(cnt + 64)
+    when idx == 0:
+        ir_model_free(m)
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let one: U64 = ir_child_at(a, rows, i)
+        when one != 0 && ir_kind(a, one) == IR_KIND_MAP:
+            let nm: Ptr = ckb_json_str(a, one, "name" as Ptr)
+            when nm != 0:
+                let fl: Ptr = ckb_json_str(a, one, "file" as Ptr)
+                let sg: Ptr = ckb_json_str(a, one, "sig" as Ptr)
+                let ex: Ptr = ckb_json_str(a, one, "example" as Ptr)
+                let kd: U8 = ckb_json_int(a, one, "kind" as Ptr) as U8
+                let ln: I32 = ckb_json_int(a, one, "line" as Ptr) as I32
+                let sp: U16 = ckb_json_int(a, one, "scope" as Ptr) as U16
+                ckb_add_unit(idx, kd, nm, fl, sg, ex, ln, sp)
+                tool_heap_free(nm)
+                tool_heap_free(fl)
+                tool_heap_free(sg)
+                tool_heap_free(ex)
+        i = i + 1
+    let es: U64 = ir_map_find(a, root, "edges" as Ptr)
+    when es != 0:
+        when ir_kind(a, es) == IR_KIND_SEQ:
+            let ec: I32 = ir_child_count(a, es) as I32
+            let ei: I32 = 0
+            loop:
+                when ei >= ec:
+                    break
+                let two: U64 = ir_child_at(a, es, ei)
+                when two != 0 && ir_kind(a, two) == IR_KIND_MAP:
+                    let s2: Ptr = ckb_json_str(a, two, "src" as Ptr)
+                    let d2: Ptr = ckb_json_str(a, two, "dst" as Ptr)
+                    when s2 != 0 && d2 != 0:
+                        ckb_scope_add(idx, s2, d2)
+                    tool_heap_free(s2)
+                    tool_heap_free(d2)
+                ei = ei + 1
+    ir_model_free(m)
+    let iv: CkbIndex = *(idx as *CkbIndex)
+    iv.dirty = 0 as U8
+    *(idx as *CkbIndex) = iv
+    return idx
+
+# ----------------------------------------------------------------
+# 十、进程内默认索引（工具签名只有 (ctx,args)，索引必须有个落点）
+# 所有权：set 只换指针，**旧表按返回值交回调用方自己释放**，此处不隐式 free ——
+# 隐式释放会让「先取旧表再换」的用法（热重载）无从下手
+# ----------------------------------------------------------------
+
+let CKB_DEFAULT: Ptr = null
+
+fn ckb_default_set(idx: Ptr) -> Ptr:
+    let old: Ptr = CKB_DEFAULT
+    CKB_DEFAULT = idx
+    return old
+
+fn ckb_default_get() -> Ptr:
+    return CKB_DEFAULT
+
+fn ckb_default_reset():
+    ckb_index_free(CKB_DEFAULT)
+    CKB_DEFAULT = 0 as Ptr
+    return
+
+# ----------------------------------------------------------------
+# 十一、L0 能力地图（常驻注入的原料：每**目录**一行，不是每模块一行）
+# 为什么按目录：全库上百模块，一模块一行最省也 ~5KB，超掉 1.5KB 就是破规；
+# 而模型缺的那一层知识本来就是「该去哪个前缀族找」，目录正是那一层。
+# 触顶不静默：装不下的域计入 dropped，末尾补一行「(+N 域未列)」，
+# 为此每行预留 48 字节 —— 截断事实必须可见（同 README §六 第 5 条的推论）。
+# §五之二 的扫描次序保证「同目录的单元连续出现」，分组因此是一趟线性扫；
+# 但**目录之间的次序来自 readdir，不是字典序**，所以组表按目录名有序插入（ckb_l0_place）：
+# 行序与「哪些行进得了表」都由字典序决定，与遍历次序无关。
+# 地图要进 prompt，prompt 必须换台机器也逐字节相同。
+# ----------------------------------------------------------------
+
+const CKB_L0_CAP = 1536
+const CKB_L0_MARK = 48
+
+# 路径的目录段（去掉尾斜杠）；无斜杠回 "."。产物走 arena，瞬态。
+fn ckb_dir_str(file: Ptr) -> Ptr:
+    let e: I32 = ckb_dir_len(file)
+    when e <= 1:
+        return "." as Ptr
+    let out: Ptr = ptr_calloc(1, (e + 1) as U64)
+    when out == 0:
+        return "." as Ptr
+    ptr_memcpy(out, file, (e - 1) as U64)
+    ptr_write_u8(ptr_add(out, e - 1), 0 as U8)
+    return out
+
+# 组表槽位：一条 32 字节 —— dir:Ptr@0  首个 fn 名:Ptr@8  m:I32@16  f:I32@20  v:I32@24  c:I32@28
+# 表是**有序的 top-K**（见 ckb_l0_place）：固定 256 槽足够，因为 1536 字节的预算最多容得下
+# 二十来行，而地图只可能印出「字典序最小的一批目录」—— 集合与遍历次序无关这件事才是要害。
+const CKB_L0_GROUP_MAX = 256
+const CKB_L0_GROW = 32
+
+fn ckb_l0_get_p(gs: Ptr, i: I32, off: I32) -> Ptr:
+    return *(ptr_add(gs, i * CKB_L0_GROW + off) as *Ptr)
+
+fn ckb_l0_set_p(gs: Ptr, i: I32, off: I32, v: Ptr):
+    *(ptr_add(gs, i * CKB_L0_GROW + off) as *Ptr) = v
+    return
+
+fn ckb_l0_get_i(gs: Ptr, i: I32, off: I32) -> I32:
+    return *(ptr_add(gs, i * CKB_L0_GROW + off) as *I32)
+
+fn ckb_l0_inc_i(gs: Ptr, i: I32, off: I32):
+    let p: Ptr = ptr_add(gs, i * CKB_L0_GROW + off)
+    *(p as *I32) = *(p as *I32) + 1
+    return
+
+fn ckb_l0_zero(gs: Ptr, i: I32):
+    let b: Ptr = ptr_add(gs, i * CKB_L0_GROW)
+    let k: I32 = 0
+    loop:
+        when k >= CKB_L0_GROW:
+            break
+        ptr_write_u8(ptr_add(b, k), 0 as U8)
+        k = k + 1
+    return
+
+fn ckb_l0_dir_at(gs: Ptr, i: I32) -> Ptr:
+    return ckb_l0_get_p(gs, i, 0)
+
+fn ckb_l0_swap(gs: Ptr, tmp: Ptr, a: I32, b: I32):
+    when a == b:
+        return
+    ptr_memcpy(tmp, ptr_add(gs, a * CKB_L0_GROW), CKB_L0_GROW as U64)
+    ptr_memcpy(ptr_add(gs, a * CKB_L0_GROW), ptr_add(gs, b * CKB_L0_GROW), CKB_L0_GROW as U64)
+    ptr_memcpy(ptr_add(gs, b * CKB_L0_GROW), tmp, CKB_L0_GROW as U64)
+    return
+
+# 新目录入表：表内**始终按目录名有序**，满了只收排在最后一名之前的目录（挤掉最后一名）。
+# 为什么不是追加：追加时「哪些目录进得了表」由 readdir 次序决定，同一棵仓库换台机器就换一张
+# 地图；有序插入把进表集合钉成「字典序最小的 CKB_L0_GROUP_MAX 个」，与遍历次序无关。
+fn ckb_l0_place(gs: Ptr, tmp: Ptr, dir: Ptr, ng: I32, out_idx: Ptr) -> I32:
+    when ng >= CKB_L0_GROUP_MAX:
+        when hub_strcmp(ckb_l0_dir_at(gs, ng - 1), dir) <= 0:
+            *(out_idx as *I32) = 0 - 1
+            return ng
+    let i: I32 = ng
+    when i >= CKB_L0_GROUP_MAX:
+        i = CKB_L0_GROUP_MAX - 1
+    ckb_l0_zero(gs, i)
+    ckb_l0_set_p(gs, i, 0, dir)
+    loop:
+        when i <= 0:
+            break
+        when hub_strcmp(ckb_l0_dir_at(gs, i - 1), dir) <= 0:
+            break
+        ckb_l0_swap(gs, tmp, i - 1, i)
+        i = i - 1
+    *(out_idx as *I32) = i
+    when ng < CKB_L0_GROUP_MAX:
+        return ng + 1
+    return ng
+
+fn ckb_capability_map(idx: Ptr, out_cap: I32) -> Ptr:
+    let cap: I32 = out_cap
+    when cap <= 0 || cap > CKB_L0_CAP:
+        cap = CKB_L0_CAP
+    let buf: Ptr = tool_heap_zero(cap)
+    when buf == 0:
+        return 0 as Ptr
+    let gs: Ptr = ptr_calloc(CKB_L0_GROUP_MAX as U64, CKB_L0_GROW as U64)
+    let tmp: Ptr = ptr_calloc(1, CKB_L0_GROW as U64)
+    when gs == 0 || tmp == 0:
+        tool_heap_free(buf)
+        return 0 as Ptr
+    let ng: I32 = 0
+    let seen: I32 = 0
+    let g: I32 = 0 - 1
+    let pos: I32 = 0
+    let anchor: Ptr = 0 as Ptr
+    let cur: Ptr = ckb_index_head(idx)
+    loop:
+        when cur == 0:
+            break
+        let f: Ptr = ckb_or_empty(ckb_unit_file(cur))
+        when anchor == 0 || ckb_same_dir(anchor, f) == 0:
+            anchor = f
+            seen = seen + 1
+            ng = ckb_l0_place(gs, tmp, ckb_dir_str(f), ng, &pos as Ptr)
+            g = pos
+        when g >= 0:
+            let k: I32 = ckb_unit_kind(cur)
+            when k == CKB_UNIT_MODULE:
+                ckb_l0_inc_i(gs, g, 16)
+            when k == CKB_UNIT_FN:
+                ckb_l0_inc_i(gs, g, 20)
+                when ckb_l0_get_p(gs, g, 8) == 0:
+                    ckb_l0_set_p(gs, g, 8, ckb_unit_name(cur))
+            when k == CKB_UNIT_VIEW:
+                ckb_l0_inc_i(gs, g, 24)
+            when k == CKB_UNIT_CONST:
+                ckb_l0_inc_i(gs, g, 28)
+        cur = ckb_unit_next(cur)
+    let n: I32 = ng
+    let dropped: I32 = seen - n
+    let w: I32 = 0
+    let r: I32 = 0
+    loop:
+        when r >= n:
+            break
+        let line: string = hub_format("%s m=%d f=%d v=%d c=%d 例:%s\n" as Ptr,
+                                      ckb_l0_get_p(gs, r, 0),
+                                      ckb_l0_get_i(gs, r, 16), ckb_l0_get_i(gs, r, 20),
+                                      ckb_l0_get_i(gs, r, 24), ckb_l0_get_i(gs, r, 28),
+                                      ckb_or_empty(ckb_l0_get_p(gs, r, 8)))
+        let ln: I32 = hub_strlen(line as Ptr)
+        when w + ln + CKB_L0_MARK > cap:
+            dropped = dropped + (n - r)
+            break
+        ptr_memcpy(ptr_add(buf, w), line as Ptr, ln as U64)
+        w = w + ln
+        r = r + 1
+    when dropped > 0:
+        let mk: string = hub_format("(+%d 域未列，用 api_lookup 查)\n" as Ptr, dropped)
+        let mn: I32 = hub_strlen(mk as Ptr)
+        when w + mn + 1 <= cap:
+            ptr_memcpy(ptr_add(buf, w), mk as Ptr, mn as U64)
+            w = w + mn
+    ptr_write_u8(ptr_add(buf, w), 0 as U8)
+    return buf
+
+# ----------------------------------------------------------------
+# 十二、L2 作用域预取（import 图）：改一个模块时，把它**直接** import 的模块的函数头带上
+# 三条口径写在这里，免得后来者当成没做完：
+# 1) 只做一跳。传递闭包要在环形依赖上带 visited 集，而 2KB 预算本来装不下三跳的签名；
+#    一跳正好覆盖「我正在改的这个文件依赖谁的哪些动词」这一层缺口。
+# 2) import 目标按仓库约定是**根相对路径**（import "L1-base/hub_ptr.bs"），
+#    而被扫文件的路径可能带 "./" 前缀（整树扫描从 "." 起），故比对时剥前导 "./"。
+# 3) 装不下必须说话，纪律同 L0 的「(+N 域未列)」。
+# 边表是**追加序**（= 文档序），存取往返因此逐字节不变；链表头插会把次序翻一面，
+# 每存一次翻一次，那个「载入等价」断言就成了假命题。
+# ----------------------------------------------------------------
+
+const CKB_SCOPE_CAP = 2048
+const CKB_SCOPE_MARK = 48
+const CKB_SCOPE_EDGE = 16
+const CKB_SCOPE_HEAD = 8
+
+# import 行的引号内目标：`import "L1-base/hub_ptr.bs"` → `L1-base/hub_ptr.bs`。
+# 没有引号或引号内为空即回 0（一行 `import ""` 不构成边）。产物 Tier-2，调用方释放。
+fn ckb_import_target(line: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(line)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(line, i)) == 34:
+            break
+        i = i + 1
+    when i >= n:
+        return 0 as Ptr
+    let s: I32 = i + 1
+    let j: I32 = s
+    loop:
+        when j >= n:
+            break
+        when ptr_read_u8(ptr_add(line, j)) == 34:
+            break
+        j = j + 1
+    when j <= s:
+        return 0 as Ptr
+    return ckb_dup_range(line, s, j)
+
+# 边表（Tier-2，随索引跨轮存活）：[0]=n I32  [4]=cap I32  自 8 起每项 {src:Ptr, dst:Ptr}
+fn ckb_scope_n(idx: Ptr) -> I32:
+    when idx == 0:
+        return 0
+    let t: Ptr = (*(idx as *CkbIndex)).scope_map
+    when t == 0:
+        return 0
+    return *(t as *I32)
+
+fn ckb_scope_item(t: Ptr, i: I32, off: I32) -> Ptr:
+    return *(ptr_add(t, CKB_SCOPE_HEAD + i * CKB_SCOPE_EDGE + off) as *Ptr)
+
+# 写入器必须单开一个：ckb_scope_item 取的是**槽里的值**，
+# 拿它的返回当地址写回去就是往 0 号地址写（首轮扫描即段错误）
+fn ckb_scope_set(t: Ptr, i: I32, off: I32, v: Ptr):
+    *(ptr_add(t, CKB_SCOPE_HEAD + i * CKB_SCOPE_EDGE + off) as *Ptr) = v
+    return
+
+# 剥掉前导 "./" 后逐字节相等即同一路径
+fn ckb_path_eq(a: Ptr, b: Ptr) -> I32:
+    let x: Ptr = a
+    let y: Ptr = b
+    when x == 0 || y == 0:
+        return 0
+    when ptr_read_u8(x) == 46:
+        when ptr_read_u8(ptr_add(x, 1)) == 47:
+            x = ptr_add(x, 2)
+    when ptr_read_u8(y) == 46:
+        when ptr_read_u8(ptr_add(y, 1)) == 47:
+            y = ptr_add(y, 2)
+    when hub_str_eq(x, y):
+        return 1
+    return 0
+
+fn ckb_scope_has(idx: Ptr, src: Ptr, dst: Ptr) -> I32:
+    let t: Ptr = (*(idx as *CkbIndex)).scope_map
+    when t == 0:
+        return 0
+    let n: I32 = *(t as *I32)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ckb_path_eq(ckb_scope_item(t, i, 0), src) == 1:
+            when ckb_path_eq(ckb_scope_item(t, i, 8), dst) == 1:
+                return 1
+        i = i + 1
+    return 0
+
+# 扩容：只搬边表本身，指针字段逐个拷（src/dst 是堆串，不动）
+fn ckb_scope_grow(old: Ptr, need: I32) -> Ptr:
+    let ocur: I32 = 0
+    when old != 0:
+        ocur = *(ptr_add(old, 4) as *I32)
+    let cap: I32 = 16
+    loop:
+        when cap >= need:
+            break
+        when cap > 1048576:
+            break
+        cap = cap * 2
+    when cap <= ocur:
+        return old
+    let fresh: Ptr = tool_heap_zero(CKB_SCOPE_HEAD + cap * CKB_SCOPE_EDGE)
+    when fresh == 0:
+        return old
+    *(ptr_add(fresh, 4) as *I32) = cap
+    when old != 0:
+        let n: I32 = *(old as *I32)
+        *(fresh as *I32) = n
+        ptr_memcpy(ptr_add(fresh, CKB_SCOPE_HEAD), ptr_add(old, CKB_SCOPE_HEAD),
+                   (n * CKB_SCOPE_EDGE) as U64)
+        tool_heap_free(old)
+    return fresh
+
+# 登记一条 import 边（去重；自环直接丢 —— 自环在 L2 的语义就是「读自己」，没东西要预取）
+fn ckb_scope_add(idx: Ptr, src: Ptr, dst: Ptr):
+    when idx == 0 || src == 0 || dst == 0:
+        return
+    let v: CkbIndex = *(idx as *CkbIndex)
+    when v.header.type != HUB_CKB_INDEX:
+        return
+    when ckb_path_eq(src, dst) == 1:
+        return
+    when v.scope_map == 0:
+        v.scope_map = ckb_scope_grow(0 as Ptr, 1)
+        *(idx as *CkbIndex) = v
+    when ckb_scope_has(idx, src, dst) == 1:
+        return
+    let n: I32 = ckb_scope_n(idx)
+    let cur: I32 = 0
+    when v.scope_map != 0:
+        cur = *(ptr_add(v.scope_map, 4) as *I32)
+    when n >= cur:
+        v.scope_map = ckb_scope_grow(v.scope_map, n + 1)
+        *(idx as *CkbIndex) = v
+    let t: Ptr = v.scope_map
+    when t == 0:
+        return
+    let s: Ptr = tool_heap_dup_text(src)
+    let d: Ptr = tool_heap_dup_text(dst)
+    when s == 0 || d == 0:
+        tool_heap_free(s)
+        tool_heap_free(d)
+        return
+    ckb_scope_set(t, n, 0, s)
+    ckb_scope_set(t, n, 8, d)
+    *(t as *I32) = n + 1
+    v.dirty = 1 as U8
+    *(idx as *CkbIndex) = v
+    return
+
+fn ckb_scope_free(idx: Ptr):
+    when idx == 0:
+        return
+    let v: CkbIndex = *(idx as *CkbIndex)
+    when v.scope_map == 0:
+        return
+    let t: Ptr = v.scope_map
+    let n: I32 = *(t as *I32)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        tool_heap_free(ckb_scope_item(t, i, 0))
+        tool_heap_free(ckb_scope_item(t, i, 8))
+        i = i + 1
+    tool_heap_free(t)
+    v.scope_map = 0 as Ptr
+    *(idx as *CkbIndex) = v
+    return
+
+# 渲染：命中文件的每个直接依赖，把「import 了谁」和那个模块里的 fn 声明行一起列出。
+# 产物 Tier-2，调用方用 ckb_render_free 释放；没有可预取的行即交回 0（不是空串 ——
+# 空串会让模型以为「这个文件没有依赖」，而 0 让调用方明说「无预取」）。
+# 先数一遍再写一遍：装不下的行数要说得出数，而边表没有「总行数」这个现成字段。
+fn ckb_scope_rows(idx: Ptr, file: Ptr) -> I32:
+    let total: I32 = ckb_scope_n(idx)
+    let rows: I32 = 0
+    let e: I32 = 0
+    loop:
+        when e >= total:
+            break
+        let t: Ptr = (*(idx as *CkbIndex)).scope_map
+        when ckb_path_eq(ckb_scope_item(t, e, 0), file) == 1:
+            let dst: Ptr = ckb_scope_item(t, e, 8)
+            let cur: Ptr = ckb_index_head(idx)
+            loop:
+                when cur == 0:
+                    break
+                when ckb_unit_kind(cur) == CKB_UNIT_FN:
+                    when ckb_path_eq(ckb_unit_file(cur), dst) == 1:
+                        rows = rows + 1
+                cur = ckb_unit_next(cur)
+        e = e + 1
+    return rows
+
+fn ckb_scope_api(idx: Ptr, file: Ptr, out_cap: I32) -> Ptr:
+    when idx == 0 || file == 0:
+        return 0 as Ptr
+    let cap: I32 = out_cap
+    when cap <= 0 || cap > CKB_SCOPE_CAP:
+        cap = CKB_SCOPE_CAP
+    let rows: I32 = ckb_scope_rows(idx, file)
+    when rows == 0:
+        return 0 as Ptr
+    let buf: Ptr = tool_heap_zero(cap)
+    when buf == 0:
+        return 0 as Ptr
+    let w: I32 = 0
+    let printed: I32 = 0
+    let total: I32 = ckb_scope_n(idx)
+    let e: I32 = 0
+    loop:
+        when e >= total:
+            break
+        let t: Ptr = (*(idx as *CkbIndex)).scope_map
+        when ckb_path_eq(ckb_scope_item(t, e, 0), file) == 1:
+            let dst: Ptr = ckb_scope_item(t, e, 8)
+            let hd: Ptr = hub_format("import %s" as Ptr, dst)
+            let hn: I32 = hub_strlen(hd as Ptr)
+            when w + hn + 1 + CKB_SCOPE_MARK <= cap:
+                ptr_memcpy(ptr_add(buf, w), hd as Ptr, hn as U64)
+                w = w + hn
+                *(ptr_add(buf, w) as *U8) = 10 as U8
+                w = w + 1
+            let cur: Ptr = ckb_index_head(idx)
+            loop:
+                when cur == 0:
+                    break
+                when ckb_unit_kind(cur) == CKB_UNIT_FN:
+                    when ckb_path_eq(ckb_unit_file(cur), dst) == 1:
+                        let line: Ptr = ckb_sig_one_line(cur)
+                        let ln: I32 = hub_strlen(line)
+                        when w + ln + 1 + CKB_SCOPE_MARK <= cap:
+                            ptr_memcpy(ptr_add(buf, w), line, ln as U64)
+                            w = w + ln
+                            *(ptr_add(buf, w) as *U8) = 10 as U8
+                            w = w + 1
+                            printed = printed + 1
+                cur = ckb_unit_next(cur)
+        e = e + 1
+    when printed < rows:
+        let mk: Ptr = hub_format("(+%d 项未列，用 api_lookup 查)\n" as Ptr, rows - printed)
+        let mn: I32 = hub_strlen(mk as Ptr)
+        when w + mn + 1 <= cap:
+            ptr_memcpy(ptr_add(buf, w), mk as Ptr, mn as U64)
+            w = w + mn
+    ptr_write_u8(ptr_add(buf, w), 0 as U8)
+    return buf
+

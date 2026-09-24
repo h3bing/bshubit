@@ -1,0 +1,160 @@
+# ================================================================
+# @title: HubFont — 位图字体（字形图集）
+# @layer: L4-domain/font
+# @category: font
+# @description: 预烘焙字形图集的统一 Hub 表示：图集图像 + 码点→图集矩形记录表
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L4-domain/media/hub_image.bs,
+#   L2-structure/hub_intmap.bs, L4-domain/font/hub_font_render.bs
+# @ai_keywords: hub, font, 字体, 字形, 图集, 码点, L4, font
+# @usage: f = hub_font_create(atlas, 16, 20)；hub_font_add_glyph(f, cp, x, y, w, h, adv, by)；
+#   hub_font_glyph(f, cp, info) 查回矩形
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/media/hub_image.bs"
+import "L2-structure/hub_intmap.bs"
+# ----------------------------------------------------------------
+# 一、布局
+# 图集内嵌（HubImage @32，含自身头部），码点索引内嵌（HubIntMap @152）。
+# 字形记录不进头部：条数随烘焙进度增长，用记录数组 + 整数键索引存**记录下标**而非
+# 位段打包——16 位的 x/y/w/h 再加 advance/bearing 塞不进一个 I64，
+# 硬塞要么截断字段要么把取整规则写成分子链，两头都是坑。
+# 索引必须是 HubIntMap 而非 HubMap：码点是数值，HubMap 的键是字符串（要 strlen/str_eq），
+# 把 65 当指针传进去就是读地址 65。
+# ----------------------------------------------------------------
+
+view HubGlyphInfo:
+    x:         U16 @ 0    # 图集内左上角 x
+    y:         U16 @ 2    # 图集内左上角 y
+    w:         U16 @ 4    # 字形宽
+    h:         U16 @ 6    # 字形高
+    advance:   U8  @ 8    # 前进量（像素）
+    bearing_y: I8   @ 9   # 基线偏移（向上为正）
+    reserved0: U8  @ 10   # 保留，必须为 0
+    reserved1: U8  @ 11   # 保留，必须为 0
+
+const HUB_GLYPH_INFO_SIZE = 12
+
+view HubFont:
+    header:      HubHeader @ 0     # type = HUB_FONT
+    atlas:       HubImage @ 32     # 字形图集（所有字形像素集中于此）
+    glyphs:      HubIntMap @ 152     # 码点 -> 记录下标 + 1
+    recs:        Ptr @ 208         # 字形记录数组，每项 HUB_GLYPH_INFO_SIZE 字节
+    rec_n:       I32 @ 216         # 已登记记录数
+    rec_cap:     I32 @ 220         # 记录数组容量
+    size_px:     U16 @ 224         # 标称字号（像素）
+    line_height: U16 @ 226         # 行高（像素）
+
+const HUB_FONT_SIZE: I32 = 232
+# ----------------------------------------------------------------
+# 二、生命周期
+# ----------------------------------------------------------------
+
+# 创建字体：图集由调用方烘焙（尺寸按排布决定），记录表按 64 条起步
+fn hub_font_create(atlas: HubImage, size_px: U16, line_height: U16) -> HubFont:
+    let f: HubFont
+    f.header = hub_header_create(HUB_FONT, HUB_FONT_SIZE as U32)
+    f.atlas = atlas
+    f.glyphs = hub_intmap_create(64)
+    f.rec_cap = 64
+    f.rec_n = 0
+    f.recs = ptr_calloc(f.rec_cap as U64, HUB_GLYPH_INFO_SIZE as U64)
+    f.size_px = size_px
+    f.line_height = line_height
+    return f
+
+# 释放字体：图集像素、索引槽位区、记录数组是三类堆资源，逐一归还
+fn hub_font_free(f: HubFont):
+    hub_image_free(f.atlas)
+    hub_intmap_free(f.glyphs)
+    when f.recs != 0:
+        ptr_free(f.recs)
+    f.recs = 0 as Ptr
+    f.rec_n = 0
+# ----------------------------------------------------------------
+# 三、字形登记与查询
+# 键是码点数值、载荷是记录在 recs 里的下标 + 1；重复登记同一码点覆盖旧矩形，
+# 记录只增不复用（图集位图不回退，复用下标会把两条字形的矩形搅在一起）。
+# ----------------------------------------------------------------
+
+# 追加一条字形记录，返回下标；容量不足翻倍，失败返回 -1
+fn hub_font_push_rec(f: HubFont, x: U16, y: U16, w: U16, h: U16, advance: U8, bearing_y: I8) -> I32:
+    when f.recs == 0:
+        return 0 - 1
+    when f.rec_n >= f.rec_cap:
+        let nc: I32 = f.rec_cap * 2
+        let nr: Ptr = ptr_calloc(nc as U64, HUB_GLYPH_INFO_SIZE as U64)
+        when nr == 0:
+            return 0 - 1
+        ptr_memcpy(nr, f.recs, (f.rec_n * HUB_GLYPH_INFO_SIZE) as U64)
+        ptr_free(f.recs)
+        f.recs = nr
+        f.rec_cap = nc
+    let rec: Ptr = ptr_add(f.recs, f.rec_n * HUB_GLYPH_INFO_SIZE)
+    hub_font_write_rec(rec, x, y, w, h, advance, bearing_y)
+    f.rec_n = f.rec_n + 1
+    return f.rec_n - 1
+
+# 按码点查询字形矩形；未命中返回空指针，命中时把记录抄进 out
+# 载荷存的是 idx+1：hub_intmap_get 未命中回 0，而下标 0 是合法记录，
+# 不偏这一位就分不清「第一条字形」和「没有这条字形」。
+fn hub_font_glyph(f: HubFont, codepoint: I32, out: Ptr) -> Ptr:
+    when out == 0:
+        return 0 as Ptr
+    let biased: I64 = hub_intmap_get(f.glyphs, codepoint, 0 as Ptr)
+    let n: I64 = f.rec_n as I64
+    when biased <= 0 as I64 || biased > n:
+        return 0 as Ptr
+    let idx: I32 = (biased - 1 as I64) as I32
+    ptr_memcpy(out, ptr_add(f.recs, idx * HUB_GLYPH_INFO_SIZE), HUB_GLYPH_INFO_SIZE as U64)
+    return out
+# ----------------------------------------------------------------
+# 四、图集区域读写（HubGlyphInfo 布局的唯一实现处）
+# ----------------------------------------------------------------
+
+fn hub_font_write_rec(rec: Ptr, x: U16, y: U16, w: U16, h: U16, advance: U8, bearing_y: I8):
+    ptr_write_u16(rec, x)
+    ptr_write_u16(ptr_add(rec, 2), y)
+    ptr_write_u16(ptr_add(rec, 4), w)
+    ptr_write_u16(ptr_add(rec, 6), h)
+    ptr_write_u8(ptr_add(rec, 8), advance)
+    ptr_write_i8(ptr_add(rec, 9), bearing_y)
+    ptr_write_u8(ptr_add(rec, 10), 0 as U8)
+    ptr_write_u8(ptr_add(rec, 11), 0 as U8)
+
+fn hub_font_rec_x(rec: Ptr) -> U16:
+    return ptr_read_u16(rec)
+
+fn hub_font_rec_y(rec: Ptr) -> U16:
+    return ptr_read_u16(ptr_add(rec, 2))
+
+fn hub_font_rec_w(rec: Ptr) -> U16:
+    return ptr_read_u16(ptr_add(rec, 4))
+
+fn hub_font_rec_h(rec: Ptr) -> U16:
+    return ptr_read_u16(ptr_add(rec, 6))
+
+fn hub_font_rec_advance(rec: Ptr) -> U8:
+    return ptr_read_u8(ptr_add(rec, 8))
+
+fn hub_font_rec_bearing_y(rec: Ptr) -> I8:
+    return ptr_read_i8(ptr_add(rec, 9))
+
+# 登记字形：进记录数组并把「下标 + 1」挂到码点上
+fn hub_font_add_glyph(f: HubFont, codepoint: I32, x: U16, y: U16, w: U16, h: U16, advance: U8, bearing_y: I8) -> I32:
+    let idx: I32 = hub_font_push_rec(f, x, y, w, h, advance, bearing_y)
+    when idx < 0:
+        return 0 - 1
+    when hub_intmap_put(f.glyphs, codepoint, (idx + 1) as I64) < 0:
+        return 0 - 1
+    return 0
+
+# 已登记字形数（码点数，重复登记不重复计数）
+fn hub_font_glyph_count(f: HubFont) -> I32:
+    return hub_intmap_size(f.glyphs)
+
+# 图集视图：与字体共用像素区，可直接交给 gfx / hub_image_fx 采样
+fn hub_font_atlas(f: HubFont) -> HubImage:
+    return f.atlas

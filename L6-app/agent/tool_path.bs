@@ -1,0 +1,200 @@
+# ================================================================
+# @title: ToolPath — 工具路径解析与工作区围栏
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把模型给定的相对/绝对路径归一化为绝对路径，并判定是否落在账户工作区内；越界返回空指针供守卫拒绝
+# @related: core.bs, L1-base/hub_ptr.bs, tool_ctx.bs
+# @ai_keywords: hub, path, 路径, 归一化, 围栏, workspace, jail, L6, agent
+# @usage: abs = tool_path_resolve("/root/ws/acct", "src/main.bs") 得 Tier-2 堆绝对路径；越界返回 0
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# 长度上限：3GB 机器上给解析工作一个硬边界，不接受无界输入
+const TOOL_PATH_MAX   = 4096
+const TOOL_PATH_DEPTH = 64
+
+# 错误码（0 成功 / 负为专属失败）
+const PATH_ERR_ARG   = -31  # 参数为空或形态非法
+const PATH_ERR_LONG  = -32  # 拼接或结果超上限
+const PATH_ERR_DEEP  = -33  # 层级超限
+const PATH_ERR_ESC   = -34  # 归一化途中以 .. 越出地板
+const PATH_ERR_OUTSIDE = -35 # 归一化成功但结果落在工作区之外
+const PATH_ERR_NOMEM   = -36 # 解析缓冲分配失败
+
+# ----------------------------------------------------------------
+# 一、工作区根归一化
+# 去掉重复斜杠与尾斜杠（根 '/' 除外）；不解释 '.' / '..'——工作区根由配置给出
+# 返回 Tier-2 堆串，调用方 tool_heap_free；非绝对路径返回 0
+# ----------------------------------------------------------------
+
+fn tool_path_root(workspace: Ptr) -> Ptr:
+    when workspace == 0:
+        return 0 as Ptr
+    when ptr_read_u8(workspace) != 47:
+        return 0 as Ptr
+    let wl: I32 = hub_strlen(workspace)
+    when wl >= TOOL_PATH_MAX:
+        return 0 as Ptr
+    let out: Ptr = tool_heap_zero(TOOL_PATH_MAX)
+    when out == 0:
+        return 0 as Ptr
+    let w: I32 = 0
+    let i: I32 = 1
+    loop:
+        when i >= wl:
+            break
+        when ptr_read_u8(ptr_add(workspace, i)) == 47:
+            i = i + 1
+        else:
+            let st: I32 = i
+            loop:
+                when i < wl && ptr_read_u8(ptr_add(workspace, i)) != 47:
+                    i = i + 1
+                else:
+                    break
+            let sl: I32 = i - st
+            when w + sl + 2 >= TOOL_PATH_MAX:
+                tool_heap_free(out)
+                return 0 as Ptr
+            ptr_write_u8(ptr_add(out, w), 47)
+            w = w + 1
+            ptr_memcpy(ptr_add(out, w), ptr_add(workspace, st), sl as U64)
+            w = w + sl
+    when w == 0:
+        ptr_write_u8(out, 47)
+        w = 1
+    ptr_write_u8(ptr_add(out, w), 0)
+    return out
+
+# ----------------------------------------------------------------
+# 二、对外解析
+# 算法：单遍切段重建。'.' 跳过；'..' 回退一段，回退越过地板即判逃逸；
+#       其余段带一个分隔斜杠追加。
+#       地板 = 工作区根长度（相对路径）或 1（绝对路径，即文件系统根）。
+#       绝对路径重建后再做前缀判定，故 "/etc/passwd" 之类直接落在根之外。
+# 返回：0 成功（out 单元写入 Tier-2 堆绝对路径）；负为 PATH_ERR_*
+# ----------------------------------------------------------------
+
+fn tool_path_resolve_into(workspace: Ptr, path: Ptr, out: Ptr) -> I32:
+    when workspace == 0 || path == 0 || out == 0:
+        return PATH_ERR_ARG
+    when ptr_read_u8(path) == 0:
+        return PATH_ERR_ARG
+    let root: Ptr = tool_path_root(workspace)
+    when root == 0:
+        return PATH_ERR_ARG
+    let rlen: I32 = hub_strlen(root)
+    let buf: Ptr = tool_heap_zero(TOOL_PATH_MAX)
+    when buf == 0:
+        tool_heap_free(root)
+        return PATH_ERR_NOMEM
+    let w: I32 = 0
+    let floor: I32 = 1
+    let i: I32 = 0
+    when ptr_read_u8(path) != 47:
+        # 相对路径：以工作区根为起点，回退不得越出根
+        ptr_memcpy(buf, root, rlen as U64)
+        w = rlen
+        floor = rlen
+    else:
+        # 绝对路径：从文件系统根重建，末尾再裁决；跳过开头的分隔符
+        ptr_write_u8(buf, 47)
+        w = 1
+        floor = 1
+        i = 1
+    let plen: I32 = hub_strlen(path)
+    let depth: I32 = 0
+    let esc: Bool = false
+    loop:
+        when esc || i >= plen:
+            break
+        when ptr_read_u8(ptr_add(path, i)) == 47:
+            i = i + 1
+        else:
+            let st: I32 = i
+            loop:
+                when i < plen && ptr_read_u8(ptr_add(path, i)) != 47:
+                    i = i + 1
+                else:
+                    break
+            let sl: I32 = i - st
+            # '.' 当前目录：不产生任何输出
+            when sl == 1 && ptr_read_u8(ptr_add(path, st)) == 46:
+                continue
+            # '..' 上级：越过地板即逃逸，不静默夹取
+            when sl == 2 && ptr_read_u8(ptr_add(path, st)) == 46 && ptr_read_u8(ptr_add(path, st + 1)) == 46:
+                when w <= floor:
+                    esc = true
+                else:
+                    let back: I32 = w - 1
+                    loop:
+                        when back > floor && ptr_read_u8(ptr_add(buf, back)) != 47:
+                            back = back - 1
+                        else:
+                            break
+                    when ptr_read_u8(ptr_add(buf, back)) == 47:
+                        w = back
+                    else:
+                        w = floor
+                    when depth > 0:
+                        depth = depth - 1
+                continue
+            when depth >= TOOL_PATH_DEPTH:
+                tool_heap_free(buf)
+                tool_heap_free(root)
+                return PATH_ERR_DEEP
+            when w + sl + 2 >= TOOL_PATH_MAX:
+                tool_heap_free(buf)
+                tool_heap_free(root)
+                return PATH_ERR_LONG
+            when ptr_read_u8(ptr_add(buf, w - 1)) != 47:
+                ptr_write_u8(ptr_add(buf, w), 47)
+                w = w + 1
+            ptr_memcpy(ptr_add(buf, w), ptr_add(path, st), sl as U64)
+            w = w + sl
+            depth = depth + 1
+    ptr_write_u8(ptr_add(buf, w), 0)
+    # 逃逸一旦成立即否，绝不因 esc 分支未清 ok 而放行（围栏不得默认通过）
+    let ok: Bool = false
+    when esc == false:
+        ok = tool_path_within(buf, w, root, rlen)
+    tool_heap_free(root)
+    when ok == false:
+        tool_heap_free(buf)
+        when esc:
+            return PATH_ERR_ESC
+        return PATH_ERR_OUTSIDE
+    *(out as *Ptr) = buf
+    return 0
+
+# 围栏判定：结果必须严格落在 ws 根之下（等于根本身不算——写根目录不是工具意图）
+fn tool_path_within(abs: Ptr, alen: I32, ws: Ptr, wlen: I32) -> Bool:
+    when wlen == 1 && ptr_read_u8(ws) == 47:
+        return alen > 1
+    when alen <= wlen:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= wlen:
+            break
+        when ptr_read_u8(ptr_add(abs, i)) != ptr_read_u8(ptr_add(ws, i)):
+            return false
+        i = i + 1
+    when ptr_read_u8(ptr_add(abs, wlen)) != 47:
+        return false
+    return true
+
+# 薄封装：只关心结果的调用方用这个；越界/失败一律回 0
+fn tool_path_resolve(workspace: Ptr, path: Ptr) -> Ptr:
+    let unit: Ptr = ptr_calloc(1, 8 as U64)
+    when unit == 0:
+        return 0 as Ptr
+    let rc: I32 = tool_path_resolve_into(workspace, path, unit)
+    when rc != 0:
+        return 0 as Ptr
+    return *(unit as *Ptr)
+

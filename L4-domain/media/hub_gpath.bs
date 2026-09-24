@@ -1,0 +1,283 @@
+# ================================================================
+# @title: HubGPath — 矢量路径
+# @layer: L4-domain/media
+# @category: media
+# @description: 二维矢量路径的统一 Hub 表示：1/256 像素定点坐标，曲线在构造期即平坦化为
+#               直线段（无浮点、无超越函数），下游 hub_gfx 只需处理 move/line/close 三种节点
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/media/hub_image.bs
+# @ai_keywords: hub, path, 路径, 贝塞尔, 圆弧, 椭圆, 圆角矩形, 平坦化, 矢量, L4, media
+# @usage: p = hub_gpath_create(); hub_gpath_move_to(p, hub_gpath_px(10), ...); 用完 hub_gpath_free(p)
+# @complexity: high
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "core.bs"
+
+# ----------------------------------------------------------------
+# 一、坐标约定与节点类型
+# 坐标为 1/256 像素定点：hub_gpath_px(10) == 2560。像素 (x,y) 的中心是
+# 几何点 (x+0.5, y+0.5)，故整数路径坐标落在像素**边线**上而非像素中心。
+# 覆盖判定一律半开 [xa, xb)：中心恰在边界上的像素不 ink。
+# ----------------------------------------------------------------
+
+const HUB_GPATH_SHIFT = 8
+const HUB_GPATH_ONE   = 256
+
+const HUB_GPATH_MOVE  = 0
+const HUB_GPATH_LINE  = 1
+const HUB_GPATH_CLOSE = 2
+
+# 节点步长 12 字节：kind / x / y 各一个 I32
+const HUB_GPATH_STRIDE = 12
+
+view HubGPath:
+    ptr: Ptr @ 0     # 节点数组首地址，NULL 表示未分配
+    len: I32 @ 8     # 节点数
+    cap: I32 @ 12    # 容量（节点数）
+
+const HUB_GPATH_SIZE = 16
+
+# 弧平坦化的最大递归深度：2^9 = 512 段，足够把容差压到任意曲率
+const GPATH_MAX_DEPTH = 9
+# 细分容差（1/256 像素）。阈值按控制点偏离量的**粗界**判定，取偏保守一档，
+# 保证实际几何误差远小于半像素——门禁里 (45,32) ink / (46,32) 不 ink 这类
+# 贴边断言就靠这一档站稳。
+const GPATH_TOL = 20
+
+# ----------------------------------------------------------------
+# 二、生命周期与增删
+# ----------------------------------------------------------------
+
+fn hub_gpath_px(v: I32) -> I32:
+    return v << HUB_GPATH_SHIFT
+
+fn hub_gpath_create() -> HubGPath:
+    let p: HubGPath
+    return p
+
+# 释放后句柄置空：view 形参按引用传递，调用方的变量同步归零
+fn hub_gpath_free(p: HubGPath):
+    ptr_free(p.ptr)
+    p.ptr = null
+    p.len = 0
+    p.cap = 0
+
+# 追加一个节点（唯一写入点，容量在此统一扩张）
+fn gpath_emit(p: HubGPath, kind: I32, x: I32, y: I32):
+    when p.len >= p.cap:
+        let nc: I32 = p.cap * 2
+        when nc < 8:
+            nc = 8
+        let np: Ptr = ptr_calloc((nc * HUB_GPATH_STRIDE) as U64, 1)
+        when np == null:
+            return
+        ptr_memcpy(np, p.ptr, (p.len * HUB_GPATH_STRIDE) as U64)
+        ptr_free(p.ptr)
+        p.ptr = np
+        p.cap = nc
+    let base: Ptr = ptr_add(p.ptr, p.len * HUB_GPATH_STRIDE)
+    *(base as *I32) = kind
+    *(ptr_add(base, 4) as *I32) = x
+    *(ptr_add(base, 8) as *I32) = y
+    p.len = p.len + 1
+
+fn hub_gpath_move_to(p: HubGPath, x: I32, y: I32):
+    gpath_emit(p, HUB_GPATH_MOVE, x, y)
+
+fn hub_gpath_line_to(p: HubGPath, x: I32, y: I32):
+    gpath_emit(p, HUB_GPATH_LINE, x, y)
+
+fn hub_gpath_close(p: HubGPath):
+    gpath_emit(p, HUB_GPATH_CLOSE, 0, 0)
+
+fn hub_gpath_node_kind(p: HubGPath, i: I32) -> I32:
+    let base: Ptr = ptr_add(p.ptr, i * HUB_GPATH_STRIDE)
+    return *(base as *I32)
+
+fn hub_gpath_node_x(p: HubGPath, i: I32) -> I32:
+    let base: Ptr = ptr_add(p.ptr, i * HUB_GPATH_STRIDE)
+    return *(ptr_add(base, 4) as *I32)
+
+fn hub_gpath_node_y(p: HubGPath, i: I32) -> I32:
+    let base: Ptr = ptr_add(p.ptr, i * HUB_GPATH_STRIDE)
+    return *(ptr_add(base, 8) as *I32)
+
+# ----------------------------------------------------------------
+# 三、曲线平坦化
+# 判据用「控制折线对弦的偏离量」的整数粗界，不开方、不算真正的垂距：
+# 二次取 |P0 - 2P1 + P2|，三次取两阶控制差分的最大者。它们是真实偏离的
+# 常数倍上界，因此只会多分几刀，不会少分——误差方向单调可控。
+# ----------------------------------------------------------------
+
+# 二次贝塞尔：de Casteljau 自适应对半分裂
+fn gpath_quad_rec(p: HubGPath, x0: I32, y0: I32, x1: I32, y1: I32, x2: I32, y2: I32, depth: I32):
+    let dx: I32 = x0 - 2 * x1 + x2
+    let dy: I32 = y0 - 2 * y1 + y2
+    when dx < 0:
+        dx = 0 - dx
+    when dy < 0:
+        dy = 0 - dy
+    when (dx < GPATH_TOL && dy < GPATH_TOL) || depth >= GPATH_MAX_DEPTH:
+        hub_gpath_line_to(p, x2, y2)
+        return
+    let ax: I32 = (x0 + x1) / 2
+    let ay: I32 = (y0 + y1) / 2
+    let bx: I32 = (x1 + x2) / 2
+    let by: I32 = (y1 + y2) / 2
+    let mx: I32 = (ax + bx) / 2
+    let my: I32 = (ay + by) / 2
+    gpath_quad_rec(p, x0, y0, ax, ay, mx, my, depth + 1)
+    gpath_quad_rec(p, mx, my, bx, by, x2, y2, depth + 1)
+
+fn hub_gpath_quad_to(p: HubGPath, cx: I32, cy: I32, x: I32, y: I32):
+    when p.len == 0:
+        hub_gpath_move_to(p, cx, cy)
+        hub_gpath_line_to(p, x, y)
+        return
+    let sx: I32 = hub_gpath_node_x(p, p.len - 1)
+    let sy: I32 = hub_gpath_node_y(p, p.len - 1)
+    gpath_quad_rec(p, sx, sy, cx, cy, x, y, 0)
+
+# 三次贝塞尔：偏离上界取两阶控制差分中的较大者，同样是粗界
+fn gpath_cubic_rec(p: HubGPath, x0: I32, y0: I32, x1: I32, y1: I32, x2: I32, y2: I32, x3: I32, y3: I32, depth: I32):
+    let e1x: I32 = 3 * (x0 - 2 * x1 + x2)
+    let e1y: I32 = 3 * (y0 - 2 * y1 + y2)
+    let e2x: I32 = 3 * (x1 - 2 * x2 + x3)
+    let e2y: I32 = 3 * (y1 - 2 * y2 + y3)
+    when e1x < 0:
+        e1x = 0 - e1x
+    when e1y < 0:
+        e1y = 0 - e1y
+    when e2x < 0:
+        e2x = 0 - e2x
+    when e2y < 0:
+        e2y = 0 - e2y
+    let mx: I32 = e1x
+    when e2x > mx:
+        mx = e2x
+    let my: I32 = e1y
+    when e2y > my:
+        my = e2y
+    when (mx < GPATH_TOL && my < GPATH_TOL) || depth >= GPATH_MAX_DEPTH:
+        hub_gpath_line_to(p, x3, y3)
+        return
+    let ax: I32 = (x0 + x1) / 2
+    let ay: I32 = (y0 + y1) / 2
+    let bx: I32 = (x1 + x2) / 2
+    let by: I32 = (y1 + y2) / 2
+    let cx: I32 = (x2 + x3) / 2
+    let cy: I32 = (y2 + y3) / 2
+    let abx: I32 = (ax + bx) / 2
+    let aby: I32 = (ay + by) / 2
+    let bcx: I32 = (bx + cx) / 2
+    let bcy: I32 = (by + cy) / 2
+    let midx: I32 = (abx + bcx) / 2
+    let midy: I32 = (aby + bcy) / 2
+    gpath_cubic_rec(p, x0, y0, ax, ay, abx, aby, midx, midy, depth + 1)
+    gpath_cubic_rec(p, midx, midy, bcx, bcy, cx, cy, x3, y3, depth + 1)
+
+fn hub_gpath_cubic_to(p: HubGPath, c1x: I32, c1y: I32, c2x: I32, c2y: I32, x: I32, y: I32):
+    when p.len == 0:
+        hub_gpath_move_to(p, c2x, c2y)
+        hub_gpath_line_to(p, x, y)
+        return
+    let sx: I32 = hub_gpath_node_x(p, p.len - 1)
+    let sy: I32 = hub_gpath_node_y(p, p.len - 1)
+    gpath_cubic_rec(p, sx, sy, c1x, c1y, c2x, c2y, x, y, 0)
+
+# ----------------------------------------------------------------
+# 四、圆与圆角：四分之一圆用 κ 三次曲线逼近
+# κ = 0.5522847 的 1/256 定点取 141（55/100 略偏），不引入三角函数：
+# 四个象限的端点与控制点直接按屏幕坐标（y 向下）写死。
+# ----------------------------------------------------------------
+
+const GPATH_KAPPA = 141
+
+# 入参一律是**像素整数**（便利构造器的统一约定，与 move_to/line_to 的定点入参相对），
+# 进门即换算成 1/256 定点，之后所有算式都在定点域做。
+fn gpath_ellipse_segs(p: HubGPath, cx: I32, cy: I32, rx: I32, ry: I32):
+    let cxp: I32 = hub_gpath_px(cx)
+    let cyp: I32 = hub_gpath_px(cy)
+    let rxp: I32 = hub_gpath_px(rx)
+    let ryp: I32 = hub_gpath_px(ry)
+    let kx: I32 = (rxp * GPATH_KAPPA) / 256
+    let ky: I32 = (ryp * GPATH_KAPPA) / 256
+    let lx: I32 = cxp - rxp
+    let hx: I32 = cxp + rxp
+    let uy: I32 = cyp - ryp
+    let dy: I32 = cyp + ryp
+    hub_gpath_move_to(p, hx, cyp)
+    hub_gpath_cubic_to(p, hx, cyp + ky, cxp + kx, dy, cxp, dy)
+    hub_gpath_cubic_to(p, cxp - kx, dy, lx, cyp + ky, lx, cyp)
+    hub_gpath_cubic_to(p, lx, cyp - ky, cxp - kx, uy, cxp, uy)
+    hub_gpath_cubic_to(p, cxp + kx, uy, hx, cyp - ky, hx, cyp)
+    hub_gpath_close(p)
+
+fn hub_gpath_add_circle(p: HubGPath, cx: I32, cy: I32, r: I32):
+    gpath_ellipse_segs(p, cx, cy, r, r)
+
+fn hub_gpath_add_ellipse(p: HubGPath, cx: I32, cy: I32, rx: I32, ry: I32):
+    gpath_ellipse_segs(p, cx, cy, rx, ry)
+
+# 圆角矩形：四段直边夹四个 κ 圆角，左上切点起顺时针；入参为像素整数
+fn hub_gpath_add_round_rect(p: HubGPath, x0: I32, y0: I32, x1: I32, y1: I32, r: I32):
+    let rr: I32 = r
+    when rr * 2 > x1 - x0:
+        rr = (x1 - x0) / 2
+    when rr * 2 > y1 - y0:
+        rr = (y1 - y0) / 2
+    let ax: I32 = hub_gpath_px(x0)
+    let ay: I32 = hub_gpath_px(y0)
+    let bx: I32 = hub_gpath_px(x1)
+    let by: I32 = hub_gpath_px(y1)
+    let dr: I32 = hub_gpath_px(rr)
+    let k: I32 = (dr * GPATH_KAPPA) / 256
+    hub_gpath_move_to(p, ax + dr, ay)
+    hub_gpath_line_to(p, bx - dr, ay)
+    hub_gpath_cubic_to(p, bx - dr + k, ay, bx, ay + dr - k, bx, ay + dr)
+    hub_gpath_line_to(p, bx, by - dr)
+    hub_gpath_cubic_to(p, bx, by - dr + k, bx - dr + k, by, bx - dr, by)
+    hub_gpath_line_to(p, ax + dr, by)
+    hub_gpath_cubic_to(p, ax + dr - k, by, ax, by - dr + k, ax, by - dr)
+    hub_gpath_line_to(p, ax, ay + dr)
+    hub_gpath_cubic_to(p, ax, ay + dr - k, ax + dr - k, ay, ax + dr, ay)
+    hub_gpath_close(p)
+
+# 多边形：verts 为 n 对像素整数 (x,y 交替)，进门即换算定点，入参本身不动
+fn hub_gpath_add_polygon(p: HubGPath, verts: Ptr, n: I32):
+    when n <= 0:
+        return
+    hub_gpath_move_to(p, hub_gpath_px(*(verts as *I32)), hub_gpath_px(*(ptr_add(verts, 4) as *I32)))
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let vp: Ptr = ptr_add(verts, i * 8)
+        hub_gpath_line_to(p, hub_gpath_px(*(vp as *I32)), hub_gpath_px(*(ptr_add(vp, 4) as *I32)))
+        i = i + 1
+    hub_gpath_close(p)
+
+# 矩形路径：按半开区间 [x0,x1)×[y0,y1) 覆盖，与 gfx_fill_rect 的闭区间约定不同；入参为像素整数
+fn hub_gpath_add_rect(p: HubGPath, x0: I32, y0: I32, x1: I32, y1: I32):
+    hub_gpath_move_to(p, hub_gpath_px(x0), hub_gpath_px(y0))
+    hub_gpath_line_to(p, hub_gpath_px(x1), hub_gpath_px(y0))
+    hub_gpath_line_to(p, hub_gpath_px(x1), hub_gpath_px(y1))
+    hub_gpath_line_to(p, hub_gpath_px(x0), hub_gpath_px(y1))
+    hub_gpath_close(p)
+
+# ----------------------------------------------------------------
+# 五、路径级变换：P' = ((P * s) >> 8) + T，s 为 1/256 定点，T 已是同量纲平移
+# 直接原地改写节点；曲线已平坦化，故无需二阶变换知识
+# ----------------------------------------------------------------
+
+fn hub_gpath_transform(p: HubGPath, tx: I32, ty: I32, sx: I32, sy: I32):
+    let base: Ptr = p.ptr
+    let i: I32 = 0
+    loop:
+        when i >= p.len:
+            break
+        let x: I32 = *(ptr_add(base, 4) as *I32)
+        let y: I32 = *(ptr_add(base, 8) as *I32)
+        *(ptr_add(base, 4) as *I32) = ((x * sx) >> HUB_GPATH_SHIFT) + tx
+        *(ptr_add(base, 8) as *I32) = ((y * sy) >> HUB_GPATH_SHIFT) + ty
+        base = ptr_add(base, HUB_GPATH_STRIDE)
+        i = i + 1

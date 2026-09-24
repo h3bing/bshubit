@@ -1,0 +1,282 @@
+# ================================================================
+# @title: HubIntMap — 整数键映射
+# @layer: L2-structure
+# @category: structure
+# @description: 键为 I32、载荷为 I64 的开放寻址哈希表：码点→字形、id→记录一类的
+#   整数索引专用。HubMap 的键是字符串（哈希与比较都要解引用键），把整数当指针塞进去
+#   等于拿 65 当地址读，必然段错误；本表只比数值、从不解引用键
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_map.bs
+# @ai_keywords: hub, intmap, 整数键, 哈希表, 映射, 码点, L2, structure
+# @usage: m = hub_intmap_create(16)；hub_intmap_put(m, 65, 3)；v = hub_intmap_get(m, 65, found_ptr)
+# @complexity: medium
+# ================================================================
+# 命名：intmap 而非 imap —— 邮件协议 IMAP 已占走 hub_imap_ 前缀
+# （L4-domain/network/hub_imap.bs），两套东西共用一个前缀会让检索和链接都含糊。
+# 设计：
+#   1. 槽定长 16 字节：state@0 / key@4 / val@8。val 是 I64 故落在 8 保持自然对齐，
+#      key 在 4 这个奇数（相对槽基址）偏移上由 ptr_read_* 逐字节处理，不依赖对齐。
+#   2. 删除留 TOMB 而不回填：线性探测的终止条件是 EMPTY，回填会让挂在同一条探测链上
+#      的后继键查不到。TOMB 可被新键复用，装载因子按 used+tombs 计，
+#      删得再多也会在下次插入时靠一次翻倍重建清干净。
+#   3. 装载阈值 3/4，扩容只翻倍；建表容量向上取 2 的幂，取模退化成掩码。
+#   4. 定位函数 hub_intmap_locate 是查找与插入的唯一探测实现：它返回「键所在槽」或
+#      「键应写入的槽」，两者由该槽的 state 与 key 是否相等区分——查找与插入因此
+#      不可能走出两套规则。
+# ================================================================
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+
+const HUB_INTMAP_SLOT_SIZE  = 16
+const HUB_INTMAP_SLOT_STATE = 0
+const HUB_INTMAP_SLOT_KEY   = 4
+const HUB_INTMAP_SLOT_VAL   = 8
+
+const HUB_INTMAP_EMPTY = 0
+const HUB_INTMAP_USED  = 1
+const HUB_INTMAP_TOMB  = 2
+
+const HUB_INTMAP_MIN_CAP = 8
+const HUB_INTMAP_MAX_CAP = 1048576
+
+view HubIntMap:
+    header: HubHeader @ 0    # type = HUB_INTMAP
+    slots:  Ptr @ 32         # 槽数组，每项 HUB_INTMAP_SLOT_SIZE 字节
+    cap:    I32 @ 40         # 槽数（2 的幂）
+    used:   I32 @ 44         # 存活键值对数
+    tombs:  I32 @ 48         # 删除标记数
+
+const HUB_INTMAP_SIZE = 56
+
+# ----------------------------------------------------------------
+# 一、哈希与容量
+# ----------------------------------------------------------------
+
+# FNV-1a（32 位）逐字节散列键的 4 个字节
+fn hub_intmap_hash(key: I32) -> U32:
+    let h: U32 = 2166136261 as U32
+    let v: U32 = key as U32
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            break
+        h = (h ^ (v & (255 as U32))) * (16777619 as U32)
+        v = v >> 8
+        i = i + 1
+    return h
+
+# 向上取 2 的幂并钳在 [MIN, MAX]；提示值再小也保证建出可用的表
+fn hub_intmap_round_cap(hint: I32) -> I32:
+    let c: I32 = HUB_INTMAP_MIN_CAP
+    loop:
+        when c >= hint:
+            break
+        when c >= HUB_INTMAP_MAX_CAP:
+            return HUB_INTMAP_MAX_CAP
+        c = c * 2
+    when c > HUB_INTMAP_MAX_CAP:
+        return HUB_INTMAP_MAX_CAP
+    return c
+
+# 装载判定：存活 + 墓碑占到 3/4 就该扩
+fn hub_intmap_need_grow(m: HubIntMap) -> Bool:
+    let filled: I32 = m.used + m.tombs
+    let three: I32 = m.cap * 3
+    return filled * 4 >= three
+
+# ----------------------------------------------------------------
+# 二、生命周期
+# ----------------------------------------------------------------
+
+fn hub_intmap_create(cap_hint: I32) -> HubIntMap:
+    let m: HubIntMap
+    m.header = hub_header_create(HUB_INTMAP, HUB_INTMAP_SIZE as U32)
+    m.cap = hub_intmap_round_cap(cap_hint)
+    m.used = 0
+    m.tombs = 0
+    m.slots = ptr_calloc(m.cap as U64, HUB_INTMAP_SLOT_SIZE as U64)
+    return m
+
+fn hub_intmap_free(m: HubIntMap):
+    when m.slots != 0:
+        ptr_free(m.slots)
+    m.slots = 0 as Ptr
+    m.used = 0
+    m.tombs = 0
+
+fn hub_intmap_size(m: HubIntMap) -> I32:
+    return m.used
+
+fn hub_intmap_cap(m: HubIntMap) -> I32:
+    return m.cap
+
+# ----------------------------------------------------------------
+# 三、定位与查找
+# ----------------------------------------------------------------
+
+# 键所在槽、或键应写入的槽；表满且无墓碑可复用则返回 -1
+fn hub_intmap_locate(m: HubIntMap, key: I32) -> I32:
+    when m.slots == 0:
+        return 0 - 1
+    let mask: I32 = m.cap - 1
+    let idx: I32 = (hub_intmap_hash(key) as I32) & mask
+    let first_tomb: I32 = 0 - 1
+    let i: I32 = 0
+    loop:
+        when i >= m.cap:
+            break
+        let slot: Ptr = ptr_add(m.slots, idx * HUB_INTMAP_SLOT_SIZE)
+        let st: I32 = ptr_read_u8(ptr_add(slot, HUB_INTMAP_SLOT_STATE)) as I32
+        when st == HUB_INTMAP_EMPTY:
+            when first_tomb >= 0:
+                return first_tomb
+            return idx
+        when st == HUB_INTMAP_TOMB:
+            when first_tomb < 0:
+                first_tomb = idx
+        else:
+            let sk: I32 = ptr_read_i32(ptr_add(slot, HUB_INTMAP_SLOT_KEY))
+            when sk == key:
+                return idx
+        idx = (idx + 1) & mask
+        i = i + 1
+    return first_tomb
+
+# 命中槽下标；未命中 -1
+fn hub_intmap_find(m: HubIntMap, key: I32) -> I32:
+    let idx: I32 = hub_intmap_locate(m, key)
+    when idx < 0:
+        return 0 - 1
+    let slot: Ptr = ptr_add(m.slots, idx * HUB_INTMAP_SLOT_SIZE)
+    let st: I32 = ptr_read_u8(ptr_add(slot, HUB_INTMAP_SLOT_STATE)) as I32
+    when st != HUB_INTMAP_USED:
+        return 0 - 1
+    let sk: I32 = ptr_read_i32(ptr_add(slot, HUB_INTMAP_SLOT_KEY))
+    when sk != key:
+        return 0 - 1
+    return idx
+
+fn hub_intmap_has(m: HubIntMap, key: I32) -> I32:
+    let hit: I32 = 0
+    when hub_intmap_find(m, key) >= 0:
+        hit = 1
+    return hit
+
+# ----------------------------------------------------------------
+# 四、增删查
+# ----------------------------------------------------------------
+
+# 查载荷。found 非空时写 1/0；未命中返回 0——「载荷恰好是 0」的歧义由 found 消除，
+# 这也是调用方（字形表存记录下标）必须带 found 或自行偏置的原因
+fn hub_intmap_get(m: HubIntMap, key: I32, found: Ptr) -> I64:
+    let idx: I32 = hub_intmap_find(m, key)
+    when idx < 0:
+        when found != 0:
+            ptr_write_i32(found, 0)
+        return 0 as I64
+    when found != 0:
+        ptr_write_i32(found, 1)
+    return ptr_read_i64(ptr_add(ptr_add(m.slots, idx * HUB_INTMAP_SLOT_SIZE), HUB_INTMAP_SLOT_VAL))
+
+# 装入或覆盖：返回 0=新增、1=覆盖、0-1=表不可用（未分配或已满载且无墓碑）
+fn hub_intmap_put(m: HubIntMap, key: I32, val: I64) -> I32:
+    when m.slots == 0:
+        return 0 - 1
+    # 先扩再定位：扩容会重排槽位，插入位必须在扩容之后重新找
+    when hub_intmap_need_grow(m):
+        when hub_intmap_grow(m, m.cap * 2) != 0:
+            return 0 - 1
+    let idx: I32 = hub_intmap_locate(m, key)
+    when idx < 0:
+        return 0 - 1
+    let slot: Ptr = ptr_add(m.slots, idx * HUB_INTMAP_SLOT_SIZE)
+    let st: I32 = ptr_read_u8(ptr_add(slot, HUB_INTMAP_SLOT_STATE)) as I32
+    when st == HUB_INTMAP_USED:
+        ptr_write_i64(ptr_add(slot, HUB_INTMAP_SLOT_VAL), val)
+        return 1
+    # 新增键必计 used，复用墓碑再额外回收一个 tomb——漏掉前者会让 size 与
+    # 装载因子少算，反复删插后表能塞进超出阈值的键数。
+    m.used = m.used + 1
+    when st == HUB_INTMAP_TOMB:
+        m.tombs = m.tombs - 1
+    ptr_write_u8(ptr_add(slot, HUB_INTMAP_SLOT_STATE), HUB_INTMAP_USED as U8)
+    ptr_write_i32(ptr_add(slot, HUB_INTMAP_SLOT_KEY), key)
+    ptr_write_i64(ptr_add(slot, HUB_INTMAP_SLOT_VAL), val)
+    return 0
+
+# 删除：返回 1=删掉了、0=没有这个键
+fn hub_intmap_del(m: HubIntMap, key: I32) -> I32:
+    let idx: I32 = hub_intmap_find(m, key)
+    when idx < 0:
+        return 0
+    let slot: Ptr = ptr_add(m.slots, idx * HUB_INTMAP_SLOT_SIZE)
+    ptr_write_u8(ptr_add(slot, HUB_INTMAP_SLOT_STATE), HUB_INTMAP_TOMB as U8)
+    ptr_write_i64(ptr_add(slot, HUB_INTMAP_SLOT_VAL), 0 as I64)
+    m.used = m.used - 1
+    m.tombs = m.tombs + 1
+    return 1
+
+# 就地清空：全部槽退回 EMPTY，容量不动
+fn hub_intmap_clear(m: HubIntMap):
+    when m.slots == 0:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= m.cap:
+            break
+        ptr_write_u8(ptr_add(m.slots, i * HUB_INTMAP_SLOT_SIZE), HUB_INTMAP_EMPTY as U8)
+        i = i + 1
+    m.used = 0
+    m.tombs = 0
+
+# 重建到新容量（顺带清墓碑）：返回 0=成功、0-1=分配失败（原表保持可用）
+fn hub_intmap_grow(m: HubIntMap, new_cap: I32) -> I32:
+    let nc: I32 = hub_intmap_round_cap(new_cap)
+    when nc <= m.cap:
+        nc = m.cap * 2
+    when nc > HUB_INTMAP_MAX_CAP:
+        nc = HUB_INTMAP_MAX_CAP
+        when nc <= m.cap:
+            return 0 - 1
+    let old: Ptr = m.slots
+    let old_cap: I32 = m.cap
+    let ns: Ptr = ptr_calloc(nc as U64, HUB_INTMAP_SLOT_SIZE as U64)
+    when ns == 0:
+        return 0 - 1
+    m.slots = ns
+    m.cap = nc
+    m.used = 0
+    m.tombs = 0
+    let i: I32 = 0
+    loop:
+        when i >= old_cap:
+            break
+        let slot: Ptr = ptr_add(old, i * HUB_INTMAP_SLOT_SIZE)
+        when ptr_read_u8(ptr_add(slot, HUB_INTMAP_SLOT_STATE)) == HUB_INTMAP_USED:
+            hub_intmap_put(m, ptr_read_i32(ptr_add(slot, HUB_INTMAP_SLOT_KEY)),
+                ptr_read_i64(ptr_add(slot, HUB_INTMAP_SLOT_VAL)))
+        i = i + 1
+    ptr_free(old)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、遍历
+# 槽号不保证连续（扩容会重排），故以 -1 起步、每次取下一个 USED 槽，
+# 返回 -1 结束；迭代期间不做插入，否则游标随重排失效。
+# ----------------------------------------------------------------
+
+fn hub_intmap_next(m: HubIntMap, from: I32) -> I32:
+    let i: I32 = from + 1
+    loop:
+        when i >= m.cap:
+            return 0 - 1
+        when ptr_read_u8(ptr_add(m.slots, i * HUB_INTMAP_SLOT_SIZE)) == HUB_INTMAP_USED:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn hub_intmap_slot_key(m: HubIntMap, idx: I32) -> I32:
+    return ptr_read_i32(ptr_add(m.slots, idx * HUB_INTMAP_SLOT_SIZE + HUB_INTMAP_SLOT_KEY))
+
+fn hub_intmap_slot_val(m: HubIntMap, idx: I32) -> I64:
+    return ptr_read_i64(ptr_add(m.slots, idx * HUB_INTMAP_SLOT_SIZE + HUB_INTMAP_SLOT_VAL))

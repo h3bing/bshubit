@@ -1,0 +1,400 @@
+# ================================================================
+# @title: PNG 编解码器
+# @layer: codec/image
+# @category: codec
+# @description: HubImage ↔ PNG 双向转换：魔数校验、块解析、zlib 直存块解压、行滤波还原；经 codec_register("png") 挂载
+# @related: core.bs, L4-domain/media/hub_image.bs, codec_registry.bs
+# @ai_keywords: hub, png, 编解码, 图像, 魔数
+# @usage: codec_register(png_codec()) 后 codec_decode("png", data, n) 返回 HubImage
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/media/hub_image.bs"
+import "L2-structure/hub_slice.bs"
+import "../codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、PNG 常量
+# 魔数：89 50 4E 47 0D 0A 1A 0A（hub.md 记载的小端聚合值
+# 0x0A1A0A0D474E5089 与之一致）；块类型用四字节 ASCII 直接比较
+# ----------------------------------------------------------------
+
+const PNG_TYPE_IHDR: I32 = 0x49484452   # "IHDR" 大端读值（与 png_u32be 对齐）
+const PNG_TYPE_IDAT: I32 = 0x49444154   # "IDAT"
+const PNG_TYPE_IEND: I32 = 0x49454E44   # "IEND"
+
+const PNG_COLOR_GRAY = 0
+const PNG_COLOR_RGB  = 2
+const PNG_COLOR_RGBA = 6
+
+const ZLIB_STORED = 0   # zlib 直存块（本编解码器支持的块类型）
+
+# ----------------------------------------------------------------
+# 二、基础工具
+# ----------------------------------------------------------------
+
+# 大端读 U32
+fn png_u32be(p: Ptr, off: I32) -> U32:
+    let v: U32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            return v
+        v = v * 256 + hub_ptr_read_u8(hub_ptr_add(p, off + i)) as U32
+        i = i + 1
+    return v
+
+# 大端写 U32 到指针缓冲区的 off 处
+# 用移位+掩码，不用「除以 2 的幂再减」的取余写法：那种写法在 shift=24 时要算
+# `1 << (24 + 8)` = `1 << 32`，32 位量移满宽度是未定义行为，这里落到除数为 0，
+# 第一个字节就把进程打崩（同一表达式在 shift<24 的三档却"看着是对的"）。
+fn png_put_u32be(p: Ptr, off: I32, v: U32):
+    ptr_write_u8(ptr_add(p, off), ((v >> 24) & 255 as U32) as U8)
+    ptr_write_u8(ptr_add(p, off + 1), ((v >> 16) & 255 as U32) as U8)
+    ptr_write_u8(ptr_add(p, off + 2), ((v >> 8) & 255 as U32) as U8)
+    ptr_write_u8(ptr_add(p, off + 3), (v & 255 as U32) as U8)
+
+# 大端追加 U32 到字节切片
+fn png_wu32be(s: HubSlice, v: U32):
+    slice_wbyte(s, ((v >> 24) & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 16) & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 8) & 255 as U32) as I32)
+    slice_wbyte(s, (v & 255 as U32) as I32)
+
+# 内联 CRC32（按位计算，无表）：包依赖规范限定本包仅依赖媒体包，
+# 故不复用 crypto 领域的查表实现
+fn png_crc32(data: Ptr, n: I32) -> U32:
+    let crc: U32 = 0xFFFFFFFF
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        crc = crc ^ (hub_ptr_read_u8(hub_ptr_add(data, i)) as U32)
+        let k: I32 = 0
+        loop:
+            when k >= 8:
+                break
+            when (crc & 1) != 0:
+                crc = (0xEDB88320 ^ (crc / 2)) as U32
+            else:
+                crc = (crc / 2) as U32
+            k = k + 1
+        i = i + 1
+    return crc ^ 0xFFFFFFFF
+
+# ----------------------------------------------------------------
+# 三、zlib 直存块解压
+# 算法：跳过 2 字节 zlib 头后逐块解析；仅处理 BTYPE=00 直存块，
+# 固定/动态 Huffman 块由扩展解码模块处理，遇之返回 -1
+# ----------------------------------------------------------------
+
+fn png_inflate_stored(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    let pos: I32 = 2
+    let written: I32 = 0
+    loop:
+        when pos + 4 >= n:
+            break
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(src, pos)) as I32
+        pos = pos + 1
+        let btype: I32 = (b / 2) - (b / 4) * 2
+        let bfinal: I32 = b - (b / 2) * 2
+        when btype != ZLIB_STORED:
+            return -1
+        let len: I32 = (hub_ptr_read_u8(hub_ptr_add(src, pos)) as I32) + (hub_ptr_read_u8(hub_ptr_add(src, pos + 1)) as I32) * 256
+        pos = pos + 4   # LEN + NLEN
+        when written + len > out_cap:
+            return -1
+        hub_memcpy(hub_ptr_add(out, written), hub_ptr_add(src, pos), len as U64)
+        written = written + len
+        pos = pos + len
+        when bfinal == 1:
+            return written
+    return written
+
+# ----------------------------------------------------------------
+# 四、行滤波还原
+# 算法：逐字节滤波，bpp 为每像素字节数；Sub 用左邻、Up 用上行、
+# Average 取两者均值、Paeth 按三点预测；解码即逆变换
+# ----------------------------------------------------------------
+
+fn png_paeth(a: I32, b: I32, c: I32) -> I32:
+    let p: I32 = a + b - c
+    let pa: I32 = p - a
+    when pa < 0:
+        pa = 0 - pa
+    let pb: I32 = p - b
+    when pb < 0:
+        pb = 0 - pb
+    let pc: I32 = p - c
+    when pc < 0:
+        pc = 0 - pc
+    when pa <= pb && pa <= pc:
+        return a
+    when pb <= pc:
+        return b
+    return c
+
+# 就地还原整幅 filtered 数据；bpp 每像素字节数
+fn png_unfilter(raw: Ptr, w: I32, h: I32, bpp: I32):
+    let stride: I32 = w * bpp
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let row: Ptr = hub_ptr_add(raw, y * (stride + 1))
+        let ft: I32 = hub_ptr_read_u8(row) as I32
+        let x: I32 = 0
+        loop:
+            when x >= stride:
+                break
+            let cur: Ptr = hub_ptr_add(row, 1 + x)
+            let v: I32 = hub_ptr_read_u8(cur) as I32
+            let left: I32 = 0
+            when x >= bpp:
+                left = hub_ptr_read_u8(hub_ptr_add(cur, 0 - bpp)) as I32
+            let up: I32 = 0
+            let ul: I32 = 0
+            when y > 0:
+                up = hub_ptr_read_u8(hub_ptr_add(cur, 0 - (stride + 1))) as I32
+                when x >= bpp:
+                    ul = hub_ptr_read_u8(hub_ptr_add(cur, 0 - (stride + 1) - bpp)) as I32
+            when ft == 1:
+                v = v + left
+            when ft == 2:
+                v = v + up
+            when ft == 3:
+                v = v + (left + up) / 2
+            when ft == 4:
+                v = v + png_paeth(left, up, ul)
+            hub_ptr_write_u8(cur, v as U8)
+            x = x + 1
+        y = y + 1
+
+# ----------------------------------------------------------------
+# 五、解码：PNG → HubImage
+# 算法：魔数校验 → 块遍历（IHDR 取元信息、IDAT 拼接、IEND 终止）
+# → zlib 解压 → 滤波还原 → 拷入 HubImage 像素区
+# ----------------------------------------------------------------
+
+fn png_decode(data: Ptr, n: I32) -> Ptr:
+    # 魔数校验：8 字节逐一比较
+    when n < 8:
+        return 0 as Ptr
+    let sig: Ptr = hub_ptr_add(data, 0)
+    when hub_ptr_read_u8(sig) != 0x89:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 1)) != 0x50:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 2)) != 0x4E:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 3)) != 0x47:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 4)) != 0x0D:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 5)) != 0x0A:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 6)) != 0x1A:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 7)) != 0x0A:
+        return 0 as Ptr
+    # 块遍历
+    let w: I32 = 0
+    let h: I32 = 0
+    let color: I32 = 0
+    let idat: Ptr = hub_calloc(n as U64, 1)
+    let idat_len: I32 = 0
+    let pos: I32 = 8
+    loop:
+        when pos + 12 > n:
+            break
+        let clen: I32 = png_u32be(data, pos) as I32
+        let ctype: I32 = png_u32be(data, pos + 4) as I32
+        let cdata: Ptr = hub_ptr_add(data, pos + 8)
+        when ctype == PNG_TYPE_IHDR:
+            w = png_u32be(cdata, 0) as I32
+            h = png_u32be(cdata, 4) as I32
+            when hub_ptr_read_u8(hub_ptr_add(cdata, 8)) != 8:
+                hub_free(idat)
+                return 0 as Ptr
+            color = hub_ptr_read_u8(hub_ptr_add(cdata, 9)) as I32
+        when ctype == PNG_TYPE_IDAT:
+            hub_memcpy(hub_ptr_add(idat, idat_len), cdata, clen as U64)
+            idat_len = idat_len + clen
+        when ctype == PNG_TYPE_IEND:
+            break
+        pos = pos + 12 + clen
+    when w <= 0 || h <= 0 || idat_len == 0:
+        hub_free(idat)
+        return 0 as Ptr
+    # 通道映射（调色板与灰度透明暂不支持）
+    let ch: I32 = 0
+    when color == PNG_COLOR_GRAY:
+        ch = 1
+    when color == PNG_COLOR_RGB:
+        ch = 3
+    when color == PNG_COLOR_RGBA:
+        ch = 4
+    when ch == 0:
+        hub_free(idat)
+        return 0 as Ptr
+    # 解压到 raw（每行多 1 字节滤波标记）
+    let stride: I32 = w * ch
+    let raw_cap: I32 = h * (stride + 1)
+    let raw: Ptr = hub_calloc(raw_cap as U64, 1)
+    let raw_len: I32 = png_inflate_stored(idat, idat_len, raw, raw_cap)
+    hub_free(idat)
+    when raw_len < 0:
+        hub_free(raw)
+        return 0 as Ptr
+    # 滤波还原后拷入 HubImage
+    png_unfilter(raw, w, h, ch)
+    let fmt: U8 = HUB_IMG_FMT_GRAY as U8
+    when ch == 3:
+        fmt = HUB_IMG_FMT_RGB as U8
+    when ch == 4:
+        fmt = HUB_IMG_FMT_RGBA as U8
+    let img: HubImage = hub_image_create(w as U32, h as U32, ch as U8, 8 as U8, fmt)
+    hub_memcpy(img.pixels.data, raw, (w * h * ch) as U64)
+    img.pixels.len = (w * h * ch) as U32
+    hub_free(raw)
+    # 将栈上 HubImage 拷贝到堆，避免返回悬垂栈地址
+    let hp: Ptr = hub_calloc(HUB_IMAGE_SIZE as U64, 1)
+    hub_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
+    return hp
+
+# ----------------------------------------------------------------
+# 六、编码：HubImage → PNG
+# 算法：签名 + IHDR + IDAT（zlib 直存块，含 adler32）+ IEND；
+# 每行滤波标记固定 0（None）；CRC 逐块计算写入
+# ----------------------------------------------------------------
+
+fn png_adler32(data: Ptr, n: I32) -> U32:
+    let a: U32 = 1
+    let b: U32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        a = (a + (hub_ptr_read_u8(hub_ptr_add(data, i)) as U32)) % 65521
+        b = (b + a) % 65521
+        i = i + 1
+    return b * 65536 + a
+
+# 内部工具：写入一个完整块（长度 + 类型 + 数据 + CRC）
+fn png_write_chunk(out: HubSlice, ctype: I32, cdata: Ptr, clen: I32):
+    # 长度 + 类型，都是大端 32 位
+    png_wu32be(out, clen as U32)
+    png_wu32be(out, ctype as U32)
+    # 数据
+    let i: I32 = 0
+    loop:
+        when i >= clen:
+            break
+        slice_push(out, hub_ptr_add(cdata, i))
+        i = i + 1
+    # CRC 覆盖类型 + 数据
+    let crc_src: Ptr = hub_calloc((clen + 4) as U64, 1)
+    png_put_u32be(crc_src, 0, ctype as U32)
+    hub_memcpy(hub_ptr_add(crc_src, 4), cdata, clen as U64)
+    let crc: U32 = png_crc32(crc_src, clen + 4)
+    hub_free(crc_src)
+    png_wu32be(out, crc)
+fn png_encode(img: HubImage) -> HubSlice:
+    let out: HubSlice = slice_create(1, 1024)
+    # 签名
+    slice_wbyte(out, 0x89)
+    slice_wbyte(out, 0x50)
+    slice_wbyte(out, 0x4E)
+    slice_wbyte(out, 0x47)
+    slice_wbyte(out, 0x0D)
+    slice_wbyte(out, 0x0A)
+    slice_wbyte(out, 0x1A)
+    slice_wbyte(out, 0x0A)
+    # IHDR：宽/高/位深/颜色类型/压缩0/滤波0/隔行0
+    # 用切片值语义接口构建，避免低级指针操作
+    let ihdr: HubSlice = slice_create(1, 13)
+    # 宽/高大端写入
+    png_wu32be(ihdr, img.width)
+    png_wu32be(ihdr, img.height)
+    # 位深 8
+    slice_wbyte(ihdr, 8)
+    # 颜色类型：Hub 内部格式枚举与 PNG 规范不同，需映射（GRAY→0, RGB→2, RGBA→6）
+    let pcolor: I32 = PNG_COLOR_GRAY
+    when img.format as I32 == HUB_IMG_FMT_RGB:
+        pcolor = PNG_COLOR_RGB
+    when img.format as I32 == HUB_IMG_FMT_RGBA:
+        pcolor = PNG_COLOR_RGBA
+    slice_wbyte(ihdr, pcolor)
+    # 压缩0/滤波0/隔行0
+    slice_wbyte(ihdr, 0)
+    slice_wbyte(ihdr, 0)
+    slice_wbyte(ihdr, 0)
+    png_write_chunk(out, PNG_TYPE_IHDR, ihdr.data, 13)
+    slice_free(ihdr)
+    # IDAT：每行前置滤波标记 0，再打 zlib 直存包
+    let stride: I32 = img.width as I32 * img.channels as I32
+    let raw_len: I32 = img.height as I32 * (stride + 1)
+    let raw: Ptr = hub_calloc(raw_len as U64, 1)
+    let y: I32 = 0
+    loop:
+        when y >= img.height as I32:
+            break
+        hub_memcpy(hub_ptr_add(raw, y * (stride + 1) + 1), hub_ptr_add(img.pixels.data, y * stride), stride as U64)
+        y = y + 1
+    # zlib 流：头 78 01 + 多个直存块(每块<=65535) + adler32
+    # 计算需要的块数
+    let MAX_BLOCK: I32 = 65535
+    let nb: I32 = raw_len / MAX_BLOCK
+    when raw_len % MAX_BLOCK != 0:
+        nb = nb + 1
+    when nb == 0:
+        nb = 1
+    # 总长度：2(zlib头) + nb*(5(块头)) + raw_len + 4(adler32)
+    let zlen: I32 = 2 + nb * 5 + raw_len + 4
+    let z: Ptr = hub_calloc(zlen as U64, 1)
+    hub_ptr_write_u8(z, 0x78)
+    hub_ptr_write_u8(hub_ptr_add(z, 1), 0x01)
+    let pos: I32 = 2
+    let off: I32 = 0
+    let bi: I32 = 0
+    loop:
+        when bi >= nb:
+            break
+        let clen: I32 = MAX_BLOCK
+        when off + clen > raw_len:
+            clen = raw_len - off
+        # 块头：BFINAL(最后一块=1) + BTYPE=00
+        let bfinal: I32 = 0
+        when bi == nb - 1:
+            bfinal = 1
+        hub_ptr_write_u8(hub_ptr_add(z, pos), bfinal as U8)
+        # LEN (小端)
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 1), (clen - clen / 256 * 256) as U8)
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 2), (clen / 256) as U8)
+        # NLEN = ~LEN & 0xFFFF
+        let nlen2: I32 = 65535 - clen
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 3), (nlen2 - nlen2 / 256 * 256) as U8)
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 4), (nlen2 / 256) as U8)
+        # 数据
+        hub_memcpy(hub_ptr_add(z, pos + 5), hub_ptr_add(raw, off), clen as U64)
+        pos = pos + 5 + clen
+        off = off + clen
+        bi = bi + 1
+    let ad: U32 = png_adler32(raw, raw_len)
+    png_put_u32be(z, pos, ad)
+    pos = pos + 4
+    png_write_chunk(out, PNG_TYPE_IDAT, z, zlen)
+    hub_free(z)
+    hub_free(raw)
+    # IEND
+    png_write_chunk(out, PNG_TYPE_IEND, 0, 0)
+    return out
+
+# ----------------------------------------------------------------
+# 七、挂载入口
+# ----------------------------------------------------------------
+
+fn png_codec() -> Codec:
+    return codec_create("png", "png", "png", png_decode, png_encode)

@@ -1,0 +1,1002 @@
+# ================================================================
+# @title: AgentHost — JSON-RPC 方法派发与会话/审批接线
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把帧层接到真东西上：五个方法（initialize / session/new / session/prompt / session/cancel / session/permission）与一行进一行出的 stdio 主循环、按账户挂载会话链、会话落盘走 session.bs、审批经宿主反向发一帧 request_permission 并在「泵到答复」与「墙上截止」两条限内等 —— 拿不到答复就是拒；系统提示构建器由 host_mount_prompt 挂上，每轮 prompt 前经 OrchCfg.fill 注入链首 system 行
+# @related: core.bs, L6-app/agent/rpc_frame.bs, L6-app/agent/session.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/tool_guard.bs, L6-app/agent/orchestrator.bs, L6-app/agent/prompt_build.bs
+# @ai_keywords: hub, host, 派发, 会话, 审批, 超时即拒, jsonrpc, 系统提示, fill, 注入, L6, agent
+# @usage: h = host_new("/srv/store", "alice", "/root/ws/alice"); host_mount_prompt(h, ckb_default_get()); out = host_serve_line(h, line); when out != 0: 把 out 那一行写回对端并 tool_heap_free(out)
+# @complexity: high
+# ================================================================
+#
+# 四条写在这里而不是藏在实现里的判断：
+#
+# 1) **一个进程可以有多个宿主**（P7-5c 起）。早先 `ToolCtx.approve_fn` 的签名是
+#    `fn(ctx, what)`，没有回调用户上下文那一格，宿主只能自持一份进程内的 `G_HOST` 并在
+#    `host_new` 里拒绝第二个 —— 两个宿主抢同一个 approve_fn，等于把 A 账户的越界审批送到
+#    B 账户的客户端前。那是一条**缝的形状**决定的降级，不是本层的判断，所以修在缝上：
+#    `approve_fn(uctx, ctx, what)`，上下文由 `tool_ctx_set_approver` 随回调一起挂进来。
+#    现在每个 ctx 认自己的宿主，`host_new` 不设名额。多进程仍然是部署的首选（账户目录本就
+#    分开），但常驻服务在一个进程里跑多个账户不再是「必须撒谎」的事。
+# 2) **先判能力，再改状态**。`session/prompt` 在没有端点时直接回 `HOST_ERR_NO_LLM`，
+#    且**不**把用户那句记进会话：记了就得在响应里解释「这句话进了历史但没人答它」，
+#    而客户端拿到的是一个它自己能修的缺配置。凡是失败路径会留下半程状态的，都按这条重排。
+# 3) **超时即拒，且拒有多个判点**。上下文不认得就是拒（不去读一个来历不明的 ctx 头部）；
+#    没有 ask_fn/pump_fn 就是拒 —— 与 `tool_guard_approve` 里「无通道即拒」同一条规矩；
+#    窗口非正（`approve_ms <= 0`）连帧都不发，别拿「不许等」的请求去打扰人；
+#    帧发不出去是拒；发出去了但「泵不到答复」（对端断开、墙钟过点、泵满额度）也是拒。
+#    除「宿主本身不在」之外，每一条出口都进 `deny_count`，遥测数得出来到底是怎么拒的。
+#    `ask_count` 只在帧真的发出去之后才加 —— 问过几次和想问几次不是一回事。
+# 4) **通知永不回话**。`session/cancel` 找不到会话也不回 —— 客户端没留 id，回了也没人认。
+#    这条与「坏 id 的请求不带 id」是一对：响应的前提是知道它在回应谁。
+#
+# 生命周期：`AgentHost` 与其 `HostPerm` 走 Tier-2（审批要跨过一次嵌套派发），
+# 而每一帧的 RpcReq/RpcOut 走 arena —— 宿主在 `host_serve_line` 返回后由**外层主循环**
+# 调 `hub_arena_reset()`，RSS 才会收敛；本层不自己 reset，免得把调用方Arena 里的东西也清了。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/rpc_frame.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/session.bs"
+import "L6-app/agent/orchestrator.bs"
+import "L6-app/agent/prompt_build.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码家族 HOST_ERR_*（README §五：宿主族下一个空十位段）
+# 它们只进 error.data.code，线上永远只见 RPC_*
+# ----------------------------------------------------------------
+
+const HOST_ERR_ARG = -101        # 参数缺 / 类型不对 / 名字不过白名单
+const HOST_ERR_DUP = -102        # 会话已在进程内挂着
+const HOST_ERR_NOTFOUND = -103   # 没有这份会话（含 SESS_ERR_NOTFOUND 的转译）
+const HOST_ERR_NO_LLM = -104     # 没配端点，跑不了这一轮
+const HOST_ERR_PERM = -105       # 审批号对不上（已答完、或本来没有）
+const HOST_ERR_NOTINIT = -106    # initialize 之前来了别的方法
+const HOST_ERR_NOMEM = -107      # 载体分配失败（→ 线上 -32603）
+const HOST_ERR_CLOSED = -108     # 会话已关闭（SESS_ERR_CLOSED 的转译）
+
+const HOST_APPROVE_MS = 120000     # 一次审批最多等多久；到点即拒
+const HOST_PUMP_BUDGET = 64        # 一次审批最多泵几帧；泵满即拒（防坏 ask_fn 空转）
+const HOST_METHODS = "initialize,session/new,session/prompt,session/cancel,session/permission"
+const HOST_PROTOCOL = "acp-1"
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+
+view HostPerm:                                    # HUB_HOST_PERM = 1235，SIZE 80
+    header: HubHeader @ 0
+    seq: I64 @ 32                                 # 宿主发出的反向请求 id
+    demand: Ptr @ 40                              # 「要干什么」那句人话（Tier-2 副本）
+    answered: U8 @ 48
+    allow: U8 @ 49
+    reserved: U8 @ 50
+    sess: Ptr @ 56                                # 这条审批属于哪份会话（借用，见下）
+    next: Ptr @ 64
+
+# sess 是**借用**而非复制：会话挂在宿主链上时活得比一次审批久（host_free 先放审批再放会话），
+# 而反向请求帧必须点名「是哪份会话在问」—— 从链头猜会问错人，多会话同进程是常事。
+const HOST_PERM_SIZE = 80
+
+view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 176
+    header: HubHeader @ 0
+    store: Ptr @ 32                               # <store>/<account>/<id>.json 的 store
+    account: Ptr @ 40                             # 建宿主时就用白名单判过
+    ws_root: Ptr @ 48                             # 账户绝对根，尾带 '/'
+    sessions: Ptr @ 56                            # 本进程挂着的会话链（Session.next）
+    perms: Ptr @ 64                               # 待答复审批链
+    pump_fn: fn(Ptr, Ptr) -> I32 @ 72             # (uctx, 一行) -> 1 已发行 / 0 发不出去
+    pump_uctx: Ptr @ 80
+    ask_fn: fn(Ptr, Ptr) -> I32 @ 88              # (uctx, perm) -> 1 泵到一帧 / 0 再无帧
+    ask_uctx: Ptr @ 96
+    approve_deadline_ms: I64 @ 104                # 本轮审批的墙上截止
+    req_seq: I64 @ 112                            # 反向请求的自增号
+    model: Ptr @ 120                              # session/prompt 用；0 = 未配
+    transport: Ptr @ 128
+    endpoint: Ptr @ 136
+    approve_ms: I32 @ 144
+    pump_budget: I32 @ 148                        # 每轮审批的泵帧上限
+    ask_count: I32 @ 152                          # 遥测：问过几次
+    deny_count: I32 @ 156                         # 遥测：拒过几次（超时、断线、无通道都算）
+    out_cap: I32 @ 160
+    init_done: U8 @ 164
+    reserved: U8 @ 165
+    reserved2: U8 @ 166
+    reserved3: U8 @ 167
+    prompt: Ptr @ 168                           # 系统提示构建器（host_mount_prompt 挂上）；0 = 没挂
+
+const AGENT_HOST_SIZE = 176
+
+fn host_is_host(h: Ptr) -> I32:
+    when h == 0:
+        return 0
+    when (*(h as *AgentHost)).header.type != HUB_AGENT_HOST:
+        return 0
+    return 1
+
+fn host_text_or_empty(s: Ptr) -> Ptr:
+    when s == 0:
+        return "" as Ptr
+    return s
+
+# ----------------------------------------------------------------
+# 三、会话查找与挂载
+# ----------------------------------------------------------------
+
+fn host_find(h: Ptr, id: Ptr) -> Ptr:
+    when host_is_host(h) == 0 || id == 0:
+        return 0 as Ptr
+    let cur: Ptr = (*(h as *AgentHost)).sessions
+    loop:
+        when cur == 0:
+            break
+        when hub_strcmp(host_text_or_empty(session_id(cur)), host_text_or_empty(id)) == 0:
+            return cur
+        cur = (*(cur as *Session)).next
+    return 0 as Ptr
+
+# 把一条会话挂到宿主链头。已在链上就不重复挂（返回原行）。
+fn host_mount(h: Ptr, s: Ptr) -> Ptr:
+    when host_is_host(h) == 0 || session_is_session(s) == 0:
+        return 0 as Ptr
+    let old: Ptr = host_find(h, session_id(s))
+    when old != 0:
+        return old
+    let v: Session = *(s as *Session)
+    v.next = (*(h as *AgentHost)).sessions
+    *(s as *Session) = v
+    let hv: AgentHost = *(h as *AgentHost)
+    hv.sessions = s
+    *(h as *AgentHost) = hv
+    return s
+
+# 从宿主链上摘下一条会话（不释放：调用方可能还要拿它回话）
+fn host_unmount(h: Ptr, s: Ptr):
+    when host_is_host(h) == 0 || s == 0:
+        return
+    let prev: Ptr = 0 as Ptr
+    let cur: Ptr = (*(h as *AgentHost)).sessions
+    loop:
+        when cur == 0:
+            break
+        when cur == s:
+            break
+        prev = cur
+        cur = (*(cur as *Session)).next
+    when cur == 0:
+        return
+    let hv: AgentHost = *(h as *AgentHost)
+    when prev == 0:
+        hv.sessions = (*(cur as *Session)).next
+    else:
+        let pv: Session = *(prev as *Session)
+        pv.next = (*(cur as *Session)).next
+        *(prev as *Session) = pv
+    let cv: Session = *(cur as *Session)
+    cv.next = 0 as Ptr
+    *(cur as *Session) = cv
+    *(h as *AgentHost) = hv
+    return
+
+# ----------------------------------------------------------------
+# 四、参数读取：全部只读入帧的 arena，越界一律回「没有」
+# ----------------------------------------------------------------
+
+fn host_param(req: Ptr, key: Ptr) -> U64:
+    let a: Ptr = rpc_req_arena(req)
+    when a == 0:
+        return 0 as U64
+    let p: U64 = rpc_req_params(req)
+    when p == 0:
+        return 0 as U64
+    when ir_kind(a, p) != IR_KIND_MAP:
+        return 0 as U64
+    return ir_map_find(a, p, key)
+
+fn host_param_text(req: Ptr, key: Ptr) -> Ptr:
+    let a: Ptr = rpc_req_arena(req)
+    let v: U64 = host_param(req, key)
+    when a == 0 || v == 0:
+        return 0 as Ptr
+    when ir_kind(a, v) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, v)
+
+# 回 1 表示「这一格确实是个整数」；out 才有意义
+fn host_param_int(req: Ptr, key: Ptr, out: Ptr) -> I32:
+    let a: Ptr = rpc_req_arena(req)
+    let v: U64 = host_param(req, key)
+    when a == 0 || v == 0 || out == 0:
+        return 0
+    when ir_kind(a, v) != IR_KIND_INT:
+        return 0
+    *(out as *I64) = ir_int_of(a, v)
+    return 1
+
+# ----------------------------------------------------------------
+# 五、方法表
+# handler(host, req, out) -> 0 成功（result 已挂在 out 上）/ 负数 = 业务码（进 data.code）
+# ----------------------------------------------------------------
+
+view RpcMethod:
+    name:     Ptr @ 0
+    needs_init: I32 @ 8
+    handler:  fn(Ptr, Ptr, Ptr) -> I32 @ 16
+    next:     Ptr @ 24
+
+const RPC_METHOD_SIZE = 32
+
+let G_METHODS: Ptr = 0 as Ptr
+
+fn host_method_add(name: Ptr, needs_init: I32, handler: fn(Ptr, Ptr, Ptr) -> I32) -> I32:
+    let p: Ptr = tool_heap_zero(RPC_METHOD_SIZE)
+    when p == 0:
+        return HOST_ERR_NOMEM
+    # fn 字段进不了结构体字面量（编译器报 unknown），与 tool_ctx_set_approver 同一个写法
+    let m: RpcMethod = *(p as *RpcMethod)
+    m.name = name
+    m.needs_init = needs_init
+    m.handler = handler
+    m.next = G_METHODS
+    *(p as *RpcMethod) = m
+    G_METHODS = p
+    return 0
+
+fn host_method_find(name: Ptr) -> Ptr:
+    when name == 0:
+        return 0 as Ptr
+    let cur: Ptr = G_METHODS
+    loop:
+        when cur == 0:
+            break
+        when hub_strcmp((*(cur as *RpcMethod)).name, name) == 0:
+            return cur
+        cur = (*(cur as *RpcMethod)).next
+    return 0 as Ptr
+
+fn host_registry_init():
+    when G_METHODS != 0:
+        return
+    host_method_add("initialize" as Ptr, 0, m_initialize)
+    host_method_add("session/new" as Ptr, 0, m_session_new)
+    host_method_add("session/prompt" as Ptr, 1, m_session_prompt)
+    host_method_add("session/cancel" as Ptr, 1, m_session_cancel)
+    host_method_add("session/permission" as Ptr, 1, m_session_permission)
+    return
+
+# ----------------------------------------------------------------
+# 六、结果装配小工具（一律挂在 out 自己的 arena 上）
+# ----------------------------------------------------------------
+
+fn host_map(o: Ptr) -> U64:
+    let a: Ptr = rpc_out_arena(o)
+    when a == 0:
+        return 0 as U64
+    return ir_map(a)
+
+fn host_put(o: Ptr, root: U64, key: Ptr, value: U64):
+    let a: Ptr = rpc_out_arena(o)
+    when a == 0 || root == 0:
+        return
+    ir_append_child(a, root, ir_pair(a, key, value))
+    return
+
+fn host_put_text(o: Ptr, root: U64, key: Ptr, v: Ptr):
+    host_put(o, root, key, ir_text(rpc_out_arena(o), host_text_or_empty(v)))
+    return
+
+fn host_put_int(o: Ptr, root: U64, key: Ptr, v: I64):
+    host_put(o, root, key, ir_int(rpc_out_arena(o), v))
+    return
+
+fn host_put_bool(o: Ptr, root: U64, key: Ptr, v: Bool):
+    host_put(o, root, key, ir_bool(rpc_out_arena(o), v))
+    return
+
+# ----------------------------------------------------------------
+# 七、五个方法
+# ----------------------------------------------------------------
+
+fn m_initialize(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    let r: U64 = host_map(o)
+    host_put_text(o, r, "protocol" as Ptr, HOST_PROTOCOL as Ptr)
+    host_put_text(o, r, "account" as Ptr, (*(h as *AgentHost)).account)
+    host_put_bool(o, r, "stream" as Ptr, false)
+    host_put_text(o, r, "methods" as Ptr, HOST_METHODS as Ptr)
+    rpc_out_set_result(o, r)
+    let hv: AgentHost = *(h as *AgentHost)
+    hv.init_done = 1 as U8
+    *(h as *AgentHost) = hv
+    return 0
+
+# 建会话：磁盘上有就挂上来（mounted=1），没有才新建（mounted=0）。
+# 已在进程链上 ⇒ DUP —— 同一个 id 挂两份，落盘时后写的会覆盖先写的，那是静默丢历史。
+fn m_session_new(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    let id: Ptr = host_param_text(req, "id" as Ptr)
+    when id == 0:
+        return HOST_ERR_ARG
+    when sess_name_ok(id) == 0:
+        return HOST_ERR_ARG
+    let hv: AgentHost = *(h as *AgentHost)
+    when host_find(h, id) != 0:
+        return HOST_ERR_DUP
+    let s: Ptr = session_open(hv.store, hv.account, id)
+    let mounted: I64 = 1
+    when s == 0:
+        s = session_new(hv.account, id, hv.ws_root)
+        mounted = 0 as I64
+    when s == 0:
+        return HOST_ERR_NOMEM
+    when host_mount(h, s) == 0:
+        session_free(s)
+        return HOST_ERR_NOMEM
+    let r: U64 = host_map(o)
+    host_put_text(o, r, "session_id" as Ptr, id)
+    host_put_int(o, r, "mounted" as Ptr, mounted)
+    host_put_int(o, r, "rows" as Ptr, session_count(s) as I64)
+    rpc_out_set_result(o, r)
+    return 0
+
+# 跑一轮：先判端点在不在（§一 之 2 —— 缺配置不留半程状态），再记账、再落盘。
+# 取消位在开跑前清：一次 cancel 只管它到达时那一轮，不该掐死下一条提示词。
+fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    let id: Ptr = host_param_text(req, "id" as Ptr)
+    let text: Ptr = host_param_text(req, "text" as Ptr)
+    when id == 0 || text == 0:
+        return HOST_ERR_ARG
+    let hv: AgentHost = *(h as *AgentHost)
+    when hv.endpoint == 0 || hv.model == 0 || hv.transport == 0:
+        return HOST_ERR_NO_LLM
+    let s: Ptr = host_find(h, id)
+    when s == 0:
+        return HOST_ERR_NOTFOUND
+    let goal: U8 = GOAL_EDIT
+    let gv: Ptr = host_param_text(req, "goal" as Ptr)
+    when gv != 0 && hub_strcmp(gv, "read" as Ptr) == 0:
+        goal = GOAL_READ
+    let budget: Ptr = tool_budget_default()
+    let ctx: Ptr = tool_ctx_create(hv.ws_root, s, hv.account, budget)
+    when budget == 0 || ctx == 0:
+        tool_budget_free(budget)
+        tool_ctx_free(ctx)
+        return HOST_ERR_NOMEM
+    # 回调与它的用户上下文一起挂：这一轮的越界审批只会送到这个宿主面前（§一 之 1）
+    tool_ctx_set_approver(ctx, host_approve, h)
+    when hv.out_cap > 0:
+        tool_ctx_set_out_cap(ctx, hv.out_cap)
+    session_clear_cancel(s)
+    let pr: I32 = session_push(s, MSG_ROLE_USER, text, 0 as Ptr)
+    when pr != 0:
+        tool_ctx_free(ctx)
+        tool_budget_free(budget)
+        when pr == SESS_ERR_CLOSED:
+            return HOST_ERR_CLOSED
+        return pr
+    let cfg: Ptr = orch_cfg_new(ctx, session_log(s), hv.model, hv.transport, hv.endpoint, goal)
+    when cfg == 0:
+        tool_ctx_free(ctx)
+        tool_budget_free(budget)
+        return HOST_ERR_NOMEM
+    # 没挂载构建器时把 0 交给缝：pb_fill 认得「uctx 不是构建器」就等于不动链（缝的两端
+    # 都不许因为「还没接」而改变已有行为），所以这里不判 hv.prompt —— 少一个分支就少一处
+    # 「接了但没生效」查不出来的地方
+    orch_cfg_set_fill(cfg, pb_fill, hv.prompt)
+    let st: I32 = orch_run(cfg)
+    let turns: I32 = orch_turns(cfg)
+    let calls: I32 = orch_calls(cfg)
+    # 「哪一格先跑光」必须在轮末之后、预算释放之前取：-21 与 -22 只说「没了」，
+    # 而处置方式全看这一格 —— 轮次跑光是加额度重跑，token 跑光是去裁提示词
+    let bspent: I32 = budget_spent_kind(budget)
+    let prej: I32 = orch_plan_rejects(cfg)
+    let pdeg: I32 = orch_plan_degraded(cfg)
+    let ppas: I32 = orch_plan_passed(cfg)
+    let pleft: I32 = orch_plan_left(cfg)
+    orch_cfg_free(cfg)
+    session_note_turn(s, (*(budget as *LoopBudget)).tokens_used)
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    let r: U64 = host_map(o)
+    host_put_text(o, r, "session_id" as Ptr, id)
+    host_put_int(o, r, "turns" as Ptr, turns as I64)
+    host_put_int(o, r, "calls" as Ptr, calls as I64)
+    host_put_int(o, r, "status" as Ptr, st as I64)
+    # 0 = 一格都没见底；1..6 按 budget_spent_kind 的查表序点名先超额的那一格
+    host_put_int(o, r, "budget_spent" as Ptr, bspent as I64)
+    # plan_rejected 是这一轮的遥测：降级不是失败（任务照跑），但「校验没跑成」必须
+    # 看得见 —— 老版正是把它藏在一个从不执行的 FORCE_FLAT 开关后面
+    host_put_int(o, r, "plan_rejects" as Ptr, prej as I64)
+    host_put_bool(o, r, "plan_rejected" as Ptr, pdeg != 0)
+    # 树的两行结论是轮末快照，不是现问树：orch_run 退出时已经把树回收了
+    # -1 表示这一轮压根没申报计划，与「申报了但没跑完」的 0 是两回事
+    host_put_int(o, r, "plan_passed" as Ptr, ppas as I64)
+    host_put_int(o, r, "plan_left" as Ptr, pleft as I64)
+    host_put_bool(o, r, "cancelled" as Ptr, session_cancelled(s) != 0)
+    rpc_out_set_result(o, r)
+    # 落盘不排在 st 后面：取消或失败那一轮的对话也是真跑出来的产物（assistant 原文、
+    # 每一条 tool 结果）。跳过落盘就等于内存里一本书、盘上另一本，下一轮读内存那本、
+    # 重启后读盘上那本，两本会讲出两个故事。轮次的错误码照样回给客户端 —— 那才是它
+    # 该据此行动的事实；存不下是这件事之外的第二件事，不拿它顶掉前者。
+    let sv: I32 = sess_save(s, hv.store, 0 as U8)
+    when st < 0:
+        return st
+    when sv != 0:
+        return sv
+    return 0
+
+# 取消有两种身份：通知（不回话）和请求（要一个回执，客户端得知道自己那下按到了没有）。
+# 两种走同一个 handler，回执只在有人要的时候才装配。
+fn m_session_cancel(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    let id: Ptr = host_param_text(req, "id" as Ptr)
+    when id == 0:
+        return HOST_ERR_ARG
+    let s: Ptr = host_find(h, id)
+    when s == 0:
+        return HOST_ERR_NOTFOUND
+    session_cancel(s)
+    # 通知身份不需要 handler 配合：host_serve_line 在 is_notify 时直接丢掉装配体不回话
+    let r: U64 = host_map(o)
+    host_put_text(o, r, "session_id" as Ptr, id)
+    host_put_bool(o, r, "cancelled" as Ptr, true)
+    rpc_out_set_result(o, r)
+    return 0
+
+# 答复一帧反向审批。找到才算数：一个已经答完的号不该被第二次答。
+fn m_session_permission(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    let seq: I64 = 0
+    when host_param_int(req, "request" as Ptr, &seq as Ptr) == 0:
+        return HOST_ERR_ARG
+    let dec: Ptr = host_param_text(req, "decision" as Ptr)
+    when dec == 0:
+        return HOST_ERR_ARG
+    let allow: I32 = 0
+    when hub_strcmp(dec, "allow" as Ptr) == 0:
+        allow = 1
+    else:
+        when hub_strcmp(dec, "deny" as Ptr) != 0:
+            return HOST_ERR_ARG
+    let p: Ptr = host_perm_find(h, seq)
+    when p == 0:
+        return HOST_ERR_PERM
+    host_perm_answer(p, allow)
+    let r: U64 = host_map(o)
+    host_put_int(o, r, "request" as Ptr, seq)
+    host_put_bool(o, r, "allow" as Ptr, allow != 0)
+    rpc_out_set_result(o, r)
+    return 0
+
+# ----------------------------------------------------------------
+# 八、待答复审批（宿主 → 客户端的反向请求）
+# ----------------------------------------------------------------
+
+fn host_perm_find(h: Ptr, seq: I64) -> Ptr:
+    when host_is_host(h) == 0:
+        return 0 as Ptr
+    let cur: Ptr = (*(h as *AgentHost)).perms
+    loop:
+        when cur == 0:
+            break
+        when (*(cur as *HostPerm)).seq == seq && (*(cur as *HostPerm)).answered == 0:
+            return cur
+        cur = (*(cur as *HostPerm)).next
+    return 0 as Ptr
+
+fn host_perm_answer(p: Ptr, allow: I32):
+    when p == 0:
+        return
+    let v: HostPerm = *(p as *HostPerm)
+    when v.answered == 0:
+        v.answered = 1 as U8
+        v.allow = allow as U8
+    *(p as *HostPerm) = v
+    return
+
+# 视图不外露给调用方（门禁里跨模块取字段只能靠字节偏移，那正是最容易和布局脱节的地方），
+# 所以待答审批的状态一律用读函数说清楚。
+fn host_perm_seq(p: Ptr) -> I64:
+    when p == 0:
+        return 0 as I64
+    when (*(p as *HostPerm)).header.type != HUB_HOST_PERM:
+        return -1 as I64
+    return (*(p as *HostPerm)).seq
+
+fn host_perm_answered(p: Ptr) -> I32:
+    when p == 0:
+        return -1
+    when (*(p as *HostPerm)).header.type != HUB_HOST_PERM:
+        return -1
+    return (*(p as *HostPerm)).answered as I32
+
+fn host_perm_allow(p: Ptr) -> I32:
+    when p == 0:
+        return -1
+    when (*(p as *HostPerm)).header.type != HUB_HOST_PERM:
+        return -1
+    return (*(p as *HostPerm)).allow as I32
+
+fn host_perm_new(h: Ptr, demand: Ptr, sess: Ptr) -> Ptr:
+    let hv: AgentHost = *(h as *AgentHost)
+    hv.req_seq = hv.req_seq + 1
+    *(h as *AgentHost) = hv
+    let p: Ptr = tool_heap_zero(HOST_PERM_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: HostPerm
+    v.header = hub_header_create(HUB_HOST_PERM, HOST_PERM_SIZE as U32)
+    v.seq = hv.req_seq
+    v.demand = tool_heap_dup_text(demand)
+    v.sess = sess
+    v.next = hv.perms
+    *(p as *HostPerm) = v
+    when v.demand == 0:
+        tool_heap_free(p)
+        return 0 as Ptr
+    let hv2: AgentHost = *(h as *AgentHost)
+    hv2.perms = p
+    *(h as *AgentHost) = hv2
+    return p
+
+# 从链上摘下并释放。approve 收尾时无论成败都要走这一次，否则一次审批一个永久节点。
+fn host_perm_drop(h: Ptr, p: Ptr):
+    when host_is_host(h) == 0 || p == 0:
+        return
+    let prev: Ptr = 0 as Ptr
+    let cur: Ptr = (*(h as *AgentHost)).perms
+    loop:
+        when cur == 0:
+            break
+        when cur == p:
+            break
+        prev = cur
+        cur = (*(cur as *HostPerm)).next
+    when cur == 0:
+        return
+    let nv: HostPerm = *(cur as *HostPerm)
+    when prev == 0:
+        let hv: AgentHost = *(h as *AgentHost)
+        hv.perms = nv.next
+        *(h as *AgentHost) = hv
+    else:
+        let pv: HostPerm = *(prev as *HostPerm)
+        pv.next = nv.next
+        *(prev as *HostPerm) = pv
+    tool_heap_free(nv.demand)
+    tool_heap_free(cur)
+    return
+
+# ----------------------------------------------------------------
+# 九、审批：把「要不要放行」变成一个真的有问有答、且有死线的过程
+# 挂为 ToolCtx.approve_fn。契约：回 0 放行，回非 0 拒（与 tool_guard_approve 一致）。
+# ----------------------------------------------------------------
+
+fn host_perm_frame(p: Ptr) -> Ptr:
+    let o: Ptr = rpc_out_new(RPC_OUT_REQUEST)
+    when o == 0:
+        return 0 as Ptr
+    let a: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a)
+    ir_append_child(a, prm, ir_pair(a, "session" as Ptr,
+                    ir_text(a, host_text_or_empty(session_id((*(p as *HostPerm)).sess)))))
+    ir_append_child(a, prm, ir_pair(a, "demand" as Ptr,
+                    ir_text(a, host_text_or_empty((*(p as *HostPerm)).demand))))
+    rpc_out_set_id_int(o, (*(p as *HostPerm)).seq)
+    rpc_out_set_method(o, "session/request_permission" as Ptr)
+    rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    return line
+
+# 计数器走视图读-改-写，不写死字节偏移：偏移和视图一旦不同步，遥测数出来是错的但不会崩，
+# 那种错最难查。字段名就在 AgentHost 里，编译器能替我对。
+fn host_bump_ask(h: Ptr):
+    let v: AgentHost = *(h as *AgentHost)
+    v.ask_count = v.ask_count + 1
+    *(h as *AgentHost) = v
+    return
+
+fn host_bump_deny(h: Ptr):
+    let v: AgentHost = *(h as *AgentHost)
+    v.deny_count = v.deny_count + 1
+    *(h as *AgentHost) = v
+    return
+
+# §一 之 3：每一条拒的出口都落进 deny_count
+# §一 之 1（P7-5c）：宿主从回调的第一参拿，不再从进程里捞。挂了别人的上下文就是
+# 「问错了人」，与账户不符一律拒 —— 老版靠「一个进程只许一个宿主」挡住这件事，
+# 那是用少一个功能换一个不变量，现在两样都留得住。
+fn host_approve(uctx: Ptr, ctx: Ptr, what: Ptr) -> I32:
+    let h: Ptr = uctx
+    when host_is_host(h) == 0:
+        return GUARD_ERR_DENY
+    # 上下文不认得就是拒。读一个来历不明的 ctx 头部再去 bump 计数器，等于让错的东西污染对的遥测。
+    # 拆成两个 when 而不是 ||：编译器不保证短路，第二个分支会去解引用空指针。
+    when ctx == 0:
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    when (*(ctx as *ToolCtx)).header.type != HUB_TOOL_CTX:
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    let hv: AgentHost = *(h as *AgentHost)
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    when hv.account == 0 || cx.actor == 0:
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    when hub_strcmp(cx.actor, hv.account) != 0:
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    when hv.ask_fn == 0 || hv.pump_fn == 0:
+        # 没有问的通道就是拒 —— 与「没挂 approve_fn 即拒」同一条规矩
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    when hv.approve_ms <= 0:
+        # 窗口非正 = 一次都不许问。发帧之前先看这一眼，别拿「不许等」的请求去打扰人
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    # 已经作废的一轮同样不发帧：发出去没人会答，答了也不算数。拒的原因由
+    # orch_do_calls 在每个调用前的那次检查如实写进日志，这里只负责不再挂起等人
+    when session_cancelled((*(ctx as *ToolCtx)).session) != 0:
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    hv.approve_deadline_ms = hub_time_millis() + hv.approve_ms as I64
+    *(h as *AgentHost) = hv
+    let p: Ptr = host_perm_new(h, what, (*(ctx as *ToolCtx)).session)
+    when p == 0:
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    let line: Ptr = host_perm_frame(p)
+    when line == 0:
+        host_perm_drop(h, p)
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    when hv.pump_fn(hv.pump_uctx, line) == 0:
+        tool_heap_free(line)
+        host_perm_drop(h, p)
+        host_bump_deny(h)
+        return GUARD_ERR_DENY
+    tool_heap_free(line)
+    host_bump_ask(h)
+    let spins: I32 = 0
+    loop:
+        when (*(p as *HostPerm)).answered != 0:
+            break
+        # 等答期间被取消：立刻落一个 deny 再退出。先答后走是因为 host_perm_answer 只认
+        # 第一次答复 —— 不这样做，一句晚到的 session/permission 就能把已作废的一轮救活
+        when session_cancelled((*(p as *HostPerm)).sess) != 0:
+            host_perm_answer(p, 0)
+            break
+        when hub_time_millis() > (*(h as *AgentHost)).approve_deadline_ms:
+            break
+        when spins >= (*(h as *AgentHost)).pump_budget:
+            break
+        spins = spins + 1
+        when (*(h as *AgentHost)).ask_fn((*(h as *AgentHost)).ask_uctx, p) == 0:
+            break
+    let allow: I32 = GUARD_ERR_DENY
+    let pv: HostPerm = *(p as *HostPerm)
+    when pv.answered != 0 && pv.allow != 0:
+        allow = 0
+    when allow != 0:
+        host_bump_deny(h)
+    host_perm_drop(h, p)
+    return allow
+
+# ----------------------------------------------------------------
+# 十、派发一行
+# 回 0 = 这一帧不该有回音（通知、或连行都造不出来）；非 0 = 一行响应，调用方负责 free
+# ----------------------------------------------------------------
+
+fn host_rpc_msg(code: I32) -> Ptr:
+    when code == RPC_PARSE:
+        return "not a JSON frame" as Ptr
+    when code == RPC_NO_METHOD:
+        return "method not found" as Ptr
+    when code == RPC_INTERNAL:
+        return "host internal error" as Ptr
+    return "invalid request frame" as Ptr
+
+fn host_fail_line(req: Ptr, wire: I32, msg: Ptr, domain: I32) -> Ptr:
+    let o: Ptr = rpc_out_new(RPC_OUT_RESPONSE)
+    when o == 0:
+        return 0 as Ptr
+    rpc_out_carry_id(o, req)
+    let data: U64 = 0
+    when domain != 0:
+        data = rpc_err_data(rpc_out_arena(o), domain, msg)
+    rpc_out_set_error(o, wire, msg, data)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    return line
+
+fn host_serve_line(h: Ptr, line: Ptr) -> Ptr:
+    when host_is_host(h) == 0:
+        return 0 as Ptr
+    let req: Ptr = rpc_req_parse(line)
+    when req == 0:
+        return 0 as Ptr
+    let pc: I32 = rpc_req_code(req)
+    when pc != RPC_OK:
+        let bad: Ptr = host_fail_line(req, pc, host_rpc_msg(pc), 0 as I32)
+        rpc_req_free(req)
+        return bad
+    let name: Ptr = rpc_req_method(req)
+    let m: Ptr = host_method_find(name)
+    let is_notify: I32 = rpc_req_is_notify(req)
+    when m == 0:
+        when is_notify != 0:
+            rpc_req_free(req)
+            return 0 as Ptr
+        let miss: Ptr = host_fail_line(req, RPC_NO_METHOD, host_rpc_msg(RPC_NO_METHOD), 0 as I32)
+        rpc_req_free(req)
+        return miss
+    let hv: AgentHost = *(h as *AgentHost)
+    # 反向审批的答复不该等 initialize：它可能在 initialize 之前到达，而拒了它就等于卡死一整轮
+    let exempt: I32 = 0
+    when hub_strcmp(name, "session/permission" as Ptr) == 0:
+        exempt = 1
+    when hv.init_done == 0 && (*(m as *RpcMethod)).needs_init != 0 && exempt == 0:
+        when is_notify != 0:
+            rpc_req_free(req)
+            return 0 as Ptr
+        let early: Ptr = host_fail_line(req, RPC_APP_FAIL, "call initialize first" as Ptr, HOST_ERR_NOTINIT)
+        rpc_req_free(req)
+        return early
+    let o: Ptr = rpc_out_new(RPC_OUT_RESPONSE)
+    when o == 0:
+        rpc_req_free(req)
+        return 0 as Ptr
+    rpc_out_carry_id(o, req)
+    let domain: I32 = (*(m as *RpcMethod)).handler(h, req, o)
+    when is_notify != 0:
+        rpc_out_free(o)
+        rpc_req_free(req)
+        return 0 as Ptr
+    when domain == 0:
+        let ok: Ptr = rpc_out_render(o)
+        rpc_out_free(o)
+        rpc_req_free(req)
+        return ok
+    # 业务失败：换一具空装配体重出。同一具上既挂 result 又挂 error 时，
+    # 渲染只会挑 result —— 于是失败被静默包成成功。宁可扔掉这具重来。
+    rpc_out_free(o)
+    let bad: Ptr = host_fail_line(req, RPC_APP_FAIL, "method failed" as Ptr, domain)
+    rpc_req_free(req)
+    return bad
+
+# ----------------------------------------------------------------
+# 十又一分之二：stdio 主循环 —— 一行进一行出，直到对端关闭
+# ----------------------------------------------------------------
+
+const HOST_LINE_CHUNK = 4096
+
+# 读一行（吃到 '\n'；尾随 '\r' 掉掉）。为什么不用现成的 `hub_readline`：
+# 它把 `fgets` 的结果收在一个 4096 的栈 buf 里，一行超 4095 字节就拦腰断成两「行」，
+# 而后半截根本不是 JSON —— 帧层回 `-32700`，那一条请求整个丢了。往提示词里塞一份文件
+# 是本层的日常，所以宁可自己读：长帧不脱轨，短帧不多花一次分配。
+# 回 0 有两种：EOF 且一个字节没读到（对端关闭），或分配失败。调用方都是收工走人。
+fn host_read_line(f: Ptr) -> Ptr:
+    when f == 0:
+        return 0 as Ptr
+    let cap: I32 = HOST_LINE_CHUNK
+    let buf: Ptr = tool_heap_zero(cap)
+    when buf == 0:
+        return 0 as Ptr
+    let len: I32 = 0
+    let any: I32 = 0
+    loop:
+        let c: I32 = hub_getc(f)
+        when c < 0:
+            break
+        any = 1
+        when c == 10:
+            break
+        when len + 2 > cap:                       # 留一格给结尾 0
+            let big: I32 = cap * 2
+            let nb: Ptr = tool_heap_zero(big)
+            when nb == 0:
+                tool_heap_free(buf)
+                return 0 as Ptr
+            hub_memcpy(nb, buf, len as U64)
+            tool_heap_free(buf)
+            buf = nb
+            cap = big
+        ptr_write_u8(ptr_add(buf, len), c as U8)
+        len = len + 1
+    when any == 0:
+        tool_heap_free(buf)
+        return 0 as Ptr
+    ptr_write_u8(ptr_add(buf, len), 0 as U8)
+    when len > 0:
+        when ptr_read_u8(ptr_add(buf, len - 1)) == 13:
+            ptr_write_u8(ptr_add(buf, len - 1), 0 as U8)
+    return buf
+
+# 宿主不拥有 fd：这一对就是进程自己的 stdin/stdout。反向审批那两条缝
+# 仍走 `host_set_approval` 装进去的通道 —— 两条路共用一个对端是装配的事，不是这里的。
+fn host_serve_stdio(h: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    let f: Ptr = hub_stdin()
+    let o: Ptr = hub_stdout()
+    let n: I32 = 0
+    loop:
+        let line: Ptr = host_read_line(f)
+        when line == 0:
+            break
+        let out: Ptr = host_serve_line(h, line)
+        tool_heap_free(line)
+        when out != 0:
+            hub_writeline(o, hub_from_cstr(out))
+            hub_fflush(o)
+            tool_heap_free(out)
+        n = n + 1
+    return n
+
+# ----------------------------------------------------------------
+# 十一、建与拆
+# ----------------------------------------------------------------
+
+fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
+    when store == 0 || ws_root == 0:
+        return 0 as Ptr
+    when sess_name_ok(account) == 0:
+        return 0 as Ptr
+    # §一 之 1（P7-5c）：不设进程名额。审批路由靠 ctx 上挂的那一份 uctx，
+    # 不靠「全进程只有我一个」—— 少一个单例，就多一个能跑多个账户的常驻服务
+    host_registry_init()
+    let p: Ptr = tool_heap_zero(AGENT_HOST_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: AgentHost
+    v.header = hub_header_create(HUB_AGENT_HOST, AGENT_HOST_SIZE as U32)
+    v.store = tool_heap_dup_text(store)
+    v.account = tool_heap_dup_text(account)
+    v.ws_root = tool_heap_dup_text(ws_root)
+    v.approve_ms = HOST_APPROVE_MS
+    v.pump_budget = HOST_PUMP_BUDGET
+    v.out_cap = TOOL_CTX_OUT_CAP
+    *(p as *AgentHost) = v
+    when v.store == 0 || v.account == 0 || v.ws_root == 0:
+        host_free(p)
+        return 0 as Ptr
+    return p
+
+# 三件套是**借用**：宿主既不复制也不释放。endpoint 里带着 auth，把它 dup 到 Tier-2 等于
+# 在宿主自己的生命周期之外多留一份密钥副本，而 host_free 之后没人保证抹干净。
+# 调用方须保证这三个指针活过 host_free —— 端点表本来就是进程级的。
+fn host_set_llm(h: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr):
+    when host_is_host(h) == 0:
+        return
+    let v: AgentHost = *(h as *AgentHost)
+    v.model = model
+    v.transport = transport
+    v.endpoint = endpoint
+    *(h as *AgentHost) = v
+    return
+
+fn host_set_approval(h: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Ptr, ask: fn(Ptr, Ptr) -> I32, ask_uctx: Ptr):
+    when host_is_host(h) == 0:
+        return
+    let v: AgentHost = *(h as *AgentHost)
+    v.pump_fn = pump
+    v.pump_uctx = pump_uctx
+    v.ask_fn = ask
+    v.ask_uctx = ask_uctx
+    *(h as *AgentHost) = v
+    return
+
+# 需求 11 的接线：宿主把索引交给构建器，此后每一轮 `orch_run` 之前的 `fill` 都会把
+# 「骨架 + L0 地图 + L2 预取」渲成链首那条 system 行（注入不涨行数）。
+# **索引没装载也照样挂**（`ckb_default_get()` 回 0）：地图段会自己写下「索引未装载」，
+# 比宿主默默少给一段而链上看不出痕迹要好 —— 见 prompt_build.bs 的四条设计判断之 3。
+# 构建器由宿主持有、随 host_free 释放，每轮的 `orch_cfg_set_fill` 把它作为 uctx 交给编排层
+# （P7-5c：没有进程单例这一格，也没有「谁后挂载谁接管」的先后之争）。
+fn host_mount_prompt(h: Ptr, index: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    let v: AgentHost = *(h as *AgentHost)
+    when v.prompt != 0:
+        return HOST_ERR_DUP
+    let pbx: Ptr = pb_new(index, v.account, v.ws_root)
+    when pbx == 0:
+        return HOST_ERR_NOMEM
+    v.prompt = pbx
+    *(h as *AgentHost) = v
+    return 0
+
+fn host_prompt_mounted(h: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return 0
+    when (*(h as *AgentHost)).prompt == 0:
+        return 0
+    return 1
+
+# 借出构建器（不转移所有权：它随 host_free 一起走）。P7-5c 起这是唯一的读者 ——
+# 旧 pb_current() 那格进程单例已退役，要看「这个宿主用的是哪份预算」只能问这个宿主。
+fn host_prompt(h: Ptr) -> Ptr:
+    when host_is_host(h) == 0:
+        return 0 as Ptr
+    return (*(h as *AgentHost)).prompt
+
+fn host_sessions(h: Ptr) -> Ptr:
+    when host_is_host(h) == 0:
+        return 0 as Ptr
+    return (*(h as *AgentHost)).sessions
+
+# 调审批窗口/泵帧上限/工具输出上限。负数 = 不改这一格；0 是有意义的值：
+# approve_ms=0 → 一次都不许问（见 host_approve 的第一处判点）；pump_budget=0 → 发完帧不等；
+# out_cap=0 → 不截断（与 tool_ctx_set_out_cap 同口径）。
+fn host_set_limits(h: Ptr, approve_ms: I32, pump_budget: I32, out_cap: I32):
+    when host_is_host(h) == 0:
+        return
+    let v: AgentHost = *(h as *AgentHost)
+    when approve_ms >= 0:
+        v.approve_ms = approve_ms
+    when pump_budget >= 0:
+        v.pump_budget = pump_budget
+    when out_cap >= 0:
+        v.out_cap = out_cap
+    *(h as *AgentHost) = v
+    return
+
+fn host_ask_count(h: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return 0
+    return (*(h as *AgentHost)).ask_count
+
+fn host_deny_count(h: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return 0
+    return (*(h as *AgentHost)).deny_count
+
+fn host_init_done(h: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return 0
+    return (*(h as *AgentHost)).init_done as I32
+
+# 反向请求的下一个号会发给谁：门禁要靠它核对帧里的 id，不许去读视图
+fn host_req_seq(h: Ptr) -> I64:
+    when host_is_host(h) == 0:
+        return -1 as I64
+    return (*(h as *AgentHost)).req_seq
+
+fn host_perm_count(h: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return 0
+    let n: I32 = 0
+    let cur: Ptr = (*(h as *AgentHost)).perms
+    loop:
+        when cur == 0:
+            break
+        n = n + 1
+        cur = (*(cur as *HostPerm)).next
+    return n
+
+fn host_free(h: Ptr):
+    when host_is_host(h) == 0:
+        return
+    let v: AgentHost = *(h as *AgentHost)
+    loop:
+        when v.perms == 0:
+            break
+        host_perm_drop(h, v.perms)
+        v = *(h as *AgentHost)
+    loop:
+        when v.sessions == 0:
+            break
+        let nxt: Ptr = (*(v.sessions as *Session)).next
+        session_free(v.sessions)
+        v.sessions = nxt
+    tool_heap_free(v.store)
+    tool_heap_free(v.account)
+    tool_heap_free(v.ws_root)
+    # 构建器由宿主自己持有，随宿主释放（P7-5c：它不再挂在进程上，所以这里没有
+    # 「忘了 unmount 就把索引交出去」这一格 —— 少一份全局就少一处复位义务）
+    when v.prompt != 0:
+        pb_free(v.prompt)
+        v.prompt = 0 as Ptr
+    tool_heap_free(h)
+    return

@@ -1,0 +1,363 @@
+# ================================================================
+# @title: BSON 编解码器
+# @layer: codec/data
+# @category: codec
+# @description: BSON ↔ IR 双向转换：文档数据库的二进制格式，支持 double/string/doc/array/binary/bool/null/int32/int64；解码落点为 HubIrModel 信封（根 = MAP，数组 = SEQ，二进制 = RAW），编码自校验信封 tag 与根 kind；元素按 wire 序（= IR 子链插入序）往返，确定性契约 §10.6
+# @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, codec_registry.bs
+# @ai_keywords: hub, bson, 编解码, ir, 文档数据库, 二进制
+# @usage: bson_decode(data, n) 返回 HubIrModel 信封（失败返回 0）；bson_encode(model) 返回字节 HubSlice
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# BSON 元素类型常量
+const BSON_TYPE_DOUBLE = 0x01
+const BSON_TYPE_STRING = 0x02
+const BSON_TYPE_DOC    = 0x03
+const BSON_TYPE_ARRAY  = 0x04
+const BSON_TYPE_BIN    = 0x05
+const BSON_TYPE_BOOL   = 0x08
+const BSON_TYPE_NULL   = 0x0A
+const BSON_TYPE_I32    = 0x10
+const BSON_TYPE_I64    = 0x12
+
+let B_SRC: Ptr = 0 as Ptr
+let B_POS: I32 = 0
+let B_LEN: I32 = 0
+let B_FAIL: U8 = 0
+
+fn b_u8() -> I32:
+    when B_POS >= B_LEN:
+        B_FAIL = 1 as U8
+        return 0
+    let v: I32 = hub_ptr_read_u8(hub_ptr_add(B_SRC, B_POS)) as I32
+    B_POS = B_POS + 1
+    return v
+
+# 小端 i32/i64/f64
+fn b_i32le() -> I32:
+    let a: I32 = b_u8()
+    let b: I32 = b_u8()
+    let c: I32 = b_u8()
+    let d: I32 = b_u8()
+    let u: I64 = (a + b * 256 + c * 65536) as I64 + d as I64 * 16777216
+    when u >= 2147483648:
+        u = u - 4294967296
+    return u as I32
+
+fn b_raw(n: I32) -> Ptr:
+    when n < 0 || B_POS + n > B_LEN:
+        B_FAIL = 1 as U8
+        return hub_calloc(1, 1)
+    let buf: Ptr = hub_calloc((n + 1) as U64, 1)
+    when n > 0:
+        hub_memcpy(buf, hub_ptr_add(B_SRC, B_POS), n as U64)
+    B_POS = B_POS + n
+    return buf
+
+fn b_i64le() -> I64:
+    # 直接按小端 8 字节读取，避免有符号低位的错误扩展
+    let raw: Ptr = b_raw(8)
+    let bits: I64 = *(raw as *I64)
+    hub_free(raw)
+    return bits
+
+fn b_f64le() -> F64:
+    let raw: Ptr = b_raw(8)
+    let v: F64 = *(raw as *F64)
+    hub_free(raw)
+    return v
+
+# 读 C 字符串（到 0 为止，含结尾 0 消耗）
+fn b_cstring() -> Ptr:
+    let buf: Ptr = hub_calloc(128, 1)
+    let w: I32 = 0
+    loop:
+        when B_POS >= B_LEN:
+            break
+        let c: I32 = b_u8()
+        when c == 0:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+    return buf
+
+# ----------------------------------------------------------------
+# 一、文档体解析：逐元素读取直到 0x00 终止符
+# 数组模式（is_array=1）按 wire 序追加为 SEQ 子；
+# 文档模式按键建 PAIR 挂入 MAP 子链
+# ----------------------------------------------------------------
+
+fn b_emit(a: Ptr, parent: U64, name: Ptr, is_array: U8, v: U64):
+    when is_array == 1:
+        ir_append_child(a, parent, v)
+    else:
+        let pr: U64 = ir_pair(a, name, v)
+        ir_append_child(a, parent, pr)
+    return
+
+fn b_parse_body(a: Ptr, parent: U64, is_array: U8):
+    loop:
+        when B_FAIL == 1:
+            return
+        let t: I32 = b_u8()
+        when t == 0:
+            return
+        # 元素名先于值读取；副作用游标必须逐 let 定序（参数求值序未定义）
+        let name: Ptr = b_cstring()
+        let v: U64 = 0 as U64
+        when t == BSON_TYPE_DOUBLE:
+            v = ir_float(a, b_f64le())
+        else when t == BSON_TYPE_STRING:
+            let n: I32 = b_i32le()
+            v = ir_text(a, b_raw(n))
+        else when t == BSON_TYPE_DOC || t == BSON_TYPE_ARRAY:
+            v = b_parse_container(a, t)
+        else when t == BSON_TYPE_BIN:
+            let bn: I32 = b_i32le()
+            v = ir_raw_bytes(a, b_raw(bn), bn as U32)
+        else when t == BSON_TYPE_BOOL:
+            v = ir_bool(a, b_u8() != 0)
+        else when t == BSON_TYPE_NULL:
+            v = ir_null(a)
+        else when t == BSON_TYPE_I32:
+            v = ir_int(a, b_i32le() as I64)
+        else when t == BSON_TYPE_I64:
+            v = ir_int(a, b_i64le())
+        else:
+            # 未知元素类型：值不可定位，续读必失步——判失败而非硬解
+            B_FAIL = 1 as U8
+            return
+        b_emit(a, parent, name, is_array, v)
+    return
+
+# 解析容器（doc → MAP / array → SEQ）：先读总长度前缀，再解析元素体
+# （parse_body 消耗 0x00 终止符）
+fn b_parse_container(a: Ptr, t: I32) -> U64:
+    let total: I32 = b_i32le()
+    when total < 5 || B_POS + total - 5 > B_LEN:
+        B_FAIL = 1 as U8
+        return 0 as U64
+    let sub: U64 = 0 as U64
+    let arr_mode: U8 = 0
+    when t == BSON_TYPE_DOC:
+        sub = ir_map(a)
+    else:
+        sub = ir_seq(a)
+        arr_mode = 1 as U8
+    b_parse_body(a, sub, arr_mode)
+    when B_FAIL == 1:
+        return 0 as U64
+    return sub
+
+# ----------------------------------------------------------------
+# 二、解码入口：顶层必须为文档 → HubIrModel 信封（根 = MAP）
+# ----------------------------------------------------------------
+
+fn bson_decode(data: Ptr, n: I32) -> Ptr:
+    B_SRC = data
+    B_POS = 0
+    B_LEN = n
+    B_FAIL = 0 as U8
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = b_parse_container(a, BSON_TYPE_DOC)
+    when B_FAIL == 1 || root == 0 as U64:
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, root)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 三、编码：HubIrModel → BSON
+# 算法：先把元素体编码进临时切片，再回填 i32 总长度
+# （总长 = 体 + 4 字节长度域 + 1 字节终止符）；
+# SEQ → BSON 数组（键为序号字符串）；子链按插入序（= wire 序）遍历
+# ----------------------------------------------------------------
+
+fn b_w(out: HubSlice, byte: U8):
+    slice_wbyte(out, byte as I32)
+
+fn b_wi32(out: HubSlice, v: I32):
+    let x: I32 = v
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            break
+        let q: I32 = x / 256
+        let r: I32 = x - q * 256
+        when r < 0:
+            r = r + 256
+            q = q - 1
+        b_w(out, r as U8)
+        x = q
+        i = i + 1
+
+fn b_wi64(out: HubSlice, v: I64):
+    let x: I64 = v
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        let q: I64 = x / 256
+        let r: I64 = x - q * 256
+        when r < 0:
+            r = r + 256
+            q = q - 1
+        b_w(out, r as U8)
+        x = q
+        i = i + 1
+
+# F64 按本机内存序直写 8 字节（与 b_f64le 读取对称）
+fn b_wf64(out: HubSlice, v: F64):
+    let bp: Ptr = &v as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        slice_push(out, hub_ptr_add(bp, i))
+        i = i + 1
+
+fn b_wbytes(out: HubSlice, s: Ptr, n: I32):
+    b_wi32(out, n)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+fn b_wstr(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    b_wi32(out, n + 1)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+    b_w(out, 0)
+
+fn b_wname(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+    b_w(out, 0)
+
+# 把临时切片内容整体拷入目标切片
+fn b_flush(out: HubSlice, tmp: HubSlice):
+    let i: I32 = 0
+    loop:
+        when i >= tmp.len as I32:
+            break
+        slice_push(out, hub_ptr_add(tmp.data, i))
+        i = i + 1
+
+# 数组序号键："0"/"1"/…
+fn b_arr_key(i: I32) -> Ptr:
+    let buf: Ptr = hub_calloc(12, 1)
+    when i == 0:
+        hub_ptr_write_u8(buf, 48)
+        return buf
+    let t: I32 = i
+    let w: I32 = 11
+    loop:
+        when t == 0:
+            break
+        w = w - 1
+        hub_ptr_write_u8(hub_ptr_add(buf, w), (48 + t - t / 10 * 10) as U8)
+        t = t / 10
+    return hub_ptr_add(buf, w)
+
+# 容器子节点 → BSON 元素体（is_arr=1 时键按序号生成）
+fn b_enc_children(out: HubSlice, a: Ptr, h: U64, is_arr: U8):
+    let cnt: U32 = ir_child_count(a, h)
+    let i: U32 = 0
+    loop:
+        when i >= cnt:
+            break
+        when is_arr == 1:
+            b_enc_node(out, b_arr_key(i as I32), a, ir_child_at(a, h, i as I32))
+        else:
+            let pr: U64 = ir_child_at(a, h, i as I32)
+            b_enc_node(out, ir_text_of(a, ir_child_at(a, pr, 0)), a, ir_child_at(a, pr, 1))
+        i = i + 1
+    return
+
+# 前向声明形态：.bs 允许同文件后定义先引用（与既有 codec 同构）
+fn b_enc_node(out: HubSlice, name: Ptr, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT:
+        b_w(out, BSON_TYPE_STRING as U8)
+        b_wname(out, name)
+        b_wstr(out, ir_text_of(a, h))
+    else when k == IR_KIND_RAW:
+        b_w(out, BSON_TYPE_BIN as U8)
+        b_wname(out, name)
+        b_wbytes(out, ir_text_of(a, h), ir_len_of(a, h) as I32)
+    else when k == IR_KIND_INT:
+        b_w(out, BSON_TYPE_I64 as U8)
+        b_wname(out, name)
+        b_wi64(out, ir_int_of(a, h))
+    else when k == IR_KIND_FLOAT:
+        b_w(out, BSON_TYPE_DOUBLE as U8)
+        b_wname(out, name)
+        b_wf64(out, ir_float_of(a, h))
+    else when k == IR_KIND_BOOL:
+        b_w(out, BSON_TYPE_BOOL as U8)
+        b_wname(out, name)
+        when ir_bool_of(a, h) == 1:
+            b_w(out, 1)
+        else:
+            b_w(out, 0)
+    else when k == IR_KIND_NULL:
+        b_w(out, BSON_TYPE_NULL as U8)
+        b_wname(out, name)
+    else when k == IR_KIND_MAP || k == IR_KIND_SEQ:
+        when k == IR_KIND_MAP:
+            b_w(out, BSON_TYPE_DOC as U8)
+        else:
+            b_w(out, BSON_TYPE_ARRAY as U8)
+        b_wname(out, name)
+        let am: U8 = 0
+        when k == IR_KIND_SEQ:
+            am = 1 as U8
+        let body: HubSlice = slice_create(1, 64)
+        b_enc_children(body, a, h, am)
+        b_wi32(out, (body.len as I32) + 5)
+        b_flush(out, body)
+        b_w(out, 0)
+        slice_free(body)
+    else:
+        # 未知 kind：跳过该元素（退化规则——输出可确定部分）
+        return
+    return
+
+fn bson_encode(model: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when model == 0:
+        return out
+    when *(model as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return out
+    let body: HubSlice = slice_create(1, 64)
+    b_enc_children(body, a, root, 0)
+    b_wi32(out, (body.len as I32) + 5)
+    b_flush(out, body)
+    b_w(out, 0)
+    slice_free(body)
+    return out
+
+fn bson_codec() -> Codec:
+    return codec_create("bson", "bson", "bson", bson_decode, bson_encode)

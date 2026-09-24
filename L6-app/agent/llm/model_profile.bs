@@ -1,0 +1,1049 @@
+# ================================================================
+# @title: Model Profile — 模型 BS 适应性画像（探测分档 + 教训闭环）
+# @layer: L6-app/agent/llm
+# @category: agent
+# @description: 同一个提示词喂给不同模型，会不会写 bs 的差别是数量级的。画像按「供应商+模型名」记一件结构性的事（这个模型要不要人喂语言规约）和一组教训（它反复栽在哪），合成成一段有预算的规则文本交给提示词构建器。档位只由对照探测决定，运行期成败只决定是否追加保守策略；教训去重、按文本升序、满了挤最没用的，于是同一批教训无论以什么顺序学到，落盘文件逐字节相同
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, L2-structure/hub_ir.bs, L4-domain/codec/document/json.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/prompt_build.bs
+# @ai_keywords: hub, 画像, profile, verdict, 探测, probe, lessons, 教训, LLM, L6, agent
+# @usage: p = prf_new("qwen" as Ptr, "qwen-max" as Ptr); prf_probe_settle(p, 2 as U8, 1834 as I64); prf_lesson_add(p, "把 0 直接写进 Ptr 字段" as Ptr); prf_refresh(p); prf_save(p, "/ws/alice" as Ptr, 0 as U8); q = prf_rules(p); prf_free(p)
+# @complexity: medium
+# ================================================================
+#
+# 写在这里而不是藏在实现里的判断：
+#
+# 1) **画像必须有消费者**。只写不读的画像文件是老版最大的空转：档案里 pass/fail 一路涨，
+#    verdict 却从不被任何消费者回读。本层的出口只有一个 —— `prf_rules` 交给 `pb_set_rules`。
+#    所以本模块把「合成文本」当主产物，计数器只是它的输入；
+#    门禁里必须有一条真的走到 `pb_render` 去看那段文本出现，否则这个模块就是自嗨。
+# 2) **档位只由对照探测决定，运行期成败不改档**。verdict 回答的是「这个模型要不要人喂
+#    语言规约」，这是结构性结论，只有 bare/hint/rules 各跑一次的矩阵能成立。一次生成失败
+#    可能只是任务难；拿它改档等于把噪声当信号，而档一降注入强度就跳变、模型行为跟着变，
+#    下一次失败究竟是模型的问题还是这次改动引起的，就再也分不清了 —— 棘轮就是这么坏掉的。
+#    运行期的统计另有去处：`prf_conservative`（通过率不到一半 ⇒ 追加一句「只做最小改动」），
+#    它是**加一句话**，不是**改一个档**。
+# 3) **教训按文本升序挂在唯一的写入口**。与 memory 层同一条纪律：顺序立在插入上，
+#    落盘只是走一遍链，于是「学到教训的先后」渗不进文件，字节确定性白拿。
+#    等 save 再排序，就得为排序本身再写一组断言。
+# 4) **provider 与 model 走名字白名单，且两边都不得含 `__`**。`__` 是文件名里的分隔符；
+#    两边都不含它，`<provider>__<model>` 就只能唯一地拆回一对名字 —— 否则
+#    ("a__b","c") 与 ("a","b__c") 会共用一份档案，两个模型的教训互相污染。
+#    白名单只放行 `[A-Za-z0-9._-]`：没有 `/` 就没有路径，`..` 也只是一个文件名的组成部分。
+#    撞上非法名一律**拒收不消毒**（消毒会把两个不同的模型悄悄并成一份档案）。
+# 5) **探测自身失败不结论**。三格全灭时矩阵分不清「这个模型根本不会写 bs」和「网络断了」。
+#    后者居多，而据它降档会把一个好模型永久钉在最重的提示词上。故全灭 ⇒ 维持未探测。
+# 6) **坏档不当空档用 + 退化保护**。版本不符 / 缺字段 / 档位名不认识 / 教训里混进非字符串，
+#    装载整档回负码；文件存在但读不懂时**连 force 也不许直接覆盖**（那是别人家的档案，
+#    等谁把它改坏了再说）；磁盘上有教训而内存里更少 ⇒ 拒写（force 放行）。
+# 7) **装载认名：档里自报的 provider/model 必须与这份画像对上**。文件名是键，档里那份是自报户口，
+#    两份对不上（或压根没自报）说明这份档不是为这个模型写的 ⇒ 整档拒收、内存里那份原封不动。
+#    `prf_save` 不查这一条是 deliberate：坏档没有 self-report 可凭，已经拒写了；再让「位置对、
+#    自称不对」的档锁死写路径，这个键就再也写不回去。档内自我重复的教训同样拒收（见 4) 的纪律）。
+#
+# 所有权：画像持有 provider/model 两个 Tier-2 堆串、一条 PrfLesson 链（每条持有一个 text）、
+# 以及最近一次合成的 rules。入参字符串一律当场复制。`prf_synth` / `prf_digest` /
+# `prf_rules` / `prf_lesson_at` / `prf_provider` / `prf_model` 的返回值归调用方 `tool_heap_free`。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码家族 PRF_ERR_*（README §五 预留段：-131 起）
+# ----------------------------------------------------------------
+
+const PRF_ERR_ARG = -131        # 入参为空 / 档位不认识 / 文本不合法或过长
+const PRF_ERR_NAME = -132       # provider 或 model 不能进文件名（含 __ 或白名单外字符）
+const PRF_ERR_FULL = -133       # 教训已满却挑不出可挤的那条（链与计数不一致才会到这里）
+const PRF_ERR_VERSION = -134    # 档位版本不符，或结构不合本层的契约
+const PRF_ERR_WRITE = -135      # 建目录或写文件失败（画像本身没问题）
+const PRF_ERR_NOMEM = -136      # Tier-2 分配失败
+const PRF_ERR_DEGRADED = -137   # 覆盖写会丢掉磁盘上已学到的教训且非显式 force
+
+const PRF_NAME_MAX = 64         # provider / model 各自的字节上限（不含结尾 0）
+const PRF_PATH_MAX = 1024
+const PRF_LESSON_MAX = 16       # 一份画像最多记几条教训
+const PRF_LESSON_SZ = 256       # 单条教训的字节上限（含结尾 0）
+const PRF_RULES_MAX = 2048      # 合成文本的默认预算：提示词一层给的就是这个量级
+# 「(+N 条教训未列：画像正文预算 D 字节已满)」那一行的字节预算。必须**不小于**最坏情况下
+# 那一行的实际长度（约 57：两处数字各按最宽算），否则剪掉正文时预留不够、尾标写不进，
+# 就成了「少给了但没人说」。P5/P6 在同一处摔过，见 bug.md §23.2；门禁 t6 逐格扫容量钉这条。
+const PRF_MARK = 64
+const PRF_MIN_SAMPLES = 4       # 攒到这么多样本才有资格谈「通过率低」
+const PRF_PROBE_UNSET: I64 = -1 as I64    # probe_ms 的这一格表示「没探测过」
+
+const PRF_FILE_VERSION: U32 = 1
+
+# 四档。写进文件的是**名字不是数字**：手改一份画像、或两个版本的代码共存时，
+# 数字含义一旦错位就是静默的错档，而名字错了会被装载当场拒收（prf_verdict_of_name 回 -1）。
+const PRF_UNTESTED: U8 = 0
+const PRF_BARE: U8 = 1
+const PRF_HINT: U8 = 2
+const PRF_REWRITE: U8 = 3
+
+# 探测矩阵的三格。掩码位 i = 第 i 格是否产出过**可编译**的结果。
+const PRF_CASE_BARE = 0
+const PRF_CASE_HINT = 1
+const PRF_CASE_RULES = 2
+const PRF_CASE_N = 3
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+
+view PrfLesson:                                    # 载体视图，SIZE 32
+    hits: I32 @ 0
+    reserved: I32 @ 4
+    last_ms: I64 @ 8
+    text: Ptr @ 16
+    next: Ptr @ 24
+
+const PRF_LESSON_SIZE = 32
+
+view ModelProfile:                                 # HUB_MODEL_PROFILE = 1225，SIZE 104
+    header: HubHeader @ 0
+    provider: Ptr @ 32
+    model: Ptr @ 40
+    verdict: U8 @ 48
+    reserved: U8 @ 49
+    reserved2: U8 @ 50
+    reserved3: U8 @ 51
+    pass: I32 @ 52
+    fail: I32 @ 56
+    lessons: Ptr @ 64
+    lesson_n: I32 @ 72
+    probe_ms: I64 @ 80
+    rules: Ptr @ 88
+    dirty: U8 @ 96
+
+const PRF_PROFILE_SIZE = 104
+
+fn prf_is_profile(p: Ptr) -> I32:
+    when p == 0:
+        return 0
+    when (*(p as *ModelProfile)).header.type != HUB_MODEL_PROFILE:
+        return 0
+    return 1
+
+fn prf_verdict_ok(v: U8) -> I32:
+    when v == PRF_UNTESTED:
+        return 1
+    when v == PRF_BARE:
+        return 1
+    when v == PRF_HINT:
+        return 1
+    when v == PRF_REWRITE:
+        return 1
+    return 0
+
+# 档位规格：模型看到的那一句「该怎么给它写提示」。措辞可以改，档位语义不可以改。
+fn prf_verdict_text(v: U8) -> Ptr:
+    when v == PRF_BARE:
+        return "该模型可直接写 bs：只给目标与接口，不必逐条复述语言规约。" as Ptr
+    when v == PRF_HINT:
+        return "该模型依赖 API 提示：动手前先 api_lookup，未点名的函数不要凭记忆写，签名以索引为准。" as Ptr
+    when v == PRF_REWRITE:
+        return "该模型需要改写式提示：每轮给完整参考骨架并限定只改点名的行，禁止开放式指令。" as Ptr
+    return "该模型尚未探测：先跑 bare/hint 矩阵再决定注入强度，本行不代表它不会写 bs。" as Ptr
+
+fn prf_verdict_name(v: U8) -> Ptr:
+    when v == PRF_BARE:
+        return "BARE" as Ptr
+    when v == PRF_HINT:
+        return "HINT" as Ptr
+    when v == PRF_REWRITE:
+        return "REWRITE" as Ptr
+    return "UNTESTED" as Ptr
+
+# 回 -1 = 文件里写了个本层不认识的档位名（坏档，不是「未探测」）
+fn prf_verdict_of_name(t: Ptr) -> I32:
+    when t == 0:
+        return -1
+    when hub_strcmp(t, "BARE" as Ptr) == 0:
+        return PRF_BARE as I32
+    when hub_strcmp(t, "HINT" as Ptr) == 0:
+        return PRF_HINT as I32
+    when hub_strcmp(t, "REWRITE" as Ptr) == 0:
+        return PRF_REWRITE as I32
+    when hub_strcmp(t, "UNTESTED" as Ptr) == 0:
+        return PRF_UNTESTED as I32
+    return -1
+
+fn prf_case_name(c: I32) -> Ptr:
+    when c == PRF_CASE_BARE:
+        return "bare" as Ptr
+    when c == PRF_CASE_HINT:
+        return "hint" as Ptr
+    return "rules" as Ptr
+
+# 取掩码第 b 位。用除与模而不是 & >>：U8 上的位运算结果类型还要再判一次，
+# 而这三格的掩码本来就是 0..7，写成人能核对的形式更便宜。
+fn prf_bit(mask: I32, b: I32) -> I32:
+    when b == 0:
+        return mask % 2
+    when b == 1:
+        return (mask / 2) % 2
+    when b == 2:
+        return (mask / 4) % 2
+    return 0
+
+# ----------------------------------------------------------------
+# 三、名字白名单
+# ----------------------------------------------------------------
+
+# 1..PRF_NAME_MAX-1 字节，只放行 [A-Za-z0-9._-]，且不得含 "__"（§一 第 4 条）。
+fn prf_name_ok(t: Ptr) -> I32:
+    when t == 0:
+        return 0
+    let n: I32 = hub_strlen(t)
+    when n <= 0 || n >= PRF_NAME_MAX:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(t, i)) as I32
+        let okc: I32 = 0
+        # 三段区间各判各的，不串成「先大后小」的阶梯：那样 '_'(95) 会落进 A–Z 那一格的
+        # [65,97) 里被 return 0 掉，于是带下划线的模型名整个进不了文件名（t2.name_under 钉这条）
+        when c >= 97:
+            when c <= 122:
+                okc = 1
+        when c >= 65:
+            when c <= 90:
+                okc = 1
+        when c >= 48:
+            when c <= 57:
+                okc = 1
+        when c == 46:
+            okc = 1
+        when c == 45:
+            okc = 1
+        when c == 95:
+            when i + 1 < n:
+                when ptr_read_u8(ptr_add(t, i + 1)) == 95:
+                    return 0
+            okc = 1
+        when okc == 0:
+            return 0
+        i = i + 1
+    return 1
+
+fn prf_pair_ok(provider: Ptr, model: Ptr) -> I32:
+    when prf_name_ok(provider) == 0:
+        return 0
+    when prf_name_ok(model) == 0:
+        return 0
+    return 1
+
+# ----------------------------------------------------------------
+# 四、教训链原语：按文本升序是唯一秩序
+# ----------------------------------------------------------------
+
+fn prf_l_next(e: Ptr) -> Ptr:
+    return (*(e as *PrfLesson)).next
+
+fn prf_l_text(e: Ptr) -> Ptr:
+    return (*(e as *PrfLesson)).text
+
+fn prf_l_lt(a: Ptr, b: Ptr) -> I32:
+    when hub_strcmp(prf_l_text(a), prf_l_text(b)) < 0:
+        return 1
+    return 0
+
+fn prf_l_find(head: Ptr, text: Ptr) -> Ptr:
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            break
+        when hub_strcmp(prf_l_text(cur), text) == 0:
+            return cur
+        cur = prf_l_next(cur)
+    return 0 as Ptr
+
+fn prf_l_ins(head: Ptr, node: Ptr) -> Ptr:
+    when head == 0:
+        return node
+    when prf_l_lt(node, head) == 1:
+        let vn: PrfLesson = *(node as *PrfLesson)
+        vn.next = head
+        *(node as *PrfLesson) = vn
+        return node
+    let prev: Ptr = head
+    let cur: Ptr = prf_l_next(head)
+    loop:
+        when cur == 0:
+            break
+        when prf_l_lt(node, cur) == 1:
+            break
+        prev = cur
+        cur = prf_l_next(cur)
+    let vp: PrfLesson = *(prev as *PrfLesson)
+    vp.next = node
+    *(prev as *PrfLesson) = vp
+    let v2: PrfLesson = *(node as *PrfLesson)
+    v2.next = cur
+    *(node as *PrfLesson) = v2
+    return head
+
+# 摘链。摘下来的那颗必须**与后半段断开**（先把后半段抄在自己身上，再把自己身上的 next 清掉）：
+# 调用方随后 prf_l_free(它) 是「释放这一颗」，留着 next 就等于顺手把整条尾巴一起释放掉 ——
+# 挤掉一条教训，链上少掉一截，之后再走链就是踩已释放的内存。
+fn prf_l_del(head: Ptr, victim: Ptr) -> Ptr:
+    when head == 0 || victim == 0:
+        return head
+    let vv: PrfLesson = *(victim as *PrfLesson)
+    let vn: Ptr = vv.next
+    when head == victim:
+        vv.next = 0 as Ptr
+        *(victim as *PrfLesson) = vv
+        return vn
+    let prev: Ptr = head
+    let cur: Ptr = prf_l_next(head)
+    loop:
+        when cur == 0:
+            break
+        when cur == victim:
+            let vp: PrfLesson = *(prev as *PrfLesson)
+            vp.next = vn
+            *(prev as *PrfLesson) = vp
+            vv.next = 0 as Ptr
+            *(victim as *PrfLesson) = vv
+            return head
+        prev = cur
+        cur = prf_l_next(cur)
+    return head
+
+fn prf_l_free(head: Ptr):
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            break
+        let nx: Ptr = prf_l_next(cur)
+        tool_heap_free(prf_l_text(cur))
+        tool_heap_free(cur)
+        cur = nx
+    return
+
+# 最没用的那条：命中最少 ⇒ 最久没再撞上 ⇒ 文本最大。新来者不参与（同 memory 层：
+# 刚学到的一条必然 hits=1 且 ts 最新，让它参选等于「满了以后永远进不来新教训」）。
+fn prf_l_worse(a: Ptr, b: Ptr) -> I32:
+    let va: PrfLesson = *(a as *PrfLesson)
+    let vb: PrfLesson = *(b as *PrfLesson)
+    when va.hits != vb.hits:
+        when va.hits < vb.hits:
+            return 1
+        return 0
+    when va.last_ms != vb.last_ms:
+        when va.last_ms < vb.last_ms:
+            return 1
+        return 0
+    when hub_strcmp(va.text, vb.text) > 0:
+        return 1
+    return 0
+
+fn prf_l_worst(head: Ptr) -> Ptr:
+    when head == 0:
+        return 0 as Ptr
+    let worst: Ptr = head
+    let cur: Ptr = prf_l_next(head)
+    loop:
+        when cur == 0:
+            break
+        when prf_l_worse(cur, worst) == 1:
+            worst = cur
+        cur = prf_l_next(cur)
+    return worst
+
+fn prf_l_at(head: Ptr, i: I32) -> Ptr:
+    let cur: Ptr = head
+    let k: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        when k == i:
+            return cur
+        k = k + 1
+        cur = prf_l_next(cur)
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 五、载体
+# ----------------------------------------------------------------
+
+fn prf_new(provider: Ptr, model: Ptr) -> Ptr:
+    when prf_pair_ok(provider, model) == 0:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(PRF_PROFILE_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: ModelProfile
+    v.header = hub_header_create(HUB_MODEL_PROFILE, PRF_PROFILE_SIZE as U32)
+    v.provider = tool_heap_dup_text(provider)
+    v.model = tool_heap_dup_text(model)
+    v.verdict = PRF_UNTESTED
+    v.probe_ms = PRF_PROBE_UNSET
+    v.rules = 0 as Ptr
+    v.dirty = 1 as U8
+    *(p as *ModelProfile) = v
+    when v.provider == 0 || v.model == 0:
+        prf_free(p)
+        return 0 as Ptr
+    return p
+
+fn prf_free(p: Ptr):
+    when prf_is_profile(p) == 0:
+        return
+    let v: ModelProfile = *(p as *ModelProfile)
+    prf_l_free(v.lessons)
+    tool_heap_free(v.provider)
+    tool_heap_free(v.model)
+    tool_heap_free(v.rules)
+    tool_heap_free(p)
+    return
+
+fn prf_provider(p: Ptr) -> Ptr:
+    when prf_is_profile(p) == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text((*(p as *ModelProfile)).provider)
+
+fn prf_model(p: Ptr) -> Ptr:
+    when prf_is_profile(p) == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text((*(p as *ModelProfile)).model)
+
+fn prf_verdict(p: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return PRF_UNTESTED as I32
+    return (*(p as *ModelProfile)).verdict as I32
+
+fn prf_pass(p: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    return (*(p as *ModelProfile)).pass
+
+fn prf_fail(p: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    return (*(p as *ModelProfile)).fail
+
+fn prf_lesson_count(p: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    return (*(p as *ModelProfile)).lesson_n
+
+fn prf_probe_ms(p: Ptr) -> I64:
+    when prf_is_profile(p) == 0:
+        return PRF_PROBE_UNSET
+    return (*(p as *ModelProfile)).probe_ms
+
+fn prf_dirty(p: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    return (*(p as *ModelProfile)).dirty as I32
+
+# ----------------------------------------------------------------
+# 六、探测与计数
+# ----------------------------------------------------------------
+
+# 掩码 ⇒ 档位。三格全灭回 UNTESTED（§一 第 5 条）：探测失败不是关于模型的结论。
+fn prf_probe_verdict(mask: I32) -> U8:
+    when prf_bit(mask, PRF_CASE_BARE) == 1:
+        return PRF_BARE
+    when prf_bit(mask, PRF_CASE_HINT) == 1:
+        return PRF_HINT
+    when prf_bit(mask, PRF_CASE_RULES) == 1:
+        return PRF_REWRITE
+    return PRF_UNTESTED
+
+# 把矩阵结论记进画像：档位 + 耗时，并把三格各自算成一个样本。
+# probe_ms 与 verdict 同一次写入：只随探测动的字段若被别处改写，
+# 「这个档位是哪次探测得来的」就断了。
+fn prf_probe_settle(p: Ptr, mask: I32, probe_ms: I64) -> I32:
+    when prf_is_profile(p) == 0:
+        return PRF_ERR_ARG
+    when probe_ms < -1:
+        return PRF_ERR_ARG
+    when mask < 0 || mask >= 8:
+        return PRF_ERR_ARG
+    let v: ModelProfile = *(p as *ModelProfile)
+    let ok: I32 = prf_bit(mask, PRF_CASE_BARE) + prf_bit(mask, PRF_CASE_HINT) + prf_bit(mask, PRF_CASE_RULES)
+    v.verdict = prf_probe_verdict(mask)
+    v.probe_ms = probe_ms
+    v.pass = v.pass + ok
+    v.fail = v.fail + (PRF_CASE_N - ok)
+    v.dirty = 1 as U8
+    *(p as *ModelProfile) = v
+    return 0
+
+# 手工定档（探测之外的唯一入口，给运维留的）。正常运行期没人调它 —— 见 §一 第 2 条。
+fn prf_set_verdict(p: Ptr, nv: U8) -> I32:
+    when prf_is_profile(p) == 0:
+        return PRF_ERR_ARG
+    when prf_verdict_ok(nv) == 0:
+        return PRF_ERR_ARG
+    let v: ModelProfile = *(p as *ModelProfile)
+    v.verdict = nv
+    v.dirty = 1 as U8
+    *(p as *ModelProfile) = v
+    return 0
+
+# 记一次运行期评判。计数是**样本**，不改档。
+fn prf_record(p: Ptr, accepted: I32) -> I32:
+    when prf_is_profile(p) == 0:
+        return PRF_ERR_ARG
+    let v: ModelProfile = *(p as *ModelProfile)
+    when accepted != 0:
+        v.pass = v.pass + 1
+    else:
+        v.fail = v.fail + 1
+    v.dirty = 1 as U8
+    *(p as *ModelProfile) = v
+    return 0
+
+# 保守策略的触发线：样本够多且通过率不到一半。判据写在这里，措辞在 prf_synth。
+fn prf_conservative(p: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    let v: ModelProfile = *(p as *ModelProfile)
+    let total: I32 = v.pass + v.fail
+    when total < PRF_MIN_SAMPLES:
+        return 0
+    when v.pass * 2 < total:
+        return 1
+    return 0
+
+# ----------------------------------------------------------------
+# 七、教训
+# ----------------------------------------------------------------
+
+# 非空、连结尾 0 在内不超过 256 字节、不含控制字符（它要进 JSON 和提示词的行）。
+fn prf_lesson_ok(t: Ptr) -> I32:
+    when t == 0:
+        return 0
+    let n: I32 = hub_strlen(t)
+    when n <= 0 || n >= PRF_LESSON_SZ:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(t, i)) < 32:
+            return 0
+        i = i + 1
+    return 1
+
+# 已存在 = 命中 +1 并刷新时间，**不新增**：同一句话记两遍，提示词里会长出重复的啰嗦，
+# 而教训条数会假涨到上限，把真正有用的那条挤掉。
+fn prf_lesson_add(p: Ptr, text: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return PRF_ERR_ARG
+    when prf_lesson_ok(text) == 0:
+        return PRF_ERR_ARG
+    let v: ModelProfile = *(p as *ModelProfile)
+    let now: I64 = hub_time_millis()
+    let hit: Ptr = prf_l_find(v.lessons, text)
+    when hit != 0:
+        let lh: PrfLesson = *(hit as *PrfLesson)
+        lh.hits = lh.hits + 1
+        lh.last_ms = now
+        *(hit as *PrfLesson) = lh
+        v.dirty = 1 as U8
+        *(p as *ModelProfile) = v
+        return 0
+    let dup: Ptr = tool_heap_dup_text(text)
+    when dup == 0:
+        return PRF_ERR_NOMEM
+    let e: Ptr = tool_heap_zero(PRF_LESSON_SIZE)
+    when e == 0:
+        tool_heap_free(dup)
+        return PRF_ERR_NOMEM
+    let lv: PrfLesson
+    lv.hits = 1
+    lv.last_ms = now
+    lv.text = dup
+    lv.next = 0 as Ptr
+    *(e as *PrfLesson) = lv
+    when v.lesson_n >= PRF_LESSON_MAX:
+        let victim: Ptr = prf_l_worst(v.lessons)
+        when victim == 0:
+            tool_heap_free(e)
+            return PRF_ERR_FULL
+        v.lessons = prf_l_del(v.lessons, victim)
+        prf_l_free(victim)
+        v.lesson_n = v.lesson_n - 1
+    v.lessons = prf_l_ins(v.lessons, e)
+    v.lesson_n = v.lesson_n + 1
+    v.dirty = 1 as U8
+    *(p as *ModelProfile) = v
+    return 0
+
+# 第 i 条教训的文本副本（Tier-2，调用方释放）。i 越界回 0。
+fn prf_lesson_at(p: Ptr, i: I32) -> Ptr:
+    when prf_is_profile(p) == 0:
+        return 0 as Ptr
+    when i < 0:
+        return 0 as Ptr
+    let e: Ptr = prf_l_at((*(p as *ModelProfile)).lessons, i)
+    when e == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text(prf_l_text(e))
+
+fn prf_lesson_hits(p: Ptr, i: I32) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    when i < 0:
+        return 0
+    let e: Ptr = prf_l_at((*(p as *ModelProfile)).lessons, i)
+    when e == 0:
+        return 0
+    return (*(e as *PrfLesson)).hits
+
+# 忘掉一条（学到过、后来证明是误判）。回 1 = 删了，0 = 本来就没有。
+fn prf_lesson_drop(p: Ptr, text: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    when prf_lesson_ok(text) == 0:
+        return 0
+    let v: ModelProfile = *(p as *ModelProfile)
+    let e: Ptr = prf_l_find(v.lessons, text)
+    when e == 0:
+        return 0
+    v.lessons = prf_l_del(v.lessons, e)
+    prf_l_free(e)
+    v.lesson_n = v.lesson_n - 1
+    v.dirty = 1 as U8
+    *(p as *ModelProfile) = v
+    return 1
+
+# ----------------------------------------------------------------
+# 八、合成给提示词的那段文本
+# ----------------------------------------------------------------
+
+fn prf_synth(p: Ptr) -> Ptr:
+    return prf_synth_cap(p, PRF_RULES_MAX)
+
+# 抬头块（画像名 + 档位规格 + 必要时一句保守策略）**要么整块到，要么整段不给**：
+# 它是这段文本的全部结论所在，截掉半句比不给更坏 —— 提示词会拿着一个被切断的档位说明行事。
+# 教训行才是可以按预算剪的，但剪掉的部分必须有那一行尾标说话：连尾标都写不下的预算，
+# 意思就是「给不出一份会说实话的规则文本」，于是整段回 0（与抬头块同一条判据）。
+# 落地每条教训行都预留 PRF_MARK，而 PRF_MARK 不小于尾标自身的长度（见常量处注释），
+# 所以只要抬头给得下，尾标就一定写得上（P5/P6 在同一处摔过，见 bug.md §23.2）。
+fn prf_synth_cap(p: Ptr, cap: I32) -> Ptr:
+    when prf_is_profile(p) == 0:
+        return 0 as Ptr
+    when cap <= PRF_MARK:
+        return 0 as Ptr
+    let v: ModelProfile = *(p as *ModelProfile)
+    let head1: Ptr = hub_format("本模型画像 %s/%s 档位=%s\n%s\n" as Ptr, v.provider, v.model,
+                                prf_verdict_name(v.verdict), prf_verdict_text(v.verdict)) as Ptr
+    let h1: I32 = hub_strlen(head1)
+    when h1 <= 0:
+        return 0 as Ptr
+    let tail: Ptr = 0 as Ptr
+    let tn: I32 = 0
+    when prf_conservative(p) == 1:
+        tail = "保守策略：该模型近期通过率不足一半，只做最小改动，优先保证编译通过，不引入新语法。\n" as Ptr
+        tn = hub_strlen(tail)
+    # 抬头也得给结尾那个 0 留一格：装得下 h1 字节不等于装得下 h1 字节的**串**
+    when h1 + tn >= cap:
+        return 0 as Ptr
+    let buf: Ptr = tool_heap_zero(cap)
+    when buf == 0:
+        return 0 as Ptr
+    let w: I32 = 0
+    ptr_memcpy(buf, head1, h1 as U64)
+    w = h1
+    when tn > 0:
+        ptr_memcpy(ptr_add(buf, w), tail, tn as U64)
+        w = w + tn
+    let dropped: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= v.lesson_n:
+            break
+        let e: Ptr = prf_l_at(v.lessons, i)
+        when e == 0:
+            dropped = dropped + 1
+        else:
+            let line: Ptr = hub_format("- %s\n" as Ptr, prf_l_text(e)) as Ptr
+            let ln: I32 = hub_strlen(line)
+            when ln <= 0:
+                dropped = dropped + 1
+            else:
+                when w + ln + PRF_MARK > cap:
+                    dropped = dropped + 1
+                else:
+                    ptr_memcpy(ptr_add(buf, w), line, ln as U64)
+                    w = w + ln
+        i = i + 1
+    when dropped > 0:
+        let mk: Ptr = hub_format("(+%d 条教训未列：画像正文预算 %d 字节已满)\n" as Ptr, dropped, cap) as Ptr
+        let mn: I32 = hub_strlen(mk)
+        # 少给了又不说，比什么都不给更坏：尾标写不下的预算意味着这份文本不配进提示词，整段退回
+        when mn <= 0 || w + mn >= cap:
+            tool_heap_free(buf)
+            return 0 as Ptr
+        ptr_memcpy(ptr_add(buf, w), mk, mn as U64)
+        w = w + mn
+    when w <= 0:
+        tool_heap_free(buf)
+        return 0 as Ptr
+    return buf
+
+# 把合成结果存进画像。先合成成功再换旧的：一次 OOM 不该把上一版规则文本清空，
+# 那段文本正是提示词每轮要读的东西。回 0 = 已刷新；负 = 旧文本原样保留。
+fn prf_refresh(p: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return PRF_ERR_ARG
+    let fresh: Ptr = prf_synth(p)
+    when fresh == 0:
+        return PRF_ERR_NOMEM
+    let v: ModelProfile = *(p as *ModelProfile)
+    tool_heap_free(v.rules)
+    v.rules = fresh
+    *(p as *ModelProfile) = v
+    return 0
+
+# 上一份刷新过的文本（副本）。没刷新过回 0 —— 提示词层据此判断这条通道接通了没有。
+fn prf_rules(p: Ptr) -> Ptr:
+    when prf_is_profile(p) == 0:
+        return 0 as Ptr
+    let r: Ptr = (*(p as *ModelProfile)).rules
+    when r == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text(r)
+
+# 一行摘要，给日志与遥测用（不含任何密钥，字段写死）。
+# 必须自己复制一份再交出去：hub_format 的返回值是编译器管的串，调用方按本模块头
+# 的约定 tool_heap_free 它，就会 free 到一个没 malloc 过的指针上。
+fn prf_digest(p: Ptr) -> Ptr:
+    when prf_is_profile(p) == 0:
+        return 0 as Ptr
+    let v: ModelProfile = *(p as *ModelProfile)
+    let s: Ptr = hub_format("provider=%s model=%s verdict=%s pass=%d fail=%d lessons=%d" as Ptr,
+                            v.provider, v.model, prf_verdict_name(v.verdict),
+                            v.pass, v.fail, v.lesson_n) as Ptr
+    return tool_heap_dup_text(s)
+
+# ----------------------------------------------------------------
+# 九、落盘与装载
+# ----------------------------------------------------------------
+
+fn prf_path(out: Ptr, root: Ptr, provider: Ptr, model: Ptr) -> I32:
+    when out == 0 || root == 0:
+        return PRF_ERR_ARG
+    when prf_pair_ok(provider, model) == 0:
+        return PRF_ERR_NAME
+    let p: Ptr = hub_format("%s/.agent/profiles/%s__%s.json" as Ptr, root, provider, model) as Ptr
+    let n: I32 = hub_strlen(p)
+    when n <= 0 || n >= PRF_PATH_MAX:
+        return PRF_ERR_NAME
+    ptr_memcpy(out, p as Ptr, n as U64)
+    ptr_write_u8(ptr_add(out, n), 0 as U8)
+    return 0
+
+fn prf_mkpath(path: Ptr) -> I32:
+    when path == 0:
+        return PRF_ERR_ARG
+    let n: I32 = hub_strlen(path)
+    when n <= 0 || n >= PRF_PATH_MAX:
+        return PRF_ERR_ARG
+    let buf: Ptr = ptr_calloc(1, PRF_PATH_MAX as U64)
+    when buf == 0:
+        return PRF_ERR_NOMEM
+    ptr_memcpy(buf, path, n as U64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(buf, i)) == 47:
+            when i > 0:
+                ptr_write_u8(ptr_add(buf, i), 0 as U8)
+                hub_mkdir(buf, 493)
+                ptr_write_u8(ptr_add(buf, i), 47 as U8)
+        i = i + 1
+    ptr_free(buf)
+    return 0
+
+fn prf_write(p: Ptr, path: Ptr) -> I32:
+    let v: ModelProfile = *(p as *ModelProfile)
+    let a: Ptr = ir_arena_create(64)
+    when a == 0:
+        return PRF_ERR_NOMEM
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    ir_append_child(a, root, ir_pair(a, "fail" as Ptr, ir_int(a, v.fail as I64)))
+    let seq: U64 = ir_seq(a)
+    ir_append_child(a, root, ir_pair(a, "lessons" as Ptr, seq))
+    ir_append_child(a, root, ir_pair(a, "model" as Ptr, ir_text(a, v.model)))
+    ir_append_child(a, root, ir_pair(a, "pass" as Ptr, ir_int(a, v.pass as I64)))
+    ir_append_child(a, root, ir_pair(a, "probe_ms" as Ptr, ir_int(a, v.probe_ms)))
+    ir_append_child(a, root, ir_pair(a, "provider" as Ptr, ir_text(a, v.provider)))
+    ir_append_child(a, root, ir_pair(a, "version" as Ptr, ir_int(a, PRF_FILE_VERSION as I64)))
+    ir_append_child(a, root, ir_pair(a, "verdict" as Ptr, ir_text(a, prf_verdict_name(v.verdict))))
+    let i: I32 = 0
+    loop:
+        when i >= v.lesson_n:
+            break
+        let e: Ptr = prf_l_at(v.lessons, i)
+        when e == 0:
+            break
+        ir_append_child(a, seq, ir_text(a, prf_l_text(e)))
+        i = i + 1
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        return PRF_ERR_NOMEM
+    let sl: HubSlice = json_encode(m)
+    let n: I32 = slice_len(sl)
+    let out: Ptr = tool_heap_zero(n + 1)
+    when out == 0:
+        slice_free(sl)
+        ir_model_free(m)
+        return PRF_ERR_NOMEM
+    when n > 0:
+        ptr_memcpy(out, sl.data, n as U64)
+    let ok: Bool = hub_writefile(hub_from_cstr(path), hub_from_cstr(out))
+    slice_free(sl)
+    ir_model_free(m)
+    tool_heap_free(out)
+    when ok == false:
+        return PRF_ERR_WRITE
+    return 0
+
+fn prf_int_of(a: Ptr, root: U64, key: Ptr, dflt: I64) -> I64:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0:
+        return dflt
+    return ir_int_of(a, h)
+
+fn prf_str_of(a: Ptr, root: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+# 磁盘上那份档是什么状态：0 = 没有 / 1 = 本层读得懂 / -1 = 有但读不懂（含版本不认识）。
+# 「有但读不懂」必须单独有答案：一份读不懂的档不是空档，覆盖它等于替别人删档。
+fn prf_file_state(path: Ptr) -> I32:
+    when path == 0:
+        return 0
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return -1
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let st: I32 = -1
+    when prf_int_of(a, root, "version" as Ptr, -1 as I64) as U32 == PRF_FILE_VERSION:
+        when prf_verdict_of_name(prf_str_of(a, root, "verdict" as Ptr)) >= 0:
+            let rows: U64 = ir_map_find(a, root, "lessons" as Ptr)
+            when rows != 0:
+                when ir_kind(a, rows) == IR_KIND_SEQ:
+                    st = 1
+    ir_model_free(m)
+    return st
+
+fn prf_file_lessons(path: Ptr) -> I32:
+    when path == 0:
+        return 0
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let rows: U64 = ir_map_find(a, root, "lessons" as Ptr)
+    let n: I32 = 0
+    when rows != 0:
+        when ir_kind(a, rows) == IR_KIND_SEQ:
+            n = ir_child_count(a, rows) as I32
+    ir_model_free(m)
+    return n
+
+# 退化保护：磁盘上有教训而内存里更少 ⇒ 拒写。教训条数不像记忆那样会自然回落，
+# 「变少」在这里几乎只可能是装载失败之后紧接着的一次 save。
+fn prf_guard_ok(disk: I32, mem: I32, force: U8) -> I32:
+    when force != 0:
+        return 0
+    when disk <= 0:
+        return 0
+    when mem < disk:
+        return PRF_ERR_DEGRADED
+    return 0
+
+fn prf_save(p: Ptr, root: Ptr, force: U8) -> I32:
+    when prf_is_profile(p) == 0 || root == 0:
+        return PRF_ERR_ARG
+    let v: ModelProfile = *(p as *ModelProfile)
+    let path: Ptr = ptr_calloc(1, PRF_PATH_MAX as U64)
+    when path == 0:
+        return PRF_ERR_NOMEM
+    when prf_path(path, root, v.provider, v.model) != 0:
+        ptr_free(path)
+        return PRF_ERR_NAME
+    when prf_file_state(path) < 0:
+        ptr_free(path)
+        return PRF_ERR_VERSION
+    when prf_guard_ok(prf_file_lessons(path), v.lesson_n, force) != 0:
+        ptr_free(path)
+        return PRF_ERR_DEGRADED
+    prf_mkpath(path)
+    let wr: I32 = prf_write(p, path)
+    when wr == 0:
+        let mv: ModelProfile = *(p as *ModelProfile)
+        mv.dirty = 0 as U8
+        *(p as *ModelProfile) = mv
+    ptr_free(path)
+    return wr
+
+# 装载到一份已建好的画像上。回 0 = 没有这份档（不是错），1 = 已灌入，负 = 坏档（画像未动）：
+# 版本不认识、字段不合契约、条数越界，以及档里自报的 provider/model 与这份画像不符，都算坏档。
+# 教训整链先解析到临时链上，任何一条不合契约就整条丢 —— 半装载比不装载更难查。
+fn prf_load_file(p: Ptr, path: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return PRF_ERR_ARG
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return PRF_ERR_VERSION
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when prf_int_of(a, root, "version" as Ptr, -1 as I64) as U32 != PRF_FILE_VERSION:
+        ir_model_free(m)
+        return PRF_ERR_VERSION
+    let vd: I32 = prf_verdict_of_name(prf_str_of(a, root, "verdict" as Ptr))
+    when vd < 0:
+        ir_model_free(m)
+        return PRF_ERR_VERSION
+    let rows: U64 = ir_map_find(a, root, "lessons" as Ptr)
+    when rows == 0 || ir_kind(a, rows) != IR_KIND_SEQ:
+        ir_model_free(m)
+        return PRF_ERR_VERSION
+    let cnt: I32 = ir_child_count(a, rows) as I32
+    when cnt > PRF_LESSON_MAX:
+        ir_model_free(m)
+        return PRF_ERR_VERSION
+    # 文件名是键，档里也自报了一份名字：两份对不上（或压根没自报）说明这份档不是为这个
+    # 模型写的，静默灌进去等于把两份档案混成一份 —— 整档拒收，画像原封不动。
+    # save 不查这一条是 deliberate：坏档没有 self-report 可凭，已经拒写了；再让「位置对、
+    # 自称不对」的档也锁死写路径，这个键就再也写不回去，长驻进程里没有比这更难自愈的状态。
+    let np: U64 = ir_map_find(a, root, "provider" as Ptr)
+    let nm: U64 = ir_map_find(a, root, "model" as Ptr)
+    when np == 0 || nm == 0 || ir_kind(a, np) != IR_KIND_TEXT || ir_kind(a, nm) != IR_KIND_TEXT:
+        ir_model_free(m)
+        return PRF_ERR_NAME
+    when prf_names_match(p, ir_text_of(a, np), ir_text_of(a, nm)) == 0:
+        ir_model_free(m)
+        return PRF_ERR_NAME
+    let tmp: Ptr = 0 as Ptr
+    let got: I32 = 0
+    let bad: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let one: U64 = ir_child_at(a, rows, i)
+        when one == 0 || ir_kind(a, one) != IR_KIND_TEXT:
+            bad = 1
+        else:
+            let t: Ptr = ir_text_of(a, one)
+            when prf_lesson_ok(t) == 0:
+                bad = 1
+            else:
+                # 档里自己重复的那条也算违约：本层的链约定文本两两不同（save 永远写不出重复），
+                # 静默去重等于替来路不明的文件消毒 —— 与「名字白名单且拒收不消毒」同一条路。
+                when prf_l_find(tmp, t) != 0:
+                    bad = 1
+                else:
+                    let dup: Ptr = tool_heap_dup_text(t)
+                    when dup == 0:
+                        bad = 1
+                    else:
+                        let e: Ptr = tool_heap_zero(PRF_LESSON_SIZE)
+                        when e == 0:
+                            tool_heap_free(dup)
+                            bad = 1
+                        else:
+                            let lv: PrfLesson
+                            lv.hits = 1
+                            lv.last_ms = 0 as I64
+                            lv.text = dup
+                            lv.next = 0 as Ptr
+                            *(e as *PrfLesson) = lv
+                            tmp = prf_l_ins(tmp, e)
+                            got = got + 1
+        when bad == 1:
+            i = cnt
+        i = i + 1
+    when got != cnt:
+        bad = 1
+    let pv: I64 = prf_int_of(a, root, "probe_ms" as Ptr, PRF_PROBE_UNSET)
+    let ps: I64 = prf_int_of(a, root, "pass" as Ptr, 0 as I64)
+    let fs: I64 = prf_int_of(a, root, "fail" as Ptr, 0 as I64)
+    ir_model_free(m)
+    when bad == 1:
+        prf_l_free(tmp)
+        return PRF_ERR_VERSION
+    let v: ModelProfile = *(p as *ModelProfile)
+    prf_l_free(v.lessons)
+    v.lessons = tmp
+    v.lesson_n = got
+    v.verdict = vd as U8
+    v.probe_ms = pv
+    when ps < 0:
+        v.pass = 0
+    else:
+        v.pass = ps as I32
+    when fs < 0:
+        v.fail = 0
+    else:
+        v.fail = fs as I32
+    v.dirty = 0 as U8
+    *(p as *ModelProfile) = v
+    return 1
+
+# 读盘并按 (provider, model) 建好画像。没有这份档 / 档坏了都回 0 —— 调用方的下一步
+# 都是 prf_new 一份空档案，区别只在「要不要为此报警」，那是宿主的事。
+fn prf_load(root: Ptr, provider: Ptr, model: Ptr) -> Ptr:
+    when root == 0:
+        return 0 as Ptr
+    when prf_pair_ok(provider, model) == 0:
+        return 0 as Ptr
+    let p: Ptr = prf_new(provider, model)
+    when p == 0:
+        return 0 as Ptr
+    let path: Ptr = ptr_calloc(1, PRF_PATH_MAX as U64)
+    when path == 0:
+        prf_free(p)
+        return 0 as Ptr
+    when prf_path(path, root, provider, model) != 0:
+        ptr_free(path)
+        prf_free(p)
+        return 0 as Ptr
+    let r: I32 = prf_load_file(p, path)
+    ptr_free(path)
+    when r != 1:
+        prf_free(p)
+        return 0 as Ptr
+    return p
+
+# 档里的名字和请求的名字要一致：本层文件名即键，但 JSON 里也写了一份，
+# 两者不符说明档被挪用过 —— 静默接受等于把两份档案混成一份。
+fn prf_names_match(p: Ptr, provider: Ptr, model: Ptr) -> I32:
+    when prf_is_profile(p) == 0:
+        return 0
+    let v: ModelProfile = *(p as *ModelProfile)
+    when hub_strcmp(v.provider, provider) != 0:
+        return 0
+    when hub_strcmp(v.model, model) != 0:
+        return 0
+    return 1

@@ -1,0 +1,496 @@
+# ================================================================
+# @title: JSON 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: JSON ↔ IR 双向转换：游标式递归下降解析（对象/数组/字符串/数字/布尔/null），解码落点为 IR arena（MAP 根），编码按子链插入序输出（确定性契约 §10.6），含转义与嵌套序列化
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, codec_registry.bs
+# @ai_keywords: hub, json, 编解码, ir, 文档
+# @usage: json_decode(text, n) 返回 IR arena（根 = MAP）；json_encode(arena) 输出文本
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、解析游标（进程内全局状态，与单一 core 对应）
+# ----------------------------------------------------------------
+
+let JSON_SRC: Ptr = 0 as Ptr
+let JSON_POS: I32 = 0
+let JSON_LEN: I32 = 0
+let JSON_IS_FLOAT: U8 = 0
+let JSON_FVAL: F64 = 0.0
+
+fn json_cur() -> I32:
+    when JSON_POS >= JSON_LEN:
+        return 0
+    return hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+
+fn json_skip_ws():
+    loop:
+        when JSON_POS >= JSON_LEN:
+            return
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            JSON_POS = JSON_POS + 1
+        else:
+            return
+
+# ----------------------------------------------------------------
+# 二、字符串解析
+# 算法：期望当前为引号；逐字符扫描，反斜杠转义（\n \t \r \b \f \" \\ \/），
+# \uXXXX 还原为 UTF-8 并支持 UTF-16 代理对；无法识别的转义按字面量输出（不整体失败）；
+# 返回堆上以 0 结尾的字节串
+# 缓冲上界：每个转义在源里至少 2 字节（\x），\uXXXX 为 6 字节而输出至多 4 字节，
+# 故输出长度恒不超过剩余源长，无需二次扩容。
+# ----------------------------------------------------------------
+
+fn json_hexval(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    else:
+        when c >= 97 && c <= 102:
+            return c - 87
+        else:
+            when c >= 65 && c <= 70:
+                return c - 55
+    return 0
+
+# 读 4 位十六进制并推进游标；越界按 0 计（宁可少解一个字符，不因截断毁整份文档）
+fn json_hex4() -> I32:
+    let v: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            break
+        let c: I32 = 0
+        when JSON_POS < JSON_LEN:
+            c = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+        v = v * 16 + json_hexval(c)
+        JSON_POS = JSON_POS + 1
+        i = i + 1
+    return v
+
+# 码点 → UTF-8 字节串写入 buf[w]，返回下一个可写字节位
+fn json_put_utf8(buf: Ptr, w: I32, cp: I32) -> I32:
+    when cp < 0 || cp == 0:
+        return json_put_utf8(buf, w, 63)
+    else:
+        when cp < 128:
+            hub_ptr_write_u8(hub_ptr_add(buf, w), cp as U8)
+            return w + 1
+        else:
+            when cp < 2048:
+                hub_ptr_write_u8(hub_ptr_add(buf, w), (192 | (cp >> 6)) as U8)
+                hub_ptr_write_u8(hub_ptr_add(buf, w + 1), (128 | (cp & 63)) as U8)
+                return w + 2
+            else:
+                when cp < 65536:
+                    hub_ptr_write_u8(hub_ptr_add(buf, w), (224 | (cp >> 12)) as U8)
+                    hub_ptr_write_u8(hub_ptr_add(buf, w + 1), (128 | ((cp >> 6) & 63)) as U8)
+                    hub_ptr_write_u8(hub_ptr_add(buf, w + 2), (128 | (cp & 63)) as U8)
+                    return w + 3
+                else:
+                    hub_ptr_write_u8(hub_ptr_add(buf, w), (240 | (cp >> 18)) as U8)
+                    hub_ptr_write_u8(hub_ptr_add(buf, w + 1), (128 | ((cp >> 12) & 63)) as U8)
+                    hub_ptr_write_u8(hub_ptr_add(buf, w + 2), (128 | ((cp >> 6) & 63)) as U8)
+                    hub_ptr_write_u8(hub_ptr_add(buf, w + 3), (128 | (cp & 63)) as U8)
+                    return w + 4
+
+fn json_put_char(buf: Ptr, w: I32, c: I32) -> I32:
+    hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+    return w + 1
+
+# \uXXXX（游标此时指向 4 位十六进制的首字符）
+fn json_parse_uesc(buf: Ptr, w: I32) -> I32:
+    let cp: I32 = json_hex4()
+    when cp >= 55296 && cp <= 56319:
+        # 高位代理：必须紧跟 \uXXXX 低位代理，否则这一段整体降级为占位符
+        let hi: I32 = cp
+        cp = 63
+        when JSON_POS + 1 < JSON_LEN:
+            let b0: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+            let b1: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS + 1)) as I32
+            when b0 == 92 && b1 == 117:
+                JSON_POS = JSON_POS + 2
+                let lo: I32 = json_hex4()
+                when lo >= 56320 && lo <= 57343:
+                    cp = 65536 + ((hi - 55296) * 1024) + (lo - 56320)
+    return json_put_utf8(buf, w, cp)
+
+fn json_parse_string() -> Ptr:
+    JSON_POS = JSON_POS + 1
+    let buf: Ptr = hub_calloc((JSON_LEN - JSON_POS + 1) as U64, 1)
+    let w: I32 = 0
+    loop:
+        when JSON_POS >= JSON_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+        when c == 34:
+            JSON_POS = JSON_POS + 1
+            break
+        else:
+            when c == 92:
+                JSON_POS = JSON_POS + 1
+                let e: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+                JSON_POS = JSON_POS + 1
+                when e == 110:
+                    w = json_put_char(buf, w, 10)
+                else:
+                    when e == 116:
+                        w = json_put_char(buf, w, 9)
+                    else:
+                        when e == 114:
+                            w = json_put_char(buf, w, 13)
+                        else:
+                            when e == 98:
+                                w = json_put_char(buf, w, 8)
+                            else:
+                                when e == 102:
+                                    w = json_put_char(buf, w, 12)
+                                else:
+                                    when e == 117:
+                                        w = json_parse_uesc(buf, w)
+                                    else:
+                                        w = json_put_char(buf, w, e)
+            else:
+                w = json_put_char(buf, w, c)
+                JSON_POS = JSON_POS + 1
+    hub_ptr_write_u8(hub_ptr_add(buf, w), 0)
+    return buf
+
+# ----------------------------------------------------------------
+# 三、数值解析
+# 算法：先扫过整个数字词元定界，再回退逐位累计整数与小数部分；
+# 含小数点时置浮点标记，载荷仍按 8 字节存储；指数段近似跳过
+# ----------------------------------------------------------------
+
+fn json_parse_number() -> I64:
+    JSON_IS_FLOAT = 0 as U8
+    let start: I32 = JSON_POS
+    loop:
+        when JSON_POS >= JSON_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+        let is_num: Bool = (c >= 48 && c <= 57) || c == 45 || c == 43 || c == 101 || c == 69 || c == 46
+        when is_num:
+            JSON_POS = JSON_POS + 1
+        else:
+            break
+    # 回退重扫：符号 → 整数位 → 小数位
+    JSON_POS = start
+    let sign: I64 = 1
+    when hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32 == 45:
+        sign = -1 as I64
+        JSON_POS = JSON_POS + 1
+    let ipart: I64 = 0
+    loop:
+        when JSON_POS >= JSON_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+        when c >= 48 && c <= 57:
+            ipart = ipart * 10 + (c - 48)
+            JSON_POS = JSON_POS + 1
+        else:
+            break
+    when json_cur() == 46:
+        JSON_IS_FLOAT = 1 as U8
+        JSON_POS = JSON_POS + 1
+        let fpart: I64 = 0
+        let fdiv: I64 = 1
+        loop:
+            when JSON_POS >= JSON_LEN:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+            when c >= 48 && c <= 57:
+                fpart = fpart * 10 + (c - 48)
+                fdiv = fdiv * 10
+                JSON_POS = JSON_POS + 1
+            else:
+                break
+        let f: F64 = (ipart as F64) + (fpart as F64) / (fdiv as F64)
+        JSON_FVAL = f * sign
+        return 0 as I64
+    # 跳过剩余指数段
+    loop:
+        when JSON_POS >= JSON_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(JSON_SRC, JSON_POS)) as I32
+        when (c >= 48 && c <= 57) || c == 101 || c == 69 || c == 45 || c == 43:
+            JSON_POS = JSON_POS + 1
+        else:
+            break
+    return ipart * sign
+
+# ----------------------------------------------------------------
+# 四、值解析（落点 = IR arena 节点）
+# 对象 → MAP（子为 PAIR：键 TEXT + 值）；数组 → SEQ；标量 → 对应 kind
+# ----------------------------------------------------------------
+
+fn json_parse_value(a: Ptr, parent: U64, key: Ptr):
+    json_skip_ws()
+    let c: I32 = json_cur()
+    let v: U64 = 0 as U64
+    when c == 34:
+        let s: Ptr = json_parse_string()
+        v = ir_text(a, s)
+        let pr0: U64 = ir_pair(a, key, v)
+        ir_append_child(a, parent, pr0)
+        return
+    when c == 116:
+        JSON_POS = JSON_POS + 4
+        v = ir_bool(a, true)
+        let pr1: U64 = ir_pair(a, key, v)
+        ir_append_child(a, parent, pr1)
+        return
+    when c == 102:
+        JSON_POS = JSON_POS + 5
+        v = ir_bool(a, false)
+        let pr2: U64 = ir_pair(a, key, v)
+        ir_append_child(a, parent, pr2)
+        return
+    when c == 110:
+        JSON_POS = JSON_POS + 4
+        v = ir_null(a)
+        let pr3: U64 = ir_pair(a, key, v)
+        ir_append_child(a, parent, pr3)
+        return
+    when c == 123:
+        v = ir_map(a)
+        json_parse_object(a, v)
+        let pr4: U64 = ir_pair(a, key, v)
+        ir_append_child(a, parent, pr4)
+        return
+    when c == 91:
+        v = ir_seq(a)
+        json_parse_array(a, v)
+        let pr5: U64 = ir_pair(a, key, v)
+        ir_append_child(a, parent, pr5)
+        return
+    let n: I64 = json_parse_number()
+    when JSON_IS_FLOAT == 1:
+        v = ir_float(a, JSON_FVAL)
+    else:
+        v = ir_int(a, n)
+    let pr6: U64 = ir_pair(a, key, v)
+    ir_append_child(a, parent, pr6)
+
+fn json_parse_object(a: Ptr, h: U64):
+    json_skip_ws()
+    when json_cur() == 123:
+        JSON_POS = JSON_POS + 1
+    json_skip_ws()
+    when json_cur() == 125:
+        JSON_POS = JSON_POS + 1
+        return
+    loop:
+        when JSON_POS >= JSON_LEN:
+            return
+        let before: I32 = JSON_POS
+        json_skip_ws()
+        let k: Ptr = json_parse_string()
+        json_skip_ws()
+        when json_cur() == 58:
+            JSON_POS = JSON_POS + 1
+        json_parse_value(a, h, k)
+        json_skip_ws()
+        when json_cur() == 44:
+            JSON_POS = JSON_POS + 1
+        when json_cur() == 125:
+            JSON_POS = JSON_POS + 1
+            return
+        when JSON_POS == before:
+            JSON_POS = JSON_POS + 1
+
+# 数组元素：直接挂到 SEQ 父节点（数组槽无键，不经 PAIR）
+fn json_parse_array_elem(a: Ptr, seq: U64):
+    json_skip_ws()
+    let c: I32 = json_cur()
+    let v: U64 = 0 as U64
+    when c == 34:
+        let s: Ptr = json_parse_string()
+        v = ir_text(a, s)
+        ir_append_child(a, seq, v)
+        return
+    when c == 116:
+        JSON_POS = JSON_POS + 4
+        ir_append_child(a, seq, ir_bool(a, true))
+        return
+    when c == 102:
+        JSON_POS = JSON_POS + 5
+        ir_append_child(a, seq, ir_bool(a, false))
+        return
+    when c == 110:
+        JSON_POS = JSON_POS + 4
+        ir_append_child(a, seq, ir_null(a))
+        return
+    when c == 123:
+        v = ir_map(a)
+        json_parse_object(a, v)
+        ir_append_child(a, seq, v)
+        return
+    when c == 91:
+        v = ir_seq(a)
+        json_parse_array(a, v)
+        ir_append_child(a, seq, v)
+        return
+    let n: I64 = json_parse_number()
+    when JSON_IS_FLOAT == 1:
+        v = ir_float(a, JSON_FVAL)
+    else:
+        v = ir_int(a, n)
+    ir_append_child(a, seq, v)
+
+fn json_parse_array(a: Ptr, seq: U64):
+    JSON_POS = JSON_POS + 1
+    json_skip_ws()
+    when json_cur() == 93:
+        JSON_POS = JSON_POS + 1
+        return
+    loop:
+        when JSON_POS >= JSON_LEN:
+            return
+        let before: I32 = JSON_POS
+        json_parse_array_elem(a, seq)
+        json_skip_ws()
+        when json_cur() == 44:
+            JSON_POS = JSON_POS + 1
+        when json_cur() == 93:
+            JSON_POS = JSON_POS + 1
+            return
+        when JSON_POS == before:
+            JSON_POS = JSON_POS + 1
+
+# ----------------------------------------------------------------
+# 五、解码入口：JSON → IR arena（根 = MAP）
+# ----------------------------------------------------------------
+
+fn json_decode(data: Ptr, n: I32) -> Ptr:
+    JSON_SRC = data
+    JSON_POS = 0
+    JSON_LEN = n
+    JSON_IS_FLOAT = 0 as U8
+    JSON_FVAL = 0.0
+    json_skip_ws()
+    when json_cur() != 123:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    json_parse_object(a, root)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 六、编码：IR arena → JSON
+# ----------------------------------------------------------------
+
+fn json_write_bytes(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 写入带引号与转义的字符串
+fn json_write_quoted(out: HubSlice, s: Ptr):
+    slice_wbyte(out, 0x22)
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c == 34 || c == 92:
+            slice_wbyte(out, 0x5C)
+            slice_wbyte(out, c)
+        else:
+            when c == 10:
+                slice_wbyte(out, 0x5C)
+                slice_wbyte(out, 0x6E)
+            else:
+                when c == 13:
+                    slice_wbyte(out, 0x5C)
+                    slice_wbyte(out, 0x72)
+                else:
+                    when c == 9:
+                        slice_wbyte(out, 0x5C)
+                        slice_wbyte(out, 0x74)
+                    else:
+                        slice_wbyte(out, c)
+        i = i + 1
+    slice_wbyte(out, 0x22)
+
+fn json_enc_node(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        slice_wbyte(out, 0x7B)
+        let n: U32 = ir_child_count(a, h)
+        let i: U32 = 0
+        loop:
+            when i >= n:
+                break
+            when i > 0:
+                slice_wbyte(out, 0x2C)
+            let pr: U64 = ir_child_at(a, h, i as I32)
+            let keyh: U64 = ir_child_at(a, pr, 0)
+            let valh: U64 = ir_child_at(a, pr, 1)
+            json_write_quoted(out, ir_text_of(a, keyh))
+            slice_wbyte(out, 0x3A)
+            json_enc_node(out, a, valh)
+            i = i + 1
+        slice_wbyte(out, 0x7D)
+        return
+    when k == IR_KIND_SEQ:
+        slice_wbyte(out, 0x5B)
+        let m: U32 = ir_child_count(a, h)
+        let j: U32 = 0
+        loop:
+            when j >= m:
+                break
+            when j > 0:
+                slice_wbyte(out, 0x2C)
+            json_enc_node(out, a, ir_child_at(a, h, j as I32))
+            j = j + 1
+        slice_wbyte(out, 0x5D)
+        return
+    when k == IR_KIND_TEXT:
+        json_write_quoted(out, ir_text_of(a, h))
+        return
+    when k == IR_KIND_RAW:
+        json_write_bytes(out, ir_text_of(a, h))
+        return
+    when k == IR_KIND_INT:
+        json_write_bytes(out, hub_string64(ir_int_of(a, h)))
+        return
+    when k == IR_KIND_FLOAT:
+        json_write_bytes(out, hub_stringf(ir_float_of(a, h)))
+        return
+    when k == IR_KIND_BOOL:
+        when ir_int_of(a, h) != 0:
+            json_write_bytes(out, "true")
+        else:
+            json_write_bytes(out, "false")
+        return
+    json_write_bytes(out, "null")
+
+# 遍历 IR MAP 子链（插入序 = 源序，满足确定性序列化契约 §10.6）
+fn json_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    json_enc_node(out, ir_model_arena(hub), ir_model_root(hub))
+    return out
+
+# ----------------------------------------------------------------
+# 七、挂载入口
+# ----------------------------------------------------------------
+
+fn json_codec() -> Codec:
+    return codec_create("json", "json", "json", json_decode, json_encode)

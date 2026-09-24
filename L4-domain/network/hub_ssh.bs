@@ -1,0 +1,330 @@
+# ================================================================
+# @title: HubSSH — SSH 远程运维
+# @layer: L4-domain/network
+# @category: network
+# @description: SSH 会话管理：包装 ssh 命令执行远程运维（与传输层协议独立）
+# @related: core.bs, L1-base/hub_ptr.bs, base64.bs
+# @ai_keywords: hub, ssh, 远程运维, L4
+# @usage: s = hub_ssh_connect(host, user, port) 后 hub_ssh_exec/hub_ssh_close 操作
+# @complexity: medium
+# ================================================================
+# ================================================================
+# ByteStream Hub — SSH 远程运维（hub_ssh）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L4-domain/codec/data/base64.bs"
+
+# ================================================================
+# ByteStream Net 库 — SSH 客户端 (OpenSSH CLI 封装)
+# ================================================================
+# Remote execution + file transfer for agents working on servers.
+# Wraps the local OpenSSH client (ssh binary) with ControlMaster
+# connection reuse: first command establishes a persistent master
+# connection, subsequent commands multiplex over it (fast, no
+# re-handshake). Binary-safe file I/O via base64 over exec.
+# Security: BatchMode (key-only auth, never hangs on password
+# prompt), StrictHostKeyChecking=no + UserKnownHostsFile=/dev/null
+# (automation-friendly; verify host keys out-of-band for prod).
+# 依赖: core.bs, codec/base64.bs
+# ================================================================
+
+const SSH_DEFAULT_TIMEOUT: I32 = 120
+const SSH_MAX_OUTPUT: I32 = 262144
+const SSH_EXIT_ERR: I32 = 255
+
+# 会话视图 (堆分配, hub_mqtt_connect 风格)
+# host/user/cwd/control_path/key_path 均为拥有字符串
+view HubSSHSession:
+    host: Ptr @ 0
+    user: Ptr @ 8
+    port: I32 @ 16
+    last_exit: I32 @ 20
+    cwd: Ptr @ 24
+    control_path: Ptr @ 32
+    key_path: Ptr @ 40
+    connected: Bool @ 48
+
+# --------------------------------------------------------
+# 本地 shell 单引号转义: ' -> '\''
+# --------------------------------------------------------
+fn _hub_ssh_sh_quote(cmd: Ptr) -> Ptr:
+    when cmd == null: return null
+    let len: I32 = hub_strlen(cmd)
+    let sb: Ptr = ptr_alloc(((len + 2) * 4 + 1) as U64)
+    when sb == null: return null
+    let spos: I32 = 0
+    ptr_write_u8(ptr_add(sb, spos), 39)
+    spos = spos + 1
+    let i: I32 = 0
+    loop:
+        when i >= len: break
+        let c: U8 = ptr_read_u8(ptr_add(cmd, i))
+        when c == 39:
+            # '\'' : 关引号 + 转义引号 + 开引号
+            ptr_write_u8(ptr_add(sb, spos), 39)
+            spos = spos + 1
+            ptr_write_u8(ptr_add(sb, spos), 92)
+            spos = spos + 1
+            ptr_write_u8(ptr_add(sb, spos), 39)
+            spos = spos + 1
+            ptr_write_u8(ptr_add(sb, spos), 39)
+            spos = spos + 1
+        else:
+            ptr_write_u8(ptr_add(sb, spos), c)
+            spos = spos + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(sb, spos), 39)
+    spos = spos + 1
+    ptr_write_u8(ptr_add(sb, spos), 0)
+    return sb
+
+# --------------------------------------------------------
+# 唯一临时文件路径
+# --------------------------------------------------------
+fn _hub_ssh_tmp_path(tag: string) -> string:
+    return "/tmp/bs_hub_ssh_" + tag + "_" + hub_string(hub_getpid()) + "_" + hub_string(hub_rand()) + ".tmp"
+
+# --------------------------------------------------------
+# 去掉尾部换行 (pwd 等单行输出)
+# --------------------------------------------------------
+fn _hub_ssh_trim_nl(s: Ptr) -> string:
+    when s == null: return null
+    let len: I32 = hub_bytes(s as Ptr)
+    loop:
+        when len <= 0: break
+        let c: U8 = ptr_read_u8(ptr_add(s as Ptr, (len - 1) as I32))
+        when c == 10 || c == 13:
+            len = len - 1
+        else:
+            break
+    let out: Ptr = ptr_alloc((len + 1) as U64)
+    when out == null: return null
+    ptr_memcpy(out, s as Ptr, len as U64)
+    ptr_write_u8(ptr_add(out, len), 0)
+    return hub_str_adopt(out)
+
+# --------------------------------------------------------
+# ssh 目标与选项串: "-p PORT [-i KEY] -o... user@host"
+# --------------------------------------------------------
+fn _hub_ssh_target(s: Ptr) -> string:
+    let host: string = hub_from_cstr(ptr_read_ptr(s))
+    let user: string = hub_from_cstr(ptr_read_ptr(ptr_add(s, 8 as I32)))
+    let port: I32 = ptr_read_i32(ptr_add(s, 16 as I32))
+    let key: string = hub_from_cstr(ptr_read_ptr(ptr_add(s, 40 as I32)))
+    let cp: string = hub_from_cstr(ptr_read_ptr(ptr_add(s, 32 as I32)))
+    let t: string = "-F /dev/null -p " + hub_string(port)
+    when key != null:
+        t = t + " -i " + key
+    t = t + " -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR -o ControlMaster=auto -o ControlPersist=600 -o ControlPath=" + cp + " " + user + "@" + host
+    return t
+
+# --------------------------------------------------------
+# 连接: 探测连通性 (BatchMode 密钥认证), 成功返回会话
+# key_path 为 null/空串则用默认密钥
+# --------------------------------------------------------
+fn hub_ssh_connect(user: string, host: string, port: I32, key_path: string) -> Ptr:
+    when user == null || host == null: return null
+    when port <= 0 || port > 65535: port = 22
+    let s: Ptr = ptr_alloc(56 as U64)
+    when s == null: return null
+    # 字段一律 strdup 拷贝: 会话拥有堆内存, 断开时可安全 ptr_free
+    # (直接存调用方指针会在释放字面量时崩溃)
+    ptr_write_ptr(s, hub_strdup(host))
+    ptr_write_ptr(ptr_add(s, 8 as I32), hub_strdup(user))
+    ptr_write_i32(ptr_add(s, 16 as I32), port)
+    ptr_write_i32(ptr_add(s, 20 as I32), 0)
+    ptr_write_ptr(ptr_add(s, 24 as I32), null)
+    let cp: string = "/tmp/bs_hub_ssh_cp_" + hub_string(hub_getpid()) + "_" + hub_string(hub_rand())
+    ptr_write_ptr(ptr_add(s, 32 as I32), cp as Ptr)
+    when key_path == null:
+        ptr_write_ptr(ptr_add(s, 40 as I32), null)
+    else:
+        when hub_bytes(key_path as Ptr) > 0:
+            ptr_write_ptr(ptr_add(s, 40 as I32), hub_strdup(key_path as Ptr))
+        else:
+            ptr_write_ptr(ptr_add(s, 40 as I32), null)
+    ptr_write_bool(ptr_add(s, 48 as I32), false)
+    # 探测: 远程 true, 输出丢弃
+    let probe: string = "timeout 10 ssh " + _hub_ssh_target(s) + " true >/dev/null 2>&1"
+    let ret: I32 = hub_system(probe as Ptr)
+    when ret != 0:
+        hub_ssh_disconnect(s)
+        return null
+    ptr_write_bool(ptr_add(s, 48 as I32), true)
+    return s
+
+# --------------------------------------------------------
+# 断开: 关闭 ControlMaster 并释放会话
+# --------------------------------------------------------
+fn hub_ssh_disconnect(s: Ptr) -> Void:
+    when s == null: return
+    when ptr_read_bool(ptr_add(s, 48 as I32)):
+        ptr_write_bool(ptr_add(s, 48 as I32), false)
+        let cp: string = hub_from_cstr(ptr_read_ptr(ptr_add(s, 32 as I32)))
+        let user: string = hub_from_cstr(ptr_read_ptr(ptr_add(s, 8 as I32)))
+        let host: string = hub_from_cstr(ptr_read_ptr(s))
+        let cmd: string = "ssh -o ControlPath=" + cp + " -O exit " + user + "@" + host + " >/dev/null 2>&1"
+        hub_system(cmd as Ptr)
+    let h: Ptr = ptr_read_ptr(ptr_add(s, 40 as I32))
+    when h != null: ptr_free(h)
+    let cwdp: Ptr = ptr_read_ptr(ptr_add(s, 24 as I32))
+    when cwdp != null: ptr_free(cwdp)
+    let cpp: Ptr = ptr_read_ptr(ptr_add(s, 32 as I32))
+    when cpp != null: ptr_free(cpp)
+    let up: Ptr = ptr_read_ptr(ptr_add(s, 8 as I32))
+    when up != null: ptr_free(up)
+    let hp: Ptr = ptr_read_ptr(s)
+    when hp != null: ptr_free(hp)
+    ptr_free(s)
+    return
+
+fn hub_ssh_is_connected(s: Ptr) -> Bool:
+    when s == null: return false
+    return ptr_read_bool(ptr_add(s, 48 as I32))
+
+fn hub_ssh_last_exit(s: Ptr) -> I32:
+    when s == null: return 0 - 1
+    return ptr_read_i32(ptr_add(s, 20 as I32))
+
+# --------------------------------------------------------
+# 核心 exec: 在远程 cwd 下执行 cmd, 返回合并输出 (调用者释放)
+# 255 = ssh 层错误 (连接失败等)
+# --------------------------------------------------------
+fn hub_ssh_exec_timeout(s: Ptr, cmd: string, timeout_secs: I32) -> string:
+    when s == null: return null
+    when cmd == null: return null
+    when hub_ssh_is_connected(s) == false: return null
+    when timeout_secs <= 0: timeout_secs = SSH_DEFAULT_TIMEOUT
+    # 远程脚本组装: cd 前缀 + 原始命令 (远程 shell 正常分词解析),
+    # 整体引用一次防止本地 shell 抢先解析 && / 重定向 / $
+    let cwdp: Ptr = ptr_read_ptr(ptr_add(s, 24 as I32))
+    let script: string = hub_strdup(cmd)
+    when cwdp != null:
+        let qdir: Ptr = _hub_ssh_sh_quote(cwdp)
+        when qdir != null:
+            # cmd 已移入 script (strdup 独立副本), 此处可安全再引用
+            script = "cd " + hub_from_cstr(qdir) + " && " + hub_strdup(cmd) as string
+            ptr_free(qdir)
+    let outer: Ptr = _hub_ssh_sh_quote(script as Ptr)
+    when outer == null: return null
+    let out_path: string = _hub_ssh_tmp_path("out")
+    # st=$? 捕获 ssh 退出码 (否则会被 tail 的状态覆盖), 末尾 exit 透传给 system()
+    let full: string = "timeout " + hub_string(timeout_secs) + " ssh " + _hub_ssh_target(s) + " " + hub_from_cstr(outer) + " > " + out_path + " 2>&1; st=$?; tail -c " + hub_string(SSH_MAX_OUTPUT) + " " + out_path + " > " + out_path + ".t 2>/dev/null && mv " + out_path + ".t " + out_path + "; exit $st"
+    ptr_free(outer)
+    let status: I32 = hub_system(full as Ptr)
+    ptr_write_i32(ptr_add(s, 20 as I32), status / 256)
+    let output: string = hub_readfile(out_path as Ptr)
+    hub_unlink(out_path as Ptr)
+    return output
+
+fn hub_ssh_exec(s: Ptr, cmd: string) -> string:
+    return hub_ssh_exec_timeout(s, cmd, SSH_DEFAULT_TIMEOUT)
+
+# --------------------------------------------------------
+# 远程工作目录: cd / pwd / get
+# --------------------------------------------------------
+fn hub_ssh_cd(s: Ptr, path: string) -> Bool:
+    when s == null || path == null: return false
+    let qdir: Ptr = _hub_ssh_sh_quote(path as Ptr)
+    when qdir == null: return false
+    let remote: string = "test -d " + hub_from_cstr(qdir)
+    ptr_free(qdir)
+    let out: string = hub_ssh_exec_timeout(s, remote, 10)
+    when out != null: ptr_free(out as Ptr)
+    when hub_ssh_last_exit(s) != 0: return false
+    # 记录 cwd (strdup 拷贝, 会话拥有)
+    let old: Ptr = ptr_read_ptr(ptr_add(s, 24 as I32))
+    when old != null: ptr_free(old)
+    ptr_write_ptr(ptr_add(s, 24 as I32), hub_strdup(path as Ptr))
+    return true
+
+# pwd 并同步会话 cwd, 返回字符串 (调用者释放)
+fn hub_ssh_pwd(s: Ptr) -> string:
+    let out: string = hub_ssh_exec_timeout(s, "pwd", 10)
+    when out == null: return null
+    let pwd: string = _hub_ssh_trim_nl(out as Ptr)
+    ptr_free(out as Ptr)
+    when pwd == null: return null
+    # 同步 cwd
+    let old: Ptr = ptr_read_ptr(ptr_add(s, 24 as I32))
+    when old != null: ptr_free(old)
+    let copy: Ptr = hub_strdup(pwd as Ptr)
+    ptr_write_ptr(ptr_add(s, 24 as I32), copy)
+    return pwd
+
+# 获取会话 cwd (调用者释放; 未设置返回 null)
+fn hub_ssh_get_cwd(s: Ptr) -> string:
+    when s == null: return null
+    let cwdp: Ptr = ptr_read_ptr(ptr_add(s, 24 as I32))
+    when cwdp == null: return null
+    let copy: Ptr = hub_strdup(cwdp)
+    return hub_str_adopt(copy)
+
+# --------------------------------------------------------
+# 远程文件读取 (二进制安全): base64 over exec
+# 返回原始字节 (调用者释放), 失败返回 null
+# --------------------------------------------------------
+fn hub_ssh_read_file(s: Ptr, path: string) -> string:
+    when s == null || path == null: return null
+    let qpath: Ptr = _hub_ssh_sh_quote(path as Ptr)
+    when qpath == null: return null
+    let remote: string = "base64 -w0 " + hub_from_cstr(qpath)
+    ptr_free(qpath)
+    let b64: string = hub_ssh_exec_timeout(s, remote, SSH_DEFAULT_TIMEOUT)
+    when b64 == null: return null
+    when hub_ssh_last_exit(s) != 0:
+        ptr_free(b64 as Ptr)
+        return null
+    let dec: HubSlice = base64_decode(b64 as Ptr)
+    ptr_free(b64 as Ptr)
+    when dec.data == 0 as Ptr: return null
+    return hub_str_adopt(dec.data)
+
+# --------------------------------------------------------
+# 远程文件写入 (二进制安全): 本地暂存 b64, 管道注入远程解码
+# --------------------------------------------------------
+fn hub_ssh_write_file(s: Ptr, path: string, data: string) -> Bool:
+    when s == null || path == null: return false
+    when data == null: return false
+    let qpath: Ptr = _hub_ssh_sh_quote(path as Ptr)
+    when qpath == null: return false
+    let inner: string = "base64 -d > " + hub_from_cstr(qpath)
+    ptr_free(qpath)
+    # 跟随会话 cwd (相对路径语义与 hub_ssh_exec 一致)
+    let cwdp: Ptr = ptr_read_ptr(ptr_add(s, 24 as I32))
+    when cwdp != null:
+        let qdir: Ptr = _hub_ssh_sh_quote(cwdp)
+        when qdir != null:
+            inner = "cd " + hub_from_cstr(qdir) + " && " + inner
+            ptr_free(qdir)
+    let remote: Ptr = _hub_ssh_sh_quote(inner as Ptr)
+    when remote == null: return false
+    let enc: Ptr = base64_encode(data as Ptr, hub_bytes(data as Ptr))
+    when enc == null:
+        ptr_free(remote)
+        return false
+    # 本地暂存 (避免 ARG_MAX 限制, 支持任意大小)
+    let local_b64: string = _hub_ssh_tmp_path("b64")
+    when hub_writefile(local_b64 as Ptr, hub_from_cstr(enc)) == false:
+        ptr_free(enc)
+        ptr_free(remote)
+        return false
+    ptr_free(enc)
+    let full: string = "timeout " + hub_string(SSH_DEFAULT_TIMEOUT) + " ssh " + _hub_ssh_target(s) + " " + hub_from_cstr(remote) + " < " + local_b64 + " >/dev/null 2>&1"
+    ptr_free(remote)
+    let status: I32 = hub_system(full as Ptr)
+    hub_unlink(local_b64 as Ptr)
+    ptr_write_i32(ptr_add(s, 20 as I32), status / 256)
+    return status == 0
+
+# --------------------------------------------------------
+# 远程目录列表 (ls -la 文本, 调用者释放)
+# --------------------------------------------------------
+fn hub_ssh_list_dir(s: Ptr, path: string) -> string:
+    when s == null: return null
+    when path == null: return hub_ssh_exec(s, "ls -la")
+    let qpath: Ptr = _hub_ssh_sh_quote(path as Ptr)
+    when qpath == null: return null
+    let remote: string = "ls -la " + hub_from_cstr(qpath)
+    ptr_free(qpath)
+    return hub_ssh_exec(s, remote)

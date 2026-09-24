@@ -1,0 +1,3151 @@
+#define _GNU_SOURCE
+/*
+ * ByteStream Runtime Library (bscc_runtime.h)
+ * ================================================================
+ * 运行时库 — 提供 ByteStream 程序运行所需的基础设施。
+ *
+ * 设计原则：
+ *   - 能用 .bs + extern "C" 实现的放在 lib/ 扩展库中（数学、随机数等）
+ *   - 需要 C 标准库/系统调用且无法用 extern "C" 简化的放在这里
+ *   - 编译器只生成 #include "bscc_runtime.h"，不硬编码任何函数体
+ *
+ * 对应声明：lib/core.bs
+ * 编译：编译器自动 -Ilib/ 包含此头文件
+ */
+#ifndef BSCC_RUNTIME_H
+#define BSCC_RUNTIME_H
+
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <time.h>
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <zlib.h>
+#include <assert.h>
+#include <math.h>
+
+
+#ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
+#include <sys/stat.h>
+#ifdef __TINYC__
+#include <sys/unistd.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#else
+#include <pthread.h>
+#include <ws2tcpip.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#endif
+#define BSCC_PATH_SEP "\\"
+#else
+
+#define BSCC_PATH_SEP "/"
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <dlfcn.h>
+#include <sys/mman.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <dirent.h>
+#include <sys/time.h>
+#include <sys/ioctl.h>
+#include <signal.h>
+#include <termios.h>
+#include <sys/wait.h>
+#endif
+
+/* Windows/TCC 兼容: strtoll/strtoull 在旧 msvcrt 中不可用 */
+#ifdef _WIN32
+  #ifndef strtoll
+    #define strtoll(s, end, base) _strtoi64(s, end, base)
+  #endif
+  #ifndef strtoull
+    #define strtoull(s, end, base) _strtoui64(s, end, base)
+  #endif
+#endif
+
+
+
+/* ================================================================
+ * 类型定义 — 与 core.bs 中的类型声明对应
+ * ================================================================ */
+
+typedef signed char    I8;
+typedef short          I16;
+typedef int            I32;
+typedef long long      I64;
+typedef unsigned char  U8;
+typedef unsigned short U16;
+typedef unsigned int   U32;
+typedef unsigned long long U64;
+typedef float          F32;
+typedef double         F64;
+typedef bool           Bool;
+typedef char*         Ptr;
+/* 回调函数指针：参数个数不固定，兼容各模块 fn(data)/fn(key,data,ud) 等形态 */
+typedef char *(*Ptr32)();
+typedef char*          string;             /* string = char* per §3.1 */
+
+/* 前向声明 — 解决调用顺序依赖 */
+static inline string hub_from_cstr(char *s);
+
+/* ================================================================
+ * 命令行参数访问
+ * ================================================================ */
+static int _bscc_argc = 0;
+static char **_bscc_argv = NULL;
+
+static inline void _bscc_set_args(int argc, char **argv) {
+    _bscc_argc = argc;
+    _bscc_argv = argv;
+}
+
+static inline int hub_argc(void) {
+    return _bscc_argc;
+}
+
+static inline char* hub_strdup(Ptr s);
+static inline char* hub_argv(int index) {
+    if (index < 0 || index >= _bscc_argc) return hub_from_cstr("");
+    return hub_strdup(_bscc_argv[index]);
+}
+/* ---- 可变参数访问（规范 §6.4.2 槽数组布局：槽 0 = 个数，槽 1..n = 64 位槽值） ---- */
+static inline I32 hub_args_count(Ptr args) {
+    if (!args) return 0;
+    return (I32)*(long long*)args;
+}
+static inline Ptr hub_args_get(Ptr args, I32 index) {
+    if (!args) return NULL;
+    long long n = *(long long*)args;
+    if (index < 0 || (long long)index >= n) return NULL;
+    return (Ptr)(((long long*)args)[1 + index]);
+}
+
+/* ================================================================
+ * 输出函数（统一 hub_ 前缀，codegen 通过 #define 映射旧名）
+ * ================================================================ */
+
+static inline void hub_print(char *msg) {
+    if (msg) printf("%s", msg);
+}
+
+static inline void hub_print_int(int val) {
+    printf("%d", val);
+}
+
+static inline void hub_println(char *msg) {
+    if (msg) printf("%s\n", msg);
+    else printf("\n");
+}
+
+static inline void hub_print_char(char c) {
+    putchar(c);
+}
+
+static inline void hub_print_newline(void) {
+    putchar('\n');
+}
+
+/* ================================================================
+ * 内存管理
+ * ================================================================ */
+
+/* ================================================================
+ * 两层内存分配器（Tier-1 bump arena / Tier-2 真实堆）
+ *
+ * 默认模式 (arena_mode=0)：行为与原实现完全一致（真 malloc/free），
+ * 保证用户程序（独立进程嵌入本运行时）零回归。
+ * 编译器/LSP 入口调用 hub_arena_init() 开启 arena 模式后：
+ *   - alloc/concat/str_sub 等瞬态内存从 Tier-1 bump arena 分配；
+ *   - free 对这些 arena 指针为安全 no-op（double-free / use-after-free /
+ *     invalid-free 在根源上不可能发生）；
+ *   - hub_arena_reset() 一次性释放整段 arena（“一个 arena 一次 free”）；
+ *   - 需要在 reset 后存活的长生命周期对象（如 LSP 文档缓冲）用
+ *     hub_heap_*（Tier-2 真 malloc/free），明确与 arena 区分。
+ * ================================================================ */
+static int _bscc_arena_mode = 0;                       /* 默认关闭：真 malloc/free */
+#define BSCC_ARENA_SEG (16u*1024u*1024u)               /* 16MB 分段 */
+static void  *_bscc_arena_head = NULL;                 /* 段链表（存于各段头部 prev 链） */
+static char *_bscc_arena_cur   = NULL;                 /* 当前段 bump 指针 */
+static char *_bscc_arena_end   = NULL;                 /* 当前段末 */
+
+static unsigned long long _bscc_arena_total = 0;   /* 诊断: 累计分配量 */
+static int _bscc_arena_segs = 0;                   /* 诊断: 段计数 */
+static inline char *_bsa_arena_alloc(unsigned long long size) {
+    size = (size + 15u) & ~(unsigned long long)15u;                /* 16 字节对齐 */
+    if (size == 0) size = 16;
+    if (size > (1u<<20)) {
+        /* fprintf(stderr, "[ARENA] big alloc size=%zu\n", size); */
+    }
+    if (_bscc_arena_cur == NULL || (unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < size) {
+        unsigned long long seg = size > BSCC_ARENA_SEG ? (size + sizeof(char *) + 16u) : BSCC_ARENA_SEG;
+        char *nb = (char*)malloc(seg);
+        if (!nb) { fprintf(stderr, "Fatal: arena OOM (%zu bytes)\n", size); abort(); }
+        *(char **)nb = _bscc_arena_head;                /* 段头存 prev 链 */
+        _bscc_arena_head = nb;
+        _bscc_arena_cur  = nb + sizeof(char *);
+        _bscc_arena_end  = nb + seg;
+        _bscc_arena_segs++;
+        _bscc_arena_total += seg;
+        /* fprintf(stderr, "[ARENA] new segment #%d seg=%zu total=%lluMB\n",
+                _bscc_arena_segs, seg, _bscc_arena_total / (1024u*1024u)); */
+        if ((unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < size) {
+            fprintf(stderr, "Fatal: arena segment too small\n"); abort();
+        }
+    }
+    char *p = _bscc_arena_cur;
+    _bscc_arena_cur += size;
+    return p;
+}
+
+/* 内部分配器：arena 模式取 arena，否则取真 malloc */
+static inline char *_bsa_alloc(unsigned long long size) {
+    if (_bscc_arena_mode) return _bsa_arena_alloc(size);
+    return malloc(size ? size : 1);
+}
+static inline char *_bsa_calloc(unsigned long long count, unsigned long long size) {
+    unsigned long long n = count * size;
+    char *p = _bsa_alloc(n ? n : 1);
+    if (p) memset(p, 0, n ? n : 1);
+    return p;
+}
+static inline char *_bsa_realloc(char *ptr, unsigned long long size) {
+    if (_bscc_arena_mode) {
+        /* arena 不支持原地扩展：新建+拷贝，旧块随 reset 统一释放 */
+        char *np = _bsa_alloc(size ? size : 1);
+        if (np && ptr) memcpy(np, ptr, size);
+        return np;
+    }
+    return realloc(ptr, size);
+}
+static inline void _bsa_free(char *ptr) {
+    if (_bscc_arena_mode) return;                      /* arena 指针：统一回收，不做单块释放 */
+    free(ptr);
+}
+
+/* ---- 编译器/LSP 入口 API ---- */
+static inline void hub_arena_reset(void);
+static void _hub_arena_atexit(void) { hub_arena_reset(); }
+static inline void hub_arena_init(void) { _bscc_arena_mode = 1; atexit(_hub_arena_atexit); }
+/* JIT 变体：只开 arena 模式, 不注册 atexit —— 宿主 tcc_delete 后
+ * 处理器地址即悬垂; JIT 镜像改由 bs_jit_entry 显式 hub_arena_reset() 收尾 */
+static inline void hub_arena_init_nx(void) { _bscc_arena_mode = 1; }
+static inline int  hub_arena_is_on(void) { return _bscc_arena_mode; }
+static inline void hub_arena_reset(void) {
+    char *s = _bscc_arena_head;
+    while (s) { char *n = *(char **)s; free(s); s = n; }
+    _bscc_arena_head = NULL; _bscc_arena_cur = NULL; _bscc_arena_end = NULL;
+}
+/* Tier-2 真堆（跨 reset 存活对象） */
+static inline char *hub_heap_alloc(unsigned long long size) { return malloc(size ? size : 1); }
+static inline char *hub_heap_dup(char *s) {
+    if (!s) return NULL;
+    unsigned long long n = strlen(s);
+    char *r = (char*)malloc(n + 1);
+    if (r) memcpy(r, s, n + 1);
+    return r;
+}
+static inline void hub_heap_free(char *ptr) { free(ptr); }
+
+static int _bscc_alloc_count = 0;
+static inline Ptr hub_alloc(unsigned long long size) {
+    if (size == 0) return NULL;
+    _bscc_alloc_count++;
+    if (_bscc_alloc_count % 10000000 == 0) {
+        fprintf(stderr, "[ALLOC] count=%d last_size=%llu\n", _bscc_alloc_count, size);
+    }
+    if (size > 1073741824ULL) {
+        fprintf(stderr, "Fatal: suspicious alloc #%d size=%llu bytes\n", _bscc_alloc_count, size);
+        abort();
+    }
+    Ptr p = (Ptr)_bsa_alloc((unsigned long long)size);
+    if (!p) {
+        fprintf(stderr, "Fatal: out of memory (alloc %llu bytes)\n", size);
+        abort();
+    }
+    return p;
+}
+
+static inline Ptr hub_realloc(Ptr ptr, unsigned long long size) {
+    Ptr p = (Ptr)_bsa_realloc(ptr, (unsigned long long)size);
+    if (!p && size > 0) {
+        fprintf(stderr, "Fatal: out of memory (realloc %llu bytes)\n", size);
+        abort();
+    }
+    return p;
+}
+
+static inline Ptr hub_calloc(unsigned long long count, unsigned long long size) {
+    if (count == 0 || size == 0) return NULL;
+    Ptr p = (Ptr)_bsa_calloc((unsigned long long)count, (unsigned long long)size);
+    if (!p) {
+        fprintf(stderr, "Fatal: out of memory (calloc %llu x %llu)\n", count, size);
+        abort();
+    }
+    return p;
+}
+
+
+static inline void hub_free(Ptr ptr) {
+    _bsa_free(ptr);
+}
+
+static inline void hub_memcpy(char * dst, char * src, unsigned long long n) {
+    if (dst && src && n > 0) memcpy(dst, src, n);
+}
+
+static inline void hub_memset(Ptr ptr, int val, unsigned long long n) {
+    if (ptr && n > 0) memset(ptr, val, n);
+}
+
+static inline void hub_memmove(Ptr dst, Ptr src, unsigned long long n) {
+    if (dst && src && n > 0) memmove(dst, src, n);
+}
+
+static inline int hub_memcmp(Ptr a, Ptr b, unsigned long long n) {
+    if (n == 0) return 0;
+    if (!a && !b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    return memcmp(a, b, n);
+}
+/* ================================================================
+ * 数学函数 (基础 — 无需 import 即可使用)
+ * ================================================================ */
+
+extern double sin(double x);
+extern double cos(double x);
+extern double tan(double x);
+extern double asin(double x);
+extern double acos(double x);
+extern double atan(double x);
+extern double atan2(double y, double x);
+extern double tanh(double x);
+extern double pow(double base, double exp);
+extern double sqrt(double x);
+extern double cbrt(double x);
+extern double exp(double x);
+extern double exp2(double x);
+extern double log(double x);
+extern double log2(double x);
+extern double log10(double x);
+extern double fabs(double x);
+extern double ceil(double x);
+extern double floor(double x);
+extern double round(double x);
+extern double trunc(double x);
+extern double fmod(double a, double b);
+extern double fmin(double a, double b);
+extern double fmax(double a, double b);
+
+/* x-前缀数学包装（供 BS 标准库 stats.bs 等调用；libm 已链接） */
+static F64 hub_sqrt(F64 x) { return sqrt(x); }
+static F64 hub_exp(F64 x)  { return exp(x); }
+static F64 hub_log(F64 x)  { return log(x); }
+static F64 hub_cos(F64 x)  { return cos(x); }
+static F64 hub_sin(F64 x)  { return sin(x); }
+static F64 hub_tan(F64 x)  { return tan(x); }
+static F64 hub_abs(F64 x)  { return fabs(x); }
+static F64 hub_iabs(I64 x) { return (F64)(x < 0 ? -x : x); }
+
+/* ================================================================
+ * 随机数 (基础 — 无需 import 即可使用)
+ * ================================================================ */
+
+extern void srand(unsigned int seed);
+extern int rand(void);
+
+/* ================================================================
+ * 时间/时钟
+ * ================================================================ */
+
+/* 返回 Unix 时间戳 (秒) */
+static inline I64 hub_time_now(void) {
+    return (I64)time(NULL);
+}
+/* 轮询 stdin: 等待至多 timeout_ms 毫秒, 有数据可读返回 1, 超时返回 0, 出错返回 -1 */
+static inline I32 hub_stdin_poll(int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = 0;
+    pfd.events = POLLIN;
+    int r = poll(&pfd, 1, timeout_ms);
+    if (r <= 0) return r;
+    if (pfd.revents & POLLIN) return 1;
+    return 0;
+}
+static inline int hub_strcmp(Ptr a, Ptr b) {
+    if (a == b) return 0;
+    if (!a) return -1;
+    if (!b) return 1;
+    return strcmp((const char*)a, (const char*)b);
+}
+static inline Bool hub_str_eq(Ptr a, Ptr b) {
+    return hub_strcmp(a, b) == 0;
+}
+static inline I32 hub_strlen(Ptr s) {
+    if (!s) return 0;
+    return (I32)strlen((const char*)s);
+}
+
+
+/* 字符串查找 — 返回指针或 null */
+
+
+
+
+/* 字符分类 — ctype 封装 */
+
+/* 复制字符串 (堆分配) */
+static inline string hub_strdup(Ptr s) {
+    if (!s) return hub_from_cstr("");
+    return hub_from_cstr((char*)s);
+}
+
+/* 子串检查 — 是否包含前缀/后缀 */
+
+
+/* 修剪空白 (原地修改) — 返回新字符串堆分配 */
+
+static inline Ptr hub_ptr_read_ptr(Ptr p) { return *(Ptr*)p; }
+static inline void hub_ptr_write_ptr(Ptr p, Ptr v) { *(Ptr*)p = v; }
+static inline Bool hub_ptr_read_bool(Ptr p) { return *(Bool*)p; }
+static inline void hub_ptr_write_bool(Ptr p, Bool v) { *(Bool*)p = v; }
+static inline I32 hub_ptr_read_i32(Ptr p) { return *(I32*)p; }
+static inline void hub_ptr_write_i32(Ptr p, I32 v) { *(I32*)p = v; }
+
+/* 返回毫秒级时间戳 */
+static inline I64 hub_time_millis(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (I64)ts.tv_sec * 1000 + (I64)ts.tv_nsec / 1000000;
+}
+
+/* 返回微秒级时间戳 */
+static inline I64 hub_time_micros(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (I64)ts.tv_sec * 1000000 + (I64)ts.tv_nsec / 1000;
+}
+
+/* 休眠指定毫秒数 */
+static inline void hub_sleep_ms(U32 ms) {
+#ifdef _WIN32
+    Sleep(ms);
+#else
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+static inline void hub_sleep_us(U32 us) {
+#ifdef _WIN32
+    Sleep(us / 1000);
+#else
+    struct timespec ts;
+    ts.tv_sec = us / 1000000;
+    ts.tv_nsec = (us % 1000000) * 1000L;
+    nanosleep(&ts, NULL);
+#endif
+}
+
+/* ================================================================
+ * 类型转换
+ * ================================================================ */
+
+static inline I32 hub_int(string s) {
+    if (!s) return 0;
+    return (I32)atoi(s);
+}
+
+static inline I64 hub_int64(string s) {
+    if (!s) return 0;
+    return (I64)strtoll(s, NULL, 0);
+}
+
+static inline F64 hub_float(string s) {
+    if (!s) return 0.0;
+    return (F64)atof(s);
+}
+
+
+string hub_string(I32 val);
+
+string hub_string64(I64 val);
+
+static inline string hub_stringf(F64 val) {
+    char *buf = (char*)_bsa_alloc(64);
+    if (buf) snprintf(buf, 64, "%g", val);
+    return buf;
+}
+
+
+string hub_string_bool(Bool val);
+
+string hub_string_u32(U32 val);
+
+string hub_string_u64(U64 val);
+
+U32 hub_u32(string s);
+
+U64 hub_u64(string s);
+
+static inline I32 hub_bytes(string s) {
+    if (!s) return 0;
+    return (I32)strlen(s);
+}
+
+static inline Bool hub_bool(I32 val) {
+    return val != 0;
+}
+
+/* ================================================================
+ * 格式化 (sprintf 包装)
+ * ================================================================ */
+
+static inline string hub_format(char *fmt, ...) {
+    if (!fmt) return hub_from_cstr("");
+    va_list args;
+    va_start(args, fmt);
+    int len = vsnprintf(NULL, 0, fmt, args);
+    va_end(args);
+    if (len < 0) return hub_from_cstr("");
+    char *buf = (char*)_bsa_alloc((unsigned long long)len + 1);
+    if (!buf) return hub_from_cstr("");
+    va_start(args, fmt);
+    vsnprintf(buf, (unsigned long long)len + 1, fmt, args);
+    va_end(args);
+    return buf;
+}
+
+/* ================================================================
+ * 格式化解析 (sscanf 封装)
+ * ================================================================ */
+
+/* 从字符串解析整数 — 返回解析的字符数，0 表示失败 */
+/* 填充的整数格式化 */
+
+/* ================================================================
+ * 断言与错误处理
+ * ================================================================ */
+
+static inline void hub_assert(Bool cond) {
+    if (!cond) {
+        fprintf(stderr, "Assertion failed\n");
+        abort();
+    }
+}
+
+static inline void hub_assert_msg(Bool cond, char *msg) {
+    if (!cond) {
+        fprintf(stderr, "Assertion failed: %s\n", msg ? msg : "(no message)");
+        abort();
+    }
+}
+
+
+
+/* ================================================================
+ * 系统操作
+ * ================================================================ */
+
+static inline void hub_exit(I32 code) {
+    exit(code);
+}
+
+static inline string hub_getenv(char *name) {
+    if (!name) return hub_from_cstr("");
+    char *val = getenv(name);
+    if (!val) return hub_from_cstr("");
+    /* Return a private malloc'd copy. The caller (and SAL's automatic
+     * free at end of scope) must be able to free this value, but getenv()
+     * returns a pointer owned by libc's environ — freeing it corrupts the
+     * environment. Copying makes the result safe to free. */
+    unsigned long long len = strlen(val);
+    string result = (string)_bsa_alloc(len + 1);
+    if (result) memcpy(result, val, len + 1);
+    return result;
+}
+
+/* Set an environment variable. overwrite=0 keeps any existing value
+ * (so an explicit shell export wins over a .env file). */
+static inline I32 hub_setenv(char *name, char *val) {
+    if (!name || !val) return -1;
+    return (I32)setenv(name, val, 0);
+}
+
+static inline I32 hub_system(char *cmd) {
+    if (!cmd) return -1;
+    return (I32)system(cmd);
+}
+
+static inline I32 hub_getpid(void) {
+#ifdef _WIN32
+    return (I32)GetCurrentProcessId();
+#else
+    return (I32)getpid();
+
+#endif
+}
+
+/* ================================================================
+ * 字节操作 / 位操作
+ * ================================================================ */
+
+U16 hub_bswap16(U16 v);
+static inline U8 hub_ptr_read_u8(Ptr p) { return *(U8*)p; }
+static inline void hub_ptr_write_u8(Ptr p, U8 v) { *(U8*)p = v; }
+static inline U16 hub_ptr_read_u16(Ptr p) { return *(U16*)p; }
+static inline void hub_ptr_write_u16(Ptr p, U16 v) { *(U16*)p = v; }
+static inline U32 hub_ptr_read_u32(Ptr p) { return *(U32*)p; }
+static inline void hub_ptr_write_u32(Ptr p, U32 v) { *(U32*)p = v; }
+static inline U64 hub_ptr_read_u64(Ptr p) { return *(U64*)p; }
+static inline void hub_ptr_write_u64(Ptr p, U64 v) { *(U64*)p = v; }
+static inline I8 hub_ptr_read_i8(Ptr p) { return *(I8*)p; }
+static inline void hub_ptr_write_i8(Ptr p, I8 v) { *(I8*)p = v; }
+static inline I16 hub_ptr_read_i16(Ptr p) { return *(I16*)p; }
+static inline void hub_ptr_write_i16(Ptr p, I16 v) { *(I16*)p = v; }
+static inline I64 hub_ptr_read_i64(Ptr p) { return *(I64*)p; }
+static inline void hub_ptr_write_i64(Ptr p, I64 v) { *(I64*)p = v; }
+static inline F32 hub_ptr_read_f32(Ptr p) { return *(F32*)p; }
+static inline void hub_ptr_write_f32(Ptr p, F32 v) { *(F32*)p = v; }
+static inline F64 hub_ptr_read_f64(Ptr p) { return *(F64*)p; }
+static inline void hub_ptr_write_f64(Ptr p, F64 v) { *(F64*)p = v; }
+U32 hub_bswap32(U32 v);
+
+
+static inline U16 hub_htons(U16 v) { return htons(v); }
+
+
+
+static inline I32 hub_popcount(U32 v) {
+    int c = 0;
+    while (v) { c += v & 1; v >>= 1; }
+    return c;
+}
+
+I32 hub_clz(U32 v);
+
+I32 hub_ctz(U32 v);
+
+static inline U32 hub_next_pow2(U32 v) {
+    v--;
+    v |= v >> 1; v |= v >> 2; v |= v >> 4; v |= v >> 8; v |= v >> 16;
+    return v + 1;
+}
+
+Bool hub_is_pow2(U32 v);
+
+static inline U8 hub_get_byte(Ptr p, U64 offset) {
+    if (!p) return 0;
+    return ((U8*)p)[offset];
+}
+
+static inline void hub_set_byte(Ptr p, U64 offset, U8 val) {
+    if (p) ((U8*)p)[offset] = val;
+}
+/* ================================================================
+ * 指针算术（Ptr 不参与运算，通过库函数实现）
+ * ================================================================ */
+
+static inline Ptr hub_ptr_add(Ptr p, I32 offset) {
+    return (Ptr)((char*)p + offset);
+}
+
+static inline Ptr hub_ptr_sub(Ptr p, I32 offset) {
+    return (Ptr)((char*)p - offset);
+}
+
+static inline I64 hub_ptr_diff(Ptr a, Ptr b) {
+    return (I64)((unsigned char*)a - (unsigned char*)b);
+}
+
+
+static inline U16 hub_get_u16_le(Ptr p) {
+    if (!p) return 0;
+    U8 *b = (U8*)p;
+    return (U16)b[0] | ((U16)b[1] << 8);
+}
+
+static inline U32 hub_get_u32_le(Ptr p) {
+    if (!p) return 0;
+    U8 *b = (U8*)p;
+    return (U32)b[0] | ((U32)b[1] << 8) | ((U32)b[2] << 16) | ((U32)b[3] << 24);
+}
+
+/* ================================================================
+ * 文件 I/O
+ * ================================================================ */
+
+/* 文件句柄类型 — 使用 Ptr 避免与 BS 生成的 char* 类型不兼容 */
+typedef Ptr FileHandle;
+
+/* fopen/fclose/fwrite/fread/fprintf/fflush/fseek — 这些函数由 core.bs 通过 extern "C" 直通到 C 标准库，不在这里实现。
+ * 避免与内部使用 FILE* 的代码产生类型不匹配。 */
+
+/* 打开文件 */
+static inline FileHandle hub_fopen(char *path, char *mode) {
+    if (!path) return NULL;
+    return (Ptr)fopen(path, mode ? mode : "r");
+}
+
+/* 关闭文件 */
+static inline void hub_fclose(FileHandle f) {
+    if (f) fclose((FILE*)f);
+}
+
+/* 读取一行 (调用者负责释放) */
+static inline string hub_readline(FileHandle f) {
+    if (!f) return NULL;
+    char buf[4096];
+    if (!fgets(buf, sizeof(buf), (FILE*)f)) return NULL;
+    unsigned long long len = strlen(buf);
+    while (len > 0 && (buf[len-1] == '\n' || buf[len-1] == '\r')) buf[--len] = '\0';
+    string result = (string)_bsa_alloc(len + 1);
+    if (result)  memcpy(result, buf, len + 1);
+    return result;
+}
+
+/* 读取整个文件 (调用者负责释放)
+ * 目录/设备/FIFO 一律视为读取失败：Linux 上 fopen 目录可以成功, 而 ftell
+ * 会返回 LONG_MAX, 直接按该长度分配即触发 arena OOM abort —— 长驻宿主
+ * (bshost/bslsp) 绝不允许被一个坏输入打死。上限同时挡住一切异常尺寸。 */
+#define HUB_READFILE_MAX (64u * 1024u * 1024u)
+static inline string hub_readfile(char *path) {
+    if (!path) return NULL;
+    struct stat _hrst;
+    if (stat(path, &_hrst) != 0) return NULL;
+    if (!S_ISREG(_hrst.st_mode)) return NULL;
+    if ((unsigned long long)_hrst.st_size > (unsigned long long)HUB_READFILE_MAX) return NULL;
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 0 || (unsigned long long)sz > (unsigned long long)HUB_READFILE_MAX) { fclose(f); return NULL; }
+    string buf = (string)_bsa_alloc((unsigned long long)sz + 1);
+    if (!buf) { fclose(f); return NULL; }
+    unsigned long long rd = fread(buf, 1, (unsigned long long)sz, f);
+    fclose(f);
+    buf[rd] = '\0';
+    return buf;
+}
+
+/* 写入文件 */
+static inline Bool hub_writefile(char *path, const string data) {
+    if (!path || !data) return false;
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    unsigned long long len = strlen(data);
+    unsigned long long wr = fwrite(data, 1, len, f);
+    fclose(f);
+    return wr == len;
+}
+
+/* 写入一行到文件 */
+static inline void hub_writeline(FileHandle f, const string line) {
+    if (!f || !line) return;
+    fputs(line, (FILE*)f);
+    fputc('\n', (FILE*)f);
+}
+
+/* fflush wrapper */
+static inline I32 hub_fflush(FileHandle f) {
+    if (!f) return -1;
+    return (I32)fflush((FILE*)f);
+}
+
+/* fwrite wrapper */
+static inline U64 hub_fwrite(char *data, U64 size, U64 count, FileHandle f) {
+    if (!data || !f) return 0;
+    return (U64)fwrite(data, (unsigned long long)size, (unsigned long long)count, (FILE*)f);
+}
+
+/* fread wrapper — 参数用 Ptr/FileHandle(char *)，供 BS 直接调用而无需裸 C fread(其第4参为 FILE*) */
+static inline U64 hub_fread(Ptr buf, U64 size, U64 count, FileHandle f) {
+    if (!buf || !f) return 0;
+    return (U64)fread(buf, (unsigned long long)size, (unsigned long long)count, (FILE*)f);
+}
+
+/* 文件是否存在 */
+static inline Bool hub_file_exists(char *path) {
+    if (!path) return false;
+#ifdef _WIN32
+    return _access(path, 0) == 0;
+#else
+    return access(path, F_OK) == 0;
+
+#endif
+}
+
+/* 文件大小 */
+static inline I64 hub_file_size(char *path) {
+    if (!path) return -1;
+#ifdef _WIN32
+    struct _stat st;
+    if (_stat(path, &st) != 0) return -1;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) return -1;
+
+#endif
+    return (I64)st.st_size;
+}
+
+/* 文件定位 */
+static inline I64 hub_ftell(FileHandle f) {
+    if (!f) return -1;
+    return (I64)ftell((FILE*)f);
+}
+
+/* 删除文件 */
+static inline I32 hub_file_remove(char *path) {
+    if (!path) return -1;
+    return (I32)remove(path);
+}
+
+/* 文件权限与目录操作 */
+static inline I32 hub_chmod(char *path, U32 mode) {
+    return (I32)chmod(path, (mode_t)mode);
+}
+#ifdef _WIN32
+static inline I32 hub_chown(char *path, U32 uid, U32 gid) {
+    (void)path; (void)uid; (void)gid; return -1; /* chown not available */
+}
+#else
+static inline I32 hub_chown(char *path, U32 uid, U32 gid) {
+    return (I32)chown(path, (uid_t)uid, (gid_t)gid);
+}
+#endif
+static inline I32 hub_mkdir(char *path, U32 mode) {
+#ifdef _WIN32
+    (void)mode;
+    return (I32)_mkdir(path);
+#else
+    return (I32)mkdir(path, (mode_t)mode);
+#endif
+}
+static inline I32 hub_rmdir(char *path) {
+#ifdef _WIN32
+    return (I32)_rmdir(path);
+#else
+    return (I32)rmdir(path);
+#endif
+}
+
+
+/* 标准流 */
+static inline FileHandle hub_stdin(void)  { return (Ptr)stdin; }
+static inline FileHandle hub_stdout(void) { return (Ptr)stdout; }
+static inline FileHandle hub_stderr(void) { return (Ptr)stderr; }
+
+
+
+/* 从文件流读取一个字符 */
+static inline int hub_getc(FileHandle f) {
+    return fgetc((FILE*)f);
+}
+
+/* ================================================================
+ * Base-N 字符串编码
+ * ================================================================ */
+
+/* 字节数据转十六进制字符串 (小写) */
+
+/* 十六进制字符串转字节数据 (返回分配缓冲区) */
+
+/* 整数转十六进制字符串 (64 位) */
+string hub_string64_hex(I64 val);
+
+/* 整数转二进制字符串 */
+
+/* 前向声明 — 供早期函数引用 */
+static inline string hub_from_cstr(char *s);
+
+/* Forward declaration for hub_strdup */
+static inline string hub_strdup(Ptr s);
+
+/* ================================================================
+ * C 互操作辅助
+ * ================================================================ */
+
+/* 从 C 字符串创建 BS 字符串 (复制) */
+static inline string hub_from_cstr(char *s) {
+    if (!s) s = "";
+    unsigned long long len = strlen(s);
+    string result = (string)_bsa_alloc(len + 1);
+    if (result)  memcpy(result, s, len + 1);
+    return result;
+}
+
+/* 接管堆 Ptr 为 BS 字符串（零拷贝，SAL 接管所有权） */
+static inline string hub_str_adopt(char *buf) {
+    return (string)buf;
+}
+
+/* Duplicate a C string into a fresh malloc'd buffer the caller owns.
+ * Used when a value must outlive the (SAL-managed) source string. */
+static inline char *hub_str_dup(char *s) {
+    if (!s) return NULL;
+    unsigned long long len = strlen(s);
+    char *r = (char*)_bsa_alloc(len + 1);
+    if (r) memcpy(r, s, len + 1);
+    return r;
+}
+
+static inline string hub_concat(char *a, char *b) {
+    if (!a) a = "";
+    if (!b) b = "";
+    unsigned long long la = strlen(a), lb = strlen(b);
+    string r = (string)_bsa_alloc(la + lb + 1);
+    if (r) { memcpy(r, a, la); memcpy(r + la, b, lb + 1); }
+    return r;
+}
+
+/* ================================================================
+ * 标准库函数（附录 C）— 与 bscc_runtime.h 内部实现对应
+ * ================================================================ */
+
+
+
+static inline string hub_bscc_str_sub(const string s, I32 start, I32 len) {
+    if (!s || start < 0) return hub_from_cstr("");
+    I32 slen = (I32)strlen((const char*)s);
+    if (start >= slen) return hub_from_cstr("");
+    if (len < 0) len = 0;
+    if (start + len > slen) len = slen - start;
+    string r = (string)_bsa_alloc(len + 1);
+    if (r) { memcpy(r, s + start, len); r[len] = '\0'; }
+    return r;
+}
+
+/* 文件 I/O — xbscc_ 前缀避免与 POSIX open/close/read/write 冲突 */
+static inline FileHandle hub_bscc_open(char *path, char *mode) { return hub_fopen(path, mode); }
+static inline void       hub_bscc_close(FileHandle f) { hub_fclose(f); }
+static inline I32        hub_bscc_read(FileHandle f, Ptr buf, I32 n) {
+    if (!f || !buf || n <= 0) return 0;
+    return (I32)fread(buf, 1, (unsigned long long)n, f);
+}
+static inline I32        hub_bscc_write(FileHandle f, const Ptr buf, I32 n) {
+    if (!f || !buf || n <= 0) return 0;
+    return (I32)fwrite(buf, 1, (unsigned long long)n, f);
+}
+
+
+
+/* 常用系统调用封装 */
+static inline I32 hub_sys_open(char *path, int flags, int mode) {
+    return (I32)open(path, flags, mode);
+}
+static inline I32 hub_sys_close(int fd) {
+    return (I32)close(fd);
+}
+static inline I32 hub_sys_read(int fd, char *buf, U64 count) {
+    return (I32)read(fd, buf, count);
+}
+static inline I32 hub_sys_write(int fd, char *buf, U64 count) {
+    return (I32)write(fd, buf, count);
+}
+static inline Ptr hub_sys_mmap(char *addr, U64 length, int prot, int flags, int fd, long offset) {
+#ifdef _WIN32
+    (void)addr; (void)length; (void)prot; (void)flags; (void)fd; (void)offset; return NULL;
+#else
+    return (Ptr)mmap(addr, length, prot, flags, fd, offset);
+#endif
+}
+static inline I32 hub_sys_munmap(char *addr, U64 length) {
+#ifdef _WIN32
+    (void)addr; (void)length; return -1;
+#else
+    return (I32)munmap(addr, length);
+#endif
+}
+static inline I32 hub_sys_ioctl(int fd, unsigned long request, char *arg) {
+#ifdef _WIN32
+    (void)fd; (void)request; (void)arg; return -1;
+#else
+    return (I32)ioctl(fd, request, arg);
+#endif
+}
+
+/* ================================================================
+ * 进程管理
+ * ================================================================ */
+
+/* fork — 创建子进程 */
+static inline I32 hub_fork(void) {
+#ifdef _WIN32
+    return -1;
+#else
+    pid_t pid = fork();
+    return (I32)pid;
+#endif
+}
+
+/* setsid — 创建新会话 (用于 daemonize) */
+static inline I32 hub_setsid(void) {
+#ifdef _WIN32
+    return -1;
+#else
+    pid_t pid = setsid();
+    return (pid == -1) ? -1 : 0;
+#endif
+}
+
+/* execvp — 在 PATH 中搜索并执行 */
+static inline I32 hub_execvp(char *file, char *const argv[]) {
+#ifdef _WIN32
+    (void)file; (void)argv; return -1;
+#else
+    return (I32)execvp(file, argv);
+#endif
+}
+
+/* waitpid — 等待子进程状态改变 */
+static inline I32 hub_waitpid(I32 pid, int *status, int options) {
+#ifdef _WIN32
+    (void)pid; (void)status; (void)options; return -1;
+#else
+    pid_t ret = waitpid((pid_t)pid, status, options);
+    return (I32)ret;
+#endif
+}
+
+/* spawn_wait — fork+exec+wait 组合 */
+static inline I32 hub_spawn_wait(char *file, char *const argv[], I32 options) {
+#ifdef _WIN32
+    (void)file; (void)argv; (void)options; return -1;
+#else
+    pid_t pid = fork();
+    if (pid == 0) { execvp(file, argv); _exit(127); }
+    if (pid < 0) return -1;
+    int status = 0;
+    waitpid(pid, &status, options);
+    return status;
+#endif
+}
+
+/* kill — 发送信号到进程 */
+static inline I32 hub_kill(I32 pid, int sig) {
+#ifdef _WIN32
+    (void)pid; (void)sig; return -1;
+#else
+    return (I32)kill((pid_t)pid, sig);
+#endif
+}
+
+
+
+
+/* ================================================================
+ * 线程管理 (pthreads 封装)
+ * ================================================================ */
+
+typedef Ptr            ThreadHandle;
+typedef Ptr            MutexHandle;
+typedef Ptr            CondHandle;
+typedef Ptr            SemHandle;
+
+/* 线程创建 — 接受 Ptr 参数以兼容 BS 生成的 char* */
+#ifdef _WIN32
+#include <windows.h>
+static I32 hub_thread_create(ThreadHandle th, Ptr func, Ptr arg) {
+    HANDLE h = CreateThread(NULL, 0, (LPDWORD)func, arg, 0, NULL);
+    if (th) *(HANDLE*)th = h;
+    return h ? 0 : -1;
+}
+static I32 hub_thread_join(ThreadHandle th, char **retval) {
+    (void)retval;
+    WaitForSingleObject(*(HANDLE*)th, INFINITE);
+    return 0;
+}
+static MutexHandle hub_mutex_new(void) {
+    CRITICAL_SECTION *m = (CRITICAL_SECTION*)malloc(sizeof(CRITICAL_SECTION));
+    if (m) InitializeCriticalSection(m);
+    return (Ptr)m;
+}
+static void hub_mutex_free(MutexHandle m) {
+    if (m) { DeleteCriticalSection((CRITICAL_SECTION*)m); free(m); }
+}
+static I32 hub_mutex_lock(MutexHandle m) {
+    if (m) { EnterCriticalSection((CRITICAL_SECTION*)m); return 0; }
+    return -1;
+}
+static I32 hub_mutex_unlock(MutexHandle m) {
+    if (m) { LeaveCriticalSection((CRITICAL_SECTION*)m); return 0; }
+    return -1;
+}
+static CondHandle hub_cond_new(void) { return NULL; }
+static void hub_cond_free(CondHandle c) { (void)c; }
+static I32 hub_cond_wait(CondHandle c, MutexHandle m) { (void)c; (void)m; return -1; }
+static I32 hub_cond_signal(CondHandle c) { (void)c; return -1; }
+static I32 hub_cond_broadcast(CondHandle c) { (void)c; return -1; }
+static I32 hub_sem_wait(SemHandle s) { (void)s; return -1; }
+static I32 hub_sem_post(SemHandle s) { (void)s; return -1; }
+#else
+static I32 hub_thread_create(ThreadHandle th, Ptr func, Ptr arg) {
+    typedef void *(*thread_fn)(void *);
+    return (I32)pthread_create((pthread_t*)th, NULL, (thread_fn)func, arg);
+}
+static I32 hub_thread_join(ThreadHandle th, char **retval) {
+    return (I32)pthread_join((pthread_t)(uintptr_t)th, (void**)retval);
+}
+static MutexHandle hub_mutex_new(void) {
+    pthread_mutex_t *m = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
+    if (m) pthread_mutex_init(m, NULL);
+    return (Ptr)m;
+}
+static void hub_mutex_free(MutexHandle m) {
+    if (m) { pthread_mutex_destroy((pthread_mutex_t*)m);  free(m); }
+}
+static I32 hub_mutex_lock(MutexHandle m) {
+    return m ? (I32)pthread_mutex_lock((pthread_mutex_t*)m) : -1;
+}
+static I32 hub_mutex_unlock(MutexHandle m) {
+    return m ? (I32)pthread_mutex_unlock((pthread_mutex_t*)m) : -1;
+}
+
+/* 条件变量创建 */
+static CondHandle hub_cond_new(void) {
+    pthread_cond_t *c = (pthread_cond_t*)malloc(sizeof(pthread_cond_t));
+    if (c) pthread_cond_init(c, NULL);
+    return (Ptr)c;
+}
+
+/* 条件变量销毁 */
+static void hub_cond_free(CondHandle c) {
+    if (c) { pthread_cond_destroy((pthread_cond_t*)c);  free(c); }
+}
+
+/* 条件等待 */
+static I32 hub_cond_wait(CondHandle c, MutexHandle m) {
+    return (c && m) ? (I32)pthread_cond_wait((pthread_cond_t*)c, (pthread_mutex_t*)m) : -1;
+}
+
+/* 条件信号 */
+static inline I32 hub_cond_signal(CondHandle c) {
+    return c ? (I32)pthread_cond_signal((pthread_cond_t*)c) : -1;
+}
+
+/* 条件广播 */
+static inline I32 hub_cond_broadcast(CondHandle c) {
+    return c ? (I32)pthread_cond_broadcast((pthread_cond_t*)c) : -1;
+}
+
+/* 信号量等待 */
+static I32 hub_sem_wait(SemHandle s) {
+    return s ? (I32)sem_wait((sem_t*)s) : -1;
+}
+
+/* 信号量释放 */
+static I32 hub_sem_post(SemHandle s) {
+    return s ? (I32)sem_post((sem_t*)s) : -1;
+}
+#endif
+
+
+
+/* ================================================================
+ * 原子操作及内存序常量
+ * ================================================================ */
+
+#define MEMORY_ORDER_RELAXED 0
+#define MEMORY_ORDER_CONSUME 1
+#define MEMORY_ORDER_ACQUIRE 2
+#define MEMORY_ORDER_RELEASE 3
+#define MEMORY_ORDER_ACQ_REL 4
+#define MEMORY_ORDER_SEQ_CST 5
+
+/* ================================================================
+ * 动态库加载 (dlopen/dlsym)
+ * ================================================================ */
+
+
+
+
+
+/* 关闭动态库 */
+static inline I32 hub_dlclose(Ptr handle) {
+    return (I32)dlclose(handle);
+}
+
+/* ================================================================
+ * X11 窗口后端 (dlopen libX11) — Linux GUI 支持
+ * 系统面仅: 主窗口创建 + 消息泵 + 像素 blit; 其余全部 BS 自绘
+ * (widget 树 CPU 软渲染到 PPM 画布, 字体为内置位图表)
+ * 所有类型以 void 指针与 unsigned long 直传, 不依赖 X11 头文件
+ * ================================================================ */
+static char *g_x11_lib = NULL;
+static char *g_x11_dpy = NULL;
+static unsigned long g_x11_win = 0;
+static char *g_x11_gc = NULL;
+static char *g_x11_img = NULL;
+static unsigned char *g_x11_pix = NULL;   /* BGRA ZPixmap 缓冲 */
+static int g_x11_w = 0, g_x11_h = 0;
+static Ptr x11_evt_cb = NULL;
+static unsigned long g_x11_proto_atom = 0;
+static I32 g_x11_should_close = 0;
+static unsigned long g_x11_del_atom = 0;
+
+static inline I32 hub_x11_init(void) {
+    if (!g_x11_lib) {
+        g_x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_x11_lib) g_x11_lib = dlopen("libX11.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_x11_lib) g_x11_lib = dlopen("libX11.dylib", RTLD_LAZY | RTLD_LOCAL);
+        if (!g_x11_lib) return -1;
+    }
+    if (g_x11_dpy) return 0;
+    typedef char *(*xdopen_t)(char *);
+    xdopen_t f = (xdopen_t)dlsym(g_x11_lib, "XOpenDisplay");
+    if (!f) return -1;
+    g_x11_dpy = f(NULL);
+    if (!g_x11_dpy) return -1;
+    return 0;
+}
+
+/* 创建主窗口并映射; 返回窗口句柄(非0), 失败 NULL */
+static inline Ptr hub_x11_create_window(char *title, I32 w, I32 h) {
+    if (!g_x11_dpy) return NULL;
+    typedef char *(*scrn_t)(char *);
+    typedef unsigned long (*ul1_t)(char *);
+    typedef int (*i1_t)(char *);
+    typedef char *(*vis_t)(char *);
+    typedef unsigned long (*csw_t)(char *, unsigned long, int, int, unsigned, unsigned, int, unsigned long, unsigned long);
+    typedef int (*sel_t)(char *, unsigned long, long);
+    typedef int (*map_t)(char *, unsigned long);
+    typedef int (*flush_t)(char *);
+    typedef char *(*gc_t)(char *, unsigned long, unsigned long, char *);
+    typedef char *(*img_t)(char *, char *, unsigned, int, int, char *, unsigned, unsigned, int, int);
+    typedef unsigned long (*atom_t)(char *, char *, int);
+    typedef int (*proto_t)(char *, unsigned long, unsigned long *, int);
+    typedef int (*store_t)(char *, unsigned long, char *);
+    scrn_t get_scr      = (scrn_t)dlsym(g_x11_lib, "XDefaultScreenOfDisplay");
+    ul1_t  get_root     = (ul1_t)dlsym(g_x11_lib, "XRootWindowOfScreen");
+    ul1_t  get_black    = (ul1_t)dlsym(g_x11_lib, "XBlackPixelOfScreen");
+    i1_t   get_depth    = (i1_t)dlsym(g_x11_lib, "XDefaultDepthOfScreen");
+    vis_t  get_vis      = (vis_t)dlsym(g_x11_lib, "XDefaultVisualOfScreen");
+    csw_t  create_sw    = (csw_t)dlsym(g_x11_lib, "XCreateSimpleWindow");
+    sel_t  sel_in       = (sel_t)dlsym(g_x11_lib, "XSelectInput");
+    map_t  map_w        = (map_t)dlsym(g_x11_lib, "XMapWindow");
+    flush_t do_flush    = (flush_t)dlsym(g_x11_lib, "XFlush");
+    gc_t   mk_gc        = (gc_t)dlsym(g_x11_lib, "XCreateGC");
+    img_t  mk_img       = (img_t)dlsym(g_x11_lib, "XCreateImage");
+    atom_t intern_a     = (atom_t)dlsym(g_x11_lib, "XInternAtom");
+    proto_t set_protos  = (proto_t)dlsym(g_x11_lib, "XSetWMProtocols");
+    store_t store_name  = (store_t)dlsym(g_x11_lib, "XStoreName");
+    if (!get_scr || !get_root || !get_black || !create_sw || !sel_in || !map_w ||
+        !do_flush || !mk_gc || !mk_img || !intern_a || !set_protos || !store_name)
+        return NULL;
+    char *scr         = get_scr(g_x11_dpy);
+    unsigned long root  = get_root(scr);
+    unsigned long black = get_black(scr);
+    int depth           = get_depth(scr);
+    char *visual        = get_vis(scr);
+    unsigned long win   = create_sw(g_x11_dpy, root, 0, 0,
+                                    (unsigned)w, (unsigned)h, 1, black, black);
+    if (!win) return NULL;
+    /* Exposure|StructureNotify|ButtonPress|ButtonRelease|PointerMotion|KeyPress */
+    sel_in(g_x11_dpy, win,
+           (1L << 15) | (1L << 17) | (1L << 2) | (1L << 3) | (1L << 6) | (1L << 0));
+    g_x11_proto_atom = intern_a(g_x11_dpy, "WM_PROTOCOLS", 0);
+    g_x11_del_atom   = intern_a(g_x11_dpy, "WM_DELETE_WINDOW", 0);
+    if (g_x11_proto_atom && g_x11_del_atom) {
+        unsigned long del = g_x11_del_atom;
+        set_protos(g_x11_dpy, win, &del, 1);   /* 点关闭按钮→ClientMessage */
+    }
+    map_w(g_x11_dpy, win);
+    store_name(g_x11_dpy, win, title ? title : "ByteStream");
+    g_x11_win = win;
+    g_x11_gc  = mk_gc(g_x11_dpy, win, 0, NULL);
+    g_x11_pix = (unsigned char *)malloc((unsigned long long)w * (unsigned long long)h * 4u);
+    memset(g_x11_pix, 255, (unsigned long long)w * (unsigned long long)h * 4u);
+    g_x11_img = mk_img(g_x11_dpy, visual, (unsigned)depth, 2 /*ZPixmap*/, 0,
+                       (char *)g_x11_pix, (unsigned)w, (unsigned)h, 32, 0);
+    g_x11_w = w;
+    g_x11_h = h;
+    do_flush(g_x11_dpy);
+    return (Ptr)(unsigned long)win;
+}
+
+/* RGB 画布 → BGRA 缓冲 → 整帧 XPutImage */
+static inline void hub_x11_blit_rgb(Ptr rgb_data, I32 w, I32 h) {
+    if (!g_x11_dpy || !g_x11_img || !g_x11_pix || !rgb_data) return;
+    if (w != g_x11_w || h != g_x11_h) return;
+    unsigned long long n = (unsigned long long)w * (unsigned long long)h;
+    for (unsigned long long i = 0; i < n; i++) {
+        g_x11_pix[i * 4 + 0] = ((unsigned char *)rgb_data)[i * 3 + 2];
+        g_x11_pix[i * 4 + 1] = ((unsigned char *)rgb_data)[i * 3 + 1];
+        g_x11_pix[i * 4 + 2] = ((unsigned char *)rgb_data)[i * 3 + 0];
+        g_x11_pix[i * 4 + 3] = 255;
+    }
+    typedef int (*put_t)(char *, unsigned long, char *, char *, int, int, int, int, unsigned, unsigned);
+    put_t put = (put_t)dlsym(g_x11_lib, "XPutImage");
+    typedef int (*flush_t)(char *);
+    flush_t do_flush = (flush_t)dlsym(g_x11_lib, "XFlush");
+    if (put && do_flush && g_x11_win && g_x11_gc) {
+        put(g_x11_dpy, g_x11_win, g_x11_gc, g_x11_img, 0, 0, 0, 0, (unsigned)w, (unsigned)h);
+        do_flush(g_x11_dpy);
+    }
+}
+
+/* 派发一个事件到 48 字节缓冲并调用 BS 回调 */
+static inline void hub_x11_dispatch(I32 type, I32 x, I32 y, I32 btn, I32 key, I32 w, I32 h) {
+    if (!x11_evt_cb) return;
+    unsigned char buf[48];
+    memset(buf, 0, sizeof buf);
+    *(I32 *)(buf + 0)  = type;
+    *(I32 *)(buf + 4)  = x;
+    *(I32 *)(buf + 8)  = y;
+    *(I32 *)(buf + 12) = btn;
+    *(I32 *)(buf + 16) = key;
+    *(I32 *)(buf + 20) = w;
+    *(I32 *)(buf + 24) = h;
+    ((void (*)(Ptr))x11_evt_cb)((Ptr)buf);
+}
+
+/* 泵一个事件: 返回 1=已派发, 0=无事件/忽略
+ * XEvent 字段偏移 (x86-64): type@0; 按键类 x@64 y@68 button/keycode@88;
+ * Expose x@40 y@44 w@48 h@52; Configure w@56 h@60; ClientMsg msg@40 data@56 */
+static inline I32 hub_x11_poll_event(void) {
+    if (!g_x11_dpy) return 0;
+    typedef int (*pend_t)(char *);
+    pend_t pending = (pend_t)dlsym(g_x11_lib, "XPending");
+    typedef void (*nexte_t)(char *, char *);
+    nexte_t next_e = (nexte_t)dlsym(g_x11_lib, "XNextEvent");
+    typedef long (*ksym_t)(char *, int);
+    ksym_t lookup_ks = (ksym_t)dlsym(g_x11_lib, "XLookupKeysym");
+    if (!pending || !next_e) return 0;
+    while (pending(g_x11_dpy) > 0) {
+        unsigned char ev[192];
+        memset(ev, 0, sizeof ev);
+        next_e(g_x11_dpy, ev);
+        I32 etype = *(I32 *)(ev + 0);
+        if (etype == 12) {            /* Expose → PAINT */
+            hub_x11_dispatch(1, 0, 0, 0, 0, g_x11_w, g_x11_h);
+            return 1;
+        }
+        if (etype == 6) {             /* MotionNotify → MOUSE_MOVE */
+            hub_x11_dispatch(2, *(I32 *)(ev + 64), *(I32 *)(ev + 68),
+                              0, 0, g_x11_w, g_x11_h);
+            return 1;
+        }
+        if (etype == 4 || etype == 5) {   /* ButtonPress / Release */
+            I32 bnum = *(I32 *)(ev + 88);
+            if (etype == 4 && (bnum == 4 || bnum == 5)) {
+                /* 滚轮简化为按键 'A'/'B' 下发 */
+                hub_x11_dispatch(5, *(I32 *)(ev + 64), *(I32 *)(ev + 68), 1,
+                                  bnum == 4 ? 65 : 66, g_x11_w, g_x11_h);
+            } else {
+                hub_x11_dispatch(etype == 4 ? 3 : 4,
+                                  *(I32 *)(ev + 64), *(I32 *)(ev + 68),
+                                  bnum <= 2 ? bnum : 0, 0, g_x11_w, g_x11_h);
+            }
+            return 1;
+        }
+        if (etype == 2) {             /* KeyPress → KEY_DOWN (+可打印 KEY_CHAR) */
+            long ks = lookup_ks ? lookup_ks(ev, 0) : 0;
+            hub_x11_dispatch(5, *(I32 *)(ev + 64), *(I32 *)(ev + 68), 0,
+                              (I32)(ks & 0xFF), g_x11_w, g_x11_h);
+            if (ks >= 32 && ks < 127) {
+                hub_x11_dispatch(6, *(I32 *)(ev + 64), *(I32 *)(ev + 68), 0,
+                                  (I32)ks, g_x11_w, g_x11_h);
+            }
+            return 1;
+        }
+        if (etype == 22) {            /* ConfigureNotify → RESIZE + PAINT */
+            I32 nw = *(I32 *)(ev + 56);
+            I32 nh = *(I32 *)(ev + 60);
+            if (nw > 0 && nh > 0 && (nw != g_x11_w || nh != g_x11_h)) {
+                typedef void (*di_t)(char *);
+                di_t destroy_img = (di_t)dlsym(g_x11_lib, "XDestroyImage");
+                typedef char *(*img_t)(char *, char *, unsigned, int, int, char *, unsigned, unsigned, int, int);
+                img_t mk_img = (img_t)dlsym(g_x11_lib, "XCreateImage");
+                typedef char *(*vis_t)(char *);
+                vis_t get_vis = (vis_t)dlsym(g_x11_lib, "XDefaultVisualOfScreen");
+                typedef int (*i1_t)(char *);
+                i1_t get_depth = (i1_t)dlsym(g_x11_lib, "XDefaultDepthOfScreen");
+                if (destroy_img && g_x11_img) destroy_img(g_x11_img);  /* 连旧缓冲释放 */
+                g_x11_pix = (unsigned char *)malloc((unsigned long long)nw * (unsigned long long)nh * 4u);
+                memset(g_x11_pix, 255, (unsigned long long)nw * (unsigned long long)nh * 4u);
+                g_x11_w = nw;
+                g_x11_h = nh;
+                g_x11_img = (mk_img && get_vis && get_depth && g_x11_pix)
+                    ? mk_img(g_x11_dpy, get_vis(g_x11_dpy),
+                             (unsigned)get_depth(g_x11_dpy), 2, 0,
+                             (char *)g_x11_pix, (unsigned)nw, (unsigned)nh, 32, 0)
+                    : NULL;
+                hub_x11_dispatch(7, 0, 0, 0, 0, nw, nh);
+                hub_x11_dispatch(1, 0, 0, 0, 0, nw, nh);
+                return 1;
+            }
+            continue;
+        }
+        if (etype == 33) {            /* ClientMessage → WM_DELETE_WINDOW → CLOSE */
+            if (*(unsigned long *)(ev + 40) == g_x11_proto_atom &&
+                *(unsigned long *)(ev + 56) == g_x11_del_atom) {
+                g_x11_should_close = 1;
+                hub_x11_dispatch(8, 0, 0, 0, 0, g_x11_w, g_x11_h);
+                return 1;
+            }
+            continue;
+        }
+        if (etype == 17) {            /* DestroyNotify → DESTROY */
+            g_x11_should_close = 1;
+            hub_x11_dispatch(9, 0, 0, 0, 0, g_x11_w, g_x11_h);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline void hub_x11_set_event_callback(Ptr fn) { x11_evt_cb = fn; }
+
+/* 阻塞消息循环: 泵事件; 空闲时调 idle_fn (~60fps); 关闭后返回 */
+static inline I32 hub_x11_message_loop(Ptr idle_fn) {
+    while (!g_x11_should_close && g_x11_dpy) {
+        I32 got = hub_x11_poll_event();
+        if (!got) {
+            if (idle_fn) ((void (*)())idle_fn)();
+            hub_sleep_us(16000);
+        }
+    }
+    return 0;
+}
+
+static inline void hub_x11_resize(I32 w, I32 h) {
+    if (!g_x11_dpy || !g_x11_win) return;
+    typedef int (*rsz_t)(char *, unsigned long, unsigned, unsigned);
+    rsz_t rs = (rsz_t)dlsym(g_x11_lib, "XResizeWindow");
+    if (rs) rs(g_x11_dpy, g_x11_win, (unsigned)w, (unsigned)h);
+}
+
+static inline void hub_x11_close(void) {
+    if (g_x11_dpy && g_x11_win) {
+        typedef int (*dw_t)(char *, unsigned long);
+        dw_t dw = (dw_t)dlsym(g_x11_lib, "XDestroyWindow");
+        if (dw) dw(g_x11_dpy, g_x11_win);
+    }
+    if (g_x11_dpy) {
+        typedef int (*cdt)(char *);
+        cdt cd = (cdt)dlsym(g_x11_lib, "XCloseDisplay");
+        if (cd) cd(g_x11_dpy);
+    }
+    free(g_x11_pix);
+    g_x11_pix = NULL;
+    g_x11_img = NULL;
+    g_x11_dpy = NULL;
+    g_x11_win = 0;
+    g_x11_should_close = 0;
+}
+
+/* 删除文件 */
+static inline I32 hub_unlink(char *path) {
+    return (I32)unlink(path);
+}
+
+/* ================================================================
+ * 网络 (BSD Socket)
+ * ================================================================ */
+
+/* 创建套接字 */
+static inline I32 hub_socket(int domain, int type, int protocol) {
+    return (I32)socket(domain, type, protocol);
+}
+
+/* 绑定地址 */
+#ifdef _WIN32
+typedef int socklen_t;
+#endif
+static inline I32 hub_bind(int sockfd, char *addr, U32 addrlen) {
+    return (I32)bind(sockfd, (const struct sockaddr *)addr, (socklen_t)addrlen);
+}
+
+/* 监听 */
+static inline I32 hub_listen(int sockfd, int backlog) {
+    return (I32)listen(sockfd, backlog);
+}
+
+/* 接受连接 */
+static inline I32 hub_accept(int sockfd, char *addr, char *addrlen) {
+    return (I32)accept(sockfd, (struct sockaddr *)addr, (socklen_t *)addrlen);
+}
+
+/* 连接 */
+static inline I32 hub_connect(int sockfd, char *addr, U32 addrlen) {
+    return (I32)connect(sockfd, (const struct sockaddr *)addr, (socklen_t)addrlen);
+}
+
+/* 带超时的 connect: 非阻塞连接 + poll 等待写就绪。
+ * 背景: 对黑洞地址 (防火墙 DROP / DNS sinkhole) 阻塞 connect 会挂起
+ * 数分钟, ws/http 客户端因此卡死。timeout_ms <= 0 时退化为阻塞语义。 */
+static inline I32 hub_connect_timeout(I32 sockfd, Ptr addr, U32 addrlen, I32 timeout_ms) {
+    if (timeout_ms <= 0) return hub_connect(sockfd, addr, addrlen);
+    int flags = fcntl(sockfd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+    int r = (int)connect(sockfd, (const struct sockaddr *)addr, (socklen_t)addrlen);
+    if (r == 0) { fcntl(sockfd, F_SETFL, flags); return 0; }
+    if (errno != EINPROGRESS) { fcntl(sockfd, F_SETFL, flags); return -1; }
+    struct pollfd pfd;
+    pfd.fd = sockfd; pfd.events = POLLOUT; pfd.revents = 0;
+    int pr = poll(&pfd, 1, timeout_ms);
+    int err = 0; socklen_t el = sizeof(err);
+    getsockopt(sockfd, SOL_SOCKET, SO_ERROR, &err, &el);
+    fcntl(sockfd, F_SETFL, flags);
+    if (pr <= 0 || err != 0) return -1;
+    return 0;
+}
+
+/* 发送 */
+static inline I32 hub_send(int sockfd, char *buf, U64 len, int flags) {
+    return (I32)send(sockfd, buf, (unsigned long long)len, flags);
+}
+
+/* 接收 */
+static inline I32 hub_recv(int sockfd, char *buf, U64 len, int flags) {
+    return (I32)recv(sockfd, buf, (unsigned long long)len, flags);
+}
+
+/* 关闭套接字 */
+static inline I32 hub_shutdown(int sockfd, int how) {
+    return (I32)shutdown(sockfd, how);
+}
+
+/* ================================================================
+ * 网络多路复用 (Linux epoll / macOS kqueue / Windows stub)
+ * ================================================================ */
+#if defined(__APPLE__)
+#include <sys/event.h>
+#include <sys/time.h>
+static inline I32 hub_sys_epoll_create1(int flags) {
+    (void)flags;
+    return (I32)kqueue();
+}
+static inline I32 hub_sys_epoll_ctl(int epfd, int op, int fd, char *event) {
+    (void)epfd; (void)op; (void)fd; (void)event;
+    return -1;  /* kqueue 使用 kevent 而非 epoll_ctl */
+}
+static inline I32 hub_sys_epoll_wait(int epfd, char *events, int maxevents, int timeout) {
+    (void)epfd; (void)events; (void)maxevents; (void)timeout;
+    return -1;  /* kqueue 使用 kevent 而非 epoll_wait */
+}
+static inline I32 hub_sys_pipe(char *fds) {
+    return (I32)pipe((int *)fds);
+}
+static inline I64 hub_sys_lseek(int fd, I64 offset, int whence) {
+    return (I64)lseek(fd, (off_t)offset, whence);
+}
+#elif !defined(_WIN32)
+#include <sys/epoll.h>
+static inline I32 hub_sys_epoll_create1(int flags) {
+    return (I32)epoll_create1(flags);
+}
+static inline I32 hub_sys_epoll_ctl(int epfd, int op, int fd, char *event) {
+    return (I32)epoll_ctl(epfd, op, fd, (struct epoll_event *)event);
+}
+static inline I32 hub_sys_epoll_wait(int epfd, char *events, int maxevents, int timeout) {
+    return (I32)epoll_wait(epfd, (struct epoll_event *)events, maxevents, timeout);
+}
+static inline I32 hub_sys_pipe(char *fds) {
+    return (I32)pipe((int *)fds);
+}
+static inline I64 hub_sys_lseek(int fd, I64 offset, int whence) {
+    return (I64)lseek(fd, (off_t)offset, whence);
+}
+#else
+static inline I32 hub_sys_epoll_create1(int flags) { (void)flags; return -1; }
+static inline I32 hub_sys_epoll_ctl(int epfd, int op, int fd, char *event) { (void)epfd; (void)op; (void)fd; (void)event; return -1; }
+static inline I32 hub_sys_epoll_wait(int epfd, char *events, int maxevents, int timeout) { (void)epfd; (void)events; (void)maxevents; (void)timeout; return -1; }
+static inline I32 hub_sys_pipe(char *fds) { (void)fds; return -1; }
+static inline I64 hub_sys_lseek(int fd, I64 offset, int whence) { (void)fd; (void)offset; (void)whence; return -1; }
+#endif
+
+/* 信号处理 (POSIX sigaction via Linux raw syscall) */
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+
+#else
+static inline I32 hub_sys_rt_sigaction(int signum, char *act, char *oldact, I64 sigsetsize) { (void)signum; (void)act; (void)oldact; (void)sigsetsize; return -1; }
+static inline I32 hub_sys_rt_sigprocmask(int how, char *set, char *oldset, I64 sigsetsize) { (void)how; (void)set; (void)oldset; (void)sigsetsize; return -1; }
+#endif
+
+/* ================================================================
+ * 内存映射
+ * ================================================================ */
+
+
+
+/* ================================================================
+ * 系统信息与查询
+ * ================================================================ */
+
+/* CPU 核心数 */
+#ifdef _WIN32
+static inline I32 hub_cpu_count(void) {
+    SYSTEM_INFO sysinfo;
+    GetSystemInfo(&sysinfo);
+    return (I32)sysinfo.dwNumberOfProcessors;
+}
+#else
+static inline I32 hub_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return (n > 0) ? (I32)n : 1;
+}
+#endif
+
+/* 页大小 */
+#ifdef _WIN32
+static inline I32 hub_page_size(void) {
+    SYSTEM_INFO sysinfo;
+    GetSystemInfo(&sysinfo);
+    return (I32)sysinfo.dwPageSize;
+}
+#else
+static inline I32 hub_page_size(void) {
+    long n = sysconf(_SC_PAGESIZE);
+    return (n > 0) ? (I32)n : 4096;
+}
+#endif
+
+/* 进程 RSS（驻留集大小，字节）— Linux: /proc/self/statm */
+static inline I64 hub_mem_rss(void) {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+        return (I64)pmc.WorkingSetSize;
+    return 0;
+#else
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    long pages = 0;
+    fscanf(f, "%ld", &pages);  /* total size in pages */
+    fclose(f);
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    return (I64)pages * ps;
+#endif
+}
+
+/* 进程虚拟内存总量（字节） */
+static inline I64 hub_mem_total(void) {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+        return (I64)pmc.PagefileUsage;
+    return 0;
+#else
+    FILE *f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    long total = 0, resident = 0;
+    fscanf(f, "%ld %ld", &total, &resident);
+    fclose(f);
+    long ps = sysconf(_SC_PAGESIZE);
+    if (ps <= 0) ps = 4096;
+    return (I64)total * ps;
+#endif
+}
+
+/* 获取工作目录 */
+static inline string hub_getcwd(void) {
+    char buf[4096];
+    if (getcwd(buf, sizeof(buf))) return hub_from_cstr(buf);
+    return hub_from_cstr("");
+}
+
+/* 可执行文件所在目录（跨平台配置定位: JSON 配置与 bshost/bslsp 同放 bin/）
+ * Linux: /proc/self/exe; macOS: _NSGetExecutablePath; 其余: argv[0] 回退 */
+static inline string hub_exe_dir(void) {
+    char buf[4096];
+    ssize_t n = 0;
+    buf[0] = '\0';
+#if defined(__linux__)
+    n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+#elif defined(__APPLE__)
+    extern int _NSGetExecutablePath(char *bufp, unsigned int *bufsz);
+    unsigned int sz = (unsigned int)sizeof(buf);
+    if (_NSGetExecutablePath(buf, &sz) == 0) n = (ssize_t)strlen(buf);
+#endif
+    if (n <= 0) {
+        if (_bscc_argv && _bscc_argv[0]) {
+            strncpy(buf, _bscc_argv[0], sizeof(buf) - 1);
+            buf[sizeof(buf) - 1] = '\0';
+            n = (ssize_t)strlen(buf);
+        }
+    }
+    if (n <= 0) return hub_from_cstr(".");
+    char *slash = strrchr(buf, '/');
+#if defined(_WIN32)
+    char *bs = strrchr(buf, '\\');
+    if (bs && (!slash || bs > slash)) slash = bs;
+#endif
+    if (!slash) return hub_from_cstr(".");
+    *slash = '\0';
+    return hub_from_cstr(buf[0] ? buf : ".");
+}
+
+/* 设置工作目录 */
+static inline I32 hub_chdir(char *path) {
+    return (I32)chdir(path);
+}
+
+
+
+/* ================================================================
+ * 网络扩展 (DNS, HTTP辅助, setsockopt)
+ * ================================================================ */
+
+/* DNS 解析 — 获取主机名的 IP 地址 */
+#ifdef _WIN32
+static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int r = getaddrinfo(name, NULL, &hints, &res);
+    if (r != 0) return -1;
+    struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+    inet_ntop(AF_INET, &sa->sin_addr, buf, (unsigned int)bufsize);
+    freeaddrinfo(res);
+    return 0;
+}
+#else
+static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int r = getaddrinfo(name, NULL, &hints, &res);
+    if (r != 0 || !res) return -1;
+    struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
+    inet_ntop(AF_INET, &sa->sin_addr, buf, (unsigned int)bufsize);
+    freeaddrinfo(res);
+    return 0;
+}
+
+/* getaddrinfo 简化版 */
+#ifdef _WIN32
+static inline I32 hub_resolve(char *host, char *port, char *result, U64 result_size) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    int r = getaddrinfo(host, port, &hints, &res);
+    if (r != 0) return -1;
+    struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+    memcpy(result, sin, result_size < sizeof(struct sockaddr_in) ? result_size : sizeof(struct sockaddr_in));
+    freeaddrinfo(res);
+    return 0;
+}
+#else
+static inline I32 hub_resolve(char *host, char *port, char *result, U64 result_size) {
+    struct addrinfo hints, *res = NULL;
+     memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int r = getaddrinfo(host, port, &hints, &res);
+    if (r != 0 || !res) return -1;
+    struct sockaddr_in *sin = (struct sockaddr_in *)res->ai_addr;
+    char *buf = (char *)result;
+    snprintf(buf, result_size, "%s", inet_ntoa(sin->sin_addr));
+    freeaddrinfo(res);
+    return 0;
+}
+#endif  /* 1347: #ifdef _WIN32 — hub_resolve */
+#endif  /* 1319: #ifdef _WIN32 — hub_gethostbyname */
+
+/* setsockopt */
+static inline I32 hub_setsockopt(int sockfd, int level, int optname, char *optval, U32 optlen) {
+    return (I32)setsockopt(sockfd, level, optname, optval, (socklen_t)optlen);
+}
+
+/* inet_addr — 字符串 IP 转网络字节序 */
+static inline U32 hub_inet_addr(char *cp) {
+    return (U32)inet_addr(cp);
+}
+
+
+
+
+
+/* ================================================================
+ * hub_srand / hub_rand — 随机数函数包装
+ * ================================================================ */
+
+static inline void hub_srand(unsigned int seed) {
+    srand(seed);
+}
+
+static inline int hub_rand(void) {
+    return rand();
+}
+
+/* ================================================================
+ * hub_fseek / hub_fprintf — 文件操作包装
+ * ================================================================ */
+
+static inline I32 hub_fseek(FileHandle f, I64 offset, I32 whence) {
+    if (!f) return -1;
+    return (I32)fseek((FILE*)f, offset, whence);
+}
+
+static inline I32 hub_fprintf(FileHandle f, char *fmt, ...) {
+    if (!f) return -1;
+    va_list args;
+    va_start(args, fmt);
+    I32 r = (I32)vfprintf((FILE*)f, fmt, args);
+    va_end(args);
+    return r;
+}
+
+/* ================================================================
+ * 宏别名已移除.
+ * codegen 直接输出 hub_* 名称, 不再需要宏重定向.
+ * 所有 runtime 函数统一使用 hub_ 前缀, 唯一来源.
+ * ================================================================ */
+
+/* ================================================================
+ * BS 辅助函数 — 供 BS 生成的 C 代码使用
+ * ================================================================ */
+
+/* Helper for BS-generated code: read a pointer from a raw buffer at given offset */
+static inline Ptr hub_ptr_read(Ptr buf, unsigned long long offset) {
+    Ptr result = NULL;
+    memcpy(&result, (const char*)buf + offset, sizeof(Ptr));
+    return result;
+}
+
+/* Helper for BS-generated code: read an I32 from a raw buffer at given offset */
+static inline I32 hub_i32_read(Ptr buf, unsigned long long offset) {
+    I32 result = 0;
+    memcpy(&result, (const char*)buf + offset, sizeof(I32));
+    return result;
+}
+
+/* Helper for BS-generated code: call a function pointer stored as Ptr */
+static inline void hub_ptr_call(Ptr fn) {
+    if (fn) {
+        ((void (*)(void))fn)();
+    }
+}
+
+/* Helper for BS-generated code: call a function pointer with one Ptr arg, returns Ptr */
+static inline Ptr hub_ptr_call1(Ptr fn, Ptr arg) {
+    if (!fn) return NULL;
+    return ((Ptr(*)(char *))fn)(arg);
+}
+
+/* FS helpers for lib/fs/fs.bs */
+#ifdef _WIN32
+#include <io.h>
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#include <dirent.h>
+#endif
+
+static inline I32 hub_stat(const char* path, Ptr buf) {
+#ifdef _WIN32
+    struct _stat st;
+    int ret = _stat(path, &st);
+#else
+    struct stat st;
+    int ret = stat(path, &st);
+#endif
+    if (ret != 0) return ret;
+    memcpy(buf, &st, sizeof(st));
+    return 0;
+}
+
+/* Platform-independent stat field accessors */
+static inline I64 hub_stat_get_size(Ptr buf) {
+#ifdef _WIN32
+    return (I64)((struct _stat*)buf)->st_size;
+#else
+    return (I64)((struct stat*)buf)->st_size;
+#endif
+}
+static inline U32 hub_stat_get_mode(Ptr buf) {
+#ifdef _WIN32
+    return (U32)((struct _stat*)buf)->st_mode;
+#else
+    return (U32)((struct stat*)buf)->st_mode;
+#endif
+}
+static inline I64 hub_stat_get_mtime(Ptr buf) {
+#ifdef _WIN32
+    return (I64)((struct _stat*)buf)->st_mtime;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    return (I64)((struct stat*)buf)->st_mtimespec.tv_sec;
+#else
+    return (I64)((struct stat*)buf)->st_mtim.tv_sec;
+#endif
+}
+
+/* Platform-independent signal wrapper */
+static inline I32 hub_bsd_signal(I32 sig, Ptr handler) {
+    signal(sig, (void(*)(int))handler);
+    return 0;
+}
+
+/* Platform-independent sigprocmask (POSIX only) */
+#ifndef _WIN32
+static inline I32 hub_bsd_sigprocmask(I32 how, I32 sig) {
+    sigset_t mask;
+    sigemptyset(&mask);
+    sigaddset(&mask, sig);
+    return sigprocmask(how, &mask, NULL);
+}
+#else
+static inline I32 hub_bsd_sigprocmask(I32 how, I32 sig) {
+    (void)how; (void)sig; return -1;
+}
+#endif
+
+static inline Bool hub_isatty(I32 fd) {
+#ifdef _WIN32
+    return (_isatty(fd) != 0) ? (Bool)1 : (Bool)0;
+#else
+    return (isatty(fd) != 0) ? (Bool)1 : (Bool)0;
+#endif
+}
+
+/* Platform-independent terminal raw mode (POSIX only) */
+#ifndef _WIN32
+static inline I32 hub_termios_raw_mode(I32 fd, Ptr save_buf) {
+    struct termios tio;
+    if (tcgetattr(fd, &tio) != 0) return -1;
+    if (save_buf) memcpy(save_buf, &tio, sizeof(tio));
+    struct termios raw = tio;
+    raw.c_iflag &= ~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.c_oflag &= ~OPOST;
+    raw.c_lflag &= ~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    raw.c_cflag &= ~(CSIZE | PARENB);
+    raw.c_cflag |= CS8;
+    raw.c_cc[VMIN] = 1;
+    raw.c_cc[VTIME] = 0;
+    return tcsetattr(fd, TCSANOW, &raw);
+}
+static inline I32 hub_termios_restore(I32 fd, Ptr save_buf) {
+    if (!save_buf) return -1;
+    struct termios *tio = (struct termios*)save_buf;
+    return tcsetattr(fd, TCSANOW, tio);
+}
+static inline void hub_term_set_raw(void) {
+    static char save_buf[sizeof(struct termios)];
+    hub_termios_raw_mode(0, save_buf);
+}
+#else
+static inline I32 hub_termios_raw_mode(I32 fd, Ptr save_buf) {
+    (void)fd; (void)save_buf; return -1;
+}
+static inline I32 hub_termios_restore(I32 fd, Ptr save_buf) {
+    (void)fd; (void)save_buf; return -1;
+}
+static inline void hub_term_set_raw(void) {}
+#endif
+static inline I32 hub_termios_set_baud(I32 fd, I32 baud_code) {
+#ifdef _WIN32
+    DCB dcb;
+    HANDLE h = (HANDLE)_get_osfhandle(fd);
+    GetCommState(h, &dcb);
+    dcb.BaudRate = baud_code;
+    SetCommState(h, &dcb);
+    return 0;
+#else
+    struct termios tio;
+    tcgetattr(fd, &tio);
+    cfsetispeed(&tio, baud_code);
+    cfsetospeed(&tio, baud_code);
+    tcsetattr(fd, TCSANOW, &tio);
+    return 0;
+#endif
+}
+
+/* 声明（非定义）：实际定义由 lib/ui/term.bs 提供。
+   若在此处保留 static inline 定义，导入 term.bs 的程序会因
+   “同一翻译单元内重复定义”而编译失败（见 testbscc158）。 */
+void hub_term_restore(void);
+
+static inline I32 hub_rename(const char* old_path, const char* new_path) {
+    return rename(old_path, new_path);
+}
+
+#ifdef _WIN32
+static inline Ptr hub_opendir(const char* path) {
+    /* Windows: use _findfirst/_findnext pattern */
+    char pattern[4096];
+    snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    char * handle = (char *)_findfirst(pattern, NULL);
+    if (handle == (char *)-1) return NULL;
+    return (Ptr)handle;
+}
+
+static inline Ptr hub_readdir(Ptr dir) {
+    if (!dir) return NULL;
+    static char name[4096];
+    _finddata_t fd;
+    if (_findnext((HANDLE)dir, &fd) != 0) return NULL;
+    snprintf(name, sizeof(name), "%s", fd.name);
+    return (Ptr)hub_strdup((Ptr)name);
+}
+
+static inline Ptr hub_dir_name(Ptr ent) {
+    return ent;
+}
+
+static inline I32 hub_dir_is_dir(Ptr ent) {
+    /* Placeholder: always returns 0 on Windows for simplicity */
+    return 0;
+}
+
+static inline void hub_closedir(Ptr dir) {
+    if (dir) _findclose((HANDLE)dir);
+}
+#else
+static inline Ptr hub_opendir(const char* path) {
+    return (Ptr)opendir(path);
+}
+
+static inline Ptr hub_readdir(Ptr dir) {
+    if (!dir) return NULL;
+    return (Ptr)readdir((DIR*)dir);
+}
+
+/* 读取目录项文件名（struct dirent.d_name 不在偏移 0，必须由此函数提取，切勿直接 hub_ptr_read_ptr(entry)） */
+static inline Ptr hub_dir_name(Ptr ent) {
+    if (!ent) return NULL;
+    struct dirent *de = (struct dirent*)ent;
+    return (Ptr)(de->d_name);
+}
+
+/* 判断目录项是否为子目录（基于 d_type；DT_UNKNOWN 视为非目录，避免误递归） */
+static inline I32 hub_dir_is_dir(Ptr ent) {
+    if (!ent) return 0;
+    struct dirent *de = (struct dirent*)ent;
+    if (de->d_type == DT_DIR) return 1;
+    return 0;
+}
+
+static inline void hub_closedir(Ptr dir) {
+    if (dir) closedir((DIR*)dir);
+}
+#endif
+
+/* ================================================================
+ * 共享内存 — POSIX shm 封装（需要 -lrt）
+ * ================================================================ */
+
+static inline I32 hub_sys_shm_open(char *name, I32 oflag, U32 mode) {
+#ifdef _WIN32
+    (void)name; (void)oflag; (void)mode; return -1;
+#else
+    return shm_open(name, oflag, mode);
+#endif
+}
+
+static inline I32 hub_sys_ftruncate(I32 fd, I64 length) {
+#ifdef _WIN32
+    (void)fd; (void)length; return -1;
+#else
+    return ftruncate(fd, length);
+#endif
+}
+
+static inline I32 hub_sys_shm_unlink(char *name) {
+#ifdef _WIN32
+    (void)name; return -1;
+#else
+    return shm_unlink(name);
+#endif
+}
+
+/* ================================================================
+ * libtcc 封装 — 直接链接 libtcc，避免 dlopen 问题
+ * BS 编译器生成的 C 代码调用 hub_tcc_* 函数
+ * 注意：仅在需要 JIT 编译时包含，普通 BS 程序不依赖 libtcc
+ * ================================================================ */
+#ifndef BSCC_NO_JIT
+
+#include <libtcc.h>
+
+static inline Ptr hub_tcc_new(void) {
+    return (Ptr)tcc_new();
+}
+
+static inline void hub_tcc_delete(Ptr s) {
+    if (s) tcc_delete((TCCState*)s);
+}
+
+static inline I32 hub_tcc_set_output_type(Ptr s, I32 output_type) {
+    return tcc_set_output_type((TCCState*)s, output_type);
+}
+
+static inline I32 hub_tcc_add_include_path(Ptr s, const char* pathname) {
+    return tcc_add_include_path((TCCState*)s, pathname);
+}
+
+static inline I32 hub_tcc_add_library(Ptr s, const char* libraryname) {
+    return tcc_add_library((TCCState*)s, libraryname);
+}
+
+static inline void hub_tcc_set_options(Ptr s, const char* options) {
+    tcc_set_options((TCCState*)s, options);
+}
+
+static inline I32 hub_tcc_add_file(Ptr s, const char* filename) {
+    return tcc_add_file((TCCState*)s, filename);
+}
+
+static inline I32 hub_tcc_relocate(Ptr s, I32 mode) {
+    return tcc_relocate((TCCState*)s, (void*)(long)mode);
+}
+
+static inline Ptr hub_tcc_get_symbol(Ptr s, const char* name) {
+    return (Ptr)tcc_get_symbol((TCCState*)s, name);
+}
+
+static inline I32 hub_tcc_call_main(Ptr fn) {
+    int argc = 1;
+    char *argv[] = {"bsjit", NULL};
+    if (!fn) return -1;
+    return ((int(*)(int, char**))fn)(argc, argv);
+}
+
+/* JIT 入口包装 bs_jit_entry 为无参函数（内部自备 argv） */
+static inline I32 hub_tcc_call_entry(Ptr fn) {
+    if (!fn) return -1;
+    return ((int(*)(void))fn)();
+}
+
+
+
+static inline I32 hub_tcc_compile_string(Ptr s, const char* buf) {
+    return tcc_compile_string((TCCState*)s, buf);
+}
+
+static inline I32 hub_tcc_output_file(Ptr s, const char* filename) {
+    return tcc_output_file((TCCState*)s, filename);
+}
+
+#endif /* BSCC_NO_JIT */
+
+
+/* ================================================================
+ * 函数指针调用辅助 — 支持多参数回调
+ * ================================================================ */
+
+static inline void hub_ptr_call_ptr(Ptr fn, Ptr arg) {
+    if (fn) ((void(*)(Ptr))fn)(arg);
+}
+
+static inline void hub_ptr_call_ptr_i32(Ptr fn, Ptr arg, I32 v) {
+    if (fn) ((void(*)(Ptr, I32))fn)(arg, v);
+}
+
+static inline I32 hub_ptr_call_i32_ptr(Ptr fn, Ptr arg) {
+    if (!fn) return 0;
+    return ((I32(*)(Ptr))fn)(arg);
+}
+
+static inline void hub_ptr_call_4(Ptr fn, I32 a1, Ptr a2, I32 a3, Ptr a4) {
+    if (fn) ((void(*)(I32, Ptr, I32, Ptr))fn)(a1, a2, a3, a4);
+}
+
+static inline Ptr hub_ptr_call4(Ptr fn, Ptr a1, Ptr a2, Ptr a3, Ptr a4) {
+    if (fn) return ((Ptr(*)(Ptr, Ptr, Ptr, Ptr))fn)(a1, a2, a3, a4);
+    return NULL;
+}
+
+static inline void hub_ptr_call_2(Ptr fn, I32 a1, Ptr a2) {
+    if (fn) ((void(*)(I32, Ptr))fn)(a1, a2);
+}
+
+
+/* ================================================================
+ * Win32 窗口系统 (Windows GUI 后端)
+ * ================================================================
+ * 仅在 Windows 平台编译。提供窗口注册、创建、消息循环、销毁
+ * 及基本 GDI 绘图封装。BS 代码通过 extern "C" 声明调用。
+ *
+ * 事件回调机制：
+ *   BS 代码通过 hub_win_set_event_callback 注册回调函数
+ *   运行时将事件数据填充到事件缓冲区并调用回调
+ *   事件缓冲区布局 (48 字节):
+ *     type:   I32 @ 0   (1=paint 2=mouse_move 3=mouse_down 4=mouse_up
+ *                        5=key_down 6=key_char 7=resize 8=close 9=destroy)
+ *     x:      I32 @ 4   (鼠标 X / 宽度)
+ *     y:      I32 @ 8   (鼠标 Y / 高度)
+ *     button: I32 @ 12  (0=left 1=right 2=middle)
+ *     key:    I32 @ 16  (按键码 / 字符)
+ *     width:  I32 @ 20  (窗口客户区宽度)
+ *     height: I32 @ 24  (窗口客户区高度)
+ *     hdc:    Ptr @ 32  (绘图上下文，仅 paint 事件有效)
+ *     hwnd:   Ptr @ 40  (窗口句柄)
+ * ================================================================ */
+
+#ifdef _WIN32
+
+/* 事件类型常量 */
+#define XWIN_EVT_PAINT       1
+#define XWIN_EVT_MOUSE_MOVE  2
+#define XWIN_EVT_MOUSE_DOWN  3
+#define XWIN_EVT_MOUSE_UP    4
+#define XWIN_EVT_KEY_DOWN    5
+#define XWIN_EVT_KEY_CHAR    6
+#define XWIN_EVT_RESIZE      7
+#define XWIN_EVT_CLOSE       8
+#define XWIN_EVT_DESTROY     9
+#define XWIN_EVT_MOUSE_WHEEL 10
+
+/* 鼠标按键常量 */
+#define XWIN_BTN_LEFT    0
+#define XWIN_BTN_RIGHT   1
+#define XWIN_BTN_MIDDLE  2
+
+/* 事件缓冲区大小 */
+#define XWIN_EVT_SIZE 48
+
+/* 全局事件回调函数指针 */
+static Ptr g_xwin_event_callback = NULL;
+
+/* 设置事件回调 — fn 签名为 void(Ptr evt_buf) */
+static inline void hub_win_set_event_callback(Ptr fn) {
+    g_xwin_event_callback = fn;
+}
+
+/* 填充事件缓冲区公共字段 (hwnd/width/height) */
+static inline void xwin_fill_common(char *buf, char *hwnd) {
+    RECT rc;
+    GetClientRect((HWND)hwnd, &rc);
+    *(I32*)((char*)buf + 20) = (I32)(rc.right - rc.left);
+    *(I32*)((char*)buf + 24) = (I32)(rc.bottom - rc.top);
+    *(Ptr*)((char*)buf + 40) = (Ptr)hwnd;
+}
+
+/* 派发事件到 BS 回调 */
+static inline void xwin_dispatch(I32 type, I32 x, I32 y, I32 button, I32 key, char *hdc, char *hwnd) {
+    if (!g_xwin_event_callback) return;
+    char buf[XWIN_EVT_SIZE];
+    memset(buf, 0, sizeof(buf));
+    *(I32*)(buf + 0)  = type;
+    *(I32*)(buf + 4)  = x;
+    *(I32*)(buf + 8)  = y;
+    *(I32*)(buf + 12) = button;
+    *(I32*)(buf + 16) = key;
+    *(Ptr*)(buf + 32) = (Ptr)hdc;
+    xwin_fill_common(buf, hwnd);
+    ((void(*)(Ptr))g_xwin_event_callback)((Ptr)buf);
+}
+
+/* 默认窗口过程 — 翻译 Windows 消息为 BS 事件 */
+static LRESULT CALLBACK xwin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            /* 阻止系统用背景画刷擦除窗口 — 我们在 WM_PAINT 中全量绘制 PPM */
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            xwin_dispatch(XWIN_EVT_PAINT, 0, 0, 0, 0, hdc, hwnd);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            I32 x = (I32)(short)LOWORD(lp);
+            I32 y = (I32)(short)HIWORD(lp);
+            I32 btn = XWIN_BTN_LEFT;
+            if (wp & MK_RBUTTON) btn = XWIN_BTN_RIGHT;
+            else if (wp & MK_MBUTTON) btn = XWIN_BTN_MIDDLE;
+            xwin_dispatch(XWIN_EVT_MOUSE_MOVE, x, y, btn, 0, NULL, hwnd);
+            return 0;
+        }
+        case WM_LBUTTONDOWN:
+            xwin_dispatch(XWIN_EVT_MOUSE_DOWN, (I32)(short)LOWORD(lp), (I32)(short)HIWORD(lp), XWIN_BTN_LEFT, 0, NULL, hwnd);
+            return 0;
+        case WM_RBUTTONDOWN:
+            xwin_dispatch(XWIN_EVT_MOUSE_DOWN, (I32)(short)LOWORD(lp), (I32)(short)HIWORD(lp), XWIN_BTN_RIGHT, 0, NULL, hwnd);
+            return 0;
+        case WM_MBUTTONDOWN:
+            xwin_dispatch(XWIN_EVT_MOUSE_DOWN, (I32)(short)LOWORD(lp), (I32)(short)HIWORD(lp), XWIN_BTN_MIDDLE, 0, NULL, hwnd);
+            return 0;
+        case WM_LBUTTONUP:
+            xwin_dispatch(XWIN_EVT_MOUSE_UP, (I32)(short)LOWORD(lp), (I32)(short)HIWORD(lp), XWIN_BTN_LEFT, 0, NULL, hwnd);
+            return 0;
+        case WM_RBUTTONUP:
+            xwin_dispatch(XWIN_EVT_MOUSE_UP, (I32)(short)LOWORD(lp), (I32)(short)HIWORD(lp), XWIN_BTN_RIGHT, 0, NULL, hwnd);
+            return 0;
+        case WM_MBUTTONUP:
+            xwin_dispatch(XWIN_EVT_MOUSE_UP, (I32)(short)LOWORD(lp), (I32)(short)HIWORD(lp), XWIN_BTN_MIDDLE, 0, NULL, hwnd);
+            return 0;
+        case WM_MOUSEWHEEL: {
+            /* wp 高位字 = wheel delta (WHEEL_DELTA=120), 低位字 = 修饰键 */
+            /* lp = 屏幕坐标, 需要转换为客户区坐标 */
+            I32 delta = (I32)(short)HIWORD(wp);
+            POINT pt;
+            pt.x = (LONG)(short)LOWORD(lp);
+            pt.y = (LONG)(short)HIWORD(lp);
+            ScreenToClient(hwnd, &pt);
+            /* delta > 0 向上滚 (key 为正), delta < 0 向下滚 (key 为负) */
+            xwin_dispatch(XWIN_EVT_MOUSE_WHEEL, (I32)pt.x, (I32)pt.y, 0, delta, NULL, hwnd);
+            return 0;
+        }
+        case WM_KEYDOWN:
+            xwin_dispatch(XWIN_EVT_KEY_DOWN, 0, 0, 0, (I32)wp, NULL, hwnd);
+            return 0;
+        case WM_CHAR:
+            xwin_dispatch(XWIN_EVT_KEY_CHAR, 0, 0, 0, (I32)wp, NULL, hwnd);
+            return 0;
+        case WM_SIZE:
+            xwin_dispatch(XWIN_EVT_RESIZE, (I32)LOWORD(lp), (I32)HIWORD(lp), 0, 0, NULL, hwnd);
+            return 0;
+        case WM_CLOSE:
+            xwin_dispatch(XWIN_EVT_CLOSE, 0, 0, 0, 0, NULL, hwnd);
+            DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY:
+            xwin_dispatch(XWIN_EVT_DESTROY, 0, 0, 0, 0, NULL, hwnd);
+            PostQuitMessage(0);
+            return 0;
+        default:
+            return DefWindowProcA(hwnd, msg, wp, lp);
+    }
+}
+
+/* 注册窗口类 — 返回 0 成功，非 0 失败 */
+static inline I32 hub_win_init(void) {
+    WNDCLASSEXA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.cbSize = sizeof(WNDCLASSEXA);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = xwin_wnd_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.hCursor = LoadCursorA(NULL, IDC_ARROW);
+    wc.hbrBackground = NULL;  /* 不自动擦除背景，WM_PAINT 全量绘制 */
+    wc.lpszClassName = "ByteStreamWindow";
+    if (!RegisterClassExA(&wc)) {
+        DWORD err = GetLastError();
+        if (err != ERROR_CLASS_ALREADY_EXISTS) return (I32)err;
+    }
+    return 0;
+}
+
+/* 创建窗口 — 返回窗口句柄 (Ptr)，失败返回 null */
+static inline Ptr hub_win_create(char *title, I32 w, I32 h) {
+    RECT rc = { 0, 0, w, h };
+    AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    I32 real_w = rc.right - rc.left;
+    I32 real_h = rc.bottom - rc.top;
+    HWND hwnd = CreateWindowExA(
+        0,
+        "ByteStreamWindow",
+        title ? title : "ByteStream",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        real_w, real_h,
+        NULL, NULL, GetModuleHandleA(NULL), NULL
+    );
+    return (Ptr)hwnd;
+}
+
+/* 显示窗口 */
+static inline void hub_win_show(Ptr hwnd) {
+    if (!hwnd) return;
+    ShowWindow((HWND)hwnd, SW_SHOWNORMAL);
+    UpdateWindow((HWND)hwnd);
+}
+
+/* 触发重绘 (异步，经 WM_PAINT) */
+static inline void hub_win_invalidate(Ptr hwnd) {
+    if (!hwnd) return;
+    InvalidateRect((HWND)hwnd, NULL, FALSE);  /* FALSE: 不擦除背景，WM_PAINT 全量绘制 */
+}
+
+/* 获取窗口客户区 DC (主动绘制用，用完必须 hub_win_release_dc) */
+static inline Ptr hub_win_get_dc(Ptr hwnd) {
+    if (!hwnd) return NULL;
+    return (Ptr)GetDC((HWND)hwnd);
+}
+
+/* 释放 DC */
+static inline void hub_win_release_dc(Ptr hwnd, Ptr hdc) {
+    if (!hwnd || !hdc) return;
+    ReleaseDC((HWND)hwnd, (HDC)hdc);
+}
+
+/* 销毁窗口 */
+static inline void hub_win_destroy(Ptr hwnd) {
+    if (!hwnd) return;
+    DestroyWindow((HWND)hwnd);
+}
+
+/* 退出消息循环 */
+static inline void hub_win_quit(I32 code) {
+    PostQuitMessage((int)code);
+}
+
+/* 消息循环 — 阻塞直到窗口销毁。
+ * idle_callback 可为 null；若非空则在无消息时被周期调用。
+ * 返回 WM_QUIT 的退出码。 */
+static inline I32 hub_win_message_loop(Ptr idle_callback) {
+    MSG msg;
+    while (1) {
+        if (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) return (I32)msg.wParam;
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        } else {
+            if (idle_callback) {
+                ((void(*)(void))idle_callback)();
+            } else {
+                WaitMessage();
+            }
+        }
+    }
+}
+
+/* ================================================================
+ * GDI 绘图封装
+ * ================================================================ */
+
+/* 设置像素 */
+static inline void hub_gdi_set_pixel(Ptr hdc, I32 x, I32 y, U8 r, U8 g, U8 b) {
+    if (!hdc) return;
+    SetPixel((HDC)hdc, x, y, RGB(r, g, b));
+}
+
+/* 填充矩形 */
+static inline void hub_gdi_fill_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) {
+    if (!hdc || w <= 0 || h <= 0) return;
+    HBRUSH brush = CreateSolidBrush(RGB(r, g, b));
+    RECT rc;
+    rc.left = x;
+    rc.top = y;
+    rc.right = x + w;
+    rc.bottom = y + h;
+    FillRect((HDC)hdc, &rc, brush);
+    DeleteObject(brush);
+}
+
+/* 绘制矩形边框 */
+static inline void hub_gdi_draw_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) {
+    if (!hdc || w <= 0 || h <= 0) return;
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(r, g, b));
+    HPEN old = (HPEN)SelectObject((HDC)hdc, pen);
+    HBRUSH brush = (HBRUSH)GetStockObject(NULL_BRUSH);
+    HBRUSH old_b = (HBRUSH)SelectObject((HDC)hdc, brush);
+    Rectangle((HDC)hdc, x, y, x + w, y + h);
+    SelectObject((HDC)hdc, old);
+    SelectObject((HDC)hdc, old_b);
+    DeleteObject(pen);
+}
+
+/* 绘制直线 */
+static inline void hub_gdi_draw_line(Ptr hdc, I32 x1, I32 y1, I32 x2, I32 y2, U8 r, U8 g, U8 b) {
+    if (!hdc) return;
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(r, g, b));
+    HPEN old = (HPEN)SelectObject((HDC)hdc, pen);
+    MoveToEx((HDC)hdc, x1, y1, NULL);
+    LineTo((HDC)hdc, x2, y2);
+    SelectObject((HDC)hdc, old);
+    DeleteObject(pen);
+}
+
+/* 绘制文本 (使用默认字体) */
+static inline void hub_gdi_draw_text(Ptr hdc, I32 x, I32 y, char *text, U8 r, U8 g, U8 b) {
+    if (!hdc || !text) return;
+    COLORREF old_fg = SetTextColor((HDC)hdc, RGB(r, g, b));
+    COLORREF old_bg = SetBkColor((HDC)hdc, RGB(255, 255, 255));
+    SetBkMode((HDC)hdc, TRANSPARENT);
+    SIZE sz;
+    GetTextExtentPoint32A((HDC)hdc, text, (int)strlen(text), &sz);
+    TextOutA((HDC)hdc, x, y, text, (int)strlen(text));
+    (void)old_bg;
+    (void)old_fg;
+    (void)sz;
+}
+
+/* 绘制文本 (指定背景色) */
+static inline void hub_gdi_draw_text_bg(Ptr hdc, I32 x, I32 y, char *text, U8 fr, U8 fg, U8 fb, U8 br, U8 bg, U8 bb) {
+    if (!hdc || !text) return;
+    SetTextColor((HDC)hdc, RGB(fr, fg, fb));
+    SetBkColor((HDC)hdc, RGB(br, bg, bb));
+    SetBkMode((HDC)hdc, OPAQUE);
+    TextOutA((HDC)hdc, x, y, text, (int)strlen(text));
+}
+
+/* 获取窗口客户区尺寸 */
+static inline void hub_win_get_client_size(Ptr hwnd, I32 *w, I32 *h) {
+    if (!hwnd) { if (w) *w = 0; if (h) *h = 0; return; }
+    RECT rc;
+    GetClientRect((HWND)hwnd, &rc);
+    if (w) *w = (I32)(rc.right - rc.left);
+    if (h) *h = (I32)(rc.bottom - rc.top);
+}
+
+/* 设置窗口标题 */
+static inline void hub_win_set_title(Ptr hwnd, char *title) {
+    if (!hwnd || !title) return;
+    SetWindowTextA((HWND)hwnd, title);
+}
+
+/* 将 RGB 像素数据 (PPM 格式: R,G,B,R,G,B,...) 拷贝到 GDI 设备上下文。
+ * 自动交换 R/B 通道以匹配 Windows DIB 的 BGR 字节序。
+ * 使用 StretchDIBits 实现高效整块复制。 */
+static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgb_data) {
+    if (!hdc || !rgb_data || w <= 0 || h <= 0) return;
+    I32 pixel_count = w * h;
+    U8 *src = (U8*)rgb_data;
+    /* 预分配转换缓冲 (按需扩展，避免每帧 malloc/free) */
+    static U8 *s_bgr_buf = NULL;
+    static I32 s_bgr_cap = 0;
+    I32 need = pixel_count * 3;
+    if (need > s_bgr_cap) {
+        if (s_bgr_buf) free(s_bgr_buf);
+        s_bgr_buf = (U8*)malloc((unsigned long long)need);
+        s_bgr_cap = need;
+        if (!s_bgr_buf) { s_bgr_cap = 0; return; }
+    }
+    U8 *tmp = s_bgr_buf;
+    for (I32 i = 0; i < pixel_count; i++) {
+        tmp[i * 3 + 0] = src[i * 3 + 2];  /* B = src.R */
+        tmp[i * 3 + 1] = src[i * 3 + 1];  /* G = src.G */
+        tmp[i * 3 + 2] = src[i * 3 + 0];  /* R = src.B */
+    }
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;  /* 负值 = 自顶向下 */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 24;
+    bi.bmiHeader.biCompression = BI_RGB;
+    /* 双缓冲: 先画到内存DC，再 BitBlt 到窗口DC (原子操作，彻底消除闪烁) */
+    HDC win_dc = (HDC)hdc;
+    HDC mem_dc = CreateCompatibleDC(win_dc);
+    HBITMAP mem_bmp = CreateCompatibleBitmap(win_dc, w, h);
+    HBITMAP old_bmp = (HBITMAP)SelectObject(mem_dc, mem_bmp);
+    SetDIBitsToDevice(mem_dc, dst_x, dst_y, w, h, 0, 0, 0, h, tmp, &bi, DIB_RGB_COLORS);
+    BitBlt(win_dc, dst_x, dst_y, w, h, mem_dc, dst_x, dst_y, SRCCOPY);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(mem_bmp);
+    DeleteDC(mem_dc);
+}
+
+#else
+/* 非 Windows 平台 — 提供空实现避免链接错误 */
+
+static inline I32 hub_win_init(void) { return -1; }
+static inline Ptr hub_win_create(char *title, I32 w, I32 h) { (void)title; (void)w; (void)h; return NULL; }
+static inline void hub_win_show(Ptr hwnd) { (void)hwnd; }
+static inline void hub_win_invalidate(Ptr hwnd) { (void)hwnd; }
+static inline Ptr hub_win_get_dc(Ptr hwnd) { (void)hwnd; return NULL; }
+static inline void hub_win_release_dc(Ptr hwnd, Ptr hdc) { (void)hwnd; (void)hdc; }
+static inline void hub_win_destroy(Ptr hwnd) { (void)hwnd; }
+static inline void hub_win_quit(I32 code) { (void)code; }
+static inline I32 hub_win_message_loop(Ptr idle_callback) { (void)idle_callback; return 0; }
+static inline void hub_win_set_event_callback(Ptr fn) { (void)fn; }
+static inline void hub_win_get_client_size(Ptr hwnd, I32 *w, I32 *h) { (void)hwnd; if (w) *w = 0; if (h) *h = 0; }
+static inline void hub_win_set_title(Ptr hwnd, char *title) { (void)hwnd; (void)title; }
+static inline void hub_gdi_set_pixel(Ptr hdc, I32 x, I32 y, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)r; (void)g; (void)b; }
+static inline void hub_gdi_fill_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; }
+static inline void hub_gdi_draw_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; }
+static inline void hub_gdi_draw_line(Ptr hdc, I32 x1, I32 y1, I32 x2, I32 y2, U8 r, U8 g, U8 b) { (void)hdc; (void)x1; (void)y1; (void)x2; (void)y2; (void)r; (void)g; (void)b; }
+static inline void hub_gdi_draw_text(Ptr hdc, I32 x, I32 y, char *text, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)text; (void)r; (void)g; (void)b; }
+static inline void hub_gdi_draw_text_bg(Ptr hdc, I32 x, I32 y, char *text, U8 fr, U8 fg, U8 fb, U8 br, U8 bg, U8 bb) { (void)hdc; (void)x; (void)y; (void)text; (void)fr; (void)fg; (void)fb; (void)br; (void)bg; (void)bb; }
+static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgb_data) { (void)hdc; (void)dst_x; (void)dst_y; (void)w; (void)h; (void)rgb_data; }
+
+#define XWIN_EVT_PAINT       1
+#define XWIN_EVT_MOUSE_MOVE  2
+#define XWIN_EVT_MOUSE_DOWN  3
+#define XWIN_EVT_MOUSE_UP    4
+#define XWIN_EVT_KEY_DOWN    5
+#define XWIN_EVT_KEY_CHAR    6
+#define XWIN_EVT_RESIZE      7
+#define XWIN_EVT_CLOSE       8
+#define XWIN_EVT_DESTROY     9
+#define XWIN_EVT_MOUSE_WHEEL 10
+
+#define XWIN_BTN_LEFT    0
+#define XWIN_BTN_RIGHT   1
+#define XWIN_BTN_MIDDLE  2
+
+#define XWIN_EVT_SIZE 48
+
+#endif /* _WIN32 */
+
+/* ================================================================
+ * SIMD 加速像素操作 — CPU 软渲染热路径
+ * ================================================================
+ * 设计约束：
+ *   - 所有输出必须位一致（SIMD 路径和标量路径结果逐字节相同）
+ *   - 无 SIMD 时自动回退标量路径（不依赖任何编译器选项）
+ *   - 所有指针参数来自 BS 的 Ptr = char *，由 BS 侧做边界检查
+ *
+ * 平台检测：
+ *   - _M_X64 / __x86_64__ / _M_IX86 / __i386__  启用 SSE2
+ *   - __ARM_NEON / _M_ARM64 / __aarch64__       启用 NEON
+ *   - 其他编译器 / 无匹配                        纯标量回退
+ * ================================================================ */
+
+/*
+ * 仅在 GCC / Clang / MSVC 下启用 SIMD intrinsic 头 (emmintrin.h / arm_neon.h)。
+ * TCC 不自带这些头文件，且 BS 编译期通过 TCC 即时编译，因此 TCC 下统一走标量回退。
+ * 生成独立 C 文件再由 GCC/Clang/MinGW 编译时可正常启用 SIMD。
+ */
+#if (defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+  #define BSCC_SIMD_SSE2 1
+  #include <emmintrin.h>
+#elif (defined(__ARM_NEON) || defined(_M_ARM64) || defined(__aarch64__)) && \
+      (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+  #define BSCC_SIMD_NEON 1
+  #include <arm_neon.h>
+#else
+  #define BSCC_SIMD_NONE 1
+#endif
+
+/* ----------------------------------------------------------------
+
+
+/* ----------------------------------------------------------------
+
+
+/* ----------------------------------------------------------------
+
+
+/* ----------------------------------------------------------------
+
+
+/* ----------------------------------------------------------------
+
+
+/* ================================================================
+ * 剪贴板封装 (Windows: OpenClipboard/GetClipboardData)
+ * ================================================================ */
+
+/* 读取系统剪贴板文本到调用方提供的缓冲区，返回实际写入长度(不含\0)。
+ * 当 buf==null 或 cap<=0 时仅返回所需长度，不写入。
+ * 失败或剪贴板非文本时返回 0。 */
+static inline I32 hub_clip_get_text(char* buf, I32 cap) {
+#ifdef _WIN32
+    if (!OpenClipboard(NULL)) return 0;
+    HANDLE h = GetClipboardData(CF_TEXT);
+    if (h == NULL) { CloseClipboard(); return 0; }
+    char *src = (char *)GlobalLock(h);
+    if (src == NULL) { CloseClipboard(); return 0; }
+    I32 len = (I32)strlen(src);
+    if (buf != NULL && cap > 0) {
+        char *dst = (char *)buf;
+        I32 n = len < cap - 1 ? len : cap - 1;
+        memcpy(dst, src, n);
+        dst[n] = '\0';
+        len = n;
+    }
+    GlobalUnlock(h);
+    CloseClipboard();
+    return len;
+#else
+    (void)buf; (void)cap;
+    return 0;
+#endif
+}
+
+/* 将文本写入系统剪贴板，成功返回 1，失败返回 0。
+ * text 必须以 \0 结尾。 */
+static inline I32 hub_clip_set_text(char* text) {
+    if (text == NULL) return 0;
+#ifdef _WIN32
+    char *src = (char *)text;
+    I32 len = (I32)strlen(src);
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)(len + 1));
+    if (h == NULL) return 0;
+    char *dst = (char *)GlobalLock(h);
+    if (dst == NULL) { GlobalFree(h); return 0; }
+    memcpy(dst, src, len + 1);
+    GlobalUnlock(h);
+    if (!OpenClipboard(NULL)) { GlobalFree(h); return 0; }
+    EmptyClipboard();
+    SetClipboardData(CF_TEXT, h);
+    CloseClipboard();
+    return 1;
+#else
+    (void)text;
+    return 0;
+#endif
+}
+
+/* ---- 补齐: 从编译缓存提取的原始运行时实现 (2026-09-04) ---- */
+int when_neg_i(bool b) {
+    if (b) {
+                {
+            int __bs_ret_92 = 1;
+            return __bs_ret_92;
+        }
+    }
+        {
+        int __bs_ret_93 = 0;
+        return __bs_ret_93;
+    }
+}
+int when_pos(int v) {
+    if ((v > 0)) {
+                {
+            int __bs_ret_94 = v;
+            return __bs_ret_94;
+        }
+    }
+        {
+        int __bs_ret_95 = 0;
+        return __bs_ret_95;
+    }
+}
+
+unsigned const char _HEXDIGITS[16] = "0123456789abcdef";
+int _u64_to_dec(unsigned long long v, char* buf) {
+    if ((v == 0)) {
+        hub_ptr_write_u8(buf, 48);
+                {
+            int __bs_ret_0 = 1;
+            return __bs_ret_0;
+        }
+    }
+    char* tmpbuf = hub_alloc(24);
+    int n = 0;
+    for (;;) {
+        unsigned int d = (unsigned int)((v % 10));
+        hub_ptr_write_u8(hub_ptr_add(tmpbuf, n), (unsigned char)((48 + d)));
+        n = (n + 1);
+        v = (v / 10);
+        if ((v == 0)) {
+            break;
+        }
+    }
+    int i = 0;
+    for (;;) {
+        if ((i >= n)) {
+            break;
+        }
+        unsigned char c = hub_ptr_read_u8(hub_ptr_add(tmpbuf, ((n - 1) - i)));
+        hub_ptr_write_u8(hub_ptr_add(buf, i), c);
+        i = (i + 1);
+    }
+        {
+        int __bs_ret_1 = n;
+        return __bs_ret_1;
+    }
+}
+
+int _i64_to_dec(long long v, char* buf) {
+    int pos = 0;
+    if ((v < 0)) {
+        hub_ptr_write_u8(buf, 45);
+        pos = 1;
+        v = (0 - v);
+    }
+    int n = _u64_to_dec((unsigned long long)(v), hub_ptr_add(buf, pos));
+        {
+        int __bs_ret_2 = (pos + n);
+        return __bs_ret_2;
+    }
+}
+
+int _u64_to_hex(unsigned long long v, char* buf) {
+    if ((v == 0)) {
+        hub_ptr_write_u8(buf, 48);
+                {
+            int __bs_ret_3 = 1;
+            return __bs_ret_3;
+        }
+    }
+    char* tmpbuf = hub_alloc(20);
+    int n = 0;
+    for (;;) {
+        unsigned int d = (unsigned int)((v % 16));
+        unsigned int c = (unsigned int)((48 + d));
+        if ((d >= 10)) {
+            c = (unsigned int)((87 + d));
+        }
+        hub_ptr_write_u8(hub_ptr_add(tmpbuf, n), (unsigned char)(c));
+        n = (n + 1);
+        v = (v / 16);
+        if ((v == 0)) {
+            break;
+        }
+    }
+    int i = 0;
+    for (;;) {
+        if ((i >= n)) {
+            break;
+        }
+        unsigned char c2 = hub_ptr_read_u8(hub_ptr_add(tmpbuf, ((n - 1) - i)));
+        hub_ptr_write_u8(hub_ptr_add(buf, i), c2);
+        i = (i + 1);
+    }
+        {
+        int __bs_ret_4 = n;
+        return __bs_ret_4;
+    }
+}
+
+char* hub_string(int val) {
+    char* buf = hub_alloc(32);
+    if ((buf == NULL)) {
+                {
+            char* __bs_ret_5 = NULL;
+            return __bs_ret_5;
+        }
+    }
+    int n = _i64_to_dec((long long)(val), buf);
+    hub_ptr_write_u8(hub_ptr_add(buf, n), 0);
+        {
+        char* __bs_ret_6 = hub_from_cstr((char*)(buf));
+        return __bs_ret_6;
+    }
+}
+
+char* hub_string64(long long val) {
+    char* buf = hub_alloc(32);
+    if ((buf == NULL)) {
+                {
+            char* __bs_ret_7 = NULL;
+            return __bs_ret_7;
+        }
+    }
+    int n = _i64_to_dec(val, buf);
+    hub_ptr_write_u8(hub_ptr_add(buf, n), 0);
+        {
+        char* __bs_ret_8 = hub_from_cstr((char*)(buf));
+        return __bs_ret_8;
+    }
+}
+
+char* hub_string_u32(unsigned int val) {
+    char* buf = hub_alloc(32);
+    if ((buf == NULL)) {
+                {
+            char* __bs_ret_9 = NULL;
+            return __bs_ret_9;
+        }
+    }
+    int n = _u64_to_dec((unsigned long long)(val), buf);
+    hub_ptr_write_u8(hub_ptr_add(buf, n), 0);
+        {
+        char* __bs_ret_10 = hub_from_cstr((char*)(buf));
+        return __bs_ret_10;
+    }
+}
+
+char* hub_string_u64(unsigned long long val) {
+    char* buf = hub_alloc(32);
+    if ((buf == NULL)) {
+                {
+            char* __bs_ret_11 = NULL;
+            return __bs_ret_11;
+        }
+    }
+    int n = _u64_to_dec(val, buf);
+    hub_ptr_write_u8(hub_ptr_add(buf, n), 0);
+        {
+        char* __bs_ret_12 = hub_from_cstr((char*)(buf));
+        return __bs_ret_12;
+    }
+}
+
+
+char* hub_string64_hex(long long val) {
+    char* buf = hub_alloc(20);
+    if ((buf == NULL)) {
+                {
+            char* __bs_ret_15 = NULL;
+            return __bs_ret_15;
+        }
+    }
+    int n = _u64_to_hex((unsigned long long)(val), buf);
+    hub_ptr_write_u8(hub_ptr_add(buf, n), 0);
+        {
+        char* __bs_ret_16 = hub_from_cstr((char*)(buf));
+        return __bs_ret_16;
+    }
+}
+
+
+char* hub_string_bool(bool val) {
+    char* buf = hub_alloc(7);
+    if ((buf == NULL)) {
+                {
+            char* __bs_ret_19 = NULL;
+            return __bs_ret_19;
+        }
+    }
+    if (val) {
+        hub_memcpy(buf, (char*)("true"), (unsigned long long)(5));
+    } else {
+        hub_memcpy(buf, (char*)("false"), (unsigned long long)(6));
+    }
+        {
+        char* __bs_ret_20 = hub_from_cstr((char*)(buf));
+        return __bs_ret_20;
+    }
+}
+
+int _scan_base0(char* s, char* out_val, char* out_neg) {
+    if ((s == NULL)) {
+                {
+            int __bs_ret_21 = 0;
+            return __bs_ret_21;
+        }
+    }
+    int slen = hub_bytes(s);
+    int i = 0;
+    for (;;) {
+        if ((i >= slen)) {
+            break;
+        }
+        int c0 = (int)(hub_ptr_read_u8(hub_ptr_add((char*)(s), i)));
+        if (((c0 == 32) || ((c0 >= 9) && (c0 <= 13)))) {
+            i = (i + 1);
+            continue;
+        }
+        break;
+    }
+    bool neg = false;
+    if ((i < slen)) {
+        unsigned char cs = hub_ptr_read_u8(hub_ptr_add((char*)(s), i));
+        if ((cs == 43)) {
+            i = (i + 1);
+        } else if ((cs == 45)) {
+            neg = true;
+            i = (i + 1);
+        }
+    }
+    unsigned int base = 10;
+    int digits_start = i;
+    if ((i < slen)) {
+        unsigned char c1 = hub_ptr_read_u8(hub_ptr_add((char*)(s), i));
+        if ((c1 == 48)) {
+            digits_start = i;
+            if (((i + 1) < slen)) {
+                unsigned char c2 = hub_ptr_read_u8(hub_ptr_add((char*)(s), (i + 1)));
+                if (((c2 == 120) || (c2 == 88))) {
+                    if (((i + 2) < slen)) {
+                        unsigned char c3 = hub_ptr_read_u8(hub_ptr_add((char*)(s), (i + 2)));
+                        bool is_h = ((((c3 >= 48) && (c3 <= 57)) || ((c3 >= 97) && (c3 <= 102))) || ((c3 >= 65) && (c3 <= 70)));
+                        if (is_h) {
+                            base = (unsigned int)(16);
+                            i = (i + 2);
+                            digits_start = i;
+                        }
+                    }
+                } else {
+                    base = (unsigned int)(8);
+                }
+            }
+        }
+    }
+    bool any = false;
+    unsigned long long acc = 0;
+    for (;;) {
+        if ((i >= slen)) {
+            break;
+        }
+        unsigned char cd = hub_ptr_read_u8(hub_ptr_add((char*)(s), i));
+        unsigned int dv = 999;
+        if (((cd >= 48) && (cd <= 57))) {
+            dv = (unsigned int)((cd - 48));
+        } else if (((cd >= 97) && (cd <= 122))) {
+            dv = (unsigned int)((cd - 87));
+        } else if (((cd >= 65) && (cd <= 90))) {
+            dv = (unsigned int)((cd - 55));
+        }
+        if ((dv >= base)) {
+            break;
+        }
+        any = true;
+        acc = ((acc * (unsigned long long)(base)) + (unsigned long long)(dv));
+        i = (i + 1);
+    }
+    if ((any == false)) {
+        if (((digits_start > 0) || (i == 0))) {
+                        {
+                int __bs_ret_22 = 0;
+                return __bs_ret_22;
+            }
+        }
+        acc = (unsigned long long)(0);
+        i = (int)((digits_start + 1));
+        hub_ptr_write_u64(out_val, 0);
+        if (neg) {
+            hub_ptr_write_u8(out_neg, 1);
+        } else {
+            hub_ptr_write_u8(out_neg, 0);
+        }
+                {
+            int __bs_ret_23 = i;
+            return __bs_ret_23;
+        }
+    }
+    hub_ptr_write_u64(out_val, acc);
+    if (neg) {
+        hub_ptr_write_u8(out_neg, 1);
+    } else {
+        hub_ptr_write_u8(out_neg, 0);
+    }
+        {
+        int __bs_ret_24 = i;
+        return __bs_ret_24;
+    }
+}
+
+unsigned int hub_u32(char* s) {
+    char* vb = hub_alloc(8);
+    char* nb = hub_alloc(1);
+    int _u = _scan_base0(s, vb, nb);
+    unsigned long long uv = hub_ptr_read_u64(vb);
+    if ((hub_ptr_read_u8(nb) == 1)) {
+        uv = (0 - uv);
+    }
+        {
+        unsigned int __bs_ret_33 = (unsigned int)(uv);
+        return __bs_ret_33;
+    }
+}
+
+unsigned long long hub_u64(char* s) {
+    char* vb = hub_alloc(8);
+    char* nb = hub_alloc(1);
+    int _u = _scan_base0(s, vb, nb);
+    unsigned long long uv = hub_ptr_read_u64(vb);
+    if ((hub_ptr_read_u8(nb) == 1)) {
+        uv = (0 - uv);
+    }
+        {
+        unsigned long long __bs_ret_34 = uv;
+        return __bs_ret_34;
+    }
+}
+
+unsigned short hub_bswap16(unsigned short v) {
+    unsigned short hi = (unsigned short)((v >> 8));
+    unsigned short lo = (unsigned short)(((unsigned short)(v) << 8));
+        {
+        unsigned short __bs_ret_53 = (unsigned short)((hi | lo));
+        return __bs_ret_53;
+    }
+}
+
+unsigned int hub_bswap32(unsigned int v) {
+    v = (((v & 0x00FF00FF) << 8) | ((v >> 8) & 0x00FF00FF));
+        {
+        unsigned int __bs_ret_54 = ((v << 16) | (v >> 16));
+        return __bs_ret_54;
+    }
+}
+
+int hub_clz(unsigned int v) {
+    if ((v == 0)) {
+                {
+            int __bs_ret_55 = 32;
+            return __bs_ret_55;
+        }
+    }
+    int n = 0;
+    unsigned int x = v;
+    for (;;) {
+        if (((x & 0x80000000) != 0)) {
+            break;
+        }
+        n = (n + 1);
+        x = (x << 1);
+    }
+        {
+        int __bs_ret_56 = n;
+        return __bs_ret_56;
+    }
+}
+
+int hub_ctz(unsigned int v) {
+    if ((v == 0)) {
+                {
+            int __bs_ret_57 = 32;
+            return __bs_ret_57;
+        }
+    }
+    int n = 0;
+    unsigned int x = v;
+    for (;;) {
+        if (((x & 1) != 0)) {
+            break;
+        }
+        n = (n + 1);
+        x = (x >> 1);
+    }
+        {
+        int __bs_ret_58 = n;
+        return __bs_ret_58;
+    }
+}
+
+bool hub_is_pow2(unsigned int v) {
+        {
+        bool __bs_ret_59 = ((v > 0) && ((v & (v - 1)) == 0));
+        return __bs_ret_59;
+    }
+}
+
+
+int _hex_val(int c) {
+    if (((c >= 48) && (c <= 57))) {
+                {
+            int __bs_ret_63 = (c - 48);
+            return __bs_ret_63;
+        }
+    }
+    if (((c >= 97) && (c <= 102))) {
+                {
+            int __bs_ret_64 = (c - 87);
+            return __bs_ret_64;
+        }
+    }
+    if (((c >= 65) && (c <= 70))) {
+                {
+            int __bs_ret_65 = (c - 55);
+            return __bs_ret_65;
+        }
+    }
+        {
+        int __bs_ret_66 = -1;
+        return __bs_ret_66;
+    }
+}
+
+
+
+
+
+
+
+
+#endif /* BSCC_RUNTIME_H */

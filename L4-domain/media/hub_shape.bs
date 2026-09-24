@@ -1,0 +1,247 @@
+# ================================================================
+# @title: HubShape — 2D 图元几何生成（图元 → 顶点流）
+# @layer: L4-domain/media
+# @category: media
+# @description: 把 GUI 常用图元（矩形/正n边形/圆/椭圆/扇形/圆角矩形/圆环）离散化为
+#               顶点流 HubPoly，交由 hub_render 的 fill_polygon / stroke_polygon 统一渲染。
+#               几何与渲染解耦：本模块只产顶点，不触碰像素。
+# @related: core.bs, L4-domain/media/hub_render.bs
+# @ai_keywords: shape, 圆, 椭圆, 扇形, 圆角矩形, 圆环, 正多边形, 顶点, 离散化
+# @usage: p = hub_shape_circle(cx,cy,r,seg); hub_render_fill_polygon(img,p.data,p.count,c); hub_shape_free(p)
+# @convention: 顶点流按顺序环绕、隐式闭合（渲染层补 last→first 边）；每顶点 8 字节 (x:I32,y:I32)。
+#              圆环用“桥接单轮廓”(外环+桥+内环+桥回)，使 even-odd 扫描线自动挖孔。
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+# 顶点流描述
+view HubPoly:
+    data:   Ptr @ 0     # 顶点数组，每顶点 8 字节 (x:I32 @ +0, y:I32 @ +4)
+    count:  I32 @ 8     # 顶点数
+
+const HUB_POLY_SIZE = 12
+
+# 多轮廓路径（字形等）：点流按轮廓顺序拼接，ends 记录每轮廓末点索引（累加式，TrueType endPts 语义）
+# 保留每轮廓绕向，供 nonzero winding 填充使用
+view HubPath:
+    pts:        Ptr @ 0     # 顶点 (x:I32 @ +0, y:I32 @ +4)，按轮廓顺序
+    ends:       Ptr @ 8     # 每轮廓末点索引 I32（累加，末轮廓 = n_pts-1）
+    n_pts:      I32 @ 16
+    n_contours: I32 @ 20
+    advance:    I32 @ 24    # 水平前进量（像素），排版用
+
+const HUB_PATH_SIZE = 32
+const SHAPE_PI = 3.141592653589793
+const SHAPE_TWO_PI = 6.283185307179586
+const SHAPE_D2R = 0.017453292519943295   # pi/180
+
+# 释放顶点流
+fn hub_shape_free(p: HubPoly):
+    when p.data != 0 as Ptr:
+        hub_free(p.data)
+    p.data = 0 as Ptr
+    p.count = 0
+
+# 释放多轮廓路径
+fn hub_path_free(p: HubPath):
+    when p.pts != 0 as Ptr:
+        hub_free(p.pts)
+    when p.ends != 0 as Ptr:
+        hub_free(p.ends)
+    p.pts = 0 as Ptr
+    p.ends = 0 as Ptr
+    p.n_pts = 0
+    p.n_contours = 0
+
+# ----------------------------------------------------------------
+# 一、正 n 边形 / 圆（圆 = 高分段正多边形）
+# ----------------------------------------------------------------
+# 正 n 边形：外接圆半径 r，n 个顶点，从角度 0 起
+fn hub_shape_regular(cx: I32, cy: I32, r: I32, n: I32) -> HubPoly:
+    let p: HubPoly
+    when n < 3:
+        p.data = 0 as Ptr
+        p.count = 0
+        return p
+    p.count = n
+    p.data = hub_calloc(n as U64, 8)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let t: F64 = SHAPE_TWO_PI * (i as F64) / (n as F64)
+        let x: I32 = ((cx as F64) + (r as F64) * hub_cos(t)) as I32
+        let y: I32 = ((cy as F64) + (r as F64) * hub_sin(t)) as I32
+        *(ptr_add(p.data, i * 8) as *I32) = x
+        *(ptr_add(p.data, i * 8 + 4) as *I32) = y
+        i = i + 1
+    return p
+
+# 圆：用 seg 段正多边形近似
+fn hub_shape_circle(cx: I32, cy: I32, r: I32, seg: I32) -> HubPoly:
+    let s: I32 = seg
+    when s < 12:
+        s = 12
+    return hub_shape_regular(cx, cy, r, s)
+
+# 椭圆：x 半轴 rx，y 半轴 ry，seg 段
+fn hub_shape_ellipse(cx: I32, cy: I32, rx: I32, ry: I32, seg: I32) -> HubPoly:
+    let p: HubPoly
+    let s: I32 = seg
+    when s < 12:
+        s = 12
+    p.count = s
+    p.data = hub_calloc(s as U64, 8)
+    let i: I32 = 0
+    loop:
+        when i >= s:
+            break
+        let t: F64 = SHAPE_TWO_PI * (i as F64) / (s as F64)
+        let x: I32 = ((cx as F64) + (rx as F64) * hub_cos(t)) as I32
+        let y: I32 = ((cy as F64) + (ry as F64) * hub_sin(t)) as I32
+        *(ptr_add(p.data, i * 8) as *I32) = x
+        *(ptr_add(p.data, i * 8 + 4) as *I32) = y
+        i = i + 1
+    return p
+
+# ----------------------------------------------------------------
+# 二、矩形 / 圆角矩形
+# ----------------------------------------------------------------
+# 轴对齐矩形：左上 (x,y)，宽 w，高 h
+fn hub_shape_rect(x: I32, y: I32, w: I32, h: I32) -> HubPoly:
+    let p: HubPoly
+    p.count = 4
+    p.data = hub_calloc(4 as U64, 8)
+    let x1: I32 = x + w - 1
+    let y1: I32 = y + h - 1
+    *(p.data as *I32) = x
+    *(ptr_add(p.data, 4) as *I32) = y
+    *(ptr_add(p.data, 8) as *I32) = x1
+    *(ptr_add(p.data, 12) as *I32) = y
+    *(ptr_add(p.data, 16) as *I32) = x1
+    *(ptr_add(p.data, 20) as *I32) = y1
+    *(ptr_add(p.data, 24) as *I32) = x
+    *(ptr_add(p.data, 28) as *I32) = y1
+    return p
+
+# 圆角矩形：四角各 cs 段圆弧，顺时针 TL→TR→BR→BL
+fn hub_shape_round_rect(x: I32, y: I32, w: I32, h: I32, rad: I32, cs: I32) -> HubPoly:
+    let p: HubPoly
+    let s: I32 = cs
+    when s < 1:
+        s = 1
+    let maxr: I32 = w
+    when h < maxr:
+        maxr = h
+    let r: I32 = rad
+    when r < 0:
+        r = 0
+    when r * 2 > maxr:
+        r = maxr / 2
+    let per: I32 = s + 1          # 每角点数
+    p.count = 4 * per
+    p.data = hub_calloc(p.count as U64, 8)
+    # 四角圆心与起始角（度，屏幕坐标 y 向下）
+    let cx: Ptr = hub_calloc(4 as U64, 4)
+    let cy: Ptr = hub_calloc(4 as U64, 4)
+    let sa: Ptr = hub_calloc(4 as U64, 4)
+    *(cx as *I32) = x + r
+    *(cy as *I32) = y + r
+    *(sa as *I32) = 180          # TL
+    *(ptr_add(cx, 4) as *I32) = x + w - 1 - r
+    *(ptr_add(cy, 4) as *I32) = y + r
+    *(ptr_add(sa, 4) as *I32) = 270        # TR
+    *(ptr_add(cx, 8) as *I32) = x + w - 1 - r
+    *(ptr_add(cy, 8) as *I32) = y + h - 1 - r
+    *(ptr_add(sa, 8) as *I32) = 0          # BR
+    *(ptr_add(cx, 12) as *I32) = x + r
+    *(ptr_add(cy, 12) as *I32) = y + h - 1 - r
+    *(ptr_add(sa, 12) as *I32) = 90        # BL
+    let k: I32 = 0
+    let idx: I32 = 0
+    loop:
+        when k >= 4:
+            break
+        let ocx: I32 = *(ptr_add(cx, k * 4) as *I32)
+        let ocy: I32 = *(ptr_add(cy, k * 4) as *I32)
+        let a0: I32 = *(ptr_add(sa, k * 4) as *I32)
+        let j: I32 = 0
+        loop:
+            when j >= per:
+                break
+            let deg: I32 = a0 + 90 * j / s
+            let t: F64 = (deg as F64) * SHAPE_D2R
+            let px: I32 = ((ocx as F64) + (r as F64) * hub_cos(t)) as I32
+            let py: I32 = ((ocy as F64) + (r as F64) * hub_sin(t)) as I32
+            *(ptr_add(p.data, idx * 8) as *I32) = px
+            *(ptr_add(p.data, idx * 8 + 4) as *I32) = py
+            idx = idx + 1
+            j = j + 1
+        k = k + 1
+    hub_free(cx)
+    hub_free(cy)
+    hub_free(sa)
+    return p
+
+# ----------------------------------------------------------------
+# 三、扇形 / 圆环
+# ----------------------------------------------------------------
+# 扇形：圆心 (cx,cy)，半径 r，从 a0 到 a1（角度制，含圆心，闭合为饼形）
+fn hub_shape_sector(cx: I32, cy: I32, r: I32, a0: I32, a1: I32, seg: I32) -> HubPoly:
+    let p: HubPoly
+    let s: I32 = seg
+    when s < 1:
+        s = 1
+    p.count = s + 2          # 圆心 + (seg+1) 弧点
+    p.data = hub_calloc(p.count as U64, 8)
+    *(p.data as *I32) = cx
+    *(ptr_add(p.data, 4) as *I32) = cy
+    let i: I32 = 0
+    let idx: I32 = 1
+    loop:
+        when i > s:
+            break
+        let deg: I32 = a0 + (a1 - a0) * i / s
+        let t: F64 = (deg as F64) * SHAPE_D2R
+        let x: I32 = ((cx as F64) + (r as F64) * hub_cos(t)) as I32
+        let y: I32 = ((cy as F64) + (r as F64) * hub_sin(t)) as I32
+        *(ptr_add(p.data, idx * 8) as *I32) = x
+        *(ptr_add(p.data, idx * 8 + 4) as *I32) = y
+        idx = idx + 1
+        i = i + 1
+    return p
+
+# 圆环（甜甜圈）：外半径 ro、内半径 ri，seg 段；输出桥接单轮廓供 even-odd 挖孔
+fn hub_shape_ring(cx: I32, cy: I32, ro: I32, ri: I32, seg: I32) -> HubPoly:
+    let p: HubPoly
+    let s: I32 = seg
+    when s < 12:
+        s = 12
+    # data = [O0..O(s-1), I0..I(s-1), I0, O(s-1)]，count = 2s+2
+    p.count = 2 * s + 2
+    p.data = hub_calloc(p.count as U64, 8)
+    let i: I32 = 0
+    loop:
+        when i >= s:
+            break
+        let t: F64 = SHAPE_TWO_PI * (i as F64) / (s as F64)
+        let ox: I32 = ((cx as F64) + (ro as F64) * hub_cos(t)) as I32
+        let oy: I32 = ((cy as F64) + (ro as F64) * hub_sin(t)) as I32
+        let ix: I32 = ((cx as F64) + (ri as F64) * hub_cos(t)) as I32
+        let iy: I32 = ((cy as F64) + (ri as F64) * hub_sin(t)) as I32
+        *(ptr_add(p.data, i * 8) as *I32) = ox
+        *(ptr_add(p.data, i * 8 + 4) as *I32) = oy
+        let bi: I32 = s + i
+        *(ptr_add(p.data, bi * 8) as *I32) = ix
+        *(ptr_add(p.data, bi * 8 + 4) as *I32) = iy
+        i = i + 1
+    # 桥接：追加 I0（内环闭合点）与 O(s-1)（桥回外环末点）
+    let i0x: I32 = *(ptr_add(p.data, s * 8) as *I32)
+    let i0y: I32 = *(ptr_add(p.data, s * 8 + 4) as *I32)
+    *(ptr_add(p.data, (2 * s) * 8) as *I32) = i0x
+    *(ptr_add(p.data, (2 * s) * 8 + 4) as *I32) = i0y
+    let oex: I32 = *(ptr_add(p.data, (s - 1) * 8) as *I32)
+    let oey: I32 = *(ptr_add(p.data, (s - 1) * 8 + 4) as *I32)
+    *(ptr_add(p.data, (2 * s + 1) * 8) as *I32) = oex
+    *(ptr_add(p.data, (2 * s + 1) * 8 + 4) as *I32) = oey
+    return p

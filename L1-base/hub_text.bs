@@ -1,0 +1,754 @@
+# ================================================================
+# @title: HubText — 文本
+# @layer: L2-structure
+# @category: structure
+# @description: UTF-8 文本的 Hub 表示：持有字节内容并提供长度、子串、比较、拼接等字符级操作
+# @related: core.bs, L1-base/hub_header.bs, hub_buffer.bs
+# @ai_keywords: hub, text, 文本, utf8, L2
+# @usage: t = hub_text_create("hello") 后 hub_text_len/hub_text_slice 操作
+# @complexity: medium
+# 跨平台换行说明:
+#   - 平台差异: Unix/Linux 用 LF(\n), Windows 用 CRLF(\r\n), 旧 Mac 用 CR(\r)
+#   - 统一格式: 内部统一使用 LF(\n) 作为标准换行
+#   - 对外接口: hub_text_to_crlf 转 Windows, hub_text_to_lf 统一标准, hub_text_to_cr 转旧 Mac
+#   - 自动检测: hub_text_detect_eol 自动识别输入文本的换行类型
+# ================================================================
+
+import "core.bs"
+import "hub_header.bs"
+import "hub_ptr.bs"
+
+# ----------------------------------------------------------------
+# 一、布局（确定性：字段大小固定、偏移显式）
+# 字节内容紧跟结构体之后（flexible 尾部），bytes 为不含结尾 0 的长度
+# ----------------------------------------------------------------
+
+view HubText:
+    header: HubHeader @ 0    # type = HUB_TEXT
+    bytes:  U32 @ 32         # 字节长度（不含结尾 0）
+    chars:  U32 @ 36         # 字符数（按 UTF-8 码点计）
+    # @40 起为内容区：bytes + 1 字节（含结尾 0）
+
+const HUB_TEXT_SIZE = 40
+
+# ----------------------------------------------------------------
+# 二、UTF-8 工具
+# 算法：码点字节数由首字节判定——0xxxxxxx=1、110xxxxx=2、
+# 1110xxxx=3、11110xxx=4；参考原 hub 的多字节处理思路，
+# 按 hub2 规范重写为逐位判断
+# ----------------------------------------------------------------
+
+# 首字节对应的码点字节数；非法首字节返回 1（容错）
+fn hub_text_seq_len(first: U8) -> I32:
+    when (first as I32) < 128:
+        return 1
+    when (first as I32) < 224:
+        return 2
+    when (first as I32) < 240:
+        return 3
+    when (first as I32) < 248:
+        return 4
+    return 1
+
+# ----------------------------------------------------------------
+# 三、生命周期
+# 内存算法：内容区与结构体一次分配（结构体 + bytes + 1），
+# 写入内容后补结尾 0；计数按 UTF-8 码点统计
+# ----------------------------------------------------------------
+
+fn hub_text_create(s: Ptr) -> HubText:
+    let n: I32 = hub_strlen(s)
+    let total: I32 = HUB_TEXT_SIZE + n + 1
+    let base: Ptr = ptr_calloc(total as U64, 1)
+    # 结构化写入：头部
+    let h: HubHeader = hub_header_create(HUB_TEXT, total as U32)
+    ptr_memcpy(base, h as Ptr, HUB_HEADER_SIZE as U64)
+    # 字节长度
+    *(ptr_add(base, 32) as *U32) = n as U32
+    # 字符数：逐码点累加
+    let chars: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let first: U8 = ptr_read_u8(ptr_add(s, i))
+        i = i + hub_text_seq_len(first)
+        chars = chars + 1
+    *(ptr_add(base, 36) as *U32) = chars as U32
+    # 内容与结尾 0
+    let body: Ptr = ptr_add(base, HUB_TEXT_SIZE)
+    ptr_memcpy(body, s, n as U64)
+    ptr_write_u8(ptr_add(body, n), 0)
+    return base as HubText
+
+# 释放：整体一块内存，直接归还运行时
+fn hub_text_free(t: HubText):
+    ptr_free(t as Ptr)
+
+# ----------------------------------------------------------------
+# 四、只读操作
+# ----------------------------------------------------------------
+
+# 字节长度
+fn hub_text_len(t: HubText) -> I32:
+    return t.bytes as I32
+
+# 字符数（码点）
+fn hub_text_count(t: HubText) -> I32:
+    return t.chars as I32
+
+# 内容起始指针（结尾 0 保证可直接当 C 字符串使用）
+fn hub_text_body(t: HubText) -> Ptr:
+    return ptr_add(t as Ptr, HUB_TEXT_SIZE)
+
+# 与外部字符串比较
+# 算法：先比字节长度再逐字节比较，长度不同直接短路
+fn hub_text_eq(t: HubText, s: Ptr) -> Bool:
+    when t.bytes != hub_strlen(s) as U32:
+        return false
+    return hub_str_eq(hub_text_body(t), s)
+
+# 取子串 [start, start+len) 的新 HubText
+# 算法：边界钳制后从源内容区拷贝对应字节，重新计数建新对象
+fn hub_text_slice(t: HubText, start: I32, len: I32) -> HubText:
+    let n: I32 = t.bytes as I32
+    when start < 0:
+        start = 0
+    when start + len > n:
+        len = n - start
+    when len <= 0:
+        return hub_text_create("")
+    let src: Ptr = ptr_add(hub_text_body(t), start)
+    let tmp: Ptr = ptr_calloc((len + 1) as U64, 1)
+    ptr_memcpy(tmp, src, len as U64)
+    ptr_write_u8(ptr_add(tmp, len), 0)
+    let out: HubText = hub_text_create(tmp)
+    ptr_free(tmp)
+    return out
+
+# 拼接两个 HubText 为新 HubText
+# 算法：临时缓冲顺序拷贝两段内容后重建，保持结尾 0 语义
+fn hub_text_concat(a: HubText, b: HubText) -> HubText:
+    let total: I32 = (a.bytes + b.bytes) as I32
+    let tmp: Ptr = ptr_calloc((total + 1) as U64, 1)
+    ptr_memcpy(tmp, hub_text_body(a), a.bytes as U64)
+    ptr_memcpy(ptr_add(tmp, a.bytes as I32), hub_text_body(b), b.bytes as U64)
+    ptr_write_u8(ptr_add(tmp, total), 0)
+    let out: HubText = hub_text_create(tmp)
+    ptr_free(tmp)
+    return out
+# ----------------------------------------------------------------
+# 四、文本扩展操作
+# ----------------------------------------------------------------
+# 查找子串首次出现的位置；未找到返回 -1
+fn hub_text_find(t: Ptr, needle: Ptr) -> I32:
+    when t == 0 || needle == 0:
+        return -1
+    let tl: I32 = hub_strlen(t)
+    let nl: I32 = hub_strlen(needle)
+    when nl == 0:
+        return 0
+    when nl > tl:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i + nl > tl:
+            break
+        let j: I32 = 0
+        let found: Bool = true
+        loop:
+            when j >= nl:
+                break
+            let a: U8 = *(ptr_add(t, i + j) as *U8)
+            let b: U8 = *(ptr_add(needle, j) as *U8)
+            when a != b:
+                found = false
+                break
+            j = j + 1
+        when found:
+            return i
+        i = i + 1
+    return -1
+# 替换所有匹配的子串；返回替换次数
+fn hub_text_replace(t: Ptr, old: Ptr, new: Ptr) -> I32:
+    when t == 0 || old == 0 || new == 0:
+        return 0
+    let count: I32 = 0
+    let pos: I32 = 0
+    loop:
+        let idx: I32 = hub_text_find(ptr_add(t, pos), old)
+        when idx < 0:
+            break
+        pos = pos + idx
+        ptr_memcpy(ptr_add(t, pos), new, hub_strlen(new) as U64)
+        pos = pos + hub_strlen(new)
+        count = count + 1
+    return count
+# 转为大写：原地修改，仅处理 ASCII 小写字母
+fn hub_text_upper(t: Ptr):
+    when t == 0:
+        return
+    let i: I32 = 0
+    loop:
+        let c: U8 = *(ptr_add(t, i) as *U8)
+        when c == 0:
+            break
+        when c >= 97 && c <= 122:
+            *(ptr_add(t, i) as *U8) = c - 32
+        i = i + 1
+# 转为小写：原地修改，仅处理 ASCII 大写字母
+fn hub_text_lower(t: Ptr):
+    when t == 0:
+        return
+    let i: I32 = 0
+    loop:
+        let c: U8 = *(ptr_add(t, i) as *U8)
+        when c == 0:
+            break
+        when c >= 65 && c <= 90:
+            *(ptr_add(t, i) as *U8) = c + 32
+        i = i + 1
+# ----------------------------------------------------------------
+# 五、格式化拼接
+# ----------------------------------------------------------------
+# 拼接两个文本到新分配缓冲区，返回新缓冲区指针
+fn hub_text_cat2(a: Ptr, b: Ptr) -> Ptr:
+    when a == 0:
+        return hub_strdup(b)
+    when b == 0:
+        return hub_strdup(a)
+    let al: I32 = hub_strlen(a)
+    let bl: I32 = hub_strlen(b)
+    let buf: Ptr = ptr_alloc((al + bl + 1) as U64)
+    ptr_memcpy(buf, a, al as U64)
+    ptr_memcpy(ptr_add(buf, al), b, bl as U64)
+    ptr_write_u8(ptr_add(buf, al + bl), 0)
+    return buf
+# 拼接整数到文本末尾（追加），返回新缓冲区
+fn hub_text_cat_int(a: Ptr, v: I64) -> Ptr:
+    let num: Ptr = hub_format("%lld", v)
+    let r: Ptr = hub_text_cat2(a, num)
+    ptr_free(num)
+    return r
+# 拼接浮点到文本末尾（追加），返回新缓冲区
+fn hub_text_cat_float(a: Ptr, v: F64) -> Ptr:
+    let num: Ptr = hub_format("%f", v)
+    let r: Ptr = hub_text_cat2(a, num)
+    ptr_free(num)
+    return r
+# 拼接布尔到文本末尾（追加），返回新缓冲区
+fn hub_text_cat_bool(a: Ptr, v: Bool) -> Ptr:
+    when v:
+        return hub_text_cat2(a, "true")
+    return hub_text_cat2(a, "false")
+# ----------------------------------------------------------------
+# 六、跨平台换行
+# ----------------------------------------------------------------
+const HUB_EOL_LF: U8 = 0   # Unix/Linux: \n (LF)
+const HUB_EOL_CRLF: U8 = 1   # Windows: \r\n (CRLF)
+const HUB_EOL_CR: U8 = 2   # 旧Mac: \r (CR)
+# 检测文本当前的换行类型，返回 HUB_EOL_* 常量
+fn hub_text_detect_eol(t: Ptr) -> U8:
+    when t == 0:
+        return HUB_EOL_LF
+    let i: I32 = 0
+    loop:
+        let c: U8 = ptr_read_u8(ptr_add(t, i))
+        when c == 0:
+            break
+        when c == 13:
+            let n: U8 = ptr_read_u8(ptr_add(t, i + 1))
+            when n == 10:
+                return HUB_EOL_CRLF
+            return HUB_EOL_CR
+        when c == 10:
+            return HUB_EOL_LF
+        i = i + 1
+    return HUB_EOL_LF
+# 将 LF(\n) 转换为 CRLF(\r\n)（供 Windows 平台使用），返回新分配的文本
+fn hub_text_to_crlf(t: Ptr) -> Ptr:
+    when t == 0:
+        return null
+    let len: I32 = hub_strlen(t)
+    let lf_count: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        when ptr_read_u8(ptr_add(t, i)) == 10:
+            lf_count = lf_count + 1
+        i = i + 1
+    let buf: Ptr = ptr_alloc((len + lf_count + 1) as U64)
+    let si: I32 = 0
+    let di: I32 = 0
+    loop:
+        when si >= len:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, si))
+        when c == 10:
+            ptr_write_u8(ptr_add(buf, di), 13)
+            di = di + 1
+            ptr_write_u8(ptr_add(buf, di), 10)
+            di = di + 1
+        else:
+            ptr_write_u8(ptr_add(buf, di), c)
+            di = di + 1
+        si = si + 1
+    ptr_write_u8(ptr_add(buf, di), 0)
+    return buf
+# 将 CRLF/CR 统一转换为 LF(\n)（Ubuntu/Linux标准），返回新分配的文本
+fn hub_text_to_lf(t: Ptr) -> Ptr:
+    when t == 0:
+        return null
+    let len: I32 = hub_strlen(t)
+    let buf: Ptr = ptr_alloc((len + 1) as U64)
+    let si: I32 = 0
+    let di: I32 = 0
+    loop:
+        when si >= len:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, si))
+        when c == 13:
+            let n: U8 = ptr_read_u8(ptr_add(t, si + 1))
+            when n == 10:
+                si = si + 1
+            ptr_write_u8(ptr_add(buf, di), 10)
+            di = di + 1
+        else:
+            ptr_write_u8(ptr_add(buf, di), c)
+            di = di + 1
+        si = si + 1
+    ptr_write_u8(ptr_add(buf, di), 0)
+    return buf
+# 将 LF(\n) 转换为 CR(\r)（旧Mac平台），返回新分配的文本
+fn hub_text_to_cr(t: Ptr) -> Ptr:
+    when t == 0:
+        return null
+    let len: I32 = hub_strlen(t)
+    let buf: Ptr = ptr_alloc((len + 1) as U64)
+    let si: I32 = 0
+    let di: I32 = 0
+    loop:
+        when si >= len:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, si))
+        when c == 10:
+            ptr_write_u8(ptr_add(buf, di), 13)
+            di = di + 1
+        else:
+            ptr_write_u8(ptr_add(buf, di), c)
+            di = di + 1
+        si = si + 1
+    ptr_write_u8(ptr_add(buf, di), 0)
+    return buf
+
+# ================================================================
+# 字符串算法组：分割 / 拼接 / 修剪 / 填充 / 统计 / 反向 / 子串
+# 全部用 B 实现，仅依赖运行时基础原语（strlen/strcmp/strchr/alloc 等）
+# ================================================================
+
+# 按单字符分隔符分割：将 s 切为至多 max 段，结果指针数组写入 out_arr
+# 返回实际段数；每段为 s 内的地址（不复制），max<=0 时全部分割
+fn hub_text_split(s: string, sep: U8, out_arr: Ptr, max: I32) -> I32:
+    when s == 0:
+        return 0
+    let n: I32 = 0
+    let start: I32 = 0
+    let i: I32 = 0
+    let total: I32 = hub_strlen(s)
+    loop:
+        when i >= total:
+            break
+        # 直接字节比较替代 C 侧 hub_strchr，消除运行时依赖
+        when ptr_read_u8(ptr_add(s, i as I32)) != sep:
+            break
+        i = i + 1
+    loop:
+        when start >= total:
+            break
+        # 找下一个分隔符
+        let idx: I32 = -1
+        let j: I32 = start
+        loop:
+            when j >= total:
+                break
+            when ptr_read_u8(ptr_add(s, j as I32)) == sep:
+                idx = j
+                break
+            j = j + 1
+        # 如果满段且后面还有内容，剩余整段作为最后一段
+        when max > 0 && n >= max - 1:
+            ptr_write_ptr(ptr_add(out_arr, n * 8), s + start as I64)
+            n = n + 1
+            return n
+        when idx < 0:
+            ptr_write_ptr(ptr_add(out_arr, n * 8), s + start as I64)
+            n = n + 1
+            break
+        ptr_write_ptr(ptr_add(out_arr, n * 8), s + start as I64)
+        n = n + 1
+        start = idx + 1
+    return n
+
+# 拼接多段：把 arr[0..cnt) 用 glue 连接，返回新分配字符串
+fn hub_text_join(arr: Ptr, cnt: I32, glue: string) -> string:
+    when cnt <= 0:
+        return hub_str_dup(hub_str_adopt(ptr_alloc(1)))
+    let total: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        total = total + hub_strlen(ptr_read_ptr(ptr_add(arr, i * 8)))
+        i = i + 1
+    let glen: I32 = hub_strlen(glue)
+    total = total + glen * (cnt - 1)
+    let buf: Ptr = ptr_alloc(total as U64 + 1)
+    let off: I32 = 0
+    i = 0
+    loop:
+        when i >= cnt:
+            break
+        let seg: string = ptr_read_ptr(ptr_add(arr, i * 8))
+        let sl: I32 = hub_strlen(seg)
+        ptr_memcpy(ptr_add(buf, off), seg, sl as U64)
+        off = off + sl
+        when i < cnt - 1:
+            ptr_memcpy(ptr_add(buf, off), glue, glen as U64)
+            off = off + glen
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, off as I32), 0 as U8)
+    return hub_str_adopt(buf)
+
+# 反向：返回 s 的反转字符串（新分配）
+fn hub_text_reverse(s: string) -> string:
+    let n: I32 = hub_strlen(s)
+    let buf: Ptr = ptr_alloc(n as U64 + 1)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(buf, i), ptr_read_u8(ptr_add(s, (n - 1 - i))))
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, n), 0 as U8)
+    return hub_str_adopt(buf)
+
+# 修剪：去掉首尾空白（空格/tab/换行/回车）。返回新字符串
+# 纯 BS 实现，消除对 C 侧 hub_str_trim 的依赖
+fn hub_text_trim(s: string) -> string:
+    when s == 0:
+        return null
+    let n: I32 = hub_strlen(s)
+    let start: I32 = 0
+    let end: I32 = n
+    # 去掉开头空白
+    loop:
+        when start >= end:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, start as I32))
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            start = start + 1
+        else:
+            break
+    # 去掉结尾空白
+    loop:
+        when end <= start:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, (end - 1) as I32))
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            end = end - 1
+        else:
+            break
+    # 构建新的修剪后字符串
+    let len: I32 = end - start
+    when len <= 0:
+        return ""
+    let buf: Ptr = ptr_alloc((len + 1) as U64)
+    ptr_memcpy(buf, ptr_add(s, start as I32), len as U64)
+    ptr_write_u8(ptr_add(buf, len as I32), 0 as U8)
+    return hub_str_adopt(buf)
+
+# 统计字符出现次数
+fn hub_text_count_char(s: string, c: U8) -> I32:
+    let n: I32 = hub_strlen(s)
+    let cnt: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(s, i)) == c:
+            cnt = cnt + 1
+        i = i + 1
+    return cnt
+
+# 反向查找子串：返回最后一次出现的位置；未找到返回 -1
+fn hub_text_rfind(s: string, needle: string) -> I32:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(needle)
+    when m == 0:
+        return n
+    when m > n:
+        return -1
+    let i: I32 = n - m
+    loop:
+        when i < 0:
+            break
+        let j: I32 = 0
+        let ok: Bool = true
+        loop:
+            when j >= m:
+                break
+            when ptr_read_u8(ptr_add(s, (i + j) as I32)) != ptr_read_u8(ptr_add(needle, j)):
+                ok = false
+                break
+            j = j + 1
+        when ok:
+            return i
+        i = i - 1
+    return -1
+
+# 统计子串出现次数（不重叠）
+fn hub_text_count_sub(s: string, needle: string) -> I32:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(needle)
+    when m == 0:
+        return 0
+    let cnt: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i > n - m:
+            break
+        let j: I32 = 0
+        let ok: Bool = true
+        loop:
+            when j >= m:
+                break
+            when ptr_read_u8(ptr_add(s, (i + j) as I32)) != ptr_read_u8(ptr_add(needle, j)):
+                ok = false
+                break
+            j = j + 1
+        when ok:
+            cnt = cnt + 1
+            i = i + m
+        else:
+            i = i + 1
+    return cnt
+
+# 查找子串全部出现位置：位置写入 out_arr（I32 数组），返回个数
+fn hub_text_find_all(s: string, needle: string, out_arr: Ptr, max: I32) -> I32:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(needle)
+    when m == 0:
+        return 0
+    let cnt: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i > n - m:
+            break
+        let j: I32 = 0
+        let ok: Bool = true
+        loop:
+            when j >= m:
+                break
+            when ptr_read_u8(ptr_add(s, (i + j) as I32)) != ptr_read_u8(ptr_add(needle, j)):
+                ok = false
+                break
+            j = j + 1
+        when ok:
+            ptr_write_i32(ptr_add(out_arr, cnt * 4), i)
+            cnt = cnt + 1
+            when max > 0 && cnt >= max:
+                return cnt
+            i = i + m
+        else:
+            i = i + 1
+    return cnt
+
+# 替换全部出现：返回新字符串；未找到返回副本
+fn hub_text_replace_all(s: string, old: string, new: string) -> string:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(old)
+    let rl: I32 = hub_strlen(new)
+    when m == 0:
+        return hub_str_dup(s)
+    let cnt: I32 = hub_text_count_sub(s, old)
+    when cnt == 0:
+        return hub_str_dup(s)
+    let total: I32 = n + (rl - m) * cnt
+    let buf: Ptr = ptr_alloc(total as U64 + 1)
+    let off: I64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let j: I32 = 0
+        let ok: Bool = true
+        loop:
+            when j >= m:
+                break
+            when i + j >= n:
+                ok = false
+                break
+            when ptr_read_u8(ptr_add(s, (i + j) as I32)) != ptr_read_u8(ptr_add(old, j as I32)):
+                ok = false
+                break
+            j = j + 1
+        when ok:
+            ptr_memcpy(ptr_add(buf, off as I32), new, rl as U64)
+            off = off + rl as I64
+            i = i + m
+        else:
+            ptr_write_u8(ptr_add(buf, off as I32), ptr_read_u8(ptr_add(s, i as I32)))
+            off = off + 1
+            i = i + 1
+    ptr_write_u8(ptr_add(buf, off as I32), 0 as U8)
+    return hub_str_adopt(buf)
+
+# ----------------------------------------------------------------
+# 七、纯 BS 整数解析（替代 C 侧 hub_parse_int / hub_parse_i64）
+# 扫描字符串并解析十进制整数，结果写入 out 缓冲区
+# 返回解析使用的字符数；无有效数字返回 0
+# ----------------------------------------------------------------
+fn hub_text_parse_int(s: Ptr, out: Ptr) -> I32:
+    when s == null || out == null:
+        return 0
+    let total: I32 = hub_strlen(s)
+    let i: I32 = 0
+    let neg: I32 = 0
+    # 跳过前导空白
+    loop:
+        when i >= total: break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            i = i + 1
+        else:
+            break
+    # 处理正负号
+    when i < total:
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 45:  # '-'
+            neg = 1
+            i = i + 1
+        else:
+            when c == 43:  # '+'
+                i = i + 1
+    # 解析数字
+    let val: I32 = 0
+    let used: I32 = 0
+    let start: I32 = i
+    # (parse_int: neg 应为 I32)
+    loop:
+        when i >= total: break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c >= 48 && c <= 57:
+            val = val * 10 + ((c - 48) as I32)
+            i = i + 1
+        else:
+            break
+    when i == start:
+        return 0
+    used = i - start
+    when neg != 0:
+        val = 0 - val
+    ptr_write_i32(out, val)
+    return used
+# 解析 64 位整数，结果写入 out 缓冲区（I64）
+# 返回解析使用的字符数；无有效数字返回 0 并写 0
+fn hub_text_parse_i64(s: Ptr, out: Ptr) -> I32:
+    when s == null || out == null:
+        ptr_write_i64(out, 0)
+        return 0
+    let total: I32 = hub_strlen(s)
+    let i: I32 = 0
+    let neg: I64 = 0
+    loop:
+        when i >= total: break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            i = i + 1
+        else:
+            break
+    when i < total:
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 45:  # '-'
+            neg = 1 as I64
+            i = i + 1
+        else:
+            when c == 43:  # '+'
+                i = i + 1
+    let val: I64 = 0
+    let start: I32 = i
+    loop:
+        when i >= total: break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c >= 48 && c <= 57:
+            val = val * 10 + ((c - 48) as I64)
+            i = i + 1
+        else:
+            break
+    when i == start:
+        ptr_write_i64(out, 0)
+        return 0
+    when neg != 0:
+        val = 0 - val
+    ptr_write_i64(out, val)
+    return i - start
+
+# ----------------------------------------------------------------
+# 八、纯 BS 字符分类与进制转换（替代 C 侧 isalpha/isdigit/isspace/isalnum/hex_to_bin）
+# ----------------------------------------------------------------
+fn hub_text_isalpha(c: I32) -> Bool:
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+fn hub_text_isdigit(c: I32) -> Bool:
+    return c >= 48 && c <= 57
+fn hub_text_isspace(c: I32) -> Bool:
+    return c == 32 || (c >= 9 && c <= 13)
+fn hub_text_isalnum(c: I32) -> Bool:
+    return hub_text_isalpha(c) || hub_text_isdigit(c)
+# hex 字符转换为数值；非法字符返回 -1
+fn __hub_text_hexval(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when c >= 65 && c <= 70:  # A-F
+        return c - 65 + 10
+    when c >= 97 && c <= 102:  # a-f
+        return c - 97 + 10
+    return -1
+# 十六进制字符串转二进制字节，写入 out 缓冲区
+# 返回写入的字节数；输入非法/长度奇数/缓冲不足返回 0 或已写入数
+fn hub_text_hex_to_bin(s: Ptr, out: Ptr, out_len: I32) -> I32:
+    when s == null || out == null || out_len <= 0:
+        return 0
+    let slen: I32 = hub_strlen(s)
+    when slen % 2 != 0:
+        return 0
+    let count: I32 = slen / 2
+    when count > out_len:
+        count = out_len
+    let i: I32 = 0
+    loop:
+        when i >= count:
+            break
+        let hi: I32 = __hub_text_hexval(ptr_read_u8(ptr_add(s, i * 2)) as I32)
+        let lo: I32 = __hub_text_hexval(ptr_read_u8(ptr_add(s, (i * 2 + 1))) as I32)
+        when hi < 0 || lo < 0:
+            return i
+        ptr_write_u8(ptr_add(out, i), ((hi * 16 + lo) as U8))
+        i = i + 1
+    return count
+
+# 字节序字符串比较（strcmp 语义）：返回 <0/0/>0
+# 供排序、二分与确定性序列化使用；两侧均为以 0 结尾的字节串
+fn hub_str_compare(a: Ptr, b: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        let ca: U8 = ptr_read_u8(ptr_add(a, i))
+        let cb: U8 = ptr_read_u8(ptr_add(b, i))
+        when ca != cb:
+            when ca < cb:
+                return -1
+            return 1
+        when ca == 0:
+            return 0
+        i = i + 1
+    return 0

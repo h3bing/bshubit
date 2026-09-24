@@ -1,0 +1,288 @@
+# ================================================================
+# @title: ToolCompile — 编译校验工具（内循环的裁判）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 以子进程跑 bscc 做 check/emit-c 校验：给了 content 就编内存文本（落成一次性临时副本，编完即删），没给就编 path 指向的盘上文件；失败把 --json-errors 的结构化诊断原文回灌，是「编译失败→修复→通过」内循环的唯一裁判
+# @related: tool_ctx.bs, tool_args.bs, tools/tool_common.bs, L4-domain/system/hub_process.bs, agent_tool.bs
+# @ai_keywords: hub, tool, compile, 编译, 校验, 诊断, json-errors, check, emit-c, L6, agent
+# @usage: agent_tool_register("compile", "编译校验工作区 BS 源", 0, RISK_READ, APPROVE_NONE, tool_compile_call)
+# @complexity: medium
+# ================================================================
+#
+# 三条写在这里而不是藏在实现里的边界：
+#
+# 1) 编译走子进程，不在本进程内跑编译管道。长跑服务不能被「模型给的源码」
+#    打死：代码生成里一处越界写就把整个 agent 进程一起带走。proc_capture 自带
+#    ulimit -v 与 timeout，崩了只损失这一轮。代价是一次 fork（数十毫秒），
+#    内循环 12 次编译也就一秒量级，换稳定性值得。
+# 2) 只开 check 与 c（= --emit-c 到临时产物，只验代码生成、不产可执行），
+#    拒 exe/jit。「跑起来」属于 bash 工具的职责：命令正文、限额与 cwd 同一条
+#    路径，不必再造一个只能跑到结束的产物执行器。
+# 3) 本工具唯一的写盘是 <工作区>/.agent/tmp/ 下自造名字的一次性副本：名字由
+#    ctx.tmp_seq 生成、不来自模型参数（模型给的 path 只当诊断显示名），且只有
+#    content 模式才删自己刚建的那个文件 —— 绝不 rm 盘上的被编对象。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tools/tool_common.bs"
+import "L4-domain/system/hub_process.bs"
+
+# 编译类专属码：-61 起另开一段带。L5 的 COMPILE_ERR_*（-1..-9）与 TOOL_ERR_*
+# 数值重叠，而 ToolResult.code 不带家族字段，故子进程状态一律翻译后再回。
+const CMP_ERR_STAGE  = -61   # 阶段名不在册（含 exe/jit 的明确拒绝）
+const CMP_ERR_CALL   = -62   # 编译器不可用 / 捕获框架失败 / 临时副本写不进
+const CMP_ERR_DIAG   = -63   # 编译未通过，载荷为诊断原文
+const CMP_ERR_NOMEM  = -64   # 结果文本装配失败
+const CMP_ERR_LIMIT  = -65   # 这一轮被时间或内存限额掐掉
+
+const TOOL_COMPILE_STAGE_CHECK = "check"
+const TOOL_COMPILE_STAGE_C     = "c"
+const TOOL_COMPILE_TIMEOUT     = 20000     # 单次编译墙上上限（毫秒）
+const TOOL_COMPILE_MEM_KB      = 1048576   # 与 bash 同档：1GB 虚拟内存
+const TOOL_COMPILE_MAX_SRC     = 262144    # 与写上限对齐
+const TOOL_COMPILE_TMPDIR      = ".agent/tmp"
+const TOOL_COMPILE_DIR_MODE    = 493       # 0o755
+const TOOL_COMPILE_RC_TIMEOUT  = 124       # timeout(1) 的退出码
+const TOOL_COMPILE_RC_KILLED   = 137       # 128+9：ulimit 触发的 SIGKILL
+const TOOL_COMPILE_RC_NOEXEC   = 127       # 编译器路径不存在或不可执行
+const TOOL_COMPILE_RC_NOCWD    = 70        # 与 bash 工具同口径：进不去工作区
+
+# 入参：{ path: 必填, content?: 内存文本, stage?: "check"(缺省)|"c" }
+# 返回：ToolResult{ ok, code, data = 通过说明 | 结构化诊断原文 }
+fn tool_compile_call(ctx: Ptr, args: Ptr) -> Ptr:
+    when ctx == 0 || args == 0:
+        return tool_result_fail(TOOL_ERR_ARG, 0 as Ptr)
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    when cx.workspace == 0:
+        return tool_result_fail(TOOL_ERR_ARG, "compile: 工作区未配置" as Ptr)
+    let unit: Ptr = ptr_calloc(1, 8 as U64)
+    when unit == 0:
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let prc: I32 = tool_take_path(ctx, args, unit)
+    when prc != TOOL_ERR_OK:
+        return tool_result_fail(prc, tool_take_reason(prc))
+    let abs: Ptr = *(unit as *Ptr)
+    # 相对工作区的显示名：诊断回「L6-app/x.bs」比回一长串绝对路径好读，
+    # 也少占 out_cap 额度（tool_path 已保证 abs 以 workspace 打头）
+    let rel: Ptr = tool_compile_rel(abs, cx.workspace)
+    tool_heap_free(abs)
+    when rel == 0:
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let stage: Ptr = TOOL_COMPILE_STAGE_CHECK as Ptr
+    let want: Ptr = tool_args_get(args, "stage" as Ptr)
+    when want != 0 && hub_strlen(want) > 0:
+        when hub_strcmp(want, TOOL_COMPILE_STAGE_C as Ptr) == 0:
+            stage = TOOL_COMPILE_STAGE_C as Ptr
+        else:
+            when hub_strcmp(want, TOOL_COMPILE_STAGE_CHECK as Ptr) != 0:
+                tool_heap_free(rel)
+                return tool_result_fail(CMP_ERR_STAGE,
+                    "compile: stage 只支持 check 与 c；要执行产物请用 bash 工具" as Ptr)
+    # 编译额度：守卫只记工具次数，编译次数是内循环是否失控的量尺，单独立账
+    when cx.budget != 0:
+        let brc: I32 = budget_charge(cx.budget, BUDGET_COMPILE, 1)
+        when brc != TOOL_ERR_OK:
+            tool_heap_free(rel)
+            return tool_result_fail(brc, "compile: 编译额度已耗尽，请基于已有诊断收尾" as Ptr)
+    let text: Ptr = tool_args_get(args, "content" as Ptr)
+    when text != 0 && hub_strlen(text) > TOOL_COMPILE_MAX_SRC:
+        tool_heap_free(rel)
+        return tool_result_fail(TOOL_ERR_OUTPUT,
+            hub_format("compile: 内存文本 %d 字节超上限 %d" as Ptr,
+                       hub_strlen(text), TOOL_COMPILE_MAX_SRC) as Ptr)
+    # target = 真正交给编译器的路径；tmp = 仅 content 模式存在、编完即删
+    let target: Ptr = rel
+    let tmp: Ptr = 0 as Ptr
+    when text != 0:
+        tmp = tool_compile_stage(ctx, cx.workspace, text)
+        when tmp == 0:
+            tool_heap_free(rel)
+            return tool_result_fail(CMP_ERR_CALL,
+                hub_format("compile: 临时副本写不进 %s/%s.bs" as Ptr, cx.workspace, TOOL_COMPILE_TMPDIR as Ptr) as Ptr)
+        target = tmp
+    # emit-c 的 C 产物同样只能落在自造名下：盘上模式若把 .c 甩在被编文件旁边，
+    # 就成了「只读工具」偷偷写工作区
+    let art: Ptr = 0 as Ptr
+    when hub_strcmp(stage, TOOL_COMPILE_STAGE_C as Ptr) == 0:
+        art = tool_compile_art(ctx)
+        when art == 0:
+            tool_heap_free(rel)
+            when tmp != 0:
+                tool_heap_free(tmp)
+            return tool_result_fail(CMP_ERR_NOMEM, 0 as Ptr)
+    let r: Ptr = tool_compile_run(cx, stage, rel, target, tmp, art)
+    tool_heap_free(rel)
+    when tmp != 0:
+        tool_heap_free(tmp)
+    when art != 0:
+        tool_heap_free(art)
+    return r
+
+# 跑一次子进程编译并装配结果
+fn tool_compile_run(cx: ToolCtx, stage: Ptr, rel: Ptr, target: Ptr, tmp: Ptr, art: Ptr) -> Ptr:
+    let script: Ptr = tool_compile_script(cx, stage, target, tmp, art)
+    when script == 0:
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let out: Ptr = ptr_calloc(1, 8 as U64)
+    when out == 0:
+        tool_heap_free(script)
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let rc: I32 = proc_capture(script, TOOL_COMPILE_TIMEOUT, TOOL_COMPILE_MEM_KB, out)
+    tool_heap_free(script)
+    when rc < 0:
+        return tool_result_fail(CMP_ERR_CALL,
+            hub_format("compile: 执行框架失败 rc=%d" as Ptr, rc) as Ptr)
+    let body: Ptr = *(out as *Ptr)
+    when rc == 0:
+        tool_heap_free(body)
+        return tool_result_text(hub_format("编译通过 %s: %s" as Ptr, stage, rel) as Ptr)
+    # 失败一律把诊断带回去；进度横幅对模型没有信息量，只留 JSON 那一段
+    let diag: Ptr = tool_compile_body(body)
+    tool_heap_free(body)
+    when rc == TOOL_COMPILE_RC_TIMEOUT || rc == TOOL_COMPILE_RC_KILLED:
+        when diag != 0:
+            tool_heap_free(diag)
+        return tool_result_fail(CMP_ERR_LIMIT,
+            hub_format("compile: 本轮编译被限额掐掉（退出码 %d，上限 20 秒 / 1GB 虚拟内存）：请缩小被编文本，不要等它跑完" as Ptr, rc) as Ptr)
+    when rc == TOOL_COMPILE_RC_NOEXEC:
+        when diag != 0:
+            tool_heap_free(diag)
+        return tool_result_fail(CMP_ERR_CALL,
+            hub_format("compile: 编译器不可用（退出 127）。当前编译器路径 %s；宿主需以绝对路径配置 ToolCtx.cc" as Ptr,
+                       tool_compile_cc(cx)) as Ptr)
+    when rc == TOOL_COMPILE_RC_NOCWD:
+        when diag != 0:
+            tool_heap_free(diag)
+        return tool_result_fail(TOOL_ERR_ARG, "compile: 无法进入工作区目录" as Ptr)
+    when diag == 0:
+        return tool_result_fail(CMP_ERR_DIAG,
+            hub_format("编译未通过 %s: %s（退出码 %d，无诊断输出）" as Ptr, stage, rel, rc) as Ptr)
+    # 诊断原文前挂一行头：阶段 + 显示名；content 模式还要说明诊断里的文件名
+    # 只是那份内存文本的临时副本，否则模型会去找一个它没写过的路径
+    let head: Ptr = 0 as Ptr
+    when tmp != 0:
+        head = hub_format("编译未通过 %s: %s（诊断中的 %s 是这份内存文本的一次性副本）\n" as Ptr,
+                          stage, rel, tmp) as Ptr
+    else:
+        head = hub_format("编译未通过 %s: %s\n" as Ptr, stage, rel) as Ptr
+    let joined: Ptr = tool_compile_prepend(head, diag)
+    return tool_result_new(0, CMP_ERR_DIAG, joined, hub_strlen(joined))
+
+# 在诊断前拼一行头（head 归 arena、diag 归堆；返回新的堆串，diag 就地回收）
+fn tool_compile_prepend(head: Ptr, diag: Ptr) -> Ptr:
+    let hn: I32 = hub_strlen(head)
+    let dn: I32 = hub_strlen(diag)
+    let p: Ptr = tool_heap_zero(hn + dn + 1)
+    when p == 0:
+        return diag
+    ptr_memcpy(p, head, hn as U64)
+    ptr_memcpy(ptr_add(p, hn), diag, dn as U64)
+    tool_heap_free(diag)
+    return p
+
+# 编译脚本：cd 工作区 → 跑 bscc → 记状态 → 只删自己造的临时副本 → 透传状态
+fn tool_compile_script(cx: ToolCtx, stage: Ptr, target: Ptr, tmp: Ptr, art: Ptr) -> Ptr:
+    let ws: Ptr = tool_sh_quote(cx.workspace)
+    let cc: Ptr = tool_sh_quote(tool_compile_cc(cx))
+    let tg: Ptr = tool_sh_quote(target)
+    when ws == 0 || cc == 0 || tg == 0:
+        tool_heap_free(ws)
+        tool_heap_free(cc)
+        tool_heap_free(tg)
+        return 0 as Ptr
+    let mode: string = "--check --json-errors"
+    let qa: Ptr = 0 as Ptr
+    when art != 0:
+        qa = tool_sh_quote(art)
+    when hub_strcmp(stage, TOOL_COMPILE_STAGE_C as Ptr) == 0:
+        mode = hub_format("--emit-c %s" as Ptr, qa)
+    # 一次性产物（副本与 C 输出）同一条 rm -f 扫掉；rm -f 不存在的文件不算失败
+    let sweep: string = ""
+    when tmp != 0 || art != 0:
+        sweep = "rm -f"
+        when tmp != 0:
+            let q: Ptr = tool_sh_quote(tmp)
+            sweep = hub_format("%s %s" as Ptr, sweep, q)
+            tool_heap_free(q)
+        when art != 0:
+            sweep = hub_format("%s %s" as Ptr, sweep, qa)
+        sweep = hub_format("%s\n" as Ptr, sweep)
+    tool_heap_free(qa)
+    let body: string = hub_format("cd %s || exit 70\nmkdir -p %s\n%s %s %s --quiet; rc=$?\n%sexit $rc\n" as Ptr,
+                                  ws, TOOL_COMPILE_TMPDIR as Ptr, cc, mode, tg, sweep)
+    # ws/cc/tg 是 tool_sh_quote 的堆串，本函数负责回收；mode/sweep/body 归 arena
+    tool_heap_free(ws)
+    tool_heap_free(cc)
+    tool_heap_free(tg)
+    return tool_heap_dup_text(body)
+
+# emit-c 的 C 产物名：与副本同目录、同样来自 ctx.tmp_seq
+fn tool_compile_art(ctx: Ptr) -> Ptr:
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let seq: I32 = cx.tmp_seq + 1
+    cx.tmp_seq = seq
+    *(ctx as *ToolCtx) = cx
+    return tool_heap_dup_text(hub_format("%s/o%d.c" as Ptr, TOOL_COMPILE_TMPDIR as Ptr, seq) as Ptr)
+
+# 编译器路径：宿主注入的绝对路径优先，未配置才退回工作区内的 bin/bscc
+# （工作区通常就是被改的那个仓库的检出，此时 ./bin/bscc 正好对）
+fn tool_compile_cc(cx: ToolCtx) -> Ptr:
+    when cx.cc != 0 && hub_strlen(cx.cc) > 0:
+        return cx.cc
+    return "./bin/bscc" as Ptr
+
+# 绝对路径 → 相对工作区的显示名（调用方 free 返回值）
+fn tool_compile_rel(abs: Ptr, ws: Ptr) -> Ptr:
+    let wn: I32 = hub_strlen(ws)
+    let an: I32 = hub_strlen(abs)
+    when an <= wn:
+        return tool_heap_dup_text(abs)
+    # 工作区根未必以 '/' 收尾，而解析器总在其后补一个分隔符 → 显示名不去掉
+    # 它就成了 "/p1.bs" 这种以斜杠开头的假绝对路径
+    let skip: I32 = wn
+    when hub_ptr_read_u8(hub_ptr_add(abs, skip)) as I32 == 47:
+        skip = skip + 1
+    let p: Ptr = tool_heap_zero(an - skip + 1)
+    when p == 0:
+        return 0 as Ptr
+    ptr_memcpy(p, ptr_add(abs, skip), (an - skip) as U64)
+    return p
+
+# 把待编文本落成一次性副本，返回其相对工作区路径（失败回 0）。
+# 序号取自 ctx.tmp_seq：一轮里多次编译不互相覆盖，名字也不来自模型。
+fn tool_compile_stage(ctx: Ptr, ws: Ptr, text: Ptr) -> Ptr:
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let seq: I32 = cx.tmp_seq + 1
+    cx.tmp_seq = seq
+    *(ctx as *ToolCtx) = cx
+    hub_mkdir(hub_format("%s/.agent" as Ptr, ws) as Ptr, TOOL_COMPILE_DIR_MODE as U32)
+    let dirs: Ptr = hub_format("%s/%s" as Ptr, ws, TOOL_COMPILE_TMPDIR as Ptr) as Ptr
+    hub_mkdir(dirs, TOOL_COMPILE_DIR_MODE as U32)
+    let nm: Ptr = hub_format("c%d.bs" as Ptr, seq) as Ptr
+    let full: Ptr = hub_format("%s/%s" as Ptr, dirs, nm) as Ptr
+    when hub_writefile(hub_from_cstr(full), hub_from_cstr(text)) == false:
+        return 0 as Ptr
+    # hub_format 的产物归 arena（不 free），跨轮存活的那一份落堆拷贝后交给调用方
+    return tool_heap_dup_text(hub_format("%s/%s" as Ptr, TOOL_COMPILE_TMPDIR as Ptr, nm) as Ptr)
+
+# 只保留从第一个 '{' 起的部分（--json-errors 的正文），无 '{' 则整段留作诊断
+fn tool_compile_body(body: Ptr) -> Ptr:
+    when body == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(body)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(body, i)) as I32 == 123:
+            let p: Ptr = tool_heap_zero(n - i + 1)
+            when p == 0:
+                return 0 as Ptr
+            ptr_memcpy(p, ptr_add(body, i), (n - i) as U64)
+            return p
+        i = i + 1
+    return tool_heap_dup_text(body)

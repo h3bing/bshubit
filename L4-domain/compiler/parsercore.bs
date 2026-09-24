@@ -1,0 +1,1626 @@
+# ================================================================
+# @title: bs-parsercore — ByteStream 语法核心（无 main，供 parser/sema 复用）
+# @layer: L4-domain/compiler
+# @category: compiler
+# @description: bootcompiler 语法层的 .bs 复刻主体：token 预载、AST arena、递归下降语法器与 AST→hub_ir 建树；main 壳在 parser.bs
+# @related: L4-domain/compiler/lexcore.bs, L2-structure/hub_ir.bs
+# @ai_keywords: parser, 语法, AST, hub_ir, 自举, bootstrap, compiler
+# @usage: import "L4-domain/compiler/parsercore.bs"
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_buffer.bs"
+import "L2-structure/hub_fmt.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/compiler/lexcore.bs"
+
+
+# ----------------------------------------------------------------
+# 〇、AST 节点类别（标签与 ast_node_type_name 对齐；表外类别 dump 为 UNKNOWN）
+# ----------------------------------------------------------------
+
+const K_PROGRAM = 0
+const K_IMPORT = 1
+const K_EXTERN = 2
+const K_CONST_DECL = 3
+const K_FN_DECL = 4
+const K_VIEW_DECL = 5
+const K_LET_STMT = 6
+const K_ASSIGN_STMT = 7
+const K_WHEN_STMT = 8
+const K_LOOP_STMT = 9
+const K_BREAK_STMT = 10
+const K_CONTINUE_STMT = 11
+const K_RETURN_STMT = 12
+const K_TRAP_STMT = 13
+const K_BINARY_EXPR = 14
+const K_UNARY_EXPR = 15
+const K_CALL_EXPR = 16
+const K_IDENT_EXPR = 17
+const K_LITERAL_EXPR = 18
+const K_BLOCK = 19
+const K_PARAM = 20
+const K_FIELD_DECL = 21
+const K_TYPE_NAME = 22
+const K_TYPE_PTR = 23
+const K_BORROW_TYPE = 24
+const K_TYPE_CAST = 25
+const K_VIEW_CONSTRUCT = 26
+const K_TABLE_TYPE = 27
+const K_TABLE_LITERAL = 28
+const K_FIELD_ACCESS = 29
+const K_BORROW_EXPR = 30
+const K_DEREF_EXPR = 31
+const K_VARIADIC = 32
+const K_SIZEOF = 33       # dump 标签 UNKNOWN
+const K_OFFSET_OF = 34    # dump 标签 UNKNOWN
+const K_STATIC_ASSERT = 35  # dump 标签 UNKNOWN
+const K_UNION_BLOCK = 36  # dump 标签 UNKNOWN
+const K_CONST_MARK = 37   # dump 标签 UNKNOWN
+const K_TYPE_FN = 38
+
+# ----------------------------------------------------------------
+# 一、预词法 token 数组（type/line/col/lexoff/lexlen），末位恒为 EOF
+# ----------------------------------------------------------------
+
+let TA_T: Ptr = 0 as Ptr
+let TA_L: Ptr = 0 as Ptr
+let TA_C: Ptr = 0 as Ptr
+let TA_O: Ptr = 0 as Ptr
+let TA_X: Ptr = 0 as Ptr
+let TA_F: Ptr = 0 as Ptr           # 每 token 的文件序号（供 sema 跨文件归因）
+let TA_CAP: I32 = 0
+let TA_N: I32 = 0
+let TA_CURF: I32 = 0               # lex_all 期间生效的文件序号
+let TP: Ptr = 0 as Ptr           # 词素字节池
+let TP_CAP: I32 = 0
+let TP_N: I32 = 0
+let TK_ERRS: I32 = 0             # 词法/语法错误计数（决定退出码）
+
+fn arr_grow4(old: Ptr) -> Ptr:
+    let np: Ptr = ptr_calloc((TA_CAP as U64) * 2, 4)
+    when old != 0:
+        ptr_memcpy(np, old, (TA_CAP as U64) * 4)
+    return np
+
+fn tp_ensure(n: I32) -> Void:
+    when TP_CAP == 0:
+        TP_CAP = 16384
+        TP = ptr_calloc(TP_CAP as U64, 1)
+    when TP_N + n <= TP_CAP:
+        return
+    loop:
+        when TP_N + n <= TP_CAP:
+            break
+        let np: Ptr = ptr_calloc((TP_CAP as U64) * 2, 1)
+        ptr_memcpy(np, TP, TP_CAP as U64)
+        TP = np
+        TP_CAP = TP_CAP * 2
+
+fn ta_push(t: I32, l: I32, c: I32, off: I32, x: I32) -> Void:
+    when TA_N >= TA_CAP:
+        when TA_CAP == 0:
+            TA_CAP = 8192
+            TA_T = ptr_calloc(TA_CAP as U64, 4)
+            TA_L = ptr_calloc(TA_CAP as U64, 4)
+            TA_C = ptr_calloc(TA_CAP as U64, 4)
+            TA_O = ptr_calloc(TA_CAP as U64, 4)
+            TA_X = ptr_calloc(TA_CAP as U64, 4)
+            TA_F = ptr_calloc(TA_CAP as U64, 4)
+        else:
+            let nc: I32 = TA_CAP * 2
+            TA_T = arr_grow4(TA_T)
+            TA_L = arr_grow4(TA_L)
+            TA_C = arr_grow4(TA_C)
+            TA_O = arr_grow4(TA_O)
+            TA_X = arr_grow4(TA_X)
+            TA_F = arr_grow4(TA_F)
+            TA_CAP = nc
+    ptr_write_i32(ptr_add(TA_T, TA_N as I32 * 4), t)
+    ptr_write_i32(ptr_add(TA_L, TA_N as I32 * 4), l)
+    ptr_write_i32(ptr_add(TA_C, TA_N as I32 * 4), c)
+    ptr_write_i32(ptr_add(TA_O, TA_N as I32 * 4), off)
+    ptr_write_i32(ptr_add(TA_X, TA_N as I32 * 4), x)
+    ptr_write_i32(ptr_add(TA_F, TA_N as I32 * 4), TA_CURF)
+    TA_N = TA_N + 1
+
+# 词素入池：截断至首个 NUL（与 C 端 %s / snprintf 语义一致），返回池内偏移
+fn tp_put_lex() -> I32:
+    let n: I32 = 0
+    loop:
+        when n >= LEX_N:
+            break
+        when ptr_read_u8(ptr_add(LEX_BUF, n)) == 0:
+            break
+        n = n + 1
+    tp_ensure(n + 1)
+    let off: I32 = TP_N
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(TP, off + i), ptr_read_u8(ptr_add(LEX_BUF, i)))
+        i = i + 1
+    TP_N = off + n
+    ptr_write_u8(ptr_add(TP, TP_N), 0 as U8)
+    return off
+
+# 将 NUL 结尾串追加进词素池（供 sema 别名前缀等新词素）；返回池内偏移
+fn tp_put_str(s: Ptr) -> I32:
+    let n: I32 = hub_strlen(s)
+    tp_ensure(n + 1)
+    let off: I32 = TP_N
+    ptr_memcpy(ptr_add(TP, off), s, n as U64)
+    TP_N = off + n
+    ptr_write_u8(ptr_add(TP, TP_N), 0 as U8)
+    return off
+
+# 节点词素是否等于 NUL 结尾串 s（截断至首个 NUL 的池内语义）
+fn nd_lex_is(i: I32, s: Ptr) -> Bool:
+    let o: I32 = nd_get(ND_O, i)
+    let n: I32 = nd_get(ND_X, i)
+    when hub_strlen(s) != n:
+        return false
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        when ptr_read_u8(ptr_add(TP, o + k)) != ptr_read_u8(ptr_add(s, k)):
+            return false
+        k = k + 1
+    return true
+
+# 拷贝节点词素到 dst（cap 含 NUL），返回长度
+fn nd_lex_get(i: I32, dst: Ptr, cap: I32) -> I32:
+    let o: I32 = nd_get(ND_O, i)
+    let n: I32 = nd_get(ND_X, i)
+    when n > cap - 1:
+        n = cap - 1
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        ptr_write_u8(ptr_add(dst, k), ptr_read_u8(ptr_add(TP, o + k)))
+        k = k + 1
+    ptr_write_u8(ptr_add(dst, k), 0)
+    return k
+
+# 以 NUL 结尾串 src 重写节点词素（import 别名前缀化，对应 C 端 mutate）
+fn nd_lex_set(i: I32, src: Ptr) -> Void:
+    let n: I32 = hub_strlen(src)
+    when n > nd_get(ND_X, i):
+        let off: I32 = tp_put_str(src)
+        nd_set(ND_O, i, off)
+        nd_set(ND_X, i, n)
+        return
+    when n > 0:
+        ptr_memcpy(ptr_add(TP, nd_get(ND_O, i)), src, n as U64)
+    nd_set(ND_X, i, n)
+
+# 预词法一个文件并追加到全局 token 数组；返回起始 token 下标，打开失败返回 -1
+fn lex_tokens() -> I32:
+    let start: I32 = TA_N
+    loop:
+        let code: I32 = lex_next()
+        when code == T_EOF:
+            ta_push(T_EOF, tok_line(), tok_col(), 0, 0)
+            break
+        when code == T_ERROR:
+            TK_ERRS = TK_ERRS + 1
+            buf_reset()
+            ta_push(T_ERROR, tok_line(), tok_col(), 0, 0)
+            continue
+        let off: I32 = tp_put_lex()
+        ta_push(code, tok_line(), tok_col(), off, TP_N - off)
+    return start
+
+fn lex_all(path: Ptr) -> I32:
+    when bs_lex_open(path) != 0:
+        return -1
+    return lex_tokens()
+
+# 字符串源词法入口（诊断路径由调用方注册）
+fn lex_all_text(text: Ptr) -> I32:
+    when bs_lex_text(text) != 0:
+        return -1
+    return lex_tokens()
+
+# ----------------------------------------------------------------
+# 二、解析位置（cur / peek，越界钳制到末尾 EOF 项，模拟 C 端 EOF 恒返）
+# ----------------------------------------------------------------
+
+let P: I32 = 0
+
+fn cidx() -> I32:
+    when P >= ta_n() - 1:
+        return ta_n() - 1
+    return P
+
+fn cur_t() -> I32:
+    return ptr_read_i32(ptr_add(TA_T, cidx() as I32 * 4))
+
+fn peek_t() -> I32:
+    let i: I32 = cidx() + 1
+    when i >= ta_n():
+        i = ta_n() - 1
+    return ptr_read_i32(ptr_add(TA_T, i as I32 * 4))
+
+fn cur_l() -> I32:
+    return ptr_read_i32(ptr_add(TA_L, cidx() as I32 * 4))
+
+fn cur_c() -> I32:
+    return ptr_read_i32(ptr_add(TA_C, cidx() as I32 * 4))
+
+fn cur_o() -> I32:
+    return ptr_read_i32(ptr_add(TA_O, cidx() as I32 * 4))
+
+fn cur_x() -> I32:
+    return ptr_read_i32(ptr_add(TA_X, cidx() as I32 * 4))
+
+fn next_t() -> Void:
+    P = P + 1
+
+# 有效 token 末尾（cidx/peek 钳制用）。多文件分段解析时由驱动设置
+# TA_LIM = 本段 lex_all 结束时的 TA_N（含末尾 EOF 哨兵）；0 = 单一整段。
+let TA_LIM: I32 = 0
+
+fn ta_n() -> I32:
+    when TA_LIM > 0 && TA_LIM < TA_N:
+        return TA_LIM
+    return TA_N
+
+fn check_t(t: I32) -> Bool:
+    return cur_t() == t
+
+fn check_peek_t(t: I32) -> Bool:
+    return peek_t() == t
+
+fn expect_t(t: I32) -> Bool:
+    when check_t(t):
+        next_t()
+        return true
+    TK_ERRS = TK_ERRS + 1
+    return false
+
+# 当前词素是否等于 NUL 结尾串 s
+fn cur_is(s: Ptr) -> Bool:
+    let o: I32 = cur_o()
+    let n: I32 = cur_x()
+    when hub_strlen(s) != n:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(TP, o + i)) != ptr_read_u8(ptr_add(s, i)):
+            return false
+        i = i + 1
+    return true
+
+# ----------------------------------------------------------------
+# 三、AST 节点池（平铺数组 = hub_ir 雏形）
+# ----------------------------------------------------------------
+
+let ND_K: Ptr = 0 as Ptr
+let ND_L: Ptr = 0 as Ptr
+let ND_C: Ptr = 0 as Ptr
+let ND_O: Ptr = 0 as Ptr
+let ND_X: Ptr = 0 as Ptr
+let ND_HD: Ptr = 0 as Ptr        # 首子
+let ND_TL: Ptr = 0 as Ptr        # 尾子
+let ND_NC: Ptr = 0 as Ptr        # 子数
+let ND_NS: Ptr = 0 as Ptr        # 兄弟链
+let ND_F: Ptr = 0 as Ptr         # 节点所在文件序号
+let ND_TT: Ptr = 0 as Ptr        # 建节点时 token 码（字面量子类/运算符判别）
+let ND_TA: Ptr = 0 as Ptr        # sema 类型标注槽（0 = 无）
+let ND_IV: Ptr = 0 as Ptr        # 附加整数值（TABLE_TYPE = 行数 token 下标; `_` 存 -1=推导; -1 无）
+let ND_IL: Ptr = 0 as Ptr        # ND_IV 为 token 下标时对应词素长度
+let ND_CAP: I32 = 0
+let ND_N: I32 = 0
+
+fn nd_grow(old: Ptr) -> Ptr:
+    let np: Ptr = ptr_calloc((ND_CAP as U64) * 2, 4)
+    ptr_memcpy(np, old, (ND_CAP as U64) * 4)
+    return np
+
+fn nd_alloc() -> I32:
+    when ND_N >= ND_CAP:
+        when ND_CAP == 0:
+            ND_CAP = 8192
+            ND_K = ptr_calloc(ND_CAP as U64, 4)
+            ND_L = ptr_calloc(ND_CAP as U64, 4)
+            ND_C = ptr_calloc(ND_CAP as U64, 4)
+            ND_O = ptr_calloc(ND_CAP as U64, 4)
+            ND_X = ptr_calloc(ND_CAP as U64, 4)
+            ND_HD = ptr_calloc(ND_CAP as U64, 4)
+            ND_TL = ptr_calloc(ND_CAP as U64, 4)
+            ND_NC = ptr_calloc(ND_CAP as U64, 4)
+            ND_NS = ptr_calloc(ND_CAP as U64, 4)
+            ND_F = ptr_calloc(ND_CAP as U64, 4)
+            ND_TT = ptr_calloc(ND_CAP as U64, 4)
+            ND_TA = ptr_calloc(ND_CAP as U64, 4)
+            ND_IV = ptr_calloc(ND_CAP as U64, 4)
+            ND_IL = ptr_calloc(ND_CAP as U64, 4)
+        else:
+            let nc: I32 = ND_CAP * 2
+            ND_K = nd_grow(ND_K)
+            ND_L = nd_grow(ND_L)
+            ND_C = nd_grow(ND_C)
+            ND_O = nd_grow(ND_O)
+            ND_X = nd_grow(ND_X)
+            ND_HD = nd_grow(ND_HD)
+            ND_TL = nd_grow(ND_TL)
+            ND_NC = nd_grow(ND_NC)
+            ND_NS = nd_grow(ND_NS)
+            ND_F = nd_grow(ND_F)
+            ND_TT = nd_grow(ND_TT)
+            ND_TA = nd_grow(ND_TA)
+            ND_IV = nd_grow(ND_IV)
+            ND_IL = nd_grow(ND_IL)
+            ND_CAP = nc
+    let i: I32 = ND_N
+    ND_N = ND_N + 1
+    ptr_write_i32(ptr_add(ND_K, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_L, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_C, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_O, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_X, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_NC, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_TA, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_HD, i as I32 * 4), -1)
+    ptr_write_i32(ptr_add(ND_TL, i as I32 * 4), -1)
+    ptr_write_i32(ptr_add(ND_NS, i as I32 * 4), -1)
+    ptr_write_i32(ptr_add(ND_IV, i as I32 * 4), -1)
+    ptr_write_i32(ptr_add(ND_IL, i as I32 * 4), 0)
+    ptr_write_i32(ptr_add(ND_F, i as I32 * 4), TA_CURF)
+    ptr_write_i32(ptr_add(ND_TT, i as I32 * 4), cur_t())
+    return i
+
+fn nd_new_at(kind: I32, l: I32, c: I32, o: I32, x: I32) -> I32:
+    let i: I32 = nd_alloc()
+    ptr_write_i32(ptr_add(ND_K, i as I32 * 4), kind)
+    ptr_write_i32(ptr_add(ND_L, i as I32 * 4), l)
+    ptr_write_i32(ptr_add(ND_C, i as I32 * 4), c)
+    ptr_write_i32(ptr_add(ND_O, i as I32 * 4), o)
+    ptr_write_i32(ptr_add(ND_X, i as I32 * 4), x)
+    return i
+
+fn nd_new(kind: I32) -> I32:
+    return nd_new_at(kind, cur_l(), cur_c(), cur_o(), cur_x())
+
+# 第 k 个子节点（沿兄弟链行走），越界返回 -1
+fn nd_child(i: I32, k: I32) -> I32:
+    let ch: I32 = nd_get(ND_HD, i)
+    let n: I32 = 0
+    loop:
+        when ch < 0:
+            return -1
+        when n >= k:
+            return ch
+        ch = nd_get(ND_NS, ch)
+        n = n + 1
+    return -1
+
+fn nd_set(p: Ptr, i: I32, v: I32) -> Void:
+    ptr_write_i32(ptr_add(p, i as I32 * 4), v)
+
+fn nd_get(p: Ptr, i: I32) -> I32:
+    return ptr_read_i32(ptr_add(p, i as I32 * 4))
+
+# C add_child 同款：NULL 直接忽略
+fn add_child(p: I32, ch: I32) -> Void:
+    when p < 0 || ch < 0:
+        return
+    when nd_get(ND_TL, p) >= 0:
+        nd_set(ND_NS, nd_get(ND_TL, p), ch)
+    else:
+        nd_set(ND_HD, p, ch)
+    nd_set(ND_TL, p, ch)
+    nd_set(ND_NC, p, nd_get(ND_NC, p) + 1)
+
+# ----------------------------------------------------------------
+# 四、类型表达式（parse_type_expr 镜像）
+# ----------------------------------------------------------------
+
+fn parse_type_expr() -> I32:
+    when check_t(T_LBRACKET):
+        next_t()
+        when !check_t(T_IDENT):
+            TK_ERRS = TK_ERRS + 1
+            return -1
+        let n: I32 = nd_new(K_TABLE_TYPE)
+        add_child(n, nd_new(K_TYPE_NAME))
+        next_t()
+        when !check_t(T_SEMICOLON):
+            TK_ERRS = TK_ERRS + 1
+            return -1
+        next_t()
+        when check_t(T_INTEGER):
+            nd_set(ND_IV, n, cidx())
+            nd_set(ND_IL, n, cur_x())
+            next_t()
+        else when check_t(T_IDENT) && cur_is("_" as Ptr):
+            nd_set(ND_IV, n, -1)
+            next_t()
+        else:
+            TK_ERRS = TK_ERRS + 1
+            return -1
+        when !check_t(T_RBRACKET):
+            TK_ERRS = TK_ERRS + 1
+            return -1
+        next_t()
+        return n
+    when check_t(T_BIT_AND):
+        next_t()
+        let inner: I32 = parse_type_expr()
+        when inner < 0:
+            return -1
+        let n2: I32 = nd_new(K_BORROW_TYPE)
+        add_child(n2, inner)
+        return n2
+    when check_t(T_STAR):
+        next_t()
+        let inner2: I32 = parse_type_expr()
+        when inner2 < 0:
+            return -1
+        let n3: I32 = nd_new(K_TYPE_PTR)
+        add_child(n3, inner2)
+        return n3
+    when check_t(T_FN):
+        next_t()
+        let n4: I32 = nd_new(K_TYPE_FN)
+        when !expect_t(T_LPAREN):
+            return -1
+        loop:
+            when check_t(T_NEWLINE):
+                next_t()
+                continue
+            break
+        loop:
+            when !check_t(T_RPAREN) && !check_t(T_EOF):
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+                when check_t(T_RPAREN):
+                    break
+                let pt: I32 = parse_type_expr()
+                when pt < 0:
+                    return -1
+                when nd_get(ND_K, pt) == K_TYPE_FN:
+                    TK_ERRS = TK_ERRS + 1
+                    return -1
+                add_child(n4, pt)
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+                when check_t(T_COMMA):
+                    next_t()
+                else:
+                    break
+            else:
+                break
+        when !expect_t(T_RPAREN):
+            return -1
+        when !expect_t(T_ARROW):
+            return -1
+        let rt: I32 = parse_type_expr()
+        when rt < 0:
+            return -1
+        when nd_get(ND_K, rt) == K_TYPE_FN:
+            TK_ERRS = TK_ERRS + 1
+            return -1
+        add_child(n4, rt)
+        return n4
+    when check_t(T_IDENT):
+        let c0: I32 = 0
+        when cur_x() > 0:
+            c0 = ptr_read_u8(ptr_add(TP, cur_o())) as I32
+        when c0 >= 97 && c0 <= 122:
+            when !cur_is("string" as Ptr) && !cur_is("bool" as Ptr) && !cur_is("void" as Ptr):
+                TK_ERRS = TK_ERRS + 1
+        let n5: I32 = nd_new(K_TYPE_NAME)
+        next_t()
+        return n5
+    TK_ERRS = TK_ERRS + 1
+    return -1
+
+# ----------------------------------------------------------------
+# 五、表达式（primary / binary / as 链；与 C 同构）
+# ----------------------------------------------------------------
+
+fn kwident(t: I32) -> Bool:
+    return t == T_IDENT || t == T_VIEW || t == T_FN || t == T_LOOP || t == T_RETURN || t == T_BREAK || t == T_CONTINUE || t == T_TRAP || t == T_LET || t == T_CONST || t == T_IMPORT || t == T_EXTERN || t == T_WHEN || t == T_ELSE || t == T_AS
+
+# 递归深度守卫（跨平台栈容量: Windows 默认 1MB 栈, 深层嵌套表达式/语句
+# 不得溢出宿主进程）。PD_*_LIM == 0 = 仅观测; > 0 时超限报解析错误。
+const PD_EXPR_HARD = 400
+const PD_STMT_HARD = 400
+let g_pd_expr: I32 = 0
+let g_pd_expr_peak: I32 = 0
+let PD_EXPR_LIM: I32 = 0
+let g_pd_stmt: I32 = 0
+let g_pd_stmt_peak: I32 = 0
+let PD_STMT_LIM: I32 = 0
+
+fn parse_expr() -> I32:
+    g_pd_expr = g_pd_expr + 1
+    when g_pd_expr > g_pd_expr_peak:
+        g_pd_expr_peak = g_pd_expr
+    when PD_EXPR_LIM != 0 && g_pd_expr > PD_EXPR_LIM:
+        g_pd_expr = g_pd_expr - 1
+        TK_ERRS = TK_ERRS + 1
+        return -1
+    let r: I32 = parse_binary(0)
+    g_pd_expr = g_pd_expr - 1
+    return r
+
+fn parse_primary() -> I32:
+    return parse_primary_i()
+
+fn parse_primary_i() -> I32:
+    let t: I32 = cur_t()
+    let node: I32 = -1
+    when kwident(t):
+        when check_peek_t(T_LPAREN):
+            node = parse_call()
+            return parse_postfix(node)
+        when t == T_IDENT && check_peek_t(T_LBRACE):
+            node = parse_view_construct()
+            return parse_postfix(node)
+        when t == T_WHEN || t == T_ELSE:
+            node = nd_new(K_IDENT_EXPR)
+            next_t()
+            loop:
+                when check_t(T_EOF) || check_t(T_NEWLINE) || check_t(T_RBRACE):
+                    break
+                next_t()
+            return parse_postfix(node)
+        node = nd_new(K_IDENT_EXPR)
+        next_t()
+        return parse_postfix(node)
+    when t == T_INTEGER || t == T_FLOAT || t == T_STRING || t == T_TRUE || t == T_FALSE || t == T_NULL:
+        let lit: I32 = nd_new(K_LITERAL_EXPR)
+        next_t()
+        return lit
+    when t == T_LPAREN:
+        node = parse_paren()
+        when node < 0:
+            return -1
+        return parse_postfix(node)
+    when t == T_BIT_AND:
+        node = parse_borrow()
+        return parse_postfix(node)
+    when t == T_NOT || t == T_MINUS:
+        let u: I32 = nd_new(K_UNARY_EXPR)
+        next_t()
+        let o1: I32 = parse_primary()
+        add_child(u, o1)
+        return parse_postfix(u)
+    when t == T_STAR:
+        let d: I32 = nd_new(K_DEREF_EXPR)
+        next_t()
+        let o2: I32 = parse_primary()
+        add_child(d, o2)
+        return parse_postfix(d)
+    when t == T_SIZEOF:
+        let s: I32 = nd_new(K_SIZEOF)
+        next_t()
+        expect_t(T_LPAREN)
+        let tn: I32 = parse_type_expr()
+        expect_t(T_RPAREN)
+        add_child(s, tn)
+        return parse_postfix(s)
+    when t == T_OFFSET_OF:
+        let ofs: I32 = nd_new(K_OFFSET_OF)
+        next_t()
+        expect_t(T_LPAREN)
+        let tn2: I32 = parse_type_expr()
+        expect_t(T_DOT)
+        let fn1: I32 = -1
+        when check_t(T_IDENT):
+            fn1 = nd_new(K_IDENT_EXPR)
+            next_t()
+        expect_t(T_RPAREN)
+        add_child(ofs, tn2)
+        add_child(ofs, fn1)
+        return parse_postfix(ofs)
+    when t == T_LBRACKET:
+        let tbl: I32 = nd_new(K_TABLE_LITERAL)
+        next_t()
+        loop:
+            when check_t(T_NEWLINE):
+                next_t()
+                continue
+            break
+        loop:
+            when !check_t(T_RBRACKET) && !check_t(T_EOF):
+                let e: I32 = parse_expr()
+                when e < 0:
+                    TK_ERRS = TK_ERRS + 1
+                    return -1
+                add_child(tbl, e)
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+                when check_t(T_COMMA):
+                    next_t()
+                    loop:
+                        when check_t(T_NEWLINE):
+                            next_t()
+                            continue
+                        break
+                else:
+                    break
+            else:
+                break
+        expect_t(T_RBRACKET)
+        return parse_postfix(tbl)
+    TK_ERRS = TK_ERRS + 1
+    return -1
+
+# DOT 后缀链（field access + module.func 调用）
+fn parse_postfix(node0: I32) -> I32:
+    when node0 < 0:
+        return -1
+    let node: I32 = node0
+    loop:
+        when check_t(T_DOT):
+            next_t()
+            let ftt: I32 = cur_t()
+            let fl: I32 = cur_l()
+            let fc: I32 = cur_c()
+            let fo: I32 = cur_o()
+            let fx: I32 = cur_x()
+            let f: I32 = -1
+            when check_t(T_IDENT):
+                f = nd_new(K_IDENT_EXPR)
+                next_t()
+            when f < 0:
+                f = nd_new_at(K_IDENT_EXPR, fl, fc, fo, fx)
+                nd_set(ND_TT, f, ftt)
+            let a: I32 = nd_new_at(K_FIELD_ACCESS, fl, fc, fo, fx)
+            nd_set(ND_TT, a, ftt)
+            add_child(a, node)
+            add_child(a, f)
+            node = a
+            when check_t(T_LPAREN):
+                next_t()
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+                let call: I32 = nd_new_at(K_CALL_EXPR, fl, fc, fo, fx)
+                nd_set(ND_TT, call, ftt)
+                add_child(call, node)
+                loop:
+                    when !check_t(T_RPAREN) && !check_t(T_EOF):
+                        let arg: I32 = parse_expr()
+                        add_child(call, arg)
+                        when check_t(T_COMMA):
+                            next_t()
+                            loop:
+                                when check_t(T_NEWLINE):
+                                    next_t()
+                                    continue
+                                break
+                        else:
+                            break
+                    else:
+                        break
+                expect_t(T_RPAREN)
+                node = call
+        else:
+            break
+    return node
+
+fn parse_paren() -> I32:
+    when !expect_t(T_LPAREN):
+        return -1
+    let e: I32 = parse_expr()
+    when e < 0:
+        return -1
+    expect_t(T_RPAREN)
+    return e
+
+fn parse_borrow() -> I32:
+    let n: I32 = nd_new(K_BORROW_EXPR)
+    expect_t(T_BIT_AND)
+    let e: I32 = parse_primary()
+    add_child(n, e)
+    return n
+
+fn parse_call() -> I32:
+    let n: I32 = nd_new(K_CALL_EXPR)
+    when check_t(T_IDENT):
+        add_child(n, nd_new(K_IDENT_EXPR))
+        next_t()
+    expect_t(T_LPAREN)
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            continue
+        break
+    loop:
+        when !check_t(T_RPAREN) && !check_t(T_EOF):
+            let a: I32 = parse_expr()
+            add_child(n, a)
+            when check_t(T_COMMA):
+                next_t()
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+            else:
+                break
+        else:
+            break
+    expect_t(T_RPAREN)
+    return n
+
+fn precedence(t: I32) -> I32:
+    when t == T_OR:
+        return 2
+    when t == T_AND:
+        return 3
+    when t == T_EQ || t == T_NE:
+        return 4
+    when t == T_LT || t == T_GT || t == T_LE || t == T_GE:
+        return 5
+    when t == T_BIT_OR:
+        return 6
+    when t == T_BIT_XOR:
+        return 7
+    when t == T_BIT_AND:
+        return 8
+    when t == T_SHL || t == T_SHR:
+        return 9
+    when t == T_PLUS || t == T_MINUS:
+        return 10
+    when t == T_STAR || t == T_SLASH || t == T_PERCENT:
+        return 11
+    return -1
+
+fn parse_binary(min_p: I32) -> I32:
+    let left: I32 = parse_primary()
+    when left < 0:
+        return -1
+    loop:
+        loop:
+            when !check_t(T_AS):
+                break
+            let c: I32 = nd_new(K_TYPE_CAST)
+            add_child(c, left)
+            next_t()
+            let ty: I32 = -1
+            when check_t(T_IDENT):
+                ty = nd_new(K_TYPE_NAME)
+                next_t()
+            else when check_t(T_STAR) || check_t(T_BIT_AND) || check_t(T_LBRACKET):
+                ty = parse_type_expr()
+            else:
+                TK_ERRS = TK_ERRS + 1
+                break
+            add_child(c, ty)
+            left = c
+        let p: I32 = precedence(cur_t())
+        when p < min_p || p < 0:
+            break
+        let ot: I32 = cur_t()
+        let ol: I32 = cur_l()
+        let oc: I32 = cur_c()
+        let oo: I32 = cur_o()
+        let ox: I32 = cur_x()
+        next_t()
+        let right: I32 = parse_binary(p + 1)
+        when right < 0:
+            return -1
+        let n: I32 = nd_new_at(K_BINARY_EXPR, ol, oc, oo, ox)
+        nd_set(ND_TT, n, ot)
+        add_child(n, left)
+        add_child(n, right)
+        left = n
+    return left
+
+fn parse_view_construct() -> I32:
+    let n: I32 = nd_new(K_VIEW_CONSTRUCT)
+    when check_t(T_IDENT):
+        add_child(n, nd_new(K_TYPE_NAME))
+        next_t()
+    expect_t(T_LBRACE)
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            continue
+        break
+    loop:
+        when !check_t(T_RBRACE) && !check_t(T_EOF):
+            when check_t(T_IDENT):
+                add_child(n, nd_new(K_IDENT_EXPR))
+                next_t()
+            when !expect_t(T_COLON):
+                break
+            let val: I32 = parse_expr()
+            when val < 0:
+                break
+            add_child(n, val)
+            when check_t(T_COMMA):
+                next_t()
+            loop:
+                when check_t(T_NEWLINE):
+                    next_t()
+                    continue
+                break
+        else:
+            break
+    expect_t(T_RBRACE)
+    return n
+
+# ----------------------------------------------------------------
+# 六、块与语句（缩进列驱动，同 C）
+# ----------------------------------------------------------------
+
+fn parse_block(base_indent: I32) -> I32:
+    g_pd_stmt = g_pd_stmt + 1
+    when g_pd_stmt > g_pd_stmt_peak:
+        g_pd_stmt_peak = g_pd_stmt
+    when PD_STMT_LIM != 0 && g_pd_stmt > PD_STMT_LIM:
+        g_pd_stmt = g_pd_stmt - 1
+        TK_ERRS = TK_ERRS + 1
+        return nd_new(K_BLOCK)
+    let n: I32 = nd_new(K_BLOCK)
+    loop:
+        when check_t(T_EOF):
+            break
+        when cur_c() <= base_indent && cur_t() != T_NEWLINE:
+            break
+        loop:
+            when check_t(T_NEWLINE):
+                next_t()
+                continue
+            break
+        when check_t(T_EOF):
+            break
+        when cur_c() <= base_indent:
+            break
+        let s: I32 = parse_stmt()
+        when s >= 0:
+            add_child(n, s)
+        else:
+            next_t()
+        loop:
+            when check_t(T_SEMICOLON):
+                next_t()
+                continue
+            break
+        loop:
+            when check_t(T_NEWLINE):
+                next_t()
+                continue
+            break
+    g_pd_stmt = g_pd_stmt - 1
+    return n
+
+fn parse_let() -> I32:
+    let n: I32 = nd_new(K_LET_STMT)
+    expect_t(T_LET)
+    when check_t(T_IDENT):
+        add_child(n, nd_new(K_IDENT_EXPR))
+        next_t()
+    else:
+        TK_ERRS = TK_ERRS + 1
+        return n
+    when check_t(T_COLON):
+        next_t()
+        add_child(n, parse_type_expr())
+    else:
+        TK_ERRS = TK_ERRS + 1
+    when check_t(T_ASSIGN):
+        next_t()
+        add_child(n, parse_expr())
+    return n
+
+fn parse_import() -> I32:
+    let n: I32 = nd_new(K_IMPORT)
+    expect_t(T_IMPORT)
+    when check_t(T_STRING):
+        add_child(n, nd_new(K_LITERAL_EXPR))
+        next_t()
+    when check_t(T_AS):
+        next_t()
+        when check_t(T_IDENT):
+            add_child(n, nd_new(K_IDENT_EXPR))
+            next_t()
+        else:
+            TK_ERRS = TK_ERRS + 1
+    return n
+
+fn parse_const_decl() -> I32:
+    let n: I32 = nd_new(K_CONST_DECL)
+    expect_t(T_CONST)
+    when check_t(T_IDENT):
+        add_child(n, nd_new(K_IDENT_EXPR))
+        next_t()
+    when check_t(T_COLON):
+        next_t()
+        add_child(n, parse_type_expr())
+    expect_t(T_ASSIGN)
+    add_child(n, parse_expr())
+    return n
+
+fn parse_extern() -> I32:
+    let n: I32 = nd_new(K_EXTERN)
+    expect_t(T_EXTERN)
+    when check_t(T_STRING):
+        add_child(n, nd_new(K_LITERAL_EXPR))
+        next_t()
+        expect_t(T_COLON)
+        loop:
+            when check_t(T_NEWLINE):
+                next_t()
+                continue
+            break
+        loop:
+            when !check_t(T_EOF):
+                when cur_c() > 0 && cur_c() <= nd_get(ND_C, n) && cur_t() != T_NEWLINE:
+                    break
+                when check_t(T_FN):
+                    add_child(n, parse_fn())
+                else:
+                    next_t()
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+            else:
+                break
+        return n
+    loop:
+        when check_t(T_FN):
+            add_child(n, parse_fn())
+            break
+        else:
+            break
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            continue
+        break
+    return n
+
+fn parse_fn() -> I32:
+    let n: I32 = nd_new(K_FN_DECL)
+    expect_t(T_FN)
+    when check_t(T_IDENT):
+        add_child(n, nd_new(K_IDENT_EXPR))
+        next_t()
+    when check_t(T_LPAREN):
+        next_t()
+        loop:
+            when !check_t(T_RPAREN) && !check_t(T_EOF):
+                when check_t(T_VARIADIC):
+                    let vp: I32 = nd_new(K_PARAM)
+                    add_child(vp, nd_new(K_VARIADIC))
+                    next_t()
+                    when check_t(T_IDENT):
+                        add_child(vp, nd_new(K_IDENT_EXPR))
+                        next_t()
+                    when check_t(T_COLON):
+                        next_t()
+                        add_child(vp, parse_type_expr())
+                    add_child(n, vp)
+                    break
+                let pnode: I32 = nd_new(K_PARAM)
+                when check_t(T_CONST):
+                    add_child(pnode, nd_new(K_CONST_MARK))
+                    next_t()
+                when check_t(T_IDENT) || cur_t() == T_VIEW || cur_t() == T_FN:
+                    add_child(pnode, nd_new(K_IDENT_EXPR))
+                    next_t()
+                when check_t(T_COLON):
+                    next_t()
+                    add_child(pnode, parse_type_expr())
+                else:
+                    TK_ERRS = TK_ERRS + 1
+                add_child(n, pnode)
+                when check_t(T_COMMA):
+                    next_t()
+                else:
+                    break
+            else:
+                break
+        expect_t(T_RPAREN)
+    when check_t(T_ARROW):
+        next_t()
+        add_child(n, parse_type_expr())
+    when check_t(T_COLON):
+        next_t()
+        loop:
+            when check_t(T_NEWLINE):
+                next_t()
+                continue
+            break
+        when check_t(T_EOF) || cur_t() == T_NEWLINE:
+            add_child(n, nd_new(K_BLOCK))
+        else when cur_c() > nd_get(ND_C, n):
+            add_child(n, parse_block(nd_get(ND_C, n)))
+        else:
+            when check_t(T_FN) || check_t(T_VIEW) || check_t(T_EXTERN) || check_t(T_CONST) || check_t(T_IMPORT):
+                add_child(n, nd_new(K_BLOCK))
+            else:
+                let b: I32 = nd_new(K_BLOCK)
+                add_child(b, parse_stmt())
+                add_child(n, b)
+    else:
+        return n
+    return n
+
+fn parse_view() -> I32:
+    let n: I32 = nd_new(K_VIEW_DECL)
+    expect_t(T_VIEW)
+    when check_t(T_IDENT):
+        add_child(n, nd_new(K_IDENT_EXPR))
+        next_t()
+    expect_t(T_COLON)
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            continue
+        break
+    let vi: I32 = nd_get(ND_C, n)
+    let g_line: I32 = -1
+    let g_col: I32 = -1
+    loop:
+        when !check_t(T_EOF):
+            loop:
+                when check_t(T_NEWLINE):
+                    next_t()
+                    continue
+                break
+            when cur_c() > 0 && cur_c() <= vi:
+                break
+            when check_t(T_EOF):
+                break
+            when cur_l() == g_line && cur_c() == g_col:
+                TK_ERRS = TK_ERRS + 1
+                next_t()
+                continue
+            g_line = cur_l()
+            g_col = cur_c()
+            when check_t(T_IDENT) && cur_is("union" as Ptr) && check_peek_t(T_AT):
+                let u: I32 = nd_new(K_UNION_BLOCK)
+                let ui: I32 = cur_c()
+                next_t()
+                next_t()
+                add_child(u, parse_expr())
+                expect_t(T_COLON)
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+                let ug_line: I32 = -1
+                let ug_col: I32 = -1
+                loop:
+                    when !check_t(T_EOF):
+                        when cur_c() > 0 && cur_c() <= ui:
+                            break
+                        when cur_l() == ug_line && cur_c() == ug_col:
+                            TK_ERRS = TK_ERRS + 1
+                            next_t()
+                            continue
+                        ug_line = cur_l()
+                        ug_col = cur_c()
+                        let m: I32 = nd_new(K_FIELD_DECL)
+                        when check_t(T_IDENT):
+                            add_child(m, nd_new(K_IDENT_EXPR))
+                            next_t()
+                        when check_t(T_COLON):
+                            next_t()
+                        else:
+                            TK_ERRS = TK_ERRS + 1
+                        add_child(m, parse_type_expr())
+                        when check_t(T_AT):
+                            TK_ERRS = TK_ERRS + 1
+                        add_child(u, m)
+                        loop:
+                            when check_t(T_NEWLINE):
+                                next_t()
+                                continue
+                            break
+                    else:
+                        break
+                add_child(n, u)
+                continue
+            let f: I32 = nd_new(K_FIELD_DECL)
+            when check_t(T_CONST):
+                add_child(f, nd_new(K_CONST_MARK))
+                next_t()
+            when check_t(T_IDENT):
+                add_child(f, nd_new(K_IDENT_EXPR))
+                next_t()
+            when check_t(T_COLON):
+                next_t()
+            else:
+                TK_ERRS = TK_ERRS + 1
+            add_child(f, parse_type_expr())
+            let arr_done: Bool = false
+            when check_t(T_LBRACKET):
+                TK_ERRS = TK_ERRS + 1
+                loop:
+                    when check_t(T_AT) || check_t(T_NEWLINE) || check_t(T_EOF) || check_t(T_RBRACE):
+                        break
+                    next_t()
+                when check_t(T_AT):
+                    next_t()
+                    parse_expr()
+                    arr_done = true
+            when !arr_done:
+                when check_t(T_AT):
+                    next_t()
+                    add_child(f, parse_expr())
+                else:
+                    TK_ERRS = TK_ERRS + 1
+            add_child(n, f)
+        else:
+            break
+    return n
+
+fn parse_loop() -> I32:
+    let n: I32 = nd_new(K_LOOP_STMT)
+    expect_t(T_LOOP)
+    expect_t(T_COLON)
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            continue
+        break
+    add_child(n, parse_block(nd_get(ND_C, n)))
+    return n
+
+fn parse_return() -> I32:
+    let n: I32 = nd_new(K_RETURN_STMT)
+    expect_t(T_RETURN)
+    when !check_t(T_NEWLINE) && !check_t(T_EOF):
+        add_child(n, parse_expr())
+    return n
+
+fn parse_trap() -> I32:
+    let n: I32 = nd_new(K_TRAP_STMT)
+    expect_t(T_TRAP)
+    expect_t(T_LPAREN)
+    expect_t(T_RPAREN)
+    return n
+
+fn parse_when() -> I32:
+    let n: I32 = nd_new(K_WHEN_STMT)
+    let when_col: I32 = cur_c()
+    expect_t(T_WHEN)
+    add_child(n, parse_expr())
+    expect_t(T_COLON)
+    let then_b: I32 = -1
+    when check_t(T_NEWLINE):
+        loop:
+            when check_t(T_NEWLINE):
+                next_t()
+                continue
+            break
+        then_b = parse_block(when_col)
+    else:
+        then_b = nd_new(K_BLOCK)
+        loop:
+            when !check_t(T_NEWLINE) && !check_t(T_EOF):
+                let single: I32 = parse_stmt()
+                when single >= 0:
+                    add_child(then_b, single)
+                else:
+                    next_t()
+                loop:
+                    when check_t(T_SEMICOLON):
+                        next_t()
+                        continue
+                    break
+                when check_t(T_NEWLINE) || check_t(T_EOF):
+                    break
+            else:
+                break
+    add_child(n, then_b)
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            continue
+        break
+    loop:
+        when check_t(T_ELSE):
+            when cur_c() < when_col:
+                break
+            next_t()
+            when check_t(T_COLON):
+                next_t()
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+                when check_t(T_EOF) || (cur_c() > 0 && cur_c() <= when_col && cur_t() != T_NEWLINE):
+                    return n
+                add_child(n, parse_block(when_col))
+                return n
+            else when check_t(T_WHEN):
+                next_t()
+                add_child(n, parse_expr())
+                expect_t(T_COLON)
+                loop:
+                    when check_t(T_NEWLINE):
+                        next_t()
+                        continue
+                    break
+                add_child(n, parse_block(when_col))
+            else:
+                break
+            loop:
+                when check_t(T_NEWLINE):
+                    next_t()
+                    continue
+                break
+        else:
+            break
+    return n
+
+fn parse_stmt() -> I32:
+    let t: I32 = cur_t()
+    when t == T_SEMICOLON:
+        return -1
+    when t == T_LET:
+        return parse_let()
+    when t == T_IMPORT:
+        return parse_import()
+    when t == T_CONST:
+        return parse_const_decl()
+    when t == T_EXTERN:
+        return parse_extern()
+    when t == T_FN:
+        return parse_fn()
+    when t == T_VIEW:
+        return parse_view()
+    when t == T_WHEN:
+        return parse_when()
+    when t == T_LOOP:
+        return parse_loop()
+    when t == T_BREAK:
+        let b: I32 = nd_new(K_BREAK_STMT)
+        next_t()
+        return b
+    when t == T_CONTINUE:
+        let cc: I32 = nd_new(K_CONTINUE_STMT)
+        next_t()
+        return cc
+    when t == T_RETURN:
+        return parse_return()
+    when t == T_TRAP:
+        return parse_trap()
+    when t == T_STATIC_ASSERT:
+        let sa: I32 = nd_new(K_STATIC_ASSERT)
+        next_t()
+        expect_t(T_LPAREN)
+        add_child(sa, parse_expr())
+        expect_t(T_COMMA)
+        when check_t(T_STRING):
+            add_child(sa, nd_new(K_LITERAL_EXPR))
+            next_t()
+        else:
+            TK_ERRS = TK_ERRS + 1
+            return sa
+        expect_t(T_RPAREN)
+        return sa
+    when t == T_IDENT && cur_is("static" as Ptr):
+        next_t()
+        return parse_stmt()
+    when t == T_IDENT && (cur_is("for" as Ptr) || cur_is("while" as Ptr)):
+        TK_ERRS = TK_ERRS + 1
+        loop:
+            when check_t(T_EOF) || check_t(T_NEWLINE) || check_t(T_RBRACE):
+                break
+            next_t()
+        return -1
+    let expr: I32 = parse_expr()
+    when expr < 0:
+        loop:
+            when check_t(T_EOF) || check_t(T_NEWLINE) || check_t(T_RBRACE):
+                break
+            next_t()
+        return -1
+    when check_t(T_ASSIGN):
+        let asg: I32 = nd_new(K_ASSIGN_STMT)
+        add_child(asg, expr)
+        next_t()
+        add_child(asg, parse_expr())
+        return asg
+    return expr
+
+# ----------------------------------------------------------------
+# 七、程序入口与 AST dump（--emit-ast 契约缩进树）
+# ----------------------------------------------------------------
+
+fn parse_program() -> I32:
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            when check_t(T_EOF):
+                break
+            continue
+        break
+    let prog: I32 = nd_new(K_PROGRAM)
+    loop:
+        when !check_t(T_EOF):
+            let s: I32 = parse_stmt()
+            when s >= 0:
+                add_child(prog, s)
+            else:
+                next_t()
+            loop:
+                when check_t(T_SEMICOLON):
+                    next_t()
+                    continue
+                break
+            loop:
+                when check_t(T_NEWLINE):
+                    next_t()
+                    continue
+                break
+        else:
+            break
+    return prog
+
+# 导入单元语法循环（镜像 C 端 merge_imports/runtime 自动导入的内联解析：
+# 起始 NEWLINE 跳过遇 EOF 即断；语句循环无分号折叠）
+fn parse_import_unit() -> I32:
+    loop:
+        when check_t(T_NEWLINE):
+            next_t()
+            when check_t(T_EOF):
+                break
+            continue
+        break
+    let prog: I32 = nd_new(K_PROGRAM)
+    loop:
+        when !check_t(T_EOF):
+            let s: I32 = parse_stmt()
+            when s >= 0:
+                add_child(prog, s)
+            else:
+                next_t()
+            loop:
+                when check_t(T_NEWLINE):
+                    next_t()
+                    continue
+                break
+        else:
+            break
+    return prog
+
+fn kind_name(kind: I32) -> Ptr:
+    when kind == K_PROGRAM:
+        return "PROGRAM" as Ptr
+    when kind == K_IMPORT:
+        return "IMPORT" as Ptr
+    when kind == K_EXTERN:
+        return "EXTERN" as Ptr
+    when kind == K_CONST_DECL:
+        return "CONST_DECL" as Ptr
+    when kind == K_FN_DECL:
+        return "FN_DECL" as Ptr
+    when kind == K_VIEW_DECL:
+        return "VIEW_DECL" as Ptr
+    when kind == K_LET_STMT:
+        return "LET_STMT" as Ptr
+    when kind == K_ASSIGN_STMT:
+        return "ASSIGN_STMT" as Ptr
+    when kind == K_WHEN_STMT:
+        return "WHEN_STMT" as Ptr
+    when kind == K_LOOP_STMT:
+        return "LOOP_STMT" as Ptr
+    when kind == K_BREAK_STMT:
+        return "BREAK_STMT" as Ptr
+    when kind == K_CONTINUE_STMT:
+        return "CONTINUE_STMT" as Ptr
+    when kind == K_RETURN_STMT:
+        return "RETURN_STMT" as Ptr
+    when kind == K_TRAP_STMT:
+        return "TRAP_STMT" as Ptr
+    when kind == K_BINARY_EXPR:
+        return "BINARY_EXPR" as Ptr
+    when kind == K_UNARY_EXPR:
+        return "UNARY_EXPR" as Ptr
+    when kind == K_CALL_EXPR:
+        return "CALL_EXPR" as Ptr
+    when kind == K_IDENT_EXPR:
+        return "IDENT_EXPR" as Ptr
+    when kind == K_LITERAL_EXPR:
+        return "LITERAL_EXPR" as Ptr
+    when kind == K_BLOCK:
+        return "BLOCK" as Ptr
+    when kind == K_PARAM:
+        return "PARAM" as Ptr
+    when kind == K_FIELD_DECL:
+        return "FIELD_DECL" as Ptr
+    when kind == K_TYPE_NAME:
+        return "TYPE_NAME" as Ptr
+    when kind == K_TYPE_PTR:
+        return "TYPE_PTR" as Ptr
+    when kind == K_BORROW_TYPE:
+        return "BORROW_TYPE" as Ptr
+    when kind == K_TYPE_CAST:
+        return "TYPE_CAST" as Ptr
+    when kind == K_VIEW_CONSTRUCT:
+        return "VIEW_CONSTRUCT" as Ptr
+    when kind == K_TABLE_TYPE:
+        return "TABLE_TYPE" as Ptr
+    when kind == K_TABLE_LITERAL:
+        return "TABLE_LITERAL" as Ptr
+    when kind == K_FIELD_ACCESS:
+        return "FIELD_ACCESS" as Ptr
+    when kind == K_BORROW_EXPR:
+        return "BORROW_EXPR" as Ptr
+    when kind == K_DEREF_EXPR:
+        return "DEREF_EXPR" as Ptr
+    when kind == K_VARIADIC:
+        return "VARIADIC" as Ptr
+    return "UNKNOWN" as Ptr
+
+fn dump_node(out: HubBuffer, i: I32, depth: I32) -> Void:
+    let d: I32 = 0
+    loop:
+        when d >= depth * 2:
+            break
+        fmt_buf_putc(out, 32)
+        d = d + 1
+    fmt_buf_puts(out, kind_name(nd_get(ND_K, i)))
+    let x: I32 = nd_get(ND_X, i)
+    when x > 0:
+        fmt_buf_putc(out, 32)
+        fmt_buf_putc(out, 39)
+        let k: I32 = 0
+        loop:
+            when k >= x:
+                break
+            fmt_buf_putc(out, ptr_read_u8(ptr_add(TP, nd_get(ND_O, i) + k)))
+            k = k + 1
+        fmt_buf_putc(out, 39)
+    when nd_get(ND_L, i) > 0:
+        fmt_buf_puts(out, " @" as Ptr)
+        fmt_buf_puti(out, nd_get(ND_L, i) as I64)
+        fmt_buf_putc(out, 58)
+        fmt_buf_puti(out, nd_get(ND_C, i) as I64)
+    when nd_get(ND_NC, i) > 0:
+        fmt_buf_puts(out, " (" as Ptr)
+        fmt_buf_puti(out, nd_get(ND_NC, i) as I64)
+        fmt_buf_puts(out, " children)\n" as Ptr)
+        let ch: I32 = nd_get(ND_HD, i)
+        loop:
+            when ch < 0:
+                break
+            dump_node(out, ch, depth + 1)
+            ch = nd_get(ND_NS, ch)
+    else:
+        fmt_buf_putc(out, 10)
+
+# ----------------------------------------------------------------
+# 九、AST → hub_ir 规范树（供 L5 编译/LSP 管道消费；BSPARSE_IR=1 启用）
+#     每节点 = MAP{kind, lex?, line, col, kids:SEQ}；输出 = 规范序列化字节流的 hex
+# ----------------------------------------------------------------
+
+let IRP: Ptr = 0 as Ptr
+let IRP_N: I32 = 0
+
+# 全量复位解析器游标（token 表/词素池/节点池/IR 池）。
+# 各缓冲整体释放置 0（含 CAP）：长跑宿主周期末 hub_arena_reset 后旧 arena
+# 指针已悬垂, 保留即野指针；分配点均有 CAP==0 / 增长判据, 会重新分配。
+fn pc_reset() -> Void:
+    TA_N = 0
+    TP_N = 0
+    TA_CURF = 0
+    TK_ERRS = 0
+    P = 0
+    ND_N = 0
+    TA_LIM = 0
+    IRP_N = 0
+    g_pd_expr = 0
+    g_pd_stmt = 0
+    ptr_free(TA_T)
+    ptr_free(TA_L)
+    ptr_free(TA_C)
+    ptr_free(TA_O)
+    ptr_free(TA_X)
+    ptr_free(TA_F)
+    TA_T = 0 as Ptr
+    TA_L = 0 as Ptr
+    TA_C = 0 as Ptr
+    TA_O = 0 as Ptr
+    TA_X = 0 as Ptr
+    TA_F = 0 as Ptr
+    TA_CAP = 0
+    ptr_free(TP)
+    TP = 0 as Ptr
+    TP_CAP = 0
+    ptr_free(ND_K)
+    ptr_free(ND_L)
+    ptr_free(ND_C)
+    ptr_free(ND_O)
+    ptr_free(ND_X)
+    ptr_free(ND_HD)
+    ptr_free(ND_TL)
+    ptr_free(ND_NC)
+    ptr_free(ND_NS)
+    ptr_free(ND_F)
+    ptr_free(ND_TT)
+    ptr_free(ND_TA)
+    ptr_free(ND_IV)
+    ptr_free(ND_IL)
+    ND_K = 0 as Ptr
+    ND_L = 0 as Ptr
+    ND_C = 0 as Ptr
+    ND_O = 0 as Ptr
+    ND_X = 0 as Ptr
+    ND_HD = 0 as Ptr
+    ND_TL = 0 as Ptr
+    ND_NC = 0 as Ptr
+    ND_NS = 0 as Ptr
+    ND_F = 0 as Ptr
+    ND_TT = 0 as Ptr
+    ND_TA = 0 as Ptr
+    ND_IV = 0 as Ptr
+    ND_IL = 0 as Ptr
+    ND_CAP = 0
+    ptr_free(IRP)
+    IRP = 0 as Ptr
+
+fn ir_bump(n: I32) -> Ptr:
+    when IRP == 0 || IRP_N + n > 262144:
+        IRP = ptr_calloc(1 as U64, 262144 as U64)
+        IRP_N = 0
+    let p: Ptr = ptr_add(IRP, IRP_N)
+    IRP_N = IRP_N + n
+    return p
+
+fn ir_lexdup(i: I32) -> Ptr:
+    let n: I32 = nd_get(ND_X, i)
+    let p: Ptr = ir_bump(n + 1)
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        *(ptr_add(p, k) as *U8) = ptr_read_u8(ptr_add(TP, nd_get(ND_O, i) + k))
+        k = k + 1
+    *(ptr_add(p, n) as *U8) = 0
+    return p
+
+fn __ir_kids(a: Ptr, i: I32) -> U64:
+    let s: U64 = ir_seq(a)
+    let ch: I32 = nd_get(ND_HD, i)
+    loop:
+        when ch < 0:
+            break
+        ir_append_child(a, s, ir_of_node(a, ch))
+        ch = nd_get(ND_NS, ch)
+    return s
+
+fn ir_of_node(a: Ptr, i: I32) -> U64:
+    let m: U64 = ir_map(a)
+    ir_append_child(a, m, ir_pair(a, "col" as Ptr, ir_int(a, (nd_get(ND_C, i) as I64))))
+    ir_append_child(a, m, ir_pair(a, "kids" as Ptr, __ir_kids(a, i)))
+    ir_append_child(a, m, ir_pair(a, "kind" as Ptr, ir_text(a, kind_name(nd_get(ND_K, i)))))
+    let x: I32 = nd_get(ND_X, i)
+    when x > 0:
+        ir_append_child(a, m, ir_pair(a, "lex" as Ptr, ir_text(a, ir_lexdup(i))))
+    ir_append_child(a, m, ir_pair(a, "line" as Ptr, ir_int(a, (nd_get(ND_L, i) as I64))))
+    return m
+

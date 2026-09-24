@@ -1,0 +1,592 @@
+# ================================================================
+# @title: Session — 会话身份、持久化与裁剪
+# @layer: L6-app/agent
+# @category: agent
+# @description: 长期运行的编程智能体必须跨进程记住会话：账户名/会话 id 白名单校验（二者会进路径，注入即逃逸），消息环落确定性 JSON（存取自称一致），裁剪只丢中段且报出丢了几条，覆盖写有退化保护（新建的空会话不许静默抹掉磁盘上的历史）
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, L2-structure/hub_ir.bs, L4-domain/codec/document/json.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/msg_log.bs
+# @ai_keywords: hub, session, 会话, 账户, 持久化, 裁剪, trim, json, workspace, L6, agent
+# @usage: s = session_open(store, "alice", "s1"); session_push(s, MSG_ROLE_USER, "改个 bug", 0 as Ptr); sess_save(s, store, 0 as U8)
+# @complexity: high
+# ================================================================
+#
+# 写在这里而不是藏在实现里的判断：
+#
+# 1) **账户名与会话 id 是输入，不是标识符**。二者直接拼进 `<store>/<account>/<id>.json`，
+#    而 id 在 ACP 里由**客户端**给出（P4-2）。所以白名单必须是逐字节的
+#    `[a-z0-9_-]{1,32}`，且在拼接**之前**判完 —— 先拼后归一化等于把 `../` 的裁决
+#    交给一个没被设计来拒绝它的函数。
+# 2) **裁剪是显式的，静默变瘦是事故**。`session_trim` 丢中段并返回条数；除此之外内存行数
+#    比磁盘少一半以上即 `SESS_ERR_DEGRADED`。这条与 `ckb_save_guard_ok` 同性质但**判据不同**：
+#    索引重建是常态，会话历史不是 —— 所以按行数比例判，不按绝对行数一刀切。
+# 3) **JSON 字节确定性**与索引同一条契约：键序固定、不依赖任何哈希序，
+#    于是「save→load→save 逐字节相同」可断言。
+# 4) 关闭的会话只读。`session_push` 在 CLOSED 上回错且不改任何计数 ——
+#    模型对「为什么这一轮没进历史」必须拿得到答案。
+# 5) 坏档不当空档用：版本不符、缺 `rows` 一律载入失败（回 0），由调用方决定新建还是报错。
+#
+# 所有权：`Session` 持有并释放它的 `MsgLog`；`id/account/ws` 是 Tier-2 堆串。
+# 入参字符串一律当场复制，底座不借调用方的指针过夜。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码家族 SESS_ERR_*（README §五 预留段：-81 起）
+# ----------------------------------------------------------------
+
+const SESS_ERR_ARG = -81          # 账户名/会话 id 不合白名单，或入参为空
+const SESS_ERR_NOTFOUND = -82     # 占位：本层函数以空指针表达「没这份档」，P4-2 的 ACP 响应要把它翻成码
+const SESS_ERR_CLOSED = -83       # 会话已关闭，不再接受写入
+const SESS_ERR_TRIM = -84         # 保留头尾之和超过上限，裁不到界内
+const SESS_ERR_DEGRADED = -85     # 覆盖写会让磁盘上的历史明显变瘦且非显式裁剪
+
+const SESS_NAME_MAX = 32
+const SESS_FILE_VERSION: U32 = 1
+const SESS_PATH_MAX = 1024
+
+const SESS_OPEN: U8 = 1
+const SESS_CLOSED: U8 = 2
+
+# 退化保护：磁盘行数到这个量级才认定「这是一份有历史价值的会话」
+const SESS_MIN_ROWS = 16
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+
+view Session:                                      # HUB_SESSION = 1222，SIZE 104
+    header: HubHeader @ 0
+    id: Ptr @ 32
+    account: Ptr @ 40
+    ws: Ptr @ 48                                    # 该会话的工作目录（可空，P4-2 用）
+    log: Ptr @ 56                                   # MsgLog，本视图是唯一释放者
+    state: U8 @ 64
+    dirty: U8 @ 65
+    trimmed: U8 @ 66
+    reserved: U8 @ 67
+    turn_seq: I32 @ 68
+    created_ms: I64 @ 72
+    last_ms: I64 @ 80
+    next: Ptr @ 88                                  # 进程内会话链（P4-2 注册表用）
+    tokens: I32 @ 96
+
+const SESSION_SIZE = 104
+
+fn sess_or_empty(s: Ptr) -> Ptr:
+    when s == 0:
+        return "" as Ptr
+    return s
+
+# ----------------------------------------------------------------
+# 三、身份白名单：逐字节 [a-z0-9_-]{1,32}
+# 不认 '.'（含 ".."）、不认 '/'、不认空格、不认任何非 ASCII —— 中文账户名请另做映射，
+# 这里放开一分，路径就多一分可能被解释的写法。
+# ----------------------------------------------------------------
+
+fn sess_name_ok(name: Ptr) -> I32:
+    when name == 0:
+        return 0
+    let n: I32 = hub_strlen(name)
+    when n <= 0 || n > SESS_NAME_MAX:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(name, i)) as I32
+        let ok: I32 = 0
+        when c >= 97 && c <= 122:
+            ok = 1
+        when c >= 48 && c <= 57:
+            ok = 1
+        when c == 45 || c == 95:
+            ok = 1
+        when ok == 0:
+            return 0
+        i = i + 1
+    return 1
+
+# ----------------------------------------------------------------
+# 四、新建、释放与读写
+# ----------------------------------------------------------------
+
+fn session_new(account: Ptr, id: Ptr, ws: Ptr) -> Ptr:
+    when sess_name_ok(account) == 0 || sess_name_ok(id) == 0:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(SESSION_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: Session
+    v.header = hub_header_create(HUB_SESSION, SESSION_SIZE as U32)
+    v.id = tool_heap_dup_text(id)
+    v.account = tool_heap_dup_text(account)
+    v.ws = tool_heap_dup_text(ws)
+    v.log = msg_log_new()
+    v.state = SESS_OPEN
+    v.dirty = 1 as U8
+    v.trimmed = 0 as U8
+    v.reserved = 0 as U8
+    v.turn_seq = 0
+    v.created_ms = hub_time_millis()
+    v.last_ms = v.created_ms
+    v.next = 0 as Ptr
+    v.tokens = 0
+    *(p as *Session) = v
+    when v.id == 0 || v.account == 0 || v.log == 0:
+        session_free(p)
+        return 0 as Ptr
+    return p
+
+fn session_free(s: Ptr):
+    when s == 0:
+        return
+    let v: Session = *(s as *Session)
+    when v.header.type != HUB_SESSION:
+        return
+    msg_log_free(v.log)
+    tool_heap_free(v.id)
+    tool_heap_free(v.account)
+    tool_heap_free(v.ws)
+    tool_heap_free(s)
+    return
+
+fn session_is_session(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    when (*(s as *Session)).header.type != HUB_SESSION:
+        return 0
+    return 1
+
+fn session_state(s: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return 0
+    return (*(s as *Session)).state as I32
+
+fn session_count(s: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return 0
+    return msg_log_count((*(s as *Session)).log)
+
+fn session_turn(s: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return 0
+    return (*(s as *Session)).turn_seq
+
+fn session_tokens(s: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return 0
+    return (*(s as *Session)).tokens
+
+fn session_id(s: Ptr) -> Ptr:
+    when session_is_session(s) == 0:
+        return 0 as Ptr
+    return (*(s as *Session)).id
+
+fn session_log(s: Ptr) -> Ptr:
+    when session_is_session(s) == 0:
+        return 0 as Ptr
+    return (*(s as *Session)).log
+
+# 追加一条消息。关闭态回 SESS_ERR_CLOSED，不改任何计数。
+fn session_push(s: Ptr, role: U8, content: Ptr, tool_call_id: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return SESS_ERR_ARG
+    let v: Session = *(s as *Session)
+    when v.state != SESS_OPEN:
+        return SESS_ERR_CLOSED
+    let node: Ptr = msg_log_push(v.log, role, content, tool_call_id)
+    when node == 0:
+        return SESS_ERR_ARG
+    v.dirty = 1 as U8
+    v.last_ms = hub_time_millis()
+    *(s as *Session) = v
+    return 0
+
+# 记一次轮次：turn_seq 与 token 账只在这里加，别处改就是两处真相
+fn session_note_turn(s: Ptr, tokens: I32) -> I32:
+    when session_is_session(s) == 0:
+        return SESS_ERR_ARG
+    let v: Session = *(s as *Session)
+    when v.state != SESS_OPEN:
+        return SESS_ERR_CLOSED
+    v.turn_seq = v.turn_seq + 1
+    v.tokens = v.tokens + tokens
+    v.dirty = 1 as U8
+    v.last_ms = hub_time_millis()
+    *(s as *Session) = v
+    return 0
+
+# 取消位：宿主收到 session/cancel 后置起，编排器在每轮边界查它。
+# 复用 §二 那个 reserved 槽 —— 视图布局与 SIZE 都不动，落盘 JSON 也不含它：
+# 取消是**这一程进程内**的意图，重启后从磁盘读回的会话没有「继续取消」这回事。
+fn session_cancel(s: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return SESS_ERR_ARG
+    let v: Session = *(s as *Session)
+    v.reserved = 1 as U8
+    *(s as *Session) = v
+    return 0
+
+fn session_cancelled(s: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return 0
+    return (*(s as *Session)).reserved as I32
+
+# 清取消位：一次提示词的开头调它，否则上一条的取消会把下一条一起掐死
+fn session_clear_cancel(s: Ptr):
+    when session_is_session(s) == 0:
+        return
+    let v: Session = *(s as *Session)
+    v.reserved = 0 as U8
+    *(s as *Session) = v
+    return
+
+fn session_close(s: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return SESS_ERR_ARG
+    let v: Session = *(s as *Session)
+    v.state = SESS_CLOSED
+    v.dirty = 1 as U8
+    *(s as *Session) = v
+    return 0
+
+# ----------------------------------------------------------------
+# 五、路径与目录：拼接之前先过白名单（§一 之 1）
+# ----------------------------------------------------------------
+
+fn sess_path(out: Ptr, store: Ptr, account: Ptr, id: Ptr) -> I32:
+    when out == 0 || store == 0:
+        return SESS_ERR_ARG
+    when sess_name_ok(account) == 0 || sess_name_ok(id) == 0:
+        return SESS_ERR_ARG
+    let p: Ptr = hub_format("%s/%s/%s.json" as Ptr, store, account, id) as Ptr
+    let n: I32 = hub_strlen(p)
+    when n >= SESS_PATH_MAX:
+        return SESS_ERR_ARG
+    ptr_memcpy(out, p as Ptr, n as U64)
+    ptr_write_u8(ptr_add(out, n), 0 as U8)
+    return 0
+
+# 逐级建目录：每遇到一个 '/' 就把该处截断建一次目录，建完复原。
+# 循环走完全程时，**文件所在的父目录已经建好**，所以循环外不再补一次 mkdir ——
+# 补的那一次参数是完整文件路径，会把 `s1.json` 建成一个目录，随后写档必失败。
+# 已存在即失败但无害，故不看返回值。
+fn sess_mkpath(path: Ptr) -> I32:
+    when path == 0:
+        return SESS_ERR_ARG
+    let n: I32 = hub_strlen(path)
+    when n <= 0 || n >= SESS_PATH_MAX:
+        return SESS_ERR_ARG
+    let buf: Ptr = ptr_calloc(1, SESS_PATH_MAX as U64)
+    when buf == 0:
+        return SESS_ERR_ARG
+    ptr_memcpy(buf, path, n as U64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(buf, i)) == 47:
+            when i > 0:
+                ptr_write_u8(ptr_add(buf, i), 0 as U8)
+                hub_mkdir(buf, 493)
+                ptr_write_u8(ptr_add(buf, i), 47 as U8)
+        i = i + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 六、落盘（确定性 JSON）
+# 键序 = 写入序：version id account turn created last state tokens rows
+#   rows 每项：role content tool_call_id tool_calls tokens ts
+# ----------------------------------------------------------------
+
+# 退化保护判据：磁盘 disk 行、内存 mem 行。force 或刚裁剪过即放行 —— 那是显式决定。
+fn sess_guard_ok(disk: I32, mem: I32, trimmed: U8, force: U8) -> I32:
+    when force != 0 || trimmed != 0:
+        return 0
+    when disk < SESS_MIN_ROWS:
+        return 0
+    when mem * 2 < disk:
+        return SESS_ERR_DEGRADED
+    return 0
+
+fn sess_row_json(a: Ptr, seq: U64, node: Ptr):
+    let r: MsgRecord = *(node as *MsgRecord)
+    let one: U64 = ir_map(a)
+    ir_append_child(a, one, ir_pair(a, "role" as Ptr, ir_int(a, r.role as I64)))
+    ir_append_child(a, one, ir_pair(a, "content" as Ptr, ir_text(a, sess_or_empty(r.content))))
+    ir_append_child(a, one, ir_pair(a, "tool_call_id" as Ptr, ir_text(a, sess_or_empty(r.tool_call_id))))
+    ir_append_child(a, one, ir_pair(a, "tool_calls" as Ptr, ir_text(a, sess_or_empty(r.tool_calls))))
+    ir_append_child(a, one, ir_pair(a, "tokens" as Ptr, ir_int(a, r.tokens as I64)))
+    ir_append_child(a, one, ir_pair(a, "ts" as Ptr, ir_int(a, r.ts_ms)))
+    ir_append_child(a, seq, one)
+    return
+
+fn sess_save(s: Ptr, store: Ptr, force: U8) -> I32:
+    when session_is_session(s) == 0 || store == 0:
+        return SESS_ERR_ARG
+    let v: Session = *(s as *Session)
+    let path: Ptr = ptr_calloc(1, SESS_PATH_MAX as U64)
+    when path == 0:
+        return TOOL_ERR_ROW
+    let pr: I32 = sess_path(path, store, v.account, v.id)
+    when pr != 0:
+        return pr
+    let disk_rows: I32 = sess_file_rows(path)
+    let g: I32 = sess_guard_ok(disk_rows, session_count(s), v.trimmed, force)
+    when g != 0:
+        return g
+    sess_mkpath(path)
+    let a: Ptr = ir_arena_create(64)
+    when a == 0:
+        return TOOL_ERR_ROW
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    ir_append_child(a, root, ir_pair(a, "version" as Ptr, ir_int(a, SESS_FILE_VERSION as I64)))
+    ir_append_child(a, root, ir_pair(a, "id" as Ptr, ir_text(a, sess_or_empty(v.id))))
+    ir_append_child(a, root, ir_pair(a, "account" as Ptr, ir_text(a, sess_or_empty(v.account))))
+    ir_append_child(a, root, ir_pair(a, "turn" as Ptr, ir_int(a, v.turn_seq as I64)))
+    ir_append_child(a, root, ir_pair(a, "created" as Ptr, ir_int(a, v.created_ms)))
+    ir_append_child(a, root, ir_pair(a, "last" as Ptr, ir_int(a, v.last_ms)))
+    ir_append_child(a, root, ir_pair(a, "state" as Ptr, ir_int(a, v.state as I64)))
+    ir_append_child(a, root, ir_pair(a, "tokens" as Ptr, ir_int(a, v.tokens as I64)))
+    let seq: U64 = ir_seq(a)
+    ir_append_child(a, root, ir_pair(a, "rows" as Ptr, seq))
+    let cur: Ptr = msg_log_head(v.log)
+    loop:
+        when cur == 0:
+            break
+        sess_row_json(a, seq, cur)
+        cur = (*(cur as *MsgRecord)).next
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        return TOOL_ERR_ROW
+    let sl: HubSlice = json_encode(m)
+    let n: I32 = slice_len(sl)
+    let out: Ptr = tool_heap_zero(n + 1)
+    when out == 0:
+        slice_free(sl)
+        ir_model_free(m)
+        return TOOL_ERR_ROW
+    when n > 0:
+        ptr_memcpy(out, sl.data, n as U64)
+    let ok: Bool = hub_writefile(hub_from_cstr(path), hub_from_cstr(out))
+    slice_free(sl)
+    ir_model_free(m)
+    tool_heap_free(out)
+    when ok == false:
+        return TOOL_ERR_CALL
+    let v2: Session = *(s as *Session)
+    v2.dirty = 0 as U8
+    v2.trimmed = 0 as U8
+    *(s as *Session) = v2
+    return 0
+
+# 只数行数，不解析正文（退化保护判据要用它，它必须比整档解析便宜）
+fn sess_file_rows(path: Ptr) -> I32:
+    when path == 0:
+        return 0
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let rows: U64 = ir_map_find(a, root, "rows" as Ptr)
+    let n: I32 = 0
+    when rows != 0:
+        when ir_kind(a, rows) == IR_KIND_SEQ:
+            n = ir_child_count(a, rows) as I32
+    ir_model_free(m)
+    return n
+
+# ----------------------------------------------------------------
+# 七、读取：坏档不当空档用（版本不符 / 缺 rows / rows 不是数组 ⇒ 回 0）
+# ----------------------------------------------------------------
+
+fn sess_text_of(a: Ptr, one: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, one, key)
+    when h == 0:
+        return 0 as Ptr
+    let s: Ptr = ir_text_of(a, h)
+    when s == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text(s)
+
+fn sess_int_of(a: Ptr, one: U64, key: Ptr, dflt: I64) -> I64:
+    let h: U64 = ir_map_find(a, one, key)
+    when h == 0:
+        return dflt
+    return ir_int_of(a, h)
+
+fn sess_load(store: Ptr, account: Ptr, id: Ptr) -> Ptr:
+    when store == 0 || sess_name_ok(account) == 0 || sess_name_ok(id) == 0:
+        return 0 as Ptr
+    let path: Ptr = ptr_calloc(1, SESS_PATH_MAX as U64)
+    when path == 0:
+        return 0 as Ptr
+    when sess_path(path, store, account, id) != 0:
+        return 0 as Ptr
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0 as Ptr
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when sess_int_of(a, root, "version" as Ptr, -1 as I64) as U32 != SESS_FILE_VERSION:
+        ir_model_free(m)
+        return 0 as Ptr
+    let rows: U64 = ir_map_find(a, root, "rows" as Ptr)
+    when rows == 0 || ir_kind(a, rows) != IR_KIND_SEQ:
+        ir_model_free(m)
+        return 0 as Ptr
+    let s: Ptr = session_new(account, id, 0 as Ptr)
+    when s == 0:
+        ir_model_free(m)
+        return 0 as Ptr
+    let lg: Ptr = (*(s as *Session)).log
+    let cnt: I32 = ir_child_count(a, rows) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let one: U64 = ir_child_at(a, rows, i)
+        when one != 0 && ir_kind(a, one) == IR_KIND_MAP:
+            let role: U8 = sess_int_of(a, one, "role" as Ptr, 0 as I64) as U8
+            let ct: Ptr = sess_text_of(a, one, "content" as Ptr)
+            let tc: Ptr = sess_text_of(a, one, "tool_call_id" as Ptr)
+            let node: Ptr = msg_log_push(lg, role, sess_or_empty(ct), tc)
+            when node != 0:
+                msg_record_set_tokens(node, sess_int_of(a, one, "tokens" as Ptr, 0 as I64) as I32)
+                msg_record_set_ts(node, sess_int_of(a, one, "ts" as Ptr, 0 as I64))
+            let raw: Ptr = sess_text_of(a, one, "tool_calls" as Ptr)
+            when raw != 0:
+                when node != 0:
+                    msg_record_set_tool_calls(node, raw)
+                tool_heap_free(raw)
+            tool_heap_free(ct)
+            tool_heap_free(tc)
+        i = i + 1
+    let v: Session = *(s as *Session)
+    v.turn_seq = sess_int_of(a, root, "turn" as Ptr, 0 as I64) as I32
+    v.tokens = sess_int_of(a, root, "tokens" as Ptr, 0 as I64) as I32
+    v.created_ms = sess_int_of(a, root, "created" as Ptr, 0 as I64)
+    v.last_ms = sess_int_of(a, root, "last" as Ptr, 0 as I64)
+    let st: I64 = sess_int_of(a, root, "state" as Ptr, SESS_OPEN as I64)
+    v.state = st as U8
+    v.dirty = 0 as U8
+    v.trimmed = 0 as U8
+    *(s as *Session) = v
+    ir_model_free(m)
+    return s
+
+# ----------------------------------------------------------------
+# 八、裁剪：保首尾、丢中段，且必须报出丢了几条
+# keep_head + keep_tail > max_nodes 时无解 —— 回 SESS_ERR_TRIM，一条都不动。
+# ----------------------------------------------------------------
+
+fn sess_drop_node(node: Ptr):
+    let v: MsgRecord = *(node as *MsgRecord)
+    tool_heap_free(v.content)
+    tool_heap_free(v.tool_call_id)
+    tool_heap_free(v.tool_calls)
+    tool_heap_free(node)
+    return
+
+# 走 k 步（k 可为 0，即原地）；越界即回 0
+fn sess_walk(from: Ptr, k: I32) -> Ptr:
+    let cur: Ptr = from
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        when cur == 0:
+            break
+        cur = (*(cur as *MsgRecord)).next
+        i = i + 1
+    return cur
+
+fn session_trim(s: Ptr, max_nodes: I32, keep_head: I32, keep_tail: I32) -> I32:
+    when session_is_session(s) == 0 || max_nodes <= 0:
+        return SESS_ERR_ARG
+    let v: Session = *(s as *Session)
+    when v.state != SESS_OPEN:
+        return SESS_ERR_CLOSED
+    let total: I32 = msg_log_count(v.log)
+    when total <= max_nodes:
+        return 0
+    when keep_head < 0 || keep_tail < 0:
+        return SESS_ERR_ARG
+    when keep_head + keep_tail > max_nodes:
+        return SESS_ERR_TRIM
+    let head: Ptr = msg_log_head(v.log)
+    # 走到这里必有 keep_head + keep_tail <= max_nodes < total，
+    # 所以要丢的条数恒为正、第一段待丢也恒在链上 —— 不必再为它设兜底分支。
+    let to_drop: I32 = total - keep_head - keep_tail
+    let first_drop: Ptr = sess_walk(head, keep_head)
+    let rest: Ptr = sess_walk(first_drop, to_drop)
+    let prev: Ptr = sess_walk(head, keep_head - 1)
+    let dropped: I32 = 0
+    let cur: Ptr = first_drop
+    loop:
+        when cur == 0:
+            break
+        when dropped >= to_drop:
+            break
+        let nxt: Ptr = (*(cur as *MsgRecord)).next
+        sess_drop_node(cur)
+        cur = nxt
+        dropped = dropped + 1
+    when dropped == 0:
+        # 链比 count 短才会走到这里（count 漂移）。此时一格没释放，
+        # 若继续把 head 改写成 rest（=0）就是整链失联 —— 报 0 条，原样交回。
+        return 0
+    let lg: MsgLog = *(v.log as *MsgLog)
+    when keep_head == 0:
+        lg.head = rest
+    else:
+        let pv: MsgRecord = *(prev as *MsgRecord)
+        pv.next = rest
+        *(prev as *MsgRecord) = pv
+    when rest == 0:
+        when keep_head == 0:
+            lg.tail = 0 as Ptr
+        else:
+            lg.tail = prev
+    lg.count = lg.count - dropped
+    *(v.log as *MsgLog) = lg
+    let v2: Session = *(s as *Session)
+    v2.dirty = 1 as U8
+    v2.trimmed = 1 as U8
+    *(s as *Session) = v2
+    return dropped
+
+# ----------------------------------------------------------------
+# 九、打开：只读盘上有的那一条，没有就是没有
+# ----------------------------------------------------------------
+
+fn sess_file_exists(store: Ptr, account: Ptr, id: Ptr) -> I32:
+    let path: Ptr = ptr_calloc(1, SESS_PATH_MAX as U64)
+    when path == 0:
+        return 0
+    when sess_path(path, store, account, id) != 0:
+        return 0
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0
+    return 1
+
+# 不回一条新建的空会话。调用方要的就是「盘上有没有、读回几条」这一判，
+# 而顺手新建还把 ws_root 丢了（session_new 的第三参给的是 0），工作区就空了。
+fn session_open(store: Ptr, account: Ptr, id: Ptr) -> Ptr:
+    when sess_file_exists(store, account, id) == 0:
+        return 0 as Ptr
+    return sess_load(store, account, id)

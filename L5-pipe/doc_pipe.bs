@@ -1,0 +1,254 @@
+# ================================================================
+# @title: DocPipe — 统一文档处理管道
+# @layer: main-flow/L5-pipe
+# @category: document
+# @description: 各类文档格式的统一处理管道：格式实现收敛为 DocFormatOps 注册表（规范 §6.6.6），parse/export/close 只经唯一查找函数分派；九格式模型统一为 HubIrModel 信封，doc_pipe_convert 经 IR 中枢跨格式直转；新增格式 = 表加一行
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_map.bs, L2-structure/hub_slice.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs, L4-domain/codec/document/json.bs
+# @ai_keywords: hub, docpipe, 文档管道, 统一接口, 编解码, 注册表, 文档, 转换
+# @usage: d = doc_pipe_create("json", opts) 后 doc_pipe_open/parse/export，最后 doc_pipe_close；跨格式用 doc_pipe_convert("json","yaml",src,n,out)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_map.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/document/hub_kv.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/document/csv.bs"
+import "L4-domain/codec/document/ini.bs"
+import "L4-domain/codec/document/toml.bs"
+import "L4-domain/codec/document/yaml.bs"
+import "L4-domain/codec/document/xml.bs"
+import "L4-domain/codec/document/html.bs"
+import "L4-domain/codec/document/markdown.bs"
+import "L4-domain/codec/document/table_md.bs"
+
+# ----------------------------------------------------------------
+# 一、文档管道阶段状态常量（窄类型注册：与 state U8 字段比较免 as）
+# ----------------------------------------------------------------
+
+const DOC_PIPE_NEW       : U8 = 0   # 已创建未打开
+const DOC_PIPE_OPENED    : U8 = 1   # 已打开源
+const DOC_PIPE_VALIDATED : U8 = 2   # 已校验
+const DOC_PIPE_PARSED    : U8 = 3   # 已解析
+const DOC_PIPE_CLOSED    : U8 = 4   # 已关闭
+
+# ----------------------------------------------------------------
+# 二、错误码常量（统一各阶段返回语义）
+# ----------------------------------------------------------------
+
+const DOC_ERR_OK        = 0     # 成功
+const DOC_ERR_SKIP      = 1     # 该格式跳过本阶段（非错误）
+const DOC_ERR_OPEN      = -1    # 打开失败
+const DOC_ERR_VALIDATE  = -2    # 校验失败
+const DOC_ERR_PARSE     = -3    # 解析失败
+const DOC_ERR_CONVERT   = -4    # 转换失败
+const DOC_ERR_EXPORT    = -5    # 导出失败
+const DOC_ERR_NOT_OPENED = -6   # 解析/导出前未打开
+const DOC_ERR_BIND      = -7    # 绑定无效阶段
+
+# ----------------------------------------------------------------
+# 三、统一选项视图：文档处理所需全部参数
+# source 为源文本；opts 亦可直接传文本指针（视为内联源）
+# ----------------------------------------------------------------
+
+view DocPipeOptions:
+    header:     HubHeader @ 0    # type = HUB_DOCUMENT
+    source:     Ptr @ 32         # 源输入（原始文本）
+    target:     Ptr @ 40         # 目标格式（转换用）
+    flags:      U8 @ 48          # 扩展标志
+
+const DOC_PIPE_OPTS_SIZE = 56
+
+# 取源文本：opts 为 DocPipeOptions 结构时取 source 字段；否则视为内联文本
+fn doc_opts_source(opts: Ptr) -> Ptr:
+    when opts == 0:
+        return 0 as Ptr
+    when *(opts as *U16) == HUB_DOCUMENT:
+        let s: Ptr = *(ptr_add(opts, 32) as *Ptr)
+        when s != 0:
+            return s
+        return 0 as Ptr
+    return opts
+
+# ----------------------------------------------------------------
+# 四、统一文档管道视图
+# ----------------------------------------------------------------
+
+view DocPipe:
+    header:    HubHeader @ 0    # type = HUB_DOCUMENT
+    format:    Ptr @ 32         # 格式名（json/csv/toml/yaml/xml/ini/markdown/html/table_md）
+    state:     U8 @ 40          # 当前阶段：DOC_PIPE_*
+    doc:       Ptr @ 48         # 统一文档模型（模型堆单元指针，header.type 判别）
+    opts:      Ptr @ 56         # 选项视图
+
+const DOC_PIPE_SIZE = 64
+
+# ----------------------------------------------------------------
+# 五、格式 Ops 注册表（规范 §6.6.6：分派收敛到唯一查找点）
+# decode/encode 九格式签名天然统一，直绑；free 按模型类薄包装对齐签名
+# ----------------------------------------------------------------
+
+view DocFormatOps:
+    format:     Ptr                 @ 0    # 判别键（格式名）
+    decode:     fn(Ptr, I32) -> Ptr @ 8    # 源文本 → 模型堆单元
+    encode:     fn(Ptr) -> HubSlice @ 16   # 模型 → 文本
+    free_model: fn(Ptr) -> Void     @ 24   # 模型内部释放（不含单元本身）
+    model_type: U16                 @ 32   # 模型 header.type 期望值
+
+fn doc_free_ir(m: Ptr) -> Void:
+    ir_model_free(m)
+
+# 静态 Ops 表（v0.5.0 表字面量）：行数由字面量推导，countof 供唯一查找点取界，
+# 新增格式 = 表加一行，无手工 COUNT 同步。
+let G_DOC_OPS: [DocFormatOps; _] = [
+    DocFormatOps { format: "json" as Ptr, decode: json_decode, encode: json_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "csv" as Ptr, decode: csv_decode, encode: csv_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "ini" as Ptr, decode: ini_decode_entry, encode: ini_encode_entry, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "toml" as Ptr, decode: toml_decode, encode: toml_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "yaml" as Ptr, decode: yaml_decode, encode: yaml_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "xml" as Ptr, decode: xml_decode, encode: xml_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "html" as Ptr, decode: html_decode, encode: html_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "markdown" as Ptr, decode: markdown_decode, encode: markdown_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL },
+    DocFormatOps { format: "table_md" as Ptr, decode: table_md_decode, encode: table_md_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL }
+]
+
+# 唯一查找点：未命中 = 格式不受支持（调用方出专属错误码，不落 default 实现）
+fn doc_find_ops(format: Ptr) -> Ptr:
+    let row: Ptr = G_DOC_OPS
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_DOC_OPS):
+            break
+        when hub_str_eq(*(row as *Ptr), format):
+            return row
+        row = ptr_add(row, sizeof(DocFormatOps))
+        i = i + 1
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 六、统一入口：调用方只接触这些函数
+# 创建即装载；解析/导出前做状态前置校验；各阶段返回统一错误码
+# ----------------------------------------------------------------
+
+# 创建文档管道：记录格式名与选项
+fn doc_pipe_create(format: Ptr, opts: Ptr) -> DocPipe:
+    let p: DocPipe
+    p.header = hub_header_create(HUB_DOCUMENT, DOC_PIPE_SIZE as U32)
+    p.format = format
+    p.state = DOC_PIPE_NEW
+    p.doc = 0 as Ptr
+    p.opts = opts
+    return p
+
+# 打开阶段：把源输入写入选项视图（opts 为结构时）；阶段通用
+fn doc_pipe_open(p: DocPipe, source: Ptr) -> I32:
+    when p.opts == 0:
+        return DOC_ERR_OPEN
+    when source != 0 && *(p.opts as *U16) == HUB_DOCUMENT:
+        *(ptr_add(p.opts, 32) as *Ptr) = source
+    p.state = DOC_PIPE_OPENED
+    return DOC_ERR_OK
+
+# 校验阶段：校验格式/结构合法性；当前实现视为通过
+fn doc_pipe_validate(p: DocPipe) -> I32:
+    when p.state == DOC_PIPE_NEW || p.state == DOC_PIPE_CLOSED:
+        return DOC_ERR_NOT_OPENED
+    when doc_find_ops(p.format) == 0:
+        return DOC_ERR_VALIDATE
+    p.state = DOC_PIPE_VALIDATED
+    return DOC_ERR_OK
+
+# 解析阶段：查表解码为统一文档模型，写入 p.doc；header.type tag 自校验
+fn doc_pipe_parse(p: DocPipe) -> I32:
+    when p.state == DOC_PIPE_NEW || p.state == DOC_PIPE_CLOSED:
+        return DOC_ERR_NOT_OPENED
+    let src: Ptr = doc_opts_source(p.opts)
+    when src == 0:
+        return DOC_ERR_PARSE
+    let ops: Ptr = doc_find_ops(p.format)
+    when ops == 0:
+        return DOC_ERR_PARSE
+    let n: I32 = hub_strlen(src)
+    let model: Ptr = (*(ops as *DocFormatOps)).decode(src, n)
+    when model == 0:
+        return DOC_ERR_PARSE
+    # 变体 Ptr 自带判别（规范 §6.6.6）：模型 header 必须携带登记的子类型 tag
+    when *(model as *U16) != (*(ops as *DocFormatOps)).model_type:
+        return DOC_ERR_PARSE
+    p.doc = model
+    p.state = DOC_PIPE_PARSED
+    return DOC_ERR_OK
+
+# 导出阶段：编码 p.doc 为文本（文本指针写入 out 指向的堆单元）；异常返回 DOC_ERR_EXPORT
+fn doc_pipe_export(p: DocPipe, out: Ptr) -> I32:
+    when p.state == DOC_PIPE_NEW || p.state == DOC_PIPE_CLOSED:
+        return DOC_ERR_NOT_OPENED
+    when out == 0:
+        return DOC_ERR_EXPORT
+    when p.doc == 0:
+        return DOC_ERR_EXPORT
+    let ops: Ptr = doc_find_ops(p.format)
+    when ops == 0:
+        return DOC_ERR_EXPORT
+    let s: HubSlice = (*(ops as *DocFormatOps)).encode(p.doc)
+    when s.data == 0:
+        return DOC_ERR_EXPORT
+    *(out as *Ptr) = s.data
+    return DOC_ERR_OK
+
+# 关闭：经注册表释放文档模型并置已关闭
+fn doc_pipe_close(p: DocPipe):
+    when p.doc != 0:
+        let ops: Ptr = doc_find_ops(p.format)
+        when ops != 0:
+            (*(ops as *DocFormatOps)).free_model(p.doc)
+        ptr_free(p.doc)
+    p.doc = 0 as Ptr
+    p.state = DOC_PIPE_CLOSED
+
+# 查询当前阶段状态
+fn doc_pipe_state(p: DocPipe) -> U8:
+    return p.state
+
+# 跨格式转换：decode(in_fmt) → IR 模型 → encode(out_fmt) → 文本
+# 九 codec 原生讲 IR（返回 HubIrModel 信封），转换即 解码-再-编码，
+# 无需独立 to_ir/from_ir 通道（对计划的收敛偏差，见计划进度注记）。
+# 跨族降级规则：各编码器自校验模型根 kind——markdown/html 要求 DOC，
+# table_md 收 SEQ-of-MAP 与 csv 表格模型 MAP{columns,rows} 两路，
+# json/yaml/toml/ini/xml 收通用 MAP；根 kind 不符即输出空切片（非崩溃）。
+# 文本指针写入 out 指向的堆单元（与 export 同所有权语义）；模型即转即释
+fn doc_pipe_convert(in_fmt: Ptr, out_fmt: Ptr, src: Ptr, n: I32, out: Ptr) -> I32:
+    when src == 0 || n <= 0 || out == 0:
+        return DOC_ERR_CONVERT
+    let ops_in: Ptr = doc_find_ops(in_fmt)
+    let ops_out: Ptr = doc_find_ops(out_fmt)
+    when ops_in == 0 || ops_out == 0:
+        return DOC_ERR_CONVERT
+    let model: Ptr = (*(ops_in as *DocFormatOps)).decode(src, n)
+    when model == 0:
+        return DOC_ERR_PARSE
+    when *(model as *U16) != HUB_IR_MODEL:
+        ir_model_free(model)
+        ptr_free(model)
+        return DOC_ERR_PARSE
+    let s: HubSlice = (*(ops_out as *DocFormatOps)).encode(model)
+    ir_model_free(model)
+    ptr_free(model)
+    when s.data == 0:
+        return DOC_ERR_EXPORT
+    *(out as *Ptr) = s.data
+    return DOC_ERR_OK
+
+# 绑定扩展钩子：校验格式与目标阶段是否受支持
+# 运行时节流为注册表分派，此处仅做绑定合法性检查
+fn doc_pipe_bind(p: DocPipe, stage: U8, impl_fn: Ptr) -> I32:
+    when hub_str_eq(p.format, "json") == false:
+        return DOC_ERR_BIND
+    when stage == DOC_PIPE_OPENED || stage == DOC_PIPE_VALIDATED || stage == DOC_PIPE_PARSED:
+        return DOC_ERR_OK
+    return DOC_ERR_BIND

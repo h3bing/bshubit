@@ -1,0 +1,462 @@
+# ================================================================
+# @title: LspPipe — LSP 语言服务管道
+# @layer: main-flow/L5-pipe
+# @category: compiler
+# @description: Language Server Protocol 的 stdio 帧 + JSON-RPC 分派层,
+#   编译动作全部委托 L5 compile_pipe（注册表阶段 check/c/exe/jit）。
+#   文档缓冲表（uri→文本）存 Tier-2 真堆, 跨周期存活; 每请求 = 一个
+#   编译周期（JSON 解析/AST/诊断串全部 arena）, 应答发出后整体回收 →
+#   长驻零泄漏。实现 initialize/shutdown/exit + textDocument didOpen/
+#   didChange/didClose → publishDiagnostics（诊断文本 path:line:col 前缀
+#   解析为结构化 range, 解析失败退化为 1:1）。方法分派收敛唯一查找点。
+# @related: L5-pipe/compile_pipe.bs, L4-domain/codec/document/json.bs, L6-app/compiler/bs_lsp.bs
+# @ai_keywords: lsp, jsonrpc, stdio, 诊断, 文档缓冲, 长驻, 零泄漏, compilepipe
+# @usage: lsp_configure(root, ed, sd, libtcc) 后 lsp_serve() 驱动 stdin/stdout
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L5-pipe/compile_pipe.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+
+# ----------------------------------------------------------------
+# 一、文档缓冲（真堆平行数组, 跨 arena reset 存活）
+# ----------------------------------------------------------------
+
+let LP_URI: Ptr = 0 as Ptr          # [cap] 堆 char** 
+let LP_TXT: Ptr = 0 as Ptr          # [cap] 堆 char**
+let LP_N: I32 = 0
+let LP_CAP: I32 = 0
+
+fn lp_grow() -> Void:
+    let nc: I32 = 64
+    when LP_CAP != 0:
+        nc = LP_CAP * 2
+    let nu: Ptr = hub_heap_alloc((nc as U64) * 8)
+    let nt: Ptr = hub_heap_alloc((nc as U64) * 8)
+    let i: I32 = 0
+    loop:
+        when i >= LP_N:
+            break
+        ptr_write_u64(ptr_add(nu, i as I32 * 8), ptr_read_u64(ptr_add(LP_URI, i as I32 * 8)))
+        ptr_write_u64(ptr_add(nt, i as I32 * 8), ptr_read_u64(ptr_add(LP_TXT, i as I32 * 8)))
+        i = i + 1
+    hub_heap_free(LP_URI)
+    hub_heap_free(LP_TXT)
+    LP_URI = nu
+    LP_TXT = nt
+    LP_CAP = nc
+
+fn lp_find(uri: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= LP_N:
+            break
+        when hub_str_eq(ptr_read_u64(ptr_add(LP_URI, i as I32 * 8)) as Ptr, uri):
+            return i
+        i = i + 1
+    return -1
+
+fn lp_doc_set(uri: Ptr, text: Ptr) -> Void:
+    when LP_URI == 0 || LP_N >= LP_CAP:
+        lp_grow()
+    let idx: I32 = lp_find(uri)
+    when idx >= 0:
+        hub_heap_free(ptr_read_u64(ptr_add(LP_TXT, idx as I32 * 8)) as Ptr)
+        let oldu: Ptr = ptr_read_u64(ptr_add(LP_URI, idx as I32 * 8)) as Ptr
+        when oldu != uri:
+            # 重复 didOpen: 换存新 uri 并释放旧的; didChange 传的就是存储指针, 不能动
+            hub_heap_free(oldu)
+            ptr_write_u64(ptr_add(LP_URI, idx as I32 * 8), uri as U64)
+        ptr_write_u64(ptr_add(LP_TXT, idx as I32 * 8), text as U64)
+    else:
+        ptr_write_u64(ptr_add(LP_URI, LP_N as I32 * 8), uri as U64)
+        ptr_write_u64(ptr_add(LP_TXT, LP_N as I32 * 8), text as U64)
+        LP_N = LP_N + 1
+
+fn lp_doc_get(uri: Ptr) -> Ptr:
+    let idx: I32 = lp_find(uri)
+    when idx < 0:
+        return 0 as Ptr
+    return ptr_read_u64(ptr_add(LP_TXT, idx as I32 * 8)) as Ptr
+
+fn lp_doc_del(uri: Ptr) -> Void:
+    let idx: I32 = lp_find(uri)
+    when idx < 0:
+        return
+    hub_heap_free(ptr_read_u64(ptr_add(LP_TXT, idx as I32 * 8)) as Ptr)
+    hub_heap_free(ptr_read_u64(ptr_add(LP_URI, idx as I32 * 8)) as Ptr)
+    let i: I32 = idx
+    loop:
+        when i >= LP_N - 1:
+            break
+        ptr_write_u64(ptr_add(LP_URI, i as I32 * 8), ptr_read_u64(ptr_add(LP_URI, (i + 1) as I32 * 8)))
+        ptr_write_u64(ptr_add(LP_TXT, i as I32 * 8), ptr_read_u64(ptr_add(LP_TXT, (i + 1) as I32 * 8)))
+        i = i + 1
+    LP_N = LP_N - 1
+
+# ----------------------------------------------------------------
+# 二、服务配置与状态
+# ----------------------------------------------------------------
+
+let LP_ROOT: Ptr = 0 as Ptr         # 导入根（堆）
+let LP_SHUTDOWN: Bool = false
+let LP_EXIT: Bool = false
+
+fn lsp_configure(root: Ptr, expr_lim: I32, stmt_lim: I32, libtcc: Ptr) -> Void:
+    hub_heap_free(LP_ROOT)
+    when root != 0 && hub_strlen(root) > 0:
+        LP_ROOT = hub_heap_dup(root)
+    else:
+        LP_ROOT = hub_heap_dup(hub_getcwd() as Ptr)
+    compile_pipe_set_depth_limits(expr_lim, stmt_lim)
+    compile_pipe_set_libtcc(libtcc)
+
+# ----------------------------------------------------------------
+# 三、JSON 工具（params 树读取 / 转义 / id 回显）
+# ----------------------------------------------------------------
+
+fn lp_str(a: Ptr, h: U64, key: Ptr) -> Ptr:
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 || ir_kind(a, v) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, v)
+
+fn lp_map(a: Ptr, h: U64, key: Ptr) -> U64:
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0:
+        return 0 as U64
+    return v
+
+fn lp_jesc(s: Ptr) -> Ptr:
+    when s == 0:
+        return "" as Ptr
+    let n: I32 = hub_strlen(s)
+    let out: Ptr = ptr_calloc((n as U64) * 6 + 3, 1)
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c == 34:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 34)
+        else when c == 92:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 92)
+        else when c == 10:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 110)
+        else when c == 13:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 114)
+        else when c == 9:
+            ptr_write_u8(ptr_add(out, w), 92)
+            w = w + 1
+            ptr_write_u8(ptr_add(out, w), 116)
+        else when c < 32:
+            let hx: Ptr = hub_format("\\u00%02x" as Ptr, c)
+            ptr_memcpy(ptr_add(out, w), hx, 6 as U64)
+            w = w + 6
+        else:
+            ptr_write_u8(ptr_add(out, w), c as U8)
+        w = w + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(out, w), 0 as U8)
+    return out
+
+# id 回显：字符串加引号, 数字原样, 缺失返回 ""（应答省略 id 字段）
+fn lp_id_json(a: Ptr, root: U64) -> Ptr:
+    let v: U64 = ir_map_find(a, root, "id" as Ptr)
+    when v == 0:
+        return "" as Ptr
+    when ir_kind(a, v) == IR_KIND_TEXT:
+        return hub_format("\"id\":\"%s\"," as Ptr, lp_jesc(ir_text_of(a, v)))
+    when ir_kind(a, v) == IR_KIND_INT:
+        return hub_format("\"id\":%d," as Ptr, ir_int_of(a, v))
+    return "" as Ptr
+
+# ----------------------------------------------------------------
+# 四、诊断 → LSP Diagnostic[]
+#   文本约定 "path:line:col: message"（semacore sm_err_finish 格式）;
+#   正向扫描两段纯数字 + ':' 定位, 失败退化为 1:1, 整条文本作 message
+# ----------------------------------------------------------------
+
+fn lp_isdigits(s: Ptr, i: I32) -> I32:
+    let j: I32 = i
+    loop:
+        when j >= hub_strlen(s):
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, j)) as I32
+        when c < 48 || c > 57:
+            break
+        j = j + 1
+    when j > i:
+        return j
+    return -1
+
+fn lp_num(s: Ptr, from: I32, to: I32) -> I32:
+    let v: I32 = 0
+    let i: I32 = from
+    loop:
+        when i >= to:
+            break
+        v = v * 10 + (ptr_read_u8(ptr_add(s, i)) as I32 - 48)
+        i = i + 1
+    return v
+
+# 解析单条诊断 → arena 的 LSP Diagnostic 对象; head 输出 path 长度
+fn lp_diag_json(text: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(text)
+    let line: I32 = 1
+    let col: I32 = 1
+    let msg: Ptr = text
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(text, i)) == 58:
+            let e1: I32 = lp_isdigits(text, i + 1)
+            when e1 > 0:
+                when ptr_read_u8(ptr_add(text, e1)) == 58:
+                    let e2: I32 = lp_isdigits(text, e1 + 1)
+                    when e2 > 0:
+                        when ptr_read_u8(ptr_add(text, e2)) == 58:
+                            when ptr_read_u8(ptr_add(text, e2 + 1)) == 32:
+                                line = lp_num(text, i + 1, e1)
+                                col = lp_num(text, e1 + 1, e2)
+                                msg = ptr_add(text, e2 + 2)
+                                i = n
+        i = i + 1
+    when line < 1:
+        line = 1
+    when col < 1:
+        col = 1
+    return hub_format("{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"severity\":1,\"source\":\"bytestream\",\"message\":\"%s\"}" as Ptr, line - 1, col - 1, line - 1, col, lp_jesc(msg))
+
+# ----------------------------------------------------------------
+# 五、编译 + publishDiagnostics
+# ----------------------------------------------------------------
+
+fn lp_publish(uri: Ptr, path: Ptr) -> Void:
+    let p: CompilePipe = compile_pipe_create_str(path, lp_doc_get(uri), LP_ROOT)
+    let rc: I32 = compile_pipe_to(p, "check" as Ptr)
+    let dia: Ptr = ptr_calloc(1, 1)
+    let i: I32 = 0
+    loop:
+        when i >= p.nerr:
+            break
+        let one: Ptr = lp_diag_json(compile_pipe_diagnostic(p, i))
+        let nxt: Ptr = dia
+        when i > 0:
+            nxt = hub_format("%s,%s" as Ptr, dia, one)
+        else:
+            nxt = hub_format("%s" as Ptr, one)
+        dia = nxt
+        i = i + 1
+    compile_pipe_close(p)
+    let note: Ptr = hub_format("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"%s\",\"diagnostics\":[%s]}}" as Ptr, lp_jesc(uri), dia)
+    lsp_write_frame(note)
+
+# ----------------------------------------------------------------
+# 六、stdio 帧（Content-Length）
+# ----------------------------------------------------------------
+
+fn lp_read_line(f: Ptr) -> Ptr:
+    let cap: I32 = 1024
+    let buf: Ptr = ptr_calloc(cap as U64, 1)
+    let n: I32 = 0
+    let eof: Bool = false
+    loop:
+        let c: I32 = hub_getc(f)
+        when c < 0:
+            eof = true
+            break
+        when c == 10:
+            break
+        when c == 13:
+            continue
+        when n >= cap - 2:
+            let nb: Ptr = ptr_calloc((cap as U64) * 2, 1)
+            ptr_memcpy(nb, buf, n as U64)
+            cap = cap * 2
+            buf = nb
+        ptr_write_u8(ptr_add(buf, n), c as U8)
+        n = n + 1
+    ptr_write_u8(ptr_add(buf, n), 0 as U8)
+    when eof && n == 0:
+        return 0 as Ptr
+    return buf
+
+fn lp_cl_off(line: Ptr) -> I32:
+    let pre: Ptr = "Content-Length:" as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= 15:
+            return 15
+        let c: I32 = ptr_read_u8(ptr_add(line, i)) as I32
+        let p: I32 = ptr_read_u8(ptr_add(pre, i)) as I32
+        when c >= 65 && c <= 90:
+            c = c + 32
+        when p >= 65 && p <= 90:
+            p = p + 32
+        when c != p:
+            return -1
+        i = i + 1
+    return -1
+
+fn lp_read_int(s: Ptr, from: I32) -> I64:
+    let v: I64 = 0
+    let i: I32 = from
+    let n: I32 = hub_strlen(s)
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c < 48 || c > 57:
+            when c == 32 && v == 0:
+                i = i + 1
+                continue
+            break
+        v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+
+fn lsp_read_frame(f: Ptr) -> Ptr:
+    let clen: I32 = -1
+    loop:
+        let line: Ptr = lp_read_line(f)
+        when line == 0:
+            return 0 as Ptr
+        when hub_strlen(line) == 0:
+            break
+        when hub_strlen(line) >= 15:
+            let off: I32 = lp_cl_off(line)
+            when off > 0:
+                clen = lp_read_int(line, off) as I32
+    when clen <= 0 || clen > 268435456:
+        return 0 as Ptr
+    let body: Ptr = hub_heap_alloc((clen as U64) + 1)
+    let got: U64 = hub_fread(body, 1, clen as U64, f)
+    when got != clen as U64:
+        hub_heap_free(body)
+        return 0 as Ptr
+    ptr_write_u8(ptr_add(body, clen), 0 as U8)
+    return body
+
+fn lsp_write_frame(s: Ptr) -> Void:
+    let o: Ptr = hub_stdout()
+    let hdr: Ptr = hub_format("Content-Length: %d\r\n\r\n" as Ptr, hub_strlen(s))
+    hub_fwrite(hdr, 1, hub_strlen(hdr) as U64, o)
+    hub_fwrite(s, 1, hub_strlen(s) as U64, o)
+    hub_fflush(o)
+
+# ----------------------------------------------------------------
+# 七、请求分派（唯一入口; 通知无应答）
+# ----------------------------------------------------------------
+
+fn lp_uri_to_path(uri: Ptr) -> Ptr:
+    when uri == 0:
+        return 0 as Ptr
+    when hub_strlen(uri) > 7:
+        when ptr_read_u8(uri) == 102 && ptr_read_u8(ptr_add(uri, 4)) == 58:
+            return ptr_add(uri, 7)
+    return uri
+
+fn lp_res(a: Ptr, root: U64, result: Ptr) -> Void:
+    let resp: Ptr = hub_format("{\"jsonrpc\":\"2.0\",%s\"result\":%s}" as Ptr, lp_id_json(a, root), result)
+    lsp_write_frame(resp)
+
+fn lp_res_null(a: Ptr, root: U64) -> Void:
+    lp_res(a, root, "null" as Ptr)
+
+fn lp_err(a: Ptr, root: U64, code: I32, msg: Ptr) -> Void:
+    let resp: Ptr = hub_format("{\"jsonrpc\":\"2.0\",%s\"error\":{\"code\":%d,\"message\":\"%s\"}}" as Ptr, lp_id_json(a, root), code, lp_jesc(msg))
+    lsp_write_frame(resp)
+
+# didOpen/didChange: params.textDocument(.text) [+.contentChanges[0].text]
+fn lp_doc_from_params(a: Ptr, params: U64, want_text: Bool) -> Ptr:
+    let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+    when td == 0:
+        return 0 as Ptr
+    return lp_str(a, td, "uri" as Ptr)
+
+fn lsp_handle(body: Ptr) -> Bool:
+    let model: Ptr = json_decode(body, hub_strlen(body))
+    when model == 0:
+        lsp_write_frame("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32700,\"message\":\"parse error\"}}" as Ptr)
+        return true
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    let m: Ptr = lp_str(a, root, "method" as Ptr)
+    let params: U64 = lp_map(a, root, "params" as Ptr)
+    let isreq: Bool = ir_map_find(a, root, "id" as Ptr) != 0
+    when m == 0:
+        when isreq:
+            lp_err(a, root, -32600, "invalid request" as Ptr)
+        return true
+    when hub_str_eq(m, "initialize"):
+        lp_res(a, root, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":false,\"definitionProvider\":false,\"completionProvider\":false},\"serverInfo\":{\"name\":\"bslsp\",\"version\":\"0.5\"}}" as Ptr)
+    else when hub_str_eq(m, "shutdown"):
+        LP_SHUTDOWN = true
+        lp_res_null(a, root)
+    else when hub_str_eq(m, "exit"):
+        LP_EXIT = true
+    else when hub_str_eq(m, "textDocument/didOpen"):
+        let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+        let uri: Ptr = lp_str(a, td, "uri" as Ptr)
+        let text: Ptr = lp_str(a, td, "text" as Ptr)
+        when uri != 0 && text != 0:
+            let uk: Ptr = hub_heap_dup(uri)
+            lp_doc_set(uk, hub_heap_dup(text))
+            lp_publish(uk, lp_uri_to_path(uri))
+    else when hub_str_eq(m, "textDocument/didChange"):
+        let uri2: Ptr = lp_str(a, params, "uri" as Ptr)
+        when uri2 == 0:
+            let td2: U64 = lp_map(a, params, "textDocument" as Ptr)
+            uri2 = lp_str(a, td2, "uri" as Ptr)
+        let text2: Ptr = 0 as Ptr
+        let cc: U64 = lp_map(a, params, "contentChanges" as Ptr)
+        when cc != 0 && ir_kind(a, cc) == IR_KIND_SEQ:
+            let c0: U64 = ir_child_at(a, cc, 0)
+            when c0 != 0:
+                text2 = lp_str(a, c0, "text" as Ptr)
+        when uri2 != 0 && text2 != 0:
+            let uk2: Ptr = 0 as Ptr
+            let old: I32 = lp_find(uri2)
+            when old >= 0:
+                uk2 = ptr_read_u64(ptr_add(LP_URI, old as I32 * 8)) as Ptr
+            else:
+                uk2 = hub_heap_dup(uri2)
+            lp_doc_set(uk2, hub_heap_dup(text2))
+            lp_publish(uk2, lp_uri_to_path(uri2))
+    else when hub_str_eq(m, "textDocument/didClose"):
+        let td3: U64 = lp_map(a, params, "textDocument" as Ptr)
+        let uri3: Ptr = lp_str(a, td3, "uri" as Ptr)
+        when uri3 != 0:
+            lp_doc_del(uri3)
+    else when isreq:
+        lp_err(a, root, -32601, "method not found" as Ptr)
+    return true
+
+fn lsp_serve() -> I32:
+    let f: Ptr = hub_stdin()
+    loop:
+        let body: Ptr = lsp_read_frame(f)
+        when body == 0:
+            break
+        let keep: Bool = lsp_handle(body)
+        hub_heap_free(body)
+        compile_pipe_cycle_reset()
+        when LP_EXIT || !keep:
+            break
+    when LP_SHUTDOWN == false && LP_EXIT == false:
+        return 1
+    return 0

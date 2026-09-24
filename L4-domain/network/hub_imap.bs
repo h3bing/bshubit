@@ -1,0 +1,418 @@
+# ================================================================
+# @title: HubIMAP — 邮件协议
+# @layer: L4-domain/network
+# @category: network
+# @description: IMAP 客户端：带标签命令/邮箱选择/邮件读取，行读取复用公共层
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, net_common.bs
+# @ai_keywords: hub, imap, 邮件, 行协议, L4
+# @usage: conn = hub_imap_connect(server, 143) 后 hub_imap_login/hub_imap_select 操作
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — 邮件协议（hub_imap）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/network/net_common.bs"
+import "L1-base/hub_text.bs"
+import "L3-interaction/hub_message.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/network/hub_url.bs"
+
+# ============ 迁移自 hub/net/imap.bs ============
+# 说明: 由 tests/test_hub_imap_mock.bs 覆盖测试
+# ================================================================
+# ByteStream Net 库 — IMAP 客户端
+# ================================================================
+# RFC 3501 compliant IMAP client with TCP socket I/O.
+# Supports: LOGIN, LIST, SELECT, SEARCH, FETCH, LOGOUT, NOOP, EXAMINE.
+# 依赖: core.bs, net/Message.bs, net/url.bs
+# ================================================================
+
+# IMAP connection state
+view HubIMAPConn:
+    header: HubHeader @ 0   # type = HUB_IMAP_CONN
+    sock: I32 @ 32          # TCP socket fd
+    server: Ptr @ 40        # server hostname
+    port: I32 @ 48          # server port (143/993)
+    connected: Bool @ 52    # TCP connected
+    logged_in: Bool @ 53    # authenticated
+    selected: Ptr @ 56      # selected mailbox
+    tag_counter: I32 @ 64   # command tag counter
+    buffer: Ptr @ 72        # recv buffer
+    buf_len: I32 @ 80       # buffer size
+
+# IMAP response
+view HubIMAPResponse:
+    tag: Ptr @ 0            # response tag (*, +, or A0001)
+    status: Ptr @ 8         # OK, NO, BAD, PREAUTH, BYE
+    text: Ptr @ 16          # response text
+    data: Ptr @ 24          # FETCH data or other payload
+    data_len: I32 @ 32
+
+# IMAP response status codes
+const IMAP_OK: I32 = 1
+const IMAP_NO: I32 = 2
+const IMAP_BAD: I32 = 3
+const IMAP_PREAUTH: I32 = 4
+const IMAP_BYE: I32 = 5
+const IMAP_CONTINUE: I32 = 6  # + continuation
+
+# --------------------------------------------------------
+# 连接 to IMAP server
+# --------------------------------------------------------
+fn hub_imap_connect(server: string, port: I32) -> Ptr:
+    when server == null: return null
+    # TCP 连接建立复用网络公共层
+    let sock: I32 = net_connect_tcp(server, port)
+    when sock < 0: return null
+    let c: Ptr = ptr_alloc(84 as U64)
+    when c == null:
+        hub_sys_close(sock)
+        return null
+    # 初始化统一头部（type = HUB_IMAP_CONN, size = 84）
+    let conn_header: HubHeader = hub_header_create(HUB_IMAP_CONN, 84 as U32)
+    ptr_memcpy(c, conn_header as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_i32(ptr_add(c, 32 as I32), sock)
+    ptr_write_ptr(ptr_add(c, 40 as I32), server)
+    ptr_write_i32(ptr_add(c, 48 as I32), port)
+    ptr_write_bool(ptr_add(c, 52 as I32), true)
+    ptr_write_bool(ptr_add(c, 53 as I32), false)
+    ptr_write_ptr(ptr_add(c, 56 as I32), null)
+    ptr_write_i32(ptr_add(c, 64 as I32), 0)
+    ptr_write_ptr(ptr_add(c, 72 as I32), ptr_alloc(65536 as U64))
+    ptr_write_i32(ptr_add(c, 80 as I32), 65536)
+    # Read server greeting
+    let greeting: Ptr = hub_imap_recv_line(c)
+    when greeting == null:
+        hub_imap_close(c)
+        return null
+    ptr_free(greeting)
+    return c
+
+# --------------------------------------------------------
+# 关闭 IMAP connection
+# --------------------------------------------------------
+fn hub_imap_close(c: Ptr) -> Void:
+    when c == null: return
+    let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
+    when sock > 0:
+        hub_sys_close(sock)
+    let buf: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
+    when buf != null: ptr_free(buf)
+    let selected: Ptr = ptr_read_ptr(ptr_add(c, 56 as I32))
+    when selected != null: ptr_free(selected)
+    ptr_free(c)
+    return
+
+# --------------------------------------------------------
+# 读取 single IMAP response line
+# --------------------------------------------------------
+fn hub_imap_recv_line(c: Ptr) -> Ptr:
+    when c == null: return null
+    let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
+    let buf: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
+    let buf_len: I32 = ptr_read_i32(ptr_add(c, 80 as I32))
+    when buf == null: return null
+    # 行读取复用网络公共层（自动剥离 CRLF 并追加终止符）
+    let pos: I32 = net_recv_line(sock, buf, buf_len)
+    when pos < 0: return null
+    # Copy line
+    let line: Ptr = ptr_alloc((pos + 1) as U64)
+    when line == null: return null
+    ptr_memcpy(line, buf, pos as U64)
+    ptr_write_u8(ptr_add(line, pos as I32), 0)
+    return line
+
+# --------------------------------------------------------
+# 发送 IMAP command with tag
+# --------------------------------------------------------
+fn hub_imap_send_cmd(c: Ptr, cmd: string) -> Bool:
+    when c == null: return false
+    when ptr_read_bool(ptr_add(c, 52 as I32)) == false: return false
+    let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
+    let tag_num: I32 = ptr_read_i32(ptr_add(c, 64 as I32))
+    ptr_write_i32(ptr_add(c, 64 as I32), tag_num + 1)
+    # Build tagged command: A0001 CMD...\r\n
+    # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
+    let tag_str: Ptr = hub_string(tag_num)
+    when tag_str == null: return false
+    let tagged: Ptr = hub_text_cat2(tag_str, " ")
+    ptr_free(tag_str)
+    when tagged == null: return false
+    let full_cmd: Ptr = hub_text_cat2(tagged, cmd)
+    ptr_free(tagged)
+    when full_cmd == null: return false
+    let ok: Bool = net_send_line(sock, full_cmd)
+    ptr_free(full_cmd)
+    return ok
+
+# --------------------------------------------------------
+# 解析 IMAP response status from line
+# --------------------------------------------------------
+fn hub_imap_parse_status(line: string) -> I32:
+    when line == null: return IMAP_BAD
+    # Look for OK, NO, BAD, PREAUTH, BYE
+    let len: I32 = hub_bytes(line)
+    let i: I32 = 0
+    loop:
+        when i >= len - 1: break
+        let c: U8 = ptr_read_u8(ptr_add(line, i as I32))
+        # Skip tag (A0001, *, +)
+        when c == 32:  # space after tag
+            # Check status keyword
+            let rest: Ptr = ptr_add(line, (i + 1) as I32)
+            when ptr_read_u8(rest) == 79 && ptr_read_u8(ptr_add(rest, 1 as I32)) == 75:  # OK
+                return IMAP_OK
+            when ptr_read_u8(rest) == 78 && ptr_read_u8(ptr_add(rest, 1 as I32)) == 79:  # NO
+                return IMAP_NO
+            when ptr_read_u8(rest) == 66 && ptr_read_u8(ptr_add(rest, 1 as I32)) == 65 && ptr_read_u8(ptr_add(rest, 2 as I32)) == 68:  # BAD
+                return IMAP_BAD
+            when ptr_read_u8(rest) == 80:  # PREAUTH
+                return IMAP_PREAUTH
+            when ptr_read_u8(rest) == 66 && ptr_read_u8(ptr_add(rest, 1 as I32)) == 89 && ptr_read_u8(ptr_add(rest, 2 as I32)) == 69:  # BYE
+                return IMAP_BYE
+            when ptr_read_u8(rest) == 43:  # + continuation
+                return IMAP_CONTINUE
+            break
+        i = i + 1
+    return IMAP_BAD
+
+# --------------------------------------------------------
+# LOGIN command
+# --------------------------------------------------------
+fn hub_imap_login(c: Ptr, user: string, pass: string) -> Bool:
+    when c == null: return false
+    when user == null || pass == null: return false
+    when ptr_read_bool(ptr_add(c, 52 as I32)) == false: return false
+    let user_len: I32 = hub_bytes(user)
+    let pass_len: I32 = hub_bytes(pass)
+    # A0001 LOGIN user pass
+    let cmd: Ptr = ptr_alloc((user_len + pass_len + 12) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "LOGIN ", 6 as U64)
+    ptr_memcpy(ptr_add(cmd, 6 as I32), user, user_len as U64)
+    ptr_write_u8(ptr_add(cmd, (6 + user_len) as I32), 32)  # space
+    ptr_memcpy(ptr_add(cmd, (6 + user_len + 1) as I32), pass, pass_len as U64)
+    let cmd_len: I32 = 6 + user_len + 1 + pass_len
+    when hub_imap_send_cmd(c, cmd) == false:
+        ptr_free(cmd)
+        return false
+    ptr_free(cmd)
+    # Read response
+    let response: Ptr = hub_imap_recv_line(c)
+    when response == null: return false
+    let status: I32 = hub_imap_parse_status(response)
+    ptr_free(response)
+    when status == IMAP_OK:
+        ptr_write_bool(ptr_add(c, 53 as I32), true)
+        return true
+    return false
+
+# --------------------------------------------------------
+# LIST command - list mailboxes
+# --------------------------------------------------------
+fn hub_imap_list(c: Ptr, path: string) -> Ptr:
+    when c == null: return null
+    when ptr_read_bool(ptr_add(c, 53 as I32)) == false: return null
+    # A0001 LIST "" path
+    let path_len: I32 = hub_bytes(path)
+    let cmd: Ptr = ptr_alloc((path_len + 12) as U64)
+    when cmd == null: return null
+    ptr_memcpy(cmd, "LIST \"\" ", 8 as U64)
+    ptr_memcpy(ptr_add(cmd, 8 as I32), path, path_len as U64)
+    when hub_imap_send_cmd(c, cmd) == false:
+        ptr_free(cmd)
+        return null
+    ptr_free(cmd)
+    # Read response lines until tagged response
+    let result: Ptr = ptr_alloc(65536 as U64)
+    when result == null: return null
+    let pos: I32 = 0
+    loop:
+        let line: Ptr = hub_imap_recv_line(c)
+        when line == null: break
+        let status: I32 = hub_imap_parse_status(line)
+        let line_len: I32 = hub_bytes(line)
+        # Copy line to result
+        when pos + line_len < 65535:
+            ptr_memcpy(ptr_add(result, pos as I32), line, line_len as U64)
+            pos = pos + line_len
+            ptr_write_u8(ptr_add(result, pos as I32), 10)  # newline
+            pos = pos + 1
+        ptr_free(line)
+        when status == IMAP_OK || status == IMAP_NO || status == IMAP_BAD:
+            break
+    ptr_write_u8(ptr_add(result, pos as I32), 0)
+    return result
+
+# --------------------------------------------------------
+# SELECT command
+# --------------------------------------------------------
+fn hub_imap_select(c: Ptr, folder: string) -> Bool:
+    when c == null: return false
+    when ptr_read_bool(ptr_add(c, 53 as I32)) == false: return false
+    when folder == null: return false
+    let folder_len: I32 = hub_bytes(folder)
+    let cmd: Ptr = ptr_alloc((folder_len + 10) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "SELECT ", 7 as U64)
+    ptr_memcpy(ptr_add(cmd, 7 as I32), folder, folder_len as U64)
+    when hub_imap_send_cmd(c, cmd) == false:
+        ptr_free(cmd)
+        return false
+    ptr_free(cmd)
+    let response: Ptr = hub_imap_recv_line(c)
+    when response == null: return false
+    let status: I32 = hub_imap_parse_status(response)
+    ptr_free(response)
+    when status == IMAP_OK:
+        ptr_write_ptr(ptr_add(c, 56 as I32), folder)
+        return true
+    return false
+
+# --------------------------------------------------------
+# EXAMINE command (read-only select)
+# --------------------------------------------------------
+fn hub_imap_examine(c: Ptr, folder: string) -> Bool:
+    when c == null: return false
+    when ptr_read_bool(ptr_add(c, 53 as I32)) == false: return false
+    when folder == null: return false
+    let folder_len: I32 = hub_bytes(folder)
+    let cmd: Ptr = ptr_alloc((folder_len + 11) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "EXAMINE ", 8 as U64)
+    ptr_memcpy(ptr_add(cmd, 8 as I32), folder, folder_len as U64)
+    when hub_imap_send_cmd(c, cmd) == false:
+        ptr_free(cmd)
+        return false
+    ptr_free(cmd)
+    let response: Ptr = hub_imap_recv_line(c)
+    when response == null: return false
+    let status: I32 = hub_imap_parse_status(response)
+    ptr_free(response)
+    return status == IMAP_OK
+
+# --------------------------------------------------------
+# SEARCH command
+# Returns: number of matching messages, or -1 on error
+# --------------------------------------------------------
+fn hub_imap_search(c: Ptr, query: string) -> I32:
+    when c == null: return -1
+    when ptr_read_bool(ptr_add(c, 53 as I32)) == false: return -1
+    # A0001 SEARCH query
+    let query_len: I32 = hub_bytes(query)
+    let cmd: Ptr = ptr_alloc((query_len + 10) as U64)
+    when cmd == null: return -1
+    ptr_memcpy(cmd, "SEARCH ", 7 as U64)
+    ptr_memcpy(ptr_add(cmd, 7 as I32), query, query_len as U64)
+    when hub_imap_send_cmd(c, cmd) == false:
+        ptr_free(cmd)
+        return -1
+    ptr_free(cmd)
+    # Read response
+    let count: I32 = 0
+    loop:
+        let line: Ptr = hub_imap_recv_line(c)
+        when line == null: break
+        let status: I32 = hub_imap_parse_status(line)
+        let line_len: I32 = hub_bytes(line)
+        when ptr_read_u8(line) == 42:  # '*'
+            # Parse SEARCH results
+            let i: I32 = 0
+            loop:
+                when i >= line_len: break
+                when ptr_read_u8(ptr_add(line, i as I32)) >= 48 && ptr_read_u8(ptr_add(line, i as I32)) <= 57:
+                    count = count + 1
+                    # Skip number
+                    loop:
+                        when i >= line_len: break
+                        when ptr_read_u8(ptr_add(line, i as I32)) < 48 || ptr_read_u8(ptr_add(line, i as I32)) > 57:
+                            break
+                        i = i + 1
+                i = i + 1
+        ptr_free(line)
+        when status == IMAP_OK || status == IMAP_NO || status == IMAP_BAD:
+            break
+    return count
+
+# --------------------------------------------------------
+# FETCH command - retrieve message
+# --------------------------------------------------------
+fn hub_imap_fetch(c: Ptr, msg_id: I32) -> HubMessage:
+    let m: HubMessage = hub_message_create(0, null)
+    when c == null: return m
+    when ptr_read_bool(ptr_add(c, 53 as I32)) == false: return m
+    let id_str: Ptr = hub_string(msg_id)
+    let id_len: I32 = hub_bytes(id_str)
+    # A0001 FETCH msg_id BODY[TEXT]
+    let cmd: Ptr = ptr_alloc((id_len + 20) as U64)
+    when cmd == null:
+        ptr_free(id_str)
+        return m
+    ptr_memcpy(cmd, "FETCH ", 6 as U64)
+    ptr_memcpy(ptr_add(cmd, 6 as I32), id_str, id_len as U64)
+    ptr_memcpy(ptr_add(cmd, (6 + id_len) as I32), " BODY[TEXT]", 11 as U64)
+    ptr_free(id_str)
+    when hub_imap_send_cmd(c, cmd) == false:
+        ptr_free(cmd)
+        return m
+    ptr_free(cmd)
+    # Read response
+    let data_buf: Ptr = ptr_alloc(65536 as U64)
+    when data_buf == null: return m
+    let pos: I32 = 0
+    let data_cap: I32 = 65536
+    loop:
+        let line: Ptr = hub_imap_recv_line(c)
+        when line == null: break
+        let status: I32 = hub_imap_parse_status(line)
+        let line_len: I32 = hub_bytes(line)
+        # Copy data
+        when pos + line_len < data_cap:
+            ptr_memcpy(ptr_add(data_buf, pos as I32), line, line_len as U64)
+            pos = pos + line_len
+            ptr_write_u8(ptr_add(data_buf, pos as I32), 10)
+            pos = pos + 1
+        ptr_free(line)
+        when status == IMAP_OK || status == IMAP_NO || status == IMAP_BAD:
+            break
+    ptr_write_u8(ptr_add(data_buf, pos as I32), 0)
+    # Set message body
+    let msg_body: Ptr = data_buf
+    return m
+
+# --------------------------------------------------------
+# NOOP 命令
+# --------------------------------------------------------
+fn hub_imap_noop(c: Ptr) -> Bool:
+    when c == null: return false
+    when ptr_read_bool(ptr_add(c, 53 as I32)) == false: return false
+    when hub_imap_send_cmd(c, "NOOP") == false: return false
+    # 服务器可能在标记响应前发送多条未标记响应（如 * EXISTS、* RECENT），循环读取直到标记行
+    loop:
+        let response: Ptr = hub_imap_recv_line(c)
+        when response == null: return false
+        # 跳过未标记响应（以 * 开头）和续行响应（以 + 开头）
+        let first: U8 = ptr_read_u8(response)
+        when first == 42 || first == 43:  # '*'(未标记) 或 '+'(续行)
+            ptr_free(response)
+            continue
+        let status: I32 = hub_imap_parse_status(response)
+        ptr_free(response)
+        when status == IMAP_OK || status == IMAP_NO || status == IMAP_BAD:
+            return status == IMAP_OK
+
+# --------------------------------------------------------
+# LOGOUT command
+# --------------------------------------------------------
+fn hub_imap_logout(c: Ptr) -> Bool:
+    when c == null: return false
+    when ptr_read_bool(ptr_add(c, 53 as I32)) == false: return false
+    when hub_imap_send_cmd(c, "LOGOUT") == false: return false
+    let response: Ptr = hub_imap_recv_line(c)
+    when response == null: return false
+    hub_imap_parse_status(response)
+    ptr_free(response)
+    ptr_write_bool(ptr_add(c, 53 as I32), false)
+    return true

@@ -1,0 +1,394 @@
+# ByteStream Hub 体系总纲
+
+> 版本：2.0（综述性总纲）
+> 更新日期：2026-09-18
+> 状态：正式发布
+> 语言版本：1.0
+> 关联文档：ByteStream 语言规范、BS 运行时库、BS 编译器规范
+
+---
+
+## 第一章 定位与核心理念
+
+### 1.1 Hub 是什么
+
+Hub 是 ByteStream 的**统一内部表示**（Unified Internal Representation）。任何进入 ByteStream 生态的数据——无论是文件、网络包、消息、事件，还是 AST、字节码、Agent 工具调用——都以 Hub 形式存在。
+
+一句话概括：**万物皆为 Hub**。
+
+### 1.2 核心理念
+
+1. **统一表示**：所有 Hub 本质上都是 **View + Ptr + String** 的组合。View 描述如何解释字节，Ptr 指向数据所在位置，String 提供名字与元信息。
+2. **最小公分母**：Hub 只承诺最基础的能力，不预设任何业务语义。
+3. **确定性**：同一份字节流，在任何平台、任何时刻，经同一 Codec 解码后得到的 Hub 结构完全一致。
+4. **零拷贝**：HubSlice / HubView 以借用方式引用底层数据，解码不复制、传递不搬迁。
+5. **可组合**：复杂 Hub 由简单 Hub 组合而成，组合规则确定且可递归。
+6. **编解码分离**：数据的内存表示（Hub）与外部格式（Codec / Protocol）正交。Hub 不知道 Codec 的存在，Codec 可以随时替换。
+
+### 1.3 本文档的定位
+
+本文档是 Hub 体系的**总纲（综述性文档）**，职责是讲清楚 hub 库文件的整体架构：
+
+- 六层体系（L1～L6）的职责划分与依赖方向；
+- 各层包含哪些模块、解决什么问题；
+- 类型段位的全局规划；
+- 各层详细规范以引用方式给出，本文不展开实现细节。
+
+---
+
+## 第二章 整体架构
+
+### 2.1 六层体系总览
+
+``
+    +----------------------------------------------------------+
+    |  L6  app 应用层                                            |
+    |      agent / compiler                                     |
+    |      （智能体、编译器）                                    |
+    +----------------------------------------------------------+
+    |  L5  pipe 管道层（三支柱门面）                             |
+    |      doc_pipe / render_pipe / net_pipe                    |
+    |      （生命周期编排 + Ops 注册表分派，零格式知识）          |
+    +----------------------------------------------------------+
+    |  L4  domain 领域层                                        |
+    |      media / document / font / network / system           |
+    |      database / compression / crypto / ai-ml / gui        |
+    |      codec（编解码：document / data / image / audio）      |
+    +----------------------------------------------------------+
+    |  L3  interaction 交互层                                    |
+    |      message / event / command / rpc / log / queue        |
+    |      config / pipeline / protocol / scheduler / state     |
+    +----------------------------------------------------------+
+    |  L2  structure 结构层                                      |
+    |      slice / buffer / array / map / set / list            |
+    |      stack / queue(deque) / heap / tree / table / text    |
+    |      path / hub_ir（统一内部表示：一棵树 × 三支柱通货）     |
+    +----------------------------------------------------------+
+    |  L1  base 基础层                                           |
+    |      header / meta / value / ref / handle / ptr / text    |
+    +----------------------------------------------------------+
+
+### 2.2 依赖方向（铁律）
+
+    L6 → L5 → L4 → L3 → L2 → L1
+
+- **只能上层 import 下层，禁止反向依赖与循环依赖**。
+- 同层模块之间允许有限组合（例如 L3 的 HubRPC 复用 HubMessage），但不允许同层互相形成环。
+- L1 是唯一不依赖任何其他层的层。
+
+### 2.3 代码组织
+
+Hub 库文件位于项目根目录，按层组织：
+
+    /root/bshubit
+    ├── core.bs                 # 核心：HubHeader / HubMeta / HubValue 等根类型
+    ├── L1-base/                # 基础层
+    ├── L2-structure/           # 结构层
+    ├── L3-interaction/         # 交互层
+    ├── L4-domain/              # 领域层
+    │   └── codec/              # 编解码子域：codec_registry + document / data / image / audio
+    ├── L5-pipe/                # 管道层：doc_pipe / render_pipe / net_pipe（三支柱门面）
+    ├── L6-app/                 # 应用层
+    │   ├── agent/              # 智能体：hub_agent / agent_tool / acp / agent_verbs + 工具层与围栏 + llm/ + 编排
+    │   └── compiler/           # 编译器扩展（预留）
+    ├── Makefile
+    └── tests/                  # 测试：L1 / L2 / L3 分层测试用例
+
+每个 `.bs` 文件必须带 AI 友好注释头（`@title` / `@layer` / `@category` / `@description`），说明本文件的层级、职责与依赖关系。
+
+### 2.4 视图读写与裸对象（Ptr-only）约定
+
+视图（view）是**偏移布局**，同一份布局既挂在栈上的视图变量上，也挂在堆对象上。三条实测事实：
+
+- `let v: SomeView = p as SomeView`（p 为 `Ptr`）是**整块取值拷贝**，改 `v` 改的是栈上的影子；
+- 要写进对象必须走**表达式转换**：`(p as SomeView).field = value`，赋值落在 `p` 指向的内存；
+- 视图字段可嵌另一个视图（`HubLayer.img: HubImage @ 32`），整体拷贝时嵌套布局随之复制，故「取内嵌图像」返回的视图与原对象共用同一块像素区——画谁都是画本体。
+
+据此对象分两类面世：**带视图的**（HubImage / HubSlice / HubCtx，字段名即接口）与**只以 Ptr 面世的裸对象**（图层、句柄、节点：所有权在外部表里，不随拷贝漂移）。后者若需按名取字段，走 `L1-base/hub_slot.bs` 的 `hub_slot_read_*/write_*`；偏移常量（`HL_*` 等）由**公布该对象的模块**定义，并与自家 view 逐字段对齐——常量与布局同模块，检查一处即可。
+
+---
+
+## 第三章 L1 基础层（base）
+
+**目录**：`L1-base/`
+
+L1 提供整个 Hub 体系的原子构件，是唯一不依赖其他层的层。
+
+| 模块 | 文件 | 职责 |
+|------|------|------|
+| HubHeader | `hub_header.bs` | 所有 Hub 的公共头部，标识类型段位与布局版本 |
+| HubMeta | `hub_meta.bs` | 名字、标签、来源等元信息 |
+| HubValue | `hub_value.bs` | 基础值类型：整数、浮点、布尔、字符串等 |
+| HubRef | `hub_ref.bs` | 引用与引用计数（hub_ref / hub_unref） |
+| HubHandle | `hub_handle.bs` | 跨层安全持有的不透明句柄 |
+| HubPtr | `hub_ptr.bs` | 指向数据的指针原语（配合零拷贝 View） |
+| HubText | `hub_text.bs` | 文本原语（UTF-8 视图与编码处理） |
+| HubFn | `hub_fn.bs` | 回调载体视图族（HubCmpFn/HubEqFn/HubEachFn…，§6.6.1 fn 字段的无表头打包） |
+
+**内存约定**：L1 不做自动回收，引用计数由 HubRef 提供；每个 Hub 必须提供 `xxx_free`。
+
+**类型段位**：1 ～ 5。
+
+**详细规范**：各模块以 `L1-base/` 目录内文件及文件头注释为准。
+
+---
+
+## 第四章 L2 结构层（structure）
+
+**目录**：`L2-structure/`
+
+L2 在 L1 之上提供通用数据结构，是所有复合 Hub 的骨架。核心思想：**结构 = View + 容器原语**。
+
+| 模块 | 文件 | 职责 |
+|------|------|------|
+| HubSlice | `hub_slice.bs` | 连续字节的零拷贝视图，解码的基础形态 |
+| HubBuffer | `hub_buffer.bs` | 可增长字节缓冲区，手动 alloc / free |
+| HubArray | `hub_array.bs` | 定长/动态数组 |
+| HubList | `hub_list.bs` | 双向链表 |
+| HubDeque | `hub_deque.bs` | 双端队列 |
+| HubStack | `hub_stack.bs` | 栈 |
+| HubHeap | `hub_heap.bs` | 堆（优先队列） |
+| HubMap | `hub_map.bs` | 键值映射（键是字符串：哈希与比较都要解引用键，整数不可当键传） |
+| HubIntMap | `hub_intmap.bs` | 整数键映射（I32 键 / I64 载荷，开放寻址 + 墓碑；码点→字形一类整数索引专用） |
+| HubSet | `hub_set.bs` | 集合 |
+| HubTree | `hub_tree.bs` | 树形结构 |
+| HubTable | `hub_table.bs` | 二维表（行列结构） |
+| HubPath | `hub_path.bs` | 路径（层级键 / 资源定位） |
+| HubIrArena | `hub_ir.bs` | 统一内部表示：IR 节点 arena、稳定句柄、编辑日志、规范化序列化 |
+
+**类型段位**：10 ～ 21（结构容器）；25 = HUB_INTMAP（整数键映射，`hub_intmap.bs`）；26 ～ 49 为统一内部表示 IR 节点代数预留段（`hub_ir.bs`：HUB_IR_NODE=22、HUB_IR_ARENA=23、HUB_IR_MODEL=24）。结构容器已排满 10～21，故整数键映射另起 25 一档，IR 下界相应推到 26。
+
+**详细规范**：各模块以 `L2-structure/` 目录内文件及文件头注释为准。
+---
+
+## 第五章 L3 交互层（interaction）
+
+**目录**：`L3-interaction/`
+
+L3 把结构层数据组织为可通信、可调度的交互语义单元。
+
+| 模块 | 文件 | 职责 |
+|------|------|------|
+| HubMessage | `hub_message.bs` | 消息：LSP 等外部消息统一映射的目标形态 |
+| HubEvent | `hub_event.bs` | 事件与订阅分发 |
+| HubCommand | `hub_command.bs` | 命令（请求-响应语义） |
+| HubRPC | `hub_rpc.bs` | 远程过程调用（基于 HubMessage 组合） |
+| HubLog | `hub_log.bs` | 结构化日志 |
+| HubQueue | `hub_queue.bs` | 消息队列 |
+| HubConfig | `hub_config.bs` | 配置（HubKV 语义的运行时配置） |
+| HubPipeline | `hub_pipeline.bs` | 处理管道 |
+| HubScheduler | `hub_scheduler.bs` | 调度器 |
+| HubStateMachine | `hub_statemachine.bs` | 状态机 |
+| HubProtocol | `hub_protocol.bs` | 协议帧语义的抽象接口（供 L5 协议适配实现） |
+
+**类型段位**：50 ～ 60。
+
+**详细规范**：各模块以 `L3-interaction/` 目录内文件及文件头注释为准。
+
+---
+
+## 第六章 L4 领域层（domain）
+
+**目录**：`L4-domain/`
+
+L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该领域的 Hub 定义与编解码辅助。
+
+| 领域 | 目录 | 类型段位 |
+|------|------|----------|
+| 媒体 | `media/` | 100 ～ 131 |
+| 文档 | `document/` | 200 ～ 230 |
+| 字体 | `font/` | 300 ～ 304 |
+| 网络 | `network/` | 400 ～ 420 |
+| 系统 | `system/` | 500 ～ 520 |
+| 数据库 | `database/` | 600 |
+| 压缩 | `compression/` | 700 |
+| 加密 | `crypto/` | 800 |
+| AI / ML | `ai-ml/` | 900 |
+| GUI | `gui/` | 1000 ～ 1001 |
+| 编解码 | `codec/` | —（注册表复用 HUB_HEADER，无独立段位） |
+
+**内存约定**：L4 复合 Hub 的释放为递归释放（逐字段调用下层 `xxx_free`）。
+
+**详细规范**：各领域以 `L4-domain/<domain>/` 目录内文件及文件头注释为准。
+
+### 6.1 codec —— 编解码子域（裁决落点）
+
+**目录**：`L4-domain/codec/`（`document/` `data/` `image/` `audio/` + `codec_registry.bs`）
+
+**裁决**：编解码落 L4 领域层，不落 L6。三条理由：
+
+1. **依赖铁律**：L5 管道必须 import 格式函数（doc_pipe 的 decode/encode 槽位直连编解码器）。编解码若在 L6，则 L5→L6 反向依赖不可避免，违反 `L6 → L5 → L4`。
+2. **渲染≡编码逐字节恒等契约**：render_pipe 的 markdown/html 渲染与 codec 编码器必须共用同一实现，二者只能同层或编码器更靠下。
+3. **薄门面原则**：L5 只保留生命周期编排与 Ops 注册表分派、零格式知识；格式知识全部收敛在 L4 领域层。
+
+按载荷形态的分类保持不变：
+
+- `document/`：九种文档格式（json / csv / ini / toml / yaml / xml / html / markdown / table_md），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（`HUB_IR_MODEL=24`），encode 自校验信封；由 L5 doc_pipe 的 `DocFormatOps` 注册表绑定分派。
+- `data/`：六支数据格式（bson / cbor / msgpack / protobuf / avro / parquet），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（根 = MAP；二进制载荷 = RAW），encode 自校验信封，与 `document/` 同一契约（门禁 `tests/cases/data_ir_roundtrip.bs`）。**裁决豁免**：base64 是字节转换工具（transport transform，ssh/ws/smtp 直调，不是格式↔Hub 编解码器）；png 是图像域编解码（像素不进树，载荷不是树的载体）——两支均不落信封契约，理由记于此。
+- `image/`、`audio/`：媒体载荷编解码（同上豁免理据：媒体像素/采样不进树）。
+- `codec_registry.bs`：**休眠的发现层**（`Codec` 视图 + `fmt_codec()` 工厂，当前零调用者）；文档管线的分派只走 `DocFormatOps`，不经此注册表。
+
+Codec 只管载荷，不管帧（帧由协议/管道层负责），二者正交。
+
+---
+
+## 第七章 L6 应用层（app，原 L5 顺延）
+
+**目录**：`L6-app/`
+
+L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是不属于数据表示本身、而是服务于『数据如何被处理、转换与驱动』的模块，全部归入 L6。当前包含两个子系统：**agent（智能体）、compiler（编译器）**；编解码器经架构裁决落位 L4 领域层子域（见 6.1）。
+
+### 7.1 codec —— 裁决与迁移记录
+
+编解码不是应用层子系统。本轮架构裁决：codec 整体迁至 **`L4-domain/codec/`** 子域——依赖铁律（L5 管道 import 编解码器，放 L6 即反向依赖）、渲染≡编码逐字节恒等契约、薄门面原则三条理由，以及各分支现状与裁决豁免（base64 / png），均见 **6.1**。本节保留原编号以免破坏交叉引用，无正文内容。
+
+### 7.2 compiler —— 编译器子系统
+
+**目录**：`L6-app/compiler/`（预留扩展目录）
+
+规划职责（对应总纲 v1.0 的工具链章节，后续实现迁移至此）：
+
+- **编译器即库**：HubAST → HubIR → HubBytecode 三段表示；CompilerPass 以挂载方式接入，phase = PARSE / LOWER / CODEGEN。
+- **LSP**：LSP 消息统一映射为 HubMessage，诊断使用 HubDiagnostic。
+- 相关类型段位：HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC（1100 ～ 1130）。注意：此处 HUB_IR 是**编译期**中间表示；运行时节树（三支柱共享的统一内部表示）是 L2 的 HUB_IR_NODE/HUB_IR_ARENA（22 ～ 49 段），二者不同名不同物。
+
+### 7.3 agent —— 智能体子系统
+
+**目录**：`L6-app/agent/`
+
+- `hub_agent.bs`：HubAgent 定义与注册表；生命周期回调（on_start / on_message / on_stop）为视图内类型化 `fn` 字段（§6.6.1 回调只住视图）。
+- `agent_tool.bs`：AgentTool，工具的 Hub 化封装（类型段位 1200 ～ 1220：HUB_AGENT / HUB_TOOL / HUB_ACP）；`call_fn` 同为类型化 fn 字段。
+- `acp.bs`：ACP 协议（Agent 与 GUI 之间）。ACP_CONNECT=1 ～ ACP_DISCONNECT=7，payload 统一为 HubACPData；渲染解耦经 AcpRenderHandler，GUI 渲染不下沉到 Agent 内部。
+- `agent_verbs.bs`：智能体四动词（IR 优先），见「三支柱与 IR」一章。
+- `tool_ctx.bs` / `tool_path.bs` / `tool_guard.bs` / `tool_args.bs`：工具层的上下文与预算、工作区围栏、**唯一调用路径**（红线 / 审批 / 预算 / 截断都在这一条路上）、入参载体。
+- `tools/registry.bs` + `tools/tool_{read,write,edit,bash,compile}.bs`：五件工具的挂载点。`compile` 是内循环的裁判——子进程跑 `bin/bscc`，`--json-errors` 的诊断原文回灌给模型。
+- `msg_log.bs`：消息链；assistant 的 `tool_calls` 以 RAW 逐字节回填，多轮回填不丢函数调用序列。
+- `orchestrator.bs`：外循环（请求 → `tool_guard` 执行 → 回填 → 再请求）与**收尾门**——改动类目标「写过却没编译通过」不放行，两次提醒即判负；只读类目标不受此门约束。
+- `README.md`：编程智能体子系统的**形状权威**——1221～1231 视图布局、工具/transport 两张注册表契约、错误码家族、`tool_guard` 红线（含禁止改 `tests/expected/**` 与 `bootcompiler/**`）、`.agent/**` 磁盘 schema、Arena/Tier-2 内存纪律、四层 API 注入与自举台阶。
+- `llm/llm_transport.bs`：`LlmTransportOps` 传输注册表（HUB_LLM_TRANSPORT=1231），`open` 收 `LlmEndpoint` 视图；`http`/`https`/`relay` 各占一行，**主线与 TLS 风险解耦的接缝**。回调一律返回 `Ptr` 或标量，不返回视图（§3.4）。
+
+### 7.4 L6 层约束
+
+- L5 只能向下依赖 L1～L4，禁止任何 L1～L4 模块 import L5。
+- L6 内部子系统之间允许显式组合（如 agent 依赖 L4/gui），但必须通过文件头 `@depends` 声明。
+- L6 不定义新的基础数据表示；一切数据仍是 L1～L5 的 Hub。
+- L6 只能向下依赖 L1～L5，禁止任何 L1～L5 模块 import L6。
+
+---
+
+## 第七章之二 三支柱与 IR（一棵树 × 三张表）
+
+L4 编解码器、L5 三条管道与 L6 智能体共同构成体系的**三支柱**：文档管道（doc_pipe）、渲染管道（render_pipe）、网络管道（net_pipe）。三支柱之所以能互操作，是因为它们共享同一棵语法/语义树——**L2 统一内部表示 HubIrArena / HubIrModel（`L2-structure/hub_ir.bs`，类型段位 22/23/24）**。
+
+### 树：唯一的通货
+
+```
+源文本 ──doc_pipe(json/csv/yaml/toml/ini/xml/html/markdown/table_md)──▶ HubIrModel（信封：arena + 根句柄）
+                                                                          │
+                    ┌─────────────────────────────────────────────────────┤
+                    ▼                     ▼                               ▼
+              ir_edit 原语          render_pipe                    net_pipe（载荷先经 json 编码）
+           （set/append/insert，  （markdown / html / media）        （连接 / 认证 / 收发 / 关闭）
+            全部记入编辑日志）      与 codec 编码器逐字节一致
+```
+
+- 编解码器一律 **IR 原生**：`decode(文本) → HubIrModel`、`encode(HubIrModel) → 文本`；模型信封以 `header.type = HUB_IR_MODEL(24)` 自判别。
+- **退化规则**：编码器自检根节点种类，形状不符输出空切片而非崩溃；渲染目标按 kind 分派，未知 kind 只输出可确定内容。
+- 渲染管道与编解码器等价：同一模型渲染 markdown/html 与 `markdown_encode/html_encode` 逐字节相同（门控用例 `render_pipe_flow`）。
+
+### 表：注册表分派（规范 §6.6.6）
+
+每支柱一张 Ops 注册表，分派收敛到**唯一查找点**；未命中返回专属错误码，不落 default 实现。新增格式/目标/协议 = 表加一行。
+
+| 注册表 | 位置 | 键 | 槽位 |
+|--------|------|----|------|
+| `DocFormatOps` | doc_pipe.bs | 格式名 | decode / encode / free_model / model_type |
+| `RenderTargetOps` | render_pipe.bs | 目标名 | render_node(arena, 根句柄, out) |
+| `NetProtocolOps` | net_pipe.bs | 协议名 | connect / auth / handshake / send / recv / close / free_ctx / transport |
+
+回调一律走**载体视图的 typed fn 字段**（规范 §19.2：回调只住 typed fn 字段），语言内不存在 Ptr→fn 转换；表行经全字段 brace-init 写入，查找返回 `Ptr` 行指针后整体解引用拷贝为值再调用。
+
+### 确定性契约
+
+- MAP 序列化按键字典序；IR 子链保序；编辑日志 append-only 可回放（`ir_edit_count / ir_edit_at`）。
+- 相同输入树 + 相同注册表状态 ⇒ 相同输出字节（门控用例即以此断言）。
+
+### IR 优先的智能体四动词
+
+`L6-app/agent/agent_verbs.bs` 把 Agent 的全部对外行为收敛为四个动词，每个动词恰接一根支柱：
+
+| 动词 | 走向 | 实现 |
+|------|------|------|
+| `agent_read(a, 源文本, 格式)` | 文档管道入 | doc_pipe parse → 模型句柄写入会话上下文 `a.context["model"]` |
+| `agent_edit(模型, 句柄, 新文本)` | IR 原语 | ir_set_text（自动记编辑日志，写后读文本） |
+| `agent_render(模型, 目标, out)` | 渲染管道出 | render_pipe_model_emit |
+| `agent_send_model(模型, 协议, 管道)` | 网络管道出 | json_encode → net_conn_send（载荷归编解码器、传输归管道） |
+
+Agent 不接触裸文本与裸 socket；四动词全链路离线门控见 `tests/cases/agent_four_verbs.bs`。
+
+### 无新语法
+
+三支柱与四动词完全建立在既有语言能力之上：视图内嵌 typed fn、显式偏移布局、`when/loop`、brace-init 全字段要求。本轮体系收敛**没有引入任何新语法**。
+
+---
+
+## 第八章 类型段位总览
+
+全局类型段位规划如下，新增类型必须落在对应段位内：
+
+| 段位 | 归属 |
+|------|------|
+| 1 ～ 5 | L1 基础层 |
+| 10 ～ 21 | L2 结构层 |
+| 22 ～ 24 / 25 / 26 ～ 49 | L2：IR 用 22～24（HUB_IR_NODE / HUB_IR_ARENA / HUB_IR_MODEL），25 = HUB_INTMAP，26～49 仍为 IR 节点代数预留 |
+| 50 ～ 60 | L3 交互层 |
+| 100 ～ 131 | L4 媒体 |
+| 200 ～ 230 | L4 文档 |
+| 300 ～ 304 | L4 字体（HUB_FONT / HUB_TTF / HUB_GLYPH / HUB_FONT_RENDER / HUB_CACHED_GLYPH） |
+| 400 ～ 420 | L4 网络 |
+| 500 ～ 520 | L4 系统 |
+| 600 | L4 数据库 |
+| 700 | L4 压缩 |
+| 800 | L4 加密 |
+| 900 | L4 AI/ML |
+| 1000 ～ 1001 | L4 GUI |
+| 1100 ～ 1130 | L6 编译器（HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC） |
+| 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器，见 `L6-app/agent/README.md`） |
+
+---
+
+## 第九章 包管理规划
+
+| 包 | 内容 |
+|----|------|
+| bshub-core | L1 + L2 |
+| bshub-interaction | L3 |
+| bshub-media / bshub-document / bshub-network / bshub-gui | L4 各领域 |
+| bscodec-image / bscodec-document / bscodec-data | L4 codec 子域 |
+| bstoolchain-compiler / bstoolchain-lsp | L6 compiler 子系统 |
+| bshub-agent | L6 agent 子系统 |
+
+---
+
+## 九点五 裁决记录
+
+| # | 议题 | 裁决 | 理由 |
+|---|---|---|---|
+| A1 | 是否把仓库训练进模型（LoRA / 超网络适配器注入 API） | **否决**，改走检索式四层注入 | 本机无 GPU；BS 零隐式转换、签名一字之差即编译失败，适配器对精确签名召回不稳；仓库日变而适配器日过期；训练无法服务代码审查。实证支持检索路线：知识库开则 1 次编译收敛、关则 2 次；4352 条签名 / 3 万+ token 的全量清单只能切块检索，不可常驻 |
+| A2 | `AgentTool.call_fn` 返回值形状 | 一律 `-> Ptr`（堆 out 单元），**永不返回视图结构体** | `bug.md` §3.4【未修复】：经函数指针返回聚合类型编译失败。同约束适用于 `LlmTransportOps` 全部槽位与 `approve_fn`（后者回 `I32`） |
+| A3 | 计划（任务树）校验放哪儿 | **放代码**（`tree_validate_plan`），不放提示词 | 老版规则只活在提示词里、且基准跑在扁平模式下从未执行，实测 0/5。新规则：要么真跑、要么不存在；校验失败先 re-plan 一次，仍失败则降级扁平并记 `plan_rejected`，禁止静默继续 |
+| A4 | 权限审批超时行为 | **超时即拒** | 老版实际 15s 自动放行且与注释的 60s 不符，属隐式许可，服务端不可接受 |
+| A5 | 智能体自改源码（自举）的放权前提 | `tool_guard` 三条红线代码化 + 快照/回滚齐备后才放权 | 红线写进提示词等于没有红线。三条：禁改 `tests/expected/**`、禁放宽入库门禁与守卫自身、禁改 `bootcompiler/**`（裁判不能被被审者改） |
+| A6 | 编译器与语言是否随 agent 需求改动 | **只读**，新能力在 `.bs` 层用既有原语组合 | 例：子进程输出捕获 = `hub_system("sh -c 'ulimit … timeout … > tmp 2>&1'")` + 读文件，零 C 改动。确需后端新增 extern 时记入 `bug.md` 向底层请求单 |
+| A7 | 历史兼容 | **不考虑**，形状不继承、只继承语义 | bshubit 为新仓库，视图布局 / 注册表形状 / 错误码 / 文件 schema 可随时重构；六层依赖铁律与门禁纪律仍然有效 |
+
+---
+
+## 第十章 总纲之外
+
+本文为总纲，以下内容不在本文展开，以对应位置的详细规范为准：
+
+- 各层各模块的字段定义、函数签名、错误码：见对应 `L*/` 目录内 `.bs` 文件及其注释头；
+- 编解码器的逐格式映射细节：见 `L4-domain/codec/` 各子目录；
+- 编译器三段表示与 Pass 挂载细节：见 `L6-app/compiler/`（实现迁移后）；
+- ACP 消息逐条语义：见 `L6-app/agent/acp.bs`。

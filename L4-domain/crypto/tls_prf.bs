@@ -1,0 +1,114 @@
+# ================================================================
+# @title: TLS_PRF — TLS 1.2 伪随机函数（P_SHA384）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: RFC 5246 §5 的 P_hash 与 TLS 1.2 PRF：以 HMAC-SHA384 为内核，迭代 A(i)=HMAC(secret,A(i-1)) 并把 HMAC(secret,A(i)||seed) 拼成任意长输出
+# @related: L4-domain/crypto/hub_hmac.bs, L4-domain/crypto/hub_sha2.bs
+# @ai_keywords: prf, p_hash, p_sha384, key material, master secret, tls12, rfc5246, L4
+# @usage: tls_prf_12(secret, slen, label, seed, seedlen, out, olen) -> rc；out 需 olen 字节
+# @complexity: medium
+# ================================================================
+#
+# 设计判断
+# 1. 只做 SHA-384 一档。TLS 1.2 的 PRF 默认是 SHA-256/SHA-384 双半段异或，但
+#    本项目的钉住子集只走 0x009D（AES-256-GCM-SHA384），单算法 PRF 就够；先把
+#    单档做对，双半段是加法而不是重构。
+# 2. 两个 HMAC 上下文而不是一个：A(i) 链与输出块共用同一密钥但状态互不相干，
+#    复用一个上下文会让两条链互相踩 fin 位。set_key 各调一次，密钥摘要因此只
+#    在开头做一次，之后每块只 reset 重放 ipad/opad。
+# 3. olen 不做上限。PRF 被调用方用来切 key_block（40/96/136 字节都常见），
+#    限死 128 反而要调用方自己分段；这里只保证「按需截断最后一块」。
+# 4. seed 由调用方拼好（label 与 server/random 等的连接在 tls_prf_12 里做），
+#    p_hash 这一层只认一段连续字节，避免同一段 seed 被拷两遍。
+#
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_hmac.bs"
+
+const PRF_DSIZE = 48          # SHA-384 摘要：A(i) 与输出块的字节数
+const PRF_LABEL_MAX = 32      # TLS 里最长的是 extended master secret，24 字节
+
+# seed = label || seed 的拼接缓冲上限：调用方的 seed 再加一个标签
+fn prf_seed_len(label: Ptr, seed: Ptr, seedlen: I32, buf: Ptr, cap: I32) -> I32:
+    let ll: I32 = hub_strlen(label)
+    when ll > PRF_LABEL_MAX:
+        return -1
+    when ll + seedlen > cap:
+        return -1
+    ptr_memcpy(buf, label, ll as U64)
+    ptr_memcpy(ptr_add(buf, ll), seed, seedlen as U64)
+    return ll + seedlen
+
+# P_hash(secret, seed)：出 olen 字节。olen == 0 视为无操作而不是错误
+fn tls_p_hash_384(secret: Ptr, slen: I32, seed: Ptr, seedlen: I32, out: Ptr, olen: I32) -> I32:
+    when secret == 0 || seed == 0 || (olen > 0 && out == 0):
+        return CR_ERR_ARG
+    when olen < 0 || slen < 0:
+        return CR_ERR_ARG
+    when olen == 0:
+        return 0
+    let ha: Ptr = hub_hmac_new(SHA2_ALG_384)
+    let ho: Ptr = hub_hmac_new(SHA2_ALG_384)
+    when ha == 0 || ho == 0:
+        when ha != 0:
+            hub_hmac_free(ha)
+        when ho != 0:
+            hub_hmac_free(ho)
+        return CR_ERR_TABLE
+    when hub_hmac_set_key(ha, secret, slen) != 0 || hub_hmac_set_key(ho, secret, slen) != 0:
+        hub_hmac_free(ha)
+        hub_hmac_free(ho)
+        return CR_ERR_STATE
+    # A(0) = seed（原样，不补零：seedlen 常常不是 48）；A(i) = HMAC(secret, A(i-1))
+    let a_in: Ptr = seed
+    let a_inl: I32 = seedlen
+    let a_cur: Ptr = ptr_calloc(PRF_DSIZE as U64, 1)
+    let blk: Ptr = ptr_calloc(PRF_DSIZE as U64, 1)
+    let done: I32 = 0
+    let rc: I32 = 0
+    loop:
+        when done >= olen:
+            break
+        when rc == 0 && hub_hmac_reset(ha) != 0: rc = CR_ERR_STATE
+        when rc == 0 && hub_hmac_update(ha, a_in, a_inl) != 0: rc = CR_ERR_STATE
+        when rc == 0 && hub_hmac_final(ha, a_cur) != 0: rc = CR_ERR_STATE
+        when rc == 0 && hub_hmac_reset(ho) != 0: rc = CR_ERR_STATE
+        when rc == 0 && hub_hmac_update(ho, a_cur, PRF_DSIZE) != 0: rc = CR_ERR_STATE
+        when rc == 0 && hub_hmac_update(ho, seed, seedlen) != 0: rc = CR_ERR_STATE
+        when rc == 0 && hub_hmac_final(ho, blk) != 0: rc = CR_ERR_STATE
+        when rc != 0:
+            break
+        let take: I32 = PRF_DSIZE
+        when take > (olen - done):
+            take = olen - done
+        ptr_memcpy(ptr_add(out, done), blk, take as U64)
+        done = done + take
+        a_in = a_cur
+        a_inl = PRF_DSIZE
+    ptr_free(a_cur)
+    ptr_free(blk)
+    hub_hmac_free(ha)
+    hub_hmac_free(ho)
+    when rc != 0:
+        return rc
+    return 0
+
+# PRF(secret, label, seed) = P_hash(secret, label || seed)
+fn tls_prf_12(secret: Ptr, slen: I32, label: Ptr, seed: Ptr, seedlen: I32, out: Ptr, olen: I32) -> I32:
+    when label == 0:
+        return CR_ERR_ARG
+    let cap: I32 = PRF_LABEL_MAX + seedlen
+    let buf: Ptr = ptr_calloc(cap as U64, 1)
+    when buf == 0:
+        return CR_ERR_TABLE
+    let total: I32 = prf_seed_len(label, seed, seedlen, buf, cap)
+    let rc: I32 = 0
+    when total < 0:
+        rc = CR_ERR_ARG
+    else:
+        rc = tls_p_hash_384(secret, slen, buf, total, out, olen)
+    ptr_free(buf)
+    return rc

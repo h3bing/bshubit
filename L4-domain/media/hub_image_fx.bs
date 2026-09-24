@@ -1,0 +1,442 @@
+# ================================================================
+# @title: HubImageFx — 图像变换与合成
+# @layer: L4-domain/media
+# @category: media
+# @description: 在 HubImage 布局之上做搬运与加工：外部缓冲进出、区域 blit、平铺、掩码合成、
+#   逐像素调色、翻转/旋转、最近邻与双线性缩放
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs,
+#   L4-domain/media/hub_image.bs, L4-domain/media/hub_color.bs
+# @ai_keywords: hub, image, 图像, 缩放, 翻转, 旋转, blit, 平铺, 掩码, 混合, 亮度, L4, media
+# @usage: hub_image_blit(dst, dx, dy, src, sx, sy, sw, sh) 混合；hub_image_scale_bilinear(src, w, h) 缩放
+# @complexity: medium
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ref.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_color.bs"
+# ----------------------------------------------------------------
+# 一、缓冲进出：拷贝与借用两条路
+# 两条路的释放函数不同，这是**契约**而非实现细节：
+#   from_buffer 复制像素，得到自有内存，交还走 hub_image_free；
+#   wrap_buffer 零拷贝借用外部缓冲，交还走 hub_image_fx_free（只解引用，不还内存）。
+# 借用图的 pixels.data 指向调用方，调用方提前 free 即为悬垂——故 wrap 不做任何
+# 长度以外的校验，也不复制。缓冲够不够长用 need = 宽 x 高 x 通道 x 位深/8 判，
+# 不够长一律返回空图（width=0），让调用方用 width 判成败，与 create 的失败形状一致。
+# ----------------------------------------------------------------
+# 像素区字节数；参数非法（0 尺寸、非 8/16 位深）返回 0
+fn hub_image_need_bytes(w: I32, h: I32, ch: U8, depth: U8) -> I32:
+    when w <= 0 || h <= 0:
+        return 0
+    let dpp: I32 = (depth as I32) / 8
+    when dpp <= 0:
+        return 0
+    return w * h * (ch as I32) * dpp
+# 空图：所有构造失败的统一返回值，可安全交还 hub_image_free
+fn hub_image_empty(ch: U8, depth: U8, fmt: U8) -> HubImage:
+    return hub_image_create(0 as U32, 0 as U32, ch, depth, fmt)
+# 从外部缓冲拷贝建图：len 不足即失败
+fn hub_image_from_buffer(buf: Ptr, len: I32, w: I32, h: I32, ch: U8, depth: U8, fmt: U8) -> HubImage:
+    let need: I32 = hub_image_need_bytes(w, h, ch, depth)
+    when buf == null || need <= 0 || len < need:
+        return hub_image_empty(ch, depth, fmt)
+    let img: HubImage = hub_image_create(w as U32, h as U32, ch, depth, fmt)
+    when img.pixels.data == null:
+        return hub_image_empty(ch, depth, fmt)
+    ptr_memcpy(img.pixels.data, buf, need as U64)
+    return img
+# 借用外部缓冲建图：零拷贝，释放必须用 hub_image_fx_free
+fn hub_image_wrap_buffer(buf: Ptr, len: I32, w: I32, h: I32, ch: U8, depth: U8, fmt: U8) -> HubImage:
+    let need: I32 = hub_image_need_bytes(w, h, ch, depth)
+    when buf == null || need <= 0 || len < need:
+        return hub_image_empty(ch, depth, fmt)
+    let img: HubImage
+    img.header = hub_header_create(HUB_IMAGE as U16, HUB_IMAGE_SIZE as U32)
+    img.width = w as U32
+    img.height = h as U32
+    img.channels = ch
+    img.depth = depth
+    img.format = fmt
+    img.reserved = 0 as U8
+    img.row_stride = (need / h) as U32
+    let sl: HubSlice
+    sl.header = hub_header_create(HUB_SLICE as U16, HUB_SLICE_SIZE as U32)
+    sl.data = buf
+    sl.len = need as U32
+    sl.cap = need as U32
+    sl.elem_size = 1 as U8
+    sl.elem_type = HUB_V_PTR
+    img.pixels = sl
+    return img
+# 解除借用：只断开指针，不动被借走的内存
+fn hub_image_fx_free(img: HubImage):
+    img.pixels.data = null
+    img.pixels.len = 0 as U32
+    img.pixels.cap = 0 as U32
+# ----------------------------------------------------------------
+# 二、区域搬运
+# blit 走颜色通道（OVER 混合，格式不同即拒绝），blit_copy 走裸字节（按行 memcpy，
+# 要求两图通道/位深/格式完全一致）。两者返回值都是**实际写入的像素数**，
+# 越界部分按边钳掉而不报错——贴图为凑齐边界常带溢出，报错只会逼调用方预钳。
+# ----------------------------------------------------------------
+# 把 src 的 [sx,sy)+[sw,sh) 区域以 OVER 混合贴到 dst 的 (dx,dy)，返回写入像素数
+fn hub_image_blit(dst: HubImage, dx: I32, dy: I32, src: HubImage, sx: I32, sy: I32, sw: I32, sh: I32) -> I32:
+    when dst.pixels.data == null || src.pixels.data == null:
+        return -1
+    when dst.format != src.format || dst.channels != src.channels || dst.depth != src.depth:
+        return -1
+    let n: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= sh:
+            break
+        let i: I32 = 0
+        loop:
+            when i >= sw:
+                break
+            let ox: I32 = dx + i
+            let oy: I32 = dy + j
+            when ox >= 0 && oy >= 0 && ox < (dst.width as I32) && oy < (dst.height as I32):
+                let ps: HubColor = hub_image_pixel_color(src, (sx + i) as U32, (sy + j) as U32)
+                when ps.a != 0 as U8:
+                    let pd: HubColor = hub_image_pixel_color(dst, ox as U32, oy as U32)
+                    hub_image_set_pixel_color(dst, ox as U32, oy as U32, hub_color_blend(ps, pd))
+                    n = n + 1
+            i = i + 1
+        j = j + 1
+    return n
+# 整幅 src 按裸字节贴到 dst 的 (dx,dy)：逐行 memcpy，越界钳边；格式不符返回 -1
+fn hub_image_blit_copy(dst: HubImage, dx: I32, dy: I32, src: HubImage) -> I32:
+    when dst.pixels.data == null || src.pixels.data == null:
+        return -1
+    when dst.format != src.format || dst.channels != src.channels || dst.depth != src.depth:
+        return -1
+    let bpp: I32 = (src.channels as I32) * ((src.depth as I32) / 8)
+    let c0: I32 = 0 - dx
+    when c0 < 0:
+        c0 = 0
+    let cw: I32 = (src.width as I32) - c0
+    let lim: I32 = (dst.width as I32) - dx
+    when cw > lim:
+        cw = lim
+    when cw <= 0:
+        return 0
+    let n: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= (src.height as I32):
+            break
+        let oy: I32 = dy + j
+        when oy >= 0 && oy < (dst.height as I32):
+            let sp: Ptr = ptr_add(src.pixels.data, j * (src.row_stride as I32) + (c0 * bpp))
+            let dp: Ptr = ptr_add(dst.pixels.data, oy * (dst.row_stride as I32) + ((dx + c0) * bpp))
+            ptr_memcpy(dp, sp, (cw * bpp) as U64)
+            n = n + cw
+        j = j + 1
+    return n
+# 以 src 为图案平铺 dst 的 [dx,dy)+[w,h) 区域：源坐标取模，越界钳边
+fn hub_image_tile(dst: HubImage, dx: I32, dy: I32, w: I32, h: I32, src: HubImage) -> I32:
+    when dst.pixels.data == null || src.pixels.data == null:
+        return -1
+    when w <= 0 || h <= 0:
+        return 0
+    let n: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= h:
+            break
+        let i: I32 = 0
+        loop:
+            when i >= w:
+                break
+            let ox: I32 = dx + i
+            let oy: I32 = dy + j
+            when ox >= 0 && oy >= 0 && ox < (dst.width as I32) && oy < (dst.height as I32):
+                hub_image_set_pixel_color(dst, ox as U32, oy as U32, hub_image_pixel_color(src, (i % (src.width as I32)) as U32, (j % (src.height as I32)) as U32))
+                n = n + 1
+            i = i + 1
+        j = j + 1
+    return n
+# ----------------------------------------------------------------
+# 三、掩码与逐像素调色
+# 掩码取灰度值作为覆盖率（亮度即遮挡力，彩色掩码同样可用）；blend_masked 取键的
+# alpha 作为覆盖率，键为透明的像素保持原样——两者都靠「覆盖率乘进源 alpha」一步实现，
+# 不再单开第二条混合公式。
+# ----------------------------------------------------------------
+# 用掩码图的灰度按位乘进本图 alpha：尺寸必须一致
+fn hub_image_mask(img: HubImage, m: HubImage) -> I32:
+    when img.pixels.data == null || m.pixels.data == null:
+        return -1
+    when img.width != m.width || img.height != m.height:
+        return -1
+    let y: U32 = 0 as U32
+    loop:
+        when y >= img.height:
+            break
+        let x: U32 = 0 as U32
+        loop:
+            when x >= img.width:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x, y)
+            let k: HubColor = hub_image_pixel_color(m, x, y)
+            c.a = hub_color_scale_alpha(c, hub_color_gray_value(k)).a
+            hub_image_set_pixel_color(img, x, y, c)
+            x = x + 1
+        y = y + 1
+    return 0
+# 按键图把 other 合成进 dst：键 alpha 为 0 处保持原样
+fn hub_image_blend_masked(dst: HubImage, other: HubImage, key: HubImage) -> I32:
+    when dst.pixels.data == null || other.pixels.data == null || key.pixels.data == null:
+        return -1
+    when dst.width != other.width || dst.height != other.height:
+        return -1
+    when dst.width != key.width || dst.height != key.height:
+        return -1
+    let y: U32 = 0 as U32
+    loop:
+        when y >= dst.height:
+            break
+        let x: U32 = 0 as U32
+        loop:
+            when x >= dst.width:
+                break
+            let s: HubColor = hub_image_scale_alpha(hub_image_pixel_color(other, x, y), hub_image_pixel_color(key, x, y).a)
+            when s.a != 0 as U8:
+                hub_image_set_pixel_color(dst, x, y, hub_color_blend(s, hub_image_pixel_color(dst, x, y)))
+            x = x + 1
+        y = y + 1
+    return 0
+# 整幅调透明度：alpha 乘 f/255，颜色不动
+fn hub_image_opacity(img: HubImage, f: I32) -> I32:
+    when img.pixels.data == null:
+        return -1
+    let y: U32 = 0 as U32
+    loop:
+        when y >= img.height:
+            break
+        let x: U32 = 0 as U32
+        loop:
+            when x >= img.width:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x, y)
+            c.a = (((c.a as I32) * f) / 255) as U8
+            hub_image_set_pixel_color(img, x, y, c)
+            x = x + 1
+        y = y + 1
+    return 0
+# 反相：只翻颜色，alpha 保持（透明处反色会凭空造出不透明像素）
+fn hub_image_invert(img: HubImage) -> I32:
+    when img.pixels.data == null:
+        return -1
+    let y: U32 = 0 as U32
+    loop:
+        when y >= img.height:
+            break
+        let x: U32 = 0 as U32
+        loop:
+            when x >= img.width:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x, y)
+            c.r = (255 - (c.r as I32)) as U8
+            c.g = (255 - (c.g as I32)) as U8
+            c.b = (255 - (c.b as I32)) as U8
+            hub_image_set_pixel_color(img, x, y, c)
+            x = x + 1
+        y = y + 1
+    return 0
+# 亮度：三通道同加一个增量并钳到 0..255（v 可为负，即变暗）
+fn hub_image_brightness(img: HubImage, v: I32) -> I32:
+    when img.pixels.data == null:
+        return -1
+    let y: U32 = 0 as U32
+    loop:
+        when y >= img.height:
+            break
+        let x: U32 = 0 as U32
+        loop:
+            when x >= img.width:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x, y)
+            c.r = gfx_clamp255((c.r as I32) + v)
+            c.g = gfx_clamp255((c.g as I32) + v)
+            c.b = gfx_clamp255((c.b as I32) + v)
+            hub_image_set_pixel_color(img, x, y, c)
+            x = x + 1
+        y = y + 1
+    return 0
+# 着色：与给定颜色按 f/255 线性插值，单次除法取整（两次除法会各丢一档，偏暗）
+fn hub_image_tint(img: HubImage, color: HubColor, f: I32) -> I32:
+    when img.pixels.data == null:
+        return -1
+    let w: I32 = 255 - f
+    let y: U32 = 0 as U32
+    loop:
+        when y >= img.height:
+            break
+        let x: U32 = 0 as U32
+        loop:
+            when x >= img.width:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x, y)
+            c.r = (((c.r as I32) * w + (color.r as I32) * f) / 255) as U8
+            c.g = (((c.g as I32) * w + (color.g as I32) * f) / 255) as U8
+            c.b = (((c.b as I32) * w + (color.b as I32) * f) / 255) as U8
+            hub_image_set_pixel_color(img, x, y, c)
+            x = x + 1
+        y = y + 1
+    return 0
+# ----------------------------------------------------------------
+# 四、几何变换
+# flip 就地换像素，rot90/缩放另建新图（尺寸变了，就地做需要同一张图当读写两头）。
+# 换像素一律按「颜色」为最小单位搬运，故 4 通道以上格式都只借用一个 4 字节的临时色。
+# ----------------------------------------------------------------
+# 翻转：dir 0 水平镜像（左右换），dir 1 垂直镜像（上下换）
+fn hub_image_flip(img: HubImage, dir: I32) -> I32:
+    when img.pixels.data == null:
+        return -1
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= (w / 2):
+                break
+            let a: HubColor = hub_image_pixel_color(img, x as U32, y as U32)
+            let b: HubColor = hub_image_pixel_color(img, (w - 1 - x) as U32, y as U32)
+            hub_image_set_pixel_color(img, x as U32, y as U32, b)
+            hub_image_set_pixel_color(img, (w - 1 - x) as U32, y as U32, a)
+            x = x + 1
+        y = y + 1
+    when dir == 0:
+        return 0
+    y = 0
+    loop:
+        when y >= (h / 2):
+            break
+        let x2: I32 = 0
+        loop:
+            when x2 >= w:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x2 as U32, y as U32)
+            let d: HubColor = hub_image_pixel_color(img, x2 as U32, (h - 1 - y) as U32)
+            hub_image_set_pixel_color(img, x2 as U32, y as U32, d)
+            hub_image_set_pixel_color(img, x2 as U32, (h - 1 - y) as U32, c)
+            x2 = x2 + 1
+        y = y + 1
+    return 0
+# 旋转 90°：dir 0 逆时针、1 顺时针；其余值为非法，返回空图。源图不动
+fn hub_image_rot90(src: HubImage, dir: I32) -> HubImage:
+    when src.pixels.data == null:
+        return hub_image_empty(4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when dir != 0 && dir != 1:
+        return hub_image_empty(src.channels, src.depth, src.format)
+    let hs: I32 = src.height as I32
+    let ws: I32 = src.width as I32
+    let dst: HubImage = hub_image_create(hs as U32, ws as U32, src.channels, src.depth, src.format)
+    when dst.pixels.data == null:
+        return hub_image_empty(src.channels, src.depth, src.format)
+    let sy: I32 = 0
+    loop:
+        when sy >= hs:
+            break
+        let sx: I32 = 0
+        loop:
+            when sx >= ws:
+                break
+            let c: HubColor = hub_image_pixel_color(src, sx as U32, sy as U32)
+            when dir == 1:
+                hub_image_set_pixel_color(dst, (hs - 1 - sy) as U32, sx as U32, c)
+            else:
+                hub_image_set_pixel_color(dst, sy as U32, (ws - 1 - sx) as U32, c)
+            sx = sx + 1
+        sy = sy + 1
+    return dst
+# 最近邻缩放：源坐标 = 目标坐标 x 尺寸比向下取整（放大即整数倍重复）
+fn hub_image_scale_nearest(src: HubImage, w: I32, h: I32) -> HubImage:
+    when src.pixels.data == null || w <= 0 || h <= 0:
+        return hub_image_empty(src.channels, src.depth, src.format)
+    let dst: HubImage = hub_image_create(w as U32, h as U32, src.channels, src.depth, src.format)
+    when dst.pixels.data == null:
+        return hub_image_empty(src.channels, src.depth, src.format)
+    let ws: I32 = src.width as I32
+    let hs: I32 = src.height as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            hub_image_set_pixel_color(dst, x as U32, y as U32, hub_image_pixel_color(src, (x * ws / w) as U32, (y * hs / h) as U32))
+            x = x + 1
+        y = y + 1
+    return dst
+# 双线性缩放：对齐四角（首末采样点钉在首末像素中心），1/256 定点插值，单次右移取整
+fn hub_image_scale_bilinear(src: HubImage, w: I32, h: I32) -> HubImage:
+    when src.pixels.data == null || w <= 0 || h <= 0:
+        return hub_image_empty(src.channels, src.depth, src.format)
+    let dst: HubImage = hub_image_create(w as U32, h as U32, src.channels, src.depth, src.format)
+    when dst.pixels.data == null:
+        return hub_image_empty(src.channels, src.depth, src.format)
+    let ws: I32 = src.width as I32
+    let hs: I32 = src.height as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let vy: I32 = 0
+        when h > 1:
+            vy = (y * (hs - 1) * 256) / (h - 1)
+        let y0: I32 = vy >> 8
+        let fy: I32 = vy & 255
+        let y1: I32 = y0 + 1
+        when y1 >= hs:
+            y1 = hs - 1
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let ux: I32 = 0
+            when w > 1:
+                ux = (x * (ws - 1) * 256) / (w - 1)
+            let x0: I32 = ux >> 8
+            let fx: I32 = ux & 255
+            let x1: I32 = x0 + 1
+            when x1 >= ws:
+                x1 = ws - 1
+            let ta: HubColor = hub_image_lerp(hub_image_pixel_color(src, x0 as U32, y0 as U32), hub_image_pixel_color(src, x1 as U32, y0 as U32), fx)
+            let ba: HubColor = hub_image_lerp(hub_image_pixel_color(src, x0 as U32, y1 as U32), hub_image_pixel_color(src, x1 as U32, y1 as U32), fx)
+            hub_image_set_pixel_color(dst, x as U32, y as U32, hub_image_lerp(ta, ba, fy))
+            x = x + 1
+        y = y + 1
+    return dst
+# 只缩 alpha 的预乘辅助：把颜色乘上 f/255 的覆盖率，用于遮罩合成
+fn hub_image_scale_alpha(c: HubColor, f: U8) -> HubColor:
+    let out: HubColor
+    out.r = c.r
+    out.g = c.g
+    out.b = c.b
+    out.a = gfx_clamp255((c.a as I32) * (f as I32) / 255)
+    return out
+# 钳到 8 位无符号范围
+fn gfx_clamp255(v: I32) -> U8:
+    when v <= 0:
+        return 0 as U8
+    when v >= 255:
+        return 255 as U8
+    return v as U8
+# 两色按 f/256 线性插值：四通道同乘同加，右移 8 位收口
+fn hub_image_lerp(a: HubColor, b: HubColor, f: I32) -> HubColor:
+    let out: HubColor
+    let g: I32 = 256 - f
+    out.r = (((a.r as I32) * g + (b.r as I32) * f) >> 8) as U8
+    out.g = (((a.g as I32) * g + (b.g as I32) * f) >> 8) as U8
+    out.b = (((a.b as I32) * g + (b.b as I32) * f) >> 8) as U8
+    out.a = (((a.a as I32) * g + (b.a as I32) * f) >> 8) as U8
+    return out

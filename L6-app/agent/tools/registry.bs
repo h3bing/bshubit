@@ -1,0 +1,88 @@
+# ================================================================
+# @title: ToolRegistry — 工具一次性挂载
+# @layer: L6-app/agent
+# @category: agent
+# @description: pi-agent 四件套（read/write/edit/bash）+ 编译裁判 compile + L1 检索两件（api_lookup/api_detail）+ 计划申报一件（plan）的注册点；新增工具＝此处加一行，查找与守卫不改
+# @related: agent_tool.bs, tool_guard.bs, tools/tool_read.bs, tools/tool_write.bs, tools/tool_edit.bs, tools/tool_bash.bs, tools/tool_compile.bs, tools/api_lookup.bs, tools/api_detail.bs, tools/tool_plan.bs
+# @ai_keywords: hub, tool, registry, 注册, read, write, edit, bash, compile, api_lookup, api_detail, plan, L6, agent
+# @usage: tool_registry_init() 挂载八件；之后一律 tool_guard_invoke(ctx, name, args)
+# @complexity: low
+# ================================================================
+
+import "core.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/agent_tool.bs"
+import "L6-app/agent/tools/tool_read.bs"
+import "L6-app/agent/tools/tool_write.bs"
+import "L6-app/agent/tools/tool_edit.bs"
+import "L6-app/agent/tools/tool_bash.bs"
+import "L6-app/agent/tools/tool_compile.bs"
+import "L6-app/agent/tools/api_lookup.bs"
+import "L6-app/agent/tools/api_detail.bs"
+import "L6-app/agent/tools/tool_plan.bs"
+
+# 每个工具的描述与 schema 是给模型读的说明书：写清「何时用、参数叫什么、失败长什么样」。
+# schema 必须是合法 JSON Schema（type/properties/required 三段）：chat/completions 的
+# function.parameters 按 OpenAI 形状校验，写成「参数名:中文说明」的扁平对象会被端点判 400，
+# 而说明文字放进每个属性的 description —— 模型读得到的位置只有一个。
+const TOOL_SCHEMA_READ = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"工作区内相对或绝对路径\"}},\"required\":[\"path\"]}"
+const TOOL_SCHEMA_WRITE = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"工作区内路径\"},\"content\":{\"type\":\"string\",\"description\":\"整文件覆写内容\"}},\"required\":[\"path\",\"content\"]}"
+const TOOL_SCHEMA_EDIT = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"工作区内路径\"},\"old_string\":{\"type\":\"string\",\"description\":\"需在文件中唯一命中一次\"},\"new_string\":{\"type\":\"string\",\"description\":\"替换后的文本\"},\"replace_all\":{\"type\":\"integer\",\"description\":\"1 表示替换全部命中，缺省 0\"}},\"required\":[\"path\",\"old_string\",\"new_string\"]}"
+const TOOL_SCHEMA_BASH = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"交给 /bin/sh 的脚本正文\"},\"timeout_ms\":{\"type\":\"integer\",\"description\":\"毫秒，缺省 30000，上限 300000\"}},\"required\":[\"command\"]}"
+const TOOL_SCHEMA_COMPILE = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"工作区内 .bs 路径，同时用作诊断显示名\"},\"content\":{\"type\":\"string\",\"description\":\"给了就只编这段内存文本（落成一次性临时副本、编完即删，不动 path 指向的文件）；缺省则编 path 指向的盘上文件\"},\"stage\":{\"type\":\"string\",\"description\":\"check（缺省，词法/语法/语义）或 c（再加代码生成）；不支持 exe/jit\"}},\"required\":[\"path\"]}"
+const TOOL_SCHEMA_API_LOOKUP = "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"符号名或其片段；也接受中文关键词（匹配各模块 @ai_keywords）\"},\"top_k\":{\"type\":\"integer\",\"description\":\"最多返回条数，缺省 8，上限 64\"}},\"required\":[\"query\"]}"
+const TOOL_SCHEMA_API_DETAIL = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"api_lookup 给出的确切名字（符号名或模块路径），大小写不敏感\"}},\"required\":[\"name\"]}"
+const TOOL_SCHEMA_PLAN = "{\"type\":\"object\",\"properties\":{\"nodes\":{\"type\":\"string\",\"description\":\"一行一个节点：id|kind|title|deps|tail。kind 取 action（只读的一步）/ produce（要写的文件，tail 填产出路径）/ verify（校验门，tail 填命令，命令里要有独立的 --check 一词）；deps 是空格分隔的 id，没有依赖就留空但竖线要留着。例：t1|produce|写 codec||L4-domain/x.bs\"}},\"required\":[\"nodes\"]}"
+
+# 返回已注册数；重名（重复 init）视为幂等成功，其余负码由调用方决定是否中止
+fn tool_registry_init() -> I32:
+    tool_registry_one("read", "读取工作区文本文件（输出可能被截断，截断时 truncated=1）",
+                      TOOL_SCHEMA_READ as Ptr, RISK_READ, APPROVE_NONE, tool_read_call)
+    tool_registry_one("write", "整文件覆写工作区文本文件（新建或全量重写用）",
+                      TOOL_SCHEMA_WRITE as Ptr, RISK_WRITE, APPROVE_OUTSIDE, tool_write_call)
+    tool_registry_one("edit", "把文件内唯一的 old_string 精确替换为 new_string（改动小处首选）",
+                      TOOL_SCHEMA_EDIT as Ptr, RISK_WRITE, APPROVE_OUTSIDE, tool_edit_call)
+    tool_registry_one("bash", "在工作区目录内执行命令并取全量输出（只能跑到结束，无交互）",
+                      TOOL_SCHEMA_BASH as Ptr, RISK_EXEC, APPROVE_OUTSIDE, tool_bash_call)
+    tool_registry_one("compile", "编译校验工作区 BS 源（被编文件只读、不执行产物；content 只落成一次性临时副本、编完即删）：失败时返回逐条诊断原文，改到通过为止",
+                      TOOL_SCHEMA_COMPILE as Ptr, RISK_READ, APPROVE_NONE, tool_compile_call)
+    tool_registry_one("api_lookup", "检索代码知识库：写码前先查 hub API 的确切名字与签名，别凭记忆猜（猜错一次编译失败＝一轮白跑）。返回「种类 名字 (文件:行) + 签名」若干条",
+                      TOOL_SCHEMA_API_LOOKUP as Ptr, RISK_READ, APPROVE_NONE, tool_api_lookup_call)
+    tool_registry_one("api_detail", "取 api_lookup 命中名字的完整详情：函数取声明行、view 取字段表、模块取头注释一行。落笔前用它确认参数个数与类型",
+                      TOOL_SCHEMA_API_DETAIL as Ptr, RISK_READ, APPROVE_NONE, tool_api_detail_call)
+    tool_registry_one("plan", "申报本轮计划（动手前）：一行一节点 id|kind|title|deps|tail，kind=action/produce/verify。系统只认代码校验：没有带 --check 的 verify 节点、或改动类目标没有 produce 节点，会被连理由一起退回来改。被退两次就没有计划了，只能直接动手",
+                      TOOL_SCHEMA_PLAN as Ptr, RISK_READ, APPROVE_NONE, tool_plan_call)
+    return agent_tool_count()
+
+# 单项挂载：重名即视为已注册（init 可重复调用），其它负码原样暴露给日志
+fn tool_registry_one(name: Ptr, desc: Ptr, schema: Ptr, risk: U8, approval: U8, call_fn: fn(Ptr, Ptr) -> Ptr) -> I32:
+    let rc: I32 = agent_tool_register(name, desc, schema, risk, approval, call_fn)
+    when rc == TOOL_ERR_DUP:
+        return TOOL_ERR_OK
+    return rc
+
+# 工具目录文本（喂给模型的说明书）：名字 + 描述 + schema，逐工具一行
+fn tool_registry_catalog(out_cap: I32) -> Ptr:
+    let buf: Ptr = tool_heap_zero(TOOL_PATH_MAX)
+    when buf == 0:
+        return 0 as Ptr
+    let w: I32 = 0
+    let cur: Ptr = agent_tool_head()
+    loop:
+        when cur == 0:
+            break
+        let line: string = ""
+        when out_cap <= 0:
+            line = hub_format("- %s %s %s\n" as Ptr, agent_tool_row_name(cur),
+                              agent_tool_row_description(cur), agent_tool_row_schema(cur))
+        else:
+            line = hub_format("- %s %s\n" as Ptr, agent_tool_row_name(cur),
+                              agent_tool_row_description(cur))
+        let ln: I32 = hub_strlen(line as Ptr)
+        when w + ln + 1 >= TOOL_PATH_MAX:
+            break
+        ptr_memcpy(ptr_add(buf, w), line as Ptr, ln as U64)
+        w = w + ln
+        cur = agent_tool_row_next(cur)
+    ptr_write_u8(ptr_add(buf, w), 0)
+    return buf

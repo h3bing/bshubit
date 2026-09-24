@@ -1,0 +1,353 @@
+# ================================================================
+# @title: transport_http — 明文 HTTP 传输行
+# @layer: L6-app/agent
+# @category: agent
+# @description: LlmTransportOps 的 "http" 行：组装 POST 请求、成环读跨 recv 边界、按 Content-Length 取完整响应体；非 2xx / 截断 / chunked 一律硬失败并回可回灌的诊断文本
+# @related: L6-app/agent/llm/llm_transport.bs, L4-domain/network/hub_tcp_socket.bs, L4-domain/network/net_common.bs, L1-base/hub_text.bs, L2-structure/hub_slice.bs
+# @ai_keywords: http, transport, 传输, POST, Content-Length, chunked, 超时, SO_RCVTIMEO, recv 环读, agent, 大模型
+# @usage: llm_transport_http_init() 挂 "http" 行；llm_transport_row_exchange(row, conn, body, out) 收发
+# @complexity: medium
+# ================================================================
+#
+# 为什么不用现成的 hub_http_send：它的接收缓冲写死 8192 字节（hub_http.bs:298）。
+# 一次 LLM 补全的响应体常态就超它 —— 截断成半截 JSON 比连不上更坏，
+# 因为半截 JSON 会被解析成「形状不对」而模型无从改进。本行自己成环读，
+# 并把「声明长度没读满」变成硬失败。
+#
+# 已知边界（记入 README §十二，P2 处理，不在此绕过）：
+#   1) 明文，只用于本机回环与可信内网端点；公网必须等 https 行；
+#   2) Transfer-Encoding: chunked 直接判失败 —— 我们发 stream=false，
+#      端点仍回 chunked 说明它没遵守请求，此时该让模型看见错误，而不是替它解码。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/network/hub_tcp_socket.bs"
+import "L4-domain/network/net_common.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+
+const LLM_HTTP_TIMEOUT_MS = 60000     # 连接与单次 recv 的上限，防一轮卡死服务
+const LLM_HTTP_READ_UNIT  = 8192      # 单次 recv 读量
+const LLM_HTTP_RESP_MAX   = 2097152   # 响应总长硬上限（2MB，3GB 机器的自律值）
+const LLM_HTTP_DIAG_MAX   = 1024      # 非 2xx 时随诊断带出的响应体字节数
+
+# 连接句柄：exchange 只拿到 conn，故端点事实必须留在这里。
+# 三个串由 open 拷入 Tier-2、由 close 释放 —— conn 是它们的唯一主人。
+view LlmHttpConn:
+    fd:   I32 @ 0
+    port: I32 @ 4
+    host: Ptr @ 8
+    path: Ptr @ 16
+    auth: Ptr @ 24
+
+const LLM_HTTP_CONN_SIZE = 32
+
+# ----------------------------------------------------------------
+# 一、字节级小工具
+# HTTP 头部字段名按 RFC 大小写无关，故查找有一型不分大小写；
+# 状态行与边界串（"HTTP/1."、"\r\n\r\n"）是协议字面量，另给一型严格比对。
+# ----------------------------------------------------------------
+
+fn __http_same(a: U8, b: U8) -> Bool:
+    let x: U8 = a
+    let y: U8 = b
+    when x >= 65 && x <= 90:
+        x = (x + 32) as U8
+    when y >= 65 && y <= 90:
+        y = (y + 32) as U8
+    return x == y
+
+# 严格比对（协议字面量用）
+fn __http_here(s: Ptr, at: I32, slen: I32, lit: Ptr) -> I32:
+    let n: I32 = hub_strlen(lit)
+    return __http_here_n(s, at, slen, lit, n, 0)
+
+# 不分大小写比对（头部字段名用）
+fn __http_here_ci(s: Ptr, at: I32, slen: I32, lit: Ptr) -> I32:
+    let n: I32 = hub_strlen(lit)
+    return __http_here_n(s, at, slen, lit, n, 1)
+
+fn __http_here_n(s: Ptr, at: I32, slen: I32, lit: Ptr, n: I32, ci: I32) -> I32:
+    when s == 0 || lit == 0 || at < 0 || at + n > slen:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let a: U8 = ptr_read_u8(ptr_add(s, at + i))
+        let b: U8 = ptr_read_u8(ptr_add(lit, i))
+        when ci != 0:
+            when __http_same(a, b) == false:
+                return 0
+        else:
+            when a != b:
+                return 0
+        i = i + 1
+    return 1
+
+fn __http_find(s: Ptr, slen: I32, lit: Ptr) -> I32:
+    return __http_scan(s, slen, lit, 0)
+
+fn __http_find_ci(s: Ptr, slen: I32, lit: Ptr) -> I32:
+    return __http_scan(s, slen, lit, 1)
+
+fn __http_scan(s: Ptr, slen: I32, lit: Ptr, ci: I32) -> I32:
+    let n: I32 = 0
+    when s == 0 || lit == 0 || slen <= 0:
+        return -1
+    n = hub_strlen(lit)
+    when n == 0:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i + n > slen:
+            break
+        when __http_here_n(s, i, slen, lit, n, ci) == 1:
+            return i
+        i = i + 1
+    return -1
+
+# 解析十进制整数：结果写 out（I64 单元），失败或非正值回 -1
+fn __http_parse_num(p: Ptr, out: Ptr) -> I32:
+    when p == 0 || out == 0:
+        return -1
+    when hub_text_parse_i64(p, out) <= 0:
+        return -1
+    when *(out as *I64) < 0:
+        return -1
+    return 0
+
+# 头部块里取某字段的数值，如 "content-length:"
+fn __http_header_num(head: Ptr, hlen: I32, field: Ptr, out: Ptr) -> I32:
+    let at: I32 = __http_find_ci(head, hlen, field)
+    when at < 0:
+        return -1
+    return __http_parse_num(ptr_add(head, at + hub_strlen(field)), out)
+
+# 状态行 "HTTP/1.1 200 OK" → 200；不可解析回 0。slot 为调用方的 8 字节 I64 落点。
+fn __http_status(s: Ptr, hlen: I32, slot: Ptr) -> I32:
+    when __http_here(s, 0, hlen, "HTTP/1." as Ptr) == 0:
+        return 0
+    let sp: I32 = 8
+    loop:
+        when sp >= hlen:
+            return 0
+        when ptr_read_u8(ptr_add(s, sp)) == 32:
+            break
+        sp = sp + 1
+    when __http_parse_num(ptr_add(s, sp + 1), slot) != 0:
+        return 0
+    let code: I64 = *(slot as *I64)
+    when code < 100 || code > 599:
+        return 0
+    return code as I32
+
+fn __http_append_bytes(dst: HubSlice, src: Ptr, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(dst, ptr_read_u8(ptr_add(src, i)) as I32)
+        i = i + 1
+    return
+
+fn __http_body_of(s: HubSlice) -> Ptr:
+    return s.data
+
+# ----------------------------------------------------------------
+# 二、失败出口：写诊断串（Tier-2，调用方释放）并回码
+# 诊断只说「发生了什么 + 下一步能做什么」，不吞错误码：两者各自成立。
+# ----------------------------------------------------------------
+
+fn __http_fail(code: I32, out: Ptr, msg: Ptr) -> I32:
+    when out != 0:
+        *(out as *Ptr) = 0 as Ptr
+        when msg != 0:
+            *(out as *Ptr) = tool_heap_dup_text(msg)
+    return code
+
+# ----------------------------------------------------------------
+# 三、open / close
+# ----------------------------------------------------------------
+
+fn llm_http_open(ep: Ptr) -> Ptr:
+    when ep == 0:
+        return 0 as Ptr
+    let e: LlmEndpoint = *(ep as *LlmEndpoint)
+    when e.host == 0 || e.path == 0 || e.port <= 0 || e.port > 65535:
+        return 0 as Ptr
+    let s: HubTCPSocket = hub_tcp_socket_new(e.host, e.port as U16, LLM_HTTP_TIMEOUT_MS)
+    when hub_tcp_connect(s) != 0:
+        return 0 as Ptr
+    let fd: I32 = s.fd
+    # 单次 recv 也要有界：连上而不回数据的端点不得把服务线程钉死
+    let tv: Ptr = ptr_alloc(16 as U64)
+    ptr_memset(tv, 0, 16 as U64)
+    ptr_write_i64(tv, (LLM_HTTP_TIMEOUT_MS / 1000) as I64)
+    hub_setsockopt(fd, 1, 20, tv, 16)
+    hub_setsockopt(fd, 1, 21, tv, 16)
+    ptr_free(tv)
+    let conn: Ptr = tool_heap_zero(LLM_HTTP_CONN_SIZE)
+    when conn == 0:
+        hub_shutdown(fd, 2)
+        hub_sys_close(fd)
+        return 0 as Ptr
+    *(conn as *LlmHttpConn) = LlmHttpConn { fd: fd, port: e.port, host: tool_heap_dup_text(e.host), path: tool_heap_dup_text(e.path), auth: tool_heap_dup_text(e.auth) }
+    return conn
+
+fn llm_http_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    let c: LlmHttpConn = *(conn as *LlmHttpConn)
+    when c.fd >= 0:
+        hub_shutdown(c.fd, 2)
+        hub_sys_close(c.fd)
+    tool_heap_free(c.host)
+    tool_heap_free(c.path)
+    tool_heap_free(c.auth)
+    tool_heap_free(conn)
+    return 0
+
+# ----------------------------------------------------------------
+# 四、exchange：请求体文本进、响应体文本出
+# out 单元恒被写入一个 Tier-2 串（成功 = 响应体，失败 = 诊断），由调用方释放。
+# ----------------------------------------------------------------
+
+fn llm_http_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    let c: LlmHttpConn = *(conn as *LlmHttpConn)
+    when c.fd < 0:
+        return LLM_ERR_OPEN
+    *(out as *Ptr) = 0 as Ptr
+    let blen: I32 = hub_bytes(req)
+    let head: Ptr = 0 as Ptr
+    when c.auth == 0:
+        head = hub_format("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nAccept: application/json\r\nConnection: close\r\n\r\n" as Ptr, c.path, c.host, blen) as Ptr
+    else:
+        head = hub_format("POST %s HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nAccept: application/json\r\nConnection: close\r\n\r\n" as Ptr, c.path, c.host, c.auth, blen) as Ptr
+    when head == 0:
+        return __http_fail(LLM_ERR_EXCHANGE, out, "请求头组装失败" as Ptr)
+    let hlen: I32 = hub_bytes(head)
+    let wire: Ptr = tool_heap_zero(hlen + blen + 1)
+    when wire == 0:
+        return __http_fail(LLM_ERR_EXCHANGE, out, "请求缓冲分配失败" as Ptr)
+    ptr_memcpy(wire, head, hlen as U64)
+    ptr_memcpy(ptr_add(wire, hlen), req, blen as U64)
+    when __http_send_all(c.fd, wire, hlen + blen) == false:
+        tool_heap_free(wire)
+        return __http_fail(LLM_ERR_EXCHANGE, out, "上游连接在发送请求阶段断开" as Ptr)
+    tool_heap_free(wire)
+    return __http_read_reply(c.fd, out)
+
+# 分段发送：send 允许短写，未发完即失败（半截请求在上游只有一个含义：语法错误）
+fn __http_send_all(fd: I32, data: Ptr, n: I32) -> Bool:
+    let off: I32 = 0
+    loop:
+        when off >= n:
+            break
+        let w: I32 = hub_send(fd, ptr_add(data, off), (n - off) as U64, 0)
+        when w <= 0:
+            return false
+        off = off + w
+    return true
+
+# 读环：一次 recv 可能是半条记录、也可能是多条粘连，故只认「头部边界 + Content-Length」。
+# 单出口：所有分支汇到末尾统一释放，避免早期 return 漏掉 HubSlice 数据区。
+fn __http_read_reply(fd: I32, out: Ptr) -> I32:
+    let raw: HubSlice = slice_create(1, LLM_HTTP_READ_UNIT)
+    let chunk: Ptr = ptr_calloc(LLM_HTTP_READ_UNIT as U64, 1)
+    let slot: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    let hend: I32 = -1
+    let clen: I64 = -1 as I64
+    let status: I32 = 0
+    let rc: I32 = 0
+    loop:
+        when slice_len(raw) > LLM_HTTP_RESP_MAX:
+            rc = __http_fail(LLM_ERR_EXCHANGE, out, "上游响应超过 2MB 上限，已放弃" as Ptr)
+            break
+        let n: I32 = hub_recv(fd, chunk, LLM_HTTP_READ_UNIT as U64, 0)
+        when n == 0:
+            break
+        when n < 0:
+            when hend < 0:
+                rc = __http_fail(LLM_ERR_EXCHANGE, out, "上游未回完整响应头（超时或连接被断）" as Ptr)
+                break
+            break
+        __http_append_bytes(raw, chunk, n)
+        let rp: Ptr = __http_body_of(raw)
+        let rl: I32 = slice_len(raw)
+        when hend < 0:
+            let at: I32 = __http_find(rp, rl, "\r\n\r\n" as Ptr)
+            when at >= 0:
+                hend = at + 4
+                status = __http_status(rp, hend, slot)
+                when status == 0:
+                    rc = __http_fail(LLM_ERR_PARSE, out, "上游响应状态行不可解析" as Ptr)
+                    break
+                when __http_find_ci(rp, hend, "transfer-encoding:" as Ptr) >= 0:
+                    rc = __http_fail(LLM_ERR_PARSE, out, "上游以 chunked 流式返回，本传输只接定长响应（请确认请求里 stream=false）" as Ptr)
+                    break
+                when __http_header_num(rp, hend, "content-length:" as Ptr, slot) != 0:
+                    clen = -1 as I64
+                else:
+                    clen = *(slot as *I64)
+        else:
+            when clen >= 0:
+                when (slice_len(raw) - hend) as I64 >= clen:
+                    break
+    when rc == 0:
+        rc = __http_settle(raw, hend, clen, status, out)
+    ptr_free(chunk)
+    ptr_free(slot)
+    slice_free(raw)
+    return rc
+
+# 收满（或 EOF）后的判定与取出：长度、状态码、拷贝，一次做完
+fn __http_settle(raw: HubSlice, hend: I32, clen: I64, status: I32, out: Ptr) -> I32:
+    when hend < 0:
+        return __http_fail(LLM_ERR_PARSE, out, "上游只回了半个响应头就断开" as Ptr)
+    let rp: Ptr = __http_body_of(raw)
+    let have: I32 = slice_len(raw) - hend
+    when have <= 0:
+        return __http_fail(LLM_ERR_EMPTY, out, "上游响应体为空，模型没东西可续" as Ptr)
+    when clen >= 0 && (have as I64) < clen:
+        let msg: Ptr = hub_format("上游在声明长度前断开：已收 %d 字节，声明 %d 字节" as Ptr, have, clen as I32) as Ptr
+        return __http_fail(LLM_ERR_PARSE, out, msg)
+    when status < 200 || status >= 300:
+        return __http_fail_status(status, rp, hend, have, out)
+    let body: Ptr = tool_heap_zero(have + 1)
+    when body == 0:
+        return __http_fail(LLM_ERR_EXCHANGE, out, "响应体缓冲分配失败" as Ptr)
+    ptr_memcpy(body, ptr_add(rp, hend), have as U64)
+    *(out as *Ptr) = body
+    return 0
+
+# 非 2xx：把状态码与响应体前段拼成一句可直接回灌给模型的话
+fn __http_fail_status(status: I32, raw: Ptr, hend: I32, have: I32, out: Ptr) -> I32:
+    let n: I32 = have
+    when n > LLM_HTTP_DIAG_MAX:
+        n = LLM_HTTP_DIAG_MAX
+    let win: Ptr = tool_heap_zero(n + 1)
+    when win == 0:
+        return __http_fail(LLM_ERR_EXCHANGE, out, "诊断缓冲分配失败" as Ptr)
+    ptr_memcpy(win, ptr_add(raw, hend), n as U64)
+    let msg: Ptr = hub_format("上游返回 HTTP %d：%s" as Ptr, status, win) as Ptr
+    tool_heap_free(win)
+    when msg == 0:
+        return LLM_ERR_EXCHANGE
+    let dup: Ptr = tool_heap_dup_text(msg)
+    *(out as *Ptr) = dup
+    return LLM_ERR_EXCHANGE
+
+# ----------------------------------------------------------------
+# 五、挂载点：幂等注册（重名视为已挂，便于多处 init）
+# ----------------------------------------------------------------
+
+fn llm_transport_http_init() -> I32:
+    let rc: I32 = llm_transport_register("http" as Ptr, llm_http_open, llm_http_exchange, llm_http_close, LLM_TLS_NO)
+    when rc == LLM_ERR_DUP:
+        return 0
+    return rc

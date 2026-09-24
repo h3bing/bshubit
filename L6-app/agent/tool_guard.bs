@@ -1,0 +1,250 @@
+# ================================================================
+# @title: ToolGuard — 工具调用守卫（围栏 / 红线 / 审批 / 预算 / 截断）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 一切工具调用的唯一入口：注册表查找、启用位、预算扣减、受保护路径红线、审批（无通道即拒）、执行、输出截断
+# @related: agent_tool.bs, tool_ctx.bs, tool_args.bs, tool_path.bs, tools/tool_common.bs
+# @ai_keywords: hub, guard, 守卫, 围栏, 红线, 审批, 预算, 截断, jail, L6, agent
+# @usage: r = tool_guard_invoke(ctx, "write", args) 得 ToolResult*；任何绕过本函数的 call_fn 直调都算破规
+# @complexity: medium
+# ================================================================
+#
+# 为什么这些规则必须是代码：它们约束的是「模型可以违反的东西」。写进提示词
+# 的规则，模型一次幻觉就失效；只有落在唯一入口上才叫约束。
+# 红线清单（命中即 TOOL_ERR_PROTECTED，且本表自身不可被工具改写）：
+#   1) tests/expected/**   —— 禁止「改考卷」来通过测试
+#   2) bootcompiler/**     —— 裁判不能被被审者修改
+#   3) .agent/gates/**     —— 门禁与守卫配置自身
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/agent_tool.bs"
+import "L6-app/agent/tool_path.bs"
+import "L6-app/agent/tools/tool_common.bs"
+
+# 受保护前缀（相对工作区根）。加一行即多一条红线，不需改判定逻辑
+const GUARD_PROTECTED_N = 3
+
+fn tool_guard_protected_at(i: I32) -> Ptr:
+    when i == 0:
+        return "tests/expected/" as Ptr
+    when i == 1:
+        return "bootcompiler/" as Ptr
+    return ".agent/gates/" as Ptr
+
+# ----------------------------------------------------------------
+# 一、红线判定
+# abs 已由 tool_path_resolve 归一；这里只做「ws + 受保护前缀」的逐字符前缀比较
+# 返回 1 受保护 / 0 放行
+# ----------------------------------------------------------------
+
+fn tool_guard_is_protected(ws: Ptr, abs: Ptr) -> I32:
+    when ws == 0 || abs == 0:
+        return 0
+    # 判定一律换成归一化后的根。文档口径写着 `ToolCtx.workspace` 「尾带 '/'」，而
+    # resolve 交回的 abs 没有尾斜杠，拿原始串拼前缀会两头判反：带斜杠的根下
+    # tests/expected 完全不设防（红线漏），同一条区内写又次次算越界（审批吵）。
+    # 归一化不回来 = 连根都不是一棵绝对根，此时按「受保护」处理：红线判不准就是没判。
+    let root: Ptr = tool_path_root(ws)
+    when root == 0:
+        return 1
+    let wn: I32 = hub_strlen(root)
+    let an: I32 = hub_strlen(abs)
+    let i: I32 = 0
+    let hit: I32 = 0
+    loop:
+        when i >= GUARD_PROTECTED_N:
+            break
+        let pre: Ptr = tool_guard_protected_at(i)
+        when tool_guard_startswith(abs, an, root, wn, pre):
+            hit = 1
+            i = GUARD_PROTECTED_N
+        i = i + 1
+    tool_heap_free(root)
+    return hit
+
+# abs 是否形如 ws + '/' + pre。ws="/" 时斜杠已在根里，不再补第二个。
+# 比较不区分大小写：ext4 区分大小写，"TESTS/expected/x.out" 与受保护路径是同一棵树
+fn tool_guard_startswith(abs: Ptr, alen: I32, ws: Ptr, wlen: I32, pre: Ptr) -> I32:
+    let plen: I32 = hub_strlen(pre)
+    let sep: I32 = 1
+    when wlen == 1 && ptr_read_u8(ws) == 47:
+        sep = 0
+    when alen < wlen + sep + plen:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= wlen:
+            break
+        when tool_guard_same_byte(ptr_read_u8(ptr_add(abs, i)), ptr_read_u8(ptr_add(ws, i))) == 0:
+            return 0
+        i = i + 1
+    when sep == 1 && ptr_read_u8(ptr_add(abs, wlen)) != 47:
+        return 0
+    let j: I32 = 0
+    loop:
+        when j >= plen:
+            break
+        when tool_guard_same_byte(ptr_read_u8(ptr_add(abs, wlen + sep + j)), ptr_read_u8(ptr_add(pre, j))) == 0:
+            return 0
+        j = j + 1
+    return 1
+
+# ASCII 大小写无关的字节相等（路径字节比较，不处理多字节折叠）
+fn tool_guard_same_byte(a: U8, b: U8) -> I32:
+    let x: U8 = a
+    let y: U8 = b
+    when x >= 65 && x <= 90:
+        x = (x + 32) as U8
+    when y >= 65 && y <= 90:
+        y = (y + 32) as U8
+    when x == y:
+        return 1
+    return 0
+
+# ----------------------------------------------------------------
+# 二、审批：越界/总审批两类需要 approve_fn；没有通道 = 拒绝（超时亦由回调侧回非 0）
+# 返回 0 放行；负为 GUARD_ERR_DENY
+# ----------------------------------------------------------------
+
+fn tool_guard_approve(ctx: Ptr, row: Ptr, abs: Ptr) -> I32:
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let v: AgentTool = *(row as *AgentTool)
+    when v.approval == APPROVE_NONE:
+        return TOOL_ERR_OK
+    when v.approval == APPROVE_OUTSIDE:
+        # 无路径参数的工具（bash 以工作区为 cwd）不构成「越界目标」
+        when abs == 0:
+            return TOOL_ERR_OK
+        # 与红线同一口径：比的是归一化后的根。否则根带尾斜杠时「区内免审」这一半
+        # 永远不成立，每一笔区内写都要惊动一次对端审批。
+        let root: Ptr = tool_path_root(cx.workspace)
+        when root == 0:
+            return GUARD_ERR_DENY
+        let within: Bool = tool_path_within(abs, hub_strlen(abs), root, hub_strlen(root))
+        tool_heap_free(root)
+        when within:
+            return TOOL_ERR_OK
+    when cx.approve_fn == 0:
+        return GUARD_ERR_DENY
+    let what: Ptr = tool_guard_demand(ctx, row, abs)
+    when what == 0:
+        return GUARD_ERR_DENY
+    # 回调第一参是它自己挂进来的用户上下文（P7-5c）：守卫不认识那是谁，也不替它判空 ——
+    # 「挂了回调但没挂上下文」是调用方的选择，回调自己会处理
+    let ans: I32 = cx.approve_fn(cx.approve_uctx, ctx, what)
+    tool_heap_free(what)
+    when ans != 0:
+        return GUARD_ERR_DENY
+    return TOOL_ERR_OK
+
+# 审批问句：一句人话讲清「谁、对什么、做什么」，供 UI 或日志直接显示
+fn tool_guard_demand(ctx: Ptr, row: Ptr, abs: Ptr) -> Ptr:
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let v: AgentTool = *(row as *AgentTool)
+    when abs != 0:
+        return hub_heap_dup(hub_format("actor=%s tool=%s target=%s" as Ptr, cx.actor, v.name, abs))
+    return hub_heap_dup(hub_format("actor=%s tool=%s" as Ptr, cx.actor, v.name))
+
+# ----------------------------------------------------------------
+# 三、输出截断：按 ctx.out_cap 就地换缓冲，truncate 位告诉模型「后面还有」
+# ----------------------------------------------------------------
+
+fn tool_guard_trim(ctx: Ptr, res: Ptr) -> Ptr:
+    when res == 0 || ctx == 0:
+        return res
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    when cx.out_cap <= 0:
+        return res
+    let v: ToolResult = *(res as *ToolResult)
+    when v.data == 0 || v.bytes <= cx.out_cap:
+        return res
+    let keep: I32 = cx.out_cap
+    let buf: Ptr = tool_heap_zero(keep + 1)
+    when buf == 0:
+        return res
+    ptr_memcpy(buf, v.data, keep as U64)
+    ptr_write_u8(ptr_add(buf, keep), 0)
+    tool_heap_free(v.data)
+    let w: ToolResult = *(res as *ToolResult)
+    w.data = buf
+    w.bytes = keep
+    w.truncated = 1 as U8
+    *(res as *ToolResult) = w
+    return res
+
+# ----------------------------------------------------------------
+# 四、唯一公开入口
+# 次序即优先级：先查表→启用位→预算（墙上时钟 + 次数）→路径红线→审批→执行→截断
+# 任何一步失败都回 ToolResult（ok=0, code=专属负码, data=给模型的话），
+# 编排层因此只需处理一种返回形状。
+# ----------------------------------------------------------------
+
+fn tool_guard_invoke(ctx: Ptr, name: Ptr, args: Ptr) -> Ptr:
+    when ctx == 0 || name == 0:
+        return tool_result_fail(TOOL_ERR_ARG, "守卫: 上下文或工具名为空" as Ptr)
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0:
+        return tool_result_fail(TOOL_ERR_NOTFOUND, hub_format("工具 %s 未注册；用 api_lookup 查可用工具名" as Ptr, name) as Ptr)
+    let v: AgentTool = *(row as *AgentTool)
+    when v.enabled != TOOL_ON:
+        return tool_result_fail(GUARD_ERR_DISABLED, hub_format("工具 %s 已停用" as Ptr, name) as Ptr)
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    when cx.budget != 0:
+        let wrc: I32 = budget_charge(cx.budget, BUDGET_WALL, 0)
+        when wrc != TOOL_ERR_OK:
+            tool_guard_note_gate(ctx)
+            return tool_result_fail(wrc, "本轮墙上时钟已超预算，请收尾" as Ptr)
+        let brc: I32 = budget_charge(cx.budget, BUDGET_TOOL, 1)
+        when brc != TOOL_ERR_OK:
+            tool_guard_note_gate(ctx)
+            return tool_result_fail(brc, "工具调用额度已耗尽" as Ptr)
+    # 带 path 参数的工具先解析，供红线与审批共用同一条绝对路径
+    let unit: Ptr = ptr_calloc(1, 8 as U64)
+    when unit == 0:
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let abs: Ptr = 0 as Ptr
+    let raw: Ptr = tool_args_get(args, "path" as Ptr)
+    when raw != 0:
+        let prc: I32 = tool_path_resolve_into(cx.workspace, raw, unit)
+        when prc != 0:
+            tool_guard_note_gate(ctx)
+            return tool_result_fail(prc, tool_take_reason(prc))
+        abs = *(unit as *Ptr)
+        # 红线只管写：读 bootcompiler/tests 是agent 理解项目所必需的，
+        # 「改考卷」才是被禁的行为
+        when v.risk != RISK_READ && tool_guard_is_protected(cx.workspace, abs) != 0:
+            tool_heap_free(abs)
+            tool_guard_note_gate(ctx)
+            return tool_result_fail(TOOL_ERR_PROTECTED,
+                "该路径受门禁保护，禁止通过工具改写（tests/expected、bootcompiler、.agent/gates）" as Ptr)
+    let arc: I32 = tool_guard_approve(ctx, row, abs)
+    when abs != 0:
+        tool_heap_free(abs)
+    when arc != TOOL_ERR_OK:
+        tool_guard_note_gate(ctx)
+        return tool_result_fail(arc, "未获授权执行该操作（无审批通道或审批被拒/超时）" as Ptr)
+    let res: Ptr = agent_tool_invoke_row(row, ctx, args)
+    return tool_guard_trim(ctx, res)
+
+# 守卫拒绝计数：预算为空（未挂预算的直调场景）时静默跳过
+fn tool_guard_note_gate(ctx: Ptr):
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    when cx.budget == 0:
+        return
+    budget_charge(cx.budget, BUDGET_GATE, 1)
+    return
+
+# 便捷入口：以 (path, content) 两参数写文件，供无 JSON 层时直调
+fn tool_guard_write(ctx: Ptr, path: Ptr, content: Ptr) -> Ptr:
+    let args: Ptr = tool_args_new()
+    when args == 0:
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    tool_args_add(args, "path" as Ptr, path)
+    tool_args_add(args, "content" as Ptr, content)
+    let r: Ptr = tool_guard_invoke(ctx, "write" as Ptr, args)
+    tool_args_free(args)
+    return r

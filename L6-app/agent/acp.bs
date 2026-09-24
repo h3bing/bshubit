@@ -1,0 +1,203 @@
+# ================================================================
+# @title: ACP — Agent 通信协议
+# @layer: agent
+# @category: agent
+# @description: Agent ↔ GUI 通信协议：七种消息类型构建于 HubMessage 之上，渲染解耦（Agent 发 render 事件、GUI 回调渲染）；传输介质可插拔（进程内/管道/ws）
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs, L3-interaction/hub_message.bs, hub_agent.bs, agent_tool.bs
+# @ai_keywords: hub, acp, 协议, agent, gui, 渲染, 会话
+# @usage: acp_register_renderer(h) 挂载渲染回调后 acp_request(agent, body) 发起请求
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+import "L3-interaction/hub_message.bs"
+import "hub_agent.bs"
+
+# ----------------------------------------------------------------
+# 一、ACP 消息子类型（置于 HubMessage.type，hub.md 第十二章定义）
+# ----------------------------------------------------------------
+
+const ACP_CONNECT    = 1   # 会话建立
+const ACP_CONNECT_ACK = 2  # 会话确认（payload=HubSlice，元素为 HubAgent）
+const ACP_REQUEST    = 3   # 请求（需响应）
+const ACP_RESPONSE   = 4   # 响应（correlation_id 对应 ACP_REQUEST）
+const ACP_EVENT      = 5   # 单向事件：progress=进度 / render=渲染指令 / log=日志
+const ACP_CANCEL     = 6   # 取消（correlation_id 指向目标请求）
+const ACP_DISCONNECT = 7   # 会话关闭
+
+# ----------------------------------------------------------------
+# 二、载荷布局（第十二章定义的 HubACPData）
+# acp_type 为上表常量；agent 为目标 Agent 名；body 为业务载荷切片
+# ----------------------------------------------------------------
+
+view HubACPData:
+    header:   HubHeader @ 0    # type = HUB_ACP
+    acp_type: U8  @ 32         # ACP_* 常量
+    reserved: U8  @ 33         # 保留对齐
+    agent:    Ptr @ 40         # 目标 Agent 名（SAL string，可为空）
+    body:     HubSlice @ 48    # 业务载荷切片
+
+const HUB_ACP_DATA_SIZE = 104
+
+# ----------------------------------------------------------------
+# 三、载荷构造
+# ----------------------------------------------------------------
+
+fn acp_data_create(acp_type: U8, agent: Ptr) -> HubACPData:
+    let d: HubACPData
+    d.header = hub_header_create(HUB_ACP, HUB_ACP_DATA_SIZE as U32)
+    d.acp_type = acp_type
+        d.reserved = 0 as U8
+    d.agent = agent
+    d.body = slice_create(1, 64)
+    d.body.elem_type = HUB_V_INT
+    return d
+
+# 载荷装箱为 ACP 消息（挂入 HubMessage.type）
+# 算法：消息 type 置 MSG_ACP 段（用 ACP_* 覆盖 mtype 语义），
+# HubACPData 指针作为消息载荷引用持有
+fn acp_pack(d: HubACPData) -> HubMessage:
+    let m: HubMessage = hub_message_create(MSG_ACP, d as Ptr)
+    m.priority = d.acp_type
+    return m
+
+# 从 ACP 消息解出载荷
+fn acp_unpack(m: HubMessage) -> HubACPData:
+    return m.payload as HubACPData
+
+# ----------------------------------------------------------------
+# 四、GUI 侧：渲染回调挂载点（第十二章定义的 AcpRenderHandler）
+# Agent 不直接操作窗口，只发 render 事件（payload 为 HubWidget），
+# GUI 按控件类型分发到挂载的回调渲染，保证与 GUI 框架无关
+# ----------------------------------------------------------------
+
+view AcpRenderHandler:
+    header:     HubHeader @ 0    # type = HUB_HEADER
+    widget_type: U16 @ 32        # 处理的控件类型
+    render_fn:   fn(Ptr) -> I32 @ 40   # 载荷 → 渲染（§6.6.1 类型化 fn 字段）
+    next:        Ptr @ 48        # 下一个回调
+
+const HUB_RENDER_HANDLER_SIZE = 56
+
+let HUB_RENDER_HEAD: Ptr = 0 as Ptr
+let HUB_RENDER_COUNT: I32 = 0
+
+# 挂载渲染回调：同类型覆盖语义——先摘除同类型旧回调再头插
+# 算法：同类唯一保证分发无歧义；返回 -1 表示参数无效
+fn acp_register_renderer(h: AcpRenderHandler) -> I32:
+    when h.widget_type == 0:
+        return -1
+    # 摘除同类型旧回调
+    when h.render_fn == 0:
+        return -1
+    let prev: Ptr = 0 as Ptr
+    let cur: Ptr = HUB_RENDER_HEAD
+    loop:
+        when cur == 0:
+            break
+        when *(hub_ptr_add(cur, 32) as *U16) == h.widget_type:
+            when prev == 0:
+                HUB_RENDER_HEAD = *(hub_ptr_add(cur, 48) as *Ptr)
+            else:
+                *(hub_ptr_add(prev, 48) as *Ptr) = *(hub_ptr_add(cur, 48) as *Ptr)
+            HUB_RENDER_COUNT = HUB_RENDER_COUNT - 1
+            break
+        prev = cur
+        cur = *(hub_ptr_add(cur, 48) as *Ptr)
+    h.next = HUB_RENDER_HEAD
+    HUB_RENDER_HEAD = h as Ptr
+    HUB_RENDER_COUNT = HUB_RENDER_COUNT + 1
+    return 0
+
+# 渲染事件处理：按控件类型分发到回调
+# 算法：遍历回调链，widget_type 命中即转调 render_fn；
+# 无匹配回调时静默丢弃（Agent 与 GUI 能力协商保证不出现）
+fn acp_render_dispatch(widget_type: U16, data: Ptr) -> I32:
+    let cur: Ptr = HUB_RENDER_HEAD
+    loop:
+        when cur == 0:
+            return -1
+        when *(hub_ptr_add(cur, 32) as *U16) == widget_type:
+            let h: AcpRenderHandler = *(cur as *AcpRenderHandler)
+            when h.render_fn != 0:
+                return h.render_fn(data)
+            return -1
+        cur = *(hub_ptr_add(cur, 48) as *Ptr)
+    return -1
+
+# ----------------------------------------------------------------
+# 五、会话流程（hub.md 12.4 时序）
+# 连接 → 能力协商 → 请求/事件流 → 响应 → 断开
+# ----------------------------------------------------------------
+
+# 会话建立：返回 CONNECT_ACK 载荷（含全部 Agent 名称列表）
+# 算法：发现接口收集名称，装箱为确认载荷；Agent 侧与 GUI 侧共用
+fn acp_connect() -> HubACPData:
+    let ack: HubACPData = acp_data_create(ACP_CONNECT_ACK as U8, 0)
+    let names: HubSlice = agent_discover()
+    ack.body = names
+    return ack
+
+# 发起请求：载荷转交目标 Agent，返回响应载荷
+# 算法：请求经 agent_send 派发（状态门禁在 Agent 层完成），
+# 响应 correlation_id 指向本请求，事件流由 Agent 侧异步发出
+fn acp_request(agent: Ptr, body: HubSlice) -> HubACPData:
+    let req: HubACPData = acp_data_create(ACP_REQUEST as U8, agent)
+    req.body = body
+    let msg: HubMessage = acp_pack(req)
+    let resp: Ptr = agent_send(agent, msg)
+    when resp == 0:
+        let fail: HubACPData = acp_data_create(ACP_RESPONSE as U8, agent)
+        fail.reserved = GRPC_STYLE_FAIL as U8
+        return fail
+    # 响应解包回传
+    let rm: HubMessage = resp as HubMessage
+    when rm.mtype == MSG_ACP:
+        return rm.payload as HubACPData
+    # Agent 返回非 ACP 载荷时包装为响应
+    let wrap: HubACPData = acp_data_create(ACP_RESPONSE as U8, agent)
+    slice_push(wrap.body, resp)
+    return wrap
+
+# 取消进行中的请求：构造 CANCEL 消息派发（correlation_id 指向目标）
+fn acp_cancel(agent: Ptr, call_id: U32):
+    let c: HubACPData = acp_data_create(ACP_CANCEL as U8, agent)
+    let m: HubMessage = acp_pack(c)
+    m.correlation_id = call_id
+    agent_send(agent, m)
+
+# 会话关闭：构造 DISCONNECT 消息派发
+fn acp_disconnect(agent: Ptr):
+    let d: HubACPData = acp_data_create(ACP_DISCONNECT as U8, agent)
+    agent_send(agent, acp_pack(d))
+
+const GRPC_STYLE_FAIL = 1   # 响应失败标记（reserved 槽位复用）
+
+# ----------------------------------------------------------------
+# 六、GUI 侧主循环：进程内模式的事件泵
+# 算法：从入站消息链逐条处理——render 事件分发渲染回调，
+# progress/log 事件透传给调用方回调；链处理完毕即返回
+# ----------------------------------------------------------------
+
+fn acp_serve(inbox: Ptr, on_progress: fn(Ptr) -> Void):
+    let cur: Ptr = inbox
+    loop:
+        when cur == 0:
+            return
+        let m: HubMessage = cur as HubMessage
+        when m.mtype == MSG_ACP:
+            let d: HubACPData = m.payload as HubACPData
+            when d.acp_type == ACP_EVENT:
+                # 事件子类型经 reserved 槽区分：1=render 2=progress 3=log
+                when d.reserved == 1:
+                    when d.body.len > 0:
+                        let widget: Ptr = *(d.body.data as *Ptr)
+                        let wt: U16 = *(hub_ptr_add(widget, 32) as *U16)
+                        acp_render_dispatch(wt, widget)
+                else:
+                    when on_progress != 0:
+                        on_progress(d.body.data)
+        cur = m.next
+    return

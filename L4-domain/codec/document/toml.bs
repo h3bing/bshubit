@@ -1,0 +1,313 @@
+# ================================================================
+# @title: TOML 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: TOML ↔ IR 双向转换：[table] 分节、键值行、# 注释、标量类型推断（浮点直存 IR 位精确）；编码按节输出（插入序，§10.6）
+# @related: core.bs, L2-structure/hub_ir.bs, codec_registry.bs
+# @ai_keywords: hub, toml, 编解码, 配置, 分节, ir
+# @usage: toml_decode(data, n) 返回模型信封；toml_encode(model) 序列化
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+let T_SRC: Ptr = 0 as Ptr
+let T_POS: I32 = 0
+let T_LEN: I32 = 0
+
+fn t_cur() -> I32:
+    when T_POS >= T_LEN:
+        return 0
+    return hub_ptr_read_u8(hub_ptr_add(T_SRC, T_POS)) as I32
+
+# 读一行原始内容到堆串，游标越过换行；返回长度
+fn t_read_line(out_ptr: Ptr) -> I32:
+    let buf: Ptr = hub_calloc(512, 1)
+    let w: I32 = 0
+    loop:
+        when T_POS >= T_LEN:
+            break
+        let c: I32 = t_cur()
+        when c == 10:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        T_POS = T_POS + 1
+    when t_cur() == 13:
+        T_POS = T_POS + 1
+    when t_cur() == 10:
+        T_POS = T_POS + 1
+    *(out_ptr as *Ptr) = buf
+    return w
+
+# 标量类型推断与求值：挂入 MAP 父节点（与 YAML 编解码器同构）
+fn t_scalar_put(a: Ptr, cur: U64, key: Ptr, raw: Ptr, n: I32):
+    let v: U64 = 0 as U64
+    # 布尔
+    when n == 4 && hub_ptr_read_u8(raw) == 116 && hub_ptr_read_u8(hub_ptr_add(raw, 1)) == 114 && hub_ptr_read_u8(hub_ptr_add(raw, 2)) == 117 && hub_ptr_read_u8(hub_ptr_add(raw, 3)) == 101:
+        v = ir_bool(a, true)
+        let p1: U64 = ir_pair(a, key, v)
+        ir_append_child(a, cur, p1)
+        return
+    when n == 5 && hub_ptr_read_u8(raw) == 102 && hub_ptr_read_u8(hub_ptr_add(raw, 1)) == 97 && hub_ptr_read_u8(hub_ptr_add(raw, 2)) == 108 && hub_ptr_read_u8(hub_ptr_add(raw, 3)) == 115 && hub_ptr_read_u8(hub_ptr_add(raw, 4)) == 101:
+        v = ir_bool(a, false)
+        let p2: U64 = ir_pair(a, key, v)
+        ir_append_child(a, cur, p2)
+        return
+    # 数字探测
+    let is_num: U8 = 1
+    let has_dot: U8 = 0
+    let has_digit: U8 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, i)) as I32
+        when c >= 48 && c <= 57:
+            has_digit = 1 as U8
+        else:
+            when c == 45:
+                when i != 0:
+                    is_num = 0 as U8
+            else:
+                when c == 46:
+                    has_dot = 1 as U8
+                else:
+                    is_num = 0 as U8
+        i = i + 1
+    when has_digit == 1 && is_num == 1:
+        let sign: I64 = 1
+        let p: I32 = 0
+        when hub_ptr_read_u8(raw) == 45:
+            sign = -1 as I64
+            p = 1
+        let ip: I64 = 0
+        loop:
+            when p >= n:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, p)) as I32
+            when c >= 48 && c <= 57:
+                ip = ip * 10 + (c - 48)
+                p = p + 1
+            else:
+                break
+        when has_dot == 0:
+            v = ir_int(a, ip * sign)
+            let p3: U64 = ir_pair(a, key, v)
+            ir_append_child(a, cur, p3)
+            return
+        # 小数部分
+        let fp: F64 = 0.0
+        let fd: F64 = 1.0
+        p = p + 1
+        loop:
+            when p >= n:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, p)) as I32
+            when c >= 48 && c <= 57:
+                fp = fp * 10.0 + (c - 48) as F64
+                fd = fd * 10.0
+                p = p + 1
+            else:
+                break
+        # 浮点直存 IR（union 位精确，修复旧 KV 的 as I64 截断）
+        v = ir_float(a, (sign as F64) * ((ip as F64) + fp / fd))
+        let p4: U64 = ir_pair(a, key, v)
+        ir_append_child(a, cur, p4)
+        return
+    # 字符串（TOML 基本串去引号）
+    when n >= 2 && hub_ptr_read_u8(raw) == 34 && hub_ptr_read_u8(hub_ptr_add(raw, n - 1)) == 34:
+        let s: Ptr = hub_calloc((n - 1) as U64, 1)
+        hub_memcpy(s, hub_ptr_add(raw, 1), (n - 2) as U64)
+        v = ir_text(a, s)
+        let p5: U64 = ir_pair(a, key, v)
+        ir_append_child(a, cur, p5)
+        return
+    let bare: Ptr = hub_calloc((n + 1) as U64, 1)
+    hub_memcpy(bare, raw, n as U64)
+    v = ir_text(a, bare)
+    let p6: U64 = ir_pair(a, key, v)
+    ir_append_child(a, cur, p6)
+
+# ---------------------------------------------------------------
+# 解码：顶层与 [section] 两级结构
+# 算法：逐行扫描，[ 开头为节头并切换当前 KV；否则按冒号/等号切键值
+# ---------------------------------------------------------------
+
+fn toml_decode(data: Ptr, n: I32) -> Ptr:
+    T_SRC = data
+    T_POS = 0
+    T_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    let cur: U64 = root
+    let curkey: Ptr = 0 as Ptr
+    loop:
+        when T_POS >= T_LEN:
+            break
+        let linep: Ptr = hub_calloc(8, 1)
+        let raw_len: I32 = t_read_line(linep)
+        let line: Ptr = *(linep as *Ptr)
+        hub_free(linep)
+        let s: I32 = 0
+        # 去前导空格
+        loop:
+            when s < raw_len && hub_ptr_read_u8(hub_ptr_add(line, s)) == 32:
+                s = s + 1
+            else:
+                break
+        when s >= raw_len:
+            hub_free(line)
+            continue
+        when hub_ptr_read_u8(hub_ptr_add(line, s)) == 35:
+            hub_free(line)
+            continue
+# 节头 [name]：提交上一节最终状态，再切换填充区
+        when hub_ptr_read_u8(hub_ptr_add(line, s)) == 91:
+            let nb: Ptr = hub_calloc(128, 1)
+            let nw: I32 = 0
+            let p: I32 = s + 1
+            loop:
+                when p >= raw_len:
+                    break
+                let c: I32 = hub_ptr_read_u8(hub_ptr_add(line, p)) as I32
+                when c == 93:
+                    break
+                hub_ptr_write_u8(hub_ptr_add(nb, nw), c as U8)
+                nw = nw + 1
+                p = p + 1
+            when curkey != 0:
+                let sp: U64 = ir_pair(a, curkey, cur)
+                ir_append_child(a, root, sp)
+            curkey = nb
+            cur = ir_map(a)
+            hub_free(line)
+            continue
+        # 键值行：键到 = ，值剔除注释与首尾空格
+        let kb: Ptr = hub_calloc(128, 1)
+        let kw: I32 = 0
+        loop:
+            when s + kw >= raw_len:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(line, s + kw)) as I32
+            when c == 61:
+                break
+            when c != 32:
+                hub_ptr_write_u8(hub_ptr_add(kb, kw), c as U8)
+            kw = kw + 1
+        let vs: I32 = s + kw + 1
+        loop:
+            when vs < raw_len && hub_ptr_read_u8(hub_ptr_add(line, vs)) == 32:
+                vs = vs + 1
+            else:
+                break
+        let ve: I32 = vs
+        loop:
+            when ve >= raw_len:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(line, ve)) == 35:
+                break
+            ve = ve + 1
+        loop:
+            when ve <= vs:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(line, ve - 1)) == 32:
+                ve = ve - 1
+            else:
+                break
+        # 去内层引号包裹（值区整体可能带引号）
+        let vlen: I32 = ve - vs
+        let qs: I32 = vs
+        let qe: I32 = ve
+        when vlen >= 2 && hub_ptr_read_u8(hub_ptr_add(line, qs)) == 34:
+            qs = qs + 1
+            qe = qe - 1
+        t_scalar_put(a, cur, kb, hub_ptr_add(line, qs), qe - qs)
+        hub_free(line)
+        continue
+    when curkey != 0:
+        let fp: U64 = ir_pair(a, curkey, cur)
+        ir_append_child(a, root, fp)
+    return ir_model_create(a)
+
+# ---------------------------------------------------------------
+# 编码：HubKV → TOML（标量先进，子节后置，各节递归）
+# ---------------------------------------------------------------
+
+fn t_puts(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 输出一个标量值（TEXT 加引号 / INT / FLOAT / BOOL）
+fn t_enc_scalar(out: HubSlice, a: Ptr, v: U64):
+    let k: U8 = ir_kind(a, v)
+    when k == IR_KIND_TEXT:
+        slice_wbyte(out, 0x22)
+        t_puts(out, ir_text_of(a, v))
+        slice_wbyte(out, 0x22)
+        return
+    when k == IR_KIND_INT:
+        t_puts(out, hub_string64(ir_int_of(a, v)))
+        return
+    when k == IR_KIND_FLOAT:
+        t_puts(out, hub_stringf(ir_float_of(a, v)))
+        return
+    when k == IR_KIND_BOOL:
+        when ir_int_of(a, v) != 0:
+            t_puts(out, "true")
+        else:
+            t_puts(out, "false")
+        return
+
+# MAP 子链两遍输出：标量键值先行（插入序），子节后置
+fn t_enc_map(out: HubSlice, a: Ptr, h: U64):
+    let n: U32 = ir_child_count(a, h)
+    let i: U32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, h, i as I32)
+        let vh: U64 = ir_child_at(a, pr, 1)
+        when ir_kind(a, vh) != IR_KIND_MAP:
+            t_puts(out, ir_text_of(a, ir_child_at(a, pr, 0)))
+            slice_wbyte(out, 0x20)
+            slice_wbyte(out, 0x3D)
+            slice_wbyte(out, 0x20)
+            t_enc_scalar(out, a, vh)
+            slice_wbyte(out, 0x0A)
+        i = i + 1
+    let j: U32 = 0
+    loop:
+        when j >= n:
+            break
+        let pr2: U64 = ir_child_at(a, h, j as I32)
+        let vh2: U64 = ir_child_at(a, pr2, 1)
+        when ir_kind(a, vh2) == IR_KIND_MAP:
+            slice_wbyte(out, 0x0A)
+            slice_wbyte(out, 0x5B)
+            t_puts(out, ir_text_of(a, ir_child_at(a, pr2, 0)))
+            slice_wbyte(out, 0x5D)
+            slice_wbyte(out, 0x0A)
+            t_enc_map(out, a, vh2)
+        j = j + 1
+
+fn toml_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) == HUB_IR_MODEL:
+        t_enc_map(out, ir_model_arena(hub), ir_model_root(hub))
+    return out
+
+fn toml_codec() -> Codec:
+    return codec_create("toml", "toml", "toml", toml_decode, toml_encode)

@@ -1,0 +1,939 @@
+# ================================================================
+# @title: HubRender — 绘制管线
+# @layer: L4-domain/media
+# @category: media
+# @description: 基于 HubImage + HubColor 的 2D 绘制原语：点、单像素宽多段线、三角形填充、
+#               背景直接写内存；支持视口裁剪、复杂图像三角化、顶点颜色插值 (x,y,color)
+# @related: core.bs, L4-domain/media/hub_image.bs, L4-domain/media/hub_color.bs
+# @ai_keywords: hub, render, 绘制, 画线, 三角形, 裁剪, 插值, 三角化
+# @usage: 设置视口 set_viewport，然后 draw_point / draw_line / draw_trifill / draw_bg
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+# -------------------------------------------------------------------
+# 一、视口与裁剪（viewport clipping）
+# 所有绘制原语先按视口矩形裁剪，再写像素；默认全图
+# -------------------------------------------------------------------
+# 视口状态（进程级单例，简单场景够用）
+let RENDER_VP_X0: I32 = 0
+let RENDER_VP_Y0: I32 = 0
+let RENDER_VP_X1: I32 = 0
+let RENDER_VP_Y1: I32 = 0
+let RENDER_VP_ENABLED: I32 = 0
+# 设置视口：x0,y0 左上，x1,y1 右下（含）；传入空矩形关闭裁剪
+fn hub_render_set_viewport(img: HubImage, x0: I32, y0: I32, x1: I32, y1: I32):
+    RENDER_VP_X0 = x0
+    RENDER_VP_Y0 = y0
+    RENDER_VP_X1 = x1
+    RENDER_VP_Y1 = y1
+    RENDER_VP_ENABLED = 1
+    # 自动钳制到图像范围
+    when RENDER_VP_X0 < 0: RENDER_VP_X0 = 0
+    when RENDER_VP_Y0 < 0: RENDER_VP_Y0 = 0
+    when RENDER_VP_X1 >= img.width as I32: RENDER_VP_X1 = img.width as I32 - 1
+    when RENDER_VP_Y1 >= img.height as I32: RENDER_VP_Y1 = img.height as I32 - 1
+    when RENDER_VP_X1 < RENDER_VP_X0 || RENDER_VP_Y1 < RENDER_VP_Y0:
+        # 钳制后为空（矩形完全位于图像之外）：保持裁剪启用但置为空范围，
+        # 使后续所有绘制原语裁剪为无操作；不能关闭裁剪，否则 hub_render_bg
+        # 会退化为填充整幅缓冲（离屏子元素越界绘制导致整窗被刷成该元素色的根因）
+        RENDER_VP_X0 = 1
+        RENDER_VP_Y0 = 1
+        RENDER_VP_X1 = 0
+        RENDER_VP_Y1 = 0
+# 禁用裁剪
+fn hub_render_disable_viewport():
+    RENDER_VP_ENABLED = 0
+# 判断像素是否越过视口（越界返回 1）
+fn hub_render_clip(x: I32, y: I32) -> I32:
+    when RENDER_VP_ENABLED == 0:
+        return 0
+    when x < RENDER_VP_X0 || x > RENDER_VP_X1 || y < RENDER_VP_Y0 || y > RENDER_VP_Y1:
+        return 1
+    return 0
+# -------------------------------------------------------------------
+# 二、颜色插值 (x,y,color)
+# 按 t 在 c0 与 c1 之间线性插值，t∈[0,1]
+# -------------------------------------------------------------------
+fn hub_render_lerp_color(c0: HubColor, c1: HubColor, t: I32) -> HubColor:
+    let out: HubColor
+    # t 为 0-255 的定点；w1=t, w0=255-t
+    let w1: I32 = t
+    let w0: I32 = 255 - t
+    out.r = ((c0.r as I32 * w0 + c1.r as I32 * w1) / 255) as U8
+    out.g = ((c0.g as I32 * w0 + c1.g as I32 * w1) / 255) as U8
+    out.b = ((c0.b as I32 * w0 + c1.b as I32 * w1) / 255) as U8
+    out.a = ((c0.a as I32 * w0 + c1.a as I32 * w1) / 255) as U8
+    return out
+# 平面颜色插值：按到 x0,y0 的距离在颜色数组上取（沿 x 方向梯度）
+# colors[0] 为左端颜色，colors[1] 为右端颜色
+fn hub_render_lerp_color_x(c0: HubColor, c1: HubColor, x: I32, x0: I32, x1: I32) -> HubColor:
+    let span: I32 = x1 - x0
+    when span <= 0:
+        return c0
+    let t: I32 = (x - x0) * 255 / span
+    when t < 0: t = 0
+    when t > 255: t = 255
+    return hub_render_lerp_color(c0, c1, t)
+# 写一个带颜色（含插值）的像素：先视口裁剪再写
+fn hub_render_put_pixel(img: HubImage , x: I32, y: I32, c: HubColor) -> I32:
+    when hub_render_clip(x, y) != 0:
+        return -1
+    return hub_image_set_pixel_color(img, x as U32, y as U32, c)
+# 水平扫描行填充（性能关键路径）：对第 y 行 [hx0,hx1] 逐像素颜色线性插值。
+# RGBA 格式走行内存直写快速路径（打包 U32 一次写，消除逐像素 clip/越界检查/地址重算）；
+# 其他格式回退到 put_pixel。输出字节与原逐像素 hub_color_rgba(...,255) 完全一致。
+fn hub_render_hspan(img: HubImage , y: I32, hx0: I32, hx1: I32, cr: I32, cg: I32, cb: I32, dr: I32, dg: I32, db: I32) -> I32:
+    when hx0 > hx1:
+        return 0
+    let h: I32 = img.height as I32
+    let w: I32 = img.width as I32
+    when y < 0 || y >= h:
+        return -1
+    let x0c: I32 = hx0
+    let x1c: I32 = hx1
+    when x0c < 0:
+        x0c = 0
+    when x1c >= w:
+        x1c = w - 1
+    when x0c > x1c:
+        return 0
+    when img.format == HUB_IMG_FMT_RGBA:
+        let row: Ptr = hub_image_pixel(img, x0c as U32, y as U32)
+        when row == 0 as Ptr:
+            return -1
+        let x: I32 = x0c
+        loop:
+            when x > x1c:
+                break
+            let r: U32 = (cr / 256) as U8 as U32
+            let g: U32 = (cg / 256) as U8 as U32
+            let b: U32 = (cb / 256) as U8 as U32
+            let packed: U32 = r | (g << 8) | (b << 16) | ((255 as U32) << 24)
+            hub_ptr_write_u32(row, packed)
+            cr = cr + dr
+            cg = cg + dg
+            cb = cb + db
+            row = ptr_add(row, 4)
+            x = x + 1
+        return 0
+    let xx: I32 = x0c
+    loop:
+        when xx > x1c:
+            break
+        let cc: HubColor = hub_color_rgba((cr / 256) as U8, (cg / 256) as U8, (cb / 256) as U8, 255 as U8)
+        hub_render_put_pixel(img, xx, y, cc)
+        cr = cr + dr
+        cg = cg + dg
+        cb = cb + db
+        xx = xx + 1
+    return 0
+# -------------------------------------------------------------------
+# 三、绘制原语
+# -------------------------------------------------------------------
+# 1. 绘制点（单像素）
+fn hub_render_point(img: HubImage , x: I32, y: I32, c: HubColor) -> I32:
+    return hub_render_put_pixel(img, x, y, c)
+# 2. 多段线（单像素宽度）：pts 为成对坐标 (x0,y0,x1,y1,...)，n 为坐标点数
+# 逐段 Bresenham 画线，线段间自动衔接
+fn hub_render_polyline(img: HubImage , pts: Ptr, n: I32, c: HubColor) -> I32:
+    when n < 2 || pts == 0 as Ptr:
+        return -1
+    # 坐标数组按成对存储 (x0,y0,x1,y1,...)，n 为坐标点个数
+    # 从第 0 点到第 n-1 点，逐段画线
+    let i: I32 = 0
+    loop:
+        when i + 1 >= n:
+            break
+        let x0: I32 = *(ptr_add(pts, i * 8) as *I32)
+        let y0: I32 = *(ptr_add(pts, i * 8 + 4) as *I32)
+        let x1: I32 = *(ptr_add(pts, (i + 1) * 8) as *I32)
+        let y1: I32 = *(ptr_add(pts, (i + 1) * 8 + 4) as *I32)
+        hub_render_line(img, x0, y0, x1, y1, c)
+        i = i + 1
+    return 0
+fn hub_render_line(img: HubImage , x0: I32, y0: I32, x1: I32, y1: I32, c: HubColor) -> I32:
+    let dx: I32 = x1 - x0
+    when dx < 0: dx = -dx
+    let dy: I32 = y1 - y0
+    when dy < 0: dy = -dy
+    let sx: I32 = 1
+    when x0 > x1: sx = -1
+    let sy: I32 = 1
+    when y0 > y1: sy = -1
+    let err: I32 = dx - dy
+    loop:
+        hub_render_put_pixel(img, x0, y0, c)
+        when x0 == x1 && y0 == y1:
+            break
+        let e2: I32 = 2 * err
+        when e2 > -dy:
+            err = err - dy
+            x0 = x0 + sx
+        when e2 < dx:
+            err = err + dx
+            y0 = y0 + sy
+    return 0
+# 3. 三角形填充（扫描线法）：三顶点坐标 + 三个顶点颜色，支持颜色插值
+fn hub_render_trifill(img: HubImage , x0: I32, y0: I32, c0: HubColor, x1: I32, y1: I32, c1: HubColor, x2: I32, y2: I32, c2: HubColor) -> I32:
+    # 按 y 升序排序顶点 (0 顶, 1 中, 2 底)，同时携带颜色
+    when y0 > y1:
+        let tx: I32 = x0; x0 = x1; x1 = tx
+        let ty: I32 = y0; y0 = y1; y1 = ty
+        let tc: HubColor = c0; c0 = c1; c1 = tc
+    when y1 > y2:
+        let tx2: I32 = x1; x1 = x2; x2 = tx2
+        let ty2: I32 = y1; y1 = y2; y2 = ty2
+        let tc2: HubColor = c1; c1 = c2; c2 = tc2
+    when y0 > y1:
+        let tx3: I32 = x0; x0 = x1; x1 = tx3
+        let ty3: I32 = y0; y0 = y1; y1 = ty3
+        let tc3: HubColor = c0; c0 = c1; c1 = tc3
+    # 视口裁剪：垂直方向钳制扫描范围
+    let top: I32 = y0
+    let bot: I32 = y2
+    when RENDER_VP_ENABLED == 1:
+        when top < RENDER_VP_Y0: top = RENDER_VP_Y0
+        when bot > RENDER_VP_Y1: bot = RENDER_VP_Y1
+    when top > bot:
+        return 0
+    # 高度为零：只画一个点
+    when y2 == y0:
+        return hub_render_put_pixel(img, x0, y0, c0)
+    let h_total: I32 = y2 - y0
+    # 预计算斜率与颜色步长（行级增量）
+    let dxa_step: I32 = (x2 - x0) * 256 / h_total
+    let dxb_step: I32 = 0
+    let drb_step: I32 = 0
+    let dgb_step: I32 = 0
+    let dbb_step: I32 = 0
+    # 顶点颜色定点化（乘256，高8位为整数部分）
+    let cr0: I32 = c0.r as I32 * 256
+    let cg0: I32 = c0.g as I32 * 256
+    let cb0: I32 = c0.b as I32 * 256
+    let cr2: I32 = (c2.r as I32 - c0.r as I32) * 256 / h_total
+    let cg2: I32 = (c2.g as I32 - c0.g as I32) * 256 / h_total
+    let cb2d: I32 = (c2.b as I32 - c0.b as I32) * 256 / h_total
+    # 上半部分：从 y0 到 y1。长边为 v0->v2，短边为 v0->v1
+    let mid_h: I32 = y1 - y0
+    when mid_h > 0:
+        dxb_step = (x1 - x0) * 256 / mid_h
+        drb_step = (c1.r as I32 - c0.r as I32) * 256 / mid_h
+        dgb_step = (c1.g as I32 - c0.g as I32) * 256 / mid_h
+        dbb_step = (c1.b as I32 - c0.b as I32) * 256 / mid_h
+        let y: I32 = top
+        # 初始化当前行状态（从顶部扫描行开始）
+        let dy: I32 = top - y0
+        let cur_xa: I32 = x0 * 256 + dxa_step * dy
+        let cur_ca_r: I32 = cr0 + cr2 * dy
+        let cur_ca_g: I32 = cg0 + cg2 * dy
+        let cur_ca_b: I32 = cb0 + cb2d * dy
+        let cur_xb: I32 = x0 * 256 + dxb_step * dy
+        let cur_cb_r: I32 = cr0 + drb_step * dy
+        let cur_cb_g: I32 = cg0 + dgb_step * dy
+        let cur_cb_b: I32 = cb0 + dbb_step * dy
+        loop:
+            when y > y1:
+                break
+            let xa: I32 = cur_xa / 256
+            let xb: I32 = cur_xb / 256
+            let ca2: HubColor = hub_color_rgba((cur_ca_r / 256) as U8, (cur_ca_g / 256) as U8, (cur_ca_b / 256) as U8, 255 as U8)
+            let cb2: HubColor = hub_color_rgba((cur_cb_r / 256) as U8, (cur_cb_g / 256) as U8, (cur_cb_b / 256) as U8, 255 as U8)
+            when xa > xb:
+                let tmp: I32 = xa; xa = xb; xb = tmp
+                let tc4: HubColor = ca2; ca2 = cb2; cb2 = tc4
+            let hx0: I32 = xa
+            let hx1: I32 = xb
+            when RENDER_VP_ENABLED == 1:
+                when hx0 < RENDER_VP_X0: hx0 = RENDER_VP_X0
+                when hx1 > RENDER_VP_X1: hx1 = RENDER_VP_X1
+            when hx0 <= hx1:
+                # 水平增量插值：每像素颜色步长
+                let span: I32 = xb - xa
+                let dr: I32 = 0
+                let dg: I32 = 0
+                let db: I32 = 0
+                when span > 0:
+                    dr = (cb2.r as I32 - ca2.r as I32) * 256 / span
+                    dg = (cb2.g as I32 - ca2.g as I32) * 256 / span
+                    db = (cb2.b as I32 - ca2.b as I32) * 256 / span
+                let cur_r: I32 = ca2.r as I32 * 256 + dr * (hx0 - xa)
+                let cur_g: I32 = ca2.g as I32 * 256 + dg * (hx0 - xa)
+                let cur_b: I32 = ca2.b as I32 * 256 + db * (hx0 - xa)
+                hub_render_hspan(img, y, hx0, hx1, cur_r, cur_g, cur_b, dr, dg, db)
+            # 行级增量推进（必须在循环体内，否则 y 不自增导致死循环）
+            cur_xa = cur_xa + dxa_step
+            cur_xb = cur_xb + dxb_step
+            cur_ca_r = cur_ca_r + cr2
+            cur_ca_g = cur_ca_g + cg2
+            cur_ca_b = cur_ca_b + cb2d
+            cur_cb_r = cur_cb_r + drb_step
+            cur_cb_g = cur_cb_g + dgb_step
+            cur_cb_b = cur_cb_b + dbb_step
+            y = y + 1
+    else:
+        # mid_h==0: 上半部分退化为单点行（保持不变，绘制y0到y0的扫描线）
+        let xa: I32 = x0
+        let xb: I32 = x1
+        let ca2: HubColor = c0
+        let cb2: HubColor = c1
+        when xa > xb:
+            let tmp: I32 = xa; xa = xb; xb = tmp
+            let tc4: HubColor = ca2; ca2 = cb2; cb2 = tc4
+        let hx0: I32 = xa
+        let hx1: I32 = xb
+        when RENDER_VP_ENABLED == 1:
+            when hx0 < RENDER_VP_X0: hx0 = RENDER_VP_X0
+            when hx1 > RENDER_VP_X1: hx1 = RENDER_VP_X1
+        when hx0 <= hx1:
+            let span: I32 = xb - xa
+            let dr: I32 = 0
+            let dg: I32 = 0
+            let db: I32 = 0
+            when span > 0:
+                dr = (cb2.r as I32 - ca2.r as I32) * 256 / span
+                dg = (cb2.g as I32 - ca2.g as I32) * 256 / span
+                db = (cb2.b as I32 - ca2.b as I32) * 256 / span
+            let cur_r: I32 = ca2.r as I32 * 256 + dr * (hx0 - xa)
+            let cur_g: I32 = ca2.g as I32 * 256 + dg * (hx0 - xa)
+            let cur_b: I32 = ca2.b as I32 * 256 + db * (hx0 - xa)
+            let xx: I32 = hx0
+            loop:
+                when xx > hx1:
+                    break
+                let cc: HubColor = hub_color_rgba((cur_r / 256) as U8, (cur_g / 256) as U8, (cur_b / 256) as U8, 255 as U8)
+                hub_render_put_pixel(img, xx, y0, cc)
+                cur_r = cur_r + dr
+                cur_g = cur_g + dg
+                cur_b = cur_b + db
+                xx = xx + 1
+    # 下半部分：从 y1+1 到 y2。长边为 v0->v2，短边为 v1->v2，增量插值
+    let sub_h: I32 = y2 - y1
+    when sub_h > 0:
+        let dxb2_step: I32 = (x2 - x1) * 256 / sub_h
+        let drb2_step: I32 = (c2.r as I32 - c1.r as I32) * 256 / sub_h
+        let dgb2_step: I32 = (c2.g as I32 - c1.g as I32) * 256 / sub_h
+        let dbb2_step: I32 = (c2.b as I32 - c1.b as I32) * 256 / sub_h
+        let z: I32 = y1
+        when z < top: z = top
+        # 初始化下半部分第一行（z=y1+1）的状态
+        let dz: I32 = 0
+        when z > y1:
+            dz = z - y1 - 1
+        let cur2_xa: I32 = x0 * 256 + dxa_step * (y1 + 1 - y0) + dxa_step * dz
+        let cur2_ca_r: I32 = cr0 + cr2 * (y1 + 1 - y0) + cr2 * dz
+        let cur2_ca_g: I32 = cg0 + cg2 * (y1 + 1 - y0) + cg2 * dz
+        let cur2_ca_b: I32 = cb0 + cb2d * (y1 + 1 - y0) + cb2d * dz
+        let cur2_xb: I32 = x1 * 256 + dxb2_step * dz
+        let cur2_cb_r: I32 = c1.r as I32 * 256 + drb2_step * dz
+        let cur2_cb_g: I32 = c1.g as I32 * 256 + dgb2_step * dz
+        let cur2_cb_b: I32 = c1.b as I32 * 256 + dbb2_step * dz
+        # 若裁剪起点在上半部分内，需推进到下半部分起始行
+        when top <= y1:
+            let skip: I32 = y1 + 1 - (y1 + 1)
+        loop:
+            when z > bot:
+                break
+            when z <= y1:
+                z = y1 + 1
+                continue
+            let xa2: I32 = cur2_xa / 256
+            let xb2: I32 = cur2_xb / 256
+            let ca3: HubColor = hub_color_rgba((cur2_ca_r / 256) as U8, (cur2_ca_g / 256) as U8, (cur2_ca_b / 256) as U8, 255 as U8)
+            let cb3: HubColor = hub_color_rgba((cur2_cb_r / 256) as U8, (cur2_cb_g / 256) as U8, (cur2_cb_b / 256) as U8, 255 as U8)
+            when xa2 > xb2:
+                let tmp2: I32 = xa2; xa2 = xb2; xb2 = tmp2
+                let tc5: HubColor = ca3; ca3 = cb3; cb3 = tc5
+            let hx2: I32 = xa2
+            let hx3: I32 = xb2
+            when RENDER_VP_ENABLED == 1:
+                when hx2 < RENDER_VP_X0: hx2 = RENDER_VP_X0
+                when hx3 > RENDER_VP_X1: hx3 = RENDER_VP_X1
+            when hx2 <= hx3:
+                let span2: I32 = xb2 - xa2
+                let dr2: I32 = 0
+                let dg2: I32 = 0
+                let db2: I32 = 0
+                when span2 > 0:
+                    dr2 = (cb3.r as I32 - ca3.r as I32) * 256 / span2
+                    dg2 = (cb3.g as I32 - ca3.g as I32) * 256 / span2
+                    db2 = (cb3.b as I32 - ca3.b as I32) * 256 / span2
+                let cur_r2: I32 = ca3.r as I32 * 256 + dr2 * (hx2 - xa2)
+                let cur_g2: I32 = ca3.g as I32 * 256 + dg2 * (hx2 - xa2)
+                let cur_b2: I32 = ca3.b as I32 * 256 + db2 * (hx2 - xa2)
+                hub_render_hspan(img, z, hx2, hx3, cur_r2, cur_g2, cur_b2, dr2, dg2, db2)
+            cur2_xa = cur2_xa + dxa_step
+            cur2_ca_r = cur2_ca_r + cr2
+            cur2_ca_g = cur2_ca_g + cg2
+            cur2_ca_b = cur2_ca_b + cb2d
+            cur2_xb = cur2_xb + dxb2_step
+            cur2_cb_r = cur2_cb_r + drb2_step
+            cur2_cb_g = cur2_cb_g + dgb2_step
+            cur2_cb_b = cur2_cb_b + dbb2_step
+            z = z + 1
+    else:
+        # sub_h==0: 下半部分退化为单点行（y1==y2 平底），跨度应为 x1→x2
+        let xa2: I32 = x1
+        let xb2: I32 = x2
+        let ca3: HubColor = c1
+        let cb3: HubColor = c2
+        when xa2 > xb2:
+            let tmp2: I32 = xa2; xa2 = xb2; xb2 = tmp2
+            let tc5: HubColor = ca3; ca3 = cb3; cb3 = tc5
+        let hx2: I32 = xa2
+        let hx3: I32 = xb2
+        when RENDER_VP_ENABLED == 1:
+            when hx2 < RENDER_VP_X0: hx2 = RENDER_VP_X0
+            when hx3 > RENDER_VP_X1: hx3 = RENDER_VP_X1
+        when hx2 <= hx3:
+            let span2: I32 = xb2 - xa2
+            let dr2: I32 = 0
+            let dg2: I32 = 0
+            let db2: I32 = 0
+            when span2 > 0:
+                dr2 = (cb3.r as I32 - ca3.r as I32) * 256 / span2
+                dg2 = (cb3.g as I32 - ca3.g as I32) * 256 / span2
+                db2 = (cb3.b as I32 - ca3.b as I32) * 256 / span2
+            let cur_r2: I32 = ca3.r as I32 * 256 + dr2 * (hx2 - xa2)
+            let cur_g2: I32 = ca3.g as I32 * 256 + dg2 * (hx2 - xa2)
+            let cur_b2: I32 = ca3.b as I32 * 256 + db2 * (hx2 - xa2)
+            let xx2: I32 = hx2
+            loop:
+                when xx2 > hx3:
+                    break
+                let cc2: HubColor = hub_color_rgba((cur_r2 / 256) as U8, (cur_g2 / 256) as U8, (cur_b2 / 256) as U8, 255 as U8)
+                hub_render_put_pixel(img, xx2, y1, cc2)
+                cur_r2 = cur_r2 + dr2
+                cur_g2 = cur_g2 + dg2
+                cur_b2 = cur_b2 + db2
+                xx2 = xx2 + 1
+    return 0
+
+# 4. 背景填充：直接写内存（清除视口区域为指定颜色）
+fn hub_render_bg(img: HubImage , c: HubColor) -> I32:
+    let y: I32 = 0
+    let yend: I32 = img.height as I32 - 1
+    let xstart: I32 = 0
+    let xend: I32 = img.width as I32 - 1
+    when RENDER_VP_ENABLED == 1:
+        y = RENDER_VP_Y0
+        yend = RENDER_VP_Y1
+        xstart = RENDER_VP_X0
+        xend = RENDER_VP_X1
+    when yend < y || xend < xstart:
+        return 0
+    # RGBA 快速路径：整行打包 U32 直写，无除法无插值
+    when img.format == HUB_IMG_FMT_RGBA:
+        let packed: U32 = (c.r as U32) | ((c.g as U32) << 8) | ((c.b as U32) << 16) | ((c.a as U32) << 24)
+        let yy: I32 = y
+        loop:
+            when yy > yend:
+                break
+            let row: Ptr = hub_image_pixel(img, xstart as U32, yy as U32)
+            let xx: I32 = xstart
+            loop:
+                when xx > xend:
+                    break
+                hub_ptr_write_u32(row, packed)
+                row = ptr_add(row, 4)
+                xx = xx + 1
+            yy = yy + 1
+        return 0
+    let yy2: I32 = y
+    loop:
+        when yy2 > yend:
+            break
+        let xx2: I32 = xstart
+        loop:
+            when xx2 > xend:
+                break
+            hub_render_put_pixel(img, xx2, yy2, c)
+            xx2 = xx2 + 1
+        yy2 = yy2 + 1
+    return 0
+# -------------------------------------------------------------------
+# 四、复杂图像三角化
+# 将任意凸多边形离散为多个三角形：verts 为成对坐标 (x0,y0,...)，
+# n 为顶点数；以 verts[0] 为公共顶点，与后续每对相邻顶点构成三角形
+# 返回三角形数量；每个三角形就地逐次填充
+# -------------------------------------------------------------------
+fn hub_render_fan_triangulate(img: HubImage , verts: Ptr, n: I32, c: HubColor) -> I32:
+    when n < 3 || verts == 0 as Ptr:
+        return -1
+    let xc: I32 = *(verts as *I32)
+    let yc: I32 = *(ptr_add(verts, 4) as *I32)
+    let cnt: I32 = 0
+    let i: I32 = 1
+    loop:
+        when i + 1 >= n:
+            break
+        let ax: I32 = *(ptr_add(verts, i * 8) as *I32)
+        let ay: I32 = *(ptr_add(verts, i * 8 + 4) as *I32)
+        let bx: I32 = *(ptr_add(verts, (i + 1) * 8) as *I32)
+        let by: I32 = *(ptr_add(verts, (i + 1) * 8 + 4) as *I32)
+        hub_render_trifill(img, xc, yc, c, ax, ay, c, bx, by, c)
+        cnt = cnt + 1
+        i = i + 1
+    return cnt
+
+# -------------------------------------------------------------------
+# 五、粗线条（多像素宽度）渲染：线段/多段线离散为三角形
+# -------------------------------------------------------------------
+fn hub_render_thick_line(img: HubImage , x0: I32, y0: I32, x1: I32, y1: I32, width: I32, c: HubColor) -> I32:
+    when width < 1:
+        return -1
+    when width == 1:
+        return hub_render_line(img, x0, y0, x1, y1, c)
+    let dx: I32 = x1 - x0
+    let dy: I32 = y1 - y0
+    let len: I32 = 0
+    when dx < 0: len = 0 - dx
+    else: len = dx
+    when dy < 0: len = len + (0 - dy)
+    else: len = len + dy
+    when len == 0:
+        let half: I32 = width / 2
+        let yy: I32 = y0 - half
+        loop:
+            when yy > y0 + half:
+                break
+            let xx: I32 = x0 - half
+            loop:
+                when xx > x0 + half:
+                    break
+                hub_render_put_pixel(img, xx, yy, c)
+                xx = xx + 1
+            yy = yy + 1
+        return 0
+    let l1: I32 = 0
+    when dx < 0: l1 = 0 - dx
+    else: l1 = dx
+    when dy < 0: l1 = l1 + (0 - dy)
+    else: l1 = l1 + dy
+    let half_w: I32 = width / 2
+    let nx: I32 = (0 - dy) * half_w / l1
+    let ny: I32 = dx * half_w / l1
+    hub_render_trifill(img, x0 + nx, y0 + ny, c, x1 + nx, y1 + ny, c, x1 - nx, y1 - ny, c)
+    hub_render_trifill(img, x0 + nx, y0 + ny, c, x1 - nx, y1 - ny, c, x0 - nx, y0 - ny, c)
+    return 0
+
+# 定点缩放因子（等距线单位法线用定点表示）
+const RENDER_SCALE: I32 = 1024
+# 整数平方根（牛顿迭代），避免依赖浮点 sqrt
+fn hub_render_isqrt(n: I64) -> I64:
+    when n <= (0 as I64):
+        return 0 as I64
+    let x: I64 = n
+    let y: I64 = (x + (1 as I64)) / (2 as I64)
+    loop:
+        when y >= x:
+            break
+        x = y
+        y = (x + n / x) / (2 as I64)
+    return x
+# 计算边 (ax,ay)->(bx,by) 的定点单位法线，写入 out[0]=nx, out[1]=ny
+# 法线方向为 (-dy, dx) 归一化后乘 RENDER_SCALE；零长度边写 (0,0)
+fn hub_render_edge_normal(ax: I32, ay: I32, bx: I32, by: I32, out: Ptr):
+    let dx: I32 = bx - ax
+    let dy: I32 = by - ay
+    let sq: I64 = (dx as I64) * (dx as I64) + (dy as I64) * (dy as I64)
+    let ln: I64 = hub_render_isqrt(sq)
+    when ln == (0 as I64):
+        *(out as *I32) = 0
+        *(ptr_add(out, 4) as *I32) = 0
+        return
+    let nx: I32 = (((0 as I64) - (dy as I64)) * (RENDER_SCALE as I64) / ln) as I32
+    let ny: I32 = ((dx as I64) * (RENDER_SCALE as I64) / ln) as I32
+    *(out as *I32) = nx
+    *(ptr_add(out, 4) as *I32) = ny
+    return
+# 带宽度的折线：整体构造左右等距线（miter 斜接接缝），再分解为三角形填充。
+# 自动检测首尾相接（首末点重合）作为闭合环处理接缝回绕；开放折线端点用单边法线。
+fn hub_render_thick_polyline(img: HubImage , pts: Ptr, n: I32, width: I32, c: HubColor) -> I32:
+    when n < 2 || pts == 0 as Ptr:
+        return -1
+    when width <= 1:
+        return hub_render_polyline(img, pts, n, c)
+    # 检测闭合：首尾点是否重合
+    let fx: I32 = *(pts as *I32)
+    let fy: I32 = *(ptr_add(pts, 4) as *I32)
+    let lx: I32 = *(ptr_add(pts, (n - 1) * 8) as *I32)
+    let ly: I32 = *(ptr_add(pts, (n - 1) * 8 + 4) as *I32)
+    let closed: I32 = 0
+    when fx == lx && fy == ly:
+        closed = 1
+    # 有效顶点数：闭合时末点与首点重合，去掉重复末点
+    let V: I32 = n
+    when closed == 1:
+        V = n - 1
+    when V < 2:
+        return -1
+    let half_w: I32 = width / 2
+    # 每顶点偏移缓冲（ox,oy）；nb 暂存入/出边法线 4 个 I32
+    let offs: Ptr = hub_calloc(V as U64, 8)
+    let nb: Ptr = hub_calloc(4 as U64, 4)
+    # 第一遍：逐顶点计算 miter 偏移
+    let i: I32 = 0
+    loop:
+        when i >= V:
+            break
+        let prev: I32 = i - 1
+        let next: I32 = i + 1
+        when prev < 0:
+            prev = prev + V
+        when next >= V:
+            next = next - V
+        let ax: I32 = *(ptr_add(pts, i * 8) as *I32)
+        let ay: I32 = *(ptr_add(pts, i * 8 + 4) as *I32)
+        let bx: I32 = *(ptr_add(pts, next * 8) as *I32)
+        let by: I32 = *(ptr_add(pts, next * 8 + 4) as *I32)
+        hub_render_edge_normal(ax, ay, bx, by, ptr_add(nb, 8))
+        let px: I32 = *(ptr_add(pts, prev * 8) as *I32)
+        let py: I32 = *(ptr_add(pts, prev * 8 + 4) as *I32)
+        hub_render_edge_normal(px, py, ax, ay, nb)
+        # 开放折线端点：缺失的一侧法线复制另一侧（退化为平头）
+        when closed == 0:
+            when i == 0:
+                *(nb as *I32) = *(ptr_add(nb, 8) as *I32)
+                *(ptr_add(nb, 4) as *I32) = *(ptr_add(nb, 12) as *I32)
+            when i == V - 1:
+                *(ptr_add(nb, 8) as *I32) = *(nb as *I32)
+                *(ptr_add(nb, 12) as *I32) = *(ptr_add(nb, 4) as *I32)
+        let nix: I32 = *(nb as *I32)
+        let niy: I32 = *(ptr_add(nb, 4) as *I32)
+        let nox: I32 = *(ptr_add(nb, 8) as *I32)
+        let noy: I32 = *(ptr_add(nb, 12) as *I32)
+        let mmx: I32 = nix + nox
+        let mmy: I32 = niy + noy
+        # denom = mm·nin = SCALE^2 * (1+cosθ)，∈[0, 2*SCALE^2]
+        let denom: I64 = (mmx as I64) * (nix as I64) + (mmy as I64) * (niy as I64)
+        # miter 长度限制：cosθ 下限 -0.75，防止折返处尖刺爆炸
+        let mind: I64 = (RENDER_SCALE as I64) * (RENDER_SCALE as I64) / (4 as I64)
+        when denom < mind:
+            denom = mind
+        let ox: I32 = ((mmx as I64) * (half_w as I64) * (RENDER_SCALE as I64) / denom) as I32
+        let oy: I32 = ((mmy as I64) * (half_w as I64) * (RENDER_SCALE as I64) / denom) as I32
+        *(ptr_add(offs, i * 8) as *I32) = ox
+        *(ptr_add(offs, i * 8 + 4) as *I32) = oy
+        i = i + 1
+    # 第二遍：左右轮廓条带分解为三角形填充
+    let E: I32 = V
+    when closed == 0:
+        E = V - 1
+    let k: I32 = 0
+    loop:
+        when k >= E:
+            break
+        let j: I32 = k + 1
+        when j >= V:
+            j = j - V
+        let ax2: I32 = *(ptr_add(pts, k * 8) as *I32)
+        let ay2: I32 = *(ptr_add(pts, k * 8 + 4) as *I32)
+        let oix: I32 = *(ptr_add(offs, k * 8) as *I32)
+        let oiy: I32 = *(ptr_add(offs, k * 8 + 4) as *I32)
+        let bx2: I32 = *(ptr_add(pts, j * 8) as *I32)
+        let by2: I32 = *(ptr_add(pts, j * 8 + 4) as *I32)
+        let ojx: I32 = *(ptr_add(offs, j * 8) as *I32)
+        let ojy: I32 = *(ptr_add(offs, j * 8 + 4) as *I32)
+        hub_render_trifill(img, ax2 + oix, ay2 + oiy, c, bx2 + ojx, by2 + ojy, c, bx2 - ojx, by2 - ojy, c)
+        hub_render_trifill(img, ax2 + oix, ay2 + oiy, c, bx2 - ojx, by2 - ojy, c, ax2 - oix, ay2 - oiy, c)
+        k = k + 1
+    hub_free(offs)
+    hub_free(nb)
+    return 0
+# -------------------------------------------------------------------
+# 六、通用多边形填充与描边（消费 hub_shape 生成的顶点流）
+# 顶点流约定：顺序环绕、隐式闭合（遍历时补 last→first 边），每顶点 8 字节 (x:I32,y:I32)。
+# -------------------------------------------------------------------
+# even-odd 扫描线填充：支持凹多边形与“桥接”孔洞（如圆环）；像素中心采样。
+# RGBA 走行内存直写（打包 U32），其他格式回退 put_pixel。
+fn hub_render_fill_polygon(img: HubImage , verts: Ptr, n: I32, c: HubColor) -> I32:
+    when n < 3 || verts == 0 as Ptr:
+        return -1
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let miny: I32 = 1000000000
+    let maxy: I32 = -1000000000
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let vy: I32 = *(ptr_add(verts, i * 8 + 4) as *I32)
+        when vy < miny:
+            miny = vy
+        when vy > maxy:
+            maxy = vy
+        i = i + 1
+    when maxy < 0 || miny >= h:
+        return 0
+    when miny < 0:
+        miny = 0
+    when maxy >= h:
+        maxy = h - 1
+    when RENDER_VP_ENABLED == 1:
+        when miny < RENDER_VP_Y0:
+            miny = RENDER_VP_Y0
+        when maxy > RENDER_VP_Y1:
+            maxy = RENDER_VP_Y1
+        when miny > maxy:
+            return 0
+    let xbuf: Ptr = hub_calloc((n + 1) as U64, 4)
+    let packed: U32 = (c.r as U32) | ((c.g as U32) << 8) | ((c.b as U32) << 16) | ((c.a as U32) << 24)
+    let is_rgba: I32 = 0
+    when img.format == HUB_IMG_FMT_RGBA:
+        is_rgba = 1
+    let y: I32 = miny
+    loop:
+        when y > maxy:
+            break
+        let ycen2: I32 = 2 * y + 1
+        let cnt: I32 = 0
+        i = 0
+        loop:
+            when i >= n:
+                break
+            let j: I32 = i + 1
+            when j >= n:
+                j = 0
+            let ya: I32 = *(ptr_add(verts, i * 8 + 4) as *I32)
+            let yb: I32 = *(ptr_add(verts, j * 8 + 4) as *I32)
+            when ya != yb:
+                let ya2: I32 = 2 * ya
+                let yb2: I32 = 2 * yb
+                when (ya2 <= ycen2 && ycen2 < yb2) || (yb2 <= ycen2 && ycen2 < ya2):
+                    let xa: I32 = *(ptr_add(verts, i * 8) as *I32)
+                    let xb: I32 = *(ptr_add(verts, j * 8) as *I32)
+                    let xq: I32 = 2 * xa + (ycen2 - 2 * ya) * (xb - xa) / (yb - ya)
+                    *(ptr_add(xbuf, cnt * 4) as *I32) = xq
+                    cnt = cnt + 1
+            
+            i = i + 1
+        # 插入排序 xbuf[0..cnt)
+        let a: I32 = 1
+        loop:
+            when a >= cnt:
+                break
+            let v: I32 = *(ptr_add(xbuf, a * 4) as *I32)
+            let b: I32 = a - 1
+            loop:
+                when b < 0:
+                    break
+                when *(ptr_add(xbuf, b * 4) as *I32) <= v:
+                    break
+                *(ptr_add(xbuf, (b + 1) * 4) as *I32) = *(ptr_add(xbuf, b * 4) as *I32)
+                b = b - 1
+            *(ptr_add(xbuf, (b + 1) * 4) as *I32) = v
+            a = a + 1
+        # even-odd 配对填充
+        let k: I32 = 0
+        loop:
+            when k + 1 >= cnt:
+                break
+            let xl2: I32 = *(ptr_add(xbuf, k * 4) as *I32)
+            let xr2: I32 = *(ptr_add(xbuf, (k + 1) * 4) as *I32)
+            let x0: I32 = xl2 / 2
+            let x1: I32 = (xr2 - 1) / 2
+            when x0 < 0:
+                x0 = 0
+            when x1 >= w:
+                x1 = w - 1
+            when RENDER_VP_ENABLED == 1:
+                when x0 < RENDER_VP_X0:
+                    x0 = RENDER_VP_X0
+                when x1 > RENDER_VP_X1:
+                    x1 = RENDER_VP_X1
+            when x0 <= x1:
+                when is_rgba == 1:
+                    let row: Ptr = hub_image_pixel(img, x0 as U32, y as U32)
+                    when row != 0 as Ptr:
+                        let xx: I32 = x0
+                        loop:
+                            when xx > x1:
+                                break
+                            hub_ptr_write_u32(row, packed)
+                            row = ptr_add(row, 4)
+                            xx = xx + 1
+                    
+                else:
+                    let xx2: I32 = x0
+                    loop:
+                        when xx2 > x1:
+                            break
+                        hub_render_put_pixel(img, xx2, y, c)
+                        xx2 = xx2 + 1
+            
+            k = k + 2
+        y = y + 1
+    hub_free(xbuf)
+    return 0
+# 多边形描边：构造闭合点列（追加首点），有宽度走等距线 thick_polyline（自动回绕），
+# 无宽度走 polyline。
+fn hub_render_stroke_polygon(img: HubImage , verts: Ptr, n: I32, width: I32, c: HubColor) -> I32:
+    when n < 2 || verts == 0 as Ptr:
+        return -1
+    let buf: Ptr = hub_calloc((n + 1) as U64, 8)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(buf, i * 8) as *I32) = *(ptr_add(verts, i * 8) as *I32)
+        *(ptr_add(buf, i * 8 + 4) as *I32) = *(ptr_add(verts, i * 8 + 4) as *I32)
+        i = i + 1
+    *(ptr_add(buf, n * 8) as *I32) = *(buf as *I32)
+    *(ptr_add(buf, n * 8 + 4) as *I32) = *(ptr_add(buf, 4) as *I32)
+    when width <= 1:
+        hub_render_polyline(img, buf, n + 1, c)
+    else:
+        hub_render_thick_polyline(img, buf, n + 1, width, c)
+    hub_free(buf)
+    return 0
+# -------------------------------------------------------------------
+# 七、nonzero winding 多轮廓填充（字形等）
+# 输入：pts 顶点流(按轮廓顺序), ends 每轮廓末点索引(累加式), n_contours 轮廓数。
+# 每轮廓独立闭合(ei→ei+1, 末→首)；扫描线交点带方向(+1上/-1下)，累计 winding≠0 则填。
+# RGBA 走行内存直写，其他格式回退 put_pixel。
+# -------------------------------------------------------------------
+fn hub_render_fill_path(img: HubImage , pts: Ptr, ends: Ptr, n_pts: I32, n_contours: I32, c: HubColor) -> I32:
+    when n_contours <= 0 || n_pts < 3 || pts == 0 as Ptr || ends == 0 as Ptr:
+        return -1
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let miny: I32 = 1000000000
+    let maxy: I32 = -1000000000
+    let s: I32 = 0
+    loop:
+        when s >= n_pts:
+            break
+        let vy: I32 = *(ptr_add(pts, s * 8 + 4) as *I32)
+        when vy < miny:
+            miny = vy
+        when vy > maxy:
+            maxy = vy
+        s = s + 1
+    when maxy < 0 || miny >= h:
+        return 0
+    when miny < 0:
+        miny = 0
+    when maxy >= h:
+        maxy = h - 1
+    when RENDER_VP_ENABLED == 1:
+        when miny < RENDER_VP_Y0:
+            miny = RENDER_VP_Y0
+        when maxy > RENDER_VP_Y1:
+            maxy = RENDER_VP_Y1
+        when miny > maxy:
+            return 0
+    let xbuf: Ptr = hub_calloc((n_pts + 1) as U64, 4)
+    let dbuf: Ptr = hub_calloc((n_pts + 1) as U64, 4)
+    let packed: U32 = (c.r as U32) | ((c.g as U32) << 8) | ((c.b as U32) << 16) | ((c.a as U32) << 24)
+    let is_rgba: I32 = 0
+    when img.format == HUB_IMG_FMT_RGBA:
+        is_rgba = 1
+    let y: I32 = miny
+    loop:
+        when y > maxy:
+            break
+        let ycen2: I32 = 2 * y + 1
+        let cnt: I32 = 0
+        let ci: I32 = 0
+        let cstart: I32 = 0
+        loop:
+            when ci >= n_contours:
+                break
+            let cend: I32 = *(ptr_add(ends, ci * 4) as *I32)
+            let ei: I32 = cstart
+            loop:
+                when ei > cend:
+                    break
+                let ej: I32 = ei + 1
+                when ej > cend:
+                    ej = cstart
+                let ya: I32 = *(ptr_add(pts, ei * 8 + 4) as *I32)
+                let yb: I32 = *(ptr_add(pts, ej * 8 + 4) as *I32)
+                when ya < yb:
+                    when (2 * ya) <= ycen2 && ycen2 < (2 * yb):
+                        let xa0: I32 = *(ptr_add(pts, ei * 8) as *I32)
+                        let xb0: I32 = *(ptr_add(pts, ej * 8) as *I32)
+                        *(ptr_add(xbuf, cnt * 4) as *I32) = 2 * xa0 + (ycen2 - 2 * ya) * (xb0 - xa0) / (yb - ya)
+                        *(ptr_add(dbuf, cnt * 4) as *I32) = 1
+                        cnt = cnt + 1
+                    
+                when ya > yb:
+                    when (2 * yb) <= ycen2 && ycen2 < (2 * ya):
+                        let xa1: I32 = *(ptr_add(pts, ei * 8) as *I32)
+                        let xb1: I32 = *(ptr_add(pts, ej * 8) as *I32)
+                        *(ptr_add(xbuf, cnt * 4) as *I32) = 2 * xa1 + (ycen2 - 2 * ya) * (xb1 - xa1) / (yb - ya)
+                        *(ptr_add(dbuf, cnt * 4) as *I32) = -1
+                        cnt = cnt + 1
+                    
+                ei = ei + 1
+            cstart = cend + 1
+            ci = ci + 1
+        # 插入排序（按 x，方向随 x 一起交换）
+        let a: I32 = 1
+        loop:
+            when a >= cnt:
+                break
+            let vx: I32 = *(ptr_add(xbuf, a * 4) as *I32)
+            let vd: I32 = *(ptr_add(dbuf, a * 4) as *I32)
+            let b: I32 = a - 1
+            loop:
+                when b < 0:
+                    break
+                when *(ptr_add(xbuf, b * 4) as *I32) <= vx:
+                    break
+                *(ptr_add(xbuf, (b + 1) * 4) as *I32) = *(ptr_add(xbuf, b * 4) as *I32)
+                *(ptr_add(dbuf, (b + 1) * 4) as *I32) = *(ptr_add(dbuf, b * 4) as *I32)
+                b = b - 1
+            *(ptr_add(xbuf, (b + 1) * 4) as *I32) = vx
+            *(ptr_add(dbuf, (b + 1) * 4) as *I32) = vd
+            a = a + 1
+        # 累计 winding，非零区间填充
+        let winding: I32 = 0
+        let k: I32 = 0
+        loop:
+            when k >= cnt:
+                break
+            winding = winding + (*(ptr_add(dbuf, k * 4) as *I32))
+            when k + 1 < cnt:
+                when winding != 0:
+                    let xl2: I32 = *(ptr_add(xbuf, k * 4) as *I32)
+                    let xr2: I32 = *(ptr_add(xbuf, (k + 1) * 4) as *I32)
+                    let x0: I32 = xl2 / 2
+                    let x1: I32 = (xr2 - 1) / 2
+                    when x0 < 0:
+                        x0 = 0
+                    when x1 >= w:
+                        x1 = w - 1
+                    when RENDER_VP_ENABLED == 1:
+                        when x0 < RENDER_VP_X0:
+                            x0 = RENDER_VP_X0
+                        when x1 > RENDER_VP_X1:
+                            x1 = RENDER_VP_X1
+                    when x0 <= x1:
+                        when is_rgba == 1:
+                            let row: Ptr = hub_image_pixel(img, x0 as U32, y as U32)
+                            when row != 0 as Ptr:
+                                let xx: I32 = x0
+                                loop:
+                                    when xx > x1:
+                                        break
+                                    hub_ptr_write_u32(row, packed)
+                                    row = ptr_add(row, 4)
+                                    xx = xx + 1
+                            
+                        else:
+                            let xx2: I32 = x0
+                            loop:
+                                when xx2 > x1:
+                                    break
+                                hub_render_put_pixel(img, xx2, y, c)
+                                xx2 = xx2 + 1
+                        
+            k = k + 1
+        y = y + 1
+    hub_free(xbuf)
+    hub_free(dbuf)
+    return 0

@@ -1,0 +1,378 @@
+# ================================================================
+# @title: MessagePack 编解码器
+# @layer: codec/data
+# @category: codec
+# @description: MessagePack ↔ IR 双向转换：nil/布尔/整数/浮点/字符串/二进制/映射/数组类型族，解码落点为 HubIrModel 信封（根 = MAP，数组 = SEQ，二进制 = RAW），编码自校验信封 tag 与根 kind；映射子链按到达序（= wire 序）往返，确定性契约 §10.6
+# @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, codec_registry.bs
+# @ai_keywords: hub, msgpack, 编解码, ir, 二进制, 数据格式
+# @usage: msgpack_decode(data, n) 返回 HubIrModel 信封（顶层非映射或失步返回 0）；msgpack_encode(model) 返回字节 HubSlice
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+let MP_SRC: Ptr = 0 as Ptr
+let MP_POS: I32 = 0
+let MP_LEN: I32 = 0
+let MP_FAIL: U8 = 0
+
+fn mp_u8() -> I32:
+    when MP_POS >= MP_LEN:
+        MP_FAIL = 1 as U8
+        return 0
+    let v: I32 = hub_ptr_read_u8(hub_ptr_add(MP_SRC, MP_POS)) as I32
+    MP_POS = MP_POS + 1
+    return v
+
+fn mp_u16() -> I32:
+    let hi: I32 = mp_u8()
+    let lo: I32 = mp_u8()
+    return hi * 256 + lo
+
+fn mp_u32() -> I32:
+    let a: I32 = mp_u8()
+    let b: I32 = mp_u8()
+    let c: I32 = mp_u8()
+    let d: I32 = mp_u8()
+    return a * 16777216 + b * 65536 + c * 256 + d
+
+# 大端 8 字节累加（U64 环绕算术保位型，规范 §11.3）
+fn mp_u64acc() -> U64:
+    let acc: U64 = 0
+    let k: I32 = 0
+    loop:
+        when k >= 8:
+            break
+        acc = acc * 256 + mp_u8() as U64
+        k = k + 1
+    return acc
+
+# 读 n 字节到堆串（以 0 结尾便于当字符串用；二进制由长度语义保证）
+fn mp_bytes(n: I32) -> Ptr:
+    when n < 0 || MP_POS + n > MP_LEN:
+        MP_FAIL = 1 as U8
+        return hub_calloc(1, 1)
+    let buf: Ptr = hub_calloc((n + 1) as U64, 1)
+    when n > 0:
+        hub_memcpy(buf, hub_ptr_add(MP_SRC, MP_POS), n as U64)
+    MP_POS = MP_POS + n
+    return buf
+
+fn mp_key_str(a: Ptr, h: U64) -> Ptr:
+    when h == 0 as U64:
+        return hub_calloc(1, 1)
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        return ir_text_of(a, h)
+    return hub_calloc(1, 1)
+
+# ----------------------------------------------------------------
+# 一、值解码：直接产出 IR 句柄；游标失步或未知类型置 MP_FAIL
+# ----------------------------------------------------------------
+
+fn mp_dec_value(a: Ptr) -> U64:
+    let b: I32 = mp_u8()
+    when MP_FAIL == 1:
+        return 0 as U64
+    # 正固定整数 0x00~0x7f / 负固定整数 0xe0~0xff
+    when b >= 0 && b <= 127:
+        return ir_int(a, b as I64)
+    when b >= 224:
+        return ir_int(a, (b - 256) as I64)
+    # fixmap 0x80~0x8f / fixarray 0x90~0x9f / fixstr 0xa0~0xbf
+    when b >= 128 && b <= 143:
+        return mp_dec_map(a, b - 128)
+    when b >= 144 && b <= 159:
+        return mp_dec_array(a, b - 144)
+    when b >= 160 && b <= 191:
+        return ir_text(a, mp_bytes(b - 160))
+    when b == 0xc0:
+        return ir_null(a)
+    when b == 0xc2:
+        return ir_bool(a, false)
+    when b == 0xc3:
+        return ir_bool(a, true)
+    # bin8/bin16/bin32 → RAW（长度语义携带任意字节含 NUL）
+    when b == 0xc4:
+        let n8: I32 = mp_u8()
+        return ir_raw_bytes(a, mp_bytes(n8), n8 as U32)
+    when b == 0xc5:
+        let n16: I32 = mp_u16()
+        return ir_raw_bytes(a, mp_bytes(n16), n16 as U32)
+    when b == 0xc6:
+        let n32: I32 = mp_u32()
+        return ir_raw_bytes(a, mp_bytes(n32), n32 as U32)
+    # float32：位型转 F32 后数值拓宽（旧版经 I64 截断的缺陷由 IR FLOAT kind 结构性消除）
+    when b == 0xca:
+        let raw: U32 = mp_u32() as U32
+        let f: F32 = raw as F32
+        return ir_float(a, f as F64)
+    when b == 0xcb:
+        let bits: I64 = mp_u64acc() as I64
+        let bp: Ptr = &bits as Ptr
+        return ir_float(a, *(bp as *F64))
+    when b == 0xcc:
+        return ir_int(a, mp_u8() as I64)
+    when b == 0xcd:
+        return ir_int(a, mp_u16() as I64)
+    when b == 0xce:
+        return ir_int(a, mp_u32() as I64)
+    when b == 0xd0:
+        # int8 (符号扩展)
+        let n0: I32 = mp_u8()
+        when n0 >= 128:
+            n0 = n0 - 256
+        return ir_int(a, n0 as I64)
+    when b == 0xd1:
+        let n1: I32 = mp_u16()
+        when n1 >= 32768:
+            n1 = n1 - 65536
+        return ir_int(a, n1 as I64)
+    when b == 0xd2:
+        return ir_int(a, mp_u32() as I64)
+    when b == 0xd3:
+        # int64: 8 字节大端累加，按位转 I64 [规范 §11.3]
+        return ir_int(a, mp_u64acc() as I64)
+    # str8/str16/str32
+    when b == 0xd9:
+        return ir_text(a, mp_bytes(mp_u8()))
+    when b == 0xda:
+        return ir_text(a, mp_bytes(mp_u16()))
+    when b == 0xdb:
+        return ir_text(a, mp_bytes(mp_u32()))
+    # 数组 16/32 位长度头
+    when b == 0xdc:
+        return mp_dec_array(a, mp_u16())
+    when b == 0xdd:
+        return mp_dec_array(a, mp_u32())
+    # 映射 16/32 位长度头
+    when b == 0xde:
+        return mp_dec_map(a, mp_u16())
+    when b == 0xdf:
+        return mp_dec_map(a, mp_u32())
+    # ext 与其余未知类型：载荷宽度不识别，续读必失步——判失败
+    MP_FAIL = 1 as U8
+    return 0 as U64
+
+# 映射解码：n 为键值对数 → MAP 子链（PAIR 按到达序）
+fn mp_dec_map(a: Ptr, n: I32) -> U64:
+    let m: U64 = ir_map(a)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let kh: U64 = mp_dec_value(a)
+        let key: Ptr = mp_key_str(a, kh)
+        let vh: U64 = mp_dec_value(a)
+        when MP_FAIL == 1:
+            return 0 as U64
+        let pr: U64 = ir_pair(a, key, vh)
+        ir_append_child(a, m, pr)
+        i = i + 1
+    return m
+
+# 数组解码：n 为元素数 → SEQ 子链
+fn mp_dec_array(a: Ptr, n: I32) -> U64:
+    let s: U64 = ir_seq(a)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let vh: U64 = mp_dec_value(a)
+        when MP_FAIL == 1:
+            return 0 as U64
+        ir_append_child(a, s, vh)
+        i = i + 1
+    return s
+
+# ----------------------------------------------------------------
+# 二、解码入口：顶层必须为映射 → HubIrModel 信封
+# ----------------------------------------------------------------
+
+fn msgpack_decode(data: Ptr, n: I32) -> Ptr:
+    MP_SRC = data
+    MP_POS = 0
+    MP_LEN = n
+    MP_FAIL = 0 as U8
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = mp_dec_value(a)
+    when MP_FAIL == 1 || root == 0 as U64 || ir_kind(a, root) != IR_KIND_MAP:
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, root)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 三、编码：HubIrModel → MessagePack
+# ----------------------------------------------------------------
+
+fn mp_w(out: HubSlice, byte: U8):
+    slice_wbyte(out, byte as I32)
+
+fn mp_wn(out: HubSlice, s: Ptr, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+fn mp_wh(out: HubSlice, v: I32):
+    mp_w(out, (v / 256) as U8)
+    mp_w(out, (v - v / 256 * 256) as U8)
+
+fn mp_w32be(out: HubSlice, v: I32):
+    mp_w(out, (v / 16777216) as U8)
+    mp_w(out, (v / 65536 - v / 16777216 * 256) as U8)
+    mp_w(out, (v / 256 - v / 65536 * 256) as U8)
+    mp_w(out, (v - v / 256 * 256) as U8)
+
+# I64 位型按大端 8 字节直写（逐字节模 256 提取，符号无关）
+fn mp_w64be(out: HubSlice, v: I64):
+    let sh: I32 = 56
+    loop:
+        when sh < 0:
+            return
+        let t: I64 = v >> sh    # 算术移位保位串 (规范 §11.3)
+        let r: I64 = t - t / 256 * 256
+        when r < 0:
+            r = r + 256
+        mp_w(out, r as U8)
+        sh = sh - 8
+
+fn mp_wstr(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    when n <= 31:
+        mp_w(out, (160 + n) as U8)
+    else when n <= 255:
+        mp_w(out, 0xd9)
+        mp_w(out, n as U8)
+    else when n <= 65535:
+        mp_w(out, 0xda)
+        mp_wh(out, n)
+    else:
+        mp_w(out, 0xdb)
+        mp_w32be(out, n)
+    mp_wn(out, s, n)
+
+# 二进制（RAW 载荷）→ bin 族
+fn mp_wbin(out: HubSlice, s: Ptr, n: I32):
+    when s == 0:
+        return
+    when n <= 255:
+        mp_w(out, 0xc4)
+        mp_w(out, n as U8)
+    else when n <= 65535:
+        mp_w(out, 0xc5)
+        mp_wh(out, n)
+    else:
+        mp_w(out, 0xc6)
+        mp_w32be(out, n)
+    mp_wn(out, s, n)
+
+fn mp_wint(out: HubSlice, v: I64):
+    when v >= 0 && v <= 127:
+        mp_w(out, v as U8)
+        return
+    when v < 0 && v >= -32:
+        mp_w(out, (v + 256) as U8)
+        return
+    mp_w(out, 0xd3)   # int64
+    mp_w64be(out, v)
+
+# MAP/SEQ 长度头
+fn mp_wmap_h(out: HubSlice, n: I32):
+    when n <= 15:
+        mp_w(out, (128 + n) as U8)
+    else when n <= 65535:
+        mp_w(out, 0xde)
+        mp_wh(out, n)
+    else:
+        mp_w(out, 0xdf)
+        mp_w32be(out, n)
+
+fn mp_wseq_h(out: HubSlice, n: I32):
+    when n <= 15:
+        mp_w(out, (144 + n) as U8)
+    else when n <= 65535:
+        mp_w(out, 0xdc)
+        mp_wh(out, n)
+    else:
+        mp_w(out, 0xdd)
+        mp_w32be(out, n)
+
+fn mp_enc_map(out: HubSlice, a: Ptr, h: U64):
+    let n: I32 = ir_child_count(a, h) as I32
+    mp_wmap_h(out, n)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, h, i)
+        let kh: U64 = ir_child_at(a, pr, 0)
+        let vh: U64 = ir_child_at(a, pr, 1)
+        when ir_kind(a, pr) == IR_KIND_PAIR && vh != 0 as U64 && ir_kind(a, kh) == IR_KIND_TEXT:
+            mp_wstr(out, ir_text_of(a, kh))
+            mp_enc_node(out, a, vh)
+        i = i + 1
+    return
+
+fn mp_enc_seq(out: HubSlice, a: Ptr, h: U64):
+    let n: I32 = ir_child_count(a, h) as I32
+    mp_wseq_h(out, n)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        mp_enc_node(out, a, ir_child_at(a, h, i))
+        i = i + 1
+    return
+
+# IR kind → msgpack 类型族；未知 kind 跳过（退化规则）
+fn mp_enc_node(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT:
+        mp_wstr(out, ir_text_of(a, h))
+    else when k == IR_KIND_RAW:
+        mp_wbin(out, ir_text_of(a, h), ir_len_of(a, h) as I32)
+    else when k == IR_KIND_INT:
+        mp_wint(out, ir_int_of(a, h))
+    else when k == IR_KIND_FLOAT:
+        let fv: F64 = ir_float_of(a, h)
+        let bp: Ptr = &fv as Ptr
+        mp_w(out, 0xcb)
+        mp_w64be(out, *(bp as *I64))
+    else when k == IR_KIND_BOOL:
+        when ir_bool_of(a, h) == 1:
+            mp_w(out, 0xc3)
+        else:
+            mp_w(out, 0xc2)
+    else when k == IR_KIND_NULL:
+        mp_w(out, 0xc0)
+    else when k == IR_KIND_MAP:
+        mp_enc_map(out, a, h)
+    else when k == IR_KIND_SEQ:
+        mp_enc_seq(out, a, h)
+    else:
+        return
+    return
+
+fn msgpack_encode(model: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when model == 0:
+        return out
+    when *(model as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return out
+    mp_enc_map(out, a, root)
+    return out
+
+fn msgpack_codec() -> Codec:
+    return codec_create("msgpack", "msgpack", "msgpack", msgpack_decode, msgpack_encode)

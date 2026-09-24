@@ -1,0 +1,626 @@
+# ================================================================
+# @title: llm_provider — OpenAI 兼容请求装配与响应解析
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 MsgLog 与工具注册表序列化为 chat/completions 请求体，把响应体解析为 LlmResponse（文本 + tool_calls 链 + 回填用数组文本 + 用量）；传输一律经 LlmTransportOps 行，本模块不认识 socket
+# @related: L6-app/agent/llm/llm_transport.bs, L6-app/agent/llm/transport_http.bs, L6-app/agent/msg_log.bs, L6-app/agent/agent_tool.bs, L4-domain/codec/document/json.bs, L2-structure/hub_ir.bs
+# @ai_keywords: llm, provider, openai, chat/completions, tool_calls, 请求装配, 响应解析, finish_reason, usage, agent
+# @usage: llm_chat(req) 一发一收；llm_response_tool_calls(r) 取调用链交给 tool_guard_invoke
+# @complexity: medium
+# ================================================================
+#
+# 为什么请求体走 IR 而不是拼字符串：消息内容里必然出现引号、反斜杠与换行，
+# 手写转义是这类系统最常见的静默损坏点（一个漏转义 = 整轮 JSON 无效）。
+# ir_* + json_encode 已经把转义交给九个编解码器共同验证过的路径，
+# 只有两处例外用 RAW 原样嵌入：parameters（必须是对象而非字符串）与
+# assistant 的 tool_calls 回填（必须是数组而非被转义的字符串，且此处不再重编码）。
+#
+# 温度用百分度整数（temperature_centi=70 → 0.70）表达：本语言到 C 的浮点字段
+# 转换未被验证过，而端点只要求一个小数，不值得为它开一条未知路径。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/agent_tool.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+
+# ----------------------------------------------------------------
+# 一、形状
+# ----------------------------------------------------------------
+
+const FIN_NONE:   U8 = 0
+const FIN_STOP:   U8 = 1
+const FIN_TOOL:   U8 = 2
+const FIN_LENGTH: U8 = 3
+const FIN_ERR:    U8 = 4
+
+const CHOICE_SKIP:    U8 = 0   # 不声明 tools（少数端点带 tools 就报错）
+const CHOICE_AUTO:    U8 = 1
+const CHOICE_REQUIRED: U8 = 2
+
+# 工具调用一步（载体视图，链由 LlmResponse 拥有）
+view ToolCallView:
+    id:        Ptr @ 0
+    name:      Ptr @ 8
+    arguments: Ptr @ 16                          # 内层 JSON 文本，未展开
+    next:      Ptr @ 24
+
+const TOOL_CALL_VIEW_SIZE = 32
+
+view LlmRequest:
+    header: HubHeader @ 0                        # type = HUB_LLM_REQUEST
+    model:     Ptr @ 32
+    transport: Ptr @ 40                          # 传输名，经 llm_transport_find_ops
+    endpoint:  Ptr @ 48                          # -> LlmEndpoint
+    messages:  Ptr @ 56                          # -> MsgLog
+    max_tokens: I32 @ 64
+    temperature_centi: I32 @ 68                  # 0 = 不发送该字段
+    stream: U8 @ 72                              # P1 恒 0：传输只接定长响应
+    tool_choice: U8 @ 73
+
+const LLM_REQUEST_SIZE = 80
+
+view LlmResponse:
+    header: HubHeader @ 0                        # type = HUB_LLM_RESPONSE
+    content:        Ptr @ 32                     # Tier-2，响应拥有
+    tool_calls:     Ptr @ 40                     # -> ToolCallView 链
+    tool_calls_raw: Ptr @ 48                     # 回填用数组文本（见 __llm_raw_of：结构已规范化，arguments 逐字节保留）
+    finish: U8 @ 56
+    err: I32 @ 60
+    err_msg: Ptr @ 64                            # Tier-2 诊断，可直接回灌模型
+    prompt_tok: I32 @ 72
+    compl_tok: I32 @ 76
+
+const LLM_RESPONSE_SIZE = 80
+
+# ----------------------------------------------------------------
+# 二、请求构造与释放
+# ----------------------------------------------------------------
+
+fn llm_request_new(model: Ptr, transport: Ptr, endpoint: Ptr, messages: Ptr) -> Ptr:
+    when model == 0 || transport == 0 || endpoint == 0 || messages == 0:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(LLM_REQUEST_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    *(p as *LlmRequest) = LlmRequest { header: hub_header_create(HUB_LLM_REQUEST, LLM_REQUEST_SIZE as U32), model: tool_heap_dup_text(model), transport: tool_heap_dup_text(transport), endpoint: endpoint, messages: messages, max_tokens: 0, temperature_centi: 0, stream: 0, tool_choice: CHOICE_AUTO }
+    return p
+
+fn llm_request_set_limits(req: Ptr, max_tokens: I32, temperature_centi: I32, tool_choice: U8):
+    when req == 0:
+        return
+    let v: LlmRequest = *(req as *LlmRequest)
+    v.max_tokens = max_tokens
+    v.temperature_centi = temperature_centi
+    v.tool_choice = tool_choice
+    *(req as *LlmRequest) = v
+    return
+
+fn llm_request_free(req: Ptr):
+    when req == 0:
+        return
+    let v: LlmRequest = *(req as *LlmRequest)
+    tool_heap_free(v.model)
+    tool_heap_free(v.transport)
+    tool_heap_free(req)
+    return
+
+# endpoint 由调用方持有，请求与响应都不复制它（生命周期由会话层保证）
+fn llm_endpoint_new(host: Ptr, port: I32, path: Ptr, auth: Ptr) -> Ptr:
+    when host == 0 || path == 0 || port <= 0:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(LLM_ENDPOINT_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    *(p as *LlmEndpoint) = LlmEndpoint { host: tool_heap_dup_text(host), path: tool_heap_dup_text(path), auth: tool_heap_dup_text(auth), port: port, tls: LLM_TLS_NO }
+    return p
+
+fn llm_endpoint_free(ep: Ptr):
+    when ep == 0:
+        return
+    let v: LlmEndpoint = *(ep as *LlmEndpoint)
+    tool_heap_free(v.host)
+    tool_heap_free(v.path)
+    tool_heap_free(v.auth)
+    tool_heap_free(ep)
+    return
+
+# ----------------------------------------------------------------
+# 三、IR 装配小段
+# MAP 的子代必须是 PAIR（ir_pair 造），SEQ 的子代直接挂值节点。
+# ir_text/ir_raw 都不复制字符串，故源串在本函数返回前必须一直有效。
+# ----------------------------------------------------------------
+
+fn __llm_put_text(a: Ptr, m: U64, key: Ptr, val: Ptr):
+    let v: U64 = ir_text(a, val)
+    let pr: U64 = ir_pair(a, key, v)
+    ir_append_child(a, m, pr)
+    return
+
+fn __llm_put_raw(a: Ptr, m: U64, key: Ptr, val: Ptr):
+    let v: U64 = ir_raw(a, val)
+    let pr: U64 = ir_pair(a, key, v)
+    ir_append_child(a, m, pr)
+    return
+
+fn __llm_put_int(a: Ptr, m: U64, key: Ptr, val: I64):
+    let v: U64 = ir_int(a, val)
+    let pr: U64 = ir_pair(a, key, v)
+    ir_append_child(a, m, pr)
+    return
+
+fn __llm_text_or_empty(s: Ptr) -> Ptr:
+    when s == 0:
+        return "" as Ptr
+    return s
+
+# 百分度 → "0.70" 形态的 RAW 文本（避开未验证的整型到浮点转换）
+fn __llm_temp_text(centi: I32) -> Ptr:
+    when centi <= 0:
+        return 0 as Ptr
+    return hub_format("%d.%02d" as Ptr, centi / 100, centi % 100) as Ptr
+
+fn __llm_role_str(role: U8) -> Ptr:
+    when role == MSG_ROLE_SYSTEM:
+        return "system" as Ptr
+    when role == MSG_ROLE_USER:
+        return "user" as Ptr
+    when role == MSG_ROLE_ASSISTANT:
+        return "assistant" as Ptr
+    return "tool" as Ptr
+
+# 默认参数对象：BS 里 JSON Schema 常为空，但上游要求 parameters 是对象，
+# 给空对象而不是省字段 —— 缺字段在部分端点是 400。
+const LLM_EMPTY_SCHEMA = "{\"type\":\"object\",\"properties\":{}}"
+
+# ----------------------------------------------------------------
+# 四、请求体序列化
+# ----------------------------------------------------------------
+
+fn llm_req_serialize(req: Ptr) -> Ptr:
+    when req == 0:
+        return 0 as Ptr
+    let v: LlmRequest = *(req as *LlmRequest)
+    let a: Ptr = ir_arena_create(64)
+    when a == 0:
+        return 0 as Ptr
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    __llm_put_text(a, root, "model" as Ptr, v.model)
+    __llm_put_messages(a, root, v.messages)
+    __llm_put_tools(a, root)
+    when v.tool_choice != CHOICE_SKIP:
+        when v.tool_choice == CHOICE_REQUIRED:
+            __llm_put_text(a, root, "tool_choice" as Ptr, "required" as Ptr)
+        else:
+            __llm_put_text(a, root, "tool_choice" as Ptr, "auto" as Ptr)
+    when v.max_tokens > 0:
+        __llm_put_int(a, root, "max_tokens" as Ptr, v.max_tokens as I64)
+    let tval: Ptr = __llm_temp_text(v.temperature_centi)
+    when tval != 0:
+        __llm_put_raw(a, root, "temperature" as Ptr, tval)
+    __llm_put_bool(a, root, "stream" as Ptr, false)
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        return 0 as Ptr
+    let sl: HubSlice = json_encode(m)
+    let n: I32 = slice_len(sl)
+    let out: Ptr = tool_heap_zero(n + 1)
+    when out == 0:
+        return 0 as Ptr
+    when n > 0:
+        ptr_memcpy(out, sl.data, n as U64)
+    slice_free(sl)
+    ir_model_free(m)
+    return out
+
+fn __llm_put_bool(a: Ptr, m: U64, key: Ptr, val: Bool):
+    let v: U64 = ir_bool(a, val)
+    let pr: U64 = ir_pair(a, key, v)
+    ir_append_child(a, m, pr)
+    return
+
+fn __llm_put_messages(a: Ptr, root: U64, log: Ptr):
+    let seq: U64 = ir_seq(a)
+    let pr: U64 = ir_pair(a, "messages" as Ptr, seq)
+    ir_append_child(a, root, pr)
+    let cur: Ptr = msg_log_head(log)
+    loop:
+        when cur == 0:
+            break
+        let rec: MsgRecord = *(cur as *MsgRecord)
+        let m: U64 = ir_map(a)
+        ir_append_child(a, seq, m)
+        __llm_put_text(a, m, "role" as Ptr, __llm_role_str(rec.role))
+        when rec.content != 0:
+            __llm_put_text(a, m, "content" as Ptr, rec.content)
+        else:
+            __llm_put_text(a, m, "content" as Ptr, "" as Ptr)
+        when rec.role == MSG_ROLE_TOOL && rec.tool_call_id != 0:
+            __llm_put_text(a, m, "tool_call_id" as Ptr, rec.tool_call_id)
+        # assistant 的调用数组整段 RAW 回贴：解析层已定稿过一次，此处再编码一次就会
+        # 动 arguments 里的引号转义，模型便认不出自己调过什么
+        when rec.role == MSG_ROLE_ASSISTANT && rec.tool_calls != 0:
+            __llm_put_raw(a, m, "tool_calls" as Ptr, rec.tool_calls)
+        cur = rec.next
+    return
+
+# 广告位 = 注册表里启用的工具全集，**按名升序**。
+# 注册表是头插链，顺序会随注册次序翻转；提示词里工具数组的顺序影响前缀缓存命中，
+# 也影响人审 diff 的可读性，故在此定序（P5 的按画像筛除等有了消费者再加参数）。
+fn __llm_put_tools(a: Ptr, root: U64):
+    let seq: U64 = ir_seq(a)
+    let pr: U64 = ir_pair(a, "tools" as Ptr, seq)
+    ir_append_child(a, root, pr)
+    let rows: Ptr = ptr_calloc(AGENT_TOOL_MAX as U64, 8 as U64)
+    when rows == 0:
+        return
+    let n: I32 = 0
+    let cur: Ptr = agent_tool_head()
+    loop:
+        when cur == 0:
+            break
+        when agent_tool_row_enabled(cur) != TOOL_OFF:
+            n = __llm_row_insert(rows, n, cur)
+        cur = agent_tool_row_next(cur)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        __llm_put_one_tool(a, seq, *(ptr_add(rows, i * 8) as *Ptr))
+        i = i + 1
+    ptr_free(rows)
+    return
+
+# 插入排序：同名不可能（注册表已查重），故比较即严格序
+fn __llm_row_insert(rows: Ptr, n: I32, row: Ptr) -> I32:
+    let j: I32 = n
+    loop:
+        when j <= 0:
+            break
+        let prev: Ptr = *(ptr_add(rows, (j - 1) * 8) as *Ptr)
+        when hub_strcmp(agent_tool_row_name(prev), agent_tool_row_name(row)) <= 0:
+            break
+        *(ptr_add(rows, j * 8) as *Ptr) = prev
+        j = j - 1
+    *(ptr_add(rows, j * 8) as *Ptr) = row
+    return n + 1
+
+fn __llm_put_one_tool(a: Ptr, seq: U64, row: Ptr):
+    when row == 0:
+        return
+    let item: U64 = ir_map(a)
+    ir_append_child(a, seq, item)
+    __llm_put_text(a, item, "type" as Ptr, "function" as Ptr)
+    let fnh: U64 = ir_map(a)
+    let fpr: U64 = ir_pair(a, "function" as Ptr, fnh)
+    ir_append_child(a, item, fpr)
+    __llm_put_text(a, fnh, "name" as Ptr, agent_tool_row_name(row))
+    __llm_put_text(a, fnh, "description" as Ptr, __llm_text_or_empty(agent_tool_row_description(row)))
+    let sch: Ptr = agent_tool_row_schema(row)
+    when sch == 0:
+        sch = LLM_EMPTY_SCHEMA as Ptr
+    __llm_put_raw(a, fnh, "parameters" as Ptr, sch)
+    return
+
+# ----------------------------------------------------------------
+# 五、响应解析
+# ----------------------------------------------------------------
+
+fn llm_response_new() -> Ptr:
+    let p: Ptr = tool_heap_zero(LLM_RESPONSE_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    *(p as *LlmResponse) = LlmResponse { header: hub_header_create(HUB_LLM_RESPONSE, LLM_RESPONSE_SIZE as U32), content: 0 as Ptr, tool_calls: 0 as Ptr, tool_calls_raw: 0 as Ptr, finish: FIN_NONE, err: 0, err_msg: 0 as Ptr, prompt_tok: 0, compl_tok: 0 }
+    return p
+
+fn llm_response_free(r: Ptr):
+    when r == 0:
+        return
+    let v: LlmResponse = *(r as *LlmResponse)
+    tool_heap_free(v.content)
+    tool_heap_free(v.tool_calls_raw)
+    tool_heap_free(v.err_msg)
+    __llm_calls_free(v.tool_calls)
+    tool_heap_free(r)
+    return
+
+fn __llm_calls_free(head: Ptr):
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            break
+        let c: ToolCallView = *(cur as *ToolCallView)
+        let nxt: Ptr = c.next
+        tool_heap_free(c.id)
+        tool_heap_free(c.name)
+        tool_heap_free(c.arguments)
+        tool_heap_free(cur)
+        cur = nxt
+    return
+
+# 把 arena 里的子树重编码成文本并落 Tier-2，作为下一轮回填用的数组文本。
+# 这里承诺的是**语义保真**而非字节保真：数组结构按本地规范重排（键序、空白），
+# 但 arguments 作为不透明字符串逐字节保留 —— 模型认的就是这段文本，故足够。
+# 根节点临时改写再复位：模型是同一份 arena 的薄壳，不复制节点。
+fn __llm_raw_of(a: Ptr, h: U64) -> Ptr:
+    when a == 0 || h == 0:
+        return 0 as Ptr
+    let saved: U64 = ir_get_root(a)
+    ir_set_root(a, h)
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        ir_set_root(a, saved)
+        return 0 as Ptr
+    let sl: HubSlice = json_encode(m)
+    let n: I32 = slice_len(sl)
+    let out: Ptr = tool_heap_zero(n + 1)
+    when out != 0 && n > 0:
+        ptr_memcpy(out, sl.data, n as U64)
+    slice_free(sl)
+    ir_model_free(m)
+    ir_set_root(a, saved)
+    return out
+
+fn llm_resp_parse(body: Ptr) -> Ptr:
+    let resp: Ptr = llm_response_new()
+    when resp == 0:
+        return 0 as Ptr
+    when body == 0 || hub_strlen(body) == 0:
+        llm_response_set_err(resp, LLM_ERR_EMPTY, "上游响应为空" as Ptr)
+        return resp
+    let m: Ptr = json_decode(body, hub_strlen(body))
+    when m == 0:
+        llm_response_set_err(resp, LLM_ERR_PARSE, "上游响应不是合法 JSON 对象（多半是被截断或端点返回了 HTML）" as Ptr)
+        return resp
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let choices: U64 = ir_map_find(a, root, "choices" as Ptr)
+    when choices == 0 || ir_kind(a, choices) != IR_KIND_SEQ || ir_child_count(a, choices) == 0:
+        llm_response_set_err(resp, LLM_ERR_PARSE, "响应缺 choices 或为空数组（端点没产出任何补全）" as Ptr)
+        ir_model_free(m)
+        return resp
+    let first: U64 = ir_child_at(a, choices, 0)
+    let msg: U64 = ir_map_find(a, first, "message" as Ptr)
+    when msg == 0:
+        llm_response_set_err(resp, LLM_ERR_PARSE, "choices[0] 里没有 message 字段" as Ptr)
+        ir_model_free(m)
+        return resp
+    let txt: U64 = ir_map_find(a, msg, "content" as Ptr)
+    when txt != 0:
+        let s: Ptr = ir_text_of(a, txt)
+        when s != 0:
+            let v: LlmResponse = *(resp as *LlmResponse)
+            v.content = tool_heap_dup_text(s)
+            *(resp as *LlmResponse) = v
+    let calls: U64 = ir_map_find(a, msg, "tool_calls" as Ptr)
+    when calls != 0 && ir_kind(a, calls) == IR_KIND_SEQ:
+        __llm_read_calls(a, resp, calls)
+    let fin: U64 = ir_map_find(a, first, "finish_reason" as Ptr)
+    __llm_read_finish(a, resp, fin)
+    __llm_read_usage(a, resp, ir_map_find(a, root, "usage" as Ptr))
+    ir_model_free(m)
+    return resp
+
+fn __llm_read_calls(a: Ptr, resp: Ptr, seq: U64) -> I32:
+    let n: I32 = ir_child_count(a, seq) as I32
+    when n == 0:
+        return 0
+    let raw: Ptr = __llm_raw_of(a, seq)
+    let head: Ptr = 0 as Ptr
+    let tail: Ptr = 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let item: U64 = ir_child_at(a, seq, i)
+        let fnh: U64 = ir_map_find(a, item, "function" as Ptr)
+        when fnh != 0:
+            let node: Ptr = tool_heap_zero(TOOL_CALL_VIEW_SIZE)
+            when node == 0:
+                break
+            let nm: Ptr = ir_text_of(a, ir_map_find(a, fnh, "name" as Ptr))
+            let ar: Ptr = ir_text_of(a, ir_map_find(a, fnh, "arguments" as Ptr))
+            let id: Ptr = ir_text_of(a, ir_map_find(a, item, "id" as Ptr))
+            *(node as *ToolCallView) = ToolCallView { id: tool_heap_dup_text(id), name: tool_heap_dup_text(nm), arguments: tool_heap_dup_text(ar), next: 0 as Ptr }
+            when head == 0:
+                head = node
+                tail = node
+            else:
+                let tv: ToolCallView = *(tail as *ToolCallView)
+                tv.next = node
+                *(tail as *ToolCallView) = tv
+                tail = node
+        i = i + 1
+    let v: LlmResponse = *(resp as *LlmResponse)
+    v.tool_calls = head
+    v.tool_calls_raw = raw
+    when head != 0:
+        v.finish = FIN_TOOL
+    *(resp as *LlmResponse) = v
+    return 0
+
+fn __llm_read_finish(a: Ptr, resp: Ptr, h: U64):
+    when h == 0:
+        return
+    let s: Ptr = ir_text_of(a, h)
+    when s == 0:
+        return
+    let v: LlmResponse = *(resp as *LlmResponse)
+    when hub_str_eq(s, "tool_calls" as Ptr) == true:
+        v.finish = FIN_TOOL
+    else:
+        when hub_str_eq(s, "length" as Ptr) == true:
+            v.finish = FIN_LENGTH
+        else:
+            v.finish = FIN_STOP
+    *(resp as *LlmResponse) = v
+    return
+
+fn __llm_read_usage(a: Ptr, resp: Ptr, h: U64):
+    when h == 0:
+        return
+    let v: LlmResponse = *(resp as *LlmResponse)
+    v.prompt_tok = ir_int_of(a, ir_map_find(a, h, "prompt_tokens" as Ptr)) as I32
+    v.compl_tok = ir_int_of(a, ir_map_find(a, h, "completion_tokens" as Ptr)) as I32
+    *(resp as *LlmResponse) = v
+    return
+
+fn llm_response_set_err(resp: Ptr, code: I32, msg: Ptr):
+    when resp == 0:
+        return
+    let v: LlmResponse = *(resp as *LlmResponse)
+    v.err = code
+    v.finish = FIN_ERR
+    tool_heap_free(v.err_msg)
+    v.err_msg = tool_heap_dup_text(msg)
+    *(resp as *LlmResponse) = v
+    return
+
+# ----------------------------------------------------------------
+# 六、读侧访问器（响应字段不外露，理由同 agent_tool_row_*：字段表达式编译不过）
+# ----------------------------------------------------------------
+
+fn llm_response_err(r: Ptr) -> I32:
+    when r == 0:
+        return LLM_ERR_ROW
+    let v: LlmResponse = *(r as *LlmResponse)
+    return v.err
+
+fn llm_response_finish(r: Ptr) -> U8:
+    when r == 0:
+        return FIN_ERR
+    let v: LlmResponse = *(r as *LlmResponse)
+    return v.finish
+
+fn llm_response_content(r: Ptr) -> Ptr:
+    when r == 0:
+        return 0 as Ptr
+    let v: LlmResponse = *(r as *LlmResponse)
+    return v.content
+
+fn llm_response_tool_calls(r: Ptr) -> Ptr:
+    when r == 0:
+        return 0 as Ptr
+    let v: LlmResponse = *(r as *LlmResponse)
+    return v.tool_calls
+
+fn llm_response_tool_calls_raw(r: Ptr) -> Ptr:
+    when r == 0:
+        return 0 as Ptr
+    let v: LlmResponse = *(r as *LlmResponse)
+    return v.tool_calls_raw
+
+fn llm_response_msg(r: Ptr) -> Ptr:
+    when r == 0:
+        return 0 as Ptr
+    let v: LlmResponse = *(r as *LlmResponse)
+    return v.err_msg
+
+fn llm_response_tokens(r: Ptr) -> I32:
+    when r == 0:
+        return 0
+    let v: LlmResponse = *(r as *LlmResponse)
+    return v.prompt_tok + v.compl_tok
+
+fn llm_toolcall_next(c: Ptr) -> Ptr:
+    when c == 0:
+        return 0 as Ptr
+    let v: ToolCallView = *(c as *ToolCallView)
+    return v.next
+
+fn llm_toolcall_id(c: Ptr) -> Ptr:
+    when c == 0:
+        return 0 as Ptr
+    let v: ToolCallView = *(c as *ToolCallView)
+    return v.id
+
+fn llm_toolcall_name(c: Ptr) -> Ptr:
+    when c == 0:
+        return 0 as Ptr
+    let v: ToolCallView = *(c as *ToolCallView)
+    return v.name
+
+fn llm_toolcall_arguments(c: Ptr) -> Ptr:
+    when c == 0:
+        return 0 as Ptr
+    let v: ToolCallView = *(c as *ToolCallView)
+    return v.arguments
+
+# ----------------------------------------------------------------
+# 七、一轮对话：查传输行 → open → exchange → parse → close
+# 传输错误与解析错误都收敛成 LlmResponse{err, err_msg}，调用方只看一处。
+# ----------------------------------------------------------------
+
+fn llm_chat(req: Ptr) -> Ptr:
+    when req == 0:
+        return 0 as Ptr
+    let v: LlmRequest = *(req as *LlmRequest)
+    let resp: Ptr = llm_response_new()
+    when resp == 0:
+        return 0 as Ptr
+    let row: Ptr = llm_transport_find_ops(v.transport)
+    when row == 0:
+        llm_response_set_err(resp, LLM_ERR_TRANSPORT, hub_format("传输 %s 未注册（llm_transport_register 未挂载）" as Ptr, v.transport) as Ptr)
+        return resp
+    let body: Ptr = llm_req_serialize(req)
+    when body == 0:
+        llm_response_set_err(resp, LLM_ERR_PARSE, "请求体装配失败" as Ptr)
+        return resp
+    let conn: Ptr = llm_transport_row_open(row, v.endpoint)
+    when conn == 0:
+        tool_heap_free(body)
+        llm_response_set_err(resp, LLM_ERR_OPEN, hub_format("无法连接传输 %s 指向的端点（端口未监听或被防火墙拦）" as Ptr, v.transport) as Ptr)
+        return resp
+    let unit: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    when unit == 0:
+        tool_heap_free(body)
+        llm_transport_row_close(row, conn)
+        llm_response_set_err(resp, LLM_ERR_EXCHANGE, "出参单元分配失败" as Ptr)
+        return resp
+    let rc: I32 = llm_transport_row_exchange(row, conn, body, unit)
+    tool_heap_free(body)
+    llm_transport_row_close(row, conn)
+    let reply: Ptr = *(unit as *Ptr)
+    ptr_free(unit)
+    when rc != 0:
+        llm_response_set_err(resp, rc, reply)
+        tool_heap_free(reply)
+        return resp
+    let got: Ptr = llm_resp_parse(reply)
+    tool_heap_free(reply)
+    when got == 0:
+        llm_response_set_err(resp, LLM_ERR_PARSE, "响应解析失败" as Ptr)
+        return resp
+    llm_response_absorb(resp, got)
+    return resp
+
+# 把解析产物并入调用方持有的响应壳（解析函数造的是独立对象，此处移交而非复制）
+fn llm_response_absorb(dst: Ptr, src: Ptr) -> I32:
+    when dst == 0 || src == 0:
+        return LLM_ERR_ROW
+    let s: LlmResponse = *(src as *LlmResponse)
+    let d: LlmResponse = *(dst as *LlmResponse)
+    tool_heap_free(d.content)
+    tool_heap_free(d.err_msg)
+    d.content = s.content
+    d.tool_calls = s.tool_calls
+    d.tool_calls_raw = s.tool_calls_raw
+    d.finish = s.finish
+    d.err = s.err
+    d.err_msg = s.err_msg
+    d.prompt_tok = s.prompt_tok
+    d.compl_tok = s.compl_tok
+    *(dst as *LlmResponse) = d
+    s.content = 0 as Ptr
+    s.tool_calls = 0 as Ptr
+    s.tool_calls_raw = 0 as Ptr
+    s.err_msg = 0 as Ptr
+    *(src as *LlmResponse) = s
+    llm_response_free(src)
+    return 0

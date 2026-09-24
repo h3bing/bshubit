@@ -1,0 +1,335 @@
+# ================================================================
+# @title: agent_session 门禁 — 会话身份、持久化与裁剪
+# @layer: tests
+# @category: test
+# @description: 断言 session.bs 的七件事：账户名/会话 id 逐字节白名单（注入路径全拒）、消息环落确定性 JSON 且 save→load→save 逐字节自洽（含 tool_calls 原文与每行 tokens/ts）、裁剪只丢中段并报出条数、无解裁剪一条都不动、关闭态拒写不改计数、退化覆盖保护端到端可拒且不动磁盘、坏档不当空档用
+# @related: L6-app/agent/session.bs, L6-app/agent/msg_log.bs, tests/expected/agent_session.out
+# @ai_keywords: 测试, session, 会话, 裁剪, 持久化, 注入, 退化保护
+# @usage: bash tests/run.sh agent_session
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/session.bs"
+
+const ST = "/tmp/bsh_sess/store"
+const P_S1 = "/tmp/bsh_sess/store/alice/s1.json"
+const P_T5 = "/tmp/bsh_sess/store/bob/t5.json"
+const P_C5 = "/tmp/bsh_sess/store/bob/c5.json"
+const P_20 = "/tmp/bsh_sess/store/carol/c20.json"
+const P_S9 = "/tmp/bsh_sess/store/dave/s9.json"
+const P_BAD = "/tmp/bsh_sess/store/eve/bad.json"
+
+const N32 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const N33 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+let fails: I32 = 0
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn code(tag: Ptr, got: I32, want: I32):
+    let ok: I32 = 1
+    when got != want:
+        ok = 0
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d got=%d want=%d" as Ptr, tag, ok, got, want))
+    return
+# 文本相等（两侧都允许为空指针，统一按空串处理）
+fn same(tag: Ptr, a: Ptr, b: Ptr):
+    let ok: I32 = 1
+    when hub_strcmp(sess_or_empty(a), sess_or_empty(b)) != 0:
+        ok = 0
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok))
+    return
+
+fn read_dup(path: Ptr) -> Ptr:
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0 as Ptr
+    return hub_heap_dup(body)
+
+# 第 k 行的节点（越界回 0）
+fn row_node(log: Ptr, k: I32) -> Ptr:
+    return sess_walk(msg_log_head(log), k)
+
+# 第 k 行的某个文本槽（off：8=content，16=tool_call_id，24=tool_calls）
+fn row_text(log: Ptr, k: I32, off: I32) -> Ptr:
+    let n: Ptr = row_node(log, k)
+    when n == 0:
+        return 0 as Ptr
+    return *(ptr_add(n, off) as *Ptr)
+
+fn row_i32(log: Ptr, k: I32, off: I32) -> I32:
+    let n: Ptr = row_node(log, k)
+    when n == 0:
+        return -1
+    return *(ptr_add(n, off) as *I32)
+
+# 断言式取值而非取裸指针：链断/缺行时回 0 报告失败，不能让门禁自己踩空指针
+fn row_ts_is(log: Ptr, k: I32, want: I64) -> I32:
+    let n: Ptr = row_node(log, k)
+    when n == 0:
+        return 0
+    when (*(n as *MsgRecord)).ts_ms == want:
+        return 1
+    return 0
+
+# 造一份 n 行的会话（内容为 r0..r{n-1}）
+fn fill(account: Ptr, id: Ptr, n: I32) -> Ptr:
+    let s: Ptr = session_new(account, id, 0 as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let txt: Ptr = hub_format("r%d" as Ptr, i) as Ptr
+        session_push(s, MSG_ROLE_USER, txt, 0 as Ptr)
+        i = i + 1
+    return s
+
+# 清场：本例可能写到的一切（文件与目录），存在则删、不存在则忽略。
+# 一次删全而不是逐条手写 —— 首版漏了 store/alice，空目录就留在 /tmp 里回不来。
+fn sweep():
+    hub_file_remove(P_S1 as Ptr)
+    hub_file_remove(P_T5 as Ptr)
+    hub_file_remove(P_C5 as Ptr)
+    hub_file_remove("/tmp/bsh_sess/store/bob/e5.json" as Ptr)
+    hub_file_remove("/tmp/bsh_sess/store/bob/h5.json" as Ptr)
+    hub_file_remove("/tmp/bsh_sess/store/bob/t3.json" as Ptr)
+    hub_file_remove("/tmp/bsh_sess/store/alice/s0.json" as Ptr)
+    hub_file_remove(P_20 as Ptr)
+    hub_file_remove(P_S9 as Ptr)
+    hub_file_remove(P_BAD as Ptr)
+    hub_file_remove("/tmp/bsh_sess/store/frank/f1.json" as Ptr)
+    hub_rmdir("/tmp/bsh_sess/store/alice" as Ptr)
+    hub_rmdir("/tmp/bsh_sess/store/bob" as Ptr)
+    hub_rmdir("/tmp/bsh_sess/store/carol" as Ptr)
+    hub_rmdir("/tmp/bsh_sess/store/dave" as Ptr)
+    hub_rmdir("/tmp/bsh_sess/store/eve" as Ptr)
+    hub_rmdir("/tmp/bsh_sess/store/frank" as Ptr)
+    hub_rmdir(ST as Ptr)
+    hub_rmdir("/tmp/bsh_sess" as Ptr)
+    return
+
+fn main() -> I32:
+    hub_mkdir("/tmp/bsh_sess" as Ptr, 493)
+    hub_mkdir(ST as Ptr, 493)
+
+    # --- 一、身份白名单：逐字节 [a-z0-9_-]{1,32} ---
+    code("t1.plain", sess_name_ok("alice" as Ptr), 1)
+    code("t1.dash", sess_name_ok("a-b_c9" as Ptr), 1)
+    code("t1.exactly32", sess_name_ok(N32 as Ptr), 1)
+    code("t1.over33", sess_name_ok(N33 as Ptr), 0)
+    code("t1.dotdot", sess_name_ok("../x" as Ptr), 0)
+    code("t1.slash", sess_name_ok("a/b" as Ptr), 0)
+    code("t1.empty", sess_name_ok("" as Ptr), 0)
+    code("t1.nul", sess_name_ok(0 as Ptr), 0)
+    code("t1.upper", sess_name_ok("Alice" as Ptr), 0)
+    code("t1.cjk", sess_name_ok("会话" as Ptr), 0)
+    code("t1.space", sess_name_ok("a b" as Ptr), 0)
+    code("t1.dotfile", sess_name_ok("x.json" as Ptr), 0)
+    code("t1.dot", sess_name_ok("." as Ptr), 0)
+    code("t1.semi", sess_name_ok("a;b" as Ptr), 0)
+
+    # --- 二、构造与参数门禁 ---
+    code("t2.new_bad_account", yes(session_new("../etc" as Ptr, "s1" as Ptr, 0 as Ptr) == 0 as Ptr), 1)
+    code("t2.new_bad_id", yes(session_new("alice" as Ptr, "a/b" as Ptr, 0 as Ptr) == 0 as Ptr), 1)
+    code("t2.new_empty_account", yes(session_new("" as Ptr, "s1" as Ptr, 0 as Ptr) == 0 as Ptr), 1)
+    let s0: Ptr = session_new("alice" as Ptr, "s0" as Ptr, 0 as Ptr)
+    code("t2.new_ok", yes(s0 != 0 as Ptr), 1)
+    code("t2.is_session", session_is_session(s0), 1)
+    let notsess: Ptr = ptr_calloc(1 as U64, SESSION_SIZE as U64)
+    code("t2.not_session", session_is_session(notsess), 0)
+    code("t2.null_state", session_state(0 as Ptr), 0)
+    code("t2.count0", session_count(s0), 0)
+    code("t2.push_arg", session_push(0 as Ptr, MSG_ROLE_USER, "x" as Ptr, 0 as Ptr), SESS_ERR_ARG)
+    code("t2.push_ok", session_push(s0, MSG_ROLE_USER, "x" as Ptr, 0 as Ptr), 0)
+    same("t2.id", session_id(s0), "s0" as Ptr)
+    code("t2.id_null", yes(session_id(0 as Ptr) == 0 as Ptr), 1)
+    session_free(notsess)
+    session_free(s0)
+
+    # --- 三、关闭态只读，且不改任何计数 ---
+    let s3: Ptr = session_new("bob" as Ptr, "t3" as Ptr, 0 as Ptr)
+    session_push(s3, MSG_ROLE_USER, "a" as Ptr, 0 as Ptr)
+    session_push(s3, MSG_ROLE_ASSISTANT, "b" as Ptr, 0 as Ptr)
+    code("t3.close", session_close(s3), 0)
+    code("t3.state", session_state(s3), SESS_CLOSED as I32)
+    code("t3.push_closed", session_push(s3, MSG_ROLE_USER, "c" as Ptr, 0 as Ptr), SESS_ERR_CLOSED)
+    code("t3.count_kept", session_count(s3), 2)
+    code("t3.turn_closed", session_note_turn(s3, 5), SESS_ERR_CLOSED)
+    code("t3.turn_kept", session_turn(s3), 0)
+    code("t3.trim_closed", session_trim(s3, 1, 0, 0), SESS_ERR_CLOSED)
+    code("t3.close_twice", session_close(s3), 0)
+    session_free(s3)
+
+    # --- 四、落盘 → 读回 → 再落盘：逐字节自洽 ---
+    let s4: Ptr = session_new("alice" as Ptr, "s1" as Ptr, "/tmp/bsh_sess" as Ptr)
+    session_push(s4, MSG_ROLE_USER, "把 index.bs §12 的写坏修掉" as Ptr, 0 as Ptr)
+    session_push(s4, MSG_ROLE_ASSISTANT, "先看 ckb_scope_add" as Ptr, 0 as Ptr)
+    session_push(s4, MSG_ROLE_TOOL, "{\"ok\":1}" as Ptr, "call_7" as Ptr)
+    let lg4: Ptr = session_log(s4)
+    msg_record_set_tool_calls(row_node(lg4, 1), "[{\"id\":\"c1\",\"name\":\"read\"}]" as Ptr)
+    msg_record_set_tokens(row_node(lg4, 1), 9)
+    msg_record_set_ts(row_node(lg4, 0), 1700000000000)
+    code("t4.turn1", session_note_turn(s4, 17), 0)
+    code("t4.turn2", session_note_turn(s4, 5), 0)
+    code("t4.tokens", session_tokens(s4), 22)
+    code("t4.save", sess_save(s4, ST as Ptr, 0 as U8), 0)
+    let path4: Ptr = ptr_calloc(1 as U64, SESS_PATH_MAX as U64)
+    code("t4.path", sess_path(path4, ST as Ptr, "alice" as Ptr, "s1" as Ptr), 0)
+    same("t4.path_text", path4, P_S1 as Ptr)
+    code("t4.exists", sess_file_exists(ST as Ptr, "alice" as Ptr, "s1" as Ptr), 1)
+    code("t4.disk_rows", sess_file_rows(path4), 3)
+    let b1: Ptr = read_dup(P_S1 as Ptr)
+    let l4: Ptr = sess_load(ST as Ptr, "alice" as Ptr, "s1" as Ptr)
+    code("t4.loaded", yes(l4 != 0 as Ptr), 1)
+    code("t4.count", session_count(l4), 3)
+    code("t4.turn", session_turn(l4), 2)
+    code("t4.tokens_back", session_tokens(l4), 22)
+    same("t4.content", row_text(session_log(l4), 0, 8), "把 index.bs §12 的写坏修掉" as Ptr)
+    same("t4.tool_call_id", row_text(session_log(l4), 2, 16), "call_7" as Ptr)
+    same("t4.raw_bytes_kept", row_text(session_log(l4), 1, 24), "[{\"id\":\"c1\",\"name\":\"read\"}]" as Ptr)
+    code("t4.row_tokens", row_i32(session_log(l4), 1, 32), 9)
+    code("t4.row_ts", row_ts_is(session_log(l4), 0, 1700000000000), 1)
+    let v4a: Session = *(s4 as *Session)
+    let v4b: Session = *(l4 as *Session)
+    code("t4.created", yes(v4a.created_ms == v4b.created_ms), 1)
+    code("t4.last", yes(v4a.last_ms == v4b.last_ms), 1)
+    code("t4.ws_empty", yes(v4b.ws == 0 as Ptr), 1)
+    code("t4.resave", sess_save(l4, ST as Ptr, 0 as U8), 0)
+    same("t4.bytes_stable", b1, read_dup(P_S1 as Ptr))
+    tool_heap_free(b1)
+    session_free(s4)
+    session_free(l4)
+
+    # --- 五、裁剪：保首尾、丢中段、报条数 ---
+    let s5: Ptr = fill("bob" as Ptr, "t5" as Ptr, 10)
+    code("t5.before", session_count(s5), 10)
+    code("t5.noop", session_trim(s5, 10, 2, 2), 0)
+    code("t5.noop_count", session_count(s5), 10)
+    code("t5.illegal", session_trim(s5, 4, 3, 2), SESS_ERR_TRIM)
+    code("t5.illegal_count", session_count(s5), 10)
+    code("t5.neg", session_trim(s5, 6, -1, 0), SESS_ERR_ARG)
+    code("t5.neg_count", session_count(s5), 10)
+    code("t5.zero_max", session_trim(s5, 0, 0, 0), SESS_ERR_ARG)
+    code("t5.mid", session_trim(s5, 5, 2, 3), 5)
+    code("t5.count", session_count(s5), 5)
+    same("t5.head0", row_text(session_log(s5), 0, 8), "r0" as Ptr)
+    same("t5.head1", row_text(session_log(s5), 1, 8), "r1" as Ptr)
+    same("t5.mid0", row_text(session_log(s5), 2, 8), "r7" as Ptr)
+    same("t5.tail", row_text(session_log(s5), 4, 8), "r9" as Ptr)
+    code("t5.tail_is_tail", yes((*(session_log(s5) as *MsgLog)).tail == sess_walk(msg_log_head(session_log(s5)), 4) as Ptr), 1)
+    code("t5.save_after_trim", sess_save(s5, ST as Ptr, 0 as U8), 0)
+    # 尾重的一组：头尾之和恰好等于上限，一条都不多留
+    let s5c: Ptr = fill("bob" as Ptr, "c5" as Ptr, 10)
+    code("t5.tailheavy", session_trim(s5c, 5, 1, 4), 5)
+    code("t5.th_count", session_count(s5c), 5)
+    same("t5.th_head", row_text(session_log(s5c), 0, 8), "r0" as Ptr)
+    same("t5.th_second", row_text(session_log(s5c), 1, 8), "r6" as Ptr)
+    same("t5.th_tail", row_text(session_log(s5c), 4, 8), "r9" as Ptr)
+    # 头一条不留：head 必须改接到剩余段的首节点（不是归零，也不是原 head 的残骸）
+    let s5h: Ptr = fill("bob" as Ptr, "h5" as Ptr, 6)
+    code("t5.headless", session_trim(s5h, 2, 0, 2), 4)
+    code("t5.hl_count", session_count(s5h), 2)
+    same("t5.hl_head", row_text(session_log(s5h), 0, 8), "r4" as Ptr)
+    code("t5.hl_tail", yes((*(session_log(s5h) as *MsgLog)).tail == row_node(session_log(s5h), 1) as Ptr), 1)
+    # 头尾都不留：整链清空，head/tail 必须同步归零
+    let s5e: Ptr = fill("bob" as Ptr, "e5" as Ptr, 6)
+    code("t5.empty_all", session_trim(s5e, 1, 0, 0), 6)
+    code("t5.empty_count", session_count(s5e), 0)
+    code("t5.empty_head", yes((*(session_log(s5e) as *MsgLog)).head == 0 as Ptr), 1)
+    code("t5.empty_tail", yes((*(session_log(s5e) as *MsgLog)).tail == 0 as Ptr), 1)
+    code("t5.reuse", session_push(s5e, MSG_ROLE_USER, "r0" as Ptr, 0 as Ptr), 0)
+    code("t5.reuse_count", session_count(s5e), 1)
+    code("t5.reuse_tail", yes((*(session_log(s5e) as *MsgLog)).tail == msg_log_head(session_log(s5e)) as Ptr), 1)
+    session_free(s5)
+    session_free(s5c)
+    session_free(s5h)
+    session_free(s5e)
+
+    # --- 六、退化保护：新建的空会话不许静默抹掉磁盘上的历史 ---
+    code("t6.g_zero", sess_guard_ok(0, 0, 0 as U8, 0 as U8), 0)
+    code("t6.g_below", sess_guard_ok(15, 0, 0 as U8, 0 as U8), 0)
+    code("t6.g_edge_ok", sess_guard_ok(16, 8, 0 as U8, 0 as U8), 0)
+    code("t6.g_edge_bad", sess_guard_ok(16, 7, 0 as U8, 0 as U8), SESS_ERR_DEGRADED)
+    code("t6.g_trimmed", sess_guard_ok(16, 1, 1 as U8, 0 as U8), 0)
+    code("t6.g_force", sess_guard_ok(16, 1, 0 as U8, 1 as U8), 0)
+    code("t6.g_big", sess_guard_ok(100, 2, 0 as U8, 0 as U8), SESS_ERR_DEGRADED)
+    let s6: Ptr = fill("carol" as Ptr, "c20" as Ptr, 20)
+    code("t6.fill_save", sess_save(s6, ST as Ptr, 0 as U8), 0)
+    session_free(s6)
+    let before: Ptr = read_dup(P_20 as Ptr)
+    let thin: Ptr = session_new("carol" as Ptr, "c20" as Ptr, 0 as Ptr)
+    session_push(thin, MSG_ROLE_USER, "只有一条" as Ptr, 0 as Ptr)
+    code("t6.reject", sess_save(thin, ST as Ptr, 0 as U8), SESS_ERR_DEGRADED)
+    code("t6.rows_kept", sess_file_rows(P_20 as Ptr), 20)
+    same("t6.bytes_kept", before, read_dup(P_20 as Ptr))
+    tool_heap_free(before)
+    code("t6.force", sess_save(thin, ST as Ptr, 1 as U8), 0)
+    code("t6.rows_now", sess_file_rows(P_20 as Ptr), 1)
+    session_free(thin)
+    let back: Ptr = sess_load(ST as Ptr, "carol" as Ptr, "c20" as Ptr)
+    same("t6.thin_content", row_text(session_log(back), 0, 8), "只有一条" as Ptr)
+    session_free(back)
+
+    # --- 七、open 与坏档：open 只读盘上有的，坏档不当空档用 ---
+    # 没这条档就回 0，不顺手建一条空的：新建要带 ws_root 而 open 手上没有，
+    # 更关键的是 session/new 得靠这一判区分「挂回旧会话」和「开一条新的」。
+    code("t7.open_absent", yes(session_open(ST as Ptr, "dave" as Ptr, "s9" as Ptr) == 0 as Ptr), 1)
+    let mk9: Ptr = session_new("dave" as Ptr, "s9" as Ptr, "/tmp/bsh_sess/ws/dave" as Ptr)
+    session_push(mk9, MSG_ROLE_USER, "开之前先落盘" as Ptr, 0 as Ptr)
+    code("t7.open_save", sess_save(mk9, ST as Ptr, 1 as U8), 0)
+    session_free(mk9)
+    let op1: Ptr = session_open(ST as Ptr, "dave" as Ptr, "s9" as Ptr)
+    code("t7.open_loaded", session_count(op1), 1)
+    code("t7.open_id", yes(hub_strcmp(session_id(op1), "s9" as Ptr) == 0), 1)
+    session_free(op1)
+    code("t7.open_loads", session_count(session_open(ST as Ptr, "alice" as Ptr, "s1" as Ptr)), 3)
+    hub_writefile(P_BAD as Ptr, "{\"version\":999,\"rows\":[]}" as Ptr)
+    code("t7.bad_version", yes(sess_load(ST as Ptr, "eve" as Ptr, "bad" as Ptr) == 0 as Ptr), 1)
+    code("t7.bad_version_open", session_count(session_open(ST as Ptr, "eve" as Ptr, "bad" as Ptr)), 0)
+    hub_writefile(P_BAD as Ptr, "{\"version\":1,\"id\":\"bad\"}" as Ptr)
+    code("t7.no_rows", yes(sess_load(ST as Ptr, "eve" as Ptr, "bad" as Ptr) == 0 as Ptr), 1)
+    hub_writefile(P_BAD as Ptr, "{\"version\":1,\"rows\":{}}" as Ptr)
+    code("t7.rows_not_seq", yes(sess_load(ST as Ptr, "eve" as Ptr, "bad" as Ptr) == 0 as Ptr), 1)
+    hub_writefile(P_BAD as Ptr, "这不是 json" as Ptr)
+    code("t7.not_json", yes(sess_load(ST as Ptr, "eve" as Ptr, "bad" as Ptr) == 0 as Ptr), 1)
+    code("t7.load_inject", yes(sess_load(ST as Ptr, "../etc" as Ptr, "passwd" as Ptr) == 0 as Ptr), 1)
+    code("t7.load_null_store", yes(sess_load(0 as Ptr, "eve" as Ptr, "bad" as Ptr) == 0 as Ptr), 1)
+    code("t7.exists_no", sess_file_exists(ST as Ptr, "eve" as Ptr, "nosuch" as Ptr), 0)
+
+    # --- 八、关闭态落盘后可原样读回；路径拼接不越界 ---
+    let s8: Ptr = session_new("frank" as Ptr, "f1" as Ptr, 0 as Ptr)
+    session_push(s8, MSG_ROLE_USER, "r" as Ptr, 0 as Ptr)
+    session_note_turn(s8, 3)
+    session_close(s8)
+    code("t8.save_closed", sess_save(s8, ST as Ptr, 0 as U8), 0)
+    session_free(s8)
+    let r8: Ptr = sess_load(ST as Ptr, "frank" as Ptr, "f1" as Ptr)
+    code("t8.state_back", session_state(r8), SESS_CLOSED as I32)
+    code("t8.push_back", session_push(r8, MSG_ROLE_USER, "s" as Ptr, 0 as Ptr), SESS_ERR_CLOSED)
+    code("t8.turn_back", session_turn(r8), 1)
+    session_free(r8)
+    let out8: Ptr = ptr_calloc(1 as U64, SESS_PATH_MAX as U64)
+    code("t8.path_arg", sess_path(out8, 0 as Ptr, "alice" as Ptr, "s1" as Ptr), SESS_ERR_ARG)
+    code("t8.path_bad", sess_path(out8, ST as Ptr, "../etc" as Ptr, "s1" as Ptr), SESS_ERR_ARG)
+    let big: Ptr = ptr_calloc(1 as U64, 1200 as U64)
+    let j: I32 = 0
+    loop:
+        when j >= 1100:
+            break
+        ptr_write_u8(ptr_add(big, j), 97 as U8)
+        j = j + 1
+    code("t8.path_too_long", sess_path(out8, big, "alice" as Ptr, "s1" as Ptr), SESS_ERR_ARG)
+    code("t8.mkpath_arg", sess_mkpath(0 as Ptr), SESS_ERR_ARG)
+    code("t8.mkpath_long", sess_mkpath(big), SESS_ERR_ARG)
+
+    hub_println(hub_format("== 会话门禁完成，失败 %d 项 ==" as Ptr, fails))
+    sweep()
+    return fails

@@ -1,0 +1,1267 @@
+# ================================================================
+# @title: Task Tree — 任务树与计划硬校验（校验是代码，不是提示词）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 模型给出的计划必须先过一道代码校验才允许执行：必须有一个真能跑的校验门（verify 节点的 verify_cmd 里有独立的 --check 一词），改动类目标必须有一个声明了产出路径的写节点，依赖不许引用不存在的节点、不许自环、不许成环。校验结论连同「模型下一步能照做的句子」写在计划上，re-plan 与遥测读的是同一份理由。树只增不删、本层不落盘：跨进程的安全恢复是重新规划，不是恢复一棵半执行的树。渲染与可做节点清单都受字节预算约束，少列必说话
+# @related: core.bs, L1-base/hub_ptr.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/prompt_build.bs
+# @ai_keywords: hub, 任务树, task tree, 计划, plan, 校验, validate, 依赖, 拓扑, L6, agent
+# @usage: p = tree_plan_new(); tree_node_add(p, "t1" as Ptr, "写 codec" as Ptr, "" as Ptr, TREE_KIND_PRODUCE as U8, "L4-domain/x.bs" as Ptr, 0 as Ptr); tree_node_add(p, "t2" as Ptr, "编译校验" as Ptr, "t1" as Ptr, TREE_KIND_VERIFY as U8, 0 as Ptr, "bin/bshost --check L4-domain/x.bs" as Ptr); rc = tree_validate_plan(p, TREE_GOAL_CHANGE as U8); tree_evidence(p, TREE_KIND_PRODUCE as U8, "L4-domain/x.bs" as Ptr, 1 as U8, 0 as Ptr); tree_evidence(p, TREE_KIND_VERIFY as U8, "bin/bshost --check L4-domain/x.bs" as Ptr, 1 as U8, 0 as Ptr); r = tree_ready(p, 512); g = tree_plan_passed(p); tree_free(p)
+# @complexity: medium
+# ================================================================
+#
+# 写在这里而不是藏在实现里的判断：
+#
+# 1) **校验是代码，且只判一次**。`tree_validate_plan` 只读链 —— 不看磁盘、不发请求、不猜意图。
+#    结论（`valid` + 一句 `reject_reason`）写回计划本身：re-plan 要转述它、遥测要记它，
+#    两头各自再判一遍必然漂移。老版的规则只活在提示词里，实测 0/5（README §七），
+#    本层成立的方式是「要么真跑、要么不存在」。
+# 2) **「有校验门」判的是词，不是子串**。`--checker` 里含着 `--check`，但它什么也不校验；
+#    而 title 里写 `--check` 更不算数 —— 标题不执行任何东西。所以只扫 verify 节点的
+#    `verify_cmd`，且要求 `--check` 是一整个由空白界定的词（`t4.check_is_word`）。
+# 3) **写类节点用 kind 表达，且 PRODUCE 必须声明 `produced`**。「写了不说」与「说了不写」
+#    是同一种隐瞒的两个方向，一处挡住。本层**不判** `produced` 会不会逃逸出工作区 ——
+#    路径围栏在执行那一刻由 `tool_path` + `tool_guard` 判（§六），判两遍就会漂移。
+# 4) **树只增不删**。删一个节点要重连所有引用它的 deps，而"哪些引用因此失效"这个状态
+#    没人能恢复。作废走状态（`SKIPPED`），不走结构。
+# 5) **本层不落盘** —— 于是错误码里根本没有 VERSION / WRITE / DEGRADED 三码，
+#    这正是这条决定的可见后果。恢复一棵半执行的树，等于让校验门拿旧结论放行：
+#    那个 `DONE` 节点的产物文件可能早就被人改过了。宿主持久化的是**目标**，不是树。
+# 6) **deps 在唯一的写入口就解析成 id 指针数组**，存的不是一串文本。与 memory 层
+#    「不变量立在写入口」同一条路：于是「多写一个空格」不是状态，「`a a` 重复依赖」
+#    当场可拒（重复会让进度数两遍），渲染与判环都不必再碰分词。
+# 7) **判环走一趟带「已看过」表的走查**。这一条不是防御性编程：模型给出的图成环时，
+#    一条无界的递归 `deps` 会永远走不完。只给递归加深度上限也不算解决 —— 8 分支 ×12 层
+#    仍然是挂死，只是换个数字。表让每个节点最多入队一次，于是"成环"这个 bug 类别
+#    从「挂死」变成「一条能印出来的负码」（`TREE_ERR_DEPS`）。
+# 8) **节点靠证据推进，而证据只有两种形状**：写下来的路径、跑下去的命令。`tree_evidence`
+#    把它们与声明**逐字节**比对（判断 8 的判据），命中才 begin+finish。ACTION 节点没有可核对
+#    的声明，按「只读工具成功一次即关掉最早一个可做的 action 节点」推进 —— 这是三 kind 里
+#    唯一**自证**的一档，代价被形状本身框住了：谎报一个 action 只能让活早点开始，
+#    不能把没跑过的校验门变成 PASS，也不能把没写过的文件变成已产出。
+#    能决定「门过没过」的两档（PRODUCE / VERIFY）都必须拿证据换。
+#
+# 所有权：计划持有每条链上的 `TaskNode`，每个节点持有 id/title/produced/verify_cmd/err
+# 五个堆串与一个 deps 块（块内每个 id 又是复制过的串）。`tree_node_add` 的入参一律当场复制。
+# `tree_reject_reason` / `tree_render` / `tree_ready` / `tree_digest` / `tree_node_err`
+# 的返回值归调用方 `tool_heap_free`。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码家族 TREE_ERR_*（README §五 预留段：-141 起）
+# 注意这里**没有** VERSION / WRITE / DEGRADED：本层不落盘（判断 5）。
+# ----------------------------------------------------------------
+
+const TREE_ERR_ARG = -141         # 入参为空 / kind 或 goal 不认识 / 文本不合法或过长
+const TREE_ERR_NODE = -142        # 节点找不到、字段不合本层契约、链长与计数不一致
+const TREE_ERR_DEPS = -143        # 引用不存在的节点 / 自环 / 成环
+const TREE_ERR_STATE = -144       # 非法状态迁移
+const TREE_ERR_RETRY = -145       # 该节点的重试额度已用尽（调用方的下一步是换方案，不是再试）
+const TREE_ERR_FULL = -146        # 节点数已达上限
+const TREE_ERR_NOMEM = -147       # Tier-2 分配失败
+const TREE_ERR_NO_VERIFY = -148   # 计划里没有一道真能跑的校验门
+const TREE_ERR_NO_WRITE = -149    # 改动类目标里没有任何写节点
+
+const TREE_ID_MAX = 32            # 节点 id 的字节上限（不含结尾 0）
+const TREE_TITLE_MAX = 256
+const TREE_PATH_MAX = 256         # produced：只是声明，长度界而已
+const TREE_CMD_MAX = 256
+const TREE_ERRTEXT_MAX = 512
+const TREE_DEP_MAX = 8            # 一个节点最多依赖几条
+
+const TREE_NODE_MAX = 12          # 一棵树最多几个节点：再深就 planner 自己失控了
+const TREE_ATTEMPTS_MAX = 3       # 同一节点最多开始几次
+const TREE_RENDER_MAX = 2048      # 默认渲染预算
+
+# 尾标「(+N 条未列…)」那一行的字节预算。必须**不小于**最坏情况下那一行的实际长度，
+# 否则剪掉正文时预留不够、标记自己被截掉，就成了「少给了但没人说」（P5/P6 同坑，§23.2）。
+const TREE_MARK = 64
+
+# 「校验门」认的关键字。判它是不是**一个词**（见 §八 判断 2），字面量写在使用它的函数里，
+# 不在此处留第二份 —— 两处写同一个字符串，改一处就静默漂移。
+
+# kind：谁在动手
+const TREE_KIND_ACTION: U8 = 1    # 读、查、问：不动工作区
+const TREE_KIND_PRODUCE: U8 = 2   # 写：必须声明 produced
+const TREE_KIND_VERIFY: U8 = 3    # 校验门：必须给出 verify_cmd
+
+# goal：这次目标动不动工作区
+const TREE_GOAL_READ: U8 = 1
+const TREE_GOAL_CHANGE: U8 = 2
+
+# state：节点走到哪了
+const TREE_NODE_PENDING: U8 = 0
+const TREE_NODE_RUNNING: U8 = 1
+const TREE_NODE_DONE: U8 = 2
+const TREE_NODE_FAILED: U8 = 3
+const TREE_NODE_SKIPPED: U8 = 4
+
+# verdict：这一手的结论（verify 节点的那一份才是「门过没过」）
+const TREE_VERDICT_NONE: U8 = 0
+const TREE_VERDICT_PASS: U8 = 1
+const TREE_VERDICT_FAIL: U8 = 2
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+
+view TaskNode:                                     # 载体视图，SIZE 72
+    id: Ptr @ 0
+    title: Ptr @ 8
+    deps: Ptr @ 16                                 # 已解析的 id 数组块，见 §三
+    kind: U8 @ 24
+    state: U8 @ 25
+    reserved: U8 @ 26
+    reserved2: U8 @ 27
+    attempts: I32 @ 28
+    produced: Ptr @ 32
+    verify_cmd: Ptr @ 40
+    verdict: U8 @ 48
+    reserved3: U8 @ 49
+    reserved4: U8 @ 50
+    reserved5: U8 @ 51
+    reserved6: I32 @ 52
+    err: Ptr @ 56
+    next: Ptr @ 64
+
+const TREE_NODE_SIZE = 72
+
+view TaskPlan:                                     # HUB_TASK_PLAN = 1226，SIZE 56
+    header: HubHeader @ 0
+    nodes: Ptr @ 32
+    count: I32 @ 40
+    valid: U8 @ 44
+    reserved: U8 @ 45
+    reserved2: U8 @ 46
+    reserved3: U8 @ 47
+    reject_reason: Ptr @ 48
+
+const TREE_PLAN_SIZE = 56
+
+fn tree_is_plan(p: Ptr) -> I32:
+    when p == 0:
+        return 0
+    when (*(p as *TaskPlan)).header.type != HUB_TASK_PLAN:
+        return 0
+    return 1
+
+fn tree_kind_ok(k: U8) -> I32:
+    when k == TREE_KIND_ACTION:
+        return 1
+    when k == TREE_KIND_PRODUCE:
+        return 1
+    when k == TREE_KIND_VERIFY:
+        return 1
+    return 0
+
+fn tree_goal_ok(g: U8) -> I32:
+    when g == TREE_GOAL_READ:
+        return 1
+    when g == TREE_GOAL_CHANGE:
+        return 1
+    return 0
+
+fn tree_kind_name(k: U8) -> Ptr:
+    when k == TREE_KIND_ACTION:
+        return "action" as Ptr
+    when k == TREE_KIND_PRODUCE:
+        return "produce" as Ptr
+    when k == TREE_KIND_VERIFY:
+        return "verify" as Ptr
+    return "?" as Ptr
+
+fn tree_state_name(s: U8) -> Ptr:
+    when s == TREE_NODE_PENDING:
+        return "pending" as Ptr
+    when s == TREE_NODE_RUNNING:
+        return "running" as Ptr
+    when s == TREE_NODE_DONE:
+        return "done" as Ptr
+    when s == TREE_NODE_FAILED:
+        return "failed" as Ptr
+    when s == TREE_NODE_SKIPPED:
+        return "skipped" as Ptr
+    return "?" as Ptr
+
+# ----------------------------------------------------------------
+# 三、deps 块：[0..3] 条数，[8 + 8*i] 第 i 个 id（各自是一个复制过的堆串）
+# 长度界与字符合法性都在建块时判完，判不过就一块不留（不留半块）。
+# ----------------------------------------------------------------
+
+const TREE_DEPS_HDR = 8
+
+fn tree_deps_free(block: Ptr):
+    when block == 0:
+        return
+    let n: I32 = ptr_read_i32(block)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        tool_heap_free(ptr_read_ptr(ptr_add(block, TREE_DEPS_HDR + i * 8)))
+        i = i + 1
+    tool_heap_free(block)
+    return
+
+# 一个 token：1..TREE_ID_MAX-1 字节，可打印 ASCII，不含引号反斜杠（它会出现在渲染行里，
+# 那两个字会让读的人误判字段边界），且 id 里不许有空白 —— 空白就是分隔符。
+fn tree_id_ok(t: Ptr) -> I32:
+    when t == 0:
+        return 0
+    let n: I32 = hub_strlen(t)
+    when n <= 0 || n >= TREE_ID_MAX:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, i))
+        when c <= 32:
+            return 0
+        when c >= 127:
+            return 0
+        when c == 34:
+            return 0
+        when c == 92:
+            return 0
+        i = i + 1
+    return 1
+
+# 正文类字段（title / produced / verify_cmd / err）：可空，否则限长且不含控制字节。
+# 与 memory 层同一条：只压控制字符，中文照放行 —— 这些字段本来就是中文的。
+fn tree_text_ok(t: Ptr, max: I32) -> I32:
+    when t == 0:
+        return 1
+    let n: I32 = hub_strlen(t)
+    when n < 0 || n >= max:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, i))
+        when c < 32:
+            return 0
+        i = i + 1
+    return 1
+
+fn tree_deps_n(n: Ptr) -> I32:
+    let v: TaskNode = *(n as *TaskNode)
+    when v.deps == 0:
+        return 0
+    return ptr_read_i32(v.deps)
+
+fn tree_deps_at(n: Ptr, i: I32) -> Ptr:
+    let v: TaskNode = *(n as *TaskNode)
+    when v.deps == 0:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add(v.deps, TREE_DEPS_HDR + i * 8))
+
+# 逐个 token 切出来判：分隔符是一个或多个空白（连续的空白折叠，首尾空白不算条目），
+# 于是 "a  b " 与 "a b" 建成同一块 —— 空白不是状态。
+# 重复的 dep 当场拒（重复会让「还差几条」数两遍）。
+fn tree_deps_build(text: Ptr) -> Ptr:
+    when text == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(text)
+    when n <= 0:
+        return 0 as Ptr
+    let block: Ptr = tool_heap_zero(TREE_DEPS_HDR + TREE_DEP_MAX * 8)
+    when block == 0:
+        return 0 as Ptr
+    let cnt: I32 = 0
+    let i: I32 = 0
+    let bad: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(text, i)) <= 32:
+            i = i + 1
+        else:
+            let j: I32 = i
+            loop:
+                when j >= n:
+                    break
+                when ptr_read_u8(ptr_add(text, j)) <= 32:
+                    break
+                j = j + 1
+            let one: Ptr = tool_heap_zero(j - i + 1)
+            when one == 0:
+                bad = 1
+                i = n
+            else:
+                ptr_memcpy(one, ptr_add(text, i), (j - i) as U64)
+                when tree_id_ok(one) == 0:
+                    tool_heap_free(one)
+                    bad = 1
+                else:
+                    when tree_deps_find(block, cnt, one) != 0:
+                        tool_heap_free(one)
+                        bad = 1
+                    else:
+                        when cnt >= TREE_DEP_MAX:
+                            tool_heap_free(one)
+                            bad = 1
+                        else:
+                            ptr_write_ptr(ptr_add(block, TREE_DEPS_HDR + cnt * 8), one)
+                            cnt = cnt + 1
+                            ptr_write_i32(block, cnt)
+                i = j
+    when bad == 1:
+        tree_deps_free(block)
+        return 0 as Ptr
+    return block
+
+fn tree_deps_find(block: Ptr, cnt: I32, id: Ptr) -> Ptr:
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let cur: Ptr = ptr_read_ptr(ptr_add(block, TREE_DEPS_HDR + i * 8))
+        when cur != 0:
+            when hub_strcmp(cur, id) == 0:
+                return cur
+        i = i + 1
+    return 0 as Ptr
+
+fn tree_node_has_dep(n: Ptr, id: Ptr) -> I32:
+    let k: I32 = tree_deps_n(n)
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        when hub_strcmp(tree_deps_at(n, i), id) == 0:
+            return 1
+        i = i + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 四、载体与链（插入序 = 声明序；判断 4：只增不删）
+# ----------------------------------------------------------------
+
+fn tree_plan_new() -> Ptr:
+    let p: Ptr = tool_heap_zero(TREE_PLAN_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: TaskPlan
+    v.header = hub_header_create(HUB_TASK_PLAN, TREE_PLAN_SIZE as U32)
+    *(p as *TaskPlan) = v
+    return p
+
+fn tree_node_free(n: Ptr):
+    let v: TaskNode = *(n as *TaskNode)
+    tool_heap_free(v.id)
+    tool_heap_free(v.title)
+    tree_deps_free(v.deps)
+    tool_heap_free(v.produced)
+    tool_heap_free(v.verify_cmd)
+    tool_heap_free(v.err)
+    tool_heap_free(n)
+    return
+
+fn tree_list_free(head: Ptr):
+    when head == 0:
+        return
+    # 先取尾巴再释放本节点：反过来的话读到的是已经还给堆的内存（§24.2 之 2 同族）
+    let vn: Ptr = (*(head as *TaskNode)).next
+    tree_list_free(vn)
+    tree_node_free(head)
+    return
+
+fn tree_free(p: Ptr):
+    when tree_is_plan(p) == 0:
+        return
+    let v: TaskPlan = *(p as *TaskPlan)
+    tree_list_free(v.nodes)
+    tool_heap_free(v.reject_reason)
+    tool_heap_free(p)
+    return
+
+fn tree_plan_clear(ctx: Ptr):
+    when ctx == 0:
+        return
+    tree_free(tool_ctx_plan(ctx))
+    tool_ctx_set_plan(ctx, 0 as Ptr)
+    return
+
+# 树的宿主是 ToolCtx（工具与编排层从同一个槽里取，别处不留副本，判断 1 的载体口径）。
+# 换与清都必须经过这两个函数 —— 半路 tool_ctx_set_plan 会把上一棵树变成一块摸不着的
+# Tier-2 孤儿，长跑 RSS 收敛门禁就是这么来的（README §九 之 3）。
+fn tree_plan_install(ctx: Ptr, p: Ptr):
+    when ctx == 0:
+        when p != 0:
+            tree_free(p)
+        return
+    tree_plan_clear(ctx)
+    tool_ctx_set_plan(ctx, p)
+    return
+
+fn tree_next(n: Ptr) -> Ptr:
+    return (*(n as *TaskNode)).next
+
+fn tree_count(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    return (*(p as *TaskPlan)).count
+
+# 链尾插入：声明序就是渲染序，也是拓扑序的**输入**（planner 按这个顺序讲它打算怎么干）。
+fn tree_list_tail(head: Ptr) -> Ptr:
+    let cur: Ptr = head
+    loop:
+        when tree_next(cur) == 0:
+            break
+        cur = tree_next(cur)
+    return cur
+
+fn tree_find(p: Ptr, id: Ptr) -> Ptr:
+    when tree_is_plan(p) == 0 || id == 0:
+        return 0 as Ptr
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        when hub_strcmp((*(cur as *TaskNode)).id, id) == 0:
+            return cur
+        cur = tree_next(cur)
+    return 0 as Ptr
+
+fn tree_stat(p: Ptr, state: U8) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    let n: I32 = 0
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        when (*(cur as *TaskNode)).state == state:
+            n = n + 1
+        cur = tree_next(cur)
+    return n
+
+# ----------------------------------------------------------------
+# 五、建树：唯一的写入口
+# ----------------------------------------------------------------
+
+# 空入参复制出空副本是**正确结果**，不是分配失败 —— `tool_heap_dup_text` 对 0 与 ""
+# 都回 0。于是"副本为 0"必须回头问一句"入参本来有东西吗"，否则一条空标题就把
+# 整棵树的写入判成 NOMEM（P6 画像层同一处踩过，见 bug.md §25.2）。
+fn tree_copy_failed(src: Ptr, dup: Ptr) -> I32:
+    when dup != 0:
+        return 0
+    when src == 0:
+        return 0
+    when hub_strlen(src) <= 0:
+        return 0
+    return 1
+
+fn tree_copy_rollback(a: Ptr, b: Ptr, c: Ptr, d: Ptr, blk: Ptr):
+    tool_heap_free(a)
+    tool_heap_free(b)
+    tool_heap_free(c)
+    tool_heap_free(d)
+    tree_deps_free(blk)
+    return
+
+# 六个入参全部当场复制，任何一步失败就把已经造出来的部分整体释放（不留半个节点）。
+# 结构约束在这里判：id 合法且全树唯一、kind 认识、PRODUCE 必须有 produced、
+# VERIFY 必须有 verify_cmd、deps 串能建成块、节点数不越界。
+# 「引用了不存在的 id」与「成环」不在这里判 —— 前向引用是合法的（先说要什么后说要做什么）。
+fn tree_node_add(p: Ptr, id: Ptr, title: Ptr, deps: Ptr, kind: U8, produced: Ptr, verify_cmd: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return TREE_ERR_ARG
+    when tree_id_ok(id) == 0:
+        return TREE_ERR_ARG
+    when tree_kind_ok(kind) == 0:
+        return TREE_ERR_ARG
+    when tree_find(p, id) != 0:
+        return TREE_ERR_NODE
+    when tree_text_ok(title, TREE_TITLE_MAX) == 0:
+        return TREE_ERR_ARG
+    when tree_text_ok(produced, TREE_PATH_MAX) == 0:
+        return TREE_ERR_ARG
+    when tree_text_ok(verify_cmd, TREE_CMD_MAX) == 0:
+        return TREE_ERR_ARG
+    let v: TaskPlan = *(p as *TaskPlan)
+    when v.count >= TREE_NODE_MAX:
+        return TREE_ERR_FULL
+    when kind == TREE_KIND_PRODUCE:
+        when produced == 0 || hub_strlen(produced) <= 0:
+            return TREE_ERR_NODE
+    when kind == TREE_KIND_VERIFY:
+        when verify_cmd == 0 || hub_strlen(verify_cmd) <= 0:
+            return TREE_ERR_NODE
+    let blk: Ptr = tree_deps_build(deps)
+    when blk == 0:
+        when deps != 0:
+            when hub_strlen(deps) > 0:
+                return TREE_ERR_DEPS
+    let nid: Ptr = tool_heap_dup_text(id)
+    let ntitle: Ptr = tool_heap_dup_text(title)
+    let nprod: Ptr = tool_heap_dup_text(produced)
+    let ncmd: Ptr = tool_heap_dup_text(verify_cmd)
+    when tree_copy_failed(id, nid) == 1:
+        tree_copy_rollback(nid, ntitle, nprod, ncmd, blk)
+        return TREE_ERR_NOMEM
+    when tree_copy_failed(title, ntitle) == 1:
+        tree_copy_rollback(nid, ntitle, nprod, ncmd, blk)
+        return TREE_ERR_NOMEM
+    when tree_copy_failed(produced, nprod) == 1:
+        tree_copy_rollback(nid, ntitle, nprod, ncmd, blk)
+        return TREE_ERR_NOMEM
+    when tree_copy_failed(verify_cmd, ncmd) == 1:
+        tree_copy_rollback(nid, ntitle, nprod, ncmd, blk)
+        return TREE_ERR_NOMEM
+    let slot: Ptr = tool_heap_zero(TREE_NODE_SIZE)
+    when slot == 0:
+        tree_copy_rollback(nid, ntitle, nprod, ncmd, blk)
+        return TREE_ERR_NOMEM
+    let node: TaskNode
+    node.id = nid
+    node.title = ntitle
+    node.deps = blk
+    node.kind = kind
+    node.state = TREE_NODE_PENDING as U8
+    node.attempts = 0
+    node.produced = nprod
+    node.verify_cmd = ncmd
+    node.verdict = TREE_VERDICT_NONE as U8
+    node.err = 0 as Ptr
+    node.next = 0 as Ptr
+    *(slot as *TaskNode) = node
+    when v.nodes == 0:
+        v.nodes = slot
+    else:
+        (*(tree_list_tail(v.nodes) as *TaskNode)).next = slot
+    v.count = v.count + 1
+    # 结构一变，上次校验的结论就作废了 —— 留着它等于让宿主拿一份旧通行证去执行新计划。
+    v.valid = 0 as U8
+    tool_heap_free(v.reject_reason)
+    v.reject_reason = 0 as Ptr
+    *(p as *TaskPlan) = v
+    return 0
+
+fn tree_add_action(p: Ptr, id: Ptr, title: Ptr, deps: Ptr) -> I32:
+    return tree_node_add(p, id, title, deps, TREE_KIND_ACTION as U8, 0 as Ptr, 0 as Ptr)
+
+fn tree_add_produce(p: Ptr, id: Ptr, title: Ptr, deps: Ptr, produced: Ptr) -> I32:
+    return tree_node_add(p, id, title, deps, TREE_KIND_PRODUCE as U8, produced, 0 as Ptr)
+
+fn tree_add_verify(p: Ptr, id: Ptr, title: Ptr, deps: Ptr, verify_cmd: Ptr) -> I32:
+    return tree_node_add(p, id, title, deps, TREE_KIND_VERIFY as U8, 0 as Ptr, verify_cmd)
+
+# ----------------------------------------------------------------
+# 六、状态机
+# ----------------------------------------------------------------
+
+# PENDING ─begin→ RUNNING ─finish→ DONE / FAILED
+# FAILED  ─begin→ RUNNING（至多 TREE_ATTEMPTS_MAX 次开始）
+# PENDING 且依赖里有 FAILED/SKIPPED ─由 tree_plan_settle 传播→ SKIPPED
+# DONE 与 SKIPPED 不许再动：已完成的结论与已作废的判断都不该被改写（改写等于抹痕迹）。
+fn tree_node_begin(p: Ptr, id: Ptr) -> I32:
+    let n: Ptr = tree_find(p, id)
+    when n == 0:
+        return TREE_ERR_NODE
+    let v: TaskNode = *(n as *TaskNode)
+    when v.state == TREE_NODE_DONE:
+        return TREE_ERR_STATE
+    when v.state == TREE_NODE_SKIPPED:
+        return TREE_ERR_STATE
+    when v.state == TREE_NODE_RUNNING:
+        return TREE_ERR_STATE
+    when v.attempts >= TREE_ATTEMPTS_MAX:
+        return TREE_ERR_RETRY
+    v.state = TREE_NODE_RUNNING as U8
+    v.attempts = v.attempts + 1
+    *(n as *TaskNode) = v
+    return 0
+
+# ok 非 0 = 这一手成。err 当场复制；**先复制后释放旧的**（§24.2 之 4）。
+fn tree_node_finish(p: Ptr, id: Ptr, ok: U8, err: Ptr) -> I32:
+    let n: Ptr = tree_find(p, id)
+    when n == 0:
+        return TREE_ERR_NODE
+    let v: TaskNode = *(n as *TaskNode)
+    when v.state != TREE_NODE_RUNNING:
+        return TREE_ERR_STATE
+    when tree_text_ok(err, TREE_ERRTEXT_MAX) == 0:
+        return TREE_ERR_ARG
+    let dup: Ptr = 0 as Ptr
+    when err != 0:
+        dup = tool_heap_dup_text(err)
+        when dup == 0:
+            return TREE_ERR_NOMEM
+    tool_heap_free(v.err)
+    v.err = dup
+    v.verdict = TREE_VERDICT_PASS as U8
+    v.state = TREE_NODE_DONE as U8
+    when ok == 0:
+        v.verdict = TREE_VERDICT_FAIL as U8
+        v.state = TREE_NODE_FAILED as U8
+    *(n as *TaskNode) = v
+    return 0
+
+fn tree_node_state(p: Ptr, id: Ptr) -> I32:
+    let n: Ptr = tree_find(p, id)
+    when n == 0:
+        return TREE_ERR_NODE
+    return (*(n as *TaskNode)).state as I32
+
+fn tree_node_attempts(p: Ptr, id: Ptr) -> I32:
+    let n: Ptr = tree_find(p, id)
+    when n == 0:
+        return TREE_ERR_NODE
+    return (*(n as *TaskNode)).attempts
+
+fn tree_node_verdict(p: Ptr, id: Ptr) -> I32:
+    let n: Ptr = tree_find(p, id)
+    when n == 0:
+        return TREE_ERR_NODE
+    return (*(n as *TaskNode)).verdict as I32
+
+fn tree_node_kind(p: Ptr, id: Ptr) -> I32:
+    let n: Ptr = tree_find(p, id)
+    when n == 0:
+        return TREE_ERR_NODE
+    return (*(n as *TaskNode)).kind as I32
+
+# 交出一份可释放的副本：调用方要能把失败原因转述给模型，而不必持有节点。
+fn tree_node_err(p: Ptr, id: Ptr) -> Ptr:
+    let n: Ptr = tree_find(p, id)
+    when n == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text((*(n as *TaskNode)).err)
+
+fn tree_ok_or_done(s: U8) -> I32:
+    when s == TREE_NODE_DONE:
+        return 1
+    return 0
+
+fn tree_dep_satisfied(p: Ptr, dep_id: Ptr) -> I32:
+    let d: Ptr = tree_find(p, dep_id)
+    when d == 0:
+        return 0
+    return tree_ok_or_done((*(d as *TaskNode)).state)
+
+fn tree_deps_done(p: Ptr, n: Ptr) -> I32:
+    let k: I32 = tree_deps_n(n)
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        when tree_dep_satisfied(p, tree_deps_at(n, i)) == 0:
+            return 0
+        i = i + 1
+    return 1
+
+# 传播一轮：把所有「依赖里有 FAILED/SKIPPED」的 PENDING 标成 SKIPPED。
+# 反复扫到不动点，于是链式与菱形依赖都在一次调用里收敛（菱形只被标一次）。
+# 返回**被标掉的总条数**（不是扫了几轮）—— 调用方要据此回答"这一手砸了多少活"。
+fn tree_plan_settle(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    let moved: I32 = 1
+    let total: I32 = 0
+    loop:
+        when moved == 0:
+            break
+        moved = 0
+        let cur: Ptr = (*(p as *TaskPlan)).nodes
+        loop:
+            when cur == 0:
+                break
+            let v: TaskNode = *(cur as *TaskNode)
+            when v.state == TREE_NODE_PENDING:
+                when tree_deps_broken(p, cur) == 1:
+                    v.state = TREE_NODE_SKIPPED as U8
+                    *(cur as *TaskNode) = v
+                    moved = moved + 1
+            cur = tree_next(cur)
+        total = total + moved
+    return total
+
+fn tree_state_broken(s: U8) -> I32:
+    when s == TREE_NODE_FAILED:
+        return 1
+    when s == TREE_NODE_SKIPPED:
+        return 1
+    return 0
+
+fn tree_deps_broken(p: Ptr, n: Ptr) -> I32:
+    let k: I32 = tree_deps_n(n)
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        let d: Ptr = tree_find(p, tree_deps_at(n, i))
+        when d == 0:
+            return 1
+        when tree_state_broken((*(d as *TaskNode)).state) == 1:
+            return 1
+        i = i + 1
+    return 0
+
+fn tree_plan_running(p: Ptr) -> I32:
+    return tree_stat(p, TREE_NODE_RUNNING as U8)
+
+fn tree_plan_open(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    return tree_stat(p, TREE_NODE_PENDING as U8) + tree_stat(p, TREE_NODE_RUNNING as U8)
+
+# 树跑完 = 一个 PENDING/RUNNING 都不剩。注意「跑完」不等于「门过了」。
+fn tree_plan_settled(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    when tree_plan_open(p) > 0:
+        return 0
+    return 1
+
+# 门过 = 树跑完、没有任何 FAILED/SKIPPED、且每一道 verify 节点的 verdict 都是 PASS。
+# 「所有节点 DONE」与「门过」是两件事：一个只说手停没停，另一个说活干没干对。
+fn tree_plan_passed(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    when tree_plan_settled(p) == 0:
+        return 0
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        let v: TaskNode = *(cur as *TaskNode)
+        when v.state != TREE_NODE_DONE:
+            return 0
+        when v.kind == TREE_KIND_VERIFY:
+            when v.verdict != TREE_VERDICT_PASS:
+                return 0
+        cur = tree_next(cur)
+    return 1
+
+# 还差几项：没落地的节点数（PENDING/RUNNING/FAILED/SKIPPED 全算）。
+# 「还剩多少」比「做了几项」有用 —— 一个 FAILED 加三个被它砸成 SKIPPED 的下游，
+# 抬头里 done=1/5 说得再准也不如「还差 4 项」直接。
+fn tree_plan_left(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    let n: I32 = (*(p as *TaskPlan)).count - tree_stat(p, TREE_NODE_DONE as U8)
+    when n < 0:
+        return 0
+    return n
+
+# ----------------------------------------------------------------
+# 六之二、证据落树：把「工具真的跑了、结果是成是败」翻译成节点状态
+# ----------------------------------------------------------------
+
+# 逐字节等值才算命中，且 0 指针永不自等（缺参的调用不该关上一个声明过的节点）。
+fn tree_text_eq(a: Ptr, b: Ptr) -> I32:
+    when a == 0 || b == 0:
+        return 0
+    when hub_strcmp(a, b) != 0:
+        return 0
+    return 1
+
+# 一个节点的「可核对声明」：PRODUCE 是产出路径、VERIFY 是校验命令；ACTION 没有。
+fn tree_claim_text(n: Ptr) -> Ptr:
+    let v: TaskNode = *(n as *TaskNode)
+    when v.kind == TREE_KIND_PRODUCE:
+        return v.produced
+    when v.kind == TREE_KIND_VERIFY:
+        return v.verify_cmd
+    return 0 as Ptr
+
+# 命中判据是**一字不差的等值**，不是模糊匹配（判断 8）：produce 节点等的是 write/edit
+# 的 path 原文，verify 节点等的是 bash 的 command 原文。多一个空格就不算命中 ——
+# 宁可让收尾门再提醒一次，也不能把「写了另一个文件」记成「声明的那条产出已完成」。
+# 候选是 PENDING / RUNNING / **FAILED** 三态：FAILED 留在候选里，同一声明才允许重跑
+# （开工额度由 `tree_node_begin` 的 TREE_ATTEMPTS_MAX 卡，不在这条筛选里另设一份）。
+# 已 DONE 与已 SKIPPED 都不回收重开 —— 改写已完成的结论与作废的判断都是抹痕迹。
+# 取**第一个**命中的：重名节点在建树那一步就被 `tree_node_add` 拒了，所以「第一个」= 唯一一个。
+fn tree_evidence_find(p: Ptr, kind_want: U8, text: Ptr) -> Ptr:
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        let v: TaskNode = *(cur as *TaskNode)
+        when v.kind == kind_want:
+            when v.state == TREE_NODE_PENDING || v.state == TREE_NODE_RUNNING || v.state == TREE_NODE_FAILED:
+                when kind_want == TREE_KIND_ACTION:
+                    # ACTION 由不得模型点名，所以「最早一个」要落在**可做**的那一个上：
+                    # 依赖没齐的跳过，否则并行分支里的第一条读永远关不掉后面那些
+                    when tree_deps_done(p, cur) == 1:
+                        return cur
+                else:
+                    when tree_text_eq(tree_claim_text(cur), text) == 1:
+                        return cur
+        cur = tree_next(cur)
+    return 0 as Ptr
+
+# 一条证据落到树上：没在跑就先 begin（依赖必须齐），再 finish 成 DONE/FAILED。
+# 返回 0 = 命中并推进；TREE_ERR_NODE = 树上没有对应节点（**什么都没改**，调用方按
+# 「计划外的动作」处理）；TREE_ERR_DEPS = 命中了但依赖还没齐，节点不许开工；
+# TREE_ERR_RETRY = 该节点的开工额度（TREE_ATTEMPTS_MAX）用尽；TREE_ERR_STATE 见状态机。
+# 标成 FAILED 之后当场 `tree_plan_settle` —— 失败不向下传播的话，
+# 外循环会一直去调度那些注定做不完的下游。
+fn tree_evidence(p: Ptr, kind_want: U8, text: Ptr, ok: U8, err: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return TREE_ERR_ARG
+    when kind_want != TREE_KIND_ACTION:
+        when kind_want != TREE_KIND_PRODUCE && kind_want != TREE_KIND_VERIFY:
+            return TREE_ERR_ARG
+    let hit: Ptr = tree_evidence_find(p, kind_want, text)
+    when hit == 0:
+        return TREE_ERR_NODE
+    let hv: TaskNode = *(hit as *TaskNode)
+    # RUNNING 直接收尾（一条证据链上的两次调用：begin 已经发生过了）
+    when hv.state != TREE_NODE_RUNNING:
+        when tree_deps_done(p, hit) == 0:
+            return TREE_ERR_DEPS
+        let brc: I32 = tree_node_begin(p, hv.id)
+        when brc != 0:
+            return brc
+        hv = *(hit as *TaskNode)
+    when hv.state != TREE_NODE_RUNNING:
+        return TREE_ERR_STATE
+    let frc: I32 = tree_node_finish(p, hv.id, ok, err)
+    when frc != 0:
+        return frc
+    when ok == 0:
+        tree_plan_settle(p)
+    return 0
+
+# ----------------------------------------------------------------
+# 七、拓扑判环
+# ----------------------------------------------------------------
+
+# 指针集合的线性查表：图小（≤ TREE_NODE_MAX），不配哈希。
+fn tree_ptr_in(set: Ptr, n: I32, x: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_ptr(ptr_add(set, i * 8)) == x:
+            return 1
+        i = i + 1
+    return 0
+
+# from 是否**传递地**依赖 target。带「已看过」表的一趟广度走查，不递归。
+# 判断 7 的口径：只加深度上限是不够的 —— 递归 + 上限在一团环里是
+# `TREE_DEP_MAX ^ TREE_NODE_MAX`（8^12）次调用，那仍然是挂死，只是换了个数字。
+# 真正把它变成一条负码的是这张表：每个节点最多入队一次。
+fn tree_reaches(p: Ptr, from_id: Ptr, target: Ptr) -> I32:
+    when target == 0:
+        return 0
+    let start: Ptr = tree_find(p, from_id)
+    when start == 0:
+        return 0
+    let queue: Ptr = tool_heap_zero(TREE_NODE_MAX * 8)
+    let seen: Ptr = tool_heap_zero(TREE_NODE_MAX * 8)
+    when queue == 0 || seen == 0:
+        tool_heap_free(queue)
+        tool_heap_free(seen)
+        return 0
+    let tail: I32 = 0
+    let head: I32 = 0
+    let sn: I32 = 0
+    ptr_write_ptr(ptr_add(queue, tail * 8), start)
+    tail = tail + 1
+    ptr_write_ptr(ptr_add(seen, sn * 8), start)
+    sn = sn + 1
+    let hit: I32 = 0
+    loop:
+        when head >= tail:
+            break
+        let cur: Ptr = ptr_read_ptr(ptr_add(queue, head * 8))
+        head = head + 1
+        let k: I32 = tree_deps_n(cur)
+        let i: I32 = 0
+        loop:
+            when i >= k:
+                break
+            let dep: Ptr = tree_find(p, tree_deps_at(cur, i))
+            when dep == 0:
+                hit = 0
+            else:
+                when hub_strcmp((*(dep as *TaskNode)).id, target) == 0:
+                    hit = 1
+                else:
+                    when tree_ptr_in(seen, sn, dep) == 0:
+                        when tail < TREE_NODE_MAX:
+                            ptr_write_ptr(ptr_add(queue, tail * 8), dep)
+                            tail = tail + 1
+                            ptr_write_ptr(ptr_add(seen, sn * 8), dep)
+                            sn = sn + 1
+            i = i + 1
+        when hit == 1:
+            break
+    tool_heap_free(queue)
+    tool_heap_free(seen)
+    return hit
+
+# ----------------------------------------------------------------
+# 八、计划校验（README §七）
+# ----------------------------------------------------------------
+
+# verify_cmd 里有没有一个独立的 `--check` 词。判词不判子串（判断 2）：
+# `--checked`、`--checker` 都含着这七个字节，但它们都不做我们要的那件事。
+fn tree_cmd_has_check(cmd: Ptr) -> I32:
+    when cmd == 0:
+        return 0
+    let needle: Ptr = "--check" as Ptr
+    let ql: I32 = hub_strlen(needle)
+    let n: I32 = hub_strlen(cmd)
+    when n < ql:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i + ql > n:
+            break
+        let hit: I32 = 1
+        let j: I32 = 0
+        loop:
+            when j >= ql:
+                break
+            when ptr_read_u8(ptr_add(cmd, i + j)) != ptr_read_u8(ptr_add(needle, j)):
+                hit = 0
+            j = j + 1
+        when hit == 1:
+            let bbad: I32 = 0
+            when i > 0:
+                when ptr_read_u8(ptr_add(cmd, i - 1)) > 32:
+                    bbad = 1
+            let epos: I32 = i + ql
+            when epos < n:
+                when ptr_read_u8(ptr_add(cmd, epos)) > 32:
+                    bbad = 1
+            when bbad == 0:
+                return 1
+        i = i + 1
+    return 0
+
+# 结论写回计划：`valid` + 一句能照着做的理由。成功时把旧理由清掉（留着它会让人以为
+# 这份计划先坏过后好，而实际上是一次都没判错）。
+fn tree_verdict_set(p: Ptr, valid: U8, reason: Ptr) -> I32:
+    let v: TaskPlan = *(p as *TaskPlan)
+    v.valid = valid
+    tool_heap_free(v.reject_reason)
+    v.reject_reason = 0 as Ptr
+    when reason != 0:
+        v.reject_reason = tool_heap_dup_text(reason)
+    *(p as *TaskPlan) = v
+    return 0
+
+fn tree_reject_reason(p: Ptr) -> Ptr:
+    when tree_is_plan(p) == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text((*(p as *TaskPlan)).reject_reason)
+
+fn tree_valid(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    return (*(p as *TaskPlan)).valid as I32
+
+# 0 = 计划可以执行。负 = 违反，返回值即结论码，同时写进计划本身。
+# 幂等：同一棵树连判两次给同一个码，`reject_reason` 不累积。
+fn tree_validate_plan(p: Ptr, goal: U8) -> I32:
+    when tree_is_plan(p) == 0:
+        return TREE_ERR_ARG
+    when tree_goal_ok(goal) == 0:
+        return TREE_ERR_ARG
+    let v: TaskPlan = *(p as *TaskPlan)
+    when v.nodes == 0 || v.count <= 0:
+        tree_verdict_set(p, 0, "计划里一个节点都没有：先给出要做的事，再给校验它的命令。" as Ptr)
+        return TREE_ERR_NODE
+    let rc: I32 = tree_shape_ok(p)
+    when rc == TREE_ERR_NODE:
+        tree_verdict_set(p, 0, "计划结构不合契约：节点 id 必须全树唯一，produce 节点要写明产出，verify 节点要给出命令，且节点数与树长必须一致。" as Ptr)
+        return rc
+    when rc == TREE_ERR_DEPS:
+        tree_verdict_set(p, 0, "依赖表有问题：每个依赖都要指向计划里存在的节点，不许依赖自己，也不许绕成圈。" as Ptr)
+        return rc
+    when tree_plan_verify_ready(p) == 0:
+        tree_verdict_set(p, 0, "计划里没有一道真跑得动的校验门：至少一个 verify 节点的命令要带独立的 --check。" as Ptr)
+        return TREE_ERR_NO_VERIFY
+    when goal == TREE_GOAL_CHANGE:
+        when tree_plan_has_produce(p) == 0:
+            tree_verdict_set(p, 0, "这次目标要改动工作区，但计划里没有任何声明了产出文件的写节点。" as Ptr)
+            return TREE_ERR_NO_WRITE
+    tree_verdict_set(p, 1, 0 as Ptr)
+    return 0
+
+fn tree_plan_verify_ready(p: Ptr) -> I32:
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        let v: TaskNode = *(cur as *TaskNode)
+        when v.kind == TREE_KIND_VERIFY:
+            when tree_cmd_has_check(v.verify_cmd) == 1:
+                return 1
+        cur = tree_next(cur)
+    return 0
+
+fn tree_plan_has_produce(p: Ptr) -> I32:
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        let v: TaskNode = *(cur as *TaskNode)
+        when v.kind == TREE_KIND_PRODUCE:
+            return 1
+        cur = tree_next(cur)
+    return 0
+
+# 结构与依赖的逐节点走查：id 唯一、字段齐、链长与计数一致、依赖都存在、无环。
+fn tree_shape_ok(p: Ptr) -> I32:
+    let walk: I32 = 0
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        walk = walk + 1
+        let v: TaskNode = *(cur as *TaskNode)
+        when tree_id_ok(v.id) == 0:
+            return TREE_ERR_NODE
+        when tree_kind_ok(v.kind) == 0:
+            return TREE_ERR_NODE
+        # 找到自己是"自己"而不是"另一个同 id 的节点"，就是重名的判据：链上先到的是别人
+        let other: Ptr = tree_find(p, v.id)
+        when other != cur:
+            return TREE_ERR_NODE
+        when v.kind == TREE_KIND_PRODUCE:
+            when v.produced == 0 || hub_strlen(v.produced) <= 0:
+                return TREE_ERR_NODE
+        when v.kind == TREE_KIND_VERIFY:
+            when v.verify_cmd == 0 || hub_strlen(v.verify_cmd) <= 0:
+                return TREE_ERR_NODE
+        let k: I32 = tree_deps_n(cur)
+        let i: I32 = 0
+        loop:
+            when i >= k:
+                break
+            let d: Ptr = tree_deps_at(cur, i)
+            when hub_strcmp(d, v.id) == 0:
+                return TREE_ERR_DEPS
+            when tree_find(p, d) == 0:
+                return TREE_ERR_DEPS
+            i = i + 1
+        when tree_reaches(p, v.id, v.id) == 1:
+            return TREE_ERR_DEPS
+        cur = tree_next(cur)
+    when walk != (*(p as *TaskPlan)).count:
+        return TREE_ERR_NODE
+    return 0
+
+# ----------------------------------------------------------------
+# 九、渲染：给提示词的一段任务树 + 一句「现在可做什么」
+# 少列必说话；尾标自己写不下就整段不给（判断 6 的字节预算口径，与 P5/P6 同一条）。
+# ----------------------------------------------------------------
+
+fn tree_put(buf: Ptr, cap: I32, w: I32, t: Ptr) -> I32:
+    let n: I32 = hub_strlen(t)
+    when n <= 0:
+        return w
+    when w + n >= cap:
+        return w
+    ptr_memcpy(ptr_add(buf, w), t, n as U64)
+    return w + n
+
+fn tree_mark_n(rem: I32, cap: I32) -> Ptr:
+    return hub_format("(+%d 条未列：任务树渲染预算 %d 字节已满)\n" as Ptr, rem, cap) as Ptr
+
+fn tree_or_dash(t: Ptr) -> Ptr:
+    when t == 0:
+        return "-" as Ptr
+    return t
+
+fn tree_render(p: Ptr, out_cap: I32) -> Ptr:
+    when tree_is_plan(p) == 0:
+        return 0 as Ptr
+    when out_cap <= TREE_MARK * 2 || out_cap > TREE_RENDER_MAX:
+        return 0 as Ptr
+    let total: I32 = (*(p as *TaskPlan)).count
+    let head: Ptr = hub_format("任务树（%d 个节点，done=%d failed=%d skipped=%d，门=%s）\n" as Ptr,
+                               total, tree_stat(p, TREE_NODE_DONE as U8),
+                               tree_stat(p, TREE_NODE_FAILED as U8),
+                               tree_stat(p, TREE_NODE_SKIPPED as U8),
+                               tree_gate_name(p)) as Ptr
+    let hn: I32 = hub_strlen(head)
+    when hn + TREE_MARK >= out_cap:
+        return 0 as Ptr
+    let buf: Ptr = tool_heap_zero(out_cap)
+    when buf == 0:
+        return 0 as Ptr
+    let w: I32 = tree_put(buf, out_cap, 0, head)
+    let left: I32 = total
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        let line: Ptr = tree_node_line(cur)
+        let ln: I32 = hub_strlen(line)
+        # 每次落笔都留出尾标的位子：等到写不下了才丢节点，剩下的空档可能连
+        # 「+%d 条未列」都塞不进去，那就只能整段不给。留了位子，丢就丢得开口说话。
+        when w + ln >= out_cap - TREE_MARK:
+            cur = 0 as Ptr
+        else:
+            w = tree_put(buf, out_cap, w, line)
+            # 一行一节点：没有这一笔，渲染文本就是「节点挤在同一行」—— 门禁只数
+            # "  - t" 的个数看不见它，而它唯一的读者是模型（prompt_build 的树段）
+            w = tree_put(buf, out_cap, w, "\n" as Ptr)
+            left = left - 1
+            cur = tree_next(cur)
+        tool_heap_free(line)
+    when left > 0:
+        # 尾标是 hub_format 的返回值：编译器管的串，free 它就是在 free 一个没 malloc 过的指针
+        let mark: Ptr = tree_mark_n(left, out_cap)
+        let mn: I32 = hub_strlen(mark)
+        when mn <= 0 || w + mn >= out_cap:
+            tool_heap_free(buf)
+            return 0 as Ptr
+        w = tree_put(buf, out_cap, w, mark)
+    ptr_write_u8(ptr_add(buf, w), 0 as U8)
+    return buf
+
+fn tree_gate_name(p: Ptr) -> Ptr:
+    when tree_plan_passed(p) == 1:
+        return "过" as Ptr
+    return "未过" as Ptr
+
+fn tree_node_line(n: Ptr) -> Ptr:
+    let v: TaskNode = *(n as *TaskNode)
+    let tail: Ptr = 0 as Ptr
+    when v.err != 0:
+        tail = v.err
+    else:
+        when v.kind == TREE_KIND_VERIFY:
+            tail = v.verify_cmd
+        else:
+            tail = v.produced
+    let dep: Ptr = tree_deps_join(n)
+    let out: Ptr = 0 as Ptr
+    when dep == 0:
+        out = hub_format("  - %s [%s] %s：%s%s%s" as Ptr, v.id, tree_state_name(v.state),
+                         tree_kind_name(v.kind), tree_or_dash(v.title),
+                         tree_colon(tail), tree_or_empty(tail)) as Ptr
+    else:
+        out = hub_format("  - %s [%s] %s：%s%s%s（依赖 %s）" as Ptr, v.id, tree_state_name(v.state),
+                         tree_kind_name(v.kind), tree_or_dash(v.title),
+                         tree_colon(tail), tree_or_empty(tail), dep) as Ptr
+    tool_heap_free(dep)
+    let d: Ptr = tool_heap_dup_text(out)
+    return d
+
+fn tree_colon(t: Ptr) -> Ptr:
+    when t == 0:
+        return "" as Ptr
+    return " → " as Ptr
+
+fn tree_or_empty(t: Ptr) -> Ptr:
+    when t == 0:
+        return "" as Ptr
+    return t
+
+fn tree_deps_join(n: Ptr) -> Ptr:
+    let k: I32 = tree_deps_n(n)
+    when k <= 0:
+        return 0 as Ptr
+    let need: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        need = need + hub_strlen(tree_deps_at(n, i)) + 1
+        i = i + 1
+    let out: Ptr = tool_heap_zero(need)
+    when out == 0:
+        return 0 as Ptr
+    let w: I32 = 0
+    let g: I32 = 0
+    loop:
+        when g >= k:
+            break
+        when g > 0:
+            ptr_write_u8(ptr_add(out, w), 32 as U8)
+            w = w + 1
+        w = tree_put(out, need, w, tree_deps_at(n, g))
+        g = g + 1
+    ptr_write_u8(ptr_add(out, w), 0 as U8)
+    return out
+
+# 现在可做的节点：PENDING 且所有依赖都 DONE。这是任务树交给外循环的那一手 ——
+# 没有它，树就只是模型写下的一段话，没人照着调度（承画像层「必须有消费者」那条）。
+fn tree_ready_n(p: Ptr) -> I32:
+    when tree_is_plan(p) == 0:
+        return 0
+    let n: I32 = 0
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        when (*(cur as *TaskNode)).state == TREE_NODE_PENDING:
+            when tree_deps_done(p, cur) == 1:
+                n = n + 1
+        cur = tree_next(cur)
+    return n
+
+# 两趟走链：第一趟数出有几件可做（抬头里要用这个数），第二趟才落笔。
+# 一趟做完要开两块缓冲拼接，两趟做完只要一块 —— 节点上限 12，多走一趟不花钱。
+fn tree_ready(p: Ptr, out_cap: I32) -> Ptr:
+    when tree_is_plan(p) == 0:
+        return 0 as Ptr
+    when out_cap <= TREE_MARK * 2 || out_cap > TREE_RENDER_MAX:
+        return 0 as Ptr
+    let avail: I32 = tree_ready_n(p)
+    when avail <= 0:
+        return tool_heap_dup_text("没有可做的节点：要么全做完了，要么前面的失败把后面的都挡住了。" as Ptr)
+    let head: Ptr = hub_format("现在可做（%d 项）：\n" as Ptr, avail) as Ptr
+    let hn: I32 = hub_strlen(head)
+    when hn + TREE_MARK >= out_cap:
+        return 0 as Ptr
+    let buf: Ptr = tool_heap_zero(out_cap)
+    when buf == 0:
+        return 0 as Ptr
+    let w: I32 = tree_put(buf, out_cap, 0, head)
+    let listed: I32 = 0
+    let stop: I32 = 0
+    let cur: Ptr = (*(p as *TaskPlan)).nodes
+    loop:
+        when cur == 0:
+            break
+        when stop == 0:
+            let v: TaskNode = *(cur as *TaskNode)
+            when v.state == TREE_NODE_PENDING:
+                when tree_deps_done(p, cur) == 1:
+                    let line: Ptr = hub_format("  - %s %s" as Ptr, v.id, tree_or_dash(v.title)) as Ptr
+                    let ln: I32 = hub_strlen(line)
+                    when ln <= 0 || w + ln >= out_cap - TREE_MARK:
+                        stop = 1
+                    else:
+                        w = tree_put(buf, out_cap, w, line)
+                        w = tree_put(buf, out_cap, w, "\n" as Ptr)
+                        listed = listed + 1
+        # 走链这一步必须在 `when stop == 0:` 之外：写进块里，一旦 stop 置起来，
+        # cur 就永远不往前 —— 截断这个分支当场变成挂死（门禁 t10.ready_truncates）。
+        cur = tree_next(cur)
+    when listed < avail:
+        # 尾标与抬头都是 hub_format 的返回值：编译器管的串，free 即 abort（§25.2 之 5）
+        let mark: Ptr = tree_mark_n(avail - listed, out_cap)
+        let mn: I32 = hub_strlen(mark)
+        when mn <= 0 || w + mn >= out_cap:
+            tool_heap_free(buf)
+            return 0 as Ptr
+        w = tree_put(buf, out_cap, w, mark)
+    ptr_write_u8(ptr_add(buf, w), 0 as U8)
+    return buf
+
+# 一行摘要，给日志与遥测（不含正文，字段写死）。交出的必须是自己的副本：
+# hub_format 的返回值归编译器管，调用方按本模块头的约定去 free 就会 abort（§25.2 之 5）。
+fn tree_digest(p: Ptr) -> Ptr:
+    when tree_is_plan(p) == 0:
+        return 0 as Ptr
+    let s: Ptr = hub_format("plan nodes=%d done=%d failed=%d skipped=%d pending=%d running=%d valid=%d passed=%d" as Ptr,
+                            (*(p as *TaskPlan)).count, tree_stat(p, TREE_NODE_DONE as U8),
+                            tree_stat(p, TREE_NODE_FAILED as U8), tree_stat(p, TREE_NODE_SKIPPED as U8),
+                            tree_stat(p, TREE_NODE_PENDING as U8), tree_stat(p, TREE_NODE_RUNNING as U8),
+                            (*(p as *TaskPlan)).valid as I32, tree_plan_passed(p)) as Ptr
+    return tool_heap_dup_text(s)

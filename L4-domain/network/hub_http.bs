@@ -1,0 +1,518 @@
+# ================================================================
+# @title: HubHTTP — HTTP 语义
+# @layer: L4-domain/network
+# @category: network
+# @description: HTTP 请求/响应的统一 Hub 表示：方法/路径/状态/头部/载荷；协议层（http1/http2 适配器）负责帧收发，本结构承载语义
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_map.bs, L3-interaction/hub_message.bs
+# @ai_keywords: hub, http, 请求, 响应, L4, network
+# @usage: req = hub_http_request(HUB_HTTP_GET, "/api/x") 后 hub_http_set_header 设置头部
+# @complexity: medium
+# ================================================================
+
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_fn.bs"
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_map.bs"
+import "L2-structure/hub_slice.bs"
+import "L3-interaction/hub_message.bs"
+import "L4-domain/network/hub_tcp_socket.bs"
+import "L4-domain/network/net_common.bs"
+
+# ----------------------------------------------------------------
+# 一、方法与状态常量
+# ----------------------------------------------------------------
+
+const HUB_HTTP_GET     = 1
+const HUB_HTTP_POST    = 2
+const HUB_HTTP_PUT     = 3
+const HUB_HTTP_DELETE  = 4
+const HUB_HTTP_HEAD    = 5
+const HUB_HTTP_PATCH   = 6
+
+const HUB_HTTP_OK            = 200
+const HUB_HTTP_CREATED       = 201
+const HUB_HTTP_BAD_REQUEST   = 400
+const HUB_HTTP_NOT_FOUND     = 404
+const HUB_HTTP_SERVER_ERROR  = 500
+
+const HUB_HTTP_KIND_REQUEST  = 0
+const HUB_HTTP_KIND_RESPONSE = 1
+
+# ----------------------------------------------------------------
+# 二、布局（确定性：字段大小固定、偏移显式）
+# 头部集复用 L2 HubMap；载荷为任意 Hub 指针（引用计数持有）
+# ----------------------------------------------------------------
+
+view HubHTTP:
+    header: HubHeader @ 0    # type = HUB_HTTP
+    kind:     U8  @ 32       # REQUEST / RESPONSE
+    method:   U8  @ 33       # 方法：HUB_HTTP_GET_*（响应侧忽略）
+    status:   U16 @ 34       # 状态码（请求侧忽略）
+    path:     Ptr @ 40       # 请求路径（SAL string）
+    headers:  HubMap @ 48    # 头部集
+    payload:  Ptr @ 128      # 载荷 Hub（引用计数持有）
+    msg:      Ptr @ 136      # 关联的传输消息（HubMessage）
+
+const HUB_HTTP_SIZE = 144
+
+# ----------------------------------------------------------------
+# 三、生命周期
+# ----------------------------------------------------------------
+
+# 创建请求：方法 + 路径；头部表预分配 16 槽
+fn hub_http_request(method: U8, path: Ptr) -> HubHTTP:
+    let r: HubHTTP
+    r.header = hub_header_create(HUB_HTTP, HUB_HTTP_SIZE as U32)
+    r.kind = HUB_HTTP_KIND_REQUEST as U8
+    r.method = method
+    r.status = 0 as U16
+    r.path = path
+    r.headers = hub_map_create(16)
+    r.payload = 0 as Ptr
+    r.msg = 0 as Ptr
+    return r
+
+# 创建响应：状态码 + 载荷（引用计数持有，可为空）
+fn hub_http_response(status: U16, payload: Ptr) -> HubHTTP:
+    let r: HubHTTP
+    r.header = hub_header_create(HUB_HTTP, HUB_HTTP_SIZE as U32)
+    r.kind = HUB_HTTP_KIND_RESPONSE as U8
+    r.method = 0 as U8
+    r.status = status
+    r.path = 0 as Ptr
+    r.headers = hub_map_create(16)
+    r.payload = hub_ref(payload)
+    r.msg = 0 as Ptr
+    return r
+
+# 释放：头部表槽位与载荷引用是堆资源，逐一归还
+fn hub_http_free(r: HubHTTP, ops: HubReleaseFn):
+    hub_map_free(r.headers)
+    when r.payload != 0:
+        hub_unref(r.payload, ops)
+
+# ----------------------------------------------------------------
+# 四、头部与载荷操作
+# ----------------------------------------------------------------
+
+# 设置头部（同名覆盖语义由映射表保证）
+fn hub_http_set_header(r: HubHTTP, name: Ptr, value: Ptr):
+    hub_map_set_string(r.headers, name, value)
+
+# 读取头部；未命中返回空指针
+fn hub_http_get_header(r: HubHTTP, name: Ptr) -> Ptr:
+    return hub_map_get(r.headers, name, 0) as Ptr
+
+# 挂载载荷：先释放旧引用再持新引用，避免泄漏
+fn hub_http_set_payload(r: HubHTTP, payload: Ptr, ops: HubReleaseFn):
+    when r.payload != 0:
+        hub_unref(r.payload, ops)
+    r.payload = hub_ref(payload)
+
+# 关联传输消息（协议适配器填充，用于路由回送）
+fn hub_http_attach_msg(r: HubHTTP, m: Ptr):
+    r.msg = m
+# ----------------------------------------------------------------
+# 五、HTTP 请求构建与响应解析（BS 层算法）
+# ----------------------------------------------------------------
+# 方法名映射：方法常量 → 字符串
+fn hub_http_method_str(method: U8) -> Ptr:
+    when method == HUB_HTTP_GET:
+        return "GET"
+    when method == HUB_HTTP_POST:
+        return "POST"
+    when method == HUB_HTTP_PUT:
+        return "PUT"
+    when method == HUB_HTTP_DELETE:
+        return "DELETE"
+    when method == HUB_HTTP_HEAD:
+        return "HEAD"
+    when method == HUB_HTTP_PATCH:
+        return "PATCH"
+    return "GET"
+# 将 HubHTTP 请求构建为原始 HTTP/1.1 请求字节流
+# 返回新分配字符串（以 \0 结尾）；失败返回 0
+fn hub_http_build_request(r: HubHTTP, host: Ptr) -> Ptr:
+    when r.path == 0 || host == 0:
+        return 0 as Ptr
+    let req: Ptr = ptr_calloc(1, 1)
+    let mname: Ptr = hub_http_method_str(r.method)
+    req = hub_text_cat2(req, mname)
+    req = hub_text_cat2(req, " ")
+    req = hub_text_cat2(req, r.path)
+    req = hub_text_cat2(req, " HTTP/1.1\r\n")
+    req = hub_text_cat2(req, "Host: ")
+    req = hub_text_cat2(req, host)
+    req = hub_text_cat2(req, "\r\n")
+    req = hub_text_cat2(req, "Connection: close\r\n")
+    # 附加头部（遍历 HubMap）
+    let midx: I32 = hub_map_iter_first(r.headers)
+    loop:
+        when midx < 0:
+            break
+        let k: Ptr = hub_map_iter_key(r.headers, midx)
+        let vt: U8 = hub_map_iter_vtype(r.headers, midx)
+        when vt == HUB_V_STRING:
+            let v: Ptr = hub_map_iter_value(r.headers, midx) as Ptr
+            req = hub_text_cat2(req, k)
+            req = hub_text_cat2(req, ": ")
+            req = hub_text_cat2(req, v)
+            req = hub_text_cat2(req, "\r\n")
+        midx = hub_map_iter_next(r.headers, midx)
+    # 载荷长度
+    when r.payload != 0:
+        let plen: I32 = hub_ref_size(r.payload) as I32
+        req = hub_text_cat2(req, "Content-Length: ")
+        req = hub_text_cat_int(req, plen as I64)
+        req = hub_text_cat2(req, "\r\n")
+    req = hub_text_cat2(req, "\r\n")
+    # 追加载荷内容（简化：按已有 payload 数据区读出）
+    when r.payload != 0:
+        let plen: I32 = hub_ref_size(r.payload) as I32
+        when plen > 0:
+            req = hub_text_cat2(req, r.payload)
+    return req
+# 解析状态行（"HTTP/1.1 200 OK"），返回状态码；失败返回 0
+fn hub_http_parse_status(line: Ptr) -> U16:
+    when line == 0:
+        return 0 as U16
+    let n: I32 = hub_strlen(line)
+    let i: I32 = 0
+    # 跳过 "HTTP/"
+    loop:
+        when i >= n || ptr_read_u8(ptr_add(line, i)) == 32:
+            break
+        i = i + 1
+    # 跳过空格
+    loop:
+        when i >= n || ptr_read_u8(ptr_add(line, i)) != 32:
+            break
+        i = i + 1
+    # 读状态码（3位）
+    let code: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= 3 || i + j >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(line, i + j))
+        when c < 48 || c > 57:
+            break
+        code = code * 10 + (c - 48) as I32
+        j = j + 1
+    return code as U16
+# 解析响应：将原始响应字节流填充到 HubHTTP（头部+载荷）
+# 简化实现：先解析状态行，再逐行解析头部
+fn hub_http_parse_response(r: HubHTTP, resp: Ptr):
+    when resp == 0:
+        return
+    let n: I32 = hub_strlen(resp)
+    # 解析状态行（到第一个 \r\n）
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        let c: U8 = ptr_read_u8(ptr_add(resp, i))
+        when c == 13:
+            break
+        i = i + 1
+    let line: Ptr = ptr_calloc((i + 1) as U64, 1)
+    ptr_memcpy(line, resp, i as U64)
+    r.status = hub_http_parse_status(line)
+    ptr_free(line)
+    # 跳过 \r\n
+    i = i + 2
+    # 解析头部行（到空行）
+    loop:
+        when i >= n:
+            break
+        # 空行表示头部结束
+        when ptr_read_u8(ptr_add(resp, i)) == 13:
+            break
+        # 找行尾
+        let li: I32 = i
+        loop:
+            when li >= n:
+                break
+            when ptr_read_u8(ptr_add(resp, li)) == 13:
+                break
+            li = li + 1
+        # 在行内找冒号
+        let colon: I32 = -1
+        let j: I32 = i
+        loop:
+            when j >= li:
+                break
+            when ptr_read_u8(ptr_add(resp, j)) == 58:
+                colon = j
+                break
+            j = j + 1
+        when colon > i:
+            let name: Ptr = ptr_calloc((colon - i + 1) as U64, 1)
+            ptr_memcpy(name, ptr_add(resp, i), (colon - i) as U64)
+            let vstart: I32 = colon + 1
+            # 跳过前导空格
+            loop:
+                when vstart >= li || ptr_read_u8(ptr_add(resp, vstart)) != 32:
+                    break
+                vstart = vstart + 1
+            let val: Ptr = ptr_calloc((li - vstart + 1) as U64, 1)
+            ptr_memcpy(val, ptr_add(resp, vstart), (li - vstart) as U64)
+            hub_http_set_header(r, name, val)
+            ptr_free(name)
+            ptr_free(val)
+        # 跳到下一个 \r\n
+        i = li + 2
+    # 剩余部分作为载荷（简化：从随后 \r\n 后读起）
+    when i + 2 <= n:
+        let body_start: I32 = i + 2
+        when body_start < n:
+            let blen: I32 = n - body_start
+            let body: Ptr = ptr_calloc((blen + 1) as U64, 1)
+            ptr_memcpy(body, ptr_add(resp, body_start), blen as U64)
+            r.payload = body
+# ----------------------------------------------------------------
+# 六、基于 TCP 的实际收发（BS 层，运行时最小化）
+# ----------------------------------------------------------------
+# 发送 HTTP 请求到指定主机并接收响应
+# 返回填充好状态码/头部/载荷的响应 HubHTTP；失败返回 0
+fn hub_http_send(r: HubHTTP, host: Ptr, port: U16, timeout_ms: I32) -> Ptr:
+    when host == 0:
+        return 0 as Ptr
+    # 构建请求字节流
+    let raw: Ptr = hub_http_build_request(r, host)
+    when raw == 0:
+        return 0 as Ptr
+    # 建立 TCP 连接（BS 层封装）
+    let s: HubTCPSocket = hub_tcp_socket_new(host, port, timeout_ms)
+    when hub_tcp_connect(s) != 0:
+        ptr_free(raw)
+        return 0 as Ptr
+    # 发送请求
+    let sent: I32 = hub_tcp_send_string(s, raw)
+    ptr_free(raw)
+    when sent <= 0:
+        hub_tcp_close(s)
+        return 0 as Ptr
+    # 接收响应（分配缓冲区，循环读取）
+    let buf: Ptr = ptr_calloc(8192, 1)
+    let total: I32 = hub_tcp_recv_full(s, buf, 8191)
+    hub_tcp_close(s)
+    when total <= 0:
+        ptr_free(buf)
+        return 0 as Ptr
+    # 解析响应到新的 HubHTTP
+    let resp: HubHTTP = hub_http_response(0, 0)
+    hub_http_parse_response(resp, buf)
+    ptr_free(buf)
+    # 返回指针
+    let p: Ptr = ptr_alloc(HUB_HTTP_SIZE as U64)
+    *(p as *HubHTTP) = resp
+    return p
+
+# ----------------------------------------------------------------
+# 七、TCP 连接封装（供 SSH/SSE/JSON-RPC 复用）
+# 建立 TCP 连接并返回 socket fd；失败返回 -1
+# use_tls 参数保留供后续 TLS 扩展，当前仅建立明文连接
+# ----------------------------------------------------------------
+fn hub_http_connect(host: Ptr, port: I32, use_tls: Bool) -> I32:
+    when host == 0:
+        return -1
+    return net_connect_tcp(host, port)
+
+# ----------------------------------------------------------------
+# 八、服务端请求解析（供 L5 http1 协议适配器委托）
+# 算法：首行按空格切方法/路径/版本；头部行按冒号切键值入头部表；
+# 空行后为载荷；结果填入 HubHTTP（kind=REQUEST）
+# ----------------------------------------------------------------
+
+# 从 data 的 *pos 处读一行（不含 CRLF），返回 \0 结尾的新缓冲；*pos 前移
+fn hub_http_req_readline(data: Ptr, n: I32, pos: Ptr) -> Ptr:
+    let cap: I32 = 1024
+    let buf: Ptr = hub_calloc(cap as U64, 1)
+    let w: I32 = 0
+    loop:
+        when *(pos as *I32) >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(data, *(pos as *I32))) as I32
+        *(pos as *I32) = *(pos as *I32) + 1
+        when c == 10:
+            break
+        when c == 13:
+            continue
+        when w >= cap - 1:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+    hub_ptr_write_u8(hub_ptr_add(buf, w), 0 as U8)
+    return buf
+
+# 方法名转常量：按长度与首字母区分（内部辅助）
+fn hub_http_method_of(m: Ptr, n: I32) -> U8:
+    when n == 3:
+        when hub_ptr_read_u8(m) == 71:
+            return HUB_HTTP_GET as U8
+    when n == 4:
+        when hub_ptr_read_u8(hub_ptr_add(m, 1)) == 79:
+            return HUB_HTTP_POST as U8
+        when hub_ptr_read_u8(hub_ptr_add(m, 1)) == 85:
+            return HUB_HTTP_PUT as U8
+        when hub_ptr_read_u8(hub_ptr_add(m, 1)) == 69:
+            return HUB_HTTP_HEAD as U8
+    when n == 5:
+        return HUB_HTTP_PATCH as U8
+    when n == 6:
+        return HUB_HTTP_DELETE as U8
+    return HUB_HTTP_GET as U8
+
+# 解析 HTTP/1.1 请求字节流为 HubHTTP（kind=REQUEST）
+# r 需先经 hub_http_request 或 hub_http_response 初始化；成功返回 0，报文不完整返回 -1
+fn hub_http_parse_request(r: HubHTTP, data: Ptr, n: I32) -> I32:
+    when n < 14:
+        return -1
+    r.kind = HUB_HTTP_KIND_REQUEST as U8
+    let pp: Ptr = hub_calloc(4, 1)
+    *(pp as *I32) = 0
+    # 请求行：切两个空格段
+    let line: Ptr = hub_http_req_readline(data, n, pp)
+    let len: I32 = hub_strlen(line)
+    let sp1: I32 = 0 - 1
+    let sp2: I32 = 0 - 1
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) == 32:
+            when sp1 < 0:
+                sp1 = i
+            else:
+                when sp2 < 0:
+                    sp2 = i
+        i = i + 1
+    when sp1 <= 0 || sp2 <= sp1:
+        hub_free(line)
+        hub_free(pp)
+        return -1
+    r.method = hub_http_method_of(line, sp1)
+    let path: Ptr = hub_calloc((sp2 - sp1) as U64, 1)
+    hub_memcpy(path, hub_ptr_add(line, sp1 + 1), (sp2 - sp1 - 1) as U64)
+    r.path = path
+    hub_free(line)
+    # 头部行：按冒号切键值；空行结束
+    let done: Bool = false
+    loop:
+        when done:
+            break
+        line = hub_http_req_readline(data, n, pp)
+        len = hub_strlen(line)
+        when len == 0:
+            done = true
+        else:
+            let ci: I32 = 0 - 1
+            let j: I32 = 0
+            loop:
+                when j >= len:
+                    break
+                when hub_ptr_read_u8(hub_ptr_add(line, j)) == 58:
+                    ci = j
+                    break
+                j = j + 1
+            when ci > 0:
+                let name: Ptr = hub_calloc((ci + 1) as U64, 1)
+                hub_memcpy(name, line, ci as U64)
+                let vstart: I32 = ci + 1
+                when hub_ptr_read_u8(hub_ptr_add(line, vstart)) == 32:
+                    vstart = vstart + 1
+                let vlen: I32 = len - vstart
+                let value: Ptr = hub_calloc((vlen + 1) as U64, 1)
+                hub_memcpy(value, hub_ptr_add(line, vstart), vlen as U64)
+                hub_http_set_header(r, name, value)
+                hub_free(name)
+                hub_free(value)
+        hub_free(line)
+    # 载荷：空行后的剩余字节
+    let body_off: I32 = *(pp as *I32)
+    hub_free(pp)
+    when body_off < n:
+        let bn: I32 = n - body_off
+        let payload: Ptr = hub_calloc((bn + 1) as U64, 1)
+        hub_memcpy(payload, hub_ptr_add(data, body_off), bn as U64)
+        r.payload = payload
+    return 0
+
+# 向切片追加 \0 结尾字符串：逐字符写入（内部辅助）
+fn hub_http_slice_puts(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 非负整数转 \0 结尾字符串：逐位取余（内部辅助）
+fn hub_http_num_str(v: I32) -> Ptr:
+    let buf: Ptr = hub_calloc(12 as U64, 1)
+    let w: I32 = 0
+    when v == 0:
+        hub_ptr_write_u8(buf, 48 as U8)
+        w = 1
+    let t: I32 = v
+    loop:
+        when t <= 0:
+            break
+        let d: I32 = t - (t / 10) * 10
+        hub_ptr_write_u8(hub_ptr_add(buf, w), (48 + d) as U8)
+        w = w + 1
+        t = t / 10
+    hub_ptr_write_u8(hub_ptr_add(buf, w), 0 as U8)
+    # 反转有效位
+    let l: I32 = 0
+    let rr: I32 = w - 1
+    loop:
+        when l >= rr:
+            break
+        let tmp: U8 = hub_ptr_read_u8(hub_ptr_add(buf, l))
+        hub_ptr_write_u8(hub_ptr_add(buf, l), hub_ptr_read_u8(hub_ptr_add(buf, rr)))
+        hub_ptr_write_u8(hub_ptr_add(buf, rr), tmp)
+        l = l + 1
+        rr = rr - 1
+    return buf
+
+# 状态码转原因短语（内部辅助，未收录按 200 语义）
+fn hub_http_reason(status: U16) -> Ptr:
+    when status == HUB_HTTP_CREATED:
+        return "Created"
+    when status == HUB_HTTP_BAD_REQUEST:
+        return "Bad Request"
+    when status == HUB_HTTP_NOT_FOUND:
+        return "Not Found"
+    when status == HUB_HTTP_SERVER_ERROR:
+        return "Internal Server Error"
+    return "OK"
+
+# 将 HubHTTP 响应构建为原始 HTTP/1.1 报文
+# 返回新分配的 HubSlice；r 应为响应形态（hub_http_response 创建）
+fn hub_http_build_response(r: HubHTTP) -> HubSlice:
+    let out: HubSlice = slice_create(1, 128)
+    hub_http_slice_puts(out, "HTTP/1.1 ")
+    let status_str: Ptr = hub_http_num_str(r.status as I32)
+    hub_http_slice_puts(out, status_str)
+    hub_free(status_str)
+    slice_wbyte(out, 0x20)
+    hub_http_slice_puts(out, hub_http_reason(r.status))
+    slice_wbyte(out, 0x0D)
+    slice_wbyte(out, 0x0A)
+    hub_http_slice_puts(out, "Content-Type: text/plain\r\n")
+    hub_http_slice_puts(out, "Content-Length: ")
+    let plen: I32 = 0
+    when r.payload != 0:
+        plen = hub_strlen(r.payload)
+    let plen_str: Ptr = hub_http_num_str(plen)
+    hub_http_slice_puts(out, plen_str)
+    hub_free(plen_str)
+    hub_http_slice_puts(out, "\r\n\r\n")
+    when r.payload != 0:
+        hub_http_slice_puts(out, r.payload)
+    return out

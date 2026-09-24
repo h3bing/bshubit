@@ -1,0 +1,319 @@
+# ================================================================
+# @title: agent_loop_min 门禁 — 外循环最小闭环（离线 mock 传输 + 真编译）
+# @layer: tests
+# @category: test
+# @description: 用注册的假传输按请求内容给出定稿响应，逐轮重放「草稿→内存编译失败→落盘→文件编译失败→修复→通过→收口」，另钉住收尾门两次提醒后判负、只读目标即刻放行、坏参数不夭折、未注册传输与额度耗尽的透传码、截断与空响应的专属码，以及一次性副本与 C 产物不留残file
+# @related: L6-app/agent/orchestrator.bs, L6-app/agent/tools/tool_compile.bs, L6-app/agent/llm/llm_transport.bs
+# @ai_keywords: 测试, orchestrator, 外循环, 收尾门, mock, compile, 预算, agent
+# @usage: bash tests/run.sh agent_loop_min
+# @complexity: high
+# ================================================================
+#
+# 出网的只有「不测的那半」：HTTP 往返在 tests/agent_http_roundtrip.sh。本例把
+# 传输换成一张表里的假行，响应体由**请求内容**决定（数请求里有几条 role=tool 的
+# 回填），于是 mock 天然无状态、可重放，且顺手证明了「工具结果真的进了下一轮请求」。
+#
+# 编译是**真编译**：子进程跑 bin/bscc。这里刻意只打印 ok/退出码一级的判定，
+# 不打印诊断正文 —— 诊断文字属于编译器，随编译器演进而变，钉进期望文件就是把
+# 本例的成败绑在一次无关的编译器改版上。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/orchestrator.bs"
+
+const GATE_WS = "/tmp/bsh_agent_loop"
+const GATE_FILE = "/tmp/bsh_agent_loop/p1.bs"
+const GATE_TMP1 = "/tmp/bsh_agent_loop/.agent/tmp/c1.bs"
+const GATE_TMP2 = "/tmp/bsh_agent_loop/.agent/tmp/c2.bs"
+const GATE_ART2 = "/tmp/bsh_agent_loop/.agent/tmp/o2.c"
+
+# ---- 定稿响应体里的 arguments 段（内层 JSON 被转义两次的样子）----
+# 源文本里那处类型错（缺 as Ptr）是**故意**的：编译器就是本例的裁判
+const A_DRAFT = "{\\\"path\\\":\\\"p1.bs\\\",\\\"content\\\":\\\"fn main() -> I32:\\\\n    let p: Ptr = 0\\\\n    return 0\\\\n\\\"}"
+const A_CHECK = "{\\\"path\\\":\\\"p1.bs\\\"}"
+const A_EDIT = "{\\\"path\\\":\\\"p1.bs\\\",\\\"old_string\\\":\\\"let p: Ptr = 0\\\",\\\"new_string\\\":\\\"let p: Ptr = 0 as Ptr\\\"}"
+const A_STAGEC = "{\\\"path\\\":\\\"p1.bs\\\",\\\"stage\\\":\\\"c\\\"}"
+const A_BAD = "nope {"
+
+const R_STOP = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"改好了，compile 已通过。\"},\"finish_reason\":\"stop\"}]}"
+const R_LENGTH = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"length\"}]}"
+const R_EMPTY = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null},\"finish_reason\":\"stop\"}]}"
+
+# ----------------------------------------------------------------
+# 一、假传输：一行表，签名与 http 完全同形（换实现不改 provider/编排/工具层）
+# ----------------------------------------------------------------
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep                       # 没有连接这回事：端点指针即句柄
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+# 请求体里已经回填了几条工具结果，就走到第几步
+# 收口那一格走 hub_format 而非直接 return 字面量：const 串是 .rodata 视图，
+# 从函数里原样交出去会被「悬垂返回」检查拦下（E1016），过一道 arena 才是本分
+fn mock_step(toolres: I32) -> Ptr:
+    when toolres == 0:
+        return mock_call("m1" as Ptr, "compile" as Ptr, A_DRAFT as Ptr)
+    when toolres == 1:
+        return mock_call("m2" as Ptr, "write" as Ptr, A_DRAFT as Ptr)
+    when toolres == 2:
+        return mock_call("m3" as Ptr, "compile" as Ptr, A_CHECK as Ptr)
+    when toolres == 3:
+        return mock_call("m4" as Ptr, "edit" as Ptr, A_EDIT as Ptr)
+    when toolres == 4:
+        return mock_call("m5" as Ptr, "compile" as Ptr, A_STAGEC as Ptr)
+    return hub_format("%s" as Ptr, R_STOP as Ptr) as Ptr
+
+fn mock_call(id: Ptr, name: Ptr, argobj: Ptr) -> Ptr:
+    return hub_format("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}" as Ptr,
+                      id, name, argobj) as Ptr
+
+# 剧本号取自 system 正文里的标记子串：定位失败轮时不必猜是哪条剧本在跑
+fn mock_scen(req: Ptr) -> I32:
+    when hub_text_find(req, "SCR1" as Ptr) >= 0:
+        return 1
+    when hub_text_find(req, "SCR2" as Ptr) >= 0:
+        return 2
+    when hub_text_find(req, "SCR4" as Ptr) >= 0:
+        return 4
+    when hub_text_find(req, "SCR7" as Ptr) >= 0:
+        return 7
+    when hub_text_find(req, "SCR8" as Ptr) >= 0:
+        return 8
+    return 0
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    let n: I32 = hub_text_count_sub(req, "\"role\":\"tool\"" as Ptr)
+    let sc: I32 = mock_scen(req)
+    let body: Ptr = R_STOP as Ptr
+    when sc == 1:
+        body = mock_step(n)
+    else:
+        when sc == 4:
+            when n == 0:
+                body = mock_call("b1" as Ptr, "read" as Ptr, A_BAD as Ptr)
+        else:
+            when sc == 7:
+                body = R_LENGTH as Ptr
+            else:
+                when sc == 8:
+                    body = R_EMPTY as Ptr
+    # sc==2/未知：一律只叙述不动手（2 交给收尾门处置，未知则是用法出错）
+    hub_println(hub_format("  mock s=%d tools=%d bytes=%d" as Ptr, sc, n, hub_strlen(body)))
+    # 出参归 Tier-2 堆：provider 收到后 tool_heap_free，给 arena 串即越界 free
+    *(out as *Ptr) = tool_heap_dup_text(body)
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+# ----------------------------------------------------------------
+# 二、断言小工具
+# ----------------------------------------------------------------
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn log_has(log: Ptr, needle: Ptr) -> I32:
+    let cur: Ptr = msg_log_head(log)
+    loop:
+        when cur == 0:
+            return 0
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0 && hub_text_find(v.content, needle) >= 0:
+            return 1
+        cur = v.next
+    return 0
+
+fn log_roles(log: Ptr) -> Void:
+    let cur: Ptr = msg_log_head(log)
+    let p: Ptr = "" as Ptr
+    loop:
+        when cur == 0:
+            break
+        let v: MsgRecord = *(cur as *MsgRecord)
+        p = hub_format("%s%d" as Ptr, p, v.role as I32)
+        cur = v.next
+    hub_println(hub_format("  roles=[%s]" as Ptr, p))
+    return
+
+fn one(k: Ptr, v: Ptr) -> Ptr:
+    let a: Ptr = tool_args_new()
+    tool_args_add(a, k, v)
+    return a
+
+fn two(k1: Ptr, v1: Ptr, k2: Ptr, v2: Ptr) -> Ptr:
+    let a: Ptr = tool_args_new()
+    tool_args_add(a, k1, v1)
+    tool_args_add(a, k2, v2)
+    return a
+
+# 每个剧本一个干净日志：system 正文里的 SCRn 就是 mock 的剧本选择子
+fn new_log(marker: Ptr, ask: Ptr) -> Ptr:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, marker, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, ask, 0 as Ptr)
+    return log
+
+fn main() -> I32:
+    hub_mkdir(GATE_WS as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_loop/.agent" as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_loop/.agent/tmp" as Ptr, 493)
+    hub_unlink(GATE_FILE as Ptr)
+    hub_unlink(GATE_TMP1 as Ptr)
+    hub_unlink(GATE_TMP2 as Ptr)
+    hub_unlink(GATE_ART2 as Ptr)
+
+    tool_registry_init()
+    let mrc: I32 = llm_transport_register("mock" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO)
+    hub_println(hub_format("t0 register_mock=%d tools=%d" as Ptr, mrc, agent_tool_count()))
+
+    let budget: Ptr = tool_budget_default()
+    let ctx: Ptr = tool_ctx_create(GATE_WS as Ptr, 0 as Ptr, "gate" as Ptr, budget)
+    # 编译器绝对路径：cwd 是仓库根（run.sh 已 cd），工作区在 /tmp，相对 cc 会指空
+    let root: Ptr = hub_getcwd()
+    let cc: Ptr = hub_format("%s/bin/bscc" as Ptr, root) as Ptr
+    tool_ctx_set_cc(ctx, cc)
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+
+    # ---- t1 主轨迹：草稿→内存编译失败→落盘→文件编译失败→修复→通过→收口 ----
+    let log1: Ptr = new_log("SCR1" as Ptr, "写一个 p1.bs 并让它能编译" as Ptr)
+    let cfg1: Ptr = orch_cfg_new(ctx, log1, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    orch_cfg_set_limits(cfg1, 512, 70)
+    let v1: I32 = orch_run(cfg1)
+    let c1: OrchCfg = *(cfg1 as *OrchCfg)
+    hub_println(hub_format("t1 verdict=%d turns=%d writes=%d compiles=%d calls=%d open=%d gate_used=%d msgs=%d" as Ptr,
+                           v1, c1.turns, c1.writes, c1.compiles_ok, c1.tool_calls, c1.open_writes, c1.gate_used,
+                           msg_log_count(log1)))
+    hub_println(hub_format("t1 diag_reached_model=%d file_ok=%d tmp1=%d tmp2=%d art=%d" as Ptr,
+                           log_has(log1, "\"error_count\"" as Ptr),
+                           yes(hub_file_exists(GATE_FILE as Ptr)),
+                           yes(hub_file_exists(GATE_TMP1 as Ptr)),
+                           yes(hub_file_exists(GATE_TMP2 as Ptr)),
+                           yes(hub_file_exists(GATE_ART2 as Ptr))))
+    hub_println(hub_format("t1 final=[%s]" as Ptr, hub_readfile(GATE_FILE as Ptr)))
+    let lb1: LoopBudget = *(budget as *LoopBudget)
+    hub_println(hub_format("t1 budget turns=%d compiles=%d tools=%d tokens=%d rejects=%d" as Ptr,
+                           lb1.turns_used, lb1.compiles_used, lb1.tool_calls_used, lb1.tokens_used, lb1.gate_rejects))
+
+    # ---- t2 收尾门：改动类目标只叙述不动手，两次提醒后判负 ----
+    let log2: Ptr = new_log("SCR2" as Ptr, "改一个文件" as Ptr)
+    let cfg2: Ptr = orch_cfg_new(ctx, log2, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    let v2: I32 = orch_run(cfg2)
+    let c2: OrchCfg = *(cfg2 as *OrchCfg)
+    hub_println(hub_format("t2 verdict=%d turns=%d gate_used=%d reminders=%d writes=%d" as Ptr,
+                           v2, c2.turns, c2.gate_used, log_has(log2, "收尾被拒" as Ptr), c2.writes))
+    log_roles(log2)
+    orch_cfg_free(cfg2)
+    msg_log_free(log2)
+
+    # ---- t3 只读目标：写完不需要编译，一句结论即放行 ----
+    let log3: Ptr = new_log("SCR2" as Ptr, "审一下这份代码" as Ptr)
+    let cfg3: Ptr = orch_cfg_new(ctx, log3, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    let v3: I32 = orch_run(cfg3)
+    hub_println(hub_format("t3 verdict=%d turns=%d" as Ptr, v3, orch_turns(cfg3)))
+    orch_cfg_free(cfg3)
+    msg_log_free(log3)
+
+    # ---- t4 坏参数：不夭折，把「未执行 + 原文」回灌后继续 ----
+    let log4: Ptr = new_log("SCR4" as Ptr, "读点东西" as Ptr)
+    let cfg4: Ptr = orch_cfg_new(ctx, log4, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    let v4: I32 = orch_run(cfg4)
+    hub_println(hub_format("t4 verdict=%d turns=%d calls=%d bounced=%d" as Ptr,
+                           v4, orch_turns(cfg4), orch_calls(cfg4),
+                           log_has(log4, "参数不是合法 JSON 对象" as Ptr)))
+    orch_cfg_free(cfg4)
+    msg_log_free(log4)
+
+    # ---- t5 上游错误原样透传：未注册传输 = -51，不是编排层的码 ----
+    let log5: Ptr = new_log("SCR2" as Ptr, "x" as Ptr)
+    let cfg5: Ptr = orch_cfg_new(ctx, log5, "m" as Ptr, "gone" as Ptr, ep, GOAL_READ)
+    let v5: I32 = orch_run(cfg5)
+    hub_println(hub_format("t5 verdict=%d turns=%d is_llm_code=%d" as Ptr, v5, orch_turns(cfg5),
+                           yes(v5 == LLM_ERR_TRANSPORT)))
+    orch_cfg_free(cfg5)
+    msg_log_free(log5)
+
+    # ---- t6 额度：回合耗尽回 -21，且一次请求都不发 ----
+    # max<=0 是「不限额」（budget_slot 的口径），要耗尽就得给出真实的 1/1
+    let b2: Ptr = tool_budget_default()
+    let lb2: LoopBudget = *(b2 as *LoopBudget)
+    lb2.max_turns = 1
+    lb2.turns_used = 1
+    *(b2 as *LoopBudget) = lb2
+    let ctx2: Ptr = tool_ctx_create(GATE_WS as Ptr, 0 as Ptr, "gate" as Ptr, b2)
+    tool_ctx_set_cc(ctx2, cc)
+    let log6: Ptr = new_log("SCR2" as Ptr, "x" as Ptr)
+    let cfg6: Ptr = orch_cfg_new(ctx2, log6, "m" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    let v6: I32 = orch_run(cfg6)
+    hub_println(hub_format("t6 verdict=%d turns=%d is_budget=%d" as Ptr, v6, orch_turns(cfg6),
+                           yes(v6 == BUDGET_ERR_EXHAUST)))
+    orch_cfg_free(cfg6)
+    msg_log_free(log6)
+    tool_ctx_free(ctx2)
+    tool_budget_free(b2)
+
+    # ---- t7 截断与空响应各有专属码（都不许被当成正常收口）----
+    let log7: Ptr = new_log("SCR7" as Ptr, "x" as Ptr)
+    let cfg7: Ptr = orch_cfg_new(ctx, log7, "m" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    let v7: I32 = orch_run(cfg7)
+    hub_println(hub_format("t7 truncated=%d" as Ptr, v7))
+    orch_cfg_free(cfg7)
+    msg_log_free(log7)
+    let log8: Ptr = new_log("SCR8" as Ptr, "x" as Ptr)
+    let cfg8: Ptr = orch_cfg_new(ctx, log8, "m" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    let v8: I32 = orch_run(cfg8)
+    hub_println(hub_format("t7 empty=%d" as Ptr, v8))
+    orch_cfg_free(cfg8)
+    msg_log_free(log8)
+
+    # ---- t8 配置残缺：orchestrator 自己不猜默认值 ----
+    hub_println(hub_format("t8 null_cfg=%d run_null=%d missing_field=%d bad_goal=%d" as Ptr,
+                           yes(orch_cfg_new(0 as Ptr, 0 as Ptr, 0 as Ptr, "mock" as Ptr, ep, GOAL_READ) == 0),
+                           orch_run(0 as Ptr),
+                           yes(orch_cfg_new(ctx, 0 as Ptr, "m" as Ptr, "mock" as Ptr, ep, GOAL_READ) == 0),
+                           yes(orch_cfg_new(ctx, log1, "m" as Ptr, "mock" as Ptr, ep, 9) == 0)))
+    # 空日志也要能构造：入口残缺由 orch_run 之外的第一道检查兜住
+    let elog: Ptr = msg_log_new()
+    let ecfg: Ptr = orch_cfg_new(ctx, elog, "m" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    hub_println(hub_format("t8 empty_log_runs=%d" as Ptr, yes(ecfg != 0)))
+    orch_cfg_free(ecfg)
+    msg_log_free(elog)
+
+    # ---- t9 直接调用 compile 工具的边界：未知 stage 明确拒绝、区外路径不进编译器 ----
+    show("t9-badstage", tool_guard_invoke(ctx, "compile" as Ptr,
+                                          two("path" as Ptr, "p1.bs" as Ptr, "stage" as Ptr, "exe" as Ptr)))
+    show("t9-outside", tool_guard_invoke(ctx, "compile" as Ptr, one("path" as Ptr, "/etc/passwd" as Ptr)))
+    llm_transport_unregister("mock" as Ptr)
+    orch_cfg_free(cfg1)
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    msg_log_free(log1)
+    llm_endpoint_free(ep)
+    agent_tool_clear()
+    return 0
+
+fn show(tag: Ptr, r: Ptr) -> Void:
+    let v: ToolResult = *(r as *ToolResult)
+    let data: Ptr = v.data
+    when data == 0:
+        data = "" as Ptr
+    # 只打印分类码与首行前缀：诊断正文属于编译器，不钉进期望文件
+    hub_println(hub_format("%s ok=%d code=%d head=%d" as Ptr, tag, v.ok as I32, v.code,
+                           yes(hub_text_find(data, "[" as Ptr) >= 0 || hub_strlen(data) > 0)))
+    tool_result_free(r)
+    return

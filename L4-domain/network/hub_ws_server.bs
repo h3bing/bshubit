@@ -1,0 +1,338 @@
+# ================================================================
+# @title: HubWsServer — WebSocket 服务端
+# @layer: L4-domain/network
+# @category: network
+# @description: RFC 6455 WebSocket 服务端：握手/帧收发/掩码，连接与帧双对象已融合（409/410），完整读取复用公共层
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, hub_web_socket.bs, net_common.bs, sha1.bs, base64.bs
+# @ai_keywords: hub, websocket, 服务端, rfc6455, L4
+# @usage: sock = hub_wsserver_new(port) 后 hub_wsserver_accept/hub_wsserver_read_frame 操作
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — HubWebSocket 服务端（hub_ws_server）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/crypto/sha1.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L4-domain/network/hub_web_socket.bs"
+import "L4-domain/network/net_common.bs"
+
+# ================================================================
+# ByteStream Net 库 — HubWebSocket 服务器
+# ================================================================
+# RFC 6455 HubWebSocket server with handshake, framing, masking.
+# 依赖: core.bs, compress/slice.bs
+# ================================================================
+
+# --------------------------------------------------------
+# HubWebSocket constants
+# --------------------------------------------------------
+const WS_OPCODE_CONTINUATION: U8 = 0
+const WS_OPCODE_TEXT: U8 = 1
+const WS_OPCODE_BINARY: U8 = 2
+const WS_OPCODE_CLOSE: U8 = 8
+const WS_OPCODE_PING: U8 = 9
+const WS_OPCODE_PONG: U8 = 10
+
+# --------------------------------------------------------
+# HubWebSocket connection view
+# --------------------------------------------------------
+view HubWsConn:
+    header: HubHeader @ 0  # type = HUB_WS_CONN
+    sock: I32 @ 32
+    connected: Bool @ 36
+    state: I32 @ 40        # 0=handshake, 1=open, 2=closing, 3=closed
+    buf: Ptr @ 48
+    buf_len: I32 @ 56
+    buf_cap: I32 @ 60
+    user_data: Ptr @ 64
+
+# --------------------------------------------------------
+# HubWebSocket frame view
+# --------------------------------------------------------
+view HubWsFrame:
+    header: HubHeader @ 0  # type = HUB_WS_FRAME
+    fin: Bool @ 32
+    opcode: U8 @ 33
+    masked: Bool @ 34
+    payload_len: I32 @ 36
+    payload: Ptr @ 40
+    mask_key: Ptr @ 48
+
+# --------------------------------------------------------
+# 创建 HubWebSocket server
+# --------------------------------------------------------
+fn hub_wsserver_new(port: I32) -> I32:
+    # 复用公共服务端建站函数（socket + SO_REUSEADDR + bind + listen）
+    let sock: I32 = net_listen_tcp(port)
+    when sock < 0: return -1
+    # SO_RCVTIMEO: 监听套接字接收超时 1 秒, 使 accept 阻塞超时返回,
+    # 主循环可继续执行 5s 定时器 (空闲进化/热重载检查), 避免被 accept 饿死
+    # Linux: SOL_SOCKET=1, SO_RCVTIMEO=20, timeval = {tv_sec=1, tv_usec=0}
+    let tv: Ptr = ptr_alloc(16 as U64)
+    ptr_memset(tv, 0, 16 as U64)
+    ptr_write_i64(tv, 1 as I64)
+    hub_setsockopt(sock, 1, 20, tv, 16)
+    ptr_free(tv)
+    return sock
+
+# --------------------------------------------------------
+# 接受 HubWebSocket 连接
+# --------------------------------------------------------
+fn hub_wsserver_accept(server_sock: I32) -> Ptr:
+    let client_sock: I32 = hub_accept(server_sock, null, null)
+    when client_sock < 0: return null
+    
+    let conn: Ptr = ptr_alloc(40 as U64)
+    when conn == null:
+        hub_sys_close(client_sock)
+        return null
+    ptr_memset(conn, 0, 40 as U64)
+    ptr_write_i32(ptr_add(conn, 32 as I32), client_sock)
+    ptr_write_bool(ptr_add(conn, 36 as I32), true)
+    ptr_write_i32(ptr_add(conn, 40 as I32), 0)  # handshake state
+    let buf: Ptr = ptr_alloc(65536 as U64)
+    ptr_write_ptr(ptr_add(conn, 48 as I32), buf)
+    ptr_write_i32(ptr_add(conn, 60 as I32), 65536)
+    return conn
+
+# --------------------------------------------------------
+# 执行 HubWebSocket handshake (server side)
+# --------------------------------------------------------
+fn hub_wsserver_handshake(conn: Ptr) -> Bool:
+    when conn == null: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    
+    # Read HTTP upgrade request
+    let buf: Ptr = ptr_alloc(65536 as U64)
+    let n: I32 = hub_recv(sock, buf, 65536, 0)
+    when n < 10:
+        ptr_free(buf)
+        return false
+    
+    # Find Sec-HubWebSocket-Key header
+    let key: Ptr = null
+    let key_len: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n - 20: break
+        # Look for "Sec-HubWebSocket-Key:"
+        when (ptr_read_u8(ptr_add(buf, i as I32)) == 83) && (ptr_read_u8(ptr_add(buf, (i + 1) as I32)) == 101) && (ptr_read_u8(ptr_add(buf, (i + 2) as I32)) == 99):  # 'Sec'
+            # Found — extract key value
+            let j: I32 = i + 19  # skip "Sec-HubWebSocket-Key:"
+            loop:
+                when j >= n: break
+                when ptr_read_u8(ptr_add(buf, j as I32)) == 13:  # '\r'
+                    break
+                j = j + 1
+            let key_start: I32 = i + 19
+            key_len = j - key_start
+            # Skip leading spaces
+            let ks: I32 = key_start
+            loop:
+                when ks >= j: break
+                when ptr_read_u8(ptr_add(buf, ks as I32)) != 32: break
+                ks = ks + 1
+            key = ptr_add(buf, ks as I32)
+            break
+        i = i + 1
+    
+    when key == null:
+        ptr_free(buf)
+        return false
+    
+    # Compute SHA-1 of key + magic string
+    let magic: Ptr = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    let combined: Ptr = ptr_alloc((key_len + 36) as U64)
+    ptr_memcpy(combined, key, key_len as U64)
+    ptr_memcpy(ptr_add(combined, key_len as I32), magic, 36 as U64)
+    let hash: Ptr = hub_sha1_hash(combined, key_len + 36)
+    ptr_free(combined)
+    let accept_key: Ptr = base64_encode(hash, 20)
+    ptr_free(hash)
+    
+    # Send HTTP 101 Switching Protocols
+    let resp: Ptr = ptr_alloc(512 as U64)
+    let pos: I32 = 0
+    ptr_memcpy(resp, "HTTP/1.1 101 Switching Protocols\r\n", 34 as U64)
+    pos = 34
+    ptr_memcpy(ptr_add(resp, pos as I32), "Upgrade: websocket\r\n", 20 as U64)
+    pos = pos + 20
+    ptr_memcpy(ptr_add(resp, pos as I32), "Connection: Upgrade\r\n", 21 as U64)
+    pos = pos + 21
+    ptr_memcpy(ptr_add(resp, pos as I32), "Sec-WebSocket-Accept: ", 22 as U64)
+    pos = pos + 22
+    let ak_len: I32 = hub_bytes(accept_key)
+    ptr_memcpy(ptr_add(resp, pos as I32), accept_key, ak_len as U64)
+    pos = pos + ak_len
+    ptr_memcpy(ptr_add(resp, pos as I32), "\r\n\r\n", 4 as U64)
+    pos = pos + 4
+    
+    hub_send(sock, resp, pos as U64, 0)
+    ptr_free(resp)
+    ptr_free(accept_key)
+    ptr_free(buf)
+    
+    ptr_write_i32(ptr_add(conn, 40 as I32), 1)  # state = open
+    return true
+
+# --------------------------------------------------------
+# 读取 HubWebSocket frame
+# --------------------------------------------------------
+fn hub_wsserver_read_frame(conn: Ptr) -> Ptr:
+    when conn == null: return null
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    
+    # Read frame header (2 bytes minimum)
+    let hdr: Ptr = ptr_alloc(14 as U64)
+    let n: I32 = net_recv_all(sock, hdr, 2)
+    when n < 2:
+        ptr_free(hdr)
+        return null
+    
+    let b0: U8 = ptr_read_u8(hdr)
+    let b1: U8 = ptr_read_u8(ptr_add(hdr, 1 as I32))
+    
+    let fin: Bool = (b0 & 0x80) != 0
+    let opcode: U8 = (b0 & 0x0F) as U8
+    let masked: Bool = (b1 & 0x80) != 0
+    let payload_len: I32 = (b1 & 0x7F) as I32
+    
+    let actual_len: I32 = payload_len
+    when payload_len == 126:
+        let ext: Ptr = ptr_alloc(2 as U64)
+        net_recv_all(sock, ext, 2)
+        actual_len = ((ptr_read_u8(ext) as I32) << 8) | (ptr_read_u8(ptr_add(ext, 1)) as I32)
+        ptr_free(ext)
+    else when payload_len == 127:
+        let ext: Ptr = ptr_alloc(8 as U64)
+        net_recv_all(sock, ext, 8)
+        actual_len = (ptr_read_u8(ext) as I32) << 24
+        actual_len = actual_len | ((ptr_read_u8(ptr_add(ext, 1)) as I32) << 16)
+        actual_len = actual_len | ((ptr_read_u8(ptr_add(ext, 2)) as I32) << 8)
+        actual_len = actual_len | (ptr_read_u8(ptr_add(ext, 3)) as I32)
+        ptr_free(ext)
+    
+    # Read mask key
+    let mask_key: Ptr = null
+    when masked:
+        mask_key = ptr_alloc(4 as U64)
+        net_recv_all(sock, mask_key, 4)
+    
+    # Read payload
+    let payload: Ptr = ptr_alloc(actual_len as U64)
+    when actual_len > 0:
+        net_recv_all(sock, payload, actual_len)
+        # Unmask if needed
+        when masked && mask_key != null:
+            let i: I32 = 0
+            loop:
+                when i >= actual_len: break
+                let m: U8 = ptr_read_u8(ptr_add(mask_key, (i % 4) as I32))
+                let val: U8 = ptr_read_u8(ptr_add(payload, i as I32))
+                ptr_write_u8(ptr_add(payload, i as I32), val ^ m)
+                i = i + 1
+    
+    ptr_free(hdr)
+    
+    # Create frame object
+    let frame: Ptr = ptr_alloc(24 as U64)
+    ptr_write_bool(frame, fin)
+    ptr_write_u8(ptr_add(frame, 33 as I32), opcode)
+    ptr_write_bool(ptr_add(frame, 34 as I32), masked)
+    ptr_write_i32(ptr_add(frame, 36 as I32), actual_len)
+    ptr_write_ptr(ptr_add(frame, 40 as I32), payload)
+    ptr_write_ptr(ptr_add(frame, 48 as I32), mask_key)
+    return frame
+
+# --------------------------------------------------------
+# 发送 HubWebSocket frame
+# --------------------------------------------------------
+fn hub_wsserver_send_frame(conn: Ptr, opcode: U8, payload: Ptr, len: I32) -> I32:
+    when conn == null: return -1
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    
+    # Build frame header
+    let hdr: Ptr = ptr_alloc(14 as U64)
+    let pos: I32 = 0
+    
+    # FIN + opcode
+    ptr_write_u8(hdr, (0x80 | opcode) as U8)
+    pos = pos + 1
+    
+    # Mask bit + payload length (server frames are unmasked)
+    when len < 126:
+        ptr_write_u8(ptr_add(hdr, pos as I32), len as U8)
+        pos = pos + 1
+    else when len < 65536:
+        ptr_write_u8(ptr_add(hdr, pos as I32), 126)
+        pos = pos + 1
+        ptr_write_u8(ptr_add(hdr, pos as I32), (len >> 8) as U8)
+        ptr_write_u8(ptr_add(hdr, (pos + 1) as I32), len as U8)
+        pos = pos + 2
+    else:
+        ptr_write_u8(ptr_add(hdr, pos as I32), 127)
+        pos = pos + 1
+        ptr_write_u8(ptr_add(hdr, pos as I32), (len >> 24) as U8)
+        ptr_write_u8(ptr_add(hdr, (pos + 1) as I32), (len >> 16) as U8)
+        ptr_write_u8(ptr_add(hdr, (pos + 2) as I32), (len >> 8) as U8)
+        ptr_write_u8(ptr_add(hdr, (pos + 3) as I32), len as U8)
+        pos = pos + 4
+    
+    # Send header
+    hub_send(sock, hdr, pos as U64, 0)
+    ptr_free(hdr)
+    
+    # Send payload
+    when len > 0 && payload != null:
+        hub_send(sock, payload, len as U64, 0)
+    
+    return len
+
+# --------------------------------------------------------
+# 发送 text frame
+# --------------------------------------------------------
+fn hub_ws_server_send_text(conn: Ptr, text: Ptr) -> I32:
+    return hub_wsserver_send_frame(conn, WS_OPCODE_TEXT, text, hub_bytes(text))
+
+# --------------------------------------------------------
+# 发送 binary frame
+# --------------------------------------------------------
+fn hub_wsserver_sendbinary(conn: Ptr, data: Ptr, len: I32) -> I32:
+    return hub_wsserver_send_frame(conn, WS_OPCODE_BINARY, data, len)
+
+# --------------------------------------------------------
+# 发送 ping
+# --------------------------------------------------------
+fn hub_ws_server_send_ping(conn: Ptr) -> I32:
+    return hub_wsserver_send_frame(conn, WS_OPCODE_PING, null, 0)
+
+# --------------------------------------------------------
+# 发送 close
+# --------------------------------------------------------
+fn hub_wsserver_send_close(conn: Ptr) -> I32:
+    return hub_wsserver_send_frame(conn, WS_OPCODE_CLOSE, null, 0)
+
+# --------------------------------------------------------
+# 关闭连接
+# --------------------------------------------------------
+fn hub_wsserver_close_conn(conn: Ptr) -> Void:
+    when conn == null: return
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    when sock > 0:
+        hub_wsserver_send_close(conn)
+        hub_sys_close(sock)
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 48 as I32))
+    when buf != null: ptr_free(buf)
+    ptr_free(conn)
+    return
+
+# --------------------------------------------------------
+# 关闭 server
+# --------------------------------------------------------
+fn hub_wsserver_close(server_sock: I32) -> Void:
+    when server_sock > 0:
+        hub_sys_close(server_sock)
+    return

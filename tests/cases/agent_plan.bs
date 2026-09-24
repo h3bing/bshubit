@@ -1,0 +1,188 @@
+# ================================================================
+# @title: agent_plan 门禁 — 计划校验在外循环里的接线（re-plan 一次 → 降级扁平）
+# @layer: tests
+# @category: test
+# @description: 用离线 mock 传输真跑外循环，钉住编排层那三步：plan 工具第一次被代码退回时把 reject_reason 原样回灌且不降级、第二次退回即作废树上槽并写一句「本轮改为扁平执行」的 user 行、goal 的两套词表只在 orch_goal_to_tree 映射一次（只读目标下 verify-only 计划通过、改动类目标下同一形状必拒），以及一轮跑完任务树必然不留在 ToolCtx 上
+# @related: L6-app/agent/orchestrator.bs, L6-app/agent/tools/tool_plan.bs, tests/cases/agent_loop_min.bs
+# @ai_keywords: 测试, 计划校验, re-plan, 降级, plan_rejected, 外循环, mock, L6, agent
+# @usage: bash tests/run.sh agent_plan
+# @complexity: medium
+# ================================================================
+#
+# 这一格钉的是「校验要么真跑、要么不存在」（README §七）在**接线层**的样子：
+# tool_plan 已经证明代码会判，本例证明判完的结论有人接着走 —— 退回的理由进了链、
+# 第二次退回改了执行形状、跑完不留树。老版的对应位置是 FORCE_FLAT=1 的基准，
+# planner 与校验根本没执行，实测 0/5。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/task_tree.bs"
+import "L6-app/agent/orchestrator.bs"
+
+const GWS = "/tmp/bsh_agent_plan"
+
+# 三种计划的一行式 arguments（内层 JSON 照 agent_loop_min 的写法转义两次；
+# `\\n` 经外层解码成 \n、再经内层 json_decode 成真换行，就是 plan 工具的一行一节点）
+# 剧本 3 复用 A_GOOD 那一字不差的文本：换的只有目标类型，判出的结论必须不同
+const A_GOOD = "{\\\"nodes\\\":\\\"t1|verify|跑门禁||bin/bshost --check core.bs\\\"}"
+const A_NOVERIFY = "{\\\"nodes\\\":\\\"t1|produce|写一点||p1.bs\\\"}"
+
+const R_STOP = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"这一步说完了。\"},\"finish_reason\":\"stop\"}]}"
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+fn mock_call(id: Ptr, name: Ptr, argobj: Ptr) -> Ptr:
+    return hub_format("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}" as Ptr,
+                      id, name, argobj) as Ptr
+
+# 剧本号取自 system 正文里的标记子串；回填条数决定剧本走到哪一步
+fn mock_body(sc: I32, n: I32) -> Ptr:
+    when sc == 10:
+        when n == 0:
+            return mock_call("p1" as Ptr, "plan" as Ptr, A_GOOD as Ptr)
+        return hub_format("%s" as Ptr, R_STOP as Ptr)
+    when sc == 11:
+        when n < 2:
+            return mock_call("p2" as Ptr, "plan" as Ptr, A_NOVERIFY as Ptr)
+        return hub_format("%s" as Ptr, R_STOP as Ptr)
+    when sc == 12:
+        when n < 2:
+            return mock_call("p3" as Ptr, "plan" as Ptr, A_GOOD as Ptr)
+        return hub_format("%s" as Ptr, R_STOP as Ptr)
+    return hub_format("%s" as Ptr, R_STOP as Ptr)
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    let n: I32 = hub_text_count_sub(req, "\"role\":\"tool\"" as Ptr)
+    let sc: I32 = 0
+    when hub_text_find(req, "SCR10" as Ptr) >= 0:
+        sc = 10
+    else:
+        when hub_text_find(req, "SCR11" as Ptr) >= 0:
+            sc = 11
+        else:
+            when hub_text_find(req, "SCR12" as Ptr) >= 0:
+                sc = 12
+    let body: Ptr = mock_body(sc, n)
+    hub_println(hub_format("  mock s=%d tools=%d" as Ptr, sc, n))
+    *(out as *Ptr) = tool_heap_dup_text(body)
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_print(hub_format("F%d " as Ptr, id) as Ptr)
+    return
+
+fn log_has(log: Ptr, needle: Ptr) -> I32:
+    let cur: Ptr = msg_log_head(log)
+    loop:
+        when cur == 0:
+            return 0
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0 && hub_text_find(v.content, needle) >= 0:
+            return 1
+        cur = v.next
+    return 0
+
+fn new_log(marker: Ptr, ask: Ptr) -> Ptr:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, marker, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, ask, 0 as Ptr)
+    return log
+
+fn main() -> I32:
+    hub_mkdir(GWS as Ptr, 493)
+    tool_registry_init()
+    let mrc: I32 = llm_transport_register("mock" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO)
+    chk(mrc == 0, 100)
+    chk(agent_tool_count() == 8, 101)
+    let budget: Ptr = tool_budget_default()
+    let ctx: Ptr = tool_ctx_create(GWS as Ptr, 0 as Ptr, "gate" as Ptr, budget)
+    chk(ctx != 0, 102)
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+
+    # ---- 1. 一次通过：树上槽、链上说话、跑完回收 ----
+    let log1: Ptr = new_log("SCR10" as Ptr, "只读目标：给个计划" as Ptr)
+    let cfg1: Ptr = orch_cfg_new(ctx, log1, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    let v1: I32 = orch_run(cfg1)
+    chk(v1 == TOOL_ERR_OK, 110)
+    chk(orch_plan_rejects(cfg1) == 0, 111)
+    chk(orch_plan_degraded(cfg1) == 0, 112)
+    chk(log_has(log1, "计划通过校验" as Ptr) == 1, 113)
+    chk(log_has(log1, "现在可做" as Ptr) == 1, 114)
+    chk(tool_ctx_goal(ctx) == TREE_GOAL_READ as I32, 115)
+    chk(tool_ctx_plan(ctx) == 0 as Ptr, 116)
+    orch_cfg_free(cfg1)
+    msg_log_free(log1)
+
+    # ---- 2. 连续两次退回：第一次只转述理由，第二次才降级 ----
+    let log2: Ptr = new_log("SCR11" as Ptr, "只读目标：计划里没有校验门" as Ptr)
+    let cfg2: Ptr = orch_cfg_new(ctx, log2, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_READ)
+    let v2: I32 = orch_run(cfg2)
+    chk(v2 == TOOL_ERR_OK, 120)
+    let c2: OrchCfg = *(cfg2 as *OrchCfg)
+    chk(c2.plan_rejects == 2, 121)
+    chk(c2.plan_degraded == 1, 122)
+    chk(orch_plan_rejects(cfg2) == 2, 123)
+    chk(orch_plan_degraded(cfg2) == 1, 124)
+    chk(log_has(log2, "校验门" as Ptr) == 1, 125)
+    chk(log_has(log2, "改为扁平执行" as Ptr) == 1, 126)
+    # 降级发生在第二次退回之后：第一次退回的那条工具结果里只有理由，没有降级话术
+    chk(log_has(log2, "计划未通过校验" as Ptr) == 1, 127)
+    chk(tool_ctx_plan(ctx) == 0 as Ptr, 128)
+    orch_cfg_free(cfg2)
+    msg_log_free(log2)
+
+    # ---- 3. 同一形状的树：只读目标过、改动类目标必拒（词表映射不许反） ----
+    let log3: Ptr = new_log("SCR12" as Ptr, "改动类目标：只给了校验门" as Ptr)
+    let cfg3: Ptr = orch_cfg_new(ctx, log3, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    let v3: I32 = orch_run(cfg3)
+    let c3: OrchCfg = *(cfg3 as *OrchCfg)
+    chk(tool_ctx_goal(ctx) == TREE_GOAL_CHANGE as I32, 130)
+    chk(c3.plan_rejects == 2, 131)
+    chk(c3.plan_degraded == 1, 132)
+    # 降级之后收尾门照旧：没有任何写落盘 → 提醒两次仍不改口即判负
+    chk(v3 == ORCH_ERR_GATE, 133)
+    chk(c3.gate_used == ORCH_GATE_RETRY, 134)
+    chk(log_has(log3, "改为扁平执行" as Ptr) == 1, 135)
+    chk(tool_ctx_plan(ctx) == 0 as Ptr, 136)
+    orch_cfg_free(cfg3)
+    msg_log_free(log3)
+
+    # ---- 4. 词表映射本身：两层的 1 是两个相反的意思 ----
+    chk(orch_goal_to_tree(GOAL_EDIT) == TREE_GOAL_CHANGE, 140)
+    chk(orch_goal_to_tree(GOAL_READ) == TREE_GOAL_READ, 141)
+    # 两套词表**数值相反**：GOAL_EDIT=1 而 TREE_GOAL_READ=1。下面三条钉住这个事实 ——
+    # 哪天有人把 orch_goal_to_tree 改成 `(goal as U8)`，140/141 当场红，
+    # 而这三条会告诉他为什么那不是笔误而是语义翻转
+    chk(GOAL_EDIT == TREE_GOAL_READ, 142)
+    chk(GOAL_READ == TREE_GOAL_CHANGE, 143)
+    chk(GOAL_EDIT != TREE_GOAL_CHANGE, 144)
+
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    hub_print(hub_format("P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    return 0

@@ -1,0 +1,666 @@
+# ================================================================
+# @title: agent_host 门禁 — 派发、会话挂载与「超时即拒」的审批往返
+# @layer: tests
+# @category: test
+# @description: 断言 agent_host.bs 的八件事：initialize 前后方法的可见性（含 session/permission 的豁免）、每帧响应的逐字节线上文本、通知不回话、session/new 的白名单与重复挂载与从盘重开、prompt 缺端点时**不改会话历史**、审批链路的每种拒（外物 ctx / 无窗口 / 发不出去 / 泵不到帧 / 过点 / 泵满）与两种答（放行、明示拒）、反向请求帧能被本层自己解回来，以及 stdio 那一圈的长行读入（9000 字节一行不断、CRLF 掉尾、无换行收尾、空文件即 EOF）
+# @related: L6-app/agent/agent_host.bs, L6-app/agent/rpc_frame.bs, tests/expected/agent_host.out
+# @ai_keywords: 测试, 宿主, 派发, 审批, 超时即拒, jsonrpc, stdio
+# @usage: bash tests/run.sh agent_host
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/rpc_frame.bs"
+import "L6-app/agent/session.bs"
+import "L6-app/agent/agent_host.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+
+const STORE = "/tmp/bsh_host/store"
+const WS_A = "/tmp/bsh_host/ws/alice/"
+const WS_B = "/tmp/bsh_host/ws/bob/"
+const P_S1 = "/tmp/bsh_host/store/alice/s1.json"
+const P_LINES = "/tmp/bsh_host/lines.txt"
+const P_CR = "/tmp/bsh_host/cr.txt"
+# 超过 hub_readline 那个 4096 栈 buf 的行长：4095 之外还得再长出半截，
+# 才逼得出 host_read_line 的扩容分支（4096→8192→16384 两次）
+const LONGN = 9000
+const INIT_RESULT = "{\"jsonrpc\":\"2.0\",\"id\":%d,\"result\":{\"protocol\":\"acp-1\",\"account\":\"alice\",\"stream\":false,\"methods\":\"initialize,session/new,session/prompt,session/cancel,session/permission\"}}"
+const FAIL_ = "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32000,\"message\":\"method failed\",\"data\":{\"code\":%d,\"message\":\"method failed\"}}}"
+# init 门的拒不带域消息「method failed」，它说的是该先干什么，逐字节钉住才有意义
+const GATE_ = "{\"jsonrpc\":\"2.0\",\"id\":%d,\"error\":{\"code\":-32000,\"message\":\"call initialize first\",\"data\":{\"code\":-106,\"message\":\"call initialize first\"}}}"
+
+let fails: I32 = 0
+let HH: Ptr = 0 as Ptr           # 本例大多数断言共用的那一个宿主；P7-5c 起它不再是进程唯一
+
+# ---- 模拟对端：pump 发帧、ask 收帧 --------------------------------
+let G_SENT: Ptr = 0 as Ptr        # 最近一帧发出去的原文（dup 保存，供逐字节核对）
+let G_SENT_N: I32 = 0             # pump 被调用次数
+let G_PUMP_RC: I32 = 1            # pump 回执：1 发得出去 / 0 发不出去
+let G_ASK_MODE: I32 = 1           # ask 行为，见 mock_ask
+let G_ASK_N: I32 = 0              # ask 被调用次数
+let G_CELL: Ptr = 0 as Ptr        # pump 与 ask 都收到它，各自递增，证明 uctx 原样送到。
+# 这格是 ptr_calloc 来的而不是 &某个全局：取全局的地址会留下一个活跃借用，之后那个全局再也写不动
+
+fn mock_pump(uctx: Ptr, line: Ptr) -> I32:
+    G_SENT_N = G_SENT_N + 1
+    when uctx != 0:
+        *(uctx as *I32) = (*(uctx as *I32)) + 1
+    tool_heap_free(G_SENT)
+    G_SENT = tool_heap_dup_text(line)
+    return G_PUMP_RC
+
+fn mock_ask(uctx: Ptr, perm: Ptr) -> I32:
+    G_ASK_N = G_ASK_N + 1
+    when uctx != 0:
+        *(uctx as *I32) = (*(uctx as *I32)) + 1
+    # 1 放行 / 2 明示拒 / 3 永不答且睡（烧墙钟）/ 4 再无帧 / 5 永不答但不睡（烧泵额度）
+    when G_ASK_MODE == 1:
+        host_perm_answer(perm, 1)
+        return 1
+    when G_ASK_MODE == 2:
+        host_perm_answer(perm, 0)
+        return 1
+    when G_ASK_MODE == 3:
+        hub_sleep_ms(3 as U32)
+        return 1
+    when G_ASK_MODE == 4:
+        return 0
+    return 1
+
+# ---- 断言小工具 ---------------------------------------------------
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn code(tag: Ptr, got: I32, want: I32):
+    let ok: I32 = 1
+    when got != want:
+        ok = 0
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d got=%d want=%d" as Ptr, tag, ok, got, want))
+    return
+
+# 文本相等（两侧都允许为空指针，统一按空串处理）
+fn same(tag: Ptr, a: Ptr, b: Ptr) -> I32:
+    let ok: I32 = 1
+    when hub_strcmp(rpc_or_empty(a), rpc_or_empty(b)) != 0:
+        ok = 0
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok))
+    return ok
+
+# 子串查找：runtime 没有 hub_strstr，命中回下标，没命中回 -1
+fn find_sub(hay: Ptr, needle: Ptr) -> I32:
+    let hn: I32 = hub_strlen(hay)
+    let nn: I32 = hub_strlen(needle)
+    when hn <= 0 || nn <= 0 || nn > hn:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i + nn > hn:
+            break
+        let j: I32 = 0
+        loop:
+            when j >= nn:
+                break
+            when ptr_read_u8(ptr_add(hay, i + j)) != ptr_read_u8(ptr_add(needle, j)):
+                break
+            j = j + 1
+        when j >= nn:
+            return i
+        i = i + 1
+    return -1
+
+fn has(tag: Ptr, hay: Ptr, needle: Ptr):
+    code(tag, yes(find_sub(hay, needle) >= 0), 1)
+    return
+
+# 送一行，逐字节核对回音
+fn serve(tag: Ptr, in_line: Ptr, want: Ptr):
+    let out: Ptr = host_serve_line(HH, in_line)
+    let n: I32 = same(tag, out, want)
+    when n == 0:
+        hub_println(hub_format("  got =[%s]" as Ptr, rpc_or_empty(out)))
+        hub_println(hub_format("  want=[%s]" as Ptr, rpc_or_empty(want)))
+    tool_heap_free(out)
+    return
+
+# 通知一类：这一帧不该有回音
+fn silent(tag: Ptr, in_line: Ptr):
+    serve(tag, in_line, "" as Ptr)
+    return
+
+# 带 id 的 initialize 成功行
+fn init_line(id: I32) -> Ptr:
+    return hub_format(INIT_RESULT as Ptr, id) as Ptr
+
+# 业务失败行：宿主一律回 -32000，域码只出现在 data.code
+fn fail_line(id: I32, domain: I32) -> Ptr:
+    return hub_format(FAIL_ as Ptr, id, domain) as Ptr
+
+# 没初始化就被挡下：同一形状，只是消息换成「先 initialize」
+fn gate_line(id: I32) -> Ptr:
+    return hub_format(GATE_ as Ptr, id) as Ptr
+
+# 建一条挂在宿主上的会话，返回它（宿主链持有，调用方不 free）
+fn mounted(id: Ptr) -> Ptr:
+    let s: Ptr = host_find(HH, id)
+    when s != 0:
+        return s
+    s = session_new("alice" as Ptr, id, WS_A as Ptr)
+    host_mount(HH, s)
+    return s
+
+# 造一个带审批缝的 ctx，跑一次 host_approve
+fn approve_once(demand: Ptr) -> I32:
+    let budget: Ptr = tool_budget_default()
+    let ses: Ptr = mounted("s2" as Ptr)
+    # 一次审批代表「正在跑的某一轮」：真提示词在开头清掉取消位（m_session_prompt），
+    # 本例的 t10 却把 s2 那一位留着了。不清就是拿上一轮的作废去问下一轮的审批，
+    # host_approve 会照着规矩当场拒 —— 那条规矩正是本例该有的，不是测试要绕的
+    session_clear_cancel(ses)
+    let ctx: Ptr = tool_ctx_create(WS_A as Ptr, ses, "alice" as Ptr, budget)
+    tool_ctx_set_approver(ctx, host_approve, HH)
+    let r: I32 = host_approve(HH, ctx, demand)
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    return r
+
+fn sweep():
+    hub_file_remove(P_S1 as Ptr)
+    hub_file_remove("/tmp/bsh_host/store/alice/s2.json" as Ptr)
+    hub_file_remove("/tmp/bsh_host/store/alice/s3.json" as Ptr)
+    hub_file_remove("/tmp/bsh_host/store/alice/s4.json" as Ptr)
+    hub_file_remove(P_LINES as Ptr)
+    hub_file_remove(P_CR as Ptr)
+    return
+
+fn main() -> I32:
+    fails = 0
+    # 开局先扫一遍：上一轮哪怕中途崩了也会留下磁盘档，session/new 会走「从盘上挂回来」
+    # 那一条，mounted 就成了 1 —— 那时挂的是上一轮的断言，本轮的期望值一个字都不作数。
+    sweep()
+    sess_mkpath(STORE as Ptr)
+    sess_mkpath("/tmp/bsh_host/ws/alice" as Ptr)
+    sess_mkpath("/tmp/bsh_host/ws/bob" as Ptr)
+
+    # ---- 一、建：入参不合规一律不建 ------------------------------------
+    code("t1.null-store", host_is_host(host_new(0 as Ptr, "alice" as Ptr, WS_A as Ptr)), 0)
+    code("t1.null-ws", host_is_host(host_new(STORE as Ptr, "alice" as Ptr, 0 as Ptr)), 0)
+    code("t1.null-account", host_is_host(host_new(STORE as Ptr, 0 as Ptr, WS_A as Ptr)), 0)
+    code("t1.bad-account", host_is_host(host_new(STORE as Ptr, "../etc" as Ptr, WS_A as Ptr)), 0)
+    code("t1.empty-account", host_is_host(host_new(STORE as Ptr, "" as Ptr, WS_A as Ptr)), 0)
+    code("t1.long-account", host_is_host(host_new(STORE as Ptr,
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" as Ptr, WS_A as Ptr)), 0)
+    code("t1.dot-account", host_is_host(host_new(STORE as Ptr, "." as Ptr, WS_A as Ptr)), 0)
+    code("t1.no-host-approve", host_approve(0 as Ptr, 0 as Ptr, "x" as Ptr), GUARD_ERR_DENY)
+
+    let h: Ptr = host_new(STORE as Ptr, "alice" as Ptr, WS_A as Ptr)
+    HH = h
+    code("t2.new-ok", host_is_host(h), 1)
+    # P7-5c：这里原先钉的是 t2.singleton —— 第二个宿主建不出来。单例退役之后
+    # 「一进程一宿主」不再是契约：审批走 approve_fn(uctx,...)，各宿主各拿各的 uctx，
+    # A 账户的越界审批不会被送到 B 账户的客户端前。改钉「第二个宿主建得出且独立成活」。
+    let h_bob: Ptr = host_new(STORE as Ptr, "bob" as Ptr, WS_B as Ptr)
+    code("t2.two-hosts", host_is_host(h_bob), 1)
+    code("t2.two-hosts-distinct", yes(h_bob != h), 1)
+    host_free(h_bob)
+    # 拆掉第二个不许顺带带走第一个：单例时代这两句是一回事（G_HOST 只有一格），
+    # 退役之后「谁被释放」只剩各自那一份，这一条才是新的那份自由度
+    code("t2.two-hosts-freed", host_is_host(h_bob), 0)
+    code("t2.first-host-alive", host_is_host(h), 1)
+    code("t2.init-pending", host_init_done(h), 0)
+    code("t2.no-sessions", yes(host_sessions(h) == 0), 1)
+    code("t2.ask0", host_ask_count(h), 0)
+    code("t2.deny0", host_deny_count(h), 0)
+
+    # 外物指针不得当宿主用，但一条真会话可以挂上来 —— 挂/摘得是个走得通的往返
+    let foreign: Ptr = session_new("alice" as Ptr, "fx" as Ptr, WS_A as Ptr)
+    code("t3.foreign-host", host_is_host(foreign), 0)
+    let out0: Ptr = host_serve_line(foreign, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}" as Ptr)
+    code("t3.serve-foreign", yes(out0 == 0), 1)
+    code("t3.not-mounted", yes(host_find(h, "fx" as Ptr) == 0), 1)
+    code("t3.find-null-key", yes(host_find(h, 0 as Ptr) == 0), 1)
+    code("t3.host-null", yes(host_find(0 as Ptr, "fx" as Ptr) == 0), 1)
+    code("t3.mount", yes(host_mount(h, foreign) == foreign), 1)
+    code("t3.mounted-find", yes(host_find(h, "fx" as Ptr) == foreign), 1)
+    # 已在链上再挂一次：回原行、链上仍只有一份 —— 挂两份就是两条链，摘一条剩一条幽灵
+    code("t3.mount-twice", yes(host_mount(h, foreign) == foreign), 1)
+    code("t3.mount-not-session", yes(host_mount(h, h) == 0), 1)
+    code("t3.mount-null", yes(host_mount(h, 0 as Ptr) == 0), 1)
+    host_unmount(h, foreign)
+    code("t3.unmounted", yes(host_find(h, "fx" as Ptr) == 0), 1)
+    code("t3.chain-empty", yes(host_sessions(h) == 0), 1)
+    # 摘不在链上的（哪怕指针看着像会话）不得动链，也不得碰那个对象
+    let ghost: Ptr = session_new("alice" as Ptr, "gh" as Ptr, WS_A as Ptr)
+    host_unmount(h, ghost)
+    host_unmount(h, 0 as Ptr)
+    code("t3.unmount-absent", yes(host_sessions(h) == 0), 1)
+    session_free(ghost)
+
+    # ---- 二、initialize 之前的门 --------------------------------------
+    # 一行都不该带域消息以外的通用「method failed」：init 门的话直说该先干什么
+    serve("t4.prompt-early",
+          "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/prompt\",\"params\":{\"id\":\"s1\",\"text\":\"x\"}}" as Ptr,
+          gate_line(5))
+    serve("t4.cancel-early",
+          "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/cancel\",\"params\":{\"id\":\"s1\"}}" as Ptr,
+          gate_line(5))
+    # 未知方法先于 init 门判：-32601 说的是「没这东西」，跟初不初始化无关
+    serve("t4.unknown-first", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"nope/nope\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}" as Ptr)
+    # 反向审批的答复豁免 init 门：它落到 -105（没有待答的号）而不是 -106，才证明豁免生效
+    serve("t4.perm-exempt",
+          "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/permission\",\"params\":{\"request\":1,\"decision\":\"allow\"}}" as Ptr,
+          fail_line(7, -105))
+    # 通知不回话，哪怕它被 init 门挡下
+    silent("t4.notify-early", "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"id\":\"s1\"}}" as Ptr)
+    silent("t4.notify-unknown", "{\"jsonrpc\":\"2.0\",\"method\":\"nope/nope\"}" as Ptr)
+    code("t4.no-telemetry", host_ask_count(h), 0)
+
+    # ---- 三、坏帧：连一行请求都算不上 ---------------------------------
+    # 认不出 id 的行必须带 "id":null —— JSON-RPC 就这么写：id 判不出来也得占个位，
+    # 客户端拿到的每一行回音形状一致，不用去猜「没这个字段」是哪种意思。
+    serve("t5.garbage", "{oops" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a JSON frame\"}}" as Ptr)
+    serve("t5.truncated", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\"" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a JSON frame\"}}" as Ptr)
+    serve("t5.seq-root", "[1,2,3]" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a JSON frame\"}}" as Ptr)
+    serve("t5.blank", "" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"not a JSON frame\"}}" as Ptr)
+    serve("t5.bad-id", "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"m\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+    # id 合法但帧结构坏 → 回音必须带着这个 id，否则客户端只能靠超时收尾
+    serve("t5.id-kept", "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":42,\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+    serve("t5.text-id", "{\"jsonrpc\":\"2.0\",\"id\":\"ab\",\"method\":\"\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":\"ab\",\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+    serve("t5.empty-text-id", "{\"jsonrpc\":\"2.0\",\"id\":\"\",\"method\":\"\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":\"\",\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+    # 没有 jsonrpc 版本 → -32600，但 id 照样带回去：id 先判、判完就落进行，
+    # 版本只是这条请求合不合法的骨架，不是「我认不认得出在跟谁说话」的前提。
+    serve("t5.no-version", "{\"id\":99,\"method\":\"initialize\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":99,\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+
+    # ---- 四、initialize -----------------------------------------------
+    serve("t6.initialize", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}" as Ptr, init_line(1))
+    code("t6.init-done", host_init_done(h), 1)
+    silent("t6.initialize-notify", "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\"}" as Ptr)
+
+    # ---- 五、session/new ----------------------------------------------
+    serve("t7.no-params", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\"}" as Ptr, fail_line(2, -101))
+    serve("t7.seq-params", "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/new\",\"params\":[]}" as Ptr,
+          fail_line(3, -101))
+    serve("t7.bad-name", "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/new\",\"params\":{\"id\":\"a/b\"}}" as Ptr,
+          fail_line(4, -101))
+    serve("t7.dotdot", "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/new\",\"params\":{\"id\":\"..\"}}" as Ptr,
+          fail_line(5, -101))
+    serve("t7.empty-name", "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/new\",\"params\":{\"id\":\"\"}}" as Ptr,
+          fail_line(6, -101))
+    serve("t7.int-name", "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/new\",\"params\":{\"id\":7}}" as Ptr,
+          fail_line(7, -101))
+    serve("t7.new", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/new\",\"params\":{\"id\":\"s1\"}}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"session_id\":\"s1\",\"mounted\":0,\"rows\":0}}" as Ptr)
+    code("t7.mounted", yes(host_sessions(h) != 0), 1)
+    code("t7.rows", session_count(host_find(h, "s1" as Ptr)), 0)
+    serve("t7.dup", "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/new\",\"params\":{\"id\":\"s1\"}}" as Ptr,
+          fail_line(8, -102))
+    # 落盘后重开：mounted=1，行数跟着回来，且拿回的是同一条会话对象
+    let s1: Ptr = host_find(h, "s1" as Ptr)
+    session_push(s1, MSG_ROLE_USER, "第一句" as Ptr, 0 as Ptr)
+    sess_save(s1, STORE as Ptr, 1 as U8)
+    host_unmount(h, s1)
+    code("t7.unmounted", yes(host_find(h, "s1" as Ptr) == 0), 1)
+    serve("t7.reopen", "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/new\",\"params\":{\"id\":\"s1\"}}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"session_id\":\"s1\",\"mounted\":1,\"rows\":1}}" as Ptr)
+    # 重开是读盘另建一条，不是把摘下去那条复活：挂着的那条必须换了对象，
+    # 而摘下来的这条归调用方所有，不 free 就是漏。
+    code("t7.reopen-fresh", yes(host_find(h, "s1" as Ptr) != s1), 1)
+    code("t7.reopen-rows", session_count(host_find(h, "s1" as Ptr)), 1)
+    code("t7.reopen-ws", yes(host_find(h, "s1" as Ptr) != 0), 1)
+    session_free(s1)
+
+    # ---- 六、session/prompt：先判能力，再动状态 ------------------------
+    # 没配端点 → -104，且那句提示词**不许**进历史
+    let before: I32 = session_count(host_find(h, "s1" as Ptr))
+    serve("t8.no-llm",
+          "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/prompt\",\"params\":{\"id\":\"s1\",\"text\":\"别记我\"}}" as Ptr,
+          fail_line(10, -104))
+    code("t8.history-untouched", session_count(host_find(h, "s1" as Ptr)), before)
+    code("t8.turn-untouched", session_turn(host_find(h, "s1" as Ptr)), 0)
+
+    # 配了端点但传输没注册 → 真跑到编排器，拿回传输错误作业务码
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, 1 as I32, "/v1/chat" as Ptr, "secret" as Ptr)
+    host_set_llm(h, "m" as Ptr, "nosuch" as Ptr, ep)
+    let disk_pre: I32 = sess_file_rows(P_S1 as Ptr)
+    serve("t9.bad-transport",
+          "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/prompt\",\"params\":{\"id\":\"s1\",\"text\":\"跑一轮\"}}" as Ptr,
+          fail_line(11, -51))
+    # 这次历史确实进了一句：能力判定过了才会记账
+    code("t9.history-grew", session_count(host_find(h, "s1" as Ptr)), before + 1)
+    # 失败那一轮也只多一句、且**照样落盘**：错误码不是跳过持久化的理由。早先这里是
+    # 「st<0 就 return」，于是内存多了一句、盘上没有 —— 盘上那本与内存这本讲的是两个故事
+    code("t9.disk-grew", sess_file_rows(P_S1 as Ptr), disk_pre + 1)
+    serve("t9.nosession",
+          "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"session/prompt\",\"params\":{\"id\":\"ghost\",\"text\":\"x\"}}" as Ptr,
+          fail_line(12, -103))
+    serve("t9.no-text",
+          "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"session/prompt\",\"params\":{\"id\":\"s1\"}}" as Ptr,
+          fail_line(13, -101))
+    session_close(host_find(h, "s1" as Ptr))
+    serve("t9.closed",
+          "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"session/prompt\",\"params\":{\"id\":\"s1\",\"text\":\"x\"}}" as Ptr,
+          fail_line(14, -108))
+    code("t9.closed-history", session_count(host_find(h, "s1" as Ptr)), before + 1)
+
+    # ---- 七、cancel：通知与请求两种身份 --------------------------------
+    let s2: Ptr = mounted("s2" as Ptr)
+    session_cancel(s2)
+    code("t10.preset", session_cancelled(s2), 1)
+    silent("t10.notify", "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"id\":\"s2\"}}" as Ptr)
+    code("t10.flagged", session_cancelled(s2), 1)
+    serve("t10.request", "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"session/cancel\",\"params\":{\"id\":\"s2\"}}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":21,\"result\":{\"session_id\":\"s2\",\"cancelled\":true}}" as Ptr)
+    serve("t10.unknown", "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"session/cancel\",\"params\":{\"id\":\"ghost\"}}" as Ptr,
+          fail_line(22, -103))
+    serve("t10.no-id", "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"session/cancel\"}" as Ptr, fail_line(23, -101))
+    silent("t10.notify-unknown", "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"id\":\"ghost\"}}" as Ptr)
+    silent("t10.notify-no-id", "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\"}" as Ptr)
+
+    # ---- 八、审批链路 --------------------------------------------------
+    G_CELL = ptr_calloc(1 as U64, 4 as U64)
+    host_set_approval(h, mock_pump, G_CELL, mock_ask, G_CELL)
+    host_set_limits(h, 50 as I32, 8 as I32, 4096 as I32)
+    G_SENT_N = 0
+    G_ASK_N = 0
+    G_ASK_MODE = 1
+    code("t11.allow", approve_once("写入 a.bs" as Ptr), 0)
+    code("t11.sent-once", G_SENT_N, 1)
+    code("t11.asked-once", G_ASK_N, 1)
+    code("t11.uctx-live", *(G_CELL as *I32), 2)
+    code("t11.ask-count", host_ask_count(h), 1)
+    code("t11.deny-count", host_deny_count(h), 0)
+    code("t11.chain-empty", host_perm_count(h), 0)
+    has("t11.frame-session", G_SENT, "\"session\":\"s2\"" as Ptr)
+    has("t11.frame-demand", G_SENT, "\"demand\":\"写入 a.bs\"" as Ptr)
+    has("t11.frame-method", G_SENT, "\"method\":\"session/request_permission\"" as Ptr)
+    has("t11.frame-id", G_SENT, "\"id\":1," as Ptr)
+    # 反向请求帧得能被本层自己解回来：它带 id 也带 method，是一行请求，不是响应
+    serve("t12.echo", G_SENT,
+          "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}" as Ptr)
+
+    G_ASK_MODE = 2
+    code("t13.explicit-deny", approve_once("rm -rf /" as Ptr), GUARD_ERR_DENY)
+    code("t13.deny-count", host_deny_count(h), 1)
+    code("t13.chain-empty", host_perm_count(h), 0)
+
+    G_ASK_MODE = 4
+    let ask_pre14: I32 = G_ASK_N
+    code("t14.no-frame", approve_once("跑 bash" as Ptr), GUARD_ERR_DENY)
+    code("t14.asked-once", G_ASK_N - ask_pre14, 1)
+    code("t14.deny-count", host_deny_count(h), 2)
+
+    # 墙钟到点：窗口 30ms、每次 ask 睡 3ms，泵满 40 次要 120ms —— 所以收口的必然是钟，
+    # 不是额度。这两条各钉一个判点，缺一条就成了「额度顺带把钟也测了」的假覆盖。
+    G_ASK_MODE = 3
+    host_set_limits(h, 30 as I32, 40 as I32, -1 as I32)
+    let ask_pre15: I32 = G_ASK_N
+    code("t15.timeout", approve_once("联网" as Ptr), GUARD_ERR_DENY)
+    code("t15.pumped-several", yes(G_ASK_N - ask_pre15 >= 1), 1)
+    code("t15.stopwatch-not-quota", yes(G_ASK_N - ask_pre15 < 20), 1)
+    code("t15.deny-count", host_deny_count(h), 3)
+    code("t15.chain-empty", host_perm_count(h), 0)
+
+    G_ASK_MODE = 5
+    host_set_limits(h, 60000 as I32, 3 as I32, -1 as I32)
+    let ask_pre16: I32 = G_ASK_N
+    code("t16.pump-budget", approve_once("死等" as Ptr), GUARD_ERR_DENY)
+    code("t16.spins", G_ASK_N - ask_pre16, 3)
+    code("t16.deny-count", host_deny_count(h), 4)
+
+    G_ASK_MODE = 1
+    G_PUMP_RC = 0
+    let sent_pre17: I32 = G_SENT_N
+    let ask_pre17: I32 = G_ASK_N
+    code("t17.send-fail", approve_once("对端断了" as Ptr), GUARD_ERR_DENY)
+    code("t17.sent-once", G_SENT_N - sent_pre17, 1)
+    # 印差值不印绝对值：G_ASK_N 的绝对值里含着 t15 那一串按墙钟泵出来的次数，
+    # 两个宿主跑出的秒表数不一样，逐字节期望就会假红（判据本身是「一次都没泵」）。
+    code("t17.never-pumped", G_ASK_N - ask_pre17, 0)
+    code("t17.deny-count", host_deny_count(h), 5)
+    code("t17.chain-empty", host_perm_count(h), 0)
+    G_PUMP_RC = 1
+
+    # 没窗口 = 一次都不许问，连帧都不发
+    host_set_limits(h, 0 as I32, -1 as I32, -1 as I32)
+    let sent_pre18: I32 = G_SENT_N
+    code("t18.no-window", approve_once("别问" as Ptr), GUARD_ERR_DENY)
+    code("t18.not-sent", G_SENT_N, sent_pre18)
+    code("t18.ask-count", host_ask_count(h), 5)
+    code("t18.deny-count", host_deny_count(h), 6)
+    host_set_limits(h, 50 as I32, 8 as I32, -1 as I32)
+
+    # 拒的出口：ctx 不认得就是拒，且不去读它的头部
+    let nb: Ptr = tool_budget_default()
+    let nctx: Ptr = tool_ctx_create(WS_A as Ptr, s2, "alice" as Ptr, nb)
+    # 第一参为空 = 连这一笔该记给谁都不知道：拒，且一遥测都不碰。
+    # 老版从进程里捞宿主，这一条判不出来 —— 宿主交回调用方之后才长出来的自由度。
+    let d19: I32 = host_deny_count(h)
+    code("t19.null-uctx", host_approve(0 as Ptr, nctx, "x" as Ptr), GUARD_ERR_DENY)
+    code("t19.null-uctx-quiet", host_deny_count(h), d19)
+    code("t19.null-ctx", host_approve(h, 0 as Ptr, "x" as Ptr), GUARD_ERR_DENY)
+    code("t19.deny-7", host_deny_count(h), 7)
+    # 没挂 approve_fn 的 ctx 直接调 host_approve 仍然会问一遭 —— 「无通道即拒」是守卫那条线上的
+    # 判点（tool_guard_approve 看 cx.approve_fn），不是这里的。缝在谁身上谁负责。
+    code("t19.no-approver-still-asks", host_approve(h, nctx, "x" as Ptr), 0)
+    code("t19.foreign-ctx", host_approve(h, s2, "x" as Ptr), GUARD_ERR_DENY)
+    code("t19.deny-8", host_deny_count(h), 8)
+    # 账户不符：alice 的宿主不许替 bob 的那一轮去问。单例时代这件事由「一进程只许一个宿主」
+    # 挡住（那是少一个功能换一个不变量），现在两样都留得住 —— 靠的就是这一道判点。
+    let xctx: Ptr = tool_ctx_create(WS_A as Ptr, s2, "bob" as Ptr, nb)
+    code("t19.cross-account-deny", host_approve(h, xctx, "x" as Ptr), GUARD_ERR_DENY)
+    code("t19.deny-9", host_deny_count(h), 9)
+    tool_ctx_free(xctx)
+    tool_ctx_free(nctx)
+    tool_budget_free(nb)
+    code("t19.chain-empty", host_perm_count(h), 0)
+
+    # 多条会话同时在挂：审批帧点名的必须是发起那条，不是链头
+    let s3: Ptr = mounted("s3" as Ptr)
+    code("t20.s3-is-head", yes(host_sessions(h) == s3), 1)
+    let seq20: I32 = host_req_seq(h) as I32 + 1
+    approve_once("读 b.bs" as Ptr)
+    has("t20.names-s2", G_SENT, "\"session\":\"s2\"" as Ptr)
+    has("t20.seq-used", G_SENT, hub_format("\"id\":%d," as Ptr, seq20) as Ptr)
+
+    # 外部作答：直接造一条待答审批，再用一行 session/permission 把它答掉（正向路径）
+    let pp: Ptr = host_perm_new(h, "外答" as Ptr, s2)
+    let seq: I32 = host_perm_seq(pp) as I32
+    code("t21.pending", host_perm_count(h), 1)
+    code("t21.find", yes(host_perm_find(h, seq as I64) == pp), 1)
+    code("t21.unanswered", host_perm_answered(pp), 0)
+    serve("t21.answer-allow",
+          hub_format("{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"session/permission\",\"params\":{\"request\":%d,\"decision\":\"allow\"}}" as Ptr, seq) as Ptr,
+          hub_format("{\"jsonrpc\":\"2.0\",\"id\":30,\"result\":{\"request\":%d,\"allow\":true}}" as Ptr, seq) as Ptr)
+    code("t21.answered", host_perm_answered(pp), 1)
+    code("t21.allow-flag", host_perm_allow(pp), 1)
+    # 答完就不再是「待答」：同一个号答第二次必须找不到（-105），否则一次放行能顶两次用
+    code("t21.answered-out", yes(host_perm_find(h, seq as I64) == 0), 1)
+    serve("t21.answer-twice",
+          hub_format("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"session/permission\",\"params\":{\"request\":%d,\"decision\":\"allow\"}}" as Ptr, seq) as Ptr,
+          fail_line(31, -105))
+    # 答成 deny 也要落进同一格
+    let pq: Ptr = host_perm_new(h, "外答2" as Ptr, s3)
+    let seqq: I32 = host_perm_seq(pq) as I32
+    serve("t21.answer-deny",
+          hub_format("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"session/permission\",\"params\":{\"request\":%d,\"decision\":\"deny\"}}" as Ptr, seqq) as Ptr,
+          hub_format("{\"jsonrpc\":\"2.0\",\"id\":32,\"result\":{\"request\":%d,\"allow\":false}}" as Ptr, seqq) as Ptr)
+    code("t21.deny-flag", host_perm_allow(pq), 0)
+    host_perm_drop(h, pp)
+    host_perm_drop(h, pq)
+    code("t21.chain-empty", host_perm_count(h), 0)
+    code("t21.seq-null", yes(host_perm_seq(0 as Ptr) == 0), 1)
+    host_perm_drop(h, 0 as Ptr)
+    code("t21.find-none", yes(host_perm_find(h, 999999 as I64) == 0), 1)
+    code("t21.seq-foreign", yes(host_perm_seq(s2) < 0), 1)
+
+    # ---- 九、参数与类型的边角 ------------------------------------------
+    serve("t22.params-int", "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"session/new\",\"params\":3}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":32,\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+    serve("t22.params-text", "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"session/new\",\"params\":\"x\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":33,\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+    serve("t22.params-null", "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"session/new\",\"params\":null}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":34,\"error\":{\"code\":-32600,\"message\":\"invalid request frame\"}}" as Ptr)
+    serve("t22.null-name", "{\"jsonrpc\":\"2.0\",\"id\":35,\"method\":\"session/new\",\"params\":{\"id\":null}}" as Ptr,
+          fail_line(35, -101))
+    serve("t22.float-name", "{\"jsonrpc\":\"2.0\",\"id\":36,\"method\":\"session/new\",\"params\":{\"id\":1.5}}" as Ptr,
+          fail_line(36, -101))
+    serve("t22.obj-name", "{\"jsonrpc\":\"2.0\",\"id\":37,\"method\":\"session/new\",\"params\":{\"id\":{\"a\":1}}}" as Ptr,
+          fail_line(37, -101))
+    serve("t23.text-request",
+          "{\"jsonrpc\":\"2.0\",\"id\":38,\"method\":\"session/permission\",\"params\":{\"request\":\"1\",\"decision\":\"allow\"}}" as Ptr,
+          fail_line(38, -101))
+    serve("t23.bad-decision",
+          "{\"jsonrpc\":\"2.0\",\"id\":39,\"method\":\"session/permission\",\"params\":{\"request\":1,\"decision\":\"maybe\"}}" as Ptr,
+          fail_line(39, -101))
+    serve("t23.no-decision",
+          "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"session/permission\",\"params\":{\"request\":1}}" as Ptr,
+          fail_line(40, -101))
+    serve("t23.negative-request",
+          "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"session/permission\",\"params\":{\"request\":-3,\"decision\":\"deny\"}}" as Ptr,
+          fail_line(41, -105))
+    silent("t23.permission-notify",
+           "{\"jsonrpc\":\"2.0\",\"method\":\"session/permission\",\"params\":{\"request\":1,\"decision\":\"allow\"}}" as Ptr)
+
+    # 重复 initialize：幂等地再答一次
+    serve("t24.reinit", "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"initialize\"}" as Ptr, init_line(42))
+    serve("t24.space-method", "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\" initialize\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":43,\"error\":{\"code\":-32601,\"message\":\"method not found\"}}" as Ptr)
+    serve("t24.zero-id", "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\"}" as Ptr, init_line(0))
+    serve("t24.big-id", "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"initialize\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"result\":{\"protocol\":\"acp-1\",\"account\":\"alice\",\"stream\":false,\"methods\":\"initialize,session/new,session/prompt,session/cancel,session/permission\"}}" as Ptr)
+
+    # 连续两帧：前一帧的 arena 数据不得漏到后一帧
+    serve("t25.frame-a", "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"session/new\",\"params\":{\"id\":\"s4\"}}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":44,\"result\":{\"session_id\":\"s4\",\"mounted\":0,\"rows\":0}}" as Ptr)
+    serve("t25.frame-b", "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"session/cancel\",\"params\":{\"id\":\"s4\"}}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":45,\"result\":{\"session_id\":\"s4\",\"cancelled\":true}}" as Ptr)
+
+    # ---- 九又二分之一、长行读入：hub_readline 的 4095 上限在这儿会咬人 ----
+    # 一条超 4095 字节的帧被拦腰断成两「行」时，后半截根本不是 JSON：帧层回 -32700，
+    # 那条请求整个丢了。而「把一份文件塞进一句提示词」是本层的日常，所以必须自己读。
+    let lf: Ptr = hub_fopen(P_LINES as Ptr, "w" as Ptr)
+    code("t28.fopen-w", yes(lf != 0), 1)
+    hub_writeline(lf, "短行" as Ptr)
+    let filler: Ptr = tool_heap_zero(LONGN as I32 + 2)
+    ptr_memset(filler, 97, LONGN as U64)
+    hub_writeline(lf, filler)
+    hub_fclose(lf)
+    let rf: Ptr = hub_fopen(P_LINES as Ptr, "r" as Ptr)
+    code("t28.fopen-r", yes(rf != 0), 1)
+    let l1: Ptr = host_read_line(rf)
+    same("t28.short", l1, "短行" as Ptr)
+    tool_heap_free(l1)
+    let l2: Ptr = host_read_line(rf)
+    code("t28.long-len", hub_strlen(l2), LONGN)
+    code("t28.long-tail", yes(ptr_read_u8(ptr_add(l2, LONGN - 1)) == 97), 1)
+    code("t28.long-seam", yes(ptr_read_u8(ptr_add(l2, 4095)) == 97), 1)
+    tool_heap_free(l2)
+    code("t28.eof", yes(host_read_line(rf) == 0), 1)
+    hub_fclose(rf)
+    tool_heap_free(filler)
+    # 尾随 \r 掉掉：对端可能是 CRLF，而它不该进 JSON 载荷
+    hub_writefile(P_CR as Ptr, "甲\r\n乙\n" as Ptr)
+    let cf: Ptr = hub_fopen(P_CR as Ptr, "r" as Ptr)
+    let c1: Ptr = host_read_line(cf)
+    same("t28.crlf-1", c1, "甲" as Ptr)
+    tool_heap_free(c1)
+    let c2: Ptr = host_read_line(cf)
+    same("t28.crlf-2", c2, "乙" as Ptr)
+    tool_heap_free(c2)
+    hub_fclose(cf)
+    # 末行没有换行也要交出去：对端关掉写端那一刻正好说完最后一句，是合法收工不是残帧
+    hub_writefile(P_CR as Ptr, "最后一句" as Ptr)
+    let nf: Ptr = hub_fopen(P_CR as Ptr, "r" as Ptr)
+    let n1: Ptr = host_read_line(nf)
+    same("t28.no-newline", n1, "最后一句" as Ptr)
+    tool_heap_free(n1)
+    code("t28.then-eof", yes(host_read_line(nf) == 0), 1)
+    hub_fclose(nf)
+    hub_writefile(P_CR as Ptr, "" as Ptr)
+    let ef: Ptr = hub_fopen(P_CR as Ptr, "r" as Ptr)
+    code("t28.empty-file", yes(host_read_line(ef) == 0), 1)
+    hub_fclose(ef)
+    code("t28.null-file", yes(host_read_line(0 as Ptr) == 0), 1)
+    code("t28.serve-stdio-nohost", host_serve_stdio(0 as Ptr), HOST_ERR_ARG)
+    hub_file_remove(P_LINES as Ptr)
+
+    # ---- 九又四分之三、系统提示构建器挂上宿主（P5 的接线处）--------------
+    # 没挂时这一轮的行为与 §六 完全一致（`t9.history-grew` 只 +1，链上没有 system 行）；
+    # 挂上之后才多出一条，且**第二回合只 +1** —— 系统行是就地改写的，注入不涨行数。
+    code("t29.not-yet", host_prompt_mounted(h), 0)
+    code("t29.mount-bad-host", host_mount_prompt(0 as Ptr, 0 as Ptr), HOST_ERR_ARG)
+    code("t29.mount", host_mount_prompt(h, 0 as Ptr), 0)
+    code("t29.mounted", host_prompt_mounted(h), 1)
+    code("t29.mount-twice", host_mount_prompt(h, 0 as Ptr), HOST_ERR_DUP)
+    code("t29.builder-live", yes(host_prompt(h) != 0), 1)
+    let s9: Ptr = mounted("s9" as Ptr)
+    let rows9: I32 = session_count(s9)
+    serve("t29.prompt",
+          "{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"session/prompt\",\"params\":{\"id\":\"s9\",\"text\":\"跑一轮\"}}" as Ptr,
+          fail_line(77, -51))
+    code("t29.rows-after", session_count(s9), rows9 + 2)
+    code("t29.renders", pb_renders(host_prompt(h)), 1)
+    code("t29.installs", pb_installs(host_prompt(h)), 1)
+    let head9: Ptr = msg_log_head(session_log(s9))
+    code("t29.head-system", msg_record_role(head9), MSG_ROLE_SYSTEM as I32)
+    code("t29.row-is-render", hub_strlen(msg_record_content(head9)) as I32, pb_bytes_last(host_prompt(h)))
+    serve("t29.prompt2",
+          "{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"session/prompt\",\"params\":{\"id\":\"s9\",\"text\":\"再来\"}}" as Ptr,
+          fail_line(78, -51))
+    code("t29.rows-second", session_count(s9), rows9 + 3)
+    code("t29.renders-second", pb_renders(host_prompt(h)), 2)
+    # 第二回合渲了但**没重写链**：两轮之间只多了一句用户话，点名文件为空 → 文本逐字节相同，
+    # 于是 installs 仍是 1。这条比「+1」更值钱：它同时钉住「相同文本不动链」和
+    # 「renders 与 installs 是两个数」—— 只看行数分不出这两件事。
+    code("t29.installs-second", pb_installs(host_prompt(h)), 1)
+    code("t29.head-still-system", msg_record_role(msg_log_head(session_log(s9))), MSG_ROLE_SYSTEM as I32)
+    host_unmount(h, s9)
+    session_free(s9)
+
+    # ---- 十、拆宿主 ----------------------------------------------------
+    host_free(h)
+    code("t26.freed", host_is_host(h), 0)
+    # 构建器随宿主走。老状态这里钉 pb_current()==0（G_PB 不复位，下一个宿主会在别人
+    # 账户的链上注入本账户的地图）；单例退役之后「地图泄漏到下一个宿主」这件事没有通道
+    # 可走 —— 构建器只住在 v.prompt 这一格里，宿主没了它也就没了。
+    # 改钉「已释放的宿主问不出构建器」：host_prompt 的第一道判点就是 host_is_host。
+    code("t26.pb-reset", yes(host_prompt(h) == 0), 1)
+    code("t26.serve-after", yes(host_serve_line(h, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}" as Ptr) == 0), 1)
+    code("t26.approve-after", host_approve(0 as Ptr, 0 as Ptr, "x" as Ptr), GUARD_ERR_DENY)
+    HH = 0 as Ptr
+    # 宿主没了还能再建一个（P7-5c 起不必等它「复位」，一进程本来就容得下多个）
+    let h2: Ptr = host_new(STORE as Ptr, "bob" as Ptr, WS_B as Ptr)
+    code("t26.reborn", host_is_host(h2), 1)
+    HH = h2
+    serve("t26.new-account", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}" as Ptr,
+          "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocol\":\"acp-1\",\"account\":\"bob\",\"stream\":false,\"methods\":\"initialize,session/new,session/prompt,session/cancel,session/permission\"}}" as Ptr)
+    host_free(h2)
+    host_free(h2)
+    host_set_llm(0 as Ptr, "m" as Ptr, "t" as Ptr, ep)
+    host_set_limits(0 as Ptr, 1 as I32, 1 as I32, 1 as I32)
+    host_set_approval(0 as Ptr, mock_pump, 0 as Ptr, mock_ask, 0 as Ptr)
+    host_free(0 as Ptr)
+    code("t27.session-count-null", session_count(0 as Ptr), 0)
+    llm_endpoint_free(ep)
+    session_free(foreign)
+    tool_heap_free(G_SENT)
+    G_SENT = 0 as Ptr
+    sweep()
+
+    hub_println(hub_format("== 宿主门禁完成，失败 %d 项 ==" as Ptr, fails))
+    return fails
+

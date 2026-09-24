@@ -1,0 +1,211 @@
+# ================================================================
+# @title: CSV 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: CSV ↔ IR 双向转换：引号字段/转义引号解析；解码落点为 IR arena，
+# 模型 = MAP{columns: SEQ[TEXT], rows: SEQ[SEQ[TEXT]]}；编码按子链插入序输出
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, codec_registry.bs
+# @ai_keywords: hub, csv, 编解码, 表格, 文档, ir
+# @usage: csv_decode(text, n) 返回模型信封；csv_encode(model) 输出 CSV 文本
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、解析游标
+# ----------------------------------------------------------------
+
+let CSV_SRC: Ptr = 0 as Ptr
+let CSV_POS: I32 = 0
+let CSV_LEN: I32 = 0
+
+fn csv_cur() -> I32:
+    when CSV_POS >= CSV_LEN:
+        return 0
+    return hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS)) as I32
+
+# ----------------------------------------------------------------
+# 二、字段解析
+# 算法：首字符为引号时进入引号模式——成对引号输出单个引号，
+# 其余字符直收，闭引号后直到分隔符/换行；普通模式直读到分隔符
+# 或换行。返回堆上以 0 结尾的字节串
+# ----------------------------------------------------------------
+
+fn csv_parse_field() -> Ptr:
+    let buf: Ptr = hub_calloc((CSV_LEN - CSV_POS + 2) as U64, 1)
+    let w: I32 = 0
+    when csv_cur() == 34:
+        # 引号模式
+        CSV_POS = CSV_POS + 1
+        loop:
+            when CSV_POS >= CSV_LEN:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS)) as I32
+            when c == 34:
+                # 成对引号 → 字面引号；否则闭引号结束
+                when CSV_POS + 1 < CSV_LEN && hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS + 1)) as I32 == 34:
+                    hub_ptr_write_u8(hub_ptr_add(buf, w), 34)
+                    w = w + 1
+                    CSV_POS = CSV_POS + 2
+                else:
+                    CSV_POS = CSV_POS + 1
+                    break
+            else:
+                hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+                w = w + 1
+                CSV_POS = CSV_POS + 1
+        return buf
+    # 普通模式
+    loop:
+        when CSV_POS >= CSV_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS)) as I32
+        when c == 44 || c == 10 || c == 13:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        CSV_POS = CSV_POS + 1
+    return buf
+
+# ----------------------------------------------------------------
+# 三、行解析（元素为 TEXT 的 SEQ）
+# ----------------------------------------------------------------
+
+# 解析一行字段挂到 seq；行终止符消费后返回
+fn csv_parse_row(a: Ptr, seq: U64) -> Void:
+    loop:
+        let f: Ptr = csv_parse_field()
+        ir_append_child(a, seq, ir_text(a, f))
+        let c: I32 = csv_cur()
+        when c == 44:
+            CSV_POS = CSV_POS + 1
+            continue
+        # 换行容错：\r\n 或 \n 均视为行结束
+        when c == 13:
+            CSV_POS = CSV_POS + 1
+            when csv_cur() == 10:
+                CSV_POS = CSV_POS + 1
+            return
+        when c == 10:
+            CSV_POS = CSV_POS + 1
+            return
+        return
+
+# ----------------------------------------------------------------
+# 四、解码入口：CSV → IR（模型 = MAP{columns, rows}）
+# 算法：首行为表头（columns 序列），其后每行转为 rows 中的子序列；
+# 空文件返回空模型；列数以表头为准，短行缺列不补
+# ----------------------------------------------------------------
+
+fn csv_decode(data: Ptr, n: I32) -> Ptr:
+    CSV_SRC = data
+    CSV_POS = 0
+    CSV_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    # columns
+    let cols: U64 = ir_seq(a)
+    csv_parse_row(a, cols)
+    let pc: U64 = ir_pair(a, "columns" as Ptr, cols)
+    ir_append_child(a, root, pc)
+    # rows
+    let rows: U64 = ir_seq(a)
+    loop:
+        when CSV_POS >= CSV_LEN:
+            break
+        let row: U64 = ir_seq(a)
+        csv_parse_row(a, row)
+        ir_append_child(a, rows, row)
+    let pr: U64 = ir_pair(a, "rows" as Ptr, rows)
+    ir_append_child(a, root, pr)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 五、编码：IR → CSV
+# 算法：columns 与 rows 两个序列逐元素输出；含逗号/引号/换行的
+# 字段加引号包裹并翻转内部引号
+# ----------------------------------------------------------------
+
+fn csv_write_field(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    # 探测是否需要引号包裹
+    let need: U8 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c == 44 || c == 34 || c == 10 || c == 13:
+            need = 1 as U8
+        i = i + 1
+    when need == 0:
+        let j: I32 = 0
+        loop:
+            when j >= n:
+                break
+            slice_push(out, hub_ptr_add(s, j))
+            j = j + 1
+        return
+    slice_wbyte(out, 0x22)
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, k)) as I32
+        when c == 34:
+            # 引号翻倍转义
+            slice_wbyte(out, 0x22)
+            slice_wbyte(out, 0x22)
+        else:
+            slice_push(out, hub_ptr_add(s, k))
+        k = k + 1
+    slice_wbyte(out, 0x22)
+
+# 输出一行：SEQ 的 TEXT 子逐个写出
+fn csv_write_row(out: HubSlice, a: Ptr, seq: U64):
+    let n: U32 = ir_child_count(a, seq)
+    let i: U32 = 0
+    loop:
+        when i >= n:
+            break
+        when i > 0:
+            slice_wbyte(out, 0x2C)
+        let s: Ptr = ir_text_of(a, ir_child_at(a, seq, i as I32))
+        when s != 0:
+            csv_write_field(out, s)
+        i = i + 1
+    slice_wbyte(out, 0x0A)
+
+fn csv_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    let cols: U64 = ir_map_find(a, root, "columns")
+    let rows: U64 = ir_map_find(a, root, "rows")
+    when cols != 0:
+        csv_write_row(out, a, cols)
+    when rows != 0:
+        let m: U32 = ir_child_count(a, rows)
+        let i: U32 = 0
+        loop:
+            when i >= m:
+                break
+            csv_write_row(out, a, ir_child_at(a, rows, i as I32))
+            i = i + 1
+    return out
+
+# ----------------------------------------------------------------
+# 六、挂载入口
+# ----------------------------------------------------------------
+
+fn csv_codec() -> Codec:
+    return codec_create("csv", "csv", "csv", csv_decode, csv_encode)

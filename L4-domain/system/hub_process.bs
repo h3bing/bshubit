@@ -1,0 +1,130 @@
+# ================================================================
+# @title: HubProcess — 进程管理
+# @layer: L4-domain/system
+# @category: system
+# @description: 子进程的统一 Hub 表示：命令执行、输出捕获（临时脚本 + 限额限时）、进程创建/等待、环境变量管理，基于运行时进程接口的 BS 层封装
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, process, 进程, exec, env, capture, 输出捕获, ulimit, timeout, L4, system
+# @usage: rc = proc_run("ls -la") 执行命令；rc = proc_capture(cmd, 30000, 1200000, out) 捕获合并输出到 out 堆单元；proc_env_get("PATH") 读取环境变量
+# @complexity: low
+# ================================================================
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+# ----------------------------------------------------------------
+# 一、命令执行
+# ----------------------------------------------------------------
+# 执行 shell 命令，返回退出码；失败返回 -1
+fn proc_run(cmd: Ptr) -> I32:
+    when cmd == 0:
+        return -1
+    return hub_system(cmd)
+# ----------------------------------------------------------------
+# 二、进程创建与等待
+# ----------------------------------------------------------------
+# fork 子进程：父进程返回子进程 PID，子进程返回 0，失败返回 -1
+fn proc_fork() -> I32:
+    return hub_fork()
+# 等待子进程结束；返回子进程 PID，失败返回 -1
+fn proc_wait(pid: I32) -> I32:
+    let status: I32 = 0
+    let r: I32 = hub_waitpid(pid, &status as Ptr, 0)
+    when r < 0:
+        return -1
+    return r
+# ----------------------------------------------------------------
+# 三、环境变量
+# ----------------------------------------------------------------
+# 读取环境变量；未设置返回空指针
+fn proc_env_get(name: Ptr) -> Ptr:
+    when name == 0:
+        return null
+    return hub_getenv(name)
+# 设置环境变量；成功返回 0，失败返回 -1
+fn proc_env_set(name: Ptr, value: Ptr) -> I32:
+    when name == 0 || value == 0:
+        return -1
+    return hub_setenv(name, value)
+# ----------------------------------------------------------------
+# 四、进程退出
+# ----------------------------------------------------------------
+# 正常退出进程（返回指定退出码）
+fn proc_exit(code: I32):
+    hub_exit(code)
+
+# ----------------------------------------------------------------
+# 五、输出捕获（零 C 改动：纯既有原语组合）
+# 机制：命令写临时脚本 → ulimit 限额 + timeout 限时执行 → stdout/stderr 合并重定向
+#       到临时文件 → 读回并转 Tier-2 堆。避免 shell 引号嵌套（命令体逐字进文件）。
+# 约束：无 execve/dup2 后端，故只能「跑到结束」取全量输出，拿不到交互式子进程；
+#       长驻子进程走 socket 路径，不走本函数。
+# ----------------------------------------------------------------
+
+# 捕获输出硬上限：先由 head -c 在子进程侧截断，防 3GB 机器上被一条刷屏命令撑爆
+const PROC_CAPTURE_MAX = 1048576
+
+# 失败码（子进程退出码 >= 0 原样返回，不与本族负码混淆）
+const PROC_ERR_ARG   = -1   # 参数非法（cmd/out 为空）
+const PROC_ERR_WRITE = -2   # 临时脚本写入失败
+const PROC_ERR_READ  = -3   # 输出文件读取失败
+const PROC_ERR_EXEC  = -4   # system 调用自身失败
+
+# 捕获子进程输出。
+# cmd：交给 /bin/sh 解释的命令脚本正文（原样写入临时文件，不做引用加工）
+# timeout_ms：墙上时钟上限，<=0 表示不限时
+# memlimit_kb：子进程虚拟内存上限（ulimit -v），<=0 表示不限
+# out：8 字节堆 out 单元，成功时写入捕获内容指针（Tier-2 堆，调用方 ptr_free 一次）
+# 返回：>=0 为子进程退出码（超时被杀为 124）；<0 为 PROC_ERR_*
+fn proc_capture(cmd: Ptr, timeout_ms: I32, memlimit_kb: I32, out: Ptr) -> I32:
+    when cmd == 0 || out == 0:
+        return PROC_ERR_ARG
+    let script: string = hub_format("/tmp/bshcap_%d_%d.sh" as Ptr, hub_getpid(), hub_rand())
+    let captured: string = hub_format("/tmp/bshcap_%d_%d.out" as Ptr, hub_getpid(), hub_rand())
+    let trimmed: string = hub_format("%s.t" as Ptr, captured)
+    when hub_writefile(script, hub_from_cstr(cmd)) == false:
+        return PROC_ERR_WRITE
+    # 组装 runner：限额、限时、合并重定向、截断，全部由 /bin/sh 一次执行
+    # 子 shell 隔离限额：否则 ulimit 泄漏到父 shell，尾部 head/mv 自己就起不来
+    # exec 必须在 timeout 之前（exec 是内建，不是可执行文件；置后则 timeout 找不到命令）
+    let inner: string = ""
+    when memlimit_kb > 0:
+        inner = hub_format("ulimit -v %d 2>/dev/null;" as Ptr, memlimit_kb)
+    inner = inner + " exec"
+    when timeout_ms > 0:
+        inner = inner + hub_format(" timeout %d" as Ptr, proc_capture_secs(timeout_ms))
+    let runner: string = hub_format("( %s sh %s ) > %s 2>&1; st=$?" as Ptr,
+                                    inner, script, captured)
+    # st 必须先行捕获：截断与 mv 的退出码会覆盖子进程状态，末尾 exit $st 透传
+    runner = runner + hub_format("; head -c %d %s > %s 2>/dev/null && mv %s %s; exit $st" as Ptr,
+                                 PROC_CAPTURE_MAX, captured, trimmed, trimmed, captured)
+    let raw: I32 = hub_system(runner as Ptr)
+    let body: string = null
+    when raw >= 0:
+        body = hub_readfile(captured)
+    hub_unlink(script)
+    hub_unlink(captured)
+    hub_unlink(trimmed)
+    when raw < 0:
+        return PROC_ERR_EXEC
+    when body == null:
+        return PROC_ERR_READ
+    # Arena 模式下 hub_readfile 的返回随本轮回收，跨帧存活必须落 Tier-2 堆
+    *(out as *Ptr) = hub_heap_dup(body)
+    return proc_capture_exit(raw)
+
+# 毫秒 → 秒（向上取整，最少 1 秒）：timeout 以秒为粒度
+fn proc_capture_secs(ms: I32) -> I32:
+    let s: I32 = ms / 1000
+    when ms - (s * 1000) > 0:
+        s = s + 1
+    when s < 1:
+        s = 1
+    return s
+
+# system() 返回 wait 状态：高 8 位为退出码，低 8 位为终止信号
+# 被信号终止时按 shell 惯例折成 128+N，使调用方总能拿到一个 0..255 的单一数
+fn proc_capture_exit(raw: I32) -> I32:
+    let sig: I32 = raw - ((raw / 256) * 256)
+    when sig != 0:
+        return 128 + sig
+    return (raw / 256) - ((raw / 65536) * 256)

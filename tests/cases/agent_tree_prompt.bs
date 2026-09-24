@@ -1,0 +1,261 @@
+# ================================================================
+# @title: agent_tree_prompt 门禁 — 任务树进系统提示词的预算
+# @layer: tests
+# @category: test
+# @description: 钉住 P7-3 那六件事：没申报就一段都不出（扁平档逐字节等于无树档，前缀才谈得上稳定）；申报了才出「## 任务树」且**一行一节点**（渲染曾把节点挤在同一行，只有真读者能看出来）；证据落树之后同一份渲染必须改口（[done] 与「现在可做」换人）；总预算装不下时整段不给且只由「(+N 段未注入)」说话，绝不留半截清单；节点太多时树自己的「条未列」尾标必须原样到达模型；以及经 OrchCfg.fill 真跑一轮 —— 申报之前那一次请求没有树、申报之后每一次请求都有树、轮末解绑不留给下一轮
+# @related: L6-app/agent/prompt_build.bs, L6-app/agent/task_tree.bs, L6-app/agent/tool_ctx.bs, tests/cases/agent_sched.bs
+# @ai_keywords: 测试, 任务树, 系统提示, prompt_build, tree_render, tree_ready, 预算, dropped, G_TC, L6, agent
+# @usage: bash tests/run.sh agent_tree_prompt
+# @complexity: high
+# ================================================================
+#
+# §29.6 与 §30.5 反复记着同一笔债：`tree_render`/`tree_ready` 只有门禁与 plan 工具两个
+# 读者。没有读者的一切接线都是假接线 —— 本例把「模型真的在请求里看见这棵树」钉成
+# 一条可数的量（第几次请求带树、第几次不带），顺带把渲染本身的一行一节点钉住。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/task_tree.bs"
+import "L6-app/agent/prompt_build.bs"
+import "L6-app/agent/orchestrator.bs"
+
+const GWS = "/tmp/bsh_agent_tprompt"
+const GFILE = "/tmp/bsh_agent_tprompt/s1.bs"
+const SRC = "// s1"
+
+# 一次真申报 + 一次真落地 + 一次真校验：树在链上活着的这几步，请求里必须有它
+const R_STOP = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"这一档做完了。\"},\"finish_reason\":\"stop\"}]}"
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+
+# 请求里出现过「## 任务树」的次数：申报之前必须是 0，之后必须等于剩下的请求数
+let SAW: I32 = 0
+let REQ: I32 = 0
+# 「w1 已经落地」这件事出现在第几次请求里：证据推进状态、状态进预算，这条才是终点
+let SAW_DONE: I32 = 0
+
+let root: Ptr = 0 as Ptr
+let CMD: Ptr = 0 as Ptr
+let A_PLAN: Ptr = 0 as Ptr
+let A_WRITE: Ptr = 0 as Ptr
+let A_CC: Ptr = 0 as Ptr
+let A_BASH: Ptr = 0 as Ptr
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_print(hub_format("F%d " as Ptr, id) as Ptr)
+    return
+
+fn has(txt: Ptr, needle: Ptr, id: I32):
+    chk(txt != 0 && hub_text_find(txt, needle) >= 0, id)
+    return
+
+fn lacks(txt: Ptr, needle: Ptr, id: I32):
+    chk(txt != 0 && hub_text_find(txt, needle) < 0, id)
+    return
+
+fn count_of(hay: Ptr, needle: Ptr) -> I32:
+    when hay == 0:
+        return 0
+    return hub_text_count_sub(hay, needle)
+
+# ----------------------------------------------------------------
+# mock 传输：只看请求，不碰网络
+# ----------------------------------------------------------------
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+fn mock_call(id: Ptr, name: Ptr, argobj: Ptr) -> Ptr:
+    return hub_format("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}" as Ptr,
+                      id, name, argobj) as Ptr
+
+fn mock_stop() -> Ptr:
+    return hub_format("%s" as Ptr, R_STOP as Ptr)
+
+fn mock_body(n: I32) -> Ptr:
+    when n == 0:
+        return mock_call("k1" as Ptr, "plan" as Ptr, A_PLAN)
+    when n == 1:
+        return mock_call("k2" as Ptr, "write" as Ptr, A_WRITE)
+    when n == 2:
+        return mock_call("k3" as Ptr, "compile" as Ptr, A_CC)
+    when n == 3:
+        return mock_call("k4" as Ptr, "bash" as Ptr, A_BASH)
+    return mock_stop()
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    REQ = REQ + 1
+    when hub_text_find(req, "## 任务树" as Ptr) >= 0:
+        SAW = SAW + 1
+    when hub_text_find(req, "w1 [done]" as Ptr) >= 0:
+        SAW_DONE = SAW_DONE + 1
+    let n: I32 = hub_text_count_sub(req, "\"role\":\"tool\"" as Ptr)
+    let body: Ptr = mock_body(n)
+    *(out as *Ptr) = tool_heap_dup_text(body)
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+# ----------------------------------------------------------------
+# 被测的那棵树：两节点，w1 无依赖、v1 等 w1
+# ----------------------------------------------------------------
+
+fn small_plan() -> Ptr:
+    let q: Ptr = tree_plan_new()
+    tree_add_produce(q, "w1" as Ptr, "写 s1" as Ptr, "" as Ptr, "s1.bs" as Ptr)
+    tree_add_verify(q, "v1" as Ptr, "跑校验" as Ptr, "w1" as Ptr, CMD)
+    return q
+
+fn new_log(ask: Ptr) -> Ptr:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "树进预算" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, ask, 0 as Ptr)
+    return log
+
+fn main() -> I32:
+    hub_mkdir(GWS as Ptr, 493)
+    root = hub_getcwd()
+    CMD = hub_format("%s/bin/bscc --check s1.bs" as Ptr, root) as Ptr
+    A_PLAN = hub_format("{\\\"nodes\\\":\\\"w1|produce|写 s1||s1.bs\\\\nv1|verify|跑校验|w1|%s\\\"}" as Ptr, CMD) as Ptr
+    A_WRITE = hub_format("{\\\"path\\\":\\\"s1.bs\\\",\\\"content\\\":\\\"%s\\\"}" as Ptr, SRC as Ptr) as Ptr
+    A_CC = "{\\\"path\\\":\\\"s1.bs\\\"}" as Ptr
+    A_BASH = hub_format("{\\\"command\\\":\\\"%s\\\"}" as Ptr, CMD) as Ptr
+
+    tool_registry_init()
+    let budget: Ptr = tool_budget_default()
+    let ctx: Ptr = tool_ctx_create(GWS as Ptr, 0 as Ptr, "gate" as Ptr, budget)
+    tool_ctx_set_cc(ctx, hub_format("%s/bin/bscc" as Ptr, root) as Ptr)
+    let pb: Ptr = pb_new(0 as Ptr, "gate" as Ptr, hub_format("%s/" as Ptr, GWS as Ptr) as Ptr)
+    chk(pb != 0, 100)
+    chk(pb_is_prompt(pb) == 1, 101)
+    let log: Ptr = new_log("看一眼预算" as Ptr)
+
+    # ---- 一、没申报就一段都不出：扁平档逐字节等于无树档 ----
+    let r0: Ptr = pb_render(pb, log, 0 as Ptr)
+    chk(r0 != 0, 110)
+    lacks(r0, "任务树" as Ptr, 111)
+    let n0: I32 = hub_strlen(r0)
+    # 递上了 ctx 但槽里没树：仍然一个字都不许多
+    let r1: Ptr = pb_render(pb, log, ctx)
+    chk(r1 != 0, 112)
+    lacks(r1, "任务树" as Ptr, 113)
+    chk(hub_strcmp(r0, r1) == 0, 114)
+    chk(n0 == hub_strlen(r1), 115)
+
+    # ---- 二、申报了才出，且一行一节点 ----
+    let q: Ptr = small_plan()
+    tree_plan_install(ctx, q)
+    let r2: Ptr = pb_render(pb, log, ctx)
+    has(r2, "## 任务树" as Ptr, 120)
+    has(r2, "w1 [pending]" as Ptr, 121)
+    has(r2, "v1 [pending]" as Ptr, 122)
+    chk(hub_strlen(r2) > n0, 123)
+    # 两个节点行 + 一个可做清单行 = 三个「换行 + 缩进」。渲染曾把节点挤在同一行，
+    # 那时这个数是 2 —— 数 "  - " 的个数看不出来，必须连换行一起数
+    chk(count_of(r2, "\n  - " as Ptr) == 3, 124)
+    has(r2, "现在可做（1 项）" as Ptr, 125)
+    # 可做清单只列依赖齐了的那一个：v1 等 w1，不许出现在这里
+    chk(count_of(r2, "\n  - v1 " as Ptr) == 1, 126)
+
+    # ---- 三、证据落树之后，同一份渲染必须改口 ----
+    chk(tree_evidence(q, TREE_KIND_PRODUCE, "s1.bs" as Ptr, 1 as U8, 0 as Ptr) == 0, 130)
+    let r3: Ptr = pb_render(pb, log, ctx)
+    has(r3, "w1 [done]" as Ptr, 131)
+    lacks(r3, "w1 [pending]" as Ptr, 132)
+    # 换人：现在可做的是 v1，不再是 w1
+    has(r3, "现在可做（1 项）" as Ptr, 133)
+    chk(count_of(r3, "\n  - v1 " as Ptr) == 2, 134)
+    chk(count_of(r3, "\n  - w1 " as Ptr) == 1, 135)
+    tool_heap_free(r2)
+    tool_heap_free(r3)
+
+    # ---- 四、总预算装不下 ⇒ 整段不给，且只由「(+N 段未注入)」说话 ----
+    let tight: I32 = pb_skel_floor() + 300
+    pb_set_budget(pb, tight, 64, 64, 1)
+    let r4: Ptr = pb_render(pb, log, ctx)
+    chk(r4 != 0, 140)
+    lacks(r4, "## 任务树" as Ptr, 141)
+    # 半截清单比没有清单更坏：连一个节点行都不许漏进来
+    lacks(r4, "\n  - w1 " as Ptr, 142)
+    has(r4, "段未注入" as Ptr, 143)
+    chk(pb_dropped_last(pb) > 0, 144)
+    chk(hub_strlen(r4) <= tight, 145)
+    tool_heap_free(r4)
+    pb_set_budget(pb, 6144, 1536, 2048, 3)
+
+    # ---- 五、节点太多 ⇒ 树自己那句「条未列」原样到达模型 ----
+    let big: Ptr = tree_plan_new()
+    let i: I32 = 0
+    loop:
+        when i >= 14:
+            break
+        tree_add_action(big, hub_format("a%d" as Ptr, i) as Ptr,
+                        "把这一项的名字取得长一点，好让渲染预算真的不够用" as Ptr, "" as Ptr)
+        i = i + 1
+    tree_plan_install(ctx, big)
+    let r5: Ptr = pb_render(pb, log, ctx)
+    has(r5, "## 任务树" as Ptr, 150)
+    has(r5, "条未列" as Ptr, 151)
+    chk(count_of(r5, "\n  - a" as Ptr) < 14, 152)
+    tool_heap_free(r5)
+    tree_plan_clear(ctx)
+
+    # ---- 六、经 OrchCfg.fill 真跑一轮：谁在第几次请求看见了树 ----
+    let mrc: I32 = llm_transport_register("mock" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO)
+    chk(mrc == 0, 160)
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+    SAW = 0
+    REQ = 0
+    SAW_DONE = 0
+    hub_unlink(GFILE as Ptr)
+    let log5: Ptr = new_log("把 s1.bs 落盘并让它过校验" as Ptr)
+    let cfg: Ptr = orch_cfg_new(ctx, log5, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    orch_cfg_set_fill(cfg, pb_fill, pb)
+    let v: I32 = orch_run(cfg)
+    chk(v == TOOL_ERR_OK, 170)
+    chk(orch_plan_passed(cfg) == 1, 171)
+    # 五次请求：第一次没有树（还没申报），后面四次都有
+    chk(REQ == 5, 172)
+    chk(SAW == 4, 173)
+    # 落地这一步也必须在请求里看得见：write 之后 w1 改口成 done，剩下三次请求都带着它
+    chk(SAW_DONE == 3, 174)
+    orch_cfg_free(cfg)
+    msg_log_free(log5)
+
+    # ---- 七、轮末收树：下一轮拿同一份 ctx 也渲不出上一轮的树 ----
+    # P7-5c 之前这一档钉的是 `tool_ctx_bound() == 0`（进程级绑定解了）。那句话现在
+    # 没有对象可指，改成指同一件事实的实处：树确实从 ctx 的槽里收回去了。
+    # 少了这一格，「fill 拿得到 ctx」就变成「ctx 会替模型记着上一轮」—— 那才是真故障
+    chk(tool_ctx_plan(ctx) == 0 as Ptr, 179)
+    let r6: Ptr = pb_render(pb, log, ctx)
+    lacks(r6, "## 任务树" as Ptr, 180)
+    chk(hub_strcmp(r0, r6) == 0, 181)
+    tool_heap_free(r6)
+    tool_heap_free(r0)
+    tool_heap_free(r1)
+    msg_log_free(log)
+    pb_free(pb)
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    hub_print(hub_format("P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    return 0

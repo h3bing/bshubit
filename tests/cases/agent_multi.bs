@@ -1,0 +1,377 @@
+# ================================================================
+# @title: agent_multi 门禁 — 一个进程里两场会话交错跑（P7-5c 退役三份单例的正面证据）
+# @layer: tests
+# @category: test
+# @description: 同一进程内并立两个宿主（alice 与 bob），各自一条会话、一份 ctx、一本额度、一个系统提示词构建器，把三轮真提示词**交错**排下去（A、B、A），钉住：注入用哪份预算由缝的 uctx 决定、任务树由本轮 ctx 决定、审批帧只回到挂它的那个宿主、账户不符的上下文一律拒且不打扰对端、额度与渲染计数各记各的，以及拆掉其中一个（ctx 先走、宿主后走）另一个照常收口
+# @related: L6-app/agent/tool_ctx.bs, L6-app/agent/orchestrator.bs, L6-app/agent/prompt_build.bs, L6-app/agent/agent_host.bs
+# @ai_keywords: 测试, 并发, 多会话, 进程单例, 宿主, 审批路由, 任务树, L6, agent
+# @usage: bash tests/run.sh agent_multi
+# @complexity: high
+# ================================================================
+#
+# P7-5c 之前这三件事各由一份进程级状态代答：`G_PB`（一个进程一个构建器）、
+# `G_HOST`（一个进程一个宿主）、`G_TC`（一个进程一个「本轮 ctx」）。退役之后
+# 「一次只跑一轮」不再是实现强加的限制，而变成两条缝各带一个用户上下文：
+# `approve_fn(uctx, ctx, what)` 与 `fill(log, uctx, ctx)`。
+#
+# 本例不重复 agent_host t19 那种「空上下文就拒」的单点判，它钉的是**交错**：
+# 把 A、B 两家的轮次排成 A→B→A，任何一处漏了上下文都会露在「第二次的 A 里读到 B 的东西」
+# 这一类断言上。用假传输走真提示词（不是离线渲染），因为要证的是**发出去的请求字节**。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/task_tree.bs"
+import "L6-app/agent/prompt_build.bs"
+import "L6-app/agent/session.bs"
+import "L6-app/agent/orchestrator.bs"
+import "L6-app/agent/agent_host.bs"
+
+const GROOT = "/tmp/bsh_agent_multi"
+const STORE = "/tmp/bsh_agent_multi/store"
+const WS_A = "/tmp/bsh_agent_multi/ws/alice/"
+const WS_B = "/tmp/bsh_agent_multi/ws/bob/"
+const WR_A = "/tmp/bsh_agent_multi/ws/alice/ap1.bs"
+const WR_B = "/tmp/bsh_agent_multi/ws/alice/ap2.bs"
+
+# 两家各说各话：这两串只出现在自己那一档里，跨过去就是漏了上下文
+const SAY_A = "甲这一档：写 a1.bs"
+const SAY_B = "乙这一档：写 b1.bs"
+const NODE_A = "甲节点"
+const NODE_B = "乙节点"
+
+const R_DONE = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"这一档做完了。\"},\"finish_reason\":\"stop\"}]}"
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+
+# 假传输按**端点**分家记账：conn 就是 mock_open 交回的那个 endpoint，
+# 所以「哪一家发了几次请求、最近一请求长什么样」是可分辨的
+let G_EPA: Ptr = 0 as Ptr
+let G_EPB: Ptr = 0 as Ptr
+let N_A: I32 = 0
+let N_B: I32 = 0
+let LAST_A: Ptr = 0 as Ptr
+let LAST_B: Ptr = 0 as Ptr
+
+# 审批缝的对端：uctx 是每家一格计数，回调打到了谁家下由它自己说
+let CELL_A: Ptr = 0 as Ptr
+let CELL_B: Ptr = 0 as Ptr
+
+let T_LAST: I32 = 0
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_println(hub_format("FAIL id=%d" as Ptr, id) as Ptr)
+    return
+
+fn yes(c: Bool) -> I32:
+    when c:
+        return 1
+    return 0
+
+fn has(hay: Ptr, needle: Ptr, id: I32):
+    chk(hay != 0 && hub_text_find(hay, needle) >= 0, id)
+    return
+
+fn lacks(hay: Ptr, needle: Ptr, id: I32):
+    chk(hay != 0 && hub_text_find(hay, needle) < 0, id)
+    return
+
+# 整条链上找一遍：泄漏不只看链首，「别家的话挤进这家的一条 tool 行」算同一种错
+fn log_has(log: Ptr, needle: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = msg_log_head(log)
+    loop:
+        when cur == 0:
+            return n
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, needle) >= 0:
+                n = n + 1
+        cur = v.next
+    return n
+
+# ----------------------------------------------------------------
+# 假传输
+# ----------------------------------------------------------------
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    let body: Ptr = tool_heap_dup_text(R_DONE as Ptr)
+    when body == 0:
+        return LLM_ERR_EXCHANGE
+    when conn == G_EPA:
+        N_A = N_A + 1
+        tool_heap_free(LAST_A)
+        LAST_A = tool_heap_dup_text(req)
+    else:
+        N_B = N_B + 1
+        tool_heap_free(LAST_B)
+        LAST_B = tool_heap_dup_text(req)
+    *(out as *Ptr) = body
+    return 0
+
+# ----------------------------------------------------------------
+# 审批对端：pump 与 ask 都只往自己家那一格计数
+# ----------------------------------------------------------------
+
+fn ap_pump(uctx: Ptr, line: Ptr) -> I32:
+    when uctx == 0 || line == 0:
+        return 0
+    let v: Ptr = uctx
+    *(v as *I32) = (*(v as *I32)) + 1
+    return 1
+
+fn ap_ask(uctx: Ptr, perm: Ptr) -> I32:
+    when uctx == 0 || perm == 0:
+        return 0
+    let v: Ptr = uctx
+    *(v as *I32) = (*(v as *I32)) + 1
+    host_perm_answer(perm, 1)
+    return 1
+
+# ----------------------------------------------------------------
+# 一轮真提示词：注入用这家宿主自己的构建器
+# ----------------------------------------------------------------
+
+fn one_round(h: Ptr, ctx: Ptr, log: Ptr, ep: Ptr) -> I32:
+    let cfg: Ptr = orch_cfg_new(ctx, log, "multi-model" as Ptr, "mmock" as Ptr, ep, GOAL_READ)
+    when cfg == 0:
+        return ORCH_ERR_ARG
+    orch_cfg_set_fill(cfg, pb_fill, host_prompt(h))
+    let st: I32 = orch_run(cfg)
+    T_LAST = orch_turns(cfg)
+    orch_cfg_free(cfg)
+    return st
+
+# 申报一棵只有一个节点的树。每轮都要重新申报：`orch_run` 的出口把 ctx 的任务树清了
+# （那一格的所有权口径见 tool_ctx.bs 的「任务树槽」），于是「树只活一轮」本身是本例
+# 要钉的一件事，而不是可以依赖的前提 —— 想在哪一轮看见树，就得在那一轮之前装。
+fn arm_tree(ctx: Ptr, id: Ptr, title: Ptr, produced: Ptr):
+    let q: Ptr = tree_plan_new()
+    tree_add_produce(q, id, title, "" as Ptr, produced)
+    tree_plan_install(ctx, q)
+    return
+
+fn main() -> I32:
+    hub_mkdir(GROOT as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_multi/ws" as Ptr, 493)
+    sess_mkpath(WS_A as Ptr)
+    sess_mkpath(WS_B as Ptr)
+    sess_mkpath(STORE as Ptr)
+    hub_unlink(WR_A as Ptr)
+    hub_unlink(WR_B as Ptr)
+    CELL_A = ptr_calloc(1, 4 as U64)
+    CELL_B = ptr_calloc(1, 4 as U64)
+
+    tool_registry_init()
+    chk(llm_transport_register("mmock" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO) == 0, 10)
+
+    # ---- 一、两个宿主在同一条进程里并立，各有各的构建器 ----------------
+    let hA: Ptr = host_new(STORE as Ptr, "alice" as Ptr, WS_A as Ptr)
+    let hB: Ptr = host_new(STORE as Ptr, "bob" as Ptr, WS_B as Ptr)
+    chk(host_is_host(hA) == 1, 11)
+    chk(host_is_host(hB) == 1, 12)
+    chk(hA != hB, 13)
+    chk(host_mount_prompt(hA, 0 as Ptr) == 0, 14)
+    chk(host_mount_prompt(hB, 0 as Ptr) == 0, 15)
+    let pbA: Ptr = host_prompt(hA)
+    let pbB: Ptr = host_prompt(hB)
+    chk(pb_is_prompt(pbA) == 1, 16)
+    chk(pb_is_prompt(pbB) == 1, 17)
+    # 老状态这里是同一个对象：后挂载的那个把前一个顶掉了（G_PB 只有一格）
+    chk(pbA != pbB, 18)
+    chk(pb_renders(pbA) == 0 && pb_renders(pbB) == 0, 19)
+
+    # ---- 二、会话各归各的宿主 ------------------------------------------
+    let sA: Ptr = session_new("alice" as Ptr, "m-a" as Ptr, WS_A as Ptr)
+    let sB: Ptr = session_new("bob" as Ptr, "m-b" as Ptr, WS_B as Ptr)
+    chk(session_is_session(sA) == 1, 21)
+    chk(host_mount(hA, sA) == sA, 22)
+    chk(host_mount(hB, sB) == sB, 23)
+    # 拿 A 的宿主去找 B 的会话：找不到。老状态靠进程单例躲过这一问，现在得真答
+    chk(host_find(hA, "m-b" as Ptr) == 0 as Ptr, 24)
+    chk(host_find(hB, "m-a" as Ptr) == 0 as Ptr, 25)
+    chk(host_find(hA, "m-a" as Ptr) == sA, 26)
+    let logA: Ptr = session_log(sA)
+    let logB: Ptr = session_log(sB)
+    msg_log_push(logA, MSG_ROLE_USER, SAY_A as Ptr, 0 as Ptr)
+    msg_log_push(logB, MSG_ROLE_USER, SAY_B as Ptr, 0 as Ptr)
+
+    # ---- 三、两家的本轮 ctx + 额度 + 树 -------------------------------
+    let bA: Ptr = tool_budget_default()
+    let bB: Ptr = tool_budget_default()
+    let ctxA: Ptr = tool_ctx_create(WS_A as Ptr, sA, "alice" as Ptr, bA)
+    let ctxB: Ptr = tool_ctx_create(WS_B as Ptr, sB, "bob" as Ptr, bB)
+    chk(ctxA != 0 && ctxB != 0, 30)
+    tool_ctx_set_approver(ctxA, host_approve, hA)
+    tool_ctx_set_approver(ctxB, host_approve, hB)
+    host_set_approval(hA, ap_pump, CELL_A, ap_ask, CELL_A)
+    host_set_approval(hB, ap_pump, CELL_B, ap_ask, CELL_B)
+    host_set_limits(hA, 500 as I32, 8 as I32, 4096 as I32)
+    host_set_limits(hB, 500 as I32, 8 as I32, 4096 as I32)
+    # 两棵树，节点标题一个汉字都不同：跨过去就是漏了上下文。装树这件事每轮一次，
+    # 理由见 arm_tree 的注释
+    chk(tool_ctx_plan(ctxA) == 0 as Ptr && tool_ctx_plan(ctxB) == 0 as Ptr, 31)
+    arm_tree(ctxA, "a1" as Ptr, NODE_A as Ptr, "a1.bs" as Ptr)
+    arm_tree(ctxB, "b1" as Ptr, NODE_B as Ptr, "b1.bs" as Ptr)
+    chk(tool_ctx_plan(ctxA) != 0 as Ptr && tool_ctx_plan(ctxB) != 0 as Ptr, 32)
+    # 两家的树是两个对象：老状态这里没有可比性（进程里只有一份「本轮 ctx」）
+    chk(tool_ctx_plan(ctxA) != tool_ctx_plan(ctxB), 34)
+
+    G_EPA = llm_endpoint_new("127.0.0.1" as Ptr, 1 as I32, "/v1/chat" as Ptr, 0 as Ptr)
+    G_EPB = llm_endpoint_new("127.0.0.1" as Ptr, 1 as I32, "/v1/chat" as Ptr, 0 as Ptr)
+    chk(G_EPA != 0 as Ptr && G_EPB != 0 as Ptr && G_EPA != G_EPB, 33)
+
+    # ---- 四、交错三轮：A、B、A ----------------------------------------
+    # 顺序本身就是这一档的全部：任何「本轮」住在进程里的残留，都会在第二次 A 上露馅
+    chk(one_round(hA, ctxA, logA, G_EPA) == TOOL_ERR_OK, 40)
+    let turns_after_firstA: I32 = T_LAST
+    # 轮末清树：申报只活一轮，下一轮想有树得重新申报（也是 88 那格的铺垫）
+    chk(tool_ctx_plan(ctxA) == 0 as Ptr, 35)
+    arm_tree(ctxB, "b1" as Ptr, NODE_B as Ptr, "b1.bs" as Ptr)
+    chk(one_round(hB, ctxB, logB, G_EPB) == TOOL_ERR_OK, 41)
+    chk(tool_ctx_plan(ctxB) == 0 as Ptr, 36)
+    arm_tree(ctxA, "a2" as Ptr, NODE_A as Ptr, "a2.bs" as Ptr)
+    chk(one_round(hA, ctxA, logA, G_EPA) == TOOL_ERR_OK, 42)
+    chk(turns_after_firstA == 1 && T_LAST == 1, 43)
+    chk(N_A == 2, 44)
+    chk(N_B == 1, 45)
+
+    # 发出去的请求字节：这家只说这家的话
+    has(LAST_A, "账户=alice" as Ptr, 46)
+    lacks(LAST_A, "账户=bob" as Ptr, 47)
+    has(LAST_B, "账户=bob" as Ptr, 48)
+    lacks(LAST_B, "账户=alice" as Ptr, 49)
+    has(LAST_A, SAY_A as Ptr, 50)
+    lacks(LAST_A, SAY_B as Ptr, 51)
+    has(LAST_B, SAY_B as Ptr, 52)
+    lacks(LAST_B, SAY_A as Ptr, 53)
+    # 任务树跟着**本轮 ctx** 走：不跟着构建器走，也不跟着进程走。
+    # A 第二次申报的节点号换成了 a2，于是「a2 出现在 A 的请求里、B 的请求里没有」
+    # 连「上一轮那棵树」都排除掉了
+    has(LAST_A, NODE_A as Ptr, 54)
+    has(LAST_A, "a2 [pending]" as Ptr, 55)
+    lacks(LAST_B, NODE_A as Ptr, 56)
+    lacks(LAST_B, "a2 " as Ptr, 57)
+    lacks(LAST_A, NODE_B as Ptr, 105)
+
+    # 计数各记各的：A 跑了两次，B 一次
+    chk(pb_renders(pbA) == 2, 58)
+    chk(pb_renders(pbB) == 1, 59)
+    chk(pb_installs(pbA) == 2, 60)
+    chk(pb_installs(pbB) == 1, 61)
+    chk((*(bA as *LoopBudget)).turns_used == 2, 62)
+    chk((*(bB as *LoopBudget)).turns_used == 1, 63)
+
+    # 链上也是各归各：别家的话一条都不该有
+    chk(msg_record_role(msg_log_head(logA)) == MSG_ROLE_SYSTEM as I32, 64)
+    chk(msg_record_role(msg_log_head(logB)) == MSG_ROLE_SYSTEM as I32, 65)
+    chk(log_has(logA, SAY_B as Ptr) == 0, 66)
+    chk(log_has(logB, SAY_A as Ptr) == 0, 67)
+    has(msg_record_content(msg_log_head(logA)), "账户=alice" as Ptr, 68)
+    has(msg_record_content(msg_log_head(logB)), "账户=bob" as Ptr, 69)
+
+    # ---- 五、审批只回挂它的那个宿主 ------------------------------------
+    # 走 APPROVE_ALWAYS 这一档，不走「越界写」：越界的路径在 `tool_path_resolve_into`
+    # 就被 -35 拒了，根本到不了审批缝 —— 工作区围栏在审批**前面**，不在后面。
+    # 拿越界当「会审批的一笔」等于钉一条永远走不到的分支。区内一笔写 + 总审批，
+    # 才是 invoke 路上唯一真能落到 ctx.approve_fn 的形状。
+    agent_tool_set_approval("write" as Ptr, APPROVE_ALWAYS)
+    hub_unlink(WR_A as Ptr)
+    hub_unlink(WR_B as Ptr)
+    let args: Ptr = tool_args_new()
+    tool_args_add(args, "path" as Ptr, WR_A as Ptr)
+    tool_args_add(args, "content" as Ptr, "// 甲这一档的落盘" as Ptr)
+    let rA: Ptr = tool_guard_invoke(ctxA, "write" as Ptr, args)
+    chk(rA != 0, 70)
+    chk((*(rA as *ToolResult)).ok == 1, 71)
+    # 帧只发到 A 家：CELL_A 被 pump 与 ask 各打一次，CELL_B 一个字都不动
+    chk(*(CELL_A as *I32) == 2, 72)
+    chk(*(CELL_B as *I32) == 0, 73)
+    chk(host_ask_count(hA) == 1, 74)
+    chk(host_ask_count(hB) == 0, 75)
+    chk(hub_file_exists(WR_A as Ptr) == true, 76)
+    tool_result_free(rA)
+
+    # 把 A 的 ctx 换挂到 B 的宿主上：账户不符一律拒，且**不去打扰 B 的对端**
+    tool_ctx_set_approver(ctxA, host_approve, hB)
+    let argsX: Ptr = tool_args_new()
+    tool_args_add(argsX, "path" as Ptr, WR_B as Ptr)
+    tool_args_add(argsX, "content" as Ptr, "// 借错人了的一笔" as Ptr)
+    let rX: Ptr = tool_guard_invoke(ctxA, "write" as Ptr, argsX)
+    chk((*(rX as *ToolResult)).ok == 0, 77)
+    chk((*(rX as *ToolResult)).data != 0 as Ptr, 78)
+    chk(host_deny_count(hB) == 1, 79)
+    chk(host_ask_count(hB) == 0, 80)
+    chk(*(CELL_B as *I32) == 0, 81)
+    # 拒的那一笔确实没落盘：上面两格存在性/计数是放行侧的证，这一格是拒侧的证
+    chk(hub_file_exists(WR_B as Ptr) == false, 82)
+    tool_result_free(rX)
+    tool_args_free(args)
+    tool_args_free(argsX)
+    agent_tool_set_approval("write" as Ptr, APPROVE_OUTSIDE)
+    tool_ctx_set_approver(ctxA, host_approve, hA)
+
+    # ---- 六、拆一个，另一个照常收口 ------------------------------------
+    # ctx 先走：B 还在跑。老状态这里没有对应物（进程里只有一份「本轮」）
+    tool_ctx_free(ctxA)
+    arm_tree(ctxB, "b2" as Ptr, NODE_B as Ptr, "b2.bs" as Ptr)
+    chk(one_round(hB, ctxB, logB, G_EPB) == TOOL_ERR_OK, 85)
+    chk(N_B == 2, 86)
+    chk(pb_renders(pbB) == 2, 87)
+    has(LAST_B, NODE_B as Ptr, 88)
+    lacks(LAST_B, SAY_A as Ptr, 89)
+
+    # 宿主后走：B 整家拆掉，A 的宿主与它的构建器一个字节都不掉
+    tool_ctx_free(ctxB)
+    tool_budget_free(bB)
+    host_free(hB)
+    chk(host_is_host(hB) == 0, 90)
+    chk(host_is_host(hA) == 1, 91)
+    chk(pb_is_prompt(pbA) == 1, 92)
+    chk(host_prompt(hB) == 0 as Ptr, 93)
+    chk(host_find(hA, "m-b" as Ptr) == 0 as Ptr, 94)
+    # A 另起一轮（新建本轮 ctx）：B 全没了，A 照旧发得出请求、注入得进自己的预算
+    let ctxA2: Ptr = tool_ctx_create(WS_A as Ptr, sA, "alice" as Ptr, bA)
+    tool_ctx_set_approver(ctxA2, host_approve, hA)
+    arm_tree(ctxA2, "a3" as Ptr, NODE_A as Ptr, "a3.bs" as Ptr)
+    chk(one_round(hA, ctxA2, logA, G_EPA) == TOOL_ERR_OK, 95)
+    chk(N_A == 3, 96)
+    chk(pb_renders(pbA) == 3, 97)
+    has(LAST_A, "账户=alice" as Ptr, 100)
+    lacks(LAST_A, "账户=bob" as Ptr, 101)
+    has(LAST_A, "a3 [pending]" as Ptr, 102)
+    tool_ctx_free(ctxA2)
+
+    tool_budget_free(bA)
+    llm_endpoint_free(G_EPA)
+    llm_endpoint_free(G_EPB)
+    host_free(hA)
+    hub_unlink(WR_A as Ptr)
+    hub_unlink(WR_B as Ptr)
+    hub_free(CELL_A)
+    hub_free(CELL_B)
+
+    hub_print(hub_format("P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    return yes(FAIL > 0)

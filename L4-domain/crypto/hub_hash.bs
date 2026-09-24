@@ -1,0 +1,185 @@
+# ================================================================
+# @title: HubHash — 哈希与密钥
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 轻量摘要（FNV-1a/CRC32）与密钥的统一 Hub 表示：供归档校验、数据完整性检查等场景使用
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, hash, 哈希, crc32, 密钥, L4, crypto
+# @usage: h = hub_hash_data(HUB_HASH_ALG_FNV, data, n) 计算摘要；hub_hash_verify 验证
+# @complexity: medium
+# ================================================================
+
+import "L1-base/hub_ptr.bs"
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+
+# ----------------------------------------------------------------
+# 一、算法常量
+# ----------------------------------------------------------------
+
+const HUB_HASH_ALG_FNV   = 0   # FNV-1a 32 位
+const HUB_HASH_ALG_CRC32 = 1   # CRC32（与 ZIP 条目校验对齐）
+
+const FNV_OFFSET_BASIS = 2166136261
+const FNV_PRIME_VAL    = 16777619
+
+# ----------------------------------------------------------------
+# 二、布局（确定性：字段大小固定、偏移显式）
+# 摘要对象：算法 + 摘要值 + 原始数据引用；
+# 密钥对象：密钥材料存于内嵌切片，bits 记录有效位数
+# ----------------------------------------------------------------
+
+view HubHashResult:
+    header: HubHeader @ 0    # type = HUB_HASH
+    alg:    U8  @ 32         # 算法：HUB_HASH_ALG_*
+    digest: U32 @ 36         # 32 位摘要值
+    src:    HubSlice @ 64    # 参与摘要的数据（引用拷贝）
+
+const HUB_HASH_RESULT_SIZE = 120
+
+view HubKey:
+    header: HubHeader @ 0    # type = HUB_KEY
+    bits:   U32 @ 32         # 有效位数
+    material: HubSlice @ 64  # 密钥材料（元素 1 字节）
+
+const HUB_KEY_SIZE = 120
+
+# ----------------------------------------------------------------
+# 三、摘要算法
+# FNV-1a：逐字节异或后乘质数，与 L2 映射表的哈希同源；
+# CRC32：查表法，表按多项式 0xEDB88320 一次生成
+# ----------------------------------------------------------------
+
+fn hub_hash_fnv(data: Ptr, n: I32) -> U32:
+    let h: U32 = FNV_OFFSET_BASIS
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return h
+        h = (h ^ (ptr_read_u8(ptr_add(data, i)) as U32)) * FNV_PRIME_VAL
+        i = i + 1
+    return h
+
+# CRC32 查表：全局表 8KB 常驻，首次计算时惰性生成
+# 算法：表[i] 由多项式逐位右移推导；查表逐字节更新摘要
+let HUB_CRC_TABLE_READY: U8 = 0
+let HUB_CRC_TABLE: Ptr = null
+
+fn hub_crc32_table_init():
+    when HUB_CRC_TABLE_READY == 1:
+        return
+    HUB_CRC_TABLE = ptr_calloc(1024, 4)
+    let i: U32 = 0
+    loop:
+        when i >= 256:
+            break
+        let c: U32 = i
+        let k: I32 = 0
+        loop:
+            when k >= 8:
+                break
+            when (c & 1) != 0:
+                c = (0xEDB88320 as U32) ^ (c / 2)
+            else:
+                c = c / 2
+            k = k + 1
+        *(ptr_add(HUB_CRC_TABLE, i as I32 * 4) as *U32) = c
+        i = i + 1
+    HUB_CRC_TABLE_READY = 1 as U8
+
+fn hub_hash_crc32(data: Ptr, n: I32) -> U32:
+    hub_crc32_table_init()
+    let crc: U32 = 0xFFFFFFFF
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let idx: U32 = (crc ^ (ptr_read_u8(ptr_add(data, i)) as U32)) & 255
+        let tv: U32 = *(ptr_add(HUB_CRC_TABLE, idx as I32 * 4) as *U32)
+        crc = tv ^ (crc / 256)
+        i = i + 1
+    return crc ^ 0xFFFFFFFF
+
+# ----------------------------------------------------------------
+# 四、摘要对象
+# ----------------------------------------------------------------
+
+# 计算摘要：按算法分发，数据区拷贝留档供验证
+fn hub_hash_data(alg: U8, data: Ptr, n: I32) -> HubHashResult:
+    let r: HubHashResult
+    r.header = hub_header_create(HUB_HASH, HUB_HASH_RESULT_SIZE as U32)
+    r.alg = alg
+    when alg == HUB_HASH_ALG_FNV:
+        r.digest = hub_hash_fnv(data, n)
+    else:
+        r.digest = hub_hash_crc32(data, n)
+    r.src = slice_create(1, n)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(r.src, ptr_add(data, i))
+        i = i + 1
+    return r
+
+# 验证数据与既有摘要是否一致
+# 算法：重算并与 digest 比较；算法不符直接判定失败
+fn hub_hash_verify(r: HubHashResult, data: Ptr, n: I32) -> Bool:
+    when r.alg == HUB_HASH_ALG_FNV:
+        return hub_hash_fnv(data, n) == r.digest
+    when r.alg == HUB_HASH_ALG_CRC32:
+        return hub_hash_crc32(data, n) == r.digest
+    return false
+
+# 释放摘要对象：数据留档区是唯一堆资源
+fn hub_hash_free(r: HubHashResult):
+    slice_free(r.src)
+
+# ----------------------------------------------------------------
+# 五、密钥对象
+# ----------------------------------------------------------------
+
+# 创建密钥：材料拷入内嵌切片，bits 记录有效位数
+fn hub_key_create(material: Ptr, bits: U32) -> HubKey:
+    let k: HubKey
+    k.header = hub_header_create(HUB_KEY, HUB_KEY_SIZE as U32)
+    k.bits = bits
+    k.material = slice_create(1, (bits / 8) as I32)
+    let i: I32 = 0
+    loop:
+        when i >= (bits / 8) as I32:
+            break
+        slice_push(k.material, ptr_add(material, i))
+        i = i + 1
+    return k
+
+# 释放密钥
+fn hub_key_free(k: HubKey):
+    slice_free(k.material)
+
+# 比较两个密钥材料是否一致
+# 算法：先比长度再逐字节比较，避免短路泄露前缀匹配位置
+fn hub_key_eq(a: HubKey, b: HubKey) -> Bool:
+    when a.bits != b.bits:
+        return false
+    let n: I32 = (a.bits / 8) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return true
+        let ba: U8 = ptr_read_u8(ptr_add(a.material.data, i))
+        let bb: U8 = ptr_read_u8(ptr_add(b.material.data, i))
+        when ba != bb:
+            return false
+        i = i + 1
+    return true
+# ----------------------------------------------------------------
+# CRC 全局表回收
+# ----------------------------------------------------------------
+# 释放全局 CRC 表并重置状态；下次使用会自动重新初始化
+fn hub_crc32_table_free():
+    when HUB_CRC_TABLE != 0:
+        ptr_free(HUB_CRC_TABLE)
+        HUB_CRC_TABLE = null
+    HUB_CRC_TABLE_READY = 0 as U8

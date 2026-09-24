@@ -1,0 +1,224 @@
+# ================================================================
+# @title: HubDNS — DNS 解析
+# @layer: L4-domain/network
+# @category: network
+# @description: DNS 消息解析：线格式查询构建与响应解析，线格式逐字节实现，无领域结构
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, dns, 域名解析, 网络, L4
+# @usage: hub_dns_lookup(hostname) 查询域名记录
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — DNS 解析（hub_dns）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/crypto/sha1.bs"
+# ============ 迁移自 hub/net/dns.bs ============
+# ================================================================
+# ByteStream Net 库 — DNS 解析器（真实实现）
+# ================================================================
+# DNS A record resolver using raw UDP socket queries
+# Constructs DNS query packet, parses response
+# 依赖: core.bs, compress/slice.bs
+# ================================================================
+const DNS_PORT: I32 = 53
+const DNS_SERVER = "8.8.8.8"  # Default, can be overridden
+const DNS_TYPE_A: I32 = 1       # IPv4 address
+const DNS_TYPE_AAAA: I32 = 28   # IPv6 address
+const DNS_TYPE_CNAME: I32 = 5   # Canonical name
+const DNS_TYPE_MX: I32 = 15     # Mail exchange
+const DNS_TYPE_TXT: I32 = 16    # Text records
+const DNS_CLASS_IN: I32 = 1
+# --------------------------------------------------------
+# 构建 DNS query packet
+# --------------------------------------------------------
+fn hub_dns_build_query(host: string, query_id: U16, qtype: I32) -> Ptr:
+    let host_len: I32 = hub_bytes(host)
+    # Header(12) + host_encoded + Type(2) + Class(2)
+    # Each label: length byte + chars
+    # Count dots to estimate encoded size
+    let dots: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= host_len: break
+        when ptr_read_u8(ptr_add(host, i as I32)) == 46:  # '.'
+            dots = dots + 1
+        i = i + 1
+    let encoded_len: I32 = host_len + dots + 2  # length bytes per label + null term
+    let pkt_len: I32 = 12 + encoded_len + 4
+    let pkt: Ptr = ptr_alloc(pkt_len as U64)
+    # Header
+    ptr_write_u16(pkt, hub_htons(query_id))           # ID (network byte order)
+    ptr_write_u16(ptr_add(pkt, 2 as I32), hub_htons(0x0100))  # 标志位: RD=1 (network byte order)
+    ptr_write_u16(ptr_add(pkt, 4 as I32), hub_htons(1))      # QDCOUNT = 1 (network byte order)
+    ptr_write_u16(ptr_add(pkt, 6 as I32), 0)      # ANCOUNT = 0
+    ptr_write_u16(ptr_add(pkt, 8 as I32), 0)      # NSCOUNT = 0
+    ptr_write_u16(ptr_add(pkt, 10 as I32), 0)     # ARCOUNT = 0
+    # Encode host name (label1.label2.label3)
+    let pos: I32 = 0
+    let enc_pos: I32 = 12
+    let label_start: I32 = 0
+    loop:
+        when pos > host_len: break
+        when pos == host_len || ptr_read_u8(ptr_add(host, pos as I32)) == 46:
+            let label_len: I32 = pos - label_start
+            ptr_write_u8(ptr_add(pkt, enc_pos as I32), label_len as U8)
+            enc_pos = enc_pos + 1
+            ptr_memcpy(ptr_add(pkt, enc_pos as I32), ptr_add(host, label_start as I32), label_len as U64)
+            enc_pos = enc_pos + label_len
+            label_start = pos + 1
+        pos = pos + 1
+    ptr_write_u8(ptr_add(pkt, enc_pos as I32), 0)  # Null termination
+    enc_pos = enc_pos + 1
+    # Type
+    ptr_write_u16(ptr_add(pkt, enc_pos as I32), hub_htons(qtype as U16))
+    enc_pos = enc_pos + 2
+    # Class IN
+    ptr_write_u16(ptr_add(pkt, enc_pos as I32), hub_htons(DNS_CLASS_IN as U16))
+    return pkt
+# --------------------------------------------------------
+# 解析 DNS response and extract A records
+# --------------------------------------------------------
+fn hub_dns_parse_response(data: Ptr, len: I32) -> HubSlice:
+    when len < 12: return slice_create(16, 4)
+    let ancount: I32 = hub_htons(ptr_read_u16(ptr_add(data, 6)) as U16) as I32
+    when ancount <= 0: return slice_create(16, 4)
+    # Skip header (12 bytes) + question section
+    let pos: I32 = 12
+    # Skip QNAME (until null)
+    loop:
+        when pos >= len: break
+        when ptr_read_u8(ptr_add(data, pos as I32)) == 0:
+            pos = pos + 1
+            break
+        when (ptr_read_u8(ptr_add(data, pos as I32)) & 0xC0) == 0xC0:
+            pos = pos + 2  # 压缩 pointer
+            break
+        pos = pos + ptr_read_u8(ptr_add(data, pos)) as I32 + 1
+    pos = pos + 4  # Skip QTYPE + QCLASS
+    # Parse answer records
+    # A records have 4-byte IP, AAAA records have 16-byte IP
+    let results: Ptr = ptr_alloc((ancount * 16) as U64)  # 16 bytes per entry max
+    let found: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= ancount: break
+        when pos >= len: break
+        # Skip name (may be compressed)
+        loop:
+            when pos >= len: break
+            when ptr_read_u8(ptr_add(data, pos as I32)) == 0:
+                pos = pos + 1
+                break
+            when (ptr_read_u8(ptr_add(data, pos as I32)) & 0xC0) == 0xC0:
+                pos = pos + 2
+                break
+            pos = pos + ptr_read_u8(ptr_add(data, pos)) as I32 + 1
+        # Type (2) + Class (2) + TTL (4) + RDLENGTH (2)
+        when pos + 10 > len: break
+        let ans_type: I32 = hub_htons(ptr_read_u16(ptr_add(data, pos)) as U16) as I32
+        let rdlength: I32 = hub_htons(ptr_read_u16(ptr_add(data, (pos + 8))) as U16) as I32
+        pos = pos + 10
+        when pos + rdlength > len: break
+        # Type A with 4 bytes = IPv4 address
+        when ans_type == DNS_TYPE_A && rdlength == 4:
+            ptr_memcpy(ptr_add(results, (found * 16) as I32), ptr_add(data, pos as I32), 4 as U64)
+            found = found + 1
+        # Type AAAA with 16 bytes = IPv6 address
+        when ans_type == DNS_TYPE_AAAA && rdlength == 16:
+            ptr_memcpy(ptr_add(results, (found * 16) as I32), ptr_add(data, pos as I32), 16 as U64)
+            found = found + 1
+        pos = pos + rdlength
+        i = i + 1
+    return HubSlice { header: hub_header_create(HUB_SLICE, (found * 16) as U32), data: results, len: (found * 16) as U32, cap: (found * 16) as U32, elem_size: 1 as U8, elem_type: HUB_V_STRING }
+# --------------------------------------------------------
+# 解析 hostname to list of IPv4 addresses
+# Returns: HubSlice where each 4 bytes is one IPv4 address
+# --------------------------------------------------------
+fn hub_dns_resolve(host: string) -> HubSlice:
+    return hub_dns_resolve_type(host, DNS_TYPE_A)
+# --------------------------------------------------------
+# 解析 hostname 获取 AAAA (IPv6) 记录
+# 返回: HubSlice where each 16 bytes is one IPv6 address
+# --------------------------------------------------------
+fn hub_dns_resolve_aaaa(host: string) -> HubSlice:
+    return hub_dns_resolve_type(host, DNS_TYPE_AAAA)
+# --------------------------------------------------------
+# 解析 hostname 获取指定类型的记录
+# qtype: DNS_TYPE_A (1) 或 DNS_TYPE_AAAA (28)
+# --------------------------------------------------------
+fn hub_dns_resolve_type(host: string, qtype: I32) -> HubSlice:
+    when host == null: return slice_create(16, 4)
+    # Create UDP socket
+    let sock: I32 = hub_socket(2, 2, 0)  # AF_INET, SOCK_DGRAM
+    when sock < 0: return slice_create(16, 4)
+    # Build query
+    # Use CSPRNG for query ID to prevent DNS spoofing (Kaminsky attack)
+    let query_id: U16 = (hub_rand() as U16)
+    let query_pkt: Ptr = hub_dns_build_query(host, query_id, qtype)
+    let host_len: I32 = hub_bytes(host)
+    let dots: I32 = 0
+    let di: I32 = 0
+    loop:
+        when di >= host_len: break
+        when ptr_read_u8(ptr_add(host, di as I32)) == 46: dots = dots + 1
+        di = di + 1
+    let encoded_len: I32 = host_len + dots + 2  # length bytes per label + null term
+    let pkt_len: I32 = 12 + encoded_len + 4
+    # Send to DNS server
+    let addr: Ptr = ptr_alloc(16 as U64)
+    ptr_write_i16(addr, 2)  # AF_INET
+    ptr_write_u16(ptr_add(addr, 2 as I32), hub_htons(DNS_PORT as U16))  # port in network order
+    # 8.8.8.8 in network order
+    let server_ip: U32 = hub_inet_addr(DNS_SERVER as string)
+    ptr_write_u32(ptr_add(addr, 4 as I32), server_ip)
+    # UDP 关联连接：connect 后 send/recv 才能正常工作
+    when hub_connect_timeout(sock, addr, 16 as U32, 0) != 0:
+        hub_sys_close(sock)
+        ptr_free(addr)
+        ptr_free(query_pkt)
+        return slice_create(16, 4)
+    hub_send(sock, query_pkt, pkt_len as U64, 0)
+    ptr_free(addr)
+    ptr_free(query_pkt)
+    let resp_buf: Ptr = ptr_alloc(512 as U64)
+    let resp_len: I32 = hub_recv(sock, resp_buf, 512 as U64, 0)
+    hub_sys_close(sock)
+    when resp_len <= 0:
+        ptr_free(resp_buf)
+        return slice_create(16, 4)
+    let result: HubSlice = hub_dns_parse_response(resp_buf, resp_len)
+    ptr_free(resp_buf)
+    return result
+# --------------------------------------------------------
+# Convenience: resolve and get first IP string
+# --------------------------------------------------------
+fn hub_dns_resolve_first_ip(host: string) -> string:
+    let ips: HubSlice = hub_dns_resolve(host)
+    when ips.len < 4: return ""
+    let ip0: U8 = ptr_read_u8(ips.data)
+    let ip1: U8 = ptr_read_u8(ptr_add(ips.data, 1 as I32))
+    let ip2: U8 = ptr_read_u8(ptr_add(ips.data, 2 as I32))
+    let ip3: U8 = ptr_read_u8(ptr_add(ips.data, 3 as I32))
+    # Format: "x.x.x.x"
+    let s0: Ptr = hub_string(ip0 as I32)
+    let s1: Ptr = hub_string(ip1 as I32)
+    let s2: Ptr = hub_string(ip2 as I32)
+    let s3: Ptr = hub_string(ip3 as I32)
+    let total_len: I32 = hub_bytes(s0) + 1 + hub_bytes(s1) + 1 + hub_bytes(s2) + 1 + hub_bytes(s3) + 1
+    let result: Ptr = ptr_alloc(total_len as U64)
+    ptr_memcpy(result, s0, hub_bytes(s0) as U64)
+    ptr_write_u8(ptr_add(result, hub_bytes(s0) as I32), 46)
+    ptr_memcpy(ptr_add(result,  (hub_bytes(s0) + 1) as I32), s1, hub_bytes(s1) as U64)
+    ptr_write_u8(ptr_add(result,  (hub_bytes(s0) + 1 + hub_bytes(s1)) as I32), 46)
+    ptr_memcpy(ptr_add(result,  (hub_bytes(s0) + 2 + hub_bytes(s1)) as I32), s2, hub_bytes(s2) as U64)
+    ptr_write_u8(ptr_add(result,  (hub_bytes(s0) + 2 + hub_bytes(s1) + hub_bytes(s2)) as I32), 46)
+    ptr_memcpy(ptr_add(result,  (hub_bytes(s0) + 3 + hub_bytes(s1) + hub_bytes(s2)) as I32), s3, hub_bytes(s3) as U64)
+    ptr_write_u8(ptr_add(result, (total_len - 1) as I32), 0)
+    ptr_free(s0)
+    ptr_free(s1)
+    ptr_free(s2)
+    ptr_free(s3)
+    ptr_free(ips.data)
+    return result

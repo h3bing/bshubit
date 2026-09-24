@@ -1,0 +1,336 @@
+# ================================================================
+# @title: Protobuf 编解码器（wire 层）
+# @layer: codec/data
+# @category: codec
+# @description: Protobuf wire format ↔ IR 双向转换：varint/定长/length-delimited 线型解析，字段号为字符串键，解码落点为 HubIrModel 信封（根 = MAP，定长/字节载荷 = RAW，子消息 = 嵌套 MAP）；编码自校验信封并按字段号回写 wire；子消息探测为纯扫描双遍（不留脏节点）；schema 字段名映射由上层包装模块完成
+# @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, codec_registry.bs
+# @ai_keywords: hub, protobuf, 编解码, ir, wire, varint
+# @usage: protobuf_decode(data, n) 返回 HubIrModel 信封（顶层解析失败返回 0）；protobuf_encode(model) 返回字节 HubSlice
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# 线型常量
+const PB_WT_VARINT = 0
+const PB_WT_64BIT  = 1
+const PB_WT_LEN    = 2
+const PB_WT_32BIT  = 5
+
+let P_SRC: Ptr = 0 as Ptr
+let P_POS: I32 = 0
+let P_LEN: I32 = 0
+let P_FAIL: U8 = 0
+
+fn p_u8() -> I32:
+    when P_POS >= P_LEN:
+        P_FAIL = 1 as U8
+        return 0
+    let v: I32 = hub_ptr_read_u8(hub_ptr_add(P_SRC, P_POS)) as I32
+    P_POS = P_POS + 1
+    return v
+
+# varint 解码：每字节低 7 位小端串联，最高位为续传标记；上限 5 字节
+fn p_varint() -> I64:
+    let v: I64 = 0
+    let shift: I32 = 0
+    loop:
+        when shift >= 35 || P_FAIL == 1:
+            break
+        let b: I32 = p_u8()
+        v = v + ((b - b / 128 * 128) as I64) * (1 << shift)
+        when b < 128:
+            return v
+        shift = shift + 7
+    when P_FAIL == 1:
+        return 0 as I64
+    return v
+
+# varint 编码
+fn p_wvarint(out: HubSlice, v: I64):
+    loop:
+        when v < 128:
+            slice_wbyte(out, v as I32)
+            return
+        let low: I64 = v - v / 128 * 128
+        slice_wbyte(out, (low + 128) as I32)
+        v = v / 128
+
+# 字段号转字符串键：数字逐位转字符（"1"、"12"）
+fn p_key(field: I64) -> Ptr:
+    let buf: Ptr = hub_calloc(12, 1)
+    when field <= 0:
+        hub_ptr_write_u8(buf, 48)
+        return buf
+    let digits: I32 = 0
+    let t: I64 = field
+    loop:
+        when t <= 0:
+            break
+        digits = digits + 1
+        t = t / 10
+    let i: I32 = digits - 1
+    let v: I64 = field
+    loop:
+        when i < 0:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, i), (v - v / 10 * 10 + 48) as U8)
+        v = v / 10
+        i = i - 1
+    return buf
+
+# length-delimited 载荷读取（以 0 结尾堆串，可作文本用）
+fn p_bytes(n: I32) -> Ptr:
+    when n < 0 || P_POS + n > P_LEN:
+        P_FAIL = 1 as U8
+        return hub_calloc(1, 1)
+    let buf: Ptr = hub_calloc((n + 1) as U64, 1)
+    when n > 0:
+        hub_memcpy(buf, hub_ptr_add(P_SRC, P_POS), n as U64)
+    P_POS = P_POS + n
+    return buf
+
+# ----------------------------------------------------------------
+# 一、子消息探测（纯扫描）：从 start 到 end 逐 tag 校验线型宽度自洽
+# 且不越界、恰好收敛于 end；不改动全局游标、不构造任何节点
+# ----------------------------------------------------------------
+
+fn p_scan_varint(pos: Ptr, end: I32) -> I32:
+    let shift: I32 = 0
+    loop:
+        when shift >= 35:
+            return -1
+        when *(pos as *I32) >= end:
+            return -1
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(P_SRC, *(pos as *I32))) as I32
+        *(pos as *I32) = *(pos as *I32) + 1
+        when b < 128:
+            return 0
+        shift = shift + 7
+    return 0
+
+fn p_probe_msg(start: I32, end: I32) -> I32:
+    # 返回 1 = 可作为子消息；0 = 不可（按字节载荷处理）
+    let pos: I32 = start
+    let posref: Ptr = &pos as Ptr
+    loop:
+        when pos >= end:
+            break
+        let tag: I64 = p_varint_at(posref)
+        when tag < 0:
+            return 0
+        let wt: I64 = tag - tag / 8 * 8
+        when wt == PB_WT_VARINT:
+            let vr: I32 = p_scan_varint(posref, end)
+            when vr < 0:
+                return 0
+        else when wt == PB_WT_64BIT:
+            pos = pos + 8
+        else when wt == PB_WT_32BIT:
+            pos = pos + 4
+        else when wt == PB_WT_LEN:
+            let n: I64 = p_varint_at(posref)
+            when n < 0:
+                return 0
+            pos = pos + n as I32
+        else:
+            return 0
+    when pos == end:
+        return 1
+    return 0
+
+# 带位置出参的 varint 读取（-1 = 越界失败）；探测专用，不动全局游标
+fn p_varint_at(pos: Ptr) -> I64:
+    let v: I64 = 0
+    let shift: I32 = 0
+    loop:
+        when shift >= 35:
+            return -1 as I64
+        when *(pos as *I32) >= P_LEN:
+            return -1 as I64
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(P_SRC, *(pos as *I32))) as I32
+        *(pos as *I32) = *(pos as *I32) + 1
+        v = v + ((b - b / 128 * 128) as I64) * (1 << shift)
+        when b < 128:
+            return v
+        shift = shift + 7
+    return v
+
+# ----------------------------------------------------------------
+# 二、消息解码：逐 tag 解析挂入 MAP 子链（重复字段号 = 多 PAIR，链序保真）
+# varint → INT；64/32 位定长与 LEN 字节载荷 → RAW（无损）；
+# LEN 且探测为子消息 → 嵌套 MAP；文本字段约定：可整段作 UTF8 文本时仍为 RAW——
+# wire 层无 schema，类型判别留给上层包装
+# ----------------------------------------------------------------
+
+fn p_decode_msg(a: Ptr, end: I32) -> U64:
+    let m: U64 = ir_map(a)
+    loop:
+        when P_POS >= end || P_FAIL == 1:
+            break
+        let tag: I64 = p_varint()
+        when P_FAIL == 1:
+            break
+        let wt: I64 = tag - tag / 8 * 8
+        let field: I64 = tag / 8
+        let key: Ptr = p_key(field)
+        let v: U64 = 0 as U64
+        when wt == PB_WT_VARINT:
+            v = ir_int(a, p_varint())
+        else when wt == PB_WT_64BIT:
+            v = ir_raw_bytes(a, p_bytes(8), 8 as U32)
+        else when wt == PB_WT_32BIT:
+            v = ir_raw_bytes(a, p_bytes(4), 4 as U32)
+        else when wt == PB_WT_LEN:
+            let n: I32 = p_varint() as I32
+            let sub_end: I32 = P_POS + n
+            when sub_end > P_LEN:
+                P_FAIL = 1 as U8
+                break
+            # 子消息探测：纯扫描判形，形似才建树（失败零污染）
+            when n > 0 && p_probe_msg(P_POS, sub_end) == 1:
+                v = p_decode_msg(a, sub_end)
+            else:
+                v = ir_raw_bytes(a, p_bytes(n), n as U32)
+        else:
+            P_FAIL = 1 as U8
+            break
+        when P_FAIL == 1:
+            break
+        let pr: U64 = ir_pair(a, key, v)
+        ir_append_child(a, m, pr)
+    when P_FAIL == 1:
+        return 0 as U64
+    return m
+
+fn protobuf_decode(data: Ptr, n: I32) -> Ptr:
+    P_SRC = data
+    P_POS = 0
+    P_LEN = n
+    P_FAIL = 0 as U8
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = p_decode_msg(a, n)
+    when P_FAIL == 1 || root == 0 as U64:
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, root)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 三、编码：HubIrModel → Protobuf wire
+# 算法：MAP 的 PAIR 键为纯数字则作字段号；INT/BOOL → varint、
+# TEXT → len 文本、RAW → len 字节、MAP → len 子消息、SEQ → 同字段号重复元素；
+# NULL 与非法键跳过（无 wire 语义——退化规则）
+# ----------------------------------------------------------------
+
+fn p_wbytes(out: HubSlice, s: Ptr, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+fn p_puts(out: HubSlice, s: Ptr):
+    p_wbytes(out, s, hub_strlen(s))
+
+# 键转字段号；非数字返回 -1
+fn p_field(key: Ptr) -> I64:
+    let n: I32 = hub_strlen(key)
+    when n == 0 || n > 10:
+        return -1 as I64
+    let v: I64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(key, i)) as I32
+        when c < 48 || c > 57:
+            return -1 as I64
+        v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+
+fn p_enc_value(out: HubSlice, a: Ptr, h: U64, field: I64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_INT:
+        p_wvarint(out, field * 8 + PB_WT_VARINT)
+        p_wvarint(out, ir_int_of(a, h))
+    else when k == IR_KIND_BOOL:
+        let bv: I64 = 0
+        when ir_bool_of(a, h) == 1:
+            bv = 1 as I64
+        p_wvarint(out, field * 8 + PB_WT_VARINT)
+        p_wvarint(out, bv)
+    else when k == IR_KIND_TEXT:
+        let s: Ptr = ir_text_of(a, h)
+        p_wvarint(out, field * 8 + PB_WT_LEN)
+        p_wvarint(out, hub_strlen(s) as I64)
+        p_puts(out, s)
+    else when k == IR_KIND_RAW:
+        p_wvarint(out, field * 8 + PB_WT_LEN)
+        p_wvarint(out, ir_len_of(a, h) as I64)
+        p_wbytes(out, ir_text_of(a, h), ir_len_of(a, h) as I32)
+    else when k == IR_KIND_MAP:
+        # 子消息先编码到临时切片再定长写出
+        let tmp: HubSlice = slice_create(1, 64)
+        p_enc_map(tmp, a, h)
+        p_wvarint(out, field * 8 + PB_WT_LEN)
+        p_wvarint(out, tmp.len as I64)
+        p_wbytes(out, tmp.data, tmp.len as I32)
+        slice_free(tmp)
+    else when k == IR_KIND_FLOAT:
+        # f64 小端位串 → 定长 64 位（标准 double 位型；回读为 RAW，字节保真）
+        let fv: F64 = ir_float_of(a, h)
+        let bp: Ptr = &fv as Ptr
+        p_wvarint(out, field * 8 + PB_WT_64BIT)
+        p_wbytes(out, bp, 8)
+    else:
+        return
+    return
+
+fn p_enc_map(out: HubSlice, a: Ptr, h: U64):
+    let cnt: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let pr: U64 = ir_child_at(a, h, i)
+        let kh: U64 = ir_child_at(a, pr, 0)
+        let vh: U64 = ir_child_at(a, pr, 1)
+        when ir_kind(a, pr) == IR_KIND_PAIR && vh != 0 as U64 && ir_kind(a, kh) == IR_KIND_TEXT:
+            let field: I64 = p_field(ir_text_of(a, kh))
+            when field > 0:
+                when ir_kind(a, vh) == IR_KIND_SEQ:
+                    # repeated：同字段号逐子直写（非 packed）
+                    let sn: I32 = ir_child_count(a, vh) as I32
+                    let j: I32 = 0
+                    loop:
+                        when j >= sn:
+                            break
+                        p_enc_value(out, a, ir_child_at(a, vh, j), field)
+                        j = j + 1
+                else:
+                    p_enc_value(out, a, vh, field)
+        i = i + 1
+    return
+
+fn protobuf_encode(model: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when model == 0:
+        return out
+    when *(model as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return out
+    p_enc_map(out, a, root)
+    return out
+
+fn protobuf_codec() -> Codec:
+    return codec_create("protobuf", "protobuf", "protobuf", protobuf_decode, protobuf_encode)

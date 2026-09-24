@@ -1,0 +1,737 @@
+# ================================================================
+# @title: prompt_build — 系统提示词构建（L0 地图与 L2 预取的接线处）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 每轮请求前把「骨架 + 账户工作区 + L0 能力地图 + L2 作用域预取 + 画像规则 + 本轮任务树」渲染成一段有预算的系统文本，并就地改写消息链首行的 system 行；本轮点名了哪些文件由消息链本身决定（解 assistant 的 tool_calls 取 path），不另立一份会漂移的状态；树段只在申报过之后才出且整段原子（抬头+tree_render+tree_ready 拼一串再落笔）；任何装不下的部分都写进 dropped 并在末尾说出来，绝不静默截断
+# @related: ckb/index.bs, msg_log.bs, orchestrator.bs, task_tree.bs, agent_host.bs, README.md §十
+# @ai_keywords: 系统提示, system prompt, prompt_build, fill, 注入, L0, L2, L3, 能力地图, 作用域预取, 任务树, 预算, dropped
+# @usage: pb = pb_new(ckb_default_get(), "alice", "/root/bshubit/"); orch_cfg_set_fill(cfg, pb_fill, pb)
+# @complexity: high
+# ================================================================
+#
+# 四条从设计里带来的判断，写明白免得下一个人当冗余删掉：
+#
+# 1) **本轮点名文件从消息链反推，不另设一份 focus 状态。** 「模型刚刚对哪些文件动过手」
+#    这件事**本来就写在链上**（assistant 行的 tool_calls 里有 path 参数），而链就是 fill
+#    的第一参。再造一个 `pb_focus(pb, path)` 让编排器回填，等于同一事实存两处：一处崩在
+#    半路、一处还在推进，预取就和历史长期不一致，而这类不一致只在长跑里露头。
+#    （fill 今天带得动三个入参 —— `(链, uctx, 本轮 ctx)`，那是 P7-5c 为了拆掉进程单例
+#    加的，判断本身不变：多出来的那两参一个指明「用哪份预算渲」，一个只为读任务树，
+#    都不是第二份「本轮点过哪些文件」。）
+# 2) **系统行就地改写，绝不每轮追加一条。** 系统文本约 4KB，按轮追加就是 4KB × 轮数，
+#    而且模型会在同一条历史里看到多张互相矛盾的地图（索引中途重建过一次就是矛盾）。
+#    注入位只有一个，就是链首那条 role=system。
+# 3) **降级必须说话。** 索引没装载、文件没有 import 边、预算装不下 —— 三种情况各写一行
+#    明说，而不是留空。空段落会被模型读成「这个仓库没有别的地方」，那比没有地图更坏
+#    （同 ckb 里 `ckb_scope_api` 回 0 而不回空串的理由）。
+# 4) **半截的签名比没有签名更坏。** 追加是整段的：装不下就整段不写、计入 dropped，
+#    末尾补一行「(+N 段未注入)」。逐字节截断会喂给模型一条被切掉参数表的函数声明，
+#    它会照着那条假声明写代码，然后编译失败——错误信息还不指向真正的原因。
+#
+# 系统行**会**随会话落盘（session.bs 存整条链）。这是有意的：存档 = 「模型最后看到的那一版」，
+# 而下一轮 fill 会用当时的索引把它重算掉。存档因此可能带到 ~4KB 的地图副本，换掉的是
+# 「审计时看得见模型当时被喂了什么」，这个交换值。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/task_tree.bs"
+import "L6-app/agent/ckb/index.bs"
+
+# 本模块专属码：-111 起（宿主 -101..-108 之后一档）
+const PB_ERR_ARG = -111   # 载体不认得 / 入参残缺
+const PB_ERR_ROW = -112   # 渲染或落链的分配失败（含链已满）
+
+# 正数：本轮渲染结果与链上现文逐字节相同，没有改写（注入没发生不等于失败）
+const PB_UNCHANGED = 1
+
+# 预算默认值。l0/scope 的上限由 ckb 自己把关（CKB_L0_CAP / CKB_SCOPE_CAP），
+# 这里只保证「整段系统文本」有个总闸：地图 1.5K + 预取 2K + 骨架与上下文 ~1K，
+# 6K 容得下全部三层还留有余地，而它仍是 prompt 的一小部分（上下文窗口以十万计）。
+const PB_TOTAL_CAP = 6144
+const PB_L0_CAP = 1536
+const PB_SCOPE_CAP = 2048
+const PB_FOCUS_MAX = 3     # 一轮最多预取几个文件（超出的份额见 pb_render）
+
+# 任务树段的份额：整段（两行小标题 + 树 + 可做清单）由 sink 当**一段**记账，
+# 装不下就整段不给并计入 dropped —— 半截的清单比没有清单更坏（判断 4）。
+# 640+320=960 是两件各自的预算，剩下的 64 留给两行小标题之外的余量：
+# 标题走 arena，不占这两份，但占 total_cap（总闸在后面）。
+const PB_TREE_CAP = 1024
+const PB_TREE_RENDER = 640
+const PB_TREE_READY = 320
+
+# 反推点名文件的窗口：只看链尾这么多行。预取要的是「正在改的东西」，
+# 不是整段历史；窗口越大，一轮里越老的偶然阅读越会把真正的目标挤出预算。
+const PB_WINDOW = 16
+const PB_FOCUS_RAW = 8     # 窗口内最多收几个 path（也是 focus_max 的上限）
+const PB_PATH_MAX = 256    # 单个 path 缓冲区上限，含 NUL
+
+const PB_DOT: U8 = 46
+const PB_SLASH: U8 = 47
+const PB_NUL: U8 = 0
+
+# 骨架：说清「这里能干什么、不能猜什么、什么算完」。
+# 红线不进这里 —— 能被违反的规则一律固化在 tool_guard 里（README §八），
+# 这一段只负责让模型**不去撞**那些墙，撞了也不会有第二次机会。
+const PB_SKEL_1 = "你是 bshubit 仓库里的编程智能体。这里的语言是 BS（本仓库自举编译器的输入），一切改动以编译器判定为准。\n"
+const PB_SKEL_2 = "可用工具：read / write / edit / bash / compile / api_lookup / api_detail / plan / catalog。越界、危险或被策略挡下的动作会被直接拒，被拒不等于可以换条路绕过去。\n"
+const PB_SKEL_3 = "不确定的 API 一律先查再写：api_lookup(关键词) 出候选，api_detail(精确名) 出声明与用法。猜签名换来的是一次编译失败。\n"
+const PB_SKEL_4 = "下面的能力地图按目录给出规模，只回答「该去哪个前缀族找」；它不是完整清单，更不是签名，且可能少列。\n"
+const PB_SKEL_5 = "改过的文件要逐个 compile 通过才能结束回合；只叙述不落地会被收尾门拒回。\n"
+const PB_SKEL_6 = "工具回给你的文本可能被截断，截断处会写明「(+N …未列)」的数目；摘要不是全文。\n"
+
+# 每段正文写前预留这么多字节给末尾那句截断标记（见 §二）。它同时定义了整个构建器
+# 的**下限**：标记的字节数加骨架，就是任何一份可用系统提示词的最小预算。
+const PB_SINK_MARK = 128
+
+# 骨架一行都不能少：那六行是「猜签名会换一次编译失败」「改过就要 compile 通过」这类
+# 纪律的唯一载体，少了它们，提示词只是省了字节而把模型推回瞎猜。所以预算在**设进去的
+# 那一刻**就要过这道线 —— 等到渲染时才拒绝，调用方只拿到一个 0，查不到是自己填的数太小。
+fn pb_skel_floor() -> I32:
+    let n: I32 = PB_SINK_MARK + 1
+    n = n + hub_strlen(PB_SKEL_1 as Ptr)
+    n = n + hub_strlen(PB_SKEL_2 as Ptr)
+    n = n + hub_strlen(PB_SKEL_3 as Ptr)
+    n = n + hub_strlen(PB_SKEL_4 as Ptr)
+    n = n + hub_strlen(PB_SKEL_5 as Ptr)
+    n = n + hub_strlen(PB_SKEL_6 as Ptr)
+    return n
+
+# ----------------------------------------------------------------
+# 一、载体
+# ----------------------------------------------------------------
+
+view PromptCtx:                                  # HUB_PROMPT_CTX = 1236，SIZE 96
+    header: HubHeader @ 0
+    index: Ptr @ 32      # -> CkbIndex，**借用**：0 = 宿主没装载（地图段会明说）
+    account: Ptr @ 40    # Tier-2，本模块持有
+    root: Ptr @ 48       # 工作区绝对根，尾带 '/'；Tier-2，本模块持有
+    rules: Ptr @ 56      # 画像分档规则（P6 的 model_profile 供）；Tier-2，可空
+    total_cap: I32 @ 64
+    l0_cap: I32 @ 68
+    scope_cap: I32 @ 72
+    focus_max: I32 @ 76
+    renders: I32 @ 80    # 遥测：渲染过几段
+    installs: I32 @ 84   # 遥测：真正改写链上系统行几次（相同文本不算）
+    bytes_last: I32 @ 88 # 最近一次渲染的字节数
+    dropped_last: I32 @ 92  # 最近一次因预算没写进去的段数
+
+const PROMPT_CTX_SIZE = 96
+
+# P7-5c 之前这里还有一份 `let G_PB`：`OrchCfg.fill` 带不出回调上下文，一个进程就只能
+# 有一个构建器，于是 `pb_mount` / `pb_unmount` / `pb_current` 三件套替它管所有权。
+# 缝加了 uctx 与 ctx 之后，构建器由宿主自己持有（`host_mount_prompt` 存进 AgentHost.prompt），
+# 每轮随 cfg 交出去 —— 少一份全局，也就少了「宿主 free 了而单例还指着它」那一格。
+
+fn pb_is_prompt(p: Ptr) -> I32:
+    when p == 0:
+        return 0
+    when (*(p as *PromptCtx)).header.type != HUB_PROMPT_CTX:
+        return 0
+    return 1
+
+# index 允许为空：「宿主还没装载索引」是运行中的常态，不是构造期错误。
+# 空索引不静默出图，见 §五 的降级行。account 在此只做身份渲染，不拿去拼路径
+# （路径白名单归 session.bs 的 sess_name_ok），故这里只要求非空。
+fn pb_new(index: Ptr, account: Ptr, root: Ptr) -> Ptr:
+    when account == 0 || root == 0:
+        return 0 as Ptr
+    when hub_strlen(account) <= 0 || hub_strlen(root) <= 0:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(PROMPT_CTX_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: PromptCtx
+    v.header = hub_header_create(HUB_PROMPT_CTX, PROMPT_CTX_SIZE as U32)
+    v.index = index
+    v.account = tool_heap_dup_text(account)
+    v.root = tool_heap_dup_text(root)
+    v.total_cap = PB_TOTAL_CAP
+    v.l0_cap = PB_L0_CAP
+    v.scope_cap = PB_SCOPE_CAP
+    v.focus_max = PB_FOCUS_MAX
+    *(p as *PromptCtx) = v
+    when v.account == 0 || v.root == 0:
+        pb_free(p)
+        return 0 as Ptr
+    return p
+
+fn pb_free(p: Ptr):
+    when p == 0:
+        return
+    when pb_is_prompt(p) == 0:
+        return
+    let v: PromptCtx = *(p as *PromptCtx)
+    tool_heap_free(v.account)
+    tool_heap_free(v.root)
+    tool_heap_free(v.rules)
+    tool_heap_free(p)
+    return
+
+fn pb_set_index(p: Ptr, idx: Ptr):
+    when pb_is_prompt(p) == 0:
+        return
+    let v: PromptCtx = *(p as *PromptCtx)
+    v.index = idx
+    *(p as *PromptCtx) = v
+    return
+
+# 规则文本是**画像的产物**（P6）：此处只持有副本，内容由注入方决定
+fn pb_set_rules(p: Ptr, text: Ptr) -> I32:
+    when pb_is_prompt(p) == 0:
+        return PB_ERR_ARG
+    let v: PromptCtx = *(p as *PromptCtx)
+    tool_heap_free(v.rules)
+    when text == 0:
+        v.rules = 0 as Ptr
+        *(p as *PromptCtx) = v
+        return 0
+    v.rules = tool_heap_dup_text(text)
+    *(p as *PromptCtx) = v
+    when v.rules == 0:
+        return PB_ERR_ROW
+    return 0
+
+# 四个额度一次设。任一无效值（<=0）保持该项现值；focus 夹在 [1, PB_FOCUS_RAW]；
+# 没有「设成 0 就不注入」这种后门：不注入就不挂 fill 钩子（或把 uctx 交成 0），
+# 注入与不注入必须可分。
+# total 另过 pb_skel_floor 那道线：骨架装不下的预算不是「少给一点」，是给不出一份提示词。
+fn pb_set_budget(p: Ptr, total: I32, l0: I32, scope: I32, focus_max: I32):
+    when pb_is_prompt(p) == 0:
+        return
+    let v: PromptCtx = *(p as *PromptCtx)
+    when total >= pb_skel_floor():
+        v.total_cap = total
+    when l0 > 0:
+        v.l0_cap = l0
+    when scope > 0:
+        v.scope_cap = scope
+    when focus_max > 0:
+        v.focus_max = focus_max
+        when focus_max > PB_FOCUS_RAW:
+            v.focus_max = PB_FOCUS_RAW
+    *(p as *PromptCtx) = v
+    return
+
+fn pb_renders(p: Ptr) -> I32:
+    when pb_is_prompt(p) == 0:
+        return 0
+    let v: PromptCtx = *(p as *PromptCtx)
+    return v.renders
+
+fn pb_installs(p: Ptr) -> I32:
+    when pb_is_prompt(p) == 0:
+        return 0
+    let v: PromptCtx = *(p as *PromptCtx)
+    return v.installs
+
+fn pb_bytes_last(p: Ptr) -> I32:
+    when pb_is_prompt(p) == 0:
+        return 0
+    let v: PromptCtx = *(p as *PromptCtx)
+    return v.bytes_last
+
+fn pb_dropped_last(p: Ptr) -> I32:
+    when pb_is_prompt(p) == 0:
+        return 0
+    let v: PromptCtx = *(p as *PromptCtx)
+    return v.dropped_last
+
+# ----------------------------------------------------------------
+# 二、带预算的追加缓冲（sink）
+# 一段要么整段落进，要么整段不落；每段写前都预留 PB_SINK_MARK 字节给末尾的截断标记
+# ----------------------------------------------------------------
+
+view PbSink:
+    buf: Ptr @ 0
+    cap: I32 @ 8
+    w: I32 @ 12
+    dropped: I32 @ 16
+
+const PB_SINK_SIZE = 20
+
+fn pb_sink_new(cap: I32) -> Ptr:
+    when cap <= PB_SINK_MARK:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(PB_SINK_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let b: Ptr = tool_heap_zero(cap)
+    when b == 0:
+        tool_heap_free(p)
+        return 0 as Ptr
+    let v: PbSink
+    v.buf = b
+    v.cap = cap
+    *(p as *PbSink) = v
+    return p
+
+# tally=1 的段是正文，装不下就记一笔；tally=0 只给末尾标记自己用（否则计数会虚增）。
+# 预留只加在正文头上：末尾标记是**写进那份预留**的，再要一次预留等于要求标记
+# 装进自己的格子里 —— 预算一紧，最先挤掉的就是那句「装不下」，纪律自毁。
+fn pb_sink_put(s: Ptr, t: Ptr, tally: I32) -> I32:
+    when s == 0 || t == 0:
+        return 0
+    let n: I32 = hub_strlen(t)
+    when n <= 0:
+        return 0
+    let need: I32 = n
+    when tally == 1:
+        need = n + PB_SINK_MARK
+    let v: PbSink = *(s as *PbSink)
+    when v.w + 1 + need > v.cap:
+        when tally == 1:
+            v.dropped = v.dropped + 1
+            *(s as *PbSink) = v
+        return 0
+    ptr_memcpy(ptr_add(v.buf, v.w), t, n as U64)
+    v.w = v.w + n
+    *(s as *PbSink) = v
+    return 1
+
+fn pb_sink_text(s: Ptr, t: Ptr) -> I32:
+    return pb_sink_put(s, t, 1)
+
+fn pb_sink_quiet(s: Ptr, t: Ptr) -> I32:
+    return pb_sink_put(s, t, 0)
+
+# 已经记了几笔「装不下」。渲染末尾那句标记要把它和 focus 的丢弃数**合起来**看：
+# 只看 focus 的话，正文被预算挤掉时标记自己不会出场 —— 预算说话这件事恰好哑在最该说话的一刻
+fn pb_sink_dropped(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    let v: PbSink = *(s as *PbSink)
+    return v.dropped
+
+# 收口：交出一块恰好装得下的 Tier-2 文本（大缓冲就地释放），dropped 经 out 带回
+fn pb_sink_close(s: Ptr, dropped_out: Ptr) -> Ptr:
+    when s == 0:
+        return 0 as Ptr
+    let v: PbSink = *(s as *PbSink)
+    let out: Ptr = tool_heap_dup_text(v.buf)
+    when dropped_out != 0:
+        *(dropped_out as *I32) = v.dropped
+    tool_heap_free(v.buf)
+    tool_heap_free(s)
+    return out
+
+# ----------------------------------------------------------------
+# 三、path 归一化
+# 索引里的路径是仓库根相对的（"L1-base/hub_ptr.bs"），模型给的 path 参数有三种长相：
+# 工作区相对、绝对（带工作区前缀）、"./" 开头。三种收敛成第一种才谈得上比对。
+# 工作区不是仓库根时，绝对前缀剥完仍是相对路径 —— 只是对不上索引，预取自然为空，
+# 由 §五 的降级行说明，不在这里硬拼前缀猜路径。
+# ----------------------------------------------------------------
+
+fn pb_prefix(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 1
+        when ptr_read_u8(ptr_add(a, i)) != ptr_read_u8(ptr_add(b, i)):
+            return 0
+        i = i + 1
+    return 1
+
+# dst 是 PB_PATH_MAX 定长槽。回 1 = 已写入并以 NUL 结尾；回 0 = 空或装不下（调用方计入 dropped）
+fn pb_norm(dst: Ptr, root: Ptr, raw: Ptr) -> I32:
+    when dst == 0 || raw == 0:
+        return 0
+    let n: I32 = hub_strlen(raw)
+    when n <= 0:
+        return 0
+    let s: Ptr = raw
+    let sl: I32 = n
+    when root != 0:
+        let rl: I32 = hub_strlen(root)
+        when rl > 0:
+            when rl < n:
+                when pb_prefix(raw, root, rl) == 1:
+                    s = ptr_add(raw, rl)
+                    sl = n - rl
+    when sl >= 2:
+        when ptr_read_u8(s) == PB_DOT:
+            when ptr_read_u8(ptr_add(s, 1)) == PB_SLASH:
+                s = ptr_add(s, 2)
+                sl = sl - 2
+    when sl <= 0:
+        return 0
+    when sl >= PB_PATH_MAX:
+        return 0
+    ptr_memcpy(dst, s, sl as U64)
+    ptr_write_u8(ptr_add(dst, sl), PB_NUL)
+    return 1
+
+# ----------------------------------------------------------------
+# 四、从消息链反推本轮点名文件
+# assistant.tool_calls 是回填用的数组原文：[{"id":…,"name":"write","arguments":"{\"path\":…}"}]
+# arguments 是**字符串里的 JSON**，故两层解码。只有读文件的四个工具带 path 参数，
+# 所以「哪个 name 算点名」不必白名单：没有 path 就是没点名（bash/api_* 自然落空）。
+# ----------------------------------------------------------------
+
+# MAP 节点里按键取值节点句柄；键不存在回 0
+fn pb_child_node(a: Ptr, h: U64, key: Ptr) -> U64:
+    let cnt: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let pr: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pr) == IR_KIND_PAIR:
+            let k: Ptr = ir_text_of(a, ir_child_at(a, pr, 0))
+            when k != 0:
+                when hub_strcmp(k, key) == 0:
+                    return ir_child_at(a, pr, 1)
+        i = i + 1
+    return 0 as U64
+
+# MAP 节点里按键取文本值；值不是文本即回 0（不猜）
+fn pb_map_text(a: Ptr, h: U64, key: Ptr) -> Ptr:
+    let vh: U64 = pb_child_node(a, h, key)
+    when vh == 0:
+        return 0 as Ptr
+    return ir_text_of(a, vh)
+
+fn pb_slot_has(slots: Ptr, n: I32, path: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        # n 恒 <= PB_FOCUS_RAW（调用方写入前先夹），这一句让游走不依赖那个远端不变式
+        when i < 0 || i >= n || i >= PB_FOCUS_RAW:
+            return 0
+        when hub_strcmp(*(slots as *Ptr), path) == 0:
+            return 1
+        slots = ptr_add(slots, 8)
+        i = i + 1
+    return 0
+
+# dropped 的唯一落点。计数有三条来源（槽满 / 路径过长 / 焦点超额），判空若散在各处
+# 迟早漏掉一条，所以收在一个函数里：调用方一律给 &dropped，这里兜住那个不可能。
+fn pb_count_drop(drop: Ptr, k: I32):
+    when drop == 0 || k <= 0:
+        return
+    *(drop as *I32) = *(drop as *I32) + k
+    return
+
+# 内层 arguments → path。收得下就入槽（去重），满了或太长就记一笔 dropped
+fn pb_arg_path(pb: Ptr, args: Ptr, slots: Ptr, n: I32, drop: Ptr) -> I32:
+    when args == 0:
+        return n
+    let m: Ptr = json_decode(args, hub_strlen(args))
+    when m == 0:
+        return n
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        ir_model_free(m)
+        return n
+    let raw: Ptr = pb_map_text(a, root, "path" as Ptr)
+    ir_model_free(m)
+    when raw == 0:
+        return n
+    let v: PromptCtx = *(pb as *PromptCtx)
+    let dst: Ptr = ptr_calloc(1, PB_PATH_MAX as U64)
+    when dst == 0:
+        pb_count_drop(drop, 1)
+        return n
+    when pb_norm(dst, v.root, raw) == 0:
+        pb_count_drop(drop, 1)
+        return n
+    # 槽区一共 PB_FOCUS_RAW 格。按字节跨度自查，不依赖「调用方保证 n 有界」这件事：
+    # 越界一格就写进 malloc 元数据，那种坏法要到下一次分配才显形
+    when n < 0 || n * 8 + 8 > PB_FOCUS_RAW * 8:
+        pb_count_drop(drop, 1)
+        return n
+    when pb_slot_has(slots, n, dst) == 1:
+        return n
+    # 走到这里 n 必在格数之内：上面那句跨度判据就是这一写的界（n 负、越界都已回过 dropped）
+    *(ptr_add(slots, n * 8) as *Ptr) = dst
+    return n + 1
+
+# 一条 assistant 行的 tool_calls 数组 → 逐个元素的 arguments → path。
+# tool_calls 的根是**数组**，而 json_decode 只认对象根（`json_cur() != '{'` 即回 0）。
+# 不改解码器：它是全库共用的 codec，多一种根形状要把 doc/codec 那串门禁重钉一遍。
+# 外面裹一层 {"__calls":[…]} —— 一次 format 的代价，换 codec 一动不动。
+const PB_CALLS_KEY = "__calls"
+
+fn pb_row_paths(pb: Ptr, raw: Ptr, slots: Ptr, n: I32, drop: Ptr) -> I32:
+    when raw == 0:
+        return n
+    let wrapped: Ptr = hub_format("{\"%s\":%s}" as Ptr, PB_CALLS_KEY as Ptr, raw)
+    let text: Ptr = wrapped as Ptr
+    when hub_strlen(text) <= 0:
+        return n
+    let m: Ptr = json_decode(text, hub_strlen(text))
+    when m == 0:
+        return n
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let arr: U64 = pb_child_node(a, root, PB_CALLS_KEY as Ptr)
+    when ir_kind(a, arr) != IR_KIND_SEQ:
+        ir_model_free(m)
+        return n
+    let cnt: I32 = ir_child_count(a, arr) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        when n >= PB_FOCUS_RAW:
+            pb_count_drop(drop, 1)
+            break
+        let el: U64 = ir_child_at(a, arr, i)
+        when ir_kind(a, el) == IR_KIND_MAP:
+            let args: Ptr = pb_map_text(a, el, "arguments" as Ptr)
+            when args != 0:
+                n = pb_arg_path(pb, args, slots, n, drop)
+        i = i + 1
+    ir_model_free(m)
+    return n
+
+# 链尾 PB_WINDOW 行里的 path：先去重（保留首次出现的次序），再取**最后** focus_max 个
+# （正在改的东西在链尾），最后按字典序排 —— 段落次序因此与日志次序无关，
+# 同一文件集在两台机器上渲染出逐字节相同的系统提示词（纪律同 ckb 的 L0 组表）。
+fn pb_focus(pb: Ptr, log: Ptr, slots: Ptr, drop: Ptr) -> I32:
+    let v: PromptCtx = *(pb as *PromptCtx)
+    let total: I32 = msg_log_count(log)
+    let skip: I32 = total - PB_WINDOW
+    when skip < 0:
+        skip = 0
+    let cur: Ptr = msg_log_head(log)
+    let i: I32 = 0
+    let n: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        when i >= skip:
+            when msg_record_role(cur) == MSG_ROLE_ASSISTANT as I32:
+                n = pb_row_paths(pb, msg_record_tool_calls(cur), slots, n, drop)
+        cur = msg_record_next(cur)
+        i = i + 1
+    # keep 与「要不要截尾」是两件事：字典序排序对**任何** n 都要跑。少了这一步，
+    # n <= focus_max 时段落次序就是日志次序 —— 同一组文件在两个会话里排出两种顺序，
+    # 「逐字节相同的系统提示词」这条纪律正好在最常见的情形下失效。
+    let keep: I32 = v.focus_max
+    when keep > n:
+        keep = n
+    # slots 只有 PB_FOCUS_RAW 格（调用方按同一常量 calloc），下面三处索引全靠这一句夹住。
+    # setter 已把 focus_max 夹到 PB_FOCUS_RAW，这一句今天不会触发；万一那夹法退了，
+    # 宁可少预取几个文件并说出来，也不能越界写。
+    when keep > PB_FOCUS_RAW:
+        pb_count_drop(drop, keep - PB_FOCUS_RAW)
+        keep = PB_FOCUS_RAW
+    when keep < n:
+        # 被 focus_max 剪掉的文件是「本轮少给了」的最大一宗，不记进 dropped 就等于
+        # 静默截断：模型看不见文件，也看不见自己该去 api_lookup
+        pb_count_drop(drop, n - keep)
+        let src: I32 = n - keep
+        let k: I32 = 0
+        loop:
+            when k >= keep:
+                break
+            *(ptr_add(slots, k * 8) as *Ptr) = *(ptr_add(slots, (src + k) * 8) as *Ptr)
+            k = k + 1
+    let j: I32 = 1
+    loop:
+        when j >= keep:
+            break
+        let key: Ptr = *(ptr_add(slots, j * 8) as *Ptr)
+        let m: I32 = j - 1
+        loop:
+            when m < 0:
+                break
+            let prev: Ptr = *(ptr_add(slots, m * 8) as *Ptr)
+            when hub_strcmp(prev, key) <= 0:
+                break
+            *(ptr_add(slots, (m + 1) * 8) as *Ptr) = prev
+            m = m - 1
+        *(ptr_add(slots, (m + 1) * 8) as *Ptr) = key
+        j = j + 1
+    return keep
+
+# ----------------------------------------------------------------
+# 五、渲染
+# ----------------------------------------------------------------
+
+fn pb_skel(s: Ptr):
+    pb_sink_text(s, PB_SKEL_1 as Ptr)
+    pb_sink_text(s, PB_SKEL_2 as Ptr)
+    pb_sink_text(s, PB_SKEL_3 as Ptr)
+    pb_sink_text(s, PB_SKEL_4 as Ptr)
+    pb_sink_text(s, PB_SKEL_5 as Ptr)
+    pb_sink_text(s, PB_SKEL_6 as Ptr)
+    return
+
+fn pb_map_section(s: Ptr, idx: Ptr, l0_cap: I32) -> I32:
+    pb_sink_text(s, "\n## 能力地图（L0：按目录的规模计数，不是清单）\n" as Ptr)
+    when idx == 0:
+        pb_sink_text(s, "(索引未装载：本轮没有地图。宿主需先 ckb_load_index 或 ckb_scan_tree，签名一律以 api_lookup 为准)\n" as Ptr)
+        return 0
+    let map: Ptr = ckb_capability_map(idx, l0_cap)
+    when map == 0:
+        pb_sink_text(s, "(索引为空：0 个单元，无地图可给)\n" as Ptr)
+        return 0
+    let rc: I32 = pb_sink_text(s, map)
+    tool_heap_free(map)
+    return rc
+
+# 每个文件的份额 = 总份额 / 文件数（至少 256）。不这么夹的话，字典序第一个文件的
+# 2KB 预取能把后面两个饿死，而「饿死」在 dropped 里看起来像预算不够，其实是分配不公平。
+fn pb_scope_section(s: Ptr, idx: Ptr, slots: Ptr, kept: I32, share: I32) -> I32:
+    pb_sink_text(s, "\n## 作用域预取（L2：本轮动过的文件直接 import 了谁的函数头）\n" as Ptr)
+    when kept == 0:
+        pb_sink_text(s, "(本轮链上还没有点名文件，故无预取。不知道该改谁时用 api_lookup)\n" as Ptr)
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= kept:
+            break
+        let file: Ptr = *(ptr_add(slots, i * 8) as *Ptr)
+        pb_sink_text(s, "### " as Ptr)
+        pb_sink_text(s, file)
+        pb_sink_text(s, "\n" as Ptr)
+        when idx == 0:
+            pb_sink_text(s, "(索引未装载，无预取)\n" as Ptr)
+        else:
+            let blk: Ptr = ckb_scope_api(idx, file, share)
+            when blk == 0:
+                pb_sink_text(s, "(该文件在索引里没有 import 边，或它 import 的模块没有函数头)\n" as Ptr)
+            else:
+                pb_sink_text(s, blk)
+                tool_heap_free(blk)
+        i = i + 1
+    return kept
+
+fn pb_rules_section(s: Ptr, rules: Ptr):
+    when rules == 0:
+        return
+    pb_sink_text(s, "\n## 本模型的分档规则（按既往失败归纳）\n" as Ptr)
+    pb_sink_text(s, rules)
+    pb_sink_text(s, "\n" as Ptr)
+    return
+
+# 任务树段：把「你这一轮说过要做哪几步、现在走到哪、下一步可做的是哪几项」交给模型。
+# 两件易变的东西排最后（分档规则之后），系统文本的前缀才谈得上稳定 —— provider 侧
+# 的 prompt cache 认的就是前缀。
+#
+# **没申报就没有这一段**，这不是漏说话：扁平执行是合法形态（收尾门也只约束许过愿的轮次），
+# 而每轮往系统行里塞一句「你还没申报计划」就是把提示词当喇叭。
+# ctx 的来路只有一条：调用方把本轮的 ToolCtx 一路传下来（`pb_fill` 的第三参，
+# P7-5c 之前它叫 G_TC）。离线渲染与单测传 0，本段自然不出。
+#
+# 返回放进 sink 的字节数（0 = 本轮没有这一段）。装不下的那一段由 sink 计入 dropped，
+# 末尾的「(+N 段未注入)」会说。
+fn pb_tree_section(s: Ptr, ctx: Ptr) -> I32:
+    when ctx == 0:
+        return 0
+    let p: Ptr = tool_ctx_plan(ctx)
+    when p == 0:
+        return 0
+    let r: Ptr = tree_render(p, PB_TREE_RENDER)
+    let d: Ptr = tree_ready(p, PB_TREE_READY)
+    # 各自装不下时说各自那句 —— tree_render 交 0 有两种原因（预算太小 / 树不认得），
+    # 两种都不该让模型读到一份看着完整的假清单
+    when r == 0:
+        r = tool_heap_dup_text("(这份预算装不下任务树：照 bash 与 write 的结果往下做，或用 plan 重报一份短的)\n" as Ptr)
+    when d == 0:
+        d = tool_heap_dup_text("(可做的节点列不下了：依赖做完了哪一项就跑哪一项)\n" as Ptr)
+    # 抬头 + 树 + 清单拼成**一串**再进 sink：分三次写就是三次「装得下前半段」的机会，
+    # 而半截清单比没有清单更坏（判断 4）。hub_format 实测到 2097 字节不截，
+    # 本段上界 = 抬头 ~110 + 640 + 320 ≈ 1070 —— 抬这两份预算时先算这条式子。
+    let head: Ptr = hub_format("\n## 任务树（这一轮申报的执行形状；状态由证据推进，不是你说了什么）\n" as Ptr)
+    let txt: Ptr = hub_format("%s%s%s" as Ptr, head as Ptr, r, d) as Ptr
+    let rc: I32 = pb_sink_text(s, txt as Ptr)
+    tool_heap_free(r)
+    tool_heap_free(d)
+    when rc != 0:
+        return 0
+    return hub_strlen(txt as Ptr)
+
+# 交出一段完整的系统文本（Tier-2，调用方 tool_heap_free）；0 = 分配失败
+# ctx = 本轮的 ToolCtx（只为任务树那一段），离线渲染传 0
+fn pb_render(pb: Ptr, log: Ptr, ctx: Ptr) -> Ptr:
+    when pb_is_prompt(pb) == 0 || log == 0:
+        return 0 as Ptr
+    let v: PromptCtx = *(pb as *PromptCtx)
+    let s: Ptr = pb_sink_new(v.total_cap)
+    when s == 0:
+        return 0 as Ptr
+    pb_skel(s)
+    let who: Ptr = hub_format("\n本会话：账户=%s 工作区=%s\n" as Ptr, v.account, v.root)
+    pb_sink_text(s, who as Ptr)
+    let slots: Ptr = ptr_calloc(PB_FOCUS_RAW as U64, 8 as U64)
+    let dropped: I32 = 0
+    let kept: I32 = 0
+    when slots == 0:
+        dropped = dropped + 1
+    else:
+        kept = pb_focus(pb, log, slots, &dropped as Ptr)
+    let share: I32 = PB_SCOPE_CAP
+    when kept > 0:
+        share = v.scope_cap / kept
+        when share < 256:
+            share = 256
+    pb_map_section(s, v.index, v.l0_cap)
+    pb_scope_section(s, v.index, slots, kept, share)
+    pb_rules_section(s, v.rules)
+    pb_tree_section(s, ctx)
+    # 两处丢弃合起来才是「本轮少给了什么」：focus 槽满是一笔，正文被预算挤掉是另一笔
+    let total_drop: I32 = dropped + pb_sink_dropped(s)
+    when total_drop > 0:
+        let mk: Ptr = hub_format("(+%d 段未注入：系统提示词预算 %d 字节已满，缺的内容用 api_lookup / api_detail 取)\n" as Ptr, total_drop, v.total_cap)
+        pb_sink_quiet(s, mk as Ptr)
+    let text: Ptr = pb_sink_close(s, 0 as Ptr)
+    let w: PromptCtx = *(pb as *PromptCtx)
+    w.renders = w.renders + 1
+    w.dropped_last = total_drop
+    when text != 0:
+        w.bytes_last = hub_strlen(text) as I32
+    *(pb as *PromptCtx) = w
+    return text
+
+# ----------------------------------------------------------------
+# 六、落链与缝
+# 链首是 system 就地改写；不是（新建的会话）就头插一条。文本逐字节相同则一个字节都不动：
+# 每轮重算的地图在未变动的索引上是同一段文字，白白改写会让 Tier-2 换一块新内存，
+# 也让「系统行变了没有」这一遥测失去意义
+# ----------------------------------------------------------------
+
+fn pb_install(pb: Ptr, log: Ptr, ctx: Ptr) -> I32:
+    when pb_is_prompt(pb) == 0 || log == 0:
+        return PB_ERR_ARG
+    let text: Ptr = pb_render(pb, log, ctx)
+    when text == 0:
+        return PB_ERR_ROW
+    let head: Ptr = msg_log_system(log)
+    let rc: I32 = 0
+    when head == 0:
+        when msg_log_push_front(log, MSG_ROLE_SYSTEM, text, 0 as Ptr) == 0:
+            rc = PB_ERR_ROW
+        else:
+            rc = 0
+    else:
+        let now: Ptr = msg_record_content(head)
+        when now != 0:
+            when hub_strcmp(now, text) == 0:
+                rc = PB_UNCHANGED
+        when rc != PB_UNCHANGED:
+            rc = msg_record_set_content(head, text)
+    tool_heap_free(text)
+    when rc == 0:
+        let v: PromptCtx = *(pb as *PromptCtx)
+        v.installs = v.installs + 1
+        *(pb as *PromptCtx) = v
+    return rc
+
+# OrchCfg.fill 的形状（P7-5c 起）：(链, uctx, 本轮 ctx)。uctx 就是构建器本身 ——
+# 不是构建器（0 或别人的东西）就一个字都不动，所以宿主没挂载时编排器照旧跑，
+# 而两个账户各有各的地图与预算，不再争一份进程单例。
+# 返回值传不出去（Void），失败的可观察面是 pb_installs 不涨与系统行仍是旧文本。
+fn pb_fill(log: Ptr, uctx: Ptr, ctx: Ptr) -> Void:
+    when pb_is_prompt(uctx) == 0:
+        return
+    pb_install(uctx, log, ctx)
+    return

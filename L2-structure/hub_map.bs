@@ -1,0 +1,269 @@
+# ================================================================
+# @title: HubMap — 键值映射
+# @layer: L2-structure
+# @category: structure
+# @description: 字符串键到 HubValue 值的哈希映射，开放寻址 + 线性探测，支持增删改查与自动扩容
+# @related: core.bs, L1-base/hub_header.bs
+# @ai_keywords: hub, map, 哈希表, 键值, L2
+# @usage: m = hub_map_create(16) 后 hub_map_set_int/hub_map_get 操作
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_fn.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+
+# ----------------------------------------------------------------
+# 一、布局（确定性：字段大小固定、偏移显式）
+# 槽位状态：EMPTY=0 空槽；USED=1 占用；TOMB=2 已删除（探测占位）
+# ----------------------------------------------------------------
+
+const HUB_SLOT_EMPTY = 0
+const HUB_SLOT_USED  = 1
+const HUB_SLOT_TOMB  = 2
+
+# 槽位布局：status@0, key@8, hash@16, vtype@20, value@24
+const HUB_MAP_ENTRY_SIZE = 32
+
+view HubMap:
+    header: HubHeader @ 0    # type = HUB_MAP
+    entries:   Ptr @ 32      # 槽位数组
+    cap:       U32 @ 40      # 槽位总数（2 的幂）
+    used:      U32 @ 44      # 实际存活键值对数
+
+const HUB_MAP_SIZE = 48
+
+# ----------------------------------------------------------------
+# 二、哈希算法
+# FNV-1a：逐字节异或后乘质数，分布均匀且实现简单；
+# 参考原 hub 的字符串哈希思路，按 hub2 规范实现
+# ----------------------------------------------------------------
+
+const FNV_OFFSET = 2166136261
+const FNV_PRIME  = 16777619
+
+fn hub_map_hash(key: Ptr) -> U32:
+    let h: U32 = FNV_OFFSET
+    let n: I32 = hub_strlen(key)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return h
+        h = (h ^ (ptr_read_u8(ptr_add(key, i)) as U32)) * FNV_PRIME
+        i = i + 1
+    return h
+
+# ----------------------------------------------------------------
+# 三、生命周期
+# ----------------------------------------------------------------
+
+fn hub_map_create(cap: I32) -> HubMap:
+    let m: HubMap
+    m.header = hub_header_create(HUB_MAP as U16, (HUB_MAP_SIZE + cap * HUB_MAP_ENTRY_SIZE) as U32)
+    m.entries = ptr_calloc(cap as U64, HUB_MAP_ENTRY_SIZE as U64)
+    m.cap = cap as U32
+    m.used = 0 as U32
+    return m
+
+# 释放：仅归还槽位区；键字符串归 SAL 托管，此处不释放
+fn hub_map_free(m: HubMap):
+    when m.entries != 0:
+        ptr_free(m.entries)
+
+# 扩容重建：分配新槽位区，把存活键值对重新散列放入
+# 算法：遍历旧槽，USED 项按新容量取模重插，TOMB/EMPTY 丢弃；
+# 重建后删除标记自然清除，探测链恢复紧凑
+fn hub_map_rebuild(m: HubMap, new_cap: U32):
+    let old: Ptr = m.entries
+    let old_cap: U32 = m.cap
+    m.entries = ptr_calloc(new_cap as U64, HUB_MAP_ENTRY_SIZE as U64)
+    m.cap = new_cap
+    m.used = 0 as U32
+    let i: I32 = 0
+    loop:
+        when i >= old_cap as I32:
+            break
+        let os: Ptr = ptr_add(old, i * HUB_MAP_ENTRY_SIZE)
+        when *(os as *U8) == HUB_SLOT_USED:
+            hub_map_put(m, *(ptr_add(os, 8) as *Ptr), *(ptr_add(os, 20) as *U8), *(ptr_add(os, 24) as *I64))
+        i = i + 1
+    ptr_free(old)
+
+# ----------------------------------------------------------------
+# 四、核心操作
+# ----------------------------------------------------------------
+
+# 内部探测：从哈希起点线性探测，返回命中槽下标；未命中返回 -1
+# 算法：逐槽比较占用状态与键；遇 EMPTY 停止（后续不可能有命中）
+fn hub_map_probe(m: HubMap, key: Ptr, h: U32) -> I32:
+    let idx: I32 = (h % m.cap) as I32
+    let i: I32 = 0
+    loop:
+        when i >= m.cap as I32:
+            return -1
+        let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+        let st: U8 = *(slot as *U8)
+        when st == HUB_SLOT_EMPTY:
+            return -1
+        when st == HUB_SLOT_USED:
+            when hub_str_eq(*(ptr_add(slot, 8) as *Ptr), key):
+                return idx
+        idx = (idx + 1) % m.cap as I32
+        i = i + 1
+    return -1
+
+# 写入或覆盖一个 8 字节载荷
+# 算法：先探测命中则覆盖；未命中则找首个非 USED 槽（TOMB 可复用），
+# 存活数超容量 3/4 时先翻倍重建，保持探测链短
+fn hub_map_put(m: HubMap, key: Ptr, vtype: U8, value: I64):
+    when m.used * 4 >= m.cap * 3:
+        hub_map_rebuild(m, m.cap * 2)
+    let h: U32 = hub_map_hash(key)
+    let hit: I32 = hub_map_probe(m, key, h)
+    let idx: I32 = 0
+    when hit >= 0:
+        idx = hit
+    else:
+        idx = (h % m.cap) as I32
+        loop:
+            let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+            let st: U8 = *(slot as *U8)
+            when st != HUB_SLOT_USED:
+                break
+            idx = (idx + 1) % m.cap as I32
+        m.used = m.used + 1
+    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    *(slot as *U8) = HUB_SLOT_USED
+    *(ptr_add(slot, 8) as *Ptr) = key
+    *(ptr_add(slot, 16) as *U32) = h
+    *(ptr_add(slot, 20) as *U8) = vtype
+    *(ptr_add(slot, 24) as *I64) = value
+
+fn hub_map_set_int(m: HubMap, key: Ptr, v: I64):
+    hub_map_put(m, key, HUB_V_INT as U8, v)
+
+fn hub_map_set_string(m: HubMap, key: Ptr, s: Ptr):
+    hub_map_put(m, key, HUB_V_STRING as U8, s as I64)
+
+# 读取 8 字节载荷；键不存在返回 0，值类型经 out 回传（可传空指针跳过）
+fn hub_map_get(m: HubMap, key: Ptr, out: Ptr) -> I64:
+    let h: U32 = hub_map_hash(key)
+    let idx: I32 = hub_map_probe(m, key, h)
+    when idx < 0:
+        return 0 as I64
+    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    when out != 0:
+        *(out as *U8) = *(ptr_add(slot, 20) as *U8)
+    return *(ptr_add(slot, 24) as *I64)
+
+# 删除键：槽位标记 TOMB（保留探测链），存活数 -1；键不存在返回 -1
+fn hub_map_del(m: HubMap, key: Ptr) -> I32:
+    let h: U32 = hub_map_hash(key)
+    let idx: I32 = hub_map_probe(m, key, h)
+    when idx < 0:
+        return -1
+    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    *(slot as *U8) = HUB_SLOT_TOMB
+    m.used = m.used - 1
+    return 0
+
+# 存活键值对数
+fn hub_map_size(m: HubMap) -> I32:
+    return m.used as I32
+# ----------------------------------------------------------------
+# 四、迭代器
+# ----------------------------------------------------------------
+# 初始化迭代器，返回第一个非空槽下标；无则返回 -1
+fn hub_map_iter_first(m: HubMap) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= m.cap as I32:
+            return -1
+        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
+        when ptr_read_u8(slot) == HUB_SLOT_USED:
+            return i
+        i = i + 1
+    return -1
+# 推进迭代器，返回下一个非空槽下标；无则返回 -1
+fn hub_map_iter_next(m: HubMap, idx: I32) -> I32:
+    let i: I32 = idx + 1
+    loop:
+        when i >= m.cap as I32:
+            return -1
+        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
+        when ptr_read_u8(slot) == HUB_SLOT_USED:
+            return i
+        i = i + 1
+    return -1
+# 获取迭代器当前槽的键
+fn hub_map_iter_key(m: HubMap, idx: I32) -> Ptr:
+    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    return ptr_read_ptr(ptr_add(slot, 8))
+# 获取迭代器当前槽的值类型
+fn hub_map_iter_vtype(m: HubMap, idx: I32) -> U8:
+    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    return ptr_read_u8(ptr_add(slot, 20))
+# 获取迭代器当前槽的值载荷
+fn hub_map_iter_value(m: HubMap, idx: I32) -> I64:
+    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    return ptr_read_i64(ptr_add(slot, 24))
+
+# 获取全部键列表：遍历槽位，将键指针写入 out_arr，返回键数量
+# out_arr 由调用方预分配（至少 size 个槽位，每槽 8 字节）
+fn hub_map_keys(m: HubMap, out_arr: Ptr) -> I32:
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= m.cap as I32:
+            break
+        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
+        when ptr_read_u8(slot) == HUB_SLOT_USED:
+            ptr_write_ptr(ptr_add(out_arr, n * 8), ptr_read_ptr(ptr_add(slot, 8)))
+            n = n + 1
+        i = i + 1
+    return n
+
+# 获取全部值列表：遍历槽位，将值写入 out_arr（I64 数组），返回值数量
+# out_arr 由调用方预分配（至少 size 个槽位，每槽 8 字节）
+fn hub_map_values(m: HubMap, out_arr: Ptr) -> I32:
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= m.cap as I32:
+            break
+        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
+        when ptr_read_u8(slot) == HUB_SLOT_USED:
+            ptr_write_i64(ptr_add(out_arr, n * 8), ptr_read_i64(ptr_add(slot, 24)))
+            n = n + 1
+        i = i + 1
+    return n
+
+# ----------------------------------------------------------------
+# 七、确定性键枚举（规范：确定性序列化契约）
+# 哈希槽序仅供内部遍历；任何编码/序列化路径必须使用本函数给出的
+# 字典序键列表，保证同一映射在不同插入顺序下产生逐字节一致的输出。
+# ----------------------------------------------------------------
+
+fn __hub_map_key_cmp(a: Ptr, b: Ptr) -> I32:
+    return hub_str_compare(*(a as *Ptr), *(b as *Ptr))
+
+# 返回按键字典序升序排列的键指针切片（elem_size=8）
+# 切片数据区由调用方 slice_free 回收；键字符串本身归映射表所有
+fn hub_map_sorted_keys(m: HubMap) -> HubSlice:
+    let s: HubSlice = slice_create(8 as U8, hub_map_size(m))
+    let i: I32 = 0
+    loop:
+        when i >= m.cap as I32:
+            break
+        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
+        when ptr_read_u8(slot) == HUB_SLOT_USED:
+            let kp: Ptr = ptr_read_ptr(ptr_add(slot, 8))
+            slice_push(s, &kp as Ptr)
+        i = i + 1
+    let o: HubCmpFn
+    o.compare = __hub_map_key_cmp
+    slice_sort_quick(s, o)
+    return s

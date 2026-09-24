@@ -1,0 +1,146 @@
+# ================================================================
+# @title: HubTCPSocket — TCP 套接字
+# @layer: L4-domain/network
+# @category: network
+# @description: TCP 套接字统一封装：BS 层实现连接超时、收发循环、半关闭、连接信息管理等完整逻辑，运行时仅保留 socket/connect/send/recv/shutdown 底层系统调用
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, tcp, socket, 网络, L4
+# @usage: s = hub_tcp_socket_new(host, port, timeout_ms) 后 hub_tcp_send/hub_tcp_recv/hub_tcp_close
+# @complexity: medium
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/network/net_common.bs"
+# ----------------------------------------------------------------
+# 一、套接字状态常量
+# ----------------------------------------------------------------
+const HUB_TCP_IDLE: U8 = 0   # 未连接
+const HUB_TCP_CONNECTING: U8 = 1  # 连接中
+const HUB_TCP_CONNECTED: U8 = 2   # 已连接
+const HUB_TCP_CLOSING: U8 = 3   # 半关闭（已发 FIN）
+const HUB_TCP_CLOSED: U8 = 4   # 已关闭
+# ----------------------------------------------------------------
+# 二、布局（确定性：字段大小固定、偏移显式）
+# fd 为底层套接字句柄；host/port 记录对端；timeout 为连接超时(ms)
+# ----------------------------------------------------------------
+view HubTCPSocket:
+    header: HubHeader @ 0    # type = HUB_TCP_SOCKET
+    fd:      I32 @ 32         # 底层套接字句柄（-1 表示无效）
+    state:   U8 @ 36          # 连接状态：HUB_TCP_*
+    reserved: U8 @ 37         # 保留对齐
+    port:    U16 @ 38         # 对端端口
+    timeout: I32 @ 40         # 连接超时（毫秒）
+    host:    Ptr @ 48         # 对端地址（BS 层托管）
+const HUB_TCP_SOCKET_SIZE: U8 = 56
+# ----------------------------------------------------------------
+# 三、BS 层连接管理
+# ----------------------------------------------------------------
+# 创建 TCP 套接字对象（记录 host/port/timeout，未实际发起连接）
+fn hub_tcp_socket_new(host: Ptr, port: U16, timeout_ms: I32) -> HubTCPSocket:
+    let s: HubTCPSocket
+    s.header = hub_header_create(HUB_TCP_SOCKET, HUB_TCP_SOCKET_SIZE as U32)
+    s.fd = -1
+    s.state = HUB_TCP_IDLE
+    s.reserved = 0 as U8
+    s.port = port
+    s.timeout = timeout_ms
+    s.host = host
+    return s
+# 主动连接对端：BS 层完成 socket 创建 + 带超时的 connect
+# 成功返回 0 并置 CONNECTED，失败返回 -1 并置 CLOSED
+fn hub_tcp_connect(s: HubTCPSocket) -> I32:
+    when s.host == 0:
+        s.state = HUB_TCP_CLOSED
+        return -1
+    s.state = HUB_TCP_CONNECTING
+    let fd: I32 = hub_socket(2, 1, 0)
+    when fd < 0:
+        s.state = HUB_TCP_CLOSED
+        return -1
+    # 构造 sockaddr_in：使用统一地址解析工具
+    let addr: Ptr = ptr_calloc(16, 1)
+    when net_resolve_sockaddr(s.host, s.port as I32, addr) != 0:
+        ptr_free(addr)
+        hub_sys_close(fd)
+        s.fd = -1
+        s.state = HUB_TCP_CLOSED
+        return -1
+    # 带超时的连接
+    let rc: I32 = hub_connect_timeout(fd, addr, 16 as U32, s.timeout)
+    ptr_free(addr)
+    when rc != 0:
+        hub_shutdown(fd, 2)
+        s.fd = -1
+        s.state = HUB_TCP_CLOSED
+        return -1
+    s.fd = fd
+    s.state = HUB_TCP_CONNECTED
+    return 0
+# 关闭连接：BS 层先发 FIN 半关闭，再释放句柄
+fn hub_tcp_close(s: HubTCPSocket):
+    when s.fd >= 0:
+        # 半关闭：先 shutdown 发送方向
+        hub_shutdown(s.fd, 1)
+        s.state = HUB_TCP_CLOSING
+        hub_shutdown(s.fd, 2)
+        s.fd = -1
+    s.state = HUB_TCP_CLOSED
+# ----------------------------------------------------------------
+# 四、BS 层状态查询
+# ----------------------------------------------------------------
+# 查询对端地址
+fn hub_tcp_socket_info(s: HubTCPSocket) -> Ptr:
+    return s.host
+# 查询对端端口
+fn hub_tcp_socket_port(s: HubTCPSocket) -> U16:
+    return s.port
+# 查询连接状态
+fn hub_tcp_socket_state(s: HubTCPSocket) -> U8:
+    return s.state
+# ----------------------------------------------------------------
+# 五、BS 层发送
+# ----------------------------------------------------------------
+# 发送数据块：BS 层直传底层 send，返回实际发送字节数
+fn hub_tcp_send(s: HubTCPSocket, data: Ptr, n: I32) -> I32:
+    when s.fd < 0 || data == 0:
+        return -1
+    return hub_send(s.fd, data, n as U64, 0)
+# 发送字符串：BS 层先算字节数再发送
+fn hub_tcp_send_string(s: HubTCPSocket, data: Ptr) -> I32:
+    when s.fd < 0 || data == 0:
+        return -1
+    let n: I32 = hub_bytes(data)
+    return hub_send(s.fd, data, n as U64, 0)
+# ----------------------------------------------------------------
+# 六、BS 层接收（循环打包）
+# ----------------------------------------------------------------
+# 接收 data 到指定缓冲区，返回实际接收字节数（单次读）
+fn hub_tcp_recv(s: HubTCPSocket, buf: Ptr, n: I32) -> I32:
+    when s.fd < 0 || buf == 0:
+        return -1
+    return hub_recv(s.fd, buf, n as U64, 0)
+# 完整读取：循环 recv 直到读满 len 字节（处理 TCP 分段），返回实际读到的字节数
+fn hub_tcp_recv_full(s: HubTCPSocket, buf: Ptr, len: I32) -> I32:
+    when s.fd < 0 || buf == 0:
+        return -1
+    let total: I32 = 0
+    loop:
+        when total >= len:
+            break
+        let rn: I32 = hub_recv(s.fd, ptr_add(buf, total), (len - total) as U64, 0)
+        when rn <= 0:
+            break
+        total = total + rn
+    return total
+# 接收打包到 HubSlice（BS 层循环读入 slice 数据区），返回字节数
+fn hub_tcp_recv_slice(s: HubTCPSocket, out: HubSlice, max: I32) -> I32:
+    when s.fd < 0:
+        return -1
+    let tmp: Ptr = ptr_calloc(max as U64, 1)
+    let total: I32 = hub_tcp_recv_full(s, tmp, max)
+    when total > 0:
+        slice_push(out, tmp)
+    ptr_free(tmp)
+    return total

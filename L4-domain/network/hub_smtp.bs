@@ -1,0 +1,629 @@
+# ================================================================
+# @title: HubSMTP — 邮件协议
+# @layer: L4-domain/network
+# @category: network
+# @description: SMTP 客户端：TLS 感知收发，邮件组装按当前消息模型（载荷 + 收发件人字段），连接融合（404）
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, net_common.bs, hub_message.bs, hub_tls_session.bs, hub_tls_session_ops.bs, base64.bs
+# @ai_keywords: hub, smtp, 邮件, 行协议, tls, L4
+# @usage: conn = hub_smtp_connect(host, 25) 后 hub_smtp_ehlo/hub_smtp_auth_login/hub_smtp_send 操作
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — 邮件协议（hub_smtp）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/network/net_common.bs"
+import "L3-interaction/hub_message.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_tls_session.bs"
+import "L4-domain/crypto/tls_session_ops.bs"
+import "L4-domain/codec/data/base64.bs"
+
+# ============ 迁移自 hub/net/smtp.bs ============
+# ================================================================
+# ByteStream Net 库 — SMTP 客户端
+# ================================================================
+# RFC 5321/5322 compliant SMTP client with TCP socket I/O.
+# Supports: EHLO/HELO, AUTH LOGIN/PLAIN, STARTTLS, SMTPS,
+# MAIL FROM, RCPT TO, DATA, QUIT.
+# 依赖: core/message.bs, net/tls.bs, codec/base64.bs
+# ================================================================
+
+# SMTP view — wraps socket + state
+view HubSMTPConn:
+    header: HubHeader @ 0   # type = HUB_SMTP_CONN
+    sock: I32 @ 32          # TCP socket fd
+    host: Ptr @ 40          # server hostname
+    port: I32 @ 48          # server port (25/465/587)
+    connected: Bool @ 52    # TCP connected
+    ready: Bool @ 53        # SMTP handshake done
+    buffer: Ptr @ 56        # recv buffer
+    buf_len: I32 @ 64       # buffer size
+    buf_pos: I32 @ 68       # current read position
+    hub_tls_conn: Ptr @ 72      # TLS connection pointer (null if plain)
+    is_tls: Bool @ 80       # whether using TLS
+
+# SMTP response codes
+const SMTP_READY: I32 = 220
+const SMTP_OK: I32 = 250
+const SMTP_DATA: I32 = 354
+const SMTP_CLOSING: I32 = 221
+const SMTP_AUTH_OK: I32 = 235
+const SMTP_MAIL_OK: I32 = 250
+const SMTP_RCPT_OK: I32 = 250
+const SMTP_AUTH_CHALLENGE: I32 = 334
+
+# --------------------------------------------------------
+# TLS-aware send
+# --------------------------------------------------------
+fn hub_smtp_send_data(conn: Ptr, data: Ptr, len: I32) -> I32:
+    let is_tls: Bool = ptr_read_bool(ptr_add(conn, 80 as I32))
+    when is_tls:
+        let hub_tls_conn: Ptr = ptr_read_ptr(ptr_add(conn, 72 as I32))
+        return hub_tls_send(hub_tls_conn as HubTlsSession, data, len)
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    return hub_send(sock, data, len as U64, 0)
+
+# --------------------------------------------------------
+# TLS-aware recv (single byte into private temp buffer)
+# --------------------------------------------------------
+fn hub_smtp_recv_byte(conn: Ptr) -> I32:
+    let is_tls: Bool = ptr_read_bool(ptr_add(conn, 80 as I32))
+    let tmp: Ptr = ptr_alloc(1 as U64)
+    when tmp == null: return -1
+    when is_tls:
+        let hub_tls_conn: Ptr = ptr_read_ptr(ptr_add(conn, 72 as I32))
+        let n: I32 = hub_tls_recv(hub_tls_conn as HubTlsSession, tmp, 1)
+        when n <= 0:
+            ptr_free(tmp)
+            return -1
+        let byte_val: I32 = ptr_read_u8(tmp) as I32
+        ptr_free(tmp)
+        return byte_val
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let n: I32 = hub_recv(sock, tmp, 1 as U64, 0)
+    when n <= 0:
+        ptr_free(tmp)
+        return -1
+    let byte_val: I32 = ptr_read_u8(tmp) as I32
+    ptr_free(tmp)
+    return byte_val
+
+# --------------------------------------------------------
+# 连接 to SMTP server (plain TCP)
+# --------------------------------------------------------
+fn hub_smtp_connect(host: string, port: I32) -> Ptr:
+    when host == null: return null
+    # TCP 连接建立复用网络公共层
+    let sock: I32 = net_connect_tcp(host, port)
+    when sock < 0: return null
+    let conn: Ptr = ptr_alloc(88 as U64)
+    when conn == null:
+        hub_sys_close(sock)
+        return null
+    # 初始化统一头部（type = HUB_SMTP_CONN, size = 88）
+    let conn_header: HubHeader = hub_header_create(HUB_SMTP_CONN, 88 as U32)
+    ptr_memcpy(conn, conn_header as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_i32(ptr_add(conn, 32 as I32), sock)
+    ptr_write_ptr(ptr_add(conn, 40 as I32), host)
+    ptr_write_i32(ptr_add(conn, 48 as I32), port)
+    ptr_write_bool(ptr_add(conn, 52 as I32), true)
+    ptr_write_bool(ptr_add(conn, 53 as I32), false)
+    ptr_write_ptr(ptr_add(conn, 56 as I32), ptr_alloc(65536 as U64))
+    ptr_write_i32(ptr_add(conn, 64 as I32), 65536)
+    ptr_write_i32(ptr_add(conn, 68 as I32), 0)
+    ptr_write_ptr(ptr_add(conn, 72 as I32), null)
+    ptr_write_bool(ptr_add(conn, 80 as I32), false)
+    let greeting: I32 = hub_smtp_recv_response(conn)
+    when greeting != SMTP_READY:
+        hub_smtp_close(conn)
+        return null
+    return conn
+
+# --------------------------------------------------------
+# 直接 TLS 连接 (SMTPS, port 465)
+# 检测服务器是否支持隐式TLS；如返回明文则回退到STARTTLS
+# --------------------------------------------------------
+fn hub_smtp_connect_tls(host: string, port: I32) -> Ptr:
+    when host == null: return null
+    let hub_tls_conn: Ptr = hub_tls_session_new(host, port as U16, 30000 as I32) as Ptr
+    when hub_tls_conn == null: return null
+    let sock: I32 = hub_tls_get_sock(hub_tls_conn as HubTlsSession)
+
+    # 先探测服务器响应：读第一个字节判断是TLS还是明文
+    let probe: Ptr = ptr_alloc(1 as U64)
+    when probe == null:
+        hub_tls_session_close(hub_tls_conn as HubTlsSession)
+        return null
+    let probe_n: I32 = hub_recv(sock, probe, 1 as U64, 0)
+    ptr_free(probe)
+    when probe_n <= 0:
+        hub_tls_session_close(hub_tls_conn as HubTlsSession)
+        return null
+    let first_byte: I32 = ptr_read_u8(probe) as I32
+    # TLS记录类型: 20=CCS, 21=Alert, 22=Handshake, 23=AppData
+    # 明文SMTP以'2'开头(220)
+    when first_byte < 20 || first_byte > 23:
+        # 服务器发送的是明文SMTP，需要STARTTLS升级
+        # 关闭当前连接，用smtp_connect重新连接
+        hub_tls_session_close(hub_tls_conn as HubTlsSession)
+        let conn: Ptr = hub_smtp_connect(host, port)
+        when conn == null: return null
+        # 发送EHLO并执行STARTTLS
+        let cmd: Ptr = ptr_alloc(512 as U64)
+        when cmd == null:
+            hub_smtp_close(conn)
+            return null
+        ptr_memcpy(cmd, "EHLO ", 5 as U64)
+        let hlen: I32 = 0
+        when host != null: hlen = hub_bytes(host)
+        ptr_memcpy(ptr_add(cmd, 5 as I32), host, hlen as U64)
+        ptr_write_u8(ptr_add(cmd, 5 + hlen as I32), 13)
+        ptr_write_u8(ptr_add(cmd, 5 + hlen + 1 as I32), 10)
+        let sent: I32 = hub_smtp_send_data(conn, cmd, 5 + hlen + 2)
+        ptr_free(cmd)
+        when sent <= 0:
+            hub_smtp_close(conn)
+            return null
+        let resp: I32 = hub_smtp_recv_response(conn)
+        when resp != SMTP_OK:
+            hub_smtp_close(conn)
+            return null
+        # 发送STARTTLS
+        let stls_cmd: Ptr = ptr_alloc(10 as U64)
+        ptr_memcpy(stls_cmd, "STARTTLS\r\n", 10 as U64)
+        let stls_sent: I32 = hub_smtp_send_data(conn, stls_cmd, 10)
+        ptr_free(stls_cmd)
+        when stls_sent <= 0:
+            hub_smtp_close(conn)
+            return null
+        let stls_resp: I32 = hub_smtp_recv_response(conn)
+        when stls_resp != SMTP_READY:
+            hub_smtp_close(conn)
+            return null
+        # 升级到TLS
+        let new_sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        let new_tls: Ptr = hub_tls_session_new(host, port as U16, 30000 as I32) as Ptr
+        when new_tls == null:
+            hub_smtp_close(conn)
+            return null
+        let hs: I32 = hub_tls_session_connect(new_tls as HubTlsSession)
+        when hs != 0:
+            hub_tls_session_close(new_tls as HubTlsSession)
+            hub_smtp_close(conn)
+            return null
+        # 替换sock并标记TLS
+        ptr_write_i32(conn, hub_tls_get_sock(new_tls as HubTlsSession))
+        ptr_write_ptr(ptr_add(conn, 72 as I32), new_tls)
+        ptr_write_bool(ptr_add(conn, 80 as I32), true)
+        ptr_write_bool(ptr_add(conn, 53 as I32), false)
+        # EHLO再次发送（TLS后需要重新EHLO）
+        let ehlo_cmd: Ptr = ptr_alloc(512 as U64)
+        ptr_memcpy(ehlo_cmd, "EHLO ", 5 as U64)
+        ptr_memcpy(ptr_add(ehlo_cmd, 5 as I32), host, hlen as U64)
+        ptr_write_u8(ptr_add(ehlo_cmd, 5 + hlen as I32), 13)
+        ptr_write_u8(ptr_add(ehlo_cmd, 5 + hlen + 1 as I32), 10)
+        let ehlo_sent: I32 = hub_smtp_send_data(conn, ehlo_cmd, 5 + hlen + 2)
+        ptr_free(ehlo_cmd)
+        when ehlo_sent <= 0:
+            hub_smtp_close(conn)
+            return null
+        let ehlo_resp: I32 = hub_smtp_recv_response(conn)
+        when ehlo_resp != SMTP_OK:
+            hub_smtp_close(conn)
+            return null
+        return conn
+
+    # 隐式TLS模式：重新把探测字节放回缓冲并执行完整握手
+    # 由于xrecv已消费字节，我们需要重建连接
+    hub_tls_session_close(hub_tls_conn as HubTlsSession)
+    # 用smtp_starttls的标准流程
+    let conn: Ptr = hub_smtp_connect(host, port)
+    when conn == null: return null
+    let stls_ok: Bool = hub_smtp_starttls(conn, host)
+    when !stls_ok:
+        hub_smtp_close(conn)
+        return null
+    return conn
+
+# --------------------------------------------------------
+# 发送 EHLO command
+# --------------------------------------------------------
+fn hub_smtp_ehlo(conn: Ptr, hostname: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 52 as I32)) == false: return false
+    let cmd: Ptr = ptr_alloc(512 as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "EHLO ", 5 as U64)
+    let hlen: I32 = 0
+    when hostname != null: hlen = hub_bytes(hostname)
+    ptr_memcpy(ptr_add(cmd, 5 as I32), hostname, hlen as U64)
+    ptr_write_u8(ptr_add(cmd, 5 + hlen as I32), 13)
+    ptr_write_u8(ptr_add(cmd, 5 + hlen + 1 as I32), 10)
+    let len: I32 = 5 + hlen + 2
+    let sent: I32 = hub_smtp_send_data(conn, cmd, len)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    # EHLO response may be multi-line (250-... lines followed by 250 ...)
+    let resp: I32 = hub_smtp_recv_response(conn)
+    loop:
+        when resp != SMTP_OK: break
+        let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+        when buf == null: break
+        let fourth: U8 = ptr_read_u8(ptr_add(buf, 3 as I32))
+        when fourth != 45: break  # '-' means more lines follow
+        resp = hub_smtp_recv_response(conn)
+    when resp == SMTP_OK:
+        ptr_write_bool(ptr_add(conn, 53 as I32), true)
+        return true
+    return false
+
+# --------------------------------------------------------
+# STARTTLS — 升级现有连接到 TLS
+# --------------------------------------------------------
+fn hub_smtp_starttls(conn: Ptr, host: string) -> Bool:
+    when conn == null: return false
+    let cmd: Ptr = ptr_alloc(10 as U64)
+    ptr_memcpy(cmd, "STARTTLS\r\n", 10 as U64)
+    let sent: I32 = hub_smtp_send_data(conn, cmd, 10)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_smtp_recv_response(conn)
+    when resp != SMTP_READY: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let hub_tls_conn: Ptr = hub_tls_session_new(host, ptr_read_i32(ptr_add(conn, 48 as I32)) as U16, 30000 as I32) as Ptr
+    when hub_tls_conn == null: return false
+    let hs: I32 = hub_tls_session_connect(hub_tls_conn as HubTlsSession)
+    when hs != 0:
+        hub_tls_session_close(hub_tls_conn as HubTlsSession)
+        return false
+    ptr_write_ptr(ptr_add(conn, 72 as I32), hub_tls_conn)
+    ptr_write_bool(ptr_add(conn, 80 as I32), true)
+    ptr_write_bool(ptr_add(conn, 53 as I32), false)
+    return true
+
+# --------------------------------------------------------
+# AUTH LOGIN
+# --------------------------------------------------------
+fn hub_smtp_auth_login(conn: Ptr, user: string, pass: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    # Send AUTH LOGIN
+    let auth_cmd: Ptr = ptr_alloc(12 as U64)
+    ptr_memcpy(auth_cmd, "AUTH LOGIN\r\n", 12 as U64)
+    let sent: I32 = hub_smtp_send_data(conn, auth_cmd, 12)
+    ptr_free(auth_cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_smtp_recv_response(conn)
+    when resp != SMTP_AUTH_CHALLENGE: return false
+    # Send base64-encoded username
+    let user_b64: Ptr = base64_encode(user, hub_bytes(user))
+    when user_b64 == null: return false
+    let ulen: I32 = hub_bytes(user_b64)
+    let ucmd: Ptr = ptr_alloc((ulen + 2) as U64)
+    ptr_memcpy(ucmd, user_b64, ulen as U64)
+    ptr_memcpy(ptr_add(ucmd, ulen as I32), "\r\n", 2 as U64)
+    let usent: I32 = hub_smtp_send_data(conn, ucmd, ulen + 2)
+    ptr_free(user_b64)
+    ptr_free(ucmd)
+    when usent <= 0: return false
+    resp = hub_smtp_recv_response(conn)
+    when resp != SMTP_AUTH_CHALLENGE: return false
+    # Send base64-encoded password
+    let pass_b64: Ptr = base64_encode(pass, hub_bytes(pass))
+    when pass_b64 == null: return false
+    let plen: I32 = hub_bytes(pass_b64)
+    let pcmd: Ptr = ptr_alloc((plen + 2) as U64)
+    ptr_memcpy(pcmd, pass_b64, plen as U64)
+    ptr_memcpy(ptr_add(pcmd, plen as I32), "\r\n", 2 as U64)
+    let psent: I32 = hub_smtp_send_data(conn, pcmd, plen + 2)
+    ptr_free(pass_b64)
+    ptr_free(pcmd)
+    when psent <= 0: return false
+    resp = hub_smtp_recv_response(conn)
+    return resp == SMTP_AUTH_OK
+
+# --------------------------------------------------------
+# AUTH PLAIN
+# --------------------------------------------------------
+fn hub_smtp_auth_plain(conn: Ptr, user: string, pass: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let ulen: I32 = hub_bytes(user)
+    let plen: I32 = hub_bytes(pass)
+    let raw_len: I32 = 1 + ulen + 1 + plen
+    let raw: Ptr = ptr_alloc(raw_len as U64)
+    ptr_write_u8(raw, 0)
+    ptr_memcpy(ptr_add(raw, 1 as I32), user, ulen as U64)
+    ptr_write_u8(ptr_add(raw, (1 + ulen) as I32), 0)
+    ptr_memcpy(ptr_add(raw, (1 + ulen + 1) as I32), pass, plen as U64)
+    let b64: Ptr = base64_encode(raw, raw_len)
+    ptr_free(raw)
+    when b64 == null: return false
+    let blen: I32 = hub_bytes(b64)
+    let cmd: Ptr = ptr_alloc((blen + 14) as U64)
+    ptr_memcpy(cmd, "AUTH PLAIN ", 11 as U64)
+    ptr_memcpy(ptr_add(cmd, 11 as I32), b64, blen as U64)
+    ptr_memcpy(ptr_add(cmd, (11 + blen) as I32), "\r\n", 2 as U64)
+    ptr_free(b64)
+    let sent: I32 = hub_smtp_send_data(conn, cmd, 11 + blen + 2)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_smtp_recv_response(conn)
+    return resp == SMTP_AUTH_OK
+
+# --------------------------------------------------------
+# 发送 MAIL FROM command
+# --------------------------------------------------------
+fn hub_smtp_mail_from(conn: Ptr, from: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let from_len: I32 = hub_bytes(from)
+    let cmd: Ptr = ptr_alloc((from_len + 16) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "MAIL FROM:<", 11 as U64)
+    ptr_memcpy(ptr_add(cmd, 11 as I32), from, from_len as U64)
+    ptr_memcpy(ptr_add(cmd, 11 + from_len as I32), ">\r\n", 4 as U64)
+    let len: I32 = 11 + from_len + 3
+    let sent: I32 = hub_smtp_send_data(conn, cmd, len)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_smtp_recv_response(conn)
+    return resp == SMTP_MAIL_OK
+
+# --------------------------------------------------------
+# 发送 RCPT TO command
+# --------------------------------------------------------
+fn hub_smtp_rcpt_to(conn: Ptr, to: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let to_len: I32 = hub_bytes(to)
+    let cmd: Ptr = ptr_alloc((to_len + 14) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "RCPT TO:<", 9 as U64)
+    ptr_memcpy(ptr_add(cmd, 9 as I32), to, to_len as U64)
+    ptr_memcpy(ptr_add(cmd, 9 + to_len as I32), ">\r\n", 4 as U64)
+    let len: I32 = 9 + to_len + 3
+    let sent: I32 = hub_smtp_send_data(conn, cmd, len)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_smtp_recv_response(conn)
+    return resp == SMTP_RCPT_OK
+
+# --------------------------------------------------------
+# 发送 DATA command and message body
+# --------------------------------------------------------
+fn hub_smtp_data(conn: Ptr, content: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let data_cmd: Ptr = ptr_alloc(6 as U64)
+    when data_cmd == null: return false
+    ptr_memcpy(data_cmd, "DATA\r\n", 6 as U64)
+    let sent: I32 = hub_smtp_send_data(conn, data_cmd, 6)
+    ptr_free(data_cmd)
+    when sent <= 0: return false
+    let resp: I32 = hub_smtp_recv_response(conn)
+    when resp != SMTP_DATA: return false
+    let content_len: I32 = hub_bytes(content)
+    when content_len <= 0:
+        let term: Ptr = ptr_alloc(6 as U64)
+        when term == null: return false
+        ptr_memcpy(term, ".\r\n", 3 as U64)
+        hub_smtp_send_data(conn, term, 3)
+        ptr_free(term)
+    else:
+        # RFC 5321: 报文须以 CRLF 结束, 再紧跟独立的 .CRLF 行
+        let needs_crlf: I32 = 1
+        when content_len >= 2:
+            let b1: U8 = ptr_read_u8(ptr_add(content, (content_len - 2) as I32))
+            let b2: U8 = ptr_read_u8(ptr_add(content, (content_len - 1) as I32))
+            when b1 == 13 && b2 == 10:
+                needs_crlf = 0
+        let total_len: I32 = content_len + 3 + (needs_crlf * 2)
+        let buf: Ptr = ptr_alloc((total_len + 1) as U64)
+        when buf == null: return false
+        ptr_memcpy(buf, content, content_len as U64)
+        when needs_crlf != 0:
+            ptr_memcpy(ptr_add(buf, content_len as I32), "\r\n", 2 as U64)
+        ptr_memcpy(ptr_add(buf, (total_len - 3) as I32), ".\r\n", 3 as U64)
+        hub_smtp_send_data(conn, buf, total_len)
+        ptr_free(buf)
+    let final_resp: I32 = hub_smtp_recv_response(conn)
+    return final_resp == SMTP_OK
+
+# --------------------------------------------------------
+# 发送 QUIT 命令
+# --------------------------------------------------------
+fn hub_smtp_quit(conn: Ptr) -> Bool:
+    when conn == null: return false
+    let quit_cmd: Ptr = ptr_alloc(7 as U64)
+    when quit_cmd == null: return false
+    ptr_memcpy(quit_cmd, "QUIT\r\n", 6 as U64)
+    hub_smtp_send_data(conn, quit_cmd, 6)
+    ptr_free(quit_cmd)
+    hub_smtp_recv_response(conn)
+    return true
+
+# --------------------------------------------------------
+# 关闭 SMTP connection
+# --------------------------------------------------------
+fn hub_smtp_close(conn: Ptr) -> Void:
+    when conn == null: return
+    let is_tls: Bool = ptr_read_bool(ptr_add(conn, 80 as I32))
+    when is_tls:
+        let hub_tls_conn: Ptr = ptr_read_ptr(ptr_add(conn, 72 as I32))
+        when hub_tls_conn != null: hub_tls_session_close(hub_tls_conn as HubTlsSession)
+    else:
+        let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        when sock > 0: hub_sys_close(sock)
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf != null: ptr_free(buf)
+    ptr_free(conn)
+    return
+
+# --------------------------------------------------------
+# 接收 SMTP response (parse 3-digit code)
+# --------------------------------------------------------
+fn hub_smtp_recv_response(conn: Ptr) -> I32:
+    when conn == null: return -1
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    let buf_len: I32 = ptr_read_i32(ptr_add(conn, 64 as I32))
+    when buf == null: return -1
+    let pos: I32 = 0
+    loop:
+        when pos >= buf_len - 1: break
+        let byte_val: I32 = hub_smtp_recv_byte(conn)
+        when byte_val < 0: break
+        ptr_write_u8(ptr_add(buf, pos as I32), byte_val as U8)
+        when byte_val == 10:
+            break
+        pos = pos + 1
+    ptr_write_u8(ptr_add(buf, pos as I32), 0)
+    when pos < 3: return -1
+    let d1: I32 = ptr_read_u8(buf) - 48
+    let d2: I32 = ptr_read_u8(ptr_add(buf, 1 as I32)) - 48
+    let d3: I32 = ptr_read_u8(ptr_add(buf, 2 as I32)) - 48
+    return d1 * 100 + d2 * 10 + d3
+
+# --------------------------------------------------------
+# High-level: send email via SMTP (with auth + TLS)
+# host: SMTP server hostname
+# port: 25 (plain), 465 (SMTPS), 587 (STARTTLS)
+# user/pass: for AUTH LOGIN
+# msg: HubMessage with From, To, Subject headers and body
+# use_tls: true for SMTPS (port 465), false for plain/STARTTLS
+# --------------------------------------------------------
+fn hub_smtp_send_auth(host: string, port: I32, user: string, pass: string, msg: HubMessage, use_tls: Bool) -> Bool:
+    let conn: Ptr = null
+    when use_tls:
+        conn = hub_smtp_connect_tls(host, port)
+    else:
+        conn = hub_smtp_connect(host, port)
+    when conn == null: return false
+    let ehlo_ok: Bool = hub_smtp_ehlo(conn, "localhost")
+    when !ehlo_ok:
+        hub_smtp_close(conn)
+        return false
+    when use_tls == false && port == 587:
+        let stls_ok: Bool = hub_smtp_starttls(conn, host)
+        when stls_ok:
+            let ehlo2: Bool = hub_smtp_ehlo(conn, "localhost")
+            when !ehlo2:
+                hub_smtp_close(conn)
+                return false
+    let auth_ok: Bool = hub_smtp_auth_login(conn, user, pass)
+    when !auth_ok:
+        hub_smtp_close(conn)
+        return false
+    let from_addr: string = msg.source
+    let to_addr: string = msg.target
+    when from_addr == null || to_addr == null:
+        hub_smtp_close(conn)
+        return false
+    let mail_ok: Bool = hub_smtp_mail_from(conn, from_addr)
+    when !mail_ok:
+        hub_smtp_close(conn)
+        return false
+    let rcpt_ok: Bool = hub_smtp_rcpt_to(conn, to_addr)
+    when !rcpt_ok:
+        hub_smtp_close(conn)
+        return false
+    let content: Ptr = hub_smtp_build_content(msg)
+    when content == null:
+        hub_smtp_close(conn)
+        return false
+    let data_ok: Bool = hub_smtp_data(conn, content)
+    ptr_free(content)
+    when !data_ok:
+        hub_smtp_close(conn)
+        return false
+    hub_smtp_quit(conn)
+    hub_smtp_close(conn)
+    return true
+
+# --------------------------------------------------------
+# High-level: send email via SMTP (original, no auth)
+# --------------------------------------------------------
+fn hub_smtp_send(msg: HubMessage) -> Bool:
+    when msg.source == null || msg.target == null: return false
+    # SMTP 服务器取发件人 @ 之后的域（当前消息模型未携带服务器字段）
+    let flen: I32 = hub_bytes(msg.source)
+    let host_start: I32 = -1
+    let k: I32 = 0
+    loop:
+        when k >= flen: break
+        when ptr_read_u8(ptr_add(msg.source, k)) == 64:
+            host_start = k + 1
+            break
+        k = k + 1
+    when host_start < 0: return false
+    let conn: Ptr = hub_smtp_connect(ptr_add(msg.source, host_start), 25)
+    when conn == null: return false
+    let ehlo_ok: Bool = hub_smtp_ehlo(conn, "localhost")
+    when !ehlo_ok:
+        hub_smtp_close(conn)
+        return false
+    let to_addr: string = hub_from_cstr(msg.source)
+    let from_addr: string = hub_from_cstr(msg.target)
+    when from_addr == "" || to_addr == "":
+        hub_smtp_close(conn)
+        return false
+    let mail_ok: Bool = hub_smtp_mail_from(conn, from_addr)
+    when !mail_ok:
+        hub_smtp_close(conn)
+        return false
+    let rcpt_ok: Bool = hub_smtp_rcpt_to(conn, to_addr)
+    when !rcpt_ok:
+        hub_smtp_close(conn)
+        return false
+    let content: Ptr = hub_smtp_build_content(msg)
+    when content == null:
+        hub_smtp_close(conn)
+        return false
+    let data_ok: Bool = hub_smtp_data(conn, content)
+    ptr_free(content)
+    when !data_ok:
+        hub_smtp_close(conn)
+        return false
+    hub_smtp_quit(conn)
+    hub_smtp_close(conn)
+    return true
+
+
+# --------------------------------------------------------
+# 构建 RFC 5322 content from Message (value version)
+# --------------------------------------------------------
+fn hub_smtp_build_content(msg: HubMessage) -> Ptr:
+    # 头部与正文已在构建阶段并入载荷；返回载荷副本，释放责任归调用方
+    when msg.payload == null: return null
+    return hub_text_cat2(msg.payload, "")
+
+# --------------------------------------------------------
+fn hub_smtp_build_message(from: string, to: string, subject: string, body: string) -> HubMessage:
+    # 头部与正文拼成 RFC 5322 全文存入载荷；收发件人存入 target/source
+    let m: HubMessage = hub_message_create(0 as U16, null)
+    m.target = hub_text_cat2(to, "")
+    m.source = hub_text_cat2(from, "")
+    let content: Ptr = hub_text_cat2("From: ", from)
+    when content == null: return m
+    let l2: Ptr = hub_text_cat2(content, "\r\nTo: ")
+    ptr_free(content)
+    when l2 == null: return m
+    let l3: Ptr = hub_text_cat2(l2, to)
+    ptr_free(l2)
+    when l3 == null: return m
+    let l4: Ptr = hub_text_cat2(l3, "\r\nSubject: ")
+    ptr_free(l3)
+    when l4 == null: return m
+    let l5: Ptr = hub_text_cat2(l4, subject)
+    ptr_free(l4)
+    when l5 == null: return m
+    let l6: Ptr = hub_text_cat2(l5, "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n")
+    ptr_free(l5)
+    when l6 == null: return m
+    let full: Ptr = hub_text_cat2(l6, body)
+    ptr_free(l6)
+    when full == null: return m
+    hub_message_set_payload(m, full)
+    return m

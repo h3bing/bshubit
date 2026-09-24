@@ -1,0 +1,297 @@
+# ================================================================
+# @title: HubLayer — 图层与图层栈
+# @layer: L4-domain/media
+# @category: media
+# @description: 带偏移/不透明度/可见性的位图图层，以及按 z 序组织图层并 OVER 拍平的图层栈
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_slot.bs, L1-base/hub_header.bs,
+#   L4-domain/media/hub_image.bs, L4-domain/media/hub_color.bs, L4-domain/media/hub_image_fx.bs
+# @ai_keywords: hub, layer, 图层, 图层栈, 合成, flatten, 透明, z 序, L4, media
+# @usage: l = hub_layer_create(w, h)；hub_layer_image(l) 取图直接画；hub_layers_flatten(st, canvas) 出图
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_slot.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+# ----------------------------------------------------------------
+# 一、布局：图层是「只以 Ptr 面世」的裸对象
+# 图层的所有权要么在调用方手里（create/pop 之后），要么在图层栈的数组里，
+# 绝不随视图拷贝漂移，所以对外一律给 Ptr，内部按下面的 view 就地读写。
+# 关键约定：**对 Ptr 做表达式转换 `(l as HubLayer).字段 = 值` 才落到对象上**；
+# `let v: HubLayer = l as HubLayer` 是整块取值拷贝，改它等于改栈上的影子。
+# 内嵌的 img 是一份真 HubImage（含像素切片），hub_layer_image 把它抄给调用方：
+# 抄出去的视图与对象共用同一块像素区，画哪份都是画图层本身。
+# 图层固定 RGBA8：拍平要逐像素 OVER，为省内存引入多格式分派不划算。
+# ----------------------------------------------------------------
+view HubLayer:
+    header:    HubHeader @ 0    # type = HUB_LAYER
+    img:       HubImage @ 32    # 内嵌图像（自带 32 字节头，共 120 字节）
+    offset_x:  I32 @ 152        # 相对画布的水平偏移，可为负
+    offset_y:  I32 @ 156        # 垂直偏移，可为负
+    opacity:   U8 @ 160         # 整层不透明度 0~255，默认 255
+    visible:   U8 @ 161         # 可见标志 0/1，默认 1
+    reserved0: U8 @ 162         # 保留，必须为 0
+    reserved1: U8 @ 163         # 保留，必须为 0
+
+const HUB_LAYER_SIZE: I32 = 164
+# 槽位常量：与上面 view 的偏移一一对应，供 hub_slot_* 与外部按名访问
+const HL_WIDTH: I32     = 64     # 内嵌图像 width
+const HL_HEIGHT: I32    = 68     # 内嵌图像 height
+const HL_DATA: I32      = 128    # 内嵌图像像素区指针（HubSlice @ 图层+96，其 data @ +32）
+const HL_OFFSET_X: I32  = 152
+const HL_OFFSET_Y: I32  = 156
+const HL_OPACITY: I32   = 160
+const HL_VISIBLE: I32   = 161
+
+view HubLayerStack:
+    header: HubHeader @ 0     # type = HUB_LAYER_STACK
+    width:  U32 @ 32          # 建议画布宽
+    height: U32 @ 36          # 建议画布高
+    count:  I32 @ 40          # 已入栈图层数
+    cap:    I32 @ 44          # 指针数组容量
+    active: I32 @ 48          # 当前编辑层索引，-1 表示无
+    items:  Ptr @ 56          # 图层 Ptr 数组，下标即 z 序（0 为最底）
+
+const HUB_LAYER_STACK_SIZE = 64
+# ----------------------------------------------------------------
+# 二、图层生命周期
+# ----------------------------------------------------------------
+
+# 创建图层：对象与像素区各自 calloc，故新层是透明黑而非脏数据
+fn hub_layer_create(w: U32, h: U32) -> Ptr:
+    when w == 0 as U32 || h == 0 as U32:
+        return 0 as Ptr
+    let obj: Ptr = ptr_calloc(1, HUB_LAYER_SIZE as U64)
+    when obj == 0:
+        return 0 as Ptr
+    let body: HubImage = hub_image_create(w, h, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when body.pixels.data == 0:
+        ptr_free(obj)
+        return 0 as Ptr
+    (obj as HubLayer).header = hub_header_create(HUB_LAYER as U16, HUB_LAYER_SIZE as U32)
+    (obj as HubLayer).img = body
+    (obj as HubLayer).offset_x = 0
+    (obj as HubLayer).offset_y = 0
+    (obj as HubLayer).opacity = 255 as U8
+    (obj as HubLayer).visible = 1 as U8
+    return obj
+
+# 释放图层：先还像素区，再还对象；空指针幂等
+fn hub_layer_free(l: Ptr):
+    when l == 0:
+        return
+    let data: Ptr = (l as HubLayer).img.pixels.data
+    when data != 0:
+        ptr_free(data)
+    ptr_free(l)
+
+# 取图层图像：返回一份与图层共用像素区的视图，可直接交给 gfx 画
+# 视图本身不含堆资源，用完不必释放；图层 free 之后不得再用旧视图
+fn hub_layer_image(l: Ptr) -> HubImage:
+    when l == 0:
+        return hub_image_create(0 as U32, 0 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    return (l as HubLayer).img
+
+fn hub_layer_width(l: Ptr) -> U32:
+    when l == 0:
+        return 0 as U32
+    return (l as HubLayer).img.width
+
+fn hub_layer_height(l: Ptr) -> U32:
+    when l == 0:
+        return 0 as U32
+    return (l as HubLayer).img.height
+# ----------------------------------------------------------------
+# 三、图层属性：偏移是画布坐标，可为负（拍平时按画布裁源）
+# ----------------------------------------------------------------
+
+fn hub_layer_set_offset(l: Ptr, x: I32, y: I32):
+    when l == 0:
+        return
+    (l as HubLayer).offset_x = x
+    (l as HubLayer).offset_y = y
+
+fn hub_layer_get_offset_x(l: Ptr) -> I32:
+    when l == 0:
+        return 0
+    return (l as HubLayer).offset_x
+
+fn hub_layer_get_offset_y(l: Ptr) -> I32:
+    when l == 0:
+        return 0
+    return (l as HubLayer).offset_y
+
+fn hub_layer_set_opacity(l: Ptr, a: U8):
+    when l == 0:
+        return
+    (l as HubLayer).opacity = a
+
+fn hub_layer_get_opacity(l: Ptr) -> U8:
+    when l == 0:
+        return 0 as U8
+    return (l as HubLayer).opacity
+
+fn hub_layer_set_visible(l: Ptr, v: U8):
+    when l == 0:
+        return
+    (l as HubLayer).visible = v
+
+fn hub_layer_get_visible(l: Ptr) -> U8:
+    when l == 0:
+        return 0 as U8
+    return (l as HubLayer).visible
+# ----------------------------------------------------------------
+# 四、图层栈：数组下标即 z 序，push 返回新索引并把它设为当前层
+# 栈持有入栈图层的所有权：hub_layers_free 逐个释放仍在栈内的图层。
+# 想把图层留给自己用，先 pop 取出所有权再 free 栈。
+# ----------------------------------------------------------------
+
+fn hub_layers_create(w: U32, h: U32) -> HubLayerStack:
+    let st: HubLayerStack
+    st.header = hub_header_create(HUB_LAYER_STACK as U16, HUB_LAYER_STACK_SIZE as U32)
+    st.width = w
+    st.height = h
+    st.count = 0
+    st.cap = 8
+    st.active = -1
+    st.items = ptr_calloc(st.cap as U64, 8)
+    return st
+
+fn hub_layers_free(st: HubLayerStack):
+    let i: I32 = 0
+    loop:
+        when i >= st.count:
+            break
+        hub_layer_free(hub_layers_get(st, i))
+        i = i + 1
+    when st.items != 0:
+        ptr_free(st.items)
+    st.items = 0 as Ptr
+    st.count = 0
+    st.active = -1
+
+fn hub_layers_count(st: HubLayerStack) -> I32:
+    return st.count
+
+# 入栈：容量不足翻倍；成功返回新索引，失败（空层/内存不足）返回 -1
+fn hub_layers_push(st: HubLayerStack, l: Ptr) -> I32:
+    when st.items == 0 || l == 0:
+        return -1
+    when st.count >= st.cap:
+        let nc: I32 = st.cap * 2
+        let ni: Ptr = ptr_calloc(nc as U64, 8)
+        when ni == 0:
+            return -1
+        ptr_memcpy(ni, st.items, (st.cap * 8) as U64)
+        ptr_free(st.items)
+        st.items = ni
+        st.cap = nc
+    ptr_write_ptr(ptr_add(st.items, st.count * 8), l)
+    st.count = st.count + 1
+    st.active = st.count - 1
+    return st.active
+
+# 出栈：弹出顶层并交还所有权；空栈返回空指针
+fn hub_layers_pop(st: HubLayerStack) -> Ptr:
+    when st.items == 0 || st.count <= 0:
+        return 0 as Ptr
+    st.count = st.count - 1
+    let l: Ptr = ptr_read_ptr(ptr_add(st.items, st.count * 8))
+    ptr_write_ptr(ptr_add(st.items, st.count * 8), 0 as Ptr)
+    when st.active >= st.count:
+        st.active = st.count - 1
+    return l
+
+fn hub_layers_get(st: HubLayerStack, i: I32) -> Ptr:
+    when st.items == 0 || i < 0 || i >= st.count:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add(st.items, i * 8))
+
+# 当前编辑层：无层可编返回空指针
+fn hub_layers_active(st: HubLayerStack) -> Ptr:
+    return hub_layers_get(st, st.active)
+
+# 当前编辑层的图像视图，直接当 gfx 目标用
+fn hub_layers_active_image(st: HubLayerStack) -> HubImage:
+    return hub_layer_image(hub_layers_active(st))
+
+# 切换当前编辑层：越界 -1，成功 0
+fn hub_layers_set_active(st: HubLayerStack, i: I32) -> I32:
+    when i < 0 || i >= st.count:
+        return -1
+    st.active = i
+    return 0
+# ----------------------------------------------------------------
+# 五、拍平：先清空画布，再自底向上 OVER
+# 清空是契约的一部分：flatten 的语义是「图层栈的全部内容」，留着画布旧像素
+# 就等于把上一帧混进结果，同样的栈叠不出同样的图。
+# 整层不透明度乘在源 alpha 上（src.a * opacity / 255），合成公式复用
+# hub_color_blend，与 hub_image_blit 保持同一条 alpha 语义。
+# 越界与负偏移裁的是**源区域**（不是画布），所以图层比画布大、或被推出边界都不报错。
+# ----------------------------------------------------------------
+
+fn hub_layers_flatten(st: HubLayerStack, canvas: HubImage):
+    when canvas.pixels.data == 0:
+        return
+    hub_image_clear(canvas)
+    let zi: I32 = 0
+    loop:
+        when zi >= st.count:
+            break
+        let l: Ptr = hub_layers_get(st, zi)
+        when l != 0:
+            when (l as HubLayer).visible != 0:
+                hub_layer_blend_onto(l, canvas)
+        zi = zi + 1
+
+# 单层 OVER 到画布：按该层的偏移与整层不透明度合成
+fn hub_layer_blend_onto(l: Ptr, canvas: HubImage):
+    let lay: HubLayer = l as HubLayer
+    let src: HubImage = lay.img
+    when src.pixels.data == 0:
+        return
+    let op: I32 = lay.opacity as I32
+    when op == 0:
+        return
+    let ox: I32 = lay.offset_x
+    let oy: I32 = lay.offset_y
+    let cw: I32 = canvas.width as I32
+    let ch: I32 = canvas.height as I32
+    let sw: I32 = src.width as I32
+    let sh: I32 = src.height as I32
+    let x0: I32 = 0 - ox
+    when x0 < 0:
+        x0 = 0
+    let x1: I32 = cw - ox
+    when x1 > sw:
+        x1 = sw
+    let y0: I32 = 0 - oy
+    when y0 < 0:
+        y0 = 0
+    let y1: I32 = ch - oy
+    when y1 > sh:
+        y1 = sh
+    when x0 >= x1 || y0 >= y1:
+        return
+    let y: I32 = y0
+    loop:
+        when y >= y1:
+            break
+        let x: I32 = x0
+        loop:
+            when x >= x1:
+                break
+            let c: HubColor = hub_image_pixel_color(src, x as U32, y as U32)
+            when c.a != 0 as U8:
+                when op < 255:
+                    c.a = ((c.a as I32) * op / 255) as U8
+                when c.a != 0 as U8:
+                    let tx: U32 = (x + ox) as U32
+                    let ty: U32 = (y + oy) as U32
+                    hub_image_set_pixel_color(canvas, tx, ty,
+                        hub_color_blend(c, hub_image_pixel_color(canvas, tx, ty)))
+            x = x + 1
+        y = y + 1

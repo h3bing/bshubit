@@ -1,0 +1,644 @@
+# ================================================================
+# @title: HubBn — 无符号大数算术（边界大端、内部 32 位 limb）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: RSA 需要的无符号大数：字节↔limb 装卸、比较、加减、乘法、Knuth D 带余除法、模乘、模幂。形状是「8 字节头 + 内联 limb」的一次性堆缓冲，容量固定、装不下就明说。TLS 1.2 RSA-KX 的公钥运算与 X.509 签名校验都落在这一层
+# @related: core.bs, L1-base/hub_ptr.bs, hub_crerr.bs, hub_rsa.bs
+# @ai_keywords: bigint, bignum, 大数, modexp, 模幂, divmod, knuth, limb, rsa, L4
+# @usage: a = hub_bn_new(64); hub_bn_from_be(a, bytes, n); hub_bn_modexp(a, e, m, out); hub_bn_to_be(out, o, k); hub_bn_free(a)
+# @complexity: high
+# ================================================================
+#
+# 七条写在这里而不是藏在实现里的判断：
+#
+# 1) 端序只出现在两个函数：`hub_bn_from_be` 与 `hub_bn_to_be`，各自逐字节展开、
+#    可以一眼核对。旧实现（G1 `rsa_encrypt`）在内部做 LE↔BE 反转再就地改回来，
+#    那是自研密码学头号 bug 源 —— 反转一旦发生两次以上，就没人说得清当前这份
+#    缓冲是哪种序。这里内部 limb 是本机 U32 存放、**永不对字节序负责**：limb 数组
+#    不出模块，出模块的一律是大端字节。
+# 2) 形状 = 一次分配的自描述缓冲：`[0..4)=容量(limb) | [4..8)=有效长度 | [8..)=limb`。
+#    不拆成「结构体 + 指针」两份，就少一个「结构体还活着、limb 已被 free」的窗口；
+#    也避免「读视图-改-写回」这一步 —— 按值取出视图的函数里最容易漏写回。
+# 3) limb 用 **32 位**而不是 64 位。BS 里 U32×U32→U64 是唯一零成本且不可能溢出的
+#    乘加组合：(β-1)² + (β-1) + (β-1) = β²-1 恰好装满 U64。64 位 limb 要 128 位乘积，
+#    就得手写 split/merge，那才是进位与端序错误的温床。
+# 4) 容量不足一律回 `CR_ERR_SIZE(-86)`，**绝不静默截断**。截断过的 RSA 密文比报错
+#    难查一百倍：它看着就是一条正常长度的密文。
+# 5) 除法只有 Knuth D 一条通路与一条单位除数快路。归一化（把除数最高 limb 顶到
+#    bit31）靠移位做到，于是「猜商」最多修正两次；不写「循环减去除数」那种看着最笨、
+#    实际会跑几亿次的实现。单位除数走快路还有个硬理由：一般通路里 `num / dtop` 的
+#    dtop 若不 ≥ 2^31，qhat 可以大到 2^64，修正循环就成了天坑。
+# 6) 别名口径写进签名而不是猜：**mul 的 out 不得与 a/b 同一块**（要先清零累加区），
+#    **divmod 的 q/r 不得与 a/d 同一块**（规范化就地推进 un），modexp 的 out 不得
+#    与 m 同一块。add/sub 允许 out 与入参重合（逐 limb 从前向后，读写同位）。
+#    需要"只要余数"就用 `hub_bn_mod`，它自己取商的工作区。
+# 7) 模幂用左到右平方乘，**不做 Montgomery、不做窗口、不做 CRT**。本层只会拿
+#    公钥指数（TLS 里 e=65537，17 位 ⇒ 约 34 次模乘）；Montgomery 要 n'、R²、常量
+#    时间三套东西，换来的只是本层用不上的吞吐。私钥侧的 2048 位指数运算永远不该
+#    发生在 agent 进程里 —— 它只验签、只加密 pre-master。
+#
+# 一切临时量在函数内自取自灭（`hub_bn_new` / `hub_bn_free`），不留全局池：
+# 一次模幂 alloc 三十几次 3KB 以下是白送的，而全局池就是跨连接串号的开始。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+
+const BN_HDR = 8                            # 头：容量 4 + 长度 4
+const BN_LIMB_BYTES = 4
+
+# β = 2^32 的相关常量。(1<<32)-1 这样写是因为 BS 的整型字面量按 I32 解析，
+# 4294967295 单独写不出来。
+const BN_LO32: U64 = ((1 as U64) << 32) - 1
+const BN_BETA: U64 = (1 as U64) << 32
+
+# ----------------------------------------------------------------
+# 一、形状访问（只有这几个函数知道字节偏移，别处一律走它们）
+# ----------------------------------------------------------------
+fn bn_cap(p: Ptr) -> I32:
+    return ptr_read_u32(p) as I32
+
+fn bn_len(p: Ptr) -> I32:
+    return ptr_read_u32(ptr_add(p, 4)) as I32
+
+fn bn_set_len(p: Ptr, n: I32):
+    ptr_write_u32(ptr_add(p, 4), n as U32)
+    return
+
+fn bn_limb(p: Ptr, i: I32) -> U64:
+    return ptr_read_u32(ptr_add(ptr_add(p, BN_HDR), i * BN_LIMB_BYTES)) as U64
+
+fn bn_put_limb(p: Ptr, i: I32, v: U64):
+    ptr_write_u32(ptr_add(ptr_add(p, BN_HDR), i * BN_LIMB_BYTES), v as U32)
+    return
+
+fn bn_max(a: I32, b: I32) -> I32:
+    when a >= b:
+        return a
+    return b
+
+# 零只有一种表示：len=1 且 limb0=0。比较与除法都省掉一类特判。
+fn bn_norm(p: Ptr):
+    let n: I32 = bn_len(p)
+    loop:
+        when n <= 1:
+            break
+        when bn_limb(p, n - 1) > 0:
+            break
+        n = n - 1
+    bn_set_len(p, n)
+    return
+
+fn hub_bn_is_zero(p: Ptr) -> I32:
+    when bn_len(p) == 1 && bn_limb(p, 0) == 0:
+        return 1
+    return 0
+
+# 第 i 位（0 = 最低位）；越界当 0
+fn bn_bit_at(p: Ptr, i: I32) -> I32:
+    when i / 32 >= bn_len(p):
+        return 0
+    return ((bn_limb(p, i / 32) >> (i % 32)) & 1) as I32
+
+# 最高非零 limb 的位长（0 值回 0）
+fn bn_top_bits(p: Ptr) -> I32:
+    let v: U64 = bn_limb(p, bn_len(p) - 1)
+    let b: I32 = 0
+    loop:
+        when v == 0:
+            break
+        v = v >> 1
+        b = b + 1
+    return b
+
+# ----------------------------------------------------------------
+# 二、建/销/装卸
+# ----------------------------------------------------------------
+fn hub_bn_new(cap: I32) -> Ptr:
+    when cap <= 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1, (BN_HDR + cap * BN_LIMB_BYTES) as U64)
+    when p == 0:
+        return 0 as Ptr
+    ptr_write_u32(p, cap as U32)
+    bn_set_len(p, 1)
+    return p
+
+fn hub_bn_free(p: Ptr):
+    when p == null:
+        return
+    ptr_free(p)
+    return
+
+fn hub_bn_zero(p: Ptr):
+    let i: I32 = 0
+    loop:
+        when i >= bn_cap(p):
+            break
+        bn_put_limb(p, i, 0)
+        i = i + 1
+    bn_set_len(p, 1)
+    return
+
+fn hub_bn_set_u32(p: Ptr, v: U32) -> I32:
+    when p == null || bn_cap(p) < 1:
+        return CR_ERR_SIZE
+    bn_put_limb(p, 0, v as U64)
+    let i: I32 = 1
+    loop:
+        when i >= bn_cap(p):
+            break
+        bn_put_limb(p, i, 0)
+        i = i + 1
+    bn_set_len(p, 1)
+    bn_norm(p)
+    return 0
+
+# 复制：dst 容量必须装得下 src 的有效长度
+fn hub_bn_copy(src: Ptr, dst: Ptr) -> I32:
+    when src == null || dst == null:
+        return CR_ERR_ARG
+    let n: I32 = bn_len(src)
+    when bn_cap(dst) < n:
+        return CR_ERR_SIZE
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        bn_put_limb(dst, i, bn_limb(src, i))
+        i = i + 1
+    loop:
+        when i >= bn_cap(dst):
+            break
+        bn_put_limb(dst, i, 0)
+        i = i + 1
+    bn_set_len(dst, n)
+    bn_norm(dst)
+    return 0
+
+# 大端字节 → 大数。容量口径按**字节数**（ceil(n/4)）而不是「非零长度」：
+# 否则一条恰好前导零多的密文会时好时坏。
+fn hub_bn_from_be(p: Ptr, b: Ptr, n: I32) -> I32:
+    when p == null || n < 0 || (b == null && n > 0):
+        return CR_ERR_ARG
+    let need: I32 = (n + 3) / 4
+    when need < 1:
+        need = 1
+    when bn_cap(p) < need:
+        return CR_ERR_SIZE
+    hub_bn_zero(p)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let byte: U64 = ptr_read_u8(ptr_add(b, n - 1 - i)) as U64
+        bn_put_limb(p, i / 4, bn_limb(p, i / 4) | (byte << ((i % 4) * 8)))
+        i = i + 1
+    bn_set_len(p, need)
+    bn_norm(p)
+    return 0
+
+# 大数 → 大端字节，定长 n 字节（左侧补零）。装不下回 -86，不截断。
+fn hub_bn_to_be(p: Ptr, out: Ptr, n: I32) -> I32:
+    when p == null || out == null || n < 0:
+        return CR_ERR_ARG
+    # 口径是"值装不装得下 n 字节"，不是"limb 数超没超"：按 limb 数判会让 15 字节的
+    # 缓冲静默丢掉最高一个字节，而截断过的密文正是要防的那一类（判断 4）。
+    when hub_bn_bits(p) > n * 8:
+        return CR_ERR_SIZE
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let byte: U64 = 0
+        when i / 4 < bn_len(p):
+            byte = (bn_limb(p, i / 4) >> ((i % 4) * 8)) & 255
+        ptr_write_u8(ptr_add(out, n - 1 - i), byte as U8)
+        i = i + 1
+    return 0
+
+# 位长（0 值回 0）
+fn hub_bn_bits(p: Ptr) -> I32:
+    when hub_bn_is_zero(p) == 1:
+        return 0
+    return (bn_len(p) - 1) * 32 + bn_top_bits(p)
+
+fn hub_bn_cmp(a: Ptr, b: Ptr) -> I32:
+    let na: I32 = bn_len(a)
+    let nb: I32 = bn_len(b)
+    when na != nb:
+        when na > nb:
+            return 1
+        return -1
+    let i: I32 = na - 1
+    loop:
+        when i < 0:
+            break
+        let x: U64 = bn_limb(a, i)
+        let y: U64 = bn_limb(b, i)
+        when x != y:
+            when x > y:
+                return 1
+            return -1
+        i = i - 1
+    return 0
+
+# ----------------------------------------------------------------
+# 三、加减（out 允许与 a/b 重合：逐 limb 从前向后，读写同位）
+# ----------------------------------------------------------------
+fn hub_bn_add(a: Ptr, b: Ptr, out: Ptr) -> I32:
+    when a == null || b == null || out == null:
+        return CR_ERR_ARG
+    let na: I32 = bn_len(a)
+    let nb: I32 = bn_len(b)
+    let n: I32 = bn_max(na, nb)
+    when bn_cap(out) < n + 1:
+        return CR_ERR_SIZE
+    let carry: U64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let x: U64 = 0
+        when i < na:
+            x = bn_limb(a, i)
+        let y: U64 = 0
+        when i < nb:
+            y = bn_limb(b, i)
+        let s: U64 = x + y + carry
+        bn_put_limb(out, i, s & BN_LO32)
+        carry = s >> 32
+        i = i + 1
+    bn_put_limb(out, i, carry)
+    bn_set_len(out, n + 1)
+    bn_norm(out)
+    return 0
+
+# 无符号减；要求 a >= b（回 -81 而不是绕回，因为「减出负数」在 RSA 填充里一定是缺陷）
+fn hub_bn_sub(a: Ptr, b: Ptr, out: Ptr) -> I32:
+    when a == null || b == null || out == null:
+        return CR_ERR_ARG
+    let na: I32 = bn_len(a)
+    let nb: I32 = bn_len(b)
+    when hub_bn_cmp(a, b) < 0:
+        return CR_ERR_ARG
+    when bn_cap(out) < na:
+        return CR_ERR_SIZE
+    let borrow: U64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= na:
+            break
+        let x: U64 = bn_limb(a, i)
+        let y: U64 = 0
+        when i < nb:
+            y = bn_limb(b, i)
+        let t: I64 = (x as I64) - (y as I64) - (borrow as I64)
+        borrow = 0 as U64
+        when t < 0:
+            t = t + (BN_BETA as I64)
+            borrow = 1 as U64
+        bn_put_limb(out, i, (t as U64) & BN_LO32)
+        i = i + 1
+    bn_set_len(out, na)
+    bn_norm(out)
+    return 0
+
+# ----------------------------------------------------------------
+# 四、乘法。out 不得与 a/b 同一块（判断 6）。
+#     每步都在 U64 里：a*b + out + carry <= (β-1)^2 + (β-1) + (β-1) = β^2-1，
+#     恰好装满而不回绕 —— 这就是判断 3 里「零成本且不可能溢出」的具体所在。
+# ----------------------------------------------------------------
+fn hub_bn_mul(a: Ptr, b: Ptr, out: Ptr) -> I32:
+    when a == null || b == null || out == null:
+        return CR_ERR_ARG
+    let na: I32 = bn_len(a)
+    let nb: I32 = bn_len(b)
+    when bn_cap(out) < na + nb:
+        return CR_ERR_SIZE
+    let i: I32 = 0
+    loop:
+        when i >= na + nb:
+            break
+        bn_put_limb(out, i, 0)
+        i = i + 1
+    i = 0
+    loop:
+        when i >= nb:
+            break
+        let bi: U64 = bn_limb(b, i)
+        let carry: U64 = 0
+        let j: I32 = 0
+        loop:
+            when j >= na:
+                break
+            let t: U64 = bn_limb(a, j) * bi + bn_limb(out, i + j) + carry
+            bn_put_limb(out, i + j, t & BN_LO32)
+            carry = t >> 32
+            j = j + 1
+        # 行尾的 carry 要**带进位一路加下去**：out[i+na] 上一行留下的值加上 carry
+        # 可以 ≥ β，直接 bn_put_limb 就把它当 U32 截掉了 —— 乘积少一个 β，且只在
+        # 高位非零的数上露出来（16×12 那种小向量恰好撞不到，模幂的 16 limb 乘积必撞）。
+        let k: I32 = i + na
+        loop:
+            when carry == 0:
+                break
+            let s: U64 = bn_limb(out, k) + carry
+            bn_put_limb(out, k, s & BN_LO32)
+            carry = s >> 32
+            k = k + 1
+        i = i + 1
+    bn_set_len(out, na + nb)
+    bn_norm(out)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、移位（只服务除法的规范化；bits ∈ [0,31]）
+#     inv = 32 - bits 一律是运行时变量，编译期移位 ≥ 位宽会被 E1018 拒。
+# ----------------------------------------------------------------
+fn bn_shiftl(src: Ptr, dst: Ptr, bits: I32) -> I32:
+    let ns: I32 = bn_len(src)
+    when bn_cap(dst) < ns + 1:
+        return CR_ERR_SIZE
+    let inv: I32 = 32 - bits
+    let carry: U64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= ns:
+            break
+        let v: U64 = bn_limb(src, i)
+        let w: U64 = ((v << bits) | carry) & BN_LO32
+        carry = v >> inv
+        bn_put_limb(dst, i, w)
+        i = i + 1
+    bn_put_limb(dst, i, carry)
+    bn_set_len(dst, ns + 1)
+    bn_norm(dst)
+    return 0
+
+fn bn_shiftr(src: Ptr, dst: Ptr, bits: I32) -> I32:
+    let ns: I32 = bn_len(src)
+    when bn_cap(dst) < ns:
+        return CR_ERR_SIZE
+    let inv: I32 = 32 - bits
+    # 右移时喂给低一位的是**本 limb 的低位**（bits 个），不是高位：写成 v >> inv
+    # 恰好只在 bits == 0 时对，而归一化里 bits == 0 是"除数最高 limb 本来就顶满"
+    # 那一种情形 —— 于是这类错只会在一部分除数上露出来。
+    let lowmask: U64 = ((1 as U64) << bits) - (1 as U64)
+    let carry: U64 = 0
+    let i: I32 = ns - 1
+    loop:
+        when i < 0:
+            break
+        let v: U64 = bn_limb(src, i)
+        bn_put_limb(dst, i, ((v >> bits) | (carry << inv)) & BN_LO32)
+        carry = v & lowmask
+        i = i - 1
+    bn_set_len(dst, ns)
+    bn_norm(dst)
+    return 0
+
+# ----------------------------------------------------------------
+# 六、带余除法：a = q*d + r，0 <= r < d
+#     容量口径：q 开 cap >= len(a)+1、r 开 cap >= len(d)+1 一定够。
+#     别名：q/r 不得与 a/d 同一块（判断 6）。
+# ----------------------------------------------------------------
+fn bn_div_small(a: Ptr, d: Ptr, q: Ptr, r: Ptr) -> I32:
+    let na: I32 = bn_len(a)
+    let d0: U64 = bn_limb(d, 0)
+    when bn_cap(q) < na:
+        return CR_ERR_SIZE
+    let rem: U64 = 0
+    let i: I32 = na - 1
+    loop:
+        when i < 0:
+            break
+        let cur: U64 = (rem << 32) | bn_limb(a, i)
+        let qi: U64 = bn_divrem64(cur, d0)
+        rem = cur - qi * d0
+        bn_put_limb(q, i, qi)
+        i = i - 1
+    bn_set_len(q, na)
+    bn_norm(q)
+    return hub_bn_set_u32(r, rem as U32)
+
+# 无符号 64/64 除法，只回商；余数由调用方按 `num - q*d` 取（q*d <= num < 2^64，
+# 不回绕）。**不用 BS 的 `/`**：编译期把 U64 的除法编成有符号除法
+# （`(long long)num / (long long)d`，见 bug.md §18.1），被除数 ≥ 2^63 时商就错。
+# Knuth 的 q̂ 一定撞得到 —— 归一化后 un[j+nd] 的 bit31 一置起来，
+# `(un[j+nd]<<32)|un[j+nd-1]` 就过了 2^63。逐位恢复法只用加减/移位/比较，且这里的
+# 除数恒为一个 32 位 limb（余数 < d < 2^32 ⇒ r<<1 不会溢出 U64）。
+fn bn_divrem64(num: U64, d: U64) -> U64:
+    let q: U64 = 0
+    let r: U64 = 0
+    let i: I32 = 63
+    loop:
+        when i < 0:
+            break
+        r = (r << 1) | ((num >> i) & 1)
+        when r >= d:
+            r = r - d
+            q = q | ((1 as U64) << i)
+        i = i - 1
+    return q
+
+# qh*dn 从 un[j..] 减掉；回 1 表示末位借位（调用方要把 dn 加回并商减一）
+#
+# 借位必须**并进乘积再拆**：prod = qh*d[i] + borrow。写成"先算 qh*d[i]，减完低位
+# 再另起一个 borrow"看着等价，其实 t = u - lo - borrow 最负到 -2β+2，而下面只做一次
+# +β —— 于是借位标志偶尔少算一个 β，商该修正时不修正。症状是商的高位全对、末尾一两
+# 位偏大且余数不再小于除数（4784 组随机除法对拍只在长商上露出来）。
+fn bn_submul(un: Ptr, j: I32, dn: Ptr, nd: I32, qh: U64) -> I32:
+    let borrow: U64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nd:
+            break
+        let prod: U64 = qh * bn_limb(dn, i) + borrow
+        let cur: I64 = (bn_limb(un, j + i) as I64) - ((prod & BN_LO32) as I64)
+        borrow = prod >> 32
+        when cur < 0:
+            cur = cur + (BN_BETA as I64)
+            borrow = borrow + (1 as U64)
+        bn_put_limb(un, j + i, (cur as U64) & BN_LO32)
+        i = i + 1
+    let top: I64 = (bn_limb(un, j + nd) as I64) - (borrow as I64)
+    when top < 0:
+        bn_put_limb(un, j + nd, ((top + (BN_BETA as I64)) as U64) & BN_LO32)
+        return 1
+    bn_put_limb(un, j + nd, (top as U64) & BN_LO32)
+    return 0
+
+fn bn_addback(un: Ptr, j: I32, dn: Ptr, nd: I32):
+    let carry: U64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nd:
+            break
+        let s: U64 = bn_limb(un, j + i) + bn_limb(dn, i) + carry
+        bn_put_limb(un, j + i, s & BN_LO32)
+        carry = s >> 32
+        i = i + 1
+    let s2: U64 = bn_limb(un, j + nd) + carry
+    bn_put_limb(un, j + nd, s2 & BN_LO32)
+    return
+
+fn bn_div_knuth(a: Ptr, d: Ptr, q: Ptr, r: Ptr) -> I32:
+    let na: I32 = bn_len(a)
+    let nd: I32 = bn_len(d)
+    let m: I32 = na - nd
+    when bn_cap(q) < m + 1:
+        return CR_ERR_SIZE
+    when bn_cap(r) < nd + 1:
+        return CR_ERR_SIZE
+    let un: Ptr = hub_bn_new(na + 1)
+    let dn: Ptr = hub_bn_new(nd + 1)
+    let tmp: Ptr = hub_bn_new(nd + 1)
+    when un == 0 || dn == 0 || tmp == 0:
+        hub_bn_free(un)
+        hub_bn_free(dn)
+        hub_bn_free(tmp)
+        return CR_ERR_ARG
+    # 归一化：除数最高 limb 顶到 bit31 ⇒ 商digit 的猜测最多修正两次
+    let sbits: I32 = 32 - bn_top_bits(d)
+    bn_shiftl(d, dn, sbits)
+    bn_shiftl(a, un, sbits)
+    let dtop: U64 = bn_limb(dn, nd - 1)
+    let d2: U64 = bn_limb(dn, nd - 2)
+    let j: I32 = m
+    loop:
+        when j < 0:
+            break
+        let num: U64 = (bn_limb(un, j + nd) << 32) | bn_limb(un, j + nd - 1)
+        let qh: U64 = bn_divrem64(num, dtop)
+        let rh: U64 = num - qh * dtop
+        loop:
+            # 不用 `qh < β && qh*d2 <= est`：&& 是否短路未定，而 qh ≥ β 时那个乘积
+            # 会回绕成一个"看着合法"的数。拆成两条判定，一次只测一件事。
+            let bad: I32 = 0
+            when qh >= BN_BETA:
+                bad = 1
+            else:
+                let est: U64 = (rh << 32) | bn_limb(un, j + nd - 2)
+                when qh * d2 > est:
+                    bad = 1
+            when bad == 0:
+                break
+            qh = qh - (1 as U64)
+            rh = rh + dtop
+            when rh >= BN_BETA:
+                break
+        when bn_submul(un, j, dn, nd, qh) == 1:
+            qh = qh - (1 as U64)
+            bn_addback(un, j, dn, nd)
+        bn_put_limb(q, j, qh)
+        j = j - 1
+    bn_set_len(q, m + 1)
+    bn_norm(q)
+    # 余数还带着归一化的左移（un[0..nd) = r << sbits），右移回去
+    let i: I32 = 0
+    loop:
+        when i >= nd:
+            break
+        bn_put_limb(tmp, i, bn_limb(un, i))
+        i = i + 1
+    bn_set_len(tmp, nd)
+    bn_norm(tmp)
+    let rc: I32 = bn_shiftr(tmp, r, sbits)
+    hub_bn_free(un)
+    hub_bn_free(dn)
+    hub_bn_free(tmp)
+    return rc
+
+fn hub_bn_divmod(a: Ptr, d: Ptr, q: Ptr, r: Ptr) -> I32:
+    when a == null || d == null || q == null || r == null:
+        return CR_ERR_ARG
+    when hub_bn_is_zero(d) == 1:
+        return CR_ERR_ARG
+    when hub_bn_cmp(a, d) < 0:
+        let rc0: I32 = hub_bn_set_u32(q, 0 as U32)
+        when rc0 != 0:
+            return rc0
+        return hub_bn_copy(a, r)
+    when bn_len(d) == 1:
+        return bn_div_small(a, d, q, r)
+    return bn_div_knuth(a, d, q, r)
+
+# 只要余数：自己取商的工作区，out 不得与 a 同一块
+fn hub_bn_mod(a: Ptr, m: Ptr, out: Ptr) -> I32:
+    let qq: Ptr = hub_bn_new(bn_cap(a) + 1)
+    when qq == 0:
+        return CR_ERR_ARG
+    let rc: I32 = hub_bn_divmod(a, m, qq, out)
+    hub_bn_free(qq)
+    return rc
+
+# ----------------------------------------------------------------
+# 七、模乘与模幂
+# ----------------------------------------------------------------
+fn hub_bn_modmul(a: Ptr, b: Ptr, m: Ptr, out: Ptr) -> I32:
+    when a == null || b == null || m == null || out == null:
+        return CR_ERR_ARG
+    when hub_bn_is_zero(m) == 1:
+        return CR_ERR_ARG
+    let np: I32 = bn_len(a) + bn_len(b) + 1
+    let prod: Ptr = hub_bn_new(np)
+    let qq: Ptr = hub_bn_new(np)
+    let rr: Ptr = hub_bn_new(bn_len(m) + 1)
+    when prod == 0 || qq == 0 || rr == 0:
+        hub_bn_free(prod)
+        hub_bn_free(qq)
+        hub_bn_free(rr)
+        return CR_ERR_ARG
+    let rc: I32 = hub_bn_mul(a, b, prod)
+    when rc == 0:
+        rc = hub_bn_divmod(prod, m, qq, rr)
+    when rc == 0:
+        rc = hub_bn_copy(rr, out)
+    hub_bn_free(prod)
+    hub_bn_free(qq)
+    hub_bn_free(rr)
+    return rc
+
+# 左到右平方乘。base 先取模（允许 base >= m）；结尾再约一次，保证 out < m 这条
+# 不变式在 e == 0、m == 1 这类边界上也成立。out 不得与 m 同一块。
+fn hub_bn_modexp(base: Ptr, e: Ptr, m: Ptr, out: Ptr) -> I32:
+    when base == null || e == null || m == null || out == null:
+        return CR_ERR_ARG
+    when hub_bn_is_zero(m) == 1:
+        return CR_ERR_ARG
+    let nm: I32 = bn_len(m) + 1
+    let acc: Ptr = hub_bn_new(nm)
+    let nxt: Ptr = hub_bn_new(nm)
+    let br: Ptr = hub_bn_new(nm)
+    let bq: Ptr = hub_bn_new(bn_len(base) + 1)
+    when acc == 0 || nxt == 0 || br == 0 || bq == 0:
+        hub_bn_free(acc)
+        hub_bn_free(nxt)
+        hub_bn_free(br)
+        hub_bn_free(bq)
+        return CR_ERR_ARG
+    let rc: I32 = hub_bn_divmod(base, m, bq, br)
+    when rc == 0:
+        rc = hub_bn_set_u32(acc, 1 as U32)
+    let i: I32 = hub_bn_bits(e) - 1
+    loop:
+        when rc != 0 || i < 0:
+            break
+        rc = hub_bn_modmul(acc, acc, m, nxt)
+        when rc == 0:
+            rc = hub_bn_copy(nxt, acc)
+        let bit: I32 = bn_bit_at(e, i)
+        when rc == 0 && bit == 1:
+            rc = hub_bn_modmul(acc, br, m, nxt)
+        when rc == 0 && bit == 1:
+            rc = hub_bn_copy(nxt, acc)
+        i = i - 1
+    when rc == 0:
+        rc = hub_bn_mod(acc, m, out)
+    hub_bn_free(acc)
+    hub_bn_free(nxt)
+    hub_bn_free(br)
+    hub_bn_free(bq)
+    return rc

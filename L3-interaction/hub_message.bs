@@ -1,0 +1,297 @@
+# ================================================================
+# @title: HubMessage — 消息
+# @layer: L3-interaction
+# @category: interaction
+# @description: L3 交互层的统一消息载体：LSP 消息映射、ACP 协议、RPC 均构建于本结构之上
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ref.bs
+# @ai_keywords: hub, message, 消息, 交互, L3
+# @usage: msg = hub_message_create(MSG_RPC, payload) 后经 correlation_id 配对响应
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_ref.bs"
+import "L1-base/hub_fn.bs"
+
+# ----------------------------------------------------------------
+# 一、消息类型常量（HubMessage.mtype 取值）
+# ----------------------------------------------------------------
+
+const MSG_EVENT: U16 = 1    # 单向事件
+const MSG_COMMAND: U16 = 2   # 命令
+const MSG_RPC: U16 = 3    # 请求（需响应）
+const MSG_REPLY: U16 = 4    # 响应（correlation_id 对应请求）
+
+# LSP 映射保留段（见第十二章）
+const MSG_INIT: U16 = 10   # initialize
+const MSG_OPEN: U16 = 11   # didOpen
+const MSG_CHANGE: U16 = 12   # didChange
+const MSG_CLOSE: U16 = 13   # exit
+
+# ACP 保留段（见第十二章）
+const MSG_ACP: U16 = 20   # ACP 协议消息
+
+# ----------------------------------------------------------------
+# 二、优先级与状态
+# ----------------------------------------------------------------
+
+const HUB_PRI_LOW: U8 = 0
+const HUB_PRI_NORMAL: U8 = 1
+const HUB_PRI_HIGH: U8 = 2
+const HUB_PRI_URGENT: U8 = 3
+
+const HUB_MSG_PENDING: U8 = 0   # 待处理
+const HUB_MSG_OK: U8 = 1   # 处理成功
+const HUB_MSG_ERROR: U8 = 2   # 处理失败
+
+# ----------------------------------------------------------------
+# 三、布局（确定性：字段大小固定、偏移显式）
+# ----------------------------------------------------------------
+
+view HubMessage:
+    header: HubHeader @ 0    # type = HUB_MESSAGE
+    id:             U32 @ 32   # 消息唯一标识
+    mtype:          U16 @ 36   # 消息类型：MSG_* 常量
+    priority:       U8  @ 38   # 优先级：HUB_PRI_*
+    status:         U8  @ 39   # 处理状态：HUB_MSG_*
+    timestamp:      U64 @ 40   # 创建时间戳（毫秒）
+    source:         Ptr @ 48   # 来源标识（SAL string）
+    target:         Ptr @ 56   # 目标标识（SAL string）
+    correlation_id: U32 @ 64   # 关联消息 id：响应指向请求
+    payload:        Ptr @ 72   # 载荷（任意 Hub，引用计数持有）
+    next:           Ptr @ 80   # 链表下一消息
+
+const HUB_MESSAGE_SIZE = 88
+
+# 全局消息 id 发放器：进程内自增，归零绕开（0 保留表示未设置）
+let HUB_MSG_NEXT_ID: I64 = 1 as I64
+
+# ----------------------------------------------------------------
+# 四、生命周期
+# ----------------------------------------------------------------
+
+# 创建消息：自动发放 id 与时间戳；载荷经 hub_ref 持有（可为空）
+fn hub_message_create(mtype: U16, payload: Ptr) -> HubMessage:
+    let m: HubMessage
+    m.header = hub_header_create(HUB_MESSAGE, HUB_MESSAGE_SIZE as U32)
+    m.id = HUB_MSG_NEXT_ID as U32
+    HUB_MSG_NEXT_ID = HUB_MSG_NEXT_ID + 1
+    m.mtype = mtype
+    m.priority = HUB_PRI_NORMAL
+    m.status = HUB_MSG_PENDING
+    m.timestamp = 0 as U64
+    m.source = null
+    m.target = null
+    m.correlation_id = 0 as U32
+    m.payload = hub_ref(payload)
+    m.next = null
+    return m
+
+# 释放消息：载荷经 hub_unref 归还引用；归零释放由载荷领域层回调完成
+# ops 语义同 hub_unref 的 HubReleaseFn 载体；载荷为空时跳过；零载体表示无领域释放器
+fn hub_message_free(m: HubMessage, ops: HubReleaseFn):
+    when m.payload != 0:
+        hub_unref(m.payload, ops)
+
+# 构造响应消息：自动携带原消息 id 作为 correlation_id
+# 算法：响应与请求经 correlation_id 配对，支持并发多请求
+fn hub_message_reply(req: HubMessage, payload: Ptr) -> HubMessage:
+    let r: HubMessage = hub_message_create(MSG_REPLY, payload)
+    r.correlation_id = req.id
+    r.status = HUB_MSG_OK
+    return r
+
+# 链表追加：沿 next 走到尾节点后挂接；空链返回新节点指针
+# 节点必须是堆单元（与 find/free 等 Ptr 形态 API 一致）；视图参数会在返回时失效，禁止取址入链
+fn hub_message_push(head: Ptr, m: Ptr) -> Ptr:
+    when m == 0:
+        return head
+    when head == 0:
+        return m
+    let cur: Ptr = head
+    loop:
+        let nx: Ptr = *(ptr_add(cur, 80) as *Ptr)
+        when nx == 0:
+            break
+        cur = nx
+    *(ptr_add(cur, 80) as *Ptr) = m
+    return head
+
+# 按消息类型过滤链表，返回首个命中消息；未命中返回空指针
+fn hub_message_find_type(head: Ptr, mtype: U16) -> Ptr:
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            return null
+        when *(ptr_add(cur, 36) as *U16) == mtype:
+            return cur
+        cur = *(ptr_add(cur, 80) as *Ptr)
+    return null
+# ----------------------------------------------------------------
+# 五、扩展操作
+# ----------------------------------------------------------------
+# 设置消息优先级
+fn hub_message_set_priority(m: HubMessage, pri: U8):
+    m.priority = pri
+# 获取消息优先级
+fn hub_message_priority(m: HubMessage) -> U8:
+    return m.priority
+# 校验消息合法性：头部有效、类型已知、载荷非空或允许空
+fn hub_message_is_valid(m: HubMessage) -> Bool:
+    when hub_header_is_valid(m.header) == false:
+        return false
+    when m.mtype == 0:
+        return false
+    return true
+# 获取消息载荷指针
+fn hub_message_payload(m: HubMessage) -> Ptr:
+    return m.payload
+# 设置消息载荷
+fn hub_message_set_payload(m: HubMessage, p: Ptr):
+    m.payload = p
+# 设置消息关联ID
+fn hub_message_set_corr_id(m: HubMessage, corr: U32):
+    m.correlation_id = corr
+# 获取消息关联ID
+fn hub_message_corr_id(m: HubMessage) -> U32:
+    return m.correlation_id
+# 清空消息队列（释放所有节点，供链表使用）
+fn hub_message_clear(head: Ptr) -> Ptr:
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            return null
+        let next: Ptr = *(ptr_add(cur, 80) as *Ptr)
+        ptr_free(cur)
+        cur = next
+    return null
+# ----------------------------------------------------------------
+# 六、消息池
+# ----------------------------------------------------------------
+# 全局消息池：复用已释放的消息对象，减少分配/释放开销
+let HUB_MSG_POOL_HEAD: Ptr = null
+let HUB_MSG_POOL_COUNT: I32 = 0
+const HUB_MSG_POOL_MAX: U8 = 64
+# 从池中取消息；池空则新建
+fn hub_message_pool_get(mtype: U16, payload: Ptr) -> HubMessage:
+    when HUB_MSG_POOL_HEAD != 0:
+        let m: Ptr = HUB_MSG_POOL_HEAD
+        HUB_MSG_POOL_HEAD = *(ptr_add(m, 80) as *Ptr)
+        HUB_MSG_POOL_COUNT = HUB_MSG_POOL_COUNT - 1
+        let msg: HubMessage = *(m as *HubMessage)
+        msg.mtype = mtype
+        msg.payload = payload
+        msg.status = HUB_MSG_PENDING
+        return msg
+    return hub_message_create(mtype, payload)
+# 释放消息到池中复用（池满则直接释放）
+fn hub_message_pool_put(m: HubMessage):
+    when HUB_MSG_POOL_COUNT >= HUB_MSG_POOL_MAX:
+        let norel: HubReleaseFn
+        hub_message_free(m, norel)
+        return
+    let p: Ptr = ptr_alloc(HUB_MESSAGE_SIZE as U64)
+    *(p as *HubMessage) = m
+    *(ptr_add(p, 80) as *Ptr) = HUB_MSG_POOL_HEAD
+    HUB_MSG_POOL_HEAD = p
+    HUB_MSG_POOL_COUNT = HUB_MSG_POOL_COUNT + 1
+
+# ----------------------------------------------------------------
+# 五、消息路由与过滤
+# ----------------------------------------------------------------
+
+# 消息路由表：按消息类型分发到不同处理器
+view HubMessageRouter:
+    header:   HubHeader @ 0    # type = HUB_MESSAGE
+    routes:   Ptr @ 32         # 路由条目数组（每项 MsgRouteSlot，16 字节）
+    count:    U32 @ 40         # 已注册路由数
+    cap:      U32 @ 44         # 容量
+
+const HUB_MESSAGE_ROUTER_SIZE = 48
+
+# 路由条目：类型判别 + 类型化 handler 槽（§6.6.1）
+view MsgRouteSlot:
+    mtype:   U16 @ 0
+    handler: fn(Ptr) -> Ptr @ 8
+
+# 创建消息路由器
+fn hub_message_router_create(cap: I32) -> HubMessageRouter:
+    let r: HubMessageRouter
+    r.header = hub_header_create(HUB_MESSAGE as U16, HUB_MESSAGE_ROUTER_SIZE as U32)
+    r.routes = ptr_calloc(cap as U64, 16 as U64)
+    r.count = 0 as U32
+    r.cap = cap as U32
+    return r
+
+# 注册路由：将消息类型映射到处理器（handler 传具名函数）
+fn hub_message_route_add(r: HubMessageRouter, mtype: U16, handler: fn(Ptr) -> Ptr) -> I32:
+    when r.count >= r.cap:
+        return -1
+    let slot: Ptr = ptr_add(r.routes, r.count as I32 * 16)
+    let s: MsgRouteSlot = *(slot as *MsgRouteSlot)
+    s.mtype = mtype
+    s.handler = handler
+    *(slot as *MsgRouteSlot) = s
+    r.count = r.count + 1
+    return r.count as I32
+
+# 按消息类型查找路由条目；未命中返回空槽（handler == 0）
+fn hub_message_route_find(r: HubMessageRouter, mtype: U16) -> MsgRouteSlot:
+    let out: MsgRouteSlot
+    let i: I32 = 0
+    loop:
+        when i >= r.count as I32:
+            return out
+        let slot: Ptr = ptr_add(r.routes, i * 16)
+        when ptr_read_u16(slot) == mtype:
+            return *(slot as *MsgRouteSlot)
+        i = i + 1
+    return out
+
+# 路由分发：命中类型且处理器非空则调用，返回处理器结果；否则空
+fn hub_message_route_dispatch(r: HubMessageRouter, mtype: U16, msg: Ptr) -> Ptr:
+    let s: MsgRouteSlot = hub_message_route_find(r, mtype)
+    when s.handler == 0:
+        return 0 as Ptr
+    return s.handler(msg)
+
+# 消息过滤器：回调返回 true 放行，false 拦截
+# 回调签名: fn filter(msg: Ptr) -> Bool
+fn hub_message_filter(msg: HubMessage, filter_fn: fn(Ptr) -> Bool) -> Bool:
+    when filter_fn == 0:
+        return true
+    return filter_fn(msg as Ptr)
+
+# 消息转换：将消息从一种类型转换为另一种
+# 返回新消息；转换失败返回空
+fn hub_message_convert(msg: HubMessage, new_type: U16, convert_fn: fn(Ptr) -> Ptr) -> HubMessage:
+    when convert_fn == 0:
+        return hub_message_create(new_type, 0 as Ptr)
+    return convert_fn(msg as Ptr) as HubMessage
+
+# 消息序列化：将消息序列化为字节数组写入 out_buf
+# 返回写入的字节数
+fn hub_message_serialize(msg: HubMessage, out_buf: Ptr, buf_size: U32) -> U32:
+    when out_buf == 0 || buf_size < 20:
+        return 0 as U32
+    ptr_write_u32(out_buf, msg.id)
+    ptr_write_u16(ptr_add(out_buf, 4), msg.mtype)
+    ptr_write_u8(ptr_add(out_buf, 6), msg.priority)
+    ptr_write_u32(ptr_add(out_buf, 8), msg.correlation_id)
+    return 12 as U32
+
+# 消息反序列化：从字节数组恢复消息
+fn hub_message_deserialize(buf: Ptr, buf_size: U32) -> HubMessage:
+    when buf == 0 || buf_size < 12:
+        return hub_message_create(0 as U16, 0 as Ptr)
+    let id: U32 = ptr_read_u32(buf)
+    let mtype: U16 = ptr_read_u16(ptr_add(buf, 4))
+    let priority: U8 = ptr_read_u8(ptr_add(buf, 6))
+    let corr_id: U32 = ptr_read_u32(ptr_add(buf, 8))
+    let msg: HubMessage = hub_message_create(mtype, 0 as Ptr)
+    msg.id = id
+    msg.priority = priority
+    msg.correlation_id = corr_id
+    return msg

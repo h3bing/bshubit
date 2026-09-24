@@ -1,0 +1,471 @@
+# ================================================================
+# @title: HubGcm — AES-256-GCM（NIST SP 800-38D）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: AES-256-GCM 的加解密与认证标签：GHASH 走 GF(2^128) 逐位乘、IV 支持 12 字节快通道与任意长慢通道、标签恒定 16 字节、校验用定长时间比较。TLS 1.2 套件 0x009D 的记录层就是这一层
+# @related: L4-domain/crypto/hub_aes.bs, L4-domain/crypto/hub_crerr.bs, tls_prf.bs
+# @ai_keywords: gcm, ghash, aead, 认证加密, aes256, 计数器, 标签, tag, nonce, 流式, L4
+# @usage: hub_gcm_seal(key, iv, 12, aad, alen, pt, n, ct, tag) -> rc；流式则 new/set_iv/aad/encrypt/tag/free
+# @complexity: high
+# ================================================================
+#
+# 六条写在这里而不是藏在实现里的判断：
+#
+# 1) GHASH 用**逐位**乘（128 次一判定），不用 4 位查表。表法要 16 张 256 字节的
+#    预计算表，且表内容由 H 决定 —— H 一变就得重建表，重建漏一次就是"跨连接串号"
+#    级别的错。逐位慢几倍但零状态、零构造；密码学的门禁是逐字节相等而非吞吐。
+# 2) 位序按 SP 800-38D §6.3 的**反射**约定：字节 0 的最高位是多项式的 x^127 项，
+#    右移时从字节 0 的最高位一侧异或 0xE1。这一处是整个 GCM 最容易"自洽地错"的
+#    地方 —— 位序搞反之后仍然是一个合法的域乘，只是和所有人都对不上，而且没人报错。
+#    所以门禁里必须有非零、非对称的明文（g3/g4），位序一反就散。
+# 3) J0 与计数器分开存，且计数器**由已喂字节数推出**而不是维护一个游标：
+#    第 g 组的低 32 位 = be32(J0,12) + 1 + g。游标写法的坑是它把"块边界"记在自己
+#    身上，一旦允许分段喂入，两段的边界各算各的，密钥流就会错位重复使用。
+# 4) 残块一律挂在 ctx 的 apart/dpart 上，**只有段尾与出标签时才补零**。这是
+#    "分段喂入 == 一次性喂入"的唯一保证，也是 stream 门禁存在的理由：每次调用
+#    各自补零的实现，单看每一步都自洽，合起来与所有人和不上。
+# 5) 计数器低 32 位不允许回绕（SP 800-38D §6.3 的明文上限）。这里不静默回绕：
+#    回绕即密钥流重用，是 GCM 最致命的失效模式，宁可回 CR_ERR_STATE。上限用
+#    (1<<32)-1 表达，因为 BS 的整型字面量按 I32 解析，写不出 4294967295。
+# 6) 标签比较走定长时间。早退比较把"第几个字节开始不符"泄漏成时间差，正是填充
+#    oracle 要的比特；16 字节全比完再判一次。
+#
+# 标签长度固定 16 字节：TLS 1.2 的 AEAD 套件只用 128 位标签。允许短标签要另外定义
+# "截断到几字节、强度怎么算"，那不属于本层。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_aes.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+
+const GCM_BLOCK = 16
+const GCM_TAG_BYTES = 16
+const GCM_FAST_IV = 12
+const GCM_CTR_PREFIX = 12                       # J0 前 12 字节固定，只有末 4 字节随块号走
+# 残块缓冲 20 字节：[0..16) 存残块，[16..20) 存其中的有效字节数。计数与缓冲同址
+# 存放，gcm_absorb 就只认一个指针参数，不存在"两份状态各说各话"的坑。
+const GCM_PART_BYTES = 20
+
+view HubGcmCtx:
+    aes:   Ptr @ 0      # -> HubAesCtx（自带轮密钥，不与别处共享）
+    h:     Ptr @ 8      # -> 16 字节 GHASH 子钥 H = E_K(0^128)
+    acc:   Ptr @ 16     # -> 16 字节 GHASH 累加器
+    j0:    Ptr @ 24     # -> 16 字节初始计数器（标签掩码用 E_K(J0)）
+    cb:    Ptr @ 32     # -> 16 字节计数器工作块（每组现推，不跨组携带状态）
+    ks:    Ptr @ 40     # -> 16 字节当前组的密钥流
+    tmp:   Ptr @ 48     # -> 16 字节域乘的工作区
+    apart: Ptr @ 56     # -> 20 字节 AAD 残块
+    dpart: Ptr @ 64     # -> 20 字节密文残块
+    alen:  U64 @ 72     # 已喂 AAD 字节数
+    dlen:  U64 @ 80     # 已喂明/密文字节数
+    fin:   U8  @ 88     # 1 = 已出标签
+    aadon: U8  @ 89     # 1 = 还在 AAD 段（出过标签或开喂数据后为 0）
+
+const GCM_CTX_SIZE = 96
+
+fn hub_gcm_new(key: Ptr) -> Ptr:
+    when key == null:
+        return 0 as Ptr
+    let ctx: Ptr = ptr_calloc(1, GCM_CTX_SIZE as U64)
+    when ctx == 0:
+        return 0 as Ptr
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    v.aes = hub_aes256_new(key)
+    v.h = ptr_calloc(1, GCM_BLOCK as U64)
+    v.acc = ptr_calloc(1, GCM_BLOCK as U64)
+    v.j0 = ptr_calloc(1, GCM_BLOCK as U64)
+    v.cb = ptr_calloc(1, GCM_BLOCK as U64)
+    v.ks = ptr_calloc(1, GCM_BLOCK as U64)
+    v.tmp = ptr_calloc(1, GCM_BLOCK as U64)
+    v.apart = ptr_calloc(1, GCM_PART_BYTES as U64)
+    v.dpart = ptr_calloc(1, GCM_PART_BYTES as U64)
+    *(ctx as *HubGcmCtx) = v
+    let ok: I32 = 1
+    when v.aes == 0 || v.h == 0 || v.acc == 0 || v.j0 == 0 || v.cb == 0:
+        ok = 0
+    when v.ks == 0 || v.tmp == 0 || v.apart == 0 || v.dpart == 0:
+        ok = 0
+    when ok == 0:
+        hub_gcm_free(ctx)
+        return 0 as Ptr
+    let zero: Ptr = ptr_calloc(1, GCM_BLOCK as U64)
+    when hub_aes256_encrypt_block(v.aes, zero, v.h) != 0:
+        ptr_free(zero)
+        hub_gcm_free(ctx)
+        return 0 as Ptr
+    ptr_free(zero)
+    return ctx
+
+fn hub_gcm_free(ctx: Ptr):
+    when ctx == null:
+        return
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    when v.aes != 0:
+        hub_aes256_free(v.aes)
+    when v.h != 0:
+        ptr_free(v.h)
+    when v.acc != 0:
+        ptr_free(v.acc)
+    when v.j0 != 0:
+        ptr_free(v.j0)
+    when v.cb != 0:
+        ptr_free(v.cb)
+    when v.ks != 0:
+        ptr_free(v.ks)
+    when v.tmp != 0:
+        ptr_free(v.tmp)
+    when v.apart != 0:
+        ptr_free(v.apart)
+    when v.dpart != 0:
+        ptr_free(v.dpart)
+    ptr_free(ctx)
+    return
+
+# ----------------------------------------------------------------
+# 一、大端 32/64 位装卸（本模块唯一的字节口径：一切多字节值都按网络序）
+# ----------------------------------------------------------------
+fn gcm_be32(p: Ptr, off: I32) -> U32:
+    let a: U32 = ptr_read_u8(ptr_add(p, off)) as U32
+    let b: U32 = ptr_read_u8(ptr_add(p, off + 1)) as U32
+    let c: U32 = ptr_read_u8(ptr_add(p, off + 2)) as U32
+    let d: U32 = ptr_read_u8(ptr_add(p, off + 3)) as U32
+    return (a << 24) | (b << 16) | (c << 8) | d
+
+fn gcm_put_be32(p: Ptr, off: I32, v: U32):
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            break
+        let sh: U32 = ((3 - i) * 8) as U32
+        ptr_write_u8(ptr_add(p, off + i), ((v >> sh) & 255) as U8)
+        i = i + 1
+    return
+
+fn gcm_be64(p: Ptr, off: I32) -> U64:
+    let v: U64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        v = (v << 8) | (ptr_read_u8(ptr_add(p, off + i)) as U64)
+        i = i + 1
+    return v
+
+fn gcm_put_be64(p: Ptr, off: I32, v: U64):
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        let sh: U64 = ((7 - i) * 8) as U64
+        ptr_write_u8(ptr_add(p, off + i), ((v >> sh) & 255) as U8)
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 二、GF(2^128) 乘法（SP 800-38D Algorithm 1）
+#     约简多项式 x^128 + x^7 + x^2 + x + 1 ⇒ 右移溢出时异或 0xe1 << 120
+# ----------------------------------------------------------------
+fn gcm_gf_mul(x: Ptr, y: Ptr, out: Ptr):
+    let zh: U64 = 0
+    let zl: U64 = 0
+    let vh: U64 = gcm_be64(y, 0)
+    let vl: U64 = gcm_be64(y, 8)
+    let i: I32 = 0
+    loop:
+        when i >= 128:
+            break
+        let wb: I32 = ptr_read_u8(ptr_add(x, i / 8)) as I32
+        when ((wb >> (7 - (i % 8))) & 1) == 1:
+            zh = zh ^ vh
+            zl = zl ^ vl
+        let lsb: U64 = vl & 1
+        vl = (vl >> 1) | ((vh & 1) << 63)
+        vh = vh >> 1
+        when lsb == 1:
+            vh = vh ^ ((225 as U64) << 56)      # 0xe1 落在最高字节
+        i = i + 1
+    gcm_put_be64(out, 0, zh)
+    gcm_put_be64(out, 8, zl)
+    return
+
+fn gcm_ghash_block(ctx: Ptr, block: Ptr):
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    let i: I32 = 0
+    loop:
+        when i >= GCM_BLOCK:
+            break
+        ptr_write_u8(ptr_add(v.tmp, i), ((ptr_read_u8(ptr_add(v.acc, i)) as I32) ^ (ptr_read_u8(ptr_add(block, i)) as I32)) as U8)
+        i = i + 1
+    gcm_gf_mul(v.tmp, v.h, v.acc)
+    return
+
+# ----------------------------------------------------------------
+# 三、残块通道：凑满一块吞一块，残块留着；只有 flush 才补零
+# ----------------------------------------------------------------
+fn gcm_part_cnt(part: Ptr) -> Ptr:
+    return ptr_add(part, GCM_BLOCK)
+
+fn gcm_absorb(ctx: Ptr, part: Ptr, p: Ptr, n: I32):
+    let cnt: Ptr = gcm_part_cnt(part)
+    let done: I32 = 0
+    loop:
+        when done >= n:
+            break
+        let c: I32 = ptr_read_u32(cnt) as I32
+        let take: I32 = GCM_BLOCK - c
+        when take > (n - done):
+            take = n - done
+        let i: I32 = 0
+        loop:
+            when i >= take:
+                break
+            ptr_write_u8(ptr_add(part, c + i), ptr_read_u8(ptr_add(p, done + i)) as U8)
+            i = i + 1
+        when c + take == GCM_BLOCK:
+            ptr_write_u32(cnt, 0 as U32)
+            gcm_ghash_block(ctx, part)
+        else:
+            ptr_write_u32(cnt, (c + take) as U32)
+        done = done + take
+    return
+
+fn gcm_part_flush(ctx: Ptr, part: Ptr):
+    let cnt: Ptr = gcm_part_cnt(part)
+    let c: I32 = ptr_read_u32(cnt) as I32
+    when c == 0:
+        return
+    let i: I32 = c
+    loop:
+        when i >= GCM_BLOCK:
+            break
+        ptr_write_u8(ptr_add(part, i), 0 as U8)
+        i = i + 1
+    ptr_write_u32(cnt, 0 as U32)
+    gcm_ghash_block(ctx, part)
+    return
+
+fn gcm_zero_acc(ctx: Ptr):
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    let i: I32 = 0
+    loop:
+        when i >= GCM_BLOCK:
+            break
+        ptr_write_u8(ptr_add(v.acc, i), 0 as U8)
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 四、J0：12 字节 IV 走快通道，其余走 GHASH 慢通道
+# ----------------------------------------------------------------
+fn hub_gcm_set_iv(ctx: Ptr, iv: Ptr, ivlen: I32) -> I32:
+    when ctx == null || iv == null || ivlen <= 0:
+        return CR_ERR_ARG
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    when v.aes == 0 || v.h == 0 || v.apart == 0:
+        return CR_ERR_ARG
+    ptr_write_u32(gcm_part_cnt(v.apart), 0 as U32)
+    ptr_write_u32(gcm_part_cnt(v.dpart), 0 as U32)
+    gcm_zero_acc(ctx)
+    v.alen = 0 as U64
+    v.dlen = 0 as U64
+    v.fin = 0 as U8
+    v.aadon = 1 as U8
+    when ivlen == GCM_FAST_IV:
+        ptr_memcpy(v.j0, iv, GCM_FAST_IV as U64)
+        gcm_put_be32(v.j0, 12, 1 as U32)
+    else:
+        # 慢通道：J0 = GHASH(IV || zeros || 0^64 || [len(IV) 的比特数]_64)。
+        # gcm_absorb + flush 已经把末块补零补够了，这里**不能**再补一块 ——
+        # 旧写法多补的那一块正是 8 字节 IV 对不上的原因之一。
+        gcm_absorb(ctx, v.apart, iv, ivlen)
+        gcm_part_flush(ctx, v.apart)
+        # apart 已被 flush 清空，借它的前 16 字节当长度块（全零 + 末尾 8 字节长度）
+        let i: I32 = 0
+        loop:
+            when i >= GCM_BLOCK:
+                break
+            ptr_write_u8(ptr_add(v.apart, i), 0 as U8)
+            i = i + 1
+        # 长度块是**比特**数（×8，不是 ×64）：这里的 ×64 会让 8/16 字节 IV 两条
+        # 慢通道向量同时散掉，而快通道全绿 —— 因为快通道根本不经过这一段。
+        gcm_put_be64(v.apart, 8, (ivlen as U64) * 8)
+        gcm_ghash_block(ctx, v.apart)
+        ptr_memcpy(v.j0, v.acc, GCM_BLOCK as U64)
+        gcm_zero_acc(ctx)
+    *(ctx as *HubGcmCtx) = v
+    return 0
+
+# ----------------------------------------------------------------
+# 五、AAD 段（record 层一次给全，但口径按流式：可以先零段再数据段）
+# ----------------------------------------------------------------
+fn hub_gcm_aad(ctx: Ptr, p: Ptr, n: I32) -> I32:
+    when ctx == null || n < 0 || (p == null && n > 0):
+        return CR_ERR_ARG
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    when v.fin == 1 || v.aadon == 0:
+        return CR_ERR_STATE
+    when n == 0:
+        return 0
+    gcm_absorb(ctx, v.apart, p, n)
+    v.alen = v.alen + (n as U64)
+    *(ctx as *HubGcmCtx) = v
+    return 0
+
+# 第 g 组（0 起）的密钥流：计数器 = J0 前 12 字节 || be32(base + 1 + g)，低 32 位禁止回绕
+fn gcm_fill_ks(ctx: Ptr, g: U64) -> I32:
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    let limit: U64 = ((1 as U64) << 32) - 1
+    let ctr: U64 = (gcm_be32(v.j0, GCM_CTR_PREFIX) as U64) + 1 + g
+    when ctr > limit:
+        return CR_ERR_STATE
+    ptr_memcpy(v.cb, v.j0, GCM_CTR_PREFIX as U64)
+    gcm_put_be32(v.cb, GCM_CTR_PREFIX, ctr as U32)
+    return hub_aes256_encrypt_block(v.aes, v.cb, v.ks)
+
+# ----------------------------------------------------------------
+# 六、加/解密：同一条 CTR 通道，GHASH 一律吃密文
+# ----------------------------------------------------------------
+fn hub_gcm_encrypt(ctx: Ptr, pt: Ptr, n: I32, ct: Ptr) -> I32:
+    return gcm_crypt(ctx, pt, ct, n, 1)
+
+fn hub_gcm_decrypt(ctx: Ptr, ct: Ptr, n: I32, pt: Ptr) -> I32:
+    return gcm_crypt(ctx, ct, pt, n, 0)
+
+fn gcm_crypt(ctx: Ptr, src: Ptr, dst: Ptr, n: I32, enc: I32) -> I32:
+    when ctx == null || n < 0 || (src == null && n > 0) || dst == null:
+        return CR_ERR_ARG
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    when v.aes == 0 || v.ks == 0 || v.dpart == 0:
+        return CR_ERR_ARG
+    when v.fin == 1:
+        return CR_ERR_STATE
+    when v.aadon == 1:
+        gcm_part_flush(ctx, v.apart)
+        v.aadon = 0 as U8
+    when n == 0:
+        *(ctx as *HubGcmCtx) = v
+        return 0
+    let part: Ptr = v.dpart
+    let cnt: Ptr = gcm_part_cnt(part)
+    let done: I32 = 0
+    let rc: I32 = 0
+    loop:
+        when done >= n:
+            break
+        let c: I32 = ptr_read_u32(cnt) as I32
+        when c == 0:
+            rc = gcm_fill_ks(ctx, v.dlen / GCM_BLOCK)
+        when rc != 0:
+            break
+        let take: I32 = GCM_BLOCK - c
+        when take > (n - done):
+            take = n - done
+        let i: I32 = 0
+        loop:
+            when i >= take:
+                break
+            let sb: I32 = ptr_read_u8(ptr_add(src, done + i)) as I32
+            let ob: I32 = sb ^ (ptr_read_u8(ptr_add(v.ks, c + i)) as I32)
+            ptr_write_u8(ptr_add(dst, done + i), ob as U8)
+            # 残块攒的必须是密文：加密时是输出，解密时输入本身就是密文
+            when enc == 1:
+                ptr_write_u8(ptr_add(part, c + i), ob as U8)
+            else:
+                ptr_write_u8(ptr_add(part, c + i), sb as U8)
+            i = i + 1
+        when c + take == GCM_BLOCK:
+            ptr_write_u32(cnt, 0 as U32)
+            gcm_ghash_block(ctx, part)
+        else:
+            ptr_write_u32(cnt, (c + take) as U32)
+        v.dlen = v.dlen + (take as U64)
+        done = done + take
+    *(ctx as *HubGcmCtx) = v
+    return rc
+
+# ----------------------------------------------------------------
+# 七、标签：out = GHASH(A || C || lenblk) xor E_K(J0)
+# ----------------------------------------------------------------
+fn hub_gcm_tag(ctx: Ptr, tag: Ptr) -> I32:
+    when ctx == null || tag == null:
+        return CR_ERR_ARG
+    let v: HubGcmCtx = *(ctx as *HubGcmCtx)
+    when v.aes == 0:
+        return CR_ERR_ARG
+    when v.fin == 1:
+        return CR_ERR_STATE
+    when v.aadon == 1:
+        gcm_part_flush(ctx, v.apart)
+        v.aadon = 0 as U8
+    gcm_part_flush(ctx, v.dpart)
+    let lenb: Ptr = ptr_calloc(1, GCM_BLOCK as U64)
+    gcm_put_be64(lenb, 0, v.alen * 8)
+    gcm_put_be64(lenb, 8, v.dlen * 8)
+    gcm_ghash_block(ctx, lenb)
+    ptr_free(lenb)
+    let s0: Ptr = ptr_calloc(1, GCM_BLOCK as U64)
+    let rc: I32 = hub_aes256_encrypt_block(v.aes, v.j0, s0)
+    when rc == 0:
+        let i: I32 = 0
+        loop:
+            when i >= GCM_TAG_BYTES:
+                break
+            ptr_write_u8(ptr_add(tag, i), ((ptr_read_u8(ptr_add(v.acc, i)) as I32) ^ (ptr_read_u8(ptr_add(s0, i)) as I32)) as U8)
+            i = i + 1
+        v.fin = 1 as U8
+        *(ctx as *HubGcmCtx) = v
+    ptr_free(s0)
+    return rc
+
+# 定长时间比较：16 字节全比完再判
+fn hub_gcm_verify(ctx: Ptr, tag: Ptr) -> I32:
+    when ctx == null || tag == null:
+        return CR_ERR_ARG
+    let want: Ptr = ptr_calloc(1, GCM_TAG_BYTES as U64)
+    let rc: I32 = hub_gcm_tag(ctx, want)
+    when rc != 0:
+        ptr_free(want)
+        return rc
+    let diff: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= GCM_TAG_BYTES:
+            break
+        diff = diff | ((ptr_read_u8(ptr_add(want, i)) as I32) ^ (ptr_read_u8(ptr_add(tag, i)) as I32))
+        i = i + 1
+    ptr_free(want)
+    when diff != 0:
+        return CR_ERR_AUTH
+    return 0
+
+# ----------------------------------------------------------------
+# 八、一次性封装（record 层一条记录一次给全）
+# ----------------------------------------------------------------
+fn hub_gcm_seal(key: Ptr, iv: Ptr, ivlen: I32, aad: Ptr, alen: I32, pt: Ptr, plen: I32, ct: Ptr, tag: Ptr) -> I32:
+    let c: Ptr = hub_gcm_new(key)
+    when c == 0:
+        return CR_ERR_ARG
+    let rc: I32 = hub_gcm_set_iv(c, iv, ivlen)
+    when rc == 0:
+        rc = hub_gcm_aad(c, aad, alen)
+    when rc == 0:
+        rc = hub_gcm_encrypt(c, pt, plen, ct)
+    when rc == 0:
+        rc = hub_gcm_tag(c, tag)
+    hub_gcm_free(c)
+    return rc
+
+fn hub_gcm_open(key: Ptr, iv: Ptr, ivlen: I32, aad: Ptr, alen: I32, ct: Ptr, clen: I32, pt: Ptr, tag: Ptr) -> I32:
+    let c: Ptr = hub_gcm_new(key)
+    when c == 0:
+        return CR_ERR_ARG
+    let rc: I32 = hub_gcm_set_iv(c, iv, ivlen)
+    when rc == 0:
+        rc = hub_gcm_aad(c, aad, alen)
+    when rc == 0:
+        rc = hub_gcm_decrypt(c, ct, clen, pt)
+    when rc == 0:
+        rc = hub_gcm_verify(c, tag)
+    hub_gcm_free(c)
+    return rc

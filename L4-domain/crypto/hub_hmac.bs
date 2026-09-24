@@ -1,0 +1,209 @@
+# ================================================================
+# @title: HubHmac — HMAC（RFC 2104）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 以 hub_sha2 为内核的 HMAC-SHA256 / HMAC-SHA384：显式上下文、密钥只规约一次、内层喂数据外层出摘要。TLS 1.2 的 PRF 与 record 层完整性都建立在这一层上
+# @related: L4-domain/crypto/hub_sha2.bs
+# @ai_keywords: hmac, mac, 消息认证码, rfc2104, sha256, sha384, L4
+# @usage: hub_hmac_oneshot(SHA2_ALG_384, key, klen, msg, mlen, out) -> rc；out 需 dsize 字节
+# @complexity: medium
+# ================================================================
+#
+# 设计判断
+# 1. 两个子上下文而不是一：内层要一路喂消息，外层只吃「内层摘要」这一个短块。
+#    合并成一个上下文就得把消息缓存下来，长消息时是白扔的内存。外层在 set_key
+#    与 reset 时就把 opad 块喂进去，final 只剩「压内层摘要 + 出摘要」两步。
+# 2. 密钥只在 set_key 规约一次（超长→先摘要），原始 keyblk 留在上下文里；
+#    hub_hmac_reset 重放 ipad/opad 而不再碰密钥，所以同一条密钥可以签很多消息。
+# 3. 空密钥合法（RFC 2104 口径：等同全零块）。不把 klen==0 当错误，否则调用方
+#    要为「空」再写一条分支，反而更容易漏。
+# 4. 状态机与 hub_sha2 一致：final 之后 fin 置位，再喂数据回 CR_ERR_STATE，
+#    必须显式 reset。半死不活的上下文比明确的失败难查得多。
+# 5. tmp 区 128 字节一物两用：内层摘要最多 48，ipad/opad 临时块最多 128，
+#    取大者；再开一块缓冲区纯属浪费。
+#
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+
+const HMAC_IPAD = 0x36
+const HMAC_OPAD = 0x5c
+# tmp 一物两用：既中转 48 字节内层摘要，也临时摆一块 ipad/opad（最长 128 字节）
+const HMAC_TMP_BYTES = 128
+
+view HubHmacCtx:
+    alg:    U8  @ 0      # SHA2_ALG_*
+    bsize:  U8  @ 1      # 分组字节：64 / 128
+    dsize:  U8  @ 2      # 摘要字节：32 / 48
+    fin:    U8  @ 3      # 1 = 已出摘要
+    keyed:  U8  @ 4      # 1 = 已 set_key 且 ipad/opad 已就位
+    keyblk: Ptr @ 8      # -> bsize 字节：规约后的密钥块
+    ic:     Ptr @ 16     # -> 内层 hub_sha2 上下文
+    oc:     Ptr @ 24     # -> 外层 hub_sha2 上下文
+    tmp:    Ptr @ 32     # -> 64 字节：内层摘要的中转
+
+const HMAC_CTX_SIZE = 40
+
+# 建新上下文：算法只认 sha2 那两档，任何一块没alloc成功就整串回滚
+fn hub_hmac_new(alg: U8) -> Ptr:
+    when hub_sha2_dsize(alg) == 0:
+        return 0 as Ptr
+    let ctx: Ptr = ptr_calloc(1, HMAC_CTX_SIZE as U64)
+    when ctx == 0:
+        return 0 as Ptr
+    let v: HubHmacCtx = *(ctx as *HubHmacCtx)
+    v.alg = alg
+    v.bsize = hub_sha2_bsize(alg) as U8
+    v.dsize = hub_sha2_dsize(alg) as U8
+    v.keyblk = ptr_calloc(hub_sha2_bsize(alg) as U64, 1)
+    v.tmp = ptr_calloc(HMAC_TMP_BYTES as U64, 1)
+    v.ic = hub_sha2_new(alg)
+    v.oc = hub_sha2_new(alg)
+    when v.keyblk == 0 || v.tmp == 0 || v.ic == 0 || v.oc == 0:
+        when v.keyblk != 0:
+            ptr_free(v.keyblk)
+        when v.tmp != 0:
+            ptr_free(v.tmp)
+        when v.ic != 0:
+            hub_sha2_free(v.ic)
+        when v.oc != 0:
+            hub_sha2_free(v.oc)
+        ptr_free(ctx)
+        return 0 as Ptr
+    *(ctx as *HubHmacCtx) = v
+    return ctx
+
+fn hub_hmac_free(ctx: Ptr):
+    when ctx == 0:
+        return
+    let v: HubHmacCtx = *(ctx as *HubHmacCtx)
+    when v.keyblk != 0:
+        ptr_free(v.keyblk)
+    when v.tmp != 0:
+        ptr_free(v.tmp)
+    when v.ic != 0:
+        hub_sha2_free(v.ic)
+    when v.oc != 0:
+        hub_sha2_free(v.oc)
+    ptr_free(ctx)
+    return
+
+# 把 ipad/opad 各喂一次进两个子上下文：reset 与 set_key 共用
+fn hmac_apply_pads(ctx: Ptr) -> I32:
+    let v: HubHmacCtx = *(ctx as *HubHmacCtx)
+    let bs: I32 = v.bsize as I32
+    let pad: I32 = 0
+    loop:
+        when pad >= bs:
+            break
+        ptr_write_u8(ptr_add(v.tmp, pad), (ptr_read_u8(ptr_add(v.keyblk, pad)) ^ HMAC_IPAD) as U8)
+        pad = pad + 1
+    let rc: I32 = hub_sha2_update(v.ic, v.tmp, bs)
+    when rc != 0:
+        return rc
+    pad = 0
+    loop:
+        when pad >= bs:
+            break
+        ptr_write_u8(ptr_add(v.tmp, pad), (ptr_read_u8(ptr_add(v.keyblk, pad)) ^ HMAC_OPAD) as U8)
+        pad = pad + 1
+    rc = hub_sha2_update(v.oc, v.tmp, bs)
+    when rc != 0:
+        return rc
+    v.keyed = 1 as U8
+    *(ctx as *HubHmacCtx) = v
+    return 0
+
+# 规约密钥：超长先摘要，不足补零，然后放两对 ipad/opad
+fn hub_hmac_set_key(ctx: Ptr, key: Ptr, klen: I32) -> I32:
+    when ctx == 0:
+        return CR_ERR_ARG
+    when klen < 0 || (klen > 0 && key == 0):
+        return CR_ERR_ARG
+    let v: HubHmacCtx = *(ctx as *HubHmacCtx)
+    when v.fin == 1:
+        return CR_ERR_STATE
+    let bs: I32 = v.bsize as I32
+    ptr_memset(v.keyblk, 0, bs as U64)
+    when klen > bs:
+        let rc: I32 = hub_sha2_oneshot(v.alg, key, klen, v.keyblk)
+        when rc != 0:
+            return rc
+    else when klen > 0:
+        ptr_memcpy(v.keyblk, key, klen as U64)
+    when hub_sha2_reset(v.ic) != 0:
+        return CR_ERR_STATE
+    when hub_sha2_reset(v.oc) != 0:
+        return CR_ERR_STATE
+    v.keyed = 0 as U8
+    *(ctx as *HubHmacCtx) = v
+    return hmac_apply_pads(ctx)
+
+# 复用：子上下文回到「刚吃完 ipad/opad 块」的状态，密钥不动
+fn hub_hmac_reset(ctx: Ptr) -> I32:
+    when ctx == 0:
+        return CR_ERR_ARG
+    let v: HubHmacCtx = *(ctx as *HubHmacCtx)
+    when v.keyed == 0:
+        return CR_ERR_KEY
+    when hub_sha2_reset(v.ic) != 0 || hub_sha2_reset(v.oc) != 0:
+        return CR_ERR_STATE
+    v.fin = 0 as U8
+    v.keyed = 0 as U8
+    *(ctx as *HubHmacCtx) = v
+    return hmac_apply_pads(ctx)
+
+# 只喂内层：外层在 final 才吃那一个摘要块
+fn hub_hmac_update(ctx: Ptr, data: Ptr, len: I32) -> I32:
+    when ctx == 0:
+        return CR_ERR_ARG
+    let v: HubHmacCtx = *(ctx as *HubHmacCtx)
+    when v.keyed == 0:
+        return CR_ERR_KEY
+    when v.fin == 1:
+        return CR_ERR_STATE
+    return hub_sha2_update(v.ic, data, len)
+
+fn hub_hmac_final(ctx: Ptr, out: Ptr) -> I32:
+    when ctx == 0 || out == 0:
+        return CR_ERR_ARG
+    let v: HubHmacCtx = *(ctx as *HubHmacCtx)
+    when v.keyed == 0:
+        return CR_ERR_KEY
+    when v.fin == 1:
+        return CR_ERR_STATE
+    let ds: I32 = v.dsize as I32
+    when hub_sha2_final(v.ic, v.tmp) != 0:
+        return CR_ERR_STATE
+    when hub_sha2_update(v.oc, v.tmp, ds) != 0:
+        return CR_ERR_STATE
+    when hub_sha2_final(v.oc, out) != 0:
+        return CR_ERR_STATE
+    v.fin = 1 as U8
+    *(ctx as *HubHmacCtx) = v
+    return 0
+
+fn hub_hmac_dsize(alg: U8) -> I32:
+    return hub_sha2_dsize(alg)
+
+# 一次性算完：out 至少 dsize 字节；不留调用方要回收的东西
+fn hub_hmac_oneshot(alg: U8, key: Ptr, klen: I32, data: Ptr, dlen: I32, out: Ptr) -> I32:
+    when out == 0:
+        return CR_ERR_ARG
+    when hub_sha2_dsize(alg) == 0:
+        return CR_ERR_ARG
+    let ctx: Ptr = hub_hmac_new(alg)
+    when ctx == 0:
+        return CR_ERR_TABLE
+    let rc: I32 = hub_hmac_set_key(ctx, key, klen)
+    when rc == 0:
+        rc = hub_hmac_update(ctx, data, dlen)
+    when rc == 0:
+        rc = hub_hmac_final(ctx, out)
+    hub_hmac_free(ctx)
+    when rc != 0:
+        return rc
+    return 0

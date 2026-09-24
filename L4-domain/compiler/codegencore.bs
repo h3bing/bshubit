@@ -1,0 +1,2626 @@
+# ================================================================
+# @title: bs-codegen-core — ByteStream 代码生成内核（C99 文本产出）
+# @layer: L4-domain/compiler
+# @category: compiler
+# @description: bootcompiler 代码生成层的 .bs 复刻内核：out/pre 双流缓冲 + SAL 字符串
+#   生命周期跟踪 + 表达式/语句/视图/函数生成器 + 常量折叠/DCE + 头与前向声明，
+#   与 bootcompiler/compiler.c codegen 段逐字节同构（--emit-c 交叉验证契约）；
+#   语义/语法/词法核心经 semacore.bs 复用，main 壳在 codegen.bs
+# @related: L4-domain/compiler/semacore.bs, bootcompiler/compiler.c
+# @ai_keywords: codegen, 代码生成, C99, bootstrap, 自举, tcc, SAL
+# ================================================================
+# ================================================================
+import "L4-domain/compiler/semacore.bs"
+
+# ----------------------------------------------------------------
+# 〇、全局状态（对应 compiler.c codegen 段的全部文件级 static）
+# ----------------------------------------------------------------
+
+let CG_OUT: Ptr = 0 as Ptr       # out_buf
+let CG_SIZE: I32 = 0
+let CG_CAP: I32 = 0
+let CG_LEVEL: I32 = 0            # out_level
+
+let CG_PRE: Ptr = 0 as Ptr       # pre_buf（语句级提升声明缓冲）
+let CG_PSIZE: I32 = 0
+let CG_PCAP: I32 = 0
+
+let CG_TMP: I32 = 0              # tmp_counter
+let CG_SALD: I32 = 0             # sal_depth
+const CG_SALMAX = 64
+const CG_SALOWN = 256
+let CG_SALC: Ptr = 0 as Ptr      # sal_counts[64] (i32)
+let CG_SALO: Ptr = 0 as Ptr      # sal_owned[64][256] (ptr 展平)
+
+let CG_VPN: Ptr = 0 as Ptr       # view_param_names[32]
+let CG_VPC: I32 = 0
+let CG_CURRT: Ptr = 0 as Ptr     # current_fn_ret_bs
+let CG_CURRTV: I32 = 0           # current_fn_ret_is_view
+let CG_VRT: Ptr = 0 as Ptr       # view_ret_target（0 = NULL）
+let CG_VRTR: I32 = 1             # view_ret_target_ref
+let CG_VARF: Ptr = 0 as Ptr      # g_variadic_fns[256]
+let CG_VARFC: I32 = 0
+let CG_GFN: Ptr = 0 as Ptr       # generated_fns[512]
+let CG_GFN_N: I32 = 0
+let CG_MAN: Ptr = 0 as Ptr       # bscc_mangled_buf[128]
+
+# constant_fold 值覆写（C 直接改写 token.value/lexeme；这里用平行数组，
+# 哨兵 CG_LXS != 0 表示该节点的词素与整数值均已被折叠结果替换）
+let CG_LV: Ptr = 0 as Ptr        # I64 值（u64 槽）
+let CG_LXS: Ptr = 0 as Ptr       # 十进制词素串（ptr 槽）
+
+let CG_NOARENA: I32 = 0
+# JIT 产物模式（compile_pipe jit 阶段置 1）：main 用 hub_arena_init_nx
+# （不注册 atexit, 镜像卸载后无悬垂处理器）, 并追加 bs_jit_entry 包装：
+# 调 main 后显式 hub_arena_reset, JIT 进程内运行零泄漏。
+let CG_JIT: I32 = 0
+
+fn cg_init() -> Void:
+    ptr_free(CG_OUT)
+    ptr_free(CG_PRE)
+    ptr_free(CG_SCRATCHC)
+    ptr_free(CG_SALC)
+    ptr_free(CG_SALO)
+    ptr_free(CG_VPN)
+    ptr_free(CG_VFS_FN2)
+    ptr_free(CG_VFS_FT)
+    ptr_free(CG_VFS_OFF)
+    ptr_free(CG_VFS_KIND)
+    ptr_free(CG_VFS_GSZ)
+    ptr_free(CG_VFS_MEMC)
+    ptr_free(CG_VFS_MEM)
+    ptr_free(CG_VARF)
+    ptr_free(CG_GFN)
+    ptr_free(CG_MAN)
+    ptr_free(CG_LV)
+    ptr_free(CG_LXS)
+    CG_CAP = 4096
+    CG_OUT = ptr_calloc(CG_CAP as U64, 1)
+    CG_SIZE = 0
+    CG_PRE = ptr_calloc(1, 1)
+    CG_SCRATCHC = ptr_calloc(2, 1)
+    CG_PSIZE = 0
+    CG_PCAP = 0
+    CG_LEVEL = 0
+    CG_TMP = 0
+    CG_SALD = 0
+    CG_SALC = ptr_calloc(CG_SALMAX as U64, 4)
+    CG_SALO = ptr_calloc((CG_SALMAX * CG_SALOWN) as U64, 8)
+    CG_VPN = ptr_calloc(32, 8)
+    CG_VFS_FN2 = ptr_calloc(128, 8)
+    CG_VFS_FT = ptr_calloc(128, 8)
+    CG_VFS_OFF = ptr_calloc(128, 4)
+    CG_VFS_KIND = ptr_calloc(128, 4)
+    CG_VFS_GSZ = ptr_calloc(128, 4)
+    CG_VFS_MEMC = ptr_calloc(128, 4)
+    CG_VFS_MEM = ptr_calloc((128 * 8) as U64, 8)
+    CG_VPC = 0
+    CG_CURRT = 0 as Ptr
+    CG_CURRTV = 0
+    CG_VRT = 0 as Ptr
+    CG_VRTR = 1
+    CG_VARF = ptr_calloc(256, 8)
+    CG_VARFC = 0
+    CG_GFN = ptr_calloc(512, 8)
+    CG_GFN_N = 0
+    CG_MAN = ptr_calloc(128, 1)
+    let nn: I32 = ND_N + 16
+    CG_LV = ptr_calloc(nn as U64, 8)
+    CG_LXS = ptr_calloc(nn as U64, 8)
+
+# ----------------------------------------------------------------
+# 一、输出缓冲原语（对应 out_* / pre_* 家族）
+# ----------------------------------------------------------------
+
+fn cg_ens(n: I32) -> Void:
+    when CG_SIZE + n >= CG_CAP:
+        let nc: I32 = CG_CAP * 2
+        when nc < CG_SIZE + n:
+            nc = CG_SIZE + n + 1
+        let np: Ptr = ptr_calloc(nc as U64, 1)
+        ptr_memcpy(np, CG_OUT, CG_SIZE as U64)
+        ptr_free(CG_OUT)
+        CG_OUT = np
+        CG_CAP = nc
+
+fn cg_ap(s: Ptr) -> Void:
+    when s == 0:
+        return
+    let l: I32 = hub_strlen(s)
+    cg_ens(l + 1)
+    ptr_memcpy(ptr_add(CG_OUT, CG_SIZE), s, l as U64)
+    CG_SIZE = CG_SIZE + l
+    ptr_write_u8(ptr_add(CG_OUT, CG_SIZE), 0 as U8)
+
+fn cg_af(s: Ptr) -> Void:      # hub_format 结果直存追加
+    cg_ap(s as Ptr)
+
+fn cg_trunc(n: I32) -> Void:
+    CG_SIZE = n
+    ptr_write_u8(ptr_add(CG_OUT, n), 0 as U8)
+
+fn cg_indent() -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= CG_LEVEL:
+            break
+        cg_ap("    " as Ptr)
+        i = i + 1
+
+fn cg_pap(s: Ptr) -> Void:
+    when s == 0:
+        return
+    let l: I32 = hub_strlen(s)
+    when CG_PSIZE + l + 1 >= CG_PCAP:
+        let nc: I32 = CG_PCAP * 2
+        when nc < CG_PSIZE + l + 1:
+            nc = CG_PSIZE + l + 2
+        let np: Ptr = ptr_calloc(nc as U64, 1)
+        ptr_memcpy(np, CG_PRE, CG_PSIZE as U64)
+        ptr_free(CG_PRE)
+        CG_PRE = np
+        CG_PCAP = nc
+    ptr_memcpy(ptr_add(CG_PRE, CG_PSIZE), s, l as U64)
+    CG_PSIZE = CG_PSIZE + l
+    ptr_write_u8(ptr_add(CG_PRE, CG_PSIZE), 0 as U8)
+
+fn cg_pinsert_at(off: I32) -> Void:
+    when CG_PSIZE == 0:
+        return
+    let tl: I32 = CG_SIZE - off
+    let t: Ptr = ptr_calloc((tl + 1) as U64, 1)
+    ptr_memcpy(t, ptr_add(CG_OUT, off), tl as U64)
+    cg_trunc(off)
+    cg_ap(CG_PRE)
+    cg_ap(t)
+    ptr_free(t)
+    CG_PSIZE = 0
+    ptr_write_u8(CG_PRE, 0 as U8)
+
+fn cg_ind_str() -> Ptr:        # 当前缩进的空格串（对应 %*s, out_level*4, ""）
+    let b: Ptr = sm_palloc(CG_LEVEL * 4 + 1)
+    let i: I32 = 0
+    loop:
+        when i >= CG_LEVEL * 4:
+            break
+        ptr_write_u8(ptr_add(b, i), 32 as U8)
+        i = i + 1
+    ptr_write_u8(ptr_add(b, i), 0 as U8)
+    return b
+
+# 截取 s[from..to) 为稳定串（对应 C 的 memcpy+snprintf 片段拷贝）
+fn cg_sub(s: Ptr, from: I32, to: I32) -> Ptr:
+    let n: I32 = to - from
+    when n < 0:
+        n = 0
+    let b: Ptr = sm_palloc(n + 1)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(b, i), sm_hay(s, from + i) as U8)
+        i = i + 1
+    ptr_write_u8(ptr_add(b, n), 0 as U8)
+    return b
+
+# ----------------------------------------------------------------
+# 二、SAL（String Automatic Lifetime）—— 逐函数镜像 C sal_*
+# ----------------------------------------------------------------
+
+fn cg_sal_init() -> Void:
+    CG_SALD = 0
+
+fn cg_sal_push() -> Void:
+    when CG_SALD < CG_SALMAX - 1:
+        CG_SALD = CG_SALD + 1
+        nd_set(CG_SALC, CG_SALD, 0)
+
+fn cg_sal_add(name: Ptr) -> Void:
+    when CG_SALD <= 0 || CG_SALD >= CG_SALMAX:
+        return
+    let c: I32 = nd_get(CG_SALC, CG_SALD)
+    when c >= CG_SALOWN:
+        return
+    sm_us(CG_SALO, CG_SALD * CG_SALOWN + c, name)
+    nd_set(CG_SALC, CG_SALD, c + 1)
+
+fn cg_sal_remove(name: Ptr) -> Void:
+    when name == 0 || CG_SALD <= 0:
+        return
+    let d: I32 = 1
+    loop:
+        when d > CG_SALD:
+            break
+        let c: I32 = nd_get(CG_SALC, d)
+        let i: I32 = 0
+        let hit: Bool = false
+        loop:
+            when i >= c:
+                break
+            let p: Ptr = sm_ug(CG_SALO, d * CG_SALOWN + i)
+            when p != 0 && sm_streq(p, name):
+                let j: I32 = i
+                loop:
+                    when j >= c - 1:
+                        break
+                    sm_us(CG_SALO, d * CG_SALOWN + j, sm_ug(CG_SALO, d * CG_SALOWN + j + 1))
+                    j = j + 1
+                nd_set(CG_SALC, d, c - 1)
+                hit = true
+                break
+            i = i + 1
+        when hit:
+            return
+        d = d + 1
+
+fn cg_sal_is_owned(name: Ptr) -> Bool:
+    when name == 0 || CG_SALD <= 0:
+        return false
+    let d: I32 = 1
+    loop:
+        when d > CG_SALD:
+            return false
+        let c: I32 = nd_get(CG_SALC, d)
+        let i: I32 = 0
+        loop:
+            when i >= c:
+                break
+            let p: Ptr = sm_ug(CG_SALO, d * CG_SALOWN + i)
+            when p != 0 && sm_streq(p, name):
+                return true
+            i = i + 1
+        d = d + 1
+    return false
+
+fn cg_is_borrow_ret(fn: Ptr) -> Bool:
+    when fn == 0:
+        return false
+    when sm_streq(fn, "hub_argv") || sm_streq(fn, "hub_getenv") || sm_streq(fn, "hub_stderr"):
+        return true
+    return false
+
+# sal_is_heap_string(expr 节点)
+fn cg_sal_heap_str(e: I32) -> Bool:
+    when e < 0:
+        return false
+    let k: I32 = cg_k(e)
+    when k == K_LITERAL_EXPR && cg_tt(e) == T_STRING:
+        return false
+    when k == K_IDENT_EXPR:
+        return false
+    when k == K_CALL_EXPR:
+        when cg_cc(e) >= 1:
+            let f: I32 = cg_c(e, 0)
+            when cg_k(f) == K_IDENT_EXPR:
+                let fnn: Ptr = cg_lex(f)
+                when sm_streq(fnn, "concat") || sm_streq(fnn, "str_concat"):
+                    return true
+                when cg_is_borrow_ret(fnn):
+                    return false
+            let ta: Ptr = cg_ta(e)
+            when ta != 0 && cg_isstr(ta):
+                return true
+        return false
+    when k == K_BINARY_EXPR && cg_tt(e) == T_PLUS:
+        let ta2: Ptr = cg_ta(e)
+        when ta2 != 0 && cg_isstr(ta2):
+            return true
+    return false
+
+fn cg_sal_pop_free() -> Void:
+    when CG_SALD <= 0:
+        return
+    let c: I32 = nd_get(CG_SALC, CG_SALD)
+    let i: I32 = 0
+    loop:
+        when i >= c:
+            break
+        let name: Ptr = sm_ug(CG_SALO, CG_SALD * CG_SALOWN + i)
+        when name != 0:
+            cg_indent()
+            cg_af(hub_format("if (%s) { hub_free((Ptr)%s); %s = (string)0; }\n" as Ptr,
+                             name, name, name))
+        i = i + 1
+    nd_set(CG_SALC, CG_SALD, 0)
+
+fn cg_sal_rmv_expr(e: I32) -> Void:
+    when e < 0:
+        return
+    let k: I32 = cg_k(e)
+    when k == K_IDENT_EXPR:
+        let nm: Ptr = cg_lex(e)
+        when cg_sal_is_owned(nm):
+            cg_sal_remove(nm)
+        return
+    when k == K_TYPE_CAST:
+        when cg_cc(e) >= 1:
+            cg_sal_rmv_expr(cg_c(e, 0))
+        return
+    when k == K_UNARY_EXPR:
+        when cg_cc(e) >= 1:
+            cg_sal_rmv_expr(cg_c(e, 0))
+        return
+    when k == K_BINARY_EXPR:
+        let i: I32 = 0
+        loop:
+            when i >= cg_cc(e):
+                break
+            cg_sal_rmv_expr(cg_c(e, i))
+            i = i + 1
+        return
+    when k == K_FIELD_ACCESS || k == K_DEREF_EXPR || k == K_BORROW_EXPR:
+        when cg_cc(e) >= 1:
+            cg_sal_rmv_expr(cg_c(e, 0))
+        return
+
+fn cg_sal_pop() -> Void:
+    cg_sal_pop_free()
+    when CG_SALD > 0:
+        CG_SALD = CG_SALD - 1
+
+# ----------------------------------------------------------------
+# 三、小工具：节点访问 / 字符串谓词 / mangle / 操作符表
+# ----------------------------------------------------------------
+
+fn cg_k(n: I32) -> I32:
+    when n < 0:
+        return -1
+    return nd_get(ND_K, n)
+
+fn cg_tt(n: I32) -> I32:
+    when n < 0:
+        return -1
+    return nd_get(ND_TT, n)
+
+fn cg_cc(n: I32) -> I32:
+    when n < 0:
+        return 0
+    return nd_get(ND_NC, n)
+
+fn cg_c(n: I32, i: I32) -> I32:
+    return nd_child(n, i)
+
+# 词素（折叠节点走 CG_LXS 覆写）
+fn cg_lex(n: I32) -> Ptr:
+    when n < 0:
+        return 0 as Ptr
+    when n < ND_N + 16:
+        let ov: Ptr = sm_ug(CG_LXS, n)
+        when ov != 0:
+            return ov
+    return sm_nlex(n)
+
+fn cg_setfold(n: I32, v: I64) -> Void:
+    sm_us(CG_LXS, n, sm_dup(hub_format("%lld" as Ptr, v as I64)))
+    sm_us(CG_LV, n, v as Ptr)
+
+# 字面量整数值（≡ C token.value.int_val：strtoull 环绕 + 折叠覆写）
+fn cg_iv(n: I32) -> I64:
+    when n < ND_N + 16:
+        when sm_ug(CG_LXS, n) != 0:
+            return sm_ug(CG_LV, n) as I64
+    return sm_lex_uval(n)
+
+fn cg_ta(n: I32) -> Ptr:       # type_annotation（0 = NULL）
+    when n < 0:
+        return 0 as Ptr
+    return sm_ann_get(n)
+
+# C: child->type_annotation ? child->type_annotation : expr_type(child)
+fn cg_tya(n: I32) -> Ptr:
+    let a: Ptr = cg_ta(n)
+    when a != 0:
+        return a
+    return sm_exprtype(n)
+
+fn cg_isstr(t: Ptr) -> Bool:
+    return t != 0 && (sm_streq(t, "string") || sm_streq(t, "char*"))
+
+fn cg_up0(s: Ptr) -> Bool:     # isupper(name[0])
+    when s == 0:
+        return false
+    let c: I32 = sm_hay(s, 0)
+    return c >= 65 && c <= 90
+
+fn cg_stars(s: Ptr) -> Bool:   # strstr(s, "*")
+    return sm_find(s, "*" as Ptr) >= 0
+
+# is_c_reserved
+fn cg_isres(name: Ptr) -> Bool:
+    when name == 0:
+        return false
+    when sm_streq(name, "auto") || sm_streq(name, "break") || sm_streq(name, "case") || sm_streq(name, "char") || sm_streq(name, "const") || sm_streq(name, "continue") || sm_streq(name, "default") || sm_streq(name, "do") || sm_streq(name, "double") || sm_streq(name, "else") || sm_streq(name, "enum") || sm_streq(name, "extern") || sm_streq(name, "float") || sm_streq(name, "for") || sm_streq(name, "goto") || sm_streq(name, "if") || sm_streq(name, "inline") || sm_streq(name, "int") || sm_streq(name, "long") || sm_streq(name, "register") || sm_streq(name, "restrict") || sm_streq(name, "return") || sm_streq(name, "short") || sm_streq(name, "signed") || sm_streq(name, "sizeof") || sm_streq(name, "static") || sm_streq(name, "struct") || sm_streq(name, "switch") || sm_streq(name, "typedef") || sm_streq(name, "union") || sm_streq(name, "unsigned") || sm_streq(name, "void") || sm_streq(name, "volatile") || sm_streq(name, "while") || sm_streq(name, "_Bool") || sm_streq(name, "_Complex") || sm_streq(name, "_Imaginary"):
+        return true
+    return false
+
+# bscc_mangle：共享缓冲（≡ C static bscc_mangled_buf）
+fn cg_mangle(name: Ptr) -> Ptr:
+    when name == 0:
+        return name
+    when !cg_isres(name):
+        return name
+    sm_cp(CG_MAN, "__bs_" as Ptr)
+    let p: I32 = 5
+    sm_put(CG_MAN, p, name)
+    return CG_MAN
+
+fn cg_alias(name: Ptr) -> Ptr:
+    return cg_mangle(name)
+
+# 二元/一元操作符词素（C 用 token.lexeme；这里由 token 码还原）
+fn cg_opstr(tt: I32) -> Ptr:
+    when tt == T_PLUS:
+        return "+" as Ptr
+    when tt == T_MINUS:
+        return "-" as Ptr
+    when tt == T_STAR:
+        return "*" as Ptr
+    when tt == T_SLASH:
+        return "/" as Ptr
+    when tt == T_PERCENT:
+        return "%" as Ptr
+    when tt == T_EQ:
+        return "==" as Ptr
+    when tt == T_NE:
+        return "!=" as Ptr
+    when tt == T_LT:
+        return "<" as Ptr
+    when tt == T_GT:
+        return ">" as Ptr
+    when tt == T_LE:
+        return "<=" as Ptr
+    when tt == T_GE:
+        return ">=" as Ptr
+    when tt == T_AND:
+        return "&&" as Ptr
+    when tt == T_OR:
+        return "||" as Ptr
+    when tt == T_BIT_AND:
+        return "&" as Ptr
+    when tt == T_BIT_OR:
+        return "|" as Ptr
+    when tt == T_BIT_XOR:
+        return "^" as Ptr
+    when tt == T_SHL:
+        return "<<" as Ptr
+    when tt == T_SHR:
+        return ">>" as Ptr
+    when tt == T_NOT:
+        return "!" as Ptr
+    return "?" as Ptr
+
+# c_type_size
+fn cg_ctsz(ct: Ptr) -> I32:
+    when ct == 0:
+        return 4
+    when sm_streq(ct, "char") || sm_streq(ct, "signed char") || sm_streq(ct, "unsigned char") || sm_streq(ct, "bool"):
+        return 1
+    when sm_streq(ct, "short") || sm_streq(ct, "unsigned short"):
+        return 2
+    when sm_streq(ct, "int") || sm_streq(ct, "unsigned int") || sm_streq(ct, "float"):
+        return 4
+    when sm_streq(ct, "long long") || sm_streq(ct, "unsigned long long") || sm_streq(ct, "double"):
+        return 8
+    when cg_stars(ct):
+        return 8
+    return 4
+
+# fn_is_variadic
+fn cg_isva(name: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= CG_VARFC:
+            return false
+        when sm_streq(sm_ug(CG_VARF, i), name):
+            return true
+        i = i + 1
+    return false
+
+fn cg_regva(name: Ptr) -> Void:
+    when CG_VARFC < 256:
+        sm_us(CG_VARF, CG_VARFC, sm_dup(name))
+        CG_VARFC = CG_VARFC + 1
+
+# ----------------------------------------------------------------
+# 四、表达式生成器
+# ----------------------------------------------------------------
+
+fn cg_escaped_str(s: Ptr) -> Void:
+    cg_ap("\"" as Ptr)
+    let i: I32 = 0
+    loop:
+        let c: I32 = sm_hay(s, i)
+        when c == 0:
+            break
+        when c == 92:
+            cg_ap("\\\\" as Ptr)
+        else when c == 34:
+            cg_ap("\\\"" as Ptr)
+        else when c == 10:
+            cg_ap("\\n" as Ptr)
+        else when c == 9:
+            cg_ap("\\t" as Ptr)
+        else when c == 13:
+            cg_ap("\\r" as Ptr)
+        else:
+            ptr_write_u8(ptr_add(CG_SCRATCHC, 0), c as U8)
+            cg_ap(CG_SCRATCHC)
+        i = i + 1
+    cg_ap("\"" as Ptr)
+
+let CG_SCRATCHC: Ptr = 0 as Ptr
+extern fn hub_float(s: string) -> F64
+
+fn cg_gen_literal(n: I32) -> I32:
+    let tt: I32 = cg_tt(n)
+    when tt == T_INTEGER:
+        let iv: I64 = cg_iv(n)
+        when iv < 0:
+            let lx: Ptr = cg_lex(n)
+            when lx != 0 && sm_hay(lx, 0) == 48 && sm_hay(lx, 1) == 120:
+                cg_af(hub_format("%su" as Ptr, lx))
+                return 0
+            cg_af(hub_format("(long long)0x%llxULL" as Ptr, iv as I64))
+            return 0
+        cg_af(hub_format("%lld" as Ptr, iv as I64))
+        return 0
+    when tt == T_FLOAT:
+        let lex2: Ptr = cg_lex(n)
+        let slen: I32 = hub_strlen(lex2)
+        when slen > 0:
+            let lastc: I32 = sm_hay(lex2, slen - 1)
+            when lastc == 102 || lastc == 70:
+                cg_af(hub_format("%s" as Ptr, cg_sub(lex2, 0, slen - 1)))
+                return 0
+        cg_af(hub_format("%f" as Ptr, hub_float(lex2)))
+        return 0
+    when tt == T_STRING:
+        cg_escaped_str(cg_lex(n))
+        return 0
+    when tt == T_TRUE:
+        cg_ap("true" as Ptr)
+        return 0
+    when tt == T_FALSE:
+        cg_ap("false" as Ptr)
+        return 0
+    when tt == T_NULL:
+        cg_ap("NULL" as Ptr)
+        return 0
+    return -1
+
+fn cg_gen_ident(n: I32) -> Void:
+    let nm: Ptr = cg_lex(n)
+    when cg_isres(nm):
+        let si: I32 = sm_find_sym(nm)
+        when si >= 0 && nd_get(SYM_TYPE, si) == SM_FN:
+            cg_ap(hub_format("%s" as Ptr, cg_mangle(nm)))
+            return
+    cg_ap(hub_format("%s" as Ptr, cg_alias(nm)))
+
+fn cg_gen_binary(n: I32) -> I32:
+    when cg_cc(n) < 2:
+        return -1
+    let l: I32 = cg_c(n, 0)
+    let r: I32 = cg_c(n, 1)
+    let tt: I32 = cg_tt(n)
+    # 常量折叠（emit 期二次折叠，镜像 C）
+    when cg_k(l) == K_LITERAL_EXPR && cg_tt(l) == T_INTEGER && cg_k(r) == K_LITERAL_EXPR && cg_tt(r) == T_INTEGER:
+        let lv: I64 = cg_iv(l)
+        let rv: I64 = cg_iv(r)
+        let res: I64 = 0
+        let folded: Bool = true
+        when tt == T_PLUS:
+            res = lv + rv
+        else when tt == T_MINUS:
+            res = lv - rv
+        else when tt == T_STAR:
+            res = lv * rv
+        else when tt == T_SLASH:
+            when rv == 0:
+                folded = false
+            else:
+                res = lv / rv
+        else when tt == T_PERCENT:
+            when rv == 0:
+                folded = false
+            else:
+                res = lv % rv
+        else when tt == T_SHL:
+            res = lv << (rv as I32)
+        else when tt == T_SHR:
+            res = lv >> (rv as I32)
+        else when tt == T_BIT_AND:
+            res = lv & rv
+        else when tt == T_BIT_OR:
+            res = lv | rv
+        else when tt == T_BIT_XOR:
+            res = lv ^ rv
+        else:
+            folded = false
+        when folded:
+            cg_af(hub_format("%lld" as Ptr, res as I64))
+            return 0
+    let ann: Ptr = cg_ta(n)
+    when tt == T_PLUS && ann != 0 && cg_isstr(ann):
+        let left: I32 = l
+        let right: I32 = r
+        let lt0: Ptr = cg_tya(left)
+        let rt0: Ptr = cg_tya(right)
+        let left_is_ptr: Bool = lt0 != 0 && (sm_streq(lt0, "Ptr") || sm_streq(lt0, "char*") || sm_streq(lt0, "void*"))
+        let is_ptr_arith: Bool = left_is_ptr && sm_isnumty(rt0) && !sm_isnumty(lt0)
+        when !is_ptr_arith:
+            cg_ap("hub_concat(" as Ptr)
+            let bi: I32 = 0
+            loop:
+                when bi >= 2:
+                    break
+                when bi > 0:
+                    cg_ap("," as Ptr)
+                let child: I32 = cg_c(n, bi)
+                let ct: Ptr = cg_tya(child)
+                let needs_wrap: Bool = false
+                let ca: Ptr = cg_ta(child)
+                when ca != 0:
+                    when sm_streq(ca, "I8") || sm_streq(ca, "U8") || sm_streq(ca, "signed char") || sm_streq(ca, "unsigned char") || sm_streq(ca, "char"):
+                        needs_wrap = true
+                when sm_isnumty(ct) && !needs_wrap:
+                    when sm_streq(ct, "I64") || sm_streq(ct, "U64") || sm_streq(ct, "long long") || sm_streq(ct, "unsigned long long"):
+                        when sm_streq(ct, "U64") || sm_streq(ct, "unsigned long long"):
+                            cg_ap("hub_string_u64(" as Ptr)
+                        else:
+                            cg_ap("hub_string64(" as Ptr)
+                    else when sm_streq(ct, "F32") || sm_streq(ct, "F64") || sm_streq(ct, "float") || sm_streq(ct, "double"):
+                        cg_ap("hub_stringf(" as Ptr)
+                    else when sm_streq(ct, "bool") || sm_streq(ct, "Bool"):
+                        cg_ap("hub_string_bool(" as Ptr)
+                    else when sm_streq(ct, "U32") || sm_streq(ct, "unsigned int"):
+                        cg_ap("hub_string_u32(" as Ptr)
+                    else:
+                        cg_ap("hub_string(" as Ptr)
+                    cg_gen_expr(child)
+                    cg_ap(")" as Ptr)
+                else:
+                    when needs_wrap:
+                        cg_ap("((const char[]){(char)(" as Ptr)
+                    cg_gen_expr(child)
+                    when needs_wrap:
+                        cg_ap("), 0})" as Ptr)
+                bi = bi + 1
+            cg_ap(")" as Ptr)
+            return 0
+    # 结构体 + 整数 → 取地址按字节偏移
+    when tt == T_PLUS:
+        when cg_k(r) == K_LITERAL_EXPR && cg_tt(r) == T_INTEGER:
+            let la: Ptr = cg_ta(l)
+            when la != 0 && sm_isviewty(la):
+                cg_ap("((unsigned char*)&" as Ptr)
+                cg_gen_expr(l)
+                cg_ap(" + " as Ptr)
+                cg_gen_expr(r)
+                cg_ap(")" as Ptr)
+                return 0
+    # string/Ptr == NULL 指针比较
+    when (tt == T_EQ || tt == T_NE) && cg_ta(l) != 0 && cg_isstr(cg_ta(l)) && cg_k(r) == K_LITERAL_EXPR && cg_tt(r) == T_NULL:
+        cg_ap("(" as Ptr)
+        cg_gen_expr(l)
+        when tt == T_EQ:
+            cg_ap(" == NULL)" as Ptr)
+        else:
+            cg_ap(" != NULL)" as Ptr)
+        return 0
+    when (tt == T_EQ || tt == T_NE) && cg_ta(r) != 0 && cg_isstr(cg_ta(r)) && cg_k(l) == K_LITERAL_EXPR && cg_tt(l) == T_NULL:
+        cg_ap("(NULL " as Ptr)
+        when tt == T_EQ:
+            cg_ap("== " as Ptr)
+        else:
+            cg_ap("!= " as Ptr)
+        cg_gen_expr(r)
+        cg_ap(")" as Ptr)
+        return 0
+    # string == string → hub_str_eq
+    when tt == T_EQ || tt == T_NE:
+        let lt: Ptr = cg_tya(l)
+        let rt: Ptr = cg_tya(r)
+        when lt != 0 && rt != 0 && cg_isstr(lt) && cg_isstr(rt):
+            when tt == T_EQ:
+                cg_ap("hub_str_eq(" as Ptr)
+            else:
+                cg_ap("!hub_str_eq(" as Ptr)
+            cg_gen_expr(l)
+            cg_ap(", " as Ptr)
+            cg_gen_expr(r)
+            cg_ap(")" as Ptr)
+            return 0
+    # 浮点取模 → fmod
+    when tt == T_PERCENT:
+        let has_float: Bool = false
+        let mi: I32 = 0
+        loop:
+            when mi >= 2:
+                break
+            let mt: Ptr = sm_exprtype(cg_c(n, mi))
+            when mt != 0 && (sm_streq(mt, "F32") || sm_streq(mt, "F64")):
+                has_float = true
+            else when cg_k(cg_c(n, mi)) == K_LITERAL_EXPR && cg_tt(cg_c(n, mi)) == T_FLOAT:
+                has_float = true
+            else:
+                let ma: Ptr = cg_ta(cg_c(n, mi))
+                when ma != 0 && (sm_streq(ma, "F32") || sm_streq(ma, "F64")):
+                    has_float = true
+            when has_float:
+                break
+            mi = mi + 1
+        when has_float:
+            cg_ap("fmod(" as Ptr)
+            cg_gen_expr(l)
+            cg_ap(", " as Ptr)
+            cg_gen_expr(r)
+            cg_ap(")" as Ptr)
+            return 0
+    # 移位：宽度包裹 + 变量移位量运行期 trap
+    when tt == T_SHL || tt == T_SHR:
+        let lt2: Ptr = cg_tya(l)
+        let w: I32 = sm_bitw(lt2)
+        let rr: Ptr = cg_tya(r)
+        let rconst: Bool = cg_k(r) == K_LITERAL_EXPR && cg_tt(r) == T_INTEGER
+        when w > 0:
+            let cty: Ptr = sm_bstc(lt2)
+            when rconst:
+                cg_af(hub_format("((%s)((%s)(" as Ptr, cty, cty))
+                cg_gen_expr(l)
+                when tt == T_SHL:
+                    cg_af(hub_format(") << (%s)(" as Ptr, cty))
+                else:
+                    cg_af(hub_format(") >> (%s)(" as Ptr, cty))
+                cg_gen_expr(r)
+                cg_ap(")))" as Ptr)
+                return 0
+            let gsh: I32 = CG_TMP
+            CG_TMP = CG_TMP + 1
+            cg_af(hub_format("(({ long long __bs_sh%d = (long long)" as Ptr, gsh))
+            cg_gen_expr(r)
+            cg_af(hub_format("; (__bs_sh%d < 0 || __bs_sh%d >= %d) ? (abort(), (%s)0) : (%s)((%s)" as Ptr,
+                             gsh, gsh, w, cty, cty, cty))
+            cg_gen_expr(l)
+            when tt == T_SHL:
+                cg_af(hub_format(") << (%s)__bs_sh%d; }))" as Ptr, cty, gsh))
+            else:
+                cg_af(hub_format(") >> (%s)__bs_sh%d; }))" as Ptr, cty, gsh))
+            return 0
+    # 整数除零运行期守卫
+    when tt == T_SLASH || tt == T_PERCENT:
+        let dl: I32 = l
+        let dr: I32 = r
+        let lt3: Ptr = cg_tya(dl)
+        let rt3: Ptr = cg_tya(dr)
+        let li: I32 = 0
+        let ri: I32 = 0
+        when sm_bitw(lt3) > 0:
+            li = 1
+        when sm_bitw(rt3) > 0:
+            ri = 1
+        when cg_k(dr) == K_LITERAL_EXPR && cg_tt(dr) == T_INTEGER:
+            ri = 1
+        when lt3 != 0 && (sm_streq(lt3, "F32") || sm_streq(lt3, "F64")):
+            li = 0
+        when rt3 != 0 && (sm_streq(rt3, "F32") || sm_streq(rt3, "F64")):
+            ri = 0
+        let rconst_nz: Bool = cg_k(dr) == K_LITERAL_EXPR && cg_tt(dr) == T_INTEGER && cg_iv(dr) != 0
+        when li == 1 && ri == 1 && !rconst_nz:
+            let gdv: I32 = CG_TMP
+            CG_TMP = CG_TMP + 1
+            cg_af(hub_format("(({ long long __bs_dv%d = (long long)" as Ptr, gdv))
+            cg_gen_expr(dr)
+            cg_af(hub_format("; __bs_dv%d == 0 ? (abort(), (long long)0) : ((long long)(" as Ptr, gdv))
+            cg_gen_expr(dl)
+            when tt == T_SLASH:
+                cg_af(hub_format(") / __bs_dv%d); }))" as Ptr, gdv))
+            else:
+                cg_af(hub_format(") %% __bs_dv%d); }))" as Ptr, gdv))
+            return 0
+    cg_ap("(" as Ptr)
+    cg_gen_expr(l)
+    cg_ap(" " as Ptr)
+    let op: Ptr = cg_opstr(tt)
+    cg_af(hub_format("%s" as Ptr, op))
+    cg_ap(" " as Ptr)
+    cg_gen_expr(r)
+    cg_ap(")" as Ptr)
+    return 0
+
+fn cg_gen_borrow(n: I32) -> I32:
+    when cg_cc(n) < 1:
+        return -1
+    cg_ap("&" as Ptr)
+    when cg_cc(n) > 1:
+        cg_gen_expr(cg_c(n, 1))
+    else:
+        cg_gen_expr(cg_c(n, 0))
+    return 0
+
+fn cg_gen_cast(n: I32) -> I32:
+    when cg_cc(n) < 2:
+        return -1
+    let tn: I32 = cg_c(n, 1)
+    let sv: I32 = cg_c(n, 0)
+    let ct: Ptr = 0 as Ptr
+    let tk: I32 = cg_k(tn)
+    when tk == K_TYPE_PTR || tk == K_BORROW_TYPE:
+        ct = sm_asttc(tn)
+    else:
+        ct = sm_bstc(cg_lex(tn))
+    # view → Ptr：取地址（排除 borrow）
+    when cg_k(sv) != K_BORROW_EXPR && cg_ta(sv) != 0 && sm_isviewty(cg_ta(sv)) && cg_stars(ct):
+        when cg_k(sv) == K_CALL_EXPR:
+            let vct: Ptr = sm_bstc(cg_ta(sv))
+            let my_tmp: I32 = CG_TMP
+            CG_TMP = CG_TMP + 1
+            cg_af(hub_format("({ %s __vtmp_%d; " as Ptr, vct, my_tmp))
+            let saved_vrt: Ptr = CG_VRT
+            let saved_vrtr: I32 = CG_VRTR
+            CG_VRT = sm_dup(hub_format("__vtmp_%d" as Ptr, my_tmp))
+            CG_VRTR = 1
+            cg_gen_expr(sv)
+            CG_VRT = saved_vrt
+            CG_VRTR = saved_vrtr
+            cg_af(hub_format("; (char*)&__vtmp_%d; })" as Ptr, my_tmp))
+            return 0
+        else when cg_k(sv) == K_IDENT_EXPR:
+            let sv_name: Ptr = cg_lex(sv)
+            let is_vp: Bool = false
+            let vi: I32 = 0
+            loop:
+                when vi >= CG_VPC:
+                    break
+                let p: Ptr = sm_ug(CG_VPN, vi)
+                when p != 0 && sm_streq(p, sv_name):
+                    is_vp = true
+                vi = vi + 1
+            when is_vp:
+                cg_af(hub_format("((char*)(%s__p))" as Ptr, sv_name))
+            else:
+                cg_ap("(char*)&(" as Ptr)
+                cg_gen_expr(sv)
+                cg_ap(")" as Ptr)
+            return 0
+        else:
+            cg_ap("(char*)&(" as Ptr)
+            cg_gen_expr(sv)
+            cg_ap(")" as Ptr)
+            return 0
+    # → view 值：memcpy / 解引用
+    when sm_isviewty(ct) && !cg_stars(ct):
+        let vsz: I32 = sm_vtsz(ct)
+        when vsz <= 0:
+            vsz = 64
+        let svk: I32 = cg_k(sv)
+        let my_tmp2: I32 = CG_TMP
+        CG_TMP = CG_TMP + 1
+        when (svk == K_IDENT_EXPR || svk == K_FIELD_ACCESS) && cg_ta(sv) != 0 && sm_isviewty(cg_ta(sv)):
+            cg_af(hub_format("({ %s __vtmp_%d; memcpy(&__vtmp_%d, &(" as Ptr, ct, my_tmp2, my_tmp2))
+            cg_gen_expr(sv)
+            cg_af(hub_format("), %d); __vtmp_%d; })" as Ptr, vsz, my_tmp2))
+            return 0
+        let is_ptr_field: Bool = false
+        when svk == K_FIELD_ACCESS && cg_ta(sv) != 0:
+            let fct: Ptr = sm_bstc(cg_ta(sv))
+            when cg_stars(fct):
+                is_ptr_field = true
+        when is_ptr_field:
+            cg_ap("((" as Ptr)
+            cg_ap(ct)
+            cg_ap(")" as Ptr)
+            cg_gen_expr(sv)
+            cg_ap(")" as Ptr)
+        else:
+            cg_af(hub_format("((%s*)" as Ptr, ct))
+            cg_gen_expr(sv)
+            cg_af(hub_format(")[0]" as Ptr, 0))
+        return 0
+    cg_ap("(" as Ptr)
+    cg_af(hub_format("%s)(" as Ptr, ct))
+    cg_gen_expr(sv)
+    cg_ap(")" as Ptr)
+    return 0
+
+# 递归深度观测包装（同名包装捕获全部内部递归调用）；峰值 g_ce_peak/g_cs_peak
+# 供宿主读取, 用于跨平台栈容量标定（解析层 PD_*_LIM 硬限时深度有界）。
+let g_ce: I32 = 0
+let g_ce_peak: I32 = 0
+let g_cs: I32 = 0
+let g_cs_peak: I32 = 0
+
+fn cg_gen_expr(n: I32) -> I32:
+    g_ce = g_ce + 1
+    when g_ce > g_ce_peak:
+        g_ce_peak = g_ce
+    let r: I32 = cg_gen_expr_i(n)
+    g_ce = g_ce - 1
+    return r
+
+fn cg_gen_expr_i(n: I32) -> I32:
+    when n < 0:
+        return -1
+    let k: I32 = cg_k(n)
+    when k == K_LITERAL_EXPR:
+        return cg_gen_literal(n)
+    when k == K_IDENT_EXPR:
+        cg_gen_ident(n)
+        return 0
+    when k == K_BINARY_EXPR:
+        return cg_gen_binary(n)
+    when k == K_CALL_EXPR:
+        return cg_gen_call(n)
+    when k == K_BORROW_EXPR:
+        return cg_gen_borrow(n)
+    when k == K_TYPE_CAST:
+        return cg_gen_cast(n)
+    when k == K_FIELD_ACCESS:
+        when cg_cc(n) >= 2:
+            let c0: I32 = cg_c(n, 0)
+            let k0: I32 = cg_k(c0)
+            let need_paren: Bool = k0 == K_DEREF_EXPR || k0 == K_TYPE_CAST || k0 == K_BINARY_EXPR
+            when need_paren:
+                cg_ap("(" as Ptr)
+            cg_gen_expr(c0)
+            when need_paren:
+                cg_ap(")" as Ptr)
+            cg_ap("." as Ptr)
+            cg_ap(hub_format("%s" as Ptr, cg_lex(cg_c(n, 1))))
+        return 0
+    when k == K_VIEW_CONSTRUCT:
+        when cg_cc(n) >= 1 && cg_k(cg_c(n, 0)) == K_TYPE_NAME:
+            cg_af(hub_format("(%s){" as Ptr, sm_bstc(cg_lex(cg_c(n, 0)))))
+            let i: I32 = 1
+            loop:
+                when i >= cg_cc(n):
+                    break
+                when i > 1:
+                    cg_ap(", " as Ptr)
+                when i + 1 < cg_cc(n):
+                    cg_af(hub_format(".%s = " as Ptr, cg_lex(cg_c(n, i))))
+                    cg_gen_expr(cg_c(n, i + 1))
+                i = i + 2
+            cg_ap("}" as Ptr)
+        return 0
+    when k == K_UNARY_EXPR:
+        when cg_cc(n) == 1:
+            when cg_tt(n) == T_MINUS:
+                cg_ap("-" as Ptr)
+            else:
+                cg_ap("!" as Ptr)
+            cg_gen_expr(cg_c(n, 0))
+        return 0
+    when k == K_DEREF_EXPR:
+        when cg_cc(n) == 1:
+            cg_ap("*(" as Ptr)
+            cg_gen_expr(cg_c(n, 0))
+            cg_ap(")" as Ptr)
+        return 0
+    when k == K_TYPE_NAME:
+        cg_ap(hub_format("%s" as Ptr, sm_bstc(cg_lex(n))))
+        return 0
+    when k == K_VARIADIC:
+        cg_ap("..." as Ptr)
+        return 0
+    when k == K_SIZEOF:
+        when cg_cc(n) >= 1:
+            let type_node: I32 = cg_c(n, 0)
+            let type_name: Ptr = "int" as Ptr
+            when cg_k(type_node) == K_TYPE_NAME:
+                type_name = cg_lex(type_node)
+            else when cg_k(type_node) == K_IDENT_EXPR:
+                type_name = cg_lex(type_node)
+            let sz: I32 = sm_vtsz(type_name)
+            when sz > 0:
+                cg_af(hub_format("%d" as Ptr, sz))
+            else when sm_isviewty(type_name):
+                let vsz2: I32 = sm_vtsz(type_name)
+                when vsz2 > 0:
+                    cg_af(hub_format("%d" as Ptr, vsz2))
+                else:
+                    cg_ap("sizeof(void*)" as Ptr)
+            else:
+                cg_ap("sizeof(void*)" as Ptr)
+        else:
+            cg_ap("4" as Ptr)
+        return 0
+    when k == K_OFFSET_OF:
+        when cg_cc(n) >= 2:
+            let tn2: I32 = cg_c(n, 0)
+            let fnode: I32 = cg_c(n, 1)
+            when cg_k(tn2) == K_TYPE_NAME && cg_k(fnode) == K_IDENT_EXPR:
+                let tname: Ptr = cg_lex(tn2)
+                let fname: Ptr = cg_lex(fnode)
+                let vt: I32 = vt_find(tname)
+                when vt >= 0:
+                    let fi: I32 = vt_field(vt, fname)
+                    when fi >= 0:
+                        cg_af(hub_format("%d" as Ptr, nd_get(VF_OFF, fi)))
+                        return 0
+                cg_ap("0" as Ptr)
+                return 0
+            cg_ap("0" as Ptr)
+            return 0
+        cg_ap("0" as Ptr)
+        return 0
+    when k == K_STATIC_ASSERT:
+        when cg_cc(n) >= 1:
+            cg_ap("static_assert(" as Ptr)
+            cg_gen_expr(cg_c(n, 0))
+            when cg_cc(n) >= 2:
+                cg_ap(", \"" as Ptr)
+                let m: I32 = cg_c(n, 1)
+                when cg_k(m) == K_LITERAL_EXPR && cg_tt(m) == T_STRING:
+                    cg_ap(hub_format("%s" as Ptr, cg_lex(m)))
+                cg_ap("\"" as Ptr)
+            cg_ap(")" as Ptr)
+        else:
+            cg_ap("static_assert(1)" as Ptr)
+        return 0
+    return -1
+
+# ---- 提升 view 返回调用实参（hoist_view_ret_call_args）----
+# harr/parr：每个 gen_call 帧分配的 [128+cc] i32 对
+
+fn cg_hoist(n: I32, harr: Ptr, parr: Ptr) -> Void:
+    let cc: I32 = cg_cc(n)
+    let i: I32 = 0
+    loop:
+        when i >= cc:
+            break
+        ptr_write_i32(ptr_add(harr, i as I32 * 4), -1)
+        ptr_write_i32(ptr_add(parr, i as I32 * 4), 0)
+        i = i + 1
+    i = 1
+    loop:
+        when i >= cc:
+            break
+        let arg: I32 = cg_c(n, i)
+        when cg_k(arg) == K_BORROW_EXPR:
+            i = i + 1
+            continue
+        let aa: Ptr = cg_ta(arg)
+        when aa == 0 || !sm_isviewty(aa):
+            i = i + 1
+            continue
+        let call_node: I32 = -1
+        let need_cast: I32 = 0
+        when cg_k(arg) == K_CALL_EXPR:
+            call_node = arg
+        else when cg_k(arg) == K_TYPE_CAST && cg_cc(arg) >= 2:
+            let src: I32 = cg_c(arg, 0)
+            let tgt: I32 = cg_c(arg, 1)
+            let sa: Ptr = cg_ta(src)
+            when cg_k(src) == K_CALL_EXPR && sa != 0 && sm_isviewty(sa):
+                let tgt_ct: Ptr = 0 as Ptr
+                let tk: I32 = cg_k(tgt)
+                when tk == K_TYPE_PTR || tk == K_BORROW_TYPE:
+                    tgt_ct = sm_asttc(tgt)
+                else:
+                    tgt_ct = sm_bstc(cg_lex(tgt))
+                when cg_stars(tgt_ct):
+                    call_node = src
+                    need_cast = 1
+        when call_node < 0:
+            i = i + 1
+            continue
+        let arg_ct: Ptr = sm_bstc(cg_ta(call_node))
+        let my_tmp: I32 = CG_TMP
+        CG_TMP = CG_TMP + 1
+        ptr_write_i32(ptr_add(harr, i as I32 * 4), my_tmp)
+        ptr_write_i32(ptr_add(parr, i as I32 * 4), need_cast)
+        cg_pap(hub_format("%s%s __tmp_%d;\n" as Ptr, cg_ind_str(), arg_ct, my_tmp))
+        let svt: Ptr = CG_VRT
+        let svtr: I32 = CG_VRTR
+        CG_VRT = sm_dup(hub_format("__tmp_%d" as Ptr, my_tmp))
+        CG_VRTR = 1
+        let saved_out_size: I32 = CG_SIZE
+        cg_gen_expr(call_node)
+        when CG_SIZE > saved_out_size:
+            let cap2: I32 = CG_SIZE - saved_out_size
+            let got: Ptr = ptr_calloc((cap2 + 8) as U64, 1)
+            ptr_memcpy(got, ptr_add(CG_OUT, saved_out_size), cap2 as U64)
+            ptr_write_u8(ptr_add(got, cap2), 0 as U8)
+            let il: Ptr = hub_format("%s%s;\n" as Ptr, cg_ind_str(), got)
+            let ilp: Ptr = il as Ptr
+            when hub_strlen(ilp) > 4095:
+                ptr_write_u8(ptr_add(ilp, 4095), 0 as U8)
+            cg_pap(ilp)
+            ptr_free(got)
+            ptr_free(il as Ptr)
+            cg_trunc(saved_out_size)
+        CG_VRT = svt
+        CG_VRTR = svtr
+        i = i + 1
+
+# ---- 实参生成（emit_call_args）----
+
+fn cg_emit_args(n: I32, va_named: I32, harr: Ptr, parr: Ptr) -> I32:
+    let cc: I32 = cg_cc(n)
+    let extra: I32 = 0
+    let pt: I32 = CG_TMP
+    CG_TMP = CG_TMP + 1
+    when va_named >= 0 && cc - 1 > va_named:
+        extra = cc - 1 - va_named
+    let first: Bool = true
+    let i: I32 = 1
+    loop:
+        when i >= cc:
+            break
+        when extra > 0 && i == va_named + 1:
+            when !first:
+                cg_ap(", " as Ptr)
+            first = true
+            first = false
+            cg_af(hub_format("({ void* __va_%d = hub_alloc((U64)(8*(%d+1))); ((long long*)__va_%d)[0] = %d;" as Ptr, pt, pt, pt, extra))
+        when extra > 0 && i > va_named:
+            cg_af(hub_format("((long long*)__va_%d)[%d] = (long long)(" as Ptr, pt, i - va_named))
+            cg_gen_expr(cg_c(n, i))
+            cg_ap(");" as Ptr)
+            i = i + 1
+            continue
+        when !first:
+            cg_ap(", " as Ptr)
+        first = false
+        let ch: I32 = cg_c(n, i)
+        when cg_k(ch) == K_VARIADIC:
+            cg_ap("..." as Ptr)
+            i = i + 1
+            continue
+        let hv: I32 = ptr_read_i32(ptr_add(harr, i as I32 * 4))
+        when hv >= 0:
+            when ptr_read_i32(ptr_add(parr, i as I32 * 4)) != 0:
+                cg_af(hub_format("(char*)&__tmp_%d" as Ptr, hv))
+            else:
+                cg_af(hub_format("&__tmp_%d" as Ptr, hv))
+            i = i + 1
+            continue
+        let ca: Ptr = cg_ta(ch)
+        when cg_k(ch) != K_BORROW_EXPR && ca != 0 && sm_isviewty(ca) && !(cg_k(ch) == K_TYPE_CAST && cg_cc(ch) >= 2 && cg_c(ch, 1) >= 0 && (cg_k(cg_c(ch, 1)) == K_TYPE_PTR || cg_k(cg_c(ch, 1)) == K_BORROW_TYPE)):
+            cg_ap("&(" as Ptr)
+            cg_gen_expr(ch)
+            cg_ap(")" as Ptr)
+            i = i + 1
+            continue
+        cg_gen_expr(ch)
+        i = i + 1
+    when extra > 0:
+        cg_af(hub_format("__va_%d; })" as Ptr, pt))
+    return 0
+
+# ---- 调用（gen_call）----
+
+fn cg_gen_call(n: I32) -> I32:
+    when cg_cc(n) < 1:
+        return -1
+    let func: I32 = cg_c(n, 0)
+    when cg_k(func) == K_IDENT_EXPR && sm_streq(cg_lex(func), "countof"):
+        let cnt: I64 = 0
+        when cg_cc(n) >= 2:
+            let ag: I32 = cg_c(n, 1)
+            when cg_k(ag) == K_IDENT_EXPR:
+                let ts: I32 = sm_find_sym(cg_lex(ag))
+                when ts >= 0:
+                    cnt = nd_get(SYM_TCNT, ts) as I64
+        cg_af(hub_format("%lld" as Ptr, cnt as I64))
+        return 0
+    # SAL: free(x as Ptr) 解除跟踪
+    if_free_sal(n, func)
+    let saved_target: Ptr = CG_VRT
+    let saved_ref: I32 = CG_VRTR
+    CG_VRT = 0 as Ptr
+    let va_named: I32 = -1
+    when cg_k(func) == K_IDENT_EXPR && cg_isva(cg_lex(func)):
+        let cs: I32 = sm_find_sym(cg_lex(func))
+        let pc: I32 = 0
+        when cs >= 0:
+            pc = nd_get(SYM_PC, cs)
+        when pc >= 1:
+            va_named = pc - 1
+        else:
+            va_named = 1
+        when cs < 0:
+            va_named = 1
+    let na: Ptr = cg_ta(n)
+    let is_view_ret: Bool = na != 0 && sm_isviewty(na)
+    let is_view_ctor: Bool = cg_k(func) == K_IDENT_EXPR && is_view_ret && cg_up0(cg_lex(func))
+    when is_view_ctor:
+        cg_ap("(" as Ptr)
+        cg_gen_expr(func)
+        cg_ap("){0}" as Ptr)
+        CG_VRT = saved_target
+        CG_VRTR = saved_ref
+        return 0
+    let cc: I32 = cg_cc(n)
+    when is_view_ret:
+        let ct: Ptr = sm_bstc(na)
+        when saved_target != 0:
+            let harr: Ptr = ptr_calloc((cc * 2 + 8) as U64, 4)
+            let parr: Ptr = ptr_add(harr, (cc + 4) as I32 * 4)
+            cg_hoist(n, harr, parr)
+            cg_gen_expr(func)
+            cg_ap("(" as Ptr)
+            when saved_ref != 0:
+                cg_af(hub_format("&%s" as Ptr, saved_target))
+            else:
+                cg_ap(saved_target)
+            when cc > 1:
+                cg_ap(", " as Ptr)
+                cg_emit_args(n, va_named, harr, parr)
+            cg_ap(")" as Ptr)
+            CG_VRT = saved_target
+            CG_VRTR = saved_ref
+            return 0
+        let my_tmp: I32 = CG_TMP
+        CG_TMP = CG_TMP + 1
+        let harr2: Ptr = ptr_calloc((cc * 2 + 8) as U64, 4)
+        let parr2: Ptr = ptr_add(harr2, (cc + 4) as I32 * 4)
+        cg_hoist(n, harr2, parr2)
+        cg_af(hub_format("({ %s __cret_%d; " as Ptr, ct, my_tmp))
+        cg_gen_expr(func)
+        cg_af(hub_format("(&__cret_%d" as Ptr, my_tmp))
+        when cc > 1:
+            cg_ap(", " as Ptr)
+            cg_emit_args(n, va_named, harr2, parr2)
+        cg_af(hub_format("); __cret_%d; })" as Ptr, my_tmp))
+        CG_VRT = saved_target
+        CG_VRTR = saved_ref
+        return 0
+    let harr3: Ptr = ptr_calloc((cc * 2 + 8) as U64, 4)
+    let parr3: Ptr = ptr_add(harr3, (cc + 4) as I32 * 4)
+    cg_hoist(n, harr3, parr3)
+    cg_gen_expr(func)
+    cg_ap("(" as Ptr)
+    cg_emit_args(n, va_named, harr3, parr3)
+    cg_ap(")" as Ptr)
+    CG_VRT = saved_target
+    CG_VRTR = saved_ref
+    return 0
+
+# free/xfree(arg as Ptr) → SAL 解除（gen_call 前段拆出，保持主体可读）
+fn if_free_sal(n: I32, func: I32) -> Void:
+    when cg_k(func) == K_IDENT_EXPR && cg_cc(n) >= 2:
+        let ffn: Ptr = cg_lex(func)
+        when sm_streq(ffn, "free") || sm_streq(ffn, "xfree"):
+            let arg: I32 = cg_c(n, 1)
+            when cg_k(arg) == K_TYPE_CAST && cg_cc(arg) >= 1:
+                let inner: I32 = cg_c(arg, 0)
+                when cg_k(inner) == K_IDENT_EXPR:
+                    let it: Ptr = cg_tya(inner)
+                    when it != 0 && cg_isstr(it):
+                        cg_sal_remove(cg_lex(inner))
+
+# ----------------------------------------------------------------
+# 五、语句/声明级生成器
+# ----------------------------------------------------------------
+
+fn cg_gen_let(n: I32) -> I32:
+    when cg_cc(n) == 0:
+        return -1
+    let stmt_start: I32 = CG_SIZE
+    cg_indent()
+    let vn: Ptr = 0 as Ptr
+    let name_idx: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(n):
+            break
+        when cg_k(cg_c(n, i)) == K_IDENT_EXPR:
+            vn = cg_lex(cg_c(n, i))
+            name_idx = i
+            break
+        i = i + 1
+    when vn == 0:
+        return -1
+    # 静态表全局: T name[N] = { 行初始值列表 }
+    let tt_node: I32 = -1
+    i = 0
+    loop:
+        when i >= cg_cc(n):
+            break
+        when cg_k(cg_c(n, i)) == K_TABLE_TYPE:
+            tt_node = cg_c(n, i)
+            break
+        i = i + 1
+    when tt_node >= 0:
+        let lit: I32 = -1
+        i = 0
+        loop:
+            when i >= cg_cc(n):
+                break
+            when cg_k(cg_c(n, i)) == K_TABLE_LITERAL:
+                lit = cg_c(n, i)
+                break
+            i = i + 1
+        when lit < 0 || cg_cc(lit) == 0 || cg_cc(tt_node) < 1:
+            cg_trunc(stmt_start)
+            return -1
+        let elem_c: Ptr = sm_bstc(cg_lex(cg_c(tt_node, 0)))
+        cg_af(hub_format("%s %s[%d] = {" as Ptr, elem_c, vn, cg_cc(lit)))
+        let r: I32 = 0
+        loop:
+            when r >= cg_cc(lit):
+                break
+            let row: I32 = cg_c(lit, r)
+            when r > 0:
+                cg_ap(", " as Ptr)
+            when row < 0 || cg_k(row) != K_VIEW_CONSTRUCT:
+                cg_trunc(stmt_start)
+                return -1
+            cg_ap("{" as Ptr)
+            let j: I32 = 1
+            loop:
+                when j >= cg_cc(row):
+                    break
+                when j + 1 >= cg_cc(row):
+                    cg_trunc(stmt_start)
+                    return -1
+                when j > 1:
+                    cg_ap(", " as Ptr)
+                let fj: I32 = cg_c(row, j)
+                let fname: Ptr = 0 as Ptr
+                when cg_ta(fj) != 0:
+                    fname = cg_lex(cg_c(fj, 0))
+                else:
+                    fname = cg_lex(fj)
+                cg_af(hub_format(".%s = " as Ptr, fname))
+                cg_gen_expr(cg_c(row, j + 1))
+                j = j + 2
+            cg_ap("}" as Ptr)
+            r = r + 1
+        cg_ap("}" as Ptr)
+        cg_pinsert_at(stmt_start)
+        cg_ap(";\n" as Ptr)
+        return 0
+    let ct: Ptr = "int" as Ptr
+    let ie: I32 = -1
+    let has_explicit_type: I32 = 0
+    let bs_decl_type: Ptr = 0 as Ptr
+    let z: I32 = 0
+    loop:
+        when z >= cg_cc(n):
+            break
+        let ck: I32 = cg_k(cg_c(n, z))
+        when ck == K_TYPE_NAME:
+            bs_decl_type = cg_lex(cg_c(n, z))
+            ct = sm_bstc(bs_decl_type)
+            has_explicit_type = 1
+        else when ck == K_TYPE_PTR || ck == K_BORROW_TYPE:
+            ct = sm_asttc(cg_c(n, z))
+            has_explicit_type = 1
+        else when ck == K_IDENT_EXPR && z != name_idx:
+            ie = cg_c(n, z)
+        else when ck != K_IDENT_EXPR:
+            ie = cg_c(n, z)
+        z = z + 1
+    let nann: Ptr = cg_ta(n)
+    when has_explicit_type == 0 && nann != 0 && !sm_streq(nann, "unknown"):
+        ct = sm_bstc(nann)
+    else when has_explicit_type == 0 && ie >= 0:
+        let et: Ptr = sm_exprtype(ie)
+        when !sm_streq(et, "unknown"):
+            ct = sm_bstc(et)
+    let ia: Ptr = cg_ta(ie)
+    let is_view_ret_call: Bool = ie >= 0 && cg_k(ie) == K_CALL_EXPR && ia != 0 && sm_isviewty(ia) && !(cg_k(cg_c(ie, 0)) == K_IDENT_EXPR && cg_up0(cg_lex(cg_c(ie, 0))))
+    when is_view_ret_call:
+        let saved_target: Ptr = CG_VRT
+        let saved_ref: I32 = CG_VRTR
+        cg_af(hub_format("%s %s;\n" as Ptr, ct, vn))
+        CG_VRT = vn
+        CG_VRTR = 1
+        cg_indent()
+        cg_gen_expr(ie)
+        cg_pinsert_at(stmt_start)
+        cg_ap(";\n" as Ptr)
+        CG_VRT = saved_target
+        CG_VRTR = saved_ref
+        return 0
+    else when ie >= 0 && sm_isviewty(ct) && !is_view_ret_call && cg_k(ie) != K_BORROW_EXPR:
+        let needs_deref: I32 = 0
+        when cg_k(ie) == K_IDENT_EXPR:
+            let ta1: Ptr = cg_ta(ie)
+            when ta1 != 0 && !sm_streq(ta1, "unknown") && !sm_isviewty(ta1):
+                needs_deref = 1
+        else when cg_k(ie) == K_CALL_EXPR:
+            let ta2: Ptr = cg_ta(ie)
+            when ta2 != 0 && !sm_streq(ta2, "unknown") && !sm_isviewty(ta2):
+                needs_deref = 1
+        when needs_deref != 0:
+            cg_af(hub_format("%s %s = *(%s*)" as Ptr, ct, vn, ct))
+            cg_gen_expr(ie)
+            cg_pinsert_at(stmt_start)
+            cg_ap(";\n" as Ptr)
+            return 0
+        cg_af(hub_format("%s %s" as Ptr, ct, vn))
+    else:
+        cg_af(hub_format("%s %s" as Ptr, ct, vn))
+    when ie >= 0:
+        let is_sal_string: Bool = false
+        when bs_decl_type != 0:
+            is_sal_string = sm_streq(bs_decl_type, "string")
+        else:
+            is_sal_string = cg_isstr(ct)
+        when is_sal_string && cg_k(ie) == K_IDENT_EXPR && cg_sal_is_owned(cg_lex(ie)):
+            cg_ap(" = " as Ptr)
+            cg_gen_expr(ie)
+            cg_ap("; " as Ptr)
+            cg_gen_expr(ie)
+            cg_ap(" = (string)0;\n" as Ptr)
+            cg_sal_remove(cg_lex(ie))
+            cg_sal_add(vn)
+            return 0
+        cg_ap(" = " as Ptr)
+        cg_gen_expr(ie)
+        cg_pinsert_at(stmt_start)
+        when is_sal_string && cg_sal_heap_str(ie):
+            cg_sal_add(vn)
+    else:
+        cg_ap(" = {0}" as Ptr)
+    cg_ap(";\n" as Ptr)
+    return 0
+
+fn cg_gen_assign(n: I32) -> I32:
+    when cg_cc(n) < 2:
+        return -1
+    let stmt_start: I32 = CG_SIZE
+    let rhs: I32 = cg_c(n, 1)
+    let ra: Ptr = cg_ta(rhs)
+    when cg_k(rhs) == K_CALL_EXPR && ra != 0 && sm_isviewty(ra) && !(cg_k(cg_c(rhs, 0)) == K_IDENT_EXPR && cg_up0(cg_lex(cg_c(rhs, 0)))):
+        let saved_target: Ptr = CG_VRT
+        let saved_ref: I32 = CG_VRTR
+        let rcc: I32 = cg_cc(rhs)
+        let harr: Ptr = ptr_calloc((rcc * 2 + 8) as U64, 4)
+        let parr: Ptr = ptr_add(harr, (rcc + 4) as I32 * 4)
+        cg_hoist(rhs, harr, parr)
+        cg_indent()
+        let func: I32 = cg_c(rhs, 0)
+        cg_gen_expr(func)
+        cg_ap("(" as Ptr)
+        cg_ap("&(" as Ptr)
+        cg_gen_expr(cg_c(n, 0))
+        cg_ap(")" as Ptr)
+        let i: I32 = 1
+        loop:
+            when i >= rcc:
+                break
+            cg_ap(", " as Ptr)
+            let hv: I32 = ptr_read_i32(ptr_add(harr, i as I32 * 4))
+            let ac: I32 = cg_c(rhs, i)
+            when hv >= 0:
+                when ptr_read_i32(ptr_add(parr, i as I32 * 4)) != 0:
+                    cg_af(hub_format("(char*)&__tmp_%d" as Ptr, hv))
+                else:
+                    cg_af(hub_format("&__tmp_%d" as Ptr, hv))
+            else:
+                let ava: Ptr = cg_ta(ac)
+                when cg_k(ac) != K_BORROW_EXPR && ava != 0 && sm_isviewty(ava):
+                    cg_ap("&(" as Ptr)
+                    cg_gen_expr(ac)
+                    cg_ap(")" as Ptr)
+                else:
+                    cg_gen_expr(ac)
+            i = i + 1
+        cg_ap(");\n" as Ptr)
+        cg_pinsert_at(stmt_start)
+        CG_VRT = saved_target
+        CG_VRTR = saved_ref
+        return 0
+    let lhs: I32 = cg_c(n, 0)
+    let lt: Ptr = sm_exprtype(lhs)
+    when cg_isstr(lt) && cg_k(rhs) == K_IDENT_EXPR && cg_sal_is_owned(cg_lex(rhs)):
+        cg_indent()
+        cg_gen_expr(lhs)
+        cg_ap(" = " as Ptr)
+        cg_gen_expr(rhs)
+        cg_ap("; " as Ptr)
+        cg_gen_expr(rhs)
+        cg_ap(" = (string)0;\n" as Ptr)
+        cg_sal_remove(cg_lex(rhs))
+        return 0
+    when cg_isstr(lt) && cg_k(lhs) == K_IDENT_EXPR && cg_sal_is_owned(cg_lex(lhs)):
+        cg_indent()
+        cg_ap("{ char* __old = " as Ptr)
+        cg_gen_expr(lhs)
+        cg_ap("; " as Ptr)
+        cg_gen_expr(lhs)
+        cg_ap(" = " as Ptr)
+        cg_gen_expr(rhs)
+        cg_ap("; if (__old) hub_free((Ptr)__old); }\n" as Ptr)
+    else:
+        cg_indent()
+        cg_gen_expr(lhs)
+        cg_ap(" = " as Ptr)
+        cg_gen_expr(rhs)
+        cg_pinsert_at(stmt_start)
+        cg_ap(";\n" as Ptr)
+    when cg_isstr(lt) && cg_sal_heap_str(rhs) && cg_k(lhs) == K_IDENT_EXPR:
+        when !cg_sal_is_owned(cg_lex(lhs)):
+            cg_sal_add(cg_lex(lhs))
+    return 0
+
+fn cg_gen_const(n: I32) -> Void:
+    when cg_cc(n) >= 2:
+        cg_indent()
+        cg_af(hub_format("#define %s " as Ptr, cg_lex(cg_c(n, 0))))
+        cg_gen_expr(cg_c(n, cg_cc(n) - 1))
+        cg_ap("\n" as Ptr)
+
+fn cg_has_va_child(p: I32) -> Bool:
+    let k: I32 = 0
+    loop:
+        when k >= cg_cc(p):
+            return false
+        when cg_k(cg_c(p, k)) == K_VARIADIC:
+            return true
+        k = k + 1
+    return false
+
+fn cg_param_va_name(p: I32) -> Ptr:
+    let vn: Ptr = "args" as Ptr
+    let k: I32 = 0
+    loop:
+        when k >= cg_cc(p):
+            break
+        when cg_k(cg_c(p, k)) == K_IDENT_EXPR:
+            vn = cg_lex(cg_c(p, k))
+        k = k + 1
+    return vn
+
+fn cg_gen_extern(n: I32) -> Void:
+    let start: I32 = 0
+    when cg_cc(n) > 0 && cg_k(cg_c(n, 0)) == K_LITERAL_EXPR:
+        start = 1
+    let i: I32 = start
+    loop:
+        when i >= cg_cc(n):
+            break
+        let fnd: I32 = cg_c(n, i)
+        when cg_k(fnd) == K_FN_DECL && cg_cc(fnd) >= 1:
+            let rn: Ptr = cg_lex(cg_c(fnd, 0))
+            let bs: I32 = sm_find_sym(rn)
+            when bs >= 0 && nd_get(SYM_BI, bs) != 0:
+                i = i + 1
+                continue
+            # hub_ 前缀（4 字符）跳过：由 runtime.h/runtime.bs 提供
+            when sm_hay(rn, 0) == 104 && sm_hay(rn, 1) == 117 && sm_hay(rn, 2) == 98 && sm_hay(rn, 3) == 95:
+                i = i + 1
+                continue
+            let rt: Ptr = "void" as Ptr
+            let j: I32 = 1
+            loop:
+                when j >= cg_cc(fnd):
+                    break
+                when cg_k(cg_c(fnd, j)) == K_TYPE_NAME:
+                    rt = sm_bstc(cg_lex(cg_c(fnd, j)))
+                    break
+                j = j + 1
+            cg_ap("extern " as Ptr)
+            cg_af(hub_format("%s %s(" as Ptr, rt, rn))
+            let f: Bool = true
+            j = 1
+            loop:
+                when j >= cg_cc(fnd):
+                    break
+                let par: I32 = cg_c(fnd, j)
+                when cg_k(par) == K_PARAM:
+                    when !f:
+                        cg_ap(", " as Ptr)
+                    f = false
+                    when cg_has_va_child(par):
+                        let vn: Ptr = cg_param_va_name(par)
+                        cg_af(hub_format("void* %s" as Ptr, vn))
+                        cg_regva(cg_lex(cg_c(fnd, 0)))
+                        j = j + 1
+                        continue
+                    let pt: Ptr = "int" as Ptr
+                    let k: I32 = 0
+                    loop:
+                        when k >= cg_cc(par):
+                            break
+                        when cg_k(cg_c(par, k)) == K_TYPE_NAME:
+                            pt = sm_bstc(cg_lex(cg_c(par, k)))
+                            break
+                        k = k + 1
+                    cg_ap(pt)
+                j = j + 1
+            cg_ap(");\n" as Ptr)
+        i = i + 1
+
+fn cg_fnp_count(fn: I32) -> I32:
+    let c: I32 = 0
+    let j: I32 = 1
+    loop:
+        when j >= cg_cc(fn):
+            break
+        when cg_k(cg_c(fn, j)) == K_PARAM:
+            c = c + 1
+        j = j + 1
+    return c
+
+fn cg_gen_params(fn: I32) -> Void:
+    let first: Bool = true
+    let j: I32 = 1
+    loop:
+        when j >= cg_cc(fn):
+            break
+        let par: I32 = cg_c(fn, j)
+        when cg_k(par) != K_PARAM:
+            j = j + 1
+            continue
+        when !first:
+            cg_ap(", " as Ptr)
+        first = false
+        when cg_has_va_child(par):
+            let vn: Ptr = cg_param_va_name(par)
+            cg_af(hub_format("void* %s" as Ptr, vn))
+            cg_regva(cg_lex(cg_c(fn, 0)))
+            j = j + 1
+            continue
+        let pt_bs: Ptr = 0 as Ptr
+        let pt: Ptr = "int" as Ptr
+        let pn: Ptr = "p" as Ptr
+        let fnp: Ptr = 0 as Ptr
+        let k: I32 = 0
+        loop:
+            when k >= cg_cc(par):
+                break
+            let ch: I32 = cg_c(par, k)
+            when cg_k(ch) == K_TYPE_NAME:
+                pt_bs = cg_lex(ch)
+                pt = sm_bstc(pt_bs)
+            else when cg_k(ch) == K_TYPE_FN:
+                fnp = sm_dup(sm_canon(ch))
+            else when cg_k(ch) == K_TYPE_PTR || cg_k(ch) == K_BORROW_TYPE:
+                pt = sm_asttc(ch)
+                when cg_cc(ch) >= 1 && cg_k(cg_c(ch, 0)) == K_TYPE_NAME:
+                    pt_bs = cg_lex(cg_c(ch, 0))
+            else when cg_k(ch) == K_IDENT_EXPR:
+                pn = cg_lex(ch)
+            k = k + 1
+        when fnp != 0:
+            let fptr: Ptr = sm_fnptr2c(fnp)
+            let m: I32 = sm_find(fptr, " (*)(" as Ptr)
+            when m >= 0:
+                let pret: Ptr = cg_sub(fptr, 0, m)
+                cg_af(hub_format("%s (*%s)(%s" as Ptr, pret, pn, cg_sub(fptr, m + 5, hub_strlen(fptr))))
+            else:
+                cg_af(hub_format("%s %s" as Ptr, fptr, pn))
+        else when pt_bs != 0 && sm_isviewty(pt_bs):
+            let is_already_ptr: Bool = false
+            let k2: I32 = 0
+            loop:
+                when k2 >= cg_cc(par):
+                    break
+                let ch2: I32 = cg_c(par, k2)
+                when cg_k(ch2) == K_TYPE_PTR || cg_k(ch2) == K_BORROW_TYPE:
+                    is_already_ptr = true
+                k2 = k2 + 1
+            when is_already_ptr:
+                cg_af(hub_format("%s %s" as Ptr, pt, pn))
+            else:
+                cg_af(hub_format("%s* %s__p" as Ptr, pt, pn))
+        else:
+            cg_af(hub_format("%s %s" as Ptr, pt, pn))
+        j = j + 1
+
+let CG_VFS_FN2: Ptr = 0 as Ptr
+let CG_VFS_FT: Ptr = 0 as Ptr
+let CG_VFS_OFF: Ptr = 0 as Ptr
+let CG_VFS_KIND: Ptr = 0 as Ptr
+let CG_VFS_GSZ: Ptr = 0 as Ptr
+let CG_VFS_MEMC: Ptr = 0 as Ptr
+let CG_VFS_MEM: Ptr = 0 as Ptr
+
+fn cg_gen_view(n: I32) -> I32:
+    when cg_cc(n) < 1:
+        return -1
+    let vn: Ptr = cg_lex(cg_c(n, 0))
+    cg_af(hub_format("#pragma pack(1)\ntypedef struct __attribute__((packed)) %s {\n" as Ptr, vn))
+    let vfc: I32 = 0
+    let i: I32 = 1
+    loop:
+        when i >= cg_cc(n):
+            break
+        let ch: I32 = cg_c(n, i)
+        when cg_k(ch) == K_UNION_BLOCK:
+            let base: I32 = -1
+            let gsz: I32 = 0
+            when cg_cc(ch) >= 1 && cg_k(cg_c(ch, 0)) == K_LITERAL_EXPR && cg_tt(cg_c(ch, 0)) == T_INTEGER:
+                base = cg_iv(cg_c(ch, 0)) as I32
+            when base < 0 || vfc >= 128:
+                i = i + 1
+                continue
+            sm_us(CG_VFS_FN2, vfc, 0 as Ptr)
+            sm_us(CG_VFS_FT, vfc, 0 as Ptr)
+            nd_set(CG_VFS_OFF, vfc, base)
+            nd_set(CG_VFS_KIND, vfc, 1)
+            nd_set(CG_VFS_GSZ, vfc, 0)
+            nd_set(CG_VFS_MEMC, vfc, 0)
+            let j: I32 = 1
+            loop:
+                when j >= cg_cc(ch):
+                    break
+                let m: I32 = cg_c(ch, j)
+                when cg_k(m) == K_FIELD_DECL:
+                    let mfn: Ptr = "m" as Ptr
+                    let mft: Ptr = "int" as Ptr
+                    let k: I32 = 0
+                    loop:
+                        when k >= cg_cc(m):
+                            break
+                        let c: I32 = cg_c(m, k)
+                        when cg_k(c) == K_IDENT_EXPR:
+                            mfn = cg_lex(c)
+                        else when cg_k(c) == K_TYPE_NAME:
+                            mft = sm_bstc(cg_lex(c))
+                        else when cg_k(c) == K_TYPE_FN:
+                            mft = sm_canon(c)
+                        k = k + 1
+                    let s2: I32 = sm_vtsz(mft)
+                    when s2 <= 0:
+                        s2 = cg_ctsz(mft)
+                    when s2 > gsz:
+                        gsz = s2
+                    let mc: I32 = nd_get(CG_VFS_MEMC, vfc)
+                    when mc < 8:
+                        sm_us(CG_VFS_MEM, vfc * 8 + mc, sm_dup(hub_format("%s %s;" as Ptr, mft, mfn)))
+                        nd_set(CG_VFS_MEMC, vfc, mc + 1)
+                j = j + 1
+            nd_set(CG_VFS_GSZ, vfc, gsz)
+            vfc = vfc + 1
+            i = i + 1
+            continue
+        when cg_k(ch) != K_FIELD_DECL:
+            i = i + 1
+            continue
+        let fn2: Ptr = "int" as Ptr
+        let ft: Ptr = "int" as Ptr
+        let field_offset: I32 = -1
+        let k2: I32 = 0
+        loop:
+            when k2 >= cg_cc(ch):
+                break
+            let c2: I32 = cg_c(ch, k2)
+            when cg_k(c2) == K_IDENT_EXPR:
+                fn2 = cg_lex(c2)
+            else when cg_k(c2) == K_TYPE_NAME:
+                ft = sm_bstc(cg_lex(c2))
+            else when cg_k(c2) == K_TYPE_FN:
+                ft = sm_canon(c2)
+            else when cg_k(c2) == K_LITERAL_EXPR && cg_tt(c2) == T_INTEGER:
+                field_offset = cg_iv(c2) as I32
+            k2 = k2 + 1
+        when vfc < 128:
+            sm_us(CG_VFS_FN2, vfc, fn2)
+            sm_us(CG_VFS_FT, vfc, sm_dup(ft))
+            nd_set(CG_VFS_OFF, vfc, field_offset)
+            nd_set(CG_VFS_KIND, vfc, 0)
+            vfc = vfc + 1
+        i = i + 1
+    let current_offset: I32 = 0
+    i = 0
+    loop:
+        when i >= vfc:
+            break
+        when nd_get(CG_VFS_KIND, i) == 1:
+            let ubase: I32 = nd_get(CG_VFS_OFF, i)
+            when ubase > current_offset:
+                cg_af(hub_format("    char _pad%d[%d];\n" as Ptr, i, ubase - current_offset))
+                current_offset = ubase
+            cg_ap("    union {\n" as Ptr)
+            let j: I32 = 0
+            loop:
+                when j >= nd_get(CG_VFS_MEMC, i):
+                    break
+                cg_af(hub_format("        %s\n" as Ptr, sm_ug(CG_VFS_MEM, i * 8 + j)))
+                j = j + 1
+            cg_ap("    };\n" as Ptr)
+            current_offset = ubase + nd_get(CG_VFS_GSZ, i)
+            i = i + 1
+            continue
+        let fn2b: Ptr = sm_ug(CG_VFS_FN2, i)
+        let ftb: Ptr = sm_ug(CG_VFS_FT, i)
+        let fo: I32 = nd_get(CG_VFS_OFF, i)
+        let ctb: Ptr = sm_bstc(ftb)
+        let is_fn: Bool = sm_isfn(ftb)
+        let fsz: I32 = 8
+        when !is_fn:
+            fsz = sm_vtsz(ftb)
+            when fsz <= 0:
+                fsz = cg_ctsz(ctb)
+        when fo >= 0 && fo > current_offset:
+            cg_af(hub_format("    char _pad%d[%d];\n" as Ptr, i, fo - current_offset))
+            current_offset = fo
+        when is_fn:
+            let fptr: Ptr = sm_fnptr2c(ftb)
+            let m: I32 = sm_find(fptr, " (*)(" as Ptr)
+            when m >= 0:
+                let pret: Ptr = cg_sub(fptr, 0, m)
+                cg_af(hub_format("    %s (*%s)(%s;\n" as Ptr, pret, fn2b, cg_sub(fptr, m + 5, hub_strlen(fptr))))
+            else:
+                cg_af(hub_format("    %s %s;\n" as Ptr, fptr, fn2b))
+        else:
+            cg_af(hub_format("    %s %s;\n" as Ptr, ctb, fn2b))
+        current_offset = current_offset + fsz
+        i = i + 1
+    cg_af(hub_format("} %s __attribute__((packed));\n#pragma pack()\n" as Ptr, vn))
+    return 0
+
+let CG_GFN_CAP: I32 = 512
+
+fn cg_gen_fn_body(block: I32) -> I32:
+    when block < 0 || cg_k(block) != K_BLOCK:
+        return 0
+    cg_sal_push()
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(block):
+            break
+        when cg_gen_stmt(cg_c(block, i)) < 0:
+            cg_sal_pop()
+            return -1
+        i = i + 1
+    cg_sal_pop()
+    return 0
+
+fn cg_gen_fn(n: I32) -> I32:
+    when cg_cc(n) < 1:
+        return -1
+    let fn_name: Ptr = cg_lex(cg_c(n, 0))
+    let has_body: Bool = false
+    let i: I32 = 1
+    loop:
+        when i >= cg_cc(n):
+            break
+        when cg_k(cg_c(n, i)) == K_BLOCK:
+            has_body = true
+        i = i + 1
+    when !has_body:
+        return 0
+    i = 0
+    loop:
+        when i >= CG_GFN_N:
+            break
+        when sm_streq(sm_ug(CG_GFN, i), fn_name):
+            return 0
+        i = i + 1
+    when CG_GFN_N < CG_GFN_CAP:
+        sm_us(CG_GFN, CG_GFN_N, fn_name)
+        CG_GFN_N = CG_GFN_N + 1
+    let fn2: Ptr = fn_name
+    let rt: Ptr = "void" as Ptr
+    let rt_bs: Ptr = 0 as Ptr
+    let bi: I32 = -1
+    i = 1
+    loop:
+        when i >= cg_cc(n):
+            break
+        when cg_k(cg_c(n, i)) == K_TYPE_NAME:
+            rt_bs = cg_lex(cg_c(n, i))
+            rt = sm_bstc(rt_bs)
+        else when cg_k(cg_c(n, i)) == K_BLOCK:
+            bi = i
+        i = i + 1
+    CG_CURRT = rt_bs
+    CG_CURRTV = 0
+    when rt_bs != 0 && sm_isviewty(rt_bs):
+        CG_CURRTV = 1
+    when sm_streq(fn2, "main"):
+        rt = "int" as Ptr
+        when CG_NOARENA != 0:
+            cg_ap("int main(int __bscc_argc, char **__bscc_argv) {\n_bscc_set_args(__bscc_argc, __bscc_argv);\nsignal(SIGPIPE, SIG_IGN);\nsrand((unsigned int)((unsigned long)time(NULL) ^ ((unsigned long)getpid() << 16)));\n" as Ptr)
+        else when CG_JIT != 0:
+            cg_ap("int main(int __bscc_argc, char **__bscc_argv) {\n_bscc_set_args(__bscc_argc, __bscc_argv);\nhub_arena_init_nx();\nsignal(SIGPIPE, SIG_IGN);\nsrand((unsigned int)((unsigned long)time(NULL) ^ ((unsigned long)getpid() << 16)));\n" as Ptr)
+        else:
+            cg_ap("int main(int __bscc_argc, char **__bscc_argv) {\n_bscc_set_args(__bscc_argc, __bscc_argv);\nhub_arena_init();\nsignal(SIGPIPE, SIG_IGN);\nsrand((unsigned int)((unsigned long)time(NULL) ^ ((unsigned long)getpid() << 16)));\n" as Ptr)
+    else when CG_CURRTV == 1:
+        let ctv: Ptr = sm_bstc(rt_bs)
+        cg_af(hub_format("void %s(%s* __ret_0" as Ptr, cg_mangle(fn2), ctv))
+        when cg_fnp_count(n) > 0:
+            cg_ap(", " as Ptr)
+        cg_gen_params(n)
+        cg_ap(") {\n" as Ptr)
+    else:
+        cg_af(hub_format("%s %s" as Ptr, rt, cg_mangle(fn2)))
+        cg_ap("(" as Ptr)
+        cg_gen_params(n)
+        cg_ap(") {\n" as Ptr)
+    CG_LEVEL = CG_LEVEL + 1
+    CG_VPC = 0
+    let j: I32 = 1
+    loop:
+        when j >= cg_cc(n):
+            break
+        let par: I32 = cg_c(n, j)
+        when cg_k(par) == K_PARAM:
+            let pt_bs: Ptr = 0 as Ptr
+            let pn: Ptr = 0 as Ptr
+            let k: I32 = 0
+            loop:
+                when k >= cg_cc(par):
+                    break
+                let pc: I32 = cg_c(par, k)
+                when cg_k(pc) == K_TYPE_NAME:
+                    pt_bs = cg_lex(pc)
+                else when cg_k(pc) == K_TYPE_PTR && cg_cc(pc) >= 1 && cg_k(cg_c(pc, 0)) == K_TYPE_NAME:
+                    pt_bs = cg_lex(cg_c(pc, 0))
+                else when cg_k(pc) == K_IDENT_EXPR:
+                    pn = cg_lex(pc)
+                k = k + 1
+            when pn != 0 && pt_bs != 0 && sm_isviewty(pt_bs):
+                let is_ptr_param: Bool = false
+                let k3: I32 = 0
+                loop:
+                    when k3 >= cg_cc(par):
+                        break
+                    let ch3: I32 = cg_c(par, k3)
+                    when cg_k(ch3) == K_TYPE_PTR || cg_k(ch3) == K_BORROW_TYPE:
+                        is_ptr_param = true
+                    k3 = k3 + 1
+                when !is_ptr_param:
+                    let ct2: Ptr = sm_bstc(pt_bs)
+                    cg_af(hub_format("#define __bscc_%s (*%s__p)\n" as Ptr, pn, pn))
+                    cg_af(hub_format("%s %s = __bscc_%s;\n" as Ptr, ct2, pn, pn))
+                when CG_VPC < 32:
+                    sm_us(CG_VPN, CG_VPC, pn)
+                    CG_VPC = CG_VPC + 1
+        j = j + 1
+    when bi >= 0:
+        when cg_gen_fn_body(cg_c(n, bi)) < 0:
+            CG_LEVEL = CG_LEVEL - 1
+            return -1
+    let u: I32 = 0
+    loop:
+        when u >= CG_VPC:
+            break
+        let pnu: Ptr = sm_ug(CG_VPN, u)
+        cg_af(hub_format("#undef __bscc_%s\n" as Ptr, pnu))
+        cg_af(hub_format("*%s__p = %s;\n" as Ptr, pnu, pnu))
+        u = u + 1
+    CG_LEVEL = CG_LEVEL - 1
+    cg_indent()
+    cg_ap("}\n\n" as Ptr)
+    CG_CURRT = 0 as Ptr
+    CG_CURRTV = 0
+    return 0
+
+fn cg_is_term(s: I32) -> Bool:
+    let k: I32 = cg_k(s)
+    return k == K_RETURN_STMT || k == K_BREAK_STMT || k == K_CONTINUE_STMT || k == K_TRAP_STMT
+
+fn cg_gen_when(n: I32) -> I32:
+    when cg_cc(n) < 2:
+        return -1
+    let stmt_start: I32 = CG_SIZE
+    cg_indent()
+    cg_ap("if (" as Ptr)
+    cg_gen_expr(cg_c(n, 0))
+    cg_ap(") {\n" as Ptr)
+    cg_pinsert_at(stmt_start)
+    CG_LEVEL = CG_LEVEL + 1
+    cg_sal_push()
+    let b: I32 = cg_c(n, 1)
+    when cg_k(b) == K_BLOCK:
+        cg_gen_stmt(b)
+    else when cg_is_term(b):
+        cg_indent()
+        cg_gen_stmt(b)
+    else:
+        cg_indent()
+        cg_gen_expr(b)
+        cg_ap(";\n" as Ptr)
+    cg_sal_pop()
+    CG_LEVEL = CG_LEVEL - 1
+    cg_indent()
+    cg_ap("}" as Ptr)
+    let i: I32 = 2
+    loop:
+        when i >= cg_cc(n):
+            break
+        let ci: I32 = cg_c(n, i)
+        when cg_k(ci) == K_WHEN_STMT:
+            cg_gen_when(ci)
+        else when i + 1 < cg_cc(n) && cg_k(cg_c(n, i + 1)) == K_BLOCK:
+            cg_ap(" else if (" as Ptr)
+            cg_gen_expr(ci)
+            cg_pinsert_at(stmt_start)
+            cg_ap(") {\n" as Ptr)
+            CG_LEVEL = CG_LEVEL + 1
+            cg_sal_push()
+            cg_gen_stmt(cg_c(n, i + 1))
+            cg_sal_pop()
+            CG_LEVEL = CG_LEVEL - 1
+            cg_indent()
+            cg_ap("}" as Ptr)
+            i = i + 1
+        else when cg_k(ci) == K_BLOCK:
+            cg_pinsert_at(stmt_start)
+            cg_ap(" else {\n" as Ptr)
+            CG_LEVEL = CG_LEVEL + 1
+            cg_sal_push()
+            cg_gen_stmt(ci)
+            cg_sal_pop()
+            CG_LEVEL = CG_LEVEL - 1
+            cg_indent()
+            cg_ap("}" as Ptr)
+        i = i + 1
+    cg_ap("\n" as Ptr)
+    return 0
+
+fn cg_gen_loop(n: I32) -> Void:
+    cg_indent()
+    cg_ap("for (;;) {\n" as Ptr)
+    CG_LEVEL = CG_LEVEL + 1
+    cg_sal_push()
+    when cg_cc(n) > 0:
+        cg_gen_stmt(cg_c(n, 0))
+    cg_sal_pop()
+    CG_LEVEL = CG_LEVEL - 1
+    cg_indent()
+    cg_ap("}\n" as Ptr)
+
+fn cg_vparam_writeback() -> Void:
+    let u: I32 = 0
+    loop:
+        when u >= CG_VPC:
+            break
+        let pn: Ptr = sm_ug(CG_VPN, u)
+        cg_indent()
+        cg_ap("*" as Ptr)
+        cg_ap(hub_format("%s__p = " as Ptr, pn))
+        cg_ap(hub_format("%s;\n" as Ptr, pn))
+        u = u + 1
+
+fn cg_gen_return(n: I32) -> I32:
+    let stmt_start: I32 = CG_SIZE
+    cg_indent()
+    let ret_var_owned: I32 = 0
+    let ret_var: Ptr = 0 as Ptr
+    when cg_cc(n) > 0 && cg_k(cg_c(n, 0)) == K_IDENT_EXPR:
+        ret_var = cg_lex(cg_c(n, 0))
+        when cg_sal_is_owned(ret_var):
+            ret_var_owned = 1
+            cg_sal_remove(ret_var)
+    when CG_CURRTV == 1 && cg_cc(n) > 0:
+        let ret_expr: I32 = cg_c(n, 0)
+        let ea: Ptr = cg_ta(ret_expr)
+        when cg_k(ret_expr) == K_CALL_EXPR && ea != 0 && sm_isviewty(ea):
+            let saved_target: Ptr = CG_VRT
+            let saved_ref: I32 = CG_VRTR
+            CG_VRT = "__ret_0" as Ptr
+            CG_VRTR = 0
+            cg_gen_expr(ret_expr)
+            CG_VRT = saved_target
+            CG_VRTR = saved_ref
+            cg_pinsert_at(stmt_start)
+            cg_ap(";\n" as Ptr)
+            cg_sal_pop_free()
+            cg_vparam_writeback()
+            cg_indent()
+            cg_ap("return;\n" as Ptr)
+        else:
+            cg_vparam_writeback()
+            cg_ap("*__ret_0 = " as Ptr)
+            cg_gen_expr(ret_expr)
+            cg_pinsert_at(stmt_start)
+            cg_ap(";\n" as Ptr)
+            cg_sal_pop_free()
+            cg_indent()
+            cg_ap("return;\n" as Ptr)
+        return 0
+    when cg_cc(n) > 0:
+        let re: I32 = cg_c(n, 0)
+        let wrap: I32 = 0
+        let rt_ann: Ptr = cg_tya(re)
+        when CG_CURRT != 0 && sm_streq(CG_CURRT, "string") && cg_isstr(rt_ann):
+            when cg_k(re) == K_IDENT_EXPR && ret_var_owned == 1:
+                wrap = 0
+            else when cg_k(re) == K_CALL_EXPR || cg_k(re) == K_BINARY_EXPR:
+                wrap = 0
+            else:
+                wrap = 1
+        when ret_var_owned == 1:
+            cg_sal_pop_free()
+            cg_vparam_writeback()
+            cg_ap("return " as Ptr)
+            cg_ap(hub_format("%s" as Ptr, ret_var))
+            cg_pinsert_at(stmt_start)
+            cg_ap(";\n" as Ptr)
+        else:
+            let tmpn: I32 = CG_TMP
+            CG_TMP = CG_TMP + 1
+            let ret_type_c: Ptr = "char*" as Ptr
+            when CG_CURRT != 0 && hub_strlen(CG_CURRT) > 0:
+                ret_type_c = sm_bstc(CG_CURRT)
+            when ret_type_c == 0 || hub_strlen(ret_type_c) == 0:
+                ret_type_c = "char*" as Ptr
+            cg_indent()
+            cg_ap("{\n" as Ptr)
+            CG_LEVEL = CG_LEVEL + 1
+            cg_indent()
+            cg_ap(hub_format("%s " as Ptr, ret_type_c))
+            cg_ap(hub_format("__bs_ret_%d = " as Ptr, tmpn))
+            when wrap == 1:
+                cg_ap("hub_from_cstr(" as Ptr)
+            cg_gen_expr(re)
+            when wrap == 1:
+                cg_ap(")" as Ptr)
+            cg_ap(";\n" as Ptr)
+            cg_sal_rmv_expr(re)
+            cg_sal_pop_free()
+            cg_vparam_writeback()
+            cg_indent()
+            cg_ap(hub_format("return __bs_ret_%d;\n" as Ptr, tmpn))
+            CG_LEVEL = CG_LEVEL - 1
+            cg_indent()
+            cg_ap("}\n" as Ptr)
+            cg_pinsert_at(stmt_start)
+    else:
+        cg_sal_pop_free()
+        cg_vparam_writeback()
+        cg_ap("return" as Ptr)
+        cg_pinsert_at(stmt_start)
+        cg_ap(";\n" as Ptr)
+    return 0
+
+fn cg_gen_block(n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(n):
+            break
+        cg_gen_stmt(cg_c(n, i))
+        i = i + 1
+    return 0
+
+fn cg_gen_stmt(n: I32) -> I32:
+    g_cs = g_cs + 1
+    when g_cs > g_cs_peak:
+        g_cs_peak = g_cs
+    let r: I32 = cg_gen_stmt_i(n)
+    g_cs = g_cs - 1
+    return r
+
+fn cg_gen_stmt_i(n: I32) -> I32:
+    when n < 0:
+        return 0
+    let k: I32 = cg_k(n)
+    when k == K_LET_STMT:
+        return cg_gen_let(n)
+    when k == K_ASSIGN_STMT:
+        return cg_gen_assign(n)
+    when k == K_IMPORT:
+        return 0
+    when k == K_CONST_DECL:
+        cg_gen_const(n)
+        return 0
+    when k == K_EXTERN:
+        cg_gen_extern(n)
+        return 0
+    when k == K_FN_DECL:
+        return cg_gen_fn(n)
+    when k == K_VIEW_DECL:
+        return cg_gen_view(n)
+    when k == K_WHEN_STMT:
+        return cg_gen_when(n)
+    when k == K_LOOP_STMT:
+        cg_gen_loop(n)
+        return 0
+    when k == K_BREAK_STMT:
+        cg_indent()
+        cg_ap("break;\n" as Ptr)
+        return 0
+    when k == K_CONTINUE_STMT:
+        cg_indent()
+        cg_ap("continue;\n" as Ptr)
+        return 0
+    when k == K_RETURN_STMT:
+        return cg_gen_return(n)
+    when k == K_TRAP_STMT:
+        cg_indent()
+        cg_ap("abort();\n" as Ptr)
+        return 0
+    when k == K_BLOCK:
+        return cg_gen_block(n)
+    when k == K_BINARY_EXPR || k == K_IDENT_EXPR || k == K_LITERAL_EXPR || k == K_CALL_EXPR || k == K_BORROW_EXPR || k == K_TYPE_CAST || k == K_UNARY_EXPR:
+        let stmt_start: I32 = CG_SIZE
+        cg_indent()
+        cg_gen_expr(n)
+        cg_pinsert_at(stmt_start)
+        cg_ap(";\n" as Ptr)
+        return 0
+    when k == K_VARIADIC:
+        cg_ap("..." as Ptr)
+        return 0
+    return 0
+
+# ----------------------------------------------------------------
+# 六、头文件与前向声明（拓扑排序 view → fn 原型）
+# ----------------------------------------------------------------
+
+fn cg_gen_header() -> Void:
+    cg_ap("/* Generated by ByteStream Compiler v0.1.0 */\n" as Ptr)
+    cg_ap("#include \"bscc_runtime.h\"\n\n" as Ptr)
+
+fn cg_view_depends(view: I32, type_name: Ptr) -> Bool:
+    when view < 0 || cg_k(view) != K_VIEW_DECL:
+        return false
+    let i: I32 = 1
+    loop:
+        when i >= cg_cc(view):
+            return false
+        let fd: I32 = cg_c(view, i)
+        when cg_k(fd) == K_FIELD_DECL:
+            let j: I32 = 0
+            loop:
+                when j >= cg_cc(fd):
+                    break
+                let c: I32 = cg_c(fd, j)
+                when cg_k(c) == K_TYPE_NAME && sm_streq(cg_lex(c), type_name):
+                    return true
+                when cg_k(c) == K_TYPE_FN:
+                    let kk: I32 = 0
+                    loop:
+                        when kk >= cg_cc(c):
+                            break
+                        let sub: I32 = cg_c(c, kk)
+                        when sub >= 0 && cg_k(sub) == K_TYPE_NAME && sm_streq(cg_lex(sub), type_name):
+                            return true
+                        kk = kk + 1
+                j = j + 1
+        i = i + 1
+    return false
+
+fn cg_gen_fwd(ast: I32) -> Void:
+    when ast < 0 || cg_k(ast) != K_PROGRAM:
+        return
+    cg_ap("/* Type definitions */\n" as Ptr)
+    let views: Ptr = ptr_calloc(256, 8)
+    let vc: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(ast):
+            break
+        when vc >= 256:
+            break
+        when cg_c(ast, i) >= 0 && cg_k(cg_c(ast, i)) == K_VIEW_DECL:
+            sm_us(views, vc, cg_c(ast, i) as U64 as Ptr)
+            vc = vc + 1
+        i = i + 1
+    let emitted: Ptr = ptr_calloc(256, 4)
+    let total: I32 = 0
+    loop:
+        when total >= vc:
+            break
+        let progress: Bool = false
+        i = 0
+        loop:
+            when i >= vc:
+                break
+            when nd_get(emitted, i) == 0:
+                let blocked: Bool = false
+                let j: I32 = 0
+                loop:
+                    when j >= vc:
+                        break
+                    when j != i && nd_get(emitted, j) == 0:
+                        let dep_name: Ptr = cg_lex(cg_c(sm_ug(views, j) as I32, 0))
+                        when cg_view_depends(sm_ug(views, i) as I32, dep_name):
+                            blocked = true
+                            break
+                    j = j + 1
+                when !blocked:
+                    cg_gen_view(sm_ug(views, i) as I32)
+                    nd_set(emitted, i, 1)
+                    total = total + 1
+                    progress = true
+            i = i + 1
+        when !progress:
+            i = 0
+            loop:
+                when i >= vc:
+                    break
+                when nd_get(emitted, i) == 0:
+                    cg_gen_view(sm_ug(views, i) as I32)
+                    nd_set(emitted, i, 1)
+                    total = total + 1
+                i = i + 1
+            break
+    cg_ap("\n/* Forward declarations */\n" as Ptr)
+    let dn: Ptr = ptr_calloc(256, 8)
+    let dc: I32 = 0
+    i = 0
+    loop:
+        when i >= cg_cc(ast):
+            break
+        let ch: I32 = cg_c(ast, i)
+        when ch >= 0 && cg_k(ch) == K_FN_DECL && cg_cc(ch) >= 1:
+            let fn_name: Ptr = cg_lex(cg_c(ch, 0))
+            when !sm_streq(fn_name, "main"):
+                let sbi: I32 = sm_find_sym(fn_name)
+                when sbi >= 0 && nd_get(SYM_BI, sbi) != 0:
+                    i = i + 1
+                    continue
+                let already: Bool = false
+                let di: I32 = 0
+                loop:
+                    when di >= dc:
+                        break
+                    when sm_streq(sm_ug(dn, di), fn_name):
+                        already = true
+                        break
+                    di = di + 1
+                when already:
+                    i = i + 1
+                    continue
+                when dc < 256:
+                    sm_us(dn, dc, fn_name)
+                    dc = dc + 1
+                let is_ext: Bool = false
+                let e: I32 = 0
+                loop:
+                    when e >= cg_cc(ast):
+                        break
+                    let en: I32 = cg_c(ast, e)
+                    when en >= 0 && cg_k(en) == K_EXTERN:
+                        let st: I32 = 0
+                        when cg_cc(en) > 0 && cg_k(cg_c(en, 0)) == K_LITERAL_EXPR:
+                            st = 1
+                        let ei: I32 = st
+                        loop:
+                            when ei >= cg_cc(en):
+                                break
+                            let efn: I32 = cg_c(en, ei)
+                            when cg_k(efn) == K_FN_DECL && cg_cc(efn) >= 1 && sm_streq(cg_lex(cg_c(efn, 0)), fn_name):
+                                is_ext = true
+                                break
+                            ei = ei + 1
+                    when is_ext:
+                        break
+                    e = e + 1
+                when is_ext:
+                    i = i + 1
+                    continue
+                let rt: Ptr = "void" as Ptr
+                let rt_bs: Ptr = 0 as Ptr
+                let j: I32 = 1
+                loop:
+                    when j >= cg_cc(ch):
+                        break
+                    when cg_k(cg_c(ch, j)) == K_TYPE_NAME:
+                        rt_bs = cg_lex(cg_c(ch, j))
+                        rt = sm_bstc(rt_bs)
+                        break
+                    j = j + 1
+                let ret_is_view: Bool = rt_bs != 0 && sm_isviewty(rt_bs)
+                when ret_is_view:
+                    let ct: Ptr = sm_bstc(rt_bs)
+                    let mn: Ptr = cg_mangle(fn_name)
+                    cg_af(hub_format("void %s(%s* __ret_0" as Ptr, mn, ct))
+                    when cg_fnp_count(ch) > 0:
+                        cg_ap(", " as Ptr)
+                    cg_gen_params(ch)
+                    cg_ap(");\n" as Ptr)
+                else:
+                    let mn2: Ptr = cg_mangle(fn_name)
+                    cg_af(hub_format("%s %s" as Ptr, rt, mn2))
+                    cg_ap("(" as Ptr)
+                    cg_gen_params(ch)
+                    cg_ap(");\n" as Ptr)
+        i = i + 1
+    cg_ap("\n" as Ptr)
+
+# ----------------------------------------------------------------
+# 七、常量折叠与死代码消除（codegen 前；C 于 semantic_check 之后执行）
+# ----------------------------------------------------------------
+
+fn cg_fold_binary(tt: I32, a: I64, b: I64) -> I64:
+    when tt == T_PLUS:
+        return a + b
+    when tt == T_MINUS:
+        return a - b
+    when tt == T_STAR:
+        return a * b
+    when tt == T_SLASH:
+        when b != 0:
+            return a / b
+        return 0 as I64
+    when tt == T_PERCENT:
+        when b != 0:
+            return a % b
+        return 0 as I64
+    when tt == T_SHL:
+        return a << b
+    when tt == T_SHR:
+        return a >> b
+    when tt == T_BIT_AND:
+        return a & b
+    when tt == T_BIT_OR:
+        return a | b
+    when tt == T_BIT_XOR:
+        return a ^ b
+    when tt == T_LT:
+        when a < b:
+            return 1 as I64
+        return 0 as I64
+    when tt == T_GT:
+        when a > b:
+            return 1 as I64
+        return 0 as I64
+    when tt == T_LE:
+        when a <= b:
+            return 1 as I64
+        return 0 as I64
+    when tt == T_GE:
+        when a >= b:
+            return 1 as I64
+        return 0 as I64
+    when tt == T_EQ:
+        when a == b:
+            return 1 as I64
+        return 0 as I64
+    when tt == T_NE:
+        when a != b:
+            return 1 as I64
+        return 0 as I64
+    when tt == T_AND:
+        when a != 0 && b != 0:
+            return 1 as I64
+        return 0 as I64
+    when tt == T_OR:
+        when a != 0 || b != 0:
+            return 1 as I64
+        return 0 as I64
+    return 0 as I64
+
+fn cg_fold_expr(n: I32) -> Void:
+    # 就地改写 ND_K, 值只存 CG_LV/CG_LXS（见 cg_emit 的"一次 codegen"不变式）
+    when n < 0:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(n):
+            break
+        cg_fold_expr(cg_c(n, i))
+        i = i + 1
+    when cg_k(n) == K_BINARY_EXPR && cg_cc(n) >= 2:
+        let l: I32 = cg_c(n, 0)
+        let r: I32 = cg_c(n, 1)
+        when cg_k(l) == K_LITERAL_EXPR && cg_k(r) == K_LITERAL_EXPR && cg_tt(l) == T_INTEGER && cg_tt(r) == T_INTEGER:
+            let lv: I64 = cg_iv(l)
+            let rv: I64 = cg_iv(r)
+            let res: I64 = cg_fold_binary(cg_tt(n), lv, rv)
+            nd_set(ND_K, n, K_LITERAL_EXPR)
+            nd_set(ND_TT, n, T_INTEGER)
+            cg_setfold(n, res)
+    when cg_k(n) == K_UNARY_EXPR && cg_cc(n) >= 1:
+        let c: I32 = cg_c(n, 0)
+        when cg_k(c) == K_LITERAL_EXPR && cg_tt(c) == T_INTEGER && cg_tt(n) == T_MINUS:
+            nd_set(ND_TT, n, T_INTEGER)
+            cg_setfold(n, 0 - cg_iv(c))
+            nd_set(ND_K, n, K_LITERAL_EXPR)
+
+fn cg_fold(ast: I32) -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(ast):
+            break
+        cg_fold_expr(cg_c(ast, i))
+        i = i + 1
+
+fn cg_dce_block(block: I32) -> Void:
+    when block < 0 || cg_cc(block) == 0:
+        return
+    let reached: Bool = false
+    let wi: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(block):
+            break
+        let c: I32 = cg_c(block, i)
+        when reached:
+            i = i + 1
+            continue
+        when cg_is_term(c):
+            reached = true
+        wi = wi + 1
+        i = i + 1
+    when reached && wi < cg_cc(block):
+        let last: I32 = cg_c(block, wi - 1)
+        nd_set(ND_NS, last, -1)
+        nd_set(ND_NC, block, wi)
+
+fn cg_dce_pass(n: I32) -> Void:
+    when n < 0:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(n):
+            break
+        cg_dce_pass(cg_c(n, i))
+        i = i + 1
+    when cg_k(n) == K_BLOCK:
+        cg_dce_block(n)
+
+fn cg_dce(ast: I32) -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(ast):
+            break
+        cg_dce_pass(cg_c(ast, i))
+        i = i + 1
+
+# ----------------------------------------------------------------
+# 八、总装与驱动
+# ----------------------------------------------------------------
+
+fn cg_generate(ast: I32) -> Ptr:
+    sm_reorder(ast)
+    CG_LEVEL = 0
+    cg_sal_init()
+    cg_gen_header()
+    cg_gen_fwd(ast)
+    let i: I32 = 0
+    loop:
+        when i >= cg_cc(ast):
+            break
+        let ch: I32 = cg_c(ast, i)
+        when ch >= 0 && cg_k(ch) != K_VIEW_DECL:
+            cg_gen_stmt(ch)
+        i = i + 1
+    return CG_OUT
+
+# 完整 codegen 管线（对应 bscc_compile 的 constant_fold + dead_code_elim +
+# codegen_generate + Tier-A prelude 拼接），返回 C 源串
+#
+# 不变式：同一 AST 只能过一次 cg_emit。cg_fold_expr 就地改写节点 kind,
+# 折叠值只记在 CG_LV/CG_LXS 侧表里, 而 cg_init 会释放并重建这两张表——
+# 第二次 cg_emit 时所有常量折叠值读到 0, 生成的程序语义即被悄悄改坏。
+# 需要换产物变体（如 exe C → JIT 镜像）时, 必须回到 check 重解析再出 C。
+fn cg_emit(main_path: Ptr, root: Ptr) -> Ptr:
+    let ast: I32 = SM_AST
+    cg_init()
+    cg_fold(ast)
+    cg_dce(ast)
+    cg_generate(ast)
+    let out2: Ptr = sm_dup(CG_OUT)
+    when CG_JIT != 0:
+        out2 = sm_dup(hub_format("%s\nint bs_jit_entry(void) {\n    int __rc = main(0, (char**)(void*)0);\n    hub_arena_reset();\n    return __rc;\n}\n" as Ptr, out2))
+    let pre: Ptr = hub_readfile("lib/runtime/prelude.out.c" as string) as Ptr
+    when pre != 0:
+        let combined: Ptr = sm_dup(hub_format("%s\n%s" as Ptr, out2, pre))
+        return combined
+    return out2
+
+fn cg_main() -> I32:
+    let inpath: string = hub_getenv("BSCODEGEN_IN")
+    let root: string = hub_getenv("BSCODEGEN_ROOT")
+    let outp: string = hub_getenv("BSCODEGEN_OUT")
+    let ip: Ptr = inpath as Ptr
+    when ip == 0 || hub_strlen(ip) == 0:
+        hub_println("用法: BSCODEGEN_IN=<file> BSCODEGEN_ROOT=<repo> BSCODEGEN_OUT=<out.c> codegen" as string)
+        return 2
+    let na: string = hub_getenv("BSCODEGEN_NOARENA")
+    when na as Ptr != 0 && sm_streq(na as Ptr, "1"):
+        CG_NOARENA = 1
+    sm_init()
+    let rp: Ptr = root as Ptr
+    when rp == 0 || hub_strlen(rp) == 0:
+        rp = "." as Ptr
+    let rc: I32 = sm_compile(ip, sm_dup(rp))
+    when SM_ERN > 0:
+        hub_fprintf(hub_stderr(), "编译错误 (%d):\n" as Ptr, SM_ERN as I32)
+        let i: I32 = 0
+        loop:
+            when i >= SM_ERN:
+                break
+            hub_fprintf(hub_stderr(), "  %s\n" as Ptr, ptr_read_u64(ptr_add(SM_ER, i as I32 * 8)) as Ptr)
+            i = i + 1
+    when rc != 0 || SM_AST < 0:
+        return 1
+    let src: Ptr = cg_emit(ip, sm_dup(rp))
+    let op: Ptr = outp as Ptr
+    when op == 0 || hub_strlen(op) == 0:
+        op = sm_dup(hub_format("%s.c" as Ptr, ip))
+    hub_writefile(op, src)
+    return 0

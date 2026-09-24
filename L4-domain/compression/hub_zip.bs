@@ -1,0 +1,150 @@
+# ================================================================
+# @title: HubZip — ZIP 归档
+# @layer: L4-domain/compression
+# @category: compression
+# @description: ZIP 归档的统一 Hub 表示：条目链 + 压缩数据区；条目含名称/大小/压缩信息与偏移，供归档类场景消费
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, zip, 归档, 压缩, 条目, L4
+# @usage: z = hub_zip_create() 后 hub_zip_add 添加条目，hub_zip_find 按名检索
+# @complexity: medium
+# ================================================================
+
+import "L1-base/hub_ptr.bs"
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+
+# ----------------------------------------------------------------
+# 一、压缩方法常量
+# ----------------------------------------------------------------
+
+const HUB_ZIP_STORE = 0    # 不压缩（直存）
+const HUB_ZIP_DEFLATE = 1  # DEFLATE
+
+# ----------------------------------------------------------------
+# 二、布局（hub.md 第六章定义的字段）
+# entries 为条目链头；data 为压缩数据切片，条目 offset 指向区内偏移
+# ----------------------------------------------------------------
+
+view HubZipEntry:
+    header:         HubHeader @ 0    # type = HUB_ZIP
+    name:           Ptr @ 32         # 条目名（SAL string）
+    size:           U64 @ 40         # 原始大小
+    compressed_size: U64 @ 48       # 压缩后大小
+    offset:         U64 @ 56        # 数据区内偏移
+    crc32:          U32 @ 64        # CRC32 校验
+    method:         U8  @ 68        # 压缩方法：HUB_ZIP_*
+    is_dir:         Bool @ 69       # 是否目录条目
+    next:           Ptr @ 72        # 下一条目
+
+const HUB_ZIP_ENTRY_SIZE = 80
+
+view HubZip:
+    header:         HubHeader @ 0    # type = HUB_ARCHIVE
+    entry_count:    U32 @ 32         # 条目数
+    total_size:     U64 @ 40         # 解压后总大小
+    compressed_size: U64 @ 48       # 压缩后总大小
+    entries:        Ptr @ 56         # 条目链头
+    data:           HubSlice @ 64    # 压缩数据区
+
+const HUB_ZIP_SIZE = 120
+
+# ----------------------------------------------------------------
+# 三、生命周期
+# ----------------------------------------------------------------
+
+fn hub_zip_create(data_cap: I32) -> HubZip:
+    let z: HubZip
+    z.header = hub_header_create(HUB_ARCHIVE, HUB_ZIP_SIZE as U32)
+    z.entry_count = 0 as U32
+    z.total_size = 0 as U64
+    z.compressed_size = 0 as U64
+    z.entries = 0 as Ptr
+    z.data = slice_create(1, data_cap)
+    return z
+
+# 释放：数据切片与全部条目节点均为堆资源，逐一归还
+# 算法：先释放数据区，再沿条目链逐节点释放
+fn hub_zip_free(z: HubZip):
+    slice_free(z.data)
+    let cur: Ptr = z.entries
+    loop:
+        when cur == 0:
+            break
+        let nx: Ptr = *(ptr_add(cur, 72) as *Ptr)
+        ptr_free(cur)
+        cur = nx
+    z.entries = 0 as Ptr
+    z.entry_count = 0 as U32
+
+# ----------------------------------------------------------------
+# 四、条目操作
+# ----------------------------------------------------------------
+
+# 添加条目：登记元信息并把内容写入数据区
+# 算法：数据区追加内容（slice_push 逐字节），offset 记录起始位置；
+# method 为直存时 crc32 先置 0，校验计算由压缩编解码器补齐
+fn hub_zip_add(z: HubZip, name: Ptr, content: Ptr, n: U64, method: U8, is_dir: Bool) -> I32:
+    let e: Ptr = ptr_calloc(HUB_ZIP_ENTRY_SIZE as U64, 1)
+    # 头部 type 置 HUB_ZIP 子类型
+    *(e as *U16) = HUB_ZIP
+    *(ptr_add(e, 32) as *Ptr) = name
+    *(ptr_add(e, 40) as *U64) = n
+    *(ptr_add(e, 48) as *U64) = n
+    # 数据区当前写位置即本条目偏移
+    *(ptr_add(e, 56) as *U64) = z.data.len as U64
+    *(ptr_add(e, 64) as *U32) = 0
+    *(ptr_add(e, 68) as *U8) = method
+    *(ptr_add(e, 69) as *U8) = is_dir as U8
+    *(ptr_add(e, 72) as *Ptr) = 0
+    # 尾插条目链，保持添加顺序
+    when z.entries == 0:
+        z.entries = e
+    else:
+        let cur: Ptr = z.entries
+        loop:
+            when *(ptr_add(cur, 72) as *Ptr) == 0:
+                break
+            cur = *(ptr_add(cur, 72) as *Ptr)
+        *(ptr_add(cur, 72) as *Ptr) = e
+    z.entry_count = z.entry_count + 1
+    z.total_size = z.total_size + n
+    z.compressed_size = z.compressed_size + n
+    # 目录条目无内容
+    when is_dir:
+        return 0
+    # 内容写入数据区
+    let i: U64 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(z.data, ptr_add(content, i as I32))
+        i = i + 1
+    return 0
+
+# 按名检索条目；未命中返回空指针
+# 算法：链表顺序遍历，逐节点字符串比较
+fn hub_zip_find(z: HubZip, name: Ptr) -> Ptr:
+    let cur: Ptr = z.entries
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        when hub_str_eq(*(ptr_add(cur, 32) as *Ptr), name):
+            return cur
+        cur = *(ptr_add(cur, 72) as *Ptr)
+    return 0 as Ptr
+
+# 读取条目内容到 out：按 offset 与 size 从数据区拷出
+# 算法：先检索条目，再按偏移定位数据区切片
+fn hub_zip_read(z: HubZip, name: Ptr, out: Ptr) -> I32:
+    let e: Ptr = hub_zip_find(z, name)
+    when e == 0:
+        return -1
+    let off: U64 = *(ptr_add(e, 56) as *U64)
+    let sz: U64 = *(ptr_add(e, 40) as *U64)
+    ptr_memcpy(out, ptr_add(z.data.data, off as I32), sz)
+    return 0
+
+# 条目数
+fn hub_zip_count(z: HubZip) -> I32:
+    return z.entry_count as I32

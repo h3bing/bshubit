@@ -1,0 +1,161 @@
+# ================================================================
+# @title: ToolCommon — 文件类工具共用件
+# @layer: L6-app/agent
+# @category: agent
+# @description: 工具族共用的三件事：从 ToolCtx 取工作区内路径、把命令串安全写入 /bin/sh 的单引号、在内存里做子串替换
+# @related: tool_ctx.bs, tool_path.bs, tool_args.bs, L4-domain/system/hub_process.bs
+# @ai_keywords: hub, tool, 工作区, 引用, quoting, 替换, replace, L6, agent
+# @usage: tool_take_path(ctx, args, unit) 取围栏内绝对路径；tool_sh_quote(ws) 得可安全进单引号的串
+# @complexity: low
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_path.bs"
+
+# 参数表里统一的路径键名（一处定义，四工具与守卫同读）
+const TOOL_KEY_PATH = "path"
+
+# bash 的命令键名：编排层拿它与计划里 verify 节点的 `verify_cmd` **逐字节**比对来落证据，
+# 两处各写一遍字面量就是这条比对随时可能静默失效
+const TOOL_KEY_COMMAND = "command"
+
+# ----------------------------------------------------------------
+# 一、取「工作区内」路径
+# out 为 8 字节堆 out 单元，成功时写入 Tier-2 绝对路径（调用方 tool_heap_free）
+# 返回 0 或 PATH_ERR_*/TOOL_ERR_*；越界一律由本函数挡住，工具体不再判
+# ----------------------------------------------------------------
+
+fn tool_take_path(ctx: Ptr, args: Ptr, out: Ptr) -> I32:
+    when ctx == 0 || args == 0 || out == 0:
+        return TOOL_ERR_ARG
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let ws: Ptr = cx.workspace
+    when ws == 0:
+        return TOOL_ERR_ARG
+    let raw: Ptr = tool_args_get(args, TOOL_KEY_PATH as Ptr)
+    when raw == 0 || hub_strlen(raw) == 0:
+        return PATH_ERR_ARG
+    return tool_path_resolve_into(ws, raw, out)
+
+# 只判「在工作区内」而不改路径：给 edit/bash 复用同一口径
+fn tool_in_workspace(ctx: Ptr, path: Ptr) -> I32:
+    when ctx == 0 || path == 0:
+        return TOOL_ERR_ARG
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let ws: Ptr = cx.workspace
+    let n: I32 = hub_strlen(ws)
+    when tool_path_within(path, hub_strlen(path), ws, n):
+        return TOOL_ERR_OK
+    return PATH_ERR_OUTSIDE
+
+# 把取路径的负码翻译成「模型下一步能照做」的话：错误信息是给被审者的，
+# 不是给人看的日志 —— 这一条直接决定内循环一轮能不能收敛。
+fn tool_take_reason(rc: I32) -> Ptr:
+    when rc == PATH_ERR_ARG:
+        return "path: 参数缺失或工作区未配置（需绝对路径）" as Ptr
+    when rc == PATH_ERR_LONG:
+        return "path: 路径过长，请改用工作区内的相对短路径" as Ptr
+    when rc == PATH_ERR_DEEP:
+        return "path: 目录层级过深" as Ptr
+    when rc == PATH_ERR_ESC:
+        return "path: 路径以 .. 越出工作区，禁止访问区外文件" as Ptr
+    when rc == PATH_ERR_OUTSIDE:
+        return "path: 目标不在本账户工作区内，禁止读写" as Ptr
+    when rc == PATH_ERR_NOMEM:
+        return "path: 解析缓冲分配失败，请重试" as Ptr
+    when rc == TOOL_ERR_ARG:
+        return "path: 缺少 path 参数，或调用上下文未配置工作区" as Ptr
+    when rc == TOOL_ERR_ROW:
+        return "path: 解析所需内存分配失败，请重试" as Ptr
+    return "path: 解析失败" as Ptr
+
+# ----------------------------------------------------------------
+# 二、/bin/sh 单引号安全化
+# 算法：' 替换为 '"'"'（闭合-追加引用-重开），其余逐字保留。
+# 用途仅限我们自己生成的路径片段（工作区根），命令正文不进 shell 二次解析。
+# 返回 Tier-2 堆串（不含外层引号），调用方 tool_heap_free
+# ----------------------------------------------------------------
+
+fn tool_sh_quote(s: Ptr) -> Ptr:
+    when s == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(s)
+    let cap: I32 = n * 4 + 1
+    let buf: Ptr = tool_heap_zero(cap)
+    when buf == 0:
+        return 0 as Ptr
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 39:
+            ptr_memcpy(ptr_add(buf, w), "'\\''" as Ptr, 4 as U64)
+            w = w + 4
+        else:
+            ptr_write_u8(ptr_add(buf, w), c)
+            w = w + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, w), 0)
+    return buf
+
+# ----------------------------------------------------------------
+# 三、内存子串替换
+# 算法：先扫一遍计次（0 次回 TOOL_ERR_SCHEMA，多次且未开 all 亦回该码并带次数），
+#       再按新长度一次性分配、逐段拷入。不做原地扩缩，避免二次拷贝边界失配。
+# out 为 8 字节 out 单元，成功时写入替换后的 Tier-2 串
+# 返回：替换次数（>0）；负为 TOOL_ERR_*
+# ----------------------------------------------------------------
+
+const REPLACE_ERR_COUNT = -41   # 命中次数不符（0 或多处未开 all）
+
+fn tool_replace_all(content: Ptr, old: Ptr, neu: Ptr, all: I32, out: Ptr) -> I32:
+    when content == 0 || old == 0 || neu == 0 || out == 0:
+        return TOOL_ERR_ARG
+    let olen: I32 = hub_strlen(old)
+    when olen == 0:
+        return TOOL_ERR_SCHEMA
+    let clen: I32 = hub_strlen(content)
+    let nlen: I32 = hub_strlen(neu)
+    let hits: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i + olen > clen:
+            break
+        when hub_memcmp(ptr_add(content, i), old, olen as U64) == 0:
+            hits = hits + 1
+            i = i + olen
+        else:
+            i = i + 1
+    when hits == 0:
+        *(out as *Ptr) = 0 as Ptr
+        return REPLACE_ERR_COUNT
+    when hits > 1 && all == 0:
+        *(out as *Ptr) = 0 as Ptr
+        return REPLACE_ERR_COUNT
+    let total: I32 = clen - (hits * olen) + (hits * nlen)
+    when total + 1 >= TOOL_PATH_MAX * 16:
+        return TOOL_ERR_OUTPUT
+    let buf: Ptr = tool_heap_zero(total + 1)
+    when buf == 0:
+        return TOOL_ERR_ROW
+    let w: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= clen:
+            break
+        when j + olen <= clen && hub_memcmp(ptr_add(content, j), old, olen as U64) == 0:
+            ptr_memcpy(ptr_add(buf, w), neu, nlen as U64)
+            w = w + nlen
+            j = j + olen
+        else:
+            ptr_write_u8(ptr_add(buf, w), ptr_read_u8(ptr_add(content, j)))
+            w = w + 1
+            j = j + 1
+    ptr_write_u8(ptr_add(buf, w), 0)
+    *(out as *Ptr) = buf
+    return hits

@@ -1,0 +1,401 @@
+# ================================================================
+# @title: CompilePipe — 统一编译管道
+# @layer: main-flow/L5-pipe
+# @category: compiler
+# @description: ByteStream 编译流程收敛为 CompileStageOps 注册表（规范 §6.6.6）：
+#   check（词法/语法/语义 → 诊断表）、c（折叠/DCE/代码生成 → C99 串）、
+#   exe（内部集成 libtcc 内存编译 → 可执行文件）与 jit（libtcc MEMORY 模式
+#   进程内编译并直接运行 main）四个阶段，只经唯一查找点分派；
+#   各阶段返回统一 COMPILE_ERR_* 码族。输入支持文件路径与字符串源
+#   （compile_pipe_create_str）。持久字符串走 Tier-2 真堆（hub_heap_*），
+#   跨 hub_arena_reset 存活，满足 bshost/bslsp 长跑无泄漏要求。
+#   复用 L4-domain/compiler 自举前端，产出与 bin/bscc --emit-c 逐字节一致。
+#   新增阶段 = 表加一行
+# @related: L4-domain/compiler/codegencore.bs, L4-domain/compiler/semacore.bs, L5-pipe/doc_pipe.bs
+# @ai_keywords: hub, compilepipe, 编译管道, 自举, 注册表, 诊断, codegen, jit, libtcc
+# @usage: p = compile_pipe_create(src, root)（或 create_str）后 compile_pipe_run(p,"check")
+#   查诊断、compile_pipe_to(p,"c"|"exe"|"jit")，compile_pipe_jit_rc 取程序退出码，
+#   最后 compile_pipe_close
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/compiler/codegencore.bs"
+
+# ----------------------------------------------------------------
+# 一、管道阶段状态常量（窄类型注册：与 state U8 字段比较免 as）
+# ----------------------------------------------------------------
+
+const CP_NEW       : U8 = 0   # 已登记源（文件或字符串）未分析
+const CP_CHECKED   : U8 = 1   # 语义通过, AST 就绪
+const CP_GENERATED : U8 = 2   # C 源已生成
+const CP_CLOSED    : U8 = 3   # 已关闭
+
+# ----------------------------------------------------------------
+# 二、错误码常量（统一各阶段返回语义）
+# ----------------------------------------------------------------
+
+const COMPILE_ERR_OK         = 0    # 成功
+const COMPILE_ERR_SKIP       = 1    # 该阶段跳过（非错误）
+const COMPILE_ERR_OPEN       = -1   # 源路径无效或读取失败
+const COMPILE_ERR_LEX        = -2   # 词法失败
+const COMPILE_ERR_PARSE      = -3   # 语法失败
+const COMPILE_ERR_SEMA       = -4   # 诊断非空（含语义错误）
+const COMPILE_ERR_NOT_OPENED = -5   # 前置阶段未运行
+const COMPILE_ERR_STAGE      = -6   # 阶段名未注册 / libtcc 编译失败
+const COMPILE_ERR_EMIT       = -7   # 代码生成无产物
+const COMPILE_ERR_BIND       = -8   # 绑定无效阶段
+const COMPILE_ERR_JIT        = -9   # JIT relocate/入口解析失败
+
+# ----------------------------------------------------------------
+# 三、统一编译管道视图
+# src/root/out/text/csrc 为 Tier-2 真堆字符串（hub_heap_dup 拷贝,
+# 跨 arena reset 存活; close/重设时 hub_heap_free 释放）
+# ----------------------------------------------------------------
+
+view CompilePipe:
+    header: HubHeader @ 0     # type = HUB_PIPELINE
+    src:    Ptr @ 32          # 主文件路径 / 字符串源诊断名
+    root:   Ptr @ 40          # 导入根
+    state:  U8 @ 48           # 当前阶段：CP_*
+    nerr:   I32 @ 52          # 诊断条数
+    errs:   Ptr @ 56          # 诊断串指针表（u64 步距, sm 池持有, 仅本周期有效）
+    ast:    I32 @ 64          # 语义通过后的 PROGRAM 节点（-1 = 无）
+    csrc:   Ptr @ 72          # 阶段 c 产物：C99 源（NUL 结尾, 堆持有）
+    out:    Ptr @ 80          # 阶段 exe 产物：可执行文件输出路径
+    text:   Ptr @ 88          # 字符串源（0 = 按 src 文件路径读文件）
+    jitrc:  I32 @ 96          # 阶段 jit：被运行程序 main 返回值
+
+const COMPILE_PIPE_SIZE = 104
+
+# ----------------------------------------------------------------
+# 四、阶段 Ops 注册表（规范 §6.6.6：分派收敛到唯一查找点）
+# run 统一收 CompilePipe 的存储指针; need = 前置状态下限
+# ----------------------------------------------------------------
+
+view CompileStageOps:
+    stage: Ptr            @ 0    # 判别键（阶段名 check/c/exe/jit）
+    run:   fn(Ptr) -> I32 @ 8    # 执行阶段, 返回 COMPILE_ERR_*
+    need:  U8             @ 16   # 要求管道已达状态（< 则拒跑）
+
+const COMPILE_STAGE_OPS_SIZE = 24  # 仅备注; 遍历用 sizeof（packed 结构实步距 17）
+
+const CP_TCC_OUTPUT_MEMORY: I32 = 1
+const CP_TCC_OUTPUT_EXE   : I32 = 2
+const CP_TCC_RELOCATE_AUTO: I32 = 1
+
+# 阶段结果回传通道：run 内以视图形参直接字段赋值同步进管道
+# （注册表 fn(Ptr) 通道拿到的是形参的临时副本, 改它不回写, 故结果经此中转）
+let G_CP_STATE: U8 = 0
+let G_CP_NERR: I32 = 0
+let G_CP_ERRS: Ptr = 0 as Ptr
+let G_CP_AST: I32 = -1
+let G_CP_CSRC: Ptr = 0 as Ptr
+let G_CP_JITRC: I32 = 0
+# 本次生成目标产物变体（1 = JIT 镜像内运行）与已生成 C 的变体：
+# 折叠/DCE 就地改写 AST, 同一 AST 只能过一次 codegen, 故 C 只按目标变体
+# 生成一次; 变体不符时由 compile_pipe_to 先全量重编译再按新变体重出。
+let G_CP_WANT_JIT: I32 = 0
+let G_CP_GEN_JIT: I32 = 0
+
+# 长跑宿主（bshost/bslsp）周期回收：释放本周期 arena 内存（编译器表、
+# 诊断串、SM_SP 池等）。必须在两次 check 之间、且诊断已被消费后调用；
+# 管道自身的 src/root/text/out/csrc 为真堆拷贝, 跨 reset 存活。
+fn compile_pipe_cycle_reset() -> Void:
+    hub_arena_reset()
+
+# libtcc 静态库路径（可经 compile_pipe_set_libtcc 配置; 0 = 按名链接）
+let G_CP_LIBTCC: Ptr = 0 as Ptr
+
+# 配置 libtcc 静态库位置（跨平台由上层从 JSON 配置传入; 拷入真堆）
+fn compile_pipe_set_libtcc(path: Ptr) -> Void:
+    hub_heap_free(G_CP_LIBTCC)
+    G_CP_LIBTCC = 0 as Ptr
+    when path != 0 && hub_strlen(path) > 0:
+        G_CP_LIBTCC = hub_heap_dup(path as Ptr)
+
+# 配置递归深度硬限（跨平台栈容量; 0 = 不限制）。上层从 JSON 配置读入,
+# 由 bshost/bslsp 启动时设置一次。超限解析报错而非栈溢出崩溃。
+fn compile_pipe_set_depth_limits(expr_lim: I32, stmt_lim: I32) -> Void:
+    PD_EXPR_LIM = expr_lim
+    PD_STMT_LIM = stmt_lim
+
+fn cp_libtcc_link(s: Ptr) -> Void:
+    hub_tcc_add_library(s, "m" as Ptr)
+    hub_tcc_add_library(s, "z" as Ptr)
+    when G_CP_LIBTCC != 0:
+        hub_tcc_add_file(s, G_CP_LIBTCC)
+    else:
+        hub_tcc_add_library(s, "tcc" as Ptr)
+    hub_tcc_add_library(s, "dl" as Ptr)
+    hub_tcc_add_library(s, "pthread" as Ptr)
+
+# check 阶段：全量重编译（sm_init 全量复位各表 → 天然幂等）
+fn cp_stage_check(pp: Ptr) -> I32:
+    let p: CompilePipe = *(pp as *CompilePipe)
+    when p.src == 0 || hub_strlen(p.src) == 0:
+        G_CP_STATE = CP_NEW
+        G_CP_NERR = 0
+        G_CP_ERRS = 0 as Ptr
+        G_CP_AST = -1
+        G_CP_CSRC = 0 as Ptr
+        G_CP_GEN_JIT = 0
+        return COMPILE_ERR_OPEN
+    sm_init()
+    let rc: I32 = 0
+    when p.text != 0:
+        rc = sm_compile_text(p.src, p.text, p.root)
+    else:
+        rc = sm_compile(p.src, p.root)
+    G_CP_STATE = CP_CHECKED
+    when rc != 0 || SM_AST < 0:
+        G_CP_STATE = CP_NEW
+    G_CP_NERR = SM_ERN
+    G_CP_ERRS = SM_ER
+    G_CP_AST = SM_AST
+    G_CP_CSRC = 0 as Ptr
+    G_CP_GEN_JIT = 0
+    when G_CP_STATE == CP_NEW:
+        return COMPILE_ERR_SEMA
+    return COMPILE_ERR_OK
+
+# c 阶段：折叠 → DCE → 代码生成（复用 check 的 SM_AST 现场; AST 只可过一次
+# codegen —— 折叠会把运算符节点就地改写成字面量, 故按目标变体生成一次即定）
+fn cp_stage_c(pp: Ptr) -> I32:
+    let p: CompilePipe = *(pp as *CompilePipe)
+    CG_JIT = G_CP_WANT_JIT
+    let src: Ptr = cg_emit(p.src, p.root)
+    CG_JIT = 0
+    when src == 0 || hub_strlen(src) == 0:
+        return COMPILE_ERR_EMIT
+    G_CP_STATE = CP_GENERATED
+    G_CP_CSRC = hub_heap_dup(src as Ptr)
+    when G_CP_CSRC == 0:
+        G_CP_STATE = CP_CHECKED
+        return COMPILE_ERR_EMIT
+    G_CP_GEN_JIT = G_CP_WANT_JIT
+    return COMPILE_ERR_OK
+
+fn cp_libtcc_prepare(csrc: Ptr, out_path: Ptr) -> Ptr:
+    let s: Ptr = hub_tcc_new()
+    when s == 0:
+        return 0 as Ptr
+    let ot: I32 = CP_TCC_OUTPUT_MEMORY
+    when out_path != 0:
+        ot = CP_TCC_OUTPUT_EXE
+    hub_tcc_set_output_type(s, ot)
+    hub_tcc_set_options(s, "-w" as Ptr)
+    return s
+
+# exe 阶段：内部集成 libtcc 内存编译并写出可执行文件（不落盘 .c、不 fork 编译器）
+fn cp_stage_exe(pp: Ptr) -> I32:
+    let p: CompilePipe = *(pp as *CompilePipe)
+    when p.csrc == 0 || hub_strlen(p.csrc) == 0:
+        return COMPILE_ERR_EMIT
+    when p.out == 0 || hub_strlen(p.out) == 0:
+        return COMPILE_ERR_OPEN
+    let s: Ptr = cp_libtcc_prepare(p.csrc, p.out)
+    when s == 0:
+        return COMPILE_ERR_STAGE
+    let inc: Ptr = sm_join(p.root, "bootcompiler" as Ptr)
+    hub_tcc_add_include_path(s, inc)
+    when hub_tcc_compile_string(s, p.csrc) != 0:
+        hub_tcc_delete(s)
+        return COMPILE_ERR_STAGE
+    cp_libtcc_link(s)
+    when hub_tcc_output_file(s, p.out) != 0:
+        hub_tcc_delete(s)
+        return COMPILE_ERR_STAGE
+    hub_tcc_delete(s)
+    return COMPILE_ERR_OK
+
+# jit 阶段：以本管道的 JIT 变体 C（c 阶段按 G_CP_WANT_JIT 生成, 含
+# hub_arena_init_nx + bs_jit_entry 显式 hub_arena_reset, 进程内运行零泄漏）
+# libtcc MEMORY 模式编译 + relocate + 直接运行, 退出码经 jitrc 回传。
+# 不重出 C：折叠/DCE 已就地改写 AST, 二次 codegen 会读到覆写后的字面量。
+fn cp_stage_jit(pp: Ptr) -> I32:
+    let p: CompilePipe = *(pp as *CompilePipe)
+    G_CP_JITRC = 0
+    when p.csrc == 0 || hub_strlen(p.csrc) == 0:
+        return COMPILE_ERR_EMIT
+    when G_CP_GEN_JIT == 0:
+        return COMPILE_ERR_STAGE
+    let jsrc: Ptr = p.csrc
+    let s: Ptr = cp_libtcc_prepare(jsrc, 0 as Ptr)
+    when s == 0:
+        return COMPILE_ERR_STAGE
+    let inc: Ptr = sm_join(p.root, "bootcompiler" as Ptr)
+    hub_tcc_add_include_path(s, inc)
+    when hub_tcc_compile_string(s, jsrc) != 0:
+        hub_tcc_delete(s)
+        return COMPILE_ERR_STAGE
+    when hub_tcc_relocate(s, CP_TCC_RELOCATE_AUTO) != 0:
+        hub_tcc_delete(s)
+        return COMPILE_ERR_JIT
+    let e: Ptr = hub_tcc_get_symbol(s, "bs_jit_entry" as Ptr)
+    when e == 0:
+        hub_tcc_delete(s)
+        return COMPILE_ERR_JIT
+    G_CP_JITRC = hub_tcc_call_entry(e)
+    hub_tcc_delete(s)
+    return COMPILE_ERR_OK
+
+# 静态阶段表（v0.5.0 表字面量）：行数由字面量推导, countof 供唯一查找点取界,
+# 新增阶段 = 表加一行, 无手工 COUNT 同步。
+let G_COMPILE_STAGES: [CompileStageOps; _] = [
+    CompileStageOps { stage: "check" as Ptr, run: cp_stage_check, need: CP_NEW },
+    CompileStageOps { stage: "c" as Ptr, run: cp_stage_c, need: CP_CHECKED },
+    CompileStageOps { stage: "exe" as Ptr, run: cp_stage_exe, need: CP_GENERATED },
+    CompileStageOps { stage: "jit" as Ptr, run: cp_stage_jit, need: CP_GENERATED }
+]
+
+# 唯一查找点：未命中 = 阶段不受支持（调用方出专属错误码, 不落 default 实现）
+fn cp_find_ops(stage: Ptr) -> Ptr:
+    let row: Ptr = G_COMPILE_STAGES
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_COMPILE_STAGES):
+            break
+        when hub_str_eq(*(row as *Ptr), stage):
+            return row
+        row = ptr_add(row, sizeof(CompileStageOps))
+        i = i + 1
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 五、统一入口：调用方只接触这些函数
+# ----------------------------------------------------------------
+
+# 创建管道（文件源）：src/root 拷入真堆, 状态 CP_NEW
+fn compile_pipe_create(src: Ptr, root: Ptr) -> CompilePipe:
+    let p: CompilePipe
+    p.header = hub_header_create(HUB_PIPELINE, COMPILE_PIPE_SIZE as U32)
+    p.src = hub_heap_dup(src as Ptr)
+    let rp: Ptr = root
+    when rp == 0 || hub_strlen(rp) == 0:
+        rp = "." as Ptr
+    p.root = hub_heap_dup(rp)
+    p.state = CP_NEW
+    p.nerr = 0
+    p.errs = 0 as Ptr
+    p.ast = -1
+    p.csrc = 0 as Ptr
+    p.out = 0 as Ptr
+    p.text = 0 as Ptr
+    p.jitrc = 0
+    return p
+
+# 创建管道（字符串源）：name 仅作诊断显示名, text 为源码文本
+fn compile_pipe_create_str(name: Ptr, text: Ptr, root: Ptr) -> CompilePipe:
+    let p: CompilePipe = compile_pipe_create(name, root)
+    when text != 0:
+        p.text = hub_heap_dup(text as Ptr)
+    return p
+
+# 运行单个注册阶段：查表分派 + 前置状态校验 + 结果通道同步
+fn compile_pipe_run(p: CompilePipe, stage: Ptr) -> I32:
+    when p.state == CP_CLOSED:
+        return COMPILE_ERR_NOT_OPENED
+    let ops: Ptr = cp_find_ops(stage)
+    when ops == 0:
+        return COMPILE_ERR_STAGE
+    let o: CompileStageOps = *(ops as *CompileStageOps)
+    when p.state < o.need:
+        return COMPILE_ERR_NOT_OPENED
+    let rc: I32 = o.run(p as Ptr)
+    p.state = G_CP_STATE
+    p.nerr = G_CP_NERR
+    p.errs = G_CP_ERRS
+    p.ast = G_CP_AST
+    p.jitrc = G_CP_JITRC
+    when stage != 0 && hub_strcmp(stage, "c") == 0:
+        when p.csrc != 0:
+            hub_heap_free(p.csrc)
+        p.csrc = G_CP_CSRC
+    return rc
+
+# 顺序驱动到目标阶段（check → c → exe/jit 自动补齐前置）。目标变体先于
+# 生成写入 G_CP_WANT_JIT; 管道已按另一变体生成过 → 先全量重编译（幂等）
+# 再按新变体出 C, 保证同一 AST 只过一次 codegen。
+fn compile_pipe_to(p: CompilePipe, stage: Ptr) -> I32:
+    G_CP_WANT_JIT = 0
+    when stage != 0 && hub_strcmp(stage, "jit") == 0:
+        G_CP_WANT_JIT = 1
+    when p.state >= CP_GENERATED && G_CP_GEN_JIT != G_CP_WANT_JIT:
+        let rr: I32 = compile_pipe_run(p, "check" as Ptr)
+        when rr != COMPILE_ERR_OK:
+            return rr
+    when p.state < CP_CHECKED:
+        let rc: I32 = compile_pipe_run(p, "check" as Ptr)
+        when rc != COMPILE_ERR_OK:
+            return rc
+    when stage != 0 && hub_strcmp(stage, "check") != 0:
+        when p.state < CP_GENERATED:
+            let r2: I32 = compile_pipe_run(p, "c" as Ptr)
+            when r2 != COMPILE_ERR_OK:
+                return r2
+        when hub_strcmp(stage, "exe") == 0:
+            return compile_pipe_run(p, "exe" as Ptr)
+        when hub_strcmp(stage, "jit") == 0:
+            return compile_pipe_run(p, "jit" as Ptr)
+    return COMPILE_ERR_OK
+
+# 诊断查询：第 i 条诊断文本（0 ≤ i < nerr; 仅在本周期有效, 消费要趁早）
+fn compile_pipe_diagnostic(p: CompilePipe, i: I32) -> Ptr:
+    when p.errs == 0 || i < 0 || i >= p.nerr:
+        return 0 as Ptr
+    return ptr_read_u64(ptr_add(p.errs, i as I32 * 8)) as Ptr
+
+# 取 C 源产物（未生成 = 0; 归管道所有, 勿释放）
+fn compile_pipe_csrc(p: CompilePipe) -> Ptr:
+    when p.state == CP_GENERATED:
+        return p.csrc
+    return 0 as Ptr
+
+# 取 jit 阶段被运行程序的 main 返回值
+fn compile_pipe_jit_rc(p: CompilePipe) -> I32:
+    return p.jitrc
+
+# 写 C 源到 out_path; 返回 COMPILE_ERR_*
+fn compile_pipe_write_c(p: CompilePipe, out_path: Ptr) -> I32:
+    when p.state != CP_GENERATED || p.csrc == 0:
+        return COMPILE_ERR_EMIT
+    when out_path == 0 || hub_strlen(out_path) == 0:
+        return COMPILE_ERR_OPEN
+    when hub_writefile(out_path, p.csrc) == false:
+        return COMPILE_ERR_EMIT
+    return COMPILE_ERR_OK
+
+# 设定 exe 阶段输出路径（拷入真堆）
+fn compile_pipe_set_out(p: CompilePipe, out_path: Ptr) -> I32:
+    when out_path == 0 || hub_strlen(out_path) == 0:
+        return COMPILE_ERR_OPEN
+    hub_heap_free(p.out)
+    p.out = hub_heap_dup(out_path as Ptr)
+    return COMPILE_ERR_OK
+
+# 关闭管道：释放全部真堆字符串
+fn compile_pipe_close(p: CompilePipe) -> Void:
+    hub_heap_free(p.src)
+    hub_heap_free(p.root)
+    hub_heap_free(p.csrc)
+    hub_heap_free(p.out)
+    hub_heap_free(p.text)
+    p.src = 0 as Ptr
+    p.root = 0 as Ptr
+    p.csrc = 0 as Ptr
+    p.out = 0 as Ptr
+    p.text = 0 as Ptr
+    p.errs = 0 as Ptr
+    p.nerr = 0
+    p.state = CP_CLOSED
+
+# 绑定扩展钩子：校验阶段名是否在册
+fn compile_pipe_bind(p: CompilePipe, stage: Ptr, impl_fn: Ptr) -> I32:
+    when impl_fn == 0:
+        return COMPILE_ERR_BIND
+    when cp_find_ops(stage) == 0:
+        return COMPILE_ERR_BIND
+    return COMPILE_ERR_OK

@@ -1,0 +1,219 @@
+# ================================================================
+# @title: LlmTransportOps — 大模型传输注册表
+# @layer: L6-app/agent
+# @category: agent
+# @description: 以「请求体文本进、响应体文本出」的契约挂载 http/https/relay 三种传输实现，唯一查找点 llm_transport_find_ops，未命中回 LLM_ERR_TRANSPORT；传输行不依赖 provider 类型，故二者无循环 import
+# @related: core.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/llm/transport_http.bs, L6-app/agent/llm/llm_provider.bs
+# @ai_keywords: llm, transport, 传输, 注册表, TLS, http, endpoint, 接缝, agent
+# @usage: llm_transport_register("http", llm_http_open, llm_http_exchange, llm_http_close, 0) 挂载；llm_transport_row_open(row, ep) 调用
+# @complexity: low
+# ================================================================
+#
+# 这块注册表是「主线」与「TLS 风险」之间的接缝：P1 只挂 http 行即可跑通全链路，
+# P2 的 https 是**后补的一行表**，provider / orchestrator / 工具层一律不改。
+#
+# 契约（三条，逐条可检）：
+#   1) exchange 的入参是**已序列化的 JSON 请求体**，出参是**原始响应体**，
+#      两侧都是 Tier-2 堆串、各有一个明确主人（见 tool_ctx.bs §三 与 bug.md §12.2.1）；
+#   2) 回调永不返回视图结构体（bug.md §3.4）：open 回连接指针，exchange 回 I32 码；
+#   3) 未命中回专属负码，不落兜底实现 —— 没有「默认走 http」这种省事写法。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码（-51..-58 段，与 TOOL_/GUARD_/BUDGET_/PATH_/EDIT_ 互斥，见 bug.md §12.2.4）
+# ----------------------------------------------------------------
+
+const LLM_ERR_TRANSPORT = -51   # 传输名未注册
+const LLM_ERR_OPEN      = -52   # 连接建立失败（DNS/拒绝/超时）
+const LLM_ERR_EXCHANGE  = -53   # 收发失败或状态码非 2xx
+const LLM_ERR_PARSE     = -54   # 响应体不是合法 JSON 或形状不符
+const LLM_ERR_EMPTY     = -55   # 收到空响应
+const LLM_ERR_DUP       = -56   # 注册重名
+const LLM_ERR_FULL      = -57   # 表满
+const LLM_ERR_ROW       = -58   # 行指针非法 / 槽位未填 / 分配失败
+
+const LLM_TLS_NO  : U8 = 0
+const LLM_TLS_YES : U8 = 1
+
+# ----------------------------------------------------------------
+# 二、端点描述（载体视图，无头部，SIZE 32）
+# 取代设计稿里的 open(host, port) 两参形状：路径 / 鉴权头 / TLS 开关都是端点事实，
+# 拼进标量参数会变成字符串化配置，故收进视图（一处构造，四处可读）。
+# 三个文本字段一律 Tier-2；auth 可空。
+#
+# 纪律：auth 承载密钥，**永不得** hub_format 进任何错误消息、日志或遥测。
+# ----------------------------------------------------------------
+
+view LlmEndpoint:
+    host: Ptr @ 0
+    path: Ptr @ 8                            # 如 /v1/chat/completions
+    auth: Ptr @ 16                           # 完整头值，如 "Bearer xxx"；可空
+    port: I32 @ 24
+    tls:  U8  @ 28
+
+const LLM_ENDPOINT_SIZE = 32
+
+# ----------------------------------------------------------------
+# 三、注册表行（SIZE 80）
+# ----------------------------------------------------------------
+
+view LlmTransportOps:
+    header:     HubHeader @ 0                # type = HUB_LLM_TRANSPORT
+    name:       Ptr  @ 32                    # 全局唯一："http" / "https" / "relay"
+    open_fn:    fn(Ptr) -> Ptr @ 40          # (endpoint) -> 连接句柄；失败回 0
+    exchange_fn: fn(Ptr, Ptr, Ptr) -> I32 @ 48  # (conn, 请求体, out 单元) -> 0
+    close_fn:   fn(Ptr) -> I32 @ 56          # (conn) -> 0
+    supports_tls: U8 @ 64
+    reserved:   U8   @ 65
+    next:       Ptr  @ 72
+
+const LLM_TRANSPORT_SIZE = 80
+const LLM_TRANSPORT_MAX = 16
+
+# ----------------------------------------------------------------
+# 四、注册表状态：全库唯一的注册表可变态（与 G_TOOL_HEAD 同性质）
+# ----------------------------------------------------------------
+
+let G_LLM_HEAD: Ptr = 0 as Ptr
+let G_LLM_COUNT: I32 = 0
+
+# ----------------------------------------------------------------
+# 五、注册与注销
+# 名称 hub_heap_dup 留存：注册方给的多是字面量或 arena 串，二者都可能在下轮失效。
+# fn 槽位不能进 brace-init（§二 第 6 条），故先填 0 再拷贝-赋值-写回。
+# ----------------------------------------------------------------
+
+fn llm_transport_register(name: Ptr, open_fn: fn(Ptr) -> Ptr, exchange_fn: fn(Ptr, Ptr, Ptr) -> I32, close_fn: fn(Ptr) -> I32, supports_tls: U8) -> I32:
+    when name == 0 || hub_strlen(name) == 0 || open_fn == 0 || exchange_fn == 0 || close_fn == 0:
+        return LLM_ERR_ROW
+    when llm_transport_find_ops(name) != 0:
+        return LLM_ERR_DUP
+    when G_LLM_COUNT >= LLM_TRANSPORT_MAX:
+        return LLM_ERR_FULL
+    let row: Ptr = tool_heap_zero(LLM_TRANSPORT_SIZE)
+    when row == 0:
+        return LLM_ERR_ROW
+    *(row as *LlmTransportOps) = LlmTransportOps { header: hub_header_create(HUB_LLM_TRANSPORT, LLM_TRANSPORT_SIZE as U32), name: hub_heap_dup(name), open_fn: 0, exchange_fn: 0, close_fn: 0, supports_tls: supports_tls, reserved: 0, next: G_LLM_HEAD }
+    let v: LlmTransportOps = *(row as *LlmTransportOps)
+    v.open_fn = open_fn
+    v.exchange_fn = exchange_fn
+    v.close_fn = close_fn
+    *(row as *LlmTransportOps) = v
+    G_LLM_HEAD = row
+    G_LLM_COUNT = G_LLM_COUNT + 1
+    return 0
+
+# 未注册即空转（返回 0，不报错）：注册表清空是运维动作，不是模型动作
+fn llm_transport_unregister(name: Ptr) -> I32:
+    when name == 0:
+        return LLM_ERR_ROW
+    let prev: Ptr = 0 as Ptr
+    let cur: Ptr = G_LLM_HEAD
+    loop:
+        when cur == 0:
+            return LLM_ERR_TRANSPORT
+        let row: LlmTransportOps = *(cur as *LlmTransportOps)
+        when hub_str_eq(row.name, name) == true:
+            when prev == 0:
+                G_LLM_HEAD = row.next
+            else:
+                let pv: LlmTransportOps = *(prev as *LlmTransportOps)
+                pv.next = row.next
+                *(prev as *LlmTransportOps) = pv
+            tool_heap_free(row.name)
+            tool_heap_free(cur)
+            G_LLM_COUNT = G_LLM_COUNT - 1
+            return 0
+        prev = cur
+        cur = row.next
+    return LLM_ERR_TRANSPORT
+
+fn llm_transport_clear() -> I32:
+    let cur: Ptr = G_LLM_HEAD
+    let n: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        let row: LlmTransportOps = *(cur as *LlmTransportOps)
+        let nxt: Ptr = row.next
+        tool_heap_free(row.name)
+        tool_heap_free(cur)
+        cur = nxt
+        n = n + 1
+    G_LLM_HEAD = 0 as Ptr
+    G_LLM_COUNT = 0
+    return n
+
+# ----------------------------------------------------------------
+# 六、唯一查找点与行访问
+# ----------------------------------------------------------------
+
+fn llm_transport_find_ops(name: Ptr) -> Ptr:
+    when name == 0:
+        return 0 as Ptr
+    let cur: Ptr = G_LLM_HEAD
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        let row: LlmTransportOps = *(cur as *LlmTransportOps)
+        when hub_str_eq(row.name, name) == true:
+            return cur
+        cur = row.next
+    return 0 as Ptr
+
+fn llm_transport_head() -> Ptr:
+    return G_LLM_HEAD
+
+fn llm_transport_count() -> I32:
+    return G_LLM_COUNT
+
+fn llm_transport_row_next(row: Ptr) -> Ptr:
+    when row == 0:
+        return 0 as Ptr
+    let v: LlmTransportOps = *(row as *LlmTransportOps)
+    return v.next
+
+fn llm_transport_row_name(row: Ptr) -> Ptr:
+    when row == 0:
+        return 0 as Ptr
+    let v: LlmTransportOps = *(row as *LlmTransportOps)
+    return v.name
+
+fn llm_transport_row_tls(row: Ptr) -> U8:
+    when row == 0:
+        return LLM_TLS_NO
+    let v: LlmTransportOps = *(row as *LlmTransportOps)
+    return v.supports_tls
+
+# ----------------------------------------------------------------
+# 七、三个调用槽：行指针由调用方经 find_ops 取得，此处不重复查表。
+# 缺槽回 LLM_ERR_ROW —— 视图字段是 8 字节指针，填了就必须能用，不设兜底。
+# ----------------------------------------------------------------
+
+fn llm_transport_row_open(row: Ptr, ep: Ptr) -> Ptr:
+    when row == 0 || ep == 0:
+        return 0 as Ptr
+    let v: LlmTransportOps = *(row as *LlmTransportOps)
+    when v.open_fn == 0:
+        return 0 as Ptr
+    return v.open_fn(ep)
+
+fn llm_transport_row_exchange(row: Ptr, conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when row == 0 || conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    let v: LlmTransportOps = *(row as *LlmTransportOps)
+    when v.exchange_fn == 0:
+        return LLM_ERR_ROW
+    return v.exchange_fn(conn, req, out)
+
+fn llm_transport_row_close(row: Ptr, conn: Ptr) -> I32:
+    when row == 0 || conn == 0:
+        return LLM_ERR_ROW
+    let v: LlmTransportOps = *(row as *LlmTransportOps)
+    when v.close_fn == 0:
+        return LLM_ERR_ROW
+    return v.close_fn(conn)

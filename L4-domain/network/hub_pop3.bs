@@ -1,0 +1,336 @@
+# ================================================================
+# @title: HubPOP3 — 邮件协议
+# @layer: L4-domain/network
+# @category: network
+# @description: POP3 客户端 (RFC 1939)：收发/行读取复用公共层，命令拼接用 L1 文本模块，正文用 L2 缓冲自动扩容
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_buffer.bs, L2-structure/hub_slice.bs, net_common.bs, hub_message.bs, hub_url.bs
+# @ai_keywords: hub, pop3, 邮件, 行协议, L4
+# @usage: conn = hub_pop3_connect(server, 110) 后 hub_pop3_login/hub_pop3_list/hub_pop3_retr 操作
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — 邮件协议（hub_pop3）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L3-interaction/hub_message.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_buffer.bs"
+import "L4-domain/network/hub_url.bs"
+import "L4-domain/network/net_common.bs"
+import "L1-base/hub_text.bs"
+
+# ============ 迁移自 hub/net/pop3.bs ============
+# 说明: 由 tests/test_hub_pop3_mock.bs 覆盖测试
+# ================================================================
+# ByteStream Net 库 — POP3 客户端
+# ================================================================
+# RFC 1939 compliant POP3 client with TCP socket I/O.
+# Supports: USER/PASS, STAT, LIST, RETR, DELE, NOOP, RSET, QUIT.
+# 依赖: core.bs, net/Message.bs, net/url.bs
+# ================================================================
+
+view HubPOP3Conn:
+    header: HubHeader @ 0   # type = HUB_POP3_CONN
+    sock: I32 @ 32          # TCP socket fd
+    host: Ptr @ 40          # server hostname
+    port: I32 @ 48          # server port (110/995)
+    connected: Bool @ 52    # TCP connected
+    logged_in: Bool @ 53    # authenticated
+    buffer: Ptr @ 56        # recv buffer
+    buf_len: I32 @ 64       # buffer size
+    msg_count: I32 @ 68     # mailbox message count
+    total_size: I32 @ 72    # mailbox total size in octets
+
+# POP3 response codes
+const POP3_OK: I32 = 1
+const POP3_ERR: I32 = 2
+
+# --------------------------------------------------------
+# 连接 to POP3 server
+# --------------------------------------------------------
+fn hub_pop3_connect(server: string, port: I32) -> Ptr:
+    when server == null: return null
+    # TCP 连接建立复用网络公共层
+    let sock: I32 = net_connect_tcp(server, port)
+    when sock < 0: return null
+    let conn: Ptr = ptr_alloc(76 as U64)
+    when conn == null:
+        hub_sys_close(sock)
+        return null
+    # 初始化统一头部（type = HUB_POP3_CONN, size = 76）
+    let conn_header: HubHeader = hub_header_create(HUB_POP3_CONN, 76 as U32)
+    ptr_memcpy(conn, conn_header as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_i32(ptr_add(conn, 32 as I32), sock)
+    ptr_write_ptr(ptr_add(conn, 40 as I32), server)
+    ptr_write_i32(ptr_add(conn, 48 as I32), port)
+    ptr_write_bool(ptr_add(conn, 52 as I32), true)
+    ptr_write_bool(ptr_add(conn, 53 as I32), false)
+    ptr_write_ptr(ptr_add(conn, 56 as I32), ptr_alloc(65536 as U64))
+    ptr_write_i32(ptr_add(conn, 64 as I32), 65536)
+    ptr_write_i32(ptr_add(conn, 68 as I32), 0)
+    ptr_write_i32(ptr_add(conn, 72 as I32), 0)
+    # Read server greeting (+OK ...)
+    let greeting: I32 = hub_pop3_recv_response(conn)
+    when greeting != POP3_OK:
+        hub_pop3_close(conn)
+        return null
+    return conn
+
+# --------------------------------------------------------
+# 读取 POP3 response
+# Returns: POP3_OK (1) for +OK, POP3_ERR (2) for -ERR
+# --------------------------------------------------------
+fn hub_pop3_recv_response(conn: Ptr) -> I32:
+    when conn == null: return POP3_ERR
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    let buf_len: I32 = ptr_read_i32(ptr_add(conn, 64 as I32))
+    when buf == null: return POP3_ERR
+    # 行读取复用网络公共层（自动剥离 CRLF 并追加终止符）
+    let n: I32 = net_recv_line(sock, buf, buf_len)
+    # Check +OK or -ERR
+    when n < 3: return POP3_ERR
+    let first: U8 = ptr_read_u8(buf)
+    when first == 43:  # '+'
+        return POP3_OK
+    return POP3_ERR
+
+# --------------------------------------------------------
+# 发送 POP3 command
+# --------------------------------------------------------
+fn hub_pop3_send_cmd(conn: Ptr, cmd: string) -> Bool:
+    when conn == null: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    return net_send_all(sock, cmd, hub_bytes(cmd))
+
+# --------------------------------------------------------
+# USER 命令
+# --------------------------------------------------------
+fn hub_pop3_user(conn: Ptr, user: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 52 as I32)) == false: return false
+    # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
+    let cmd: Ptr = hub_text_cat2("USER ", user)
+    when cmd == null: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let ok: Bool = net_send_line(sock, cmd)
+    ptr_free(cmd)
+    when ok == false: return false
+    return hub_pop3_recv_response(conn) == POP3_OK
+
+# --------------------------------------------------------
+# PASS 命令
+# --------------------------------------------------------
+fn hub_pop3_pass(conn: Ptr, pass: string) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 52 as I32)) == false: return false
+    # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
+    let cmd: Ptr = hub_text_cat2("PASS ", pass)
+    when cmd == null: return false
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let ok: Bool = net_send_line(sock, cmd)
+    ptr_free(cmd)
+    when ok == false: return false
+    let resp: I32 = hub_pop3_recv_response(conn)
+    when resp == POP3_OK:
+        ptr_write_bool(ptr_add(conn, 53 as I32), true)
+        return true
+    return false
+
+# --------------------------------------------------------
+# 登录 = USER + PASS
+# --------------------------------------------------------
+fn hub_pop3_login(conn: Ptr, user: string, pass: string) -> Bool:
+    when conn == null: return false
+    when user == null || pass == null: return false
+    let uok: Bool = hub_pop3_user(conn, user)
+    when !uok: return false
+    return hub_pop3_pass(conn, pass)
+
+# --------------------------------------------------------
+# STAT command - returns message count and total size
+# --------------------------------------------------------
+fn hub_pop3_stat(conn: Ptr) -> I32:
+    when conn == null: return -1
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return -1
+    when hub_pop3_send_cmd(conn, "STAT\r\n") == false: return -1
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf == null: return -1
+    # Read response line: +OK msg_count total_size（复用网络公共层，自动剥离 CRLF）
+    let pos: I32 = net_recv_line(sock, buf, 4096)
+    when pos < 3: return -1
+    # Parse "+OK N NN"
+    when ptr_read_u8(buf) != 43: return -1  # not '+'
+    # Skip "+OK "
+    let i: I32 = 4
+    # Parse msg_count
+    let count: I32 = 0
+    loop:
+        when i >= pos: break
+        let c: U8 = ptr_read_u8(ptr_add(buf, i as I32))
+        when c == 32: break
+        when c >= 48 && c <= 57:
+            count = count * 10 + (c - 48) as I32
+        i = i + 1
+    # Skip space
+    loop:
+        when i >= pos: break
+        when ptr_read_u8(ptr_add(buf, i as I32)) != 32: break
+        i = i + 1
+    # Parse total_size
+    let total: I32 = 0
+    loop:
+        when i >= pos: break
+        let c: U8 = ptr_read_u8(ptr_add(buf, i as I32))
+        when c == 13 || c == 10: break
+        when c >= 48 && c <= 57:
+            total = total * 10 + (c - 48) as I32
+        i = i + 1
+    ptr_write_i32(ptr_add(conn, 68 as I32), count)
+    ptr_write_i32(ptr_add(conn, 72 as I32), total)
+    return count
+
+# --------------------------------------------------------
+# LIST command - list message size
+# If msg_id > 0, returns specific message size
+# If msg_id == 0, lists all messages
+# --------------------------------------------------------
+fn hub_pop3_list(conn: Ptr, msg_id: I32) -> Ptr:
+    when conn == null: return null
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return null
+    let cmd: Ptr
+    when msg_id > 0:
+        # LIST msg_id（命令拼接复用 L1 文本模块；行发送复用网络公共层）
+        let id_str: Ptr = hub_string(msg_id)
+        when id_str == null: return null
+        let list_cmd: Ptr = hub_text_cat2("LIST ", id_str)
+        ptr_free(id_str)
+        when list_cmd == null: return null
+        let lsock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        let l_ok: Bool = net_send_line(lsock, list_cmd)
+        ptr_free(list_cmd)
+        when l_ok == false: return null
+    else:
+        # LIST (all)
+        when hub_pop3_send_cmd(conn, "LIST\r\n") == false: return null
+    # Read response（复用网络公共层，自动剥离 CRLF）
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf == null: return null
+    when net_recv_line(sock, buf, 4096) < 0: return null
+    return buf
+
+# --------------------------------------------------------
+# RETR command - retrieve message
+# --------------------------------------------------------
+fn hub_pop3_retr(conn: Ptr, msg_id: I32) -> HubMessage:
+    let m: HubMessage = hub_message_create(0, null)
+    when conn == null: return m
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return m
+    # RETR msg_id（命令拼接复用 L1 文本模块；行发送复用网络公共层）
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let id_str: Ptr = hub_string(msg_id)
+    when id_str == null: return m
+    let retr_cmd: Ptr = hub_text_cat2("RETR ", id_str)
+    ptr_free(id_str)
+    when retr_cmd == null: return m
+    let rsock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let r_ok: Bool = net_send_line(rsock, retr_cmd)
+    ptr_free(retr_cmd)
+    when r_ok == false: return m
+    # Read response (+OK ... or -ERR)（复用网络公共层，自动剥离 CRLF）
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf == null: return m
+    let pos: I32 = net_recv_line(sock, buf, 4096)
+    when pos < 3: return m
+    when ptr_read_u8(buf) != 43: return m  # not '+'
+    # Read multiline data until .\r\n（复用 L2 缓冲结构，自动扩容避免截断）
+    let data_buf: HubBuffer = buffer_create(65536)
+    let byte_tmp: Ptr = ptr_alloc(1 as U64)
+    when byte_tmp == null:
+        buffer_free(data_buf)
+        return m
+    loop:
+        let n: I32 = hub_recv(sock, byte_tmp, 1 as U64, 0)
+        when n <= 0: break
+        buffer_write(data_buf, byte_tmp, 1 as U32)
+        # Check for .\r\n termination
+        let wp: I32 = data_buf.write_pos as I32
+        when wp >= 3:
+            let b0: U8 = ptr_read_u8(ptr_add(data_buf.data, (wp - 3) as I32))
+            let b1: U8 = ptr_read_u8(ptr_add(data_buf.data, (wp - 2) as I32))
+            let b2: U8 = ptr_read_u8(ptr_add(data_buf.data, (wp - 1) as I32))
+            when b0 == 13 && b1 == 10 && b2 == 46:
+                # Remove the leading .\r\n (was actually \n.\r\n)
+                data_buf.write_pos = (wp - 2) as U32
+                break
+    let data_pos: I32 = data_buf.write_pos as I32
+    buffer_ensure(data_buf, 1 as U32)
+    ptr_write_u8(ptr_add(data_buf.data, data_pos), 0)
+    ptr_free(byte_tmp)
+    # Set message body
+    let msg_body: Ptr = data_buf.data
+    return m
+
+# --------------------------------------------------------
+# DELE command - mark message for deletion
+# --------------------------------------------------------
+fn hub_pop3_dele(conn: Ptr, msg_id: I32) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    let id_str: Ptr = hub_string(msg_id)
+    let id_len: I32 = hub_bytes(id_str)
+    let cmd: Ptr = ptr_alloc((id_len + 8) as U64)
+    when cmd == null: return false
+    ptr_memcpy(cmd, "DELE ", 5 as U64)
+    ptr_memcpy(ptr_add(cmd, 5 as I32), id_str, id_len as U64)
+    ptr_memcpy(ptr_add(cmd, 5 + id_len as I32), "\r\n", 2 as U64)
+    let len: I32 = 5 + id_len + 2
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    let sent: I32 = hub_send(sock, cmd, len as U64, 0)
+    ptr_free(cmd)
+    when sent <= 0: return false
+    return hub_pop3_recv_response(conn) == POP3_OK
+
+# --------------------------------------------------------
+# NOOP 命令
+# --------------------------------------------------------
+fn hub_pop3_noop(conn: Ptr) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_pop3_send_cmd(conn, "NOOP\r\n") == false: return false
+    return hub_pop3_recv_response(conn) == POP3_OK
+
+# --------------------------------------------------------
+# RSET command - reset deletions
+# --------------------------------------------------------
+fn hub_pop3_rset(conn: Ptr) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_pop3_send_cmd(conn, "RSET\r\n") == false: return false
+    return hub_pop3_recv_response(conn) == POP3_OK
+
+# --------------------------------------------------------
+# QUIT 命令
+# --------------------------------------------------------
+fn hub_pop3_quit(conn: Ptr) -> Bool:
+    when conn == null: return false
+    when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return false
+    when hub_pop3_send_cmd(conn, "QUIT\r\n") == false: return false
+    hub_pop3_recv_response(conn)  # +OK
+    return true
+
+# --------------------------------------------------------
+# 关闭 POP3 connection
+# --------------------------------------------------------
+fn hub_pop3_close(conn: Ptr) -> Void:
+    when conn == null: return
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    when sock > 0:
+        hub_sys_close(sock)
+    let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
+    when buf != null: ptr_free(buf)
+    ptr_free(conn)
+    return

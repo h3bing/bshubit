@@ -1,0 +1,54 @@
+#!/bin/bash
+# 彻底自足门禁: 仅用 bshost（不调用 bscc）重建全部 .bs 交付物, 与仓内已提交
+# 二进制逐字节比对。通过即证明 C 引导编译器对"构建产物"已非必需（bscc 只剩
+# 差分测试基准的角色）。边界如实声明: bootcompiler/compiler.c 与 bscc_runtime.h
+# + 内嵌 libtcc 是 C 运行时/引导层, 无法由任何 .bs 编译器产出（与 GCC/clang/GHC
+# 依赖 C 运行时的固有边界同构）。
+cd "$(dirname "$0")/.." || exit 1
+R="$(pwd)"
+W=$(mktemp -d /tmp/bsonly.XXXXXX); trap 'rm -rf "$W"' EXIT
+
+if [ ! -x bin/bshost ]; then echo "FAIL: bin/bshost 不存在"; exit 1; fi
+
+ok=0; bad=0
+rebuild() {  # 交付物名 源文件
+    local name="$1" src="$2"
+    if ! bin/bshost --root "$R" "$src" -o "$W/$name" >/dev/null 2>&1; then
+        echo "FAIL $name: bshost 重建失败"; bad=$((bad+1)); return
+    fi
+    if cmp -s "$W/$name" "bin/$name"; then
+        echo "OK   $name ← $src （与已提交二进制逐字节一致）"; ok=$((ok+1))
+    else
+        echo "FAIL $name: 与已提交二进制不一致"; diff <(od -c "$W/$name"|head -20) <(od -c "bin/$name"|head -20)|head -6
+        bad=$((bad+1))
+    fi
+}
+
+echo "[1] bshost 自身可复现构建"
+rebuild bshost L6-app/compiler/bs_host.bs
+echo "[2] bslsp 可复现构建"
+rebuild bslsp L6-app/compiler/bs_lsp.bs
+
+echo "[3] 二级自举: bshost 重建 bshost, 再重建一次 → 定点稳定"
+"$W/bshost" --root "$R" L6-app/compiler/bs_host.bs -o "$W/bshost.b" >/dev/null 2>&1
+if cmp -s "$W/bshost" "$W/bshost.b"; then
+    echo "OK   定点: 重建的 bshost 再构建产出相同二进制"; ok=$((ok+1))
+else
+    echo "FAIL 定点: 二次重建不一致"; bad=$((bad+1))
+fi
+
+echo "[4] 运行时链验证: 重建产物能编译并运行程序（内部 libtcc, 无外部编译器）"
+printf 'import "core.bs"\nfn main() -> I32:\n    hub_print("rebuild-ok" as Ptr)\n    return 0\n' > "$W/prog.bs"
+"$W/bshost" --root "$R" "$W/prog.bs" -o "$W/prog" >/dev/null 2>&1 && "$W/prog" > "$W/prog.out" 2>&1
+if [ "$?" -eq 0 ] && grep -q rebuild-ok "$W/prog.out" 2>/dev/null; then
+    echo "OK   重建产物可编译可运行"; ok=$((ok+1))
+else
+    echo "FAIL 重建产物运行异常: $(head -3 "$W/prog.out" 2>/dev/null)"; bad=$((bad+1))
+fi
+"$W/bshost" --root "$R" --jit --string 'fn main() -> I32:
+    return 5' >/dev/null 2>&1
+if [ "$?" -eq 5 ]; then echo "OK   重建产物 jit 退出码透传"; ok=$((ok+1)); else echo "FAIL jit"; bad=$((bad+1)); fi
+
+echo "============================="
+echo "bshost-only 重建: ok=$ok fail=$bad"
+[ "$bad" -eq 0 ]

@@ -1,0 +1,149 @@
+# ================================================================
+# @title: Parquet 编解码器
+# @layer: codec/data
+# @category: codec
+# @description: Parquet 列式文件 ↔ HubIrModel 信封：PAR1 魔数校验、文件尾元数据定位（长度/偏移）、列式布局元信息提取（root=MAP，整数值）；行组级解析由 schema 驱动扩展模块完成
+# @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/codec/codec_registry.bs
+# @ai_keywords: hub, parquet, 编解码, 列式存储, 分析
+# @usage: codec_register(parquet_codec()) 后 codec_decode("parquet", data, n) 返回含元信息定位的 HubIrModel 信封
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+fn pq_put_int(a: Ptr, root: U64, key: Ptr, v: I64):
+    let vh: U64 = ir_int(a, v)
+    let pr: U64 = ir_pair(a, key, vh)
+    ir_append_child(a, root, pr)
+
+# ---------------------------------------------------------------
+# 解码入口：文件级元信息 → 信封（root=MAP，四项 INT 元信息）
+# 算法：校验文件头 PAR1 与文件尾 PAR1 → 读末尾 8 字节
+# （4 字节元数据长度 + 4 字节元数据偏移）→ 元数据偏移、长度、
+# 数据区起始偏移与版本提示入树
+# ---------------------------------------------------------------
+
+fn parquet_decode(data: Ptr, n: I32) -> Ptr:
+    when n < 12:
+        return 0 as Ptr
+    # 文件头魔数 PAR1
+    when hub_ptr_read_u8(data) != 0x50:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(data, 1)) != 0x41:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(data, 2)) != 0x52:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(data, 3)) != 0x31:
+        return 0 as Ptr
+    # 文件尾魔数 PAR1
+    let tail: I32 = n - 4
+    when hub_ptr_read_u8(hub_ptr_add(data, tail)) != 0x50:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(data, tail + 1)) != 0x41:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(data, tail + 2)) != 0x52:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(data, tail + 3)) != 0x31:
+        return 0 as Ptr
+    # 小端读取元数据长度与偏移
+    let meta_len: I32 = hub_ptr_read_u8(hub_ptr_add(data, tail - 8)) + hub_ptr_read_u8(hub_ptr_add(data, tail - 7)) * 256 + hub_ptr_read_u8(hub_ptr_add(data, tail - 6)) * 65536 + hub_ptr_read_u8(hub_ptr_add(data, tail - 5)) * 16777216
+    let meta_off: I32 = hub_ptr_read_u8(hub_ptr_add(data, tail - 4)) + hub_ptr_read_u8(hub_ptr_add(data, tail - 3)) * 256 + hub_ptr_read_u8(hub_ptr_add(data, tail - 2)) * 65536 + hub_ptr_read_u8(hub_ptr_add(data, tail - 1)) * 16777216
+    # 文件级骨架允许元数据紧贴头魔数（encode 产物 meta_off 恒为 4）；仅拒越界与重叠文件尾
+    when meta_len <= 0 || meta_off < 4 || meta_off + meta_len > tail:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(16)
+    let root: U64 = ir_map(a)
+    pq_put_int(a, root, "meta_offset", meta_off as I64)
+    pq_put_int(a, root, "meta_len", meta_len as I64)
+    # 数据区起始偏移：文件头魔数之后
+    pq_put_int(a, root, "data_offset", 4 as I64)
+    # 元数据版本提示（thrift compact 协议首字节低 4 位为版本号）
+    let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, meta_off)) - hub_ptr_read_u8(hub_ptr_add(data, meta_off)) / 16 * 16
+    pq_put_int(a, root, "meta_version", ver as I64)
+    ir_set_root(a, root)
+    return ir_model_create(a)
+
+# ---------------------------------------------------------------
+# 编码：信封 → Parquet 文件骨架
+# 算法：三重校验（信封非空、类型码、root=MAP）→ PAR1 头 →
+# 元数据区（root 携带 "meta" 对则按 TEXT 长度 / RAW 显式长度原样
+# 写入，否则写 1 字节版本占位）→ 元数据长度/偏移（小端）→ PAR1 尾
+# ---------------------------------------------------------------
+
+fn pq_wi32le(out: HubSlice, v: I32):
+    let x: I32 = v
+    slice_wbyte(out, x - x / 256 * 256)
+    x = x / 256
+    slice_wbyte(out, x - x / 256 * 256)
+    x = x / 256
+    slice_wbyte(out, x - x / 256 * 256)
+    x = x / 256
+    slice_wbyte(out, x - x / 256 * 256)
+
+fn pq_puts(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# RAW 载荷按显式长度写出（二进制元数据可含 0 字节，不能走 strlen）
+fn pq_wbytes(out: HubSlice, s: Ptr, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+fn parquet_encode(model: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 128)
+    when model == 0:
+        return out
+    when *(model as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when root == 0 as U64 || ir_kind(a, root) != IR_KIND_MAP:
+        return out
+    # 文件头 PAR1
+    slice_wbyte(out, 0x50)
+    slice_wbyte(out, 0x41)
+    slice_wbyte(out, 0x52)
+    slice_wbyte(out, 0x31)
+    # 元数据区：优先取 root 的 "meta" 对
+    let meta_len: I32 = 0
+    let meta_off: I32 = 4
+    let mh: U64 = ir_map_find(a, root, "meta")
+    when mh != 0 as U64:
+        let k: U8 = ir_kind(a, mh)
+        when k == IR_KIND_TEXT:
+            let s: Ptr = ir_text_of(a, mh)
+            meta_len = hub_strlen(s)
+            pq_puts(out, s)
+        else when k == IR_KIND_RAW:
+            let s2: Ptr = ir_text_of(a, mh)
+            meta_len = ir_len_of(a, mh) as I32
+            pq_wbytes(out, s2, meta_len)
+    when meta_len <= 0:
+        # 占位：thrift compact 版本 1 的协议头字节
+        meta_len = 1
+        slice_wbyte(out, 0x01)
+    # 元数据长度 + 偏移（小端）
+    pq_wi32le(out, meta_len)
+    pq_wi32le(out, meta_off)
+    # 文件尾 PAR1
+    slice_wbyte(out, 0x50)
+    slice_wbyte(out, 0x41)
+    slice_wbyte(out, 0x52)
+    slice_wbyte(out, 0x31)
+    return out
+
+fn parquet_codec() -> Codec:
+    return codec_create("parquet", "parquet", "parquet", parquet_decode, parquet_encode)

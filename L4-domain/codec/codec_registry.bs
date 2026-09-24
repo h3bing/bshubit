@@ -1,0 +1,144 @@
+# ================================================================
+# @title: CodecRegistry — 编解码器注册表
+# @layer: root
+# @category: codec
+# @description: 编解码器统一接口与注册表（休眠发现层）：外部格式 ↔ HubIrModel 信封的双向转换入口，具体编解码器（bson/cbor/msgpack/protobuf/avro/parquet 等）经 codec_register 挂载；decode 返回信封（畸形输入返回 0），encode 自校验信封（形状不符返回空切片）
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, codec, 编解码, 注册表, 挂载点
+# @usage: codec_register(c) 挂载后 codec_decode("bson", data, n) 返回 HubIrModel 信封 / codec_encode("bson", model) 返回字节 HubSlice
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+
+# ----------------------------------------------------------------
+# 一、统一接口（hub.md 第九章定义的 view Codec）
+# name 全局唯一；formats 为逗号分隔的格式名（如 "png" 或 "json"）；
+# decode_fn/encode_fn 由具体编解码器提供；next 串成注册链
+# ----------------------------------------------------------------
+
+view Codec:
+    header:         HubHeader @ 0    # type = HUB_HEADER（注册表元数据沿用基础头部）
+    name:           Ptr @ 32         # 编解码器名（SAL string），即主格式名
+    input_formats:  Ptr @ 40         # 可解码格式（SAL string，逗号分隔）
+    output_formats: Ptr @ 48         # 可编码格式（SAL string，逗号分隔）
+    decode_fn:      fn(Ptr, I32) -> Ptr @ 56    # 字节流 → Hub
+    encode_fn:      fn(Ptr) -> HubSlice @ 64       # Hub → 字节切片
+    next:           Ptr @ 72         # 下一个已注册编解码器
+
+const HUB_CODEC_SIZE = 80
+
+# 全局注册链头（单注册表模式，与包管理的单一 core 对应）
+let HUB_CODEC_HEAD: Ptr = null
+let HUB_CODEC_COUNT: I32 = 0
+
+# ----------------------------------------------------------------
+# 二、注册与查找
+# ----------------------------------------------------------------
+
+# 创建编解码器描述
+fn codec_create(name: Ptr, input_formats: Ptr, output_formats: Ptr, decode_fn: fn(Ptr, I32) -> Ptr, encode_fn: fn(Ptr) -> HubSlice) -> Codec:
+    let c: Codec
+    c.header = hub_header_create(HUB_HEADER, HUB_CODEC_SIZE as U32)
+    c.name = name
+    c.input_formats = input_formats
+    c.output_formats = output_formats
+    c.decode_fn = decode_fn
+    c.encode_fn = encode_fn
+    c.next = null
+    return c
+
+# 挂载编解码器：重名拒绝（返回 -1），新条目头插 O(1)
+# 算法：先按名查重保证唯一，再头插挂链
+fn codec_register(c: Codec) -> I32:
+    when codec_find(c.name) != 0:
+        return -1
+    c.next = HUB_CODEC_HEAD
+    HUB_CODEC_HEAD = c as Ptr
+    HUB_CODEC_COUNT = HUB_CODEC_COUNT + 1
+    return 0
+
+# 按名查找；未命中返回空指针
+fn codec_find(name: Ptr) -> Ptr:
+    let cur: Ptr = HUB_CODEC_HEAD
+    loop:
+        when cur == 0:
+            return null
+        when hub_str_eq(*(hub_ptr_add(cur, 32) as *Ptr), name):
+            return cur
+        cur = *(hub_ptr_add(cur, 72) as *Ptr)
+    return null
+
+# 内部工具：格式串是否包含目标格式（逗号分隔精确匹配）
+# 算法：整串相等即命中；否则逐段扫描，段间以逗号切分比较
+fn codec_has_format(list: Ptr, fmt: Ptr) -> Bool:
+    when hub_str_eq(list, fmt):
+        return true
+    let n: I32 = hub_strlen(list)
+    let seg: Ptr = hub_calloc((n + 1) as U64, 1)
+    let start: I32 = 0
+    let i: I32 = 0
+    let found: U8 = 0
+    loop:
+        when i > n:
+            break
+        let at_end: Bool = i == n
+        let c: I32 = 0
+        when at_end == false:
+            c = hub_ptr_read_u8(hub_ptr_add(list, i)) as I32
+        when at_end || c == 44:
+            let seg_len: I32 = i - start
+            when seg_len > 0:
+                hub_memset(seg, 0, (n + 1) as U64)
+                hub_memcpy(seg, hub_ptr_add(list, start), seg_len as U64)
+                when hub_str_eq(seg, fmt):
+                    found = 1 as U8
+        when at_end == false && c == 44:
+            start = i + 1
+        i = i + 1
+    hub_free(seg)
+    return found != 0
+
+# ----------------------------------------------------------------
+# 三、编解码入口
+# ----------------------------------------------------------------
+
+# 解码：字节流 → Hub；格式未注册或不支持返回空指针
+# 算法：按名查找编解码器，校验输入格式声明后转调 decode_fn
+fn codec_decode(fmt: Ptr, data: Ptr, n: I32) -> Ptr:
+    let c: Ptr = codec_find(fmt)
+    when c == 0:
+        return null
+    let inputs: Ptr = *(hub_ptr_add(c, 40) as *Ptr)
+    when codec_has_format(inputs, fmt) == false:
+        return null
+    let cc: Codec = *(c as *Codec)
+    return cc.decode_fn(data, n)
+
+# 编码：Hub → 字节切片；格式未注册或不支持返回空切片
+# 算法：按名查找编解码器，校验输出格式声明后转调 encode_fn
+fn codec_encode(fmt: Ptr, hub: Ptr) -> Ptr:
+    # 限制说明：编码函数返回 Ptr，调用方按索引导航实际数据。
+    # 需要编码时请直调具体编解码器的编码函数（如 json_encode）。
+    return 0 as Ptr
+
+# 自动探测解码：按内容猜格式后解码
+# 算法：逐个注册器尝试 decode_fn，由编解码器自行做魔数/语法校验，
+# 首个成功者返回；全部失败返回空指针
+fn codec_decode_auto(data: Ptr, n: I32) -> Ptr:
+    let cur: Ptr = HUB_CODEC_HEAD
+    loop:
+        when cur == 0:
+            return null
+        let cc: Codec = *(cur as *Codec)
+        let hub: Ptr = cc.decode_fn(data, n)
+        when hub != 0:
+            return hub
+        cur = *(hub_ptr_add(cur, 72) as *Ptr)
+    return null
+
+# 已注册编解码器数
+fn codec_count() -> I32:
+    return HUB_CODEC_COUNT

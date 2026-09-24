@@ -1,0 +1,319 @@
+# ================================================================
+# @title: YAML 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: YAML ↔ IR 转换：缩进层级解析（两空格缩进）、标量类型推断、行内注释剔除；编码输出两空格缩进 YAML；映射子节点按插入序输出（规范 §10.6）
+# @related: core.bs, L2-structure/hub_ir.bs, codec_registry.bs
+# @ai_keywords: hub, yaml, 编解码, 配置, 缩进, ir
+# @usage: codec_register(yaml_codec()) 后 codec_decode("yaml", data, n) 返回 HubIrModel 信封
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# 全局解析游标
+let Y_SRC: Ptr = 0 as Ptr
+let Y_POS: I32 = 0
+let Y_LEN: I32 = 0
+
+fn y_cur() -> I32:
+    when Y_POS >= Y_LEN:
+        return 0
+    return hub_ptr_read_u8(hub_ptr_add(Y_SRC, Y_POS)) as I32
+
+fn y_skip_line():
+    loop:
+        when Y_POS >= Y_LEN:
+            return
+        when y_cur() == 10:
+            return
+        Y_POS = Y_POS + 1
+
+fn y_eol():
+    when y_cur() == 13:
+        Y_POS = Y_POS + 1
+    when y_cur() == 10:
+        Y_POS = Y_POS + 1
+
+# 读一行原始内容（不含换行）到堆串，游标越过换行；返回长度
+fn y_read_line(out_ptr: Ptr) -> I32:
+    let buf: Ptr = hub_calloc(512, 1)
+    let w: I32 = 0
+    loop:
+        when Y_POS >= Y_LEN:
+            break
+        let c: I32 = y_cur()
+        when c == 10:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        Y_POS = Y_POS + 1
+    y_eol()
+    *(out_ptr as *Ptr) = buf
+    return w
+
+# 标量类型推断：true/false → BOOL；全数字 → INT；含点数字 → FLOAT；其余 STRING
+fn y_scalar_type(raw: Ptr, n: I32) -> U8:
+    when n == 4:
+        when hub_ptr_read_u8(raw) == 116 && hub_ptr_read_u8(hub_ptr_add(raw, 1)) == 114 && hub_ptr_read_u8(hub_ptr_add(raw, 2)) == 117 && hub_ptr_read_u8(hub_ptr_add(raw, 3)) == 101:
+            return HUB_V_BOOL
+    when n == 5:
+        when hub_ptr_read_u8(raw) == 102 && hub_ptr_read_u8(hub_ptr_add(raw, 1)) == 97 && hub_ptr_read_u8(hub_ptr_add(raw, 2)) == 108 && hub_ptr_read_u8(hub_ptr_add(raw, 3)) == 115 && hub_ptr_read_u8(hub_ptr_add(raw, 4)) == 101:
+            return HUB_V_BOOL
+    let is_num: U8 = 1
+    let has_dot: U8 = 0
+    let has_digit: U8 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, i)) as I32
+        when c >= 48 && c <= 57:
+            has_digit = 1 as U8
+        else:
+            when c == 45:
+                when i != 0:
+                    is_num = 0 as U8
+            else:
+                when c == 46:
+                    has_dot = 1 as U8
+                else:
+                    is_num = 0 as U8
+        i = i + 1
+    when has_digit == 1 && is_num == 1 && has_dot == 0:
+        return HUB_V_INT
+    when has_digit == 1 && is_num == 1 && has_dot == 1:
+        return HUB_V_FLOAT
+    return HUB_V_STRING
+
+# 整数字面量转数值
+fn y_to_int(raw: Ptr, n: I32) -> I64:
+    let sign: I64 = 1
+    let i: I32 = 0
+    when n > 0 && hub_ptr_read_u8(raw) == 45:
+        sign = -1 as I64
+        i = 1
+    let v: I64 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, i)) as I32
+        when c >= 48 && c <= 57:
+            v = v * 10 + (c - 48)
+        i = i + 1
+    return v * sign
+
+# 浮点字面量转数值
+fn y_to_float(raw: Ptr, n: I32) -> F64:
+    let sign: F64 = 1.0
+    let i: I32 = 0
+    when n > 0 && hub_ptr_read_u8(raw) == 45:
+        sign = -1.0
+        i = 1
+    let ip: I64 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, i)) as I32
+        when c >= 48 && c <= 57:
+            ip = ip * 10 + (c - 48)
+            i = i + 1
+        else:
+            break
+    let fp: F64 = 0.0
+    let fd: F64 = 1.0
+    when i < n && hub_ptr_read_u8(hub_ptr_add(raw, i)) == 46:
+        i = i + 1
+        loop:
+            when i >= n:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, i)) as I32
+            when c >= 48 && c <= 57:
+                fp = fp * 10.0 + (c - 48) as F64
+                fd = fd * 10.0
+                i = i + 1
+            else:
+                break
+    return sign * ((ip as F64) + fp / fd)
+
+# 缩进递归解析：a 为 IR arena，parent 为当前 MAP 句柄，indent 为当前层缩进
+fn y_parse(a: Ptr, parent: U64, indent: I32):
+    loop:
+        when Y_POS >= Y_LEN:
+            return
+        # 读原始行并测缩进
+        let linep: Ptr = hub_calloc(8, 1)
+        let raw_len: I32 = y_read_line(linep)
+        let line: Ptr = *(linep as *Ptr)
+        hub_free(linep)
+        let ind: I32 = 0
+        loop:
+            when ind < raw_len && hub_ptr_read_u8(hub_ptr_add(line, ind)) == 32:
+                ind = ind + 1
+            else:
+                break
+        # 空行或注释行丢弃
+        when ind >= raw_len:
+            hub_free(line)
+            continue
+        when hub_ptr_read_u8(hub_ptr_add(line, ind)) == 35:
+            hub_free(line)
+            continue
+        when ind < indent:
+            # 回退本行：游标退回行首再返回
+            Y_POS = Y_POS - raw_len - 1
+            hub_free(line)
+            return
+        # 键名：读到冒号
+        let kb: Ptr = hub_calloc(128, 1)
+        let kw: I32 = 0
+        loop:
+            when ind + kw >= raw_len:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(line, ind + kw)) as I32
+            when c == 58:
+                break
+            hub_ptr_write_u8(hub_ptr_add(kb, kw), c as U8)
+            kw = kw + 1
+        # 值区：冒号之后，剔除注释与首尾空格
+        let vs: I32 = ind + kw + 1
+        loop:
+            when vs < raw_len && hub_ptr_read_u8(hub_ptr_add(line, vs)) == 32:
+                vs = vs + 1
+            else:
+                break
+        let ve: I32 = vs
+        loop:
+            when ve >= raw_len:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(line, ve)) == 35:
+                break
+            ve = ve + 1
+        # 尾部去空格
+        loop:
+            when ve <= vs:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(line, ve - 1)) == 32:
+                ve = ve - 1
+            else:
+                break
+        let vlen: I32 = ve - vs
+        when vlen == 0:
+            # 空值 → 子映射：建 MAP 节点递归填充，PAIR 挂回父节点
+            let child: U64 = ir_map(a)
+            y_parse(a, child, ind + 2)
+            let pc: U64 = ir_pair(a, kb, child)
+            ir_append_child(a, parent, pc)
+            hub_free(line)
+            continue
+        # 值拷贝为独立堆串
+        let val: Ptr = hub_calloc((vlen + 1) as U64, 1)
+        hub_memcpy(val, hub_ptr_add(line, vs), vlen as U64)
+        let vt: U8 = y_scalar_type(val, vlen)
+        let vh: U64 = 0 as U64
+        when vt == HUB_V_INT:
+            vh = ir_int(a, y_to_int(val, vlen))
+            hub_free(val)
+        when vt == HUB_V_FLOAT:
+            vh = ir_float(a, y_to_float(val, vlen))
+            hub_free(val)
+        when vt == HUB_V_BOOL:
+            when hub_ptr_read_u8(val) == 116:
+                vh = ir_bool(a, true)
+            else:
+                vh = ir_bool(a, false)
+            hub_free(val)
+        when vt == HUB_V_STRING:
+            vh = ir_text(a, val)
+        let pv: U64 = ir_pair(a, kb, vh)
+        ir_append_child(a, parent, pv)
+        hub_free(line)
+    return
+
+fn yaml_decode(data: Ptr, n: I32) -> Ptr:
+    Y_SRC = data
+    Y_POS = 0
+    Y_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    y_parse(a, root, 0)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 编码：IR → YAML（两空格缩进；MAP 子映射递归；键按插入序）
+# ----------------------------------------------------------------
+
+fn y_ws(out: HubSlice, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_wbyte(out, 0x20)
+        i = i + 1
+
+fn y_puts(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 标量值直写（INT/TEXT/BOOL/FLOAT）
+fn y_enc_scalar(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_INT:
+        y_puts(out, hub_string64(ir_int_of(a, h)))
+        return
+    when k == IR_KIND_BOOL:
+        when ir_bool_of(a, h):
+            y_puts(out, "true")
+        else:
+            y_puts(out, "false")
+        return
+    when k == IR_KIND_FLOAT:
+        y_puts(out, hub_stringf(ir_float_of(a, h)))
+        return
+    y_puts(out, ir_text_of(a, h))
+
+# MAP 节点：逐 PAIR 子节点输出 "键: 值"；子映射换行递归加深缩进
+fn y_enc_map(out: HubSlice, a: Ptr, h: U64, depth: I32):
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        let pair: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            let kid: U64 = ir_child_at(a, pair, 0)
+            let val: U64 = ir_child_at(a, pair, 1)
+            y_ws(out, depth * 2)
+            y_puts(out, ir_text_of(a, kid))
+            slice_wbyte(out, 0x3A)
+            when ir_kind(a, val) == IR_KIND_MAP:
+                slice_wbyte(out, 0x0A)
+                y_enc_map(out, a, val, depth + 1)
+            else:
+                when ir_child_count(a, val) > 0 && ir_kind(a, val) != IR_KIND_TEXT:
+                    slice_wbyte(out, 0x0A)
+                else:
+                    slice_wbyte(out, 0x20)
+                    y_enc_scalar(out, a, val)
+                slice_wbyte(out, 0x0A)
+        i = i + 1
+
+fn yaml_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) == HUB_IR_MODEL:
+        y_enc_map(out, ir_model_arena(hub), ir_model_root(hub), 0)
+    return out
+
+fn yaml_codec() -> Codec:
+    return codec_create("yaml", "yaml", "yaml", yaml_decode, yaml_encode)

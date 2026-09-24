@@ -1,0 +1,345 @@
+# ================================================================
+# @title: agent_sched 门禁 — 证据落树与「申报了就得跑完」的收尾门
+# @layer: tests
+# @category: test
+# @description: 钉住 P7-2 的两半：tree_evidence 的命中判据（produce 等 path 原文、verify 等 command 原文、一字不差才算；依赖没齐不许开工；失败当场沿依赖传播成 SKIPPED 且不可回救；开工额度用尽即 TREE_ERR_RETRY；已 DONE 不回收重开），以及编排层把真工具的结果落成节点状态、收尾门据此放行或判负（端到端 mock：plan→write→compile→bash→收口=过；少跑那条校验命令=提醒两次后 ORCH_ERR_GATE，且轮末快照说得出还剩几项）
+# @related: L6-app/agent/task_tree.bs, L6-app/agent/orchestrator.bs, tests/cases/agent_plan.bs, tests/cases/tool_plan.bs
+# @ai_keywords: 测试, 任务树, 证据, 节点调度, 收尾门, 快照, L6, agent
+# @usage: bash tests/run.sh agent_sched
+# @complexity: medium
+# ================================================================
+#
+# 这一格钉的是「有树还要有人调度」（orchestrator 判断 5）。agent_plan 证明校验会判、
+# 退回有人接；本例证明**判过之后的树真的跟着执行走**：老版的 planner 交出一棵树之后
+# 再没人读它，于是「计划」只是提示词里多出来的一段话。
+#
+# 端到端那两档刻意用真工具、真子进程：写要真落盘、compile 要真跑编译器、
+# 校验门要真用 bash 跑一条与声明一字不差的命令。mock 只 mock 模型那一张嘴。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/task_tree.bs"
+import "L6-app/agent/orchestrator.bs"
+
+const GWS = "/tmp/bsh_agent_sched"
+const GFILE = "/tmp/bsh_agent_sched/s1.bs"
+# 文件正文里不许有引号、反斜杠与换行：它要连着穿过两层 JSON（外层装 arguments 字符串、
+# 内层是工具参数），多一个转义层级就多一处静默失配的可能。一行注释就够编译器校验了。
+const SRC = "// s1"
+
+const R_STOP = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"这一档做完了。\"},\"finish_reason\":\"stop\"}]}"
+
+# 运行时按仓库绝对路径拼出来的那一条校验命令：bash 的 cwd 是工作区，
+# 命令里的 s1.bs 因此是工作区相对路径，而校验器本身必须给绝对路径
+let CMD: Ptr = 0 as Ptr
+let A_PLAN: Ptr = 0 as Ptr
+let A_WRITE: Ptr = 0 as Ptr
+let A_CC: Ptr = 0 as Ptr
+let A_BASH: Ptr = 0 as Ptr
+let A_EDIT: Ptr = 0 as Ptr
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+fn mock_call(id: Ptr, name: Ptr, argobj: Ptr) -> Ptr:
+    return hub_format("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}" as Ptr,
+                      id, name, argobj) as Ptr
+
+fn mock_stop() -> Ptr:
+    return hub_format("%s" as Ptr, R_STOP as Ptr)
+
+# 剧本 20 = 申报了并且照做完；剧本 21 = 申报了、写了文件、但那条校验命令没跑；
+# 剧本 22 = 压根不申报（扁平档），写完编译过就收口 —— 它必须不受新门牵连；
+# 剧本 23 = 落地那一步交给 edit 而不是 write：证据认的是 path，不认工具的名字
+fn mock_body(sc: I32, n: I32) -> Ptr:
+    when sc == 20:
+        when n == 0:
+            return mock_call("q1" as Ptr, "plan" as Ptr, A_PLAN)
+        when n == 1:
+            return mock_call("q2" as Ptr, "write" as Ptr, A_WRITE)
+        when n == 2:
+            return mock_call("q3" as Ptr, "compile" as Ptr, A_CC)
+        when n == 3:
+            return mock_call("q4" as Ptr, "bash" as Ptr, A_BASH)
+        return mock_stop()
+    when sc == 21:
+        when n == 0:
+            return mock_call("q1" as Ptr, "plan" as Ptr, A_PLAN)
+        when n == 1:
+            return mock_call("q2" as Ptr, "write" as Ptr, A_WRITE)
+        when n == 2:
+            return mock_call("q3" as Ptr, "compile" as Ptr, A_CC)
+        return mock_stop()
+    when sc == 22:
+        when n == 0:
+            return mock_call("q5" as Ptr, "write" as Ptr, A_WRITE)
+        when n == 1:
+            return mock_call("q6" as Ptr, "compile" as Ptr, A_CC)
+        return mock_stop()
+    when sc == 23:
+        when n == 0:
+            return mock_call("r1" as Ptr, "plan" as Ptr, A_PLAN)
+        when n == 1:
+            return mock_call("r2" as Ptr, "edit" as Ptr, A_EDIT)
+        when n == 2:
+            return mock_call("r3" as Ptr, "compile" as Ptr, A_CC)
+        when n == 3:
+            return mock_call("r4" as Ptr, "bash" as Ptr, A_BASH)
+        return mock_stop()
+    return mock_stop()
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    let n: I32 = hub_text_count_sub(req, "\"role\":\"tool\"" as Ptr)
+    let sc: I32 = 0
+    when hub_text_find(req, "SCR20" as Ptr) >= 0:
+        sc = 20
+    else:
+        when hub_text_find(req, "SCR21" as Ptr) >= 0:
+            sc = 21
+        else:
+            when hub_text_find(req, "SCR22" as Ptr) >= 0:
+                sc = 22
+            else:
+                when hub_text_find(req, "SCR23" as Ptr) >= 0:
+                    sc = 23
+    let body: Ptr = mock_body(sc, n)
+    *(out as *Ptr) = tool_heap_dup_text(body)
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_print(hub_format("F%d " as Ptr, id) as Ptr)
+    return
+
+fn yes(c: Bool) -> I32:
+    when c:
+        return 1
+    return 0
+
+fn log_count(log: Ptr, needle: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = msg_log_head(log)
+    loop:
+        when cur == 0:
+            return n
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, needle) >= 0:
+                n = n + 1
+        cur = v.next
+    return n
+
+fn log_has(log: Ptr, needle: Ptr) -> I32:
+    return log_count(log, needle)
+
+fn new_log(marker: Ptr, ask: Ptr) -> Ptr:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, marker, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, ask, 0 as Ptr)
+    return log
+
+fn main() -> I32:
+    hub_mkdir(GWS as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_sched/.agent" as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_sched/.agent/tmp" as Ptr, 493)
+    hub_unlink(GFILE as Ptr)
+    tool_registry_init()
+    let root: Ptr = hub_getcwd()
+
+    # ---- 一、命中判据：等值、依赖、不回收已完成的 ----
+    let p: Ptr = tree_plan_new()
+    chk(tree_add_action(p, "a1", "查契约", "" as Ptr) == 0, 100)
+    chk(tree_add_produce(p, "w1", "写 s1", "a1" as Ptr, "s1.bs" as Ptr) == 0, 101)
+    chk(tree_add_verify(p, "v1", "跑校验", "w1" as Ptr, "bin/bscc --check s1.bs" as Ptr) == 0, 102)
+    chk(tree_validate_plan(p, TREE_GOAL_CHANGE) == 0, 103)
+    chk(tree_plan_left(p) == 3, 104)
+    # 写文件的证据先于读到达：节点不开工，也不许被标成 DONE
+    chk(tree_evidence(p, TREE_KIND_PRODUCE, "s1.bs" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_DEPS, 105)
+    chk(tree_node_state(p, "w1") == TREE_NODE_PENDING, 106)
+    chk(tree_plan_left(p) == 3, 107)
+    # ACTION 按声明序关掉**可做**的那一个：a1 关掉之前不会去碰 w1
+    chk(tree_evidence(p, TREE_KIND_ACTION, 0 as Ptr, 1 as U8, 0 as Ptr) == 0, 108)
+    chk(tree_node_state(p, "a1") == TREE_NODE_DONE, 109)
+    chk(tree_node_state(p, "w1") == TREE_NODE_PENDING, 110)
+    # 差一个字符、差一个空格、少了参数，都不算命中（模糊匹配会把「写了别的文件」记成计划完成）
+    chk(tree_evidence(p, TREE_KIND_PRODUCE, "s2.bs" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_NODE, 111)
+    chk(tree_evidence(p, TREE_KIND_PRODUCE, "s1.bs " as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_NODE, 112)
+    chk(tree_evidence(p, TREE_KIND_PRODUCE, 0 as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_NODE, 113)
+    chk(tree_node_state(p, "w1") == TREE_NODE_PENDING, 114)
+    # 命中：一次调用把 begin 与 finish 都做完，开工数记一次
+    chk(tree_evidence(p, TREE_KIND_PRODUCE, "s1.bs" as Ptr, 1 as U8, 0 as Ptr) == 0, 115)
+    chk(tree_node_state(p, "w1") == TREE_NODE_DONE, 116)
+    chk(tree_node_attempts(p, "w1") == 1, 117)
+    chk(tree_plan_left(p) == 1, 118)
+    # 同一声明再落一次证据不重开已完成的节点（改写结论 = 抹痕迹）
+    chk(tree_evidence(p, TREE_KIND_PRODUCE, "s1.bs" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_NODE, 119)
+    chk(tree_node_attempts(p, "w1") == 1, 120)
+    # 校验门：命令文本必须一字不差
+    chk(tree_evidence(p, TREE_KIND_VERIFY, "bin/bscc --check  s1.bs" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_NODE, 121)
+    chk(tree_evidence(p, TREE_KIND_VERIFY, "bscc --check s1.bs" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_NODE, 122)
+    chk(tree_plan_passed(p) == 0, 123)
+    chk(tree_evidence(p, TREE_KIND_VERIFY, "bin/bscc --check s1.bs" as Ptr, 1 as U8, 0 as Ptr) == 0, 124)
+    chk(tree_plan_passed(p) == 1, 125)
+    chk(tree_plan_left(p) == 0, 126)
+    # 入参本身不合形：kind 不认识 / 不是计划
+    chk(tree_evidence(p, 0 as U8, "s1.bs" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_ARG, 127)
+    chk(tree_evidence(0 as Ptr, TREE_KIND_ACTION, 0 as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_ARG, 128)
+    tree_free(p)
+
+    # ---- 二、失败传播与开工额度 ----
+    let q: Ptr = tree_plan_new()
+    chk(tree_add_verify(q, "v1", "跑门禁", "" as Ptr, "make --check" as Ptr) == 0, 200)
+    chk(tree_add_produce(q, "w1", "写产物", "v1" as Ptr, "out.txt" as Ptr) == 0, 201)
+    chk(tree_validate_plan(q, TREE_GOAL_CHANGE) == 0, 202)
+    # 失败的证据也是证据：节点标 FAILED，那句话原样留在节点上
+    chk(tree_evidence(q, TREE_KIND_VERIFY, "make --check" as Ptr, 0 as U8, "退出码 3：三例失败" as Ptr) == 0, 203)
+    chk(tree_node_state(q, "v1") == TREE_NODE_FAILED, 204)
+    chk(tree_node_verdict(q, "v1") == TREE_VERDICT_FAIL, 205)
+    let e1: Ptr = tree_node_err(q, "v1")
+    chk(e1 != 0 && hub_text_find(e1, "三例失败" as Ptr) >= 0, 206)
+    tool_heap_free(e1)
+    # 失败当场向下传播：下游不必等外循环再问一遍就被砸成 SKIPPED
+    chk(tree_node_state(q, "w1") == TREE_NODE_SKIPPED, 208)
+    chk(tree_plan_left(q) == 2, 209)
+    chk(tree_plan_passed(q) == 0, 210)
+    # 已作废的判断不回救：SKIPPED 的节点不再接受证据
+    chk(tree_evidence(q, TREE_KIND_PRODUCE, "out.txt" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_NODE, 211)
+    chk(tree_plan_left(q) == 2, 212)
+    # FAILED 留在候选里：同一条声明可以重跑，跑成即 DONE
+    chk(tree_evidence(q, TREE_KIND_VERIFY, "make --check" as Ptr, 1 as U8, 0 as Ptr) == 0, 213)
+    chk(tree_node_state(q, "v1") == TREE_NODE_DONE, 214)
+    chk(tree_node_attempts(q, "v1") == 2, 215)
+    # 但传播是一次性的：门后来过了，被砸掉的下游仍算没落地 —— 该重报计划，不该假装没事
+    chk(tree_plan_left(q) == 1, 216)
+    chk(tree_plan_passed(q) == 0, 217)
+    tree_free(q)
+
+    let q2: Ptr = tree_plan_new()
+    chk(tree_add_verify(q2, "v1", "门禁", "" as Ptr, "make --check" as Ptr) == 0, 218)
+    chk(tree_validate_plan(q2, TREE_GOAL_READ) == 0, 219)
+    chk(tree_evidence(q2, TREE_KIND_VERIFY, "make --check" as Ptr, 0 as U8, "一次失败" as Ptr) == 0, 220)
+    chk(tree_evidence(q2, TREE_KIND_VERIFY, "make --check" as Ptr, 0 as U8, "两次失败" as Ptr) == 0, 221)
+    chk(tree_evidence(q2, TREE_KIND_VERIFY, "make --check" as Ptr, 0 as U8, "三次失败" as Ptr) == 0, 222)
+    chk(tree_node_attempts(q2, "v1") == TREE_ATTEMPTS_MAX, 223)
+    # 第四次不再开工：下一步是换方案，不是再试一次
+    chk(tree_evidence(q2, TREE_KIND_VERIFY, "make --check" as Ptr, 1 as U8, 0 as Ptr) == TREE_ERR_RETRY, 224)
+    chk(tree_node_state(q2, "v1") == TREE_NODE_FAILED, 225)
+    chk(tree_node_verdict(q2, "v1") == TREE_VERDICT_FAIL, 226)
+    tree_free(q2)
+
+    # ---- 三、端到端：申报了并且照做完，收尾门放行 ----
+    let mrc: I32 = llm_transport_register("mock" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO)
+    chk(mrc == 0, 300)
+    chk(agent_tool_count() == 8, 301)
+    let budget: Ptr = tool_budget_default()
+    let ctx: Ptr = tool_ctx_create(GWS as Ptr, 0 as Ptr, "gate" as Ptr, budget)
+    chk(ctx != 0, 302)
+    tool_ctx_set_cc(ctx, hub_format("%s/bin/bscc" as Ptr, root) as Ptr)
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+
+    CMD = hub_format("%s/bin/bscc --check s1.bs" as Ptr, root) as Ptr
+    # 两层 JSON：外层装 arguments 那一串，内层才是工具参数表。节点之间的换行必须在
+    # 内层是 \n 转义，于是外层要写 \\n，于是 BS 源码里是 \\\\n
+    A_PLAN = hub_format("{\\\"nodes\\\":\\\"w1|produce|写 s1||s1.bs\\\\nv1|verify|跑校验|w1|%s\\\"}" as Ptr, CMD) as Ptr
+    A_WRITE = hub_format("{\\\"path\\\":\\\"s1.bs\\\",\\\"content\\\":\\\"%s\\\"}" as Ptr, SRC as Ptr) as Ptr
+    A_CC = "{\\\"path\\\":\\\"s1.bs\\\"}" as Ptr
+    A_BASH = hub_format("{\\\"command\\\":\\\"%s\\\"}" as Ptr, CMD) as Ptr
+    A_EDIT = "{\\\"path\\\":\\\"s1.bs\\\",\\\"old_string\\\":\\\"// s1\\\",\\\"new_string\\\":\\\"// s2\\\"}" as Ptr
+
+    let log20: Ptr = new_log("SCR20" as Ptr, "把 s1.bs 落盘并让它过校验" as Ptr)
+    let cfg20: Ptr = orch_cfg_new(ctx, log20, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    let v20: I32 = orch_run(cfg20)
+    chk(v20 == TOOL_ERR_OK, 310)
+    chk(orch_plan_rejects(cfg20) == 0, 311)
+    chk(orch_plan_degraded(cfg20) == 0, 312)
+    chk(log_has(log20, "计划通过校验" as Ptr) == 1, 313)
+    chk(orch_writes(cfg20) == 1, 314)
+    chk(orch_compiles(cfg20) == 1, 315)
+    chk(orch_calls(cfg20) == 4, 316)
+    # 门过 = 树跑完且校验门 PASS；轮末快照在树回收之前取，跑完还读得到
+    chk(orch_plan_passed(cfg20) == 1, 317)
+    chk(orch_plan_left(cfg20) == 0, 318)
+    chk(log_has(log20, "收尾被拒" as Ptr) == 0, 319)
+    chk(hub_file_exists(GFILE as Ptr) == true, 320)
+    chk(tool_ctx_plan(ctx) == 0 as Ptr, 321)
+    orch_cfg_free(cfg20)
+    msg_log_free(log20)
+
+    # ---- 四、端到端负例：只写不校验，提醒两次即判负 ----
+    hub_unlink(GFILE as Ptr)
+    let log21: Ptr = new_log("SCR21" as Ptr, "同样落盘但不跑那条校验" as Ptr)
+    let cfg21: Ptr = orch_cfg_new(ctx, log21, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    let v21: I32 = orch_run(cfg21)
+    let c21: OrchCfg = *(cfg21 as *OrchCfg)
+    chk(v21 == ORCH_ERR_GATE, 330)
+    chk(c21.gate_used == ORCH_GATE_RETRY, 331)
+    chk(orch_plan_rejects(cfg21) == 0, 332)
+    chk(orch_plan_passed(cfg21) == 0, 333)
+    # 还剩一项：写的那条已由证据落地，缺的是那条没跑过的校验命令
+    chk(orch_plan_left(cfg21) == 1, 334)
+    chk(log_count(log21, "项没落地" as Ptr) == ORCH_GATE_RETRY, 335)
+    # compile 门与 plan 门各说各话：这一档编译已过，所以提醒里只该有任务树那一句
+    chk(log_count(log21, "还没有通过的 compile" as Ptr) == 0, 336)
+    chk(log_count(log21, "没有写下任何文件" as Ptr) == 0, 337)
+    orch_cfg_free(cfg21)
+    msg_log_free(log21)
+
+    # ---- 五、没有计划就没有这道门：扁平档的合法轨迹不受牵连 ----
+    hub_unlink(GFILE as Ptr)
+    let log22: Ptr = new_log("SCR22" as Ptr, "不申报计划，直接动手" as Ptr)
+    let cfg22: Ptr = orch_cfg_new(ctx, log22, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    let v22: I32 = orch_run(cfg22)
+    chk(v22 == TOOL_ERR_OK, 340)
+    chk(orch_plan_passed(cfg22) == -1, 341)
+    chk(orch_plan_left(cfg22) == 0, 342)
+    chk(log_has(log22, "项没落地" as Ptr) == 0, 343)
+    chk(orch_calls(cfg22) == 2, 344)
+    orch_cfg_free(cfg22)
+    msg_log_free(log22)
+
+    # ---- 六、证据认的是那份声明，不是工具的名字：edit 同样能落地 produce ----
+    # 文件先由测试自己落盘（不是模型写的），这一档模型只动手改了一次
+    hub_unlink(GFILE as Ptr)
+    chk(hub_writefile(hub_from_cstr(GFILE as Ptr), hub_from_cstr("// s1" as Ptr)) == true, 350)
+    let log23: Ptr = new_log("SCR23" as Ptr, "改 s1.bs 那一行并让它过校验" as Ptr)
+    let cfg23: Ptr = orch_cfg_new(ctx, log23, "gate-model" as Ptr, "mock" as Ptr, ep, GOAL_EDIT)
+    let v23: I32 = orch_run(cfg23)
+    chk(v23 == TOOL_ERR_OK, 351)
+    chk(orch_plan_passed(cfg23) == 1, 352)
+    chk(orch_plan_left(cfg23) == 0, 353)
+    chk(log_has(log23, "项没落地" as Ptr) == 0, 354)
+    # 这一档只改不写：writes 记的是「改动落了几处」，edit 与 write 同册
+    chk(orch_writes(cfg23) == 1, 355)
+    chk(orch_calls(cfg23) == 4, 356)
+    chk(hub_text_find(hub_readfile(GFILE as Ptr) as Ptr, "// s2" as Ptr) >= 0, 357)
+    chk(hub_text_find(hub_readfile(GFILE as Ptr) as Ptr, "// s1" as Ptr) < 0, 358)
+    orch_cfg_free(cfg23)
+    msg_log_free(log23)
+
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    hub_print(hub_format("P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    return 0

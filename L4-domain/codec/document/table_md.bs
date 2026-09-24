@@ -1,0 +1,304 @@
+# ================================================================
+# @title: TableMD — Markdown 表格 ↔ IR 编解码器
+# @layer: codec/document
+# @category: document
+# @description: Markdown 管道表格语法与 IR 的双向转换：表格建模为 SEQ-of-MAP（每行一个 MAP，键为列名、值为单元格文本）；|col1|col2| 行解析、分隔行识别，编码输出标准管道表格
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, codec_registry.bs
+# @ai_keywords: hub, codec, markdown, table, 表格, 管道, ir
+# @usage: codec_register(table_md_codec()) 后 codec_decode("table_md", data, n) 返回 HubIrModel 信封（根 SEQ）
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
+# 全局解析游标
+let TM_SRC: Ptr = 0 as Ptr
+let TM_POS: I32 = 0
+let TM_LEN: I32 = 0
+# 读取一行到缓冲区；返回行长度
+fn tm_read_line(buf: Ptr, buf_cap: I32) -> I32:
+    let w: I32 = 0
+    loop:
+        when TM_POS >= TM_LEN:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(TM_SRC, TM_POS))
+        when c == 10:
+            TM_POS = TM_POS + 1
+            break
+        when c == 13:
+            TM_POS = TM_POS + 1
+            when TM_POS < TM_LEN && hub_ptr_read_u8(hub_ptr_add(TM_SRC, TM_POS)) == 10:
+                TM_POS = TM_POS + 1
+            break
+        when w < buf_cap:
+            hub_ptr_write_u8(hub_ptr_add(buf, w), c)
+            w = w + 1
+        TM_POS = TM_POS + 1
+    hub_ptr_write_u8(hub_ptr_add(buf, w), 0)
+    return w
+# 判断是否为分隔行（|---|---| 格式）
+fn tm_is_separator(line: Ptr) -> Bool:
+    let n: I32 = hub_strlen(line)
+    when n < 3:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(line, i))
+        when c != 45 && c != 124 && c != 58 && c != 32:
+            return false
+        i = i + 1
+    return true
+# 去除行首尾的管道符和空格，提取单元格内容
+fn tm_extract_cell(line: Ptr, cell_idx: I32) -> Ptr:
+    let n: I32 = hub_strlen(line)
+    let seen: I32 = 0
+    let start: I32 = -1
+    let end: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) == 124:
+            when seen == cell_idx:
+                start = i + 1
+            when seen == cell_idx + 1:
+                end = i
+                break
+            seen = seen + 1
+        i = i + 1
+    when start < 0 || end < 0:
+        return 0 as Ptr
+    # 跳过首尾空格
+    loop:
+        when start >= end || hub_ptr_read_u8(hub_ptr_add(line, start)) != 32:
+            break
+        start = start + 1
+    loop:
+        when end <= start || hub_ptr_read_u8(hub_ptr_add(line, end - 1)) != 32:
+            break
+        end = end - 1
+    when end <= start:
+        return hub_calloc(1, 1)
+    let buf: Ptr = hub_calloc((end - start + 1) as U64, 1)
+    hub_memcpy(buf, hub_ptr_add(line, start), (end - start) as U64)
+    return buf
+# ----------------------------------------------------------------
+# 一、解码：Markdown 表格 → IR（SEQ-of-MAP）
+# 首行为表头（列名），第二行为分隔行（跳过），其后每行一个 MAP：
+# 列名 → 单元格文本；单元格指针所有权移交 IR 节点（借用语义，勿释放）
+# ----------------------------------------------------------------
+fn table_md_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 || n <= 0:
+        return 0 as Ptr
+    TM_SRC = data
+    TM_POS = 0
+    TM_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_seq(a)
+    ir_set_root(a, root)
+    let buf: Ptr = hub_calloc(256, 1)
+    # 第一行：表头列名
+    let names: Ptr = hub_calloc(8, 8)
+    let col_count: I32 = 0
+    let hl: I32 = tm_read_line(buf, 255)
+    when hl <= 0:
+        hub_free(buf)
+        hub_free(names)
+        ir_arena_free(a)
+        return 0 as Ptr
+    loop:
+        when col_count >= 8:
+            break
+        let cell: Ptr = tm_extract_cell(buf, col_count)
+        when cell == 0:
+            break
+        *(ptr_add(names, col_count * 8) as *Ptr) = cell
+        col_count = col_count + 1
+    when col_count <= 0:
+        hub_free(buf)
+        hub_free(names)
+        ir_arena_free(a)
+        return 0 as Ptr
+    # 第二行：分隔行（跳过）
+    tm_read_line(buf, 255)
+    # 数据行：每行一个 MAP 挂入 SEQ
+    loop:
+        when TM_POS >= TM_LEN:
+            break
+        let rl: I32 = tm_read_line(buf, 255)
+        when rl <= 0:
+            break
+        let row: U64 = ir_map(a)
+        let cj: I32 = 0
+        loop:
+            when cj >= col_count:
+                break
+            let cell: Ptr = tm_extract_cell(buf, cj)
+            when cell != 0:
+                let vh: U64 = ir_text(a, cell)
+                let key: Ptr = *(ptr_add(names, cj * 8) as *Ptr)
+                let pa: U64 = ir_pair(a, key, vh)
+                ir_append_child(a, row, pa)
+            cj = cj + 1
+        ir_append_child(a, root, row)
+    hub_free(buf)
+    hub_free(names)
+    return ir_model_create(a)
+# ----------------------------------------------------------------
+# 二、编码：IR（根 SEQ，子 MAP）→ Markdown 管道表格
+# 算法：表头取首行 MAP 的键序；分隔行按列数；数据行按键查找取值
+# ----------------------------------------------------------------
+fn tm_puts(out: HubSlice, s: Ptr):
+    when s == 0:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+# 取 MAP 行中指定列名的值句柄；未命中返回 0
+fn tm_row_val(a: Ptr, row: U64, key: Ptr) -> U64:
+    let n: U32 = ir_child_count(a, row)
+    let i: U32 = 0
+    loop:
+        when i >= n:
+            return 0 as U64
+        let pa: U64 = ir_child_at(a, row, i as I32)
+        when ir_kind(a, pa) == IR_KIND_PAIR:
+            let kh: U64 = ir_child_at(a, pa, 0)
+            when hub_str_eq(ir_text_of(a, kh), key) == true:
+                return ir_child_at(a, pa, 1)
+        i = i + 1
+    return 0 as U64
+# 表头行 + 分隔行（列名序列）
+fn tm_enc_head(out: HubSlice, a: Ptr, names: U64, cols: U32):
+    let i: U32 = 0
+    slice_wbyte(out, 0x7C)
+    loop:
+        when i >= cols:
+            break
+        slice_wbyte(out, 0x20)
+        tm_puts(out, ir_text_of(a, ir_child_at(a, names, i as I32)))
+        slice_wbyte(out, 0x20)
+        slice_wbyte(out, 0x7C)
+        i = i + 1
+    slice_wbyte(out, 0x0A)
+    slice_wbyte(out, 0x7C)
+    let d: U32 = 0
+    loop:
+        when d >= cols:
+            break
+        tm_puts(out, " --- ")
+        slice_wbyte(out, 0x7C)
+        d = d + 1
+    slice_wbyte(out, 0x0A)
+# 通路二：csv 表格模型 MAP{columns,rows} → 管道表格（跨格式直连）
+fn tm_enc_tabular(out: HubSlice, a: Ptr, root: U64):
+    let names: U64 = ir_map_find(a, root, "columns")
+    let rows: U64 = ir_map_find(a, root, "rows")
+    when names == 0 as U64 || rows == 0 as U64:
+        return
+    when ir_kind(a, names) != IR_KIND_SEQ || ir_kind(a, rows) != IR_KIND_SEQ:
+        return
+    let cols: U32 = ir_child_count(a, names)
+    tm_enc_head(out, a, names, cols)
+    let r: U32 = 0
+    let rtotal: U32 = ir_child_count(a, rows)
+    loop:
+        when r >= rtotal:
+            break
+        let row: U64 = ir_child_at(a, rows, r as I32)
+        slice_wbyte(out, 0x7C)
+        let c: U32 = 0
+        loop:
+            when c >= cols:
+                break
+            slice_wbyte(out, 0x20)
+            when c < ir_child_count(a, row):
+                tm_puts(out, ir_text_of(a, ir_child_at(a, row, c as I32)))
+            slice_wbyte(out, 0x20)
+            slice_wbyte(out, 0x7C)
+            c = c + 1
+        slice_wbyte(out, 0x0A)
+        r = r + 1
+# 通路一：SEQ-of-MAP（table_md 原生模型）→ 管道表格
+fn tm_enc_maps(out: HubSlice, a: Ptr, root: U64):
+    let rows: U32 = ir_child_count(a, root)
+    when rows == 0:
+        return
+    let head: U64 = ir_child_at(a, root, 0)
+    when ir_kind(a, head) != IR_KIND_MAP:
+        return
+    let cols: U32 = ir_child_count(a, head)
+    # 表头：首行 MAP 的键序
+    let i: U32 = 0
+    slice_wbyte(out, 0x7C)
+    loop:
+        when i >= cols:
+            break
+        let pa: U64 = ir_child_at(a, head, i as I32)
+        when ir_kind(a, pa) == IR_KIND_PAIR:
+            slice_wbyte(out, 0x20)
+            tm_puts(out, ir_text_of(a, ir_child_at(a, pa, 0)))
+            slice_wbyte(out, 0x20)
+            slice_wbyte(out, 0x7C)
+        i = i + 1
+    slice_wbyte(out, 0x0A)
+    # 分隔行
+    slice_wbyte(out, 0x7C)
+    let d: U32 = 0
+    loop:
+        when d >= cols:
+            break
+        tm_puts(out, " --- ")
+        slice_wbyte(out, 0x7C)
+        d = d + 1
+    slice_wbyte(out, 0x0A)
+    # 数据行：按表头键序取值
+    let r: U32 = 0
+    loop:
+        when r >= rows:
+            break
+        let row: U64 = ir_child_at(a, root, r as I32)
+        slice_wbyte(out, 0x7C)
+        let c: U32 = 0
+        loop:
+            when c >= cols:
+                break
+            let kp: U64 = ir_child_at(a, head, c as I32)
+            let key: Ptr = 0 as Ptr
+            when ir_kind(a, kp) == IR_KIND_PAIR:
+                key = ir_text_of(a, ir_child_at(a, kp, 0))
+            let vh: U64 = tm_row_val(a, row, key)
+            let cell: Ptr = 0 as Ptr
+            when vh != 0 as U64:
+                cell = ir_text_of(a, vh)
+            slice_wbyte(out, 0x20)
+            tm_puts(out, cell)
+            slice_wbyte(out, 0x20)
+            slice_wbyte(out, 0x7C)
+            c = c + 1
+        slice_wbyte(out, 0x0A)
+        r = r + 1
+fn table_md_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) == IR_KIND_SEQ:
+        tm_enc_maps(out, a, root)
+        return out
+    when ir_kind(a, root) == IR_KIND_MAP:
+        tm_enc_tabular(out, a, root)
+        return out
+    return out
+fn table_md_codec() -> Codec:
+    return codec_create("table_md", "table_md", "table_md", table_md_decode, table_md_encode)

@@ -1,0 +1,1027 @@
+# ================================================================
+# @title: HubSSHProto — SSH 传输层协议
+# @layer: L4-domain/network
+# @category: network
+# @description: SSH 传输层：版本协商/二进制包封装解析/密钥交换，密码学状态对象已融合（412）；AES-GCM 原语待实现
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, hub_ssh_crypto.bs
+# @ai_keywords: hub, ssh, 传输层, 二进制协议, L4
+# @usage: 由 hub_ssh 高层封装调用，不直接对外
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — SSH 传输层协议 (纯 BS)
+# 版本协商、SSH 二进制包(length/padding/payload/MAC)封装与解析
+# 依赖: core.bs, cryptoext.bs (哈希/HMAC), hub_ssh_crypto.bs (X25519)
+# ================================================================
+
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+const SSH_VERSION: string = "SSH-2.0-BS_0.1\r\n"
+const SSH_DEFAULT_PORT: I32 = 22
+const SSH_PKT_MAX: I32 = 35000
+const SSH_MSG_DISCONNECT: U8 = 1
+const SSH_MSG_IGNORE: U8 = 2
+const SSH_MSG_UNIMPLEMENTED: U8 = 3
+const SSH_MSG_DEBUG: U8 = 4
+const SSH_MSG_SERVICE_REQUEST: U8 = 5
+const SSH_MSG_SERVICE_ACCEPT: U8 = 6
+const SSH_MSG_KEXINIT: U8 = 20
+const SSH_MSG_NEWKEYS: U8 = 21
+const SSH_MSG_KEX_ECDH_INIT: U8 = 30
+const SSH_MSG_KEX_ECDH_REPLY: U8 = 31
+const SSH_MSG_USERAUTH_REQUEST: U8 = 50
+const SSH_MSG_USERAUTH_SUCCESS: U8 = 52
+const SSH_MSG_USERAUTH_FAILURE: U8 = 51
+
+# ---- SSH 会话视图 ----
+view HubSSHCrypto:
+    header: HubHeader @ 0   # type = HUB_SSH_CRYPTO
+    enc_key: Ptr @ 32       # 32B AES-256-GCM 密钥 (c2s, X='B')
+    enc_iv: Ptr @ 40        # 12B IV 基值 (c2s, X='A', 前4字节为 GCM nonce 固定字段)
+    seq_out: U64 @ 48       # 发送序列号
+    seq_in: U64 @ 56        # 接收序列号
+    active: Bool @ 64       # 加密是否已激活
+    dec_key: Ptr @ 72       # 32B AES-256-GCM 密钥 (s2c, X='D')
+    dec_iv: Ptr @ 80        # 12B IV 基值 (s2c, X='C')
+
+# ---- 版本协商: 交换版本行, 保留双方版本串原文 (不含 CRLF) 供交换哈希使用 ----
+# vc_out/vc_cap: 客户端版本输出缓冲; vs_out/vs_cap: 服务器版本输出缓冲
+fn hub_ssh_negotiate_version(sock: I32, vc_out: Ptr, vc_cap: I32, vs_out: Ptr, vs_cap: I32) -> Bool:
+    let buf: Ptr = ptr_alloc(256 as U64)
+    let pos: I32 = 0
+    loop:
+        when pos >= 255: break
+        let n: I32 = hub_recv(sock, ptr_add(buf, pos), 1 as U64, 0)
+        when n <= 0: break
+        let c: U8 = ptr_read_u8(ptr_add(buf, pos))
+        when c == 10: break
+        pos = pos + 1
+    # 服务器版本行 (剥去尾部 \r)
+    let vs_len: I32 = pos
+    when vs_len > 0 && ptr_read_u8(ptr_add(buf, vs_len - 1)) == 13:
+        vs_len = vs_len - 1
+    when vs_len > vs_cap: vs_len = vs_cap
+    when vs_len > 0:
+        ptr_memcpy(vs_out, buf, vs_len as U64)
+    ptr_write_u8(ptr_add(vs_out, vs_len), 0)
+    # 输出我方版本串(不含 CRLF, 供交换哈希使用原样存储)
+    let vfull: I32 = hub_bytes(SSH_VERSION)
+    let vlen: I32 = vfull - 2
+    when vlen > vc_cap: vlen = vc_cap
+    ptr_memcpy(vc_out, SSH_VERSION, vlen as U64)
+    ptr_write_u8(ptr_add(vc_out, vlen), 0)
+    let sent: I32 = hub_send(sock, SSH_VERSION, vfull as U64, 0)
+    ptr_free(buf)
+    return sent == vfull
+
+# ---- SSH 二进制包: 封装 (发送方向) ----
+# 输入 payload, 输出完整包 (含 MAC 占位, AES 加密在密钥交换后应用)
+fn hub_ssh_packet_build(payload: Ptr, payload_len: I32, out: Ptr, out_cap: I32) -> I32:
+    # 计算填充长度: 使 4+1+payload_len+pad_len 为 16 的倍数, 且 pad_len >= 4
+    let blk: I32 = 16
+    let pad_len: I32 = blk - ((4 + 1 + payload_len) % blk)
+    when pad_len < 4: pad_len = pad_len + blk
+    let total: I32 = 4 + 1 + payload_len + pad_len
+    when total + 4 > out_cap: return -1
+    # packet_length = 1 + payload_len + pad_len (SSH 协议长度字段为大端字节序)
+    let plen: U32 = (1 + payload_len + pad_len) as U32
+    ptr_write_u8(ptr_add(out, 0), ((plen >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 1), ((plen >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 2), ((plen >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 3), (plen & 0xFF) as U8)
+    # padding_length
+    ptr_write_u8(ptr_add(out, 4 as I32), pad_len as U8)
+    # payload
+    when payload_len > 0:
+        ptr_memcpy(ptr_add(out, 5 as I32), payload, payload_len as U64)
+    # padding (随机填充)
+    let rnd: HubSlice = cryp_random_bytes(pad_len)
+    ptr_memcpy(ptr_add(out, (5 + payload_len) as I32), rnd.data, pad_len as U64)
+    ptr_free(rnd.data)
+    return total
+
+# ---- SSH 二进制包: 解析 (接收方向) ----
+# 输入完整包, 解析 payload 长度 (不含 MAC)
+fn hub_ssh_packet_parse(buf: Ptr, buf_len: I32, payload_out: Ptr, payload_cap: I32) -> I32:
+    when buf_len < 6: return -1
+    # SSH 包长度字段为大端字节序, 按字节拼读取
+    let plen: U32 = ((ptr_read_u8(ptr_add(buf, 0)) as U32) << 24) | ((ptr_read_u8(ptr_add(buf, 1)) as U32) << 16) | ((ptr_read_u8(ptr_add(buf, 2)) as U32) << 8) | (ptr_read_u8(ptr_add(buf, 3)) as U32)
+    when (plen as I32) + 4 > buf_len: return -1
+    let pad_len: I32 = ptr_read_u8(ptr_add(buf, 4 as I32)) as I32
+    let payload_len: I32 = (plen as I32) - 1 - pad_len
+    when payload_len < 0 || payload_len > payload_cap: return -1
+    when payload_len > 0:
+        ptr_memcpy(payload_out, ptr_add(buf, 5 as I32), payload_len as U64)
+    return payload_len
+
+# ---- 工具: 读取完整包 (基于 packet_length 前置字段) ----
+fn hub_ssh_recv_packet(sock: I32, payload_buf: Ptr, cap: I32) -> I32:
+    let hdr: Ptr = ptr_alloc(4 as U64)
+    let got: I32 = 0
+    loop:
+        when got >= 4: break
+        let n: I32 = hub_recv(sock, ptr_add(hdr, got), (4 - got) as U64, 0)
+        when n <= 0:
+            ptr_free(hdr)
+            return -1
+        got = got + n
+    # SSH 包长度字段为网络字节序(大端), 按字节拼成大端整数
+    let plen: U32 = ((ptr_read_u8(ptr_add(hdr, 0)) as U32) << 24) | ((ptr_read_u8(ptr_add(hdr, 1)) as U32) << 16) | ((ptr_read_u8(ptr_add(hdr, 2)) as U32) << 8) | (ptr_read_u8(ptr_add(hdr, 3)) as U32)
+    ptr_free(hdr)
+    when (plen as I32) <= 0 || (plen as I32) > SSH_PKT_MAX: return -1
+    let pkt: Ptr = ptr_alloc((plen as I32) as U64)
+    got = 0
+    loop:
+        when got >= plen as I32: break
+        let n: I32 = hub_recv(sock, ptr_add(pkt, got), ((plen as I32) - got) as U64, 0)
+        when n <= 0:
+            ptr_free(pkt)
+            return -1
+        got = got + n
+    let full: Ptr = ptr_alloc((plen as I32 + 4) as U64)
+    ptr_write_u8(full, ((plen >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(full, 1 as I32), ((plen >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(full, 2 as I32), ((plen >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(full, 3 as I32), (plen & 0xFF) as U8)
+    ptr_memcpy(ptr_add(full, 4 as I32), pkt, plen as U64)
+    let ret: I32 = hub_ssh_packet_parse(full, (plen as I32 + 4), payload_buf, cap)
+    ptr_free(full)
+    ptr_free(pkt)
+    return ret
+
+# ================================================================
+# SSH 密钥交换层 (curve25519-sha256)
+# ================================================================
+const SSH_KEX_CURVE25519_SHA256: string = "curve25519-sha256,ext-info-c,kex-strict-s-v00@openssh.com,kex-strict-c-v00@openssh.com"
+const SSH_HOSTKEY_ED25519: string = "ssh-ed25519"
+const SSH_CIPHER_AESGCM: string = "aes256-gcm@openssh.com"
+const SSH_MAC_HMACSHA2_256: string = "hmac-sha2-256"
+const SSH_COMP_NONE: string = "none"
+const SSH_LANG_NONE: string = ""
+
+# 构造 KEXINIT 报文 (简化: 固定算法列表)
+fn hub_ssh_build_kexinit(out: Ptr, out_cap: I32) -> I32:
+    let hdr: Ptr = ptr_alloc(2048 as U64)
+    let pos: I32 = 0
+    ptr_write_u8(hdr, SSH_MSG_KEXINIT)
+    pos = 1
+    # cookie: 16 随机字节
+    let cookie: HubSlice = cryp_random_bytes(16)
+    ptr_memcpy(ptr_add(hdr, pos), cookie.data, 16 as U64)
+    pos = pos + 16
+    ptr_free(cookie.data)
+    # kex_algorithms: curve25519-sha256 (长度字段用大端字节序)
+    let k1: I32 = hub_bytes(SSH_KEX_CURVE25519_SHA256)
+    ptr_write_u8(ptr_add(hdr, pos), ((k1 >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 1), ((k1 >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 2), ((k1 >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 3), (k1 & 0xFF) as U8)
+    pos = pos + 4
+    ptr_memcpy(ptr_add(hdr, pos), SSH_KEX_CURVE25519_SHA256, hub_bytes(SSH_KEX_CURVE25519_SHA256) as U64)
+    pos = pos + hub_bytes(SSH_KEX_CURVE25519_SHA256)
+    # server_host_key_algorithms: ssh-ed25519
+    let k2: I32 = hub_bytes(SSH_HOSTKEY_ED25519)
+    ptr_write_u8(ptr_add(hdr, pos), ((k2 >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 1), ((k2 >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 2), ((k2 >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 3), (k2 & 0xFF) as U8)
+    pos = pos + 4
+    ptr_memcpy(ptr_add(hdr, pos), SSH_HOSTKEY_ED25519, hub_bytes(SSH_HOSTKEY_ED25519) as U64)
+    pos = pos + hub_bytes(SSH_HOSTKEY_ED25519)
+    # encryption_algorithms_client_to_server / server_to_client
+    let i: I32 = 0
+    loop:
+        when i >= 2: break
+        let k3: I32 = hub_bytes(SSH_CIPHER_AESGCM)
+        ptr_write_u8(ptr_add(hdr, pos), ((k3 >> 24) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 1), ((k3 >> 16) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 2), ((k3 >> 8) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 3), (k3 & 0xFF) as U8)
+        pos = pos + 4
+        ptr_memcpy(ptr_add(hdr, pos), SSH_CIPHER_AESGCM, hub_bytes(SSH_CIPHER_AESGCM) as U64)
+        pos = pos + hub_bytes(SSH_CIPHER_AESGCM)
+        i = i + 1
+    # mac_algorithms_client_to_server / server_to_client
+    i = 0
+    loop:
+        when i >= 2: break
+        let k4: I32 = hub_bytes(SSH_MAC_HMACSHA2_256)
+        ptr_write_u8(ptr_add(hdr, pos), ((k4 >> 24) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 1), ((k4 >> 16) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 2), ((k4 >> 8) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 3), (k4 & 0xFF) as U8)
+        pos = pos + 4
+        ptr_memcpy(ptr_add(hdr, pos), SSH_MAC_HMACSHA2_256, hub_bytes(SSH_MAC_HMACSHA2_256) as U64)
+        pos = pos + hub_bytes(SSH_MAC_HMACSHA2_256)
+        i = i + 1
+    # compression: none x2
+    i = 0
+    loop:
+        when i >= 2: break
+        let k5: I32 = hub_bytes(SSH_COMP_NONE)
+        ptr_write_u8(ptr_add(hdr, pos), ((k5 >> 24) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 1), ((k5 >> 16) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 2), ((k5 >> 8) & 0xFF) as U8)
+        ptr_write_u8(ptr_add(hdr, pos + 3), (k5 & 0xFF) as U8)
+        pos = pos + 4
+        ptr_memcpy(ptr_add(hdr, pos), SSH_COMP_NONE, hub_bytes(SSH_COMP_NONE) as U64)
+        pos = pos + hub_bytes(SSH_COMP_NONE)
+        i = i + 1
+    # languages: empty x2
+    i = 0
+    loop:
+        when i >= 2: break
+        ptr_write_u32(ptr_add(hdr, pos), 0)
+        pos = pos + 4
+        i = i + 1
+    # first_kex_packet_follows
+    ptr_write_u8(ptr_add(hdr, pos), 0)
+    pos = pos + 1
+    # reserved
+    ptr_write_u32(ptr_add(hdr, pos), 0)
+    pos = pos + 4
+    # 返回 payload 原文 (封装由调用者按需完成)
+    when pos > out_cap:
+        ptr_free(hdr)
+        return -1
+    ptr_memcpy(out, hdr, pos as U64)
+    ptr_free(hdr)
+    return pos
+
+# 以简化方式完成密钥交换: 返回会话密钥 (前 64 字节用于密钥派生)
+# 追加 string 字段 (4B 大端长度 + 数据), 返回新位置
+fn __ssh_hput(buf: Ptr, pos: I32, data: Ptr, dlen: I32) -> I32:
+    ptr_write_u8(ptr_add(buf, pos), ((dlen >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 1), ((dlen >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 2), ((dlen >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 3), (dlen & 0xFF) as U8)
+    when dlen > 0:
+        ptr_memcpy(ptr_add(buf, pos + 4), data, dlen as U64)
+    return pos + 4 + dlen
+# 将 32B X25519 输出按大端直接编码为 mpint 并追加 (RFC 8731 / OpenSSH 8.9 兼容验证)
+# 原始 32B 不反转, 去除前导 0; 若最高位为 1 则补一个 0x00 前缀
+fn __ssh_hput_mpint(buf: Ptr, pos: I32, data: Ptr) -> I32:
+    let tmp: Ptr = ptr_alloc(33 as U64)
+    ptr_memset(tmp, 0, 33 as U64)
+    ptr_memcpy(tmp, data, 32 as U64)
+    let start: I32 = 0
+    loop:
+        when start >= 32: break
+        when ptr_read_u8(ptr_add(tmp, start)) == 0:
+            start = start + 1
+        else:
+            break
+    let nv: I32 = 32 - start
+    when nv == 0:
+        # 全零: mpint 编码为单个 0x00
+        let np0: I32 = __ssh_hput(buf, pos, ptr_add(tmp, 0), 1)
+        ptr_free(tmp)
+        return np0
+    let hb: U8 = ptr_read_u8(ptr_add(tmp, start))
+    let prepend: I32 = 0
+    when (hb & 128) != 0: prepend = 1
+    let final: Ptr = ptr_alloc((nv + prepend) as U64)
+    when prepend != 0:
+        ptr_write_u8(final, 0)
+    ptr_memcpy(ptr_add(final, prepend), ptr_add(tmp, start), nv as U64)
+    let np: I32 = __ssh_hput(buf, pos, final, nv + prepend)
+    ptr_free(final)
+    ptr_free(tmp)
+    return np
+
+# RFC 4253 7.2 KDF: HASH(K || H || X || session_id), session_id = H
+# 输入 kbuf(=mpint K 编码) 与 32B 交换哈希 h, X 取 0x41..0x44 ('A'..'D')
+# 输出前 out_len 字节到 out; 返回 0
+fn __ssh_kdf(kbuf: Ptr, kbuf_len: I32, h: Ptr, x: U8, out_len: I32, out: Ptr) -> I32:
+    let d: Ptr = ptr_alloc(256 as U64)
+    ptr_memcpy(d, kbuf, kbuf_len as U64)
+    ptr_memcpy(ptr_add(d, kbuf_len), h, 32 as U64)
+    ptr_write_u8(ptr_add(d, kbuf_len + 32), x)
+    ptr_memcpy(ptr_add(d, kbuf_len + 33), h, 32 as U64)
+    let db: I32 = kbuf_len + 65
+    let ds: HubSlice = HubSlice { data: d, len: db, cap: db, owned: false }
+    let dh: HubSlice = hash_sha256(ds)
+    when out_len > 0:
+        ptr_memcpy(out, dh.data, out_len as U64)
+    ptr_free(dh.data)
+    ptr_free(d)
+    return 0
+
+fn hub_ssh_kex_curve25519(sock: I32, vc: Ptr, vs: Ptr) -> Ptr:
+    # 阶段1: 发送 KEXINIT
+    # 阶段1: 生成 KEXINIT 载荷原文(保留供交换哈希), 再封装为包发送
+    let ic_buf: Ptr = ptr_alloc(4096 as U64)
+    let ic_len: I32 = hub_ssh_build_kexinit(ic_buf, 4096)
+    when ic_len <= 0:
+        ptr_free(ic_buf)
+        return null
+    let kexbuf: Ptr = ptr_alloc(4096 as U64)
+    let kexlen: I32 = hub_ssh_packet_build(ic_buf, ic_len, kexbuf, 4096)
+    when kexlen <= 0:
+        ptr_free(ic_buf)
+        ptr_free(kexbuf)
+        return null
+    let sent: I32 = hub_send(sock, kexbuf, kexlen as U64, 0)
+    when sent != kexlen:
+        ptr_free(ic_buf)
+        ptr_free(kexbuf)
+        return null
+    ptr_free(kexbuf)
+    # 阶段2: 解析服务器 KEXINIT (简化: 读取一个包并丢弃)
+    let payload: Ptr = ptr_alloc(4096 as U64)
+    let plen: I32 = hub_ssh_recv_packet(sock, payload, 4096)
+    when plen <= 0 || ptr_read_u8(payload) != SSH_MSG_KEXINIT:
+        ptr_free(payload)
+        return null
+    # 阶段3: 发送 ECDH_INIT (携带我方 X25519 公钥, 长度字段用大端字节序)
+    let kp: Ptr = x25519_keypair()
+    let ecdh: Ptr = ptr_alloc(128 as U64)
+    ptr_write_u8(ecdh, SSH_MSG_KEX_ECDH_INIT)
+    # string Q_C 长度 32, 大端序写入
+    ptr_write_u8(ptr_add(ecdh, 1 as I32), 0)
+    ptr_write_u8(ptr_add(ecdh, 2 as I32), 0)
+    ptr_write_u8(ptr_add(ecdh, 3 as I32), 0)
+    ptr_write_u8(ptr_add(ecdh, 4 as I32), 32)
+    ptr_memcpy(ptr_add(ecdh, 5 as I32), ptr_add(kp, 32 as I32), 32 as U64)
+    let ecdh_pkt: Ptr = ptr_alloc(512 as U64)
+    let ecdh_len: I32 = hub_ssh_packet_build(ecdh, 37, ecdh_pkt, 512)
+    when ecdh_len <= 0:
+        ptr_free(kp)
+        ptr_free(ecdh)
+        ptr_free(ecdh_pkt)
+        ptr_free(payload)
+        return null
+    sent = hub_send(sock, ecdh_pkt, ecdh_len as U64, 0)
+    when sent != ecdh_len:
+        ptr_free(kp)
+        ptr_free(ecdh)
+        ptr_free(ecdh_pkt)
+        ptr_free(payload)
+        return null
+    ptr_free(ecdh)
+    ptr_free(ecdh_pkt)
+    # 阶段4: 解析 ECDH_REPLY (K_S + Q_S + 签名, 此处简化仅取 Q_S 计算共享密钥)
+    let reply: Ptr = ptr_alloc(16384 as U64)
+    let rlen: I32 = hub_ssh_recv_packet(sock, reply, 16384)
+    when rlen <= 0 || ptr_read_u8(reply) != SSH_MSG_KEX_ECDH_REPLY:
+        ptr_free(kp)
+        ptr_free(reply)
+        ptr_free(payload)
+        return null
+    # 简化: 在 reply 中定位 Q_S (服务端公钥)
+    # 结构: byte 31, string K_S, string Q_S(32B), string sig
+    let off: I32 = 1
+    # K_S 长度字段为大端字节序, 按字节拼读取
+    let ks_len: I32 = (((ptr_read_u8(ptr_add(reply, off)) as I32) << 24) | ((ptr_read_u8(ptr_add(reply, off + 1)) as I32) << 16) | ((ptr_read_u8(ptr_add(reply, off + 2)) as I32) << 8) | (ptr_read_u8(ptr_add(reply, off + 3)) as I32))
+    off = off + 4 + ks_len
+    when off + 4 + 32 > rlen:
+        ptr_free(kp)
+        ptr_free(reply)
+        ptr_free(payload)
+        return null
+    # Q_S 长度字段为大端字节序, 按字节拼读取
+    let qs_len: I32 = (((ptr_read_u8(ptr_add(reply, off)) as I32) << 24) | ((ptr_read_u8(ptr_add(reply, off + 1)) as I32) << 16) | ((ptr_read_u8(ptr_add(reply, off + 2)) as I32) << 8) | (ptr_read_u8(ptr_add(reply, off + 3)) as I32))
+    off = off + 4
+    when qs_len != 32 || off + 32 > rlen:
+        ptr_free(kp)
+        ptr_free(reply)
+        ptr_free(payload)
+        return null
+    # 计算共享密钥: X25519(priv, Q_S)
+    let shared: Ptr = x25519_scalarmult(kp, ptr_add(reply, off))
+    # 交换哈希 H = SHA-256(V_C || V_S || I_C || I_S || K_S || e || f || K)
+    let hbuf: Ptr = ptr_alloc(32768 as U64)
+    let hpos: I32 = 0
+    # 版本串不含 CRLF, 以 string 编码(4B 长度前缀)参与 (OpenSSH 8.9 kex_gen_hash put_stringb)
+    hpos = __ssh_hput(hbuf, hpos, vc, hub_bytes(vc))
+    hpos = __ssh_hput(hbuf, hpos, vs, hub_bytes(vs))
+    # I_C/I_S 为 KEXINIT 完整载荷(含 0x14 类型字节), 按 put_string 编码(4B 长度前缀)
+    hpos = __ssh_hput(hbuf, hpos, ic_buf, ic_len)
+    hpos = __ssh_hput(hbuf, hpos, payload, plen)
+    # K_S 已是完整 string 编码(自带 4B 长度), 按规范以原始字节参与, 不再加前缀
+    ptr_memcpy(ptr_add(hbuf, hpos), ptr_add(reply, 1 as I32), (ks_len + 4) as U64)
+    hpos = hpos + ks_len + 4
+    # Q_C 与 Q_S 按 RFC 5656 7.1 以 string 编码(4B 大端长度 + 32B 原始数据), 仅 K 用 mpint
+    hpos = __ssh_hput(hbuf, hpos, ptr_add(kp, 32 as I32), 32)
+    hpos = __ssh_hput(hbuf, hpos, ptr_add(reply, off), 32)
+    hpos = __ssh_hput_mpint(hbuf, hpos, shared)
+    let hub_hs_in: HubSlice = HubSlice { data: hbuf, len: hpos, cap: hpos, owned: false }
+    let h_out: HubSlice = hash_sha256(hub_hs_in)
+    ptr_free(hbuf)
+    ptr_free(kp)
+    ptr_free(reply)
+    ptr_free(payload)
+    # 会话标识 = H; RFC 4253 7.2: IV_C(X='A'), KEY_C(X='B'), IV_S(X='C'), KEY_S(X='D')
+    let kbuf: Ptr = ptr_alloc(64 as U64)
+    let kbuf_len: I32 = __ssh_hput_mpint(kbuf, 0, shared)
+    let iv12: Ptr = ptr_alloc(12 as U64)
+    let iv12_s: Ptr = ptr_alloc(12 as U64)
+    let key16: Ptr = ptr_alloc(32 as U64)
+    let key_s: Ptr = ptr_alloc(32 as U64)
+    __ssh_kdf(kbuf, kbuf_len, h_out.data, 65, 12, iv12)   # IV_c2s  X='A' (0x41)
+    __ssh_kdf(kbuf, kbuf_len, h_out.data, 66, 12, iv12_s) # IV_s2c  X='B' (0x42)
+    __ssh_kdf(kbuf, kbuf_len, h_out.data, 67, 32, key16)  # KEY_c2s X='C' (0x43)
+    __ssh_kdf(kbuf, kbuf_len, h_out.data, 68, 32, key_s)  # KEY_s2c X='D' (0x44)
+    ptr_free(kbuf)
+    # 组装加密会话上下文 (64B: enc_key@0 enc_iv@8 seq_out@16 seq_in@24 active@32 dec_key@40 dec_iv@48)
+    # OpenSSH hub_ssh_set_newkeys 会将收发方向 seqnr 归零 (packets.c), 首个加密包序列号为 0
+    let ctx: Ptr = ptr_alloc(96 as U64)
+    let conn_header: HubHeader = hub_header_create(HUB_SSH_CRYPTO, 96 as U32)
+    ptr_memcpy(ctx, conn_header as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_ptr(ptr_add(ctx, 32 as I32), key16)
+    ptr_write_ptr(ptr_add(ctx, 40 as I32), iv12)
+    ptr_write_u64(ptr_add(ctx, 48 as I32), 0 as U64)
+    ptr_write_u64(ptr_add(ctx, 56 as I32), 0 as U64)
+    ptr_write_bool(ptr_add(ctx, 64 as I32), true)
+    ptr_write_ptr(ptr_add(ctx, 72 as I32), key_s)
+    ptr_write_ptr(ptr_add(ctx, 80 as I32), iv12_s)
+    ptr_free(shared)
+    # 发送 SSH_MSG_NEWKEYS (byte 21)
+    let nk: Ptr = ptr_alloc(64 as U64)
+    ptr_write_u8(nk, SSH_MSG_NEWKEYS)
+    let nk_pkt: Ptr = ptr_alloc(128 as U64)
+    let nk_len: I32 = hub_ssh_packet_build(nk, 1, nk_pkt, 128)
+    when nk_len > 0:
+        let nk_sent: I32 = hub_send(sock, nk_pkt, nk_len as U64, 0)
+        when nk_sent != nk_len:
+            ptr_free(nk)
+            ptr_free(nk_pkt)
+            return null
+    ptr_free(nk)
+    ptr_free(nk_pkt)
+    # 读取并消费服务器的 NEWKEYS 消息, 理顺协议时序
+    let nk_reply: Ptr = ptr_alloc(256 as U64)
+    let nk_rlen: I32 = hub_ssh_recv_packet(sock, nk_reply, 256)
+    ptr_free(nk_reply)
+    when nk_rlen <= 0:
+        return null
+    return ctx
+
+# 用交换哈希派生会话密钥 (简化: SHA-256(shared + 'K') 作为初始密钥)
+fn hub_ssh_derive_keys(shared: Ptr) -> Ptr:
+    let input: Ptr = ptr_alloc(48 as U64)
+    ptr_memcpy(input, shared, 32 as U64)
+    ptr_write_u8(ptr_add(input, 32 as I32), 75)  # 'K'
+    let s: HubSlice = HubSlice { data: input, len: 33, cap: 33, owned: false }
+    let digest: HubSlice = hash_sha256(s)
+    ptr_free(input)
+    return digest.data
+
+# ================================================================
+# SSH 连接建立 / 用户认证 / 通道多路复用 (纯 BS)
+# ================================================================
+const SSH_MSG_CHANNEL_OPEN: U8 = 90
+const SSH_MSG_CHANNEL_OPEN_CONFIRMATION: U8 = 91
+const SSH_MSG_CHANNEL_OPEN_FAILURE: U8 = 92
+const SSH_MSG_CHANNEL_WINDOW_ADJUST: U8 = 93
+const SSH_MSG_CHANNEL_DATA: U8 = 94
+const SSH_MSG_CHANNEL_EOF: U8 = 96
+const SSH_MSG_CHANNEL_CLOSE: U8 = 97
+const SSH_MSG_USERAUTH_PK_OK: U8 = 60
+const SSH_AUTH_METHOD_PASSWORD: string = "password"
+const SSH_AUTH_METHOD_PUBLICKEY: string = "publickey"
+const SSH_DEFAULT_WINDOW: U32 = 2097152
+const SSH_DEFAULT_PACKET: U32 = 32768
+
+# 按大端序写入 32 位整数, 返回新位置
+fn __ssh_put_be32(buf: Ptr, pos: I32, v: U32) -> I32:
+    ptr_write_u8(ptr_add(buf, pos), ((v >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 1), ((v >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 2), ((v >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 3), (v & 0xFF) as U8)
+    return pos + 4
+
+# 按大端序读取 32 位整数 (协议字段均为大端; 勿用主机端序 ptr_read_u32)
+fn __ssh_get_be32(buf: Ptr, pos: I32) -> I32:
+    let v: U32 = ((ptr_read_u8(ptr_add(buf, pos)) as U32) << 24) | ((ptr_read_u8(ptr_add(buf, pos + 1)) as U32) << 16) | ((ptr_read_u8(ptr_add(buf, pos + 2)) as U32) << 8) | (ptr_read_u8(ptr_add(buf, pos + 3)) as U32)
+    return v as I32
+
+# ---- 发送 service request (ssh-userauth) ----
+fn hub_ssh_send_service_request(sock: I32, ctx: Ptr) -> Bool:
+    let msg: Ptr = ptr_alloc(128 as U64)
+    ptr_write_u8(msg, SSH_MSG_SERVICE_REQUEST)
+    let svc: string = "ssh-userauth"
+    __ssh_put_be32(msg, 1, hub_bytes(svc) as U32)
+    ptr_memcpy(ptr_add(msg, 5 as I32), svc, hub_bytes(svc) as U64)
+    let pkt: Ptr = ptr_alloc(256 as U64)
+    let plen: I32 = hub_ssh_packet_encrypt(ctx, msg, 5 + hub_bytes(svc), pkt, 256)
+    when plen <= 0:
+        ptr_free(msg)
+        ptr_free(pkt)
+        return false
+    let sent: I32 = hub_send(sock, pkt, plen as U64, 0)
+    ptr_free(msg)
+    ptr_free(pkt)
+    return sent == plen
+
+# ---- 发送口令认证请求 ----
+fn hub_ssh_userauth_password(sock: I32, user: string, pass: string, ctx: Ptr) -> Bool:
+    let msg: Ptr = ptr_alloc(512 as U64)
+    ptr_write_u8(msg, SSH_MSG_USERAUTH_REQUEST)
+    let ulen: I32 = hub_bytes(user)
+    __ssh_put_be32(msg, 1, ulen as U32)
+    ptr_memcpy(ptr_add(msg, 5 as I32), user, ulen as U64)
+    let off: I32 = 5 + ulen
+    let svc: string = "ssh-connection"
+    off = __ssh_put_be32(msg, off, hub_bytes(svc) as U32)
+    ptr_memcpy(ptr_add(msg, off), svc, hub_bytes(svc) as U64)
+    off = off + hub_bytes(svc)
+    let m: string = "password"
+    off = __ssh_put_be32(msg, off, hub_bytes(m) as U32)
+    ptr_memcpy(ptr_add(msg, off), m, hub_bytes(m) as U64)
+    off = off + hub_bytes(m)
+    ptr_write_u8(ptr_add(msg, off), 0)  # FALSE (无新口令)
+    off = off + 1
+    let plen2: I32 = hub_bytes(pass)
+    off = __ssh_put_be32(msg, off, plen2 as U32)
+    ptr_memcpy(ptr_add(msg, off), pass, plen2 as U64)
+    off = off + plen2
+    let pkt: Ptr = ptr_alloc(1024 as U64)
+    let plen: I32 = hub_ssh_packet_encrypt(ctx, msg, off, pkt, 1024)
+    when plen <= 0:
+        ptr_free(msg)
+        ptr_free(pkt)
+        return false
+    let sent: I32 = hub_send(sock, pkt, plen as U64, 0)
+    ptr_free(msg)
+    ptr_free(pkt)
+    return sent == plen
+
+# ---- GCM 解密 (AES-256-GCM 解密, 与加密对称) ----
+# 输入 key 32B, nonce 12B, aad, ct+tag; 返回明文缓冲 (调用者 ptr_free), 失败返回 null
+fn __ssh_aesgcm_decrypt(key: Ptr, nonce: Ptr, aad: Ptr, aad_len: I32, ct: Ptr, ct_len: I32, out_len: Ptr) -> Ptr:
+    when ct_len < 16: return null
+    let pt_len: I32 = ct_len - 16
+    # 设置 AES-256 密钥
+    cryp_aes_set_key(key)
+    # H = AES_K(0^128)
+    let h: Ptr = ptr_alloc(16 as U64)
+    ptr_memset(h, 0, 16 as U64)
+    rng_crypaesencblk(h)
+    # J0 = nonce || 00 00 00 01
+    let j0: Ptr = ptr_alloc(16 as U64)
+    ptr_memcpy(j0, nonce, 12 as U64)
+    ptr_write_u8(ptr_add(j0, 12), 0)
+    ptr_write_u8(ptr_add(j0, 13), 0)
+    ptr_write_u8(ptr_add(j0, 14), 0)
+    ptr_write_u8(ptr_add(j0, 15), 1)
+    # 先验标签: GHASH(AAD || CT) XOR D_K(J0)
+    let tag_src: Ptr = gcm_ghash(h, aad, aad_len, ct, pt_len)
+    let ej0: Ptr = ptr_alloc(16 as U64)
+    ptr_memcpy(ej0, j0, 16 as U64)
+    rng_crypaesencblk(ej0)
+    let tag_ok: I32 = 0
+    let ti: I32 = 0
+    loop:
+        when ti >= 16: break
+        let gv: U8 = ptr_read_u8(ptr_add(tag_src, ti))
+        let ev: U8 = ptr_read_u8(ptr_add(ej0, ti))
+        let tv: U8 = ptr_read_u8(ptr_add(ct, pt_len + ti))
+        when (gv ^ ev) != tv:
+            tag_ok = 1
+            break
+        ti = ti + 1
+    ptr_free(tag_src)
+    ptr_free(ej0)
+    when tag_ok != 0:
+        ptr_free(h)
+        ptr_free(j0)
+        return null
+    # 解密: counter = J0+1
+    let ctr: Ptr = ptr_alloc(16 as U64)
+    ptr_memcpy(ctr, j0, 16 as U64)
+    __aesinc32(ctr)
+    let pt: Ptr = ptr_alloc(pt_len as U64)
+    let pos: I32 = 0
+    loop:
+        when pos >= pt_len: break
+        let ks: Ptr = ptr_alloc(16 as U64)
+        ptr_memcpy(ks, ctr, 16 as U64)
+        rng_crypaesencblk(ks)
+        let i: I32 = 0
+        loop:
+            when i >= 16: break
+            let pi: I32 = pos + i
+            when pi >= pt_len: break
+            let cv: U8 = ptr_read_u8(ptr_add(ct, pi))
+            let kv: U8 = ptr_read_u8(ptr_add(ks, i))
+            ptr_write_u8(ptr_add(pt, pi), (cv ^ kv) as U8)
+            i = i + 1
+        ptr_free(ks)
+        __aesinc32(ctr)
+        pos = pos + 16
+    ptr_free(h)
+    ptr_free(j0)
+    ptr_free(ctr)
+    ptr_write_i32(out_len, pt_len)
+    return pt
+
+# ---- 加密报文接收与解密 (NEWKEYS 后使用) ----
+# 读取 4B 明文长度 + 密文, 用 GCM 解密后解析 payload
+# 返回 payload 长度, 失败返回 -1
+fn hub_ssh_recv_encrypted_packet(sock: I32, ctx: Ptr, payload_buf: Ptr, cap: I32) -> I32:
+    when ptr_read_bool(ptr_add(ctx, 64 as I32)) == false:
+        return hub_ssh_recv_packet(sock, payload_buf, cap)
+    # 读 4 字节明文长度 (AAD)
+    let aad: Ptr = ptr_alloc(4 as U64)
+    let got: I32 = 0
+    loop:
+        when got >= 4: break
+        let n: I32 = hub_recv(sock, ptr_add(aad, got), (4 - got) as U64, 0)
+        when n <= 0:
+            ptr_free(aad)
+            return -1
+        got = got + n
+    let plen: U32 = ((ptr_read_u8(ptr_add(aad, 0)) as U32) << 24) | ((ptr_read_u8(ptr_add(aad, 1)) as U32) << 16) | ((ptr_read_u8(ptr_add(aad, 2)) as U32) << 8) | (ptr_read_u8(ptr_add(aad, 3)) as U32)
+    when (plen as I32) <= 0 || (plen as I32) > SSH_PKT_MAX:
+        ptr_free(aad)
+        return -1
+    # 读密文+标签
+    let ct: Ptr = ptr_alloc((plen as I32 + 16) as U64)
+    got = 0
+    loop:
+        when got >= (plen as I32) + 16: break
+        let n2: I32 = hub_recv(sock, ptr_add(ct, got), (((plen as I32) + 16) - got) as U64, 0)
+        when n2 <= 0:
+            ptr_free(aad)
+            ptr_free(ct)
+            return -1
+        got = got + n2
+    # GCM nonce: IV_s2c 全 12B + rx_seq 大端递增 (OpenSSH EVP_CTRL_GCM_IV_GEN 兼容)
+    let nonce: Ptr = ptr_alloc(12 as U64)
+    let dec_iv: Ptr = ptr_read_ptr(ptr_add(ctx, 80 as I32))
+    let seq: U64 = ptr_read_u64(ptr_add(ctx, 56 as I32))
+    __ssh_gcm_mknonce(dec_iv, seq, nonce)
+    # 解密 (s2c 方向密钥)
+    let key_ptr: Ptr = ptr_read_ptr(ptr_add(ctx, 72 as I32))
+    let pt_out_len_p: Ptr = ptr_alloc(4 as U64)
+    let pt: Ptr = __ssh_aesgcm_decrypt(key_ptr, nonce, aad, 4, ct, (plen as I32) + 16, pt_out_len_p)
+    let pt_out_len: I32 = ptr_read_i32(pt_out_len_p)
+    ptr_free(pt_out_len_p)
+    when pt == null || pt_out_len <= 0:
+        ptr_free(aad)
+        ptr_free(nonce)
+        ptr_free(ct)
+        return -1
+    # 解析 payload: padding_length + payload + padding
+    let pad_len: I32 = ptr_read_u8(pt) as I32
+    let payload_len: I32 = pt_out_len - 1 - pad_len
+    when payload_len < 0 || payload_len > cap:
+        ptr_free(pt)
+        ptr_free(aad)
+        ptr_free(nonce)
+        ptr_free(ct)
+        return -1
+    when payload_len > 0:
+        ptr_memcpy(payload_buf, ptr_add(pt, 1 as I32), payload_len as U64)
+    ptr_free(pt)
+    ptr_free(aad)
+    ptr_free(nonce)
+    ptr_free(ct)
+    # 递增读方向序列号
+    let old_seq: U64 = ptr_read_u64(ptr_add(ctx, 56 as I32))
+    ptr_write_u64(ptr_add(ctx, 56 as I32), old_seq + 1)
+    return payload_len
+
+# ---- 读取并等待一条认证结果消息 (SUCCESS/FAILURE) ----
+fn hub_ssh_userauth_wait_result(sock: I32, ctx: Ptr) -> Bool:
+    let payload: Ptr = ptr_alloc(2048 as U64)
+    let tries: I32 = 0
+    loop:
+        when tries >= 8: break
+        let plen: I32 = hub_ssh_recv_encrypted_packet(sock, ctx, payload, 2048)
+        when plen <= 0:
+            ptr_free(payload)
+            return false
+        let msg_type: U8 = ptr_read_u8(payload)
+        when msg_type == SSH_MSG_USERAUTH_SUCCESS:
+            ptr_free(payload)
+            return true
+        when msg_type == SSH_MSG_USERAUTH_FAILURE:
+            ptr_free(payload)
+            return false
+        # 消费其他消息 (SERVICE_ACCEPT=6, EXT_INFO=7 等) 继续等待
+        tries = tries + 1
+    ptr_free(payload)
+    return false
+
+# ---- 打开会话通道 (加密通道, 需 NEWKEYS 后的 ctx) ----
+fn hub_ssh_channel_open_session(sock: I32, ctx: Ptr) -> I32:
+    let msg: Ptr = ptr_alloc(256 as U64)
+    ptr_write_u8(msg, SSH_MSG_CHANNEL_OPEN)
+    let ct: string = "session"
+    let ctn: I32 = hub_bytes(ct)
+    let off: I32 = __ssh_put_be32(msg, 1, ctn as U32)
+    ptr_memcpy(ptr_add(msg, off), ct, ctn as U64)
+    off = off + ctn
+    off = __ssh_put_be32(msg, off, 0)  # sender channel
+    off = __ssh_put_be32(msg, off, SSH_DEFAULT_WINDOW)
+    off = __ssh_put_be32(msg, off, SSH_DEFAULT_PACKET)
+    let msglen: I32 = off
+    let pkt: Ptr = ptr_alloc(512 as U64)
+    let plen: I32 = hub_ssh_packet_encrypt(ctx, msg, msglen, pkt, 512)
+    when plen <= 0:
+        ptr_free(msg)
+        ptr_free(pkt)
+        return -1
+    let sent: I32 = hub_send(sock, pkt, plen as U64, 0)
+    ptr_free(msg)
+    ptr_free(pkt)
+    when sent != plen: return -1
+    # 等待 OPEN_CONFIRMATION (可能先收到 EXT_INFO/IGNORE 等, 跳过继续等待)
+    let payload: Ptr = ptr_alloc(1024 as U64)
+    let rlen: I32 = 0
+    let tries: I32 = 0
+    loop:
+        when tries >= 8: break
+        rlen = hub_ssh_recv_encrypted_packet(sock, ctx, payload, 1024)
+        when rlen <= 0: break
+        when ptr_read_u8(payload) == SSH_MSG_CHANNEL_OPEN_CONFIRMATION: break
+        tries = tries + 1
+    when rlen <= 0 || ptr_read_u8(payload) != SSH_MSG_CHANNEL_OPEN_CONFIRMATION:
+        ptr_free(payload)
+        return -1
+    let remote_chan: I32 = __ssh_get_be32(payload, 1)
+    ptr_free(payload)
+    return remote_chan
+
+# ---- 发送 exec 请求 (加密通道, 需 NEWKEYS 后的 ctx) ----
+fn hub_ssh_channel_exec(sock: I32, remote_chan: I32, cmd: string, ctx: Ptr) -> Bool:
+    let msg: Ptr = ptr_alloc(512 as U64)
+    ptr_write_u8(msg, 98)  # SSH_MSG_CHANNEL_REQUEST
+    let off: I32 = __ssh_put_be32(msg, 1, remote_chan as U32)
+    let rt: string = "exec"
+    off = __ssh_put_be32(msg, off, hub_bytes(rt) as U32)
+    ptr_memcpy(ptr_add(msg, off), rt, hub_bytes(rt) as U64)
+    off = off + hub_bytes(rt)
+    ptr_write_u8(ptr_add(msg, off), 1)  # want_reply
+    off = off + 1
+    let clen: I32 = hub_bytes(cmd)
+    off = __ssh_put_be32(msg, off, clen as U32)
+    ptr_memcpy(ptr_add(msg, off), cmd, clen as U64)
+    off = off + clen
+    let msglen: I32 = off
+    let pkt: Ptr = ptr_alloc(1024 as U64)
+    let plen: I32 = hub_ssh_packet_encrypt(ctx, msg, msglen, pkt, 1024)
+    when plen <= 0:
+        ptr_free(msg)
+        ptr_free(pkt)
+        return false
+    let sent: I32 = hub_send(sock, pkt, plen as U64, 0)
+    ptr_free(msg)
+    ptr_free(pkt)
+    return sent == plen
+
+# ---- 读取通道输出 (DATA 消息拼接, 加密通道, 需 NEWKEYS 后的 ctx) ----
+fn hub_ssh_channel_read_output(sock: I32, remote_chan: I32, out: Ptr, cap: I32, ctx: Ptr) -> I32:
+    let payload: Ptr = ptr_alloc(32768 as U64)
+    let total: I32 = 0
+    loop:
+        let plen: I32 = hub_ssh_recv_encrypted_packet(sock, ctx, payload, 32768)
+        when plen <= 0: break
+        let mt: U8 = ptr_read_u8(payload)
+        when mt == SSH_MSG_CHANNEL_DATA:
+            let ch: I32 = __ssh_get_be32(payload, 1)
+            when ch == remote_chan:
+                let dlen: I32 = __ssh_get_be32(payload, 5)
+                when dlen > 0 && total + dlen <= cap:
+                    ptr_memcpy(ptr_add(out, total), ptr_add(payload, 9 as I32), dlen as U64)
+                    total = total + dlen
+        when mt == SSH_MSG_CHANNEL_EOF || mt == SSH_MSG_CHANNEL_CLOSE:
+            break
+    ptr_free(payload)
+    ptr_write_u8(ptr_add(out, total), 0)
+    return total
+
+# ---- 关闭通道 (加密通道, 需 NEWKEYS 后的 ctx) ----
+fn hub_ssh_channel_close(sock: I32, remote_chan: I32, ctx: Ptr) -> Bool:
+    let msg: Ptr = ptr_alloc(64 as U64)
+    ptr_write_u8(msg, SSH_MSG_CHANNEL_CLOSE)
+    __ssh_put_be32(msg, 1, remote_chan as U32)
+    let pkt: Ptr = ptr_alloc(128 as U64)
+    let plen: I32 = hub_ssh_packet_encrypt(ctx, msg, 5, pkt, 128)
+    when plen <= 0:
+        ptr_free(msg)
+        ptr_free(pkt)
+        return false
+    let sent: I32 = hub_send(sock, pkt, plen as U64, 0)
+    ptr_free(msg)
+    ptr_free(pkt)
+    return sent == plen
+
+# ================================================================
+# 加密记录层: NEWKEYS 之后的所有报文使用会话密钥加密封装
+# 算法: aes128-gcm@openssh.com (与 KEXINIT 中协商一致)
+# 密钥派生: 基于 SHA-256(共享密钥) 生成初始密钥材料
+# ================================================================
+const SSH_GCM_KEY_LEN: I32 = 32
+const SSH_GCM_IV_LEN: I32 = 12
+const SSH_GCM_TAG_LEN: I32 = 16
+
+# 加密会话上下文即文件头部的 HubSSHCrypto 视图（header@0，载荷字段 @32 起，
+# 与 hub_ssh_crypto_derive 分配的 96B 堆单元一致；曾有重复定义已合并）
+# 从共享密钥派生加密会话上下文 (简化通路: 双向共用同一密钥材料, seq 从 0 起)
+fn hub_ssh_crypto_derive(shared: Ptr) -> Ptr:
+    let ctx: Ptr = ptr_alloc(96 as U64)
+    let ksrc: HubSlice = HubSlice { data: shared, len: 32, cap: 32, owned: false }
+    let kd: HubSlice = hash_sha256(ksrc)
+    # 前 32 字节作为 AES-256-GCM 密钥
+    let ek: Ptr = ptr_alloc(32 as U64)
+    ptr_memcpy(ek, kd.data, 32 as U64)
+    let conn_header: HubHeader = hub_header_create(HUB_SSH_CRYPTO, 96 as U32)
+    ptr_memcpy(ctx, conn_header as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_ptr(ptr_add(ctx, 32 as I32), ek)
+    # 后续 12 字节作为 IV 基值
+    let iv: Ptr = ptr_alloc(12 as U64)
+    ptr_memcpy(iv, kd.data, 12 as U64)
+    ptr_write_ptr(ptr_add(ctx, 40 as I32), iv)
+    ptr_write_u64(ptr_add(ctx, 48 as I32), 0 as U64)  # seq_out = 0
+    ptr_write_u64(ptr_add(ctx, 56 as I32), 0 as U64)  # seq_in = 0
+    ptr_write_bool(ptr_add(ctx, 64 as I32), true)
+    # 简化通路: s2c 方向复用同一密钥/IV
+    ptr_write_ptr(ptr_add(ctx, 72 as I32), ek)
+    ptr_write_ptr(ptr_add(ctx, 80 as I32), iv)
+    return ctx
+
+# GCM nonce 构造 (RFC 5647 7.1, 与 OpenSSH cipher.c aesgcm 兼容验证):
+# 首包 nonce = 派生 IV 全 12B; 后续包对末 8 字节以大端方式 +seq
+# (OpenSSH EVP_CTRL_GCM_IV_GEN 每包递增; 等价 nonce = IV[:4] || BE64(BE(IV[4:])+seq))
+# 基础 12B IV: iv_base; 计数: seq; 输出 12B 到 out
+fn __ssh_gcm_mknonce(iv_base: Ptr, seq: U64, out: Ptr) -> I32:
+    let b0: U8 = ptr_read_u8(ptr_add(iv_base, 4))
+    let b1: U8 = ptr_read_u8(ptr_add(iv_base, 5))
+    let b2: U8 = ptr_read_u8(ptr_add(iv_base, 6))
+    let b3: U8 = ptr_read_u8(ptr_add(iv_base, 7))
+    let b4: U8 = ptr_read_u8(ptr_add(iv_base, 8))
+    let b5: U8 = ptr_read_u8(ptr_add(iv_base, 9))
+    let b6: U8 = ptr_read_u8(ptr_add(iv_base, 10))
+    let b7: U8 = ptr_read_u8(ptr_add(iv_base, 11))
+    let base: U64 = (((((((b0 as U64) << 56) | ((b1 as U64) << 48)) | ((b2 as U64) << 40)) | ((b3 as U64) << 32)) | (((b4 as U64) << 24) | ((b5 as U64) << 16))) | ((b6 as U64) << 8)) | (b7 as U64)
+    let nv: U64 = base + seq
+    ptr_memcpy(out, iv_base, 4 as U64)
+    ptr_write_u8(ptr_add(out, 4), ((nv >> 56) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 5), ((nv >> 48) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 6), ((nv >> 40) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 7), ((nv >> 32) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 8), ((nv >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 9), ((nv >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 10), ((nv >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 11), (nv & 0xFF) as U8)
+    return 0
+
+# GCM nonce 构造: 基于 ctx 发送方向 (enc_iv@8 + seq_out@16)
+fn hub_ssh_gcm_nonce(ctx: Ptr, out: Ptr) -> I32:
+    let iv_base: Ptr = ptr_read_ptr(ptr_add(ctx, 40 as I32))
+    let seq: U64 = ptr_read_u64(ptr_add(ctx, 48 as I32))
+    return __ssh_gcm_mknonce(iv_base, seq, out)
+
+# 加密封装一条 SSH 报文: 构造包体后用 AES-128-GCM 加密载荷部分
+# 返回: 密文总长度; 失败返回 -1
+fn hub_ssh_packet_encrypt(ctx: Ptr, payload: Ptr, payload_len: I32, out: Ptr, out_cap: I32) -> I32:
+    when ptr_read_bool(ptr_add(ctx, 64 as I32)) == false:
+        # 未激活加密: 退化为明文封装
+        return hub_ssh_packet_build(payload, payload_len, out, out_cap)
+    # 构造明文 PT (padding_length 起) 与 AAD (仅 4 字节 packet_length)
+    # AES-GCM 要求加密明文(1+payload_len+pad_len)对齐到 16 字节块, pad_len >= 4
+    let blk: I32 = 16
+    let pad_len: I32 = blk - ((1 + payload_len) % blk)
+    when pad_len < 4: pad_len = pad_len + blk
+    let pt_len: I32 = 1 + payload_len + pad_len
+    let plain: Ptr = ptr_alloc(pt_len as U64)
+    let plen: U32 = (1 + payload_len + pad_len) as U32
+    let len0: U8 = ((plen >> 24) & 0xFF) as U8
+    let len1: U8 = ((plen >> 16) & 0xFF) as U8
+    let len2: U8 = ((plen >> 8) & 0xFF) as U8
+    let len3: U8 = (plen & 0xFF) as U8
+    ptr_write_u8(ptr_add(plain, 0), pad_len as U8)
+    when payload_len > 0:
+        ptr_memcpy(ptr_add(plain, 1 as I32), payload, payload_len as U64)
+    let rnd: HubSlice = cryp_random_bytes(pad_len)
+    ptr_memcpy(ptr_add(plain, (1 + payload_len) as I32), rnd.data, pad_len as U64)
+    ptr_free(rnd.data)
+    # AES-GCM 加密: PT 加密, AAD 为 4 字节 packet_length, nonce 含递增计数器
+    let nonce: Ptr = ptr_alloc(12 as U64)
+    hub_ssh_gcm_nonce(ctx, nonce)
+    let key_ptr: Ptr = ptr_read_ptr(ctx)
+    let key_sl: HubSlice = HubSlice { data: key_ptr, len: SSH_GCM_KEY_LEN, cap: SSH_GCM_KEY_LEN, owned: false }
+    # 关键: 使用 nonce(含计数器)而非原始 IV 作为加密参数
+    let nonce_sl: HubSlice = HubSlice { data: nonce, len: 12, cap: 12, owned: false }
+    let pt_sl: HubSlice = HubSlice { data: plain, len: pt_len, cap: pt_len, owned: false }
+    let aad_buf: Ptr = ptr_alloc(4 as U64)
+    ptr_write_u8(ptr_add(aad_buf, 0), len0)
+    ptr_write_u8(ptr_add(aad_buf, 1), len1)
+    ptr_write_u8(ptr_add(aad_buf, 2), len2)
+    ptr_write_u8(ptr_add(aad_buf, 3), len3)
+    let aad_sl: HubSlice = HubSlice { data: aad_buf, len: 4, cap: 4, owned: false }
+    # 使用自实现的 AES-256-GCM (复现已验证的 AES 核心)
+    let ct_out_len: I32 = 0
+    let ct_ptr: Ptr = __ssh_aesgcm_encrypt(key_ptr, nonce, aad_buf, 4, plain, pt_len, &ct_out_len as Ptr)
+    ptr_free(aad_buf)
+    ptr_free(nonce)
+    ptr_free(plain)
+    when ct_ptr == null || ct_out_len <= 0:
+        return -1
+    # 输出 = 4B 明文长度 + 密文(含 16B 标签)
+    let ret_len: I32 = 4 + ct_out_len
+    when ret_len > out_cap:
+        ptr_free(ct_ptr)
+        return -1
+    ptr_write_u8(out, len0)
+    ptr_write_u8(ptr_add(out, 1), len1)
+    ptr_write_u8(ptr_add(out, 2), len2)
+    ptr_write_u8(ptr_add(out, 3), len3)
+    ptr_memcpy(ptr_add(out, 4 as I32), ct_ptr, ct_out_len as U64)
+    ptr_free(ct_ptr)
+    # 递增发送序列号
+    let old_seq: U64 = ptr_read_u64(ptr_add(ctx, 48 as I32))
+    ptr_write_u64(ptr_add(ctx, 48 as I32), old_seq + 1)
+    return ret_len
+
+# ================================================================
+# 自实现 AES-256-GCM (复用已通过 FIPS-197 验证的 AES-ECB 核心与 GHASH)
+# 替代库内有缺陷的 GCM 封装层, 确保与 NIST 标准及 OpenSSH 互操作
+# ================================================================
+
+# 16B 块按大端加 1 (仅最低 4 字节递增, 严格 32 位大端)
+fn __aesinc32(block: Ptr) -> I32:
+    # 从最低位字节(下标15)向高位进位, 只处理 [12..15]
+    let c: I32 = 15
+    loop:
+        when c < 12: break
+        let v: U8 = ptr_read_u8(ptr_add(block, c))
+        let newv: U8 = (v + 1) as U8
+        ptr_write_u8(ptr_add(block, c), newv)
+        when newv != 0:
+            return 0
+        c = c - 1
+    return 0
+
+# 标准 GCM CTR 加密: 从 J0+1 开始逐块加密计数器与明文异或
+# 输入 key 32B, nonce 12B, aad, pt; 返回 ct+tag 缓冲 (调用者 ptr_free)
+fn __ssh_aesgcm_encrypt(key: Ptr, nonce: Ptr, aad: Ptr, aad_len: I32, pt: Ptr, pt_len: I32, out_len: Ptr) -> Ptr:
+    # 设置 AES-256 密钥
+    cryp_aes_set_key(key)
+    # H = AES_K(0^128)
+    let h: Ptr = ptr_alloc(16 as U64)
+    ptr_memset(h, 0, 16 as U64)
+    rng_crypaesencblk(h)
+    # J0 = nonce || 00 00 00 01
+    let j0: Ptr = ptr_alloc(16 as U64)
+    ptr_memcpy(j0, nonce, 12 as U64)
+    ptr_write_u8(ptr_add(j0, 12), 0)
+    ptr_write_u8(ptr_add(j0, 13), 0)
+    ptr_write_u8(ptr_add(j0, 14), 0)
+    ptr_write_u8(ptr_add(j0, 15), 1)
+    # 加密: counter = J0+1
+    let ctr: Ptr = ptr_alloc(16 as U64)
+    ptr_memcpy(ctr, j0, 16 as U64)
+    __aesinc32(ctr)
+    let ct: Ptr = ptr_alloc(pt_len as U64)
+    let pos: I32 = 0
+    loop:
+        when pos >= pt_len: break
+        let ks: Ptr = ptr_alloc(16 as U64)
+        ptr_memcpy(ks, ctr, 16 as U64)
+        rng_crypaesencblk(ks)
+        let i: I32 = 0
+        loop:
+            when i >= 16: break
+            let pi: I32 = pos + i
+            when pi >= pt_len: break
+            let pv: U8 = ptr_read_u8(ptr_add(pt, pi))
+            let kv: U8 = ptr_read_u8(ptr_add(ks, i))
+            ptr_write_u8(ptr_add(ct, pi), (pv ^ kv) as U8)
+            i = i + 1
+        ptr_free(ks)
+        __aesinc32(ctr)
+        pos = pos + 16
+    # GHASH: H(AAD || pad || CT || pad || len(AAD)64 || len(CT)64)
+    # 使用库内已验证的 gcm_ghash
+    let tag_src: Ptr = gcm_ghash(h, aad, aad_len, ct, pt_len)
+    # T = E_K(J0) ^ GHASH
+    let ej0: Ptr = ptr_alloc(16 as U64)
+    ptr_memcpy(ej0, j0, 16 as U64)
+    rng_crypaesencblk(ej0)
+    let tag: Ptr = ptr_alloc(16 as U64)
+    let ti: I32 = 0
+    loop:
+        when ti >= 16: break
+        let gv: U8 = ptr_read_u8(ptr_add(tag_src, ti))
+        let ev: U8 = ptr_read_u8(ptr_add(ej0, ti))
+        ptr_write_u8(ptr_add(tag, ti), (gv ^ ev) as U8)
+        ti = ti + 1
+    # 拼接 ct + tag
+    let out: Ptr = ptr_alloc((pt_len + 16) as U64)
+    when pt_len > 0:
+        ptr_memcpy(out, ct, pt_len as U64)
+    ptr_memcpy(ptr_add(out, pt_len), tag, 16 as U64)
+    ptr_write_i32(out_len, pt_len + 16)
+    # 释放
+    ptr_free(h)
+    ptr_free(j0)
+    ptr_free(ctr)
+    ptr_free(ct)
+    ptr_free(tag_src)
+    ptr_free(ej0)
+    ptr_free(tag)
+    return out

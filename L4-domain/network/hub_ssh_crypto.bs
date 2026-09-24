@@ -1,0 +1,152 @@
+# ================================================================
+# @title: HubSSHCrypto — SSH 密码学层
+# @layer: L4-domain/network
+# @category: network
+# @description: X25519 椭圆曲线运算（基于 Ed25519 字段运算实现），供 SSH 密钥交换使用
+# @related: core.bs, L1-base/hub_ptr.bs
+# @ai_keywords: hub, ssh, x25519, 密码学, L4
+# @usage: 由 hub_ssh_proto 内部调用，不直接对外
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — SSH 密码学层 (纯 BS)
+# 在已有 Ed25519 字段/曲线/标量运算基础上补齐 SSH 所需原语
+# 依赖: util/cryptoext.bs (fe_*, ge_*, sc_*, ed25519_*)
+# ================================================================
+
+# ---- X25519 (curve25519 标量乘法, RFC 7748) ----
+# 基于 Ed25519 的 fe_* 字段运算(mod 2^255-19)重实现 X25519
+import "L1-base/hub_ptr.bs"
+const X25519_BYTES: I32 = 32
+# a24 = (A-2)/4 = (486662-2)/4 = 121665 (RFC 7748 §5 伪代码约定)
+const X25519_A24: U64 = 121665
+
+# 掩码最高位并确保前字节 bit255=0, 后字节 bit254=1 (RFC 7748 标量处理)
+fn x25519_clamp(scalar: Ptr) -> Ptr:
+    let s: Ptr = ptr_alloc(32 as U64)
+    ptr_memcpy(s, scalar, 32 as U64)
+    ptr_write_u8(s, (ptr_read_u8(s) & 248) as U8)
+    ptr_write_u8(ptr_add(s, 31 as I32), ((ptr_read_u8(ptr_add(s, 31 as I32)) & 127) | 64) as U8)
+    return s
+
+# 将 32 字节小端转换为 fe 表示, 并按 RFC 7748 屏蔽 u 坐标最高位 (bit 255)
+fn x25519_decode_u8(u: Ptr) -> Ptr:
+    let f: Ptr = fe_from_bytes(u)
+    ptr_write_u8(ptr_add(f, 31 as I32), (ptr_read_u8(ptr_add(f, 31 as I32)) & 127) as U8)
+    return f
+
+# 将 fe 编码回 32 字节小端
+fn x25519_encode_u8(fe: Ptr) -> Ptr:
+    return fe_pack(fe)
+
+# 模加: (a+b) mod p
+# fe_add 结果可未归约 (允许 >= p), fe_mul 能正确处理 256 位输入, 无需额外归约
+fn x25519_addmod(a: Ptr, b: Ptr) -> Ptr:
+    return fe_add(a, b)
+
+# 模减: (a-b) mod p (fe_sub 内部对借位回绕补 p, 结果为规范剩余)
+fn x25519_submod(a: Ptr, b: Ptr) -> Ptr:
+    return fe_sub(a, b)
+
+# X25519 核心: Montgomery ladder 标量乘法
+# 输入 scalar(32B 小端), u(32B 小端基点 x 坐标), 输出 32B 小端共享密钥
+fn x25519_scalarmult(scalar: Ptr, u: Ptr) -> Ptr:
+    let s: Ptr = x25519_clamp(scalar)
+    let x1: Ptr = x25519_decode_u8(u)
+    let x2: Ptr = fe_one()
+    let z2: Ptr = fe_zero()
+    let x3: Ptr = x1
+    let z3: Ptr = fe_one()
+    # a24 = 121665 常量域元素, 循环外一次性计算
+    let a24v: Ptr = ptr_alloc(32 as U64)
+    ptr_memset(a24v, 0, 32 as U64)
+    ptr_write_u64(a24v, X25519_A24)
+    let a24fe: Ptr = fe_from_bytes(a24v)
+    let swap: U32 = 0 as U32
+    let bit: I32 = 254
+    loop:
+        when bit < 0: break
+        let kt: U8 = ptr_read_u8(ptr_add(s, (bit / 8) as I32))
+        let kb: U32 = ((kt as U32) >> (bit % 8)) & 1
+        let diff: U32 = swap ^ kb
+        swap = diff
+        when swap != 0:
+            let tx: Ptr = x2
+            x2 = x3
+            x3 = tx
+            let tz: Ptr = z2
+            z2 = z3
+            z3 = tz
+        swap = kb
+        # A = x2 + z2; AA = A^2
+        let a: Ptr = fe_add(x2, z2)
+        let aa: Ptr = fe_square(a)
+        # B = x2 - z2; BB = B^2
+        let b: Ptr = fe_sub(x2, z2)
+        let bb: Ptr = fe_square(b)
+        # E = AA - BB
+        let e: Ptr = fe_sub(aa, bb)
+        # C = x3 + z3; D = x3 - z3
+        let c: Ptr = fe_add(x3, z3)
+        let d: Ptr = fe_sub(x3, z3)
+        # DA = D * A; CB = C * B
+        let da: Ptr = fe_mul(d, a)
+        let cb: Ptr = fe_mul(c, b)
+        # x3 = (DA + CB)^2
+        let x3p: Ptr = fe_add(da, cb)
+        let x3sq: Ptr = fe_square(x3p)
+        # z3 = x1 * (DA - CB)^2
+        let dacb: Ptr = fe_sub(da, cb)
+        let dacbsq: Ptr = fe_square(dacb)
+        let z3p: Ptr = fe_mul(x1, dacbsq)
+        # x2 = AA * BB
+        let x2p: Ptr = fe_mul(aa, bb)
+        # z2 = E * (AA + a24 * E)，a24 = 121665
+        let a24e: Ptr = fe_mul(e, a24fe)
+        let aa_plus: Ptr = fe_add(aa, a24e)
+        let z2p: Ptr = fe_mul(e, aa_plus)
+        x2 = x2p
+        z2 = z2p
+        x3 = x3sq
+        z3 = z3p
+        bit = bit - 1
+    when swap != 0:
+        let tx: Ptr = x2
+        x2 = x3
+        x3 = tx
+        let tz: Ptr = z2
+        z2 = z3
+        z3 = tz
+    # 结果 = x2 * z2^{-1}
+    let z2inv: Ptr = fe_invert(z2)
+    let result_fe: Ptr = fe_mul(x2, z2inv)
+    let result: Ptr = x25519_encode_u8(result_fe)
+    ptr_free(s)
+    ptr_free(x1)
+    ptr_free(x2)
+    ptr_free(z2)
+    ptr_free(x3)
+    ptr_free(z3)
+    ptr_free(a24v)
+    ptr_free(a24fe)
+    return result
+
+# 生成 X25519 密钥对: 返回 [私钥32B | 公钥32B] (调用者负责释放)
+fn x25519_keypair() -> Ptr:
+    let priv_bytes: HubSlice = cryp_random_bytes(32)
+    let priv_key: Ptr = x25519_clamp(priv_bytes.data)
+    let pub_key: Ptr = x25519_scalarmult(priv_key, _x25519_basepoint())
+    let out: Ptr = ptr_alloc(64 as U64)
+    ptr_memcpy(out, priv_key, 32 as U64)
+    ptr_memcpy(ptr_add(out, 32 as I32), pub_key, 32 as U64)
+    ptr_free(priv_bytes.data)
+    ptr_free(priv_key)
+    ptr_free(pub_key)
+    return out
+
+# X25519 基点 u = 9 (小端 32 字节)
+fn _x25519_basepoint() -> Ptr:
+    let bp: Ptr = ptr_alloc(32 as U64)
+    ptr_memset(bp, 0, 32 as U64)
+    ptr_write_u8(bp, 9)
+    return bp

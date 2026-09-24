@@ -1,0 +1,686 @@
+# ================================================================
+# @title: HubTrueType — TrueType 矢量字形轮廓 → 几何路径
+# @layer: L4-domain/font
+# @category: font
+# @description: 只支持 TrueType 矢量字形（不做位图字体）。加载真实 .ttf：解析 sfnt 表目录
+#               head/hhea/maxp/cmap/loca/glyf/hmtx，按 Unicode 码点取字形轮廓 HubGlyph
+#               （on/off-curve 点 + 轮廓边界 endPts，即 glyf 简单字形语义）。码点→glyph 走
+#               cmap format 4（BMP，兼容 endCode 前置二分表头与非前置两种布局）与
+#               format 12（非 BMP 组表，二分）；复合字形不展开（返回空轮廓，见 §已知边界）。
+#               所有字节读经 _tt_u8 的边界检查——字体是外部输入，宁可查不出字形也不越界。
+#               渲染有两条路：定点路 hub_font_render（1/256 定点 + 超采样灰度，推荐），
+#               或本模块的 hub_xform_font_to_pixel + hub_glyph_flatten → hub_render_fill_path。
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, L4-domain/system/hub_file.bs, L4-domain/media/hub_shape.bs, L4-domain/font/hub_font_render.bs
+# @ai_keywords: truetype, ttf, 字体加载, 字形, 轮廓, 贝塞尔, 展平, 仿射, nonzero, glyph, cmap, glyf, format12, 非BMP
+# @usage: t=hub_ttf_load("resource/LXGWWenKai-Regular.ttf" as Ptr)；hub_ttf_ok(t)==1 才继续
+#         g=hub_ttf_glyph(t, 65) # 'A'；r=hub_font_render_create(0, 24) 后 hub_font_render_glyph(r, 65, g) 出灰度位图
+#         hub_glyph_free(g); hub_ttf_free(t)
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_shape.bs"
+
+# 字形轮廓点：字体单位坐标 + on-curve 标志；每点 12 字节 (x:I32,y:I32,on:I32)
+view HubGlyph:
+    pts:        Ptr @ 0     # 点数组，每点 12 字节
+    ends:       Ptr @ 8     # 每轮廓末点索引 I32（累加式，TrueType endPtsOfContours）
+    n_pts:      I32 @ 16
+    n_contours: I32 @ 20
+    advance:    I32 @ 24    # 水平前进量（字体单位）
+const HUB_GLYPH_SIZE = 32
+
+# 仿射矩阵 2x3：x' = a*x + c*y + e ; y' = b*x + d*y + f
+view HubXform:
+    a: F64 @ 0
+    b: F64 @ 8
+    c: F64 @ 16
+    d: F64 @ 24
+    e: F64 @ 32
+    f: F64 @ 40
+const HUB_XFORM_SIZE = 48
+
+# ----------------------------------------------------------------
+# 仿射矩阵工具
+# ----------------------------------------------------------------
+fn hub_xform_make(a: F64, b: F64, c: F64, d: F64, e: F64, f: F64) -> HubXform:
+    let x: HubXform
+    x.a = a; x.b = b; x.c = c; x.d = d; x.e = e; x.f = f
+    return x
+
+fn hub_xform_identity() -> HubXform:
+    return hub_xform_make(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+# 左乘平移：x' = T * x（世界空间平移）
+fn hub_xform_translate(x: HubXform, tx: F64, ty: F64) -> HubXform:
+    return hub_xform_make(x.a, x.b, x.c, x.d, x.e + tx, x.f + ty)
+
+# 左乘缩放：x' = S * x
+fn hub_xform_scale(x: HubXform, sx: F64, sy: F64) -> HubXform:
+    return hub_xform_make(sx * x.a, sy * x.b, sx * x.c, sy * x.d, sx * x.e, sy * x.f)
+
+# 左乘旋转（角度制）：x' = R * x
+fn hub_xform_rotate(x: HubXform, deg: F64) -> HubXform:
+    let r: F64 = deg * SHAPE_D2R
+    let cs: F64 = hub_cos(r)
+    let sn: F64 = hub_sin(r)
+    return hub_xform_make(cs * x.a - sn * x.b, sn * x.a + cs * x.b,
+                          cs * x.c - sn * x.d, sn * x.c + cs * x.d,
+                          cs * x.e - sn * x.f, sn * x.e + cs * x.f)
+
+# 字体坐标(y-up, 0..upem) → 像素(y-down)，(ox,oy) 为基线原点像素，size 为 em 像素高
+fn hub_xform_font_to_pixel(ox: F64, oy: F64, size: F64, upem: F64) -> HubXform:
+    let s: F64 = size / upem
+    return hub_xform_make(s, 0.0, 0.0, -s, ox, oy)
+
+# ----------------------------------------------------------------
+# 字形生命周期
+# ----------------------------------------------------------------
+fn hub_glyph_free(g: HubGlyph):
+    when g.pts != 0 as Ptr:
+        ptr_free(g.pts)
+    when g.ends != 0 as Ptr:
+        ptr_free(g.ends)
+    g.pts = 0 as Ptr
+    g.ends = 0 as Ptr
+    g.n_pts = 0
+    g.n_contours = 0
+
+# 内部：写入字形第 i 个点（每点 12 字节：x,y,on 各 I32）
+fn _glyph_pt(buf: Ptr, i: I32, x: I32, y: I32, on: I32):
+    ptr_write_i32(ptr_add(buf, i * 12), x)
+    ptr_write_i32(ptr_add(buf, i * 12 + 4), y)
+    ptr_write_i32(ptr_add(buf, i * 12 + 8), on)
+
+# ----------------------------------------------------------------
+# 展平：HubGlyph(字体单位, 二次贝塞尔) → HubPath(像素, 多边形多轮廓)
+# xf 仿射变换；nseg 每条二次曲线的离散段数
+# 步骤：逐轮廓 → 变换点到像素 → 规整化(off-off 间插入隐式 on 中点) → 展平(直线/二次)
+# ----------------------------------------------------------------
+fn hub_glyph_flatten(g: HubGlyph, xf: HubXform, nseg: I32) -> HubPath:
+    let p: HubPath
+    p.pts = 0 as Ptr
+    p.ends = 0 as Ptr
+    p.n_pts = 0
+    p.n_contours = 0
+    p.advance = 0
+    when g.n_pts <= 0 || g.n_contours <= 0 || g.pts == 0 as Ptr || g.ends == 0 as Ptr:
+        return p
+    when nseg < 1:
+        nseg = 1
+    let cap: I32 = g.n_pts * (nseg + 1) + 16
+    p.pts = ptr_calloc(cap as U64, 8)
+    p.ends = ptr_calloc(g.n_contours as U64, 4)
+    p.n_contours = g.n_contours
+    p.advance = (xf.a * (g.advance as F64)) as I32
+    let outn: I32 = 0
+    let ci: I32 = 0
+    let start: I32 = 0
+    loop:
+        when ci >= g.n_contours:
+            break
+        let end: I32 = ptr_read_i32(ptr_add(g.ends, ci * 4))
+        let m: I32 = end - start + 1
+        when m < 1:
+            ci = ci + 1
+            start = end + 1
+            continue
+        # 1) 变换点到像素 tpts(x,y,on)
+        let tpts: Ptr = ptr_calloc(m as U64, 12)
+        let k: I32 = 0
+        loop:
+            when k >= m:
+                break
+            let gx: I32 = ptr_read_i32(ptr_add(g.pts, (start + k) * 12))
+            let gy: I32 = ptr_read_i32(ptr_add(g.pts, (start + k) * 12 + 4))
+            let go: I32 = ptr_read_i32(ptr_add(g.pts, (start + k) * 12 + 8))
+            let fx: F64 = xf.a * (gx as F64) + xf.c * (gy as F64) + xf.e
+            let fy: F64 = xf.b * (gx as F64) + xf.d * (gy as F64) + xf.f
+            _glyph_pt(tpts, k, fx as I32, fy as I32, go)
+            k = k + 1
+        # 2) 规整化：连续 off 之间插入隐式 on 中点 → rpts
+        let rpts: Ptr = ptr_calloc((2 * m + 2) as U64, 12)
+        let rn: I32 = 0
+        k = 0
+        loop:
+            when k >= m:
+                break
+            let px: I32 = ptr_read_i32(ptr_add(tpts, k * 12))
+            let py: I32 = ptr_read_i32(ptr_add(tpts, k * 12 + 4))
+            let po: I32 = ptr_read_i32(ptr_add(tpts, k * 12 + 8))
+            _glyph_pt(rpts, rn, px, py, po)
+            rn = rn + 1
+            when po == 0:
+                let nk: I32 = k + 1
+                when nk >= m:
+                    nk = 0
+                let no: I32 = ptr_read_i32(ptr_add(tpts, nk * 12 + 8))
+                when no == 0:
+                    let nx: I32 = ptr_read_i32(ptr_add(tpts, nk * 12))
+                    let ny: I32 = ptr_read_i32(ptr_add(tpts, nk * 12 + 4))
+                    _glyph_pt(rpts, rn, (px + nx) / 2, (py + ny) / 2, 1)
+                    rn = rn + 1
+            k = k + 1
+        # 3) 找起始 on 点
+        let s0: I32 = 0
+        k = 0
+        loop:
+            when k >= rn:
+                break
+            when ptr_read_i32(ptr_add(rpts, k * 12 + 8)) == 1:
+                s0 = k
+                break
+            k = k + 1
+        # 4) 展平输出
+        let penx: I32 = ptr_read_i32(ptr_add(rpts, s0 * 12))
+        let peny: I32 = ptr_read_i32(ptr_add(rpts, s0 * 12 + 4))
+        ptr_write_i32(ptr_add(p.pts, outn * 8), penx)
+        ptr_write_i32(ptr_add(p.pts, outn * 8 + 4), peny)
+        outn = outn + 1
+        let processed: I32 = 1
+        let idx: I32 = s0 + 1
+        loop:
+            when processed >= rn:
+                break
+            let ii: I32 = idx
+            when ii >= rn:
+                ii = ii - rn
+            let cx: I32 = ptr_read_i32(ptr_add(rpts, ii * 12))
+            let cy: I32 = ptr_read_i32(ptr_add(rpts, ii * 12 + 4))
+            let co: I32 = ptr_read_i32(ptr_add(rpts, ii * 12 + 8))
+            when co == 1:
+                # 直线 pen→c
+                ptr_write_i32(ptr_add(p.pts, outn * 8), cx)
+                ptr_write_i32(ptr_add(p.pts, outn * 8 + 4), cy)
+                outn = outn + 1
+                penx = cx
+                peny = cy
+                idx = idx + 1
+                processed = processed + 1
+            else:
+                # off 控制点：二次贝塞尔 pen,(cx,cy),end（end 为下一 on 点）
+                let ni: I32 = idx + 1
+                when ni >= rn:
+                    ni = ni - rn
+                let ex: I32 = ptr_read_i32(ptr_add(rpts, ni * 12))
+                let ey: I32 = ptr_read_i32(ptr_add(rpts, ni * 12 + 4))
+                let t: I32 = 1
+                loop:
+                    when t > nseg:
+                        break
+                    let u: F64 = (t as F64) / (nseg as F64)
+                    let iu: F64 = 1.0 - u
+                    let bx: F64 = iu * iu * (penx as F64) + 2.0 * iu * u * (cx as F64) + u * u * (ex as F64)
+                    let by: F64 = iu * iu * (peny as F64) + 2.0 * iu * u * (cy as F64) + u * u * (ey as F64)
+                    ptr_write_i32(ptr_add(p.pts, outn * 8), bx as I32)
+                    ptr_write_i32(ptr_add(p.pts, outn * 8 + 4), by as I32)
+                    outn = outn + 1
+                    t = t + 1
+                penx = ex
+                peny = ey
+                idx = idx + 2
+                processed = processed + 2
+        # 闭合回起点
+        ptr_write_i32(ptr_add(p.pts, outn * 8), penx)
+        ptr_write_i32(ptr_add(p.pts, outn * 8 + 4), peny)
+        outn = outn + 1
+        ptr_free(tpts)
+        ptr_free(rpts)
+        # 记录轮廓末索引（累加式）
+        ptr_write_i32(ptr_add(p.ends, ci * 4), outn - 1)
+        start = end + 1
+        ci = ci + 1
+    p.n_pts = outn
+    return p
+
+# ----------------------------------------------------------------
+# 示例字形（字体单位 upem；TrueType 约定：外/内轮廓反向，供 nonzero 挖孔）
+# ----------------------------------------------------------------
+
+# 空字形：无轮廓只带前进量（空格一类）
+fn hub_glyph_empty(advance: I32) -> HubGlyph:
+    let g: HubGlyph
+    g.pts = 0 as Ptr
+    g.ends = 0 as Ptr
+    g.n_pts = 0
+    g.n_contours = 0
+    g.advance = advance
+    return g
+
+# 方环：外正方形(CW) + 内正方形(CCW)，全 on-curve 直线
+fn hub_glyph_square_ring(upem: I32) -> HubGlyph:
+    let g: HubGlyph
+    let u: I32 = upem
+    let q: I32 = upem / 4
+    g.n_pts = 8
+    g.n_contours = 2
+    g.advance = upem
+    g.pts = ptr_calloc(8 as U64, 12)
+    g.ends = ptr_calloc(2 as U64, 4)
+    # 外 (0,0)->(0,u)->(u,u)->(u,0)
+    _glyph_pt(g.pts, 0, 0, 0, 1)
+    _glyph_pt(g.pts, 1, 0, u, 1)
+    _glyph_pt(g.pts, 2, u, u, 1)
+    _glyph_pt(g.pts, 3, u, 0, 1)
+    # 内 (q,q)->(u-q,q)->(u-q,u-q)->(q,u-q) 反向
+    _glyph_pt(g.pts, 4, q, q, 1)
+    _glyph_pt(g.pts, 5, u - q, q, 1)
+    _glyph_pt(g.pts, 6, u - q, u - q, 1)
+    _glyph_pt(g.pts, 7, q, u - q, 1)
+    ptr_write_i32(g.ends, 3)
+    ptr_write_i32(ptr_add(g.ends, 4), 7)
+    return g
+
+# 圆环：外圆(CCW) + 内圆(CW)，各 4 on + 4 off 二次贝塞尔近似
+fn hub_glyph_circle_ring(upem: I32) -> HubGlyph:
+    let g: HubGlyph
+    let c: I32 = upem / 2
+    let R: I32 = upem * 45 / 100
+    let r: I32 = upem * 22 / 100
+    g.n_pts = 16
+    g.n_contours = 2
+    g.advance = upem
+    g.pts = ptr_calloc(16 as U64, 12)
+    g.ends = ptr_calloc(2 as U64, 4)
+    # 外 CCW: on,off,on,off,...
+    _glyph_pt(g.pts, 0, c + R, c, 1)
+    _glyph_pt(g.pts, 1, c + R, c + R, 0)
+    _glyph_pt(g.pts, 2, c, c + R, 1)
+    _glyph_pt(g.pts, 3, c - R, c + R, 0)
+    _glyph_pt(g.pts, 4, c - R, c, 1)
+    _glyph_pt(g.pts, 5, c - R, c - R, 0)
+    _glyph_pt(g.pts, 6, c, c - R, 1)
+    _glyph_pt(g.pts, 7, c + R, c - R, 0)
+    # 内 CW: 反序 (on,off,...)
+    _glyph_pt(g.pts, 8, c + r, c, 1)
+    _glyph_pt(g.pts, 9, c + r, c - r, 0)
+    _glyph_pt(g.pts, 10, c, c - r, 1)
+    _glyph_pt(g.pts, 11, c - r, c - r, 0)
+    _glyph_pt(g.pts, 12, c - r, c, 1)
+    _glyph_pt(g.pts, 13, c - r, c + r, 0)
+    _glyph_pt(g.pts, 14, c, c + r, 1)
+    _glyph_pt(g.pts, 15, c + r, c + r, 0)
+    ptr_write_i32(g.ends, 7)
+    ptr_write_i32(ptr_add(g.ends, 4), 15)
+    return g
+
+# ================================================================
+# TrueType 字体文件加载（sfnt 表目录 + head/hhea/maxp/cmap/loca/glyf/hmtx）
+# 字节容器用 L2 HubSlice，访问统一走 L1 ptr_read_*，不使用裸指针转换。
+# ================================================================
+view HubTtf:
+    bytes:        HubSlice @ 0     # 文件字节（元素 1 字节）
+    ok:           I32 @ 56         # 1=解析成功
+    head_off:     I32 @ 60
+    hhea_off:     I32 @ 64
+    maxp_off:     I32 @ 68
+    cmap_off:     I32 @ 72
+    loca_off:     I32 @ 76
+    glyf_off:     I32 @ 80
+    hmtx_off:     I32 @ 84
+    units_per_em: I32 @ 88
+    num_glyphs:   I32 @ 92
+    loc_fmt:      I32 @ 96         # indexToLocFormat: 0=short 1=long
+    num_hmetrics: I32 @ 100
+    ascender:     I32 @ 104
+    descender:    I32 @ 108
+const HUB_TTF_SIZE = 112
+
+# ---- 大端读取（基于 L1 ptr_read_u8）----
+fn _tt_u8(t: HubTtf, off: I32) -> I32:
+    # 越界读一律回 0：字体是外部输入（可能被截断或恶意构造），宁可查不到字形，
+    # 也不能顺着表里的偏移读到缓冲区外面。
+    when off < 0 || off >= (t.bytes.len as I32):
+        return 0
+    return ptr_read_u8(ptr_add(t.bytes.data, off)) as I32
+
+fn _tt_be16(t: HubTtf, off: I32) -> I32:
+    return _tt_u8(t, off) * 256 + _tt_u8(t, off + 1)
+
+fn _tt_s16(t: HubTtf, off: I32) -> I32:
+    let v: I32 = _tt_be16(t, off)
+    when v >= 32768:
+        v = v - 65536
+    return v
+
+fn _tt_be32(t: HubTtf, off: I32) -> I32:
+    let hi: I32 = _tt_be16(t, off)
+    let lo: I32 = _tt_be16(t, off + 2)
+    return ((hi as I64) * 65536 + (lo as I64)) as I32
+
+# 4 字节 tag 比较（逐字节，避免整数溢出）
+fn _tt_tag(t: HubTtf, off: I32, c0: I32, c1: I32, c2: I32, c3: I32) -> Bool:
+    when _tt_u8(t, off) != c0:
+        return false
+    when _tt_u8(t, off + 1) != c1:
+        return false
+    when _tt_u8(t, off + 2) != c2:
+        return false
+    when _tt_u8(t, off + 3) != c3:
+        return false
+    return true
+
+# 在表目录中查找指定 tag 的表偏移（未找到返回 0）
+fn _tt_table_off(t: HubTtf, c0: I32, c1: I32, c2: I32, c3: I32) -> I32:
+    let num_tables: I32 = _tt_be16(t, 4)
+    let rec: I32 = 12
+    let i: I32 = 0
+    loop:
+        when i >= num_tables:
+            break
+        when _tt_tag(t, rec, c0, c1, c2, c3):
+            return _tt_be32(t, rec + 8)
+        rec = rec + 16
+        i = i + 1
+    return 0
+
+# 加载字体文件；失败时 ok=0（调用方用 hub_ttf_ok 判断，并总应 hub_ttf_free）
+fn hub_ttf_load(path: Ptr) -> HubTtf:
+    let t: HubTtf
+    t.bytes.data = 0 as Ptr
+    t.bytes.len = 0 as U32
+    t.bytes.cap = 0 as U32
+    t.bytes.elem_size = 1 as U8
+    t.bytes.elem_type = 0 as U8
+    t.ok = 0
+    t.head_off = 0
+    t.hhea_off = 0
+    t.maxp_off = 0
+    t.cmap_off = 0
+    t.loca_off = 0
+    t.glyf_off = 0
+    t.hmtx_off = 0
+    t.units_per_em = 1000
+    t.num_glyphs = 0
+    t.loc_fmt = 0
+    t.num_hmetrics = 0
+    t.ascender = 0
+    t.descender = 0
+    let f: Ptr = hub_file_open(path, 0 as U8)
+    when f == 0:
+        return t
+    hub_file_seek(f, 0 as I64, 2 as I32)
+    let sz: I64 = hub_file_tell(f)
+    hub_file_seek(f, 0 as I64, 0 as I32)
+    let n: I32 = sz as I32
+    when n <= 0:
+        hub_file_close(f)
+        return t
+    let buf: HubSlice = slice_create(1, n)
+    let rd: I32 = hub_file_read_ex(f, buf.data, n)
+    hub_file_close(f)
+    when rd <= 0:
+        slice_free(buf)
+        return t
+    buf.len = rd as U32
+    t.bytes = buf
+    t.head_off = _tt_table_off(t, 104, 101, 97, 100)
+    t.hhea_off = _tt_table_off(t, 104, 104, 101, 97)
+    t.maxp_off = _tt_table_off(t, 109, 97, 120, 112)
+    t.cmap_off = _tt_table_off(t, 99, 109, 97, 112)
+    t.loca_off = _tt_table_off(t, 108, 111, 99, 97)
+    t.glyf_off = _tt_table_off(t, 103, 108, 121, 102)
+    t.hmtx_off = _tt_table_off(t, 104, 109, 116, 120)
+    when t.head_off == 0 || t.maxp_off == 0 || t.cmap_off == 0 || t.loca_off == 0 || t.glyf_off == 0:
+        return t
+    t.units_per_em = _tt_be16(t, t.head_off + 18)
+    t.loc_fmt = _tt_s16(t, t.head_off + 50)
+    t.num_glyphs = _tt_be16(t, t.maxp_off + 4)
+    when t.hhea_off != 0:
+        t.num_hmetrics = _tt_be16(t, t.hhea_off + 34)
+        t.ascender = _tt_s16(t, t.hhea_off + 4)
+        t.descender = _tt_s16(t, t.hhea_off + 6)
+    when t.units_per_em <= 0:
+        t.units_per_em = 1000
+    t.ok = 1
+    return t
+
+fn hub_ttf_free(t: HubTtf):
+    slice_free(t.bytes)
+    t.bytes.data = 0 as Ptr
+    t.bytes.len = 0 as U32
+    t.ok = 0
+
+fn hub_ttf_ok(t: HubTtf) -> I32:
+    return t.ok
+fn hub_ttf_upem(t: HubTtf) -> I32:
+    return t.units_per_em
+fn hub_ttf_num_glyphs(t: HubTtf) -> I32:
+    return t.num_glyphs
+fn hub_ttf_ascender(t: HubTtf) -> I32:
+    return t.ascender
+fn hub_ttf_descender(t: HubTtf) -> I32:
+    return t.descender
+
+# 字形在 glyf 表内的字节偏移（由 loca 索引）
+fn _tt_glyph_pos(t: HubTtf, gid: I32) -> I32:
+    when t.loc_fmt == 0:
+        return _tt_be16(t, t.loca_off + gid * 2) * 2
+    return _tt_be32(t, t.loca_off + gid * 4)
+
+# 按 format 号取 cmap 子表，返回相对 cmap 起点的**绝对**偏移（未找到 0）
+fn _tt_cmap_sub(t: HubTtf, fmt: I32) -> I32:
+    let base: I32 = t.cmap_off
+    when base == 0:
+        return 0
+    let nt: I32 = _tt_be16(t, base + 2)
+    when nt <= 0 || nt > 64:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= nt:
+            break
+        let soff: I32 = _tt_be32(t, base + 4 + i * 8 + 4)
+        when soff > 0:
+            when _tt_be16(t, base + soff) == fmt:
+                return base + soff
+        i = i + 1
+    return 0
+
+# format 4 里 endCode 的起始偏移：规范写作紧随 segCountX2（+8），但实测 LXGW、DejaVu
+# 这类字体在 segCountX2 之后多带一组二分查找表头（searchRange / entryCount / rangeShift，
+# 共 6 字节），endCode 落在 +14。两种布局用哨兵段区分：末段 endCode 必为 0xFFFF。
+# 认错了基址不会崩（越界读已回 0），只会整个 cmap 查不出字形，所以这一格必须判准。
+fn _tt_cmap4_ends(t: HubTtf, sub: I32, seg_x2: I32) -> I32:
+    when _tt_be16(t, sub + 8 + seg_x2 - 2) == 65535:
+        return sub + 8
+    when _tt_be16(t, sub + 14 + seg_x2 - 2) == 65535:
+        return sub + 14
+    return 0
+
+# cmap format 4（BMP 段表）。段按 endCode 升序，第一个 endCode >= ch 的段即候选段。
+fn _tt_cmap4_lookup(t: HubTtf, sub: I32, ch: I32) -> I32:
+    let seg_x2: I32 = _tt_be16(t, sub + 6)
+    # 段数必须成对（segCountX2 = 2 * segCount）且非零，否则后面全是不确定偏移
+    when seg_x2 <= 0:
+        return 0
+    when (seg_x2 & 1) != 0:
+        return 0
+    let seg: I32 = seg_x2 / 2
+    let ends: I32 = _tt_cmap4_ends(t, sub, seg_x2)
+    when ends == 0:
+        return 0
+    let starts: I32 = ends + seg_x2 + 2
+    let deltas: I32 = starts + seg_x2
+    let ranges: I32 = deltas + seg_x2
+    let j: I32 = 0
+    loop:
+        when j >= seg:
+            break
+        when ch <= _tt_be16(t, ends + j * 2):
+            let startc: I32 = _tt_be16(t, starts + j * 2)
+            when ch < startc:
+                return 0
+            let delta: I32 = _tt_s16(t, deltas + j * 2)
+            let entry: I32 = ranges + j * 2
+            let gro: I32 = _tt_be16(t, entry)
+            when gro == 0:
+                return ((ch + delta) & 65535)
+            # idRangeOffset 是**相对本条 entry 自身地址**的字节偏移，不是相对
+            # glyphIdArray 起点：早先按后者算，偏移量差着 segCountX2-2j 字节，
+            # 只有中间那一段碰巧对得上——所以「A 能查出来、汉查不出来」。
+            let gi: I32 = _tt_be16(t, entry + gro + (ch - startc) * 2)
+            when gi == 0:
+                return 0
+            return ((gi + delta) & 65535)
+        j = j + 1
+    return 0
+
+# cmap format 12：非 BMP 码点（CJK 扩展 B 以上、区段符号…）只有它能答。
+# 组三元组 (start, end, startGlyph) 各 U32，按 start 升序 → 二分。
+fn _tt_cmap12_lookup(t: HubTtf, sub: I32, ch: I32) -> I32:
+    let ngroups: I32 = _tt_be32(t, sub + 12)
+    when ngroups <= 0 || ngroups > 1000000:
+        return 0
+    let lo: I32 = 0
+    let hi: I32 = ngroups - 1
+    loop:
+        when lo > hi:
+            break
+        let m: I32 = (lo + hi) / 2
+        let g: I32 = sub + 16 + m * 12
+        let gs: I32 = _tt_be32(t, g)
+        let ge: I32 = _tt_be32(t, g + 4)
+        when ch < gs:
+            hi = m - 1
+        when ch > ge:
+            lo = m + 1
+        when ch >= gs && ch <= ge:
+            return _tt_be32(t, g + 8) + (ch - gs)
+    return 0
+
+# Unicode 码点 → glyph id（未找到返回 0，即 .notdef）
+# 分工：BMP 走 format 4，查不到再问 format 12（有的字体 4 只覆盖半个 BMP）；
+# 超出 BMP 的只有 format 12 能答。字体若压根没有 format 4，BMP 也直接走 12。
+fn hub_ttf_char_to_gid(t: HubTtf, ch: I32) -> I32:
+    when ch < 0 || ch > 1114111:
+        return 0
+    when t.cmap_off == 0:
+        return 0
+    when ch <= 65535:
+        let s4: I32 = _tt_cmap_sub(t, 4)
+        when s4 != 0:
+            let gid4: I32 = _tt_cmap4_lookup(t, s4, ch)
+            when gid4 != 0:
+                return gid4
+    let s12: I32 = _tt_cmap_sub(t, 12)
+    when s12 != 0:
+        return _tt_cmap12_lookup(t, s12, ch)
+    return 0
+
+# 字形水平前进量（字体单位）
+fn hub_ttf_advance(t: HubTtf, gid: I32) -> I32:
+    when t.hmtx_off == 0:
+        return t.units_per_em
+    let idx: I32 = gid
+    when idx >= t.num_hmetrics:
+        idx = t.num_hmetrics - 1
+    when idx < 0:
+        idx = 0
+    return _tt_be16(t, t.hmtx_off + idx * 4)
+
+# 取指定 Unicode 字符的字形轮廓（仅支持简单字形；复合/空字形返回 n_pts=0）
+fn hub_ttf_glyph(t: HubTtf, ch: I32) -> HubGlyph:
+    let g: HubGlyph
+    g.pts = 0 as Ptr
+    g.ends = 0 as Ptr
+    g.n_pts = 0
+    g.n_contours = 0
+    g.advance = 0
+    when t.ok == 0:
+        return g
+    let gid: I32 = hub_ttf_char_to_gid(t, ch)
+    g.advance = hub_ttf_advance(t, gid)
+    when gid <= 0:
+        return g
+    let glen: I32 = _tt_glyph_pos(t, gid + 1) - _tt_glyph_pos(t, gid)
+    when glen <= 0:
+        return g
+    let goff: I32 = t.glyf_off + _tt_glyph_pos(t, gid)
+    let nc: I32 = _tt_s16(t, goff)
+    # 已知边界：nc < 0 是复合字形（部件表 + 变换矩阵），本层不展开，返回空轮廓只带前进量。
+    # 空字形（loca 区间长度 0）在上面就返回了。
+    when nc <= 0:
+        return g
+    let npts: I32 = _tt_be16(t, goff + 10 + (nc - 1) * 2) + 1
+    g.n_pts = npts
+    g.n_contours = nc
+    g.pts = ptr_calloc(npts as U64, 12)
+    g.ends = ptr_calloc(nc as U64, 4)
+    let i: I32 = 0
+    loop:
+        when i >= nc:
+            break
+        ptr_write_i32(ptr_add(g.ends, i * 4), _tt_be16(t, goff + 10 + i * 2))
+        i = i + 1
+    let ipos: I32 = goff + 10 + nc * 2
+    let ilen: I32 = _tt_be16(t, ipos)
+    let fpos: I32 = ipos + 2 + ilen
+    # TrueType 简单字形坐标为三段式布局：flags[] → xCoords[] → yCoords[]（非逐点交错）
+    # 1) 展开 flags（处理 REPEAT），逐点存 I32
+    let fl: Ptr = ptr_calloc(npts as U64, 4)
+    let fi: I32 = 0
+    loop:
+        when fi >= npts:
+            break
+        let flag: I32 = _tt_u8(t, fpos)
+        fpos = fpos + 1
+        ptr_write_i32(ptr_add(fl, fi * 4), flag)
+        fi = fi + 1
+        when (flag & 8) != 0:
+            let rep: I32 = _tt_u8(t, fpos)
+            fpos = fpos + 1
+            let r: I32 = 0
+            loop:
+                when r >= rep:
+                    break
+                when fi >= npts:
+                    break
+                ptr_write_i32(ptr_add(fl, fi * 4), flag)
+                fi = fi + 1
+                r = r + 1
+    # 2) 连续读取 X 坐标（累积增量）
+    let px: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= npts:
+            break
+        let fx: I32 = ptr_read_i32(ptr_add(fl, k * 4))
+        when (fx & 2) != 0:
+            let dx: I32 = _tt_u8(t, fpos)
+            fpos = fpos + 1
+            when (fx & 16) == 0:
+                dx = 0 - dx
+            px = px + dx
+        else:
+            when (fx & 16) == 0:
+                px = px + _tt_s16(t, fpos)
+                fpos = fpos + 2
+        ptr_write_i32(ptr_add(g.pts, k * 12), px)
+        k = k + 1
+    # 3) 连续读取 Y 坐标（累积增量）+ on-curve 标志
+    let py: I32 = 0
+    k = 0
+    loop:
+        when k >= npts:
+            break
+        let fy: I32 = ptr_read_i32(ptr_add(fl, k * 4))
+        when (fy & 4) != 0:
+            let dy: I32 = _tt_u8(t, fpos)
+            fpos = fpos + 1
+            when (fy & 32) == 0:
+                dy = 0 - dy
+            py = py + dy
+        else:
+            when (fy & 32) == 0:
+                py = py + _tt_s16(t, fpos)
+                fpos = fpos + 2
+        ptr_write_i32(ptr_add(g.pts, k * 12 + 4), py)
+        let on: I32 = 0
+        when (fy & 1) != 0:
+            on = 1
+        ptr_write_i32(ptr_add(g.pts, k * 12 + 8), on)
+        k = k + 1
+    ptr_free(fl)
+    return g

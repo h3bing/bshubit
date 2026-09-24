@@ -1,0 +1,424 @@
+# ================================================================
+# @title: HubAsn1 — 严格 DER 读取器（只定位，不重编码）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: X.509 底下那一层：按 X.690 的**确定长度 + 最小编码**规矩走 TLV，只回「第几字节到第几字节是什么」，从不复制、从不重排字节。证书验签要签的就是**原始字节**，所以这一层的产物全是偏移
+# @related: core.bs, L1-base/hub_ptr.bs, hub_crerr.bs
+# @ai_keywords: asn1, der, tlv, x690, 长度, 偏移, oid, generalizedtime, utctime, 严格解析, L4
+# @usage: when hub_asn1_read(buf, end, 0, &t as Ptr) == 0: ... ；子节点用 hub_asn1_child(buf, &p as Ptr, &c as Ptr) 起、以 hub_asn1_sibling 递
+# @complexity: high
+# ================================================================
+#
+# 六条写在这里而不是藏在实现里的判断：
+#
+# 1) **拒 BER**。本机唯一能拿到的第三方口径 `openssl asn1parse` 是 BER 解析器：不定长
+#    (`30 80 …`)、非最小编码 (`30 81 03`)、带前导零的长度 (`30 83 00 00 03`) 它全都照样
+#    吐出一棵树（`openssl x509 -inform DER` 这三条也都 rc=0）。所以「openssl 能解析」**不是**
+#    「这是合法 DER」的证据 —— 这一条本身就是本层要防的坑：验签侧宽容、签发侧严格，
+#    两种读法看到的字节区间可以不一样，签名-内容分离攻击就长在缝上。本层按 X.690
+#    的确定长度/最小编码判据自己判，门禁里逐条注明**哪几条是本层独立主张的严格性**。
+# 2) 只回偏移，不复制。`Asn1Tlv` 是 24 字节的**栈上节点**（调用方 `let t: Asn1Tlv` + `&t as Ptr`，
+#    已实测：取地址后按声明偏移能读回每个字段）。值域仍是 `(buf, voff, vlen)` 三元组。
+#    证书链 2–3 张各 >1KB，复制一遍再解析一遍纯属浪费；更要紧的是「复制过的字节」一旦被
+#    改动，验签过的就不是当初收到的那个东西。
+# 3) 上界一律用 `end` 参数卡，而不是「读完再让调用方比」。`end` 在顶层是缓冲长度、
+#    在子节点是父节点 `next`。于是「子节点越出父节点」与「父节点越出缓冲」走同一条判据，
+#    而 `next <= end` 在读取时就已成立 ⇒ 调用方拿到的每个偏移都能放心相加，
+#    **不需要再判一次溢出**（这也是判据 2 敢只给偏移的前提）。
+# 4) 结构失败只有一个码 `-87 CR_ERR_DER`；「这里没有兄弟了」是 `-88 CR_ERR_END`
+#    （正常终止，不是错误，绝不能与负的错误码混用 —— 调用方对二者的控制流相反）。
+#    理由同 `hub_rsa.bs` 判 4：证书是对端送来的，「差在第几字节」一旦进返回值就会被
+#    写进日志被远端观测到，而它对修 bug 没有额外价值 —— 要诊断，读 `Asn1Tlv` 的偏移即可。
+# 5) 不做通用 DER **写**。本层只需要读证书；真要造 CSR/OCSP 请求再谈编码器，那时才需要
+#    「长度该用长形还是短形」这类容易出错的分支，别提前揽。
+# 6) 时间只支持 `UTCTime` 与 `GeneralizedTime` 两种**必须带 Z** 的形式，按 UTC 秒返回。
+#    本地时区、`+hh'mm'` 偏移一律拒：验证有效期只需要一个可比的整数，而任何本地化都会
+#    让「同一份证书在两台机器上有效期不同」。所有除法/取模的除数都是**字面量**且全程 I64
+#    （运行时除数的 U64 `/` 会降级成有符号，见 bug.md §18.1）。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+
+# ----------------------------------------------------------------
+# 一、节点形状
+# ----------------------------------------------------------------
+view Asn1Tlv:
+    tag:   U8  @ 0     # 原始 tag 字节（class 与 constructed 位都在里面）
+    flags: U8  @ 1     # 位 0 = constructed
+    hdr:   I32 @ 4     # 头部字节数（多字节 tag 与长形长度都已算进去）
+    off:   I32 @ 8     # 本节点起点（相对 buf）
+    voff:  I32 @ 12    # 值起点
+    vlen:  I32 @ 16    # 值长度
+    next:  I32 @ 20    # 兄弟起点 = off + hdr + vlen
+const ASN1_TLV_SIZE = 24
+
+const ASN1_F_CONS = 1
+
+# Universal tag（本层用得到的那些）
+const ASN1_T_BOOLEAN = 1
+const ASN1_T_INTEGER = 2
+const ASN1_T_BITSTRING = 3
+const ASN1_T_OCTETSTRING = 4
+const ASN1_T_NULL = 5
+const ASN1_T_OID = 6
+const ASN1_T_UTCTIME = 23
+const ASN1_T_GENTIME = 24
+const ASN1_T_SEQUENCE = 48
+const ASN1_T_SET = 49
+
+# 上下文相关 tag
+const ASN1_C_CTX = 0x80                    # class = context
+const ASN1_C_CONS = 0x20                   # constructed 位
+const ASN1_C_PRIM = 0x00
+
+# ----------------------------------------------------------------
+# 二、读一个 TLV
+#     end = 允许的最远字节（不含）；off = 起点。
+#     0 = 成功；CR_ERR_END = off 已到位（没东西可读）；其余一律 CR_ERR_DER。
+# ----------------------------------------------------------------
+fn hub_asn1_read(buf: Ptr, end: I32, off: I32, out: Ptr) -> I32:
+    when buf == null || out == null:
+        return CR_ERR_ARG
+    when end <= 0 || off < 0:
+        return CR_ERR_DER
+    when off >= end:
+        return CR_ERR_END
+    # --- tag ---
+    let c: I32 = ptr_read_u8(ptr_add(buf, off)) as I32
+    when c == 0:
+        return CR_ERR_DER                       # 0x00 是 EOC，确定长度编码里不该出现
+    let p: I32 = off + 1
+    let tag: I32 = c
+    when (c & 31) == 31:
+        # 高 tag 号形式：每段低 7 位，首段不得 < 0x40（否则非最小编码）
+        let first: Bool = true
+        loop:
+            when p >= end:
+                return CR_ERR_DER
+            let b: I32 = ptr_read_u8(ptr_add(buf, p)) as I32
+            p = p + 1
+            let v: I32 = b & 127
+            when first:
+                when v < 64:
+                    return CR_ERR_DER
+                first = false
+            tag = (tag << 7) | v
+            when (b & 128) == 0:
+                break
+    # --- length ---
+    when p >= end:
+        return CR_ERR_DER
+    let lb: I32 = ptr_read_u8(ptr_add(buf, p)) as I32
+    p = p + 1
+    let vlen: I64 = 0
+    when (lb & 128) == 0:
+        vlen = lb as I64
+    else:
+        let nb: I32 = lb & 127
+        when nb == 0:
+            return CR_ERR_DER                   # 不定长 = BER，判 1
+        when nb > 4:
+            return CR_ERR_DER                   # 本层不接受 2^32 以上的长度
+        when end - p < nb:
+            return CR_ERR_DER                   # 长度字段本身被截断
+        let lead: I32 = ptr_read_u8(ptr_add(buf, p)) as I32
+        when lead == 0:
+            return CR_ERR_DER                   # 前导零 = 非最小编码
+        let k: I32 = 0
+        loop:
+            when k >= nb:
+                break
+            vlen = (vlen * 256) + (ptr_read_u8(ptr_add(buf, p + k)) as I64)
+            k = k + 1
+        # 长度字段本身也要计入头部：p 停在**最后一个长度字节之后**，
+        # 于是短形与长形共用同一条「值域上界 = end - p」判据。
+        p = p + nb
+        when nb == 1:
+            when vlen < 128:
+                return CR_ERR_DER               # 短得能用一字节却用了长形
+    when vlen > ((end - p) as I64):
+        return CR_ERR_DER                       # 值越出上界（也顺带证明它塞得进 I32）
+    # --- 落盘 ---
+    let t: Asn1Tlv
+    t.tag = c as U8
+    t.flags = 0 as U8
+    when (c & ASN1_C_CONS) != 0:
+        t.flags = ASN1_F_CONS as U8
+    t.hdr = p - off
+    t.off = off
+    t.voff = p
+    t.vlen = vlen as I32
+    t.next = p + (vlen as I32)
+    ptr_memcpy(out, &t as Ptr, ASN1_TLV_SIZE as U64)
+    return 0
+
+# 顶层专用：整个缓冲必须**恰好**是一个 TLV（证书 DER 不许有尾巴）
+fn hub_asn1_exact(buf: Ptr, end: I32, out: Ptr) -> I32:
+    let rc: I32 = hub_asn1_read(buf, end, 0, out)
+    when rc != 0:
+        return rc
+    let t: Asn1Tlv
+    ptr_memcpy(&t as Ptr, out, ASN1_TLV_SIZE as U64)
+    when t.next != end:
+        return CR_ERR_DER
+    return 0
+
+# ----------------------------------------------------------------
+# 三、迭代辅助（parent 必须是 constructed）
+# ----------------------------------------------------------------
+fn hub_asn1_child(buf: Ptr, parent: Ptr, out: Ptr) -> I32:
+    let p: Asn1Tlv
+    ptr_memcpy(&p as Ptr, parent, ASN1_TLV_SIZE as U64)
+    when ((p.flags as I32) & ASN1_F_CONS) == 0:
+        return CR_ERR_DER
+    return hub_asn1_read(buf, p.next, p.voff, out)
+
+fn hub_asn1_sibling(buf: Ptr, parent: Ptr, cur: Ptr, out: Ptr) -> I32:
+    let p: Asn1Tlv
+    ptr_memcpy(&p as Ptr, parent, ASN1_TLV_SIZE as U64)
+    let c: Asn1Tlv
+    ptr_memcpy(&c as Ptr, cur, ASN1_TLV_SIZE as U64)
+    return hub_asn1_read(buf, p.next, c.next, out)
+
+# 空 constructed 节点也算「子节点恰好填满值域」；有尾巴则 -87。
+# 走法本身已保证不会漏判越界（判据 3），这里只补「最后一个孩子的 next 必须等于父 next」。
+fn hub_asn1_children_exact(buf: Ptr, parent: Ptr) -> I32:
+    let p: Asn1Tlv
+    ptr_memcpy(&p as Ptr, parent, ASN1_TLV_SIZE as U64)
+    when ((p.flags as I32) & ASN1_F_CONS) == 0:
+        return CR_ERR_DER
+    when p.vlen == 0:
+        return 0
+    let c: Asn1Tlv
+    let rc: I32 = hub_asn1_read(buf, p.next, p.voff, &c as Ptr)
+    loop:
+        when rc == CR_ERR_END:
+            break
+        when rc != 0:
+            return rc
+        rc = hub_asn1_read(buf, p.next, c.next, &c as Ptr)
+    when c.next != p.next:
+        return CR_ERR_DER
+    return 0
+
+# ----------------------------------------------------------------
+# 四、tag 判定与值取用
+# ----------------------------------------------------------------
+fn hub_asn1_tag(t: Ptr) -> I32:
+    let v: Asn1Tlv
+    ptr_memcpy(&v as Ptr, t, ASN1_TLV_SIZE as U64)
+    return v.tag as I32
+
+fn hub_asn1_is_tag(t: Ptr, want: I32) -> I32:
+    when hub_asn1_tag(t) == want:
+        return 1
+    return 0
+
+fn hub_asn1_constructed(t: Ptr) -> I32:
+    let v: Asn1Tlv
+    ptr_memcpy(&v as Ptr, t, ASN1_TLV_SIZE as U64)
+    when ((v.flags as I32) & ASN1_F_CONS) != 0:
+        return 1
+    return 0
+
+# 期望某个 tag 并把节点读出来；tag 不符 = 结构错（本层不区分「意外 tag」与「畸形 DER」）
+fn hub_asn1_expect(buf: Ptr, end: I32, off: I32, want: I32, out: Ptr) -> I32:
+    let rc: I32 = hub_asn1_read(buf, end, off, out)
+    when rc != 0:
+        return rc
+    when hub_asn1_is_tag(out, want) == 0:
+        return CR_ERR_DER
+    return 0
+
+fn hub_asn1_voff(t: Ptr) -> I32:
+    let v: Asn1Tlv
+    ptr_memcpy(&v as Ptr, t, ASN1_TLV_SIZE as U64)
+    return v.voff
+
+fn hub_asn1_len(t: Ptr) -> I32:
+    let v: Asn1Tlv
+    ptr_memcpy(&v as Ptr, t, ASN1_TLV_SIZE as U64)
+    return v.vlen
+
+fn hub_asn1_off(t: Ptr) -> I32:
+    let v: Asn1Tlv
+    ptr_memcpy(&v as Ptr, t, ASN1_TLV_SIZE as U64)
+    return v.off
+
+fn hub_asn1_next(t: Ptr) -> I32:
+    let v: Asn1Tlv
+    ptr_memcpy(&v as Ptr, t, ASN1_TLV_SIZE as U64)
+    return v.next
+
+fn hub_asn1_ptr(buf: Ptr, t: Ptr) -> Ptr:
+    return ptr_add(buf, hub_asn1_voff(t))
+
+# 值复制到调用方缓冲；装不下回 -86（绝不截断）
+fn hub_asn1_copy(buf: Ptr, t: Ptr, dst: Ptr, dcap: I32) -> I32:
+    let n: I32 = hub_asn1_len(t)
+    when dst == null:
+        return CR_ERR_ARG
+    when dcap < n:
+        return CR_ERR_SIZE
+    ptr_memcpy(dst, hub_asn1_ptr(buf, t), n as U64)
+    return 0
+
+# OBJECT IDENTIFIER：与**已编码体**的字节比较。want 由调用方从十六进制常量解出来
+# （本层不 import hub_text，也不自己编码 OID —— 见判据 5）
+fn hub_asn1_oid_eq(buf: Ptr, t: Ptr, want: Ptr, want_len: I32) -> I32:
+    when hub_asn1_is_tag(t, ASN1_T_OID) == 0:
+        return 0
+    when want == null || want_len < 0:
+        return 0
+    let n: I32 = hub_asn1_len(t)
+    when n != want_len:
+        return 0
+    let a: Ptr = hub_asn1_ptr(buf, t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(a, i)) != ptr_read_u8(ptr_add(want, i)):
+            return 0
+        i = i + 1
+    return 1
+
+# ----------------------------------------------------------------
+# 五、小非负整数（pathLenConstraint 这类）
+#     值 <= 8 字节、符号位必须为 0、且**最小编码**（多余前导 00 / 00ff 这类都拒）。
+#     序列号这类大整数不在这里解 —— 它们只需要字节区间。
+# ----------------------------------------------------------------
+fn hub_asn1_uint(buf: Ptr, t: Ptr, out: Ptr) -> I32:
+    when hub_asn1_is_tag(t, ASN1_T_INTEGER) == 0:
+        return CR_ERR_DER
+    when out == null:
+        return CR_ERR_ARG
+    let n: I32 = hub_asn1_len(t)
+    when n < 1 || n > 8:
+        return CR_ERR_DER
+    let b0: I32 = ptr_read_u8(hub_asn1_ptr(buf, t)) as I32
+    when (b0 & 128) != 0:
+        return CR_ERR_DER                       # 负数
+    when n > 1:
+        when b0 == 0:
+            # 前导 00 只有一种情况是**必需**的：次字节的符号位为 1（128 这类值一根字节
+            # 装不下又不能让最高位当符号位）。除此之外的 00 前导都是非最小编码。
+            let b1: I32 = ptr_read_u8(ptr_add(hub_asn1_ptr(buf, t), 1)) as I32
+            when (b1 & 128) == 0:
+                return CR_ERR_DER
+    let acc: I64 = 0
+    let i: I32 = 0
+    let s: Ptr = hub_asn1_ptr(buf, t)
+    loop:
+        when i >= n:
+            break
+        acc = (acc * 256) + (ptr_read_u8(ptr_add(s, i)) as I64)
+        i = i + 1
+    *(out as *I64) = acc
+    return 0
+
+# ----------------------------------------------------------------
+# 六、时间 → UTC 秒
+#     UTCTime: YYMMDDHHMMSSZ，YY >= 50 视为 19yy，否则 20yy（RFC 5280 §4.1.2.5.2）
+#     GeneralizedTime: YYYYMMDDHHMMSSZ
+# ----------------------------------------------------------------
+fn asn1_days_from_civil(y: I64, m: I64, d: I64) -> I64:
+    let yy: I64 = y
+    when m <= 2:
+        yy = y - 1
+    let era: I64 = yy / 400
+    let yoe: I64 = yy - era * 400
+    let mp: I64 = m + 9
+    when m > 2:
+        mp = m - 3
+    let doy: I64 = (153 * mp + 2) / 5 + d - 1
+    let doe: I64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+
+fn asn1_is_leap(y: I64) -> I32:
+    when (y % 4) != 0:
+        return 0
+    when (y % 100) != 0:
+        return 1
+    when (y % 400) != 0:
+        return 0
+    return 1
+
+fn asn1_digits(buf: Ptr, p: I32, n: I32, out: Ptr) -> I32:
+    let acc: I64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(buf, p + i)) as I32
+        when c < 48:
+            return CR_ERR_DER
+        when c > 57:
+            return CR_ERR_DER
+        acc = (acc * 10) + ((c - 48) as I64)
+        i = i + 1
+    *(out as *I64) = acc
+    return 0
+
+fn hub_asn1_time_epoch(buf: Ptr, t: Ptr, out: Ptr) -> I32:
+    let tg: I32 = hub_asn1_tag(t)
+    when tg != ASN1_T_UTCTIME:
+        when tg != ASN1_T_GENTIME:
+            return CR_ERR_DER
+    when out == null:
+        return CR_ERR_ARG
+    let s: I32 = hub_asn1_voff(t)
+    let utc: Bool = tg == ASN1_T_UTCTIME
+    let ylen: I32 = 4
+    let want: I32 = 15
+    when utc:
+        ylen = 2
+        want = 13
+    when hub_asn1_len(t) != want:
+        return CR_ERR_DER
+    when ptr_read_u8(ptr_add(buf, s + want - 1)) != 90:      # 'Z'
+        return CR_ERR_DER
+    let raw: I64 = 0
+    let mo: I64 = 0
+    let d: I64 = 0
+    let h: I64 = 0
+    let mi: I64 = 0
+    let se: I64 = 0
+    let rc: I32 = asn1_digits(buf, s, ylen, &raw as Ptr)
+    when rc == 0:
+        rc = asn1_digits(buf, s + ylen, 2, &mo as Ptr)
+    when rc == 0:
+        rc = asn1_digits(buf, s + ylen + 2, 2, &d as Ptr)
+    when rc == 0:
+        rc = asn1_digits(buf, s + ylen + 4, 2, &h as Ptr)
+    when rc == 0:
+        rc = asn1_digits(buf, s + ylen + 6, 2, &mi as Ptr)
+    when rc == 0:
+        rc = asn1_digits(buf, s + ylen + 8, 2, &se as Ptr)
+    when rc != 0:
+        return rc
+    # UTCTime 的两位世纪：>= 50 视为 19yy，否则 20yy
+    let y: I64 = raw
+    when utc:
+        y = y + 2000
+        when y >= 2050:
+            y = y - 100
+    when mo < 1 || mo > 12:
+        return CR_ERR_DER
+    when h > 23 || mi > 59 || se > 60:
+        return CR_ERR_DER
+    let dmax: I64 = 31 as I64
+    when mo == 2:
+        when asn1_is_leap(y) == 1:
+            dmax = 29 as I64
+        else:
+            dmax = 28 as I64
+    else:
+        when mo == 4 || mo == 6 || mo == 9 || mo == 11:
+            dmax = 30 as I64
+    when d < 1 || d > dmax:
+        return CR_ERR_DER
+    *(out as *I64) = asn1_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se
+    return 0

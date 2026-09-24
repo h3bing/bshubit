@@ -1,0 +1,3640 @@
+# ================================================================
+# @title: bs-sema-core — ByteStream 语义层内核（供 sema 驱动与 codegen 复用）
+# @layer: L4-domain/compiler
+# @category: compiler
+# @description: bootcompiler 语义层的 .bs 复刻内核：runtime 自动导入、import 合并、
+#   程序重排、符号表/视图表/类型系统/借用与移动跟踪、check_expr/check_stmt、
+#   constant_fold/DCE 之前的完整判定管线（无 main，供驱动 import）
+# @related: L4-domain/compiler/parsercore.bs, bootcompiler/compiler.c
+# @ai_keywords: sema, 语义分析, bootstrap, 自举, typecheck, borrow, view
+# ================================================================
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_buffer.bs"
+import "L2-structure/hub_fmt.bs"
+import "L4-domain/compiler/parsercore.bs"
+
+# ----------------------------------------------------------------
+# 〇、字符串工具与 bump 池（所有类型名/消息的稳定堆字符串）
+# ----------------------------------------------------------------
+
+let SM_SP: Ptr = 0 as Ptr        # 语义层字符串池（bump，永不释放）
+let SM_SPN: I32 = 0
+let SM_SPCAP: I32 = 0
+
+fn sm_sp_init() -> Void:
+    SM_SPCAP = 16777216 - 4096     # 留余量: arena 段头 8B 使恰好 16MB 的请求放不下
+    SM_SP = ptr_calloc(SM_SPCAP as U64, 1)
+    SM_SPN = 1                    # 偏移 0 兼作 NULL 哨兵
+
+# 拷贝 NUL 结尾串入池，返回稳定指针（对应 C strdup）
+fn sm_dup(s: Ptr) -> Ptr:
+    when s == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(s)
+    when SM_SPN + n + 1 > SM_SPCAP:
+        return s
+    let p: Ptr = ptr_add(SM_SP, SM_SPN)
+    ptr_memcpy(p, s, n as U64)
+    *(ptr_add(p, n) as *U8) = 0
+    SM_SPN = SM_SPN + n + 1
+    return p
+
+fn sm_streq(a: Ptr, b: Ptr) -> Bool:
+    when a == b:
+        return true
+    when a == 0 || b == 0:
+        return false
+    let i: I32 = 0
+    loop:
+        let ca: I32 = ptr_read_u8(ptr_add(a, i)) as I32
+        let cb: I32 = ptr_read_u8(ptr_add(b, i)) as I32
+        when ca != cb:
+            return false
+        when ca == 0:
+            return true
+        i = i + 1
+    return false
+
+# strstr 语义
+fn sm_strstr(h: Ptr, nd: Ptr) -> Bool:
+    when h == 0 || nd == 0:
+        return false
+    let nl: I32 = hub_strlen(nd)
+    let hl: I32 = hub_strlen(h)
+    let i: I32 = 0
+    loop:
+        when i + nl > hl:
+            return false
+        let ok: Bool = true
+        let j: I32 = 0
+        loop:
+            when j >= nl:
+                break
+            when ptr_read_u8(ptr_add(h, i + j)) != ptr_read_u8(ptr_add(nd, j)):
+                ok = false
+            j = j + 1
+        when ok:
+            return true
+        i = i + 1
+    return false
+
+fn sm_ch(s: Ptr, i: I32) -> I32:
+    when s == 0:
+        return 0
+    return ptr_read_u8(ptr_add(s, i)) as I32
+
+# ----------------------------------------------------------------
+# 一、消息暂存（对应 C snprintf 到栈缓冲）
+# ----------------------------------------------------------------
+
+let SM_MB: Ptr = 0 as Ptr        # 最终消息缓冲（sm_err_finish 内部使用）
+let SM_MP: I32 = 0
+let SM_BODY: Ptr = 0 as Ptr      # 当前错误消息正文（发射器写这里）
+let SM_BODYP: I32 = 0
+let SM_SCR: Ptr = 0 as Ptr       # 通用取词/路径暂存（512）
+let SM_SCR2: Ptr = 0 as Ptr      # 第二暂存（避免同语句自覆盖）
+let SM_IMP_ROOT: Ptr = 0 as Ptr  # 管道导入根（跨 cwd 解析, 空则退化为 bscc 的 cwd 语义）
+
+fn sm_mb_reset() -> Void:
+    SM_MP = 0
+
+fn sm_body_reset() -> Void:
+    SM_BODYP = 0
+    ptr_write_u8(SM_BODY, 0 as U8)
+
+fn sm_mb_c(c: I32) -> Void:
+    when SM_MP < 8000:
+        ptr_write_u8(ptr_add(SM_MB, SM_MP), c as U8)
+        SM_MP = SM_MP + 1
+
+fn sm_mb_s(s: Ptr) -> Void:
+    when s == 0:
+        return
+    let i: I32 = 0
+    loop:
+        when ptr_read_u8(ptr_add(s, i)) == 0:
+            break
+        sm_mb_c(ptr_read_u8(ptr_add(s, i)) as I32)
+        i = i + 1
+
+fn sm_mb_i(v: I64) -> Void:
+    let n: I32 = fmt_write_int(ptr_add(SM_MB, SM_MP), 64, v)
+    SM_MP = SM_MP + n
+    ptr_write_u8(ptr_add(SM_MB, SM_MP), 0 as U8)
+
+# ---- 正文写手（对应 C 中 snprintf(msg,...) 的各 %s/%d）----
+
+fn sm_b_c(c: I32) -> Void:
+    when SM_BODYP < 2047:
+        ptr_write_u8(ptr_add(SM_BODY, SM_BODYP), c as U8)
+        SM_BODYP = SM_BODYP + 1
+        ptr_write_u8(ptr_add(SM_BODY, SM_BODYP), 0 as U8)
+
+fn sm_b_s(s: Ptr) -> Void:
+    when s == 0:
+        return
+    let i: I32 = 0
+    loop:
+        when ptr_read_u8(ptr_add(s, i)) == 0:
+            break
+        sm_b_c(ptr_read_u8(ptr_add(s, i)) as I32)
+        i = i + 1
+
+fn sm_b_i(v: I64) -> Void:
+    when SM_BODYP >= 2047:
+        return
+    let n: I32 = fmt_write_int(ptr_add(SM_BODY, SM_BODYP), 64, v)
+    SM_BODYP = SM_BODYP + n
+    when SM_BODYP > 2047:
+        SM_BODYP = 2047
+    ptr_write_u8(ptr_add(SM_BODY, SM_BODYP), 0 as U8)
+
+# 节点词素直写正文（词素不一定 NUL 结尾）
+fn sm_b_lex(n: I32) -> Void:
+    let o: I32 = nd_get(ND_O, n)
+    let l: I32 = nd_get(ND_X, n)
+    let i: I32 = 0
+    loop:
+        when i >= l:
+            break
+        sm_b_c(ptr_read_u8(ptr_add(TP, o + i)) as I32)
+        i = i + 1
+
+# 节点词素 → dst 取 NUL 结尾串
+fn sm_lex_z(n: I32, dst: Ptr, cap: I32) -> Void:
+    let l: I32 = nd_lex_get(n, dst, cap)
+    ptr_write_u8(ptr_add(dst, l), 0)
+
+# ----------------------------------------------------------------
+# 二、错误列表（对应 CompilerContext.errors，最终打印 "编译错误 (N):"）
+# ----------------------------------------------------------------
+
+let SM_ER: Ptr = 0 as Ptr        # i32×错误消息指针表（存为 64 位地址）
+let SM_ERN: I32 = 0
+const SM_EMAX = 1000             # MAX_ERRORS
+
+fn sm_err_push() -> Void:
+    when SM_ERN >= SM_EMAX:
+        return
+    ptr_write_u64(ptr_add(SM_ER, SM_ERN as I32 * 8), sm_dup(SM_MB) as U64)
+    SM_ERN = SM_ERN + 1
+
+# 文件注册表：fidx → 路径 / 预展开后的源文本（供定位与上下文行）
+let SM_FP: Ptr = 0 as Ptr        # 路径字符串表
+let SM_FS: Ptr = 0 as Ptr        # 源文本表
+let SM_FNUM: I32 = 0
+
+fn sm_file_reg(path: Ptr) -> I32:
+    let i: I32 = SM_FNUM
+    SM_FNUM = SM_FNUM + 1
+    ptr_write_u64(ptr_add(SM_FP, i as I32 * 8), sm_dup(path) as U64)
+    # 复制当前 lexcore 源（sizeof 预展开文本，行数与原文一致）
+    let src: Ptr = LS_SRC
+    when src != 0:
+        ptr_write_u64(ptr_add(SM_FS, i as I32 * 8), sm_dup(src) as U64)
+        # sm_compile_core 在词法之前就把主文件登记为 0 号（无源文本）,
+        # 而 merge 期的诊断一律按 0 号归因主文件。此处回填, 否则
+        # "找不到导入文件" 一类诊断拿不到 bscc 的 "  --> 源码行" 上下文。
+        let j: I32 = 0
+        loop:
+            when j >= i:
+                break
+            when sm_fpath(j) != 0 && hub_strcmp(sm_fpath(j), path) == 0
+                && ptr_read_u64(ptr_add(SM_FS, j as I32 * 8)) == 0:
+                ptr_write_u64(ptr_add(SM_FS, j as I32 * 8), sm_dup(src) as U64)
+            j = j + 1
+    return i
+
+fn sm_fpath(f: I32) -> Ptr:
+    when f < 0 || f >= SM_FNUM:
+        return 0 as Ptr
+    return ptr_read_u64(ptr_add(SM_FP, f as I32 * 8)) as Ptr
+
+fn sm_fsrc(f: I32) -> Ptr:
+    when f < 0 || f >= SM_FNUM:
+        return 0 as Ptr
+    return ptr_read_u64(ptr_add(SM_FS, f as I32 * 8)) as Ptr
+
+# 完成当前消息：加 "path:line:col: " 头 + SM_BODY 正文；withctx 时附上下文行
+fn sm_err_finish(line: I32, col: I32, fidx: I32, withctx: Bool) -> Void:
+    let p: Ptr = sm_fpath(fidx)
+    when p == 0:
+        p = sm_fpath(0)
+    when p == 0:
+        p = "<unknown>" as Ptr
+    SM_MP = 0
+    sm_mb_s(p)
+    sm_mb_c(58)
+    sm_mb_i(line as I64)
+    sm_mb_c(58)
+    sm_mb_i(col as I64)
+    sm_mb_s(": " as Ptr)
+    let bl: I32 = hub_strlen(SM_BODY)
+    let i: I32 = 0
+    loop:
+        when i >= bl:
+            break
+        sm_mb_c(ptr_read_u8(ptr_add(SM_BODY, i)) as I32)
+        i = i + 1
+    when withctx:
+        let src: Ptr = sm_fsrc(fidx)
+        let cur: I32 = 1
+        let ls: Ptr = src
+        let s: Ptr = src
+        loop:
+            when sm_ch(s, 0) == 0:
+                break
+            when cur >= line:
+                break
+            when sm_ch(s, 0) == 10:
+                cur = cur + 1
+                ls = ptr_add(s, 1)
+            s = ptr_add(s, 1)
+        when cur == line && line > 0:
+            let k: I32 = 0
+            loop:
+                when k >= 500:
+                    break
+                let cc: I32 = sm_ch(ls, k)
+                when cc == 0 || cc == 10 || cc == 13:
+                    break
+                ptr_write_u8(ptr_add(SM_SCR, k), cc as U8)
+                k = k + 1
+            ptr_write_u8(ptr_add(SM_SCR, k), 0 as U8)
+            when k > 0:
+                sm_mb_s("\n  --> " as Ptr)
+                sm_mb_s(SM_SCR)
+    sm_mb_c(0)
+    sm_err_push()
+
+# 语义错误（无上下文行）：按节点所在文件归因
+fn sm_err(n: I32) -> Void:
+    sm_err_finish(nd_get(ND_L, n), nd_get(ND_C, n), nd_get(ND_F, n), false)
+
+# 语义错误：显式行列，归因主文件（C 语义期 current_source_file == 主文件）
+fn sm_err_at(line: I32, col: I32) -> Void:
+    sm_err_finish(line, col, 0, false)
+
+# 语法期风格错误（附上下文行）：merge_imports 的读取失败等
+fn sm_err_withctx(line: I32, col: I32, fidx: I32) -> Void:
+    sm_err_finish(line, col, fidx, true)
+
+# ----------------------------------------------------------------
+# 三、缓冲区初始化
+# ----------------------------------------------------------------
+
+fn sm_init() -> Void:
+    ptr_free(SM_SP)
+    ptr_free(SM_MB)
+    ptr_free(SM_BODY)
+    ptr_free(SM_SCR)
+    ptr_free(SM_SCR2)
+    ptr_free(SM_VIS)
+    ptr_free(SM_ABUF)
+    ptr_free(SM_ER)
+    ptr_free(SM_FP)
+    ptr_free(SM_FS)
+    ptr_free(SC_PARENT)
+    ptr_free(SC_HEAD)
+    ptr_free(SYM_NAME)
+    ptr_free(SYM_DT)
+    ptr_free(SYM_RT)
+    ptr_free(SYM_PT)
+    ptr_free(SYM_TYPE)
+    ptr_free(SYM_PC)
+    ptr_free(SYM_BI)
+    ptr_free(SYM_VA)
+    ptr_free(SYM_IV)
+    ptr_free(SYM_IVP)
+    ptr_free(SYM_MUT)
+    ptr_free(SYM_TAB)
+    ptr_free(SYM_TCNT)
+    ptr_free(SYM_LINE)
+    ptr_free(SYM_COL)
+    ptr_free(SYM_NEXT)
+    ptr_free(BR_NAME)
+    ptr_free(BR_MUT)
+    ptr_free(MV_NAME)
+    ptr_free(FS_NAME)
+    ptr_free(FS_NODE)
+    ptr_free(VT_NAME)
+    ptr_free(VT_FC)
+    ptr_free(VT_SIZE)
+    ptr_free(VT_DECL)
+    ptr_free(VF_NAME)
+    ptr_free(VF_TYPE)
+    ptr_free(VF_OFF)
+    ptr_free(VF_CONST)
+    ptr_free(VF_UNION)
+    ptr_free(SM_CANON)
+    ptr_free(SM_FPOUT)
+    ptr_free(SM_PBUF)
+    ptr_free(SM_BORROWBUF)
+    ptr_free(SM_F1)
+    ptr_free(SM_F2)
+    ptr_free(SM_F3)
+    ptr_free(SM_F4)
+    ptr_free(SM_F5)
+    ptr_free(SM_HINT)
+    ptr_free(SM_DEREF)
+    ptr_free(SM_PV)
+    ptr_free(SM_ANN)
+    ptr_free(SM_NUMS)
+    ptr_free(SM_VE_N)
+    ptr_free(SM_VE_NM)
+    ptr_free(SM_VE_TY)
+    ptr_free(SM_VE_OFF)
+    ptr_free(SM_VE_SZ)
+    ptr_free(SM_VE_CK)
+    ptr_free(SM_VE_GID)
+    ptr_free(SM_VG_BASE)
+    ptr_free(SM_VG_SZ)
+    ls_reset()
+    pc_reset()
+    SM_MP = 0
+    SM_BODYP = 0
+    SM_ERN = 0
+    SM_FNUM = 0
+    SYM_N = 0
+    SC_N = 0
+    SC_CUR = -1
+    BR_N = 0
+    MV_N = 0
+    FS_D = 0
+    VT_N = 0
+    SM_LOOPD = 0
+    SM_INFN = 0
+    SM_HASRET = 0
+    SM_CANONP = 0
+    SM_BORROWP = 0
+    SM_ANNN = 1
+    SM_VISN = 0
+    SM_MRES = 0
+    SM_IMP_ROOT = 0 as Ptr
+    sm_sp_init()
+    SM_MB = ptr_calloc(16384, 1)
+    SM_BODY = ptr_calloc(8192, 1)
+    SM_SCR = ptr_calloc(1024, 1)
+    SM_SCR2 = ptr_calloc(4096, 1)
+    SM_VIS = ptr_calloc(SM_VISCAP as U64, 8)
+    SM_ABUF = ptr_calloc(1025, 1)
+    SM_ER = ptr_calloc(1000, 8)
+    SM_FP = ptr_calloc(256, 8)
+    SM_FS = ptr_calloc(256, 8)
+    SC_PARENT = ptr_calloc(2048, 4)
+    SC_HEAD = ptr_calloc(2048, 4)
+    SYM_NAME = ptr_calloc(SM_SYMCAP as U64, 8)
+    SYM_DT = ptr_calloc(SM_SYMCAP as U64, 8)
+    SYM_RT = ptr_calloc(SM_SYMCAP as U64, 8)
+    SYM_PT = ptr_calloc(SM_SYMCAP as U64, 8)
+    SYM_TYPE = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_PC = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_BI = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_VA = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_IV = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_IVP = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_MUT = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_TAB = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_TCNT = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_LINE = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_COL = ptr_calloc(SM_SYMCAP as U64, 4)
+    SYM_NEXT = ptr_calloc(SM_SYMCAP as U64, 4)
+    BR_NAME = ptr_calloc(SM_BRCAP as U64, 8)
+    BR_MUT = ptr_calloc(SM_BRCAP as U64, 4)
+    MV_NAME = ptr_calloc(SM_BRCAP as U64, 8)
+    FS_NAME = ptr_calloc(SM_FSCAP as U64, 8)
+    FS_NODE = ptr_calloc(SM_FSCAP as U64, 4)
+    VT_NAME = ptr_calloc(SM_VTCAP as U64, 8)
+    VT_FC = ptr_calloc(SM_VTCAP as U64, 4)
+    VT_SIZE = ptr_calloc(SM_VTCAP as U64, 4)
+    VT_DECL = ptr_calloc(SM_VTCAP as U64, 4)
+    VF_NAME = ptr_calloc((SM_VTCAP * SM_VFCAP) as U64, 8)
+    VF_TYPE = ptr_calloc((SM_VTCAP * SM_VFCAP) as U64, 8)
+    VF_OFF = ptr_calloc((SM_VTCAP * SM_VFCAP) as U64, 4)
+    VF_CONST = ptr_calloc((SM_VTCAP * SM_VFCAP) as U64, 4)
+    VF_UNION = ptr_calloc((SM_VTCAP * SM_VFCAP) as U64, 4)
+    SM_CANON = ptr_calloc(576, 1)
+    SM_FPOUT = ptr_calloc(1088, 1)
+    SM_PBUF = ptr_calloc(272, 1)
+    SM_BORROWBUF = ptr_calloc(272, 1)
+    SM_F1 = ptr_calloc(576, 1)
+    SM_F2 = ptr_calloc(272, 1)
+    SM_F3 = ptr_calloc(832, 1)
+    SM_F4 = ptr_calloc(272, 1)
+    SM_F5 = ptr_calloc(320, 1)
+    SM_HINT = ptr_calloc(2048, 1)
+    SM_DEREF = ptr_calloc(256, 1)
+    SM_PV = ptr_calloc(256, 1)
+    SM_ANN = ptr_calloc(SM_ANNCAP as U64, 8)
+    sm_numinit()
+    sm_ve_init()
+
+# ----------------------------------------------------------------
+# 四、符号表（对应 C Symbol/SymbolTable；作用域内线性链 ≡ 哈希桶链：
+# 名称在作用域内唯一、查找按 strcmp 过滤，链序不影响结果）
+# ----------------------------------------------------------------
+
+const SM_VAR = 0          # SYM_VARIABLE
+const SM_FN = 1           # SYM_FUNCTION
+const SM_CONSTK = 2       # SYM_CONSTANT
+const SM_VIEWK = 3        # SYM_VIEW
+const SM_TYPEK = 4        # SYM_TYPE
+
+const SM_SYMCAP = 65536
+let SYM_NAME: Ptr = 0 as Ptr      # u64 串
+let SYM_DT: Ptr = 0 as Ptr        # u64 串 data_type
+let SYM_RT: Ptr = 0 as Ptr        # u64 串 return_type
+let SYM_PT: Ptr = 0 as Ptr        # u64 参数类型表指针（u64 数组，sm_palloc）
+let SYM_TYPE: Ptr = 0 as Ptr      # i32  kinds
+let SYM_PC: Ptr = 0 as Ptr
+let SYM_BI: Ptr = 0 as Ptr        # is_builtin
+let SYM_VA: Ptr = 0 as Ptr        # is_variadic
+let SYM_IV: Ptr = 0 as Ptr        # is_view
+let SYM_IVP: Ptr = 0 as Ptr       # is_view_ptr
+let SYM_MUT: Ptr = 0 as Ptr       # is_mut
+let SYM_TAB: Ptr = 0 as Ptr       # is_table
+let SYM_TCNT: Ptr = 0 as Ptr      # table_count
+let SYM_LINE: Ptr = 0 as Ptr
+let SYM_COL: Ptr = 0 as Ptr
+let SYM_NEXT: Ptr = 0 as Ptr      # 同作用域链
+let SYM_N: I32 = 0
+
+# 字节 bump 分配（永不释放；池满返回 0 —— 语料规模远小于池容量）
+fn sm_palloc(n: I32) -> Ptr:
+    when SM_SPN + n > SM_SPCAP:
+        return 0 as Ptr
+    let p: Ptr = ptr_add(SM_SP, SM_SPN)
+    SM_SPN = SM_SPN + n
+    return p
+
+fn sm_ug(arr: Ptr, i: I32) -> Ptr:
+    return ptr_read_u64(ptr_add(arr, i as I32 * 8)) as Ptr
+
+fn sm_us(arr: Ptr, i: I32, v: Ptr) -> Void:
+    ptr_write_u64(ptr_add(arr, i as I32 * 8), v as U64)
+
+# 作用域栈
+const SM_SCAP = 2048
+let SC_PARENT: Ptr = 0 as Ptr
+let SC_HEAD: Ptr = 0 as Ptr
+let SC_N: I32 = 0
+let SC_CUR: I32 = -1
+
+fn sm_scope_push() -> I32:
+    when SC_N >= SM_SCAP:
+        return SC_CUR
+    let idx: I32 = SC_N
+    SC_N = SC_N + 1
+    nd_set(SC_PARENT, idx, SC_CUR)
+    nd_set(SC_HEAD, idx, -1)
+    SC_CUR = idx
+    return idx
+
+# 对应 C create_scope/free_scope_local：子作用域释放后槽位必须回收，
+# 否则 SC_N 单调增长越界，nd_set 静默丢弃后越写邻近全局数组（ corruption 根源）
+fn sm_scope_pop() -> Void:
+    when SC_CUR >= 0:
+        SC_N = SC_CUR
+        SC_CUR = nd_get(SC_PARENT, SC_CUR)
+    else:
+        SC_N = 0
+
+fn sm_find_sym(name: Ptr) -> I32:
+    let t: I32 = SC_CUR
+    loop:
+        when t < 0:
+            break
+        let s: I32 = nd_get(SC_HEAD, t)
+        loop:
+            when s < 0:
+                break
+            when sm_streq(sm_ug(SYM_NAME, s), name):
+                return s
+            s = nd_get(SYM_NEXT, s)
+        t = nd_get(SC_PARENT, t)
+    return -1
+
+# C add_sym：同名同种类非函数 → E0003；否则静默覆盖 data_type/line/col（不改 kind）
+fn sm_add_sym(name: Ptr, typ: I32, dt: Ptr, line: I32, col: I32) -> I32:
+    when SC_CUR < 0:
+        return -1
+    let s: I32 = nd_get(SC_HEAD, SC_CUR)
+    loop:
+        when s < 0:
+            break
+        when sm_streq(sm_ug(SYM_NAME, s), name):
+
+                when nd_get(SYM_TYPE, s) == typ && typ != SM_FN && line > 0 && nd_get(SYM_LINE, s) > 0:
+                    sm_body_reset()
+                    sm_b_s("[E0003] 符号 '" as Ptr)
+                    sm_b_s(name)
+                    sm_b_s("' 在当前作用域已定义. 正确写法: 使用不同变量名" as Ptr)
+                    sm_err_at(line, col)
+                    return -1
+            sm_us(SYM_DT, s, sm_dup(dt))
+            nd_set(SYM_LINE, s, line)
+            nd_set(SYM_COL, s, col)
+            return 0
+        s = nd_get(SYM_NEXT, s)
+    let n: I32 = SYM_N
+    when n >= SM_SYMCAP:
+        return -1
+    SYM_N = n + 1
+    sm_us(SYM_NAME, n, sm_dup(name))
+    nd_set(SYM_TYPE, n, typ)
+    sm_us(SYM_DT, n, sm_dup(dt))
+    nd_set(SYM_LINE, n, line)
+    nd_set(SYM_COL, n, col)
+    nd_set(SYM_NEXT, n, nd_get(SC_HEAD, SC_CUR))
+    nd_set(SC_HEAD, SC_CUR, n)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、借用 / 移动 / 函数栈跟踪
+# ----------------------------------------------------------------
+
+const SM_BRCAP = 64
+let BR_NAME: Ptr = 0 as Ptr
+let BR_MUT: Ptr = 0 as Ptr
+let BR_N: I32 = 0
+
+fn sm_borrow_add(name: Ptr, ismut: I32) -> Void:
+    when BR_N < SM_BRCAP:
+        sm_us(BR_NAME, BR_N, name)
+        nd_set(BR_MUT, BR_N, ismut)
+        BR_N = BR_N + 1
+
+fn sm_borrow_has_mut(name: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= BR_N:
+            return false
+        when sm_streq(sm_ug(BR_NAME, i), name) && nd_get(BR_MUT, i) != 0:
+            return true
+        i = i + 1
+    return false
+
+fn sm_borrow_count_for(name: Ptr) -> I32:
+    let c: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= BR_N:
+            return c
+        when sm_streq(sm_ug(BR_NAME, i), name):
+            c = c + 1
+        i = i + 1
+    return c
+
+fn sm_borrow_clear() -> Void:
+    BR_N = 0
+
+let MV_NAME: Ptr = 0 as Ptr
+let MV_N: I32 = 0
+
+fn sm_mark_moved(name: Ptr) -> Void:
+    when MV_N < SM_BRCAP:
+        sm_us(MV_NAME, MV_N, name)
+        MV_N = MV_N + 1
+
+fn sm_is_moved(name: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= MV_N:
+            return false
+        when sm_streq(sm_ug(MV_NAME, i), name):
+            return true
+        i = i + 1
+    return false
+
+fn sm_moved_clear() -> Void:
+    MV_N = 0
+
+const SM_FSCAP = 256
+let FS_NAME: Ptr = 0 as Ptr
+let FS_NODE: Ptr = 0 as Ptr      # 与 FS_NAME 平行：进入时的词素节点索引（E1011 指针比较镜像）
+let FS_D: I32 = 0
+
+fn sm_fn_enter(name: Ptr, node: I32) -> Void:
+    when FS_D < SM_FSCAP:
+        sm_us(FS_NAME, FS_D, name)
+        ptr_write_i32(ptr_add(FS_NODE, FS_D as I32 * 4), node)
+        FS_D = FS_D + 1
+
+fn sm_fn_leave() -> Void:
+    when FS_D > 0:
+        FS_D = FS_D - 1
+
+fn sm_fn_is_analyzing(name: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= FS_D:
+            return false
+        when sm_streq(sm_ug(FS_NAME, i), name):
+            return true
+        i = i + 1
+    return false
+
+# 语义分析状态（对应 sem_loop_depth / sem_in_function / sem_return_type / sem_has_return）
+let SM_LOOPD: I32 = 0
+let SM_INFN: I32 = 0
+let SM_RETRT: Ptr = 0 as Ptr
+let SM_HASRET: I32 = 0
+
+# ----------------------------------------------------------------
+# 六、视图表（对应 ViewTable；名称线性匹配 ≡ 哈希桶链）
+# ----------------------------------------------------------------
+
+const SM_VTCAP = 1024
+const SM_VFCAP = 64
+let VT_NAME: Ptr = 0 as Ptr
+let VT_FC: Ptr = 0 as Ptr
+let VT_SIZE: Ptr = 0 as Ptr
+let VT_DECL: Ptr = 0 as Ptr      # 首次声明节点（E0003 判定）
+let VT_N: I32 = 0
+let VF_NAME: Ptr = 0 as Ptr      # 展平 [view*64+field]
+let VF_TYPE: Ptr = 0 as Ptr
+let VF_OFF: Ptr = 0 as Ptr
+let VF_CONST: Ptr = 0 as Ptr
+let VF_UNION: Ptr = 0 as Ptr     # 0=普通字段; >0=union 组号
+
+fn vt_find(name: Ptr) -> I32:
+    when name == 0:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= VT_N:
+            return -1
+        when sm_streq(sm_ug(VT_NAME, i), name):
+            return i
+        i = i + 1
+    return -1
+
+# C view_table_add：已存在 → 返回既有（不动 decl/fields）；新建 field_count=0,total_size=0
+fn vt_add(name: Ptr) -> I32:
+    let e: I32 = vt_find(name)
+    when e >= 0:
+        return e
+    when VT_N >= SM_VTCAP:
+        return -1
+    let i: I32 = VT_N
+    VT_N = i + 1
+    sm_us(VT_NAME, i, sm_dup(name))
+    nd_set(VT_FC, i, 0)
+    nd_set(VT_SIZE, i, 0)
+    nd_set(VT_DECL, i, -1)
+    return i
+
+fn vt_field(v: I32, name: Ptr) -> I32:
+    let fc: I32 = nd_get(VT_FC, v)
+    let base: I32 = v * SM_VFCAP
+    let i: I32 = 0
+    loop:
+        when i >= fc:
+            return -1
+        when sm_streq(sm_ug(VF_NAME, base + i), name):
+            return base + i
+        i = i + 1
+    return -1
+
+# 追加字段（对应 C：field_count >= MAX_VIEW_FIELDS 时由调用方 break）
+fn vt_field_push(v: I32, name: Ptr, ty: Ptr, off: I32, cns: I32, uid: I32) -> Void:
+    let fc: I32 = nd_get(VT_FC, v)
+    when fc >= SM_VFCAP:
+        return
+    let i: I32 = v * SM_VFCAP + fc
+    sm_us(VF_NAME, i, sm_dup(name))
+    sm_us(VF_TYPE, i, sm_dup(ty))
+    nd_set(VF_OFF, i, off)
+    nd_set(VF_CONST, i, cns)
+    nd_set(VF_UNION, i, uid)
+    nd_set(VT_FC, v, fc + 1)
+
+# ----------------------------------------------------------------
+# 七、类型名工具（严格镜像 C：共享静态缓冲 ⇒ strcmp 自等语义一致）
+# ----------------------------------------------------------------
+
+let SM_CANON: Ptr = 0 as Ptr      # canon_buf[512]
+let SM_CANONP: I32 = 0
+let SM_FPOUT: Ptr = 0 as Ptr      # bs_fnptr_to_c 的 static out[1024]
+let SM_PBUF: Ptr = 0 as Ptr       # ast_type_to_c 的 static pbuf[256]
+let SM_BORROWBUF: Ptr = 0 as Ptr  # expr_type BORROW 的 static borrow_buf[256]
+let SM_BORROWP: I32 = 0
+let SM_F1: Ptr = 0 as Ptr         # fnptr 解析暂存 params[512]
+let SM_F2: Ptr = 0 as Ptr         # ret[256]
+let SM_F3: Ptr = 0 as Ptr         # cargs[768]
+let SM_F4: Ptr = 0 as Ptr         # mapped[256]
+let SM_F5: Ptr = 0 as Ptr         # 拼接 "&x"/"*x" 的 mapped 缓冲
+let SM_HINT: Ptr = 0 as Ptr       # avail_hint[1024]/fields_hint[2048] 拼接缓冲
+let SM_DEREF: Ptr = 0 as Ptr      # check_expr DEREF 的 static deref_buf[256]
+let SM_PV: Ptr = 0 as Ptr          # VIEW_CONSTRUCT provided_names[64]（u32 节点索引）
+
+# 节点词素 → 池内稳定 NUL 串（对应 C 的 node 私有 token.lexeme）
+fn sm_nlex(n: I32) -> Ptr:
+    when n < 0:
+        return 0 as Ptr
+    let o: I32 = nd_get(ND_O, n)
+    let l: I32 = nd_get(ND_X, n)
+    let p: Ptr = sm_palloc(l + 1)
+    ptr_memcpy(p, ptr_add(TP, o), l as U64)
+    *(ptr_add(p, l) as *U8) = 0
+    return p
+
+fn sm_hay(h: Ptr, i: I32) -> I32:
+    return ptr_read_u8(ptr_add(h, i)) as I32
+
+# strstr 位置；未找到 -1（h[i]==0 即止）
+fn sm_find(h: Ptr, nd: Ptr) -> I32:
+    when h == 0 || nd == 0:
+        return -1
+    let nl: I32 = hub_strlen(nd)
+    let i: I32 = 0
+    loop:
+        let j: I32 = 0
+        loop:
+            when j >= nl:
+                return i
+            when sm_hay(h, i + j) != sm_hay(nd, j):
+                break
+            j = j + 1
+        when sm_hay(h, i) == 0:
+            return -1
+        i = i + 1
+    return -1
+
+fn sm_pfx3(t: Ptr) -> Bool:
+    when t == 0:
+        return false
+    return sm_hay(t, 0) == 102 && sm_hay(t, 1) == 110 && sm_hay(t, 2) == 40
+
+# is_fnptr_type
+fn sm_isfn(t: Ptr) -> Bool:
+    when t == 0:
+        return false
+    return sm_pfx3(t)
+
+fn sm_dig(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when c >= 97 && c <= 102:
+        return c - 97 + 10
+    when c >= 65 && c <= 70:
+        return c - 65 + 10
+    return -1
+
+# lexer int_val：(long long)strtoull(lexeme,NULL,0) —— 64 位环绕、base-0
+fn sm_num_at(o: I32, l: I32) -> I64:
+    when l <= 0:
+        return 0 as I64
+    let base: I32 = 10
+    let i: I32 = 0
+    when sm_hay(TP, o) == 48:
+        when l >= 2:
+            let c1: I32 = sm_hay(TP, o + 1)
+            when c1 == 120 || c1 == 88:
+                base = 16
+                i = 2
+            else:
+                base = 8
+        else:
+            base = 8
+    let v: U64 = 0
+    loop:
+        when i >= l:
+            break
+        let d: I32 = sm_dig(sm_hay(TP, o + i))
+        when d < 0 || d >= base:
+            break
+        v = v * (base as U64) + (d as U64)
+        i = i + 1
+    return v as I64
+
+fn sm_lex_uval(n: I32) -> I64:
+    when n < 0:
+        return 0 as I64
+    return sm_num_at(nd_get(ND_O, n), nd_get(ND_X, n))
+
+# expr_type INTEGER 路径：strtoll —— 正值越界钳位 LLONG_MAX
+fn sm_lex_sval(n: I32) -> I64:
+    let s: I64 = sm_lex_uval(n)
+    when s < 0:
+        return 9223372036854775807 as I64
+    return s
+
+# 串拷贝/拼接工具
+fn sm_cp(dst: Ptr, src: Ptr) -> Void:
+    let i: I32 = 0
+    loop:
+        when sm_hay(src, i) == 0:
+            break
+        ptr_write_u8(ptr_add(dst, i), sm_hay(src, i) as U8)
+        i = i + 1
+    ptr_write_u8(ptr_add(dst, i), 0 as U8)
+
+# 在 p 处写串，返回新长度（p 须已有 NUL 前内容）
+fn sm_put(dst: Ptr, p: I32, s: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when s == 0 || sm_hay(s, i) == 0:
+            break
+        ptr_write_u8(ptr_add(dst, p + i), sm_hay(s, i) as U8)
+        i = i + 1
+    return p + i
+
+fn sm_putc(dst: Ptr, p: I32, c: I32) -> I32:
+    ptr_write_u8(ptr_add(dst, p), c as U8)
+    return p + 1
+
+# bs_type_to_c_one：小写别名修正 + 20 项映射；未命中返回原串
+fn sm_bstc1(t: Ptr) -> Ptr:
+    when t == 0:
+        return "int" as Ptr
+    let u: Ptr = t
+    when sm_streq(u, "i8"):
+        u = "I8" as Ptr
+    else when sm_streq(u, "i16"):
+        u = "I16" as Ptr
+    else when sm_streq(u, "i32"):
+        u = "I32" as Ptr
+    else when sm_streq(u, "i64"):
+        u = "I64" as Ptr
+    else when sm_streq(u, "u8"):
+        u = "U8" as Ptr
+    else when sm_streq(u, "u16"):
+        u = "U16" as Ptr
+    else when sm_streq(u, "u32"):
+        u = "U32" as Ptr
+    else when sm_streq(u, "u64"):
+        u = "U64" as Ptr
+    else when sm_streq(u, "f32"):
+        u = "F32" as Ptr
+    else when sm_streq(u, "f64"):
+        u = "F64" as Ptr
+    when sm_streq(u, "Args"):
+        return "char**" as Ptr
+    when sm_streq(u, "Bool"):
+        return "bool" as Ptr
+    when sm_streq(u, "F32"):
+        return "float" as Ptr
+    when sm_streq(u, "F64"):
+        return "double" as Ptr
+    when sm_streq(u, "I16"):
+        return "short" as Ptr
+    when sm_streq(u, "I32"):
+        return "int" as Ptr
+    when sm_streq(u, "I64"):
+        return "long long" as Ptr
+    when sm_streq(u, "I8"):
+        return "signed char" as Ptr
+    when sm_streq(u, "Ptr"):
+        return "char*" as Ptr
+    when sm_streq(u, "U16"):
+        return "unsigned short" as Ptr
+    when sm_streq(u, "U32"):
+        return "unsigned int" as Ptr
+    when sm_streq(u, "U64"):
+        return "unsigned long long" as Ptr
+    when sm_streq(u, "U8"):
+        return "unsigned char" as Ptr
+    when sm_streq(u, "Void"):
+        return "void" as Ptr
+    when sm_streq(u, "bool"):
+        return "bool" as Ptr
+    when sm_streq(u, "bytes"):
+        return "char*" as Ptr
+    when sm_streq(u, "float"):
+        return "float" as Ptr
+    when sm_streq(u, "int"):
+        return "int" as Ptr
+    when sm_streq(u, "null"):
+        return "void*" as Ptr
+    when sm_streq(u, "string"):
+        return "char*" as Ptr
+    return u
+
+# fn(P1,P2)->R → "CRET (*)(C1, C2)"；共享 SM_FPOUT（≡ C static out[1024]）
+# strtok_r(",") 语义：连续逗号/空 token 被跳过
+fn sm_fnptr2c(bsfn: Ptr) -> Ptr:
+    when bsfn == 0:
+        return bsfn
+    when !sm_pfx3(bsfn):
+        return bsfn
+    let arrow: I32 = sm_find(ptr_add(bsfn, 3), ")->" as Ptr)
+    when arrow < 0:
+        return bsfn
+    let pend: I32 = 3 + arrow
+    let n: I32 = 0
+    let i: I32 = 3
+    loop:
+        when i >= pend || n >= 511:
+            break
+        ptr_write_u8(ptr_add(SM_F1, n), sm_hay(bsfn, i) as U8)
+        n = n + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(SM_F1, n), 0 as U8)
+    let m: I32 = 0
+    let q: I32 = pend + 3
+    loop:
+        when sm_hay(bsfn, q) == 0 || m >= 255:
+            break
+        ptr_write_u8(ptr_add(SM_F2, m), sm_hay(bsfn, q) as U8)
+        m = m + 1
+        q = q + 1
+    ptr_write_u8(ptr_add(SM_F2, m), 0 as U8)
+    let cret: Ptr = sm_bstc1(SM_F2)
+    let cpos: I32 = 0
+    ptr_write_u8(SM_F3, 0 as U8)
+    let p: I32 = 0
+    loop:
+        # 跳过空 token（连续逗号）
+        loop:
+            when sm_hay(SM_F1, p) != 44:
+                break
+            p = p + 1
+        when sm_hay(SM_F1, p) == 0:
+            break
+        let pe: I32 = p
+        loop:
+            when sm_hay(SM_F1, pe) == 0 || sm_hay(SM_F1, pe) == 44:
+                break
+            pe = pe + 1
+        # 去空格 → SM_F4
+        let ts: I32 = p
+        loop:
+            when ts >= pe:
+                break
+            when sm_hay(SM_F1, ts) != 32 && sm_hay(SM_F1, ts) != 9:
+                break
+            ts = ts + 1
+        let te: I32 = pe
+        loop:
+            when te <= ts:
+                break
+            when sm_hay(SM_F1, te - 1) != 32 && sm_hay(SM_F1, te - 1) != 9:
+                break
+            te = te - 1
+        let w: I32 = 0
+        let k: I32 = ts
+        loop:
+            when k >= te:
+                break
+            ptr_write_u8(ptr_add(SM_F4, w), sm_hay(SM_F1, k) as U8)
+            w = w + 1
+            k = k + 1
+        ptr_write_u8(ptr_add(SM_F4, w), 0 as U8)
+        # mapped：'&'/'*' 前缀 → 内层映射 + "*"
+        let mapped: Ptr = SM_F5
+        when sm_hay(SM_F4, 0) == 38 || sm_hay(SM_F4, 0) == 42:
+            sm_cp(mapped, sm_bstc1(ptr_add(SM_F4, 1)))
+            let ml: I32 = hub_strlen(mapped)
+            ptr_write_u8(ptr_add(mapped, ml), 42 as U8)
+            ptr_write_u8(ptr_add(mapped, ml + 1), 0 as U8)
+        else:
+            sm_cp(mapped, sm_bstc1(SM_F4))
+        let mlen: I32 = hub_strlen(mapped)
+        let need: I32 = mlen + 1
+        when cpos > 0:
+            need = mlen + 3
+        when cpos + need < 768:
+            when cpos > 0:
+                cpos = sm_putc(SM_F3, cpos, 44)
+                cpos = sm_putc(SM_F3, cpos, 32)
+            cpos = sm_put(SM_F3, cpos, mapped)
+            ptr_write_u8(ptr_add(SM_F3, cpos), 0 as U8)
+        p = pe
+    let o: I32 = 0
+    o = sm_put(SM_FPOUT, o, cret)
+    o = sm_put(SM_FPOUT, o, " (*)(" as Ptr)
+    o = sm_put(SM_FPOUT, o, SM_F3)
+    o = sm_putc(SM_FPOUT, o, 41)
+    ptr_write_u8(ptr_add(SM_FPOUT, o), 0 as U8)
+    return SM_FPOUT
+
+# bs_type_to_c：fnptr → 共享 SM_FPOUT；其余 → 稳定串
+fn sm_bstc(t: Ptr) -> Ptr:
+    when t == 0:
+        return "int" as Ptr
+    when sm_isfn(t):
+        return sm_fnptr2c(t)
+    return sm_bstc1(t)
+
+# ---- 类型标注槽（C n->type_annotation：i32 槽存 SM_ANN 表索引，0=无）----
+const SM_ANNCAP = 262144
+let SM_ANN: Ptr = 0 as Ptr
+let SM_ANNN: I32 = 1
+
+fn sm_ann_get(n: I32) -> Ptr:
+    let i: I32 = nd_get(ND_TA, n)
+    when i <= 0:
+        return 0 as Ptr
+    return sm_ug(SM_ANN, i)
+
+fn sm_ann_set(n: I32, s: Ptr) -> Void:
+    let i: I32 = nd_get(ND_TA, n)
+    when i <= 0:
+        i = SM_ANNN
+        when i >= SM_ANNCAP:
+            return
+        SM_ANNN = i + 1
+        nd_set(ND_TA, n, i)
+    sm_us(SM_ANN, i, s)
+
+# ---- canon 缓冲（C canon_buf[512]：type_ast_to_canon 与 fnptr_sig 共享）----
+fn sm_canon_reset() -> Void:
+    SM_CANONP = 0
+    ptr_write_u8(SM_CANON, 0 as U8)
+
+fn sm_canon_app(s: Ptr) -> Void:
+    let i: I32 = 0
+    loop:
+        when s == 0 || sm_hay(s, i) == 0:
+            break
+        when SM_CANONP < 511:
+            ptr_write_u8(ptr_add(SM_CANON, SM_CANONP), sm_hay(s, i) as U8)
+            SM_CANONP = SM_CANONP + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(SM_CANON, SM_CANONP), 0 as U8)
+
+fn sm_canon_rec(t: I32) -> Void:
+    when t < 0:
+        sm_canon_app("?" as Ptr)
+        return
+    let k: I32 = nd_get(ND_K, t)
+    when k == K_TYPE_NAME:
+        sm_canon_app(sm_nlex(t))
+    else when k == K_TYPE_PTR:
+        sm_canon_app("*" as Ptr)
+        when nd_get(ND_NC, t) > 0:
+            sm_canon_rec(nd_child(t, 0))
+    else when k == K_BORROW_TYPE:
+        sm_canon_app("&" as Ptr)
+        when nd_get(ND_NC, t) > 0:
+            sm_canon_rec(nd_child(t, 0))
+    else when k == K_TYPE_FN:
+        sm_canon_app("fn(" as Ptr)
+        let cc: I32 = nd_get(ND_NC, t)
+        let i: I32 = 0
+        loop:
+            when i >= cc - 1:
+                break
+            when i > 0:
+                sm_canon_app("," as Ptr)
+            sm_canon_rec(nd_child(t, i))
+            i = i + 1
+        sm_canon_app(")->" as Ptr)
+        when cc > 0:
+            sm_canon_rec(nd_child(t, cc - 1))
+    else:
+        sm_canon_app("?" as Ptr)
+
+# C type_ast_to_canon：非 TYPE_FN 且 lexeme 非空 → 直接返回原词素
+fn sm_canon(t: I32) -> Ptr:
+    when t < 0:
+        sm_canon_reset()
+        return SM_CANON
+    sm_canon_reset()
+    sm_canon_rec(t)
+    when nd_get(ND_K, t) != K_TYPE_FN:
+        return sm_nlex(t)
+    return SM_CANON
+
+# fnptr_sig_of_function：共享 SM_CANON
+fn sm_fnptr_sig(s: I32) -> Ptr:
+    when s < 0:
+        return 0 as Ptr
+    when nd_get(SYM_TYPE, s) != SM_FN:
+        return 0 as Ptr
+    sm_canon_reset()
+    sm_canon_app("fn(" as Ptr)
+    let pc: I32 = nd_get(SYM_PC, s)
+    let pt: Ptr = sm_ug(SYM_PT, s)
+    let i: I32 = 0
+    loop:
+        when i >= pc:
+            break
+        when i > 0:
+            sm_canon_app("," as Ptr)
+        let pti: Ptr = 0 as Ptr
+        when pt != 0:
+            pti = ptr_read_u64(ptr_add(pt, i as I32 * 8)) as Ptr
+        when pti == 0:
+            pti = "Ptr" as Ptr
+        sm_canon_app(pti)
+        i = i + 1
+    sm_canon_app(")->" as Ptr)
+    let frt: Ptr = sm_ug(SYM_RT, s)
+    when frt != 0 && !sm_streq(frt, "void"):
+        sm_canon_app(frt)
+    else:
+        sm_canon_app("Void" as Ptr)
+    return SM_CANON
+
+# ---- is_view_type / is_numeric_type / int_bit_width / is_view_operand ----
+fn sm_isviewty(t: Ptr) -> Bool:
+    when t == 0 || sm_hay(t, 0) == 0 || sm_streq(t, "unknown"):
+        return false
+    let c: I32 = sm_hay(t, 0)
+    when (c >= 65 && c <= 90) || c == 95:
+        let len: I32 = hub_strlen(t)
+        when len <= 7:
+            when len == 2 && (c == 73 || c == 85):
+                return false
+            when len == 3 && (c == 73 || c == 85):
+                when sm_hay(t, 1) == 49 && sm_hay(t, 2) == 54:
+                    return false
+                when sm_hay(t, 1) == 51 && sm_hay(t, 2) == 50:
+                    return false
+                when sm_hay(t, 1) == 54 && sm_hay(t, 2) == 52:
+                    return false
+            when len == 3 && c == 70:
+                when sm_hay(t, 1) == 51 && sm_hay(t, 2) == 50:
+                    return false
+                when sm_hay(t, 1) == 54 && sm_hay(t, 2) == 52:
+                    return false
+            when c == 80 && (sm_streq(t, "Ptr") || sm_streq(t, "Ptr32")):
+                return false
+            when c == 86 && sm_streq(t, "Void"):
+                return false
+            when c == 65 && sm_streq(t, "Args"):
+                return false
+            when c == 66 && sm_streq(t, "Bool"):
+                return false
+        return true
+    when c == 110 && sm_streq(t, "null"):
+        return false
+    when c == 118 && sm_streq(t, "void"):
+        return false
+    when c == 105 && sm_streq(t, "int"):
+        return false
+    when c == 98 && sm_streq(t, "bool"):
+        return false
+    when c == 102 && sm_streq(t, "float"):
+        return false
+    when c == 100 && sm_streq(t, "double"):
+        return false
+    when c == 99 && sm_streq(t, "char*"):
+        return false
+    when c == 115:
+        when sm_streq(t, "string") || sm_streq(t, "short") || sm_streq(t, "signed char"):
+            return false
+    when c == 117:
+        when sm_streq(t, "unsigned char") || sm_streq(t, "unsigned short") || sm_streq(t, "unsigned int") || sm_streq(t, "unsigned long long"):
+            return false
+    when c == 108 && sm_streq(t, "long long"):
+        return false
+    return true
+
+const SM_NUMN = 26
+let SM_NUMS: Ptr = 0 as Ptr       # is_numeric_type 名单（u64 串表）
+
+fn sm_numinit() -> Void:
+    SM_NUMS = ptr_calloc(SM_NUMN as U64, 8)
+    sm_us(SM_NUMS, 0, "int" as Ptr)
+    sm_us(SM_NUMS, 1, "signed int" as Ptr)
+    sm_us(SM_NUMS, 2, "unsigned int" as Ptr)
+    sm_us(SM_NUMS, 3, "short" as Ptr)
+    sm_us(SM_NUMS, 4, "unsigned short" as Ptr)
+    sm_us(SM_NUMS, 5, "long" as Ptr)
+    sm_us(SM_NUMS, 6, "long long" as Ptr)
+    sm_us(SM_NUMS, 7, "unsigned long" as Ptr)
+    sm_us(SM_NUMS, 8, "unsigned long long" as Ptr)
+    sm_us(SM_NUMS, 9, "signed char" as Ptr)
+    sm_us(SM_NUMS, 10, "unsigned char" as Ptr)
+    sm_us(SM_NUMS, 11, "char" as Ptr)
+    sm_us(SM_NUMS, 12, "float" as Ptr)
+    sm_us(SM_NUMS, 13, "double" as Ptr)
+    sm_us(SM_NUMS, 14, "I8" as Ptr)
+    sm_us(SM_NUMS, 15, "I16" as Ptr)
+    sm_us(SM_NUMS, 16, "I32" as Ptr)
+    sm_us(SM_NUMS, 17, "I64" as Ptr)
+    sm_us(SM_NUMS, 18, "U8" as Ptr)
+    sm_us(SM_NUMS, 19, "U16" as Ptr)
+    sm_us(SM_NUMS, 20, "U32" as Ptr)
+    sm_us(SM_NUMS, 21, "U64" as Ptr)
+    sm_us(SM_NUMS, 22, "F32" as Ptr)
+    sm_us(SM_NUMS, 23, "F64" as Ptr)
+    sm_us(SM_NUMS, 24, "bool" as Ptr)
+    sm_us(SM_NUMS, 25, "Bool" as Ptr)
+
+fn sm_isnumty(t: Ptr) -> Bool:
+    when t == 0:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= SM_NUMN:
+            return false
+        when sm_streq(t, sm_ug(SM_NUMS, i)):
+            return true
+        i = i + 1
+    return false
+
+fn sm_bitw(t: Ptr) -> I32:
+    when t == 0:
+        return 0
+    when sm_streq(t, "I8") || sm_streq(t, "U8") || sm_streq(t, "signed char") || sm_streq(t, "unsigned char"):
+        return 8
+    when sm_streq(t, "I16") || sm_streq(t, "U16") || sm_streq(t, "short") || sm_streq(t, "unsigned short"):
+        return 16
+    when sm_streq(t, "I32") || sm_streq(t, "U32") || sm_streq(t, "int") || sm_streq(t, "unsigned int"):
+        return 32
+    when sm_streq(t, "I64") || sm_streq(t, "U64") || sm_streq(t, "long long") || sm_streq(t, "unsigned long long"):
+        return 64
+    return 0
+
+fn sm_isviewop(t: Ptr) -> Bool:
+    when t == 0 || sm_streq(t, "unknown"):
+        return false
+    when sm_isfn(t):
+        return false
+    when sm_isnumty(t):
+        return false
+    when sm_streq(t, "Ptr") || sm_streq(t, "Ptr32") || sm_streq(t, "char*") || sm_streq(t, "string") || sm_streq(t, "Args") || sm_streq(t, "char**") || sm_streq(t, "Void") || sm_streq(t, "void") || sm_streq(t, "void*") || sm_streq(t, "bool"):
+        return false
+    return sm_isviewty(t)
+
+# view_type_size：内建宽度 → fnptr 8 → 视图表 total_size → 未知 -1；NULL → 0
+fn sm_vtsz(t: Ptr) -> I32:
+    when t == 0:
+        return 0
+    when sm_streq(t, "I8") || sm_streq(t, "U8") || sm_streq(t, "Bool") || sm_streq(t, "bool"):
+        return 1
+    when sm_streq(t, "I16") || sm_streq(t, "U16"):
+        return 2
+    when sm_streq(t, "I32") || sm_streq(t, "U32") || sm_streq(t, "F32") || sm_streq(t, "int") || sm_streq(t, "float"):
+        return 4
+    when sm_streq(t, "I64") || sm_streq(t, "U64") || sm_streq(t, "F64") || sm_streq(t, "Ptr") || sm_streq(t, "string") || sm_streq(t, "double") || sm_streq(t, "long long"):
+        return 8
+    when sm_isfn(t):
+        return 8
+    let vt: I32 = vt_find(t)
+    when vt >= 0:
+        return nd_get(VT_SIZE, vt)
+    return -1
+
+# ast_type_to_c：PTR/BORROW → 内层+"*"（共享 SM_PBUF，≡ C static pbuf）
+fn sm_asttc(n: I32) -> Ptr:
+    when n < 0:
+        return "int" as Ptr
+    let k: I32 = nd_get(ND_K, n)
+    when k == K_TYPE_NAME:
+        return sm_bstc(sm_nlex(n))
+    when k == K_BORROW_TYPE || k == K_TYPE_PTR:
+        when nd_get(ND_NC, n) >= 1:
+            let et: Ptr = sm_asttc(nd_child(n, 0))
+            sm_cp(SM_PBUF, et)
+            let l: I32 = hub_strlen(SM_PBUF)
+            ptr_write_u8(ptr_add(SM_PBUF, l), 42 as U8)
+            ptr_write_u8(ptr_add(SM_PBUF, l + 1), 0 as U8)
+            return SM_PBUF
+        return "char*" as Ptr
+    return "int" as Ptr
+
+# infer_const_type
+fn sm_inferct(e: I32) -> Ptr:
+    when e < 0:
+        return "int" as Ptr
+    let k: I32 = nd_get(ND_K, e)
+    when k == K_LITERAL_EXPR:
+        let tt: I32 = nd_get(ND_TT, e)
+        when tt == T_FLOAT:
+            let lx: Ptr = sm_nlex(e)
+            let ln: I32 = hub_strlen(lx)
+            when ln > 0:
+                let lc: I32 = sm_hay(lx, ln - 1)
+                when lc == 102 || lc == 70:
+                    return "float" as Ptr
+            return "double" as Ptr
+        when tt == T_STRING:
+            return "const char*" as Ptr
+        when tt == T_TRUE || tt == T_FALSE:
+            return "bool" as Ptr
+        when tt == T_INTEGER:
+            let val: I64 = sm_lex_uval(e)
+            when val >= -128 && val <= 127:
+                return "int" as Ptr
+            when val >= -32768 && val <= 32767:
+                return "int" as Ptr
+            when val >= -2147483648 && val <= 2147483647:
+                return "int" as Ptr
+            when val >= 0 && val <= 4294967295:
+                return "unsigned int" as Ptr
+            return "long long" as Ptr
+        return "int" as Ptr
+    when k == K_IDENT_EXPR:
+        let nm: Ptr = sm_nlex(e)
+        when sm_streq(nm, "true") || sm_streq(nm, "false"):
+            return "bool" as Ptr
+        return "int" as Ptr
+    when k == K_UNARY_EXPR:
+        when nd_get(ND_TT, e) == T_MINUS && nd_get(ND_NC, e) >= 1:
+            let inner: Ptr = sm_inferct(nd_child(e, 0))
+            when sm_streq(inner, "unsigned int"):
+                return "long long" as Ptr
+            return inner
+        return "int" as Ptr
+    return "int" as Ptr
+
+# ----------------------------------------------------------------
+# 八、expr_type（对应 C expr_type；错误副作用调用次数一致）
+# ----------------------------------------------------------------
+
+fn sm_exprtype(e: I32) -> Ptr:
+    when e < 0:
+        return "unknown" as Ptr
+    let k: I32 = nd_get(ND_K, e)
+    # ---- 字面量 ----
+    when k == K_LITERAL_EXPR:
+        let tt: I32 = nd_get(ND_TT, e)
+        when tt == T_INTEGER:
+            let lv: I64 = sm_lex_sval(e)
+            when lv > 4294967295:
+                return "U64" as Ptr
+            when lv < -2147483648:
+                return "I64" as Ptr
+            return "I32" as Ptr
+        when tt == T_FLOAT:
+            let slen: I32 = hub_strlen(ptr_add(TP, nd_get(ND_O, e)))
+            when slen > 0:
+                let lc: I32 = sm_hay(TP, nd_get(ND_O, e) + slen - 1)
+                when lc == 102 || lc == 70:
+                    return "F32" as Ptr
+            return "F64" as Ptr
+        when tt == T_STRING:
+            return "string" as Ptr
+        when tt == T_TRUE || tt == T_FALSE:
+            return "bool" as Ptr
+        when tt == T_NULL:
+            return "Ptr" as Ptr
+        return "unknown" as Ptr
+    # ---- 一元 ----
+    when k == K_UNARY_EXPR:
+        when nd_get(ND_NC, e) >= 1 && nd_get(ND_TT, e) == T_MINUS:
+            let c0: I32 = nd_child(e, 0)
+            when c0 >= 0 && nd_get(ND_K, c0) == K_LITERAL_EXPR && nd_get(ND_TT, c0) == T_INTEGER:
+                let nv: I64 = 0 - sm_lex_sval(c0)
+                when nv > 4294967295:
+                    return "U64" as Ptr
+                when nv < -2147483648:
+                    return "I64" as Ptr
+                return "I32" as Ptr
+            return sm_exprtype(c0)
+        when nd_get(ND_NC, e) >= 1:
+            return sm_exprtype(nd_child(e, 0))
+        return "unknown" as Ptr
+    # ---- 标识符 ----
+    when k == K_IDENT_EXPR:
+        let s: I32 = sm_find_sym(sm_nlex(e))
+        when s >= 0:
+            when nd_get(SYM_TYPE, s) == SM_FN:
+                return "Ptr" as Ptr
+            return sm_ug(SYM_DT, s)
+        return "unknown" as Ptr
+    # ---- 二元 ----
+    when k == K_BINARY_EXPR:
+        when nd_get(ND_NC, e) >= 2:
+            let op: I32 = nd_get(ND_TT, e)
+            when op == T_EQ || op == T_NE || op == T_LT || op == T_GT || op == T_LE || op == T_GE || op == T_AND || op == T_OR:
+                return "Bool" as Ptr
+            let l: Ptr = sm_exprtype(nd_child(e, 0))
+            let r: Ptr = sm_exprtype(nd_child(e, 1))
+            when l != 0 && r != 0:
+                when !sm_streq(l, "unknown" as Ptr) && !sm_streq(r, "unknown" as Ptr):
+                    let ls: I32 = sm_vtsz(l)
+                    let rs: I32 = sm_vtsz(r)
+                    when ls > 0 && rs > 0:
+                        when sm_streq(l, "F32" as Ptr) || sm_streq(l, "F64" as Ptr) || sm_streq(r, "F32" as Ptr) || sm_streq(r, "F64" as Ptr):
+                            when ls >= rs:
+                                return l
+                            return r
+                        when ls >= rs:
+                            return l
+                        return r
+            return l
+        return "unknown" as Ptr
+    # ---- 调用 ----
+    when k == K_CALL_EXPR:
+        let f: I32 = nd_child(e, 0)
+        when f >= 0 && nd_get(ND_K, f) == K_IDENT_EXPR:
+            let fnm: Ptr = sm_nlex(f)
+            when sm_streq(fnm, "countof" as Ptr):
+                return "I32" as Ptr
+            let s2: I32 = sm_find_sym(fnm)
+            when s2 >= 0:
+                when nd_get(SYM_TYPE, s2) == SM_TYPEK:
+                    return sm_ug(SYM_DT, s2)
+                let rt2: Ptr = sm_ug(SYM_RT, s2)
+                when rt2 != 0:
+                    return rt2
+                return "unknown" as Ptr
+            return "unknown" as Ptr
+        return "unknown" as Ptr
+    # ---- 类型转换 ----
+    when k == K_TYPE_CAST:
+        when nd_get(ND_NC, e) >= 2:
+            let tn: I32 = nd_child(e, 1)
+            when nd_get(ND_K, tn) == K_TYPE_PTR || nd_get(ND_K, tn) == K_BORROW_TYPE:
+                return sm_asttc(tn)
+            return sm_bstc(sm_nlex(tn))
+        return "unknown" as Ptr
+    # ---- view 构造 ----
+    when k == K_VIEW_CONSTRUCT:
+        when nd_get(ND_NC, e) >= 1 && nd_get(ND_K, nd_child(e, 0)) == K_TYPE_NAME:
+            return sm_nlex(nd_child(e, 0))
+        return "unknown" as Ptr
+    when k == K_TABLE_LITERAL:
+        return "Ptr" as Ptr
+    when k == K_FIELD_ACCESS:
+        let an: Ptr = sm_ann_get(e)
+        when an != 0:
+            return an
+        return "unknown" as Ptr
+    # ---- sizeof：错误副作用与 check_expr 各自独立触发 ----
+    when k == K_SIZEOF:
+        when nd_get(ND_NC, e) >= 1:
+            let tn3: I32 = nd_child(e, 0)
+            let t3: I32 = nd_get(ND_K, tn3)
+            let tnme: Ptr = 0 as Ptr
+            when t3 == K_TYPE_NAME || t3 == K_IDENT_EXPR:
+                tnme = sm_nlex(tn3)
+            when tnme != 0 && sm_vtsz(tnme) < 0 && !sm_isviewty(tnme):
+                sm_body_reset()
+                sm_b_s("sizeof 需要已知类型名, 得到 '" as Ptr)
+                sm_b_s(tnme)
+                sm_b_s("'" as Ptr)
+                sm_err(e)
+        return "I32" as Ptr
+    when k == K_OFFSET_OF:
+        when nd_get(ND_NC, e) >= 2:
+            let tn4: I32 = nd_child(e, 0)
+            when nd_get(ND_K, tn4) == K_TYPE_NAME:
+                let tnme4: Ptr = sm_nlex(tn4)
+                when sm_vtsz(tnme4) < 0 && !sm_isviewty(tnme4):
+                    sm_body_reset()
+                    sm_b_s("offset_of 需要已知类型名, 得到 '" as Ptr)
+                    sm_b_s(tnme4)
+                    sm_b_s("'" as Ptr)
+                    sm_err(e)
+                else:
+                    let vt: I32 = vt_find(tnme4)
+                    let fn5: I32 = nd_child(e, 1)
+                    when vt >= 0 && fn5 >= 0 && nd_get(ND_K, fn5) == K_IDENT_EXPR:
+                        let fnme: Ptr = sm_nlex(fn5)
+                        when vt_field(vt, fnme) < 0:
+                            sm_body_reset()
+                            sm_b_s("view '" as Ptr)
+                            sm_b_s(tnme4)
+                            sm_b_s("' 没有字段 '" as Ptr)
+                            sm_b_s(fnme)
+                            sm_b_s("'" as Ptr)
+                            sm_err(e)
+        return "I32" as Ptr
+    # ---- 借用：&inner（共享 borrow_buf ⇒ 别名语义与 C 一致） ----
+    when k == K_BORROW_EXPR:
+        let inner: Ptr = "unknown" as Ptr
+        when nd_get(ND_NC, e) > 0:
+            inner = sm_exprtype(nd_child(e, 0))
+        SM_BORROWP = 0
+        sm_bput("&" as Ptr)
+        sm_bput(inner)
+        ptr_write_u8(ptr_add(SM_BORROWBUF, SM_BORROWP), 0 as U8)
+        return SM_BORROWBUF
+    return "unknown" as Ptr
+
+# snprintf(borrow_buf,256,"&%s",inner) 的截断语义
+fn sm_bput(s: Ptr) -> Void:
+    let i: I32 = 0
+    loop:
+        when s == 0 || sm_ch(s, i) == 0:
+            return
+        when SM_BORROWP >= 255:
+            return
+        ptr_write_u8(ptr_add(SM_BORROWBUF, SM_BORROWP), sm_ch(s, i) as U8)
+        SM_BORROWP = SM_BORROWP + 1
+        i = i + 1
+
+# ----------------------------------------------------------------
+# 九、check_expr（对应 C check_expr；错误/标注触发顺序逐一镜像）
+# ----------------------------------------------------------------
+
+# avail_hint / fields_hint 拼接（strcat 越界忽略语义由 cap 近似）
+fn sm_hint_reset() -> Void:
+    ptr_write_u8(SM_HINT, 0 as U8)
+
+fn sm_hint_app(s: Ptr) -> Void:
+    let i: I32 = 0
+    let p: I32 = hub_strlen(SM_HINT)
+    loop:
+        when s == 0 || sm_ch(s, i) == 0:
+            return
+        when p < 2047:
+            ptr_write_u8(ptr_add(SM_HINT, p), sm_ch(s, i) as U8)
+            p = p + 1
+            ptr_write_u8(ptr_add(SM_HINT, p), 0 as U8)
+        i = i + 1
+
+fn sm_hint_app_ch(v: I32) -> Void:
+    let buf: Ptr = SM_SCR2
+    let p: I32 = 0
+    when v < 0:
+        ptr_write_u8(buf, 45 as U8)
+        p = 1
+        v = 0 - v
+    let tmp: Ptr = SM_SCR
+    let n: I32 = 0
+    loop:
+        when n >= 16:
+            break
+        ptr_write_u8(ptr_add(tmp, 15 - n), (48 + (v % 10)) as U8)
+        v = v / 10
+        when v == 0:
+            n = n + 1
+            loop:
+                when n >= 16:
+                    break
+                ptr_write_u8(ptr_add(tmp, 15 - n), 48 as U8)
+                n = n + 1
+            n = 16
+        n = n + 1
+    let i: I32 = 16 - n
+    loop:
+        when i >= 16:
+            break
+        ptr_write_u8(ptr_add(buf, p), sm_hay(tmp, i) as U8)
+        p = p + 1
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, p), 0 as U8)
+    sm_hint_app(buf)
+
+# 32 位节点索引表读写（provided_names 等局部定长数组）
+fn sm_ix_get(t: Ptr, i: I32) -> I32:
+    return ptr_read_i32(ptr_add(t, i as I32 * 4))
+
+fn sm_ix_set(t: Ptr, i: I32, v: I32) -> Void:
+    ptr_write_i32(ptr_add(t, i as I32 * 4), v)
+
+# 语法器从不生成 MUT 子节点（对应 C 侧 AST_MUT 恒不出现），借用可变性判定保持恒 false
+const K_MUT_MARK = -1
+
+# 递归深度观测包装：内部调用 sm_check_expr_i 会经此同名包装, 计数即
+# 真实递归深度。峰值经 g_se_peak/g_ss_peak 供宿主（bshost/bslsp）读取,
+# 用于跨平台栈容量标定；解析层 PD_*_LIM 硬限时 sema 深度天然有界。
+let g_se: I32 = 0
+let g_se_peak: I32 = 0
+let g_ss: I32 = 0
+let g_ss_peak: I32 = 0
+
+fn sm_check_expr(n: I32) -> Void:
+    g_se = g_se + 1
+    when g_se > g_se_peak:
+        g_se_peak = g_se
+    sm_check_expr_i(n)
+    g_se = g_se - 1
+
+fn sm_check_stmt(n: I32) -> Void:
+    g_ss = g_ss + 1
+    when g_ss > g_ss_peak:
+        g_ss_peak = g_ss
+    sm_check_stmt_i(n)
+    g_ss = g_ss - 1
+
+fn sm_check_expr_i(n: I32) -> Void:
+    when n < 0:
+        return
+    let k: I32 = nd_get(ND_K, n)
+
+    # ---- 二元 ----
+    when k == K_BINARY_EXPR:
+        when nd_get(ND_NC, n) >= 2:
+            let l0: I32 = nd_child(n, 0)
+            let r0: I32 = nd_child(n, 1)
+            sm_check_expr(l0)
+            sm_check_expr(r0)
+            let bop: I32 = nd_get(ND_TT, n)
+            when bop == T_EQ || bop == T_NE:
+                let lt: Ptr = sm_exprtype(l0)
+                let rt: Ptr = sm_exprtype(r0)
+                let lv: Bool = sm_isviewop(lt)
+                let rv: Bool = sm_isviewop(rt)
+                let r_null: Bool = nd_get(ND_K, r0) == K_LITERAL_EXPR && nd_get(ND_TT, r0) == T_NULL
+                let r_int: Bool = nd_get(ND_K, r0) == K_LITERAL_EXPR && nd_get(ND_TT, r0) == T_INTEGER
+                let l_null: Bool = nd_get(ND_K, l0) == K_LITERAL_EXPR && nd_get(ND_TT, l0) == T_NULL
+                let l_int: Bool = nd_get(ND_K, l0) == K_LITERAL_EXPR && nd_get(ND_TT, l0) == T_INTEGER
+                when (lv && (rv || r_null || r_int)) || (rv && (l_null || l_int)):
+                    sm_body_reset()
+                    sm_b_s("[E1014] 视图类型 '" as Ptr)
+                    when lv:
+                        sm_b_s(lt)
+                    else:
+                        sm_b_s(rt)
+                    sm_b_s("' 不能参与 ==/!= 比较: 视图是值类型没有空语义. 改法: 对指针参数用 ptr == null; 对视图字段逐个比较; 判 union 槽未绑定用字段判空(如 p.fn == 0)" as Ptr)
+                    sm_err(n)
+            when (bop == T_SHL || bop == T_SHR) && nd_get(ND_K, r0) == K_LITERAL_EXPR && nd_get(ND_TT, r0) == T_INTEGER:
+                let sh: I64 = sm_lex_uval(r0)
+                let w: I32 = sm_bitw(sm_exprtype(l0))
+                when w > 0 && sh >= (w as I64):
+                    sm_body_reset()
+                    sm_b_s("[E1018] 移位量 " as Ptr)
+                    sm_b_i(sh)
+                    sm_b_s(" 超出左操作数类型 '" as Ptr)
+                    sm_b_s(sm_exprtype(l0))
+                    sm_b_s("' 的位宽 " as Ptr)
+                    sm_b_i(w as I64)
+                    sm_b_s(". 改法: 需要 64 位位移时显式写 (x as U64) << n" as Ptr)
+                    sm_err(n)
+
+    # ---- 标识符 ----
+    else when k == K_IDENT_EXPR:
+        let nm: Ptr = sm_nlex(n)
+        when !sm_streq(nm, "_" as Ptr):
+            let s: I32 = sm_find_sym(nm)
+            when s < 0:
+                when sm_streq(nm, "when" as Ptr):
+                    sm_body_reset()
+                    sm_b_s("[E0004] 不支持 when 表达式。改法: 先声明 let mut x: T = 默认值, 再用 when 条件: x = 分支A else: x = 分支B 两步赋值" as Ptr)
+                    sm_err(n)
+                else:
+                    sm_body_reset()
+                    sm_b_s("[E1005] 未定义的标识符 '" as Ptr)
+                    sm_b_s(nm)
+                    sm_b_s("': 变量或函数未声明. 若是扩展库函数, 需先 import 对应模块; 若是局部变量, 需先用 let 声明" as Ptr)
+                    sm_err(n)
+            else when sm_is_moved(nm):
+                sm_body_reset()
+                sm_b_s("[E1006] 变量 '" as Ptr)
+                sm_b_s(nm)
+                sm_b_s("' 已被移动: 赋值后原变量失效. 字符串使用移动语义" as Ptr)
+                sm_err(n)
+            when sm_ann_get(n) == 0:
+                let s2: I32 = sm_find_sym(nm)
+                when s2 >= 0:
+                    sm_ann_set(n, sm_dup(sm_ug(SYM_DT, s2)))
+                    when sm_ug(SYM_DT, s2) == 0:
+                        sm_ann_set(n, 0 as Ptr)
+
+    # ---- 调用 ----
+    else when k == K_CALL_EXPR:
+        let cc: I32 = nd_get(ND_NC, n)
+        let ci: I32 = 1
+        loop:
+            when ci >= cc:
+                break
+            sm_check_expr(nd_child(n, ci))
+            ci = ci + 1
+        let f: I32 = nd_child(n, 0)
+        when f >= 0 && nd_get(ND_K, f) == K_IDENT_EXPR:
+            let fnm: Ptr = sm_nlex(f)
+            when sm_streq(fnm, "countof" as Ptr):
+                let arg: I32 = -1
+                when cc >= 2:
+                    arg = nd_child(n, 1)
+                let ts: I32 = -1
+                when arg >= 0 && nd_get(ND_K, arg) == K_IDENT_EXPR:
+                    ts = sm_find_sym(sm_nlex(arg))
+                when ts < 0 || nd_get(SYM_TAB, ts) == 0:
+                    sm_body_reset()
+                    sm_b_s("[E1024] countof 实参必须是静态表全局名. 改法: 先声明 let 表名: [视图名; _] = [...], 再 countof(表名)" as Ptr)
+                    sm_err(n)
+                else:
+                    sm_ann_set(n, sm_dup("I32" as Ptr))
+                return
+            let s3: I32 = sm_find_sym(fnm)
+            when s3 < 0:
+                sm_body_reset()
+                sm_b_s("[E1005] 未定义的函数 '" as Ptr)
+                sm_b_s(fnm)
+                sm_b_s("': 全项目(含 import 闭包与 runtime.bs)无此声明. 幻影 API 改法: 检索确认实际函数名; 跨模块函数需先 import 其定义模块" as Ptr)
+                sm_err(f)
+            else when nd_get(SYM_TYPE, s3) != SM_TYPEK:
+                let srt: Ptr = sm_ug(SYM_RT, s3)
+                when srt != 0:
+                    sm_ann_set(n, sm_dup(srt))
+                else:
+                    sm_ann_set(n, sm_dup("Void" as Ptr))
+                when (sm_streq(fnm, "free" as Ptr) || sm_streq(fnm, "hub_free" as Ptr)) && cc >= 2:
+                    let a2: I32 = nd_child(n, 1)
+                    when a2 >= 0 && nd_get(ND_K, a2) == K_IDENT_EXPR:
+                        let at: Ptr = sm_exprtype(a2)
+                        when at != 0 && (sm_streq(at, "string" as Ptr) || sm_streq(at, "char*" as Ptr)):
+                            sm_body_reset()
+                            sm_b_s("[E1003] 不能 free string 变量 '" as Ptr)
+                            sm_b_s(sm_nlex(a2))
+                            sm_b_s("': string 由编译器自动管理内存. 若需手动释放, 请先用 '" as Ptr)
+                            sm_b_s(sm_nlex(a2))
+                            sm_b_s(" as Ptr' 转换为裸指针" as Ptr)
+                            sm_err(a2)
+                when !sm_streq(fnm, "main" as Ptr) && sm_fn_is_analyzing(fnm):
+                    when FS_D > 1 && ptr_read_i32(ptr_add(FS_NODE, (FS_D - 1) as I32 * 4)) != f:
+                        ptr_write_u8(SM_HINT, 0 as U8)
+                        let si: I32 = 0
+                        loop:
+                            when si >= FS_D:
+                                break
+                            when si > 0:
+                                sm_hint_app(" → " as Ptr)
+                            sm_hint_app(sm_ug(FS_NAME, si))
+                            si = si + 1
+                        sm_hint_app(" → " as Ptr)
+                        sm_hint_app(fnm)
+                        sm_body_reset()
+                        sm_b_s("[E1011] 检测到互递归调用: " as Ptr)
+                        sm_b_s(SM_HINT)
+                        sm_b_s(". 互递归可能导致无限代码生成, 请使用单层递归或循环替代" as Ptr)
+                        sm_err(n)
+                when (sm_streq(fnm, "print" as Ptr) || sm_streq(fnm, "println" as Ptr)) && cc >= 2:
+                    let p1: I32 = nd_child(n, 1)
+                    let pt0: Ptr = sm_exprtype(p1)
+                    let c0v: I32 = sm_ch(pt0, 0)
+                    when c0v == 73 || c0v == 85 || c0v == 70 || sm_streq(pt0, "Bool" as Ptr):
+                        sm_body_reset()
+                        sm_b_s("[E1002] " as Ptr)
+                        sm_b_s(fnm)
+                        sm_b_s("() 只接受 string 实参 (传入 " as Ptr)
+                        sm_b_s(pt0)
+                        sm_b_s(")。改法: 整型用 print_int(x); 字符串化用 print(hub_string(x)); 浮点用 print(hub_stringf(x))" as Ptr)
+                        sm_err(n)
+                when nd_get(SYM_PC, s3) > 0:
+                    let argc: I32 = cc - 1
+                    let min_args: I32 = nd_get(SYM_PC, s3)
+                    when nd_get(SYM_VA, s3) != 0:
+                        min_args = min_args - 1
+                    let okargs: Bool = true
+                    when nd_get(SYM_VA, s3) != 0:
+                        okargs = argc >= min_args
+                    else:
+                        okargs = argc == min_args
+                    when !okargs:
+                        sm_body_reset()
+                        sm_b_s("[E0006] 函数 '" as Ptr)
+                        sm_b_s(fnm)
+                        sm_b_s("' 期望 " as Ptr)
+                        when nd_get(SYM_VA, s3) != 0:
+                            sm_b_s("至少" as Ptr)
+                        else:
+                            sm_b_s("恰好" as Ptr)
+                        sm_b_s(" " as Ptr)
+                        sm_b_i(min_args as I64)
+                        sm_b_s(" 个参数, 但传入了 " as Ptr)
+                        sm_b_i(argc as I64)
+                        sm_b_s(" 个. 改法: 检查函数调用参数个数" as Ptr)
+                        sm_err(n)
+                    when okargs && sm_ug(SYM_PT, s3) != 0 && nd_get(SYM_BI, s3) == 0:
+                        let check_count: I32 = argc
+                        when nd_get(SYM_VA, s3) != 0:
+                            check_count = min_args
+                        let ptbase: Ptr = sm_ug(SYM_PT, s3)
+                        let ai: I32 = 0
+                        loop:
+                            when ai >= check_count || ai >= argc:
+                                break
+                            let argn: I32 = nd_child(n, ai + 1)
+                            let at2: Ptr = sm_exprtype(argn)
+                            let pty: Ptr = ptr_read_u64(ptr_add(ptbase, ai as I32 * 8)) as Ptr
+                            when !sm_streq(at2, "unknown" as Ptr) && !sm_streq(pty, "unknown" as Ptr):
+                                let ca: Ptr = sm_bstc(at2)
+                                let cp: Ptr = sm_bstc(pty)
+                                let eq: Bool = sm_streq(ca, cp)
+                                when !eq && sm_streq(at2, "Ptr" as Ptr) && sm_strstr(sm_bstc(pty), "char*" as Ptr):
+                                    eq = true
+                                when !eq && argn >= 0 && nd_get(ND_K, argn) == K_LITERAL_EXPR && nd_get(ND_TT, argn) == T_INTEGER:
+                                    let cp2: Ptr = sm_bstc(pty)
+                                    when sm_strstr(cp2, "int" as Ptr) || sm_strstr(cp2, "char" as Ptr) || sm_strstr(cp2, "short" as Ptr) || sm_strstr(cp2, "long" as Ptr):
+                                        eq = true
+                                when !eq:
+                                    sm_body_reset()
+                                    sm_b_s("函数 '" as Ptr)
+                                    sm_b_s(fnm)
+                                    sm_b_s("' 的第 " as Ptr)
+                                    sm_b_i((ai + 1) as I64)
+                                    sm_b_s(" 个参数类型不匹配: 期望 " as Ptr)
+                                    sm_b_s(pty)
+                                    sm_b_s(", 传入 " as Ptr)
+                                    sm_b_s(at2)
+                                    sm_b_s(". 请使用 'as' 显式转换" as Ptr)
+                                    sm_err(argn)
+                            ai = ai + 1
+
+    # ---- 借用 ----
+    else when k == K_BORROW_EXPR:
+        when nd_get(ND_NC, n) > 0:
+            let inner: I32 = nd_child(n, 0)
+            when nd_get(ND_K, inner) == K_IDENT_EXPR:
+                let inm: Ptr = sm_nlex(inner)
+                when sm_find_sym(inm) < 0:
+                    sm_body_reset()
+                    sm_b_s("未定义的标识符: " as Ptr)
+                    sm_b_s(inm)
+                    sm_err(inner)
+                let is_mut: Bool = false
+                when nd_get(ND_NC, n) > 1:
+                    is_mut = nd_get(ND_K, nd_child(n, 1)) == K_MUT_MARK
+                when is_mut && sm_borrow_count_for(inm) > 0:
+                    sm_body_reset()
+                    sm_b_s("不能可变借用 '" as Ptr)
+                    sm_b_s(inm)
+                    sm_b_s("'，已有活跃借用存在" as Ptr)
+                    sm_err(n)
+                when !is_mut && sm_borrow_has_mut(inm):
+                    sm_body_reset()
+                    sm_b_s("不能不可变借用 '" as Ptr)
+                    sm_b_s(inm)
+                    sm_b_s("'，已有可变借用存在" as Ptr)
+                    sm_err(n)
+                sm_borrow_add(inm, is_mut as I32)
+            else:
+                sm_check_expr(inner)
+
+    # ---- 字段访问 ----
+    else when k == K_FIELD_ACCESS:
+        when nd_get(ND_NC, n) >= 2:
+            let b0: I32 = nd_child(n, 0)
+            sm_check_expr(b0)
+            let bt: Ptr = sm_exprtype(b0)
+            when bt != 0 && !sm_streq(bt, "unknown" as Ptr):
+                let vt: I32 = vt_find(bt)
+                when vt >= 0:
+                    let fld: I32 = nd_child(n, 1)
+                    let fme: Ptr = sm_nlex(fld)
+                    let vfi: I32 = vt_field(vt, fme)
+                    when vfi >= 0:
+                        sm_ann_set(n, sm_dup(sm_ug(VF_TYPE, vfi)))
+                    else:
+                        sm_hint_reset()
+                        let fc: I32 = nd_get(VT_FC, vt)
+                        let fk: I32 = 0
+                        loop:
+                            when fk >= fc:
+                                break
+                            when fk > 0:
+                                sm_hint_app(", " as Ptr)
+                            let fx: I32 = vt * SM_VFCAP + fk
+                            sm_hint_app(sm_ug(VF_NAME, fx))
+                            sm_hint_app(": " as Ptr)
+                            sm_hint_app(sm_ug(VF_TYPE, fx))
+                            fk = fk + 1
+                        sm_body_reset()
+                        sm_b_s("view '" as Ptr)
+                        sm_b_s(bt)
+                        sm_b_s("' 没有字段 '" as Ptr)
+                        sm_b_s(fme)
+                        sm_b_s("'. 可用字段: " as Ptr)
+                        sm_b_s(SM_HINT)
+                        sm_err(n)
+
+    # ---- view 构造 ----
+    when k == K_VIEW_CONSTRUCT:
+        let cc: I32 = nd_get(ND_NC, n)
+        let i: I32 = 1
+        loop:
+            when i >= cc:
+                break
+            when i + 1 < cc:
+                sm_check_expr(nd_child(n, i + 1))
+            i = i + 2
+        when cc >= 1 && nd_get(ND_K, nd_child(n, 0)) == K_TYPE_NAME:
+            let vtype: Ptr = sm_nlex(nd_child(n, 0))
+            let vt: I32 = vt_find(vtype)
+            when vt >= 0:
+                let fcn: I32 = nd_get(VT_FC, vt)
+                let provided: I32 = 0
+                let pi: I32 = 1
+                loop:
+                    when pi + 1 >= cc:
+                        break
+                    when nd_get(ND_K, nd_child(n, pi)) == K_IDENT_EXPR && provided < 64:
+                        sm_ix_set(SM_PV, provided, nd_child(n, pi))
+                        provided = provided + 1
+                    pi = pi + 2
+                let mi: I32 = 0
+                loop:
+                    when mi >= fcn:
+                        break
+                    let mname: Ptr = sm_ug(VF_NAME, vt * SM_VFCAP + mi)
+                    let found: Bool = false
+                    let j: I32 = 0
+                    loop:
+                        when j >= provided:
+                            break
+                        when sm_streq(mname, sm_nlex(sm_ix_get(SM_PV, j))):
+                            found = true
+                            j = provided
+                        j = j + 1
+                    when !found:
+                        sm_hint_reset()
+                        let kk: I32 = 0
+                        loop:
+                            when kk >= fcn:
+                                break
+                            when kk > 0:
+                                sm_hint_app(", " as Ptr)
+                            sm_hint_app(sm_ug(VF_NAME, vt * SM_VFCAP + kk))
+                            sm_hint_app(": ..." as Ptr)
+                            kk = kk + 1
+                        sm_body_reset()
+                        sm_b_s("view 构造缺少字段 '" as Ptr)
+                        sm_b_s(vtype)
+                        sm_b_s("." as Ptr)
+                        sm_b_s(mname)
+                        sm_b_s("'. 需要提供所有字段. 正确写法: " as Ptr)
+                        sm_b_s(vtype)
+                        sm_b_s(" { " as Ptr)
+                        sm_b_s(SM_HINT)
+                        sm_b_s(" }" as Ptr)
+                        sm_err(n)
+                    mi = mi + 1
+                let pj: I32 = 0
+                loop:
+                    when pj >= provided:
+                        break
+                    let pname: Ptr = sm_nlex(sm_ix_get(SM_PV, pj))
+                    let found2: Bool = false
+                    let ii: I32 = 0
+                    loop:
+                        when ii >= fcn:
+                            break
+                        when sm_streq(sm_ug(VF_NAME, vt * SM_VFCAP + ii), pname):
+                            found2 = true
+                            ii = fcn
+                        ii = ii + 1
+                    when !found2:
+                        sm_hint_reset()
+                        let k2: I32 = 0
+                        loop:
+                            when k2 >= fcn:
+                                break
+                            when k2 > 0:
+                                sm_hint_app(", " as Ptr)
+                            sm_hint_app(sm_ug(VF_NAME, vt * SM_VFCAP + k2))
+                            k2 = k2 + 1
+                        sm_body_reset()
+                        sm_b_s("view '" as Ptr)
+                        sm_b_s(vtype)
+                        sm_b_s("' 没有字段 '" as Ptr)
+                        sm_b_s(pname)
+                        sm_b_s("'. 可用字段: " as Ptr)
+                        sm_b_s(SM_HINT)
+                        sm_err(n)
+                    pj = pj + 1
+                let ti: I32 = 1
+                loop:
+                    when ti + 1 >= cc:
+                        break
+                    let fname_node: I32 = nd_child(n, ti)
+                    when nd_get(ND_K, fname_node) == K_IDENT_EXPR:
+                        let fname: Ptr = sm_nlex(fname_node)
+                        let fval: I32 = nd_child(n, ti + 1)
+                        let vfi: I32 = vt_field(vt, fname)
+                        when vfi >= 0:
+                            let ftype: Ptr = sm_ug(VF_TYPE, vfi)
+                            let val_type: Ptr = sm_exprtype(fval)
+                            when !sm_streq(val_type, "unknown" as Ptr):
+                                when sm_isfn(ftype):
+                                    when nd_get(ND_K, fval) == K_LITERAL_EXPR && nd_get(ND_TT, fval) == T_INTEGER:
+                                        ti = cc
+                                    else when nd_get(ND_K, fval) == K_IDENT_EXPR:
+                                        let fs: I32 = sm_find_sym(sm_nlex(fval))
+                                        when fs >= 0 && nd_get(SYM_TYPE, fs) == SM_FN:
+                                            let fsig: Ptr = sm_fnptr_sig(fs)
+                                            when fsig != 0 && sm_streq(fsig, ftype):
+                                                ti = cc
+                                            else:
+                                                # 对应 C 的 continue：签名相等时必须跳过报错块
+                                                sm_body_reset()
+                                                sm_b_s("[E1021] view '" as Ptr)
+                                                sm_b_s(vtype)
+                                                sm_b_s("' 函数指针字段 '" as Ptr)
+                                                sm_b_s(fname)
+                                                sm_b_s("' 签名不匹配: 字段签名 " as Ptr)
+                                                sm_b_s(ftype)
+                                                sm_b_s(", 函数签名 " as Ptr)
+                                                when fsig != 0:
+                                                    sm_b_s(fsig)
+                                                else:
+                                                    sm_b_s("?" as Ptr)
+                                                sm_b_s(". 参数个数/类型/返回类型必须逐一相等" as Ptr)
+                                                sm_err(fval)
+                                                ti = cc
+                                        when ti < cc:
+                                            sm_body_reset()
+                                            sm_b_s("view '" as Ptr)
+                                            sm_b_s(vtype)
+                                            sm_b_s("' 函数指针字段 '" as Ptr)
+                                            sm_b_s(fname)
+                                            sm_b_s("' 只能绑定具名函数或 0 (不能绑定 'as Ptr' 取址)" as Ptr)
+                                            sm_err(fval)
+                                            ti = cc
+                                    else:
+                                        let fc: Ptr = sm_bstc(ftype)
+                                        let vc: Ptr = sm_bstc(val_type)
+                                        let eqf: Bool = sm_streq(fc, vc)
+                                        when !eqf && sm_streq(val_type, "Ptr" as Ptr) && sm_strstr(sm_bstc(ftype), "char*" as Ptr):
+                                            eqf = true
+                                        when !eqf && nd_get(ND_K, fval) == K_LITERAL_EXPR && nd_get(ND_TT, fval) == T_INTEGER:
+                                            let fc2: Ptr = sm_bstc(ftype)
+                                            when sm_strstr(fc2, "int" as Ptr) || sm_strstr(fc2, "char" as Ptr) || sm_strstr(fc2, "short" as Ptr) || sm_strstr(fc2, "long" as Ptr):
+                                                eqf = true
+                                        when !eqf:
+                                            sm_body_reset()
+                                            sm_b_s("view '" as Ptr)
+                                            sm_b_s(vtype)
+                                            sm_b_s("' 字段 '" as Ptr)
+                                            sm_b_s(fname)
+                                            sm_b_s("' 类型不匹配: 期望 " as Ptr)
+                                            sm_b_s(ftype)
+                                            sm_b_s(", 传入 " as Ptr)
+                                            sm_b_s(val_type)
+                                            sm_b_s(". 请使用 'as' 显式转换" as Ptr)
+                                            sm_err(fval)
+                                        ti = cc
+                            else:
+                                let fc3: Ptr = sm_bstc(ftype)
+                                let vc3: Ptr = sm_bstc(val_type)
+                                let eqt: Bool = sm_streq(fc3, vc3)
+                                when !eqt && sm_streq(val_type, "Ptr" as Ptr) && sm_strstr(sm_bstc(ftype), "char*" as Ptr):
+                                    eqt = true
+                                when !eqt && nd_get(ND_K, fval) == K_LITERAL_EXPR && nd_get(ND_TT, fval) == T_INTEGER:
+                                    let fc4: Ptr = sm_bstc(ftype)
+                                    when sm_strstr(fc4, "int" as Ptr) || sm_strstr(fc4, "char" as Ptr) || sm_strstr(fc4, "short" as Ptr) || sm_strstr(fc4, "long" as Ptr):
+                                        eqt = true
+                                when !eqt:
+                                    sm_body_reset()
+                                    sm_b_s("view '" as Ptr)
+                                    sm_b_s(vtype)
+                                    sm_b_s("' 字段 '" as Ptr)
+                                    sm_b_s(fname)
+                                    sm_b_s("' 类型不匹配: 期望 " as Ptr)
+                                    sm_b_s(ftype)
+                                    sm_b_s(", 传入 " as Ptr)
+                                    sm_b_s(val_type)
+                                    sm_b_s(". 请使用 'as' 显式转换" as Ptr)
+                                    sm_err(fval)
+                    ti = ti + 2
+
+    # ---- 表字面量 ----
+    else when k == K_TABLE_LITERAL:
+        let tl: I32 = nd_get(ND_NC, n)
+        let ti2: I32 = 0
+        loop:
+            when ti2 >= tl:
+                break
+            sm_check_expr(nd_child(n, ti2))
+            ti2 = ti2 + 1
+
+    # ---- 类型转换：禁止转换检查 ----
+    else when k == K_TYPE_CAST:
+        when nd_get(ND_NC, n) > 0:
+            sm_check_expr(nd_child(n, 0))
+            when nd_get(ND_NC, n) >= 2:
+                let src_e: I32 = nd_child(n, 0)
+                let tgt: I32 = nd_child(n, 1)
+                let tk: I32 = nd_get(ND_K, tgt)
+                let src_t: Ptr = sm_exprtype(src_e)
+                let tgt_t: Ptr = 0 as Ptr
+                when tk == K_TYPE_PTR || tk == K_BORROW_TYPE:
+                    tgt_t = sm_asttc(tgt)
+                else:
+                    tgt_t = sm_bstc(sm_nlex(tgt))
+                when tk == K_TYPE_PTR || tk == K_TYPE_NAME || tk == K_BORROW_TYPE:
+                    when sm_isviewop(tgt_t) && sm_bitw(src_t) > 0:
+                        sm_body_reset()
+                        sm_b_s("[E1015] 禁止的转换: 整数类型 '" as Ptr)
+                        sm_b_s(src_t)
+                        sm_b_s("' 不能转换为视图 '" as Ptr)
+                        sm_b_s(sm_nlex(tgt))
+                        sm_b_s("'. 视图参数必须有真实对象; 传空指针请改用 Ptr 形参 (0 as Ptr)" as Ptr)
+                        sm_err(n)
+                    let tgt_is_ptr: Bool = tk == K_TYPE_NAME && sm_streq(sm_nlex(tgt), "Ptr" as Ptr)
+                    when tgt_is_ptr && nd_get(ND_K, src_e) == K_LITERAL_EXPR && nd_get(ND_TT, src_e) == T_INTEGER && sm_lex_uval(src_e) != 0:
+                        sm_body_reset()
+                        sm_b_s("[E1017] 非零整数字面量不能转为 Ptr: 切片/缓冲区按地址读取会段错误. 改法: 值语义写入用 slice_wbyte; 需存数值先 ptr_alloc 写入再传指针" as Ptr)
+                        sm_err(n)
+                    let sw: I32 = sm_bitw(src_t)
+                    when tgt_is_ptr && sw > 0 && sw < 64 && !(nd_get(ND_K, src_e) == K_LITERAL_EXPR && nd_get(ND_TT, src_e) == T_INTEGER):
+                        sm_body_reset()
+                        sm_b_s("[E1001] 禁止的转换: " as Ptr)
+                        sm_b_s(src_t)
+                        sm_b_s(" 不能直接转 Ptr. 改法: 先 (x as I64) as Ptr（0 as Ptr 空指针除外）" as Ptr)
+                        sm_err(n)
+                when (sm_streq(src_t, "Bool" as Ptr) || sm_streq(src_t, "bool" as Ptr)) && sm_strstr(tgt_t, "*" as Ptr):
+                    sm_body_reset()
+                    sm_b_s("[E1001] 禁止的类型转换: Bool 不能转换为指针类型 " as Ptr)
+                    sm_b_s(tgt_t)
+                    sm_err(n)
+                when (sm_streq(src_t, "Void" as Ptr) || sm_streq(src_t, "void" as Ptr)) && nd_get(ND_L, n) > 0:
+                    sm_body_reset()
+                    sm_b_s("[E1001] 禁止的类型转换: Void 不能转换为其他类型" as Ptr)
+                    sm_err(n)
+                when sm_strstr(tgt_t, "bool" as Ptr) && sm_streq(tgt_t, "bool" as Ptr):
+                    let src_c: Ptr = sm_bstc(src_t)
+                    when sm_strstr(src_c, "*" as Ptr) || sm_streq(src_t, "Ptr" as Ptr) || sm_streq(src_t, "string" as Ptr):
+                        sm_body_reset()
+                        sm_b_s("[E1001] 禁止的类型转换: 指针类型不能转换为 Bool" as Ptr)
+                        sm_err(n)
+                when sm_streq(src_t, "Ptr" as Ptr) && tk == K_TYPE_NAME && sm_streq(sm_nlex(tgt), "string" as Ptr):
+                    sm_body_reset()
+                    sm_b_s("[E1001] 禁止的类型转换: Ptr 不能转换为 string（绕过 SAL 生命周期）. 改法: 用 hub_from_cstr(p) 读取 C 字符串" as Ptr)
+                    sm_err(n)
+                when sm_streq(src_t, "string" as Ptr) && tk == K_TYPE_NAME:
+                    let tl2: Ptr = sm_nlex(tgt)
+                    let tlc: I32 = sm_ch(tl2, 0)
+                    let is_i: Bool = tlc == 73 && (sm_streq(tl2, "I8" as Ptr) || sm_streq(tl2, "I16" as Ptr) || sm_streq(tl2, "I32" as Ptr) || sm_streq(tl2, "I64" as Ptr))
+                    let is_u: Bool = tlc == 85 && (sm_streq(tl2, "U8" as Ptr) || sm_streq(tl2, "U16" as Ptr) || sm_streq(tl2, "U32" as Ptr) || sm_streq(tl2, "U64" as Ptr))
+                    when is_i || is_u:
+                        sm_body_reset()
+                        sm_b_s("[E1001] 禁止的类型转换: string 不能转换为整数类型 " as Ptr)
+                        sm_b_s(tl2)
+                        sm_b_s(". 改法: 用 hub_text_parse_int(s, &out) 解析" as Ptr)
+                        sm_err(n)
+                when sm_streq(tgt_t, "char*" as Ptr):
+                    let src_c2: Ptr = sm_bstc(src_t)
+                    let g: Bool = sm_streq(src_c2, "char*" as Ptr) && src_t != 0 && sm_ch(src_t, 0) != 0
+                    when g:
+                        let c1: I32 = sm_ch(src_t, 0)
+                        when c1 == 73 || c1 == 85 || c1 == 70 || c1 == 66 || c1 == 115 || c1 == 80 || c1 == 86 || c1 == 65 || sm_streq(src_t, "null" as Ptr):
+                            g = false
+                    when g && !sm_streq(src_t, "string" as Ptr):
+                        sm_body_reset()
+                        sm_b_s("[E1001] 禁止的类型转换: *" as Ptr)
+                        sm_b_s(src_t)
+                        sm_b_s(" 不能转换为 string（结构化指针不是字符串）" as Ptr)
+                        sm_err(n)
+                when sm_streq(src_t, "string" as Ptr) && tgt_t != 0 && sm_ch(tgt_t, 0) != 0 && !sm_streq(tgt_t, "char*" as Ptr) && sm_strstr(tgt_t, "*" as Ptr):
+                    sm_body_reset()
+                    sm_b_s("[E1001] 禁止的类型转换: string 不能转换为指针类型（string 不是结构化布局）" as Ptr)
+                    sm_err(n)
+                when (sm_streq(src_t, "Ptr" as Ptr) || sm_streq(src_t, "string" as Ptr)) && (sm_streq(tgt_t, "float" as Ptr) || sm_streq(tgt_t, "double" as Ptr)):
+                    sm_body_reset()
+                    sm_b_s("[E1001] 禁止的类型转换: " as Ptr)
+                    sm_b_s(src_t)
+                    sm_b_s(" 不能转换为浮点类型" as Ptr)
+                    sm_err(n)
+
+    # ---- 解引用：剥离一层 * 得字段类型 ----
+    else when k == K_DEREF_EXPR:
+        when nd_get(ND_NC, n) > 0:
+            let dn: I32 = nd_child(n, 0)
+            sm_check_expr(dn)
+            let pt: Ptr = sm_ann_get(dn)
+            let pl: I32 = hub_strlen(pt)
+            when pt != 0 && pl > 1 && sm_ch(pt, pl - 1) == 42:
+                let i2: I32 = 0
+                loop:
+                    when i2 >= pl - 1:
+                        break
+                    ptr_write_u8(ptr_add(SM_DEREF, i2), sm_ch(pt, i2) as U8)
+                    i2 = i2 + 1
+                ptr_write_u8(ptr_add(SM_DEREF, i2), 0 as U8)
+                sm_ann_set(n, sm_dup(SM_DEREF))
+            else:
+                when pt != 0:
+                    sm_ann_set(n, sm_dup(pt))
+                else:
+                    sm_ann_set(n, sm_dup("unknown" as Ptr))
+
+    # ---- sizeof（注意与 expr_type 的守卫不同：排除串 "unknown"） ----
+    else when k == K_SIZEOF:
+        when nd_get(ND_NC, n) >= 1:
+            let tn: I32 = nd_child(n, 0)
+            let tk2: I32 = nd_get(ND_K, tn)
+            let tname: Ptr = 0 as Ptr
+            when tk2 == K_TYPE_NAME || tk2 == K_IDENT_EXPR:
+                tname = sm_nlex(tn)
+            when tname != 0 && !sm_streq(tname, "unknown" as Ptr):
+                when sm_vtsz(tname) < 0 && !sm_isviewty(tname):
+                    sm_body_reset()
+                    sm_b_s("sizeof 需要已知类型名, 得到 '" as Ptr)
+                    sm_b_s(tname)
+                    sm_b_s("'" as Ptr)
+                    sm_err(n)
+
+    # ---- offset_of ----
+    else when k == K_OFFSET_OF:
+        when nd_get(ND_NC, n) >= 2:
+            let tn2: I32 = nd_child(n, 0)
+            when nd_get(ND_K, tn2) == K_TYPE_NAME:
+                let tn2me: Ptr = sm_nlex(tn2)
+                when sm_vtsz(tn2me) < 0 && !sm_isviewty(tn2me):
+                    sm_body_reset()
+                    sm_b_s("offset_of 需要已知类型名, 得到 '" as Ptr)
+                    sm_b_s(tn2me)
+                    sm_b_s("'" as Ptr)
+                    sm_err(n)
+                else:
+                    let vt2: I32 = vt_find(tn2me)
+                    let fnode: I32 = nd_child(n, 1)
+                    when vt2 >= 0 && fnode >= 0 && nd_get(ND_K, fnode) == K_IDENT_EXPR:
+                        let fnme: Ptr = sm_nlex(fnode)
+                        when vt_field(vt2, fnme) < 0:
+                            sm_body_reset()
+                            sm_b_s("view '" as Ptr)
+                            sm_b_s(tn2me)
+                            sm_b_s("' 没有字段 '" as Ptr)
+                            sm_b_s(fnme)
+                            sm_b_s("'" as Ptr)
+                            sm_err(n)
+
+    # switch 结束：default 无操作
+
+    # ---- 公共收尾：expr_type(n) 再算一次（副作用次数与 C 一致），非 unknown 则落标注 ----
+    let et: Ptr = sm_exprtype(n)
+    when !sm_streq(et, "unknown" as Ptr):
+        sm_ann_set(n, sm_dup(et))
+
+# ----------------------------------------------------------------
+# 十、check_stmt（对应 C check_stmt）
+# ----------------------------------------------------------------
+
+fn sm_check_stmt_i(n: I32) -> Void:
+    when n < 0:
+        return
+    let k: I32 = nd_get(ND_K, n)
+    let nc: I32 = nd_get(ND_NC, n)
+
+    # ---- let ----
+    when k == K_LET_STMT:
+        when nc > 0:
+            let vn: Ptr = 0 as Ptr
+            let vi: I32 = 0
+            loop:
+                when vi >= nc:
+                    break
+                when nd_get(ND_K, nd_child(n, vi)) == K_IDENT_EXPR:
+                    vn = sm_nlex(nd_child(n, vi))
+                    vi = nc
+                vi = vi + 1
+            when vn == 0:
+                return
+            let ex_ty: Ptr = 0 as Ptr
+            let table_ty: I32 = -1
+            let ti: I32 = 0
+            loop:
+                when ti >= nc:
+                    break
+                let c: I32 = nd_child(n, ti)
+                let ck: I32 = nd_get(ND_K, c)
+                when ck == K_TABLE_TYPE:
+                    table_ty = c
+                    ex_ty = "Ptr" as Ptr
+                    ti = nc
+                else when ck == K_TYPE_NAME:
+                    ex_ty = sm_nlex(c)
+                    ti = nc
+                else when ck == K_TYPE_PTR || ck == K_BORROW_TYPE:
+                    ex_ty = sm_asttc(c)
+                    ti = nc
+                else when ck == K_TYPE_FN:
+                    sm_body_reset()
+                    sm_b_s("函数指针类型仅用于 view 字段 (v0.3.0 限制); 局部变量请经字段 p.stage(...) 直接调用或使用 Ptr32 兼容形态" as Ptr)
+                    sm_err(n)
+                    ex_ty = "Ptr" as Ptr
+                    ti = nc
+                ti = ti + 1
+            let ie: I32 = -1
+            let ii: I32 = 0
+            loop:
+                when ii >= nc:
+                    break
+                let c2: I32 = nd_child(n, ii)
+                let c2k: I32 = nd_get(ND_K, c2)
+                let skip: Bool = c2k == K_TYPE_NAME || c2k == K_TYPE_PTR || c2k == K_BORROW_TYPE || c2k == K_TABLE_TYPE || c2k == K_TYPE_FN || c2k == K_CONST_MARK
+                when !skip && c2k == K_IDENT_EXPR && sm_streq(sm_nlex(c2), vn):
+                    skip = true
+                when !skip:
+                    ie = c2
+                    ii = nc
+                ii = ii + 1
+            when ie >= 0:
+                sm_check_expr(ie)
+                when table_ty >= 0:
+                    let elem_t: Ptr = 0 as Ptr
+                    when nd_get(ND_NC, table_ty) >= 1:
+                        elem_t = sm_nlex(nd_child(table_ty, 0))
+                    let declared: I32 = -1
+                    let ti3: I32 = nd_get(ND_IV, table_ty)
+                    # ND_IV = 行数 token 下标（语法器已存）; `_` → -1 = 由字面量推导
+                    when ti3 >= 0:
+                        declared = sm_num_at(ptr_read_i32(ptr_add(TA_O, ti3 as I32 * 4)),
+                                             ptr_read_i32(ptr_add(TA_X, ti3 as I32 * 4))) as I32
+                    when nd_get(ND_K, ie) != K_TABLE_LITERAL:
+                        sm_body_reset()
+                        sm_b_s("[E1023] 表类型 [T; N] 的初始化式必须是 [ ... ] 表字面量. 改法: let " as Ptr)
+                        sm_b_s(vn)
+                        sm_b_s(": [" as Ptr)
+                        when elem_t != 0:
+                            sm_b_s(elem_t)
+                        else:
+                            sm_b_s("视图名" as Ptr)
+                        sm_b_s("; _] = [ " as Ptr)
+                        when elem_t != 0:
+                            sm_b_s(elem_t)
+                        else:
+                            sm_b_s("视图名" as Ptr)
+                        sm_b_s(", … ]" as Ptr)
+                        sm_err(n)
+                    else:
+                        let ie_c: I32 = nd_get(ND_NC, ie)
+                        when declared >= 0 && declared != ie_c:
+                            sm_body_reset()
+                            sm_b_s("[E1023] 表 '" as Ptr)
+                            sm_b_s(vn)
+                            sm_b_s("' 声明行数 " as Ptr)
+                            sm_b_i(declared as I64)
+                            sm_b_s(" 与字面量行数 " as Ptr)
+                            sm_b_i(ie_c as I64)
+                            sm_b_s(" 不符. 改法: 改为 " as Ptr)
+                            sm_b_i(ie_c as I64)
+                            sm_b_s(", 或写 _ 由字面量推导" as Ptr)
+                            sm_err(n)
+                        let ei: I32 = 0
+                        loop:
+                            when ei >= ie_c:
+                                break
+                            let el: I32 = nd_child(ie, ei)
+                            let el_t: Ptr = 0 as Ptr
+                            when nd_get(ND_K, el) == K_VIEW_CONSTRUCT && nd_get(ND_NC, el) >= 1 && nd_get(ND_K, nd_child(el, 0)) == K_TYPE_NAME:
+                                el_t = sm_nlex(nd_child(el, 0))
+                            when el_t == 0 || (elem_t != 0 && !sm_streq(el_t, elem_t)):
+                                sm_body_reset()
+                                sm_b_s("[E1022] 表 '" as Ptr)
+                                sm_b_s(vn)
+                                sm_b_s("' 第 " as Ptr)
+                                sm_b_i((ei + 1) as I64)
+                                sm_b_s(" 行元素类型 '" as Ptr)
+                                when el_t != 0:
+                                    sm_b_s(el_t)
+                                else:
+                                    sm_b_s("非视图构造" as Ptr)
+                                sm_b_s("' 与表元素类型 '" as Ptr)
+                                when elem_t != 0:
+                                    sm_b_s(elem_t)
+                                else:
+                                    sm_b_s("?" as Ptr)
+                                sm_b_s("' 不符. 改法: 每行都写成 " as Ptr)
+                                when elem_t != 0:
+                                    sm_b_s(elem_t)
+                                else:
+                                    sm_b_s("视图名" as Ptr)
+                                sm_b_s(" { 全字段 }" as Ptr)
+                                sm_err(el)
+                            ei = ei + 1
+                when nd_get(ND_K, ie) == K_IDENT_EXPR && ex_ty != 0 && sm_streq(ex_ty, "string" as Ptr):
+                    let src_name: Ptr = sm_nlex(ie)
+                    let ss: I32 = sm_find_sym(src_name)
+                    when ss >= 0 && nd_get(SYM_TYPE, ss) == SM_VAR && sm_ug(SYM_DT, ss) != 0 && sm_streq(sm_ug(SYM_DT, ss), "string" as Ptr):
+                        sm_mark_moved(src_name)
+                let var_type: Ptr = ex_ty
+                when ex_ty == 0:
+                    var_type = sm_exprtype(ie)
+                    sm_body_reset()
+                    sm_b_s("类型标注强制: let 语句必须显式标注类型. 正确写法: let " as Ptr)
+                    sm_b_s(vn)
+                    sm_b_s(": 类型 = 表达式, 例如: let " as Ptr)
+                    sm_b_s(vn)
+                    sm_b_s(": I32 = 42" as Ptr)
+                    sm_err(n)
+                when ex_ty != 0:
+                    let init_type: Ptr = sm_exprtype(ie)
+                    let mismatch: Bool = !sm_streq(init_type, "unknown" as Ptr)
+                    when mismatch:
+                        let a1: Ptr = sm_bstc(init_type)
+                        let b1: Ptr = sm_bstc(ex_ty)
+                        when sm_streq(a1, b1):
+                            mismatch = false
+                    when mismatch && sm_streq(init_type, "Ptr" as Ptr) && sm_strstr(sm_bstc(ex_ty), "char*" as Ptr):
+                        mismatch = false
+                    when mismatch && sm_isfn(init_type) && sm_streq(sm_bstc(ex_ty), "char*" as Ptr):
+                        mismatch = false
+                    when mismatch && sm_isviewty(ex_ty) && (sm_streq(init_type, "Ptr" as Ptr) || sm_streq(init_type, "string" as Ptr) || sm_streq(init_type, "char*" as Ptr)):
+                        mismatch = false
+                    when mismatch && nd_get(ND_K, ie) == K_LITERAL_EXPR && nd_get(ND_TT, ie) == T_INTEGER:
+                        when sm_streq(ex_ty, "I8" as Ptr) || sm_streq(ex_ty, "I16" as Ptr) || sm_streq(ex_ty, "I32" as Ptr) || sm_streq(ex_ty, "I64" as Ptr) || sm_streq(ex_ty, "U8" as Ptr) || sm_streq(ex_ty, "U16" as Ptr) || sm_streq(ex_ty, "U32" as Ptr) || sm_streq(ex_ty, "U64" as Ptr):
+                            mismatch = false
+                    when mismatch:
+                        sm_body_reset()
+                        sm_b_s("[E1008] 类型不匹配: 变量 '" as Ptr)
+                        sm_b_s(vn)
+                        sm_b_s("' 声明为 " as Ptr)
+                        sm_b_s(ex_ty)
+                        sm_b_s(", 但初始化表达式类型为 " as Ptr)
+                        sm_b_s(init_type)
+                        sm_b_s(". 请使用 'as' 显式转换, 例如: 表达式 as " as Ptr)
+                        sm_b_s(ex_ty)
+                        sm_err(n)
+                sm_ann_set(n, sm_dup(var_type))
+                sm_add_sym(vn, SM_VAR, var_type, nd_get(ND_L, n), nd_get(ND_C, n))
+                let vs: I32 = sm_find_sym(vn)
+                when vs >= 0:
+                    nd_set(SYM_MUT, vs, 1)
+                when table_ty >= 0 && nd_get(ND_K, ie) == K_TABLE_LITERAL:
+                    let ts2: I32 = sm_find_sym(vn)
+                    when ts2 >= 0:
+                        nd_set(SYM_TAB, ts2, 1)
+                        nd_set(SYM_TCNT, ts2, nd_get(ND_NC, ie))
+            else:
+                when ex_ty == 0:
+                    sm_body_reset()
+                    sm_b_s("类型标注强制: let 语句必须显式标注类型. 正确写法: let " as Ptr)
+                    sm_b_s(vn)
+                    sm_b_s(": 类型, 例如: let " as Ptr)
+                    sm_b_s(vn)
+                    sm_b_s(": I32" as Ptr)
+                    sm_err(n)
+                let vt2: Ptr = ex_ty
+                when ex_ty == 0:
+                    vt2 = "unknown" as Ptr
+                sm_ann_set(n, sm_dup(vt2))
+                sm_add_sym(vn, SM_VAR, vt2, nd_get(ND_L, n), nd_get(ND_C, n))
+                let vs2: I32 = sm_find_sym(vn)
+                when vs2 >= 0:
+                    nd_set(SYM_MUT, vs2, 1)
+
+    # ---- const ----
+    else when k == K_CONST_DECL:
+        when nc >= 2:
+            let ctype: Ptr = 0 as Ptr
+            when nc >= 3 && nd_get(ND_K, nd_child(n, 1)) == K_TYPE_NAME:
+                ctype = sm_nlex(nd_child(n, 1))
+            else:
+                ctype = sm_inferct(nd_child(n, nc - 1))
+            sm_add_sym(sm_nlex(nd_child(n, 0)), SM_CONSTK, ctype, nd_get(ND_L, n), nd_get(ND_C, n))
+
+    # ---- 赋值 ----
+    else when k == K_ASSIGN_STMT:
+        when nc >= 2:
+            let lhs: I32 = nd_child(n, 0)
+            let rhs: I32 = nd_child(n, 1)
+            when nd_get(ND_K, lhs) == K_IDENT_EXPR && sm_borrow_count_for(sm_nlex(lhs)) > 0:
+                sm_body_reset()
+                sm_b_s("不能赋值给 '" as Ptr)
+                sm_b_s(sm_nlex(lhs))
+                sm_b_s("': 已有活跃借用存在" as Ptr)
+                sm_err(n)
+            when nd_get(ND_K, lhs) == K_IDENT_EXPR:
+                let ts3: I32 = sm_find_sym(sm_nlex(lhs))
+                when ts3 >= 0 && nd_get(SYM_TYPE, ts3) == SM_CONSTK:
+                    sm_body_reset()
+                    sm_b_s("[E1010] 不能赋值给常量 '" as Ptr)
+                    sm_b_s(sm_nlex(lhs))
+                    sm_b_s("' (const 不可变)" as Ptr)
+                    sm_err(n)
+            else when nd_get(ND_K, lhs) == K_FIELD_ACCESS && nd_get(ND_NC, lhs) >= 2:
+                let base: I32 = nd_child(lhs, 0)
+                let fme: Ptr = sm_nlex(nd_child(lhs, 1))
+                when nd_get(ND_K, base) == K_IDENT_EXPR:
+                    let bme: Ptr = sm_nlex(base)
+                    let bs: I32 = sm_find_sym(bme)
+                    when bs >= 0 && nd_get(SYM_TYPE, bs) == SM_CONSTK:
+                        sm_body_reset()
+                        sm_b_s("[E1010] 不能修改常量 '" as Ptr)
+                        sm_b_s(bme)
+                        sm_b_s("' 的字段 '" as Ptr)
+                        sm_b_s(fme)
+                        sm_b_s("' (const 不可变)" as Ptr)
+                        sm_err(n)
+                    else when bs >= 0 && nd_get(SYM_TYPE, bs) == SM_VAR && nd_get(SYM_MUT, bs) == 0:
+                        sm_body_reset()
+                        sm_b_s("[E1010] 不能修改 '" as Ptr)
+                        sm_b_s(bme)
+                        sm_b_s("' 的字段 '" as Ptr)
+                        sm_b_s(fme)
+                        sm_b_s("': 参数声明为 const (不可变)" as Ptr)
+                        sm_err(n)
+                    else when bs >= 0 && sm_ug(SYM_DT, bs) != 0:
+                        let vt3: I32 = vt_find(sm_ug(SYM_DT, bs))
+                        when vt3 >= 0:
+                            let fi: I32 = 0
+                            loop:
+                                when fi >= nd_get(VT_FC, vt3):
+                                    break
+                                let fx: I32 = vt3 * SM_VFCAP + fi
+                                when sm_streq(sm_ug(VF_NAME, fx), fme):
+                                    when nd_get(VF_CONST, fx) != 0:
+                                        sm_body_reset()
+                                        sm_b_s("[E1010] 不能修改 view '" as Ptr)
+                                        sm_b_s(sm_ug(SYM_DT, bs))
+                                        sm_b_s("' 的只读字段 '" as Ptr)
+                                        sm_b_s(fme)
+                                        sm_b_s("' (const 字段)" as Ptr)
+                                        sm_err(n)
+                                    fi = nd_get(VT_FC, vt3)
+                                fi = fi + 1
+            sm_check_expr(lhs)
+            sm_check_expr(rhs)
+            when nd_get(ND_K, rhs) == K_IDENT_EXPR:
+                let src2: Ptr = sm_nlex(rhs)
+                let ss2: I32 = sm_find_sym(src2)
+                when ss2 >= 0 && nd_get(SYM_TYPE, ss2) == SM_VAR && sm_ug(SYM_DT, ss2) != 0 && sm_streq(sm_ug(SYM_DT, ss2), "string" as Ptr) && !sm_is_moved(src2):
+                    sm_mark_moved(src2)
+            let lt: Ptr = sm_exprtype(lhs)
+            let rt3: Ptr = sm_exprtype(rhs)
+            let clt: Ptr = sm_bstc(lt)
+            let crt: Ptr = sm_bstc(rt3)
+            when !sm_streq(lt, "unknown" as Ptr) && !sm_streq(rt3, "unknown" as Ptr) && !sm_streq(sm_bstc(lt), sm_bstc(rt3)):
+                let handled: Bool = false
+                when sm_isfn(lt):
+                    handled = true
+                    when !(nd_get(ND_K, rhs) == K_LITERAL_EXPR && nd_get(ND_TT, rhs) == T_INTEGER) && !(sm_isfn(rt3) && sm_streq(rt3, lt)):
+                        when nd_get(ND_K, rhs) == K_IDENT_EXPR:
+                            let fs2: I32 = sm_find_sym(sm_nlex(rhs))
+                            when fs2 >= 0 && nd_get(SYM_TYPE, fs2) == SM_FN:
+                                let fsig: Ptr = sm_fnptr_sig(fs2)
+                                when fsig == 0 || !sm_streq(fsig, lt):
+                                    sm_body_reset()
+                                    sm_b_s("[E1021] 函数指针字段签名不匹配: 字段 " as Ptr)
+                                    sm_b_s(lt)
+                                    sm_b_s(", 函数 " as Ptr)
+                                    when fsig != 0:
+                                        sm_b_s(fsig)
+                                    else:
+                                        sm_b_s("?" as Ptr)
+                                    sm_b_s(". 参数个数/类型/返回类型必须逐一相等" as Ptr)
+                                    sm_err(n)
+                            else:
+                                sm_body_reset()
+                                sm_b_s("函数指针字段只能绑定具名函数、同签名 fn 值或 0; 禁止 '" as Ptr)
+                                sm_b_s(sm_nlex(rhs))
+                                sm_b_s(" as Ptr' 取址存入" as Ptr)
+                                sm_err(n)
+                        else:
+                            sm_body_reset()
+                            sm_b_s("函数指针字段 " as Ptr)
+                            sm_b_s(lt)
+                            sm_b_s(" 只能绑定具名函数、同签名 fn 值或 0; 禁止 as Ptr 取址存入" as Ptr)
+                            sm_err(n)
+                else when sm_isfn(rt3):
+                    handled = true
+                    when !sm_streq(lt, "Ptr" as Ptr) && !sm_streq(lt, "Ptr32" as Ptr):
+                        sm_body_reset()
+                        sm_b_s("[E1007] 类型不匹配: 函数指针类型 " as Ptr)
+                        sm_b_s(rt3)
+                        sm_b_s(" 不能赋给 " as Ptr)
+                        sm_b_s(lt)
+                        sm_err(n)
+                when !handled && (!sm_streq(rt3, "Ptr" as Ptr) || !sm_strstr(crt, "char*" as Ptr)):
+                    sm_body_reset()
+                    sm_b_s("[E1007] 类型不匹配: 赋值目标类型为 " as Ptr)
+                    sm_b_s(lt)
+                    sm_b_s(", 右侧表达式类型为 " as Ptr)
+                    sm_b_s(rt3)
+                    sm_b_s(". 请使用 'as' 显式转换" as Ptr)
+                    sm_err(n)
+
+    # ---- 函数定义 ----
+    else when k == K_FN_DECL:
+        sm_borrow_clear()
+        sm_moved_clear()
+        when nc >= 2:
+            let nn: I32 = nd_child(n, 0)
+            when nd_get(ND_K, nn) == K_IDENT_EXPR:
+                let fnme: Ptr = sm_nlex(nn)
+                let rt: Ptr = "void" as Ptr
+                let bi: I32 = 1
+                let i: I32 = 1
+                loop:
+                    when i >= nc:
+                        break
+                    let ci: I32 = nd_child(n, i)
+                    when nd_get(ND_K, ci) == K_TYPE_NAME:
+                        rt = sm_nlex(ci)
+                        bi = i + 1
+                    else when nd_get(ND_K, ci) == K_PARAM:
+                        bi = i + 1
+                    i = i + 1
+                sm_fn_enter(fnme, nn)
+                let pc: I32 = 0
+                let has_variadic: I32 = 0
+                let i2: I32 = 1
+                loop:
+                    when i2 >= nc:
+                        break
+                    when nd_get(ND_K, nd_child(n, i2)) == K_PARAM:
+                        pc = pc + 1
+                        let pj: I32 = 0
+                        let pnc: I32 = nd_get(ND_NC, nd_child(n, i2))
+                        loop:
+                            when pj >= pnc:
+                                break
+                            when nd_get(ND_K, nd_child(nd_child(n, i2), pj)) == K_VARIADIC:
+                                has_variadic = 1
+                                pj = pnc
+                            pj = pj + 1
+                    i2 = i2 + 1
+                let pt: Ptr = 0 as Ptr
+                when pc > 0:
+                    pt = sm_palloc(pc * 8)
+                    let idx: I32 = 0
+                    let i3: I32 = 1
+                    loop:
+                        when i3 >= nc:
+                            break
+                        let pnode: I32 = nd_child(n, i3)
+                        when nd_get(ND_K, pnode) == K_PARAM:
+                            let p: Ptr = "unknown" as Ptr
+                            let j: I32 = 0
+                            let pnc2: I32 = nd_get(ND_NC, pnode)
+                            loop:
+                                when j >= pnc2:
+                                    break
+                                when nd_get(ND_K, nd_child(pnode, j)) == K_TYPE_NAME:
+                                    p = sm_nlex(nd_child(pnode, j))
+                                    j = pnc2
+                                j = j + 1
+                            ptr_write_u64(ptr_add(pt, idx as I32 * 8), sm_dup(p) as U64)
+                            idx = idx + 1
+                        i3 = i3 + 1
+                sm_add_sym(fnme, SM_FN, rt, nd_get(ND_L, n), nd_get(ND_C, n))
+                let fs3: I32 = sm_find_sym(fnme)
+                when fs3 >= 0:
+                    nd_set(SYM_PC, fs3, pc)
+                    sm_us(SYM_PT, fs3, pt)
+                    sm_us(SYM_RT, fs3, sm_dup(rt))
+                    nd_set(SYM_VA, fs3, has_variadic)
+                let fscope: I32 = sm_scope_push()
+                SC_CUR = fscope
+                let i4: I32 = 1
+                loop:
+                    when i4 >= nc:
+                        break
+                    let pz: I32 = nd_child(n, i4)
+                    when nd_get(ND_K, pz) == K_PARAM && nd_get(ND_NC, pz) >= 1:
+                        let pn: I32 = -1
+                        let pp: Ptr = "unknown" as Ptr
+                        let pconst: Bool = false
+                        let j2: I32 = 0
+                        let pnc3: I32 = nd_get(ND_NC, pz)
+                        loop:
+                            when j2 >= pnc3:
+                                break
+                            let cz: I32 = nd_child(pz, j2)
+                            when nd_get(ND_K, cz) == K_IDENT_EXPR:
+                                pn = cz
+                            else when nd_get(ND_K, cz) == K_TYPE_NAME:
+                                pp = sm_nlex(cz)
+                            else when nd_get(ND_K, cz) == K_CONST_MARK:
+                                pconst = true
+                            j2 = j2 + 1
+                        when pn >= 0:
+                            sm_add_sym(sm_nlex(pn), SM_VAR, pp, nd_get(ND_L, pn), nd_get(ND_C, pn))
+                            let ps3: I32 = sm_find_sym(sm_nlex(pn))
+                            when ps3 >= 0:
+                                when pconst:
+                                    nd_set(SYM_MUT, ps3, 0)
+                                else:
+                                    nd_set(SYM_MUT, ps3, 1)
+                    i4 = i4 + 1
+                let save_scope: I32 = SC_CUR
+                SC_CUR = fscope
+                let save_inf: I32 = SM_INFN
+                SM_INFN = 1
+                let save_rt: Ptr = SM_RETRT
+                SM_RETRT = rt
+                let save_hr: I32 = SM_HASRET
+                SM_HASRET = 0
+                when bi < nc:
+                    sm_check_stmt(nd_child(n, bi))
+                when bi < nc && rt != 0 && !sm_streq(rt, "Void" as Ptr) && !sm_streq(rt, "void" as Ptr) && SM_HASRET == 0:
+                    sm_body_reset()
+                    sm_b_s("[E0017] 非 Void 函数缺少 return 语句. 改法: 在函数末尾添加 return 表达式, 例如: return 0" as Ptr)
+                    sm_err(n)
+                SM_HASRET = save_hr
+                SC_CUR = save_scope
+                SM_INFN = save_inf
+                SM_RETRT = save_rt
+                sm_scope_pop()
+                sm_fn_leave()
+
+    # ---- loop ----
+    else when k == K_LOOP_STMT:
+        SM_LOOPD = SM_LOOPD + 1
+        sm_borrow_clear()
+        sm_moved_clear()
+        let lscope: I32 = sm_scope_push()
+        let lsave: I32 = SC_CUR
+        SC_CUR = lscope
+        when nc > 0:
+            sm_check_stmt(nd_child(n, 0))
+        SC_CUR = lsave
+        sm_scope_pop()
+        SM_LOOPD = SM_LOOPD - 1
+
+    else when k == K_BREAK_STMT:
+        when SM_LOOPD <= 0:
+            sm_body_reset()
+            sm_b_s("[E0008] break语句必须在循环内部使用 改法: 将 break 移到 loop 块内部, 或改用 return 退出函数" as Ptr)
+            sm_err(n)
+
+    else when k == K_CONTINUE_STMT:
+        when SM_LOOPD <= 0:
+            sm_body_reset()
+            sm_b_s("[E0009] continue语句必须在循环内部使用 改法: 将 continue 移到 loop 块内部, 或改用 break 跳出当前迭代" as Ptr)
+            sm_err(n)
+
+    # ---- return ----
+    else when k == K_RETURN_STMT:
+        SM_HASRET = 1
+        when SM_INFN == 0:
+            sm_body_reset()
+            sm_b_s("[E0010] return语句必须在函数内部使用 改法: 将 return 移到 fn 定义块内部, 或改用 break 退出循环" as Ptr)
+            sm_err(n)
+        else when nc > 0:
+            let re0: I32 = nd_child(n, 0)
+            sm_check_expr(re0)
+            let ret_t: Ptr = sm_exprtype(re0)
+            when nd_get(ND_K, re0) == K_TYPE_CAST && nd_get(ND_NC, re0) >= 2:
+                let tt2: I32 = nd_child(re0, 1)
+                when nd_get(ND_K, tt2) == K_TYPE_NAME && sm_streq(sm_nlex(tt2), "Ptr" as Ptr):
+                    let sv: I32 = nd_child(re0, 0)
+                    let st: Ptr = sm_exprtype(sv)
+                    let svk: I32 = nd_get(ND_K, sv)
+                    when sm_isviewop(st) && (svk == K_IDENT_EXPR || svk == K_BORROW_EXPR):
+                        sm_body_reset()
+                        sm_b_s("[E1016] 悬垂返回: 'return " as Ptr)
+                        when svk == K_IDENT_EXPR:
+                            sm_b_s(sm_nlex(sv))
+                        else:
+                            sm_b_s("?" as Ptr)
+                        sm_b_s(" as Ptr' 返回栈上视图 '" as Ptr)
+                        sm_b_s(st)
+                        sm_b_s("' 的地址，调用方读取即悬垂. 改法: 返回堆拷贝 hub_*_clone(" as Ptr)
+                        when svk == K_IDENT_EXPR:
+                            sm_b_s(sm_nlex(sv))
+                        else:
+                            sm_b_s("v" as Ptr)
+                        sm_b_s(")" as Ptr)
+                        sm_err(n)
+            when SM_RETRT != 0 && !sm_streq(SM_RETRT, "Void" as Ptr) && !sm_streq(ret_t, "unknown" as Ptr):
+                let exp_c: Ptr = sm_bstc(SM_RETRT)
+                let act_c: Ptr = sm_bstc(ret_t)
+                when !sm_streq(exp_c, act_c):
+                    when !sm_streq(ret_t, "Ptr" as Ptr) || !sm_strstr(sm_bstc(SM_RETRT), "char*" as Ptr):
+                        sm_body_reset()
+                        sm_b_s("[E1009] 返回类型不匹配: 函数声明返回 " as Ptr)
+                        sm_b_s(SM_RETRT)
+                        sm_b_s(", 但 return 表达式类型为 " as Ptr)
+                        sm_b_s(ret_t)
+                        sm_b_s(". 请使用 'as' 显式转换或修正返回表达式" as Ptr)
+                        sm_err(n)
+        else:
+            when SM_RETRT != 0 && !sm_streq(SM_RETRT, "Void" as Ptr) && !sm_streq(SM_RETRT, "void" as Ptr):
+                sm_body_reset()
+                sm_b_s("函数声明返回类型为 '" as Ptr)
+                sm_b_s(SM_RETRT)
+                sm_b_s("', 但 return 语句没有返回值. 正确写法: return 表达式" as Ptr)
+                sm_err(n)
+
+    # ---- when / trap：每分支独立作用域 ----
+    else when k == K_WHEN_STMT || k == K_TRAP_STMT:
+        let iw: I32 = 0
+        loop:
+            when iw >= nc:
+                break
+            let wscope: I32 = sm_scope_push()
+            let wsave: I32 = SC_CUR
+            SC_CUR = wscope
+            sm_check_stmt(nd_child(n, iw))
+            SC_CUR = wsave
+            sm_scope_pop()
+            iw = iw + 1
+
+    # ---- view 定义：字段/union 收集 → E1020 重叠检查 → 注册 ----
+    else when k == K_VIEW_DECL:
+        when nc >= 1 && nd_get(ND_K, nd_child(n, 0)) == K_IDENT_EXPR:
+            let vvn: Ptr = sm_nlex(nd_child(n, 0))
+            sm_add_sym(vvn, SM_TYPEK, vvn, nd_get(ND_L, n), nd_get(ND_C, n))
+            let vvt: I32 = vt_add(vvn)
+            when vvt >= 0 && nd_get(VT_DECL, vvt) < 0:
+                nd_set(VT_DECL, vvt, n)
+            let entc: I32 = 0
+            let grpc: I32 = 0
+            let iv: I32 = 1
+            loop:
+                when iv >= nc:
+                    break
+                let ch: I32 = nd_child(n, iv)
+                let chk: I32 = nd_get(ND_K, ch)
+                when chk == K_FIELD_DECL:
+                    let fname: Ptr = 0 as Ptr
+                    let ftype: Ptr = "int" as Ptr
+                    let foff: I32 = 0
+                    let fconst: I32 = 0
+                    let jv: I32 = 0
+                    let chc: I32 = nd_get(ND_NC, ch)
+                    loop:
+                        when jv >= chc:
+                            break
+                        let cc2: I32 = nd_child(ch, jv)
+                        let cc2k: I32 = nd_get(ND_K, cc2)
+                        when cc2k == K_IDENT_EXPR:
+                            fname = sm_nlex(cc2)
+                        else when cc2k == K_TYPE_NAME:
+                            ftype = sm_nlex(cc2)
+                        else when cc2k == K_TYPE_FN:
+                            ftype = sm_dup(sm_canon(cc2))
+                        else when cc2k == K_CONST_MARK:
+                            fconst = 1
+                        else when cc2k == K_LITERAL_EXPR && nd_get(ND_TT, cc2) == T_INTEGER:
+                            foff = sm_lex_uval(cc2) as I32
+                        jv = jv + 1
+                    when fname != 0:
+                        when sm_streq(ftype, "Void" as Ptr) || sm_streq(ftype, "Args" as Ptr):
+                            sm_body_reset()
+                            sm_b_s("view 字段 '" as Ptr)
+                            sm_b_s(fname)
+                            sm_b_s("' 不能使用类型 '" as Ptr)
+                            sm_b_s(ftype)
+                            sm_b_s("' 作为字段类型" as Ptr)
+                            sm_err(ch)
+                            ftype = "int" as Ptr
+                        let fsz: I32 = 8
+                        when !sm_isfn(ftype):
+                            fsz = sm_vtsz(ftype)
+                        when fsz <= 0:
+                            sm_body_reset()
+                            sm_b_s("view 字段 '" as Ptr)
+                            sm_b_s(fname)
+                            sm_b_s("' 类型 '" as Ptr)
+                            sm_b_s(ftype)
+                            sm_b_s("' 大小未知" as Ptr)
+                            sm_err(ch)
+                            fsz = 4
+                        when entc < 128:
+                            sm_ix_set(SM_VE_N, entc, ch)
+                            sm_us(SM_VE_NM, entc, fname)
+                            sm_us(SM_VE_TY, entc, ftype)
+                            ptr_write_i32(ptr_add(SM_VE_OFF, entc as I32 * 4), foff)
+                            ptr_write_i32(ptr_add(SM_VE_SZ, entc as I32 * 4), fsz)
+                            ptr_write_i32(ptr_add(SM_VE_CK, entc as I32 * 4), fconst)
+                            ptr_write_i32(ptr_add(SM_VE_GID, entc as I32 * 4), 0)
+                            entc = entc + 1
+                else when chk == K_UNION_BLOCK:
+                    let base: I32 = -1
+                    let ubc: I32 = nd_get(ND_NC, ch)
+                    when ubc >= 1 && nd_get(ND_K, nd_child(ch, 0)) == K_LITERAL_EXPR && nd_get(ND_TT, nd_child(ch, 0)) == T_INTEGER:
+                        base = sm_lex_uval(nd_child(ch, 0)) as I32
+                    when base < 0:
+                        sm_body_reset()
+                        sm_b_s("[E0004] union 组必须声明起始偏移: union @ N:" as Ptr)
+                        sm_err(ch)
+                    else when grpc < 16:
+                        ptr_write_i32(ptr_add(SM_VG_BASE, grpc as I32 * 4), base)
+                        ptr_write_i32(ptr_add(SM_VG_SZ, grpc as I32 * 4), 0)
+                        let mc: I32 = 0
+                        let jm: I32 = 1
+                        loop:
+                            when jm >= ubc:
+                                break
+                            let m: I32 = nd_child(ch, jm)
+                            when nd_get(ND_K, m) == K_FIELD_DECL:
+                                let mfname: Ptr = 0 as Ptr
+                                let mftype: Ptr = "int" as Ptr
+                                let kk: I32 = 0
+                                let mnc: I32 = nd_get(ND_NC, m)
+                                loop:
+                                    when kk >= mnc:
+                                        break
+                                    let cm: I32 = nd_child(m, kk)
+                                    let cmk: I32 = nd_get(ND_K, cm)
+                                    when cmk == K_IDENT_EXPR:
+                                        mfname = sm_nlex(cm)
+                                    else when cmk == K_TYPE_NAME:
+                                        mftype = sm_nlex(cm)
+                                    else when cmk == K_TYPE_FN:
+                                        mftype = sm_dup(sm_canon(cm))
+                                    kk = kk + 1
+                                when mfname != 0:
+                                    when sm_streq(mftype, "Void" as Ptr) || sm_streq(mftype, "Args" as Ptr):
+                                        sm_body_reset()
+                                        sm_b_s("union 成员 '" as Ptr)
+                                        sm_b_s(mfname)
+                                        sm_b_s("' 不能使用类型 '" as Ptr)
+                                        sm_b_s(mftype)
+                                        sm_b_s("'" as Ptr)
+                                        sm_err(m)
+                                        mftype = "int" as Ptr
+                                    let msz: I32 = 8
+                                    when !sm_isfn(mftype):
+                                        msz = sm_vtsz(mftype)
+                                    when msz <= 0:
+                                        sm_body_reset()
+                                        sm_b_s("union 成员 '" as Ptr)
+                                        sm_b_s(mfname)
+                                        sm_b_s("' 类型 '" as Ptr)
+                                        sm_b_s(mftype)
+                                        sm_b_s("' 大小未知" as Ptr)
+                                        sm_err(m)
+                                        msz = 4
+                                    let gsz0: I32 = ptr_read_i32(ptr_add(SM_VG_SZ, grpc as I32 * 4))
+                                    when msz > gsz0:
+                                        ptr_write_i32(ptr_add(SM_VG_SZ, grpc as I32 * 4), msz)
+                                    when entc < 128:
+                                        sm_ix_set(SM_VE_N, entc, m)
+                                        sm_us(SM_VE_NM, entc, mfname)
+                                        sm_us(SM_VE_TY, entc, mftype)
+                                        ptr_write_i32(ptr_add(SM_VE_OFF, entc as I32 * 4), base)
+                                        ptr_write_i32(ptr_add(SM_VE_SZ, entc as I32 * 4), msz)
+                                        ptr_write_i32(ptr_add(SM_VE_CK, entc as I32 * 4), 0)
+                                        ptr_write_i32(ptr_add(SM_VE_GID, entc as I32 * 4), grpc + 1)
+                                        entc = entc + 1
+                                        mc = mc + 1
+                            jm = jm + 1
+                        when mc == 0:
+                            ptr_write_i32(ptr_add(SM_VG_SZ, grpc as I32 * 4), 0)
+                        grpc = grpc + 1
+                iv = iv + 1
+            let oa: I32 = 0
+            loop:
+                when oa >= entc:
+                    break
+                let agid: I32 = ptr_read_i32(ptr_add(SM_VE_GID, oa as I32 * 4))
+                let abase: I32 = ptr_read_i32(ptr_add(SM_VE_OFF, oa as I32 * 4))
+                let asz: I32 = ptr_read_i32(ptr_add(SM_VE_SZ, oa as I32 * 4))
+                when agid != 0:
+                    abase = ptr_read_i32(ptr_add(SM_VG_BASE, (agid - 1) as I32 * 4))
+                    asz = ptr_read_i32(ptr_add(SM_VG_SZ, (agid - 1) as I32 * 4))
+                let hit: Bool = false
+                let ob: I32 = 0
+                loop:
+                    when ob >= oa || hit:
+                        break
+                    let bgid: I32 = ptr_read_i32(ptr_add(SM_VE_GID, ob as I32 * 4))
+                    when !(agid != 0 && agid == bgid):
+                        let bbase: I32 = ptr_read_i32(ptr_add(SM_VE_OFF, ob as I32 * 4))
+                        let bsz: I32 = ptr_read_i32(ptr_add(SM_VE_SZ, ob as I32 * 4))
+                        when bgid != 0:
+                            bbase = ptr_read_i32(ptr_add(SM_VG_BASE, (bgid - 1) as I32 * 4))
+                            bsz = ptr_read_i32(ptr_add(SM_VG_SZ, (bgid - 1) as I32 * 4))
+                        when abase < bbase + bsz && bbase < abase + asz:
+                            let nda: I32 = sm_ix_get(SM_VE_N, oa)
+                            sm_body_reset()
+                            sm_b_s("[E1020] 字段 '" as Ptr)
+                            sm_b_s(sm_ug(SM_VE_NM, oa))
+                            sm_b_s("' [" as Ptr)
+                            sm_b_i(abase as I64)
+                            sm_b_s(",")
+                            sm_b_i((abase + asz) as I64)
+                            sm_b_s(") 与 '" as Ptr)
+                            sm_b_s(sm_ug(SM_VE_NM, ob))
+                            sm_b_s("' [" as Ptr)
+                            sm_b_i(bbase as I64)
+                            sm_b_s(",")
+                            sm_b_i((bbase + bsz) as I64)
+                            sm_b_s(") 区间重叠: 重叠布局必须声明为 union @ N 字段组 (规范 §7.6)" as Ptr)
+                            sm_err(nda)
+                            hit = true
+                    ob = ob + 1
+                oa = oa + 1
+            let ra: I32 = 0
+            loop:
+                when ra >= entc:
+                    break
+                when nd_get(VT_FC, vvt) < SM_VFCAP:
+                    let fi2: I32 = vvt * SM_VFCAP + nd_get(VT_FC, vvt)
+                    nd_set(VT_FC, vvt, nd_get(VT_FC, vvt) + 1)
+                    sm_us(VF_NAME, fi2, sm_dup(sm_ug(SM_VE_NM, ra)))
+                    sm_us(VF_TYPE, fi2, sm_dup(sm_ug(SM_VE_TY, ra)))
+                    nd_set(VF_OFF, fi2, ptr_read_i32(ptr_add(SM_VE_OFF, ra as I32 * 4)))
+                    nd_set(VF_CONST, fi2, ptr_read_i32(ptr_add(SM_VE_CK, ra as I32 * 4)))
+                    let rgid: I32 = ptr_read_i32(ptr_add(SM_VE_GID, ra as I32 * 4))
+                    nd_set(VF_UNION, fi2, rgid)
+                    let endv: I32 = ptr_read_i32(ptr_add(SM_VE_OFF, ra as I32 * 4)) + ptr_read_i32(ptr_add(SM_VE_SZ, ra as I32 * 4))
+                    when rgid != 0:
+                        endv = ptr_read_i32(ptr_add(SM_VG_BASE, (rgid - 1) as I32 * 4)) + ptr_read_i32(ptr_add(SM_VG_SZ, (rgid - 1) as I32 * 4))
+                    when endv > nd_get(VT_SIZE, vvt):
+                        nd_set(VT_SIZE, vvt, endv)
+                ra = ra + 1
+
+    # ---- 表达式族：check_expr 已递归，不再重走 ----
+    else when k == K_BINARY_EXPR || k == K_LITERAL_EXPR || k == K_CALL_EXPR || k == K_BORROW_EXPR || k == K_TYPE_CAST || k == K_UNARY_EXPR || k == K_SIZEOF || k == K_OFFSET_OF:
+        sm_check_expr(n)
+
+    else when k == K_IDENT_EXPR:
+        sm_check_expr(n)
+        let idis: I32 = 0
+        loop:
+            when idis >= nc:
+                break
+            sm_check_stmt(nd_child(n, idis))
+            idis = idis + 1
+
+    else when k == K_FIELD_ACCESS || k == K_DEREF_EXPR || k == K_VIEW_CONSTRUCT:
+        sm_check_expr(n)
+
+    # ---- 字段/参数声明：不检查名字节点 ----
+    else when k == K_FIELD_DECL || k == K_PARAM:
+        let fps: I32 = 0
+        loop:
+            when fps >= nc:
+                break
+            when nd_get(ND_K, nd_child(n, fps)) != K_IDENT_EXPR:
+                sm_check_stmt(nd_child(n, fps))
+            fps = fps + 1
+
+    # ---- 块：不可达检查 + 逐条 ----
+    else when k == K_BLOCK:
+        sm_check_unreachable(n)
+        let bs2: I32 = 0
+        loop:
+            when bs2 >= nc:
+                break
+            sm_check_stmt(nd_child(n, bs2))
+            bs2 = bs2 + 1
+
+    # ---- static_assert ----
+    else when k == K_STATIC_ASSERT:
+        when nc >= 1:
+            sm_check_expr(nd_child(n, 0))
+            when sm_streq(sm_exprtype(nd_child(n, 0)), "unknown" as Ptr):
+                sm_body_reset()
+                sm_b_s("static_assert: condition must be a compile-time constant expression" as Ptr)
+                sm_err(n)
+        else:
+            sm_body_reset()
+            sm_b_s("static_assert: missing condition" as Ptr)
+            sm_err(n)
+
+    # ---- default：遍历全部子节点 ----
+    else:
+        let dd: I32 = 0
+        loop:
+            when dd >= nc:
+                break
+            sm_check_stmt(nd_child(n, dd))
+            dd = dd + 1
+
+# ----------------------------------------------------------------
+# 十一、check_unreachable 与 view 声明暂存表
+# ----------------------------------------------------------------
+
+let SM_VE_N: Ptr = 0 as Ptr      # VEnt[128]：声明节点 / 名 / 类型 / 偏移 / 大小 / const / 组号
+let SM_VE_NM: Ptr = 0 as Ptr
+let SM_VE_TY: Ptr = 0 as Ptr
+let SM_VE_OFF: Ptr = 0 as Ptr
+let SM_VE_SZ: Ptr = 0 as Ptr
+let SM_VE_CK: Ptr = 0 as Ptr
+let SM_VE_GID: Ptr = 0 as Ptr
+let SM_VG_BASE: Ptr = 0 as Ptr   # grps[16]
+let SM_VG_SZ: Ptr = 0 as Ptr
+
+fn sm_ve_init() -> Void:
+    SM_VE_N = ptr_calloc(128, 4)
+    SM_VE_NM = ptr_calloc(128, 8)
+    SM_VE_TY = ptr_calloc(128, 8)
+    SM_VE_OFF = ptr_calloc(128, 4)
+    SM_VE_SZ = ptr_calloc(128, 4)
+    SM_VE_CK = ptr_calloc(128, 4)
+    SM_VE_GID = ptr_calloc(128, 4)
+    SM_VG_BASE = ptr_calloc(16, 4)
+    SM_VG_SZ = ptr_calloc(16, 4)
+
+fn sm_check_unreachable(block: I32) -> Void:
+    when block < 0 || nd_get(ND_K, block) != K_BLOCK:
+        return
+    let term: I32 = -1
+    let i: I32 = 0
+    let bc: I32 = nd_get(ND_NC, block)
+    loop:
+        when i >= bc:
+            break
+        let s: I32 = nd_child(block, i)
+        when term != -1 && s >= 0:
+            sm_body_reset()
+            sm_b_s("[E0015] 不可达代码: 此语句位于 " as Ptr)
+            when term == K_RETURN_STMT:
+                sm_b_s("return" as Ptr)
+            else:
+                sm_b_s("break/continue" as Ptr)
+            sm_b_s(" 之后, 永远不会执行" as Ptr)
+            sm_err(s)
+        when s >= 0 && (nd_get(ND_K, s) == K_RETURN_STMT || nd_get(ND_K, s) == K_BREAK_STMT || nd_get(ND_K, s) == K_CONTINUE_STMT):
+            term = nd_get(ND_K, s)
+        i = i + 1
+
+# ----------------------------------------------------------------
+# 十二、semantic_check 驱动（对应 C semantic_check）
+# ----------------------------------------------------------------
+
+fn sm_semantic_check(prog: I32) -> Void:
+    sm_scope_push()
+    sm_add_sym("int" as Ptr, SM_TYPEK, "int" as Ptr, 0, 0)
+    sm_add_sym("float" as Ptr, SM_TYPEK, "float" as Ptr, 0, 0)
+    sm_add_sym("string" as Ptr, SM_TYPEK, "string" as Ptr, 0, 0)
+    sm_add_sym("bool" as Ptr, SM_TYPEK, "bool" as Ptr, 0, 0)
+    sm_add_sym("I8" as Ptr, SM_TYPEK, "I8" as Ptr, 0, 0)
+    sm_add_sym("I16" as Ptr, SM_TYPEK, "I16" as Ptr, 0, 0)
+    sm_add_sym("I32" as Ptr, SM_TYPEK, "I32" as Ptr, 0, 0)
+    sm_add_sym("I64" as Ptr, SM_TYPEK, "I64" as Ptr, 0, 0)
+    sm_add_sym("U8" as Ptr, SM_TYPEK, "U8" as Ptr, 0, 0)
+    sm_add_sym("U16" as Ptr, SM_TYPEK, "U16" as Ptr, 0, 0)
+    sm_add_sym("U32" as Ptr, SM_TYPEK, "U32" as Ptr, 0, 0)
+    sm_add_sym("U64" as Ptr, SM_TYPEK, "U64" as Ptr, 0, 0)
+    sm_add_sym("F32" as Ptr, SM_TYPEK, "F32" as Ptr, 0, 0)
+    sm_add_sym("F64" as Ptr, SM_TYPEK, "F64" as Ptr, 0, 0)
+    sm_add_sym("Bool" as Ptr, SM_TYPEK, "Bool" as Ptr, 0, 0)
+    sm_add_sym("Ptr" as Ptr, SM_TYPEK, "Ptr" as Ptr, 0, 0)
+    sm_add_sym("Void" as Ptr, SM_TYPEK, "Void" as Ptr, 0, 0)
+    sm_add_sym("Args" as Ptr, SM_TYPEK, "Args" as Ptr, 0, 0)
+    when prog < 0 || nd_get(ND_K, prog) != K_PROGRAM:
+        return
+    let pc: I32 = nd_get(ND_NC, prog)
+    let i: I32 = 0
+    loop:
+        when i >= pc:
+            break
+        let n: I32 = nd_child(prog, i)
+        when n >= 0 && nd_get(ND_K, n) == K_FN_DECL && nd_get(ND_NC, n) >= 1:
+            let nn: I32 = nd_child(n, 0)
+            when nd_get(ND_K, nn) == K_IDENT_EXPR:
+                let ffn: Ptr = sm_nlex(nn)
+                let frt: Ptr = "void" as Ptr
+                let j: I32 = 1
+                loop:
+                    when j >= nd_get(ND_NC, n):
+                        break
+                    when nd_get(ND_K, nd_child(n, j)) == K_TYPE_NAME:
+                        frt = sm_nlex(nd_child(n, j))
+                        j = nd_get(ND_NC, n)
+                    j = j + 1
+                when sm_find_sym(ffn) < 0:
+                    sm_add_sym(ffn, SM_FN, frt, nd_get(ND_L, n), nd_get(ND_C, n))
+                    let fs: I32 = sm_find_sym(ffn)
+                    when fs >= 0:
+                        sm_us(SYM_RT, fs, sm_dup(frt))
+                        nd_set(SYM_LINE, fs, nd_get(ND_L, n))
+                        nd_set(SYM_COL, fs, nd_get(ND_C, n))
+                        let fpc: I32 = 0
+                        let j2: I32 = 1
+                        loop:
+                            when j2 >= nd_get(ND_NC, n):
+                                break
+                            when nd_get(ND_K, nd_child(n, j2)) == K_PARAM:
+                                fpc = fpc + 1
+                            j2 = j2 + 1
+                        when fpc > 0:
+                            let fpt: Ptr = sm_palloc(fpc * 8)
+                            let idx: I32 = 0
+                            let j3: I32 = 1
+                            loop:
+                                when j3 >= nd_get(ND_NC, n):
+                                    break
+                                when idx >= fpc:
+                                    break
+                                let pz: I32 = nd_child(n, j3)
+                                when nd_get(ND_K, pz) == K_PARAM:
+                                    let pp: Ptr = "Ptr" as Ptr
+                                    let k2: I32 = 0
+                                    loop:
+                                        when k2 >= nd_get(ND_NC, pz):
+                                            break
+                                        when nd_get(ND_K, nd_child(pz, k2)) == K_TYPE_NAME:
+                                            pp = sm_nlex(nd_child(pz, k2))
+                                            k2 = nd_get(ND_NC, pz)
+                                        k2 = k2 + 1
+                                    ptr_write_u64(ptr_add(fpt, idx as I32 * 8), sm_dup(pp) as U64)
+                                    idx = idx + 1
+                                j3 = j3 + 1
+                            nd_set(SYM_PC, fs, fpc)
+                            sm_us(SYM_PT, fs, fpt)
+        i = i + 1
+    when nd_get(ND_K, prog) == K_PROGRAM:
+        let remaining: I32 = 0
+        loop:
+            remaining = 0
+            let reg_round: I32 = 0
+            let v1: I32 = 0
+            loop:
+                when v1 >= pc:
+                    break
+                let c1: I32 = nd_child(prog, v1)
+                when c1 >= 0 && nd_get(ND_K, c1) == K_VIEW_DECL:
+                    let vn: Ptr = 0 as Ptr
+                    when nd_get(ND_NC, c1) >= 1 && nd_get(ND_K, nd_child(c1, 0)) == K_IDENT_EXPR:
+                        vn = sm_nlex(nd_child(c1, 0))
+                    when vn != 0:
+                        let ex: I32 = vt_find(vn)
+                        when ex >= 0 && nd_get(VT_FC, ex) > 0:
+                            when nd_get(VT_DECL, ex) >= 0 && nd_get(VT_DECL, ex) != c1:
+                                let dn: I32 = nd_get(VT_DECL, ex)
+                                sm_body_reset()
+                                sm_b_s("[E0003] 视图 '" as Ptr)
+                                sm_b_s(vn)
+                                sm_b_s("' 重复定义 (首个定义位于 " as Ptr)
+                                let dfp: Ptr = sm_fpath(nd_get(ND_F, dn))
+                                when dfp != 0:
+                                    sm_b_s(dfp)
+                                else:
+                                    sm_b_s("?" as Ptr)
+                                sm_b_s(":")
+                                sm_b_i(nd_get(ND_L, dn) as I64)
+                                sm_b_s("). 改法: 检索确认后删除或重命名其一" as Ptr)
+                                sm_err(c1)
+                        else:
+                            let deps_ok: Bool = true
+                            let fi: I32 = 1
+                            loop:
+                                when fi >= nd_get(ND_NC, c1):
+                                    break
+                                when !deps_ok:
+                                    break
+                                let fd: I32 = nd_child(c1, fi)
+                                when nd_get(ND_K, fd) == K_FIELD_DECL:
+                                    let fj: I32 = 0
+                                    loop:
+                                        when fj >= nd_get(ND_NC, fd):
+                                            break
+                                        let fc: I32 = nd_child(fd, fj)
+                                        when nd_get(ND_K, fc) == K_TYPE_NAME:
+                                            when sm_vtsz(sm_nlex(fc)) < 0:
+                                                deps_ok = false
+                                                fj = nd_get(ND_NC, fd)
+                                        fj = fj + 1
+                                fi = fi + 1
+                            when deps_ok:
+                                sm_check_stmt(c1)
+                                reg_round = reg_round + 1
+                            else:
+                                remaining = remaining + 1
+                v1 = v1 + 1
+            when reg_round == 0:
+                remaining = 0
+            when remaining <= 0:
+                break
+        let p2: I32 = 0
+        loop:
+            when p2 >= pc:
+                break
+            let c2: I32 = nd_child(prog, p2)
+            when c2 >= 0 && nd_get(ND_K, c2) != K_VIEW_DECL:
+                sm_check_stmt(c2)
+            p2 = p2 + 1
+    else:
+        sm_check_stmt(prog)
+
+# ----------------------------------------------------------------
+# 十三、导入合并 / 重排 / 分段解析（对应 C merge_imports + reorder_program）
+# ----------------------------------------------------------------
+
+const SM_VISCAP = 256
+let SM_VIS: Ptr = 0 as Ptr
+let SM_VISN: I32 = 0
+let SM_MRES: I32 = 0
+let SM_ABUF: Ptr = 0 as Ptr       # prefixed[1025]
+
+fn sm_vis_contains(p: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= SM_VISN:
+            return false
+        when sm_streq(ptr_read_u64(ptr_add(SM_VIS, i as I32 * 8)) as Ptr, p):
+            return true
+        i = i + 1
+    return false
+
+fn sm_vis_add(p: Ptr) -> Void:
+    when SM_VISN < SM_VISCAP:
+        ptr_write_u64(ptr_add(SM_VIS, SM_VISN as I32 * 8), sm_dup(p) as U64)
+        SM_VISN = SM_VISN + 1
+
+# 路径目录部分（无 '/' → 0）
+fn sm_dirof(path: Ptr) -> Ptr:
+    when path == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(path)
+    let i: I32 = n
+    loop:
+        when i <= 0:
+            return 0 as Ptr
+        i = i - 1
+        when sm_ch(path, i) == 47:
+            let p: Ptr = SM_SCR
+            let j: I32 = 0
+            loop:
+                when j >= i:
+                    break
+                ptr_write_u8(ptr_add(p, j), sm_ch(path, j) as U8)
+                j = j + 1
+            ptr_write_u8(ptr_add(p, j), 0 as U8)
+            when j == 0:
+                return "/" as Ptr
+            return p
+    return 0 as Ptr
+
+# A + "/" + B → SM_SCR2（8200 截断近似 cap 4096）
+fn sm_join(a: Ptr, b: Ptr) -> Ptr:
+    let p: I32 = 0
+    when a != 0 && hub_strlen(a) > 0:
+        let i: I32 = 0
+        loop:
+            when sm_ch(a, i) == 0:
+                break
+            when p >= 4090:
+                break
+            ptr_write_u8(ptr_add(SM_SCR2, p), sm_ch(a, i) as U8)
+            p = p + 1
+            i = i + 1
+        ptr_write_u8(ptr_add(SM_SCR2, p), 47 as U8)
+        p = p + 1
+    when b != 0:
+        let j: I32 = 0
+        loop:
+            when sm_ch(b, j) == 0:
+                break
+            when p >= 4090:
+                break
+            ptr_write_u8(ptr_add(SM_SCR2, p), sm_ch(b, j) as U8)
+            p = p + 1
+            j = j + 1
+    ptr_write_u8(ptr_add(SM_SCR2, p), 0 as U8)
+    return SM_SCR2
+
+fn sm_exists(p: Ptr) -> Bool:
+    when p == 0:
+        return false
+    return hub_file_exists(p)
+
+# 相对引用文件目录 → 主文件目录 → cwd → lib/
+fn sm_resolve(importer: Ptr, base_dir: Ptr, path: Ptr) -> Ptr:
+    # 次序即契约： importer 目录 → 主文件目录 → cwd → lib/ 与 bscc 逐字节一致;
+    # root 兜底排最后（bscc 无此候选）, 只在 bscc 必然报"找不到导入文件"时生效,
+    # 供 bshost/bslsp 从任意 cwd 编译。若排在 cwd 前, 同一导入会解析成
+    # 绝对路径而与 bscc 的诊断文本分叉。
+    let idir: Ptr = sm_dirof(importer)
+    when idir != 0:
+        let cand: Ptr = sm_dup(sm_join(idir, path))
+        when sm_exists(cand):
+            return cand
+    when base_dir != 0 && hub_strlen(base_dir) > 0:
+        let cand2: Ptr = sm_join(base_dir, path)
+        when sm_exists(cand2):
+            return sm_dup(cand2)
+    when sm_exists(path):
+        return sm_dup(path)
+    let cand3: Ptr = sm_join("lib" as Ptr, path)
+    when sm_exists(cand3):
+        return sm_dup(cand3)
+    when SM_IMP_ROOT != 0 && hub_strlen(SM_IMP_ROOT) > 0:
+        let candr: Ptr = sm_join(SM_IMP_ROOT, path)
+        when sm_exists(candr):
+            return sm_dup(candr)
+    return 0 as Ptr
+
+# 解析当前段（[P, segend)）为一个导入单元程序节点
+fn sm_parse_seg(segend: I32) -> I32:
+    TA_LIM = segend
+    let prog: I32 = parse_import_unit()
+    TA_LIM = 0
+    return prog
+
+fn sm_merge_imports(prog: I32, base_dir: Ptr) -> Void:
+    SM_MRES = 0
+    when prog < 0:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= nd_get(ND_NC, prog):
+            break
+        let imp: I32 = nd_child(prog, i)
+        when imp >= 0 && nd_get(ND_K, imp) == K_IMPORT && nd_get(ND_NC, imp) >= 1 && nd_get(ND_K, nd_child(imp, 0)) == K_LITERAL_EXPR:
+            let path: Ptr = sm_nlex(nd_child(imp, 0))
+            let full: Ptr = sm_resolve(sm_fpath(nd_get(ND_F, imp)), base_dir, path)
+            when full == 0:
+                sm_body_reset()
+                sm_b_s("找不到导入文件: " as Ptr)
+                sm_b_s(path)
+                sm_err_withctx(nd_get(ND_L, imp), nd_get(ND_C, imp), 0)
+                SM_MRES = -1
+            else when !sm_vis_contains(full):
+                let fidx: I32 = -1
+                let start: I32 = lex_all(full)
+                when start < 0:
+                    sm_body_reset()
+                    sm_b_s("无法读取导入文件: " as Ptr)
+                    sm_b_s(full)
+                    sm_err_withctx(nd_get(ND_L, imp), nd_get(ND_C, imp), 0)
+                    SM_MRES = -1
+                else:
+                    fidx = sm_file_reg(full)
+                    TA_CURF = fidx
+                    P = start
+                    let snap: I32 = TK_ERRS
+                    let imp_prog: I32 = sm_parse_seg(TA_N)
+                    when TK_ERRS > snap:
+                        SM_MRES = -1
+                    let nimp: I32 = nd_get(ND_NC, imp_prog)
+                    when nimp > 0:
+                        let alias: Ptr = 0 as Ptr
+                        when nd_get(ND_NC, imp) >= 2 && nd_get(ND_K, nd_child(imp, 1)) == K_IDENT_EXPR:
+                            alias = sm_nlex(nd_child(imp, 1))
+                        when alias != 0:
+                            let j: I32 = 0
+                            loop:
+                                when j >= nimp:
+                                    break
+                                let child: I32 = nd_child(imp_prog, j)
+                                when child >= 0 && nd_get(ND_NC, child) > 0:
+                                    let namec: I32 = nd_child(child, 0)
+                                    when nd_get(ND_K, namec) == K_IDENT_EXPR && sm_nlex(namec) != 0:
+                                        sm_cp(SM_ABUF, alias)
+                                        let al: I32 = hub_strlen(SM_ABUF)
+                                        ptr_write_u8(ptr_add(SM_ABUF, al), 95 as U8)
+                                        sm_cp2(SM_ABUF, al + 1, sm_nlex(namec), 1024 - al - 1)
+                                        nd_lex_set(namec, SM_ABUF)
+                                j = j + 1
+                        let j2: I32 = 0
+                        loop:
+                            when j2 >= nimp:
+                                break
+                            let c2: I32 = nd_child(imp_prog, j2)
+                            when c2 >= 0:
+                                add_child(prog, c2)
+                            j2 = j2 + 1
+                    i = i - 1
+                sm_vis_add(full)
+        i = i + 1
+
+# sm_cp2: 将 src 至多 n 字节拷入 dst+off 并 NUL 结尾
+fn sm_cp2(dst: Ptr, off: I32, src: Ptr, n: I32) -> Void:
+    let i: I32 = 0
+    loop:
+        when src == 0 || sm_ch(src, i) == 0:
+            break
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(dst, off + i), sm_ch(src, i) as U8)
+        i = i + 1
+    ptr_write_u8(ptr_add(dst, off + i), 0 as U8)
+
+# 五遍稳定重排：view/extern/const → let → fn(非 main) → fn(main) → 其余
+fn sm_reorder(prog: I32) -> Void:
+    when prog < 0 || nd_get(ND_K, prog) != K_PROGRAM:
+        return
+    let pc: I32 = nd_get(ND_NC, prog)
+    when pc <= 1:
+        return
+    let tmp: Ptr = ptr_calloc(pc as U64, 4)
+    let w: I32 = 0
+    let is_main: Ptr = 0 as Ptr
+    let pass: I32 = 0
+    loop:
+        when pass >= 5:
+            break
+        let i: I32 = 0
+        loop:
+            when i >= pc:
+                break
+            let n: I32 = nd_child(prog, i)
+            when n >= 0:
+                let nk: I32 = nd_get(ND_K, n)
+                let take: Bool = false
+                when pass == 0:
+                    take = nk == K_VIEW_DECL || nk == K_EXTERN || nk == K_CONST_DECL
+                else when pass == 1:
+                    take = nk == K_LET_STMT
+                else when pass == 2 || pass == 3:
+                    when nk == K_FN_DECL:
+                        let mainf: Bool = false
+                        when nd_get(ND_NC, n) >= 1 && nd_get(ND_K, nd_child(n, 0)) == K_IDENT_EXPR:
+                            mainf = sm_streq(sm_nlex(nd_child(n, 0)), "main" as Ptr)
+                        when pass == 2:
+                            take = !mainf
+                        else:
+                            take = mainf
+                else:
+                    take = nk != K_VIEW_DECL && nk != K_EXTERN && nk != K_CONST_DECL && nk != K_LET_STMT && nk != K_FN_DECL
+                when take:
+                    ptr_write_i32(ptr_add(tmp, w as I32 * 4), n)
+                    w = w + 1
+            i = i + 1
+        pass = pass + 1
+    let h: I32 = -1
+    let t: I32 = -1
+    nd_set(ND_NC, prog, w)
+    let j: I32 = 0
+    loop:
+        when j >= w:
+            break
+        let cn: I32 = ptr_read_i32(ptr_add(tmp, j as I32 * 4))
+        nd_set(ND_NS, cn, -1)
+        when t >= 0:
+            nd_set(ND_NS, t, cn)
+        else:
+            h = cn
+        t = cn
+        j = j + 1
+    nd_set(ND_HD, prog, h)
+    nd_set(ND_TL, prog, t)
+    ptr_free(tmp)
+
+
+# ----------------------------------------------------------------
+# 报告驱动：BSSEMA_IN/BSSEMA_ROOT 环境读取 + 编译 + stderr 错误打印
+# ----------------------------------------------------------------
+
+fn sm_parse_file(path: Ptr) -> I32:
+    let start: I32 = lex_all(path)
+    when start < 0:
+        # 读取失败（文件不存在/非普通文件）时词法层不产出诊断, 但 bscc 会按
+        # "path:0:0: 无法读取文件: path" 计一条错误; 缺了它管道只报"语义未清",
+        # 用户看不到原因。词法错误自带诊断, 故仅在零诊断时补。
+        when SM_ERN == 0:
+            sm_body_reset()
+            sm_b_s("无法读取文件: " as Ptr)
+            sm_b_s(path)
+            sm_err_at(0, 0)
+        return -1
+    let fidx: I32 = sm_file_reg(path)
+    TA_CURF = fidx
+    P = start
+    return parse_program()
+
+# 字符串源解析：path 仅作诊断显示名，源文文本走词法（错误上下文行可定位）
+fn sm_parse_text(path: Ptr, text: Ptr) -> I32:
+    let start: I32 = lex_all_text(text)
+    when start < 0:
+        return -1
+    let fidx: I32 = sm_file_reg(path)
+    TA_CURF = fidx
+    P = start
+    return parse_program()
+
+# sm_compile 产出的程序节点（-1 = 无）；codegen 驱动复用
+let SM_AST: I32 = -1
+
+fn sm_compile(main_path: Ptr, root: Ptr) -> I32:
+    return sm_compile_core(main_path, root, 0 as Ptr)
+
+# 字符串源编译入口：main_path 为诊断显示名（runtime/imports 仍按 root 解析文件）
+fn sm_compile_text(main_path: Ptr, text: Ptr, root: Ptr) -> I32:
+    return sm_compile_core(main_path, root, text)
+
+fn sm_compile_core(main_path: Ptr, root: Ptr, text: Ptr) -> I32:
+    SM_AST = -1
+    SM_IMP_ROOT = root
+    let f0: I32 = sm_file_reg(main_path)
+    TA_CURF = f0
+    let ast: I32 = -1
+    when text == 0:
+        ast = sm_parse_file(main_path)
+    else:
+        ast = sm_parse_text(main_path, text)
+    when ast < 0:
+        return 1
+    SM_AST = ast
+    let base_dir: Ptr = sm_dirof(main_path)
+    let rt_path: Ptr = sm_join(root, "bootcompiler/runtime.bs" as Ptr)
+    let rts: Ptr = sm_dup(rt_path)
+    when !sm_exists(rts):
+        let pd: Ptr = sm_dup(sm_dirof(root))
+        when pd != 0:
+            rts = sm_dup(sm_join(pd, "bootcompiler/runtime.bs" as Ptr))
+    when sm_exists(rts):
+        let rstart: I32 = lex_all(rts)
+        when rstart >= 0:
+            let rf: I32 = sm_file_reg(rts)
+            TA_CURF = rf
+            P = rstart
+            let snap: I32 = TK_ERRS
+            let snapr: I32 = SM_ERN
+            let rt_prog: I32 = sm_parse_seg(TA_N)
+            TK_ERRS = snap
+            SM_ERN = snapr
+            let nrt: I32 = nd_get(ND_NC, rt_prog)
+            let j: I32 = 0
+            loop:
+                when j >= nrt:
+                    break
+                let rtn: I32 = nd_child(rt_prog, j)
+                when rtn >= 0:
+                    add_child(ast, rtn)
+                j = j + 1
+    sm_merge_imports(ast, base_dir)
+    when SM_MRES != 0:
+        hub_fprintf(hub_stderr(), "⚠️  导入合并出现警告\n" as Ptr)
+    sm_reorder(ast)
+    sm_semantic_check(ast)
+    when SM_ERN > 0:
+        return 1
+    return 0
+
+fn sm_report() -> I32:
+    let inpath: string = hub_getenv("BSSEMA_IN")
+    let root: string = hub_getenv("BSSEMA_ROOT")
+    let ip: Ptr = inpath as Ptr
+    when ip == 0 || hub_strlen(ip) == 0:
+        hub_println("用法: BSSEMA_IN=<file> BSSEMA_ROOT=<repo> bscc L4-domain/compiler/sema.bs --run" as string)
+        return 2
+    sm_init()
+    let rp: Ptr = root as Ptr
+    when rp == 0 || hub_strlen(rp) == 0:
+        rp = "." as Ptr
+    let rc: I32 = sm_compile(ip, sm_dup(rp))
+    when SM_ERN > 0:
+        hub_fprintf(hub_stderr(), "编译错误 (%d):\n" as Ptr, SM_ERN as I32)
+        let i: I32 = 0
+        loop:
+            when i >= SM_ERN:
+                break
+            hub_fprintf(hub_stderr(), "  %s\n" as Ptr, ptr_read_u64(ptr_add(SM_ER, i as I32 * 8)) as Ptr)
+            i = i + 1
+    when rc != 0:
+        return 1
+    return 0

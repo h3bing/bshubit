@@ -1,0 +1,270 @@
+# ================================================================
+# @title: HubRsa — RSA 公钥运算与 PKCS#1 v1.5 填充（只有公钥侧）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 建立在 hub_bn 之上的 RSA 公钥原语：m = c^e mod n、EME-PKCS1-v1_5 加密（填充随机数由调用方给定）、EMSA-PKCS1-v1_5 签名校验（SHA-256/SHA-384 的 DigestInfo）。TLS 1.2 RSA-KX 的 pre-master 加密与 X.509 链验签用的就是这两条，没有第三件事
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, hub_crerr.bs, hub_bn.bs, hub_sha2.bs
+# @ai_keywords: rsa, pkcs1, pkcs#1 v1.5, emsa, emep, digestinfo, 验签, pre-master, rsa_pkcs1_sha384, pubmod, 公钥指数, L4
+# @usage: key = hub_rsa_pub_new(n, nlen, e, elen); hub_rsa_encrypt(key, msg, mlen, ps, out, outcap); rc = hub_rsa_verify(key, SHA2_ALG_384, digest, sig, siglen); hub_rsa_pub_free(key)
+# @complexity: high
+# ================================================================
+#
+# 六条写在这里而不是藏在实现里的判断：
+#
+# 1) **只有公钥**。本层没有私钥指数、没有 CRT、没有解密函数。TLS 1.2 的 RSA-KX 客户端
+#    只把 pre-master *加密* 送出去，X.509 验签只用签发者的公钥 —— 两条路都是 `m = x^e mod n`。
+#    「顺手加个 decrypt」会在 agent 进程里凭空造出一个私钥运算面：既没有私钥可算，
+#    又给 Bleichenbacher 类攻击留了个本地 oracle 的形状。
+# 2) 填充用的随机数**由调用方给**，本层不引 CSPRNG 也不自带任何 RNG。PS 里出现 0x00
+#    一律回 `CR_ERR_ARG`，**不把它换成别的值** —— 替换会破坏「PS 是从均匀分布里采出的
+#    非零字节」这条前提，而 PKCS#1 v1.5 的可鉴别性正建在它上面。丢弃 0 字节重采是
+#    P2f 那一侧 CSPRNG 的责任，循环也归它写。
+# 3) 不做 OAEP、不做 PSS。§十五 钉死的套件只有 `TLS_RSA_WITH_AES_256_GCM_SHA384` 与
+#    rsa_pkcs1_sha256/384 签名；多一条填充路径就是多一整套必须被测到的分支。
+# 4) **失败种类不外泄**：签名填不对、PS 不够长、DigestInfo 前缀不符、摘要不符，
+#    一律合成同一个 `CR_ERR_AUTH(-85)`。调用方（以及任何能看到返回值的远端）拿不到
+#    「差在哪一步」。`-81/-86` 只留给**调用方自己递错了东西**（空指针、sig 长度不等于 k、
+#    未知摘要算法、输出缓冲装不下）—— 那两类是本机编程缺陷，不是对端可触发的。
+# 5) 比较一律累加异或、不提前退出。公钥验签本身没有秘密可泄，把这条纪律写死是为了
+#    让它长在对的手上：P2f 的记录层与 GCM 标签比对要用同一个形状（见 `hub_gcm.bs` 的
+#    `hub_gcm_verify`），那时候早退分支就是真问题。
+# 6) DigestInfo 前缀是**从 openssl 真实签名里解出来再抄进来的定长表**，不写通用
+#    DER 编码器：只有 SHA-256/SHA-384 两条、各 19 字节，编码器只会带来一堆永远测不到的
+#    多位长度分支。真正的 ASN.1 解析属于证书层（P2e），那里才需要通用性。
+#
+# 密钥对象形状与 `hub_bn.bs` 同族：一次分配的自描述缓冲
+# `[0..4)=n 字节数 | [4..8)=e 字节数 | [8..8+nlen)=n | [..)=e`，存的是**大端字节**而不是
+# limb —— limb 只在一次 `pubmod` 内存在。于是密钥对内部表示完全无感（换 limb 宽度不用
+# 重发任何已存密钥），也不会出现「结构体还活着、limb 已被 free」那个窗口。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_bn.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+
+const RSA_HDR = 8
+const RSA_PS_MIN = 8                           # 加密侧 PS 至少 8 字节 ⇒ mlen <= k-11
+const RSA_SIG_PS_MIN = 1                       # 签名侧（EMSA）只要求 >= 1，这里按 k-3-dsz-前缀 现算
+const RSA_DI_BYTES = 19                        # DigestInfo 在摘要之前的字节数（两条算法都一样长）
+
+# openssl 实签 → python 解出 → 抄在这里。**不是凭记忆**：改任何一个字符都要重新解一次签名。
+# sha256: 30 31 30 0d 06 09 608648016503040201 05 00 04 20
+# sha384: 30 41 30 0d 06 09 608648016503040202 05 00 04 30
+const RSA_DI_HEX: Ptr = "3031300d060960864801650304020105000420"
+const RSA_DI384_HEX: Ptr = "3041300d060960864801650304020205000430"
+const RSA_DI_OFF256 = 0
+const RSA_DI_OFF384 = RSA_DI_BYTES
+
+# ----------------------------------------------------------------
+# 一、密钥对象
+# ----------------------------------------------------------------
+fn rsa_nlen(key: Ptr) -> I32:
+    return ptr_read_u32(key) as I32
+
+fn rsa_elen(key: Ptr) -> I32:
+    return ptr_read_u32(ptr_add(key, 4)) as I32
+
+fn rsa_nptr(key: Ptr) -> Ptr:
+    return ptr_add(key, RSA_HDR)
+
+fn rsa_eptr(key: Ptr) -> Ptr:
+    return ptr_add(key, RSA_HDR + rsa_nlen(key))
+
+# 公钥：n、e 都是大端字节。e 为 0 长度或 n 太短（不足 1 字节有效位）直接拒。
+fn hub_rsa_pub_new(n: Ptr, nlen: I32, e: Ptr, elen: I32) -> Ptr:
+    when n == null || e == null:
+        return 0 as Ptr
+    when nlen < 2 || elen < 1 || elen > 8:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1, (RSA_HDR + nlen + elen) as U64)
+    when p == 0:
+        return 0 as Ptr
+    ptr_write_u32(p, nlen as U32)
+    ptr_write_u32(ptr_add(p, 4), elen as U32)
+    ptr_memcpy(rsa_nptr(p), n, nlen as U64)
+    ptr_memcpy(rsa_eptr(p), e, elen as U64)
+    return p
+
+fn hub_rsa_pub_free(key: Ptr):
+    when key == null:
+        return
+    ptr_free(key)
+    return
+
+fn hub_rsa_pub_k(key: Ptr) -> I32:
+    when key == null:
+        return 0
+    return rsa_nlen(key)
+
+# 模数的位长（0x00 前导要跳过；n 为全零是构造错误，回 0 由调用方当非法处理）
+fn hub_rsa_pub_bits(key: Ptr) -> I32:
+    when key == null:
+        return 0
+    let np: Ptr = rsa_nptr(key)
+    let nk: I32 = rsa_nlen(key)
+    let i: I32 = 0
+    loop:
+        when i >= nk:
+            break
+        when ptr_read_u8(ptr_add(np, i)) != 0:
+            break
+        i = i + 1
+    when i >= nk:
+        return 0
+    let top: I32 = ptr_read_u8(ptr_add(np, i)) as I32
+    let b: I32 = 0
+    loop:
+        when top == 0:
+            break
+        top = top / 2
+        b = b + 1
+    return b + (nk - 1 - i) * 8
+
+# ----------------------------------------------------------------
+# 二、公钥原语：out = in^e mod n，定长 k 字节大端进出
+#     in >= n 是**格式错误**（RFC 8017 RSADP），这里回 -81 而不是让它进模幂。
+#     out 容量不足回 -86，绝不截断（同 hub_bn 判断 4）。
+# ----------------------------------------------------------------
+fn hub_rsa_pubmod(key: Ptr, inp: Ptr, out: Ptr, outcap: I32) -> I32:
+    when key == null || inp == null || out == null:
+        return CR_ERR_ARG
+    let nk: I32 = rsa_nlen(key)
+    let ek: I32 = rsa_elen(key)
+    when outcap < nk:
+        return CR_ERR_SIZE
+    let capn: I32 = (nk + 3) / 4 + 2
+    let c: Ptr = hub_bn_new(capn)
+    let m: Ptr = hub_bn_new(capn)
+    let ex: Ptr = hub_bn_new((ek + 3) / 4 + 2)
+    let o: Ptr = hub_bn_new(capn + 1)
+    when c == 0 || m == 0 || ex == 0 || o == 0:
+        hub_bn_free(c)
+        hub_bn_free(m)
+        hub_bn_free(ex)
+        hub_bn_free(o)
+        return CR_ERR_ARG
+    hub_bn_from_be(m, rsa_nptr(key), nk)
+    hub_bn_from_be(ex, rsa_eptr(key), ek)
+    let rc: I32 = hub_bn_from_be(c, inp, nk)
+    when rc == 0 && hub_bn_cmp(c, m) >= 0:
+        rc = CR_ERR_ARG
+    when rc == 0 && hub_bn_is_zero(m) == 1:
+        rc = CR_ERR_ARG
+    when rc == 0:
+        rc = hub_bn_modexp(c, ex, m, o)
+    when rc == 0:
+        rc = hub_bn_to_be(o, out, nk)
+    hub_bn_free(c)
+    hub_bn_free(m)
+    hub_bn_free(ex)
+    hub_bn_free(o)
+    return rc
+
+# ----------------------------------------------------------------
+# 三、EME-PKCS1-v1_5 加密（type 02）
+#     EM = 00 || 02 || PS(pslen = k-mlen-3, 全非零) || 00 || M
+#     那个 `00 ||` 头**不是可选装饰**：少写它 PS 就长一字节、EM 高位是 02 而不是 00，
+#      openssl 与 pycryptodome 会一致地拒绝这条密文（本层立项时就这么错过一次，
+#     靠两个第三方实现同时说不行才抓回来）。
+# ----------------------------------------------------------------
+fn hub_rsa_encrypt(key: Ptr, msg: Ptr, mlen: I32, ps: Ptr, out: Ptr, outcap: I32) -> I32:
+    when key == null || msg == null || ps == null || out == null:
+        return CR_ERR_ARG
+    let k: I32 = rsa_nlen(key)
+    when mlen < 1 || mlen > k - RSA_PS_MIN - 3:
+        return CR_ERR_ARG
+    when outcap < k:
+        return CR_ERR_SIZE
+    let pslen: I32 = k - mlen - 3
+    let em: Ptr = ptr_calloc(1, (k + 1) as U64)
+    when em == 0:
+        return CR_ERR_ARG
+    ptr_write_u8(em, 0 as U8)
+    ptr_write_u8(ptr_add(em, 1), 2 as U8)
+    let rc: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= pslen || rc != 0:
+            break
+        let b: U8 = ptr_read_u8(ptr_add(ps, i))
+        when b != 0:
+            ptr_write_u8(ptr_add(em, 2 + i), b)
+            i = i + 1
+        else:
+            rc = CR_ERR_ARG
+    when rc == 0:
+        ptr_write_u8(ptr_add(em, 2 + pslen), 0 as U8)
+        ptr_memcpy(ptr_add(em, 3 + pslen), msg, mlen as U64)
+        rc = hub_rsa_pubmod(key, em, out, outcap)
+    ptr_free(em)
+    return rc
+
+# ----------------------------------------------------------------
+# 四、EMSA-PKCS1-v1_5 验签
+#     EM = 00 || 01 || FF * pslen || 00 || DigestInfo前缀(19) || digest
+#     pslen = k - 3 - 19 - dsz，于是「长度对不对」与「字节对不对」用同一个累加器判，
+#     不需要在填的哪一段提前退出。
+# ----------------------------------------------------------------
+fn rsa_di_prefix(alg: U8) -> Ptr:
+    when alg == SHA2_ALG_384:
+        return RSA_DI384_HEX
+    return RSA_DI_HEX
+
+fn hub_rsa_verify(key: Ptr, alg: U8, digest: Ptr, sig: Ptr, siglen: I32) -> I32:
+    when key == null || digest == null || sig == null:
+        return CR_ERR_ARG
+    let dsz: I32 = hub_sha2_dsize(alg)
+    when dsz == 0:
+        return CR_ERR_ARG
+    let k: I32 = rsa_nlen(key)
+    when siglen != k:
+        return CR_ERR_ARG
+    let pslen: I32 = k - 3 - RSA_DI_BYTES - dsz
+    when pslen < RSA_SIG_PS_MIN:
+        return CR_ERR_ARG
+    let di: Ptr = ptr_calloc(1, (RSA_DI_BYTES + 1) as U64)
+    let em: Ptr = ptr_calloc(1, (k + 1) as U64)
+    when di == 0 || em == 0:
+        ptr_free(di)
+        ptr_free(em)
+        return CR_ERR_ARG
+    hub_text_hex_to_bin(rsa_di_prefix(alg), di, RSA_DI_BYTES)
+    let rc: I32 = hub_rsa_pubmod(key, sig, em, k)
+    when rc != 0:
+        # 判 4：sig >= n（对端可触发的格式错误）与「填不对」合并成同一个 -85，
+        # 只有本机递错东西（前面那些 -81/-86）才走得到调用方。
+        ptr_free(di)
+        ptr_free(em)
+        return CR_ERR_AUTH
+    let diff: I32 = 0
+    diff = diff | (ptr_read_u8(em) as I32)
+    diff = diff | ((ptr_read_u8(ptr_add(em, 1)) as I32) ^ 1)
+    let i: I32 = 2
+    let stop: I32 = 2 + pslen
+    loop:
+        when i >= stop:
+            break
+        diff = diff | ((ptr_read_u8(ptr_add(em, i)) as I32) ^ 255)
+        i = i + 1
+    when (ptr_read_u8(ptr_add(em, 2 + pslen)) as I32) != 0:
+        diff = diff | 1
+    i = 0
+    loop:
+        when i >= RSA_DI_BYTES:
+            break
+        diff = diff | ((ptr_read_u8(ptr_add(em, 3 + pslen + i)) as I32) ^ (ptr_read_u8(ptr_add(di, i)) as I32))
+        i = i + 1
+    i = 0
+    loop:
+        when i >= dsz:
+            break
+        diff = diff | ((ptr_read_u8(ptr_add(em, 3 + pslen + RSA_DI_BYTES + i)) as I32) ^ (ptr_read_u8(ptr_add(digest, i)) as I32))
+        i = i + 1
+    ptr_free(di)
+    ptr_free(em)
+    when diff != 0:
+        return CR_ERR_AUTH
+    return 0

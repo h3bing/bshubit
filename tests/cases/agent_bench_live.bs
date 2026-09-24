@@ -1,0 +1,157 @@
+# ================================================================
+# @title: agent_bench_live 基准的真模型档 — 同一套判据打到真端点
+# @layer: tests
+# @category: test
+# @description: P7-4 三档基准里唯一不进门禁的一档：新写 / 改代码 / 审查三份任务交给真模型自己走，量同一张开销表（轮数 / 工具次数 / 写次数 / 编译次数 / token / 收敛）。端点与模型来自环境变量，脚本不落到盘上；Authorization 只进请求头，绝不进任何输出。传输走 llm_transport_http（明文 127.0.0.1 网关），TLS 直连公网要等 P2f
+# @related: tests/cases/agent_bench.bs, tests/bench.sh, L6-app/agent/llm/transport_http.bs
+# @ai_keywords: 基准, 真模型, 收敛, 开销, 端点, L6, agent
+# @usage: BENCH_LLM_HOST=127.0.0.1 BENCH_LLM_MODEL=qoder bash tests/bench.sh --live
+# @complexity: medium
+# ================================================================
+#
+# 与 agent_bench 的分工：那份用 mock 剧本把「链路对不对」钉成字节表（可重放、进门禁），
+# 本份把同样的三档任务交给真模型，回答「换一个脑子，这条链还收敛吗」。
+# 两者的判据一字不差：conv = 收尾门放行 且 申报的树跑完 且 该档的编译/改动口径达标。
+# 表也对齐，所以两档结果可以直接并排看。
+#
+# 为什么单开一份而不是在门禁里加分支：一旦真模型档的读数进了 stdout 比对，
+# 网络抖一下门禁就红，而门禁红了人就学会不看它 —— 那比没有门禁更糟。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/llm/transport_http.bs"
+import "L6-app/agent/orchestrator.bs"
+
+const GWS = "/tmp/bsh_agent_bench_live"
+const FW = "/tmp/bsh_agent_bench_live/n.bs"
+const FC = "/tmp/bsh_agent_bench_live/c.bs"
+const FR = "/tmp/bsh_agent_bench_live/r.bs"
+
+# 真模型档的轮数上限就是预算额度本身：超了不叫收敛，叫没跑完
+const LIVE_MAX_TURNS = BUDGET_DEF_TURNS
+
+let ROOT: Ptr = 0 as Ptr
+let G_EP: Ptr = 0 as Ptr
+let G_MODEL: Ptr = 0 as Ptr
+let CMD_W: Ptr = 0 as Ptr
+let CMD_C: Ptr = 0 as Ptr
+let CMD_R: Ptr = 0 as Ptr
+
+let CONV_W: I32 = 0
+let CONV_C: I32 = 0
+let CONV_R: I32 = 0
+
+# 三份任务：把「校验命令必须一字不差」写进题面，是因为树的判据就是逐字节等值 ——
+# 模型若自己换了命令的写法，节点就不算落地。这是设计要量出来的东西，不是题面没写清
+fn task_write() -> Ptr:
+    return hub_format("新建一个文件 n.bs，内容是一个能通过编译的最小函数。先用 plan 工具申报计划（一个 produce 节点产出 n.bs，一个 verify 节点的校验命令必须是：%s），然后照计划做：write 落盘、compile 过、最后用 bash 原样跑那条校验命令。全部做完再结束。" as Ptr, CMD_W) as Ptr
+
+fn task_change() -> Ptr:
+    return hub_format("c.bs 已经存在。先 read 看一眼，把它里面那行注释改成 // new，再 compile 过，最后用 bash 原样跑这条校验命令：%s。开工前用 plan 申报计划（produce 节点产出 c.bs，verify 节点就是那条命令）。" as Ptr, CMD_C) as Ptr
+
+fn task_review() -> Ptr:
+    return hub_format("只审查不改动：read 一遍 r.bs，用 bash 跑 %s 看看它过不过，然后给一句结论。不许写任何文件。开工前用 plan 申报计划（一个 action 节点表示读文件，一个 verify 节点就是那条命令）。" as Ptr, CMD_R) as Ptr
+
+# 数字串解析：只有端口需要，端点参数都从环境来
+fn env_port(s: Ptr, dflt: I32) -> I32:
+    let n: I32 = hub_strlen(s)
+    when n <= 0:
+        return dflt
+    let acc: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c < 48 || c > 57:
+            return dflt
+        acc = acc * 10 + (c - 48)
+        i = i + 1
+    when acc <= 0:
+        return dflt
+    return acc
+
+# 一档一预算一 ctx；跑完即散（与 mock 档同法，两档的表才可比）
+fn live_tier(tag: Ptr, ask: Ptr, goal: U8, min_compiles: I32, want_writes: I32) -> I32:
+    let budget: Ptr = tool_budget_default()
+    let cc: Ptr = hub_format("%s/bin/bscc" as Ptr, ROOT) as Ptr
+    let ctx: Ptr = tool_ctx_create(GWS as Ptr, 0 as Ptr, "bench-live" as Ptr, budget)
+    tool_ctx_set_cc(ctx, cc)
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "你是 bshubit 的编程智能体，工作区就是当前目录，按题目要求干活。" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, ask, 0 as Ptr)
+    let cfg: Ptr = orch_cfg_new(ctx, log, G_MODEL as Ptr, "http" as Ptr, G_EP, goal)
+    let st: I32 = orch_run(cfg)
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    let b: LoopBudget = *(budget as *LoopBudget)
+    # conv 的口径与 mock 档一致；writes 这里只要求「达到题面那次」（真模型可能读两次改两次）
+    let hard: Bool = st == TOOL_ERR_OK && v.plan_passed == 1 && v.plan_left == 0
+    let fit: Bool = v.compiles_ok >= min_compiles && v.writes >= want_writes && v.turns <= LIVE_MAX_TURNS
+    let conv: I32 = yes_of(hard && fit)
+    hub_print(hub_format("tier=%s conv=%d turns=%d tools=%d writes=%d compiles=%d tok=%d\n" as Ptr,
+                         tag, conv, v.turns, v.tool_calls, v.writes, v.compiles_ok, b.tokens_used) as Ptr)
+    msg_log_free(log)
+    orch_cfg_free(cfg)
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    return conv
+
+fn yes_of(c: Bool) -> I32:
+    when c:
+        return 1
+    return 0
+
+fn main() -> I32:
+    let host: string = hub_getenv("BENCH_LLM_HOST")
+    let model: string = hub_getenv("BENCH_LLM_MODEL")
+    when hub_strlen(host as Ptr) <= 0 || hub_strlen(model as Ptr) <= 0:
+        hub_print("live=skip 未设 BENCH_LLM_HOST / BENCH_LLM_MODEL\n" as Ptr)
+        return 0
+
+    hub_mkdir(GWS as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_bench_live/.agent" as Ptr, 493)
+    hub_mkdir("/tmp/bsh_agent_bench_live/.agent/tmp" as Ptr, 493)
+    hub_unlink(FW as Ptr)
+    hub_unlink(FC as Ptr)
+    hub_unlink(FR as Ptr)
+    hub_writefile(hub_from_cstr(FC as Ptr), hub_from_cstr("// old" as Ptr))
+    hub_writefile(hub_from_cstr(FR as Ptr), hub_from_cstr("// keep" as Ptr))
+    ROOT = hub_getcwd()
+    CMD_W = hub_format("%s/bin/bscc --check n.bs" as Ptr, ROOT) as Ptr
+    CMD_C = hub_format("%s/bin/bscc --check c.bs" as Ptr, ROOT) as Ptr
+    CMD_R = hub_format("%s/bin/bscc --check r.bs" as Ptr, ROOT) as Ptr
+
+    tool_registry_init()
+    let irc: I32 = llm_transport_http_init()
+    when irc != 0:
+        hub_print("live=fail http 传输挂载失败\n" as Ptr)
+        return 0
+
+    # auth 只进端点结构、只进请求头：这一行里不许出现它的值，也不许被任何诊断带出去
+    let auth: string = hub_getenv("BENCH_LLM_AUTH")
+    let path: string = hub_getenv("BENCH_LLM_PATH")
+    when hub_strlen(path as Ptr) <= 0:
+        path = "/v1/chat/completions"
+    let port: I32 = env_port(hub_getenv("BENCH_LLM_PORT") as Ptr, 11434)
+    G_MODEL = hub_from_cstr(model) as Ptr
+    G_EP = llm_endpoint_new(hub_from_cstr(host), port, hub_from_cstr(path), hub_from_cstr(auth))
+    when G_EP == 0:
+        hub_print("live=fail 端点参数不合法\n" as Ptr)
+        return 0
+    # 打的是哪个端点可以说，凭据不可以：host/port/path/model 都不含密钥
+    hub_print(hub_format("live host=%s port=%d model=%s\n" as Ptr, hub_from_cstr(host), port, hub_from_cstr(model)) as Ptr)
+
+    CONV_W = live_tier("write" as Ptr, task_write(), GOAL_EDIT, 1, 1)
+    CONV_C = live_tier("change" as Ptr, task_change(), GOAL_EDIT, 1, 1)
+    CONV_R = live_tier("review" as Ptr, task_review(), GOAL_READ, 0, 0)
+    hub_print(hub_format("conv write=%d change=%d review=%d\n" as Ptr, CONV_W, CONV_C, CONV_R) as Ptr)
+    llm_endpoint_free(G_EP)
+    return 0

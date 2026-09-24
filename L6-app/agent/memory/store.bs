@@ -1,0 +1,954 @@
+# ================================================================
+# @title: Memory — 分级记忆存储（bug 库 / 事实 / 偏好）
+# @layer: L6-app/agent/memory
+# @category: agent
+# @description: 长期运行的智能体要把「同类 bug 的修法」「环境事实」「用户偏好」记下来并跨进程带走。三张表各有上限与各自的溢出策略（bug 按使用度淘汰，事实与偏好满了就拒收），key 白名单保证一条记忆不能伪装成两条，落盘 JSON 由「链表恒按 key 升序」这一不变量拿到字节确定性，覆盖写有退化保护
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, L2-structure/hub_ir.bs, L4-domain/codec/document/json.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/session.bs
+# @ai_keywords: hub, memory, 记忆, bug 库, 事实, 偏好, 淘汰, eviction, json, 持久化, L6, agent
+# @usage: m = mem_store_new(); mem_note(m, MEM_BUG, "bug:E1007" as Ptr, "0 进 Ptr 字段要 as Ptr" as Ptr, "读-改-写回整视图" as Ptr); mem_save(m, "/ws/alice" as Ptr, 0 as U8); mem_free(m)
+# @complexity: medium
+# ================================================================
+#
+# 写在这里而不是藏在实现里的判断：
+#
+# 1) **三张表，而不是一张带 kind 标签的表**。溢出策略按表不同：bug 库是「越常用越该留」，
+#    淘汰有正当理由；事实和偏好是用户说过的话，静默丢掉一条等于篡改，所以满了**拒收**
+#    （MEM_ERR_FULL）而不是挤掉谁。把三者塞进一张表，就会用一套策略对待三种东西。
+# 2) **链表恒按 key 升序**。确定性是这份文件的生死线：插入时就排好，落盘只是走一遍链，
+#    于是「同一串 note 无论什么顺序发生，文件逐字节相同」成立。若等到 save 再排序，
+#    排序本身要正确、要测、要为它单独留一组断言 —— 而插入序不变量在唯一的写入口上，
+#    一处守住，处处守住。装载同样走这个入口，且文件本来就是有序的，故成本不增。
+# 3) **key 短、可见、不含制表与换行**。key 只进 JSON 和渲染行，不进路径（进路径的
+#    是固定的三个文件名，由本模块写死）。但它会渲染成 `key\t值\n` 的一行 —— 值里出现
+#    \n 或 \t 就是让一条记忆伪装成两条，所以 key/val/fix 一律拒绝控制字符。
+#    拒收而不是截断：截断会把修法句子的后半截吃掉，那正是唯一有用的部分。
+# 4) **淘汰只淘汰旧的单发**。满了要腾地方时，只从**已有**条目里挑最没用的（count 最小，
+#    并列取 ts 最旧，再并列取 key 最小），新条目永远不参与 —— 新条目必然 count=1 且
+#    ts 最新，一旦参与比较就等于「满了以后再也进不来任何东西」。
+# 5) **坏档不当空档用**（与 session.bs 同一条纪律）：版本不符、缺 entries、key 不合法
+#    一律 mem_load 回 0，绝不回一份空 store。空 store 一保存就把磁盘上的记忆清空了。
+# 6) **退化保护**：内存条目比磁盘少一半以上（且磁盘本来就有规模）即拒绝覆盖，
+#    除非调用方显式 force。一次装载失败后紧接着的 save 是最典型的事故路径。
+#
+# 所有权：MemStore 持有三条链，链上每个 MemEntry 持有 key/val/last_fix 三个 Tier-2 堆串。
+# 入参字符串一律当场复制，本模块不借调用方的指针过夜。mem_render 的返回值归调用方释放。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码家族 MEM_ERR_*（README §五 预留段：-121 起）
+# ----------------------------------------------------------------
+
+const MEM_ERR_ARG = -121          # 入参为空 / kind 不认识 / key 或文本不合法
+const MEM_ERR_FULL = -122         # 该表已满且没有淘汰资格（事实、偏好）
+const MEM_ERR_NOMEM = -123        # Tier-2 分配失败
+const MEM_ERR_DEGRADED = -124     # 覆盖写会让磁盘上的记忆明显变瘦且非显式 force
+const MEM_ERR_VERSION = -125      # 档位版本不符，或结构不合本层的契约
+const MEM_ERR_WRITE = -126        # 建目录或写文件失败（档位本身没问题）
+
+const MEM_KIND_MAX = 3
+const MEM_KEY_MAX = 128
+const MEM_VAL_MAX = 512
+const MEM_FIX_MAX = 300
+const MEM_PATH_MAX = 1024
+const MEM_FILE_VERSION: U32 = 1
+
+# 三张表的上限。bug 库最大，因为它是「同类错误撞了几次」的账本；
+# 偏好最小 —— 一个用户的偏好本来就只有几条，超过这个数说明调用方在往里灌别的东西。
+const MEM_BUG_CAP = 1024
+const MEM_FACT_CAP = 256
+const MEM_PREF_CAP = 64
+
+# 渲染末尾「(+N 条未列…)」那一行的字节预算。留不足就会把标记自己的字挤掉，
+# 于是「沉降会说话」这件事本身被截断 —— P5 在同一处摔过，见 bug.md §23.2。
+const MEM_MARK = 64
+
+# 退化保护门槛：磁盘上到这个条数才认定「这份记忆有历史价值」
+const MEM_MIN_ROWS = 8
+
+const MEM_QUOTE = 34
+const MEM_BSLASH = 92
+
+const MEM_BUG: U8 = 1
+const MEM_FACT: U8 = 2
+const MEM_PREF: U8 = 3
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+
+view MemEntry:                                     # 载体视图，SIZE 48
+    kind: U8 @ 0
+    reserved: U8 @ 1
+    reserved2: U8 @ 2
+    reserved3: U8 @ 3
+    count: I32 @ 4
+    key: Ptr @ 8
+    val: Ptr @ 16
+    last_fix: Ptr @ 24
+    ts_ms: I64 @ 32
+    next: Ptr @ 40
+
+const MEM_ENTRY_SIZE = 48
+
+view MemStore:                                     # HUB_MEM_STORE = 1228，SIZE 80
+    header: HubHeader @ 0
+    bugs: Ptr @ 32
+    facts: Ptr @ 40
+    prefs: Ptr @ 48
+    bug_n: I32 @ 56
+    fact_n: I32 @ 60
+    pref_n: I32 @ 64
+    dirty: U8 @ 68
+    dropped: I32 @ 72
+
+const MEM_STORE_SIZE = 80
+
+fn mem_is_store(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    when (*(s as *MemStore)).header.type != HUB_MEM_STORE:
+        return 0
+    return 1
+
+fn mem_kind_ok(kind: U8) -> I32:
+    when kind == MEM_BUG:
+        return 1
+    when kind == MEM_FACT:
+        return 1
+    when kind == MEM_PREF:
+        return 1
+    return 0
+
+fn mem_or_empty(t: Ptr) -> Ptr:
+    when t == 0:
+        return "" as Ptr
+    return t
+
+# 表名 = 文件名（去掉 .json）。写死在本模块里，是「路径里唯一的可变部分」，
+# 不接受调用方传名字 —— 那等于把第三个白名单外的路径组件放进来。
+fn mem_kind_name(kind: U8) -> Ptr:
+    when kind == MEM_BUG:
+        return "bugs" as Ptr
+    when kind == MEM_FACT:
+        return "facts" as Ptr
+    when kind == MEM_PREF:
+        return "prefs" as Ptr
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 三、文本合法性
+# ----------------------------------------------------------------
+
+# key：1..MEM_KEY_MAX-1 字节，全部可打印 ASCII，且不含 '"' 与 '\'。
+# 禁引号与反斜杠不是因为 json_encode 会写坏（它是转义正确的），而是渲染行里
+# 这两个字符会让读的人误判字段边界。
+fn mem_key_ok(key: Ptr) -> I32:
+    when key == 0:
+        return 0
+    let n: I32 = hub_strlen(key)
+    when n <= 0 || n >= MEM_KEY_MAX:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(key, i))
+        when c < 33:
+            return 0
+        when c >= 127:
+            return 0
+        when c == MEM_QUOTE:
+            return 0
+        when c == MEM_BSLASH:
+            return 0
+        i = i + 1
+    return 1
+
+# val / fix：可为空（0 长度或不给），否则限长且不含制表 / 换行 / 回车 / 其它控制字节。
+fn mem_text_ok(t: Ptr, max: I32) -> I32:
+    when t == 0:
+        return 1
+    let n: I32 = hub_strlen(t)
+    when n < 0:
+        return 0
+    when n >= max:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, i))
+        when c < 32:
+            return 0
+        i = i + 1
+    return 1
+
+# 就地压平：把制表 / 换行 / 控制字节换成空格，供调用方**先归一化再 note**。
+# 有了它，「值里带换行」从一次拒收变成一次可选的改写 —— 编译器的报错本来就是多行的，
+# 让记忆层只回 -121 会把调用方逼成自己手搓这段循环。
+fn mem_squeeze(out: Ptr, src: Ptr, cap: I32) -> I32:
+    when out == 0 || src == 0 || cap <= 1:
+        return MEM_ERR_ARG
+    let n: I32 = hub_strlen(src)
+    when n < 0:
+        return MEM_ERR_ARG
+    when n >= cap:
+        n = cap - 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(src, i))
+        # 只压控制字符与 DEL。非 ASCII（中文说明本来就是这个库的主要载荷）原样保留 ——
+        # 把它们也换成空格，等于「归一化」顺手毁掉了要记的那句话。
+        when c < 33 || c == 127:
+            c = 32 as U8
+        ptr_write_u8(ptr_add(out, i), c)
+        i = i + 1
+    ptr_write_u8(ptr_add(out, n), 0 as U8)
+    return n
+
+# ----------------------------------------------------------------
+# 四、链表原语：按 key 升序是唯一秩序
+# ----------------------------------------------------------------
+
+fn mem_next(e: Ptr) -> Ptr:
+    return (*(e as *MemEntry)).next
+
+fn mem_key_of(e: Ptr) -> Ptr:
+    return (*(e as *MemEntry)).key
+
+fn mem_count_of(e: Ptr) -> I32:
+    return (*(e as *MemEntry)).count
+
+# key 比较：两条 key 都由 mem_key_ok 保证非空，故不判空。
+fn mem_key_lt(a: Ptr, b: Ptr) -> I32:
+    when hub_strcmp(mem_key_of(a), mem_key_of(b)) < 0:
+        return 1
+    return 0
+
+fn mem_list_find(head: Ptr, key: Ptr) -> Ptr:
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            break
+        when hub_strcmp(mem_key_of(cur), key) == 0:
+            return cur
+        cur = mem_next(cur)
+    return 0 as Ptr
+
+# 把 node 插进按 key 升序的链，返回新头。字段的写入一律走「整视图读-改-写回」，
+# 不出现 `(*(p as *V)).f = x` 这种穿过指针别名的左值 —— 全库都是这个写法。
+fn mem_list_ins(head: Ptr, node: Ptr) -> Ptr:
+    when head == 0:
+        return node
+    when mem_key_lt(node, head) == 1:
+        let vn: MemEntry = *(node as *MemEntry)
+        vn.next = head
+        *(node as *MemEntry) = vn
+        return node
+    let prev: Ptr = head
+    let cur: Ptr = mem_next(head)
+    loop:
+        when cur == 0:
+            break
+        when mem_key_lt(node, cur) == 1:
+            break
+        prev = cur
+        cur = mem_next(cur)
+    let vp: MemEntry = *(prev as *MemEntry)
+    vp.next = node
+    *(prev as *MemEntry) = vp
+    let v2: MemEntry = *(node as *MemEntry)
+    v2.next = cur
+    *(node as *MemEntry) = v2
+    return head
+
+# 摘掉一个节点（指针比较，不比 key —— key 相同的多条在本层不可能存在）
+fn mem_list_del(head: Ptr, victim: Ptr) -> Ptr:
+    when head == 0 || victim == 0:
+        return head
+    when head == victim:
+        return mem_next(head)
+    let prev: Ptr = head
+    let cur: Ptr = mem_next(head)
+    loop:
+        when cur == 0:
+            break
+        when cur == victim:
+            let vp: MemEntry = *(prev as *MemEntry)
+            vp.next = mem_next(cur)
+            *(prev as *MemEntry) = vp
+            break
+        prev = cur
+        cur = mem_next(cur)
+    return head
+
+fn mem_entry_free(e: Ptr):
+    when e == 0:
+        return
+    tool_heap_free((*(e as *MemEntry)).key)
+    tool_heap_free((*(e as *MemEntry)).val)
+    tool_heap_free((*(e as *MemEntry)).last_fix)
+    tool_heap_free(e)
+    return
+
+fn mem_list_free(head: Ptr):
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            break
+        let nxt: Ptr = mem_next(cur)
+        mem_entry_free(cur)
+        cur = nxt
+    return
+
+# 最该走的那条：count 最小 → ts 最旧 → key 最小。key 唯一，故三者并列时才有确定答案。
+fn mem_is_worse(a: Ptr, b: Ptr) -> I32:
+    let va: MemEntry = *(a as *MemEntry)
+    let vb: MemEntry = *(b as *MemEntry)
+    when va.count != vb.count:
+        when va.count < vb.count:
+            return 1
+        return 0
+    when va.ts_ms != vb.ts_ms:
+        when va.ts_ms < vb.ts_ms:
+            return 1
+        return 0
+    when hub_strcmp(va.key, vb.key) < 0:
+        return 1
+    return 0
+
+fn mem_list_worst(head: Ptr) -> Ptr:
+    when head == 0:
+        return 0 as Ptr
+    let best: Ptr = head
+    let cur: Ptr = mem_next(head)
+    loop:
+        when cur == 0:
+            break
+        when mem_is_worse(cur, best) == 1:
+            best = cur
+        cur = mem_next(cur)
+    return best
+
+# ----------------------------------------------------------------
+# 五、载体
+# ----------------------------------------------------------------
+
+fn mem_store_new() -> Ptr:
+    let p: Ptr = tool_heap_zero(MEM_STORE_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: MemStore
+    v.header = hub_header_create(HUB_MEM_STORE, MEM_STORE_SIZE as U32)
+    *(p as *MemStore) = v
+    return p
+
+fn mem_free(s: Ptr):
+    when mem_is_store(s) == 0:
+        return
+    let v: MemStore = *(s as *MemStore)
+    mem_list_free(v.bugs)
+    mem_list_free(v.facts)
+    mem_list_free(v.prefs)
+    tool_heap_free(s)
+    return
+
+fn mem_head(s: Ptr, kind: U8) -> Ptr:
+    let v: MemStore = *(s as *MemStore)
+    when kind == MEM_BUG:
+        return v.bugs
+    when kind == MEM_FACT:
+        return v.facts
+    return v.prefs
+
+fn mem_n(s: Ptr, kind: U8) -> I32:
+    let v: MemStore = *(s as *MemStore)
+    when kind == MEM_BUG:
+        return v.bug_n
+    when kind == MEM_FACT:
+        return v.fact_n
+    return v.pref_n
+
+fn mem_cap(kind: U8) -> I32:
+    when kind == MEM_BUG:
+        return MEM_BUG_CAP
+    when kind == MEM_FACT:
+        return MEM_FACT_CAP
+    return MEM_PREF_CAP
+
+fn mem_touch(s: Ptr, kind: U8, head: Ptr, n: I32, dirty: U8):
+    let v: MemStore = *(s as *MemStore)
+    when kind == MEM_BUG:
+        v.bugs = head
+        v.bug_n = n
+    when kind == MEM_FACT:
+        v.facts = head
+        v.fact_n = n
+    when kind == MEM_PREF:
+        v.prefs = head
+        v.pref_n = n
+    v.dirty = dirty
+    *(s as *MemStore) = v
+    return
+
+# ----------------------------------------------------------------
+# 六、写入
+# ----------------------------------------------------------------
+
+# 建一个条目：三段文本当场复制。复制失败即整体回滚（不留半条）。
+fn mem_entry_new(kind: U8, key: Ptr, val: Ptr, fix: Ptr, ts: I64) -> Ptr:
+    let p: Ptr = tool_heap_zero(MEM_ENTRY_SIZE)
+    when p == 0:
+        return 0 as Ptr
+    let v: MemEntry
+    v.kind = kind
+    v.count = 1
+    v.ts_ms = ts
+    v.key = tool_heap_dup_text(key)
+    v.val = tool_heap_dup_text(val)
+    v.last_fix = tool_heap_dup_text(fix)
+    v.next = 0 as Ptr
+    *(p as *MemEntry) = v
+    when v.key == 0:
+        mem_entry_free(p)
+        return 0 as Ptr
+    return p
+
+# 合并已有条目：计数 +1，给了新文本才覆盖（不给就是「又撞了一次，还是那个说法」）。
+# 和 §六 的淘汰同一纪律：先复制成功再释放旧的 —— 反过来时一次 OOM 就把原本记着的
+# 那句话换成了空白，而空白在渲染里长得和「没有这条记忆」一模一样。
+fn mem_entry_merge(e: Ptr, val: Ptr, fix: Ptr, ts: I64):
+    let v: MemEntry = *(e as *MemEntry)
+    let nv: Ptr = 0 as Ptr
+    let nf: Ptr = 0 as Ptr
+    when val != 0:
+        nv = tool_heap_dup_text(val)
+    when fix != 0:
+        nf = tool_heap_dup_text(fix)
+    v.count = v.count + 1
+    v.ts_ms = ts
+    when nv != 0:
+        tool_heap_free(v.val)
+        v.val = nv
+    when nf != 0:
+        tool_heap_free(v.last_fix)
+        v.last_fix = nf
+    *(e as *MemEntry) = v
+    return
+
+# 记一笔。0 = 已记账（新建或合并都算），负 = 未记账且一个字节都没动。
+fn mem_note(s: Ptr, kind: U8, key: Ptr, val: Ptr, fix: Ptr) -> I32:
+    when mem_is_store(s) == 0 || mem_kind_ok(kind) == 0:
+        return MEM_ERR_ARG
+    when mem_key_ok(key) == 0:
+        return MEM_ERR_ARG
+    when mem_text_ok(val, MEM_VAL_MAX) == 0:
+        return MEM_ERR_ARG
+    when mem_text_ok(fix, MEM_FIX_MAX) == 0:
+        return MEM_ERR_ARG
+    let head: Ptr = mem_head(s, kind)
+    let hit: Ptr = mem_list_find(head, key)
+    when hit != 0:
+        mem_entry_merge(hit, val, fix, hub_time_millis())
+        mem_touch(s, kind, head, mem_n(s, kind), 1 as U8)
+        return 0
+    let n: I32 = mem_n(s, kind)
+    let victim: Ptr = 0 as Ptr
+    when n >= mem_cap(kind):
+        # bug 库满则淘汰最没用的已有条目；事实与偏好满了直接回绝 ——
+        # 静默淘汰一条偏好等于改掉用户说过的话。
+        when kind != MEM_BUG:
+            return MEM_ERR_FULL
+        victim = mem_list_worst(head)
+        when victim == 0:
+            return MEM_ERR_FULL
+    # 先分配再淘汰：反过来时一旦分配失败，地方腾了、新条目却没进来，
+    # 净效果是白丢一条记忆 —— 那种丢法在计数上看不出来。
+    let e: Ptr = mem_entry_new(kind, key, val, fix, hub_time_millis())
+    when e == 0:
+        return MEM_ERR_NOMEM
+    when victim != 0:
+        head = mem_list_del(head, victim)
+        mem_entry_free(victim)
+        n = n - 1
+        let dv: MemStore = *(s as *MemStore)
+        dv.dropped = dv.dropped + 1
+        dv.bugs = head
+        dv.bug_n = n
+        *(s as *MemStore) = dv
+    head = mem_list_ins(head, e)
+    mem_touch(s, kind, head, n + 1, 1 as U8)
+    return 0
+
+# 只加计数：撞见同类失败但还没找到修法时的记法。没有该 key 时建一条空文本的条目。
+fn mem_bump(s: Ptr, kind: U8, key: Ptr) -> I32:
+    return mem_note(s, kind, key, 0 as Ptr, 0 as Ptr)
+
+fn mem_hits(s: Ptr, kind: U8, key: Ptr) -> I32:
+    when mem_is_store(s) == 0 || mem_kind_ok(kind) == 0:
+        return 0
+    when mem_key_ok(key) == 0:
+        return 0
+    let e: Ptr = mem_list_find(mem_head(s, kind), key)
+    when e == 0:
+        return 0
+    return (*(e as *MemEntry)).count
+
+fn mem_count(s: Ptr, kind: U8) -> I32:
+    when mem_is_store(s) == 0 || mem_kind_ok(kind) == 0:
+        return 0
+    return mem_n(s, kind)
+
+fn mem_dropped(s: Ptr) -> I32:
+    when mem_is_store(s) == 0:
+        return 0
+    return (*(s as *MemStore)).dropped
+
+fn mem_dirty(s: Ptr) -> I32:
+    when mem_is_store(s) == 0:
+        return 0
+    return (*(s as *MemStore)).dirty as I32
+
+# 取回文本（Tier-2 副本，调用方释放）。回 0 = 没这条记忆或文本为空。
+fn mem_lookup(s: Ptr, kind: U8, key: Ptr) -> Ptr:
+    when mem_is_store(s) == 0 || mem_kind_ok(kind) == 0:
+        return 0 as Ptr
+    when mem_key_ok(key) == 0:
+        return 0 as Ptr
+    let e: Ptr = mem_list_find(mem_head(s, kind), key)
+    when e == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text((*(e as *MemEntry)).val)
+
+fn mem_fix_of(s: Ptr, key: Ptr) -> Ptr:
+    when mem_is_store(s) == 0:
+        return 0 as Ptr
+    when mem_key_ok(key) == 0:
+        return 0 as Ptr
+    let e: Ptr = mem_list_find(mem_head(s, MEM_BUG), key)
+    when e == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text((*(e as *MemEntry)).last_fix)
+
+# 忘掉一条。回 1 = 删了，0 = 本来就没有（不改 dirty）。
+fn mem_forget(s: Ptr, kind: U8, key: Ptr) -> I32:
+    when mem_is_store(s) == 0 || mem_kind_ok(kind) == 0:
+        return 0
+    when mem_key_ok(key) == 0:
+        return 0
+    let head: Ptr = mem_head(s, kind)
+    let e: Ptr = mem_list_find(head, key)
+    when e == 0:
+        return 0
+    # 顺序要紧：先摘链再释放 —— mem_list_del 要读 victim 的 next，
+    # 先释放它就是从已归还的内存里取指针。
+    let nh: Ptr = mem_list_del(head, e)
+    mem_entry_free(e)
+    mem_touch(s, kind, nh, mem_n(s, kind) - 1, 1 as U8)
+    return 1
+
+# ----------------------------------------------------------------
+# 七、渲染：给提示词的一段记忆
+# 选择序 = count 降序、key 升序（链表本就按 key 升序，故同分时先取 key 小的）。
+# 两条「没给全」的来源都要说话：max_items 截掉的、以及 out_cap 装不下的。
+# ----------------------------------------------------------------
+
+# 渲染的选择序与淘汰相反：count 大者优先，并列取 key 小者（链表本就按 key 升序，
+# 于是「同分谁先」不必再看时间 —— 时间戳会因为一次 bump 而变化，拿它当 tiebreak
+# 会让同一串记忆在不同时刻渲染出不同文本）。
+fn mem_is_better(a: Ptr, b: Ptr) -> I32:
+    let va: MemEntry = *(a as *MemEntry)
+    let vb: MemEntry = *(b as *MemEntry)
+    when va.count != vb.count:
+        when va.count > vb.count:
+            return 1
+        return 0
+    when hub_strcmp(va.key, vb.key) < 0:
+        return 1
+    return 0
+
+# 在链上找「最好且未被选过」的一条。picked 是已选指针数组（前 np 个槽已用）。
+fn mem_pick_best(head: Ptr, picked: Ptr, np: I32) -> Ptr:
+    let best: Ptr = 0 as Ptr
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            break
+        let taken: I32 = 0
+        let i: I32 = 0
+        loop:
+            when i >= np:
+                break
+            when *(ptr_add(picked, i * 8) as *Ptr) == cur:
+                taken = 1
+            i = i + 1
+        when taken == 0:
+            when best == 0:
+                best = cur
+            when mem_is_better(cur, best) == 1:
+                best = cur
+        cur = mem_next(cur)
+    return best
+
+fn mem_render(s: Ptr, kind: U8, max_items: I32, out_cap: I32) -> Ptr:
+    when mem_is_store(s) == 0 || mem_kind_ok(kind) == 0:
+        return 0 as Ptr
+    when max_items <= 0 || out_cap <= MEM_MARK:
+        return 0 as Ptr
+    let head: Ptr = mem_head(s, kind)
+    let n: I32 = mem_n(s, kind)
+    when n <= 0 || head == 0:
+        return 0 as Ptr
+    let want: I32 = max_items
+    when want > n:
+        want = n
+    let picked: Ptr = tool_heap_zero(want * 8)
+    when picked == 0:
+        return 0 as Ptr
+    let buf: Ptr = tool_heap_zero(out_cap)
+    when buf == 0:
+        tool_heap_free(picked)
+        return 0 as Ptr
+    let w: I32 = 0
+    let dropped: I32 = n - want
+    let i: I32 = 0
+    loop:
+        when i >= want:
+            break
+        let e: Ptr = mem_pick_best(head, picked, i)
+        when e == 0:
+            dropped = dropped + 1
+            i = i + 1
+            continue
+        *(ptr_add(picked, i * 8) as *Ptr) = e
+        let v: MemEntry = *(e as *MemEntry)
+        let line: Ptr = 0 as Ptr
+        when kind == MEM_BUG:
+            line = hub_format("%s\t%d\t%s\n" as Ptr, mem_or_empty(v.key), v.count, mem_or_empty(v.last_fix)) as Ptr
+        else:
+            line = hub_format("%s\t%s\n" as Ptr, mem_or_empty(v.key), mem_or_empty(v.val)) as Ptr
+        let ln: I32 = hub_strlen(line)
+        when line == 0 || ln <= 0:
+            dropped = dropped + 1
+        else:
+            when w + ln + MEM_MARK > out_cap:
+                # 装不下就整条不落：半行会被读成一条不存在的记忆
+                dropped = dropped + 1
+            else:
+                ptr_memcpy(ptr_add(buf, w), line, ln as U64)
+                w = w + ln
+        i = i + 1
+    when dropped > 0:
+        let mk: Ptr = hub_format("(+%d 条未列，用 mem_lookup 查)\n" as Ptr, dropped) as Ptr
+        let mn: I32 = hub_strlen(mk)
+        when w + mn < out_cap:
+            ptr_memcpy(ptr_add(buf, w), mk, mn as U64)
+    tool_heap_free(picked)
+    when w <= 0:
+        tool_heap_free(buf)
+        return 0 as Ptr
+    return buf
+
+# ----------------------------------------------------------------
+# 八、落盘
+# 键序 = 写入序，固定按字典序（与 ckb/index.bs 的档同一条规矩）：
+# 顶层 version entries；每条 count fix key ts val
+# 文件：<root>/.agent/memory/{bugs,facts,prefs}.json
+# ----------------------------------------------------------------
+
+fn mem_path(out: Ptr, root: Ptr, kind: U8) -> I32:
+    when out == 0 || root == 0:
+        return MEM_ERR_ARG
+    when mem_kind_ok(kind) == 0:
+        return MEM_ERR_ARG
+    let p: Ptr = hub_format("%s/.agent/memory/%s.json" as Ptr, root, mem_kind_name(kind)) as Ptr
+    let n: I32 = hub_strlen(p)
+    when n <= 0 || n >= MEM_PATH_MAX:
+        return MEM_ERR_ARG
+    ptr_memcpy(out, p as Ptr, n as U64)
+    ptr_write_u8(ptr_add(out, n), 0 as U8)
+    return 0
+
+# 逐级建目录（与 session.bs 的 sess_mkpath 同一段逻辑；提升成公共 fs 工具要落在
+# 一个还没有人拥有的地方，先各写一份，见 bug.md 的「重复登记」）。
+fn mem_mkpath(path: Ptr) -> I32:
+    when path == 0:
+        return MEM_ERR_ARG
+    let n: I32 = hub_strlen(path)
+    when n <= 0 || n >= MEM_PATH_MAX:
+        return MEM_ERR_ARG
+    let buf: Ptr = ptr_calloc(1, MEM_PATH_MAX as U64)
+    when buf == 0:
+        return MEM_ERR_ARG
+    ptr_memcpy(buf, path, n as U64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(buf, i)) == 47:
+            when i > 0:
+                ptr_write_u8(ptr_add(buf, i), 0 as U8)
+                hub_mkdir(buf, 493)
+                ptr_write_u8(ptr_add(buf, i), 47 as U8)
+        i = i + 1
+    return 0
+
+fn mem_row_json(a: Ptr, seq: U64, e: Ptr):
+    let v: MemEntry = *(e as *MemEntry)
+    let one: U64 = ir_map(a)
+    ir_append_child(a, one, ir_pair(a, "count" as Ptr, ir_int(a, v.count as I64)))
+    ir_append_child(a, one, ir_pair(a, "fix" as Ptr, ir_text(a, mem_or_empty(v.last_fix))))
+    ir_append_child(a, one, ir_pair(a, "key" as Ptr, ir_text(a, mem_or_empty(v.key))))
+    ir_append_child(a, one, ir_pair(a, "ts" as Ptr, ir_int(a, v.ts_ms)))
+    ir_append_child(a, one, ir_pair(a, "val" as Ptr, ir_text(a, mem_or_empty(v.val))))
+    ir_append_child(a, seq, one)
+    return
+
+fn mem_write_list(head: Ptr, path: Ptr) -> I32:
+    let a: Ptr = ir_arena_create(64)
+    when a == 0:
+        return MEM_ERR_NOMEM
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    ir_append_child(a, root, ir_pair(a, "version" as Ptr, ir_int(a, MEM_FILE_VERSION as I64)))
+    let seq: U64 = ir_seq(a)
+    ir_append_child(a, root, ir_pair(a, "entries" as Ptr, seq))
+    let cur: Ptr = head
+    loop:
+        when cur == 0:
+            break
+        mem_row_json(a, seq, cur)
+        cur = mem_next(cur)
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        return MEM_ERR_NOMEM
+    let sl: HubSlice = json_encode(m)
+    let n: I32 = slice_len(sl)
+    let out: Ptr = tool_heap_zero(n + 1)
+    when out == 0:
+        slice_free(sl)
+        ir_model_free(m)
+        return MEM_ERR_NOMEM
+    when n > 0:
+        ptr_memcpy(out, sl.data, n as U64)
+    let ok: Bool = hub_writefile(hub_from_cstr(path), hub_from_cstr(out))
+    slice_free(sl)
+    ir_model_free(m)
+    tool_heap_free(out)
+    when ok == false:
+        return MEM_ERR_WRITE
+    return 0
+
+# 只数条目数，不解析正文（退化保护判据要用它，它必须比整档解析便宜）
+fn mem_file_rows(path: Ptr) -> I32:
+    when path == 0:
+        return 0
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let rows: U64 = ir_map_find(a, root, "entries" as Ptr)
+    let n: I32 = 0
+    when rows != 0:
+        when ir_kind(a, rows) == IR_KIND_SEQ:
+            n = ir_child_count(a, rows) as I32
+    ir_model_free(m)
+    return n
+
+# 退化保护判据：磁盘 disk 条、内存 mem 条。force 即放行 —— 那是显式决定。
+fn mem_guard_ok(disk: I32, mem: I32, force: U8) -> I32:
+    when force != 0:
+        return 0
+    when disk < MEM_MIN_ROWS:
+        return 0
+    when mem * 2 < disk:
+        return MEM_ERR_DEGRADED
+    return 0
+
+# 三张表的遍历顺序写死在这里：0=bugs 1=facts 2=prefs。循环变量用 I32，
+# kind 由本函数换算 —— U8 上做算术再赋回去，编译器一句「类型不匹配」就挡下来，
+# 而把三处循环各写一遍 when 级联更糟：改表时漏改一处不会报错。
+fn mem_kind_at(i: I32) -> U8:
+    when i == 0:
+        return MEM_BUG
+    when i == 1:
+        return MEM_FACT
+    return MEM_PREF
+
+# 三个 guard 先全部判完再落笔：写了一个文件才发现第二个要退化，
+# 留下的就是一个半新半旧的记忆库，比一个都没写更难查。
+fn mem_save(s: Ptr, root: Ptr, force: U8) -> I32:
+    when mem_is_store(s) == 0 || root == 0:
+        return MEM_ERR_ARG
+    let i: I32 = 0
+    loop:
+        when i >= MEM_KIND_MAX:
+            break
+        let path: Ptr = ptr_calloc(1, MEM_PATH_MAX as U64)
+        when path == 0:
+            return MEM_ERR_NOMEM
+        let pr: I32 = mem_path(path, root, mem_kind_at(i))
+        when pr != 0:
+            ptr_free(path)
+            return pr
+        let g: I32 = mem_guard_ok(mem_file_rows(path), mem_n(s, mem_kind_at(i)), force)
+        ptr_free(path)
+        when g != 0:
+            return g
+        i = i + 1
+    let j: I32 = 0
+    loop:
+        when j >= MEM_KIND_MAX:
+            break
+        let p2: Ptr = ptr_calloc(1, MEM_PATH_MAX as U64)
+        when p2 == 0:
+            return MEM_ERR_NOMEM
+        when mem_path(p2, root, mem_kind_at(j)) != 0:
+            ptr_free(p2)
+            return MEM_ERR_ARG
+        mem_mkpath(p2)
+        let wr: I32 = mem_write_list(mem_head(s, mem_kind_at(j)), p2)
+        ptr_free(p2)
+        when wr != 0:
+            return wr
+        j = j + 1
+    let v: MemStore = *(s as *MemStore)
+    v.dirty = 0 as U8
+    *(s as *MemStore) = v
+    return 0
+
+# 记一笔并落盘。非 0 回的是**落盘**的错：条目已经在内存里，dirty 仍为 1，
+# 下一次 save 会带上它 —— 记账不该因为一次写失败而被忘掉。
+fn mem_remember(s: Ptr, kind: U8, key: Ptr, val: Ptr, fix: Ptr, root: Ptr) -> I32:
+    when root == 0:
+        return MEM_ERR_ARG
+    let nr: I32 = mem_note(s, kind, key, val, fix)
+    when nr != 0:
+        return nr
+    return mem_save(s, root, 0 as U8)
+
+# ----------------------------------------------------------------
+# 九、装载
+# ----------------------------------------------------------------
+
+fn mem_text_of(a: Ptr, one: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, one, key)
+    when h == 0:
+        return 0 as Ptr
+    let s: Ptr = ir_text_of(a, h)
+    when s == 0:
+        return 0 as Ptr
+    return tool_heap_dup_text(s)
+
+fn mem_int_of(a: Ptr, one: U64, key: Ptr, dflt: I64) -> I64:
+    let h: U64 = ir_map_find(a, one, key)
+    when h == 0:
+        return dflt
+    return ir_int_of(a, h)
+
+# 回：0 = 没有这份档（空表，不是错），1 = 装载成功，负 = 坏档（此时 store 未被污染）
+fn mem_load_file(s: Ptr, path: Ptr, kind: U8) -> I32:
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return 0
+    let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
+    when m == 0:
+        return MEM_ERR_VERSION
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when mem_int_of(a, root, "version" as Ptr, -1 as I64) as U32 != MEM_FILE_VERSION:
+        ir_model_free(m)
+        return MEM_ERR_VERSION
+    let rows: U64 = ir_map_find(a, root, "entries" as Ptr)
+    when rows == 0 || ir_kind(a, rows) != IR_KIND_SEQ:
+        ir_model_free(m)
+        return MEM_ERR_VERSION
+    let cnt: I32 = ir_child_count(a, rows) as I32
+    when cnt > mem_cap(kind):
+        ir_model_free(m)
+        return MEM_ERR_FULL
+    # 先全部解析到临时链上，任何一条坏掉就整表丢弃 —— 半装载比不装载更难查
+    let tmp: Ptr = 0 as Ptr
+    let got: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let one: U64 = ir_child_at(a, rows, i)
+        when one == 0 || ir_kind(a, one) != IR_KIND_MAP:
+            break
+        let key: Ptr = mem_text_of(a, one, "key" as Ptr)
+        when mem_key_ok(key) == 0:
+            tool_heap_free(key)
+            break
+        let val: Ptr = mem_text_of(a, one, "val" as Ptr)
+        let fix: Ptr = mem_text_of(a, one, "fix" as Ptr)
+        let e: Ptr = tool_heap_zero(MEM_ENTRY_SIZE)
+        when e == 0:
+            tool_heap_free(key)
+            tool_heap_free(val)
+            tool_heap_free(fix)
+            break
+        let v: MemEntry
+        v.kind = kind
+        v.key = key
+        v.val = val
+        v.last_fix = fix
+        v.count = mem_int_of(a, one, "count" as Ptr, 1 as I64) as I32
+        v.ts_ms = mem_int_of(a, one, "ts" as Ptr, 0 as I64)
+        v.next = 0 as Ptr
+        *(e as *MemEntry) = v
+        when v.count <= 0:
+            v.count = 1
+            *(e as *MemEntry) = v
+        tmp = mem_list_ins(tmp, e)
+        got = got + 1
+        i = i + 1
+    let bad: I32 = 0
+    when got != cnt:
+        bad = 1
+    ir_model_free(m)
+    when bad == 1:
+        mem_list_free(tmp)
+        return MEM_ERR_VERSION
+    mem_list_free(mem_head(s, kind))
+    mem_touch(s, kind, tmp, got, 0 as U8)
+    return 1
+
+fn mem_load(root: Ptr) -> Ptr:
+    when root == 0:
+        return 0 as Ptr
+    let s: Ptr = mem_store_new()
+    when s == 0:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= MEM_KIND_MAX:
+            break
+        let path: Ptr = ptr_calloc(1, MEM_PATH_MAX as U64)
+        when path == 0:
+            mem_free(s)
+            return 0 as Ptr
+        when mem_path(path, root, mem_kind_at(i)) != 0:
+            ptr_free(path)
+            mem_free(s)
+            return 0 as Ptr
+        let r: I32 = mem_load_file(s, path, mem_kind_at(i))
+        ptr_free(path)
+        when r < 0:
+            mem_free(s)
+            return 0 as Ptr
+        i = i + 1
+    return s

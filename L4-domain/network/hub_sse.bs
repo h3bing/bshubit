@@ -1,0 +1,478 @@
+# ================================================================
+# @title: HubSSE — Server-Sent Events
+# @layer: L4-domain/network
+# @category: network
+# @description: SSE 客户端：事件解析/断线重连，事件与客户端双对象已融合（406/407）
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, hub_http.bs
+# @ai_keywords: hub, sse, 事件流, L4
+# @usage: client = hub_sse_create() 后 hub_sse_connect/hub_sse_next/hub_sse_close 操作
+# @complexity: high
+# ================================================================
+# ================================================================
+# ByteStream Hub — SSE（hub_sse）
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/network/hub_http.bs"
+
+# ================================================================
+# ByteStream Net 库 — SSE (Server-Sent Events) Client
+# ================================================================
+# 客户端 for receiving Server-Sent Events (W3C SSE specification).
+# SSE provides unidirectional streaming from server to client
+# over HTTP using text/event-stream content type.
+#
+# 事件 format:
+#   event: <name>\n
+#   id: <id>\n
+#   retry: <milliseconds>\n
+#   data: <payload>\n
+#   \n  (empty line = event boundary)
+#
+# 依赖: core.bs, net/http.bs
+# ================================================================
+
+
+# --------------------------------------------------------
+# SSE event view
+# --------------------------------------------------------
+view HubSseEvent:
+    header: HubHeader @ 0  # type = HUB_SSE_EVENT
+    event: Ptr @ 32      # event name (string, may be null)
+    id: Ptr @ 40         # event ID (string, may be null)
+    data: Ptr @ 48       # event data (string)
+    data_len: I32 @ 56   # data length
+    retry: I32 @ 60      # retry interval (ms, 0 = default)
+
+# --------------------------------------------------------
+# SSE client state
+# --------------------------------------------------------
+view HubSseClient:
+    header: HubHeader @ 0  # type = HUB_SSE_CLIENT
+    sock: I32 @ 32       # socket fd
+    buf: Ptr @ 40        # receive buffer
+    buf_len: I32 @ 48    # bytes in buffer
+    connected: Bool @ 52
+    last_id: Ptr @ 56    # last event ID (for Last-Event-ID header)
+    url: Ptr @ 64        # URL string
+
+# --------------------------------------------------------
+# 创建 SSE client
+# --------------------------------------------------------
+fn hub_sse_create() -> Ptr:
+    let client: Ptr = ptr_alloc(72 as U64)
+    when client == null: return null
+    # 初始化统一头部（type = HUB_SSE_CLIENT, size = 72）
+    let cli_header: HubHeader = hub_header_create(HUB_SSE_CLIENT, 72 as U32)
+    ptr_memcpy(client, cli_header as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_i32(ptr_add(client, 32 as I32), -1)  # sock = -1
+    let buf: Ptr = ptr_alloc(65536 as U64)
+    ptr_write_ptr(ptr_add(client, 40 as I32), buf)
+    ptr_write_i32(ptr_add(client, 48 as I32), 0)
+    ptr_write_bool(ptr_add(client, 52 as I32), false)
+    ptr_write_ptr(ptr_add(client, 56 as I32), null)
+    ptr_write_ptr(ptr_add(client, 64 as I32), null)
+    return client
+
+# --------------------------------------------------------
+# 连接 to SSE endpoint
+# --------------------------------------------------------
+fn hub_sse_connect(client: Ptr, url: Ptr, hub_url_len: I32) -> I32:
+    when client == null: return -1
+    # Parse URL to extract host and path
+    let host_start: I32 = 0
+    let host_end: I32 = hub_url_len
+    let path_start: I32 = hub_url_len
+    
+    # Skip "http://" or "https://"
+    let skip: I32 = 0
+    when hub_url_len >= 7:
+        let b0: U8 = ptr_read_u8(url)
+        let b1: U8 = ptr_read_u8(ptr_add(url, 1 as I32))
+        let b2: U8 = ptr_read_u8(ptr_add(url, 2 as I32))
+        let b3: U8 = ptr_read_u8(ptr_add(url, 3 as I32))
+        let b4: U8 = ptr_read_u8(ptr_add(url, 4 as I32))
+        let b5: U8 = ptr_read_u8(ptr_add(url, 5 as I32))
+        let b6: U8 = ptr_read_u8(ptr_add(url, 6 as I32))
+        # "http://"
+        when b0 == 104 && b1 == 116 && b2 == 116 && b3 == 112 && b4 == 58 && b5 == 47 && b6 == 47:
+            skip = 7
+        # "https://"
+        when hub_url_len >= 8 && b0 == 104 && b1 == 116 && b2 == 116 && b3 == 112 && b4 == 115 && b5 == 58 && b6 == 47 && ptr_read_u8(ptr_add(url, 7 as I32)) == 47:
+            skip = 8
+    
+    # Find path and extract host
+    let port: I32 = 80  # Default HTTP port
+    let i: I32 = skip
+    loop:
+        when i >= hub_url_len: break
+        let c: U8 = ptr_read_u8(ptr_add(url, i as I32))
+        when c == 47:  # '/'
+            path_start = i
+            host_end = i
+            break
+        when c == 58:  # ':' (port follows)
+            host_end = i
+            # Parse port number
+            i = i + 1
+            port = 0
+            loop:
+                when i >= hub_url_len: break
+                let pc: U8 = ptr_read_u8(ptr_add(url, i as I32))
+                when pc < 48 || pc > 57: break
+                port = port * 10 + (pc - 48) as I32
+                i = i + 1
+            break
+        i = i + 1
+    # Extract host string
+    let host_len: I32 = host_end - skip
+    let host_ptr: Ptr = ptr_alloc((host_len + 1) as U64)
+    ptr_memcpy(host_ptr, ptr_add(url, skip as I32), host_len as U64)
+    ptr_write_u8(ptr_add(host_ptr, host_len as I32), 0)
+
+    # Connect using hub_http_connect (returns socket fd)
+    let sock: I32 = hub_http_connect(host_ptr, port, false) as I32
+    ptr_free(host_ptr)
+    when sock < 0: return -1
+
+    ptr_write_i32(ptr_add(client, 32 as I32), sock)
+    ptr_write_bool(ptr_add(client, 52 as I32), true)
+    
+    # Send GET with Accept: text/event-stream
+    # Calculate required size: "GET " + path + " HTTP/1.1\r\n" + headers + "\r\n"
+    let path_start2: I32 = path_start
+    let path_len2: I32 = hub_url_len - path_start2
+    let req_size: I32 = 4 + path_len2 + 40 + 200 + 20  # generous estimate
+    let req_buf: Ptr = ptr_alloc(req_size as U64)
+    let pos: I32 = 0
+    
+    # "GET /path HTTP/1.1\r\n"
+    let method: Ptr = hub_from_cstr("GET ")
+    let mi: I32 = 0
+    loop:
+        when mi >= 4: break
+        ptr_write_u8(ptr_add(req_buf, (pos + mi) as I32), ptr_read_u8(ptr_add(method, mi as I32)))
+        mi = mi + 1
+    pos = pos + 4
+    ptr_free(method)
+    
+    # Path (or "/" if no path found)
+    when path_start < hub_url_len:
+        let pi: I32 = path_start
+        loop:
+            when pi >= hub_url_len: break
+            ptr_write_u8(ptr_add(req_buf, pos as I32), ptr_read_u8(ptr_add(url, pi as I32)))
+            pos = pos + 1
+            pi = pi + 1
+    else:
+        ptr_write_u8(ptr_add(req_buf, pos as I32), 47)  # '/'
+        pos = pos + 1
+    
+    # " HTTP/1.1\r\n"
+    let hub_http_v: Ptr = hub_from_cstr(" HTTP/1.1\r\n")
+    let hi: I32 = 0
+    loop:
+        when hi >= 11: break
+        ptr_write_u8(ptr_add(req_buf, (pos + hi) as I32), ptr_read_u8(ptr_add(hub_http_v, hi as I32)))
+        hi = hi + 1
+    pos = pos + 11
+    ptr_free(hub_http_v)
+    
+    # Headers
+    let hdr_accept: Ptr = hub_from_cstr("Accept: text/event-stream\r\n")
+    let ai: I32 = 0
+    loop:
+        when ai >= 27: break
+        ptr_write_u8(ptr_add(req_buf, (pos + ai) as I32), ptr_read_u8(ptr_add(hdr_accept, ai as I32)))
+        ai = ai + 1
+    pos = pos + 27
+    ptr_free(hdr_accept)
+    
+    let hdr_cache: Ptr = hub_from_cstr("Cache-Control: no-cache\r\n")
+    let ci: I32 = 0
+    loop:
+        when ci >= 25: break
+        ptr_write_u8(ptr_add(req_buf, (pos + ci) as I32), ptr_read_u8(ptr_add(hdr_cache, ci as I32)))
+        ci = ci + 1
+    pos = pos + 25
+    ptr_free(hdr_cache)
+    
+    # Last-Event-ID header (if reconnecting)
+    let last_id: Ptr = ptr_read_ptr(ptr_add(client, 56 as I32))
+    when last_id != null:
+        let id_hdr: Ptr = hub_from_cstr("Last-Event-ID: ")
+        let li: I32 = 0
+        loop:
+            when li >= 15: break
+            ptr_write_u8(ptr_add(req_buf, (pos + li) as I32), ptr_read_u8(ptr_add(id_hdr, li as I32)))
+            li = li + 1
+        pos = pos + 15
+        ptr_free(id_hdr)
+        # Append ID value
+        let ii: I32 = 0
+        loop:
+            let idc: U8 = ptr_read_u8(ptr_add(last_id, ii as I32))
+            when idc == 0: break
+            ptr_write_u8(ptr_add(req_buf, pos as I32), idc)
+            pos = pos + 1
+            ii = ii + 1
+        ptr_write_u8(ptr_add(req_buf, pos as I32), 13)  # \r
+        ptr_write_u8(ptr_add(req_buf, pos + 1 as I32), 10)  # \n
+        pos = pos + 2
+    
+    # Connection: keep-alive + empty line
+    let hdr_conn: Ptr = hub_from_cstr("Connection: keep-alive\r\n\r\n")
+    let ki: I32 = 0
+    loop:
+        when ki >= 24: break
+        ptr_write_u8(ptr_add(req_buf, (pos + ki) as I32), ptr_read_u8(ptr_add(hdr_conn, ki as I32)))
+        ki = ki + 1
+    pos = pos + 24
+    ptr_free(hdr_conn)
+    
+    hub_send(sock, req_buf, pos as U64, 0)
+    ptr_free(req_buf)
+    
+    return 0
+
+# --------------------------------------------------------
+# 解析 a single SSE event from buffer
+# 返回 number of bytes consumed, or 0 if incomplete.
+# --------------------------------------------------------
+fn hub_sse_parse_event(buf: Ptr, buf_len: I32, event: Ptr) -> I32:
+    when buf == null: return -1
+    when event == null: return -1
+    ptr_write_ptr(ptr_add(event, 32 as I32), null)      # event name
+    ptr_write_ptr(ptr_add(event, 40 as I32), null)  # id
+    ptr_write_ptr(ptr_add(event, 48 as I32), null) # data
+    ptr_write_i32(ptr_add(event, 56 as I32), 0)    # data_len
+    ptr_write_i32(ptr_add(event, 60 as I32), 0)    # retry
+    
+    let pos: I32 = 0
+    let data_buf: Ptr = ptr_alloc(65536 as U64)
+    let data_pos: I32 = 0
+    let event_name: Ptr = null
+    let event_id: Ptr = null
+    
+    loop:
+        when pos >= buf_len: break
+        let line_start: I32 = pos
+        
+        # Find end of line (\n or \r\n)
+        let line_end: I32 = pos
+        loop:
+            when line_end >= buf_len: break
+            let c: U8 = ptr_read_u8(ptr_add(buf, line_end as I32))
+            when c == 10:  # \n
+                line_end = line_end + 1
+                break
+            line_end = line_end + 1
+        
+        let line_len: I32 = line_end - line_start
+        # Strip \r\n
+        let real_len: I32 = line_len
+        when real_len > 0 && ptr_read_u8(ptr_add(buf, (line_start + real_len - 1) as I32)) == 13:
+            real_len = real_len - 1
+        when real_len == 1 && ptr_read_u8(ptr_add(buf, line_start as I32)) == 10:
+            real_len = 0
+        
+        # Empty line = event boundary
+        when real_len == 0:
+            when data_pos > 0 || event_name != null || event_id != null:
+                # Emit event
+                when data_pos > 0:
+                    let data: Ptr = ptr_alloc((data_pos + 1) as U64)
+                    ptr_memcpy(data, data_buf, data_pos as U64)
+                    ptr_write_u8(ptr_add(data, data_pos as I32), 0)
+                    ptr_write_ptr(ptr_add(event, 48 as I32), data)
+                    ptr_write_i32(ptr_add(event, 56 as I32), data_pos)
+                when event_name != null:
+                    ptr_write_ptr(ptr_add(event, 32 as I32), event_name)
+                when event_id != null:
+                    ptr_write_ptr(ptr_add(event, 40 as I32), event_id)
+                    # Store for reconnection
+                ptr_free(data_buf)
+                return line_end
+            # No event yet, just whitespace — skip
+            pos = line_end
+            continue
+        
+        # Parse field
+        let colon_pos: I32 = -1
+        let cp: I32 = line_start
+        loop:
+            when cp >= line_start + real_len: break
+            when ptr_read_u8(ptr_add(buf, cp as I32)) == 58:  # ':'
+                colon_pos = cp
+                break
+            cp = cp + 1
+        
+        let field_start: I32 = line_start
+        let field_len: I32 = 0
+        when colon_pos >= 0:
+            field_len = colon_pos - line_start
+        else:
+            field_len = real_len
+        
+        # Skip leading space after colon
+        let value_start: I32 = 0
+        when colon_pos >= 0:
+            value_start = colon_pos + 1
+        else:
+            value_start = line_start + real_len
+        let value_len: I32 = line_start + real_len - value_start
+        # Remove leading space
+        let vs: I32 = value_start
+        let vl: I32 = value_len
+        when vl > 0 && ptr_read_u8(ptr_add(buf, vs as I32)) == 32:
+            vs = vs + 1
+            vl = vl - 1
+        
+        # Match field names
+        when field_len == 5:
+            let f0: U8 = ptr_read_u8(ptr_add(buf, field_start as I32))
+            let f1: U8 = ptr_read_u8(ptr_add(buf, (field_start + 1) as I32))
+            let f2: U8 = ptr_read_u8(ptr_add(buf, (field_start + 2) as I32))
+            let f3: U8 = ptr_read_u8(ptr_add(buf, (field_start + 3) as I32))
+            let f4: U8 = ptr_read_u8(ptr_add(buf, (field_start + 4) as I32))
+            # "event"
+            when f0 == 101 && f1 == 118 && f2 == 101 && f3 == 110 && f4 == 116:
+                when event_name != null: ptr_free(event_name)
+                event_name = ptr_alloc((vl + 1) as U64)
+                ptr_memcpy(event_name, ptr_add(buf, vs as I32), vl as U64)
+                ptr_write_u8(ptr_add(event_name, vl as I32), 0)
+            # "retry"
+            when f0 == 114 && f1 == 101 && f2 == 116 && f3 == 114 && f4 == 121:
+                # Parse integer
+                let rv: I32 = 0
+                let ri: I32 = 0
+                loop:
+                    when ri >= vl: break
+                    let rc: U8 = ptr_read_u8(ptr_add(buf, (vs + ri) as I32))
+                    when rc >= 48 && rc <= 57:
+                        rv = rv * 10 + (rc - 48) as I32
+                    ri = ri + 1
+                ptr_write_i32(ptr_add(event, 60 as I32), rv)
+        
+        when field_len == 2:
+            let f0: U8 = ptr_read_u8(ptr_add(buf, field_start as I32))
+            let f1: U8 = ptr_read_u8(ptr_add(buf, (field_start + 1) as I32))
+            # "id"
+            when f0 == 105 && f1 == 100:
+                when event_id != null: ptr_free(event_id)
+                event_id = ptr_alloc((vl + 1) as U64)
+                ptr_memcpy(event_id, ptr_add(buf, vs as I32), vl as U64)
+                ptr_write_u8(ptr_add(event_id, vl as I32), 0)
+            # "data"
+            when f0 == 100 && f1 == 97:
+                # Append to data buffer
+                when data_pos > 0:
+                    ptr_write_u8(ptr_add(data_buf, data_pos as I32), 10)  # \n
+                    data_pos = data_pos + 1
+                ptr_memcpy(ptr_add(data_buf, data_pos as I32), ptr_add(buf, vs as I32), vl as U64)
+                data_pos = data_pos + vl
+        
+        when field_len == 4:
+            let f0: U8 = ptr_read_u8(ptr_add(buf, field_start as I32))
+            let f1: U8 = ptr_read_u8(ptr_add(buf, (field_start + 1) as I32))
+            let f2: U8 = ptr_read_u8(ptr_add(buf, (field_start + 2) as I32))
+            let f3: U8 = ptr_read_u8(ptr_add(buf, (field_start + 3) as I32))
+            # "data"
+            when f0 == 100 && f1 == 97 && f2 == 116 && f3 == 97:
+                when data_pos > 0:
+                    ptr_write_u8(ptr_add(data_buf, data_pos as I32), 10)
+                    data_pos = data_pos + 1
+                ptr_memcpy(ptr_add(data_buf, data_pos as I32), ptr_add(buf, vs as I32), vl as U64)
+                data_pos = data_pos + vl
+        
+        pos = line_end
+    
+    # Incomplete event
+    ptr_free(data_buf)
+    when event_name != null: ptr_free(event_name)
+    when event_id != null: ptr_free(event_id)
+    return 0
+
+# --------------------------------------------------------
+# 接收 next SSE event
+# 阻塞直至收到完整事件。
+# 返回 pointer to HubSseEvent, or null on error/disconnect.
+# --------------------------------------------------------
+fn hub_sse_next(client: Ptr) -> Ptr:
+    when client == null: return null
+    let sock: I32 = ptr_read_i32(ptr_add(client, 32 as I32))
+    let buf: Ptr = ptr_read_ptr(ptr_add(client, 40 as I32))
+    let buf_len: I32 = ptr_read_i32(ptr_add(client, 48 as I32))
+    
+    loop:
+        # Try to parse an event from current buffer
+        when buf_len > 0:
+            let event: Ptr = ptr_alloc(64 as U64)
+            when event == null: return null
+            # 初始化统一头部（type = HUB_SSE_EVENT, size = 64）
+            let ev_header: HubHeader = hub_header_create(HUB_SSE_EVENT, 64 as U32)
+            ptr_memcpy(event, ev_header as Ptr, HUB_HEADER_SIZE as U64)
+            let consumed: I32 = hub_sse_parse_event(buf, buf_len, event)
+            when consumed > 0:
+                # Shift buffer
+                let remaining: I32 = buf_len - consumed
+                when remaining > 0:
+                    ptr_memcpy(buf, ptr_add(buf, consumed as I32), remaining as U64)
+                ptr_write_i32(ptr_add(client, 48 as I32), remaining)
+                # Store last ID for reconnection
+                let eid: Ptr = ptr_read_ptr(ptr_add(event, 40 as I32))
+                when eid != null:
+                    let old_id: Ptr = ptr_read_ptr(ptr_add(client, 56 as I32))
+                    when old_id != null: ptr_free(old_id)
+                    let id_len: I32 = hub_strlen(eid)
+                    let new_id: Ptr = ptr_alloc((id_len + 1) as U64)
+                    ptr_memcpy(new_id, eid, (id_len + 1) as U64)
+                    ptr_write_ptr(ptr_add(client, 56 as I32), new_id)
+                return event
+            ptr_free(event)
+        
+        # Read more data from socket
+        let space: I32 = 65536 - buf_len
+        when space <= 0:
+            # Buffer full, no complete event — shift and retry
+            let half: I32 = buf_len / 2
+            ptr_memcpy(buf, ptr_add(buf, half as I32), (buf_len - half) as U64)
+            buf_len = buf_len - half
+            ptr_write_i32(ptr_add(client, 48 as I32), buf_len)
+            continue
+        
+        let n: I32 = hub_recv(sock, ptr_add(buf, buf_len as I32), space as U64, 0)
+        when n <= 0:
+            return null  # Disconnected
+        buf_len = buf_len + n
+        ptr_write_i32(ptr_add(client, 48 as I32), buf_len)
+
+# --------------------------------------------------------
+# 关闭 SSE client
+# --------------------------------------------------------
+fn hub_sse_close(client: Ptr) -> Void:
+    when client == null: return
+    let sock: I32 = ptr_read_i32(ptr_add(client, 32 as I32))
+    when sock >= 0: hub_sys_close(sock)
+    let buf: Ptr = ptr_read_ptr(ptr_add(client, 40 as I32))
+    let last_id: Ptr = ptr_read_ptr(ptr_add(client, 56 as I32))
+    when buf != null: ptr_free(buf)
+    when last_id != null: ptr_free(last_id)
+    ptr_free(client)
+    return
+
+# --------------------------------------------------------
+# 释放 an event
+# --------------------------------------------------------
+fn hub_sse_event_free(event: Ptr) -> Void:
+    when event == null: return
+    when event == null: return
+    let ev_name: Ptr = ptr_read_ptr(ptr_add(event, 32 as I32))
+    let ev_id: Ptr = ptr_read_ptr(ptr_add(event, 40 as I32))
+    let ev_data: Ptr = ptr_read_ptr(ptr_add(event, 48 as I32))
+    when ev_name != null: ptr_free(ev_name)
+    when ev_id != null: ptr_free(ev_id)
+    when ev_data != null: ptr_free(ev_data)
+    ptr_free(event)
+    return
