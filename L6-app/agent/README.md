@@ -600,6 +600,10 @@ edit / bash / compile / api_lookup / api_detail / plan **八行**（含 JSON sch
    **一棵从没执行过的树不能当成交工的凭证**。降级不是静默继续：`agent_host` 把
    `plan_rejects`（次数）与 `plan_rejected`（是否降级）原样渲染进 ACP 回执。
    老版正是把这条藏在一个从不执行的 `FORCE_FLAT` 后面，才做到「planner 存在而校验为 0」。
+   **这一句「清槽」要一份特定的输入才看得见**：SCR11/SCR12 那种从头退到底的剧本里槽本来是
+   空的，清与不清同行为（突变 M8 十六份门禁全绿）。`agent_plan` 的 SCR13 专门造「先通过
+   （树装上槽）→ 同轮再连退两次」，M8 才红在快照那两格 —— 而 ctx 上的树仍然看不出差别，
+   因为 `orch_run` 出口还会再清一次。见 bug.md §35.7 之 5。
 
 树的宿主是 `ToolCtx`（`plan` 槽 @88），生命周期**只活过一轮**：`orch_run` 的每个出口
 都 `tree_plan_clear`，与判断 5（本层不落盘）同一条理由。装与清只经
