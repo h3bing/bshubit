@@ -2563,7 +2563,7 @@ ctx 说「哪一轮」。少任何一个都会退化成另一种单例 —— �
 | `tests/expected/agent_bench.out` | 少一行（57→56） | 同上，那一格在基准的轮末检查里 |
 | `tests/expected/agent_host.out` | 一行换四行 + 加四行 | t2.singleton → 两宿主四条；t19 加 null-uctx / 账户不符那四条 |
 | `tests/expected/prompt_build.out` | 三行换一行 | `pb_mount` 那几格改叫 `host_prompt` 口径 |
-| `tests/expected/agent_tools.out` | **纯新增 13 行**（t6b 四行红线 + t6c 五行区内免审/反证 + 说明） | 35.2 那个缺陷的靶。逐行 diff 只有 `>`，没有一处 `<>` 改动：既有输出一个字没变 |
+| `tests/expected/agent_tools.out` | **纯新增 13 行**（t6b 四行红线 + t6c 五行区内免审/反证 + 说明）；本轮再 **+1 行**（`t6c-uctx-back`） | 35.2 那个缺陷的靶，与 §35.7 之 1 的第二处 uctx 考卷。两次 diff 都只有 `>`，没有一处 `<>` 改动：既有输出一个字没变 |
 | `tests/expected/agent_plan.out` | 两次重订：`P=31`→`34`（快照三格），再 `34`→`42`（SCR13 八格 + 它多打的四行 mock 痕迹）；其余行逐字节未动 | §35.7 之 4 与之 5。**第二次才把 M8 变成可判的**，第一次没有 —— 两件事分开记，不拿「加了格子」冒充「补住了洞」 |
 | （无）`tests/cases/agent_tools.bs` 的探针改名 + 前后清理 | 考卷**没动**：stdout 与老 `agent_tools.out` 逐字节相同，实测四遍 | §35.7-bis。红线漏的那一次会真写出 `tests/expected/gate_probe.out`（M6 那一跑实测到了），改文件名 + 起手收尾各清一次，判点数不减、且破完再跑不留残留 |
 
@@ -2582,7 +2582,7 @@ ctx 说「哪一轮」。少任何一个都会退化成另一种单例 —— �
 
 | 突变 | 变红的门禁与判点 | 全绿的（=这一档抓不到的东西） |
 | --- | --- | --- |
-| M1 守卫把 `0` 当 uctx 交给 `approve_fn` | `agent_multi` 71/72/74/76/79（F=5） | **`agent_host` 一字不动** |
+| M1 守卫把 `0` 当 uctx 交给 `approve_fn` | `agent_multi` 71/72/74/76/79（F=5）；补 t6c 第二处后 `agent_tools` 也红（`t6c-uctx-back` 1→0） | **`agent_host` 一字不动**（它直调 `host_approve`，不经过这条缝 —— 见下方第 1 点） |
 | M2 `host_approve` 不再核账户 | `agent_multi` 77/79/80/81/82；`agent_host` t19.cross-account-deny + t19.deny-9（失败 2 项） | 其余五份 |
 | M3 `orch_run` 第三参给 `0`（交不出本轮 ctx） | `agent_multi` 54/55/60/88/102；`agent_tree_prompt` F173/F174 | `agent_host`、`agent_tools`、`prompt_build`、`agent_bench`、`agent_cancel` |
 | M4 `pb_fill` 不把本轮 ctx 传给构建器 | 与 M3 **同一组**（54/55/60/88/102 + F173/F174） | 同上 |
@@ -2593,10 +2593,13 @@ ctx 说「哪一轮」。少任何一个都会退化成另一种单例 —— �
 
 三条要说清的：
 
-1. **M1 只有 `agent_multi` 抓得到**。`agent_host` 是直接调 `host_approve(h, ctx, what)`，
-   永远不经过守卫那条回调缝 —— 于是「谁把 uctx 交错了」这件事全仓库只有一份考卷。
-   这条不是「agent_host 不够好」，是**审批缝的传递正确性没有第二处冗余**。补法要么在
-   `agent_host` 里加一条经 `tool_guard_invoke` 的路，要么认了它（见 §35.8 新增第 7 条）。
+1. **M1 原先只有 `agent_multi` 抓得到，现已补第二处**。`agent_host` 是直接调
+   `host_approve(h, ctx, what)`，永远不经过守卫那条回调缝 —— 于是「谁把 uctx 交错了」
+   这件事全仓库一度只有一份考卷。补法不在 `agent_host` 里重搭一套（那要把 ACP 那摊
+   全拖进工具门禁），而是在**缝合处本身**作保：`agent_tools` 的 t6c 原先给
+   `tool_ctx_set_approver` 挂的是 `0 as Ptr` —— 挂 0 的话这句话压根没法判，交回 0 与
+   交回「挂进去的 0」长得一模一样。换成一个真对象 + 审批人把自己收到的 uctx 记下来
+   （`t6c-uctx-back`），M1 一跑两份门禁同时红。
 2. **M3 与 M4 红的是同一组格**。两条突变在同一条数据链的上下游（编排层交 ctx → 构建器
    收 ctx），断任何一处，症状都是「本轮请求里没有这家的树」。所以这**不冗余**：一处断链
    只需被抓住一次，不必被抓住两次；但也别把它当成两条独立证据 —— 判点集完全重合。
@@ -2664,10 +2667,12 @@ ctx 说「哪一轮」。少任何一个都会退化成另一种单例 —— �
    「谁答的」只能从 `HostPerm` 上挂的 session 反查，遥测（`ask_count`）不分会话。
 6. `m_session_prompt` 仍**每轮新建额度**（§34.6 之 3 原样未动）。跨轮/跨账户限额没做，
    这一格拆完单例只是把前提清出来了，不等于限额已经跨轮。
-7. **审批缝的 uctx 传递只有一份考卷**。§35.7 的 M1 摆在那儿：把 `cx.approve_uctx` 传成
-   `0`，全仓库只有 `agent_multi` 红。想加第二处冗余，得让 `agent_host` 里也有一笔走
-   `tool_guard_invoke` 的审批（现在它直接调 `host_approve`，绕开了缝合处）。
-   本轮没做：那是加考卷，不是修缺陷，且 M1 已被抓住一次 —— 只是少了第二次独立证据。
+7. ~~**审批缝的 uctx 传递只有一份考卷**~~ —— **本轮已补**（§35.7 之 1：`agent_tools`
+   t6c 挂真 uctx + `t6c-uctx-back`，M1 现在两份门禁同时红）。
+   还留着的那半条：`agent_host` 依然没有一笔经 `tool_guard_invoke` 落地的审批，
+   所以「宿主侧端到端」（守卫判完 → 帧真发到这一家 → 答案真回到这一笔）在 `agent_host`
+   那份考卷里仍是缺的。补它要在 host 门禁里引入 registry + tool_args，代价与收益不成比例，
+   眼下由 `agent_multi` 第五段代管。
 8. ~~**「降级即作废」这句话现在没有能显形它的输入**~~ —— **本轮已补（SCR13，见 §35.7 之 5）**。
    记这条的过程比补它更值得留：第一批我把「七份门禁全绿」说成「这句话没有判点」，
    第二批补正考卷数仍全绿才发现真因是输入走不到那一句。等价突变与零覆盖是两件事，
