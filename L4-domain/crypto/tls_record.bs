@@ -1,0 +1,264 @@
+# ================================================================
+# @title: TlsRecord — TLS 1.2 记录层读环（明文侧）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 把「对端今天发了 7 个字节」这种事实，变成「有 / 没有一条完整记录」的可重复判决：一块线性缓冲 + 一个写游标，按 5 字节头的长度字段攒记录，攒够才交出去；take 之后把剩下的字节压回头部。握手与应用数据同一套走法（内容类型只是交回去的一个字段），半条记录、多条粘连、握手与 app data 交错都只是缓冲里的字节位置差别
+# @related: core.bs, L1-base/hub_ptr.bs, tls_consts.bs, hub_crerr.bs, hub_tcp_socket.bs
+# @ai_keywords: tls, record, 读环, 分片, 粘包, 16384, L4, crypto
+# @usage: let r: Ptr = hub_rec_new(); loop: hub_rec_pump(r, fd); when hub_rec_take(r, body, cap, &m as Ptr) == 0: 用 m.type/m.version/m.len
+# @complexity: high
+# ================================================================
+#
+# 七条写在这里而不是藏在实现里的判断：
+#
+# 1) **绝不允许「一次读 = 一条记录」这个假设**。`hub_recv` 返回正数就等于「拿到这么多字节」，
+#    与「拿到了一条完整记录」之间没有任何关系：TCP 可以把一条记录切成 7 次给，也可以把
+#    三条记录挤在一次性返回里，握手的 Finished 与第一条应用数据还能前后脚到。所以本层的
+#    对外形状是 `pump`（往缓冲里收一次字节，收多少算多少）+ `take`（只从头部拿走**一条完整**
+#    记录，攒不够就回「还要读」）。这个形状的另一个理由是可测：对拍时要能把「一条记录拆成
+#    三次喂进来」这种输入真的做出来，而 `feed` 就是为这一格留的入口。
+# 2) **长度字段先比上限，再等字节**。明文记录上限 16384（RFC 5246 §6.2.2），GCM 密文记录
+#    另加 16 字节标签。头里说 65535 是合法的两位数字，若「说多少就等多少」，一个对端就能把
+#    会话钉死在一条永远收不完的记录上 —— 所以越限判断必须在**读走 5 字节头之后、等待剩余
+#    字节之前**。越限回 `-86`（不 realloc、不截断、不清空已收字节）。
+# 3) **未知内容类型不静默跳过，而是交回字段让调用方判**。跳过 = 把对端可以控制的字节当成
+#    不存在，那与协议错乱是两件事：`heartbeat`(24)、`alert`(21)、应用数据(23) 都要么被
+#    调用方看见、要么由它报错，本层不许「不认识就丢」。丢字节的实现症状是「协议看起来还活着，
+#    但数据少了一截」。
+# 4) **不在这层判版本是否受支持**：`version` 只是交回去的两个字节。TLS 1.2 的记录可以携带
+#    早期版本的记录（RFC 5246 §6.1 的兼容规则），而「这个版本我们收不收」是握手状态机的
+#    判决 —— 混在这里会出现「记录层拒了一条本该由状态机解释的降级」。
+# 5) **不在这层碰序列号 / epoch / 重放**。序列号只在密封那一侧（AEAD 的 nonce）出现。
+#    把计数放读环里，会让「握手哈希按明文累积」与「这是第几条记录」两件事互相顶包 ——
+#    前者归状态机，后者归密封层。
+# 6) **缓冲满回 `-86`，且已收字节一个不丢**。腾挪成另一块会把「谁还持有上一次 take 出去的
+#    指针」变成隐式协议；本层 take 是**拷出**（载荷进调用方自己给的缓冲），所以缓冲里的
+#    字节交出去之后就不再有引用，压回头部复用是安全的。
+# 7) **EOF 与「还没到」分得清**：`pump`/`feed` 里 0 字节读回 = 对端关闭，回 `-88`；
+#    「这次没收满一条记录」是**正常返回**（0），不是错误。把两者混成一个码，调用方就只能
+#    靠猜来决定是断连还是继续等 —— 而超时那一腿归 socket，不归本层。
+# 8) **发送侧不许假设一次 `hub_send` 写得完**：判据 1 的对称面。阻塞套接字上 `send` 可以
+#    只写出一半（缓冲满），剩下的字节若当成「已经发出去了」，对端看到的就是一条被截断的
+#    流 —— 而 TLS 的流一旦错位，后面每一条记录都是垃圾。所以 `hub_rec_send` 内部**循环写到
+#    完**；写不动（返回 ≤0）就是连接不可用，回 `-82`，本层不负责重放语义。
+# 9) **发送前判长度上限**：越限的记录**一个字节都不许上线**。头里声明 16401 是自造协议错，
+#    而对端会照单收下并按头攒字节 —— 症状是「连接挂着不动」，最难查的那一类。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+
+# ----------------------------------------------------------------
+# 一、常量与视图
+# ----------------------------------------------------------------
+const REC_HDR_LEN = 5              # type(1) + version(2) + length(2)
+const REC_PLAIN_MAX = 16384        # RFC 5246 §6.2.2 的明文上限
+const REC_TAG_MAX = 16             # 本层只有 AES-GCM：密文 = 明文 + 16 字节标签
+const REC_BODY_MAX = (REC_PLAIN_MAX + REC_TAG_MAX)
+const REC_CAP = (REC_HDR_LEN + 2 * REC_BODY_MAX)
+#   ^ 为什么是「两倍」而不是「一条记录那么大」：take 只有在**拷出载荷**之后才把剩下的字节
+#     压回头部（判据 6），于是一次 pump 之后缓冲里最多是「一条完整记录 + 一条完整记录」，
+#     而 pump 每次只 recv 到 `cap - 已用` 这么少 —— 留了第二份的空间，就不可能出现
+#     「一条记录正好塞满缓冲却还差 5 字节头」这种既占满又判不出上限的状态。
+const REC_LEN_BITS = 65535         # 长度字段的位宽：比 REC_BODY_MAX 大，差的那部分全归 -86
+
+view RecRing:
+    buf: Ptr @ 0        # 一次性堆缓冲，拥有；cap 字节
+    w: I32 @ 8          # 已收字节尾巴
+    cap: I32 @ 12       # 构造时定，默认 REC_CAP
+    need: I32 @ 16      # 上一次 take 还缺多少字节（0 = 不缺），纯诊断
+    err: I32 @ 20       # 上一次判决的返回码，纯诊断
+    ntake: I32 @ 24     # 累计交出去几条记录（门禁钉「拆三次喂进来」那一条要看它）
+const REC_RING_SIZE = 32
+
+# take 交出来的一条记录头：载荷已经在调用方给的缓冲里
+view RecHead:
+    type: I32 @ 0
+    version: I32 @ 4
+    len: I32 @ 8
+const REC_HEAD_SIZE = 12
+
+# ----------------------------------------------------------------
+# 二、生命周期
+# ----------------------------------------------------------------
+fn hub_rec_new() -> Ptr:
+    return hub_rec_nnew(REC_CAP)
+
+fn hub_rec_nnew(cap: I32) -> Ptr:
+    when cap <= REC_HDR_LEN:
+        return 0 as Ptr
+    let r: Ptr = ptr_calloc(1, REC_RING_SIZE as U64)
+    when r == 0:
+        return 0 as Ptr
+    let b: Ptr = ptr_calloc(1, cap as U64)
+    when b == 0:
+        ptr_free(r)
+        return 0 as Ptr
+    ptr_write_ptr(r, b)
+    ptr_write_i32(ptr_add(r, 8), 0)
+    ptr_write_i32(ptr_add(r, 12), cap)
+    return r
+
+fn hub_rec_free(r: Ptr):
+    when r == null:
+        return
+    ptr_free(ptr_read_ptr(r))
+    ptr_free(r)
+
+fn hub_rec_len(r: Ptr) -> I32:
+    when r == null:
+        return 0
+    return ptr_read_i32(ptr_add(r, 8))
+
+# 三个诊断读数（判据 5/7 的可见面）：调用方**不需要**它们也能用 take，但日志里要说清
+# 「上次为什么没给出记录、还缺几字节」，而让调用方按字节偏移自己读等于把布局抄第二遍 ——
+# 布局改了它不会红，只会读到别的字段。
+fn hub_rec_need(r: Ptr) -> I32:
+    when r == null:
+        return 0
+    return ptr_read_i32(ptr_add(r, 16))
+
+fn hub_rec_err(r: Ptr) -> I32:
+    when r == null:
+        return 0
+    return ptr_read_i32(ptr_add(r, 20))
+
+fn hub_rec_ntake(r: Ptr) -> I32:
+    when r == null:
+        return 0
+    return ptr_read_i32(ptr_add(r, 24))
+
+# ----------------------------------------------------------------
+# 三、往里灌字节
+#     feed  = 把一段**已知长度**的字节放进缓冲（对拍与门禁用它模拟任意分片）
+#     pump  = 对 fd 做一次 recv，收多少算多少
+#     两者都：0 = 正常（不保证凑齐一条记录）；-86 = 装不下（判据 6，已收字节一个不丢）；
+#     -88 = 对端关闭（判据 7）；-81 = 入参不合法。
+# ----------------------------------------------------------------
+fn rec_room(r: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(r, 12)) - ptr_read_i32(ptr_add(r, 8))
+
+# 判决之后把返回码留在环上（判据 7 的可见面）：日志里要说「上次到底为什么没给出记录」，
+# 而 `err` 只有 take 写、pump 与 feed 不写的话，pump 报完 EOF 之后 `hub_rec_err` 还停在
+# 上一次 take 的码上 —— 那比没有诊断更糟。
+fn rec_seterr(r: Ptr, code: I32) -> I32:
+    ptr_write_i32(ptr_add(r, 20), code)
+    return code
+
+fn hub_rec_feed(r: Ptr, p: Ptr, n: I32) -> I32:
+    when r == null || p == null || n < 0:
+        return CR_ERR_ARG
+    when n == 0:
+        return rec_seterr(r, CR_ERR_END)       # 「喂了个空」= 对端关闭，不是「啥也没发生」
+    when n > rec_room(r):
+        return rec_seterr(r, CR_ERR_SIZE)
+    let w: I32 = ptr_read_i32(ptr_add(r, 8))
+    ptr_memcpy(ptr_add(ptr_read_ptr(r), w), p, n as U64)
+    ptr_write_i32(ptr_add(r, 8), w + n)
+    return rec_seterr(r, 0)
+
+fn hub_rec_pump(r: Ptr, fd: I32) -> I32:
+    when r == null || fd < 0:
+        return CR_ERR_ARG
+    let room: I32 = rec_room(r)
+    when room <= 0:
+        return rec_seterr(r, CR_ERR_SIZE)
+    let w: I32 = ptr_read_i32(ptr_add(r, 8))
+    let got: I32 = hub_recv(fd, ptr_add(ptr_read_ptr(r), w), room as U64, 0)
+    when got == 0:
+        return rec_seterr(r, CR_ERR_END)
+    when got < 0:
+        return rec_seterr(r, CR_ERR_STATE)     # 读错（含超时）不是 EOF，也不该被当成一条记录
+    ptr_write_i32(ptr_add(r, 8), w + got)
+    return rec_seterr(r, 0)
+
+# ----------------------------------------------------------------
+# 四、只拿一条完整记录
+#     0 = 交出来一条（head 三个字段有效，载荷已拷进 body）
+#     CR_ERR_END = 缓冲里攒的还不够一条（调用方去 pump，**这不是错误**）
+#     CR_ERR_SIZE = 声明的长度越限，或 body 装不下
+#     CR_ERR_ARG  = 入参不合法
+#     失败路径不动缓冲：一条越限的记录留在原地，调用方可以据此断连，也可以按 §四末注
+#     的方式手工清环，但本层不自作主张丢字节（丢字节的症状是「连接还活着，数据少一截」）。
+# ----------------------------------------------------------------
+fn hub_rec_take(r: Ptr, body: Ptr, bcap: I32, head: Ptr) -> I32:
+    when r == null || body == null || head == null || bcap <= 0:
+        return CR_ERR_ARG
+    let w: I32 = ptr_read_i32(ptr_add(r, 8))
+    when w < REC_HDR_LEN:
+        ptr_write_i32(ptr_add(r, 16), REC_HDR_LEN - w)
+        ptr_write_i32(ptr_add(r, 20), CR_ERR_END)
+        return CR_ERR_END
+    let b: Ptr = ptr_read_ptr(r)
+    let plen: I32 = ((ptr_read_u8(ptr_add(b, 3)) as I32) * 256) + (ptr_read_u8(ptr_add(b, 4)) as I32)
+    when plen > REC_BODY_MAX:
+        ptr_write_i32(ptr_add(r, 16), 0)
+        ptr_write_i32(ptr_add(r, 20), CR_ERR_SIZE)
+        return CR_ERR_SIZE                     # 判据 2：等字节之前先比上限
+    when w < REC_HDR_LEN + plen:
+        ptr_write_i32(ptr_add(r, 16), REC_HDR_LEN + plen - w)
+        ptr_write_i32(ptr_add(r, 20), CR_ERR_END)
+        return CR_ERR_END
+    when bcap < plen:
+        ptr_write_i32(ptr_add(r, 16), 0)
+        ptr_write_i32(ptr_add(r, 20), CR_ERR_SIZE)
+        return CR_ERR_SIZE                     # 绝不截断（同 hub_bn 判断 4）
+    ptr_write_i32(head, ptr_read_u8(b) as I32)
+    ptr_write_i32(ptr_add(head, 4), ((ptr_read_u8(ptr_add(b, 1)) as I32) * 256) + (ptr_read_u8(ptr_add(b, 2)) as I32))
+    ptr_write_i32(ptr_add(head, 8), plen)
+    ptr_memcpy(body, ptr_add(b, REC_HDR_LEN), plen as U64)
+    let left: I32 = w - REC_HDR_LEN - plen
+    when left > 0:
+        ptr_memcpy(b, ptr_add(b, REC_HDR_LEN + plen), left as U64)
+    ptr_write_i32(ptr_add(r, 8), left)
+    ptr_write_i32(ptr_add(r, 16), 0)
+    ptr_write_i32(ptr_add(r, 20), 0)
+    ptr_write_i32(ptr_add(r, 24), ptr_read_i32(ptr_add(r, 24)) + 1)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、发送侧
+#     头的 5 字节写在**局部**（一个 I64 就够，不占堆），载荷由调用方给。
+#     0 载荷是合法的（空应用数据记录），但 `p == null` 不合法 —— 区分「没有内容」与
+#     「没给指针」，否则调用方传错参数会写成一次静默的空记录。
+#     返回：成功 = 上线的总字节数（5 + n）；失败 = 错误码，且**不报「发了多少」**
+#     （半条流已经不可恢复，调用方只能断连，重放不是本层的语义）。
+# ----------------------------------------------------------------
+fn hub_rec_whead(h: Ptr, type: I32, ver: I32, len: I32):
+    ptr_write_u8(h, type as U8)
+    ptr_write_u8(ptr_add(h, 1), (ver / 256) as U8)
+    ptr_write_u8(ptr_add(h, 2), (ver % 256) as U8)
+    ptr_write_u8(ptr_add(h, 3), (len / 256) as U8)
+    ptr_write_u8(ptr_add(h, 4), (len % 256) as U8)
+
+# 写满 n 字节或报「送不动了」：返回实际写出的字节数（可能小于 n）。
+# 公开的（`hub_` 前缀）不是疏忽而是必要 —— 握手层要把一整段待发字节（三条记录拼在一起）
+# 一次推上 fd，那条「不许假设一次 send 写得完」的判断只能有一份；抄第二份就会有一份忘记。
+fn hub_rec_wput(fd: I32, p: Ptr, n: I32) -> I32:
+    let sent: I32 = 0
+    loop:
+        when sent >= n:
+            break
+        let w: I32 = hub_send(fd, ptr_add(p, sent), (n - sent) as U64, 0)
+        when w <= 0:
+            return sent
+        sent = sent + w
+    return sent
+
+fn hub_rec_send(fd: I32, type: I32, ver: I32, p: Ptr, n: I32) -> I32:
+    when fd < 0 || p == null || n < 0:
+        return CR_ERR_ARG
+    when n > REC_BODY_MAX:
+        return CR_ERR_SIZE                     # 判据 9：一个字节都不许上线
+    let h: I64 = 0
+    hub_rec_whead(&h as Ptr, type, ver, n)
+    let got: I32 = hub_rec_wput(fd, &h as Ptr, REC_HDR_LEN)
+    when got != REC_HDR_LEN:
+        return CR_ERR_STATE                    # 判据 8
+    when n > 0:
+        got = hub_rec_wput(fd, p, n)
+        when got != n:
+            return CR_ERR_STATE
+    return REC_HDR_LEN + n

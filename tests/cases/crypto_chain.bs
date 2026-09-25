@@ -1,0 +1,471 @@
+# ================================================================
+# @title: crypto_chain 向量门禁 — 证书链验证（18 场景判决 + 装载次序/容量/只读/why 重置）
+# @layer: tests
+# @description: 用 tests/pki_gen.py 生成的链考卷逐行走 hub_chain_verify，钉住 (返回码, 本机 why, 表内张数)，并把 openssl verify 的 pass/fail 与本层的 pass/fail **现场重算**一遍与考卷的 SC 列对账；再用单元段钉住装载次序=表内次序、链不去重、坏证书不改表、两道容量上限的**分档**、验证只读、以及 why 每次判决都要重置
+# @related: L4-domain/crypto/hub_chain.bs, L4-domain/crypto/hub_trust.bs, L4-domain/crypto/hub_x509.bs, tests/pki_gen.py
+# @ai_keywords: certificate chain, 链验证, pathlen, 信任锚, 门禁, 对拍, selfclaim, 容量, L4, crypto
+# @usage: bash tests/run.sh crypto_chain
+# @complexity: high
+# ================================================================
+#
+# 期望值出处（**一条都没手抄**）：PKI_<场景>_{Q,T,QN,TN,NOW,HOST,RC,WHY,OSSL,SC,NOTE} 全部
+# 由 `python3 tests/pki_gen.py --emit` 生成，其中 OSSL 是当场调 `openssl verify` 取的判决。
+# 链与锚写成**逗号分隔的 fixture 名**而不是字节：同一张证书在多个场景里复用，把字节抄十八遍
+# 只会让「改考卷」多十七条退路。名字→字节的解析在本文件下面（fx_hex/fx_n），一个名字一条。
+#
+# SC 那一列**不采信回声**：本层按 (rc==0) 与 OSSL 现场重算 pass/fail 是否相反，再与考卷给的
+# SC 比。这样「实现被悄悄放宽」会让那一行的 sc 格红，而「考卷与实现同时被人改成一致」才会全绿
+# —— 后者要改的是生成脚本，那条路上还有 CHAIN_SPEC 的理由登记与反查（pki_gen.py 判据 C1）。
+#
+# 三个数用**字面量**钉，不取生成值的回声（同 crypto_trust 的 TRUST_SELFCOUNT 口径）：
+#   CHAIN_SELFCOUNT —— 与基准主张不同的场景数。想悄悄取消一条严格性，必须同时改这里。
+#   CHAIN_NSCEN     —— 场景行数。删行等于降覆盖。
+#   CHAIN_UNITS     —— 单元段行数，同上。
+# 另有一条比「数对」更强的：PKI_CHAIN_TAGS 与本层 CHAIN_TAGS 字面量**逐字节全等** —— 加一张
+# fixture 就必须在这里加一条解析分支，漏了那条分支不会悄悄过去，会红在用它的那一行。
+#
+# 单元段测的是十八行考卷**形状上测不到**的三件事：
+#   1) 表内次序 = 插入次序（判据 12「不重排」的正面：调用方给什么序就走什么序）；
+#   2) 链**不去重**（与 hub_trust 判据 6 相反 —— 同一份字节发两遍是真实世界的坏服务器行为，
+#      而去重会把「链里有两张一样的」这一格从判决里抹掉）；失败不改表 + 失败之后仍可继续装；
+#   3) 两道容量上限的**分档**：越限必须在 parse 之前判，所以「越限 + 全垃圾」也回 -86；
+#      「没越限的垃圾」必须回**另一个码**。两格同码就说明「装不下」伪装成了「结构错」，
+#      而 TLS 消息里的证书数组本身没有长度上限，调用方分不清就没法决定是「换锚重试」还是「断连」。
+#
+# why 每次判决都要重置（verdicts() 最后四格）：判据 11 把细分原因交给 why，而调用方复用同一个
+# 变量。一次失败之后紧跟一次成功，若实现只在失败路径写 why，日志里就会把**上一次**的原因读成
+# 这一次的判决依据 —— 那种错在只有失败场景的考卷里永远是绿的，所以这里刻意把「失败→成功」排在
+# 一起测。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_x509.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/crypto/hub_chain.bs"
+import "tests/pki_fx.bs"
+
+const CHAIN_SELFCOUNT: I32 = 2
+const CHAIN_NSCEN: I32 = 18
+const CHAIN_UNITS: I32 = 66
+
+# 考卷里出现的所有 fixture 名，与 PKI_CHAIN_TAGS 逐字节比。顺序也要一样：这一条同时钉住了
+# 「生成侧的名字表」与「本文件下面那两条解析函数」是同一套名字。
+const CHAIN_TAGS: Ptr = "deep,ecint,gtime,int,leaf,ncint,noeku,root,sha1leaf,sub,wrongint"
+
+# 单元段不再自己抄一份 host/now：全部借 cok 与 cwronghost 那两行的考卷值。手抄一个时间戳就是
+# 给「生成侧改了有效期、门禁还按老日子判」留一条无声的路。
+
+let fails: I32 = 0
+let selfn: I32 = 0
+let scen: I32 = 0
+let units: I32 = 0
+let tok: Ptr = null       # 逗号表的第 i 个名字的落地缓冲
+
+fn main() -> I32:
+    tok = ptr_calloc(1, 16 as U64)
+    rows()
+    names()
+    tables()
+    caps()
+    verdicts()
+    code("hc.selfclaim", yes(selfn == CHAIN_SELFCOUNT), 1)
+    hub_println(hub_format("hc.selfclaim n=%d want=%d" as Ptr, selfn, CHAIN_SELFCOUNT) as Ptr)
+    code("hc.scenes", yes(scen == CHAIN_NSCEN), 1)
+    code("hc.sceneseq", scen, CHAIN_NSCEN)
+    code("hc.emitted", PKI_CHAIN_N, CHAIN_NSCEN)
+    code("hc.selfemit", PKI_CHAIN_SELFCOUNT, CHAIN_SELFCOUNT)
+    when units != CHAIN_UNITS:
+        hub_println(hub_format("!! 单元行数 %d != %d：删行等于降覆盖" as Ptr, units, CHAIN_UNITS) as Ptr)
+        fails = fails + 1
+    code("hc.units", yes(units == CHAIN_UNITS), 1)
+    hub_println(hub_format("== 链验证门禁完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    ptr_free(tok)
+    return fails
+
+# ----------------------------------------------------------------
+# 一、18 个场景 × 七格：装载张数（链/锚）、返回码、why、判决之后的张数、SC 对账
+#     每行新开两张表：判据 10 说失败不改表，共用的话前一行的残留会替后一行「已经装好了」。
+#     cpathlen 与 cplpin 是一对：同一条深链，前者锚 root、后者锚 int（链末即锚）。只留前一格，
+#     pathlen 的突变有两条腿可以同时把它撑成 -85/8 —— 两条腿等于谁都没钉。
+# ----------------------------------------------------------------
+fn rows():
+    pc("cok" as Ptr, PKI_COK_Q, PKI_COK_T, PKI_COK_NOW, PKI_COK_HOST, wof(PKI_COK_RC, PKI_COK_WHY, PKI_COK_OSSL, PKI_COK_SC, PKI_COK_QN, PKI_COK_TN), PKI_COK_NOTE)
+    pc("cfull" as Ptr, PKI_CFULL_Q, PKI_CFULL_T, PKI_CFULL_NOW, PKI_CFULL_HOST, wof(PKI_CFULL_RC, PKI_CFULL_WHY, PKI_CFULL_OSSL, PKI_CFULL_SC, PKI_CFULL_QN, PKI_CFULL_TN), PKI_CFULL_NOTE)
+    pc("csole" as Ptr, PKI_CSOLE_Q, PKI_CSOLE_T, PKI_CSOLE_NOW, PKI_CSOLE_HOST, wof(PKI_CSOLE_RC, PKI_CSOLE_WHY, PKI_CSOLE_OSSL, PKI_CSOLE_SC, PKI_CSOLE_QN, PKI_CSOLE_TN), PKI_CSOLE_NOTE)
+    pc("canchin" as Ptr, PKI_CANCHIN_Q, PKI_CANCHIN_T, PKI_CANCHIN_NOW, PKI_CANCHIN_HOST, wof(PKI_CANCHIN_RC, PKI_CANCHIN_WHY, PKI_CANCHIN_OSSL, PKI_CANCHIN_SC, PKI_CANCHIN_QN, PKI_CANCHIN_TN), PKI_CANCHIN_NOTE)
+    pc("csub" as Ptr, PKI_CSUB_Q, PKI_CSUB_T, PKI_CSUB_NOW, PKI_CSUB_HOST, wof(PKI_CSUB_RC, PKI_CSUB_WHY, PKI_CSUB_OSSL, PKI_CSUB_SC, PKI_CSUB_QN, PKI_CSUB_TN), PKI_CSUB_NOTE)
+    pc("cnoeku" as Ptr, PKI_CNOEKU_Q, PKI_CNOEKU_T, PKI_CNOEKU_NOW, PKI_CNOEKU_HOST, wof(PKI_CNOEKU_RC, PKI_CNOEKU_WHY, PKI_CNOEKU_OSSL, PKI_CNOEKU_SC, PKI_CNOEKU_QN, PKI_CNOEKU_TN), PKI_CNOEKU_NOTE)
+    pc("cbadorder" as Ptr, PKI_CBADORDER_Q, PKI_CBADORDER_T, PKI_CBADORDER_NOW, PKI_CBADORDER_HOST, wof(PKI_CBADORDER_RC, PKI_CBADORDER_WHY, PKI_CBADORDER_OSSL, PKI_CBADORDER_SC, PKI_CBADORDER_QN, PKI_CBADORDER_TN), PKI_CBADORDER_NOTE)
+    pc("cnotca" as Ptr, PKI_CNOTCA_Q, PKI_CNOTCA_T, PKI_CNOTCA_NOW, PKI_CNOTCA_HOST, wof(PKI_CNOTCA_RC, PKI_CNOTCA_WHY, PKI_CNOTCA_OSSL, PKI_CNOTCA_SC, PKI_CNOTCA_QN, PKI_CNOTCA_TN), PKI_CNOTCA_NOTE)
+    pc("cpathlen" as Ptr, PKI_CPATHLEN_Q, PKI_CPATHLEN_T, PKI_CPATHLEN_NOW, PKI_CPATHLEN_HOST, wof(PKI_CPATHLEN_RC, PKI_CPATHLEN_WHY, PKI_CPATHLEN_OSSL, PKI_CPATHLEN_SC, PKI_CPATHLEN_QN, PKI_CPATHLEN_TN), PKI_CPATHLEN_NOTE)
+    pc("cplpin" as Ptr, PKI_CPLPIN_Q, PKI_CPLPIN_T, PKI_CPLPIN_NOW, PKI_CPLPIN_HOST, wof(PKI_CPLPIN_RC, PKI_CPLPIN_WHY, PKI_CPLPIN_OSSL, PKI_CPLPIN_SC, PKI_CPLPIN_QN, PKI_CPLPIN_TN), PKI_CPLPIN_NOTE)
+    pc("cnoanchor" as Ptr, PKI_CNOANCHOR_Q, PKI_CNOANCHOR_T, PKI_CNOANCHOR_NOW, PKI_CNOANCHOR_HOST, wof(PKI_CNOANCHOR_RC, PKI_CNOANCHOR_WHY, PKI_CNOANCHOR_OSSL, PKI_CNOANCHOR_SC, PKI_CNOANCHOR_QN, PKI_CNOANCHOR_TN), PKI_CNOANCHOR_NOTE)
+    pc("cwrongkey" as Ptr, PKI_CWRONGKEY_Q, PKI_CWRONGKEY_T, PKI_CWRONGKEY_NOW, PKI_CWRONGKEY_HOST, wof(PKI_CWRONGKEY_RC, PKI_CWRONGKEY_WHY, PKI_CWRONGKEY_OSSL, PKI_CWRONGKEY_SC, PKI_CWRONGKEY_QN, PKI_CWRONGKEY_TN), PKI_CWRONGKEY_NOTE)
+    pc("cnorsa" as Ptr, PKI_CNORSA_Q, PKI_CNORSA_T, PKI_CNORSA_NOW, PKI_CNORSA_HOST, wof(PKI_CNORSA_RC, PKI_CNORSA_WHY, PKI_CNORSA_OSSL, PKI_CNORSA_SC, PKI_CNORSA_QN, PKI_CNORSA_TN), PKI_CNORSA_NOTE)
+    pc("cnotyet" as Ptr, PKI_CNOTYET_Q, PKI_CNOTYET_T, PKI_CNOTYET_NOW, PKI_CNOTYET_HOST, wof(PKI_CNOTYET_RC, PKI_CNOTYET_WHY, PKI_CNOTYET_OSSL, PKI_CNOTYET_SC, PKI_CNOTYET_QN, PKI_CNOTYET_TN), PKI_CNOTYET_NOTE)
+    pc("cexpired" as Ptr, PKI_CEXPIRED_Q, PKI_CEXPIRED_T, PKI_CEXPIRED_NOW, PKI_CEXPIRED_HOST, wof(PKI_CEXPIRED_RC, PKI_CEXPIRED_WHY, PKI_CEXPIRED_OSSL, PKI_CEXPIRED_SC, PKI_CEXPIRED_QN, PKI_CEXPIRED_TN), PKI_CEXPIRED_NOTE)
+    pc("canchorexp" as Ptr, PKI_CANCHOREXP_Q, PKI_CANCHOREXP_T, PKI_CANCHOREXP_NOW, PKI_CANCHOREXP_HOST, wof(PKI_CANCHOREXP_RC, PKI_CANCHOREXP_WHY, PKI_CANCHOREXP_OSSL, PKI_CANCHOREXP_SC, PKI_CANCHOREXP_QN, PKI_CANCHOREXP_TN), PKI_CANCHOREXP_NOTE)
+    pc("cwronghost" as Ptr, PKI_CWRONGHOST_Q, PKI_CWRONGHOST_T, PKI_CWRONGHOST_NOW, PKI_CWRONGHOST_HOST, wof(PKI_CWRONGHOST_RC, PKI_CWRONGHOST_WHY, PKI_CWRONGHOST_OSSL, PKI_CWRONGHOST_SC, PKI_CWRONGHOST_QN, PKI_CWRONGHOST_TN), PKI_CWRONGHOST_NOTE)
+    pc("csha1" as Ptr, PKI_CSHA1_Q, PKI_CSHA1_T, PKI_CSHA1_NOW, PKI_CSHA1_HOST, wof(PKI_CSHA1_RC, PKI_CSHA1_WHY, PKI_CSHA1_OSSL, PKI_CSHA1_SC, PKI_CSHA1_QN, PKI_CSHA1_TN), PKI_CSHA1_NOTE)
+    return
+
+
+# 六个期望值打包成一个 int32 数组传进去：引导编译器**每个 fn 只收 8 个参数**，而每行要钉的
+# 量正好是 12 个（链名表、锚名表、张数 ×2、now、host、rc、why、ossl、sc、note）。数组那一头
+# 由 wof() 集中写，写错顺序的可能比十六个散装实参低得多，且顺序只在这一处出现。
+fn wof(rc: I32, why: I32, ossl: I32, sc: I32, qn: I32, tn: I32) -> Ptr:
+    let w: Ptr = ptr_calloc(6, 4)
+    ptr_write_i32(w, rc)
+    ptr_write_i32(ptr_add(w, 4), why)
+    ptr_write_i32(ptr_add(w, 8), ossl)
+    ptr_write_i32(ptr_add(w, 12), sc)
+    ptr_write_i32(ptr_add(w, 16), qn)
+    ptr_write_i32(ptr_add(w, 20), tn)
+    return w
+
+
+fn pc(tag: Ptr, q: Ptr, t: Ptr, now: I64, host: Ptr, w: Ptr, note: Ptr):
+    let wrc: I32 = ptr_read_i32(w)
+    let wwhy: I32 = ptr_read_i32(ptr_add(w, 4))
+    let wossl: I32 = ptr_read_i32(ptr_add(w, 8))
+    let wsc: I32 = ptr_read_i32(ptr_add(w, 12))
+    let qn: I32 = ptr_read_i32(ptr_add(w, 16))
+    let tn: I32 = ptr_read_i32(ptr_add(w, 20))
+    let c: Ptr = hub_chain_new()
+    let tr: Ptr = hub_trust_new()
+    code(pf("loadq" as Ptr, tag), load_list(c, tr, q, 0), qn)
+    code(pf("loadt" as Ptr, tag), load_list(c, tr, t, 1), tn)
+    let why: I32 = 0
+    let rc: I32 = hub_chain_verify(c, tr, now, host, hub_strlen(host), &why as Ptr)
+    code(pf("rc" as Ptr, tag), rc, wrc)
+    code(pf("why" as Ptr, tag), why, wwhy)
+    code(pf("n" as Ptr, tag), hub_chain_n(c), qn)
+    code(pf("tn" as Ptr, tag), hub_trust_n(tr), tn)
+    # OSSL 那一列是 openssl 的**退出码**（0=通过，1=不通过），所以比的是两边的「通过」布尔值。
+    code(pf("sc" as Ptr, tag), yes(yes(rc == 0) != yes(wossl == 0)), wsc)
+    selfn = selfn + wsc
+    scen = scen + 1
+    hub_println(hub_format("%s # %s" as Ptr, tag, note) as Ptr)
+    hub_chain_free(c)
+    hub_trust_free(tr)
+    ptr_free(w)
+    return
+
+# ----------------------------------------------------------------
+# 二、名字表：fixture 名 → 字节。名字不认识回 null，装载器把它当成「这一行不通过」，
+#     于是新增 fixture 却忘了在这里加一条分支时，红的是**用到它的那一行**而不是整表。
+# ----------------------------------------------------------------
+fn names():
+    eq("hn.tags", PKI_CHAIN_TAGS, CHAIN_TAGS)
+    u("hn.deep", yes(fx_hex("deep" as Ptr) != null), 1)
+    u("hn.ecint", yes(fx_hex("ecint" as Ptr) != null), 1)
+    u("hn.gtime", yes(fx_hex("gtime" as Ptr) != null), 1)
+    u("hn.int", yes(fx_hex("int" as Ptr) != null), 1)
+    u("hn.leaf", yes(fx_hex("leaf" as Ptr) != null), 1)
+    u("hn.ncint", yes(fx_hex("ncint" as Ptr) != null), 1)
+    u("hn.noeku", yes(fx_hex("noeku" as Ptr) != null), 1)
+    u("hn.root", yes(fx_hex("root" as Ptr) != null), 1)
+    u("hn.sha1leaf", yes(fx_hex("sha1leaf" as Ptr) != null), 1)
+    u("hn.sub", yes(fx_hex("sub" as Ptr) != null), 1)
+    u("hn.wrongint", yes(fx_hex("wrongint" as Ptr) != null), 1)
+    u("hn.bogus", yes(fx_hex("nope" as Ptr) == null), 1)
+    u("hn.empty", yes(fx_hex("" as Ptr) == null), 1)
+    # 名字与字节数的配对：只改一边的话解出来的字节会短一截，症状与字面量截断一样难查
+    u("hn.ndeep", fx_n("deep" as Ptr), PKI_DEEP_N)
+    u("hn.nleaf", fx_n("leaf" as Ptr), PKI_LEAF_N)
+    return
+
+
+fn fx_hex(name: Ptr) -> Ptr:
+    when hub_strcmp(name, "deep" as Ptr) == 0:
+        return PKI_DEEP_HEX
+    when hub_strcmp(name, "ecint" as Ptr) == 0:
+        return PKI_ECINT_HEX
+    when hub_strcmp(name, "gtime" as Ptr) == 0:
+        return PKI_GTIME_HEX
+    when hub_strcmp(name, "int" as Ptr) == 0:
+        return PKI_INT_HEX
+    when hub_strcmp(name, "leaf" as Ptr) == 0:
+        return PKI_LEAF_HEX
+    when hub_strcmp(name, "ncint" as Ptr) == 0:
+        return PKI_NCINT_HEX
+    when hub_strcmp(name, "noeku" as Ptr) == 0:
+        return PKI_NOEKU_HEX
+    when hub_strcmp(name, "root" as Ptr) == 0:
+        return PKI_ROOT_HEX
+    when hub_strcmp(name, "sha1leaf" as Ptr) == 0:
+        return PKI_SHA1LEAF_HEX
+    when hub_strcmp(name, "sub" as Ptr) == 0:
+        return PKI_SUB_HEX
+    when hub_strcmp(name, "wrongint" as Ptr) == 0:
+        return PKI_WRONGINT_HEX
+    return null
+
+
+fn fx_n(name: Ptr) -> I32:
+    when hub_strcmp(name, "deep" as Ptr) == 0:
+        return PKI_DEEP_N
+    when hub_strcmp(name, "ecint" as Ptr) == 0:
+        return PKI_ECINT_N
+    when hub_strcmp(name, "gtime" as Ptr) == 0:
+        return PKI_GTIME_N
+    when hub_strcmp(name, "int" as Ptr) == 0:
+        return PKI_INT_N
+    when hub_strcmp(name, "leaf" as Ptr) == 0:
+        return PKI_LEAF_N
+    when hub_strcmp(name, "ncint" as Ptr) == 0:
+        return PKI_NCINT_N
+    when hub_strcmp(name, "noeku" as Ptr) == 0:
+        return PKI_NOEKU_N
+    when hub_strcmp(name, "root" as Ptr) == 0:
+        return PKI_ROOT_N
+    when hub_strcmp(name, "sha1leaf" as Ptr) == 0:
+        return PKI_SHA1LEAF_N
+    when hub_strcmp(name, "sub" as Ptr) == 0:
+        return PKI_SUB_N
+    when hub_strcmp(name, "wrongint" as Ptr) == 0:
+        return PKI_WRONGINT_N
+    return 0
+
+
+# 抄出逗号表的第 i 段（写进全局 tok）。链与锚都用它，两侧走法必须一样。
+fn n_at(s: Ptr, i: I32) -> Ptr:
+    let e: I32 = sep_at(s, i)
+    let ln: I32 = e - i
+    when ln > 15:
+        ln = 15
+    ptr_memcpy(tok, ptr_add(s, i), ln as U64)
+    ptr_write_u8(ptr_add(tok, ln), 0 as U8)
+    return tok
+
+
+fn sep_at(s: Ptr, i: I32) -> I32:
+    let j: I32 = i
+    loop:
+        let c: I32 = ptr_read_u8(ptr_add(s, j)) as I32
+        when c == 0 || c == 44:
+            break
+        j = j + 1
+    return j
+
+
+# 装进链（which=0）或信任库（which=1）；回**装进去的张数**，任何一步不成都回 -1，
+# 于是那一行的 loadq/loadt 格红，而判决格跟着红 —— 考卷不会替一张没装上的证书作证。
+fn load_list(c: Ptr, tr: Ptr, list: Ptr, which: I32) -> I32:
+    let j: I32 = 0
+    let k: I32 = 0
+    loop:
+        let dl: I32 = 0
+        let b: Ptr = fxder(n_at(list, j), &dl as Ptr)
+        when b == null:
+            return -1
+        let added: I32 = 0
+        let rc: I32 = 0
+        when which == 0:
+            rc = hub_chain_add(c, b, dl, &added as Ptr)
+        else:
+            rc = hub_trust_add_der(tr, b, dl, &added as Ptr)
+        ptr_free(b)
+        when rc != 0 || added != 1:
+            return -1
+        k = k + 1
+        let e: I32 = sep_at(list, j)
+        when ptr_read_u8(ptr_add(list, e)) as I32 != 44:
+            break
+        j = e + 1
+    return k
+
+
+fn bin_of(hex: Ptr, n: I32) -> Ptr:
+    let b: Ptr = ptr_calloc(1, (n + 1) as U64)
+    hub_text_hex_to_bin(hex, b, n)
+    return b
+
+
+fn fxder(name: Ptr, out_len: Ptr) -> Ptr:
+    let hex: Ptr = fx_hex(name)
+    when hex == null:
+        return null
+    let n: I32 = fx_n(name)
+    let b: Ptr = ptr_calloc(1, (n + 1) as U64)
+    hub_text_hex_to_bin(hex, b, n)
+    when out_len != null:
+        ptr_write_i32(out_len, n)
+    return b
+
+# ----------------------------------------------------------------
+# 三、表的本性：次序 = 插入次序、拷贝不是别名、**不去重**、坏证书不改表且之后仍可继续装
+# ----------------------------------------------------------------
+fn tables():
+    let c: Ptr = hub_chain_new()
+    let dl: I32 = 0
+    let l: Ptr = fxder("leaf" as Ptr, &dl as Ptr)
+    let di: I32 = 0
+    let iv: Ptr = fxder("int" as Ptr, &di as Ptr)
+    let added: I32 = 0
+    u("ct.new", hub_chain_n(c), 0)
+    u("ct.newnull", hub_chain_n(null), -1)
+    u("ct.add1", hub_chain_add(c, l, dl, &added as Ptr), 0)
+    u("ct.add1n", added, 1)
+    u("ct.add2", hub_chain_add(c, iv, di, &added as Ptr), 0)
+    u("ct.n", hub_chain_n(c), 2)
+    # 表内第 0 张必须是**先**装的 leaf：把两张换个个儿，本层的判决会变（判据 12 不重排）
+    u("ct.order", der_eq(c, 0, l, dl), 1)
+    u("ct.order2", der_eq(c, 1, iv, di), 1)
+    # 交回的指针归表所有，不是调用方那份（TLS 层发完就 free 自己的缓冲，别名会悬垂）
+    u("ct.copy", yes(hub_chain_der(c, 0, null) != l), 1)
+    # 链**不去重**：同一份字节再装一次必进表（与 hub_trust 判据 6 相反，那条口径不属于这里）
+    u("ct.dup", hub_chain_add(c, l, dl, &added as Ptr), 0)
+    u("ct.dupn", added, 1)
+    u("ct.dupn2", hub_chain_n(c), 3)
+    # 坏 DER 不进表（判据 10）：mv1ext 是 hub_x509_parse 按 -89 拒的那一张，装载必须拦住它
+    let mv: Ptr = bin_of(PKI_MV1EXT_HEX, PKI_MV1EXT_N)
+    u("ct.bad", hub_chain_add(c, mv, PKI_MV1EXT_N, &added as Ptr), PKI_MV1EXT_RC)
+    u("ct.badn", hub_chain_n(c), 3)
+    # 失败不写 added：调用方复用一个变量时，「0」与「没动过」的区别就是「一张没装」与「以为装了两张」
+    u("ct.badadd", added, 1)
+    ptr_free(mv)
+    # 失败之后仍可继续装载（回滚没把表弄脏，也没把计数改坏）
+    u("ct.after", hub_chain_add(c, iv, di, &added as Ptr), 0)
+    u("ct.aftern", hub_chain_n(c), 4)
+    u("ct.certnull", yes(hub_chain_cert(null, 0) == null), 1)
+    u("ct.certneg", yes(hub_chain_cert(c, -1) == null), 1)
+    u("ct.certob", yes(hub_chain_cert(c, 4) == null), 1)
+    u("ct.derob", yes(hub_chain_der(c, 9, null) == null), 1)
+    u("ct.derneg", yes(hub_chain_der(c, -1, null) == null), 1)
+    hub_chain_free(c)
+    ptr_free(l)
+    ptr_free(iv)
+    return
+
+
+# 第 i 张的字节与 want 全等（顺带把 out_len 那条口径钉住）
+fn der_eq(c: Ptr, i: I32, want: Ptr, wlen: I32) -> I32:
+    let got: I32 = 0
+    let d: Ptr = hub_chain_der(c, i, &got as Ptr)
+    when d == null:
+        return 0
+    when got != wlen:
+        return 0
+    return hub_x509_bytes_eq(d, 0, got, want, 0, wlen)
+
+# ----------------------------------------------------------------
+# 四、两道上限的**分档**（判据 9）：越限先于 parse，两类失败不同码
+# ----------------------------------------------------------------
+fn caps():
+    let c: Ptr = hub_chain_new()
+    let dl: I32 = 0
+    let l: Ptr = fxder("leaf" as Ptr, &dl as Ptr)
+    let added: I32 = 0
+    u("cc.argc", hub_chain_add(null, l, dl, null), CR_ERR_ARG)
+    u("cc.argd", hub_chain_add(c, null, dl, null), CR_ERR_ARG)
+    u("cc.zero", hub_chain_add(c, l, 0, null), CR_ERR_ARG)
+    u("cc.neg", hub_chain_add(c, l, 0 - 5, null), CR_ERR_ARG)
+    # 越限 + 全垃圾：必须回 -86。回 -87 就说明大小那一挡在 parse 之后，「装不下」被伪装成
+    # 「结构错」，调用方就没法在「对端发了一串超长的证书」与「证书本身坏了」之间分岔。
+    let big: Ptr = ptr_calloc(1, (CHAIN_DER_MAX + 1) as U64)
+    u("cc.size", hub_chain_add(c, big, CHAIN_DER_MAX + 1, null), CR_ERR_SIZE)
+    u("cc.sizen", hub_chain_n(c), 0)
+    ptr_free(big)
+    # 没越限的垃圾：必须是**另一个**非零码（parse 那一档），且不改表
+    let junk: Ptr = ptr_calloc(1, 8 as U64)
+    let jrc: I32 = hub_chain_add(c, junk, 8, &added as Ptr)
+    u("cc.junk", yes(jrc != 0 && jrc != CR_ERR_SIZE), 1)
+    u("cc.junkn", hub_chain_n(c), 0)
+    ptr_free(junk)
+    # 装满 CHAIN_MAX 张，再一张必须 -86，且已有槽一个字节都不动（判据 9 + 10）
+    let k: I32 = 0
+    let okr: I32 = 0
+    loop:
+        when k >= CHAIN_MAX:
+            break
+        let rc: I32 = hub_chain_add(c, l, dl, &added as Ptr)
+        when rc != 0:
+            okr = rc
+            k = CHAIN_MAX
+        else:
+            k = k + 1
+    u("cc.fill", okr, 0)
+    u("cc.filln", hub_chain_n(c), CHAIN_MAX)
+    u("cc.over", hub_chain_add(c, l, dl, &added as Ptr), CR_ERR_SIZE)
+    u("cc.overn", hub_chain_n(c), CHAIN_MAX)
+    u("cc.overadd", added, 1)
+    # 满了之后仍可 free（槽位计数与指针一致，回滚没留悬垂）
+    hub_chain_free(c)
+    ptr_free(l)
+    return
+
+# ----------------------------------------------------------------
+# 五、判决的入参档 + 「只读」 + why 每次重置
+# ----------------------------------------------------------------
+fn verdicts():
+    let c: Ptr = hub_chain_new()
+    let tr: Ptr = hub_trust_new()
+    u("cn.loadq", load_list(c, tr, PKI_COK_Q as Ptr, 0), PKI_COK_QN)
+    u("cn.loadt", load_list(c, tr, PKI_COK_T as Ptr, 1), PKI_COK_TN)
+    let hl: I32 = hub_strlen(PKI_COK_HOST)
+    let why: I32 = 0
+    u("cn.ok", hub_chain_verify(c, tr, PKI_COK_NOW, PKI_COK_HOST, hl, &why as Ptr), 0)
+    u("cn.nowhy", why, CHAIN_WHY_NONE)
+    # why 传 null 不炸（调用方不关心细分时的正常写法）
+    u("cn.nullwhy", hub_chain_verify(c, tr, PKI_COK_NOW, PKI_COK_HOST, hl, null), 0)
+    # 入参档：一律 -81，不与「判决不通过」的 -85 混
+    u("cn.argc", hub_chain_verify(null, tr, PKI_COK_NOW, PKI_COK_HOST, hl, &why as Ptr), CR_ERR_ARG)
+    u("cn.argt", hub_chain_verify(c, null, PKI_COK_NOW, PKI_COK_HOST, hl, &why as Ptr), CR_ERR_ARG)
+    u("cn.argh", hub_chain_verify(c, tr, PKI_COK_NOW, null, hl, &why as Ptr), CR_ERR_ARG)
+    u("cn.arghl", hub_chain_verify(c, tr, PKI_COK_NOW, PKI_COK_HOST, 0, &why as Ptr), CR_ERR_ARG)
+    let e: Ptr = hub_chain_new()
+    u("cn.empty", hub_chain_verify(e, tr, PKI_COK_NOW, PKI_COK_HOST, hl, &why as Ptr), CR_ERR_ARG)
+    hub_chain_free(e)
+    # 验证只读：判完张数与第 0 张的字节都不许动（同一张表要能连着判两次，TLS 重试是常事）
+    u("cn.readonly", hub_chain_n(c), PKI_COK_QN)
+    let dl: I32 = 0
+    let l: Ptr = fxder("leaf" as Ptr, &dl as Ptr)
+    u("cn.readonlyb", der_eq(c, 0, l, dl), 1)
+    # why 重置：先判一次主机名不对，再判一次通过。只在失败路径写 why 的实现，最后一格是红的。
+    let w2: I32 = 0
+    u("cn.hostfail", hub_chain_verify(c, tr, PKI_COK_NOW, PKI_CWRONGHOST_HOST, hub_strlen(PKI_CWRONGHOST_HOST), &w2 as Ptr), CR_ERR_AUTH)
+    u("cn.hostwhy", w2, CHAIN_WHY_HOST)
+    u("cn.secondok", hub_chain_verify(c, tr, PKI_COK_NOW, PKI_COK_HOST, hl, &w2 as Ptr), 0)
+    u("cn.whyreset", w2, CHAIN_WHY_NONE)
+    hub_chain_free(c)
+    hub_trust_free(tr)
+    ptr_free(l)
+    return
+
+# ----------------------------------------------------------------
+# 打印与计数（与 crypto_trust 同一套：单元行计进 units，由 CHAIN_UNITS 那个字面量钉总数）
+# ----------------------------------------------------------------
+fn pf(suf: Ptr, tag: Ptr) -> Ptr:
+    return hub_format("%s.%s" as Ptr, tag, suf) as Ptr
+
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+
+fn eq(tag: Ptr, got: Ptr, wantp: Ptr):
+    let ok: I32 = yes(hub_strcmp(got, wantp) == 0)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d got=%s want=%s" as Ptr, tag, ok, got, wantp) as Ptr)
+    return
+
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0

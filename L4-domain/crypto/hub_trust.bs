@@ -1,0 +1,488 @@
+# ================================================================
+# @title: HubTrust — 信任锚装载（PEM CA bundle → 只读锚表 + 按主体名查槽）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 把一份 PEM 的 CA 文件读成一张只读的信任锚表：严格 base64、只收 CERTIFICATE 块、每张入表前先过 hub_x509_parse、一次装载全进或全不进、按字节全等去重。对外三件事：装（add_der / add_pem / load_file）、取（第 i 张的 DER 字节）、查（主体名等于给定 DER 名字的槽号）。不做任何信任判定 —— 验签、判有效期、认 CA 位都在链层
+# @related: core.bs, L1-base/hub_ptr.bs, hub_crerr.bs, hub_x509.bs
+# @ai_keywords: pem, ca bundle, 信任库, trust anchor, base64, 装载, subject, issuer 查找, 根证书, /etc/ssl/certs, L4, crypto
+# @usage: let t: Ptr = hub_trust_new(); hub_trust_add_pem(t, pem, n, &got as Ptr, &why as Ptr); let k: I32 = hub_trust_find_issuer(t, &c as Ptr)
+# @complexity: high
+# ================================================================
+#
+# 九条写在这里而不是藏在实现里的判断：
+#
+# 1) **只收标签恰好是 `CERTIFICATE` 的块，标签不对就是错，绝不「跳过继续」**。一个 CA 文件里
+#    出现 `BEGIN PRIVATE KEY` / `RSA PRIVATE KEY`，要么有人拿错了文件，要么有人在信任库里塞
+#    私钥；两种都不该被当成注释略过。`TRUSTED CERTIFICATE`（openssl 自己那套带信任位的格式）
+#    同样不收 —— 它不是一张 X.509 证书。「跳过」得到的库会报装载成功而锚数为 0 或只剩一半，
+#    症状是「某些站点连不上」，怀疑方向整条歪掉。
+# 2) **块外的文本一律忽略，块内不许再出现 `-----`**。PEM 是容器格式，发行版的
+#    `ca-certificates.crt` 开头就有注释头，照 `openssl x509` 的读法略过。但 BEGIN 与 END
+#    之间出现破折号就是上一个块没闭合 —— 这条自然落在判据 3 的字母表上（`-` 不是 base64
+#    字符），于是「没闭合的块」和「混进 url-safe 字母」都响亮地失败，而不是被下一个块救活。
+# 3) **base64 严格到比特**：字母表只有 `A-Za-z0-9+/`；空白只许 空格/`\t`/`\r`/`\n`；
+#    `=` 只许在末尾、个数与余量匹配（余 2 个字符配 `==`、余 3 个配一个 `=`、余 1 个一律非法）；
+#    **填充位里的非零余比特判死**。最后这半条比 openssl 严（它把 `QUJD` 和 `QUJE` 解成同一串
+#    字节），已按 selfclaim 口径登记。理由与 hub_asn1 的「非最小编码」同源：宽容的解码器让
+#    同一串文本解出不同字节，而锚表里的字节就是验签的输入。
+# 4) **入表之前先过 `hub_x509_parse`**，坏证书在装载时就响，不留到验签时。半坏的锚在场但字段
+#    定位不了，症状会推迟成「某条链建不起来」。代价是本层连 parse 拒绝的那类一起拒 —— 包括
+#    openssl 收得下而 parse 按判据回 `-89` 的证书（`mv1ext` 就是），那条严格性的归属写在判据
+#    4，不在链层。parse 的原码透传给调用方，本层不把它糊成同一个数。
+# 5) **一次 `add_pem` 全进或全不进**。半途失败的装载比失败更坏：它留下一个「装了 root 没装
+#    int」的表，而那种表建链失败的样子与「对方没发中间证书」一模一样。落法是逐块解好就入表，
+#    任一块出错就把**本次**新提交的槽退回原状（`trust_rollback`）。
+# 6) **去重只认字节全等**。同一张根在 `/etc/ssl/certs` 里既有实体文件又有符号链接、bundle
+#    里也可能贴两遍；不去重的话「找签发者」返回哪个槽取决于装载顺序。全等去重**不**处理
+#    「同一把键换了名字」或「同名字两把键」，那是链层的事，别在这里假装解决。openssl 的
+#    `c_rehash` 按 subject hash 建软链，是另一套口径，本层不引它。
+# 7) **三道容量上限，超了回 `-86`，不 realloc**：`TRUST_MAX` 张锚、单张 `TRUST_DER_MAX` 字节、
+#    单次文本 `TRUST_PEM_MAX` 字节。信任库是启动时装一次、之后只读的东西；动态增长换来的是
+#    每次查询都得防 realloc 之后指针失效，而 `hub_trust_der` 交回的正是**表内指针**。
+# 8) **查询把「没有」与「出错」分开，装载把「装了几张」与「为什么没装」分开**：
+#    `hub_trust_find_*` 回 `>= 0` 的槽号或 `-1`（没有；参数非法也是 `-1`，因为它不可能有结果，
+#    调用方对二者处置相同 —— 建链失败）。装载函数返回码只说装载成没成，张数走 `added`，
+#    细分原因走 `why`。why 只在本机看，不编进返回码：同 hub_crerr 对 `-89` 的口径，对端可
+#    影响的细节一旦有了不同的码，就会经日志被远端观测到。
+# 9) **失败路径不改表**：判据 5 的机械后果是错误返回之后 `n`、已有槽与之前完全一致。门禁按
+#    「失败前后 `hub_trust_n` 相同」钉这条，而不是只看返回码 —— 只认返回码的断言等于允许
+#    「报错了但表已经脏」。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_x509.bs"
+
+const TRUST_MAX = 256
+const TRUST_DER_MAX = 32768
+const TRUST_PEM_MAX = 4194304
+
+# 句柄就是一次 calloc 的定长表：[n:I32 @0][pad @4][槽 × TRUST_MAX]
+# 槽 = [der:Ptr @0][dlen:I32 @8][sub_off:I32 @12][sub_len:I32 @16][pad @20]
+# sub_off/sub_len 在入表那一次由 hub_x509_parse 填好，查询因此不必每张重解一遍
+const TRUST_HDR = 8
+const TRUST_SLOT = 24
+const TRUST_S_DER = 0
+const TRUST_S_DLEN = 8
+const TRUST_S_SUB = 12
+const TRUST_S_SUBLEN = 16
+
+# 装载失败的本机原因（判据 8：不进返回码）
+const TRUST_WHY_NONE = 0
+const TRUST_WHY_LABEL = 1        # BEGIN/END 的标签不是 CERTIFICATE
+const TRUST_WHY_B64 = 2          # 字母表外的字符（含 url-safe 的 `-` `_`、块内破折号）
+const TRUST_WHY_PAD = 3          # `=` 的位置/个数/余比特不合规
+const TRUST_WHY_END = 4          # BEGIN 之后没有对应的 END
+const TRUST_WHY_EMPTY = 5        # 一个 CERTIFICATE 块都没有
+const TRUST_WHY_PARSE = 6        # 解出来的字节没过 hub_x509_parse
+const TRUST_WHY_LIMIT = 7        # 单张超限 / 槽位不足 / 文本超限
+
+# ----------------------------------------------------------------
+# 一、句柄与取用
+# ----------------------------------------------------------------
+fn trust_slot(t: Ptr, i: I32) -> Ptr:
+    return ptr_add(t, TRUST_HDR + i * TRUST_SLOT)
+
+fn hub_trust_new() -> Ptr:
+    return ptr_calloc(1, (TRUST_HDR + TRUST_MAX * TRUST_SLOT) as U64)
+
+fn hub_trust_free(t: Ptr):
+    when t == null:
+        return
+    let n: I32 = ptr_read_i32(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let d: Ptr = ptr_read_ptr(trust_slot(t, i))
+        when d != null:
+            ptr_free(d)
+        i = i + 1
+    ptr_free(t)
+    return
+
+fn hub_trust_n(t: Ptr) -> I32:
+    when t == null:
+        return -1
+    return ptr_read_i32(t)
+
+# 第 i 张锚的 DER（**表内指针，不拥有**；表 free 之后一律失效 —— 判据 7 的另一半）
+fn hub_trust_der(t: Ptr, i: I32, out_len: Ptr) -> Ptr:
+    when t == null || i < 0:
+        return null
+    when i >= ptr_read_i32(t):
+        return null
+    let s: Ptr = trust_slot(t, i)
+    when out_len != null:
+        ptr_write_i32(out_len, ptr_read_i32(ptr_add(s, TRUST_S_DLEN)))
+    return ptr_read_ptr(s)
+
+# ----------------------------------------------------------------
+# 二、严格 base64（判据 3）
+#     回解出的字节数（>= 0）；出错回 CR_ERR_DER 并把本机原因写进 why。
+#     四个字符一组就地吐出，尾巴单独判：**填充分支若能绕过收尾检查，判据 3 的那半条
+#     余比特就会漏**，所以 qv 一直活到函数末尾才 free。
+# ----------------------------------------------------------------
+fn trust_b64_val(c: I32) -> I32:
+    when c >= 65 && c <= 90:
+        return c - 65
+    when c >= 97 && c <= 122:
+        return c - 71
+    when c >= 48 && c <= 57:
+        return c + 4
+    when c == 43:
+        return 62
+    when c == 47:
+        return 63
+    return -1
+
+fn trust_ws(c: I32) -> I32:
+    when c == 32 || c == 9 || c == 10 || c == 13:
+        return 1
+    return 0
+
+fn trust_why(why: Ptr, w: I32, rc: I32) -> I32:
+    when why != null:
+        ptr_write_i32(why, w)
+    return rc
+
+fn trust_b64(src: Ptr, sn: I32, dst: Ptr, dcap: I32, why: Ptr) -> I32:
+    let qv: Ptr = ptr_calloc(4, 4)
+    let i: I32 = 0
+    let oi: I32 = 0
+    let qn: I32 = 0
+    let pad: I32 = 0
+    let bad: I32 = 0
+    loop:
+        when i >= sn:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(src, i)) as I32
+        i = i + 1
+        when trust_ws(c) == 1:
+            continue
+        when c == 61:
+            when qn < 2 || pad >= 2:
+                bad = TRUST_WHY_PAD
+                break
+            when qn == 3 && pad != 0:
+                bad = TRUST_WHY_PAD
+                break
+            pad = pad + 1
+            continue
+        when pad != 0:
+            bad = TRUST_WHY_PAD
+            break
+        let v: I32 = trust_b64_val(c)
+        when v < 0:
+            bad = TRUST_WHY_B64
+            break
+        ptr_write_i32(ptr_add(qv, qn * 4), v)
+        qn = qn + 1
+        when qn == 4:
+            when oi + 3 > dcap:
+                bad = TRUST_WHY_LIMIT
+                break
+            let a: I32 = ptr_read_i32(qv)
+            let b: I32 = ptr_read_i32(ptr_add(qv, 4))
+            let d0: I32 = ptr_read_i32(ptr_add(qv, 8))
+            let d1: I32 = ptr_read_i32(ptr_add(qv, 12))
+            ptr_write_u8(ptr_add(dst, oi), (((a << 2) | (b >> 4)) & 255) as U8)
+            ptr_write_u8(ptr_add(dst, oi + 1), (((b << 4) | (d0 >> 2)) & 255) as U8)
+            ptr_write_u8(ptr_add(dst, oi + 2), (((d0 << 6) | d1) & 255) as U8)
+            oi = oi + 3
+            qn = 0
+    when bad != 0:
+        ptr_free(qv)
+        return trust_why(why, bad, CR_ERR_DER)
+    when pad == 0:
+        ptr_free(qv)
+        when qn != 0:
+            return trust_why(why, TRUST_WHY_PAD, CR_ERR_DER)
+        return oi
+    # 收尾：pad 与余量必须配对，且填充位里的余比特为零（判据 3 末条，比 openssl 严）
+    when qn == 2 && pad == 2:
+        let v1: I32 = ptr_read_i32(ptr_add(qv, 4))
+        ptr_free(qv)
+        when (v1 & 15) != 0:
+            return trust_why(why, TRUST_WHY_PAD, CR_ERR_DER)
+        return oi + 1
+    when qn == 3 && pad == 1:
+        let v2: I32 = ptr_read_i32(ptr_add(qv, 8))
+        ptr_free(qv)
+        when (v2 & 3) != 0:
+            return trust_why(why, TRUST_WHY_PAD, CR_ERR_DER)
+        return oi + 2
+    ptr_free(qv)
+    return trust_why(why, TRUST_WHY_PAD, CR_ERR_DER)
+
+# ----------------------------------------------------------------
+# 三、块扫描：PEM 是文本，这里只做字节比较，不引 hub_text 的字符串口径
+# ----------------------------------------------------------------
+fn trust_lit_n(lit: Ptr) -> I32:
+    let n: I32 = 0
+    loop:
+        when ptr_read_u8(ptr_add(lit, n)) == 0:
+            break
+        n = n + 1
+    return n
+
+fn trust_at(buf: Ptr, i: I32, lit: Ptr, ln: I32) -> I32:
+    let k: I32 = 0
+    loop:
+        when k >= ln:
+            break
+        when ptr_read_u8(ptr_add(buf, i + k)) != ptr_read_u8(ptr_add(lit, k)):
+            return 0
+        k = k + 1
+    return 1
+
+# 从 from 起找 needle，回起点；没有回 -1
+fn trust_find(buf: Ptr, n: I32, from: I32, needle: Ptr) -> I32:
+    let nn: I32 = trust_lit_n(needle)
+    let i: I32 = from
+    loop:
+        when i + nn > n:
+            break
+        when trust_at(buf, i, needle, nn) == 1:
+            return i
+        i = i + 1
+    return -1
+
+# `at` 处必须恰好是 `CERTIFICATE-----`（判据 1）
+fn trust_label(buf: Ptr, n: I32, at: I32) -> I32:
+    let want: Ptr = "CERTIFICATE" as Ptr
+    when at + 16 > n:
+        return 0
+    when trust_at(buf, at, want, 11) == 0:
+        return 0
+    return trust_at(buf, at + 11, "-----" as Ptr, 5)
+
+# BEGIN 行在收尾 `-----` 之后到行尾只许是空白（判据 2）；回正文起点，-1 = 不合格
+fn trust_tail_eol(pem: Ptr, n: I32, e: I32) -> I32:
+    let i: I32 = e
+    loop:
+        when i >= n:
+            return -1
+        let c: I32 = ptr_read_u8(ptr_add(pem, i)) as I32
+        when c == 10:
+            return i + 1
+        when trust_ws(c) == 0:
+            return -1
+        i = i + 1
+    return -1
+
+# ----------------------------------------------------------------
+# 四、入表与回退
+# ----------------------------------------------------------------
+fn trust_dup(t: Ptr, der: Ptr, dlen: I32) -> I32:
+    let n: I32 = ptr_read_i32(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let s: Ptr = trust_slot(t, i)
+        when ptr_read_i32(ptr_add(s, TRUST_S_DLEN)) == dlen:
+            when hub_x509_bytes_eq(der, 0, dlen, ptr_read_ptr(s), 0, dlen) == 1:
+                return 1
+        i = i + 1
+    return 0
+
+# 一块解好的字节：验证书、查重、入表。der 的所有权归本函数（每条出口自己处理）
+fn trust_put(t: Ptr, der: Ptr, dlen: I32, why: Ptr) -> I32:
+    when dlen > TRUST_DER_MAX:
+        ptr_free(der)
+        return trust_why(why, TRUST_WHY_LIMIT, CR_ERR_SIZE)
+    when ptr_read_i32(t) >= TRUST_MAX:
+        ptr_free(der)
+        return trust_why(why, TRUST_WHY_LIMIT, CR_ERR_SIZE)
+    let x: X509
+    let rc: I32 = hub_x509_parse(der, dlen, &x as Ptr)
+    when rc != 0:
+        ptr_free(der)
+        when why != null:
+            ptr_write_i32(why, TRUST_WHY_PARSE)
+        return rc
+    when trust_dup(t, der, dlen) == 1:
+        ptr_free(der)
+        return 0
+    let s: Ptr = trust_slot(t, ptr_read_i32(t))
+    ptr_write_ptr(ptr_add(s, TRUST_S_DER), der)
+    ptr_write_i32(ptr_add(s, TRUST_S_DLEN), dlen)
+    ptr_write_i32(ptr_add(s, TRUST_S_SUB), x.sub_off)
+    ptr_write_i32(ptr_add(s, TRUST_S_SUBLEN), x.sub_len)
+    ptr_write_i32(t, ptr_read_i32(t) + 1)
+    return 0
+
+# 判据 5：把本次已提交的槽退回。只动 n 与**本次新写入**的槽，已存在锚的字节一个都不碰 ——
+# 之前交出去过的 hub_trust_der 指针必须继续有效。
+fn trust_rollback(t: Ptr, base: I32):
+    let n: I32 = ptr_read_i32(t)
+    let i: I32 = base
+    loop:
+        when i >= n:
+            break
+        ptr_free(ptr_read_ptr(trust_slot(t, i)))
+        i = i + 1
+    ptr_write_i32(t, base)
+    return
+
+# ----------------------------------------------------------------
+# 五、装载
+# ----------------------------------------------------------------
+fn hub_trust_add_der(t: Ptr, der: Ptr, dlen: I32, added: Ptr) -> I32:
+    when t == null || der == null || dlen <= 0:
+        return CR_ERR_ARG
+    when dlen > TRUST_DER_MAX:
+        return CR_ERR_SIZE
+    let base: I32 = ptr_read_i32(t)
+    when base >= TRUST_MAX:
+        return CR_ERR_SIZE
+    when trust_dup(t, der, dlen) == 1:
+        when added != null:
+            ptr_write_i32(added, 0)
+        return 0
+    let copy: Ptr = ptr_calloc(1, dlen as U64)
+    when copy == null:
+        return CR_ERR_TABLE
+    ptr_memcpy(copy, der, dlen as U64)
+    let w: I32 = TRUST_WHY_NONE
+    let put: I32 = trust_put(t, copy, dlen, &w as Ptr)
+    when put != 0:
+        trust_rollback(t, base)
+        return put
+    when added != null:
+        ptr_write_i32(added, ptr_read_i32(t) - base)
+    return 0
+
+fn hub_trust_add_pem(t: Ptr, pem: Ptr, n: I32, added: Ptr, why: Ptr) -> I32:
+    when t == null || pem == null || n <= 0:
+        return CR_ERR_ARG
+    when n > TRUST_PEM_MAX:
+        return CR_ERR_SIZE
+    let base: I32 = ptr_read_i32(t)
+    when base >= TRUST_MAX:
+        return CR_ERR_SIZE
+    let i: I32 = 0
+    let rc: I32 = 0
+    let en: I32 = -1
+    loop:
+        let b: I32 = trust_find(pem, n, i, "-----BEGIN " as Ptr)
+        when b < 0:
+            break
+        when trust_label(pem, n, b + 11) == 0:
+            rc = trust_why(why, TRUST_WHY_LABEL, CR_ERR_X509)
+            break
+        let dashes: I32 = trust_find(pem, n, b + 11, "-----" as Ptr)
+        when dashes < 0:
+            rc = trust_why(why, TRUST_WHY_LABEL, CR_ERR_X509)
+            break
+        let body0: I32 = trust_tail_eol(pem, n, dashes + 5)
+        when body0 < 0:
+            rc = trust_why(why, TRUST_WHY_LABEL, CR_ERR_X509)
+            break
+        en = trust_find(pem, n, body0, "-----END " as Ptr)
+        when en < 0:
+            rc = trust_why(why, TRUST_WHY_END, CR_ERR_DER)
+            break
+        when trust_label(pem, n, en + 9) == 0:
+            rc = trust_why(why, TRUST_WHY_LABEL, CR_ERR_X509)
+            break
+        rc = trust_block(pem, body0, en, t, why)
+        when rc != 0:
+            break
+        let ee: I32 = trust_find(pem, n, en, "-----" as Ptr)
+        when ee < 0:
+            break
+        i = ee + 5
+    when rc != 0:
+        trust_rollback(t, base)
+        return rc
+    when ptr_read_i32(t) == base:
+        when added != null:
+            ptr_write_i32(added, 0)
+        when trust_find(pem, n, 0, "-----BEGIN " as Ptr) < 0:
+            return trust_why(why, TRUST_WHY_EMPTY, CR_ERR_X509)
+        return 0
+    when added != null:
+        ptr_write_i32(added, ptr_read_i32(t) - base)
+    return 0
+
+# 一个块的正文 [body0, en) → 严格 base64 → 入表
+fn trust_block(pem: Ptr, body0: I32, en: I32, t: Ptr, why: Ptr) -> I32:
+    let bn: I32 = en - body0
+    let cap: I32 = (bn / 4) * 3 + 3
+    let d: Ptr = ptr_calloc(1, (cap + 1) as U64)
+    when d == null:
+        return trust_why(why, TRUST_WHY_LIMIT, CR_ERR_TABLE)
+    let w: I32 = TRUST_WHY_NONE
+    let dn: I32 = trust_b64(ptr_add(pem, body0), bn, d, cap, &w as Ptr)
+    when dn < 0:
+        ptr_free(d)
+        return trust_why(why, w, CR_ERR_DER)
+    when dn == 0:
+        ptr_free(d)
+        return trust_why(why, TRUST_WHY_PARSE, CR_ERR_DER)
+    return trust_put(t, d, dn, why)
+
+# ----------------------------------------------------------------
+# 六、按路径装载（信任库就是 /etc/ssl/certs 那一族）
+#     文本走 hub_readfile 的 arena，本层不留引用；锚表里存的是自己拷的 DER。
+# ----------------------------------------------------------------
+fn hub_trust_load_file(t: Ptr, path: Ptr, added: Ptr, why: Ptr) -> I32:
+    when t == null || path == null:
+        return CR_ERR_ARG
+    let body: string = hub_readfile(hub_from_cstr(path))
+    when body == null:
+        return trust_why(why, TRUST_WHY_EMPTY, CR_ERR_ARG)
+    let s: Ptr = body as Ptr
+    return hub_trust_add_pem(t, s, hub_strlen(s), added, why)
+
+# ----------------------------------------------------------------
+# 七、查询（判据 8：-1 就是没有）
+#     比的是 **RDNSequence 的 DER 字节**，与 hub_x509 的 sub_off/sub_len 同口径。
+#     名字规范化（大小写、UTF8 vs PrintableString、T61 那一族）本层一律不做：那是
+#     「同一张表里两个名字算不算同一个」的判断，做错的方向是放行，归链层。
+# ----------------------------------------------------------------
+fn hub_trust_find_subject(t: Ptr, name: Ptr, name_len: I32) -> I32:
+    when t == null || name == null || name_len <= 0:
+        return -1
+    let n: I32 = ptr_read_i32(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let s: Ptr = trust_slot(t, i)
+        let sl: I32 = ptr_read_i32(ptr_add(s, TRUST_S_SUBLEN))
+        when sl == name_len:
+            let hit: I32 = hub_x509_bytes_eq(name, 0, name_len, ptr_read_ptr(s), ptr_read_i32(ptr_add(s, TRUST_S_SUB)), sl)
+            when hit == 1:
+                return i
+        i = i + 1
+    return -1
+
+# 整张证书是否已在表里（链层据此停在锚上，不必重解一遍）
+fn hub_trust_find_der(t: Ptr, der: Ptr, dlen: I32) -> I32:
+    when t == null || der == null || dlen <= 0:
+        return -1
+    let n: I32 = ptr_read_i32(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let s: Ptr = trust_slot(t, i)
+        when ptr_read_i32(ptr_add(s, TRUST_S_DLEN)) == dlen:
+            when hub_x509_bytes_eq(der, 0, dlen, ptr_read_ptr(s), 0, dlen) == 1:
+                return i
+        i = i + 1
+    return -1
+
+# 给定一张证书（hub_x509 的视图），查它签发者的槽号
+fn hub_trust_find_issuer(t: Ptr, x: Ptr) -> I32:
+    when x == null:
+        return -1
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    when c.der == null || c.iss_len <= 0:
+        return -1
+    return hub_trust_find_subject(t, ptr_add(c.der, c.iss_off), c.iss_len)

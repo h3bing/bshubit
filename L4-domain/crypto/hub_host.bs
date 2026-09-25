@@ -1,0 +1,339 @@
+# ================================================================
+# @title: HubHost — 服务端主机名判定（SAN 优先、通配符只许最左标签、IP 字面量不查 DNS 名）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 拿一张已解析的证书（hub_x509 的视图）回答「这个名字配这张证书吗」。三块：① 纯字符串的通配符匹配规则（hub_host_match）；② IP 字面量判定与 IPv4 严格解析（hub_host_ip4 / hub_host_ip6）；③ 走 SAN 的 dNSName 与 iPAddress 两路做判决（hub_host_verify）。hub_x509 只定位不判决，判决层就是这里
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/crypto/hub_asn1.bs, hub_crerr.bs, hub_x509.bs
+# @ai_keywords: 主机名, hostname, san, dnsname, ipaddress, 通配符, wildcard, rfc 6125, 证书, 判决, L4, crypto
+# @usage: let ok: I32 = 0; when hub_host_verify(&c as Ptr, host, hlen, &ok as Ptr) == 0: when ok == 1: 名字对上
+# @complexity: high
+# ================================================================
+#
+# 八条写在这里而不是藏在实现里的判断：
+#
+# 1) **只看 SAN，绝不回落到 CN**。G1 的 `hub_cert_verify_hostname` 只看 CN，那是现代证书
+#    常失败**且**不安全的一族：CA/B Forum 从 2012 起要求 id-on-DNS 一律进 SAN，而 CN 里
+#    可以出现任何字符串（含 `*.example.com`）却不经过 SAN 的命名约束检查。回落 CN 等于
+#    给签发端留了一条「SAN 里没有但 CN 里有」的旁路。所以 **SAN 扩展缺失 = 不匹配**
+#    （判决 0，不是错误），SAN 存在但没有 dNSName 也是不匹配。
+# 2) **通配符只能独占最左标签**（`*.example.com` 合法；`*example.com`、`a*.example.com`、
+#    `a*`、`*.*`、`example.*` 全不合法），且**绝不跨 `.`**（`*.example.com` 不匹配
+#    `a.b.example.com`）。本层比 openssl 严：`X509_check_host` 接受 `*oo.example.com`
+#    这种「最左标签前缀通配」，CA/B 不接受，门禁把这条差异登记成 selfclaim（判据 7）。
+#    另外**匹配串（参考身份）里出现 `*` 一律不匹配** —— RFC 6125 §7.2 明说通配符不得当成
+#    名字来比，否则用户输入的 `*.example.com` 会匹配上证书里任何一条同形态的条目。
+#    **这两条的强度不一样，写清楚免得后人误当对称**：参考身份那一条是**可判别**的（拿掉
+#    它，`*oo.example.org` 一类格立刻变红）；证书侧那一条在本层是**结构上被吸收的纵深防御** ——
+#    `hub_host_match` 只在名字以 `*.` 打头时才走通配分支，其余一律逐字面比，所以一条非最左
+#    位置的 `*` 只能匹配到「host 里也真写着那个 `*`」的名字，而那种 host 已经被前一条挡掉。
+#    实测过这个等价性：放宽证书侧的形状检查，五张表 96 格**全绿**。留着它的理由是它把主张
+#    写在纸面上，并且挡住未来有人给 `hub_host_match` 加后缀通配 —— 那时这些单元行立刻变红。
+# 3) **两边都不许有空标签**：前导点、结尾点（host 允许剥掉**一个**根点，见判据 4）、
+#    连着的 `..` 都在这里挡。证书里的 dNSName 带前导/尾随点本身就是畸形，剥点这条宽容
+#    只给**调用方递进来的 host**，不给证书。
+# 4) host 允许带一个根点（`example.com.` 是用户会手打的形态，RFC 1035 §2.1 的 FQDN 写法），
+#    剥掉之后按判据 3 重判。长度上限 253（RFC 1035 的 255 减去根点与长度终止符），
+#    单标签 63。**超限一律不匹配，不截断**。
+# 5) **host 是 IP 字面量时绝不与 dNSName 比**。RFC 6125 §6.4 与 CA/B 都禁止把 IP 地址
+#    装进 dNSName；一张签给 `dNSName=10.0.0.1` 的证书不得让 `https://10.0.0.1/` 通过
+#    （签发端违规是一回事，客户端照它是另一回事）。所以 host 判成 IPv4 就只走 iPAddress
+#    （4 字节逐字节比），判成 IPv6 就**只**回不匹配（判据 6）。
+#    分类是三态的：**有冒号一律先当 IP 字面量**（`host_okch` 里根本没有 `:`，所以一个冒号
+#    就足以否定 DNS 名字这条路），其余走 IPv4 严格解析，两条都不才算 DNS 名。
+# 6) IPv6 本层**只做判定、不做比对**：认得出「这是个 IPv6 字面量」，于是把它引到 iPAddress
+#    那一路；而 iPAddress 比对需要把文本展开成 16 字节，`::` 缩写与内嵌 IPv4 混合形态的
+#    解析器是新坑位，本轮不铺开。**结果是 IPv6 字面量恒不匹配** —— 这是 fail-closed
+#    （宁可连不上也不放行），已登记为已知缺口（bug.md）。IPv4 没有这个缺口：点分十进制
+#    没有缩写形态，判定与解析是同一次扫描。
+# 7) 差异全部**显式登记**：openssl `x509 -checkhost` 是这一层的第三方基准，但它与上面几条
+#    在「CN 回落」「前缀通配」「IP 字面量」三处口径不同。门禁的考卷默认取 openssl 的判决，
+#    凡是本层按 RFC/CA/B 主张更严或不同的那几条，脚本里逐个标 `SELF` 并计数
+#    （同 crypto_asn1 的 `st.selfclaim`、crypto_x509 的 `xr.selfclaim` 口径）。
+# 8) 错误码与判决分开：`hub_host_verify` 的返回值只说「这次判断本身成没成」（参数、
+#    SAN 扩展体解析失败），**匹不匹配走 `out` 参**。把「不匹配」编成负返回码会诱导调用方
+#    写成 `if (verify(...) == 0) reject`，那正好是判据 1 想防的那种反向误读。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_asn1.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_x509.bs"
+
+# GeneralName 的上下文 tag（0x80 | 号码，primitive）：本层只认这两条
+const HOST_GN_DNS = 130         # [2] dNSName
+const HOST_GN_IP = 135          # [7] iPAddress
+
+const HOST_MAX = 253
+const HOST_LABEL_MAX = 63
+const HOST_IP4_BYTES = 4
+
+# host 的分类（判据 5）
+const HOST_KIND_DNS = 0
+const HOST_KIND_IP4 = 1
+const HOST_KIND_IP6 = 2
+
+# ----------------------------------------------------------------
+# 一、字符级小工具（本层只做 ASCII 大小写折叠，不做 IDN / punycode —— 缺口见 bug.md）
+# ----------------------------------------------------------------
+fn host_lc(c: I32) -> I32:
+    when c >= 65 && c <= 90:
+        return c + 32
+    return c
+
+fn host_ch(s: Ptr, i: I32) -> I32:
+    return ptr_read_u8(ptr_add(s, i)) as I32
+
+# 允许出现在名字里的字符：字母、数字、'-'、'.'、'*'、'_'（'*' 的合法性由 match 另判）。
+# **没有冒号** —— 这一条是判据 5 里「有冒号就先当 IP 字面量」的依据。
+fn host_okch(c: I32) -> I32:
+    when c >= 97 && c <= 122:
+        return 1
+    when c >= 65 && c <= 90:
+        return 1
+    when c >= 48 && c <= 57:
+        return 1
+    when c == 45 || c == 46 || c == 42 || c == 95:
+        return 1
+    return 0
+
+# 剥掉调用方 host 尾部的**一个**根点（判据 4）；证书侧不调用这里
+fn host_nodot(s: Ptr, n: I32) -> I32:
+    when n > 1 && host_ch(s, n - 1) == 46:
+        return n - 1
+    return n
+
+fn host_has(s: Ptr, n: I32, c: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when host_ch(s, i) == c:
+            return 1
+        i = i + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 二、hub_host_match —— 纯字符串判决（不碰证书，规则全部在这里）
+#     返回 1 匹配 / 0 不匹配。plen/hlen 必须 > 0。
+# ----------------------------------------------------------------
+fn hub_host_match(pat: Ptr, plen: I32, host: Ptr, hlen: I32) -> I32:
+    when pat == null || host == null || plen <= 0 || hlen <= 0:
+        return 0
+    when plen > HOST_MAX || hlen > HOST_MAX:
+        return 0
+    let hn: I32 = host_nodot(host, hlen)
+    when host_shape(pat, plen, 0) == 0:
+        return 0
+    when host_shape(host, hn, 1) == 0:
+        return 0
+    # 通配形态：`*.` 打头，剩余部分自己得是一个不含星的多标签名字
+    when plen >= 3 && host_ch(pat, 0) == 42 && host_ch(pat, 1) == 46:
+        let dot: I32 = 0
+        let i: I32 = 0
+        loop:
+            when i >= hn:
+                break
+            when host_ch(host, i) == 46:
+                dot = i
+                break
+            i = i + 1
+        when dot <= 0:
+            return 0                       # 不跨标签：host 只剩一个标签就配不上 `*.rest`
+        return host_tail_eq(pat, 2, plen - 2, host, dot + 1, hn - dot - 1)
+    return host_tail_eq(pat, 0, plen, host, 0, hn)
+
+# 两段逐字符比（大小写折叠，长度必须已经相等且非空）
+fn host_tail_eq(a: Ptr, ao: I32, al: I32, b: Ptr, bo: I32, bl: I32) -> I32:
+    when al != bl || al <= 0:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= al:
+            break
+        when host_lc(host_ch(a, ao + i)) != host_lc(host_ch(b, bo + i)):
+            return 0
+        i = i + 1
+    return 1
+
+# 名字形状：字符合法、无空标签、单标签不超限、总标签数 >= 2（判据 3/4）。
+# `wild=1` 的那一侧是调用方给的 host，出现 `*` 直接判死（判据 2 末句）；
+# `wild=0` 的证书侧只允许「最左标签恰好是一个 `*`」这一种星。
+fn host_shape(s: Ptr, n: I32, wild: I32) -> I32:
+    when s == null || n <= 0 || n > HOST_MAX:
+        return 0
+    let cur: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = host_ch(s, i)
+        when c == 46:
+            when cur == 0:
+                return 0                   # 前导点 / 连点 / 尾随点
+            cur = 0
+        else:
+            when host_okch(c) == 0:
+                return 0
+            when c == 42:
+                when wild == 1 || i != 0:
+                    return 0
+            cur = cur + 1
+            when cur > HOST_LABEL_MAX:
+                return 0
+        i = i + 1
+    when cur == 0:
+        return 0
+    when wild == 0 && host_ch(s, 0) == 42:
+        when n < 3 || host_ch(s, 1) != 46:
+            return 0                       # `*` / `*example.com` 都不合法（判据 2）
+    return 1
+
+# ----------------------------------------------------------------
+# 三、IP 字面量（判据 5/6）
+#     IPv4：严格点分十进制 —— 必须四段、每段 1~3 位、**不许前导零**（`010.1.1.1` 是
+#     一整个攻击面：不同实现会把它读成八进制）、每段 <= 255。
+#     IPv6：只认形态（含冒号且全是十六进制/冒号/点），不解析 —— 解析器不在本轮铺开。
+# ----------------------------------------------------------------
+fn host_hexd(c: I32) -> I32:
+    when c >= 97 && c <= 102:
+        return 1
+    when c >= 65 && c <= 70:
+        return 1
+    when c >= 48 && c <= 57:
+        return 1
+    return 0
+
+fn hub_host_ip6(s: Ptr, n: I32) -> I32:
+    when s == null || n <= 0 || n > 45:
+        return 0
+    when host_has(s, n, 58) == 0:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = host_ch(s, i)
+        when c != 58 && c != 46 && host_hexd(c) == 0:
+            return 0
+        i = i + 1
+    return 1
+
+# 解析成功回 1 并写 4 字节；任何一点不合严格形态回 0 且**不写** out
+fn hub_host_ip4(s: Ptr, n: I32, out: Ptr) -> I32:
+    when s == null || out == null || n < 7 || n > 15:
+        return 0
+    let tmp: Ptr = ptr_calloc(1, HOST_IP4_BYTES as U64)
+    let i: I32 = 0
+    let part: I32 = 0
+    let digits: I32 = 0
+    let val: I32 = 0
+    let lead0: I32 = 0
+    let good: I32 = 0
+    loop:
+        when i > n:
+            break
+        when i == n || host_ch(s, i) == 46:
+            when digits == 0 || digits > 3:
+                break
+            when digits > 1 && lead0 == 1:
+                break
+            when val > 255:
+                break
+            ptr_write_u8(ptr_add(tmp, part), val as U8)
+            part = part + 1
+            digits = 0
+            val = 0
+            lead0 = 0
+        else:
+            let c: I32 = host_ch(s, i)
+            when c < 48 || c > 57:
+                break
+            when digits == 0 && c == 48:
+                lead0 = 1
+            val = val * 10 + (c - 48)
+            digits = digits + 1
+        i = i + 1
+    when part == HOST_IP4_BYTES && i == n + 1:
+        ptr_memcpy(out, tmp, HOST_IP4_BYTES as U64)
+        good = 1
+    ptr_free(tmp)
+    return good
+
+# 三态分类（判据 5）：冒号优先于一切，其次严格 IPv4，其余才算 DNS 名字
+fn host_kind(s: Ptr, n: I32, ip4: Ptr) -> I32:
+    when host_has(s, n, 58) == 1:
+        return HOST_KIND_IP6
+    when hub_host_ip4(s, n, ip4) == 1:
+        return HOST_KIND_IP4
+    return HOST_KIND_DNS
+
+# ----------------------------------------------------------------
+# 四、hub_host_verify —— 走 SAN 做判决
+#     返回值：0 = 判完了（结果在 out）；-81 参数；-87 SAN 扩展体不是一个
+#     GeneralNames SEQUENCE（**畸形即拒，绝不当成「没有这条名字」**）。
+#     out：1 匹配 / 0 不匹配。判据 1：没有 SAN 扩展 = 直接判 0，不回 CN。
+# ----------------------------------------------------------------
+fn hub_host_verify(x: Ptr, host: Ptr, hlen: I32, out: Ptr) -> I32:
+    when x == null || host == null || hlen <= 0 || out == null:
+        return CR_ERR_ARG
+    *(out as *I32) = 0
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    when c.der == null:
+        return CR_ERR_ARG
+    let san: Asn1Tlv
+    let crit: I32 = 0
+    let rc: I32 = hub_x509_find_ext(x, X509_OID_SAN, &san as Ptr, &crit as Ptr)
+    when rc == CR_ERR_END:
+        return 0                           # 没有 SAN：判不匹配（判据 1）
+    when rc != 0:
+        return rc
+    # extnValue 的**值域**起点就是 GeneralNames 那个 SEQUENCE 的 tag 位置
+    # （判据 11 反过来用：OCTET STRING 的值域里装的确实是一个节点起点）
+    let s_off: I32 = hub_asn1_voff(&san as Ptr)
+    let s_len: I32 = hub_asn1_len(&san as Ptr)
+    when s_len < 2:
+        return CR_ERR_DER
+    let gns: Asn1Tlv
+    when hub_asn1_read(c.der, s_off + s_len, s_off, &gns as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&gns as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    when hub_asn1_next(&gns as Ptr) != s_off + s_len:
+        return CR_ERR_DER                  # GeneralNames 之后有尾巴：可延展性，拒
+    let hn: I32 = host_nodot(host, hlen)
+    let ip4: Ptr = ptr_calloc(1, HOST_IP4_BYTES as U64)
+    let kind: I32 = host_kind(host, hn, ip4)
+    let cur: Asn1Tlv
+    let r: I32 = hub_asn1_child(c.der, &gns as Ptr, &cur as Ptr)
+    loop:
+        when r == CR_ERR_END:
+            break
+        when r != 0:
+            ptr_free(ip4)
+            return CR_ERR_DER
+        let tg: I32 = hub_asn1_tag(&cur as Ptr)
+        let vl: I32 = hub_asn1_len(&cur as Ptr)
+        when tg == HOST_GN_DNS && kind == HOST_KIND_DNS:
+            when hub_host_match(hub_asn1_ptr(c.der, &cur as Ptr), vl, host, hlen) == 1:
+                *(out as *I32) = 1
+                break
+        else:
+            when tg == HOST_GN_IP && kind == HOST_KIND_IP4:
+                when vl == HOST_IP4_BYTES && host_gn_ip_eq(c.der, &cur as Ptr, ip4) == 1:
+                    *(out as *I32) = 1
+                    break
+        r = hub_asn1_sibling(c.der, &gns as Ptr, &cur as Ptr, &cur as Ptr)
+    ptr_free(ip4)
+    return 0
+
+fn host_gn_ip_eq(buf: Ptr, t: Ptr, want: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= HOST_IP4_BYTES:
+            break
+        when ptr_read_u8(ptr_add(buf, hub_asn1_voff(t) + i)) != ptr_read_u8(ptr_add(want, i)):
+            return 0
+        i = i + 1
+    return 1

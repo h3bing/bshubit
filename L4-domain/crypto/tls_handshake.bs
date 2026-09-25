@@ -1,201 +1,1236 @@
 # ================================================================
-# @title: TLS 握手流程 — 握手构建与解析
+# @title: TLS_HANDSHAKE — TLS 1.2 客户端握手状态机（钉死 0x009D 一档）
 # @layer: L4-domain/crypto
 # @category: crypto
-# @description: TLS 握手消息的构建与解析：ClientHello/ServerHello/CKE/CCS/Finished，算法参考原 tls.bs，基于统一格式（hub_tls_consts + HubTlsSession）实现
-# @related: core.bs, L2-structure/hub_slice.bs, tls_consts.bs, tls_session_ops.bs, hub_tls_session.bs
-# @ai_keywords: tls, 握手, clienthello, cke, finished, crypto, L4
-# @usage: n = hub_hs_build_client_hello(hostname, buf, max) 构建 ClientHello
+# @description: 把「服务器今天回了这些字节」变成「握手完成 / 还要读 / 这条会话作废」的可重复判决：只认 TLS_RSA_WITH_AES_256_GCM_SHA384。状态机只管消息顺序与密钥调度，分帧交给 tls_record，待发字节攒在自己的输出段里由调用方推上 fd。ServerHello 保留 session_id 与两侧 random，证书交给 hub_chain 验，premaster 走 CSPRNG + RSA，CCS 之后记录一律 AES-GCM 密封，服务端 Finished 用累积握手哈希核对
+# @related: core.bs, L1-base/hub_ptr.bs, tls_consts.bs, tls_record.bs, tls_prf.bs, tls_entropy.bs, hub_sha2.bs, hub_gcm.bs, hub_rsa.bs, hub_x509.bs, hub_chain.bs, hub_trust.bs, hub_crerr.bs
+# @ai_keywords: tls, handshake, 状态机, 密钥调度, verify_data, master secret, premaster, aes-gcm, close_notify, 重协商, L4
+# @usage: let h = hub_hs_new(); hub_hs_begin(h, trust, now, host, hub_strlen(host)); hub_hs_start(h); hub_hs_drive(h, ring, fd) 到返回 1；之后 hub_hs_write / hub_hs_read
 # @complexity: high
 # ================================================================
-import "L1-base/hub_ptr.bs"
+#
+# 十一条写在这里而不是藏在实现里的判断：
+#
+# 1) **状态机不碰分帧**。进来的是 `hub_rec_take` 交出的一条完整记录载荷，出去的是待发字节段。
+#    半条记录、三条粘包、一条握手消息跨三条记录，全归第七节的重组缓冲与读环。两处各写一份
+#    缓冲管理的代价是它们会互相说假话：读环以为交出去的是完整记录，状态机以为拿到的还是流，
+#    边界上那条记录就同时被数了两遍和零遍。
+# 2) **只 offer 一个套件**（外加 signaling SCSV）。服务器选出任何别的套件一律拒 —— 哪怕它
+#    看起来更安全（0x1302 之类）。"接受但不会用"比"拒绝"危险得多：后面那 20 条应用数据记录
+#    会按一套没人实现的帧格式去解，症状是"握手成功然后全是乱码"，比握手就失败难查一个量级。
+# 3) **握手哈希只吃明文握手消息本身（含那 4 字节头）**：记录头不进哈希，ChangeCipherSpec
+#    不进哈希（它不是握手消息），密封之后的记录先解开再进哈希。这条写错的后果不是"连不上"
+#    这种响亮失败，而是双方各自算出一个 verify_data 然后 -85，且只有真机对拍能暴露。
+# 4) **服务端 Finished 必须在折进哈希之前核对，ServerHelloDone 必须在处理之前折进去**。
+#    RFC 5246 §7.4.9：`server finished` 的 handshake_messages 含 client 的 Finished、不含
+#    server 自己的；而紧接着要算的 client Finished 又必须含 ServerHelloDone 与 CKE。
+#    两条合起来决定了第七节那个「唯一例外」分支的形状 —— 它不是风格选择，是协议的顺序要求。
+# 5) **premaster 的头两字节是客户端提议的最高版本（0x0303），不是协商结果**；46 字节随机
+#    一律走 `hub_tls_rand`。旧的 `hub_hs_rand_bytes` 是种子从 0 起步的 LCG —— 同一段握手
+#    在两台机器上能算出同一个 premaster，那"加密"只是编码。PS 里的 0 字节丢弃重采而不是
+#    替换成别的值（hub_rsa 判断 2 把这条责任推给本层，循环也归本层写）。
+# 6) **握手消息重组有硬上限**（`HS_MSG_MAX`），越限回 `-86` 且缓冲原样不动。声明 16MB 的
+#    certificate 是合法编码，按声明 malloc 就等于一个对端能把 agent 进程撑死；静默截断则会让
+#    verify_data 带着一条残缺消息去算 —— 那是一条永远查不完的错。
+# 7) **重协商一律拒**：DONE 之后到来的任何握手记录、以及任何时刻的 HelloRequest，都是
+#    `-82 / why=RENEG`。本项目的用法是长连接 + 单请求，没有一处需要重协商，而这条判决正好
+#    盖住 CVE-2009-3555 那一整类攻击面。代价另算：NewSessionTicket 照旧进哈希、内容丢弃，
+#    因为丢字节会破坏 3)。
+# 8) **close_notify 与 TCP 断开分得开**：`hub_hs_closed(h)` 读"对端礼貌收尾"，返回码两者都是
+#    `-88`。混起来的后果是截断攻击看不出来（RFC 5246 §7.2.2 整节讲的就是这件事）——
+#    "少收了 300KB 响应"与"对方发到一半关连接"必须是能被问出来的两个问题。
+# 9) **密钥材料只进 `mat` 这一块，`hub_hs_free` 先清零再释放**，用完即清同理。premaster
+#    上过线之后就不再有留在内存里的理由；散在七个局部缓冲里的密钥做不到这件事。
+# 10) **GCM 的 nonce = 4 字节写 IV || 8 字节显式（= 该侧记录序号），AAD = 5 字节记录头 ||
+#    8 字节显式**（RFC 5288 §3 与 openssl 的实现口径）。序号不许回绕：到上限就 `-82`，
+#    宁可断线也不复用一次密钥流 —— 那是 GCM 最致命的失效模式（hub_gcm 判断 5 的同一条）。
+# 11) **待发字节由调用方推上 fd，本层只有 `hub_hs_drive`/`hub_hs_flush` 碰 fd**：这个形状让
+#    整台状态机可以纯字节驱动（门禁就这么用），也让"先干待发段、再读"的公平顺序只有一处实现。
+# ----------------------------------------------------------------
+
 import "core.bs"
-import "L1-base/hub_header.bs"
-import "L2-structure/hub_slice.bs"
-import "tls_consts.bs"
-import "hub_tls_session.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_gcm.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+import "L4-domain/crypto/hub_x509.bs"
+import "L4-domain/crypto/hub_chain.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/crypto/tls_record.bs"
+import "L4-domain/crypto/tls_prf.bs"
+import "L4-domain/crypto/tls_entropy.bs"
+
 # ----------------------------------------------------------------
-# 一、字节读写辅助（大端序，与 TLS 网络字节序一致）
+# 一、形状与常量
 # ----------------------------------------------------------------
-fn hub_hs_w8(buf: Ptr, off: I32, v: U8):
-    ptr_write_u8(ptr_add(buf, off), v)
-fn hub_hs_w16(buf: Ptr, off: I32, v: U16):
-    ptr_write_u8(ptr_add(buf, off), (v >> 8) as U8)
-    ptr_write_u8(ptr_add(buf, off + 1), (v & 255) as U8)
-fn hub_hs_w24(buf: Ptr, off: I32, v: U32):
-    ptr_write_u8(ptr_add(buf, off), ((v >> 16) & 255) as U8)
-    ptr_write_u8(ptr_add(buf, off + 1), ((v >> 8) & 255) as U8)
-    ptr_write_u8(ptr_add(buf, off + 2), (v & 255) as U8)
-fn hub_hs_r8(buf: Ptr, off: I32) -> U8:
-    return ptr_read_u8(ptr_add(buf, off))
-fn hub_hs_r16(buf: Ptr, off: I32) -> U16:
-    let hi: U16 = ptr_read_u8(ptr_add(buf, off)) as U16
-    let lo: U16 = ptr_read_u8(ptr_add(buf, off + 1)) as U16
-    return ((hi << 8) | lo) as U16
-# 简单随机数：基于时间戳生成（供 ClientHello random 使用）
-let HS_RAND_SEED: I64 = 0
-fn hub_hs_rand_bytes(buf: Ptr, n: I32):
+const HS_MSG_MAX = 65536                       # 一条握手消息的重组上限（判据 6）
+const HS_BUF_MAX = (REC_BODY_MAX + 64)         # 一段记录载荷：够放一条密封到顶的记录
+
+const HS_HDR = 4                               # 握手消息头 = type(1) + length(3)
+const HS_RAND_LEN = 32
+const HS_PREM_LEN = 48
+const HS_SID_MAX = 32
+const HS_FIN_LEN = 12                          # verify_data 恒 12 字节，与哈希档位无关
+const HS_HASH_LEN = 48                         # SHA-384
+const HS_CKEY = 32
+const HS_SKEY = 32
+const HS_IV = 4                                # AEAD 的隐式盐只有 4 字节：4 + 8 = 12 正好一个 nonce
+const HS_KB_LEN = (HS_CKEY + HS_SKEY + HS_IV + HS_IV)      # = 72
+const HS_EXP_IV = 8                            # TLS 1.2 GCM 的显式 nonce
+const HS_TAG = 16
+const HS_AAD_LEN = 13                          # 5 字节记录头 + 8 字节显式 nonce（判据 10）
+const HS_NONCE_LEN = 12
+const HS_VER = 0x0303
+const HS_REC_LEGACY = 0x0301                   # ServerHello 之前记录头里的版本号
+const HS_SUITES_LEN = 4                        # SCSV + 0x009D
+const HS_SCSV = 0x00ff
+const HS_CH_MAX = 512                          # ClientHello 上限：host 最长 254，扩展定长
+const HS_CKE_MAX = (HS_HDR + 2 + 512)          # 4096 位密钥的 CKE 也不超过这个数
+const HS_FIN_REC = (REC_HDR_LEN + HS_EXP_IV + HS_FIN_LEN + HS_TAG)   # 一条密封的 Finished 记录
+
+# 状态只表示「下一步该收到什么」；「收到过什么」是 seen 位图，两者不互相顶包
+const HS_ST_INIT = 0
+const HS_ST_SENT_CH = 1                        # 等 ServerHello
+const HS_ST_GOT_SH = 2                         # 等 Certificate
+const HS_ST_GOT_CERT = 3                       # 等 ServerHelloDone
+const HS_ST_GOT_SHD = 4                        # 第二飞行已生成，等服务端 CCS
+const HS_ST_SENT_CKS = 5                       # 服务端 CCS 已收，等 Finished
+const HS_ST_DONE = 6
+
+const HS_SEEN_CH = 1
+const HS_SEEN_SH = 2
+const HS_SEEN_CERT = 4
+const HS_SEEN_SHD = 8
+const HS_SEEN_CKE = 16
+const HS_SEEN_CCS = 32
+const HS_SEEN_FIN = 64
+const HS_SEEN_RCCS = 128
+const HS_SEEN_RFIN = 256
+
+# 判决的细分原因只走本机读数（`hub_hs_why`），绝不并进返回值：返回值要对上对端的 alert
+# 与调用方的处置策略，why 只给本机日志。同 hub_chain 的口径。
+const HS_WHY_NONE = 0
+const HS_WHY_VERSION = 1                       # 服务端报的不是 TLS 1.2
+const HS_WHY_SUITE = 2                         # 选出的套件不在我们 offer 的那一个
+const HS_WHY_COMP = 3                          # 压缩方法不是 NULL
+const HS_WHY_SID = 4                           # session_id 超长
+const HS_WHY_ORDER = 5                         # 消息来错顺序 / 重复
+const HS_WHY_MSG = 6                           # 长度不合结构（含声明大于重组上限）
+const HS_WHY_RENEG = 7                         # 重协商（含 HelloRequest）
+const HS_WHY_ALERT = 8                         # 对端 fatal alert
+const HS_WHY_CLOSE = 9                         # 对端 close_notify（与 EOF 同码不同 why）
+const HS_WHY_EOF = 10                          # 握手未完连接就断了
+const HS_WHY_CHAIN = 11                        # 证书链判决不过（细分在 hub_hs_chainwhy）
+const HS_WHY_FIN = 12                          # verify_data 或 AEAD 标签不符
+const HS_WHY_CCS = 13                          # CCS 来得不是时候 / 内容不是 1
+const HS_WHY_SEQ = 14                          # 记录序号到顶（判据 10）
+const HS_WHY_RAND = 15                         # 熵源失败
+const HS_WHY_KEY = 16                          # 公钥拿不到 / premaster 加密失败
+const HS_WHY_TYPE = 17                         # 不支持的握手消息类型
+const HS_WHY_MEM = 18                          # 分配失败
+
+const HS_ALERT_CLOSE = 0x0100                  # level=warning(1) desc=close_notify(0)
+
+# 密钥材料：一块，一次清零（判据 9）
+const HS_M_PREM = 0                            # 48
+const HS_M_MASTER = 48                         # 48
+const HS_M_CKEY = 96                           # 32
+const HS_M_SKEY = 128                          # 32
+const HS_M_CIV = 160                           # 4
+const HS_M_SIV = 164                           # 4
+const HS_M_CRAND = 168                         # 32
+const HS_M_SRAND = 200                         # 32
+const HS_M_SID = 232                           # 32
+const HS_M_SEED = 264                          # 64（两次 PRF 复用同一块，只是拼接顺序不同）
+const HS_M_NONCE = 328                         # 12
+const HS_M_AAD = 340                           # 13
+const HS_M_HASH = 360                          # 48
+const HS_M_VFYC = 408                          # 12 本机算出的 verify_data
+const HS_M_VFYE = 420                          # 12 对端发来的 verify_data
+const HS_MAT_BYTES = 448
+
+view HsCtx:
+    st: Ptr @ 0        # 握手消息重组缓冲（HS_MSG_MAX），拥有
+    rlen: I32 @ 8      # 缓冲里已有字节
+    out: Ptr @ 16      # 待发段，拥有（HS_BUF_MAX）
+    inb: Ptr @ 24      # 读环 take 的落地缓冲，拥有（HS_BUF_MAX）
+    tmp: Ptr @ 32      # 解密落地缓冲，拥有（HS_BUF_MAX）
+    hash: Ptr @ 40     # hub_sha2_new(SHA2_ALG_384)，拥有：累积的握手哈希
+    mat: Ptr @ 48      # 密钥材料块，拥有
+    chain: Ptr @ 56    # hub_chain_new()，拥有：本次握手收到的服务器证书
+    trust: Ptr @ 64    # 不拥有
+    now: I64 @ 72
+    host: Ptr @ 80     # 不拥有：SNI 与 SAN 核对用同一个字符串，两处不许各抄一份
+    hostlen: I32 @ 88
+    state: I32 @ 92
+    seen: I32 @ 96
+    suite: I32 @ 100
+    sidlen: I32 @ 104
+    err: I32 @ 108
+    why: I32 @ 112
+    chainwhy: I32 @ 116
+    recver: I32 @ 120  # 我方记录头的版本号
+    txenc: I32 @ 124   # 1 = 我方记录要密封
+    rxenc: I32 @ 128   # 1 = 收到的记录已密封
+    txseq: I32 @ 132
+    rxseq: I32 @ 136
+    olen: I32 @ 140    # 待发段总长
+    opos: I32 @ 144    # 已推上 fd 的位置
+    closed: I32 @ 148  # 1 = 收到过 close_notify（判据 8）
+    alert: I32 @ 152   # 最后一个 alert 的 (level << 8) | desc
+const HS_CTX_SIZE = 160
+
+# ----------------------------------------------------------------
+# 二、字节读写小工具
+#     协议里全是 8/16/24 位大端字段。这里一律用除法取字节而不是移位：本层要能被纯
+#     字节驱动地核对，而移位写法在两个宿主上各展开一次更容易出错（见 bug.md 语言事实）。
+# ----------------------------------------------------------------
+fn hs_w8(p: Ptr, off: I32, b: I32):
+    ptr_write_u8(ptr_add(p, off), b as U8)
+
+fn hs_w16(p: Ptr, off: I32, v: I32):
+    hs_w8(p, off, v / 256)
+    hs_w8(p, off + 1, v % 256)
+
+fn hs_w24(p: Ptr, off: I32, v: I32):
+    hs_w8(p, off, v / 65536)
+    hs_w8(p, off + 1, (v / 256) % 256)
+    hs_w8(p, off + 2, v % 256)
+
+fn hs_w64(p: Ptr, off: I32, v: I32):
+    hs_w8(p, off, 0)
+    hs_w8(p, off + 1, 0)
+    hs_w8(p, off + 2, 0)
+    hs_w8(p, off + 3, 0)
+    hs_w8(p, off + 4, (v / 16777216) % 256)
+    hs_w8(p, off + 5, (v / 65536) % 256)
+    hs_w8(p, off + 6, (v / 256) % 256)
+    hs_w8(p, off + 7, v % 256)
+
+fn hs_r8(p: Ptr, off: I32) -> I32:
+    return ptr_read_u8(ptr_add(p, off)) as I32
+
+fn hs_r16(p: Ptr, off: I32) -> I32:
+    return hs_r8(p, off) * 256 + hs_r8(p, off + 1)
+
+fn hs_r24(p: Ptr, off: I32) -> I32:
+    return hs_r8(p, off) * 65536 + hs_r8(p, off + 1) * 256 + hs_r8(p, off + 2)
+
+# 定长时间相等：1 = 相同。verify_data 的比较不许早退（hub_gcm 判断 6 的同一条口径）
+fn hs_cteq(a: Ptr, b: Ptr, n: I32) -> I32:
+    let d: I32 = 0
     let i: I32 = 0
     loop:
         when i >= n:
             break
-        HS_RAND_SEED = HS_RAND_SEED * 1103515245 + 12345
-        ptr_write_u8(ptr_add(buf, i), ((HS_RAND_SEED >> 16) & 255) as U8)
+        let x: I32 = ptr_read_u8(ptr_add(a, i)) as I32
+        let y: I32 = ptr_read_u8(ptr_add(b, i)) as I32
+        d = d | (x ^ y)
         i = i + 1
+    when d == 0:
+        return 1
+    return 0
+
+# 记一次判决：返回值就是判决本身，同时把 err/why 写进 ctx。
+# 状态一律退回 INIT —— 作废的上下文不许「接着试」，那是另一种形式的串号。
+fn hs_fail(h: Ptr, rc: I32, why: I32) -> I32:
+    let v: HsCtx = *(h as *HsCtx)
+    v.err = rc
+    v.why = why
+    v.state = HS_ST_INIT
+    *(h as *HsCtx) = v
+    return rc
+
 # ----------------------------------------------------------------
-# 二、ClientHello 构建
-# 算法（参考原 hub_tls_buildclienthello）：
-# Record(5) + Handshake头(4) + 版本(2) + random(32) + session_id(1)
-# + suites(6) + compression(2) + 扩展(SNI/Groups/SigAlgos)
+# 三、生命周期与读数
 # ----------------------------------------------------------------
-fn hub_hs_build_client_hello(hostname: Ptr, out_buf: Ptr, out_max: I32) -> I32:
-    when hostname == 0:
-        return -1
-    let hlen: I32 = hub_bytes(hostname)
-    when hlen > 254:
-        hlen = 254
-    # 扩展区大小
-    let sni_ext_len: I32 = 2 + 2 + 2 + 1 + 2 + hlen
-    let sg_ext_len: I32 = 8
-    let sa_ext_len: I32 = 16
-    let ext_total: I32 = sni_ext_len + sg_ext_len + sa_ext_len
-    let suite_bytes: I32 = 6
-    let hub_hs_len: I32 = 2 + 32 + 1 + 2 + suite_bytes + 1 + 1 + 2 + ext_total
-    let rec_payload: I32 = 4 + hub_hs_len
-    let total: I32 = 5 + rec_payload
-    when out_max < total:
-        return -1
-    let off: I32 = 0
-    # Record 头
-    hub_hs_w8(out_buf, off, TLS_CT_HANDSHAKE as U8)
-    off = off + 1
-    hub_hs_w16(out_buf, off, 0x0301 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, rec_payload as U16)
-    off = off + 2
-    # Handshake 头
-    hub_hs_w8(out_buf, off, TLS_HS_CLIENT_HELLO as U8)
-    off = off + 1
-    hub_hs_w24(out_buf, off, hub_hs_len as U32)
-    off = off + 3
-    # ClientHello body：版本 + random
-    hub_hs_w16(out_buf, off, 0x0303 as U16)
-    off = off + 2
-    hub_hs_rand_bytes(ptr_add(out_buf, off), 32)
-    off = off + 32
-    # session_id: 空
-    hub_hs_w8(out_buf, off, 0 as U8)
-    off = off + 1
-    # cipher_suites：RSA_AES256GCM + SCSV + ECDHE_AES128
-    hub_hs_w16(out_buf, off, 6 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_CS_RSA_AES256GCM_SHA384 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, 0x00ff as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_CS_ECDHE_AES128 as U16)
-    off = off + 2
-    # compression
-    hub_hs_w8(out_buf, off, 1 as U8)
-    off = off + 1
-    hub_hs_w8(out_buf, off, 0 as U8)
-    off = off + 1
-    # 扩展总长
-    hub_hs_w16(out_buf, off, ext_total as U16)
-    off = off + 2
-    # SNI 扩展
-    hub_hs_w16(out_buf, off, TLS_EXT_SNI as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, (5 + hlen) as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, (3 + hlen) as U16)
-    off = off + 2
-    hub_hs_w8(out_buf, off, 0 as U8)
-    off = off + 1
-    hub_hs_w16(out_buf, off, hlen as U16)
-    off = off + 2
-    let j: I32 = 0
-    loop:
-        when j >= hlen:
-            break
-        hub_hs_w8(out_buf, off, ptr_read_u8(ptr_add(hostname, j)))
-        off = off + 1
-        j = j + 1
-    # Supported Groups 扩展（仅 secp256r1）
-    hub_hs_w16(out_buf, off, TLS_EXT_GROUPS as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, 4 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, 2 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_GROUP_SECP256R1 as U16)
-    off = off + 2
-    # Signature Algorithms 扩展（6 个算法）
-    hub_hs_w16(out_buf, off, TLS_EXT_SIG_ALGOS as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, 14 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, 12 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_SIG_ECDSA_SHA256 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_SIG_ECDSA_SHA384 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_SIG_RSA_PSS_256 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_SIG_RSA_PSS_384 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_SIG_RSA_PKCS_256 as U16)
-    off = off + 2
-    hub_hs_w16(out_buf, off, TLS_SIG_RSA_PKCS_384 as U16)
-    off = off + 2
+fn hub_hs_new() -> Ptr:
+    let h: Ptr = ptr_calloc(1, HS_CTX_SIZE as U64)
+    when h == 0:
+        return 0 as Ptr
+    let v: HsCtx = *(h as *HsCtx)
+    v.st = ptr_calloc(1, HS_MSG_MAX as U64)
+    v.out = ptr_calloc(1, HS_BUF_MAX as U64)
+    v.inb = ptr_calloc(1, HS_BUF_MAX as U64)
+    v.tmp = ptr_calloc(1, HS_BUF_MAX as U64)
+    v.mat = ptr_calloc(1, HS_MAT_BYTES as U64)
+    v.hash = hub_sha2_new(SHA2_ALG_384)
+    v.chain = hub_chain_new()
+    v.recver = HS_REC_LEGACY
+    v.state = HS_ST_INIT
+    v.err = 0
+    *(h as *HsCtx) = v
+    let ok: I32 = 1
+    when v.st == 0 || v.out == 0 || v.inb == 0 || v.tmp == 0:
+        ok = 0
+    when v.mat == 0 || v.hash == 0 || v.chain == 0:
+        ok = 0
+    when ok == 0:
+        hub_hs_free(h)
+        return 0 as Ptr
+    return h
+
+fn hub_hs_free(h: Ptr):
+    when h == null:
+        return
+    let v: HsCtx = *(h as *HsCtx)
+    when v.mat != 0:
+        ptr_memset(v.mat, 0, HS_MAT_BYTES as U64)           # 判据 9：先清后放
+        ptr_free(v.mat)
+    when v.st != 0:
+        ptr_free(v.st)
+    when v.out != 0:
+        ptr_free(v.out)
+    when v.inb != 0:
+        ptr_free(v.inb)
+    when v.tmp != 0:
+        ptr_free(v.tmp)
+    when v.hash != 0:
+        hub_sha2_free(v.hash)
+    when v.chain != 0:
+        hub_chain_free(v.chain)
+    ptr_free(h)
+    return
+
+# 开始（或重来）一次握手。信任库与主机名在这里给：之后 ClientHello 的 SNI 与证书里的
+# SAN 核对用的是同一份 host —— 分两处传就等于允许两处不一致。
+fn hub_hs_begin(h: Ptr, trust: Ptr, now: I64, host: Ptr, hostlen: I32) -> I32:
+    when h == null || trust == null || host == null || hostlen <= 0:
+        return CR_ERR_ARG
+    when hostlen > 254:                                    # DNS 单标签上限，也是 SNI 的实际上限
+        return CR_ERR_SIZE
+    let v: HsCtx = *(h as *HsCtx)
+    v.trust = trust
+    v.now = now
+    v.host = host
+    v.hostlen = hostlen
+    v.state = HS_ST_INIT
+    v.seen = 0
+    v.err = 0
+    v.why = 0
+    v.chainwhy = 0
+    v.suite = 0
+    v.sidlen = 0
+    v.recver = HS_REC_LEGACY
+    v.txenc = 0
+    v.rxenc = 0
+    v.txseq = 0
+    v.rxseq = 0
+    v.olen = 0
+    v.opos = 0
+    v.closed = 0
+    v.alert = 0
+    v.rlen = 0
+    ptr_memset(v.mat, 0, HS_MAT_BYTES as U64)
+    ptr_memset(v.st, 0, HS_MSG_MAX as U64)
+    hub_chain_free(v.chain)
+    v.chain = hub_chain_new()
+    *(h as *HsCtx) = v
+    when v.chain == 0:
+        return CR_ERR_TABLE
+    let rc: I32 = hub_sha2_reset(v.hash)
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_MEM)
+    rc = hub_tls_rand(ptr_add(v.mat, HS_M_CRAND), HS_RAND_LEN)
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_RAND)
+    return 0
+
+fn hub_hs_state(h: Ptr) -> I32:
+    when h == null:
+        return HS_ST_INIT
+    let v: HsCtx = *(h as *HsCtx)
+    return v.state
+
+fn hub_hs_err(h: Ptr) -> I32:
+    when h == null:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    return v.err
+
+fn hub_hs_why(h: Ptr) -> I32:
+    when h == null:
+        return HS_WHY_NONE
+    let v: HsCtx = *(h as *HsCtx)
+    return v.why
+
+# 证书链那一层的细分原因单独留一个读数：不并进本层的 why，否则「链不通过」与
+# 「消息顺序不对」在本机日志里同源，而那两种情况的处置完全不同。
+fn hub_hs_chainwhy(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.chainwhy
+
+fn hub_hs_suite(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.suite
+
+fn hub_hs_sidlen(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.sidlen
+
+# session_id 的所有权在 ctx：调用方要留就自己拷走（同 hub_rec_take 的拷出口径）
+fn hub_hs_sid(h: Ptr) -> Ptr:
+    when h == null:
+        return 0 as Ptr
+    let v: HsCtx = *(h as *HsCtx)
+    return ptr_add(v.mat, HS_M_SID)
+
+# which: 0 = 客户端 random，1 = 服务端 random
+fn hub_hs_random(h: Ptr, which: I32) -> Ptr:
+    when h == null:
+        return 0 as Ptr
+    let v: HsCtx = *(h as *HsCtx)
+    when which == 0:
+        return ptr_add(v.mat, HS_M_CRAND)
+    return ptr_add(v.mat, HS_M_SRAND)
+
+fn hub_hs_closed(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.closed
+
+fn hub_hs_alert(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.alert
+
+fn hub_hs_txseq(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.txseq
+
+fn hub_hs_out(h: Ptr) -> Ptr:
+    when h == null:
+        return 0 as Ptr
+    let v: HsCtx = *(h as *HsCtx)
+    return v.out
+
+fn hub_hs_outlen(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.olen
+
+fn hub_hs_outpos(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.opos
+
+# 累积握手哈希的当前值 —— 判据 3 唯一能直接核对的形状：门禁就靠它钉「谁进了哈希」
+fn hub_hs_hashof(h: Ptr, out: Ptr) -> I32:
+    when h == null || out == null:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    let c2: Ptr = hub_sha2_clone(v.hash)
+    when c2 == 0:
+        return CR_ERR_TABLE
+    let rc: I32 = hub_sha2_final(c2, out)
+    hub_sha2_free(c2)
+    return rc
+
+# 把一段字节折进握手哈希（判据 3：只有明文握手消息的完整 4+n 字节走这里）
+fn hs_fold(h: Ptr, p: Ptr, n: I32) -> I32:
+    let v: HsCtx = *(h as *HsCtx)
+    let rc: I32 = hub_sha2_update(v.hash, p, n)
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_MSG)
+    return 0
+
+# ----------------------------------------------------------------
+# 四、待发字节段（判据 11）
+# ----------------------------------------------------------------
+fn hs_pend(h: Ptr, p: Ptr, n: I32) -> I32:
+    when n < 0:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when v.olen + n > HS_BUF_MAX:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)
+    when n > 0:
+        ptr_memcpy(ptr_add(v.out, v.olen), p, n as U64)
+    v.olen = v.olen + n
+    *(h as *HsCtx) = v
+    return 0
+
+# 往段里写一条记录：5 字节头 + 载荷。形状与 hub_rec_send 完全一致，只是不落 fd
+fn hs_pend_rec(h: Ptr, type: I32, p: Ptr, n: I32) -> I32:
+    when n > REC_BODY_MAX:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)
+    let v: HsCtx = *(h as *HsCtx)
+    when v.olen + REC_HDR_LEN + n > HS_BUF_MAX:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)
+    let o: Ptr = ptr_add(v.out, v.olen)
+    hs_w8(o, 0, type)
+    hs_w16(o, 1, v.recver)
+    hs_w16(o, 3, n)
+    ptr_memcpy(ptr_add(o, REC_HDR_LEN), p, n as U64)
+    v.olen = v.olen + REC_HDR_LEN + n
+    *(h as *HsCtx) = v
+    return 0
+
+# ----------------------------------------------------------------
+# 五、ClientHello
+# ----------------------------------------------------------------
+# 纯构造：只读 ctx（host 与客户端 random），不折叠哈希、不改状态。
+# 出参是握手消息本体（含 4 字节头）。
+fn hub_hs_build_ch(h: Ptr, out: Ptr, outcap: I32) -> I32:
+    when h == null || out == null || outcap <= 0:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    let hlen: I32 = v.hostlen
+    when hlen <= 0 || hlen > 254:
+        return CR_ERR_ARG
+    let sni_len: I32 = 9 + hlen        # type(2)+len(2)+listlen(2)+nametype(1)+namelen(2)+name
+    let alpn_len: I32 = 15             # type(2)+len(2)+listlen(2)+(namelen(1)+8)
+    let ext_total: I32 = sni_len + alpn_len
+    let body: I32 = 2 + HS_RAND_LEN + 1 + 2 + HS_SUITES_LEN + 1 + 1 + 2 + ext_total
+    let total: I32 = HS_HDR + body
+    when outcap < total:
+        return CR_ERR_SIZE
+    let o: Ptr = out
+    hs_w8(o, 0, TLS_HS_CLIENT_HELLO)
+    hs_w24(o, 1, body)
+    hs_w16(o, HS_HDR, HS_VER)
+    ptr_memcpy(ptr_add(o, HS_HDR + 2), ptr_add(v.mat, HS_M_CRAND), HS_RAND_LEN as U64)
+    hs_w8(o, HS_HDR + 34, 0)           # session_id 长度 0：本层不恢复会话
+    hs_w16(o, HS_HDR + 35, HS_SUITES_LEN)
+    hs_w16(o, HS_HDR + 37, TLS_CS_RSA_AES256GCM_SHA384)
+    hs_w16(o, HS_HDR + 39, HS_SCSV)
+    hs_w8(o, HS_HDR + 41, 1)           # compression methods：长度 1
+    hs_w8(o, HS_HDR + 42, 0)           # NULL
+    hs_w16(o, HS_HDR + 43, ext_total)
+    let off: I32 = HS_HDR + 45
+    hs_w16(o, off, TLS_EXT_SNI)
+    hs_w16(o, off + 2, 5 + hlen)
+    hs_w16(o, off + 4, 3 + hlen)
+    hs_w8(o, off + 6, 0)
+    hs_w16(o, off + 7, hlen)
+    ptr_memcpy(ptr_add(o, off + 9), v.host, hlen as U64)
+    off = off + 9 + hlen
+    hs_w16(o, off, TLS_EXT_ALPN)
+    hs_w16(o, off + 2, 11)
+    hs_w16(o, off + 4, 9)
+    hs_w8(o, off + 6, 8)
+    ptr_memcpy(ptr_add(o, off + 7), "http/1.1" as Ptr, 8 as U64)
     return total
+
+# 发起：构造 + 折叠 + 入段 + 推进状态，一次做完。分开写就是留一条「忘了折叠」的路，
+# 而那条路的症状是握手最后一刻 verify_data 对不上。
+fn hub_hs_start(h: Ptr) -> I32:
+    when h == null:
+        return CR_ERR_ARG
+    let v0: HsCtx = *(h as *HsCtx)
+    when v0.state != HS_ST_INIT:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    let buf: Ptr = ptr_calloc(1, HS_CH_MAX as U64)
+    when buf == 0:
+        return CR_ERR_TABLE
+    let n: I32 = hub_hs_build_ch(h, buf, HS_CH_MAX)
+    when n < 0:
+        ptr_free(buf)
+        return n
+    let rc: I32 = hs_pend(h, buf, n)
+    when rc == 0:
+        rc = hs_fold(h, buf, n)
+    ptr_free(buf)
+    when rc != 0:
+        return rc
+    let v: HsCtx = *(h as *HsCtx)
+    v.state = HS_ST_SENT_CH
+    v.seen = v.seen | HS_SEEN_CH
+    *(h as *HsCtx) = v
+    return 0
+
 # ----------------------------------------------------------------
-# 三、ServerHello 解析
-# 返回打包值 = (版本 << 16) | 密码套件；解析失败返回 0
+# 六、密封与打开（判据 10）
+#     nonce = 写 IV(4) || 显式(8)，显式 = 该侧记录序号的大端 8 字节。
+#     AAD   = 记录头(5) || 显式(8)。接收侧的记录头按**收到的原值**重建：
+#     type/version 来自 take，len 就是载荷长度，一个字节都不许猜。
 # ----------------------------------------------------------------
-fn hub_hs_parse_server_hello(buf: Ptr, len: I32) -> U32:
-    when len < 45:
-        return 0 as U32
-    when hub_hs_r8(buf, 0) != TLS_CT_HANDSHAKE as U8:
-        return 0 as U32
-    # 握手类型须为 server_hello
-    when hub_hs_r8(buf, 5) != TLS_HS_SERVER_HELLO as U8:
-        return 0 as U32
-    # 版本 @9，random @11..43，session_id @43
-    let version: U16 = hub_hs_r16(buf, 9)
-    let sid_len: I32 = hub_hs_r8(buf, 43) as I32
-    let suite_off: I32 = 44 + sid_len
-    when suite_off + 2 > len:
-        return 0 as U32
-    let suite: U16 = hub_hs_r16(buf, suite_off)
-    let vp: U32 = version as U32
-    return (vp << 16) | suite as U32
-# ----------------------------------------------------------------
-# 四、CKE / CCS / Finished 构建
-# ----------------------------------------------------------------
-# ClientKeyExchange：2 字节长度 + premaster
-fn hub_hs_build_cke(premaster: Ptr, premaster_len: I32, out_buf: Ptr, out_max: I32) -> I32:
-    when premaster == 0 || out_max < premaster_len + 2:
-        return -1
-    hub_hs_w16(out_buf, 0, premaster_len as U16)
+fn hs_mknonce(h: Ptr, seq: I32, iv: Ptr, ivoff: I32) -> Ptr:
+    let v: HsCtx = *(h as *HsCtx)
+    let nc: Ptr = ptr_add(v.mat, HS_M_NONCE)
     let i: I32 = 0
     loop:
-        when i >= premaster_len:
+        when i >= HS_IV:
             break
-        hub_hs_w8(out_buf, 2 + i, ptr_read_u8(ptr_add(premaster, i)))
+        ptr_write_u8(ptr_add(nc, i), ptr_read_u8(ptr_add(iv, ivoff + i)))
         i = i + 1
-    return premaster_len + 2
-# ChangeCipherSpec：单字节 1
-fn hub_hs_build_ccs(out_buf: Ptr) -> I32:
-    hub_hs_w8(out_buf, 0, 1 as U8)
-    return 1
-# Finished：verify 数据（固定 12 字节，简化实现）
-fn hub_hs_build_finished(verify: Ptr, out_buf: Ptr) -> I32:
-    let i: I32 = 0
+    hs_w64(nc, HS_IV, seq)
+    return nc
+
+# 产出一整条密封记录（含 5 字节头）的字节，返回总长；序号只在这次成功后前进
+fn hub_hs_seal(h: Ptr, type: I32, pt: Ptr, n: I32, out: Ptr, outcap: I32) -> I32:
+    when h == null || out == null || n < 0 || (pt == null && n > 0):
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when v.txseq < 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_SEQ)
+    when n > REC_BODY_MAX - HS_EXP_IV - HS_TAG:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)         # 装不下就报错，不自动分片
+    let plen: I32 = HS_EXP_IV + n + HS_TAG
+    when outcap < REC_HDR_LEN + plen:
+        return CR_ERR_SIZE
+    hs_w8(out, 0, type)
+    hs_w16(out, 1, HS_VER)
+    hs_w16(out, 3, plen)
+    hs_w64(out, REC_HDR_LEN, v.txseq)
+    let nc: Ptr = hs_mknonce(h, v.txseq, v.mat, HS_M_CIV)
+    let aad: Ptr = ptr_add(v.mat, HS_M_AAD)
+    ptr_memcpy(aad, out, (REC_HDR_LEN + HS_EXP_IV) as U64)
+    let ct: Ptr = ptr_add(out, REC_HDR_LEN + HS_EXP_IV)
+    let rc: I32 = hub_gcm_seal(ptr_add(v.mat, HS_M_CKEY), nc, HS_NONCE_LEN, aad, HS_AAD_LEN,
+                               pt, n, ct, ptr_add(ct, n))
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_KEY)
+    let v2: HsCtx = *(h as *HsCtx)
+    v2.txseq = v2.txseq + 1
+    v2.err = 0
+    v2.why = 0
+    *(h as *HsCtx) = v2
+    return REC_HDR_LEN + plen
+
+# pay = 收到的记录载荷（显式 IV || 密文 || 标签），返回解出的明文长度
+fn hub_hs_open(h: Ptr, type: I32, ver: I32, pay: Ptr, n: I32, pt: Ptr, pcap: I32) -> I32:
+    when h == null || pay == null || pt == null:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when v.rxseq < 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_SEQ)
+    when n < HS_EXP_IV + HS_TAG:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)         # 连 IV + 标签都放不下
+    let clen: I32 = n - HS_EXP_IV - HS_TAG
+    when pcap < clen:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)         # 绝不截断（hub_rec 判断 6 的同一条）
+    let aad: Ptr = ptr_add(v.mat, HS_M_AAD)
+    hub_rec_whead(aad, type, ver, n)
+    ptr_memcpy(ptr_add(aad, REC_HDR_LEN), pay, HS_EXP_IV as U64)
+    hs_mknonce(h, v.rxseq, v.mat, HS_M_SIV)
+    let nc: Ptr = ptr_add(v.mat, HS_M_NONCE)
+    let ct: Ptr = ptr_add(pay, HS_EXP_IV)
+    let rc: I32 = hub_gcm_open(ptr_add(v.mat, HS_M_SKEY), nc, HS_NONCE_LEN, aad, HS_AAD_LEN,
+                               ct, clen, pt, ptr_add(ct, clen))
+    when rc != 0:
+        return hs_fail(h, CR_ERR_AUTH, HS_WHY_FIN)         # 标签不符 = 这条会话作废
+    let v2: HsCtx = *(h as *HsCtx)
+    v2.rxseq = v2.rxseq + 1
+    *(h as *HsCtx) = v2
+    return clen
+
+# ----------------------------------------------------------------
+# 七、握手消息重组与分发（判据 1、4）
+# ----------------------------------------------------------------
+fn hs_note(h: Ptr, p: Ptr, n: I32) -> I32:
+    when p == null || n < 0:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when v.rlen + n > HS_MSG_MAX:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)
+    ptr_memcpy(ptr_add(v.st, v.rlen), p, n as U64)
+    v.rlen = v.rlen + n
+    *(h as *HsCtx) = v
+    return hs_pump_msgs(h)
+
+fn hs_pump_msgs(h: Ptr) -> I32:
     loop:
-        when i >= 12:
+        let v: HsCtx = *(h as *HsCtx)
+        when v.rlen < HS_HDR:
+            return 0
+        let mtype: I32 = hs_r8(v.st, 0)
+        let mlen: I32 = hs_r24(v.st, 1)
+        let total: I32 = HS_HDR + mlen
+        when total > HS_MSG_MAX:
+            return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)
+        when v.rlen < total:
+            return 0
+        let body: Ptr = ptr_add(v.st, HS_HDR)
+        let rc: I32 = 0
+        when mtype == TLS_HS_FINISHED:
+            rc = hs_on_finished(h, body, mlen)             # 判据 4：先核对
+            when rc == 0:
+                rc = hs_fold(h, v.st, total)               # 再折叠
+        else:
+            rc = hs_fold(h, v.st, total)
+            when rc == 0:
+                rc = hs_on_msg(h, mtype, body, mlen)
+        when rc != 0:
+            return rc
+        hs_compact(h, total)
+    return 0
+
+# 交出去一条之后把剩下的压回头部（与读环同一个形状：拷出即无引用，压回是安全的）
+fn hs_compact(h: Ptr, used: I32):
+    let v: HsCtx = *(h as *HsCtx)
+    let left: I32 = v.rlen - used
+    when left > 0:
+        ptr_memcpy(v.st, ptr_add(v.st, used), left as U64)
+    else:
+        left = 0
+    v.rlen = left
+    *(h as *HsCtx) = v
+    return
+
+fn hs_on_msg(h: Ptr, mtype: I32, p: Ptr, n: I32) -> I32:
+    when mtype == TLS_HS_SERVER_HELLO:
+        return hs_on_sh(h, p, n)
+    when mtype == TLS_HS_CERT:
+        return hs_on_cert(h, p, n)
+    when mtype == TLS_HS_SERVER_DONE:
+        return hs_on_shd(h, p, n)
+    when mtype == TLS_HS_TICKET:
+        return hs_on_ticket(h, p, n)
+    when mtype == TLS_HS_HELLO_REQUEST:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_RENEG)      # 判据 7
+    when mtype == TLS_HS_CLIENT_HELLO:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)      # 服务器发客户端消息
+    return hs_fail(h, CR_ERR_STATE, HS_WHY_TYPE)           # ServerKeyExchange 等一律不支持
+
+# 顺序与重复一起判：状态说「该收到什么」，位图说「收到过没有」。用状态猜重复会漏掉
+# 「SHD 之后又来一张证书」这类状态不变但必须拒的输入。
+fn hs_order_bad(h: Ptr, want: I32, bit: I32) -> I32:
+    let v: HsCtx = *(h as *HsCtx)
+    when v.state != want:
+        return 1
+    when (v.seen & bit) != 0:
+        return 1
+    return 0
+
+# ----------------------------------------------------------------
+# 八、ServerHello / Certificate / ServerHelloDone
+# ----------------------------------------------------------------
+# 消息体：version(2) random(32) sid_len(1) sid.. suite(2) comp(1) ext..
+fn hs_on_sh(h: Ptr, p: Ptr, n: I32) -> I32:
+    when hs_order_bad(h, HS_ST_SENT_CH, HS_SEEN_SH) != 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    when n < 38:                                           # version+random+sid_len+suite+comp
+        return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+    when hs_r16(p, 0) != HS_VER:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_VERSION)    # 降级即作废
+    let sid: I32 = hs_r8(p, 34)
+    when sid > HS_SID_MAX:
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_SID)
+    when n < 38 + sid:
+        return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+    let suite: I32 = hs_r16(p, 35 + sid)
+    when suite != TLS_CS_RSA_AES256GCM_SHA384:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_SUITE)      # 判据 2
+    when hs_r8(p, 37 + sid) != 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_COMP)
+    let v: HsCtx = *(h as *HsCtx)
+    ptr_memcpy(ptr_add(v.mat, HS_M_SRAND), ptr_add(p, 2), HS_RAND_LEN as U64)
+    ptr_memcpy(ptr_add(v.mat, HS_M_SID), ptr_add(p, 35), sid as U64)
+    v.suite = suite
+    v.sidlen = sid
+    v.recver = HS_VER                                      # 之后的记录头一律 0x0303
+    v.state = HS_ST_GOT_SH
+    v.seen = v.seen | HS_SEEN_SH
+    *(h as *HsCtx) = v
+    return 0
+
+# 消息体：list_len(3) { cert_len(3) cert }*
+fn hs_on_cert(h: Ptr, p: Ptr, n: I32) -> I32:
+    when hs_order_bad(h, HS_ST_GOT_SH, HS_SEEN_CERT) != 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    when n < 3:
+        return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+    let list: I32 = hs_r24(p, 0)
+    when list < 0 || list > n - 3:
+        return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)          # 声明比消息还长
+    let v: HsCtx = *(h as *HsCtx)
+    let off: I32 = 3
+    let lim: I32 = 3 + list
+    let got: I32 = 0
+    loop:
+        when off >= lim:
             break
-        hub_hs_w8(out_buf, i, ptr_read_u8(ptr_add(verify, i)))
+        when off + 3 > lim:
+            return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+        let clen: I32 = hs_r24(p, off)
+        off = off + 3
+        when clen <= 0 || off + clen > lim:
+            return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+        let added: I32 = 0
+        let rc: I32 = hub_chain_add(v.chain, ptr_add(p, off), clen, &added as Ptr)
+        when rc != 0:
+            # add 失败没有 chainwhy 可填：那一步根本不产链判决，rc 自己就是答案
+            # （x509 的解析码）。chainwhy 这一格从头到尾只装 CHAIN_WHY_*，两种来路共用
+            # 一个槽位的话，调用方读到的「细分」就成了一次串号。
+            return hs_fail(h, rc, HS_WHY_CHAIN)
+        got = got + 1
+        off = off + clen
+    when got == 0:
+        return hs_fail(h, CR_ERR_X509, HS_WHY_CHAIN)       # 空列表不是「没有证书」，是握手失败
+    v.state = HS_ST_GOT_CERT
+    v.seen = v.seen | HS_SEEN_CERT
+    *(h as *HsCtx) = v
+    return 0
+
+# ServerHelloDone 是空消息：它唯一的作用是「服务器第一飞行到此为止」。所以链验签做在
+# 这里，第二飞行就地生成（SHD 先折叠再处理，判据 4）
+fn hs_on_shd(h: Ptr, p: Ptr, n: I32) -> I32:
+    when n != 0:
+        return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+    when hs_order_bad(h, HS_ST_GOT_CERT, HS_SEEN_SHD) != 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    let v: HsCtx = *(h as *HsCtx)
+    let cw: I32 = 0
+    let rc: I32 = hub_chain_verify(v.chain, v.trust, v.now, v.host, v.hostlen, &cw as Ptr)
+    when rc != 0:
+        v.chainwhy = cw
+        *(h as *HsCtx) = v
+        return hs_fail(h, rc, HS_WHY_CHAIN)
+    v.chainwhy = 0
+    v.state = HS_ST_GOT_SHD
+    v.seen = v.seen | HS_SEEN_SHD
+    *(h as *HsCtx) = v
+    return hub_hs_flight2(h)
+
+# NewSessionTicket：本层不恢复会话，消息照旧进哈希、内容丢弃（判据 7 的代价条款）
+fn hs_on_ticket(h: Ptr, p: Ptr, n: I32) -> I32:
+    let v: HsCtx = *(h as *HsCtx)
+    when v.state < HS_ST_GOT_CERT:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    return 0
+
+# ----------------------------------------------------------------
+# 九、第二飞行：premaster → CKE → CCS → 密封的 Finished
+# ----------------------------------------------------------------
+# premaster = 客户端提议的最高版本(2) || 46 字节随机（判据 5）
+fn hub_hs_make_prem(h: Ptr, prem: Ptr) -> I32:
+    when h == null || prem == null:
+        return CR_ERR_ARG
+    hs_w8(prem, 0, HS_VER / 256)
+    hs_w8(prem, 1, HS_VER % 256)
+    let rc: I32 = hub_tls_rand(ptr_add(prem, 2), HS_PREM_LEN - 2)
+    when rc != 0:
+        ptr_memset(prem, 0, HS_PREM_LEN as U64)
+        return hs_fail(h, rc, HS_WHY_RAND)
+    return 0
+
+# PKCS#1 v1.5 的 PS 段不许有 0 字节（hub_rsa 判断 2）：撞上了丢弃重采那一个字节，
+# 不换值、不偏移。连着 256 次为 0 的概率是 2^-2048，走到那条分支就是熵源坏了。
+fn hs_rand_nonzero(p: Ptr, n: I32) -> I32:
+    when p == null || n < 0:
+        return CR_ERR_ARG
+    when n == 0:
+        return 0
+    let rc: I32 = hub_tls_rand(p, n)
+    when rc != 0:
+        ptr_memset(p, 0, n as U64)
+        return rc
+    let i: I32 = 0
+    let tries: I32 = 0
+    let b: I32 = 0
+    loop:
+        when i >= n:
+            break
+        tries = 0
+        b = ptr_read_u8(ptr_add(p, i)) as I32
+        loop:
+            when b != 0 || tries >= 256:
+                break
+            rc = hub_tls_rand(ptr_add(p, i), 1)
+            when rc != 0:
+                ptr_memset(p, 0, n as U64)
+                return rc
+            b = ptr_read_u8(ptr_add(p, i)) as I32
+            tries = tries + 1
+        when b == 0:
+            ptr_memset(p, 0, n as U64)
+            return CR_ERR_STATE
         i = i + 1
-    return 12
+    return 0
+
+# 从给定的 48 字节 premaster 起出 master secret 与 key_block。
+# 单独公开不是为了后门：真实的 premaster 是运行期随机的，把它的期望值写进考卷等于把
+# 「不可预测」当成可复现的事实。公开这一段只为了让密钥调度能被固定输入逐字节核对。
+fn hub_hs_kx(h: Ptr, prem: Ptr) -> I32:
+    when h == null || prem == null:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    ptr_memcpy(ptr_add(v.mat, HS_M_PREM), prem, HS_PREM_LEN as U64)
+    let seed: Ptr = ptr_add(v.mat, HS_M_SEED)
+    let cr: Ptr = ptr_add(v.mat, HS_M_CRAND)
+    let sr: Ptr = ptr_add(v.mat, HS_M_SRAND)
+    ptr_memcpy(seed, cr, HS_RAND_LEN as U64)
+    ptr_memcpy(ptr_add(seed, HS_RAND_LEN), sr, HS_RAND_LEN as U64)
+    let rc: I32 = tls_prf_12(ptr_add(v.mat, HS_M_PREM), HS_PREM_LEN, "master secret" as Ptr,
+                             seed, HS_RAND_LEN * 2, ptr_add(v.mat, HS_M_MASTER), HS_HASH_LEN)
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_KEY)
+    ptr_memcpy(seed, sr, HS_RAND_LEN as U64)               # key expansion 的拼接顺序反过来
+    ptr_memcpy(ptr_add(seed, HS_RAND_LEN), cr, HS_RAND_LEN as U64)
+    rc = tls_prf_12(ptr_add(v.mat, HS_M_MASTER), HS_HASH_LEN, "key expansion" as Ptr,
+                    seed, HS_RAND_LEN * 2, ptr_add(v.mat, HS_M_CKEY), HS_KB_LEN)
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_KEY)
+    *(h as *HsCtx) = v
+    return 0
+
+# 客户端 verify_data = PRF(master, "client finished", Hash(到此为止的全部握手消息))
+# 折叠顺序由调用方保证：走到这里时 SH/证书/SHD/CKE 都已在哈希里
+fn hs_client_vfy(h: Ptr, digest: Ptr) -> I32:
+    let v: HsCtx = *(h as *HsCtx)
+    let hc: Ptr = hub_sha2_clone(v.hash)
+    when hc == 0:
+        return CR_ERR_TABLE
+    let rc: I32 = hub_sha2_final(hc, digest)
+    hub_sha2_free(hc)
+    when rc != 0:
+        return rc
+    return tls_prf_12(ptr_add(v.mat, HS_M_MASTER), HS_HASH_LEN, "client finished" as Ptr,
+                      digest, HS_HASH_LEN, ptr_add(v.mat, HS_M_VFYC), HS_FIN_LEN)
+
+# 与上面同形，只换标签与落点：服务端的期望值先落在 VFYE，对端字节随后要落到另一块，
+# 于是「谁覆盖了谁」这件事在代码里看不出第二层意思
+fn hs_server_vfy(h: Ptr, digest: Ptr) -> I32:
+    let v: HsCtx = *(h as *HsCtx)
+    let hc: Ptr = hub_sha2_clone(v.hash)
+    when hc == 0:
+        return CR_ERR_TABLE
+    let rc: I32 = hub_sha2_final(hc, digest)
+    hub_sha2_free(hc)
+    when rc != 0:
+        return rc
+    return tls_prf_12(ptr_add(v.mat, HS_M_MASTER), HS_HASH_LEN, "server finished" as Ptr,
+                      digest, HS_HASH_LEN, ptr_add(v.mat, HS_M_VFYE), HS_FIN_LEN)
+
+# 生成第二飞行的全部字节并推进状态。不碰 fd（判据 11）：结果就在待发段里。
+fn hub_hs_flight2(h: Ptr) -> I32:
+    when h == null:
+        return CR_ERR_ARG
+    let v0: HsCtx = *(h as *HsCtx)
+    when v0.state != HS_ST_GOT_SHD:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    when v0.txenc == 1:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)      # 第二飞行不许生成两次
+    let prem: Ptr = ptr_calloc(1, HS_PREM_LEN as U64)
+    let key: Ptr = hub_x509_pubkey_rsa(hub_chain_cert(v0.chain, 0))
+    when prem == 0 || key == 0:
+        when prem != 0:
+            ptr_free(prem)
+        when key != 0:
+            hub_rsa_pub_free(key)
+        return hs_fail(h, CR_ERR_KEY, HS_WHY_KEY)
+    let rc: I32 = hub_hs_make_prem(h, prem)
+    when rc != 0:
+        ptr_free(prem)
+        hub_rsa_pub_free(key)
+        return rc
+    rc = hub_hs_kx(h, prem)
+    ptr_memset(prem, 0, HS_PREM_LEN as U64)                # 判据 9：用完立刻清
+    ptr_free(prem)
+    when rc != 0:
+        hub_rsa_pub_free(key)
+        return rc
+    let k: I32 = hub_rsa_pub_k(key)
+    when k < HS_PREM_LEN + 11:
+        hub_rsa_pub_free(key)                              # 装不下 PS 的公钥不是能用的公钥
+        return hs_fail(h, CR_ERR_KEY, HS_WHY_KEY)
+    let msg: Ptr = ptr_calloc(1, HS_CKE_MAX as U64)
+    let ct: Ptr = ptr_calloc(1, k as U64)
+    let ps: Ptr = ptr_calloc(1, k as U64)
+    when msg == 0 || ct == 0 || ps == 0:
+        when msg != 0:
+            ptr_free(msg)
+        when ct != 0:
+            ptr_free(ct)
+        when ps != 0:
+            ptr_free(ps)
+        hub_rsa_pub_free(key)
+        return hs_fail(h, CR_ERR_TABLE, HS_WHY_MEM)
+    let v1: HsCtx = *(h as *HsCtx)
+    rc = hs_rand_nonzero(ps, k - HS_PREM_LEN - 3)
+    when rc == 0:
+        rc = hub_rsa_encrypt(key, ptr_add(v1.mat, HS_M_PREM), HS_PREM_LEN, ps, ct, k)
+    hub_rsa_pub_free(key)
+    when rc != 0:
+        ptr_free(msg)
+        ptr_free(ct)
+        ptr_free(ps)
+        return hs_fail(h, CR_ERR_KEY, HS_WHY_KEY)
+    let mlen: I32 = HS_HDR + 2 + k
+    hs_w8(msg, 0, 16)                                      # client_key_exchange
+    hs_w24(msg, 1, 2 + k)
+    hs_w16(msg, HS_HDR, k)
+    ptr_memcpy(ptr_add(msg, HS_HDR + 2), ct, k as U64)
+    ptr_free(ct)
+    ptr_free(ps)
+    rc = hs_pend(h, msg, mlen)
+    when rc == 0:
+        rc = hs_fold(h, msg, mlen)                         # CKE 进哈希；CCS 不进（判据 3）
+    ptr_free(msg)
+    when rc != 0:
+        return rc
+    let one: I64 = 0
+    ptr_write_u8(&one as Ptr, 1 as U8)
+    rc = hs_pend_rec(h, TLS_CT_CCS, &one as Ptr, 1)
+    when rc != 0:
+        return rc
+    return hs_fin_out(h)
+
+# 把客户端 Finished 建出来、折进哈希、密封、入段
+fn hs_fin_out(h: Ptr) -> I32:
+    let fin: Ptr = ptr_calloc(1, (HS_HDR + HS_FIN_LEN) as U64)
+    let rec: Ptr = ptr_calloc(1, HS_FIN_REC as U64)
+    let dig: Ptr = ptr_calloc(1, HS_HASH_LEN as U64)
+    when fin == 0 || rec == 0 || dig == 0:
+        when fin != 0:
+            ptr_free(fin)
+        when rec != 0:
+            ptr_free(rec)
+        when dig != 0:
+            ptr_free(dig)
+        return hs_fail(h, CR_ERR_TABLE, HS_WHY_MEM)
+    let rc: I32 = hs_client_vfy(h, dig)
+    when rc != 0:
+        ptr_free(fin)
+        ptr_free(rec)
+        ptr_free(dig)
+        return hs_fail(h, rc, HS_WHY_KEY)
+    hs_w8(fin, 0, TLS_HS_FINISHED)
+    hs_w24(fin, 1, HS_FIN_LEN)
+    let v: HsCtx = *(h as *HsCtx)
+    ptr_memcpy(ptr_add(fin, HS_HDR), ptr_add(v.mat, HS_M_VFYC), HS_FIN_LEN as U64)
+    ptr_free(dig)
+    rc = hs_fold(h, fin, HS_HDR + HS_FIN_LEN)              # 自己的 Finished 也要进哈希
+    when rc != 0:
+        ptr_free(fin)
+        ptr_free(rec)
+        return rc
+    rc = hub_hs_seal(h, TLS_CT_HANDSHAKE, ptr_add(fin, HS_HDR), HS_HDR + HS_FIN_LEN - HS_HDR,
+                     rec, HS_FIN_REC)
+    ptr_free(fin)
+    when rc < 0:
+        ptr_free(rec)
+        return rc
+    rc = hs_pend(h, rec, rc)
+    ptr_free(rec)
+    when rc != 0:
+        return rc
+    let v2: HsCtx = *(h as *HsCtx)
+    v2.txenc = 1
+    v2.seen = v2.seen | HS_SEEN_CKE | HS_SEEN_CCS | HS_SEEN_FIN
+    v2.state = HS_ST_SENT_CKS
+    *(h as *HsCtx) = v2
+    return 0
+
+# ----------------------------------------------------------------
+# 十、记录分发：CCS / alert / Finished / 握手消息
+# ----------------------------------------------------------------
+fn hs_on_ccs(h: Ptr, p: Ptr, n: I32) -> I32:
+    let v: HsCtx = *(h as *HsCtx)
+    when v.state != HS_ST_SENT_CKS:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_CCS)        # CCS 来得不是时候
+    when (v.seen & HS_SEEN_RCCS) != 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_CCS)        # 两条 CCS 之间必须有一条 Finished
+    when n != 1 || ptr_read_u8(p) as I32 != 1:
+        return hs_fail(h, CR_ERR_DER, HS_WHY_CCS)
+    v.rxenc = 1
+    v.seen = v.seen | HS_SEEN_RCCS
+    *(h as *HsCtx) = v
+    return 0
+
+# alert(2 字节) = level || description。close_notify 与 fatal 分开判（判据 8）
+fn hs_on_alert(h: Ptr, p: Ptr, n: I32) -> I32:
+    when n != 2:
+        return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+    let level: I32 = ptr_read_u8(p) as I32
+    let desc: I32 = ptr_read_u8(ptr_add(p, 1)) as I32
+    let v: HsCtx = *(h as *HsCtx)
+    v.alert = level * 256 + desc
+    when level == 1 && desc == 0:
+        v.closed = 1
+        v.err = CR_ERR_END
+        v.why = HS_WHY_CLOSE
+        v.state = HS_ST_INIT
+        *(h as *HsCtx) = v
+        return CR_ERR_END
+    v.err = CR_ERR_STATE
+    v.why = HS_WHY_ALERT
+    v.state = HS_ST_INIT
+    *(h as *HsCtx) = v
+    return CR_ERR_STATE
+
+fn hs_on_finished(h: Ptr, p: Ptr, n: I32) -> I32:
+    let v0: HsCtx = *(h as *HsCtx)
+    when v0.state != HS_ST_SENT_CKS || v0.rxenc != 1:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)      # 明文 Finished 一律不算
+    when (v0.seen & HS_SEEN_RFIN) != 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    when n != HS_FIN_LEN:
+        return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
+    let dig: Ptr = ptr_calloc(1, HS_HASH_LEN as U64)
+    when dig == 0:
+        return CR_ERR_TABLE
+    let rc: I32 = hs_server_vfy(h, dig)
+    ptr_free(dig)
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_KEY)
+    let ok: I32 = hs_cteq(ptr_add(v0.mat, HS_M_VFYC), p, HS_FIN_LEN)
+    when ok != 1:
+        return hs_fail(h, CR_ERR_AUTH, HS_WHY_FIN)
+    let v: HsCtx = *(h as *HsCtx)
+    v.seen = v.seen | HS_SEEN_RFIN
+    v.state = HS_ST_DONE
+    *(h as *HsCtx) = v
+    return 0
+
+# 一条完整记录：握手 / CCS / alert / 应用数据，同一套走法（内容类型只是分发键）
+fn hs_on_rec(h: Ptr, r: Ptr) -> I32:
+    let v0: HsCtx = *(h as *HsCtx)
+    let hd: RecHead
+    let rc: I32 = hub_rec_take(r, v0.inb, HS_BUF_MAX, &hd as Ptr)
+    when rc == CR_ERR_END:
+        return 0
+    when rc != 0:
+        return hs_fail(h, rc, HS_WHY_MSG)
+    let type: I32 = hd.type
+    let ver: I32 = hd.version
+    let n: I32 = hd.len
+    when type == TLS_CT_CCS:
+        return hs_on_ccs(h, v0.inb, n)
+    when type == TLS_CT_ALERT:
+        return hs_on_alert(h, v0.inb, n)
+    let v1: HsCtx = *(h as *HsCtx)
+    when v1.state == HS_ST_DONE:
+        when type == TLS_CT_APPDATA:
+            return 1
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_RENEG)      # 判据 7：DONE 之后的非应用数据
+    when type == TLS_CT_APPDATA:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)      # 握手没完就发应用数据
+    when type != TLS_CT_HANDSHAKE:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_TYPE)
+    when v1.rxenc == 0:
+        return hs_note(h, v0.inb, n)
+    let got: I32 = hub_hs_open(h, type, ver, v0.inb, n, v1.tmp, HS_BUF_MAX)
+    when got < 0:
+        return got
+    return hs_note(h, v1.tmp, got)
+
+# 消化读环里已有的全部记录。0 = 还要读；1 = 握手完成；<0 = 作废
+fn hub_hs_feed(h: Ptr, r: Ptr) -> I32:
+    when h == null || r == null:
+        return CR_ERR_ARG
+    loop:
+        let rc: I32 = hs_on_rec(h, r)
+        when rc != 0:
+            return rc
+        when hub_hs_state(h) == HS_ST_DONE:
+            return 1
+        when hub_rec_len(r) == 0:
+            return 0
+    return 0
+
+# ----------------------------------------------------------------
+# 十一、唯一碰 fd 的一层
+# ----------------------------------------------------------------
+# 把待发段推上 fd：返回 0 = 推干，<0 = 送不动（判据 11 + tls_record 判据 8）
+fn hub_hs_flush(h: Ptr, fd: I32) -> I32:
+    when h == null || fd < 0:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when v.opos >= v.olen:
+        return 0
+    let got: I32 = hub_rec_wput(fd, ptr_add(v.out, v.opos), v.olen - v.opos)
+    let left: I32 = v.olen - v.opos - got
+    v.opos = v.opos + got
+    *(h as *HsCtx) = v
+    when left > 0:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_EOF)
+    return 0
+
+fn hub_hs_drive(h: Ptr, r: Ptr, fd: I32) -> I32:
+    when h == null || r == null || fd < 0:
+        return CR_ERR_ARG
+    loop:
+        let rc: I32 = hub_hs_flush(h, fd)
+        when rc != 0:
+            return rc
+        when hub_hs_state(h) == HS_ST_DONE:
+            return 1
+        rc = hub_rec_pump(r, fd)
+        when rc == CR_ERR_END:
+            return hs_fail(h, CR_ERR_END, HS_WHY_EOF)
+        when rc != 0:
+            return hs_fail(h, rc, HS_WHY_EOF)
+        rc = hub_hs_feed(h, r)
+        when rc != 0:
+            return rc
+    return 0
+
+# 一次走完握手：读环由调用方建好（分帧的所有权在读环那一层）
+fn hub_hs_handshake(h: Ptr, r: Ptr, fd: I32) -> I32:
+    when h == null || r == null || fd < 0:
+        return CR_ERR_ARG
+    let rc: I32 = hub_hs_start(h)
+    when rc != 0:
+        return rc
+    return hub_hs_drive(h, r, fd)
+
+# 发一条应用数据记录（密封）
+fn hub_hs_write(h: Ptr, fd: I32, type: I32, p: Ptr, n: I32) -> I32:
+    when h == null || fd < 0 || p == null || n < 0:
+        return CR_ERR_ARG
+    let v0: HsCtx = *(h as *HsCtx)
+    when v0.state != HS_ST_DONE:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
+    when v0.opos < v0.olen:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_MSG)        # 段里还压着没发出去的握手字节
+    let got: I32 = hub_hs_seal(h, type, p, n, v0.out, HS_BUF_MAX)
+    when got < 0:
+        return got
+    let sent: I32 = hub_rec_wput(fd, v0.out, got)
+    when sent != got:
+        return hs_fail(h, CR_ERR_STATE, HS_WHY_EOF)
+    return n
+
+# 收一条记录：解密封、交内容类型与明文。返回明文长度；-88 = 对端收尾或断开
+fn hub_hs_read(h: Ptr, r: Ptr, fd: I32, type: Ptr, body: Ptr, bcap: I32) -> I32:
+    when h == null || r == null || fd < 0 || type == null || body == null || bcap <= 0:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when v.state != HS_ST_DONE:
+        return CR_ERR_STATE
+    loop:
+        let hd: RecHead
+        let rc: I32 = hub_rec_take(r, v.inb, HS_BUF_MAX, &hd as Ptr)
+        when rc != CR_ERR_END:
+            when rc != 0:
+                return hs_fail(h, rc, HS_WHY_MSG)
+            when hd.type == TLS_CT_ALERT:
+                rc = hs_on_alert(h, v.inb, hd.len)
+                when rc != 0:
+                    return rc
+            else:
+                when hd.type == TLS_CT_HANDSHAKE:
+                    return hs_fail(h, CR_ERR_STATE, HS_WHY_RENEG)   # 判据 7
+                let plen: I32 = hd.len
+                let plain: Ptr = v.inb
+                when v.rxenc == 1:
+                    plen = hub_hs_open(h, hd.type, hd.version, v.inb, hd.len, v.tmp, HS_BUF_MAX)
+                    when plen < 0:
+                        return plen
+                    plain = v.tmp
+                when plen > bcap:
+                    return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)      # 绝不截断
+                ptr_memcpy(body, plain, plen as U64)
+                ptr_write_i32(type, hd.type)
+                return plen
+        rc = hub_rec_pump(r, fd)
+        when rc == CR_ERR_END:
+            return hs_fail(h, CR_ERR_END, HS_WHY_EOF)
+        when rc != 0:
+            return hs_fail(h, rc, HS_WHY_EOF)
+    return 0

@@ -1,0 +1,477 @@
+# ================================================================
+# @title: tls_record 门禁 — 记录层读环（分片/粘连/上限分档/拷出语义/EOF 三臂/真套接字往返）
+# @layer: tests
+# @description: 逐条判 `hub_rec_feed`/`hub_rec_pump`/`hub_rec_take`/`hub_rec_send` 的七+二条判据：一条记录拆三次喂、三条挤一次喂、头里声明越限要在等字节**之前**判、上限的边界两侧、body 不足绝不截断、take 交出去的是拷贝不是内部指针、小环的腾挪与「装不下时一字节不丢」，最后一档在 127.0.0.1 上做真往返（含 16400 字节这一条真会被内核切成很多次的记录）与 pump 的三条臂（有数据 / 对端关闭 / 读错）
+# @related: L4-domain/crypto/tls_record.bs, L4-domain/crypto/tls_consts.bs, L4-domain/crypto/hub_crerr.bs
+# @ai_keywords: tls, record, 分片, 粘包, 16384, eof, 门禁, L4, crypto
+# @usage: bash tests/run.sh tls_record
+# @complexity: high
+# ================================================================
+#
+# 为什么最后一档非要用真套接字：前面所有喂进去的字节都是**我自己造的**。我说「一条记录分三次
+# 到」，那是我分三次喂；而实现里如果有一句「一次 hub_recv 就把一条记录读完」，我在 feed 那一层
+# 永远碰不到它 —— 因为 feed 根本不经过 recv。只有把一条 16400 字节的记录真的写进 127.0.0.1，
+# 让它被内核切成十几片，才有人替我说「今天只到了 1448 字节」。
+#
+# `pump` 的三条臂一条都不能少，而且**必须分得开**：有数据（0）、对端关闭（-88）、读错（-82）。
+# 少了「读错」那一臂，超时/ECONNRESET 就会被当成 EOF，症状是「连接看着正常地结束了」；
+# 少了 EOF 那一臂，对端关闭就变成「永远还要再等一次」的死循环。
+# 未连接的套接字送不出也收不到（ENOTCONN），所以它正好是「读错」那一臂的输入 —— 不靠调超时
+# 制造，也就不会被机器的快慢左右。
+#
+# 绊线：`TR_UNITS` 是单元行数（删一行等于降覆盖）。`tr.sockenv` 那一格钉的是「这台机器能建
+# 回环套接字」这件事**成立**；它不成立时门禁会红，不会悄悄少跑一段（同 crypto_trust 对
+# `/etc/ssl/certs` 的口径：环境事实要么钉住，要么明说，不许变成「跳过」。）
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/crypto/tls_record.bs"
+
+const TR_UNITS: I32 = 136
+const TR_PORT: I32 = 18099
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn main() -> I32:
+    args()
+    empties()
+    frags()
+    sticky()
+    opaque()
+    limits()
+    copyout()
+    ringcap()
+    socks()
+    when units != TR_UNITS:
+        hub_println(hub_format("!! 单元行数 %d != %d：删行等于降覆盖" as Ptr, units, TR_UNITS) as Ptr)
+    code("tr.units", yes(units == TR_UNITS), 1)
+    hub_println(hub_format("== record 门禁完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails
+
+# ----------------------------------------------------------------
+# 〇、工具：造记录、比字节、读 head 的三个字段
+#     `mkrec` 直接调实现里的 `hub_rec_whead` —— 出题侧不再抄第二份头布局；
+#     布局写错了，`limits()` 里那几格会一起红，而不是「两边一起错得刚好对上」。
+# ----------------------------------------------------------------
+# 载荷的「第 i 字节 = (base + i) % 256」：取模那一笔不能省 —— 大记录那一格要喂 16400 字节，
+# 不取模的话写到第 191 字节就溢出成 0，比较侧也跟着错，两边各错一半正好对不上。
+fn fill(p: Ptr, n: I32, base: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(p, i), ((base + i) % 256) as U8)
+        i = i + 1
+    return
+
+fn samebytes(p: Ptr, base: I32, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(p, i)) as I32 != (base + i) % 256:
+            return 0
+        i = i + 1
+    return 1
+
+# 把一条 type/ver/载荷 base..base+n-1 的记录写进 p，返回总字节数
+fn mkrec(p: Ptr, type: I32, ver: I32, base: I32, n: I32) -> I32:
+    hub_rec_whead(p, type, ver, n)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(p, REC_HDR_LEN + i), ((base + i) % 256) as U8)
+        i = i + 1
+    return REC_HDR_LEN + n
+
+# 只写头（载荷还没来），用于「声明了多长但字节还没到」那几格
+fn mkhdr(p: Ptr, type: I32, ver: I32, len: I32):
+    hub_rec_whead(p, type, ver, len)
+    return
+
+fn hd_t(h: RecHead) -> I32:
+    return h.type
+fn hd_v(h: RecHead) -> I32:
+    return h.version
+fn hd_l(h: RecHead) -> I32:
+    return h.len
+
+fn mkaddr(p: Ptr, port: I32):
+    ptr_write_u8(p, 2 as U8)
+    ptr_write_u8(ptr_add(p, 1), 0 as U8)
+    ptr_write_u8(ptr_add(p, 2), (port / 256) as U8)
+    ptr_write_u8(ptr_add(p, 3), (port % 256) as U8)
+    ptr_write_u8(ptr_add(p, 4), 127 as U8)
+    ptr_write_u8(ptr_add(p, 8), 0 as U8)
+    return
+
+# ----------------------------------------------------------------
+# 一、入参档：null / 负数 / 容量 0 一律 -81，且**一个字节都不许动**
+#     `feed(n==0)` 单独是一档：那不是「没喂」，是对端关闭（判据 7）。
+# ----------------------------------------------------------------
+fn args():
+    let r: Ptr = hub_rec_new()
+    let body: Ptr = ptr_calloc(1, 64 as U64)
+    let pay: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    u("tr.take-nullring", hub_rec_take(null, body, 64, &h as Ptr), CR_ERR_ARG)
+    u("tr.take-nullbody", hub_rec_take(r, null, 64, &h as Ptr), CR_ERR_ARG)
+    u("tr.take-nullhead", hub_rec_take(r, body, 64, null), CR_ERR_ARG)
+    u("tr.take-zerocap", hub_rec_take(r, body, 0, &h as Ptr), CR_ERR_ARG)
+    u("tr.feed-nullring", hub_rec_feed(null, pay, 10), CR_ERR_ARG)
+    u("tr.feed-nullpay", hub_rec_feed(r, null, 10), CR_ERR_ARG)
+    u("tr.feed-neg", hub_rec_feed(r, pay, -1), CR_ERR_ARG)
+    u("tr.feed-zero", hub_rec_feed(r, pay, 0), CR_ERR_END)
+    u("tr.pump-nullring", hub_rec_pump(null, 3), CR_ERR_ARG)
+    u("tr.pump-negfd", hub_rec_pump(r, -1), CR_ERR_ARG)
+    u("tr.send-nullpay", hub_rec_send(3, TLS_CT_HANDSHAKE, 0x0303, null, 5), CR_ERR_ARG)
+    u("tr.send-negfd", hub_rec_send(-1, TLS_CT_HANDSHAKE, 0x0303, pay, 5), CR_ERR_ARG)
+    u("tr.send-neglen", hub_rec_send(3, TLS_CT_HANDSHAKE, 0x0303, pay, -1), CR_ERR_ARG)
+    u("tr.len-null", hub_rec_len(null), 0)
+    u("tr.need-null", hub_rec_need(null), 0)
+    u("tr.err-null", hub_rec_err(null), 0)
+    u("tr.ntake-null", hub_rec_ntake(null), 0)
+    u("tr.new-cap-eq-hdr", yes(hub_rec_nnew(REC_HDR_LEN) == null), 1)
+    u("tr.new-cap-plus1", yes(hub_rec_nnew(REC_HDR_LEN + 1) != null), 1)
+    u("tr.new-neg", yes(hub_rec_nnew(-4) == null), 1)
+    hub_rec_free(r)
+    ptr_free(body)
+    ptr_free(pay)
+    return
+
+# ----------------------------------------------------------------
+# 二、空环：take 说「还要 5 字节」，而且这是**正常**不是错
+# ----------------------------------------------------------------
+fn empties():
+    let r: Ptr = hub_rec_new()
+    let body: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    u("tr.empty-take", hub_rec_take(r, body, 64, &h as Ptr), CR_ERR_END)
+    u("tr.empty-len", hub_rec_len(r), 0)
+    u("tr.empty-need", hub_rec_need(r), REC_HDR_LEN)
+    u("tr.empty-err", hub_rec_err(r), CR_ERR_END)
+    u("tr.empty-ntake", hub_rec_ntake(r), 0)
+    hub_rec_free(r)
+    ptr_free(body)
+    return
+
+# ----------------------------------------------------------------
+# 三、一条记录分三次喂（判据 1 的正面对策）
+# ----------------------------------------------------------------
+fn frags():
+    let r: Ptr = hub_rec_new()
+    let rec: Ptr = ptr_calloc(1, 64 as U64)
+    let n: I32 = mkrec(rec, TLS_CT_HANDSHAKE, 0x0303, 65, 10)
+    let body: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    u("tr.n-shape", n, 15)
+    u("tr.f1", hub_rec_feed(r, rec, 3), 0)
+    u("tr.f1take", hub_rec_take(r, body, 64, &h as Ptr), CR_ERR_END)
+    u("tr.f1need", hub_rec_need(r), 2)
+    u("tr.f1len", hub_rec_len(r), 3)
+    u("tr.f2", hub_rec_feed(r, ptr_add(rec, 3), 4), 0)
+    u("tr.f2take", hub_rec_take(r, body, 64, &h as Ptr), CR_ERR_END)
+    u("tr.f2need", hub_rec_need(r), 8)
+    u("tr.f3", hub_rec_feed(r, ptr_add(rec, 7), 8), 0)
+    u("tr.f3take", hub_rec_take(r, body, 64, &h as Ptr), 0)
+    u("tr.f3type", hd_t(h), TLS_CT_HANDSHAKE)
+    u("tr.f3ver", hd_v(h), 0x0303)
+    u("tr.f3len", hd_l(h), 10)
+    u("tr.f3bytes", samebytes(body, 65, 10), 1)
+    u("tr.f3left", hub_rec_len(r), 0)
+    u("tr.f3ntake", hub_rec_ntake(r), 1)
+    u("tr.f3again", hub_rec_take(r, body, 64, &h as Ptr), CR_ERR_END)
+    u("tr.f3need0", hub_rec_need(r), REC_HDR_LEN)
+    u("tr.f3err0", hub_rec_err(r), CR_ERR_END)
+    hub_rec_free(r)
+    ptr_free(rec)
+    ptr_free(body)
+    return
+
+# ----------------------------------------------------------------
+# 四、三条挤一次喂（粘连）：顺序、条数、每次只交一条
+# ----------------------------------------------------------------
+fn sticky():
+    let r: Ptr = hub_rec_new()
+    let rec: Ptr = ptr_calloc(1, 64 as U64)
+    let a: I32 = mkrec(rec, TLS_CT_HANDSHAKE, 0x0303, 65, 2)
+    let b: I32 = mkrec(ptr_add(rec, a), TLS_CT_APPDATA, 0x0303, 97, 3)
+    let c: I32 = mkrec(ptr_add(rec, a + b), TLS_CT_ALERT, 0x0303, 48, 1)
+    let body: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    u("tr.s-feed", hub_rec_feed(r, rec, a + b + c), 0)
+    u("tr.s-len21", hub_rec_len(r), 21)
+    u("tr.s-t1", hub_rec_take(r, body, 64, &h as Ptr), 0)
+    u("tr.s-type1", hd_t(h), TLS_CT_HANDSHAKE)
+    u("tr.s-bytes1", samebytes(body, 65, 2), 1)
+    u("tr.s-left1", hub_rec_len(r), 14)
+    u("tr.s-t2", hub_rec_take(r, body, 64, &h as Ptr), 0)
+    u("tr.s-type2", hd_t(h), TLS_CT_APPDATA)
+    u("tr.s-len2", hd_l(h), 3)
+    u("tr.s-bytes2", samebytes(body, 97, 3), 1)
+    u("tr.s-t3", hub_rec_take(r, body, 64, &h as Ptr), 0)
+    u("tr.s-type3", hd_t(h), TLS_CT_ALERT)
+    u("tr.s-bytes3", samebytes(body, 48, 1), 1)
+    u("tr.s-left0", hub_rec_len(r), 0)
+    u("tr.s-ntake", hub_rec_ntake(r), 3)
+    u("tr.s-t4", hub_rec_take(r, body, 64, &h as Ptr), CR_ERR_END)
+    hub_rec_free(r)
+    ptr_free(rec)
+    ptr_free(body)
+    return
+
+# ----------------------------------------------------------------
+# 五、不透明的两个字段（判据 3 + 判据 4）：本层不认识的东西照交，不丢也不判
+#     heartbeat(24) 是我们没实现的内容类型 —— 「不认识」在协议里不是丢弃的理由；
+#     版本 0x0001 是降级攻击想让我们看见的字节 —— 收不收归状态机，这里只负责把它交上去。
+# ----------------------------------------------------------------
+fn opaque():
+    let r: Ptr = hub_rec_new()
+    let rec: Ptr = ptr_calloc(1, 64 as U64)
+    let n: I32 = mkrec(rec, 24, 1, 65, 4)
+    let body: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    u("tr.o-feed", hub_rec_feed(r, rec, n), 0)
+    u("tr.o-take", hub_rec_take(r, body, 64, &h as Ptr), 0)
+    u("tr.o-type", hd_t(h), 24)
+    u("tr.o-ver", hd_v(h), 1)
+    u("tr.o-len", hd_l(h), 4)
+    u("tr.o-bytes", samebytes(body, 65, 4), 1)
+    # 空载荷记录：合法（不是「什么都没有」的哨兵），交回去 len=0 且 body 一个字节没被写
+    let r2: Ptr = hub_rec_new()
+    let rec2: Ptr = ptr_calloc(1, 64 as U64)
+    mkhdr(rec2, TLS_CT_APPDATA, 0x0303, 0)
+    fill(body, 4, 200)
+    u("tr.z-feed", hub_rec_feed(r2, rec2, REC_HDR_LEN), 0)
+    u("tr.z-take", hub_rec_take(r2, body, 64, &h as Ptr), 0)
+    u("tr.z-len", hd_l(h), 0)
+    u("tr.z-untouched", ptr_read_u8(body) as I32, 200)
+    hub_rec_free(r)
+    hub_rec_free(r2)
+    ptr_free(rec)
+    ptr_free(rec2)
+    ptr_free(body)
+    return
+
+# ----------------------------------------------------------------
+# 六、上限分档（判据 2 + 判据 6 的两条腿）
+#     越限必须在**等字节之前**判：只喂 5 字节头，实现就必须已经能回 -86。
+#     如果它改成「先等满再判」，这一格会挂在 CR_ERR_END 上 —— 而那正是
+#     「一个对端可以把会话钉死在一条永远收不完的记录上」的形状。
+# ----------------------------------------------------------------
+fn limits():
+    let r: Ptr = hub_rec_new()
+    let rec: Ptr = ptr_calloc(1, 64 as U64)
+    let body: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    mkhdr(rec, TLS_CT_HANDSHAKE, 0x0303, 65535)
+    u("tr.l-feed5", hub_rec_feed(r, rec, REC_HDR_LEN), 0)
+    u("tr.l-over", hub_rec_take(r, body, 64, &h as Ptr), CR_ERR_SIZE)
+    u("tr.l-keep", hub_rec_len(r), REC_HDR_LEN)
+    u("tr.l-need", hub_rec_need(r), 0)
+    u("tr.l-err", hub_rec_err(r), CR_ERR_SIZE)
+    u("tr.l-ntake", hub_rec_ntake(r), 0)
+    hub_rec_free(r)
+    # 上界的两侧：正好 16400 是「还没到」，16401 是「装不下」
+    let r2: Ptr = hub_rec_new()
+    mkhdr(rec, TLS_CT_HANDSHAKE, 0x0303, REC_BODY_MAX)
+    u("tr.b-maxfeed", hub_rec_feed(r2, rec, REC_HDR_LEN), 0)
+    u("tr.b-max", hub_rec_take(r2, body, 64, &h as Ptr), CR_ERR_END)
+    u("tr.b-maxneed", hub_rec_need(r2), REC_BODY_MAX)
+    # 越界那一格另开一张环：环里还留着上面那 5 字节「16400」的头，直接换个头再判，
+    # 判的是「上一次的 END」而不是「这一次的 SIZE」—— 出题侧自己造出的假绿。
+    mkhdr(rec, TLS_CT_HANDSHAKE, 0x0303, REC_BODY_MAX + 1)
+    let r2b: Ptr = hub_rec_new()
+    u("tr.b-max1feed", hub_rec_feed(r2b, rec, REC_HDR_LEN), 0)
+    u("tr.b-max1", hub_rec_take(r2b, body, 64, &h as Ptr), CR_ERR_SIZE)
+    hub_rec_free(r2b)
+    hub_rec_free(r2)
+    # body 容量不足 = 不动缓冲（还没拷），补一个大一点的缓冲再判一次就成功
+    let r3: Ptr = hub_rec_new()
+    let n: I32 = mkrec(rec, TLS_CT_APPDATA, 0x0303, 65, 10)
+    u("tr.c-feed", hub_rec_feed(r3, rec, n), 0)
+    u("tr.c-small", hub_rec_take(r3, body, 9, &h as Ptr), CR_ERR_SIZE)
+    u("tr.c-keep", hub_rec_len(r3), 15)
+    u("tr.c-ok", hub_rec_take(r3, body, 64, &h as Ptr), 0)
+    u("tr.c-bytes", samebytes(body, 65, 10), 1)
+    hub_rec_free(r3)
+    ptr_free(rec)
+    ptr_free(body)
+    return
+
+# ----------------------------------------------------------------
+# 七、take 交出去的是**拷贝**（判据 6 的另一半）
+#     把第一条的 body 涂脏，第二条的内容必须原样还在。内部指针的实现会在这里红 ——
+#     而它的症状平时是「过一会儿数据莫名坏掉」，最难查的那种。
+# ----------------------------------------------------------------
+fn copyout():
+    let r: Ptr = hub_rec_new()
+    let rec: Ptr = ptr_calloc(1, 64 as U64)
+    let a: I32 = mkrec(rec, TLS_CT_HANDSHAKE, 0x0303, 65, 4)
+    mkrec(ptr_add(rec, a), TLS_CT_APPDATA, 0x0303, 97, 4)
+    let b1: Ptr = ptr_calloc(1, 64 as U64)
+    let b2: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    u("tr.p-feed", hub_rec_feed(r, rec, a + 9), 0)
+    u("tr.p-t1", hub_rec_take(r, b1, 64, &h as Ptr), 0)
+    fill(b1, 4, 255)
+    u("tr.p-t2", hub_rec_take(r, b2, 64, &h as Ptr), 0)
+    u("tr.p-type2", hd_t(h), TLS_CT_APPDATA)
+    u("tr.p-clean2", samebytes(b2, 97, 4), 1)
+    u("tr.p-left", hub_rec_len(r), 0)
+    hub_rec_free(r)
+    ptr_free(rec)
+    ptr_free(b1)
+    ptr_free(b2)
+    return
+
+# ----------------------------------------------------------------
+# 八、小环：装不下时一字节不丢（判据 6），take 之后腾出来的空间真能再用（压回头部）
+# ----------------------------------------------------------------
+fn ringcap():
+    let r: Ptr = hub_rec_nnew(16)
+    let rec: Ptr = ptr_calloc(1, 64 as U64)
+    let a: I32 = mkrec(rec, TLS_CT_HANDSHAKE, 0x0303, 65, 4)
+    mkhdr(ptr_add(rec, a), TLS_CT_APPDATA, 0x0303, 2)
+    fill(ptr_add(rec, a + REC_HDR_LEN), 2, 70)   # B 的载荷两字节（B 的头是 mkhdr 写的那 5 字节）
+    let body: Ptr = ptr_calloc(1, 64 as U64)
+    let h: RecHead
+    u("tr.g-feeda", hub_rec_feed(r, rec, a), 0)
+    u("tr.g-feedb", hub_rec_feed(r, ptr_add(rec, a), REC_HDR_LEN), 0)
+    u("tr.g-full", hub_rec_feed(r, ptr_add(rec, a + REC_HDR_LEN), 3), CR_ERR_SIZE)
+    u("tr.g-keep", hub_rec_len(r), 14)
+    u("tr.g-t1", hub_rec_take(r, body, 64, &h as Ptr), 0)
+    u("tr.g-moved", hub_rec_len(r), 5)
+    u("tr.g-bytes1", samebytes(body, 65, 4), 1)
+    u("tr.g-feedc", hub_rec_feed(r, ptr_add(rec, a + REC_HDR_LEN), 2), 0)
+    u("tr.g-t2", hub_rec_take(r, body, 64, &h as Ptr), 0)
+    u("tr.g-type2", hd_t(h), TLS_CT_APPDATA)
+    u("tr.g-bytes2", samebytes(body, 70, 2), 1)
+    u("tr.g-end", hub_rec_len(r), 0)
+    hub_rec_free(r)
+    ptr_free(rec)
+    ptr_free(body)
+    return
+
+# ----------------------------------------------------------------
+# 九、真套接字：一次写很多（发送侧循环）、一次收到很多片（接收侧攒）、EOF 与读错分档
+# ----------------------------------------------------------------
+fn socks():
+    let srv: I32 = hub_socket(2, 1, 0)
+    let cli: I32 = -1
+    let acc: I32 = -1
+    let addr: Ptr = ptr_calloc(1, 16 as U64)
+    mkaddr(addr, TR_PORT)
+    u("tr.e-socket", yes(srv >= 0), 1)
+    u("tr.e-bind", hub_bind(srv, addr, 16 as U32), 0)
+    u("tr.e-listen", hub_listen(srv, 4), 0)
+    cli = hub_socket(2, 1, 0)
+    u("tr.e-connect", hub_connect_timeout(cli, addr, 16 as U32, 3000), 0)
+    acc = hub_accept(srv, null, null)
+    u("tr.e-accept", yes(acc >= 0), 1)
+    let rec: Ptr = ptr_calloc(1, (REC_HDR_LEN + REC_BODY_MAX) as U64)
+    let body: Ptr = ptr_calloc(1, (REC_HDR_LEN + REC_BODY_MAX) as U64)
+    let h: RecHead
+    # ① 一条 16400 字节的记录：这一条在回环上必然被切成十几片才走完，
+    #    发送侧的循环与接收侧的攒字节**同时**被真实流量判一次。
+    let n: I32 = mkrec(rec, TLS_CT_HANDSHAKE, 0x0303, 65, REC_BODY_MAX)
+    u("tr.w-bigsend", hub_rec_send(cli, TLS_CT_HANDSHAKE, 0x0303, ptr_add(rec, REC_HDR_LEN), REC_BODY_MAX), n)
+    let r: Ptr = hub_rec_new()
+    u("tr.w-drain", drain_take(r, acc, body, &h as Ptr), 0)
+    u("tr.w-type", hd_t(h), TLS_CT_HANDSHAKE)
+    u("tr.w-ver", hd_v(h), 0x0303)
+    u("tr.w-len", hd_l(h), REC_BODY_MAX)
+    u("tr.w-bytes", samebytes(body, 65, REC_BODY_MAX), 1)
+    u("tr.w-empty", hub_rec_len(r), 0)
+    # ② 对端关闭 = EOF（-88），而且**第二次还是** -88：EOF 不是「这次没读到」
+    hub_sys_close(cli)
+    cli = -1
+    u("tr.w-eof", hub_rec_pump(r, acc), CR_ERR_END)
+    u("tr.w-eof2", hub_rec_pump(r, acc), CR_ERR_END)
+    hub_rec_free(r)
+    # ③ 两条连着发（粘连在真流上）：接收方必须按序拿到 23 与 21 两条
+    let cli2: I32 = hub_socket(2, 1, 0)
+    u("tr.i-connect", hub_connect_timeout(cli2, addr, 16 as U32, 3000), 0)
+    let acc2: I32 = hub_accept(srv, null, null)
+    u("tr.i-accept", yes(acc2 >= 0), 1)
+    mkrec(rec, TLS_CT_APPDATA, 0x0303, 65, 3)
+    u("tr.i-s1", hub_rec_send(cli2, TLS_CT_APPDATA, 0x0303, ptr_add(rec, REC_HDR_LEN), 3), 8)
+    mkrec(rec, TLS_CT_ALERT, 0x0303, 97, 5)
+    u("tr.i-s2", hub_rec_send(cli2, TLS_CT_ALERT, 0x0303, ptr_add(rec, REC_HDR_LEN), 5), 10)
+    let r2: Ptr = hub_rec_new()
+    u("tr.i-t1", drain_take(r2, acc2, body, &h as Ptr), 0)
+    u("tr.i-type1", hd_t(h), TLS_CT_APPDATA)
+    u("tr.i-bytes1", samebytes(body, 65, 3), 1)
+    u("tr.i-t2", drain_take(r2, acc2, body, &h as Ptr), 0)
+    u("tr.i-type2", hd_t(h), TLS_CT_ALERT)
+    u("tr.i-bytes2", samebytes(body, 97, 5), 1)
+    u("tr.i-ntake", hub_rec_ntake(r2), 2)
+    # ④ 越限的那一条：**一个字节都不许上线**（判据 9）。这一格刻意在 cli2 **还开着**的时候判
+    #    —— 一个能写字节的套接字上写了 0 字节，才是「没上线」；关掉之后再判，实现就算写错了头
+    #    也照样被 EBADF 掩盖，那一格就白给了。
+    u("tr.x-over", hub_rec_send(cli2, TLS_CT_HANDSHAKE, 0x0303, ptr_add(rec, REC_HDR_LEN), REC_BODY_MAX + 1), CR_ERR_SIZE)
+    hub_sys_close(cli2)
+    cli2 = -1
+    let r3: Ptr = hub_rec_new()
+    u("tr.x-nothing", drain_take(r3, acc2, body, &h as Ptr), CR_ERR_END)
+    u("tr.x-len", hub_rec_len(r3), 0)
+    u("tr.x-ntake", hub_rec_ntake(r3), 0)
+    # ⑤ 读错那一臂（-82）：未连接的套接字收不到东西（ENOTCONN），它不是 EOF
+    let loose: I32 = hub_socket(2, 1, 0)
+    let r4: Ptr = hub_rec_new()
+    u("tr.x-state", hub_rec_pump(r4, loose), CR_ERR_STATE)
+    u("tr.x-err", hub_rec_err(r4), CR_ERR_STATE)
+    u("tr.x-keep", hub_rec_len(r4), 0)
+    hub_rec_free(r4)
+    hub_rec_free(r3)
+    hub_rec_free(r2)
+    hub_sys_close(loose)
+    hub_sys_close(acc2)
+    hub_sys_close(acc)
+    hub_sys_close(srv)
+    ptr_free(addr)
+    ptr_free(rec)
+    ptr_free(body)
+    return
+
+# 从 fd 上收，攒够一条就 take；只在「对端已关」或「已经拿到一条」时停下 —— 绝不在
+# 还没有数据时 pump（那会阻塞到门禁超时）。
+fn drain_take(r: Ptr, fd: I32, body: Ptr, head: Ptr) -> I32:
+    let rc: I32 = hub_rec_take(r, body, REC_HDR_LEN + REC_BODY_MAX, head)
+    let guard: I32 = 0
+    loop:
+        when rc != CR_ERR_END:
+            break
+        when guard >= 4096:
+            break
+        guard = guard + 1
+        let p: I32 = hub_rec_pump(r, fd)
+        when p != 0:
+            return p
+        rc = hub_rec_take(r, body, REC_HDR_LEN + REC_BODY_MAX, head)
+    return rc
+
+# ----------------------------------------------------------------
+# 打印与计数
+# ----------------------------------------------------------------
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0

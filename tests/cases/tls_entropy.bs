@@ -1,0 +1,179 @@
+# ================================================================
+# @title: tls_entropy 门禁 — 密钥材料的唯一入口（取到、不重复、不是那条 LCG、入参档）
+# @layer: tests
+# @description: 钉 `hub_tls_rand` 的四条判据：真能取到 n 字节；同一进程里两次取值不同（抓「返回固定缓冲」）；取到的字节**不等于**旧 `hub_hs_rand_bytes` 那条种子从 0 起步的 LCG 输出（抓「熵源被换回自造伪随机」这种退化，那是本层存在的唯一理由）；入参不合法一律 -81 且不动缓冲。最后钉 `fill0` 的语义——它只覆盖失败路径要做的动作，覆盖不到「什么时候该做」，这一格欠着什么写在下面
+# @related: L4-domain/crypto/tls_entropy.bs
+# @ai_keywords: 熵, urandom, 随机数, LCG, 门禁, L4, crypto
+# @usage: bash tests/run.sh tls_entropy
+# @complexity: medium
+# ================================================================
+#
+# 为什么要有 `te.notlcg` 这一格，而不是只在文件头写一句「别用 hub_rand」：
+# 运行时里那条自造随机数（种子 `HS_RAND_SEED` 从 0 起步，`s = s*1103515245+12345`，取
+# `(s>>16)&255`）是**可算的**。把它的输出算出来当反例，等于给「哪天有人嫌开文件麻烦、
+# 把熵源换回那几行算术」这件事装了一个会响的铃。只写注释不会响。
+#
+# 这一档**没有**覆盖到的（如实记在这里，别让它读起来像全覆盖）：
+#   - 判据 2/3 的失败臂（打不开 /dev/urandom、短读）。本层的错误是「内核不配合」，
+#     而在门禁里我无法让内核不配合：路径写死在实现里，也没有哪个 fd 能假装成它。
+#     于是 `te.fill0` 只钉住了「清零这个动作做对了」，没钉住「什么时候该清零」。
+#     要补这一臂，得把熵源路径做成可注入的参数（那会让「唯一入口」这条判据变松），
+#     或者由别的层把「读一次设备」这件事抽成一个能替换的出口。眼下这条欠账进 bug.md。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/tls_entropy.bs"
+
+const TE_UNITS: I32 = 16
+const TE_N: I32 = 32
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn main() -> I32:
+    takes()
+    args()
+    anti()
+    when units != TE_UNITS:
+        hub_println(hub_format("!! 单元行数 %d != %d：删行等于降覆盖" as Ptr, units, TE_UNITS) as Ptr)
+    code("te.units", yes(units == TE_UNITS), 1)
+    hub_println(hub_format("== 熵源门禁完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails
+
+# ----------------------------------------------------------------
+# 一、取到东西：两次不同、不是全零、边界内最大那次也取得到
+# ----------------------------------------------------------------
+fn takes():
+    let a: Ptr = ptr_calloc(1, ENT_MAX as U64)
+    let b: Ptr = ptr_calloc(1, ENT_MAX as U64)
+    u("te.ok", hub_tls_rand(a, TE_N), 0)
+    u("te.notall0", anynonzero(a, TE_N), 1)
+    u("te.ok2", hub_tls_rand(b, TE_N), 0)
+    u("te.twodiff", differs(a, b, TE_N), 1)
+    u("te.okmax", hub_tls_rand(b, ENT_MAX), 0)
+    u("te.maxnot0", anynonzero(b, ENT_MAX), 1)
+    u("te.distinct", distinct(b, ENT_MAX), 256)
+    ptr_free(a)
+    ptr_free(b)
+    return
+
+# ----------------------------------------------------------------
+# 二、入参档：全部 -81，且**一个字节都不许动**（调用方缓冲里可能是上一会话的秘密，
+#     失败路径清掉它是判据 3，入参错时清它反而是破坏现场）
+# ----------------------------------------------------------------
+fn args():
+    let p: Ptr = ptr_calloc(1, 64 as U64)
+    fillp(p, 64, 77)
+    u("te.null", hub_tls_rand(null, 16), CR_ERR_ARG)
+    u("te.zero", hub_tls_rand(p, 0), CR_ERR_ARG)
+    u("te.neg", hub_tls_rand(p, -1), CR_ERR_ARG)
+    u("te.over", hub_tls_rand(p, ENT_MAX + 1), CR_ERR_ARG)
+    u("te.untouched", sameall(p, 77, 64), 1)
+    ptr_free(p)
+    return
+
+# ----------------------------------------------------------------
+# 三、反退化：不等于那条 LCG 的输出；以及清零这件事本身
+# ----------------------------------------------------------------
+fn anti():
+    let p: Ptr = ptr_calloc(1, 64 as U64)
+    let l: Ptr = ptr_calloc(1, 64 as U64)
+    lcg(l, TE_N)
+    u("te.rand", hub_tls_rand(p, TE_N), 0)
+    u("te.notlcg", differs(p, l, TE_N), 1)
+    fillp(p, 64, 9)
+    fill0(p, 20)
+    u("te.fill0", sameall(p, 0, 20), 1)
+    u("te.fill0-tail", ptr_read_u8(ptr_add(p, 20)) as I32, 9)
+    ptr_free(p)
+    ptr_free(l)
+    return
+
+# 旧 `hub_hs_rand_bytes` 的算法，一字不改地搬来当反例（种子从 0 起步）
+fn lcg(p: Ptr, n: I32):
+    let s: I64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        s = s * 1103515245 + 12345
+        ptr_write_u8(ptr_add(p, i), ((s >> 16) & 255) as U8)
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 工具
+# ----------------------------------------------------------------
+fn fillp(p: Ptr, n: I32, v: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(p, i), v as U8)
+        i = i + 1
+    return
+
+fn sameall(p: Ptr, v: I32, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(p, i)) as I32 != v:
+            return 0
+        i = i + 1
+    return 1
+
+fn anynonzero(p: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(p, i)) as I32 != 0:
+            return 1
+        i = i + 1
+    return 0
+
+fn differs(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(a, i)) as I32 != ptr_read_u8(ptr_add(b, i)) as I32:
+            return 1
+        i = i + 1
+    return 0
+
+# 4096 个均匀字节里应当 256 种值全出现（少一种的概率约 e^-16）
+fn distinct(p: Ptr, n: I32) -> I32:
+    let seen: Ptr = ptr_calloc(256, 4 as U64)
+    let i: I32 = 0
+    let k: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let v: I32 = ptr_read_u8(ptr_add(p, i)) as I32
+        when ptr_read_i32(ptr_add(seen, v * 4)) == 0:
+            ptr_write_i32(ptr_add(seen, v * 4), 1)
+            k = k + 1
+        i = i + 1
+    ptr_free(seen)
+    return k
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0

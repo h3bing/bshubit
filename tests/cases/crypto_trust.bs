@@ -1,0 +1,472 @@
+# ================================================================
+# @title: crypto_trust 向量门禁 — PEM 信任锚装载（22 个样本逐格 + 回退/上限/槽号/系统 bundle）
+# @layer: tests
+# @description: 用 tests/pki_gen.py 生成的 PEM 样本逐个装进**一张新表**，钉住返回码/本机原因/装完之后的锚数三元组；再钉 add_der 的去重与坏证书、三道容量上限、槽号考卷（PKI_SM）、按路径装载与「失败不改表」，最后把本机系统 CA bundle 只以**派生布尔**过一遍
+# @related: L4-domain/crypto/hub_trust.bs, L4-domain/crypto/hub_x509.bs, tests/pki_gen.py
+# @ai_keywords: pem, ca bundle, 信任库, trust anchor, 门禁, 对拍, selfclaim, 回退, L4, crypto
+# @usage: bash tests/run.sh crypto_trust
+# @complexity: high
+# ================================================================
+#
+# 期望值出处（**一条都没手抄**）：
+#   PKI_<样本>_PHEX/_PN       —— PEM 文本的字节（十六进制）。BS 字符串不许换行，所以走 hex +
+#                                 hub_text_hex_to_bin，与 DER 样本同一套读法。
+#   PKI_<样本>_PRC/_PWHY/_PAN —— 期望的 (返回码, 本机原因, 装完之后表里的锚数)。合法样本的 PAN
+#                                 由 `python3 tests/pki_gen.py --emit` 逐块交给 cryptography 解出
+#                                 DER、再去重算出来（判据 P1）；坏样本恒为 0，钉的就是判据 9
+#                                 「报错之后表还是空的」—— 只钉返回码等于允许「报错了但表已脏」。
+#   PKI_<样本>_PSC            —— openssl 收得下而我们拒（本层独立主张）。**总数由下面的字面量
+#                                 TRUST_SELFCOUNT 钉死**，不取生成值的回声（同 crypto_host 的
+#                                 HN_SELFCOUNT 口径；crypto_x509 目前取的是生成值，那条比这条弱，
+#                                 已记 bug.md）。谁想悄悄取消一条严格性，必须同时改这里的字面量。
+#   PKI_SM_Q / PKI_SM         —— 槽号考卷：bundle = root + int，问那五张证书的**签发者**落在第几槽。
+#                                 等号口径由 python 的 Name.__eq__ 报，与本层的字节全等一致。
+#
+# 只有下面这几处是本层自己的契约、不走考卷：**槽号 = 插入次序**（0、1、2…）与 -81/-86 参数档。
+# 没有任何一条第三方基准定义过「第几张落在第几格」，抄不了，也不该抄。
+#
+# 一条限制决定了样本的形状：引导编译器读字符串字面量时按 `MAX_STRING_LEN`（4096）**静默截断**，
+# 不报错也不警告（`bootcompiler/compiler.c` 的 read_string）。一份 hex 常量最多装 2047 字节，
+# 于是「root + int + root」这类三份证书的样本拼不出来：`pemdup` 只做两张相同（块数 2 / 锚数 1
+# 这个差仍然钉得住判据 6），**去重扫描不许在槽 0 提前收工**那一半改由 add_der 侧的 `hs.dupmid`
+# 钉。生成侧由 `pki_gen.py:guard_literals` 兜底 —— 越界就拒绝出题，而不是交出一份被截断的考卷。
+#
+# 为什么每个样本都新开一张表：判据 5 说一次装载全进或全不进，判据 9 说失败不改表。共用一张表
+# 的话，前一行的残留会替后一行「已经装好了」，两行都验不出来。跨行的性质（去重、回退之后
+# 已有的锚不脏）单独在 store()/loadfail() 里用显式的表测。
+#
+# 系统 CA bundle 那几行只报**派生布尔**（装得成、非空、每张锚都能用自己的字节查回自己），
+# 不报张数 —— 张数每台机器不同，写进逐字节比对的基线就是给下一台机器埋一条假红。
+# 但「装得成」这一条是真主张：本层对 base64 严格到比特（判据 3），而发行版那份 bundle 里
+# 只要有一张解不出来，TLS 客户端的症状就是「所有站点都连不上」。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_x509.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "tests/pki_fx.bs"
+
+# 与 openssl 主张不同的样本数（mv1ext：两家基准都收的 v1 带扩展；mtail：填充位余比特非零）。
+# 这是**字面量**，与 PKI_PEM_SELFCOUNT 两者不一致就是有人改了严格性却没对这条账。
+const TRUST_SELFCOUNT: I32 = 2
+const TRUST_NSAMPLE: I32 = 22
+const TRUST_SMN: I32 = 5
+const TRUST_UNITS: I32 = 81
+
+const TRUST_SYS: Ptr = "/etc/ssl/certs/ca-certificates.crt"
+const TRUST_TMP: Ptr = "/tmp/bshubit_pki_trust_gate.pem"
+const TRUST_TMP2: Ptr = "/tmp/bshubit_pki_trust_gate_bad.pem"
+const TRUST_MISS: Ptr = "/tmp/bshubit_pki_trust_gate_missing.pem"
+
+let fails: I32 = 0
+let selfn: I32 = 0
+let rowsn: I32 = 0
+let units: I32 = 0
+let tok: Ptr = null       # PKI_SM_Q 里第 i 个名字的落地缓冲
+let wslots: Ptr = null    # PKI_SM 解析出来的期望槽号（按查询顺序）
+
+fn main() -> I32:
+    tok = ptr_calloc(1, 32 as U64)
+    wslots = ptr_calloc((TRUST_SMN + 1) as U64, 4)
+    rows()
+    store()
+    slotprobe()
+    files()
+    limits()
+    loadfail()
+    code("ht.samples", yes(rowsn == TRUST_NSAMPLE), 1)
+    code("ht.selfclaim", yes(selfn == TRUST_SELFCOUNT), 1)
+    hub_println(hub_format("ht.selfclaim n=%d want=%d" as Ptr, selfn, TRUST_SELFCOUNT) as Ptr)
+    when units != TRUST_UNITS:
+        hub_println(hub_format("!! 单元行数 %d != %d：删行等于降覆盖" as Ptr, units, TRUST_UNITS) as Ptr)
+        fails = fails + 1
+    code("ht.units", yes(units == TRUST_UNITS), 1)
+    hub_println(hub_format("== 信任库门禁完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    ptr_free(tok)
+    ptr_free(wslots)
+    return fails
+
+# ----------------------------------------------------------------
+# 一、22 个样本 × 一行四格：返回码 / 本机原因 / 表里的锚数 / 本次新增数
+#     合法行的 added 与 n 同值（新表），坏行的 added 不被写、n 必回 0（判据 5 + 9）。
+# ----------------------------------------------------------------
+fn rows():
+    pr("pem1" as Ptr, PKI_PEM1_PHEX, PKI_PEM1_PN, PKI_PEM1_PRC, PKI_PEM1_PWHY, PKI_PEM1_PAN, PKI_PEM1_PSC, PKI_PEM1_PNOTE)
+    pr("pem2" as Ptr, PKI_PEM2_PHEX, PKI_PEM2_PN, PKI_PEM2_PRC, PKI_PEM2_PWHY, PKI_PEM2_PAN, PKI_PEM2_PSC, PKI_PEM2_PNOTE)
+    pr("pemdup" as Ptr, PKI_PEMDUP_PHEX, PKI_PEMDUP_PN, PKI_PEMDUP_PRC, PKI_PEMDUP_PWHY, PKI_PEMDUP_PAN, PKI_PEMDUP_PSC, PKI_PEMDUP_PNOTE)
+    pr("pemjunk" as Ptr, PKI_PEMJUNK_PHEX, PKI_PEMJUNK_PN, PKI_PEMJUNK_PRC, PKI_PEMJUNK_PWHY, PKI_PEMJUNK_PAN, PKI_PEMJUNK_PSC, PKI_PEMJUNK_PNOTE)
+    pr("pemafter" as Ptr, PKI_PEMAFTER_PHEX, PKI_PEMAFTER_PN, PKI_PEMAFTER_PRC, PKI_PEMAFTER_PWHY, PKI_PEMAFTER_PAN, PKI_PEMAFTER_PSC, PKI_PEMAFTER_PNOTE)
+    pr("pemcrlf" as Ptr, PKI_PEMCRLF_PHEX, PKI_PEMCRLF_PN, PKI_PEMCRLF_PRC, PKI_PEMCRLF_PWHY, PKI_PEMCRLF_PAN, PKI_PEMCRLF_PSC, PKI_PEMCRLF_PNOTE)
+    pr("pemtab" as Ptr, PKI_PEMTAB_PHEX, PKI_PEMTAB_PN, PKI_PEMTAB_PRC, PKI_PEMTAB_PWHY, PKI_PEMTAB_PAN, PKI_PEMTAB_PSC, PKI_PEMTAB_PNOTE)
+    pr("mpemend" as Ptr, PKI_MPEMEND_PHEX, PKI_MPEMEND_PN, PKI_MPEMEND_PRC, PKI_MPEMEND_PWHY, PKI_MPEMEND_PAN, PKI_MPEMEND_PSC, PKI_MPEMEND_PNOTE)
+    pr("mpemkey" as Ptr, PKI_MPEMKEY_PHEX, PKI_MPEMKEY_PN, PKI_MPEMKEY_PRC, PKI_MPEMKEY_PWHY, PKI_MPEMKEY_PAN, PKI_MPEMKEY_PSC, PKI_MPEMKEY_PNOTE)
+    pr("mpemtrusted" as Ptr, PKI_MPEMTRUSTED_PHEX, PKI_MPEMTRUSTED_PN, PKI_MPEMTRUSTED_PRC, PKI_MPEMTRUSTED_PWHY, PKI_MPEMTRUSTED_PAN, PKI_MPEMTRUSTED_PSC, PKI_MPEMTRUSTED_PNOTE)
+    pr("mpemlabel" as Ptr, PKI_MPEMLABEL_PHEX, PKI_MPEMLABEL_PN, PKI_MPEMLABEL_PRC, PKI_MPEMLABEL_PWHY, PKI_MPEMLABEL_PAN, PKI_MPEMLABEL_PSC, PKI_MPEMLABEL_PNOTE)
+    pr("mpemnone" as Ptr, PKI_MPEMNONE_PHEX, PKI_MPEMNONE_PN, PKI_MPEMNONE_PRC, PKI_MPEMNONE_PWHY, PKI_MPEMNONE_PAN, PKI_MPEMNONE_PSC, PKI_MPEMNONE_PNOTE)
+    pr("mpembody" as Ptr, PKI_MPEMBODY_PHEX, PKI_MPEMBODY_PN, PKI_MPEMBODY_PRC, PKI_MPEMBODY_PWHY, PKI_MPEMBODY_PAN, PKI_MPEMBODY_PSC, PKI_MPEMBODY_PNOTE)
+    pr("mpemdash" as Ptr, PKI_MPEMDASH_PHEX, PKI_MPEMDASH_PN, PKI_MPEMDASH_PRC, PKI_MPEMDASH_PWHY, PKI_MPEMDASH_PAN, PKI_MPEMDASH_PSC, PKI_MPEMDASH_PNOTE)
+    pr("mpemstar" as Ptr, PKI_MPEMSTAR_PHEX, PKI_MPEMSTAR_PN, PKI_MPEMSTAR_PRC, PKI_MPEMSTAR_PWHY, PKI_MPEMSTAR_PAN, PKI_MPEMSTAR_PSC, PKI_MPEMSTAR_PNOTE)
+    pr("mpemunder" as Ptr, PKI_MPEMUNDER_PHEX, PKI_MPEMUNDER_PN, PKI_MPEMUNDER_PRC, PKI_MPEMUNDER_PWHY, PKI_MPEMUNDER_PAN, PKI_MPEMUNDER_PSC, PKI_MPEMUNDER_PNOTE)
+    pr("mpemmid" as Ptr, PKI_MPEMMID_PHEX, PKI_MPEMMID_PN, PKI_MPEMMID_PRC, PKI_MPEMMID_PWHY, PKI_MPEMMID_PAN, PKI_MPEMMID_PSC, PKI_MPEMMID_PNOTE)
+    pr("mpemnopen" as Ptr, PKI_MPEMNOPEN_PHEX, PKI_MPEMNOPEN_PN, PKI_MPEMNOPEN_PRC, PKI_MPEMNOPEN_PWHY, PKI_MPEMNOPEN_PAN, PKI_MPEMNOPEN_PSC, PKI_MPEMNOPEN_PNOTE)
+    pr("mpemtail" as Ptr, PKI_MPEMTAIL_PHEX, PKI_MPEMTAIL_PN, PKI_MPEMTAIL_PRC, PKI_MPEMTAIL_PWHY, PKI_MPEMTAIL_PAN, PKI_MPEMTAIL_PSC, PKI_MPEMTAIL_PNOTE)
+    pr("mpemder" as Ptr, PKI_MPEMDER_PHEX, PKI_MPEMDER_PN, PKI_MPEMDER_PRC, PKI_MPEMDER_PWHY, PKI_MPEMDER_PAN, PKI_MPEMDER_PSC, PKI_MPEMDER_PNOTE)
+    pr("mpemv1ext" as Ptr, PKI_MPEMV1EXT_PHEX, PKI_MPEMV1EXT_PN, PKI_MPEMV1EXT_PRC, PKI_MPEMV1EXT_PWHY, PKI_MPEMV1EXT_PAN, PKI_MPEMV1EXT_PSC, PKI_MPEMV1EXT_PNOTE)
+    pr("mpemlast" as Ptr, PKI_MPEMLAST_PHEX, PKI_MPEMLAST_PN, PKI_MPEMLAST_PRC, PKI_MPEMLAST_PWHY, PKI_MPEMLAST_PAN, PKI_MPEMLAST_PSC, PKI_MPEMLAST_PNOTE)
+    return
+
+fn pr(tag: Ptr, phex: Ptr, n: I32, wrc: I32, wwhy: I32, wan: I32, wsc: I32, note: Ptr):
+    let b: Ptr = bin_of(phex, n)
+    let t: Ptr = hub_trust_new()
+    let added: I32 = 0
+    let why: I32 = 0
+    let rc: I32 = hub_trust_add_pem(t, b, n, &added as Ptr, &why as Ptr)
+    code(pf("rc" as Ptr, tag), rc, wrc)
+    code(pf("why" as Ptr, tag), why, wwhy)
+    code(pf("n" as Ptr, tag), hub_trust_n(t), wan)
+    code(pf("add" as Ptr, tag), added, wan)
+    hub_println(hub_format("%s # %s" as Ptr, tag, note) as Ptr)
+    rowsn = rowsn + 1
+    selfn = selfn + wsc
+    hub_trust_free(t)
+    ptr_free(b)
+    return
+
+# ----------------------------------------------------------------
+# 二、句柄与 add_der：槽号 = 插入次序是本层自己的契约（不外包给任何基准），
+#     去重只认字节全等（判据 6），坏证书在入表之前就响（判据 4）
+# ----------------------------------------------------------------
+fn store():
+    let t: Ptr = hub_trust_new()
+    let r: Ptr = bin_of(PKI_ROOT_HEX, PKI_ROOT_N)
+    let c: Ptr = bin_of(PKI_INT_HEX, PKI_INT_N)
+    let l: Ptr = bin_of(PKI_LEAF_HEX, PKI_LEAF_N)
+    let added: I32 = 0
+    u("hs.new", hub_trust_n(t), 0)
+    u("hs.add1", hub_trust_add_der(t, r, PKI_ROOT_N, &added as Ptr), 0)
+    u("hs.add1n", added, 1)
+    u("hs.add2", hub_trust_add_der(t, c, PKI_INT_N, &added as Ptr), 0)
+    u("hs.add2n", added, 1)
+    u("hs.n", hub_trust_n(t), 2)
+    u("hs.dup", hub_trust_add_der(t, r, PKI_ROOT_N, &added as Ptr), 0)
+    u("hs.dupn", added, 0)
+    u("hs.dupn2", hub_trust_n(t), 2)
+    # 命中在**第二槽**：槽 0 不等之后扫描必须继续走。只在槽 0 之前找一遍的实现，
+    # 上面三格全绿，这三格是红的。（PEM 侧拼不出这种形状：三份证书文本会撑破
+    # 引导编译器的字面量上限，见 pki_gen.py 的 guard_literals。）
+    u("hs.dupmid", hub_trust_add_der(t, c, PKI_INT_N, &added as Ptr), 0)
+    u("hs.dupmidn", added, 0)
+    u("hs.dupmid2", hub_trust_n(t), 2)
+    # 只差最后一字节（签名值里，不改结构）：必须当成第二张。
+    # 去重若只看长度、只看主体名、或只比前若干字节，这三格就是红的。
+    let orig: I32 = ptr_read_u8(ptr_add(r, PKI_ROOT_N - 1)) as I32
+    ptr_write_u8(ptr_add(r, PKI_ROOT_N - 1), ((orig + 1) % 256) as U8)
+    u("hs.one", hub_trust_add_der(t, r, PKI_ROOT_N, &added as Ptr), 0)
+    u("hs.onen", added, 1)
+    u("hs.one2", hub_trust_n(t), 3)
+    ptr_write_u8(ptr_add(r, PKI_ROOT_N - 1), orig as U8)
+    # 查回自己：表里那份是**拷贝**，不是调用方的指针（交回的指针归表所有，判据 7）
+    u("hs.fd0", hub_trust_find_der(t, r, PKI_ROOT_N), 0)
+    u("hs.fd1", hub_trust_find_der(t, c, PKI_INT_N), 1)
+    u("hs.fdabsent", hub_trust_find_der(t, l, PKI_LEAF_N), -1)
+    u("hs.fdnull", hub_trust_find_der(null, r, PKI_ROOT_N), -1)
+    u("hs.fdzero", hub_trust_find_der(t, r, 0), -1)
+    let got: I32 = 0
+    let d: Ptr = hub_trust_der(t, 0, &got as Ptr)
+    u("hs.der0", hub_x509_bytes_eq(d, 0, got, r, 0, PKI_ROOT_N), 1)
+    u("hs.der0len", got, PKI_ROOT_N)
+    u("hs.deroob", yes(hub_trust_der(t, 3, &got as Ptr) == null), 1)
+    u("hs.deroneg", yes(hub_trust_der(t, -1, &got as Ptr) == null), 1)
+    u("hs.dernull", yes(hub_trust_der(null, 0, null) == null), 1)
+    # 坏 DER 不许入表（判据 4 + 9）：mv1ext 是 parse 按 -89 拒的那一张
+    let mv: Ptr = bin_of(PKI_MV1EXT_HEX, PKI_MV1EXT_N)
+    u("hs.bad", hub_trust_add_der(t, mv, PKI_MV1EXT_N, &added as Ptr), PKI_MV1EXT_RC)
+    u("hs.badn", hub_trust_n(t), 3)
+    u("hs.argt", hub_trust_add_der(null, r, PKI_ROOT_N, null), CR_ERR_ARG)
+    u("hs.argd", hub_trust_add_der(t, null, PKI_ROOT_N, null), CR_ERR_ARG)
+    u("hs.argz", hub_trust_add_der(t, r, 0, null), CR_ERR_ARG)
+    u("hs.argneg", hub_trust_add_der(t, r, -5, null), CR_ERR_ARG)
+    u("hs.newnull", hub_trust_n(null), -1)
+    ptr_free(mv)
+    ptr_free(l)
+    ptr_free(c)
+    ptr_free(r)
+    hub_trust_free(t)
+    return
+
+# ----------------------------------------------------------------
+# 三、槽号考卷：bundle = root@0 + int@1，五张证书的签发者落在第几槽（槽号由 PKI_SM 报）
+#     第 idx 行先钉「PKI_SM_Q 的第 idx 个名字就是这张」，再钉它的签发者槽号 ——
+#     顺序由考卷说，不由这里说，两边任何一处改了都会红。
+# ----------------------------------------------------------------
+fn slotprobe():
+    u("sm.n", PKI_SM_N, TRUST_SMN)
+    parsewant()
+    let t: Ptr = hub_trust_new()
+    let r: Ptr = bin_of(PKI_ROOT_HEX, PKI_ROOT_N)
+    let c: Ptr = bin_of(PKI_INT_HEX, PKI_INT_N)
+    u("sm.load", hub_trust_add_der(t, r, PKI_ROOT_N, null), 0)
+    u("sm.load2", hub_trust_add_der(t, c, PKI_INT_N, null), 0)
+    smrow(t, "leaf" as Ptr, PKI_LEAF_HEX, PKI_LEAF_N, 0)
+    smrow(t, "int" as Ptr, PKI_INT_HEX, PKI_INT_N, 1)
+    smrow(t, "root" as Ptr, PKI_ROOT_HEX, PKI_ROOT_N, 2)
+    smrow(t, "gtime" as Ptr, PKI_GTIME_HEX, PKI_GTIME_N, 3)
+    smrow(t, "unk" as Ptr, PKI_UNK_HEX, PKI_UNK_N, 4)
+    xrow(t, "int" as Ptr, PKI_INT_HEX, PKI_INT_N)
+    xrow(t, "root" as Ptr, PKI_ROOT_HEX, PKI_ROOT_N)
+    xabsent(t)
+    u("sm.issnull", hub_trust_find_issuer(t, null), -1)
+    u("sm.subnull", hub_trust_find_subject(null, r, PKI_ROOT_N), -1)
+    u("sm.subzero", hub_trust_find_subject(t, r, 0), -1)
+    ptr_free(c)
+    ptr_free(r)
+    hub_trust_free(t)
+    return
+
+# 把 PKI_SM（逗号分隔的十进制，允许 -1）解进 wslots[]，一次解完
+fn parsewant():
+    let s: Ptr = PKI_SM
+    let sl: I32 = hub_strlen(s)
+    let i: I32 = 0
+    let k: I32 = 0
+    loop:
+        when i >= sl:
+            break
+        let j: I32 = sep_at(s, i)
+        ptr_write_i32(ptr_add(wslots, k * 4), parse_int(s, i, j))
+        k = k + 1
+        i = j + 1
+    u("sm.tokens", k, TRUST_SMN)
+    return
+
+fn smrow(t: Ptr, tag: Ptr, hexs: Ptr, n: I32, idx: I32):
+    qname(idx)
+    eq(pf("q" as Ptr, tag), tok, tag)
+    let b: Ptr = bin_of(hexs, n)
+    let x: X509
+    code(pf("parse" as Ptr, tag), hub_x509_parse(b, n, &x as Ptr), 0)
+    code(pf("sm" as Ptr, tag), hub_trust_find_issuer(t, &x as Ptr), ptr_read_i32(ptr_add(wslots, idx * 4)))
+    ptr_free(b)
+    return
+
+# 用一张**在表里**的证书自己的主体名查槽号，必须等于用它整张 DER 查到的那一格
+fn xrow(t: Ptr, tag: Ptr, hexs: Ptr, n: I32):
+    let b: Ptr = bin_of(hexs, n)
+    let byder: I32 = hub_trust_find_der(t, b, n)
+    u(pf("in" as Ptr, tag), yes(byder >= 0), 1)
+    let d: I32 = 0
+    let p: Ptr = hub_trust_der(t, byder, &d as Ptr)
+    let x2: X509
+    u(pf("reparse" as Ptr, tag), hub_x509_parse(p, d, &x2 as Ptr), 0)
+    u(pf("subj" as Ptr, tag), hub_trust_find_subject(t, ptr_add(p, x2.sub_off), x2.sub_len), byder)
+    ptr_free(b)
+    return
+
+# 不在表里的名字（leaf 的主体）：-1，而不是「近似匹配」
+fn xabsent(t: Ptr):
+    let b: Ptr = bin_of(PKI_LEAF_HEX, PKI_LEAF_N)
+    let x: X509
+    u("xa.parse", hub_x509_parse(b, PKI_LEAF_N, &x as Ptr), 0)
+    u("xa.subj", hub_trust_find_subject(t, ptr_add(b, x.sub_off), x.sub_len), -1)
+    ptr_free(b)
+    return
+
+# ----------------------------------------------------------------
+# 四、按路径装载：内容是我们自己写出去的那份 PEM（不随机器变），
+#     再把系统 bundle 过一遍，只报派生布尔
+# ----------------------------------------------------------------
+fn files():
+    let b: Ptr = bin_of(PKI_PEM2_PHEX, PKI_PEM2_PN)
+    u("fl.write", yes(hub_writefile(hub_from_cstr(TRUST_TMP), hub_from_cstr(b))), 1)
+    let t: Ptr = hub_trust_new()
+    let added: I32 = 0
+    let why: I32 = 0
+    u("fl.rc", hub_trust_load_file(t, TRUST_TMP, &added as Ptr, &why as Ptr), 0)
+    u("fl.why", why, TRUST_WHY_NONE)
+    u("fl.add", added, PKI_PEM2_PAN)
+    u("fl.n", hub_trust_n(t), PKI_PEM2_PAN)
+    u("fl.rt", roundtrip(t), 1)
+    hub_trust_free(t)
+    let missing: I32 = 0
+    let mwhy: I32 = 0
+    let t2: Ptr = hub_trust_new()
+    u("fl.miss", hub_trust_load_file(t2, TRUST_MISS, &missing as Ptr, &mwhy as Ptr), CR_ERR_ARG)
+    u("fl.misswhy", mwhy, TRUST_WHY_EMPTY)
+    u("fl.missn", hub_trust_n(t2), 0)
+    hub_trust_free(t2)
+    sysbundle()
+    ptr_free(b)
+    return
+
+# 系统 CA bundle：只报布尔，不报任何随机器变的数
+fn sysbundle():
+    let t: Ptr = hub_trust_new()
+    let added: I32 = 0
+    let why: I32 = 0
+    let rc: I32 = hub_trust_load_file(t, TRUST_SYS, &added as Ptr, &why as Ptr)
+    u("sys.rc", rc, 0)
+    u("sys.why", why, TRUST_WHY_NONE)
+    u("sys.nonempty", yes(hub_trust_n(t) > 0), 1)
+    u("sys.add", yes(added == hub_trust_n(t)), 1)
+    u("sys.rt", roundtrip(t), 1)
+    hub_trust_free(t)
+    return
+
+# 每张锚都能用自己的字节查回自己所在的那一格 —— 去重与「槽号 = 次序」的同一条断言
+fn roundtrip(t: Ptr) -> I32:
+    let n: I32 = hub_trust_n(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ln: I32 = 0
+        let d: Ptr = hub_trust_der(t, i, &ln as Ptr)
+        when d == null || ln <= 0:
+            return 0
+        when hub_trust_find_der(t, d, ln) != i:
+            return 0
+        i = i + 1
+    return 1
+
+# ----------------------------------------------------------------
+# 五、三道容量上限（判据 7）：超了回 -86，且**不 realloc、不写穿表尾**
+#     边界内那一格（正好 TRUST_DER_MAX 的证书）没法测：仓库里没有 32 KB 的证书，
+#     拿短缓冲配长 dlen 去试会让守卫之外的地方越界读，于是「测到了」也是假的。
+#     已记 bug.md。
+# ----------------------------------------------------------------
+fn limits():
+    let t: Ptr = hub_trust_new()
+    let r: Ptr = bin_of(PKI_ROOT_HEX, PKI_ROOT_N)
+    u("lm.der", hub_trust_add_der(t, r, TRUST_DER_MAX + 1, null), CR_ERR_SIZE)
+    u("lm.pem", hub_trust_add_pem(t, r, TRUST_PEM_MAX + 1, null, null), CR_ERR_SIZE)
+    u("lm.pemarg", hub_trust_add_pem(t, null, 4, null, null), CR_ERR_ARG)
+    u("lm.pemzero", hub_trust_add_pem(t, r, 0, null, null), CR_ERR_ARG)
+    u("lm.pemneg", hub_trust_add_pem(t, r, -1, null, null), CR_ERR_ARG)
+    u("lm.farg", hub_trust_load_file(null, TRUST_TMP, null, null), CR_ERR_ARG)
+    u("lm.farg2", hub_trust_load_file(t, null, null, null), CR_ERR_ARG)
+    u("lm.n", hub_trust_n(t), 0)
+    # 槽位打满：把 n 直接拨到 TRUST_MAX（布局写在 hub_trust.bs 文件头，不是猜的），
+    # 三个入口都必须响。这一格钉的是「表满」这条守卫真的在，而不是文档里有一句。
+    let tf: Ptr = hub_trust_new()
+    ptr_write_i32(tf, TRUST_MAX)
+    u("lm.full", hub_trust_add_der(tf, r, PKI_ROOT_N, null), CR_ERR_SIZE)
+    u("lm.fullpem", hub_trust_add_pem(tf, r, PKI_ROOT_N, null, null), CR_ERR_SIZE)
+    u("lm.fullfile", hub_trust_load_file(tf, TRUST_TMP, null, null), CR_ERR_SIZE)
+    ptr_write_i32(tf, 0)
+    u("lm.fullfree", hub_trust_n(tf), 0)
+    hub_trust_free(tf)
+    ptr_free(r)
+    hub_trust_free(t)
+    return
+
+# ----------------------------------------------------------------
+# 六、失败不改表（判据 5 + 9 的跨行版本）：表里已有 root，再装一份「root + int + 坏块」。
+#     本次新增的那一格必须退回，而**先于本次**的那一格一个字节都不能动 ——
+#     交出去过的指针还得继续能用（判据 7 的另一半：没有 realloc）。
+# ----------------------------------------------------------------
+fn loadfail():
+    let b: Ptr = bin_of(PKI_MPEMLAST_PHEX, PKI_MPEMLAST_PN)
+    u("lf.write", yes(hub_writefile(hub_from_cstr(TRUST_TMP2), hub_from_cstr(b))), 1)
+    let r: Ptr = bin_of(PKI_ROOT_HEX, PKI_ROOT_N)
+    let t: Ptr = hub_trust_new()
+    u("lf.seed", hub_trust_add_der(t, r, PKI_ROOT_N, null), 0)
+    let ln0: I32 = 0
+    let d0: Ptr = hub_trust_der(t, 0, &ln0 as Ptr)
+    let added: I32 = 7
+    let why: I32 = 7
+    u("lf.rc", hub_trust_load_file(t, TRUST_TMP2, &added as Ptr, &why as Ptr), PKI_MPEMLAST_PRC)
+    u("lf.why", why, PKI_MPEMLAST_PWHY)
+    u("lf.n", hub_trust_n(t), 1)
+    let ln1: I32 = 0
+    let d1: Ptr = hub_trust_der(t, 0, &ln1 as Ptr)
+    u("lf.same", yes(d0 == d1 && ln0 == ln1), 1)
+    u("lf.eqroot", hub_x509_bytes_eq(d1, 0, ln1, r, 0, PKI_ROOT_N), 1)
+    u("lf.no2", yes(hub_trust_der(t, 1, null) == null), 1)
+    hub_trust_free(t)
+    ptr_free(r)
+    ptr_free(b)
+    return
+
+# ----------------------------------------------------------------
+# helpers（与 crypto_host 同一套：两份独立实现给出同一批结论，正是门禁要的口径）
+# ----------------------------------------------------------------
+fn bin_of(hex: Ptr, n: I32) -> Ptr:
+    let b: Ptr = ptr_calloc(1, (n + 1) as U64)
+    hub_text_hex_to_bin(hex, b, n)
+    return b
+
+fn pf(suf: Ptr, tag: Ptr) -> Ptr:
+    return hub_format("%s.%s" as Ptr, tag, suf) as Ptr
+
+# PKI_SM_Q 的第 i 个名字抄进 tok（顺带钉住考卷与上面那五行的配对关系）
+fn qname(i: I32):
+    let s: Ptr = PKI_SM_Q
+    let j: I32 = 0
+    let k: I32 = 0
+    loop:
+        let e: I32 = sep_at(s, j)
+        when k == i:
+            let ln: I32 = e - j
+            when ln > 31:
+                ln = 31
+            ptr_memcpy(tok, ptr_add(s, j), ln as U64)
+            ptr_write_u8(ptr_add(tok, ln), 0 as U8)
+            return
+        when ptr_read_u8(ptr_add(s, e)) as I32 != 44:
+            break
+        j = e + 1
+        k = k + 1
+    ptr_write_u8(tok, 0 as U8)
+    return
+
+fn sep_at(s: Ptr, i: I32) -> I32:
+    let j: I32 = i
+    loop:
+        let c: I32 = ptr_read_u8(ptr_add(s, j)) as I32
+        when c == 0 || c == 44:
+            break
+        j = j + 1
+    return j
+
+fn parse_int(s: Ptr, i: I32, j: I32) -> I32:
+    let neg: I32 = 0
+    when ptr_read_u8(ptr_add(s, i)) as I32 == 45:
+        neg = 1
+        i = i + 1
+    let v: I32 = 0
+    loop:
+        when i >= j:
+            break
+        v = v * 10 + (ptr_read_u8(ptr_add(s, i)) as I32 - 48)
+        i = i + 1
+    when neg == 1:
+        return 0 - v
+    return v
+
+# 单元行：与 code() 同一条打印，但计数进 units，由 main() 里那个字面量钉总数
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn eq(tag: Ptr, got: Ptr, wantp: Ptr):
+    let ok: I32 = yes(hub_strcmp(got, wantp) == 0)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d got=%s want=%s" as Ptr, tag, ok, got, wantp) as Ptr)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0

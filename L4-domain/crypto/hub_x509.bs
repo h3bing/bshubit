@@ -1,0 +1,570 @@
+# ================================================================
+# @title: HubX509 — X.509 v3 证书字段定位（只回答「第几字节是什么」）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 把一张 DER 证书走成一张偏移表：TBSCertificate 的原始区间、版本、序列号、两个 AlgorithmIdentifier、签发者/主体名、有效期、公钥、扩展清单、签名字节。不做任何信任判定 —— 验签、判期、认 CA、比主机名都在上层模块，本层只保证「这些字节在哪」问得出、答得准
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/crypto/hub_asn1.bs, hub_crerr.bs, hub_rsa.bs
+# @ai_keywords: x509, 证书, der, tbs, issuer, subject, spki, 扩展, extensions, oid, 偏移, L4, crypto
+# @usage: let c: X509; when hub_x509_parse(der, dlen, &c as Ptr) == 0: 之后按 c.iss_off/c.iss_len 之类直接取
+# @complexity: high
+# ================================================================
+#
+# 十二条写在这里而不是藏在实现里的判断：
+#
+# 1) **只定位，不复制**（承接 hub_asn1 判据 2）。`X509` 是 128 字节的栈上视图，所有字段都是
+#    相对同一块 `der` 的偏移。验签签的就是**收到的那串原始字节**，任何「先解出来再重编码」
+#    的做法都在制造签名-内容分离的缝。链上 2–3 张各 >1KB 的证书因此不需要任何固定缓冲
+#    —— §九 之 7「固定 1KB 缓冲会截断」这一条在本层是结构性不可能，而不是「处理得当」。
+# 2) **名字相等 = 原始 DER 字节相等**（RFC 5280 §7.1）。所以 issuer/subject 存的是整段
+#    RDNSequence 的值域，比较就是 `hub_x509_bytes_eq`。这条等式**只在底层拒了 BER 与非
+#    最小编码之后才成立**：同一语义的名字在宽松编码器手里可以有两种字节，链验证就会
+#    「名字对不上」。这就是 §九 把严格 DER 排在 X.509 之前的全部理由。
+# 3) 版本号：`[0]` 缺失 = v1；出现则只认 0/1/2（即 v1/v2/v3），别的整数是 -89 而不是 -87
+#    —— 结构没坏，是本层**不支持**。v1 里出现 uniqueID 或 extensions 同样 -89（RFC 5280
+#    §4.1 明写「If present, version MUST be v2 or v3」）。
+# 4) **序列号绝不走 `hub_asn1_uint`**。20 字节序列号合法（RFC 5280 §4.1.2.2），而 uint 只吃
+#    8 字节；更要紧的是 00 FF 80 这种「前导零是必需的」编码在 uint 的最小性判据里合法，
+#    但反过来拿 uint 去解一个 20 字节序列号就会静默失败。序列号在本层只按字节存在
+#    （`ser_off/ser_len`），比较与展示都够用。
+# 5) 本层**一个策略都不判**：不判过期、不判 CA 位、不判关键扩展白名单、不判主机名、不判
+#    密钥用途。它只回答「在哪、是什么」。理由不是洁癖：这些判定各有各的处置（丢一条记录
+#    / 终止会话 / 降级到 CN），混在一层里必然出现「判了但调用方以为没判」。
+#    对应模块：§15 主机名、§16 信任库、§17 链验证。
+# 6) 时间折成 UTC 秒存 I64（`nb`/`na`），两种 ASN.1 时间都在 `hub_asn1_time_epoch` 里判；
+#    本层不重复判「notBefore 必须早于 notAfter」—— 那是有效期判定（判据 5 的另一半），归 §17。
+# 7) 错误码分工沿用 hub_crerr：结构不合法 -87 DER；「形状合法但本层不支持」-89 X509；
+#    扩展里找不到那个 OID -88 END（**正常终止**，调用方据此走缺省分支）；out 装不下 -86 SIZE。
+#    细分原因一律走本机 out 参，不进返回值 —— 证书是对端送来的，分级码会
+#    经日志被远端观测到（同 hub_asn1 判据 4、hub_rsa 判 4）。
+# 8) BIT STRING 的 unused bits **必须是 0**，签名与公钥都这么判；BOOLEAN 只认 00 与 FF。
+#    RFC 5280 要求如此，而 openssl 只是忽略非零值（它把 0x01 也当 true）—— 这是本层独立
+#    主张的严格性，门禁单独计数。非零 unused bits 若放行，`key_len` 与真正的模数字节之间
+#    就差那半截，RSA 模幂会拿到一个偏短的大数，症状是「验签失败」而不是「证书畸形」。
+# 9) `hub_x509_pubkey_rsa` 是**分配型**接口：从 SPKI 里定位 modulus/exponent 造一把
+#    `hub_rsa_pub`（大端字节直接交给它，端序转换在 hub_rsa 里面，这里不再碰 —— §九 之 2）。
+#    谁调谁 `hub_rsa_pub_free`，本层不缓存、不挂全局：§九 之 3 与之 11（全局可变态 + 长跑
+#    RSS）就是冲「顺手存一张已解析证书的表」这种写法来的。
+# 10) 扩展只给两件事：按 OID 找（`hub_x509_find_ext`）与把值域交回去自己走
+#    （`ext_off/ext_len` + `hub_asn1_read`）。不逐个解析扩展体 —— BC 是 SEQUENCE、
+#    SAN 是 SEQUENCE OF GeneralName、AKI 又是另一套，全塞进来这个模块就成第二座 4899 行山。
+# 11) **视图里存的（除了判据 12 那一处）全是值域，值域起点不是节点起点。**`hub_asn1_read(der, off+len, off, &t)`
+#     读到的是那段区间的**第一个孩子**，不是「off 那个字段所属的节点」。这一条本层踩过两次
+#     （`name_attr` 把 issuer 值域的起点当 Name 节点、`pubkey_rsa` 把 SPKI 值域起点当 SPKI
+#     节点），两次都表现为「函数静默回错」而不是崩溃。所以：凡是只想拿某个 `*_off/*_len`
+#     做比对的场合，一律走 `hub_x509_oid_at` 这类**按值域**的接口，别去合成节点。
+# 12) **`tbs_off/tbs_len` 是视图里唯一一个含头的区间**（判据 11 的例外），因为 RFC 5280 §4.1
+#     的 `signatureValue` 签的是 TBSCertificate 的 **DER 编码本身** —— tag 与长度那几字节
+#     也在被签的内容里。把值域当被签区间是**每一张真证书都验签失败**级别的错：症状是
+#     `hub_chain_verify` 回 -85/why=SIG，而模幂、填充、摘要三处单独看全是对的（自造向量
+#     从原始大数字节起步，永远看不见这个坑；本层撞上的正是这一步）。反过来，让验签方
+#     自己去「回退几个字节的头」更糟 —— 头长 2/3/4/5 取决于长度字段宽度，这条算式一旦
+#     出现在消费者手里就会被写错一次，所以含头区间在本层一次算好，交给调用方的就是
+#     「拿去 hash 的那段」。任何只想要 TBS **内容**（版本、序列号……）的代码，
+#     走 `hub_asn1_read(der, tbs_off+tbs_len, tbs_off, &t)` 再取 `voff/len`，别直接减。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_asn1.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+
+# ----------------------------------------------------------------
+# 一、证书视图：全是相对 `der` 的偏移；每个 `*_off/*_len` 都指**值域**（不含 TL 头），
+#     唯一的例外是 `tbs_off/tbs_len` —— 它是 TBSCertificate 的**完整 DER 编码**（含头），
+#     见判据 12。
+# ----------------------------------------------------------------
+view X509:
+    der: Ptr @ 0           # 不拥有；调用方那块 DER 必须活得比这个视图久
+    dlen: I32 @ 8
+    tbs_off: I32 @ 12      # TBSCertificate 完整编码（含 TL 头）= 验签要 hash 的那段字节（判据 12）
+    tbs_len: I32 @ 16
+    version: I32 @ 20      # 1 / 2 / 3（[0] 缺失按 1）
+    ser_off: I32 @ 24      # serialNumber 值域（判据 4）
+    ser_len: I32 @ 28
+    talg_off: I32 @ 32     # TBSCertificate.signature 的 OID 值域
+    talg_len: I32 @ 36
+    iss_off: I32 @ 40      # issuer RDNSequence 值域（判据 2）
+    iss_len: I32 @ 44
+    sub_off: I32 @ 48
+    sub_len: I32 @ 52
+    nb: I64 @ 56           # notBefore / notAfter，UTC 秒
+    na: I64 @ 64
+    spki_off: I32 @ 72     # SubjectPublicKeyInfo 值域
+    spki_len: I32 @ 76
+    kalg_off: I32 @ 80     # SPKI 里算法 OID 的值域
+    kalg_len: I32 @ 84
+    key_off: I32 @ 88      # publicValue 的内容字节（已跳过 unused-bits 那 1 字节）
+    key_len: I32 @ 92
+    key_bits: I32 @ 96     # = key_len * 8，即 publicValue 那串 DER 的位数，**不是** RSA 模数位数
+                           # （模数位数问 hub_rsa_pub_bits(hub_x509_pubkey_rsa(...))）
+    ext_off: I32 @ 100     # Extensions SEQUENCE 值域；无扩展 = -1
+    ext_len: I32 @ 104
+    ext_n: I32 @ 108       # 扩展条数（parse 里数过一遍）
+    aalg_off: I32 @ 112    # 证书级 signatureAlgorithm 的 OID 值域
+    aalg_len: I32 @ 116
+    sig_off: I32 @ 120     # signatureValue 的内容字节
+    sig_len: I32 @ 124
+const X509_SIZE = 128
+
+const X509_TAG_BOOLEAN = 1
+const X509_TAG_INTEGER = 2
+const X509_TAG_BITSTRING = 3
+const X509_TAG_OCTETSTRING = 4
+const X509_TAG_OID = 6
+const X509_TAG_SEQUENCE = 48
+const X509_TAG_SET = 49
+
+# 上下文相关 tag
+const X509_C_VERSION = 0xA0                # EXPLICIT Version
+const X509_C_ISSUER_UID = 0x81             # IMPLICIT BIT STRING，v2/v3 才有
+const X509_C_SUBJECT_UID = 0x82
+const X509_C_EXTENSIONS = 0xA3             # EXPLICIT Extensions
+
+# OID 的**已编码体**（十六进制文本；比对在 hub_x509_oid_is 里逐 nibble 做，不落中间缓冲）
+const X509_OID_CN: Ptr = "550403"                        # 2.5.4.3
+const X509_OID_SAN: Ptr = "551d11"                       # 2.5.29.17
+const X509_OID_BC: Ptr = "551d13"                        # 2.5.29.19
+const X509_OID_KU: Ptr = "551d0f"                        # 2.5.29.15
+const X509_OID_EKU: Ptr = "551d25"                       # 2.5.29.37
+const X509_OID_AKI: Ptr = "551d23"                       # 2.5.29.35
+const X509_OID_SKI: Ptr = "551d0e"                       # 2.5.29.14
+const X509_OID_RSA: Ptr = "2a864886f70d010101"           # 1.2.840.113549.1.1.1
+const X509_OID_SHA256RSA: Ptr = "2a864886f70d01010b"     # 1.2.840.113549.1.1.11
+const X509_OID_SHA384RSA: Ptr = "2a864886f70d01010c"     # 1.2.840.113549.1.1.12
+
+# ----------------------------------------------------------------
+# 二、小工具
+# ----------------------------------------------------------------
+fn x509_hexv(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when c >= 65 && c <= 70:
+        return c - 65 + 10
+    when c >= 97 && c <= 102:
+        return c - 97 + 10
+    return -1
+
+# 值区间 [off, off+len) 的字节与十六进制文本逐字节比；两侧都必须**恰好走完**（文本更长也
+# 不算相等）。判据 11：视图字段本来就是值域，比对走这个按值域的接口，不合成节点。
+fn hub_x509_oid_at(buf: Ptr, off: I32, len: I32, hexs: Ptr) -> I32:
+    when buf == null || hexs == null || len <= 0:
+        return 0
+    let s: Ptr = ptr_add(buf, off)
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let hi: I32 = x509_hexv(ptr_read_u8(ptr_add(hexs, i * 2)) as I32)
+        let lo: I32 = x509_hexv(ptr_read_u8(ptr_add(hexs, i * 2 + 1)) as I32)
+        when hi < 0 || lo < 0:
+            return 0
+        when ((hi * 16 + lo) as I32) != (ptr_read_u8(ptr_add(s, i)) as I32):
+            return 0
+        i = i + 1
+    when ptr_read_u8(ptr_add(hexs, len * 2)) != 0:
+        return 0
+    return 1
+
+# OID 节点与十六进制文本比对（判据 11 的另一半：节点走这条，值域走 `oid_at`）
+fn hub_x509_oid_is(buf: Ptr, t: Ptr, hexs: Ptr) -> I32:
+    when hub_asn1_tag(t) != X509_TAG_OID:
+        return 0
+    return hub_x509_oid_at(buf, hub_asn1_voff(t), hub_asn1_len(t), hexs)
+
+# 两段原始字节相等（判据 2 的落点）
+fn hub_x509_bytes_eq(a: Ptr, ao: I32, al: I32, b: Ptr, bo: I32, bl: I32) -> I32:
+    when a == null || b == null:
+        return 0
+    when al != bl:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= al:
+            break
+        when ptr_read_u8(ptr_add(a, ao + i)) != ptr_read_u8(ptr_add(b, bo + i)):
+            return 0
+        i = i + 1
+    return 1
+
+# 取 constructed 节点的第 index 个孩子
+fn x509_child_at(buf: Ptr, parent: Ptr, index: I32, out: Ptr) -> I32:
+    let cur: Asn1Tlv
+    let rc: I32 = hub_asn1_child(buf, parent, &cur as Ptr)
+    let k: I32 = 0
+    loop:
+        when rc != 0:
+            return rc                      # CR_ERR_END（没孩子了）或 CR_ERR_DER
+        when k == index:
+            ptr_memcpy(out, &cur as Ptr, ASN1_TLV_SIZE as U64)
+            return 0
+        rc = hub_asn1_sibling(buf, parent, &cur as Ptr, &cur as Ptr)
+        k = k + 1
+    return CR_ERR_END
+
+# 在 [off, end) 这段裸区间里数 SEQUENCE 条数（扩展清单没有 Asn1Tlv 父节点可传）
+fn x509_range_count(buf: Ptr, off: I32, end: I32) -> I32:
+    let cur: Asn1Tlv
+    let rc: I32 = hub_asn1_read(buf, end, off, &cur as Ptr)
+    let k: I32 = 0
+    loop:
+        when rc == CR_ERR_END:
+            return k
+        when rc != 0:
+            return -1
+        when hub_asn1_tag(&cur as Ptr) != X509_TAG_SEQUENCE:
+            return -1
+        rc = hub_asn1_read(buf, end, hub_asn1_next(&cur as Ptr), &cur as Ptr)
+        k = k + 1
+    return k
+
+# ----------------------------------------------------------------
+# 三、解析：外层三段，然后 TBSCertificate 十段
+# ----------------------------------------------------------------
+fn hub_x509_parse(der: Ptr, dlen: I32, out: Ptr) -> I32:
+    when der == null || out == null || dlen <= 0:
+        return CR_ERR_ARG
+    let cert: Asn1Tlv
+    when hub_asn1_exact(der, dlen, &cert as Ptr) != 0:
+        return CR_ERR_DER                  # 顶层不是恰好一个 TLV（尾巴、BER、截断都在这一条）
+    when hub_asn1_tag(&cert as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    let c: X509
+    let node: Asn1Tlv
+    let kid: Asn1Tlv
+
+    # --- 外层恰好三个孩子：SEQUENCE / SEQUENCE / BITSTRING ---
+    # 每个 hub_asn1_* 调用的 buf 参数**一律是 der**：Asn1Tlv 里的 off/voff/next 都是相对
+    # der 的偏移，换个基指针传进去就是拿偏移当地址用（§九 之 1 那一族越界）。
+    when x509_child_at(der, &cert as Ptr, 0, &node as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&node as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    let alg: Asn1Tlv
+    when x509_child_at(der, &cert as Ptr, 1, &alg as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&alg as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    let sig: Asn1Tlv
+    when x509_child_at(der, &cert as Ptr, 2, &sig as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&sig as Ptr) != X509_TAG_BITSTRING:
+        return CR_ERR_DER
+    when x509_child_at(der, &cert as Ptr, 3, &kid as Ptr) == 0:
+        return CR_ERR_DER                  # 第四段：外层不是三段
+    when hub_asn1_len(&sig as Ptr) < 1:
+        return CR_ERR_DER
+    when ptr_read_u8(hub_asn1_ptr(der, &sig as Ptr)) != 0:
+        return CR_ERR_DER                  # 判据 8：签名的 unused bits 必须为 0
+    c.sig_off = hub_asn1_voff(&sig as Ptr) + 1
+    c.sig_len = hub_asn1_len(&sig as Ptr) - 1
+    let aalg: Asn1Tlv
+    when x509_child_at(der, &alg as Ptr, 0, &aalg as Ptr) != 0:
+        return CR_ERR_DER                  # signatureAlgorithm 连 OID 都没有
+    when hub_asn1_tag(&aalg as Ptr) != X509_TAG_OID:
+        return CR_ERR_DER
+    c.aalg_off = hub_asn1_voff(&aalg as Ptr)
+    c.aalg_len = hub_asn1_len(&aalg as Ptr)
+    c.der = der
+    c.dlen = dlen
+    c.tbs_off = hub_asn1_off(&node as Ptr)
+    c.tbs_len = hub_asn1_next(&node as Ptr) - hub_asn1_off(&node as Ptr)
+
+    # --- TBSCertificate ---
+    let idx: I32 = 0
+    let ver: I32 = 1
+    let uid: I32 = 0
+    c.ext_off = -1
+    c.ext_len = 0
+    c.ext_n = 0
+    when x509_child_at(der, &node as Ptr, 0, &kid as Ptr) == 0:
+        when hub_asn1_tag(&kid as Ptr) == X509_C_VERSION:
+            let vi: Asn1Tlv
+            when x509_child_at(der, &kid as Ptr, 0, &vi as Ptr) != 0:
+                return CR_ERR_DER
+            when hub_asn1_tag(&vi as Ptr) != X509_TAG_INTEGER:
+                return CR_ERR_DER
+            when hub_asn1_len(&vi as Ptr) != 1:
+                return CR_ERR_X509         # 版本号不该是别的整数（判据 3）
+            let raw: I32 = ptr_read_u8(hub_asn1_ptr(der, &vi as Ptr)) as I32
+            when raw < 0 || raw > 2:
+                return CR_ERR_X509
+            ver = raw + 1
+            idx = 1
+    # serialNumber
+    when x509_child_at(der, &node as Ptr, idx, &kid as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kid as Ptr) != X509_TAG_INTEGER:
+        return CR_ERR_DER
+    c.ser_off = hub_asn1_voff(&kid as Ptr)
+    c.ser_len = hub_asn1_len(&kid as Ptr)
+    idx = idx + 1
+    # signature（与外层那个必须一模一样；一致性判定归 §17，这里只存）
+    when x509_child_at(der, &node as Ptr, idx, &kid as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kid as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    let talg: Asn1Tlv
+    when x509_child_at(der, &kid as Ptr, 0, &talg as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&talg as Ptr) != X509_TAG_OID:
+        return CR_ERR_DER
+    c.talg_off = hub_asn1_voff(&talg as Ptr)
+    c.talg_len = hub_asn1_len(&talg as Ptr)
+    idx = idx + 1
+    # issuer
+    when x509_child_at(der, &node as Ptr, idx, &kid as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kid as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    c.iss_off = hub_asn1_voff(&kid as Ptr)
+    c.iss_len = hub_asn1_len(&kid as Ptr)
+    idx = idx + 1
+    # validity
+    when x509_child_at(der, &node as Ptr, idx, &kid as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kid as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    let tv: Asn1Tlv
+    let t2: Asn1Tlv
+    when x509_child_at(der, &kid as Ptr, 0, &tv as Ptr) != 0:
+        return CR_ERR_DER
+    when x509_child_at(der, &kid as Ptr, 1, &t2 as Ptr) != 0:
+        return CR_ERR_DER
+    when x509_child_at(der, &kid as Ptr, 2, &t2 as Ptr) == 0:
+        return CR_ERR_DER                  # Validity 恰好两个时间
+    let e1: I64 = 0
+    let e2: I64 = 0
+    when hub_asn1_time_epoch(der, &tv as Ptr, &e1 as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_time_epoch(der, &t2 as Ptr, &e2 as Ptr) != 0:
+        return CR_ERR_DER
+    c.nb = e1
+    c.na = e2
+    idx = idx + 1
+    # subject
+    when x509_child_at(der, &node as Ptr, idx, &kid as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kid as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    c.sub_off = hub_asn1_voff(&kid as Ptr)
+    c.sub_len = hub_asn1_len(&kid as Ptr)
+    idx = idx + 1
+    # subjectPublicKeyInfo
+    when x509_child_at(der, &node as Ptr, idx, &kid as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kid as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    c.spki_off = hub_asn1_voff(&kid as Ptr)
+    c.spki_len = hub_asn1_len(&kid as Ptr)
+    let ka: Asn1Tlv
+    when x509_child_at(der, &kid as Ptr, 0, &ka as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&ka as Ptr) != X509_TAG_SEQUENCE:
+        return CR_ERR_DER
+    let kaoid: Asn1Tlv
+    when x509_child_at(der, &ka as Ptr, 0, &kaoid as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kaoid as Ptr) != X509_TAG_OID:
+        return CR_ERR_DER
+    c.kalg_off = hub_asn1_voff(&kaoid as Ptr)
+    c.kalg_len = hub_asn1_len(&kaoid as Ptr)
+    let kb: Asn1Tlv
+    when x509_child_at(der, &kid as Ptr, 1, &kb as Ptr) != 0:
+        return CR_ERR_DER
+    when hub_asn1_tag(&kb as Ptr) != X509_TAG_BITSTRING:
+        return CR_ERR_DER
+    when hub_asn1_len(&kb as Ptr) < 1:
+        return CR_ERR_DER
+    when ptr_read_u8(hub_asn1_ptr(der, &kb as Ptr)) != 0:
+        return CR_ERR_DER                  # 判据 8：公钥的 unused bits 必须为 0
+    c.key_off = hub_asn1_voff(&kb as Ptr) + 1
+    c.key_len = hub_asn1_len(&kb as Ptr) - 1
+    c.key_bits = c.key_len * 8
+    idx = idx + 1
+    # [1] issuerUniqueID / [2] subjectUniqueID / [3] extensions
+    loop:
+        when x509_child_at(der, &node as Ptr, idx, &kid as Ptr) != 0:
+            break
+        let tg: I32 = hub_asn1_tag(&kid as Ptr)
+        when tg == X509_C_ISSUER_UID:
+            uid = uid + 1
+        else:
+            when tg == X509_C_SUBJECT_UID:
+                uid = uid + 1
+            else:
+                when tg == X509_C_EXTENSIONS:
+                    when c.ext_off >= 0:
+                        return CR_ERR_DER          # 出现两次
+                    let xs: Asn1Tlv
+                    when x509_child_at(der, &kid as Ptr, 0, &xs as Ptr) != 0:
+                        return CR_ERR_DER
+                    when hub_asn1_tag(&xs as Ptr) != X509_TAG_SEQUENCE:
+                        return CR_ERR_DER
+                    c.ext_off = hub_asn1_voff(&xs as Ptr)
+                    c.ext_len = hub_asn1_len(&xs as Ptr)
+                    c.ext_n = x509_range_count(der, c.ext_off, c.ext_off + c.ext_len)
+                    when c.ext_n < 1:
+                        return CR_ERR_DER          # 空扩展清单，或某条不是 SEQUENCE
+                else:
+                    return CR_ERR_DER              # 认不出的上下文 tag
+        idx = idx + 1
+    when ver < 2 && uid > 0:
+        return CR_ERR_X509
+    when ver < 3 && c.ext_off >= 0:
+        return CR_ERR_X509
+    c.version = ver
+    ptr_memcpy(out, &c as Ptr, X509_SIZE as U64)
+    return 0
+
+# ----------------------------------------------------------------
+# 四、名字：按 OID 取第 want_idx 个属性值（CN 就是 want_idx=0）
+#     Name ::= SEQUENCE OF RelativeDistinguishedName
+#     RDN  ::= SET OF   AttributeTypeAndValue
+#     AVA  ::= SEQUENCE { type OBJECT IDENTIFIER, value ANY }
+#     `name_off/name_len` 就是视图里 `iss_off/iss_len` 的口径 —— **Name 的值域**，也就是
+#     第一个 RDN 的 SET 所在（判据 11）。值字节复制到 dst（cap 不够回 -86，**绝不截断**），
+#     并回报长度
+# ----------------------------------------------------------------
+fn hub_x509_name_attr(der: Ptr, name_off: I32, name_len: I32, oid_hex: Ptr, want_idx: I32, dst: Ptr, dcap: I32, wrote: Ptr) -> I32:
+    when der == null || oid_hex == null || dst == null || wrote == null:
+        return CR_ERR_ARG
+    when name_len <= 0:
+        return CR_ERR_END
+    let rend: I32 = name_off + name_len
+    let rdn: Asn1Tlv
+    let rc: I32 = hub_asn1_read(der, rend, name_off, &rdn as Ptr)
+    let seen: I32 = 0
+    loop:
+        when rc == CR_ERR_END:
+            break
+        when rc != 0:
+            return rc
+        when hub_asn1_tag(&rdn as Ptr) != X509_TAG_SET:
+            return CR_ERR_DER
+        let rend2: I32 = hub_asn1_next(&rdn as Ptr)
+        let ava: Asn1Tlv
+        let rc2: I32 = hub_asn1_read(der, rend2, hub_asn1_voff(&rdn as Ptr), &ava as Ptr)
+        loop:
+            when rc2 == CR_ERR_END:
+                break
+            when rc2 != 0:
+                return rc2
+            when hub_asn1_tag(&ava as Ptr) != X509_TAG_SEQUENCE:
+                return CR_ERR_DER
+            let ty: Asn1Tlv
+            let nx: Asn1Tlv
+            when hub_asn1_read(der, hub_asn1_next(&ava as Ptr), hub_asn1_voff(&ava as Ptr), &ty as Ptr) != 0:
+                return CR_ERR_DER
+            when hub_asn1_tag(&ty as Ptr) != X509_TAG_OID:
+                return CR_ERR_DER
+            when hub_asn1_sibling(der, &ava as Ptr, &ty as Ptr, &nx as Ptr) != 0:
+                return CR_ERR_DER          # AVA 没有 value
+            when hub_x509_oid_is(der, &ty as Ptr, oid_hex) == 1:
+                when seen == want_idx:
+                    let n: I32 = hub_asn1_len(&nx as Ptr)
+                    when n > dcap:
+                        return CR_ERR_SIZE
+                    ptr_memcpy(dst, hub_asn1_ptr(der, &nx as Ptr), n as U64)
+                    *(wrote as *I32) = n
+                    return 0
+                seen = seen + 1
+            rc2 = hub_asn1_read(der, rend2, hub_asn1_next(&ava as Ptr), &ava as Ptr)
+        rc = hub_asn1_read(der, rend, hub_asn1_next(&rdn as Ptr), &rdn as Ptr)
+    return CR_ERR_END
+
+# ----------------------------------------------------------------
+# 五、扩展：按 OID 找一条，回它的 extn OCTET STRING 节点与 critical 位
+#     Extension ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE,
+#                              extnValue OCTET STRING }
+#     找不到回 **CR_ERR_END**（正常终止：调用方走缺省分支，不是错误）
+# ----------------------------------------------------------------
+fn hub_x509_find_ext(x: Ptr, oid_hex: Ptr, out: Ptr, crit_out: Ptr) -> I32:
+    when x == null || oid_hex == null || out == null || crit_out == null:
+        return CR_ERR_ARG
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    when c.ext_off < 0:
+        return CR_ERR_END
+    let body: Ptr = c.der
+    let end: I32 = c.ext_off + c.ext_len
+    let e: Asn1Tlv
+    let rc: I32 = hub_asn1_read(body, end, c.ext_off, &e as Ptr)
+    loop:
+        when rc == CR_ERR_END:
+            break
+        when rc != 0:
+            return rc
+        when hub_asn1_tag(&e as Ptr) != X509_TAG_SEQUENCE:
+            return CR_ERR_DER
+        let eend: I32 = hub_asn1_next(&e as Ptr)
+        let ty: Asn1Tlv
+        when hub_asn1_read(body, eend, hub_asn1_voff(&e as Ptr), &ty as Ptr) != 0:
+            return CR_ERR_DER
+        when hub_asn1_tag(&ty as Ptr) != X509_TAG_OID:
+            return CR_ERR_DER
+        let nx: Asn1Tlv
+        let r2: I32 = hub_asn1_sibling(body, &e as Ptr, &ty as Ptr, &nx as Ptr)
+        when r2 == CR_ERR_DER:
+            return r2
+        let crit: I32 = 0
+        when r2 == 0 && hub_asn1_tag(&nx as Ptr) == X509_TAG_BOOLEAN:
+            when hub_asn1_len(&nx as Ptr) != 1:
+                return CR_ERR_DER
+            let b: I32 = ptr_read_u8(hub_asn1_ptr(body, &nx as Ptr)) as I32
+            when b != 0 && b != 255:
+                return CR_ERR_DER                  # 判据 8：DER 的 BOOLEAN 只有两种
+            crit = b
+            r2 = hub_asn1_sibling(body, &e as Ptr, &nx as Ptr, &nx as Ptr)
+        when r2 != 0:
+            return CR_ERR_DER                      # 没有 extnValue
+        when hub_asn1_tag(&nx as Ptr) != X509_TAG_OCTETSTRING:
+            return CR_ERR_DER
+        when hub_x509_oid_is(body, &ty as Ptr, oid_hex) == 1:
+            ptr_memcpy(out, &nx as Ptr, ASN1_TLV_SIZE as U64)
+            *(crit_out as *I32) = crit
+            return 0
+        rc = hub_asn1_read(body, end, hub_asn1_next(&e as Ptr), &e as Ptr)
+    return CR_ERR_END
+
+# ----------------------------------------------------------------
+# 六、公钥：SPKI 的 publicValue 里那对 INTEGER 就是 RSA 的 (n, e)
+#     只在 kalg == rsaEncryption 时成立；别的算法一律回 0（**不是** -81，
+#     调用方拿 0 就要停止，别把「不是 RSA」当成「我传错了参数」）。
+#     分配型接口：调用方负责 hub_rsa_pub_free（判据 9）。
+#     全程走视图字段，不从 spki_off 重走一遍（判据 11）：key_off 已经跳过了 unused-bits
+#     那一字节，[key_off, key_off+key_len) 正好是 RSAPublicKey 那串 DER；算法 OID 的
+#     比对按值域走 `hub_x509_oid_at`，不合成 Asn1Tlv。
+#     RSAPublicKey 之后不得有尾巴：同一串字节解析出两把不同的键就是可延展性，
+#     而症状是「验签偶尔失败」。
+# ----------------------------------------------------------------
+fn hub_x509_pubkey_rsa(x: Ptr) -> Ptr:
+    when x == null:
+        return 0 as Ptr
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    when c.der == null || c.key_len <= 0:
+        return 0 as Ptr
+    when hub_x509_oid_at(c.der, c.kalg_off, c.kalg_len, X509_OID_RSA) == 0:
+        return 0 as Ptr
+    let kend: I32 = c.key_off + c.key_len
+    let rsapub: Asn1Tlv
+    when hub_asn1_read(c.der, kend, c.key_off, &rsapub as Ptr) != 0:
+        return 0 as Ptr
+    when hub_asn1_tag(&rsapub as Ptr) != X509_TAG_SEQUENCE:
+        return 0 as Ptr
+    when hub_asn1_next(&rsapub as Ptr) != kend:
+        return 0 as Ptr
+    let nn: Asn1Tlv
+    let ee: Asn1Tlv
+    when x509_child_at(c.der, &rsapub as Ptr, 0, &nn as Ptr) != 0:
+        return 0 as Ptr
+    when x509_child_at(c.der, &rsapub as Ptr, 1, &ee as Ptr) != 0:
+        return 0 as Ptr
+    when x509_child_at(c.der, &rsapub as Ptr, 2, &ee as Ptr) == 0:
+        return 0 as Ptr
+    when hub_asn1_tag(&nn as Ptr) != X509_TAG_INTEGER:
+        return 0 as Ptr
+    when hub_asn1_tag(&ee as Ptr) != X509_TAG_INTEGER:
+        return 0 as Ptr
+    return hub_rsa_pub_new(hub_asn1_ptr(c.der, &nn as Ptr), hub_asn1_len(&nn as Ptr), hub_asn1_ptr(c.der, &ee as Ptr), hub_asn1_len(&ee as Ptr))

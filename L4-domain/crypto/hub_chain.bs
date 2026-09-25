@@ -1,0 +1,513 @@
+# ================================================================
+# @title: HubChain — 证书链验证（有序链 + 信任锚 → 验签/判期/CA 位/主机名的一次判决）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 把「服务器给的一串证书」按顺序走到信任锚上：每一张的签名用**下一张（或锚）**的公钥验，中间证书要有 CA 位，链上每张都要在有效期内，叶子还要过主机名。装载即解析（一次 add 全进或全不进），验证只读不改。返回码只有几档，细分原因走本机 why
+# @related: core.bs, L1-base/hub_ptr.bs, hub_crerr.bs, hub_asn1.bs, hub_x509.bs, hub_sha2.bs, hub_rsa.bs, hub_host.bs, hub_trust.bs
+# @ai_keywords: certificate chain, 链验证, 验签, pathlen, basic constraints, key usage, eku, 有效期, 信任锚, x509 verify, 证书链长度, L4, crypto
+# @usage: let c: Ptr = hub_chain_new(); hub_chain_add(c, der, n, null); let rc: I32 = hub_chain_verify(c, trust, now, host, hub_strlen(host), &why as Ptr)
+# @complexity: high
+# ================================================================
+#
+# 十二条写在这里而不是藏在实现里的判断：
+#
+# 1) **验签的输入是 `hub_x509` 交回的 TBSCertificate 值域原样字节**，不重编码、不裁剪、不
+#    「规范化」。签名over的就是那段子字节；任何一次重新序列化都是在改被签的东西，症状是
+#    「某些证书验不过」，而且只有第三方库的编码习惯与之相符时才不会露出来。
+# 2) **两套算法标识必须彼此相等且命中白名单**：TBSCertificate.signature 与证书级
+#    signatureAlgorithm 的 OID 值域逐字节全等（RFC 5280 §4.1.1.2 要求一致），并且必须是
+#    sha256WithRSA 或 sha384WithRSA 之一；SPKI 的算法必须是 rsaEncryption。三挡一起才挡住
+#    算法混淆：只比外层 = 里面写 sha1 也能拿 DigestInfo 骗过；只信白名单 = 两处不一致时无从
+#    知道该按哪一个算摘要。**不支持的算法一律 `-89`（本层的限制），不与「验签失败」混档。**
+# 3) **父键只从下一张或锚拿，绝不从名字自己造**。issuer→parent 的 subject 是 **DER 字节全等**
+#    （与 hub_trust 同口径），不做任何名字规范化；规范化是「两个名字算不算同一个」的信任判断，
+#    做错的方向是放行，归不在这层（见 hub_host 判据与 hub_trust 判据 6 末段）。
+# 4) **止于锚有三种形状，都收**：① 链末那张由某张锚签发（锚不在链里，TLS 常见）；② 链末那张
+#    **就是**锚且它自签（有些服务器把 root 也发下来，自签的那一次验签照做）；③ 链末那张**本身
+#    在锚表里**（同一串字节直接进表，非自签的中间证书也算 —— 直接信一张中间 CA 是 pinning 的
+#    常见做法）。③ 跳过那一次验签：信的就是这串字节，拿它自己的公钥验它的签名只会得到 -85/6，
+#    而那正是这种配置下唯一可能的读数；过期与 CA 两道照判。**除此之外不接受「链到尽头了，
+#    就当它可信」**：① 由 `hub_trust_find_issuer`、③ 由 `hub_trust_find_der` 一次给出。
+# 5) **除叶子之外每张都要 CA 位**，`basicConstraints` 缺失即拒（不回落到「没写就当 CA」），
+#    cA=FALSE 即拒，扩展存在但 critical 与否都读；`pathLenConstraint` 逐张判：本层数的是
+#    「这张之下还有几张中间证书」，即链上索引 i 的 CA 要求 `i - 1 <= pathlen`，锚要求
+#    `n - 1 <= pathlen`；锚**就在链里**时它是链上第 `n-1` 张，要求相应变为 `n - 2`（判据 4 的
+#    第二种形状）。pathlen 缺省 = 不限（这是 ASN.1 的缺省，不是本层的宽容）。
+# 6) **KU / EKU 只在存在时判**：中间证书要有 keyCertSign，叶子要有 digitalSignature；叶子的
+#    EKU 若存在必须含 serverAuth 或 anyExtendedKeyUsage。缺失=不判，与 openssl verify 的默认
+#    口径一致（它也不要求 KU 存在），登记在这里是因为**它不是 RFC 的强制项**：CA/B 要求 CA
+#    必须带 KU，而 X.509 说 absent = 不限用途。
+# 7) **有效期含两端**（`notBefore <= now <= notAfter`），链上每张都判，**锚也判** —— 锚过期之后
+#    继续签发的路径是浏览器会断的，本层不断等于比基准更宽。`now` 由调用方给（TLS 层给握手
+#    时刻），本层不读时钟：一次验证里读两次 clock 会让「同一份输入两种判决」变成可能。
+# 8) **做父的必须是 v3**（有扩展的证书按 RFC 5280 只能是 v3；v1/v2 当 CA 即拒）。叶子版本
+#    不判：v1 叶子没有扩展，于是 SAN 也不存在，主机名那一腿必然先拒它，重复判没有意义。
+# 9) **两道容量上限，超了回 `-86`，不 realloc**：`CHAIN_MAX` 张、单张 `CHAIN_DER_MAX` 字节。
+#    与 hub_trust 同源 —— 定长表 + 表内指针，动态增长换来的是每次查询都要防指针失效。
+#    TLS 消息里的证书数组本身没有长度上限，所以「装不下」必须是一个**能区分**的失败，
+#    不能伪装成「验签失败」。
+# 10) **一次 `add` 全进或全不进，失败不改表**：坏证书在装载时就被 `hub_x509_parse` 拦下，
+#     留不到验证。装载与验证分开是有意的：调用方（TLS 层）拿到的是对端发来的字节，先原样
+#     装进表再一次性判，中途不改表就是「失败的链不会留下半截状态」。
+# 11) **判决与原因分开**：返回码只有 `-81 参数 / -86 容量 / -87 结构 / -85 判决不通过 /
+#     -89 本层不支持`，细分走 `why`（**只在本机看**）。判据 11 的具体取舍：**主机名不匹配与
+#     验签失败同一个 `-85`**。给对端可区分的码等于送它一个探针（它能拿不同码去枚举证书内容），
+#     而调用方真正需要的分支（「换个名字重试」vs「这条链根本不通」）在 why 里，日志里有。
+# 12) **本层明确不做**：证书链**搜索/建链**（顺序由调用方给，本层不重排、不换锚择优）、
+#     name constraints、policy mappings、CRL/OCSP、交叉签名切换、DANE、自签叶子的特例。
+#     每一项都不是「忘了做」，而是最小 TLS 子集（§15.4）用不到，且每一项都有自己的失败模式：
+#     建链搜索会引入「同一批证书两种判决」的非确定性，name constraints 与 policy 是另一整套
+#     字符串比对口径。做其中任何一项之前，先把它在这里登记成一条判据。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_asn1.bs"
+import "L4-domain/crypto/hub_x509.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+import "L4-domain/crypto/hub_host.bs"
+import "L4-domain/crypto/hub_trust.bs"
+
+const CHAIN_MAX = 8
+const CHAIN_DER_MAX = 32768
+
+# 句柄 = 一次 calloc 的定长表：[n:I32 @0][pad @4][槽 × CHAIN_MAX]
+# 槽 = [der:Ptr @0][dlen:I32 @8][pad @12][X509 视图 @16]
+# 视图里的 der 字段指向**本槽自己拷的那份**，所以 free 只放 der 指针，不碰调用方的缓冲
+const CHAIN_HDR = 8
+const CHAIN_SLOT = 16 + X509_SIZE
+const CHAIN_S_DER = 0
+const CHAIN_S_DLEN = 8
+const CHAIN_S_VIEW = 16
+
+# 2.5.29.37.0 = anyExtendedKeyUsage，1.3.6.1.5.5.7.3.1 = serverAuth
+const CHAIN_OID_ANYEKU: Ptr = "2b06010505070300"
+const CHAIN_OID_SERVER: Ptr = "2b06010505070301"
+
+# 细分原因（判据 11：不进返回码）
+const CHAIN_WHY_NONE = 0
+const CHAIN_WHY_ARG = 1            # 只在「参数就不可能出结果」时给（判据里也返回 -81）
+const CHAIN_WHY_PERIOD_NB = 2      # 未生效
+const CHAIN_WHY_PERIOD_NA = 3      # 已过期
+const CHAIN_WHY_ANCHOR = 4         # 链末找不到签发它的那张锚
+const CHAIN_WHY_LINK = 5           # issuer 与父证书 subject 不等
+const CHAIN_WHY_SIG = 6            # 验签失败（含摘要、含填充）
+const CHAIN_WHY_NOTCA = 7          # 缺 basicConstraints 或 cA=FALSE
+const CHAIN_WHY_PATHLEN = 8        # pathLenConstraint 超限
+const CHAIN_WHY_KU = 9             # keyUsage 在而不含所需位
+const CHAIN_WHY_EKU = 10           # EKU 在而不含 serverAuth / any
+const CHAIN_WHY_HOST = 11          # 主机名不匹配（与 SIG 同码不同 why）
+const CHAIN_WHY_ALG = 12           # 两处算法标识不等（本层按结构不合法处理）
+const CHAIN_WHY_VERSION = 13       # 做父的不是 v3
+const CHAIN_WHY_SPKI = 14          # 父公钥拿不到（非 RSA、或 SPKI 坏）
+const CHAIN_WHY_DEPTH = 15         # 装不下（CHAIN_MAX），与 -86 同码的细分
+const CHAIN_WHY_UNSUP = 16         # 算法不在白名单（与 -89 同码的细分）
+
+# ----------------------------------------------------------------
+# 一、句柄
+# ----------------------------------------------------------------
+fn chain_slot(c: Ptr, i: I32) -> Ptr:
+    return ptr_add(c, CHAIN_HDR + i * CHAIN_SLOT)
+
+fn hub_chain_new() -> Ptr:
+    return ptr_calloc(1, (CHAIN_HDR + CHAIN_MAX * CHAIN_SLOT) as U64)
+
+fn hub_chain_free(c: Ptr):
+    when c == null:
+        return
+    let n: I32 = ptr_read_i32(c)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_free(ptr_read_ptr(ptr_add(chain_slot(c, i), CHAIN_S_DER)))
+        i = i + 1
+    ptr_free(c)
+    return
+
+fn hub_chain_n(c: Ptr) -> I32:
+    when c == null:
+        return -1
+    return ptr_read_i32(c)
+
+# 第 i 张的视图（**表内指针，只读**；表 free 之后失效）
+fn hub_chain_cert(c: Ptr, i: I32) -> Ptr:
+    when c == null || i < 0:
+        return null
+    when i >= ptr_read_i32(c):
+        return null
+    return ptr_add(chain_slot(c, i), CHAIN_S_VIEW)
+
+fn hub_chain_der(c: Ptr, i: I32, out_len: Ptr) -> Ptr:
+    when c == null || i < 0:
+        return null
+    when i >= ptr_read_i32(c):
+        return null
+    let s: Ptr = chain_slot(c, i)
+    when out_len != null:
+        ptr_write_i32(out_len, ptr_read_i32(ptr_add(s, CHAIN_S_DLEN)))
+    return ptr_read_ptr(ptr_add(s, CHAIN_S_DER))
+
+fn chain_why(why: Ptr, w: I32, rc: I32) -> I32:
+    when why != null:
+        ptr_write_i32(why, w)
+    return rc
+
+fn hub_chain_add(c: Ptr, der: Ptr, dlen: I32, added: Ptr) -> I32:
+    when c == null || der == null || dlen <= 0:
+        return CR_ERR_ARG
+    when dlen > CHAIN_DER_MAX:
+        return CR_ERR_SIZE
+    let base: I32 = ptr_read_i32(c)
+    when base >= CHAIN_MAX:
+        return chain_why(null, CHAIN_WHY_DEPTH, CR_ERR_SIZE)
+    let copy: Ptr = ptr_calloc(1, dlen as U64)
+    when copy == null:
+        return CR_ERR_TABLE
+    ptr_memcpy(copy, der, dlen as U64)
+    let s: Ptr = chain_slot(c, base)
+    let v: Ptr = ptr_add(s, CHAIN_S_VIEW)
+    let rc: I32 = hub_x509_parse(copy, dlen, v)
+    when rc != 0:
+        ptr_free(copy)
+        return rc
+    ptr_write_ptr(ptr_add(s, CHAIN_S_DER), copy)
+    ptr_write_i32(ptr_add(s, CHAIN_S_DLEN), dlen)
+    ptr_write_i32(c, base + 1)
+    when added != null:
+        ptr_write_i32(added, 1)
+    return 0
+
+# ----------------------------------------------------------------
+# 二、算法（判据 2）：两处一致 + 白名单 + SPKI 是 RSA
+#     回 SHA2 的算法号（SHA2_ALG_256 / _384），0 = 不成
+# ----------------------------------------------------------------
+fn chain_alg(x: Ptr) -> I32:
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    when c.talg_len <= 0 || c.aalg_len <= 0:
+        return 0
+    when hub_x509_bytes_eq(c.der, c.talg_off, c.talg_len, c.der, c.aalg_off, c.aalg_len) == 0:
+        return -1
+    when hub_x509_oid_at(c.der, c.talg_off, c.talg_len, X509_OID_SHA256RSA) == 1:
+        return SHA2_ALG_256 as I32
+    when hub_x509_oid_at(c.der, c.talg_off, c.talg_len, X509_OID_SHA384RSA) == 1:
+        return SHA2_ALG_384 as I32
+    return -2
+
+# ----------------------------------------------------------------
+# 三、扩展里的一个布尔/位串（判据 5/6）：只在**扩展存在**时才有结论
+#     chain_ext_body 回 1 = 扩展在（值域填进 t）、0 = 扩展不在、-1 = 读不出来
+# ----------------------------------------------------------------
+fn chain_ext_body(x: Ptr, oid: Ptr, t: Ptr) -> I32:
+    let crit: I32 = 0
+    let rc: I32 = hub_x509_find_ext(x, oid, t, &crit as Ptr)
+    when rc == CR_ERR_END:
+        return 0
+    when rc != 0:
+        return -1
+    return 1
+
+# BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+# 回 1 = CA、0 = 非 CA、-1 = 没有这个扩展、-2 = 读不出来；pathlen（>=0 或 -1 表示不限）走 pout
+fn chain_bc(x: Ptr, pout: Ptr) -> I32:
+    let nx: Asn1Tlv
+    when pout != null:
+        ptr_write_i32(pout, -1)
+    let st: I32 = chain_ext_body(x, X509_OID_BC, &nx as Ptr)
+    when st == 0:
+        return -1
+    when st != 1:
+        return -2
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    let b0: I32 = hub_asn1_voff(&nx as Ptr)
+    let b1: I32 = b0 + hub_asn1_len(&nx as Ptr)
+    let seq: Asn1Tlv
+    when hub_asn1_read(c.der, b1, b0, &seq as Ptr) != 0:
+        return -2
+    when hub_asn1_tag(&seq as Ptr) != X509_TAG_SEQUENCE:
+        return -2
+    let sb: I32 = hub_asn1_voff(&seq as Ptr)
+    let se: I32 = sb + hub_asn1_len(&seq as Ptr)
+    let ca: I32 = 0
+    let t: Asn1Tlv
+    let rc: I32 = hub_asn1_read(c.der, se, sb, &t as Ptr)
+    loop:
+        when rc == CR_ERR_END:
+            break
+        when rc != 0:
+            return -2
+        when hub_asn1_tag(&t as Ptr) == X509_TAG_BOOLEAN:
+            let bv: I32 = ptr_read_u8(hub_asn1_ptr(c.der, &t as Ptr)) as I32
+            when hub_asn1_len(&t as Ptr) != 1 || (bv != 0 && bv != 255):
+                return -2
+            when bv != 0:
+                ca = 1
+        else:
+            when hub_asn1_tag(&t as Ptr) == X509_TAG_INTEGER:
+                when ca == 0:
+                    return -2
+                let pl: I32 = 0
+                when hub_asn1_uint(c.der, &t as Ptr, &pl as Ptr) != 0:
+                    return -2
+                when pout != null:
+                    ptr_write_i32(pout, pl)
+            else:
+                return -2
+        rc = hub_asn1_read(c.der, se, hub_asn1_next(&t as Ptr), &t as Ptr)
+    return ca
+
+# BIT STRING 的第 k 位（ASN.1 从最高位起算）。四档：**扩展不存在 = -1（本层不判）**、
+# 存在且置位 = 1、存在但未置位 = 0、读不出来 = -2。把「不存在」与「没置位」并成一档，
+# 判据 6 的缺省就翻了：那会让一张没写 KU 的 CA 被拒（过严）或被放行（过宽），
+# 取决于调用方怎么写。太短**不是**畸形：DER 允许 BIT STRING 只编到最后一个 1 位为止。
+fn chain_bitset(x: Ptr, oid: Ptr, bit: I32) -> I32:
+    let nx: Asn1Tlv
+    let st: I32 = chain_ext_body(x, oid, &nx as Ptr)
+    when st == 0:
+        return -1
+    when st != 1:
+        return -2
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    let b0: I32 = hub_asn1_voff(&nx as Ptr)
+    let b1: I32 = b0 + hub_asn1_len(&nx as Ptr)
+    let bs: Asn1Tlv
+    when hub_asn1_read(c.der, b1, b0, &bs as Ptr) != 0:
+        return -2
+    when hub_asn1_tag(&bs as Ptr) != X509_TAG_BITSTRING:
+        return -2
+    let unused: I32 = ptr_read_u8(hub_asn1_ptr(c.der, &bs as Ptr)) as I32
+    when unused >= 8:
+        return -2
+    let nb: I32 = hub_asn1_len(&bs as Ptr) - 1
+    when nb <= 0:
+        return 0
+    let byte: I32 = bit / 8
+    when byte >= nb:
+        return 0
+    let b: I32 = ptr_read_u8(ptr_add(hub_asn1_ptr(c.der, &bs as Ptr), 1 + byte)) as I32
+    when ((b >> (7 - bit % 8)) & 1) == 1:
+        return 1
+    return 0
+
+# ExtendedKeyUsage ::= SEQUENCE SIZE(1,..) OF KEYUSAGE
+# 与 chain_bitset 同四档：1 = 命中 serverAuth/any、0 = 有 EKU 但不含、-1 = 没有这个扩展、
+# -2 = 读不出来。判据 6 说「缺失=不判」，所以 -1 由调用方当成放行。
+fn chain_ecu_server(x: Ptr) -> I32:
+    let nx: Asn1Tlv
+    let st: I32 = chain_ext_body(x, X509_OID_EKU, &nx as Ptr)
+    when st == 0:
+        return -1
+    when st != 1:
+        return -2
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    let b0: I32 = hub_asn1_voff(&nx as Ptr)
+    let b1: I32 = b0 + hub_asn1_len(&nx as Ptr)
+    let seq: Asn1Tlv
+    when hub_asn1_read(c.der, b1, b0, &seq as Ptr) != 0:
+        return -2
+    when hub_asn1_tag(&seq as Ptr) != X509_TAG_SEQUENCE:
+        return -2
+    let sb: I32 = hub_asn1_voff(&seq as Ptr)
+    let se: I32 = sb + hub_asn1_len(&seq as Ptr)
+    let hit: I32 = 0
+    let t: Asn1Tlv
+    let rc: I32 = hub_asn1_read(c.der, se, sb, &t as Ptr)
+    loop:
+        when rc == CR_ERR_END:
+            break
+        when rc != 0:
+            return -2
+        when hub_asn1_tag(&t as Ptr) != X509_TAG_OID:
+            return -2
+        when hub_x509_oid_at(c.der, hub_asn1_voff(&t as Ptr), hub_asn1_len(&t as Ptr),
+                             CHAIN_OID_SERVER) == 1:
+            hit = 1
+        when hub_x509_oid_at(c.der, hub_asn1_voff(&t as Ptr), hub_asn1_len(&t as Ptr),
+                             CHAIN_OID_ANYEKU) == 1:
+            hit = 1
+        rc = hub_asn1_read(c.der, se, hub_asn1_next(&t as Ptr), &t as Ptr)
+    return hit
+
+# ----------------------------------------------------------------
+# 四、父证书/锚的公钥验一张证书的签名（判据 1/2）
+#     child/parent 都是 X509 视图指针。key 的所有权在调用方（本函数不 free）。
+# ----------------------------------------------------------------
+fn chain_sig_ok(child: Ptr, parent: Ptr, why: Ptr) -> I32:
+    let alg: I32 = chain_alg(child)
+    when alg == 0:
+        return chain_why(why, CHAIN_WHY_ALG, CR_ERR_DER)
+    when alg == -1:
+        return chain_why(why, CHAIN_WHY_ALG, CR_ERR_DER)
+    when alg == -2:
+        return chain_why(why, CHAIN_WHY_UNSUP, CR_ERR_X509)
+    let key: Ptr = hub_x509_pubkey_rsa(parent)
+    when key == null:
+        return chain_why(why, CHAIN_WHY_SPKI, CR_ERR_AUTH)
+    let cc: X509
+    ptr_memcpy(&cc as Ptr, child, X509_SIZE as U64)
+    let dg: Ptr = ptr_calloc(1, 64 as U64)
+    when dg == null:
+        hub_rsa_pub_free(key)
+        return CR_ERR_TABLE
+    # tbs_off/tbs_len 含 TL 头（hub_x509 判据 12）：被签的就是 TBSCertificate 的完整 DER 编码，
+    # 少了那几字节头 = 每一张真证书都为什么是 SIG。
+    let rc: I32 = hub_sha2_oneshot(alg as U8, ptr_add(cc.der, cc.tbs_off), cc.tbs_len, dg)
+    when rc != 0:
+        ptr_free(dg)
+        hub_rsa_pub_free(key)
+        return chain_why(why, CHAIN_WHY_SIG, rc)
+    rc = hub_rsa_verify(key, alg as U8, dg, ptr_add(cc.der, cc.sig_off), cc.sig_len)
+    ptr_free(dg)
+    hub_rsa_pub_free(key)
+    when rc != 0:
+        return chain_why(why, CHAIN_WHY_SIG, CR_ERR_AUTH)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、做父的一张该干什么（判据 5/6/8 + 有效期由调用方统一判）
+#     x 是视图；idx 是它在链上的位置（锚不在链里时传 n，锚就是链末那张时传 n-1）
+# ----------------------------------------------------------------
+fn chain_parent_ok(x: Ptr, idx: I32, why: Ptr) -> I32:
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    when c.version != 3:
+        return chain_why(why, CHAIN_WHY_VERSION, CR_ERR_AUTH)
+    let pl: I32 = -1
+    let ca: I32 = chain_bc(x, &pl as Ptr)
+    when ca == -1:
+        return chain_why(why, CHAIN_WHY_NOTCA, CR_ERR_AUTH)
+    when ca == -2:
+        return chain_why(why, CHAIN_WHY_NOTCA, CR_ERR_DER)
+    when ca == 0:
+        return chain_why(why, CHAIN_WHY_NOTCA, CR_ERR_AUTH)
+    when pl >= 0:
+        when idx - 1 > pl:
+            return chain_why(why, CHAIN_WHY_PATHLEN, CR_ERR_AUTH)
+    # 判据 6：KU 缺失 = 不判（-1 放行）；在而不含 keyCertSign = 拒（0）；读不出来 = 结构错（-2）
+    let ku: I32 = chain_bitset(x, X509_OID_KU, 5)
+    when ku == 0:
+        return chain_why(why, CHAIN_WHY_KU, CR_ERR_AUTH)
+    when ku == -2:
+        return chain_why(why, CHAIN_WHY_KU, CR_ERR_DER)
+    return 0
+
+fn chain_period(x: Ptr, now: I64, why: Ptr) -> I32:
+    let c: X509
+    ptr_memcpy(&c as Ptr, x, X509_SIZE as U64)
+    when now < c.nb:
+        return chain_why(why, CHAIN_WHY_PERIOD_NB, CR_ERR_AUTH)
+    when now > c.na:
+        return chain_why(why, CHAIN_WHY_PERIOD_NA, CR_ERR_AUTH)
+    return 0
+
+# ----------------------------------------------------------------
+# 六、判决
+# ----------------------------------------------------------------
+fn hub_chain_verify(c: Ptr, trust: Ptr, now: I64, host: Ptr, host_len: I32, why: Ptr) -> I32:
+    when c == null || trust == null || host == null || host_len <= 0:
+        return chain_why(why, CHAIN_WHY_ARG, CR_ERR_ARG)
+    let n: I32 = ptr_read_i32(c)
+    when n <= 0 || n > CHAIN_MAX:
+        return chain_why(why, CHAIN_WHY_ARG, CR_ERR_ARG)
+    when why != null:
+        ptr_write_i32(why, CHAIN_WHY_NONE)
+    # 判据 7：链上每张（含叶子）都要在有效期内；判据 8/5 由 chain_parent_ok 负责
+    # rc 在几个 loop 之间延续，所以**必须在循环外声明**（loop 体内的 let 出不了那个体）
+    let rc: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        rc = chain_period(hub_chain_cert(c, i), now, why)
+        when rc != 0:
+            return rc
+        i = i + 1
+    # 逐张走到锚：前 n-1 张的父是**下一张**（顺序由调用方给，本层不搜索）
+    i = 0
+    loop:
+        when i >= n - 1:
+            break
+        let cur: Ptr = hub_chain_cert(c, i)
+        let par: Ptr = hub_chain_cert(c, i + 1)
+        let a: X509
+        let b: X509
+        ptr_memcpy(&a as Ptr, cur, X509_SIZE as U64)
+        ptr_memcpy(&b as Ptr, par, X509_SIZE as U64)
+        when hub_x509_bytes_eq(a.der, a.iss_off, a.iss_len, b.der, b.sub_off, b.sub_len) == 0:
+            return chain_why(why, CHAIN_WHY_LINK, CR_ERR_AUTH)
+        rc = chain_parent_ok(par, i + 1, why)
+        when rc != 0:
+            return rc
+        rc = chain_sig_ok(cur, par, why)
+        when rc != 0:
+            return rc
+        i = i + 1
+    # 判据 4：链末那张必须由某张锚签发；锚自己也要过期与 CA 两道
+    let last: Ptr = hub_chain_cert(c, n - 1)
+    let llen: I32 = 0
+    let lder: Ptr = hub_chain_der(c, n - 1, &llen as Ptr)
+    let k: I32 = hub_trust_find_issuer(trust, last)
+    # 判据 4 的第三种形状：链末那张**自己就在锚表里**（同一串字节直接进表，非自签的中间
+    # 证书也行 —— 直接信一张中间 CA 是 pinning 的常见做法）。它不由谁签发，信的就是这串字节
+    # 本身，所以那一次验签必须**跳过**：拿它自己的公钥验它自己的签名只会得到 -85/6，
+    # 而那恰恰是「锚在表里」这种配置下唯一可能的结果。过期与 CA 两道照判。
+    let inchain: I32 = 0
+    when k < 0 && lder != null:
+        k = hub_trust_find_der(trust, lder, llen)
+        when k >= 0:
+            inchain = 1
+    when k < 0:
+        return chain_why(why, CHAIN_WHY_ANCHOR, CR_ERR_AUTH)
+    let alen: I32 = 0
+    let ader: Ptr = hub_trust_der(trust, k, &alen as Ptr)
+    when ader == null:
+        return chain_why(why, CHAIN_WHY_ANCHOR, CR_ERR_AUTH)
+    let ax: X509
+    rc = hub_x509_parse(ader, alen, &ax as Ptr)
+    when rc != 0:
+        return chain_why(why, CHAIN_WHY_ANCHOR, rc)
+    rc = chain_period(&ax as Ptr, now, why)
+    when rc != 0:
+        return rc
+    # 判据 4 的第二种形状：锚**就在链里**（服务器把 root 也发下来）。那张的 pathlen 要按它在
+    # 链上的真实位置算（n-1），按 n 算等于凭空多给它一层，症状是「多塞一张 root 反而放过了
+    # 一张越界的中间证书」。字节全等就够了：判据 3 已经规定名字不做规范化。
+    let aidx: I32 = n
+    when inchain == 1:
+        aidx = n - 1
+    else:
+        when lder != null && alen == llen:
+            when hub_x509_bytes_eq(ader, 0, alen, lder, 0, llen) == 1:
+                aidx = n - 1
+    rc = chain_parent_ok(&ax as Ptr, aidx, why)
+    when rc != 0:
+        return rc
+    when inchain == 0:
+        rc = chain_sig_ok(last, &ax as Ptr, why)
+        when rc != 0:
+            return rc
+    # 叶子：digitalSignature（判据 6）+ 主机名（判据 11：与 SIG 同码）
+    let lf: Ptr = hub_chain_cert(c, 0)
+    let ku: I32 = chain_bitset(lf, X509_OID_KU, 0)
+    when ku == 0:
+        return chain_why(why, CHAIN_WHY_KU, CR_ERR_AUTH)
+    when ku == -2:
+        return chain_why(why, CHAIN_WHY_KU, CR_ERR_DER)
+    ku = chain_ecu_server(lf)
+    when ku == 0:
+        return chain_why(why, CHAIN_WHY_EKU, CR_ERR_AUTH)
+    when ku == -2:
+        return chain_why(why, CHAIN_WHY_EKU, CR_ERR_DER)
+    let ok: I32 = 0
+    rc = hub_host_verify(lf, host, host_len, &ok as Ptr)
+    when rc != 0:
+        return rc
+    when ok != 1:
+        return chain_why(why, CHAIN_WHY_HOST, CR_ERR_AUTH)
+    return 0
