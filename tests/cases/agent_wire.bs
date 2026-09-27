@@ -1,0 +1,480 @@
+# ================================================================
+# @title: agent_wire 门禁 — HTTP 报文层的三种收满形状与 chunked 分帧
+# @layer: tests
+# @description: 把 llm_wire 的判决逐条钉住：Content-Length / EOF / chunked 三种形状的选边、TE 与 CL 同时出现时以 TE 为准、Transfer-Encoding 只接唯一一型 chunked、分帧的十六进制位宽/CRLF/终止块/trailer/2MB 上限各一道形、**滴喂**（每次 1~11 字节）证明游标既不提前收满也不重来一遍、以及两万个块推出来的体量档（游标一丢就超时）
+# @related: L6-app/agent/llm/llm_wire.bs, L6-app/agent/llm/transport_http.bs, L6-app/agent/llm/transport_https.bs, L2-structure/hub_slice.bs
+# @ai_keywords: http, chunked, transfer-encoding, content-length, 分帧, 游标, 滴喂, 门禁, agent, wire
+# @usage: bash tests/run.sh agent_wire
+# @complexity: high
+# ================================================================
+#
+# 为什么这张考卷不经过 socket：分帧的输入是「一串字节」，而 socket 只会把这一串切成片送来。
+# 真端点（ModelScope 一类）对 stream=false 的请求照样回 chunked，所以 chunked 不是可选支持，
+# 是**主路径**；主路径的每一条畸形臂都必须能在这里逐格点名 —— 走真端点只能碰到恰好那一条。
+#
+# 四组判据各钉一件事：
+#   1) **选边**：CL / EOF / chunked 三种形状由头部决定，且 TE 优先于 CL（RFC 7230 §3.3.2）。
+#      少了「TE+CL 同现」这一格，实现里「先看 CL 还是先看 TE」就没人管，症状是提前收手或永不等满。
+#   2) **形**：分帧的每一道（十六进制、块尾 CRLF、终止块、trailer 空行）各有一格畸形，
+#      另有位宽闸（15 位十六进制）与上限闸（2MB）各一格 —— 上限必须在**分配之前**落下。
+#      少一格，那一处就成了「默认接受」—— 半截内容会被当成完整响应交给模型。
+#   3) **滴喂**：同一段字节每次喂 1 / 2 / 3 / 7 / 11 个，`llm_wire_complete` 必须在**最后一个字节**
+#      才宣布收满，且结算出的内容与一次喂完时完全一致。这一组同时钉住两件相反的事：
+#      不提前判满（否则丢尾），也不每轮从头重扫（否则游标一丢就是 O(n²)）。
+#      `g_fed` 记的正是「判决落下时体内已有几个字节」—— 它就是这两头的刻度。
+#   4) **体量**：两万个 1 字节块。光有第 3 组还不够 —— 「慢」在十七个字节上看不出来，
+#      于是这里把同一台程序推到 120005 字节：游标一丢，重走一轮的代价按块数平方地长
+#      （约 4 亿步），30 秒门禁直接超时。把「看不见的退化」变成「响的那一格」，是这一组的全部理由。
+#
+# 头部被拒的四格只判「码 / 细分 / 诊断串 / **边界未定位**」，不判 mode：mode 的初值是 LEN，
+# 一条连头都没定位的响应根本没有形状可言，把那个无意义初值钉成契约反而挡住将来的改法。
+#
+# 出题侧一律**不拼串**：响应由三段字面量原地喂进累加器（长头与体量那一档才现造字节），
+# 因为 hub_format 的产物住 arena、`+` 在串上不存在，而拼串方案会让每一格的**长度**
+# 变成运行时才知道的数 —— 判据里写「12 字节」比写「cat 出来的那条串」好核。
+#
+# 绊线：`AW_UNITS` 是判线数（删一行等于降覆盖，同 tls_handshake 的口径）。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_wire.bs"
+
+const AW_UNITS: I32 = 164
+const AW_STEP_ALL: I32 = 0            # step<=0 = 一次喂完
+
+let fails: I32 = 0
+let units: I32 = 0
+let g_body: Ptr = 0 as Ptr            # 最近一次结算交出的串（成功=体，失败=诊断）
+let g_mode: I32 = -9
+let g_why: I32 = -9
+let g_fed: I32 = -9                   # 判决落下时，体内已喂进多少字节
+
+# 响应 = 三段拼起来的一串字节（第 3 段常为空）；不落地成中间串，直接按需喂进累加器
+let p_a: Ptr = 0 as Ptr
+let p_b: Ptr = 0 as Ptr
+let p_c: Ptr = 0 as Ptr
+let p_al: I32 = 0
+let p_bl: I32 = 0
+let p_cl: I32 = 0
+
+fn byte_at(idx: I32) -> I32:
+    when idx < p_al:
+        return ptr_read_u8(ptr_add(p_a, idx)) as I32
+    let j: I32 = idx - p_al
+    when j < p_bl:
+        return ptr_read_u8(ptr_add(p_b, j)) as I32
+    return ptr_read_u8(ptr_add(p_c, j - p_bl)) as I32
+
+# ----------------------------------------------------------------
+# 〇、工具：把一段完整响应交给报文层走完全程
+# ----------------------------------------------------------------
+
+# 按 step 滴喂（step<=0 = 一次喂完），回结算判决码；体/形状/游标留在 g_* 里。
+# 这里跑的就是两条传输行共用的那一条程序：读环那侧只比它多一个 fd。
+fn feed(a: Ptr, b: Ptr, c: Ptr, step: I32) -> I32:
+    p_a = a
+    p_b = b
+    p_c = c
+    p_al = hub_strlen(a)
+    p_bl = hub_strlen(b)
+    p_cl = hub_strlen(c)
+    when g_body != 0:
+        tool_heap_free(g_body)
+    g_body = 0 as Ptr
+    g_mode = -9
+    g_why = -9
+    g_fed = -9
+    let raw: HubSlice = slice_create(1 as U8, 1024)
+    let slot: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    let r: Ptr = ptr_calloc(1 as U64, LLM_WIRE_RESP_SIZE as U64)
+    let out: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    llm_wire_resp_init(r)
+    let total: I32 = p_al + p_bl + p_cl
+    let i: I32 = 0
+    let rc: I32 = 0
+    loop:
+        when i >= total:
+            break
+        let n: I32 = step
+        when n <= 0 || i + n > total:
+            n = total - i
+        wire_put(raw, i, n)
+        i = i + n
+        when llm_wire_headed(r) == false:
+            when llm_wire_scan_head(raw, r, slot) < 0:
+                break                         # 头部畸形：不再喂，诊断就是这一刀的判决
+        else:
+            when llm_wire_complete(raw, r) != 0:
+                break                         # 收满或分帧判死：都停在这里
+    let v: LlmWireResp = *(r as *LlmWireResp)
+    g_mode = v.mode
+    g_why = v.why
+    when v.hend >= 0:
+        g_fed = slice_len(raw) - v.hend
+    when llm_wire_headed(r) == false:
+        rc = llm_wire_head_diag(raw, r, out)
+    else:
+        rc = llm_wire_settle(raw, r, out)
+    g_body = *(out as *Ptr)
+    ptr_free(slot)
+    ptr_free(r)
+    ptr_free(out)
+    slice_free(raw)
+    return rc
+
+fn wire_put(dst: HubSlice, from: I32, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(dst, byte_at(from + i))
+        i = i + 1
+    return
+
+fn ask(a: Ptr, b: Ptr) -> I32:
+    return feed(a, b, "" as Ptr, AW_STEP_ALL)
+
+fn eqc(a: Ptr, b: Ptr) -> I32:
+    when a == 0 || b == 0:
+        return 0
+    let i: I32 = 0
+    loop:
+        when ptr_read_u8(ptr_add(a, i)) != ptr_read_u8(ptr_add(b, i)):
+            return 0
+        when ptr_read_u8(ptr_add(a, i)) == 0:
+            return 1
+        i = i + 1
+    return 0
+
+fn pad(n: I32, byte: I32) -> Ptr:
+    let p: Ptr = tool_heap_zero(n + 1)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(p, i), byte as U8)
+        i = i + 1
+    return p
+
+# 造一段真的走了分帧的大响应：n 个块 + 终止块。
+# 长度与解出量都由生成器自己数出来（`g_made` / `g_want`），不靠我手算 —— 手算的数错了，
+# 考卷会红在无关的那一格；数出来的数错在生成器本身，两格一起红，一眼看得见。
+let g_made: I32 = 0
+let g_want: I32 = 0
+
+fn mkbody(n: I32) -> Ptr:
+    # 每块只有 1 字节：块数 = 字节数/6，于是「每轮从头重走」的代价按**块数**平方地长出来。
+    # 若这里用 4KB 的大块，重走一轮只要 25 步，O(n²) 与 O(n) 在门禁里根本分不开。
+    let p: Ptr = tool_heap_zero(n * 6 + 5)
+    let w: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        ptr_memcpy(ptr_add(p, w), "1\r\nx\r\n" as Ptr, 6 as U64)
+        w = w + 6
+        k = k + 1
+    ptr_memcpy(ptr_add(p, w), "0\r\n\r\n" as Ptr, 5 as U64)
+    g_made = w + 5
+    g_want = n
+    return p
+
+# ----------------------------------------------------------------
+# 一、断言原语：每格**恒出一行**（rc/got、want、ok），所以 golden 文件本身就是覆盖名册 ——
+#     删一格等于改 golden，绊线 AW_UNITS 只是第二道闸。红的时候点名即可。
+# ----------------------------------------------------------------
+
+fn yes(c: Bool) -> I32:
+    when c:
+        return 1
+    return 0
+
+fn u(name: Ptr, ok: I32):
+    units = units + 1
+    let k: I32 = yes(ok as Bool)
+    hub_println(hub_format("%s rc=%d want=1 ok=%d" as Ptr, name, k, k) as Ptr)
+    when k == 0:
+        fails = fails + 1
+    return
+
+fn code(name: Ptr, got: I32, want: I32):
+    units = units + 1
+    let k: I32 = yes(got == want)
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, name, got, want, k) as Ptr)
+    when k == 0:
+        fails = fails + 1
+    return
+
+fn bodyis(name: Ptr, want: Ptr):
+    units = units + 1
+    let k: I32 = eqc(g_body, want)
+    hub_println(hub_format("%s rc=%d want=1 ok=%d" as Ptr, name, k, k) as Ptr)
+    when k == 0:
+        fails = fails + 1
+        hub_println(hub_format("   实得 [%s]" as Ptr, g_body) as Ptr)
+    return
+
+fn shape(name: Ptr, mode: I32, why: I32):
+    code(hub_format("%s.mode" as Ptr, name) as Ptr, g_mode, mode)
+    code(hub_format("%s.why" as Ptr, name) as Ptr, g_why, why)
+    return
+
+# 一格的完整口径：判决码 + 形状 + 交出的串。三件都记一笔，红在哪一件一目了然。
+fn verdict(name: Ptr, rc: I32, want_rc: I32, mode: I32, why: I32, want_body: Ptr):
+    code(name, rc, want_rc)
+    shape(name, mode, why)
+    bodyis(hub_format("%s.txt" as Ptr, name) as Ptr, want_body)
+    return
+
+# 头部被拒的四格：码 / 细分 / 诊断串，加上**边界未定位**这一格（`g_fed` 只在 hend 定位后才非 -9）。
+# 这里不判 mode：mode 的初值是 LEN，而一条没定位到头部的响应根本没有形状可言 ——
+# 判它是「0」等于把实现里的一个无意义初值钉成契约，判它是别的值又无处可取。
+fn badhead(name: Ptr, rc: I32, want_rc: I32, why: I32, want_body: Ptr):
+    code(name, rc, want_rc)
+    code(hub_format("%s.nohead" as Ptr, name) as Ptr, g_fed, -9)
+    code(hub_format("%s.why" as Ptr, name) as Ptr, g_why, why)
+    bodyis(hub_format("%s.txt" as Ptr, name) as Ptr, want_body)
+    return
+
+# ----------------------------------------------------------------
+# 二、出题面：头部字面量。每一格的长度都由这段字面量自己数出来，不借常量。
+# ----------------------------------------------------------------
+
+const AW_H_LEN: Ptr      = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n"
+const AW_H_LEN0: Ptr     = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+const AW_H_LEN7: Ptr     = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n"
+const AW_H_EOF: Ptr      = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+const AW_H_CK: Ptr       = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+const AW_H_CKLEN: Ptr    = "HTTP/1.1 200 OK\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n"
+const AW_H_404: Ptr      = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\n"
+const AW_H_500CK: Ptr    = "HTTP/1.1 500 Server Error\r\nTransfer-Encoding: chunked\r\n\r\n"
+const AW_H_BADST: Ptr    = "HTTP/1.1 abc OK\r\nContent-Length: 2\r\n\r\n"
+const AW_H_TE2: Ptr      = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+const AW_H_TEGZ: Ptr     = "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+const AW_H_TEZG: Ptr     = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n"
+const AW_H_TEID: Ptr     = "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n"
+const AW_H_TECI: Ptr     = "HTTP/1.1 200 OK\r\nTRANSFER-ENCODING: CHUNKED\r\n\r\n"
+const AW_H_TEWS: Ptr     = "HTTP/1.1 200 OK\r\nTransfer-Encoding:   chunked  \r\n\r\n"
+const AW_H_START: Ptr    = "HTTP/1.1 200 OK\r\nX: "
+
+const AW_DIAG_TE: Ptr    = "上游的 Transfer-Encoding 不是唯一那行 chunked（复合编码或重复头），本层不猜它的意思"
+const AW_DIAG_SHORT: Ptr = "上游在终止块之前断开：已解码 0 字节，分帧未走完"
+const AW_DIAG_BAD: Ptr   = "chunked 分帧畸形：十六进制尺寸或块尾 CRLF 不符（推进到 0 字节）"
+const AW_DIAG_CAP: Ptr   = "chunked 解码后的总长超过 2MB 上限，已放弃"
+const AW_DIAG_LONG: Ptr  = "chunked 分帧越界：尺寸行或 trailer 过长（推进到 0 字节）"
+const AW_DIAG_HEAD: Ptr  = "响应头超过 64KB 仍未见结束空行，已放弃"
+const AW_DIAG_EMPTY: Ptr = "上游响应体为空，模型没东西可续"
+
+# ----------------------------------------------------------------
+# 三、选边：Content-Length / EOF / chunked 三种形状与彼此的边界
+# ----------------------------------------------------------------
+
+fn forms():
+    let rc: I32 = ask(AW_H_LEN, "ab" as Ptr)
+    verdict("form.len", rc, 0, LLM_WIRE_MODE_LEN, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+    code("form.len.fed", g_fed, 2)
+
+    rc = ask(AW_H_EOF, "ab" as Ptr)
+    verdict("form.eof", rc, 0, LLM_WIRE_MODE_EOF, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+
+    rc = ask(AW_H_CK, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    verdict("form.chunk", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+    code("form.chunk.fed", g_fed, 12)
+
+    # RFC 7230 §3.3.2：TE 与 CL 同现以 TE 为准。99 这个数故意比实际体长大得多 ——
+    # 「先看 CL」的实现会永远等不满，症状是一条正常响应被判成上游断开。
+    rc = ask(AW_H_CKLEN, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    verdict("form.te-wins", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+
+    # 定长形的体恰等于声明长度：多出来的字节属于下一个响应，不许混进来
+    rc = ask(AW_H_LEN, "abZZZ" as Ptr)
+    code("form.clamp.rc", rc, 0)
+    code("form.clamp.mode", g_mode, LLM_WIRE_MODE_LEN)
+    bodyis("form.clamp", "ab" as Ptr)
+
+    rc = ask(AW_H_LEN7, "ab" as Ptr)
+    code("form.short.rc", rc, LLM_ERR_PARSE)
+    code("form.short.mode", g_mode, LLM_WIRE_MODE_LEN)
+    bodyis("form.short", "上游在声明长度前断开：已收 2 字节，声明 7 字节" as Ptr)
+
+    rc = ask(AW_H_LEN0, "x" as Ptr)
+    code("form.empty.rc", rc, LLM_ERR_EMPTY)
+    bodyis("form.empty", AW_DIAG_EMPTY)
+
+    rc = ask(AW_H_EOF, "" as Ptr)
+    code("form.eof-empty.rc", rc, LLM_ERR_EMPTY)
+    code("form.eof-empty.mode", g_mode, LLM_WIRE_MODE_EOF)
+    bodyis("form.eof-empty", AW_DIAG_EMPTY)
+
+    rc = ask(AW_H_404, "not found" as Ptr)
+    verdict("form.404", rc, LLM_ERR_EXCHANGE, LLM_WIRE_MODE_LEN, LLM_WIRE_WHY_NONE,
+            "上游返回 HTTP 404：not found" as Ptr)
+
+    rc = ask(AW_H_BADST, "ab" as Ptr)
+    badhead("form.badstatus", rc, LLM_ERR_PARSE, LLM_WIRE_WHY_STATUS, "上游响应状态行不可解析" as Ptr)
+    return
+
+# ----------------------------------------------------------------
+# 四、Transfer-Encoding 只接唯一那一型 chunked
+# ----------------------------------------------------------------
+
+fn te_shapes():
+    let rc: I32 = ask(AW_H_TE2, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    badhead("te.dup", rc, LLM_ERR_PARSE, LLM_WIRE_WHY_TE, AW_DIAG_TE)
+
+    rc = ask(AW_H_TEGZ, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    badhead("te.gzip-first", rc, LLM_ERR_PARSE, LLM_WIRE_WHY_TE, AW_DIAG_TE)
+
+    rc = ask(AW_H_TEZG, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    badhead("te.gzip-after", rc, LLM_ERR_PARSE, LLM_WIRE_WHY_TE, AW_DIAG_TE)
+
+    rc = ask(AW_H_TEID, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    badhead("te.identity", rc, LLM_ERR_PARSE, LLM_WIRE_WHY_TE, AW_DIAG_TE)
+
+    rc = ask(AW_H_TECI, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    verdict("te.case", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+
+    rc = ask(AW_H_TEWS, "2\r\nab\r\n0\r\n\r\n" as Ptr)
+    verdict("te.space", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+
+    # 头部长到不见结束空行：既不当它是头，也不当它是体（这一格钉住 64KB 那道闸）
+    rc = feed(AW_H_START, pad(70000, 97), "" as Ptr, AW_STEP_ALL)
+    badhead("head.toolong", rc, LLM_ERR_PARSE, LLM_WIRE_WHY_HEADTOOLONG, AW_DIAG_HEAD)
+    return
+
+# ----------------------------------------------------------------
+# 五、chunked 分帧：每一道形各有一格畸形，走满与断开各有一格
+#     这些格全走 scan→complete→settle 的真实全程，所以「判收满」与「解得出字节」不会分家。
+# ----------------------------------------------------------------
+
+fn chunks():
+    let rc: I32 = ask(AW_H_CK, "1\r\na\r\n1\r\nb\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.two", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+    code("ck.two.fed", g_fed, 17)
+
+    rc = ask(AW_H_CK, "A\r\nhelloworld\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.hex-upper", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "helloworld" as Ptr)
+    code("ck.hex-upper.fed", g_fed, 20)
+
+    rc = ask(AW_H_CK, "a\r\nhelloworld\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.hex-lower", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "helloworld" as Ptr)
+
+    rc = ask(AW_H_CK, "2;x=1\r\nab\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.ext", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+    code("ck.ext.fed", g_fed, 16)
+
+    rc = ask(AW_H_CK, "2\r\nab\r\n0\r\nX-t: 1\r\n\r\n" as Ptr)
+    verdict("ck.trailer", rc, 0, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, "ab" as Ptr)
+    code("ck.trailer.fed", g_fed, 20)
+
+    # 只有终止块：帧形合法，但一个字节也没有 —— 空体先于状态码判，与定长形同一个顺序
+    rc = ask(AW_H_CK, "0\r\n\r\n" as Ptr)
+    verdict("ck.zero", rc, LLM_ERR_EMPTY, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_EMPTY)
+
+    # 非 2xx 叠加 chunked：诊断里的响应体前段取的是**解码后**的字节，不是线上帧
+    rc = ask(AW_H_500CK, "3\r\nbad\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.500", rc, LLM_ERR_EXCHANGE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE,
+            "上游返回 HTTP 500：bad" as Ptr)
+
+    rc = ask(AW_H_CK, "z\r\nab\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.badhex", rc, LLM_ERR_PARSE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_BAD)
+
+    # 尺寸行 16 位：十六进制位数不设闸，下一个数就能大到本机装不下（分配先于判决）
+    rc = ask(AW_H_CK, "0000000000000002\r\nab\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.hexdigits", rc, LLM_ERR_PARSE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_BAD)
+
+    rc = ask(AW_H_CK, "2\r\nabcd\r\n0\r\n\r\n" as Ptr)
+    verdict("ck.nocr", rc, LLM_ERR_PARSE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_BAD)
+
+    # 声明 2MB+1 却只有几个字节：OVERCAP 必须在**分配之前**落下
+    rc = ask(AW_H_CK, "200001\r\nx" as Ptr)
+    verdict("ck.overcap", rc, LLM_ERR_EXCHANGE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_CAP)
+
+    # 声明长度大于剩余：MORE 一路走到 EOF，诊断报的是「已提交几个字节」——
+    # 半块不算提交，所以这里必须是 0（把残块吐出来就是拿脏字节喂模型）
+    rc = ask(AW_H_CK, "9\r\nabc\r\n" as Ptr)
+    verdict("ck.eof-mid", rc, LLM_ERR_PARSE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_SHORT)
+
+    rc = ask(AW_H_CK, "2\r\nab\r\n" as Ptr)
+    verdict("ck.eof-after-chunk", rc, LLM_ERR_PARSE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE,
+            "上游在终止块之前断开：已解码 2 字节，分帧未走完" as Ptr)
+
+    rc = feed(AW_H_CK, pad(2000, 97), "\r\n0\r\n\r\n" as Ptr, AW_STEP_ALL)
+    verdict("ck.line-long", rc, LLM_ERR_PARSE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_LONG)
+
+    rc = feed(AW_H_CK, "0\r\n" as Ptr, pad(4096, 97), AW_STEP_ALL)
+    verdict("ck.trailer-long", rc, LLM_ERR_PARSE, LLM_WIRE_MODE_CHUNK, LLM_WIRE_WHY_NONE, AW_DIAG_LONG)
+    return
+
+# ----------------------------------------------------------------
+# 六、滴喂：同一段字节每次喂 n 个，判决只许落在最后一个字节上
+#     这一组同时钉住两件相反的事 —— 不提前判满（丢尾），不每轮从头重扫（O(n²)）。
+# ----------------------------------------------------------------
+
+fn drip(name: Ptr, head: Ptr, body: Ptr, step: I32, want_body: Ptr, want_fed: I32):
+    let rc: I32 = feed(head, body, "" as Ptr, step)
+    code(hub_format("%s/%d.rc" as Ptr, name, step) as Ptr, rc, 0)
+    bodyis(hub_format("%s/%d.txt" as Ptr, name, step) as Ptr, want_body)
+    code(hub_format("%s/%d.fed" as Ptr, name, step) as Ptr, g_fed, want_fed)
+    return
+
+fn drips():
+    drip("drip.chunk", AW_H_CK, "1\r\na\r\n1\r\nb\r\n0\r\n\r\n" as Ptr, 1, "ab" as Ptr, 17)
+    drip("drip.chunk", AW_H_CK, "1\r\na\r\n1\r\nb\r\n0\r\n\r\n" as Ptr, 2, "ab" as Ptr, 17)
+    drip("drip.chunk", AW_H_CK, "1\r\na\r\n1\r\nb\r\n0\r\n\r\n" as Ptr, 7, "ab" as Ptr, 17)
+    drip("drip.chunk", AW_H_CK, "1\r\na\r\n1\r\nb\r\n0\r\n\r\n" as Ptr, 11, "ab" as Ptr, 17)
+    drip("drip.chunk", AW_H_CK, "A\r\nhelloworld\r\n0\r\n\r\n" as Ptr, 3, "helloworld" as Ptr, 20)
+    drip("drip.trailer", AW_H_CK, "2\r\nab\r\n0\r\nX-t: 1\r\n\r\n" as Ptr, 1, "ab" as Ptr, 20)
+    drip("drip.len", AW_H_LEN, "ab" as Ptr, 1, "ab" as Ptr, 2)
+    drip("drip.eof", AW_H_EOF, "ab" as Ptr, 1, "ab" as Ptr, 2)
+    return
+
+# ----------------------------------------------------------------
+# 七、体量：两万个 1 字节块，一次喂完 / 逐字节滴喂 / 每 4KB 一块
+#     这一组是把「每轮从头重走」从**慢**变成**红**的那一手：游标一丢，重走一轮的代价
+#     按块数平方地长（2 万块 ≈ 4 亿步），30 秒门禁直接超时；正常实现只走一遍。
+# ----------------------------------------------------------------
+
+fn volume():
+    let big: Ptr = mkbody(20000)
+    when g_want != 20000 || g_made != 120005:
+        hub_println(hub_format("!! 生成器自身不符：made=%d want=%d" as Ptr, g_made, g_want) as Ptr)
+    let rc: I32 = feed(AW_H_CK, big, "" as Ptr, AW_STEP_ALL)
+    code("vol.once.rc", rc, 0)
+    code("vol.once.mode", g_mode, LLM_WIRE_MODE_CHUNK)
+    code("vol.once.fed", g_fed, g_made)
+    code("vol.once.len", hub_strlen(g_body), g_want)
+
+    rc = feed(AW_H_CK, big, "" as Ptr, 1)
+    code("vol.drip.rc", rc, 0)
+    code("vol.drip.fed", g_fed, g_made)
+    code("vol.drip.len", hub_strlen(g_body), g_want)
+    code("vol.drip.eq", eqc(g_body, pad(g_want, 120)), 1)
+
+    rc = feed(AW_H_CK, big, "" as Ptr, 4096)
+    code("vol.unit.rc", rc, 0)
+    code("vol.unit.fed", g_fed, g_made)
+    code("vol.unit.len", hub_strlen(g_body), g_want)
+    return
+
+# ----------------------------------------------------------------
+# 八、驱动
+# ----------------------------------------------------------------
+
+fn main() -> I32:
+    forms()
+    te_shapes()
+    chunks()
+    drips()
+    volume()
+    when units != AW_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, AW_UNITS) as Ptr)
+    code("aw.units", yes(units == AW_UNITS), 1)
+    when g_body != 0:
+        tool_heap_free(g_body)
+    hub_println(hub_format("== wire 门禁完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails

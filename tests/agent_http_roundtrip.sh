@@ -22,6 +22,10 @@ CALL = {"choices": [{"message": {"role": "assistant", "content": None, "tool_cal
     "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 15, "completion_tokens": 12}}
 DONE = {"choices": [{"message": {"role": "assistant", "content": "已完成"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 20, "completion_tokens": 3}}
+# 这一份只由 **chunked** 那一档回：真端点（ModelScope 一类）对 stream=false 照样回分帧，
+# 所以两行传输必须各自在真 socket 上走一遍同一台分帧机，而不只在离线考卷里。
+CHUNKED = {"choices": [{"message": {"role": "assistant", "content": "分帧完成"}, "finish_reason": "stop"}],
+           "usage": {"prompt_tokens": 21, "completion_tokens": 4}}
 
 
 class H(BaseHTTPRequestHandler):
@@ -34,6 +38,9 @@ class H(BaseHTTPRequestHandler):
         if not isinstance(req.get("messages"), list):
             self.reply(400, {"error": {"message": "messages missing"}})
             return
+        if "CHUNK" in json.dumps(req, ensure_ascii=False):
+            self.reply_chunked(200, CHUNKED)
+            return
         has_tool = any(m.get("role") == "tool" for m in req["messages"])
         self.reply(200, DONE if has_tool else CALL)
 
@@ -44,6 +51,21 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def reply_chunked(self, code, obj):
+        # 37 字节一块：一次响应里就有好几帧 + trailer 块，走的是「多帧 + 收尾空行」那条最长的路
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        i = 0
+        while i < len(body):
+            piece = body[i:i + 37]
+            self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+            i += 37
+        self.wfile.write(b"0\r\nX-Mock-Trailer: 1\r\n\r\n")
+        self.close_connection = True
 
     def log_message(self, *a):
         pass
@@ -72,14 +94,15 @@ h1 args_keeps_spacing=1
 h2 err=0 finish=1 content=[已完成] calls_null=1
 h3 err=-53 diag_has_status=1
 h4 err=-52
-h5 count=0
+h5 chunked err=0 finish=1 content=[分帧完成] calls_null=1
+h6 count=0
 EXP_TEXT
 
 if [ $RC -ne 0 ]; then
     echo "FAIL 驱动退出码 $RC:"; cat "$GOT"; exit 1
 fi
 if diff -u "$EXP" "$GOT" > /dev/null; then
-    echo "agent_http_roundtrip: OK (6/6)"
+    echo "agent_http_roundtrip: OK (7/7)"
     exit 0
 fi
 echo "FAIL agent_http_roundtrip 输出不一致:"

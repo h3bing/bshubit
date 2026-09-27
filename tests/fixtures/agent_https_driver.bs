@@ -1,0 +1,149 @@
+# ================================================================
+# @title: agent_https_driver — 「https」传输行的联机驱动
+# @layer: tests
+# @category: test
+# @description: 经 tests/agent_https_roundtrip.sh 起的本地 TLS mock（127.0.0.1，自签 2048 位）跑握手→密封往返→回填→非 2xx→不受信证书→无信任库六条路径；不进 run.sh（门禁必须断网可重放），故放 fixtures 排除在交叉语料外
+# @related: L6-app/agent/llm/transport_https.bs, L6-app/agent/llm/llm_wire.bs, tests/agent_https_roundtrip.sh
+# @ai_keywords: 测试, https, tls, 握手, 信任库, 证书链, 降级, llm_chat
+# @usage: bash tests/agent_https_roundtrip.sh
+# @complexity: low
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/transport_https.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+
+# 凭据是一条红线上的道具：它必须**只**出现在请求头里。驱动把它打进每一句诊断的对照面 ——
+# 只要任何一行输出里含有它，门禁就红（脚本侧 grep 判）。
+const SECRET: Ptr = "Bearer SUPERSECRET-ONLY-IN-HEADER-9137"
+const GOOD_PORT = 18443
+const OTHER_PORT = 18444
+const DEAD_PORT = 18445
+
+fn has(hay: Ptr, needle: Ptr) -> I32:
+    when hay == 0:
+        return 0
+    when hub_text_find(hay, needle) >= 0:
+        return 1
+    return 0
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+# 档一：信任库根本装不出来。判据 1 的那一条臂 —— 没有锚就必须硬失败。
+# 端点故意指向**活着且会好好回答**的 18443：这一档要是回了 err=0，就等于悄悄降级到明文，
+# 而 mock 是 TLS-only 的，明文一条都收不到 —— 所以「失败 + 理由码 -161」就是那条红线本身。
+fn no_trust(bad_ca: Ptr) -> I32:
+    when llm_https_set_ca_bundle(bad_ca) != 0:
+        hub_println("t0 set-ca rc!=0" as Ptr)
+    llm_transport_https_init()
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_USER, "hi" as Ptr, 0 as Ptr)
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, GOOD_PORT, "/v1/chat/completions" as Ptr, SECRET)
+    let req: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log)
+    let r: Ptr = llm_chat(req)
+    hub_println(hub_format("t1 err=%d open_reason=%d" as Ptr, llm_response_err(r),
+                           llm_https_last_open_err()))
+    llm_response_free(r)
+    llm_request_free(req)
+    llm_endpoint_free(ep)
+    msg_log_free(log)
+    return 0
+
+# 档二：正常往返 + 复用 + 非 2xx + 不受信证书 + 注册表收口
+fn trust_ok(good_ca: Ptr) -> I32:
+    when llm_https_set_ca_bundle(good_ca) != 0:
+        hub_println("s0 set-ca rc!=0" as Ptr)
+    when llm_transport_https_init() != 0:
+        hub_println("s0 init rc!=0" as Ptr)
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_USER, "把 a.bs 写出来" as Ptr, 0 as Ptr)
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, GOOD_PORT, "/v1/chat/completions" as Ptr, SECRET)
+
+    let req1: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log)
+    let r1: Ptr = llm_chat(req1)
+    llm_request_free(req1)
+    let raw: Ptr = llm_response_tool_calls_raw(r1)
+    hub_println(hub_format("s1 err=%d finish=%d tok=%d call=%s name=%s" as Ptr,
+                           llm_response_err(r1), llm_response_finish(r1) as I32, llm_response_tokens(r1),
+                           llm_toolcall_id(llm_response_tool_calls(r1)),
+                           llm_toolcall_name(llm_response_tool_calls(r1))))
+    hub_println(hub_format("s1 args_keeps_spacing=%d" as Ptr,
+                           has(llm_toolcall_arguments(llm_response_tool_calls(r1)), "\"path\": \"a.bs\"" as Ptr)))
+    let na: Ptr = msg_log_push(log, MSG_ROLE_ASSISTANT, 0 as Ptr, 0 as Ptr)
+    msg_record_set_tool_calls(na, raw)
+    msg_log_push(log, MSG_ROLE_TOOL, "已写入 24 字节" as Ptr, llm_toolcall_id(llm_response_tool_calls(r1)))
+    llm_response_free(r1)
+
+    # 第二次调用：重新握手，但信任库只装过这一次（G_TRUST_RC 粘住）—— 判据 1 的「一次装载」
+    let req2: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log)
+    let r2: Ptr = llm_chat(req2)
+    llm_request_free(req2)
+    hub_println(hub_format("s2 err=%d finish=%d content=[%s] calls_null=%d" as Ptr,
+                           llm_response_err(r2), llm_response_finish(r2) as I32, llm_response_content(r2),
+                           yes(llm_response_tool_calls(r2) == 0)))
+    llm_response_free(r2)
+
+    # 非 2xx：TLS 里头的 404 仍然要给出状态码，诊断形状与 http 行同判
+    let e404: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, GOOD_PORT, "/nope" as Ptr, SECRET)
+    let req3: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, e404, log)
+    let r3: Ptr = llm_chat(req3)
+    llm_request_free(req3)
+    hub_println(hub_format("s3 err=%d diag_has_status=%d" as Ptr, llm_response_err(r3),
+                           has(llm_response_msg(r3), "404" as Ptr)))
+    llm_response_free(r3)
+    llm_endpoint_free(e404)
+
+    # 另一台服务器、另一张自签证书，不在这次的信任库里：链判决必须挡在应用数据之前
+    let eother: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, OTHER_PORT, "/v1/chat/completions" as Ptr, SECRET)
+    let req4: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, eother, log)
+    let r4: Ptr = llm_chat(req4)
+    llm_request_free(req4)
+    hub_println(hub_format("s4 err=%d chain_said=%d" as Ptr, llm_response_err(r4),
+                           has(llm_response_msg(r4), "信任锚" as Ptr)))
+    llm_response_free(r4)
+    llm_endpoint_free(eother)
+
+    # 端口没人听：与「不受信」不同码，处置才分得开
+    let edead: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, DEAD_PORT, "/v1/chat/completions" as Ptr, SECRET)
+    let req5: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, edead, log)
+    let r5: Ptr = llm_chat(req5)
+    llm_request_free(req5)
+    hub_println(hub_format("s5 err=%d open_reason=%d" as Ptr, llm_response_err(r5), llm_https_last_open_err()))
+    llm_response_free(r5)
+    llm_endpoint_free(edead)
+
+    # 分帧档：mock 见到 CHUNK 标记就回 Transfer-Encoding: chunked（多块 + trailer 收尾）。
+    # 明文档钉的是「一串字节」，这一档钉的是「同一串字节被 TLS 记录切成片」——
+    # 两档合起来才算把分帧机在两条传输行上各走了一遍。
+    msg_log_push(log, MSG_ROLE_USER, "CHUNK 再说一次" as Ptr, 0 as Ptr)
+    let req6: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log)
+    let r6: Ptr = llm_chat(req6)
+    llm_request_free(req6)
+    hub_println(hub_format("s6 chunked err=%d finish=%d content=[%s] calls_null=%d" as Ptr,
+                           llm_response_err(r6), llm_response_finish(r6) as I32, llm_response_content(r6),
+                           yes(llm_response_tool_calls(r6) == 0)))
+    llm_response_free(r6)
+
+    llm_endpoint_free(ep)
+    msg_log_free(log)
+    llm_transport_clear()
+    hub_println(hub_format("s7 count=%d" as Ptr, llm_transport_count()))
+    return 0
+
+fn main() -> I32:
+    let mode: Ptr = hub_getenv("S_MODE")
+    let ca: Ptr = hub_getenv("S_CA")
+    let bad: Ptr = hub_getenv("S_BAD_CA")
+    when ca == 0 || bad == 0:
+        hub_println("driver 需要 S_CA 与 S_BAD_CA 两个路径" as Ptr)
+        return 1
+    when mode != 0 && hub_text_find(mode, "notrust" as Ptr) >= 0:
+        return no_trust(bad)
+    return trust_ok(ca)

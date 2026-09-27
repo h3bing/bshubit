@@ -1,11 +1,13 @@
 # L6-app/agent —— 编程智能体子系统
 
-> **状态**：P0 设计收口（本文件是形状的唯一权威来源）
-> **上游**：`README.md` 总纲 §六风格规范 / §八扩展指引；`hub.md` §7.3
+> **状态**：P0～P7 已落地（§一～§十二），P8 界面投影仅定契约（§十三，**未开工**）
+> **上游**：`README.md` 总纲 §六风格规范 / §八扩展指引；`hub.md` §7.3；`AI编程范式.md` §七（agent 是核心）
+> **对偶**：[`../gui/README.md`](../gui/README.md)（客户端侧形状权威）—— 接缝只在 §十三 A2UI 一处
 > **约束来源**：`bootcompiler/lang_spec.clean.md`（语言规范）、`bug.md`（已知能力边界）
 
-本目录把「四动词空骨架」升级为可长期在线的**编程智能体**。本文只定形状与契约：
-视图布局、注册表行、错误码家族、磁盘 schema、内存纪律。函数体在 P1 起逐步填。
+本目录把「四动词空骨架」升级为可长期在线的**编程智能体**。本文是形状的唯一权威来源：
+视图布局、注册表行、错误码家族、磁盘 schema、内存纪律。P1～P7 的函数体已按本文落地
+（各节标 **已落地** 者为现状，标 **待落地** 者为契约）；§十三 是尚未开工的界面投影契约。
 
 ---
 
@@ -35,10 +37,26 @@ L6 智能体段原为 1200～1220，本次扩至 1200～1240：
 | 1235 | `HUB_HOST_PERM` | `HostPerm` | 新增（P4-2b） |
 | 1236 | `HUB_PROMPT_CTX` | `PromptCtx` | 新增（P5） |
 
-1237～1240 预留。**新段位一律要在 `core.bs` 的 `hub_type_is_valid` / `hub_type_name` 双表登记**，
+1237～1240 **本轮已分配给 A2UI 投影并全部落地**（§十三）：
+
+| 段位 | 常量 | 承载视图 | 状态 |
+|---|---|---|---|
+| 1237 | `HUB_UI_PAGE` | `UiPage` | 已落地（`ui_page.bs`，G2/G3/G4） |
+| 1238 | `HUB_UI_TEMPLATE` | `UiTemplate` | 已落地（`ui_template.bs`，G2） |
+| 1239 | `HUB_UI_FILL` | `UiFill` | 已落地（`ui_template.bs`，载体视图不单独建文件） |
+| 1240 | `HUB_UI_STREAM` | `UiStream` | 已落地（`ui_stream.bs`，G5） |
+
+**1241～ 目前不分配**。GUI 自己的类型不在本段：领域能力（控件/排版/主题/图标/后端）落
+`L4-domain/gui/`（1001～1020），展示壳落 `L6-app/gui/`（1300～1320），
+段位表与理由见 [`../gui/README.md`](../gui/README.md) §二。
+一句话记法：**真相在服务端的那些（页面栈、模板、槽填充、投影节流）留在 agent 段**。
+
+**新段位一律要在 `core.bs` 的 `hub_type_is_valid` / `hub_type_name` 双表登记**，
 否则 `hub_header_is_valid` 直接拒。`hub_type_is_valid` 现已收成一段区间
 （`t >= HUB_TOOL_CTX && t <= HUB_PROMPT_CTX`）—— 逐个 `||` 的写法就是这么漏掉 1231 的，
-区间让「登记第三个表」这件事不再可能忘，但**上限常量本身仍是那条线**。
+区间让「登记第三个表」这件事不再可能忘，但**上限常量本身仍是那条线**；
+那条区间的上限**已随 1237～1240 落地从 `HUB_PROMPT_CTX` 推到 `HUB_UI_STREAM`**（`core.bs:238`），
+这是这一步唯一要动的既有代码（`../gui/README.md` §二 另有两段新区间）。
 
 ---
 
@@ -182,7 +200,7 @@ turns→compiles→tools→tokens→wall 的固定顺序点出先见底的那一
 ### 3.3 会话
 
 ```bs
-view MsgRecord:                                    # 载体视图，SIZE 56
+view MsgRecord:                                    # 载体视图，SIZE 64
     role:         U8  @ 0        # 1 system / 2 user / 3 assistant / 4 tool
     content:      Ptr @ 8
     tool_call_id: Ptr @ 16       # role=4 时回填
@@ -190,6 +208,7 @@ view MsgRecord:                                    # 载体视图，SIZE 56
     tokens:       I32 @ 32
     ts_ms:        I64 @ 40
     next:         Ptr @ 48
+    node_id:      Ptr @ 56       # 界面事件的出处（§13.5）；只有 ui/event 落进来的那类 user 行非空
 
 view Session:                                      # HUB_SESSION = 1222，SIZE 104
     header:  HubHeader @ 0
@@ -242,7 +261,28 @@ view LlmTransportOps:                              # 注册表行（载体视图
 
 `LlmTransportOps` 是把「主线」与「TLS 风险」解耦的**唯一接缝**：
 P1 只注册 `"http"` 行（指向 127.0.0.1 mock）即可跑通全链路；
-`"https"` 是 P2 补的一行表；`"relay"` 是应急止损阀。三者共用同一上层代码。
+`"https"` 已落地（P2f）；`"relay"` 是应急止损阀。三者共用同一上层代码。
+
+**报文层只有一份**（`llm/llm_wire.bs`）：拼请求、找头部边界、判收满、结算与诊断。
+两条传输行各自只管「把字节送到位」—— 连接 / fd 环读 vs TLS 会话 / 记录环读。
+收满判定有三型，全由头部决定，实现里不许有哪一处「自己看着办」：
+
+| 形状 | 判「收满」的依据 | 结算口径 |
+|------|------------------|----------|
+| `MODE_LEN` | 有 `Content-Length`：读满那个数 | 体**恰等于**声明长度，多出来的字节属于下一个响应；不足即判死 |
+| `MODE_CHUNK` | `Transfer-Encoding: chunked`：走到终止块的收尾空行 | 重走一遍同一台分帧机并落地字节（判收满与解码同码） |
+| `MODE_EOF` | 两者皆无：`Connection: close` | 读环拿到 0 字节才算完 |
+
+三条写死在这里的判据：
+1) **TE 优先于 Content-Length**（RFC 7230 §3.3.2）：两者同现即以分帧为准、忘掉那个数 ——
+   分帧自己说哪里是结尾，那个数字既不可能更可信，也不该被拿来提前收手。
+2) **`Transfer-Encoding` 只接「唯一一行、值恰为 chunked」**：复合编码（`gzip, chunked`）、
+   重复头、未知编码一律判死并说清是哪一型。请求里我们没要压缩，替上游猜编码顺序就是
+   `bug.md §10.1.1` 那类「解码成功但内容是错的」看不见的半截。
+3) **chunked 是主路径，不是可选项**：真端点（ModelScope 一类）对 `stream=false` 照样回 chunked。
+   分帧的每一道形（15 位十六进制闸、块尾 CRLF、终止块、trailer 空行、2MB 上限先于分配）
+   各有一格门禁（`tests/cases/agent_wire.bs`），另有滴喂与体量两档钉住游标
+   「既不提前判满、也不每轮从头重扫」。
 
 ### 3.5 画像 / 任务树 / 索引 / 记忆
 
@@ -459,7 +499,7 @@ edit / bash / compile / api_lookup / api_detail / plan **八行**（含 JSON sch
 | `GUARD_ERR_*` | `tool_ctx.bs` | DISABLED -11 / DENY -12 |
 | `BUDGET_ERR_*` | `tool_ctx.bs` | EXHAUST -21 / WALL -22 |
 | `PATH_ERR_*` | `tool_path.bs` | ARG -31 / LONG -32 / DEEP -33 / ESC -34 / OUTSIDE -35 / NOMEM -36 |
-| `TOOL_EDIT_*` | `tools/tool_common.bs`、`tool_edit.bs` | REPLACE_COUNT -41 / EDIT_NOTFOUND -42 / EDIT_AMBIGUOUS -43 |
+| `TOOL_EDIT_*` | `tools/tool_common.bs`、`tools/tool_edit.bs` | REPLACE_COUNT -41 / EDIT_NOTFOUND -42 / EDIT_AMBIGUOUS -43 |
 | `LLM_ERR_*` | `llm/llm_transport.bs`（P1c 已落地） | TRANSPORT -51 / OPEN -52 / EXCHANGE -53 / PARSE -54 / EMPTY -55 / DUP -56 / FULL -57 / ROW -58 |
 | `CMP_ERR_*` | `tools/tool_compile.bs`（P1d） | STAGE -61 / CALL -62 / DIAG -63 / NOMEM -64 / LIMIT -65 |
 | `ORCH_ERR_*` | `orchestrator.bs`（P1d） | ARG -71 / GATE -72 / TRUNC -73 / EMPTY -74 / ROW -75 / **CANCEL -76** |
@@ -472,6 +512,12 @@ edit / bash / compile / api_lookup / api_detail / plan **八行**（含 JSON sch
 | `PB_ERR_*` | `prompt_build.bs`（P5 已落地） | ARG -111 / ROW -112；另有**正数**结局 `PB_UNCHANGED = 1`（文本没变，不改链、不记 installs） |
 | `MEM_ERR_*` | `memory/store.bs`（P6 已落地） | ARG -121 / FULL -122 / NOMEM -123 / DEGRADED -124 / VERSION -125 / WRITE -126 |
 | `PRF_ERR_*` | `llm/model_profile.bs` | 从 -131 起：`ARG −131 / NAME −132 / FULL −133 / VERSION −134 / WRITE −135 / NOMEM −136 / DEGRADED −137` |
+| `TPL_ERR_*` | `ui_template.bs`（§十三，**已落地**） | -231..-237：`NOTFOUND -231 / SLOT -232 / DEEP -233 / FULL -234 / BADFILL -235 / EVENT -236 / DUP -237`。`FULL -234` 除了组合数与节点数，还管**整帧文本超 `A2UI_TREE_MAX = 256 KiB`**——尺寸是页层的判据，与「填错了 -232」「树画歪了 -235」各自分家，三个码共成一个就没有回滚依据 |
+| `UI_ERR_*` | `ui_page.bs`（§13.5，**已落地**） | -261..-263：`STALE -261`（page_id 不在本会话栈里 → 客户端该重取当前页）/ `NOPAGE -262`（参数不齐，或出处不在这页的帧上 → 客户端造了没发过的 id）/ `BUSY -263`（页在但没在等人：第二个回传落在一句已答过的话上）。三种丢法共用一个遥测计数 `ui_page_event_drops()`，**分开的是返回码、不是计数** |
+
+**本子系统只占 -1..-15x 与新增的 -231..-237 / -261..-263；-201..-229 与 -241..-259 是
+GUI 侧的段**（见 `../gui/README.md` §七）。这条分段线要记住：`ToolResult.code` 与 ACP 回执
+都可能带着**对端产生的**负码上来了，跨段复用一次号就是一次「无法归责」。
 
 `ORCH_ERR_*` 之外还有两个**正数**结局：`ORCH_AGAIN = 1`（收尾门提醒过，继续）与
 `ORCH_DONE = 2`（模型收口且门放行，收工）。单轮若只用 0 表示「跑完工具继续」，
@@ -520,6 +566,8 @@ edit / bash / compile / api_lookup / api_detail / plan **八行**（含 JSON sch
    - 不得写 `tests/expected/**`（禁止「改考卷」通过测试）
    - 不得改 `bootcompiler/**`（裁判不能被被审者改）
    - 不得放宽入库门禁、不得改 `tool_guard.bs` 自身
+   - **第四条（§13.7 提案，未落地）**：不得写 `resource/**`（客户端素材是人审基线）——
+     它与前两条同性质，但要先在 `GUARD_PROTECTED_*` 表里加行并补门禁，故单独记账不混入现状
    - 前缀比对 = **归一化后的** `workspace + '/' + prefix`（`ws == "/"` 时 `sep = 0`），
      且逐字节 **ASCII 大小写无关**（`tool_guard_same_byte`），防大小写不敏感挂载绕过。
      「归一化」不是修辞：`ctx.workspace` 的口径是「尾带 '/'」，而 `resolve` 交回的
@@ -829,7 +877,7 @@ planner 与校验**根本没执行**，实测 0/5。本设计不允许这条重�
 | **L0 常驻能力地图** | 每**目录**一行「目录 → 模块/fn/view/const 计数 → 首个动词」 | ≤1.5KB，永不超；装不下的域数出来（`(+N 域未列)`） | `ckb_capability_map` ✅ |
 | **L1 按需检索工具** | `api_lookup(query, top_k)` / `api_detail(module\|fn)` | 受 `out_cap` 约束，**以工具返回值进上下文** | `tools/api_lookup.bs` ✅ |
 | **L2 作用域预取** | 改哪个文件，就按 `import` 图注入它**直接**依赖模块的 fn 声明行 | 每文件 ≤2KB，装不下要说 `(+N 项未列)` | `ckb_scope_api` ✅ |
-| **L3 编译器兜底** | `--json-errors` 每条带「改法:」与建议签名，错误码触发定向再检索 | — | `tools/compile_tool.bs` |
+| **L3 编译器兜底** | `--json-errors` 每条带「改法:」与建议签名，错误码触发定向再检索 | — | `tools/tool_compile.bs` |
 
 编译器是终审，前三层只需**大概率对**。
 索引原料是 G3 独有的头注释约定（`@title/@layer/@description/@related/@ai_keywords/@usage`）——
@@ -879,6 +927,7 @@ L6-app/agent/
   tools/registry.bs      # 挂载点：八件（read/write/edit/bash/compile/api_lookup/api_detail/plan）
   llm/llm_transport.bs   # 传输注册表 + LlmEndpoint（auth 永不入消息）
   llm/transport_http.bs  # http 行：自写读环（hub_http_send 的 8192 缓冲会截半条 JSON）
+  llm/llm_wire.bs        # 报文层唯一一份：拼请求 / 定边界 / 三型收满判定（CL·chunked·EOF）/ 结算与诊断回灌
   llm/llm_provider.bs    # IR 装配请求 + 解析响应 + llm_chat 一轮
   msg_log.bs             # 消息链（assistant 的 tool_calls 以 RAW 逐字节回填）
   orchestrator.bs        # 外循环 + 收尾门（含「申报的树得跑完」那条）+ 参数回灌 + 工具结果落到树状态的 orch_tree_evidence + 轮末快照 plan_passed/plan_left + 额度跑光那句轮末收尾 + 遥测计数（ORCH_ERR_* -71..-76）
@@ -901,8 +950,20 @@ L6-app/agent/
   task_tree.bs         # 单一写入口建树（重名/缺字段/满员当场拒且不留半个节点）/ 判环带「已看过」表 / 状态机与重试额度 / 失败沿依赖传播 / settled 与 passed 分开 / 渲染与 ready 各有字节预算、少列必说话、连尾标都写不下就整段不给 / 结构一变即作废上次结论（TREE_ERR_* -141..-149）/ 树的宿主是 ToolCtx，装与清只经 tree_plan_install/tree_plan_clear / 证据入口 tree_evidence：按 kind+申报文本对撞候选（PENDING/RUNNING/FAILED），命中即 begin+finish，失败当场向下传播（TREE_ERR_STATE -144 只留给「命中了却进不了 RUNNING」这种内账，工具层不看它）
   tools/tool_plan.bs   # 模型申报计划的唯一通道：换行分隔五字段行 → 建树 → tree_validate_plan（goal 由代码注入，不读模型的）→ 通过即装槽并回「现在可做」，退回即抄 reject_reason（PLAN_ERR_LINE -151）
   # 待落地
-  llm/transport_https.bs                                              # P2
+  # --- P2f 的两行已落地，登记在 §三 3.4 与 §十一 上面的 P1c 段（llm_wire.bs / transport_http.bs 同一处）---
+  # llm/transport_https.bs   # **已落地**：TLS 1.2 客户端行（唯一套件、SNI、系统 CA 信任库、会话跨 exchange 复用、无降级臂）
+  # --- 以下三行已落地，从「待落地」挪到 §13.2 的位置登记（G2～G5）---
+  ui_template.bs     # 模板目录注册表 + tpl_find_ops 唯一查找点 + build_fn + ui_validate_tree 六判（§十三，TPL_ERR_* -231..-237）
+  ui_page.bs         # 页面栈 + waits 判定 + 一次 show 的压栈路径 + **ui/event 的裁决与出处入账**（§13.5）
+  ui_stream.bs       # 已落地（§13.6）：OrchCfg 八组计数 → progress 帧 + 合并窗口 + coalesced/QUIET 两本账
   prompts/*.md
+
+  # 同时需要的既有改动（不是新增文件）
+  msg_log.bs / session.bs   # **已落地**：MsgRecord 加 `node_id: Ptr @ 56`，SIZE 56 → **64**（原先写的 72 是估的，按 packed 布局实算是 64），磁盘 rows 多一键（§13.5）
+  agent_host.bs             # 派发方法集 + ui/event（通知）；回执渲染 ui_rejects / ui_degraded（§13.4）
+  tool_guard.bs             # 第四条保护红线：不得写 resource/**（§13.7）
+  L5-pipe/render_pipe.bs    # 目标表加一行 "a2ui"（§13.1 三条理由）
+  core.bs                   # 1237..1240 登记 + 既有区间上限推到 HUB_UI_STREAM（§一）
 ```
 
 `ckb/index.bs` 落地的只是**底座**，四条刻意的口径记在这里，免得后来者以为已经齐了：
@@ -988,7 +1049,11 @@ ACP 现为进程内 HubMessage 协议（7 个子类型）。P4-2 在其旁边立
 （`rpc_frame.bs` 编解码 + `agent_host.bs` 派发），方法集：
 `initialize` / `session/new` / `session/prompt` / `session/cancel`(通知) /
 `session/permission`；stdio 与 TCP 双协议按 `initialize` 参数判别，
-与 MCP 共存时同样由 `initialize` 载荷区分。
+与 MCP 共存时同样由 `initialize` 载荷区分。**§十三 的界面投影要往这个方法集里再加两个**：
+`ui/show`（服务端下发一页树，客户端只在同进程形态下直接收到）与
+`ui/event`（客户端 → 服务端通知，§13.5）——**已落地**：`m_ui_event` 进 `agent_host` 派发表（`needs_init=1`，通知不回话），裁决全在 `ui_page_event`。`agent_progress` 已落地在 `ui_stream.bs`，但它**还没有 host 侧的方法名**：
+进度帧是服务端自己往当前页刷的（`render_pipe` 的同一条出口），客户端不请求「给我进度」，
+所以它既不是 `ui/*` 也不是 `session/*`——要等 G6 那条端到端水位线定下「客户端怎么拿到中间帧」再补。
 
 **落地次序：先出视图 + 注册表行 + 空实现 + 门禁桩（形状先定），再填函数体。**
 P1b 即按此序：形状定完当日就出现 4 处「编译器/围栏」真缺陷（§二 5/6/7、§12.2.1/2），
@@ -1044,20 +1109,274 @@ P1 不依赖此项。
 ## 十二、阶段
 
 - **P1 走通骨架（全离线）**：`proc_capture`（纯既有原语，零 C 改动）→ 四工具注册 →
-  `transport_http` + python mock → `compile_tool` → `orchestrator` 最小循环 + `tool_guard` +
+  `transport_http` + python mock → `tool_compile` → `orchestrator` 最小循环 + `tool_guard` +
   `LoopBudget` → 门禁 `tests/cases/agent_loop_min.bs`（「需求→写文件→编译失败→修复→通过→落盘」
   逐字节可重放）。
   三条验收标准防 0/5 重演：(a) 收尾门控为「本轮无写/编译产物即拒绝纯叙述结束」；
   (b) 种子路径分词符集含 `:` `(` `)`，基准**不得**跑扁平模式；(c) 计划校验要么真跑、要么不存在。
-- **P1 已达成**（`tests/run.sh` → `PASS=45 FAIL=0`，`agent_loop_min` 为其收口用例）：
+- **P1 已达成**（当时 `tests/run.sh` → `PASS=45 FAIL=0`，`agent_loop_min` 为其收口用例；
+  现全库基线 **PASS=83 FAIL=0**，见总纲 §十）：
   (a) 由 `t2 verdict=-72`（改动类目标只叙述 → 两次提醒 → 判负）与 `t3`（只读目标一句结论即放行）
   两侧钉死，前件是 `writes`/`open_writes` 而非失败计数；(c) 此刻没有任务树，也就没有
   任何 prompt-only 的「计划校验」规则 —— 成立方式是**不存在**，P5 落地 `tree_validate_plan`
   时必须是代码判定；(b) 与种子分词无关的模块尚未落地（P3 ckb），记为 P3 的验收前提而非已完成项。
 - **P2 真 TLS/加密**：先探测端点再决定最小子集；逐原语向量先行；`relay` 行为止损阀。
+  **P2e～P2f 已落地**：TLS 1.2 客户端（唯一套件 `TLS_RSA_WITH_AES_256_GCM_SHA384`、SNI、
+  系统 CA 信任库、记录层序号与重协商红线）+ `llm/transport_https.bs` 那一行表。
+  ClientHello 带三条扩展：SNI、ALPN(`http/1.1`)、`supported_signature_algorithms`
+  （只列本层真能验的 `rsa_pkcs1 + sha256/sha384`；RFC 5246 §7.4.1.4.1 在 offered 套件需要
+  数字签名时把它列为**必带**）—— 改这一处报文形状要连出题侧一起改，`bug.md §64` 记的就是漏掉
+  另一只手的那一次。
+  收尾的一块是 **P2f-4 的报文层**：`llm/llm_wire.bs` 把收满判定收成三型（Content-Length /
+  chunked / EOF），两条传输行同问一处。落这一刀的直接理由是实测读数 ——
+  ModelScope 对 `"stream": false` 的请求照样回 `Transfer-Encoding: chunked`，
+  所以分帧不是兼容项，是公网主路径；把它判死等于这条链在真端点上根本走不通。
+  验收：`tests/cases/agent_wire.bs`（164 格：选边 / TE 唯一型 / 五道分帧形 /
+  滴喂 1~11 字节 / 两万块体量档）+ 两条联机门禁各加一档 chunked
+  （`tests/agent_http_roundtrip.sh` 7/7、`tests/agent_https_roundtrip.sh` 9/9，均只碰 127.0.0.1）。
+  闸门本身另经一轮突变取证（`tests/mutate_p2f.py` 六刀，每刀都必须有名字对得上的那格红：
+  TE 选边 → `form.te-wins`，接受 `gzip, chunked` → `te.gzip-after`，去掉 15 位十六进制闸 →
+  `ck.hexdigits`，收尾空行起点挪到 `data` → 37 格连红，游标不写回 → 体量档直接跑不完，
+  上限挪到分配之后 → `ck.overcap`）。
+  **真端点读数**（`agent_bench_live`，不进门禁）：同一套三档判据打到
+  `api-inference.modelscope.cn`（TLS 直连、DeepSeek 一档），`change` 档实测收敛
+  （`conv=1 rc=0 turns=7 tools=6 writes=1 compiles=1 tok=12762`）；另两档被端点的两种
+  瞬时形状打断（200+`choices:null` → `-54`；非 2xx → `-53`），两种都落在已有的码上，
+  由诊断那句话分诊。重试策略**有意没做**，理由见 `bug.md §65.3`。
 - **P3 知识底座**（§十）· **P4 常驻服务+账户+会话** · **P5 循环强化+画像** ·
-  **P6 技能/记忆分层** · **P7 加固与量化基准**。
+  **P6 技能/记忆分层** · **P7 加固与量化基准** · **P8 界面投影 A2UI**（§十三，**未开工**）。
 
 每阶段验证：`bin/bshost --check` 全绿 → `tests/run.sh`（PASS 只增不减）→
 `tests/errors.sh` 10/10 → `tests/scan.sh` 基线不增长 → 相关 `*_cross.sh` 逐字节一致。
 后一阶段发现前一阶段缺陷，回那一层修，不在下游打补丁。
+
+---
+
+## 十三、A2UI：agent 侧的界面投影（契约已定，**未落地**）
+
+> 本节是 `AI编程范式.md` §2.4 / §6.7 / §7.2 在 agent 侧的收口。
+> 客户端侧的对应契约（JSON Schema、控件闭集、事件路由、headless 门禁）在
+> [`../gui/README.md`](../gui/README.md)，两文件**只在 §6（A2UI 帧）一处握手**。
+
+### 13.1 缺口在哪（先说没有的东西）
+
+范式说「界面由 agent 动态决定：模板选择 + 填充」。逐项对照本子系统现状：
+
+| 范式要求 | 现状 | 结论 |
+|---|---|---|
+| agent 能产出 UI 树 | `agent_verbs.bs` 只有四动词（read / edit / render / send_model），**没有一手面向「人看」** | **缺第五动词** |
+| 预置模板库 + 选择 + 填充 | 全库零命中（无 template 相关模块、无注册表、无 `resource/` 素材） | **缺整层** |
+| agent 动态投影成进度 | `OrchCfg` 已有 `turns / tool_calls / writes / compiles_ok / plan_rejects / plan_degraded / plan_passed / plan_left` 八组计数，但只在 `agent_host` 里被**渲染成回执文本** | 数据在，**投影不出去** |
+| 结构由模板保证，避免畸形树 | 无形状校验器 | 违反 §A3「要么真跑、要么不存在」，**缺代码判定** |
+| 页面栈由服务端维护 | `AgentHost.sessions` 是会话链，会话下没有页概念 | **缺页面栈归属** |
+| 人给的输入回到会话 | `m_session_prompt` 把用户正文入 `MsgLog`（role=user），**但按钮点击 / 选项选择没有来源可审计** | **缺出处字段** |
+
+好消息是四动词的形状可以**原样平移**：范式 §6.7 那条链（模板目录 → 选 → 填 → 树 → 下发）
+与 doc 模板（源文本 → 查表 decode → IR → 查表 encode → 目标文本）是**同一条生命周期**。
+所以 A2UI 不新立一套机制，而是**给 `render_pipe` 加一行目标**：
+
+```
+render_pipe 目标 "a2ui"：HubIrModel（UI 树形状） → 逐字节 JSON 帧文本
+```
+
+理由三条：① 渲染≡编码逐字节恒等的既有契约（`hub.md` 第七章之二）直接管住 UI 树的确定性；
+② L5 分派表形态已有，客户端 `WidgetOps` 与它同形，两侧一张表读法一致；
+③ 不引入新语法、不新立帧层（`rpc_frame.bs` 换行分帧已有，§6 只借用）。
+
+### 13.2 视图布局
+
+```bs
+view UiTemplate:                                   # HUB_UI_TEMPLATE = 1238，SIZE 96
+    header: HubHeader @ 0
+    id: Ptr @ 32         # "login"（不含版本）
+    version: I32 @ 40    # 目录里以 "<id>@<version>" 呈现，串只存 id
+    slots: Ptr @ 48      # slot 描述链（每项：名 / 必填 / 类型档 / 示例）
+    slot_n: I32 @ 56
+    build_fn: fn(Ptr, Ptr, Ptr) -> I32 @ 64        # (uctx, UiFill 链, out HubIrModel) -> 0
+    depth: U8 @ 72                                  # 本模板展开后的树深（模板自报，校验器复核）
+    flags: U8 @ 73       # TPL_PAGE（可作为整页）/ TPL_FRAGMENT（只能嵌）
+    reserved2: U16 @ 74
+    next: Ptr @ 80
+    hits: I32 @ 88   rejects: I32 @ 92              # 被选次数 / 填充被判负次数（遥测）
+
+view UiFill:                                       # 载体视图，SIZE 32
+    slot: Ptr @ 0      value: Ptr @ 8      evt: Ptr @ 16      next: Ptr @ 24
+
+view UiPage:                                       # HUB_UI_PAGE = 1237，SIZE 80
+    header: HubHeader @ 0
+    page_id: Ptr @ 32    # 服务端分配（"<tpl>@<seq>"），客户端只原样带回
+    tree: Ptr @ 40       # 已渲染的帧文本（Tier-2）；**树文本即页面真相，不另存控件对象**
+    tree_len: I32 @ 48   revision: U32 @ 52
+    session: Ptr @ 56    next: Ptr @ 64             # 会话内页面栈（** newest 在链头**）
+    waits: U8 @ 72       # 1 = 本页在等一个 ui/event（回灌前不发新帧）
+    closed: U8 @ 73
+
+view UiStream:                                     # HUB_UI_STREAM = 1240，SIZE 80
+    header: HubHeader @ 0
+    session: Ptr @ 32    page: Ptr @ 40             # 借用
+    last_emit_ms: I64 @ 48    min_interval_ms: I32 @ 56
+    coalesced: I32 @ 60   emitted: I32 @ 64          # 被合并掉的帧数 / 实发帧数
+    reserved: U32 @ 68
+    last_stage: Ptr @ 72                             # 上次**实发**那句话的副本（Tier-2）
+```
+
+`last_stage` 是这一层最后才补上的一格，它换掉了一个看起来很自然的写法：
+「同一次调用里拼两棵树、对同一棵 arena 发两次 `render_pipe_emit`」——第二次发出来的
+`tree` 是 `null`（见 `bug.md`），于是「上一帧长什么样」这句话只能存下来，不能现拼。
+存的是**那句话**（`last_stage`）而不是帧文本，理由和 `UiPage.tree` 一样：只存一份真相，
+而这里更细一层——签名只在**实发之后**才更新，被窗口吞掉的那几帧不许改它，
+否则「合并」会退化成「把没发出去的帧冒充成发出去的」。
+
+`UiFill.evt` 那一格是**事件绑定**（slot 名 → 事件 id）：模板声明哪里要回传，
+填充者只填语义值，**不填回调、不填地址**——「agent 只负责语义（选哪个页面、填什么内容、
+绑定什么事件）」这句范式原文，落到形状上就是这一格只能是串。
+
+### 13.3 第五动词与四动词的关系
+
+| 动词 | 走向 | 底层 | 状态 |
+|---|---|---|---|
+| `agent_read` / `agent_edit` / `agent_render` / `agent_send_model` | 三支柱 | 见 §4.3 | **已落地** |
+| `agent_show(session, tpl_id, fills, out)` | 模板 → IR → A2UI 帧文本 | `ui_tpl_find` → `ui_fill_check` → `build_fn` → `ui_validate_tree` → `render_pipe_emit(arena, env, "a2ui", out)` → 帧尺寸预算 → 压栈 | **已落地**（`ui_page.bs` + 门禁 `agent_ui_show`） |
+| `agent_progress(stream, cfg, out)` | `OrchCfg` 八组计数 → progress 帧 | `UiStream` 节流 + 同一编码器；返回 0/1/2/3 = 发了 / 被并 / 那句话没变 / 已取消 | **已落地**（`ui_stream.bs` + 门禁 `agent_ui_stream`） |
+
+**第六动词不在 `agent_verbs.bs`，这一条偏离原计划且有实测理由**：`agent_verbs.bs` 单独装载要 23.3s，
+门禁 `agent_ui_show` 已经跑到 23.8s（墙是 30s，抬墙属第二条红线、未做）。把 `agent_progress`
+接进那个文件，`agent_ui_stream` 就要背上同一张图，节流这种逐轮调用的东西反而测不动。
+所以动词的**登记处是这张表**，函数按「谁拥有它的那份状态」分文件：`agent_show` 住在动词文件（它无状态），
+`agent_progress` 住在 `ui_stream.bs`（它就是 `UiStream` 的那次写入）。
+
+`agent_show` 走的是**新页面栈出口**，因此它与 `session/prompt` 同级而非同一条路：
+一次 prompt 可以产出 0..N 个页面（先「确认任务」再「选方案」再「展示结果」）。
+`out` 是 8 字节堆单元（总纲 §6.6）；失败即 `-23x`，**页面栈一个字节不动**。
+
+### 13.4 校验是代码，不是提示词（§A3 在界面侧的兑现）
+
+`ui_validate_tree(model, tpl_row) -> I32`，判六件事，全在函数体里：
+
+| 判据 | 负码 | 为什么不能交给提示词 |
+|---|---|---|
+| 每个节点的 `t` 在客户端 `WidgetOps` 在册（服务端持一份镜像目录） | `TPL_ERR_BADFILL -235` | 模型发明一个 `"t":"slider"` 是**必然会发生**的事 |
+| 必填 slot 全部有值、类型档对得上 | `TPL_ERR_SLOT -232` | 「忘了填 title」的界面照样能画，只是空白 |
+| `i`（节点 ID）全页唯一且由模板派生，不含 `/`、`..`、空白 | `TPL_ERR_BADFILL` | ID 是事件路由键，撞号 = 点 A 触发 B |
+| 展开深度 ≤ `TPL_DEPTH_MAX = 6`（模板自报 `depth` 与实测**双判**） | `TPL_ERR_DEEP -233` | 嵌套子模板是合法需求，也是无限递归的合法通道 |
+| 每页 ≤ `UI_PAGE_TPL_MAX = 3` 个模板组合，`flags` 必须是 `TPL_PAGE` | `TPL_ERR_FULL -234` | 组合数无上限 = 畸形树的乘法来源 |
+| 事件名在 `ui_event` 词表内（`click` / `submit` / `pick` / `cancel` / `page_next`） | `TPL_ERR_EVENT -236` | 模型自造事件名会让客户端静默不响应（最难查的一类） |
+
+三条口径照抄本子系统已验证过的经验：
+
+1. **负码同时写回页面本身**（`reject_reason`，与 `tree_validate_plan` 同一条判断 1）：
+   re-fill 要转述它、遥测要记它，两处各判一遍必然漂移。
+2. **两次退回即降级**（`orch_plan_note` 的同一形状）：改发**纯文本**结果
+   （登录页可以退化成一个提示 + 输入框，进度页可以退化成一段日志文本），
+   并记 `ui_degraded`——**界面是投影，投影失败不能拖累主线**（范式 §2.4）。
+   降级不静默：`agent_host` 把 `ui_rejects` / `ui_degraded` 一并渲染进回执。
+3. **一页只等一个回传**（`UiPage.waits`）：`waits=1` 期间到达的第二个 `ui/event`
+   直接拒（`UI_ERR_STALE -261`），因为「哪一帧的哪个按钮」已经不确定了。
+   这是 §7「取消贯穿」的同一条纪律换了个方向：**过时的动作不作数**。
+4. **填槽发的类型必须与客户端那一格的类别同**：样式档 `s` 里每一格在
+   `gui_theme.bs` 的 `G_STYLE_KEYS` 上写着它的类别（颜色 / 数 / 四元 pad / 三个档位名），
+   服务端只有 `ui_kv_text` 一支笔时，`"rows":"6"` 与 `"rows":6` 长得几乎一样，
+   而客户端那一格是 U16 —— 它只能整帧拒收。于是 `ui_template.bs` 另开 `ui_kv_int`
+   （`hub_text_parse_i64` 必须**整串吃完**，`used <= 0 || strlen != used` → `TPL_ERR_BADFILL`），
+   `requirement` 的 `rows` 从此走它。这一条是 `agent_gui_roundtrip` 把 `s` 那一列
+   从「印出来看看」改成真判**当天**抓到的（bug.md §47.1）：两侧互相核对会一起写错同一个名字，
+   所以那份名单只许有一份。
+
+### 13.5 事件回灌：`ui/event` 的入账形状
+
+`ui/event` 帧（`../gui/README.md` §6.2 定义）到宿主后：
+
+```
+ui/event 通知 ──▶ 认页（page_id + session 链；不认得 → 丢且记 UI_ERR_STALE）
+             ──▶ 校验 waits（不是等它的那一页 → 丢）
+             ──▶ 落成一条 MsgRecord：role=user, content="<事件语义文本>", 
+                 node_id=<出处>, 并清 waits
+             ──▶ 下一次 orch_run 的请求里，模型看到的就是这一条
+```
+
+两个形状变化要如实说：`MsgRecord` 需要新增一格 `node_id: Ptr @ 56`（现 SIZE 56 → 72），
+`role=user` 的行从此可能带出处。**为什么复用 role=user 而不新造 role**：
+模型侧只有 user/assistant/system/tool 四档是各家 provider 都认的，
+新造一档就是在 §十 那条「大概率对」的赌注上加注。出处走 `node_id` + 正文里的显式前缀
+（`[页面 req / 按钮 send] 把这段需求实现`），审计要的是**这一句是谁按的**，不是模型理不理解它。
+
+**`ui/event` 不挤 `session/prompt`**，也不进 `session/permission`：
+审批是「能不能做」，界面事件是「选哪个 / 填什么」，两码混起来客户端就无法区分
+「点了确认」与「批准了一次越界写」（同 §五 那句段位互斥的理由）。
+
+### 13.6 进度投影与节流（`UiStream`）
+
+`agent_progress` 不逐工具调用发帧：`OrchCfg` 的八组计数在一次外循环里可以变动几十次。
+
+- **合并窗口** `min_interval_ms`（默认 120 ms）：窗口内的多次变化只保留最新一帧，
+  `coalesced` 计数加一。**被合并掉的帧数必须能读出来**——「为什么界面卡了一下」
+  与「为什么进度跳了一格」是同一个问题的两面，答不上来就只能改窗口大小瞎试。
+- **进度类帧永不占 `waits`**：progress 页不是对话框，它不许阻塞任何回传。
+- **墙钟唯一来源**：`dt_now_ms()`（`L4-domain/system/hub_datetime.bs`），
+  与 `LoopBudget.wall_ms` 同一只表；两处各读各的时钟 = 节流与预算互相看不见。
+- 取消那一轮**不发进度帧**（§七「取消贯穿」的第三条同一条理由：被人掐掉的轮次说的是另一件事），
+  且这一判排在**拼那句话之前**——被取消的轮连字符串都不必生成，`emitted`/`coalesced`/`last_stage` 三本账全冻结。
+- **「没变化」与「被合并」是两件事**，判据是那句话：八组计数一个字没动 → `UI_PROGRESS_QUIET`（不生成帧、
+  **不记合并账**，否则一段静止的循环会把 `coalesced` 涨成一条假曲线）；动了但在窗口里 → `UI_PROGRESS_COALESCED`
+  （记一笔账，且**不许改 `last_stage`**——改了就等于把没发出去的帧冒充成发出去的）。
+- **窗口默认 120 ms，负数按 0 处理**（限流窗口没有「负」这个物理量；0 = 每变必发）。
+  进度页与被并掉的帧共用同一页：`agent_progress` 只 `ui_page_revise`，不新铸页，
+  所以客户端看到的是**同一页的 revision 在涨**，而不是刷屏。页被关掉（会话收尾、被栈深挤下）时
+  重新铸一页、revision 从 1 起——往 closed 页上刷 rev 等于告诉客户端「这一页又活了」。
+- **一条平台事实（钉在 `bug.md`）**：同一棵 arena 上第二次 `render_pipe_emit` 出来的 `tree` 是 `null`。
+  规则是「一个 arena 一次 emit」，所以「上一帧长什么样」不能现拼，只能存下来（`last_stage`）。
+
+### 13.7 红线补一条（§六 的第四条）
+
+现有三条保护红线拦的是「改考卷 / 改裁判 / 放宽门禁」。**`resource/` 加为第四条**：
+不得写 `resource/**`（字体、`OFL.txt`、`icons.json`、主题文件）。理由与 `tests/expected/`
+同性质——**客户端素材是人验收过的基线，agent 改它等于给自己改考卷**：
+换一张字形图集可以「修好」任何一处文字排版的红门禁，正如改期望文件可以修好任何输出断言。
+
+`icons.json` / 主题的**新增**要走人审提交，agent 侧只读。这条也解释了为什么模板库住在
+`.agent/ui/`（可写、可被降级逻辑覆盖）而素材住在 `resource/`（只读）：**生成物可弃，人审基线不可弃**。
+
+### 13.8 磁盘与目录
+
+| 路径 | 内容 | 契约 |
+|---|---|---|
+| `.agent/ui/pages/<session>.json` | 页面栈（`page_id` / `tpl@ver` / `revision` / `waits`），**树文本不落盘** | 键序即写入序（`session.bs` 同一条确定性契约）；重启后**页面栈可空**，客户端下一帧自然重建——**树是投影，不是真相** |
+| `.agent/ui/templates/*.json`（可选覆盖层） | 模板目录的数据化形态（`build_fn` 仍在 .bs 里） | 覆盖层与代码内目录冲突 → 代码内为准，并记 `TPL_ERR_DUP` 计数 |
+| `resource/icons.json`、`resource/themes/*.json` | 客户端素材 | **只读**（§13.7 第四条红线） |
+
+页面栈**不落盘树文本**这条要单独说：把 256 KiB 的帧文本写进会话目录，等于把投影当真相存一份，
+下次载入时它会和 `session/*.json` 的 `rows` 讲两个故事。落盘的只有「哪一页在等谁」。
+
+### 13.9 门禁清单（G2～G5 已建，G1/G6 属客户端侧）
+
+| 门禁 | 钉什么 | 突变靶 |
+|---|---|---|
+| `agent_ui_tpl` | 六判逐条、`tpl_find_ops` 唯一查找点、`TPL_PAGE`/`FRAGMENT` 不可混用、目录计数与实写行数一致 | 必填 slot 判空改成判 `""`（空串合法化即静默空白页）；`depth` 只信模板自报 |
+| `agent_ui_event` | `ui/event` 的四种拒与一种答：正例落 `role=user` 且**正文自带出处逐字节进期望**、node_id 另占一格；答过的页不吃第二个回传（-263）；伪造 page_id → -261；伪造节点 id → -262 且 **waits 不被误清**；事件名缺失 → -262；三种丢法只涨 `ui_page_event_drops()` 不涨链 | 删 waits 判定（第二句谎话进历史）；删出处核对（客户端可自造 ID）；删 `msg_record_set_node_id`（审计丢了那一格）；成功后不清 waits（页永远挂着「等人答」） |
+| `agent_ui_show` | `agent_show` → 帧文本逐字节；失败即页面栈一字不动；两次退回 → 降级纯文本 + `ui_degraded=1`；`waits` 从帧里的 `x` 判、不向调用方要旗标；整帧超 256 KiB → `-234` 且不动模板层的拒收计数 | 降级路径不发文本（则「投影失败拖累主线」复活）；`-235` 与 `-232` 共用一个码；尺寸预算抬高四倍。**「`waits` 硬编 1」这一靶不在本门禁**——在册两支模板都必绑 `x`，`ui_page_show` 造不出 waits=0 的页，它由 `agent_ui_stream` 案 1/案 12 击杀（进度帧没有 `x`，是现成的反例）。**已知未覆盖位**：`ui_page.bs:370` 那句 `return rc`（把 `ui_validate_tree` 的码传出）改成都别码也不红——现存两支模板的 `t`/`i` 全是静态字面量，填充值只进 `v`/`s`，没有任何输入能让 validate 失败。这一行是给「表加一行」预留的过路判据，不是死代码；**第一支自带 id 派生的模板落地时必须补一案钉它** |
+| `agent_ui_stream` | **已落地**（12 案）。钉七件事：窗口内合并且 `coalesced` 逐笔可读；**被并掉的帧不吞最新计数**（超窗那一帧带的是最后一刻的八组数，合并 ≠ 丢弃）；那句话没变 → QUIET 且不涨 `coalesced`；取消轮三本账全冻结；句柄型别不符 → `-264` 且 `out` 钉在 0；进度页吃回传 → `-263`（不是「页不存在」）；与模板页混栈时两个 `waits` 互不污染。`waits` 的两个方向都在此钉：`ui_page_new` 硬编 1 → 案 1 红，`ui_page_revise` 不重判 / 硬编 0 / 硬编 1 → 案 12 红 | `coalesced++` 挪空（并掉的帧不留账）；删取消判定；窗口比较 `<`→`>`（窗口内照发、超窗反而不发）；删 QUIET 判定；实发后不记 `last_stage`（QUIET 永不命中）；首次建页也走 revise（丢新页）；`ui_frame_waits` 永真/永假/判据串换掉 |
+| `agent_ui_page_roundtrip` | **服务端渲染的帧文本 → headless 客户端 → 像素**，与手工基线逐字节相同（与 `../gui/README.md` §十三 `gui_render_headless` 共用水位线） | 两侧各自实现一份「控件类型名 → 内部 kind」映射而不共表 |
+
+最后一条是**整份 A2UI 设计的唯一端到端判据**：模型选了什么、填了什么、画成了什么，
+中间三跳任何一跳都能悄悄错掉。§十三之 5 与客户端 P2 必须同期落地，
+**单独落地任何一侧都不算完成**（否则「接缝」只是两份各写各的文档）。
+
+**一条会咬人的装载期事实（不是被裁决路径慢）**：只 `import "L6-app/agent/agent_verbs.bs"` 而 `main` 什么都不做的探针要 23.3s；`agent_show` 调 1 次与调 10 次只差 0.2s（23.16 vs 23.38）；而 arena/build/validate/render 分阶段实测各 0–1ms，图里三个可疑模块单独 import 各 2.8/5.7/0.9s——合起来超线性。所以 `tests/run.sh` 那句 `timeout 30` 量到的是「这张考卷 import 了多少东西」，`agent_gui_roundtrip`（30.5–31.8s）已贴墙。抬墙属第二条红线，**未做**，记在这里等一次显式决定；真要修的是解释器的符号装载，不是门禁。
+
+### 13.10 落地次序
+
+```
+G1 客户端 P0+P1（形状 + 排版）── 无 agent 依赖，可先行
+G2 服务端模板层（UiTemplate 表 + build_fn + ui_validate_tree）+ 门禁 agent_ui_tpl
+G3 render_pipe 加 "a2ui" 目标（一行表）+ agent_show + 门禁 agent_ui_show
+G4 事件回灌（MsgRecord.node_id + host 派发 ui/event）+ 门禁 agent_ui_event
+G5 进度投影（UiStream + agent_progress）+ 门禁 agent_ui_stream   ← 已落地
+G6 端到端（gui_render_headless × agent_ui_page_roundtrip）
+```
+
+**G1/G2 可并行**，G3 起必须有 G1 的 Schema 定稿。每格落地时同步更新
+§一 段位表（1237～1240 的状态列，**G5 时四格均已置「已落地」**）与 §十一 清单。
+G2～G5 已全部落地。**G6 未落地**：`agent_ui_page_roundtrip`（服务端帧文本 → headless 客户端 → 像素）
+仍待建，`gui_render_headless` 属客户端侧（见 [`../gui/README.md`](../gui/README.md)）。
+已落地的是 `agent_gui_roundtrip`——它只到「解回同一棵 Widget 树」那一跳，不含像素，
+且它和 `agent_ui_stream` 一样为了躲开 `agent_verbs.bs` 的装载开销走 `ui_page_show` 这一层。

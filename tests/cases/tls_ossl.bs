@@ -1,0 +1,270 @@
+# ================================================================
+# @title: tls_ossl 门禁 — 与 openssl s_server 的对拍（真服务器、真线缆）
+# @layer: tests
+# @category: test
+# @description: 起一个 `openssl s_server -tls1_2 -cipher AES256-GCM-SHA384` 子进程，用它自己的证书链走完我们这台客户端的整条握手，再双向走一次应用数据：这是 TLS 栈上**唯一有独立判定力**的一张考卷 —— tls_handshake 的期望值是我搭的，tls_flight 的期望值是我写的 python 算的，两处都出自同一份理解；只有 openssl 不读我的理解
+# @related: L4-domain/crypto/tls_handshake.bs, L4-domain/crypto/tls_record.bs, L4-domain/crypto/hub_trust.bs, L4-domain/network/hub_tcp_socket.bs, L4-domain/system/hub_process.bs, tests/pki_gen.py
+# @ai_keywords: tls, 对拍, openssl, s_server, 握手, 互操作, 进程, 端口, 门禁, L4, crypto
+# @usage: bash tests/run.sh tls_ossl        # 需要 openssl 与 python3（缺任何一样，本门禁当场红而不是跳过）
+# @complexity: high
+# ================================================================
+#
+# 为什么这张考卷必须存在（bug.md §39）：`tls_flight` 的 209 格里有一整族判的就是密封记录的
+# 字节，而 AES-GCM 的 AAD 布局错了两处（顺序 + 长度取的是线的而非明文的）它们**全绿** ——
+# 因为出题的 `tests/tls_gen.py` 与实现共用同一句错的复述。一张考卷只能判出「两只手不一致」，
+# 期望值与实现同源的格子，判据数量是 0。所以凡「线上该长什么样」的主张，最后一个裁判只能是
+# 另一个独立实现。这里选 openssl：它就在这台机器上，且它是事实上的口径来源。
+#
+# 四条口径：
+#  1) **证书是现场落的，不是 fixture**。`python3 tests/pki_gen.py --pem-out <dir>` 把三张测试
+#     证书与叶子私钥写成 PEM：服务器拿 leaf+int，客户端只信任 root。同一批 DER 已经被
+#     crypto_x509 / crypto_chain / hub_trust 三张考卷逐字节钉过，这里只是换个用途。
+#     每次跑都用新目录（pid 后缀），跑完删掉 —— 对拍要的是「现在这条连接」，不是缓存。
+#  2) **端口不进输出**。端口由 pid 与当前微秒导出，任何一格都不许把它打印出去：否则基线每跑
+#     一次变一次，而「基线逐字节相同」这个证据就没了。同理，`srv.log` 只落盘、不进 stdout。
+#     要判的事全在返回码、why、状态、序号这四个不随环境变的读数上。
+#  3) **等 listen 用 connect 重试，不用 sleep 定值**。子进程起没起来是竞态，靠循环试连判；
+#     上限 40 次 × 100ms = 4s，够慢机器用。连不上就是 `to.conn` 那一格红，不是「跳过」。
+#  4) **缺依赖当场红**：`to.ossl` / `to.py` 两格判的就是 openssl 与 pki_gen 能不能跑。
+#     这张考卷一旦被跳过，本层「线上是对的」这句话就没有任何证据了，所以它不许静默。
+#
+# 绊线：`TO_UNITS` 是判线行数（删一行等于降覆盖）。`to.units` 不成立时门禁红。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/network/hub_tcp_socket.bs"
+import "L4-domain/network/net_common.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/crypto/hub_chain.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/crypto/tls_record.bs"
+import "L4-domain/crypto/tls_handshake.bs"
+
+const TO_UNITS: I32 = 32
+const TO_SCR: I32 = 8192                 # 输出缓冲：s_server 的状态页有一两 KB
+const TO_HOST: Ptr = "www.example.com"   # 叶证书 SAN 里的那一个
+const TO_ADDR: Ptr = "127.0.0.1"         # 连的地址；主机名校验故意与它不同名
+const TO_NOW: I64 = 1740000000           # 落在叶证书有效期内
+const TO_DRAIN_MAX: I32 = 64             # 读满之后的收尾读次数上限，防转不完
+const TO_STATUS: Ptr = "HTTP/1.0 200 ok" # s_server -www 的状态行，逐字节比前 15 个
+const TO_STATUS_N: I32 = 15
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn main() -> I32:
+    let pid: I32 = hub_getpid()
+    let dir: Ptr = hub_format("/tmp/bshu_tls_ossl%d" as Ptr, pid) as Ptr
+    let port: I32 = 20000 + (pid * 7 + (hub_time_micros() % 1000000) as I32) % 10000
+    ifsetup(dir)
+    let kid: I32 = serve(dir, port)
+    dap(dir, port, kid)
+    sweep(dir)
+    when units != TO_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, TO_UNITS) as Ptr)
+    code("to.units", yes(units == TO_UNITS), 1)
+    hub_println(hub_format("== ossl 对拍完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails
+
+# ----------------------------------------------------------------
+# 〇、工具（与 tls_flight 同一套口径：一格一行，返回码 + 期望 + 是否成立）
+# ----------------------------------------------------------------
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn sameb(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(a, i)) as I32 != ptr_read_u8(ptr_add(b, i)) as I32:
+            return 0
+        i = i + 1
+    return 1
+
+# 一个存在的文件：stat 成功且大小非零。用它判「PEM 真落下来了」，而不是信 shell 的退出码。
+fn have(path: Ptr) -> I32:
+    let st: Ptr = ptr_calloc(1, 128 as U64)
+    let r: I32 = -1
+    when st != 0:
+        when hub_stat(path, st) == 0:
+            r = yes(hub_stat_get_size(st) > 0)
+        ptr_free(st)
+    return r
+
+fn pjoin(dir: Ptr, name: Ptr) -> Ptr:
+    return hub_format("%s/%s" as Ptr, dir, name) as Ptr
+
+# ----------------------------------------------------------------
+# 一、取证准备：测试 PKI 落成 PEM，openssl 在场
+# ----------------------------------------------------------------
+fn ifsetup(dir: Ptr):
+    let cmd: Ptr = hub_format("python3 tests/pki_gen.py --pem-out %s > /dev/null 2>&1" as Ptr, dir) as Ptr
+    u("to.py", proc_run(cmd), 0)
+    u("to.ossl", proc_run("openssl version > /dev/null 2>&1"), 0)
+    u("to.leaf", have(pjoin(dir, "leaf.pem")), 1)
+    u("to.key", have(pjoin(dir, "leaf.key")), 1)
+    u("to.int", have(pjoin(dir, "int.pem")), 1)
+    u("to.root", have(pjoin(dir, "root.pem")), 1)
+    return
+
+# ----------------------------------------------------------------
+# 二、起服务器：fork 出去跑，父进程只负责连它
+#     子进程里那句 `timeout 10` 是兜底 —— 父进程如果在中途判完退出了，-naccept 1 的那个
+#     连接没来，也得让 openssl 自己收摊，否则门禁跑完它还在监听。
+# ----------------------------------------------------------------
+fn serve(dir: Ptr, port: I32) -> I32:
+    let kid: I32 = proc_fork()
+    when kid != 0:
+        return kid
+    let cmd: Ptr = hub_format("timeout 10 openssl s_server -accept 127.0.0.1:%d -cert %s -key %s -cert_chain %s -tls1_2 -cipher AES256-GCM-SHA384@SECLEVEL=0 -naccept 1 -www -quiet > %s 2>&1" as Ptr, port, pjoin(dir, "leaf.pem"), pjoin(dir, "leaf.key"), pjoin(dir, "int.pem"), pjoin(dir, "srv.log")) as Ptr
+    proc_run(cmd)
+    proc_exit(0)
+    return 0
+
+# 连上为止：40 次 × 100ms。返回 fd，连不上回 -1。
+fn dial(port: I32) -> I32:
+    let tries: I32 = 0
+    loop:
+        when tries >= 40:
+            break
+        let s: HubTCPSocket = hub_tcp_socket_new(TO_ADDR, port as U16, 1000)
+        when hub_tcp_connect(s) == 0:
+            let fd: I32 = s.fd
+            # recv 必须有界：s_server 死了或被防火墙半道截了，门禁该红在这一格而不是挂到 30s
+            let tv: Ptr = ptr_calloc(16 as U64, 1)
+            ptr_write_i64(tv, 5)
+            hub_setsockopt(fd, 1, 20, tv, 16 as U32)
+            hub_setsockopt(fd, 1, 21, tv, 16 as U32)
+            ptr_free(tv)
+            return fd
+        hub_sleep_ms(100 as U32)
+        tries = tries + 1
+    return -1
+
+# ----------------------------------------------------------------
+# 三、对拍本体：握手 → 一问一答 → 我方 close_notify → 收摊
+# ----------------------------------------------------------------
+fn dap(dir: Ptr, port: I32, kid: I32):
+    let fd: I32 = dial(port)
+    u("to.conn", yes(fd >= 0), 1)
+    when fd < 0:
+        dead(kid)
+        return
+    let tr: Ptr = hub_trust_new()
+    let added: Ptr = ptr_calloc(1, 8 as U64)
+    let why: Ptr = ptr_calloc(1, 8 as U64)
+    u("to.load", hub_trust_load_file(tr, pjoin(dir, "root.pem"), added, why), 0)
+    u("to.trustn", hub_trust_n(tr), 1)
+    let h: Ptr = hub_hs_new()
+    let r: Ptr = hub_rec_new()
+    let body: Ptr = ptr_calloc(1, TO_SCR as U64)
+    let tp: Ptr = ptr_calloc(1, 8 as U64)
+    u("to.begin", hub_hs_begin(h, tr, TO_NOW, TO_HOST, hub_strlen(TO_HOST)), 0)
+    u("to.start", hub_hs_start(h), 0)
+    # 这一格是整张考卷的全部理由：返回码 1 = 握手走完，why 0 = 走完的路上没有一次降级，
+    # 状态 6 = DONE。三条合起来才排掉「解不开但顺手当成完成」和「完成但把认证失败咽了」。
+    cell3("to.drive", h, hub_hs_drive(h, r, fd), 1, 0, HS_ST_DONE)
+    u("to.suite", hub_hs_suite(h), TLS_CS_RSA_AES256GCM_SHA384)
+    u("to.chainwhy", hub_hs_chainwhy(h), CHAIN_WHY_NONE)
+    # 序号是「谁该用什么 nonce」那件事的可见面：对端只加密了一条 Finished（收 1），
+    # 我方发了 CKE 与 Finished 两条（发 2）。对不上就说明有一侧把 CCS 或未加密记录也计了数 ——
+    # 那两侧就不是同一套序号空间，下一格的应用数据必红。
+    u("to.txseq", hub_hs_txseq(h), 2)
+    u("to.rxseq", hub_hs_rxseq(h), 1)
+    u("to.closed0", hub_hs_closed(h), 0)
+    app(fd, h, r, body, tp)
+    shut(fd, h, body)
+    hub_rec_free(r)
+    hub_hs_free(h)
+    hub_trust_free(tr)
+    ptr_free(body)
+    ptr_free(tp)
+    ptr_free(added)
+    ptr_free(why)
+    hub_shutdown(fd, 2)
+    hub_sys_close(fd)
+    dead(kid)
+    return
+
+fn cell3(tag: Ptr, h: Ptr, rc: I32, wrc: I32, wwhy: I32, wst: I32):
+    units = units + 3
+    code(tag, rc, wrc)
+    code(hub_format("%s.why" as Ptr, tag) as Ptr, hub_hs_why(h), wwhy)
+    code(hub_format("%s.st" as Ptr, tag) as Ptr, hub_hs_state(h), wst)
+    return
+
+# 一问：明文请求交进去（它自己密封 + 推上 fd），一答：状态行逐字节比，再读到收尾。
+fn app(fd: I32, h: Ptr, r: Ptr, body: Ptr, tp: Ptr):
+    let req: Ptr = "GET / HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\n\r\n" as Ptr
+    let rl: I32 = hub_strlen(req)
+    u("to.write", hub_hs_write(h, fd, TLS_CT_APPDATA, req, rl), rl)
+    u("to.txseq2", hub_hs_txseq(h), 3)
+    let n: I32 = hub_hs_read(h, r, fd, tp, body, TO_SCR)
+    u("to.read", yes(n > 0), 1)
+    u("to.rtype", ptr_read_i32(tp), TLS_CT_APPDATA)
+    u("to.status", sameb(body, TO_STATUS, TO_STATUS_N), 1)
+    let total: I32 = n
+    let rc: I32 = 1
+    let spins: I32 = 0
+    loop:
+        when rc > 0:
+            total = total + rc
+            when total > 262144:
+                break
+        when spins >= TO_DRAIN_MAX:
+            break
+        rc = hub_hs_read(h, r, fd, tp, body, TO_SCR)
+        spins = spins + 1
+    # 对端关连接收尾：这一侧必须把它读成「没了」（-88），而不是「还有一条」或挂住。
+    u("to.eof", yes(rc == CR_ERR_END), 1)
+    u("to.eofwhy", hub_hs_why(h), HS_WHY_EOF)
+    u("to.total", yes(total > 200), 1)
+    u("to.rxadv", yes(hub_hs_rxseq(h) >= 2), 1)
+    return
+
+# 我方主动 close_notify：告警记录走的是同一条密封路（内容类型 21），发得出去才算这条路通。
+fn shut(fd: I32, h: Ptr, body: Ptr):
+    let al: Ptr = ptr_calloc(1, 8 as U64)
+    ptr_write_u8(al, 1)
+    ptr_write_u8(ptr_add(al, 1), 0)
+    u("to.alert", hub_hs_write(h, fd, TLS_CT_ALERT, al, 2), 2)
+    ptr_free(al)
+    return
+
+# 等子进程收摊：`-naccept 1` 的那一条连接一断它就退，兜底的 timeout 10 在最坏情况下接管。
+fn dead(kid: I32):
+    when kid > 0:
+        u("to.wait", proc_wait(kid), kid)
+    else:
+        u("to.wait", 0, 1)                  # fork 就没成：这一格红，判线行数不许跟着环境变
+    return
+
+# 取证文件是本门禁自己造的，用完就删：五个文件 + 那一个目录（rmdir 只在空的时候成功，
+# 所以它同时是「确实只剩这个目录」的一条自证）。
+fn sweep(dir: Ptr):
+    hub_unlink(pjoin(dir, "leaf.pem"))
+    hub_unlink(pjoin(dir, "leaf.key"))
+    hub_unlink(pjoin(dir, "int.pem"))
+    hub_unlink(pjoin(dir, "root.pem"))
+    hub_unlink(pjoin(dir, "srv.log"))
+    u("to.sweep", proc_run(hub_format("rmdir %s" as Ptr, dir) as Ptr), 0)
+    return

@@ -6,7 +6,7 @@
 # @description: 用固定的三把一次性测试密钥签出一组形状齐全的证书，再用**自己手搭的 DER 走法**把每个字段的偏移/长度报成 k=v 一行。tests/cases/crypto_x509*.bs 里的期望值一律从这里抄，一个字节都不手推
 # @related: L4-domain/crypto/hub_x509.bs, tests/cases/crypto_asn1.bs
 # @ai_keywords: x509, der, 证书, fixture, 取证, openssl, python, 门禁, tests
-# @usage: python3 tests/pki_gen.py            # 全部；单个：python3 tests/pki_gen.py leaf
+# @usage: python3 tests/pki_gen.py            # 全部；单个：python3 tests/pki_gen.py leaf；给对拍落 PEM：python3 tests/pki_gen.py --pem-out DIR
 # @complexity: medium
 # ================================================================
 #
@@ -1487,8 +1487,28 @@ def guard_literals(out):
                              % (MAX_LIT, line[:i], n))
 
 
+def pem_out(fx, d):
+    """把 root/int/leaf 落成 PEM、叶子私钥落成 leaf.key，给 `openssl s_server` 用。
+       只有 `tls_ossl`（与真服务器对拍的那张考卷）需要这些文件：门禁两侧的字节必须由
+       同一个 openssl 认识，而 pki_fx.bs 里那串 hex 是给它读证书字段用的，不是线格式。
+       私钥是文件头判据 1 里那把一次性测试密钥 —— 1024 位、只签这几张证书、不进 git。"""
+    os.makedirs(d, exist_ok=True)
+    for tag in ("root", "int", "leaf"):
+        c = x509.load_der_x509_certificate(fx[tag])
+        with open(os.path.join(d, tag + ".pem"), "wb") as f:
+            f.write(c.public_bytes(serialization.Encoding.PEM))
+    with open(os.path.join(d, "leaf.key"), "wb") as f:
+        f.write(sk("lk").private_bytes(serialization.Encoding.PEM,
+                                       serialization.PrivateFormat.PKCS8,
+                                       serialization.NoEncryption()))
+    print("pem-out %s root.pem int.pem leaf.pem leaf.key" % d)
+
+
 def main():
     want = sys.argv[1] if len(sys.argv) > 1 else None
+    if want == "--pem-out":
+        pem_out(build(), sys.argv[2])
+        return
     fx = build()
     muts = mutations(fx)
     hmuts = san_mutants(fx)

@@ -1,0 +1,678 @@
+# ================================================================
+# @title: tls_flight 门禁 — 整条 TLS 1.2 客户端飞行逐字节对拍（取证来自 tests/tls_gen.py）
+# @layer: tests
+# @description: tests/tls_handshake.bs 判「字节到齐之后怎么裁决」，本门禁判「这条握手在线缆上到底该长什么样」：把第二飞行的两处随机钉进 fixture 给的那条字节流，于是 ClientHello、ServerHello/Certificate/ServerHelloDone 的消化、ClientKeyExchange 的 RSA 密文、ChangeCipherSpec、两侧 verify_data 与它们外面那层 AES-GCM 记录全都能与**另一个实现算出来的字节**逐格比。四段：入参档与「钉住的流不够用时不许退回随机」；整条飞行逐字节（含累积哈希与随机流消费计数）；服务器飞行按手挑切点分片投递；密封记录的四格分档读数（显式字段与序号无关的那条必须照解 / 显式字段说谎 / AAD 版本与记录头不符 / verify_data 改一字节，后三条必须判死）配「序号是否前进」
+# @related: tests/tls_gen.py, tests/tls_fx.bs, tests/pki_fx.bs, L4-domain/crypto/tls_handshake.bs, L4-domain/crypto/tls_record.bs, tests/cases/tls_handshake.bs
+# @ai_keywords: tls, 握手, 密钥调度, verify_data, aes-gcm, pkcs1, 逐字节, fixture, 门禁, L4, crypto
+# @usage: bash tests/run.sh tls_flight
+# @complexity: high
+# ================================================================
+#
+# 为什么这张考卷值得单独一格，而不并进 tls_handshake：那张的门禁把输入**手搓**出来（我搭一
+# 条 ServerHello 给你），所以它能判顺序、判决、作废，却判不出一件更硬的事 —— 我们发出的字节，
+# 一个只按 RFC 和 openssl 行事的实现会不会原样认可。要问这个问题，期望值必须来自另一只手。
+# tests/tls_gen.py 就是那只手：它自带一份 PRF+（启动时先复现 tests/cases/tls_prf.bs 里已钉的
+# 10 条常量才对得上工），RSA 走教科书 pow，AES-GCM 走 openssl，握手帧自己搭。
+#
+# 三条口径决定这张考卷的强度，都在 tls_gen.py 的文件头上：
+#   · **密钥材料不写进考卷**。master secret 与 key_block 只出现在人读报告里。核对它们的方式
+#     是「用 fixture 的密钥密封的记录我们逐字节解得开」+「我们密封的记录与 fixture 逐字节
+#     相同」—— 给定 nonce 时密文由密钥唯一决定，所以这两条比抄 72 字节密钥进考卷更硬，也顺带
+#     堵死「PRF 错 + GCM 同向错」自我抵消那条路。
+#   · **随机是可钉的，判决不是**。`hub_hs_pin_flight` 只换掉两处取随机（premaster 尾部与
+#     PKCS#1 的 PS），填充、模幂、PRF、AEAD 一步没绕。钉住的流不够用时实现必须报错，不许悄悄
+#     退回熵源 —— 那一条有专门的一格判（第三节）。
+#   · **显式字段两个方向的口径不一样**：发送侧填序号是本层的选择，接收侧**必须照线上那 8 个字节**
+#     重建 nonce（openssl 把它当随机数发）。于是 `APDRX`「必须照解」与 `BADIV`/`BADVER`「必须
+#     解不开」是一对反向的格子：只出后者，「按序号重建 nonce」这种跟真服务器一条都谈不成的写法
+#     也会全绿。真实服务器怎么发，由 P2f-4 与 openssl s_server 的对拍判 —— 那张考卷正是先把这条
+#     差异抓出来的一张（bug.md §39/§40）。
+#
+# 本门禁全程不碰 fd：所有读都走 `TF_NOFD` 那个不存在的描述符，而每一次读之前读环里已经躺着
+# 一条完整记录。于是「哪条路径偷偷去 pump」不可能伪装成通过 —— 它会当场变成读错。
+#
+# 出题侧的一处自我约束（写下来免得下一个人又踩）：这里**没有任何一个字节是手推的**。连「这条
+# 握手该消费多少个随机字节」这种看起来最像常量的数，也是从 PKI_LEAF 的 DER 里把模长读出来再
+# 算的（`tf_need`）。要改期望就得改 tls_gen.py，而那里的六条口径要一起重跑。
+#
+# 绊线：`TF_UNITS` 是判线行数（删一行等于降覆盖）。`tf.units` 不成立时门禁红。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+import "L4-domain/crypto/hub_x509.bs"
+import "L4-domain/crypto/hub_chain.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/crypto/tls_record.bs"
+import "L4-domain/crypto/tls_handshake.bs"
+import "tests/pki_fx.bs"
+import "tests/tls_fx.bs"
+
+const TF_UNITS: I32 = 222
+const TF_SCR: I32 = 2048
+const TF_LOG: I32 = 4096
+const TF_HOST: Ptr = "www.example.com"
+# 与 tls_handshake 门禁同一个时间戳：落在测试叶证书的有效期内（2024-02-29 ~ 2025-06-30）。
+# 不在有效期里的 now 会让链先按「未生效/已过期」判掉，于是本门禁每一格都红在最开头。
+const TF_NOW: I64 = 1740000000
+# 一个绝不可能开着的描述符。见文件头：读环里总有完整记录，所以它永远不该被碰。
+const TF_NOFD: I32 = 9999
+# 钉住的随机流整条交进去（HS_PIN_MAX）。故意**不**裁到刚好够用：裁了就把「实现侧到底消费了
+# 多少字节」这个读数自己造没了。该消费多少由 `tf_need` 从叶证书里把模长读出来再算。
+const TF_PINFULL: I32 = HS_PIN_MAX
+
+let fails: I32 = 0
+let units: I32 = 0
+let FGN: I32 = 0
+
+fn main() -> I32:
+    argscells()
+    shortpin()
+    fullflight()
+    fragcells()
+    appcells()
+    negcells()
+    when units != TF_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, TF_UNITS) as Ptr)
+    code("tf.units", yes(units == TF_UNITS), 1)
+    hub_println(hub_format("== flight 门禁完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails
+
+# ----------------------------------------------------------------
+# 〇、工具
+# ----------------------------------------------------------------
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+# 一格三读数：返回码、why、状态。tls_handshake 门禁定的口径，这里照用 —— 它们是三件事，
+# 所以是三行；只回一个码判不出「拒绝的原因对、但状态没作废」。
+fn cell3(tag: Ptr, h: Ptr, rc: I32, wrc: I32, wwhy: I32, wst: I32):
+    units = units + 3
+    code(tag, rc, wrc)
+    code(hub_format("%s.why" as Ptr, tag) as Ptr, hub_hs_why(h), wwhy)
+    code(hub_format("%s.st" as Ptr, tag) as Ptr, hub_hs_state(h), wst)
+    return
+
+fn sameb(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(a, i)) as I32 != ptr_read_u8(ptr_add(b, i)) as I32:
+            return 0
+        i = i + 1
+    return 1
+
+# 十六进制考卷字节 -> 二进制
+fn bin_of(hex: Ptr, n: I32) -> Ptr:
+    let b: Ptr = ptr_calloc(1, (n + 1) as U64)
+    hub_text_hex_to_bin(hex, b, n)
+    return b
+
+# 待发段里现在这 n 个字节必须与 fixture 的这 n 个字节一模一样。两行：长度、内容。先判长度
+# 是有意为之 —— 少了这一行，「段里只有前半条记录」会被 sameb 只比前 n 字节这件事糊过去。
+fn segis(tag: Ptr, h: Ptr, b: Ptr, n: I32):
+    units = units + 2
+    code(hub_format("%s.len" as Ptr, tag) as Ptr, hub_hs_outlen(h), n)
+    code(tag, sameb(hub_hs_out(h), b, n), 1)
+    return
+
+# 影子哈希：本门禁自己维护一份「我认为该进哈希的字节」，每走一步 SHA384 一次与
+# `hub_hs_hashof` 比。这条比中，判据 3 才算被外部核过；比不中，verify_data 一定错。
+fn hashis(tag: Ptr, tag2: Ptr, log: Ptr, h: Ptr):
+    let d: Ptr = ptr_calloc(1, HS_HASH_LEN as U64)
+    let e: Ptr = ptr_calloc(1, HS_HASH_LEN as U64)
+    let rc: I32 = hub_hs_hashof(h, d)
+    let rc2: I32 = hub_sha2_oneshot(SHA2_ALG_384, log, FGN, e)
+    units = units + 2
+    code(tag2, rc + rc2, 0)
+    code(tag, sameb(d, e, HS_HASH_LEN), 1)
+    ptr_free(d)
+    ptr_free(e)
+    return
+
+fn logm(log: Ptr, b: Ptr, n: I32):
+    ptr_memcpy(ptr_add(log, FGN), b, n as U64)
+    FGN = FGN + n
+    return
+
+# 叶证书模长（= 第二飞行里 RSA 那一步的 k）。这里刻意**不**自己扫 DER：抄一遍字节布局等于
+# 造出第二个解析器，改了 PKI 它不会红，只会算出一个别数。走 hub_x509 + hub_rsa 那两个已各自
+# 有门禁的读数，再与 python 从私钥那边量出的 TLS_K 对一次 —— 两只手仍然不同，而第二只手是
+# 「实现真会用到的那一只」。
+fn tf_k(leaf: Ptr, n: I32) -> I32:
+    let c: X509
+    when hub_x509_parse(leaf, n, &c as Ptr) != 0:
+        return -1
+    let key: Ptr = hub_x509_pubkey_rsa(&c as Ptr)
+    when key == 0:
+        return -2
+    let k: I32 = hub_rsa_pub_k(key)
+    hub_rsa_pub_free(key)
+    return k
+
+# 这条握手该从钉住的流里取走多少字节：premaster 尾 46 + PKCS#1 的 PS(k-48-3) = k-5。
+# 出题侧（tls_gen.py 的 G4 assert）与实现侧（hs_fl_rand 的游标）必须给同一个数，这里是实现
+# 侧那一只手的独立算法 —— 于是「实现多消费了一笔（撞上一个 0 字节重采）」也会红在这里，
+# 而不是红成一整段读不出原因的密文。
+fn tf_need() -> I32:
+    let leaf: Ptr = bin_of(PKI_LEAF_HEX, PKI_LEAF_N)
+    let k: I32 = tf_k(leaf, PKI_LEAF_N)
+    ptr_free(leaf)
+    when k < HS_PREM_LEN + 11:
+        return -1
+    return k - 5
+
+fn trust_root(tr: Ptr) -> I32:
+    let root: Ptr = bin_of(PKI_ROOT_HEX, PKI_ROOT_N)
+    let added: I32 = 0
+    let rc: I32 = hub_trust_add_der(tr, root, PKI_ROOT_N, &added as Ptr)
+    ptr_free(root)
+    when rc != 0:
+        return rc
+    return added
+
+# 喂一条记录并判掉读环里能判的一切。-777 只可能来自「fixture 自己送不进环」，那一格从来
+# 不该亮 —— 它和任何期望值都不相等，所以它一旦出现就是出题侧的事，不是判决。
+fn putfeed(h: Ptr, r: Ptr, b: Ptr, n: I32) -> I32:
+    when hub_rec_feed(r, b, n) != 0:
+        return -777
+    return hub_hs_feed(h, r)
+
+# ----------------------------------------------------------------
+# 一、飞行的骨架：begin → 钉两侧 random → 发 CH → 收三条明文 → 第二飞行 → CCS → Finished
+#     tally != 0 时逐格记分；tally == 0 时只走不记 —— 后面每一段都要先跑到某个中间态，把
+#     那段序列抄两份迟早会一份对不上另一份。
+# ----------------------------------------------------------------
+fn fly(h: Ptr, r: Ptr, tr: Ptr, tally: I32) -> I32:
+    let cr: Ptr = bin_of(TLS_CRAND_HEX, TLS_CRAND_N)
+    let sr: Ptr = bin_of(TLS_SRAND_HEX, TLS_SRAND_N)
+    let sid: Ptr = bin_of(TLS_SID_HEX, TLS_SID_N)
+    let pin: Ptr = bin_of(TLS_PIN_HEX, TLS_PIN_N)
+    let leaf: Ptr = bin_of(PKI_LEAF_HEX, PKI_LEAF_N)
+    let chm: Ptr = bin_of(TLS_CHM_HEX, TLS_CHM_N)
+    let chr: Ptr = bin_of(TLS_CHR_HEX, TLS_CHR_N)
+    let shm: Ptr = bin_of(TLS_SHM_HEX, TLS_SHM_N)
+    let shr: Ptr = bin_of(TLS_SHR_HEX, TLS_SHR_N)
+    let certm: Ptr = bin_of(TLS_CERTM_HEX, TLS_CERTM_N)
+    let certr: Ptr = bin_of(TLS_CERTR_HEX, TLS_CERTR_N)
+    let shdm: Ptr = bin_of(TLS_SHDM_HEX, TLS_SHDM_N)
+    let shdr: Ptr = bin_of(TLS_SHDR_HEX, TLS_SHDR_N)
+    let ckem: Ptr = bin_of(TLS_CKEM_HEX, TLS_CKEM_N)
+    let cfinm: Ptr = bin_of(TLS_CFINM_HEX, TLS_CFINM_N)
+    let cksr: Ptr = bin_of(TLS_CCSR_HEX, TLS_CCSR_N)
+    let sfinr: Ptr = bin_of(TLS_SFINR_HEX, TLS_SFINR_N)
+    let t2b: Ptr = bin_of(TLS_T2_HEX, TLS_T2_N)
+    let dig: Ptr = ptr_calloc(1, HS_HASH_LEN as U64)
+    let log: Ptr = ptr_calloc(1, TF_LOG as U64)
+    FGN = 0                      # 影子哈希是**每次飞行**自己的账，不跨 ctx 累计
+    let rc: I32 = hub_hs_begin(h, tr, TF_NOW, TF_HOST as Ptr, hub_strlen(TF_HOST as Ptr))
+    when rc == 0:
+        ptr_memcpy(hub_hs_random(h, 0), cr, TLS_CRAND_N as U64)
+        rc = hub_hs_pin_flight(h, pin, TF_PINFULL)
+    when rc == 0:
+        rc = hub_hs_start(h)
+    when tally != 0:
+        u("tf.begin", rc, 0)
+    when rc == 0:
+        segis("tf.seg-chr", h, chr, TLS_CHR_N)
+        u("tf.txseq-chr", hub_hs_txseq(h), 0)         # CH 是明文记录，不占密封序号
+        u("tf.rxseq-chr", hub_hs_rxseq(h), 0)
+        u("tf.pinlen", hub_hs_pinlen(h), TF_PINFULL)
+        u("tf.pinused-chr", hub_hs_pinused(h), 0)     # 发 CH 还没碰过钉住的流
+    logm(log, chm, TLS_CHM_N)
+    when tally != 0:
+        hashis("tf.hash-ch", "tf.hash-ch.rc", log, h)
+    when rc == 0:
+        rc = putfeed(h, r, shr, TLS_SHR_N)
+    when tally != 0:
+        u("tf.sh", rc, 0)
+        u("tf.sh-st", hub_hs_state(h), HS_ST_GOT_SH)
+        u("tf.sh-suite", hub_hs_suite(h), TLS_CS_RSA_AES256GCM_SHA384)
+        u("tf.sh-sidlen", hub_hs_sidlen(h), TLS_SID_N)
+        u("tf.sh-sid", sameb(hub_hs_sid(h), sid, TLS_SID_N), 1)
+        u("tf.sh-rand", sameb(hub_hs_random(h, 1), sr, TLS_SRAND_N), 1)
+        u("tf.sh-rxseq", hub_hs_rxseq(h), 0)          # 明文记录不占密封序号（判据 10）
+    logm(log, shm, TLS_SHM_N)
+    when tally != 0:
+        hashis("tf.hash-sh", "tf.hash-sh.rc", log, h)
+    when rc == 0:
+        rc = putfeed(h, r, certr, TLS_CERTR_N)
+    when tally != 0:
+        u("tf.cert", rc, 0)
+        u("tf.cert-st", hub_hs_state(h), HS_ST_GOT_CERT)
+    logm(log, certm, TLS_CERTM_N)
+    when tally != 0:
+        hashis("tf.hash-cert", "tf.hash-cert.rc", log, h)
+    when rc == 0:
+        rc = putfeed(h, r, shdr, TLS_SHDR_N)
+    when tally != 0:
+        # SHD 这一格里发生的三件事：链验通过、第二飞行跑完、待发段里多出 CKE+CCS+Finished
+        u("tf.shd", rc, 0)
+        u("tf.shd-st", hub_hs_state(h), HS_ST_SENT_CKS)
+        u("tf.shd-chainwhy", hub_hs_chainwhy(h), CHAIN_WHY_NONE)
+        u("tf.k", tf_k(leaf, PKI_LEAF_N), TLS_K)
+        u("tf.pinused-shd", hub_hs_pinused(h), tf_need())
+    logm(log, shdm, TLS_SHDM_N)
+    logm(log, ckem, TLS_CKEM_N)
+    logm(log, cfinm, TLS_CFINM_N)
+    when tally != 0:
+        # 自己的 Finished 也进哈希（判据 4）：少折这一条，服务端 Finished 一定算不出
+        hashis("tf.hash-wire", "tf.hash-wire.rc", log, h)
+        # 外部锚点：影子哈希是**我们自己的手**，TLS_T2 是另一只手算的。此刻 ctx 里的哈希必须
+        # 正好等于它 —— 再往前走服务端 Finished 就会被折进去，那一格是 T3（fullflight 判）。
+        let rc2: I32 = hub_hs_hashof(h, dig)
+        u("tf.fly-hashof", rc2, 0)
+        u("tf.hash-t2", sameb(dig, t2b, HS_HASH_LEN), 1)
+    when rc == 0:
+        rc = putfeed(h, r, cksr, TLS_CCSR_N)
+    when tally != 0:
+        u("tf.ccs", rc, 0)
+        u("tf.ccs-st", hub_hs_state(h), HS_ST_SENT_CKS)
+    when rc == 0:
+        rc = putfeed(h, r, sfinr, TLS_SFINR_N)
+    when tally != 0:
+        u("tf.sfin", rc, 1)
+        u("tf.sfin-st", hub_hs_state(h), HS_ST_DONE)
+        u("tf.sfin-rxseq", hub_hs_rxseq(h), 1)
+    ptr_free(cr)
+    ptr_free(sr)
+    ptr_free(sid)
+    ptr_free(pin)
+    ptr_free(leaf)
+    ptr_free(chm)
+    ptr_free(chr)
+    ptr_free(shm)
+    ptr_free(shr)
+    ptr_free(certm)
+    ptr_free(certr)
+    ptr_free(shdm)
+    ptr_free(shdr)
+    ptr_free(ckem)
+    ptr_free(cfinm)
+    ptr_free(cksr)
+    ptr_free(sfinr)
+    ptr_free(t2b)
+    ptr_free(dig)
+    ptr_free(log)
+    return rc
+
+# ----------------------------------------------------------------
+# 二、入参档与「钉过的不许再钉、begin 必须撤销上一轮的钉」
+#     `hub_hs_pin_flight` 是生产路径不碰的一条缝，所以它的门禁比别处更要紧：一条没人管的
+#     测试钩子会长成第二个实现。每一格都问「它有没有顺手把 ctx 弄成作废」——参数错与调用方
+#     的时序错都是可恢复的，留下 why 就等于把下一格的诊断污染掉。
+# ----------------------------------------------------------------
+fn argscells():
+    let h: Ptr = hub_hs_new()
+    let tr: Ptr = hub_trust_new()
+    let pin: Ptr = bin_of(TLS_PIN_HEX, TLS_PIN_N)
+    let buf: Ptr = ptr_calloc(1, TF_SCR as U64)
+    u("tf.new", yes(h != null), 1)
+    u("tf.pin-null", hub_hs_pin_flight(null, pin, TF_PINFULL), CR_ERR_ARG)
+    u("tf.pin-src", hub_hs_pin_flight(h, null, TF_PINFULL), CR_ERR_ARG)
+    u("tf.pin-zero", hub_hs_pin_flight(h, pin, 0), CR_ERR_ARG)
+    u("tf.pin-neg", hub_hs_pin_flight(h, pin, -8), CR_ERR_ARG)
+    u("tf.pin-over", hub_hs_pin_flight(h, pin, HS_PIN_MAX + 1), CR_ERR_ARG)
+    u("tf.pin-ok", hub_hs_pin_flight(h, pin, TF_PINFULL), 0)
+    u("tf.pin-again", hub_hs_pin_flight(h, pin, TF_PINFULL), CR_ERR_STATE)
+    u("tf.pin-readback", hub_hs_pinlen(h), TF_PINFULL)
+    u("tf.pin-why", hub_hs_why(h), HS_WHY_NONE)
+    u("tf.pin-st", hub_hs_state(h), HS_ST_INIT)
+    u("tf.pin-begin", hub_hs_begin(h, tr, TF_NOW, TF_HOST as Ptr, hub_strlen(TF_HOST as Ptr)), 0)
+    # 一次新握手不许带着上一次的钉住流：那是「重放上一轮 premaster」的另一种写法
+    u("tf.pin-cleared", hub_hs_pinlen(h), 0)
+    u("tf.pin-used0", hub_hs_pinused(h), 0)
+    u("tf.pin-repin", hub_hs_pin_flight(h, pin, TF_PINFULL), 0)
+    u("tf.pin-start", hub_hs_start(h), 0)
+    # CH 里的 random 已经发出去了，这时候再钉就等于事后换掉一份对端见过的东西
+    u("tf.pin-late", hub_hs_pin_flight(h, pin, TF_PINFULL), CR_ERR_STATE)
+    u("tf.pin-late-why", hub_hs_why(h), HS_WHY_NONE)
+    u("tf.pin-late-st", hub_hs_state(h), HS_ST_SENT_CH)
+    u("tf.pin-late-used", hub_hs_pinused(h), 0)
+    # 没钉过的流照旧走熵源：premaster 每次不同，且不是钉住的那 256 个字节
+    let h2: Ptr = hub_hs_new()
+    let pin2: Ptr = ptr_calloc(1, TF_SCR as U64)
+    u("tf.kx-unpinned", hub_hs_make_prem(h2, buf), 0)
+    u("tf.kx-ver", ptr_read_u8(buf) as I32 * 256 + ptr_read_u8(ptr_add(buf, 1)) as I32, HS_VER)
+    u("tf.kx-notpin", yes(sameb(ptr_add(buf, 2), pin, 8) == 0), 1)
+    u("tf.kx-again", hub_hs_make_prem(h2, pin2), 0)
+    u("tf.kx-different", yes(sameb(ptr_add(buf, 2), ptr_add(pin2, 2), 46) == 0), 1)
+    u("tf.kx-used", hub_hs_pinused(h2), 0)            # 没钉过：这条读数恒为 0
+    hub_hs_free(h2)
+    ptr_free(pin2)
+    hub_trust_free(tr)
+    ptr_free(pin)
+    ptr_free(buf)
+    hub_hs_free(h)
+    return
+
+# ----------------------------------------------------------------
+# 三、钉住的流不够用：必须报错，不许悄悄退回随机
+#     这一格是 `hub_hs_pin_flight` 那条主张的全部代价所在。退回随机的实现会给出一个「看起来
+#     只是 fixture 对不上」的症状，而那正是最难查的一类：考卷的逐字节性质被静默降级成随机。
+#     所以除了返回码，还判「作废之后待发段里仍然只有 CH」（没有半条 CKE 等着被发出去）和
+#     「作废的 ctx 不许再试一次第二飞行」。最后换一条够长的流重跑同一段：同一批字节一次红一次
+#     绿，才说明红的是长度而不是别的东西。
+# ----------------------------------------------------------------
+fn shortpin():
+    let h: Ptr = hub_hs_new()
+    let tr: Ptr = hub_trust_new()
+    let r: Ptr = hub_rec_new()
+    u("tf.sp-trust", trust_root(tr), 1)
+    let cr: Ptr = bin_of(TLS_CRAND_HEX, TLS_CRAND_N)
+    let shr: Ptr = bin_of(TLS_SHR_HEX, TLS_SHR_N)
+    let certr: Ptr = bin_of(TLS_CERTR_HEX, TLS_CERTR_N)
+    let shdr: Ptr = bin_of(TLS_SHDR_HEX, TLS_SHDR_N)
+    let chr: Ptr = bin_of(TLS_CHR_HEX, TLS_CHR_N)
+    let pin: Ptr = bin_of(TLS_PIN_HEX, TLS_PIN_N)
+    # 只给 46 个字节：premaster 尾部刚好吃饱，PS 那一笔（k-48-3）必然越界
+    let need: I32 = HS_PREM_LEN - 2
+    u("tf.sp-begin", hub_hs_begin(h, tr, TF_NOW, TF_HOST as Ptr, hub_strlen(TF_HOST as Ptr)), 0)
+    ptr_memcpy(hub_hs_random(h, 0), cr, TLS_CRAND_N as U64)
+    u("tf.sp-pin", hub_hs_pin_flight(h, pin, need), 0)
+    u("tf.sp-start", hub_hs_start(h), 0)
+    u("tf.sp-sh", putfeed(h, r, shr, TLS_SHR_N), 0)
+    u("tf.sp-cert", putfeed(h, r, certr, TLS_CERTR_N), 0)
+    u("tf.sp-shd-feed", hub_rec_feed(r, shdr, TLS_SHDR_N), 0)
+    cell3("tf.sp-shd", h, hub_hs_feed(h, r), CR_ERR_SIZE, HS_WHY_RAND, HS_ST_INIT)
+    u("tf.sp-used", hub_hs_pinused(h), need)
+    segis("tf.sp-seg", h, chr, TLS_CHR_N)
+    u("tf.sp-again", hub_hs_flight2(h), CR_ERR_STATE)
+    u("tf.sp-again-why", hub_hs_why(h), HS_WHY_ORDER)
+    hub_rec_free(r)
+    r = hub_rec_new()
+    u("tf.sp-rebegin", hub_hs_begin(h, tr, TF_NOW, TF_HOST as Ptr, hub_strlen(TF_HOST as Ptr)), 0)
+    ptr_memcpy(hub_hs_random(h, 0), cr, TLS_CRAND_N as U64)
+    u("tf.sp-full", hub_hs_pin_flight(h, pin, TF_PINFULL), 0)
+    u("tf.sp-start2", hub_hs_start(h), 0)
+    u("tf.sp-sh2", putfeed(h, r, shr, TLS_SHR_N), 0)
+    u("tf.sp-cert2", putfeed(h, r, certr, TLS_CERTR_N), 0)
+    u("tf.sp-shd2", putfeed(h, r, shdr, TLS_SHDR_N), 0)
+    u("tf.sp-used2", hub_hs_pinused(h), tf_need())
+    ptr_free(cr)
+    ptr_free(shr)
+    ptr_free(certr)
+    ptr_free(shdr)
+    ptr_free(chr)
+    ptr_free(pin)
+    hub_rec_free(r)
+    hub_trust_free(tr)
+    hub_hs_free(h)
+    return
+
+# ----------------------------------------------------------------
+# 四、整条飞行逐字节：CH 段 + 第二飞行整段 + 累积哈希 + 两侧 random 的留存
+#     WIRE 里那条 CKER 含 RSA 密文 —— 它对上，说明 premaster、PS 填充、模幂三件事同时对了；
+#     CFINR 对上，说明 master secret、key_block、PRF 的 label 与 seed 拼接顺序、AEAD 的
+#     nonce/AAD 全对。这两行谁错了都会红成一片，所以每段字节各自成格。
+# ----------------------------------------------------------------
+fn fullflight():
+    let h: Ptr = hub_hs_new()
+    let tr: Ptr = hub_trust_new()
+    let r: Ptr = hub_rec_new()
+    u("tf.trust", trust_root(tr), 1)
+    let wire: Ptr = bin_of(TLS_WIRE_HEX, TLS_WIRE_N)
+    let cker: Ptr = bin_of(TLS_CKER_HEX, TLS_CKER_N)
+    let t3: Ptr = bin_of(TLS_T3_HEX, TLS_T3_N)
+    u("tf.fly", fly(h, r, tr, 1), 1)
+    segis("tf.seg-wire", h, wire, TLS_WIRE_N)
+    u("tf.wire-tail", sameb(ptr_add(hub_hs_out(h), TLS_CHR_N), cker, TLS_CKER_N), 1)
+    u("tf.seg-why", hub_hs_why(h), HS_WHY_NONE)
+    let dg: Ptr = ptr_calloc(1, HS_HASH_LEN as U64)
+    u("tf.hashof", hub_hs_hashof(h, dg), 0)
+    u("tf.hash-t3", sameb(dg, t3, TLS_T3_N), 1)
+    u("tf.txseq", hub_hs_txseq(h), 1)                 # 只有 Finished 占了一个密封序号
+    u("tf.rxseq", hub_hs_rxseq(h), 1)
+    u("tf.pinused", hub_hs_pinused(h), TLS_PREM_N - 2 + TLS_K - HS_PREM_LEN - 3)
+    u("tf.pinlen-full", hub_hs_pinlen(h), TF_PINFULL)
+    u("tf.need-eq", yes(tf_need() == TLS_PREM_N - 2 + TLS_K - HS_PREM_LEN - 3), 1)
+    ptr_free(dg)
+    ptr_free(wire)
+    ptr_free(cker)
+    ptr_free(t3)
+    hub_rec_free(r)
+    hub_trust_free(tr)
+    hub_hs_free(h)
+    return
+
+# ----------------------------------------------------------------
+# 五、服务器飞行分片投递
+#     切点不是随手取的：第一条记录的头部中间（1 字节，连版本都没到）、载荷中间、正好边界、
+#     下一条记录 3 字节长度字段中间、证书载荷中间、两条记录之间、以及**一条密封记录的中间**
+#     （那里连明文都没有，只有标签能证明到齐）。每一格判的都是同一件事：还没到齐的时候，
+#     状态机不许作出任何判决 —— 而最后一格必须正好判成 DONE。
+# ----------------------------------------------------------------
+fn fragcells():
+    let h: Ptr = hub_hs_new()
+    let tr: Ptr = hub_trust_new()
+    let r: Ptr = hub_rec_new()
+    u("tf.fg-trust", trust_root(tr), 1)
+    let stream: Ptr = bin_of(TLS_STREAM_HEX, TLS_STREAM_N)
+    let wire: Ptr = bin_of(TLS_WIRE_HEX, TLS_WIRE_N)
+    let cr: Ptr = bin_of(TLS_CRAND_HEX, TLS_CRAND_N)
+    let pin: Ptr = bin_of(TLS_PIN_HEX, TLS_PIN_N)
+    u("tf.fg-begin", hub_hs_begin(h, tr, TF_NOW, TF_HOST as Ptr, hub_strlen(TF_HOST as Ptr)), 0)
+    ptr_memcpy(hub_hs_random(h, 0), cr, TLS_CRAND_N as U64)
+    u("tf.fg-pin", hub_hs_pin_flight(h, pin, TF_PINFULL), 0)
+    u("tf.fg-start", hub_hs_start(h), 0)
+    u("tf.fg-c1", cut(h, r, stream, 0, 1), 0)
+    u("tf.fg-c1-st", hub_hs_state(h), HS_ST_SENT_CH)
+    u("tf.fg-c2", cut(h, r, stream, 1, 5), 0)
+    u("tf.fg-c3", cut(h, r, stream, 6, 64), 0)
+    u("tf.fg-c4", cut(h, r, stream, 70, 3), 0)
+    u("tf.fg-c4-st", hub_hs_state(h), HS_ST_GOT_SH)
+    u("tf.fg-c5", cut(h, r, stream, 73, 127), 0)
+    u("tf.fg-c6", cut(h, r, stream, 200, 1329), 0)
+    u("tf.fg-c6-st", hub_hs_state(h), HS_ST_GOT_CERT)
+    u("tf.fg-c7", cut(h, r, stream, 1529, 9), 0)
+    u("tf.fg-c8", cut(h, r, stream, 1538, 6), 0)
+    u("tf.fg-c8-st", hub_hs_state(h), HS_ST_SENT_CKS)
+    u("tf.fg-c9", cut(h, r, stream, 1544, 45), 1)
+    u("tf.fg-done", hub_hs_state(h), HS_ST_DONE)
+    u("tf.fg-empty", hub_rec_len(r), 0)
+    segis("tf.fg-wire", h, wire, TLS_WIRE_N)
+    u("tf.fg-rxseq", hub_hs_rxseq(h), 1)
+    u("tf.fg-used", hub_hs_pinused(h), tf_need())
+    ptr_free(stream)
+    ptr_free(wire)
+    ptr_free(cr)
+    ptr_free(pin)
+    hub_rec_free(r)
+    hub_trust_free(tr)
+    hub_hs_free(h)
+    return
+
+# 从 stream 的 off 起喂 len 个字节，然后把读环里能判的全判掉
+fn cut(h: Ptr, r: Ptr, stream: Ptr, off: I32, len: I32) -> I32:
+    when hub_rec_feed(r, ptr_add(stream, off), len) != 0:
+        return -777
+    return hub_hs_feed(h, r)
+
+# ----------------------------------------------------------------
+# 六、DONE 之后的应用数据
+#     两条记录粘成一包送来（序号 1、2）：解出的明文、内容类型、序号都判；粘包不许靠调用方自己
+#     再切一遍。第三条单独投的是 APD3 —— 与第一条同明文、不同序号，这一格才只判「一条一条送」
+#     这一件事。接下来把 APD1 **原样重放**：它对端已经发过、序号在Expected 之前，必须解不开，
+#     而且序号不许回拨。最后一格换一个新的读环重跑一次飞行，判「输出缓冲装不下就不解」：注意
+#     它红在**开完之后**，所以序号已经前进 —— 那条记录确实被认证过并被吃掉了，只是本机接不住。
+# ----------------------------------------------------------------
+fn appcells():
+    let h: Ptr = hub_hs_new()
+    let tr: Ptr = hub_trust_new()
+    let r: Ptr = hub_rec_new()
+    u("tf.ap-trust", trust_root(tr), 1)
+    let apdrs: Ptr = bin_of(TLS_APDRS_HEX, TLS_APDRS_N)
+    let apd1: Ptr = bin_of(TLS_APD1_HEX, TLS_APD1_N)
+    let apd3: Ptr = bin_of(TLS_APD3_HEX, TLS_APD3_N)
+    let txt: Ptr = bin_of(TLS_APDPT_HEX, TLS_APDPT_N)
+    let bye: Ptr = bin_of(TLS_APD2PT_HEX, TLS_APD2PT_N)
+    let body: Ptr = ptr_calloc(1, TF_SCR as U64)
+    let tp: Ptr = ptr_calloc(1, 8 as U64)
+    u("tf.ap-fly", fly(h, r, tr, 0), 1)
+    u("tf.ap-feed", hub_rec_feed(r, apdrs, TLS_APDRS_N), 0)
+    # `hub_rec_ntake` 是**累计**交出过几条记录，不是环里还压着几条。用它判粘包判得比字节数准：
+    # 每次 hub_hs_read 只准吃掉一条，所以它一格一跳。而「第二条还压在环里」这件事不用读数就
+    # 已经判了 —— fd 恒为 TF_NOFD，任何一次 pump 都会红成 EOF，第二次读却拿到了 bye。
+    u("tf.ap-fedbytes", hub_rec_len(r), TLS_APDRS_N)
+    u("tf.ap-taken0", hub_rec_ntake(r), 5)
+    let n: I32 = hub_hs_read(h, r, TF_NOFD, tp, body, TF_SCR)
+    u("tf.ap-n", n, TLS_APDPT_N)
+    u("tf.ap-type", ptr_read_i32(tp), TLS_CT_APPDATA)
+    u("tf.ap-body", sameb(body, txt, TLS_APDPT_N), 1)
+    u("tf.ap-seq", hub_hs_rxseq(h), 2)
+    u("tf.ap-taken1", hub_rec_ntake(r), 6)
+    n = hub_hs_read(h, r, TF_NOFD, tp, body, TF_SCR)
+    u("tf.ap-n2", n, TLS_APD2PT_N)
+    u("tf.ap-body2", sameb(body, bye, TLS_APD2PT_N), 1)
+    u("tf.ap-seq2", hub_hs_rxseq(h), 3)
+    # 一条一条送也要能读出来（与粘包那三行成对：证明「粘」不是「解得开」的前提）
+    u("tf.ap-single", hub_rec_feed(r, apd3, TLS_APD3_N), 0)
+    n = hub_hs_read(h, r, TF_NOFD, tp, body, TF_SCR)
+    u("tf.ap-single-n", n, TLS_APDPT_N)
+    u("tf.ap-single-seq", hub_hs_rxseq(h), 4)
+    # 重放：同一条 seq=1 的记录再发一遍。它解得开 AES-GCM 吗？解不开 —— nonce 与 AAD 里的
+    # 序号都对不上期望的那一个。序号不许因此回拨，也不许顺手推进。
+    u("tf.ap-replay", hub_rec_feed(r, apd1, TLS_APD1_N), 0)
+    cell3("tf.ap-replayed", h, hub_hs_read(h, r, TF_NOFD, tp, body, TF_SCR),
+          CR_ERR_AUTH, HS_WHY_FIN, HS_ST_INIT)
+    u("tf.ap-replay-seq", hub_hs_rxseq(h), 4)
+    u("tf.ap-taken2", hub_rec_ntake(r), 9)
+    # 装不下那一格要一个还活着的 ctx：上面那次重放已经把它判死了（作废就是作废）
+    hub_rec_free(r)
+    r = hub_rec_new()
+    u("tf.ap-fly2", fly(h, r, tr, 0), 1)
+    u("tf.ap-small-feed", hub_rec_feed(r, apdrs, TLS_APDRS_N), 0)
+    u("tf.ap-small", hub_hs_read(h, r, TF_NOFD, tp, body, 4), CR_ERR_SIZE)
+    u("tf.ap-small-why", hub_hs_why(h), HS_WHY_MSG)
+    u("tf.ap-small-st", hub_hs_state(h), HS_ST_INIT)
+    u("tf.ap-small-seq", hub_hs_rxseq(h), 2)
+    u("tf.ap-taken3", hub_rec_ntake(r), 6)
+    ptr_free(apdrs)
+    ptr_free(apd1)
+    ptr_free(apd3)
+    ptr_free(txt)
+    ptr_free(bye)
+    ptr_free(body)
+    ptr_free(tp)
+    hub_rec_free(r)
+    hub_trust_free(tr)
+    hub_hs_free(h)
+    return
+
+# ----------------------------------------------------------------
+# 七、密封记录的四格分档读数：一条**必须照解**、三条必须判死
+#     APDRX 的显式字段是一个与序号无关的数（openssl 的形状），它**必须照解**：解不开就等于把
+#     nonce 的一半按自己的口味重造了一遍，跟真服务器一条记录都谈不成。BADIV 正好反过来 ——
+#     头部显式字段与加密时用的那 8 字节不符（lie=777），必须解不开。这两格是一对方向相反的
+#     夹逼：只留任何一格，「照线上取」与「按序号重建」两种写法里总有一种能蒙混过去。
+#     BADVER 的记录头版本与 AAD 里的不一致，帧本身良构、破绽只在标签里，必须解不开；放过它
+#     就等于承认「AAD 里的版本我们可以自己编」。
+#     SFINTR 再来一次同样的分工：AEAD 是好的，坏的是 verify_data，于是序号**已经**前进。三格各配一次
+#     `hub_hs_rxseq`，才把「认证不过也顺手推进 / 顺手回拨序号」这类写法判出来。
+# ----------------------------------------------------------------
+fn negcells():
+    let tr: Ptr = hub_trust_new()
+    let h: Ptr = hub_hs_new()
+    let r: Ptr = hub_rec_new()
+    let body: Ptr = ptr_calloc(1, TF_SCR as U64)
+    let tp: Ptr = ptr_calloc(1, 8 as U64)
+    let txt: Ptr = bin_of(TLS_APDPT_HEX, TLS_APDPT_N)
+    u("tf.ng-trust", trust_root(tr), 1)
+    u("tf.ng-fly", fly(h, r, tr, 0), 1)
+    let rxexp: Ptr = bin_of(TLS_APDRX_HEX, TLS_APDRX_N)
+    u("tf.ng-rx-feed", hub_rec_feed(r, rxexp, TLS_APDRX_N), 0)
+    # 显式字段是 0ea7c0de11223344，而 AAD 里的序号是 1：这一格只可能靠「照线上那 8 字节建
+    # nonce」解得开。它和下面的 BADIV 各守一侧，合起来才把用哪 8 个字节这件事钉住。
+    let bn: I32 = hub_hs_read(h, r, TF_NOFD, tp, body, TF_SCR)
+    u("tf.ng-rx", bn, TLS_APDPT_N)
+    u("tf.ng-rx-type", ptr_read_i32(tp), TLS_CT_APPDATA)
+    u("tf.ng-rx-body", sameb(body, txt, TLS_APDPT_N), 1)
+    u("tf.ng-rx-seq", hub_hs_rxseq(h), 2)
+    u("tf.ng-rx-taken", hub_rec_ntake(r), 6)
+
+    hub_rec_free(r)
+    r = hub_rec_new()
+    u("tf.ng-fly2", fly(h, r, tr, 0), 1)
+    let badiv: Ptr = bin_of(TLS_BADIV_HEX, TLS_BADIV_N)
+    u("tf.ng-badiv-feed", hub_rec_feed(r, badiv, TLS_BADIV_N), 0)
+    u("tf.ng-badiv-seq0", hub_hs_rxseq(h), 1)
+    # 这条的密文与 APD1 逐字节相同，只有头部的显式字段被改成 777。它必须解不开 —— 那 8 个字节
+    # 在 nonce 里，因而被标签覆盖着；解得开就等于承认对端可以替我们挑 nonce 的一半。
+    cell3("tf.ng-badiv", h, hub_hs_read(h, r, TF_NOFD, tp, body, TF_SCR),
+          CR_ERR_AUTH, HS_WHY_FIN, HS_ST_INIT)
+    u("tf.ng-badiv-seq", hub_hs_rxseq(h), 1)
+
+    hub_rec_free(r)
+    r = hub_rec_new()
+    u("tf.ng-fly3", fly(h, r, tr, 0), 1)
+    let badver: Ptr = bin_of(TLS_BADVER_HEX, TLS_BADVER_N)
+    u("tf.ng-badver-feed", hub_rec_feed(r, badver, TLS_BADVER_N), 0)
+    u("tf.ng-badver-seq0", hub_hs_rxseq(h), 1)
+    cell3("tf.ng-badver", h, hub_hs_read(h, r, TF_NOFD, tp, body, TF_SCR),
+          CR_ERR_AUTH, HS_WHY_FIN, HS_ST_INIT)
+    u("tf.ng-badver-seq", hub_hs_rxseq(h), 1)
+
+    # 这一条不走 DONE 之后的路：verify_data 在握手那一格里就该判死，而它的 AEAD 是好的。
+    # 序号已经前进 —— 它被认证过、被吃进重组缓冲了，错的不是帧而是那 12 个字节。
+    hub_rec_free(r)
+    r = hub_rec_new()
+    u("tf.ng-fly4", fly(h, r, tr, 0), 1)
+    hub_rec_free(r)
+    r = hub_rec_new()
+    u("tf.ng-rebegin", hub_hs_begin(h, tr, TF_NOW, TF_HOST as Ptr, hub_strlen(TF_HOST as Ptr)), 0)
+    let cr: Ptr = bin_of(TLS_CRAND_HEX, TLS_CRAND_N)
+    let pin: Ptr = bin_of(TLS_PIN_HEX, TLS_PIN_N)
+    let shr: Ptr = bin_of(TLS_SHR_HEX, TLS_SHR_N)
+    let certr: Ptr = bin_of(TLS_CERTR_HEX, TLS_CERTR_N)
+    let shdr: Ptr = bin_of(TLS_SHDR_HEX, TLS_SHDR_N)
+    let cks: Ptr = bin_of(TLS_CCSR_HEX, TLS_CCSR_N)
+    let sfint: Ptr = bin_of(TLS_SFINTR_HEX, TLS_SFINTR_N)
+    ptr_memcpy(hub_hs_random(h, 0), cr, TLS_CRAND_N as U64)
+    u("tf.ng-pin", hub_hs_pin_flight(h, pin, TF_PINFULL), 0)
+    u("tf.ng-start", hub_hs_start(h), 0)
+    u("tf.ng-sh", putfeed(h, r, shr, TLS_SHR_N), 0)
+    u("tf.ng-cert", putfeed(h, r, certr, TLS_CERTR_N), 0)
+    u("tf.ng-shd", putfeed(h, r, shdr, TLS_SHDR_N), 0)
+    u("tf.ng-ccs", putfeed(h, r, cks, TLS_CCSR_N), 0)
+    u("tf.ng-ccs-rxseq", hub_hs_rxseq(h), 0)
+    u("tf.ng-sfin-feed", hub_rec_feed(r, sfint, TLS_SFINTR_N), 0)
+    cell3("tf.ng-sfin", h, hub_hs_feed(h, r), CR_ERR_AUTH, HS_WHY_FIN, HS_ST_INIT)
+    u("tf.ng-sfin-seq", hub_hs_rxseq(h), 1)
+    u("tf.ng-sfin-chainwhy", hub_hs_chainwhy(h), CHAIN_WHY_NONE)
+    ptr_free(cr)
+    ptr_free(pin)
+    ptr_free(shr)
+    ptr_free(certr)
+    ptr_free(shdr)
+    ptr_free(cks)
+    ptr_free(sfint)
+    ptr_free(badiv)
+    ptr_free(badver)
+    ptr_free(rxexp)
+    ptr_free(txt)
+    ptr_free(tp)
+    ptr_free(body)
+    hub_rec_free(r)
+    hub_trust_free(tr)
+    hub_hs_free(h)
+    return

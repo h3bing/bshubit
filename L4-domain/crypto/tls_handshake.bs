@@ -41,8 +41,11 @@
 #    "少收了 300KB 响应"与"对方发到一半关连接"必须是能被问出来的两个问题。
 # 9) **密钥材料只进 `mat` 这一块，`hub_hs_free` 先清零再释放**，用完即清同理。premaster
 #    上过线之后就不再有留在内存里的理由；散在七个局部缓冲里的密钥做不到这件事。
-# 10) **GCM 的 nonce = 4 字节写 IV || 8 字节显式（= 该侧记录序号），AAD = 5 字节记录头 ||
-#    8 字节显式**（RFC 5288 §3 与 openssl 的实现口径）。序号不许回绕：到上限就 `-82`，
+# 10) **GCM 的 nonce = 4 字节写 IV || 载荷里那 8 字节显式字段**（发送侧自己填序号，接收侧按线上
+#    原值 —— openssl 把显式字段当随机数发，按序号重建 nonce 只能解自己发出去的那条记录）。
+#    AAD = seq(8) || type(1) || version(2) || 明文长度(2)**（RFC 5246 §6.2.3.3 的 `additional_data`；那个长度是明文的，不是
+#    记录头里含显式字段与标签的那个数 —— openssl 在 `setup_record_header` 里先写 AAD，事后才给
+#    记录长度加上 pad）。序号不许回绕：到上限就 `-82`，
 #    宁可断线也不复用一次密钥流 —— 那是 GCM 最致命的失效模式（hub_gcm 判断 5 的同一条）。
 # 11) **待发字节由调用方推上 fd，本层只有 `hub_hs_drive`/`hub_hs_flush` 碰 fd**：这个形状让
 #    整台状态机可以纯字节驱动（门禁就这么用），也让"先干待发段、再读"的公平顺序只有一处实现。
@@ -80,7 +83,7 @@ const HS_IV = 4                                # AEAD 的隐式盐只有 4 字�
 const HS_KB_LEN = (HS_CKEY + HS_SKEY + HS_IV + HS_IV)      # = 72
 const HS_EXP_IV = 8                            # TLS 1.2 GCM 的显式 nonce
 const HS_TAG = 16
-const HS_AAD_LEN = 13                          # 5 字节记录头 + 8 字节显式 nonce（判据 10）
+const HS_AAD_LEN = 13                          # seq(8)+type(1)+ver(2)+明文长(2)（判据 10 + RFC 5246 §6.2.3.3）
 const HS_NONCE_LEN = 12
 const HS_VER = 0x0303
 const HS_REC_LEGACY = 0x0301                   # ServerHello 之前记录头里的版本号
@@ -88,7 +91,13 @@ const HS_SUITES_LEN = 4                        # SCSV + 0x009D
 const HS_SCSV = 0x00ff
 const HS_CH_MAX = 512                          # ClientHello 上限：host 最长 254，扩展定长
 const HS_CKE_MAX = (HS_HDR + 2 + 512)          # 4096 位密钥的 CKE 也不超过这个数
-const HS_FIN_REC = (REC_HDR_LEN + HS_EXP_IV + HS_FIN_LEN + HS_TAG)   # 一条密封的 Finished 记录
+# 一条密封的客户端 Finished 记录。明文含那 4 字节消息头（与 hub_hs_open 交出的一条完整
+# 握手消息同形）：只把 verify_data 装进记录，对端解出来的就是一个消息类型都不知的东西。
+const HS_FIN_REC = (REC_HDR_LEN + HS_EXP_IV + HS_HDR + HS_FIN_LEN + HS_TAG)
+# 测试缝（`hub_hs_pin_flight`）的缓冲上限：premaster 尾 46 字节 + PS。PS = k-48-3，
+# 2048 位密钥也只要 205 字节，于是 256 覆盖到 2048 位；再大的密钥由 hs_fl_rand 的
+# 「钉住的流不够用」那一臂当场报红，不会悄悄退回随机。
+const HS_PIN_MAX = 256
 
 # 状态只表示「下一步该收到什么」；「收到过什么」是 seen 位图，两者不互相顶包
 const HS_ST_INIT = 0
@@ -180,7 +189,10 @@ view HsCtx:
     opos: I32 @ 144    # 已推上 fd 的位置
     closed: I32 @ 148  # 1 = 收到过 close_notify（判据 8）
     alert: I32 @ 152   # 最后一个 alert 的 (level << 8) | desc
-const HS_CTX_SIZE = 160
+    pin: Ptr @ 160     # 测试缝 `hub_hs_pin_flight` 的字节流（HS_PIN_MAX），拥有
+    pinlen: I32 @ 168  # 0 = 没钉（生产路径恒为 0）；>0 = 钉了这么多字节
+    pinoff: I32 @ 172  # 已消费到哪：与 tests/tls_gen.py 的切片顺序是同一件事的两边
+const HS_CTX_SIZE = 176
 
 # ----------------------------------------------------------------
 # 二、字节读写小工具
@@ -256,6 +268,7 @@ fn hub_hs_new() -> Ptr:
     v.inb = ptr_calloc(1, HS_BUF_MAX as U64)
     v.tmp = ptr_calloc(1, HS_BUF_MAX as U64)
     v.mat = ptr_calloc(1, HS_MAT_BYTES as U64)
+    v.pin = ptr_calloc(1, HS_PIN_MAX as U64)
     v.hash = hub_sha2_new(SHA2_ALG_384)
     v.chain = hub_chain_new()
     v.recver = HS_REC_LEGACY
@@ -265,7 +278,7 @@ fn hub_hs_new() -> Ptr:
     let ok: I32 = 1
     when v.st == 0 || v.out == 0 || v.inb == 0 || v.tmp == 0:
         ok = 0
-    when v.mat == 0 || v.hash == 0 || v.chain == 0:
+    when v.mat == 0 || v.hash == 0 || v.chain == 0 || v.pin == 0:
         ok = 0
     when ok == 0:
         hub_hs_free(h)
@@ -279,6 +292,9 @@ fn hub_hs_free(h: Ptr):
     when v.mat != 0:
         ptr_memset(v.mat, 0, HS_MAT_BYTES as U64)           # 判据 9：先清后放
         ptr_free(v.mat)
+    when v.pin != 0:
+        ptr_memset(v.pin, 0, HS_PIN_MAX as U64)             # 钉住的那条流里就有 premaster
+        ptr_free(v.pin)
     when v.st != 0:
         ptr_free(v.st)
     when v.out != 0:
@@ -323,6 +339,11 @@ fn hub_hs_begin(h: Ptr, trust: Ptr, now: I64, host: Ptr, hostlen: I32) -> I32:
     v.closed = 0
     v.alert = 0
     v.rlen = 0
+    # 一次新握手不许带着上一次的钉住流：那是「重放上一轮的 premaster」的另一种写法。
+    v.pinlen = 0
+    v.pinoff = 0
+    when v.pin != 0:
+        ptr_memset(v.pin, 0, HS_PIN_MAX as U64)
     ptr_memset(v.mat, 0, HS_MAT_BYTES as U64)
     ptr_memset(v.st, 0, HS_MSG_MAX as U64)
     hub_chain_free(v.chain)
@@ -410,6 +431,16 @@ fn hub_hs_txseq(h: Ptr) -> I32:
     let v: HsCtx = *(h as *HsCtx)
     return v.txseq
 
+# 收方向的下一个序号。与 txseq 并排公开是为了把一类容易写错的对偶判出来：**认证失败的
+# 记录不许推进序号**（否则对端只要发一条坏记录，之后的每条好记录都会因为序号错位而全废），
+# 而 verify_data 算错的那条密封 Finished 是**认证通过**的记录，它推进。两者在返回值上都
+# 可能是 -85，只有配上这个读数才分得开。
+fn hub_hs_rxseq(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.rxseq
+
 fn hub_hs_out(h: Ptr) -> Ptr:
     when h == null:
         return 0 as Ptr
@@ -493,7 +524,12 @@ fn hub_hs_build_ch(h: Ptr, out: Ptr, outcap: I32) -> I32:
         return CR_ERR_ARG
     let sni_len: I32 = 9 + hlen        # type(2)+len(2)+listlen(2)+nametype(1)+namelen(2)+name
     let alpn_len: I32 = 15             # type(2)+len(2)+listlen(2)+(namelen(1)+8)
-    let ext_total: I32 = sni_len + alpn_len
+    # RFC 5246 §7.4.1.4.1：只要 offered 套件里有需要数字签名的（本层唯一的 0x009D 就是），
+    # supported_signature_algorithms 就是 **必带**，而且它约束的是**证书链的签名算法**（链上
+    # 每张证书 + ServerKeyExchange），不是签名密钥算法 —— 后者由套件本身定。只列本层真能验的
+    # 两种：rsa_pkcs1 + sha256 / sha384。多列（sha1、ecdsa、pss）等于承诺去做自己做不到的判决。
+    let sig_len: I32 = 10              # type(2)+len(2)+listlen(2)+scheme(4)
+    let ext_total: I32 = sni_len + alpn_len + sig_len
     let body: I32 = 2 + HS_RAND_LEN + 1 + 2 + HS_SUITES_LEN + 1 + 1 + 2 + ext_total
     let total: I32 = HS_HDR + body
     when outcap < total:
@@ -523,6 +559,12 @@ fn hub_hs_build_ch(h: Ptr, out: Ptr, outcap: I32) -> I32:
     hs_w16(o, off + 4, 9)
     hs_w8(o, off + 6, 8)
     ptr_memcpy(ptr_add(o, off + 7), "http/1.1" as Ptr, 8 as U64)
+    off = off + 15
+    hs_w16(o, off, TLS_EXT_SIG_ALGOS)
+    hs_w16(o, off + 2, 6)
+    hs_w16(o, off + 4, 4)
+    hs_w16(o, off + 6, TLS_SIG_RSA_PKCS_256)
+    hs_w16(o, off + 8, TLS_SIG_RSA_PKCS_384)
     return total
 
 # 发起：构造 + 折叠 + 入段 + 推进状态，一次做完。分开写就是留一条「忘了折叠」的路，
@@ -540,7 +582,10 @@ fn hub_hs_start(h: Ptr) -> I32:
     when n < 0:
         ptr_free(buf)
         return n
-    let rc: I32 = hs_pend(h, buf, n)
+    # 入段的是**一整条记录**（5 字节头 + 消息），入哈希的是**去掉记录头的消息**。
+    # 两者混用 hs_pend 的话，flush 出去的就是没有头的裸消息：openssl 连第一条都解不出来，
+    # 而本层自己纯字节驱动的门禁照样全绿 —— 因为喂进去的字节本来就不带它自己写的头。
+    let rc: I32 = hs_pend_rec(h, TLS_CT_HANDSHAKE, buf, n)
     when rc == 0:
         rc = hs_fold(h, buf, n)
     ptr_free(buf)
@@ -554,20 +599,23 @@ fn hub_hs_start(h: Ptr) -> I32:
 
 # ----------------------------------------------------------------
 # 六、密封与打开（判据 10）
-#     nonce = 写 IV(4) || 显式(8)，显式 = 该侧记录序号的大端 8 字节。
-#     AAD   = 记录头(5) || 显式(8)。接收侧的记录头按**收到的原值**重建：
-#     type/version 来自 take，len 就是载荷长度，一个字节都不许猜。
+#     nonce = 写 IV(4) || **线上那 8 字节显式字段**。发送侧自己挑显式 = 该侧序号（唯一性由序号
+#     保证，是合法挑法之一）；接收侧不许拿序号顶替 —— openssl 的显式字段是随机数（实测同一会话
+#     两条记录的显式是 `…84d86b` / `…84d86d`，都与序号无关），按序号重建 nonce 会把对端第一条
+#     加密记录解成标签不符。
+#     AAD   = seq(8) || type(1) || version(2) || 明文长度(2)。收侧的 type/version 按**收到的
+#     原值**重建，长度取载荷减去显式字段与标签：头里那个数是线的长度，不是明文，两者差 24。
 # ----------------------------------------------------------------
-fn hs_mknonce(h: Ptr, seq: I32, iv: Ptr, ivoff: I32) -> Ptr:
+fn hs_mknonce(h: Ptr, exp: Ptr, ivoff: I32) -> Ptr:
     let v: HsCtx = *(h as *HsCtx)
     let nc: Ptr = ptr_add(v.mat, HS_M_NONCE)
     let i: I32 = 0
     loop:
         when i >= HS_IV:
             break
-        ptr_write_u8(ptr_add(nc, i), ptr_read_u8(ptr_add(iv, ivoff + i)))
+        ptr_write_u8(ptr_add(nc, i), ptr_read_u8(ptr_add(v.mat, ivoff + i)))
         i = i + 1
-    hs_w64(nc, HS_IV, seq)
+    ptr_memcpy(ptr_add(nc, HS_IV), exp, HS_EXP_IV as U64)
     return nc
 
 # 产出一整条密封记录（含 5 字节头）的字节，返回总长；序号只在这次成功后前进
@@ -586,9 +634,14 @@ fn hub_hs_seal(h: Ptr, type: I32, pt: Ptr, n: I32, out: Ptr, outcap: I32) -> I32
     hs_w16(out, 1, HS_VER)
     hs_w16(out, 3, plen)
     hs_w64(out, REC_HDR_LEN, v.txseq)
-    let nc: Ptr = hs_mknonce(h, v.txseq, v.mat, HS_M_CIV)
+    let nc: Ptr = hs_mknonce(h, ptr_add(out, REC_HDR_LEN), HS_M_CIV)
+    # AAD 不是记录头的复制：seq 在前、且长度是**明文**长度。头里的长度含显式字段与标签，
+    # 直接抄头会把这两个数一起-authenticate 进去，对端算出来的标签就和我们的对不上。
     let aad: Ptr = ptr_add(v.mat, HS_M_AAD)
-    ptr_memcpy(aad, out, (REC_HDR_LEN + HS_EXP_IV) as U64)
+    hs_w64(aad, 0, v.txseq)
+    hs_w8(aad, 8, type)
+    hs_w16(aad, 9, HS_VER)
+    hs_w16(aad, 11, n)
     let ct: Ptr = ptr_add(out, REC_HDR_LEN + HS_EXP_IV)
     let rc: I32 = hub_gcm_seal(ptr_add(v.mat, HS_M_CKEY), nc, HS_NONCE_LEN, aad, HS_AAD_LEN,
                                pt, n, ct, ptr_add(ct, n))
@@ -614,10 +667,12 @@ fn hub_hs_open(h: Ptr, type: I32, ver: I32, pay: Ptr, n: I32, pt: Ptr, pcap: I32
     when pcap < clen:
         return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)         # 绝不截断（hub_rec 判断 6 的同一条）
     let aad: Ptr = ptr_add(v.mat, HS_M_AAD)
-    hub_rec_whead(aad, type, ver, n)
-    ptr_memcpy(ptr_add(aad, REC_HDR_LEN), pay, HS_EXP_IV as U64)
-    hs_mknonce(h, v.rxseq, v.mat, HS_M_SIV)
-    let nc: Ptr = ptr_add(v.mat, HS_M_NONCE)
+    hs_w64(aad, 0, v.rxseq)
+    hs_w8(aad, 8, type)
+    hs_w16(aad, 9, ver)
+    hs_w16(aad, 11, clen)
+    # 显式字段是载荷的前 8 字节，原样用作 nonce 的后半（见本节头上那条：对端把它当随机数发）
+    let nc: Ptr = hs_mknonce(h, pay, HS_M_SIV)
     let ct: Ptr = ptr_add(pay, HS_EXP_IV)
     let rc: I32 = hub_gcm_open(ptr_add(v.mat, HS_M_SKEY), nc, HS_NONCE_LEN, aad, HS_AAD_LEN,
                                ct, clen, pt, ptr_add(ct, clen))
@@ -806,13 +861,73 @@ fn hs_on_ticket(h: Ptr, p: Ptr, n: I32) -> I32:
 # ----------------------------------------------------------------
 # 九、第二飞行：premaster → CKE → CCS → 密封的 Finished
 # ----------------------------------------------------------------
+# 测试缝（唯一一条）：把第二飞行的两处随机 —— premaster 尾部与 PKCS#1 的 PS —— 改成由
+# fixture 指定的字节流，于是整条客户端飞行可逐字节复现。三点交代：
+#   · 它**不新增能力**：调用方本来就能用 `hub_hs_kx(h, prem)` 装进任意密钥材料，也能用
+#     `hub_hs_random(h, 0)` 改写客户端 random。可复现性早已是公开 API 的一部分，这条缝只是
+#     把「运行期随机」这一处也纳进来，好让 verify_data 与 CKE 密文进得了逐字节的考卷。
+#   · 它**不改变任何一步计算**：填充、模幂、PRF、AEAD 全部照走（见 tests/tls_gen.py 的 G4）。
+#   · 生产路径不调用它，`pinlen` 就恒为 0，`hs_fl_rand` 退化成 `hub_tls_rand` 的一层直调。
+# 钉过之后不许再来一次（那是 fixture 写错了），也不许在握手已经开始之后钉（CH 里的 random
+# 已经发出去了）。这两种情况返回码可查，且不作废 ctx：它们是调用方的错，不是对端的。
+fn hub_hs_pin_flight(h: Ptr, src: Ptr, n: I32) -> I32:
+    when h == null || src == null || n <= 0 || n > HS_PIN_MAX:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when v.pinlen != 0:
+        return CR_ERR_STATE
+    when v.state != HS_ST_INIT || v.seen != 0:
+        return CR_ERR_STATE
+    ptr_memcpy(v.pin, src, n as U64)
+    v.pinlen = n
+    v.pinoff = 0
+    *(h as *HsCtx) = v
+    return 0
+
+# 钉了多少字节 / 已消费多少。两个读数配成一对才有判决力：门禁按叶证书模长算出「这条握手
+# 该消费的随机字节数」，再把钉住的流裁到正好那么多，于是
+#   pinlen == pinused（握手成功之后）
+# 说的正是「实现侧一个字节也没多要、没少要、没触发重采」。少要或多要都会让 CKE 密文与
+# verify_data 逐字节错开，但那症状是一堆难读的十六进制；这一格把它读成一个数。
+# 生产路径上两个恒为 0。
+fn hub_hs_pinlen(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.pinlen
+
+fn hub_hs_pinused(h: Ptr) -> I32:
+    when h == null:
+        return 0
+    let v: HsCtx = *(h as *HsCtx)
+    return v.pinoff
+
+# 第二飞行的取随机。只有两个消费点（premaster 尾 46、PS 的 k-48-3），所以「fixture 的字节
+# 顺序」在实现侧也只有一处可以对错。
+fn hs_fl_rand(h: Ptr, p: Ptr, n: I32) -> I32:
+    when p == null || n < 0:
+        return CR_ERR_ARG
+    let v: HsCtx = *(h as *HsCtx)
+    when n == 0:
+        return 0
+    when v.pinlen == 0:
+        return hub_tls_rand(p, n)
+    when v.pinoff + n > v.pinlen:
+        # 钉住的流比密钥短：出题侧与实现侧不同步。宁可红在纸上，也不悄悄退回随机 ——
+        # 退回随机会把整条逐字节考卷变成一张随机考卷，而那正是它唯一的作用。
+        return hs_fail(h, CR_ERR_SIZE, HS_WHY_RAND)
+    ptr_memcpy(p, ptr_add(v.pin, v.pinoff), n as U64)
+    v.pinoff = v.pinoff + n
+    *(h as *HsCtx) = v
+    return 0
+
 # premaster = 客户端提议的最高版本(2) || 46 字节随机（判据 5）
 fn hub_hs_make_prem(h: Ptr, prem: Ptr) -> I32:
     when h == null || prem == null:
         return CR_ERR_ARG
     hs_w8(prem, 0, HS_VER / 256)
     hs_w8(prem, 1, HS_VER % 256)
-    let rc: I32 = hub_tls_rand(ptr_add(prem, 2), HS_PREM_LEN - 2)
+    let rc: I32 = hs_fl_rand(h, ptr_add(prem, 2), HS_PREM_LEN - 2)
     when rc != 0:
         ptr_memset(prem, 0, HS_PREM_LEN as U64)
         return hs_fail(h, rc, HS_WHY_RAND)
@@ -820,12 +935,15 @@ fn hub_hs_make_prem(h: Ptr, prem: Ptr) -> I32:
 
 # PKCS#1 v1.5 的 PS 段不许有 0 字节（hub_rsa 判断 2）：撞上了丢弃重采那一个字节，
 # 不换值、不偏移。连着 256 次为 0 的概率是 2^-2048，走到那条分支就是熵源坏了。
-fn hs_rand_nonzero(p: Ptr, n: I32) -> I32:
+# 两处取字节都走 hs_fl_rand：钉住时重采也是从同一条流上往后读，于是「消费顺序」这件事
+# 在实现侧仍然只有两个可对错的点（tests/tls_gen.py 的 G4 按此顺序出题，且 PS 全为非 0，
+# 那条重采臂在逐字节考卷里走不到 —— 它归 tls_handshake 门禁的随机路径管）。
+fn hs_rand_nonzero(h: Ptr, p: Ptr, n: I32) -> I32:
     when p == null || n < 0:
         return CR_ERR_ARG
     when n == 0:
         return 0
-    let rc: I32 = hub_tls_rand(p, n)
+    let rc: I32 = hs_fl_rand(h, p, n)
     when rc != 0:
         ptr_memset(p, 0, n as U64)
         return rc
@@ -840,7 +958,7 @@ fn hs_rand_nonzero(p: Ptr, n: I32) -> I32:
         loop:
             when b != 0 || tries >= 256:
                 break
-            rc = hub_tls_rand(ptr_add(p, i), 1)
+            rc = hs_fl_rand(h, ptr_add(p, i), 1)
             when rc != 0:
                 ptr_memset(p, 0, n as U64)
                 return rc
@@ -951,9 +1069,22 @@ fn hub_hs_flight2(h: Ptr) -> I32:
         hub_rsa_pub_free(key)
         return hs_fail(h, CR_ERR_TABLE, HS_WHY_MEM)
     let v1: HsCtx = *(h as *HsCtx)
-    rc = hs_rand_nonzero(ps, k - HS_PREM_LEN - 3)
-    when rc == 0:
-        rc = hub_rsa_encrypt(key, ptr_add(v1.mat, HS_M_PREM), HS_PREM_LEN, ps, ct, k)
+    rc = hs_rand_nonzero(h, ps, k - HS_PREM_LEN - 3)
+    when rc == CR_ERR_SIZE:
+        # 钉住的流不够长 —— hs_fl_rand 已经连同 why=RAND 一起判过了。再包一层 CR_ERR_KEY
+        # 就是把「出题侧与实现侧不同步」报成「公钥加密失败」，而这两件事的修法完全不同。
+        ptr_free(msg)
+        ptr_free(ct)
+        ptr_free(ps)
+        hub_rsa_pub_free(key)
+        return rc
+    when rc != 0:
+        ptr_free(msg)
+        ptr_free(ct)
+        ptr_free(ps)
+        hub_rsa_pub_free(key)
+        return hs_fail(h, rc, HS_WHY_RAND)
+    rc = hub_rsa_encrypt(key, ptr_add(v1.mat, HS_M_PREM), HS_PREM_LEN, ps, ct, k)
     hub_rsa_pub_free(key)
     when rc != 0:
         ptr_free(msg)
@@ -967,7 +1098,7 @@ fn hub_hs_flight2(h: Ptr) -> I32:
     ptr_memcpy(ptr_add(msg, HS_HDR + 2), ct, k as U64)
     ptr_free(ct)
     ptr_free(ps)
-    rc = hs_pend(h, msg, mlen)
+    rc = hs_pend_rec(h, TLS_CT_HANDSHAKE, msg, mlen)
     when rc == 0:
         rc = hs_fold(h, msg, mlen)                         # CKE 进哈希；CCS 不进（判据 3）
     ptr_free(msg)
@@ -1009,8 +1140,9 @@ fn hs_fin_out(h: Ptr) -> I32:
         ptr_free(fin)
         ptr_free(rec)
         return rc
-    rc = hub_hs_seal(h, TLS_CT_HANDSHAKE, ptr_add(fin, HS_HDR), HS_HDR + HS_FIN_LEN - HS_HDR,
-                     rec, HS_FIN_REC)
+    # 密封的是**整条握手消息**（4 字节头 + 12 字节 verify_data）。只封 body 的话，对端
+    # 解出来的是 12 个没有类型的字节 —— 它自己那份 Finished 的头部还躺在重组缓冲里等尾巴。
+    rc = hub_hs_seal(h, TLS_CT_HANDSHAKE, fin, HS_HDR + HS_FIN_LEN, rec, HS_FIN_REC)
     ptr_free(fin)
     when rc < 0:
         ptr_free(rec)
@@ -1078,7 +1210,10 @@ fn hs_on_finished(h: Ptr, p: Ptr, n: I32) -> I32:
     ptr_free(dig)
     when rc != 0:
         return hs_fail(h, rc, HS_WHY_KEY)
-    let ok: I32 = hs_cteq(ptr_add(v0.mat, HS_M_VFYC), p, HS_FIN_LEN)
+    # 比的是 VFYE：hs_server_vfy 把服务端那一份落在这一格，HS_M_VFYC 里躺着的还是**本机自己**
+    # 发出去的那 12 个字节。抄错这一格的症状极难认 —— 一条好的 Finished 会解不开，而被改坏的
+    # 那条恰好也解不开，于是正向格与反向格一起绿，只有逐字节考卷能让它现形（tls_flight）。
+    let ok: I32 = hs_cteq(ptr_add(v0.mat, HS_M_VFYE), p, HS_FIN_LEN)
     when ok != 1:
         return hs_fail(h, CR_ERR_AUTH, HS_WHY_FIN)
     let v: HsCtx = *(h as *HsCtx)
@@ -1129,7 +1264,11 @@ fn hub_hs_feed(h: Ptr, r: Ptr) -> I32:
             return rc
         when hub_hs_state(h) == HS_ST_DONE:
             return 1
-        when hub_rec_len(r) == 0:
+        # 半条记录也是「还要读」。这里不能用 hub_rec_len 判：环里只要有字节 len 就 >0，
+        # 而那条没到齐的记录每次 take 都回 END，于是循环转不完 —— TCP 分段正落在记录中间
+        # 就中招（生产路径上 hub_hs_drive 一样会挂）。take 在 END 时把 need 写成缺的字节数、
+        # 成功时写 0，环空时 need = REC_HDR_LEN，所以 need>0 恰是「该去读」的那个信号。
+        when hub_rec_need(r) > 0:
             return 0
     return 0
 
