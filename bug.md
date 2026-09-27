@@ -5567,9 +5567,9 @@ tier=review conv=0 rc=0  plan=0  left=1 turns=6  tools=5  writes=0 compiles=0 to
 /tmp/bsh_agent_bench_live/r.bs   "// keep"                  ← 审查档没动它（goal=READ 的应有结果）
 ```
 
-`grep -rl "ms-89a9d706" .` 与 `grep -rl ... /tmp/bsh_agent_bench_live/` 都为空 —— 凭据只在环境变量里，
-没进任何文件、没进任何一行输出。这一条原本由门禁侧守着（两条联机门禁 grep `SUPERSECRET`），
-这里是它在**真凭据**下的同一条断言。
+把 token 原文当字面量 `grep -rl` 一遍仓库、一遍 `/tmp/bsh_agent_bench_live/`，两处都为空 ——
+凭据只在环境变量里，没进任何文件、没进任何一行输出（这一句自己也守这条：它不落那个串）。
+它原本是门禁侧的一条断言（两条联机门禁 grep `SUPERSECRET`），这里是它在**真凭据**下的同一次。
 
 **「跑通全流程」需要三个数，不是一个**：`rc` 说是不是端点停的，`plan` 说收尾门放没放行，
 `left` 说申报的树跑没跑完。三趟里 `review` 那一档把三种病各演了一次，只有配上这两个新数才分得开：
