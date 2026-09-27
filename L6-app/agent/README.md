@@ -1154,6 +1154,9 @@ P1 不依赖此项。
 
 每阶段验证：`bin/bshost --check` 全绿 → `tests/run.sh`（PASS 只增不减）→
 `tests/errors.sh` 10/10 → `tests/scan.sh` 基线不增长 → 相关 `*_cross.sh` 逐字节一致。
+提交之后还要在**干净 worktree** 里重跑一遍，且把 `bin/bshost` 与 `bin/bscc` 一起带过去 ——
+这两个产物不入库，少带 `bscc` 时那几张「要真编一遍代码」的考卷会**假红**（`compiles=0` 打头，
+见 `bug.md §65.4`，那一节登记的正是把环境读成了依赖）。
 后一阶段发现前一阶段缺陷，回那一层修，不在下游打补丁。
 
 ---

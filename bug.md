@@ -5517,27 +5517,67 @@ tier=%s conv=%d rc=%d turns=%d tools=%d writes=%d compiles=%d tok=%d
 不该由"让基准跑绿"这个动机顺手做掉 —— 那一改动会把"我们发了几发请求"这笔账也变得不可信，
 而这份表唯一值钱的地方就是它是**开销的实测**。因此登记为待决，不动实现。
 
-### 65.4 提交后另有一笔账要还：四张 agent 门禁只在**工作树**里绿
+### 65.4 干净树里那四张红：缺的不是未提交的源码，是**没纳管的 `bin/bscc`** —— 一次把环境读成依赖的误诊
+
+> 本小节原先的登记（"四张门禁只在**工作树**里绿，是一笔更早的悬空依赖"）**是错的**，
+> 错的正是它自己主张要防的那类事：拿一个没控住变量的对照，替环境签了源码的名。
+> 下面是重跑后的读法，保留原判词是为了留下这一课，不是为了留着它。
 
 提交这一批之后，用 `git worktree` 在**干净树**里把这一批的门禁重跑了一遍：
-`tls_flight` / `tls_handshake` / `agent_wire` / `agent_llm_min` 全绿 —— 这一刀自带的那几张考卷
-不依赖任何未提交的改动。但同一棵干净树里这四张是红的：
+`tls_flight` / `tls_handshake` / `agent_wire` / `agent_llm_min` 全绿。但同一棵干净树里这四张红：
 
 ```
 agent_bench  agent_loop_min  agent_sched  agent_tree_prompt     （output mismatch）
 ```
 
-红法不是崩，是**读数差一格**（`agent_bench`：`conv=0 turns=7 compiles=0` 对表里的
-`conv=1 turns=5 compiles=1`，且多出一串 `F100 F105 F107 F109`）。把 `msg_log`/`agent_host`/
-`agent_verbs`/`session` 四个未提交文件搬进干净树，它们**仍然红** —— 说明缺的那半在别处
-（`core.bs` 与 `L1-base/hub_text.bs` 那一族改动里）。前一个提交 `e6b2cee` 同样红这四张，
-所以这不是本轮引入的回归，是一笔**更早的悬空依赖**：门禁绿、库侧改动没绿，两者被工作树
-临时缝在一起。
+红法不是崩，是**读数差一格**，而那一格全都指向同一处：
 
-这条登记的意义在于拆掉一个自我安慰：`tests/run.sh` 在开发机上 104/104 绿，**不等于**
-提交历史是绿的。口径因此补一句：**每批提交之后，在干净 worktree 里重跑本批门禁 + 全组 agent**，
-两边都绿才叫「这批活了」。这一笔留作下一个提交的前提（把那四张的红法读干净再改，
-不许顺手把 `.out` 挪成影子）。
+```
+agent_bench     期望 conv=1 turns=5 compiles=1 → 实得 conv=0 turns=7 compiles=0，前缀多出 F100 F105 F107 F109
+agent_loop_min  期望 verdict=0  compiles=1      → 实得 verdict=-72 compiles=0 open=2 gate_used=2
+```
+
+`compiles=0` 是钥匙。**这些考卷的 mock 智能体最后一步要真的把代码编一遍**，编译器就是
+`<ROOT>/bin/bscc`；而 `bin/` 下只有两个 `.json` 清单入了库，`bshost` 与 `bscc` 都是本地引导链
+（BS 自举）造出来的产物，`git worktree add` 出来的树里根本没有这两个文件。没有编译器，
+mock 的那次 `compile` 失败 → 收尾门不放行 → 轮数多两圈 → `conv` 归零；`F100/F105/F107/F109`
+这类前缀正是该档自己打出来的"这一格红了"。同一批那四张绿的考卷不编 BS，所以不受影响 ——
+**绿与红的分界，恰好落在"有没有叫 bscc"这一条上，而不是落在提交与否上。**
+
+判死的实验：只把 `bin/bscc` 一个文件拷进那棵干净树，源码一字未动，四张**全绿**。
+
+```
+cp bin/bscc /tmp/bsh_dirty/bin/bscc
+bash tests/run.sh agent_bench agent_loop_min agent_sched agent_tree_prompt   → 4/4 GREEN
+```
+
+再把整组搬过去复核一遍，这才是"提交历史绿不绿"的那个答案：
+
+```
+git worktree add /tmp/bsh_full HEAD && cp bin/bshost bin/bscc /tmp/bsh_full/bin/
+bash tests/run.sh                                                          → PASS=84 FAIL=0
+```
+
+**84 而非 104**：多的那 20 张是 gui / font / png / hub_text / hub_path 那一族，考卷文件本身还
+躺在未提交的一侧（`??` 状态），不是绿也不是红，是不存在。这两条线各归各的账，别把"没带过去"
+读成"过去了但红"。
+
+原先那句"把四个未提交文件搬进干净树它们仍然红，所以缺的那半在别处"也**没有错在观察，错在推理**：
+那一次对照里 bscc 同样缺席，"仍然红"只证明了那四个文件不是变量，却被读成了"另有源码悬空"。
+前一个提交 `e6b2cee` 同样红这四张 —— 现在看这是必然的（同一棵树里同样没有 bscc），
+而不是"更早的悬空依赖"的证据。**这笔账因此销掉：提交历史本身是绿的。**
+
+口径补一条，且是把上一轮那条补严：干净树复核**必须带上未纳管的构建产物**才叫复核。
+
+```
+git worktree add /tmp/x HEAD
+cp bin/bshost bin/bscc /tmp/x/bin/        ← 少了这一行，红的不是代码，是环境
+bash tests/run.sh <本批门禁> <全组 agent>
+```
+
+推论（也是这一课值钱的地方）：门禁红的时候先问"这格红的**读数形状**指向哪一层"——
+`compiles=0` 指向工具链，`conv=0` 指向判据，`exit 63` 指向编译。上一轮我没读形状就动了归因，
+正是 `§64` 那条"大表红了先读第一格"的反面：这次是第一格（`compiles`）读晚了。
 
 ### 65.5 全流程跑通的那一趟，与「跑通」这个词需要的三个数
 
