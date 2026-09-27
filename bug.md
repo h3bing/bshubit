@@ -5459,7 +5459,7 @@ FAIL tls_flight: bin/bshost exit 63
    反过来，如果第一格绿而后面的红，那才说明问题在下游。这条读表顺序写在这里，是因为
    「失败计数」在大表上完全没有信息量（63 与 1 是同一种病）。
 
-## 六十五、真端点第一次把三档基准跑完：一档收敛，两档被端点的两种「今天不给力」打断 —— 而这两种必须分得开
+## 六十五、真端点把三档基准跑完了：全绿那一趟是第四趟 —— 前三趟被端点的两种「今天不给力」打断，而这两种必须与「模型没干完」分得开
 
 §63/§64 那两处修完之后，`agent_bench_live`（真模型档，不进门禁）第一次有了能读的第二轮读数。
 两次连续运行，同一个端点、同一个模型、同一套判据：
@@ -5538,3 +5538,49 @@ agent_bench  agent_loop_min  agent_sched  agent_tree_prompt     （output mismat
 提交历史是绿的。口径因此补一句：**每批提交之后，在干净 worktree 里重跑本批门禁 + 全组 agent**，
 两边都绿才叫「这批活了」。这一笔留作下一个提交的前提（把那四张的红法读干净再改，
 不许顺手把 `.out` 挪成影子）。
+
+### 65.5 全流程跑通的那一趟，与「跑通」这个词需要的三个数
+
+补上 `plan`/`left` 前后连跑三趟（同一端点、同一模型、同一套判据；`tok` 是该档预算表里的累计数）：
+
+```
+# 甲：三档全绿 —— 本次登记的验收读数（这一趟早于 plan/left 那次改动，所以表里还没有这两格）
+tier=write  conv=1 rc=0 turns=8  tools=8  writes=1 compiles=1 tok=22113
+tier=change conv=1 rc=0 turns=6  tools=5  writes=1 compiles=1 tok=10691
+tier=review conv=1 rc=0 turns=4  tools=3  writes=0 compiles=0 tok=6727
+conv write=1 change=1 review=1
+# 乙：write 收敛；change 撞上 -53（而它的树其实已经跑完、收尾门也放行了）；review 收尾门根本没跑到
+tier=write  conv=1 rc=0  plan=1  left=0 turns=10 tools=10 writes=2 compiles=1 tok=30660
+tier=change conv=0 rc=-53 plan=1  left=0 turns=5  tools=5  writes=1 compiles=1 tok=6918
+tier=review conv=0 rc=0  plan=-1 left=0 turns=4  tools=4  writes=0 compiles=0 tok=7143
+# 丙：write 与 change 收敛；review 收尾门判了不合格，且还剩一个节点没执行
+tier=write  conv=1 rc=0  plan=1  left=0 turns=9  tools=11 writes=1 compiles=1 tok=22565
+tier=change conv=1 rc=0  plan=1  left=0 turns=6  tools=5  writes=1 compiles=1 tok=10637
+tier=review conv=0 rc=0  plan=0  left=1 turns=6  tools=5  writes=0 compiles=0 tok=10913
+```
+
+盘上的产物是这一趟真正的验收（不是那行 `conv`）：
+
+```
+/tmp/bsh_agent_bench_live/n.bs   "fn nop():\n    return"   ← 模型自己新建、自己 compile 过、自己跑了那条校验命令
+/tmp/bsh_agent_bench_live/c.bs   "// new"                   ← 从 "// old" 改过来的
+/tmp/bsh_agent_bench_live/r.bs   "// keep"                  ← 审查档没动它（goal=READ 的应有结果）
+```
+
+`grep -rl "ms-89a9d706" .` 与 `grep -rl ... /tmp/bsh_agent_bench_live/` 都为空 —— 凭据只在环境变量里，
+没进任何文件、没进任何一行输出。这一条原本由门禁侧守着（两条联机门禁 grep `SUPERSECRET`），
+这里是它在**真凭据**下的同一条断言。
+
+**「跑通全流程」需要三个数，不是一个**：`rc` 说是不是端点停的，`plan` 说收尾门放没放行，
+`left` 说申报的树跑没跑完。三趟里 `review` 那一档把三种病各演了一次，只有配上这两个新数才分得开：
+
+| 趟 | 读数 | 是什么病 |
+|---|---|---|
+| 甲 | `rc=0 plan=1 left=0` | 没病，收敛 |
+| 乙 | `rc=0 plan=-1 left=0` | 收尾门**根本没跑到**（轮数用完前模型就自己收口了） |
+| 丙 | `rc=0 plan=0 left=1` | 收尾门**判了不合格**，且申报的树还剩一个节点没执行 |
+
+而乙的 `change` 是另一种味道：`rc=-53` 但 `plan=1 left=0`、`writes=1 compiles=1` ——
+**该干的活干完了，最后一发请求被端点掐了**。只有 `conv` 的时候它和「没干活」同格；
+只有 `rc` 的时候前三件还是混在一起。于是这一档的口径定型为：
+**表上每一格都是一个能单独变坏的数**。判据（`conv` 的算法）一个字没改，改的全是读数。
