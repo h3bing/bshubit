@@ -5516,3 +5516,25 @@ tier=%s conv=%d rc=%d turns=%d tools=%d writes=%d compiles=%d tok=%d
 （退避多久、重试几发、`-53` 与 `-54` 是否区别对待、token 预算是否重复计费）是一组设计决定，
 不该由"让基准跑绿"这个动机顺手做掉 —— 那一改动会把"我们发了几发请求"这笔账也变得不可信，
 而这份表唯一值钱的地方就是它是**开销的实测**。因此登记为待决，不动实现。
+
+### 65.4 提交后另有一笔账要还：四张 agent 门禁只在**工作树**里绿
+
+提交这一批之后，用 `git worktree` 在**干净树**里把这一批的门禁重跑了一遍：
+`tls_flight` / `tls_handshake` / `agent_wire` / `agent_llm_min` 全绿 —— 这一刀自带的那几张考卷
+不依赖任何未提交的改动。但同一棵干净树里这四张是红的：
+
+```
+agent_bench  agent_loop_min  agent_sched  agent_tree_prompt     （output mismatch）
+```
+
+红法不是崩，是**读数差一格**（`agent_bench`：`conv=0 turns=7 compiles=0` 对表里的
+`conv=1 turns=5 compiles=1`，且多出一串 `F100 F105 F107 F109`）。把 `msg_log`/`agent_host`/
+`agent_verbs`/`session` 四个未提交文件搬进干净树，它们**仍然红** —— 说明缺的那半在别处
+（`core.bs` 与 `L1-base/hub_text.bs` 那一族改动里）。前一个提交 `e6b2cee` 同样红这四张，
+所以这不是本轮引入的回归，是一笔**更早的悬空依赖**：门禁绿、库侧改动没绿，两者被工作树
+临时缝在一起。
+
+这条登记的意义在于拆掉一个自我安慰：`tests/run.sh` 在开发机上 104/104 绿，**不等于**
+提交历史是绿的。口径因此补一句：**每批提交之后，在干净 worktree 里重跑本批门禁 + 全组 agent**，
+两边都绿才叫「这批活了」。这一笔留作下一个提交的前提（把那四张的红法读干净再改，
+不许顺手把 `.out` 挪成影子）。
