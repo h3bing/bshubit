@@ -5705,3 +5705,44 @@ tests/cases/agent_ui_stream.bs   # OrchCfg 字面量补 err_msg: 0 as Ptr
 还有一条测量的教训，与 §65.4 同族：**两套门禁不要并行跑**。这一轮一次 `gui_render_headless`
 `exit 124`（30 秒超时）看似新缺陷，实为同刻另有一趟 `run.sh` 在争 CPU；单独重跑即 105/105。
 读法与 §65.4 那条一样 —— 红先读形状：`exit 124` 指向时间/资源，不指向判据。
+
+### 66.6 真端点复跑：这一刀的验收不是"跑绿了"，是"红的时候读得出端点说了什么"
+
+换模型 id 之前先撞了一次全档 -53。三趟连打、读数一字不差：
+
+```
+tier=write  conv=0 rc=-53 plan=-1 left=0 turns=1 tools=0 writes=0 compiles=0 tok=0
+tier=change conv=0 rc=-53 plan=-1 left=0 turns=1 tools=0 writes=0 compiles=0 tok=0
+tier=review conv=0 rc=-53 plan=-1 left=0 turns=1 tools=0 writes=0 compiles=0 tok=0
+```
+
+`turns=1 tools=0 tok=0` 的形状（§65.4 那条读法）说的是**第一发请求就没成**，不是模型没干活。
+一句一发钱的探针（`tests/probe/live_err.bs`，故意指到不存在的路径 / 用真路径）当场读出端点的原话：
+
+```
+rc=-53 err_msg=[上游返回 HTTP 400：{"error":{"message":"Model id : deepseek-ai/DeepSeek-V3 ,
+       has no provider supported","request_id":"…"}}]
+tail=[端点这一轮没有可用回答（-53）：上游返回 HTTP 400：…。这一格是收发层断的，
+      不是你干得不好 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。]
+```
+
+端点把 `deepseek-ai/DeepSeek-V3` 下架了 —— **这与本仓库一字无关**。本轮之前，这句话根本读不到：
+那句诊断是 `llm_wire_fail_status` 现造的，以前跟着 `resp` 一起被 free，只剩一个 -53。
+于是这一刀的验收标准落地成一句话：**能红的门禁不是会红的门禁，是红了读得出为什么的门禁**。
+
+换 `deepseek-ai/DeepSeek-V4-Pro`（`GET /v1/models` 列出的现役 id）后三档全绿：
+
+```
+tier=write  conv=1 rc=0 plan=1 left=0 turns=13 tools=11 writes=2 compiles=2 tok=31815
+tier=change conv=1 rc=0 plan=1 left=0 turns=6  tools=5  writes=1 compiles=1 tok=10325
+tier=review conv=1 rc=0 plan=1 left=0 turns=3  tools=3  writes=0 compiles=0 tok=4885
+conv write=1 change=1 review=1
+```
+
+盘上产物仍是真正的验收（`/tmp/bsh_agent_bench_live/`）：`n.bs` = `fn nop():\n    return`
+（模型自建、自编、自跑校验命令，所以 `write` 档 `compiles=2` 而非 1）；`c.bs` = `// new`
+（由 `// old` 改来）；`r.bs` = `// keep`（审查档一个字没动，`writes=0` 是 `GOAL_READ` 的应有结果）。
+凭据仍只在环境变量里：把 token 原文当字面量 `grep -rl` 一遍仓库、一遍产出目录，两处皆空。
+
+**端点侧的两条事实随时间变，读数得能自己站稳**：模型 id 会下架（本轮），瞬时形状会变（§65.1）。
+所以这一档不写"某个模型收敛了"，写的是"**三档收敛，且失败那一趟读得出端点的原话**"。
