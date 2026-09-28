@@ -1,6 +1,6 @@
 #!/bin/bash
-# LLM 传输联机门禁（TLS 档）：本地 mock（127.0.0.1，自签 2048 位）跑「https」行的六条路径 ——
-# 无信任库硬失败、握手+密封往返、回填二轮、TLS 里的非 2xx、不受信证书、端口未监听。
+# LLM 传输联机门禁（TLS 档）：本地 mock（127.0.0.1，自签 2048 位）跑「https」行的七条路径 ——
+# 无信任库硬失败、握手+密封往返、回填二轮、TLS 里的非 2xx、不受信证书、端口未监听、跨记录的大请求。
 # 与 run.sh 分开：门禁主链必须**断网**可重放（只碰 127.0.0.1，不出公网），且每例 30s 上限。
 # 证书每次现签：仓库自带的 tests/pki_gen.py 是 1024 位测试密钥，openssl 3.x 不肯用它当服务端。
 # 用法: bash tests/agent_https_roundtrip.sh
@@ -57,6 +57,14 @@ class H(BaseHTTPRequestHandler):
             return
         if "CHUNK" in json.dumps(req, ensure_ascii=False):
             self.reply_chunked(200, CHUNKED)
+            return
+        # 跨记录档：把**对面真正读到的体长**回进 content。客户端只发得出一条记录时，
+        # 这里根本凑不满 Content-Length（读不到就挂在 rfile.read 上），所以这一格同时
+        # 是「发全了」与「发的是那么多字节」两件事的对端口径。
+        if "BIGPAD" in json.dumps(req, ensure_ascii=False):
+            self.reply(200, {"choices": [{"message": {"role": "assistant", "content": "got=%d" % n},
+                                          "finish_reason": "stop"}],
+                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}})
             return
         has_tool = any(m.get("role") == "tool" for m in req.get("messages", []))
         self.reply(200, DONE if has_tool else CALL)
@@ -133,6 +141,7 @@ s3 err=-53 diag_has_status=1
 s4 err=-162 chain_said=1
 s5 err=-52 open_reason=-52
 s6 chunked err=0 finish=1 content=[分帧完成] calls_null=1
+s8 err=0 finish=1 sent=20146 over_record=1 got_equals=1
 s7 count=0
 EXP_TEXT
 
@@ -144,7 +153,7 @@ if grep -q "SUPERSECRET" "$GOT"; then
     echo "FAIL 诊断里漏出了凭据"; exit 1
 fi
 if diff -u "$EXP" "$GOT" > /dev/null; then
-    echo "agent_https_roundtrip: OK (9/9)"
+    echo "agent_https_roundtrip: OK (10/10)"
     exit 0
 fi
 echo "FAIL agent_https_roundtrip 输出不一致:"

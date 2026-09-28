@@ -1,0 +1,89 @@
+# 一次性联机探针（不进门禁）：把「一发超过一条 TLS 记录的请求」打到真端点上看一次。
+# 为什么单独要这一发：离线那档（s8）用本地 mock 数字节，而**公网 TLS 网关会不会把分片
+# 边界当成异常**是 mock 答不了的问题 —— openssl/python 接受分片不等于中间的网关也接受。
+# 端点、路径、模型、凭据一律来自环境变量，脚本里一个都不落；auth 只进请求头。
+# 用法: LLM_HOST=... LLM_PORT=443 LLM_MODEL=... LLM_AUTH="Bearer xxx" LLM_PATH=/v1/chat/completions \
+#        bin/bshost tests/probe/live_big_req.bs --run --quiet
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/transport_https.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+
+# 填充长度：20000 字节 > 一条记录的明文上限（16376），所以这一发必然跨到第二条记录
+const PAD = 20000
+const REC_PLAIN = 16376
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn content_len(resp: Ptr) -> I32:
+    let c: Ptr = llm_response_content(resp)
+    when c == 0:
+        return 0
+    return hub_strlen(c) as I32
+
+fn envport(s: Ptr, dflt: I32) -> I32:
+    when s == 0 || hub_strlen(s) == 0:
+        return dflt
+    let unit: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    let used: I32 = hub_text_parse_i64(s, unit)
+    let v: I32 = *(unit as *I64) as I32
+    ptr_free(unit)
+    when used <= 0 || v <= 0 || v > 65535:
+        return dflt
+    return v
+
+fn main() -> I32:
+    let host: Ptr = hub_getenv("LLM_HOST")
+    let path: Ptr = hub_getenv("LLM_PATH")
+    let model: Ptr = hub_getenv("LLM_MODEL")
+    let auth: Ptr = hub_getenv("LLM_AUTH")
+    when host == 0 || model == 0:
+        hub_println("live=skip 需要 LLM_HOST / LLM_MODEL" as Ptr)
+        return 0
+    when path == 0 || hub_strlen(path) == 0:
+        path = "/v1/chat/completions" as Ptr
+    llm_transport_https_init()
+    let ep: Ptr = llm_endpoint_new(host, envport(hub_getenv("LLM_PORT"), 443), path, auth)
+
+    let pad: Ptr = tool_heap_zero(PAD + 1)
+    let i: I32 = 0
+    loop:
+        when i >= PAD:
+            break
+        ptr_write_u8(ptr_add(pad, i), 122)   # 'z'：单字节，让体长这个数好算
+        i = i + 1
+
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "下面那段 z 是填充，不要复述它。" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, pad, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, "只回两个字：收到" as Ptr, 0 as Ptr)
+    tool_heap_free(pad)
+
+    let req: Ptr = llm_request_new(model, "https" as Ptr, ep, log)
+    let sent: Ptr = llm_req_serialize(req)
+    let slen: I32 = hub_bytes(sent)
+    tool_heap_free(sent)
+    llm_request_set_limits(req, 16, 0, CHOICE_AUTO)
+    let resp: Ptr = llm_chat(req)
+    llm_request_free(req)
+    when resp == 0:
+        hub_println("big=resp0" as Ptr)
+        return 1
+    hub_println(hub_format("big err=%d finish=%d sent=%d over_record=%d clen=%d tok=%d" as Ptr,
+                           llm_response_err(resp), llm_response_finish(resp) as I32, slen,
+                           yes(slen > REC_PLAIN), content_len(resp), llm_response_tokens(resp)) as Ptr)
+    let m: Ptr = llm_response_msg(resp)
+    when m != 0 && hub_strlen(m) > 0:
+        hub_println(hub_format("big diag=[%.160s]" as Ptr, m) as Ptr)
+    llm_response_free(resp)
+    msg_log_free(log)
+    llm_endpoint_free(ep)
+    llm_transport_clear()
+    return 0

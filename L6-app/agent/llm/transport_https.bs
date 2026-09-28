@@ -50,6 +50,7 @@ const LLM_HTTPS_TIMEOUT_MS = 60000      # 连接与单次 recv 的上限，防�
 const LLM_HTTPS_READ_UNIT  = 16384      # 一条 TLS 记录的明文上限
 const LLM_HTTPS_PLAIN_MAX  = 16400      # 解密落点：REC_BODY_MAX + 余量
 const LLM_HTTPS_BODY_CAP   = 2097152    # 累加器预算（与 llm_wire 的上限同值，提前一档收手）
+const LLM_HTTPS_SEND_UNIT  = (REC_BODY_MAX - HS_EXP_IV - HS_TAG)   # 一条记录的明文上限：seal 装不下就报错，分片是这一行的活
 
 # 错误码（-161..-164 段：LLM_* 只到 -58，GUI 段从 -201 起，此处不与他族重叠）
 const LLM_HTTPS_ERR_TRUST      = -161   # 信任库不可用（路径读不到 / 一张锚都没装进）
@@ -273,6 +274,24 @@ fn llm_https_ring_diag(c: Ptr, out: Ptr) -> I32:
 # 四、exchange：请求体文本进、响应体文本出
 # ----------------------------------------------------------------
 
+# 把一串应用数据送到位：按**一条记录的明文上限**切开，逐条密封发送。
+# L4 那一层刻意「装不下就报错，不自动分片」（hub_hs_seal 的判据 10）—— 分片边界属于
+# 「谁在往线上写字」的判断，不属于记录原语；而对 HTTP 来说这几条记录是同一条字节流，
+# 对面看不见边界。这一处与 http 行那个允许短写的分段发送是同一个职责的两型：
+# 一型防内核缓冲区，一型防记录上限。序号由 seal 每条往前推，这里不管、也不许再留一份。
+fn llm_https_send_all(hs: Ptr, fd: I32, data: Ptr, n: I32) -> I32:
+    let off: I32 = 0
+    loop:
+        when off >= n:
+            break
+        let piece: I32 = n - off
+        when piece > LLM_HTTPS_SEND_UNIT:
+            piece = LLM_HTTPS_SEND_UNIT
+        when hub_hs_write(hs, fd, TLS_CT_APPDATA, ptr_add(data, off), piece) != piece:
+            return off
+        off = off + piece
+    return off
+
 fn llm_https_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
     when conn == 0 || req == 0 || out == 0:
         return LLM_ERR_ROW
@@ -294,10 +313,13 @@ fn llm_https_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
     when wire == 0:
         return llm_wire_fail(LLM_ERR_EXCHANGE, out, "请求组装失败（报文头拼不出或缓冲不足）" as Ptr)
     let wlen: I32 = hub_bytes(wire)
-    let wrote: I32 = hub_hs_write(c.hs, c.fd, TLS_CT_APPDATA, wire, wlen)
+    let wrote: I32 = llm_https_send_all(c.hs, c.fd, wire, wlen)
     tool_heap_free(wire)
+    # 这句话只说**我们数得到的事**：送出多少、还差多少。以前它写的是「连接在发送阶段断开
+    # （密封记录未写完整条）」，而那一体在请求超过一条记录时**一个字节都没上过线** ——
+    # 把「我们自己装不下」说成「对面断了」，读日志的人就会去查重连，而该改的是这一行。
     when wrote != wlen:
-        return llm_wire_fail(LLM_ERR_EXCHANGE, out, "上游连接在发送请求阶段断开（密封记录未写完整条）" as Ptr)
+        return llm_wire_fail(LLM_ERR_EXCHANGE, out, hub_format("发送请求时连接断开：整串 %d 字节只送出 %d，对面不再收" as Ptr, wlen, wrote) as Ptr)
     return llm_https_read_reply(conn, out)
 
 # 读环：一条记录一次解密，判决全交 llm_wire；本层只管「还有没有下一条」。
