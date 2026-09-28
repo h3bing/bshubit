@@ -89,8 +89,9 @@ view OrchCfg:
     plan_passed: I32 @ 92    # 轮末快照：-1 = 本轮没申报计划 / 0 = 申报了但门没过 / 1 = 门过了
     plan_left:   I32 @ 96    # 轮末快照：申报的树里还剩几项没落地（没申报即 0）
     fill_uctx: Ptr @ 104     # fill 的第二参：回调自己的用户上下文（借用，谁挂的钩子谁负责它活过本 cfg）
+    err_msg:   Ptr @ 112     # 最后一次收发失败的诊断文本（Tier-2，本 cfg 所有；见 §二之二）
 
-const ORCH_CFG_SIZE = 112
+const ORCH_CFG_SIZE = 120
 
 # ----------------------------------------------------------------
 # 一、配置载体
@@ -110,15 +111,27 @@ fn orch_cfg_new(ctx: Ptr, log: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr, g
         ctx: ctx, log: log, model: model, transport: transport, endpoint: endpoint,
         fill: 0, fill_uctx: 0 as Ptr, goal: goal, max_tokens: 0, temperature_centi: 0,
         gate_used: 0, turns: 0, writes: 0, open_writes: 0, compiles_ok: 0, tool_calls: 0,
-        plan_rejects: 0, plan_degraded: 0, plan_passed: -1, plan_left: 0
+        plan_rejects: 0, plan_degraded: 0, plan_passed: -1, plan_left: 0,
+        err_msg: 0 as Ptr
     }
     return p
 
 fn orch_cfg_free(cfg: Ptr):
     when cfg == 0:
         return
+    # 诊断副本是 Tier-2（tool_heap_dup_text 造的），跟 cfg 同生共死：漏这一句就是一块
+    # 够不着的孤儿，而这一块的存活期正好跨过一次失败轮 —— 最容易漏清的那一类
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    tool_heap_free(v.err_msg)
     tool_heap_free(cfg)
     return
+
+# 最后一次收发失败的诊断文本。回 0 有两种来路（这一轮没失败过 / 失败时行层本来就没话
+# 可说），两者由 orch_run 的返回值分诊：码才是那件确定发生了的事，这句文本只是它的展开
+fn orch_err_msg(cfg: Ptr) -> Ptr:
+    when cfg == 0:
+        return 0 as Ptr
+    return (*(cfg as *OrchCfg)).err_msg
 
 fn orch_cfg_set_limits(cfg: Ptr, max_tokens: I32, temperature_centi: I32):
     when cfg == 0:
@@ -215,6 +228,10 @@ fn orch_run(cfg: Ptr) -> I32:
     # 对话，那比一句难听的收尾更坏。取消不走这里：那是人按的，工具回执已经说了实况。
     when st == BUDGET_ERR_EXHAUST || st == BUDGET_ERR_WALL:
         orch_budget_say(chk.ctx, chk.log)
+    # 同一处病的另一格：收发失败那一轮。行层把话说到了字（"上游返回 HTTP 503：…"），
+    # 编排层以前只带走一个码，那句诊断随 resp 一起被 free —— 见 §二之二
+    when orch_llm_err(st):
+        orch_llm_say(chk.log, st, (*(cfg as *OrchCfg)).err_msg)
     # 树的结论只能在树还活着的时候取：`tree_plan_clear` 之后一切都来不及了（判断 5：
     # 本层不落盘，跨进程恢复靠重新规划）。所以快照排在回收前面 —— 反过来的话宿主
     # 永远读到「没申报」，而基准要看恰恰是这一个数
@@ -251,6 +268,38 @@ fn orch_budget_say(ctx: Ptr, log: Ptr) -> Void:
                                budget_kind_text(kind), lv.turns_used, lv.max_turns,
                                lv.compiles_used, lv.max_compiles, lv.tool_calls_used,
                                lv.max_tool_calls, lv.tokens_used, lv.tokens_cap) as Ptr
+    msg_log_push(log, MSG_ROLE_USER, text, 0 as Ptr)
+    return
+
+# ----------------------------------------------------------------
+# 二之二、收发失败那一轮也说完结
+# 行层（llm_wire / transport_http / transport_https）为每一种断法都备了一句可以直接回灌
+# 给模型的话 —— "上游返回 HTTP 503：…"、"chunked 解码后的总长超过 2MB 上限，已放弃"。
+# 以前这句话停在 LlmResponse.err_msg 里，orch_ask 拿到非 0 就把整个 resp free 掉，只带走一
+# 个码：下一轮读日志的人看见的仍是半截话，宿主拿到的仍是一个既可能是限流、也可能是连不上、
+# 也可能是响应体不合法的 -53。诊断因此要在 free 之前抄一份，归 cfg 所有。
+#
+# 只对 -51..-55 说话：那是「这一轮没拿到可用回答」。-56/-57/-58 是注册表与分配的自家缺陷，
+# 对模型编一句「收发断了」等于造一句假话 —— 额度那一档同样的事同样的处置（没判过的不说）。
+# 取消与额度各有专属句，这里不重叠。
+# ----------------------------------------------------------------
+
+# 这句话是不是本轮的收发实况：判定与 orch_ask 的出口一一对应，新增码必须同步这一处
+fn orch_llm_err(code: I32) -> Bool:
+    when code == LLM_ERR_TRANSPORT || code == LLM_ERR_OPEN || code == LLM_ERR_EXCHANGE || code == LLM_ERR_PARSE || code == LLM_ERR_EMPTY:
+        return true
+    return false
+
+fn orch_llm_say(log: Ptr, code: I32, msg: Ptr) -> Void:
+    when log == 0:
+        return
+    let text: Ptr = 0 as Ptr
+    when msg != 0 && hub_strlen(msg) > 0:
+        text = hub_format("端点这一轮没有可用回答（%d）：%s。这一格是收发层断的，不是你干得不好 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code, msg)
+    else:
+        # 空诊断也是实况：请求发出去了、响应没成形，行层本来就没话可说。这里既不留空串，
+        # 也不替它编一句「连接失败」—— 码才是那件确定发生了的事
+        text = hub_format("端点这一轮没有可用回答（%d）：行层没给出诊断。这一格是收发层断的，不是你干得不好 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code)
     msg_log_push(log, MSG_ROLE_USER, text, 0 as Ptr)
     return
 
@@ -301,6 +350,15 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
         return LLM_ERR_PARSE
     let err: I32 = llm_response_err(resp)
     when err != 0:
+        # 诊断必须在 free 之前抄走：resp 一没，那句"上游返回 HTTP 503"就再没人能读到。
+        # 一份 cfg 至多一条：失败即终止本轮（orch_loop 拿到非 0 就 return），所以这里不是
+        # "在多条里挑最后一条"，而是把唯一一条搬出 resp 的寿命。赋值前 free 旧值守的是
+        # 既有归属规则 —— 这段文本归 cfg 所有，不留一份没人认的副本
+        let dup: Ptr = tool_heap_dup_text(llm_response_msg(resp))
+        let cur: OrchCfg = *(cfg as *OrchCfg)
+        tool_heap_free(cur.err_msg)
+        cur.err_msg = dup
+        *(cfg as *OrchCfg) = cur
         llm_response_free(resp)
         return err
     let content: Ptr = llm_response_content(resp)
