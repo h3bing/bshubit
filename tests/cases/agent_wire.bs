@@ -43,7 +43,7 @@ import "L2-structure/hub_slice.bs"
 import "L6-app/agent/llm/llm_transport.bs"
 import "L6-app/agent/llm/llm_wire.bs"
 
-const AW_UNITS: I32 = 164
+const AW_UNITS: I32 = 181
 const AW_STEP_ALL: I32 = 0            # step<=0 = 一次喂完
 
 let fails: I32 = 0
@@ -169,7 +169,9 @@ let g_want: I32 = 0
 fn mkbody(n: I32) -> Ptr:
     # 每块只有 1 字节：块数 = 字节数/6，于是「每轮从头重走」的代价按**块数**平方地长出来。
     # 若这里用 4KB 的大块，重走一轮只要 25 步，O(n²) 与 O(n) 在门禁里根本分不开。
-    let p: Ptr = tool_heap_zero(n * 6 + 5)
+    # 多留 1 字节终止 0：喂料那侧用 hub_strlen 量这段，少一个终止符就量到缓冲区外面，
+    # 读到的数是堆布局的函数 —— 一改动别的文件，vol.*.fed 就凭空 +1。
+    let p: Ptr = tool_heap_zero(n * 6 + 6)
     let w: I32 = 0
     let k: I32 = 0
     loop:
@@ -462,7 +464,59 @@ fn volume():
     return
 
 # ----------------------------------------------------------------
-# 八、驱动
+# 八、请求侧：一发 POST 的字节 —— 两条传输行共用 llm_wire_build 这一处
+# 这一组为什么出现在**分帧**的考卷里：请求侧以前没有任何一格读过自己发出去的字节，
+# 于是「少写一个 User-Agent」的全部症状是公网网关回的那一发 200 + `choices:null`
+# —— 在我们这一侧读起来像「端点没产出任何补全」（-54），而考卷全绿、基准全红。
+# 头部里有一格是**准入条件**而不是装饰，它就得有一格看着；顺序与归属也一并钉住：
+# 身份在头里、凭据只在头里、Content-Length 是字节数。
+# ----------------------------------------------------------------
+
+const AW_QPATH: Ptr = "/v1/chat/completions"
+const AW_QHOST: Ptr = "example.test"
+const AW_QAUTH: Ptr = "Bearer t-1"
+const AW_QBODY: Ptr = "{\"messages\":[{\"role\":\"user\",\"content\":\"读一遍这个文件\"}]}"
+const AW_UA: Ptr = "User-Agent: bshubit/1.0 bs-agent"
+const AW_BLANK: Ptr = "\r\n\r\n"
+
+fn request():
+    let blen: I32 = hub_strlen(AW_QBODY)
+    let w: Ptr = llm_wire_build(AW_QPATH, AW_QHOST, 0 as Ptr, AW_QBODY, blen)
+    code("req.nauth.built", yes(w != 0), 1)
+    code("req.nauth.start", yes(hub_text_find(w, "POST /v1/chat/completions HTTP/1.1\r\n" as Ptr) == 0), 1)
+    code("req.nauth.ua", yes(hub_text_find(w, AW_UA) >= 0), 1)
+    code("req.nauth.no_auth", yes(hub_text_find(w, "Authorization" as Ptr) < 0), 1)
+    # 身份必须在空行**之前**：掉进 body 就等于把客户端指纹说给模型听
+    code("req.nauth.in_head", yes(hub_text_find(w, AW_UA) < hub_text_find(w, AW_BLANK)), 1)
+    # 上限写的是字节数：体里带中文，按字符数算的那一版会短几字节，网关据此切体 → 半截 JSON
+    code("req.nauth.cl_bytes", yes(hub_text_find(w, hub_format("Content-Length: %d\r\n" as Ptr, blen)) >= 0), 1)
+    code("req.nauth.body_tail", eqc(ptr_add(w, hub_text_find(w, AW_BLANK) + 4), AW_QBODY), 1)
+    tool_heap_free(w)
+
+    let w2: Ptr = llm_wire_build(AW_QPATH, AW_QHOST, AW_QAUTH, AW_QBODY, blen)
+    code("req.auth.built", yes(w2 != 0), 1)
+    code("req.auth.ua", yes(hub_text_find(w2, AW_UA) >= 0), 1)
+    code("req.auth.header", yes(hub_text_find(w2, AW_QAUTH) >= 0), 1)
+    # 带不带 auth 都只许差那一行：body 从空行之后起，那里不许出现凭据
+    code("req.auth.not_in_body", yes(hub_text_find(ptr_add(w2, hub_text_find(w2, AW_BLANK) + 4), AW_QAUTH) < 0), 1)
+    tool_heap_free(w2)
+
+    # 入口守卫：缺 path / 长度为负都不该造出一发请求；空体却是合法的一发
+    code("req.guard.path", yes(llm_wire_build(0 as Ptr, AW_QHOST, 0 as Ptr, AW_QBODY, blen) == 0), 1)
+    code("req.guard.len", yes(llm_wire_build(AW_QPATH, AW_QHOST, 0 as Ptr, AW_QBODY, -1) == 0), 1)
+    # host 与 body 这两道也各要有一格：删掉守卫里的那一句若无人红，那一格就是无人看管的判决。
+    # body 那一格刻意带 blen=0 —— 守卫被删掉时这发该「造出一封空体信」而不是崩在 memcpy 上，
+    # 红要红得能被点名，不该红成一个信号。
+    code("req.guard.host", yes(llm_wire_build(AW_QPATH, 0 as Ptr, 0 as Ptr, AW_QBODY, blen) == 0), 1)
+    code("req.guard.body", yes(llm_wire_build(AW_QPATH, AW_QHOST, 0 as Ptr, 0 as Ptr, 0) == 0), 1)
+    let w3: Ptr = llm_wire_build(AW_QPATH, AW_QHOST, 0 as Ptr, AW_BLANK, 0)
+    code("req.empty.built", yes(w3 != 0), 1)
+    code("req.empty.cl0", yes(hub_text_find(w3, "Content-Length: 0\r\n" as Ptr) >= 0), 1)
+    tool_heap_free(w3)
+    return
+
+# ----------------------------------------------------------------
+# 九、驱动
 # ----------------------------------------------------------------
 
 fn main() -> I32:
@@ -471,6 +525,7 @@ fn main() -> I32:
     chunks()
     drips()
     volume()
+    request()
     when units != AW_UNITS:
         hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, AW_UNITS) as Ptr)
     code("aw.units", yes(units == AW_UNITS), 1)

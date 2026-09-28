@@ -1,0 +1,364 @@
+# ================================================================
+# @title: agent_trunc 门禁 — 话没说完的那一轮：不许当收口，也不许拿去判收尾
+# @layer: tests
+# @category: test
+# @description: 分档钉住编排层自己判出的两种「这一轮没有可用回答」：-73 回答被 max_tokens
+#   切断（残句与否都算）、-74 的 200 但内容全空。逐档验：退码与专属收尾句、只发一发请求
+#   （不重试）、被切断的一轮**不进**收尾门、带工具调用的截断照旧执行并继续、-72/-75 与正常
+#   收口都不许多写一个字、原因逐格点名（不许并成一句「收发层断的」）
+# @related: L6-app/agent/orchestrator.bs, tests/cases/agent_llm_error.bs, tests/cases/agent_budget.bs
+# @ai_keywords: 测试, 截断, max_tokens, finish_reason, 收尾门, 错误码, 轮末收尾, agent
+# @usage: bash tests/run.sh agent_trunc
+# @complexity: high
+# ================================================================
+#
+# 这一档补的是 `-73` 那个码**从来没被任何考卷走到过**的账。它在码表里写着「输出被
+# max_tokens 截断且无工具调用，本轮推不动」，判据却写成 `content == 0 && raw == 0`
+# —— 只有端点在第一个 token 之前就切断才算。真端点实测的是另一种形状：把 max_tokens
+# 压到 32，回一段 15 字节的残句加 `finish_reason=length`，编排层照旧回 `rc=0`：
+# 一句没说完的话被当成「模型收工了」，宿主读到的是成功。
+#
+# 三条判据各有各的档，缺一条就是空证：
+#   ① 形状判据要覆盖「有残句」的那一种（本例一、三档）；
+#   ② 判负必须排在收尾门**前面**（二档：GOAL_EDIT 一个文件没写，回的必须是 -73 而不是
+#      「收尾被拒」—— 拿半截话去判「你没落盘」，是给一个没说完的证人定罪）；
+#   ③ 截断的**工具调用**不许算截断（五档：arguments 到不了合法 JSON，逐条由参数解析与
+#      守卫判，本轮继续；把它一并判负就等于把一条能救的轮次推去重来）。
+# 反方向的靶在六、七档：-72/-75 与正常收口都不许多写一个字，且 -73/-74 那两句里不许出现
+# 「收发层断的」—— 三种原因（重连、加 max_tokens、看端点策略）并成一句就只剩一个处置方向。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/orchestrator.bs"
+
+const GWS = "/tmp/bsh_agent_trunc"
+
+# 收尾句的骨架：三格共用的那半句、各自点名的那半句、以及**不该出现**的那半句
+const SAY = "端点这一轮没有可用回答"
+const CUTCAP = "max_tokens=64"
+const CUTNO = "端点自己的输出上限"
+const NOTWIRE = "收发层断的"
+const EMPTYT = "content 与 tool_calls 都是空的"
+const GATEN = "收尾被拒"
+# 模型那半截原话：它在日志里必须还在 —— 收尾句是系统补的交代，不是把残句抹掉
+const STUB = "第二步正要"
+
+# 四种端点形状（G_OK 是对照组，不是断）
+const G_OK: I32 = 0
+const G_CUT: I32 = 1
+const G_CUTCALL: I32 = 2
+const G_EMPTY: I32 = 3
+
+const R_OK = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"这一轮说完了。\"},\"finish_reason\":\"stop\"}]}"
+const R_CUT = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"第一步读完，第二步正要\"},\"finish_reason\":\"length\"}]}"
+const R_EMPTY = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":\"stop\"}]}"
+# 截断的**工具调用**：arguments 是完整的一段（真端点切在哪儿不由我们定），
+# 判据只问「这一轮的 finish=length 有没有被推去判负」
+const A_READ = "{\\\"path\\\":\\\"t.txt\\\"}"
+const R_CALL = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"length\"}]}"
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+let G_EP: Ptr = 0 as Ptr
+let G_CTX: Ptr = 0 as Ptr
+let G_BUDGET: Ptr = 0 as Ptr
+let G_LOG: Ptr = 0 as Ptr
+let G_MODE: I32 = 0
+let G_TURN: I32 = 0
+let REQ_N: I32 = 0
+let REQ_LAST: Ptr = 0 as Ptr
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_println(hub_format("FAIL id=%d" as Ptr, id) as Ptr)
+    return
+
+fn yes(c: Bool) -> I32:
+    when c:
+        return 1
+    return 0
+
+fn log_count(needle: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            return n
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, needle) >= 0:
+                n = n + 1
+        cur = v.next
+    return n
+
+# 残句与收尾句的先后是「谁给谁作保」的唯一读数：两条都在但顺序反了，
+# 读盘的人看到的仍是模型说完了一句不完整的话
+fn log_index_of(needle: Ptr) -> I32:
+    let i: I32 = 0
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            return -1
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, needle) >= 0:
+                return i
+        i = i + 1
+        cur = v.next
+    return -1
+
+fn log_last_content() -> Ptr:
+    let last: Ptr = 0 as Ptr
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            break
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            last = v.content
+        cur = v.next
+    return last
+
+fn log_tail_has(needle: Ptr) -> I32:
+    let last: Ptr = log_last_content()
+    when last == 0:
+        return 0
+    when hub_text_find(last, needle) < 0:
+        return 0
+    return 1
+
+fn log_tail_is_user() -> I32:
+    let role: I32 = 0
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            break
+        let v: MsgRecord = *(cur as *MsgRecord)
+        role = v.role as I32
+        cur = v.next
+    when role == MSG_ROLE_USER as I32:
+        return 1
+    return 0
+
+# 工具结果记了几条：五档要靠它证明那条被切断的 tool_call **真的执行了**而不是被跳过
+fn log_tool_rows() -> I32:
+    let n: I32 = 0
+    let cur: Ptr = msg_log_head(G_LOG)
+    loop:
+        when cur == 0:
+            return n
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.role == MSG_ROLE_TOOL as I32:
+            n = n + 1
+        cur = v.next
+    return n
+
+# ----------------------------------------------------------------
+# 假传输：按 G_MODE 决定这一发回的是哪种端点形状；G_TURN 让截断的工具调用那一档
+# 第一发改判、第二发改成正常收口（否则那条 loop 出不去）
+# ----------------------------------------------------------------
+
+fn mock_open(ep: Ptr) -> Ptr:
+    return ep
+
+fn mock_close(conn: Ptr) -> I32:
+    when conn == 0:
+        return LLM_ERR_ROW
+    return 0
+
+fn mock_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    REQ_N = REQ_N + 1
+    G_TURN = G_TURN + 1
+    tool_heap_free(REQ_LAST)
+    REQ_LAST = tool_heap_dup_text(req)
+    let body: Ptr = R_OK as Ptr
+    when G_MODE == G_CUT:
+        body = R_CUT as Ptr
+    else:
+        when G_MODE == G_EMPTY:
+            body = R_EMPTY as Ptr
+        else:
+            # 第一发回「被切断的工具调用」，第二发改成正常收口：这条 loop 才有出口
+            when G_MODE == G_CUTCALL:
+                when G_TURN == 1:
+                    body = hub_format(R_CALL as Ptr, A_READ as Ptr)
+                else:
+                    body = R_OK as Ptr
+    *(out as *Ptr) = tool_heap_dup_text(body)
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+# ----------------------------------------------------------------
+# 一档一套：新日志 + 新 ctx + 新预算（会话用不上：这里没有取消要判的形状）
+# ----------------------------------------------------------------
+
+fn case_new() -> I32:
+    G_BUDGET = tool_budget_default()
+    G_CTX = tool_ctx_create(GWS as Ptr, 0 as Ptr, "alice" as Ptr, G_BUDGET)
+    when G_CTX == 0:
+        return 0
+    G_LOG = msg_log_new()
+    msg_log_push(G_LOG, MSG_ROLE_SYSTEM, "你是 bshubit 的编程智能体。" as Ptr, 0 as Ptr)
+    msg_log_push(G_LOG, MSG_ROLE_USER, "把这份工作做一遍" as Ptr, 0 as Ptr)
+    G_TURN = 0
+    return 1
+
+fn case_free():
+    msg_log_free(G_LOG)
+    tool_ctx_free(G_CTX)
+    tool_budget_free(G_BUDGET)
+    G_LOG = 0 as Ptr
+    G_CTX = 0 as Ptr
+    G_BUDGET = 0 as Ptr
+    return
+
+fn case_run(goal: U8, cap: I32) -> I32:
+    let cfg: Ptr = case_cfg(goal, cap)
+    when cfg == 0:
+        return ORCH_ERR_ARG
+    let st: I32 = orch_run(cfg)
+    orch_cfg_free(cfg)
+    return st
+
+fn case_cfg(goal: U8, cap: I32) -> Ptr:
+    let cfg: Ptr = orch_cfg_new(G_CTX, G_LOG, "t-model" as Ptr, "etrunc" as Ptr, G_EP, goal)
+    when cfg == 0:
+        return 0 as Ptr
+    orch_cfg_set_limits(cfg, cap, 0)
+    return cfg
+
+fn main() -> I32:
+    hub_mkdir(GWS as Ptr, 493)
+    tool_registry_init()
+    chk(llm_transport_register("etrunc" as Ptr, mock_open, mock_exchange, mock_close, LLM_TLS_NO) == 0, 1)
+    G_EP = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+
+    # ---- 一、有残句的截断（真端点实测的那一格）：判负、说完结、不重试 ----------
+    chk(case_new() == 1, 10)
+    G_MODE = G_CUT
+    let pre1: I32 = REQ_N
+    chk(case_run(GOAL_READ, 64) == ORCH_ERR_TRUNC, 11)
+    # 只发一发：这一档故意不重试（重试既救不了形状，又把「发了几发」这笔账读脏）
+    chk(REQ_N - pre1 == 1, 12)
+    chk(log_count(SAY as Ptr) == 1, 13)
+    chk(log_tail_has(SAY as Ptr) == 1, 14)
+    chk(log_tail_has("-73" as Ptr) == 1, 15)
+    chk(log_tail_has(CUTCAP as Ptr) == 1, 16)
+    chk(log_tail_is_user() == 1, 17)
+    # 原因逐格点名：被切断不是收发层断的，把两者并成一句就只剩一个处置方向
+    chk(log_tail_has(NOTWIRE as Ptr) == 0, 18)
+    # 模型那半截原话必须还在，且排在系统那句前面
+    chk(log_count(STUB as Ptr) == 1, 19)
+    chk(log_index_of(STUB as Ptr) < log_index_of(SAY as Ptr), 20)
+    # 下一轮真发出去时这句要在请求里 —— 否则它只是写给本例自己看的
+    G_MODE = G_OK
+    let pre2: I32 = REQ_N
+    let cfg1: Ptr = case_cfg(GOAL_READ, 64)
+    chk(orch_run(cfg1) == TOOL_ERR_OK, 21)
+    chk(REQ_N - pre2 == 1, 22)
+    chk(hub_text_find(REQ_LAST, SAY as Ptr) >= 0, 23)
+    # 上一跑留下的那句不该被再补一遍：收尾句只属于它那一轮
+    chk(log_count(SAY as Ptr) == 1, 24)
+    orch_cfg_free(cfg1)
+    case_free()
+
+    # ---- 二、顺序：被切断的一轮不进收尾门（GOAL_EDIT、一个文件都没写） ----------
+    # 判据以前排在门后：改动类目标被切断时先收到「你没写下任何文件」的提醒，白花两发请求，
+    # 最后回的还是 -72 而不是「这一轮的话被切了」那个真因
+    chk(case_new() == 1, 30)
+    G_MODE = G_CUT
+    let cfg2: Ptr = case_cfg(GOAL_EDIT, 64)
+    let st2: I32 = orch_run(cfg2)
+    chk(st2 == ORCH_ERR_TRUNC, 31)
+    chk(log_count(GATEN as Ptr) == 0, 32)
+    chk(log_count(SAY as Ptr) == 1, 33)
+    # 提醒一次都没花：收尾门的计数是「有没有拿去判过」的读数
+    let c2: OrchCfg = *(cfg2 as *OrchCfg)
+    chk(c2.gate_used == 0, 34)
+    orch_cfg_free(cfg2)
+    case_free()
+
+    # ---- 三、没带 max_tokens 的截断：要说「端点自己的上限」，不许写成 0 ----------
+    chk(case_new() == 1, 40)
+    G_MODE = G_CUT
+    chk(case_run(GOAL_READ, 0) == ORCH_ERR_TRUNC, 41)
+    chk(log_tail_has(CUTNO as Ptr) == 1, 42)
+    chk(log_tail_has("max_tokens=0" as Ptr) == 0, 43)
+    chk(log_tail_is_user() == 1, 44)
+    case_free()
+
+    # ---- 四、200 但内容全空：另一种形状、另一句实况，同样只发一发 ----------
+    chk(case_new() == 1, 50)
+    G_MODE = G_EMPTY
+    let pre4: I32 = REQ_N
+    chk(case_run(GOAL_READ, 64) == ORCH_ERR_EMPTY, 51)
+    chk(REQ_N - pre4 == 1, 52)
+    chk(log_tail_has("-74" as Ptr) == 1, 53)
+    chk(log_tail_has(EMPTYT as Ptr) == 1, 54)
+    chk(log_tail_has(NOTWIRE as Ptr) == 0, 55)
+    chk(log_tail_is_user() == 1, 56)
+    case_free()
+
+    # ---- 五、对照组甲：截断的是**工具调用** —— 照旧执行、本轮继续、一个字不写 ----
+    chk(case_new() == 1, 60)
+    G_MODE = G_CUTCALL
+    let pre5: I32 = REQ_N
+    chk(case_run(GOAL_READ, 64) == TOOL_ERR_OK, 61)
+    chk(REQ_N - pre5 == 2, 62)
+    chk(log_tool_rows() == 1, 63)
+    chk(log_count(SAY as Ptr) == 0, 64)
+    chk(log_count(GATEN as Ptr) == 0, 65)
+    case_free()
+
+    # ---- 六、对照组乙：一整轮没被切、也没失败 —— 一个字都不许多 ----------------
+    chk(case_new() == 1, 70)
+    G_MODE = G_OK
+    chk(case_run(GOAL_READ, 64) == TOOL_ERR_OK, 71)
+    chk(log_count(SAY as Ptr) == 0, 72)
+    chk(case_run(GOAL_EDIT, 64) == ORCH_ERR_GATE, 73)
+    # 这一跑是「放宽到一切非 0 就说」唯一的靶：-72 已经有收尾门自己那两句了
+    chk(log_count(GATEN as Ptr) == 2, 74)
+    chk(log_count(SAY as Ptr) == 0, 75)
+    case_free()
+
+    # ---- 七、宿主读数：两种形状都没有行层原话，且各自的账不互串 ----------------
+    chk(case_new() == 1, 80)
+    G_MODE = G_CUT
+    let cfgA: Ptr = case_cfg(GOAL_READ, 64)
+    chk(orch_run(cfgA) == ORCH_ERR_TRUNC, 81)
+    G_MODE = G_EMPTY
+    let cfgB: Ptr = case_cfg(GOAL_READ, 64)
+    chk(orch_run(cfgB) == ORCH_ERR_EMPTY, 82)
+    # 编排层自己判出的形状：行层本来就没话可说，err_msg 必须是 0 而不是一句编的
+    chk(orch_err_msg(cfgA) == 0, 83)
+    chk(orch_err_msg(cfgB) == 0, 84)
+    # 两个 cfg 各说各的：一份日志被两轮写，收尾句就是两句、码各点各的名
+    chk(log_count("-73" as Ptr) == 1, 85)
+    chk(log_count("-74" as Ptr) == 1, 86)
+    chk(log_count(SAY as Ptr) == 2, 87)
+    # 切断那一轮只走了一步（轮数读数与「没重试」是同一件事的两面）
+    chk(orch_turns(cfgA) == 1, 88)
+    orch_cfg_free(cfgA)
+    orch_cfg_free(cfgB)
+    # 空 cfg 走完整套路不许崩：读数是 0，free 是无操作
+    chk(orch_turns(0 as Ptr) == 0, 89)
+    orch_cfg_free(0 as Ptr)
+    chk(orch_err_msg(0 as Ptr) == 0, 90)
+    case_free()
+
+    hub_print(hub_format("P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    return yes(FAIL > 0)

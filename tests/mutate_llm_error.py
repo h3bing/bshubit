@@ -30,7 +30,7 @@ SRC = "L6-app/agent/orchestrator.bs"
 GATE = ["bin/bshost", "tests/cases/agent_llm_error.bs", "--run", "--quiet"]
 GOLD = "tests/expected/agent_llm_error.out"
 
-SAY_PUSH = ('        text = hub_format("端点这一轮没有可用回答（%d）：行层没给出诊断。'
+SAY_PUSH = ('                text = hub_format("端点这一轮没有可用回答（%d）：行层没给出诊断。'
             '这一格是收发层断的，不是你干得不好 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code)\n'
             '    msg_log_push(log, MSG_ROLE_USER, text, 0 as Ptr)')
 
@@ -43,10 +43,10 @@ MUTS = [
      "        *(cfg as *OrchCfg) = cur\n",
      ""),
     ("K2 silent exit", "失败那一轮不补收尾句",
-     "    when orch_llm_err(st):\n        orch_llm_say(chk.log, st, (*(cfg as *OrchCfg)).err_msg)\n",
+     "    when orch_no_answer(st):\n        orch_no_answer_say(chk.log, st, (*(cfg as *OrchCfg)).err_msg, chk.max_tokens)\n",
      ""),
     ("K3 say on any code", "说话范围放宽到一切非 0",
-     "    when code == LLM_ERR_TRANSPORT || code == LLM_ERR_OPEN || code == LLM_ERR_EXCHANGE || code == LLM_ERR_PARSE || code == LLM_ERR_EMPTY:\n        return true\n    return false\n",
+     "    when code == LLM_ERR_TRANSPORT || code == LLM_ERR_OPEN || code == LLM_ERR_EXCHANGE || code == LLM_ERR_PARSE || code == LLM_ERR_EMPTY || code == ORCH_ERR_TRUNC || code == ORCH_ERR_EMPTY:\n        return true\n    return false\n",
      "    return code != 0\n"),
     ("K4 impersonate assistant", "收尾句冒充模型说过的话",
      SAY_PUSH + "\n",
