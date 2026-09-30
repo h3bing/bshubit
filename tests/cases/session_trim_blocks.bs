@@ -1,0 +1,176 @@
+# ================================================================
+# @title: session_trim_blocks 门禁 — 裁剪**不得**造出悬空的 tool 消息
+# @layer: tests
+# @category: test
+# @description: 断言轮末裁剪按「轮块」切、且切完 tool_call_id 与 tool_calls 仍然配对。
+#   这条门禁盯的是一个**尚未接线**的能力（轮末裁剪，bug.md 缺口 B2/B3）：今天
+#   `session_trim` 只按位置保首尾丢中段，**不认消息链的结构**，而一段真实的
+#   agent 对话长这样：
+#       user → assistant(tool_calls) → tool(tool_call_id) × N → user → …
+#   位置裁剪会从**中间**切开，把 `tool` 行留下而它的 `tool_call_id` 出处（那条
+#   assistant）已经被丢掉 —— 产出**结构上损坏的会话**。下一次请求把这串发回
+#   LLM，OpenAI 兼容端点会因「tool 消息没有对应 tool_call」整轮报错；模型看到
+#   的也是一个讲不通的历史。这不是「少了几条历史」，是**把会话写坏了**。
+#   规则（一条就够）：**只从 user 行开始丢，且一直丢到下一条 user 行为止**。
+# 配对因此恒完整 —— 丢的是整轮，不是半轮。
+#   另钉三件：尾部一条不留（keep_tail=0，丢的区间右端落到链尾）、无解时回
+#   `SESS_ERR_TRIM` 且**一条都不动**、以及「保尾 N 条」= 尽量往早丢 ——
+#   切点取**最靠后**的合法 user 行（第一版取最靠前，3200 条的链上只丢 4 条，
+#   实际保了 2696 条，看着像裁剪没干活）。
+#   本件先钉判据（切完之后每条 tool 都能在链上找到它的 assistant 出处），
+#   接线时它就是那张不退化的门禁。
+# @related: L6-app/agent/session.bs, L6-app/agent/msg_log.bs, L6-app/agent/orchestrator.bs
+# @ai_keywords: 测试, 裁剪, 配对, 悬空 tool, 轮块, 消息链, session_trim_blocks
+# @usage: bash tests/run.sh session_trim_blocks
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_path.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/session.bs"
+
+let G_BAD: I32 = 0
+
+fn code(what: Ptr, got: I32, want: I32) -> Void:
+    hub_print(what as Ptr)
+    hub_print_char(32)
+    hub_print_int(got)
+    hub_print_char(10)
+    when got != want:
+        G_BAD = G_BAD + 1
+    return
+
+fn bad(why: Ptr) -> Void:
+    G_BAD = G_BAD + 1
+    hub_print(why as Ptr)
+    hub_print_newline()
+    return
+
+# 一条 tool 消息的出处（它 tool_call_id 指向的那条 assistant）还在不在链上。
+# 判据的本质是这一条：**裁完之后，每一条 role=tool 的行都能找到它的出处**。
+# 找得到 = 配对完整；找不到 = 悬空（会话已坏）。
+fn dangling(s: Ptr) -> I32:
+    let lg: Ptr = session_log(s)
+    let cur: Ptr = msg_log_head(lg)
+    let n: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        when msg_record_role(cur) == 4:                 # MSG_ROLE_TOOL
+            let id: Ptr = msg_record_tool_calls(cur)     # 这条 tool 自己的 payload 不含 id
+            # tool_call_id 存在 MsgRecord 的第 3 格（见 §13.5 落账形状），用 node_id 旁的读口取：
+            let tid: Ptr = ptr_read_ptr(ptr_add(cur, 16))
+            when tid != 0:
+                # 沿链找有没有一条 assistant 的 tool_calls 里写着这个 id
+                let found: I32 = 0
+                let w: Ptr = msg_log_head(lg)
+                loop:
+                    when w == 0:
+                        break
+                    when msg_record_role(w) == 3:        # MSG_ROLE_ASSISTANT
+                        let raw: Ptr = msg_record_tool_calls(w)
+                        when raw != 0 && hub_text_find(raw, tid) >= 0:
+                            found = 1
+                            break
+                    w = msg_record_next(w)
+                when found == 0:
+                    n = n + 1
+        cur = msg_record_next(cur)
+    return n
+
+fn main() -> I32:
+    let s: Ptr = session_new("alice" as Ptr, "s1" as Ptr, 0 as Ptr)
+    when s == 0:
+        hub_print("t0.new_failed" as Ptr)
+        return 1
+    let lg: Ptr = session_log(s)
+
+    # ---- 造三轮，每轮 user + assistant(带 tool_calls) + 两条 tool ----
+    let r: I32 = 0
+    loop:
+        when r >= 3:
+            break
+        msg_log_push(lg, MSG_ROLE_USER, "u" as Ptr, 0 as Ptr)
+        let a: Ptr = msg_log_push(lg, MSG_ROLE_ASSISTANT, "a" as Ptr, 0 as Ptr)
+        msg_record_set_tool_calls(a, hub_format("[{\"id\":\"call_%d\"}]" as Ptr, r) as Ptr)
+        msg_log_push(lg, MSG_ROLE_TOOL, "t0" as Ptr, hub_format("call_%d" as Ptr, r) as Ptr)
+        msg_log_push(lg, MSG_ROLE_TOOL, "t1" as Ptr, hub_format("call_%d" as Ptr, r) as Ptr)
+        r = r + 1
+    # 每轮 4 条 → 共 12 条
+    hub_print_int(msg_log_count(lg))
+    hub_print_char(32)
+
+    # ---- 案 1：裁剪前链是配对的（判据自身的前提）----
+    let d0: I32 = dangling(s)
+    hub_print_int(d0)
+    hub_print_char(10)
+    when d0 != 0:
+        bad("t1.baseline_dangling" as Ptr)
+
+    # ---- 案 2：session_trim_blocks 保首尾、丢中段，且不造悬空 ----
+    # 目标：只留第 1 轮与第 3 轮（中间整轮丢）。3 轮 × 4 条 = 12，留 8 丢 4。
+    let dropped: I32 = session_trim_blocks(s, 8, 4, 4)
+    hub_print_int(dropped)
+    hub_print_char(32)
+    hub_print_int(msg_log_count(lg))
+    hub_print_char(32)
+    let d1: I32 = dangling(s)
+    hub_print_int(d1)
+    hub_print_char(10)
+    when dropped != 4:
+        bad("t2.dropped" as Ptr)
+    when d1 != 0:
+        bad("t2.dangling_after_trim" as Ptr)
+
+    # ---- 案 3：裁到只剩首轮，仍不造悬空 ----
+    let d2: I32 = session_trim_blocks(s, 4, 4, 0)
+    hub_print_int(d2)
+    hub_print_char(10)
+    when dangling(s) != 0:
+        bad("t3.dangling_after_head_only" as Ptr)
+
+    # ---- 案 4：三个边界各钉一格（负路也要有判据）----
+    # ④a keep_tail=0（尾一条不留）：丢的区间右端落到链尾，落点仍是 user 边界
+    let s4: Ptr = session_new("alice" as Ptr, "s4" as Ptr, 0 as Ptr)
+    let l4: Ptr = session_log(s4)
+    let q: I32 = 0
+    loop:
+        when q >= 20:
+            break
+        msg_log_push(l4, MSG_ROLE_USER, "u" as Ptr, 0 as Ptr)
+        let a4: Ptr = msg_log_push(l4, MSG_ROLE_ASSISTANT, "a" as Ptr, 0 as Ptr)
+        msg_record_set_tool_calls(a4, hub_format("[{\"id\":\"k%d\"}]" as Ptr, q) as Ptr)
+        msg_log_push(l4, MSG_ROLE_TOOL, "t" as Ptr, hub_format("k%d" as Ptr, q) as Ptr)
+        q = q + 1
+    let d4: I32 = session_trim_blocks(s4, 10, 4, 0)
+    hub_print_int(d4)
+    hub_print_char(32)
+    hub_print_int(msg_log_count(l4))
+    hub_print_char(32)
+    hub_print_int(dangling(s4))
+    hub_print_char(10)
+    when d4 <= 0:
+        bad("t4a.keep_tail_zero_dropped_nothing" as Ptr)
+    when dangling(s4) != 0:
+        bad("t4a.dangling" as Ptr)
+    # ④b 无解（head+tail > max）：回专属码，且**一条都不动**
+    let s5: Ptr = session_new("alice" as Ptr, "s5" as Ptr, 0 as Ptr)
+    let l5: Ptr = session_log(s5)
+    let w5: I32 = 0
+    loop:
+        when w5 >= 20:
+            break
+        msg_log_push(l5, MSG_ROLE_USER, "u" as Ptr, 0 as Ptr)
+        let a5: Ptr = msg_log_push(l5, MSG_ROLE_ASSISTANT, "a" as Ptr, 0 as Ptr)
+        msg_record_set_tool_calls(a5, hub_format("[{\"id\":\"m%d\"}]" as Ptr, w5) as Ptr)
+        msg_log_push(l5, MSG_ROLE_TOOL, "t" as Ptr, hub_format("m%d" as Ptr, w5) as Ptr)
+        w5 = w5 + 1
+    let before5: I32 = msg_log_count(l5)
+    code("t4b.unsolvable", session_trim_blocks(s5, 4, 3, 3), SESS_ERR_TRIM)
+    code("t4b.untouched", msg_log_count(l5), before5)
+
+    when G_BAD == 0:
+        return 0
+    return 1

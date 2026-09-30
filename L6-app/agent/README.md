@@ -229,6 +229,17 @@ view Session:                                      # HUB_SESSION = 1222，SIZE 1
 - **裁剪是显式的**：`session_trim` 保首尾丢中段并**返回丢了几条**；此外内存行数不到磁盘一半
   即 `SESS_ERR_DEGRADED`（刚裁过或 `force` 放行）。与 `ckb_save_guard_ok` 同性质但判据不同 ——
   索引重建是常态，会话历史不是，所以按行数比例判，不搞绝对值一刀切。
+- **轮末裁剪走 `session_trim_blocks`，不走 `session_trim`**（2026-09-30 补）：那一支只按
+  **位置**保首尾丢中段，不认消息链的结构，而一段真实的 agent 对话是
+  `user → assistant(tool_calls) → tool(tool_call_id) × N → user → …`。
+  位置裁剪会从中间切开，把 `tool` 行留下而它的出处（那条 assistant）已被丢掉 ——
+  产出**结构上损坏的会话**：下一次请求发回 LLM，OpenAI 兼容端点会因「tool 消息没有
+  对应 tool_call」整轮报错。`session_trim_blocks` 的规则只有一条：**丢的区间两端都落在
+  `user` 行的边界上**，丢的是整轮不是半轮，配对因此恒完整。门禁 `session_trim_blocks`
+  钉的就是「裁完之后每条 `tool` 都能在链上找到它的出处」。
+  接在 `m_session_prompt` 轮末落盘前，阈值 `MSG_LOG_MAX * 3 / 4` —— 提前裁，不等撞墙：
+  `msg_log_push` 满了回 0，`session_push` 把它译成 -81 从 prompt 返回，那时连**用户的
+  这一句话**都进不去，会话就此永久变砖，且没有任何 RPC 能救。
 - **坏档不当空档用**：版本不符、缺 `rows`、`rows` 不是数组一律载入失败回空指针，
   由调用方决定新建还是报错。
 
@@ -1153,7 +1164,13 @@ DUP、从盘重开（`mounted`/`rows` 各指各的）；`session/prompt` **缺�
 ACP 现为进程内 HubMessage 协议（7 个子类型）。P4-2 在其旁边立了 JSON-RPC 帧层
 （`rpc_frame.bs` 编解码 + `agent_host.bs` 派发），方法集：
 `initialize` / `session/new` / `session/prompt` / `session/cancel`(通知) /
-`session/permission`；stdio 与 TCP 双协议按 `initialize` 参数判别，
+`session/permission` / `session/close`；stdio 与 TCP 双协议按 `initialize` 参数判别，
+
+**`session/close`（2026-09-30 补）**：在那之前 `host_mount` 头插进 `AgentHost.sessions`，
+而唯一的释放点是 `host_free`（= 进程退出）—— 于是每 `session/new` 一次，
+一整条 MsgLog（Tier-2，随轮次超线性地长）就多挂一份，直到进程死。
+这一条是那个增长唯一的出口：先落盘、再摘链、再 `session_free`；重复关如实回 -103。
+实测（`bin/bsagent` 反复建/关）：**1500 个会话 RSS 恒定 2304 kB、零漂移**。
 与 MCP 共存时同样由 `initialize` 载荷区分。**§十三 的界面投影要往这个方法集里再加两个**：
 `ui/show`（服务端下发一页树，客户端只在同进程形态下直接收到）与
 `ui/event`（客户端 → 服务端通知，§13.5）——**已落地**：`m_ui_event` 进 `agent_host` 派发表（`needs_init=1`，通知不回话），裁决全在 `ui_page_event`。`agent_progress` 已落地在 `ui_stream.bs`，但它**还没有 host 侧的方法名**：

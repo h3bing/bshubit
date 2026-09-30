@@ -63,7 +63,7 @@ const HOST_ERR_CLOSED = -108     # 会话已关闭（SESS_ERR_CLOSED 的转译�
 
 const HOST_APPROVE_MS = 120000     # 一次审批最多等多久；到点即拒
 const HOST_PUMP_BUDGET = 64        # 一次审批最多泵几帧；泵满即拒（防坏 ask_fn 空转）
-const HOST_METHODS = "initialize,session/new,session/prompt,session/cancel,session/permission,ui/event"
+const HOST_METHODS = "initialize,session/new,session/prompt,session/cancel,session/permission,session/close,ui/event"
 const HOST_PROTOCOL = "acp-1"
 
 # ----------------------------------------------------------------
@@ -268,6 +268,7 @@ fn host_registry_init():
     host_method_add("session/prompt" as Ptr, 1, m_session_prompt)
     host_method_add("session/cancel" as Ptr, 1, m_session_cancel)
     host_method_add("session/permission" as Ptr, 1, m_session_permission)
+    host_method_add("session/close" as Ptr, 0, m_session_close)
     host_method_add("ui/event" as Ptr, 1, m_ui_event)
     return
 
@@ -346,6 +347,33 @@ fn m_session_new(h: Ptr, req: Ptr, o: Ptr) -> I32:
 
 # 跑一轮：先判端点在不在（§一 之 2 —— 缺配置不留半程状态），再记账、再落盘。
 # 取消位在开跑前清：一次 cancel 只管它到达时那一轮，不该掐死下一条提示词。
+# 关一个会话并把它**从宿主链上摘下来释放**。
+# 为什么必须有这一条：`host_mount` 头插进 `AgentHost.sessions`，而在那之前
+# 唯一的释放点是 `host_free`（= 进程退出）。于是每 `session/new` 一次，
+# 一整条 MsgLog（Tier-2，随轮次超线性地长）就多挂一份，直到进程死 ——
+# 常驻服务的内存增长里有一格是这条，与 arena 那一格无关。
+# 顺序是硬的：**先落盘再释放**（`sess_save` 读的是会话自己），落盘失败也要照样
+# 释放——客户端说「关掉」，没存下的对话是它自己那一轮的事实，不该让它拿着
+# 一份永远释放不掉的内存继续挂着。
+fn m_session_close(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    let id: Ptr = host_param_text(req, "id" as Ptr)
+    when id == 0:
+        return HOST_ERR_ARG
+    let hv: AgentHost = *(h as *AgentHost)
+    let s: Ptr = host_find(h, id)
+    when s == 0:
+        return HOST_ERR_NOTFOUND
+    let sv: I32 = sess_save(s, hv.store, 0 as U8)
+    host_unmount(h, s)
+    session_free(s)
+    let r: U64 = host_map(o)
+    host_put_text(o, r, "session_id" as Ptr, id)
+    host_put_int(o, r, "rows" as Ptr, 0 as I64)
+    rpc_out_set_result(o, r)
+    when sv != 0:
+        return sv
+    return 0
+
 fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     let id: Ptr = host_param_text(req, "id" as Ptr)
     let text: Ptr = host_param_text(req, "text" as Ptr)
@@ -419,6 +447,26 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     host_put_int(o, r, "plan_left" as Ptr, pleft as I64)
     host_put_bool(o, r, "cancelled" as Ptr, session_cancelled(s) != 0)
     rpc_out_set_result(o, r)
+    # 轮末裁剪：在撞上 `MSG_LOG_MAX` **之前**把中段的老轮次丢掉。
+    #
+    # 为什么必须提前裁而不是撞墙再裁：`msg_log_push` 满了直接回 0，而
+    # `session_push` 把那个 0 译成 SESS_ERR_ARG(-81) 从 `m_session_prompt` 返回 ——
+    # 那时连**用户的这一句话**都进不去，会话就此永久变砖，且没有任何 RPC 能救
+    # （没有 session/close、没有 session/trim）。长跑服务在这一格不是「变慢」，
+    # 是「彻底不可用」。
+    #
+    # 为什么不直接用 `session_trim`：那一支只按位置保首尾丢中段，**不认链的结构**，
+    # 会把 `tool` 行留下而它的出处（那条带 tool_calls 的 assistant）被丢掉 ——
+    # 产出结构上损坏的会话，下一次请求发回 LLM 会因「tool 没有对应 tool_call」
+    # 整轮报错。这里用的是 `session_trim_blocks`：只从 user 行切、且切到下一个
+    # user 行为止，丢的是**整轮**不是半轮，配对因此恒完整。
+    #
+    # 阈值：留 MSG_LOG_MAX 的四分之一当余量，让裁剪发生在「还写得进去」的地方，
+    # 而不是贴着墙根。裁剪失败（保不住整轮）不判失败——那一轮照常落盘，
+    # 下轮再试；把一次裁不回来报成整轮失败是更坏的交易。
+    let trimmed: I32 = session_trim_blocks(s, MSG_LOG_MAX * 3 / 4, MSG_LOG_MAX / 8, MSG_LOG_MAX / 8)
+    when trimmed > 0:
+        host_put_int(o, r, "trimmed", trimmed as I64)
     # 落盘不排在 st 后面：取消或失败那一轮的对话也是真跑出来的产物（assistant 原文、
     # 每一条 tool 结果）。跳过落盘就等于内存里一本书、盘上另一本，下一轮读内存那本、
     # 重启后读盘上那本，两本会讲出两个故事。轮次的错误码照样回给客户端 —— 那才是它

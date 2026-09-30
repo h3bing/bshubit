@@ -506,10 +506,33 @@ fn sess_drop_node(node: Ptr):
     tool_heap_free(v.content)
     tool_heap_free(v.tool_call_id)
     tool_heap_free(v.tool_calls)
+    # `node_id` 也归这一格（MsgRecord 第 4 格，§13.5 的界面事件出处）。
+    # 原先漏了它：那一格今天**只在 ui/event 落进来的 user 行上非空**，而
+    # `session_trim` 生产零调用，所以这条漏法一直没被踩到；一旦把裁剪接上轮末
+    # （session_trim_blocks），凡带出处的行裁一次就漏一份堆块。对照 `msg_log_free`
+    # 与 `msg_log_push_front` —— 两处都处理了 `node_id`，只有这里漏。
+    tool_heap_free(v.node_id)
     tool_heap_free(node)
     return
 
 # 走 k 步（k 可为 0，即原地）；越界即回 0
+# 某节点在链上的序号（从 head 数起）；不在链上回 -1。
+# 存在的理由：链上节点的**先后**只能这么问 —— 指针的大小与它在链上的位置无关，
+# 而本文件里凡是要判「A 在 B 之前」的地方都必须用它。
+fn sess_index_of(log: Ptr, node: Ptr) -> I32:
+    when log == 0 || node == 0:
+        return -1
+    let cur: Ptr = msg_log_head(log)
+    let i: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        when cur == node:
+            return i
+        cur = (*(cur as *MsgRecord)).next
+        i = i + 1
+    return -1
+
 fn sess_walk(from: Ptr, k: I32) -> Ptr:
     let cur: Ptr = from
     let i: I32 = 0
@@ -576,6 +599,174 @@ fn session_trim(s: Ptr, max_nodes: I32, keep_head: I32, keep_tail: I32) -> I32:
     v2.trimmed = 1 as U8
     *(s as *Session) = v2
     return dropped
+
+# ----------------------------------------------------------------
+# 八之二、配对安全的裁剪：只从 user 行切，且切到下一条 user 行为止
+# ----------------------------------------------------------------
+#
+# 为什么不直接用 `session_trim`：那一支只按**位置**保首尾丢中段，不认消息链的
+# 结构，而一段真实的 agent 对话长这样（orchestrator 每轮留下的形状）：
+#
+#     user → assistant(tool_calls) → tool(tool_call_id) × N → user → …
+#
+# 位置裁剪会从中间切开，把 `tool` 行留下而它的出处（那条 assistant）已被丢掉
+# —— 产出**结构上损坏的会话**：下一次请求把这串发回 LLM，OpenAI 兼容端点会因
+# 「tool 消息没有对应 tool_call」整轮报错，模型看到的也是一个讲不通的历史。
+# 这不是「少了几条历史」，是**把会话写坏了**。
+#
+# 规则只有一条，够用且可判：**丢的区间两端都落在 user 行的边界上**。
+# 配对因此恒完整 —— 丢的是整轮，不是半轮。
+# 头尾各保 keep_head / keep_tail 条的语义与 `session_trim` 一致，但那是**至少**
+# 保这么多：为了不切半轮，实际保留数只会向上取整到轮边界。
+#
+# 「保尾 keep_tail 条」= 尽量往早丢（右端切点取**最靠后**的合法 user 行）。
+# 第一版正着扫并取第一个满足的，于是切点几乎贴着左端：3200 条的链上只丢 4 条、
+# 实际保了 2696 条 —— 看着像裁剪没干活，而下一次 prompt 又得再长 200 条才够线。
+# 现在倒着数记住最靠后的合法切点：同样 3200 条丢 2200、剩 1000（= 500+500）。
+#
+# 回值与 `session_trim` 同口径：丢掉了几条，0 = 一条没丢，负码见 SESS_ERR_*。
+fn session_trim_blocks(s: Ptr, max_nodes: I32, keep_head: I32, keep_tail: I32) -> I32:
+    when session_is_session(s) == 0 || max_nodes <= 0:
+        return SESS_ERR_ARG
+    let v: Session = *(s as *Session)
+    when v.state != SESS_OPEN:
+        return SESS_ERR_CLOSED
+    when keep_head < 0 || keep_tail < 0:
+        return SESS_ERR_ARG
+    let total: I32 = msg_log_count(v.log)
+    when total <= max_nodes:
+        return 0
+    when keep_head + keep_tail > max_nodes:
+        return SESS_ERR_TRIM
+    let head: Ptr = msg_log_head(v.log)
+
+    # 1) 头：从 head 起走到**第一段该丢的 user 行**为止（保足 keep_head）。
+    #    `keep_head == 0` 是「头一条不留」——那一格不能把 head 算进保留段，
+    #    否则 first_drop == head 而第 4 步又会把同一个点选成 cand，
+    #    丢的区间恒为空、这一支永远返回 0（第一版就死在这里）。
+    let first_drop: Ptr = head
+    when keep_head > 0:
+        first_drop = sess_walk(head, keep_head)
+    when first_drop == 0:
+        return 0
+    # 2) 若这一点不是 user 行（切在半轮里），继续往后走到下一个 user 行为止。
+    #    **向后找**而不是向前找：向前会把上一轮切半，破坏保住的那些行。
+    when (*(first_drop as *MsgRecord)).role != MSG_ROLE_USER:
+        let q: Ptr = first_drop
+        loop:
+            when q == 0:
+                break
+            when (*(q as *MsgRecord)).role == MSG_ROLE_USER:
+                break
+            q = (*(q as *MsgRecord)).next
+        first_drop = q
+        when first_drop == 0:
+            return 0                                # 后半段没有 user 边界：宁可不裁
+    # 3) 尾：rest 落点要落在某条 user 行上（链尾倒着找轮边界），保足 keep_tail。
+    #    链尾本身取不到就整段放弃——链空时无可裁。
+    when msg_log_tail(v.log) == 0:
+        return 0
+    # 4) 逐轮往后走 user 行，累计到「从某个 user 行到链尾」正好 >= keep_tail，
+    #    那个 user 行就是 rest；保不住就返回 0（宁可不裁，不切半轮）。
+    # cand = 该丢区间的**右端**，必须落在某条 user 行上（尾块也要完整）。
+    # 语义是「尾部至少保 keep_tail 条」——即 cand 要**尽量靠后**，丢得越多越好。
+    # 所以这里从**链尾倒着**数，记住「够 keep_tail 的最靠后那个 user 行」；
+    # 正着扫并取第一个满足的会丢得极少（第一版就那样：3200 条的链上只丢 4 条，
+    # 看着像没干活），而且「保尾 keep_tail 条」在那一刻保了 2696 条，
+    # 与调用方要的完全不是一回事。
+    # 判据是**链上位置**，不是地址大小。
+    # 第一版写的是 `cc > first_drop` / `cand <= first_drop`（裸指针比较），而在
+    # `bin/bshost f.bs --run`（JIT 内部 tcc）与 `bin/bshost f.bs -o out`（libtcc）
+    # 两条路径上堆布局不同 —— 同一份代码在 `--run` 下丢 0 条、在 `-o` 下丢 4 条，
+    # 而 `tests/run.sh` 走的正是 `--run`。**地址不是值**：同一链上两个节点的
+    # 指针大小与它们在链上的先后无关。改用序号（从 head 数起的下标）就与布局无关。
+    let fd_index: I32 = sess_index_of(v.log, first_drop)
+    let cand: Ptr = 0 as Ptr
+    let cand_index: I32 = -1
+    let idx: I32 = 0
+    let cc: Ptr = msg_log_head(v.log)
+    loop:
+        when cc == 0:
+            break
+        # 只有 user 行可能是落点
+        when (*(cc as *MsgRecord)).role == MSG_ROLE_USER:
+            # 从 cc 到链尾数一遍；够 keep_tail 就记下它并**继续往后**（更靠后更该丢）
+            let n: I32 = 0
+            let w: Ptr = cc
+            loop:
+                when w == 0:
+                    break
+                n = n + 1
+                w = (*(w as *MsgRecord)).next
+            when n >= keep_tail:
+                when idx > fd_index:
+                    cand = cc
+                    cand_index = idx
+        idx = idx + 1
+        cc = (*(cc as *MsgRecord)).next
+    # cand 必须严格在 first_drop 之后（丢的区间非空），且不早于它
+    when cand != 0 && cand_index <= fd_index:
+        cand = 0 as Ptr
+    # keep_tail == 0 时 rest 就该是 0（尾一条不留）——那就不必找边界
+    when keep_tail == 0:
+        cand = 0 as Ptr
+    when cand == 0 && keep_tail > 0:
+        return 0                                # 保不住尾部轮块：宁可不裁
+
+    # 5) 切：丢 [first_drop, cand)
+    let to_drop: I32 = 0
+    let c2: Ptr = first_drop
+    loop:
+        when c2 == cand:
+            break
+        when c2 == 0:
+            break
+        c2 = (*(c2 as *MsgRecord)).next
+        to_drop = to_drop + 1
+    when to_drop == 0:
+        return 0
+    let lg: MsgLog = *(v.log as *MsgLog)
+    # 前驱要在 `else` 之外声明：块内 let 的作用域止于该块，而下面 cand==0 那一格
+    # 还要用它收尾（把 tail 挪到前驱）。这类「先在 else 里声明、后在外面用」的
+    # 写法编译器会判 E1005（它是对的）
+    let prev: Ptr = lg.head
+    when first_drop != lg.head:
+        loop:
+            when prev == 0:
+                break
+            when (*(prev as *MsgRecord)).next == first_drop:
+                break
+            prev = (*(prev as *MsgRecord)).next
+    when first_drop == lg.head:
+        lg.head = cand
+    else:
+        when prev != 0:
+            let pv: MsgRecord = *(prev as *MsgRecord)
+            pv.next = cand
+            *(prev as *MsgRecord) = pv
+    when cand == 0:
+        when first_drop == lg.head:
+            lg.head = 0 as Ptr
+            lg.tail = 0 as Ptr
+        else:
+            lg.tail = prev
+    lg.count = lg.count - to_drop
+    *(v.log as *MsgLog) = lg
+    # 真放掉
+    let cur: Ptr = first_drop
+    loop:
+        when cur == cand:
+            break
+        when cur == 0:
+            break
+        let nxt: Ptr = (*(cur as *MsgRecord)).next
+        sess_drop_node(cur)
+        cur = nxt
+    let v2: Session = *(s as *Session)
+    v2.dirty = 1 as U8
+    v2.trimmed = 1 as U8
+    *(s as *Session) = v2
+    return to_drop
 
 # ----------------------------------------------------------------
 # 九、打开：只读盘上有的那一条，没有就是没有
