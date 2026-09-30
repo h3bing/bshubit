@@ -8529,49 +8529,106 @@ let x: I32 = a +
 改成不接管管道：`... > /tmp/ck.txt 2>&1; echo "rc=$?"` 之后才拿到真值。
 **判据的量错，比判据选错更隐蔽**：判据选错会红，量错会**绿**。
 
-### 98 网络域：TLS「已接通」是**读数错觉**，实测三处死路径（2026-09-30）
+### 98 网络域：TLS「已接通」是**读数错觉** —— 而「没接通」也是（2026-10-01，两次都写错了）
 
 盘点的结论是「SMTP 一家接通了 56 行 TLS，其余协议零 TLS 引用」。
-**逐行核实后这个结论要改**：不是「一家通了、其余没通」，而是
-**一家也只是名义上接了，握手从没真跑过**。
+**逐行核实后，这个结论两头都不对**。
 
-**实测到的三处**：
+**先说结论**：agent 的 HTTPS **是通的**，走 `L6-app/agent/llm/transport_https.bs`
+（`LlmTransportOps` 的 `"https"` 行）：`hub_tcp_connect` 建 fd → `hub_hs_begin` →
+`hub_hs_handshake` 驱动握手 → `hub_hs_write`/`hub_hs_read` 收发密封记录。
+协议侧与传输侧**都是齐的**：
+状态机 `hub_hs_start`/`hub_hs_feed`、记录层 `hub_rec_feed`/`pump`/`take`、
+记录封装 `hub_hs_seal`（:622，显式 nonce + `hub_gcm_seal` + 16 字节标签，
+AAD 里 seq 在前且长度取**明文**长度）/ `hub_hs_open`（:658）、
+驱动器 `hub_hs_handshake`（:1328 = `hub_hs_start` + `hub_hs_drive`）、
+`hub_hs_write`（:1337）/`hub_hs_read`、PRF、证书链、GCM 原语 —— 全部存在。
 
-1. **`hub_smtp_connect_tls`（`hub_smtp.bs:128` 起）根本��没调 connect。**
-   `hub_tls_session_new()` 只填字段（`hub_tls_session.bs:42` 的函数体只有赋值，
-   `fd = -1`），真正的连接在 `hub_tls_session_connect` 里 ——
-   而 `hub_smtp_connect_tls` 直接就 `hub_tls_get_sock()` 拿 fd 去 `recv`，
-   **那个 fd 恒为 -1**。这一格是账本 §95.1 记的「465 嗅探做在 connect 前恒 null」的同一处，
-   本轮把机制确认了。
+**真正缺的是另一条路径**：`L4-domain/network/hub_http.bs` 是网络域**独立**的 HTTP 客户端，
+它的 `hub_http_connect(host, port, use_tls)` 把 `use_tls` **完全忽略**（函数体只有
+`net_connect_tcp`，注释自陈「use_tls 参数保留供后续 TLS 扩展」）。
+而 `hub_http.bs` 被 `hub_notify` / `hub_sse` / `hub_jsonrpc` / `net_pipe` /
+`transport_http` **五处**用到 —— 也就是说 **SSE / JSON-RPC / 通知这些走 HTTP 的功能，
+都不通 HTTPS**（`transport_http.bs` 只用它做明文那一路）。
+所以准确的说法是：**有两条 HTTP 客户端路径，agent 那条完整，网络域那条是明文专用**。
 
-2. **握手状态机不碰 fd。** `tls_handshake.bs` 的接口全是 `hub_hs_*(h: Ptr, …)`
-   —— 纯内存状态机，进出是两个缓冲。**全项目找不到任何 `hub_hs_*` 的调用方**
-   （`grep hub_hs_run|hub_tls_handshake` 零命中）。
-   换句话说：**协议状态机在，I/O 驱动器不在**。
+**这一格最后被判成 BLOCKER，靠的不是任何一次 grep，而是读一行端口默认值**：
+`hub_sse_connect` 把 `"https://"` 与 `"http://"` 剥前缀的分支归成同一条（`hub_sse.bs:100` 与 `:103`
+都只改 `skip`），随后 `let port: I32 = 80  # Default HTTP port`（`:106`）——
+**即 `https://` 的 URL 会被剥掉前缀、连明文 80 端口，全程无 TLS、也不报任何错**。
+而凭据那一侧是真的：`llm_wire_build`（`llm_wire.bs:286`）在 auth 非空时把
+`Authorization: %s` 写进**明文请求头**。
+**这比「不通 HTTPS」严重一档**：不通是失败，静默降级是**把凭据发出去**。
 
-3. **没有记录层封装。** `hub_tls_send` / `hub_tls_recv`
-   （`tls_session_ops.bs:85` 起）是 `hub_send` / `hub_recv` 的**原样透传** ——
-   没有 TLS 记录头（类型/版本/长度）、没有序号、没有 MAC、没有加密。
-   `tls_record.bs` 有数据结构，但没有任何一层把它接进收发。
+**三条纪律（都由同一串错误生出）**：
+1. 判断「接通」看**调用方**，不看行数。
+2. grep 调用方时**范围要列全**（`L4-domain L5-pipe L6-app tests`）——
+   漏一个目录就会得到一个**看起来干净、实际残缺**的结论。
+3. **判「有没有静默降级」要读那一行的默认值**（端口、scheme、超时、缓冲大小），
+   而不是读函数名与注释。函数叫 `connect`、注释写着「支持 http/https」，
+   端口那一行却是 80。
 
-**为什么这一格必须重新估工作量**：TODO 里 `T-NET-01` 原本估 `EST_L`，
-理由写着「TLS 栈已存在（crypto 域 7334 行，smtp 已接通），难在把已有 fd 交给 TLS 层」。
-**这个前提是错的** —— 不是「已有 fd 交给 TLS 层」，是**记录层与驱动器都还没有**。
-一个建立在错误前提上的工作量估算，会让排序失真（bug.md §95.1 立过一条纪律：
-严重度与工作量分开写，**但前提是工作量估得准**）。
+**顺带核实 SMTP**（我先前说它「死路径」）：`hub_smtp_connect_tls`（`hub_smtp.bs:130`）
+确实**没调 connect** —— `hub_tls_session_new` 只填字段（`fd = -1`），
+它直接拿 fd 去 `recv`，**那个 fd 恒为 -1**。这一格仍是死的。
 
-**已据此改**：
-- `T-NET-01` 的 `probe`/`want`/`est_note` 重写：`want` 现在是两件事
-  （① 记录层封装/解封 ② fd 驱动器），并注明**原估是低估**。
-- `T-NET-03`（mqtts/ftps/imaps/pop3s）的 `want`/`est_note` 改为
-  **严格是 T-NET-01 的下游**，并记下一条纪律：
-  **估下游工作量之前，先核实上游真的存在** —— 我原先写「复用 T-NET-01 那条通道」，
-  而那条通道当时并不存在。
+**这个条目本身记的是我连续两次的错误估计**：
 
-**顺带一条通用形态**：这一族（TLS）与 §97.2 那族（DEFLATE）形状相同 ——
-**「有 X 的实现」被当成「X 接通了」**。区别在于 crypto 域的代码量（7334 行）
-让「读了总行数」这个动作显得很有说服力，而**行数与是否接通无关**。
-`grep -c tls` 得到 56 这个数字，是我最初信它的原因。
+| 轮次 | 我说缺的 | 真相 |
+|---|---|---|
+| 第一次 | 「记录层封装 + 加密 + fd 驱动器」三样 | **三样全在** |
+| 第二次（复核后） | 「只剩 fd 驱动器」 | 驱动器也在（`hub_hs_handshake`），且**已接到 `transport_https`** |
+
+两次都被同一个东西带偏：**`grep -c tls` 在 `hub_smtp.bs` 上得到 56**。
+- 第一次：**行数**被当成了「接通」的证据 —— 7334 行 crypto + 56 行 tls 看着很扎实；
+- 第二次：改成 grep 调用方，但我 grep 的范围只覆盖 `L4-domain/crypto` 自身，
+  **漏了 `L6-app/`** —— 于是「零调用方」这个结论也是错的。
+
+**两条纪律**（都由同一个错误生出）：
+1. **判断「接通」看调用方，不看行数**。行数只说明「写了多少字」。
+2. **grep 调用方时把范围列全**（`L4-domain L5-pipe L6-app tests`），
+   漏一个目录就会得到一个**看起来很干净、实际是残缺**的结论 ——
+   这与 §95.5 那条「无效判据」同族：**一个不完整的检查比没有检查更坏**，
+   因为它给出的是虚假的安心。
+
+### 99 arena 模式让「RSS 判据」与「泄漏断言」双双失效：一条我自己走完才拆穿的链（2026-10-01）
+
+**触发**：修 `T-NET-08` 时我断言「`hub_url_parse` 一调就漏」，并想用 RSS 门禁证明。
+两处都错了。
+
+**第一处：没问运行模式就断言泄漏。**
+`hub_url_parse`（`hub_url.bs:50`）确实用 `ptr_calloc` 分配五个字段，且本文件**没有 free** ——
+这部分读码没错。错在**没问这个仓的内存是怎么管的**：
+`bscc_runtime.h:297` 的 `_bsa_free` 在 `_bscc_arena_mode` 时**直接 return**，
+而生成的 `main` 默认调 `hub_arena_init()`（`compiler.c:4868`）。
+回收靠 `hub_arena_reset()`，agent 在 `host_serve_line` 返回后就调（`agent_host.bs:927`）。
+**所以在本仓的实际运行模式里，那个「泄漏」不存在。**
+
+**第二处：用 RSS 当判据，却没先验这个判据能不能区分。**
+「有 free」与「无 free」两版读数**完全相同**（45300 vs 45408 KB，40 万轮）。
+我第一反应是「修好了」—— **那是一个对坏与好给出同样输出的判据**，
+正是 §95.5 第 4 条那一族，而我上一轮（`agent_soak`）刚栽过同一个坑。
+
+**顺着这条线查下去才拆穿真因**：
+
+| | `--no-arena` | 默认 |
+|---|---|---|
+| `bin/bscc --emit-c` 里 `hub_arena_init()` | **0 次** | **0 次** |
+| `bin/bshost --emit-c` 里 `hub_arena_init()` | **1 次** | **1 次** |
+
+**`--no-arena` 在 `bshost` 上完全失效**（选项在 `compiler.c:5991`，bshost 侧没往下传；
+`bscc` 那条路本就不开 arena，所以两边都是 0）。于是：
+想测「真实 malloc/free 行为」的门禁在 bshost 上**做不到**；
+想排查 arena 掩盖下的泄漏时**没有工具**。
+
+**四条纪律**：
+1. 断言「有泄漏」之前，**先说清这个仓的内存是怎么管的**（arena？帧回收？谁 reset？）。
+2. **用 RSS 当判据之前，先验它在目标模式下能不能区分** ——
+   最省事的验法是造一个**确知会漏**的对照组跑同一遍：对照组若也不涨，这个判据就没用。
+3. **「选项存在」不等于「选项有效」**。想用某个开关改变行为时，
+   要**验那个开关真的改变了**（看生成的代码，不要只看「命令没报错」）。
+4. `ptr_free` 在 arena 模式下是空操作 —— 写门禁时若依赖「free 之后 RSS 会降」，
+   **那条门禁在本仓恒为无效**。这类门禁要么显式关 arena，要么就别写。
 
 ### 97.2 DEFLATE 这一个功能写了七个 bug：它们的症状全部指向别处
 
