@@ -1,0 +1,743 @@
+# ================================================================
+# @title: hub_deflate — DEFLATE 解压（RFC 1951）+ zlib 容器（RFC 1950）
+# @layer: L1-base
+# @category: compress
+# @description: DEFLATE **全集**解压：stored（BTYPE=0）/ 固定 Huffman（BTYPE=1）/
+#   动态 Huffman（BTYPE=2），加 zlib 两字节头与 Adler-32 尾的容器解析。
+#   补这一层的原因不是「完整性洁癖」，是有一条**实测坐实的功能阻断**：
+#   PNG 解码器原先只有 `png_inflate_stored`，只认 BTYPE=0 直存块，而 zlib 及几乎
+#   所有编码器默认发 BTYPE=2 动态 Huffman —— 于是**任何外部工具产出的 PNG 都解不出来**
+#   （实测：zlib 默认压缩的那张解码返回 0，自产自销那张成功）。门禁密度很高
+#   （png_roundtrip/png_filter/png_dims/image_cap）却只覆盖自产自销闭环，
+#   **读数上的「PNG 支持」宽于实际能力**。
+#
+#   无压缩（deflate）不在本文件范围：`hub_deflate` 这个名字只承诺解压方向。
+#   **本文件不含压缩器** —— 那是一项独立决策，不在这里假装。
+#
+# @related: L4-domain/codec/image/png.bs（唯一现有调用方）、
+#   L4-domain/network/hub_hpack.bs（HPACK 自成一套 Huffman，与本文件无关，不要混用）
+# @ai_keywords: deflate, inflate, zlib, huffman, lz77, 压缩, 解压, 比特流
+# @usage: let n: I32 = hub_inflate(src, len, out, out_cap)  # ≥0 字节数 / <0 错误码
+# @complexity: high
+#
+# 语言硬约束（实现时必须遵守）：
+#   · 无 for/while（只有 `loop` + `break`/`continue` + `when/else when/else`）
+#   · 无数组字面量：计数表/符号表一律 `Ptr` + `ptr_read_i32`/`ptr_write_i32`
+#   · 零隐式转换（`as`）；无浮点
+#   · `view` 形参是**拷贝语义**：改它必须整体写回，所以本文件全程用裸 `Ptr` 传表，
+#     不用 view 传「状态」—— 那会让状态改动在函数返回时丢失
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码
+# ----------------------------------------------------------------
+# 全是**专属码**，不与「输出为 0」混用 —— 调用方要能分清
+# 「解压成功但结果是空的」与「数据不是合法 deflate 流」。
+const INFLATE_OK        = 0
+const INFLATE_ERR_ARG   = -1   # 空参数 / 负长度
+const INFLATE_ERR_DATA  = -2   # 数据结构非法（码表超订、坏符号、块类型 3）
+const INFLATE_ERR_TRUNC = -3   # 输入提前结束（比特流越界）
+const INFLATE_ERR_CAP   = -4   # 输出超出 out_cap
+const INFLATE_ERR_ZLIB  = -5   # zlib 容器层不对（头/尾校验）
+
+const HUFF_MAX_BITS     = 15
+const INFLATE_LIT_MAX   = 288  # 字面量/长度码最大符号数
+const INFLATE_DIST_MAX  = 32   # 距离码最大符号数
+const INFLATE_CL_MAX    = 19   # 码长码最大符号数
+
+# ----------------------------------------------------------------
+# 二、位读取器
+# ----------------------------------------------------------------
+# DEFLATE 的比特序是 **LSB first**，且**跨字节不按字节对齐** —— 这是最容易写错的一格：
+# 存储（BTYPE=0）之后要丢掉当前字节的余位回到字节边界，其余情况不丢。
+# 状态放在模块级 `let`（与 png.bs 的 X_SRC/X_POS 同一形状）而不是通过形参回传：
+# view 形参是拷贝语义，逐层回传状态既啰嗦又容易漏一处。
+let IFL_SRC: Ptr   = 0 as Ptr
+let IFL_LEN: I32   = 0
+# **三个量各管一件事，不可混用** —— 这一格第一版就是把它们混成了一个，症状极难查：
+#   IFL_POS    下一个未读字节的下标（只增不减）
+#   IFL_BITBUF 已缓冲的位，低位对齐
+#   IFL_BITCNT 缓冲里**有效位**的个数（消费时会变小，与 POS 不同向）
+# 第一版只留 `IFL_BITCNT` 一个量，让它同时表示「已消费位数」和「缓冲有效位数」：
+# 填充时 +8、消费时 -need，于是它**忽增忽减**，而 `(IFL_BITCNT / 8)` 被当成字节下标用 ——
+# 读 LEN/NLEN 时算出的下标落在**块头那一字节**上。
+# 判据：位缓冲的「有效位数」与「读取位置」是**两个方向**的量。
+# 混成一个量时，凡是跨字节的读取都会偏，且偏得很少（一个字节），
+# 恰好是那种「看起来像数据坏了」的错。
+let IFL_POS: I32    = 0
+let IFL_BITBUF: I32 = 0
+let IFL_BITCNT: I32 = 0
+
+fn ifl_reset(src: Ptr, n: I32) -> Void:
+    IFL_SRC = src
+    IFL_LEN = n
+    IFL_POS = 0
+    IFL_BITBUF = 0
+    IFL_BITCNT = 0
+    return
+
+let IFL_BAD: I32 = 0
+
+# 取 `need` 位（need ∈ 1..16），LSB first。位不够即越界 —— 回 0 并置 IFL_BAD。
+fn ifl_bits(need: I32) -> I32:
+    loop:
+        when IFL_BITCNT >= need:
+            break
+        when IFL_POS >= IFL_LEN:
+            IFL_BAD = 1
+            return 0
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(IFL_SRC, IFL_POS)) as I32
+        IFL_BITBUF = IFL_BITBUF + (b - (b / 256) * 256) * hub_ipow2(IFL_BITCNT)
+        IFL_POS = IFL_POS + 1
+        IFL_BITCNT = IFL_BITCNT + 8
+    let v: I32 = IFL_BITBUF - (IFL_BITBUF / hub_ipow2(need)) * hub_ipow2(need)
+    IFL_BITBUF = (IFL_BITBUF / hub_ipow2(need)) as I32
+    IFL_BITCNT = IFL_BITCNT - need
+    return v
+
+# 回到**下一个**字节边界（存储块之前必须做，RFC 1951 §3.2.4）。
+# 此刻缓冲里剩的正是**当前字节没用掉的那几位**，丢 `BITCNT % 8` 位即可；
+# `BITCNT` 是 8 的倍数时一个位都不能丢，否则会跨进下一字节。
+fn ifl_align() -> Void:
+    let rem: I32 = IFL_BITCNT % 8
+    loop:
+        when rem <= 0:
+            break
+        ifl_bits(1)
+        rem = rem - 1
+    return
+
+# 下一个未读字节的下标（存储块读 LEN/NLEN 起点用；**用 IFL_POS 而不是 IFL_BITCNT/8**）
+fn ifl_tell() -> I32:
+    return IFL_POS
+
+# 2 的幂
+fn hub_ipow2(k: I32) -> I32:
+    let r: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        r = r + r
+        i = i + 1
+    return r
+
+# ----------------------------------------------------------------
+# 三、规范 Huffman 表
+# ----------------------------------------------------------------
+# 表用两件东西表示（RFC 1951 §3.2.2 的「每长度计数 + 符号表」形状）：
+#   counts[1..15]  每种码长的码字数；counts[0] 不参与（长度 0 = 该符号不用）
+#   symbols[]     按 (码长, 符号值) 升序排好的符号表
+# 解码是纯算术、不需要查 32768 项的巨型表 —— 逐码长「减去前缀、比对计数」。
+# 这也是本语言该选的形状：没有变长数组，巨型表要么静态要么堆，而算术解码两处即可。
+
+# 构造表。`lengths` 长度 nsyms，每项是码长（0 = 不出现）。
+# 返回 INFLATE_OK / INFLATE_ERR_DATA（码表超订或未完备到可解码）。
+fn ifl_huff_build(lengths: Ptr, nsyms: I32, counts: Ptr, symbols: Ptr) -> I32:
+    # counts 16 项先清零
+    let i: I32 = 0
+    loop:
+        when i > HUFF_MAX_BITS:
+            break
+        ptr_write_i32(hub_ptr_add(counts, i as I32 * 4), 0 as I32)
+        i = i + 1
+    # 统计每种码长的码字数
+    let j: I32 = 0
+    loop:
+        when j >= nsyms:
+            break
+        let L: I32 = ptr_read_i32(hub_ptr_add(lengths, j as I32 * 4))
+        when L > 0:
+            when L > HUFF_MAX_BITS:
+                return INFLATE_ERR_DATA
+            let cnt: I32 = ptr_read_i32(hub_ptr_add(counts, L as I32 * 4))
+            ptr_write_i32(hub_ptr_add(counts, L as I32 * 4), cnt + 1 as I32)
+        j = j + 1
+    # 超订检查：码字数上界 2^L。反过来从 15 数下来（规范码表的性质）
+    let left: I32 = 1
+    let len: I32 = 1
+    loop:
+        when len > HUFF_MAX_BITS:
+            break
+        left = left * 2 - ptr_read_i32(hub_ptr_add(counts, len as I32 * 4))
+        when left < 0:
+            return INFLATE_ERR_DATA
+        len = len + 1
+    # symbols 的填写位置：offs[len] = counts[1]+…+counts[len-1]
+    #   这里就地复用 counts 之前先算一份偏移（offs 单独 16 项）
+    let offs: Ptr = ptr_calloc(16, 4)
+    when offs == 0:
+        return INFLATE_ERR_CAP
+    let acc: I32 = 0
+    let L2: I32 = 1
+    loop:
+        when L2 > HUFF_MAX_BITS:
+            break
+        ptr_write_i32(hub_ptr_add(offs, L2 as I32 * 4), acc as I32)
+        acc = acc + ptr_read_i32(hub_ptr_add(counts, L2 as I32 * 4))
+        L2 = L2 + 1
+    let k: I32 = 0
+    loop:
+        when k >= nsyms:
+            break
+        let L3: I32 = ptr_read_i32(hub_ptr_add(lengths, k as I32 * 4))
+        when L3 > 0:
+            let at: I32 = ptr_read_i32(hub_ptr_add(offs, L3 as I32 * 4))
+            ptr_write_i32(hub_ptr_add(symbols, at as I32 * 4), k as I32)
+            ptr_write_i32(hub_ptr_add(offs, L3 as I32 * 4), at + 1 as I32)
+        k = k + 1
+    ptr_free(offs)
+    return INFLATE_OK
+
+# 解一个符号。返回符号值，或 INFLATE_ERR_DATA / INFLATE_ERR_TRUNC。
+fn ifl_huff_decode(counts: Ptr, symbols: Ptr) -> I32:
+    let code: I32 = 0
+    let first: I32 = 0
+    let index: I32 = 0
+    let len: I32 = 1
+    loop:
+        when len > HUFF_MAX_BITS:
+            break
+        let bit: I32 = ifl_bits(1)
+        when IFL_BAD != 0:
+            return INFLATE_ERR_TRUNC
+        code = code + bit
+        let count: I32 = ptr_read_i32(hub_ptr_add(counts, len as I32 * 4))
+        when code - first < count:
+            return ptr_read_i32(hub_ptr_add(symbols, (index + code - first) as I32 * 4))
+        index = index + count
+        first = (first + count) * 2
+        code = code * 2
+        len = len + 1
+    return INFLATE_ERR_DATA
+
+# ----------------------------------------------------------------
+# 四、长度与距离（RFC 1951 §3.2.5）
+# ----------------------------------------------------------------
+# 两张表都是「基值 + 额外位」。多一张 `extrabits` 表是为了让查表是纯下标，
+# 少一层分支 —— 这类表最容易在「基值/位宽写错一位」上出事，而写错一位的后果是
+# **解出的数据全错但不报错**（静默错误比崩溃坏，见 bug.md §95.4 的教训）。
+let IFL_LEN_BASE: Ptr = 0 as Ptr
+let IFL_LEN_EXTRA: Ptr = 0 as Ptr
+let IFL_DIST_BASE: Ptr = 0 as Ptr
+let IFL_DIST_EXTRA: Ptr = 0 as Ptr
+let IFL_TABS_READY: I32 = 0
+
+# floor(log2(v))，v ≥ 1。用查表而不是位扫描：跨度只会取 1/2/4/8/16/32 这几个值，
+# 而这张表一眼能核对（§「多字节的长度只有现算才靠得住」的同一条纪律，只是对象换了）
+
+fn ifl_ltab(p: Ptr, idx: I32, v: I32) -> Void:
+    ptr_write_i32(hub_ptr_add(p, idx as I32 * 4), v as I32)
+    return
+
+fn ifl_tables() -> Void:
+    when IFL_TABS_READY != 0:
+        return
+    # 两张表都**逐项写成字面量**，不用「按段生成」。
+    #
+    # 第一版的长度表是程序生成的（基值段 + 跨度段 + 位宽由 log2(跨度) 推）——
+    # 生成逻辑比表本身还长，而且**静默算错**：base 从第 12 项起偏、extra 全为 0、
+    # 第 21 项之后直接是 0。症状是 fixed/dynamic 两档齐错，而 stored 档完全正常
+    # （stored 不查这两张表），所以「只有压缩过的流解不出」这件事很容易被
+    # 误读成「Huffman 部分整体没实现」。
+    #
+    # **为什么不修那段生成逻辑而改成字面量**：
+    #   ① 它现在没有任何好处 —— 省下的行数远小于出错概率；
+    #   ② 字面量可被**逐项核对**：tests/cases/deflate_roundtrip.bs 里那份
+    #      「我的表 vs RFC 表」的逐项比对就是为它准备的（见该案 `rfcb/rfce`），
+    #      生成逻辑没法这样比，只能整体试；
+    #   ③ 这两张表**一辈子不变**（RFC 1951 §3.2.5 是固定表），
+    #      不存在「生成逻辑能应付表变大」的场景。
+    #
+    # 注释里逐项标出 (base, extra) 对应 RFC 的哪一行，便于肉眼核。
+    IFL_LEN_BASE  = ptr_calloc(29, 4)
+    IFL_LEN_EXTRA = ptr_calloc(29, 4)
+    # 3,4,5,6,7,8,9,10 —— 各 1（extra 全 0）
+    ifl_ltab(IFL_LEN_BASE, 0, 3 as I32);     ifl_ltab(IFL_LEN_EXTRA, 0, 0 as I32)
+    ifl_ltab(IFL_LEN_BASE, 1, 4 as I32);     ifl_ltab(IFL_LEN_EXTRA, 1, 0 as I32)
+    ifl_ltab(IFL_LEN_BASE, 2, 5 as I32);     ifl_ltab(IFL_LEN_EXTRA, 2, 0 as I32)
+    ifl_ltab(IFL_LEN_BASE, 3, 6 as I32);     ifl_ltab(IFL_LEN_EXTRA, 3, 0 as I32)
+    ifl_ltab(IFL_LEN_BASE, 4, 7 as I32);     ifl_ltab(IFL_LEN_EXTRA, 4, 0 as I32)
+    ifl_ltab(IFL_LEN_BASE, 5, 8 as I32);     ifl_ltab(IFL_LEN_EXTRA, 5, 0 as I32)
+    ifl_ltab(IFL_LEN_BASE, 6, 9 as I32);     ifl_ltab(IFL_LEN_EXTRA, 6, 0 as I32)
+    ifl_ltab(IFL_LEN_BASE, 7, 10 as I32);    ifl_ltab(IFL_LEN_EXTRA, 7, 0 as I32)
+    # 11,13,15,17,19 —— 各 1，extra 1
+    ifl_ltab(IFL_LEN_BASE, 8, 11 as I32);    ifl_ltab(IFL_LEN_EXTRA, 8, 1 as I32)
+    ifl_ltab(IFL_LEN_BASE, 9, 13 as I32);    ifl_ltab(IFL_LEN_EXTRA, 9, 1 as I32)
+    ifl_ltab(IFL_LEN_BASE, 10, 15 as I32);   ifl_ltab(IFL_LEN_EXTRA, 10, 1 as I32)
+    ifl_ltab(IFL_LEN_BASE, 11, 17 as I32);   ifl_ltab(IFL_LEN_EXTRA, 11, 1 as I32)
+    ifl_ltab(IFL_LEN_BASE, 12, 19 as I32);   ifl_ltab(IFL_LEN_EXTRA, 12, 2 as I32)
+    # 23,27,31 —— 各 2，extra 2
+    ifl_ltab(IFL_LEN_BASE, 13, 23 as I32);   ifl_ltab(IFL_LEN_EXTRA, 13, 2 as I32)
+    ifl_ltab(IFL_LEN_BASE, 14, 27 as I32);   ifl_ltab(IFL_LEN_EXTRA, 14, 2 as I32)
+    ifl_ltab(IFL_LEN_BASE, 15, 31 as I32);   ifl_ltab(IFL_LEN_EXTRA, 15, 2 as I32)
+    # 35,43,51,59 —— 各 3，extra 3
+    ifl_ltab(IFL_LEN_BASE, 16, 35 as I32);   ifl_ltab(IFL_LEN_EXTRA, 16, 3 as I32)
+    ifl_ltab(IFL_LEN_BASE, 17, 43 as I32);   ifl_ltab(IFL_LEN_EXTRA, 17, 3 as I32)
+    ifl_ltab(IFL_LEN_BASE, 18, 51 as I32);   ifl_ltab(IFL_LEN_EXTRA, 18, 3 as I32)
+    ifl_ltab(IFL_LEN_BASE, 19, 59 as I32);   ifl_ltab(IFL_LEN_EXTRA, 19, 3 as I32)
+    # 67,83,99,115 —— 各 4，extra 4
+    ifl_ltab(IFL_LEN_BASE, 20, 67 as I32);   ifl_ltab(IFL_LEN_EXTRA, 20, 4 as I32)
+    ifl_ltab(IFL_LEN_BASE, 21, 83 as I32);   ifl_ltab(IFL_LEN_EXTRA, 21, 4 as I32)
+    ifl_ltab(IFL_LEN_BASE, 22, 99 as I32);   ifl_ltab(IFL_LEN_EXTRA, 22, 4 as I32)
+    ifl_ltab(IFL_LEN_BASE, 23, 115 as I32);  ifl_ltab(IFL_LEN_EXTRA, 23, 4 as I32)
+    # 131,163,195,227 —— 各 5，extra 5
+    ifl_ltab(IFL_LEN_BASE, 24, 131 as I32);  ifl_ltab(IFL_LEN_EXTRA, 24, 5 as I32)
+    ifl_ltab(IFL_LEN_BASE, 25, 163 as I32);  ifl_ltab(IFL_LEN_EXTRA, 25, 5 as I32)
+    ifl_ltab(IFL_LEN_BASE, 26, 195 as I32);  ifl_ltab(IFL_LEN_EXTRA, 26, 5 as I32)
+    ifl_ltab(IFL_LEN_BASE, 27, 227 as I32);  ifl_ltab(IFL_LEN_EXTRA, 27, 5 as I32)
+    # 258 —— 单项，extra 0
+    ifl_ltab(IFL_LEN_BASE, 28, 258 as I32);  ifl_ltab(IFL_LEN_EXTRA, 28, 0 as I32)
+
+    IFL_DIST_BASE  = ptr_calloc(30, 4)
+    IFL_DIST_EXTRA = ptr_calloc(30, 4)
+    # 1,2,3,4 —— extra 0
+    ifl_ltab(IFL_DIST_BASE, 0, 1 as I32);     ifl_ltab(IFL_DIST_EXTRA, 0, 0 as I32)
+    ifl_ltab(IFL_DIST_BASE, 1, 2 as I32);     ifl_ltab(IFL_DIST_EXTRA, 1, 0 as I32)
+    ifl_ltab(IFL_DIST_BASE, 2, 3 as I32);     ifl_ltab(IFL_DIST_EXTRA, 2, 0 as I32)
+    ifl_ltab(IFL_DIST_BASE, 3, 4 as I32);     ifl_ltab(IFL_DIST_EXTRA, 3, 0 as I32)
+    # 5,7 —— extra 1
+    ifl_ltab(IFL_DIST_BASE, 4, 5 as I32);     ifl_ltab(IFL_DIST_EXTRA, 4, 1 as I32)
+    ifl_ltab(IFL_DIST_BASE, 5, 7 as I32);     ifl_ltab(IFL_DIST_EXTRA, 5, 1 as I32)
+    # 9,13 —— extra 2
+    ifl_ltab(IFL_DIST_BASE, 6, 9 as I32);     ifl_ltab(IFL_DIST_EXTRA, 6, 2 as I32)
+    ifl_ltab(IFL_DIST_BASE, 7, 13 as I32);    ifl_ltab(IFL_DIST_EXTRA, 7, 2 as I32)
+    # 17,25 —— extra 3
+    ifl_ltab(IFL_DIST_BASE, 8, 17 as I32);    ifl_ltab(IFL_DIST_EXTRA, 8, 3 as I32)
+    ifl_ltab(IFL_DIST_BASE, 9, 25 as I32);    ifl_ltab(IFL_DIST_EXTRA, 9, 3 as I32)
+    # 33,49 —— extra 4
+    ifl_ltab(IFL_DIST_BASE, 10, 33 as I32);   ifl_ltab(IFL_DIST_EXTRA, 10, 4 as I32)
+    ifl_ltab(IFL_DIST_BASE, 11, 49 as I32);   ifl_ltab(IFL_DIST_EXTRA, 11, 4 as I32)
+    # 65,97 —— extra 5
+    ifl_ltab(IFL_DIST_BASE, 12, 65 as I32);   ifl_ltab(IFL_DIST_EXTRA, 12, 5 as I32)
+    ifl_ltab(IFL_DIST_BASE, 13, 97 as I32);   ifl_ltab(IFL_DIST_EXTRA, 13, 5 as I32)
+    # 129,193 —— extra 6
+    ifl_ltab(IFL_DIST_BASE, 14, 129 as I32);  ifl_ltab(IFL_DIST_EXTRA, 14, 6 as I32)
+    ifl_ltab(IFL_DIST_BASE, 15, 193 as I32);  ifl_ltab(IFL_DIST_EXTRA, 15, 6 as I32)
+    # 257,385 —— extra 7
+    ifl_ltab(IFL_DIST_BASE, 16, 257 as I32);  ifl_ltab(IFL_DIST_EXTRA, 16, 7 as I32)
+    ifl_ltab(IFL_DIST_BASE, 17, 385 as I32);  ifl_ltab(IFL_DIST_EXTRA, 17, 7 as I32)
+    # 513,769 —— extra 8
+    ifl_ltab(IFL_DIST_BASE, 18, 513 as I32);  ifl_ltab(IFL_DIST_EXTRA, 18, 8 as I32)
+    ifl_ltab(IFL_DIST_BASE, 19, 769 as I32);  ifl_ltab(IFL_DIST_EXTRA, 19, 8 as I32)
+    # 1025,1537 —— extra 9
+    ifl_ltab(IFL_DIST_BASE, 20, 1025 as I32); ifl_ltab(IFL_DIST_EXTRA, 20, 9 as I32)
+    ifl_ltab(IFL_DIST_BASE, 21, 1537 as I32); ifl_ltab(IFL_DIST_EXTRA, 21, 9 as I32)
+    # 2049,3073 —— extra 10
+    ifl_ltab(IFL_DIST_BASE, 22, 2049 as I32); ifl_ltab(IFL_DIST_EXTRA, 22, 10 as I32)
+    ifl_ltab(IFL_DIST_BASE, 23, 3073 as I32); ifl_ltab(IFL_DIST_EXTRA, 23, 10 as I32)
+    # 4097,6145 —— extra 11
+    ifl_ltab(IFL_DIST_BASE, 24, 4097 as I32); ifl_ltab(IFL_DIST_EXTRA, 24, 11 as I32)
+    ifl_ltab(IFL_DIST_BASE, 25, 6145 as I32); ifl_ltab(IFL_DIST_EXTRA, 25, 11 as I32)
+    # 8193,12289 —— extra 12
+    ifl_ltab(IFL_DIST_BASE, 26, 8193 as I32); ifl_ltab(IFL_DIST_EXTRA, 26, 12 as I32)
+    ifl_ltab(IFL_DIST_BASE, 27, 12289 as I32);ifl_ltab(IFL_DIST_EXTRA, 27, 12 as I32)
+    # 16385,24577 —— extra 13
+    ifl_ltab(IFL_DIST_BASE, 28, 16385 as I32);ifl_ltab(IFL_DIST_EXTRA, 28, 13 as I32)
+    ifl_ltab(IFL_DIST_BASE, 29, 24577 as I32);ifl_ltab(IFL_DIST_EXTRA, 29, 13 as I32)
+    IFL_TABS_READY = 1
+    return
+fn ifl_fixed_lengths(lengths: Ptr, n: I32, lit: Bool) -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let L: I32 = 8 as I32
+        when lit != 0:
+            # RFC 1951 §3.2.6 的固定字面量/长度表，**四段而不是三段**：
+            #   0..143    → 8 位（144 个）
+            #   144..255  → 9 位（112 个）
+            #   256..279  → 7 位（24 个）
+            #   280..287  → 8 位（8 个）
+            # 第一版写的是「i >= 256 → 7 位」，把 280..287 也算成 7 位 ——
+            # 于是 counts[7]=32 而不是 24，超订检查在第 9 层算出 left 变负，
+            # **整个固定表被判为非法**，BTYPE=1 的流一律 rc=-2。
+            # 而 fixed 表是 zlib 对**短文本**的默认选择（实测 text/rand/tiny/empty
+            # 四档全是 BTYPE=1），所以这一格看着像「Huffman 没实现」，
+            # 真因是**一个区间的上界漏了**。
+            when i >= 280:
+                L = 8
+            else when i >= 256:
+                L = 7
+            else when i >= 144:
+                L = 9
+        else:
+            # 距离表：全部 5 位
+            L = 5
+        ptr_write_i32(hub_ptr_add(lengths, i as I32 * 4), L as I32)
+        i = i + 1
+    return
+
+# 码长码的排列顺序（RFC 1951 §3.2.7）：16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
+# 写成函数而不是一张表：这张表只有 19 项，而它是**顺序敏感**的 ——
+# 一旦改成「表 + 下标」形状，`else` 分支漏一个就会静默返回 0（= 码长 0），
+# 症状是「解出的长度全是 0」而没有任何错码。
+fn ifl_cl_order_get(i: I32) -> I32:
+    let o: I32 = 0
+    when i == 0:
+        o = 16
+    else when i == 1:
+        o = 17
+    else when i == 2:
+        o = 18
+    else when i == 3:
+        o = 0
+    else when i == 4:
+        o = 8
+    else when i == 5:
+        o = 7
+    else when i == 6:
+        o = 9
+    else when i == 7:
+        o = 6
+    else when i == 8:
+        o = 10
+    else when i == 9:
+        o = 5
+    else when i == 10:
+        o = 11
+    else when i == 11:
+        o = 4
+    else when i == 12:
+        o = 12
+    else when i == 13:
+        o = 3
+    else when i == 14:
+        o = 13
+    else when i == 15:
+        o = 2
+    else when i == 16:
+        o = 14
+    else when i == 17:
+        o = 1
+    else:
+        o = 15
+    return o
+
+# 表对象的堆布局（一次申请、全块复用）
+# lit_counts/lit_syms 各一表，dist 一套，码长码一套。
+# 布局：lit_lengths(288*4) dist_lengths(32*4) cl_lengths(19*4)
+#       lit_counts(16*4) dist_counts(16*4) cl_counts(16*4)
+#       lit_syms(288*4) dist_syms(32*4) cl_syms(19*4)
+const IFL_TBL_BYTES = 288 * 4 + 32 * 4 + 19 * 4 + 16 * 4 * 3 + 288 * 4 + 32 * 4 + 19 * 4
+
+fn ifl_tbl_new() -> Ptr:
+    let p: Ptr = ptr_calloc(1, IFL_TBL_BYTES as U64)
+    return p
+
+# 段内偏移（写成函数而不是宏：本语言没有宏，重复的字面量偏移容易写飘）
+fn ifl_o_litlen() -> I32:  return 0
+fn ifl_o_distlen() -> I32: return 288 * 4
+fn ifl_o_cllen() -> I32:   return (288 + 32) * 4
+fn ifl_o_litcnt() -> I32:  return (288 + 32 + 19) * 4
+fn ifl_o_distcnt() -> I32: return (288 + 32 + 19 + 16) * 4
+fn ifl_o_clcnt() -> I32:   return (288 + 32 + 19 + 32) * 4
+fn ifl_o_litsym() -> I32:  return (288 + 32 + 19 + 48) * 4
+fn ifl_o_distsym() -> I32: return (288 + 32 + 19 + 48 + 288 * 4) * 1
+fn ifl_o_clsym() -> I32:   return (288 + 32 + 19 + 48 + 288 * 4 + 32 * 4)
+
+# 动态表头：HLIT/HDIST/HCLEN + 码长码 + 字面量/距离码长
+fn ifl_read_dynamic(t: Ptr) -> I32:
+    let hlit: I32 = ifl_bits(5)
+    let hdist: I32 = ifl_bits(5)
+    let hclen: I32 = ifl_bits(4)
+    when IFL_BAD != 0:
+        return INFLATE_ERR_TRUNC
+    let nlit: I32 = hlit + 257
+    let ndist: I32 = hdist + 1
+    let nclen: I32 = hclen + 4
+    when nlit > INFLATE_LIT_MAX || ndist > INFLATE_DIST_MAX:
+        return INFLATE_ERR_DATA
+    let cllen: Ptr = hub_ptr_add(t, ifl_o_cllen())
+    let i: I32 = 0
+    loop:
+        when i >= INFLATE_CL_MAX:
+            break
+        ptr_write_i32(hub_ptr_add(cllen, i as I32 * 4), 0 as I32)
+        i = i + 1
+    i = 0
+    loop:
+        when i >= nclen:
+            break
+        ptr_write_i32(hub_ptr_add(cllen, ifl_cl_order_get(i) as I32 * 4), ifl_bits(3) as I32)
+        i = i + 1
+    when IFL_BAD != 0:
+        return INFLATE_ERR_TRUNC
+    let clcnt: Ptr = hub_ptr_add(t, ifl_o_clcnt())
+    let clsym: Ptr = hub_ptr_add(t, ifl_o_clsym())
+    let rc: I32 = ifl_huff_build(cllen, INFLATE_CL_MAX, clcnt, clsym)
+    when rc != INFLATE_OK:
+        return rc
+    # 用码长码解出 nlit + ndist 个码长；16=复制前一个（3~6 次）、17=零（3~10）、18=零（11~138）
+    let litlen: Ptr = hub_ptr_add(t, ifl_o_litlen())
+    let distlen: Ptr = hub_ptr_add(t, ifl_o_distlen())
+    let total: I32 = nlit + ndist
+    let k: I32 = 0
+    loop:
+        when k >= total:
+            break
+        let sym: I32 = ifl_huff_decode(hub_ptr_add(t, ifl_o_clcnt()), hub_ptr_add(t, ifl_o_clsym()))
+        when sym < 0:
+            return sym
+        when sym < 16:
+            ptr_write_i32(hub_ptr_add(litlen, k as I32 * 4), sym as I32)
+            k = k + 1
+            continue
+        let rep: I32 = 0
+        let val: I32 = 0
+        when sym == 16:
+            when k == 0:
+                return INFLATE_ERR_DATA
+            rep = 3 + ifl_bits(2)
+            val = ptr_read_i32(hub_ptr_add(litlen, (k - 1) as I32 * 4))
+        else when sym == 17:
+            rep = 3 + ifl_bits(3)
+        else:
+            rep = 11 + ifl_bits(7)
+        when IFL_BAD != 0:
+            return INFLATE_ERR_TRUNC
+        let lim: I32 = k + rep
+        when lim > total:
+            return INFLATE_ERR_DATA
+        loop:
+            when k >= lim:
+                break
+            ptr_write_i32(hub_ptr_add(litlen, k as I32 * 4), val as I32)
+            k = k + 1
+    # distlen 在 litlen 之后：把前 nlit 之后的搬进 distlen 段
+    i = 0
+    loop:
+        when i >= ndist:
+            break
+        let srcv: I32 = ptr_read_i32(hub_ptr_add(litlen, (nlit + i) as I32 * 4))
+        ptr_write_i32(hub_ptr_add(distlen, i as I32 * 4), srcv)
+        i = i + 1
+    rc = ifl_huff_build(litlen, nlit, hub_ptr_add(t, ifl_o_litcnt()), hub_ptr_add(t, ifl_o_litsym()))
+    when rc != INFLATE_OK:
+        return rc
+    rc = ifl_huff_build(distlen, ndist, hub_ptr_add(t, ifl_o_distcnt()), hub_ptr_add(t, ifl_o_distsym()))
+    when rc != INFLATE_OK:
+        return rc
+    return INFLATE_OK
+
+# ----------------------------------------------------------------
+# 六、主解压循环
+# ----------------------------------------------------------------
+# 输出的后向引用拷贝**逐字节**做而不是 memcpy：距离可以小于长度
+# （「abc」+ 长度 10 距离 3 这种重叠情形），memcpy 对重叠是未定义行为，
+# 而 deflate 恰恰允许重叠。png.bs 里 svg 路径的注释记过同一个纪律（重叠用 ptr_memmove），
+# 这里不需要 move（源目标同区、方向是自后向前），逐字节是唯一安全的写法。
+fn ifl_block(t: Ptr, btype: I32, out: Ptr, out_cap: I32, written: Ptr) -> I32:
+    ifl_tables()
+    when IFL_BAD != 0:
+        return INFLATE_ERR_TRUNC
+    # ---- stored ----
+    when btype == 0:
+        ifl_align()
+        let sp: I32 = ifl_tell()
+        when IFL_LEN - sp < 4:
+            return INFLATE_ERR_TRUNC
+        let lo: I32 = hub_ptr_read_u8(hub_ptr_add(IFL_SRC, sp)) as I32
+        let hi: I32 = hub_ptr_read_u8(hub_ptr_add(IFL_SRC, sp + 1)) as I32
+        let len: I32 = lo + hi * 256
+        let nlo: I32 = hub_ptr_read_u8(hub_ptr_add(IFL_SRC, sp + 2)) as I32
+        let nhi: I32 = hub_ptr_read_u8(hub_ptr_add(IFL_SRC, sp + 3)) as I32
+        let nlen: I32 = nlo + nhi * 256
+        # NLEN 是 LEN 的 **16 位按位补码**（RFC 1951 §3.2.4），判据是
+        # `LEN + NLEN == 0xFFFF`。第一版写的是 `(len - nlen - 1) != 0` —— 那**恒真**，
+        # 于是每个 stored 块都被判成坏数据（rc=-2），而 stored 恰是最容易手工核对的
+        # 一档，它的失败把另外两档一起遮住了（都在容器校验处统一报 -5）。
+        # **恒真/恒假的判据比没有判据更坏**：不留痕迹，只是让一条路永远走不通。
+        when len + nlen != 65535:
+            return INFLATE_ERR_DATA
+        let w: I32 = ptr_read_i32(written)
+        when w + len > out_cap:
+            return INFLATE_ERR_CAP
+        when sp + 4 + len > IFL_LEN:
+            return INFLATE_ERR_TRUNC
+        hub_memcpy(hub_ptr_add(out, w), hub_ptr_add(IFL_SRC, sp + 4), len as U64)
+        ptr_write_i32(written, w + len as I32)
+        return INFLATE_OK
+    # ---- 建表（fixed 与 dynamic 共用 decode 路径）----
+    let litcnt: Ptr = hub_ptr_add(t, ifl_o_litcnt())
+    let distcnt: Ptr = hub_ptr_add(t, ifl_o_distcnt())
+    let litsym: Ptr = hub_ptr_add(t, ifl_o_litsym())
+    let distsym: Ptr = hub_ptr_add(t, ifl_o_distsym())
+    let litlen: Ptr = hub_ptr_add(t, ifl_o_litlen())
+    let distlen: Ptr = hub_ptr_add(t, ifl_o_distlen())
+    when btype == 1:
+        ifl_fixed_lengths(litlen, INFLATE_LIT_MAX, true)
+        ifl_fixed_lengths(distlen, INFLATE_DIST_MAX, false)
+        when ifl_huff_build(litlen, INFLATE_LIT_MAX, litcnt, litsym) != INFLATE_OK:
+            return INFLATE_ERR_DATA
+        when ifl_huff_build(distlen, INFLATE_DIST_MAX, distcnt, distsym) != INFLATE_OK:
+            return INFLATE_ERR_DATA
+    else when btype == 2:
+        let rc: I32 = ifl_read_dynamic(t)
+        when rc != INFLATE_OK:
+            return rc
+    else:
+        # BTYPE=3 是保留值：RFC 明说「不得出现」。**回专属错码，不当 stored 处理**
+        return INFLATE_ERR_DATA
+    # ---- 解码循环 ----
+    let w2: I32 = ptr_read_i32(written)
+    loop:
+        let sym: I32 = ifl_huff_decode(litcnt, litsym)
+        when sym < 0:
+            return sym
+        when sym < 256:
+            when w2 >= out_cap:
+                return INFLATE_ERR_CAP
+            hub_ptr_write_u8(hub_ptr_add(out, w2), sym as U8)
+            w2 = w2 + 1
+            continue
+        # 256 = 块结束。**break 而不是 return**：解码循环里每条路都 return 会让
+        # 函数尾部那句 return 变成不可达代码，而本语言对不可达报语义错（且**不带位置**，
+        # 症状是「0:0 空消息 ×N」，比真错更难查 —— 那是本轮二分定位花掉五次的代价）。
+        when sym == 256:
+            ptr_write_i32(written, w2 as I32)
+            break
+        # 257..285 = 长度码
+        let li: I32 = sym - 257
+        when li >= 29:
+            return INFLATE_ERR_DATA
+        let length: I32 = ptr_read_i32(hub_ptr_add(IFL_LEN_BASE, li as I32 * 4))
+        let eb: I32 = ptr_read_i32(hub_ptr_add(IFL_LEN_EXTRA, li as I32 * 4))
+        when eb > 0:
+            length = length + ifl_bits(eb)
+        when IFL_BAD != 0:
+            return INFLATE_ERR_TRUNC
+        # 285..287 是保留的长度码：li 上界已拦，这里防御性再判一次
+        when sym > 285:
+            return INFLATE_ERR_DATA
+        let dsym: I32 = ifl_huff_decode(distcnt, distsym)
+        when dsym < 0:
+            return dsym
+        when dsym >= 30:
+            return INFLATE_ERR_DATA
+        let dist: I32 = ptr_read_i32(hub_ptr_add(IFL_DIST_BASE, dsym as I32 * 4))
+        let db: I32 = ptr_read_i32(hub_ptr_add(IFL_DIST_EXTRA, dsym as I32 * 4))
+        when db > 0:
+            dist = dist + ifl_bits(db)
+        when IFL_BAD != 0:
+            return INFLATE_ERR_TRUNC
+        # 距离**必须** ≤ 已写出字节数：否则读的是 out 缓冲之外的内存。
+        # 这是解压器的经典越界面，且不判的话往往**不崩**，只是解出垃圾
+        when dist > w2 || dist <= 0:
+            return INFLATE_ERR_DATA
+        when w2 + length > out_cap:
+            return INFLATE_ERR_CAP
+        let r: I32 = w2 - dist
+        let c: I32 = 0
+        loop:
+            when c >= length:
+                break
+            let srcb: U8 = hub_ptr_read_u8(hub_ptr_add(out, r)) as U8
+            hub_ptr_write_u8(hub_ptr_add(out, w2), srcb)
+            w2 = w2 + 1
+            r = r + 1
+            c = c + 1
+    return INFLATE_OK
+
+# ----------------------------------------------------------------
+# 七、对外的两个入口
+# ----------------------------------------------------------------
+# 裸 deflate 块（PNG 的 IDAT 里就是裸流，不带 zlib 头尾）
+fn hub_inflate(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when src == 0 || n <= 0 || out == 0 || out_cap < 0:
+        return INFLATE_ERR_ARG
+    ifl_reset(src, n)
+    IFL_BAD = 0
+    let t: Ptr = ifl_tbl_new()
+    when t == 0:
+        return INFLATE_ERR_CAP
+    let wcell: Ptr = ptr_calloc(4, 1)
+    let rc: I32 = 0
+    loop:
+        let final: I32 = ifl_bits(1)
+        let btype: I32 = ifl_bits(2)
+        when IFL_BAD != 0:
+            rc = INFLATE_ERR_TRUNC
+            break
+        rc = ifl_block(t, btype, out, out_cap, wcell)
+        when rc != INFLATE_OK:
+            break
+        when final == 1:
+            break
+    ptr_free(t)
+    let total: I32 = 0
+    when rc == INFLATE_OK:
+        total = ptr_read_i32(wcell)
+    ptr_free(wcell)
+    return rc as I32 + total as I32
+
+# zlib 容器（RFC 1950）：两字节头（CMF/FLG）+ deflate + 4 字节 Adler-32（big-endian）
+# 头的高 4 位必须是 8（deflate），低 4 位是窗口对数；CMF/FLG 那 16 位要被 31 整除。
+# 这三条**都要验**：不验就等于把任意字节流当 zlib 解，错的场合会表现为
+# 「解出垃圾但没有错码」——那正是 PNG 那一格的老毛病。
+fn hub_zlib_inflate(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when src == 0 || n < 6 || out == 0:
+        return INFLATE_ERR_ARG
+    let cmf: I32 = hub_ptr_read_u8(hub_ptr_add(src, 0)) as I32
+    let flg: I32 = hub_ptr_read_u8(hub_ptr_add(src, 1)) as I32
+    # **CMF 的两个半字节别搞反**（RFC 1950 §2.2）：
+    #   高 4 位 = CINFO（窗口 = 2^(CINFO+8)）；低 4 位 = CM（deflate 必须为 8）
+    # zlib 头是 `78 01`/`78 9c`：CM = 0x78 & 0x0F = **8**、CINFO = 0x78 >> 4 = 7。
+    # 第一版把 CM 写成高 4 位，于是对**每一个合法流**都判错 —— 8/8 全报 -5，
+    # 看起来像「解码全错」，真因是**一个半字节搞反**。
+    when (cmf % 16) != 8:
+        return INFLATE_ERR_ZLIB
+    when ((cmf * 256 + flg) % 31) != 0:
+        return INFLATE_ERR_ZLIB
+    when (flg / 32) % 2 != 0:
+        return INFLATE_ERR_ZLIB      # FDICT：需要预置字典，本实现不支持
+    # deflate 流长度 = n - 2 - 4（去掉头与 Adler 尾）
+    let r: Ptr = ptr_calloc(1, out_cap as U64)
+    when r == 0:
+        return INFLATE_ERR_CAP
+    let got: I32 = hub_inflate(hub_ptr_add(src, 2), n - 6, r, out_cap)
+    when got < 0:
+        ptr_free(r)
+        return got
+    # Adler-32 大端尾：验它能挡住「解对了长度但内容错」的那一类损坏
+    let tail: Ptr = hub_ptr_add(src, n - 4)
+    let b0: I32 = hub_ptr_read_u8(tail) as I32
+    let b1: I32 = hub_ptr_read_u8(hub_ptr_add(tail, 1)) as I32
+    let b2: I32 = hub_ptr_read_u8(hub_ptr_add(tail, 2)) as I32
+    let b3: I32 = hub_ptr_read_u8(hub_ptr_add(tail, 3)) as I32
+    let want: I32 = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3
+    let have: I32 = hub_adler32(r, got)
+    # **r 必须在拷完之后才放，且整条路径只放一次。**
+    # 头一版把 `ptr_free(r)` 写在比较**之前**：错误路径于是 double free、
+    # 成功路径 `hub_memcpy(out, r, …)` 读的是已释放内存。
+    # 定位它时我只回退了一半（修了释放顺序，8/8 仍全错），于是顺口把
+    # 「齐错先查资源次序、分错先查逻辑」写进注释当经验 —— 随后被 `ifl_align` 的
+    # 方向错误推翻。**刚写下的规则立刻被下一个现象推翻，而它已经进了注释**（§95.5 病灶）。
+    # 所以这里只记**现象**不记**结论**：8/8 全错且错码一致时至少有两个候选
+    # （资源次序 / 某一档共用的前置步骤），必须都排掉。
+    when have != want:
+        ptr_free(r)
+        return INFLATE_ERR_ZLIB
+    # 拷 got 字节，不是 0（写 0 那个错更隐蔽：成功、Adler 也对、而 out 全空）
+    hub_memcpy(out, r, got as U64)
+    ptr_free(r)
+    return got
+
+# Adler-32（RFC 1950）：s1=1, s2=0，按模 65521 推进
+fn hub_adler32(data: Ptr, n: I32) -> I32:
+    let s1: I32 = 1
+    let s2: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        s1 = s1 + hub_ptr_read_u8(hub_ptr_add(data, i)) as I32
+        when s1 >= 65521:
+            s1 = s1 - 65521
+        s2 = s2 + s1 as I32
+        when s2 >= 65521:
+            s2 = s2 - 65521
+        i = i + 1
+    return (s2 * 65536 + s1 as I32)
