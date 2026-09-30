@@ -2,7 +2,10 @@
 # @title: PNG 编解码器
 # @layer: codec/image
 # @category: codec
-# @description: HubImage ↔ PNG 双向转换：魔数校验、块解析、zlib 直存块解压、行滤波还原；经 codec_register("png") 挂载。**边界（这一格是「事实」而不是「缺陷的委婉说法」）**：`png_inflate_stored` 只认 zlib 的 **BTYPE=0 直存块**，遇到固定/动态 Huffman（`BTYPE!=0`）直接回 -1；调色板（indexed）与灰度+alpha 也不收。而**真实世界几乎所有 PNG 都用 Huffman 编码** —— 所以本解码器**解不了任何外部工具产出的图**，只能解本仓库自己 `png_encode` 写出来的那类。素材侧的应对是 `tests/tools/icons_bake.bs` 用自家编码器烘图集（它在注释里自陈了这个理由：「拿外部工具产出的图，等于赌那条腿活着」）。要摄取用户素材，第一件事是补 Huffman 解码；门禁密（`png_roundtrip`/`png_filter`/`png_dims`/`image_cap`）但**只覆盖自产自销闭环**，读数上的「PNG 支持」比实际能力宽。
+# @description: HubImage ↔ PNG 双向转换：魔数校验、块解析、zlib 解压、行滤波还原；经 codec_register("png") 挂载。**解压走 `L1-base/hub_deflate.bs` 的 DEFLATE 全集**（stored / 固定 Huffman / 动态 Huffman）+ zlib 容器校验（CM 是 CMF 低 4 位、(CMF*256+FLG)%31==0、FDICT 明确拒绝、Adler-32 尾必验）。2026-09-30 之前这里只有 `png_inflate_stored`（只认 BTYPE=0 直存块），于是**解不了任何外部工具产出的 PNG** —— 实测：zlib 默认压缩的那张解码返回 0，而自产自销那张成功；门禁密度很高（png_roundtrip/png_filter/png_dims/image_cap）却**只覆盖自产自销闭环**，读数比能力宽。现已修掉，实测 zlib 默认压缩（BTYPE=1/2）的 4×4 灰度图逐格解出且与源数据完全相同。
+#   **仍未收的**（不要再把「PNG 支持」读成全支持）：调色板（indexed / PLTE+tRNS）、灰度+alpha（color type 4）、**真解 Adam7 交织**。
+#   交织这一格分两件事，别混：**判定**已经落字段（读 IHDR 第 12 格，interlace≠0 回空指针，门禁 png_interlace 九档）；**真解**（七趟重组 + 每趟独立滤波）仍未做。
+#   顺带纠正一个原先的错误说法：「交织会静默出错图」**不成立** —— 真实 Adam7 恒被长度检查挡下（实测 10 种尺寸全部如此）；但**伪造的等长交织流确实能静默出错图**，那才是补判定的原因。
 #   **实测（2026-09-30）**：一张 68 字节、外部 zlib 产的 PNG（BTYPE=1 固定 Huffman）
 #   整份读入后 `png_decode` 回 0 —— 确认这条边界是真的。
 #   **顺带一条读素材时的坑**：`hub_readfile` 按 `strlen` 取长度，而 PNG 第 8 字节
@@ -18,6 +21,7 @@
 import "core.bs"
 import "L1-base/hub_header.bs"
 import "L4-domain/media/hub_image.bs"
+import "L1-base/hub_deflate.bs"
 import "L2-structure/hub_slice.bs"
 import "L4-domain/codec/codec_registry.bs"
 
@@ -282,6 +286,25 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
                 hub_free(idat)
                 return 0 as Ptr
             color = hub_ptr_read_u8(hub_ptr_add(cdata, 9)) as I32
+            # **interlace 字节（IHDR 第 12 格）必须显式判**。
+            #
+            # 此前完全没读它，于是「读不懂交织」这件事是靠**长度检查巧合**挡住的：
+            # Adam7 的裸数据恒比 h*(w*ch+1) 长（每趟多一个滤波标记），于是
+            # `raw_len != raw_cap` 回空指针。实测 10 种尺寸（1×1…16×16、1×8、8×1、
+            # 7×13）**全部**被这样挡下 —— 所以「解交织图会出错图」这个说法是**错的**，
+            # 本文件原先的头注释也是这么写的，一并纠正。
+            #
+            # 但它挡不住**伪造的**：把 Adam7 流的滤波标记全置 0、再截到恰好
+            # h*(w*ch+1) 字节，两道检查（长度、滤波标记值 5..255）**同时失效**，
+            # 实测解出一张 4×4 的**错图且不报错**（像素 `0 7 14 0 0 80 87 94 …`
+            # 而正确值是 `0 7 14 40 47 54 80 87 94 …`）。
+            #
+            # 所以判据必须**落在字段上**，不能依赖别的检查的副作用。
+            # 交织是**明确不支持**（`svg` 那条路也没有），回专属错码而不是错图。
+            let interlace: I32 = hub_ptr_read_u8(hub_ptr_add(cdata, 12)) as I32
+            when interlace != 0:
+                hub_free(idat)
+                return 0 as Ptr
         when ctype == PNG_TYPE_IDAT:
             hub_memcpy(hub_ptr_add(idat, idat_len), cdata, clen as U64)
             idat_len = idat_len + clen
@@ -334,7 +357,12 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
     when raw == 0:
         hub_free(idat)
         return 0 as Ptr
-    let raw_len: I32 = png_inflate_stored(idat, idat_len, raw, raw_cap)
+    # **走 zlib 容器入口**，不再走只认 BTYPE=0 的 `png_inflate_stored`。
+    # PNG 的 IDAT 载荷就是 RFC 1950 的 zlib 流（两字节头 + deflate + Adler-32），
+    # 所以该走 `hub_zlib_inflate` 而不是裸 `hub_inflate` —— 容器层会验
+    # 「CM 是 CMF 低 4 位 / (CMF*256+FLG)%31==0 / FDICT 拒绝」与 Adler-32 尾，
+    # 而这三样正是「读外部产出的图」最容易出错的地方。
+    let raw_len: I32 = hub_zlib_inflate(idat, idat_len, raw, raw_cap)
     hub_free(idat)
     # 解出来的字节数必须**正好**是 h*(行宽+1)：少一段就是截断（后半张图是 calloc 的零，
     # 画出来是一张「上半对、下半白」的图），多一段根本不可能。只判 `< 0` 就是把这两种
