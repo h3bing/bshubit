@@ -15,6 +15,10 @@ import "L6-app/agent/tool_ctx.bs"
 
 # 长度上限：3GB 机器上给解析工作一个硬边界，不接受无界输入
 const TOOL_PATH_MAX   = 4096
+# `hub_realpath` 的缓冲下限：POSIX 的 `realpath(path, buf)` 在 buf 非空时要求
+# 缓冲区至少 PATH_MAX（glibc 规定），传小了是未定义行为。Linux 的 PATH_MAX 就是 4096。
+# 这个数**必须**与传入 cap 匹配，改它之前先看 bscc_runtime.h 里 hub_realpath 的前置条件。
+const TOOL_PATH_REAL_MAX = 4096
 const TOOL_PATH_DEPTH = 64
 
 # 错误码（0 成功 / 负为专属失败）
@@ -24,6 +28,13 @@ const PATH_ERR_DEEP  = -33  # 层级超限
 const PATH_ERR_ESC   = -34  # 归一化途中以 .. 越出地板
 const PATH_ERR_OUTSIDE = -35 # 归一化成功但结果落在工作区之外
 const PATH_ERR_NOMEM   = -36 # 解析缓冲分配失败
+const PATH_REALPATH_SMALL = -38 # 平台 PATH_MAX 大于 TOOL_PATH_REAL_MAX(4096)，缓冲永远不够
+                              # （罕见：把 PATH_MAX 配到 8192 的构建）。单独报出来，
+                              # 免得症状退化成「所有写入被围栏莫名拒绝」，方向全跑偏
+const PATH_ERR_NOPARENT = -37 # 软链判定：目标不存在，且其**父目录**也解析不出来
+                             # （多半是父目录压根不存在 —— write 工具本来也不建父目录，
+                             #  写下去一样是 ENOENT；给专属码是为了让报给模型的话
+                             #  与真实原因对得上，而不是笼统说成「软链越界」）
 
 # ----------------------------------------------------------------
 # 一、工作区根归一化
@@ -172,6 +183,122 @@ fn tool_path_resolve_into(workspace: Ptr, path: Ptr, out: Ptr) -> I32:
     return 0
 
 # 围栏判定：结果必须严格落在 ws 根之下（等于根本身不算——写根目录不是工具意图）
+# ----------------------------------------------------------------
+# 符号链接这一格：字符串判定看不见软链，必须落到文件系统上再判一次
+# ----------------------------------------------------------------
+#
+# 缺口（2026-09-30 实测坐实，不是推演）：`tool_path_resolve_into` 是**纯字符串**归一化
+# （消 `.`/`..` 再前缀比对），而「工作区里一个软链指向区外」在文件系统上完全合法，
+# 字符串判定看不出来。实测：区内建 `link -> /tmp/bsh_out`，让 write 工具写
+# `link/pwned.txt`，工具返回 ok=1、围栏放行，文件真的落在**区外** `/tmp/bsh_out/`。
+# 也就是说在此之前，「工作区围栏」对一个会写文件的人来说**不是围栏**。
+#
+# 修法：解析完之后再用 `hub_realpath` 把路径落到文件系统上算一遍，再过一次
+# `tool_path_within`。两个细节：
+#   ① **文件可能还不存在**（write 的常态是新建），`realpath` 会失败。
+#      这时退一步解析**父目录**——父目录一定存在（能创建文件说明它在），
+#      它的 `realpath` 把沿途所有软链都解掉了；末段既然不存在，就不可能是软链。
+#   ② `hub_realpath` 要求缓冲 ≥ PATH_MAX（见 bscc_runtime.h）。这里按 PATH_MAX 申请，
+#      不用 TOOL_PATH_MAX —— 拿 4 KB 缓冲去调它是未定义行为。
+#
+# 返回 0 表示「文件系统这一关也过了」，其余码沿用本文件既有的 `PATH_*` 那组
+# （外加本文件新加的 `PATH_ERR_NOPARENT` / `PATH_REALPATH_SMALL`，语义见各常量注释）。
+fn tool_path_real_ok(workspace: Ptr, abs: Ptr) -> I32:
+    when workspace == 0 || abs == 0:
+        return PATH_ERR_ARG
+    # **四个缓冲，各自一份职责，中途一律不释放**，全部在出口一次性放掉。
+    #
+    # 这段的形状是被两次实打实的错逼出来的，记在这里免得下一个人再走一遍：
+    #   ① 第一版在 `rbuf` 建好之后先 free 了 `buf`，紧接着又拿 `buf` 调
+    #      `hub_realpath` —— 释放后重用，崩在 `double free or corruption`，
+    #      且崩点离真错处隔了六行，看不出因果。
+    #   ② 第二版图省事，让 `rbuf` 同时装「解析后的根」和「解析后的目标」，
+    #      结果末尾那句 `tool_path_within(rbuf, len, rbuf, rlen)` 变成自己跟自己比，
+    #      恒真 —— 静默地把这一格判定废掉了。**安全判定里「恒真」比崩溃更坏。**
+    # 结论：分岔多的安全判定，缓冲按职责分清 + 单一出口，比在每个 return 上
+    # 手工配对更不容易错；而且必须有一条「结果恒不恒真」的用例盯着。
+    let root: Ptr = tool_path_root(workspace)
+    when root == 0:
+        return PATH_ERR_ARG
+    let pbuf: Ptr = tool_heap_zero(TOOL_PATH_REAL_MAX)   # 拼「父目录路径」用
+    let rroot: Ptr = tool_heap_zero(TOOL_PATH_REAL_MAX)  # 解析后的工作区根
+    let rtgt: Ptr = tool_heap_zero(TOOL_PATH_REAL_MAX)   # 解析后的目标
+    let rc: I32 = 0
+    when pbuf == 0 || rroot == 0 || rtgt == 0:
+        rc = PATH_ERR_NOMEM
+    # **根也要过一遍 realpath**，否则两边不可比：`/home/me/proj -> /data/proj`
+    # 这种把仓库 checkout 到软链路径下的情形，`abs` 解析出来是 `/data/proj/...`
+    # 而 root 还是字面 `/home/me/proj`，前缀一比必然不匹配 ——
+    # 于是**工作区内的每一次写入都被判成越界**，围栏从「挡越界」变成「全挡」。
+    # 两边都用解析后的形式比，才是对的。
+    # 每处 realpath 的返回值只取一次再判（第一版写成两个连续的 `when ... == -2` /
+    # `when ... <= 0`，同一次调用跑了两遍）；`n > 0` 成功、`-2` 缓冲不够、其余为解析失败。
+    let n: I32 = -1
+    when rc == 0:
+        n = hub_realpath(root, rroot, TOOL_PATH_REAL_MAX)
+    when rc == 0 && n == -2:
+        rc = PATH_REALPATH_SMALL
+    when rc == 0 && n <= 0:
+        rc = PATH_ERR_ARG
+    # ① 先整条解析（文件已存在时，它自己可能就是软链）
+    when rc == 0:
+        n = hub_realpath(abs, rtgt, TOOL_PATH_REAL_MAX)
+    when rc == 0 && n == -2:
+        rc = PATH_REALPATH_SMALL
+    when rc == 0 && n <= 0:
+        # ② 不存在 → 改解析父目录。父目录一定存在（能创建文件说明它在），
+        # 它的 realpath 把沿途所有软链都解掉；末段既然不存在，就不可能是软链。
+        let alen: I32 = hub_strlen(abs)
+        let cut: I32 = -1
+        let i: I32 = 0
+        loop:
+            when i >= alen:
+                break
+            when ptr_read_u8(ptr_add(abs, i)) == 47:
+                cut = i
+            i = i + 1
+        when cut < 0:
+            rc = PATH_ERR_ARG
+        when rc == 0:
+            when cut == 0:
+                ptr_write_u8(pbuf, 47)
+            else:
+                ptr_memcpy(pbuf, abs, cut as U64)
+                ptr_write_u8(ptr_add(pbuf, cut), 0)
+            # 父目录也解析不出来（权限/悬空链）——判不准即判不过，与
+            # `tool_guard_is_protected` 里「归一化不回来就当受保护」同一取法
+            n = hub_realpath(pbuf, rtgt, TOOL_PATH_REAL_MAX)
+            when n == -2:
+                rc = PATH_REALPATH_SMALL
+            when n <= 0:
+                rc = PATH_ERR_NOPARENT
+        # ③ 把末段接回解析后的父目录，再判**整条**。
+        # 这一步不能省：`tool_path_within` 按设计把「等于根」判为不在内
+        # （写根目录本身不是工具意图），而「在工作区根下新建一个文件」解析出来的
+        # 父目录**恰好就是根** —— 直接拿父目录去过包含判定，会把**最正常的那一档**
+        # 判成越界。实测：修之前 `ok.txt`（普通新建）与「根是软链」的 `ok.txt`
+        # 两档都返回 -35，正是这一条。
+        when rc == 0:
+            let pn: I32 = hub_strlen(rtgt)
+            let bn: I32 = alen - cut - 1
+            when pn + 1 + bn + 1 > TOOL_PATH_REAL_MAX:
+                rc = PATH_ERR_LONG
+            when rc == 0:
+                ptr_write_u8(ptr_add(rtgt, pn), 47)
+                ptr_memcpy(ptr_add(rtgt, pn + 1), ptr_add(abs, cut + 1), bn as U64)
+                ptr_write_u8(ptr_add(rtgt, pn + 1 + bn), 0)
+    when rc == 0:
+        # 判定本体：解析后的**目标**必须落在解析后的**根**之下。
+        # rtgt 与 rroot 是两块不同的缓冲 —— 上一版让它们共用一块，于是这一句
+        # 退化成自己跟自己比、恒真（见上面②）。
+        when tool_path_within(rtgt, hub_strlen(rtgt), rroot, hub_strlen(rroot)) == false:
+            rc = PATH_ERR_OUTSIDE
+    tool_heap_free(root)
+    tool_heap_free(pbuf)
+    tool_heap_free(rroot)
+    tool_heap_free(rtgt)
+    return rc
+
 fn tool_path_within(abs: Ptr, alen: I32, ws: Ptr, wlen: I32) -> Bool:
     when wlen == 1 && ptr_read_u8(ws) == 47:
         return alen > 1

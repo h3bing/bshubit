@@ -66,6 +66,79 @@ fn tool_guard_is_protected(ws: Ptr, abs: Ptr) -> I32:
     tool_heap_free(root)
     return hit
 
+# ----------------------------------------------------------------
+# 六之二、`bash` 的红线：命令文本里的写目标
+# ----------------------------------------------------------------
+#
+# 缺口（2026-09-30 查实）：红线判定整段包在「`args` 里有 `path`」的条件里，
+# 而 `bash` 的 schema 只有 `command`/`timeout_ms`、**没有 `path`** ——
+# 于是 `echo x > bootcompiler/a.c`、`> tests/expected/a.out` 这类重定向
+# 畅通无阻：绕过三条红线、绕过审批、可写工作区外任意路径（`cd /` 之后）。
+# 那条注释写着「带 path 参数的工具先解析，供红线与审批共用同一条绝对路径」，
+# 它对**有** path 的工具成立，而 `bash` 属于**没有**的那一类。
+#
+# 修法（能修多少修多少，如实说清边界）：从命令文本里抽出 **`>`/`>>` 右侧那一串**
+# 作为候选写目标，按绝对路径解析后过同一条红线。
+# **只抽右侧，不抽左侧**：`echo x >a` 与 `a > b` 里的 `a` 两种都存在，真按「左侧一律抽取」
+# 去判，`grep foo > out` 这种正常命令会因为左侧的 `foo` 被误判。反过来 `>foo` 这种
+# 「紧贴着箭头」的写法右侧正好就是 `foo`，覆盖到了。漏的那一类是**左侧带路径的**
+# （`./x > y` 里的 `./x` 不抽）—— 这是已知的、被明确接受的漏，不是没想过。
+#
+# **这一格不是沙箱**：命令文本可以任意构造（`sh -c '…'`、变量、`eval`、管道），
+# 所以「扫一遍文本」挡得住**直接的**越界写（模型笔误、`>` 打错路径、拿脚本报错重定向），
+# 挡不住**刻意构造**的绕过。真正的封法是内核层的沙箱或 seccomp，不在本层。
+# 写清楚这一点，比让人以为「红线对 bash 也生效」要紧 ——
+# `bug.md §35.8-2` 记的正是「`APPROVE_OUTSIDE` 的越界那一半不可 exercised」那一族。
+fn tool_guard_bash_targets(cmd: Ptr) -> Ptr:
+    # 返回一个堆上的 C 串：原文里第一个可疑词（以 0 结尾），没有则回空指针
+    when cmd == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(cmd)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(cmd, i)) as I32
+        # 只认 `>`/`>>` **之后**那一串（`>foo` 这种紧贴写法也在内，因为箭头后紧跟的就是它）。
+        # **左侧不抽** —— 抽了会把 `grep foo > out` 这类正常命令误判成写 `foo`。
+        # 这里只负责「抽出候选词」，危不危交给红线那套判。
+        when c == 62:                                   # '>'
+            # 跳过连续的 '>'（`>>`）与紧邻的空格
+            let k: I32 = i + 1
+            loop:
+                when k >= n:
+                    break
+                when ptr_read_u8(ptr_add(cmd, k)) as I32 == 62 as I32:
+                    k = k + 1
+                    continue
+                when ptr_read_u8(ptr_add(cmd, k)) as I32 == 32 as I32:
+                    k = k + 1
+                    continue
+                break
+            # 从 k 起吃到下一个空白为止 —— 那就是写目标
+            let b: I32 = k
+            loop:
+                when k >= n:
+                    break
+                when ptr_read_u8(ptr_add(cmd, k)) as I32 == 32 as I32:
+                    break
+                when ptr_read_u8(ptr_add(cmd, k)) as I32 == 9 as I32:
+                    break
+                k = k + 1
+            when k > b:
+                # 用 tool_heap_zero 而不是 ptr_calloc：本文件里跨调用存活的文本一律走
+                # tool heap（tool_heap_free → free），而 ptr_calloc 走的是**另一套**分配器
+                # （_bsa_calloc，要 ptr_free 释放）—— 交叉释放就是 `free(): invalid pointer`。
+                # 第一版就是这么崩的（探针与门禁都崩，症状与被测逻辑毫无关系）。
+                let cand: Ptr = tool_heap_zero(k - b + 1)
+                when cand != 0:
+                    hub_memcpy(cand, ptr_add(cmd, b), (k - b) as U64)
+                    return cand
+            i = k
+            continue
+        i = i + 1
+    return 0 as Ptr
+
 # abs 是否形如 ws + '/' + pre。ws="/" 时斜杠已在根里，不再补第二个。
 # 比较不区分大小写：ext4 区分大小写，"TESTS/expected/x.out" 与受保护路径是同一棵树
 fn tool_guard_startswith(abs: Ptr, alen: I32, ws: Ptr, wlen: I32, pre: Ptr) -> I32:
@@ -221,6 +294,55 @@ fn tool_guard_invoke(ctx: Ptr, name: Ptr, args: Ptr) -> Ptr:
             tool_guard_note_gate(ctx)
             return tool_result_fail(TOOL_ERR_PROTECTED,
                 "该路径受门禁保护，禁止通过工具改写（tests/expected、bootcompiler、.agent/gates）" as Ptr)
+        # 软链这一关：上面那条是**字符串**判定，看不见「区内一个软链指向区外」。
+        # 在此之前实测坐实过一次完整逃逸（区内 `link -> /tmp/bsh_out`，写
+        # `link/pwned.txt` 返回 ok=1、文件真落在区外），所以补这一次文件系统判定。
+        when v.risk != RISK_READ:
+            let rrc: I32 = tool_path_real_ok(cx.workspace, abs)
+            when rrc != 0:
+                tool_heap_free(abs)
+                tool_guard_note_gate(ctx)
+                # 码用 PATH_* 而不是新造一个 TOOL_ERR_*：本仓库里路径类失败一律透出
+                # tool_path 自己的那组码（见上面 prc 那一支），模型与门禁都按
+                # 「PATH_* 就是路径问题」在读，另起一个 TOOL_ERR_ 会把同一个意思劈成两族。
+                when rrc == PATH_ERR_NOPARENT:
+                    # 单独说这一句：真实原因是「父目录不存在」，不是「软链越界」。
+                    # 笼统报成后者会把人引去查软链，而真正要做的是先建目录
+                    # （write 工具不建父目录，这一点在 tool_write 里有注释可查）。
+                    return tool_result_fail(rrc,
+                        "父目录不存在，写入无法进行（write 不建父目录，请先创建目录）" as Ptr)
+                return tool_result_fail(rrc,
+                    "该路径经符号链接后落在工作区之外，禁止访问区外文件" as Ptr)
+    # `bash` 没有 `path` 参数，所以上面那一整段对它不生效 —— 红线与审批都被绕过。
+    # 这里补上 `bash` 那一格：从命令文本里抽出重定向的**写目标**（> / >> 右侧那一串），
+    # 按绝对路径解析后过**同一条**红线。
+    # 判据的边界写在 `tool_guard_bash_targets` 的注释里：这是「挡直接的越界写」，
+    # **不是沙箱** —— 刻意构造的绕过（`sh -c`、变量、`eval`、管道）它挡不住。
+    when raw == 0 && v.risk != RISK_READ:
+        let bash_cmd: Ptr = tool_args_get(args, "command" as Ptr)
+        when bash_cmd != 0:
+            let tgt: Ptr = tool_guard_bash_targets(bash_cmd)
+            when tgt != 0:
+                let tunit: Ptr = ptr_calloc(1, 8 as U64)
+                when tunit != 0:
+                    let trc: I32 = tool_path_resolve_into(cx.workspace, tgt, tunit)
+                    when trc == 0:
+                        let t_abs: Ptr = *(tunit as *Ptr)
+                        # 只对「解得出绝对路径」的词判红线；解不出（`-`、管道、
+                        # 引号未闭合等）不是「安全」，只是**这一格判不了**——
+                        # 那种命令的写目标由内核层那一格管，不在这里假装拦住了。
+                        when t_abs != 0 && tool_guard_is_protected(cx.workspace, t_abs) != 0:
+                            tool_heap_free(t_abs)
+                            tool_heap_free(tgt)
+                            ptr_free(tunit)   # tunit 出自 ptr_calloc，配 ptr_free（不是 tool_heap_free）
+                            tool_guard_note_gate(ctx)
+                            return tool_result_fail(TOOL_ERR_PROTECTED,
+                                "命令的重定向目标受门禁保护，禁止通过 bash 改写（tests/expected、bootcompiler、.agent/gates）" as Ptr)
+                        when t_abs != 0:
+                            tool_heap_free(t_abs)
+                    ptr_free(tunit)
+                tool_heap_free(tgt)
+
     let arc: I32 = tool_guard_approve(ctx, row, abs)
     when abs != 0:
         tool_heap_free(abs)

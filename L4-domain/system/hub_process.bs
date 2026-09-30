@@ -73,7 +73,6 @@ const PROC_ERR_ARG   = -1   # 参数非法（cmd/out 为空）
 const PROC_ERR_WRITE = -2   # 临时脚本写入失败
 const PROC_ERR_READ  = -3   # 输出文件读取失败
 const PROC_ERR_EXEC  = -4   # system 调用自身失败
-
 # 捕获子进程输出。
 # cmd：交给 /bin/sh 解释的命令脚本正文（原样写入临时文件，不做引用加工）
 # timeout_ms：墙上时钟上限，<=0 表示不限时
@@ -97,10 +96,45 @@ fn proc_capture(cmd: Ptr, timeout_ms: I32, memlimit_kb: I32, out: Ptr) -> I32:
     inner = inner + " exec"
     when timeout_ms > 0:
         inner = inner + hub_format(" timeout %d" as Ptr, proc_capture_secs(timeout_ms))
-    let runner: string = hub_format("( %s sh %s ) > %s 2>&1; st=$?" as Ptr,
-                                    inner, script, captured)
-    # st 必须先行捕获：截断与 mv 的退出码会覆盖子进程状态，末尾 exit $st 透传
-    runner = runner + hub_format("; head -c %d %s > %s 2>/dev/null && mv %s %s; exit $st" as Ptr,
+    # ---------------- 写入侧硬上限 ----------------
+    #
+    # 缺口：`head -c` 那一步截断是在子进程**写完之后**才跑的，于是「分批产出 40 MB」
+    # 时 `captured` 会先在盘上涨到 40 MB —— `head` 只保证**读回**那 1 MiB，
+    # 不保证**写盘**那 1 MiB。读回侧早有上限（`PROC_CAPTURE_MAX`），写盘侧没有。
+    #
+    # 修法：给 runner 加 `ulimit -f`（单位 512 字节一块），让内核在**写入时**就停住，
+    # 子进程收到 SIGXFSZ。四种切法都实测过，前三种都有各自的坑：
+    #   ① 设在外层 → 后面 `head`/`mv`/**shell 自己的 echo** 全在限内，收尾写 stderr
+    #      时当场 EFBIG → **整个宿主 core dumped**。
+    #   ② 只把「子进程 + 截断」一起塞进限内子 shell → shell 收尾仍受限（实测 `echo`
+    #      都写不出去，整段脚本静默失败），且 `mv` 要动的文件已在限边缘。
+    #   ③ 限内子 shell 做截断、但源文件本身已被限到边缘 → `head -c` 写目标文件时越界，
+    #      **截断静默不生效**（收尾读到 1,056,768 = 上限本身，差的那一截看不出来）。
+    #   ④ **限只包住子进程、截断放外层**（采用）→ 上限只约束这一次捕获，外层不受影响。
+    #
+    # 实测（意图 40 MB）：写盘峰值停在 1,048,576、读回 1,048,576、`rc=153`、宿主无 core dump。
+    #
+    # 上限取值：`PROC_CAPTURE_MAX` 那 1 MiB **再加 16 块**余量 —— 子进程恰好写满
+    # 2048 块时，截断用的 `head -c 1048576` 要写的正是同一个数字，余量留给它的目标文件。
+    #
+    # `2>/dev/null` 必须罩住**整条**命令（`{ …; } 2>/dev/null`）：内核那行
+    # 「File size limit exceeded (core dumped)」是**调用者 shell 自己**写的，
+    # 只挂在末尾只对最后一条生效 —— 实测那样加它仍出现在门禁 stdout 的第一行，
+    # 而那行会**混进模型的输入**。子进程自己的错误已经在 `captured` 里（`> captured 2>&1`），
+    # 罩掉的只是内核对「它被信号杀了」的通知，不是有用信息。
+    #
+    # 末步 `exit $st`：截断那两条（head/mv）会改写 `$?`，不显式退出会把「被 SIGXFSZ
+    # 停住（153）」报成 0 —— 而调用方要靠它区分「输出太多被截」与「命令跑成功且输出完整」。
+    # 153 = 128+7（SIGXFSZ）。这一句是整段唯一把真实状态交出去的地方。
+    let cap_blocks: I32 = PROC_CAPTURE_MAX / 512 + 16
+    # 上面的四种切法与「为什么是 ④」都写在紧邻的大块注释里；这里只标三处关键形状：
+    #   `{ … }`      罩住整条，让末尾那个 2>/dev/null 对**全部**命令生效（只挂末尾只管最后一条）
+    #   `ulimit -f`  只在**子 shell 内**，截断那两条在**外面**
+    #   `exit $st`   末步透传真实状态，否则被 head/mv 改写成 0
+    let runner: string = hub_format(
+        "{ ( ulimit -f %d 2>/dev/null; %s sh %s ) > %s 2>&1; st=$?; " as Ptr,
+        cap_blocks, inner, script, captured)
+    runner = runner + hub_format("head -c %d %s > %s 2>/dev/null && mv %s %s; exit $st; } 2>/dev/null" as Ptr,
                                  PROC_CAPTURE_MAX, captured, trimmed, trimmed, captured)
     let raw: I32 = hub_system(runner as Ptr)
     let body: string = null

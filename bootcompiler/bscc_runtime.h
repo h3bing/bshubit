@@ -1961,6 +1961,48 @@ static inline I64 hub_stat_get_mtime(Ptr buf) {
 #endif
 }
 
+/* ----------------------------------------------------------------
+ * hub_realpath：把路径解析成**去掉全部符号链接**的绝对路径
+ * ----------------------------------------------------------------
+ *
+ * 为什么要有它（2026-09-30）：工作区围栏此前是**纯字符串**判定
+ * （`tool_path_resolve_into` 逐段消掉 `.`/`..` 再前缀比对），而文件系统上
+ * 「区内一个软链指向区外」是完全合法的 —— 字符串判定看不出这件事。
+ * 实测：在工作区里建 `link -> /tmp/bsh_out`，让 write 工具写 `link/pwned.txt`，
+ * 工具返回 ok=1、围栏放行，文件真的落在**区外** `/tmp/bsh_out/pwned.txt`。
+ *
+ * 语义：成功返回写入的字节数（含结尾 NUL），失败返回 -1，**不碰 buf**。
+ * POSIX 走 `realpath()`；Windows 走 `_fullpath()` —— 后者只补成绝对路径，
+ * **不解析符号链接**，所以这一格的防线在 Windows 上弱一档（注释里写明，
+ * 不假装两平台一样强）。
+ *
+ * **`cap` 的前置条件**：`cap` 必须 ≥ `PATH_MAX`（Windows 下 ≥ `_MAX_PATH`）。
+ * glibc 的 `realpath(path, buf)` 在 `buf != NULL` 时**要求**缓冲区至少 `PATH_MAX`，
+ * 传小了是未定义行为（实测会截断或直接崩）。这条要求放在函数里判，
+ * 免得调用方拿一个正常大小的缓冲区（如 4 KB）来调 —— 那会变成一个
+ * 「随平台与路径长度时灵时不灵」的洞，比直接失败坏得多。
+ */
+#define HUB_REALPATH_ERR_ARG   (-1)
+#define HUB_REALPATH_ERR_SMALL (-2)   /* 缓冲区小于本平台的 PATH_MAX */
+
+static inline I32 hub_realpath(const char *path, char *buf, I32 cap) {
+    if (!path || !buf) return HUB_REALPATH_ERR_ARG;
+#ifdef _WIN32
+    if (cap < _MAX_PATH) return HUB_REALPATH_ERR_SMALL;
+    if (_fullpath(buf, path, cap) == NULL) return HUB_REALPATH_ERR_ARG;
+#else
+    /* 缓冲不够时**单独报一个码**而不是混进 -1：某些平台（如把 PATH_MAX 配到
+     * 8192 的构建）会让调用方按 4096 申请的缓冲永远不够，于是每一次路径判定都
+     * 失败 —— 若与「解析不出来」共用一个码，症状是「所有写入莫名其妙被围栏拒了」，
+     * 排查方向会完全跑偏。这个码让 BS 侧能把它报成「平台缓冲上限与常量不符」。 */
+    if (cap < PATH_MAX) return HUB_REALPATH_ERR_SMALL;
+    /* 带 buf 的 realpath 失败时返回 NULL 且不写入 buf —— 与上面「失败不碰 buf」
+     * 的约定天然一致，不需要调用方再判一次。 */
+    if (realpath(path, buf) == NULL) return HUB_REALPATH_ERR_ARG;
+#endif
+    return (I32)strlen(buf);
+}
+
 /* Platform-independent signal wrapper */
 static inline I32 hub_bsd_signal(I32 sig, Ptr handler) {
     signal(sig, (void(*)(int))handler);
