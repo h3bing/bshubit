@@ -1,0 +1,103 @@
+# 一次性联机探针（不进门禁）：把真端点**每条记录的头**原样读出来。
+# 为什么要这一发：https 行在记录层报「rc=-87，细分=6」而 -87 只有 hs_on_alert 的
+# 「n != 2」那一臂能产出 —— 那是把它当告警处理了，可它拿的是**密文**和**密文长度**。
+# 这是推断，不是测量。测量就是把 type/version/len/解密长度一条条打出来。
+# 端点、路径、模型、凭据一律来自环境变量，脚本里一个都不落；auth 只进请求头。
+# 用法: LLM_HOST=... LLM_PORT=443 LLM_MODEL=... LLM_AUTH="Bearer xxx" LLM_PATH=/v1/chat/completions \
+#        bin/bshost tests/probe/live_recs.bs --run --quiet
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/crypto/tls_record.bs"
+import "L4-domain/crypto/tls_handshake.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/transport_https.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+
+fn envport(s: Ptr, dflt: I32) -> I32:
+    when s == 0 || hub_strlen(s) == 0:
+        return dflt
+    let unit: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    let used: I32 = hub_text_parse_i64(s, unit)
+    let v: I32 = *(unit as *I64) as I32
+    ptr_free(unit)
+    when used <= 0 || v <= 0 || v > 65535:
+        return dflt
+    return v
+
+fn main() -> I32:
+    let host: Ptr = hub_getenv("LLM_HOST")
+    let model: Ptr = hub_getenv("LLM_MODEL")
+    let auth: Ptr = hub_getenv("LLM_AUTH")
+    when host == 0 || model == 0:
+        hub_println("recs=skip 需要 LLM_HOST / LLM_MODEL" as Ptr)
+        return 0
+    let path: Ptr = hub_getenv("LLM_PATH")
+    when path == 0 || hub_strlen(path) == 0:
+        path = "/v1/chat/completions" as Ptr
+    let ep: Ptr = llm_endpoint_new(host, envport(hub_getenv("LLM_PORT"), 443), path, auth)
+    let conn: Ptr = llm_https_open(ep)
+    when conn == 0:
+        hub_println(hub_format("recs=open err=%d" as Ptr, llm_https_last_open_err()) as Ptr)
+        return 1
+    let c: LlmHttpsConn = *(conn as *LlmHttpsConn)
+    when hub_hs_begin(c.hs, c.trust, ptr_time_now(), c.host, hub_strlen(c.host)) != 0:
+        hub_println("recs=hs begin fail" as Ptr)
+        return 1
+    when hub_hs_handshake(c.hs, c.ring, c.fd) != 1:
+        hub_println(hub_format("recs=hs drive rc=%d" as Ptr, hub_hs_err(c.hs)) as Ptr)
+        return 1
+    hub_println(hub_format("recs=hs done rxseq=%d" as Ptr, hub_hs_rxseq(c.hs)) as Ptr)
+
+    # 一个小请求：这一发问的不是体量，是「对面一共发了哪几种记录」
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_USER, "说一个字" as Ptr, 0 as Ptr)
+    let req: Ptr = llm_request_new(model, "https" as Ptr, ep, log)
+    let blen: I32 = hub_bytes(req)
+    let wire: Ptr = llm_wire_build(c.path, c.host, c.auth, req, blen)
+    when wire == 0:
+        hub_println("recs=wire fail" as Ptr)
+        return 1
+    let wlen: I32 = hub_bytes(wire)
+    hub_println(hub_format("recs=sent=%d" as Ptr, hub_hs_write(c.hs, c.fd, TLS_CT_APPDATA, wire, wlen)) as Ptr)
+
+    let body: Ptr = ptr_calloc(REC_BODY_MAX as U64, 1 as U64)
+    let plain: Ptr = ptr_calloc(REC_BODY_MAX as U64, 1 as U64)
+    let hp: Ptr = ptr_calloc(1 as U64, REC_HEAD_SIZE as U64)
+    let i: I32 = 0
+    loop:
+        when i >= 12:
+            break
+        i = i + 1
+        let tc: I32 = hub_rec_take(c.ring, body, REC_BODY_MAX, hp)
+        when tc == CR_ERR_END:
+            let pp: I32 = hub_rec_pump(c.ring, c.fd)
+            hub_println(hub_format("recs pump=%d 已攒=%d 还缺=%d" as Ptr, pp, hub_rec_len(c.ring), hub_rec_need(c.ring)) as Ptr)
+            when pp != 0:
+                break
+            continue
+        when tc != 0:
+            hub_println(hub_format("recs take rc=%d" as Ptr, tc) as Ptr)
+            break
+        let h: RecHead = *(hp as *RecHead)
+        let plen: I32 = hub_hs_open(c.hs, h.type, h.version, body, h.len, plain, REC_BODY_MAX)
+        hub_println(hub_format("recs #%d type=%d ver=%d len=%d open=%d" as Ptr, i, h.type, h.version, h.len, plen) as Ptr)
+        when plen == 2:
+            hub_println(hub_format("recs   两字节 = level=%d desc=%d" as Ptr,
+                                   ptr_read_u8(plain) as I32, ptr_read_u8(ptr_add(plain, 1)) as I32) as Ptr)
+        when plen > 0:
+            hub_println(hub_format("recs   尾=[%.200s]" as Ptr, ptr_add(plain, plen - 200)) as Ptr)
+        when plen == CR_ERR_END:
+            break
+    ptr_free(body)
+    ptr_free(plain)
+    ptr_free(hp)
+    llm_https_close(conn)
+    llm_request_free(req)
+    msg_log_free(log)
+    llm_endpoint_free(ep)
+    return 0

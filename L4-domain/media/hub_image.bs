@@ -44,12 +44,50 @@ view HubImage:
 
 const HUB_IMAGE_SIZE = 120   # 头 64 + HubSlice 56；像素区由 slice.data 另行持有
 
+# 像素区字节数上限：64 MiB。这个数是**政策**不是协议 —— 协议/格式文档只管单边上限
+# （PNG 是 2^31-1），而 `宽 × 高 × 通道` 的**积**早就越出 32 位了。
+# 选它的理由：4096×4096 的 RGBA 正好 64 MiB，本仓库的真素材（`resource/icons.png`
+# 64×32、门禁那张 320×240 的表面、烘出来的字体图集）离它三个数量级。
+# `png_decode` 的 `png_raw_cap` 比的是**同一个数**（那边多算每行那个滤波标记，
+# 所以是它的**超集**）—— 两处不许各写一遍 67108864（bug.md §62）。
+const HUB_IMAGE_MAX = 67108864
+
 # ----------------------------------------------------------------
 # 三、生命周期
 # ----------------------------------------------------------------
 
+# **一张图要多少像素字节 —— 全库唯一的那一处**（§62）。算在 I64 里，越上限回 -1。
+#
+# 为什么这道判必须在这一层、而不能在每个调用方：宽高通道三个数都是入参，
+# 而它们的**积**的位宽比每个数都窄，于是「乘积绕回」在每个调用方那里长得都不一样：
+#   `65536 × 8192 × 4 = 2^31`  → I32 里是 -2147483648 → `as U64` 变成 1.8e19 字节
+#     → 运行时 arena OOM，**进程当场 abort**（实测 `gui_surface_create` 就是这样死的：
+#     它自带的 `w <= 0 || h <= 0` 与 `pixels.data == 0` 两道守卫一句都没轮到，
+#     因为守卫在**调用之后**而分配在守卫之前）；
+#   `65536 × 16384 × 4 = 2^32` → I32 里是 0 → 分配「成功」但零字节，于是得到一张
+#     `width=65536 / row_stride=262144` 而 `cap=0` 的**看着正常**的图 ——
+#     交给 `png_encode` 就是一次越界写（实测 SIGSEGV）。
+# 同一族的第三处（`png_decode`）在 bug.md §72，那一处是**收**的一侧、判据写在自己的
+# 记录层里；这一处是**造**的一侧，判据只可能在这一处 —— 下游打补丁是第二处判点。
+#
+# 「超上限」与「乘积算不出来」在调用方那里是同一个动作（交回空图），
+# 所以 -1 是两者的统一出口。
+fn hub_image_pixel_bytes(w: I32, h: I32, ch: I32, depth: I32) -> I64:
+    when w < 0 || h < 0 || ch < 0 || depth < 0:
+        return -1 as I64
+    let need: I64 = (w as I64) * (h as I64) * (ch as I64) * ((depth as I64) / 8)
+    when need > (HUB_IMAGE_MAX as I64):
+        return -1 as I64
+    return need
+
 # 创建图像：按宽高通道位深分配像素区，行步长 = 宽 x 通道 x 位深/8
 # 算法：stride 不做人为对齐，保持紧凑；深度仅支持 8/16，非法拒绝
+#
+# **超上限（或积算不出来）时交回空图**（`width == 0`），这是本模块既有的失败形状 ——
+# `hub_image_fx` 那边早就这么判成败（`hub_image_empty` 与「用 width 判成败」那句），
+# 而本函数原先没有这道出口，于是它的调用方只能各自补一道 `pixels.data == 0`，
+# 补得出来的只是「分配返回了 0」，补不出来的正是上面那两个绕回档（一个 abort、
+# 一个零字节）。
 fn hub_image_create(w: U32, h: U32, ch: U8, depth: U8, fmt: U8) -> HubImage:
     let img: HubImage
     img.header = hub_header_create(HUB_IMAGE as U16, HUB_IMAGE_SIZE as U32)
@@ -59,11 +97,31 @@ fn hub_image_create(w: U32, h: U32, ch: U8, depth: U8, fmt: U8) -> HubImage:
     img.depth = depth
     img.format = fmt
     img.reserved = 0 as U8
-    # 行步长 = 宽 x 通道 x (位深/8)；16 位深时字节翻倍
-    let bpp: U32 = ch as U32 * (depth as U32 / 8)
-    img.row_stride = w * bpp
-    # 像素切片：元素 1 字节，容量 = 步长 x 高
-    img.pixels = slice_create(1, (img.row_stride * h) as I32)
+    let need64: I64 = hub_image_pixel_bytes(w as I32, h as I32, ch as I32, depth as I32)
+    # 判据是 `<= 0` 而不是 `< 0`：**一个像素都没有**与**算不出来**走同一个出口。
+    # `0` 那半边不是可有可无的：`w = 0, h = 16384` 时 `hub_image_pixel_bytes` 回 0
+    # （`0 * 16384 * ch` 就是 0），而若让这一路走「成功」那几行，交出去的是
+    # 一张 `width=0 / height=16384 / row_stride=0 / cap=0` 的图 ——
+    # **四个尺寸字段自相矛盾**（宽 0 而高 16384），它与 `hub_image_empty` 造的
+    # 那张 0×0 在字段上长得一样，在**含义**上不是一回事，于是
+    # 「用 width 判成败」这句话在它身上是假的。
+    # 一个出口把这一族收干净：凡是「没有像素」的输入，回的都是同一张 0×0。
+    when need64 <= 0:
+        # 失败形状与成功形状**同型**（仍是一张能安全交还 hub_image_free 的空图），
+        # 于是调用方只需要问一句 width，不必知道这一格判在哪
+        img.width = 0 as U32
+        img.height = 0 as U32
+        img.row_stride = 0 as U32
+        img.pixels = slice_create(1, 0)
+        img.pixels.elem_type = HUB_V_PTR
+        return img
+    # 行步长 = 宽 x 通道 x (位深/8)；16 位深时字节翻倍。
+    # 这一格在 I32 里算（它是**本机偏移**，不参与容量判决）：`need64 <= HUB_IMAGE_MAX`
+    # 已经保证 `w * 通道 * 字节深` 是 `need64 / h` 的倍数，放得进 I32
+    let bpp: I32 = (ch as I32) * ((depth as I32) / 8)
+    img.row_stride = (w as I32 * bpp) as U32
+    # 像素切片：元素 1 字节，容量 = 步长 x 高（`need64` 已是这个数，不再乘一遍）
+    img.pixels = slice_create(1, need64 as I32)
     img.pixels.elem_type = HUB_V_PTR
     # 图像创建即填充全部像素区：len 置为容量，使 hub_image_pixel 的
     # offset >= len 越界判定能正确通过（否则 len=0 导致所有像素访问返回 null）

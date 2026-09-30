@@ -43,7 +43,7 @@ Hub 是 ByteStream 的**统一内部表示**（Unified Internal Representation�
 ``
     +----------------------------------------------------------+
     |  L6  app 应用层                                            |
-    |      agent / compiler                                     |
+    |      agent / compiler / gui                                |
     |      （智能体、编译器）                                    |
     +----------------------------------------------------------+
     |  L5  pipe 管道层（三支柱门面）                             |
@@ -87,12 +87,16 @@ Hub 库文件位于项目根目录，按层组织：
     ├── L3-interaction/         # 交互层
     ├── L4-domain/              # 领域层
     │   └── codec/              # 编解码子域：codec_registry + document / data / image / audio
-    ├── L5-pipe/                # 管道层：doc_pipe / render_pipe / net_pipe（三支柱门面）
-    ├── L6-app/                 # 应用层
+    ├── L5-pipe/                # 管道层：doc_pipe / render_pipe / net_pipe（三支柱门面）+ compile_pipe / lsp_pipe
+    ├── L6-app/                 # 应用层（README.md = 层索引：谁是主体、唯一接缝、扩展动作）
     │   ├── agent/              # 智能体：hub_agent / agent_tool / acp / agent_verbs + 工具层与围栏 + llm/ + 编排
-    │   └── compiler/           # 编译器扩展（预留）
+    │   ├── compiler/           # 编译器宿主：bs_host（bshost）/ bs_lsp（bslsp）
+    │   └── gui/                # 投影壳：app / 窗口 / 帧循环 / 事件队列（形状已定，代码待落地）
     ├── Makefile
     └── tests/                  # 测试：L1 / L2 / L3 分层测试用例
+
+每一层目录都有一份 `README.md`（层索引），L6 另有两份**形状权威**：
+`L6-app/agent/README.md` 与 `L6-app/gui/README.md`。
 
 每个 `.bs` 文件必须带 AI 友好注释头（`@title` / `@layer` / `@category` / `@description`），说明本文件的层级、职责与依赖关系。
 
@@ -123,6 +127,7 @@ L1 提供整个 Hub 体系的原子构件，是唯一不依赖其他层的层。
 | HubHandle | `hub_handle.bs` | 跨层安全持有的不透明句柄 |
 | HubPtr | `hub_ptr.bs` | 指向数据的指针原语（配合零拷贝 View） |
 | HubText | `hub_text.bs` | 文本原语（UTF-8 视图与编码处理） |
+| HubSlot | `hub_slot.bs` | 裸对象（只以 `Ptr` 面世）按公布偏移读写具名字段（§2.4） |
 | HubFn | `hub_fn.bs` | 回调载体视图族（HubCmpFn/HubEqFn/HubEachFn…，§6.6.1 fn 字段的无表头打包） |
 
 **内存约定**：L1 不做自动回收，引用计数由 HubRef 提供；每个 Hub 必须提供 `xxx_free`。
@@ -154,6 +159,7 @@ L2 在 L1 之上提供通用数据结构，是所有复合 Hub 的骨架。核�
 | HubTree | `hub_tree.bs` | 树形结构 |
 | HubTable | `hub_table.bs` | 二维表（行列结构） |
 | HubPath | `hub_path.bs` | 路径（层级键 / 资源定位） |
+| HubFmt | `hub_fmt.bs` | 数字/文本格式化（**双遍式**：先测量后写入）；语言内无 variadic printf，编译前端与诊断输出的底座 |
 | HubIrArena | `hub_ir.bs` | 统一内部表示：IR 节点 arena、稳定句柄、编辑日志、规范化序列化 |
 
 **类型段位**：10 ～ 21（结构容器）；25 = HUB_INTMAP（整数键映射，`hub_intmap.bs`）；26 ～ 49 为统一内部表示 IR 节点代数预留段（`hub_ir.bs`：HUB_IR_NODE=22、HUB_IR_ARENA=23、HUB_IR_MODEL=24）。结构容器已排满 10～21，故整数键映射另起 25 一档，IR 下界相应推到 26。
@@ -204,8 +210,9 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 | 压缩 | `compression/` | 700 |
 | 加密 | `crypto/` | 800 |
 | AI / ML | `ai-ml/` | 900 |
-| GUI | `gui/` | 1000 ～ 1001 |
+| GUI（领域能力） | `L4-domain/gui/`（**待建**） | 1000 ～ 1020（1000 = `HUB_WIDGET` 已登记但**全库零实现**；1001～1008 见 `L6-app/gui/README.md` §二） |
 | 编解码 | `codec/` | —（注册表复用 HUB_HEADER，无独立段位） |
+| 编译器前端（自举） | `compiler/`（自带 `README.md`） | —（复用编译期段位 1100 ～ 1130，见第八章；那些类型由 L6 宿主消费） |
 
 **内存约定**：L4 复合 Hub 的释放为递归释放（逐字段调用下层 `xxx_free`）。
 
@@ -236,7 +243,7 @@ Codec 只管载荷，不管帧（帧由协议/管道层负责），二者正交�
 
 **目录**：`L6-app/`
 
-L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是不属于数据表示本身、而是服务于『数据如何被处理、转换与驱动』的模块，全部归入 L6。当前包含两个子系统：**agent（智能体）、compiler（编译器）**；编解码器经架构裁决落位 L4 领域层子域（见 6.1）。
+L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是不属于数据表示本身、而是服务于『数据如何被处理、转换与驱动』的模块，全部归入 L6。当前包含三个子系统：**agent（智能体，已落地）、compiler（编译器宿主，已落地）、gui（投影壳，形状已定、代码待落地）**；编解码器经架构裁决落位 L4 领域层子域（见 6.1）。
 
 ### 7.1 codec —— 裁决与迁移记录
 
@@ -244,9 +251,9 @@ L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是�
 
 ### 7.2 compiler —— 编译器子系统
 
-**目录**：`L6-app/compiler/`（预留扩展目录）
+**目录**：`L6-app/compiler/`（**宿主已落地**：`bs_host.bs` → `bin/bshost`、`bs_lsp.bs` → `bin/bslsp`）
 
-规划职责（对应总纲 v1.0 的工具链章节，后续实现迁移至此）：
+已落地的是**宿主**两枚：四阶段（check / c / exe / jit）经 L5 `compile_pipe` 注册表分派，长驻 `--serve` 与 LSP 循环经 L5 `lsp_pipe`，配置一律取与可执行文件同目录的 JSON。规划中的是**编译器即库**那一半（对应总纲 v1.0 的工具链章节，后续实现迁移至此）：
 
 - **编译器即库**：HubAST → HubIR → HubBytecode 三段表示；CompilerPass 以挂载方式接入，phase = PARSE / LOWER / CODEGEN。
 - **LSP**：LSP 消息统一映射为 HubMessage，诊断使用 HubDiagnostic。
@@ -264,15 +271,28 @@ L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是�
 - `tools/registry.bs` + `tools/tool_{read,write,edit,bash,compile}.bs`：五件工具的挂载点。`compile` 是内循环的裁判——子进程跑 `bin/bscc`，`--json-errors` 的诊断原文回灌给模型。
 - `msg_log.bs`：消息链；assistant 的 `tool_calls` 以 RAW 逐字节回填，多轮回填不丢函数调用序列。
 - `orchestrator.bs`：外循环（请求 → `tool_guard` 执行 → 回填 → 再请求）与**收尾门**——改动类目标「写过却没编译通过」不放行，两次提醒即判负；只读类目标不受此门约束。
-- `README.md`：编程智能体子系统的**形状权威**——1221～1231 视图布局、工具/transport 两张注册表契约、错误码家族、`tool_guard` 红线（含禁止改 `tests/expected/**` 与 `bootcompiler/**`）、`.agent/**` 磁盘 schema、Arena/Tier-2 内存纪律、四层 API 注入与自举台阶。
+- `README.md`：编程智能体子系统的**形状权威**——1221～1231 视图布局、工具/transport 两张注册表契约、错误码家族、`tool_guard` 红线（含禁止改 `tests/expected/**` 与 `bootcompiler/**`）、`.agent/**` 磁盘 schema、Arena/Tier-2 内存纪律、四层 API 注入与自举台阶；§十三另定 **A2UI 界面投影**（1237～1240、`agent_show` / `agent_progress` 两动词、`ui_validate_tree` 六判、事件回流），与 `L6-app/gui/README.md` 合成同一帧契约。
 - `llm/llm_transport.bs`：`LlmTransportOps` 传输注册表（HUB_LLM_TRANSPORT=1231），`open` 收 `LlmEndpoint` 视图；`http`/`https`/`relay` 各占一行，**主线与 TLS 风险解耦的接缝**。回调一律返回 `Ptr` 或标量，不返回视图（§3.4）。
 
-### 7.4 L6 层约束
+### 7.4 gui —— 投影壳子系统（**形状已定，代码待落地**）
 
-- L5 只能向下依赖 L1～L4，禁止任何 L1～L4 模块 import L5。
-- L6 内部子系统之间允许显式组合（如 agent 依赖 L4/gui），但必须通过文件头 `@depends` 声明。
-- L6 不定义新的基础数据表示；一切数据仍是 L1～L5 的 Hub。
+**目录**：`L6-app/gui/`（壳：app / mainwindow / 帧循环 / 事件队列）+ `L4-domain/gui/`（领域能力：控件、排版、主题、图标、后端）
+
+范式定位（`AI编程范式.md` §六）：GUI **不是应用主体，而是 agent 状态的投影**——
+展示 agent 动态、接收简单交互、无状态、界面由 agent 选模板 + 填充。三行职责
+（app 加载与派发 / mainwindow 建树与转发 / widget 全自绘）、单树替换模型（无路由无页面栈）、
+`BackendOps` 一层 host_api、以及 **headless 后端进门禁**这条支点，全部写在
+`L6-app/gui/README.md`。本文件只登记它的段位（§八）与依赖边界：
+GUI 向下用 L4 media/font 既有底座与 L3 message/event/statemachine，
+**不持有任何业务真相**；与 agent 的唯一接缝是 A2UI 帧契约（两份 README 各写一半，同一帧文本比对）。
+
+### 7.5 L6 层约束
+
 - L6 只能向下依赖 L1～L5，禁止任何 L1～L5 模块 import L6。
+- L6 内部子系统之间允许显式组合（如 GUI 壳依赖 `L4-domain/media` + `L4-domain/font`、agent 依赖 L5 三支柱），但必须通过文件头 `@depends` / `@related` 声明。
+- **agent 与 gui 不互相 import**：两者只共认 A2UI 帧文本，帧契约分写两份 README 且以同一帧逐字节比对为一致性判点（`L6-app/README.md` §六）。
+- L6 不定义新的基础数据表示；一切数据仍是 L1～L5 的 Hub。
+- GUI 的**领域能力**（控件、排版、主题、图标、后端）落 `L4-domain/gui/`，本层只放壳——排版与主题会被 IDE、录屏、单测渲染复用，放 L6 即被壳绑死。
 
 ---
 
@@ -351,9 +371,10 @@ Agent 不接触裸文本与裸 socket；四动词全链路离线门控见 `tests
 | 700 | L4 压缩 |
 | 800 | L4 加密 |
 | 900 | L4 AI/ML |
-| 1000 ～ 1001 | L4 GUI |
+| 1000 ～ 1020 | L4 GUI（1000 = `HUB_WIDGET`、1001 = `HUB_GUI_SURFACE`、1003 = `HUB_GUI_TEXT`、1005 = `HUB_GUI_LAYOUT`、1007 = `HUB_GUI_FONTSET`，**均已落地**：`L4-domain/gui/gui_widget.bs`、`gui_surface.bs`（可绘表面：自有像素 + 本帧现场 + 前序走树合成；**不设脏标记**）、`gui_text.bs`、`gui_layout.bs`、`gui_fontset.bs`（多字体回退链，`TEXT_ERR_FALLBACK -252` 的唯一产地）。1002/1004/1006 已分配：THEME/ICON/BACKEND，仍待落地。换行的行盒数组 `HubTextLine` **不占段位**——它是 `L4-domain/font/hub_text_wrap.bs` 里的普通 view，1003 留给 `gui_text` 组装出的 `GuiTextLayout`。形状见 `L6-app/gui/README.md` §二） |
 | 1100 ～ 1130 | L6 编译器（HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC） |
-| 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器，见 `L6-app/agent/README.md`） |
+| 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器；1237～1240 A2UI 投影（UI_PAGE / UI_TEMPLATE / UI_FILL / UI_STREAM，**已落地**），见 `L6-app/agent/README.md`） |
+| 1300 ～ 1320 | L6 GUI 展示壳（1300 APP / 1301 WINDOW / 1302 FRAME / 1303 EVENTQ；1301 **已落地** `L6-app/gui/gui_window.bs`，余待落地，见 `L6-app/gui/README.md` §二） |
 
 ---
 
@@ -363,10 +384,11 @@ Agent 不接触裸文本与裸 socket；四动词全链路离线门控见 `tests
 |----|------|
 | bshub-core | L1 + L2 |
 | bshub-interaction | L3 |
-| bshub-media / bshub-document / bshub-network / bshub-gui | L4 各领域 |
+| bshub-media / bshub-document / bshub-network / bshub-gui | L4 各领域（`bshub-gui` = `L4-domain/gui/` 的控件/排版/主题/图标/后端能力，待建） |
 | bscodec-image / bscodec-document / bscodec-data | L4 codec 子域 |
 | bstoolchain-compiler / bstoolchain-lsp | L6 compiler 子系统 |
 | bshub-agent | L6 agent 子系统 |
+| bshub-gui-shell | L6 gui 投影壳（app / 窗口 / 帧循环 / 事件队列 + `BackendOps` 各平台后端），形状见 `L6-app/gui/README.md` |
 
 ---
 
@@ -390,5 +412,6 @@ Agent 不接触裸文本与裸 socket；四动词全链路离线门控见 `tests
 
 - 各层各模块的字段定义、函数签名、错误码：见对应 `L*/` 目录内 `.bs` 文件及其注释头；
 - 编解码器的逐格式映射细节：见 `L4-domain/codec/` 各子目录；
-- 编译器三段表示与 Pass 挂载细节：见 `L6-app/compiler/`（实现迁移后）；
+- 编译器三段表示与 Pass 挂载细节：见 `L6-app/compiler/`（宿主已落地，Pass 挂载为规划中）；
+- 三个子系统谁是主体、唯一接缝与扩展动作：见 `L6-app/README.md`；
 - ACP 消息逐条语义：见 `L6-app/agent/acp.bs`。

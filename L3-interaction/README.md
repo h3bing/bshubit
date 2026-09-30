@@ -14,19 +14,19 @@ L3 是 ByteStream 项目的交互层，提供模块间通信和系统交互的�
 
 | 模块 | 文件 | 函数数 | 行数 | 职责 |
 |------|------|--------|------|------|
-| HubMessage | `hub_message.bs` | 22 | 277 | 消息：创建/校验/优先级/关联ID/载荷/对象池/路由/过滤/转换/序列化 |
-| HubRpc | `hub_rpc.bs` | 16 | 256 | RPC：远程调用/通道/超时/批量/错误处理/服务发现/断线重连 |
-| HubEvent | `hub_event.bs` | 12 | 202 | 事件：订阅/取消/发送/系统事件/拦截/异步 |
+| HubMessage | `hub_message.bs` | 23 | 297 | 消息：创建/校验/优先级/关联ID/载荷/对象池/路由/过滤/转换/序列化 |
+| HubRpc | `hub_rpc.bs` | 24 | 360 | RPC：远程调用/通道/超时/批量/错误处理/服务发现/断线重连 |
+| HubEvent | `hub_event.bs` | 12 | 211 | 事件：订阅/取消/发送/系统事件/拦截/异步 |
 | HubQueue | `hub_queue.bs` | 10 | 179 | 队列：消息入队/出队/查看/容量管理/优先级入队 |
-| HubCommand | `hub_command.bs` | 10 | 168 | 命令：注册/查找/执行/帮助/中间件管道 |
+| HubCommand | `hub_command.bs` | 10 | 181 | 命令：注册/查找/执行/帮助/中间件管道 |
 | HubLog | `hub_log.bs` | 13 | 165 | 日志：分级记录/追加/转储/级别过滤/轮转/结构化 |
-| HubConfig | `hub_config.bs` | 14 | 129 | 配置：键值存取/遍历/批量操作/热更新/校验 |
+| HubConfig | `hub_config.bs` | 14 | 130 | 配置：键值存取/遍历/批量操作/热更新/校验 |
 | HubScheduler | `hub_scheduler.bs` | 9 | 170 | 调度器：定时任务/周期任务/任务取消 + 定时器（原 L4 system 的 HubTimer 并入）：启动/到期检测/重置/剩余时间 |
 | HubStateMachine | `hub_statemachine.bs` | 6 | 98 | 状态机：状态转移/守卫条件/动作回调/历史状态 |
-| HubProtocol | `hub_protocol.bs` | 5 | 95 | 协议适配：协议注册/协商/编解码 |
-| HubPipeline | `hub_pipeline.bs` | 4 | 81 | 中间件管道：链式处理/短路终止/动态组装 |
+| HubProtocol | `hub_protocol.bs` | 5 | 97 | 协议适配：协议注册/协商/编解码 |
+| HubPipeline | `hub_pipeline.bs` | 4 | 84 | 中间件管道：链式处理/短路终止/动态组装 |
 
-**总计：11 个模块，121 个函数，1820 行代码**
+**总计：11 个模块，130 个函数，1972 行代码**
 
 ## 依赖关系
 

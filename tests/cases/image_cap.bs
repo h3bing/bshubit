@@ -1,0 +1,420 @@
+# ================================================================
+# @title: 图像尺寸上限考卷 — `hub_image_create` 那三处「乘积比因子窄」的算术
+# @layer: tests
+# @category: test
+# @description: `png_dims` 钉的是**收**的一侧（IHDR 里的两个数乘起来）。这一张钉**造**的一侧，
+#   而那一侧才是判点所在：宽、高、通道三个数是**入参**，它们的**积**的位宽比每个数都窄，
+#   于是「乘积绕回」在每个调用方那里长得都不一样，没有一处能被下游的补丁收干净。
+#   病（bug.md §73）：`hub_image_create` 算 `row_stride * h`（U32 后 `as I32`），
+#   三个出口各有各的形状，而**没有一道在分配之前**：
+#     ① `65536 × 8192 × 4 = 2^31` → I32 里是 -2147483648 → `as U64` 变成 1.8e19 字节
+#        → 运行时 `Fatal: arena OOM (18446744071562067968 bytes)`，**进程当场 abort**。
+#        实测的可达路径是 `gui_surface_create(65536, 8192, 4, 8, RGBA)` —— 它自带的
+#        `w <= 0 || h <= 0` 与 `pixels.data == 0` 两道守卫一句都没轮到，
+#        因为守卫在**调用之后**而分配在守卫之前；
+#     ② `65536 × 16384 × 4 = 2^32` → I32 里是 0 → 分配「成功」但零字节，于是得到一张
+#        `width=65536 / row_stride=262144` 而 `cap=0` 的**看着完全正常**的图 ——
+#        交给 `png_encode` 就是一次越界写（实测 SIGSEGV），而
+#        `gui_surface_create` 的 `pixels.data == 0` 这道守卫**碰巧**收住了它；
+#     ③ `hub_image_fx.hub_image_need_bytes` 自己还有第三份 I32 乘积，于是
+#        `from_buffer` 的 `len < need` 在 need 绕回 0 时**任何 len 都放行**，
+#        接着造出上面那一张图。
+#   修法把「一张图要多少像素字节」收成**一个出处**（`hub_image_pixel_bytes`），
+#   越界与算错都回 -1（§62：同一条规则写两处就是两个答案）。
+#
+#   十一案：① 案 1 三个出口的三档尺寸（`2^31` abort 档 / `2^32` 零字节档 / 一张正常的
+#     320×240 表面当对照组）—— **修之前案 1 当场 SIGABRT**；② 案 2 失败形状
+#     **与成功形状同型**（仍是一张能安全交还 `hub_image_free` 的空图，`width == 0`），
+#     判据是「调用方只需要问一句 width，不必知道这一格判在哪」；
+#   ③ 案 3 `2^32` 那一档的回空图，且 **`row_stride` 也归 0** —— 留着
+#     `row_stride=262144` 而 `cap=0` 就是一张「尺寸自相矛盾」的图，
+#     `hub_image_pixel` 会拿它算出越界的偏移；④ 案 4 `gui_surface_create` 那一格
+#     （可达路径，判据是回空指针 + 宿主不死）；⑤ 案 5 `png_encode` 那一格
+#     （同一张自相矛盾的图，判据是空输出切片而不是越界写）；
+#   ⑥ 案 6 `hub_image_need_bytes` 交回 -1（第三份算术的唯一证据：它必须**不再**自己乘）；
+#   ⑦ 案 7 `0` 尺寸两档仍然合法（`hub_image_empty` 就是这么造空图的，判坏了它整条路哑掉）；
+#   ⑧ 案 8 边界的两侧（`need` 恰好等于 `HUB_IMAGE_MAX` 放行、超出一字节判死），
+#     **零分配** —— 判据写的是 `HUB_IMAGE_MAX` 本身（`const` 对导入方可见），
+#     所以「上限这个政策数改大改小」在门禁里没有判点，判点是「有没有上限」与「比不等号」；
+#   ⑨ 案 9 四通道的同一方（`4w+1` 那一侧），钉「积里有通道与字节深」；
+#   ⑩ 案 10 16 位深：`depth` 那一项要真的进积（`65536 × 1024 × 4 × 2`），
+#     只判三档像素数的话 16 位深会**放行**两张实际需要双倍内存的图；
+#   ⑪ 案 11 负数与位深不足三档（`depth=4` → 字节深 0 → 0 字节，这三档不许进上限那一判）。
+#   **两条按构造量不出来的，写在这里而不是假装没有**：`hub_image_create` 里
+#   `slice_create` 的返回值、以及 `png_encode` 里两次 `calloc` 的返回值 ——
+#   都要真的分配失败才红得出来，输出型突变测不到「没有越界」这件事。
+# @related: L4-domain/media/hub_image.bs, L4-domain/media/hub_image_fx.bs, L4-domain/gui/gui_surface.bs, L4-domain/codec/image/png.bs, tests/cases/png_dims.bs
+# @ai_keywords: hub_image, 图像, 整数溢出, I32 绕回, HUB_IMAGE_MAX, 尺寸上限, arena oom, 门禁, 突变
+# @usage: bash tests/run.sh image_cap
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_image_fx.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/gui/gui_surface.bs"
+
+let G_BAD: I32 = 0
+
+# 失败时印两行（案号一行、`0` 一行）而不是「案号」与「0」首尾相接 ——
+# `mutate_image_cap.py` 要按行把红格读回去，而 `230` 这种读法会被拆成
+# 「案 230」而真正的红格是第 23 格。两行比「猜哪几位是案号」可靠。
+fn chk(tag: I32, cond: Bool) -> Void:
+    when cond == false:
+        G_BAD = G_BAD + 1
+        hub_print_int(tag)
+        hub_print_char(10)
+        hub_print_int(0)
+        hub_print_char(10)
+    return
+
+fn say(n: I32) -> Void:
+    hub_print_int(n)
+    hub_print_char(10)
+    return
+
+# 「回空图」这一格的唯一读法：width/height/row_stride/cap 四个数必须一起归零。
+# 只判 `width == 0` 是不够的 —— 案 3 那一档（`2^32` 绕回）修之前正是
+# `width=65536 / row_stride=262144 / cap=0`：每一格单看都「说得通」，合起来自相矛盾。
+fn is_empty(img: HubImage) -> Bool:
+    when img.width != 0 as U32:
+        return false
+    when img.height != 0 as U32:
+        return false
+    when img.row_stride != 0 as U32:
+        return false
+    when img.pixels.cap != 0 as U32:
+        return false
+    return true
+
+# 一张真图：写满三格之后逐格回读，判据是「尺寸与像素区自洽」
+fn self_consistent(img: HubImage) -> Bool:
+    when img.width == 0 as U32:
+        return false
+    when img.row_stride == 0 as U32:
+        return false
+    when img.pixels.data == 0 as Ptr:
+        return false
+    let want: I32 = (img.row_stride as I32) * (img.height as I32)
+    when img.pixels.cap as I32 != want:
+        return false
+    return true
+
+# 铺一条可预测的图案：第 (x, y) 格 = (x*7 + y*3 + 5) & 255
+# 写口与读口各取一格，于是「写进去的那一格」与「读出来的那一格」是同一处算式
+fn paint(img: HubImage, w: I32, h: I32, ch: I32) -> Void:
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let c: I32 = 0
+            loop:
+                when c >= ch:
+                    break
+                let v: I32 = ((x * 7 + y * 3 + 5) + c) & 255
+                ptr_write_u8(ptr_add(img.pixels.data, (y * w + x) * ch + c), v as U8)
+                c = c + 1
+            x = x + 1
+        y = y + 1
+    return
+
+fn read_at(img: HubImage, x: I32, y: I32, ch: I32, c: I32) -> I32:
+    return ptr_read_u8(ptr_add(img.pixels.data, (y * (img.row_stride as I32) / ch + x) * ch + c)) as I32
+
+# ----------------------------------------------------------------
+# 一、案 1：三个出口的三档尺寸
+#     ① 2^31 档（修之前 SIGABRT）、② 2^32 档（修之前一张自相矛盾的图）、
+#     ③ 一张正常的 320×240 表面当对照组 —— 对照组不许被上面的两档带红
+# ----------------------------------------------------------------
+
+fn c1() -> Void:
+    # ① 65536 × 8192 × 4 = 2^31：I32 里是负数 → `as U64` 是 1.8e19 字节 → arena OOM
+    let a: HubImage = hub_image_create(65536 as U32, 8192 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    chk(1, is_empty(a) == true)
+    hub_image_free(a)
+    # ② 65536 × 16384 × 4 = 2^32：I32 里是 0 → 修之前是「width=65536 / cap=0」
+    let b: HubImage = hub_image_create(65536 as U32, 16384 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    chk(2, is_empty(b) == true)
+    hub_image_free(b)
+    # ③ 对照组：320×240×4 = 307200 字节，落在上限之内，必须是**真图**
+    let c: HubImage = hub_image_create(320 as U32, 240 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    chk(3, self_consistent(c) == true)
+    chk(4, c.row_stride as I32 == 1280)
+    chk(5, c.pixels.cap as I32 == 307200)
+    hub_image_free(c)
+    say(1)
+    return
+
+# ----------------------------------------------------------------
+# 二、案 2：失败形状与成功形状**同型** —— 判据是「能安全交还 hub_image_free」
+#     且不漏内存：`free` 之后那一格 `data` 归 0，重复 free 也不出声
+# ----------------------------------------------------------------
+
+fn c2() -> Void:
+    let e: HubImage = hub_image_create(65536 as U32, 8192 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    hub_image_free(e)
+    hub_image_free(e)
+    chk(6, e.pixels.data == 0 as Ptr)
+    say(2)
+    return
+
+# ----------------------------------------------------------------
+# 三、案 3：同一张图在**两个消费者**那里都必须老实
+#     修之前 `png_encode` 按 `height * (stride + 1)` 的 I32 乘积分一块 67584 字节的缓冲，
+#     然后 `for y < 16384` 按 262144 的行宽 memcpy 出去 —— 越界写（实测 SIGSEGV）
+# ----------------------------------------------------------------
+
+fn c3() -> Void:
+    # **伪造**一张越限的图：宽高通道三格自己写，像素区故意不给。
+    # 这是 `png_encode` 函数头那道早退的**唯一**产地 —— 经 `hub_image_create` 进来的
+    # 越限图已经被它收成空图（案 1 的两档），于是「早退」那一行若撤掉，这里就是
+    # `raw_len = -1 + 16384 = 16383` 分到一块小缓冲、像素区是空指针，
+    # 接着那趟 memcpy 从空指针读出去 —— 越界读/写。
+    # 换句话说：**这一格不能靠 create 兜着**，兜它的只能是编码侧自己那一判。
+    let forged: HubImage = hub_image_create(320 as U32, 240 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    # `forged` 是**模块级数组**（伪造的 IHDR 表）：`forged as Ptr` 与旧的
+    # `&forged as Ptr` 等价（实测见 bug.md §92.29），属合法替换。
+    ptr_write_i32(ptr_add(forged as Ptr, 32), 65536)          # width  = 65536
+    ptr_write_i32(ptr_add(forged as Ptr, 36), 16384)          # height = 16384
+    let fo: HubSlice = png_encode(forged)
+    chk(7, fo.len as I32 == 0)
+    chk(8, fo.cap as I32 == 0)
+    slice_free(fo)
+    slice_free(forged.pixels)
+    # 下面这一档走正常路径：经 create 进来的越限图已经是空图，消费者拿到空图
+    let b: HubImage = hub_image_create(65536 as U32, 16384 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    # 现在 create 已经收成空图，所以消费者那一格拿到的就是一张空图。
+    # 判据是**逐格**的（`len == 0` 与 `cap == 0` 各钉一格），不是一句「两者之一成立」——
+    # 写成一个析取时，33 字节那具「只有签名与 IHDR」的半截 PNG 里 `cap=1024`、`len=33`，
+    # 析取恰好为假，所以这一版仍能抓住；而它「非空、过得了魔数、解不回来」，
+    # 正是本模块里最难查的那一族产物（判据见 `png_encode` 函数头那三段）
+    let out: HubSlice = png_encode(b)
+    chk(9, out.len as I32 == 0)
+    chk(10, out.cap as I32 == 0)
+    slice_free(out)
+    hub_image_free(b)
+    say(3)
+    return
+
+# ----------------------------------------------------------------
+# 四、案 4：可达路径 —— `gui_surface_create` 那一格。
+#     它自带的 `w <= 0 || h <= 0 || ch == 0` 与 `pixels.data == 0` **都收不住** 2^31 档：
+#     守卫在调用之后而分配在守卫之前（实测修之前 `Fatal: arena OOM (…)` + SIGABRT）。
+#     判据是回空指针，且**宿主不死**（这一格红的方式当年是 abort，不是红）
+# ----------------------------------------------------------------
+
+# ----------------------------------------------------------------
+# 四之二、案 4.5：尺寸合法性那一格的产地 —— 负数四档与 `w = 0` / `h = 0`
+#     `hub_image_create` 收 U32，所以负数只能**直接问 `hub_image_pixel_bytes`**；
+#     少了这一格，撤掉那道判是**全绿**的（`mutate_image_cap.py` 的 I4 实测）
+# ----------------------------------------------------------------
+
+fn c4b() -> Void:
+    chk(11, hub_image_pixel_bytes(-1, 4, 4, 8) == -1 as I64)
+    chk(12, hub_image_pixel_bytes(4, -1, 4, 8) == -1 as I64)
+    chk(13, hub_image_pixel_bytes(4, 4, -1, 8) == -1 as I64)
+    chk(14, hub_image_pixel_bytes(4, 4, 4, -1) == -1 as I64)
+    # `w = 0` 那一格最要紧：去掉合法性判之后它算出 `h*(0*ch+1) = h`，
+    # 是个**看着很正常**的正数，于是容量判放行、`create` 造出一张 0 宽却有 h 行的图
+    chk(15, hub_image_pixel_bytes(0, 4096, 1, 8) == 0 as I64)
+    chk(16, hub_image_pixel_bytes(4096, 0, 1, 8) == 0 as I64)
+    # **「0 是 0 而不是 -1」那一格**：容量函数对「没有像素」回 0、对「算不出来」回 -1，
+    # 两个是不同的意思（0 的意思是「这一张确实没有像素」，-1 的意思是「不敢算」）。
+    # 混成一个码的那一版会让 `create` 把 `0 × 16384` 当成**成功路径**走下去 ——
+    # 交出 `width=0 / height=16384 / row_stride=0 / cap=0` 的自相矛盾图：
+    # 它与 `hub_image_empty` 造的 0×0 在字段上长得一样、在**含义**上不是一回事，
+    # 于是「用 width 判成败」这句话在它身上是假的
+    # （`mutate_image_cap.py` 的 I4 实测：撤掉合法性判之后案 1 的 `2^32` 档当绿）。
+    # 而**收**的那一格（`create` 把两种都变成同一张 0×0）在这里各钉一次
+    let z0: HubImage = hub_image_create(0 as U32, 16384 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    chk(17, is_empty(z0) == true)
+    hub_image_free(z0)
+    let z1: HubImage = hub_image_create(16384 as U32, 0 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    chk(18, is_empty(z1) == true)
+    hub_image_free(z1)
+    # depth < 8 那一档（`depth/8 == 0` → 0 字节）同样走这一个出口
+    let z2: HubImage = hub_image_create(64 as U32, 64 as U32, 4 as U8, 4 as U8, HUB_IMG_FMT_RGBA as U8)
+    chk(19, is_empty(z2) == true)
+    hub_image_free(z2)
+    say(45)
+    return
+
+fn c4() -> Void:
+    chk(20, gui_surface_create(65536, 8192, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8) == 0 as Ptr)
+    say(4)
+    return
+
+# ----------------------------------------------------------------
+# 五、案 5：`hub_image_need_bytes` 是第三份算术，必须交回 -1 而不是自己乘
+#     `from_buffer` 的判据是 `len < need`：**need 绕回 0 时任何 len 都放行**
+# ----------------------------------------------------------------
+
+fn c5() -> Void:
+    chk(21, hub_image_need_bytes(65536, 16384, 4 as U8, 8 as U8) == -1)
+    chk(22, hub_image_need_bytes(65536, 8192, 4 as U8, 8 as U8) == -1)
+    # `from_buffer` 那一格跟着改判：need <= 0 时交回空图，而不是一张零字节的「图」
+    let buf: Ptr = hub_calloc(16 as U64, 1)
+    let f: HubImage = hub_image_from_buffer(buf, 16, 65536, 16384, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    chk(23, is_empty(f) == true)
+    hub_image_free(f)
+    hub_free(buf)
+    say(5)
+    return
+
+# ----------------------------------------------------------------
+# 六、案 6：`0` 尺寸两档仍然合法 —— `hub_image_empty` 就是这么造空图的，
+#     判坏了它整条「构造失败交回空图」的路都哑掉
+# ----------------------------------------------------------------
+
+fn c6() -> Void:
+    let z: HubImage = hub_image_create(0 as U32, 0 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    chk(24, is_empty(z) == true)
+    hub_image_free(z)
+    chk(25, hub_image_need_bytes(0, 0, 4 as U8, 8 as U8) == 0)
+    chk(26, hub_image_need_bytes(-1, 4, 4 as U8, 8 as U8) == 0)
+    chk(27, hub_image_need_bytes(4, 4, 4 as U8, 4 as U8) == 0)
+    say(6)
+    return
+
+# ----------------------------------------------------------------
+# 七、案 7：一张真图逐格写进去再读回来 —— 判据是「写口与读口同一处算式」，
+#     顺带钉住 `row_stride` 与 `cap` 真的自洽（案 1 的对照组只钉了头两个数）
+# ----------------------------------------------------------------
+
+fn c7() -> Void:
+    let w: I32 = 7
+    let h: I32 = 5
+    let ch: I32 = 4
+    let img: HubImage = hub_image_create(w as U32, h as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    paint(img, w, h, ch)
+    # 四个角 + 中心，逐格回读。坐标**摆成两个平行的小表**而不是从串里切出来 ——
+    # 摆出来的那一版把 "0 6 3 0 3" 当成一串单字符去读，于是第 1 项读成空格（32）、
+    # 减 48 之后是 -16，而 `hub_image_pixel` 拿 -16 去算偏移会自己判越界回 0：
+    # 一处**测试侧**的读法错误长得和一处被测逻辑的错误一模一样。
+    let bad: I32 = 0
+    let x: I32 = 0
+    let y: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= 5:
+            break
+        when k == 0:
+            x = 0
+            y = 0
+        when k == 1:
+            x = 6
+            y = 0
+        when k == 2:
+            x = 3
+            y = 0
+        when k == 3:
+            x = 0
+            y = 4
+        else:
+            x = 3
+            y = 2
+        let c: I32 = 0
+        loop:
+            when c >= ch:
+                break
+            let got: I32 = read_at(img, x, y, ch, c)
+            let want: I32 = ((x * 7 + y * 3 + 5) + c) & 255
+            when got != want:
+                bad = bad + 1
+            c = c + 1
+        k = k + 1
+    chk(28, bad == 0)
+    chk(29, self_consistent(img) == true)
+    hub_image_free(img)
+    say(7)
+    return
+
+# ----------------------------------------------------------------
+# 八、案 8：边界的两侧，**零分配**。判据写的是 `HUB_IMAGE_MAX` 本身
+# ----------------------------------------------------------------
+
+fn c8() -> Void:
+    # need = w * h * ch * (depth/8)。取 h=1、ch=1、depth=8 → need = w
+    chk(30, hub_image_pixel_bytes(HUB_IMAGE_MAX, 1, 1, 8) == HUB_IMAGE_MAX as I64)
+    chk(31, hub_image_pixel_bytes(HUB_IMAGE_MAX + 1, 1, 1, 8) == -1 as I64)
+    say(8)
+    return
+
+# ----------------------------------------------------------------
+# 九、案 9：四通道的同一方 —— 钉「积里有通道」，只判 `w*h` 的话它红而案 8 绿
+# ----------------------------------------------------------------
+
+fn c9() -> Void:
+    let m: I64 = HUB_IMAGE_MAX as I64
+    let wfit: I32 = (m / 4) as I32
+    chk(32, hub_image_pixel_bytes(wfit, 1, 4, 8) == m)
+    chk(33, hub_image_pixel_bytes(wfit + 1, 1, 4, 8) == -1 as I64)
+    say(9)
+    return
+
+# ----------------------------------------------------------------
+# 十、案 10：16 位深 —— `depth` 那一项要真的进积。
+#     只判三档像素数的话 16 位深会**放行**两张实际需要双倍内存的图：
+#     `32768 × 1024 × 4 × 2 = 2^28 = 256 MiB`，去掉字节深那一项就只剩 128 MiB
+#     —— 都在 64 MiB 之外，于是这一档分不开；真正分得开的是
+#     `32768 × 512 × 4 × 2 = 2^27 = 128 MiB`（超）与 `32768 × 256 × 4 × 2 = 2^26`
+#     （恰好等于上限，放行）—— 去掉字节深那一项时**两档都放行**
+# ----------------------------------------------------------------
+
+fn c10() -> Void:
+    # 边界**按 `HUB_IMAGE_MAX` 定位**，不写死像素尺寸：`need = w * h * ch * (depth/8)`，
+    # 取 h=256、ch=4、depth=16 → `need = w * 2048`，于是 `w = m/2048` 恰好等于上限。
+    # 写死 `32768` 的那一版把「上限是 64 MiB」也焊进了门禁，于是 `HUB_IMAGE_MAX`
+    # 改成 128 MiB 时它红（`mutate_image_cap.py` 的 E1 实测）—— 那一次红证明的是
+    # 「政策数改了」，不是「判据塌了」（与 §72.5 同一族）。
+    # 这一档真正要钉的是 **2048 那一项**（256×4×2）：去掉字节深那一项就只剩 1024，
+    # `need` 少一半，「恰好等于上限」那一格立刻红 —— 最后一行是它的对照。
+    let m: I64 = HUB_IMAGE_MAX as I64
+    let w16: I32 = (m / 2048) as I32
+    chk(34, hub_image_pixel_bytes(w16, 256, 4, 16) == m)
+    chk(35, hub_image_pixel_bytes(w16 + 1, 256, 4, 16) == -1 as I64)
+    chk(36, hub_image_pixel_bytes(w16, 256, 4, 8) == m / 2)
+    say(10)
+    return
+
+# ----------------------------------------------------------------
+# 十一、案 11：`row_stride` 与 `cap` 的自洽在真图上逐格成立
+#     （案 1 的对照组只钉了头两个数，这一格钉的是**全部**尺寸字段）
+# ----------------------------------------------------------------
+
+fn c11() -> Void:
+    let img: HubImage = hub_image_create(33 as U32, 17 as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    chk(37, img.row_stride as I32 == 99)
+    chk(38, img.pixels.cap as I32 == 1683)
+    chk(39, img.pixels.len as I32 == 1683)
+    chk(40, self_consistent(img) == true)
+    hub_image_free(img)
+    # 三通道 16 位深：行步长 33*3*2 = 198，容量 198*17 = 3366
+    let d: HubImage = hub_image_create(33 as U32, 17 as U32, 3 as U8, 16 as U8, HUB_IMG_FMT_RGB as U8)
+    chk(41, d.row_stride as I32 == 198)
+    chk(42, d.pixels.cap as I32 == 3366)
+    hub_image_free(d)
+    say(11)
+    return
+
+fn main() -> I32:
+    c1()
+    c2()
+    c3()
+    c4()
+    c4b()
+    c5()
+    c6()
+    c7()
+    c8()
+    c9()
+    c10()
+    c11()
+    return 0

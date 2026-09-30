@@ -1,8 +1,8 @@
 # L5-pipe — 管道层
 
 > 层级：L5（管道层）
-> 职责：为上层提供统一的支柱管道，把「格式 × 协议 × 渲染目标」收敛为注册表分派的单一接口
-> 当前载体：`doc_pipe.bs`（文档管道）、`net_pipe.bs`（连接管道）、`render_pipe.bs`（渲染管道）
+> 职责：为上层提供统一的支柱管道，把「格式 × 协议 × 渲染目标 × 编译阶段」收敛为注册表分派的单一接口
+> 当前载体：三支柱 `doc_pipe.bs`（文档）、`net_pipe.bs`（连接）、`render_pipe.bs`（渲染）+ 工具链两根 `compile_pipe.bs`（编译）、`lsp_pipe.bs`（语言服务）
 
 ---
 
@@ -11,9 +11,9 @@
 L5 介于 L4 领域层与 L6 应用层之间，是三支柱的统一入口：
 
 ```
-L6 app 应用层        # 智能体四动词（read / send / edit / render）
-L5 pipe 管道层        # 本层：文档、连接、渲染三条管道
-L2/L4 通货层          # IR 节点树（内容通货）、HubSlice、L4 协议实现
+L6 app 应用层        # 智能体动词（read / edit / render / send [+ show / progress]）· 编译器宿主
+L5 pipe 管道层        # 本层：文档、连接、渲染三条支柱管道 + 编译、LSP 两条工具链管道
+L2/L4 通货层          # IR 节点树（内容通货）、HubSlice、L4 协议与自举前端实现
 ```
 
 L4 已经实现了各格式编解码、各网络协议、各文档渲染的具体能力，但入口签名各异。
@@ -55,6 +55,7 @@ L4 已经实现了各格式编解码、各网络协议、各文档渲染的具�
 | `markdown` | 已实现（DOC/SEQ/MAP/PAIR/标量） |
 | `html` | 已实现（含 `& < >` 转义） |
 | `media` | 在册桩：返回 `RENDER_ERR_UNSUPPORTED`（非静默） |
+| `a2ui` | **待落地**（UI 树 MAP{t,i,s,l,k} → A2UI 帧文本）：形状与字节契约见 `L6-app/gui/README.md` §六 + `L6-app/agent/README.md` §十三；落地即"渲染≡编码"这条既有契约管住界面投影 |
 
 ```
 rc = render_pipe_emit(arena, root, "html", out)   # out 为堆 out 单元
@@ -111,7 +112,72 @@ HTTP 的私有状态 `ctx` 布局：`fd@0(I32) host@8(Ptr) port@16(I32)`；
 
 ---
 
-## 五、扩展一个协议
+## 五、compile_pipe — 统一编译管道
+
+L4-domain/compiler 的自举前端（词法/语法/语义）与后端（代码生成 + 内部集成 libtcc）
+收敛为 **CompileStageOps 注册表**，四行阶段：
+
+| 阶段 | 前置状态 | 做什么 |
+|------|----------|--------|
+| `check` | `CP_NEW` | 词法 → 语法 → 语义 → 诊断表 |
+| `c` | `CP_CHECKED` | 折叠 / DCE / 代码生成 → C99 串 |
+| `exe` | `CP_GENERATED` | libtcc 内存编译 → 可执行文件 |
+| `jit` | `CP_GENERATED` | libtcc MEMORY 模式进程内编译并直接运行 `main` |
+
+**`exe` 与 `jit` 的链接形状不同，这是本模块一处必须分清的事**（bug.md §78.4）。
+libtcc 的**代码**要进产物的是 `exe`（`tcc_output_file` 落盘真 ELF，链接期要解出
+`tcc_*`）；`jit` 恰恰**不要**那个静态归档（归档成员一被拉进来，就会和符号登记撞成
+`tcc: error: 'tcc_new' defined twice`），它只按**符号**登记宿主自己那份 libtcc 的
+API。两侧现在是 `cp_libtcc_link_exe` / `cp_libtcc_link_jit` 两个函数，不共用一份 ——
+原先是「exe 侧有归档没符号、jit 侧两样都没有」，即同一条规则写两处、各漏一半（§62）。
+
+**为什么符号登记是必需的**（§78.1）：宿主用 `-ltcc` **静态**链接 libtcc，产物又被
+strip，动态符号表里一个 `tcc_*` 都没有；而 `tcc_add_file(libtcc.a)` 救不了
+**自引用**（要解的正是 libtcc 自己的 API，静态归档按「当前未解引用符号」拉成员，
+拉不出来）。症状：任何调用 `hub_tcc_*` 的 BS 程序在 `--run` 下立刻死，
+`tcc: error: undefined symbol 'tcc_new'` —— 而**本模块自己就是那个唯一的调用方**。
+
+门禁 `tcc_selfref`（四案四十字）：create 回非空、释放后仍能再建、反复 16 圈
+（静态链接 + 符号登记最易出的错是第二次起状态串了）、同族符号逐个调得到。
+**它的靶子不在 `.bs` 源码里** —— 在 `bootcompiler/bscc_runtime.h`（编译期注入、
+烘进产物），所以突变验证是「改 header + **重建工具链** + 跑一次」，
+比别处重一档（§78.15）。
+
+```
+p = compile_pipe_create(src, root)            # 或 compile_pipe_create_str(name, text, root)
+rc = compile_pipe_run(p, "check")             # 单阶段；rc ∈ COMPILE_ERR_*
+rc = compile_pipe_to(p, "jit")                # 逐阶段推进到目标（自动补前置）
+```
+
+- **状态机**：`CP_NEW(0) → CP_CHECKED(1) → CP_GENERATED(2)`，`CP_CLOSED(3)`；前置未跑即 `-5`（`NOT_OPENED`），阶段名未注册即 `-6`（`STAGE`），不落兜底。
+- **错误码族** `COMPILE_ERR_*`：`OK=0 · SKIP=1 · OPEN=-1 · LEX=-2 · PARSE=-3 · SEMA=-4 · NOT_OPENED=-5 · STAGE=-6 · EMIT=-7 · BIND=-8 · JIT=-9`。
+- **诊断原文可取**：`compile_pipe_diagnostic(p, i)` 逐条给出 `path:line:col …` 串——这是 agent 内循环的裁判输入。
+- **jit 退出码**：`compile_pipe_jit_rc(p)` 取被运行程序的返回值（宿主据此透传）。
+- **长跑零泄漏**：每请求 = 一个编译周期，`compile_pipe_cycle_reset()` 在周期末整体回收 arena；
+  必须跨周期存活的字符串（C 源、诊断串）走 **Tier-2 真堆**（`hub_heap_*`），故 `bshost --serve` / `bslsp` 常驻不涨。
+- **可注入的三件外部量**：`compile_pipe_set_libtcc(path)`、`compile_pipe_set_depth_limits(expr, stmt)`（递归深度硬限保证小栈平台只出诊断不栈溢出）、`compile_pipe_bind(p, stage, impl_fn)`（单管道覆写某阶段）。
+- 产物落盘：`compile_pipe_write_c(p, out_path)` / `compile_pipe_set_out(p, out_path)`。
+- 与 `bin/bscc --emit-c` **逐字节一致**是契约（交叉门禁 `tests/codegen_cross.sh`、`tests/bshost_cross.sh`）。
+
+## 六、lsp_pipe — LSP 语言服务管道
+
+stdio 上的 `Content-Length` 帧 + JSON-RPC 分派层。**自己不编译**：
+所有编译动作委托 `compile_pipe`（同一张阶段注册表）。
+
+| 函数 | 作用 |
+|------|------|
+| `lsp_configure(root, expr_lim, stmt_lim, libtcc)` | 注入工作区根、深度硬限与 libtcc 路径 |
+| `lsp_read_frame(f)` / `lsp_write_frame(s)` | `Content-Length` 帧进出 |
+| `lsp_handle(body) -> Bool` | 单条 JSON-RPC 请求分派（返回 false = 该退出） |
+| `lsp_serve()` | 长驻服务循环 |
+
+- 实现 `initialize` / `shutdown` / `exit` + `textDocument/didOpen` / `didChange` / `didClose`，
+  变更后回 `textDocument/publishDiagnostics`（通知，非应答）。
+- 诊断的 `path:line:col` 前缀**解析为结构化 range**；解析失败退化为 `1:1` 而不是丢消息。
+- 文档缓冲表（uri → 文本）存 Tier-2 真堆跨周期存活，应答发出后本轮 arena 整体回收。
+- 全语料回归：`python3 tests/bslsp_corpus.py bin/bslsp`（诊断逐条对 `bscc` + 三轮 RSS 收敛）。
+
+## 七、扩展一个协议
 
 1. 实现所需阶段的适配函数，签名与槽位一致：
    `connect(p, host, port) -> I32`、`auth(p, creds) -> I32`、
@@ -121,11 +187,14 @@ HTTP 的私有状态 `ctx` 布局：`fd@0(I32) host@8(Ptr) port@16(I32)`；
    `net_proto_register(carrier)`；此后 `net_conn_create(name, opts)` 即分派到位。
 3. 只改单连接行为时用 `net_conn_bind(c, NET_STAGE_*, carrier)`。
 
-## 六、注意事项
+## 八、注意事项
 
-- 三条管道的分派都收敛到唯一查找函数（`doc_find_ops` / `render_find_ops` / `net_find_ops`），
-  未命中即返回专属错误码，不落 default 实现。
+- 五根管道的分派都收敛到唯一查找点（`doc_find_ops` / `render_find_ops` / `net_find_ops` /
+  编译阶段表 / `lsp_handle` 的方法链），未命中即返回专属错误码，不落 default 实现。
 - 注册表同名不覆盖（先注册者赢），保证装载序确定性。
 - 管道只抹平生命周期；协议特有业务操作（SSH 执行命令、FTP 传输文件）仍调 L4 原函数。
+- **本层零格式知识、零编译知识**：格式细节在 `L4-domain/codec/`，前端与后端在 `L4-domain/compiler/`；
+  L5 只做生命周期编排 + 表分派。谁想在管道里 `if 格式名 ==`，就是架构回退。
 - 门禁用例：`doc_convert_matrix`（跨格式矩阵）、`render_pipe_flow`（渲染≡编码）、
-  `net_pipe_registry`（假协议注册-分派，不出网）。
+  `net_pipe_registry`（假协议注册-分派，不出网）、`compile_pipe_drv`（阶段状态机与错误码逐条对号）、
+  交叉基准 `tests/codegen_cross.sh` / `tests/compile_pipe_cross.sh` / `tests/bshost_cross.sh`。

@@ -1,0 +1,383 @@
+# ================================================================
+# @title: bsclientgui — A2UI 无头客户端 stdio 入口
+# @layer: L6-app/gui
+# @category: gui
+# @description: 把 GuiWindow 送上一行一帧的 stdio 循环：stdin 每行是一帧 A2UI 树文本
+#   （ui_page_show 直出形状，见 gui/README §六），gui_win_apply 判 rev/build 树，需要重绘时
+#   gui_surface_paint 把树画进 RGBA 面，再以 P6 二进制 PPM 落盘（--out 目录, p<page>-r<rev>.ppm），
+#   帧统计以 JSON 一行收尾在 stdout。字体/图集/主题走命令行或默认值；控件表与绘制表先装
+#   （widget_ops_load + gui_surface_install_draws）。
+# @related: L6-app/gui/gui_window.bs, L4-domain/gui/gui_surface.bs, L4-domain/gui/gui_theme.bs,
+#           L4-domain/gui/gui_icon.bs, L6-app/agent/agent_host.bs, L6-app/gui/README.md
+# @ai_keywords: a2ui, 客户端, 无头, 帧, 渲染, ppm, stdio, 热加载, 树, gui
+# @usage: bin/bshost --root /root/bshubit L6-app/gui/bs_client.bs -o bin/bsclientgui
+#         cat frames.txt | bin/bsclientgui --out /tmp/bsh_gui --size 320x240
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L4-domain/gui/gui_frame.bs"
+import "L4-domain/gui/gui_layout.bs"
+import "L4-domain/gui/gui_theme.bs"
+import "L4-domain/gui/gui_surface.bs"
+import "L4-domain/gui/gui_icon.bs"
+import "L6-app/gui/gui_window.bs"
+
+# ----------------------------------------------------------------
+# 内置默认
+# ----------------------------------------------------------------
+
+const FT_PX: I32 = 16
+const CL_FONT_W: U32 = 512
+const CL_FONT_H: U32 = 512
+const CL_THEME_DOC: Ptr = "{\"name\":\"light\",\"fg\":\"#1E1E24\",\"bg\":\"#EEEEEEff\",\"accent\":\"#3366CC\",\"border\":\"#888888\",\"pad\":[8,1,8,1],\"radius\":4,\"font_px\":16,\"line_px\":22,\"align\":\"start\",\"valign\":\"top\",\"overflow\":\"clip\",\"tones\":{\"text\":\"#1E1E24\",\"muted\":\"#7A7A7Aff\",\"danger\":\"#D32F2Fff\"}}" as Ptr
+
+let CL_OUT: Ptr = "/tmp/bsh_gui" as Ptr
+let CL_TTF: Ptr = 0 as Ptr
+let CL_ICONS: Ptr = 0 as Ptr
+let CL_THEME_FILE: Ptr = 0 as Ptr
+let CL_W: I32 = 320
+let CL_H: I32 = 240
+let CL_FONT_PTR: Ptr = 0 as Ptr
+let CL_BAKER: Ptr = 0 as Ptr
+let CL_FRAME_STYLE: Ptr = 0 as Ptr
+
+# ----------------------------------------------------------------
+# 工具
+# ----------------------------------------------------------------
+
+fn cl_errln(msg: Ptr) -> Void:
+    hub_fprintf(hub_stderr(), "%s\n" as Ptr, msg)
+
+# 有界倍增的行读取：一行超 4095 字节断成两行是 JSON 的灾难（agent README §3.7 同口径）
+fn cl_read_line(f: Ptr) -> Ptr:
+    when f == 0:
+        return 0 as Ptr
+    let cap: I32 = 1024
+    let buf: Ptr = ptr_calloc(cap as U64, 1)
+    when buf == 0:
+        return 0 as Ptr
+    let len: I32 = 0
+    let any: I32 = 0
+    loop:
+        let c: I32 = hub_getc(f)
+        when c < 0:
+            break
+        any = 1
+        when c == 10:
+            break
+        when len + 2 > cap:
+            let big: I32 = cap * 2
+            let nb: Ptr = ptr_calloc(big as U64, 1)
+            when nb == 0:
+                ptr_free(buf)
+                return 0 as Ptr
+            hub_memcpy(nb, buf, len as U64)
+            ptr_free(buf)
+            buf = nb
+            cap = big
+        ptr_write_u8(ptr_add(buf, len), c as U8)
+        len = len + 1
+    ptr_write_u8(ptr_add(buf, len), 0 as U8)
+    when any == 0:
+        return 0 as Ptr
+    return buf
+
+# --size WxH
+fn cl_parse_size(s: Ptr) -> Void:
+    when s == 0:
+        return
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c >= 48 && c <= 57:
+            w = w * 10 + (c - 48)
+            i = i + 1
+        else:
+            break
+    when i >= hub_strlen(s):
+        return
+    let sep: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+    when sep != 88 && sep != 120:          # 'X' 或 'x'
+        return
+    i = i + 1
+    let hgt: I32 = 0
+    loop:
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c >= 48 && c <= 57:
+            hgt = hgt * 10 + (c - 48)
+            i = i + 1
+        else:
+            break
+    when w > 0 && hgt > 0:
+        CL_W = w
+        CL_H = hgt
+    return
+
+# 把一棵 Widget 树里所有正文（Widget.text）烘焙进图集字体：画之前烤，缺墨的字形
+# 画出来是方块。烘焙按码点幂等（已登记的零消耗返回），每帧重跑一遍也安全。
+fn cl_bake_tree(bk: Ptr, node: Ptr) -> Void:
+    when bk == 0 || node == 0:
+        return
+    let txt: Ptr = (*(node as *Widget)).text
+    when txt != 0:
+        hub_font_bake_text(bk, txt, hub_strlen(txt))
+    cl_bake_tree(bk, widget_first_child(node))
+    cl_bake_tree(bk, widget_next(node))
+    return
+
+# 布局：`gui_win_apply` 只换树，**不**解盒（绘制只读盒，盒由布局落到树上）。
+# 规格表要走帧的 `l` 产（gui_frame_specs），而帧对象由窗口的暂存格复用、读它会清零，
+# 于是按同一份模型现铺一只只读帧头：header 认得出 + model 指向当前那一份，
+# 规格表与树同源同序（两者都是前序走出来的），排版结果与 server 写 `l` 时同解。
+# 返回布局句柄（绘制期间持有，绘制完由调用方 gui_layout_free）。
+fn cl_layout(win: Ptr, w: I32, h: I32) -> Ptr:
+    when win == 0 || w <= 0 || h <= 0:
+        return 0 as Ptr
+    let m: Ptr = gui_frame_model()
+    when m == 0:
+        return 0 as Ptr
+    let fr: Ptr = ptr_calloc(1 as U64, sizeof(GuiFrame) as U64)
+    when fr == 0:
+        return 0 as Ptr
+    let fv: GuiFrame = *(fr as *GuiFrame)
+    fv.header = hub_header_create(HUB_GUI_FRAME, sizeof(GuiFrame) as U32)
+    fv.model = m
+    *(fr as *GuiFrame) = fv
+    let cap: I32 = A2UI_NODE_MAX
+    let sp: Ptr = ptr_calloc(cap as U64, LAY_SPEC_SIZE as U64)
+    let n: I32 = 0
+    when sp != 0:
+        n = gui_frame_specs(fr, sp, cap)
+    ptr_free(fr)
+    when n <= 0 || sp == 0:
+        when sp != 0:
+            ptr_free(sp)
+        return 0 as Ptr
+    let lay_cell: Ptr = ptr_calloc(8, 1)
+    when lay_cell == 0:
+        ptr_free(sp)
+        return 0 as Ptr
+    let lrc: I32 = gui_layout_solve(gui_win_root(win), sp, n, w, h, lay_cell)
+    let lay: Ptr = ptr_read_ptr(lay_cell)
+    ptr_free(lay_cell)
+    ptr_free(sp)
+    when lrc != GUI_ERR_OK:
+        return 0 as Ptr
+    return lay
+
+# RGBA 面 → P6 二进制 PPM（hub_fwrite 才过得了二进制，hub_writefile 按 strlen 会截断）
+fn cl_ppmsave(path: Ptr, s: Ptr, w: I32, h: I32) -> I32:
+    let f: Ptr = hub_fopen(path, "wb" as Ptr)
+    when f == 0:
+        return -1
+    let hdr: Ptr = hub_format("P6\n%d %d\n255\n" as Ptr, w, h) as Ptr
+    hub_fwrite(hdr, 1 as U64, hub_strlen(hdr) as U64, f)
+    let px: Ptr = gui_surface_pixels(s)
+    let stride: I32 = w * 4
+    let row: Ptr = ptr_calloc((w as U64) * 3, 1)
+    when row == 0:
+        hub_fclose(f)
+        return -1
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let base: I32 = y * stride + x * 4
+            ptr_write_u8(ptr_add(row, x * 3), ptr_read_u8(ptr_add(px, base)))
+            ptr_write_u8(ptr_add(row, x * 3 + 1), ptr_read_u8(ptr_add(px, base + 1)))
+            ptr_write_u8(ptr_add(row, x * 3 + 2), ptr_read_u8(ptr_add(px, base + 2)))
+            x = x + 1
+        hub_fwrite(row, 1 as U64, (w * 3) as U64, f)
+        y = y + 1
+    ptr_free(row)
+    hub_fclose(f)
+    return 0
+
+# ----------------------------------------------------------------
+# 入口
+# ----------------------------------------------------------------
+
+fn main() -> I32:
+    let n: I32 = hub_argc()
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let arg: Ptr = hub_argv(i) as Ptr
+        when hub_str_eq(arg, "--out"):
+            i = i + 1
+            when i < n:
+                CL_OUT = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--ttf"):
+            i = i + 1
+            when i < n:
+                CL_TTF = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--icons"):
+            i = i + 1
+            when i < n:
+                CL_ICONS = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--theme"):
+            i = i + 1
+            when i < n:
+                CL_THEME_FILE = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--size"):
+            i = i + 1
+            when i < n:
+                cl_parse_size(hub_argv(i) as Ptr)
+        else when hub_str_eq(arg, "--help") || hub_str_eq(arg, "-h"):
+            hub_println("用法: bsclientgui [--out 输出目录] [--ttf 字体] [--icons 图集] [--theme 主题文档] [--size WxH]" as string)
+            hub_println("stdin 一行一帧 A2UI（ui_page_show 直出形状），需要重绘时渲染为 P6 PPM 落盘；" as string)
+            hub_println("帧统计以 JSON 一行收尾在 stdout" as string)
+            return 0
+        i = i + 1
+
+    when CL_TTF == 0:
+        CL_TTF = "resource/LXGWWenKai-Regular.ttf" as Ptr
+    when CL_ICONS == 0:
+        CL_ICONS = "resource/icons.json" as Ptr
+
+    let t: HubTtf = hub_ttf_load(CL_TTF)
+    when hub_ttf_ok(t) == 0:
+        hub_fprintf(hub_stderr(), "bsclientgui: 字体装载失败 %s\n" as Ptr, CL_TTF)
+        return 1
+    let rend: Ptr = hub_font_render_create(t as Ptr, FT_PX)
+    when rend == 0:
+        cl_errln("bsclientgui: 字体渲染器创建失败" as Ptr)
+        return 1
+    # 图集字体 + 烘焙器：HubFont 由渲染器按码点把字形烤进图集，画之前烤正文
+    let atlas: HubImage = hub_image_create(CL_FONT_W, CL_FONT_H, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let hf: HubFont = hub_font_create(atlas, FT_PX as U16, (FT_PX + 6) as U16)
+    CL_FONT_PTR = ptr_calloc(1 as U64, HUB_FONT_SIZE as U64)
+    when CL_FONT_PTR == 0:
+        cl_errln("bsclientgui: 字体载体分配失败" as Ptr)
+        return 1
+    *(CL_FONT_PTR as *HubFont) = hf
+    CL_BAKER = ptr_calloc(1 as U64, HUB_GLYPH_BAKER_SIZE as U64)
+    when CL_BAKER == 0:
+        cl_errln("bsclientgui: 烘焙器分配失败" as Ptr)
+        return 1
+    when hub_font_baker_create(CL_FONT_PTR, rend, CL_BAKER) != 0:
+        cl_errln("bsclientgui: 烘焙器装配失败（字体与渲染器须同尺）" as Ptr)
+        return 1
+
+    let store: Ptr = ptr_calloc(1 as U64, sizeof(GuiIconStore) as U64)
+    when gui_icon_load(CL_ICONS, store) != GUI_ERR_OK:
+        hub_fprintf(hub_stderr(), "bsclientgui: 图集装载失败 %s\n" as Ptr, CL_ICONS)
+        return 1
+    gui_icon_set_current(store)
+
+    when widget_ops_load() != GUI_ERR_OK:
+        cl_errln("bsclientgui: 控件表装载失败" as Ptr)
+        return 1
+    when gui_surface_install_draws() != GUI_ERR_OK:
+        cl_errln("bsclientgui: 绘制表安装失败" as Ptr)
+        return 1
+
+    let theme: Ptr = ptr_calloc(1 as U64, sizeof(GuiTheme) as U64)
+    when CL_THEME_FILE != 0:
+        let raw: Ptr = hub_readfile(CL_THEME_FILE) as Ptr
+        when raw == 0 || hub_strlen(raw) == 0:
+            hub_fprintf(hub_stderr(), "bsclientgui: 主题文档读不出 %s, 用内置默认\n" as Ptr, CL_THEME_FILE)
+            when gui_theme_parse(CL_THEME_DOC, theme) != GUI_ERR_OK:
+                cl_errln("bsclientgui: 内置主题解析失败" as Ptr)
+                return 1
+        else:
+            when gui_theme_parse(raw, theme) != GUI_ERR_OK:
+                hub_fprintf(hub_stderr(), "bsclientgui: 主题解析失败 %s, 用内置默认\n" as Ptr, CL_THEME_FILE)
+                gui_theme_parse(CL_THEME_DOC, theme)
+    else:
+        when gui_theme_parse(CL_THEME_DOC, theme) != GUI_ERR_OK:
+            cl_errln("bsclientgui: 内置主题解析失败" as Ptr)
+            return 1
+    when gui_theme_set_current(theme) != GUI_ERR_OK:
+        cl_errln("bsclientgui: 当前主题设置失败" as Ptr)
+        return 1
+
+    # 帧现场：字体 + **帧级默认样式**。后者不是锦上添花——`gui_style_for` 的口径是
+    # 「自带 > 帧级默认 > 无」，而十二件控件的 draw 槽第一道就判样式（无样式 -205）。
+    # 真实服务端帧（ui_page_show 直出）常常只在少数节点上写 `s`，其余节点靠这一格兜底；
+    # 不给帧默认样式，那棵树就整棵判「没样式」，画出来是空白。基线取当前主题。
+    CL_FRAME_STYLE = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+    when CL_FRAME_STYLE == 0:
+        cl_errln("bsclientgui: 帧默认样式分配失败" as Ptr)
+        return 1
+    when gui_theme_base(theme, CL_FRAME_STYLE) != GUI_ERR_OK:
+        cl_errln("bsclientgui: 主题基线铺开失败" as Ptr)
+        return 1
+    when gui_surface_set_frame(CL_FONT_PTR, CL_FRAME_STYLE) != GUI_ERR_OK:
+        cl_errln("bsclientgui: 帧字体/样式安装失败" as Ptr)
+        return 1
+
+    hub_mkdir(CL_OUT, 511 as U32)
+
+    let win: Ptr = gui_win_new()
+    when win == 0:
+        cl_errln("bsclientgui: 窗口创建失败" as Ptr)
+        return 1
+    let f: Ptr = hub_stdin()
+    let frames: I32 = 0
+    let rendered: I32 = 0
+    let stale: I32 = 0
+    let closed: I32 = 0
+    loop:
+        let line: Ptr = cl_read_line(f)
+        when line == 0:
+            break
+        let rc: I32 = gui_win_apply(win, line)
+        ptr_free(line)
+        frames = frames + 1
+        when rc == GUI_ERR_OK:
+            when gui_win_needs_draw(win) != 0:
+                gui_win_take_draw(win)
+                # 先解盒（gui_layout_solve 落盒到树上），再烤字形，再画：绘制只读盒
+                let lay: Ptr = cl_layout(win, CL_W, CL_H)
+                when lay == 0:
+                    hub_fprintf(hub_stderr(), "bsclientgui: 布局求解失败, 本帧不画\n" as Ptr)
+                else:
+                    let s: Ptr = gui_surface_create(CL_W, CL_H, 4, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+                    when s != 0:
+                        gui_surface_fill(s, hub_color_rgba(247 as U8, 246 as U8, 243 as U8, 255 as U8))
+                        cl_bake_tree(CL_BAKER, gui_win_root(win))
+                        # paint 回的是**画了几件**（正数）——不是 0/1 成败码（gui_paint_node 累加）
+                        let prc: I32 = gui_surface_paint(s, gui_win_root(win))
+                        when prc >= GUI_ERR_OK:
+                            let pg: Ptr = gui_win_page(win)
+                            when pg == 0:
+                                pg = "?" as Ptr
+                            let rev: U32 = gui_win_revision(win)
+                            let pathname: Ptr = hub_format("%s/p%s-r%u.ppm" as Ptr, CL_OUT, pg, rev) as Ptr
+                            when cl_ppmsave(pathname, s, CL_W, CL_H) == 0:
+                                rendered = rendered + 1
+                        gui_surface_free(s)
+                    gui_layout_free(lay)
+        else when rc == A2UI_ERR_REV_STALE:
+            stale = stale + 1
+        else when rc == GUI_ERR_CLOSED:
+            closed = 1
+            break
+        else:
+            hub_fprintf(hub_stderr(), "bsclientgui: 帧被拒 rc=%d\n" as Ptr, rc)
+
+    hub_fprintf(hub_stderr(), "bsclientgui: 帧=%d 渲染=%d 过期=%d 关闭=%d\n" as Ptr, frames, rendered, stale, closed)
+    hub_fprintf(hub_stdout(), "{\"frames\":%d,\"rendered\":%d,\"stale\":%d,\"closed\":%d}\n" as Ptr, frames, rendered, stale, closed)
+    gui_icon_free(store)
+    ptr_free(store)
+    hub_font_render_free(rend)
+    hub_ttf_free(t)
+    return 0

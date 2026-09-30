@@ -1,0 +1,741 @@
+# ================================================================
+# @title: GuiFrame — A2UI 帧解码与「解全成才建」的帧→控件树装配
+# @layer: L4-domain/gui
+# @category: gui
+# @description: 客户端唯一的接缝：一串 A2UI 帧文本 → 外壳四键（page/rev/tpl/tree）→ IR 树 → Widget 树。解全成才建（任何一格判负就整帧作废、旧树不动），rev 不比当前新即回正数 A2UI_ERR_REV_STALE 忽略整帧（不算故障），深度 >6 与节点 >512 与 256 KiB 超限各回专属码，未注册控件名 -202 整帧拒收，事件名不在词表 -208；帧里的 `l` 在这里解成 `gui_layout_solve` 读的前序规格表（`gui_frame_specs`），键名不在册 -226、档位名不在册 / `gap` 装不进 I16 各 -207、形状不符 -204，且 `l` 判在建树之前；A2UI_ERR_* 码族 -221..-226
+# @related: L4-domain/gui/gui_widget.bs, L4-domain/codec/document/json.bs, L2-structure/hub_ir.bs, L6-app/gui/gui_window.bs, ../../L6-app/gui/README.md
+# @ai_keywords: hub, gui, a2ui, 解帧, 帧契约, 热加载, rev, 整帧拒收, 专属错误码, json
+# @usage: gui_frame_parse(text, outGuiFrame) -> 0 收下 / 1 忽略 / 负 = 作废旧帧不动
+# @complexity: medium
+# ================================================================
+#
+# 三条判断：
+#
+# 1) **解帧≡解码**：帧文本直接交 L4 的 json 编解码器，客户端不另写一份 JSON 读法。
+#    两份解码器 = 两种「同一棵树」，agent 那边逐字节登记的帧在这里就会解出别的东西。
+# 2) **解全成才建**：一棵建到一半的树不许换掉 `root`（§十三 的突变靶）。中途任何一格
+#    判负，已建的子树就地释放、旧树原样留着——坏帧的后果是「这一帧没收到」，不是「界面碎了」。
+# 3) **`rev` 不比当前新不是错误**：过期推送是常态，回正数 1 让调用方计入「忽略」遥测。
+#    编成负码会让每一次乱序推送在日志里长得像故障，故障信号就此淹掉。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "gui_widget.bs"
+import "gui_layout.bs"
+import "gui_theme.bs"
+
+# ----------------------------------------------------------------
+# 一、A2UI_ERR_* 码族（-221..-229，gui/README §七）
+# ----------------------------------------------------------------
+
+const A2UI_ERR_PARSE    = -221                    # 帧文本不是合法 JSON
+const A2UI_ERR_VERSION  = -222                    # 帧协议版本位不符（服务端尚未发出该键，登记未启用）
+const A2UI_ERR_TOO_BIG  = -223                    # 超尺寸/超节点预算
+const A2UI_ERR_REV_STALE = 1                      # **正数**：rev 不比当前新 → 忽略整帧，不算故障
+const A2UI_ERR_DEPTH    = -225                    # 展开深度越限
+const A2UI_ERR_STYLEKEY = -227                    # `s` 里有不在册的样式键（与 -226 那半同一条判据）
+
+const A2UI_FRAME_MAX: I32 = 262144                # 256 KiB（与 agent 侧 ui_page 同一数）
+const A2UI_DEPTH_MAX: I32 = 6                     # 与 TPL_DEPTH_MAX 同一数，两族各判一次
+const A2UI_NODE_MAX: I32 = 512                    # 一棵树的节点预算（超限是畸形树，不是大界面）
+
+# 事件词表的客户端镜像：服务端那份在 ui_template.bs 的 G_UI_EVENTS。
+# 两份必须同集，由门禁 agent_ui_page_roundtrip 逐名判（不一致 = agent 绑了客户端不认的事件名）
+view A2uiEventBit:
+    name: Ptr @ 0
+    bit:  U32 @ 8
+
+let G_A2UI_EVENTS: [A2uiEventBit; _] = [
+    A2uiEventBit { name: "click" as Ptr, bit: 1 },
+    A2uiEventBit { name: "submit" as Ptr, bit: 2 },
+    A2uiEventBit { name: "pick" as Ptr, bit: 4 },
+    A2uiEventBit { name: "cancel" as Ptr, bit: 8 },
+    A2uiEventBit { name: "page_next" as Ptr, bit: 16 }
+]
+
+# 装配状态（HUB_GUI_FRAME = 1302，SIZE 80）：一次帧的完整交付物
+view GuiFrame:
+    header:   HubHeader @ 0
+    root:     Ptr @ 32                            # -> Widget（解全成才非 0）
+    page:     Ptr @ 40                            # 页标识：客户端原样带回，不参与任何判定
+    tpl:      Ptr @ 48                            # 来源模板 id@version（诊断用）
+    model:    Ptr @ 56                            # 这份帧的 IR 模型（树的文本从它借，故同寿命）
+    rev:      U32 @ 64
+    nodes:    I32 @ 68
+    text_len: I32 @ 72
+    reserved: U32 @ 76
+
+# 树的文本借自这份模型，所以模型也进程唯一——客户端只有一棵树（§5.7），
+# 「当前树背后的那份 IR」跟着树一起换，不在每个窗口里各存一份
+let G_A2UI_MODEL: Ptr = 0 as Ptr
+let G_A2UI_ERR: I32 = 0                           # 递归里带不出多个值，码放这里
+
+# ----------------------------------------------------------------
+# 二、外壳四键
+# ----------------------------------------------------------------
+
+# MAP 里取一个文本键；键不在、或不是文本，一律 0（调用方据此出专属码，不猜默认值）
+fn a2ui_text_of(a: Ptr, h: U64, key: Ptr) -> Ptr:
+    when h == 0 as U64:
+        return 0 as Ptr
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, v) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, v)
+
+fn a2ui_int_of(a: Ptr, h: U64, key: Ptr, out: Ptr) -> I32:
+    when h == 0 as U64:
+        return GUI_ERR_FRAME
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return GUI_ERR_FRAME
+    when ir_kind(a, v) != IR_KIND_INT:
+        return GUI_ERR_FRAME
+    *(out as *I32) = ir_int_of(a, v) as I32
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 三、递归建树：0 恒等于失败，失败原因是哪一个判负记在 G_A2UI_ERR
+# ----------------------------------------------------------------
+
+# 事件词表的三个读口：门禁要拿这份与服务端那份逐名比（两表各一行差异都要出声）
+fn a2ui_evt_n() -> I32:
+    return countof(G_A2UI_EVENTS)
+
+fn a2ui_evt_name(i: I32) -> Ptr:
+    when i < 0 || i >= countof(G_A2UI_EVENTS):
+        return 0 as Ptr
+    return (*(ptr_add(G_A2UI_EVENTS as Ptr, i * sizeof(A2uiEventBit)) as *A2uiEventBit)).name
+
+fn a2ui_evt_bit(name: Ptr) -> U32:
+    return a2ui_bit_of(name)
+
+fn a2ui_bit_of(name: Ptr) -> U32:
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_A2UI_EVENTS):
+            break
+        when hub_str_eq((*(ptr_add(G_A2UI_EVENTS as Ptr, i * sizeof(A2uiEventBit)) as *A2uiEventBit)).name, name) == true:
+            return (*(ptr_add(G_A2UI_EVENTS as Ptr, i * sizeof(A2uiEventBit)) as *A2uiEventBit)).bit
+        i = i + 1
+    return 0 as U32
+
+fn a2ui_bind_evts(a: Ptr, xh: U64, w: Ptr) -> I32:
+    let i: I32 = 0
+    let mask: U32 = 0
+    loop:
+        when i >= countof(G_A2UI_EVENTS):
+            break
+        let row: Ptr = ptr_add(G_A2UI_EVENTS as Ptr, i * sizeof(A2uiEventBit))
+        let nm: Ptr = (*(row as *A2uiEventBit)).name
+        when ir_map_find(a, xh, nm) != 0 as U64:
+            mask = mask | (*(row as *A2uiEventBit)).bit
+        i = i + 1
+    # x 表里的键只能来自这五名：自造事件名会让客户端静默不响应（服务端 -236 的同一条判据）
+    let kids: I32 = ir_child_count(a, xh) as I32
+    when kids != a2ui_bit_count(a, xh) as I32:
+        return GUI_ERR_EVENT
+    let v: Widget = *(w as *Widget)
+    v.event_mask = mask
+    *(w as *Widget) = v
+    when mask == 0 && kids > 0:
+        return GUI_ERR_EVENT
+    return GUI_ERR_OK
+
+# x 表里被词表认下的键数（与子代数不等 = 有名不在册）
+fn a2ui_bit_count(a: Ptr, xh: U64) -> U32:
+    let n: U32 = 0
+    let i: I32 = 0
+    let kids: I32 = ir_child_count(a, xh) as I32
+    loop:
+        when i >= kids:
+            break
+        let p: U64 = ir_child_at(a, xh, i)
+        let kk: U64 = ir_child_at(a, p, 0)
+        when kk != 0 as U64:
+            when a2ui_bit_of(ir_text_of(a, kk)) != 0:
+                n = n + 1 as U32
+        i = i + 1
+    return n
+
+# `s` 的键名单不在册：**名单只有一份，在 `gui_theme` 的词表里**。
+# 这里再列一遍就是第二份真相 —— 下一次给主题加一格样式，改了词表忘了改这里，
+# 后果是那一格永远 -227，而它看起来像「帧写错了」
+fn a2ui_style_known(name: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= gui_theme_style_key_n():
+            break
+        when hub_str_eq(gui_theme_style_key_at(i), name) == true:
+            return 1
+        i = i + 1
+    return 0
+
+# 一个节点的 `s` → 挂到 `w` 上（树持有）。回 0 才动过 `w`，任何一条判负都不留样式。
+fn a2ui_style(a: Ptr, sh: U64, w: Ptr) -> I32:
+    when ir_kind(a, sh) != IR_KIND_MAP:
+        return GUI_ERR_SHAPE
+    let kids: I32 = ir_child_count(a, sh) as I32
+    let i: I32 = 0
+    loop:
+        when i >= kids:
+            break
+        let p: U64 = ir_child_at(a, sh, i)
+        let kh: U64 = ir_child_at(a, p, 0)
+        when kh == 0 as U64:
+            return GUI_ERR_SHAPE
+        when a2ui_style_known(ir_text_of(a, kh)) == 0:
+            return A2UI_ERR_STYLEKEY
+        i = i + 1
+    let cur: Ptr = gui_theme_current()
+    when cur == 0:
+        return GUI_ERR_THEME
+    let sty: Ptr = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+    when sty == 0:
+        return GUI_ERR_NOMEM
+    let rc: I32 = gui_theme_style_of(cur, a, sh, sty)
+    when rc != GUI_ERR_OK:
+        ptr_free(sty)
+        return rc
+    rc = widget_set_style(w, sty, 1)
+    when rc != GUI_ERR_OK:
+        ptr_free(sty)
+    return rc
+
+fn a2ui_build(a: Ptr, h: U64, depth: I32, budget: Ptr) -> Ptr:
+    when depth > A2UI_DEPTH_MAX:
+        G_A2UI_ERR = A2UI_ERR_DEPTH
+        return 0 as Ptr
+    when *(budget as *I32) <= 0:
+        G_A2UI_ERR = A2UI_ERR_TOO_BIG
+        return 0 as Ptr
+    *(budget as *I32) = *(budget as *I32) - 1
+    when ir_kind(a, h) != IR_KIND_MAP:
+        G_A2UI_ERR = GUI_ERR_SHAPE
+        return 0 as Ptr
+    let kind: Ptr = a2ui_text_of(a, h, "t" as Ptr)
+    when kind == 0:
+        G_A2UI_ERR = GUI_ERR_SHAPE
+        return 0 as Ptr
+    let ops: Ptr = widget_find_ops_by_name(kind)
+    when ops == 0:
+        G_A2UI_ERR = GUI_ERR_KIND
+        return 0 as Ptr
+    let nid: Ptr = a2ui_text_of(a, h, "i" as Ptr)
+    when nid == 0 || hub_strlen(nid) == 0:
+        G_A2UI_ERR = GUI_ERR_NODEID
+        return 0 as Ptr
+    let w: Ptr = widget_new(widget_row_kind(ops), nid)
+    when w == 0:
+        G_A2UI_ERR = GUI_ERR_KIND
+        return 0 as Ptr
+    let v: Widget = *(w as *Widget)
+    # v 只认两种形状：文本进 text（借用），整数进 value；浮点/布尔是「形状与 kind 不符」
+    let val: U64 = ir_map_find(a, h, "v" as Ptr)
+    when val != 0 as U64:
+        when ir_kind(a, val) == IR_KIND_TEXT:
+            v.text = ir_text_of(a, val)
+        else:
+            when ir_kind(a, val) == IR_KIND_INT:
+                v.value = ir_int_of(a, val)
+            else:
+                G_A2UI_ERR = GUI_ERR_SHAPE
+                widget_free(w)
+                return 0 as Ptr
+    *(w as *Widget) = v
+    let x: U64 = ir_map_find(a, h, "x" as Ptr)
+    when x != 0 as U64:
+        when ir_kind(a, x) != IR_KIND_MAP:
+            G_A2UI_ERR = GUI_ERR_SHAPE
+            widget_free(w)
+            return 0 as Ptr
+        G_A2UI_ERR = a2ui_bind_evts(a, x, w)
+        when G_A2UI_ERR != GUI_ERR_OK:
+            widget_free(w)
+            return 0 as Ptr
+    # `s`：这一格的样式在**当前主题的基线之上**覆盖什么。读法与判点全在 `gui_theme`
+    # （一张词表、一条覆盖腿，与装载主题时同一条），本层只做帧层独有的三件事：
+    #   ⑴ 键名闭集 —— 自造的键会被静默丢掉，画出一张「我明明写了字号」的界面（-227）
+    #   ⑵ 归属 —— 解出来那一份由这棵树持有，作废与换树时跟着树走（`widget_free`）
+    #   ⑶ 没有当前主题就出声 —— 无基线的「覆盖」只能落到全零，那是一片黑底黑字
+    let sh: U64 = ir_map_find(a, h, "s" as Ptr)
+    when sh != 0 as U64:
+        let src: I32 = a2ui_style(a, sh, w)
+        when src != GUI_ERR_OK:
+            G_A2UI_ERR = src
+            widget_free(w)
+            return 0 as Ptr
+    let kids: U64 = ir_map_find(a, h, "k" as Ptr)
+    when kids != 0 as U64:
+        when ir_kind(a, kids) != IR_KIND_SEQ:
+            G_A2UI_ERR = GUI_ERR_SHAPE
+            widget_free(w)
+            return 0 as Ptr
+        # 非容器带子链 = 形状与 kind 不符：让 label 长出孩子，排版层会替它「代劳」下发子盒，
+        # 于是同一棵畸形树在两处各自成立（§5.6 那张表的容器列就是这一判的凭据）
+        when widget_kind_is_container(widget_row_kind(ops)) == false:
+            G_A2UI_ERR = GUI_ERR_SHAPE
+            widget_free(w)
+            return 0 as Ptr
+        let i: I32 = 0
+        let n: I32 = ir_child_count(a, kids) as I32
+        loop:
+            when i >= n:
+                break
+            let c: Ptr = a2ui_build(a, ir_child_at(a, kids, i), depth + 1, budget)
+            when c == 0:
+                # 子建坏 = 整棵作废：就地释放已建部分，绝不上交半棵树
+                widget_tree_free(w)
+                return 0 as Ptr
+            when widget_append_child(w, c) != GUI_ERR_OK:
+                widget_tree_free(w)
+                G_A2UI_ERR = GUI_ERR_SHAPE
+                return 0 as Ptr
+            i = i + 1
+    G_A2UI_ERR = GUI_ERR_OK
+    return w
+
+# ----------------------------------------------------------------
+# 四、两次调用：head 判外壳、build 建整树
+#
+# 为什么拆：`rev` 判定要在建任何控件之前发生。过期推送是常态（乱序、重放），
+# 一次解帧就 allocate 512 个 widget 再丢掉，等于让「没收到」比「收到」更贵。
+# head 只解码 + 判外壳；build 才建树。中间放弃就 discard，一个 widget 也不建。
+#
+# 与 json_decode 同一条限制：模块级游标，一次只处理一帧（客户端本就只有一棵树，§5.7）。
+# ----------------------------------------------------------------
+
+let G_A2UI_HEAD_A: Ptr = 0 as Ptr           # 以下五格是 head 的现场，build 读它们
+let G_A2UI_HEAD_MODEL: Ptr = 0 as Ptr
+let G_A2UI_HEAD_ROOT: U64 = 0 as U64
+let G_A2UI_HEAD_TREE: U64 = 0 as U64
+let G_A2UI_HEAD_PAGE: Ptr = 0 as Ptr
+let G_A2UI_HEAD_TPL: Ptr = 0 as Ptr
+let G_A2UI_HEAD_REV: U32 = 0
+let G_A2UI_HEAD_LEN: I32 = 0
+
+# head：解码 + 外壳四键判全。成功即把现场留下（等 build），失败就地还掉模型、现场清零。
+fn gui_frame_head(text: Ptr) -> I32:
+    # 上一帧若只 head 没 build（调用方放弃了），那份模型没交付给任何树，这里收掉
+    when G_A2UI_HEAD_MODEL != 0 && G_A2UI_HEAD_MODEL != G_A2UI_MODEL:
+        ir_model_free(G_A2UI_HEAD_MODEL)
+    gui_frame_discard()
+    when text == 0:
+        return GUI_ERR_ARG
+    let n: I32 = hub_strlen(text)
+    when n <= 0 || n > A2UI_FRAME_MAX:
+        return A2UI_ERR_TOO_BIG
+    let model: Ptr = json_decode(text, n)
+    when model == 0:
+        return A2UI_ERR_PARSE
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when a == 0 || root == 0 as U64 || ir_kind(a, root) != IR_KIND_MAP:
+        ir_model_free(model)
+        return A2UI_ERR_PARSE
+    let page: Ptr = a2ui_text_of(a, root, "page" as Ptr)
+    when page == 0 || hub_strlen(page) == 0:
+        ir_model_free(model)
+        return GUI_ERR_FRAME
+    # `a2ui_int_of` 的 `out` 是 `I32` 出参 → 堆 out 单元（§17.4-4）：
+    # 栈上 `I32` 的地址在 §7.6a 之后已无拼法（`rev as Ptr` 是被 §3.5.2
+    # 规则 4 禁止的整数→指针，给的是值 0 → 编译零诊断、运行期往空地址写，
+    # bug.md §92.15）。
+    let rev_cell: Ptr = ptr_calloc(4, 1)
+    let rev_rc: I32 = a2ui_int_of(a, root, "rev" as Ptr, rev_cell)
+    let rev: I32 = ptr_read_i32(rev_cell)
+    ptr_free(rev_cell)
+    when rev_rc != GUI_ERR_OK:
+        ir_model_free(model)
+        return GUI_ERR_FRAME
+    when rev < 0:
+        ir_model_free(model)
+        return GUI_ERR_FRAME
+    let tree: U64 = ir_map_find(a, root, "tree" as Ptr)
+    when tree == 0 as U64 || ir_kind(a, tree) != IR_KIND_MAP:
+        ir_model_free(model)
+        return GUI_ERR_FRAME
+    # 帧点名的主题必须是当前那一篇。名字对不上就整帧不收：热加载换主题与换树是两次推送，
+    # 「按 light 的基线画一篇说是 dark 的帧」在这种乱序里一定会发生，而它画出来一切正常
+    let th: U64 = ir_map_find(a, root, "theme" as Ptr)
+    when th != 0 as U64:
+        when ir_kind(a, th) != IR_KIND_TEXT:
+            ir_model_free(model)
+            return GUI_ERR_SHAPE
+        let cur: Ptr = gui_theme_current()
+        when cur == 0:
+            ir_model_free(model)
+            return GUI_ERR_THEME
+        let tn: Ptr = gui_theme_name(cur)
+        when tn == 0 || hub_str_eq(tn, ir_text_of(a, th)) == false:
+            ir_model_free(model)
+            return GUI_ERR_THEME
+    G_A2UI_HEAD_A = a
+    G_A2UI_HEAD_MODEL = model
+    G_A2UI_HEAD_ROOT = root
+    G_A2UI_HEAD_TREE = tree
+    G_A2UI_HEAD_PAGE = page
+    G_A2UI_HEAD_TPL = a2ui_text_of(a, root, "tpl" as Ptr)
+    G_A2UI_HEAD_REV = rev as U32
+    G_A2UI_HEAD_LEN = n
+    return GUI_ERR_OK
+
+fn gui_frame_rev() -> U32:
+    return G_A2UI_HEAD_REV
+
+fn gui_frame_page() -> Ptr:
+    return G_A2UI_HEAD_PAGE
+
+# 放弃 head 现场。**不**释放模型——模型要么已被 build 交付（归当前树所有），
+# 要么本来就还没建起来（head 失败路径自己 free）。这里只清游标。
+fn gui_frame_discard() -> Void:
+    G_A2UI_HEAD_A = 0 as Ptr
+    G_A2UI_HEAD_MODEL = 0 as Ptr
+    G_A2UI_HEAD_ROOT = 0 as U64
+    G_A2UI_HEAD_TREE = 0 as U64
+    G_A2UI_HEAD_PAGE = 0 as Ptr
+    G_A2UI_HEAD_TPL = 0 as Ptr
+    G_A2UI_HEAD_REV = 0 as U32
+    G_A2UI_HEAD_LEN = 0
+
+# build：把 head 的现场建成一棵完整树，填进 out。
+# out 是调用方自备的一块 GuiFrame 大小、内容全零的内存（不是 8 字节 out 单元）：
+# 建树失败一个字节都不写，所以「out 仍全零」就是失败现场。
+fn gui_frame_build(out: Ptr) -> I32:
+    when out == 0:
+        return GUI_ERR_ARG
+    when G_A2UI_HEAD_MODEL == 0:
+        return GUI_ERR_FRAME
+    let budget: I32 = A2UI_NODE_MAX
+    G_A2UI_ERR = GUI_ERR_OK
+    # `l` 判在建树**之前**：连排版意图都解不开的帧，没有一棵树值得先建再扔。
+    # 这一先后的可见后果是「树形也坏、`l` 也坏」的帧报 -207/-226 而不是 -204，门禁里钉死。
+    let lrc: I32 = a2ui_lay_check(G_A2UI_HEAD_A, G_A2UI_HEAD_TREE)
+    when lrc != GUI_ERR_OK:
+        G_A2UI_ERR = lrc
+        return lrc
+    # `budget` 是**递减的 in/out 预算**（`a2ui_build` 每层 `*(budget) -= 1`），
+    # 初值 `A2UI_NODE_MAX` 必须**写进单元** —— calloc 归零给的是 0，
+    # 那样第一次判 `*(budget) <= 0` 就成立，整帧直接判「太大」。
+    let budget_cell: Ptr = ptr_calloc(4, 1)
+    ptr_write_i32(budget_cell, A2UI_NODE_MAX)
+    let w: Ptr = a2ui_build(G_A2UI_HEAD_A, G_A2UI_HEAD_TREE, 1, budget_cell)
+    when w == 0:
+        return G_A2UI_ERR
+    # 解到这一步才算「解全成」：下面是纯赋值，不会再有中途失败留下半棵树
+    let f: GuiFrame = *(out as *GuiFrame)
+    f.header = hub_header_create(HUB_GUI_FRAME, sizeof(GuiFrame) as U32)
+    f.root = w
+    f.page = G_A2UI_HEAD_PAGE
+    f.tpl = G_A2UI_HEAD_TPL
+    f.model = G_A2UI_HEAD_MODEL
+    f.rev = G_A2UI_HEAD_REV
+    f.nodes = widget_tree_count(w)
+    f.text_len = G_A2UI_HEAD_LEN
+    *(out as *GuiFrame) = f
+    # 树的文本借自这份模型，两者同生同死：交付即把「当前模型」换成它，游标清空
+    G_A2UI_MODEL = G_A2UI_HEAD_MODEL
+    gui_frame_discard()
+    return GUI_ERR_OK
+
+# 一次调用拿全（判外壳 + 建树，中间不给放弃的机会）。给「不必分两步」的调用方与门禁用。
+fn gui_frame_parse(text: Ptr, out: Ptr) -> I32:
+    let rc: I32 = gui_frame_head(text)
+    when rc != GUI_ERR_OK:
+        return rc
+    return gui_frame_build(out)
+
+# 当前树背后那份模型（0 = 还没有任何树被收下）
+fn gui_frame_model() -> Ptr:
+    return G_A2UI_MODEL
+
+# 换树之后回收上一份模型：只认「当前交付的那份」，绝不 free 还没交付的 head 现场
+fn gui_frame_free_model(model: Ptr) -> Void:
+    when model == 0 || model == G_A2UI_MODEL:
+        return
+    ir_model_free(model)
+
+# 树整个没了（关窗）之后放掉当前模型：上一条判据在此不适用——没有树就没有读者，
+# 但「当前」这一格必须跟着清，否则下一次解帧会拿着一份已释放的模型当对比基准
+fn gui_frame_release_model() -> Void:
+    when G_A2UI_MODEL == 0:
+        return
+    ir_model_free(G_A2UI_MODEL)
+    G_A2UI_MODEL = 0 as Ptr
+
+# ----------------------------------------------------------------
+# 七、`l` 档 → 布局规格表
+#
+# 一帧里的 `l` 说的是一件事：这个节点怎么排、它在父亲那里占多大。`gui_layout` 要的是
+# 一张按**前序**走的规格表，一个节点一行。这一节把两者接上，三条判断：
+#   ⑴ **表不是第二份真相**。解完帧之后，树的真相在那一份模型里（`GuiFrame.model` 与树同寿命），
+#      所以要表就现走一遍模型、现取。把行存进 `GuiFrame` 的那一刻起就有两格「谁先谁后」，
+#      热加载换树时先换哪一格没人说 —— 而这两格一旦漂开，布局就跟着漂。
+#   ⑵ **档位名只在这里解**（与 §六 那句「主题的解析只发生在解帧一处」同一条纪律）：
+#      `dir`/`align`/`grow` 三个名字各一张表，查不到就是 `GUI_ERR_LAYOUT`（-207）。
+#      数值档（`gap`/`basis`/`cross`）**不判正负** —— 闭集与范围的唯一判点在
+#      `lay_spec_ok`，这里再判一次就是两个产地，两处会各说一套。
+#      这里只判一件 `gui_layout` 判不到的事：**装不装得进那一格**。`gap` 是 I16，
+#      65536 静默绕回 0 会画出一张「间距没了」的界面；越界回 -207，不绕。
+#   ⑶ **`l` 判在交付之前**。解全成才建是这一层的命，`l` 写坏了的帧不许留下一棵「结构对但排不出」
+#      的树：`gui_frame_build` 在交付前用同一条腿空跑一遍（`wr=0`，只判不写）。
+#      空跑与出表走的是同一个 `a2ui_lay_walk`，不存在「校验过了但出表时另一套规则」。
+# 缺席的 `l` = 全零行。全零**就是**默认档（`LAY_DIR_V`/`GUI_ALIGN_START`/`LAY_GROW_FIX` 都是 0），
+# 不是「没设」——`basis=0` 意味着这一格在父亲主轴上占 0，于是一棵谁都不写 `l` 的树会**塌平**。
+# 这是显式的后果，不是缺口：本层不猜「一个 label 该多高」（那是 `measure`，`grow=fit` 的 -242）。
+# 一条已知分不出是谁判的靶：`a2ui_lay_walk` 开头那句限深
+# （`when depth > A2UI_DEPTH_MAX: return A2UI_ERR_DEPTH`）删掉，门禁照样绿 ——
+# 深帧的 -225 由 `a2ui_build` 那一半说出来，**两条同值**，输出里没有「谁先出声」。
+# 只删这一条 = 存活；两条一起删才 -225 消失（实测）。留着它不是因为有人能点名，是因为
+# `json_decode` 自己不限深，而这条腿跑在交付之前 —— 删掉它，深帧先在空跑里递归下去。
+# （先前这里指的是「第 403 行那条腿上的 A2UI_ERR_DEPTH」：而第 403 行是 `gui_frame_build`
+# 的函数头，限深真正住的地方在下面 `a2ui_lay_walk` 的头两行；再加上本仓库的「§NNN」
+# 一律指 bug.md 的节，于是那句话既指不到行、也指不到节 —— 改成一个读不出对象的行号
+# 与改成一个读不出对象的节号，是同一种错。现在把那句话整句引在下面，不带任何编号。）
+# ----------------------------------------------------------------
+
+const A2UI_ERR_LAYKEY = -226                       # `l` 里有不在册的键（与 -208 事件名同一条判据的另一半）
+
+view A2uiLayName:
+    name: Ptr @ 0
+    val:  I32 @ 8
+
+let G_A2UI_DIR: [A2uiLayName; _] = [
+    A2uiLayName { name: "v" as Ptr, val: 0 },
+    A2uiLayName { name: "h" as Ptr, val: 1 }
+]
+
+let G_A2UI_ALIGN: [A2uiLayName; _] = [
+    A2uiLayName { name: "start" as Ptr, val: 0 },
+    A2uiLayName { name: "center" as Ptr, val: 1 },
+    A2uiLayName { name: "end" as Ptr, val: 2 }
+]
+
+let G_A2UI_GROW: [A2uiLayName; _] = [
+    A2uiLayName { name: "fix" as Ptr, val: 0 },
+    A2uiLayName { name: "fill" as Ptr, val: 1 },
+    A2uiLayName { name: "fit" as Ptr, val: 2 }
+]
+
+# 在册的六个键。val 在这里只是「第几档」的占位，查名字用同一张表 —— 
+# 键名单与解析表分成两份，就是下一次「加了 `basis` 忘了认 `basis`」的产地
+let G_A2UI_LAYKEYS: [A2uiLayName; _] = [
+    A2uiLayName { name: "dir" as Ptr, val: 0 },
+    A2uiLayName { name: "align" as Ptr, val: 1 },
+    A2uiLayName { name: "grow" as Ptr, val: 2 },
+    A2uiLayName { name: "gap" as Ptr, val: 3 },
+    A2uiLayName { name: "basis" as Ptr, val: 4 },
+    A2uiLayName { name: "cross" as Ptr, val: 5 }
+]
+
+fn a2ui_lay_name_at(tbl: Ptr, n: I32, i: I32) -> Ptr:
+    when i < 0 || i >= n:
+        return 0 as Ptr
+    return (*(ptr_add(tbl, i * sizeof(A2uiLayName)) as *A2uiLayName)).name
+
+fn a2ui_lay_known(name: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_A2UI_LAYKEYS):
+            break
+        when hub_str_eq((*(ptr_add(G_A2UI_LAYKEYS as Ptr, i * sizeof(A2uiLayName)) as *A2uiLayName)).name, name) == true:
+            return 1
+        i = i + 1
+    return 0
+
+# 名字档：查得到写 *out 回 0；查不到回 -207（*out 不动）
+fn a2ui_lay_val(tbl: Ptr, n: I32, s: Ptr, out: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_str_eq((*(ptr_add(tbl, i * sizeof(A2uiLayName)) as *A2uiLayName)).name, s) == true:
+            *(out as *I32) = (*(ptr_add(tbl, i * sizeof(A2uiLayName)) as *A2uiLayName)).val
+            return GUI_ERR_OK
+        i = i + 1
+    return GUI_ERR_LAYOUT
+
+# 文本档一格：键缺席取 dflt；不是文本 -204；名字不在册 -207
+fn a2ui_lay_text(a: Ptr, lh: U64, key: Ptr, tbl: Ptr, n: I32, dflt: I32, out: Ptr) -> I32:
+    let v: U64 = ir_map_find(a, lh, key)
+    when v == 0 as U64:
+        *(out as *I32) = dflt
+        return GUI_ERR_OK
+    when ir_kind(a, v) != IR_KIND_TEXT:
+        return GUI_ERR_SHAPE
+    return a2ui_lay_val(tbl, n, ir_text_of(a, v), out)
+
+# 整数档一格。`wide=0` 是 I16 那一格（gap），`wide=1` 是 I32（basis/cross）：
+# 只判装得进装不进，**不判正负**（负数由 `lay_spec_ok` 出 -207，判点只有一个）
+fn a2ui_lay_int(a: Ptr, lh: U64, key: Ptr, wide: I32, dflt: I32, out: Ptr) -> I32:
+    let v: U64 = ir_map_find(a, lh, key)
+    when v == 0 as U64:
+        *(out as *I32) = dflt
+        return GUI_ERR_OK
+    when ir_kind(a, v) != IR_KIND_INT:
+        return GUI_ERR_SHAPE
+    let x: I64 = ir_int_of(a, v)
+    when wide == 0:
+        when x < -32768 || x > 32767:
+            return GUI_ERR_LAYOUT
+    else:
+        when x < -2147483648 || x > 2147483647:
+            return GUI_ERR_LAYOUT
+    *(out as *I32) = x as I32
+    return GUI_ERR_OK
+
+# 一个节点的 `l` → 一行。out 为 0 = 空跑（只判不写）
+fn a2ui_lay_row(a: Ptr, h: U64, out: Ptr) -> I32:
+    # 六个布局值在**函数级**声明：它们要跨到下面的 `when out != 0:` 块里用
+    # （`s.dir = dir as U8`），所以不能只在内层 `when lh != 0:` 块里声明。
+    # 初值 0 与原来一致；块内会用堆 out 单元读回的值**覆盖**它们。
+    let dir: I32 = 0
+    let align: I32 = 0
+    let grow: I32 = 0
+    let gap: I32 = 0
+    let basis: I32 = 0
+    let cross: I32 = 0
+    let lh: U64 = ir_map_find(a, h, "l" as Ptr)
+    when lh != 0 as U64:
+        when ir_kind(a, lh) != IR_KIND_MAP:
+            return GUI_ERR_SHAPE
+        # 键名只能来自那六个：自造的 `pad`/`margin` 会被静默丢掉，画出一张「间距怎么没了」的界面
+        let kids: I32 = ir_child_count(a, lh) as I32
+        let i: I32 = 0
+        loop:
+            when i >= kids:
+                break
+            let p: U64 = ir_child_at(a, lh, i)
+            let kh: U64 = ir_child_at(a, p, 0)
+            when kh == 0 as U64:
+                return GUI_ERR_SHAPE
+            when a2ui_lay_known(ir_text_of(a, kh)) == 0:
+                return A2UI_ERR_LAYKEY
+            i = i + 1
+        # 六个出参都是 `I32` → 堆 out 单元（§17.4-4）。
+        # `G_A2UI_DIR`/`ALIGN`/`GROW` 是**模块级数组**（词表），`X as Ptr`
+        # 与旧的 `&X as Ptr` 等价（实测读出的元素与字面量一致，§92.29），
+        # 属合法替换 —— 要堆单元的只是 `out` 那六个。
+        let dir_cell: Ptr = ptr_calloc(4, 1)
+        let align_cell: Ptr = ptr_calloc(4, 1)
+        let grow_cell: Ptr = ptr_calloc(4, 1)
+        let gap_cell: Ptr = ptr_calloc(4, 1)
+        let basis_cell: Ptr = ptr_calloc(4, 1)
+        let cross_cell: Ptr = ptr_calloc(4, 1)
+        let rc: I32 = a2ui_lay_text(a, lh, "dir" as Ptr, G_A2UI_DIR as Ptr, countof(G_A2UI_DIR), 0, dir_cell)
+        when rc == GUI_ERR_OK:
+            rc = a2ui_lay_text(a, lh, "align" as Ptr, G_A2UI_ALIGN as Ptr, countof(G_A2UI_ALIGN), 0, align_cell)
+        when rc == GUI_ERR_OK:
+            rc = a2ui_lay_text(a, lh, "grow" as Ptr, G_A2UI_GROW as Ptr, countof(G_A2UI_GROW), 0, grow_cell)
+        when rc == GUI_ERR_OK:
+            rc = a2ui_lay_int(a, lh, "gap" as Ptr, 0, 0, gap_cell)
+        when rc == GUI_ERR_OK:
+            rc = a2ui_lay_int(a, lh, "basis" as Ptr, 1, 0, basis_cell)
+        when rc == GUI_ERR_OK:
+            rc = a2ui_lay_int(a, lh, "cross" as Ptr, 1, 0, cross_cell)
+        dir = ptr_read_i32(dir_cell)
+        align = ptr_read_i32(align_cell)
+        grow = ptr_read_i32(grow_cell)
+        gap = ptr_read_i32(gap_cell)
+        basis = ptr_read_i32(basis_cell)
+        cross = ptr_read_i32(cross_cell)
+        ptr_free(dir_cell)
+        ptr_free(align_cell)
+        ptr_free(grow_cell)
+        ptr_free(gap_cell)
+        ptr_free(basis_cell)
+        ptr_free(cross_cell)
+        when rc != GUI_ERR_OK:
+            return rc
+    when out != 0:
+        let s: GuiLayoutSpec
+        s.dir = dir as U8
+        s.align = align as U8
+        s.grow = grow as U8
+        s.reserved0 = 0 as U8
+        s.gap = gap as I16
+        s.reserved1 = 0 as U16
+        s.basis = basis
+        s.cross = cross
+        *(out as *GuiLayoutSpec) = s
+    return GUI_ERR_OK
+
+# 前序走一遍：self 一行，然后按 `k` 的文档序走子链 —— 与 a2ui_build 同一条序，
+# 于是「第 i 行」与「前序第 i 个节点」不会各漂一次（这一判的可见产物由调用方钉：
+# 行数与 `widget_tree_count` 不等，`gui_layout_solve` 自己会出声）
+fn a2ui_lay_walk(a: Ptr, h: U64, depth: I32, out: Ptr, idx: Ptr, cap: I32) -> I32:
+    when depth > A2UI_DEPTH_MAX:
+        return A2UI_ERR_DEPTH
+    when *(idx as *I32) >= cap:
+        return A2UI_ERR_TOO_BIG
+    let row: Ptr = 0 as Ptr
+    when out != 0:
+        row = ptr_add(out, *(idx as *I32) * LAY_SPEC_SIZE)
+    let rc: I32 = a2ui_lay_row(a, h, row)
+    when rc != GUI_ERR_OK:
+        return rc
+    *(idx as *I32) = *(idx as *I32) + 1
+    let kids: U64 = ir_map_find(a, h, "k" as Ptr)
+    when kids != 0 as U64:
+        when ir_kind(a, kids) != IR_KIND_SEQ:
+            return GUI_ERR_SHAPE
+        let i: I32 = 0
+        let n: I32 = ir_child_count(a, kids) as I32
+        loop:
+            when i >= n:
+                break
+            rc = a2ui_lay_walk(a, ir_child_at(a, kids, i), depth + 1, out, idx, cap)
+            when rc != GUI_ERR_OK:
+                return rc
+            i = i + 1
+    return GUI_ERR_OK
+
+# 空跑：交付前判一遍 `l`（回 0 = 这一帧的 `l` 全部解得开）。不数行、不出表
+fn a2ui_lay_check(a: Ptr, tree: U64) -> I32:
+    # `idx` 是 `a2ui_lay_walk` 的**累加游标**（`*(idx) >= cap` 且每节点自增），
+    # 初值 0 必须写进单元（calloc 归零恰好就是 0）。
+    let idx_cell: Ptr = ptr_calloc(4, 1)
+    let rc: I32 = a2ui_lay_walk(a, tree, 1, 0 as Ptr, idx_cell, A2UI_NODE_MAX)
+    ptr_free(idx_cell)
+    return rc
+
+# 出表：把一帧的 `l` 铺成 `gui_layout_solve` 读的那张前序表。回行数，负 = 一行都没写
+# out/cap 由调用方自备（与 `gui_frame_build` 同一口径：失败不消费出参 —— 这里靠两遍走做到：
+# 第一遍只判不写，判过了才第二遍写，所以回负数时 out 里还是调用方原来那几个字节）
+fn gui_frame_specs(f: Ptr, out: Ptr, cap: I32) -> I32:
+    when f == 0 || cap <= 0:
+        return GUI_ERR_ARG
+    when (*(f as *GuiFrame)).header.type != HUB_GUI_FRAME:
+        return GUI_ERR_ARG
+    let m: Ptr = (*(f as *GuiFrame)).model
+    when m == 0:
+        return GUI_ERR_FRAME
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when root == 0 as U64 || ir_kind(a, root) != IR_KIND_MAP:
+        return GUI_ERR_FRAME
+    let tree: U64 = ir_map_find(a, root, "tree" as Ptr)
+    when tree == 0 as U64 || ir_kind(a, tree) != IR_KIND_MAP:
+        return GUI_ERR_FRAME
+    # 第一遍：只判不写，数出节点数。`idx` 是累加游标 → 堆 out 单元（§17.4-4）
+    let idx_cell: Ptr = ptr_calloc(4, 1)
+    let rc: I32 = a2ui_lay_walk(a, tree, 1, 0 as Ptr, idx_cell, cap)
+    let idx: I32 = ptr_read_i32(idx_cell)
+    ptr_free(idx_cell)
+    when rc != GUI_ERR_OK:
+        return rc
+    when out == 0:
+        return idx
+    # 第二遍：真写表。`n2` 又一个游标（这次不读，写完即放）
+    let n2_cell: Ptr = ptr_calloc(4, 1)
+    rc = a2ui_lay_walk(a, tree, 1, out, n2_cell, cap)
+    ptr_free(n2_cell)
+    when rc != GUI_ERR_OK:
+        return rc
+    return idx

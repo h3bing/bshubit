@@ -1,0 +1,678 @@
+# ================================================================
+# @title: 字形烘焙桥门禁 —— 两把尺合成一把：图集像素、记录字段、架式排布、失败不消费
+# @layer: tests
+# @category: test
+# @description: 这一层只回答一件事：光栅化器交出来的那张覆盖图，怎么变成 `HubFont` 里一条能量能画的记录。材料是真字体 resource/LXGWWenKai-Regular.ttf（不是手填矩形，手填矩形正是本模块要废掉的那条腿）。期望逐字节：每案先印案号，再印回码 / 架位坐标 / 记录字段 / 图集校验和。八张靶：① 案 2 把「记录里的前进量、宽高、基线偏移」与「缓存字形自己的那三个数」逐格比相等，再拿 `hub_text_measure` 量同一只字 —— 两把尺合成一把这件事第一次可判；② 案 3 同一批码点各烘进一通道图集与四通道图集，坐标逐格相等、覆盖度总和相等，半覆盖像素数 > 0（抗锯齿活着过了搬运），图集首列首行与两字之间那一列仍是白线；③ 案 4/7/8 全在失败路径上再读一遍游标、记录数与图集校验和 —— 「不消费图集」印的是三个数都不动，不是印一句「已检查」；④ 案 5 把空格（零墨迹有前进量，登记）与 .notdef（零墨迹零前进，拒绝）分开，「缺字」与「空白」第一次不被同一条件捞走；⑤ 案 6 同序重放逐字节相同、乱序结果不同（架式排布只由顺序与图集尺寸决定）；⑥ 案 8 拿一只真缓存字形就地改三个 I32，钉前进量与基线偏移的边界（255 收、256 拒；127 收、越出拒），并钉「对象不对回 -254 且不记装不下的账」；⑦ 案 9 钉整段自足：全有字的串回 0、含缺字的串停在缺字处且只登记前缀（多字节解码走 tw_cp，本层不重排字节）、无字面的渲染器一个字都不登记；⑧ 案 1 钉装配四条负路与「失败后 out 归零」。负路清单：入参配不成一只自足的字体 → -254；码点没有可画的字 → -251；记录装不下 → -253；图集见底 → -255
+# @related: L4-domain/font/hub_font_bake.bs, L4-domain/font/hub_font.bs, L4-domain/font/hub_font_render.bs, L4-domain/font/hub_truetype.bs, ../../L6-app/gui/README.md
+# @ai_keywords: 字形烘焙, 图集, 架式排布, 覆盖度, 两把尺, 前进量, 基线偏移, 失败不消费, 确定性, 逐字节期望
+# @usage: bash tests/run.sh font_bake
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L4-domain/font/hub_font_bake.bs"
+
+let G_BAD: I32 = 0
+
+fn say(n: I32) -> Void:
+    hub_print_int(n)
+    hub_print_char(10)
+
+fn chk(tag: I32, cond: Bool) -> Void:
+    when cond == false:
+        G_BAD = G_BAD + 1
+        hub_print_int(tag)
+        hub_print_int(0)
+        hub_print_char(10)
+
+fn pr_i(v: I32) -> Void:
+    hub_print_int(v)
+    hub_print_char(32)
+    return
+
+fn bi(c: Bool) -> I32:
+    when c == true:
+        return 1
+    return 0
+
+# 哨兵：把整块出参涂成非零再交给 create —— 「失败后 out 归零」只有先脏过才判得出来
+fn dirt(o: Ptr) -> Void:
+    ptr_memset(o, 90, HUB_GLYPH_BAKER_SIZE as U64)
+    return
+
+# ----------------------------------------------------------------
+# 一、材料
+# ----------------------------------------------------------------
+
+# 一只字体：图集尺寸/通道/像素口径/字号全由调用方给（行高 = 字号 + 4，本层不看它）
+fn mkfont(aw: I32, ah: I32, ch: I32, fmt: I32, size_px: I32) -> Ptr:
+    let atlas: HubImage = hub_image_create(aw as U32, ah as U32, ch as U8, 8 as U8, fmt as U8)
+    let f: HubFont = hub_font_create(atlas, size_px as U16, (size_px + 4) as U16)
+    let fp: Ptr = ptr_calloc(1, HUB_FONT_SIZE as U64)
+    *(fp as *HubFont) = f
+    return fp
+
+fn mkbk(f: Ptr, r: Ptr) -> Ptr:
+    let bk: Ptr = ptr_calloc(1, HUB_GLYPH_BAKER_SIZE as U64)
+    hub_font_baker_create(f, r, bk)
+    return bk
+
+fn fre(bk: Ptr, f: Ptr) -> Void:
+    hub_font_free(*(f as *HubFont))
+    ptr_free(f)
+    when bk != 0:
+        ptr_free(bk)
+    return
+
+# 图集校验和：只取 .r 通道 —— 本层写入的口径就是三通道同值，取哪一格都该是同一个数
+fn asum(f: Ptr) -> I32:
+    let a: HubImage = (*(f as *HubFont)).atlas
+    let s: I32 = 0
+    let y: I32 = 0
+    loop:
+        when y >= (a.height as I32):
+            break
+        let x: I32 = 0
+        loop:
+            when x >= (a.width as I32):
+                break
+            s = s + (hub_image_pixel_color(a, x as U32, y as U32).r as I32)
+            x = x + 1
+        y = y + 1
+    return s
+
+# 一列/一行是否全白（架缝与图集边界的白线判据）
+fn acol(f: Ptr, x: I32) -> I32:
+    let a: HubImage = (*(f as *HubFont)).atlas
+    let y: I32 = 0
+    loop:
+        when y >= (a.height as I32):
+            break
+        when hub_image_pixel_color(a, x as U32, y as U32).r as I32 != 0:
+            return 0
+        y = y + 1
+    return 1
+
+fn arow(f: Ptr, y: I32) -> I32:
+    let a: HubImage = (*(f as *HubFont)).atlas
+    let x: I32 = 0
+    loop:
+        when x >= (a.width as I32):
+            break
+        when hub_image_pixel_color(a, x as U32, y as U32).r as I32 != 0:
+            return 0
+        x = x + 1
+    return 1
+
+# 半覆盖像素数：> 0 就是「抗锯齿的中间调没有被搬运抹成二值」的证据
+fn amid(f: Ptr, w: I32, h: I32) -> I32:
+    let a: HubImage = (*(f as *HubFont)).atlas
+    let k: I32 = 0
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let v: I32 = hub_image_pixel_color(a, x as U32, y as U32).r as I32
+            when v > 0 && v < 255:
+                k = k + 1
+            x = x + 1
+        y = y + 1
+    return k
+
+# 一条记录六个数按序印出；没有这条记录就印六个 -1（缺格与零格从此可分）
+fn prrec(f: Ptr, cp: I32, gi: Ptr) -> Void:
+    when hub_font_glyph(*(f as *HubFont), cp, gi) == 0:
+        pr_i(0 - 1)
+        pr_i(0 - 1)
+        pr_i(0 - 1)
+        pr_i(0 - 1)
+        pr_i(0 - 1)
+        pr_i(0 - 1)
+        return
+    pr_i(hub_font_rec_x(gi) as I32)
+    pr_i(hub_font_rec_y(gi) as I32)
+    pr_i(hub_font_rec_w(gi) as I32)
+    pr_i(hub_font_rec_h(gi) as I32)
+    pr_i(hub_font_rec_advance(gi) as I32)
+    pr_i(hub_font_rec_bearing_y(gi) as I32)
+    return
+
+fn nrec(f: Ptr) -> I32:
+    return hub_font_glyph_count(*(f as *HubFont))
+
+fn mkrec() -> Ptr:
+    return ptr_calloc(1, HUB_GLYPH_INFO_SIZE as U64)
+
+# ----------------------------------------------------------------
+# 二、案 1：装配 —— 四条负路各钉一码、失败后 out 归零、游标起点、读口对空指针出声
+# ----------------------------------------------------------------
+
+fn c1(r16: Ptr, r13: Ptr) -> Void:
+    say(1)
+    let f: Ptr = mkfont(64, 64, 1, 0, 16)
+    let out: Ptr = ptr_calloc(1, HUB_GLYPH_BAKER_SIZE as U64)
+    dirt(out)
+    let q1: I32 = hub_font_baker_create(0 as Ptr, r16, out)
+    dirt(out)
+    let q2: I32 = hub_font_baker_create(f, 0 as Ptr, out)
+    dirt(out)
+    let q3: I32 = hub_font_baker_create(f, r13, out)
+    ptr_write_u16(f, HUB_IMAGE as U16)
+    dirt(out)
+    let q4: I32 = hub_font_baker_create(f, r16, out)
+    ptr_write_u16(f, HUB_FONT as U16)
+    let q5: I32 = hub_font_baker_create(f, r16, 0 as Ptr)
+    pr_i(q1)
+    pr_i(q2)
+    pr_i(q3)
+    pr_i(q4)
+    pr_i(q5)
+    hub_print_char(10)
+    chk(101, q1 == TEXT_ERR_ARG)
+    chk(102, q2 == TEXT_ERR_ARG)
+    chk(103, q3 == TEXT_ERR_ARG)
+    chk(104, q4 == TEXT_ERR_ARG)
+    chk(105, q5 == TEXT_ERR_ARG)
+    pr_i(hub_font_baker_x(out))
+    pr_i(hub_font_baker_y(out))
+    pr_i(hub_font_baker_reused(out))
+    pr_i(hub_font_baker_inkless(out))
+    pr_i(hub_font_baker_bad(out))
+    hub_print_char(10)
+    dirt(out)
+    let ok: I32 = hub_font_baker_create(f, r16, out)
+    pr_i(ok)
+    pr_i(hub_font_baker_x(out))
+    pr_i(hub_font_baker_y(out))
+    pr_i(hub_font_baker_reused(out))
+    pr_i(hub_font_baker_inkless(out))
+    pr_i(hub_font_baker_bad(out))
+    hub_print_char(10)
+    chk(106, ok == 0)
+    let nul: Ptr = 0 as Ptr
+    pr_i(hub_font_baker_x(nul))
+    pr_i(hub_font_baker_y(nul))
+    pr_i(hub_font_baker_reused(nul))
+    pr_i(hub_font_baker_inkless(nul))
+    pr_i(hub_font_baker_bad(nul))
+    pr_i(bi(hub_font_baker_font(nul) == 0 as Ptr))
+    pr_i(bi(hub_font_baker_rend(nul) == 0 as Ptr))
+    hub_print_char(10)
+    pr_i(bi(hub_font_baker_font(out) == f))
+    pr_i(bi(hub_font_baker_rend(out) == r16))
+    hub_print_char(10)
+    ptr_free(out)
+    fre(nul, f)
+    return
+
+# ----------------------------------------------------------------
+# 三、案 2：两把尺合成一把 —— 记录三个数就是缓存字形那三个数，量宽同值
+# ----------------------------------------------------------------
+
+fn c2(r: Ptr) -> Void:
+    say(2)
+    let f: Ptr = mkfont(256, 256, 1, 0, 16)
+    let bk: Ptr = mkbk(f, r)
+    let gi: Ptr = mkrec()
+    let rc: I32 = hub_font_bake_glyph(bk, 20013)
+    let cg: Ptr = hub_font_render_cached(r, 20013)
+    pr_i(rc)
+    prrec(f, 20013, gi)
+    pr_i(hub_cached_glyph_adv(cg))
+    pr_i(hub_cached_glyph_w(cg))
+    pr_i(hub_cached_glyph_h(cg))
+    pr_i(hub_cached_glyph_off_y(cg) - hub_cached_glyph_h(cg))
+    hub_print_char(10)
+    chk(200, rc == 0)
+    chk(201, hub_font_rec_advance(gi) as I32 == hub_cached_glyph_adv(cg))
+    chk(202, hub_font_rec_w(gi) as I32 == hub_cached_glyph_w(cg))
+    chk(203, hub_font_rec_h(gi) as I32 == hub_cached_glyph_h(cg))
+    chk(204, hub_font_rec_bearing_y(gi) as I32 == hub_cached_glyph_off_y(cg) - hub_cached_glyph_h(cg))
+    # 量的那把尺与登记的那把尺必须是同一个数：hub_text_measure 走记录里的 U8 前进量，
+    # 画的那一侧走缓存字形自己的 I32 前进量（from/to 是字节区间，「中」占三字节）
+    # `hub_text_measure` 的两个 `I32` 出参 → 堆 out 单元（§17.4-4）：
+    # 栈上 `I32` 的地址在 §7.6a 之后已无拼法（bug.md §92.15）。
+    # 原来这里是 `let cps: I32 = 0` / `let hang: I32 = 0` 两行预声明，
+    # 现在由堆单元承担（calloc 归零即初值 0），所以不再重复声明。
+    let cps_cell: Ptr = ptr_calloc(4, 1)
+    let hang_cell: Ptr = ptr_calloc(4, 1)
+    let mw: I32 = hub_text_measure(*(f as *HubFont), "中" as Ptr, 0, 3, cps_cell, hang_cell)
+    let cps: I32 = ptr_read_i32(cps_cell)
+    let hang: I32 = ptr_read_i32(hang_cell)
+    ptr_free(cps_cell)
+    ptr_free(hang_cell)
+    pr_i(mw)
+    pr_i(cps)
+    pr_i(hang)
+    pr_i(nrec(f))
+    pr_i(hub_font_baker_x(bk))
+    pr_i(hub_font_baker_y(bk))
+    pr_i(hub_font_baker_reused(bk))
+    pr_i(hub_font_baker_inkless(bk))
+    pr_i(hub_font_baker_bad(bk))
+    hub_print_char(10)
+    chk(205, mw == hub_cached_glyph_adv(cg))
+    chk(206, cps == 1)
+    chk(207, hang == 0)
+    ptr_free(gi)
+    fre(bk, f)
+    return
+
+# ----------------------------------------------------------------
+# 四、案 3：图集存覆盖 —— 一通道与四通道逐格同坐标、同覆盖度，白线仍在
+# ----------------------------------------------------------------
+
+fn c3(r: Ptr) -> Void:
+    say(3)
+    let g1: Ptr = mkfont(128, 128, 1, 0, 16)
+    let g4: Ptr = mkfont(128, 128, 4, 3, 16)
+    let b1: Ptr = mkbk(g1, r)
+    let b4: Ptr = mkbk(g4, r)
+    let i: I32 = 0
+    loop:
+        when i >= 3:
+            break
+        hub_font_bake_glyph(b1, 20013 + i)
+        hub_font_bake_glyph(b4, 20013 + i)
+        i = i + 1
+    let ra: Ptr = mkrec()
+    let rb: Ptr = mkrec()
+    let r2: Ptr = mkrec()
+    hub_font_glyph(*(g1 as *HubFont), 20013, ra)
+    hub_font_glyph(*(g4 as *HubFont), 20013, rb)
+    hub_font_glyph(*(g1 as *HubFont), 20014, r2)
+    pr_i(bi(hub_font_rec_x(ra) == hub_font_rec_x(rb)))
+    pr_i(bi(hub_font_rec_y(ra) == hub_font_rec_y(rb)))
+    pr_i(bi(hub_font_rec_w(ra) == hub_font_rec_w(rb)))
+    pr_i(bi(hub_font_rec_h(ra) == hub_font_rec_h(rb)))
+    pr_i(bi(hub_font_rec_advance(ra) == hub_font_rec_advance(rb)))
+    pr_i(asum(g1))
+    pr_i(asum(g4))
+    hub_print_char(10)
+    pr_i(amid(g1, 128, 128))
+    pr_i(amid(g4, 128, 128))
+    pr_i(acol(g1, 0))
+    pr_i(arow(g1, 0))
+    pr_i(acol(g1, hub_font_rec_x(r2) as I32 - 1))
+    pr_i(hub_font_rec_x(r2) as I32)
+    hub_print_char(10)
+    chk(301, asum(g1) == asum(g4))
+    chk(302, amid(g1, 128, 128) > 128)
+    chk(303, acol(g1, hub_font_rec_x(r2) as I32 - 1) == 1)
+    # 第三只靶：源图三通道互不相等 (200,100,20)。搬运只取 .r 那一格，落笔时三通道同值 ——
+    # 换成读 .g / .b、或把源色原样搬过去，这四个数就会动。GRAY 源三格恒等，判不出这条
+    let cg: Ptr = ptr_calloc(1, HUB_CACHED_GLYPH_SIZE as U64)
+    ptr_write_u16(cg, HUB_CACHED_GLYPH as U16)
+    let simg: HubImage = hub_image_create(2 as U32, 2 as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    hub_image_set_pixel_color(simg, 0 as U32, 0 as U32,
+        hub_color_rgba(200 as U8, 100 as U8, 20 as U8, 255 as U8))
+    hub_image_set_pixel_color(simg, 1 as U32, 1 as U32,
+        hub_color_rgba(30 as U8, 90 as U8, 210 as U8, 255 as U8))
+    # `simg` 是 `HubImage` **视图**：`simg as Ptr` 即 §20.1 规则 13 的规范
+    # 拼法，与旧的 `&simg as Ptr` 等价（这里要的是「那 156 字节的起始地址」）。
+    ptr_memcpy(ptr_add(cg, 32), simg as Ptr, HUB_IMAGE_SIZE as U64)
+    ptr_write_i32(ptr_add(cg, 156), 0)
+    ptr_write_i32(ptr_add(cg, 160), 2)
+    ptr_write_i32(ptr_add(cg, 164), 2)
+    ptr_write_i32(ptr_add(cg, 168), 2)
+    ptr_write_i32(ptr_add(cg, 172), 4)
+    let f5: Ptr = mkfont(32, 32, 4, 3, 16)
+    let b5: Ptr = mkbk(f5, r)
+    pr_i(hub_font_bake_cover(b5, 19999, cg))
+    let at5: HubImage = (*(f5 as *HubFont)).atlas
+    let pa: HubColor = hub_image_pixel_color(at5, 1 as U32, 1 as U32)
+    let pb: HubColor = hub_image_pixel_color(at5, 2 as U32, 2 as U32)
+    pr_i(pa.r as I32)
+    pr_i(pa.g as I32)
+    pr_i(pa.b as I32)
+    pr_i(pa.a as I32)
+    pr_i(pb.r as I32)
+    pr_i(pb.g as I32)
+    pr_i(pb.b as I32)
+    pr_i(pb.a as I32)
+    hub_print_char(10)
+    chk(304, pa.r as I32 == 200)
+    chk(305, pa.g as I32 == 200)
+    chk(306, pa.b as I32 == 200)
+    chk(307, pa.a as I32 == 255)
+    chk(308, pb.r as I32 == 30)
+    chk(309, pb.b as I32 == 30)
+    ptr_free(cg)
+    hub_image_free(simg)
+    fre(b5, f5)
+    ptr_free(ra)
+    ptr_free(rb)
+    ptr_free(r2)
+    fre(b1, g1)
+    fre(b4, g4)
+    return
+
+# ----------------------------------------------------------------
+# 五、案 4：重复登记零消耗 —— 游标、记录数、图集校验和都不动
+# ----------------------------------------------------------------
+
+fn c4(r: Ptr) -> Void:
+    say(4)
+    let f: Ptr = mkfont(128, 128, 1, 0, 16)
+    let bk: Ptr = mkbk(f, r)
+    pr_i(bi(hub_font_baker_x(bk) == 1))
+    pr_i(bi(hub_font_baker_y(bk) == 1))
+    pr_i(hub_font_bake_glyph(bk, 20013))
+    let s1: I32 = asum(f)
+    let x1: I32 = hub_font_baker_x(bk)
+    let y1: I32 = hub_font_baker_y(bk)
+    pr_i(hub_font_bake_glyph(bk, 20013))
+    pr_i(hub_font_bake_glyph(bk, 20013))
+    pr_i(bi(s1 == asum(f)))
+    pr_i(bi(x1 == hub_font_baker_x(bk)))
+    pr_i(bi(y1 == hub_font_baker_y(bk)))
+    pr_i(nrec(f))
+    pr_i(hub_font_baker_reused(bk))
+    pr_i(hub_font_baker_bad(bk))
+    hub_print_char(10)
+    chk(401, hub_font_baker_reused(bk) == 2)
+    chk(402, nrec(f) == 1)
+    fre(bk, f)
+    return
+
+# ----------------------------------------------------------------
+# 六、案 5：空格登记、缺字拒绝 —— 「空白」与「缺字」不是一回事
+# 走字面时由 cmap 回答（几何答不了：.notdef 和空格都是零墨迹有前进量）；
+# 绕开字面直登（cover）时只剩形状可依据，于是零墨零前进拒、零墨有前进登记。
+# ----------------------------------------------------------------
+
+fn c5(r: Ptr) -> Void:
+    say(5)
+    let f: Ptr = mkfont(128, 128, 1, 0, 16)
+    let bk: Ptr = mkbk(f, r)
+    let gi: Ptr = mkrec()
+    let x0: I32 = hub_font_baker_x(bk)
+    pr_i(hub_cached_glyph_adv(hub_font_render_cached(r, 32)))
+    pr_i(hub_font_bake_glyph(bk, 32))
+    prrec(f, 32, gi)
+    pr_i(hub_font_baker_inkless(bk))
+    pr_i(hub_font_baker_x(bk) - x0)
+    hub_print_char(10)
+    # 走字面这条路：cmap 没映射的码点由字面回答「没有这个字」，一图一记录都不留
+    let s0: I32 = asum(f)
+    let n0: I32 = nrec(f)
+    pr_i(hub_font_bake_glyph(bk, 888))
+    pr_i(hub_font_bake_glyph(bk, 65533))
+    pr_i(nrec(f) - n0)
+    pr_i(bi(s0 == asum(f)))
+    pr_i(hub_font_baker_bad(bk))
+    pr_i(hub_font_baker_inkless(bk))
+    hub_print_char(10)
+    # 绕开字面直登这条路（cover）只剩形状可依据：零墨零前进 = 没有这个字，
+    # 零墨而有前进 = 一个空白。同一张图改一个 adv，两条判据各判一次
+    let cg: Ptr = hub_font_render_cached(r, 20013)
+    let ow: I32 = ptr_read_i32(ptr_add(cg, 164))
+    let oh: I32 = ptr_read_i32(ptr_add(cg, 168))
+    let oa: I32 = ptr_read_i32(ptr_add(cg, 172))
+    ptr_write_i32(ptr_add(cg, 164), 0)
+    ptr_write_i32(ptr_add(cg, 168), 0)
+    ptr_write_i32(ptr_add(cg, 172), 0)
+    pr_i(hub_font_bake_cover(bk, 888, cg))
+    ptr_write_i32(ptr_add(cg, 172), 6)
+    pr_i(hub_font_bake_cover(bk, 160, cg))
+    ptr_write_i32(ptr_add(cg, 164), ow)
+    ptr_write_i32(ptr_add(cg, 168), oh)
+    ptr_write_i32(ptr_add(cg, 172), oa)
+    pr_i(nrec(f) - n0)
+    pr_i(bi(s0 == asum(f)))
+    pr_i(hub_font_baker_inkless(bk))
+    hub_print_char(10)
+    chk(501, hub_font_rec_w(gi) as I32 == 0)
+    chk(502, hub_font_rec_advance(gi) as I32 > 0)
+    chk(503, nrec(f) == 2)
+    chk(504, hub_font_baker_inkless(bk) == 2)
+    ptr_free(gi)
+    fre(bk, f)
+    return
+
+# ----------------------------------------------------------------
+# 七、案 6：架式排布 —— 同序重放逐字节相同，乱序结果不同
+# ----------------------------------------------------------------
+
+fn six(r: Ptr, f: Ptr, bk: Ptr) -> Void:
+    let gi: Ptr = mkrec()
+    hub_font_bake_glyph(bk, 20013)
+    prrec(f, 20013, gi)
+    hub_font_bake_glyph(bk, 20320)
+    prrec(f, 20320, gi)
+    hub_font_bake_glyph(bk, 22909)
+    prrec(f, 22909, gi)
+    hub_font_bake_glyph(bk, 25105)
+    prrec(f, 25105, gi)
+    hub_print_char(10)
+    ptr_free(gi)
+    return
+
+fn c6(r: Ptr) -> Void:
+    say(6)
+    let fa: Ptr = mkfont(40, 40, 1, 0, 16)
+    let ba: Ptr = mkbk(fa, r)
+    six(r, fa, ba)
+    let fb: Ptr = mkfont(40, 40, 1, 0, 16)
+    let bb: Ptr = mkbk(fb, r)
+    six(r, fb, bb)
+    let fc: Ptr = mkfont(40, 40, 1, 0, 16)
+    let bc: Ptr = mkbk(fc, r)
+    let gi: Ptr = mkrec()
+    hub_font_bake_glyph(bc, 25105)
+    prrec(fc, 25105, gi)
+    hub_font_bake_glyph(bc, 20320)
+    prrec(fc, 20320, gi)
+    hub_print_char(10)
+    let ra: Ptr = mkrec()
+    let rb: Ptr = mkrec()
+    hub_font_glyph(*(fa as *HubFont), 22909, ra)
+    hub_font_glyph(*(fc as *HubFont), 25105, rb)
+    pr_i(bi(hub_font_rec_y(ra) == hub_font_rec_y(rb)))
+    pr_i(bi(hub_font_rec_x(ra) == hub_font_rec_x(rb)))
+    pr_i(asum(fa))
+    pr_i(asum(fb))
+    pr_i(asum(fc))
+    hub_print_char(10)
+    chk(601, asum(fa) == asum(fb))
+    ptr_free(gi)
+    ptr_free(ra)
+    ptr_free(rb)
+    fre(ba, fa)
+    fre(bb, fb)
+    fre(bc, fc)
+    return
+
+# ----------------------------------------------------------------
+# 八、案 7：图集见底 —— -255 不写像素、不动游标、不登记；零字形的空格不受图集所限
+# ----------------------------------------------------------------
+
+fn c7(r: Ptr) -> Void:
+    say(7)
+    let f: Ptr = mkfont(40, 20, 1, 0, 16)
+    let bk: Ptr = mkbk(f, r)
+    pr_i(hub_font_bake_glyph(bk, 20013))
+    let s0: I32 = asum(f)
+    let x0: I32 = hub_font_baker_x(bk)
+    let y0: I32 = hub_font_baker_y(bk)
+    let n0: I32 = nrec(f)
+    pr_i(hub_font_bake_glyph(bk, 20320))
+    pr_i(hub_font_bake_glyph(bk, 22909))
+    pr_i(hub_font_bake_glyph(bk, 25105))
+    hub_print_char(10)
+    pr_i(bi(s0 == asum(f)))
+    pr_i(bi(x0 == hub_font_baker_x(bk)))
+    pr_i(bi(y0 == hub_font_baker_y(bk)))
+    pr_i(nrec(f) - n0)
+    pr_i(hub_font_baker_bad(bk))
+    pr_i(hub_font_baker_x(bk))
+    pr_i(hub_font_baker_y(bk))
+    hub_print_char(10)
+    pr_i(hub_font_bake_glyph(bk, 32))
+    pr_i(nrec(f) - n0)
+    pr_i(hub_font_baker_inkless(bk))
+    hub_print_char(10)
+    chk(701, hub_font_baker_bad(bk) == 2)
+    fre(bk, f)
+    return
+
+# ----------------------------------------------------------------
+# 九、案 8：记录字段装不下 —— 也不消费；对象不对回 -254 且不记「装不下」的账
+# 拿一只真缓存字形就地改三个 I32（160 off_y / 164 w / 172 adv），改完必还原：
+# 同一只字形还要给案 9 用，留着改坏的字段跑下一案就是拿脏材料做题。
+# ----------------------------------------------------------------
+
+fn c8(r: Ptr) -> Void:
+    say(8)
+    let f: Ptr = mkfont(128, 128, 1, 0, 16)
+    let bk: Ptr = mkbk(f, r)
+    let cg: Ptr = hub_font_render_cached(r, 20013)
+    let oadv: I32 = ptr_read_i32(ptr_add(cg, 172))
+    let ooff: I32 = ptr_read_i32(ptr_add(cg, 160))
+    let ow: I32 = ptr_read_i32(ptr_add(cg, 164))
+    let s0: I32 = asum(f)
+    let x0: I32 = hub_font_baker_x(bk)
+    let b0: I32 = hub_font_baker_bad(bk)
+    ptr_write_i32(ptr_add(cg, 172), 300)
+    pr_i(hub_font_bake_cover(bk, 20013, cg))
+    ptr_write_i32(ptr_add(cg, 172), 0 - 5)
+    pr_i(hub_font_bake_cover(bk, 20013, cg))
+    ptr_write_i32(ptr_add(cg, 172), 256)
+    pr_i(hub_font_bake_cover(bk, 20013, cg))
+    ptr_write_i32(ptr_add(cg, 172), oadv)
+    pr_i(hub_font_baker_bad(bk) - b0)
+    hub_print_char(10)
+    ptr_write_i32(ptr_add(cg, 160), ooff + 400)
+    pr_i(hub_font_bake_cover(bk, 20013, cg))
+    ptr_write_i32(ptr_add(cg, 160), ooff)
+    ptr_write_i32(ptr_add(cg, 164), 0 - 5)
+    pr_i(hub_font_bake_cover(bk, 20013, cg))
+    ptr_write_i32(ptr_add(cg, 164), ow)
+    let nul: Ptr = 0 as Ptr
+    pr_i(hub_font_bake_cover(nul, 20013, cg))
+    pr_i(hub_font_bake_cover(bk, 20013, nul))
+    ptr_write_u16(cg, HUB_FONT as U16)
+    pr_i(hub_font_bake_cover(bk, 20013, cg))
+    ptr_write_u16(cg, HUB_CACHED_GLYPH as U16)
+    hub_print_char(10)
+    pr_i(hub_font_baker_bad(bk) - b0)
+    pr_i(nrec(f))
+    pr_i(bi(s0 == asum(f)))
+    pr_i(bi(x0 == hub_font_baker_x(bk)))
+    pr_i(hub_font_baker_reused(bk))
+    hub_print_char(10)
+    chk(801, hub_font_baker_bad(bk) - b0 == 3)
+    chk(802, nrec(f) == 0)
+    chk(803, s0 == asum(f))
+    chk(804, x0 == hub_font_baker_x(bk))
+    let gi: Ptr = mkrec()
+    pr_i(hub_font_bake_cover(bk, 20013, cg))
+    pr_i(hub_font_baker_x(bk) - x0)
+    pr_i(nrec(f))
+    pr_i(asum(f) - s0)
+    pr_i(hub_font_baker_reused(bk))
+    hub_print_char(10)
+    ptr_write_i32(ptr_add(cg, 172), 255)
+    pr_i(hub_font_bake_cover(bk, 20320, cg))
+    prrec(f, 20320, gi)
+    ptr_write_i32(ptr_add(cg, 172), 256)
+    pr_i(hub_font_bake_cover(bk, 22909, cg))
+    ptr_write_i32(ptr_add(cg, 172), oadv)
+    prrec(f, 22909, gi)
+    hub_print_char(10)
+    chk(805, oadv < 256)
+    ptr_free(gi)
+    fre(bk, f)
+    return
+
+# ----------------------------------------------------------------
+# 十、案 9：整段自足 —— 全有字回 0；含缺字停在缺字处；无字面一格不登
+# ----------------------------------------------------------------
+
+fn c9(r: Ptr, r0: Ptr) -> Void:
+    say(9)
+    let f: Ptr = mkfont(512, 256, 1, 0, 16)
+    let bk: Ptr = mkbk(f, r)
+    pr_i(hub_font_bake_text(bk, 0 as Ptr, 5))
+    pr_i(hub_font_bake_text(bk, "中文" as Ptr, 0 - 1))
+    hub_print_char(10)
+    pr_i(hub_font_bake_text(bk, "中文 排版" as Ptr, 13))
+    pr_i(nrec(f))
+    pr_i(hub_font_baker_inkless(bk))
+    pr_i(hub_font_baker_reused(bk))
+    pr_i(hub_font_bake_text(bk, "中文 排版" as Ptr, 13))
+    pr_i(hub_font_baker_reused(bk))
+    hub_print_char(10)
+    # 「好」+ U+0378（Unicode 未分配，字库里没有）+ 「中」：3 + 2 + 3 = 8 字节。
+    # U+0378 的 UTF-8 是 CD B8 —— 写成 CE B8 就成了 θ（U+03B8），那是个字库有的字。
+    # 首字取新码点：「停在缺字处」两半都要印出来 —— 前缀已登记、缺字那格没登记
+    let buf: Ptr = ptr_calloc(16, 1)
+    ptr_write_u8(buf, 229 as U8)
+    ptr_write_u8(ptr_add(buf, 1), 165 as U8)
+    ptr_write_u8(ptr_add(buf, 2), 189 as U8)
+    ptr_write_u8(ptr_add(buf, 3), 205 as U8)
+    ptr_write_u8(ptr_add(buf, 4), 184 as U8)
+    ptr_write_u8(ptr_add(buf, 5), 228 as U8)
+    ptr_write_u8(ptr_add(buf, 6), 184 as U8)
+    ptr_write_u8(ptr_add(buf, 7), 173 as U8)
+    let n0: I32 = nrec(f)
+    let n1: I32 = 0
+    let gi: Ptr = mkrec()
+    pr_i(hub_font_bake_text(bk, buf, 8))
+    n1 = nrec(f) - n0
+    pr_i(n1)
+    pr_i(bi(hub_font_glyph(*(f as *HubFont), 22909, gi) == 0))
+    pr_i(bi(hub_font_glyph(*(f as *HubFont), 888, gi) == 0))
+    ptr_free(buf)
+    hub_print_char(10)
+    chk(902, n1 == 1)
+    chk(903, hub_font_glyph(*(f as *HubFont), 888, gi) == 0)
+    ptr_free(gi)
+    let f0: Ptr = mkfont(64, 64, 1, 0, 16)
+    let b0: Ptr = mkbk(f0, r0)
+    pr_i(hub_font_bake_text(b0, "中文" as Ptr, 6))
+    pr_i(nrec(f0))
+    pr_i(hub_font_bake_glyph(b0, 65))
+    pr_i(hub_font_bake_glyph(b0, 888))
+    hub_print_char(10)
+    chk(901, nrec(f0) == 0)
+    fre(bk, f)
+    fre(b0, f0)
+    return
+
+# ----------------------------------------------------------------
+fn main() -> I32:
+    let t: HubTtf = hub_ttf_load("resource/LXGWWenKai-Regular.ttf" as Ptr)
+    when hub_ttf_ok(t) == 0:
+        hub_print("no ttf")
+        return 1
+    # `t` 是 `HubTtf` **视图** → `t as Ptr` 即规范拼法（§20.1 规则 13）
+    let r16: Ptr = hub_font_render_create(t as Ptr, 16)
+    let r13: Ptr = hub_font_render_create(t as Ptr, 13)
+    let r0: Ptr = hub_font_render_create(0 as Ptr, 16)
+    c1(r16, r13)
+    c2(r16)
+    c3(r16)
+    c4(r16)
+    c5(r16)
+    c6(r16)
+    c7(r16)
+    c8(r16)
+    c9(r16, r0)
+    hub_font_render_free(r0)
+    hub_font_render_free(r13)
+    hub_font_render_free(r16)
+    hub_ttf_free(t)
+    when G_BAD == 0:
+        return 0
+    return 1

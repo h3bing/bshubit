@@ -1,0 +1,302 @@
+# ================================================================
+# @title: GuiText — 行盒之上的组装（对齐、按框高裁行、省略号回退）
+# @layer: L4-domain/gui
+# @category: gui
+# @description: 把 L4/font/hub_text_wrap 解出的行盒数组装进一个框：横向按 align 定位（start/center/end，负位移一律收拢到 0，越界方向唯一）、纵向按 valign 定位（top/middle/bottom），框高不够时按 overflow 两档处置——clip 直接丢掉后面的行并留 clipped=1，ellipsis 从最后一行往前一个码点一个码点地退，退到装得下「行 + …」为止（一整行都腾不出位置就再少留一行；连省略号都放不下就 0 行）。本层不重做换行：宽度全部经 hub_text_measure 那一只尺，与换行同一条腿。排版结果是**纯几何**：不存字体指针也不存正文指针，因此不会有悬空借用；档位值不在闭集里回 GUI_ERR_LAYOUT（-207，与 dir/grow 同一个「样式档位越界」码，不另立门户）；省略号字形不在字体里回 TEXT_ERR_NOGLYPH，不拿方块假装
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L4-domain/font/hub_font.bs, L4-domain/font/hub_text_wrap.bs, L4-domain/gui/gui_widget.bs, ../../L6-app/gui/README.md
+# @ai_keywords: gui, 文本排版, 行盒, 对齐, valign, overflow, 省略号, ellipsis, 裁行, GuiTextLayout
+# @usage: gui_text_layout(font, "一段中文需求" as Ptr, 320, 60, 20, GUI_ALIGN_START, GUI_VALIGN_TOP, GUI_OVERFLOW_ELLIPSIS, h as Ptr) -> 0；再 gui_text_line_x(h, i) 取每行原点
+# @complexity: medium
+# ================================================================
+#
+# 四条判断（写在前面，因为它们是本层与下层、与像素层的分界）：
+#
+# 1) **本层不判断点**。行盒从 `hub_text_wrap` 来，一行断在哪里、悬掉几字节、
+#    禁则有没有移动断点，都是下层的判据（门禁 `gui_text_wrap` 钉）。
+#    本层只回答两个问题：这一行画在哪个原点、框高不够时哪几行不画。
+# 2) **量宽只经一只尺**。省略号那一档要一行一行往回退码点，退的时候如果本层自己
+#    再累加一遍 advance，就和换行各有一把尺了——两处真相必漂（范式 §9.1）。
+#    所以走 `hub_text_measure`，与换行用的是同一个 `tw_measure`。
+# 3) **放不下是状态，不是错误**。框太矮以致一行都塞不进、或者省略号都挤不下，
+#    都是**排版成功**的结果（line_count 变小、clipped=1）；
+#    只有输入本身不合法（参数、档位值、缺字形）才回负码。
+# 4) **结果不借读者的东西**。字体与正文都不进视图：几何一旦算完，那两个指针
+#    再被持有就只是下一次悬空崩溃的候选。绘制方本来就有正文（行盒是字节区间）。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L4-domain/gui/gui_widget.bs"
+
+# 省略号就是 U+2026 这一个码点：它是排版器唯一被允许「凭空造出来」的字形，
+# 因此它必须在字体里真有其人，否则宁可回 -251
+const GUI_ELLIPSIS_CP = 8230
+
+const GUI_TEXT_SIZE: I32 = 80
+
+# ----------------------------------------------------------------
+# 一、视图
+# ----------------------------------------------------------------
+
+view GuiTextLayout:                                # HUB_GUI_TEXT = 1003，SIZE 80
+    header:        HubHeader @ 0
+    lines:         Ptr @ 32                        # -> HubTextLine[line_count]（自有）
+    line_count:    I32 @ 40                        # 可见行
+    full_count:    I32 @ 44                        # 换行器算出的总行（含没画的那些）
+    box_w:         I32 @ 48
+    box_h:         I32 @ 52
+    line_px:       I32 @ 56
+    max_lines:     I32 @ 60                        # box_h / line_px（向下取整）
+    align:         U8  @ 64
+    valign:        U8  @ 65
+    overflow:      U8  @ 66
+    clipped:       U8  @ 67                        # 1 = 有行没画出来
+    ellipsis_line: I32 @ 68                        # 带省略号的那一行；-1 = 没有
+    reserved:      U32 @ 72
+    reserved2:     U32 @ 76
+
+fn gui_text_is(l: Ptr) -> I32:
+    when l == 0:
+        return 0
+    when (*(l as *GuiTextLayout)).header.type != HUB_GUI_TEXT:
+        return 0
+    return 1
+
+# ----------------------------------------------------------------
+# 二、取值（每格只有一个读口；越界一律 0 / -1，不落兜底值）
+# ----------------------------------------------------------------
+
+fn gui_text_lines(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return 0
+    return (*(l as *GuiTextLayout)).line_count
+
+fn gui_text_full_lines(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return 0
+    return (*(l as *GuiTextLayout)).full_count
+
+fn gui_text_clipped(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return 0
+    return (*(l as *GuiTextLayout)).clipped as I32
+
+fn gui_text_ellipsis_line(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return -1
+    return (*(l as *GuiTextLayout)).ellipsis_line
+
+fn gui_text_overflow(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return -1
+    return (*(l as *GuiTextLayout)).overflow as I32
+
+fn gui_text_box_w(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return 0
+    return (*(l as *GuiTextLayout)).box_w
+
+fn gui_text_line_step(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return 0
+    return (*(l as *GuiTextLayout)).line_px
+
+fn gui_text_height(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return 0
+    let v: GuiTextLayout = *(l as *GuiTextLayout)
+    return v.line_count * v.line_px
+
+fn gui_text_line(l: Ptr, i: I32) -> Ptr:
+    when gui_text_is(l) == 0:
+        return 0 as Ptr
+    let v: GuiTextLayout = *(l as *GuiTextLayout)
+    when i < 0 || i >= v.line_count:
+        return 0 as Ptr
+    return hub_text_line_at(v.lines, i)
+
+# 横向原点：center/end 由行宽回推。行宽可以大于框（单个码点比框宽时换行器仍发一行，
+# 那是下层的判据），此时负位移收拢到 0 —— 溢出只许朝一个方向，
+# 否则同一棵树在两个后端会画出两个不同的左边界
+fn gui_text_line_x(l: Ptr, i: I32) -> I32:
+    let p: Ptr = gui_text_line(l, i)
+    when p == 0:
+        return 0
+    let v: GuiTextLayout = *(l as *GuiTextLayout)
+    let w: I32 = hub_text_line_width(p)
+    when v.align == GUI_ALIGN_CENTER:
+        when v.box_w <= w:
+            return 0
+        return (v.box_w - w) / 2
+    when v.align == GUI_ALIGN_END:
+        when v.box_w <= w:
+            return 0
+        return v.box_w - w
+    return 0
+
+# 纵向原点。位移一定非负：line_count ≤ max_lines = box_h / line_px，
+# 于是 used = line_count * line_px ≤ box_h 恒成立 —— 所以这里**不设**「负位移收拢到 0」那一条
+# （x 要收拢是因为单个码点可以比框宽，行数是裁不掉的；y 越框是裁行管的）。
+# 没有消费者的分支不写：它只会替实现说谎（bug.md §41.2 同一课）
+fn gui_text_line_y(l: Ptr, i: I32) -> I32:
+    let p: Ptr = gui_text_line(l, i)
+    when p == 0:
+        return 0
+    let v: GuiTextLayout = *(l as *GuiTextLayout)
+    let used: I32 = v.line_count * v.line_px
+    when v.valign == GUI_VALIGN_MIDDLE:
+        return (v.box_h - used) / 2 + i * v.line_px
+    when v.valign == GUI_VALIGN_BOTTOM:
+        return v.box_h - used + i * v.line_px
+    return i * v.line_px
+
+# ----------------------------------------------------------------
+# 三、省略号：把「行 + …」塞回框宽
+# ----------------------------------------------------------------
+
+# [st, end) 里最后一个码点的起始字节。end == st 时原样返回 st。
+# 只回退续字节（10xxxxxx）；坏字节序列退到 st 就停，装不下那条自然接管
+fn gt_cp_start(text: Ptr, st: I32, end: I32) -> I32:
+    let i: I32 = end - 1
+    loop:
+        when i <= st:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(text, i)) as I32
+        when b >= 128 && b < 192:
+            i = i - 1
+        else:
+            break
+    return i
+
+# 把 row 这一行截到「装得下省略号」为止。回 1 = 已就地改写；回 0 = 一个码点也塞不下；
+# 回负码 = 量宽时撞到缺字形。截断把悬掉的空白一并收掉：省略号要紧跟最后一个非空白
+fn gt_shrink_ellipsis(font: HubFont, text: Ptr, box_w: I32, row: Ptr, ell_w: I32) -> I32:
+    let rec: HubTextLine = *(row as *HubTextLine)
+    let st: I32 = rec.start
+    let e: I32 = st + rec.len
+    let mc: I32 = 0
+    let mh: I32 = 0
+    loop:
+        when e <= st:
+            return 0
+        # `hub_text_measure` 的两个 `I32` 出参 → 堆 out 单元（§17.4-4）：
+        # 栈上 `I32` 的地址在 §7.6a 之后已无拼法（`mc as Ptr` 是被 §3.5.2
+        # 规则 4 禁止的整数→指针，给的是值 0 → 编译零诊断、运行期往空地址写，
+        # bug.md §92.15）。`mc`/`mh` 在本函数里只当返回值用，读回即放。
+        let mc_cell: Ptr = ptr_calloc(4, 1)
+        let mh_cell: Ptr = ptr_calloc(4, 1)
+        let w: I32 = hub_text_measure(font, text, st, e, mc_cell, mh_cell)
+        let mc: I32 = ptr_read_i32(mc_cell)
+        let mh: I32 = ptr_read_i32(mh_cell)
+        ptr_free(mc_cell)
+        ptr_free(mh_cell)
+        when w < 0:
+            return w
+        when w + ell_w <= box_w:
+            rec.len = e - mh - st
+            rec.width = w
+            rec.cps = mc
+            rec.hang = 0
+            *(row as *HubTextLine) = rec
+            return 1
+        e = gt_cp_start(text, st, e)
+
+# ----------------------------------------------------------------
+# 四、公开入口
+# ----------------------------------------------------------------
+
+fn gui_text_free(l: Ptr) -> I32:
+    when gui_text_is(l) == 0:
+        return 0
+    let v: GuiTextLayout = *(l as *GuiTextLayout)
+    when v.lines != 0:
+        ptr_free(v.lines)
+    ptr_free(l)
+    return 1
+
+# 排一段文本进一个框。成功回 0 并把句柄写 *out；失败回专属负码且 *out 保持 0。
+fn gui_text_layout(font: HubFont, text: Ptr, box_w: I32, box_h: I32, line_px: I32, align: I32, valign: I32, overflow: I32, out: Ptr) -> I32:
+    when out == 0:
+        return TEXT_ERR_ARG
+    *(out as *Ptr) = 0
+    when text == 0 || box_w <= 0 || box_h < 0 || line_px <= 0:
+        return TEXT_ERR_ARG
+    when font.header.type != HUB_FONT:
+        return TEXT_ERR_ARG
+    when align < 0 || align >= GUI_ALIGN_N as I32:
+        return GUI_ERR_LAYOUT
+    when valign < 0 || valign >= GUI_VALIGN_N as I32:
+        return GUI_ERR_LAYOUT
+    when overflow < 0 || overflow >= GUI_OVERFLOW_N as I32:
+        return GUI_ERR_LAYOUT
+    let full: I32 = hub_text_wrap_count(font, text, box_w)
+    when full < 0:
+        return full
+    let cap: I32 = full
+    when cap < 1:
+        cap = 1
+    let lines: Ptr = ptr_calloc(cap as U64, HUB_TEXT_LINE_SIZE as U64)
+    when lines == 0:
+        return GUI_ERR_NOMEM
+    when full > 0:
+        let rc: I32 = hub_text_wrap(font, text, box_w, lines, full)
+        when rc < 0:
+            ptr_free(lines)
+            return rc
+    let p: Ptr = ptr_calloc(1 as U64, GUI_TEXT_SIZE as U64)
+    when p == 0:
+        ptr_free(lines)
+        return GUI_ERR_NOMEM
+    let v: GuiTextLayout = *(p as *GuiTextLayout)
+    v.header = hub_header_create(HUB_GUI_TEXT, GUI_TEXT_SIZE as U32)
+    v.lines = lines
+    v.full_count = full
+    v.box_w = box_w
+    v.box_h = box_h
+    v.line_px = line_px
+    v.max_lines = box_h / line_px
+    v.align = align as U8
+    v.valign = valign as U8
+    v.overflow = overflow as U8
+    v.ellipsis_line = -1
+    v.line_count = full
+    when v.line_count > v.max_lines:
+        v.line_count = v.max_lines
+    v.clipped = 0 as U8
+    when full > v.max_lines:
+        v.clipped = 1 as U8
+        when overflow == GUI_OVERFLOW_ELLIPSIS as I32:
+            let gi: HubGlyphInfo = HubGlyphInfo {
+                x: 0 as U16, y: 0 as U16, w: 0 as U16, h: 0 as U16,
+                advance: 0 as U8, bearing_y: 0 as I8, reserved0: 0 as U8, reserved1: 0 as U8
+            }
+            when hub_font_glyph(font, GUI_ELLIPSIS_CP, gi as Ptr) == 0:
+                ptr_free(lines)
+                ptr_free(p)
+                return TEXT_ERR_NOGLYPH
+            let ell_w: I32 = hub_font_rec_advance(gi as Ptr) as I32
+            let keep: I32 = v.line_count
+            loop:
+                when keep <= 0:
+                    break
+                let row: Ptr = hub_text_line_at(lines, keep - 1)
+                let ok: I32 = gt_shrink_ellipsis(font, text, box_w, row, ell_w)
+                when ok < 0:
+                    ptr_free(lines)
+                    ptr_free(p)
+                    return ok
+                when ok == 1:
+                    v.line_count = keep
+                    v.ellipsis_line = keep - 1
+                    break
+                # 这一行连「一个码点 + 省略号」都塞不下：整行让位，往上再试
+                keep = keep - 1
+            when v.ellipsis_line < 0:
+                v.line_count = 0
+    *(p as *GuiTextLayout) = v
+    *(out as *Ptr) = p
+    return GUI_ERR_OK

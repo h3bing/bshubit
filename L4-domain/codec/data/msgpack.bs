@@ -33,11 +33,23 @@ fn mp_u16() -> I32:
     let lo: I32 = mp_u8()
     return hi * 256 + lo
 
+# 4 字节大端。**判高��**而不是让 I32 的乘积自己绕：
+# `0x80000000` 在 I32 里是 -2147483648，而它作为 map32/array32 的**元素数**会让
+# `mp_dec_map` 的 `i >= n` 在 i=0 就成立 —— 于是一份声明了 21 亿个元素的文档
+# **解成一张空表、rc=0**：「解码成功而内容是错的」（§10.1.1 那一族）。
+# 长度域那一侧（`mp_bytes`）靠 `n < 0` 兜住了，**计数**这一侧原先没人兜。
 fn mp_u32() -> I32:
     let a: I32 = mp_u8()
     let b: I32 = mp_u8()
     let c: I32 = mp_u8()
     let d: I32 = mp_u8()
+    when MP_FAIL == 1:
+        return 0
+    when a >= 128:
+        # 高位为 1 = 值 ≥ 2^31。本层的长度与计数都是 I32，装不下就是**装不下**，
+        # 不是「绕成负数再被别处收掉」—— 后者让「装不下」在计数那一侧无声通过
+        MP_FAIL = 1 as U8
+        return 0
     return a * 16777216 + b * 65536 + c * 256 + d
 
 # 大端 8 字节累加（U64 环绕算术保位型，规范 §11.3）
@@ -52,8 +64,12 @@ fn mp_u64acc() -> U64:
     return acc
 
 # 读 n 字节到堆串（以 0 结尾便于当字符串用；二进制由长度语义保证）
+# 判据写成 `n > MP_LEN - MP_POS`（**还剩多少**）而不是 `MP_POS + n > MP_LEN`
+# （**走过多少**）：后者的加法**真的绕** —— `MP_POS = 6`、`n = 0x7FFFFFFF` 时和是
+# -2147483643（实测），`> MP_LEN` 不成立，那道判被一份十一字节的输入就解除了。
+# 「还剩多少」永远是 `0..=MP_LEN`，没有绕得出来的余地（与 `b_raw` 同一格，§76.3）
 fn mp_bytes(n: I32) -> Ptr:
-    when n < 0 || MP_POS + n > MP_LEN:
+    when n < 0 || n > MP_LEN - MP_POS:
         MP_FAIL = 1 as U8
         return hub_calloc(1, 1)
     let buf: Ptr = hub_calloc((n + 1) as U64, 1)
@@ -112,9 +128,18 @@ fn mp_dec_value(a: Ptr) -> U64:
         let f: F32 = raw as F32
         return ir_float(a, f as F64)
     when b == 0xcb:
+        # 位重解释：`bits` 是读来的 8 个字节，要当 `F64` 重新解释。
+        # `bits as Ptr` 是被 §3.5.2 规则 4 禁止的整数→指针，给的是**那 8 个
+        # 字节本身**当指针（实测 1.0 → `0x3ff0000000000000`），紧接着解引用
+        # 就是 SIGSEGV。E1001 对 `I64` 不响 → 编译零诊断、门禁全过；
+        # 而 tests/cases 只有 msgpack_bigint（无 float 覆盖）→ 从未被跑到。
+        # 按 §17.4-4 在堆上开 8 字节。
         let bits: I64 = mp_u64acc() as I64
-        let bp: Ptr = &bits as Ptr
-        return ir_float(a, *(bp as *F64))
+        let cell: Ptr = ptr_calloc(8, 1)
+        ptr_write_i64(cell, bits)
+        let fv: F64 = *(cell as *F64)
+        ptr_free(cell)
+        return ir_float(a, fv)
     when b == 0xcc:
         return ir_int(a, mp_u8() as I64)
     when b == 0xcd:
@@ -160,6 +185,11 @@ fn mp_dec_value(a: Ptr) -> U64:
 
 # 映射解码：n 为键值对数 → MAP 子链（PAIR 按到达序）
 fn mp_dec_map(a: Ptr, n: I32) -> U64:
+    # 负的**元素数**是「装不下」，不是「零个元素」—— 而 `i >= n` 在 n<0 时立刻成立，
+    # 于是这一格若不判，一份声明 21 亿个元素的文档会解成一张**空表**且 rc=0
+    when n < 0:
+        MP_FAIL = 1 as U8
+        return 0 as U64
     let m: U64 = ir_map(a)
     let i: I32 = 0
     loop:
@@ -177,6 +207,10 @@ fn mp_dec_map(a: Ptr, n: I32) -> U64:
 
 # 数组解码：n 为元素数 → SEQ 子链
 fn mp_dec_array(a: Ptr, n: I32) -> U64:
+    # 与 `mp_dec_map` 同一格：负的元素数 = 装不下，不是零个元素
+    when n < 0:
+        MP_FAIL = 1 as U8
+        return 0 as U64
     let s: U64 = ir_seq(a)
     let i: I32 = 0
     loop:
@@ -343,9 +377,15 @@ fn mp_enc_node(out: HubSlice, a: Ptr, h: U64):
         mp_wint(out, ir_int_of(a, h))
     else when k == IR_KIND_FLOAT:
         let fv: F64 = ir_float_of(a, h)
-        let bp: Ptr = &fv as Ptr
+        # 位重解释（与本文件上面那处 decode 同一条）：堆上开 8 字节。
+        # `fv as Ptr` 给的是这 8 个字节本身当指针，交给 `mp_w64be` 写出去
+        # 就是**静默写错字节**（不是崩）—— 编译零诊断、门禁全过，
+        # 而 msgpack 的 float 路径无用例覆盖（bug.md §92.23）。
+        let cell: Ptr = ptr_calloc(8, 1)
+        *(cell as *F64) = fv
         mp_w(out, 0xcb)
-        mp_w64be(out, *(bp as *I64))
+        mp_w64be(out, *(cell as *I64))
+        ptr_free(cell)
     else when k == IR_KIND_BOOL:
         when ir_bool_of(a, h) == 1:
             mp_w(out, 0xc3)

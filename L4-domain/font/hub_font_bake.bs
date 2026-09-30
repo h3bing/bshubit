@@ -1,0 +1,306 @@
+# ================================================================
+# @title: HubGlyphBaker — 把光栅化出来的覆盖度登记进位图字体（两把尺合成一把）
+# @layer: L4-domain/font
+# @category: font
+# @description: `HubFont` 全库没有生产者：`hub_font_add_glyph` 只收调用方手填的矩形，`hub_font_render` 把轮廓光栅成一张与字体无关的独立灰度图。于是量宽用记录里的 U8 前进量、画图用缓存字形自己的 I32 前进量 —— 同一只字体两把尺。本模块是唯一那道桥：把 `HubCachedGlyph` 的覆盖图搬进图集，并把它的矩形/前进量/基线偏移登记成 `HubGlyphInfo`。七条判断：① **同尺唯一判点** —— 渲染器字号必须等于字体标称字号，不合回 -254 且烘焙器一字不写（尺度不合时 adv、off、墨迹全来自另一只尺，登记进去是把裂缝埋进图集）。② **搬运只从渲染器读** —— 本层绝不 import 字形缓存，烘焙结果一律经 `hub_font_render_cached` 取回（自开一张缓存 = 两份缓存两套命中率，淘汰永远修不干净）。③ **失败不消费图集** —— 记录字段装不下（-253）与图集见底（-255）都在写像素、动游标**之前**判定。④ **空格登记、缺字拒绝** —— 「这个码点有没有字」由**字面**回答：cmap 查回 gid 0 就是没有这个字，回 -251 且一图一记录都不留。形状判不了这条 —— .notdef 和空格都是「零墨迹、有前进量」，只看几何就会把缺字登记成空白，回退链从此不为它走档。有前进量而无墨迹（空格类）照样登记，矩形 (0,0,0,0) 且不占架位；直登口 bake_cover 没有字面可问，只能按形状退回最保守的一条（零宽零墨零前进 = 没有这个字）。登记过的码点再走一次只回 0、不再占一格（回退链正是反复走同一批码点的，否则图集被同一条链撑爆）。⑤ **架式排布、确定性** —— 一行放不下就换行，行高取该行最高字形；结果只由「烘焙顺序 + 图集尺寸」决定，重放逐字节可比。⑥ **图集存覆盖，不存颜色** —— 写入三通道同值、读也只取那一格，GRAY/RGB/RGBA 一条腿，没有格式分支；上色发生在绘制时，前景色进图集就等于换一次主题重烘一遍字体。⑦ **整段自足** —— `hub_font_bake_text` 逐字过一遍后，要么每个码点都有可画的字（回 0），要么停在第一个字面给不出字的码点（-251，前缀该登记的照登记）；「能不能量」与「能不能画」第一次有同一个答案
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_header.bs, L4-domain/font/hub_font.bs, L4-domain/font/hub_font_render.bs, L4-domain/font/hub_truetype.bs, L4-domain/font/hub_text_wrap.bs, L4-domain/media/hub_color.bs, L4-domain/media/hub_image.bs, ../../L6-app/gui/README.md
+# @ai_keywords: font, 图集, atlas, 烘焙, bake, 字形, 覆盖度, 排版, 两把尺, shelf packer, HubGlyphBaker
+# @usage: hub_font_baker_create(f as Ptr, r, bk as Ptr) → hub_font_bake_text(bk, txt, n)；
+#   没有字体文件时用 hub_font_bake_cover(bk, cp, cg) 直接把已光栅化的覆盖图登记进去
+# @complexity: medium
+# ================================================================
+#
+# 这一层为什么归 font、不归 gui：它搬运的是「一只字体的像素与记录」，gui 拿到的
+# 永远是一只已经自足的 HubFont。放到 gui 层去画，就是让每个控件各自决定架式排布
+# 与字段取整 —— 十处真相。铁律「回到那一层修复」。
+#
+# 与本层三只读口的分工（一格像素都不复制）：
+#
+#   hub_font_render_cached(r, cp) -> Ptr   光栅：这个码点长什么样、多宽
+#   hub_font_add_glyph(f, ...) -> I32      登记：把矩形挂到码点上（纯注册表）
+#   hub_font_bake_cover(bk, cp, cg) -> I32 桥：把前者画进后者的图集，并登记
+#
+# 码点合法性不在本层判（档号与覆盖率是 `gui_fontset` 的概念）：越界码点在 intmap
+# 看来只是另一个合法键，在这里拒绝等于凭空多一条判断。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+
+# ----------------------------------------------------------------
+# 一、本层补上的那个码（TEXT_ERR_* 家族 -251..-259 的 -255）
+# ----------------------------------------------------------------
+#
+#   -251 NOGLYPH = 这个码点这只字体给不出可画的字。两处产地同一个含义：字面没映射它
+#                  （cmap 查回的 gid 为 0），或根本没有字面；走 cover 直登时则看形状 ——
+#                  零宽零墨零前进就是 .notdef 本身
+#   -253 CAP     = 覆盖图给了，但记录装不下：12 字节字段窄了（前进量 > 255、
+#                  基线偏移越出 I8），或记录数组扩容失败。两种都是「这一格进不了表」
+#   -254 ARG     = 这组入参配不成一只自足的字体：空指针、头部 type 不对、宽高为负、
+#                  **渲染器字号与字体标称字号不合**
+#   -255 ATLAS   = 表和字段都装得下，图集见底了
+#
+# 尺度不合为什么是 -254 而不是新立一码，也不是 -255：`gui_fontset_add` 那条同尺度
+# 判点已经把它定成 ARG（这只字体进不了链 = 入参不合）。判点可以一层一个，读码的口径
+# 只能有一套 —— 同一句话在两处回两个码，调用方就得为同一个现场写两个分支。
+#
+# -255 为什么不复用 -253：一个是「记录这一格进不了表」，换 16 位记录就能救；一个是
+# 「像素池见底」，换一张大图集才能救。两种救法指向两个不同的现场，共用一码
+# 就等于让人拿放大镜去找不该动的那把扳手。
+const TEXT_ERR_ATLAS: I32 = -255
+
+const FB_SEP: I32 = 1          # 架位之间留 1 像素白，采样外溢吃不到邻字
+const FB_ADV_MAX: I32 = 255    # HubGlyphInfo.advance 是 U8
+const FB_BEAR_MAX: I32 = 127   # HubGlyphInfo.bearing_y 是 I8
+const FB_DIM_MAX: I32 = 65535  # x/y/w/h 是 U16
+const HUB_GLYPH_BAKER_SIZE: I32 = 48
+
+# ----------------------------------------------------------------
+# 二、视图（不占类型段位：与 HubGlyphInfo / HubTextLine 同口径）
+# 烘焙器是「游标 + 两个借用指针 + 三个遥测计数」，没有身份也没有堆资源，
+# 它既不拥有字体也不拥有渲染器，因此没有 free。
+# ----------------------------------------------------------------
+
+view HubGlyphBaker:
+    font:     Ptr @ 0     # -> HubFont：像素与记录的唯一落处（借用）
+    rend:     Ptr @ 8     # -> HubFontRender：覆盖图的唯一来源（借用）
+    cur_x:    I32 @ 16    # 下一个架位的左沿 + 1（0 = 未装配）
+    cur_y:    I32 @ 20    # 当前架位行顶 + 1
+    row_h:    I32 @ 24    # 该行已占高度（含 FB_SEP）
+    reused:   I32 @ 28    # 遥测：码点已有记录、零消耗返回 0 的次数
+    inkless:  I32 @ 32    # 遥测：无墨迹但仍登记的字形数（空格类）
+    bad:      I32 @ 36    # 遥测：被拒的烘焙次数（字段装不下 + 图集见底）
+    reserved: I32 @ 40    # 保留，必须为 0
+
+# ----------------------------------------------------------------
+# 三、身份判定（认对象只认头部 type）
+# ----------------------------------------------------------------
+
+fn fb_font_is(p: Ptr) -> Bool:
+    when p == 0:
+        return false
+    when (*(p as *HubFont)).header.type != HUB_FONT:
+        return false
+    return true
+
+fn fb_rend_is(p: Ptr) -> Bool:
+    when p == 0:
+        return false
+    when (*(p as *HubFontRender)).header.type != HUB_FONT_RENDER:
+        return false
+    return true
+
+fn fb_cg_is(p: Ptr) -> Bool:
+    when p == 0:
+        return false
+    when (*(p as *HubCachedGlyph)).header.type != HUB_CACHED_GLYPH:
+        return false
+    return true
+
+# ----------------------------------------------------------------
+# 四、生命周期：绑定一只字体与一台光栅化器
+# 尺度只在这一个入口判（与 gui_fontset 的 add 同一条纪律：收档时判一次，
+# 绑定之后每格像素无条件同尺，烘焙路径上不再回头比字号）。
+# ----------------------------------------------------------------
+
+# 就地装配：成功回 0 并摆好游标；失败回 -254，out 已归零（不留半只烘焙器）
+fn hub_font_baker_create(font: Ptr, rend: Ptr, out: Ptr) -> I32:
+    when out == 0:
+        return TEXT_ERR_ARG
+    ptr_memset(out, 0, HUB_GLYPH_BAKER_SIZE as U64)
+    when !fb_font_is(font) || !fb_rend_is(rend):
+        return TEXT_ERR_ARG
+    when (*(font as *HubFont)).size_px as I32 != (*(rend as *HubFontRender)).size_px:
+        return TEXT_ERR_ARG
+    (out as HubGlyphBaker).font = font
+    (out as HubGlyphBaker).rend = rend
+    (out as HubGlyphBaker).cur_x = FB_SEP + 1
+    (out as HubGlyphBaker).cur_y = FB_SEP + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 五、覆盖图搬运（图集布局的唯一实现处）
+# 写三通道同值、读也只取那一格：格式分支留在 hub_image 一处，本层一条腿走到底。
+# 整矩形逐像素覆写（不是「只写非零覆盖」），同一坐标被第二次登记时不留上一次残笔。
+# ----------------------------------------------------------------
+
+fn fb_blit(atlas: HubImage, x0: I32, y0: I32, src: HubImage, w: I32, h: I32):
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let v: U8 = hub_image_pixel_color(src, x as U32, y as U32).r
+            hub_image_set_pixel_color(atlas, (x0 + x) as U32, (y0 + y) as U32,
+                hub_color_rgba(v, v, v, 255 as U8))
+            x = x + 1
+        y = y + 1
+
+# 记一笔被拒的账再回码：现场（字段 / 图集）只有一个读数入口
+fn fb_reject(bk: Ptr, code: I32) -> I32:
+    (bk as HubGlyphBaker).bad = (bk as HubGlyphBaker).bad + 1
+    return code
+
+# 游标存的是「下一格左沿 + 1」（与 create 摆下的 FB_SEP + 1 同一个约定）：有墨迹的字
+# 之后留一列白，采样外溢吃不到邻字；零墨迹的那一格（空格类）不占架位 —— 它没有像素可护
+fn fb_next_x(nx: I32, w: I32) -> I32:
+    when w <= 0:
+        return nx + 1
+    return nx + w + FB_SEP + 1
+
+# ----------------------------------------------------------------
+# 六、烘焙一格：已光栅化的覆盖图 -> 图集 + 记录（唯一的像素写者、唯一的游标移动者）
+# 判定顺序即失败口径：认对象 -> 量字段 -> 查重复 -> 算架位 -> 登记 -> 画像素 -> 走游标。
+# 登记是唯一的提交点：它之前任何一步失败，图集一个字节没动、游标一格没走，
+# 下一次烘焙落在**同一个**架位上（重放逐字节可比就靠这一条）。
+# ----------------------------------------------------------------
+
+fn hub_font_bake_cover(bk: Ptr, cp: I32, cg: Ptr) -> I32:
+    when bk == 0:
+        return TEXT_ERR_ARG
+    when !fb_font_is((bk as HubGlyphBaker).font) || !fb_cg_is(cg):
+        return TEXT_ERR_ARG
+    let g: HubCachedGlyph = *(cg as *HubCachedGlyph)
+    let w: I32 = g.w
+    let h: I32 = g.h
+    let adv: I32 = g.adv
+    let top: I32 = g.off_y - h
+    when w < 0 || h < 0 || adv < 0:
+        return TEXT_ERR_ARG
+    # 零宽且零前进：不是「一个空字」，是「没有这个字」。cmap 没映射的码点落到
+    # .notdef，光栅出来就是这张图 —— 登记进去，测量会白加 0、覆盖率会白记一格命中，
+    # 整只字体从此对这类码点假装自己画得出。
+    when w == 0 && h == 0 && adv == 0:
+        return TEXT_ERR_NOGLYPH
+    when adv > FB_ADV_MAX || top > FB_BEAR_MAX || 0 - top > FB_BEAR_MAX:
+        return fb_reject(bk, TEXT_ERR_CAP)
+    when w > FB_DIM_MAX || h > FB_DIM_MAX:
+        return fb_reject(bk, TEXT_ERR_CAP)
+    # 字体只经指针视图取用，绝不 `let fsp: HubFont = *(...)` 抄一份：登记要改的是
+    # recs / rec_n / 内嵌 intmap，抄来的那份改完就丢，图集与账本会各说一套。
+    let fp: Ptr = (bk as HubGlyphBaker).font
+    let old: HubGlyphInfo
+    when hub_font_glyph(*(fp as *HubFont), cp, old as Ptr) != 0:
+        (bk as HubGlyphBaker).reused = (bk as HubGlyphBaker).reused + 1
+        return 0
+    when w == 0 || h == 0:
+        (bk as HubGlyphBaker).inkless = (bk as HubGlyphBaker).inkless + 1
+    let atlas: HubImage = (*(fp as *HubFont)).atlas
+    let aw: I32 = atlas.width as I32
+    let ah: I32 = atlas.height as I32
+    let nx: I32 = (bk as HubGlyphBaker).cur_x - 1
+    let ny: I32 = (bk as HubGlyphBaker).cur_y - 1
+    let rh: I32 = (bk as HubGlyphBaker).row_h
+    when nx + w > aw:
+        ny = ny + rh
+        nx = FB_SEP
+        rh = 0
+    when ny + h > ah || nx > FB_DIM_MAX || ny > FB_DIM_MAX:
+        return fb_reject(bk, TEXT_ERR_ATLAS)
+    when hub_font_add_glyph(*(fp as *HubFont), cp, nx as U16, ny as U16, w as U16, h as U16,
+        adv as U8, top as I8) < 0:
+        return fb_reject(bk, TEXT_ERR_CAP)
+    when w > 0 && h > 0:
+        fb_blit(atlas, nx, ny, g.img, w, h)
+    when h + FB_SEP > rh:
+        rh = h + FB_SEP
+    (bk as HubGlyphBaker).cur_x = fb_next_x(nx, w)
+    (bk as HubGlyphBaker).cur_y = ny + 1
+    (bk as HubGlyphBaker).row_h = rh
+    return 0
+
+# ----------------------------------------------------------------
+# 七、烘焙一个码点（走缓存）与一段文本（走唯一的解码腿）
+# ----------------------------------------------------------------
+
+# 「这个码点到底有没有字」由字面回答，不由形状猜：cmap 没映射的码点落到 .notdef，
+# 光栅出来是「有前进量、零墨迹」—— 和空格一模一样。只看几何就会把缺字登记成空白，
+# 回退链从此不再为它走档，整只字体对这类码点假装自己画得出。
+fn fb_mapped(rend: Ptr, cp: I32) -> Bool:
+    let ttf: Ptr = (*(rend as *HubFontRender)).ttf
+    when ttf == 0:
+        return false
+    return hub_ttf_char_to_gid(*(ttf as *HubTtf), cp) != 0
+
+# 取覆盖图 -> 登记。没有字面、或字面没映射这个码点 = 画不出这个字，本层不补占位方块
+fn hub_font_bake_glyph(bk: Ptr, cp: I32) -> I32:
+    let rend: Ptr = (bk as HubGlyphBaker).rend
+    when !fb_rend_is(rend):
+        return TEXT_ERR_ARG
+    when !fb_mapped(rend, cp):
+        return TEXT_ERR_NOGLYPH
+    let cg: Ptr = hub_font_render_cached(rend, cp)
+    when cg == 0:
+        return TEXT_ERR_NOGLYPH
+    return hub_font_bake_cover(bk, cp, cg)
+
+# 整段自足判据：每个码点都要有字形，缺一个就停在第一个缺上并回它的码。
+# 解码复用 tw_cp —— 全库只有一条 UTF-8 腿，这里不重排字节，也不数半个字符。
+fn hub_font_bake_text(bk: Ptr, text: Ptr, n_text: I32) -> I32:
+    when text == 0 || n_text < 0:
+        return TEXT_ERR_ARG
+    let pos: I32 = 0
+    loop:
+        when pos >= n_text:
+            break
+        # `out_len` 是 `tw_cp` 的 `I32` 出参 → 堆 out 单元（§17.4-4）：
+        # 栈上 `I32` 的地址在 §7.6a 之后已无拼法（`wlen as Ptr` 是被 §3.5.2
+        # 规则 4 禁止的整数→指针，给的是值 0，bug.md §92.15）。
+        let wlen_cell: Ptr = ptr_calloc(4, 1)
+        let cp: I32 = tw_cp(text, pos, n_text, wlen_cell)
+        let wlen: I32 = ptr_read_i32(wlen_cell)
+        ptr_free(wlen_cell)
+        let rc: I32 = hub_font_bake_glyph(bk, cp)
+        when rc < 0:
+            return rc
+        pos = pos + wlen
+    return 0
+
+# ----------------------------------------------------------------
+# 八、遥测读数（负数 = 这还不是烘焙器，不回 0 假装没有这回事）
+# ----------------------------------------------------------------
+
+fn hub_font_baker_font(bk: Ptr) -> Ptr:
+    when bk == 0:
+        return 0 as Ptr
+    return (bk as HubGlyphBaker).font
+
+fn hub_font_baker_rend(bk: Ptr) -> Ptr:
+    when bk == 0:
+        return 0 as Ptr
+    return (bk as HubGlyphBaker).rend
+
+# 下一格会落在图集哪里（-1 = 还没有烘焙器）；游标只由第六节那一处移动
+fn hub_font_baker_x(bk: Ptr) -> I32:
+    when bk == 0:
+        return 0 - 1
+    return (bk as HubGlyphBaker).cur_x - 1
+
+fn hub_font_baker_y(bk: Ptr) -> I32:
+    when bk == 0:
+        return 0 - 1
+    return (bk as HubGlyphBaker).cur_y - 1
+
+fn hub_font_baker_reused(bk: Ptr) -> I32:
+    when bk == 0:
+        return 0 - 1
+    return (bk as HubGlyphBaker).reused
+
+fn hub_font_baker_inkless(bk: Ptr) -> I32:
+    when bk == 0:
+        return 0 - 1
+    return (bk as HubGlyphBaker).inkless
+
+fn hub_font_baker_bad(bk: Ptr) -> I32:
+    when bk == 0:
+        return 0 - 1
+    return (bk as HubGlyphBaker).bad

@@ -1,0 +1,845 @@
+# L6-app/gui —— 投影壳子系统
+
+> **状态**：P0 形状 + 帧解码 + 热加载回环**已落地**（`L4-domain/gui/gui_widget.bs`、`gui_frame.bs`、`L6-app/gui/gui_window.bs`；门禁 `gui_widget_shape`、`gui_frame_tree`、`agent_gui_roundtrip` 三张已登记期望）；P1 的排版与布局已落地（`L4-domain/font/hub_text_wrap.bs` 断行 + `L4-domain/gui/gui_text.bs` 组装 + `L4-domain/gui/gui_layout.bs` 盒求解 + `L4-domain/gui/gui_fontset.bs` 字体回退链，门禁 `gui_text_wrap`、`gui_text_layout`、`gui_layout`、`gui_fontset`）；**P2 的像素侧已落地**（`L4-domain/font/hub_font_bake.bs` 把真 TTF 覆盖度烘进图集 + `L4-domain/font/hub_font_draw.bs` 按图集落色 + `L4-domain/gui/gui_surface.bs`(1001) 走树前序合成 + `label`/`progress`/`button`/`pages`/`input_line`/`input_multi`/`list_rows`/`collapse`/`table_view`/`radio_group`/`check_group`/`image` 十二件自绘（容器第一次自己铺底，父子同树的**前序**因此从「自陈无输入」变成可判；`input_line` 交出的是另一件事：**「单行」在帧里没有产地，只能由绘制层兑现**；`input_multi` 交出的又是另一件事：**行数那一格有产地（`s.rows`），但它赢不过盒** —— 两把尺取小，谁单独赢都是错；`list_rows` 交出的是第三件事：**容器不只铺底 —— 行分隔线的三格（子盒顶 / 可绘区 / `border_w`+`border`）全有产地，而行高数组、滚动偏移、回收窗口还在 `impl` 里没有产地，所以「可变高度」与「滚动」今天不画；`collapse` 交出的是第四件事：**容器画的标题只占盒顶一行，不占整盒** —— 分组这个 kind 的盒天生比字大（盒里要放子），照 button 把字排进整个可绘区，标题就落到盒腰、与子的墨叠在一起，而「父的字在上、子的墨在下」这条不重叠正是这一件唯一的结构承诺；收成 `line_px` 一行之后它才第一次可判（valign 三档同一幅图、三档的墨都不进子的带），且**父不代子画一个字**（「只调父的 draw」与「整棵树走一遍」必须是两幅图，幅数差就是子的墨）；展开位图仍在 `impl` 没有产地 —— **不画一枚恒定的三角假装会折叠**；`table_view` 交出的是第五件事：**这一表里唯一一件二维的容器只画列线，不画行线** —— 行线那条腿 `list_rows` 已经有了且判得更全，表要行线的正确画法是挂进一个 `list_rows`、两件各画自己那一轴（门禁案 20 的 F 档就是证人：同一帧里横线来自父、竖线来自子）；列线的**位置取子盒 `box_x`、高取这张子盒自己的高**（一张比别的矮的格子，它下面那一段必须没有线），而**列宽数组 + 滚动 + 表头**仍在 `impl` 没有产地 —— 所以既不按 `w / 子数` 等分，也不按可绘区缩进（改 pad 整幅图一格不许动），贯通全表那一格更不画；**`image`（第 12 件）交出的是第七件事：样式那一格存的是问题（门牌），不是答案（矩形）** —— `wide: 4` 加上 `sizeof(GuiStyle) == 44` 从结构上就不让一块矩形进门，而绘制每帧回**当前库**再查一次，热换素材因此第一次在像素上看得见），门禁 `gui_render_headless`、`font_bake` 已登记期望，113 靶（112 灭 + 1 靶的落点是语言自己的移位陷阱，见 bug.md §55.6）**+ 本轮 `image` 那 7 靶 7 灭**（`tests/mutate_icon_path.py`））；**素材这一侧也已落地**（`tests/tools/icons_bake.bs` 确定性烘出 `resource/icons.png`(8292 B, 64×32 RGBA8) + `resource/icons.json`(8 条) —— **一张表同时产像素与文档**；`L4-domain/gui/gui_icon.bs`(1004) 装载 + 「id → 图集矩形」唯一解析点，-206 与 -218 两位码从此有了消费者；`png_decode` 的第一张考卷一次抓出三处（行错位 / 块长不判 / 解多解少都放行）；`L2-structure/hub_path.bs` 因装载真素材当场段错误而被查出**柔性尾在内联值语言里静默失效**（长度那一格还是对的，只有内容是垃圾），改成 `data: Ptr` 并补上它的第一张门禁）—— 新登记 `gui_icon`（十三案）、`hub_path`（七案）、`png_roundtrip`（四案）三张期望，突变表 `tests/mutate_icon_path.py` **69 靶全杀**（图标 15 + 路径 **9** + 主题 7 + 绘制 7 + **主题门禁 4** + **png 19** + **文本 8**；含一条先 MISSED、补了两格反向输入才翻成判点的 I12，以及同样先 MISSED 的 HT6 —— 门面函数没人问过，见 bug.md §56.6、§57、§五十八、§五十九、§六十、§六十一、§六十二）；**本轮另立第六张期望 `hub_text`（七案）**：L1-base 的第一张门禁，钉的是与 `hub_path` 同构同病的那一份柔性尾（`hub_text_body` 读的是栈，而**长度那一格永远是对的** —— 同一份探针旧版 body 前五格两次运行不同值），顺带拆掉 `hub_path_resolve` 那条第二条腿（15 行走下来 11 行与 `normalize` 不同答案，二者择一见 §六十二）；**本轮另立第五张像素期望 `png_filter`（十一案）**，把 §59.8 ① 那笔三度顺延的账结掉 —— 四条滤波腿各要自己的输入、三处 Paeth 平局各有产地（其中一处稠密档数不出来，另立手算档）、三条长度判据两条补上产地一条按构造测不出来；紧接的一刀又给 **IHDR 定长那一判**造了输入（案 11：删掉尾部四格而框自洽 → 撤判后解出一张看着正常的 3×2 灰度），`out_cap` 那一判按 §60.9 的要求重估过一遍，结论不变而有读数（bug.md §六十一）——**这一刀 `png.bs` 一个字都没改**，缺的从来是输入与靶；这张新考卷**第一跑就抓出一处真缺陷**（`ft=5` 被当成 `None`，回一张非空的错图），也带出两笔事故账（`git checkout` 毁掉未提交的加固 + 一行相对 import 让同一份 `codec_registry.bs` 装两遍，见 bug.md §60.6、§60.7）；**本轮另立第四张像素期望 `gui_render_theme`（六案）**，把 README 挂了很久的那一格「主题缺失 → -205 且不画任何像素」补上 —— 三个同码不同产的 -205 各带自己的救法证人；这张新考卷也是 §58.6 那条成本规矩的第一次执行：**新的像素证人一律另立新文件**，不再往 4251 行那张上长；`gui_theme.bs`(1002) 也已落地（主题文档装载 + 档位名 → 裸值唯一解析点，门禁 `gui_theme` 已登记期望（含案 6 那五篇 `icon` 文档），25 靶 25 灭）；**帧里的 `s` 已接到绘制路径**（`gui_frame.bs` 解 `s` → 在当前主题的基线上覆盖 → 一份堆上 `GuiStyle`，归属记在 `Widget.reserved` 的 `WIDGET_STYLE_OWNED` 位上、由 `widget_free` 单点释放；键名不在册 = `A2UI_ERR_STYLEKEY` -227，没有当前主题 = -205，**不拿全零当默认**；判点见 `gui_frame_tree` 案 11「解出来对不对」与 `gui_render_headless` 案 14「画的时候用的是不是它」）。`image` 那一件等的两格本轮都补上了：词表加了第 15 个键 `icon`（`kind: ICON`、`hi = GUI_ICON_NUM_MAX`、`off: 40`、**`wide: 4` 存的是一格整数门牌**），载体从 48 字节改成 44（`icon` 占到最后一格，不留哑尾），装载/查表那侧 `gui_icon.bs` 早已落地，于是 `draw` 有活可干 —— 且它等的**不是**「一个指针」：`icon_id: Ptr` 那条路在本语言里活不过解帧（见 bug.md §57）。`radio_group`/`check_group` 也已于前一轮接上产地并落地（选项文本走的正是子链这条腿 —— 这一 kind 进了 `widget_kind_is_container`，选中态早有产地：帧里的 `v` 整数进 `Widget.value`；见 §5.6 与门禁案 21、案 22）。**本轮补上的正是上一轮留白的那一格**：换一座库里同一门牌指向不同矩形 —— 第二座库真的造出来了（在内存里，不新落素材），`gui_icon` 案 9 判「门牌 → 矩形」这张表的换库语义，`gui_render_headless` 案 24 判它一路走到像素（见 bug.md §57.7 ①、§五十八）。**未落地**：把回退链接进换行与盒求解、`GuiSurface` 之外的离屏面与 `present`。本文件仍是 GUI 侧形状的唯一权威来源。
+> **上游**：`AI编程范式.md` §2.4 / §六（GUI 是辅助工具、agent 状态的投影）；`README.md` 总纲 §五；`hub.md` §六·§八（段位）
+> **对偶**：`L6-app/agent/README.md`（agent 侧形状权威）—— 两文件的接缝只在 §六 A2UI 契约一处
+> **约束来源**：`bootcompiler/lang_spec.clean.md`（语言规范）、`bug.md`（已知能力边界）
+
+本目录把范式里那句「GUI 退化为一个展示壳」落成**可判的形状**：视图布局、三张注册表、
+A2UI 帧契约、错误码家族、磁盘 schema、内存纪律、离线门禁。
+形状的落地次序沿用 agent 侧的成规：**先出视图 + 注册表行 + 空实现 + 门禁桩，再填函数体**。
+
+---
+
+## 一、定位：投影，不是产品
+
+四条不可协商的口径，全部来自 `AI编程范式.md`，在本层写成判据：
+
+| 范式原文 | 本层的判据 |
+|---|---|
+| GUI 是 agent 状态的投影，不是应用主体 | 客户端**不持有任何业务真相**；一切状态变更只能经 A2UI 帧从服务端到达 |
+| 客户端无状态，只持有当前可见的树 | 客户端永远只有**一棵 UI 树**；没有路由、页面栈、导航器（§5.7） |
+| 界面由 agent 动态决定（模板选择 + 填充） | 客户端**不认识**「业务」二字：它只解 JSON Schema、只按 `WidgetOps` 表画（§四、§五） |
+| 复杂的东西上移到服务器 | 布局求解、文本换行以外的策略、主题切换决策、图标语义选择，全部在服务端 |
+
+**一句话分工**：客户端只做「解树 → 算布局 → 画 → 转事件」，四件事之外的一律拒绝实现。
+任何一条判据在代码里做不到，就写进 §十「向底层请求单」，不许在客户端加逻辑凑过去。
+
+**为什么还要 GUI**：agent 是主体，但人是**发起者与验收者**（范式 §1.3）。
+登录、选工作目录、输入需求、确认任务、选方案、看进度、收产物——这七件事需要一个低摩擦的入口，
+GUI 的存在价值就是把这七件事做到最薄，其余一概不做。
+
+---
+
+## 二、类型段位（须写入 `core.bs` 双表）
+
+三段，互不相交。**§2.1 / §2.2 两段不碰 agent 的 1200～1240**；§2.3 那四个号**就在 agent 段里**——
+页面栈/模板/槽填充/投影节流的真相在服务端，所以段位归 `agent/README.md` §一 统一登记，
+本文只复述形状，**不另开一份登记表**（两处登记 = 两处真相）。
+
+### 2.1 L4-domain/gui —— 领域能力（1001 ～ 1020）
+
+`HUB_WIDGET = 1000` 已在 `core.bs` 登记，但**全库零实现**（只有 `acp.bs` 一句注释提到它）。
+本层把它当**控件节点**的唯一类型段位，其余按用途续编：
+
+| 段位 | 常量 | 承载视图 | 归属模块 |
+|---|---|---|---|
+| 1000 | `HUB_WIDGET` | `Widget`（已存在常量，本层首次落地其布局） | `L4-domain/gui/gui_widget.bs` |
+| 1001 | `HUB_GUI_SURFACE` | `GuiSurface`（**已落地**：一块自有 `HubImage` 像素 + 本帧现场 + 遥测三格；**不设脏标记**，见 §3.1 落地口径） | `L4-domain/gui/gui_surface.bs` |
+| 1002 | `HUB_GUI_THEME` | `GuiTheme`（**已落地**：装的是文档模型指针 + 两个 handle，**不是第二份色值表**；要样式就 `gui_theme_style` 现铺，见 §八 落地口径） | `gui_theme.bs` |
+| 1003 | `HUB_GUI_TEXT` | `GuiTextLayout`（换行/对齐后的行盒数组） | `gui_text.bs` |
+| 1004 | `HUB_GUI_ICON` | `GuiIconStore`（resource 图标库解码后的图集索引） | `gui_icon.bs` |
+| 1005 | `HUB_GUI_LAYOUT` | `GuiLayout`（一次布局求解的结果：盒数组 + 基线） | `gui_layout.bs` |
+| 1006 | `HUB_GUI_BACKEND` | `GuiBackend`（host_api 实例：窗口/事件/帧） | `gui_backend.bs` |
+| 1007 | `HUB_GUI_FONTSET` | `GuiFontSet`（多字体回退链 + 字号档） | `gui_fontset.bs` |
+| 1008～1020 | 预留 | —— | —— |
+
+### 2.2 L6-app/gui —— 应用壳（1300 ～ 1320）
+
+| 段位 | 常量 | 承载视图 | 归属模块 |
+|---|---|---|---|
+| 1300 | `HUB_GUI_APP` | `GuiApp`（app 层：字体/配置/主窗口生命周期） | `L6-app/gui/gui_app.bs` |
+| 1301 | `HUB_GUI_WINDOW` | `GuiWindow`（mainwindow 层：当前树 + 焦点 + 消息派发） | `gui_window.bs` |
+| 1302 | `HUB_GUI_FRAME` | `GuiFrame`（一帧的装配状态：树 → 表面 → 提交） | `gui_frame.bs` |
+| 1303 | `HUB_GUI_EVENTQ` | `GuiEventQ`（设备事件 → 语义事件的转换与排队） | `gui_eventq.bs` |
+| 1304～1320 | 预留 | —— | —— |
+
+### 2.3 agent 侧的投影位（1237 ～ 1240）
+
+A2UI 在 **agent 侧**的类型（模板目录、槽填充、页面栈节点）**归 agent 段**，因为真相在服务端：
+
+| 段位 | 常量 | 承载视图 |
+|---|---|---|
+| 1237 | `HUB_UI_PAGE` | `UiPage`（服务端页面栈的一个节点：树文本 + 页 id + 待回传事件表） |
+| 1238 | `HUB_UI_TEMPLATE` | `UiTemplate`（模板行：id/version/slots 目录项） |
+| 1239 | `HUB_UI_FILL` | `UiFill`（一次槽填充的载荷） |
+| 1240 | `HUB_UI_STREAM` | `UiStream`（agent 动态 → progress 帧的节流游标） |
+
+**登记纪律**（agent README §一 的同一条教训）：新段位必须在 `core.bs` 的
+`hub_type_is_valid` 与 `hub_type_name` **两处**登记。当前 1000 段是逐常量白名单
+（`when t == HUB_WIDGET:`），**新增一个常量改一个 `||`，就是下一次「1231 式漏登记」**——
+所以本层落地时把 1001～1020 一次性收成**区间**
+`when t >= HUB_WIDGET && t <= HUB_GUI_FONTSET: return true`，
+1300～1320 与 1237～1240 同理收成区间；**上限常量本身仍是那条线**，越界照旧拒。
+
+---
+
+## 三、架构：app – mainwindow – widget
+
+```
+                    ┌───────────────────────────────────────────┐
+   A2UI 帧（JSON）─▶│  gui_window（mainwindow 层）              │
+                    │  解树 → 布局求解 → 投递重绘；转发消息      │
+                    └───────────────────┬───────────────────────┘
+                                        │ 持有
+                                        ▼
+                    ┌───────────────────────────────────────────┐
+                    │  Widget 树（L4 gui_widget）                │
+                    │  每节点：kind + style + layout + 自绘 image │
+                    └───────────────────┬───────────────────────┘
+                                        │ 镶嵌于
+                                        ▼
+                    ┌───────────────────────────────────────────┐
+                    │  gui_app（app 层）                        │
+                    │  字体链 · 主题 · 图标库 · 配置 · 后端窗口   │
+                    └───────────────────┬───────────────────────┘
+                                        │ host_api（§五之3 表）
+                                        ▼
+                              X11 / Win32 / Android / 鸿蒙
+```
+
+| 层级 | 职责（唯一） | 不许做的事 |
+|---|---|---|
+| **app** | 字体加载与三级缓存、主题装载、图标库装载、配置读取、主窗口创建/销毁、消息总派发 | 任何业务语义、任何页面概念 |
+| **mainwindow** | 动态创建控件树（JSON 解码 → Widget 树）、整树替换、焦点与命中、消息转发 | 页面栈、路由、缓存上一棵树 |
+| **widget** | 全部自绘（**零原生控件**） | 反向持有窗口、直接读写磁盘、直接发网络包 |
+
+**运行时只负责创建主窗口和消息转发**（范式 §6.2）。`gui_app` 的 `main()` 之外不再有任何常驻逻辑。
+
+### 3.1 渲染模型
+
+```
+每个 widget 在自己的 image 上自绘（脏区才重绘）
+        │  bitblt（hub_image_blit）
+        ▼
+   合成到父 widget 的 image
+        │  bitblt
+        ▼
+   合成到 GuiSurface（主窗口表面）
+        │  提交帧（host_api.present）
+        ▼
+   平台后端（X11 blit_rgb / Win32 DC）
+```
+
+三条口径：
+
+1. **镶嵌关系由布局决定**：widget 不自主决定位置与尺寸；`GuiLayout` 一次求解出全部盒，绘制只读盒。
+2. **外观不硬编码**：颜色/间距/圆角/字号一律取自 `GuiTheme`；widget 源码里出现字面量颜色即破规。
+3. **图标不自绘**：一律从 `GuiIconStore`（`resource/icons.json`，范式 §6.3）按图标 id 取图集矩形，
+   `hub_image_blit` 贴；查不到 id → 显式回 `GUI_ERR_ICON`，不许画个占位方块糊过去。
+
+> **P2 落地的是这条链的下半段，不是全部**（读代码前先看清哪半已接上）：`gui_surface_paint(s, root)`
+> 让**所有**控件画进同一块 `GuiSurface` 像素，按**前序**逐件调 `WidgetOps.draw`——父先铺底、子后叠上。
+> 上图那套「各自一块离屏面 + bitblt 上行」用的是 `gui_layout` 产出的**后序** `next_draw` 链，
+> 两套次序不混用；`Widget.surface` / `surface_dirty` / `next_draw` 三格今天是**只写不读的空格**
+> （`gui_layout` 串链、无人消费；`gui_widget_shape` 逐格钉住偏移，为的是离屏那刀落地时不漂）。
+> 于是 `surface_paint` 的判据是「一帧一面、全帧重绘」：帧级脏在 `GuiWindow.needs_draw`（已判），
+> 区域级脏矩形全库无底座（§十之5），本层不拿一个字段假装做了增量。离屏那刀落地时再接 `next_draw`。
+
+### 3.2 已具备的底座 / 缺的东西（事实清单）
+
+**已存在，直接复用**（不许另写一份）：
+
+| 需要 | 现成的 | 位置 |
+|---|---|---|
+| 可绘像素面 | `hub_image_create(w,h,ch,depth,fmt)` / `hub_image_pixel_color` / `hub_image_set_pixel_color` / `hub_image_blend(base,overlay)` | `L4-domain/media/hub_image.bs` |
+| bitblt | `hub_image_blit(dst,dx,dy,src,sx,sy,sw,sh)`、`hub_image_blit_copy`、`hub_image_opacity`、`hub_image_scale_{nearest,bilinear,alpha}` | `hub_image_fx.bs` |
+| 裁剪栈 | `gfx_clip_push(img,ctx,…)` / `gfx_clip_pop` / `gfx_clip_depth`；视口 `gfx_set_viewport` / `gfx_clamp_viewport` / `gfx_disable_viewport`；变换 `gfx_set_transform` + `gfx_tfx_*` / `gfx_tdev_*` | `hub_gfx.bs` |
+| 矢量图元 | `hub_gpath_add_round_rect/add_circle/add_polygon`、`hub_shape_*`（`round_rect`/`sector`/`ring`/`ellipse`/`regular`） | `hub_gpath.bs`、`hub_shape.bs` |
+| 填充/描边 | `gfx_fill_rect` / `gfx_fill_path` / `gfx_stroke_path` / `gfx_stroke_thin` / `gfx_line` / `gfx_fill_tri`（笔色笔宽走 `gfx_set_pen` / `gfx_set_width` / `gfx_set_cap_join`） | `hub_gfx.bs` |
+| 图层 z 序 | `hub_layers_push/pop/flatten/set_active`、`HubLayer{img, offset_x/offset_y, opacity, visible}` | `hub_layer.bs` |
+| 颜色代数 | `hub_color_rgba` / `hub_color_blend` / `hub_color_blend_premul` / `hub_color_premultiply` / `hub_color_pack_bgra` / `hub_color_to_rgb565` / `hub_color_to_gray` | `hub_color.bs` |
+| 字形度量与光栅 | `hub_font_render_text`（返回宽度）、`hub_font_render_measure`、256 槽字形缓存、`hub_font_render_bake` | `L4-domain/font/hub_font_render.bs` |
+| TrueType 轮廓 | `hub_ttf_load/char_to_gid/advance/glyph` + `hub_glyph_flatten(g, xf, nseg) -> HubPath` | `hub_truetype.bs` |
+| 位图字体图集 | `hub_font_create(atlas,...)` / `hub_font_add_glyph` / `hub_font_glyph`；**填充它的生产者**：`hub_font_baker_create(font, rend, out)` + `hub_font_bake_glyph/bake_text` | `hub_font.bs`、`hub_font_bake.bs` |
+| 消息路由表 | `hub_message_router_create(cap)` / `hub_message_route_add(r, mtype, handler)` / `hub_message_route_find` / `hub_message_route_dispatch(r, mtype, msg)` | `L3-interaction/hub_message.bs` |
+| 事件发布订阅 | `hub_event_on/emit`、`hub_event_register_system/emit_system`、`hub_event_emit_async` | `hub_event.bs` |
+| 命令注册表 | `hub_command_register/find/execute`、`hub_command_pipe(t, name, msg, middlewares, mw_count)`（带中间件） | `hub_command.bs` |
+| 定时轮询 | `hub_scheduler_add(s, interval_ms, callback, user_data, repeat)` / `hub_scheduler_tick` | `hub_scheduler.bs` |
+| 页面状态机 | `hub_sm_add_transition(sm, from, event, to, guard, action)` / `hub_sm_fire` | `hub_statemachine.bs` |
+| 树 / 表 / 键值 | `HubTree`、`HubTable`、`HubMap`、`HubIntMap`（**码点→字形专用**） | `L2-structure/` |
+| 统一 IR | `ir_*` 全套（`hub_ir.bs`）：A2UI 树**解码后的真相** | `L2-structure/hub_ir.bs` |
+| 光栅后端空位 | `render_pipe` 的 `"media"` 目标当前是**显式未支持桩**（`RENDER_ERR_UNSUPPORTED`） | `L5-pipe/render_pipe.bs` |
+
+**不存在，本层要写或向底层要**（§十给请求单）：
+
+- 窗口/表面/事件/提交帧的 **.bs 封装**：`hub_x11_*` / `hub_win_*` 目前只是 `bootcompiler/runtime.bs`
+  里的裸 extern（`hub_x11_create_window` / `hub_x11_blit_rgb` / `hub_x11_poll_event` /
+  `hub_x11_message_loop(idle_fn)` / `hub_win_get_dc` / `hub_win_invalidate` …），
+  **没有任何 .bs 模块包过一层**。`host_api` 也**不是代码里的名字**——它只出现在
+  `AI编程范式.md`（§5.3 C 子集纪律第 5 条 / §6.8 平台适配边界）与本文，落地时它就是 `gui_backend.bs` 的 `BackendOps` 表。
+- ~~文本换行与行盒布局~~ **换行、组装、盒求解、多字体回退都已落地**：`L4-domain/font/hub_text_wrap.bs`（断行，门禁 `gui_text_wrap`）+ `L4-domain/gui/gui_text.bs`（对齐、按框高裁行、省略号，门禁 `gui_text_layout`）+ `L4-domain/gui/gui_fontset.bs`（回退链，定义 -252，门禁 `gui_fontset`）。排版剩下的缺口只有**字形缓存淘汰**（§九），以及「把链交给换行与盒求解去用」——`hub_text_wrap`/`gui_text_layout` 今天仍收单层 `HubFont`，P2 的自绘也只认 `gui_surface_set_frame` 装进来的那一个 face（链自己的判据已在 `gui_fontset` 钉完，接线仍是下一刀）。
+- ~~盒求解（v/h + gap + align + grow）~~ **已落地**：`L4-domain/gui/gui_layout.bs`（门禁 `gui_layout`）。**grid/abs 两档故意没设常量**（形状未定稿，先编进枚举就是造一个没有实现的档），`LAY_ERR_NOFIT -241` 因此**登记而不发出**；`grow=fit` 要固有尺寸，而 12 件控件的 `measure` 槽今日全是桩 → 直接 `-242` 出声，不拿 basis=0 凑一张看着完整、画出来全塌的盒数组。
+- **字形缓存淘汰**：256 槽开放寻址**无淘汰**（`hub_font_render.bs`），长跑必炸（§九）。
+- **脏矩形**：全库无（只有「脏数据」注释的巧合命中）。
+- ~~图标资源~~ **已落地**：`resource/icons.json` + `resource/icons.png` 由 `tests/tools/icons_bake.bs`
+  烘出（一张表同时产像素与文档），装载与查表在 `gui_icon.bs`(1004)，门禁 `gui_icon`。
+  ~~样式里的 `icon` 还没有产地~~ **也已落地**：`icon` 进了 `gui_theme` 词表（第十五键，小整数门牌），
+  `image` 的 `draw` 因此不再是 -212 —— 门禁 `gui_render_headless` 案 23 逐格比像素，案 24 逐格比**换了一座库之后**的像素。
+- **剪贴板**：全库零命中。
+- ~~字体回退链（一个码点在当前字体没有字形时找下一个字体）~~ **已落地**：`L4-domain/gui/gui_fontset.bs`（1007，门禁 `gui_fontset`）。它只解决「归哪一档、这段自不自足、宽度还是不是同一只尺」，**画图另说** —— 链还没接到换行与盒求解（§十之3）。
+
+---
+
+## 四、视图布局总表
+
+`HubHeader` 占 0～31，带头部视图字段一律从 32 起，偏移全部显式声明。
+**回调永不返回视图结构体**（agent README §二 第 1 条，bug.md §3.4 未修复）：
+本层每一个 `render` / `hit` / `present` 槽返回 `Ptr`（堆 out 单元）或标量。
+
+### 4.1 控件节点
+
+```bs
+view Widget:                                       # HUB_WIDGET = 1000，SIZE 152
+    header:     HubHeader @ 0
+    kind:       U16 @ 32                            # 判别键，进 WidgetOps 表（WIDGET_* 枚举）
+    reserved:   U16 @ 34
+    node_id:    Ptr @ 40                            # 稳定节点 ID（A2UI 事件路由靠它，§六）
+    parent:     Ptr @ 48
+    first_child:Ptr @ 56
+    next:       Ptr @ 64                            # 兄弟链（子链保序 = A2UI 文档序）
+    box_x:      I32 @ 72  box_y: I32 @ 76            # 布局求解结果（只读，widget 不改）
+    box_w:      I32 @ 80  box_h: I32 @ 84
+    surface:    Ptr @ 88                            # 自有 HubImage（自绘落处）
+    surface_dirty: U8 @ 96                           # 脏标记（本层唯一脏判定，粗粒度）
+    focusable:  U8 @ 97   focused: U8 @ 98   visible: U8 @ 99   enabled: U8 @ 100
+    style:      Ptr @ 104                           # -> GuiStyle（裸值，§4.1 口径）。**两种来源两种寿命**：帧里带 `s` 的由解帧新建、归树所有（`Widget.reserved` 的 `WIDGET_STYLE_OWNED` 位）；没带的借本帧默认，不拥有。唯一写口 `widget_set_style(w, sty, owned)`，唯一释放点 `widget_free`
+    text:       Ptr @ 112                           # 显示/输入类正文（借用自树文本，不拥有）
+    value:      I64 @ 120                           # 进度/选择类载荷（8 字节对齐位）
+    event_mask: U32 @ 128                           # 订阅位（CLICK/TEXT/CHANGE/…，§六之2）
+    impl:       Ptr @ 136                           # 该控件的私有状态。**当前 12 件全为 0**：`widget_tree_free` 只放 Widget 本体，`WidgetOps` 也还没有 free 槽——第一个带 impl 的控件落地前必须先补那个槽，否则这句是空头支票
+    next_draw:  Ptr @ 144                           # 绘制顺序链（后序 → bitblt 上行序）
+```
+
+> 单行长度纪律：`view` 字段每行一格，**函数签名一律单行**（bug.md §12.1.3）。
+
+```bs
+view GuiStyle:                                     # 载体视图，SIZE 44（最后一格 `icon` 占到 44，不留哑尾）
+    fg: U32 @ 0      bg: U32 @ 4      accent: U32 @ 8      border: U32 @ 12
+    radius: I32 @ 16  pad_l: I16 @ 20  pad_r: I16 @ 22
+    pad_t: I16 @ 24  pad_b: I16 @ 26  font_px: I16 @ 28  line_px: I16 @ 30
+    align: U8 @ 32   valign: U8 @ 33  overflow: U8 @ 34   border_w: U8 @ 35
+    opacity: U16 @ 36   rows: U16 @ 38                        # rows = A2UI 的 `s.rows`（多行控件给几行）
+    icon: I32 @ 40                                              # 图标类专用：**一格门牌**（0 = 不用图标）
+```
+
+> **`icon` 这一格为什么是整数而不是 `Ptr`**（原形状记的是 `icon_id: Ptr @ 40`，SIZE 48）：
+> 指针活不过解帧 —— 帧文本里没有一个字节能造出指针，而样式一旦进树就被逐帧复用，
+> 那块内存归谁没有任何一处说得清（bug.md §57）。门牌是「问题」，矩形是「答案」：
+> 载体存问题，绘制每帧回**当前库**要一次答案（`gui_icon_rect_code`），热换素材因此可从像素上看见。
+> `wide: 4` 是这一格在词表里的宽度，`sizeof(GuiStyle) == 44` 让「塞一块矩形进去」写不出来 ——
+> **口径钉在载体上，不靠自觉**。
+
+**样式字段一律是「索引到主题」的语义值还是裸值**：本层裁决——**裸值**（`hub_color_pack_rgba`
+那一格，r 在最低字节）。理由：主题的解析在 `gui_theme.bs` 一处完成（基线走
+`gui_theme_base_of`、`s` 里的一格走 `gui_theme_s_color`），解析完就是确定的数；
+把「语义档」带进绘制路径会让每个 widget 都去查一遍表，两处真相。
+**文档里的颜色只写串、不写整数**：整数没有长度，`0xFF1E1E24` 读成 A 在前还是 A 在后
+取决于实现，而两处实现都会说「我这边是标准的」；串有显式的 6/8 位，字节序当场可查（§八）。
+
+### 4.2 控件分派表（第一张表）
+
+```bs
+view WidgetOps:                                    # 注册表行（载体视图），SIZE 56
+    kind:        U16 @ 0                            # 判别键，全表唯一
+    reserved:    U16 @ 2
+    name:        Ptr @ 8                            # A2UI 里的类型名串（"button"…）
+    measure:     fn(Ptr, Ptr, Ptr) -> I32 @ 16      # (w, avail_w, out盒) -> 期望高度
+    layout:      fn(Ptr, Ptr, Ptr) -> I32 @ 24      # (w, 父盒, out子盒数组)
+    draw:        fn(Ptr, Ptr) -> I32 @ 32           # (w, 目标 HubImage) —— 只读 box/style/theme
+    hit:         fn(Ptr, I32, I32) -> I32 @ 40      # (w, x, y) -> 1 命中（含圆角/内边距判定）
+    on_event:    fn(Ptr, Ptr) -> I32 @ 48           # (w, GuiEvent) -> 0/正=吞掉，负=专属失败
+```
+
+**容器类（多页面、折叠容器、可变高度列表）的 `layout` 槽负责下发子盒**；
+叶子控件的 `layout` 只回自己的盒。**「谁的位置谁算」这条唯一例外都不留**，否则布局求解
+无法离线逐字节重放（§十三）。
+
+> **落地口径（`gui_layout.bs` 已落地，这一条与它如何分工）**：通用的 v/h + `gap` + `align` +
+> `grow` 求解由 **`gui_layout_solve` 一处集中做**，参数走调用方按前序给的 `GuiLayoutSpec[]`
+> （一行一节点，见 §十二 模块清单与 `gui_layout` 门禁）。`WidgetOps.layout` 不是被绕过，
+> 它是**只剩「本层不知道的那部分」的扩展点**：`pages` 只下发当前页、`collapse` 折叠时
+> 下发零子盒、`table_view` 的表头/表体分栏——这些是**语义**，不是通用盒代数，
+> 所以它们必须落在各自行里，而通用代数绝不重复实现第二遍。
+> `measure` 槽则是 `grow=fit` 的唯一供给方：它今日 12 件全为桩（回 -212），
+> 所以 `gui_layout` 对 `grow=fit` 直接回 **-242 LAY_ERR_UNMEASURED** 出声，
+> 不拿 `basis=0` 凑一张画出来全塌的盒数组（P0 那条「桩要出声」）。
+> 两个后果写在明处：① 第一个真实现 `measure` 的控件落地时，-242 就地改成量宽；
+> ② `layout` 槽开始下发子盒时，`gui_layout` 的递归要在**那一格**问行、而不是在别处猜。
+
+### 4.3 后端表（第三张表，host_api）
+
+```bs
+view BackendOps:                                   # 注册表行（载体视图），SIZE 64
+    name:        Ptr @ 0                             # "x11" / "win32" / "headless" / "android" / "harmony"
+    init:        fn(Ptr) -> I32 @ 8                  # (uctx) -> 0
+    open:        fn(Ptr, Ptr, I32, I32) -> Ptr @ 16  # (uctx, title, w, h) -> 后端实例句柄
+    surface:     fn(Ptr, Ptr) -> I32 @ 24            # (实例, out GuiSurface) —— 交出可提交帧缓冲
+    present:     fn(Ptr, Ptr, I32, I32) -> I32 @ 32  # (实例, 帧缓冲, w, h) -> 0 提交一帧
+    poll:        fn(Ptr, Ptr) -> I32 @ 40            # (实例, out GuiEvent) -> 1 有事件 / 0 空闲
+    resize_cb:   fn(Ptr, I32, I32) -> I32 @ 48       # (实例, w, h)
+    close:       fn(Ptr) -> I32 @ 56
+```
+
+**host_api 三条硬纪律**（范式 §5.3/§9.1，写成判据）：
+
+1. 生成的 C **不 include 平台头文件**——平台细节全在 `BackendOps` 实现体所在的那一个 .c/extern 边界内。
+2. 槽位签名只用**纯 C 类型**（`Ptr` / `I32` / `U8`），不出现任何平台句柄类型名。
+3. `"headless"` 是**表里的正式一行**，不是测试的临时分支：它 `open` 一块内存表面、`poll` 从注入的事件文件读、
+   `present` 把帧缓冲落到期望文件。有了这一行，GUI 全流程能进门禁（§十三），
+   这一条是本设计最重要的形状决定（理由见 §十二 阶段 P0）。
+
+### 4.4 事件与帧
+
+```bs
+view GuiEvent:                                     # 载体视图，SIZE 48
+    kind:     U8  @ 0      # DEV_DOWN/DEV_UP/DEV_MOTION/DEV_KEY/DEV_WHEEL/DEV_RESIZE/DEV_QUIT
+    btn:      U8  @ 1      pressed: U8 @ 2   reserved: U8 @ 3
+    node_id:  Ptr @ 8      # 命中求解后回填（语义事件才带；设备事件为 0）
+    x: I32 @ 16   y: I32 @ 20   key: I32 @ 24   wheel: I32 @ 28
+    ts_ms: I64 @ 40
+```
+
+**逐格查重的规矩**（本视图第一次起草时就踩过）：`ts_ms` 是 8 字节，写在 32 会与 `wheel`@28 重叠。
+**同址且不声明 union 即跨模块漂移**（总纲 §9.2），所以偏移表要逐格比对，
+落地时由 `gui_widget_shape` 门禁把「字段区间不重叠」钉成断言（§十三）。
+
+```bs
+view GuiApp:                                       # HUB_GUI_APP = 1300，SIZE 120
+    header: HubHeader @ 0
+    cfg: Ptr @ 32          # config/gui.json 解出的 HubMap（借用表，app 持有）
+    fontset: Ptr @ 40      # -> GuiFontSet
+    theme: Ptr @ 48        # -> GuiTheme
+    icons: Ptr @ 56        # -> GuiIconStore
+    backend: Ptr @ 64      # -> BackendOps 行指针（借用注册表）
+    backend_ctx: Ptr @ 72  # 后端实例句柄
+    windows: Ptr @ 80      # -> GuiWindow 链（常态只有一个；多窗口预留）
+    evq: Ptr @ 88          # -> GuiEventQ
+    sched: Ptr @ 96        # -> HubScheduler（帧节拍与定时器唯一来源）
+    frame_budget_ms: I32 @ 104    # 一帧时间预算（默认 16）
+    drawn_frames: I32 @ 108
+    dropped_frames: I32 @ 112     # 超预算丢帧计数（遥测，必须能读出来）
+```
+
+> **`icons: Ptr @ 56` 指向的那个类型本轮已落地**：`GuiIconStore` 就是 `L4-domain/gui/gui_icon.bs`
+> (1004) 的装载产出（`gui_icon_load` 交出它、`gui_icon_rect` 从它查矩形、`gui_icon_free` 放掉它）。
+> **落地的是被指向者，不是这一格**：`gui_app.bs` 本身还没写，所以 `GuiApp.icons` 目前只是这份
+> 形状文档里的一行 —— 它从今天起有了可指的东西，而「谁在什么时候装它」仍归 app 层那一刀。
+
+```bs
+view GuiWindow:                                    # HUB_GUI_WINDOW = 1301，SIZE 88
+    header: HubHeader @ 0
+    root: Ptr @ 32         # -> Widget（当前树；整树替换只改这一格）
+    surface: Ptr @ 40      # -> GuiSurface
+    focus: Ptr @ 48        # -> Widget（借用，绝不超过 root 的生命周期）
+    page_id: Ptr @ 56      # 服务端给的页标识，回传事件时原样带回
+    tree_len: I32 @ 64     # 当前树文本字节数（诊断与预算）
+    state: U8 @ 68         # WIN_NEW / WIN_SHOWN / WIN_CLOSED
+    needs_draw: U8 @ 69
+    revision: U32 @ 72     # 该页的树版本号，只在同一 page_id 内比（服务端每页各起 rev）
+```
+
+**焦点格的生命周期是判点**：整树替换时 `root` 换新，`focus` 必须当场作废（置 0）——
+留着一个指旧树的指针，下一次按键就在已释放的 Tier-1 内存上读字段（§九 之 3）。
+
+---
+
+## 五、三张注册表：一个查找点，未命中不落兜底
+
+沿用总纲 §9.5 与 agent README §四 的同一条形状：
+
+| 表 | 键 | 唯一查找点 | 未命中专属码 | 行的读法 |
+|---|---|---|---|---|
+| `WidgetOps` | `kind`（U16）+ `name`（串） | `widget_find_ops(kind)` / `widget_find_ops_by_name(name)` | `GUI_ERR_KIND` | 访问器 `widget_row_*()` |
+| `TemplateOps` | 模板 id（串） | `tpl_find_ops(id)` | `TPL_ERR_NOTFOUND` | 访问器 `tpl_row_*()` |
+| `BackendOps` | 后端名（串） | `backend_find(name)` | `GUI_ERR_BACKEND` | 访问器 `backend_row_*()` |
+
+三条纪律：
+
+1. **每表一个查找点**。分派处不许复制 `when name == "button" || ...` 字符串级联——
+   范式要的「新增控件 = 表加一行」只有在分派收敛成唯一查找点时才成立。
+2. **未命中即失败**，返回专属负码并由调用方决定退化形状；**绝不落 default 实现**。
+   一个「什么都画得出来」的兜底控件会掩盖 A2UI Schema 漂移（客户端画了，服务端以为对了）。
+3. **行必须全字段 brace-init**（缺字段即 E1046/E1008）；跨轮/跨帧存活的表用
+   `hub_heap_alloc`（**不是 `ptr_calloc`**——arena 每轮复位即失效）。
+   编译期定死的变体集用静态表字面量 `[Ops; _]` + `countof`，行距 `sizeof(Ops) as I32`（**不是 `as U64`**）。
+4. **`(row as *View).field` 一律不可写**（bug.md §12.1.1）：读写只经整体拷贝的访问器。
+   这条逼出的形状与 agent 侧一致，不是本层独创的麻烦。
+
+### 5.6 控件目录（WIDGET_* 枚举，范式 §6.5 的落地）
+
+| kind | A2UI 名 | 主要用途 | 需要的私有状态（`impl`） |
+|---|---|---|---|
+| 1 | `input_line` | 登录、单行输入需求 | 光标位、选区、缓冲 |
+| 2 | `input_multi` | 长需求、多行编辑 | 行盒数组 + `GuiTextLayout` |
+| 3 | `image` | logo、结果缩略 | 图标 id 或解码后的 HubImage |
+| 4 | `pages` | 页面控制（**容器，不自主切页**） | 当前子索引（由服务端帧决定） |
+| 5 | `label` | 文本展示 | 换行后的行盒 |
+| 6 | `radio_group` | 方案单选 | 选项文本数组 + 选中索引 |
+| 7 | `check_group` | 方案多选 | 选项文本数组 + 位图 |
+| 8 | `button` | 触发动作 | 按压态 |
+| 9 | `list_rows` | 会话历史（**可变高度自绘项目列表**） | 行高数组 + 滚动偏移 + 回收窗口 |
+| 10 | `collapse` | 分组收纳 | 展开位图 |
+| 11 | `progress` | 展示 agent 动态 | 0..1000 定点进度 + 阶段文案 |
+| 12 | `table_view` | 展示结果（二维表） | 列宽数组 + 滚动 |
+
+12 件是**首批闭集**，`WIDGET_MAX = 16`，4 格留扩展。判据：**表外控件不存在**——
+A2UI 帧里出现未注册 kind 名即 `GUI_ERR_KIND`，整帧拒收（§六之4）。
+
+**这张表里「需要的私有状态」一栏今天有两种处境**，而绘制层的落地顺序只由这一区分决定：
+`impl` 那一格若**在帧里没有产地**（`gui_frame` 不写它、也没有别的模块写它），那么自绘就**不读它** ——
+读一个没人写的字段等于把「等产地」这件未做的事，伪装成「已经画对了」。所以：
+- `list_rows`（9）落地的只有**行分隔线**那一半 —— 线的位置（子盒顶）、长度（可绘区）、粗细与颜色
+  （`border_w` / `border`）三格全有产地；而**行高数组 + 滚动偏移 + 回收窗口**至今无产地，
+  于是这一件今天**不做可变高度**（每行等高是布局给的，不是这里判的）、**不做滚动**（滚动偏移没有产地，
+  画出来的就是第 0 屏）。这两件事不是被裁掉的特性，是还没接上的那三格落地之后的下一刀。
+- `collapse`（10）落地的只有**盒顶那一行标题** —— 标题的文本（帧里的 `v`）、起笔（可绘区）、占多高
+  （`s.line_px`）三格全有产地；而**展开位图**至今无产地，所以这一件**不画三角**（画一枚恒定角就是拿一个
+  没人写的字段假装会折叠）。它落地靠的是另一格有产地的东西：这一 kind 的盒比字大得多（盒里要放子），
+  于是「父的字在上、子的墨在下」这条不重叠是它唯一的结构承诺（见门禁案 19）。
+- `table_view`（12）落地的只有**列线**那一半 —— 它跟 `list_rows` 用同一把尺（子盒的 `box_x` 与子盒自己的
+  `box_h` 都由布局写进控件），位置与高度两格都有产地；而**列宽数组 + 滚动 + 表头**至今无产地，于是这一件
+  今天**不按等分分列**（等分就是现造一格没有产地的状态，门禁案 20 的 T1 正是这一句的靶）、**不画行线**
+  （那条腿在 `list_rows`，两件各画自己那一轴）、**不贯通全表**（矮一格下面那一段就该断）。
+  行线、列宽、滚动、表头这四件事不是被裁掉的特性，是那几格落地之后的下一刀。
+- `image`（3）**已落地**（门禁案 23、案 24）。它等的两格都补上了，且补的不是同一刀：
+  **载体**（`GuiStyle.icon_id: Ptr` → `icon: I32 @ 40`，样式因此从 48 字节缩到 44 —— 一块矩形要四格，
+  一个门牌只要一格；`wide: 4` 就是「这一格存不下答案」的物证），和**产地**（词表第十五键 `icon`，
+  类别 `GUI_SK_ICON`：解出来先问当前库「有没有这一条」，没素材 -218、号不在册 -206 —— 两个号两个救法，
+  0 是「不指任何图标」因此不查库也不出声）。于是绘制读的那一个数是**问题**不是答案：每一画都现查
+  `gui_icon_rect_code(gui_icon_current(), …)`，换一座库里同一个门牌指向不同矩形，下一帧自然跟着换 ——
+  这正是 G10 那条裁决（样式里不许盖章）的落地，且**它今天有证人**：`gui_icon` 案 9 在内存里另造一座库
+  （同一门牌、另一块矩形、另一张图集），`gui_render_headless` 案 24 判它一路走到像素 —— 热加载是一次换，
+  不是单向改写（见 bug.md §五十八）。装载与查表那一侧的形状见 `gui_icon.bs` 与门禁 `gui_icon`，
+  「为什么不能单独换载体」见 §十四 的 G10 与「图标这一轮定下的两条」。
+- `radio_group`（6）/`check_group`（7）**已接上产地并落地**（门禁案 21、案 22）。接的**不是新格键**：
+  选中态早有产地（帧里的 `v` 整数 → `Widget.value`，字段那句注释写的就是「进度/选择类载荷」），
+  缺的只有选项文本 —— 而全库只有**子链**这一个载体，所以这一刀的产地侧改动就是 `widget_kind_is_container`
+  那两行（帧带 `k` 从此不被 -204 拒收）。本轮**没有**给 `GuiStyle` 添一格、也没有给词表添一个键：
+  画的每一格（位置=子盒、大小=`line_px`、环=`border`+`border_w`、心=`accent`）都是别的件已经在读的产地。
+  两件的标记是同一条腿，只有「哪一项算选中」分岔，且**分岔取自 `kind` 这一格本身**、不开布尔参数
+  （参数能传错，闭集判别键传不错）。多选超过 64 项出 `GUI_ERR_OPTION`（-217）：位图只有 64 位，
+  第 65 项那一格在帧里没有载体 —— 而且**放行它连一幅有缺的图都留不下**：画到第 65 项就是
+  `sel >> 64`，落在这门语言没有定义的地方（codegen 把移位编成「越界即 abort」的陷阱，见 bug.md §55.6），
+  所以这一判同时是位谓词的**定义域边界**。它**数在铺脸之前**，且**数的是文档序而不是可见序**
+  （藏一项不许把容量挪空一格，案 22 的 I 档就是这一句的证人）。
+- 与之相对，`input_multi`（2）的**行数**有产地（样式那一格 `s.rows`，`gui_theme` 词表在册），
+  所以它落地；`pages`（4）的**当前子索引**没有产地，所以它只铺底不选页 —— 把子摘出这一帧的是
+  `visible`（而 `visible` 在帧里也没有产地，只有 `gui_frame` 之外摆得出来，故门禁自己摆它）。
+
+### 5.7 单树替换（客户端唯一的页面概念）
+
+```
+GUI_WIN_NEW ──帧(page/tree)──▶ GUI_WIN_SHOWN ──整树替换──▶ GUI_WIN_SHOWN(revision+1)
+                                    │
+                                 close ──▶ GUI_WIN_CLOSED
+```
+
+- **切页 / 热加载 / 推送**三件事在客户端是**同一条代码路径**：解新树 → 建控件 → 释放旧树 → 重绘。
+- 客户端**没有**路由、页面栈、导航器；`page_id` 只是一个原样带回的串，不参与任何判定。
+- 状态机**当前**走 `L6-app/gui/gui_window.bs` 里的 `G_WIN_EDGES` 四行表 + `gui_win_edge(from,event)`，
+  **不在 widget 里写 if/else 版本**。范式 §1.2 那句「逻辑不由模型动态决定，而是 if/else 编译期固定」
+  在客户端的对应物就是这条：客户端唯一允许的固定逻辑是这张转移表。
+  不接 `hub_statemachine` 的原因是 L3 现状的硬伤：`hub_sm_add_transition` **按值**收
+  `HubStateMachine`，链表头写不回调用方那一份，转移根本装不进去。这一处不是设计选择，
+  是被审者的实测结论，记在这里；P3 接回原生状态机时**这张表整块删掉**，不留两份「同一个状态机」。
+
+---
+
+## 六、A2UI：UI 树帧契约（与 agent 的唯一接缝）
+
+A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 是**会话与事件**协议。
+本层裁决二者关系：
+
+| | ACP（既有，`acp.bs`） | A2UI（本层新立） |
+|---|---|---|
+| 载体 | HubMessage 进程内消息，7 个子类型 | 一行一帧 JSON，**复用 `rpc_frame.bs` 的换行分帧** |
+| 载荷 | `HubACPData{acp_type, agent, body: HubSlice}` | `body` 里放 UI 树 JSON 文本（**不另立第二套帧层**） |
+| 用途 | 会话建立/请求/响应/取消/进度/日志 | 只此一件事：**下发 UI 树、回传语义事件** |
+
+`acp.bs` 的 `AcpRenderHandler`（按 `widget_type` 分发的进程内渲染回调链）**保留**为
+「agent 与 GUI 同进程」的快路径；跨进程形态一律走 A2UI 帧。两条路的**渲染实现同一个**（`WidgetOps.draw`），
+否则同进程与跨进程会画出两种界面——这是必须进门禁的否定断言（§十三）。
+
+### 6.1 JSON Schema（控件树）
+
+```json
+{
+  "page":  "req",                       // 页标识，客户端原样带回
+  "rev":   3,                           // 版本号；与当前不同才替换（同则忽略整帧）
+  "tpl":   "requirement@2",             // 来源模板 id@version（诊断用，不参与渲染）
+  "theme": "light",                     // 点名本篇树按哪一基线画：缺席 = 不查；与当前主题不合（或没装载）→ -205，整帧不收
+  "tree": {
+    "t": "pages", "i": "root",          // t = 控件类型名（进 WidgetOps 表），i = 稳定节点 ID
+    "s": { "fg": "text", "bg": "panel", "pad": [12, 8, 12, 8] },
+    "l": { "dir": "v", "gap": 8, "align": "start", "grow": "fill", "basis": 120, "cross": 24 },
+    "k": [ /* 子节点，顺序即文档序 */ ]
+  }
+}
+```
+
+| 字段 | 含义 | 未识别时 |
+|---|---|---|
+| `t` | 控件类型名，`WidgetOps.name` | 整帧拒收 `GUI_ERR_KIND` |
+| `i` | 稳定节点 ID，事件路由的唯一键 | 缺失即 `GUI_ERR_NODEID`（**不许自造 ID**） |
+| `s` | 样式：**当前主题的基线 + 这一格的覆盖**，解成一份堆上的 `GuiStyle`（归属位记在节点上，`widget_free` 随节点释放）；值可以是 `theme` 的**档位名**或裸值串 `#RRGGBBAA`（`pad` 只认四元 `[l, t, r, b]`） | 键名不在册 → `A2UI_ERR_STYLEKEY`（-227）；档位名查不到 / **没有当前主题** → `GUI_ERR_THEME`（-205，**不许拿全零当默认**）；串语法坏 / 装不进那一格 → `GUI_ERR_STYLE`（-216）；形状不符 → `GUI_ERR_SHAPE`（-204） |
+| `l` | 布局：**在册六键** `dir`(v/h) `align`(start/center/end) `grow`(fix/fill/fit) `gap`(I16) `basis`(I32) `cross`(I32)，解成 `gui_layout_solve` 读的前序规格表（`gui_frame_specs`） | 键名不在册 → `A2UI_ERR_LAYKEY`（-226）；档位名不在册 / `gap` 装不进 I16 → `GUI_ERR_LAYOUT`（-207）；形状不符 → `GUI_ERR_SHAPE`（-204）；**判在建树之前**，坏 `l` 的帧不留树 |
+| `k` | 子节点数组；顺序 = 绘制顺序 = 事件语义序 | 叶子带 `k` → `GUI_ERR_SHAPE` |
+| `x` | 事件绑定表：`{ "click": "evt_id" }` | 未注册事件名 → `GUI_ERR_EVENT` |
+| `v` | 控件载荷值（文本、进度、选项数组） | 形状与 kind 不符 → `GUI_ERR_SHAPE` |
+
+**样式字段（`s`）里允许档位名的唯一理由**：主题的**解析**发生在解帧一处
+（每格走 `gui_theme_s_color`：先当裸值串读，读了不是串才去查档位表），
+解完写进 `GuiStyle` 的就是裸值。绘制路径永远看不到名字。
+`s` 的键名闭集**只有一份**：`gui_frame.bs` 逐键问 `gui_theme_style_key_n/_at`，
+也就是问主题那张词表 —— 在帧解码器里再列一份合法键名，换主题时两边各改一半（§8.1 第三条口径的同一条腿）。
+两份真相对齐的判点是 `gui_render_headless` 案 14：三棵树只差 label 的 `s`（档位名 / 同色字面量 / 不给），
+①② 解出的 44 字节逐字节同、画出的像素逐字节同，①③ 差满整片墨 —— 这才叫「样式走到了像素」，
+而不是「挂在树上、画的仍是本帧默认」。
+
+**`l` 里的 `grid`/`abs`/`wrap` 今天不在册**，写了就是 -226 —— 这不是遗漏而是选择：
+`gui_layout` 的 `GuiLayoutSpec` 只有 16 字节三档（dir/align/grow），先把闭合的档位表钉住，
+再多一档就得先在 `lay_spec_ok` 那唯一的判点上多一站。缺席的 `l` **不是「没设」**：它解成全零行，
+而全零就是默认档（v / start / fix / 0 / 0 / 0），`basis=0` 让这一格在父亲主轴上占 0，
+所以一棵谁都不写 `l` 的树会塌平。要高度就写 `basis`，或等 `grow=fit` 那条 `measure`（-242，未落地）。
+
+### 6.2 节点 ID 与事件路由
+
+- ID 由**服务端**分配（模板 slot 名 + 页 id 派生），客户端**从不**生成或改写。
+- 命中求解自根向下后序回传：`widget.hit(x,y)` 命中最深者 → 查该节点 `x` 表 → 发对应语义事件。
+- 回传帧（客户端 → 服务端）：
+
+```json
+{"method":"ui/event","params":{"session":"s-1","page":"req","i":"send","e":"click","v":"把这段需求实现"}}
+```
+
+  —— 载荷字段 `v` 由控件的 `on_event` 交出（输入框给正文、单选给选中索引、多选给位图十进制串）。
+  **传输归 `net_pipe`/stdio，载荷 JSON 归编解码器**（沿用总纲 §7.3 那句分工）。
+- **`ui/event` 是 JSON-RPC 2.0 通知**（无 id、不回话），复用 `rpc_frame.bs` 已有的通知通道语义；
+  服务端回给客户端的新树是一条**反向请求 `ui/show`**（与 `session/permission` 同一形状：
+  服务端发起、带 id、客户端可回一行确认），因此客户端**不阻塞等待**。
+  两个方法名与「谁发起」的表见 [`../agent/README.md`](../agent/README.md) §十一 末与 §13.5。
+  审批那条上行通道仍是 `session/permission`（agent README §3.7），**不由 ui/event 兼任**：
+  两者混起来，「点了确认按钮」与「批准了一次越界写」就在同一个码上分不开了。
+
+### 6.3 帧的尺寸与截断
+
+- 换行分帧 ⇒ **载荷不许含裸换行**：`rpc_frame.render` 已在出口扫一遍并**拒发**（agent README §十一），
+  A2UI 树文本走同一个出口，因此本层**免费继承**这一保护，不再写第二份扫描。
+- 树文本上限 `A2UI_TREE_MAX = 256 KiB`：超限即 `A2UI_ERR_TOO_BIG`，
+  服务端**必须**改成「换树 + 分页」而不是把帧切小——客户端不重组分片。
+  这条写进契约是因为切帧会让半棵树合法地画出来（`json_decode` 宽容，agent 侧同类缺陷见其 README）。
+
+### 6.4 模板机制（范式 §6.7）
+
+```
+预置模板库（TemplateOps 表）──agent 选择──▶ 模板 id + slots 填充
+        │                                          │
+        └── 客户端不感知 ◀── 解出具体 UI 树 ◀───────┘
+```
+
+- 模板住在**服务端**（agent 段 1238 `HUB_UI_TEMPLATE`），客户端只收到解出来的树。
+  本层因此**没有**模板代码——这一条要写成判据：**客户端出现任何模板解析逻辑即破规**。
+  （agent 侧的模板目录、slots schema、填充与校验，见 `L6-app/agent/README.md` §十三。）
+- 「结构由模板保证，避免生成畸形树」这句范式原文的**验收落点在 agent 侧**：
+  畸形树根本不该出得了服务端，客户端只兜底（`GUI_ERR_SHAPE` 整帧拒收）。
+- **模板可以组合、可以嵌套子模板**，嵌套深度上限 `TPL_DEPTH_MAX = 6`，
+  超出即 `TPL_ERR_DEEP`（服务端判，客户端不知道这件事）。
+
+---
+
+## 七、错误码家族
+
+沿用总纲 §八 的符号语义（**0 成功 / 正 特殊非错 / 负 专属失败**）与 -1..-7 阶段语义。
+**段位互斥是硬要求**（agent README §五 的同一课）：`ToolResult.code`、ACP 回执、GUI 回执
+都只有一个整数、不带族字段，两个族共用 -1 就让对端无法区分「控件类型不认」与「参数为空」。
+
+| 家族 | 定义处 | 段位 | 成员 |
+|---|---|---|---|
+| `GUI_ERR_*` | `L4-domain/gui/gui_widget.bs` | **-201..-219** | `ARG -201 / KIND -202 / NODEID -203 / SHAPE -204 / THEME -205 / ICON -206 / LAYOUT -207 / EVENT -208 / SURFACE -209 / BACKEND -210 / FRAME -211 / NOOPS -212 / ROW -213 / NOMEM -214 / CLOSED -215 / STYLE -216 / OPTION -217 / RESOURCE -218`；**-206 与 -218 已由 `gui_icon.bs` 启用**（前者是「库里没这一张门牌」—— 样式那一格 `icon` 与帧里的 `s.icon` 问的就是它，后者是「素材根本没装载 / 文件本身不在」；两个号两个救法：改文档 vs 装素材），**-219 仍空** |
+| `A2UI_ERR_*` | `L4-domain/gui/gui_frame.bs` | **-221..-229** | `PARSE -221` / `VERSION -222`（登记未启用，帧版本判等尚无输入可达）/ `TOO_BIG -223`（帧的节点预算 **与** `gui_frame_specs` 的表容量，同一把尺）/ `DEPTH -225` / `LAYKEY -226`（`l` 里的键不在册）/ `STYLEKEY -227`（`s` 里的键不在册 —— 名单只有一份，问 `gui_theme` 那张词表）；`REV_STALE` 是**正数 1**：忽略整帧不算错 |
+| `TPL_ERR_*` | `L6-app/agent/ui_template.bs`（**服务端**） | **-231..-239** | `NOTFOUND -231 / SLOT -232 / DEEP -233 / FULL -234 / BADFILL -235 / EVENT -236 / DUP -237` |
+| `LAY_ERR_*` | `L4-domain/gui/gui_layout.bs` | **-241..-249** | `UNMEASURED -242 / CYCLE -243 / DEEP -244` —— **已落地**；`NOFIT -241` 只登记不发出（「放不下」在本层是 `overflowed=1` 这个状态，不是失败），等 grid/abs 真出现「非解不可而无处可解」再启用 |
+| `TEXT_ERR_*` | `L4-domain/font/hub_text_wrap.bs`（-251/-253/-254）+ `L4-domain/gui/gui_fontset.bs`（**-252 的唯一产地**） | **-251..-259** | `NOGLYPH -251 / FALLBACK -252 / CAP -253 / ARG -254`；**-252 已登记并启用**：只由 `gui_fontset_settle` 发出（文本成立、但宽度里有回退档补出来的），任何别的函数都不发这个码 —— 门禁 `gui_fontset` 案 11 钉住三条腿 0 / -252 / -251 |
+| `UI_ERR_*` | `L6-app/agent/ui_page.bs`（**服务端**） | **-261..-269** | `STALE -261`（过时回传 / 非等待页）/ `NOPAGE -262` / `BUSY -263` |
+
+四条口径：
+
+- **`A2UI_ERR_REV_STALE` 是正数**：`rev` 不比当前新，客户端**忽略整帧**并回 1。
+  把它编成负数会让「一帧过期推送」在遥测里长得像故障，而它是常态（§6.1 的 `rev` 定义决定它必然发生）。
+- **`*_ERR_ROW` 表示「表行本身不对」**（全字段 brace-init 缺失、行距错、访问器拿到 0），
+  与「键未命中」（`KIND` / `NOTFOUND`）分开——前者是实现缺陷，后者是契约问题，处置完全不同。
+- **`GUI_ERR_BACKEND` 只由表分派产生**，后端内部失败一律在 `BackendOps` 实现体里翻成这一码，
+  不许把平台的 errno 透上来（透平台细节 = 范式 §9.1 第 3 条破规）。
+- **「画不出来」这四码按救法分，不按现场分**：`-205` 根本没有那档样式（救法：装主题）、
+  `-216` 样式在但这一格不成像（救法：改那份 json）、`-209` 文件在但那不是一张能贴的图
+  （救法：重烘素材）、`-218` 文件不在（救法：把 `resource/` 里那一份补回来）。
+  压平成两码，运维看到的就是一句「画不出来」，两把扳手分不清。
+- **新增码前先查全库占用**（agent 十族 + doc/net/render + 本层五族，见两份 README 的表）。
+  `HOST_ERR_*` 已被 agent 宿主占了 -101..-108，本层的窗口宿主**改用 `GUI_ERR_*`**，不复用该名字。
+
+每个负码在出口必须经一句**人话理由**（照 `tool_take_reason` 的样子：
+`gui_take_reason(rc)`），客户端把它渲进日志行而不是弹模态——`GUI` 是投影壳，不是报错器。
+
+---
+
+## 八、磁盘 schema
+
+| 文件 | 内容 | 预算 / 契约 |
+|---|---|---|
+| `resource/fonts/*.ttf` | 字体本体（现有 `LXGWWenKai-Regular.ttf`，18 MB，**OFL 许可随附**） | 只读装载；`OFL.txt` 必须与字体同目录交付 |
+| `resource/icons.json`（**已建**，由 `tests/tools/icons_bake.bs` 烘出） | 图标库：`{"version":1,"atlas":"icons.png","icons":[{"icon":10,"id":"send","x":16,"y":0,"w":16,"h":16,"advance":16}]}` —— 每条目**两把号**：`icon` 是**门牌**（帧与主题里 `icon` 那一格引用的就是它），`id` 是给人和工具读的名字 | **JSON 文本，不硬编码进 C**（范式 §6.3「resource 目录下 JSON 格式的图标库，不要自绘」）；`icon` 与 `id` 各自全库唯一（撞门牌 = 帧里那个数同时指两块像素），键序即文件序（确定性契约）；未注册门牌 → `GUI_ERR_ICON`；`version` 只认 1；`atlas` 只准是**一个文件名**（带 `/` 直接 -204，「图集在哪」只有一种拼法） |
+| `resource/icons.png`（**已建**，8292 B，64×32 RGBA8） | 图集本体；八格图标：六个 16×16（`stop/send/up/pause/menu/caret`… 见 `G_ICON_TBL`）+ 一个 8×16（`ok`）+ 一个 16×8（`rule`） | 与 `icons.json` **同一次工具产出**（一张表同时产像素与文档，不存在「改了表没改图」）；运行期**只贴不画** —— 本层没有任何画一笔的腿；矩形越出图集 → -216（`hub_image_blit` 在边上静默裁剪，装载时不拦就看不出来） |
+| `resource/themes/<name>.json`（文档格式**已定**，文件**待建**） | 主题参数（下面那份 schema） | 档位名是 `s` 字段可引用的符号；**装载失败整篇不收，不许内置默认主题兜底**（兜底会掩盖主题文件缺失，画出「看起来对」的界面）；坏在哪一格就报那一格的码 |
+| `config/gui.json` | 交付配置：后端选择（`x11`/`win32`/`headless`）、窗口尺寸、帧预算 ms、缩放 | 照 `bin/bshost.json` 的既有惯例：**密钥永不入配置文件**（agent 侧 `providers.json` 同规） |
+| `.gui/cache/glyph/`（可关） | 字形烘焙位图落盘缓存（可选，P3 再决定） | 默认**不落盘**：内存 256 槽 + 淘汰已够（§九），落盘会引入版本失效问题 |
+
+**客户端没有「用户数据」文件**。会话历史、任务树、产物一律在 agent 侧的 `.agent/**`
+（agent README §八）。磁盘 schema 里出现任何业务数据即违反「状态在服务器/会话」。
+
+### 8.1 主题文档（`gui_theme.bs` 已落地的口径）
+
+```jsonc
+{
+  "name": "light",              // 必需、非空；帧里的 `theme` 按这个名字点名
+  "fg": "#1E1E24",             // 必需 —— 0 也是一个颜色，缺席不许兜底
+  "bg": "#EEEEEEff",           // 必需；同上
+  "accent": "#3366CC",         // 可缺席（用不用由 widget 说话）
+  "border": "#88888880",       // 可缺席；`#RRGGBB` 补满 alpha，`#RRGGBBAA` 显式给
+  "radius": 6,                 // 非负，装不进 I32 那格 → -216（不绕回）
+  "pad": [4, 6, 4, 6],         // 缺席 = [0,0,0,0]；给出必须四元 [l, t, r, b]、非负、各 ≤ 32767
+  "font_px": 14, "line_px": 20,
+  "align": "center",           // start / center / end（缺席 = start）
+  "valign": "middle",          // top / middle / bottom（缺席 = top）
+  "overflow": "ellipsis",      // clip / ellipsis（缺席 = clip）
+  "border_w": 2,               // 非负，≤ 255
+  "opacity": 65535,            // 非负，≤ 65535；缺席 = 65535（全不透明是唯一的默认，不是 0）
+  "rows": 3,                   // 多行控件给几行；其余控件不读这一格（≤ 65535）
+  "icon": 10,                  // 图标门牌（`gui_icon` 那张库里的一条）；0 = 不指任何图标
+  "tones": {                   // 档位表：名字 → 颜色串；≤ 64 档，同篇不许撞名
+    "text": "#1E1E24", "muted": "#7A7A7A", "danger": "#D32F2F"
+  }
+}
+```
+
+**在册十五键**：`fg / bg / accent / border / radius / pad / font_px / line_px / align / valign /
+overflow / border_w / opacity / rows / icon` —— 名单只有一份，就是 `gui_theme.bs` 的 `G_STYLE_KEYS`
+（每行记着「哪一格、几字节、上限多少、什么类别」）。帧里 `s` 的每一个键名都来问这张表
+（`gui_theme_style_key_n/_at`），问不到就是 -227；主题基线也照这张表铺。
+在解帧器里再列一份合法键名 = 第二份真相，换主题时两边各改一半。
+
+三条落地口径（都是判点，不是风格）：
+
+- **颜色只认串**：合法形状只有 `#RRGGBB` 与 `#RRGGBBAA` 两种，**整数写法一律不收**。
+  整数没有长度，`0xFF1E1E24` 读成 A 在前还是 A 在后取决于实现，两处实现都会说
+  「我这边是标准的」；串有显式长度，字节序当场可查。存的顺序就是串的顺序：
+  `hub_color_pack_rgba`（r 在最低字节、a 在最高）。
+- **`pad` 只认四元**：两元写法（`[12, 16]`）今天不在册 —— 「哪个是横哪个是纵」在文档里
+  能各说一套，落成代码就是两处漂移。缺席是四边 0，与「全零就是默认档」同一条裁决。
+- **档位表的内容来自文档，代码里没有第二份名单**：主题的整个意义就是「这篇文档说了算」，
+  在代码里再存一份合法档名，换主题时两边各改一半。于是本层对档名唯一的判点是
+  「同一篇里不许撞名（撞了后一格永远查不到，前一个替它说话）+ 每格颜色解得开」。
+- **解全成才收，坏在哪一格就报那一格的码**：-204 这一格根本不是那个形状（或缺席）、
+  -216 形状对但值不成像、-205 排版档位名不在册、-214 档位表见底；整篇不收时
+  `GuiTheme` 出参一个字节不消费（旧主题继续站在原位，热加载进一篇坏文档不会换掉一半颜色）。
+
+---
+
+## 九、内存纪律（长跑服务的生死线，照抄 agent 那三条再加两条）
+
+1. **瞬态（Tier-1 arena）**：解帧中间态、单次布局盒数组、一帧的临时图元。
+   **每一帧收尾 `hub_arena_reset()`**——帧是 GUI 的「轮」，不复位就是每帧漏一块。
+2. **跨帧存活（Tier-2 真堆）**：当前树、`GuiStyle`、图标图集、主题、字形缓存、注册表行。
+   错放进 arena 的树，第二帧就是一片乱码，这类 bug 在 agent 侧被记为「最难查的一类」。
+3. **整树替换的释放次序**：先断 `focus` → 后序遍历 `first_child/next` 释放 →
+   调 `WidgetOps` 行的 `free`（`impl` 私有状态归该控件家族） → 换 `root`。
+   中途任何一步失败都必须停在**旧树完整**的状态；「新树建了一半」在本层不可存在
+   ——解树与建树分离：**解码全成才建**，`GUI_ERR_SHAPE` 在建之前，旧树一字节未动。
+4. **一个单元、一种所有权**（bug.md §12.2.1 实测 abort）：`BackendOps.surface/present`
+   交的帧缓冲归**后端**所有，客户端只借不释；`out` 单元 8 字节，禁止先装借用串再改指堆块。
+5. **RSS 三轮收敛进门禁**（借用 `tests/bslsp_corpus.py` 的判据）：`gui_frame_loop` 连续跑
+   200 帧注入流，RSS 增量必须收敛。**字形缓存的淘汰是这条的正面判据**——
+   现成 `hub_font_render` 的 256 槽**无淘汰**（文件头自陈），本层必须补 LRU 或按字号档分段，
+   否则中文语料 200 帧必然涨（§十 请求单第 1 项）。
+
+---
+
+## 十、向底层请求单（范式 §6.9：难点不在渲染，在字体排版）
+
+渲染那一层底座**已经够**：表面、bitblt、裁剪栈、圆角、描边、图层、定点光栅全在
+（§3.2 清单）。真正不够的是排版。缺口按「谁补」分两列，**不许在 GUI 层绕过自己的下层**
+（总纲 §十 末句：回到那一层修复）：
+
+| # | 缺口 | 归谁补 | 判据（怎么算补上了） |
+|---|---|---|---|
+| 1 | **字形缓存淘汰**（现 256 槽开放寻址无淘汰） | `L4-domain/font/hub_font_render.bs` | 注入 >256 个不同码点后 `cache_count() <= 256`，且命中率不塌陷；RSS 门禁绿 |
+| 2 ✅ | **文本换行 + 行盒**（原只有 `measure` 的单串宽度） | **已落地：`L4-domain/font/hub_text_wrap.bs`** | `hub_text_wrap(font, txt, max_w, out 行盒, cap) -> 行数` + `hub_text_wrap_count`（两遍走同一条腿）；CJK 逐字断、ASCII 按词断、行首行尾禁则、行尾空白悬挂；三条负路 -251/-253/-254 且回码时 `out` 一字不动；门禁 `gui_text_wrap` 逐字节 + 四条不变量 |
+| 2b ✅ | **把行盒装进框**（对齐 / 按框高裁行 / 省略号回退） | **已落地：`L4-domain/gui/gui_text.bs`** | `gui_text_layout(font, txt, box_w, box_h, line_px, align, valign, overflow, &h) -> 0`；`max_lines` 向下取整（半行不算一行）、`clipped` 与 `full_count` 分开落账、BOTTOM 贴可见块下沿；省略号四条腿（退码点 / 退到悬掉的空白就让位 / 整行让位 / 连省略号都放不下→ 0 行仍是成功）；量宽只经 `hub_text_measure` 一只尺，不在本层重算 advance；档位越界 -207、参数与句柄类型 -254、缺 `…` 字形 -251；门禁 `gui_text_layout` 逐字节 + 三条不变量 |
+| 2c ✅ | **把一棵树装进框**（盒求解 + 绘制序） | **已落地：`L4-domain/gui/gui_layout.bs`** | `gui_layout_solve(root, specs, n_spec, avail_w, avail_h, &h) -> 0` 产出**前序盒数组**（`GuiLayout` 1005）+ 写回 `Widget.box_*` + 串起**后序绘制链**；放不下只落 `overflowed=1` 与越界的 `content_*`（状态，不是错误），尺寸一律非负；`grow=fit` → -242（本层不量东西，等 `measure` 供给）；环 → -243 且只有一个产地；超 64 层 → -244；grid/abs **连档都不设**（形状未定稿，不设没有实现的枚举值） | FILL 平均分不派余数；容器不下发（孩子的行自己算位）；`box_*` 与数组漂一格；后序链改成容器先入链 |
+| 2d ✅ | **`HubFont` 没有生产者**（`hub_font_add_glyph` 只收调用方手填的矩形，量宽用记录里的 U8 advance、画图用缓存字形自己的 I32 advance —— 同一只字体两把尺） | **已落地：`L4-domain/font/hub_font_bake.bs`** | `hub_font_baker_create(&f, r, &bk)` → `hub_font_bake_text(bk, txt, n)`：把 `HubCachedGlyph` 的覆盖图搬进 `HubFont.atlas`，并把同一个字形的矩形/前进量/基线偏移登记成 `HubGlyphInfo`（**量的尺与画的尺第一次是同一个数**，门禁里逐格相等）。**同尺唯一判点在 create**（字号不合 → -254 且烘焙器一字不写）；**缺字由字面回答**（cmap 查回 gid 0 → -251，一图一记录都不留；形状判不出 —— .notdef 与空格都是零墨有前进），空格类照样登记、不占架位；**失败不消费图集**（-253 字段装不下 / -255 见底，都判在写像素与动游标之前）；架式排布只由「烘焙顺序 + 图集尺寸」决定（同序重放逐字节相同、乱序不同）；搬运只取 `.r` 一格、写入三通道同值（喂一张三格不等的源钉住「上色不在搬运里」）；门禁 `font_bake` 逐字节 9 案 / 21 张突变靶 |
+| 2e ✅ | **图集里的覆盖度落不成像素**（`HubFont` 图集存的是覆盖度不是颜色，「画一个字」没有实现处） | **已落地：`L4-domain/font/hub_font_draw.bs`** | `hub_font_draw_cp(f, dst, cp, pen_x, baseline, fore, 裁剪四边) -> 前进量` + `hub_font_draw_text(..., from, to, ...)`：取记录 → 读 `.r` 覆盖度 → 只经 `hub_font_mix` 一点混色。**量的尺与画的尺同一个数**（前进量只从 `HubGlyphInfo.advance` 取，与 `hub_text_measure` 读同一格）；**不代绘豆腐块**（记录里没有 → -251 并停在原地，占位是回退链的概念）；**顶沿由 bearing 反推**（`gy0 = baseline - bearing_y - h`，与烘焙侧的 `bearing_y = off_y - h` 互逆）；参数口径与 `measure` 逐字对齐（`[from,to)` 是字节区间，不是「偏移+长度」）；门禁 `gui_render_headless` 案 12 用**窄字**钉住这条腿：把笔位写成常数 16 在汉字上看不出来（LXGW 的 advance 全是 16），换一串 `i` 就让墨越过量出的宽 |
+| 2f ✅ | **一棵树画到一块像素上**（谁先画、未落地的控件怎么办、外观从哪来） | **已落地：`L4-domain/gui/gui_surface.bs`**（1001） | `gui_surface_create/fill/paint` + `set_frame(font, style)` 一写口；**前序**走树（父先铺底、子后叠上），`visible=0` 连子一起不算在这一帧里；未落地回 -212 **只记 `skipped` 不中断**（paint 回正数=几件没画，回负=真坏了）；**表面不设脏标记**（帧级脏已在 `GuiWindow.needs_draw`，两处并存就有两种「要不要重绘」）；颜色只有 `GuiStyle` 四个 U32 一个来源，缺样式 -205 / 样式值不成像 -216 / 没字面与盒被吃没 -209，各指一把扳手；`label`/`progress`/`button`/`pages`/`input_line`/`input_multi`/`list_rows`/`collapse`/`table_view`/`radio_group`/`check_group`/`image` 十二件自绘经 `widget_set_draw` 这一个写口登记（正文那条腿只有一份：`gui_glyph_text`，label / button / input_line / input_multi 四件共用；脸与描边那一对也只有一份：`gui_face_paint`，button、pages、list_rows、collapse、table_view 五件共用 —— progress 不共用，它的条夹在脸与描边中间），**认对象包含认 kind**（拿 label 调 progress 的槽回 -201，不回 0 冒充成功）；`pages` 只铺底**不选页**（选页要帧里的一格键，今天没有；把子从这一帧里摘出去的是 `visible`，不是容器自己）；`input_line` **只落字、不铺脸**（字段的底归容器那张脸 —— 叶子各内联一份，同一盒上就有两层「谁铺底」），而它的单行是把可绘区高收成一行后交给**同一条**排版腿，于是 `valign` 三档画出同一幅图、盒本来只容一行时它与 `label` 画出同一幅图）；`input_multi` 的可绘区高取 `min(rows × line_px, 盒给出的容量)` —— **两把尺取小**：`rows=1` 时它与 `input_line` 画出**同一幅图**（两条路不许各写一遍），`rows=5` 而盒只容三行时**盒赢**（样式那格不许把墨推到盒外），`rows == 0` 出 -216 而不许漏成排版腿的 -254；`list_rows` 是**第一件不只铺底的容器** —— 它在每张子盒顶（第一个可见子除外）画一条 `border_w` 厚的横线，线取可绘区的宽（`pad` 那一圈不许有线），且这条线的三格全有产地（子盒顶来自布局、可绘区来自样式、`border_w`+`border` 来自 `GuiStyle`），所以今天画；行高数组 / 滚动偏移 / 回收窗口在 `impl` 里没产地（`collapse` 的展开位图是另一件，同样没产地），所以「可变高度」与「滚动」今天**不画**（见 §5.6）。线不许出这个盒：裁剪取控件自己的盒，与 `gui_glyph_text` 同一条尺 —— 贴盒底那一行被盒边刀开，出界那一行被裁掉且**不出声**（它是这一帧里真实存在的一件，只是不在这一屏上）；`collapse` 是**第三件会画的容器**，它多画的那件事是**盒顶那一行标题**：可绘区的高收成 `line_px`（`s.line_px` 有产地），于是 `valign` 三档画出同一幅图、三档的墨都停在标题带里，而子的带在一整趟「只调父的 draw」之后**一格非脸都没有** —— 父代子画的那一刻这两幅图并成一幅，判据当场失去证人；标题以下那一整带脸数得出整数 `80×112`，**多画一枚恒定的展开三角它就少一格**，而展开位图没有产地，所以今天不画；`table_view` 是**第四件会画的容器，也是这一表里唯一一件二维的** —— 它多画的那件事是**列线**：位置取子盒的 `box_x`、高取这张子盒自己的 `box_h`（布局写进控件的那两格），粗细与颜色与行线同取 `border_w`/`border`；**只画列线、不画行线**（行线那条腿在 `list_rows`，判得更全 —— 表要行线就挂进一个 `list_rows`，两件各画一轴，案 20 的 F 档就是这条的证人），也不按 `w / 子数` 等分、不按可绘区缩进（列宽数组没有产地，等分就是现造一格；改 pad 从 10 到 30 整幅图一格不许动，由 2005/2011/2027 三格钉住 —— 其中 2027 是补的：`same_dig` 那八格账对「整片墨换了位置」免疫，见 bug.md §54.2）；门禁 `gui_render_headless` 逐字节 24 案 / 113 靶（112 灭 + 1 靶的落点是语言自己的移位陷阱，见 bug.md §55.6）**+ `image` 那 7 靶 7 灭**（`tests/mutate_icon_path.py`：不认 kind / 门牌 0 也落墨 / -218 并回 -206 / 「装不下」（E 档 -209）那一判没了 / 落点不认 pad（A 档）/ 把图集那一格拉满可绘盒 = **发明缩放** / 源坐标写死图集左上 = **只有换库之后才看得见**） |
+| 2g ✅ | **`gui_layout_solve` 那张规格表没有产地**（2c 的判据写的是「一行一节点的 spec 表」，表由谁从帧里解出来没人建 —— 手搭的表能过门禁，真帧照样排不出来） | **已落地：`L4-domain/gui/gui_frame.bs` §七** | `gui_frame_specs(frame, out, cap) -> 行数`：现走一遍模型、按**前序**铺出 `gui_layout_solve` 读的那张表（**表不是第二份真相**，不新增 `GuiFrame` 字段、不新增寿命归属）；`out=0` 是只数行的探针，与出表**同一条腿**（`a2ui_lay_walk`），所以「校验过了」与「出表时另一套规则」不可能同时成立；在册六键 `dir/align/grow/gap/basis/cross`，自造键 -226、档位名不在册与 `gap` 装不进 I16 各 -207、形状不符 -204；**判在交付之前**（`gui_frame_build` 空跑一遍才建树），坏 `l` 的帧不留树；失败不消费出参（先判后写两遍走，`cap` 小了哨兵一字不动）；缺席的 `l` = 全零行 = 默认档，一棵不写 `l` 的树会塌平（显式后果，要高度就写 `basis`）；门禁 `gui_frame_tree` 案 10 逐字节 14 靶 / 13 灭，存活的那条与原因写在 §十三；**像素侧另有一证**：门禁 `gui_render_headless` 案 13 拿同一棵树解两次帧（一次手搭表、一次帧 `l`），12 格盒 + 布局总账 + 两张像素账全部相同 |
+| 3 ✅ | **字体回退链**（码点在当前字体无字形） | **已落地：`L4-domain/gui/gui_fontset.bs`**（1007） | `gui_fontset_pick(h, cp, out, out_slot) -> 0 \| -251`（唯一的记账口，`*out_slot` 给档号）+ 不记账的探针 `gui_fontset_slot` + 与 `hub_font_glyph` 同形的读口 `gui_fontset_glyph`；**回退的前提是同尺度**：字号、行高、图集通道/位深/像素口径五项逐项相等，不合 → -254 且链一字不改；缺字形**只回 -251 并留空 out**，占位符必须由调用方 `set_placeholder` 显式登记且**登记前就存在于某一档**，本层永不代绘方块；**占位算命中不算覆盖**（`glyph` 画得出，`slot/pick/measure` 仍 -251）；整段量宽先交回 `hub_text_measure`（同一只尺），只有它报缺的那段才逐码点补量；`settle` 为唯一的 **-252** 产地且**不动遥测**；门禁 `gui_fontset` 逐字节 16 案 / 28 张突变靶 |
+| 4 | **host_api 的 .bs 封装** | **L4 新模块 `L4-domain/gui/gui_backend_x11.bs` 等** | `BackendOps` 三行表（x11/win32/headless）；生成的 C 不 include 平台头（范式 §9.1 第 2 条） |
+| 5 | **提交帧节流 vs `hub_x11_blit_rgb(rgb,w,h)`**（裸 extern，无脏矩形） | L4 封装层内 | 一帧一次 `present`；无脏矩形时用「全帧重绘 + 帧预算」兜，**客户端不假装做增量** |
+| 6 | 剪贴板 | L4 system 域 + 后端 extern | 输入框粘贴可用；不支持时 `on_event` 回专属码而不是静默无反应 |
+| 7 | `lstat`/`realpath`（agent README §六 已记同一条） | `bootcompiler/bscc_runtime.h` | 与本层无关，但图标/字体路径解析用同一套围栏时依赖它 |
+
+**排版是 GUI 的第一号风险**，因此阶段 P0 里「文本布局形状」先于「任何真窗口」落地（§十二）。
+`resource/LXGWWenKai-Regular.ttf` 是中文语料，`measure` 的定点精度与 `hub_glyph_flatten` 的
+`nseg` 段数都直接影响换行结果——这两处一旦改，逐字节门禁必红，改动要连带重订期望文件并写明理由。
+
+---
+
+## 十一、需要提前定好的契约（范式 §6.10 逐条落点）
+
+| 范式列的契约 | 本文件的落点 | 定稿状态 |
+|---|---|---|
+| JSON Schema（控件类型/样式/布局/事件 ID） | §6.1 + §5.6 十二件闭集 | **本文件定稿** |
+| 节点 ID 与事件路由 | §6.2：ID 服务端分配、最深命中、通知无 id | **本文件定稿** |
+| 布局规则（v/h/abs/grid + 对齐/间距/换行/溢出） | §6.1 `l` 字段 + §4.2 `measure/layout` 两槽；`GuiLayout` 1005 | 形状定稿，求解算法归 P1 |
+| 字体与文本渲染选型 | 已有 `hub_truetype` + `hub_font_render`（超采样定点）；不引入 FreeType/stb（复用现成，范式第八部分第 9 条） | **本文件定稿** |
+| 图片与资源 | §八：图标一律 `icons.json` + 图集矩形；图片资源走 `HubImage` + `codec/image` | **本文件定稿** |
+| 主题 | §八 themes/*.json；§4.1 裸值口径；未装载即拒 | **本文件定稿** |
+| 模板描述语言（id/version/slots/组合规则） | agent 侧 `ui_template.bs`（§6.4 客户端不感知；深度 ≤6） | 归 agent README §十三 |
+| agent 接口（输入模板目录 + slots 描述；输出模板 id + 填充值） | agent 侧 `agent_show` 动词（同上） | 归 agent README §十三 |
+
+---
+
+## 十二、模块清单与落地阶段
+
+### 12.1 模块清单（`gui_widget.bs` / `gui_frame.bs` / `gui_window.bs` / `font/hub_text_wrap.bs` / `font/hub_font_bake.bs` / `font/hub_font_draw.bs` / `gui_text.bs` / `gui_layout.bs` / `gui_fontset.bs` / `gui_surface.bs` / `gui_icon.bs` 已落地，其余待落地）
+
+```
+L4-domain/gui/                       # 领域能力（复用 media/font 底座，不落业务）
+  gui_widget.bs        # Widget 布局 + WIDGET_* 枚举 + WidgetOps 表 + 访问器      （§四、§五）
+  gui_surface.bs       # ✅ 已落地：GuiSurface = 自有 HubImage + 本帧现场（字面/默认样式）+ 前序走树合成；**不设脏标记**（§3.1 落地口径）
+  gui_layout.bs        # ✅ 已落地：一次求解出前序盒数组 + 后序绘制链（v/h + gap/align/grow；grid/abs 未设档）（§四）
+  gui_text.bs          # ✅ 已落地：对齐/多行组装/省略：GuiTextLayout（换行在下层，不重做） （§十之2）
+  gui_theme.bs         # ✅ 已落地：themes/*.json 装载（解全成才收）+ 基线样式现铺 + 档位名/`#RRGGBBAA` → 裸值（只在此处解）+ 在册十五键里 `icon` 那一格**存门牌不存矩形**（问的是当前库：没素材 -218、库里没这张 -206）（§八、§8.1）
+  gui_icon.bs          # ✅ 已落地：icons.json 装载（解全成才收，负路不吞图集）+ 「id/门牌 → 图集矩形」两条腿一个解析点（未命中 -206，不画占位）+ 素材不在 -218 + 当前库这一格（`set_current` 只收已装载的壳，`free` 连它一起抹）（§八、§七）
+  gui_fontset.bs       # ✅ 已落地：多字体回退链（同尺度收档 / 首中即止 / 占位不算覆盖 / settle 发 -252）（§十之3）
+  gui_backend.bs       # BackendOps 表 + x11/win32/headless 三行                  （§4.3）
+  gui_frame.bs         # ✅ 已落地：A2UI 帧 → 树 → Widget（解全成才建）+ GUI/A2UI 错误码 + 帧里的 `l` → 前序规格表（§六、§十之2g）
+L4-domain/font/                        # 换行地基（已落地；本层调用它，不在这里重做）
+  hub_text_wrap.bs     # ✅ 已落地：断点求解：逐字断/按词断/禁则/悬挂 → 行盒数组    （§十之2）
+  hub_font_bake.bs     # ✅ 已落地：真 TTF 覆盖度 → HubFont.atlas + HubGlyphInfo 登记（§十之2d）
+  hub_font_draw.bs     # ✅ 已落地：图集覆盖度 × 前景色 → 目标像素，回前进量（§十之2e）
+L6-app/gui/                          # 展示壳（三行职责）
+  gui_app.bs           # app 层：字体/主题/图标/配置/后端窗口/消息总派发          （§四）
+  gui_window.bs        # mainwindow 层：整树替换 + 焦点 + 命中 + 状态机           （§5.7）
+  gui_frame_loop.bs    # 一帧的装配：poll 事件 → 派发 → measure → draw → present   （§3.1）
+  gui_eventq.bs        # 设备事件 → 语义事件（node_id 路由），复用 route_dispatch  （§6.2）
+  bin/bsgui            # 交付入口（--config config/gui.json；headless 供门禁）
+tests/cases/
+  gui_widget_shape.bs   gui_layout.bs        gui_text_wrap.bs   gui_frame_tree.bs
+  gui_text_layout.bs   gui_icon_theme.bs    gui_render_headless.bs  gui_event_route.bs
+  gui_rss_frames.bs    gui_theme.bs         gui_fontset.bs     gui_icon.bs
+  hub_path.bs          png_roundtrip.bs     png_filter.bs      hub_text.bs
+  gui_render_theme.bs   gui_widget_shape.bs   gui_layout.bs   ...（`bash tests/run.sh` 跑全部 103 张）
+```
+
+### 12.2 阶段
+
+| 阶段 | 交付 | 判据（离线，不碰窗口） |
+|---|---|---|
+| **P0 形状** | 视图布局 + 三张表 + `WIDGET_*` 枚举 + 错误码 + 门禁桩 | `bshost --check` 全绿；`core.bs` 双表登记（区间式，§二）；空实现全部回专属码，**不出现 0 冒充成功** |
+| **P1 排版与布局** | ✅ `font/hub_text_wrap`（换行地基）+ ✅ `gui_text`（对齐/裁行/省略）+ ✅ `gui_layout`（盒求解 + 后序绘制链）+ ✅ `gui_fontset`（回退链，**定义并发出 -252**） | 逐字节：一段中文需求 + 一个框 → 行盒数组文本（`gui_text_wrap` 判断行、`gui_text_layout` 判原点与裁行）；一棵树 + 一行一节点的 spec 表 + 一个框 → **前序盒数组**（`gui_layout` 判装进框）；三档同尺度的字体 + 一句混排 → **档号、覆盖率报告与两条腿同值的宽度**（`gui_fontset` 判「归谁、自不自足」）。这一关先于任何像素（§十首句） |
+| **P2 自绘 + headless** | **已落地（切口）**：`gui_surface` 合成 + `label`/`progress`/`button`/`pages`/`input_line`/`input_multi`/`list_rows`/`collapse`/`table_view`/`radio_group`/`check_group`/`image` 十二件 `draw`（第 12 件 `image` 是**唯一一条不经过排版的落墨腿**：门牌 → 图集那一格 → 可绘区，取证也从库里回读，见案 23）+ `hub_font_bake`/`hub_font_draw` 字体层桥 + **帧里的 `s` 接到绘制**（案 14）；**没有一件留在 NOOPS**（案 7 的 `landed == 12` / `stubbed == 0` 就是这一句的账） | **门禁 `gui_render_headless` 已登记期望**：A2UI 帧 → 320×240 表面 → 逐字节像素摘要（二十四案；案 23 = 门牌走到像素那七档 A～G，案 24 = **换一座库**走到像素那五档 A～E，其突变靶在 `tests/mutate_icon_path.py`，S1～S7 全灭）。这是本设计能进门禁的唯一原因 |
+| **P3 真后端** | `x11` / `win32` 两行表 + 事件回传 + 单树替换闭环 | 手工验收：登录 → 输入需求 → 看进度 → 收结果，四页跑通；`poll` 与 `present` 各一次 |
+| **P4 与 agent 合流** | 服务端模板目录 + `agent_show` + `ui/event` 通知接线（agent README §十三） | 门禁 `agent_ui`：一个剧本「服务端选模板 → 填槽 → 下发树 → 客户端点按钮 → 事件回灌 → 新树」逐字节可重放（headless 客户端） |
+| **P5 移动薄适配** | Android / 鸿蒙各一套薄适配（范式 §6.8），仅 `BackendOps` 加行 | 双路径验证：libtcc JIT + 目标工具链 AOT；任何一边失败都是 bug（总纲 §十） |
+
+**阶段 P2 的 headless 后端不是「临时糊的测试分支」，是 `BackendOps` 的正式一行**（§4.3 第 3 条）。
+它是这份设计的支点：有了它，范式里那句「GUI 是投影」第一次可以**被机器判定**——
+同一棵树的字节就是投影的全部真相，人眼看界面只用来验收「好不好看」，不用来验收「对不对」。
+
+---
+
+## 十三、门禁清单（判点先于代码）
+
+| 门禁 | 钉什么 | 突变靶（改坏哪一句必须红） |
+|---|---|---|
+| `gui_widget_shape` | 12 件闭集、表查找两个入口一致、行访问器、brace-init 全字段、未注册 kind → -202 | 表加行不改 `WIDGET_MAX`；`widget_find_ops_by_name` 与 by-kind 分派到不同行 |
+| `gui_text_wrap`（**已落地**） | 行盒数组逐字节（`start len hang width cps hard ends_nl` 七格一行）：CJK 逐字断 / ASCII 按词断 / 中英混排 / 显式换行与 CRLF 同构 / 空行是行 / 词内硬切 / 禁则**移动断点** / 行尾空白悬挂 / -251 -253 -254 三条负路回码时 `out` 一字不动。每案另套四条不变量：字节全覆盖、行首尾相接、不越框、断点两侧无违禁标点 | 禁则表删一条（`，`被顶到行首）；断点记录挪到溢出判定之后（每行白丢一个字）；`TW_SC_END` 退回 `bp`（悬挂被算进内容）；LF 不进位（原地不动跑到行数上限）；缺字形回 0 宽；`cap` 判成 `>=`（恰好装满被当溢出）；词表把汉字也算成词字符（逐字断被并成词）；**注**：省略号与裁行不在本门禁 —— 那是下面一行的 `gui_text_layout` |
+| `gui_text_layout`（**已落地**） | 行盒装进框之后的三件事：① 原点——`align` 三档 / `valign` 三档，逐行印 `x y`，且**只换档位不换排版**（案 1/案 2 同一段文本），使「原点算错」与「行盒算错」分成两个红点；② 裁行——`max_lines` 向下取整（案 13 的 `45/20` 钉住它不许向上取整）、`clipped` 与 `full_count` 分开落账、BOTTOM 贴的是**可见块**下沿而不是全款；③ 省略号四条腿——退码点（案 5）、退到悬掉的空白就让位（案 12：`len` 只到最后一个非空白字节）、整行腾不出就再少留一行（案 5/6）、连「一个字 + …」都放不下就 0 行**仍然是成功**。另钉 -207 档位越界 / -254 参数与句柄类型非法 / -251 缺 `…` 字形三条负路，且每条都在调用前把 `out` 槽填成非零旧值、回码后必须为空 | `max_lines` 改向上取整；`clipped` 不落账；`align=END` 不做负位移收拢（同一棵树在两个后端画出两个左边界）；`valign` 拿 `full_count` 算 `used`；省略号一步都不退码点；让位时不减 `keep`；截断不扣悬字节（`len` 把行尾空格算回内容）；截断不收 `hang`；缺 `…` 字形时回 0 假装成功；句柄类型守卫形同虚设 |
+| `gui_frame_tree` | 解全成才建（坏帧后旧树完整）；**同页**`rev` 不新 → **+1 忽略**（换页一律收下：服务端每页各起版本号）；close 后 -215；深度 >6 拒；256 KiB 超限拒。**案 10（已落地）：帧里的 `l` → 前序规格表**——① 谁都不写 `l` ⇒ 三行全零，**全零就是默认档**（v/start/fix/0/0/0，不写 `l` 的树会塌平，显式后果）；② 三行各写一部分，逐格回读（dir/align/grow/gap/basis/cross）；③ 探针（`out=0` 只数行）与出表**必须是同一个数**，且等于树上的节点数，`cap` 小了先出声、哨兵 0xAA 一格不动；④ 坏 `l` 整帧不收：自造键 -226、档位名不在册 -207、`gap=65536` 装不进 I16 -207（不绕回 0）、`basis` 写成文本 -204、`l` 不是 map -204；⑤ 两处都坏的帧报 **-226 而不是建树那条 -204**，把「`l` 判在交付前」这个次序钉死，并验坏帧既没种上树也没换掉当前模型；⑥ 四种坏入参各 -201。**案 11（已落地）：帧里的 `s` → 一份 `GuiStyle`**——① 没有当前主题时带 `s` 的帧整帧不收（-205，**不拿全零当默认**：全零的 fg/bg 同为黑色，画出来是一篇「刚装好主题」的正常界面）；② `set_current` 只认已装载的那一篇（塞垃圾 -201，且当前格一字不动）；③ 档位名覆盖与字面量覆盖解出**同一份 48 字节**（`diffm`=0），且 `s.fg` 恰等于 `gui_theme_tone` 那一格；④ 缺席的格子继承基线（bg 保持基线色，只有 fg 被换）；⑤ 五种拒绝各报自己的码：自造键 -227、档名不在册 -205、数格里写文本 -204、`radius=65536` -216（不绕回）、`"s":5` -204，每条之后**旧树那一格指针不变、指向的 48 字节一字未动**；⑥ 帧级 `theme` 点名：与当前主题不合 -205、不是文本 -204、缺席不查；⑦ `gui_theme_free` 之后当前格归零，同一篇帧文本从此 -205（热加载放掉主题后**拿垃圾画**是这条判点唯一针对的事） | 建到一半即换 `root`；`REV_STALE` 编成负数；rev 跨页比（每次切页都被判过期，界面卡死在第一页）。案 10 的 14 张突变靶实测 **13 灭**：键名关删掉 / `gap` 的 I16 界放宽 / 交付前那次空跑拆掉 / 缺席 `l` 的默认值挪一档 / `basis` 的类型关删掉 / `dir` 的类型关改判 INT / `cap` 判成 `>` / 探针看不见 `cap` / 键名单里 `cross` 写错 / `dir` 与 `align` 字典各挪一档 / 整个 `l` 读丢 / `l` 不是 map 也照读 / 行槽位挪一格。**存活一条（诚实记账）**：`a2ui_lay_walk` 自己的限深 —— 它与 `a2ui_build` 那半**同值**（都回 -225），输出里没有「谁先出声」；两条一起删才红（实测）。它不是冗余：`json_decode` 不限深，而这条腿跑在交付之前 |
+| `gui_theme`（**已落地**） | 一篇主题文档的装载 = 「档位名 → 裸值」的唯一解析点，167 行逐字节：① 正例逐格回读（四色经 `unpack_rgba` 拆回 r/g/b/a、radius、`pad` 四格顺序、font_px/line_px、三个档位名各落 1、**不写 `opacity` 是 65535 而不是 0**）；② 23 篇坏文档各报**坏掉那一格自己的码**（-204 形状 / -216 值不成像 / -205 档名不在册 / -214 见底），且每篇之后当场再铺一次样式并与快照逐字节比 —— **旧主题一格未动**（`cmpm`=0 既进基线也被 chk 认）；③ 必需色：缺 `fg`/`bg` → -204，不兜底成黑（0 也是一个颜色，兜底的后果是「字和底同色」而不是报错）；④ 颜色只认 `#RRGGBB`/`#RRGGBBAA`：整数写法、`0x…` 前缀、长度 6、坏位落在**任意一对**（含最后一对与 alpha 那一对）各 -216；⑤ `pad` 两元写法 -204、含负数 -216；⑥ 档名撞号整篇不收——实测 `ir_map_find` 只回第一条，收了就是后一格永远查不到；⑦ 档位表 64 档收下、65 档 -214 **而不是「留下前 64 档」**；文档 65537 字节 -204，且拿一篇**本来合法**的长文档验它（去掉长度关就会收下——截断与见底的差别在此可分）；⑧ `free` 抹平整格（留一个 `type=1002` 的空壳会替下一篇主题说话），此后 `style`/`tone`/`tone_count`/`name` 一律 -201/空指针，同一块内存还能再装一次；⑨ `s_color` 四路：裸值直接进、档名去查、**写了 `#` 就语法错到底**（不许回落到档名）、都不中才 -205，且失败时出参还是上一格那个数；⑩ **案 6 `icon` 那一格**：先**探库**再判文档（`iconprobe(10)` 回 10、`iconprobe(999)` 回 -206 —— 「库里到底有没有」由库自己说一次，不让文档那条腿自证），五篇文档各回自己那一格的码（在册 → 0 且样式里存的是**门牌 10 不是矩形**；范围内没这张 → -206；负号与超上界 → -216；整数格写成名字 → -204，**不回落去查档名**），再 `set_current(0)` 把素材整个撤走：`0` 不查库也不出声，而同一个 `10` 回 **-218 而不是 -206**（两个号、两种救法），撤走之前那次失败**旧主题一格未动**，素材回来同一个号又回 0（**这一格问的是当下**） | 25 靶 25 灭：句柄守卫倒转 / 颜色只验前两对 / 半字节换位 / 整数不判上界（65536 绕回 0）/ `pad` 不判负 / 档名表末位不可达（`ellipsis` 查不到）/ 必需色守卫倒转 / **档名撞号判点失效** / 档位表上限放宽 / 文档长度上限放宽 / 默认不透明改全透明 / 裸值语法错回落到档名 / 缺省 alpha 改 0 / radius 上界改 0（合法值读不到）/ `line_px` 差一格 / alpha 那一对不判语法。**两条先存活、补判点后重跑的账记在 bug.md §46**：撞号那条比的是「项」而不是「项的键」（判点一直空转，是产品缺陷不是门禁松）；而「只钉基线不被退出码认」的 pint 那批也补成了真判。**本轮另加 7 靶 7 灭，全部落在 `icon` 这一格**（`python3 tests/mutate_icon_path.py`）：T1 整条跳过查库（收下不存在的门牌）/ T2 `x != 0` 改成 `x >= 0`（**0 也去查库**，「不指任何图标」从此必须要求素材在场）/ T3 查库失败改回 -204（两码并一码）/ T4 没素材的 -218 并回 -206 / T5 下界放宽到 -4096（负门牌绕回成一个大整数）/ **T6 删掉词表里 `icon` 那一行** / T7 `style_key_n` 回 `countof-1`（帧层交付前判「`s` 里有没有不在册的键」就少判一格）。T6 这一条值得单记：**「不认得的键」与「缺席的键」在结构体里同形**（装载照词表逐格去文档里取，删掉那一行就等于这一键从未存在），所以红法是「`pint(sty6.icon)` 从 10 变 0 + 那五篇负路文档统统回 0」六格齐响，而不是某一格替这一键报了名 —— 唯一读得出因果的一格仍是「**收下之后那一格印不回那个数**」。 |
+| `png_roundtrip`（**已落地**，四案 —— 严格说不是 GUI 的门禁，是图标这一刀的**地基**） | `png_decode` 此前**一条判据都没有**（`png_encode` 被 `render_png` 用过，解码器却从没被读过：编码器的正确性不能替解码器作证）。图案由 `x/y` 直接算出（`R=x*8+y, G=200-x, B=y*3+7`），**行、列、通道三个方向都不同**，所以任何「右移一格」「通道序换掉」都会改动不止一格；四通道**逐字节比每一个通道值**而不是比哈希（这一条腿输的正是「每一格都错一点」），三通道与单通道各走一遍（通道映射那三行才有产地），四条负路都必须回 0（空指针 / 长度装不下魔数 / 截断的流 / IDAT 长度改成超大 —— 最后那条在动手前先钉住偏移 37 那四格确实是 IDAT，否则改的是别人的长度，白判），另钉同一张图两次编码逐字节相同（**素材可复现**这件事的产地就在这）。落地这一跑一次抓出三处：行错位（没跳过每行开头那个滤波标记）、块长不判（越界读**还回一张非空的图**）、解多解少都放行（半张图算成功，后半张是 `calloc` 的零）。详见 bug.md §56.1 | 四案全绿（两宿主逐字节相同，`bash tests/run.sh png_` → **PASS=2**）；**滤波还原那四条腿（Sub/Up/Average/Paeth）不判** —— 编码器只写 `ft=0`，要有非零滤波的字节才喂得进去，得手工拼一条 zlib 直存流：**那是下一轮另立的那一张**（`png_filter`，见下一行）。**本轮订正一格**：这张考卷曾被告知「`when raw_len != raw_cap` 那一判的产地在案 3 的截断流里」，实测是错的 —— 案 3 那种截断死在外层 `clen`（`idat_len == 0` 就返回了），从没走到那一判（撤判后 `png_roundtrip` 输出逐字节相同；见 bug.md §60.5） |
+| `png_filter`（**已落地**，十一案 —— §59.8 ① 那笔三度顺延的账结掉，§60.9 ① 紧跟着也结） | 四条滤波腿的独立考卷，`png.bs` 只 import 四份、**bshost 0.85 s / bscc 0.09 s**（§58.6「新像素证人另立新文件」的第二次执行）。判点不是「参照实现 == 被测者」，而是**「解出来的每一格 == `pat(x,y,通道)`」**：参照实现只用来造输入（把图案正滤波成字节流，手工拼 zlib 直存块 + 三个块 + CRC），两边错不到一块去。十一案：① **案 1 手算字面档**（3×2 灰度、六个滤波字节全是纸算常数，测试侧一个算法都没有；Paeth 的 a/b/c 三分支各点名一次，两处 mod 256 绕回）；② 案 2 `ft=0` 对照组（搬进搬出那两趟循环本身不许赖给别人）；③~⑥ 案 3~6 四条腿各一张流，每腿三格判点（**有输入** `neff>0` / **逐格解出图案** / **与上一腿的字节流不同**），案 5 另带 Average 的两格输入证人（`nsum>0` 打死「不除 2」、`nodd>0` 才打死「取整方向」），案 6 数出 Paeth 三分支命中各 >0；⑦ **案 7 没有第五条腿**：标记字节 0→5 必须整张不收，救法是改回 0 立刻解出图案（顺带钉住解码器**根本不验 CRC**，这条负路只可能由那一格标记挡下）；⑧ 案 8 第二张手算档，专为 `pb == pc` 那处平局（稠密档四个通道的梯度一条都不满足 `b-c = -2(a-c)`，数不出来）；⑨⑩ 案 9/案 10 是同一条流的两个方向 —— 外层框自洽而块头把 `LEN` **说大**（只有 inflate 源侧那一判拦得住）/ **说小**（三条全放行，只剩最终长度那一判红着）；⑪ **案 11 给「定长」二字造输入**：删掉 IHDR 尾部四格（`color`/压缩/滤波/隔行）、长度 13→9、后面整段前移 —— 外层 `clen` 算的是 `9 > 72-8-12 = 52`，**放行**，而 `depth`/`color` 按**固定偏移**读，于是站在 `color` 位置上的是 IHDR 自己那四个 CRC 字节的第一格；那一格**刻意写成 0 = 灰度**（本解码器不验 CRC，案 7 已钉），是给撤判那条路最宽容的元信息 —— 撤掉 `when clen != 13` 之后解出的是一张 **3×2、1 通道**且像素是真图案的图（本文件把它自己那三格印出来），拦在这张图与「整张不收」之间的只剩那一判定长。反方向（`clen > 13`）不另立案：`break` 是同一处；`@description` 里那条**按构造测不出来**的诚实留白：`when written + len > out_cap` 撤掉后两张考卷都逐字节相同 —— 任何「写多了」都让 `written != raw_cap`，最终长度判据先替它把答案说了，而「没有越界写」这件事输出型突变测不到，所以它不进突变表（bug.md §60.4） | 落地这一跑**第一跑就红在一处真缺陷**：`ft=5` 被当成 `None` 放行、回一张非空的错图（`png_unfilter` 改回码 + `png_decode` 收成整张不收）。突变表新增 19 靶全杀（PG1~PG18 + PR1）：四条腿各一条「整腿不可达」、两处 `<=` 平局各一条、`left`/`up`/`ul` 三处偏移各一条、行基址与搬回不跳标记各一条、调用点 `bpp` 写成 1、三条数据长判据里可测的两条、**IHDR 定长那一判一条**（PG18，案 11 是它唯一的产地）—— 墙钟 **6 m 22 s**，`CAUGHT=59 MISSED=0 ABORT=0`，跑完 `png.bs` sha 与跑前同值（**`48a3f0ae…`，PG18 那一刀源码一字未动**）。另按 §60.9 的要求把 `out_cap` 那一判**重估**了一遍：撤掉后两张考卷输出与各自期望逐字节相同、退出码 0 —— 理由从「我以为」换成了读数，照旧不进突变表 |
+| `png_dims`（**已落地**，十四案两族 —— `png.bs` 里唯一一处会越界写的地方，§72） | 尺寸上限考卷。A 族（十二案，走 `png_decode`）判「回空指针」与「不崩」：**修之前案 1 当场 SIGSEGV**，所以这一族不是「红一格」而是「进程死」—— 而这正是修好之后它该有的形状（上限判在**分配之前**，于是 8 GiB 那一档也是瞬时返回，一个字节都不分）。IDAT 里的字节数**与 `w*h*ch` 无关**（`mk` 的 `dlen` 是独立参数），案 1/6/8 让 IDAT 恰好装**绕回之后**那个数，于是「解出来的 == `raw_cap`」那一格是绿的，尺寸是**唯一**拦得住的东西（与 `png_filter` 案 9/10 同一族：外层自洽、内层说谎）。十二案的分布：`w=2^30,h=4,ch=1`（积 `2^32+4` → I32 里 4）／`w=2^30,h=1`（不绕，真值 1 GiB —— **上限判那一格的产地**，与案 1 分家）／`ch=4,w=2^28,h=4`（同一个 `2^32+4`，钉「绕不绕由**积**决定不由 `w` 决定」）/`w=-1`（两档都算出 0，而 `hub_calloc` 把负数当天文数字的 size）／`w=4,h=2^30`／`h=8`（绕回 8）／`w=2^30+1`（绕回值改一格）／`w=2^30,ch=4`（**`stride` 自身就绕**：`2^32 ≡ 0`，于是 `h*(stride+1)=h`）／`w=0` 与 `h=0` 两档零尺寸；再加**上界之内解得出来**的 4×4 灰度与 4×4 RGBA 逐格比对（图案按**裸缓冲里的位置**定义，`i == 0` 那一格是滤波标记、钉成 0，真被拷进像素区时它与图案那一格不同）。B 族（两案，走 `png_raw_cap`）问边界的两侧，**零分配**：单通道 `cap(PNG_RAW_MAX-1,1,1) == PNG_RAW_MAX`（放行）而 `cap(PNG_RAW_MAX,1,1) == -1`（判死）；四通道 `cap((m-1)/4,1,4) == 4w+1` 放行、`w+1` 判死（`4w+1` 是奇数而 `2^26` 是偶数，四通道这一侧没有恰好等于上限的 `w`；边界落在 `4w+1` 上，与单通道的 `w+1` 不同一侧）；负数与零尺寸两档也在 B 族。**B 族为什么单独成案**：A 族要问「放行侧真的解出来了」就得让 IDAT 里真有 64 MiB 字节（`raw_len == raw_cap` 要求），一张 64 MB 的门禁输入换不来更准的读数；而 B 族问的是判据本身，**两个数、零分配**。**第一版把边界写在 A 族、判据取「不崩」，实测 `>=` 写成 `>` 时它照绿** —— 判据是空的；改法是让判据问得到那个数，于是把那一格提成具名函数（B 族的由来） | 4 刀未红/漂移 0 + 2 组等价各自确认不红 + 2 条结构型如实记为「量不出」（`python3 tests/mutate_png_dims.py`，与 `mutate_icon_path.py` 那 19 刀 png 靶**不重叠** —— 那些刀打在「流里的字节」，这一组打在「IHDR 里的两个数乘起来」）：**P1** 乘法的位宽退回 I32 → A 族红且**进程死**（SIGSEGV）／**P2** 上限判 `<` 写成 `>=` → **只有 B 族**红（单通道边界那一格）／**P3** 撤掉上限判 → A 族红且**进程死**（1 GiB 那一档照分）／**P4** 撤掉 `w <= 0 || h <= 0` → B 族四格红。**E1/E2 改 `PNG_RAW_MAX` 的值（128 MiB / 1 MiB）不该红** —— 这是有意的：上限是**政策**（写在 `png.bs` 那句注释里），B 族的判据写成 `PNG_RAW_MAX` 本身（`const` 对导入方可见）而不是它的字面值，于是「上限这个数改大改小」在门禁里**没有判点**，判点是「有没有上限」（P3）与「上限比不等号」（P2）。第一版把 B 族写死字面值，于是 E1/E2 都红了 —— 记在这里是因为那两条红是「判据钉住了政策」而不是「判据塌了」（`raw == 0` 与 `img.pixels.data == null` 两条要真的分配失败才红得出来，输出型突变测不到「没有越界」，与 `png_filter` 对 `written + len > out_cap` 的记账同源） |
+| `agent_gui_roundtrip` | **三份真相逐字节对得上**：agent 词表 ⇄ 客户端 `G_WIDGET_OPS` ⇄ 帧文本；解出的树与模板意图同构（类型名/节点 ID/载荷/事件掩码/样式档/子链序） | 词表删一行；`x` 掩码归零；载荷键 `v` ⇄ `s` 互换 |
+| `gui_event_route` | ID 服务端分配、最深命中、通知无 id 不回话、`ui/event` ≠ `session/permission` | 命中改前序（点外层吞掉内层）；客户端自造 ID |
+| `gui_layout`（**已落地**） | 前序盒数组逐字节（一行 `x y w h`，另有一行 `n avail_w avail_h content_w content_h deep overflowed` 的账）：① 主轴——v/h 两档 + `gap` 推进 + `grow=fix/fill`，FILL 的余数**归靠前的孩子**（案 2 的 67/68 就是这条规则本身，案 6 用两次求解钉它不许随机平分）；② 交叉轴——三档贴边逐案对印（案 3 只换 align 不换主轴，让「交叉轴错」与「主轴错」各红各的），`cross=0` 是撑满而不是零宽；③ 溢出是状态——主轴 demand 超框、交叉轴超框各落 `overflowed=1` 与越界的 `content_*`，尺寸一律非负、位移钳零；④ 两处不漂——前序再走一遍树，逐节点比数组那一格与 `Widget.box_*` 那四格；⑤ 谁的孩子谁排——案 14 同一棵树同一只框，只把**儿子那一行**的 dir 从 h 换成 v，孙子就从横排变纵排（这一格之差就是本判据）；⑥ 后序绘制链——案 13 印字顺序 `CDBFEA` + 链长。负路：`grow=fit` → -242（本层不量东西）；兄弟环 / 父子环 / 声明比树小 → -243；65 层深链 → -244；参数与句柄八条 → -201；dir/align/grow/gap/basis/cross 七条闭集 → -207，每条都在调用前把出参槽填成**另一个对象的地址**、回码后必须为 0 | 容器 `layout` 不下发（孩子的行自己算位，案 14 红）；后序链改成容器先入链（案 13 的字顺序红）；`Widget.box_w` 不写回（案 5 漂 5 票）；FILL 平均分不派余数；主轴/交叉轴溢出不记 `overflowed`；交叉轴位移不钳负；深度预算不设防；`grow=fit` 不出声（拿 basis=0 凑）；spec 首格按 4 字节读（读 `dir` 却把 `grow` 也读了进去）；`cross=0` 不撑满；盒数组倒着填；`lay_count` 的预算拆掉（案 8 挂到超时）；声明数不等于树数也照解；`gap` 不参与主轴推进；根行不校验档位。**注**：本层没有哈希表，§十三 原写的「子链保序改成哈希序」在这里没有可对应的突变——链序的唯一可见产物是后序绘制链，就用它当靶 |
+| `gui_fontset`（**已落地**） | 16 案逐字节（每案先印案号，再印档号 / 宽度 / 报告字段）：① 尺度五项各换一项（案 2 字号与行高、案 3 通道 / 位深 / 像素口径）→ -254，而**印的是链长不变**，不是「链被检查过」；② 97 同登两档（宽 16 与宽 6）→ 案 6 因此分得开「首中即止」与「挑后面那档」，案 13 再量一次同一串；③ 案 4 四只坏指针：空 / 一只活着的 HubImage / 一张码点表 / **尺度全对但 `header.type` 被改写成图像的字体**（这一只才是 `fs_font_is` 只判身份的靶）；④ 案 7 先把 12 字节出参填满哨兵，再要求失败路径一字不动（`sum12`=924、`*out_slot`=4444）；⑤ 案 8 钉遥测 = **Σ档号**（65 先单独量一次：主字体命中记 0 而不是记 1，「涨档号」与「涨次数」在此分开），且 5 圈 slot 探针跑完计数器一字不动；⑥ 案 9/10 钉「**占位不是覆盖**」：`glyph` 画得出、`slot/pick/measure/settle` 一律 -251，登记必须那档**真有**这个码点、撤销必须两个数一起归零；⑦ 案 11 钉 `settle` 三条腿 0 / -252 / -251、报告**总是写满**、且**不动遥测**；⑧ 案 13 钉「一尺两腿」：主字体全覆盖时链宽与 `hub_text_measure` **逐字节同值**（32/32），含回退时链给 48 而单层给 -251，空格塞在回退字中间仍不计宽；⑨ 案 15 形状自检（视图字段与注释写的偏移逐格同址，另有 `72%8=0` 与 `12%8=4` 那格算术 —— 它是「几何暂存与档号暂存不能共用一块」的证据）；⑩ 案 16 全体读口对垃圾指针哑掉（回 -1/-254，**不回 0**）+ **借用不拥有**：放了链，字体还在原处认得 A。负路：尺度五项 / 身份改写 / 坏指针 / 链满 / cap 越界 → -254；全链不覆盖 → -251；**-252 只在 settle「成立但不自足」那一腿** | 28 靶逐条实测全红。尺度关口各删一行（`size_px`/`line_height`/`channels`/`depth`/`format` → chk 20/21/30/31/32 红）；`fs_font_is` 类型关删掉 → 案 4 那只身份改写的字体被收下、链长红一格；`fs_cp_ok` 上界 / 下界各删；`gui_fontset_is` 类型关删掉 → 案 16 直接段错误（exit -11，出声）；走链改成**从后往前**（挑后面那档）；`pick` 未命中也写出参 / 漏记 `missed` / **记的是次数不是档号**；`slot` 探针改为记账 / 把占位当覆盖 / 档号判反（回退档当缺字）；`glyph` 未登记也回非空；`advance` 改用 `glyph`（占位算宽）/ 把负码压成 -251；`settle` 不再发 -252 / 自己动账 / 把 `n_pri` 当 `n_fb` 报；`create` 回绝时不归零出参；`add` 不看容量 / 不 declare 标尺；`measure` 单层尺改判口径（-251 也整段回）/ 补量腿把空格算进宽；`set_placeholder` 不验那档真有此字 / 不看档号上界 / 撤销只认 slot；`free` 顺手释放借来的字体。**注（诚实记账）**：把 `measure` 的「整段先交回 `hub_text_measure`」删成「一律逐码点补量」是**等价突变**——全覆盖的串两条腿本来同值，且编译器会先以 `E0015 不可达代码` 挡回这种删法；所以这条判据取反方向当靶（-251 也整段回，案 13 的 48 立刻红），「同一只尺」由 32/32 那一格钉住而不是由删除线钉住 |
+| `gui_render_headless`（**已落地**） | 真帧 → 320×240 表面 → 像素**逐区取证**（`n minx miny maxx maxy sr sg sb sa`，空区印四个 `-1`）：二十四案 = 建面全零 / 全链与遥测三格 / align 三档各钉「镶嵌由布局决定」/ clip 与 ellipsis 各钉「墨不越盒」/ progress 六档钉钳位与 floor（`pct=7` 那一档才可分 floor 与 round）/ border 取的是 `style.border` 那一格 / **十二件逐件点名**（十二件全回 0，`stubbed` 必须数得出 0；本帧默认样式必须给成合格入参 `rows=3` **且带上在册的那张门牌**，否则 `image` 只会走「icon=0 → 不落墨」那条腿，它的 0 与「画出了东西」的 0 在案 7 里分不开 —— 像素证据在案 23，不在这里）/ 负路清单（-205、-216 字号与字面不合、-216 负内边距、-209 无字面、-209 内边距吃盒、-216 负半径、0 空文本、装错现场留着旧指针、表外 kind → -202）/ 现场一写两口 + 样式「自带 > 默认 > 无」三档 / 两帧逐字节相同 / 父子同树**判前序**（案 11 改判：父这张脸被整张盖满、子的墨**格数与最右列**与它单独画时全等 —— 把 `gui_paint_node` 的下钻改成先子后父，父就把子擦掉，而两件照样各回 0、`painted` 照样是 2；这一格判的正是「件数对、像素错」那类）/ **窄字**钉「量的尺与画的尺同一个数」；⑬ **案 13：帧里的 `l` 走到像素** —— 同一棵树解两次帧（一次不写 `l` + 手搭的表，一次把同一份意图写进 `l` + `gui_frame_specs` 现铺），12 格盒逐格比（差值之和为 0）、布局五格总账逐格比、两张像素账并排逐字节相同，钉的是「换了产地不许换结果」；⑭ **案 14：帧里的 `s` 走到像素** —— 三棵树只差 label 的 `s`（档位名 `muted` / 同色字面量 `#7A7A7Aff` / 不给），各解各画：①② 那 44 字节逐字节同、盒与两格账目逐格同、**画出的像素逐字节同**（档位名不是装饰，它解出来就是那个数）；①③ 差满整片墨（`s` 真的驱动绘制，而不是「挂着样式、画的是本帧默认」）；归属位 1/1/0（帧里带的归树所有，没带的就没有）；⑮ **案 15：button 的三层各取自样式哪一格** —— 同一个盒上第一次叠脸（`bg`）、边（`border`）、字（`fg`），四档各只动一格：**A** 直角无 pad，字到不了的右侧带里脸数恰为 `100×40`（「脸铺满盒」要数得出整数，就得避开正文落过的那一片 —— 在整盒上数脸，量的是「脸减字」，抗锯齿每糊一格它就少一格）、整张面上只有这一块脸色、不越盒左界一格、`border_w=0` 就一格描边都没有、正文在场；**B** 只加 `pad=8`：右侧带脸数与包围盒与 A **全等**（pad 是把字推进去的，不是把脸缩小的）、pad 那一圈无墨而总墨数不变（推的是位置，不是字数）；**C** 描边+圆角：中心仍是脸、盒角那一格交还底色、描边与字两层同时在场（绘制顺序错了字就没了）；**E** 只给圆角不给描边 —— 把「半径进了几何」从「描边盖住了角」里分出来；**D/F** 空正文两档：`v:""`（空串，进排版腿但不落墨）与**整格不给 `v`**（空指针，压根不进排版）—— 两条腿各自回 0、脸照画。**尚未覆盖**（原计划里的另一条）：同进程 ACP 与跨进程 A2UI 画出同一像素 | 14 靶全杀：可见性判反、`skipped` 记进 `painted`、字号判据取反、钳位上界抬到 2^20、floor 改四舍五入、`frames` 改减、label/progress 的 kind 判据各换一档、默认样式读成字面指针、基线不减 bearing、advance 改成 `+1`、不下钻、丢兄弟、像素地址回空。案 13 另加 6 靶：`basis` 写成 `cross` 那一格 / `gap` 的键名打错 / 记盒记错对象 / 画错对象（区域与控件身份错配）/ 探针回 0 / 记录的宽度加一 —— 全灭。**案 14 另加 4 靶**：`gui_style_for` 永远回本帧默认（绘制不读自带样式）→ ①③ 逐像素同，红；`widget_set_style(w, sty, 1)` 的归属位改成 0 → 红（且那 44 字节当场泄漏，这是唯一能看见它的地方）；`gui_theme_style_of` 不走基线只覆盖 → `font_px` 掉回 0，三趟全 -216，红；**第四条记在另一张门禁上**（`gui_theme_free` 不清当前格）：案 14 里没有输入能碰到它（实测 MUT-NOOP），`gui_frame_tree` 案 11 收尾那一格才是它的靶。**另有两条设计上证伪不了的靶**（不冒充成绩）：图集三通道同值 → 读 `.r` 与 `.g` 同解；帧级脏已在 `GuiWindow.needs_draw` → 表面这一格本来不设。**案 13 的一条等价突变**（记在 bug.md §45.5）：`cmp13` 里删掉「宽」这一格的比较 → 存活，因为两趟盒本就逐格相等，没有输入能让四格里只有一格分开；把方向反过来（**记录**时给宽 +1）立刻红 —— 所以这一格判的是「记下来再比」这条腿活着。**案 15 另加 7 靶**（全部 CAUGHT）：脸铺在可绘区而不是盒（`pad` 一加脸就缩）/ 描边取 `accent` 而不是 `border` / 按钮不画正文（三层少一层却回 0）/ 半径不进几何（样式里有、画出来是直角）/ 空正文当故障出声（无事可画回 -201）/ `pad` 不推字（正文按外盒起笔）/ 脸取 `accent` 而不是 `bg`。第五条第一次跑出 MUT-NOOP：`v:""` 是**空串**不是**空指针**，走的是排版腿，碰不到 `text==0` 那一格 —— 补了 F 档（整格不给 `v`）才是它的靶（bug.md §48.2）。**`pages` 落地另加 7 靶（P1..P7 全部 CAUGHT）**：P1 走树改成后序（先子后父 → 父这张脸把子擦掉，1106 红）／ P2 容器回 0 但不铺底（回 0 冒充画过）／ P3 脸取 `accent` 而不是 `bg` ／ P4 不认 kind（拿 progress 调 pages 的槽也照画）／ P5 零宽高盒静默成功（坏盒不出声）／ P6 负半径不当不成像 ／ P7 脸铺在可绘区（`pad` 一加，容器缩一圈）；P1 这一靶在 `pages` 落地前是**设计上证伪不了**的（父不铺底，后序与前序画出的像素逐字节相同），所以它先记在 bug.md 里当「已知无输入的靶」，等容器真的铺底了才翻成判点 —— 抽取 `gui_face_paint` 那一刀先与旧基线**逐字节相同**才允许改期望（纯改形的证明与落地的证明分成两次），见 bug.md §49。**案 16 另加 9 靶（Q1..Q9 全部 CAUGHT）**：Q1 `input_line` 也内联一张脸（盒内 bg 数不为 0）／ Q2 不收成一行（「单行」这句承诺没人兑现 —— 第二行长出墨来，且 `valign` 三档不再同图）／ Q3 收成「一行减 4」（第一行自己被裁掉下半，与 `label` 的第一行不再同一批墨）／ Q4 不认 kind（拿 label 调这一格照画）／ Q5 空正文回 -201（无事可画被当故障）／ Q6 不校验字号与本帧字面同尺 ／ Q7 内边距吃盒不出声（坏入参照样落下墨，且落的是排版腿的 -254 —— 码族当场走偏）／ Q8 没字面回 0（一幅空图冒充画过）／ **Q9 裁剪按可绘区而不是盒** —— pad 那一圈里的墨被一并裁掉。Q9 这一靶在写 G 档之前是**没有输入**的（pad 传 0 时可绘区与盒同值，改哪条都画得出同一张图）：补了「pad=18 逼字越出可绘区」那一档，它才第一次可判，与 §48.3 是同一条读法的第二次应用（补输入，而不是记一句「证伪不了」）。**`input_multi` 落地另加 9 靶（R1..R9 全部 CAUGHT）**：R1 盒那把尺不作数（`ib.h = fit` 无条件，样式说几行就几行）／ R2 样式那把尺不作数（钳永远不成立，`rows` 白给）／ R3 行数 off-by-one（多算一行）／ R4 删 `rows<=0` 守卫（坏样式漏成排版腿的 -254）／ R5 钳错尺（只用 `line_px`，`rows=2` 也只画一行）／ R6 不认 kind（拿 label 调这一格照画）／ R7 空正文回 -201（无事可画被叫成故障）／ R8 不校验字号与本帧字面同尺／ R9 给字段脸（「底归容器」那条负口径被破）。**两把尺取小的那一格，第一次跑出的不是 MUT-NOOP 而是 MISSED**（退出码 0、输出却变了）：R1 让第四行越出盒底，被盒边刀开的那几格像素是**半覆盖**、颜色不等于纯 `fg`，「精确配色数墨」那把尺看不见它 —— 于是本案换第二把尺 `nink`（横带内「与底不同」的格数，即 `region` 的数法）并把「第三行以下连一格半行都不许有」写成判据；R8 第一次是 MUT-NOOP：`styoff` 那格的 `rows` 是 0，-216 由 `rows<=0` 喊出，字号那条有没有人一样 —— 把 `rows` 给到 1，让**只剩这一把扳手在发言**，它才翻成判点（同一条读法见 §48.3、§50.3，这是第三次应用；见 bug.md §51）。**`list_rows` 落地另加 11 靶（S1..S11 全部 CAUGHT）**：S1 第一行也画线（`seen > 0` 改成无条件 —— 「第一条线在子盒之前」这条口径没了）／ S2 线长取自盒而不是可绘区（`ib.x`/`ib.w` 换成 `v.box_x`/`v.box_w`，D 档那两格端点立刻错位）／ S3 线位取自序号不取子盒顶（`cv.box_y` 换成 `ib.y + seen * TH18`，C 档隐藏第二行时第三行的线挪到 70）／ S4 `border_w == 0` 那一格永不成立（改成 `== 255`）—— B 档当场从 `0 0 16000` 变成 `0 640 15360`：零厚度那一格**不是「画不出东西」**，它落成了别的东西（多 640 格 border 色、脸被啃掉同样 640 格），判据 `b_edge == 0` 与 `b_face == 16000` 两头同时红／ S5 可见性判反（`cv.visible != 0` 取反，隐藏件留线、可见件不留）／ S6 裁剪出盒（`gfx_set_viewport` 挪到整面，出界那一行在列表下面长出墨来 —— A 档 `a_out` 就是这一格的靶）／ S7 颜色取 `accent` 而不是 `border`（与 button 那条同一族）／ S8 不认 kind（拿 label 调这一格照画）／ S9 负半径不当不成像 ／ S10 `seen` 永不推进（每一行都当成第一行，全盒零条线而回 0）／ S11 线的右端多画一列（`ib.x + ib.w - 1` 改成 `ib.x + ib.w`）—— 只有端点尺 `cmaxx` 量得到：A 档（pad=0）那一列正压在视口右界上、被裁成同一幅图，D 档（pad=30）里它落进可绘区右侧那圈空地，`d_max` 才红。**一档量不到不等于判据弱，是那一档的输入分不开这两幅图**（同一条读法见 §52.3）。**本案另有一处「先补输入才谈得上判」的记录**：分隔线与脸的外描边**同色**（都取 `style.border`），于是「第一行贴着列表顶」这一档在设计上证伪不了 —— 量窗两侧必须让开一圈描边（`WX18=60`、`PX18=50`），且第一行子盒故意不贴着列表顶（`RYA18=40` 而列表顶在 30），否则「线」与「边」是同一批像素、S1 那一靶根本翻不出来。这是 §48.3 那条读法的**第四次应用**（补输入，而不是记一句「证伪不了」；见 bug.md §52）。**`collapse` 落地另加 10 靶（T1..T10 全部 CAUGHT）**：T1 可绘区不收成一行（`ib.h > one` 那条永不成立）—— 红 1905/1906/1909：TOP 档照样对，MIDDLE 把标题推到 y≈70、BOTTOM 推到 y≈110，两档的标题带零墨、子的带长出 206 格非脸；**这一条正是「收成一行」只在 valign 非 TOP 时有像素后果**，所以三档必须都摆；T2 标题排到盒底（`ib.y = box_y + box_h - 30`）—— 红 1905/1906/1925/1924（连 E 档那一次「给对了就画得出来」也不在标题带落墨了）；T3 父代子画（在父的 draw 里循环调子的 `gui_label_draw`）—— 红 1906/1925/1914/1917：「只调父」那幅不再是空的，两幅并成一幅，且**空标题那一档代子画、空串那一档不代**（子的循环挂在 `text == 0` 的早退之后），两种「没有字」当场不是同一幅图；T4 脸缩成零面积（容器不铺底）—— 红 1906/1907/1925/1914：右侧带 8960 格脸一格不剩，「与脸不同」那把尺于是把整盒都数成墨；T5 空标题当故障出声 —— 只红 1915（一处一票，干净）；T6 槽不认 kind（`kind != COLLAPSE` 那一支从 -201 改成回 0）—— 只红 1920：拿 label 走这一条槽，拒了也不出声；T7 负半径不拦 —— 红 1921/1923（坏入参照样落下 22204 格）；T8 没字面回 0 —— 只红 1918；T9 字号与本帧字面不合不拦 —— 红 1918/1919；T10 `valign` 在这一件里另起一笔（MIDDLE 时 `ib.y += 20`）—— 红 1905/1906/1909。**T10 第一次跑的时候 1909 没红**：A 档那三张账当时用的是 `region` 的数法（比参考底色、四通道合计含窗口每一格），脸一铺满之后整片墨上下挪 20 行，`n`、包围盒、四个合计**一个都不变**（三条账逐字节同）—— 于是另立 `digink`：只数与**这一件自己的脸**不同的格、合计也只加这些格，把脸从账里减掉，墨的位移才露出来（同一靶现在红 1909）。**这是「一把尺对哪一格发言」必须逐条指名的一次**（§48.3 的第五次应用；见 bug.md §53.1）**`table_view` 落地另加 12 靶（T1..T12 全部 CAUGHT，案 20 的 28 格判据 2000..2027）**：T1 列线按表盒三等分而不是按子盒（`cv.box_x` 换成 `ib.x + ib.w / 3 * seen`）—— 红 2005/2011/2027，外加 D/E 档那几张间接的；**这一靶第一跑只红了 D/E 档**，因为三张子盒我当时摆在 50/110/170 —— 正好是可绘区 180 的三等分，等分那一种错误画法与真实现同解，尺⑴当场没有证人（把两张挪到 112/176 之后它才出声，bug.md §54.1）；T2 列线贯通全表（高取表盒）—— 红 2006/2007/2008；T3 线上端从可绘区顶起 —— 红 2007/2008/2010/2027；T4 顺手把行线也画了（子循环里补一条横线 = 同一件事的第二条腿）—— 红 2008（全盒 border 总数被推高）与 2021（表那一横带里多出线）；T5 第一张子盒左边也画线 —— 红 2004/2008/2015/2021；T6 隐藏的子不跳过 —— 红 2014/2015；T7 `seen` 的推进挪到可见性之外（「第一张」跟遍历序）—— **只红 2015**；T8 `border_w == 0` 时连脸也不铺 —— 只红 2013；T9 去掉 `gfx_set_viewport`（出盒那一段没人裁）—— **只红 2017**，因为 A/B/C/D 四档的子盒全在盒内，裁不裁是同一幅图（§54.5）；T10 线厚写常数 1 而不取 `border_w` —— 红 13 格（全局口径，一处红不完才对）；T11 槽不认 kind 且不吭声 —— 只红 2022；T12 没样式出 -209 而不是 -205 —— 只红 2023。**两条本轮改到的判据自身**（门禁不是被审者，但判据说错话同样要记）：① B 档那句「改 pad 整幅图不许动」原先只由 `same_dig`（全表面八格账）发言，而它对**左右平移**免疫 —— 条数、包围盒（由脸给）、四通道合计三重不变，于是补了 2027 这把钉在列上的 `vln`（bug.md §54.2）；② F 档那句「横线长度取自父的可绘区」旧写法 `TH20 * (CC20 + CW20 - CA20)` 量的其实是**量窗的宽度** —— 子盒一挪，那条线根本没动而数字从 356 变成 360；改成 `TH20 * (BW20 - 2 * PAD20)` 才与 `gui_list_rows_draw` 里 `ib.x .. ib.x + ib.w - 1` 同一产地（bug.md §54.3）。**`image` 落地另加 7 靶 7 灭**（`python3 tests/mutate_icon_path.py` 里那七条绘制靶；编号也叫 S1–S7，与上面 `list_rows` 那批 S1..S11 不是同一张表）：S1 `draw` 不认 kind（拿 label 调这一格照画）—— F 档／ S2 去掉 `s.icon == 0` 那一判（**门牌 0 不再等于「不落墨」** —— 案 23 的 D 档就是它的证人：0 那一片一格都不该涂）／ S3 没素材回 -206 而不是 -218（B、C 两档同码 —— 两个号、两种救法在绘制这一侧也并成一码）／ S4 去掉「图比可绘盒大就不画」那一条（E 档那条 -209 出口没了，越界那段交给 blit 静默裁掉一角）／ S5 落点写死 `0,0` 不加 `pad`（画到表面原点 —— A 档那句「落点 = 可绘区左上」与墨包围盒就是证人）／ S6 铺 `ib.w × ib.h` 而不是图集里那 `w × h`（**自造缩放** —— A 档逐格比色与 E 档那句「一格都不许多」同时红；像素是从图集里搬的，不是重新画的）／ S7 blit 的**源**坐标写死图集左上 `0,0`（`ib.x, ib.y, a, r.x, r.y` → `ib.x, ib.y, a, 0, 0`；A 座真素材那一块恰在图集左上，所以案 23 全绿 —— 只有案 24 换了库，那块不在 0,0 了，逐格比色才第一次出声。**这条是本轮新造的第二座库才让一枚老突变变得可判的**） |
+| `gui_render_theme`（**已落地**，六案，120×44 面） | README 挂了很久的那一格「主题缺失 → -205 **且不画任何像素**」的落地。**另立新文件**而不是往 `gui_render_headless` 上长：bug.md §58.6 量明那张 27 s 里 16 s 是 import 闭包，长一行体也要按整份闭包付；这张只带 16 个 import、bshost 实测 **17.7 s**（`timeout 30` 余 12 s），`bscc` 同案 **0.35 s** 且**逐字节同解**。三个 -205 的**产地不同而码相同**（① 外壳点名：帧写 `"theme":"dark"` 而当前是 light；② 当前格为空；③ 铺样式那一步 `gui_theme_style_of` 要基线），所以**每条负路都带着自己的救法证人出场** —— 否则「回 -205」可以只是「谁也画不出」：① 案 1 正例收下、有墨、模型留在现场，并把这一幅**整面逐格快照**（一格一个 packed RGBA），后面每一格负路都比它一次；② 案 2 名字不合 → -205 且**三格现场一起判**：出参表面指针仍是 0（半幅界面没有产地）、`GuiFrame` 缓冲 0xAA **一字未动**（拒绝不消费出参）、`gui_frame_model()` 还是上一篇（现场没换掉一半）；再于同一刻推入点名对上的那一篇 → 收下且 `cmpsnap == 0` **逐格等于基线**，最后钉「收下才换现场」；③ 案 3 当前格清空后**先推点名的帧**：-205 且三格现场齐（产地① 的另一端 —— 「没装载」与「装载的不是那一篇」是同一把扳手的两个位置），**再不点名的帧照收**，画出与基线逐格相同的一幅（`theme` 那一键只判收不收，不参与绘制；**缺席不查**）；④ 案 4 带 `s` 的帧在无基线时 -205、一格不画，且**每一格都写成 `#RRGGBBAA` 的裸值版同码**（不拿全零当默认 —— 全零的 `fg`/`bg` 同为黑色，画出来像「刚刚装好主题」），同刻不带的帧照旧收下，装上 light 后同一篇的墨**就是 `muted` 那个数**（`cmpsnap>0`、数得出 122 那一格、默认色 240 一格都没有）；⑤ 案 5 `theme` 写成整数 → **-204**，且**有主题与没主题两刻都是这一个号**（类型判在「哪一篇」之前，不许并进 -205）；⑥ 案 6 一字未改的案 2 那一篇在当前换 dark 后**被救回**：画的正是 dark 的 `muted`(32)，light 那个数(122)一身都不是，与 light 那幅 `pixdiff>0`；反过来点名 light 的那一篇此刻 -205 —— **一次换，双向都判**（与 §58 那条「热加载是一次换，不是单向改写」同一条纪律，这一格落在主题侧）。两篇主题除 `name`/`fg`/`muted` 外**基线逐格相同**，否则案 6 那一次「换了色」说不清是档位换的还是基线换的 | TG1 「缺席不查」改成「缺席也回 -205」→ 六格红（305/306 案 3 不点名那篇、407/408 案 4 的救法证人、409/410 案 4 装上 light 那一趟；**案 4 三格用的帧全都不点名**）／ TG2 那一键的形状码并进 -205 → 案 5／ TG3 只问「当前有没有一篇」不问「点名的是不是这一篇」→ 案 2 与案 6 的反向／ TG4 撤掉 `a2ui_style` 里「没有基线就出声」→ 案 4 两档（`python3 tests/mutate_icon_path.py`，四条全 CAUGHT） |
+| `gui_rss_frames` | 200 帧注入流 RSS 收敛；字形缓存有界；每帧 `hub_arena_reset` | 缓存不淘汰；树替换漏放 `impl` |
+| `gui_icon_theme`（**前半已并案**） | ~~`icons.json` 未注册门牌 → -206~~ **这一格已由 `gui_theme` 案 6 判**（五篇文档各回自己那一格的码，含「库里没这张」-206 与「素材整个撤走」-218 两个号分开的当场证人），绘制那一侧由 `gui_render_headless` 案 23 判；**后半本轮落地**：主题缺失 → -205 **且不画任何像素** —— 这一格单独立了一张考卷 `gui_render_theme`（六案，见下一行），三个同码不同产的 -205 各带自己的救法证人 | 内置默认主题兜底（会掩盖文件缺失） |
+| `gui_icon`（**已落地**，13 案） | 一篇 `icons.json` + 一张 RGBA 图集 = 一个只读图标库，**且真素材走真路**：① `gui_icon_load("resource/icons.json")` 回 0、`gui_icon_count`=8、图集账 `64 32 4 8 3`（宽/高/通道/位深/格式）、**图集像素 FNV 指纹 `-1223524726`** —— 这一格就是 G9 那句「真正的钉不在门禁在指纹」的落地：改了 `G_ICON_TBL` 没重烘，红在这里；② 八个 id 的矩形 `x y w h advance` 逐格点名，其中 `ok` 是 8×16、`rule` 是 16×8 —— **两枚非正方形**就是「`w`/`h`/`advance` 各是各的格、不是同一个数抄三遍」的证人；②b **案 2.5 门牌这一条腿**：八个图标按门牌再查一遍，与按名查**逐格同解**（含 `code` 那一格），反过来再判「1..8 之外一个都不在册」——**门牌不是行号**：条目顺序改了，号还跟着那一行走；③ 未命中 -206，且 96 字节哨兵出参**一字不动**（不画占位方块）；④ 文档侧 18 条负路各回**坏掉那一格自己的码**（缺格/形状/撞名/零条目 → -204，负数与 `w<1` 与出图集 → -216，257 条 → -214 **而不是留下前 256 条**），每条都在调用前填满哨兵；其中门牌自己那五条里 **0 与负数同一码**（样式里 0 的意思是「不指任何图标」，把它登记成一张真门牌就是「没有图标」与「有一个 0 号图标」同码 —— 两个扳手一把尺）；⑤ 图集侧四条 -209（`header.type` 改写 / 通道 / 位深 / 零宽高）**与文档侧分开**，且**负路不吞图集**：同一张图集指针紧跟着就能 parse 成功；⑥ **两条门同一个号**——`gui_icon_atlas_of` 与 `gui_icon_load` 对同一篇坏文档报同一码（头部三格只有 `gui_icon_head` 一处判点），而 `atlas_of` **只判头部三格**：表坏成零条目它照样交出文件名，这不是漏判，把全表判点抄进前者就有第二处判点；⑦ 素材文件本身不在 = **-218 而不是 -204**（救法是补文件，不是改文档）；⑧ **案 6.6：`atlas` 那一格真的被拿出去开了文件** —— 给方向相反的两格输入（文档点一张不存在的图 → -218；文档点一张**改了名**的真图集 → 0 且表照旧），临时文档与临时图集写在 `tests/` 下、跑完各删各的；⑨ `parse` 与 `load` 对八个 id 解出**逐格同值**的两张表（真路假路不许分家）；⑩ `gui_icon_free` 抹平整格且幂等（留着 `type=1004` 的空壳，`gui_icon_is` 会替一个不存在的矩形说话）；⑩b **案 8.5 当前库那一格**（`gui_icon_set_current`）：开局为空、传 0 = 清空、一块没有 header 的壳回 -201（塞一块没装载成功的壳进来，下一帧的 `s.icon` 就照它查，坏的是像素而不是这个调用），而 `free` 连这一格一起抹 —— 放掉的库留在 `G_ICON_CUR` 里就是**照着垃圾画**，那不是「没素材」（-218 会出声）；⑾ **案 9：换一座库里同一门牌指向不同矩形**（查表侧的证人；像素侧见 `gui_render_headless` 案 24）—— **第二座库全在内存里**（本案自己写的文档 + 自己填的一张 8×8 实心色图集，不新落素材：取证不许抄素材，A 座只印不抄，于是「这一格来自哪一座库」有一个不来自素材的答案）。六档判点：一座从盘上装载、一座现 parse，`count` 各为 8 / 2；**同一张门牌 10 在两库里解出两块不同矩形**，而 `id` 与 `code` 照旧相等 —— 换的是答案不是身份；**图集跟着库走**（`gui_icon_atlas(current())` 换了座，A 的像素不等于 B 的实心色），而 `gui_icon_atlas(a9)` 仍是 A 那一座（**问的是谁就答谁的**）；**号没换、库换了**：门牌 12 在 A 在册、当期为 B 时回 **-206 且 96 字节哨兵一字不动**（-206 与 -218 两种救法在这一格分家 —— 这一格的救法是换库，不是改样式）；换回 A **逐格同解**（热加载是一次换，不是单向改写）；`free` 只放自己那一座 —— 放掉**非当前**的 B，当前格与 A 的图集都不许动，而放掉的那块壳再 `set_current` 回 -201 且**拒了就不写**，最后 `free(a9)` 才把当前格抹平。另钉 `hub_file_read_all(..., 0 as Ptr)` 拒收（`chk(3)`）：**要长度就给我一个格子** | 15 靶全杀（`python3 tests/mutate_icon_path.py`，退出码即红；**这张表现在管的是「门牌 → 样式格 → 像素」这一整条链，再加 L1/L2 那两份同构的柔性尾**：图标 15 + 路径 9 + 主题 7 + 绘制 7 + **主题门禁 4**（`gui_frame` 的两处 -205 产地与那一键的形状码，见 `gui_render_theme` 一行）+ **png 19** + **文本 8** = 69 靶，另六栏见 `gui_theme` / `hub_path` / `hub_text` / `gui_render_headless` / `gui_render_theme` / `png_filter` 六行）：图集名分隔符那一判删掉 / 零宽高放行 / 出图集放行 / id 撞名的内循环改成不可达 / 零条目收下 / 条目上限放宽 / RGBA8 那一判删掉 / 未命中回 0 / 版本号不判值只判类型 / `free` 不抹平 / -218 并回 -204 / **`load` 里把图集名硬写成 `icons.png`** / **`free` 不抹 `G_ICON_CUR`**（案 8.5 那一格：`gui_icon_free(c2)` 之后 `gui_icon_current()` 必须已经不是 `c2` —— 留着一块已释放的内存当当前库，下一帧是**照着垃圾画而不回码**，比「没素材」难看得多）。最后这一条**第一跑是 MISSED**：案 6 只判「`atlas_of` 交出文档里那个名字」，而 `load` 可以读完名字再去开另一张文件，判点在 A 处、消费者在 B 处，A 的断言永远看不见 B —— 补了案 6.6 那两格反向输入它才翻成判点（§48.3 那条读法的又一次应用：**补输入，而不是记一句「证伪不了」**）／ **I14 `set_current` 只认第一次那一座**（`G_ICON_CUR = s` 前面加一道 `when G_ICON_CUR == 0:` —— 换库这件事根本没发生，案 9 的 911/913 与案 24 的 B 档各红一处。**诚实记录**：I14 的第一版改的是「读 `G_ICON_CUR`」那条腿，实测在案 8 就 SIGSEGV（-11），崩在案 9 之前，功劳不该记给案 9，于是换成写在 `set_current` 里的这一刀）／ **I15 `free` 把不是当前那一座也把当前格抹了**（`when G_ICON_CUR == s:` 改成 `when gui_icon_is(s) == 1:` —— 换库之后再放旧库 = 现场没素材，案 9 的 950/955 红） |
+| `hub_path`（**已落地**，L2 的门禁，被图标装载逼出来） | `L2-structure/hub_path.bs` 的第一张门禁（这一层此前**从来没有**门禁，也确实从来没有消费者）。钉的是**语言自己那一格**：`view` 值是**按 `sizeof` 整块拷贝的内联结构**，`p as Ptr` 交出的是**栈上那一份副本的地址**——所以「结构体后面挂内容区」这种柔性尾写法在本语言里**静默失效**（长度那一格还是对的，它就在头 48 字节里；只有内容读出来是垃圾）。落地的形状是 `data: Ptr @ 40` + `hub_path_free(&p as Ptr)`（**传地址**，按值放出去只会抹掉一份副本，真 `free` 的那个栈地址当场段错误）。正例：`create`/`body`/`dir`/`ext`/`join` 逐格回读（`resource/icons.png` → 目录 `resource`、扩展名 `png`、`dir` 无分隔符时是 `.`），且**必过一次函数传参**（案 1 那条 `body_through_call` —— 不传这一次的案，柔性尾那版也能绿）；负例：`join` 两条空入参、`normalize` 一行一案点 13 根路径（`a/./b→a/b`、`a//b→a/b`、`a/b/../c→a/c`、`a/../../b→b`、`/a/..→/`、`/../a→/a`、`""→.` —— **一格独红才读得出是谁的账**）；另钉三个边界态分得开：绝对 `is_abs=1`、空串是「一条空路径」（`data != 0`、`bytes = 0`）、传 0 才是「没有路径」（`data == 0`），以及 `free` 之后调用方那一格 `data` 归 0。另拆掉一处地雷：`L4-domain/media/hub_shape.bs` 里有**第二个** `view HubPath` 与**第二个** `const HUB_PATH_SIZE`（一个是文件路径、一个是字形轮廓），同名同符号表 —— 字形那一族已改名 `HubStroke`。**「二者择一」那一刀本轮已落**：`hub_path_resolve` 退成 `normalize` 的一道门（`create`→`normalize`→`strdup`，`0` 交回 `0`），旧那 32 行自带扫描删掉 —— 它和 `normalize` **15 行走下来 11 行两个答案**（`/a/../b→/a/b`、`a//b` 整条不折叠、传 `0` 交回 `/`），对照表实测在 bug.md §六十二；案 5 因此改成一行印两列（`输入 -> normalize | resolve`，第三列判「两条门不许有第二个答案」），案 7 另钉门自己的契约（`0→0`、交出的是新块不是入参偏移、`/a/..` 保住根、无 `.`/`..` 时逐字节同解） | 9 靶全杀（`python3 tests/mutate_icon_path.py`）：P1 内容退回柔性尾（案 1 那次传参红）／ P2 `free` 只抹副本不抹 `data`／ P3「空路径」与「没有路径」并成一态／ P4 绝对性去看结构体自己那一字节（**原缺陷**：`is_abs` 读的是 header 首字节，退出码 -11 —— 段错误就是它的出声）／ P5 根弹光之后不回落到 `/`（`/a/..` 红）／ P6 弹出留着上一段那个分隔符（`a/b/../c → a//c` 红，这一格就是本次查出的缺陷本身）／ P7 「补分隔符」那条唯一规则判反（案 5 全表红）／ **P8 门把「没有路径」猜成根**（案 7 的 700 一格红 —— 全卷只此一格，门里其余三条腿都还在）／ **P9 门交出没过 `normalize` 的那条**（归一化白做：实测 14 格红 = 案 5 第三列 12 行 + 案 7 的 701/703，这一格就是「两条腿」那件事的可判形式）。**P6 与 P5 两张就是回归案**：把修好的两条各改回去，红的正是当场看到的那两个错值 |
+| `hub_text`（**已落地，本轮新增**，七案 —— 与 `hub_path` 同构同病的那一份，L1-base 的第一张门禁） | `L1-base/hub_text.bs` 的柔性尾病是**安静**的：`hub_text_body` 写的是 `ptr_add(t as Ptr, 40)`（内联槽往后数 40 字节 = 栈），`create` 末尾 `return base as HubText` 只搬走前 40 字节。同一份探针的实测：旧 `5 5 1 0`（`eq(t,"hello")` 回 false）+ body 前五格**两次运行不同值**（`0 0 0 0 248` / `0 0 0 0 104`），新 `5 5 5 1` + `104 101 108 108 111`；`hub_text_free(t)` 归还的是栈地址，`rc=0` 不崩而堆上那块从头到尾没人放（`bug.md §六十二`）。落地形状与兄弟同构：`data: Ptr @ 40` + `HUB_TEXT_SIZE` 40→48 + `hub_text_free(&t as Ptr)`。七案：①`create` 三格与结尾 0（含「必过一次函数传参」那格 —— `body_through_call(t) == t.data`）；②码点四档 + 首字节边界表 11 行 + 「容错不是校验」两档（落单延续字节、非法首字节）**外加一条 10 字节 4 码点的手写字节串**与字面量同解互证 —— 只有字节数 ≠ 码点数，`len` 与 `count` 两个名字才分得开；③三个态分开（有内容 / 空文本 `data!=0,bytes==0` / 没有文本 `data==0`）与 `slice`·`concat` 两条**先分家后钳制**的 guard；④`slice` 五档 + `a1.data != s.data` + 放掉源仍读得出（不 alias）；⑤`concat` 两向 + 独立存活（**这一格我纸算错过：`c4.chars` 写 5、实测 6** —— 只比字节的话这一处错误浮不出来）；⑥`free` 抹平整格 + 幂等 + 传 0 + 全零格子读出来就是「没有文本」；⑦两份同解互不污染（往第二块写字节，第一块不许动）。助手 `same()` 逐字节自己数，**不交给 `hub_text_eq`** —— 被测者不能自己当自己的证人 | 8 靶全杀（HT1~HT8）：内容退回柔性尾（全卷 25 格红，长度那一格还是 11）／ `free` 只抹头 32 字节（案 6 的 610）／ `slice` 不分家（案 3 的 320）／ `concat` 不分家（案 3 的 322）／ 首字节 127 那一格归给两字节（案 2 表里 `127 -> 2`）／ `count` 读成 `bytes`／ `len` 读成 `chars`／ 头里那格记成不含结尾 0 的长度（案 1 的 103）。**HT6 第一遍是 MISSED** —— 全卷只读 `u.chars` 那一格、没问过门面函数：门禁当时审了字段、没审名字；补上案 2 的 223 与案 5 的 507（`hub_text_len`/`hub_text_count` 各问一遍）之后才有声音，反方向那条 `HT8` 同时收口。**加判据不等于改期望**：这两格绿的时候不出声，`tests/expected/hub_text.out` 与登记那次逐字节相同 |
+
+每条门禁都要**正反两侧**（该红的红、该绿的绿），沿用 agent 侧的写法：
+否定断言与正断言同表列出，缺一条另一条就是空证（agent README §七 反复用到这条）。
+
+---
+
+## 十四、裁决记录（GUI 侧）
+
+| # | 议题 | 裁决 | 理由 |
+|---|---|---|---|
+| G1 | 控件树/主题/排版的落层：L4 还是 L6 | **领域能力落 `L4-domain/gui/`，壳落 `L6-app/gui/`** | 依赖铁律：L6 才能 import L5/L4，反之不可；排版与主题是被复用的能力（未来的 IDE、录屏、单测渲染都要），壳只服务这一交付物。`hub.md` §六 早已把 GUI 记为 L4 领域（段位 1000 段），本层只是把 1001～1020 续上并另立 L6 壳段 1300 |
+| G2 | A2UI 是否新立一套帧层 | **不立**，复用 `rpc_frame.bs` 换行分帧 + `net_pipe` 传输 | 已有「半条 JSON」的教训与出口扫描（agent README §十一）；两套分帧 = 两条要各自修截断的状态机 |
+| G3 | 客户端要不要缓存上一棵树 | **不要** | 「页面栈由服务器维护」是范式 §6.4 的原话；缓存旧树会让一次回退变成两处真相（旧树焦点、旧 revision） |
+| G4 | 主题解析放哪 | **只放解帧一处**，绘制只见裸值 | 带语义档进绘制 = 每个 widget 各查一遍表；两处真相迟早互相代答 |
+| G5 | 未注册控件是否画兜底 | **不画**，整帧拒收 -202 | 兜底会掩盖 Schema 漂移：客户端画了，服务端以为对了，人看到的是错的东西 |
+| G6 | headless 后端的身份 | **`BackendOps` 的正式一行**，不是测试分支 | 这是 GUI 全流程能进逐字节门禁的唯一支点（范式 §8 第 6 条「界面正确性由 agent 保证」需要机器裁判） |
+| G7 | 排版缺口是否由 GUI 层自建 | **不建**，回 L4 font 域补 | 总纲 §十 末句：回到那一层修复，不在下游打补丁 |
+| G8 | 是否引入 FreeType / stb_truetype | **不引入**，复用 `hub_truetype` + `hub_font_render` | 范式第八部分第 9 条「充分使用 hub 现有的数据结构和模块」；新依赖还要过 C 子集纪律与双路径 CI |
+| G9 | `resource/**` 的可写性 | **生成物可写（只由工具产）、运行期只读**；**不进 `tool_guard.bs` 红线** | 素材与代码同性质：改它要走「重烘 → 全绿 → 登记」，不是手改。守卫红线的三条是「禁改 `tests/expected/**`、禁放宽入库门禁与守卫自身、禁改 `bootcompiler/**`」，都是**裁判**；`resource/` 是被审者的产出物，把它列进红线等于让守卫去保护像素。真正的钉不在门禁而在**案 1 的图集像素指纹**：改了 `G_ICON_TBL` 没重烘，红在指纹那一格 |
+| G10 | 图标 id 在样式里的载体 | **小整数格 `icon`**，不是 `icon_id: Ptr` | 见下面「图标这一轮定下的两条」第 1 条：指针在两个热重载点都会悬空，整数在两个热重载点都只是查不到（有码），失败形状完全不同 |
+
+### 开放问题（诚实记账，范式 §9.2 对应）
+
+1. **换行的正确性由谁判**：行盒数组能逐字节判定，「好不好看」不能。人眼验收要不要自动化（连字、标点悬挂）？暂列开放。
+2. **256 KiB 树上限对长会话历史（`list_rows`）够不够**：虚拟滚动是服务端裁剪 + 分页下发，还是客户端回收窗口？两者都改契约。
+3. **多窗口**：`GuiApp.windows` 预留了链，但范式只承诺「一棵当前树」。多窗口意味着焦点跨窗转移与页面栈归属重议，**本期不做**。
+4. **移动端薄适配的边界**：`hub_x11_*` / `hub_win_*` 已是裸 extern，Android/鸿蒙要各写一套；
+   提交帧与生命周期的差异会不会撑破 `BackendOps` 六槽？P5 前不裁决。
+5. **图标库谁来产**：**已定**（见上面 G9 与「图标这一轮定下的两条」）—— 工具产素材、运行期只贴。
+   `resource/icons.json` + `resource/icons.png` 已由 `tests/tools/icons_bake.bs` 烘出并入库。
+
+### 图标这一轮定下的两条
+
+1. **帧里的图标以整数点名，不以指针点名**。原 `GuiStyle.icon_id: Ptr` 记的是「一份字符串的地址」，
+   而这份字符串的两个可能产地都会先于使用而死：指向帧内 IR → `gui_frame.bs` 建完树就 `ir_model_free`；
+   指向图标库 → 库热重载即换。索引（第几格）也不行：文档热重载会把它挪位。
+   所以样式里那一格是**图标 id 本身**（`icon`，走 `G_STYLE_KEYS` 已有的 int 腿），
+   并在**装载/铺样式那一步**就查一次表：查不到 -206，整帧不收 ——
+   「画的时候才发现没这个图标」会把一帧已经建好的树留在半幅界面上，
+   而「建之前就知道没这个图标」只是回一个码。判点仍然只有一个：**按门牌查那一条腿**
+   （`gui_icon_rect_code`）—— 样式与绘制都不走按名查的那一条（`gui_icon_rect` 只服务工具与门禁）。
+   **这一条已落地**（载体 + 词表 + 绘制三格同来，就在 `image` 的 `draw` 那一刀）：样式里那一格是
+   `icon: I32 @ 40`，词表里 `icon` 是第十五键（类别 `GUI_SK_ICON`，`wide: 4`），绘制每一画现查
+   `gui_icon_rect_code(gui_icon_current(), …)`。载体改动量了一次 `sizeof(GuiStyle)` —— 48 变 44，
+   `gui_widget_shape` 的 `chk(5, eqv(48))` 因此**跟着改成 44 并重登记**：走的是「从一次 bshost≡bscc
+   逐字节相同的绿跑里抄 stdout」那条登记路，不是手改期望（守卫红线禁的是**改考卷来通过测试**，
+   而这一格红的是「载体真的变了」—— 登记前逐行 diff 过，变的只有那一行）。
+   素材那一格也已定：`icons.json` 每条目**两把号**（`icon` 整数门牌 + `id` 文本名，名字给人和工具读，
+   整数才是帧里走的那张门牌），两条腿逐格同解由 `gui_icon` 案 2.5 钉着。
+2. **`icon` 这一格是承重的，不是装饰的**。它与 `font_px`/`radius` 同进 `G_STYLE_KEYS` 那张词表，
+   于是帧里的 `s: {"icon": 5}` 与主题 json 里的 `"icon": 5` 走的是**同一条**样式腿
+   （`gui_theme_overlay`），不开第二条解析。词表里没有这一键之前，`image` 的 `draw` 不许翻成 0 ——
+   产地没到就画，只能画占位方块，那是 §5.6 明令禁止的那件事。

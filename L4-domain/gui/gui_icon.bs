@@ -1,0 +1,483 @@
+# ================================================================
+# @title: GuiIcon — 图标素材的装载与「图标 id → 图集矩形」的唯一解析点
+# @layer: L4-domain/gui
+# @category: gui
+# @description: `HUB_GUI_ICON`(1004) 落地。一篇 `icons.json`（`version` + `atlas` 文件名 + 一张 `icons` 表，每条 `icon/id/x/y/w/h/advance`）加一张**已解码的 RGBA 图集**，合成一个只读的图标库。五条纪律：⑴ **文档就是存放处** —— 装载只验不收副本，`GuiIconStore` 里只有模型指针、两个 handle 与图集指针，没有第二份矩形表；要矩形就 `gui_icon_rect` 现走模型，与 `gui_theme_tone` / `gui_frame_specs` 是同一条判断。⑵ **解全成才收** —— 装载逐条验七格（门牌 `icon` 是 >= 1 的整数且互不相同、名字 `id` 非空且互不相同、四个坐标与 `advance` 类型对且非负、`w/h >= 1`、矩形整个装在图集里），任何一条不过就整篇不收、出参一字不动、**图集也不吞**；于是 `gui_icon_rect` 一生只可能出两种结果：查到、或 id 不在册（-206），「在册但矩形画不出」那第三条路在装载时就断掉了。⑶ **矩形必须整个装在图集里**（-216）—— 因为 `hub_image_blit` 在边上**静默裁剪**：它返回写进去的像素数而不是报错，一个越界的格子中载时看不出来，画出来才发现少了一列，而「少一列」与「本来就窄」在像素上同形。⑷ **`atlas` 那一格真的有人读** —— `gui_icon_load` 就按它去开文件（相对 `icons.json` 自己所在的那一格目录，用 L2 `hub_path_dir`/`hub_path_join`，本层不数斜杠）；名字里带分隔符直接不收（-204），因为「图集在哪」从此只有拼法一种。⑸ **版本只认 1** —— 版本号更高的文档里那些没见过的格子，唯一安全的猜法是「不猜」。错误码由坏掉的那一格自己说，不压平：坏指针 -201、文档少一格或形状不对、id 撞名、空表、图集名带路径 -204、数值不成像（负数、`w/h < 1`、出图集、超上限）-216、图集不是一张 RGBA8 图 -209、条目见底或分配失败 -214、**素材文件本身读不到/读不全 -218**、id 不在册 -206（这一码此前全库零消费者，本节是它的第一位）；两条查找腿（按名 = 工具与人、按码 = 帧与绘制）**共用同一条走表**（`gui_icon_walk`）与同一份填法（`gui_icon_fill`），「在册吗」这一格因此只有一个产地；外加一格**当前库**（`gui_icon_set_current`，与 `gui_theme_set_current` 同一条口径：只收已装载的那一块，`gui_icon_free` 连这一格一起抹）
+# @related: L4-domain/gui/gui_widget.bs, L4-domain/gui/gui_theme.bs, L4-domain/codec/image/png.bs, L4-domain/codec/document/json.bs, L2-structure/hub_path.bs, L4-domain/system/hub_file.bs, ../../L6-app/gui/README.md
+# @ai_keywords: hub, gui, 图标, 图集, icons.json, 素材装载, 唯一解析点, 解全成才建, 专属错误码, -206, -218
+# @usage: gui_icon_parse(text, atlasImg, outGuiIconStore) -> 0 收下 / 负 = 整篇不收；gui_icon_rect(store, "send", &GuiIconRect) / gui_icon_rect_code(store, 12, &GuiIconRect)；gui_icon_load("resource/icons.json", out)
+# @complexity: medium
+# ================================================================
+#
+# 六条判断：
+#
+# 1) **图标库不是第二份真相**。装载只做两件事：收下模型与图集、逐条验一遍。要矩形就现查
+#    （`gui_icon_rect`）。把 `x/y/w/h` 抄一份进 store 的那一刻起就有两格「send 的矩形是什么」，
+#    换素材时先改哪格没人说 —— 而这两格不同的话，错的不是账，是像素。
+# 2) **id 只在这里解**（README §5.2 口径 3 那句「图标一律从图集按 id 取矩形」的落地）。
+#    绘制路径永远只见矩形与图集，不见名字。
+# 3) **素材由工具产，运行期只贴**（README §八 裁决 5）。本层没有任何画一笔的腿：一个像素都不产，
+#    只把 `resource/` 里那份生成物读回来并回答「这一格在哪」。想「查不到就画个占位方块」，
+#    在这里没有那条腿，只有 -206。
+# 4) **「素材没有」与「素材坏了」是两个号**。-218（文件读不到）与 -209（文件在，但那不是一张
+#    能贴的图）分开，是照 -205/-216 那一刀分的：两种坏的现场差别极大 —— 一个是装机漏了文件，
+#    一个是文档与素材版本对不上。合成一码，运维看到的就是一句「画不出来」。
+# 5) **失败不消费出参，也不吞图集**。任何一条负路：`out` 里还是调用方原来那几个字节，
+#    传进来的图集指针仍然有效、仍归调用方 —— 与 `gui_theme_parse` 同一条口径。
+# 6) **上限先于内容**：`count > GUI_ICON_N_MAX` 出 -214 而不是逐条读完再拒；
+#    「这份素材太大」不需要先把它解析一遍才有资格说。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_path.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/gui/gui_widget.bs"
+
+# ----------------------------------------------------------------
+# 一、形状与预算
+# ----------------------------------------------------------------
+
+const GUI_ICON_DOC_MAX: I32 = 65536                   # 一篇 icons.json 的字节上限（与主题同尺）
+const GUI_ICON_ATLAS_MAX: I32 = 4194304               # 图集文件的字节上限：素材是二进制，比文档宽一档
+const GUI_ICON_N_MAX: I32 = 256                       # 条目上限：超了就是 -214（见底）
+const GUI_ICON_NUM_MAX: I32 = 1073741823              # 六格里那些数的公共上界（2^30-1）：
+                                                      # 再大就装不进绘制侧任何一格，且 `x + w` 不可能溢出 I32
+const GUI_ICON_VERSION: I64 = 1                       # 本层只认这一版
+
+view GuiIconRect:                                     # 一次查表的全部产出
+    id:    Ptr @ 0
+    x:     I32 @ 8
+    y:     I32 @ 16
+    w:     I32 @ 24
+    h:     I32 @ 32
+    advance: I32 @ 40
+    code:  I32 @ 48                                   # 这一条的门牌（帧里 `s.icon` 那一格的值）
+
+view GuiIconStore:                                    # HUB_GUI_ICON = 1004
+    header:   HubHeader @ 0
+    model:    Ptr @ 32                                # icons.json 的 IR 模型（本视图拥有）
+    a:        Ptr @ 40                                # arena（借自 model，不另拥有）
+    doc:      U64 @ 48                                # 文档根 handle
+    icons:    U64 @ 56                                # `icons` 数组 handle
+    atlas:    Ptr @ 64                                # -> HubImage（由 `png_decode` 所产，本视图拥有）
+    icon_n:   I32 @ 72                                # 装载时数出来的条目数（遥测，也是上限判的产物）
+    reserved: I32 @ 76
+
+fn gui_icon_is(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    when (*(s as *GuiIconStore)).header.type != HUB_GUI_ICON:
+        return 0
+    return 1
+
+fn gui_icon_count(s: Ptr) -> I32:
+    when gui_icon_is(s) == 0:
+        return 0 - 1
+    return (*(s as *GuiIconStore)).icon_n
+
+# 图集本体（`hub_image_blit` 的那一侧）。0 = 这一格没有库
+fn gui_icon_atlas(s: Ptr) -> Ptr:
+    when gui_icon_is(s) == 0:
+        return 0 as Ptr
+    return (*(s as *GuiIconStore)).atlas
+
+# ----------------------------------------------------------------
+# 二、头部三格（版本、图集名、表的存在）
+# ----------------------------------------------------------------
+
+# 单个非负整数格：缺键或类型不对 -204（文档少了一格），负数或超出 `max` -216（值不成像）。
+# 两码分开是刻意的：前者救法是补上那一格，后者救法是改那个数。
+# 单个非负整数格：码与值一起交回，按值返回视图（理由同 `IconText` 上方：
+# 出参要的「`Ptr` 型格子的地址」在 §7.6a 之后已无拼法）。
+view IconNum:
+    code: I32 @ 0
+    v:    I32 @ 4
+
+fn gui_icon_num(a: Ptr, m: U64, key: Ptr, max: I32) -> IconNum:
+    let h: U64 = ir_map_find(a, m, key)
+    when h == 0 as U64 || ir_kind(a, h) != IR_KIND_INT:
+        return IconNum { code: GUI_ERR_SHAPE, v: 0 }
+    let x: I64 = ir_int_of(a, h)
+    when x < 0 as I64 || x > max as I64:
+        return IconNum { code: GUI_ERR_STYLE, v: 0 }
+    return IconNum { code: GUI_ERR_OK, v: x as I32 }
+
+# 一格文本：**码与内容一起交回**，按值返回视图而不是出参。
+#
+# 为什么不用出参：出参要「取一个 `Ptr` 型格子的地址」，而 §7.6a 废止 `&` 之后
+# 这个拼法**已经不存在** —— `x as Ptr` 对 `Ptr` 型 `x` 是 `Ptr`→`Ptr` 恒等转换，
+# 给的是格子里存的**值**。存量写法
+#     let nm: Ptr = 0 as Ptr
+#     gui_icon_text(a, root, "atlas" as Ptr, nm as Ptr)
+# 于是把 **0 当地址**传下去，被调方 `*(out as *Ptr) = s` 往空指针上写：
+# 编译**零诊断**、所有编译类门禁都看不见，运行期段错误（bug.md §92）。
+# 按值返回视图在本树有先例（`hub_dns.bs` 的 `return HubSlice { ... }`）。
+view IconText:
+    code: I32 @ 0
+    s:    Ptr @ 8          # 指向 arena 内的文本，**不转移所有权**
+
+fn gui_icon_text(a: Ptr, m: U64, key: Ptr) -> IconText:
+    let h: U64 = ir_map_find(a, m, key)
+    when h == 0 as U64 || ir_kind(a, h) != IR_KIND_TEXT:
+        return IconText { code: GUI_ERR_SHAPE, s: 0 as Ptr }
+    let s: Ptr = ir_text_of(a, h)
+    when hub_strlen(s) == 0:
+        return IconText { code: GUI_ERR_SHAPE, s: 0 as Ptr }   # 空名字永远查不到：它不是「没名字」，是坏了一条记录
+    return IconText { code: GUI_ERR_OK, s: s }
+
+fn gui_icon_sep(p: Ptr) -> I32:
+    let n: I32 = hub_strlen(p)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(ptr_add(p, i)) == 47:      # '/'
+            return 1
+        i = i + 1
+    return 0
+
+# 头部三格的**唯一**判点：根必须是 map、`version` 必须是 1、`atlas` 必须是「非空且不带分隔符的文本」。
+# `want_name` 传非 0 时另交一份图集名的副本（`gui_icon_load` 要用它去开文件）；传 0 只要号。
+# 这一格必须只有这一处：判点抄进 `gui_icon_parse` 与 `gui_icon_atlas_of` 两边，
+# 下一版改「图集名不许带路径」时只会改到一边，于是「从 load 进来的坏文档」与
+# 「从 parse 进来的同一份坏文档」报两个号 —— 而 load 那条路才是真素材走的路。
+fn gui_icon_head(a: Ptr, root: U64, want_name: Ptr) -> I32:
+    when a == 0 || root == 0 as U64 || ir_kind(a, root) != IR_KIND_MAP:
+        return GUI_ERR_SHAPE
+    let ver: U64 = ir_map_find(a, root, "version" as Ptr)
+    when ver == 0 as U64 || ir_kind(a, ver) != IR_KIND_INT || ir_int_of(a, ver) != GUI_ICON_VERSION:
+        return GUI_ERR_SHAPE                            # 只认 1：更高的版本不猜
+    let at: IconText = gui_icon_text(a, root, "atlas" as Ptr)
+    when at.code != GUI_ERR_OK:
+        return at.code
+    when gui_icon_sep(at.s) != 0:
+        return GUI_ERR_SHAPE                            # 带分隔符 = 「图集在哪」有两种拼法，一种都不留
+    when want_name != 0 as Ptr:
+        let cp: Ptr = hub_strdup(at.s)
+        when cp == 0:
+            return GUI_ERR_NOMEM
+        *(want_name as *Ptr) = cp
+    return GUI_ERR_OK
+
+# 解一篇图标文档，只为了问它「你的图集叫什么」。`gui_icon_load` 需要先知道文件名才能开它，
+# 开完再交给 `gui_icon_parse` 走全套 —— 两条门共用 `gui_icon_head`，所以坏文档从哪进都是同一个号。
+fn gui_icon_atlas_of(text: Ptr, out_name: Ptr) -> I32:
+    when text == 0 || out_name == 0:
+        return GUI_ERR_ARG
+    let n: I32 = hub_strlen(text)
+    when n <= 0 || n > GUI_ICON_DOC_MAX:
+        return GUI_ERR_SHAPE
+    let m: Ptr = json_decode(text, n)
+    when m == 0:
+        return GUI_ERR_SHAPE
+    let rc: I32 = gui_icon_head(ir_model_arena(m), ir_model_root(m), out_name)
+    ir_model_free(m)
+    return rc
+
+# ----------------------------------------------------------------
+# 三、逐条验一遍（唯一的形状判点）
+# ----------------------------------------------------------------
+
+# 一条记录：**门牌**、名字、六格数值齐且类型对、非负、`w/h >= 1`、矩形整个在图集里、
+# 门牌与名字各自都与前面每条不撞。
+# 撞名出 -204：后一个永远查不到，前一个替它说话（与主题的档位表同一格、同一码）。
+# 门牌（`icon`）是**帧里 `s.icon` 那一格指的东西**，所以它有两个下界要判：小于 1 不是门牌
+# （样式里 0 的含义是「不指任何图标」，登记成门牌就让「没有图标」与「有一个 0 号图标」同码），
+# 撞号则是两条记录抢同一张门牌 —— 查表只回第一条，第二条从此不存在。
+# 名字（`id`）留给工具与人：烘素材的表按它读，门禁按它逐件点名；帧里走的从来是门牌。
+fn gui_icon_entry(a: Ptr, icons: U64, i: I32, aw: I32, ah: I32) -> I32:
+    let mh: U64 = ir_child_at(a, icons, i)
+    when ir_kind(a, mh) != IR_KIND_MAP:
+        return GUI_ERR_SHAPE
+    let ncode: IconNum = gui_icon_num(a, mh, "icon" as Ptr, GUI_ICON_NUM_MAX)
+    when ncode.code != GUI_ERR_OK:
+        return ncode.code
+    let code: I32 = ncode.v
+    when code < 1:
+        return GUI_ERR_STYLE                            # 0 与负数都不是门牌：这一格只能「指着一个东西」
+    let idt: IconText = gui_icon_text(a, mh, "id" as Ptr)
+    when idt.code != GUI_ERR_OK:
+        return idt.code
+    let nx: IconNum = gui_icon_num(a, mh, "x" as Ptr, GUI_ICON_NUM_MAX)
+    when nx.code != GUI_ERR_OK:
+        return nx.code
+    let ny: IconNum = gui_icon_num(a, mh, "y" as Ptr, GUI_ICON_NUM_MAX)
+    when ny.code != GUI_ERR_OK:
+        return ny.code
+    let nw: IconNum = gui_icon_num(a, mh, "w" as Ptr, GUI_ICON_NUM_MAX)
+    when nw.code != GUI_ERR_OK:
+        return nw.code
+    let nh: IconNum = gui_icon_num(a, mh, "h" as Ptr, GUI_ICON_NUM_MAX)
+    when nh.code != GUI_ERR_OK:
+        return nh.code
+    let nadv: IconNum = gui_icon_num(a, mh, "advance" as Ptr, GUI_ICON_NUM_MAX)
+    when nadv.code != GUI_ERR_OK:
+        return nadv.code
+    let x: I32 = nx.v
+    let y: I32 = ny.v
+    let w: I32 = nw.v
+    let h: I32 = nh.v
+    let adv: I32 = nadv.v
+    when w < 1 || h < 1:
+        return GUI_ERR_STYLE                            # 零宽零高不是一个「小的图标」，是一格没有内容
+    when x + w > aw || y + h > ah:
+        return GUI_ERR_STYLE                            # 出图集：blit 会静默裁掉那一段，装载时就拒
+    let j: I32 = 0
+    loop:
+        when j >= i:
+            break
+        let oj: U64 = ir_child_at(a, icons, j)
+        let kj: U64 = ir_map_find(a, oj, "icon" as Ptr)
+        when kj != 0 as U64 && ir_kind(a, kj) == IR_KIND_INT:
+            when ir_int_of(a, kj) == code as I64:
+                return GUI_ERR_SHAPE                    # 撞门牌：后一条从此查不到
+        let oid: U64 = ir_map_find(a, oj, "id" as Ptr)
+        when oid != 0 as U64 && ir_kind(a, oid) == IR_KIND_TEXT:
+            when hub_str_eq(ir_text_of(a, oid), idt.s) == true:
+                return GUI_ERR_SHAPE
+        j = j + 1
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 四、装载
+# ----------------------------------------------------------------
+
+# 解一篇图标文档 + 一张已解码的图集，产出 `out`（调用方预分配的一块 `GuiIconStore` 内存）。
+# **成功才拥有图集**：任何一条负路上图集指针仍然有效、仍归调用方（与 `out` 同一条口径 ——
+# 坏素材的后果是「这份没读到」，不是「库换了一半、另一半的图已经free」）。
+fn gui_icon_parse(text: Ptr, atlas: Ptr, out: Ptr) -> I32:
+    when text == 0 || atlas == 0 || out == 0:
+        return GUI_ERR_ARG
+    let av: HubImage = *(atlas as *HubImage)
+    # 图集先验：不是一张 RGBA8 的图，后面每一条矩形都比的是不存在的边界。
+    # `hub_image_blit` 对格式不合是**返回 -1**，对通道数不合也是返回 -1 —— 装在这里判，
+    # 一条判点；留在绘制里判，每个贴图的 widget 各判一次。
+    when av.header.type != HUB_IMAGE:
+        return GUI_ERR_SURFACE
+    when av.depth != 8 as U8 || av.channels != 4 as U8 || av.format != HUB_IMG_FMT_RGBA as U8:
+        return GUI_ERR_SURFACE
+    let aw: I32 = av.width as I32
+    let ah: I32 = av.height as I32
+    when aw <= 0 || ah <= 0:
+        return GUI_ERR_SURFACE
+    let n: I32 = hub_strlen(text)
+    when n <= 0 || n > GUI_ICON_DOC_MAX:
+        return GUI_ERR_SHAPE
+    let m: Ptr = json_decode(text, n)
+    when m == 0:
+        return GUI_ERR_SHAPE
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let hrc: I32 = gui_icon_head(a, root, 0 as Ptr)
+    when hrc != GUI_ERR_OK:
+        ir_model_free(m)
+        return hrc
+    let icons: U64 = ir_map_find(a, root, "icons" as Ptr)
+    when icons == 0 as U64 || ir_kind(a, icons) != IR_KIND_SEQ:
+        ir_model_free(m)
+        return GUI_ERR_SHAPE
+    let cnt: I32 = ir_child_count(a, icons) as I32
+    when cnt == 0:
+        ir_model_free(m)
+        return GUI_ERR_SHAPE                            # 零个图标的图标库不是「还没有图标」，是素材产错了
+    when cnt > GUI_ICON_N_MAX:
+        ir_model_free(m)
+        return GUI_ERR_NOMEM
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let rc: I32 = gui_icon_entry(a, icons, i, aw, ah)
+        when rc != GUI_ERR_OK:
+            ir_model_free(m)
+            return rc
+        i = i + 1
+    # 全部判过之后才写 `out`，并接管图集
+    let v: GuiIconStore = *(out as *GuiIconStore)
+    v.model = m
+    v.a = a
+    v.doc = root
+    v.icons = icons
+    v.atlas = atlas
+    v.icon_n = cnt
+    v.header = hub_header_create(HUB_GUI_ICON, sizeof(GuiIconStore) as U32)
+    *(out as *GuiIconStore) = v
+    return GUI_ERR_OK
+
+# 从磁盘装一个图标库：`path` 是 icons.json；图集按文档里那一格 `atlas` 去开，
+# 开在 `path` 自己所在的那一格目录里（L2 `hub_path_dir` + `hub_path_join` 是这里唯一的拼法，
+# 本层不数斜杠，也不接第二个「图集在哪」的参数 —— 那第二个参数一出现，`atlas` 那一格就没人读了）。
+fn gui_icon_load(path: Ptr, out: Ptr) -> I32:
+    when path == 0 || out == 0:
+        return GUI_ERR_ARG
+    # `hub_file_read_all` 的 `out_n` 是**必填**出参，签名保持不动（用例 chk(3)
+    # 正测「传 0 即失败」这条契约，改签名会让该断言变成空断言）。
+    # 调用方按 §17.4-4 传**堆 out 单元**：`jn` 的地址不再取自栈上标量
+    # （`&jn as Ptr` 已废止，`jn as Ptr` 是被禁的整数→指针），读完即放。
+    let jn_cell: Ptr = ptr_calloc(4, 1)
+    let jb: Ptr = hub_file_read_all(path, GUI_ICON_DOC_MAX, jn_cell)
+    let jn: I32 = ptr_read_i32(jn_cell)
+    ptr_free(jn_cell)
+    when jb == 0:
+        return GUI_ERR_RESOURCE                         # 素材没在：不是形状坏，是这一份文件不存在
+    # `gui_icon_atlas_of` 的 `out_name` 收的是**它 strdup 出来的名字副本**，
+    # 所以要的是一个**可写的格子**。栈上 `Ptr` 型局部的地址在 §7.6a 之后已无
+    # 拼法（`name as Ptr` 是 `Ptr`→`Ptr` 恒等转换，给的是值 0 而不是地址），
+    # 存量写法于是把 0 当地址传下去、被调方往空指针上写 —— 编译零诊断、
+    # 运行期段错误（bug.md §92）。按 §17.4-4 传堆 out 单元，读回即放。
+    let name_cell: Ptr = ptr_calloc(8, 1)
+    let rc: I32 = gui_icon_atlas_of(jb, name_cell)
+    let name: Ptr = ptr_read_ptr(name_cell)
+    ptr_free(name_cell)
+    when rc != GUI_ERR_OK:
+        ptr_free(jb)
+        return rc
+    let jp: HubPath = hub_path_create(path)
+    when jp.data == 0 as Ptr:
+        ptr_free(name)
+        ptr_free(jb)
+        return GUI_ERR_NOMEM                            # 连路径本身都装不下：不猜目录，就地交出这一格
+    let dir: HubPath = hub_path_dir(jp)                 # 没有分隔符时是 "."，拼出来 "./icons.png" —— 同一条路径
+    let full: Ptr = hub_path_join(hub_path_body(dir), name)
+    ptr_free(name)
+    let an_cell: Ptr = ptr_calloc(4, 1)
+    let ab: Ptr = hub_file_read_all(full, GUI_ICON_ATLAS_MAX, an_cell)
+    let an: I32 = ptr_read_i32(an_cell)
+    ptr_free(an_cell)
+    ptr_free(full)                                      # `hub_path_join` 交的是 ptr_alloc 的缓冲，配 ptr_free
+    hub_path_free(dir as Ptr)                          # 传地址：按值放出去只会抹掉一份副本
+    hub_path_free(jp as Ptr)
+    when ab == 0:
+        ptr_free(jb)
+        return GUI_ERR_RESOURCE
+    let img: Ptr = png_decode(ab, an)
+    ptr_free(ab)
+    when img == 0:
+        ptr_free(jb)
+        return GUI_ERR_SURFACE                          # 文件在，但那不是一张本解码器读得开的图
+    # 图集与文档一次读齐再交给 `gui_icon_parse`：读两遍同一篇 json 的话，
+    # 「验的」与「收的」就可能不是同一份字节（素材在两次读之间被换掉，验过的就作废了）
+    rc = gui_icon_parse(jb, img, out)
+    ptr_free(jb)
+    when rc != GUI_ERR_OK:
+        hub_image_free(*(img as *HubImage))             # 没收下就把图集还回去
+        hub_free(img)
+        return rc
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 五、唯一查找点
+# ----------------------------------------------------------------
+
+# 一条记录 → 出参。**两条查找腿共用这一份填法**：什么算「查到了」可以分岔（按名字问、
+# 按门牌问，两个读者），查出来的「是什么」不许分岔 —— 填法抄两遍，下一版给矩形添一格
+# 就只会改到一条腿，于是同一个图标按名查是一个尺寸、按码查是另一个尺寸。
+fn gui_icon_fill(a: Ptr, mh: U64, out: Ptr) -> Void:
+    let r: GuiIconRect = *(out as *GuiIconRect)
+    r.id = ir_text_of(a, ir_map_find(a, mh, "id" as Ptr))
+    r.code = ir_int_of(a, ir_map_find(a, mh, "icon" as Ptr)) as I32
+    r.x = ir_int_of(a, ir_map_find(a, mh, "x" as Ptr)) as I32
+    r.y = ir_int_of(a, ir_map_find(a, mh, "y" as Ptr)) as I32
+    r.w = ir_int_of(a, ir_map_find(a, mh, "w" as Ptr)) as I32
+    r.h = ir_int_of(a, ir_map_find(a, mh, "h" as Ptr)) as I32
+    r.advance = ir_int_of(a, ir_map_find(a, mh, "advance" as Ptr)) as I32
+    *(out as *GuiIconRect) = r
+    return
+
+fn gui_icon_key_name(a: Ptr, mh: U64, key: Ptr) -> I32:
+    let kh: U64 = ir_map_find(a, mh, "id" as Ptr)
+    when kh == 0 as U64 || ir_kind(a, kh) != IR_KIND_TEXT:
+        return 0
+    when hub_str_eq(ir_text_of(a, kh), key) == true:
+        return 1
+    return 0
+
+fn gui_icon_key_code(a: Ptr, mh: U64, key: Ptr) -> I32:
+    let kh: U64 = ir_map_find(a, mh, "icon" as Ptr)
+    when kh == 0 as U64 || ir_kind(a, kh) != IR_KIND_INT:
+        return 0
+    when ir_int_of(a, kh) == (*(key as *I32)) as I64:
+        return 1
+    return 0
+
+# 走一遍表。**这一条腿只有一份**：两个入参门（按名、按码）在它之外各自回答「比哪一格」，
+# 「在册吗」这件事因此只有一个产地 —— 装载已把六格全验过，而模型由本视图持有（外人改不动），
+# 这里再验一遍就是第二条判据，所以这一段只读不判：读不出来这件事，产地在装载。
+fn gui_icon_walk(s: Ptr, key: Ptr, match: fn(Ptr, U64, Ptr) -> I32, out: Ptr) -> I32:
+    when s == 0 || key == 0 || out == 0:
+        return GUI_ERR_ARG
+    when gui_icon_is(s) == 0:
+        return GUI_ERR_ARG
+    let v: GuiIconStore = *(s as *GuiIconStore)
+    let i: I32 = 0
+    loop:
+        when i >= v.icon_n:
+            break
+        let mh: U64 = ir_child_at(v.a, v.icons, i)
+        when match(v.a, mh, key) != 0:
+            gui_icon_fill(v.a, mh, out)
+            return GUI_ERR_OK
+        i = i + 1
+    return GUI_ERR_ICON
+
+# 按名字查（工具、门禁、人读的那一份素材用它）。
+fn gui_icon_rect(s: Ptr, id: Ptr, out: Ptr) -> I32:
+    return gui_icon_walk(s, id, gui_icon_key_name, out)
+
+# 按门牌查（**绘制与样式这一侧唯一的腿**：帧里的 `s.icon` 是一格整数，指针活不过解帧，
+# 见 ../../L6-app/gui/README.md 「图标这一轮定下的两条」）。
+fn gui_icon_rect_code(s: Ptr, code: I32, out: Ptr) -> I32:
+    # `gui_icon_walk` 的 `key` 是**不透明 user_data**（`gui_icon_key_name` 当字符串解、
+    # `gui_icon_key_code` 当 `*(key as *I32)` 解），所以门牌得有个真实地址。
+    # 栈上标量的地址在 §7.6a 之后**已无拼法**（`k as Ptr` 是整数→指针，规则 4 禁止），
+    # 按 §17.4-4 走**堆 out 单元**：walk 返回后立刻释放，回调只在调用期读它。
+    let kp: Ptr = ptr_calloc(4, 1)
+    ptr_write_i32(kp, code)
+    let rc: I32 = gui_icon_walk(s, kp, gui_icon_key_code, out)
+    ptr_free(kp)
+    return rc
+
+# ----------------------------------------------------------------
+# 六、当前库：样式里那一格 `icon` 与绘制路径的素材从哪儿来
+# ----------------------------------------------------------------
+
+let G_ICON_CUR: Ptr = 0 as Ptr
+
+fn gui_icon_current() -> Ptr:
+    return G_ICON_CUR
+
+# 与 `gui_theme_set_current` 同一条口径：只收已装载的那一块，0 = 清空。
+# 塞一块没装载成功的壳进来，下一帧的 `s.icon` 就照它查，坏的是像素而不是这个调用。
+fn gui_icon_set_current(s: Ptr) -> I32:
+    when s == 0:
+        G_ICON_CUR = 0 as Ptr
+        return GUI_ERR_OK
+    when gui_icon_is(s) == 0:
+        return GUI_ERR_ARG
+    G_ICON_CUR = s
+    return GUI_ERR_OK
+
+# 放掉库背后的模型与图集，并把这一格整体抹平（同 `gui_theme_free`：留着一个 type=1004
+# 而句柄全空的壳，`gui_icon_is` 还说「这是一个图标库」，下一句 `gui_icon_rect` 就替它编出
+# 一个不存在的矩形）。
+# 当前那一格也跟着抹：放掉的库留在 `G_ICON_CUR` 里，下一帧的 `s.icon` 就拿一块已释放的内存
+# 查表 —— 那不是「没素材」（-218 会出声），是照着垃圾画。
+fn gui_icon_free(s: Ptr) -> Void:
+    when gui_icon_is(s) == 0:
+        return
+    let v: GuiIconStore = *(s as *GuiIconStore)
+    when v.model != 0:
+        ir_model_free(v.model)
+    when v.atlas != 0:
+        hub_image_free(*(v.atlas as *HubImage))
+        hub_free(v.atlas)
+    when G_ICON_CUR == s:
+        G_ICON_CUR = 0 as Ptr
+    ptr_memset(s, 0, sizeof(GuiIconStore) as U64)
+    return

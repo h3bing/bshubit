@@ -21,9 +21,13 @@
 # 2) **握手每次 open 一次、会话跨 exchange 复用**。序号与密钥属于会话，重新握手才重置它们；
 #    每次 exchange 重握手在多轮 agent 里就是每轮多两个 RTT，而复用会话没有任何额外风险面
 #    （同一端点、同一套密钥材料、判据 7 已把重协商挡死）。
-# 3) **读环在握手后换大**。REC_CAP 是「一条最大记录 + 头」的两倍；换大之前必须确认环已空
-#    （hub_rec_take 只在整条记录被取走时才回退写指针），否则丢的是已经收到的线上字节 ——
-#    那正是 bug.md §10.1.1 那一类「看不见的半截」。
+# 3) **读环一只用到底，容量不由本层写**。握手前后用的是同一只 `hub_rec_new()` 给的环，
+#    容量是记录层的 `REC_CAP` = 头 + 两条顶格记录 —— 那个「两条」不是宽裕，是判据：
+#    `take` 只在拷出载荷后才把剩下的字节压回头部（tls_record 判据 6），于是「前一条还完整、
+#    后一条只差 5 字节头」必须同时装得下，否则环满而记录不完整就是死路。
+#    这一行以前在握手后另换一只「更大」的环，而那个手写的数 32775 比 `REC_CAP` **小** 30 字节
+#    ——换大没换成，破坏的却是上面那条不变式；而换环失败那一臂还会把环里已收的字节整只丢掉
+#    （所以它自检「环已空」自始至终只保护了一次自己写的数）。见 bug.md §69。
 # 4) **-88 有两个含义，本层不替它们分家**：对端 close_notify 与 TCP 断开都回 -88，
 #    区别只在 hub_hs_closed()。收满判定照旧归 llm_wire（Content-Length 没读满就是错），
 #    本层只负责把「流结束了」这件事如实转达。
@@ -47,8 +51,11 @@ import "L6-app/agent/llm/llm_transport.bs"
 import "L6-app/agent/llm/llm_wire.bs"
 
 const LLM_HTTPS_TIMEOUT_MS = 60000      # 连接与单次 recv 的上限，防一轮卡死服务
-const LLM_HTTPS_READ_UNIT  = 16384      # 一条 TLS 记录的明文上限
-const LLM_HTTPS_PLAIN_MAX  = 16400      # 解密落点：REC_BODY_MAX + 余量
+const LLM_HTTPS_READ_TIMEOUT_MS = 300000    # 单次 recv 的上限，只喂 SO_RCVTIMEO：stream:false 下端点整段缓冲生成，
+                                            # Qwen 思考档长生成实测全趟 52.9s（2360 token，2026-09-30 真端点），
+                                            # 60s 墙差 7s 就爆 —— 那几档 rc=-54 就是「越过 recv 墙 → 半截体」
+const LLM_HTTPS_READ_UNIT  = REC_PLAIN_MAX    # 一条记录的明文上限：读环的增长档位
+const LLM_HTTPS_PLAIN_MAX  = REC_BODY_MAX     # 解密落点：够放一条**长度字段到顶**的记录（含显式 IV 与标签）
 const LLM_HTTPS_BODY_CAP   = 2097152    # 累加器预算（与 llm_wire 的上限同值，提前一档收手）
 const LLM_HTTPS_SEND_UNIT  = (REC_BODY_MAX - HS_EXP_IV - HS_TAG)   # 一条记录的明文上限：seal 装不下就报错，分片是这一行的活
 
@@ -70,9 +77,6 @@ view LlmHttpsConn:
     ring:  Ptr @ 48
 
 const LLM_HTTPS_CONN_SIZE = 56
-
-# 读环在应用阶段的容量：头 + 两条顶格记录
-const LLM_HTTPS_RING_BIG = 32775
 
 # ----------------------------------------------------------------
 # 一、信任库：进程级单例，首次 open 时装一次，之后只读
@@ -113,9 +117,15 @@ fn llm_https_trust_load() -> I32:
     when t == 0:
         G_TRUST_RC = LLM_HTTPS_ERR_TRUST
         return G_TRUST_RC
-    let added: I32 = 0
-    let why: I32 = 0
-    let rc: I32 = hub_trust_load_file(t, llm_https_ca_path(), &added as Ptr, &why as Ptr)
+    # `added`/`why` 是 `hub_trust_load_file` 的两个 `I32` 出参 → 堆 out 单元
+    # （§17.4-4）。`added` 紧跟着被 `when added <= 0` 判，所以**必须读回**；
+    # 漏掉这一步的话 `added` 恒为 0，CA bundle 永远判成「没装上」。
+    let added_cell: Ptr = ptr_calloc(4, 1)
+    let why_cell: Ptr = ptr_calloc(4, 1)
+    let rc: I32 = hub_trust_load_file(t, llm_https_ca_path(), added_cell, why_cell)
+    let added: I32 = ptr_read_i32(added_cell)
+    ptr_free(added_cell)
+    ptr_free(why_cell)
     when rc != 0:
         hub_trust_free(t)
         G_TRUST_RC = LLM_HTTPS_ERR_TRUST
@@ -182,6 +192,10 @@ fn llm_https_hs_diag(h: Ptr) -> Ptr:
         return "TLS 握手失败：本机熵源不可用" as Ptr
     when why == HS_WHY_KEY:
         return "TLS 握手失败：服务端公钥不可用或 premaster 加密失败" as Ptr
+    when why == HS_WHY_EOF:
+        # 只到这里为止的是**握手中**的断流：收完握手之后的断流归记录读那一趟判，
+        # 由 llm_wire_read_break 说成与明文行同一句话（§71）。
+        return hub_format("TLS 握手没走完连接就断了（超时或连接被断，rc=%d）" as Ptr, rc) as Ptr
     return hub_format("TLS 握手或记录收发失败（rc=%d，细分=%d）" as Ptr, rc, why) as Ptr
 
 # ----------------------------------------------------------------
@@ -212,9 +226,10 @@ fn llm_https_open(ep: Ptr) -> Ptr:
     let fd: I32 = s.fd
     let tv: Ptr = ptr_alloc(16 as U64)
     ptr_memset(tv, 0, 16 as U64)
+    ptr_write_i64(tv, (LLM_HTTPS_READ_TIMEOUT_MS / 1000) as I64)
+    hub_setsockopt(fd, 1, 20, tv, 16)     # SO_RCVTIMEO：长生成（端点整段缓冲）的收墙
     ptr_write_i64(tv, (LLM_HTTPS_TIMEOUT_MS / 1000) as I64)
-    hub_setsockopt(fd, 1, 20, tv, 16)
-    hub_setsockopt(fd, 1, 21, tv, 16)
+    hub_setsockopt(fd, 1, 21, tv, 16)     # SO_SNDTIMEO：发送是瞬时动作，保持 60s 紧墙
     ptr_free(tv)
     let h: Ptr = hub_hs_new()
     let ring: Ptr = hub_rec_new()
@@ -252,23 +267,17 @@ fn llm_https_close(conn: Ptr) -> I32:
     tool_heap_free(conn)
     return 0
 
-# 判据 3：握手结束后把读环换大，一次装得两条顶格记录。环非空即拒绝（-1）。
-fn llm_https_ring_grow(c: Ptr) -> I32:
-    let v: LlmHttpsConn = *(c as *LlmHttpsConn)
-    when hub_rec_len(v.ring) != 0:
-        return -1
-    let big: Ptr = hub_rec_nnew(LLM_HTTPS_RING_BIG)
-    when big == 0:
-        return -1
-    hub_rec_free(v.ring)
-    v.ring = big
-    *(c as *LlmHttpsConn) = v
-    return 0
-
-# 换环失败的兜底诊断：只说形状（还压着几条字节），不碰内容
-fn llm_https_ring_diag(c: Ptr, out: Ptr) -> I32:
-    let v: LlmHttpsConn = *(c as *LlmHttpsConn)
-    return llm_wire_fail(LLM_ERR_PARSE, out, hub_format("握手后读环里还压着 %d 字节却取不出完整记录，已放弃" as Ptr, hub_rec_len(v.ring)) as Ptr)
+# 记录层在**收的过程中**出错：两型合一句 —— 原语这一次的返回值、已经收了多少字节、错误本身。
+# 以前这一句只在「还没定位到头」时开口，定位到头之后一律静默 break，让 llm_wire 去结算一具
+# 本来就不全的身子；于是环/上限那一类硬失败读出来是 -55「上游响应体为空」（bug.md §69）。
+# 「听见一半就断了」不是「什么也没听见」，更不是「对面回了一条空响应」。
+# 为什么把 `n` 也写进句子：会话里的 err/why 是**粘性**读数（hub_hs_fail 记的是最近一次判决），
+# 而 hub_hs_read 有几条臂直接把原语的错误码 return 出去、不经过那次登记 —— 于是只报粘性读数
+# 会报出上一枪的码。`n` 是这一枪的数，两个都摆出来才分得清「这条链上真的没出过别的事」。
+fn llm_https_rec_fail(raw: HubSlice, n: I32, out: Ptr, why: Ptr) -> I32:
+    return llm_wire_fail(LLM_HTTPS_ERR_RECORD, out,
+                         hub_format("收响应时在记录层失败（原语返回 %d，已收 %d 字节）：%s" as Ptr,
+                                    n, slice_len(raw), why) as Ptr)
 
 # ----------------------------------------------------------------
 # 四、exchange：请求体文本进、响应体文本出
@@ -306,8 +315,6 @@ fn llm_https_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
         rc0 = hub_hs_handshake(c.hs, c.ring, c.fd)
         when rc0 != 1:
             return llm_wire_fail(LLM_HTTPS_ERR_HANDSHAKE, out, llm_https_hs_diag(c.hs))
-        when llm_https_ring_grow(conn) != 0:
-            return llm_https_ring_diag(conn, out)
     let blen: I32 = hub_bytes(req)
     let wire: Ptr = llm_wire_build(c.path, c.host, c.auth, req, blen)
     when wire == 0:
@@ -345,14 +352,18 @@ fn llm_https_read_reply(conn: Ptr, out: Ptr) -> I32:
         when n == CR_ERR_END:
             break                                     # 收尾（close_notify 或断开）：够不够由 llm_wire 判
         when n < 0:
-            when llm_wire_headed(r) == false:
-                rc = llm_wire_fail(LLM_HTTPS_ERR_RECORD, out, llm_https_hs_diag(c.hs))
+            # hub_hs_read 把两种失败分开写着：记录层自己坏了（长度、类型、标签、告警），
+            # 与**记录层去要字节而 fd 上没有字节**（HS_WHY_EOF：读超时、被 RST）。后者不是
+            # 记录层的判决 —— 它是明文行同一个事件，那里早就说「超时或连接被断」。
+            # 写反的症状在真端点上必现：大 max_tokens 的生成越过 60 秒的 recv 墙，对面一字节
+            # 还没发，这一行却报「记录层失败（原语返回 -82，细分=10）」，把人的眼睛引向 AEAD。
+            when hub_hs_why(c.hs) == HS_WHY_EOF:
+                rc = llm_wire_read_break(r, out)
                 break
+            rc = llm_https_rec_fail(raw, n, out, llm_https_hs_diag(c.hs))
             break
         when rtype != TLS_CT_APPDATA:
-            when llm_wire_headed(r) == false:
-                rc = llm_wire_fail(LLM_HTTPS_ERR_RECORD, out, "TLS 记录类型不是应用数据，头部无从谈起" as Ptr)
-                break
+            rc = llm_https_rec_fail(raw, n, out, "记录类型不是应用数据，这一发没东西可解" as Ptr)
             break
         llm_wire_append(raw, plain, n)
         when llm_wire_headed(r) == false:

@@ -1,0 +1,852 @@
+# ================================================================
+# @title: UiTemplate — A2UI 模板目录与界面树硬校验（服务端侧）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 界面投影的服务端半边：模板静态目录（唯一查找点 ui_tpl_find，与 doc_pipe/render_pipe 同形的表字面量）、槽填充校验 ui_fill_check、UI 树硬校验 ui_validate_tree、页面组合判定 ui_page_check、目录自洽判定 ui_tpl_load，外加首批两页 login / requirement 的 build_fn。UI 树以 IR 的 MAP/SEQ/TEXT 形状存在（t/i/s/l/k/x/v 七键），下发前控件名、事件名、节点 ID 形状、深度、组合数五样全由这段代码判，模型不参与裁判
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs, agent_verbs.bs, ../gui/README.md
+# @ai_keywords: hub, agent, a2ui, 模板, slot, 填充, 校验, UI 树, 页面组合, L6
+# @usage: ui_tpl_load() 一次自检；ui_tpl_find("login") 取行；ui_fill_check(tpl, fills, reason) → ui_tpl_build(tpl, fills, model) → ui_validate_tree(model, tpl, reason)
+# @complexity: medium
+# ================================================================
+#
+# 四条判断：
+#
+# 1) **畸形树根本不该出得了服务端。** 范式「结构由模板保证」的验收落点在 agent 侧，
+#    客户端只兜底（`../gui/README.md` §6.4 同一句的两侧分工）。所以本文件是**唯一判据来源**，
+#    客户端那份控件目录是这里两份词表的镜像 —— 两侧不各写一份同义词，
+#    否则「服务端放行的 t 名」与「客户端在册的 kind」会在某一格上分叉（§13.9 的突变靶）。
+# 2) **提示词里的「记得填 title」不是校验，是愿望。** 与 `tree_validate_plan`（README §七）
+#    同一条纪律：申报归模型，判定归代码。必填 slot 的**空串在这里判负**，
+#    不是留给客户端画一张空白页再等人发现。
+# 3) **负码只判一次，理由随码一起交出。** out_reason 是 8 字节堆 out 单元（总纲 §9.6）：
+#    re-fill 要转述它、遥测要记它；两处各判一遍必然漂移（同 task_tree 的判断 1）。
+# 4) **节点 ID 由父 ID 派生，不是谁想一个写一个。** ID 是事件路由的唯一键，撞号 = 点 A 触发 B。
+#    前缀链（`login` → `login.name` → …）让撞号在结构上不可能发生，
+#    顺带让一次遍历同时判掉「唯一」「派生」「形状」三件事。
+#
+# 目录为什么是静态表而不是注册表：`§十一` 那条「新增一支 = 表加一行，分派代码零改动」
+# 在本层的兑现形态就是 `let G_UI_TPL: [UiTemplate; _] = [...]`。动态注册会额外带来
+# 容量码、堆拷与装载序三个新的错法，而模板集合是**代码写死的有限集**，没有那些自由度可用。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+
+# ----------------------------------------------------------------
+# 一、专属错误码（-23x；与宿主 -10x、编排 -7x、树 -14x 互不相交）
+# ----------------------------------------------------------------
+
+const TPL_ERR_OK        = 0
+const TPL_ERR_NOTFOUND  = -231   # 模板 id 不在目录（唯一查找点未命中）
+const TPL_ERR_SLOT      = -232   # 必填 slot 缺失或空 / 类型档不符 / 未知 slot 名 / 目录内 slot 重名
+const TPL_ERR_DEEP      = -233   # 展开深度超上限（模板自报与实测**双判**）
+const TPL_ERR_FULL      = -234   # 每页组合数超上限 / 行数不是整页 / 单页节点数超上限
+const TPL_ERR_BADFILL   = -235   # 形状不合法：控件名未在册、节点缺 t/i、ID 非法、撞号、不派生
+const TPL_ERR_EVENT     = -236   # 事件名不在词表 / x 不是 MAP
+const TPL_ERR_DUP       = -237   # 目录内模板 id 重名（先占者赢，后一行判负）
+
+const TPL_NODE_MAX   = 256    # 单页节点上限：见证表与遍历栈都按它定容
+const TPL_ID_MAX     = 64     # 节点 ID 长度上限（含终止符位）
+const TPL_DEPTH_MAX  = 6      # 与 ../gui/README.md §6.4 同一数，两侧不各定一份
+const UI_PAGE_TPL_MAX = 3     # 一页最多组合几支模板（畸形树的乘法来源）
+
+# ----------------------------------------------------------------
+# 二、两份词表（客户端 WidgetOps / 事件通道的服务端镜像）
+# ----------------------------------------------------------------
+
+const TPL_WIDGET_MAX = 12     # 首批闭集，逐个对得上 ../gui/README.md §5.6
+# 词表用「一行一词」的静态表，而不是 [12]Ptr 这种带元素数的数组：
+# BS 的数组字面量只认 `[T; _]` 推导，元素数由 countof 给出，写死 12 反而多一处会撒谎的数。
+view TplWord:
+    name: Ptr @ 0
+
+let G_UI_WIDGETS: [TplWord; _] = [
+    TplWord { name: "input_line" as Ptr }, TplWord { name: "input_multi" as Ptr },
+    TplWord { name: "image" as Ptr },      TplWord { name: "pages" as Ptr },
+    TplWord { name: "label" as Ptr },      TplWord { name: "radio_group" as Ptr },
+    TplWord { name: "check_group" as Ptr },TplWord { name: "button" as Ptr },
+    TplWord { name: "list_rows" as Ptr },  TplWord { name: "collapse" as Ptr },
+    TplWord { name: "progress" as Ptr },   TplWord { name: "table_view" as Ptr }
+]
+
+const TPL_EVENT_MAX = 5       # 五个词是「用户能做的事」的闭集，多一个是模型自造入口
+let G_UI_EVENTS: [TplWord; _] = [
+    TplWord { name: "click" as Ptr },     TplWord { name: "submit" as Ptr },
+    TplWord { name: "pick" as Ptr },      TplWord { name: "cancel" as Ptr },
+    TplWord { name: "page_next" as Ptr }
+]
+
+fn ui_word_in(tbl: Ptr, n: I32, name: Ptr) -> Bool:
+    when name == 0:
+        return false
+    let row: Ptr = tbl
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_str_eq(*(row as *Ptr), name):
+            return true
+        row = ptr_add(row, sizeof(TplWord))
+        i = i + 1
+    return false
+
+fn ui_widget_known(name: Ptr) -> Bool:
+    return ui_word_in(G_UI_WIDGETS, countof(G_UI_WIDGETS), name)
+
+fn ui_event_known(name: Ptr) -> Bool:
+    return ui_word_in(G_UI_EVENTS, countof(G_UI_EVENTS), name)
+
+# ----------------------------------------------------------------
+# 三、视图（三张都是载体视图：无头部，按值读、按偏移访问）
+# ----------------------------------------------------------------
+
+view UiSlot:                                       # SIZE 20（8+8+1+1+2，按 packed 行距实算，不留哑尾）
+    name:     Ptr @ 0                              # slot 名，模板内唯一
+    example:  Ptr @ 8                              # 示例值：只供诊断与 api_detail 展示，不参与渲染
+    required: U8  @ 16                             # 1 = 必填（空串也算缺）
+    type:     U8  @ 17                             # TPL_T_*
+    reserved: U16 @ 18
+
+
+const TPL_T_TEXT: U8 = 0
+const TPL_T_INT:  U8 = 1
+const TPL_T_BOOL: U8 = 2
+
+view UiFill:                                       # SIZE 32
+    slot:  Ptr @ 0
+    value: Ptr @ 8
+    evt:   Ptr @ 16                                # 事件绑定名：只能是串，不是地址、不是回调
+    next:  Ptr @ 24
+
+
+view UiTemplate:                                   # SIZE 48（最后一格 pad 占到 48，不留哑尾）
+    id:       Ptr @ 0                              # "login"（不含版本；目录以 "login@1" 呈现）
+    slots:    Ptr @ 8                              # UiSlot 表首址，0 = 无槽
+    build_fn: fn(Ptr, Ptr, Ptr) -> I32 @ 16        # (uctx, UiFill 链, 目标 arena) -> 0，自带 ir_set_root
+    version:  I32 @ 24
+    slot_n:   I32 @ 28                             # 与 slots 那张表的 countof 一致（ui_tpl_load 复核）
+    depth:    U8  @ 32                             # 自报展开深度，ui_validate_tree 实测双判
+    flags:    U8  @ 33                             # TPL_PAGE / TPL_FRAGMENT
+    reserved: U16 @ 34
+    hits:     I32 @ 36                             # 通过校验、真被下发的次数
+    rejects:  I32 @ 40                             # 填充被判负的次数
+    pad:      U32 @ 44
+
+
+const TPL_PAGE: U8     = 1
+const TPL_FRAGMENT: U8 = 2
+
+# ----------------------------------------------------------------
+# 四、首批模板的槽表
+# ----------------------------------------------------------------
+
+let UI_LOGIN_SLOTS: [UiSlot; _] = [
+    UiSlot { name: "title" as Ptr, example: "登录" as Ptr, required: 1, type: TPL_T_TEXT, reserved: 0 as U16 },
+    UiSlot { name: "hint" as Ptr, example: "账户名" as Ptr, required: 0, type: TPL_T_TEXT, reserved: 0 as U16 },
+    UiSlot { name: "send" as Ptr, example: "进入" as Ptr, required: 0, type: TPL_T_TEXT, reserved: 0 as U16 }
+]
+
+let UI_REQ_SLOTS: [UiSlot; _] = [
+    UiSlot { name: "title" as Ptr, example: "写下你的需求" as Ptr, required: 1, type: TPL_T_TEXT, reserved: 0 as U16 },
+    UiSlot { name: "rows" as Ptr, example: "6" as Ptr, required: 0, type: TPL_T_INT, reserved: 0 as U16 },
+    UiSlot { name: "send" as Ptr, example: "提交" as Ptr, required: 0, type: TPL_T_TEXT, reserved: 0 as U16 }
+]
+
+# ----------------------------------------------------------------
+# 五、建树原语（模板的 build_fn 与校验器共用同一套键名，杜绝两处各拼一遍）
+# ----------------------------------------------------------------
+
+fn ui_kv_text(a: Ptr, node: U64, key: Ptr, text: Ptr) -> Void:
+    let v: U64 = ir_text(a, text)
+    ir_append_child(a, node, ir_pair(a, key, v))
+
+# 整数档：整串十进制才落成 IR_KIND_INT，留尾就不是数（回 -235，不发半格）。
+# 这里不做「文本里写着 6 也算数」：客户端那一侧的数值样式格只认 INT 一种形状
+# （`gui_theme` 的词表），服务端发串就是让同一格在两处各有各的形状 —— 下游是「输入框给几行」
+fn ui_kv_int(a: Ptr, node: U64, key: Ptr, text: Ptr) -> I32:
+    # `hub_text_parse_i64` 的 `out` 收 `I64` 值 → 堆 out 单元（§17.4-4）：
+    # 栈上 `I64` 的地址在 §7.6a 之后已无拼法（`x as Ptr` 是被 §3.5.2 规则 4
+    # 禁止的整数→指针，给的是值 0；E1001 对 `I64` 不响 → 编译零诊断、
+    # 门禁全过、运行期往空地址写。bug.md §92.15 实测同类 SIGSEGV。
+    let x_cell: Ptr = ptr_calloc(8, 1)
+    let used: I32 = hub_text_parse_i64(text, x_cell)
+    let x: I64 = ptr_read_i64(x_cell)
+    ptr_free(x_cell)
+    when used <= 0 || hub_strlen(text) != used:
+        return TPL_ERR_BADFILL
+    ir_append_child(a, node, ir_pair(a, key, ir_int(a, x)))
+    return TPL_ERR_OK
+
+fn ui_kv_handle(a: Ptr, node: U64, key: Ptr, value: U64) -> Void:
+    ir_append_child(a, node, ir_pair(a, key, value))
+
+fn ui_node(a: Ptr, kind: Ptr, id: Ptr) -> U64:
+    let h: U64 = ir_map(a)
+    ui_kv_text(a, h, "t" as Ptr, kind)
+    ui_kv_text(a, h, "i" as Ptr, id)
+    return h
+
+# 子节点是「开一个 SEQ → 逐个 add → 收尾挂 k」三步，不是一次数组传参：
+# BS 的数组字面量只认视图行，句柄表若按指针传进来就得自己算 8 字节行距，多一处会算错的地方。
+fn ui_seq_open(a: Ptr) -> U64:
+    return ir_seq(a)
+
+fn ui_seq_add(a: Ptr, seq: U64, child: U64) -> Void:
+    when child == 0 as U64:
+        return
+    ir_append_child(a, seq, child)
+
+# 空 SEQ 不挂 k 键（叶子没有 k 是合法形状，挂了反而让客户端多判一种「有 k 但为空」）
+fn ui_seq_close(a: Ptr, node: U64, seq: U64) -> Void:
+    when ir_child_count(a, seq) <= 0:
+        return
+    ui_kv_handle(a, node, "k" as Ptr, seq)
+
+fn ui_bind(a: Ptr, node: U64, event: Ptr, evt_id: Ptr) -> Void:
+    let x: U64 = ir_map_find(a, node, "x" as Ptr)
+    when x == 0 as U64:
+        x = ir_map(a)
+        ui_kv_handle(a, node, "x" as Ptr, x)
+    ui_kv_text(a, x, event, evt_id)
+
+# 布局档：把「这一件占多大、怎么排」写成 `l` 那一格。
+# **为什么模板必须显式写 `l`**：`l` 缺席在客户端不是「用默认尺寸」，而是
+# `gui_frame` 解出的规格表整行全零 = 塌平（`basis=0` + `grow=fix` → 盒子零大），
+# 客户端如实画出一张空白窗（`gui_surface_paint` 画 0 件）。这不是客户端的缺陷——
+# 「无 `l` = 塌平」是 `gui_frame` 已钉的契约（案 13 用它对照「同一份意图写进 `l`」的
+# 那一趟）；要让画面出来，排版意图只能由服务端说。gap/间距属容器，basis/交叉属节点，
+# 分工与 `gui_frame_specs` 读的前序表同一口径。
+fn ui_lay(a: Ptr, node: U64, dir: Ptr, grow: Ptr, basis: I64, gap: I64) -> I32:
+    let l: U64 = ir_map(a)
+    when dir != 0 as Ptr:
+        ui_kv_text(a, l, "dir" as Ptr, dir)
+    when grow != 0 as Ptr:
+        ui_kv_text(a, l, "grow" as Ptr, grow)
+    when basis > 0 as I64:
+        ui_kv_handle(a, l, "basis" as Ptr, ir_int(a, basis))
+    when gap > 0 as I64:
+        ui_kv_handle(a, l, "gap" as Ptr, ir_int(a, gap))
+    ui_kv_handle(a, node, "l" as Ptr, l)
+    return TPL_ERR_OK
+
+# ----------------------------------------------------------------
+# 六、两支整页模板
+# ----------------------------------------------------------------
+
+# build_fn 写的是 arena、并 ir_set_root；模型信封由调用方在这之后 ir_model_create。
+# 这不是省一步：L2 的 HubIrModel 在 create 时就抓取 arena 当前根（ir_model_root 读的是
+# 信封里那份快照），先 create 后 set_root 的写法会让信封永远停在「无根」。
+fn tpl_build_login(uctx: Ptr, fills: Ptr, a: Ptr) -> I32:
+    when a == 0:
+        return TPL_ERR_BADFILL
+    let title: Ptr = ui_fill_value(fills, "title" as Ptr)
+    when title == 0:
+        title = "" as Ptr
+    let hint: Ptr = ui_fill_value(fills, "hint" as Ptr)
+    when hint == 0:
+        hint = "" as Ptr
+    let send: Ptr = ui_fill_value(fills, "send" as Ptr)
+    when send == 0:
+        send = "进入" as Ptr
+
+    let root: U64 = ui_node(a, "pages" as Ptr, "login" as Ptr)
+    ui_lay(a, root, "v" as Ptr, 0 as Ptr, 0 as I64, 8 as I64)          # 竖排、格距 8
+    let lab: U64 = ui_node(a, "label" as Ptr, "login.title" as Ptr)
+    ui_kv_text(a, lab, "v" as Ptr, title)
+    ui_lay(a, lab, 0 as Ptr, "fix" as Ptr, 24 as I64, 0 as I64)       # 标题一行 24px
+    let box: U64 = ui_node(a, "input_line" as Ptr, "login.name" as Ptr)
+    ui_kv_text(a, box, "v" as Ptr, hint)
+    ui_lay(a, box, 0 as Ptr, "fix" as Ptr, 32 as I64, 0 as I64)       # 单行输入 32px
+    let btn: U64 = ui_node(a, "button" as Ptr, "login.send" as Ptr)
+    ui_kv_text(a, btn, "v" as Ptr, send)
+    ui_lay(a, btn, 0 as Ptr, "fix" as Ptr, 36 as I64, 0 as I64)       # 按钮 36px
+    ui_bind(a, btn, "click" as Ptr, "login.send" as Ptr)
+
+    let kids: U64 = ui_seq_open(a)
+    ui_seq_add(a, kids, lab)
+    ui_seq_add(a, kids, box)
+    ui_seq_add(a, kids, btn)
+    ui_seq_close(a, root, kids)
+    ir_set_root(a, root)
+    return TPL_ERR_OK
+
+fn tpl_build_requirement(uctx: Ptr, fills: Ptr, a: Ptr) -> I32:
+    when a == 0:
+        return TPL_ERR_BADFILL
+    let title: Ptr = ui_fill_value(fills, "title" as Ptr)
+    when title == 0:
+        title = "" as Ptr
+    let send: Ptr = ui_fill_value(fills, "send" as Ptr)
+    when send == 0:
+        send = "提交" as Ptr
+    let rows: Ptr = ui_fill_value(fills, "rows" as Ptr)
+    when rows == 0:
+        rows = "6" as Ptr
+
+    let root: U64 = ui_node(a, "pages" as Ptr, "requirement" as Ptr)
+    ui_lay(a, root, "v" as Ptr, 0 as Ptr, 0 as I64, 8 as I64)          # 竖排、格距 8
+    let lab: U64 = ui_node(a, "label" as Ptr, "requirement.title" as Ptr)
+    ui_kv_text(a, lab, "v" as Ptr, title)
+    ui_lay(a, lab, 0 as Ptr, "fix" as Ptr, 24 as I64, 0 as I64)       # 标题一行 24px
+    let body: U64 = ui_node(a, "input_multi" as Ptr, "requirement.body" as Ptr)
+    ui_kv_text(a, body, "v" as Ptr, "" as Ptr)
+    # rows 是「输入框给几行」的尺寸提示，不是控件载荷：按 §6.1 的分工它归 s（样式）。
+    # 挂成 progress 的 v，客户端会照字面画成一根读数 6 的进度条。
+    let sty: U64 = ir_map(a)
+    let src: I32 = ui_kv_int(a, sty, "rows" as Ptr, rows)
+    when src != TPL_ERR_OK:
+        return src
+    ui_kv_handle(a, body, "s" as Ptr, sty)
+    # 输入框的高度跟行数走：一行 24px + 上下各 6px 内边距，下限一行（rows 给 0/负时
+    # 不许把盒子算成零大——那正是本条要治的塌平）。同一串 rows 已在 s 里定档位，
+    # 这里再解一次只为量出高度：两处读的是同一个槽，不是各说各的数。
+    let rows_cell: Ptr = ptr_calloc(8, 1)
+    let rused: I32 = hub_text_parse_i64(rows, rows_cell)
+    let nrows: I64 = ptr_read_i64(rows_cell)
+    ptr_free(rows_cell)
+    when rused <= 0 || nrows < 1 as I64:
+        nrows = 1 as I64
+    ui_lay(a, body, 0 as Ptr, "fix" as Ptr, nrows * 24 as I64 + 12 as I64, 0 as I64)
+    let btn: U64 = ui_node(a, "button" as Ptr, "requirement.send" as Ptr)
+    ui_kv_text(a, btn, "v" as Ptr, send)
+    ui_lay(a, btn, 0 as Ptr, "fix" as Ptr, 36 as I64, 0 as I64)       # 按钮 36px
+    ui_bind(a, btn, "submit" as Ptr, "requirement.send" as Ptr)
+
+    let kids: U64 = ui_seq_open(a)
+    ui_seq_add(a, kids, lab)
+    ui_seq_add(a, kids, body)
+    ui_seq_add(a, kids, btn)
+    ui_seq_close(a, root, kids)
+    ir_set_root(a, root)
+    return TPL_ERR_OK
+
+# ----------------------------------------------------------------
+# 七、目录与唯一查找点
+# ----------------------------------------------------------------
+
+let G_UI_TPL: [UiTemplate; _] = [
+    UiTemplate {
+        id: "login" as Ptr, slots: UI_LOGIN_SLOTS as Ptr, build_fn: tpl_build_login,
+        version: 1, slot_n: countof(UI_LOGIN_SLOTS), depth: 2, flags: TPL_PAGE,
+        reserved: 0 as U16, hits: 0, rejects: 0, pad: 0 as U32
+    },
+    UiTemplate {
+        id: "requirement" as Ptr, slots: UI_REQ_SLOTS as Ptr, build_fn: tpl_build_requirement,
+        version: 1, slot_n: countof(UI_REQ_SLOTS), depth: 2, flags: TPL_PAGE,
+        reserved: 0 as U16, hits: 0, rejects: 0, pad: 0 as U32
+    }
+]
+
+fn ui_tpl_n() -> I32:
+    return countof(G_UI_TPL)
+
+fn ui_tpl_row(i: I32) -> Ptr:
+    when i < 0 || i >= countof(G_UI_TPL):
+        return 0 as Ptr
+    return ptr_add(G_UI_TPL as Ptr, i * sizeof(UiTemplate))
+
+# 唯一查找点：未命中即 0，调用方据此回 TPL_ERR_NOTFOUND（不落兜底模板）
+fn ui_tpl_find(id: Ptr) -> Ptr:
+    when id == 0:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_UI_TPL):
+            return 0 as Ptr
+        let row: Ptr = ui_tpl_row(i)
+        let v: UiTemplate = *(row as *UiTemplate)
+        when hub_str_eq(v.id, id) == true:
+            return row
+        i = i + 1
+    return 0 as Ptr
+
+# 帧外壳里 tpl 那一格要的是「模板 + 版本」两个字段，除这两个读口外不给别的模块
+# 直接拆视图：拆一次就多一处知道 UiTemplate 布局的人
+fn ui_tpl_id(tpl: Ptr) -> Ptr:
+    when tpl == 0:
+        return 0 as Ptr
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    return v.id
+
+fn ui_tpl_version(tpl: Ptr) -> I32:
+    when tpl == 0:
+        return 0
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    return v.version as I32
+
+fn ui_tpl_slot_n(tpl: Ptr) -> I32:
+    when tpl == 0:
+        return 0
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    return v.slot_n
+
+fn ui_tpl_slot_at(tpl: Ptr, i: I32) -> Ptr:
+    when tpl == 0 || i < 0:
+        return 0 as Ptr
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    when i >= v.slot_n:
+        return 0 as Ptr
+    return ptr_add(v.slots, i * sizeof(UiSlot))
+
+fn ui_tpl_slot_find(tpl: Ptr, name: Ptr) -> Ptr:
+    when tpl == 0 || name == 0:
+        return 0 as Ptr
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    let i: I32 = 0
+    loop:
+        when i >= v.slot_n:
+            return 0 as Ptr
+        let s: UiSlot = *(ui_tpl_slot_at(tpl, i) as *UiSlot)
+        when hub_str_eq(s.name, name) == true:
+            return ui_tpl_slot_at(tpl, i)
+        i = i + 1
+    return 0 as Ptr
+
+fn ui_tpl_hits(tpl: Ptr) -> I32:
+    when tpl == 0:
+        return 0
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    return v.hits
+
+fn ui_tpl_rejects(tpl: Ptr) -> I32:
+    when tpl == 0:
+        return 0
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    return v.rejects
+
+fn ui_tpl_note_hit(tpl: Ptr) -> Void:
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    v.hits = v.hits + 1
+    *(tpl as *UiTemplate) = v
+
+fn ui_tpl_note_reject(tpl: Ptr) -> Void:
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    v.rejects = v.rejects + 1
+    *(tpl as *UiTemplate) = v
+
+# 目录自洽（装载即判，坏了就整层不可用）：id 重名 / slot 重名 / slot_n 与实表不符 /
+# flags 非法 / 自报深度越界 / build_fn 空。这一条把「表加一行」写成可判的约束，
+# 而不是只靠人肉眼数
+fn ui_tpl_load() -> I32:
+    # 词表行数与常量不符 = 有人只改了一侧（客户端目录 / 本文镜像），当场判负而不是留到渲染期
+    when countof(G_UI_WIDGETS) != TPL_WIDGET_MAX || countof(G_UI_EVENTS) != TPL_EVENT_MAX:
+        return TPL_ERR_SLOT
+    let n: I32 = countof(G_UI_TPL)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let v: UiTemplate = *(ui_tpl_row(i) as *UiTemplate)
+        when v.id == 0 || hub_strlen(v.id) == 0:
+            return TPL_ERR_SLOT
+        when v.build_fn == 0:
+            return TPL_ERR_BADFILL
+        when v.flags != TPL_PAGE && v.flags != TPL_FRAGMENT:
+            return TPL_ERR_FULL
+        when (v.depth as I32) > TPL_DEPTH_MAX || (v.depth as I32) < 1:
+            return TPL_ERR_DEEP
+        when v.slot_n < 0 || hub_strlen(v.id) >= TPL_ID_MAX:
+            return TPL_ERR_SLOT
+        let j: I32 = 0
+        loop:
+            when j >= v.slot_n:
+                break
+            let s: UiSlot = *(ui_tpl_slot_at(ui_tpl_row(i), j) as *UiSlot)
+            when s.name == 0 || hub_strlen(s.name) == 0:
+                return TPL_ERR_SLOT
+            when s.type != TPL_T_TEXT && s.type != TPL_T_INT && s.type != TPL_T_BOOL:
+                return TPL_ERR_SLOT
+            let k: I32 = 0
+            loop:
+                when k >= j:
+                    break
+                let p: UiSlot = *(ui_tpl_slot_at(ui_tpl_row(i), k) as *UiSlot)
+                when hub_str_eq(p.name, s.name) == true:
+                    return TPL_ERR_SLOT
+                k = k + 1
+            j = j + 1
+        let d: I32 = 0
+        loop:
+            when d < i:
+                let prev: UiTemplate = *(ui_tpl_row(d) as *UiTemplate)
+                when hub_str_eq(prev.id, v.id) == true:
+                    return TPL_ERR_DUP
+                d = d + 1
+            else:
+                break
+        i = i + 1
+    return TPL_ERR_OK
+
+# ----------------------------------------------------------------
+# 八、填充校验（判据 2：必填、类型档、未知 slot 名）
+# ----------------------------------------------------------------
+
+# 填充链的头插构造器：值一律是串（不是地址、不是回调），next 指向上一次的头
+fn ui_fill_new(slot: Ptr, value: Ptr, next: Ptr) -> Ptr:
+    let p: Ptr = ptr_calloc(1 as U64, sizeof(UiFill) as U64)
+    when p == 0:
+        return 0 as Ptr
+    let f: UiFill = *(p as *UiFill)
+    f.slot = slot
+    f.value = value
+    f.evt = 0 as Ptr
+    f.next = next
+    *(p as *UiFill) = f
+    return p
+
+fn ui_fill_free(fills: Ptr) -> Void:
+    let cur: Ptr = fills
+    loop:
+        when cur == 0:
+            return
+        let f: UiFill = *(cur as *UiFill)
+        let nxt: Ptr = f.next
+        ptr_free(cur)
+        cur = nxt
+
+fn ui_fill_find(fills: Ptr, name: Ptr) -> Ptr:
+    let cur: Ptr = fills
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        let f: UiFill = *(cur as *UiFill)
+        when hub_str_eq(f.slot, name) == true:
+            return cur
+        cur = f.next
+    return 0 as Ptr
+
+fn ui_fill_value(fills: Ptr, name: Ptr) -> Ptr:
+    let row: Ptr = ui_fill_find(fills, name)
+    when row == 0:
+        return 0 as Ptr
+    let f: UiFill = *(row as *UiFill)
+    return f.value
+
+# 三档判定：TEXT 只要非空；INT 必须整串是十进制（不留尾）；BOOL 认四个词
+fn ui_fill_type_ok(v: Ptr, type: U8) -> Bool:
+    when v == 0:
+        return false
+    when hub_strlen(v) == 0:
+        return false
+    when type == TPL_T_TEXT:
+        return true
+    when type == TPL_T_INT:
+        let cell: Ptr = ptr_calloc(1 as U64, 8 as U64)
+        when cell == 0:
+            return false
+        let used: I32 = hub_text_parse_i64(v, cell)
+        let ok: Bool = used > 0 && hub_strlen(v) == used
+        ptr_free(cell)
+        return ok
+    when hub_str_eq(v, "true" as Ptr) == true || hub_str_eq(v, "false" as Ptr) == true:
+        return true
+    when hub_str_eq(v, "1" as Ptr) == true || hub_str_eq(v, "0" as Ptr) == true:
+        return true
+    return false
+
+fn ui_fill_check(tpl: Ptr, fills: Ptr, out_reason: Ptr) -> I32:
+    ui_reason_clear(out_reason)
+    when tpl == 0:
+        return TPL_ERR_NOTFOUND
+    let cur: Ptr = fills
+    loop:
+        when cur == 0:
+            break
+        let f: UiFill = *(cur as *UiFill)
+        when ui_tpl_slot_find(tpl, f.slot) == 0:
+            ui_tpl_note_reject(tpl)
+            ui_reason_set(out_reason, "未知 slot")
+            return TPL_ERR_SLOT
+        cur = f.next
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    let i: I32 = 0
+    loop:
+        when i >= v.slot_n:
+            break
+        let s: UiSlot = *(ui_tpl_slot_at(tpl, i) as *UiSlot)
+        let got: Ptr = ui_fill_value(fills, s.name)
+        when got == 0 || hub_strlen(got) == 0:
+            when s.required == 1:
+                ui_tpl_note_reject(tpl)
+                ui_reason_set(out_reason, s.name)
+                return TPL_ERR_SLOT
+        else:
+            when ui_fill_type_ok(got, s.type) == false:
+                ui_tpl_note_reject(tpl)
+                ui_reason_set(out_reason, "类型档不符")
+                return TPL_ERR_SLOT
+        i = i + 1
+    return TPL_ERR_OK
+
+# 理由交出的唯一形态：out 是 8 字节堆 out 单元，旧值先释放再换新的。
+# 分配器必须成对：hub_heap_dup 走真堆（跨轮存活），回收只认 hub_heap_free；
+# 这里写成 ptr_free 在 arena 模式下是 no-op（hub_free 直接返回），理由是白漏的。
+fn ui_reason_set(out: Ptr, s: Ptr):
+    when out == 0:
+        return
+    let old: Ptr = *(out as *Ptr)
+    *(out as *Ptr) = hub_heap_dup(s)
+    hub_heap_free(old)
+
+fn ui_reason_clear(out: Ptr):
+    ui_reason_set(out, "" as Ptr)
+
+# 交还整个理由单元：外壳是 ptr_calloc 的 8 字节（Tier-1），里面那串是
+# ui_reason_set 的 hub_heap_dup（Tier-2）。两层各配各的回收器，
+# 反过来写（对 Tier-1 指针 free）在 arena 模式下是直接踩坏分配器。
+fn ui_reason_free(out: Ptr):
+    when out == 0:
+        return
+    hub_heap_free(*(out as *Ptr))
+    ptr_free(out)
+
+# 展开到 arena；调用方随后 ir_model_create(a) 才拿到可下发的模型
+fn ui_tpl_build(tpl: Ptr, fills: Ptr, a: Ptr) -> I32:
+    when tpl == 0:
+        return TPL_ERR_NOTFOUND
+    when a == 0:
+        return TPL_ERR_BADFILL
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    return v.build_fn(0 as Ptr, fills, a)
+
+# ----------------------------------------------------------------
+# 九、树校验（判据 1、3、4、5、6）
+# ----------------------------------------------------------------
+
+# 节点 = 带 "t" 键的 MAP。s/l/x/v 都是节点自己 MAP 里的其它键，遍历只下 "k" 一条链，
+# 所以样式表与绑定表不会被当成子节点
+fn ui_is_node(a: Ptr, h: U64) -> Bool:
+    when h == 0 as U64:
+        return false
+    when ir_kind(a, h) != IR_KIND_MAP:
+        return false
+    return ir_map_find(a, h, "t" as Ptr) != 0 as U64
+
+fn ui_text_of_key(a: Ptr, node: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, node, key)
+    when h == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+# ID 形状：非空、有界、不含 '/'、不含 ".."、不含空白
+fn ui_id_ok(s: Ptr) -> Bool:
+    when s == 0:
+        return false
+    let n: I32 = hub_strlen(s)
+    when n == 0 || n >= TPL_ID_MAX:
+        return false
+    when hub_text_find(s, "/" as Ptr) >= 0:
+        return false
+    when hub_text_find(s, ".." as Ptr) >= 0:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(ptr_add(s, i)) == 0:
+            return false
+        let c: I32 = hub_ptr_read_u8(ptr_add(s, i)) as I32
+        when hub_text_isspace(c) == true:
+            return false
+        i = i + 1
+    return true
+
+# 派生：子 ID 必须是「父 ID + '.' + 一段不带点的尾巴」；根 ID 必须等于模板 id
+fn ui_id_derived(child: Ptr, parent_id: Ptr) -> Bool:
+    when child == 0 || parent_id == 0:
+        return false
+    let plen: I32 = hub_strlen(parent_id)
+    let clen: I32 = hub_strlen(child)
+    when clen <= plen + 1:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= plen:
+            break
+        when hub_ptr_read_u8(ptr_add(child, i)) != hub_ptr_read_u8(ptr_add(parent_id, i)) as U8:
+            return false
+        i = i + 1
+    when hub_ptr_read_u8(ptr_add(child, plen)) != 46 as U8:
+        return false
+    when hub_text_find(ptr_add(child, plen + 1), "." as Ptr) >= 0:
+        return false
+    return true
+
+# 一次遍历判五件事（显式栈，栈深即树上限，越界本身就是 TPL_ERR_DEEP 的现场证据）
+fn ui_validate_tree(model: Ptr, tpl: Ptr, out_reason: Ptr) -> I32:
+    ui_reason_clear(out_reason)
+    when tpl == 0:
+        return TPL_ERR_NOTFOUND
+    when model == 0:
+        return TPL_ERR_BADFILL
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    when (v.depth as I32) > TPL_DEPTH_MAX:
+        return TPL_ERR_DEEP                    # 双判之一：自报越界
+    when v.flags != TPL_PAGE:
+        ui_reason_set(out_reason, "非整页")
+        return TPL_ERR_FULL
+    let a: Ptr = ir_model_arena(model)
+    when a == 0:
+        return TPL_ERR_BADFILL
+    let root: U64 = ir_model_root(model)
+    when root == 0 as U64:
+        return TPL_ERR_BADFILL
+
+    let seen: Ptr = ptr_calloc(TPL_NODE_MAX as U64, 8 as U64)      # 每格一个 Ptr（指回 arena 文本）
+    let stack: Ptr = ptr_calloc(TPL_NODE_MAX as U64, 24 as U64)    # U64 句柄 + U64 深度 + Ptr 父 ID
+    when seen == 0 || stack == 0:
+        ptr_free(seen)
+        ptr_free(stack)
+        return TPL_ERR_FULL
+    let n_seen: I32 = 0
+    let sp: I32 = 0
+    let worst: I32 = 0
+    let rc: I32 = TPL_ERR_OK
+
+    *(stack as *U64) = root
+    *(ptr_add(stack, 8) as *U64) = 1 as U64
+    *(ptr_add(stack, 16) as *Ptr) = 0 as Ptr
+    sp = 1
+
+    loop:
+        when sp == 0:
+            break
+        sp = sp - 1
+        let cell: Ptr = ptr_add(stack, sp * 24)
+        let h: U64 = *(cell as *U64)
+        let d: I32 = *(ptr_add(cell, 8) as *U64) as I32
+        let parent_id: Ptr = *(ptr_add(cell, 16) as *Ptr)
+        when d > worst:
+            worst = d
+        when d > TPL_DEPTH_MAX:
+            rc = TPL_ERR_DEEP
+            ui_reason_set(out_reason, "深度超限")
+            break
+        when ui_is_node(a, h) == false:
+            rc = TPL_ERR_BADFILL
+            ui_reason_set(out_reason, "节点缺 t")
+            break
+        let kind: Ptr = ui_text_of_key(a, h, "t" as Ptr)
+        when kind == 0:
+            rc = TPL_ERR_BADFILL
+            ui_reason_set(out_reason, "t 不是文本")
+            break
+        when ui_widget_known(kind) == false:
+            rc = TPL_ERR_BADFILL
+            ui_reason_set(out_reason, kind)
+            break
+        let my_id: Ptr = ui_text_of_key(a, h, "i" as Ptr)
+        when my_id == 0:
+            rc = TPL_ERR_BADFILL
+            ui_reason_set(out_reason, "节点缺 i")
+            break
+        when ui_id_ok(my_id) == false:
+            rc = TPL_ERR_BADFILL
+            ui_reason_set(out_reason, my_id)
+            break
+        when d == 1:
+            when hub_str_eq(my_id, v.id) == false:
+                rc = TPL_ERR_BADFILL
+                ui_reason_set(out_reason, "根 id 不是模板 id")
+                break
+        else:
+            when ui_id_derived(my_id, parent_id) == false:
+                rc = TPL_ERR_BADFILL
+                ui_reason_set(out_reason, my_id)
+                break
+        let j: I32 = 0
+        let dup: Bool = false
+        loop:
+            when j >= n_seen:
+                break
+            when hub_str_eq(*(ptr_add(seen, j * 8) as *Ptr), my_id) == true:
+                dup = true
+                break
+            j = j + 1
+        when dup == true:
+            rc = TPL_ERR_BADFILL
+            ui_reason_set(out_reason, my_id)
+            break
+        when n_seen >= TPL_NODE_MAX:
+            rc = TPL_ERR_FULL
+            ui_reason_set(out_reason, "节点数超限")
+            break
+        *(ptr_add(seen, n_seen * 8) as *Ptr) = my_id
+        n_seen = n_seen + 1
+
+        let xh: U64 = ir_map_find(a, h, "x" as Ptr)
+        when xh != 0 as U64:
+            when ir_kind(a, xh) != IR_KIND_MAP:
+                rc = TPL_ERR_EVENT
+                ui_reason_set(out_reason, "x 不是 MAP")
+                break
+            let xn: I32 = ir_child_count(a, xh) as I32
+            let xi: I32 = 0
+            loop:
+                when xi >= xn:
+                    break
+                let pr: U64 = ir_child_at(a, xh, xi)
+                when ir_kind(a, pr) != IR_KIND_PAIR:
+                    rc = TPL_ERR_EVENT
+                    ui_reason_set(out_reason, "x 项不是键值对")
+                    break
+                let ename: Ptr = ir_text_of(a, ir_child_at(a, pr, 0))
+                when ui_event_known(ename) == false:
+                    rc = TPL_ERR_EVENT
+                    ui_reason_set(out_reason, ename)
+                    break
+                xi = xi + 1
+        when rc != TPL_ERR_OK:
+            break
+
+        let kh: U64 = ir_map_find(a, h, "k" as Ptr)
+        when kh == 0 as U64:
+            continue
+        when ir_kind(a, kh) != IR_KIND_SEQ:
+            rc = TPL_ERR_BADFILL
+            ui_reason_set(out_reason, "k 不是 SEQ")
+            break
+        let kn: I32 = ir_child_count(a, kh) as I32
+        let ki: I32 = 0
+        loop:
+            when ki >= kn:
+                break
+            when sp >= TPL_NODE_MAX:
+                rc = TPL_ERR_FULL
+                ui_reason_set(out_reason, "遍历栈越界")
+                break
+            let ch: U64 = ir_child_at(a, kh, ki)
+            let nc: Ptr = ptr_add(stack, sp * 24)
+            *(nc as *U64) = ch
+            *(ptr_add(nc, 8) as *U64) = (d + 1) as U64
+            *(ptr_add(nc, 16) as *Ptr) = my_id
+            sp = sp + 1
+            ki = ki + 1
+        when rc != TPL_ERR_OK:
+            break
+
+    ptr_free(seen)
+    ptr_free(stack)
+    when rc != TPL_ERR_OK:
+        return rc
+    when worst > (v.depth as I32):
+        ui_reason_set(out_reason, "实测深于自报")
+        return TPL_ERR_DEEP                    # 双判之二：自报少写也是不实
+    when worst < 1:
+        return TPL_ERR_DEEP
+    return TPL_ERR_OK
+
+# 页面组合判定（判据 5 的另一半：组合数与「这一行能不能当整页」）
+fn ui_page_check(tpl: Ptr, n_templates: I32) -> I32:
+    when n_templates < 1 || n_templates > UI_PAGE_TPL_MAX:
+        return TPL_ERR_FULL
+    when tpl == 0:
+        return TPL_ERR_NOTFOUND
+    let v: UiTemplate = *(tpl as *UiTemplate)
+    when v.flags != TPL_PAGE:
+        return TPL_ERR_FULL
+    return TPL_ERR_OK

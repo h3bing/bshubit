@@ -1,0 +1,337 @@
+# ================================================================
+# @title: BSON 读侧的三道边界 —— 键名长度、剩余量判据
+# @layer: tests
+# @category: test
+# @description: `bson_int` / `bson_arr` / `bson_dec3` / `bson_rt` 四张门禁钉的是**正路**
+#   （int32 / 数组 / 三种值类型 / 写出去读回来逐字节相等），而它们每一案的键名
+#   都只有 1～2 个字符。于是这一族从来没有输入：
+#   ① **键名长到 127 以上**（`b_cstring` 原来分到一只 128 字节的固定缓冲，而下标 `w`
+#      一路加上去，循环的判据只有「到结尾 0 为止 / 输入读完为止」）；
+#   ② **`B_POS + n` 那个加法绕回**（`n` 取自文件里的 int32，接近 2^31 时和为负，
+#      于是 `> B_LEN` 不成立 —— 边界判被一份十几字节的输入就解除了）；
+#   ③ **同一处绕在 `b_parse_container` 里又写了一遍**（`B_POS + total - 5`）——
+#      「同一条规则写两处就是两个答案」（§62），而这一次是**两个都漏**。
+#
+#   病（bug.md §76）：① 是一次**堆溢出写**，而且**进程不崩** ——
+#   arena 的余量把溢出吃掉了，于是症状是「键名莫名其妙被截短」。
+#   实测（`tests/probe/bson_key_probe.bs`）：一份 **211 字节**的输入带一个 200 字节的键，
+#   解出来的键长是 **129**（= 128 + 1）—— 既不是 200（写进去了）也不是 127（没越界），
+#   **129 这个数本身就是证据**。而截短之后那是一个**另一个键**：
+#   查表会查到不相干的那一条，那比解不出来坏得多。
+#
+#   九案：① 案 1 **键名长度的边界两侧**（254 / 255 放行且**逐字节等于输入**，
+#     256 起判死）—— 判据是「解出来的键名长度 == 输入的键名长度」，
+#     而**不是**「decode 非空」：截断到 129 的那一版 decode 也是非空的；
+#   ② 案 2 **逐字节回读**同一串键（不只是量长度）—— 长度对了而内容错位是另一族；
+#   ③ 案 3 键名长到 300 判死（不是截断）：判据是 decode 回 0；
+#   ④ 案 4 `b_raw` 的剩余量判据：一份 12 字节的输入带一个
+#     `0x7FFFFFFF` 的字符串长度，**必须**判死（改判据那一行 → 崩）；
+#   ⑤ 案 5 同一族在 `b_parse_container` 那一处（`total = 0x7FFFFFFF`）——
+#     两处各钉一次，钉的是「两个都判」；
+#   ⑥ 案 6 **救法证人**：案 4/5 那一串只把长度域从 `0x7FFFFFFF` 改成真值就解出来 ——
+#     于是「判死」的理由被钉在**那一个数**上，不是「这份文档长��奇怪」；
+#   ⑦ 案 7 键名里的**非 ASCII** 字节（0x80/0xFF）逐字节回读 ——
+#     BSON 的 cstring 是字节串，键名不是 UTF-8 校验过的东西；
+#   ⑧ 案 8 **不崩**那一格：案 3~5 连跑 32 圈（溢出写会一次比一次更容易触发 allocator 的不满）；
+#   ⑨ 案 9 `B_KEY_MAX` 那个数逐格回读（它是「什么算一个合法键」的**唯一**出处，§62）。
+# @related: L4-domain/codec/data/bson.bs, L2-structure/hub_ir.bs, tests/cases/bson_int.bs, tests/cases/bson_arr.bs
+# @ai_keywords: bson, 键名, cstring, 固定缓冲, 堆溢出写, 剩余量判据, 整数溢出, 门禁, 突变
+# @usage: bash tests/run.sh bson_neg
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/data/bson.bs"
+
+let G_BAD: I32 = 0
+
+fn chk(tag: I32, cond: Bool) -> Void:
+    when cond == false:
+        G_BAD = G_BAD + 1
+        hub_print_int(tag)
+        hub_print_char(10)
+        hub_print_int(0)
+        hub_print_char(10)
+    return
+
+fn say(n: I32) -> Void:
+    hub_print_int(n)
+    hub_print_char(10)
+    return
+
+fn wb(p: Ptr, i: I32, v: I32) -> Void:
+    ptr_write_u8(ptr_add(p, i), v as U8)
+    return
+
+fn put32(p: Ptr, at: I32, v: I32) -> Void:
+    wb(p, at, v - (v / 256) * 256)
+    wb(p, at + 1, (v / 256) & 255)
+    wb(p, at + 2, (v / 65536) & 255)
+    wb(p, at + 3, (v / 16777216) & 255)
+    return
+
+# 一份 BSON：int32 长度 + 一个 int32 元素（键名 keylen 字节，第 kbyte 档的填充）+ 终止 0
+# 填充取 `(i % 251) + 1`（**避开 0**）—— 键名里出现 0 就是**提前收尾**，
+# 那一版会把「键名长度」这一格测成「读了多少字节就停在哪」，测不到溢出。
+fn build(p: Ptr, keylen: I32) -> I32:
+    let body: I32 = 1 + (keylen + 1) + 4 + 1
+    let total: I32 = 4 + body
+    put32(p, 0, total)
+    wb(p, 4, 0x10)                        # BSON_TYPE_INT32
+    let i: I32 = 0
+    loop:
+        when i >= keylen:
+            break
+        wb(p, 5 + i, (i % 251) + 1)        # 1..251，永不为 0
+        i = i + 1
+    wb(p, 5 + keylen, 0)                  # 键名结尾 0
+    put32(p, 6 + keylen, 42)               # 值
+    wb(p, 10 + keylen, 0)                 # 文档终止 0
+    return total
+
+# 一份键名长度由**长度域**说了算的流：`len32` 就是那个 int32（可写成 0x7FFFFFFF）
+fn build_len(p: Ptr, keylen: I32, len32: I32) -> I32:
+    let body: I32 = 1 + (keylen + 1) + 4 + 1
+    put32(p, 0, len32)
+    wb(p, 4, 0x10)
+    let i: I32 = 0
+    loop:
+        when i >= keylen:
+            break
+        wb(p, 5 + i, (i % 251) + 1)
+        i = i + 1
+    wb(p, 5 + keylen, 0)
+    put32(p, 6 + keylen, 42)
+    wb(p, 10 + keylen, 0)
+    return 4 + body
+
+# 解出来之后把**第一个键**取回来
+fn first_key(model: Ptr) -> Ptr:
+    let m: HubIrModel = *(model as *HubIrModel)
+    let pair: U64 = ir_child_at(m.arena, m.root, 0)
+    when pair == 0 as U64:
+        return 0 as Ptr
+    let kh: U64 = ir_child_at(m.arena, pair, 0)
+    return ir_text_of(m.arena, kh)
+
+# 「解出来且键名**逐字节**等于输入」这一格
+fn key_is(p: Ptr, n: I32, keylen: I32) -> Bool:
+    let top: Ptr = bson_decode(p, n)
+    when top == 0:
+        return false
+    let k: Ptr = first_key(top)
+    when k == 0 as Ptr:
+        return false
+    when hub_strlen(k) != keylen:
+        return false
+    let d: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= keylen:
+            break
+        when ptr_read_u8(ptr_add(k, i)) as I32 != (i % 251) + 1:
+            d = d + 1
+        i = i + 1
+    return d == 0
+
+# 「解不出来」这一格
+fn is_fail(p: Ptr, n: I32) -> Bool:
+    when bson_decode(p, n) == 0:
+        return true
+    return false
+
+# ----------------------------------------------------------------
+# 一、案 1：键名长度的边界两侧（254 / 255 放行且逐字节相等，256 起判死）
+# ----------------------------------------------------------------
+
+fn c1() -> Void:
+    let p: Ptr = hub_calloc(1024 as U64, 1)
+    let n254: I32 = build(p, 254)
+    chk(1, key_is(p, n254, 254) == true)
+    let n255: I32 = build(p, 255)
+    chk(2, key_is(p, n255, 255) == true)
+    # 256 = B_KEY_MAX + 1：判死。**不是**截断 —— 截断出来的键名是另一个键
+    let n256: I32 = build(p, 256)
+    chk(3, is_fail(p, n256) == true)
+    hub_free(p)
+    say(1)
+    return
+
+# ----------------------------------------------------------------
+# 二、案 2：非 ASCII 字节逐字节回读（BSON 的 cstring 是**字节串**，
+#     不是「校验过 UTF-8 的键名」）
+# ----------------------------------------------------------------
+
+fn c2() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    # 手摆一份：键名 4 字节 = 0x80 0xFF 0x41 0x00 之前那三格
+    put32(p, 0, 4 + 1 + 4 + 4 + 1)         # 4(长度) + 1(类型) + 4(键+0) + 4(值) + 1(终止)
+    wb(p, 4, 0x10)
+    wb(p, 5, 128)
+    wb(p, 6, 255)
+    wb(p, 7, 65)
+    wb(p, 8, 0)
+    put32(p, 9, 42)
+    wb(p, 13, 0)
+    let top: Ptr = bson_decode(p, 14)
+    chk(4, top != 0 as Ptr)
+    let k: Ptr = first_key(top)
+    chk(5, hub_strlen(k) == 3)
+    chk(6, ptr_read_u8(ptr_add(k, 0)) as I32 == 128)
+    chk(7, ptr_read_u8(ptr_add(k, 1)) as I32 == 255)
+    chk(8, ptr_read_u8(ptr_add(k, 2)) as I32 == 65)
+    hub_free(p)
+    say(2)
+    return
+
+# ----------------------------------------------------------------
+# 三、案 3：`b_raw` 的剩余量判据 —— 一份十几字节的输入带一个
+#     `0x7FFFFFFF` 的长度域，**必须**判死。
+#     改判据那一行（`n > B_LEN - B_POS` 回到 `B_POS + n > B_LEN`）的后果是崩
+# ----------------------------------------------------------------
+
+fn c3() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    # **容器长度必须自洽**，否则这一案在**容器**那一关就被收掉、压根走不到 `b_raw`
+    # （第一版就是这么摆的：total=13 而缓冲只有 11 字节，于是案 3 的红其实来自
+    #  `b_parse_container`，撤掉 `b_raw` 那一判它照样绿 —— 一个**判错了地方**的靶）。
+    # 布局：total=12 = 4(长度域) + 1(类型) + 2("k"+"\0") + 4(字符串长度域) + 1(终止)
+    put32(p, 0, 12)
+    wb(p, 4, 0x02)                          # BSON_TYPE_STRING
+    wb(p, 5, 107)                           # 'k'
+    wb(p, 6, 0)                             # 键名结尾 0
+    put32(p, 7, 2147483647)                  # 字符串长度域 = 0x7FFFFFFF
+    wb(p, 11, 0)                            # 文档终止 0
+    chk(9, is_fail(p, 12) == true)
+    # 同一份流只把长度域改成真值（1 字节）就解得出来 —— 「判死」的理由被钉在
+    # **那一个数**上，不是「这份流长��奇怪」
+    put32(p, 7, 1)
+    wb(p, 11, 65)                           # 那一字节的值
+    put32(p, 0, 13)                         # total 跟着长一格
+    let top: Ptr = bson_decode(p, 13)
+    chk(10, top != 0 as Ptr)
+    hub_free(p)
+    say(3)
+    return
+
+# ----------------------------------------------------------------
+# 四、案 4：同一处绕在 `b_parse_container` 里又写了一遍（`total`）
+#     两处各钉一次 —— 钉的是「两个都判」，
+#     而**只修一处**时案 3 仍绿、案 4 红（§62 在这一格上的读法）
+# ----------------------------------------------------------------
+
+fn c4() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    # `total = 0x7FFFFFFF`、其余自洽 → 必须判死。
+    # **这一档与案 3 不是同一个病**（改判，见 bug.md §76.5）：`B_POS + total - 5`
+    # **绕不回来** —— `total` 至多 2^31-1，减去 5 之后和恒在 I32 范围内
+    # （实测 `4 + 2147483647 - 5 = 2147483646`），所以这一格在**两种写法下同解**。
+    # 本案量的不是「绕」，是「一个自称 2 GiB 而实际只有 12 字节的容器要被判死」——
+    # 那一档两种写法都对，却**必须**有：撤掉整个判据它就红。
+    put32(p, 0, 2147483647)
+    wb(p, 4, 0x10)
+    wb(p, 5, 107)                           # 'k'
+    wb(p, 6, 0)
+    put32(p, 7, 42)
+    wb(p, 11, 0)
+    chk(11, is_fail(p, 11) == true)
+    # 反过来：total 自洽（12）→ 解得出来。判据不是「total 大」
+    put32(p, 0, 12)
+    chk(12, bson_decode(p, 12) != 0 as Ptr)
+    hub_free(p)
+    say(4)
+    return
+
+# ----------------------------------------------------------------
+# 五、案 5：**救法证人** —— 案 3/4 那一串只把长度域从 `0x7FFFFFFF` 改成真值就解出来。
+#     于是「判死」的理由被钉在**那一个数**上，不是「这份文档长得奇怪」
+# ----------------------------------------------------------------
+
+fn c5() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    # total = 12（自洽：4 + 1 + 2 + 4 + 1 = 12）
+    put32(p, 0, 12)
+    wb(p, 4, 0x10)
+    wb(p, 5, 107)                           # 'k'
+    wb(p, 6, 0)
+    put32(p, 7, 42)
+    wb(p, 11, 0)
+    let top: Ptr = bson_decode(p, 12)
+    chk(13, top != 0 as Ptr)
+    chk(14, hub_strlen(first_key(top)) == 1)
+    say(5)
+    return
+
+# ----------------------------------------------------------------
+# 六、案 6：`B_KEY_MAX` 逐格回读（它是「什么算一个合法键」的**唯一**出处，§62）
+# ----------------------------------------------------------------
+
+fn c6() -> Void:
+    chk(15, B_KEY_MAX == 255)
+    # **未知元素类型判死**那一格（`b_parse_body` 的 `else: B_FAIL = 1; return`）。
+    # 布局（第一版把这三格摆错了，于是 0x43 被当成**上一个元素的值**读掉了）：
+    #   [0..3] total=15  [4] 0x10  [5]'A' [6]'B' [7]0x00  [8..11] 值=42
+    #   [12] 0x43（未知类型）  [13] 0x00（那个元素的空键名）  [14] 0x00（文档终止）
+    # 第二个元素**必须在第一个的值之后**才轮得到它的类型字节 ——
+    # 「键名提前收尾」不制造未知类型，它只是让下一格成为下一个元素的类型。
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    put32(p, 0, 15)
+    wb(p, 4, 0x10)
+    wb(p, 5, 65)                            # 'A'
+    wb(p, 6, 66)                            # 'B'
+    wb(p, 7, 0)                             # 键名 "AB" 收尾
+    put32(p, 8, 42)                         # 第一个元素的值
+    wb(p, 12, 67)                           # 0x43 = 未知类型
+    wb(p, 13, 0)                            # 那个元素的空键名
+    wb(p, 14, 0)                            # 文档终止 0
+    chk(16, is_fail(p, 15) == true)
+    # 正面证人：把 0x43 换成 0x10（int32）并补上它的 4 字节值 → 解得出来，
+    # 而键名仍是 "AB"（判据不是「键名短了」）
+    put32(p, 0, 19)
+    wb(p, 12, 0x10)
+    wb(p, 13, 0)                            # 空键名
+    put32(p, 14, 7)
+    wb(p, 18, 0)                            # 文档终止 0
+    let top2: Ptr = bson_decode(p, 19)
+    chk(17, top2 != 0 as Ptr)
+    chk(18, hub_strlen(first_key(top2)) == 2)
+    hub_free(p)
+    say(6)
+    return
+
+# ----------------------------------------------------------------
+# 七、案 7：负路连跑 32 圈 —— 盯「不崩」与「读数稳定」。
+#     溢出写一次不一定崩，**多来几次**更容易撞上 allocator 的不满
+# ----------------------------------------------------------------
+
+fn c7() -> Void:
+    let p: Ptr = hub_calloc(1024 as U64, 1)
+    let i: I32 = 0
+    loop:
+        when i >= 32:
+            break
+        let big: I32 = build(p, 300)
+        when bson_decode(p, big) != 0:
+            chk(19, false)
+        let len1: I32 = build_len(p, 2, 2147483647)
+        when bson_decode(p, 11) != 0:
+            chk(20, false)
+        let ok1: I32 = build(p, 200)
+        when bson_decode(p, ok1) == 0:
+            chk(21, false)
+        i = i + 1
+    hub_free(p)
+    say(7)
+    return
+
+fn main() -> I32:
+    c1()
+    c2()
+    c3()
+    c4()
+    c5()
+    c6()
+    c7()
+    return 0

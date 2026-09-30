@@ -1,0 +1,287 @@
+# ================================================================
+# @title: UiStream — 编排器计数 → progress 帧的节流游标（agent_progress 的落点）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 一轮里的八组计数可以变动几十次，界面不跟着抖：合并窗口内的多次变动只留最新一帧，被合并掉的帧数一律入账可读；墙钟唯一来源 dt_now_ms()；取消的那一轮一帧不发；进度帧不绑事件所以 waits 恒为 0——它不许阻塞任何回传
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/system/hub_datetime.bs, L5-pipe/render_pipe.bs, ui_page.bs, orchestrator.bs, session.bs
+# @ai_keywords: hub, agent, a2ui, 进度帧, 节流, 合并窗口, UiStream, OrchCfg, dt_now_ms
+# @usage: let st = ui_stream_new(session, 120); agent_progress(st, cfg, out) → 0 实发一帧 / 1 窗口内被合并 / 2 没变化 / 3 本轮已取消 / -264 -265 见 UI_ERR_*
+# @complexity: medium
+# ================================================================
+#
+# 三条判断（为什么节流不能省、也不能瞎省）：
+#
+# 1) **进度帧不是新的一页，是同一页的下一帧**。每 120ms 铸一页会很快把
+#    UI_PAGE_STACK_MAX 撑满并把真正的对话页挤出栈——「进度」反客为主挤掉了「要用户答的话」。
+#    所以本游标只占一页，靠 revision 递进；页没了（被关被收回）才重新铸一页。
+# 2) **被合并掉的帧必须留账**。「为什么界面卡了一下」与「为什么进度跳了一格」
+#    是同一个问题的两面：只报实发帧数，调窗口大小就只能瞎试。
+# 3) **「没变化」与「被合并」是两件事，判据是那句话**。八组计数渲染成的那一行话
+#    就是客户端要显示的内容：话没变就没有新帧可发，不记合并账；话变了但窗口没走完
+#    才算被并掉。不拿页里的整帧字节比——信封里的 rev 每次实发都要涨一格，
+#    而「比一下再决定发不发」不能要求同一棵 arena 拼两次外壳（emit 一次之后
+#    第二次拼出来的 tree 是 null，见 bug.md §四十）。last_stage 也只在**实发**之后才更新：
+#    被并掉的那些帧没进历史，把签名推上去就等于把最后一帧悄悄吞了。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_datetime.bs"
+import "L5-pipe/render_pipe.bs"
+import "ui_page.bs"
+import "session.bs"
+import "orchestrator.bs"
+
+# ----------------------------------------------------------------
+# 一、结局码与错误码
+# 0 是「实发了一帧」；正数是**结局**不是错误（与 PB_UNCHANGED / REV_STALE 同一口径）；
+# 负数才是调用方写错了或帧没装出来。把「窗口内被合并」做成负码，
+# 编排器就会在每次正常抖动上走失败分支
+# ----------------------------------------------------------------
+
+const UI_PROGRESS_COALESCED = 1       # 计数变了，但还在合并窗口里：这一帧不发，记 coalesced
+const UI_PROGRESS_QUIET     = 2       # 那句话没变：连一帧都不必生成，不记合并账
+const UI_PROGRESS_CANCELLED = 3       # 本轮已被取消：一帧不发（§七 取消贯穿的第三条）
+
+const UI_ERR_STREAM = -264            # 句柄不是 UiStream / cfg 或 out 不齐 → 调用方写错了
+const UI_ERR_FRAME  = -265            # 帧装配失败：进度条不出现，主线照跑，页面栈一字不动
+
+const UI_STREAM_DEFAULT_INTERVAL_MS = 120   # README §13.6 的默认窗口
+const UI_PROGRESS_STAGE_CAP = 256           # 那行话的上界：八个带符号数 + 八个中文标签
+
+view UiStream:                                        # HUB_UI_STREAM = 1240
+    header:          HubHeader @ 0
+    session:         Ptr @ 32                         # 借用：会话死了游标就该被 free
+    page:            Ptr @ 40                         # 借用页面栈里那一格；0 = 还没发出首帧
+    last_emit_ms:    I64 @ 48
+    min_interval_ms: I32 @ 56                         # 0 = 不限流（每变必发）
+    coalesced:       I32 @ 60                         # 被合并掉的帧数（遥测，必须可读）
+    emitted:         I32 @ 64                         # 实发帧数（遥测）
+    reserved:        U32 @ 68
+    last_stage:      Ptr @ 72                         # 上次**实发**那句话的副本（Tier-2）
+
+const UI_STREAM_SIZE = 80
+
+let G_UI_PROGRESS_HITS: I32 = 0                       # 本进程被铸过的进度页数（含重铸）
+
+# ----------------------------------------------------------------
+# 二、游标载体
+# min_interval_ms 由调用方给，负数按 0 处理：限流窗口没有「负」这个物理量，
+# 而拿它去做减法会造出一个永远不发帧的游标（比 0 更糟的是它看起来在工作）
+# ----------------------------------------------------------------
+
+fn ui_stream_is(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    when (*(s as *UiStream)).header.type != HUB_UI_STREAM:
+        return 0
+    return 1
+
+fn ui_stream_new(session: Ptr, min_interval_ms: I32) -> Ptr:
+    when session == 0 || session_is_session(session) == 0:
+        return 0 as Ptr
+    let cell: Ptr = tool_heap_zero(UI_STREAM_SIZE)
+    when cell == 0:
+        return 0 as Ptr
+    let win: I32 = min_interval_ms
+    when win < 0:
+        win = 0
+    let v: UiStream = *(cell as *UiStream)
+    v.header = hub_header_create(HUB_UI_STREAM, UI_STREAM_SIZE as U32)
+    v.session = session
+    v.page = 0 as Ptr
+    v.last_emit_ms = 0 as I64
+    v.min_interval_ms = win
+    v.coalesced = 0
+    v.emitted = 0
+    v.reserved = 0 as U32
+    v.last_stage = 0 as Ptr
+    *(cell as *UiStream) = v
+    return cell
+
+fn ui_stream_page(s: Ptr) -> Ptr:
+    when ui_stream_is(s) == 0:
+        return 0 as Ptr
+    let p: Ptr = (*(s as *UiStream)).page
+    when ui_page_open(p) == 0:
+        return 0 as Ptr
+    return p
+
+fn ui_stream_emitted(s: Ptr) -> I32:
+    when ui_stream_is(s) == 0:
+        return 0
+    return (*(s as *UiStream)).emitted
+
+fn ui_stream_coalesced(s: Ptr) -> I32:
+    when ui_stream_is(s) == 0:
+        return 0
+    return (*(s as *UiStream)).coalesced
+
+fn ui_stream_progress_pages() -> I32:
+    return G_UI_PROGRESS_HITS
+
+# 游标不持页：页归页面栈（ui_page_free_all 收），这里只还自己那一格和那句签名
+fn ui_stream_free(s: Ptr) -> I32:
+    when ui_stream_is(s) == 0:
+        return 0
+    hub_heap_free((*(s as *UiStream)).last_stage)
+    tool_heap_free(s)
+    return 1
+
+# ----------------------------------------------------------------
+# 三、那句话与那棵树：八组计数 → 一行话 + 一根读数
+# 计数一律按「跑到哪了」那一档排，不按 cfg 里的字段序：读的人关心的是
+# 「跑到哪了、还差几步」，不是结构体内存布局
+# ----------------------------------------------------------------
+
+fn ui_stream_putnum(s: HubSlice, n: I32) -> Void:
+    ui_page_puts(s, hub_string64(n as I64))
+
+fn ui_stream_stage(line: HubSlice, cfg: Ptr) -> Void:
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    ui_page_puts(line, "轮 " as Ptr)
+    ui_stream_putnum(line, v.turns)
+    ui_page_puts(line, " · 调用 " as Ptr)
+    ui_stream_putnum(line, v.tool_calls)
+    ui_page_puts(line, " · 写 " as Ptr)
+    ui_stream_putnum(line, v.writes)
+    ui_page_puts(line, " · 待编译 " as Ptr)
+    ui_stream_putnum(line, v.open_writes)
+    ui_page_puts(line, " · 编译 " as Ptr)
+    ui_stream_putnum(line, v.compiles_ok)
+    ui_page_puts(line, " · 退回 " as Ptr)
+    ui_stream_putnum(line, v.plan_rejects)
+    ui_page_puts(line, " · 剩 " as Ptr)
+    ui_stream_putnum(line, v.plan_left)
+    ui_page_puts(line, " · 提醒 " as Ptr)
+    ui_stream_putnum(line, v.gate_used)
+
+fn ui_stream_body(a: Ptr, cfg: Ptr, stage: Ptr) -> U64:
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    let root: U64 = ui_node(a, "pages" as Ptr, "progress" as Ptr)
+    let lab: U64 = ui_node(a, "label" as Ptr, "progress.stage" as Ptr)
+    ui_kv_text(a, lab, "v" as Ptr, stage)
+    let bar: U64 = ui_node(a, "progress" as Ptr, "progress.work" as Ptr)
+    # 进度条那一格只放读数：客户端按字面把 v 画成读数，塞整行文本会画出一根写着句子的条
+    ui_kv_text(a, bar, "v" as Ptr, hub_string64(v.tool_calls as I64))
+
+    let kids: U64 = ui_seq_open(a)
+    ui_seq_add(a, kids, lab)
+    ui_seq_add(a, kids, bar)
+    ui_seq_close(a, root, kids)
+    ir_set_root(a, root)
+    return root
+
+# ----------------------------------------------------------------
+# 四、一帧：取消 → 拼话 → 判有没有变 → 建树 → 判窗口 → 发或并
+# out 是 8 字节堆 out 单元（总纲 §6.6）：不发帧的那些分支一律把 *out 钉回 0，
+# 让调用方拿「有没有东西」而不是「返回码是几」决定要不要往前端推
+# ----------------------------------------------------------------
+
+fn agent_progress(stream: Ptr, cfg: Ptr, out: Ptr) -> I32:
+    when out == 0:
+        return UI_ERR_STREAM
+    *(out as *Ptr) = 0 as Ptr
+    when ui_stream_is(stream) == 0 || cfg == 0:
+        return UI_ERR_STREAM
+    let s: UiStream = *(stream as *UiStream)
+
+    # 取消贯穿：被人掐掉的那一轮说的是另一件事，别把它画成还在前进的进度条。
+    # 这一判排在最前——被取消的轮连那句话都不必拼
+    when session_cancelled(s.session) != 0:
+        return UI_PROGRESS_CANCELLED
+
+    # 页被关掉了（会话收尾、或被栈深挤下去）就当没有页：下一帧重新铸一页，
+    # 而不是往一个 closed 页上刷 rev —— 那等于告诉客户端「这一页又活了」
+    let page: Ptr = ui_stream_page(stream)
+
+    let line: HubSlice = slice_create(1 as U8, UI_PROGRESS_STAGE_CAP)
+    ui_stream_stage(line, cfg)
+    when page != 0:
+        when s.last_stage != 0 as Ptr:
+            when hub_str_eq(line.data, s.last_stage) == true:
+                slice_free(line)
+                return UI_PROGRESS_QUIET
+
+    let a: Ptr = ir_arena_create(4096)
+    when a == 0:
+        slice_free(line)
+        return UI_ERR_FRAME
+    let body: U64 = ui_stream_body(a, cfg, line.data)
+    let model: Ptr = ir_model_create(a)
+    let root: U64 = ir_model_root(model)
+    when root == 0 as U64:
+        ir_arena_free(a)
+        slice_free(line)
+        return UI_ERR_FRAME
+
+    # 信封每帧只拼一次（一个 arena 一次 emit），所以 rev 在这里就得定下来：
+    # 首帧是 1，其后每实发一帧加一格。没发出去的那些帧不占号——
+    # 客户端拿 rev 判「要不要重画」，跳号会被读成「中间丢过帧」
+    let rev: I32 = 1
+    when page != 0:
+        rev = ui_page_rev(page) + 1
+    let page_id: Ptr = ui_page_id(page)
+    when page == 0:
+        page_id = ui_page_mint("progress" as Ptr)
+        when page_id == 0:
+            ir_arena_free(a)
+            slice_free(line)
+            return UI_ERR_FRAME
+
+    let present: Ptr = "progress@1" as Ptr
+    let slot: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    let rc: I32 = render_pipe_emit(a, ui_frame_node(a, page_id, rev, present, root), "a2ui" as Ptr, slot)
+    ir_arena_free(a)
+    when rc != RENDER_ERR_OK:
+        ptr_free(slot)
+        when page == 0:
+            hub_heap_free(page_id)
+        slice_free(line)
+        return UI_ERR_FRAME
+    let frame: Ptr = *(slot as *Ptr)
+    let now: I64 = dt_now_ms()
+
+    when page == 0:
+        let cell: Ptr = ui_page_new(s.session, page_id, present, frame)
+        hub_heap_free(page_id)
+        when cell == 0:
+            ptr_free(frame)
+            ptr_free(slot)
+            slice_free(line)
+            return UI_ERR_FRAME
+        page = cell
+        G_UI_PROGRESS_HITS = G_UI_PROGRESS_HITS + 1
+    else:
+        # 窗口还没走完：这一帧不发，但它也没丢——下一次真发的那一帧带的就是最新计数，
+        # 这正是「只保留最新一帧」的全部含义（被并掉几帧由 coalesced 记账）
+        when (now - s.last_emit_ms) < (s.min_interval_ms as I64):
+            ptr_free(frame)
+            ptr_free(slot)
+            slice_free(line)
+            let sc: UiStream = *(stream as *UiStream)
+            sc.coalesced = sc.coalesced + 1
+            *(stream as *UiStream) = sc
+            return UI_PROGRESS_COALESCED
+        when ui_page_revise(page, frame) != UI_ERR_OK:
+            ptr_free(frame)
+            ptr_free(slot)
+            slice_free(line)
+            return UI_ERR_FRAME
+
+    ptr_free(frame)
+    ptr_free(slot)
+
+    let sv: UiStream = *(stream as *UiStream)
+    hub_heap_free(sv.last_stage)
+    sv.last_stage = hub_heap_dup(line.data)
+    sv.page = page
+    sv.last_emit_ms = now
+    sv.emitted = sv.emitted + 1
+    *(stream as *UiStream) = sv
+    slice_free(line)
+    *(out as *Ptr) = hub_heap_dup(ui_page_tree(page))
+    return UI_ERR_OK

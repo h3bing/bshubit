@@ -1,0 +1,534 @@
+# ================================================================
+# @title: GuiFontSet — 多字体回退链（主字体定标，回退档只补字形）
+# @layer: L4-domain/gui
+# @category: gui
+# @description: 把若干只 HubFont 排成一条有序链，查一个码点时**按链序首中即止**：主字体（第 0 档）先查，查不到才轮到回退档。五条判断：① **回退的前提是同尺度** —— 一只字体能不能进链，只看它和标尺档的 size_px / line_height / 图集像素口径是否一致，不合就回 TEXT_ERR_ARG 且链一字不改；尺度不合的档即使补上了字形，宽度也不与主字体可比，那种「看着能画」的回退比不回退更坏。② **本层不造字形** —— 全链查不到就是 TEXT_ERR_NOGLYPH（-251）且 out 一字不动；想要占位必须由调用方**显式登记**一个链上真有的字形，于是 glyph() 回它（画得出）、slot()/pick() 仍报缺（覆盖算不出来）：**占位不是覆盖**。③ **走链只有一条腿** —— 档号、几何、宽度、审计全搭在 fs_walk 这一处，且本层复用 wrap 的解码腿 tw_cp / tw_is_space，不另写第二套 UTF-8。④ **收档时判一次，查字形时不再判** —— 尺度校验只有 add 一个入口，收下之后链上每档无条件同尺度。⑤ **审计不改账** —— 只有 pick 动 missed/fb_hit 两个计数器，settle/slot/glyph 一律绕开，否则量一次覆盖率就把覆盖率改低一格
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L4-domain/font/hub_font.bs, L4-domain/font/hub_text_wrap.bs, L4-domain/gui/gui_widget.bs, ../../L6-app/gui/README.md
+# @ai_keywords: gui, 字体回退, fallback, 回退链, 字号, 行高, 像素口径, 占位字, 豆腐块, 覆盖率, 遥测, 审计, GuiFontSet
+# @usage: gui_fontset_create(8, h as Ptr) → gui_fontset_add(h, f as Ptr) → gui_fontset_pick(h, cp, gi as Ptr, slot as Ptr)
+# @complexity: medium
+# ================================================================
+#
+# 本层的落点是「一只字体的链式版本」，不是「渲染」（§十首句：难点不在渲染，在字体排版）：
+#
+#   hub_font_glyph(font, cp, out) -> Ptr        单层：这只字体里有没有
+#   gui_fontset_glyph(chain, cp, out) -> Ptr    链层：这条链里有没有
+#
+# 两只读口签名同形，是刻意的：渲染方今天按前者取字形，明天换成人家给的整条链，
+# 不必改一遍调用点（改一遍就是十个地方各判一次「回退怎么算」，必漂）。
+# 图集像素的搬运、合成与缓存淘汰属于 `L4-domain/font/hub_font_render.bs`（§十之1），
+# 本层一格像素都不复制 —— 复制像素就是把两层的真相搅在一起。
+#
+# 与下层那只尺的关系：gui_fontset_measure 对主字体覆盖的部分**整段交给 hub_text_measure**，
+# 一个字节都不重算；只有它报 -251 的那一段才逐码点补量。于是「两条腿加出同一个宽度」
+# 是可证的：门禁拿同一串文本两侧各量一遍，逐字节比（案 15）。
+#
+# 失败口径：三条负码（-251/-252/-254）都不改动链、不写几何出参。唯一的例外是遥测计数
+# （missed/fb_hit）—— 它是账，不是结果；读数不要求原子性，判据才要求。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L4-domain/gui/gui_widget.bs"
+
+# ----------------------------------------------------------------
+# 一、本层补上的那个码（TEXT_ERR_* 家族 -251..-259 的 -252）
+# ----------------------------------------------------------------
+#
+# hub_text_wrap.bs 从一开始就把 -252 空着不登记：它的消费者是回退链，登记点在建成那一刀。
+# 口径钉死在这里，全库唯一一处发出：**gui_fontset_settle 的结论**。
+#
+#   -251 NOGLYPH  = 有码点全链不覆盖（也没有登记占位可言）→ 这段文本**不成立**
+#   -252 FALLBACK = 这段文本成立，但它不是主字体自己承担的 —— 至少一个码点要靠回退档
+#   -254 ARG      = 入参不合法
+#
+# 为什么 -252 不给 add 用：一只字体进不了链，是「链没建好」，不是「回退走了不通」；
+# 一个含义被两处发出，读码的人就必须回到源码才能分辨，那一族码就白立了。
+# 为什么 -252 不等于失败：回退本来就是它该干的活，正常渲染不该因为回退而停笔 ——
+# 所以它**只**出现在一个「要求主字体自足」的审计入口上，出现在走链的路上就是滥用。
+
+const TEXT_ERR_FALLBACK: I32 = -252   # 文本成立，但宽度里有回退档补出来的（只由 settle 发出）
+
+const FS_MAX_SLOTS: I32 = 16          # 链长上限：一屏字要走十几档找，那是覆盖率塌陷，不是灵活
+const FS_SLOT_SIZE: I32 = 8           # 链上一格是一只借用来的字体指针
+const GUI_FONTSET_SIZE: I32 = 72
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+
+view GuiFontSet:                                  # HUB_GUI_FONTSET = 1007，SIZE 72
+    header:      HubHeader @ 0
+    fonts:       Ptr   @ 32                       # -> Ptr[cap]，每项是一只 HubFont 的地址（**借用**）
+    cap:         I32   @ 40                       # 链长上限（create 时定死，不扩张）
+    n:           I32   @ 44                       # 已登记档数
+    size_px:     U16   @ 48                       # 链的标称字号 = 第 0 档 declare 的值
+    line_height: U16   @ 50                       # 链的标称行高，同上
+    reserved:    I32   @ 52                       # 保留，必须为 0
+    ph_slot:     I32   @ 56                       # 显式占位所在档；-1 = 未登记占位
+    ph_cp:       I32   @ 60                       # 占位字形自己的码点
+    missed:      I32   @ 64                       # 遥测：pick 查不到的次数（只增，不清零）
+    fb_hit:      I32   @ 68                       # 遥测：Σ(pick 命中的档号) —— 每经一档记 1，档 0 记 0
+
+# 探针要的暂存：hub_font_glyph 未命中不写、命中要写 12 字节，给空指针等于永远查不到，
+# 所以每个「只问不取」的入口都要自己开一只字形格。字形格与档号**绝不共用一块**：
+# 合起来就是让「12 字节 memcpy」和「4 字节档号」写同一片地，后者静默改掉前者的 x/y
+
+# settle 报告（32 字节，八个 I32 槽）。它是**产出物**不是几何，
+# 所以负码（除 -254）时照样写满 —— 与 wrap 的「回码即一字不动」正好相反，理由见 §六
+const SR_CP = 0       # 码点总数（含空白与 LF：它们同样要有字形）
+const SR_PRI = 4      # 主字体（第 0 档）覆盖的码点数
+const SR_FB = 8       # 靠回退档覆盖的码点数
+const SR_MISS = 12    # 全链都不覆盖的码点数
+const SR_FBW = 16     # 回退档补出来的宽度合计
+const SR_TOP = 20     # 被回退用得最多的那一档（并列取最小档号；无回退时 -1）
+const SR_R2 = 24
+const SR_R3 = 28
+const FS_SR_SIZE: I32 = 32
+
+# ----------------------------------------------------------------
+# 三、合法性：每问一个判据、一个产地
+# ----------------------------------------------------------------
+
+# 这只指针是不是一只真字体。本层**只判身份**：索引与记录数组自不自洽归 hub_font 自己
+# （那是它的内部不变量）。替下层复检一遍，就是在本层再写一份下层的判据 —— 两处必漂
+fn fs_font_is(fp: Ptr) -> I32:
+    when fp == 0:
+        return 0
+    when (*(fp as *HubFont)).header.type != HUB_FONT:
+        return 0
+    return 1
+
+# 能不能与标尺档同坐一条链：字号、行高、图集像素口径逐项相等。
+# 图集**尺寸**不要求相同（主字体字多、回退字体字少是常态），要求**口径**相同：
+# 渲染要把两边的字形画进同一张表面，口径不同就得先转格式，而本层没有转格式的权利
+fn fs_conforms(fp: Ptr, base: Ptr) -> I32:
+    let f: HubFont = *(fp as *HubFont)
+    let b: HubFont = *(base as *HubFont)
+    when f.size_px != b.size_px:
+        return 0
+    when f.line_height != b.line_height:
+        return 0
+    when f.atlas.channels != b.atlas.channels:
+        return 0
+    when f.atlas.depth != b.atlas.depth:
+        return 0
+    when f.atlas.format != b.atlas.format:
+        return 0
+    return 1
+
+# 码点闭集：负数与超出 UCS-4 的都是坏入参，不是「恰好没有这个字」。
+# 坏字节不在这儿挡 —— tw_cp 原样回单字节，它随后查不到，于是从 -251 那一口出去
+fn fs_cp_ok(cp: I32) -> I32:
+    when cp < 0:
+        return 0
+    when cp > 1114111:
+        return 0
+    return 1
+
+fn gui_fontset_is(h: Ptr) -> I32:
+    when h == 0:
+        return 0
+    when (*(h as *GuiFontSet)).header.type != HUB_GUI_FONTSET:
+        return 0
+    return 1
+
+# 下列读数一律「非句柄回 -1」：0 是合法值（空链、字号未定、计数器归零），拿 0 当错误就是二义
+fn gui_fontset_count(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    return (*(h as *GuiFontSet)).n
+
+fn gui_fontset_cap(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    return (*(h as *GuiFontSet)).cap
+
+fn gui_fontset_size_px(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    return v.size_px as I32
+
+fn gui_fontset_line_height(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    return v.line_height as I32
+
+fn gui_fontset_missed(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    return (*(h as *GuiFontSet)).missed
+
+fn gui_fontset_fallbacks(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    return (*(h as *GuiFontSet)).fb_hit
+
+fn gui_fontset_placeholder_slot(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    return (*(h as *GuiFontSet)).ph_slot
+
+# 占位字形自己的码点（-1 = 未登记时它是 0，两个数是一对，读一个不算读出占位）
+fn gui_fontset_ph_cp(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    return (*(h as *GuiFontSet)).ph_cp
+
+# 链上第 slot 档的字体指针（**借用**：句柄不交所有权，字体仍由调用方释放）。
+# 越界或非句柄回空指针，不落兜底档
+fn gui_fontset_font_at(h: Ptr, slot: I32) -> Ptr:
+    when gui_fontset_is(h) == 0:
+        return 0 as Ptr
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    when slot < 0 || slot >= v.n:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add(v.fonts, slot * FS_SLOT_SIZE))
+
+# ----------------------------------------------------------------
+# 四、生命周期
+# ----------------------------------------------------------------
+
+# 建链：分配句柄 + 档号表两块。出参先行归零 —— 回任何负码时 *out 都是 0，
+# 调用方因此可以先读句柄再看码，不必记住哪条路写了、哪条路没写
+fn gui_fontset_create(cap: I32, out: Ptr) -> I32:
+    when out == 0:
+        return TEXT_ERR_ARG
+    *(out as *Ptr) = 0
+    when cap < 1 || cap > FS_MAX_SLOTS:
+        return TEXT_ERR_ARG
+    let h: Ptr = ptr_calloc(1 as U64, GUI_FONTSET_SIZE as U64)
+    when h == 0:
+        return GUI_ERR_NOMEM
+    let tabs: Ptr = ptr_calloc(cap as U64, FS_SLOT_SIZE as U64)
+    when tabs == 0:
+        ptr_free(h)
+        return GUI_ERR_NOMEM
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    v.header = hub_header_create(HUB_GUI_FONTSET, GUI_FONTSET_SIZE as U32)
+    v.fonts = tabs
+    v.cap = cap
+    v.n = 0
+    v.size_px = 0 as U16
+    v.line_height = 0 as U16
+    v.reserved = 0
+    v.ph_slot = -1
+    v.ph_cp = 0
+    v.missed = 0
+    v.fb_hit = 0
+    *(h as *GuiFontSet) = v
+    *(out as *Ptr) = h
+    return GUI_ERR_OK
+
+# 收一档字体。**唯一一处尺度校验**（判断④）：一旦收下，此后的走链不再判第二遍。
+# 第 0 档就是标尺：字号与行高由它 declare，本层不取平均、不取最大、不取「看起来够大的」
+fn gui_fontset_add(h: Ptr, fp: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return TEXT_ERR_ARG
+    when fs_font_is(fp) == 0:
+        return TEXT_ERR_ARG
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    when v.n >= v.cap:
+        return TEXT_ERR_ARG
+    when v.n <= 0:
+        let f0: HubFont = *(fp as *HubFont)
+        v.size_px = f0.size_px
+        v.line_height = f0.line_height
+    else:
+        when fs_conforms(fp, ptr_read_ptr(v.fonts)) == 0:
+            return TEXT_ERR_ARG
+    ptr_write_ptr(ptr_add(v.fonts, v.n * FS_SLOT_SIZE), fp)
+    v.n = v.n + 1
+    *(h as *GuiFontSet) = v
+    return GUI_ERR_OK
+
+# 释放链。本层唯一的堆资源是那两块 calloc；字体一只都不释放 —— 它们是借来的，
+# 释放借来的东西就是把调用方的字体从别人脚下抽走
+fn gui_fontset_free(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return TEXT_ERR_ARG
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    ptr_free(v.fonts)
+    v.fonts = 0 as Ptr
+    v.n = 0
+    v.cap = 0
+    v.header = hub_header_create(0 as U16, 0 as U32)
+    *(h as *GuiFontSet) = v
+    ptr_free(h)
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 五、走链（唯一的查字形处）与两只读口
+# ----------------------------------------------------------------
+
+# 按链序找 cp：命中就把记录抄进 out 并回档号；全链不命中回 -1 且 out 一字未动
+# （hub_font_glyph 未命中时不写，所以「不写」是从下层继承的，不是本层新立的规矩）。
+# 首中即止，不挑「最合适的档」——两处选档各判一遍，第二遍一定漂
+fn fs_walk(h: Ptr, cp: I32, out: Ptr) -> I32:
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    let i: I32 = 0
+    loop:
+        when i >= v.n:
+            break
+        let f: HubFont = *(ptr_read_ptr(ptr_add(v.fonts, i * FS_SLOT_SIZE)) as *HubFont)
+        when hub_font_glyph(f, cp, out) != 0:
+            return i
+        i = i + 1
+    return -1
+
+# 第几档覆盖这个码点：≥0 档号（0 = 主字体自己就覆盖）/ -251 全链不覆盖 / -254 坏参。
+# **不记账**（判断⑤）：探针是问「有没有」，问了不算缺 —— 于是同一句「这个字有没有」
+# 从 slot 走和从 pick 走，遥测读数不一样；这不是坑，是分工：slot 给判断，pick 给账
+fn gui_fontset_slot(h: Ptr, cp: I32) -> I32:
+    when gui_fontset_is(h) == 0:
+        return TEXT_ERR_ARG
+    when fs_cp_ok(cp) == 0:
+        return TEXT_ERR_ARG
+    let gi: HubGlyphInfo = HubGlyphInfo {
+        x: 0 as U16, y: 0 as U16, w: 0 as U16, h: 0 as U16,
+        advance: 0 as U8, bearing_y: 0 as I8, reserved0: 0 as U8, reserved1: 0 as U8
+    }
+    let slot: I32 = fs_walk(h, cp, gi as Ptr)
+    when slot < 0:
+        return TEXT_ERR_NOGLYPH
+    return slot
+
+# 取字形几何 —— hub_font_glyph 的**链式同位读口**（签名同形，渲染方换链不改调用点）。
+# 链上真有用它；否则用调用方**显式登记**的占位；两者都没有回空指针。
+# 占位算命中（画得出），但不算覆盖（slot/pick 报 -251）：这是本层最要紧的一条分界
+fn gui_fontset_glyph(h: Ptr, cp: I32, out: Ptr) -> Ptr:
+    when gui_fontset_is(h) == 0 || out == 0:
+        return 0 as Ptr
+    when fs_cp_ok(cp) == 0:
+        return 0 as Ptr
+    let slot: I32 = fs_walk(h, cp, out)
+    when slot >= 0:
+        return out
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    when v.ph_slot < 0:
+        return 0 as Ptr
+    let f: HubFont = *(ptr_read_ptr(ptr_add(v.fonts, v.ph_slot * FS_SLOT_SIZE)) as *HubFont)
+    return hub_font_glyph(f, v.ph_cp, out)
+
+# 查字形 + 记档（唯一动遥测的地方）：回 0 主字体命中 / -251 全链不命中（out 与 *out_slot 一字不动）。
+# 「主字体命中」与「一切正常」在这里**不是**同一个值：覆盖率塌陷时 fb_hit 一路涨而返回值全绿，
+# 只有档号能把它照出来
+fn gui_fontset_pick(h: Ptr, cp: I32, out: Ptr, out_slot: Ptr) -> I32:
+    when gui_fontset_is(h) == 0 || out == 0 || out_slot == 0:
+        return TEXT_ERR_ARG
+    when fs_cp_ok(cp) == 0:
+        return TEXT_ERR_ARG
+    let slot: I32 = fs_walk(h, cp, out)
+    when slot < 0:
+        let v: GuiFontSet = *(h as *GuiFontSet)
+        v.missed = v.missed + 1
+        *(h as *GuiFontSet) = v
+        return TEXT_ERR_NOGLYPH
+    let w: GuiFontSet = *(h as *GuiFontSet)
+    w.fb_hit = w.fb_hit + slot
+    *(h as *GuiFontSet) = w
+    *(out_slot as *I32) = slot
+    return GUI_ERR_OK
+
+# 前进量。只有真覆盖才回宽度 —— 占位不参与测量，否则「按占位算宽」会让一行
+# 明明全是方块的字看起来正好放得下。负码原样透传（-251 缺字 / -254 坏参），
+# 压成一个码就是本层自己制造了一次「二义读码」
+fn gui_fontset_advance(h: Ptr, cp: I32) -> I32:
+    let gi: HubGlyphInfo = HubGlyphInfo {
+        x: 0 as U16, y: 0 as U16, w: 0 as U16, h: 0 as U16,
+        advance: 0 as U8, bearing_y: 0 as I8, reserved0: 0 as U8, reserved1: 0 as U8
+    }
+    # `slot` 是 `gui_fontset_pick` 的 `I32` 出参 → 堆 out 单元（§17.4-4）。
+    # `gi` 是 `HubGlyphInfo` **视图**，按值传即可（下面 `hub_font_rec_advance`
+    # 也是这么用的），不属这一类。
+    let slot_cell: Ptr = ptr_calloc(4, 1)
+    let r: I32 = gui_fontset_pick(h, cp, gi as Ptr, slot_cell)
+    let slot: I32 = ptr_read_i32(slot_cell)
+    ptr_free(slot_cell)
+    when r != GUI_ERR_OK:
+        return r
+    return hub_font_rec_advance(gi as Ptr) as I32
+
+# 量 [from, to) 的宽度。主字体覆盖得了这一段时**整段走 hub_text_measure**（同一只尺）；
+# 只有它报缺字形的那一段才逐码点补量。断点、悬挂、禁则都不在本层重算，
+# 所以这里只回宽度，不回 cps/hang —— 那两个数一旦有两处算法，wrap 与本层就各说一套
+fn gui_fontset_measure(h: Ptr, text: Ptr, from: I32, to: I32) -> I32:
+    when gui_fontset_is(h) == 0 || text == 0:
+        return TEXT_ERR_ARG
+    when from < 0 || to < from:
+        return TEXT_ERR_ARG
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    when v.n <= 0:
+        return TEXT_ERR_NOGLYPH
+    let f0: HubFont = *(ptr_read_ptr(v.fonts) as *HubFont)
+    # `hub_text_measure` 的两个 `I32` 出参 → 堆 out 单元（§17.4-4）
+    let cps_cell: Ptr = ptr_calloc(4, 1)
+    let hang_cell: Ptr = ptr_calloc(4, 1)
+    let w: I32 = hub_text_measure(f0, text, from, to, cps_cell, hang_cell)
+    let cps: I32 = ptr_read_i32(cps_cell)
+    let hang: I32 = ptr_read_i32(hang_cell)
+    ptr_free(cps_cell)
+    ptr_free(hang_cell)
+    when w != TEXT_ERR_NOGLYPH:
+        return w
+    let acc: I32 = 0
+    let p: I32 = from
+    loop:
+        when p >= to:
+            break
+        let cl_cell: Ptr = ptr_calloc(4, 1)
+        let cp: I32 = tw_cp(text, p, to, cl_cell)
+        let cl: I32 = ptr_read_i32(cl_cell)
+        ptr_free(cl_cell)
+        when tw_is_space(cp) == true:
+            p = p + cl
+            continue
+        let gw: I32 = gui_fontset_advance(h, cp)
+        when gw < 0:
+            return gw
+        acc = acc + gw
+        p = p + cl
+    return acc
+
+# ----------------------------------------------------------------
+# 六、显式占位（不画豆腐块的唯一合法路径）
+# ----------------------------------------------------------------
+
+# 登记占位：必须指着链上某一档、且那档里**真有这个码点**。
+# 本层绝不凭空造一个方块 —— 造出来的方块没人给它烘过像素，画出来是空的，
+# 那正是「画豆腐块假装成功」。slot < 0 且 cp == 0 = 撤销占位（此后缺字一律 glyph 回空指针）
+fn gui_fontset_set_placeholder(h: Ptr, slot: I32, cp: I32) -> I32:
+    when gui_fontset_is(h) == 0:
+        return TEXT_ERR_ARG
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    when slot < 0:
+        when cp != 0:
+            return TEXT_ERR_ARG
+        v.ph_slot = -1
+        v.ph_cp = 0
+        *(h as *GuiFontSet) = v
+        return GUI_ERR_OK
+    when slot >= v.n:
+        return TEXT_ERR_ARG
+    when fs_cp_ok(cp) == 0:
+        return TEXT_ERR_ARG
+    let gi: HubGlyphInfo = HubGlyphInfo {
+        x: 0 as U16, y: 0 as U16, w: 0 as U16, h: 0 as U16,
+        advance: 0 as U8, bearing_y: 0 as I8, reserved0: 0 as U8, reserved1: 0 as U8
+    }
+    let f: HubFont = *(ptr_read_ptr(ptr_add(v.fonts, slot * FS_SLOT_SIZE)) as *HubFont)
+    when hub_font_glyph(f, cp, gi as Ptr) == 0:
+        return TEXT_ERR_NOGLYPH
+    v.ph_slot = slot
+    v.ph_cp = cp
+    *(h as *GuiFontSet) = v
+    return GUI_ERR_OK
+
+# 占位的前进量（纯读口：不记账、不改链）。未登记或占位字形已不在，回 -1
+fn gui_fontset_placeholder_advance(h: Ptr) -> I32:
+    when gui_fontset_is(h) == 0:
+        return -1
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    when v.ph_slot < 0:
+        return -1
+    let gi: HubGlyphInfo = HubGlyphInfo {
+        x: 0 as U16, y: 0 as U16, w: 0 as U16, h: 0 as U16,
+        advance: 0 as U8, bearing_y: 0 as I8, reserved0: 0 as U8, reserved1: 0 as U8
+    }
+    let f: HubFont = *(ptr_read_ptr(ptr_add(v.fonts, v.ph_slot * FS_SLOT_SIZE)) as *HubFont)
+    when hub_font_glyph(f, v.ph_cp, gi as Ptr) == 0:
+        return -1
+    return hub_font_rec_advance(gi as Ptr) as I32
+
+# ----------------------------------------------------------------
+# 七、审计：这段文本是主字体自己承担的吗（-252 的唯一产地）
+# ----------------------------------------------------------------
+#
+# settle 回答一个 GUI 侧每天都要问、而单层字体永远答不出的问题：
+# **这段文本的宽度，有多少是主字体给的，有多少是回退补出来的。**
+# 它的结论决定这一页要不要为回退链付钱（多一档字体就多一次走链），
+# 也决定 CI 能不能钉住「主字体必须自足」这条交付要求。
+#
+# 三条口径与前面的层刻意不同，都写在明处：
+# 1) **报告总是写满**（除 -254）。行盒是画图的材料，半张比没有更坏；
+#    报告是结论文本，「被拒的串里缺哪三个码点」正是拿到手就要看的东西。
+# 2) **不改遥测**（判断⑤）。审计走 fs_walk，绕开 pick 的计数器 ——
+#    否则每查一次覆盖率，missed 就自己涨一格，那个数再也读不得。
+# 3) **占位算不算自足**：不算。SR_MISS 记的是「全链不覆盖」，占位只补像素不补覆盖，
+#    所以带占位的文本一律 -251（连「成立」都不成立），不会走到 -252 那一档。
+
+fn fs_sr_set(sr: Ptr, off: I32, v: I32) -> Void:
+    ptr_write_i32(ptr_add(sr, off), v)
+    return
+
+fn gui_fontset_settle(h: Ptr, text: Ptr, out: Ptr) -> I32:
+    when gui_fontset_is(h) == 0 || text == 0 || out == 0:
+        return TEXT_ERR_ARG
+    let v: GuiFontSet = *(h as *GuiFontSet)
+    when v.n <= 0:
+        return TEXT_ERR_ARG
+    let n_text: I32 = hub_strlen(text)
+    let n_cp: I32 = 0
+    let n_pri: I32 = 0
+    let n_fb: I32 = 0
+    let n_miss: I32 = 0
+    let fb_w: I32 = 0
+    let hist: Ptr = ptr_calloc(FS_MAX_SLOTS as U64, 4 as U64)
+    when hist == 0:
+        return GUI_ERR_NOMEM
+    let p: I32 = 0
+    loop:
+        when p >= n_text:
+            break
+        let cl_cell: Ptr = ptr_calloc(4, 1)
+        let cp: I32 = tw_cp(text, p, n_text, cl_cell)
+        let cl: I32 = ptr_read_i32(cl_cell)
+        ptr_free(cl_cell)
+        let gi: HubGlyphInfo = HubGlyphInfo {
+            x: 0 as U16, y: 0 as U16, w: 0 as U16, h: 0 as U16,
+            advance: 0 as U8, bearing_y: 0 as I8, reserved0: 0 as U8, reserved1: 0 as U8
+        }
+        let slot: I32 = fs_walk(h, cp, gi as Ptr)
+        n_cp = n_cp + 1
+        when slot < 0:
+            n_miss = n_miss + 1
+        else:
+            let aw: I32 = hub_font_rec_advance(gi as Ptr) as I32
+            when slot == 0:
+                n_pri = n_pri + 1
+            else:
+                n_fb = n_fb + 1
+                fb_w = fb_w + aw
+                let cell: Ptr = ptr_add(hist, slot * 4)
+                ptr_write_i32(cell, ptr_read_i32(cell) + 1)
+        p = p + cl
+    let top: I32 = -1
+    let best: I32 = 0
+    let i: I32 = 1
+    loop:
+        when i >= v.n:
+            break
+        let cnt: I32 = ptr_read_i32(ptr_add(hist, i * 4))
+        when cnt > best:
+            best = cnt
+            top = i
+        i = i + 1
+    fs_sr_set(out, SR_CP, n_cp)
+    fs_sr_set(out, SR_PRI, n_pri)
+    fs_sr_set(out, SR_FB, n_fb)
+    fs_sr_set(out, SR_MISS, n_miss)
+    fs_sr_set(out, SR_FBW, fb_w)
+    fs_sr_set(out, SR_TOP, top)
+    fs_sr_set(out, SR_R2, 0)
+    fs_sr_set(out, SR_R3, 0)
+    ptr_free(hist)
+    when n_miss > 0:
+        return TEXT_ERR_NOGLYPH
+    when n_fb > 0:
+        return TEXT_ERR_FALLBACK
+    return GUI_ERR_OK

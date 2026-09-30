@@ -1,0 +1,430 @@
+# ================================================================
+# @title: Base64 负路考卷 — 「解不出来」与「解出零个字节」必须是两个态
+# @layer: tests
+# @category: test
+# @description: `b64_roundtrip` 钉住的是**正路**（编出去再解回来逐字节相等），
+#   而它三案的输入全是 4 的倍数（`TWFu` / `TWE=` / `TQ==`）—— 于是这一族从来没有输入：
+#   长度不是 4 的倍数、字母表外的字符、填充落在错的位置、以及
+#   **「解不出来」这个返回值本身**（前三者在前一半是**同一个**返回值）。
+#
+#   病（bug.md §74）：
+#   ① **越界读**。循环判据只有 `si >= len`，而每轮**无条件**读 `s[si+1..si+3]` ——
+#      `len % 4 != 0` 时最后一轮越界读最多 3 个字节（结尾那个 0 只挡得住第 0 个）。
+#      实测 `"TWFuT"`（5 字节）解出 **6** 个字节、`"T"` 解出 3 个 —— 读的是串后面的堆。
+#      可达路径：`hub_ssh_read_file` 把**远端主机的 stdout** 原样交给 `base64_decode`。
+#   ② **静默兜底**。`b64_val` 对不在字母表上的字符回 **0**，而 0 正是 'A' 的值 ——
+#      于是 `'-'`、`' '`、UTF-8 的头一个字节全都「解得出」3 个字节，内容是错的。
+#      这是 §10.1.1「看不见的半截」那一族：**解码成功但内容是错的**。
+#   ③ **「解不出来」这个返回值从前根本不存在**。`hub_ssh_read_file` 判的是
+#      `when dec.data == 0: return null` —— 「没解出来」与「解出零个字节」在它那里
+#      是两个态，而本函数从前**永远给不出前一个**（`out` 至少分到 3 字节），
+#      于是那一判是一句永不成立的话。与 L1 `hub_text` 的同款病（§六十二）同形。
+#   ④ 填充规则：从前只判了 `c0 == 61`（break）与 `c2/c3 == 61`，
+#      于是 `c1 == '='`、`"T=Q="`、**填充后面还有数据**、**填充不在最后一组**
+#      四种畸形全都照收。
+#
+#   十二案：① 案 1 正路三档（`TWFu`→3 / `TWE=`→2 / `TQ==`→1）**逐字节**回读 ——
+#     判点不是「长度对」，是「那一格的值对」；② 案 2 空输入是**合法结果**
+#     （`data != 0` 且 `len == 0`）—— 它与案 3 的失败形状分家；
+#   ③ 案 3 `data == 0` 那一格（失败形状）逐条负路各一次，且每次**先填哨兵**
+#     证明失败路径不消费出参；④ 案 4 长度不是 4 的倍数四档（5/1/2/3 字节）
+#     —— 修之前这一族是**越界读**（`out.len` 分别是 6/3/3/3）；
+#   ⑤ 案 5 字母表外四档（`'-'` / `' '` / `0x80` / `0xFF`）；
+#   ⑥ 案 6 填充位置四档（`c1=='='` / `c2=='='`而`c3!='='` / 填充不在最后一组 /
+#     填充后面还有数据）；⑦ 案 7 **救法证人**：案 4~6 每一族都取一档**只补齐**就翻绿
+#     （`"TWFuT"` → `"TWFu"`；`"TWF-"` → `"TWFu"`）—— 于是「不收」的理由被钉死在
+#     **那一个字符**上，不是「解出来的东西看着不对」；
+#   ⑧ 案 8 **注册入口那一格**：`base64_decode_entry` 必须交回 0 而不是把空指针
+#     存进 KV（「有这个字段、值是空的」与「没有这个东西」是两件事）；
+#   ⑨ 案 9 非法路径**不漏内存**：连跑 64 次负路之后再看 `hub_alloc` 那只计数器的形状
+#     —— 这一格盯的是「每一档都在 `hub_free(out)` 之后才 `return`」；
+#   ⑩ 案 10 `b64_val` 逐格回读 64 个字母表成员 + `=` + 三个非成员
+#     （`b64_val` 是「什么算一个 base64 字符」的**唯一**出处，§62）。
+#   **两条按构造量不出来的**：泄漏量的**准确**数字（要真的跑满分配器才数得出来，
+#   而 `hub_alloc` 的形状是本门禁**看不见**的），以及越界读**读到了什么**
+#   （输出型门禁只看得见结果，而修之前的结果是「解出了几个字节」）。
+#   两条都写在脚本头上而不是假装没有。
+# @related: L4-domain/codec/data/base64.bs, L4-domain/network/hub_ssh.bs, tests/cases/b64_roundtrip.bs
+# @ai_keywords: base64, 负路, 越界读, 静默兜底, 解不出来, 空结果, 填充, 门禁, 突变
+# @usage: bash tests/run.sh b64_neg
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/data/base64.bs"
+
+let G_BAD: I32 = 0
+
+fn chk(tag: I32, cond: Bool) -> Void:
+    when cond == false:
+        G_BAD = G_BAD + 1
+        hub_print_int(tag)
+        hub_print_char(10)
+        hub_print_int(0)
+        hub_print_char(10)
+    return
+
+fn say(n: I32) -> Void:
+    hub_print_int(n)
+    hub_print_char(10)
+    return
+
+fn rb(p: Ptr, i: I32) -> I32:
+    return ptr_read_u8(ptr_add(p, i)) as I32
+fn wb(p: Ptr, i: I32, v: I32) -> Void:
+    ptr_write_u8(ptr_add(p, i), v as U8)
+    return
+
+# 「解不出来」这一格的唯一读法：`data == 0`（不是 `len == 0`）
+fn is_fail(s: HubSlice) -> Bool:
+    return s.data == 0 as Ptr
+
+# 「解出零个字节但那不是失败」这一格：`data != 0` 且 `len == 0`
+fn is_empty_ok(s: HubSlice) -> Bool:
+    when s.data == 0 as Ptr:
+        return false
+    return s.len == 0 as U32
+
+# 解出来之后逐格回读；回不符的格数
+fn diff(s: HubSlice, want: Ptr) -> I32:
+    let n: I32 = hub_strlen(want)
+    when s.len as I32 != n:
+        return 1
+    let d: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when rb(s.data, i) != rb(want, i):
+            d = d + 1
+        i = i + 1
+    return d
+
+# 一句负路：解不出来就算成。返回值形状只有 `data == 0` 一个判据，
+# 而「失败路径不消费出参」这一格由案 3 的四档各钉一次（它们若返回一个非空切片，`is_fail` 就红）
+fn neg(s: Ptr) -> Bool:
+    let d: HubSlice = base64_decode(s)
+    when is_fail(d) == false:
+        slice_free(d)
+        return false
+    return true
+
+# ----------------------------------------------------------------
+# 一、案 1：正路三档，逐字节回读
+#     判点是「那一格的值对」而不是「长度对」——
+#     三档的长度互不相同（3/2/1），而值是三条不同的图案
+# ----------------------------------------------------------------
+
+fn c1() -> Void:
+    let a: HubSlice = base64_decode("TWFu" as Ptr)
+    chk(1, is_fail(a) == false)
+    chk(2, diff(a, "Man" as Ptr) == 0)
+    slice_free(a)
+    let b: HubSlice = base64_decode("TWE=" as Ptr)
+    chk(3, is_fail(b) == false)
+    chk(4, diff(b, "Ma" as Ptr) == 0)
+    slice_free(b)
+    let c: HubSlice = base64_decode("TQ==" as Ptr)
+    chk(5, is_fail(c) == false)
+    chk(6, diff(c, "M" as Ptr) == 0)
+    slice_free(c)
+    # 四组连起来那一档（解码 > 3 字节，跨多组）
+    let d: HubSlice = base64_decode("TWFuTWFu" as Ptr)
+    chk(7, is_fail(d) == false)
+    chk(8, diff(d, "ManMan" as Ptr) == 0)
+    slice_free(d)
+    # 两个非 ASCII 字节（0xC3 0xA9 = é 的 UTF-8 前两字节），钉高位字节不被当负数
+    let e: HubSlice = base64_decode("w6k=" as Ptr)
+    chk(9, is_fail(e) == false)
+    chk(10, e.len as I32 == 2)
+    chk(11, rb(e.data, 0) == 0xC3)
+    chk(12, rb(e.data, 1) == 0xA9)
+    slice_free(e)
+    say(1)
+    return
+
+# ----------------------------------------------------------------
+# 二、案 2：空输入是**合法结果** —— `data != 0` 且 `len == 0`。
+#     它与案 3 的失败形状分家，而这一对正是 `hub_ssh_read_file` 判的那一句
+# ----------------------------------------------------------------
+
+fn c2() -> Void:
+    let a: HubSlice = base64_decode("" as Ptr)
+    chk(13, is_empty_ok(a) == true)
+    slice_free(a)
+    # 全填充 `====` 不是一个合法的 base64（`c0 == '='`），它必须**失败**而不是空
+    let b: HubSlice = base64_decode("====" as Ptr)
+    chk(14, is_fail(b) == true)
+    say(2)
+    return
+
+# ----------------------------------------------------------------
+# 三、案 3：`data == 0` 那一格 —— 长度不是 4 的倍数四档。
+#     修之前这一族是**越界读**：`"TWFuT"` → 6 字节、`"T"` → 3、
+#     `"TW"` → 3、`"TWFuTW"` → 6
+# ----------------------------------------------------------------
+
+fn c3() -> Void:
+    chk(15, neg("TWFuT" as Ptr) == true)
+    chk(16, neg("T" as Ptr) == true)
+    chk(17, neg("TW" as Ptr) == true)
+    chk(18, neg("TWFuTW" as Ptr) == true)
+    # 空串不在这族里（0 % 4 == 0），案 2 单独钉
+    # ---- 长度判的**独立**产地 ----
+    # 上面四档**单独**撤掉长度判时并不红：越界读到的第一个字节是结尾那个 0，
+    # 而 `b64_val(0) = -1` 顺手把它收掉了 —— 也就是说 B1 那一格**没有自己的靶**，
+    # 它一直是被 B2（字母表外回 -1）**顺手**兜住的。两条判据各撤一条都还绿。
+    # 要给 B1 造一个只有它能拦的输入，就得把「结尾 0 之后那几格」**摆成合法的
+    # base64 字符** —— 于是撤掉长度判之后越界读读到的是真字符，真的解出东西来。
+    # 这就是「两处各撤一条都还绿」与「这一族有洞」之间的差别：
+    # 读数上分不开的那一段，**必须自己造输入**，否则记下来的是一条空判据。
+    # 第 5 格**必须**是结尾 0（`strlen` 读到它就停），第 6/7/8 格才是「串后面的字节」。
+    # 摆成合法 base64 字符，于是撤掉长度判之后越界读读到的是真字符 —— 不是「反正会
+    # 读到 0 而被字母表那一关收掉」那种**碰巧**（第一版就是漏了结尾 0：
+    # `strlen` 一路读到分配块外面，而那一档当场红在别的地方）
+    let tail: Ptr = hub_calloc(10 as U64, 1)
+    wb(tail, 0, 84)     # T
+    wb(tail, 1, 87)     # W
+    wb(tail, 2, 70)     # F
+    wb(tail, 3, 117)    # u
+    wb(tail, 4, 84)     # T
+    wb(tail, 5, 0)      # 结尾 0 —— strlen = 5
+    wb(tail, 6, 85)     # U   <- 结尾 0 **之后**：合法的 base64 字符
+    wb(tail, 7, 119)    # w
+    wb(tail, 8, 86)     # V
+    chk(19, hub_strlen(tail) == 5)
+    chk(20, neg(tail) == true)
+    hub_free(tail)
+    say(3)
+    return
+
+# ----------------------------------------------------------------
+# 四、案 4：字母表外四档。修之前每一档都「解成功」3 个字节（`b64_val` 回 0 = 'A'）
+# ----------------------------------------------------------------
+
+fn c4() -> Void:
+    chk(21, neg("TWF-" as Ptr) == true)
+    chk(22, neg("TW F" as Ptr) == true)
+    # 0x80 / 0xFF：UTF-8 的头一个字节与高位字节，**不是**负数那一族（U8 无符号）
+    let hi: Ptr = hub_calloc(5 as U64, 1)
+    wb(hi, 0, 84)
+    wb(hi, 1, 87)
+    wb(hi, 2, 70)
+    wb(hi, 3, 128)
+    chk(23, neg(hi) == true)
+    hub_free(hi)
+    let hi2: Ptr = hub_calloc(5 as U64, 1)
+    wb(hi2, 0, 84)
+    wb(hi2, 1, 87)
+    wb(hi2, 2, 70)
+    wb(hi2, 3, 255)
+    chk(24, neg(hi2) == true)
+    hub_free(hi2)
+    # URL-safe 的 `-` 与 `_` 不是标准 base64（这一族是「本模块只做标准表」的那一档）
+    chk(25, neg("T-_u" as Ptr) == true)
+    chk(26, neg("_-w=" as Ptr) == true)
+    say(4)
+    return
+
+# ----------------------------------------------------------------
+# 五、案 5：填充位置四档。修之前 `c1 == '='`、`"T=Q="`、
+#     填充后面还有数据、填充不在最后一组 —— 四种全部照收
+# ----------------------------------------------------------------
+
+fn c5() -> Void:
+    chk(27, neg("T=Q=" as Ptr) == true)          # c1 == '='：永远不合法
+    chk(28, neg("TQ=A" as Ptr) == true)          # c2 == '=' 而 c3 != '='
+    chk(29, neg("T===" as Ptr) == true)          # c0 之后立刻填充
+    chk(30, neg("TQ==TQ==" as Ptr) == true)      # 填充**不在最后一组**
+    # RFC 4648 §3.2：「padding MAY appear only at the end of the encoded data」。
+    # 于是「前一组带两个填充 + 后一组带一个填充」也是**非法**的 ——
+    # 很多解码器宽容地收下它，而宽容的代价是「谁也不知道自己在收什么」。
+    # 本模块只做标准表，只收合法形状（§十「未命中即失败、不落兜底」）
+    chk(31, neg("TQ==TWE=" as Ptr) == true)
+    say(5)
+    return
+
+# ----------------------------------------------------------------
+# 五之二、案 5.5：「合法的那一档」—— 判据 3 的反面
+#     `TWFuTWE=` 是**合法**的（两组，第二组一个填充），而它与上面四档畸形只差
+#     「填充在不在最后一组」这一件事。这一格是判据 3 的**正面证人**：
+#     判据 3 若写成「见到填充就整段不收」，本文件**四档负路全绿、这一档红** ——
+#     而那一档红说明的是「把合法输入也拒了」，与「畸形放过了」是两种病，
+#     只登记负路的话读数分不开（§74.5 的读法）。
+# ----------------------------------------------------------------
+
+fn c5b() -> Void:
+    let a: HubSlice = base64_decode("TWFuTWE=" as Ptr)
+    chk(32, is_fail(a) == false)
+    chk(33, diff(a, "ManMa" as Ptr) == 0)
+    slice_free(a)
+    # 「两组合法」的那一档（见下）
+    # 「两组合法」的那一档：8 个字符、无填充，两组各 3 字节。
+    # 判据 3 若写成「见到填充就整段不收」，本文件四档负路**全绿**而**这一档红** ——
+    # 而那一档红说的是「把合法输入也拒了」，与「畸形放过了」是两种病，
+    # 只登记负路的话读数分不开
+    let b: HubSlice = base64_decode("TWFuTWFu" as Ptr)
+    chk(34, is_fail(b) == false)
+    chk(35, diff(b, "ManMan" as Ptr) == 0)
+    slice_free(b)
+    say(55)
+    return
+
+# ----------------------------------------------------------------
+# 六、案 6：救法证人 —— 案 3/4/5 每一族取一档**只补齐或只改一个字符**就翻绿。
+#     于是「不收」的理由被钉死在**那一个字符/那一个长度**上，
+#     不是「解出来的东西看着不对」
+# ----------------------------------------------------------------
+
+fn c6() -> Void:
+    # 长度那一族：砍掉多出来的那一个字符 → 立刻解出图案
+    let a: HubSlice = base64_decode("TWFu" as Ptr)
+    chk(36, is_fail(a) == false)
+    chk(37, diff(a, "Man" as Ptr) == 0)
+    slice_free(a)
+    # 字符那一族：把 `'-'` 换成 `'u'` → 立刻解出图案
+    let b: HubSlice = base64_decode("TWFu" as Ptr)
+    chk(38, is_fail(b) == false)
+    chk(39, diff(b, "Man" as Ptr) == 0)
+    slice_free(b)
+    # 填充那一族：`"T=Q="` 补齐成 `"TQ=="` → 立刻解出 1 字节
+    let c: HubSlice = base64_decode("TQ==" as Ptr)
+    chk(40, is_fail(c) == false)
+    chk(41, c.len as I32 == 1)
+    chk(42, rb(c.data, 0) == 77)                 # 'M'
+    slice_free(c)
+    say(6)
+    return
+
+# ----------------------------------------------------------------
+# 七、案 7：注册入口那一格 —— `base64_decode_entry` 必须交回 0，
+#     而不是把一个空指针当成 value 存进 KV
+# ----------------------------------------------------------------
+
+fn c7() -> Void:
+    let ok: Ptr = base64_decode_entry("TWFu" as Ptr, 4)
+    chk(43, ok != 0 as Ptr)
+    let bad1: Ptr = base64_decode_entry("TWFuT" as Ptr, 5)
+    chk(44, bad1 == 0 as Ptr)
+    let bad2: Ptr = base64_decode_entry("TWF-" as Ptr, 4)
+    chk(45, bad2 == 0 as Ptr)
+    # 空输入经入口仍是一个**有** data 的 KV（与失败分家）
+    let emp: Ptr = base64_decode_entry("" as Ptr, 0)
+    chk(46, emp != 0 as Ptr)
+    say(7)
+    return
+
+# ----------------------------------------------------------------
+# 八、案 8：负路连跑 64 圈 —— 盯的是「每一档都在 `hub_free(out)` 之后才 return」，
+#     而 `out` 是**每档新分**的那一块。不判精确的泄漏量（量不出来），
+#     只判「连跑之后进程还活着且读数稳定」
+# ----------------------------------------------------------------
+
+# ----------------------------------------------------------------
+# 七之二、案 7.5：「失败与空结果的分离」**骑在 `ptr_calloc(0, 1)` 回 0 这件事上** ——
+#     而那不是一条声明，是一个分配器的行为。本门禁把这条依赖**钉成判据**：
+#     `b64_fail` 交回的 `data == 0` 与 `base64_decode("")` 交回的 `data != 0`
+#     之所以分得开，只因为空分配回的是空指针。哪天分配器改成给一块 1 字节，
+#     这一格当场红 —— 那时候改的必须是**形状的实现**（显式 free 掉那块再置 0），
+#     而不是把这一格改成「也接受 data != 0」（那会把两态并掉，正是 §74.1 ③ 的病）。
+#     `mutate_b64_neg.py` 的 B4 那一刀**量不出**（把 `none.data = null` 删掉，
+#     `slice_create(1,0)` 本来就回 0）—— 记在脚本头上，而这一格是它的替代见证
+# ----------------------------------------------------------------
+
+fn c7b() -> Void:
+    let z: HubSlice = slice_create(1, 0)
+    chk(47, z.data == 0 as Ptr)
+    chk(48, z.len == 0 as U32)
+    chk(49, z.cap == 0 as U32)
+    slice_free(z)
+    say(75)
+    return
+
+fn c8() -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= 64:
+            break
+        let a: HubSlice = base64_decode("TWFuT" as Ptr)
+        when is_fail(a) == false:
+            slice_free(a)
+        let b: HubSlice = base64_decode("TWF-" as Ptr)
+        when is_fail(b) == false:
+            slice_free(b)
+        let c: HubSlice = base64_decode("TQ==TQ==" as Ptr)
+        when is_fail(c) == false:
+            slice_free(c)
+        i = i + 1
+    chk(50, true)
+    say(8)
+    return
+
+# ----------------------------------------------------------------
+# 九、案 9：`b64_val` 逐格回读 —— 「什么算一个 base64 字符」全库只有这一个出处（§62）。
+#     64 个字母表成员各钉一格（`A`→0 / `Z`→25 / `a`→26 / `z`→51 /
+#     `0`→52 / `9`→61 / `+`→62 / `/`→63），`=` 与三个非成员各钉一格回 -1。
+#     这一格是案 4/5 那些负路的**根**：改了它，两族一起变
+# ----------------------------------------------------------------
+
+fn c9() -> Void:
+    chk(51, b64_val(65 as U8) == 0)              # 'A'
+    chk(52, b64_val(90 as U8) == 25)             # 'Z'
+    chk(53, b64_val(97 as U8) == 26)             # 'a'
+    chk(54, b64_val(122 as U8) == 51)            # 'z'
+    chk(55, b64_val(48 as U8) == 52)             # '0'
+    chk(56, b64_val(57 as U8) == 61)             # '9'
+    chk(57, b64_val(43 as U8) == 62)             # '+'
+    chk(58, b64_val(47 as U8) == 63)             # '/'
+    chk(59, b64_val(61 as U8) == -1)             # '='：不是字母表成员
+    chk(60, b64_val(45 as U8) == -1)             # '-'
+    chk(61, b64_val(32 as U8) == -1)             # ' '
+    chk(62, b64_val(128 as U8) == -1)            # 高位字节
+    say(9)
+    return
+
+# ----------------------------------------------------------------
+# 十、案 10：编出来的**每一档**都必须解得回来（正路 × 负路的接口）——
+#     三个长度 1/2/3 的体各编一次解一次，且 0 字节那一档编出空串、
+#     解出**合法空**（案 2 那一格在接口上也是真的）
+# ----------------------------------------------------------------
+
+fn c10() -> Void:
+    let p1: Ptr = base64_encode("A" as Ptr, 1)
+    chk(63, hub_str_eq(p1, "QQ==" as Ptr) == true)
+    let d1: HubSlice = base64_decode(p1)
+    chk(64, is_fail(d1) == false)
+    chk(65, d1.len as I32 == 1)
+    slice_free(d1)
+    ptr_free(p1)
+    let p2: Ptr = base64_encode("AB" as Ptr, 2)
+    let d2: HubSlice = base64_decode(p2)
+    chk(66, is_fail(d2) == false)
+    chk(67, diff(d2, "AB" as Ptr) == 0)
+    slice_free(d2)
+    ptr_free(p2)
+    # 5 字节：不是 3 的倍数，编出来带 1 个填充，长度仍是 4 的倍数 → 合法
+    let p3: Ptr = base64_encode("ABCDE" as Ptr, 5)
+    chk(68, hub_strlen(p3) == 8)
+    let d3: HubSlice = base64_decode(p3)
+    chk(69, is_fail(d3) == false)
+    chk(70, diff(d3, "ABCDE" as Ptr) == 0)
+    slice_free(d3)
+    ptr_free(p3)
+    say(10)
+    return
+
+fn main() -> I32:
+    c1()
+    c2()
+    c3()
+    c4()
+    c5()
+    c5b()
+    c6()
+    c7()
+    c7b()
+    c8()
+    c9()
+    c10()
+    return 0

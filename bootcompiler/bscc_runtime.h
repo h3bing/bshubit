@@ -197,7 +197,20 @@ static inline char *_bsa_arena_alloc(unsigned long long size) {
         /* fprintf(stderr, "[ARENA] big alloc size=%zu\n", size); */
     }
     if (_bscc_arena_cur == NULL || (unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < size) {
-        unsigned long long seg = size > BSCC_ARENA_SEG ? (size + sizeof(char *) + 16u) : BSCC_ARENA_SEG;
+        /* 分支阈值必须把**段头**算进去：段头（`*(char**)nb = prev`，8 字节）是
+         * 从这一段里**切出来**的，所以 `seg = BSCC_ARENA_SEG` 时实际可用只有
+         * `BSCC_ARENA_SEG - 8`。
+         *
+         * 原条件是 `size > BSCC_ARENA_SEG`，对 `size ∈ (SEG-8, SEG]`（也就是
+         * **正好 16 MiB** 这个最常见的「按 2 的幂翻倍」落点）判成「16MB 段装得下」，
+         * 紧接着的自检 `end - cur < size` 必然成立 → abort。
+         * 症状：`ptr_alloc(16MiB)` 必炸，`Fatal: arena segment too small`、
+         *       exit 134、**一字节输出都没有**，且报错点在分配器内部，
+         *       离真正做这次分配的调用点隔了好几层。
+         * 判据（新）：段要能装下 `size` **加上**段头，就用大段。
+         */
+        unsigned long long need = size + sizeof(char *) + 16u;
+        unsigned long long seg = need > BSCC_ARENA_SEG ? need : BSCC_ARENA_SEG;
         char *nb = (char*)malloc(seg);
         if (!nb) { fprintf(stderr, "Fatal: arena OOM (%zu bytes)\n", size); abort(); }
         *(char **)nb = _bscc_arena_head;                /* 段头存 prev 链 */
@@ -209,7 +222,13 @@ static inline char *_bsa_arena_alloc(unsigned long long size) {
         /* fprintf(stderr, "[ARENA] new segment #%d seg=%zu total=%lluMB\n",
                 _bscc_arena_segs, seg, _bscc_arena_total / (1024u*1024u)); */
         if ((unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < size) {
-            fprintf(stderr, "Fatal: arena segment too small\n"); abort();
+            fprintf(stderr,
+                "Fatal: arena segment too small: size=%llu seg=%llu avail=%llu "
+                "hdr=%zu BSCC_ARENA_SEG=%u\n",
+                size, (unsigned long long)seg,
+                (unsigned long long)(_bscc_arena_end - _bscc_arena_cur),
+                sizeof(char *), (unsigned)(BSCC_ARENA_SEG));
+            abort();
         }
     }
     char *p = _bscc_arena_cur;
@@ -218,11 +237,49 @@ static inline char *_bsa_arena_alloc(unsigned long long size) {
 }
 
 /* 内部分配器：arena 模式取 arena，否则取真 malloc */
+
+/* 单次分配上限。与 hub_alloc 原有策略（1GB）一致；hub_readfile 自身另限 64MB，
+ * 编译器自己也没有一次要 1GB 以上的缓冲。留在这里而不是只留在 hub_alloc，
+ * 是因为 `_bsa_alloc` 是**所有**分配路径的唯一收口（hub_alloc / hub_calloc /
+ * hub_realloc / hub_from_cstr / hub_str_dup / hub_concat / hub_format /
+ * hub_getenv / hub_readline / hub_readfile 都经过它）。 */
+#define HUB_ALLOC_MAX (1024ULL*1024ULL*1024ULL)
+
+/* `size` 是 `unsigned long long`，所以**任何负的 I32/I64 都以接近 2^64 的值进来**。
+ * 这不是理论问题：`_bsa_arena_alloc` 的 16 字节对齐
+ *   `size = (size + 15) & ~15`
+ * 对 `size ∈ [2^64-15, 2^64-1]` 回绕成 0（被 `if (size==0) size=16` 吞掉，看起来
+ * 正常），但 `size = 2^64-16` 这类值**原样穿过对齐**，接着
+ *   `seg = size + sizeof(char*) + 16`  →  回绕成 8
+ * 于是 `malloc(8)` 成功、`cur == end`，那句自检
+ *   `if (end - cur < size) "arena segment too small"`
+ * 才炸 —— 报错点在**分配器里**，离真正把负长度算出来的调用点隔了好几层，
+ * 症状是 exit 134 且**一个字节的输出都没有**。
+ * 真正的 bug 在调用方（把负的 count/size 传了进来），这里只负责**不装作成功**：
+ * 原实现把一个 2^64-16 字节的请求压成 8 字节的段，等于默默返回一块 8 字节的
+ * 内存给一个要 2^64 字节的调用方 —— 紧接着的 memcpy 才是真正的段错误。 */
 static inline char *_bsa_alloc(unsigned long long size) {
+    if (size > HUB_ALLOC_MAX) {
+        fprintf(stderr,
+            "Fatal: implausible alloc size=%llu (0x%llx) bytes, cap=%llu\n"
+            "  ↑ 负长度当 size_t 传进来了（I32 越界/下溢/相减出错）；\n"
+            "    真正的 bug 在调用方，abort 只是最后一道闸。\n",
+            size, size, (unsigned long long)HUB_ALLOC_MAX);
+        abort();
+    }
     if (_bscc_arena_mode) return _bsa_arena_alloc(size);
     return malloc(size ? size : 1);
 }
+/* `count * size` 必须查溢出：两个都合法（各自 ≤ 1GB）而乘积回绕的组合，
+ * 会把 `ptr_calloc(负数, 4)` 这种错误变成一次「成功」的 8 字节分配。 */
 static inline char *_bsa_calloc(unsigned long long count, unsigned long long size) {
+    if (size != 0 && count > (~0ULL) / size) {
+        fprintf(stderr,
+            "Fatal: calloc overflow count=%llu size=%llu product=0x%llx\n"
+            "  ↑ 负 count 当 size_t 传进来了。\n",
+            count, size, count * size);
+        abort();
+    }
     unsigned long long n = count * size;
     char *p = _bsa_alloc(n ? n : 1);
     if (p) memset(p, 0, n ? n : 1);
@@ -2148,6 +2205,56 @@ static inline I32 hub_tcc_compile_string(Ptr s, const char* buf) {
 
 static inline I32 hub_tcc_output_file(Ptr s, const char* filename) {
     return tcc_output_file((TCCState*)s, filename);
+}
+
+/* 把 libtcc 的 API 按**符号**登记进一个 TCCState。
+ *
+ * 为什么必须有它（bug.md §78.1）：宿主是用 `-ltcc` **静态**链接 libtcc 的，
+ * 而产物二进制（bin/bshost / bin/bscc）都被 strip 过 —— 动态符号表里一个
+ * tcc_* 都没有（实测 `nm -D bin/bshost | grep -c tcc` = 0）。于是当**被编译的
+ * 那个程序自己**调用 libtcc（也就是本文件里这一族 `hub_tcc_*`）时：
+ *   - libtcc 自己的 relocate 用 dlsym 找不到 `tcc_new`；
+ *   - `tcc_add_file(libtcc.a)` 也救不了：静态归档只按「当前未解引用符号」拉取成员，
+ *     而这里要解的**正是 libtcc 自己的 API**，属于自引用，拉不出成员。
+ * 症状是任何调用 `hub_tcc_*` 的 BS 程序在 MEMORY（JIT）模式下立刻死：
+ * `tcc: error: undefined symbol 'tcc_new'`（`tests/cases/pipe_exe_tool.bs` 与
+ * `compile_pipe_drv.bs` 两张门禁就是因此 exit 1）。
+ *
+ * 登记**宿主自己那份**的地址，顺带消掉「进程里两份 libtcc」这件更糟的事：
+ * 全进程只有一份 libtcc 状态。
+ *
+ * 只登记这 **12** 个：把本文件里**裸调用**的 libtcc 函数全部登记，即
+ * `grep -oE "(^|[^a-zA-Z0-9_])tcc_[a-z_]+\(" bscc_runtime.h | grep -oE "tcc_[a-z_]+" | sort -u`
+ * 出来的那一打（**排除** `hub_tcc_*` 那一族包装 —— 那是子串匹配的假阳性）。
+ * 每一项都对着 `/usr/include/libtcc.h` 核过「有没有这个名字」。
+ * `hub_tcc_call_main` / `hub_tcc_call_entry` **不在内** ——
+ * 它们名字里带 "tcc_" 容易被当成 libtcc API，其实是纯 BS 侧助手（直接调函数指针），
+ * libtcc.h 里根本没有这两个（§78.3）。
+ *
+ * 幂等：重复调用只是把同一个地址再登记一遍，libtcc 允许。
+ * 在 `BSCC_NO_JIT` 下不存在（TCCState 与 libtcc API 都没有）。 */
+static inline void hub_tcc_register_api(Ptr s) {
+    TCCState *st = (TCCState*)s;
+    if (!st) return;
+    tcc_add_symbol(st, "tcc_new", (void*)tcc_new);
+    tcc_add_symbol(st, "tcc_delete", (void*)tcc_delete);
+    tcc_add_symbol(st, "tcc_set_output_type", (void*)tcc_set_output_type);
+    tcc_add_symbol(st, "tcc_set_options", (void*)tcc_set_options);
+    tcc_add_symbol(st, "tcc_add_include_path", (void*)tcc_add_include_path);
+    tcc_add_symbol(st, "tcc_compile_string", (void*)tcc_compile_string);
+    tcc_add_symbol(st, "tcc_relocate", (void*)tcc_relocate);
+    tcc_add_symbol(st, "tcc_get_symbol", (void*)tcc_get_symbol);
+    tcc_add_symbol(st, "tcc_output_file", (void*)tcc_output_file);
+    tcc_add_symbol(st, "tcc_add_file", (void*)tcc_add_file);
+    tcc_add_symbol(st, "tcc_add_library", (void*)tcc_add_library);
+    /* tcc_add_symbol **自己**也要登记 —— 漏了它 symptoms 会退化成
+     * `tcc: error: undefined symbol 'tcc_add_symbol'`：被编译的程序里
+     * hub_tcc_register_api 这个 static inline 会被展开，于是它引用的
+     * tcc_add_symbol 成了该程序的一个未解引用符号。
+     * 这一条是**加了上面那个函数之后**才暴露出来的第二层
+     * —— 修一层往往只是把「undefined」换成下一个 undefined，
+     * 直到把这一族符号**穷举**登记完（§78.5）。 */
+    tcc_add_symbol(st, "tcc_add_symbol", (void*)tcc_add_symbol);
 }
 
 #endif /* BSCC_NO_JIT */

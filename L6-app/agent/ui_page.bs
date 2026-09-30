@@ -1,0 +1,592 @@
+# ================================================================
+# @title: UiPage — 服务端页面栈与 A2UI 帧装配（agent_show 的落点）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 会话下的页是一等对象：一次 show = 查模板 → 判填充 → 建树 → 硬校验 → 拼帧外壳 → 交 render_pipe("a2ui") → 压栈；页标识由服务端分配（"<tpl>@<seq>"），客户端只原样带回；帧文本即页面真相（不另存控件对象）；栈深超上限强制关最旧一页；"等不等用户输入"从帧文本里的 "x":{ 判定，不额外记一份状态
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs, L5-pipe/render_pipe.bs, ui_template.bs, session.bs
+# @ai_keywords: hub, agent, a2ui, 页面栈, 帧, page, revision, ui/event, 服务端裁决
+# @usage: agent_show(session, "login", fills, out) → out 里是帧文本；ui_page_top(session) 取当前页
+# @complexity: medium
+# ================================================================
+#
+# 四条判断（写在这里，因为它决定后面几层能不能偷懒）：
+#
+# 1) **页面栈归服务端**。客户端手里只有一个 page_id 字符串，改不了也造不出新页；
+#    「谁掌握界面状态」这个问题一旦答错，回传事件就没有可核对的出处。
+# 2) **帧文本即页面真相**。UiPage 存的是渲染后的字节，不是解开的控件树——
+#    存两份（树 + 文本）就有两份真相，revision 与实发内容会对不上。
+# 3) **跨轮存活的对象一律走真堆**。arena 每轮 hub_arena_reset 即回收，
+#    页面活过一轮，故页格、page_id、帧文本全部 tool_heap_*/hub_heap_dup，
+#    回收配对 hub_heap_free（ptr_free 在 arena 模式下是 no-op，白漏）。
+# 4) **waits 从帧里判，不从调用方要旗标**。客户端点回来的事件必须落在一个
+#    「还在等人」的页上；这一位如果由 show 的调用者随手填，就等于把裁决交回提示词。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L5-pipe/render_pipe.bs"
+import "ui_template.bs"
+import "session.bs"
+
+# ----------------------------------------------------------------
+# 一、上限与专属码（-231～-237 已由 ui_template 登记，本层只加页面栈这一条）
+# ----------------------------------------------------------------
+
+const A2UI_TREE_MAX = 262144        # 256 KiB：与 gui README §6.3 同一数，超限改「换树 + 分页」而非切帧
+
+# 页面层自己的三个码（-261..-263 是 README §五码表给 UI_ERR_* 留的段，与 TPL/GUI/A2UI 三段互斥）：
+# 三个都是「这一记回传不成立」，但成立与否的理由不同，客户端的下一步也不同
+const UI_ERR_OK      = 0
+const UI_ERR_STALE   = -261         # page_id 不在本会话的栈里：那一页早被换掉或关掉 → 客户端该重取当前页
+const UI_ERR_NOPAGE  = -262         # 参数不齐或出处不在这页的帧上：客户端造了个没发过的节点 id → 丢且记账
+const UI_ERR_BUSY    = -263         # 页在，但它没在等人（waits=0）：第二个回传落在一句已经答过的话上
+const UI_PAGE_STACK_MAX = 16        # 一个会话最多挂几页开放页；超出即关最旧（不静默挤掉）
+const UI_PAGE_DEGRADE_AFTER = 2     # 同一模板累计退回两次即改发纯文本（README §13.4 判断 2）
+# 这里**不设**「栈越限」专属负码：越限的那次 show 是成功的（新页发出去了），
+# 该留的证据是 ui_page_stack_rejects() 这个计数，不是一个假错误码。
+# （-231..-239 整段归 TPL_ERR_*，页面层再占一个 -238 就是两个族共用一个整数）
+
+view UiPage:                                        # HUB_UI_PAGE = 1237
+    header:    HubHeader @ 0
+    page_id:   Ptr @ 32                             # "<tpl>@<seq>"，服务端分配
+    tree:      Ptr @ 40                             # 已渲染的帧文本（Tier-2 真堆）
+    tree_len:  I32 @ 48
+    revision:  U32 @ 52
+    session:   Ptr @ 56                             # 借用：不持有、不释放
+    next:      Ptr @ 64                             # 会话内页面栈，newest 在链头
+    waits:     U8 @ 72                              # 1 = 本页在等一个 ui/event
+    closed:    U8 @ 73
+    reserved:  U16 @ 74
+
+const UI_PAGE_SIZE = 76
+
+# 进程内页面链（newest 在链头）。会话归属靠 session 字段，不另立每会话一条链的表：
+# 页面本就少，一次线性走链换掉「两处登记两处真相」
+let G_UI_PAGES: Ptr = 0 as Ptr
+let G_UI_SEQ: I32 = 0
+let G_UI_STACK_REJECTS: I32 = 0                     # 因栈越限被强制关闭的页数（遥测）
+let G_UI_DEGRADED: I32 = 0                          # 走纯文本降级发出去的次数（遥测）
+let G_UI_EVENT_DROPS: I32 = 0                       # 被丢掉的 ui/event 数（遥测：三种丢法共用一个计数，理由在返回码里）
+let G_UI_LAST_REASON: Ptr = 0 as Ptr               # 最近一次退回的理由原文（Tier-2，re-fill 转述用）
+
+# ----------------------------------------------------------------
+# 二、页标识："<id>@<seq>" 逐字节自拼
+# 不用 hub_concat：它返回 SAL 托管串，而这一格要活过本轮并进真堆，
+# 手动写字节 + 一次 hub_heap_dup 才是配对的寿命
+# ----------------------------------------------------------------
+
+fn ui_page_seq_text(base: Ptr, seq: I32) -> Ptr:
+    when base == 0:
+        return 0 as Ptr
+    let bn: I32 = hub_strlen(base)
+    let digits: I32 = 12                            # "-2147483648" + NUL 的上界
+    let buf: Ptr = ptr_calloc((bn + digits + 2) as U64, 1 as U64)
+    when buf == 0:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= bn:
+            break
+        ptr_write_u8(ptr_add(buf, i), hub_ptr_read_u8(ptr_add(base, i)))
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, i), 64 as U8)         # '@'
+    i = i + 1
+    let num: Ptr = hub_string64(seq as I64)
+    let k: I32 = 0
+    loop:
+        when num == 0 || hub_ptr_read_u8(ptr_add(num, k)) == 0:
+            break
+        ptr_write_u8(ptr_add(buf, i), hub_ptr_read_u8(ptr_add(num, k)))
+        i = i + 1
+        k = k + 1
+    ptr_write_u8(ptr_add(buf, i), 0 as U8)
+    let out: Ptr = hub_heap_dup(buf)
+    ptr_free(buf)
+    return out
+
+# ----------------------------------------------------------------
+# 三、读写与查找（页面栈的唯一入口）
+# ----------------------------------------------------------------
+
+fn ui_page_is(p: Ptr) -> I32:
+    when p == 0:
+        return 0
+    when (*(p as *UiPage)).header.type != HUB_UI_PAGE:
+        return 0
+    return 1
+
+fn ui_page_id(p: Ptr) -> Ptr:
+    when ui_page_is(p) == 0:
+        return 0 as Ptr
+    return (*(p as *UiPage)).page_id
+
+fn ui_page_tree(p: Ptr) -> Ptr:
+    when ui_page_is(p) == 0:
+        return 0 as Ptr
+    return (*(p as *UiPage)).tree
+
+fn ui_page_tree_len(p: Ptr) -> I32:
+    when ui_page_is(p) == 0:
+        return 0
+    return (*(p as *UiPage)).tree_len
+
+fn ui_page_rev(p: Ptr) -> I32:
+    when ui_page_is(p) == 0:
+        return 0
+    return (*(p as *UiPage)).revision as I32
+
+fn ui_page_waits(p: Ptr) -> I32:
+    when ui_page_is(p) == 0:
+        return 0
+    return (*(p as *UiPage)).waits as I32
+
+fn ui_page_open(p: Ptr) -> I32:
+    when ui_page_is(p) == 0:
+        return 0
+    when (*(p as *UiPage)).closed != 0:
+        return 0
+    return 1
+
+fn ui_page_session(p: Ptr) -> Ptr:
+    when ui_page_is(p) == 0:
+        return 0 as Ptr
+    return (*(p as *UiPage)).session
+
+fn ui_page_head() -> Ptr:
+    return G_UI_PAGES
+
+fn ui_page_next(p: Ptr) -> Ptr:
+    when ui_page_is(p) == 0:
+        return 0 as Ptr
+    return (*(p as *UiPage)).next
+
+# 会话内的第 n 个开放页（0 = 链头 = 当前页）；无页返回 0
+fn ui_page_at(session: Ptr, n: I32) -> Ptr:
+    when session == 0:
+        return 0 as Ptr
+    let cur: Ptr = G_UI_PAGES
+    let seen: I32 = 0
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        when ui_page_session(cur) == session && ui_page_open(cur) == 1:
+            when seen == n:
+                return cur
+            seen = seen + 1
+        cur = ui_page_next(cur)
+    return 0 as Ptr
+
+fn ui_page_top(session: Ptr) -> Ptr:
+    return ui_page_at(session, 0)
+
+# 页标识找回归属：客户端只带回一个串，服务端据此定位那一页
+fn ui_page_find(session: Ptr, page_id: Ptr) -> Ptr:
+    when session == 0 || page_id == 0:
+        return 0 as Ptr
+    let cur: Ptr = G_UI_PAGES
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        when ui_page_session(cur) == session && ui_page_open(cur) == 1:
+            when hub_str_eq(ui_page_id(cur), page_id) == true:
+                return cur
+        cur = ui_page_next(cur)
+    return 0 as Ptr
+
+fn ui_page_count(session: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = G_UI_PAGES
+    loop:
+        when cur == 0:
+            return n
+        when ui_page_session(cur) == session && ui_page_open(cur) == 1:
+            n = n + 1
+        cur = ui_page_next(cur)
+    return n
+
+fn ui_page_stack_rejects() -> I32:
+    return G_UI_STACK_REJECTS
+
+fn ui_page_mark_closed(p: Ptr) -> Void:
+    when ui_page_is(p) == 0:
+        return
+    let v: UiPage = *(p as *UiPage)
+    v.closed = 1 as U8
+    v.waits = 0 as U8
+    *(p as *UiPage) = v
+
+# 关掉某会话的全部开放页（会话收尾、换任务时用；不释放内存，释放归 ui_page_free_all）
+fn ui_page_close_session(session: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = G_UI_PAGES
+    loop:
+        when cur == 0:
+            return n
+        when ui_page_session(cur) == session && ui_page_open(cur) == 1:
+            ui_page_mark_closed(cur)
+            n = n + 1
+        cur = ui_page_next(cur)
+    return n
+
+# ----------------------------------------------------------------
+# 四、帧外壳装配（gui README §6.1 的四把钥匙：page / rev / tpl / tree）
+# ----------------------------------------------------------------
+
+fn ui_frame_node(a: Ptr, page_id: Ptr, rev: I32, tpl_present: Ptr, tree: U64) -> U64:
+    let env: U64 = ir_map(a)
+    ui_kv_text(a, env, "page" as Ptr, page_id)
+    ui_kv_handle(a, env, "rev" as Ptr, ir_int(a, rev as I64))
+    ui_kv_text(a, env, "tpl" as Ptr, tpl_present)
+    ui_kv_handle(a, env, "tree" as Ptr, tree)
+    return env
+
+# "x":{ 只可能出现在节点上——字符串值里的引号在 JSON 里必然被转义成 \" ，
+# 所以这一发针既不会把正文里的字当绑定，也不会漏掉真绑了事件的页
+fn ui_frame_waits(frame: Ptr) -> U8:
+    when frame == 0:
+        return 0 as U8
+    when hub_text_find(frame, "\"x\":{" as Ptr) >= 0:
+        return 1 as U8
+    return 0 as U8
+
+# ----------------------------------------------------------------
+# 四之二、收编一页（页面栈唯一的写入点）
+# 模板页与进度页走同一个函数，为的是让三条规矩只有一处落点：
+# 页 id 服务端分配、树文本即页面真相、**waits 从帧里判**。
+# 分两处写迟早有一处把进度页也标成「等人答」，而那一页上永远不会有按钮
+# ----------------------------------------------------------------
+
+# 栈深越限：关最旧的开放页而不是拒绝新页——界面上「新页出不来」比「旧页收起」更难解释
+fn ui_page_trim(session: Ptr) -> Void:
+    loop:
+        when ui_page_count(session) <= UI_PAGE_STACK_MAX:
+            break
+        let old: Ptr = ui_page_at(session, ui_page_count(session) - 1)
+        when old == 0:
+            break
+        ui_page_mark_closed(old)
+        G_UI_STACK_REJECTS = G_UI_STACK_REJECTS + 1
+
+# 页 id 唯一的铸造点：自增一次、拼一次串。模板页与进度页共用同一个序号，
+# 所以两族页面天然不会撞号；谁自己拼「<tpl>@<n>」就是在伪造服务端身份
+fn ui_page_mint(tpl_id: Ptr) -> Ptr:
+    when tpl_id == 0:
+        return 0 as Ptr
+    G_UI_SEQ = G_UI_SEQ + 1
+    return ui_page_seq_text(tpl_id, G_UI_SEQ)
+
+# 三份入参（page_id / present / frame）**一律不接管**：调用方还要把它们写进 out 或就地复用，
+# 收编方只拿自己的那份 Tier-2 副本。越界帧（>256 KiB）在此拒收，页面栈一字不动
+fn ui_page_new(session: Ptr, page_id: Ptr, present: Ptr, frame: Ptr) -> Ptr:
+    when session == 0 || session_is_session(session) == 0:
+        return 0 as Ptr
+    when page_id == 0 || present == 0 || frame == 0:
+        return 0 as Ptr
+    let flen: I32 = hub_strlen(frame)
+    when flen > A2UI_TREE_MAX:
+        return 0 as Ptr
+    let cell: Ptr = tool_heap_zero(UI_PAGE_SIZE)
+    when cell == 0:
+        return 0 as Ptr
+    let v: UiPage = *(cell as *UiPage)
+    v.header = hub_header_create(HUB_UI_PAGE, UI_PAGE_SIZE as U32)
+    v.page_id = hub_heap_dup(page_id)
+    v.tree = hub_heap_dup(frame)
+    v.tree_len = flen
+    v.revision = 1 as U32
+    v.session = session
+    v.next = G_UI_PAGES
+    v.waits = ui_frame_waits(frame)
+    v.closed = 0 as U8
+    v.reserved = 0 as U16
+    *(cell as *UiPage) = v
+    G_UI_PAGES = cell
+    ui_page_trim(session)
+    return cell
+
+# 同页换树：进度条不是新的一页，是同一页的下一帧。revision 只在这里涨，
+# 而「涨了」的条件是树文本真的不同 —— 客户端拿 rev 判要不要重画，
+# 空转的 rev 就是让它白重排一次整棵控件树
+fn ui_page_revise(p: Ptr, frame: Ptr) -> I32:
+    when ui_page_open(p) == 0:
+        return UI_ERR_STALE
+    when frame == 0:
+        return UI_ERR_STALE
+    let flen: I32 = hub_strlen(frame)
+    when flen > A2UI_TREE_MAX:
+        return UI_ERR_STALE
+    let v: UiPage = *(p as *UiPage)
+    hub_heap_free(v.tree)
+    v.tree = hub_heap_dup(frame)
+    v.tree_len = flen
+    v.revision = v.revision + 1 as U32
+    # 换树之后 waits 重判一遍：进度页没有 x，所以它一直是 0；
+    # 但「不占 waits」是这一帧的属性的结论，不是写死的常量
+    v.waits = ui_frame_waits(frame)
+    *(p as *UiPage) = v
+    return UI_ERR_OK
+
+# ----------------------------------------------------------------
+# 五、一次 show：模板 → 树 → 校验 → 帧 → 压栈
+# out 是 8 字节堆 out 单元（总纲 §9.6）；失败即 -23x，页面栈一个字节不动
+# ----------------------------------------------------------------
+
+# 一次 show 的失败路径都要还掉自己领过的东西，所以按「谁配的谁收」写：
+# IR arena = ir_arena_free；page_id/present/入栈那格 = hub_heap_dup 的产物 = hub_heap_free；
+# slot 与其里的 frame 是 render 交回的 Tier-1 切片数据 = ptr_free。
+# 理由单元由外层 ui_page_show 统一回收——八条失败路径各写一遍 free，漏一条就是白漏，
+# 而「谁转述退回理由」这件事也只在一个地方发生（见 ui_page_note_reject）
+fn ui_page_try(session: Ptr, tpl_id: Ptr, fills: Ptr, out: Ptr, reason: Ptr) -> I32:
+    when out == 0:
+        return TPL_ERR_BADFILL
+    *(out as *Ptr) = 0 as Ptr
+    when session == 0 || session_is_session(session) == 0:
+        return TPL_ERR_NOTFOUND
+    when tpl_id == 0:
+        return TPL_ERR_NOTFOUND
+    let tpl: Ptr = ui_tpl_find(tpl_id)
+    when tpl == 0:
+        return TPL_ERR_NOTFOUND
+
+    let rc: I32 = ui_fill_check(tpl, fills, reason)
+    when rc != TPL_ERR_OK:
+        return rc
+
+    let a: Ptr = ir_arena_create(4096)
+    when a == 0:
+        return TPL_ERR_FULL
+    rc = ui_tpl_build(tpl, fills, a)
+    when rc != TPL_ERR_OK:
+        ir_arena_free(a)
+        return rc
+    # 信封在此刻抓取 arena 的根，之后拼的外壳只是 arena 里另起的节点，不动模型
+    let model: Ptr = ir_model_create(a)
+    rc = ui_validate_tree(model, tpl, reason)
+    when rc != TPL_ERR_OK:
+        ir_arena_free(a)
+        return rc
+
+    let page_id: Ptr = ui_page_mint(tpl_id)
+    when page_id == 0:
+        ir_arena_free(a)
+        return TPL_ERR_FULL
+    let present: Ptr = ui_page_seq_text(ui_tpl_id(tpl), ui_tpl_version(tpl))
+    when present == 0:
+        hub_heap_free(page_id)
+        ir_arena_free(a)
+        return TPL_ERR_FULL
+    let env: U64 = ui_frame_node(a, page_id, 1, present, ir_model_root(model))
+    let slot: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    rc = render_pipe_emit(a, env, "a2ui" as Ptr, slot)
+    when rc != RENDER_ERR_OK:
+        ptr_free(slot)
+        hub_heap_free(page_id)
+        hub_heap_free(present)
+        ir_arena_free(a)
+        return TPL_ERR_FULL
+    let frame: Ptr = *(slot as *Ptr)
+    let flen: I32 = hub_strlen(frame)
+    when flen > A2UI_TREE_MAX:
+        ptr_free(frame)
+        ptr_free(slot)
+        hub_heap_free(page_id)
+        hub_heap_free(present)
+        ir_arena_free(a)
+        return TPL_ERR_FULL
+
+    let cell: Ptr = ui_page_new(session, page_id, present, frame)
+    when cell == 0:
+        ptr_free(frame)
+        ptr_free(slot)
+        hub_heap_free(page_id)
+        hub_heap_free(present)
+        ir_arena_free(a)
+        return TPL_ERR_FULL
+    ui_tpl_note_hit(tpl)
+
+    # 页里那份树是 ui_page_new 自己 dup 的，所以这三串原文由本函数收尾：
+    # out 拿走的是又一份副本，调用方释放；page_id 不再「移交给页」
+    *(out as *Ptr) = hub_heap_dup(frame)
+    ptr_free(frame)
+    ptr_free(slot)
+    hub_heap_free(page_id)
+    hub_heap_free(present)
+    ir_arena_free(a)
+    return TPL_ERR_OK
+
+# 退回理由只留一份：re-fill 要转述它、agent_host 要把它渲染进回执（README §13.4 判断 1）。
+# 空理由不覆盖上一份——-231 这类「连模板都没有」的失败没有理由可叙事，
+# 但把上一次的真理由抹成空串，转述方就查不到案发了
+fn ui_page_note_reject(unit: Ptr) -> Void:
+    when unit == 0:
+        return
+    let s: Ptr = *(unit as *Ptr)
+    when s == 0 || hub_strlen(s) == 0:
+        return
+    hub_heap_free(G_UI_LAST_REASON)
+    G_UI_LAST_REASON = hub_heap_dup(s)
+
+fn ui_page_last_reject() -> Ptr:
+    return G_UI_LAST_REASON
+
+# out 是 8 字节堆 out 单元（总纲 §9.6）：成功=帧文本，失败即 -23x 且页面栈一个字节不动
+fn ui_page_show(session: Ptr, tpl_id: Ptr, fills: Ptr, out: Ptr) -> I32:
+    let reason: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    let rc: I32 = ui_page_try(session, tpl_id, fills, out, reason)
+    when rc != TPL_ERR_OK:
+        ui_page_note_reject(reason)
+    ui_reason_free(reason)
+    return rc
+
+# ----------------------------------------------------------------
+# 五之二、纯文本降级：页不建、栈不动，但内容照发（README §13.4 判断 2）
+# 只列「模板声明的 slot + 填充者给的值」，一个字的正文都不加——
+# 降级文本再编一次叙事，就等于把「投影」升格成第二份真相
+# ----------------------------------------------------------------
+
+fn ui_page_puts(s: HubSlice, t: Ptr) -> Void:
+    when t == 0:
+        return
+    let i: I32 = 0
+    loop:
+        when hub_ptr_read_u8(ptr_add(t, i)) == 0:
+            return
+        slice_push(s, ptr_add(t, i))
+        i = i + 1
+
+fn ui_page_degrade_text(tpl: Ptr, fills: Ptr, out: Ptr) -> I32:
+    when tpl == 0 || out == 0:
+        return TPL_ERR_NOTFOUND
+    let s: HubSlice = slice_create(1, 64)
+    let n: I32 = ui_tpl_slot_n(tpl)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let row: Ptr = ui_tpl_slot_at(tpl, i)
+        when row != 0:
+            let sv: UiSlot = *(row as *UiSlot)
+            ui_page_puts(s, sv.name)
+            ui_page_puts(s, ": " as Ptr)
+            ui_page_puts(s, ui_fill_value(fills, sv.name))
+            ui_page_puts(s, "\n" as Ptr)
+        i = i + 1
+    slice_wbyte(s, 0)
+    let txt: Ptr = hub_heap_dup(s.data)
+    ptr_free(s.data)
+    when txt == 0:
+        return TPL_ERR_FULL
+    *(out as *Ptr) = txt
+    G_UI_DEGRADED = G_UI_DEGRADED + 1
+    return TPL_ERR_OK
+
+fn ui_page_degraded_n() -> I32:
+    return G_UI_DEGRADED
+
+# ----------------------------------------------------------------
+# 六、事件回流的落地前提：把一页从「等人」改成「有人答了」
+# 只翻一位状态、不猜语义——语义归 ui/event 的载荷，路由归 page_id + 节点 id
+# ----------------------------------------------------------------
+
+fn ui_page_answered(p: Ptr) -> I32:
+    when ui_page_open(p) == 0:
+        return 0
+    when ui_page_waits(p) == 0:
+        return 0
+    let v: UiPage = *(p as *UiPage)
+    v.waits = 0 as U8
+    *(p as *UiPage) = v
+    return 1
+
+# ----------------------------------------------------------------
+# 六又分之一：ui/event 的落地（§13.5）
+# 认页 → 判 waits → 核出处 → 落一条 role=user → 清 waits。四步全是**裁决**，
+# 没有一步是「渲染」：客户端说什么都不算，算的是这一页是不是还在等、这一格在不在这页上。
+# 三种丢法各有码：把「页早就不在了」和「这页没在等人」并成一个码，
+# 客户端就分不出「该重发当前页」还是「该闭嘴」
+# ----------------------------------------------------------------
+
+fn ui_page_has_node(p: Ptr, node_id: Ptr) -> I32:
+    when node_id == 0:
+        return 0
+    let tree: Ptr = ui_page_tree(p)
+    when tree == 0:
+        return 0
+    let bn: I32 = hub_strlen(node_id)
+    # 找的是帧文本里那段 "i":"<node_id>" —— 页真相就是这串字节（判断 2），
+    # 所以核出处只问字节，不在页上另存一份节点表（那是第二份真相，也给伪造出处留了门）
+    let needle: HubSlice = slice_create(1 as U8, bn + 8)
+    ui_page_puts(needle, "\"i\":\"" as Ptr)
+    ui_page_puts(needle, node_id)
+    ui_page_puts(needle, "\"" as Ptr)
+    let rc: I32 = 0
+    when hub_text_find(tree, needle.data) >= 0:
+        rc = 1
+    slice_free(needle)
+    return rc
+
+fn ui_page_event(session: Ptr, page_id: Ptr, node_id: Ptr, evt: Ptr, value: Ptr) -> I32:
+    when session == 0 || page_id == 0 || node_id == 0 || evt == 0:
+        G_UI_EVENT_DROPS = G_UI_EVENT_DROPS + 1
+        return UI_ERR_NOPAGE
+    let p: Ptr = ui_page_find(session, page_id)
+    when p == 0:
+        G_UI_EVENT_DROPS = G_UI_EVENT_DROPS + 1
+        return UI_ERR_STALE
+    when ui_page_waits(p) == 0:
+        G_UI_EVENT_DROPS = G_UI_EVENT_DROPS + 1
+        return UI_ERR_BUSY
+    when ui_page_has_node(p, node_id) == 0:
+        G_UI_EVENT_DROPS = G_UI_EVENT_DROPS + 1
+        return UI_ERR_NOPAGE
+
+    let log: Ptr = (*(session as *Session)).log
+    when log == 0:
+        G_UI_EVENT_DROPS = G_UI_EVENT_DROPS + 1
+        return UI_ERR_NOPAGE
+    # 正文自带出处（审计要读得懂，不能只靠视图里那一格），事件名与值之间用「：」接
+    let s: HubSlice = slice_create(1 as U8, 64)
+    ui_page_puts(s, "[页面 " as Ptr)
+    ui_page_puts(s, page_id)
+    ui_page_puts(s, " / 出处 " as Ptr)
+    ui_page_puts(s, node_id)
+    ui_page_puts(s, "] " as Ptr)
+    ui_page_puts(s, evt)
+    when value != 0:
+        when hub_strlen(value) > 0:
+            ui_page_puts(s, "：" as Ptr)
+            ui_page_puts(s, value)
+    let node: Ptr = msg_log_push(log, MSG_ROLE_USER, s.data, 0 as Ptr)
+    slice_free(s)
+    when node == 0:
+        G_UI_EVENT_DROPS = G_UI_EVENT_DROPS + 1
+        return UI_ERR_NOPAGE
+    msg_record_set_node_id(node, node_id)
+    ui_page_answered(p)
+    return UI_ERR_OK
+
+fn ui_page_event_drops() -> I32:
+    return G_UI_EVENT_DROPS
+
+# ----------------------------------------------------------------
+# 七、释放整链（进程退出与门禁收尾用；会话归属方只借页，不持页）
+# ----------------------------------------------------------------
+
+fn ui_page_free_all() -> I32:
+    let n: I32 = 0
+    let cur: Ptr = G_UI_PAGES
+    loop:
+        when cur == 0:
+            break
+        let nxt: Ptr = ui_page_next(cur)
+        let v: UiPage = *(cur as *UiPage)
+        hub_heap_free(v.page_id)
+        hub_heap_free(v.tree)
+        hub_heap_free(cur)
+        G_UI_PAGES = nxt
+        n = n + 1
+        cur = nxt
+    return n

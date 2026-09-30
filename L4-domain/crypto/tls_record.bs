@@ -5,7 +5,7 @@
 # @description: 把「对端今天发了 7 个字节」这种事实，变成「有 / 没有一条完整记录」的可重复判决：一块线性缓冲 + 一个写游标，按 5 字节头的长度字段攒记录，攒够才交出去；take 之后把剩下的字节压回头部。握手与应用数据同一套走法（内容类型只是交回去的一个字段），半条记录、多条粘连、握手与 app data 交错都只是缓冲里的字节位置差别
 # @related: core.bs, L1-base/hub_ptr.bs, tls_consts.bs, hub_crerr.bs, hub_tcp_socket.bs
 # @ai_keywords: tls, record, 读环, 分片, 粘包, 16384, L4, crypto
-# @usage: let r: Ptr = hub_rec_new(); loop: hub_rec_pump(r, fd); when hub_rec_take(r, body, cap, &m as Ptr) == 0: 用 m.type/m.version/m.len
+# @usage: let r: Ptr = hub_rec_new(); loop: hub_rec_pump(r, fd); when hub_rec_take(r, body, cap, m as Ptr) == 0: 用 m.type/m.version/m.len
 # @complexity: high
 # ================================================================
 #
@@ -55,8 +55,13 @@ import "L4-domain/crypto/hub_crerr.bs"
 # ----------------------------------------------------------------
 const REC_HDR_LEN = 5              # type(1) + version(2) + length(2)
 const REC_PLAIN_MAX = 16384        # RFC 5246 §6.2.2 的明文上限
-const REC_TAG_MAX = 16             # 本层只有 AES-GCM：密文 = 明文 + 16 字节标签
-const REC_BODY_MAX = (REC_PLAIN_MAX + REC_TAG_MAX)
+const REC_EXP_IV = 8               # TLS 1.2 AES-GCM 的显式 nonce：每条记录的片段都带这 8 字节
+const REC_TAG_MAX = 16             # 本层只有 AES-GCM：标签 16 字节
+const REC_BODY_MAX = (REC_PLAIN_MAX + REC_EXP_IV + REC_TAG_MAX)
+#   ^ 这是**长度字段的最大合法值**，不是「一条记录最多写多少明文」。漏掉显式 nonce 那一笔
+#     （原先是 16384+16=16400）的后果全落在收的一侧：OpenSSL 按顶格 16384 明文发记录，长度字段
+#     就是 16408，本层把每一条这样的记录判成越限 —— 症状不是「连不上」而是「响应头收完了、
+#     正文一条也没有」，见 bug.md §69。发送侧用这一个数时都要减掉显式 IV 与标签，减不出才合法。
 const REC_CAP = (REC_HDR_LEN + 2 * REC_BODY_MAX)
 #   ^ 为什么是「两倍」而不是「一条记录那么大」：take 只有在**拷出载荷**之后才把剩下的字节
 #     压回头部（判据 6），于是一次 pump 之后缓冲里最多是「一条完整记录 + 一条完整记录」，
@@ -252,9 +257,15 @@ fn hub_rec_send(fd: I32, type: I32, ver: I32, p: Ptr, n: I32) -> I32:
         return CR_ERR_ARG
     when n > REC_BODY_MAX:
         return CR_ERR_SIZE                     # 判据 9：一个字节都不许上线
-    let h: I64 = 0
-    hub_rec_whead(&h as Ptr, type, ver, n)
-    let got: I32 = hub_rec_wput(fd, &h as Ptr, REC_HDR_LEN)
+    # 记录头 5 字节写进**局部**。这里必须用 §17.4-4 的**堆 out 单元**：
+    # 栈上 `I64` 的地址在 §7.6a 之后已无拼法（`h as Ptr` 是被 §3.5.2 规则 4
+    # 禁止的整数→指针，给的是值 0 而非地址；E1001 对 `I64` 不响，所以编译零
+    # 诊断、门禁全过，只在运行期往空地址写 5 字节而段错 —— bug.md §92.15）。
+    # 用完即放：头不外传，`hub_rec_wput` 只在上线期间读它。
+    let h_cell: Ptr = ptr_calloc(8, 1)
+    hub_rec_whead(h_cell, type, ver, n)
+    let got: I32 = hub_rec_wput(fd, h_cell, REC_HDR_LEN)
+    ptr_free(h_cell)
     when got != REC_HDR_LEN:
         return CR_ERR_STATE                    # 判据 8
     when n > 0:

@@ -11,7 +11,7 @@ EXP=$(mktemp)
 trap 'rm -f "$MOCK" "$GOT" "$LOG" "$EXP"' EXIT
 
 cat > "$MOCK" <<'PY'
-import json, sys
+import json, socket, struct, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CALL = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
@@ -41,8 +41,40 @@ class H(BaseHTTPRequestHandler):
         if "CHUNK" in json.dumps(req, ensure_ascii=False):
             self.reply_chunked(200, CHUNKED)
             return
+        # 掐流两档与 TLS 门禁**同名同形状**（RSTNOW / RSTBODY）：同一个 socket 事件在两条
+        # 传输行上必须给出同一个码同一句话，两门的 EXP 并排读就是那条口径的凭据（bug.md §71）。
+        if "RSTNOW" in json.dumps(req, ensure_ascii=False):
+            self.abort()
+            return
+        if "RSTBODY" in json.dumps(req, ensure_ascii=False):
+            self.reply_rst(200, 5000, 900)
+            return
         has_tool = any(m.get("role") == "tool" for m in req["messages"])
         self.reply(200, DONE if has_tool else CALL)
+
+    def abort(self):
+        # SO_LINGER(1,0) 之后的 close() 直接掐成 RST：对面下一次 recv 得到 ECONNRESET，
+        # 而不是读到 EOF。明文这一侧本来就是 hub_recv 的负数，等价于超时那一族事件，
+        # 只是门禁等不起 60 秒那一分钟。
+        self.close_connection = True
+        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        try:
+            self.connection.close()
+        except OSError:
+            pass
+
+    def reply_rst(self, code, declared, sent):
+        # 头与一部分体已在对面手里，然后 RST：声明 5000、只写 900。
+        # 那 0.4 秒是让对面先把这 900 字节取进自己的缓冲 —— RST 一到，内核还没交出去的字节
+        # 会被丢掉，那一格读到的就不再是这一族事件了。
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(declared))
+        self.end_headers()
+        self.wfile.write(b"x" * sent)
+        self.wfile.flush()
+        time.sleep(0.4)
+        self.abort()
 
     def reply(self, code, obj):
         body = json.dumps(obj).encode()
@@ -95,6 +127,8 @@ h2 err=0 finish=1 content=[已完成] calls_null=1
 h3 err=-53 diag_has_status=1
 h4 err=-52
 h5 chunked err=0 finish=1 content=[分帧完成] calls_null=1
+h7 err=-53 headless=1 record_blamed=0
+h8 err=-54 broke=1 record_blamed=0
 h6 count=0
 EXP_TEXT
 
@@ -102,7 +136,10 @@ if [ $RC -ne 0 ]; then
     echo "FAIL 驱动退出码 $RC:"; cat "$GOT"; exit 1
 fi
 if diff -u "$EXP" "$GOT" > /dev/null; then
-    echo "agent_http_roundtrip: OK (7/7)"
+    # 9 行 = h1 两行 + h2..h5 + h7 + h8 + h6。h7/h8 是掐流两档，与 https 门的
+    # s12/s13 逐条对齐 —— 「同一个 socket 事件在两条传输行上同一个码同一句话」
+    # 这句话的凭据就是这两门 EXP 并排读（bug.md §71）
+    echo "agent_http_roundtrip: OK (9/9)"
     exit 0
 fi
 echo "FAIL agent_http_roundtrip 输出不一致:"

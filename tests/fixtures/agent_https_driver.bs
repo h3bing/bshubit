@@ -2,7 +2,7 @@
 # @title: agent_https_driver — 「https」传输行的联机驱动
 # @layer: tests
 # @category: test
-# @description: 经 tests/agent_https_roundtrip.sh 起的本地 TLS mock（127.0.0.1，自签 2048 位）跑握手→密封往返→回填→非 2xx→不受信证书→无信任库六条路径；不进 run.sh（门禁必须断网可重放），故放 fixtures 排除在交叉语料外
+# @description: 经 tests/agent_https_roundtrip.sh 起的本地 TLS mock（127.0.0.1，自签 2048 位）跑握手→密封往返→回填→非 2xx→不受信证书→无信任库，再加跨记录的大请求、跨记录的大响应（定长与分帧各一档）与对面发完 close_notify 才收摊那一档，共十三条判线；不进 run.sh（门禁必须断网可重放），故放 fixtures 排除在交叉语料外
 # @related: L6-app/agent/llm/transport_https.bs, L6-app/agent/llm/llm_wire.bs, tests/agent_https_roundtrip.sh
 # @ai_keywords: 测试, https, tls, 握手, 信任库, 证书链, 降级, llm_chat
 # @usage: bash tests/agent_https_roundtrip.sh
@@ -23,11 +23,21 @@ const SECRET: Ptr = "Bearer SUPERSECRET-ONLY-IN-HEADER-9137"
 const GOOD_PORT = 18443
 const OTHER_PORT = 18444
 const DEAD_PORT = 18445
+# 一个不做 TLS 的裸监听：accept 完就把连接掐成 RST —— 握手中途断流那一档的门禁端口
+const RST_PORT = 18446
 
 # 一条 TLS 记录的明文上限（RFC 5246 §6.2.2）。写在这里是**考题用的数**，不是实现里的数 ——
 # 实现若把它当自己的字面量再写一遍，就是「同一条规则两处各说一次」（bug.md §62）。
 const S8_REC_PLAIN_MAX = 16384
 const S8_PAD = 20000
+
+# 收的一侧：响应体大到跨多条 TLS 记录。40000 字节既越过一条记录的明文上限，也越过那只读环
+# 一次能装下的量（REC_CAP = 头 + 两条顶格记录）—— 后者正是这一格要的形状：环比响应小，
+# 就必须「取走一条再收一条」，而不是「一次全装下」。
+# 填充取 26 字母轮转：周期不整除 16384，于是**掉一段、重一段、错位一字节**都会改变任何一个
+# 固定偏移上的字符 —— 常量填充（全 'x'）只对长度敏感，对上述三种错位是瞎的。
+const S9_WANT = 40000
+const S9_PERIOD = 26
 
 fn has(hay: Ptr, needle: Ptr) -> I32:
     when hay == 0:
@@ -50,6 +60,18 @@ fn __s8_pad(log: Ptr, n: I32):
     msg_log_push(log, MSG_ROLE_USER, p, 0 as Ptr)
     tool_heap_free(p)
     return
+
+# 与 mock 里那一份**同一个生成式**（第 i 个字符 = 'a' + i mod 26）：两处的数各自写出来，
+# 逐字节比对才不是自证 —— 但生成式必须一致，所以它记在这一档的注释里，改了两边要一起改。
+fn __s9_hay(n: I32) -> Ptr:
+    let p: Ptr = tool_heap_zero(n + 1)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(p, i), (97 + (i % S9_PERIOD)) as U8)
+        i = i + 1
+    return p
 
 fn yes(v: Bool) -> I32:
     when v:
@@ -176,6 +198,103 @@ fn trust_ok(good_ca: Ptr) -> I32:
                                           hub_format("got=%d" as Ptr, slen) as Ptr))))
     llm_response_free(r7)
     msg_log_free(log8)
+
+    # 收的一侧两档（来历见 bug.md §69）：mock 回 40000 字节的体，
+    # s9 走 Content-Length，s10 走 chunked（5000 字节一块落线，一帧一条记录）。
+    # 判点是**整串逐字节相等**：跨记录拼装独有的错法是「长度凑对了、中间错位」，
+    # 只看 err/rc 或只看长度都读不出来。
+    let hay: Ptr = __s9_hay(S9_WANT)
+    let log9: Ptr = msg_log_new()
+    msg_log_push(log9, MSG_ROLE_USER, "BIGHAY" as Ptr, 0 as Ptr)
+    let req8: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log9)
+    let r8: Ptr = llm_chat(req8)
+    llm_request_free(req8)
+    let c8: Ptr = llm_response_content(r8)
+    hub_println(hub_format("s9 err=%d finish=%d got=%d want=%d over_ring=%d exact=%d" as Ptr,
+                           llm_response_err(r8), llm_response_finish(r8) as I32,
+                           hub_strlen(c8), S9_WANT,
+                           yes(S9_WANT > REC_CAP),
+                           yes(c8 != 0 && hub_str_eq(c8, hay))))
+    llm_response_free(r8)
+    msg_log_free(log9)
+
+    let log10: Ptr = msg_log_new()
+    msg_log_push(log10, MSG_ROLE_USER, "BIGCHUNK" as Ptr, 0 as Ptr)
+    let req9: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log10)
+    let r9: Ptr = llm_chat(req9)
+    llm_request_free(req9)
+    let c9: Ptr = llm_response_content(r9)
+    hub_println(hub_format("s10 err=%d finish=%d got=%d want=%d exact=%d" as Ptr,
+                           llm_response_err(r9), llm_response_finish(r9) as I32,
+                           hub_strlen(c9), S9_WANT,
+                           yes(c9 != 0 && hub_str_eq(c9, hay))))
+    llm_response_free(r9)
+    msg_log_free(log10)
+    tool_heap_free(hay)
+
+    # s11（来历见 bug.md §70）：对面**没发满声明的长度就收尾**，而收尾走的是 TLS 自己的
+    # 那条告警记录 —— 一条 26 字节的密文。这一格判的不是长度，是「对面收完尾」与
+    # 「记录层坏了」这两件事在代码里是不是一件：拿着密文长度去比 2，任何按规矩收尾的
+    # 服务器都会被读成 -87 结构失败，行层于是报 -163，而真话是「上游在声明长度前断开」。
+    # 两格分开看才有判定力：err 钉住判决本身，record_blamed 钉住「没人替它换一句更响的话」。
+    let log11: Ptr = msg_log_new()
+    msg_log_push(log11, MSG_ROLE_USER, "SHORTCLOSE" as Ptr, 0 as Ptr)
+    let req10: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log11)
+    let r10: Ptr = llm_chat(req10)
+    llm_request_free(req10)
+    let d10: Ptr = llm_response_msg(r10)
+    hub_println(hub_format("s11 err=%d close_said=%d record_blamed=%d" as Ptr,
+                           llm_response_err(r10), has(d10, "断开" as Ptr),
+                           has(d10, "记录层" as Ptr)))
+    llm_response_free(r10)
+    msg_log_free(log11)
+
+    # s12/s13（来历见 bug.md §71）：对面把连接**掐**了，而我们还在等下一条记录。
+    # 这一族事件在明文行早就有一句话（「超时或连接被断」），密封行却把它报成「记录层失败
+    # （原语返回 -82）」—— 同一个 socket 事件在两条传输行上得到两个答案，读日志的人会去查
+    # AEAD，而该查的是对面不再发字节了。用 RST 而不是等 60 秒超时墙：门禁等不起那一分钟，
+    # 而这两件事在记录层上是同一个落点（hub_rec_pump 读到 got<0）。
+    # 两格各钉一件事：err 钉判决，第二个数钉「说的是不是这条流」，record_blamed 钉
+    # 「有没有人替它换一句更响的话」—— 后者在旧码上是 1，正是这一批要红的地方。
+    let log12: Ptr = msg_log_new()
+    msg_log_push(log12, MSG_ROLE_USER, "RSTNOW 掐在第一个字节之前" as Ptr, 0 as Ptr)
+    let req11: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log12)
+    let r11: Ptr = llm_chat(req11)
+    llm_request_free(req11)
+    let d11: Ptr = llm_response_msg(r11)
+    hub_println(hub_format("s12 err=%d headless=%d record_blamed=%d" as Ptr,
+                           llm_response_err(r11), has(d11, "未回完整响应头" as Ptr),
+                           has(d11, "记录层" as Ptr)))
+    llm_response_free(r11)
+    msg_log_free(log12)
+
+    let log13: Ptr = msg_log_new()
+    msg_log_push(log13, MSG_ROLE_USER, "RSTBODY 掐在声明长度之前" as Ptr, 0 as Ptr)
+    let req12: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ep, log13)
+    let r12: Ptr = llm_chat(req12)
+    llm_request_free(req12)
+    let d12: Ptr = llm_response_msg(r12)
+    hub_println(hub_format("s13 err=%d broke=%d record_blamed=%d" as Ptr,
+                           llm_response_err(r12), has(d12, "断开" as Ptr),
+                           has(d12, "记录层" as Ptr)))
+    llm_response_free(r12)
+    msg_log_free(log13)
+
+    # s14：断流发生在**握手中途**（18446 是一个不做 TLS 的裸监听，accept 完就把连接掐成 RST）。
+    # 这一族的判决留在 -162，但兜底那句「TLS 握手或记录收发失败」把三种事揉成一句：
+    # 到底是链没过、套件不对，还是对面根本没把手握完？现在它自己说清楚。
+    let log14: Ptr = msg_log_new()
+    msg_log_push(log14, MSG_ROLE_USER, "RSTHS 握手中途被掐" as Ptr, 0 as Ptr)
+    let ehs: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, RST_PORT, "/v1/chat/completions" as Ptr, SECRET)
+    let req13: Ptr = llm_request_new("mock-model" as Ptr, "https" as Ptr, ehs, log14)
+    let r13: Ptr = llm_chat(req13)
+    llm_request_free(req13)
+    hub_println(hub_format("s14 err=%d hs_break=%d record_blamed=%d" as Ptr,
+                           llm_response_err(r13), has(llm_response_msg(r13), "握手没走完" as Ptr),
+                           has(llm_response_msg(r13), "记录层" as Ptr)))
+    llm_response_free(r13)
+    llm_endpoint_free(ehs)
+    msg_log_free(log14)
 
     llm_endpoint_free(ep)
     msg_log_free(log)

@@ -11,7 +11,17 @@
 #
 # 用法: bash tests/bench.sh [--live]
 #   --live 需 BENCH_LLM_HOST / BENCH_LLM_MODEL（可选 BENCH_LLM_PORT / BENCH_LLM_PATH /
-#   BENCH_LLM_AUTH）；没给就跳过这一档并说明原因，不判失败。
+#   BENCH_LLM_AUTH）。
+#
+#   **改动（bug.md §80.1）**：原文是「没给就跳过这一档并说明原因，**不判失败**」。
+#   那一档是**唯一有真模型**的一档，也就是范式核心指标
+#   （「BS 语言为提高生成成功率服务」）**唯一可能的来源** ——
+#   而它当时是整个基准里**唯一不会被判失败**的一档。
+#   于是「核心指标没在量」这件事**没有任何一处会报出来**：
+#   mock 与 socket 档都进离线门禁并全绿，读数上看起来基准是在跑的。
+#   现在：跑成了就把读数**落盘**到 `tests/bench/last_live.txt`（凭据从不落盘），
+#   门禁 `tests/bench_live_owed.sh` 判**那份读数在不在、在的话三档收不收敛**。
+#   「从来没量过」因此从一件**没人知道的事**变成一条**红着、且写着怎么消掉**的账。
 # 退出码：任一大于 0 的硬指标没满足即 1。改代码档收敛必须 > 0（计划 P7 的硬指标）。
 # ================================================================
 set -u
@@ -123,7 +133,10 @@ fi
 # ---------------- 三、live 档（真模型，只在给了端点时） ----------------
 if [ "$WITH_LIVE" = 1 ]; then
   if [ -z "${BENCH_LLM_HOST:-}" ] || [ -z "${BENCH_LLM_MODEL:-}" ]; then
-    say "## live 档：跳过（未设 BENCH_LLM_HOST / BENCH_LLM_MODEL）"
+    say "## live 档：**欠账** —— 未设 BENCH_LLM_HOST / BENCH_LLM_MODEL"
+    say "  这是范式核心指标唯一可能的来源，而它是唯一不会被判失败的一档。"
+    say "  门禁 tests/bench_live_owed.sh 现在**判这份读数在不在**；跑一次即可消掉："
+    say "    BENCH_LLM_HOST=… BENCH_LLM_MODEL=… bash tests/bench.sh --live"
   else
     say "## live 档（host=$BENCH_LLM_HOST model=$BENCH_LLM_MODEL，凭据不回显）"
     rm -rf /tmp/bsh_agent_bench_live
@@ -131,13 +144,32 @@ if [ "$WITH_LIVE" = 1 ]; then
     rc=$?
     printf '%s\n' "$LIVE"
     [ $rc -eq 0 ] || { say "FAIL live 档退出码 $rc"; RC=1; }
+    live_ok=1
     for t in write change review; do
       c=$(pick_conv "$LIVE" "$t")
-      [ "$c" = 1 ] || { say "FAIL live 档 $t 未收敛（conv=$c）"; RC=1; }
+      [ "$c" = 1 ] || { say "FAIL live 档 $t 未收敛（conv=$c）"; RC=1; live_ok=0; }
     done
+    # 落盘读数：**凭据一个字节都不写**（只写 host 名与 model 名）。
+    # 「只有收敛了才落盘」—— 一份没收敛的读数不该消掉这条账，它该继续红着。
+    if [ $rc -eq 0 ] && [ "$live_ok" = 1 ]; then
+      mkdir -p tests/bench
+      {
+        echo "# live 档读数 —— 由 bash tests/bench.sh --live 写入（凭据从不落盘）"
+        echo "# 这份文件是「范式核心指标被量过」的**唯一凭据**；门禁 tests/bench_live_owed.sh 判它"
+        echo "date=$(date -u +%Y-%m-%d)"
+        echo "host=$BENCH_LLM_HOST"
+        echo "model=$BENCH_LLM_MODEL"
+        printf '%s\n' "$LIVE" | grep -E '^tier='
+      } > tests/bench/last_live.txt
+      say "读数已落盘 tests/bench/last_live.txt（凭据未落盘）"
+    else
+      say "未落盘读数（未收敛或退出码非 0）—— 这条账继续红着"
+    fi
   fi
 else
-  say "## live 档：未跑（要跑请加 --live 并设 BENCH_LLM_HOST / BENCH_LLM_MODEL）"
+  say "## live 档：**欠账** —— 未跑。要消掉这一条："
+  say "    BENCH_LLM_HOST=… BENCH_LLM_MODEL=… bash tests/bench.sh --live"
+  say "  门禁 tests/bench_live_owed.sh 判 tests/bench/last_live.txt 在不在。"
 fi
 
 # ---------------- 四、硬指标 ----------------

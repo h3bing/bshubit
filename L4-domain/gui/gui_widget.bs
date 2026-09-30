@@ -1,0 +1,531 @@
+# ================================================================
+# @title: GuiWidget — 控件节点、样式、语义事件与第一张表（WidgetOps）
+# @layer: L4-domain/gui
+# @category: gui
+# @description: 12 件首批闭集控件的目录与分派表：Widget/GuiStyle/GuiEvent 三张视图（偏移逐格声明、行距一律 sizeof 实算）、WIDGET_* 枚举、WidgetOps 十二行表与两个唯一查找点（按 kind / 按 name），未命中出 GUI_ERR_KIND 不落兜底；GUI_ERR_* 码族 -201..-217（-217 `GUI_ERR_OPTION` = 选择载体的位宽不够）；measure/layout/draw/on_event 四槽在表里一律先填 gui_stub_noops（不出现 0 冒充成功），已落地的实现由 `widget_set_draw(kind, f)` 这一唯一写口逐件登记（draw 的实现要看排版，而排版 import 本模块 —— 表里直写就成一环）；hit 走盒内判定（真实现，不是桩）
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, gui_frame.bs, ../../L6-app/gui/README.md
+# @ai_keywords: hub, gui, 控件, WidgetOps, 注册表, 唯一查找点, 闭集, A2UI, 专属错误码
+# @usage: widget_find_ops_by_name("button") 得行指针 → widget_row_draw(row)(w, img)；未命中即 0，调用方出 GUI_ERR_KIND
+# @complexity: medium
+# ================================================================
+#
+# 四条判断（本层的形状由它们定，后面几层照此办理）：
+#
+# 1) **表外控件不存在**。A2UI 帧里出现未注册的 `t` 就是整帧拒收（-202），
+#    绝不「先建个通用盒子看看」——静默兼容会让模型发明的控件名一路活到线上。
+# 2) **桩要出声**。P0 只把形状钉死，四槽的未实现一律返回 GUI_ERR_NOOPS(-212)。
+#    返回 0 就是「measure 说我要 0 高」，布局照算、像素照画，错误被吞成一幅空图。
+# 3) **行距不许手抄**。视图编译成 packed 结构，声明的偏移就是真实跨度；
+#    再写一个 `WIDGET_OPS_SIZE = 56` 就是第二份真相，改字段的人不会记得改它（本仓踩过三次）。
+# 4) **两个查找点必须落到同一行**。按 kind 与按 name 是同一行的两把钥匙，
+#    它们分叉 = 帧里用名字解出的控件与事件回传按 kind 派发的控件不是同一个东西。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+
+# ----------------------------------------------------------------
+# 一、GUI_ERR_* 码族（-201..-219；gui/README §七）
+# ----------------------------------------------------------------
+
+const GUI_ERR_OK       = 0      # 成功（本族与全库同口径：0 成功 / 正 特殊非错 / 负 专属失败）
+const GUI_ERR_ARG      = -201   # 参数为空
+const GUI_ERR_KIND     = -202   # 控件类型不在册（表查找未命中）
+const GUI_ERR_NODEID   = -203   # 节点缺 i，或 ID 不合派生规则
+const GUI_ERR_SHAPE    = -204   # 载荷形状与 kind 不符（叶子带 k、v 类型错）
+const GUI_ERR_THEME    = -205   # 主题档位名查不到
+const GUI_ERR_ICON     = -206   # 图标 id 不在册
+const GUI_ERR_LAYOUT   = -207   # 非法 dir/align/grow
+const GUI_ERR_EVENT    = -208   # 未注册事件名
+const GUI_ERR_SURFACE  = -209   # 表面不可用/尺寸不符
+const GUI_ERR_BACKEND  = -210   # 后端分派失败（只由表产生，不透平台 errno）
+const GUI_ERR_FRAME    = -211   # 帧结构不合法（外壳键缺/错型）
+const GUI_ERR_NOOPS    = -212   # 该槽尚未实现（P0 的桩照此出声）
+const GUI_ERR_ROW      = -213   # 表行本身不对（槽为空、kind 撞号、行距错）
+const GUI_ERR_NOMEM    = -214   # 分配失败
+const GUI_ERR_CLOSED   = -215   # 窗口已关闭：不再接受任何帧（§5.7 的终态是终态，不是可复活的状态）
+const GUI_ERR_STYLE    = -216   # 样式在、但这一格不成像：内边距/半径为负，或样式的字号与本帧字面不同尺
+                                # （与 -205 分两码是刻意的：-205 是「根本没有样式」，救法是装上主题；
+                                #  -216 是「样式写错了」，救法是改那份 json。同一句「画不出来」指两把扳手）
+const GUI_ERR_OPTION   = -217   # 选择载体的位宽不够：`check_group` 的位图只有 64 位，
+                                # 第 65 项起「勾没勾」这一格在帧里没有载体 —— 不拿「读不到」画成「没勾」
+const GUI_ERR_RESOURCE = -218   # 素材在磁盘上没有那一份：`icons.json` 或它指名的图集读不到/读不全/超长
+                                # （与 -209 分两码是刻意的，同 -216 那一刀的分法：
+                                #  -209 是「文件在，但那不是一张能贴的图」，救法是重烘素材；
+                                #  -218 是「文件不在」，救法是把它放回 `resource/`。
+                                #  合成一码，「素材缺失」与「素材损坏」就共用一句「画不出来」——
+                                #  而这两种坏的现场差别极大：一个是装机漏了文件，一个是版本对不上）
+
+# ----------------------------------------------------------------
+# 二、控件闭集（WIDGET_* 枚举，gui/README §5.6）
+# ----------------------------------------------------------------
+
+const WIDGET_NONE: U16       = 0
+const WIDGET_INPUT_LINE: U16 = 1
+const WIDGET_INPUT_MULTI: U16 = 2
+const WIDGET_IMAGE: U16      = 3
+const WIDGET_PAGES: U16      = 4
+const WIDGET_LABEL: U16      = 5
+const WIDGET_RADIO_GROUP: U16 = 6
+const WIDGET_CHECK_GROUP: U16 = 7
+const WIDGET_BUTTON: U16     = 8
+const WIDGET_LIST_ROWS: U16  = 9
+const WIDGET_COLLAPSE: U16   = 10
+const WIDGET_PROGRESS: U16   = 11
+const WIDGET_TABLE_VIEW: U16 = 12
+
+const WIDGET_N: U16   = 12      # 在册行数（表行数必须与它相等，widget_ops_load 判）
+const WIDGET_MAX: U16 = 16      # 枚举上界：4 格留扩展，越界即 -202
+
+# 容器类：子链由自己下发子盒（§4.2 那条「唯一例外都不留」的例外清单）。
+# 两个选择组也在册，而且它们进来不是为了排版 —— 是为了**接产地**：`radio_group`/`check_group`
+# 要画的「一项一个标记」里有两格，选中态那一格早有产地（帧里的 `v` 整数 → `Widget.value`，
+# 字段注释里那句「进度/选择类载荷」说的就是它），而**选项文本**这一格在全库只有子链这一个载体。
+# 没有容器身份，帧带 `k` 会被 -204 拒收，于是这一件连「有几项」都问不出来 —— 画不了，
+# 不是因为实现难，是因为没有输入（§5.6 那张表的容器列，就是这一判的凭据）。
+fn widget_kind_is_container(kind: U16) -> Bool:
+    when kind == WIDGET_PAGES || kind == WIDGET_LIST_ROWS || kind == WIDGET_COLLAPSE || kind == WIDGET_TABLE_VIEW || kind == WIDGET_RADIO_GROUP || kind == WIDGET_CHECK_GROUP:
+        return true
+    return false
+
+# ----------------------------------------------------------------
+# 三、三张视图
+# ----------------------------------------------------------------
+
+view GuiStyle:                                     # 载体视图，SIZE 44（`icon` 占到 44，不留哑尾）
+    fg:       U32 @ 0
+    bg:       U32 @ 4
+    accent:   U32 @ 8
+    border:   U32 @ 12
+    radius:   I32 @ 16
+    pad_l:    I16 @ 20
+    pad_r:    I16 @ 22
+    pad_t:    I16 @ 24
+    pad_b:    I16 @ 26
+    font_px:  I16 @ 28
+    line_px:  I16 @ 30
+    align:    U8  @ 32
+    valign:   U8  @ 33
+    overflow: U8  @ 34
+    border_w: U8  @ 35
+    opacity:  U16 @ 36
+    rows:     U16 @ 38                              # 多行控件给几行（A2UI 的 `s.rows`）；其余控件不读这一格
+    icon:     I32 @ 40                              # 图标的**门牌**（`icons.json` 里每条目声明的那个数）；
+                                                    # 0 = 不指任何图标。**不是指针也不是行号**：帧内那份字符串
+                                                    # 活不过解帧，而库热重载会把行号挪位 —— 见 ../../L6-app/gui/README.md
+                                                    # 「图标这一轮定下的两条」；查这一格的产地在 `gui_icon_rect_code`
+
+# GuiStyle 那三个 U8 档位的取值表。**登记在载体旁边**：gui_text 与 gui_layout 都读它，
+# 谁定义谁就变成另一方的上层。A2UI 里的字符串名（"center"/"ellipsis"…）只在解帧一处翻成
+# 这些数字，绘制路径永远只见裸值（§4.1 那句「裸值」的具体化）。
+const GUI_ALIGN_START: U8   = 0
+const GUI_ALIGN_CENTER: U8  = 1
+const GUI_ALIGN_END: U8     = 2
+const GUI_ALIGN_N: U8       = 3      # 闭集上界：越界即 GUI_ERR_LAYOUT（-207）——本族唯一的消费者是排版与布局两层
+
+const GUI_VALIGN_TOP: U8    = 0
+const GUI_VALIGN_MIDDLE: U8 = 1
+const GUI_VALIGN_BOTTOM: U8 = 2
+const GUI_VALIGN_N: U8      = 3
+
+# overflow 只有两档是**客户端能自己兑现**的：裁掉，或者省略号。
+# 「滚动」不是渲染器的选项，它是另一个控件（list_rows/table_view 的滚动偏移，§五之9），
+# 所以这里不设第三档 —— 设了就是一个没人实现的枚举值
+const GUI_OVERFLOW_CLIP: U8    = 0
+const GUI_OVERFLOW_ELLIPSIS: U8 = 1
+const GUI_OVERFLOW_N: U8       = 2
+
+view Widget:                                       # HUB_WIDGET = 1000，SIZE 152
+    header:      HubHeader @ 0
+    kind:        U16 @ 32                           # 判别键，进 WidgetOps 表
+    reserved:    U16 @ 34
+    node_id:     Ptr @ 40                           # 稳定节点 ID（服务端分配，事件路由靠它）
+    parent:      Ptr @ 48
+    first_child: Ptr @ 56
+    next:        Ptr @ 64                           # 兄弟链，保序 = A2UI 文档序
+    box_x:       I32 @ 72
+    box_y:       I32 @ 76
+    box_w:       I32 @ 80
+    box_h:       I32 @ 84
+    surface:     Ptr @ 88                           # 自有 HubImage（自绘落处）
+    surface_dirty: U8 @ 96                          # 本层唯一脏判定（粗粒度）
+    focusable:   U8 @ 97
+    focused:     U8 @ 98
+    visible:     U8 @ 99
+    enabled:     U8 @ 100
+    style:       Ptr @ 104                          # -> GuiStyle（裸值，主题的解析在解帧一处完成）
+    text:        Ptr @ 112                          # 正文：借用树文本，不拥有、不释放
+    value:       I64 @ 120                          # 进度/选择类载荷
+    event_mask:  U32 @ 128                          # 订阅位（CLICK/TEXT/CHANGE/…）
+    impl:        Ptr @ 136                          # 控件私有状态（由该行负责释放；P0 全为 0）
+    next_draw:   Ptr @ 144                          # 绘制顺序链（后序 → bitblt 上行序）
+
+view GuiEvent:                                     # 载体视图，SIZE 48
+    kind:     U8  @ 0                               # DEV_* 见下
+    btn:      U8  @ 1
+    pressed:  U8  @ 2
+    reserved: U8  @ 3
+    node_id:  Ptr @ 8                               # 命中求解后回填；设备事件为 0
+    x:        I32 @ 16
+    y:        I32 @ 20
+    key:      I32 @ 24
+    wheel:    I32 @ 28
+    ts_ms:    I64 @ 40                              # 8 字节写在 32 会与 wheel 重叠——逐格比对过
+
+const DEV_DOWN: U8   = 1
+const DEV_UP: U8     = 2
+const DEV_MOTION: U8 = 3
+const DEV_KEY: U8    = 4
+const DEV_WHEEL: U8  = 5
+const DEV_RESIZE: U8 = 6
+const DEV_QUIT: U8   = 7
+
+# ----------------------------------------------------------------
+# 四、P0 桩：未实现就出声，别把错误画成空图
+# ----------------------------------------------------------------
+
+fn gui_stub_noops3(a: Ptr, b: Ptr, c: Ptr) -> I32:
+    return GUI_ERR_NOOPS
+
+fn gui_stub_noops(a: Ptr, b: Ptr) -> I32:
+    return GUI_ERR_NOOPS
+
+# hit 不是桩：盒内判定对所有 12 件都成立，圆角/内边距只是它的收紧
+fn widget_ops_hit(w: Ptr, x: I32, y: I32) -> I32:
+    when w == 0:
+        return 0
+    let v: Widget = *(w as *Widget)
+    when v.visible == 0 || v.enabled == 0:
+        return 0
+    when x < v.box_x || y < v.box_y:
+        return 0
+    when x >= v.box_x + v.box_w || y >= v.box_y + v.box_h:
+        return 0
+    return 1
+
+# ----------------------------------------------------------------
+# 五、第一张表：十二行全字段 brace-init
+# ----------------------------------------------------------------
+
+view WidgetOps:                                    # 注册表行（载体视图），行距由 sizeof 实算
+    kind:     U16 @ 0                               # 判别键，全表唯一
+    reserved: U16 @ 2
+    name:     Ptr @ 8                               # A2UI 里的类型名串
+    measure:  fn(Ptr, Ptr, Ptr) -> I32 @ 16         # (w, avail_w, out盒) -> 期望高度
+    layout:   fn(Ptr, Ptr, Ptr) -> I32 @ 24         # (w, 父盒, out子盒数组)
+    draw:     fn(Ptr, Ptr) -> I32 @ 32              # (w, 目标 HubImage)
+    hit:      fn(Ptr, I32, I32) -> I32 @ 40         # (w, x, y) -> 1 命中
+    on_event: fn(Ptr, Ptr) -> I32 @ 48              # (w, GuiEvent) -> 0/正=吞掉，负=专属失败
+
+let G_WIDGET_OPS: [WidgetOps; _] = [
+    WidgetOps { kind: WIDGET_INPUT_LINE, reserved: 0 as U16, name: "input_line" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_INPUT_MULTI, reserved: 0 as U16, name: "input_multi" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_IMAGE, reserved: 0 as U16, name: "image" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_PAGES, reserved: 0 as U16, name: "pages" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_LABEL, reserved: 0 as U16, name: "label" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_RADIO_GROUP, reserved: 0 as U16, name: "radio_group" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_CHECK_GROUP, reserved: 0 as U16, name: "check_group" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_BUTTON, reserved: 0 as U16, name: "button" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_LIST_ROWS, reserved: 0 as U16, name: "list_rows" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_COLLAPSE, reserved: 0 as U16, name: "collapse" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_PROGRESS, reserved: 0 as U16, name: "progress" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops },
+    WidgetOps { kind: WIDGET_TABLE_VIEW, reserved: 0 as U16, name: "table_view" as Ptr, measure: gui_stub_noops3, layout: gui_stub_noops3, draw: gui_stub_noops, hit: widget_ops_hit, on_event: gui_stub_noops }
+]
+
+fn widget_ops_n() -> I32:
+    return countof(G_WIDGET_OPS)
+
+fn widget_ops_row(i: I32) -> Ptr:
+    when i < 0 || i >= countof(G_WIDGET_OPS):
+        return 0 as Ptr
+    return ptr_add(G_WIDGET_OPS as Ptr, i * sizeof(WidgetOps))
+
+# ----------------------------------------------------------------
+# 六、两个唯一查找点（同一行的两把钥匙，分叉即两处真相）
+# ----------------------------------------------------------------
+
+fn widget_find_ops(kind: U16) -> Ptr:
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_WIDGET_OPS):
+            return 0 as Ptr
+        let row: Ptr = widget_ops_row(i)
+        when (*(row as *WidgetOps)).kind == kind:
+            return row
+        i = i + 1
+    return 0 as Ptr
+
+# 键是 U16@0、名字在 Ptr@8：这里绝不能按「首 8 字节 = 名字」读（那是本表与 ui_template
+# 那张表的唯一形状差异，读错就是拿 kind+reserved 当指针解引用）
+fn widget_find_ops_by_name(name: Ptr) -> Ptr:
+    when name == 0:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_WIDGET_OPS):
+            return 0 as Ptr
+        let row: Ptr = widget_ops_row(i)
+        when hub_str_eq((*(row as *WidgetOps)).name, name) == true:
+            return row
+        i = i + 1
+    return 0 as Ptr
+
+# 行的读法：除这些访问器外，别处不许拆 WidgetOps 的偏移
+fn widget_row_kind(row: Ptr) -> U16:
+    when row == 0:
+        return WIDGET_NONE
+    return (*(row as *WidgetOps)).kind
+
+fn widget_row_name(row: Ptr) -> Ptr:
+    when row == 0:
+        return 0 as Ptr
+    return (*(row as *WidgetOps)).name
+
+fn widget_row_measure(row: Ptr) -> fn(Ptr, Ptr, Ptr) -> I32:
+    when row == 0:
+        return gui_stub_noops3
+    return (*(row as *WidgetOps)).measure
+
+fn widget_row_layout(row: Ptr) -> fn(Ptr, Ptr, Ptr) -> I32:
+    when row == 0:
+        return gui_stub_noops3
+    return (*(row as *WidgetOps)).layout
+
+fn widget_row_draw(row: Ptr) -> fn(Ptr, Ptr) -> I32:
+    when row == 0:
+        return gui_stub_noops
+    return (*(row as *WidgetOps)).draw
+
+fn widget_row_hit(row: Ptr) -> fn(Ptr, I32, I32) -> I32:
+    when row == 0:
+        return widget_ops_hit
+    return (*(row as *WidgetOps)).hit
+
+fn widget_row_on_event(row: Ptr) -> fn(Ptr, Ptr) -> I32:
+    when row == 0:
+        return gui_stub_noops
+    return (*(row as *WidgetOps)).on_event
+
+# 落地一件控件的 draw：整张表**唯一**的改写入口。
+#
+# 为什么不把实现直接写进上面那张表：label 的 draw 要看排版（`gui_text` 的对齐/裁行/省略号），
+# 而 `gui_text` 反过来 import 本模块取样式档位 —— 表里直写实现就成了一环。于是「谁装谁在上面」：
+# `gui_surface.bs` 在自己的装载步骤里逐件登记，未登记的行保持 gui_stub_noops（-212 照出声）。
+# 读口仍然只有 widget_row_draw / 表字段这两处同一行的取法，装载不改行距也不改键。
+fn widget_set_draw(kind: U16, f: fn(Ptr, Ptr) -> I32) -> I32:
+    when f == 0:
+        return GUI_ERR_ARG
+    let row: Ptr = widget_find_ops(kind)              # 唯一的按 kind 查找点：未命中不落兜底行
+    when row == 0:
+        return GUI_ERR_KIND
+    (*(row as *WidgetOps)).draw = f
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 七、装载自检：目录自洽（行数/界内/kind 唯一/name 唯一/两钥匙同行/槽非空）
+# ----------------------------------------------------------------
+
+fn widget_ops_load() -> I32:
+    when countof(G_WIDGET_OPS) != WIDGET_N as I32:
+        return GUI_ERR_ROW
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_WIDGET_OPS):
+            break
+        let row: Ptr = widget_ops_row(i)
+        let v: WidgetOps = *(row as *WidgetOps)
+        when v.kind <= WIDGET_NONE || v.kind > WIDGET_MAX:
+            return GUI_ERR_ROW
+        when v.name == 0 || hub_strlen(v.name) == 0:
+            return GUI_ERR_ROW
+        # 函数指针槽只与 0 比，不写 `0 as fn(...) -> ...`：那种写法 bshost 认、bscc 的
+        # 词法过不去（两编译器对「as 后接函数类型」的接受度不同，本仓按严的一侧写）
+        when v.measure == 0 || v.layout == 0:
+            return GUI_ERR_ROW
+        when v.draw == 0 || v.on_event == 0:
+            return GUI_ERR_ROW
+        when v.hit == 0:
+            return GUI_ERR_ROW
+        # 两把钥匙落到不同行 = 按名字解出的控件与按 kind 派发的控件不是同一个东西
+        when widget_find_ops(v.kind) != widget_find_ops_by_name(v.name):
+            return GUI_ERR_ROW
+        let j: I32 = i + 1
+        loop:
+            when j >= countof(G_WIDGET_OPS):
+                break
+            let other: Ptr = widget_ops_row(j)
+            when (*(other as *WidgetOps)).kind == v.kind:
+                return GUI_ERR_ROW
+            # 两把钥匙必须落到同一行：名字撞了就等价于按 name 与按 kind 分叉
+            when hub_str_eq((*(other as *WidgetOps)).name, v.name) == true:
+                return GUI_ERR_ROW
+            j = j + 1
+        i = i + 1
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 八、Widget 节点的读口与建口（带头部：类型自检是每次解引用的前置）
+# ----------------------------------------------------------------
+
+fn widget_is(w: Ptr) -> I32:
+    when w == 0:
+        return 0
+    when (*(w as *Widget)).header.type != HUB_WIDGET:
+        return 0
+    return 1
+
+fn widget_kind(w: Ptr) -> U16:
+    when widget_is(w) == 0:
+        return WIDGET_NONE
+    return (*(w as *Widget)).kind
+
+fn widget_node_id(w: Ptr) -> Ptr:
+    when widget_is(w) == 0:
+        return 0 as Ptr
+    return (*(w as *Widget)).node_id
+
+fn widget_first_child(w: Ptr) -> Ptr:
+    when widget_is(w) == 0:
+        return 0 as Ptr
+    return (*(w as *Widget)).first_child
+
+fn widget_next(w: Ptr) -> Ptr:
+    when widget_is(w) == 0:
+        return 0 as Ptr
+    return (*(w as *Widget)).next
+
+fn widget_ops_row_for(w: Ptr) -> Ptr:
+    when widget_is(w) == 0:
+        return 0 as Ptr
+    return widget_find_ops((*(w as *Widget)).kind)
+
+# 建一件控件（Tier-1：与整棵树一把寿命，替换时逐节点 ptr_free，不逐块留活）
+# `Widget.reserved`（@34）的最低位：这一件的 `style` 归树所有。
+# 位放在 `reserved` 而不是另开一格，是因为 `gui_widget_shape` 钉死 SIZE=152，
+# 而新增一格 `U8` 会把行距抬到 160 —— 那一刀要连着改三处偏移表，不如先借用位。
+const WIDGET_STYLE_OWNED: U16 = 1
+
+# 样式的唯一写口：指针与归属位一起给，不给「写了指针、忘了写归属」留位置。
+# 归属写错的两向都是静默的：该 own 没 own = 换树时漏一份，不该 own 而 own = 放了别人的内存。
+fn widget_set_style(w: Ptr, sty: Ptr, owned: I32) -> I32:
+    when widget_is(w) == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    v.style = sty
+    when owned != 0:
+        v.reserved = v.reserved | WIDGET_STYLE_OWNED
+    *(w as *Widget) = v
+    return GUI_ERR_OK
+
+fn widget_style_owned(w: Ptr) -> I32:
+    when widget_is(w) == 0:
+        return GUI_ERR_ARG
+    when ((*(w as *Widget)).reserved & WIDGET_STYLE_OWNED) != 0 as U16:
+        return 1
+    return 0
+
+fn widget_new(kind: U16, node_id: Ptr) -> Ptr:
+    when widget_find_ops(kind) == 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1 as U64, sizeof(Widget) as U64)
+    when p == 0:
+        return 0 as Ptr
+    let v: Widget = *(p as *Widget)
+    v.header = hub_header_create(HUB_WIDGET, sizeof(Widget) as U32)
+    v.kind = kind
+    v.node_id = node_id
+    v.visible = 1 as U8
+    v.enabled = 1 as U8
+    v.reserved = 0 as U16
+    *(p as *Widget) = v
+    return p
+
+# 命中求解：自根向下、**后序回传**（最深命中者胜）——前序会让外层容器吞掉内层
+# 算法：先递归子链取最深者，有解就交上去，没解才判自己
+fn widget_hit_deep(w: Ptr, x: I32, y: I32) -> Ptr:
+    when widget_is(w) == 0:
+        return 0 as Ptr
+    let ops: Ptr = widget_ops_row_for(w)
+    when ops == 0:
+        return 0 as Ptr
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            break
+        let deep: Ptr = widget_hit_deep(child, x, y)
+        when deep != 0:
+            return deep
+        child = (*(child as *Widget)).next
+    when (*(ops as *WidgetOps)).hit(w, x, y) == 1:
+        return w
+    return 0 as Ptr
+
+# 子链挂载：**尾插**保序（A2UI 的 k 顺序 = 文档序 = 绘制序 = 事件语义序）。
+# 头插会让每一层子链整个反过来，门禁 gui_frame_tree 的文档序断言就是判这一条的
+fn widget_append_child(parent: Ptr, child: Ptr) -> I32:
+    when widget_is(parent) == 0 || widget_is(child) == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(child as *Widget)
+    when v.parent != 0:
+        return GUI_ERR_SHAPE                      # 一个节点只能有一个爹：重挂即形状错
+    v.parent = parent
+    v.next = 0 as Ptr
+    *(child as *Widget) = v
+    let p: Widget = *(parent as *Widget)
+    when p.first_child == 0:
+        p.first_child = child
+        *(parent as *Widget) = p
+        return GUI_ERR_OK
+    let cur: Ptr = p.first_child
+    loop:
+        let nx: Ptr = (*(cur as *Widget)).next
+        when nx == 0:
+            break
+        cur = nx
+    let w: Widget = *(cur as *Widget)
+    w.next = child
+    *(cur as *Widget) = w
+    return GUI_ERR_OK
+
+fn widget_tree_count(w: Ptr) -> I32:
+    when widget_is(w) == 0:
+        return 0
+    let n: I32 = 1
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            break
+        n = n + widget_tree_count(child)
+        child = (*(child as *Widget)).next
+    return n
+
+# 放手一件控件（不含孩子）。全库唯一放 `Widget` 的地方：解帧的作废路径与整树释放
+# 必须走同一条腿，否则「半棵树」那条只 `ptr_free` 节点，把帧里 `s` alloc 的样式留在堆上 ——
+# 每坏一帧漏一份，而它看起来和「没漏」一模一样。
+# 样式默认**借用**（一帧一份基线，树里不各存一份）；只有带归属位的才跟着控件一起放。
+fn widget_free(w: Ptr) -> Void:
+    when w == 0:
+        return
+    let v: Widget = *(w as *Widget)
+    when v.style != 0:
+        when (v.reserved & WIDGET_STYLE_OWNED) != 0 as U16:
+            ptr_free(v.style)
+    ptr_free(w)
+    return
+
+# 释放整棵子树（后序：先放子再放自己，父指针不会先于子悬垂）。
+# text/surface 都是借用；style 借用还是自有由那一格的归属位说（`widget_set_style` 唯一写口）
+fn widget_tree_free(w: Ptr) -> I32:
+    when widget_is(w) == 0:
+        return 0
+    let n: I32 = 0
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            break
+        let nx: Ptr = (*(child as *Widget)).next
+        n = n + widget_tree_free(child)
+        child = nx
+    widget_free(w)
+    return n + 1

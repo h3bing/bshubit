@@ -1,0 +1,198 @@
+# ================================================================
+# @title: PNG 编解码回环 —— 写出去的字节必须原样读回来（灰度/三通道/四通道 + 三条负路）
+# @layer: tests
+# @category: test
+# @description: `png_encode` 早就被 `render_png` 用过，`png_decode` 却一条判据都没有 ——
+#   本文件落地这一跑一次抓出**三处**（bug.md §56）：
+#   ⑴ **行错位**：解码把整块 `w*h*ch` 一次性拷进像素区，没跳过每行开头那个滤波标记字节，
+#      于是解出来的每一行整体右移一格，第一行的标记成了第一个像素的 R（逐字节比对当场变红）；
+#   ⑵ **块长不判**：`clen` 来自文件本身，遍历却从不验它装不装得进这块缓冲 —— 一份截断的
+#      PNG（或专门做的：把 IDAT 的长度字段改成 `0x7FFFFFFF`）照 `clen` 往缓冲外抄字节，
+#      **还回一张非空的图**。「解不出来」伪装成「解出来一张」，且是一次越界读；
+#   ⑶ **解多解少都放行**：`png_inflate_stored` 只判 `< 0`，解出半张图的流被当成成功，
+#      后半张是 `calloc` 的零 —— 画出来是「上半对、下半白」。块头里的 `len` 也只拿它
+#      比过目的侧容量，从没比过源还剩多少。
+#   判法只有两种可能：拿真素材比（图集一换、抗锯齿一换，期望就得重登，红的还不是自己），
+#   或拿**本文件自造的显式图案**比（每个像素的值由 `x/y` 直接算出，没有第二处产地）。
+#   这里选后者：图案是 `R=x*8+y, G=200-x, B=y*3+7, A=255` —— 行与行不同、列与列不同、
+#   通道之间也不同，任何「右移一格」「行错位」「通道序换掉」都会改动不止一格。
+#   四案：① 案 1 四通道，编→解→**逐字节比每一个通道值**（不是只比哈希：哈希相同说明不了
+#   每一格，而这一条腿输的正是「每一格都错一点」）；② 案 2 三通道与单通道各走一遍，
+#   通道映射那三行 `when color == ...` 才有产地；③ 案 3 四条负路 —— 空指针、长度装不下魔数、
+#   截断的流、块长改成超大，四条都必须回 0（超大那条在动手前先钉住 37 那四格确实是 IDAT，
+#   否则改的是别人的长度，白判）；④ 案 4 同一张图两次编码逐字节相同 —— 编码器里没有随机量、
+#   没有字典状态，「素材可复现」这件事的产地就在这。
+#   **本文件不判滤波还原的四条腿**（Sub/Up/Average/Paeth）：编码器只写 `ft=0`，
+#   那四条腿要有非零滤波的字节才喂得进去，得手工拼一条 zlib 直存流，
+#   那是另一张考卷的事（bug.md §56.5 记名，已由 `tests/cases/png_filter.bs` 十案落地，见 §六十）。
+#   **另订正本文件先前的一句话**：案 3 那条「截断的流」死在外层块长那一判（`clen` 装不进缓冲就
+#   `break`，紧跟着 `idat_len == 0` 就返回了），**从来没有走到 `when raw_len != raw_cap`** ——
+#   撤掉那一判后本文件四条案逐字节相同（实测见 bug.md §60.4/§60.5）。那一判的产地在 `png_filter`
+#   案 10（块头把 `LEN` 说小的流），本文件只是它的邻居，不是它的证人。
+# @related: L4-domain/codec/image/png.bs, L4-domain/media/hub_image.bs, tests/cases/render_png.bs, tests/cases/png_filter.bs
+# @ai_keywords: PNG, 编解码回环, 逐字节比对, 滤波标记, 行错位, 通道映射, 负路, 幂等
+# @usage: bash tests/run.sh png_roundtrip
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/image/png.bs"
+
+let G_BAD: I32 = 0
+
+fn chk(tag: I32, cond: Bool) -> Void:
+    when cond == false:
+        G_BAD = G_BAD + 1
+        hub_print_int(tag)
+        hub_print_int(0)
+        hub_print_char(10)
+
+fn say(n: I32) -> Void:
+    hub_print_int(n)
+    hub_print_char(10)
+    return
+
+# 值 = f(x,y,ch)：把「画进去的」与「比出来的」钉在同一个算式上
+fn pat(x: I32, y: I32, ch: I32) -> I32:
+    when ch == 0:
+        return (x * 8 + y) & 255
+    when ch == 1:
+        return (200 - x) & 255
+    when ch == 2:
+        return (y * 3 + 7) & 255
+    return 255
+
+fn paint(w: I32, h: I32, nch: I32) -> HubImage:
+    let img: HubImage = hub_image_create(w as U32, h as U32, nch as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    when nch == 3:
+        img.format = HUB_IMG_FMT_RGB as U8
+    when nch == 4:
+        img.format = HUB_IMG_FMT_RGBA as U8
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let p: Ptr = hub_image_pixel(img, x as U32, y as U32)
+            let c: I32 = 0
+            loop:
+                when c >= nch:
+                    break
+                ptr_write_u8(ptr_add(p, c), pat(x, y, c) as U8)
+                c = c + 1
+            x = x + 1
+        y = y + 1
+    return img
+
+# 逐字节比对：返回不同的字节数（0 才是「原样读回来」）
+fn diff_bytes(a: Ptr, b: Ptr, n: I32) -> I32:
+    let d: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(ptr_add(a, i)) != hub_ptr_read_u8(ptr_add(b, i)):
+            d = d + 1
+        i = i + 1
+    return d
+
+fn roundtrip(w: I32, h: I32, nch: I32) -> I32:
+    let img: HubImage = paint(w, h, nch)
+    let n: I32 = (img.row_stride as I32) * (img.height as I32)
+    let png: HubSlice = png_encode(img)
+    let dec: Ptr = png_decode(png.data, png.len as I32)
+    when dec == 0:
+        slice_free(png)
+        hub_image_free(img)
+        return 0 - 1
+    let dv: HubImage = *(dec as *HubImage)
+    let dn: I32 = (dv.row_stride as I32) * (dv.height as I32)
+    let d: I32 = n
+    when dn != n:
+        d = 0 - 99                        # 尺寸都对不上，逐字节比没有意义，报一个不可能出现的负数
+    else:
+        d = diff_bytes(img.pixels.data, dv.pixels.data, n)
+    say(n)
+    say(dv.width as I32)
+    say(dv.height as I32)
+    say(dv.channels as I32)
+    say(dv.depth as I32)
+    say(dv.format as I32)
+    say(dv.reserved as I32)
+    say(d)
+    hub_image_free(dv)
+    hub_free(dec)
+    slice_free(png)
+    hub_image_free(img)
+    return d
+
+fn main() -> I32:
+    # ---- 案 1：四通道逐字节回环 ----
+    say(1)
+    chk(100, roundtrip(11, 6, 4) == 0)
+
+    # ---- 案 2：三通道与单通道（通道映射那三行各有输入）----
+    say(2)
+    chk(200, roundtrip(9, 5, 3) == 0)
+    chk(210, roundtrip(7, 3, 1) == 0)
+
+    # ---- 案 3：三条负路，一条都不许伪装成「解出来」----
+    say(3)
+    chk(300, png_decode(0 as Ptr, 0) == 0 as Ptr)
+    let img: HubImage = paint(4, 4, 4)
+    let png: HubSlice = png_encode(img)
+    let bad: Ptr = png_decode(png.data, 4)                     # 连魔数都装不下的长度
+    chk(310, bad == 0 as Ptr)
+    let half: I32 = (png.len as I32) / 2
+    let cut: Ptr = hub_calloc(half as U64, 1)
+    hub_memcpy(cut, png.data, half as U64)
+    let bad2: Ptr = png_decode(cut, half)                      # 截断：IDAT 不完整
+    chk(320, bad2 == 0 as Ptr)
+    when bad2 != 0 as Ptr:
+        hub_image_free(*(bad2 as *HubImage))
+        hub_free(bad2)
+    hub_free(cut)
+    # 把 IDAT 的长度字段改成「比整个文件还大」。这条输入在加判之前**不是**失败：
+    # 它照 `clen` 往缓冲外抄字节，还回一张非空的图 —— 一份专门做的 PNG 于是是一次越界读，
+    # 而调用方看不出任何不对。块布局：8 起是 IHDR（长 13 → 整块 25 字节），
+    # 33 起是 IDAT 的长度字段、37 起是它的类型。先钉住 37 那四格确实是 IDAT，
+    # 否则这条改的是别人的长度，白判一场。
+    let cp: Ptr = hub_calloc(png.len as U64, 1)
+    hub_memcpy(cp, png.data, png.len as U64)
+    chk(330, hub_ptr_read_u8(ptr_add(cp, 37)) == 73)          # 'I'
+    chk(340, hub_ptr_read_u8(ptr_add(cp, 38)) == 68)          # 'D'
+    chk(350, hub_ptr_read_u8(ptr_add(cp, 39)) == 65)          # 'A'
+    chk(360, hub_ptr_read_u8(ptr_add(cp, 40)) == 84)          # 'T'
+    ptr_write_u8(ptr_add(cp, 33), 0x7F as U8)
+    ptr_write_u8(ptr_add(cp, 34), 0xFF as U8)
+    ptr_write_u8(ptr_add(cp, 35), 0xFF as U8)
+    ptr_write_u8(ptr_add(cp, 36), 0xFF as U8)
+    let bad3: Ptr = png_decode(cp, png.len as I32)
+    chk(370, bad3 == 0 as Ptr)
+    when bad3 != 0 as Ptr:
+        hub_image_free(*(bad3 as *HubImage))
+        hub_free(bad3)
+    hub_free(cp)
+    slice_free(png)
+    hub_image_free(img)
+
+    # ---- 案 4：同一张图两次编码逐字节相同（素材可复现的产地）----
+    say(4)
+    let a: HubImage = paint(11, 6, 4)
+    let b: HubImage = paint(11, 6, 4)
+    let pa: HubSlice = png_encode(a)
+    let pb: HubSlice = png_encode(b)
+    chk(400, pa.len == pb.len)
+    chk(410, diff_bytes(pa.data, pb.data, pa.len as I32) == 0)
+    slice_free(pa)
+    slice_free(pb)
+    hub_image_free(a)
+    hub_image_free(b)
+
+    say(G_BAD)
+    return G_BAD

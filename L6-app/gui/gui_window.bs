@@ -1,0 +1,267 @@
+# ================================================================
+# @title: GuiWindow — mainwindow 层：整树替换、焦点作废、转移表
+# @layer: L6-app/gui
+# @category: gui
+# @description: 客户端唯一的「页面」概念。切页 / 热加载 / 推送在这里是同一条代码路径：判 rev → 建新树 → 断 focus → 释放旧树与旧模型 → 换上 → needs_draw。整树替换只改 root 一格；rev 不比当前新回正数忽略（旧树原样不动）；坏帧不建半棵树；关闭即终态，不再收帧
+# @related: L4-domain/gui/gui_frame.bs, L4-domain/gui/gui_widget.bs, L6-app/gui/README.md
+# @ai_keywords: hub, gui, 整树替换, 热加载, 切页, 焦点作废, revision, needs_draw, 状态转移
+# @usage: let w = gui_win_new(); gui_win_apply(w, 帧文本); gui_win_needs_draw(w)
+# @complexity: medium
+# ================================================================
+#
+# 三条判断：
+#
+# 1) **一条路径，三个名字**。切页、热加载、推送在客户端不许各写一份：三份实现就会漂出
+#    三种「当前树」。这里只有 `gui_win_apply`，帧文本是它唯一的输入。
+# 2) **先建新、后拆旧**。旧树在新树完整之前一个字节都不许动（§5.7）。中途失败的表现是
+#    「这一帧没收到」，不是「界面碎了」。
+# 3) **focus 当场作废**。整树替换后 focus 指的是已释放的 Tier-1 内存，留着它下一次按键
+#    就在野指针上读字段。作废写成一行：`v.focus = 0`，不给「下次命中时再校正」的机会。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L4-domain/gui/gui_frame.bs"
+
+# ----------------------------------------------------------------
+# 一、窗口四态与转移表（§5.7）
+# ----------------------------------------------------------------
+
+const GUI_WIN_NEW: U8    = 0
+const GUI_WIN_SHOWN: U8  = 1
+const GUI_WIN_CLOSED: U8 = 2
+
+const GUI_WEV_FRAME: U32 = 1                      # 收到一帧（切页/热加载/推送同一个事件）
+const GUI_WEV_CLOSE: U32 = 2
+
+# 窗口装配状态（HUB_GUI_WINDOW = 1301，SIZE 88）。字段区间与 gui/README §4.2 逐格对齐。
+view GuiWindow:
+    header:     HubHeader @ 0
+    root:       Ptr @ 32                          # -> Widget（当前树；整树替换只改这一格）
+    surface:    Ptr @ 40                          # -> GuiSurface（P2 才落，此处恒 0）
+    focus:      Ptr @ 48                          # -> Widget（借用，绝不超过 root 的寿命）
+    page_id:    Ptr @ 56                          # 服务端给的页标识，原样带回，不参与判定
+    tree_len:   I32 @ 64                          # 当前树文本字节数
+    state:      U8 @ 68
+    needs_draw: U8 @ 69
+    reserved_a: U16 @ 70
+    revision:   U32 @ 72                          # 树版本号，随 A2UI 帧递增
+    frames:     I32 @ 76                          # 收到的帧数（含被忽略的，诊断用）
+    ignored:    I32 @ 80                          # rev 不新而忽略的帧数（遥测，必须读得出来）
+    reserved_b: I32 @ 84
+
+# 转移表：客户端唯一允许的「固定逻辑」就是这张表（范式 §1.2 在客户端的对应物）。
+# 为什么先不接 hub_statemachine：L3 的 hub_sm_add_transition 按值收 HubStateMachine，
+# 链表头写不回调用方那份，转移根本装不进去。表在这里长一个样，接回 SM 是 P3 的活，
+# 接回时这张表整块删掉——不留两份「同一个状态机」。
+view GuiWinEdge:
+    from:   U32 @ 0
+    event:  U32 @ 4
+    to:     U32 @ 8
+    tag:    Ptr @ 16
+
+let G_WIN_EDGES: [GuiWinEdge; _] = [
+    GuiWinEdge { from: 0 as U32, event: 1 as U32, to: 1 as U32, tag: "new→shown" as Ptr },
+    GuiWinEdge { from: 1 as U32, event: 1 as U32, to: 1 as U32, tag: "热加载" as Ptr },
+    GuiWinEdge { from: 0 as U32, event: 2 as U32, to: 2 as U32, tag: "new→closed" as Ptr },
+    GuiWinEdge { from: 1 as U32, event: 2 as U32, to: 2 as U32, tag: "shown→closed" as Ptr }
+]
+
+# 唯一查找点：未命中回 -1，调用方出专属码，不落 default 转移
+fn gui_win_edge(from: U32, event: U32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_WIN_EDGES):
+            break
+        let row: Ptr = ptr_add(G_WIN_EDGES as Ptr, i * sizeof(GuiWinEdge))
+        let e: GuiWinEdge = *(row as *GuiWinEdge)
+        when e.from == from && e.event == event:
+            return e.to as I32
+        i = i + 1
+    return -1
+
+# ----------------------------------------------------------------
+# 二、建窗
+# ----------------------------------------------------------------
+
+# 帧装配的落手处。全进程一块：客户端同一时刻只解一帧（§5.7「只有一棵树」）。
+let G_WIN_FRAME: Ptr = 0 as Ptr
+
+fn gui_win_frame_scratch() -> Ptr:
+    when G_WIN_FRAME == 0:
+        G_WIN_FRAME = ptr_calloc(1 as U64, sizeof(GuiFrame) as U64)
+    else:
+        # 复用它必须回到全零——「out 仍全零」就是失败现场，不清零这条判据就废了
+        ptr_memset(G_WIN_FRAME, 0, sizeof(GuiFrame) as U64)
+    return G_WIN_FRAME
+
+fn gui_win_new() -> Ptr:
+    let p: Ptr = ptr_calloc(1 as U64, sizeof(GuiWindow) as U64)
+    when p == 0:
+        return 0 as Ptr
+    let w: GuiWindow = *(p as *GuiWindow)
+    w.header = hub_header_create(HUB_GUI_WINDOW, sizeof(GuiWindow) as U32)
+    *(p as *GuiWindow) = w
+    return p
+
+# ----------------------------------------------------------------
+# 三、一条路径：判 rev → 建新树 → 拆旧树 → 换上
+# ----------------------------------------------------------------
+
+fn gui_win_apply(win: Ptr, frame_text: Ptr) -> I32:
+    when win == 0:
+        return GUI_ERR_ARG
+    let w: GuiWindow = *(win as *GuiWindow)
+    when w.state == GUI_WIN_CLOSED:
+        return GUI_ERR_CLOSED
+    when frame_text == 0:
+        return GUI_ERR_ARG
+
+    w.frames = w.frames + 1
+    let rc: I32 = gui_frame_head(frame_text)
+    when rc != GUI_ERR_OK:
+        *(win as *GuiWindow) = w
+        return rc                                       # 外壳就没判过：旧树原样
+
+    # rev 只在「同一页」内比：服务端每页各起自己的版本号（login@1 的 rev 1 与
+    # requirement@2 的 rev 1 是两个页的首帧），跨页比 rev 会把每一次切页都判成回退。
+    # 同页重放同一 rev 才是真过期：正数出声、计入遥测，一个 widget 都不建。
+    let same_page: Bool = false
+    when w.page_id != 0 && gui_frame_page() != 0:
+        when hub_str_eq(w.page_id, gui_frame_page()) == true:
+            same_page = true
+    when same_page == true && gui_frame_rev() <= w.revision:
+        w.ignored = w.ignored + 1
+        gui_frame_discard()
+        *(win as *GuiWindow) = w
+        return A2UI_ERR_REV_STALE
+
+    let old_model: Ptr = gui_frame_model()              # 交付即换主，先记下上一份
+    let fr: Ptr = gui_win_frame_scratch()
+    rc = gui_frame_build(fr)
+    when rc != GUI_ERR_OK:
+        gui_frame_discard()
+        *(win as *GuiWindow) = w
+        return rc                                       # 半棵树已在解帧处自弃，旧树原样
+
+    let f: GuiFrame = *(fr as *GuiFrame)
+    # 拆旧的次序是硬的：先断 focus（它借的是旧树的内存）→ 后序释放旧树 → 最后放旧模型
+    # （旧树每格的 text 都借自旧模型，模型先走就是让文本先于读者消失）
+    w.focus = 0 as Ptr
+    when w.root != 0:
+        widget_tree_free(w.root)
+    gui_frame_free_model(old_model)
+
+    w.root = f.root
+    w.page_id = f.page
+    w.tree_len = f.text_len
+    w.revision = f.rev
+    w.needs_draw = 1 as U8
+    let to: I32 = gui_win_edge(w.state as U32, GUI_WEV_FRAME)
+    when to < 0:
+        # 转移表没这一格 = 表漏了一行。树已经换上了，不能假装没换：
+        # 状态留在原值，照 GUI_ERR_ROW 出声，让门禁与日志都看得见这一下
+        *(win as *GuiWindow) = w
+        return GUI_ERR_ROW
+    w.state = to as U8
+    *(win as *GuiWindow) = w
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 四、读口与关窗
+# ----------------------------------------------------------------
+
+fn gui_win_state(win: Ptr) -> I32:
+    when win == 0:
+        return GUI_ERR_ARG
+    return (*(win as *GuiWindow)).state as I32
+
+fn gui_win_root(win: Ptr) -> Ptr:
+    when win == 0:
+        return 0 as Ptr
+    return (*(win as *GuiWindow)).root
+
+fn gui_win_page(win: Ptr) -> Ptr:
+    when win == 0:
+        return 0 as Ptr
+    return (*(win as *GuiWindow)).page_id
+
+fn gui_win_revision(win: Ptr) -> U32:
+    when win == 0:
+        return 0 as U32
+    return (*(win as *GuiWindow)).revision
+
+fn gui_win_tree_len(win: Ptr) -> I32:
+    when win == 0:
+        return 0
+    return (*(win as *GuiWindow)).tree_len
+
+fn gui_win_frames(win: Ptr) -> I32:
+    when win == 0:
+        return 0
+    return (*(win as *GuiWindow)).frames
+
+fn gui_win_ignored(win: Ptr) -> I32:
+    when win == 0:
+        return 0
+    return (*(win as *GuiWindow)).ignored
+
+# 脏标记：渲染层每帧问一次，取走即清（不取就一直脏是错的：那等于每帧全绘）
+fn gui_win_needs_draw(win: Ptr) -> I32:
+    when win == 0:
+        return 0
+    when (*(win as *GuiWindow)).needs_draw == 0:
+        return 0
+    return 1
+
+fn gui_win_take_draw(win: Ptr) -> I32:
+    when win == 0:
+        return 0
+    let w: GuiWindow = *(win as *GuiWindow)
+    let d: U8 = w.needs_draw
+    w.needs_draw = 0 as U8
+    *(win as *GuiWindow) = w
+    return d as I32
+
+# 命中即焦点。未命中回 0 但**不改**焦点：点空白处不该把输入框的光标踢掉
+fn gui_win_focus_at(win: Ptr, x: I32, y: I32) -> Ptr:
+    when win == 0:
+        return 0 as Ptr
+    let w: GuiWindow = *(win as *GuiWindow)
+    when w.root == 0:
+        return 0 as Ptr
+    let hit: Ptr = widget_hit_deep(w.root, x, y)
+    when hit == 0:
+        return 0 as Ptr
+    w.focus = hit
+    *(win as *GuiWindow) = w
+    return hit
+
+fn gui_win_focus(win: Ptr) -> Ptr:
+    when win == 0:
+        return 0 as Ptr
+    return (*(win as *GuiWindow)).focus
+
+fn gui_win_close(win: Ptr) -> I32:
+    when win == 0:
+        return GUI_ERR_ARG
+    let w: GuiWindow = *(win as *GuiWindow)
+    when w.state == GUI_WIN_CLOSED:
+        return GUI_ERR_CLOSED
+    let to: I32 = gui_win_edge(w.state as U32, GUI_WEV_CLOSE)
+    when to < 0:
+        return GUI_ERR_ROW
+    w.focus = 0 as Ptr
+    when w.root != 0:
+        widget_tree_free(w.root)
+    w.root = 0 as Ptr
+    w.page_id = 0 as Ptr
+    # 树没了，文本的来路也跟着走：留着模型就是留着一份没人读的 256 KiB
+    gui_frame_release_model()
+    w.tree_len = 0
+    w.needs_draw = 0 as U8
+    w.state = to as U8
+    *(win as *GuiWindow) = w
+    return GUI_ERR_OK

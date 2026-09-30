@@ -81,8 +81,8 @@ const HS_CKEY = 32
 const HS_SKEY = 32
 const HS_IV = 4                                # AEAD 的隐式盐只有 4 字节：4 + 8 = 12 正好一个 nonce
 const HS_KB_LEN = (HS_CKEY + HS_SKEY + HS_IV + HS_IV)      # = 72
-const HS_EXP_IV = 8                            # TLS 1.2 GCM 的显式 nonce
-const HS_TAG = 16
+const HS_EXP_IV = REC_EXP_IV                   # 显式 nonce：同一个数不在两层各写一遍（§62）
+const HS_TAG = REC_TAG_MAX
 const HS_AAD_LEN = 13                          # seq(8)+type(1)+ver(2)+明文长(2)（判据 10 + RFC 5246 §6.2.3.3）
 const HS_NONCE_LEN = 12
 const HS_VER = 0x0303
@@ -815,8 +815,13 @@ fn hs_on_cert(h: Ptr, p: Ptr, n: I32) -> I32:
         off = off + 3
         when clen <= 0 || off + clen > lim:
             return hs_fail(h, CR_ERR_DER, HS_WHY_MSG)
-        let added: I32 = 0
-        let rc: I32 = hub_chain_add(v.chain, ptr_add(p, off), clen, &added as Ptr)
+        # `added` 是 `hub_chain_add` 的 `I32` 出参（可空）→ 堆 out 单元（§17.4-4）：
+        # 栈上 `I32` 的地址在 §7.6a 之后已无拼法，`added as Ptr` 是被 §3.5.2
+        # 规则 4 禁止的整数→指针，给的是值 0（bug.md §92.15）。本处不读它，
+        # 给单元即可。
+        let added_cell: Ptr = ptr_calloc(4, 1)
+        let rc: I32 = hub_chain_add(v.chain, ptr_add(p, off), clen, added_cell)
+        ptr_free(added_cell)
         when rc != 0:
             # add 失败没有 chainwhy 可填：那一步根本不产链判决，rc 自己就是答案
             # （x509 的解析码）。chainwhy 这一格从头到尾只装 CHAIN_WHY_*，两种来路共用
@@ -839,8 +844,11 @@ fn hs_on_shd(h: Ptr, p: Ptr, n: I32) -> I32:
     when hs_order_bad(h, HS_ST_GOT_CERT, HS_SEEN_SHD) != 0:
         return hs_fail(h, CR_ERR_STATE, HS_WHY_ORDER)
     let v: HsCtx = *(h as *HsCtx)
-    let cw: I32 = 0
-    let rc: I32 = hub_chain_verify(v.chain, v.trust, v.now, v.host, v.hostlen, &cw as Ptr)
+    # `why` 是 `hub_chain_verify` 的 `I32` 出参（可空）→ 堆 out 单元（§17.4-4）
+    let cw_cell: Ptr = ptr_calloc(4, 1)
+    let rc: I32 = hub_chain_verify(v.chain, v.trust, v.now, v.host, v.hostlen, cw_cell)
+    let cw: I32 = ptr_read_i32(cw_cell)
+    ptr_free(cw_cell)
     when rc != 0:
         v.chainwhy = cw
         *(h as *HsCtx) = v
@@ -1104,9 +1112,16 @@ fn hub_hs_flight2(h: Ptr) -> I32:
     ptr_free(msg)
     when rc != 0:
         return rc
-    let one: I64 = 0
-    ptr_write_u8(&one as Ptr, 1 as U8)
-    rc = hs_pend_rec(h, TLS_CT_CCS, &one as Ptr, 1)
+    # CCS 的载荷是**一个字节 0x01**，写完立刻折进出段，不外传。
+    # 这里用 §17.4-4 的**堆 out 单元**：`one` 是 `I64` 局部，而栈上 `I64`
+    # 的地址在 §7.6a 之后已无拼法 —— `one as Ptr` 是被 §3.5.2 规则 4 禁止的
+    # 整数→指针，给的是**值 0**（不是地址）；E1001 对 `I64` 不响，于是
+    # 编译零诊断、所有编译类门禁全过，只在运行期往空地址写 1 字节。
+    # 同型已实测（bug.md §92.15：tls_record 的 `h: I64` → SIGSEGV）。
+    let one_cell: Ptr = ptr_calloc(1, 1)
+    ptr_write_u8(one_cell, 1 as U8)
+    rc = hs_pend_rec(h, TLS_CT_CCS, one_cell, 1)
+    ptr_free(one_cell)
     when rc != 0:
         return rc
     return hs_fin_out(h)
@@ -1226,7 +1241,7 @@ fn hs_on_finished(h: Ptr, p: Ptr, n: I32) -> I32:
 fn hs_on_rec(h: Ptr, r: Ptr) -> I32:
     let v0: HsCtx = *(h as *HsCtx)
     let hd: RecHead
-    let rc: I32 = hub_rec_take(r, v0.inb, HS_BUF_MAX, &hd as Ptr)
+    let rc: I32 = hub_rec_take(r, v0.inb, HS_BUF_MAX, hd as Ptr)
     when rc == CR_ERR_END:
         return 0
     when rc != 0:
@@ -1336,6 +1351,10 @@ fn hub_hs_write(h: Ptr, fd: I32, type: I32, p: Ptr, n: I32) -> I32:
     return n
 
 # 收一条记录：解密封、交内容类型与明文。返回明文长度；-88 = 对端收尾或断开
+# 失败分两族，调用方按 hub_hs_why 分家：**HS_WHY_EOF** 是「记录层去要字节而线上没有字节」
+# （rc=-88 为对面收摊，rc=-82 为 fd 上的读报错，含超时）；其余（-86/-87/告警/重协商）才是
+# 记录层自己的判决。把两族混作一句，上层就再也没法在「对面把流断了」与「这条记录解不开」
+# 之间做不同的处置 —— 见 transport_https 的读环与 bug.md §71。
 fn hub_hs_read(h: Ptr, r: Ptr, fd: I32, type: Ptr, body: Ptr, bcap: I32) -> I32:
     when h == null || r == null || fd < 0 || type == null || body == null || bcap <= 0:
         return CR_ERR_ARG
@@ -1344,24 +1363,33 @@ fn hub_hs_read(h: Ptr, r: Ptr, fd: I32, type: Ptr, body: Ptr, bcap: I32) -> I32:
         return CR_ERR_STATE
     loop:
         let hd: RecHead
-        let rc: I32 = hub_rec_take(r, v.inb, HS_BUF_MAX, &hd as Ptr)
+        let rc: I32 = hub_rec_take(r, v.inb, HS_BUF_MAX, hd as Ptr)
         when rc != CR_ERR_END:
             when rc != 0:
                 return hs_fail(h, rc, HS_WHY_MSG)
+            when hd.type == TLS_CT_HANDSHAKE:
+                # 判据 7：重协商一律作废，**先于解密封判类型** —— 一条明文的握手记录
+                # 正是降级重协商的的形状，若先过一遍 AEAD 就变成「标签不符」，红线还在，
+                # 但报告的理由从「对面想重谈」换成了「这条解不开」。
+                return hs_fail(h, CR_ERR_STATE, HS_WHY_RENEG)
+            # CCS 之后每条记录的载荷都是密文，**告警也不例外**（RFC 5246 §6.2.3.3：
+            # close_notify 在 CCS 之后必须密封）。所以分发顺序是「先开密封、再按明文判类型」，
+            # 而不是拿着密文长度去问「这是不是两字节的告警」。写反的症状在公网端点上必现：
+            # 服务器按 `Connection: close` 回完响应就发 close_notify，长度字段 26（2+8+16），
+            # 告警处理那条 `n != 2` 一判 -87，于是「对面好好收了尾」被报成
+            # 「记录结构坏了」，而 llm_wire 永远没机会结算已经收全的正文。见 bug.md §70。
+            let plen: I32 = hd.len
+            let plain: Ptr = v.inb
+            when v.rxenc == 1:
+                plen = hub_hs_open(h, hd.type, hd.version, v.inb, hd.len, v.tmp, HS_BUF_MAX)
+                when plen < 0:
+                    return plen
+                plain = v.tmp
             when hd.type == TLS_CT_ALERT:
-                rc = hs_on_alert(h, v.inb, hd.len)
+                rc = hs_on_alert(h, plain, plen)
                 when rc != 0:
                     return rc
             else:
-                when hd.type == TLS_CT_HANDSHAKE:
-                    return hs_fail(h, CR_ERR_STATE, HS_WHY_RENEG)   # 判据 7
-                let plen: I32 = hd.len
-                let plain: Ptr = v.inb
-                when v.rxenc == 1:
-                    plen = hub_hs_open(h, hd.type, hd.version, v.inb, hd.len, v.tmp, HS_BUF_MAX)
-                    when plen < 0:
-                        return plen
-                    plain = v.tmp
                 when plen > bcap:
                     return hs_fail(h, CR_ERR_SIZE, HS_WHY_MSG)      # 绝不截断
                 ptr_memcpy(body, plain, plen as U64)

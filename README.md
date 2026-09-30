@@ -1,76 +1,316 @@
 # ByteStream Hub（bshubit）总纲 README
 
-> 一句话：**一切数据皆是 Hub，一切格式先成一棵树，一切分派只经一张表。**
+> **一句话（体系）**：一切数据皆是 Hub，一切格式先成一棵树，一切分派只经一张表。
 >
-> 本文件是体系的入口总纲：讲清楚整个系统如何工作（附流程图），并以
-> **文档管道（doc pipe）**为模板把「打开 → 解码 → IR → 查询/编辑 → 编码 → 保存」全流程跑通一遍，
-> 最后给出统一错误码约定与代码风格规范。详细规范见 [`hub.md`](hub.md) 与
-> `bootcompiler/lang_spec.md`，各层细节见各目录 README / 文件头注释。
+> **一句话（范式）**：**主体变了**——程序不再是主体，模型 / agent 是主体，
+> 程序退化为模型的执行环境。本仓库是这句话的一份可执行答卷。
+>
+> **项目概况（本轮实测 2026-09-28；每个数都能自己复算，命令见 §12.1b）**
+>
+> | 维度 | 数 |
+> |---|---|
+> | 库文件 | 174 个扫描，**174 干净，0 个错误**（那 48 个幻影 API 错已挪进 `network/_unimplemented/` 并在 `scan.sh` 里**显式跳过** —— 见 bug.md §78.17：基线写成「48」会把「别让 48 变大」变成判据，于是真错误不超过 48 就看不见） |
+> | 离线门禁 | **PASS=135 FAIL=0**；诊断质量 `errors.sh` **10/10**（每族都带改法） |
+> | 门禁总量 | `tests/cases/` 181 个案，**136 个有金标并在跑**；`run.sh` 现报出 `SKIPPED=33（探针/活服务 33，**欠金标 0**）` |
+> | 突变脚本 | 13 个（改坏判据必须红，含「按构造量不出来」的诚实记账） |
+> | 交叉验证 | 7 条（C 引导器与 BS 复刻**逐字节一致**）；`sema_cross` 全仓 420 文件 **fail=0**；LSP 走全语料诊断差分门 |
+> | 联机传输 | http **9/9**、https **13/13**（mock，断网可重放） |
+> | 统一内部表示 | **16 支格式**建同一枚 `HubIrModel` |
+> | 代码规模 | L1 1,917 · L2 3,701 · L3 1,972 · **L4 41,765** · L5 2,083 · L6 16,279 · `core.bs` 360 |
+> | 编译器 | C 引导器 5,817+3,151（**根信任**）；BS 侧复刻 8,835（差分交叉验证） |
+> | 文档 | 14,300+ 行，含**缺陷账本 7,100+ 行**（逐断言 + 突变证据 + 不可测记账） |
+>
+> **一句话（自评）**：增量集中在四处——**诊断带改法**、**差分自举**、
+> **对模型产出做代码级校验**、**账本与门禁自身可信度**；其余是称职的常规工程。
+> 七条命题里只有一条（命题②「工作流 = 代码」）**近乎不可伪证**，
+> 而整条依赖链压在它上面 —— 补法见 **§1.7**。逐条裁决见 **§1.5**。
+>
+> 本文件是体系入口总纲：先讲**为什么这么设计**（§一 范式），再讲**系统如何工作**
+> （§二 全景 → §三 真相之源 Hub → §四 Agent → §五 GUI → §六 编译器），
+> 然后以 **文档管道（doc pipe）** 为模板把「打开 → 解码 → IR → 查询/编辑 → 编码 → 保存」
+> 全流程跑通一遍（§七），最后给出统一错误码、代码风格、门禁与扩展指引（§八～§十一）。
+>
+> 设计依据：[`AI编程范式.md`](AI编程范式.md)（范式重构的系统性设计文档）；
+> 详细规范：[`hub.md`](hub.md) 与 `bootcompiler/lang_spec.md`；
+> 子系统形状权威：[`L6-app/agent/README.md`](L6-app/agent/README.md)、
+> [`L6-app/gui/README.md`](L6-app/gui/README.md)。
 
 ---
 
-## 一、系统是什么
+## 一、范式：为什么要有这个仓库
 
-ByteStream Hub 由两部分构成：
+### 1.1 两套隐含假设
 
-| 组成 | 位置 | 职责 |
-|------|------|------|
-| **ByteStream 编译器（bshost）** | `L4-domain/compiler/` ～ `L6-app/compiler/`、`bin/bshost` | **主力编译器**：.bs → C99 → 内部集成 libtcc（exe / 进程内 jit）；配置 `bin/bshost.json` |
-| **LSP 服务（bslsp）** | `L5-pipe/lsp_pipe.bs`、`bin/bslsp` | 长驻 stdio 语言服务，配置 `bin/bslsp.json` |
-| **C 引导编译器（bscc）** | `bootcompiler/`、`bin/bscc` | 自举种子与**差分基准**（--emit-tokens/--emit-ast/--check/--emit-c）；不再用于产出交付二进制 |
-| **Hub 标准库** | `core.bs` + `L1-base/` ～ `L6-app/` | 六层数据表示与处理能力 |
+传统应用开发建立在「需求编码时确定 / 逻辑编译期写死 / 状态在客户端 / 人直接操作程序 /
+改行为要发版 / **程序是主体**」这组假设上。它在确定性需求 + 人工操作的时代是合理的，
+代价是程序越来越重。
 
-常用命令：
+AI 时代的假设换了一整排：需求在**运行时**才确定（用户说一句，意图才明确）、
+逻辑由**模型动态决定**（prompt + 上下文 + 工具调用，而不是 if/else）、
+状态在**服务端 / 会话**（客户端无状态）、
+**agent 是主要「用户」**（人是发起者与验收者，不逐步骤操作）、
+变化靠**数据更新**（改 prompt / 改模板 / 改 JSON，不发版）、
+**模型是主体**，程序是它的执行环境。
 
-```bash
-bin/bshost --check <file.bs>           # 类型检查（诊断与 bscc 逐字节一致）
-bin/bshost --run <file.bs>             # 进程内编译并运行（退出码透传）
-bin/bshost <file.bs> -o out            # 编译为可执行文件（内部 libtcc, 不 fork 外部编译器）
-bin/bshost --emit-c -o out.c <file.bs> # 导出中间 C 代码（排障用）
-bin/bshost --string --jit 'fn main() -> I32:
-    return 3'                          # 字符串源直接运行
-bin/bslsp                              # LSP stdio 服务
-bin/bscc <file.bs> --emit-tokens -     # 导出 token 流（自举词法器交叉验证基准）
-bin/bscc <file.bs> --emit-ast -        # 导出 AST 树（自举语法器交叉验证基准）
-bash tests/run.sh                      # 全部门禁用例
-bash tests/errors.sh                   # 诊断信息质量用例（须 10/10）
-bash tests/scan.sh                     # 全库静态扫描基线（files=130 clean=128 total_errors=48）
-bash tests/agent_http_roundtrip.sh     # LLM 传输联机：127.0.0.1 mock 跑 HTTP 往返（需 python3，独立于 run.sh）
-bash tests/lexer_cross.sh              # 词法交叉：C 词法器 vs L4-domain/compiler/lexer.bs（须 10/10 逐字节一致）
-bash tests/parser_cross.sh             # 语法交叉：C 语法器 vs L4-domain/compiler/parser.bs（须 11/11 逐字节一致）
-bash tests/sema_cross.sh               # 语义交叉：bscc --check vs bs 语义器（全仓 .bs 逐字节一致）
-bash tests/codegen_cross.sh            # 代码生成交叉：bscc --emit-c vs bs 代码生成器
-bash tests/compile_pipe_cross.sh       # 编译管道交叉：L5 管道全流程
-bash tests/fixed_point.sh              # 引导器自举定点（bscc 版）
-bash tests/bshost_cross.sh             # 主力交叉：check + emit-c + 运行（exe 路径 vs jit 路径）三路逐字节一致
-bash tests/bshost_failmodes.sh         # 坏输入差分：不存在/目录/设备文件作源或导入 + 阶段失败具名 + 宿主不死
-bash tests/bshost_fixed_point.sh       # 主力定点：bshost 重建 bshost/bslsp → 定点 + 冒烟
-bash tests/bshost_only_rebuild.sh      # 仅用 bshost 可复现重建全部交付二进制（不调 bscc）
-python3 tests/bshost_serve_cross.py bin/bshost # 长驻 --serve: 帧/JSON 合法性 + 诊断逐条对 bscc + jit 折叠常量 + RSS 收敛
-python3 tests/bslsp_corpus.py bin/bslsp  # LSP 全语料诊断交叉 + 三轮 RSS 收敛（长跑零泄漏）
+| 维度 | 传统范式 | AI 范式 | 本仓库的落点 |
+|---|---|---|---|
+| 主体 | 程序 | 模型 / agent | `L6-app/agent/`（§四） |
+| 行为定义 | 编译期写死 | 运行期生成 | HubIrModel + 三张分派表（§三） |
+| 逻辑载体 | 代码 | prompt + 上下文 + 工具 | 四层 API 注入 + `prompt_build.bs` |
+| 状态 | 客户端持有 | 服务端 / 会话持有 | `session.bs` / `.agent/**`；客户端零状态（§五） |
+| 界面 | 人工设计、固定 | 模型选择 + 填充、动态 | A2UI 模板 + 单树替换（§五） |
+| 变化方式 | 发版 | 数据更新 | 模板库 / 主题 / 图标 / 索引皆 JSON |
+| 人的角色 | 操作者 | 发起者 + 验收者 | 产物验收 + 审批缝（§4.3） |
+
+> **传统范式是编译期写死逻辑、运行期执行；AI 范式是运行期生成逻辑、编译期只提供原语和环境。**
+
+### 1.2 核心命题：客户工作流 = 代码
+
+客户的工作流本质上是一串可执行的操作序列：读输入、做变换、生成产物、校验、输出。
+这串序列全部可以表示为代码——**客户不关心用什么语言写、怎么编译、在哪运行，
+只关心产物是否符合要求**。
+
+由此三条定位：
+
+1. **BS 语言只有一个设计目标：提高大模型生成代码的成功率。**
+   它不需要讨好人类程序员，它需要讨好大模型（§六）。
+2. **编译器只是辅助工具**——从「语言实现主体」变成「大模型生成代码的校验器和执行器」：
+   让生成的代码尽可能一次通过；通不过时，错误信息必须能让模型自我修正（§六）。
+3. **GUI 只是辅助工具**——它是 **agent 状态的投影**，不是应用主体（§五）。
+
+### 1.3 十一条设计原则 → 本仓库的哪一处
+
+范式设计文档收尾列了十一条原则。这里逐条给出**它在代码里的落点**，
+否则原则只是修辞（原则与落点对不上，就是要修的缺陷）：
+
+| # | 原则 | 落点（可判的形状） |
+|---|---|---|
+| 1 | 客户工作流可转为代码执行，客户只为产物买单 | §七 doc 模板全流程 = 门禁 `doc_full_flow.bs`，产物逐字节可重放 |
+| 2 | BS 语言唯一目的是提高生成成功率 | `bootcompiler/lang_spec.md`：无 if/while/for、只有 when/loop、代码风格唯一、显式偏移布局（§9.2） |
+| 3 | 编译器只是辅助工具 | 诊断必须给改法（`tests/errors.sh` 10/10，§十）；错误信息回灌给模型（`tool_compile` 的 `--json-errors`） |
+| 4 | Hub 是真相，agent 是主体，GUI 与编译器都是工具 | 唯一通货 `HubIrModel`（§三）；四/五动词是唯一对外行为（§4.1）；客户端不持状态（§5.2） |
+| 5 | 界面是 agent 状态的投影，不是产品 | A2UI 单向：服务端下发树、客户端只画与回传事件（§五） |
+| 6 | 正确性由 agent 保证、丰富度由模板库保证、演进由数据更新决定 | `ui_validate_tree` 六判是代码不是提示词；模板/主题/图标皆 JSON 数据（agent README §13.4） |
+| 7 | 客户端保持极简，跨平台适配不增加新负担 | `BackendOps` 一层 host_api + 12 件控件闭集（§五） |
+| 8 | 每一层都极简，每一层都解耦 | 六层依赖铁律：只能上向下 import，禁止反向与成环（§2.3） |
+| 9 | 充分使用 hub 现有的数据结构和模块 | GUI 不引入 FreeType/stb，复用 `hub_truetype` + `hub_font_render` + `hub_gfx`（gui README §十四 G8） |
+| 10 | 每个决策都问：它提高还是降低生成成功率 | `hub.md` §九点五裁决记录（A1 否决微调改走检索注入即此问的答案） |
+| 11 | 每个工具都要问：它在为 agent 服务，还是喧宾夺主 | §八 扩展指引「未命中即失败、不落兜底」——工具不许自作主张 |
+
+### 1.4 七条命题的依赖顺序：它们互相生成，不是并排的七条
+
+七条命题若只是并排，它们就只是七条愿望。真正的判据是**它们能否互相生成**：
+
 ```
+③ 生产力主体从人变为大模型            ← 唯一的根因级判断
+      │ 生成
+      ▼
+② 用户工作流均可分解为代码             ← 于是「代码」的生产者要换人
+      │ 生成
+      ▼
+④ 语言/编译器/LSP 都是大模型使用的工具  ← 于是语言要按「模型会不会写错」设计
+      │ 生成
+      ▼
+⑤ Hub 是统一内部表示，承载模型产出      ← 于是必须有**一个**载体而不是一堆格式
+      │ 生成
+      ▼
+⑥ agent 是核心，需长期稳定运行        ← 主体需要一个长期在线的身体
+      │ 生成
+      ▼
+⑦ GUI 退化为展示壳与简单交互窗口       ← 主体需要一个可被观察的表面
+      │ 生成
+      ▼
+① 这是一套完整体系，不是若干软件的组合  ← 七条共用同一套错误协议/门禁/账本
+```
+
+**这条链是本范式最强的一处内在一致性**：③ 不是修辞，它是 ④ 全部设计的**唯一**成因。
+把「主体变了」换成「我们要做一个更好用的库」，④ 立刻塌成一堆口味偏好 ——
+为什么没有 `if/while/for`？为什么布局要显式偏移？为什么要单一风格？
+这三条都只能由「写代码的是模型」回答，不能由「写代码的是人」回答。
+
+### 1.5 逐条裁决：哪条被证成了，哪条只在某个域成立，哪条还欠一刀
+
+| 命题 | 裁决 | 可核对的凭据 | 欠的那一刀 |
+|---|---|---|---|
+| ① 完整体系、从头到尾的重构 | **成立，但有一个必须说出的例外** | 六层 + `core.bs`；扫描 **174 文件 / 174 干净 / 0 错误**；**136** 个离线门禁、13 个突变脚本、7 条交叉验证脚本；文档 14,000+ 行（含 **7,100+** 行缺陷账本） | **根信任仍是 C**：`bootcompiler/compiler.c` 5,817 行 + `bscc_runtime.h` 3,151 行。BS 侧编译器 8,835 行，但当前职责是**差分交叉验证**（`--emit-tokens` / `--emit-ast` / `--check` 的 stderr 与 rc 逐字节一致），不是产物生成者。自举脚手架是常规做法，但「从头到尾」这句话必须带这个尾巴 |
+| ② 工作流均可分解为代码 | **在「可判定」这一侧成立；不可判定的一侧没有划界** | §七 doc 全流程＝`doc_full_flow` 等门禁，产物逐字节可重放 | **这条现在近乎不可伪证**，因而不可伪证的命题撑不起上面整条链。严谨写法是：「凡**可判定**的步骤都归约为代码；不可判定的判断留给模型，模型**只负责产出待判定的数据**」。那条界就是 `ui_validate_tree` / `tree_validate_plan` ——「校验要么真跑、要么不存在」 |
+| ③ 主体从人变为大模型 | **成立，是唯一的根因判断** | 它的直接产物：无控制流关键字（写了就 E 诊断）、显式偏移、单一风格、**诊断必须带改法**（`tests/errors.sh` 10/10，每族都带「改法：」） | 无。这条是全仓库最扎实的一处 |
+| ④ 语言/编译器/LSP 是模型使用的工具 | **三条全部成立，且 LSP 侧有比预期更硬的凭据** | 语言：`lang_spec.md` 2,118 行 + §9.2 风格唯一 + 布局纪律；工具面：`tool_compile` 的 `--json-errors` 回灌给模型；**LSP：`bslsp_corpus.py` 拿全仓库每一支 `.bs` + `tests/errors/` 的反例逐个 didOpen，断言它 `publishDiagnostics` 的路径/行/列/消息与 `bscc --check` **逐条相同**，并跨轮断言 RSS 平稳** | 无。补一句**写法**上的建议：`bs_lsp.bs` 只有 93 行，薄是**架构义**的（一个壳），但范式若要主张「LSP 是模型用的工具」，还该补一条**交互面**的门禁（悬停/跳转/补全给不给得对）——现在量的是「诊断一致性」，不是「编辑体验」 |
+| ⑤ Hub 是统一内部表示 | **在「可被模型读写的域」已证成；在字节域与像素域刻意不成立** | **16 支格式**建同一枚 `HubIrModel`（9 document + 7 data），一个 kind 集、一套错误码 | 必须收窄措辞：图像 / 密码学 / 网络包 / GUI 帧 / agent 状态都**不走** `HubIrModel`，它们走 `HubSlice` 这枚三字段载体。准确说法是「**载体统一、载荷不解释**」——像素与字节域的统一在载体而非语义。这不是缺陷，但写成「统一内部表示」而不划界，就是一个撑不住的普适命题 |
+| ⑥ agent 是核心、长期稳定运行 | **成立，且是投入最重的一处** | P0～P7 已落地；10 件工具 + `tool_guard`；会话/预算/取消/调度；常驻宿主；知识底座 ckb；三档基准。L6 16,279 行里 agent 占主体 | 「闭集大小是拍的」这条自己已认（12 件控件、8 件工具、6 格预算）。且 P8 只剩 **G6**（`agent_ui_page_roundtrip`）未落地 |
+| ⑦ GUI 退化为展示壳 | **定位成立；与现状的观感冲突，但冲突可解** | 客户端零状态、单树替换、`BackendOps` 一张表、**闭集 12 件**——壳在**表**这一格是真的：`WidgetOps.measure/layout` 至今仍是 `gui_stub_noops3`（布局由中心求解器 `gui_layout` 统一做，`grow=fit` 回 -242） | 观感冲突在于：GUI 恰是**全库取证最密的一处**（`gui_render_headless` 二十四案逐区像素取证 `n minx miny maxx maxy sr sg sb sa`，另 9 张门禁）。像素级断言与「壳」相反。**解法不是改代码而是改措辞**：「壳」是**架构义**的（无状态、无业务逻辑、决策全在服务端），不是**范围义**的（代码少）。执行集中在中心求解器，正是范式最想要的那一格——§5 补一句即可 |
+
+### 1.6 范式的真实增量：哪几处确实难，哪几处是常规工程
+
+诚实的账，分两栏。**把常规工程说成创新会让整个范式失信**。
+
+**真正难、且别处少见：**
+
+1. **语言按「模型会不会写错」设计，且这个判据被做成可伪证的。**
+   无控制流关键字、显式偏移、单一风格只是表象；真正锋利的是**诊断带改法**：
+   `[E1005] 未定义的函数 'fe_from_bytes': … 幻影 API 改法: 检索确认实际函数名; 跨模块函数需先 import 其定义模块`。
+   「告诉模型怎么修」和「告诉人哪里错了」是**两种不同的编译器产物**。10/10 诊断族都带改法。
+2. **自举用差分交叉验证，而不是用信念。**
+   7 条交叉脚本要求 C 编译器与 BS 复刻在**词法 token、AST、`--check` 的 stderr 与 rc 上逐字节一致**。
+   这把「我们用 BS 写了个编译器」从声明变成了**差分测试**。本仓库做这件事的门槛很高。
+3. **对模型产出做代码级校验，而不是提示词级请求。**
+   `ui_validate_tree` 是代码；提示词里从不写「请你自查」。范式说「要么真跑、要么不存在」，
+   这条被真的执行了。
+4. **缺陷账本是一等公民。** 6,713 行，逐断言的表、突变证据、以及**「按构造量不出来」的诚实记账**
+   （含可证的两条：base64 的 B1/B4、bson 的 D3）。这类账本罕见且真的有用。
+5. **门禁自己的可信度被当成对象来审。** 本会话查出 `run.sh` 里一个 `continue`
+   让 168 个案中的 57 个**一次也没跑过**，而收尾仍读「PASS=111 FAIL=0」——
+   于是改成**报出跳过数并区分「欠金标」与「本就是探针」**（§10.4）。
+
+**常规工程（必要，但不必声称创新）：**
+
+- 六层分层 + 依赖铁律（行业标准，本仓库的增量是**机器检查**：扫描 174 文件、**174 干净、0 错误**）
+- C 作目标 + libtcc JIT + 外部 AOT 工具链（标准编译器构造）
+- JSON 作数据驱动扩展面（主题/图标/模板皆 JSON = 按数据插件，标准做法）
+- 「agent + 工具」（标准）
+- 「GUI 作薄客户端」（标准）
+
+**结论：增量集中在错误协议、差分自举、对模型产出的代码级校验、以及账本这四处；
+其余是称职的常规工程。** 这个分布是健康的——一个体系的地基必须是常规的，
+它的价值才在承重结构上。
+
+**而差分自举有一个已量到的天花板**（`ARCH_REVIEW.md` §3.1）：它**抓「两边不一样」**，
+**抓不到「两边一起错」**。本轮补的 `tests/spec.sh` 就是补那一半 ——
+它让两侧**各自对上规范**。
+
+**两轮共抓到 3 处两侧一致地违反规范，差分门禁一条都抓不到**：
+
+| 规范 | 规范说的 | 两侧实测 | 状态 |
+|---|---|---|---|
+| §11.1 | 常量表达式溢出 = 编译期错误 | `2147483647 * 2` 静默折成 **`-2`** | 已修 `[E1019]` |
+| §11.2 | 常量表达式除零 = 编译期错误 | `1 / 0` 静默折成 **`0`** | 已修 `[E1025]` |
+| **§17.4-1** | 「`&p` / `p as Ptr` 得到的是**副本地址**」＋「偏移写与字段名写**结果一致**」 | `p as Ptr` 指向**调用方那个对象**（绕过入口副本），出口写回**静默覆盖**通过它做的修改 → `cast a=77 b=88`（调用方原封不动） | **红着钉住**，**13 处生产代码已是同一形态**（`bug.md` §82） |
+
+**而两族门禁是互补的，任何一族单独都会漏**（`bug.md` §82.4）：落 E1019 时我在 BS 侧
+漏了运算符参数，`16777216 - 4096` 被按乘法误判溢出，于是 `bscc` 放行而 `bshost` 报错 ——
+`scan.sh` 抓到（`clean=168 total_errors=6`），而 `spec.sh` **全绿没抓到**
+（它判「各自对上规范」，管不了两侧互不一致）。反向已实证三次（上面那三条）。
+
+**首跑还抓到了我自己一条假断言**（`bug.md` §79.5，比那两条更值钱）：
+我把 §11.3 的「**变量**移位量 → **运行期** trap」记成了「SIGSEGV」，
+而那一行 `dumped core` **`abort()` 也打** —— 实测 `exit=134` = SIGABRT，
+两侧生成 C 里**都有规范要求的那格守卫**，功能早就在那里。
+根因是**判据的类型**跟着「我以为会怎么错」走：我给它写了 `.err`（编译期错误），
+等于要求一个按规范在运行期 trap 的编译器**提前编译失败**。
+所以这套件现在有**三档判据**（`.out` / `.err` / `.trap`），
+**类型必须逐条对着规范那句话定**。
+
+### 1.7 范式最需要补的一刀：命题②的界
+
+上面七条里，**只有②近乎不可伪证**，而整条依赖链压在它上面。这不是措辞问题：
+
+- 若②按字面理解（「均可」），那么「凡不能归约为代码的东西」这一集合没有名字，
+  而**没有名字的东西无法被工程管理**——它会渗进实现，变成「这里要人工判断一下」。
+- 收窄成「凡**可判定**的归约为代码；不可判定的交给模型，模型只产出待判定的数据」之后，
+  那个集合立刻有了名字与形状：**它就是「可判定的代码判定」的补集**，
+  而本仓库已经有一整族这样的判定器（`ui_validate_tree` / `tree_validate_plan` /
+  `hub_rpc` 的码族 / `errors.sh` 的十族）。
+- 一旦这么说出来，「校验要么真跑、要么不存在」就不再是一句原则，
+  而是**「把不可判定的部分压缩到最小」这一目标的可测形式**。
+
+这一刀值得现在补，因为它改变的是**验收标准**，不是措辞。
+
+**这一轮补上的三处硬缺口**（2026-09-29 审查，详见 [`ARCH_REVIEW.md`](ARCH_REVIEW.md)）：
+
+1. **范式的核心指标没有任何自动化测量** —— `bench.sh` 三档里**进门禁的两档全是 mock**
+   （mock 档的「模型」是 `agent_bench.bs:83` 一段写死的 JSON），**唯一有真模型的 live 档
+   缺 env 就跳过且不判失败**。所以「BS 语言为生成成功率服务」这句话目前**不可证伪**。
+2. **同一份语言有两份实现**（C 引导器 9,192 行 + BS 前端 6,444 + BS 后端 2,647 = 18,283 行），
+   耦合它们的**只有 7 条差分脚本**；而 `lang_spec.md` 的 **63 个代码块一次也没被执行**，
+   以规范为判据的门禁**零个**。**差分抓「不一致」，抓不到「两边一起错」。**
+3. **「长期稳定运行」落在唯一没有 soak 门禁的子系统上** —— RSS 收敛门禁覆盖编译器宿主
+   （**4 轮**）与 LSP，**agent 侧零个**，而它的 README §九 自己写着「内存纪律（长跑服务的生死线）」。
+
+第 1 条是本范式**最要紧的**方向性风险：**指标没在量，方向就不可证伪**。
+最高性价比的修法是**把 live 档变成进门禁的档**（`ARCH_REVIEW.md` §5.1）。
 
 ---
 
-## 二、六层架构
+## 二、体系全景
+
+### 2.1 架构全景（谁操作谁）
 
 ```
-L6  app       应用层     agent（智能体四动词/工具/ACP） · compiler（bshost/bslsp 宿主与 JSON 配置）
+                    ┌──────────────────────────────┐
+                    │           Agent（核心）        │
+                    │  读 / 改 / 生成 / 建立关系      │
+                    └──────────────┬───────────────┘
+                                   │ 操作
+                                   ▼
+                    ┌──────────────────────────────┐
+                    │      文档 Hub（统一内部表示）   │
+                    │  文本 / 结构 / 代码 / 表格 /   │
+                    │  图表 / UI 树 / 关系 / 元数据   │
+                    └──────┬────────────────┬──────┘
+                           │ 编解码          │ 投影
+                           ▼                ▼
+              ┌────────────────────┐  ┌──────────────────┐
+              │  外部文档格式        │  │  GUI（辅助工具）   │
+              │  docx/md/json/代码  │  │  展示 agent 状态  │
+              │  表格/图表/...      │  │  接收简单交互      │
+              └────────────────────┘  └──────────────────┘
+```
+
+**Hub 是真相，agent 是主体，GUI 和编译器都是工具。**
+
+### 2.2 客户工作流的执行路径
+
+```
+客户工作流（一段可执行的操作序列）
+    ▼
+BS 代码  ◀── 大模型生成（成功率是核心指标）
+    │
+    │  编译器（辅助工具）
+    ▼
+C 代码（可移植 IR，受控有限子集）
+    ├──▶ libtcc JIT（内存执行）      ← bin/bshost --run / --jit
+    └──▶ 外部工具链 AOT（交叉编译）   ← Win / Mac / Android / 鸿蒙
+    ▼
+产物（文档、程序、界面、报告……）
+    ▼
+客户检查：产物是否符合要求（能自动判的就进门禁，见 §十）
+```
+
+### 2.3 六层架构
+
+```
+L6  app       应用层     agent（智能体四/五动词·工具·ACP·宿主） · compiler（bshost/bslsp 宿主与 JSON 配置） · gui（投影壳，形状已定）
 L5  pipe      管道层     doc_pipe · render_pipe · net_pipe · compile_pipe · lsp_pipe   ← 三支柱
-L4  domain    领域层     codec/document · codec/data · network · media · document · system · compiler（自举前端）…
-L3  interact  交互层     message · event · command · rpc · pipeline · statemachine …
-L2  structure 结构层     slice · map · set · tree · table · **hub_ir（统一内部表示）** · hub_fn 惯例 …
-L1  base      基础层     header · value · ref · handle · ptr · text …
+L4  domain    领域层     codec/document · codec/data · network · media · document · system · font · compiler（自举前端）· gui（**8 模块已落地**）…
+L3  interact  交互层     message · event · command · rpc · pipeline · statemachine · scheduler …
+L2  structure 结构层     slice · map · intmap · set · tree · table · buffer · **hub_ir（统一内部表示）** · hub_fmt（双遍式格式化）…
+L1  base      基础层     header · value · ref · handle · ptr · text · slot · **hub_fn（回调载体）** …
 core.bs                类型段位、HubHeader、根类型
 ```
 
 **依赖铁律**：只能上层 import 下层（L6 → L5 → L4 → L3 → L2 → L1），禁止反向与成环。
+同层允许有限组合（L3 的 HubRPC 复用 HubMessage），不许成环。
+
+**层索引**：每一层目录都有一份 `README.md`（该层有什么、怎么用、往哪儿扩）。应用层另有
+两份**形状权威**——`L6-app/README.md` 是层索引（谁是主体、唯一接缝、扩展动作），
+`L6-app/agent/README.md` 与 `L6-app/gui/README.md` 各写 A2UI 帧契约的一半。
+
+### 2.4 各层定位
+
+| 层 | 传统定位 | BS 体系定位 |
+|---|---|---|
+| 语言 | 程序员表达工具 | 大模型生成目标（§六） |
+| 编译器 | 语言实现主体 | 辅助工具：校验 + 执行（§六） |
+| C 代码 | 目标代码 | **可移植 IR**（§6.2） |
+| GUI | 应用主体 | agent 状态投影（§五） |
+| agent | 功能模块 | **体系核心**（§四） |
+| 客户 | 操作者 | 产物验收者（§1.2） |
 
 ---
 
-## 三、核心思想：一棵树 × 三张表
+## 三、真相之源：Hub 与「一棵树 × 三张表」
 
-所有网络协议、所有文档格式、所有渲染目标，本质上都是同一条生命周期套在同一棵树上：
+所有网络协议、所有文档格式、所有渲染目标（含 UI 树），本质上都是同一条生命周期套在同一棵树上：
 
 ```
                        ┌────────────────────────────────────────────┐
@@ -96,16 +336,213 @@ IR 节点种类（`L2-structure/hub_ir.bs`）：
 | NULL | 0 | 空 | DOC | 7 | 有序块链（块语义看 tag） |
 | TEXT | 1 | 借用字符串 | RAW | 8 | 原文兜底（无损保留） |
 | INT | 2 | 整数 | PAIR | 9 | 键值对（子0=键，子1=值） |
-| FLOAT | 3 | 浮点 | | | |
-| BOOL | 4 | 布尔 | 信封 | | `HubIrModel{arena, root}`，`header.type = HUB_IR_MODEL(24)` 自判别 |
+| FLOAT | 3 | 浮点 | 信封 | | `HubIrModel{arena, root}`，`header.type = HUB_IR_MODEL(24)` 自判别 |
+| BOOL | 4 | 布尔 | | | |
 | SEQ | 5 | 有序序列 | | | |
 | MAP | 6 | 映射（子须为 PAIR） | | | |
 
+**Hub 是 agent 的工作台**：模型的产物（BS 代码、文档、UI 树、数据）都放在 Hub 里，
+agent 在其中读写、修改、建立关系；编译器是「把 BS 代码变成可执行产物」的一个工具，
+GUI 是「把 agent 状态投影成界面」的一个工具。
+
+**表达力自检**（范式 §4.2 五条要求逐条对号）：
+① 八种 kind + tag 信封承载文本/结构/代码/表格/UI 树/元数据；② 编解码器可插拔（§十一）；
+③ 稳定句柄 `U64`（带世代）可寻址、可 diff、编辑日志可增量回放；④ 关系载体 = PAIR/SEQ 子链
++ `@related` 头注释 + `ckb` 的 import 图（§4.4 L2）；⑤ 视图是投影不是真相（§五）。
+
 ---
 
-## 四、模板全流程：以 doc 管线为例
+## 四、Agent：体系的核心（**已落地**）
 
-### 4.1 流程图
+> 形状权威：[`L6-app/agent/README.md`](L6-app/agent/README.md)。本节只给全景与索引。
+
+### 4.1 对外只有动词
+
+| 动词 | 走向 | 底层 | 状态 |
+|------|------|------|------|
+| `agent_read(a, 源文本, 格式)` | 文档管道入 | doc_pipe parse → 模型句柄写入会话上下文 | 已落地 |
+| `agent_edit(模型, 句柄, 新文本)` | IR 原语 | `ir_set_text`（返回编辑日志条数） | 已落地 |
+| `agent_render(模型, 目标, out)` | 渲染管道出 | `render_pipe_model_emit` | 已落地 |
+| `agent_send_model(模型, 协议, 管道)` | 网络管道出 | `json_encode` → `net_conn_send` | 已落地 |
+| `agent_show(会话, 模板 id, 槽填充, out)` | A2UI 投影出 | 模板 `build_fn` → `ui_validate_tree` → render_pipe `"a2ui"` | **已落地**（`ui_page.bs`，门禁 `agent_ui_show`） |
+| `agent_progress(流, cfg)` | agent 动态投影 | `OrchCfg` 八组计数 → progress 帧（合并窗口） | **待落地**（P5） |
+
+Agent 不接触裸文本与裸 socket；一切能力都是「查表 → 调表里的函数 → 翻错误码」。
+
+### 4.2 已落地的八件子系统件（要点）
+
+| 件 | 一句话 | 权威节 |
+|---|---|---|
+| 八件工具（read/write/edit/bash/compile/api_lookup/api_detail/plan） | 唯一挂载点 `tools/registry.bs`，带 JSON schema + risk + approval | agent README §四 |
+| `tool_guard` | **全库唯一**工具调用路径：查表→enabled→预算→红线→审批→执行→截断，七环一条路 | §六 |
+| 三条保护红线 | 禁改 `tests/expected/**`、`bootcompiler/**`、放宽门禁/守卫自身——**用代码而非提示词约束模型** | §六 |
+| `LoopBudget` | 六格额度（turns/compiles/tools/tokens/wall/gate）唯一削减点 `budget_charge`；超额读数不夹回 | §3.2 |
+| 任务树 + 计划硬校验 | 申报→校验→带理由退回→再退回即降级，四步全在代码；证据推进、失败沿依赖传播 | §七 |
+| 知识底座 ckb | 索引 / L0 能力地图 / L1 两件检索 / L2 import 图预取 / L3 编译器兜底 | §十 |
+| `session` + `AgentHost` | 确定性 JSON 落盘、裁剪保首尾、身份白名单；JSON-RPC 宿主五方法 + 反向审批；非单例（多宿主交错） | §3.3 / §3.7 |
+| `prompt_build` | 系统提示 = 骨架 + 账户工作区 + L0 地图 + L2 预取 + 画像规则 + 任务树段，就地改写链首 system 行 | §3.6 |
+
+### 4.3 协议与部署形态
+
+- **ACP**（agent ↔ GUI、agent ↔ agent）：进程内 HubMessage，7 个子类型（CONNECT/REQUEST/RESPONSE/EVENT/CANCEL/DISCONNECT…）。
+- **A2UI**（agent ↔ GUI 传 UI 树）：一行一帧 JSON，**复用 `rpc_frame.bs` 的换行分帧**，不另立帧层。
+- **JSON**：控件树、图标库、模板、配置的载体格式。
+- **部署**：GUI 是客户端；agent 可驻服务器，也可驻本地（`host_serve_stdio` / TCP 同一份代码）。
+- 方法集现状：`initialize` / `session/new` / `session/prompt` / `session/cancel` / `session/permission`；
+  界面投影要再加 `ui/show`（服务端反向请求）与 `ui/event`（客户端通知）——**未落地**。
+
+### 4.4 与 GUI 的唯一接缝
+
+两份 README **只在 A2UI 帧契约一处握手**（gui README §六 ↔ agent README §十三）。
+两侧各自落地时必须同期将同一帧文本喂给同一编码器比对，
+**单独落地任何一侧都不算完成**（否则「接缝」只是两份各写各的文档）。
+
+---
+
+## 五、GUI：agent 状态的投影（**渲染已落地且是全库取证最密的一处；P8 投影只剩 G6**）
+
+> 形状权威：[`L6-app/gui/README.md`](L6-app/gui/README.md)（视图布局、三张表、Schema、错误码、门禁）。
+> `L6-app/gui/` 只有 `gui_window.bs` 一个文件，**形状在 `L4-domain/gui/`（8 个模块）**——
+> 这一分法本身就是本范式的一个可判后果：**壳要薄，所以壳里没有逻辑，只有窗口与热加载回环**。
+> 渲染链路已落地并有 10 张门禁（`gui_render_headless` 二十四案逐区像素取证是全库最密的一处），
+> 所以下面这一节讲的不是「将来要做什么」，而是「为什么它可以这么薄，以及薄在哪一格」。
+
+### 5.1 职责变窄，不是变简单
+
+AI 时代的 GUI **退化为一个展示壳**：展示 agent 的动态，并进行一些简单交互。
+复杂的东西（布局求解、状态、逻辑、业务）上移到服务器，客户端只保留「渲染 + 事件」这一最薄的核心。
+
+### 5.2 三层与单树替换
+
+| 层级 | 职责（唯一） | 位置 |
+|---|---|---|
+| **app** | 字体加载与三级缓存、主题、图标库、配置、主窗口创建/消息派发/销毁 | `L6-app/gui/gui_app.bs` |
+| **mainwindow** | 动态创建控件树（JSON）、整树替换、焦点与命中、转发消息 | `gui_window.bs` |
+| **widget** | 全部自绘（零原生控件） | `L4-domain/gui/gui_widget.bs` + 各控件 |
+
+```
+每个控件在 image 上自绘  ──bitblt──▶  上层控件  ──bitblt──▶  主窗口表面  ──present──▶ 平台后端
+```
+
+- 控件镶嵌在**布局**中，位置和大小只由布局求解结果决定；
+- 外观**不硬编码**，颜色/间距/圆角/字号一律来自**主题**（`resource/themes/*.json`）；
+- 图标采用 **`resource/` 下 JSON 格式的图标库**，运行期只贴不自绘。
+
+客户端永远只持有**一棵当前页面的 UI 树**：切页 = 整树替换、热加载 = 替换重绘、推送 = 同一代码路径。
+**没有路由、没有页面栈、没有导航器**——页面栈归服务端（`UiPage` 链，agent README §13.8）。
+
+### 5.3 模板机制（界面正确性的来源）
+
+```
+预置页面模板库 ──agent 选择──▶ 页面模板 ──agent 填充──▶ 具体 UI 树 ──▶ 客户端绘制
+                                                                    │
+                                                       需要回传时 ◀──┘
+```
+
+agent 只管语义（选哪个页面、填什么内容、绑定什么事件），**结构由模板保证**，
+畸形树出不了服务端（`ui_validate_tree` 六判是代码，agent README §13.4）；
+客户端仍兜底一次（未注册控件类型 → 整帧拒收 `GUI_ERR_KIND`，绝不画兜底控件）。
+模板可组合、可嵌套子模板，深度 ≤ 6。
+
+### 5.4 首批控件（12 件闭集，`WIDGET_MAX = 16`）
+
+单行/多行输入框（登录、输入需求）· 图像（logo）· 多页面（页面控制）· 标签 ·
+一组单选 / 多选（方案选择）· 按钮（触发动作）· 可变高度自绘项目列表（会话历史）·
+折叠容器（分组收纳）· 进度条（展示 agent 动态）· 结果表。**表外控件不存在。**
+
+### 5.5 平台适配边界
+
+语言跨平台、输出的 C 跨平台，平台差异压缩到 `host_api` 一层——
+本层写成 `BackendOps` 表的四件事：**开窗口、给表面、转事件、提交帧**。
+桌面走 X11 / Win32（既有裸 extern 的 .bs 封装），移动端（Android / 鸿蒙）各写一套薄适配（表加行）。
+`"headless"` 是这张表的**正式一行**：内存表面 + 事件注入 + 帧缓冲落期望文件——
+它是「GUI 是投影」这句话第一次能被机器判定的原因（gui README §十二 P2、§十三）。
+
+### 5.6 核心难点不在渲染，在字体排版
+
+渲染底座已齐（`hub_image` / `hub_image_fx` 的 bitblt / `hub_gfx` 裁剪栈 / `hub_gpath` 圆角描边 /
+`hub_layer` z 序 / `hub_truetype` + `hub_font_render` 定点光栅与字形缓存）。
+**缺的是排版**：换行与行盒已落地（`L4-domain/font/hub_text_wrap.bs`，门禁 `gui_text_wrap`），把行盒装进框也已落地（`L4-domain/gui/gui_text.bs`：对齐 / 按框高裁行 / 省略号回退，门禁 `gui_text_layout`），把一棵树装进框也已落地（`L4-domain/gui/gui_layout.bs`：前序盒数组 + 后序绘制链，溢出是状态、量不出就出声，门禁 `gui_layout`），一个码点归哪一档也已落地（`L4-domain/gui/gui_fontset.bs`：同尺度收档 + 首中即止 + 占位不算覆盖 + `settle` 独占 -252，门禁 `gui_fontset`），**把一棵算好盒的树画到一块像素上也已落地**（`L4-domain/gui/gui_surface.bs` 1001：自有像素 + 本帧现场 + 前序走树，`label`/`progress`/`button`/`pages`/`input_line`/`input_multi`/`list_rows`/`collapse`/`table_view`/`radio_group`/`check_group` 十一件真自绘 —— 正文那条腿只有一份（`gui_glyph_text`，label / button / input_line / input_multi 四件共用），脸与描边那一对也只有一份（`gui_face_paint`，button、pages、list_rows、collapse、table_view 五件共用），button 第一次把脸（`bg`）、描边（`border`）、字（`fg`）叠在同一个盒上，`pages` 第一次让容器自己铺底（父子同树的「前序」从此可判：把下钻改成后序，父就把子擦掉），`list_rows` 第一次让容器**不只铺底**（行分隔线的三格 —— 子盒顶 / 可绘区 / `border_w`+`border` —— 全有产地，而行高数组、滚动偏移、回收窗口还在 `impl` 里没产地，所以「可变高度」与「滚动」今天不画），`collapse` 是第三件会画的容器（它多画的那件事是**盒顶那一行标题**：把可绘区收成 `line_px` 一行，「父的字在上、子的墨在下」这条不重叠才第一次可判，且**父不代子画一个字**；展开位图无产地，所以一枚恒定的三角也不画），`table_view` 是第四件会画的容器、也是这一表里唯一一件二维的（它多画的那件事是**列线**：位置取子盒的 `box_x`、高取这张子盒自己的高，两格都由布局写进控件；**只画列线不画行线** —— 行线那条腿在 `list_rows`，两件各画一轴；列宽数组没有产地，所以既不按子数等分、也不按可绘区缩进），`radio_group`/`check_group` 是第五、第六件会画的容器，也是这一表里**第一次把「选项」接到产地**的两件（接的是子链而不是新格键：选中态早有产地 —— 帧里的 `v` 整数进 `Widget.value`，缺的只有选项文本，所以产地侧的改动就是容器表那两行；标记压在子盒左沿之外、右沿正贴住那条左边线，**序号跟文档序不跟可见序**，形状分岔只取 `kind` 这一格、不开布尔参数，位图只有 64 位 —— 第 65 项出 -217 且判在铺脸之前），剩下一件（`image`）逐件回 -212，且它要画的那件事今天连产地都没有；`input_line` 交出的口径是「单行在帧里没有产地，只能由绘制层把可绘区收成一行兑现」，且它不铺脸（底归容器），`input_multi` 交出的口径是「行数有产地（`s.rows`），但它赢不过盒」—— 两把尺取小；图集的生产者与落色在 `font/hub_font_bake.bs` / `font/hub_font_draw.bs`，门禁 `gui_render_headless` 逐字节 22 案 / 113 靶（112 灭 + 1 靶的落点是语言自己的移位陷阱，见 bug.md §55.6））；`gui_layout` 读的那张前序规格表也有产地了（`gui/gui_frame.bs` §七 `gui_frame_specs`：帧里的 `l` 六键 → 一行一节点，判在建树之前，门禁 `gui_frame_tree` 案 10）；仍欠字形缓存淘汰，以及把回退链接进换行与盒求解；窗口层尚无 .bs 封装、无剪贴板、无脏矩形。
+缺口与「归谁补」逐条记在 gui README §十 的请求单——**不许在 GUI 层绕过自己的下层**（§十末句）。
+
+---
+
+## 六、语言与编译器：辅助工具的正确姿势
+
+### 6.1 BS 语言的定位与五条设计原则
+
+传统语言追求程序员效率 / 性能 / 生态，特性越多越好，允许歧义，风格多样，靠人 review；
+BS 语言反过来：**语法简单规整可预测、特性最少化、禁止歧义、代码风格唯一、由大模型写、靠编译+校验+测试审查。**
+
+1. **语法简单、规整、可预测**——减少生成时的歧义；
+2. **特性最少化**——每个特性都要问「它提高还是降低生成成功率」；
+3. **错误处理显式、结构化**——便于模型自我修正；
+4. **代码风格唯一**——不留「选择风格」的空间；
+5. **专为特定领域设计**——不做通用语言，只做能可靠生成的语言。
+
+规范正文：`bootcompiler/lang_spec.md`（干净版 `lang_spec.clean.md`）；
+§9.2 的惯用法库与本文件 §九 同源，**冲突以规范为准**。
+
+### 6.2 编译路径与 C 子集纪律
+
+```
+DSL 源码 ──▶ 自研编译器 ──▶ C 代码 ──┬──▶ libtcc JIT（内存编译执行）
+                                      └──▶ 外部工具链 AOT（交叉编译）
+```
+
+生成的 C 是**受控的有限子集**，可支持 Win / Mac / Android，甚至鸿蒙；
+平台相关能力全走 `host_api` 抽象，生成的 C 不 include 平台头文件。五条纪律：
+① 明确的「允许清单」；② 新增特性必须双路径验证（libtcc + 多平台 GCC/Clang）；
+③ 不让 C 子集膨胀；④ 生成代码不依赖平台头文件；⑤ `host_api` 不泄露平台细节，接口用纯 C 类型。
+
+CI 覆盖：libtcc（JIT）· 本地 GCC · mingw-w64 · NDK clang · 鸿蒙 clang——**任何一边失败都是 bug**。
+
+### 6.3 系统构成
+
+| 组成 | 位置 | 职责 |
+|------|------|------|
+| **ByteStream 编译器（bshost）** | `L4-domain/compiler/` ～ `L6-app/compiler/`、`bin/bshost` | **主力编译器**：.bs → C99 → 内部集成 libtcc（exe / 进程内 jit）；配置 `bin/bshost.json` |
+| **LSP 服务（bslsp）** | `L5-pipe/lsp_pipe.bs`、`bin/bslsp` | 长驻 stdio 语言服务，配置 `bin/bslsp.json` |
+| **C 引导编译器（bscc）** | `bootcompiler/`、`bin/bscc` | 自举种子与**差分基准**（--emit-tokens/--emit-ast/--check/--emit-c）；不再用于产出交付二进制 |
+| **Hub 标准库** | `core.bs` + `L1-base/` ～ `L6-app/` | 六层数据表示与处理能力 |
+
+常用命令：
+
+```bash
+bin/bshost --check <file.bs>           # 类型检查（诊断与 bscc 逐字节一致）
+bin/bshost --run <file.bs>             # 进程内编译并运行（退出码透传）
+bin/bshost <file.bs> -o out            # 编译为可执行文件（内部 libtcc, 不 fork 外部编译器）
+bin/bshost --emit-c -o out.c <file.bs> # 导出中间 C 代码（排障用）
+bin/bshost --string --jit 'fn main() -> I32:
+    return 3'                          # 字符串源直接运行
+bin/bslsp                              # LSP stdio 服务
+bin/bscc <file.bs> --emit-tokens -     # 导出 token 流（自举词法器交叉验证基准）
+bin/bscc <file.bs> --emit-ast -        # 导出 AST 树（自举语法器交叉验证基准）
+bash tests/run.sh                      # 全部门禁用例
+bash tests/errors.sh                   # 诊断信息质量用例（须 10/10）
+bash tests/scan.sh                     # 全库静态扫描基线
+bash tests/agent_http_roundtrip.sh     # LLM 传输联机：127.0.0.1 mock 跑 HTTP 往返（需 python3，独立于 run.sh）
+bash tests/agent_https_roundtrip.sh    # LLM 传输联机：同一 mock 走 TLS 1.2（交叉证书 + 真握手 + 记录层）
+bash tests/lexer_cross.sh              # 词法交叉：C 词法器 vs L4-domain/compiler/lexer.bs（逐字节一致）
+bash tests/parser_cross.sh             # 语法交叉：C 语法器 vs L4-domain/compiler/parser.bs（逐字节一致）
+bash tests/sema_cross.sh               # 语义交叉：bscc --check vs bs 语义器（全仓 .bs 逐字节一致）
+bash tests/codegen_cross.sh            # 代码生成交叉：bscc --emit-c vs bs 代码生成器
+bash tests/compile_pipe_cross.sh       # 编译管道交叉：L5 管道全流程
+bash tests/fixed_point.sh              # 引导器自举定点（bscc 版）
+bash tests/bshost_cross.sh             # 主力交叉：check + emit-c + 运行（exe 路径 vs jit 路径）三路逐字节一致
+bash tests/bshost_failmodes.sh         # 坏输入差分：不存在/目录/设备文件作源或导入 + 阶段失败具名 + 宿主不死
+bash tests/bshost_fixed_point.sh       # 主力定点：bshost 重建 bshost/bslsp → 定点 + 冒烟
+bash tests/bshost_only_rebuild.sh      # 仅用 bshost 可复现重建全部交付二进制（不调 bscc）
+bash tests/bench.sh                    # 三档基准（write / change / review；--live 才打真端点）
+python3 tests/bshost_serve_cross.py bin/bshost # 长驻 --serve: 帧/JSON 合法性 + 诊断逐条对 bscc + jit 折叠常量 + RSS 收敛
+python3 tests/bslsp_corpus.py bin/bslsp  # LSP 全语料诊断交叉 + 三轮 RSS 收敛（长跑零泄漏）
+```
+
+---
+
+## 七、模板全流程：以 doc 管线为例
+
+### 7.1 流程图
 
 ```mermaid
 flowchart LR
@@ -132,7 +569,7 @@ DOC_PIPE_NEW(0) ──open──▶ DOC_PIPE_OPENED(1) ──validate──▶ D
 
 `parse/export` 前有状态门禁：`NEW/CLOSED` 状态直接返回 `DOC_ERR_NOT_OPENED`，不会静默半路执行。
 
-### 4.2 一次完整的「打开 → 解码 → 查询 → 编辑 → 编码 → 保存」
+### 7.2 一次完整的「打开 → 解码 → 查询 → 编辑 → 编码 → 保存」
 
 ```bs
 import "core.bs"
@@ -208,22 +645,18 @@ fn main() -> I32:
 4. **编码是同一棵树的另一个出口**：`encode` 自检根节点 kind，形状不符输出空切片（退化，不崩溃）。
 5. 同样的骨架换三行代码即可平移到 render_pipe（`render_pipe_model_emit`）与
    net_pipe（`net_conn_create → connect → send/recv → close`）；
-   L6 的 `agent_read / agent_edit / agent_render / agent_send_model` 就是这套骨架的动词化。
+   L6 的 `agent_read / agent_edit / agent_render / agent_send_model` 就是这套骨架的动词化，
+   **`agent_show`（§五之 5.3）也将是**——UI 树同为一棵 IR，投影同为一个编码出口。
 
-### 4.3 上层视角（L6 四动词 = doc 模板的收口）
+### 7.3 上层视角（四动词 = doc 模板的收口）
 
-| 动词 | 走向 | 底层 |
-|------|------|------|
-| `agent_read(a, 源文本, 格式)` | 文档管道入 | doc_pipe parse → 模型句柄写入会话上下文 `a.context["model"]` |
-| `agent_edit(模型, 句柄, 新文本)` | IR 原语 | `ir_set_text`（返回编辑日志条数） |
-| `agent_render(模型, 目标, out)` | 渲染管道出 | `render_pipe_model_emit` |
-| `agent_send_model(模型, 协议, 管道)` | 网络管道出 | `json_encode` → `net_conn_send`（载荷归编解码器、传输归管道） |
+见 §4.1 表：每个动词恰接一根支柱，动词层只做守卫 + 错误码映射（`agent_verbs.bs`）。
 
 ---
 
-## 五、统一错误码约定
+## 八、统一错误码约定
 
-三个家族共用同一套**符号语义**，调用方只需记一条规则：
+各家族共用同一套**符号语义**，调用方只需记一条规则：
 
 > **0 = 成功；正数 = 特殊但非错误（如"跳过本阶段"）；负数 = 失败，且码按阶段专属。**
 
@@ -233,6 +666,9 @@ fn main() -> I32:
 | 网络 `NET_ERR_*` | `OK = 0` | `SKIP = 1` | `CONNECT=-1 · AUTH=-2 · HANDSHAKE=-3 · NOT_CONNECTED=-4 · SEND=-5 · RECV=-6 · BIND=-7` |
 | 渲染 `RENDER_ERR_*` | `OK = 0` | — | `TARGET=-1 · ARG=-2 · UNSUPPORTED=-3`（在册未实现要**显式**报，不静默） |
 | 动词 `AGENT_ERR_*` | `OK = 0` | — | `ARG=-1 · FORMAT=-2 · PARSE=-3 · TARGET=-4 · NOPIPE=-5 · SEND=-6` |
+| 界面（客户端）`GUI_ERR_*` / `A2UI_ERR_*` / `LAY_ERR_*` / `TEXT_ERR_*` | `OK = 0` | `A2UI_ERR_REV_STALE = 1`（帧版本回退 → 忽略整帧，不算错） | gui README §七（-201.. / -221.. / -241.. / -251..） |
+| 界面（服务端）`TPL_ERR_*` / `UI_ERR_*` | `OK = 0` | — | agent README §五（-231..-237 / -261..-263） |
+| 智能体其余各族 | `OK = 0` | — | `TOOL_ · GUARD_ · BUDGET_ · PATH_ · TOOL_EDIT_ · LLM_ · CMP_ · ORCH_ · SESS_ · HOST_ · RPC_ · TREE_ · PLAN_ · CKB_ · PB_ · MEM_ · PRF_`，共 17 族，见 agent README §五 |
 
 负向码的通用语义（新模块必须沿用）：
 
@@ -244,17 +680,23 @@ fn main() -> I32:
 ```
 
 规则：
+
 1. **禁止用 0 兼报「跳过」**——跳过用正数 `*_ERR_SKIP`，否则与成功混淆。
 2. **未注册即失败**：注册表查找未命中要返回专属负码并让调用方决定，不许悄悄走兜底分支。
-3. 码一律 `const` 命名导出（`NET_ERR_RECV` 而不是 `-6`），窄用途常量按风格加类型（见 §6）。
+3. 码一律 `const` 命名导出（`NET_ERR_RECV` 而不是 `-6`），窄用途常量按风格加类型（见 §9.7）。
+4. **段位互斥是硬要求**：一个整数码不带族字段，两族共用 -1 就让对端无法归责。
+   新增错误码前**先查全库占用**（上表所有节 + `grep -rn '_ERR_' core.bs L*/ `）。
+   `RPC_*`（-32700..-32600）是唯一例外，因为那是 JSON-RPC 2.0 定死的线上含义。
+5. 负码在出口要翻成**模型/人下一步能照做的句子**（`tool_take_reason` / `gui_take_reason`），
+   不带可执行改法的错误等于让内循环空转一轮。
 
 ---
 
-## 六、代码风格规范
+## 九、代码风格规范
 
 > 本节五条核心惯用法已收口为语言规范条款：`bootcompiler/lang_spec.md` §19「惯用法库」（精简版 §18），冲突以规范为准。
 
-### 6.1 文件头（每个 .bs 必带，AI 友好注释）
+### 9.1 文件头（每个 .bs 必带，AI 友好注释）
 
 ```bs
 # ================================================================
@@ -269,7 +711,9 @@ fn main() -> I32:
 # ================================================================
 ```
 
-### 6.2 布局：显式偏移，同址入 union
+**头注释是 L0/L1/L2 三层 API 注入的原料**（agent README §十）——不写头注释，模型就查不到这个模块。
+
+### 9.2 布局：显式偏移，同址入 union
 
 ```bs
 # 好：每个字段显式 @ 偏移；共用地址的字段包进 union（规范 §7.6）
@@ -287,7 +731,7 @@ view IrNode:
 视图带 `header: HubHeader @ 0` 的即为 Hub 对象，类型段位取 `core.bs` 注册常量；
 无头视图（如 `IrEdit`、载体视图）不是 Hub 数据，不参与引用计数。
 
-### 6.3 控制流：只有 when / loop
+### 9.3 控制流：只有 when / loop
 
 ```bs
 # 好
@@ -301,7 +745,7 @@ loop:
 # 坏：语言没有 if / while / for，写了就是 E 诊断
 ```
 
-### 6.4 回调：只住视图的 typed fn 字段（E1046）
+### 9.4 回调：只住视图的 typed fn 字段（E1046）
 
 语言内**不存在 Ptr → fn 转换**，回调一律经载体视图携带：
 
@@ -317,9 +761,9 @@ when p.decode_fn != 0:
 ```
 
 视图整体作为值传递时按 `*(x as *View)` 解引用拷贝后使用；同址字段不能
-`*(x as *View).field` 直接取，须先拷贝为局部值。
+`*(x as *View).field` 直接取，须先拷贝为局部值。**回调永不返回视图结构体**（bug.md §3.4）。
 
-### 6.5 注册表惯用法（新增格式/协议/目标的标准动作）
+### 9.5 注册表惯用法（新增格式/协议/目标/控件的标准动作）
 
 ```
 let G_XXX_OPS: Ptr = 0            # 单例表
@@ -327,13 +771,13 @@ fn xxx_ops_load()                 # 一次性构建：ptr_calloc(行数, ROW_SIZ
 fn xxx_find_ops(key: Ptr) -> Ptr  # 唯一查找点：命中=行指针，未命中=0（调用方出专属错误码）
 ```
 
-### 6.6 出参：堆 out 单元
+### 9.6 出参：堆 out 单元
 
 函数要「返回一段文本/一个结构」时，签名取 `out: Ptr`（8 字节堆单元），
 把结果指针写进该单元（`*(out as *Ptr) = s.data`）；调用方 `ptr_calloc(1, 8)` 接。
 不用栈地址出参、不借用函数内存在返回后继续有效。
 
-### 6.7 常量：窄类型注册
+### 9.7 常量：窄类型注册
 
 只与 `U8/U16` 字段比较的常量按类型声明，比较处免 `as`：
 
@@ -342,62 +786,169 @@ const DOC_PIPE_NEW: U8 = 0        # 好：与 state: U8 字段比较免转型
 const NET_ERR_OK = 0              # 参与 I32 返回值的错误码保持默认 I32
 ```
 
-### 6.8 注释与命名
+### 9.8 注释与命名
 
 - 注释写「为什么/契约/算法要点」，不复述代码；每个模块头部有编号章节线（`# 一、……`）。
 - 函数前缀 = 模块家族：`hub_*`（L1–L4 基础/领域）、`doc_pipe_*` / `net_conn_*` / `render_pipe_*`（L5）、
-  `agent_*`（L6）；内部辅助前缀同族 + 不导出约定（`__ir_at` 双下划线 = 模块内私有）。
+  `agent_*` / `tpl_*`（L6 agent）、`widget_*` / `gui_*` / `backend_*`（GUI，见 gui README）。
+  内部辅助前缀同族 + 不导出约定（`__ir_at` 双下划线 = 模块内私有）。
 - 字符串比较用 `hub_str_eq`；切片操作用 `slice_*`，不手写 memcpy 循环。
 
 ---
 
-## 七、测试与门禁
+## 十、测试与门禁
 
 - **门禁用例**：`tests/cases/<name>.bs` + `tests/expected/<name>.out`（stdout 逐字节相等）才算入 `run.sh`；
-  当前基线 **PASS=45**。全离线不出网；`agent_loop_min` 例外地**真起子进程编译**（`bin/bscc`，
-  无网络），期望文件只落判定码、不落诊断正文，故编译器改版不牵连本例。§4.2 的全流程走查即门禁 `doc_full_flow.bs`：
-  含磁盘读入/落盘、IR 查询编辑与日志计数、持久化回读、以及逐码对号的异常路径。
+  当前基线 **PASS=135 FAIL=0**（2026-09-28 实测）。全离线不出网；`agent_loop_min` 例外地**真起子进程编译**
+  （`bin/bscc`，无网络），期望文件只落判定码、不落诊断正文，故编译器改版不牵连本例。
+  §7.2 的全流程走查即门禁 `doc_full_flow.bs`：含磁盘读入/落盘、IR 查询编辑与日志计数、
+  持久化回读、以及逐码对号的异常路径。
 - **诊断质量**：`tests/errors.sh` 10/10——报错必须给出改法，不许裸 `type mismatch`。
-- **全库扫描**：`tests/scan.sh` 基线 `files=130 clean=128 total_errors=48`（残留为 ssh 幻影，不允许增长）。扫描目录含 `L6-app`（旧名 `agent` 不存在，L6 一度脱扫）。
-- **LLM 传输联机**：`tests/agent_http_roundtrip.sh`（127.0.0.1 mock，不进 `run.sh`——门禁必须断网可重放）：读环、tool_calls 回填、非 2xx、端口未监听四条路径。
-- **词法交叉**：`tests/lexer_cross.sh` 以 `bscc --emit-tokens` 为基准，与自举词法器
-  `L4-domain/compiler/lexer.bs` 对 10 个代表文件逐字节比对 token 流与退出码（含 sizeof 文本预展开与词法错误前缀契约）。
-- **语法交叉**：`tests/parser_cross.sh` 以 `bscc --emit-ast` 为基准，与自举语法器
-  `L4-domain/compiler/parser.bs` 对 11 个代表文件逐字节比对 AST 导出树与退出码（含错误树一致契约与 `parse_edge.bs` 语法夹具）。
-- **语义交叉**：`tests/sema_cross.sh` 以 `bscc --check --quiet` 为基准，与自举语义器
-  `L4-domain/compiler/sema.bs`（含 import 合并 / 五遍重排 / E0001..E1024 全族诊断）
-  对全仓 .bs（排除 bootcompiler 与 tests/fixtures 语法恢复夹具）逐字节比对 stderr/stdout 与退出码。
-- 每阶段改动的模块必须 `bin/bshost --check` 全绿（`bscc --check --quiet` 为差分基准，两者 stderr 逐字节一致）；
-  L5/L6 不在 scan 目录范围内，逐文件手动 `--check`。
-- **主力编译器 = bshost**：`bin/bscc` 只作引导种子与交叉基准，交付二进制（bshost / bslsp）一律由
-  `bin/bshost` 构建；`tests/bshost_only_rebuild.sh` 证明不调 bscc 也能逐字节重建全部产物。
-  边界如实声明：`bootcompiler/compiler.c` + `bscc_runtime.h` + 内部 libtcc 是 C 运行时/种子层，
-  任何 .bs 编译器都不产出它（与 GCC/clang/GHC 依赖 C 运行时同构）。
-- **失败路径差分**：`tests/bshost_failmodes.sh`——源文件/导入项取"不存在、目录、设备文件"
-  三类坏输入时，bshost 的诊断与退出码必须与 bscc 逐字节一致，且宿主不被单个坏文件打死
-  （曾：`import "tests"` → `ftell` 目录返回 `LONG_MAX` → arena OOM `abort()`）；
-  阶段失败（libtcc/产物缺失）必须打印具名原因，不许冒充"编译错误 (0)"。
-- **codegen 不变式**：同一 AST 只能过一次 `cg_emit`——`cg_fold_expr` 就地改写节点 kind，
-  折叠值只存在会被 `cg_init` 释放的 `CG_LV/CG_LXS` 侧表里，第二次出 C 时所有常量读到 0
-  （程序照跑、结果照错）。换产物变体（exe C ↔ JIT 镜像）必须回 `check` 重编译，
-  由 `compile_pipe_to` 按 `G_CP_GEN_JIT/G_CP_WANT_JIT` 守卫。
+  这条不是体验问题：诊断文字是模型自我修正的**唯一输入**（§六 核心指标之二）。
+- **全库扫描**：`tests/scan.sh` 基线不增长——实测 **`total_errors=0`**、`files=clean=174`（`files`/`clean` 随新增文件同步增长，判据是**错误总数 = 0**）。
+  那 48 个幻影 API 错（`fe_*` 有限域 / `cryp_*` / `gcm_ghash`，两个文件共 1,179 行，**无任何模块 import**）
+  已挪进 `L4-domain/network/_unimplemented/`，由 `scan.sh` 显式跳过并在那一层的 README 里写明补齐条件；
+  **理由是判据不能被一个能力缺口写成基线**（bug.md §78.17）。
+  扫描目录含 `L6-app`。
+- **LLM 传输联机**：`tests/agent_http_roundtrip.sh`（127.0.0.1 mock，不进 `run.sh`——门禁必须断网可重放）：
+  读环、tool_calls 回填、非 2xx、端口未监听，以及**掐流两档**（对面 RST 掐在第一个字节之前 /
+  声明长度之前）——后两档的读数与 https 门禁的 `s12`/`s13` **逐格相同**，
+  「同一个 socket 事件在两条传输行上同一个码同一句话」这句话的凭据就是两门 EXP 并排读
+  （`bug.md` §71.3；这两档先前 mock 侧备好了而驱动侧没发过，详见 §71.3）。
+  密封行那一门是 `tests/agent_https_roundtrip.sh`（13/13，含跨记录收发、证书链、掐流、握手中断）。
+- **交叉验证五连**：`lexer_cross` / `parser_cross` / `sema_cross` / `codegen_cross` / `compile_pipe_cross`
+  以 C 引导器为基准，与 .bs 自举前端逐字节比对（token 流 / AST / 诊断 / C 输出 / 管道全流程）。
+- **主力即基准**：`bshost_cross`（check + emit-c + 运行，exe ↔ jit 三路一致）、
+  `bshost_fixed_point`（bshost 重建自己与 bslsp 收敛到定点）、
+  `bshost_only_rebuild`（不调 bscc 也能逐字节重建全部交付二进制）、
+  `bshost_failmodes`（坏输入差分：不存在 / 目录 / 设备文件，阶段失败必须具名且宿主不死）。
+- **长跑不泄漏**：`python3 tests/bslsp_corpus.py`、`bshost_serve_cross.py` 的三轮 RSS 收敛判据；
+  agent 侧 `agent_*` 各门禁同守此规（agent README §九）。
+- **基准不只看对不对**：`bash tests/bench.sh` 三档（`write` / `change` / `review`）打成 `turns/tools/writes/compiles/tok`
+  定长表，期望文件同时是**开销回归的哨兵**（agent README §七「三档基准」）。
+- 每阶段改动的模块必须 `bin/bshost --check` 全绿（`bscc --check --quiet` 为差分基准，两者 stderr 逐字节一致）。
+  `tests/scan.sh` 覆盖 `L1-base L2-structure L3-interaction L4-domain codec protocol L6-app`，
+  **`L5-pipe` 不在其内** —— 改 L5 须逐文件手动 `--check`，别把「扫描没红」当成 L5 已过。
+- **codegen 不变式**：同一 AST 只能过一次 `cg_emit`（折叠值只活在侧表，二次出 C 全读到 0）；
+  换产物变体必须回 `check` 重编译（详见 `bug.md`）。
+- **门禁必须能红**：每条新门禁都要跑一遍**突变验证**——把被试判据改坏，断言必须红。
+  「两门禁各管半句，缺一个就是空证」这条在 agent 侧反复兑现（agent README §七 末）。
+- **一格规则只许有一个出处**（§62）：尺寸/容量的算术若在两个文件里各写一遍，
+  两处**会各自漏**——`png_decode`（收）与 `hub_image_create`（造）是同一族的两处，
+  `hub_image_fx` 里还藏着第三份副本。四处现在共用 `hub_image_pixel_bytes` 一个判点
+  （`bug.md` §72、§73）。**新增尺寸/容量类判据时先问「这条规则在别处有没有第二份」**。
+- **规范一致性门禁**（`tests/spec.sh`，14 案）：要求 `bin/bscc` 与 `bin/bshost`
+  **各自**对上 `bootcompiler/lang_spec.md` 的**明文**，而不是互相对。
+  **差分抓「两边不一样」，抓不到「两边一起错」** —— 而差分门禁对后者永远绿
+  （`ARCH_REVIEW.md` §3.1：`lang_spec.md` 63 个代码块一次也没被执行过，
+  以规范为判据的门禁**零个**）。本门禁**期望手写自规范，缺期望时报「不许现生成」** ——
+  现场 `cat` 一份运行结果就写进去，这套件当场退化成差分测试，而那正是它要替代的东西。
+  判据**三档**，且**类型必须逐条对着规范那句话定**：`.out`（逐字节）/
+  `.err`（**编译期**非零）/ `.trap`（**编译须过** + 运行期非零 + **唯一否决 139
+  = SIGSEGV**）。第三档是被自己的错误逼出来的：我把 §11.3 的「**变量**移位量 →
+  **运行期** trap」写成了 `.err`，等于**要求一个按规范在运行期 trap 的编译器
+  提前编译失败**；它照规范做了而我判它红。顺带更正一条我自己记下的假 bug ——
+  我看到 `dumped core` 就写「SIGSEGV」，而 **`abort()` 也打这一行字**，
+  实测 `exit=134` = SIGABRT，两侧生成 C 里都有规范要求的那格守卫
+  （`bug.md` §79.5）。
+  读数 **`pass=16 fail=1 total=17`**（第一轮 §11 十四条曾 `pass=14 fail=0` 全绿）。
+  覆盖 **17 / 63** 个规范代码块。第二轮扩到 **§17 view 传参语义**（4 条规范性条款），
+  新抓到 §17.4-1 的 `p as Ptr` **静默别名**（上表第 3 行）；`[E1015]`（NULL 视图实参）/
+  `[E1016]`（副本地址跨帧逃逸）**已落地且绿**。
+  **选节的判据是量出来的**：§19「惯用法库（规范性条款）」也是规范性章节，
+  但全是 ✅/❌ 风格条款，`grep -c "^| "` = **0** 条表格 —— **规范性 ≠ 可执行**。两处诊断码 `[E1019]`（常量溢出）/
+  `[E1025]`（常量除零）经 `diff` 实测两侧**逐字节相同**，因为错误码是
+  **稳定性契约**（§18.1），两侧给两个答案就是违约。
+  §11.1 那一格**只判 32 位**（`w=64` 需除法反查，而两侧整数除法的截断语义
+  无成文保证，会把分歧写进契约；`bug.md` §81.3）。
+- **核心指标欠账门禁**（`tests/bench_live_owed.sh`，**当前红**）：判的不是
+  「基准跑没跑」，是**「真模型那一档的读数在不在」**。`tests/bench.sh` 三档里
+  进门禁的两档**全是 mock**（mock 档的「模型」是 `tests/cases/agent_bench.bs:83`
+  一段写死的 JSON；socket 档是 `BENCH_LLM_MODEL=scripted` 剧本服务），
+  **唯一有真模型的 live 档原文是「不判失败」** —— 于是范式核心指标
+  「BS 语言为提高生成成功率服务」**从来没被量过，且从读数上看不出来**
+  （另外两档每次都跑、每次都打漂亮的读数）。本门禁把它变成一条
+  **红着、且写着怎么消掉的账**：`bench.sh --live` 跑成后把读数落盘
+  `tests/bench/last_live.txt`（**凭据一个字节不写**，且**只有三档全收敛才落盘**
+  —— 没收敛的读数不该消掉这笔账，它该继续红着）；门禁判该文件存在 +
+  有 `date=`/`host=`/`model=` + 三档各一行且 `conv=1`。
+  **刻意不判「读数有多旧」** —— 按日期判会周期性假红，而假红代价大于慢的代价
+  （§78.11 同一族）；过期该由 CI 调度频率管，不该由门禁管。
+  消掉它：`BENCH_LLM_HOST=… BENCH_LLM_MODEL=… bash tests/bench.sh --live`。
+  （`bug.md` §80.1）
+- **「每个概念一种拼法」门禁**（`tests/spec/spelling_probe.py`，24 个最小程序）：
+  枚举 ptr/view 取址、解引用、函数地址、函数调用、view 传参返回、指针↔view 互转
+  这 6 个概念的**全部现行拼法**，**每个程序只用一个拼法**，两侧各跑一次。
+  复算：`python3 tests/spec/spelling_probe.py`；逐项现状与目标见
+  `tests/spec/ONE_SPELLING.md`，规范侧是新增的 **§20 规范性章节**。
+  判据**不是**「拼法越少越好」，而是**「拼法 ↔ 语义是否一一对应」**——
+  **正确拒绝（[E1015]/[E1016]）不是同义写法**，把它算进「冗余」等于把守卫记成冗余。
+  首跑量到三件规范自己已有一条是错的：**函数指针规范文档化 3 条机制、只有 1 条能用**
+  （`Ptr32 直调` 不可达、`hub_ptr_call*` 桥接一侧零诊断一侧崩溃）；
+  `const` view 形参（§6.2 规定）**报的是与真实原因无关的 [E0010]**。
+  **探针自己错了三次才出表**（`bug.md` §83.1）—— 探针错了表就错了。
+- **按编译器诊断恢复**（`tests/recover_amp.py`）：**判据来自被恢复的系统本身**
+  （`bin/bscc --check` 的 `file:line:col`），不是正则、不是「我记得哪里该改」。
+  用法：`python3 tests/recover_amp.py <文件>…`（不给参数则全量）。
+  **它的存在理由是一次事故**（`bug.md` §89）：我用一个扫全仓的正则做批量回退，
+  改了 **409 处 / 60 个文件**，而只该改 33 处 —— 因为**正则扫全仓时，
+  匹配面没有先在一处验证过**。恢复时也栽了两次（正则删相邻声明、行号盲切）。
+  **所以：批量改写必须先在一处验证「手段」，判据必须来自被改的那个系统。**
+  它现在也是 `&` 废止迁移（第 3 步存量适配）的工具。
+- **突变脚本的锚点要预检**：锚点是子串时，`count != 1` 必须在**开跑之前**停下来问，
+  不能逐条报一句 SKIP 就继续（`tests/mutate_icon_path.py` / `mutate_gui_group.py` 的
+  `preflight`，`tests/mutate_p2h.py` 本轮补上）。理由是读数分不出两种情况：
+  「2 刀里跑掉了 1 刀」与「2 刀都跑了、1 刀没红」在收尾那行是同一个数
+  ——而它们要修的东西完全不同（`bug.md` §71.4 实测：一条误列为等价的刀，
+  因为锚点漂移而**一次也没跑过**，就活过一整轮）。
+  锚点只取**结构**，不要连注释一起锚：改注释不该变成「考卷与实现已漂移」。
+- **门禁不许静默跳过没金标的案**（本轮实测，bug.md §77.2）。`run.sh` 曾经用一句
+  `[ -f "$expected" ] || { continue; }` 把**没有金标文件的案**悄悄放过去，
+  于是 `tests/cases/` 里 168 个案中的 **57 个一次也没跑过**，而收尾那行读出来
+  仍然是 `PASS=111 FAIL=0`——**一个让人以为全套都跑过的数字**。
+  现在收尾会**报出跳过数并分类**：
+  `SKIPPED=57（探针/活服务 26，欠金标 31）`。
+  两类的区别只在**有没有人认领**：`net_*_realtime` / `*_probe` / `agent_bench_live`
+  依赖活服务或只量一次，属探针；而 `doc_step1`～`doc_step4`、`doc_trace_full`、
+  `http_min`、`json_dup_probe` 这类**输出稳定且退出码为 0**，只是还没补金标文件——
+  **欠金标不是「不属于门禁」，是「还没进门禁」**。
+  §七 引作「工作流 = 代码」凭据的 `doc_step*` / `doc_trace_full` 正在这一类里，
+  所以旗舰命题的凭据有一部分**当时并不在门禁里跑**。
+  **规则**：`tests/cases/` 只放两种东西——进门禁的（有金标）与自认的探针（文件名以
+  `_probe` 结尾或列进 `run.sh` 的白名单）。第三种「忘了补金标」不许存在。
+- **门禁的判据不许骑在别的层上**：一格能力的判据若住在**别处**（本轮最典型的一例是
+  `bootcompiler/bscc_runtime.h` —— 编译器**运行期**的符号登记，而它是被**注入**到
+  生成 C 里、**烘进**产物的），那么「改一行 `.bs` 再跑一次」量到的**不是**那一格。
+  实测：把 `compile_pipe.bs` 里那行 `hub_tcc_register_api(s)` 换成注释，
+  新门禁 `tcc_selfref` **照样全绿**；真靶子在 header —— 撤掉那 12 行登记、
+  **重建工具链**，门禁才红成原症状（bug.md §78.15）。
+  **所以「突变验证不红」的第一问是「靶子真的在这一层吗」**，不是「门禁写错了」。
+- **超时不是一个装饰性的数**：30 秒是最慢几案的 **90%**（实测 27/25/24/24s），
+  于是一有并行任务就**假红** —— 而且两次实测红在**不同的一对**案上，
+  逐个单跑全过。已放宽到 `CASE_TIMEOUT=120`（真值 4 倍以上，留 env 供 CI 调），
+  并把 `124` 单独归类打印：124 不是断言红，它说的是「跑太慢 / 挂死 / 机器被占」，
+  与「实现坏了」的下一步完全不同。**假红的代价比慢的代价大**（bug.md §78.11）。
 - 后一阶段发现前一阶段的缺陷：**回到那一层修复**，不许在下游打补丁。
 
 ---
 
-## 八、扩展指引（往三张表里加东西）
+## 十一、扩展指引（往表里加东西）
 
 | 想做的事 | 动作 |
 |----------|------|
-| 新文档格式 | L4 写 `xxx_decode/xxx_encode`（IR 原生），`doc_ops_load` 表加一行，`model_type` 填 `HUB_IR_MODEL`（详见 §8.1） |
-| 新渲染目标 | 实现 `fn(arena, 根句柄, out) -> I32`，`render_ops_load` 表加一行 |
+| 新文档格式 | L4 写 `xxx_decode/xxx_encode`（IR 原生），`doc_ops_load` 表加一行，`model_type` 填 `HUB_IR_MODEL`（详见 §11.1） |
+| 新渲染目标 | 实现 `fn(arena, 根句柄, out) -> I32`，`render_ops_load` 表加一行（A2UI 的 `"a2ui"` 目标即走此路，§五之 5.3） |
 | 新网络协议 | 实现所需阶段函数（签名与 `NetProtocolOps` 槽位一致），`net_ops_load`/`net_proto_register` 加行；不支持的阶段留 0 = 跳过 |
 | 新 Agent 动词 | 组合三支柱入口，动词层只做守卫 + 错误码映射（见 `agent_verbs.bs`） |
+| 新工具 | `tools/` 写一个 `tool_xxx.bs` + `tools/registry.bs` 挂载一行（含 schema、`risk`、`approval`）；**调用必须经 `tool_guard_invoke`** |
+| 新页面模板 | 服务端 `ui_template.bs` 表加一行（`slots` 描述 + `build_fn`）；客户端**零改动**——除非是新型控件 |
+| 新控件 | 客户端 `WIDGET_*` 枚举 +1、`WidgetOps` 表加一行（measure/layout/draw/hit/on_event 五槽），**并同步服务端在册目录**（`../gui/README.md` §五） |
+| 新平台后端 | `BackendOps` 表加一行（开窗口/给表面/转事件/提交帧），生成的 C 不 include 平台头（§6.2 五条纪律） |
 
 全部改动**不需要新语法**：显式偏移视图、typed fn 字段、`when/loop`、brace-init 全字段要求，
 就是这套体系唯一的语言地基。
 
-### 8.1 doc 管线新增格式：介入点与接口契约
+### 11.1 doc 管线新增格式：介入点与接口契约
 
 **唯一的介入点是注册表加一行——所有阶段代码零改动。** 分派链是：
 
@@ -422,7 +973,7 @@ const NET_ERR_OK = 0              # 参与 I32 返回值的错误码保持默认
 
 #### 三步落地
 
-**第 1 步：L4 编解码器**（`L4-domain/codec/document/<fmt>.bs`，import 用规范根路径，见阶段 5 教训）：
+**第 1 步：L4 编解码器**（`L4-domain/codec/document/<fmt>.bs`，import 用规范根路径）：
 
 ```bs
 import "core.bs"
@@ -458,9 +1009,13 @@ fn jsonl_encode(model: Ptr) -> HubSlice:
 *(r as *DocFormatOps) = DocFormatOps { format: "jsonl" as Ptr, decode: jsonl_decode, encode: jsonl_encode, free_model: doc_free_ir, model_type: HUB_IR_MODEL }
 ```
 
-同时 `DOC_FORMAT_COUNT: 9 → 10` 并补 `import`。**注意：COUNT 常量与实写行数靠人工同步**（加行忘改计数 = 表越界写）——这正是已立项的「静态表字面量 + countof」要消灭的点（见 `~/.qoder-cn/plans/static-table-literal.md`），立项落地前这是新增格式唯一要小心的手工步骤。
+同时 `DOC_FORMAT_COUNT: 9 → 10` 并补 `import`。**注意：COUNT 常量与实写行数靠人工同步**
+（加行忘改计数 = 表越界写）——这正是已立项的「静态表字面量 + countof」要消灭的点
+（见 [`plans/static-table-literal.md`](plans/static-table-literal.md)，已随设计史入库），立项落地前这是新增格式唯一要小心的手工步骤。
 
-**第 3 步：门禁固化**——照 `doc_convert_matrix.bs` 加断言：本格式 parse→export **往返逐字节恒等**、与既有格式经 IR 中转到发（`json→jsonl→json` 幂等）、`doc_full_flow` 风格错误路径自动成立（未注册即 -3/-5，无需新码）。
+**第 3 步：门禁固化**——照 `doc_convert_matrix.bs` 加断言：本格式 parse→export **往返逐字节恒等**、
+与既有格式经 IR 中转到发（`json→jsonl→json` 幂等）、`doc_full_flow` 风格错误路径自动成立
+（未注册即 -3/-5，无需新码）。
 
 #### 你不需要做的事（三支柱架构免费送的）
 
@@ -476,6 +1031,7 @@ fn jsonl_encode(model: Ptr) -> HubSlice:
 | 键值配置族 | `MAP` | json/yaml/toml/ini/xml 互转 |
 | 文稿块族 | `DOC`（块语义看 tag） | markdown/html 渲染与互转 |
 | 表格族 | `SEQ`-of-`MAP` 或 `MAP{columns,rows}` | csv/table_md 双向 |
+| **UI 树族** | `MAP{t,i,s,l,k}` | **A2UI 帧文本**（§五之 5.3，已落地：`gui_frame.bs` 解帧 → `gui_window.bs` 单树替换） |
 
 形状不符时对方编码器退化成空切片而非崩溃——填对根 kind，跨族矩阵自动接通。
 
@@ -486,13 +1042,146 @@ fn jsonl_encode(model: Ptr) -> HubSlice:
 
 ---
 
-## 九、文档地图
+## 十二、关键约束、完成度与开放问题
+
+### 12.1 关键约束（六条，全部可判）
+
+| 约束 | 判它的东西 |
+|---|---|
+| C 子集必须保持纪律性，防止膨胀 | 允许清单 + 双路径验证（§6.2） |
+| 生成代码不依赖平台头文件；`host_api` 不泄露平台细节 | `BackendOps` 签名只用纯 C 类型（gui README §4.3） |
+| CI 覆盖多目标编译器 | 五路交叉 + JIT/AOT 双路径门禁（§十） |
+| 客户端无状态，状态在服务器 / 会话 | 单树替换 + `page_id` 只原样带回（§5.2）；会话与页面栈在 `.agent/**` |
+| 平台适配压缩到 host_api 一层 | `BackendOps` 一张表，四件事（§5.5） |
+| 校验要么真跑、要么不存在 | `tree_validate_plan` / `ui_validate_tree` 是代码判定（§4.2、§5.3）；提示词里不写「请你自查」 |
+
+### 12.1b 完成度：一张可核对的账（本轮实测，2026-09-28）
+
+不给百分比——百分比的分子分母都可以调，而**下面每个数都能自己复算**。
+
+| 维度 | 实测 | 怎么复算 |
+|---|---|---|
+| 库文件（扫描口径） | **174 个，174 干净，0 个错误** | `bash tests/scan.sh` |
+| 那 48 个幻影 API 错去哪了 | `network/hub_ssh_crypto.bs` + `hub_ssh_proto.bs`（1,179 行，引用 13 个全项目不存在的 API，**无任何模块 import**，而 `hub_ssh.bs` 不需要它们）已挪进 **`L4-domain/network/_unimplemented/`**，`scan.sh` 显式跳过。**基线因此从 48 变成 0** —— 判据从「别让 48 变大」回到「一个都不许有」 | `tests/scan.sh` 的跳过分支 + 那一层的 README（bug.md §78.17） |
+| 离线门禁 | **PASS=136 FAIL=0**；`errors.sh` **10/0** | `bash tests/run.sh` / `errors.sh` |
+| **未进门禁的案** | `tests/cases/` 共 181 个案，**136 个有金标并在跑**；`run.sh` 报出 `SKIPPED=33（探针/活服务 33，**欠金标 0**）` | `bash tests/run.sh \| tail -3` |
+| 突变脚本 | 13 个，覆盖 icon_path / p2e-f-g-h / trunc / provider / llm_error / png_dims / image_cap / b64_neg / bson_neg / gui_group 等 | `ls tests/mutate_*.py` |
+| 交叉验证脚本 | 7 条（lexer / parser / sema / codegen / compile_pipe / bshost / …），要求 C 与 BS 两侧**逐字节一致**。`lexer_cross` 10/10 · `parser_cross` 3/3 · **`sema_cross` 全仓 420 文件 `fail=0`**（从本轮开始前的 13 fail 降下来） | `ls tests/*_cross.sh` |
+| 差分门禁的**范围** | `sema_cross` / `codegen_cross` 对**语义级**诊断逐字节比；**语法/词法级**那一族两侧形状不同（C 侧给「码 + 消息 + 上下文行」，BS 侧给「文件:行:列」），差异**印出来并单独计数**，不计入 fail —— **那是个可盯的数**，补齐词法/语法级诊断后它归零 | 两个脚本的收尾行 `语法级诊断文本差异=N` |
+| 联机传输 | http **9/9**、https **13/13**（127.0.0.1 mock，断网可重放） | `bash tests/agent_http_roundtrip.sh` |
+| 代码规模 | L1 1,917/9 · L2 3,701/15 · L3 1,972/11 · **L4 41,765/102** · L5 2,083/5 · L6 16,279/39 · `core.bs` 360（另有 1,179 行在 `network/_unimplemented/`） | `wc -l` |
+| 编译器 | C 引导器 5,817 + runtime 3,151；BS 侧复刻 8,835（`L4-domain/compiler/`，当前职责是**差分交叉验证**） | `wc -l bootcompiler/*.c L4-domain/compiler/*.bs` |
+| 统一内部表示的覆盖 | **16 支格式**建同一枚 `HubIrModel`（9 document + 7 data） | `grep -l ir_model_create L4-domain/codec/*/*.bs` |
+| 文档 | 14,000+ 行（总纲 1,000+ · 范式 419 · hub 416 · **缺陷账本 7,100+** · agent 1,518 · gui 845 · 语言规范 2,118 · 设计史 176KB/10 份在 `plans/`） | `wc -l *.md L*/README.md` |
+| GUI | 8 模块（`L4-domain/gui/`）+ 1 窗口壳；**10 张门禁**，`gui_render_headless` 二十四案**逐区像素取证**（全库最密） | `ls tests/expected/gui_*.out` |
+| Agent | P0～P7 落地；10 件工具 + `tool_guard`；P8 的 G1～G5 落地，**G6 未落地** | `L6-app/agent/README.md` §一 |
+
+**欠金标那 31 个的构成本身就是一张表**（`run.sh` 收尾会原样列出来）：
+
+| 类别 | 个数 | 是哪几个 | 性质 |
+|---|---|---|---|
+| **§七 旗舰证据** | 10 | `doc_step1`～`doc_step4`、`doc_trace_full`、`doc_trace_full2`、`doc_pipe_json_flow`、`doc_pipe_smoke`、`doc_pipe_trace`、`doc_state_probe2` | 「工作流 = 代码」这条命题的**逐段**凭据。聚合门禁 `doc_full_flow` 在跑，所以命题不算无证；但**逐段**的那一档没在跑 |
+| **L5 管道逐步档** | 6 | `pipe_stepA`～`pipe_stepD`、`pipe_flow_test`、`pipe_exe_tool` | 聚合门禁 `doc_pipe_flow` / `render_pipe_flow` / `net_pipe_registry` 在跑，逐步档全缺 |
+| **网络/渲染基础档** | 9 | `net_socket_min`、`net_udp_raw`、`net_udp_send`、`http_min`、`http_step1`、`render_all`、`render_trifill`、`viewport_debug`、`slice_min` | 多数输出稳定且退出码 0（实测 `http_min` 印 `1 1 200`、`doc_step1` 印 `0`），补金标即可进门禁 |
+| **真坏的一例** | 1 | `compile_pipe_drv` | **exit 1**：`tcc: undefined symbol 'tcc_new' / 'tcc_delete' / 'tcc_set_output_type'`。这不是「忘了金标」，是**这个案子过不了编译** |
+| 其余零散 | 5 | `field_fnptr_repro`、`meta_foreach_min`、`probe_av3`、`render_thick_test`、`tls_ossl` | 混合：一次性量 / 探针 / 待判 |
+
+**这张账上最该被看见的三行**：
+
+1. **48 个错误使 SSH 的 crypto/proto 层整体缺席** —— 那两个文件**通不过编译**，
+   所以这是能力缺口，不是待办细节。
+2. **168 个案里只有 111 个真的进门禁跑** —— 而旗舰命题所引的 `doc_step*` /
+   `doc_trace_full` / 全部 6 个 `pipe_step*` 正在欠金标的那一类里。
+   聚合门禁在跑，所以两层证据都不缺；缺的是**逐段**那一档，
+   而逐段那一档恰好是最容易在改动中悄悄退化的地方。
+3. **`compile_pipe_drv` 是真坏的**（exit 1，libtcc 三个符号未定义）——
+   它躺在 `tests/cases/` 里，而那个目录本来只该有两种东西：进门禁的与自认的探针。
+
+三者都不是「差一点」，都是**账上的洞**。第 1 条是能力缺口，第 2 条是测量口径缺口，
+第 3 条是分类缺口 —— **三种不同的洞，不该混成一句「基本完成」**。
+
+### 12.2 开放问题（诚实记账，不假装已解决）
+
+- **（本轮新增）SSH 的一层加密原语缺席，但**已定位、已显式化、**不再伪装成基线**：
+  `hub_ssh_crypto.bs` / `hub_ssh_proto.bs`（1,179 行）引用 13 个全项目不存在的 API
+  （`fe_*` 有限域 / `cryp_*` / `gcm_ghash`），**无任何模块 import**，
+  而 `hub_ssh.bs` **不需要它们**（`--check` rc=0，只有 2 个 import）——
+  所以 SSH 主模块是齐的，缺的是一层**从没有接上的**原语。
+  真正的密码能力在 `L4-domain/crypto/`（23 模块 / 12 门禁）。
+  已挪进 `L4-domain/network/_unimplemented/`，`scan.sh` 显式跳过，
+  **基线因此从 48 变成 0**（bug.md §78.17）。**仍然欠的那一笔**：
+  那 13 个名字要落地、两个文件要 `--check` 干净、**而且要有门禁在看** —— 三条齐了才算补齐。
+  从零手写有限域算术与 GCM 而**没有门禁**，在「校验要么真跑、要么不存在」这条纪律下不成立。
+- **（本轮新增）门禁口径**：`tests/cases/` 168 个案里 31 个欠金标文件（§12.1b 有分类）。
+  `run.sh` 现在报出来，但**欠的还没补**。其中 `compile_pipe_drv` 是**真坏的**（exit 1，
+  libtcc 三个符号未定义），它属于第 3 类「既不是门禁也不是探针」，应当移走或修好。
+- **（本轮新增）命题②的界没划**（§1.7）：七条里只有这一条近乎不可伪证，而整条链压在它上面。
+  这是**验收标准**的缺口，不是措辞缺口。
+- **生成成功率的上限在哪**？BS 能把它推到多高——目前只有三档基准的收敛数（§十）作经验证据，无理论界。
+- **模型操作边界怎么定**：模板、原语、协议如何平衡「发挥」与「可靠」？
+  现答：闭集 + 代码校验 + 两次退回即降级；但**闭集大小本身是拍的**（12 件控件、8 件工具、6 格预算）。
+- **Hub 的表达力够不够**：端到端意味着所有文档都要能被统一表示。
+  八种 kind 对文本/结构/表格/UI 树够用；**图表与栅格载荷走 RAW 兜底**，是否算「统一表示」待裁。
+- **错误如何闭环**：编译器报错 → 模型修正 → 验证产物，这一段已能自动闭合（`tool_compile` + 收尾门）；
+  **跨进程、跨设备的错误闭环还没有**（GUI 的 `GUI_ERR_*` 目前只落到日志行，无人回填给模型）。
+- **人的验收如何自动化**：「符合要求」本身需要可验证。逐字节门禁能验**产物形状**，
+  验不了**好不好看**与**对不对题**——GUI 侧连这个都还没有（gui README §十四 开放问题 1）。
+- **安全与可控性**：模型是主体，决策范围远大于传统程序。现有落点是 `tool_guard` 一条路 +
+  三条红线 + 审批超时即拒 + 预算硬顶 + 非单例宿主核账户；
+  **已知缺口**：`hub_stat` 走 `stat` 非 `lstat`，工作区内符号链接可指向区外（agent README §六末）。
+- **GUI 落地的第一号风险是排版**，不是渲染（§5.6）；请求单已列——其中「换行 + 行盒」「装进框（对齐/裁行/省略）」「装进树（盒求解 + 绘制序）」「回退链（档号 / 覆盖率 / -252）」「画到一块像素上（前序合成 + 十一件真自绘）」与「帧里的 `l` 有产地」（`gui_frame_specs`，判在建树之前）与「档位名只在一处解成裸值」（`gui/gui_theme.bs`：主题文档装载 + `#RRGGBBAA` + `s` 的解析点）七格已落地（`font/hub_text_wrap.bs`、`gui/gui_text.bs`、`gui/gui_layout.bs`、`gui/gui_fontset.bs`、`gui/gui_surface.bs`、`gui/gui_frame.bs` §七、`gui/gui_theme.bs`），缓存淘汰未排期，把回退链接进前两层也未动刀；帧里那一格 `s` 已接到 `GuiStyle`（`gui_frame.bs` 逐键问主题那张词表，不拿全零当默认，归属记在节点上），判点是 `gui_frame_tree` 案 11 与 `gui_render_headless` 案 14。
+
+---
+
+## 十三、文档地图
 
 | 想了解 | 去读 |
 |--------|------|
-| 体系总纲（六层、类型段位、各层职责） | [`hub.md`](hub.md) |
+| **范式判断与设计依据**（本文为什么这么组织） | [`AI编程范式.md`](AI编程范式.md)（十部分：范式判断 → 核心命题 → 架构 → Hub → 语言编译器 → GUI → Agent → 原则 → 约束 → 总结） |
+| 体系总纲（六层、类型段位、各层职责、裁决记录） | [`hub.md`](hub.md) |
 | 语言规范 + 惯用法库 | `bootcompiler/lang_spec.md`（干净版 `lang_spec.clean.md`） |
+| 应用层（三个子系统谁是主体、唯一接缝、扩展动作） | [`L6-app/README.md`](L6-app/README.md) |
+| **Agent 形状权威**（视图布局 / 两张注册表 / 十九族错误码 / 红线 / 磁盘 schema / 内存纪律 / 四层注入 / A2UI 契约） | [`L6-app/agent/README.md`](L6-app/agent/README.md) |
+| **GUI 形状权威**（控件闭集 / 三张表 / A2UI Schema / 主题与图标 / headless 门禁 / 排版请求单） | [`L6-app/gui/README.md`](L6-app/gui/README.md) |
 | 管道层用法（三支柱） | [`L5-pipe/README.md`](L5-pipe/README.md) |
+| 结构层（切片、映射、树、表、IR） | [`L2-structure/README.md`](L2-structure/README.md) |
+| 交互层（消息、事件、命令、RPC、状态机、调度） | [`L3-interaction/README.md`](L3-interaction/README.md) |
+| 领域层（编解码、网络、媒体、字体、系统） | [`L4-domain/README.md`](L4-domain/README.md) · `L4-domain/network/README.md` |
+| 基础层 | [`L1-base/README.md`](L1-base/README.md) |
 | 统一内部表示 | `L2-structure/hub_ir.bs` 文件头 + `tests/cases/hub_ir_flow.bs` |
-| 六层重构计划与进度 | `~/.qoder-cn/plans/slim-wood-snipe.md`（项目内镜像 `.qoder/plans/`） |
+| 六层重构计划与进度（设计史） | [`plans/`](plans/) —— **7 份共 176 KB，本轮从 `~/.qoder-cn/plans/` 搬进仓库并入版本控制**。原来文档地图指的那个路径在**仓库外**，换机器 / 换人 / 事后回看都点不开，而计划是代码的来源依据，不该住在仓库外 |
+| **架构与范式审查**（2026-09-29；逐条带复算的数，含**推翻本文件 §1.5 一条结论**的记录） | [`ARCH_REVIEW.md`](ARCH_REVIEW.md) |
 | 已知缺陷账本 | `bug.md` |
+
+---
+
+## 十四、总结
+
+这是一次**以模型为主体、以产物为终点、以生成成功率为核心指标**的编程范式重构尝试，
+在语言、编译器、文档表示、界面、工作流五个层面同时重新定义「编程」这件事：
+
+- 客户工作流 = 代码，客户只为产物买单（§1.2）
+- BS 语言为生成成功率服务，编译器只是辅助工具（§六）
+- Hub 是真相，agent 是主体，GUI 是 agent 状态的投影（§三、§四、§五）
+- 传统范式编译期写死逻辑、运行期执行；AI 范式运行期生成逻辑、编译期只提供原语和环境（§1.1）
+
+**本质不是技术升级，而是主体变了**——从「程序是主体」变成「模型是主体，程序是模型的执行环境」。
+
+这套体系的内在一致性在于：所有设计选择——BS 语言、C 作为 IR、libtcc JIT、外部工具链、
+GUI 哑终端、JSON 控件树、模板选择、客户端无状态、host_api、文档 Hub、ACP/A2UI——
+都指向同一个目标：**让大模型能可靠地端到端完成客户工作流。**
+
+已落地的部分（L1～L6 六层、**16 支格式同一枚 IR**、三支柱、编译器主力化与差分自举、
+十件工具与守卫、常驻宿主、知识底座、三档基准、GUI 渲染十门禁）与只定契约的部分
+（A2UI 投影只余 G6、GUI 的 `grow=fit` 槽回 -242）用同一把尺子量：
+**每一条承诺都必须有一张能红的门禁在看着它**（§十末条）。
+尝试未必一次成功，但方向是清晰的：**主体变了，整套体系都要跟着变。**
+
+**自评（§1.5 / §1.6）**：七条命题互相生成而非并排，③ 是 ④ 全部设计的唯一成因 ——
+这是本范式最扎实的一处。真实增量集中在**诊断带改法**、**差分自举**、
+**对模型产出做代码级校验**、**账本与门禁自身可信度**四处；六层分层、C 作 IR、
+JSON 扩展面是称职的常规工程，不必声称创新。
+两条需要补的：**命题②要划界**（§1.7，它现在是整条链上唯一不可伪证的一环），
+**「统一内部表示」要收窄措辞**（它在可读写的结构域证成，在字节与像素域是「载体统一、
+载荷不解释」）。两条能力/测量缺口按重要性排：**SSH crypto/proto 整体缺席**、
+**168 个案里 31 个欠金标**（含 1 个真坏的）—— 见 §12.1b。

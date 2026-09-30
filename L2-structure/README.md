@@ -14,29 +14,40 @@ L2 是 ByteStream 项目的数据结构层，提供所有上层模块共用的�
 
 | 模块 | 文件 | 函数数 | 行数 | 职责 |
 |------|------|--------|------|------|
-| HubSlice | `hub_slice.bs` | 31 | 517 | 动态切片：追加/插入/删除/排序/查找/去重/翻转/填充/堆排序 |
+| **HubIr** | `hub_ir.bs` | 60 | 771 | **统一内部表示（本层的通货）**：不可变句柄树 + arena + append-only 编辑日志 + 规范化序列化 |
+| HubSlice | `hub_slice.bs` | 32 | 536 | 动态切片：追加/插入/删除/排序/查找/去重/翻转/填充/堆排序 |
 | HubPath | `hub_path.bs` | 17 | 333 | 路径操作：解析/拼接/规范化/跨平台转换 |
-| HubMap | `hub_map.bs` | 18 | 239 | 哈希映射：开放寻址+线性探测，支持迭代器、批量键/值。**键是字符串指针**（哈希与比较都要解引用），整数不可当键传 |
-| HubIntMap | `hub_intmap.bs` | 18 | 285 | 整数键映射：I32 键 / I64 载荷，开放寻址 + 墓碑，载荷 0 由 `found` 出参与未命中区分 |
-| HubList | `hub_list.bs` | 22 | 268 | 双向链表：头尾插入/删除/遍历/查找/排序/翻转 |
+| HubMap | `hub_map.bs` | 20 | 269 | 哈希映射：开放寻址+线性探测，支持迭代器、批量键/值。**键是字符串指针**（哈希与比较都要解引用），整数不可当键传 |
+| HubIntMap | `hub_intmap.bs` | 18 | 282 | 整数键映射：I32 键 / I64 载荷，开放寻址 + 墓碑，载荷 0 由 `found` 出参与未命中区分 |
+| HubList | `hub_list.bs` | 22 | 270 | 双向链表：头尾插入/删除/遍历/查找/排序/翻转 |
 | HubTree | `hub_tree.bs` | 15 | 195 | 二叉搜索树：插入/查找/删除/中序遍历/极值 |
 | HubArray | `hub_array.bs` | 16 | 177 | 动态数组：基于 HubValue 的类型安全数组，支持弹出 |
-| HubTable | `hub_table.bs` | 14 | 156 | 表格：列定义+行数据存储 |
+| **HubFmt** | `hub_fmt.bs` | 9 | 196 | 数字/文本格式化（**双遍式**：先测量后写入）：定容缓冲写整数/十六进制/字符串/JSON 转义 + HubBuffer 自动增长追加。编译前端的输出底座——语言内无 variadic printf |
+| HubTable | `hub_table.bs` | 15 | 163 | 表格：列定义+行数据存储 |
 | HubHeap | `hub_heap.bs` | 11 | 111 | 二叉最小堆：优先队列，push/pop 均为 O(log n) |
 | HubDeque | `hub_deque.bs` | 12 | 101 | 双端队列：环形缓冲，头尾 O(1) 进出 |
 | HubBuffer | `hub_buffer.bs` | 8 | 105 | 字节缓冲区：累积写入/顺序读取/重置/查看 |
 | HubSet | `hub_set.bs` | 14 | 113 | 集合：基于 HubMap 的去重容器，支持交/并/差/子集运算 |
 | HubStack | `hub_stack.bs` | 8 | 68 | 栈：基于 HubSlice 的 LIFO 容器 |
 
-**总计：12 个模块，186 个函数，2383 行代码**
+**总计：15 个模块，277 个函数（含 12 个 `__` 前缀模块内私有），3690 行代码**
+
+> 后两列随代码走，改函数就改这张表——它是本层的对账口径，不是注释。
 
 ## 依赖关系
 
 ```
 L1-base (hub_header.bs, hub_ptr.bs, hub_value.bs)
   │
+  ├── hub_ir.bs ★ 本层通货
+  │   (统一内部表示：IrNode arena + U64 句柄 + 编辑日志 + 规范化序列化)
+  │   (不依赖本层任何其他模块——上层的三张表都往这棵树上接)
+  │
   ├── hub_slice.bs ─────────────────────────────────────────┐
   │   (动态切片，排序/查找/去重/翻转)                        │
+  │                                                          │
+  ├── hub_buffer.bs ─── hub_fmt.bs                           │
+  │   (字节缓冲区)       (双遍式格式化，追加写原语)           │
   │                                                          │
   ├── hub_list.bs                                            │
   │   (双向链表)                                             │
@@ -52,9 +63,6 @@ L1-base (hub_header.bs, hub_ptr.bs, hub_value.bs)
   │                                                          │
   ├── hub_deque.bs                                           │
   │   (双端队列)                                             │
-  │                                                          │
-  ├── hub_buffer.bs                                          │
-  │   (字节缓冲区)                                           │
   │                                                          │
   ├── hub_path.bs                                            │
   │   (路径操作)                                             │
@@ -99,16 +107,25 @@ elem_type: U8  @ 49         # 元素 Hub 类型
 
 **布局**：
 ```
-header: HubHeader @ 0    # type = HUB_PATH
-bytes:  U32 @ 32         # 路径字节长度
-chars:  U32 @ 36         # 字符数
-# 内容区 @ 40
+header: HubHeader @ 0    # type = HUB_PATH；size = 本值拥有的那块内容区字节数（含结尾 0）
+bytes:  U32 @ 32         # 路径字节长度（不含结尾 0）
+is_abs: U8 @ 36          # 是否绝对路径：1=以 / 开头
+data:   Ptr @ 40         # -> 内容区（bytes + 1 字节）；0 = 没有这条路径
 ```
 
+内容区不挂在尾部（`HUB_PATH_SIZE = 48`）：`view` 值按 sizeof 内联，`p as Ptr` 交出的是内联槽，
+挂在尾部的内容经过一次 `return` 就读不到；`hub_path_free` 因此收**地址**（`&hp as Ptr`）。
+`data == 0`（没有路径）与 `bytes == 0`（一条空路径 → `.`）是两个态，`hub_path_join`/`slice` 先分家后钳制。
+
 **主要 API**：
-- 生命周期：`hub_path_create` / `hub_path_free`
+- 生命周期：`hub_path_create` / `hub_path_free(&hp as Ptr)`
 - 解析：`hub_path_scan` / `hub_path_dir` / `hub_path_name` / `hub_path_ext` / `hub_path_body`
 - 操作：`hub_path_join` / `hub_path_resolve` / `hub_path_normalize` / `hub_path_slice_bytes`
+  —— **折叠语义只在 `hub_path_normalize` 里解一次**；`hub_path_resolve` 是它的一道门
+  （`create` → `normalize` → `strdup`），不再自带第二条扫描。旧那份 32 行扫描与 `normalize`
+  **15 行走下来 11 行两个答案**（`/a/../b`→`/a/b`、`a//b` 整条不折叠、传 `0` 交回 `/`），
+  对照表与判词在 `bug.md §六十二`；门禁 `tests/cases/hub_path.bs` 案 5 一行印两列
+  （`输入 -> normalize | resolve`）就是为了让「两条门不许有第二个答案」这一格可判
 - 跨平台：`hub_path_to_unix` / `hub_path_to_win` / `hub_path_normalize_sep`
 - 系统：`hub_path_cwd` / `hub_path_chdir` / `hub_path_abs`
 
@@ -310,6 +327,81 @@ slice:  HubSlice @ 32     # 内嵌切片
 - 核心操作：`hub_stack_push` / `hub_stack_pop` / `hub_stack_peek`
 - 状态：`hub_stack_count` / `hub_stack_empty` / `hub_stack_clear`
 
+### 13. HubIr — 统一内部表示（本层的通货）
+
+整个体系只有一棵语法/语义树：L4 的所有编解码器、L5 的三条管道、L6 的 agent 动词，
+操作的都是本模块的节点。它提供三件事——**不可变句柄树**、**append-only 编辑日志**、
+**规范化序列化**——三者合起来才是"确定性契约"能被逐字节门禁判定的原因。
+
+**三个 Hub 类型**：`HUB_IR_NODE = 22` / `HUB_IR_ARENA = 23` / `HUB_IR_MODEL = 24`。
+（26～49 为节点代数预留；`hub.md` 第八章。）
+
+**节点（`IrNode`，`IR_NODE_SIZE = 64`）**：
+
+```
+header: HubHeader @ 0     # type = HUB_IR_NODE
+kind:   U8  @ 32          # IR_KIND_*（下表十种）
+state:  U8  @ 33          # 0=free 1=live
+tag:    U16 @ 34          # 域子类型，由上层注册（如 L4 文档块种类）
+gen:    U32 @ 36          # 世代号 —— 句柄校验，防 ABA
+union @ 40:               # 同址四选一（规范 §7.6）
+    as_int:   I64         # INT/BOOL 载荷；free 态复用为空闲链 next
+    as_float: F64         # FLOAT 载荷
+    as_text:  Ptr         # TEXT/RAW 载荷（SAL 字符串）
+    as_first: U32         # SEQ/MAP/DOC/PAIR 首子下标
+len:    U32 @ 48          # TEXT/RAW 字节长；复合节点子代数
+next:   U32 @ 52          # 父链中的下一兄弟（0=尾）
+parent: U32 @ 56          # 父节点下标（0=未挂载）
+```
+
+| kind | 值 | 含义 | kind | 值 | 含义 |
+|------|----|------|------|----|------|
+| NULL | 0 | 空 | DOC | 7 | 有序块链（块语义看 `tag`） |
+| TEXT | 1 | 借用字符串 | RAW | 8 | 原文兜底（无损保留未知构造） |
+| INT | 2 | 整数 | PAIR | 9 | 键值对（first=键，键.next=值） |
+| FLOAT | 3 | 浮点 | | | |
+| BOOL | 4 | 布尔 | 信封 | | `HubIrModel{arena, root}`，`header.type = 24` 自判别 |
+| SEQ | 5 | 有序序列 | MAP | 6 | 映射（**子须为 PAIR**；序列化按键字典序） |
+
+**句柄即身份**：节点句柄是 `U64 = (idx:U32 << 32) | gen:U32`，`ir_h_idx` / `ir_h_gen` /
+`ir_mk_handle` 三个函数编解码它。`ir_free` 只把槽位挂进空闲链（借用 `as_first` 当 next，
+且**有父或有子即拒绝**），下一次从空闲链取出该槽位时世代号才 `+1` ——
+所以旧句柄再也 `ir_get` 不到东西，**不可能拿到"看起来还在、其实已换人"的节点**（ABA）。
+
+**主要 API**（按文件内编号章节分组）：
+
+- arena 与句柄：`ir_arena_create(cap)` / `ir_arena_free(a)` / `ir_get(a, h)`
+- 建点：`ir_null` / `ir_bool` / `ir_int` / `ir_float` / `ir_text` / `ir_raw` / `ir_raw_bytes` / `ir_seq` / `ir_map` / `ir_doc` / `ir_doc_tagged` / `ir_pair`；泛型入口 `ir_new(a, kind)` / `ir_new_tag(a, kind, tag)`；`ir_free(a, h)`
+- 类型化读取：`ir_kind` / `ir_tag` / `ir_child_count` / `ir_len_of` / `ir_text_of` / `ir_int_of` / `ir_float_of` / `ir_bool_of`
+- 树结构：`ir_child_at` / `ir_parent` / `ir_map_find(a, h, key)`（线性扫 PAIR 子链取句柄）
+- **写（全部自动记日志）**：`ir_append_child` / `ir_insert_child` / `ir_remove_child` / `ir_set_text` / `ir_set_int` / `ir_set_float` / `ir_set_tag` / `ir_set_root` / `ir_get_root`
+- 编辑日志：`ir_edit_count(a)` / `ir_edit_at(a, i)` → `IrEdit`（24 字节无头视图，`op ∈ IR_OP_*` 七种）
+- 模型信封：`ir_model_create(a)` / `ir_model_arena(m)` / `ir_model_root(m)` / `ir_model_free(m)`
+- 序列化：`ir_serialize(a, root, out_len)`（逐字节确定）/ `ir_serialize_eq(a, h1, h2)`
+
+**三条契约**（下游全部依赖它们，改动前先想清楚门禁会红在哪）：
+
+1. **写记于树**：任何 `ir_set_*` / `*_child` 都自动进 `log`，日志 append-only ⇒ 可回放审计；上层动词（如 `agent_edit`）只做守卫与返回语义包装，不另记一份。
+2. **确定性**：MAP 子链序列化时按键字典序、其余子链保序 ⇒ 相同输入树 + 相同注册表状态 ⇒ 相同输出字节。`doc_convert_matrix` / `render_pipe_flow` 两条门禁即以此断言逐字节恒等。
+3. **退化不崩溃**：编码器自检根节点 `kind`，形状不符输出空切片——树是通货，"形状不对"是数据问题，不是错误路径的例外。
+
+### 14. HubFmt — 数字/文本格式化（双遍式）
+
+语言里没有 variadic `printf`，所以一切格式化都是**先测量后写入**的两遍：
+
+```
+第一遍  fmt_int_len(v)              → 需要几字节
+第二遍  fmt_write_int(dst, cap, v)  → 定容写入，返回实际字节数
+```
+
+**主要 API**：
+
+- 定容写入（调用方持有缓冲，越界不可能）：`fmt_int_len` / `fmt_write_int` / `fmt_write_hex` / `fmt_write_str` / `fmt_write_json_str`（JSON 字符串转义）
+- 自动增长追加（`HubBuffer` 上）：`fmt_buf_putc` / `fmt_buf_puts` / `fmt_buf_puti` / `fmt_buf_put_json`
+
+编译前端（词法 token 表、AST JSON 导出）与 L3/L5 的诊断输出都以此为底座；
+`fmt_*` 只做字节变换，**不分配 Hub 对象**，所以 L1 以上任何层都能直接用。
+
 ## 使用示例
 
 ### 切片排序与查找
@@ -364,6 +456,37 @@ fn main() -> I32:
     hub_print_int(hub_strlen(joined))  # 输出: 5 ("a-b-c")
     return 0
 ```
+
+### IR 建树 → 查询 → 编辑 → 规范序列化
+
+```
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+
+fn main() -> I32:
+    let a: Ptr = ir_arena_create(64)
+    let m: U64 = ir_map(a)                                  # 键值族格式的通用形状：根 = MAP
+    ir_set_root(a, m)
+    ir_append_child(a, m, ir_pair(a, "ver" as Ptr, ir_int(a, 2 as I64)))
+    ir_append_child(a, m, ir_pair(a, "name" as Ptr, ir_text(a, "ByteStream" as Ptr)))
+
+    let vh: U64 = ir_map_find(a, m, "ver" as Ptr)           # 查询：线性扫 PAIR 子链取句柄
+    when vh == 0:
+        return 1
+    ir_set_int(a, vh, 3 as I64)                             # 写 = 自动进编辑日志
+    when ir_edit_count(a) != 3:                             # 两次 append + 一次 set
+        return 2
+    when ir_int_of(a, ir_map_find(a, m, "ver" as Ptr)) != 3:
+        return 3
+
+    let n: U32 = 0
+    let buf: Ptr = ir_serialize(a, m, &n as Ptr)            # 规范化：MAP 按键字典序
+    return 0
+```
+
+完整契约（含世代防 ABA、摘除/挂载守卫、不同插入序 → 逐字节相等）见门禁用例
+`tests/cases/hub_ir_flow.bs` + `tests/expected/hub_ir_flow.out`。
 
 ## 已识别缺口（已全部补齐 ✅）
 

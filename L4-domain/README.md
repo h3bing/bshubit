@@ -129,18 +129,41 @@ TLS **1.2** + `TLS_RSA_WITH_AES_256_GCM_SHA384`（0x009D，实测公网端点接
 
 新增原语落位与纪律：摘要与 AEAD 侧（SHA-256/384、HMAC、PRF、AES-256、GHASH/GCM）**已按此落位** —— 用 `HubSha2Ctx` / `HubHmacCtx` / `HubAesCtx` / `HubGcmCtx` 这类**定长上下文视图**，不往 `HubHashResult.alg` 里塞 id 冒充 4 字节摘要，且全程显式上下文、不留全局游标（GCM 的计数器也不带游标：第几组密钥流由已喂字节数现推，见 `hub_gcm.bs` 判断 3、4）。仍未做的：ASN.1/X.509 解析与链验证（`hub_rsa_verify` 已是它缺的那块拼图）、记录层与告警、CSPRNG（`tls_handshake.bs` 现在是 LCG；`hub_rsa_encrypt` 的 PS 也等它 —— 本层不自带 RNG，丢弃 0x00 重采的非零字节循环归调用方写）。类型 id 续 `core.bs` 的 8xx 段并补 `hub_is_*` 与名字表。剩余每一原语仍走**向量门禁先行**（官方向量、先红后绿），再与本机 `openssl s_server -tls1_2` 对拍，最后才公网冒烟。记录层真起来时 `hub_smtp.bs` 必须同批改接线（它现在拿 `hub_tls_send/recv` 当明文用），`net_pipe` 里 `"tls"` 还**不是一个已注册协议行**。
 
+## 编解码子域 (codec/)
+
+**裁决**：编解码落 L4 领域层，不落 L6（依赖铁律 / 渲染≡编码逐字节恒等契约 / L5 薄门面三条理由，见 `hub.md` 6.1）。
+Codec 只管载荷，不管帧——帧归协议与管道层，二者正交。
+
+| 分支 | 模块 | 契约 |
+|---|---|---|
+| `document/` | `json` `csv` `ini` `toml` `yaml` `xml` `html` `markdown` `table_md`（9 支） | **IR 原生**：`decode(文本) → HubIrModel` 信封（`header.type = HUB_IR_MODEL(24)`）；`encode` 两连自检（信封 tag + 根 kind），形状不符输出**空切片**（退化不崩溃）。分派只经 L5 `DocFormatOps` 表 |
+| `data/` | `bson` `cbor` `msgpack` `protobuf` `avro` `parquet`（6 支） | 与 `document/` 同一信封契约：根 = MAP、二进制载荷 = RAW；门禁 `data_ir_roundtrip` |。**读侧三道边界**（bug.md §76）：`b_cstring` 键名上限 `B_KEY_MAX = 255`（原来分到一只 **128 字节**固定缓冲而���标一路加，127 字节以上的键名就是一次**不崩的堆溢出写** —— 实测 200 字节的键解出 **129** 字长，129 = 128+1 本身就是证据；超长**判死不截断**，截断出来的键名是**另一个键**）、`b_raw` 的边界判按「**还剩多少**」而不是「走过多少」（`B_POS + n` 真的绕：`B_POS=11`/`n=0x7FFFFFFF` → -2147483638）。门禁 `bson_neg` 七案 + `tests/mutate_bson_neg.py`。**注意**：同形的 `B_POS + total - 5` 那一处**绕不回来**（那个 `-5` 把它压在 I32 范围内，实测 2147483646），两者形状相同而病不同 |
+| `data/` | `table_csv` | CSV ↔ `HubTable` 表格载体直转（不经 IR 信封，走 `codec_registry`） |
+| `data/` | `base64` | **裁决豁免**：它是字节转换工具（transport transform，ssh / ws / smtp 直调），不是「格式 ↔ Hub」编解码器，故不落信封契约。**四条判据**（bug.md §74）：长度必须是 4 的倍数（同时是那一道**读越界**的关）、`b64_val` 对字母表外回 **-1**（从前回 0 = 'A'，于是 `'-'`/`' '`/`0x80` 全都「解成功」而内容是错的）、填充按 RFC 4648 §3.2 收全（只在末组、只在第 3/4 格、`c2=='='` 时 `c3` 也必须是）、**失败交回 `data == 0` 而空输入交回 `data != 0`**（两个态分家 —— `hub_ssh_read_file` 早就在判 `dec.data == 0`，而那句话从前**永不成立**）。可达路径是 `hub_ssh_read_file` 收远端 stdout。门禁 `b64_neg` 十一案 + `tests/mutate_b64_neg.py`（含**两条可证的「没有独立靶」**）|
+| `image/` | `png` | **裁决豁免**：媒体域编解码，像素不进树（载荷不是树的载体）。**尺寸上限 `PNG_RAW_MAX` = 64 MiB（`png_raw_cap`）**：`w`/`h` 都来自 IHDR，而 `h*(w*ch+1)` 在 I32 里会绕回（`w=2^30,h=4,ch=1` → `2^32+4` → I32 里只剩 4），于是缓冲只分到 4 字节而 unfilter 按 `2^30` 宽的行写出去 —— **72 字节的输入就是一次越界写**。修法三件：乘法在 I64、分配前比上限、calloc 返回值要判；尺寸的合法性与容量收在同一格（`w=0` 算出的 `h` 是个看着正常的正数）。门禁 `png_dims` 十四案两族 + `tests/mutate_png_dims.py`（详见 bug.md §72） |
+| `audio/` | —— | **空目录**（占位）：尚无任何实现，在册格式清单里不算一支 |
+| `codec_registry.bs` | `Codec` 视图 + `fmt_codec()` 工厂 | **休眠的发现层**，当前零调用者；供 agent 侧探测编解码能力，文档管线运行时分派**不经过**它 |
+
+`bson` 的读侧另有一组边界要单记（bug.md §76）：`b_cstring` 的键名上限 `B_KEY_MAX = 255`（原来分到一只 **128 字节**固定缓冲而下标一路加 —— 127 字节以上的键名就是一次**不崩的堆溢出写**；实测 200 字节的键解出 **129** 字长，129 = 128+1 本身就是证据），超长**判死不截断**（截断出来的键名是**另一个键**，查表会查到不相干的那一条）；`b_raw` 的边界判按「**还剩多少**」而不是「走过多少」（`B_POS + n` 真的绕：`B_POS=11`、`n=0x7FFFFFFF` → 和是 -2147483638）。**形状相同而病不同**：`b_parse_container` 那一处的 `B_POS + total - 5` **绕不回来**（那个 `-5` 把它压在 I32 范围内，实测 `4 + 2147483647 - 5 = 2147483646`）。门禁 `bson_neg` 七案 + `tests/mutate_bson_neg.py`。
+
+根 kind 决定一支格式能跨族到达哪里：键值配置族 = `MAP`（json/yaml/toml/ini/xml 互通）、
+文稿块族 = `DOC`（块语义看 `tag`，markdown/html 渲染与互转）、表格族 = `SEQ`-of-`MAP`
+或 `MAP{columns,rows}`（csv/table_md 双向）。新增一支的三步落地见总纲 §11.1。
+
 ## 其他类别
 
 | 目录 | 模块 | 说明 |
 |---|---|---|
-| `media/` | hub_color, hub_image, hub_render, hub_shape, hub_gpath, hub_gfx, hub_image_fx, hub_layer | 图像与绘图：颜色打包 → 像素载体 → 几何路径（1/256 定点）→ 扫描线栅格 → 图像滤波 → 图层合成 |
+| `media/` | hub_color, hub_image, hub_render, hub_shape, hub_gpath, hub_gfx, hub_image_fx, hub_layer | 图像与绘图：颜色打包 → 像素载体 → 几何路径（1/256 定点）→ 扫描线栅格 → 图像滤波 → 图层合成。**尺寸上限 `HUB_IMAGE_MAX` = 64 MiB（`hub_image_pixel_bytes`，全库唯一出处）**：宽/高/通道/位深四个数都是入参，而它们的**积**的位宽比每个数都窄，于是「乘积绕回」在每个调用方那里长得都不一样（`2^31` → arena OOM **abort**；`2^32` → 零字节的「图」→ `png_encode` 越界写；`w=0` → 尺寸自相矛盾的图），而原先**没有一道在分配之前**。`create` 对「算不出来」与「没有像素」走**同一个出口**并交回规范化的 0×0（失败形状与成功形状同型，「用 width 判成败」是真的）；`hub_image_need_bytes` 不再自己乘；`png_encode` 在写第一个字节之前收掉空图与越限图（`HubImage` 是公开视图，调用方可以自己写 `width/height`，那一格**兜不住**）。门禁 `image_cap` 十二案 + `tests/mutate_image_cap.py`（详见 bug.md §73）|
 | `document/` | hub_document, hub_kv | 文档与键值（KV 内嵌 L2 映射） |
-| `font/` | hub_font, hub_truetype, hub_font_render | 字体：字形登记（码点→记录，内嵌 L2 `hub_intmap`）+ 图集（内嵌图像结构）；轮廓程序化给出，光栅化为超采样 + box 降采样的灰度覆盖度 |
+| `font/` | hub_font, hub_font_bake, hub_font_draw, hub_truetype, hub_font_render, hub_text_wrap | 字体：字形登记（码点→记录，内嵌 L2 `hub_intmap`）+ 图集（内嵌图像结构）；`hub_font_bake` = 图集与记录的**唯一生产者**（把光栅出的覆盖度按架式排布搬进图集、并登记同一条度量 —— 量宽与画图从此同一只尺）；`hub_font_draw` = 图集覆盖度 → 目标像素的唯一落色处（读 `.r`、只经 `hub_font_mix` 混色、前进量取自同一条记录、缺字回 -251 不代绘豆腐块）；轮廓程序化给出，光栅化为超采样 + box 降采样的灰度覆盖度；`hub_text_wrap` = 断点求解（CJK 逐字断 / ASCII 按词断 / 行首行尾禁则 / 行尾空白悬挂），宽度只取整数 advance，输出行盒数组 |
 | `database/` | hub_result_set | 查询结果集 |
 | `compression/` | hub_zip | ZIP 归档 |
 | `ai-ml/` | hub_tensor | 张量 |
-| `gui/` | hub_widget | 界面控件（子控件为指针切片） |
 | `system/` | hub_file, hub_datetime, hub_process, hub_thread, hub_random | 文件/时间/进程/线程/随机数 |
+| `compiler/` | lexer / parser / sema / codegen（+ 四个 `*core.bs` 共享核心） | **自举编译器前端**：以 .bs 复刻 `bootcompiler/compiler.c` 各阶段，与 bscc 逐字节交叉。详见 [`compiler/README.md`](compiler/README.md) |
+| `codec/` | 见上一节 | **编解码子域**：document / data / image / audio + 休眠发现层 `codec_registry.bs` |
+| `gui/` | gui_widget, gui_frame, gui_surface, gui_text, gui_layout, gui_fontset, gui_theme（余见清单） | 界面控件的**领域能力**（控件 / 排版 / 主题 / 图标 / 后端）。`HUB_WIDGET = 1000` 起的 1001..1020 已在 `core.bs` 登记；已落地 `gui_widget.bs`（WIDGET_* 闭集 + `WidgetOps` 表 + 访问器）、`gui_frame.bs`（A2UI 帧 → 树 → Widget，外加帧里的 `l` → `gui_layout` 读的前序规格表）、`gui_surface.bs`（`GuiSurface` 1001：自有像素 + 本帧现场 + **前序**走树合成，未落地的 `draw` 只记 `skipped` 不中断，**不设脏标记**；已落地十一件自绘 `label`/`progress`/`button`/`pages`/`input_line`/`input_multi`/`list_rows`/`collapse`/`table_view`/`radio_group`/`check_group`：`pages` 是容器铺底（选页仍在这里之外，帧里没有那一格键），`list_rows` 是**容器不只铺底**（行分隔线的位置、长度、粗细与颜色四格全有产地；行高数组 / 滚动偏移 / 回收窗口没有产地，所以「可变高度」与「滚动」今天不画），`collapse` 是**容器画盒顶那一行标题**（可绘区收成 `s.line_px` 一行，父的字在上、子的墨在下；父不代子画一个字；展开位图没有产地，所以不画三角），`table_view` 是**第四件会画的容器、也是唯一一件二维的**（它多画的那件事是**列线**：位置取子盒 `box_x`、高取子盒自己的 `box_h`，两格都由布局写进控件；**只画列线、不画行线** —— 行线那条腿在 `list_rows`，表要行线就挂进一个 `list_rows`，两件各画一轴；列宽数组 / 滚动 / 表头没有产地，所以既不按子数等分也不贯通全表），`radio_group`/`check_group` 是**第五、第六件容器，也是第一次把「选项」接到产地**（接的是子链而不是新格键：选中态早有产地 = 帧里的 `v` → `Widget.value`，缺的只有选项文本，所以这一刀的产地侧改动就是容器表那两行；标记压在子盒左沿之外、右贴那条左边线，**序号跟文档序不跟可见序**，形状分岔只取 `kind` 不开布尔参数，位图只有 64 位 → 第 65 项出 -217 且判在铺脸之前），`input_line` 是**单行由绘制层兑现**（帧里没有那一格键）且不铺脸，`input_multi` 是**行数取 `s.rows` 与盒两把尺的小者**（样式赢不了盒，`rows==0` 出 -216 而不是漏成 -254））、`gui_text.bs`（`GuiTextLayout`：对齐 / 按框高裁行 / 省略号回退）、`gui_layout.bs`（`GuiLayout`：前序盒数组求解 + 后序绘制链）、`gui_fontset.bs`（`GuiFontSet` 1007：多字体回退链，同尺度收档 / 首中即止 / 占位不算覆盖 / `settle` 独占 -252）与 `gui_theme.bs`（`GuiTheme` 1002：主题文档装载 = 解全成才收 + 基线样式现铺 + 档位名与 `#RRGGBBAA` → 裸值的**唯一**解析点；装的是模型指针，不是第二份色值表）。形状权威在 `L6-app/gui/README.md`，其余模块按它的 §二 段位表与 §十二 模块清单建 |
 
 ## 网络公共层 (network/net_common.bs)
 
@@ -157,6 +180,9 @@ TLS **1.2** + `TLS_RSA_WITH_AES_256_GCM_SHA384`（0x009D，实测公网端点接
 
 ## 已知限制与后续方向
 
+- `gui/` 已建起七支（`gui_widget` / `gui_frame` / `gui_surface` / `gui_text` / `gui_layout` / `gui_fontset` / `gui_theme`），排版的地基在下层：换行在 `font/hub_text_wrap.bs`，装进框（对齐/裁行/省略）在 `gui/gui_text.bs`，装进树（盒求解 + 绘制序）在 `gui/gui_layout.bs`，那张规格表的产地在 `gui/gui_frame.bs` §七（`gui_frame_specs`），一个码点归哪一档在 `gui/gui_fontset.bs`；「`s` 里那个 `text` 是什么颜色」只在 `gui/gui_theme.bs` 一处回答（`gui_theme_s_color`），出了它就只剩数；帧里那一格 `s` 已接到载体——`gui_frame.bs` 逐键问 `gui_theme` 那张 14 行词表（问不到 -227），在当前主题基线上覆盖出一份堆上 `GuiStyle`（没有当前主题就 -205，不拿全零当默认），归属记在 `Widget.reserved` 的 `WIDGET_STYLE_OWNED` 位上、由 `widget_free` 单点释放；把一棵算好盒的树画到一块像素上在 `gui/gui_surface.bs`（前序、未落地不中断），落色本身在 `font/hub_font_draw.bs`、图集与记录的生产者在 `font/hub_font_bake.bs`；图标、后端仍欠，把回退链接进换行与盒求解也还没动刀，形状与段位已定（`L6-app/gui/README.md`），都归本目录建。
+- `codec/audio/` 是空占位目录；`codec_registry.bs` 零调用者（休眠发现层，勿当第二套分派路径启用）。
+- `codec/data/` 与 `codec/document/` 下残留 15 个 `*.bs.bak-phaseIR` / `*.bs.bak-phase3` 迁移备份，不被 `*.bs` glob 扫到、也不进门禁，**属待清理工件**。
 - MQTT/HTTP2/WebSocket 各自实现帧封包逻辑，可提取公共帧读写进一步收敛
 - SSH 传输层引用的 AES-256-GCM 加解密原语尚未实现（既有幻影调用 8 处，见 `tests/scan.sh` 基线；密码学专项已按上节立项）
 - SMTP 的 TLS 收发与明文收发双路径并存，可进一步统一为公共层带 TLS 参数的变体

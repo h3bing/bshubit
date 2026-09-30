@@ -18,21 +18,25 @@ L1 是 ByteStream 项目的最底层，负责提供所有上层模块共用的�
 | HubMeta | `hub_meta.bs` | 12 | 元信息链表：键值对存储、查找、遍历、更新、批量获取键/值 |
 | HubRef | `hub_ref.bs` | 12 | 引用计数管理：增减引用、有效性校验、类型/大小查询、同构比较 |
 | HubHandle | `hub_handle.bs` | 12 | 句柄表：指针到句柄的映射、存取、遍历、缩容 |
-| HubText | `hub_text.bs` | 38 | UTF-8 文本：创建/切片/拼接/查找/替换/分割/大小写/换行符/数值解析/字符判断/十六进制转换 |
-| HubPtr | `hub_ptr.bs` | 30 | 指针操作封装：偏移、多宽度读写、内存分配/拷贝/释放/填充、回调调用、时间获取 |
+| HubText | `hub_text.bs` | 39 | UTF-8 文本：创建/切片/拼接/查找/替换/分割/大小写/换行符/数值解析/字符判断/十六进制转换 |
+| HubPtr | `hub_ptr.bs` | 28 | 指针操作封装：偏移、多宽度读写、内存分配/拷贝/释放/填充、时间获取 |
+| HubFn | `hub_fn.bs` | 0（纯视图） | 回调**载体视图族**：`HubReleaseFn`/`HubCmpFn`/`HubEqFn`/`HubEachFn`/`HubHandleEachFn`/`HubDisposeFn`/`HubTreeEachFn`——typed `fn` 字段只能存在于视图中（规范 §6.6.1） |
+| HubSlot | `hub_slot.bs` | 6 | 裸对象（只以 `Ptr` 面世）按公布偏移读写具名字段：`hub_slot_read_{u8,i32,ptr}` / `hub_slot_write_{u8,i32,ptr}` |
 
-**总计：7 个模块，134 个函数，1788 行代码**
+**总计：9 个模块，139 个函数，1886 行代码**
 
 ## 依赖关系
 
 ```
 core.bs (类型常量、校验函数)
+  ├── hub_fn.bs (回调载体视图族：纯视图，零 import)
   └── hub_header.bs (统一头部)
         ├── hub_value.bs (类型擦除容器)
         ├── hub_meta.bs (元信息链表)
         ├── hub_ref.bs (引用计数)
         └── hub_handle.bs (句柄表)
   └── hub_ptr.bs (指针操作封装，仅依赖 core.bs)
+        └── hub_slot.bs (裸对象具名字段读写 = ptr_add + ptr_read_*/write_*)
 ```
 
 ## 各模块说明
@@ -126,14 +130,23 @@ UTF-8 文本的 Hub 表示，提供完整的字符串算法集。全部用 B 实
 
 **布局**：
 ```
-header: HubHeader @ 0    # type = HUB_TEXT
-bytes:  U32 @ 32         # 字节长度
-chars:  U32 @ 36         # 字符数
-# 内容区 @ 40
+header: HubHeader @ 0    # type = HUB_TEXT；size = 本值拥有的那块内容区字节数（含结尾 0）
+bytes:  U32 @ 32         # 字节长度（不含结尾 0）
+chars:  U32 @ 36         # 字符数（按 UTF-8 码点计）
+data:   Ptr @ 40         # -> 内容区（bytes + 1 字节）；0 = 没有这段文本
 ```
 
+内容区**不挂在结构体尾部**（`HUB_TEXT_SIZE = 48`）：`view` 值是按 sizeof 内联的量，`t as Ptr` 交出的
+是内联槽而不是当初那块分配，挂在尾部的内容只要这个值经过一次 `return` 就读不到了 —— 旧实现在这一格
+坏得**安静**（长度永远对，只有内容是栈上别人的字节），见 `bug.md §六十二`。与 `L2-structure/hub_path.bs`
+同构同病，同一刀一起修。
+
+**两个空态**：`data == 0` 是「没有这段文本」，`data` 指向只装结尾 0 的一字节是「一段空文本」；
+`hub_text_eq` 对前者一律回 false（「没有」不与 `""` 相等），`slice`/`concat` **先分家后钳制**，
+否则两个态会在钳制那一步并掉。
+
 **主要 API**：
-- 生命周期：`hub_text_create` / `hub_text_free`
+- 生命周期：`hub_text_create` / `hub_text_free(&t as Ptr)` —— free 收的是**地址**而不是值
 - 只读操作：`hub_text_len` / `hub_text_count` / `hub_text_body` / `hub_text_eq`
 - 文本操作：`hub_text_slice` / `hub_text_concat` / `hub_text_find` / `hub_text_replace`
 - 字符串算法：`hub_text_split` / `hub_text_join` / `hub_text_reverse` / `hub_text_trim`
@@ -145,6 +158,11 @@ chars:  U32 @ 36         # 字符数
 - 数值解析：`hub_text_parse_int` / `hub_text_parse_i64`
 - 字符判断：`hub_text_isalpha` / `hub_text_isdigit` / `hub_text_isspace` / `hub_text_isalnum`
 - 十六进制转换：`__hub_text_hexval`（内部辅助）/ `hub_text_hex_to_bin`
+
+**门禁**：`tests/cases/hub_text.bs`（七案，L1-base 的第一张 —— 这一层此前从来没有门禁，而它坏得最安静）。
+突变验证 8 靶在 `tests/mutate_icon_path.py`（`HT1`~`HT8`）；其中 `HT6` 第一遍是 MISSED：
+门面函数 `hub_text_len`/`hub_text_count` 在卷里没有一处被问过 —— 审了字段不等于审了名字，
+补案 2 的 223 与案 5 的 507 之后才有声音（`bug.md §六十二`）。
 
 ### 7. HubPtr — 指针操作封装
 
@@ -163,6 +181,64 @@ chars:  U32 @ 36         # 字符数
 - `ptr_memset(p, v, n)` — 内存填充
 - 回调调用：`ptr_call1(fn, arg)` / `ptr_call_i32_ptr(fn, arg)`
 - 时间获取：`ptr_time_now()`
+
+**没有回调调用**：遗留的 `ptr_call1` / `ptr_call_i32_ptr`（把裸 `Ptr` 当函数指针调）已全库清零、
+禁止回流——回调的唯一形态见下一节 HubFn。
+
+### 8. HubFn — 回调载体视图族
+
+语言内**不存在 `Ptr → fn` 转换**（E1046），typed `fn` 字段只能作为视图字段存在。
+本模块集中定义各签名形态的**载体视图**（无 HubHeader，不参与引用计数），
+让全库以"传视图的值"的方式携带回调：
+
+| 载体视图 | 槽位签名 | 典型使用者 |
+|----------|----------|-----------|
+| `HubReleaseFn` | `release: fn(Ptr) -> I32` | `hub_unref` 归零时的领域层释放器（返回释放后计数） |
+| `HubDisposeFn` | `dispose: fn(Ptr) -> Void` | 容器销毁时回收载荷 |
+| `HubCmpFn` | `compare: fn(Ptr, Ptr) -> I32` | 排序 / 二分 / 去重（返回 `<0 / 0 / >0`） |
+| `HubEqFn` | `eq: fn(Ptr, Ptr) -> Bool` | 判等、集合成员 |
+| `HubEachFn` | `each: fn(Ptr, Ptr) -> I32` | 容器遍历（返回非零 = 提前停止） |
+| `HubHandleEachFn` | `each: fn(Ptr, U32, Ptr) -> I32` | 句柄表遍历（指针 + 句柄 + 用户数据） |
+| `HubTreeEachFn` | `each: fn(I64, Ptr, Ptr) -> Void` | BST 中序遍历（按 key 升序） |
+
+**约定三条**（模块头原文）：载体是**无头**（无 `HubHeader`）的纯函数槽打包，按值传递，
+不参与引用计数与序列化，故**不占 `core.bs` 类型段位**；空回调以"字段为零"表达，
+调用方先判 `ops.f != 0` 再调；缺省载体用零初始化 `let none: HubReleaseFn` 构造。
+
+```
+fn cmp_u64(a: Ptr, b: Ptr) -> I32:
+    ...
+
+fn main() -> I32:
+    let o: HubCmpFn              # 零初始化 = 空回调
+    o.compare = cmp_u64          # 逐字段赋值（也可 brace-init 全字段）
+    slice_sort_quick(s, o)       # 接收方收的是载体视图的**值**
+    return 0
+```
+
+- **注册表行的回调不走本模块**：`DocFormatOps.decode` 一类是视图内的直接 `fn` 字段，
+  本模块装的是"没有注册表行可挂"的通用回调（排序、遍历、释放）。
+- 回调一律返回 `Ptr` 或标量，**永不返回视图结构体**（`bug.md` §3.4）。
+- 完整覆盖见门禁 `tests/cases/fn_ops_flow.bs`（三种 O(n log n) 排序与冒泡同序 + 中序求和 + 空回调）。
+
+### 9. HubSlot — 裸对象槽位
+
+体系里两类对象：**带视图的**（HubImage / HubSlice / HubCtx，字段名即接口）与
+**只以 `Ptr` 面世的裸对象**（图层、句柄、IR 节点、协议私有 ctx）——后者所有权在外部表里，
+不随视图拷贝漂移，也就没有可用字段名。本模块给它一条按名取值的通路与具名字段：
+
+```
+# 图层只以 Ptr 面世：偏移常量 HL_* 由公布它的 L4-domain/media/hub_layer.bs 定义
+let opacity: U8 = hub_slot_read_u8(layer, HL_OPACITY)
+hub_slot_write_i32(layer, HL_OFFSET_X, 120)
+```
+
+- 六个函数：`hub_slot_read_u8/i32/ptr` 与 `hub_slot_write_u8/i32/ptr`（写函数无返回值），
+  偏移一律 `off: I32`（不是 `U64`——`ptr_add` 收 I32），实现就是 `ptr_add` + 对应宽度的
+  `ptr_read_*`/`ptr_write_*`，**零额外状态**。
+- **偏移常量由公布该对象的模块定义**（现存唯一一组是 `L4-domain/media/hub_layer.bs` 的 `HL_*`），并与自家 view 逐字段对齐——
+  常量与布局同模块，检查一处即可（`hub.md` §2.4）。本模块**不**定义任何偏移常量。
+- 有 view 却绕道 slot 取字段 = 双份真相，评审直接拒。
 
 ## 使用示例
 

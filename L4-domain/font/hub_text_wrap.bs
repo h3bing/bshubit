@@ -1,0 +1,499 @@
+# ================================================================
+# @title: HubTextWrap — 断点求解（CJK 逐字断 / ASCII 按词断 / 行尾禁则）
+# @layer: L4-domain/font
+# @category: font
+# @description: 把一段 UTF-8 文本按框宽切成行盒数组：宽度全部来自字体记录的整数量（无浮点），CJK 与全角标点可在任意两字之间断、ASCII 词内不断（词本身超框才硬切）、行首不许出现收尾标点、行尾不许出现起形标点（禁则靠**移动断点**兑现，不是重试）；行尾空白悬挂（不计宽但记长度，原文可还原）；缺字形直接回 TEXT_ERR_NOGLYPH，不画豆腐块假装成功；一次调用要么写满整张行盒数组、要么一个字节都不写
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L4-domain/font/hub_font.bs, L4-domain/gui/gui_text.bs
+# @ai_keywords: hub, font, 排版, 换行, 行盒, wrap, CJK, 禁则, kinsoku, 悬挂空白, 断点
+# @usage: hub_text_wrap(font, "一段中文需求" as Ptr, 320, out as Ptr, cap) -> 行数（负数是 TEXT_ERR_*）
+# @complexity: high
+# ================================================================
+#
+# 四条判断（写在这里，因为它们决定 gui_text 与像素那一层能不能偷懒）：
+#
+# 1) **宽度只有整数**。累加的是字体记录里的 advance（像素量，U8），全程不出现浮点——
+#    一处浮点就让逐字节门禁随编译选项漂移，而排版结果必须可重放。
+# 2) **缺字形即拒**。码点在字体里没有记录时回 `TEXT_ERR_NOGLYPH`，不返回「按 0 宽算」的
+#    行盒：0 宽会让整行看起来放得下，错误被吞成一幅少了一截的图。回退链是
+#    `gui_fontset.bs` 的事（§十之3）——它决定换哪张字体重试，不是这里假装量到了。
+# 3) **要么整张数组，要么不给**。先跑一遍只计数、不落笔的走查，装不下就回
+#    `TEXT_ERR_CAP` 且 `out` 原封不动。半张行盒数组比没有更坏：调用方分不清
+#    「这就是全部」与「断到一半没地方写了」。
+# 4) **禁则是断点位置的调整**。「，。不许当行首」不是重新量一遍这一行的理由，而是把断点
+#    往前挪一个码点——挪完仍然不越框。挪不动（本行只剩一个码点）时**不越框优先、禁则让位**，
+#    并在行盒上留 `hard=1` 这一痕：宁可露出一处不漂亮的断行，也不悄悄违反自己声明的规矩。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/font/hub_font.bs"
+
+# ----------------------------------------------------------------
+# 一、专属码与上限（TEXT_ERR_* 家族 -251..-259；-252 FALLBACK 归 gui_fontset，本层不用）
+# ----------------------------------------------------------------
+
+const TEXT_ERR_NOGLYPH = -251       # 字体里没有这个码点
+const TEXT_ERR_CAP     = -253       # 行盒数组装不下（out 一字未动）
+const TEXT_ERR_ARG     = -254       # 入参不合法：文本/数组空指针、框宽 ≤ 0、容量 ≤ 0
+
+const HUB_TEXT_LINE_SIZE: I32 = 32  # 行盒记录的行距
+const TW_MAX_LINES = 65536          # 计数走查的止损上限（一个坏框宽不许把机器跑死）
+
+# ----------------------------------------------------------------
+# 二、行盒（载体视图：不带头部，调用方持一整块 cap × 32 的数组）
+# ----------------------------------------------------------------
+#
+# start/len/hang 三格合起来是「原文可还原」的凭据：这一行的字节是 [start, start+len+hang)，
+# 画出来的是 [start, start+len)。少一格就有两种读法，而这两种读法在屏幕上长得一样。
+
+view HubTextLine:                                       # 载体视图，SIZE 32
+    start:    I32 @ 0    # 行首在原文里的字节偏移
+    len:      I32 @ 4    # 真实内容字节数（不含行尾悬挂的空白）
+    hang:     I32 @ 8    # 行尾被吞掉的空白字节数
+    width:    I32 @ 12   # 实测宽度（不含 hang）
+    cps:      I32 @ 16   # 码点数（不含 hang 里的空白）
+    hard:     I32 @ 20   # 1 = 这一行的结束不是自然边界
+    ends_nl:  I32 @ 24   # 1 = 由显式 LF 结束
+    reserved: I32 @ 28
+
+fn hub_text_line_at(arr: Ptr, i: I32) -> Ptr:
+    when arr == 0 || i < 0:
+        return 0 as Ptr
+    return ptr_add(arr, i * HUB_TEXT_LINE_SIZE)
+
+fn hub_text_line_start(p: Ptr) -> I32:
+    return ptr_read_i32(p)
+fn hub_text_line_len(p: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(p, 4))
+fn hub_text_line_hang(p: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(p, 8))
+fn hub_text_line_width(p: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(p, 12))
+fn hub_text_line_cps(p: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(p, 16))
+fn hub_text_line_hard(p: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(p, 20))
+fn hub_text_line_ends_nl(p: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(p, 24))
+
+fn tw_put_line(arr: Ptr, i: I32, start: I32, len: I32, hang: I32, width: I32, cps: I32, hard: I32, ends_nl: I32):
+    let p: Ptr = ptr_add(arr, i * HUB_TEXT_LINE_SIZE)
+    ptr_write_i32(p, start)
+    ptr_write_i32(ptr_add(p, 4), len)
+    ptr_write_i32(ptr_add(p, 8), hang)
+    ptr_write_i32(ptr_add(p, 12), width)
+    ptr_write_i32(ptr_add(p, 16), cps)
+    ptr_write_i32(ptr_add(p, 20), hard)
+    ptr_write_i32(ptr_add(p, 24), ends_nl)
+    ptr_write_i32(ptr_add(p, 28), 0)
+    return
+
+# ----------------------------------------------------------------
+# 三、字符分类（一张表只在这里判一次；gui_text 与像素层不许各写一遍）
+# ----------------------------------------------------------------
+
+# 空白：空格、Tab、VT/FF，以及**还没归一化的 CR**。换行只认 LF——
+# 归一（hub_text_to_lf）不归这一层管，因为换行器要能吃未归一的原文；
+# CR 按空白吞掉的效果是 CRLF 语料与 LF 语料断出同一套行盒（门禁案 4/案 5 钉这一条）：
+# LF 记 ends_nl、CR 记 hang，两个字段各说各的事。
+fn tw_is_space(cp: I32) -> Bool:
+    return cp == 32 || (cp >= 9 && cp <= 13)
+
+fn tw_is_lf(cp: I32) -> Bool:
+    return cp == 10
+
+# ASCII 词内字符：字母数字，以及把它们连起来的常见标点。
+# 把 . - / : ; ? % # + = @ & ' " ( ) 算进词里是有意的：版本号、URL、时间戳
+# 从中间切断，比一行短几个像素更难读。
+fn tw_is_word(cp: I32) -> Bool:
+    when cp >= 48 && cp <= 57:
+        return true
+    when cp >= 65 && cp <= 90:
+        return true
+    when cp >= 97 && cp <= 122:
+        return true
+    when cp == 45 || cp == 46 || cp == 95 || cp == 47 || cp == 58 || cp == 59:
+        return true
+    when cp == 63 || cp == 33 || cp == 37 || cp == 43 || cp == 61 || cp == 35:
+        return true
+    when cp == 64 || cp == 38 || cp == 39 || cp == 34 || cp == 40 || cp == 41:
+        return true
+    return false
+
+# 不许当行首（收尾标点与后置符号）：、。〃々」』】・… ，！？：；％） 加 ASCII 的 , . ; : ! ? % )
+fn tw_no_head(cp: I32) -> Bool:
+    when cp == 12289 || cp == 12290 || cp == 12291 || cp == 12293:  # 、。〃々
+        return true
+    when cp == 12301 || cp == 12303 || cp == 12305:                 # 」』】
+        return true
+    when cp == 12283 || cp == 8230:                                 # ・ …
+        return true
+    when cp == 65292 || cp == 65281 || cp == 65311:                 # ，！？
+        return true
+    when cp == 65306 || cp == 65307 || cp == 65289 || cp == 65285:  # ：；）％
+        return true
+    when cp == 44 || cp == 46 || cp == 59 || cp == 58:              # , . ; :
+        return true
+    when cp == 33 || cp == 63 || cp == 37 || cp == 41:              # ! ? % )
+        return true
+    return false
+
+# 不许当行尾（起形标点）：「『【（ 加 ASCII 的 ( 与两个开引号
+fn tw_no_tail(cp: I32) -> Bool:
+    when cp == 12300 || cp == 12302 || cp == 12304:                 # 「『【
+        return true
+    when cp == 65288:                                               # （
+        return true
+    when cp == 8220 || cp == 8216 || cp == 40:                      # “ ‘ (
+        return true
+    return false
+
+# 断点合法性：唯一「不许断」的位置是拉丁词的中间。汉字与全角标点都不在词表里，
+# 于是它们两侧天然可断——「CJK 逐字断」就是这一条推论，不另设 Unicode 区间表：
+# 区间表一旦没有消费者，它就只是在替实现说谎
+# （门禁案 16 钉住「一字一行」，案 2 钉住「汉字之间必有机会」）
+fn tw_breakable(cp: I32, prev_word: I32) -> Bool:
+    when prev_word == 1 && tw_is_word(cp) == true:
+        return false
+    return true
+
+# ----------------------------------------------------------------
+# 四、解码与量宽（本层唯一的两只读口）
+# ----------------------------------------------------------------
+
+# 取 pos 处的码点，字节数写 *out_len。
+# 不认识的前导字节、截断的续字节一律**按单字节返回**：它随后在字体里查不到，
+# 于是从 NOGLYPH 那一口出去——坏字节要说话，但不必在这里再造一个码。
+fn tw_cp(text: Ptr, pos: I32, n_text: I32, out_len: Ptr) -> I32:
+    let b0: I32 = ptr_read_u8(ptr_add(text, pos)) as I32
+    let cp: I32 = 0
+    let need: I32 = 0
+    when b0 < 128:
+        *(out_len as *I32) = 1
+        return b0
+    when b0 < 224:
+        need = 1
+        cp = b0 - 192
+    else:
+        when b0 < 240:
+            need = 2
+            cp = b0 - 224
+        else:
+            when b0 < 248:
+                need = 3
+                cp = b0 - 240
+            else:
+                *(out_len as *I32) = 1
+                return b0
+    when pos + need >= n_text:
+        *(out_len as *I32) = 1
+        return b0
+    let i: I32 = 1
+    loop:
+        when i > need:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(text, pos + i)) as I32
+        when b < 128 || b >= 192:
+            *(out_len as *I32) = 1
+            return b0
+        cp = cp * 64 + (b - 128)
+        i = i + 1
+    *(out_len as *I32) = need + 1
+    return cp
+
+# 回退一个码点：返回 [?, pos) 这最后一个码点的码点值，字节数写 *out_len。
+# pos 必须在码点边界上（断点永远是），所以先跳过续字节（10xxxxxx）再解码。
+# 返回 -1 = 已经到行首，前无码点。
+fn tw_cp_back(text: Ptr, pos: I32, out_len: Ptr) -> I32:
+    when pos <= 0:
+        return -1
+    let i: I32 = pos - 1
+    let guard: I32 = 0
+    loop:
+        when i <= 0:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(text, i)) as I32
+        when b >= 128 && b < 192:
+            i = i - 1
+            guard = guard + 1
+            when guard >= 4:
+                break
+            continue
+        break
+    # `out_len` 是 `tw_cp` 的 `I32` 出参（它有 4 个跨文件调用者
+    # ——gui_fontset / hub_font_bake / hub_font_draw——所以签名不动，
+    # 只按 §17.4-4 在调用侧传**堆 out 单元**：栈上 `I32` 的地址在 §7.6a
+    # 之后已无拼法，`cl as Ptr` 是被 §3.5.2 规则 4 禁止的整数→指针，
+    # 给的是值 0，编译零诊断、运行期往空地址写（bug.md §92.15）。
+    let cl_cell: Ptr = ptr_calloc(4, 1)
+    let cp: I32 = tw_cp(text, i, pos, cl_cell)
+    let cl: I32 = ptr_read_i32(cl_cell)
+    ptr_free(cl_cell)
+    when i + cl != pos:
+        return -1
+    *(out_len as *I32) = cl
+    return cp
+
+fn tw_advance(font: HubFont, cp: I32) -> I32:
+    let gi: HubGlyphInfo = HubGlyphInfo {
+        x: 0 as U16, y: 0 as U16, w: 0 as U16, h: 0 as U16,
+        advance: 0 as U8, bearing_y: 0 as I8, reserved0: 0 as U8, reserved1: 0 as U8
+    }
+    let p: Ptr = hub_font_glyph(font, cp, gi as Ptr)
+    when p == 0:
+        return TEXT_ERR_NOGLYPH
+    return hub_font_rec_advance(gi as Ptr) as I32
+
+# 量 [from, to)：返回宽度与码点数（都不含行尾空白），悬挂字节数写 *out_hang。
+# 缺字形回负码。断完之后重量这一行用它——只有这一条量法，两处各写一遍必漂。
+fn tw_measure(font: HubFont, text: Ptr, from: I32, to: I32, out_cps: Ptr, out_hang: Ptr) -> I32:
+    let w: I32 = 0
+    let c: I32 = 0
+    let last_end: I32 = from
+    let p: I32 = from
+    loop:
+        when p >= to:
+            break
+        let cl_cell: Ptr = ptr_calloc(4, 1)
+        let cp: I32 = tw_cp(text, p, to, cl_cell)
+        let cl: I32 = ptr_read_i32(cl_cell)
+        ptr_free(cl_cell)
+        when tw_is_space(cp) == true:
+            p = p + cl
+            continue
+        let gw: I32 = tw_advance(font, cp)
+        when gw < 0:
+            return gw
+        w = w + gw
+        c = c + 1
+        last_end = p + cl
+        p = p + cl
+    *(out_cps as *I32) = c
+    *(out_hang as *I32) = to - last_end
+    return w
+
+# ----------------------------------------------------------------
+# 五、一行的扫描
+# ----------------------------------------------------------------
+#
+# 返回码：0 = 文本到此为止（这一行是最后一行）；1 = 断在中途；2 = 由显式 LF 结束；负 = 专属码。
+# 结果写进调用方给的一块 32 字节暂存（scratch）：断点、行内容尾、hard、ends_nl、宽、码数。
+# 用暂存块而不是六个出参，是为了让「只计数」和「落笔」两遍走同一条腿——
+# 两遍只要有一条腿不同，第三条判断（要么整张数组要么不给）就是空话。
+#
+#   scratch: 0=break_pos  4=content_end  8=hard  12=ends_nl  16=width  20=cps
+
+const TW_SC_BRK = 0
+const TW_SC_END = 4
+const TW_SC_HARD = 8
+const TW_SC_NL = 12
+const TW_SC_W = 16
+const TW_SC_C = 20
+
+fn tw_scan_line(font: HubFont, text: Ptr, n_text: I32, max_w: I32, ls: I32, sc: Ptr) -> I32:
+    let p: I32 = ls
+    let lw: I32 = 0
+    let lc: I32 = 0
+    let le: I32 = ls
+    let bp: I32 = 0
+    let bh: I32 = 0
+    let prev_word: I32 = 0
+    let r: I32 = 0
+    let cl: I32 = 0
+    # 行首空白直接吞：悬挂只属于「行尾」这个概念
+    loop:
+        when p >= n_text:
+            break
+        let c0_cell: Ptr = ptr_calloc(4, 1)
+        let c0: I32 = tw_cp(text, p, n_text, c0_cell)
+        cl = ptr_read_i32(c0_cell)
+        ptr_free(c0_cell)
+        when tw_is_lf(c0) == true:
+            break
+        when tw_is_space(c0) == false:
+            break
+        p = p + cl
+    le = p
+    loop:
+        when p >= n_text:
+            break
+        let cp_cell: Ptr = ptr_calloc(4, 1)
+        let cp: I32 = tw_cp(text, p, n_text, cp_cell)
+        cl = ptr_read_i32(cp_cell)
+        ptr_free(cp_cell)
+        when tw_is_lf(cp) == true:
+            bp = p
+            bh = 1
+            r = 2
+            break
+        when tw_is_space(cp) == true:
+            # 悬挂：不计宽不计 len，但它是一个合法断点（下一行从它后面起）
+            p = p + cl
+            bp = p
+            bh = 0
+            prev_word = 0
+            continue
+        # 断点先记再判放不放：这个位置是「本行能收在最远的地方」，
+        # 先判溢出会把断点留在上一个字之前，于是每行白丢一个字（贪心不满足）
+        when tw_breakable(cp, prev_word) == true:
+            bp = p
+            bh = 0
+        let gw: I32 = tw_advance(font, cp)
+        when gw < 0:
+            return gw
+        when lw > 0 && lw + gw > max_w:
+            # 放不下。有断点就断在断点；一个都没有就在这个字之前硬切
+            # （lw > 0 保证本行至少已吃进一个码点，切得动、必前进）
+            when bp <= ls:
+                bp = p
+                bh = 1
+            # `tw_measure` 的两个 `I32` 出参 → 堆 out 单元（§17.4-4）
+            let mc_cell: Ptr = ptr_calloc(4, 1)
+            let mh_cell: Ptr = ptr_calloc(4, 1)
+            let mw: I32 = tw_measure(font, text, ls, bp, mc_cell, mh_cell)
+            let mc: I32 = ptr_read_i32(mc_cell)
+            let mh: I32 = ptr_read_i32(mh_cell)
+            ptr_free(mc_cell)
+            ptr_free(mh_cell)
+            when mw < 0:
+                return mw
+            ptr_write_i32(sc, bp)
+            # 内容尾要退过悬挂空白：len + hang == bp - pos，原文还原才有唯一读法
+            ptr_write_i32(ptr_add(sc, TW_SC_END), bp - mh)
+            ptr_write_i32(ptr_add(sc, TW_SC_HARD), bh)
+            ptr_write_i32(ptr_add(sc, TW_SC_NL), 0)
+            ptr_write_i32(ptr_add(sc, TW_SC_W), mw)
+            ptr_write_i32(ptr_add(sc, TW_SC_C), mc)
+            return 1
+        lw = lw + gw
+        lc = lc + 1
+        le = p + cl
+        prev_word = 0
+        when tw_is_word(cp) == true:
+            prev_word = 1
+        p = p + cl
+    when r == 0:
+        bp = le
+    ptr_write_i32(sc, bp)
+    ptr_write_i32(ptr_add(sc, TW_SC_END), le)
+    ptr_write_i32(ptr_add(sc, TW_SC_HARD), bh)
+    ptr_write_i32(ptr_add(sc, TW_SC_NL), 0)
+    ptr_write_i32(ptr_add(sc, TW_SC_W), lw)
+    ptr_write_i32(ptr_add(sc, TW_SC_C), lc)
+    when r == 2:
+        ptr_write_i32(ptr_add(sc, TW_SC_NL), 1)
+        ptr_write_i32(ptr_add(sc, TW_SC_HARD), 1)
+    return r
+
+# ----------------------------------------------------------------
+# 六、公开入口
+# ----------------------------------------------------------------
+
+# 走一遍文本。out == 0 即只计数（两遍走同一条腿，见 §五）
+fn tw_walk(font: HubFont, text: Ptr, max_w: I32, out: Ptr, cap: I32, sc: Ptr) -> I32:
+    let n: I32 = hub_strlen(text)
+    let pos: I32 = 0
+    let lines: I32 = 0
+    loop:
+        # 走到文本末尾就收：结尾那个换行**不**再产出一个空行（POSIX 的「行」口径）
+        when pos >= n:
+            break
+        let r: I32 = tw_scan_line(font, text, n, max_w, pos, sc)
+        when r < 0:
+            return r
+        let bp: I32 = ptr_read_i32(sc)
+        let le: I32 = ptr_read_i32(ptr_add(sc, TW_SC_END))
+        let hard: I32 = ptr_read_i32(ptr_add(sc, TW_SC_HARD))
+        let ends_nl: I32 = ptr_read_i32(ptr_add(sc, TW_SC_NL))
+        let bw: I32 = ptr_read_i32(ptr_add(sc, TW_SC_W))
+        let bc: I32 = ptr_read_i32(ptr_add(sc, TW_SC_C))
+        let hang: I32 = 0
+        when r == 0:
+            hang = n - le
+        else:
+            hang = bp - le
+        # 禁则：断点不许把「不可行首」的标点顶到下一行行首，也不许把「不可行尾」的
+        # 起形符号留在这一行行尾。同一种修法——断点前移一个码点，直到挪不动。
+        loop:
+            when r != 1 || bp <= pos:
+                break
+            let move: I32 = 0
+            when bp < n:
+                let acl_cell: Ptr = ptr_calloc(4, 1)
+                let acp: I32 = tw_cp(text, bp, n, acl_cell)
+                let acl: I32 = ptr_read_i32(acl_cell)
+                ptr_free(acl_cell)
+                when tw_no_head(acp) == true:
+                    move = 1
+            let pcl_cell: Ptr = ptr_calloc(4, 1)
+            let pcp: I32 = tw_cp_back(text, bp, pcl_cell)
+            let pcl: I32 = ptr_read_i32(pcl_cell)
+            ptr_free(pcl_cell)
+            when pcp >= 0 && tw_no_tail(pcp) == true:
+                move = 1
+            when move == 0:
+                break
+            when bp - pcl <= pos:
+                # 本行只剩一个码点：禁则让位给不越框，但这一痕要留在账上
+                hard = 1
+                break
+            bp = bp - pcl
+            # 同上：`tw_measure` 的两个 `I32` 出参 → 堆 out 单元
+            let mc_cell: Ptr = ptr_calloc(4, 1)
+            let mh_cell: Ptr = ptr_calloc(4, 1)
+            let mw: I32 = tw_measure(font, text, pos, bp, mc_cell, mh_cell)
+            let mc: I32 = ptr_read_i32(mc_cell)
+            let mh: I32 = ptr_read_i32(mh_cell)
+            ptr_free(mc_cell)
+            ptr_free(mh_cell)
+            when mw < 0:
+                return mw
+            bw = mw
+            bc = mc
+            hang = mh
+            hard = 1
+        when out != 0:
+            tw_put_line(out, lines, pos, bp - pos - hang, hang, bw, bc, hard, ends_nl)
+        lines = lines + 1
+        when out != 0 && lines > cap:
+            return TEXT_ERR_CAP
+        when lines >= TW_MAX_LINES:
+            return TEXT_ERR_CAP
+        when r == 0:
+            break
+        # 显式换行那个 LF 属于这一行、但不属于它的字节跨度：不吞掉这一位就会在
+        # 「空行 + \n\n」上原地不动，走查跑到 TW_MAX_LINES 才停 —— 那是挂死，不是断行
+        pos = bp + ends_nl
+    when pos > n:
+        return lines
+    return lines
+
+# 量一段字节区间 [from, to) 的宽度：不产行盒，只回答「这一段多宽、几个码点、
+# 行尾悬掉几字节」。gui_text 收省略号时要一行一行地往回退，退的就是这一口——
+# 它必须与换行用**同一只尺**（同一个 tw_measure），否则「装得下省略号」这句话在两层各判一次
+fn hub_text_measure(font: HubFont, text: Ptr, from: I32, to: I32, out_cps: Ptr, out_hang: Ptr) -> I32:
+    when text == 0 || from < 0 || to < from:
+        return TEXT_ERR_ARG
+    return tw_measure(font, text, from, to, out_cps, out_hang)
+
+fn hub_text_wrap_count(font: HubFont, text: Ptr, max_w: I32) -> I32:
+    when text == 0 || max_w <= 0:
+        return TEXT_ERR_ARG
+    let sc: HubTextLine = HubTextLine {
+        start: 0, len: 0, hang: 0, width: 0, cps: 0, hard: 0, ends_nl: 0, reserved: 0
+    }
+    return tw_walk(font, text, max_w, 0 as Ptr, 0, sc as Ptr)
+
+fn hub_text_wrap(font: HubFont, text: Ptr, max_w: I32, out: Ptr, cap: I32) -> I32:
+    when text == 0 || max_w <= 0 || cap <= 0 || out == 0:
+        return TEXT_ERR_ARG
+    let sc: HubTextLine = HubTextLine {
+        start: 0, len: 0, hang: 0, width: 0, cps: 0, hard: 0, ends_nl: 0, reserved: 0
+    }
+    let need: I32 = tw_walk(font, text, max_w, 0 as Ptr, 0, sc as Ptr)
+    when need < 0:
+        return need
+    when need > cap:
+        return TEXT_ERR_CAP
+    return tw_walk(font, text, max_w, out, cap, sc as Ptr)

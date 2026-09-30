@@ -1,0 +1,292 @@
+# ================================================================
+# @title: HubPath 门禁 —— 内容区跟着值走、目录名与扩展名各判一次、放掉之后那一格必须是空
+# @layer: tests
+# @category: test
+# @description: `L2-structure/hub_path.bs` 的第一张考卷。它之所以存在：这一层此前**一张考卷都没有**
+#   （`tests/L2/test_path.bs` 只印了一个指针数，不在自动发现里），而它的原实现把内容挂在
+#   `@sizeof` 之后 —— 本语言的 `view` 值是按 sizeof 内联的量，`x as Ptr` 是那个内联槽而不是原分配，
+#   于是 `hub_path_body` 对任何经过一次 return/传参的值读出的是槽后面的垃圾，
+#   **长度那一格还是对的**（它就在 40 字节里），坏得极其安静：`gui_icon_load` 是第一位消费者，
+#   它拿到的是 "resource" 之外的东西，于是素材读不到、回码 -218 —— 现场在 L4，病根在 L2。
+#   六案：⑴ 案 1 create→body 逐字节回读相同，且**穿过一次函数传参**仍然相同（这一条就是那次回归的正身）；
+#   ⑵ 案 2 三个边界态分得开：绝对路径 `is_abs=1`、空串是「一条空路径」（`data != 0`、`bytes = 0`）、
+#   传 0 才是「没有路径」（`data == 0`）—— 后两者合成一码，装机漏文件与路径本来就空就分不出了；
+#   ⑶ 案 3 `dir`/`name`/`ext` 三腿各点名：带目录、不带目录、无扩展名、根目录 `/` 四种形状；
+#   ⑷ 案 4 `join` 补不补斜杠只看 base 末尾那一个字节，四种入参（都有 / 末尾都无 / 左空 / 右空）各一行；
+#   ⑸ 案 5 `normalize` 一行一案点十二根路径：折叠 `.`、连续 `/`、`..` 弹段，并**保住根**。
+#   这一案同时钉住本次查出的两处 normalize 缺陷：`..` 弹完之后追加段又补一个斜杠
+#   （`a/b/../c` 解成 `a//c`），以及绝对路径的根斜杠整条丢掉（`/a/b` 解成 `a/b`）——
+#   两条都属于「补分隔符」这一条规则被写了两次；现在弹出与追加共用一条；
+#   ⑹ 案 6 `hub_path_free` 收的是**地址**：
+#   放掉之后调用方那一格 `data` 归 0（按值放出去只会抹掉一份副本，手里那个 `data` 仍指向已归还的字节
+#   —— 那就是「已释放但还像是好路径」），且再放一次不出声、传 0 也不出声；
+#   ⑺ **案 7 + 案 5 的第二列：`resolve` 这条门不再有第二条腿**。这一格原来是同一条规则的**第二处落地**，
+#   自己还坏：15 行走下来**11 行与 `normalize` 不同答案**（`a/./b→b`、`a/b/../c→a/b/c`、`a//b` 与
+#   `//a//b` 整条不折叠、`a/b/..` 尾巴根本不弹、`""→""` 而不是 `.`、传 0 交回 `/`），
+#   完整对照表实测在 bug.md §六十二。择一之后 `resolve` 只做「字节串 ↔ 值」两次转换，
+#   语义只在 `normalize` 解一次：案 5 每一行现在点**两条门同一个答案**，案 7 另钉它的入参出参契约
+#   （空进空出、交回的是新块而不是入参的一个偏移、无 `.`/`..` 时逐字节同解）。
+# @related: L2-structure/hub_path.bs, L4-domain/gui/gui_icon.bs, L4-domain/system/hub_file.bs, bug.md
+#   另一处顺带拆掉的地雷：`L4-domain/media/hub_shape.bs` 里有**第二个** `view HubPath`
+#   与**第二个** `const HUB_PATH_SIZE`（一个是文件路径、一个是字形轮廓），同名同符号表，
+#   谁把它们并到一处编译就是重复定义 —— 字形那一族已改名 `HubStroke`。
+#   未判的下一条腿：`hub_path_resolve` 与 `hub_path_normalize` 是同一条规则的两处落地，且 resolve
+#   把 `..` 的那一格读成了 `.`（`src[si] == '.'` 写了两次），于是 `/a/../b` 会解成 `/a/b`。
+#   这一张不登记它的现状 —— 登记坏行为等于把它钉成契约。修法先要决定留哪一条腿，那是另立的一刀。
+# @related: L2-structure/hub_path.bs, L4-domain/gui/gui_icon.bs, L4-domain/system/hub_file.bs
+# @ai_keywords: hub, path, 路径分解, 内联值陷阱, 内容区指针, 逐字节期望, 空值与没有值
+# @usage: bash tests/run.sh hub_path
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_path.bs"
+
+let G_BAD: I32 = 0
+
+# 归一化一行一案：左边是喂进去的路径，右边是**应当**得到的那条。
+# 一行一案而不是八段代码，是为了红的时候直接读出是哪一条路径坏掉，而不必猜是哪条腿。
+view NormCase:
+    in_s: Ptr @ 0
+    want: Ptr @ 8
+
+let G_NORM_TBL: [NormCase; _] = [
+    NormCase { in_s: "a/./b" as Ptr,      want: "a/b" as Ptr },
+    NormCase { in_s: "a//b" as Ptr,       want: "a/b" as Ptr },
+    NormCase { in_s: "a/b/../c" as Ptr,   want: "a/c" as Ptr },
+    NormCase { in_s: "./a" as Ptr,        want: "a" as Ptr },
+    NormCase { in_s: "../a" as Ptr,       want: "a" as Ptr },
+    NormCase { in_s: "a/b/.." as Ptr,     want: "a" as Ptr },
+    NormCase { in_s: "a/../../b" as Ptr,  want: "b" as Ptr },
+    NormCase { in_s: "" as Ptr,           want: "." as Ptr },
+    NormCase { in_s: "/a/b/c.txt" as Ptr, want: "/a/b/c.txt" as Ptr },
+    NormCase { in_s: "//a//b" as Ptr,     want: "/a/b" as Ptr },
+    NormCase { in_s: "/a/.." as Ptr,      want: "/" as Ptr },
+    NormCase { in_s: "/../a" as Ptr,      want: "/a" as Ptr },
+    NormCase { in_s: "/a/b/../.." as Ptr, want: "/" as Ptr }
+]
+
+fn chk(tag: I32, cond: Bool) -> Void:
+    when cond == false:
+        G_BAD = G_BAD + 1
+        hub_print_int(tag)
+        hub_print_int(0)
+        hub_print_char(10)
+
+fn say(n: I32) -> Void:
+    hub_print_int(n)
+    hub_print_char(10)
+    return
+
+# 内容区**穿过一次函数传参**再交回来：`hub_path_body` 读的是 `data` 那一格，
+# 而值本身是内联量 —— 这一格就是那次「长度对、内容不是路径」回归的正身
+fn body_through_call(p: HubPath) -> Ptr:
+    return hub_path_body(p)
+
+# 一个 HubPath 与一个字面量是否逐字节同一（空值也走同一条判断：0 = 不是这条路径）
+fn same(p: HubPath, want: Ptr) -> Bool:
+    when p.data == 0 as Ptr:
+        return want == 0 as Ptr
+    return hub_str_eq(p.data, want) == true
+
+fn put(p: HubPath) -> Void:
+    when p.data == 0 as Ptr:
+        hub_print("<nil>" as Ptr)
+    else:
+        hub_print(p.data)
+    hub_print_char(10)
+    return
+
+# 只印内容、不补行尾：案 5 一行点两条门（`normalize` 与 `resolve`），行尾由那一行自己补
+fn put_inline(p: HubPath) -> Void:
+    when p.data == 0 as Ptr:
+        hub_print("<nil>" as Ptr)
+    else:
+        hub_print(p.data)
+    return
+
+fn main() -> I32:
+    # ---- 案 1：create→body 逐字节回读，含一次传参 ----
+    say(1)
+    let p: HubPath = hub_path_create("a/bc/d.txt" as Ptr)
+    say(p.bytes as I32)
+    chk(100, p.bytes == 10 as U32)
+    chk(101, p.is_abs == 0 as U8)
+    chk(102, p.data != 0 as Ptr)
+    chk(103, hub_strlen(hub_path_body(p)) == 10)
+    chk(104, same(p, "a/bc/d.txt" as Ptr) == true)
+    let q: Ptr = body_through_call(p)
+    hub_print(q)
+    hub_print_char(10)
+    chk(105, hub_str_eq(q, "a/bc/d.txt" as Ptr) == true)
+    chk(106, q == p.data)
+    hub_path_free(p as Ptr)
+
+    # ---- 案 2：三个边界态分得开 ----
+    say(2)
+    let ap: HubPath = hub_path_create("/x/y" as Ptr)
+    say(ap.is_abs as I32)
+    say(ap.bytes as I32)
+    chk(200, ap.is_abs == 1 as U8)
+    chk(201, same(ap, "/x/y" as Ptr) == true)
+    hub_path_free(ap as Ptr)
+    let ep: HubPath = hub_path_create("" as Ptr)
+    say(ep.bytes as I32)
+    say(( ep.data != 0 ) as I32)
+    chk(210, ep.bytes == 0 as U32 && ep.data != 0 as Ptr)     # 一条空路径：格子在，长度 0
+    hub_path_free(ep as Ptr)
+    let np: HubPath = hub_path_create(0 as Ptr)
+    say(( np.data == 0 ) as I32)
+    chk(220, np.data == 0 as Ptr)                             # 没有路径：与上一条是两个态
+    chk(221, np.bytes == 0 as U32)
+    hub_path_free(np as Ptr)
+    chk(222, np.data == 0 as Ptr)                             # 放掉空值不出声
+
+    # ---- 案 3：dir / name / ext 三腿各点名 ----
+    say(3)
+    let f1: HubPath = hub_path_create("/a/b/c.txt" as Ptr)
+    let d1: HubPath = hub_path_dir(f1)
+    let n1: HubPath = hub_path_name(f1)
+    let x1: HubPath = hub_path_ext(f1)
+    put(d1)
+    put(n1)
+    put(x1)
+    chk(300, same(d1, "/a/b" as Ptr) == true)
+    chk(301, same(n1, "c.txt" as Ptr) == true)
+    chk(302, same(x1, "txt" as Ptr) == true)
+    hub_path_free(x1 as Ptr)
+    hub_path_free(n1 as Ptr)
+    hub_path_free(d1 as Ptr)
+    let f2: HubPath = hub_path_create("icons.png" as Ptr)     # 没有分隔符：目录是 "."
+    let d2: HubPath = hub_path_dir(f2)
+    let n2: HubPath = hub_path_name(f2)
+    let x2: HubPath = hub_path_ext(f2)
+    put(d2)
+    put(n2)
+    put(x2)
+    chk(310, same(d2, "." as Ptr) == true)
+    chk(311, same(n2, "icons.png" as Ptr) == true)
+    chk(312, same(x2, "png" as Ptr) == true)
+    hub_path_free(x2 as Ptr)
+    hub_path_free(n2 as Ptr)
+    hub_path_free(d2 as Ptr)
+    let f3: HubPath = hub_path_create("/a/b" as Ptr)          # 没有扩展名：点必须在最后一个分隔符之后
+    let x3: HubPath = hub_path_ext(f3)
+    let n3: HubPath = hub_path_name(f3)
+    put(n3)
+    put(x3)
+    chk(320, same(n3, "b" as Ptr) == true)
+    chk(321, same(x3, "" as Ptr) == true)
+    hub_path_free(x3 as Ptr)
+    hub_path_free(n3 as Ptr)
+    let f4: HubPath = hub_path_create("/" as Ptr)             # 根目录自身
+    let d4: HubPath = hub_path_dir(f4)
+    let n4: HubPath = hub_path_name(f4)
+    put(d4)
+    put(n4)
+    chk(330, same(d4, "/" as Ptr) == true)
+    chk(331, same(n4, "" as Ptr) == true)
+    hub_path_free(n4 as Ptr)
+    hub_path_free(d4 as Ptr)
+    hub_path_free(f3 as Ptr)
+    hub_path_free(f2 as Ptr)
+    hub_path_free(f1 as Ptr)
+
+    # ---- 案 4：join 只看 base 末尾那一个字节 ----
+    say(4)
+    let j1: Ptr = hub_path_join("resource" as Ptr, "icons.png" as Ptr)
+    let j2: Ptr = hub_path_join("resource/" as Ptr, "icons.png" as Ptr)
+    let j3: Ptr = hub_path_join(0 as Ptr, "icons.png" as Ptr)
+    let j4: Ptr = hub_path_join("resource" as Ptr, 0 as Ptr)
+    hub_print(j1)
+    hub_print_char(10)
+    hub_print(j2)
+    hub_print_char(10)
+    hub_print(j3)
+    hub_print_char(10)
+    hub_print(j4)
+    hub_print_char(10)
+    chk(400, hub_str_eq(j1, "resource/icons.png" as Ptr) == true)
+    chk(401, hub_str_eq(j2, "resource/icons.png" as Ptr) == true)
+    chk(402, hub_str_eq(j3, "icons.png" as Ptr) == true)
+    chk(403, hub_str_eq(j4, "resource" as Ptr) == true)
+    ptr_free(j4)
+    ptr_free(j3)
+    ptr_free(j2)
+    ptr_free(j1)
+
+    # ---- 案 5：normalize 折叠 . / 连续 / / ..，并保住根 ----
+    say(5)
+    let k: I32 = 0
+    loop:
+        when k >= countof(G_NORM_TBL):
+            break
+        let row: Ptr = ptr_add(G_NORM_TBL, k * sizeof(NormCase))
+        let in_s: Ptr = *(row as *Ptr)
+        let want: Ptr = *(ptr_add(row, 8) as *Ptr)
+        let sp: HubPath = hub_path_create(in_s)
+        let mp: HubPath = hub_path_normalize(sp)
+        hub_print(in_s)
+        hub_print(" -> " as Ptr)
+        put_inline(mp)
+        let rp: Ptr = hub_path_resolve(in_s)          # 第二条门：同一个答案，不许有第二条腿
+        hub_print(" | " as Ptr)
+        when rp == 0 as Ptr:
+            hub_print("<nil>" as Ptr)
+        else:
+            hub_print(rp)
+        hub_print_char(10)
+        chk(500 + k * 4, same(mp, want) == true)
+        chk(501 + k * 4, mp.bytes == hub_strlen(want) as U32)
+        chk(502 + k * 4, hub_str_eq(rp, want) == true)
+        ptr_free(rp)
+        hub_path_free(mp as Ptr)
+        hub_path_free(sp as Ptr)
+        k = k + 1
+
+    # ---- 案 6：free 抹平调用方那一格，且幂等 ----
+    say(6)
+    let z: HubPath = hub_path_create("/a/b/c.txt" as Ptr)
+    let zd: Ptr = z.data
+    chk(600, zd != 0 as Ptr)
+    hub_path_free(z as Ptr)
+    say(( z.data == 0 ) as I32)
+    say(z.bytes as I32)
+    chk(610, z.data == 0 as Ptr)
+    chk(611, z.bytes == 0 as U32)
+    chk(612, z.header.type == 0 as U16)                        # 整格抹平：留着一个 type=15 的空壳，
+                                                               # 下一句 same() 就替它编出一条不存在的路径
+    hub_path_free(z as Ptr)
+    chk(613, z.data == 0 as Ptr)                               # 再放一次不出声
+    let z2: Ptr = ptr_calloc(1 as U64, sizeof(HubPath) as U64)
+    chk(620, (*(z2 as *HubPath)).data == 0 as Ptr)             # 全零那一格读出来就是「没有路径」
+    hub_path_free(z2)
+    hub_path_free(0 as Ptr)                                    # 传 0 也不出声
+    chk(621, (*(z2 as *HubPath)).data == 0 as Ptr)
+    ptr_free(z2)
+
+    # ---- 案 7：resolve 那条门 —— 空入参交回 0，交出的块是新分配的 ----
+    say(7)
+    let r0: Ptr = hub_path_resolve(0 as Ptr)
+    say(( r0 == 0 ) as I32)
+    chk(700, r0 == 0 as Ptr)                                   # 「没有路径」不猜成根（旧腿在这里回 "/"）
+    let r1: Ptr = hub_path_resolve("a/b/../c" as Ptr)
+    hub_print(r1)
+    hub_print_char(10)
+    chk(701, hub_str_eq(r1, "a/c" as Ptr) == true)
+    chk(702, r1 != "a/b/../c" as Ptr)                          # 交回的是另起的一块，不是入参的一个偏移
+    ptr_free(r1)
+    let r2: Ptr = hub_path_resolve("/a/.." as Ptr)             # 根保住：与 normalize 同一答案（案 5 表里那一行）
+    hub_print(r2)
+    hub_print_char(10)
+    chk(703, hub_str_eq(r2, "/" as Ptr) == true)
+    ptr_free(r2)
+    let r3: Ptr = hub_path_resolve("/a/b/c.txt" as Ptr)        # 没有 `.`/`..` 时也交回同一条
+    hub_print(r3)
+    hub_print_char(10)
+    chk(704, hub_str_eq(r3, "/a/b/c.txt" as Ptr) == true)
+    ptr_free(r3)
+
+    say(G_BAD)
+    return G_BAD

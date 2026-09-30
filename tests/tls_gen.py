@@ -338,6 +338,19 @@ def run():
     tampered[4] ^= 0x01
     sfint_rec = seal(skey, siv, 0, CT_HS, VER_TLS12, bytes(tampered))
 
+    # DONE 之后的**告警**。CCS 之后连告警都是密封的（RFC 5246 §6.2.3.3），所以收侧必须
+    # 「先开密封、再按明文判类型」。四条各判一件事，少一条就有一种写法能蒙混：
+    #   ALRT = 密封的 close_notify(1,0)：必须读成「对端收尾」并把 closed 立起来。修之前它
+    #          拿着密文长度 26 去问「是不是两字节」，一条好好收尾的连接读成 -87 DER。
+    #   ALRF = 密封的 fatal(2,0)：必须读成「对面发了 fatal」，而不是结构坏了。
+    #   ALRS = 密封后**只剩一个字节**的告警：真畸形，必须照旧判 -87 —— 改顺序不许顺手放过它。
+    #   ALRP = **没密封**的 close_notify：CCS 之后的明文记录一律不信，必须死在开密封那一步。
+    #          这一条是反向夹逼：若实现「长度对就当告警、不看 rxenc」，它会读成正常收尾。
+    alrt = seal(skey, siv, 1, CT_ALERT, VER_TLS12, b"\x01\x00")
+    alrf = seal(skey, siv, 1, CT_ALERT, VER_TLS12, b"\x02\x00")
+    alrs = seal(skey, siv, 1, CT_ALERT, VER_TLS12, b"\x01")
+    alrp = record(CT_ALERT, VER_TLS12, b"\x01\x00")
+
     # T1 = 折进 CKE 之后、折进客户端 Finished 之前的累积哈希；T2 = 再折进客户端 Finished
     # 之后；T3 = 再折进**已核对通过**的服务端 Finished 之后。T2 与 T3 都是门禁能直接核对的
     # 那两格（第二飞行之后、握手完成之后各读一次），T1 只进人读报告：它是客户端 verify_data
@@ -360,6 +373,7 @@ def run():
             ("WIRE", wire), ("STREAM", srv_stream),
             ("APDPT", APPTXT), ("APD1", apd1), ("APD2", apd2), ("APDRS", apd1 + apd2),
             ("APD3", apd3), ("APD2PT", b"bye\r\n"), ("APDRX", apdrx),
+            ("ALRT", alrt), ("ALRF", alrf), ("ALRS", alrs), ("ALRP", alrp),
             ("BADIV", badiv), ("BADVER", badver),
             ("T2", sha384(t1 + cfin)), ("T3", sha384(t1 + cfin + sfin)),
         ],
@@ -373,7 +387,7 @@ HEAD = '''# ================================================================
 # @title: TLS 握手 fixture — 由 tests/tls_gen.py 生成，请勿手改
 # @layer: tests
 # @category: fixture
-# @description: 一整条 TLS_RSA_WITH_AES_256_GCM_SHA384 握手的每一段字节（两侧 random、钉住的随机流、五个握手消息与它们的记录、第二飞行整段、服务器飞行整段、密封的应用数据、一条显式字段与序号无关但必须照解的记录、三条必须解不开或必须判死的畸形密封记录、两个时刻的累积哈希）。期望值一律来自 tests/tls_gen.py，门禁里一个字节都不手推
+# @description: 一整条 TLS_RSA_WITH_AES_256_GCM_SHA384 握手的每一段字节（两侧 random、钉住的随机流、五个握手消息与它们的记录、第二飞行整段、服务器飞行整段、密封的应用数据、一条显式字段与序号无关但必须照解的记录、三条必须解不开或必须判死的畸形密封记录、DONE 之后的四条告警记录（密封的 close_notify / fatal / 只有一个字节的畸形告警、一条没密封的）、两个时刻的累积哈希）。期望值一律来自 tests/tls_gen.py，门禁里一个字节都不手推
 # @related: tests/tls_gen.py, tests/cases/tls_flight.bs, L4-domain/crypto/tls_handshake.bs
 # @ai_keywords: tls, 握手, fixture, 密钥调度, verify_data, aes-gcm, 门禁, tests
 # @usage: import "tests/tls_fx.bs"
@@ -391,6 +405,10 @@ HEAD = '''# ================================================================
 # 「哪些字节进了哈希」才算被另一只手核过，而不只是我们自己的影子对影子。
 # `APD1` / `APD2` 粘成一包（`APDRS`）；`APD3` 是**下一个序号**上的同样明文，门禁用它单独投一条。
 # 两者不是一条：拿 APD1 补投一次就成了一条旧序号的重放，而那正是必须解不开的东西。
+# `ALRT` / `ALRF` / `ALRS` / `ALRP` 是 DONE 之后的四条**告警**记录（见 run() 里那段）：前三条
+# 密封、第四条码在明文上。它们判的是分发顺序 —— 拿着密文长度去判「这是不是两字节的告警」，
+# 一条正常的 close_notify 就会读成 -87 结构失败；反过来，若「长度凑巧是 2 就信」，那条没密封的
+# `ALRP` 就会被当成对端收尾。两条方向相反，缺一就不是夹逼。
 # `WIRE` = 客户端第二飞行之后待发段应该有的全部字节；`STREAM` = 服务器要发的全部字节。
 # `APDRX` 的显式字段与序号无关（openssl 就这么发），**必须照解**；`BADIV` / `BADVER` / `SFINTR`
 # 三条**必须解不开或必须判死**（tls_gen.py 的 G6）。APDRX 与 BADIV 是一对：缺一条就判不出发起

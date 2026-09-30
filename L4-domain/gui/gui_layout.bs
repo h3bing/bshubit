@@ -1,0 +1,508 @@
+# ================================================================
+# @title: GuiLayout — 一次求解出全部盒（v/h + gap + 交叉轴对齐 + grow）
+# @layer: L4-domain/gui
+# @category: gui
+# @description: 把一棵 Widget 树装进一个 avail 盒，产出**前序索引的盒数组**（GuiLayout 1005 / HUB_GUI_LAYOUT），同时把每个盒写回节点自己的 box_x/y/w/h（同一张数组的两份材料，门禁逐节点比对不许漂移），并顺手把节点串成**后序绘制链**（P2 的 bitblt 上行序）。布局参数由调用方按同一前序给一行 GuiLayoutSpec：容器侧 dir/align/gap 管孩子怎么排，节点侧 grow/basis/cross 管自己在父亲里占多大。四条判断：① **放不下是状态不是错误**（越界只落 overflowed=1 与 content_w/h，FILL 的份额钳到 0，绝不出负尺寸）；② **本层不量东西**（grow=FIT 需要固有尺寸，而 12 件控件的 measure 槽今日全是桩 → 直接回 LAY_ERR_UNMEASURED，不猜一个数假装解出）；③ **环只有一个产地**：求解前先 `lay_count(root, n_spec)` 并断言它正好等于声明数 —— 有限性、行数、每个孩子装不装得下，全由这一处证明，递归体内不再设第二道封顶；④ **深度另有预算**（递归超过 64 层回 -244）
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L4-domain/gui/gui_widget.bs, L4-domain/gui/gui_text.bs, ../../L6-app/gui/README.md
+# @ai_keywords: gui, 布局求解, 盒数组, flex, dir, gap, align, grow, fill, 前序, 后序绘制链, 溢出是状态
+# @usage: gui_layout_solve(root, specs, n, 320, 240, h as Ptr) -> 0；再 gui_layout_box_at(h, i) 按前序取盒
+# @complexity: medium
+# ================================================================
+#
+# 四条判断（为什么是这个形状）：
+#
+# 1) **盒数组是唯一的真相，widget 里的 box 是它的副本**。绘制、命中、滚动都要读位置，
+#    而位置只有求解那一刻知道。写两份是为了读的人不必再解一遍，
+#    代价是「两处会漂」——所以门禁案 5 逐节点比对数组与节点字段，一次漂移就是一次红。
+# 2) **谁的位置谁算，但谁的孩子谁排**（§4.2）。父盒由上一层解出，
+#    本层绝不让孩子的行自己算位：那等于把同一个父盒解两次，两次结果不同就没人负责。
+#    通用代数集中在本层，`WidgetOps.layout` 因此不是被绕过而是**只剩语义那一半**
+#    （pages 只下发当前页、collapse 折叠时下发零子盒、table_view 分栏）——
+#    那三件本层做不了，也不该猜；分工写在 gui/README §4.2 的落地口径里。
+# 3) **量不出就出声**。grow=FIT 要的是子项的固有尺寸，那属于各控件的 `measure` 槽；
+#    12 件里今天没有一件实现它（全表回 -212）。本层于是直接回 -242，
+#    而不是拿 basis=0 凑一张「看着完整、画出来全塌」的盒数组（P0 那条「桩要出声」的规矩）。
+# 4) **档位是闭集，不在集合里就不解**。dir 只有 v/h 两档：grid/abs 的形状还没定稿，
+#    先把它们编进枚举就是造一个没有实现的枚举值（§41.2 那一课），所以这里连常量都不设。
+#
+# 失败口径：任何负返回都不交还句柄（*out 保持调用方进来时的 0），盒数组与暂存当场释放。
+# 节点上的 box_* 字段可能留着本次求解写到一半的残迹 —— 那是**求解未成立**的现场，
+# 不是一张能画的表；读盒只认句柄，不认残迹。
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/gui/gui_widget.bs"
+
+# ----------------------------------------------------------------
+# 一、LAY_ERR_* 码族（-241..-249；gui/README §七）
+# ----------------------------------------------------------------
+#
+# -241 NOFIT 至今**不发出**：在「放不下是状态」这条口径下它还没有一个真判据
+# （越界的可见结果是 overflowed=1，不是失败）。等 grid/abs 落地时若真出现
+# 「非解不可而无处可解」再启用它。登记而不发出，等于给下一层留一个假出口。
+
+const LAY_ERR_UNMEASURED: I32 = -242   # 要固有尺寸，而本层不量（今天＝measure 槽全为桩）
+const LAY_ERR_CYCLE: I32      = -243   # 唯一产地＝lay_count 的预算（solve 的整树预检 + 每支孩子的子树计数，同一判断的两个入口）
+const LAY_ERR_DEEP: I32       = -244   # 递归深度超预算
+
+# ----------------------------------------------------------------
+# 二、档位（交叉轴沿用 gui_widget.bs 的 GUI_ALIGN_*，一处词汇）
+# ----------------------------------------------------------------
+
+const LAY_DIR_V: U8 = 0                 # 主轴向下
+const LAY_DIR_H: U8 = 1                 # 主轴向右
+const LAY_DIR_N: U8 = 2                 # 闭集上界：grid/abs 形状未定稿，暂不设档
+
+const LAY_GROW_FIX: U8  = 0             # 按 spec.basis 占位
+const LAY_GROW_FILL: U8 = 1             # 分摊父亲主轴的剩余
+const LAY_GROW_FIT: U8  = 2             # 按固有尺寸 → 今天必回 -242
+const LAY_GROW_N: U8    = 3
+
+const LAY_MAX_DEEP: I32 = 64            # 递归预算；与解帧的深度上限无关，本层自己守
+const LAY_BOX_SIZE: I32 = 16
+const LAY_SPEC_SIZE: I32 = 16
+const GUI_LAYOUT_SIZE: I32 = 80
+
+# ----------------------------------------------------------------
+# 三、视图
+# ----------------------------------------------------------------
+
+# 一行的两个职责：前三格说「我怎么排我的孩子」，后两格说「我在父亲那里占多大」。
+# 合成一行是跟着前序索引走的（一个节点一行），拆成两张表只会让两处下标各漂一次。
+view GuiLayoutSpec:                             # 载体视图，SIZE 16（不占段位）
+    dir:       U8  @ 0                          # LAY_DIR_*
+    align:     U8  @ 1                          # 交叉轴贴边：GUI_ALIGN_*
+    grow:      U8  @ 2                          # 自己在父亲轴上的策略：LAY_GROW_*
+    reserved0: U8  @ 3
+    gap:       I16 @ 4                          # 孩子之间的主轴间距（容器内边距是 style.pad_*，本层不读）
+    reserved1: U16 @ 6
+    basis:     I32 @ 8                          # grow=FIX 时自己在主轴上的尺寸
+    cross:     I32 @ 12                         # 自己在交叉轴上的尺寸；**0 = 撑满父交叉轴**
+
+view GuiBox:                                    # 载体视图，SIZE 16（不占段位）
+    x: I32 @ 0
+    y: I32 @ 4
+    w: I32 @ 8
+    h: I32 @ 12
+
+view GuiLayout:                                 # HUB_GUI_LAYOUT = 1005，SIZE 80
+    header:      HubHeader @ 0
+    boxes:       Ptr @ 32                       # -> GuiBox[n]（自有，前序）
+    draw_head:   Ptr @ 40                       # 后序绘制链首（谁先画）；链走 Widget.next_draw
+    n:           I32 @ 48
+    avail_w:     I32 @ 52
+    avail_h:     I32 @ 56
+    content_w:   I32 @ 60                       # 所有盒的并集右边界（≥ avail_w：滚动范围的种子）
+    content_h:   I32 @ 64
+    deep:        I32 @ 68                       # 实测最大深度（根为 1）
+    overflowed:  U8  @ 72                       # 1 = 需求超出 avail（状态，不是错误）
+    reserved2:   U8  @ 73
+    reserved3:   U16 @ 74
+    reserved4:   U32 @ 76
+
+# 求解过程中的可变账（一块 32 字节暂存，与 hub_text_wrap 的 scratch 同一个手法：
+# 递归腿上每个字段都要「进去改、出来读」，写成六个出参不如写一块带键名的块）。
+# 前序下标不在这儿记账：它由递归参数带上（下标只增不减，越界即环的唯一可见症状）
+const ST_MAXD = 0         # 实测最大深度
+const ST_OVF = 4          # overflowed（0/1，按 I32 记，出货时收成 U8）
+const ST_CW = 8           # content_w：所有盒并集的右边界
+const ST_CH = 12          # content_h：所有盒并集的下边界
+const ST_TAIL = 16        # 后序绘制链尾（Ptr，8 字节：16..24）
+const ST_HEAD = 24        # 后序绘制链首 = 最先画的那个节点（Ptr：24..32）
+const ST_SIZE = 32
+
+# ----------------------------------------------------------------
+# 四、取值（每格一个读口；越界回空句柄，不落兜底值）
+# ----------------------------------------------------------------
+
+fn gui_layout_is(l: Ptr) -> I32:
+    when l == 0:
+        return 0
+    when (*(l as *GuiLayout)).header.type != HUB_GUI_LAYOUT:
+        return 0
+    return 1
+
+fn gui_layout_count(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    return (*(l as *GuiLayout)).n
+
+fn gui_layout_box_at(l: Ptr, i: I32) -> Ptr:
+    when gui_layout_is(l) == 0:
+        return 0 as Ptr
+    let v: GuiLayout = *(l as *GuiLayout)
+    when i < 0 || i >= v.n:
+        return 0 as Ptr
+    return ptr_add(v.boxes, i * LAY_BOX_SIZE)
+
+fn gui_layout_overflowed(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    return (*(l as *GuiLayout)).overflowed as I32
+
+fn gui_layout_content_w(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    return (*(l as *GuiLayout)).content_w
+
+fn gui_layout_content_h(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    return (*(l as *GuiLayout)).content_h
+
+fn gui_layout_deep(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    return (*(l as *GuiLayout)).deep
+
+fn gui_layout_avail_w(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    return (*(l as *GuiLayout)).avail_w
+
+fn gui_layout_avail_h(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    return (*(l as *GuiLayout)).avail_h
+
+fn gui_layout_draw_head(l: Ptr) -> Ptr:
+    when gui_layout_is(l) == 0:
+        return 0 as Ptr
+    return (*(l as *GuiLayout)).draw_head
+
+# 绘制链的下一格（链序 = 后序 = bitblt 上行序）；不是 Widget 句柄就回空
+fn gui_layout_draw_next(w: Ptr) -> Ptr:
+    when widget_is(w) == 0:
+        return 0 as Ptr
+    return (*(w as *Widget)).next_draw
+
+fn gui_layout_free(l: Ptr) -> I32:
+    when gui_layout_is(l) == 0:
+        return 0
+    let v: GuiLayout = *(l as *GuiLayout)
+    when v.boxes != 0:
+        ptr_free(v.boxes)
+    ptr_free(l)
+    return 1
+
+# ----------------------------------------------------------------
+# 五、spec 行的读口（每格一个宽度：U8 就是 U8，绝不按 4 字节读首格）
+# ----------------------------------------------------------------
+
+fn lay_spec_row(specs: Ptr, i: I32) -> Ptr:
+    return ptr_add(specs, i * LAY_SPEC_SIZE)
+
+fn lay_spec_dir(specs: Ptr, i: I32) -> I32:
+    return ptr_read_u8(ptr_add(lay_spec_row(specs, i), 0)) as I32
+
+fn lay_spec_align(specs: Ptr, i: I32) -> I32:
+    return ptr_read_u8(ptr_add(lay_spec_row(specs, i), 1)) as I32
+
+fn lay_spec_grow(specs: Ptr, i: I32) -> I32:
+    return ptr_read_u8(ptr_add(lay_spec_row(specs, i), 2)) as I32
+
+fn lay_spec_gap(specs: Ptr, i: I32) -> I32:
+    return ptr_read_i16(ptr_add(lay_spec_row(specs, i), 4)) as I32
+
+fn lay_spec_basis(specs: Ptr, i: I32) -> I32:
+    return ptr_read_i32(ptr_add(lay_spec_row(specs, i), 8))
+
+fn lay_spec_cross(specs: Ptr, i: I32) -> I32:
+    return ptr_read_i32(ptr_add(lay_spec_row(specs, i), 12))
+
+# 档位的唯一校验口：本层每一行都过这一道，父子各自的行也不例外
+fn lay_spec_ok(specs: Ptr, i: I32) -> I32:
+    when lay_spec_dir(specs, i) >= LAY_DIR_N as I32:
+        return GUI_ERR_LAYOUT
+    when lay_spec_align(specs, i) >= GUI_ALIGN_N as I32:
+        return GUI_ERR_LAYOUT
+    when lay_spec_grow(specs, i) >= LAY_GROW_N as I32:
+        return GUI_ERR_LAYOUT
+    when lay_spec_gap(specs, i) < 0:
+        return GUI_ERR_LAYOUT
+    when lay_spec_basis(specs, i) < 0:
+        return GUI_ERR_LAYOUT
+    when lay_spec_cross(specs, i) < 0:
+        return GUI_ERR_LAYOUT
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 六、求解
+# ----------------------------------------------------------------
+
+fn lay_st_get(st: Ptr, off: I32) -> I32:
+    return ptr_read_i32(ptr_add(st, off))
+
+fn lay_st_set(st: Ptr, off: I32, v: I32) -> Void:
+    ptr_write_i32(ptr_add(st, off), v)
+    return
+
+# 子树节点数，也是 -243 的唯一产地。budget 是「这一支还允许看见几个节点」：
+# 实走超预算就出声，于是环在这里露形，而不是把调用方的栈跑穿。
+# solve 的整树预检与递归里每支孩子的计数共用这一只函数——同一判断的两个入口，
+# 不是两处判据（递归体内因此不再另设 idx/行数封顶，理由见 lay_node 头上那段）
+fn lay_count(w: Ptr, budget: Ptr) -> I32:
+    when widget_is(w) == 0:
+        return GUI_ERR_ARG
+    when ptr_read_i32(budget) <= 0:
+        return LAY_ERR_CYCLE
+    ptr_write_i32(budget, ptr_read_i32(budget) - 1)
+    let n: I32 = 1
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            break
+        let sub: I32 = lay_count(child, budget)
+        when sub < 0:
+            return sub
+        n = n + sub
+        child = (*(child as *Widget)).next
+    return n
+
+fn lay_write_box(boxes: Ptr, i: I32, w: Ptr, x: I32, y: I32, bw: I32, bh: I32, st: Ptr) -> Void:
+    let b: GuiBox = *(ptr_add(boxes, i * LAY_BOX_SIZE) as *GuiBox)
+    b.x = x
+    b.y = y
+    b.w = bw
+    b.h = bh
+    *(ptr_add(boxes, i * LAY_BOX_SIZE) as *GuiBox) = b
+    let v: Widget = *(w as *Widget)
+    v.box_x = x
+    v.box_y = y
+    v.box_w = bw
+    v.box_h = bh
+    *(w as *Widget) = v
+    let rx: I32 = x + bw
+    let by: I32 = y + bh
+    when rx > lay_st_get(st, ST_CW):
+        lay_st_set(st, ST_CW, rx)
+    when by > lay_st_get(st, ST_CH):
+        lay_st_set(st, ST_CH, by)
+    return
+
+# 后序挂链：先解完所有孩子才轮到自己接进链尾 —— 链序就是 bitblt 的上行序。
+# 链首只在「还没有人」时写一次：那就是第一个被解出的叶子。
+fn lay_link_draw(w: Ptr, st: Ptr) -> Void:
+    let tail: Ptr = ptr_read_ptr(ptr_add(st, ST_TAIL))
+    let v: Widget = *(w as *Widget)
+    v.next_draw = 0 as Ptr
+    *(w as *Widget) = v
+    when tail != 0:
+        let t: Widget = *(tail as *Widget)
+        t.next_draw = w
+        *(tail as *Widget) = t
+    else:
+        ptr_write_ptr(ptr_add(st, ST_HEAD), w)
+    ptr_write_ptr(ptr_add(st, ST_TAIL), w)
+    return
+
+# 一个节点：自己坐进 (x,y,bw,bh)，然后把孩子排进这个盒。
+# idx 是它在 specs/boxes 里的前序行号，deep 是父亲给它的深度（根传 0，进来先 +1）。
+#
+# 这里**不设**「idx 越出声明数」那一类封顶：-243 只有一个产地 —— solve 进来先跑的
+# `lay_count(root, n_spec)` 加 `total != n_spec`。它一旦通过，就同时证明了
+# 「树是有限的」「节点数正好等于行数」「任何孩子的子树都装得下它那一行之后的剩余」。
+# 再在里面补一道封顶就是给同一个判断建第二处真相，而且它永远不可能是第一判断不到的东西
+# （案 8 的兄弟环就是证据：删掉内层封顶，输出逐字节不变 —— 见 bug.md §四十二）。
+fn lay_node(w: Ptr, idx: I32, x: I32, y: I32, bw: I32, bh: I32, specs: Ptr, n_spec: I32, boxes: Ptr, st: Ptr, deep: I32) -> I32:
+    when widget_is(w) == 0:
+        return GUI_ERR_ARG
+    let d: I32 = deep + 1
+    when d > lay_st_get(st, ST_MAXD):
+        lay_st_set(st, ST_MAXD, d)
+    when d > LAY_MAX_DEEP:
+        return LAY_ERR_DEEP
+    let rc: I32 = lay_spec_ok(specs, idx)
+    when rc < 0:
+        return rc
+    let dir: I32 = lay_spec_dir(specs, idx)
+    let align: I32 = lay_spec_align(specs, idx)
+    let gap: I32 = lay_spec_gap(specs, idx)
+    lay_write_box(boxes, idx, w, x, y, bw, bh, st)
+    let kid: Ptr = (*(w as *Widget)).first_child
+    when kid == 0:
+        lay_link_draw(w, st)
+        return GUI_ERR_OK
+    let nkids: I32 = 0
+    let cur: Ptr = kid
+    loop:
+        when cur == 0:
+            break
+        nkids = nkids + 1
+        cur = (*(cur as *Widget)).next
+    let kid_idx: Ptr = ptr_calloc(nkids as U64, 4 as U64)
+    when kid_idx == 0:
+        return GUI_ERR_NOMEM
+    # 第一遍：把每个孩子「将坐到的行号」算出来 —— 孩子按前序排，所以
+    # 第 j 个孩子的行号 = 前一个孩子的行号 + 前一个孩子的子树数
+    let ci: I32 = idx + 1
+    let j: I32 = 0
+    cur = kid
+    loop:
+        when cur == 0:
+            break
+        ptr_write_i32(ptr_add(kid_idx, j * 4), ci)
+        when lay_spec_grow(specs, ci) == LAY_GROW_FIT as I32:
+            rc = LAY_ERR_UNMEASURED
+            break
+        # `budget` 是 `lay_count` 的**递减计数器**（每节点减 1，耗尽回
+        # `LAY_ERR_CYCLE`），初值 `n_spec - ci` 必须**写进单元** ——
+        # calloc 归零给 0，那样第一次判就成立、直接误报环（§17.4-4）。
+        let budget_cell: Ptr = ptr_calloc(4, 1)
+        ptr_write_i32(budget_cell, n_spec - ci)
+        let sub: I32 = lay_count(cur, budget_cell)
+        ptr_free(budget_cell)
+        when sub < 0:
+            rc = sub
+            break
+        ci = ci + sub
+        j = j + 1
+        cur = (*(cur as *Widget)).next
+    # 第二遍：主轴需求。FIX 拿 basis，FILL 只记账不分派，FIT 在上面就出声了
+    let main_avail: I32 = bh
+    let cross_avail: I32 = bw
+    when dir == LAY_DIR_H as I32:
+        main_avail = bw
+        cross_avail = bh
+    let need: I32 = 0
+    let nfill: I32 = 0
+    let cf: I32 = 0
+    when rc == 0:
+        j = 0
+        cur = kid
+        loop:
+            when cur == 0:
+                break
+            let ki: I32 = ptr_read_i32(ptr_add(kid_idx, j * 4))
+            when lay_spec_grow(specs, ki) == LAY_GROW_FILL as I32:
+                nfill = nfill + 1
+            else:
+                need = need + lay_spec_basis(specs, ki)
+            j = j + 1
+            cur = (*(cur as *Widget)).next
+    let leftover: I32 = 0
+    when rc == 0:
+        let sgap: I32 = gap * (nkids - 1)
+        leftover = main_avail - sgap - need
+        when leftover < 0:
+            leftover = 0
+            lay_st_set(st, ST_OVF, 1)
+    # 第三遍：定尺寸、贴交叉轴、递归。FILL 的余数按「前 k 个共得 floor(leftover*k/nfill)」
+    # 分给靠前的孩子 —— 两次求解同一棵树必然逐字节相同，靠的就是这条不写「平均分」的规则
+    let acc: I32 = 0
+    let pos: I32 = 0
+    when rc == 0:
+        j = 0
+        cur = kid
+        loop:
+            when cur == 0:
+                break
+            let ki2: I32 = ptr_read_i32(ptr_add(kid_idx, j * 4))
+            let msz: I32 = 0
+            when lay_spec_grow(specs, ki2) == LAY_GROW_FILL as I32:
+                cf = cf + 1
+                msz = leftover * cf / nfill - acc
+                acc = acc + msz
+            else:
+                msz = lay_spec_basis(specs, ki2)
+            when msz < 0:
+                msz = 0
+            let csz: I32 = lay_spec_cross(specs, ki2)
+            when csz <= 0:
+                csz = cross_avail
+            when csz > cross_avail:
+                lay_st_set(st, ST_OVF, 1)
+            let cpos: I32 = 0
+            when align == GUI_ALIGN_CENTER as I32:
+                cpos = (cross_avail - csz) / 2
+            else:
+                when align == GUI_ALIGN_END as I32:
+                    cpos = cross_avail - csz
+            when cpos < 0:
+                cpos = 0
+            let cx: I32 = x
+            let cy: I32 = y
+            let cw: I32 = msz
+            let ch: I32 = csz
+            when dir == LAY_DIR_H as I32:
+                cx = x + pos
+                cy = y + cpos
+                cw = msz
+                ch = csz
+            else:
+                cx = x + cpos
+                cy = y + pos
+                cw = csz
+                ch = msz
+            let rc2: I32 = lay_node(cur, ki2, cx, cy, cw, ch, specs, n_spec, boxes, st, d)
+            when rc2 < 0:
+                rc = rc2
+                break
+            pos = pos + msz + gap
+            j = j + 1
+            cur = (*(cur as *Widget)).next
+    ptr_free(kid_idx)
+    when rc < 0:
+        return rc
+    lay_link_draw(w, st)
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 七、唯一的入口
+# ----------------------------------------------------------------
+#
+# specs 必须是**前序、一行一节点**的 n_spec 行；根行自己也要合法（它的 grow 没人用，
+# 但档位仍然收在闭集里 —— 校验一张表比校验「除首行以外」少一个特例）。
+
+fn gui_layout_solve(root: Ptr, specs: Ptr, n_spec: I32, avail_w: I32, avail_h: I32, out: Ptr) -> I32:
+    when out == 0:
+        return GUI_ERR_ARG
+    *(out as *Ptr) = 0
+    when widget_is(root) == 0 || specs == 0 || n_spec <= 0 || avail_w <= 0 || avail_h <= 0:
+        return GUI_ERR_ARG
+    # 同上：`left` 是递减计数器，初值 `n_spec` 必须预置（§17.4-4）
+    let left_cell: Ptr = ptr_calloc(4, 1)
+    ptr_write_i32(left_cell, n_spec)
+    let total: I32 = lay_count(root, left_cell)
+    ptr_free(left_cell)
+    when total < 0:
+        return total
+    when total != n_spec:
+        return GUI_ERR_ARG
+    let h: Ptr = ptr_calloc(1 as U64, GUI_LAYOUT_SIZE as U64)
+    when h == 0:
+        return GUI_ERR_NOMEM
+    let boxes: Ptr = ptr_calloc(n_spec as U64, LAY_BOX_SIZE as U64)
+    when boxes == 0:
+        ptr_free(h)
+        return GUI_ERR_NOMEM
+    let st: Ptr = ptr_calloc(1 as U64, ST_SIZE as U64)
+    when st == 0:
+        ptr_free(boxes)
+        ptr_free(h)
+        return GUI_ERR_NOMEM
+    let rc: I32 = lay_node(root, 0, 0, 0, avail_w, avail_h, specs, n_spec, boxes, st, 0)
+    when rc < 0:
+        ptr_free(st)
+        ptr_free(boxes)
+        ptr_free(h)
+        return rc
+    let v: GuiLayout = *(h as *GuiLayout)
+    v.header = hub_header_create(HUB_GUI_LAYOUT, GUI_LAYOUT_SIZE as U32)
+    v.boxes = boxes
+    v.draw_head = ptr_read_ptr(ptr_add(st, ST_HEAD))
+    v.n = n_spec
+    v.avail_w = avail_w
+    v.avail_h = avail_h
+    v.content_w = lay_st_get(st, ST_CW)
+    v.content_h = lay_st_get(st, ST_CH)
+    v.deep = lay_st_get(st, ST_MAXD)
+    v.overflowed = lay_st_get(st, ST_OVF) as U8
+    v.reserved2 = 0 as U8
+    v.reserved3 = 0 as U16
+    v.reserved4 = 0 as U32
+    *(h as *GuiLayout) = v
+    ptr_free(st)
+    *(out as *Ptr) = h
+    return GUI_ERR_OK

@@ -25,6 +25,77 @@ static int bscc_file_exists(const char *p) {
     return 0;
 }
 
+/* 读 bin/<可执行名>.json 里的一个字符串字段。返回 1 = 读到（out 非空即有效）。
+ *
+ * 为什么现在才有这个函数（bug.md §78.2）：bin/bshost.json 一直带着
+ * `root` / `libtcc_static` / `expr_depth` / `stmt_depth` 四个键，而
+ * compiler.c 里**一个都没读过** —— .gitignore 的注释却写着「bin/*.json 是
+ * 编译器**运行期读的配置**」。那句话当时是假的：配置在、读者不在。
+ * 于是「libtcc 静态库在哪」这件事在代码里是**写死的**，
+ * 而配置文件声称自己拥有它 —— 政策写在两处、只有一处生效（§62）。
+ *
+ * 这里只做**够用**的解析：顶层平坦的 `"key": "value"` 字符串。
+ * 不引 JSON 依赖（编译器要在 libtcc 之前编译完，不能自举），
+ * 也不处理转义与嵌套 —— 用不到，且**用不到就该明说不用**（§十「未命中即失败」：
+ * 读不懂就当没有，而不是猜）。
+ * 字段找不到 / 值不是字符串 → 返回 0，调用方走默认。 */
+static int bscc_config_str(const char *key, char *out, size_t outlen) {
+    if (outlen == 0) return 0;
+    out[0] = '\0';
+    if (!bscc_bin_dir[0]) return 0;
+
+    /* 配置路径 = 与可执行文件同名、扩展名换 .json（bshost.json / bslsp.json / bscc.json） */
+    char cfg[1280];
+    {
+        const char *base = strrchr(bscc_bin_dir, '/');
+        base = base ? base + 1 : bscc_bin_dir;
+        char stem[512];
+        size_t bl = strlen(base);
+        if (bl >= sizeof(stem)) return 0;
+        memcpy(stem, base, bl + 1);
+        char *dot = strrchr(stem, '.');
+        if (dot && dot != stem) *dot = '\0';
+        int n = snprintf(cfg, sizeof(cfg), "%s/%s.json", bscc_bin_dir, stem);
+        if (n <= 0 || (size_t)n >= sizeof(cfg)) return 0;
+    }
+    if (!bscc_file_exists(cfg)) return 0;
+
+    FILE *f = fopen(cfg, "r");
+    if (!f) return 0;
+
+    /* 找 "key" 的位置，再找它后面的第一个字符串值 */
+    char pat[256];
+    int pn = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (pn <= 0 || (size_t)pn >= sizeof(pat)) { fclose(f); return 0; }
+
+    char buf[8192];
+    size_t got = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[got] = '\0';
+
+    char *hit = strstr(buf, pat);
+    if (!hit) return 0;
+    char *p = hit + pn;
+    while (*p && *p != ':') {
+        if (*p == '\n' && strchr(pat, '\n') == NULL) break;  /* 键名跨行没匹配上 */
+        p++;
+    }
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != '"') return 0;              /* 不是字符串字段 → 当没有 */
+    p++;
+    size_t o = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) p++;      /* 跳过转义对（值里是路径，用不到但别数错） */
+        if (o + 1 >= outlen) { fclose(f); return 0; }  /* 截断 = 读不成，不给半截 */
+        out[o++] = *p++;
+    }
+    if (*p != '"') return 0;              /* 没闭合 → 读不成 */
+    out[o] = '\0';
+    return 1;
+}
+
 /* 若 bscc_bin_dir 是 bin/ 目录（上级含 compiler/bscc_runtime.h），上移一级为项目根；
    若其自身已含 compiler/bscc_runtime.h，视为项目根直接接受。返回 1 表示找到有效根。 */
 static int bscc_promote_to_root(void) {
@@ -1181,11 +1252,68 @@ static ASTNode* parse_trap(void) {
 }
 
 
+/* `when` 的条件：允许**跨行续写**（bug.md §78.6）。
+ *
+ * 为什么需要：BS 侧解析器在表达式里**不看换行**，所以
+ *     when a == 0
+ *         && b == 1:
+ * 是一句合法条件；而 C 引导器原先是**换行敏感**的 —— `parse_expr` 撞上
+ * TOK_NEWLINE 就停，于是同一个文件在两套解析器下**一个能过一个报错**。
+ * 这不是措辞差异：它让 13 个文件（凡是 import 到 `L4-domain/compiler/semacore.bs`
+ * 的）**静默掉出差分基线的覆盖范围** —— 而 C 引导器是整条自举链的**根信任**，
+ * 「根信任验不到的代码」是最该记的一条。
+ *
+ * 形状与优先级：`||`(2) 低于 `&&`(3)，所以先按 `&&` 折成左结合链、
+ * 再用 `||` 折外层 —— 于是 `a || b && c` 仍读成 `a || (b && c)`，与 C 一致。
+ *
+ * **声明能力的边界**（不夸大）：本函数只让**换行**在 `&&` / `||` 处无害。
+ * 条件里其他任何位置的新行仍然终止表达式（`a\n+ b` 依然不合法）——
+ * 那不是本轮要补的，补它要动 `parse_binary`，而 `parse_binary` 是**每一个**
+ * 表达式的入口，动它的风险与收益不成比例（§十二「边界如实声明」那一条纪律）。
+ * 真要放宽，行首续写应当进 `lang_spec.md` 成为一个**被规定的**特性，
+ * 而不是像现在这样「BS 侧顺带能过、��范里没写、C 侧不行」。
+ */
+static ASTNode* parse_when_cond(void) {
+    /* 跳过条件开始前的换行（`when` 单独一行、条件在下一行的写法） */
+    while (check_token(TOK_NEWLINE)) next_token();
+    ASTNode *left = parse_expr();
+    if (!left) return NULL;
+    while (1) {
+        /* 记录有没有跨行：这一格是「续写」与「同���」的唯一区别 */
+        int saw_nl = 0;
+        while (check_token(TOK_NEWLINE)) { next_token(); saw_nl = 1; }
+        if (check_token(TOK_AND)) {
+            Token op = current_token; next_token();
+            while (check_token(TOK_NEWLINE)) next_token();
+            ASTNode *r = parse_expr();
+            if (!r) return left;
+            ASTNode *b = new_ast_node(AST_BINARY_EXPR, op);
+            add_child(b, left); add_child(b, r); left = b;
+            continue;
+        }
+        if (check_token(TOK_OR)) {
+            Token op = current_token; next_token();
+            while (check_token(TOK_NEWLINE)) next_token();
+            ASTNode *r = parse_expr();
+            if (!r) return left;
+            ASTNode *b = new_ast_node(AST_BINARY_EXPR, op);
+            add_child(b, left); add_child(b, r); left = b;
+            continue;
+        }
+        /* 不是续写：把刚才吃掉的换行**放回去语义上** —— 直接停，
+         * 让 expect_token(TOK_COLON) 自己处理（它本来就会跳换行）。
+         * saw_nl 只为可读性保留，语义不依赖它。 */
+        (void)saw_nl;
+        break;
+    }
+    return left;
+}
+
 static ASTNode* parse_when_stmt(void) {
     ASTNode *n = new_ast_node(AST_WHEN_STMT, current_token);
     int when_col = current_token.col;
     expect_token(TOK_WHEN);
-    ASTNode *c = parse_expr(); if (c) add_child(n, c);
+    ASTNode *c = parse_when_cond(); if (c) add_child(n, c);
     expect_token(TOK_COLON);
     ASTNode *then_b = NULL;
     if (check_token(TOK_NEWLINE)) {
@@ -1925,6 +2053,100 @@ static int int_bit_width(const char *t) {
     return 0;
 }
 
+/* ================================================================
+ * [E1019] 常量表达式溢出判定 —— 规范 §11.1
+ *
+ * §11.1 把「常量表达式溢出」列为**编译期错误**（括号里写的是
+ * 「避免常量传播中的歧义」）。而实测（bug.md §79.2）本编译器**静默放行**：
+ * `let x: I32 = 2147483647 * 2` 折成字面量 4294967294，截断发生在
+ * C 侧赋值那一步（生成 C 实测 `int x = 4294967294;`），运行期得 -2。
+ *
+ * 第一版这一格用 `p = a*b; ovf = (p / b != a)` 判定，**抓不到**——
+ * 那只抓「64 位里就算不出来」的，而本例在 long long 里算得出来
+ * （4294967294），真正的溢出在**收窄到 W 位**那一步。
+ * 问错了问题，就抓不到。**判据要问「放不放得进 W 位」。**
+ *
+ * 两边都必须是整数字面量（规格如此，也是爆炸半径能预先量的原因）。
+ * ================================================================ */
+static int int_const_ovf(long long a, long long b, const char *op, int w) {
+    long long lo, hi;
+    if (w == 32) { lo = -2147483648LL; hi = 2147483647LL; }
+    else         { lo = (-9223372036854775807LL - 1); hi = 9223372036854775807LL; }
+    if (strcmp(op, "+") == 0)
+        return (b > 0 && a > hi - b) || (b < 0 && a < lo - b);
+    if (strcmp(op, "-") == 0)
+        return (b > 0 && a < lo + b) || (b < 0 && a > hi + b);
+    if (strcmp(op, "*") != 0) return 0;
+    if (a == 0 || b == 0) return 0;
+    if (w == 32) {
+        /* |a|、|b| ≤ 2^31 ⇒ 乘积 ≤ 2^62，放得进 I64：**纯乘法**，无除法 */
+        long long aa = a < 0 ? -a : a, bb = b < 0 ? -b : b;
+        long long m = aa * bb;
+        if (m <= hi) return 0;                 /* 两边都放得下 */
+        if (m == 2147483648LL && (a < 0) != (b < 0)) return 0;  /* -2^31 合法 */
+        return 1;
+    }
+    /* W=64：乘积可能溢出 long long ⇒ 不能真算，用 SEI INT33-C 的除法反查 */
+    {
+        long long m = a * b;
+        if (m / b != a) return 1;
+        if (a == -1 && b == lo) return 1;
+        if (b == -1 && a == lo) return 1;
+        return m < lo || m > hi;
+    }
+}
+
+
+/* ================================================================
+ * [E1027] view 形参上的 `p as Ptr` —— 规范 §20.1（附录 I）
+ *
+ * **一个拼法两种语义**，且是本项目全部年限里没人发现的那一条：
+ *   · `&p as Ptr` → **入口副本**的地址（§17.1 机制成立）
+ *   · `p as Ptr`  → **调用方对象**的地址（绕过入口副本）
+ * 实测两者在 view 形参上**差 8 字节**（两个指针槽），在**局部** view 上**相同**
+ * —— 所以模型无法从代码本身判断对错（bug.md §82.3b 四步分离）。
+ *
+ * 同一个 `p as Ptr` 在 **Ptr 变量上是恒等 cast**，模型没有任何线索能看出
+ * 它在 view 形参上换了语义。所以**报错并给出唯一正确写法**。
+ *
+ * 规范曾自相矛盾：§17.4-1 说它是副本地址，§6.5 R4 把它定为主机制惯用法，
+ * 而 13 处生产代码正照 R4 写（bug.md §82.3c）。§6.5 R4 已改为
+ * 「self 一律传字段值本身」，本检查是那次修订的落地。
+ * ================================================================ */
+static const char **sem_view_params = NULL;
+static int sem_view_params_n = 0;
+/* [E1028] 禁止对 `const` 形参取 `&`（规范 §6.2 + §20.1）
+ *
+ * `const p: ViewType` 的「字段只读」只拦得住 `p.f = x`（[E1010]），
+ * **拦不住** `&p as Ptr` 之后的 `ptr_write_*` —— 实测那样写**干净编译通过**，
+ * 而且**写入直达调用方**（bug.md §87.1）。
+ * 而 §20.1 把 `&p as Ptr` 定成取址的**唯一规范写法**，§6.4/§7.4 整章在教裸偏移写
+ * —— **一条只在「规规矩矩那条路」上生效的约束，换一种写法就绕过。**
+ *
+ * 正解是**减法**：const 形参**不提供**取址写法，于是没有绕过路径。
+ * `&p as Ptr` 仍是「可写 view 形参取址」的唯一拼法，两条规则不冲突。 */
+static const char **sem_const_params = NULL;
+static int sem_const_params_n = 0;
+static int sem_is_const_param(const char *name) {
+    for (int i = 0; i < sem_const_params_n; i++)
+        if (strcmp(sem_const_params[i], name) == 0) return 1;
+    return 0;
+}
+static void sem_const_params_clear(void) {
+    for (int i = 0; i < sem_const_params_n; i++) free((void *)sem_const_params[i]);
+    free((void *)sem_const_params);
+    sem_const_params = NULL; sem_const_params_n = 0;
+}
+static int sem_is_view_param(const char *name) {
+    for (int i = 0; i < sem_view_params_n; i++)
+        if (strcmp(sem_view_params[i], name) == 0) return 1;
+    return 0;
+}
+static void sem_view_params_clear(void) {
+    for (int i = 0; i < sem_view_params_n; i++) free((void *)sem_view_params[i]);
+    free((void *)sem_view_params);
+    sem_view_params = NULL; sem_view_params_n = 0;
+}
 static void check_expr(ASTNode *n) {
     if (!n) return;
     switch (n->type) {
@@ -1957,6 +2179,47 @@ static void check_expr(ASTNode *n) {
                         "[E1018] 移位量 %lld 超出左操作数类型 '%s' 的位宽 %d. 改法: 需要 64 位位移时显式写 (x as U64) << n",
                         sh, expr_type(L), w);
                 }
+            }
+            /* [E1019] 常量表达式溢出 —— 规范 §11.1：这是**编译期错误**
+             * （括号：「避免常量传播中的歧义」）。实测（bug.md §79.2）
+             * 两侧都**静默放行**：`2147483647 * 2` 折成 4294967294，
+             * 截断落在 C 侧赋值那一步，运行期得 -2 —— 一个**静默的错误值**。
+             * 判定见文件上方 int_const_ovf()：问的是「放不放得进 W 位」，
+             * 不是「64 位里算不算得出」。 */
+            if (L->type == AST_LITERAL_EXPR && L->token.type == TOK_INTEGER &&
+                R->type == AST_LITERAL_EXPR && R->token.type == TOK_INTEGER &&
+                (bop == TOK_PLUS || bop == TOK_MINUS || bop == TOK_STAR)) {
+                long long a = L->token.value.int_val, b = R->token.value.int_val;
+                int w = int_bit_width(expr_type(L));
+                /* 裸整数字面量**没有**已解析类型（expr_type 回 NULL），
+                 * 按 §11.3「`1` 缺省为 `I32`」回退：有标注用标注，没有才回退。 */
+                if (w != 32 && w != 64)
+                    w = (a >= -2147483648LL && a <= 2147483647LL &&
+                         b >= -2147483648LL && b <= 2147483647LL) ? 32 : 64;
+                const char *op = (bop == TOK_PLUS) ? "+" : (bop == TOK_MINUS) ? "-" : "*";
+                if (int_const_ovf(a, b, op, w)) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                        "[E1019] 常量表达式 %lld %s %lld 的结果放不进 '%s' 的 %d 位（规范 §11.1 要求常量溢出是编译期错误；两补码截断只适用于**运行期**的变量运算）. 改法: 显式拓宽左操作数（写成 a as I64 %s b），或改用运行期变量表达这个值",
+                        a, op, b, expr_type(L) ? expr_type(L) : (w == 32 ? "I32" : "I64"), w, op);
+                }
+            }
+            /* [E1025] 常量表达式除零 —— 规范 §11.2 把这条列为**编译期错误**，
+             * 而实测（bug.md §79.2）本编译器**静默折成 0**：一个静默的错误值比判死坏得多。
+             * 修好了，`tests/spec.sh` 的 `const_div0` 那一案从红转绿。
+             *
+             * **同一段里原本还有一条 [E1019] 常量溢出，量过之后撤掉了**：
+             * 它挂在 `case AST_BINARY_EXPR` 的 `L`/`R` 都是整数字面量这一支上，而
+             * `2147483647 * 2` 的那个节点**根本走不到这里**（加临时探针量到的是别的
+             * 二元式，来自 import 的运行时声明）。留着不触发的代码比没有更坏 ——
+             * 它读起来像「已实现」，而门禁是红的，两者会互相掩盖。
+             * 那一案仍然**红着并被钉住**（`tests/spec.sh` 的 `const_i32_overflow`），
+             * 见 bug.md §79.3：溢出这一格要在常量求值的那一层判，不是语义遍历那一层。 */
+            if (L->type == AST_LITERAL_EXPR && L->token.type == TOK_INTEGER &&
+                R->type == AST_LITERAL_EXPR && R->token.type == TOK_INTEGER &&
+                (bop == TOK_SLASH || bop == TOK_PERCENT) && R->token.value.int_val == 0) {
+                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                    "[E1025] 常量表达式 %lld %s 0 是常量除零（规范 §11.2 要求编译期错误；运行期整数除零才走 trap）. 改法: 把除数改成运行期变量，或先判非零再除",
+                    L->token.value.int_val, (bop == TOK_SLASH) ? "/" : "%");
             }
             break; }
         case AST_IDENT_EXPR:
@@ -2076,7 +2339,7 @@ static void check_expr(ASTNode *n) {
                                         if (strstr(cp, "int") || strstr(cp, "char") || strstr(cp, "short") || strstr(cp, "long"))
                                             continue;
                                     }
-                                    bscc_sem_error(sem_ctx, arg->line, arg->col, arg->source_file, "函数 '%s' 的第 %d 个参数类型不匹配: 期望 %s, 传入 %s. 请使用 'as' 显式转换",
+                                    bscc_sem_error(sem_ctx, arg->line, arg->col, arg->source_file, "[E1002] 函数 '%s' 的第 %d 个参数类型不匹配: 期望 %s, 传入 %s. 请使用 'as' 显式转换",
                                         f->token.lexeme, ai + 1, param_type, arg_type);
                                 }
                             }
@@ -2089,6 +2352,16 @@ static void check_expr(ASTNode *n) {
             if (n->child_count > 0) {
                 ASTNode *inner = n->children[0];
                 if (inner->type == AST_IDENT_EXPR) {
+                    /* [E1028] 禁止对 `const` 形参取 `&`（规范 §6.2 + §20.1）。
+                     * 不禁的话 `const` 只拦得住 `p.f = x`（[E1010]），
+                     * 而 `&p as Ptr` 之后的 `ptr_write_*` **干净编译通过且直达调用方**
+                     * （bug.md §87.1）—— §20.1 说 `&p as Ptr` 是取址的**唯一**拼法，
+                     * 所以禁掉它 const 才有牙齿。 */
+                    if (sem_is_const_param(inner->token.lexeme)) {
+                        bscc_sem_error(sem_ctx, inner->line, inner->col, inner->source_file,
+                            "[E1028] 不能对 `const` 形参 '%s' 取地址: `const` 承诺「字段只读」，而 `&` 会把可写别名交出去，ptr_write_* 就能绕过 [E1010] 直达调用方（规范 §6.2 + §20.1）. 改法: 去掉 `const`；或不要取地址，直接在函数体内改字段（那会正常报 [E1010]）",
+                            inner->token.lexeme);
+                    }
                     if (!find_sym(sem_scope, inner->token.lexeme))
                         bscc_sem_error(sem_ctx, inner->line, inner->col, inner->source_file, "未定义的标识符: %s", inner->token.lexeme);
                     bool is_mut = n->child_count > 1 && n->children[1]->type == AST_MUT;
@@ -2247,6 +2520,42 @@ static void check_expr(ASTNode *n) {
                 }
                 /* [E1017] 非零整数字面量 as Ptr: 值/指针语义混用（规范 §3.5 rule 4, bug 3.5/10.2/11.3 三轮根因） */
                 int tgt_is_ptr = (target_type->type == AST_TYPE_NAME && strcmp(target_type->token.lexeme, "Ptr") == 0);
+                /* [E1028] `const` 形参**不提供**取址写法（规范 §6.2 + §20.1）。
+                 *
+                 * 原实现只挂在 AST_BORROW_EXPR（`&p`）上，而 §7.6a **已废止 `&`** ——
+                 * 于是**唯一合法的取址拼法 `p as Ptr` 整个绕过了 E1028**：
+                 * `const` 在唯一能写的那条路上没有牙齿。实测那样写**干净编译通过**、
+                 * 且 `ptr_write_*` **直达调用方**（bug.md §87.1）。
+                 * 门禁 tests/spec/const_param_amp_neg 走的就是 `p as Ptr`，它曾是红的。
+                 * 两种拼法共用同一个判据 `sem_is_const_param`。 */
+                if (tgt_is_ptr && src_expr->type == AST_IDENT_EXPR &&
+                    sem_is_const_param(src_expr->token.lexeme)) {
+                    bscc_sem_error(sem_ctx, src_expr->line, src_expr->col, src_expr->source_file,
+                        "[E1028] 不能对 `const` 形参 '%s' 取地址: `const` 承诺「字段只读」，而 `as Ptr` 会把可写别名交出去，ptr_write_* 就能绕过 [E1010] 直达调用方（规范 §6.2 + §20.1）. 改法: 去掉 `const`；或不要取地址，直接在函数体内改字段（那会正常报 [E1010]）",
+                        src_expr->token.lexeme);
+                }
+                /* [E1029] 一元 `&` **已废止**（规范 §7.6a / §20.1 / §20.1b）。
+                 *
+                 * `&p` 与 `p as Ptr` 在 view 形参上**不等价**：前者给**入口副本**、
+                 * 后者给**调用方那个对象**，实测差 8 字节（bug.md §82.3b）。
+                 * **一个拼法在两类位置上含义不同**是 0.x 期最主要的自洽性缺口。
+                 * 废止后 `&T` 的合法用途数为 **0**（§20.1b），所以判据不挑目标类型：
+                 * 只要源表达式是借用就报错 —— `&p as Ptr` / `&p as *T` 全覆盖。
+                 *
+                 * 保留 `&T` 这个残余类型、而不让 `&` 直接变成语法错误，是为了让诊断
+                 * 说清「你传的是 `&VPair`，我要 `Ptr`」并给出迁移落点（§20.1b）。
+                 *
+                 * 本码是**迁移期门禁**：它让 `&` 的每一处使用可被机械定位，
+                 * 从而把「读站点」（迁移可观测等价）与「写站点」（不等价）分开处理。 */
+                if (src_expr->type == AST_BORROW_EXPR) {
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                        "[E1029] 一元 `&` 取地址已废止（规范 §7.6a / §20.1）. 唯一规范拼法是 `x as Ptr`. 注意两者**不等价**: `&x` 给**副本**地址，`x as Ptr` 给**该 view 所指的那个对象**的地址 —— 在 view 形参上实测差 8 字节（规范 §17.1）. 改法: 先确认你要哪一个 —— 改调用方状态用 `p.f = x`（A 通路，出口写回有保证）；要活过本次调用的 self 指针用 `p as Ptr`（B 通路，该回调必须只读）");
+                }
+                /* [E1027] 已撤回（规范 §17.1 冻结）：view 形参上的 `p as Ptr` 是
+                 * **地址通路 B**（该 view 所指的对象），是自注册回调
+                 * （compile_pipe 的 ops.run 等）的**承重**写法。撤回理由与教训
+                 * 见 bug.md §88/§89 —— 落地前必须先量「被禁的那个写法在仓库里
+                 * 到底在干什么」，而不是假定它没用。 */
                 if (tgt_is_ptr && src_expr->type == AST_LITERAL_EXPR && src_expr->token.type == TOK_INTEGER &&
                     src_expr->token.value.int_val != 0) {
                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
@@ -2604,6 +2913,36 @@ static void check_stmt(ASTNode *n) {
                     add_sym(fs_scope, pn->token.lexeme, SYM_VARIABLE, p, pn->line, pn->col);
                     Symbol *ps2 = find_sym(fs_scope, pn->token.lexeme);
                     if (ps2) ps2->is_mut = param_const ? 0 : 1; }
+                /* [E1027] 收集本函数的 view 型形参名，供 `p as Ptr` 检查用 */
+                sem_view_params_clear(); sem_const_params_clear();
+                {   int cap = 0;
+                    for (int i = 1; i < n->child_count; i++) {
+                        if (n->children[i]->type != AST_PARAM) continue;
+                        const char *pt2 = NULL; const char *pname2 = NULL;
+                        for (int j = 0; j < n->children[i]->child_count; j++) {
+                            ASTNode *cc = n->children[i]->children[j];
+                            if (cc->type == AST_IDENT_EXPR) pname2 = cc->token.lexeme;
+                            else if (cc->type == AST_TYPE_NAME) pt2 = cc->token.lexeme;
+                        }
+                        if (!pname2) continue;
+                        /* [E1028] const 形参（不论是否 view）都要登记 */
+                        {   int is_const2 = 0;
+                            for (int j = 0; j < n->children[i]->child_count; j++)
+                                if (n->children[i]->children[j]->type == AST_CONST_MARK) { is_const2 = 1; break; }
+                            if (is_const2) {
+                                sem_const_params = (const char **)realloc((void *)sem_const_params,
+                                    (sem_const_params_n + 1) * sizeof(char *));
+                                if (sem_const_params)
+                                    sem_const_params[sem_const_params_n++] = strdup(pname2);
+                            }   }
+                        if (!pt2 || !is_view_operand(pt2)) continue;
+                        if (sem_view_params_n >= cap) {
+                            cap = cap ? cap * 2 : 8;
+                            sem_view_params = (const char **)realloc((void *)sem_view_params, cap * sizeof(char *));
+                            if (!sem_view_params) { cap = 0; sem_view_params_n = 0; break; }
+                        }
+                        sem_view_params[sem_view_params_n++] = strdup(pname2);
+                    }   }
                 SymbolTable *ps = sem_scope; sem_scope = fs_scope; int pi = sem_in_function; sem_in_function = 1; const char *pr = sem_return_type; sem_return_type = rt; int prh = sem_has_return; sem_has_return = 0;
                 if (bi < n->child_count) check_stmt(n->children[bi]);
                 /* E0017 (与 BS 自举编译器 frontend.bs 对齐): 非 Void 函数缺少 return。
@@ -2612,6 +2951,7 @@ static void check_stmt(ASTNode *n) {
                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E0017] 非 Void 函数缺少 return 语句. 改法: 在函数末尾添加 return 表达式, 例如: return 0");
                 sem_has_return = prh;
                 sem_scope = ps; sem_in_function = pi; sem_return_type = pr; free_scope_local(fs_scope);
+                sem_view_params_clear(); sem_const_params_clear();
             sem_fn_leave();
             } } break;
         case AST_LOOP_STMT: {
@@ -5170,12 +5510,58 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
         return -1;
     }
 
-    /* 先编译，后添加库文件（TCC 链接器按需解析符号） */
+    /* 先编译，后添加库文件（TCC 链接器按需解析符号）。
+     *
+     * 两种输出模式要的东西**不同**（bug.md §78.4）—— 症状从
+     * 「undefined symbol」翻成「defined twice」量的就是这一刀：
+     *   EXE（tcc_output_file 落盘真 ELF）：libtcc 的**代码**必须进那个可执行文件，
+     *       所以要 tcc_add_file(libtcc.a)。这一条给的是**目标码**。
+     *   MEMORY（JIT 进程内跑）：**不要**那个归档。归档成员一旦被拉进来，libtcc 会
+     *       发现 tcc_new 既被 tcc_add_symbol 登记过、又在归档里，于是报
+     *       `tcc: error: 'tcc_new' defined twice`。
+     *       正确形状是把**宿主自己那份**的函数地址按符号登记进去。
+     * 路径可由 bin/<name>.json 的 libtcc_static 覆盖（空 = 用本机默认）；
+     * 那个字段此前**从未被读过**，而路径是写死的（§78.2）。 */
     tcc_add_library(s, "m");
     tcc_add_library(s, "z");
-    tcc_add_file(s, "/usr/lib/x86_64-linux-gnu/libtcc.a");
     tcc_add_library(s, "dl");
     tcc_add_library(s, "pthread");
+    if (output && strlen(output) > 0) {
+        /* EXE：要目标码 */
+        char tcc_lib_buf[1024];
+        const char *tcc_lib = "/usr/lib/x86_64-linux-gnu/libtcc.a";
+        if (bscc_config_str("libtcc_static", tcc_lib_buf, sizeof(tcc_lib_buf)) && tcc_lib_buf[0]) {
+            tcc_lib = tcc_lib_buf;
+        }
+        tcc_add_file(s, tcc_lib);
+    } else {
+        /* MEMORY：要符号，不要归档（见上）。修法与理由见 bug.md §78.1：
+         * 宿主静态链接 libtcc 且产物被 strip，动态符号表里一个 tcc_* 都没有
+         * （实测 `nm -D bin/bshost | grep -c tcc` = 0），libtcc 自己的 relocate
+         * 用 dlsym 找不到 tcc_new；而 tcc_add_file 也救不了自引用（要解的正是
+         * libtcc 自己的 API，静态归档按「当前未解引用符号」拉成员，拉不出来）。
+         * 症状：任何调用 hub_tcc_* 的 BS 程序在 --run 下立刻死在那一步
+         * （tcc: error: undefined symbol 'tcc_new'）。
+         * 顺带消掉「进程里两份 libtcc」这件更糟的事：全进程只有一份 libtcc 状态。
+         * 只登记这 12 个（= bscc_runtime.h 里裸调用的 libtcc 函数全体，见那里
+         * 那条可复算的取法）—— 另外 hub_tcc_call_main /
+         * hub_tcc_call_entry 两个包装，名字里带 "tcc_" 容易被 grep 认成 libtcc API，
+         * 它们其实是**纯 BS 侧**助手（直接调函数指针），libtcc.h 里根本没有这两个（§78.3）。 */
+        tcc_add_symbol(s, "tcc_new", (void *)tcc_new);
+        tcc_add_symbol(s, "tcc_delete", (void *)tcc_delete);
+        tcc_add_symbol(s, "tcc_set_output_type", (void *)tcc_set_output_type);
+        tcc_add_symbol(s, "tcc_set_options", (void *)tcc_set_options);
+        tcc_add_symbol(s, "tcc_add_include_path", (void *)tcc_add_include_path);
+        tcc_add_symbol(s, "tcc_compile_string", (void *)tcc_compile_string);
+        tcc_add_symbol(s, "tcc_relocate", (void *)tcc_relocate);
+        tcc_add_symbol(s, "tcc_get_symbol", (void *)tcc_get_symbol);
+        tcc_add_symbol(s, "tcc_output_file", (void *)tcc_output_file);
+        tcc_add_symbol(s, "tcc_add_file", (void *)tcc_add_file);
+        tcc_add_symbol(s, "tcc_add_library", (void *)tcc_add_library);
+        /* tcc_add_symbol 自己也要登记：hub_tcc_register_api 展开后引用它，
+         * 于是它是被编译程序的一个未解引用符号（§78.5）。 */
+        tcc_add_symbol(s, "tcc_add_symbol", (void *)tcc_add_symbol);
+    }
 
     /* 有输出路径: 写入可执行文件 */
     if (output && strlen(output) > 0) {

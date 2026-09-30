@@ -1,11 +1,11 @@
 # ================================================================
 # @title: HubText — 文本
-# @layer: L2-structure
+# @layer: L1-base
 # @category: structure
-# @description: UTF-8 文本的 Hub 表示：持有字节内容并提供长度、子串、比较、拼接等字符级操作
-# @related: core.bs, L1-base/hub_header.bs, hub_buffer.bs
-# @ai_keywords: hub, text, 文本, utf8, L2
-# @usage: t = hub_text_create("hello") 后 hub_text_len/hub_text_slice 操作
+# @description: UTF-8 文本的 Hub 表示：持有字节内容并提供长度、子串、比较、拼接等字符级操作。内容区由 `data` 那一格指向单独一次分配，**不挂在结构体尾部** —— 本语言的 `view` 值是按 sizeof 内联的量，`t as Ptr` 交出的是内联槽而不是原分配，挂在尾部的内容只要这个值经过一次 `return` 或一次传参就读不到了（旧实现在这一格坏得**安静**：长度那一格还是对的，只有内容是栈上别人的字节）。`hub_text_free` 因此收**地址**而不是值。与 `L2-structure/hub_path.bs` 同构同病，同一刀一起修（bug.md §六十二）
+# @related: core.bs, L1-base/hub_header.bs, hub_buffer.bs, L2-structure/hub_path.bs
+# @ai_keywords: hub, text, 文本, utf8, L1, 内容区指针, 尾部内联陷阱, 专属空值, 码点计数
+# @usage: t = hub_text_create("hello") 后 hub_text_len/hub_text_slice 操作，收尾 hub_text_free(t as Ptr)
 # @complexity: medium
 # 跨平台换行说明:
 #   - 平台差异: Unix/Linux 用 LF(\n), Windows 用 CRLF(\r\n), 旧 Mac 用 CR(\r)
@@ -20,16 +20,22 @@ import "hub_ptr.bs"
 
 # ----------------------------------------------------------------
 # 一、布局（确定性：字段大小固定、偏移显式）
-# 字节内容紧跟结构体之后（flexible 尾部），bytes 为不含结尾 0 的长度
+# 字节内容**不在结构体尾部**，而由 `data` 那一格指向单独一次分配。
+# 这与 `HubPath` 是同一格语言事实，不是风格：`view` 的值是**按 sizeof 内联**的量，
+# `t as Ptr` 交出的是那个内联槽的地址而不是当初那块分配 —— 所以挂在 `@sizeof` 之后的
+# 尾部内容，只要这个值经过一次 `return` 或一次传参就读不到了。旧实现（`body` 回
+# `t + 40`）的病是**安静**的：`bytes`/`chars` 都在头 48 字节里，长度永远是对的，
+# 只有内容是栈上别人的字节（`hub_text_eq(t, "hello")` 当场回 false，而 `hub_text_free`
+# 归还的是一个栈地址 —— 真正那块没人放）。见 bug.md §六十二
 # ----------------------------------------------------------------
 
 view HubText:
-    header: HubHeader @ 0    # type = HUB_TEXT
+    header: HubHeader @ 0    # type = HUB_TEXT；size 记本值拥有的那块内容区字节数（含结尾 0）
     bytes:  U32 @ 32         # 字节长度（不含结尾 0）
     chars:  U32 @ 36         # 字符数（按 UTF-8 码点计）
-    # @40 起为内容区：bytes + 1 字节（含结尾 0）
+    data:   Ptr @ 40         # -> 内容区（`bytes + 1` 字节，含结尾 0）；0 = 没有这段文本
 
-const HUB_TEXT_SIZE = 40
+const HUB_TEXT_SIZE = 48      # 结构体定长部分；内容区在 `data` 指出去的那一块里
 
 # ----------------------------------------------------------------
 # 二、UTF-8 工具
@@ -52,19 +58,25 @@ fn hub_text_seq_len(first: U8) -> I32:
 
 # ----------------------------------------------------------------
 # 三、生命周期
-# 内存算法：内容区与结构体一次分配（结构体 + bytes + 1），
-# 写入内容后补结尾 0；计数按 UTF-8 码点统计
+# 内存算法：一次分配只放内容区（结构体是内联值，放不进分配里）；
+# 计数按 UTF-8 码点统计；入参为空或分配失败交回一个 `data == 0` 的空值 ——
+# 「没有这段文本」与「一段空文本」是两个态：后者 `data` 指向只装了结尾 0 的一字节
 # ----------------------------------------------------------------
 
 fn hub_text_create(s: Ptr) -> HubText:
+    let ht: HubText
+    ht.header = hub_header_create(HUB_TEXT, 0 as U32)
+    ht.bytes = 0 as U32
+    ht.chars = 0 as U32
+    ht.data = 0 as Ptr
+    when s == 0:
+        return ht
     let n: I32 = hub_strlen(s)
-    let total: I32 = HUB_TEXT_SIZE + n + 1
-    let base: Ptr = ptr_calloc(total as U64, 1)
-    # 结构化写入：头部
-    let h: HubHeader = hub_header_create(HUB_TEXT, total as U32)
-    ptr_memcpy(base, h as Ptr, HUB_HEADER_SIZE as U64)
-    # 字节长度
-    *(ptr_add(base, 32) as *U32) = n as U32
+    let buf: Ptr = ptr_calloc((n + 1) as U64, 1)
+    when buf == 0:
+        return ht
+    ptr_memcpy(buf, s, n as U64)
+    ptr_write_u8(ptr_add(buf, n), 0)
     # 字符数：逐码点累加
     let chars: I32 = 0
     let i: I32 = 0
@@ -74,16 +86,22 @@ fn hub_text_create(s: Ptr) -> HubText:
         let first: U8 = ptr_read_u8(ptr_add(s, i))
         i = i + hub_text_seq_len(first)
         chars = chars + 1
-    *(ptr_add(base, 36) as *U32) = chars as U32
-    # 内容与结尾 0
-    let body: Ptr = ptr_add(base, HUB_TEXT_SIZE)
-    ptr_memcpy(body, s, n as U64)
-    ptr_write_u8(ptr_add(body, n), 0)
-    return base as HubText
+    ht.data = buf
+    ht.bytes = n as U32
+    ht.chars = chars as U32
+    ht.header = hub_header_create(HUB_TEXT, (n + 1) as U32)
+    return ht
 
-# 释放：整体一块内存，直接归还运行时
-fn hub_text_free(t: HubText):
-    ptr_free(t as Ptr)
+# 释放：交回的是**地址**而不是值 —— 按值放出去只会抹掉一份副本，
+# 而旧写法 `ptr_free(t as Ptr)` 归还的是一个栈地址，真那块内容区永远没人放
+fn hub_text_free(p: Ptr) -> Void:
+    when p == 0:
+        return
+    let data: Ptr = (*(p as *HubText)).data
+    when data != 0 as Ptr:
+        ptr_free(data)
+    ptr_memset(p, 0, sizeof(HubText) as U64)
+    return
 
 # ----------------------------------------------------------------
 # 四、只读操作
@@ -97,20 +115,28 @@ fn hub_text_len(t: HubText) -> I32:
 fn hub_text_count(t: HubText) -> I32:
     return t.chars as I32
 
-# 内容起始指针（结尾 0 保证可直接当 C 字符串使用）
+# 内容起始指针（结尾 0 保证可直接当 C 字符串使用）；空值交回 0，不交回结构体尾部
 fn hub_text_body(t: HubText) -> Ptr:
-    return ptr_add(t as Ptr, HUB_TEXT_SIZE)
+    return t.data
 
 # 与外部字符串比较
-# 算法：先比字节长度再逐字节比较，长度不同直接短路
+# 算法：先比字节长度再逐字节比较，长度不同直接短路。
+# 「没有这段文本」不与任何东西相等（包括 `""`）—— 把它和空串并成一个答案，
+# 调用方就再也没法问出「是没拿到，还是拿到了空的」
 fn hub_text_eq(t: HubText, s: Ptr) -> Bool:
+    when t.data == 0 as Ptr || s == 0:
+        return false
     when t.bytes != hub_strlen(s) as U32:
         return false
     return hub_str_eq(hub_text_body(t), s)
 
 # 取子串 [start, start+len) 的新 HubText
-# 算法：边界钳制后从源内容区拷贝对应字节，重新计数建新对象
+# 算法：边界钳制后从源内容区拷贝对应字节，重新计数建新对象。
+# 「没有这段文本」切出来的还是「没有这段文本」—— 钳制那三步会把空值算成 `len <= 0`
+# 然后交回一段**空文本**，两个态就在这一格并掉了（`bytes` 为 0 时它自己看不出是谁）
 fn hub_text_slice(t: HubText, start: I32, len: I32) -> HubText:
+    when t.data == 0 as Ptr:
+        return hub_text_create(0 as Ptr)
     let n: I32 = t.bytes as I32
     when start < 0:
         start = 0
@@ -128,7 +154,12 @@ fn hub_text_slice(t: HubText, start: I32, len: I32) -> HubText:
 
 # 拼接两个 HubText 为新 HubText
 # 算法：临时缓冲顺序拷贝两段内容后重建，保持结尾 0 语义
+# 与切片同一格的分家：任一侧是「没有这段文本」，交回的就是「没有这段文本」，
+# 不交回一段拼出来的空串 —— 拷贝按 `bytes` 走，而空文本与空值的 `bytes` 都是 0，
+# 这一格不显式判，两个态就在拼接这一步悄悄并了
 fn hub_text_concat(a: HubText, b: HubText) -> HubText:
+    when a.data == 0 as Ptr || b.data == 0 as Ptr:
+        return hub_text_create(0 as Ptr)
     let total: I32 = (a.bytes + b.bytes) as I32
     let tmp: Ptr = ptr_calloc((total + 1) as U64, 1)
     ptr_memcpy(tmp, hub_text_body(a), a.bytes as U64)

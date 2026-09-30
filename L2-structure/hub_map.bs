@@ -2,10 +2,10 @@
 # @title: HubMap — 键值映射
 # @layer: L2-structure
 # @category: structure
-# @description: 字符串键到 HubValue 值的哈希映射，开放寻址 + 线性探测，支持增删改查与自动扩容
+# @description: 字符串键到 HubValue 值的哈希映射，开放寻址 + 线性探测，支持删除与有序取键
 # @related: core.bs, L1-base/hub_header.bs
-# @ai_keywords: hub, map, 哈希表, 键值, L2
-# @usage: m = hub_map_create(16) 后 hub_map_set_int/hub_map_get 操作
+# @ai_keywords: hub, map, 哈希表, 键值, L2, 扩容重建, 自指针一致
+# @usage: m = hub_map_create(16) 后 hub_map_set_int/hub_map_get 操作，收尾 hub_map_free
 # @complexity: high
 # ================================================================
 
@@ -19,22 +19,62 @@ import "L2-structure/hub_slice.bs"
 # ----------------------------------------------------------------
 # 一、布局（确定性：字段大小固定、偏移显式）
 # 槽位状态：EMPTY=0 空槽；USED=1 占用；TOMB=2 已删除（探测占位）
+#
+# 槽位布局：status@0, key@8, hash@16, vtype@20, value@24  → 32 字节
 # ----------------------------------------------------------------
 
 const HUB_SLOT_EMPTY = 0
 const HUB_SLOT_USED  = 1
 const HUB_SLOT_TOMB  = 2
 
-# 槽位布局：status@0, key@8, hash@16, vtype@20, value@24
 const HUB_MAP_ENTRY_SIZE = 32
 
+const HUB_MAP_SIZE = 48
+
+# HubMap 自身的四个格子的偏移。**本文件的 view 形参一律是 `Ptr`，不是 `HubMap`** ——
+# 原因见下面「为什么本文件不用 view 形参」一节。
+const HUB_MAP_OFF_ENTRIES = 32
+const HUB_MAP_OFF_CAP     = 40
+const HUB_MAP_OFF_USED    = 44
+
+# `hub_map_create` 仍按值交回一个 HubMap（创建路径没有「换块」问题），
+# **所以 view 声明必须留着** —— 它是外部调用方（`hub_kv` / `hub_http` /
+# `hub_set` / 测试用例）手里的那个值的类型。`m as Ptr`（视图→Ptr，
+# §20.1 规则 13）拿到的就是那个 view 所指对象的地址。
 view HubMap:
     header: HubHeader @ 0    # type = HUB_MAP
     entries:   Ptr @ 32      # 槽位数组
     cap:       U32 @ 40      # 槽位总数（2 的幂）
     used:      U32 @ 44      # 实际存活键值对数
 
-const HUB_MAP_SIZE = 48
+# ----------------------------------------------------------------
+# 为什么本文件的 view 形参一律是 `Ptr`
+#
+# §17.1 规定 view 形参是「入口拷贝 + 出口写回」。对本文件这个形状来说，
+# **按值传 + 写回是不够的**：`hub_map_rebuild` 做的是
+#
+#     let old: Ptr = m.entries
+#     m.entries = ptr_calloc(...)      # 副本的这一格换成新块
+#     ... 重新散列 ...
+#     ptr_free(old)                    # 旧块已经没了
+#
+# 出口把**副本**整体写回调用者，`entries` 是对的。可 `hub_map_put`
+# 自己手上那份 `m` **也是一份副本**（它按值收到的是调用者的值，
+# 而调用者的值在 `hub_map_put` 入口拷贝的那一刻就已经是**旧块**）——
+# 于是 `hub_map_rebuild` 返回后，`hub_map_put` 手上的 `m.entries`
+# 仍指向**已释放的内存**，紧接着 `hub_map_probe( ...)` 就在野内存上探测。
+# 实测症状：`tests/cases/hub_map_sorted_flow` exit 139（SIGSEGV），
+# 编译零诊断、其它 7 个门禁全过。
+#
+# 按值传 + 写回在**「本层不换块」**的函数上完全够用，但本文件里
+# `rebuild` 与 `put` 是**递归/级联**关系（rebuild 内部调 put，put 内部调
+# rebuild），要保证「换块这件事在整个调用链里只有一个真相」，最省事也最安全的
+# 形状是**让自指针从头到尾只有一个副本**：`Ptr` 形参。
+#
+# 代价：字段访问从 `m.entries` 变成 `ptr_read_ptr(ptr_add(m, 32))`。
+# 这个代价是**一次性的、可核对的**：本文件 17 个函数的字段访问形状统一，
+# 偏移由上面三个常量写死，与 view 声明一一对应。
+# ----------------------------------------------------------------
 
 # ----------------------------------------------------------------
 # 二、哈希算法
@@ -60,6 +100,11 @@ fn hub_map_hash(key: Ptr) -> U32:
 # 三、生命周期
 # ----------------------------------------------------------------
 
+# `HubMap` 仍然按值返回（**没有**堆单元）：create 里没有任何「自己拿自己地址」
+# 的需要，调用方拿到的是一个 48 字节的视图值，字段访问直接用 `m.entries`。
+# 一旦把它 `ptr_calloc` 出来，§17.1 的「view 值按 sizeof 内联」会让
+# `m as Ptr` 拿到内联槽而不是那块分配（见 bug.md §62 尾部内联陷阱），
+# 所以本文件的做法是：**值负责创建与字段直读，Ptr 形参负责一切会换块的路径**。
 fn hub_map_create(cap: I32) -> HubMap:
     let m: HubMap
     m.header = hub_header_create(HUB_MAP as U16, (HUB_MAP_SIZE + cap * HUB_MAP_ENTRY_SIZE) as U32)
@@ -69,19 +114,22 @@ fn hub_map_create(cap: I32) -> HubMap:
     return m
 
 # 释放：仅归还槽位区；键字符串归 SAL 托管，此处不释放
-fn hub_map_free(m: HubMap):
-    when m.entries != 0:
-        ptr_free(m.entries)
+# 入参是 `Ptr`：调用方手上是 HubMap 值时传 `m as Ptr`（视图→Ptr 是 §20.1 规则 13，
+# 给的是**那个 view 所指的对象**的地址，正是 HubMap 自身，不是副本）。
+fn hub_map_free(m: Ptr):
+    let e: Ptr = ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES))
+    when e != 0:
+        ptr_free(e)
 
 # 扩容重建：分配新槽位区，把存活键值对重新散列放入
 # 算法：遍历旧槽，USED 项按新容量取模重插，TOMB/EMPTY 丢弃；
 # 重建后删除标记自然清除，探测链恢复紧凑
-fn hub_map_rebuild(m: HubMap, new_cap: U32):
-    let old: Ptr = m.entries
-    let old_cap: U32 = m.cap
-    m.entries = ptr_calloc(new_cap as U64, HUB_MAP_ENTRY_SIZE as U64)
-    m.cap = new_cap
-    m.used = 0 as U32
+fn hub_map_rebuild(m: Ptr, new_cap: U32):
+    let old: Ptr = ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES))
+    let old_cap: U32 = ptr_read_u32(ptr_add(m, HUB_MAP_OFF_CAP))
+    ptr_write_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES), ptr_calloc(new_cap as U64, HUB_MAP_ENTRY_SIZE as U64))
+    ptr_write_u32(ptr_add(m, HUB_MAP_OFF_CAP), new_cap)
+    ptr_write_u32(ptr_add(m, HUB_MAP_OFF_USED), 0 as U32)
     let i: I32 = 0
     loop:
         when i >= old_cap as I32:
@@ -98,172 +146,178 @@ fn hub_map_rebuild(m: HubMap, new_cap: U32):
 
 # 内部探测：从哈希起点线性探测，返回命中槽下标；未命中返回 -1
 # 算法：逐槽比较占用状态与键；遇 EMPTY 停止（后续不可能有命中）
-fn hub_map_probe(m: HubMap, key: Ptr, h: U32) -> I32:
-    let idx: I32 = (h % m.cap) as I32
+fn hub_map_probe(m: Ptr, key: Ptr, h: U32) -> I32:
+    let cap: U32 = ptr_read_u32(ptr_add(m, HUB_MAP_OFF_CAP))
+    let entries: Ptr = ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES))
+    let idx: I32 = (h % cap) as I32
     let i: I32 = 0
     loop:
-        when i >= m.cap as I32:
+        when i >= cap as I32:
             return -1
-        let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
-        let st: U8 = *(slot as *U8)
-        when st == HUB_SLOT_EMPTY:
-            return -1
-        when st == HUB_SLOT_USED:
+        let slot: Ptr = ptr_add(entries, idx * HUB_MAP_ENTRY_SIZE)
+        when *(slot as *U8) == HUB_SLOT_USED:
             when hub_str_eq(*(ptr_add(slot, 8) as *Ptr), key):
                 return idx
-        idx = (idx + 1) % m.cap as I32
+        idx = (idx + 1) % cap as I32
         i = i + 1
     return -1
 
 # 写入或覆盖一个 8 字节载荷
 # 算法：先探测命中则覆盖；未命中则找首个非 USED 槽（TOMB 可复用），
 # 存活数超容量 3/4 时先翻倍重建，保持探测链短
-fn hub_map_put(m: HubMap, key: Ptr, vtype: U8, value: I64):
-    when m.used * 4 >= m.cap * 3:
-        hub_map_rebuild(m, m.cap * 2)
+#
+# 扩容阈值在**读 used/cap 之后立刻判断**，且 rebuild 之后再重新读一次
+# entries —— 这一步是必须的：rebuild 换掉了 entries 那一格，
+# 手上缓存的 entries 会变成已释放的旧块（见本文件头「为什么不用 view 形参」）。
+fn hub_map_put(m: Ptr, key: Ptr, vtype: U8, value: I64):
+    let cap: U32 = ptr_read_u32(ptr_add(m, HUB_MAP_OFF_CAP))
+    let used: U32 = ptr_read_u32(ptr_add(m, HUB_MAP_OFF_USED))
+    when used * 4 >= cap * 3:
+        hub_map_rebuild(m, cap * 2)
     let h: U32 = hub_map_hash(key)
     let hit: I32 = hub_map_probe(m, key, h)
     let idx: I32 = 0
     when hit >= 0:
         idx = hit
     else:
-        idx = (h % m.cap) as I32
+        idx = (h % ptr_read_u32(ptr_add(m, HUB_MAP_OFF_CAP))) as I32
         loop:
-            let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+            let slot: Ptr = ptr_add(ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES)), idx * HUB_MAP_ENTRY_SIZE)
             let st: U8 = *(slot as *U8)
             when st != HUB_SLOT_USED:
                 break
-            idx = (idx + 1) % m.cap as I32
-        m.used = m.used + 1
-    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
-    *(slot as *U8) = HUB_SLOT_USED
-    *(ptr_add(slot, 8) as *Ptr) = key
-    *(ptr_add(slot, 16) as *U32) = h
-    *(ptr_add(slot, 20) as *U8) = vtype
-    *(ptr_add(slot, 24) as *I64) = value
+            idx = (idx + 1) % ptr_read_u32(ptr_add(m, HUB_MAP_OFF_CAP)) as I32
+        ptr_write_u32(ptr_add(m, HUB_MAP_OFF_USED), ptr_read_u32(ptr_add(m, HUB_MAP_OFF_USED)) + 1)
+    let slot2: Ptr = ptr_add(ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES)), idx * HUB_MAP_ENTRY_SIZE)
+    *(slot2 as *U8) = HUB_SLOT_USED
+    *(ptr_add(slot2, 8) as *Ptr) = key
+    *(ptr_add(slot2, 16) as *U32) = h
+    *(ptr_add(slot2, 20) as *U8) = vtype
+    *(ptr_add(slot2, 24) as *I64) = value
 
-fn hub_map_set_int(m: HubMap, key: Ptr, v: I64):
+fn hub_map_set_int(m: Ptr, key: Ptr, v: I64):
     hub_map_put(m, key, HUB_V_INT as U8, v)
 
-fn hub_map_set_string(m: HubMap, key: Ptr, s: Ptr):
+fn hub_map_set_string(m: Ptr, key: Ptr, s: Ptr):
     hub_map_put(m, key, HUB_V_STRING as U8, s as I64)
 
 # 读取 8 字节载荷；键不存在返回 0，值类型经 out 回传（可传空指针跳过）
-fn hub_map_get(m: HubMap, key: Ptr, out: Ptr) -> I64:
+fn hub_map_get(m: Ptr, key: Ptr, out: Ptr) -> I64:
     let h: U32 = hub_map_hash(key)
     let idx: I32 = hub_map_probe(m, key, h)
     when idx < 0:
         return 0 as I64
-    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    let slot: Ptr = ptr_add(ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES)), idx * HUB_MAP_ENTRY_SIZE)
     when out != 0:
         *(out as *U8) = *(ptr_add(slot, 20) as *U8)
     return *(ptr_add(slot, 24) as *I64)
 
 # 删除键：槽位标记 TOMB（保留探测链），存活数 -1；键不存在返回 -1
-fn hub_map_del(m: HubMap, key: Ptr) -> I32:
+fn hub_map_del(m: Ptr, key: Ptr) -> I32:
     let h: U32 = hub_map_hash(key)
     let idx: I32 = hub_map_probe(m, key, h)
     when idx < 0:
         return -1
-    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
+    let slot: Ptr = ptr_add(ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES)), idx * HUB_MAP_ENTRY_SIZE)
     *(slot as *U8) = HUB_SLOT_TOMB
-    m.used = m.used - 1
+    ptr_write_u32(ptr_add(m, HUB_MAP_OFF_USED), ptr_read_u32(ptr_add(m, HUB_MAP_OFF_USED)) - 1)
     return 0
 
 # 存活键值对数
-fn hub_map_size(m: HubMap) -> I32:
-    return m.used as I32
-# ----------------------------------------------------------------
-# 四、迭代器
-# ----------------------------------------------------------------
-# 初始化迭代器，返回第一个非空槽下标；无则返回 -1
-fn hub_map_iter_first(m: HubMap) -> I32:
-    let i: I32 = 0
-    loop:
-        when i >= m.cap as I32:
-            return -1
-        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
-        when ptr_read_u8(slot) == HUB_SLOT_USED:
-            return i
-        i = i + 1
-    return -1
-# 推进迭代器，返回下一个非空槽下标；无则返回 -1
-fn hub_map_iter_next(m: HubMap, idx: I32) -> I32:
-    let i: I32 = idx + 1
-    loop:
-        when i >= m.cap as I32:
-            return -1
-        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
-        when ptr_read_u8(slot) == HUB_SLOT_USED:
-            return i
-        i = i + 1
-    return -1
-# 获取迭代器当前槽的键
-fn hub_map_iter_key(m: HubMap, idx: I32) -> Ptr:
-    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
-    return ptr_read_ptr(ptr_add(slot, 8))
-# 获取迭代器当前槽的值类型
-fn hub_map_iter_vtype(m: HubMap, idx: I32) -> U8:
-    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
-    return ptr_read_u8(ptr_add(slot, 20))
-# 获取迭代器当前槽的值载荷
-fn hub_map_iter_value(m: HubMap, idx: I32) -> I64:
-    let slot: Ptr = ptr_add(m.entries, idx * HUB_MAP_ENTRY_SIZE)
-    return ptr_read_i64(ptr_add(slot, 24))
+fn hub_map_size(m: Ptr) -> I32:
+    return ptr_read_u32(ptr_add(m, HUB_MAP_OFF_USED)) as I32
 
-# 获取全部键列表：遍历槽位，将键指针写入 out_arr，返回键数量
-# out_arr 由调用方预分配（至少 size 个槽位，每槽 8 字节）
-fn hub_map_keys(m: HubMap, out_arr: Ptr) -> I32:
-    let n: I32 = 0
-    let i: I32 = 0
-    loop:
-        when i >= m.cap as I32:
-            break
-        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
-        when ptr_read_u8(slot) == HUB_SLOT_USED:
-            ptr_write_ptr(ptr_add(out_arr, n * 8), ptr_read_ptr(ptr_add(slot, 8)))
-            n = n + 1
-        i = i + 1
-    return n
-
-# 获取全部值列表：遍历槽位，将值写入 out_arr（I64 数组），返回值数量
-# out_arr 由调用方预分配（至少 size 个槽位，每槽 8 字节）
-fn hub_map_values(m: HubMap, out_arr: Ptr) -> I32:
-    let n: I32 = 0
-    let i: I32 = 0
-    loop:
-        when i >= m.cap as I32:
-            break
-        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
-        when ptr_read_u8(slot) == HUB_SLOT_USED:
-            ptr_write_i64(ptr_add(out_arr, n * 8), ptr_read_i64(ptr_add(slot, 24)))
-            n = n + 1
-        i = i + 1
-    return n
-
-# ----------------------------------------------------------------
-# 七、确定性键枚举（规范：确定性序列化契约）
-# 哈希槽序仅供内部遍历；任何编码/序列化路径必须使用本函数给出的
-# 字典序键列表，保证同一映射在不同插入顺序下产生逐字节一致的输出。
-# ----------------------------------------------------------------
-
+# 排序用的比较函数：键是 `Ptr`，按字符串比。
+# 单独提出来是因为 slice 的 sort 接口收的是 `HubCmpFn`（一个带
+# `compare` 字段的 view），不能直接传函数名。
 fn __hub_map_key_cmp(a: Ptr, b: Ptr) -> I32:
     return hub_str_compare(*(a as *Ptr), *(b as *Ptr))
 
-# 返回按键字典序升序排列的键指针切片（elem_size=8）
-# 切片数据区由调用方 slice_free 回收；键字符串本身归映射表所有
-fn hub_map_sorted_keys(m: HubMap) -> HubSlice:
-    let s: HubSlice = slice_create(8 as U8, hub_map_size(m))
+# ----------------------------------------------------------------
+# 四、迭代器
+# ----------------------------------------------------------------
+
+# 初始化迭代器，返回第一个非空槽下标；无则返回 -1
+fn hub_map_iter_first(m: Ptr) -> I32:
+    let cap: U32 = ptr_read_u32(ptr_add(m, HUB_MAP_OFF_CAP))
+    let entries: Ptr = ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES))
     let i: I32 = 0
     loop:
-        when i >= m.cap as I32:
-            break
-        let slot: Ptr = ptr_add(m.entries, i * HUB_MAP_ENTRY_SIZE)
+        when i >= cap as I32:
+            return -1
+        let slot: Ptr = ptr_add(entries, i * HUB_MAP_ENTRY_SIZE)
         when ptr_read_u8(slot) == HUB_SLOT_USED:
-            let kp: Ptr = ptr_read_ptr(ptr_add(slot, 8))
-            slice_push(s, &kp as Ptr)
+            return i
         i = i + 1
+    return -1
+
+# 推进迭代器，返回下一个非空槽下标；无则返回 -1
+fn hub_map_iter_next(m: Ptr, idx: I32) -> I32:
+    let cap: U32 = ptr_read_u32(ptr_add(m, HUB_MAP_OFF_CAP))
+    let entries: Ptr = ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES))
+    let i: I32 = idx + 1
+    loop:
+        when i >= cap as I32:
+            return -1
+        let slot: Ptr = ptr_add(entries, i * HUB_MAP_ENTRY_SIZE)
+        when ptr_read_u8(slot) == HUB_SLOT_USED:
+            return i
+        i = i + 1
+    return -1
+
+# 取第 i 个槽的键（要求 i 是迭代器给的下标）
+fn hub_map_iter_key(m: Ptr, idx: I32) -> Ptr:
+    let slot: Ptr = ptr_add(ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES)), idx * HUB_MAP_ENTRY_SIZE)
+    return *(ptr_add(slot, 8) as *Ptr)
+
+# 取第 i 个槽的值类型
+fn hub_map_iter_vtype(m: Ptr, idx: I32) -> U8:
+    let slot: Ptr = ptr_add(ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES)), idx * HUB_MAP_ENTRY_SIZE)
+    return *(ptr_add(slot, 20) as *U8)
+
+# 取第 i 个槽的 8 字节载荷
+fn hub_map_iter_value(m: Ptr, idx: I32) -> I64:
+    let slot: Ptr = ptr_add(ptr_read_ptr(ptr_add(m, HUB_MAP_OFF_ENTRIES)), idx * HUB_MAP_ENTRY_SIZE)
+    return *(ptr_add(slot, 24) as *I64)
+
+# 收集全部键到 out_arr（I32 下标数组，容量 = used）
+fn hub_map_keys(m: Ptr, out_arr: Ptr) -> I32:
+    let i: I32 = hub_map_iter_first(m)
+    let n: I32 = 0
+    loop:
+        when i < 0:
+            break
+        ptr_write_i32(ptr_add(out_arr, n * 4), i)
+        n = n + 1
+        i = hub_map_iter_next(m, i)
+    return n
+
+# 收集全部值到 out_arr（I64 数组）
+fn hub_map_values(m: Ptr, out_arr: Ptr) -> I32:
+    let i: I32 = hub_map_iter_first(m)
+    let n: I32 = 0
+    loop:
+        when i < 0:
+            break
+        ptr_write_i64(ptr_add(out_arr, n * 8), hub_map_iter_value(m, i))
+        n = n + 1
+        i = hub_map_iter_next(m, i)
+    return n
+
+# 全部键排序后返回（调用方 slice_free）
+fn hub_map_sorted_keys(m: Ptr) -> HubSlice:
+    let cnt: I32 = hub_map_size(m)
+    let out: HubSlice = slice_create(8, cnt + 1)
+    let i: I32 = hub_map_iter_first(m)
+    let n: I32 = 0
+    loop:
+        when i < 0:
+            break
+        *(ptr_add(out.data, n * 8) as *Ptr) = hub_map_iter_key(m, i)
+        n = n + 1
+        i = hub_map_iter_next(m, i)
+    out.len = n as U32
     let o: HubCmpFn
     o.compare = __hub_map_key_cmp
-    slice_sort_quick(s, o)
-    return s
+    slice_sort_quick(out, o)
+    return out

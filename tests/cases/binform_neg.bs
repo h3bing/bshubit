@@ -1,0 +1,264 @@
+# ================================================================
+# @title: CBOR / MessagePack 读侧的负路 —— 长度域与元素数
+# @layer: tests
+# @category: test
+# @description: `cbor_*` / `mp_*` 的正路各有门禁（`data_ir_roundtrip` 走真实素材），
+#   而这一族从来没有输入：长度域与元素数取 `0x7FFFFFFF` / `0x80000000` 的那两档。
+#
+#   病（bug.md §77），三处，形状相同而后果不同：
+#   ① **边界判的加法绕回**：`c_bytes` / `mp_bytes` 写成 `POS + n > LEN`（**走过多少**），
+#      而 `n` 取自文件里的 4 字节长度域 —— `MP_POS = 6`、`n = 0x7FFFFFFF` 时和是
+#      **-2147483643**（实测），`> LEN` 不成立，那道判被一份**十一字节**的输入解除。
+#      与 `b_raw` 同一格（§76.3），那两处已经改成「还剩多少」。
+#   ② **4 字节整数自己绕**：`mp_u32()` 的 `a * 16777216 + …` 在 `a >= 128` 时是负数。
+#      作为**长度**它被 `n < 0` 兜住了；作为**元素数**没人兜 ——
+#      `mp_dec_map` 的 `i >= n` 在 `n < 0` 时于 `i = 0` 就成立，
+#      于是**一份声明了 21 亿个元素的文档解成一张空表、rc = 0**。
+#      「解码成功而内容是错的」是本仓库最重的一族（§10.1.1），比解不出来坏得多。
+#   ③ **`c_u32()` 的变量名跳号**（a / b / d / e，读的算的都是四格）：算式是对的，
+#      但它真的坑过人（本会话里读到它的人疑过「第三格漏了」，量出来的结论是
+#      「算式对、名字不对」）。**把「我以为」与「量出来」分开记在同一处**
+#      是这一格存在的理由 —— 注释里留一句，别让下一个人再疑一次。
+#
+#   十二案：① 案 1 **长度域那一侧**两档（`0x7FFFFFFF` 判死，而对照组 1 字节解出来）；
+#   ② 案 2 **元素数那一侧**两档（`map32 0x80000000` 与 `array32 0x80000000`）——
+#     **判点是「判死」与「解成空表」分得开**：`fixmap 0` 必须仍然解出**空表**，
+#     而「声明 21 亿个」必须判死，两者在修之前是**同一个读数**；
+#   ③ 案 3 两族各钉一次「装不下」，且四个 codec（bson / cbor / msgpack）**读数相同** ——
+#     「同一条规则写两处就是两个答案」的反面用法：**同一条规则**在三个文件里
+#     **必须给同一个答案**；④ 案 4 `c_u32` 的四格算式逐格回读（256 边界两侧），
+#     钉「它算的是四格」；⑤ 案 5 同一族在 cbor 一侧：`c_u32` 的四格算式
+#     （`c_u32` 是本文件私有的，门禁从外面看不见它，于是量的是**外部可见**的
+#     「一个 4 字节长度域读出来是多少」）；⑥ 案 6 `mp_u32` 的高位判本身
+#     （撤掉之后案 2 立刻翻成「解成空表」）。
+# @related: L4-domain/codec/data/msgpack.bs, L4-domain/codec/data/cbor.bs, L4-domain/codec/data/bson.bs, L4-domain/codec/codec_registry.bs
+# @ai_keywords: msgpack, cbor, bson, 长度域, 元素数, 整数溢出, 剩余量判据, 解码成功内容错, 门禁
+# @usage: bash tests/run.sh binform_neg
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/data/msgpack.bs"
+import "L4-domain/codec/data/cbor.bs"
+import "L4-domain/codec/data/bson.bs"
+
+let G_BAD: I32 = 0
+
+fn chk(tag: I32, cond: Bool) -> Void:
+    when cond == false:
+        G_BAD = G_BAD + 1
+        hub_print_int(tag)
+        hub_print_char(10)
+        hub_print_int(0)
+        hub_print_char(10)
+    return
+
+fn say(n: I32) -> Void:
+    hub_print_int(n)
+    hub_print_char(10)
+    return
+
+fn wb(p: Ptr, i: I32, v: I32) -> Void:
+    ptr_write_u8(ptr_add(p, i), v as U8)
+    return
+
+# **小端**写入器：**只有 BSON 用它**（`b_i32le` 的读法是
+# `a + b*256 + c*65536 + d*16777216`，即 byte[0] 是低字节）。
+# 第一版在这里写了大端，于是「自洽的 12 字节文档」那一档被读成 201326592
+# 而判死 —— 一个**测试侧**的字节序错误长得和一处被测逻辑的边界错误一模一样。
+# 判据那一格的对偶：CBOR / MessagePack 的多字节整数是**大端**（RFC 8949）
+fn le32(p: Ptr, at: I32, v: I32) -> Void:
+    wb(p, at, v - (v / 256) * 256)
+    wb(p, at + 1, (v / 256) & 255)
+    wb(p, at + 2, (v / 65536) & 255)
+    wb(p, at + 3, (v / 16777216) & 255)
+    return
+
+fn be32(p: Ptr, at: I32, v: I32) -> Void:
+    wb(p, at, (v / 16777216) & 255)
+    wb(p, at + 1, (v / 65536) & 255)
+    wb(p, at + 2, (v / 256) & 255)
+    wb(p, at + 3, v & 255)
+    return
+
+# 顶层子节点数：0 = 真的空，-1 = 压根没解出来
+fn mp_children(model: Ptr) -> I32:
+    when model == 0 as Ptr:
+        return -1
+    let m: HubIrModel = *(model as *HubIrModel)
+    return ir_child_count(m.arena, m.root) as I32
+
+fn cbor_children(model: Ptr) -> I32:
+    when model == 0 as Ptr:
+        return -1
+    let m: HubIrModel = *(model as *HubIrModel)
+    return ir_child_count(m.arena, m.root) as I32
+
+fn bson_children(model: Ptr) -> I32:
+    when model == 0 as Ptr:
+        return -1
+    let m: HubIrModel = *(model as *HubIrModel)
+    return ir_child_count(m.arena, m.root) as I32
+
+# ----------------------------------------------------------------
+# 一、案 1：长度域那一侧
+#     `bin32` / `bytes` 吃一个 0x7FFFFFFF 的长度域 → 必须判死；
+#     **对照组**（长度域 = 1、真的带上那一字节）必须解得出来 ——
+#     钉「判据是那个数」而不是「这个流长得奇怪」
+# ----------------------------------------------------------------
+
+fn c1() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    # msgpack：fixmap 1 + fixstr 3 "key" + bin32 + 长度域
+    wb(p, 0, 0x81)
+    wb(p, 1, 0xa3)
+    wb(p, 2, 107)
+    wb(p, 3, 101)
+    wb(p, 4, 121)
+    wb(p, 5, 0xc6)
+    be32(p, 6, 2147483647)
+    wb(p, 10, 65)
+    chk(1, mp_children(msgpack_decode(p, 11)) == -1)
+    # 对照组：长度域 = 1
+    be32(p, 6, 1)
+    chk(2, mp_children(msgpack_decode(p, 11)) == 1)
+    # cbor：map 1 + text 3 "key" + bytes + 长度域
+    wb(p, 0, 0xa1)
+    wb(p, 1, 0x63)
+    wb(p, 2, 107)
+    wb(p, 3, 101)
+    wb(p, 4, 121)
+    wb(p, 5, 0x5a)
+    be32(p, 6, 2147483647)
+    wb(p, 10, 65)
+    chk(3, cbor_children(cbor_decode(p, 11)) == -1)
+    be32(p, 6, 1)
+    chk(4, cbor_children(cbor_decode(p, 11)) == 1)
+    hub_free(p)
+    say(1)
+    return
+
+# ----------------------------------------------------------------
+# 二、案 2：**元素数**那一侧 —— 判死与「解成空表」必须分得开。
+#     修之前「声明 21 亿个」与「声明 0 个」读出来**完全一样**（一张空表，rc=0）
+# ----------------------------------------------------------------
+
+fn c2() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    # map32 计数 = 0x80000000
+    wb(p, 0, 0xdf)
+    be32(p, 1, 2147483648)
+    chk(5, mp_children(msgpack_decode(p, 5)) == -1)
+    # 对照组：fixmap 0 —— **合法**，必须仍然解出**一张空表**
+    wb(p, 0, 0x80)
+    chk(6, mp_children(msgpack_decode(p, 1)) == 0)
+    # array32 计数 = 0x80000000（顶层不是 MAP，入口要求 MAP，
+    # 于是这一档量的是「不因为它而崩」，顶层形状那一格由 `msgpack_decode` 自己判）
+    wb(p, 0, 0x81)
+    wb(p, 1, 0xa3)
+    wb(p, 2, 107)
+    wb(p, 3, 101)
+    wb(p, 4, 121)
+    wb(p, 5, 0xdd)              # array32
+    be32(p, 6, 2147483648)
+    chk(7, mp_children(msgpack_decode(p, 10)) == -1)
+    hub_free(p)
+    say(2)
+    return
+
+# ----------------------------------------------------------------
+# 三、案 3：cbor 的计数那一侧（map32 / array32）
+# ----------------------------------------------------------------
+
+fn c3() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    wb(p, 0, 0xba)              # map(4 字节计数)
+    be32(p, 1, 2147483648)
+    chk(8, cbor_children(cbor_decode(p, 5)) == -1)
+    wb(p, 0, 0xa0)              # map(0)
+    chk(9, cbor_children(cbor_decode(p, 1)) == 0)
+    wb(p, 0, 0xa1)              # map(1)
+    wb(p, 1, 0x63)
+    wb(p, 2, 107)
+    wb(p, 3, 101)
+    wb(p, 4, 121)
+    # 值 = text(1) 'A'。**用 ai<24 的短形式**（0x61），不用 0x9a：
+    # 0x9a 是 ai=26 = 「4 字节长度域」，而 `c_arg(26) → c_u32()` 会去读 4 格 ——
+    # 第一版只给了 2 格，于是那一档读到流外、C_FAIL 置起、读数是「解不出来」，
+    # 而它本该是正例。**一个测试侧的流摆错了长度域的宽度，读出来和一处
+    # 被测逻辑的边界错误一模一样**（§76.4 那一族）
+    wb(p, 5, 0x61)
+    wb(p, 6, 65)
+    chk(10, cbor_children(cbor_decode(p, 7)) == 1)
+    hub_free(p)
+    say(3)
+    return
+
+# ----------------------------------------------------------------
+# 四、案 4：bson 的计数那一侧（同一族、第三个文件）——
+#     **三个文件必须给同一个答案**。这是 §62 的**反面**用法：
+#     「同一条规则写两处就是两个答案」说的是同一份**实现**不许抄两遍；
+#     而「同一条规则散在三个**独立**实现里」是躲不开的（它们本来就是三种格式），
+#     唯一的办法是**让三个文件各有一个门禁**、并把读数并排比
+# ----------------------------------------------------------------
+
+fn c4() -> Void:
+    let p: Ptr = hub_calloc(64 as U64, 1)
+    # bson：容器 total = 0x7FFFFFFF（自称 2 GiB 而实际只有 12 字节）
+    le32(p, 0, 2147483647)
+    wb(p, 4, 0x10)
+    wb(p, 5, 107)
+    wb(p, 6, 0)
+    le32(p, 7, 42)
+    wb(p, 11, 0)
+    chk(11, bson_children(bson_decode(p, 11)) == -1)
+    # 对照组：自洽的 12 字节文档
+    le32(p, 0, 12)
+    chk(12, bson_children(bson_decode(p, 12)) == 1)
+    hub_free(p)
+    say(4)
+    return
+
+# ----------------------------------------------------------------
+# 五、案 5：`c_u32` 的四格算式逐格回读（256 的边界两侧）——
+#     钉「它算的是四格」。（变量名跳号 a/b/d/e 那件事记在源码注释里，
+#     门禁量的是**算式**不是名字）
+# ----------------------------------------------------------------
+
+fn c5() -> Void:
+    let p: Ptr = hub_calloc(16 as U64, 1)
+    # 第 3 格必须真的进算式。第一版把两档都判成「解得出来」，而其中一档的流
+    # **根本装不下它声明的长度**（`0x00000101 = 257` 字节的体 vs 11 字节的流）
+    # —— 那是**长度**那一格的负路，不是「第 3 格进没进算式」。
+    # 真正的分法：给足缓冲，让 256 / 65536 / 257 三档的体都装得下，
+    # 而「漏掉第 3 格」的那一版读出来的长度会差出一个数量级
+    # （0x010000 的第 3 格是 0x00、第 4 格是 0x00，漏掉它就变成 0），
+    # 于是只有「真的把四格都算进去」那一版能把三档都解出来。
+    let q: Ptr = hub_calloc(65600 as U64, 1)
+    wb(q, 0, 0xa1)
+    wb(q, 1, 0x63)
+    wb(q, 2, 107)
+    wb(q, 3, 101)
+    wb(q, 4, 121)
+    wb(q, 5, 0x5a)
+    be32(q, 6, 256)             # 0x00000100：第 3 格 = 0x01、第 4 格 = 0x00
+    chk(13, cbor_children(cbor_decode(q, 10 + 256)) == 1)
+    be32(q, 6, 65536)           # 0x010000：第 2 格 = 0x01、第 3 格 = 0x00
+    chk(14, cbor_children(cbor_decode(q, 10 + 65536)) == 1)
+    be32(q, 6, 257)             # 0x00000101：第 3 格与第 4 格都是 0x01
+    chk(15, cbor_children(cbor_decode(q, 10 + 257)) == 1)
+    # 流只有 11 字节而长度域说 257 → 判死（长度那一格的负路，与上面三档分家）
+    chk(16, cbor_children(cbor_decode(q, 11)) == -1)
+    hub_free(q)
+    say(5)
+    return
+
+fn main() -> I32:
+    c1()
+    c2()
+    c3()
+    c4()
+    c5()
+    return 0
