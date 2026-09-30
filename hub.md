@@ -91,7 +91,7 @@ Hub 库文件位于项目根目录，按层组织：
     ├── L6-app/                 # 应用层（README.md = 层索引：谁是主体、唯一接缝、扩展动作）
     │   ├── agent/              # 智能体：hub_agent / agent_tool / acp / agent_verbs + 工具层与围栏 + llm/ + 编排
     │   ├── compiler/           # 编译器宿主：bs_host（bshost）/ bs_lsp（bslsp）
-    │   └── gui/                # 投影壳：app / 窗口 / 帧循环 / 事件队列（形状已定，代码待落地）
+    │   └── gui/                # 投影壳：窗口 + 无头客户端已落地（gui_window.bs / bs_client.bs）；app / 帧循环 / 事件队列仍待落地
     ├── Makefile
     └── tests/                  # 测试：L1 / L2 / L3 分层测试用例
 
@@ -210,7 +210,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 | 压缩 | `compression/` | 700 |
 | 加密 | `crypto/` | 800 |
 | AI / ML | `ai-ml/` | 900 |
-| GUI（领域能力） | `L4-domain/gui/`（**待建**） | 1000 ～ 1020（1000 = `HUB_WIDGET` 已登记但**全库零实现**；1001～1008 见 `L6-app/gui/README.md` §二） |
+| GUI（领域能力） | `L4-domain/gui/`（**已落地 8 个模块**：widget / frame / surface / text / layout / theme / icon / fontset） | 1000 ～ 1020（1000 `HUB_WIDGET` 起，十二件控件闭集已登记并逐件自绘；1006 `HUB_GUI_BACKEND` 是空壳段位，**后端仍待落地**） |
 | 编解码 | `codec/` | —（注册表复用 HUB_HEADER，无独立段位） |
 | 编译器前端（自举） | `compiler/`（自带 `README.md`） | —（复用编译期段位 1100 ～ 1130，见第八章；那些类型由 L6 宿主消费） |
 
@@ -233,7 +233,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 - `document/`：九种文档格式（json / csv / ini / toml / yaml / xml / html / markdown / table_md），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（`HUB_IR_MODEL=24`），encode 自校验信封；由 L5 doc_pipe 的 `DocFormatOps` 注册表绑定分派。
 - `data/`：六支数据格式（bson / cbor / msgpack / protobuf / avro / parquet），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（根 = MAP；二进制载荷 = RAW），encode 自校验信封，与 `document/` 同一契约（门禁 `tests/cases/data_ir_roundtrip.bs`）。**裁决豁免**：base64 是字节转换工具（transport transform，ssh/ws/smtp 直调，不是格式↔Hub 编解码器）；png 是图像域编解码（像素不进树，载荷不是树的载体）——两支均不落信封契约，理由记于此。
 - `image/`、`audio/`：媒体载荷编解码（同上豁免理据：媒体像素/采样不进树）。
-- `codec_registry.bs`：**休眠的发现层**（`Codec` 视图 + `fmt_codec()` 工厂，当前零调用者）；文档管线的分派只走 `DocFormatOps`，不经此注册表。
+- `codec_registry.bs`：**休眠的发现层**（`Codec` 视图 + `codec_create()`/`codec_find()`，当前零调用者；`codec_encode` 是**桩**，直接回空指针）；文档管线的分派只走 `DocFormatOps`，不经此注册表。
 
 Codec 只管载荷，不管帧（帧由协议/管道层负责），二者正交。
 
@@ -243,7 +243,7 @@ Codec 只管载荷，不管帧（帧由协议/管道层负责），二者正交�
 
 **目录**：`L6-app/`
 
-L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是不属于数据表示本身、而是服务于『数据如何被处理、转换与驱动』的模块，全部归入 L6。当前包含三个子系统：**agent（智能体，已落地）、compiler（编译器宿主，已落地）、gui（投影壳，形状已定、代码待落地）**；编解码器经架构裁决落位 L4 领域层子域（见 6.1）。
+L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是不属于数据表示本身、而是服务于『数据如何被处理、转换与驱动』的模块，全部归入 L6。当前包含三个子系统：**agent（智能体，已落地）、compiler（编译器宿主，已落地）、gui（投影壳：帧解码→盒求解→十二件自绘→像素已落地；窗口系统/事件循环/滚动/脏矩形仍待落地）**；编解码器经架构裁决落位 L4 领域层子域（见 6.1）。
 
 ### 7.1 codec —— 裁决与迁移记录
 
@@ -274,7 +274,7 @@ L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是�
 - `README.md`：编程智能体子系统的**形状权威**——1221～1231 视图布局、工具/transport 两张注册表契约、错误码家族、`tool_guard` 红线（含禁止改 `tests/expected/**` 与 `bootcompiler/**`）、`.agent/**` 磁盘 schema、Arena/Tier-2 内存纪律、四层 API 注入与自举台阶；§十三另定 **A2UI 界面投影**（1237～1240、`agent_show` / `agent_progress` 两动词、`ui_validate_tree` 六判、事件回流），与 `L6-app/gui/README.md` 合成同一帧契约。
 - `llm/llm_transport.bs`：`LlmTransportOps` 传输注册表（HUB_LLM_TRANSPORT=1231），`open` 收 `LlmEndpoint` 视图；`http`/`https`/`relay` 各占一行，**主线与 TLS 风险解耦的接缝**。回调一律返回 `Ptr` 或标量，不返回视图（§3.4）。
 
-### 7.4 gui —— 投影壳子系统（**形状已定，代码待落地**）
+### 7.4 gui —— 投影壳子系统（像素侧已落地；窗口与输入侧待落地）
 
 **目录**：`L6-app/gui/`（壳：app / mainwindow / 帧循环 / 事件队列）+ `L4-domain/gui/`（领域能力：控件、排版、主题、图标、后端）
 
@@ -371,7 +371,7 @@ Agent 不接触裸文本与裸 socket；四动词全链路离线门控见 `tests
 | 700 | L4 压缩 |
 | 800 | L4 加密 |
 | 900 | L4 AI/ML |
-| 1000 ～ 1020 | L4 GUI（1000 = `HUB_WIDGET`、1001 = `HUB_GUI_SURFACE`、1003 = `HUB_GUI_TEXT`、1005 = `HUB_GUI_LAYOUT`、1007 = `HUB_GUI_FONTSET`，**均已落地**：`L4-domain/gui/gui_widget.bs`、`gui_surface.bs`（可绘表面：自有像素 + 本帧现场 + 前序走树合成；**不设脏标记**）、`gui_text.bs`、`gui_layout.bs`、`gui_fontset.bs`（多字体回退链，`TEXT_ERR_FALLBACK -252` 的唯一产地）。1002/1004/1006 已分配：THEME/ICON/BACKEND，仍待落地。换行的行盒数组 `HubTextLine` **不占段位**——它是 `L4-domain/font/hub_text_wrap.bs` 里的普通 view，1003 留给 `gui_text` 组装出的 `GuiTextLayout`。形状见 `L6-app/gui/README.md` §二） |
+| 1000 ～ 1020 | L4 GUI（1000 = `HUB_WIDGET`、1001 = `HUB_GUI_SURFACE`、1003 = `HUB_GUI_TEXT`、1005 = `HUB_GUI_LAYOUT`、1007 = `HUB_GUI_FONTSET`，**均已落地**：`L4-domain/gui/gui_widget.bs`、`gui_surface.bs`（可绘表面：自有像素 + 本帧现场 + 前序走树合成；**不设脏标记**）、`gui_text.bs`、`gui_layout.bs`、`gui_fontset.bs`（多字体回退链，`TEXT_ERR_FALLBACK -252` 的唯一产地）。1002 THEME/1004 ICON **已落地**（`gui_theme.bs` / `gui_icon.bs` + 素材 `resource/icons.json`）；1006 BACKEND 仍待落地（C runtime 已有 9 个 `hub_x11_*` extern 且是真实现，BS 侧零封装）。换行的行盒数组 `HubTextLine` **不占段位**——它是 `L4-domain/font/hub_text_wrap.bs` 里的普通 view，1003 留给 `gui_text` 组装出的 `GuiTextLayout`。形状见 `L6-app/gui/README.md` §二） |
 | 1100 ～ 1130 | L6 编译器（HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC） |
 | 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器；1237～1240 A2UI 投影（UI_PAGE / UI_TEMPLATE / UI_FILL / UI_STREAM，**已落地**），见 `L6-app/agent/README.md`） |
 | 1300 ～ 1320 | L6 GUI 展示壳（1300 APP / 1301 WINDOW / 1302 FRAME / 1303 EVENTQ；1301 **已落地** `L6-app/gui/gui_window.bs`，余待落地，见 `L6-app/gui/README.md` §二） |
@@ -384,7 +384,7 @@ Agent 不接触裸文本与裸 socket；四动词全链路离线门控见 `tests
 |----|------|
 | bshub-core | L1 + L2 |
 | bshub-interaction | L3 |
-| bshub-media / bshub-document / bshub-network / bshub-gui | L4 各领域（`bshub-gui` = `L4-domain/gui/` 的控件/排版/主题/图标/后端能力，待建） |
+| bshub-media / bshub-document / bshub-network / bshub-gui | L4 各领域（`bshub-gui` = `L4-domain/gui/` 的控件/排版/主题/图标已落地，**后端能力待建**） |
 | bscodec-image / bscodec-document / bscodec-data | L4 codec 子域 |
 | bstoolchain-compiler / bstoolchain-lsp | L6 compiler 子系统 |
 | bshub-agent | L6 agent 子系统 |
