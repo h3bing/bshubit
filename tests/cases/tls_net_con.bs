@@ -1,0 +1,287 @@
+# ================================================================
+# @title: tls_net_con 门禁 — 共用 TLS 传输层（hub_tls_con）走真线缆的端到端考卷
+# @layer: tests
+# @category: test
+# @description: 起一个本地 `openssl s_server`，让它自己的证书链与本传输层完成整条握手，
+#   再走一次应用数据往返（发 GET / 读状态行）。它考的是**网络域共用传输层**
+#   （hub_tls_open/send_all/recv/close + 分档 + 分片）：TLS 字节本身由 tls_ossl 那张
+#   对拍考卷负责，本卷的判据是「网络域这一层有没有真的把 TLS 接上、接错或又默默退回明文」。
+# @related: L4-domain/network/hub_tls_con.bs, L4-domain/crypto/tls_handshake.bs,
+#   L4-domain/crypto/hub_trust.bs, tests/pki_gen.py, tests/cases/tls_ossl.bs
+# @ai_keywords: tls, https, 传输层, 对拍, openssl, 门禁, L4, network
+# @usage: bash tests/run.sh tls_net_con    # 需要 openssl 与 python3（缺任一样当场红，不静默跳过）
+# @complexity: medium
+# ================================================================
+#
+# 为什么要有这张考卷（gap_todo T-NET-01 ②）：
+# 网络域此前**没有任何 TLS 代码**。hub_http_connect 的 use_tls 参数被直接忽略（连的是明文），
+# hub_notify 在 https:// URL 上把默认端口取成 443 却仍走明文 —— 而它发的正文里有凭据。
+# 修法是抽出共用传输层 hub_tls_con，让网络域各协议走它，而不是各自再写一遍 TLS。
+# 但「有代码」不等于「通」——所以必须有一条**独立于实现**的判据：
+#   ① 握手必须真的走完（to.suite 判的是**协商出的套件号**，不是「没报错」）；
+#   ② 应用数据必须真的过 TLS（to.status 逐字节比状态行 —— 明文连 s_server 只会得到乱码或空）；
+#   ③ 收尾必须自己会到（to.end 判「记录层报收尾」—— 证明一次取读会自己收敛而不是挂住）。
+#   ④ 失败必须可分档（to.badarg / to.badtcp：不同坏法给不同码，调用方才知道该不该重试）。
+#
+# 两条依赖按 tls_ossl 的同一口径处理：证书现场由 pki_gen 落成 PEM（不用 fixture），
+# 端口由 pid + 微秒导出且**任何一格都不许打印它**（否则基线每跑一次变一次）。
+# 缺 openssl 或 python3 时 `to.ossl` / `to.py` 当场红 —— 依赖不在时跳过 = 静默丢覆盖。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/network/hub_tcp_socket.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/network/hub_tls_con.bs"
+import "L4-domain/network/hub_http.bs"
+import "L4-domain/network/hub_url.bs"
+import "L4-domain/network/hub_notify.bs"
+
+const TN_UNITS: I32 = 25              # 判线行数（删一行等于降覆盖）
+const TN_SCR: I32 = 8192              # 单次收读上限（状态页一两 KB）
+const TN_HOST: Ptr = "www.example.com"  # 叶证书 SAN 里的那一个（连的是 127.0.0.1，故意不同名）
+const TN_ADDR: Ptr = "127.0.0.1"        # 实际连的地址
+const TN_STATUS: Ptr = "HTTP/1.0 200 ok"  # s_server -www 的状态行，逐字节比前 15 个
+const TN_STATUS_N: I32 = 15
+const TN_DRAIN_MAX: I32 = 64           # 收尾最多再读几次，防转不完
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn main() -> I32:
+    let pid: I32 = hub_getpid()
+    let dir: Ptr = hub_format("/tmp/bshu_tls_con%d" as Ptr, pid) as Ptr
+    let port: I32 = 20000 + (pid * 7 + (hub_time_micros() % 1000000) as I32) % 10000
+    ifsetup(dir)
+    let kid: I32 = serve(dir, port, "srv.log")
+    # s_server 是 -naccept 1：一条连接后就退出，所以两层各起一个（端口 +1 不撞，
+    # 撞了也只是「连不上」而不是「判错」，读数仍是确定的失败）。
+    # 日志也分家：两个 s_server 写同一个文件的话，后一个的 `>` 会把前一个的截掉，
+    # 于是「对面为什么没起来」这份诊断只剩后半个。
+    let port2: I32 = port + 1
+    let kid2: I32 = serve(dir, port2, "srv2.log")
+    probe(dir, port, port2, kid, kid2)
+    sweep(dir)
+    when units != TN_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, TN_UNITS) as Ptr)
+    code("to.units", yes(units == TN_UNITS), 1)
+    hub_println(hub_format("== TLS 共用传输层对拍完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails
+
+# ----------------------------------------------------------------
+# 〇、工具（一格一行：返回码 + 期望 + 是否成立）
+# ----------------------------------------------------------------
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn sameb(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(a, i)) as I32 != ptr_read_u8(ptr_add(b, i)) as I32:
+            return 0
+        i = i + 1
+    return 1
+
+# 一个存在的文件：stat 成功且大小非零（判「PEM 真落盘了」，不信 shell 的退出码）
+fn have(path: Ptr) -> I32:
+    let st: Ptr = ptr_calloc(1, 128 as U64)
+    let r: I32 = -1
+    when st != 0:
+        when hub_stat(path, st) == 0:
+            r = yes(hub_stat_get_size(st) > 0)
+        ptr_free(st)
+    return r
+
+fn pjoin(dir: Ptr, name: Ptr) -> Ptr:
+    return hub_format("%s/%s" as Ptr, dir, name) as Ptr
+
+# 诊断用：把一个文件读回来印在标号后面（读不到也要说「读不到」，
+# 不能静默跳过 —— 诊断本身静默就等于没有诊断）
+fn dump(path: Ptr, tag: Ptr):
+    let nc: Ptr = ptr_calloc(1, 8 as U64)
+    let buf: Ptr = hub_file_read_all(path, 4096, nc)
+    when buf == 0:
+        hub_println(hub_format("   %s: <读不到：%s>" as Ptr, tag, path) as Ptr)
+        ptr_free(nc)
+        return
+    hub_println(hub_format("   %s: %s" as Ptr, tag, buf as Ptr) as Ptr)
+    ptr_free(buf)
+    ptr_free(nc)
+    return
+
+# ----------------------------------------------------------------
+# 一、取证准备：现场落 PKI、起服务器
+# ----------------------------------------------------------------
+fn ifsetup(dir: Ptr):
+    let cmd: Ptr = hub_format("python3 tests/pki_gen.py --pem-out %s > /dev/null 2>&1" as Ptr, dir) as Ptr
+    u("to.py", proc_run(cmd), 0)
+    u("to.ossl", proc_run("openssl version > /dev/null 2>&1"), 0)
+    u("to.leaf", have(pjoin(dir, "leaf.pem")), 1)
+    u("to.key", have(pjoin(dir, "leaf.key")), 1)
+    u("to.int", have(pjoin(dir, "int.pem")), 1)
+    u("to.root", have(pjoin(dir, "root.pem")), 1)
+    return
+
+# fork 出去跑 s_server；子进程里 timeout 是兜底（父进程中途退出也得让 openssl 收摊）
+fn serve(dir: Ptr, port: I32, log: Ptr) -> I32:
+    let kid: I32 = proc_fork()
+    when kid != 0:
+        return kid
+    let cmd: Ptr = hub_format("timeout 12 openssl s_server -accept 127.0.0.1:%d -cert %s -key %s -cert_chain %s -tls1_2 -cipher AES256-GCM-SHA384@SECLEVEL=0 -naccept 1 -www -quiet > %s 2>&1" as Ptr, port, pjoin(dir, "leaf.pem"), pjoin(dir, "leaf.key"), pjoin(dir, "int.pem"), pjoin(dir, log)) as Ptr
+    proc_run(cmd)
+    proc_exit(0)
+    return 0
+
+# ----------------------------------------------------------------
+# 二、正文：开一条 → 发一问 → 读一答 → 收尾 → 关
+# ----------------------------------------------------------------
+fn probe(dir: Ptr, port: I32, port2: I32, kid: I32, kid2: I32):
+    let tr: Ptr = hub_trust_new()
+    let ac: Ptr = ptr_calloc(1, 8 as U64)
+    let wc: Ptr = ptr_calloc(1, 8 as U64)
+    u("to.load", hub_trust_load_file(tr, pjoin(dir, "root.pem"), ac, wc), 0)
+    u("to.trustn", hub_trust_n(tr), 1)
+    # open：**连 127.0.0.1、校验 www.example.com**（地址与名字分开的那条入口）。
+    # 只在 **TCP 层失败**时重试：被拒的连接没进 accept 队列，不吃 s_server 的 -naccept 1；
+    # 握手层的失败**不重试** —— 那时对面已经接了，再开一条会把真服务器挤掉，
+    # 于是「重试」把一次失败变成两次看不懂的失败。
+    let c: Ptr = 0 as Ptr
+    let tries: I32 = 0
+    loop:
+        when tries >= 40:
+            break
+        c = hub_tls_open_addr(TN_ADDR, TN_HOST, port as U16, 1000, tr)
+        when c != 0:
+            break
+        when hub_tls_err() != HUB_TLS_ERR_TCP:
+            break
+        hub_sleep_ms(100 as U32)
+        tries = tries + 1
+    u("to.open", yes(c != 0), 1)
+    # 这一格红在别人机器上时，光一句 ok=0 是没法分工的：`-cipher ...@SECLEVEL=0`
+    # 是 openssl 3.x 专有语法，1.1.1 上 s_server 直接拒绝启动，而症状与
+    # 「证书链不被信任」「端口没监听」**完全一样**（都只是连不上）。
+    # 所以失败时把对面为什么没起来连同 openssl 版本一起打出来 ——
+    # 本卷在门禁里跑，判据要能在别人的机器上自己解释自己。
+    when c == 0:
+        # 注意：诊断**不能**靠 `proc_run("openssl version")` 之类把子进程输出打进本卷的
+        # stdout —— `hub_system` 不透传子进程 stdout（实测：那样写只印得出横幅），
+        # 所以改成「让子进程写文件、本卷自己读回来印」。
+        hub_println("!! to.open 失败 —— 先读这三行：openssl 版本 / srv.log / srv2.log" as Ptr)
+        proc_run(hub_format("openssl version > %s 2>&1" as Ptr, pjoin(dir, "ver.txt")) as Ptr)
+        dump(pjoin(dir, "ver.txt"), "openssl 版本")
+        dump(pjoin(dir, "srv.log"), "srv.log")
+        dump(pjoin(dir, "srv2.log"), "srv2.log")
+    u("to.err", hub_tls_err(), 0)
+    # 协商出的套件号必须是我们要求的那一个 —— 这一格判「真的按 TLS1.2/AES256GCM 谈成了」，
+    # 不是「没报错」。回落到别的套件说明这一层没有把协商请求送对。
+    u("to.suite", hub_tls_suite(c), TLS_CS_RSA_AES256GCM_SHA384)
+    let body: Ptr = ptr_calloc(1, TN_SCR as U64)
+    let req: Ptr = "GET / HTTP/1.1\r\nHost: www.example.com\r\nConnection: close\r\n\r\n" as Ptr
+    let rl: I32 = hub_strlen(req)
+    u("to.send", hub_tls_send_all(c, req, rl), rl)
+    let n: I32 = hub_tls_read(c, body, TN_SCR)
+    u("to.read", yes(n > 0), 1)
+    u("to.status", sameb(body, TN_STATUS, TN_STATUS_N), 1)
+    # 收尾必须自己到：读到记录层报收尾（负值）为止，而不是靠外面掐超时。
+    # 判「负值」不判「等于某个码」——收尾码的语义归记录层，这一层只负责把它透出来。
+    let rc: I32 = n
+    let spins: I32 = 0
+    loop:
+        when rc <= 0:
+            break
+        when spins >= TN_DRAIN_MAX:
+            break
+        rc = hub_tls_read(c, body, TN_SCR)
+        spins = spins + 1
+    # `c != 0` 那个因子堵住**空过**：open 失败时 recv 也会回负值，
+    # 没有它这一格会在整条链已经断了的情况下照样绿 —— 判据不得对坏与好给同样输出。
+    u("to.end", yes(c != 0) * yes(rc < 0), 1)
+    u("to.close", hub_tls_close(c), 0)
+    http_layer(port2, tr)
+    # 失败分档：参数坏 / 连不上，要给**不同的**码（否则调用方没法决定重试还是换路）
+    # 两格读数形如 2*open失败 + 1*分档对：值相同（都该是 3），**靠标签各自配对**区分 ——
+    # 若 open 把「参数坏」也报成 TCP，to.badarg 就变 2 ≠ 3 当场红。
+    u("to.badarg", 2 * yes(hub_tls_open(TN_HOST, 0 as U16, 1000, tr) == 0) + yes(hub_tls_err() == HUB_TLS_ERR_ARG), 3)
+    u("to.badtcp", 2 * yes(hub_tls_open(TN_ADDR, 1 as U16, 500, tr) == 0) + yes(hub_tls_err() == HUB_TLS_ERR_TCP), 3)
+    ptr_free(body)
+    ptr_free(ac)
+    ptr_free(wc)
+    notify_pick()
+    hub_trust_free(tr)
+    dead(kid)
+    dead(kid2)
+    return
+
+# 网络域真正的消费者这一层：hub_http_send_secure_addr 走同一条 TLS 通道，
+# 组装请求、收满响应、解析出状态码。to.status 是 HTTP/1.0 200，判的是
+# **这一层没退化成明文**：明文连一个 TLS 端口只会得到零字节或握手噪声，
+# 状态码就解不出来（明文那条读法在本仓见 hub_tcp_recv_full）。
+fn http_layer(port: I32, tr: Ptr):
+    let req: HubHTTP = hub_http_request(HUB_HTTP_GET as U8, "/")
+    hub_http_set_header(req, "Host", "www.example.com")
+    let resp_ptr: Ptr = hub_http_send_secure_addr(req, TN_ADDR, TN_HOST, port as U16, 5000, tr)
+    u("to.http", yes(resp_ptr != 0), 1)
+    when resp_ptr != 0:
+        let resp: HubHTTP = resp_ptr as HubHTTP
+        u("to.httpst", resp.status as I32, 200)
+        let pay: Ptr = resp.payload
+        u("to.httpbody", yes(pay != 0 && hub_bytes(pay) > 0), 1)
+        ptr_free(resp_ptr as Ptr)
+    return
+
+# 凭据那条路走的是哪一边：**纯判定**，不碰网络，所以不需要真服务器。
+# 这一组是本轮最要紧的判据 —— 它守的东西不是「能连上」，而是
+# 「带凭据的 POST 在 https URL 上不会被发到明文口」。
+# 反证在 to.tlsmid：若按端口判（443 → TLS），这一格会变 1 ≠ 0 当场红。
+fn notify_pick():
+    let a: HubURL = hub_url_parse("https://h.example:443/x" as Ptr)
+    u("to.tlshttps", yes(hub_notify_url_is_tls(a)), 1)
+    hub_url_free(a)
+    let b: HubURL = hub_url_parse("http://h.example:443/x" as Ptr)
+    u("to.tlsplain", yes(hub_notify_url_is_tls(b)), 0)
+    hub_url_free(b)
+    let c: HubURL = hub_url_parse("h.example:443/x" as Ptr)
+    u("to.tlsnoscheme", yes(hub_notify_url_is_tls(c)), 0)
+    hub_url_free(c)
+    return
+
+fn dead(kid: I32):
+    when kid > 0:
+        let r: Ptr = ptr_calloc(1, 8 as U64)
+        ptr_write_i32(r, 0)
+        proc_wait(kid)
+        ptr_free(r)
+    return
+
+# 取证文件用完就删（rmdir 只在空时成功，顺带自证「只剩这个目录」）
+fn sweep(dir: Ptr):
+    hub_unlink(pjoin(dir, "leaf.pem"))
+    hub_unlink(pjoin(dir, "leaf.key"))
+    hub_unlink(pjoin(dir, "int.pem"))
+    hub_unlink(pjoin(dir, "root.pem"))
+    hub_unlink(pjoin(dir, "srv.log"))
+    hub_unlink(pjoin(dir, "srv2.log"))
+    hub_unlink(pjoin(dir, "ver.txt"))   # 只在失败路径上生成；rmdir 要求目录真的是空的
+    u("to.sweep", proc_run(hub_format("rmdir %s" as Ptr, dir) as Ptr), 0)
+    return

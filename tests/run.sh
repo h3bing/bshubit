@@ -43,9 +43,27 @@ for src in tests/cases/*.bs; do
       # —— 非确定性：印的是地址（ASLR），金标会每次都红
       doc_state_probe2)
         SKIPPED+=("$name (非确定：印地址，ASLR)") ;;
-      # —— 外部依赖：openssl 在不在、版本如何都不由本仓库定
+      # —— 外部依赖：本卷要拿系统 openssl 的 `s_server` 当**对面**，
+      #    也就是拿本仓之外的实现当裁判（自己给自己打分不算数，见 bug.md §39）。
+      #    依赖在不在不由本仓库定，所以它不进 run.sh，单独跑：
+      #      bin/bshost tests/cases/tls_ossl.bs --run
+      #
+      #    曾经把 tls_net_con 也登记在这里 —— 那是**一条死规则**：本分支只在
+      #    「没有金标文件」时才进，而 tls_net_con 有金标，于是它照跑不误（PASS 145→146），
+      #    跳过理由写在 run.sh 里却从未生效。**存在但无效的保护比没有更坏**：
+      #    它让人以为「别的机器上不会假红」。现已改成进门禁并写明理由 ——
+      #    ① 门禁里本来就已有 10 个案硬依赖系统 openssl 与 python3
+      #       （crypto_aes/asn1/bn/chain/host/rsa/sha1/sha2/trust/x509、tls_flight、tls_handshake），
+      #       「缺 openssl 会假红」不是本轮新引入的失效模式；
+      #    ② 它比 tls_ossl 更该进门禁：它覆盖的是**网络域共用传输层**，
+      #       TLS 字节层由 tls_ossl 说话，两张各管一段，缺一张就有一段没人看；
+      #    ③ 它在别人机器上红时**自己解释自己**：to.open 失败会打出 openssl 版本
+      #       与服务端日志（`-cipher ...@SECLEVEL=0` 是 3.x 专有语法，1.1.1 上
+      #       s_server 直接拒绝启动，而症状与「证书不被信」「端口没监听」完全一样）。
+      #    代价要说清：**本机 openssl 不是 3.x 时这一案会红**，那时该修的是环境或该案，
+      #    不是把跳过理由加回来把读数吞掉（这正是 §100 记的那笔账）。
       tls_ossl)
-        SKIPPED+=("$name (外部依赖：系统 openssl)") ;;
+        SKIPPED+=("$name (外部依赖：拿系统 openssl 的 s_server 当对面)") ;;
       *_probe|net_*_realtime|net_*_debug|net_dns_debug*|agent_bench_live|net_udp_raw|net_udp_send)
         SKIPPED+=("$name (探针/活服务)") ;;
       *)

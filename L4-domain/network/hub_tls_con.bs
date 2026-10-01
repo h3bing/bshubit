@@ -1,0 +1,256 @@
+# ================================================================
+# @title: HubTlsCon — HTTPS/TLS 共用客户端传输层
+# @layer: L4-domain/network
+# @category: network
+# @description: 网络域唯一的 TLS 客户端通道：TCP（带超时）+ TLS1.2 握手 + 记录层收发一次封装。
+#   hub_sse / hub_jsonrpc / hub_notify / net_pipe 的 https 分支都走这里（T-NET-01 ②），
+#   不再各自实现一遍 TLS。原语全部取自 L4-domain/crypto 的 hub_hs_*（与 agent 的
+#   transport_https 同源）；本模块补的是「连接生命周期 + 分片发送 + 单条应用数据读取 +
+#   打开失败分档」这四件事，本身不重写任何 TLS 字节逻辑。
+# @related: core.bs, L1-base/hub_header.bs, L4-domain/network/hub_tcp_socket.bs,
+#   L4-domain/crypto/tls_handshake.bs, L4-domain/crypto/tls_record.bs, L4-domain/crypto/hub_trust.bs
+# @ai_keywords: hub, tls, https, 传输层, 握手, 记录层, 网络, L4
+# @usage: c = hub_tls_open(host, port, timeout_ms, trust) → hub_tls_send_all / hub_tls_recv → hub_tls_close
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/network/hub_tcp_socket.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/crypto/tls_consts.bs"
+import "L4-domain/crypto/tls_record.bs"
+import "L4-domain/crypto/tls_handshake.bs"
+
+# ----------------------------------------------------------------
+# 一、错误分档与常量
+# ----------------------------------------------------------------
+# 打开失败的四档，调用方按它决定「换传输层」还是「重试」：
+const HUB_TLS_ERR_ARG = -1   # 参数（host/port/trust 缺）
+const HUB_TLS_ERR_TCP = -2   # TCP 连不上（含 DNS 失败、超时、被拒）
+const HUB_TLS_ERR_HS  = -3   # 握手失败（信任/证书/套件/对端告警）
+const HUB_TLS_ERR_ROW = -4   # 资源不足（句柄或缓冲分配失败）
+
+# 单条记录的明文上限：封装内按它切开逐条密封（hub_hs_seal 判据 10 的上界），
+# 调用方不必知道记录层的这个边界。
+const HUB_TLS_SEND_UNIT = 16384
+
+# 系统 CA bundle：与 L6 transport_https 的 LLM_HTTPS_CA_SYS 同一文件；
+# 域名不同是层界决定的（那一个是 L6 名，这一个供 L4 直接用）。
+const HUB_TLS_CA_SYS: Ptr = "/etc/ssl/certs/ca-certificates.crt"
+
+# ----------------------------------------------------------------
+# 二、进程级单例与布局（确定性：字段大小固定、偏移显式）
+# ----------------------------------------------------------------
+# hs/ring 是 crypto 域的句柄（hub_hs_new/hub_rec_new），trust 由调用方持有（本模块不释放，
+# 不加引用计数 —— 连接生命周期远短于锚的生命周期）。
+# ----------------------------------------------------------------
+let G_TLS_ERR: I32 = 0            # 最近一次 hub_tls_open 的判决：0 = 成功
+let G_TLS_TRUST: Ptr = 0 as Ptr   # 系统锚缓存（成功后只读）
+
+view HubTlsCon:
+    header: HubHeader @ 0    # type = HUB_TLS_CON
+    fd:      I32 @ 32         # 底层 TCP 句柄（-1 = 未连上）
+    err:     I32 @ 36         # 打开失败分档（HUB_TLS_ERR_*；成功为 0）
+    port:    U16 @ 40         # 对端端口
+    hs:      Ptr @ 48         # 握手上下文句柄
+    ring:    Ptr @ 56         # 记录接收器句柄
+    trust:   Ptr @ 64         # 信任锚（调用方持有）
+    host:    Ptr @ 72         # SNI/主机名校验名（本模块托管副本）
+const HUB_TLS_CON_SIZE: I32 = 80
+
+# ----------------------------------------------------------------
+# 三、错误与信任
+# ----------------------------------------------------------------
+# 最近一次 hub_tls_open 的失败分档（只在 hub_tls_open 返回 0 时有意义）。
+fn hub_tls_err() -> I32:
+    return G_TLS_ERR
+
+# 装载系统 CA 到一张新的 trust（一次性，成功后缓存）。
+# 返回 trust 句柄；失败返回 0（分档在 hub_tls_err()）。
+# 与 L6 transport_https 的 llm_https_trust_load 是同一条规则的两种容器：
+# 那一边早晚要改落到本函数上（T-NET-01 ② 的收尾项），本函数是共用实现。
+fn hub_tls_trust_sys() -> Ptr:
+    when G_TLS_TRUST != 0:
+        return G_TLS_TRUST
+    let t: Ptr = hub_trust_new()
+    when t == 0:
+        G_TLS_ERR = HUB_TLS_ERR_ROW
+        return 0 as Ptr
+    let ac: Ptr = ptr_calloc(4, 1)
+    let wc: Ptr = ptr_calloc(4, 1)
+    let rc: I32 = hub_trust_load_file(t, HUB_TLS_CA_SYS, ac, wc)
+    let added: I32 = ptr_read_i32(ac)
+    ptr_free(ac)
+    ptr_free(wc)
+    when rc != 0 || added <= 0:
+        hub_trust_free(t)
+        G_TLS_ERR = HUB_TLS_ERR_HS
+        return 0 as Ptr
+    G_TLS_TRUST = t
+    return t
+
+# ----------------------------------------------------------------
+# 四、生命周期
+# ----------------------------------------------------------------
+# 打开一条 TLS 客户端连接：TCP（带超时）→ 握手 → 就绪，一次做完。
+# host 同时用于 SNI 与主机名校验；port 为对端端口；trust 为锚（可为 hub_tls_trust_sys()）。
+# 成功返回堆上的 HubTlsCon（用完 hub_tls_close，幂等）；失败返回 0，分档在 hub_tls_err()。
+fn hub_tls_open(host: Ptr, port: U16, timeout_ms: I32, trust: Ptr) -> Ptr:
+    return hub_tls_open_addr(host, host, port, timeout_ms, trust)
+
+# 与 hub_tls_open 相同，但 **连的地址与校验的主机名分开**：
+# addr 决定 TCP 去哪，host 决定 SNI 与证书主机名校验。
+# 绝大多数调用方两者同值（转发即可）；要分开的场合是「按名字校验、按地址落地」
+# —— 门禁就是（addr=127.0.0.1，host=www.example.com：连本机拿测试证书，
+# 仍按真实名字校验），以及将来可能的 IP 直连/代理。
+fn hub_tls_open_addr(addr: Ptr, host: Ptr, port: U16, timeout_ms: I32, trust: Ptr) -> Ptr:
+    G_TLS_ERR = 0
+    when addr == 0 || host == 0 || port == 0 as U16 || trust == 0:
+        G_TLS_ERR = HUB_TLS_ERR_ARG
+        return 0 as Ptr
+    let s: HubTCPSocket = hub_tcp_socket_new(addr, port, timeout_ms)
+    when hub_tcp_connect(s) != 0:
+        G_TLS_ERR = HUB_TLS_ERR_TCP
+        return 0 as Ptr
+    let fd: I32 = s.fd
+    # 读/写两道墙都设成同一个超时：连上了但对面一直不吭声，该出错就得出错，
+    # 不能把「对面没话」拖成无限挂起（tls_ossl 的 dial 也是这个形状）。
+    let tv: Ptr = ptr_calloc(16 as U64, 1)
+    when tv == 0:
+        hub_shutdown(fd, 2)
+        hub_sys_close(fd)
+        G_TLS_ERR = HUB_TLS_ERR_ROW
+        return 0 as Ptr
+    ptr_write_i64(tv, (timeout_ms / 1000) as I64)
+    hub_setsockopt(fd, 1, 20, tv, 16)
+    hub_setsockopt(fd, 1, 21, tv, 16)
+    ptr_free(tv)
+    let h: Ptr = hub_hs_new()
+    let ring: Ptr = hub_rec_new()
+    when h == 0 || ring == 0:
+        when h != 0:
+            hub_hs_free(h)
+        when ring != 0:
+            hub_rec_free(ring)
+        hub_shutdown(fd, 2)
+        hub_sys_close(fd)
+        G_TLS_ERR = HUB_TLS_ERR_ROW
+        return 0 as Ptr
+    when hub_hs_begin(h, trust, ptr_time_now(), host, hub_strlen(host)) != 0:
+        hub_hs_free(h)
+        hub_rec_free(ring)
+        hub_shutdown(fd, 2)
+        hub_sys_close(fd)
+        G_TLS_ERR = HUB_TLS_ERR_HS
+        return 0 as Ptr
+    when hub_hs_handshake(h, ring, fd) != 1:
+        hub_hs_free(h)
+        hub_rec_free(ring)
+        hub_shutdown(fd, 2)
+        hub_sys_close(fd)
+        G_TLS_ERR = HUB_TLS_ERR_HS
+        return 0 as Ptr
+    let c: Ptr = ptr_calloc(HUB_TLS_CON_SIZE as U64, 1)
+    let hl: I32 = hub_strlen(host)
+    let hb: Ptr = ptr_calloc((hl + 1) as U64, 1)
+    when c == 0 || hb == 0:
+        when c != 0:
+            ptr_free(c)
+        when hb != 0:
+            ptr_free(hb)
+        hub_hs_free(h)
+        hub_rec_free(ring)
+        hub_shutdown(fd, 2)
+        hub_sys_close(fd)
+        G_TLS_ERR = HUB_TLS_ERR_ROW
+        return 0 as Ptr
+    ptr_memcpy(hb, host, hl as U64)
+    ptr_write_u8(ptr_add(hb, hl), 0 as U8)
+    let v: HubTlsCon
+    v.header = hub_header_create(HUB_TLS_CON, HUB_TLS_CON_SIZE as U32)
+    v.fd = fd
+    v.err = 0
+    v.port = port
+    v.hs = h
+    v.ring = ring
+    v.trust = trust
+    v.host = hb
+    *(c as *HubTlsCon) = v
+    return c
+
+# 关闭：fd 释放 + 握手/收环句柄释放 + host 副本释放 + 句柄本身释放。幂等。
+fn hub_tls_close(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    let v: HubTlsCon = *(c as *HubTlsCon)
+    when v.fd >= 0:
+        hub_shutdown(v.fd, 2)
+        hub_sys_close(v.fd)
+    when v.hs != 0:
+        hub_hs_free(v.hs)
+    when v.ring != 0:
+        hub_rec_free(v.ring)
+    when v.host != 0:
+        ptr_free(v.host)
+    ptr_free(c)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、收发
+# ----------------------------------------------------------------
+# 把一串应用数据完全送出：按记录明文上限切开、逐条密封发送。
+# 返回送出字节数（!= n 就是发送失败，调用方据此报错）。
+fn hub_tls_send_all(c: Ptr, data: Ptr, n: I32) -> I32:
+    when c == 0 || data == 0 || n < 0:
+        return 0
+    let v: HubTlsCon = *(c as *HubTlsCon)
+    when v.fd < 0 || v.hs == 0 || v.ring == 0:
+        return 0
+    let off: I32 = 0
+    loop:
+        when off >= n:
+            break
+        let piece: I32 = n - off
+        when piece > HUB_TLS_SEND_UNIT:
+            piece = HUB_TLS_SEND_UNIT
+        when hub_hs_write(v.hs, v.fd, TLS_CT_APPDATA, ptr_add(data, off), piece) != piece:
+            return off
+        off = off + piece
+    return off
+
+# 读一条应用数据记录：返回明文长度（>0 有数据）。
+# 合约与 hub_hs_read 一致：CR_ERR_END(-88) = 对端收尾；其它负值 = 记录层失败，
+# 细分读 hub_hs_why(v.hs)（HS_WHY_EOF 是「去要字节而线上没有字节」，含超时/断开）。
+fn hub_tls_read(c: Ptr, body: Ptr, cap: I32) -> I32:
+    when c == 0 || body == 0 || cap <= 0:
+        return CR_ERR_ARG
+    let v: HubTlsCon = *(c as *HubTlsCon)
+    when v.fd < 0 || v.hs == 0 || v.ring == 0:
+        return CR_ERR_STATE
+    let slot: Ptr = ptr_calloc(4, 1)
+    when slot == 0:
+        return CR_ERR_ARG
+    let n: I32 = hub_hs_read(v.hs, v.ring, v.fd, slot, body, cap)
+    ptr_free(slot)
+    return n
+
+# 已协商的套件：调用方查证「真的谈成了我要求的密码套件」时用（门禁用）。
+fn hub_tls_suite(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    let v: HubTlsCon = *(c as *HubTlsCon)
+    when v.hs == 0:
+        return 0
+    return hub_hs_suite(v.hs)
+
+# 对端是否已收尾（close_notify 或断开）：供读环在收尾后做收尾判定。
+fn hub_tls_closed(c: Ptr) -> I32:
+    when c == 0:
+        return 1
+    let v: HubTlsCon = *(c as *HubTlsCon)
+    when v.hs == 0:
+        return 1
+    return hub_hs_closed(v.hs)

@@ -9,9 +9,9 @@
 >
 > | 维度 | 数 |
 > |---|---|
-> | 库文件 | 174 个扫描，**174 干净，0 个错误**（那 48 个幻影 API 错已挪进 `network/_unimplemented/` 并在 `scan.sh` 里**显式跳过** —— 见 bug.md §78.17：基线写成「48」会把「别让 48 变大」变成判据，于是真错误不超过 48 就看不见） |
-> | 离线门禁 | **PASS=135 FAIL=0**；诊断质量 `errors.sh` **10/10**（每族都带改法） |
-> | 门禁总量 | `tests/cases/` 172 个案，**139 个有金标并在跑**（`PASS=139 FAIL=0`）；另有 `tests/agent_soak.py`（agent 长跑 RSS 收敛）与 `tests/reject_input_cross.sh`（非法输入：崩溃 vs 拒绝）两张独立门禁 |
+> | 库文件 | 180 个扫描，**180 干净，0 个错误**（那 48 个幻影 API 错已挪进 `network/_unimplemented/` 并在 `scan.sh` 里**显式跳过** —— 见 bug.md §78.17：基线写成「48」会把「别让 48 变大」变成判据，于是真错误不超过 48 就看不见） |
+> | 离线门禁 | **PASS=146 FAIL=0**（2026-10-01 实测）；诊断质量 `errors.sh` **10/10**（每族都带改法） |
+> | 门禁总量 | `tests/cases/` **179 个案**，**146 在跑**（`PASS=146 FAIL=0`）、33 跳过（探针/活服务 + 外部依赖），**欠金标 0**；另有 `tests/agent_soak.py`（agent 长跑 RSS 收敛）、`tests/reject_input_cross.sh`（非法输入：崩溃 vs 拒绝）、`tests/agent_https_roundtrip.sh`（**TLS 联机 13/13 绿**，python ssl 当对面，16 条路径含收尾/跨记录/chunked/不受信证书/握手中途 RST）三张独立门禁 |
 > | 突变脚本 | 13 个（改坏判据必须红，含「按构造量不出来」的诚实记账） |
 > | 交叉验证 | 7 条（C 引导器与 BS 复刻**逐字节一致**）；`sema_cross` 全仓 420 文件 **fail=0**；LSP 走全语料诊断差分门 |
 > | 联机传输 | http **9/9**、https **13/13**（mock，断网可重放） |
@@ -534,6 +534,7 @@ bin/bscc <file.bs> --emit-ast -        # 导出 AST 树（自举语法器交叉�
 bash tests/run.sh                      # 全部门禁用例
 bash tests/errors.sh                   # 诊断信息质量用例（须 10/10）
 bash tests/scan.sh                     # 全库静态扫描基线
+bash tests/name_uniq.sh                # BS 无命名空间：每个文件 import 闭包内顶层函数名不许重名
 bash tests/agent_http_roundtrip.sh     # LLM 传输联机：127.0.0.1 mock 跑 HTTP 往返（需 python3，独立于 run.sh）
 bash tests/agent_https_roundtrip.sh    # LLM 传输联机：同一 mock 走 TLS 1.2（交叉证书 + 真握手 + 记录层）
 bash tests/lexer_cross.sh              # 词法交叉：C 词法器 vs L4-domain/compiler/lexer.bs（逐字节一致）
@@ -812,17 +813,37 @@ const NET_ERR_OK = 0              # 参与 I32 返回值的错误码保持默认
 ## 十、测试与门禁
 
 - **门禁用例**：`tests/cases/<name>.bs` + `tests/expected/<name>.out`（stdout 逐字节相等）才算入 `run.sh`；
-  当前基线 **PASS=135 FAIL=0**（2026-09-28 实测）。全离线不出网；`agent_loop_min` 例外地**真起子进程编译**
+  当前基线 **PASS=146 FAIL=0**（2026-10-01 实测）。全离线不出网；`agent_loop_min` 例外地**真起子进程编译**
   （`bin/bscc`，无网络），期望文件只落判定码、不落诊断正文，故编译器改版不牵连本例。
   §7.2 的全流程走查即门禁 `doc_full_flow.bs`：含磁盘读入/落盘、IR 查询编辑与日志计数、
   持久化回读、以及逐码对号的异常路径。
 - **诊断质量**：`tests/errors.sh` 10/10——报错必须给出改法，不许裸 `type mismatch`。
   这条不是体验问题：诊断文字是模型自我修正的**唯一输入**（§六 核心指标之二）。
-- **全库扫描**：`tests/scan.sh` 基线不增长——实测 **`total_errors=0`**、`files=clean=174`（`files`/`clean` 随新增文件同步增长，判据是**错误总数 = 0**）。
+- **全库扫描**：`tests/scan.sh` 基线不增长——实测 **`total_errors=0`**、`files=clean=180`（`files`/`clean` 随新增文件同步增长，判据是**错误总数 = 0**）。
   那 48 个幻影 API 错（`fe_*` 有限域 / `cryp_*` / `gcm_ghash`，两个文件共 1,179 行，**无任何模块 import**）
   已挪进 `L4-domain/network/_unimplemented/`，由 `scan.sh` 显式跳过并在那一层的 README 里写明补齐条件；
   **理由是判据不能被一个能力缺口写成基线**（bug.md §78.17）。
   扫描目录含 `L6-app`。
+- **顶层函数重名**：`tests/name_uniq.sh`，判据是**每个文件的 import 闭包内，同一顶层函数名
+  只能被一个文件声明**——BS 没有命名空间，闭包里出现两个同名声明时后者遮蔽前者，
+  于是类型不同的同名函数会在**我没碰过的调用点**报类型错（bug.md §101：这一类红过 10 个用例）。
+  不是「全库不许重名」（各用例各写各的 `c1`/`b2i` 是常态，全库重名几百处），
+  而「同一闭包里不许有两个声明」——遮蔽只在这时候才发生。
+  另：**新加一个模块后要重跑全量扫描**，只 `--check` 自己改过的文件不够（§101 我漏了这一步）。
+- **TLS 判据分三张、读数各不相同，别混成一句「TLS 已验」**：
+  - `tests/cases/tls_net_con.bs`（**进门禁**，25 格）—— 考网络域共用传输层：真握手、
+    **协商出的套件号**（不是「没报错」）、状态行逐字节（明文连 TLS 口解不出状态码）、
+    收尾自己会到、失败分档，外加「带凭据的 POST 在 https URL 上不落明文口」的纯判定；
+  - `tests/cases/tls_ossl.bs`（**不进 run.sh**，外部依赖）—— 拿系统 openssl 的 `s_server` 当对面，
+    **当前 6 格红**（收尾三簇：序号差一 / 对端收尾后回 0 而非 `CR_ERR_END` / 收尾后写记录 -82），
+    另它自己声明 32 条判线而实跑 31 条。账在 `plans/gap_todo.bs` T-NET-10；
+  - `bash tests/agent_https_roundtrip.sh`（**13/13 绿**，独立于 run.sh）—— python ssl 当对面，
+    16 条路径**含收尾**（close_notify）、跨记录大包、chunked、不受信证书、握手中途 RST。
+  - 由第二条与第三条可得：**「字节层有红判据」这个折扣只落在 `tls_ossl` 那一格的期望值上**，
+    不是整个 TLS 栈 —— 打折之前先问「同一件事有没有第二张更宽的判据、它说什么」。
+  - `tls_net_con` 依赖系统 openssl **3.x**（`-cipher ...@SECLEVEL=0` 是 3.x 专有语法）。
+    本机不是 3.x 时这一案会红，且它**红时会自曝原因**：打出 openssl 版本与 `s_server` 日志。
+    门禁里另有 10 个案同样硬依赖系统 openssl 与 python3，所以这不是本轮新引入的失效模式。
 - **LLM 传输联机**：`tests/agent_http_roundtrip.sh`（127.0.0.1 mock，不进 `run.sh`——门禁必须断网可重放）：
   读环、tool_calls 回填、非 2xx、端口未监听，以及**掐流两档**（对面 RST 掐在第一个字节之前 /
   声明长度之前）——后两档的读数与 https 门禁的 `s12`/`s13` **逐格相同**，
@@ -1074,9 +1095,10 @@ fn jsonl_encode(model: Ptr) -> HubSlice:
 
 | 维度 | 实测 | 怎么复算 |
 |---|---|---|
-| 库文件（扫描口径） | **185 个，185 干净，0 个错误** | `bash tests/scan.sh` |
+| 库文件（扫描口径） | **180 个，180 干净，0 个错误** | `bash tests/scan.sh` |
+| 顶层函数重名（BS 无命名空间） | **466 个文件、闭包内重名 0 处** | `bash tests/name_uniq.sh` |
 | 那 48 个幻影 API 错去哪了 | `network/hub_ssh_crypto.bs` + `hub_ssh_proto.bs`（1,179 行，引用 13 个全项目不存在的 API，**无任何模块 import**，而 `hub_ssh.bs` 不需要它们）已挪进 **`L4-domain/network/_unimplemented/`**，`scan.sh` 显式跳过。**基线因此从 48 变成 0** —— 判据从「别让 48 变大」回到「一个都不许有」 | `tests/scan.sh` 的跳过分支 + 那一层的 README（bug.md §78.17） |
-| 离线门禁 | **PASS=139 FAIL=0**；`errors.sh` **10/0** | `bash tests/run.sh` / `errors.sh` |
+| 离线门禁 | **PASS=146 FAIL=0**；`errors.sh` **10/0** | `bash tests/run.sh` / `errors.sh` |
 | **未进门禁的案** | `tests/cases/` 共 172 个案，**139 个有金标并在跑**；`run.sh` 报出 `SKIPPED=33（探针/活服务，**欠金标 0**）` | `bash tests/run.sh \| tail -3` |
 | **交付的 agent（`bin/bsagent`）** | ACP JSON-RPC 的 stdio 宿主。方法集 `initialize` / `session/new` / `session/prompt` / `session/cancel` / `session/permission` / `session/close` / `ui/event`。LLM 接线走命令行或 `bsagent.json`（`model` + `transport`(http/https) + `host`/`port`/`path`/`auth`）；没配时 `session/prompt` 如实回 -104，不假装能答。**`--ckb-scan <仓库根>`** 在盘上没有索引时现扫一棵库树建一份（`api_lookup`/`api_detail` 靠它：扫 `L1-base` 得 177 单元 / 42 KB） | `bin/bsagent --help` |
 | **agent 长跑门禁** | 真驱动 `bin/bsagent` 的 stdio 循环跑 N 轮，采 `/proc/<pid>/status` 判 RSS 收敛。**它第一次跑就报红**并抓到一个必挂缺陷（宿主 arena 循环体不复位，2000 轮 3 MB→36 MB 单调爬升）；修后 2000 轮 RSS 恒定 2320 kB。判据以**总漂移**为主（泄漏的特征是「一直涨」不是「涨得多」） | `python3 tests/agent_soak.py [轮数]` |

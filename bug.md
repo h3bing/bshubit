@@ -8662,6 +8662,91 @@ AAD 里 seq 在前且长度取**明文**长度）/ `hub_hs_open`（:658）、
 ⑤ **给「表构造」配一张逐项对照的探针** —— `deflate_roundtrip` 案的 `rfcb/rfce`
 与 `lt.bs` 探针都是这个用途，⑤⑦ 都是靠它们抓到的。
 
+### 100 网络域的 TLS 是「有参数、无实现」，而且跳过的对拍门禁一直是红的（2026-10-01）
+
+**触发**：修 T-NET-01 时要动 `hub_http_connect(host, port, use_tls)`，读出来发现
+`use_tls` **被完全忽略**：函数体只有 `net_connect_tcp`，参数从没进过任何判断。
+调用方里 `net_pipe.bs:340` 真的传了 `tls == 1`，即**以为开了 TLS、实际连的是明文**。
+
+**这是比 SSE 那条更隐蔽的一种**。SSE 是「https:// 被当成 http://」，一眼能看出来；
+这里是**接口签名承诺了 TLS，实现悄悄没做，而唯一的调用方还在传 true** ——
+读调用方代码只会看到「TLS 已启用」，读实现代码才会发现它没被消费。两边都不报错。
+
+**顺带拆穿一件既存的事**：`tls_ossl` 门禁（TLS 栈唯一的独立对拍考卷）**一直是红的**，
+6 格失败：`to.txseq` / `to.txseq2`（序号读数差一）/ `to.eof` / `to.eofwhy` /
+`to.alert`（对端已收尾后写记录 -82）+ 判线数 31≠32。
+用 `git stash` 在会话开始的 HEAD 上复跑，**同样 6 格、同样单元** ——
+所以它不是我这轮改坏的，是先前就红着，且因为 run.sh 把它登记成
+「外部依赖：系统 openssl」而**从未进过门禁**（142/145 的 PASS 里没有它）。
+
+这与 §95.5 第 4 条同族，但更难受一层：**跳过它的理由（依赖不在）是对的，
+于是没人会去问「它在本机上到底过不过」**。依赖在不在与判据本身红不红是两件事，
+前者的结论不该吞掉后者的读数。
+
+**本轮做了什么**：
+1. 抽出共用传输层 `L4-domain/network/hub_tls_con.bs`（open/send_all/recv/close，
+   原语取 crypto 域的 `hub_hs_*`，与 agent 的 transport_https 同源）；
+2. `hub_tls_recv_http` 按 Content-Length 收齐即止（https 端点默认 keep-alive，
+   死等 EOF 只会撞超时拿回半条响应，而半条响应在解析器眼里与「对面就是那么短」一样）；
+3. `hub_http` 的 send 拆出 secure 通道（明文/TLS 共用同一对 build/parse）；
+4. `hub_notify` 按 **scheme** 选通道，`https://` 装不上系统锚就**明确拒接**，
+   不降级成明文继续发凭据。
+
+**新门禁 `tls_net_con`（25 格，openssl 对拍 + 纯判定）**，判据力逐条反向注入验过：
+| 注入 | 读数 |
+|---|---|
+| open 跳过握手 | 红 6 格（open/err/suite/send/read/status） |
+| begin 传空主机名（不校验证书名） | 握手链整条红 |
+| 分档张冠李戴（参数错报 TCP） | 精确红 `to.badarg` |
+| `hub_notify_url_is_tls` 改成按端口判 | 精确红 `to.tlsplain` + `to.tlsnoscheme` |
+
+第三条与第四条是这份判据的关键：它们证明「不同坏法给不同码」与「按 scheme 而非按端口」
+不是写在注释里的主张。**一个把 `hub_http_send` 整个删掉、返回明文 fd 的实现同样能过前 19 格**
+——只有 HTTP 层那三格与 scheme 判定那三格会红。
+
+**留下的**：SSE / JSON-RPC / net_pipe 三条路仍拿裸 fd 收发，要接 TLS 必须改成持有
+HubTlsCon 的形状（`hub_http_connect` 的 `use_tls` 注释已写明这一点，不是待办而是现状说明）。
+
+### 101 我给新函数起名撞了旧名：8 个我没碰过的用例红在我改的文件之外（2026-10-01）
+
+**触发**：为共用 TLS 传输层写 `hub_tls_recv(c: Ptr, body: Ptr, cap: I32) -> I32`
+（读一条 TLS 应用数据记录）。自认为合理、也与自己新写的三个文件自洽。
+
+**全量门禁立刻红了 10 个**：`pipe_stepA..D`、`pipe_flow_test`、`net_pipe_registry`、
+`probe_av3`、`agent_four_verbs`、`agent_ui_event`、`agent_ui_show`。
+
+**真因**：`L4-domain/crypto/tls_session_ops.bs:93` 早就有 `hub_tls_recv(s: HubTlsSession, ...)`。
+**BS 没有命名空间** —— 只要一个文件的 import 闭包里同时含这两个声明，后一个把前一个遮掉，
+于是 `hub_smtp.bs:77` 那句 `hub_tls_recv(hub_tls_conn as HubTlsSession, tmp, 1)`
+按遮蔽后的签名（`Ptr` 首参）判类型，报「类型不匹配」。
+
+**这一格最难受的地方不在撞名本身，在它的暴露方式**：
+1. **我改的三个文件全部编译通过**（它们的闭包里不含 `tls_session_ops`），`--check` 一路绿；
+2. **红的是 8 个我一行没碰的旧用例**，报错信息指到 `hub_smtp.bs`（我也没碰）；
+3. 也就是说，「自洽」与「通过」之间隔着一个我看不见的 import 闭包 —— 
+   **新函数的正确性不取决于它自己编译过，只取决于有没有别的文件同时 import 了两边**。
+
+**守则本来就在，我漏了执行**：`tests/scan.sh` 逐文件 `--check` 库文件，
+`hub_smtp.bs --check` 本来就会红（本轮读数 files=178 clean=178）。
+我本轮只 `--check` 了自己改过的文件（`hub_http.bs`、`hub_notify.bs`、`gap_todo.bs`）
+就开工了 —— **新加一个模块，就该重跑全量扫描，而不是只查自己那几个**。
+全量门禁替我把这条抓了回来，但那是门禁在兜我的漏，不是流程在管事。
+
+**补一条一秒的机检** `tests/name_uniq.sh`：
+- 判据形状要写准：**不是**「全库不许有重名」（各用例各写各的 `c1`/`b2i`/`args` 是常态，
+  全库重名几百处），而是**「每个文件的 import 闭包内，同一顶层函数名只能被一个文件声明」** ——
+  因为遮蔽只在这时候才发生；
+- 现读数 `files=466 closures_with_dup=0 dup_pairs=0`（干净，所以当得了门禁）；
+- 反向注入验过判据力：把名字改回撞名，一秒内点名 **26 个受影响文件**与冲突双方
+  （`tls_session_ops.bs:93` vs `hub_tls_con.bs:227`），退 1；还原后退 0。
+- 它比 scan.sh 强的地方不是「能抓到」（scan.sh 也能），而是**指名双方与全部受影响文件**，
+  且覆盖 `tests/cases`（scan.sh 不扫用例）。
+
+**顺手纠正一条自己的说法**：本轮我曾说「net_pipe 传了 `tls == 1` 而 `use_tls` 没被消费，
+是接口签名承诺了 TLS」——这句话本身没错，但它的**发现路径**要写清楚：
+不是读到 `hub_tls_recv` 撞名才想起 `use_tls`，而是**先**读出 `use_tls` 没进函数体，
+**后**才在实现里给它选新名字、才撞上。顺序反过来就成了「为了解释撞名而回头找 bug」。
+
 ### 96 `for`/`while` 段错误：**旧诊断是错的**，真因在错误上报路径（2026-09-30）
 
 **症状**：源码里出现 `for` 或 `while`，`bin/bshost` **段错误 rc=139**，
