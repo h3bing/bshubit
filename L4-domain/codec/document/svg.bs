@@ -1,5 +1,5 @@
 # ================================================================
-# @title: SVG 最小子集解析+渲染
+# @title: SVG 最小子集解析+渲染+编解码
 # @layer: codec/document
 # @category: codec
 # @description: 轻量自写扫描器解析 SVG 最小子集：g/rect/circle/ellipse/line/
@@ -11,19 +11,30 @@
 #   全部形状归一化 HubGPath → gfx_fill_path / gfx_stroke_path；fill-rule 属性
 #   映射到 gfx 上下文。入口 svg_render(img, c, src, len) -> 0 / -1 致命语法错
 #   / -2 未支持特性（未支持元素跳过不中断，致命语法错返 -1）。
+#   编解码层（T-REN-02）：svg_decode(src, n) -> HubIrModel 信封为文本入 IR——
+#   元素落成 MAP{#name + 属性（值带 SVG_TAG_ATTR 标签）+ 子元素（同名并入 SEQ）}，
+#   几何/样式/transform 属性文本原样入 IR（= 绘制原语化，供本体经 IR 复现绘制）；
+#   svg_encode(hub) -> HubSlice 反向写回（根 MAP 形状自检，不符回空切片）；
+#   svg_render_ir(img, c, model) 直接读 IR 属性喂给 svg_apply/svg_build（与文本
+#   路径同一解释源），未知元素整棵子树跳过（同 svg_skip_unknown）；doc_pipe 格式
+#   表挂 svg 行（见 L5-pipe/doc_pipe.bs）。
 #   （注意：相对 plans/calm-heath-falcon.md §h 草稿签名 svg_render(ctx, src,
 #   len)：HubCtx 视图无目标图像格、gfx 管线按函数传图，落地为
 #   svg_render(img, c, src, len)，语义不变。polyline 按开放折线构建：fill
 #   依 SVG 规范本应隐式闭合，一期不做，stroke 语义精确。）
-# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/media/hub_image.bs,
-#   L4-domain/media/hub_color.bs, L4-domain/media/hub_gpath.bs,
-#   L4-domain/media/hub_gfx.bs
-# @ai_keywords: hub, svg, 渲染, path, 定点, gfx
-# @usage: svg_render(img, ctx, src, len)
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs,
+#   L2-structure/hub_ir.bs, L4-domain/codec/codec_registry.bs,
+#   L4-domain/media/hub_image.bs, L4-domain/media/hub_color.bs,
+#   L4-domain/media/hub_gpath.bs, L4-domain/media/hub_gfx.bs
+# @ai_keywords: hub, svg, 渲染, path, 定点, gfx, ir, 编解码
+# @usage: svg_render(img, ctx, src, len) / svg_decode(src, n) / svg_encode(m)
 # @complexity: high
 # ================================================================
 import "core.bs"
 import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
 import "L4-domain/media/hub_image.bs"
 import "L4-domain/media/hub_color.bs"
 import "L4-domain/media/hub_gpath.bs"
@@ -1486,3 +1497,420 @@ fn svg_render(img: HubImage, c: HubCtx, src: Ptr, len: I32) -> I32:
         when st.err != 0:
             return st.err
     return 0
+
+# -------------------------------------------------------------------
+# 编解码层（T-REN-02）：SVG ⇄ IR 双向 + IR 直驱光栅化
+# -------------------------------------------------------------------
+# 元素树 IR 形状与 xml/html 同构：元素 = MAP，#name = 标签名（文本），
+# 属性值 = 带 SVG_TAG_ATTR 标签的文本节点，子元素 = 同名并入 SEQ 的 MAP/SEQ。
+# 属性值**原样**入 IR：svg 渲染子集本身不解实体，两侧都原样即往返逐字节恒等；
+# 特殊字符只要语法可解析（svg_read_attr 读到引号才停），往返同样恒等。
+# svg_decode：根元素必须为 <svg>（与 svg_render 同一文法契约），其余回 null。
+# svg_encode：自校验根 kind（非 MAP 根回空切片，hub.md 退化规则）；子元素缺
+# #name 时整段跳过不输出垃圾。
+# svg_render_ir：IR 直读属性文本喂给 svg_apply/svg_build —— 与文本路径共用同
+# 一解释源，避免把 svg_attrs 的样式/几何解释重写一遍；未知元素整棵子树跳过
+# （同 svg_skip_unknown）。像素输出与 svg_render 逐字节一致（见 svg_codec 门禁）。
+
+const SVG_TAG_ATTR: U16 = 1
+
+# 复制定长段为 NUL 结尾堆串（属性/名字进 IR 后源缓冲即不再扫码，必须自持）
+fn svgc_dup(p: Ptr, l: I32) -> Ptr:
+    let b: Ptr = ptr_calloc((l + 1) as U64, 1)
+    ptr_memcpy(b, p, l as U64)
+    return b
+
+# MAP 的 PAIR 子代按键取值句柄（镜像 xml 的 x_find_child）
+fn svgc_find_child(a: Ptr, h: U64, key: Ptr) -> U64:
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pair: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            when hub_str_eq(ir_text_of(a, ir_child_at(a, pair, 0)), key):
+                return ir_child_at(a, pair, 1)
+        i = i + 1
+    return 0 as U64
+
+# 追加键值：同名单值转 SEQ 收集（镜像 xml 的 x_put_child）
+fn svgc_put_child(a: Ptr, h: U64, key: Ptr, value: U64):
+    let exist: U64 = svgc_find_child(a, h, key)
+    when exist == 0 as U64:
+        let p0: U64 = ir_pair(a, key, value)
+        ir_append_child(a, h, p0)
+        return
+    when ir_kind(a, exist) == IR_KIND_SEQ:
+        ir_append_child(a, exist, value)
+        return
+    let seq: U64 = ir_seq(a)
+    ir_append_child(a, seq, exist)
+    ir_append_child(a, seq, value)
+    let p1: U64 = ir_pair(a, key, seq)
+    ir_append_child(a, h, p1)
+
+# 解码一个元素（st 已定位到名字起点）：落 #name + 属性(TAGGED) + 子元素
+fn svgc_elem(a: Ptr, st: SvgScan, nm: Ptr, nl: I32) -> U64:
+    let h: U64 = ir_map(a)
+    let pn: U64 = ir_pair(a, "#name", ir_text(a, svgc_dup(nm, nl)))
+    ir_append_child(a, h, pn)
+    loop:
+        let r: I32 = svg_read_attr(st)
+        when r == 0:
+            st.sclose = 0
+            break
+        when r == 2:
+            st.sclose = 1
+            break
+        when r < 0:
+            st.err = SVG_ERR_SYNTAX
+            return 0 as U64
+        let vh: U64 = ir_text(a, svgc_dup(st.av_p, st.av_l))
+        ir_set_tag(a, vh, SVG_TAG_ATTR)
+        let pa: U64 = ir_pair(a, svgc_dup(st.ak_p, st.ak_l), vh)
+        ir_append_child(a, h, pa)
+    when st.sclose == 0:
+        svgc_children(a, st, nm, nl, h)
+        when st.err != 0:
+            return 0 as U64
+    return h
+
+# 子元素循环（镜像 svg_children：注释/PI/<! 跳过；闭合标签校验；其余为元素）
+fn svgc_children(a: Ptr, st: SvgScan, close: Ptr, closel: I32, parent: U64) -> I32:
+    loop:
+        svg_skip_ws(st)
+        when st.pos >= st.len:
+            st.err = SVG_ERR_SYNTAX
+            return st.err
+        let ch: I32 = svg_byte(st.src, st.pos)
+        when ch != SVG_CH_LT:
+            st.pos = st.pos + 1
+            continue
+        when svg_peq_at(st, "<!--"):
+            svg_skip_comment(st)
+            continue
+        when svg_peq_at(st, "<?"):
+            svg_skip_until(st, 63, 62)
+            continue
+        when svg_peq_at(st, "<!"):
+            svg_skip_to_gt(st)
+            continue
+        when st.pos + 1 < st.len && svg_byte(st.src, st.pos + 1) == SVG_CH_SLASH:
+            st.pos = st.pos + 2
+            let nm: Ptr = svg_read_name(st)
+            when svg_peq2(nm, st.nm_l, close, closel) == 0:
+                st.err = SVG_ERR_SYNTAX
+                return st.err
+            svg_skip_ws(st)
+            when st.pos >= st.len || svg_byte(st.src, st.pos) != SVG_CH_GT:
+                st.err = SVG_ERR_SYNTAX
+                return st.err
+            st.pos = st.pos + 1
+            return st.err
+        st.pos = st.pos + 1
+        let en: Ptr = svg_read_name(st)
+        when st.nm_l == 0:
+            st.err = SVG_ERR_SYNTAX
+            return st.err
+        let child: U64 = svgc_elem(a, st, en, st.nm_l)
+        when st.err != 0:
+            return st.err
+        svgc_put_child(a, parent, svgc_dup(en, st.nm_l), child)
+
+# 解码入口：前导处理与 svg_render 同款；根必须为 <svg>；失败回 null
+fn svg_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 || n <= 0:
+        return 0 as Ptr
+    let st: SvgScan
+    st.src = data
+    st.pos = 0
+    st.len = n
+    st.err = 0
+    st.sclose = 0
+    st.nm_l = 0
+    st.ak_p = null
+    st.av_p = null
+    loop:
+        svg_skip_ws(st)
+        when st.pos >= st.len:
+            break
+        when svg_peq_at(st, "<?"):
+            svg_skip_until(st, 63, 62)
+            continue
+        when svg_peq_at(st, "<!--"):
+            svg_skip_comment(st)
+            continue
+        when svg_peq_at(st, "<!"):
+            svg_skip_to_gt(st)
+            continue
+        break
+    when st.pos >= st.len:
+        return 0 as Ptr
+    when svg_byte(st.src, st.pos) != SVG_CH_LT:
+        return 0 as Ptr
+    st.pos = st.pos + 1
+    let root: Ptr = svg_read_name(st)
+    when svg_peq(root, st.nm_l, "svg") == 0:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let rh: U64 = svgc_elem(a, st, root, st.nm_l)
+    when st.err != 0 || rh == 0 as U64:
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, rh)
+    return ir_model_create(a)
+
+# -------------------------------------------------------------------
+# 编码：IR 元素树 → SVG 文本
+# -------------------------------------------------------------------
+
+# 追加整段文本（逐字节写）
+fn svgc_puts(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 值节点：MAP → 元素；SEQ → 逐项；TEXT/其余 → 原样文本
+fn svgc_enc_value(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        svgc_enc_element(out, a, h)
+        return
+    when k == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            svgc_enc_value(out, a, ir_child_at(a, h, i))
+            i = i + 1
+        return
+    when k == IR_KIND_TEXT:
+        svgc_puts(out, ir_text_of(a, h))
+
+# 元素：<name k="v"...> 子元素 </name>；属性值原样写（解码侧同读原样，往返恒等）
+fn svgc_enc_element(out: HubSlice, a: Ptr, h: U64):
+    let nv: U64 = ir_map_find(a, h, "#name")
+    when nv == 0 as U64:
+        return
+    when ir_kind(a, nv) != IR_KIND_TEXT:
+        return
+    let nm: Ptr = ir_text_of(a, nv)
+    slice_wbyte(out, 60)
+    svgc_puts(out, nm)
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pr) == IR_KIND_PAIR:
+            let vv: U64 = ir_child_at(a, pr, 1)
+            when ir_tag(a, vv) == SVG_TAG_ATTR:
+                slice_wbyte(out, 32)
+                svgc_puts(out, ir_text_of(a, ir_child_at(a, pr, 0)))
+                slice_wbyte(out, 61)
+                slice_wbyte(out, 34)
+                svgc_puts(out, ir_text_of(a, vv))
+                slice_wbyte(out, 34)
+        i = i + 1
+    slice_wbyte(out, 62)
+    let j: I32 = 0
+    loop:
+        when j >= n:
+            break
+        let pj: U64 = ir_child_at(a, h, j)
+        when ir_kind(a, pj) == IR_KIND_PAIR:
+            let kj: Ptr = ir_text_of(a, ir_child_at(a, pj, 0))
+            let vj: U64 = ir_child_at(a, pj, 1)
+            when ir_tag(a, vj) != SVG_TAG_ATTR && hub_str_eq(kj, "#name") == false:
+                svgc_enc_value(out, a, vj)
+        j = j + 1
+    slice_wbyte(out, 60)
+    slice_wbyte(out, 47)
+    svgc_puts(out, nm)
+    slice_wbyte(out, 62)
+
+# 编码入口：根 kind 自检，非 MAP 根回空切片（非崩溃）
+fn svg_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) == HUB_IR_MODEL:
+        let a: Ptr = ir_model_arena(hub)
+        let r: U64 = ir_model_root(hub)
+        when ir_kind(a, r) == IR_KIND_MAP:
+            svgc_enc_element(out, a, r)
+    return out
+
+# -------------------------------------------------------------------
+# IR 直驱光栅化：同一元素树经 IR 复现绘制（解析一次、两路消费）
+# -------------------------------------------------------------------
+
+# 名字 → 元素种类；未知元素回 -1（整棵子树跳过）
+fn svgc_kind(nm: Ptr) -> I32:
+    when hub_str_eq(nm, "svg"):
+        return SVG_KIND_G
+    when hub_str_eq(nm, "g"):
+        return SVG_KIND_G
+    when hub_str_eq(nm, "rect"):
+        return SVG_KIND_RECT
+    when hub_str_eq(nm, "circle"):
+        return SVG_KIND_CIRCLE
+    when hub_str_eq(nm, "ellipse"):
+        return SVG_KIND_ELLIPSE
+    when hub_str_eq(nm, "line"):
+        return SVG_KIND_LINE
+    when hub_str_eq(nm, "polyline"):
+        return SVG_KIND_POLYLINE
+    when hub_str_eq(nm, "polygon"):
+        return SVG_KIND_POLYGON
+    when hub_str_eq(nm, "path"):
+        return SVG_KIND_PATH
+    return 0 - 1
+
+# 递归一元素：IR 属性直喂 svg_apply；样式/变换继承走子样式拷贝（同容器/形状路径）
+fn svgc_irdraw(img: HubImage, c: HubCtx, a: Ptr, h: U64, pstl: SvgStyle, ptf: SvgTf) -> I32:
+    let nv: U64 = ir_map_find(a, h, "#name")
+    when nv == 0 as U64:
+        return SVG_ERR_SYNTAX
+    when ir_kind(a, nv) != IR_KIND_TEXT:
+        return SVG_ERR_SYNTAX
+    let kind: I32 = svgc_kind(ir_text_of(a, nv))
+    when kind < 0:
+        return 0
+    let cs: SvgStyle
+    cs.f_set = pstl.f_set
+    cs.f_al = pstl.f_al
+    cs.f.r = pstl.f.r
+    cs.f.g = pstl.f.g
+    cs.f.b = pstl.f.b
+    cs.f.a = pstl.f.a
+    cs.s_set = pstl.s_set
+    cs.s_al = pstl.s_al
+    cs.s.r = pstl.s.r
+    cs.s.g = pstl.s.g
+    cs.s.b = pstl.s.b
+    cs.s.a = pstl.s.a
+    cs.sw_px = pstl.sw_px
+    cs.opa = pstl.opa
+    cs.rule = pstl.rule
+    let ct: SvgTf
+    ct.tx = ptf.tx
+    ct.ty = ptf.ty
+    ct.sx = ptf.sx
+    ct.sy = ptf.sy
+    let e: SvgElem
+    ptr_memset(e as Ptr, 0, SVG_ELEM_SIZE as U64)
+    let st: SvgScan
+    st.src = 0 as Ptr
+    st.pos = 0
+    st.len = 0
+    st.err = 0
+    st.sclose = 0
+    st.nm_l = 0
+    st.ak_p = null
+    st.ak_l = 0
+    st.av_p = null
+    st.av_l = 0
+    # 属性：IR 文本直读（与 svg_attrs 经 span 读到的是同一段字面）
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pr) == IR_KIND_PAIR:
+            let kk: U64 = ir_child_at(a, pr, 0)
+            let vv: U64 = ir_child_at(a, pr, 1)
+            when ir_tag(a, vv) == SVG_TAG_ATTR:
+                st.ak_p = ir_text_of(a, kk)
+                st.ak_l = hub_strlen(st.ak_p)
+                st.av_p = ir_text_of(a, vv)
+                st.av_l = hub_strlen(st.av_p)
+                svg_apply(st, kind, cs, ct, e)
+                when st.err != 0:
+                    return st.err
+        i = i + 1
+    when kind != SVG_KIND_G:
+        svg_build(img, c, st, kind, cs, ct, e)
+        when st.err != 0:
+            return st.err
+    # 子元素递归（非属性对：#name 与子元素对）
+    let j: I32 = 0
+    loop:
+        when j >= n:
+            break
+        let pj: U64 = ir_child_at(a, h, j)
+        when ir_kind(a, pj) == IR_KIND_PAIR:
+            let kj: U64 = ir_child_at(a, pj, 0)
+            let vj: U64 = ir_child_at(a, pj, 1)
+            when hub_str_eq(ir_text_of(a, kj), "#name") == false && ir_tag(a, vj) != SVG_TAG_ATTR:
+                let ck: U8 = ir_kind(a, vj)
+                when ck == IR_KIND_MAP:
+                    let rc: I32 = svgc_irdraw(img, c, a, vj, cs, ct)
+                    when rc != 0:
+                        return rc
+                when ck == IR_KIND_SEQ:
+                    let m: I32 = ir_child_count(a, vj) as I32
+                    let k2: I32 = 0
+                    loop:
+                        when k2 >= m:
+                            break
+                        let item: U64 = ir_child_at(a, vj, k2)
+                        when ir_kind(a, item) == IR_KIND_MAP:
+                            let rc2: I32 = svgc_irdraw(img, c, a, item, cs, ct)
+                            when rc2 != 0:
+                                return rc2
+                        k2 = k2 + 1
+        j = j + 1
+    return 0
+
+# IR 直驱光栅化入口：自检信封与根；根须为 <svg>；样式/变换默认与 svg_render 同款
+fn svg_render_ir(img: HubImage, c: HubCtx, model: Ptr) -> I32:
+    when model == 0:
+        return SVG_ERR_SYNTAX
+    when *(model as *U16) != HUB_IR_MODEL:
+        return SVG_ERR_SYNTAX
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return SVG_ERR_SYNTAX
+    let rn: U64 = ir_map_find(a, root, "#name")
+    when rn == 0 as U64 || ir_kind(a, rn) != IR_KIND_TEXT:
+        return SVG_ERR_SYNTAX
+    when hub_str_eq(ir_text_of(a, rn), "svg") == false:
+        return SVG_ERR_SYNTAX
+    let rs: SvgStyle
+    rs.f_set = 1
+    rs.f_al = 255
+    rs.f.r = 0 as U8
+    rs.f.g = 0 as U8
+    rs.f.b = 0 as U8
+    rs.f.a = 255 as U8
+    rs.s_set = 0
+    rs.s_al = 0
+    rs.s.r = 0 as U8
+    rs.s.g = 0 as U8
+    rs.s.b = 0 as U8
+    rs.s.a = 0 as U8
+    rs.sw_px = 1
+    rs.opa = 255
+    rs.rule = 0
+    let rt: SvgTf
+    rt.tx = 0
+    rt.ty = 0
+    rt.sx = SVG_ONE
+    rt.sy = SVG_ONE
+    return svgc_irdraw(img, c, a, root, rs, rt)
+
+# -------------------------------------------------------------------
+# 编解码器工厂（形状与兄弟 codec 同构；doc_pipe 走 G_DOC_OPS 表格行）
+# -------------------------------------------------------------------
+fn svg_codec() -> Codec:
+    return codec_create("svg", "svg", "svg", svg_decode, svg_encode)

@@ -10993,3 +10993,65 @@ ch=1 灰度编出去，产物是缺 PLTE 的错图（解不回来且不报错）
 - 色型 0（灰度）本就直读、不收也早已收 —— 本轮没动它，tRNS 例外（见上）；
 - 子字节位深（1/2/4-bit 调色板）仍拒：与既有 IHDR 位深==8 闸一致，缺口文本
   没要求，不做超范围收口，`pal_depth4` 把「仍拒」钉成了显式判据。
+
+### 106 T-REN-02：SVG 只有「文本→位图」一个入口 —— 补 codec 对与 IR 直驱光栅（2026-10-07）
+
+**缺口**：`svg.bs` 那 1488 行里已有一个真光栅器（`svg_render` → hub_gfx
+`gfx_fill_path`/`gfx_stroke_path`），但它**只吃源文本**，与体系里其余编解码器
+「IR 是唯一通货」（hub.md 第七章之二）的形状不同：① 没有 `svg_decode`/`svg_encode`
+一对 codec；② 没挂 `doc_pipe` 的 `G_DOC_OPS` 格式表；③ 全文零 `ir_arena` 引用、
+无 IR 侧光栅入口。这是本表**唯一一条「已有能力缺接线」**的项 —— 它看起来
+「已经做完了」，所以最容易被漏掉。
+
+**修实**（`L4-domain/codec/document/svg.bs` + `L5-pipe/doc_pipe.bs`）：
+- `svg_decode(src, n)`：文本 → `HubIrModel` 信封。元素落成 MAP，形状与 xml/html
+  同构 —— `#name` = 标签名（文本），属性值 = 带 `SVG_TAG_ATTR(1)` 标签的文本节点，
+  子元素同名按 xml 的 `x_put_child` 约定并入 SEQ；几何/样式/transform 属性**文本
+  原样**入 IR（= 把 SVG 元素落成可复现绘制的内部原语）。前导（注释/PI/`<!`）与
+  `svg_render` 同款，根元素必须为 `<svg>`（与光栅器同一文法契约），其余回 null。
+- `svg_encode(hub)`：IR → SVG 文本，反向写回。根 kind 自检 —— 非 MAP 根回**空
+  切片**（hub.md 退化规则，非崩溃）；属性值原样写（解码侧也原样读，两侧都原样
+  即往返逐字节恒等，不需要实体转义对称）。
+- `svg_render_ir(img, c, model)`：IR 直驱光栅化。**不重写** `svg_attrs` 的样式/
+  几何解释，而是把 IR 里的属性键/值文本直接喂回 `svg_apply`、`svg_build` —— 与
+  文本路径**共用同一解释源**；样式/变换继承走与容器/形状相同的逐层拷贝；未知
+  元素整棵子树跳过（同 `svg_skip_unknown`）。这样 `svg_render` 本体与它的 33 格
+  像素门禁**一根指头都没动**。
+- `doc_pipe.bs`：`G_DOC_OPS` 加 `svg` 行（import + 表加一行），九格式 → 十格式；
+  `svg_codec()` 工厂仿兄弟 codec（xml/html/markdown）经 `codec_create` 挂载。
+- **与 want 文本的一处不逐字苟同（记录在案）**：want/done_by 写「接到 hub_render
+  的原语上」，但归因时已确认 **hub_render 是兼容壳、hub_gfx 才是真内核**，而
+  `svg_build` 本就落在 gfx 上。若强行改接到 hub_render 壳，只会为迁就措辞而动
+  被 33 格像素钉死的行为。按「已有能力接既有抽象」只补缺的那一层（IR + 注册 +
+  IR 直驱入口），光栅阶段另立入口、**不进 `G_RENDER_OPS`**（与 done_by 一致）。
+
+**判据**（`tests/cases/svg_codec.bs` + `tests/expected/svg_codec.out`，
+TO_UNITS=21 绊线防删判线）：
+- 解码结构：`fs.dec`/`fs.root`/`fs.gmap`/`fs.attr`（属性 TAGGED + 值文本）/
+  `fs.geom`（`d` 原样）/`fs.seq`（同名兄弟结构）；
+- 往返逐字节：`fs.rt`（规范源）/`fs.canon`（再解再编幂等）/`fs.norm`（自闭合 +
+  单引号 → 双引号全闭合归一化）/`fs.dp`（`doc_pipe_convert("svg","svg")` 字节恒等）；
+- 双路像素一致：`fs.rir.a/b/c` —— 同一源文本，`svg_render` 与 `svg_render_ir`
+  逐像素（RGBA 四通道）全等；三源分别覆盖样式继承+transform+多形状、evenodd+
+  polygon/polyline、未知元素（`defs`）整棵子树跳过；
+- 自检与退化：`fs.irenv`（model=0）/`fs.irbad`（异形信封）/`fs.irroot`（根非 svg）
+  → `SVG_ERR_SYNTAX`；`fs.deg0`/`fs.degmap` 编码非 MAP 根 → 空切片；
+  `fs.rejTxt`/`fs.rejRoot`/`fs.rejEmpty` 解码拒绝路径。
+
+**反向注入 4 条，每条精确红、恢复逐字节一致**：
+- 注入 1（撤 `svg_decode` 根名「svg」校验）→ `fs.rejRoot` 单格红；
+- 注入 2（`svg_encode` 属性不写回）→ `fs.rt`/`fs.canon`/`fs.norm`/`fs.dp` 四格红；
+- 注入 3（`svg_render_ir` 跳过 `svg_apply`）→ `fs.rir.a`/`fs.rir.b`/`fs.rir.c` 三格红；
+- 注入 4（`svgc_put_child` 不同名合并，一律新建配对）→ `fs.seq` 单格红。
+
+**判据成形细节**：
+- 同名兄弟的 IR 约定**不是**「全部收进一个 SEQ」：`ir_append_child` 拒收已有父的
+  节点（`hub_ir.bs:386`），所以 xml 的 `x_put_child` 实为「首元素留在原单值配对，
+  **后续**元素并入新 SEQ 配对」——编码器两路都写，往返仍完整。svgc 忠实复用该
+  约定；`fs.seq` 因此断言「rect 元素全部落地共 2 个 **且** 确实存在合并出的 SEQ
+  配对」（两条件缺一即红）—— 只写「落地数==2」时注入 4 不红（曾据探针实测暴露
+  并补强）；
+- 属性值两侧原样（svg 渲染子集本身不解实体），自闭合/单引号按规范形归一化是
+  encode 的**有意归一**，不是缺陷 —— `fs.norm` 把它钉成显式判据；
+- `svg_render_ir` 属性直喂的写法依赖 IR 文本 NUL 结尾（`svgc_dup` 分配 l+1 字节），
+  否则 `hub_strlen` 会越读 —— 解码侧复制属性/名字时就自持，不指向源缓冲。
