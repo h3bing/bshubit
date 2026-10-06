@@ -10890,3 +10890,58 @@ err=-54（同一码族）而不是「为什么码 + 收尾后持续可读」这�
 `Connection: close` 后按规范发 close_notify；截断（对端只掐 TCP）同码 -88 下
 why 才是 10，同码不同 why 正是 §71 那族要分开的两档。收尾三格合起来才判得住：
 `rc == -88`（没了）+ `why == 9`（怎么没的）+ `closed == 1`（close_notify 收到）。
+
+### 104 五格式门禁补课逼出三处编解码往返破坏（csv 族 / ini / xml）（2026-10-06）
+
+**触发**：T-DOC-03（csv / ini / table_csv / table_md / xml 零门禁覆盖）按
+「解码→IR→编码**往返逐字节一致**」立门禁（金标 byte 级比对），探针实测三处不保真：
+
+1. **ini 行缓冲不做行间清零/终止**（document/ini.bs）：`line_buf` 换行时只归位
+   `li=0`，既不清零也不写 NUL。本行比上一行短时，短行后面的**旧字节**继续被
+   `hub_strlen` 读到 —— 实测长行 `key1 = v1` 后跟 `[sec]`，`[sec]` 被读成
+   `[sec]= v1`（key 后拖了上一行的 `= v1` 尾巴）；`d` 行被读成 `d =`。节标题行
+   因此不是被「丢弃」，而是带着陌生值混进单表。
+2. **table_csv 三连环**（data/table_csv.bs）：
+   - 表头 `ci` 计的是**逗号数**不是列数（两列之间只有一个逗号），数据行每行
+     少读一列、末列整体滚进下一行（实测 `1,2,3` 被读成两行）；**单列 CSV 时
+     `ci=0`，数据内环一进来就 `cj >= ci` 短路、外层死循环无限加空行 → OOM
+     SIGKILL**；
+   - `hub_text_parse_int(buf, 0)` 的 out 传空：该函数把值写进 out 缓冲、返回的
+     是消耗字符数，`out=null` 直接回 0 —— 每一个数字格都被存成 0；
+   - INT 值被 encode 的 `hub_table_get_string` 当**指针**读（槽位里是内联 i64），
+     数字全编码成空串。
+3. **xml 实体解码/编码不对称**（document/xml.bs）：decode 把 `&amp;`/`&lt;`/`&gt;`
+   还原成原始字符，encode 只 `x_puts` 原样写不再转义 —— `<a>&amp;</a>` 往返成
+   `<a>&</a>`，产物是非法 XML；属性里的 `"` 同样不转义。
+
+**修复**：
+- ini.bs：行终结时把 `line_buf[li]` **显式写 0**（行缓冲仍不清零，但 NUL 让残留
+  字节不可见；`li` 最大 `INI_LINE_MAX` 且写 `line_buf[li]` 在分配界内）。
+- table_csv.bs：
+  - 表头 `ci` 改在每加一列后 `+1`（计列数，不含语义变化的数据行）；
+  - 列型由该列**第一个**数据单元格定格：数字 → `HUB_COL_INT`（写列槽
+    `col_type@8`，布局见 hub_table.bs 注释），否则 `HUB_COL_STRING`；后续同列
+    按列型存取；
+  - 数字解析改走堆 out 槽（§17.4-4 之后栈上 I32 的地址无拼法），
+    `ptr_read_i32` 入表；
+  - encode 按列型分派：INT 列 `hub_text_cat_int` 回写数字，STRING 列原样。
+- xml.bs：新增 `x_escape`（& → `&amp;`、< → `&lt;`、> → `&gt;`，属性内再加
+  " → `&quot;`），文本/属性值三个写点全换；`x_text_decode` 补 `&quot;`/`&apos;`
+  还原，解码编码两侧对称。
+
+**判据**（fmt_csv / fmt_ini / fmt_table_csv / fmt_table_md / fmt_xml 五张新案，
+金标逐字节比对，TO_UNITS 绊线防删判线）：
+- 注入 1（还原 ini NUL 终止）→ `fi.bleed`/`fi.nokv` 精确红；
+- 注入 2（还原 table_csv 原版）→ 单列输入 OOM SIGKILL（死循环），多列数字
+  丢失/错位，门禁必红；
+- 注入 3（还原 xml 转义）→ `fx.amp`/`fx.sym` 精确红；
+- 无注入五案 0 红、金标重跑稳定。
+
+**判据成形细节**：
+- `fm.nr`：table_md 的根 SEQ 只装**数据行**（表头与分隔行不进 IR）——第一版
+  按直觉把表头算进去白板错了一格，实测后改对，这本身就是一条信息；
+- 引号内数字 `"123"` 不被推断成 INT（`ft.q0` STRING）；`fi.rt2` 钉「键值按
+  **首个** `=` 切分」；`ft.short` 钉「短行缺列不补（缺格编回空）」；
+- 五案走**直调** decode/encode 而非 codec 注册表 —— registry（codec_register）
+  全文无一处真调用，by-value 结构体取址挂全局本身存疑，那是另一笔账，不进本
+  轮。
