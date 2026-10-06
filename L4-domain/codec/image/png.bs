@@ -3,7 +3,10 @@
 # @layer: codec/image
 # @category: codec
 # @description: HubImage ↔ PNG 双向转换：魔数校验、块解析、zlib 解压、行滤波还原；经 codec_register("png") 挂载。**解压走 `L1-base/hub_deflate.bs` 的 DEFLATE 全集**（stored / 固定 Huffman / 动态 Huffman）+ zlib 容器校验（CM 是 CMF 低 4 位、(CMF*256+FLG)%31==0、FDICT 明确拒绝、Adler-32 尾必验）。2026-09-30 之前这里只有 `png_inflate_stored`（只认 BTYPE=0 直存块），于是**解不了任何外部工具产出的 PNG** —— 实测：zlib 默认压缩的那张解码返回 0，而自产自销那张成功；门禁密度很高（png_roundtrip/png_filter/png_dims/image_cap）却**只覆盖自产自销闭环**，读数比能力宽。现已修掉，实测 zlib 默认压缩（BTYPE=1/2）的 4×4 灰度图逐格解出且与源数据完全相同。
-#   **仍未收的**（不要再把「PNG 支持」读成全支持）：调色板（indexed / PLTE+tRNS）、灰度+alpha（color type 4）、**真解 Adam7 交织**。
+#   **仍未收的**（不要再把「PNG 支持」读成全支持）：子字节位深（1/2/4-bit 调色板）与**真解 Adam7 交织**。
+#   2026-10-06（bug.md §105）色型 3（调色板 PLTE+tRNS，8-bit 索引按表展开 RGB/RGBA）与
+#   色型 4（灰度+alpha → HUB_IMG_FMT_GRAYA）已收；灰/RGB 的 tRNS 透明键与 PAL 格式编码改**明拒**
+#   （原先一个静默忽略、一个静默编错图），门禁 png_palette 二十条判线 + 五条反向注入验过。
 #   交织这一格分两件事，别混：**判定**已经落字段（读 IHDR 第 12 格，interlace≠0 回空指针，门禁 png_interlace 九档）；**真解**（七趟重组 + 每趟独立滤波）仍未做。
 #   顺带纠正一个原先的错误说法：「交织会静默出错图」**不成立** —— 真实 Adam7 恒被长度检查挡下（实测 10 种尺寸全部如此）；但**伪造的等长交织流确实能静默出错图**，那才是补判定的原因。
 #   **实测（2026-09-30）**：一张 68 字节、外部 zlib 产的 PNG（BTYPE=1 固定 Huffman）
@@ -34,10 +37,16 @@ import "L4-domain/codec/codec_registry.bs"
 const PNG_TYPE_IHDR: I32 = 0x49484452   # "IHDR" 大端读值（与 png_u32be 对齐）
 const PNG_TYPE_IDAT: I32 = 0x49444154   # "IDAT"
 const PNG_TYPE_IEND: I32 = 0x49454E44   # "IEND"
+const PNG_TYPE_PLTE: I32 = 0x504C5445   # "PLTE"：调色板（每项 3 字节 RGB，最多 256 项）
+const PNG_TYPE_TRNS: I32 = 0x74524E53   # "tRNS"：透明信息（调色板逐项 alpha / 非调色板透明键）
 
-const PNG_COLOR_GRAY = 0
-const PNG_COLOR_RGB  = 2
-const PNG_COLOR_RGBA = 6
+const PNG_COLOR_GRAY  = 0
+const PNG_COLOR_RGB   = 2
+const PNG_COLOR_PAL   = 3   # 调色板索引（索引不能直接用，要按 PLTE 展开）
+const PNG_COLOR_GRAYA = 4   # 灰度 + alpha（像素 2 字节）
+const PNG_COLOR_RGBA  = 6
+const PNG_PAL_MAX = 768      # 256 项 × 3 字节
+const PNG_TRNS_MAX = 256     # 至多与调色板项数同长
 
 # 解出来的裸滤波数据（像素 + 每行那个标记）上限：64 MiB。
 # 这个数是**政策**不是协议 —— 协议只规定单边到 2^31-1，而 2^31-1 × 4 早就越出
@@ -265,6 +274,12 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
     let color: I32 = 0
     let idat: Ptr = hub_calloc(n as U64, 1)
     let idat_len: I32 = 0
+    # 调色板与透明信息的收集区：PLTE/tRNS 都是小块（≤768/≤256 字节），
+    # 随 idat 同生命周期，所有出口与 idat 一起释放
+    let pal: Ptr = hub_calloc(PNG_PAL_MAX as U64, 1)
+    let pal_len: I32 = 0
+    let trns: Ptr = hub_calloc(PNG_TRNS_MAX as U64, 1)
+    let trns_len: I32 = 0
     let pos: I32 = 8
     loop:
         when pos + 12 > n:
@@ -284,6 +299,8 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
             h = png_u32be(cdata, 4) as I32
             when hub_ptr_read_u8(hub_ptr_add(cdata, 8)) != 8:
                 hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
                 return 0 as Ptr
             color = hub_ptr_read_u8(hub_ptr_add(cdata, 9)) as I32
             # **interlace 字节（IHDR 第 12 格）必须显式判**。
@@ -304,10 +321,30 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
             let interlace: I32 = hub_ptr_read_u8(hub_ptr_add(cdata, 12)) as I32
             when interlace != 0:
                 hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
                 return 0 as Ptr
         when ctype == PNG_TYPE_IDAT:
             hub_memcpy(hub_ptr_add(idat, idat_len), cdata, clen as U64)
             idat_len = idat_len + clen
+        when ctype == PNG_TYPE_PLTE:
+            # 调色板数据整块收进收集区；超长/非「3 的倍数」都在色型分派处判
+            # （PLTE 的合法性依赖色型：灰/灰alpha 根本不该带 PLTE）
+            when clen > PNG_PAL_MAX:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            hub_memcpy(pal, cdata, clen as U64)
+            pal_len = clen
+        when ctype == PNG_TYPE_TRNS:
+            when clen > PNG_TRNS_MAX:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            hub_memcpy(trns, cdata, clen as U64)
+            trns_len = clen
         when ctype == PNG_TYPE_IEND:
             break
         pos = pos + 12 + clen
@@ -315,17 +352,69 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
     # 这里只判「流里根本没有 IDAT 数据」：那是**流**的事实，与尺寸无关
     when idat_len == 0:
         hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
         return 0 as Ptr
-    # 通道映射（调色板与灰度透明暂不支持）
-    let ch: I32 = 0
+    # 色型 → 三件事：滤波还原的每像素字节数 bpp（调色板=1=索引）、展开后的像素通道数
+    # fx、HubImage 格式 fmtx。灰度(0)/RGB(2)/RGBA(6) 是既有直读路径；灰度+alpha(4)
+    # 落在已有的 HUB_IMG_FMT_GRAYA 上（hub_image 层早已分派它）；调色板(3) 按 PLTE
+    # 展开成 RGB/RGBA —— HubImage 没有调色板载体，展开是唯一忠实的落点
+    let bpp: I32 = 0
+    let fx: I32 = 0
+    let fmtx: I32 = HUB_IMG_FMT_GRAY
     when color == PNG_COLOR_GRAY:
-        ch = 1
+        bpp = 1
+        fx = 1
     when color == PNG_COLOR_RGB:
-        ch = 3
+        bpp = 3
+        fx = 3
+        fmtx = HUB_IMG_FMT_RGB
     when color == PNG_COLOR_RGBA:
-        ch = 4
-    when ch == 0:
+        bpp = 4
+        fx = 4
+        fmtx = HUB_IMG_FMT_RGBA
+    when color == PNG_COLOR_GRAYA:
+        bpp = 2
+        fx = 2
+        fmtx = HUB_IMG_FMT_GRAYA
+    when color == PNG_COLOR_PAL:
+        # PLTE 是色型 3 的**必需品**（规范要求）：没有它索引无表可查；长度须为 3 的倍数
+        when pal_len < 3 || pal_len % 3 != 0:
+            hub_free(idat)
+            hub_free(pal)
+            hub_free(trns)
+            return 0 as Ptr
+        bpp = 1
+        when trns_len != 0:
+            # tRNS 给逐项 alpha：展开成 RGBA
+            when trns_len > pal_len / 3:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            fx = 4
+            fmtx = HUB_IMG_FMT_RGBA
+        else:
+            fx = 3
+            fmtx = HUB_IMG_FMT_RGB
+    when fx == 0:
         hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # 两道「规范只许几种组合」的闸：
+    # ① PLTE 只允许出现在色彩图(2/3/6)里 —— 灰/灰alpha 带 PLTE 是违规，拒；
+    # ② tRNS 只在调色板里实现（逐项 alpha）。灰(0)/RGB(2) 的透明键是**明拒**而不是
+    #    静默忽略：忽略它等于给「本该透明的像素」配了一张不透明的图 —— 最坏的一种错图
+    when pal_len != 0 && (color == PNG_COLOR_GRAY || color == PNG_COLOR_GRAYA):
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    when trns_len != 0 && color != PNG_COLOR_PAL:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
         return 0 as Ptr
     # 解压到 raw（每行多 1 字节滤波标记）
     #
@@ -347,15 +436,18 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
     #      那边早就写着 `when img.pixels.data == null`，同一件事不许两处两样。
     # 一个 `PNG_DIM_MAX` 单边上限是多余的：`w>=1 且 h>=1` 时 `raw_cap >= w + h - 1`，
     # 任何一边大到能绕 I32，字节上限一定先叫出声（2^30 已经 > 64Mi）。
-    let raw64: I64 = png_raw_cap(w, h, ch)
+    let raw64: I64 = png_raw_cap(w, h, bpp)
     when raw64 < 0:
         hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
         return 0 as Ptr
-    let stride: I32 = ((w as I64) * (ch as I64)) as I32
     let raw_cap: I32 = raw64 as I32
     let raw: Ptr = hub_calloc(raw_cap as U64, 1)
     when raw == 0:
         hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
         return 0 as Ptr
     # **走 zlib 容器入口**，不再走只认 BTYPE=0 的 `png_inflate_stored`。
     # PNG 的 IDAT 载荷就是 RFC 1950 的 zlib 流（两字节头 + deflate + Adler-32），
@@ -369,34 +461,69 @@ fn png_decode(data: Ptr, n: I32) -> Ptr:
     # 都放行 —— 而这一格的产地只有解码器自己看得见
     when raw_len != raw_cap:
         hub_free(raw)
+        hub_free(pal)
+        hub_free(trns)
         return 0 as Ptr
     # 滤波还原后拷入 HubImage。标记不在册（`ft > 4`）就是整张不收：放行它的后果不是
     # 「这一行没解好」，而是**回一张非空的错图** —— 调用方看不出任何不对
-    when png_unfilter(raw, w, h, ch) != 0:
+    # —— 调色板按 bpp=1（索引）还原，展开发生在滤波之后；
+    when png_unfilter(raw, w, h, bpp) != 0:
         hub_free(raw)
+        hub_free(pal)
+        hub_free(trns)
         return 0 as Ptr
-    let fmt: U8 = HUB_IMG_FMT_GRAY as U8
-    when ch == 3:
-        fmt = HUB_IMG_FMT_RGB as U8
-    when ch == 4:
-        fmt = HUB_IMG_FMT_RGBA as U8
-    let img: HubImage = hub_image_create(w as U32, h as U32, ch as U8, 8 as U8, fmt)
+    let img: HubImage = hub_image_create(w as U32, h as U32, fx as U8, 8 as U8, fmtx as U8)
     # 像素区那一次分配与 `raw` 一样可能失败：不判就拿一个空指针去 memcpy，
     # 症状与越界写一模一样（崩在别人的地址上），而 §60 那几条负路全是回 0
     when img.pixels.data == null:
         hub_free(raw)
+        hub_free(pal)
+        hub_free(trns)
         return 0 as Ptr
-    # 逐行搬，跳过每行开头那一个滤波标记字节。整块拷 `w*h*ch` 会把第一行的标记当成
-    # 第一个像素的 R 落进图里，于是每一行都整体右移一格 —— 编码侧那腿是 `+1` 跳过去的，
+    # 调色板：索引逐像素查表展开（越界索引 = 整张不收，回 0 而不是错图）；
+    # 其余色型：直读路径照旧（bpp == fx，滤波还原后的字节就是像素字节）。
+    # 逐行搬，跳过每行开头那一个滤波标记字节 —— 编码侧那腿是 `+1` 跳过去的，
     # 这里是它的逆，两边必须各跳一次而不是只有一边跳
-    let yy: I32 = 0
-    loop:
-        when yy >= h:
-            break
-        hub_memcpy(hub_ptr_add(img.pixels.data, yy * stride), hub_ptr_add(raw, yy * (stride + 1) + 1), stride as U64)
-        yy = yy + 1
-    img.pixels.len = (w * h * ch) as U32
+    when color == PNG_COLOR_PAL:
+        let ncolors: I32 = pal_len / 3
+        let yy: I32 = 0
+        loop:
+            when yy >= h:
+                break
+            let rx: Ptr = hub_ptr_add(raw, yy * (w + 1) + 1)
+            let px: Ptr = hub_ptr_add(img.pixels.data, yy * (w * fx))
+            let xx: I32 = 0
+            loop:
+                when xx >= w:
+                    break
+                let idx: I32 = hub_ptr_read_u8(hub_ptr_add(rx, xx)) as I32
+                when idx >= ncolors:
+                    hub_image_free(img)
+                    hub_free(raw)
+                    hub_free(pal)
+                    hub_free(trns)
+                    return 0 as Ptr
+                hub_ptr_write_u8(hub_ptr_add(px, xx * fx), hub_ptr_read_u8(hub_ptr_add(pal, idx * 3)))
+                hub_ptr_write_u8(hub_ptr_add(px, xx * fx + 1), hub_ptr_read_u8(hub_ptr_add(pal, idx * 3 + 1)))
+                hub_ptr_write_u8(hub_ptr_add(px, xx * fx + 2), hub_ptr_read_u8(hub_ptr_add(pal, idx * 3 + 2)))
+                when fx == 4:
+                    let a: I32 = 255
+                    when idx < trns_len:
+                        a = hub_ptr_read_u8(hub_ptr_add(trns, idx)) as I32
+                    hub_ptr_write_u8(hub_ptr_add(px, xx * fx + 3), a as U8)
+                xx = xx + 1
+            yy = yy + 1
+    else:
+        let yy: I32 = 0
+        loop:
+            when yy >= h:
+                break
+            hub_memcpy(hub_ptr_add(img.pixels.data, yy * (w * fx)), hub_ptr_add(raw, yy * (w * bpp + 1) + 1), (w * fx) as U64)
+            yy = yy + 1
+    img.pixels.len = (w * h * fx) as U32
     hub_free(raw)
+    hub_free(pal)
+    hub_free(trns)
     # 将栈上 HubImage 拷贝到堆，避免返回悬垂栈地址
     let hp: Ptr = hub_calloc(HUB_IMAGE_SIZE as U64, 1)
     hub_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
@@ -461,6 +588,10 @@ fn png_encode(img: HubImage) -> HubSlice:
                                            img.channels as I32, img.depth as I32)
     when need0 <= 0:
         return png_encode_nothing()
+    # PAL（调色板索引）格式**明拒**：HubImage 没有调色板载体，索引像素没有可写出的
+    # 合法 PNG（旧行为是把它当 ch=1 灰度编出去 —— 一张缺 PLTE 的错图，解不回来）
+    when img.format as I32 == HUB_IMG_FMT_PAL:
+        return png_encode_nothing()
     let out: HubSlice = slice_create(1, 1024)
     # 签名
     slice_wbyte(out, 0x89)
@@ -479,12 +610,15 @@ fn png_encode(img: HubImage) -> HubSlice:
     png_wu32be(ihdr, img.height)
     # 位深 8
     slice_wbyte(ihdr, 8)
-    # 颜色类型：Hub 内部格式枚举与 PNG 规范不同，需映射（GRAY→0, RGB→2, RGBA→6）
+    # 颜色类型：Hub 内部格式枚举与 PNG 规范不同，需映射（GRAY→0, RGB→2, RGBA→6,
+    # GRAYA→4）；pcolor 决定解码侧看到的色型，必须与像素布局严格一致
     let pcolor: I32 = PNG_COLOR_GRAY
     when img.format as I32 == HUB_IMG_FMT_RGB:
         pcolor = PNG_COLOR_RGB
     when img.format as I32 == HUB_IMG_FMT_RGBA:
         pcolor = PNG_COLOR_RGBA
+    when img.format as I32 == HUB_IMG_FMT_GRAYA:
+        pcolor = PNG_COLOR_GRAYA
     slice_wbyte(ihdr, pcolor)
     # 压缩0/滤波0/隔行0
     slice_wbyte(ihdr, 0)

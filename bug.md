@@ -10945,3 +10945,51 @@ why 才是 10，同码不同 why 正是 §71 那族要分开的两档。收尾�
 - 五案走**直调** decode/encode 而非 codec 注册表 —— registry（codec_register）
   全文无一处真调用，by-value 结构体取址挂全局本身存疑，那是另一笔账，不进本
   轮。
+
+### 105 T-IMG-02：PNG 调色板（色型 3 + PLTE/tRNS）与灰度+alpha（色型 4）收口（2026-10-06）
+
+**缺口**：`png_decode` 只收色型 0/2/6，色型 3（调色板索引）与 4（灰度+alpha）
+整张被拒；tRNS 对灰/RGB 的透明键**静默忽略**（像素本该透明却配了不透明 ——
+不报错的错图）；`png_encode` 只写 0/2/6：一张 PAL 格式的 HubImage 会被当
+ch=1 灰度编出去，产物是缺 PLTE 的错图（解不回来且不报错）。
+
+**修实**（均在 `L4-domain/codec/image/png.bs`）：
+- 块遍历新收 `PLTE`/`tRNS`（上限 768/256 字节，超长即拒）；idat 所有出口
+  同步补两次释放；
+- 色型分派重写为三件事：滤波每像素字节数 bpp、展开后通道数 fx、HubImage
+  格式 fmtx。色型 4 → bpp=2/fx=2/`HUB_IMG_FMT_GRAYA`（hub_image 层早已
+  完整分派该格式；解码只是补上缺的入口）；色型 3 → bpp=1（索引）、PLTE 必在
+  且长为 3 的倍数、有 tRNS 则 fx=4/RGBA（tRNS 项数不得超调色板项数），否则
+  fx=3/RGB —— **展开落点**：HubImage 没有调色板载体，按 PLTE 逐索引查表
+  展开成 RGB/RGBA 是唯一忠实的映射，索引越界整张回 0（不产出错图）；
+- 两道「规范只许几种组合」的闸：⑥ PLTE 只许出现在 2/3/6（灰/灰alpha 带
+  PLTE 是违规）明拒；⑩ tRNS 只在调色板里实现，灰/RGB 的透明键**明拒**而非
+  静默忽略；
+- 编码侧：`HUB_IMG_FMT_GRAYA` → 色型 4（IHDR 色型字节必须与像素布局严格
+  一致，否则 2 通道像素配 1 通道声明，再一次那种「解不回来不报错」）；
+  `HUB_IMG_FMT_PAL` → `png_encode_nothing()` 明拒（旧行为=静默错图）。
+
+**判据**（`tests/cases/png_palette.bs` + `tests/tools/make_png_palette_fixtures.py`
+生成的 8 张夹具，金标逐字节，TO_UNITS=20 绊线防删判线）：
+- 放行档逐字节：pal_3x2→RGB、pal_trns_3x2→RGBA（alpha 取 tRNS 0/128/255/60）、
+  graya_3x2→GRAYA、往返（graya→encode→IHDR 色型字节=4→再 decode→像素一致）、
+  PAL 编码明拒（空切片）；
+- 拒档 5 张：无 PLTE / 索引越界 / 位深 4（子字节位深仍不支持）/ 灰带 tRNS /
+  灰带 PLTE。
+
+**反向注入 5 条，每条精确红、恢复逐字节一致**：
+- 注入 1（撤 GRAYA 分派）→ `pp.graya.*` 六格精确红；
+- 注入 2（撤调色板 bpp）→ `pp.pal.*`/`pp.paltr.*` 八格精确红；
+- 注入 3（撤灰 tRNS 明拒，改死条件）→ `pp.rej.gtrns` 单格精确红；
+- 注入 4（编码撤 GRAYA→4）→ `pp.graya.ct`/`pp.graya.rt` 两格精确红；
+- 注入 5（撤 PAL 编码明拒）→ `pp.enc.pal` 单格精确红。
+
+**判据成形细节**：
+- 夹具生成器第一版 `body()` 按每行 3 字节切行（RGB 假设）：色型 4 每行是
+  6 字节，于是 graya 夹具的 IDAT 行错位到只剩 8 字节、解码正确拒绝 —— 现象
+  是「解码器不干活」，根因是**夹具先错了**。后改为显式传每行字节数（ch 参数）
+  并在生成时断言 `len(pix) == 2*rowbytes`。这本身就是一条信息：夹具形状错了
+  会让探针把对的东西打成红的；
+- 色型 0（灰度）本就直读、不收也早已收 —— 本轮没动它，tRNS 例外（见上）；
+- 子字节位深（1/2/4-bit 调色板）仍拒：与既有 IHDR 位深==8 闸一致，缺口文本
+  没要求，不做超范围收口，`pal_depth4` 把「仍拒」钉成了显式判据。
