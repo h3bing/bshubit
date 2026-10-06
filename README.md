@@ -10,8 +10,8 @@
 > | 维度 | 数 |
 > |---|---|
 > | 库文件 | 180 个扫描，**180 干净，0 个错误**（那 48 个幻影 API 错已挪进 `network/_unimplemented/` 并在 `scan.sh` 里**显式跳过** —— 见 bug.md §78.17：基线写成「48」会把「别让 48 变大」变成判据，于是真错误不超过 48 就看不见） |
-> | 离线门禁 | **PASS=146 FAIL=0**（2026-10-01 实测）；诊断质量 `errors.sh` **10/10**（每族都带改法） |
-> | 门禁总量 | `tests/cases/` **179 个案**，**146 在跑**（`PASS=146 FAIL=0`）、33 跳过（探针/活服务 + 外部依赖），**欠金标 0**；另有 `tests/agent_soak.py`（agent 长跑 RSS 收敛）、`tests/reject_input_cross.sh`（非法输入：崩溃 vs 拒绝）、`tests/agent_https_roundtrip.sh`（**TLS 联机 13/13 绿**，python ssl 当对面，16 条路径含收尾/跨记录/chunked/不受信证书/握手中途 RST）三张独立门禁 |
+> | 离线门禁 | **PASS=148 FAIL=0**（2026-10-06 实测）；诊断质量 `errors.sh` **10/10**（每族都带改法） |
+> | 门禁总量 | `tests/cases/` **181 个案**，**148 在跑**（`PASS=148 FAIL=0`）、33 跳过（探针/活服务 + 外部依赖），**欠金标 0**；另有 `tests/agent_soak.py`（agent 长跑 RSS 收敛）、`tests/reject_input_cross.sh`（非法输入：崩溃 vs 拒绝）、`tests/agent_https_roundtrip.sh`（**TLS 联机 13/13 绿**，python ssl 当对面，16 条路径含收尾/跨记录/chunked/不受信证书/握手中途 RST）三张独立门禁；T-NET-09 收口新增 `noarena_flag`（`--no-arena` 产物自报 `hub_arena_is_on()`，四条反向注入验过）与 `flag_unknown`（未识别开关必须报错、bscc/bshost 两侧差分，注入 A/B 分别精确红 3/2 格） |
 > | 突变脚本 | 13 个（改坏判据必须红，含「按构造量不出来」的诚实记账） |
 > | 交叉验证 | 7 条（C 引导器与 BS 复刻**逐字节一致**）；`sema_cross` 全仓 420 文件 **fail=0**；LSP 走全语料诊断差分门 |
 > | 联机传输 | http **9/9**、https **13/13**（mock，断网可重放） |
@@ -813,7 +813,7 @@ const NET_ERR_OK = 0              # 参与 I32 返回值的错误码保持默认
 ## 十、测试与门禁
 
 - **门禁用例**：`tests/cases/<name>.bs` + `tests/expected/<name>.out`（stdout 逐字节相等）才算入 `run.sh`；
-  当前基线 **PASS=146 FAIL=0**（2026-10-01 实测）。全离线不出网；`agent_loop_min` 例外地**真起子进程编译**
+  当前基线 **PASS=148 FAIL=0**（2026-10-06 实测）。全离线不出网；`agent_loop_min` 例外地**真起子进程编译**
   （`bin/bscc`，无网络），期望文件只落判定码、不落诊断正文，故编译器改版不牵连本例。
   §7.2 的全流程走查即门禁 `doc_full_flow.bs`：含磁盘读入/落盘、IR 查询编辑与日志计数、
   持久化回读、以及逐码对号的异常路径。
@@ -1098,7 +1098,7 @@ fn jsonl_encode(model: Ptr) -> HubSlice:
 | 库文件（扫描口径） | **180 个，180 干净，0 个错误** | `bash tests/scan.sh` |
 | 顶层函数重名（BS 无命名空间） | **466 个文件、闭包内重名 0 处** | `bash tests/name_uniq.sh` |
 | 那 48 个幻影 API 错去哪了 | `network/hub_ssh_crypto.bs` + `hub_ssh_proto.bs`（1,179 行，引用 13 个全项目不存在的 API，**无任何模块 import**，而 `hub_ssh.bs` 不需要它们）已挪进 **`L4-domain/network/_unimplemented/`**，`scan.sh` 显式跳过。**基线因此从 48 变成 0** —— 判据从「别让 48 变大」回到「一个都不许有」 | `tests/scan.sh` 的跳过分支 + 那一层的 README（bug.md §78.17） |
-| 离线门禁 | **PASS=146 FAIL=0**；`errors.sh` **10/0** | `bash tests/run.sh` / `errors.sh` |
+| 离线门禁 | **PASS=148 FAIL=0**；`errors.sh` **10/0** | `bash tests/run.sh` / `errors.sh` |
 | **未进门禁的案** | `tests/cases/` 共 172 个案，**139 个有金标并在跑**；`run.sh` 报出 `SKIPPED=33（探针/活服务，**欠金标 0**）` | `bash tests/run.sh \| tail -3` |
 | **交付的 agent（`bin/bsagent`）** | ACP JSON-RPC 的 stdio 宿主。方法集 `initialize` / `session/new` / `session/prompt` / `session/cancel` / `session/permission` / `session/close` / `ui/event`。LLM 接线走命令行或 `bsagent.json`（`model` + `transport`(http/https) + `host`/`port`/`path`/`auth`）；没配时 `session/prompt` 如实回 -104，不假装能答。**`--ckb-scan <仓库根>`** 在盘上没有索引时现扫一棵库树建一份（`api_lookup`/`api_detail` 靠它：扫 `L1-base` 得 177 单元 / 42 KB） | `bin/bsagent --help` |
 | **agent 长跑门禁** | 真驱动 `bin/bsagent` 的 stdio 循环跑 N 轮，采 `/proc/<pid>/status` 判 RSS 收敛。**它第一次跑就报红**并抓到一个必挂缺陷（宿主 arena 循环体不复位，2000 轮 3 MB→36 MB 单调爬升）；修后 2000 轮 RSS 恒定 2320 kB。判据以**总漂移**为主（泄漏的特征是「一直涨」不是「涨得多」） | `python3 tests/agent_soak.py [轮数]` |

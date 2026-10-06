@@ -5941,6 +5941,7 @@ printf("  -o <file>        输出可执行文件路径 (默认: <source>.out)\n"
 printf("  --emit-c <file>  仅生成 C99 代码到指定文件\n");
 printf("  --dump-ast       输出抽象语法树 (AST) 到标准输出\n");
 printf("  --run            编译并立即执行 (15s 超时)\n");
+printf("  --no-arena       产物 main 不调 hub_arena_init (真实 malloc/free; 内存类判据的前提)\n");
 printf("  --backend <type> 编译后端: tcc (默认, 内置libtcc), gcc, cc\n");
   printf("  --cc <path>      外部C编译器路径 (默认: gcc, 与 --backend cc 配合)\n");
   printf("  --check          仅检查语法和语义，不生成代码 (exit 0=ok, 1=error)\n");
@@ -6011,6 +6012,11 @@ int main(int argc, char *argv[]) {
             return 0;
         } else if (argv[i][0] != '-') {
             filename = argv[i];
+        } else {
+            /* 未识别的开关 → 报错而不是静默忽略（与 bshost 侧 bh_unknown_switch 同规约，
+               bug.md §102：未知开关被吞掉正是「选项存在但从未被消费」的温床）。 */
+            fprintf(stderr, "未知开关: %s (用 --help 查看可用选项)\n", argv[i]);
+            return 1;
         }
     }
 
