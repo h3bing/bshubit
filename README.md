@@ -835,12 +835,14 @@ const NET_ERR_OK = 0              # 参与 I32 返回值的错误码保持默认
     **协商出的套件号**（不是「没报错」）、状态行逐字节（明文连 TLS 口解不出状态码）、
     收尾自己会到、失败分档，外加「带凭据的 POST 在 https URL 上不落明文口」的纯判定；
   - `tests/cases/tls_ossl.bs`（**不进 run.sh**，外部依赖）—— 拿系统 openssl 的 `s_server` 当对面，
-    **当前 6 格红**（收尾三簇：序号差一 / 对端收尾后回 0 而非 `CR_ERR_END` / 收尾后写记录 -82），
-    另它自己声明 32 条判线而实跑 31 条。账在 `plans/gap_todo.bs` T-NET-10；
+    **32 格 0 红**（T-NET-10 收口：夹具模型错两格 + 实现违背收尾合约三格，都归因后修复并反向注入
+    验过判据力；`to.units` 31≠32 靠补**真判线** `to.closed1` 对平）。单独跑：
+    `bin/bshost tests/cases/tls_ossl.bs --run`。账在 `plans/gap_todo.bs` T-NET-10 与 bug.md §103；
   - `bash tests/agent_https_roundtrip.sh`（**13/13 绿**，独立于 run.sh）—— python ssl 当对面，
     16 条路径**含收尾**（close_notify）、跨记录大包、chunked、不受信证书、握手中途 RST。
-  - 由第二条与第三条可得：**「字节层有红判据」这个折扣只落在 `tls_ossl` 那一格的期望值上**，
-    不是整个 TLS 栈 —— 打折之前先问「同一件事有没有第二张更宽的判据、它说什么」。
+  - 由第二条与第三条可得：**「字节层有红判据」这一档折扣已随 T-NET-10 收口抹平** —— tls_ossl
+    32 格 0 红，三簇收尾红（序号差一 / 收尾后回码错 / 收尾后写 -82）全部归因落地：夹具期望值
+    两处（明文记录不进密封序号空间）+ 实现两处（close_notify 后保持 DONE、收尾后读无条件 -88）。
   - `tls_net_con` 依赖系统 openssl **3.x**（`-cipher ...@SECLEVEL=0` 是 3.x 专有语法）。
     本机不是 3.x 时这一案会红，且它**红时会自曝原因**：打出 openssl 版本与 `s_server` 日志。
     门禁里另有 10 个案同样硬依赖系统 openssl 与 python3，所以这不是本轮新引入的失效模式。
@@ -1125,7 +1127,7 @@ fn jsonl_encode(model: Ptr) -> HubSlice:
 | **L5 管道逐步档** | 6 | `pipe_stepA`～`pipe_stepD`、`pipe_flow_test`、`pipe_exe_tool` | 聚合门禁 `doc_pipe_flow` / `render_pipe_flow` / `net_pipe_registry` 在跑，逐步档全缺 |
 | **网络/渲染基础档** | 9 | `net_socket_min`、`net_udp_raw`、`net_udp_send`、`http_min`、`http_step1`、`render_all`、`render_trifill`、`viewport_debug`、`slice_min` | 多数输出稳定且退出码 0（实测 `http_min` 印 `1 1 200`、`doc_step1` 印 `0`），补金标即可进门禁 |
 | **真坏的一例** | 1 | `compile_pipe_drv` | **exit 1**：`tcc: undefined symbol 'tcc_new' / 'tcc_delete' / 'tcc_set_output_type'`。这不是「忘了金标」，是**这个案子过不了编译** |
-| 其余零散 | 5 | `field_fnptr_repro`、`meta_foreach_min`、`probe_av3`、`render_thick_test`、`tls_ossl` | 混合：一次性量 / 探针 / 待判 |
+| 其余零散 | 5 | `field_fnptr_repro`、`meta_foreach_min`、`probe_av3`、`render_thick_test`、`tls_ossl` | 混合：一次性量 / 探针 / 外部依赖（`tls_ossl` **32 格 0 红**，T-NET-10 已收口，单独跑不进 run.sh） |
 
 **这张账上最该被看见的三行**：
 

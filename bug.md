@@ -10848,3 +10848,45 @@ view 形参在生成的 C 里是「入口拷一份局部 → 改局部 → 出�
 直接比对会把 rc=2 读成 512 —— 归一 `>> 8` 后再判，信号死自然判不中。
 **判据只判「拒绝/接受」两个动作与诊断点名，不逐字节对诊断文本** ——
 那是 spec 门禁的活；本件抓的是「吞掉 vs 拒绝」这一族。
+
+### 103 close_notify 之后回 -82：TLS 收尾合约被 state 重置撕破（2026-10-06）
+
+**触发**：修 T-NET-10（tls_ossl 对拍门禁 6 格红）时归因连接收尾三格。
+夹具两格（txseq 2→1、txseq2 3→2）是**期望值把明文记录计进了密封序号**（CKE/CCS
+在 CCS 之前以明文走，不进序号空间；tls_flight:449「只有 Finished 占了一个密封序号」
+独立钉死）。剩下三格（to.eof / to.eofwhy / to.alert）是**实现违背自己文档化的收尾合约**：
+`hs_on_alert` 的 close_notify 分支无条件 `state = HS_ST_INIT`，于是对端发完
+close_notify 之后 `hub_hs_read` 因 `state != DONE` 回 **-82（STATE）** 而非约定的
+**-88（对端收尾）**（tls_handshake.bs:1353-1357、hub_tls_con.bs:225-226 的合约注释），
+`hub_hs_write` 同样 -82 —— 连自家回发 close_notify 都发不出去。
+且 close_notify 消费后若下一轮 pump 在「close_notify 已收、FIN 未到」的窗口撞上
+recv 瞬态负码，`hs_fail(-88, EOF)` 会把已是 9 的 why 覆盖成 10 —— 收尾结论
+「这条会话怎么没的」被「这次读看到了什么」改写。
+
+**后果**：graceful 收尾在外部表现为「记录层失败」。调用方按本层合约把 -88 当
+「对端收尾」处理、其它负值当失败，于是**每一次正常关连接都错判成故障**；而
+agent_https_roundtrip（13/13 绿、覆盖收尾 s11）之所以没抓到，是因为它判的是
+err=-54（同一码族）而不是「为什么码 + 收尾后持续可读」这三格合起来的完整形状
+—— tls_ossl 的收尾序列正是多走了一步（收尾后继续读、回写自家 close_notify），
+把那一步藏着的 state 重置逼了出来。
+
+**修复**（tls_handshake.bs 两处）：
+- `hs_on_alert` 的 close_notify 分支：`state == DONE` 就**保持 DONE**（收尾是
+  正常终态不是会话作废），只有握手期（`!= DONE`）才置 INIT 作废；
+- `hub_hs_read` 开头新增**收尾头拦截**：`closed != 0`（已收对端 close_notify）
+  时无条件回 -88 且不碰 why/state/err —— 收尾之后不再有应用数据，后续 read
+  的返回值与瞬时 socket 状态（超时/EAGAIN/FIN 顺序）解耦，竞态成为不可能。
+
+**判据**（tls_ossl.bs，32 格 0 红；to.units 的 31≠32 靠补**真判线** to.closed1
+对平，不降声明数）：
+- 注入 1（还原 `state = INIT`）→ 精确红 `to.alert`（write 侧独立承重：读侧三格
+  已被头拦截屏蔽，write 检查 state==DONE 把状态重置揪了出来）；
+- 注入 2（摘掉头拦截，保留 state 保持）→ **三连跑稳定红** `to.eof`/`to.eofwhy`/
+  `to.alert` —— 竞态窗口在本机时序下是确定性的，判据可复现；
+- 注入 3（明文记录也计 txseq）→ `to.txseq`/`to.txseq2` 双双红；
+- 无注入 32 格全绿、金标三次重跑稳定、修正前后金标可差分。
+
+**判据成形细节**：`to.eofwhy` 期望值是 **HS_WHY_CLOSE(9)** —— s_server 在
+`Connection: close` 后按规范发 close_notify；截断（对端只掐 TCP）同码 -88 下
+why 才是 10，同码不同 why 正是 §71 那族要分开的两档。收尾三格合起来才判得住：
+`rc == -88`（没了）+ `why == 9`（怎么没的）+ `closed == 1`（close_notify 收到）。
