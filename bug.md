@@ -11203,3 +11203,79 @@ python TLS 服务当对面，测试 CA 作锚：
 造；`sse_tls` 管的是**接线**（https 真选通道 / 失败不降级 / 明文入口不放宽）
 以及上面两个被「从没真连过」掩盖的既存 bug。python3 与 openssl 是既有的门外
 依赖（tls_net_con 同款），不是本卷新引入的。
+
+### 110 T-NET-04：SMTP 两条 TLS 死路径改走真 TLS，并抽出 `hub_tls_adopt` 支持「就地升格」（2026-10-07）
+
+**缺口补判**：T-NET-01 ② 收口（§107–§109）后，`hub_smtp.bs` 是最后一处**自称
+支持 TLS、实则不是**的通道。它的两条 TLS 路径都走不通，而且即便走通，用的
+`hub_tls_session`（crypto/tls_session_ops.bs）`hub_tls_send`/`hub_tls_recv` 只是
+**明文直通**（`hub_send`/`hub_recv` 原样转发），根本没有握手、也没有记录层——
+这正是 T-NET-04 要迁到 `hub_tls_con` 的根本原因。
+
+**先归因（两条死路径各自怎么死的）**：
+
+1. **465 隐式 TLS：`hub_smtp_connect_tls` 在 connect 之前就死了**。它先
+   `hub_tls_session_new`（只建结构、`fd=-1`，**不建连**），再 `hub_tls_get_sock`
+   拿到 `-1`，然后拿 `-1` 去 `hub_recv` 做「探测」——恒失败、恒 `return null`。
+   这段「嗅探对方是 TLS 还是明文、见明文就退回 STARTTLS」的逻辑从第一行起就是
+   死代码；而且「握手不成便退回明文」本身就是降级攻击的形状，不该存在。
+2. **STARTTLS：另建了一条连接，还漏掉旧 fd**。`hub_smtp_starttls` 在既有 `sock`
+   上谈完 `STARTTLS`/220 后，却 `hub_tls_session_new`+`hub_tls_session_connect`
+   **重新 TCP 连了一遍**，再把 `conn.sock` 换成新 fd、旧 fd 直接泄漏；并且所谓
+   「升级」仍是直通明文。`hub_smtp_send_auth` 里那条 `use_tls==false && port==587`
+   的 STARTTLS 分支同样中招。
+
+**修法**：
+
+- 隐式 TLS：465 的语义就是「从第一个字节起就是 TLS」，于是
+  `hub_smtp_connect_tls(host,port,trust)` 改为 `hub_tls_open` 真握手后直接建连，
+  读 220 问候。删掉那段 connect 前的嗅探与「见明文回退 STARTTLS」。
+- STARTTLS：在 `hub_tls_con.bs` 里抽出 **`hub_tls_adopt(fd, host, port, timeout, trust)`**
+  ——把一条**已连上**的裸 fd 就地升成 TLS 通道（与 `hub_tls_open_addr` 共用
+  握手/建句柄那一段）。契约与 `hub_tls_open` 的关键差别是：fd 由调用方给，
+  **失败时不关 fd**（归属仍在调用方），成功才接管。`hub_tls_open_addr` 也改为
+  连上后调用它（失败由 `open_addr` 清 fd），行为不变——`tls_net_con`/`net_pipe_tls`/
+  `sse_tls`/`jsonrpc_tls` 四张既有门禁重构后全绿。
+  `hub_smtp_starttls(conn,host,trust)` 改为：谈完 STARTTLS/220 后
+  `hub_tls_adopt` 就地把**同一个** `conn.sock` 升格，成功才把 `conn+72` 换成
+  `HubTlsCon`、`conn+32` 置 `-1`（fd 归 TLS 句柄，避免二次关）。
+- 收发改真 TLS：`hub_smtp_send_data` 走 `hub_tls_send_all`；`hub_smtp_recv_byte`
+  走 `hub_tls_read`。**TLS 记录是整条返回、SMTP 是逐字节读行**，两者边界不一致，
+  所以给 `HubSMTPConn` 加了三个字段（`tls_rbuf@88`/`tls_rlen@96`/`tls_rpos@100`，
+  结构 88→104 字节）：一条记录里多出来的字节留在缓冲里跨调用续用。这不是可选项
+  —— `hub_hs_read` 对 `plen > bcap` 是**绝不截断**、直接 `CR_ERR_SIZE`，所以
+  「cap=1 读一个字节」会把任何多字节记录判成错。
+- 信任锚：`trust` 参数缺省回落 `hub_tls_trust_sys()`，装机失败即拒接，**绝不降级
+  明文**（与 net_pipe/SSE 同一规则）。`hub_smtp_send_auth` 的两处调用改传
+  `0 as Ptr`（走系统锚）。
+
+**门禁 `smtp_tls`（进门禁，14 格 + 覆盖行数守线）**：新增
+`tests/smtp_tls_server.py`（一条隐式 TLS 口 + 一条明文/STARTTLS 口共用一张测试
+证书，只谈 TLS1.2 + AES256-GCM-SHA384，与 tls_ossl/pki_jr_server 同形状），
+测试 CA 作锚：
+- `smtp.trust`/`smtp.trust_other`：两张测试锚装机成功；
+- `smtp.implicit_ok` + `smtp.implicit_ehlo` + `smtp.implicit_suite`：465 真握手，
+  EHLO 在密封通道上往返，且 `hub_tls_suite` 非 0（拿「真谈成了一条套件」当证据，
+  不是「连上就算」）；
+- `smtp.badca`：同 host/port 换无关锚 → 必须 `null`（信任失败不降级）；
+- `smtp.implicit_on_plain`：在**明文口**上跑隐式 TLS → 必须 `null`（钉死
+  「不是先明文再假装 TLS」）；
+- `smtp.plain_ok`/`smtp.plain_ehlo` + `smtp.starttls_ok`/`smtp.starttls_ehlo`/
+  `smtp.starttls_suite`：先明文 EHLO，再**同一条连接**就地升格，再在密封通道上
+  EHLO；
+- `smtp.starttls_badca`：STARTTLS 遇无关锚必须返回 `false`；
+- `smtp.closed`：闭端口隐式 TLS 连接失败。
+
+**反向注入 4 条，每条精确红、恢复后逐字节一致**：
+- 注入 A（隐式 TLS 握手失败悄悄 `return hub_smtp_connect(...)` 退回明文）→
+  `smtp.implicit_on_plain` 红（明文口上「隐式 TLS」居然连上了）；
+- 注入 B（STARTTLS 退回「另建一条 TCP」的旧行为）→ `starttls_ok`/`starttls_ehlo`/
+  `starttls_suite` 三格红；
+- 注入 C（`hub_tls_read` 的 cap 退回 1、不做记录读缓冲）→ `implicit_ok`/
+  `implicit_ehlo`/`implicit_suite`/`starttls_ehlo` 四格红；
+- 注入 D（`hub_smtp_send_data` 的 TLS 分支假装成功、不真写）→ `implicit_ehlo` +
+  `starttls_ehlo` 两格红。
+
+**诚实记账**：TLS 记录层的字节级对拍在 `tls_net_con`/`tls_ossl`，本卷不重复造；
+`smtp_tls` 管的是**接线**（465 真握手 / STARTTLS 就地升格 / 失败不降级 /
+明文口不放宽）。python3 与 openssl 是既有的门外依赖（tls_net_con 同款）。
