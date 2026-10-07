@@ -11317,3 +11317,14 @@ python TLS 服务当对面，测试 CA 作锚：
 - **反向注入 4 条各精确红**：A 握手失败降级明文 → `badca`+`tls_on_plain`；B TLS 发送分支不真写 → `tls_connect`+4 个 `*_seen`（5 格）；C 长度退回 `hub_bytes` → `tls_connect`+4 个 `*_seen`+`plain_ok`（6 格）；D 多字节字段退回本机小端 → `tls_pub_seen/tls_sub_seen/tls_disc_seen/plain_ok`（4 格）。恢复后与金标逐字节一致。
 - **诚实记账**：注入 C 起初「没变红」是因为夹具当时对 CONNECT 不做结构校验、TLS 记录框架让对端在错位后碰巧重新同步；给夹具加上协议名校验后 C 才稳定变红——判据力不足时应该改夹具，而不是把「没变红」记成「等价」。
 - **位置**：`L4-domain/network/hub_mqtt.bs`、`tests/mqtt_tls_server.py`、`tests/cases/mqtt_tls.bs`。T-NET-03 仍余 ftp→ftps（ws_server 视范围）。
+
+### 114 T-NET-03（FTP 切片）：`hub_ftp` 零 TLS 引用 → FTPS（控制 + 数据双通道 TLS）【已修复】【高危】
+
+- **现象**：`hub_ftp.bs` 全文无 TLS 引用，只有明文 `hub_ftp_connect(server,21)`；990/隐式 FTPS 无从谈起。控制通道的 USER/PASS 会明文写进 socket。
+- **TLS 接线**：conn 结构 84 → 128：加 `tls_con@88` / `tls_rbuf@96` / `tls_rlen@104` / `tls_rpos@108` / `data_tls@112` / `tls_trust@120`；同步 `L4-domain/README.md` 的 `HUB_FTP_CONN` 字节数。新增 `hub_ftp_connect_tls(server,port,trust)`：`hub_tls_open` 真握手后建 conn（sock=-1）；信任锚缺省回落系统 CA，装不上即拒接、绝不降级明文。明文 `hub_ftp_connect` 保持原样。
+- **控制通道**统一包装：`hub_ftp_write`（TLS 走 `hub_tls_send_all`，明文走 `net_send_all`）、`hub_ftp_send_line`（TLS 走 `hub_tls_send_all`、明文 `net_send_line`）、`hub_ftp_read_line_buf`（TLS 走 `hub_tls_read` + `tls_rbuf` 跨记录续用、明文 `net_recv_line`）；`hub_ftp_recv_response`、`hub_ftp_send_cmd`、`hub_ftp_user`/`pass`/`pwd`/`pasv`/`cwd`/`type`/`list`/`retr`/`stor`/`dele` 全改用。`hub_ftp_close` 按 `tls_con` 分派并释放 `tls_rbuf`。
+- **数据通道（PASV）**：`hub_ftp_open_data` 连上裸 fd 后，若控制通道是 TLS，则用 `hub_tls_adopt(sock, pasv_host, pasv_port, trust)` 就地升格（复用同一信任锚）；`hub_ftp_data_recv/write` 分流；`hub_ftp_close_data` 按 `data_tls` 分派。
+- **门禁**：`tests/cases/ftp_tls.bs`（11 格 + units 守线），夹具 `tests/ftp_tls_server.py`（TLS 控制口 + TLS 数据口、明文控制口 + 明文数据口，只谈 TLS1.2 + AES256-GCM-SHA384）。控制处理线程 + 数据监听线程，PASV 数据连接由客户端发起、服务端 accept 后排进队列再回填/读取/关闭。覆盖：真握手/LOGIN/LIST/RETR/STOR/坏锚拒接/明文口上跑隐式 TLS 必败/明文口可用/端口无人。
+- **反向注入 3 条各精确红**：A 握手失败降级明文 → `tls_on_plain`；B 控制写不走 TLS 却假完成 → `tls_login/tls_list/tls_retr/tls_stor`；C 数据通道不升格 TLS → `tls_list/tls_retr/tls_stor`。恢复后与金标逐字节一致。
+- **诚实记账**：FTPS 数据通道用全新 TLS 握手而非会话复用（hub_tls_adopt），真实 FTPS 服务端通常要求复用控制通道的 TLS 会话，本卷门禁对齐 fixture 行为，不宣称对全部真服务端兼容。
+- **位置**：`L4-domain/network/hub_ftp.bs`、`tests/ftp_tls_server.py`、`tests/cases/ftp_tls.bs`。T-NET-03 仍余 ws_server（视范围）。
