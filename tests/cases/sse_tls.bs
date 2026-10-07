@@ -1,0 +1,152 @@
+# ================================================================
+# @title: sse_tls 门禁 — hub_sse 的 https 走真 TLS（hub_tls_con），明文仍走裸 fd
+# @layer: tests
+# @category: test
+# @description: 修 T-NET-01 ② 的 SSE 裸 fd 那一格。历史：`hub_sse_connect` 手写 URL
+#   前缀剥离、https 直接回 SSE_ERR_NO_TLS（bug.md §98 的诚实拒接）。本轮新增
+#   `hub_sse_connect_tls(client,url,len,trust)`：https 真握手（持 HubTlsCon），
+#   缺省锚回落系统 CA、装不上即拒接**绝不降级明文**；`hub_sse_connect` 保持原样
+#   明确拒接（既有门禁 https_no_downgrade 必须仍绿）。
+#   本卷起本地 python TLS 服务（tests/pki_jr_server.py 的 do_GET 流式应答两个
+#   SSE 事件）当对面，用测试 CA 作锚：TLS 正例要真的收到两个事件（名字/ID/数据
+#   逐字段回读）；坏锚必须拒接；明文入口遇 https 必须回 SSE_ERR_NO_TLS。
+# @related: L4-domain/network/hub_sse.bs, L4-domain/network/hub_tls_con.bs,
+#   tests/pki_jr_server.py, tests/cases/https_no_downgrade.bs
+# @usage: bash tests/run.sh sse_tls    # 需要 openssl 与 python3
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/network/hub_tls_con.bs"
+import "L4-domain/network/hub_sse.bs"
+
+const SSE_TLS_UNITS: I32 = 10
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, got: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(got == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s got=%d want=%d ok=%d" as Ptr, tag, got, want, ok) as Ptr)
+    return
+
+# 非计数判据（「覆盖行数」守线，不占单元号）
+fn code(tag: Ptr, got: I32, want: I32):
+    let ok: I32 = yes(got == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, got, want, ok) as Ptr)
+    return
+
+fn streq(p: Ptr, s: Ptr) -> I32:
+    when p == 0:
+        return 0
+    when hub_strcmp(p, s) == 0:
+        return 1
+    return 0
+
+fn pjoin(dir: Ptr, name: Ptr) -> Ptr:
+    return hub_format("%s/%s" as Ptr, dir, name) as Ptr
+
+fn mint(dir: Ptr, cn: Ptr):
+    proc_run(hub_format("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/%s.key -out %s/%s.pem -days 1 -subj \"/CN=%s\" -addext \"subjectAltName=DNS:www.example.com,IP:127.0.0.1\" -addext \"basicConstraints=critical,CA:TRUE\" -addext \"keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\" -addext \"extendedKeyUsage=serverAuth\" > /dev/null 2>&1" as Ptr, dir, cn, dir, cn, cn) as Ptr)
+    return
+
+fn main() -> I32:
+    let pid: I32 = hub_getpid()
+    let dir: Ptr = hub_format("/tmp/bshu_sse_tls%d" as Ptr, pid) as Ptr
+    let port: I32 = 34000 + (pid * 7 + (hub_time_micros() % 1000) as I32) % 2000
+    proc_run(hub_format("rm -rf %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    proc_run(hub_format("mkdir -p %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    mint(dir, "srv" as Ptr)
+    mint(dir, "other" as Ptr)
+
+    let tr: Ptr = hub_trust_new()
+    let ac: Ptr = ptr_calloc(1, 8 as U64)
+    let wc: Ptr = ptr_calloc(1, 8 as U64)
+    u("sse.trust", hub_trust_load_file(tr, pjoin(dir, "srv.pem"), ac, wc), 0)
+    let tro: Ptr = hub_trust_new()
+    let ac2: Ptr = ptr_calloc(1, 8 as U64)
+    let wc2: Ptr = ptr_calloc(1, 8 as U64)
+    u("sse.trust_other", hub_trust_load_file(tro, pjoin(dir, "other.pem"), ac2, wc2), 0)
+
+    # 起真 TLS 服务（POST 答 JSON-RPC + GET 流两个 SSE 事件）：子进程跑，父进程继续
+    let kid: I32 = proc_fork()
+    when kid == 0:
+        proc_run(hub_format("timeout 20 python3 tests/pki_jr_server.py %d %s %s > /dev/null 2>&1" as Ptr, port, pjoin(dir, "srv.pem"), pjoin(dir, "srv.key")) as Ptr)
+        proc_exit(0)
+
+    let url: Ptr = hub_format("https://127.0.0.1:%d/events" as Ptr, port) as Ptr
+    let ulen: I32 = hub_strlen(url)
+
+    # TLS 正例：重试到服务就绪；https 必须完成真握手
+    let c: Ptr = hub_sse_create()
+    let tries: I32 = 0
+    let rc: I32 = SSE_ERR_CONN
+    loop:
+        when tries >= 40: break
+        rc = hub_sse_connect_tls(c, url, ulen, tr)
+        when rc == 0:
+            break
+        hub_sleep_ms(200 as U32)
+        tries = tries + 1
+    u("sse.tls_ok", rc, 0)
+
+    # 两个事件逐字段回读（证明确实有密封往返，而不是「连上就算」）
+    let e1: Ptr = hub_sse_next(c)
+    let nm: Ptr = 0 as Ptr
+    let idv: Ptr = 0 as Ptr
+    let dat: Ptr = 0 as Ptr
+    when e1 != 0:
+        nm = ptr_read_ptr(ptr_add(e1, 32 as I32))
+        idv = ptr_read_ptr(ptr_add(e1, 40 as I32))
+        dat = ptr_read_ptr(ptr_add(e1, 48 as I32))
+    u("sse.ev1_name", streq(nm, "greeting" as Ptr), 1)
+    u("sse.ev1_id", streq(idv, "7" as Ptr), 1)
+    u("sse.ev1_data", streq(dat, "hello" as Ptr), 1)
+
+    let e2: Ptr = hub_sse_next(c)
+    let d2: Ptr = 0 as Ptr
+    when e2 != 0:
+        d2 = ptr_read_ptr(ptr_add(e2, 48 as I32))
+    u("sse.ev2_data", streq(d2, "world" as Ptr), 1)
+
+    when e1 != 0:
+        hub_sse_event_free(e1)
+    when e2 != 0:
+        hub_sse_event_free(e2)
+    hub_sse_close(c)
+
+    # 坏锚：服务器证书不在这张 trust 里 —— 握手信任失败必须拒接（不退回明文）
+    let cb: Ptr = hub_sse_create()
+    u("sse.badca", hub_sse_connect_tls(cb, url, ulen, tro), SSE_ERR_CONN)
+    hub_sse_close(cb)
+
+    # 明文入口遇 https 必须明确拒接（既有契约不因新增 TLS 孪生而放宽）
+    let cn: Ptr = hub_sse_create()
+    u("sse.no_tls", hub_sse_connect(cn, url, ulen), SSE_ERR_NO_TLS)
+    hub_sse_close(cn)
+
+    # 闭端口：https 档也要 Connection refused（不是握手失败）
+    let cc: Ptr = hub_sse_create()
+    let curl: Ptr = "https://127.0.0.1:1/events" as Ptr
+    u("sse.closed", hub_sse_connect_tls(cc, curl, hub_strlen(curl), tr), SSE_ERR_CONN)
+    hub_sse_close(cc)
+
+    hub_kill(kid, 9 as I32)
+    when units != SSE_TLS_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, SSE_TLS_UNITS) as Ptr)
+    code("sse.units", yes(units == SSE_TLS_UNITS), 1)
+    hub_println(hub_format("== SSE TLS 对拍完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails

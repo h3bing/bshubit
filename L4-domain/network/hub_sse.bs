@@ -3,9 +3,9 @@
 # @layer: L4-domain/network
 # @category: network
 # @description: SSE 客户端：事件解析/断线重连，事件与客户端双对象已融合（406/407）
-# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, hub_http.bs
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, hub_http.bs, hub_tls_con.bs
 # @ai_keywords: hub, sse, 事件流, L4
-# @usage: client = hub_sse_create() 后 hub_sse_connect/hub_sse_next/hub_sse_close 操作
+# @usage: client = hub_sse_create() 后 hub_sse_connect（明文）/ hub_sse_connect_tls（https）/ hub_sse_next/hub_sse_close 操作
 # @complexity: high
 # ================================================================
 # ================================================================
@@ -16,15 +16,17 @@ import "L1-base/hub_header.bs"
 import "L1-base/hub_text.bs"
 import "L4-domain/network/hub_http.bs"
 import "L4-domain/network/hub_url.bs"
+import "L4-domain/network/hub_tls_con.bs"
 
 # ----------------------------------------------------------------
 # 错误码：connect 的返回值。**分档而不是一律 -1** ——
-# 「https 不支持」与「连不上」必须可区分，调用方才知道该不该换传输层。
+# 「https 拿不到 TLS」与「连不上」必须可区分，调用方才知道该不该换传输层。
 # ----------------------------------------------------------------
 const SSE_ERR_ARG    = -1   # 参数非法
 const SSE_ERR_URL    = -2   # URL 解析不出 host
-const SSE_ERR_NO_TLS = -3   # **https:// 但本路径只支持明文**（见 connect 的注释）
-const SSE_ERR_CONN   = -4   # 连接建立失败
+const SSE_ERR_NO_TLS = -3   # https 拿不到 TLS：明文入口（hub_sse_connect）遇 https，
+                            # 或 TLS 入口装不上信任锚。**二者都拒接、都不降明文**。
+const SSE_ERR_CONN   = -4   # 连接/TLS 握手建立失败
 
 # ================================================================
 # ByteStream Net 库 — SSE (Server-Sent Events) Client
@@ -65,7 +67,7 @@ view HubSseClient:
     buf_len: I32 @ 48    # bytes in buffer
     connected: Bool @ 52
     last_id: Ptr @ 56    # last event ID (for Last-Event-ID header)
-    url: Ptr @ 64        # URL string
+    tls_con: Ptr @ 64    # TLS 会话句柄（HubTlsCon）；0 = 明文裸 fd（走 sock）
 
 # --------------------------------------------------------
 # 创建 SSE client
@@ -88,8 +90,19 @@ fn hub_sse_create() -> Ptr:
 # --------------------------------------------------------
 # 连接 to SSE endpoint
 # --------------------------------------------------------
+# 明文专用入口：`https://` 一律明拒（SSE_ERR_NO_TLS），绝不静默按明文连。
+# 要真 TLS 用 hub_sse_connect_tls（下面），由它按 scheme 选通道。
 fn hub_sse_connect(client: Ptr, url: Ptr, hub_url_len: I32) -> I32:
-    # 返回值分档：-1 参数 / -2 URL 解析不出 host / -3 https 不支持 / -4 连不上。
+    return hub_sse_connect_ex(client, url, hub_url_len, 0 as U8, 0 as Ptr)
+
+# 按 scheme 选通道：http:// → 明文裸 fd；https:// → 真 TLS（持有 HubTlsCon）。
+# trust 为信任锚（0 = 回落 hub_tls_trust_sys() 系统 CA）；装不上锚即拒接，
+# **绝不静默退回明文**（与 hub_notify / net_pipe 同一条纪律）。
+fn hub_sse_connect_tls(client: Ptr, url: Ptr, hub_url_len: I32, trust: Ptr) -> I32:
+    return hub_sse_connect_ex(client, url, hub_url_len, 1 as U8, trust)
+
+fn hub_sse_connect_ex(client: Ptr, url: Ptr, hub_url_len: I32, allow_tls: U8, trust: Ptr) -> I32:
+    # 返回值分档：-1 参数 / -2 URL 解析不出 host / -3 https 不可用 / -4 连不上。
     # 原来一律 -1，调用方分不出「换传输层就能好」与「重试也没用」。
     when client == null || url == null || hub_url_len <= 0: return SSE_ERR_ARG
     # Parse URL to extract host and path
@@ -122,16 +135,17 @@ fn hub_sse_connect(client: Ptr, url: Ptr, hub_url_len: I32) -> I32:
     # 被剥掉前缀、连明文 80 端口，全程无 TLS、不报任何错**。凭据那一侧是真的：
     # `llm_wire_build`（`llm_wire.bs:286`）把 `Authorization: %s` 写进明文请求头。
     # **不通是失败；静默降级是把凭据发出去** —— 后者严重得多，所以宁可拒接。
-    # 本路径经 `hub_http_connect`，而那条是明文专用（hub_http.bs:317 自陈）。
-    # 真要 https，走 `L6-app/agent/llm/transport_https.bs`（agent 已在用那一套）。
-    when skip == 8:
+    # 本路径经 `hub_http_connect`（明文专用，hub_http.bs:317 自陈）；要 https 就
+    # 走 `hub_sse_connect_tls`（allow_tls=1，真 hub_tls_con），不要静默降级。
+    # 两条归宿都不降级：allow_tls=0 明确拒接；allow_tls=1 走真 TLS（见上）。
+    when skip == 8 && allow_tls == 0:
         return SSE_ERR_NO_TLS
 
     # Find path and extract host
-    # 端口默认值**跟着 scheme 走**（http→80 / https→443）。本函数已在上面
-    # 拒掉 https，所以这里落到 80 —— 但它不再是「无条件 80」而是「按 scheme」，
-    # 将来若这里放开 https，端口那一半已经是对的。
-    let port: I32 = 80  # http 的默认端口（https 已在上面拒接）
+    # 端口默认值**跟着 scheme 走**（http→80 / https→443）。
+    let port: I32 = 80              # http 默认端口
+    when skip == 8:
+        port = 443                  # https 默认端口
     let i: I32 = skip
     loop:
         when i >= hub_url_len: break
@@ -159,12 +173,28 @@ fn hub_sse_connect(client: Ptr, url: Ptr, hub_url_len: I32) -> I32:
     ptr_memcpy(host_ptr, ptr_add(url, skip as I32), host_len as U64)
     ptr_write_u8(ptr_add(host_ptr, host_len as I32), 0)
 
-    # Connect using hub_http_connect (returns socket fd)
-    let sock: I32 = hub_http_connect(host_ptr, port, false) as I32
-    ptr_free(host_ptr)
-    when sock < 0: return SSE_ERR_CONN
+    # 按 scheme 选传输层：https（allow_tls=1）→ 真 TLS（持 HubTlsCon），
+    # 否则明文裸 fd。两条都不降级。
+    let sock: I32 = -1
+    let tcon: Ptr = 0 as Ptr
+    when skip == 8:
+        let anchor: Ptr = trust
+        when anchor == 0:
+            anchor = hub_tls_trust_sys()
+        when anchor == 0:
+            ptr_free(host_ptr)
+            return SSE_ERR_NO_TLS
+        tcon = hub_tls_open(host_ptr, port as U16, 10000 as I32, anchor)
+        ptr_free(host_ptr)
+        when tcon == 0:
+            return SSE_ERR_CONN
+        ptr_write_ptr(ptr_add(client, 64 as I32), tcon)
+    else:
+        sock = hub_http_connect(host_ptr, port, false) as I32
+        ptr_free(host_ptr)
+        when sock < 0: return SSE_ERR_CONN
+        ptr_write_i32(ptr_add(client, 32 as I32), sock)
 
-    ptr_write_i32(ptr_add(client, 32 as I32), sock)
     ptr_write_bool(ptr_add(client, 52 as I32), true)
     
     # Send GET with Accept: text/event-stream
@@ -249,17 +279,20 @@ fn hub_sse_connect(client: Ptr, url: Ptr, hub_url_len: I32) -> I32:
         ptr_write_u8(ptr_add(req_buf, pos + 1 as I32), 10)  # \n
         pos = pos + 2
     
-    # Connection: keep-alive + empty line
+    # Connection: keep-alive + empty line（26 字节：含收尾的空行 \r\n\r\n）
     let hdr_conn: Ptr = hub_from_cstr("Connection: keep-alive\r\n\r\n")
     let ki: I32 = 0
     loop:
-        when ki >= 24: break
+        when ki >= 26: break
         ptr_write_u8(ptr_add(req_buf, (pos + ki) as I32), ptr_read_u8(ptr_add(hdr_conn, ki as I32)))
         ki = ki + 1
-    pos = pos + 24
+    pos = pos + 26
     ptr_free(hdr_conn)
     
-    hub_send(sock, req_buf, pos as U64, 0)
+    when tcon != 0:
+        hub_tls_send_all(tcon, req_buf, pos)
+    else:
+        hub_send(sock, req_buf, pos as U64, 0)
     ptr_free(req_buf)
 
     return 0
@@ -298,12 +331,14 @@ fn hub_sse_parse_event(buf: Ptr, buf_len: I32, event: Ptr) -> I32:
             line_end = line_end + 1
         
         let line_len: I32 = line_end - line_start
-        # Strip \r\n
+        # Strip 行尾 \r\n：先剥 \n，再剥 \r（单 \n 与 \r\n 两种行尾都要剥干净）。
+        # 原来只剥 \r 不剥 \n，于是 `data: hello\n` 的值会带上一整个换行 ——
+        # 首个 live SSE 门禁（sse_tls）当场把它暴露出来。
         let real_len: I32 = line_len
+        when real_len > 0 && ptr_read_u8(ptr_add(buf, (line_start + real_len - 1) as I32)) == 10:
+            real_len = real_len - 1
         when real_len > 0 && ptr_read_u8(ptr_add(buf, (line_start + real_len - 1) as I32)) == 13:
             real_len = real_len - 1
-        when real_len == 1 && ptr_read_u8(ptr_add(buf, line_start as I32)) == 10:
-            real_len = 0
         
         # Empty line = event boundary
         when real_len == 0:
@@ -430,6 +465,7 @@ fn hub_sse_parse_event(buf: Ptr, buf_len: I32, event: Ptr) -> I32:
 fn hub_sse_next(client: Ptr) -> Ptr:
     when client == null: return null
     let sock: I32 = ptr_read_i32(ptr_add(client, 32 as I32))
+    let tcon: Ptr = ptr_read_ptr(ptr_add(client, 64 as I32))
     let buf: Ptr = ptr_read_ptr(ptr_add(client, 40 as I32))
     let buf_len: I32 = ptr_read_i32(ptr_add(client, 48 as I32))
     
@@ -470,9 +506,13 @@ fn hub_sse_next(client: Ptr) -> Ptr:
             ptr_write_i32(ptr_add(client, 48 as I32), buf_len)
             continue
         
-        let n: I32 = hub_recv(sock, ptr_add(buf, buf_len as I32), space as U64, 0)
+        let n: I32 = 0
+        when tcon != 0:
+            n = hub_tls_read(tcon, ptr_add(buf, buf_len as I32), space)
+        else:
+            n = hub_recv(sock, ptr_add(buf, buf_len as I32), space as U64, 0)
         when n <= 0:
-            return null  # Disconnected
+            return null  # Disconnected / TLS 收尾
         buf_len = buf_len + n
         ptr_write_i32(ptr_add(client, 48 as I32), buf_len)
 
@@ -482,7 +522,11 @@ fn hub_sse_next(client: Ptr) -> Ptr:
 fn hub_sse_close(client: Ptr) -> Void:
     when client == null: return
     let sock: I32 = ptr_read_i32(ptr_add(client, 32 as I32))
-    when sock >= 0: hub_sys_close(sock)
+    let tcon: Ptr = ptr_read_ptr(ptr_add(client, 64 as I32))
+    when tcon != 0:
+        hub_tls_close(tcon)     # 内含 fd 关闭
+    else:
+        when sock >= 0: hub_sys_close(sock)
     let buf: Ptr = ptr_read_ptr(ptr_add(client, 40 as I32))
     let last_id: Ptr = ptr_read_ptr(ptr_add(client, 56 as I32))
     when buf != null: ptr_free(buf)

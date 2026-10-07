@@ -15,6 +15,23 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(body)
         self.close_connection = True
 
+    def do_GET(self):
+        # SSE：两个事件，写完整段即收尾（hub_sse 的解析器忽略 HTTP 头行，只吃字段行）
+        body = (b"event: greeting\n"
+                b"id: 7\n"
+                b"data: hello\n"
+                b"\n"
+                b"data: world\n"
+                b"\n")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        self.close_connection = True
+
     def log_message(self, *a):
         pass
 

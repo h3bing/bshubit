@@ -11149,3 +11149,57 @@ impl 一并把 `pipe.ctx = c` 改成写穿 `(*(p as *NetPipe)).ctx`（close impl
 与 `tls_ossl`（32 格）里完成，本卷不重复造；`net_pipe_tls` 管的是**接线**
 ——「`use_tls` 真的选了通道 / 失败不降级 / 同一 host 明文仍通」。
 python3 与 openssl 是既有的门外依赖（tls_net_con 同款），不是本卷新引入的。
+
+### 109 T-NET-01 ② 收口：hub_sse 真接 TLS，并拔掉两个「从没真连过」的既存 bug（2026-10-07）
+
+**缺口补判**：T-NET-01 ② 收掉 JSON-RPC（§107）与 net_pipe（§108）后，`hub_sse`
+是最后一条仍走裸 fd 的 https 通道：`hub_sse_connect` 对 `https://` 明确回
+`SSE_ERR_NO_TLS`。这是 §98 的**诚实拒接**（好过静默降明文），但 ② 的落点是
+「把这条通道也真接上 TLS」，而不是永远停在拒接。
+
+**接线形状**：新增 `hub_sse_connect_tls(client, url, len, trust)`（https 真走
+`hub_tls_con`；`trust=0` 回落 `hub_tls_trust_sys()` 系统 CA，**装不上锚即拒接、
+绝不退回明文**），与明文入口共用 `hub_sse_connect_ex(..., allow_tls, trust)`；
+`hub_sse_connect` 保持原样明确拒接（既有门禁 `https_no_downgrade` 必须仍绿）。
+客户端把原来那个**写而无读**的死字段 `url@64` 改成 `tls_con@64`——不复用就不必
+扩结构、也不必动 `net_sse_realtime` 那个 64 字节的旧探针；`hub_sse_next` 按
+`tls_con` 分派 `hub_tls_read`/`hub_recv`，`hub_sse_close` 分派
+`hub_tls_close`/`hub_sys_close`（前者内含 fd 关闭，不再二次关）。
+
+**先归因：两个被「从没有门禁真连过一条 SSE」完整掩盖的既存 bug**——
+接完 TLS 后事件仍回读不到，追下去发现根本轮不到 TLS 层：
+
+1. **请求头的终止空行只拷了 24/26 字节**：`Connection: keep-alive\r\n\r\n` 是
+   26 字节，代码 `loop: when ki >= 24: break` 只拷 24，把结尾那个空行
+   （`\r\n\r\n` 的第二半）丢了。HTTP 头永远没有终止空行 → 服务端一直等，
+   **根本不会回应**。改成 26。这不是 TLS 引入的，明文路径同样中招——只是此前
+   没有任何门禁真连过一个 SSE 端点。
+2. **事件解析只剥 `\r` 不剥 `\n`**：`hub_sse_parse_event` 找行时把 `\n` 算进
+   `line_len`，随后只对 `\r` 做裁剪，于是 `data: hello\n` 的值是 `hello\n`、
+   `event: greeting\n` 的名字是 `greeting\n`。改成**先剥 `\n` 再剥 `\r`**
+   （单 `\n` 与 `\r\n` 两种行尾都干净）。旧探针 `net_sse_debug` 是 skipped、
+   且无金标，不受影响。
+
+**门禁 `sse_tls`（进门禁，10 格 + 覆盖行数守线）**：扩展
+`tests/pki_jr_server.py` 加 `do_GET`（流两个 SSE 事件；POST 行为不变），起本地
+python TLS 服务当对面，测试 CA 作锚：
+- `sse.trust`/`sse.trust_other`：两张测试锚装机成功；
+- `sse.tls_ok` + `sse.ev1_name`/`sse.ev1_id`/`sse.ev1_data`/`sse.ev2_data`：
+  真握手 + 两个事件**逐字段**回读（不是「连上就算」）；
+- `sse.badca`：同 host/port，换无关锚 → 必须 `SSE_ERR_CONN`（信任失败不降级）；
+- `sse.no_tls`：明文入口遇 `https://` 必须回 `SSE_ERR_NO_TLS`（新增 TLS 孪生
+  **不放宽**既有契约）；
+- `sse.closed`：闭端口 https 档必须 `SSE_ERR_CONN`。
+
+**反向注入 4 条，每条精确红、恢复后逐字节一致**：
+- 注入 A（https 档悄悄退回明文 `hub_http_connect`）→ `ev1_*`/`ev2_data` 4 格
+  + `sse.badca` 一红（`badca` 变「明文连上了、rc=0」，正是不能接受的降级）；
+- 注入 B（`hub_sse_next` 不持 `HubTlsCon`、仍走裸 fd）→ 4 格事件红；
+- 注入 C（请求终止空行退回 24 字节）→ 4 格事件红（真握手仍过，说明这格钉的是
+  「往返真的通」而不是「握手成功」）；
+- 注入 D（解析退回只剥 `\r`）→ 4 格事件红。
+
+**诚实记账**：TLS 记录层的字节级对拍在 `tls_net_con` 与 `tls_ossl`，本卷不重复
+造；`sse_tls` 管的是**接线**（https 真选通道 / 失败不降级 / 明文入口不放宽）
+以及上面两个被「从没真连过」掩盖的既存 bug。python3 与 openssl 是既有的门外
+依赖（tls_net_con 同款），不是本卷新引入的。
