@@ -1,0 +1,140 @@
+# ================================================================
+# @title: pop3_tls 门禁 — POP3 隐式 TLS（POP3S）改走真 TLS（hub_tls_con）
+# @layer: tests
+# @category: test
+# @description: 收 T-NET-03 的 pop3 一格：hub_pop3 原零 TLS 引用。新增
+#   `hub_pop3_connect_tls(server,port,trust)` 走真握手（缺省锚回落系统 CA、
+#   装不上即拒接**绝不降级明文**）；并把收发统一到 `hub_pop3_write`/
+#   `hub_pop3_read_line`/`hub_pop3_read_byte`：TLS 走 `hub_tls_send_all`/
+#   `hub_tls_read`（记录整条返回 vs 逐字节读行，加 `tls_rbuf` 跨记录续用），
+#   明文仍走 net_send_all/net_recv_line。本卷起 tests/pop3_tls_server.py（隐式
+#   TLS 口 + 明文口，只谈 TLS1.2 + AES256-GCM-SHA384）：隐式 TLS 要真握手并
+#   把 USER/PASS/STAT/LIST/RETR/NOOP 在密封通道上走通；RETR 点终止多行正文必须
+#   被完整吃掉（随后 NOOP 仍对齐），坏锚必须拒接，明文口上跑隐式 TLS 必须失败。
+# @related: L4-domain/network/hub_pop3.bs, L4-domain/network/hub_tls_con.bs, tests/pop3_tls_server.py
+# @usage: bash tests/run.sh pop3_tls    # 需要 openssl 与 python3
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/network/hub_tls_con.bs"
+import "L4-domain/network/hub_pop3.bs"
+
+const POP3_UNITS: I32 = 11
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, got: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(got == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s got=%d want=%d ok=%d" as Ptr, tag, got, want, ok) as Ptr)
+    return
+
+fn code(tag: Ptr, got: I32, want: I32):
+    let ok: I32 = yes(got == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, got, want, ok) as Ptr)
+    return
+
+fn pjoin(dir: Ptr, name: Ptr) -> Ptr:
+    return hub_format("%s/%s" as Ptr, dir, name) as Ptr
+
+fn mint(dir: Ptr, cn: Ptr):
+    proc_run(hub_format("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/%s.key -out %s/%s.pem -days 1 -subj \"/CN=%s\" -addext \"subjectAltName=DNS:www.example.com,IP:127.0.0.1\" -addext \"basicConstraints=critical,CA:TRUE\" -addext \"keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\" -addext \"extendedKeyUsage=serverAuth\" > /dev/null 2>&1" as Ptr, dir, cn, dir, cn, cn) as Ptr)
+    return
+
+# 连接隐式 TLS 的 POP3S 口（重试到服务就绪）
+fn connect_tls_retry(port: I32, tr: Ptr) -> Ptr:
+    let c: Ptr = null
+    let tries: I32 = 0
+    loop:
+        when tries >= 40: break
+        c = hub_pop3_connect_tls("127.0.0.1", port, tr)
+        when c != null: break
+        hub_sleep_ms(200 as U32)
+        tries = tries + 1
+    return c
+
+fn main() -> I32:
+    let pid: I32 = hub_getpid()
+    let dir: Ptr = hub_format("/tmp/bshu_pop3_tls%d" as Ptr, pid) as Ptr
+    let base: I32 = 34000 + (pid * 7 + (hub_time_micros() % 1000) as I32) % 2000
+    let port: I32 = base          # 隐式 TLS 口（995 形状）
+    let port2: I32 = base + 1     # 明文口（110 形状）
+    proc_run(hub_format("rm -rf %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    proc_run(hub_format("mkdir -p %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    mint(dir, "srv" as Ptr)
+    mint(dir, "other" as Ptr)
+
+    let tr: Ptr = hub_trust_new()
+    let ac: Ptr = ptr_calloc(1, 8 as U64)
+    let wc: Ptr = ptr_calloc(1, 8 as U64)
+    u("pop3.trust", hub_trust_load_file(tr, pjoin(dir, "srv.pem"), ac, wc), 0)
+    let tro: Ptr = hub_trust_new()
+    let ac2: Ptr = ptr_calloc(1, 8 as U64)
+    let wc2: Ptr = ptr_calloc(1, 8 as U64)
+    u("pop3.trust_other", hub_trust_load_file(tro, pjoin(dir, "other.pem"), ac2, wc2), 0)
+
+    let kid: I32 = proc_fork()
+    when kid == 0:
+        proc_run(hub_format("timeout 25 python3 tests/pop3_tls_server.py %d %d %s %s > /dev/null 2>&1" as Ptr, port, port2, pjoin(dir, "srv.pem"), pjoin(dir, "srv.key")) as Ptr)
+        proc_exit(0)
+
+    # 隐式 TLS：真握手 + 登录 + STAT
+    let c: Ptr = connect_tls_retry(port, tr)
+    u("pop3.tls_ok", yes(c != null), 1)
+    u("pop3.tls_login", yes(c != null && hub_pop3_login(c, "user", "pass")), 1)
+    u("pop3.tls_stat", yes(c != null && hub_pop3_stat(c) == 2), 1)
+    when c != null: hub_pop3_close(c)
+
+    # 隐式 TLS：LIST（读回应以 '+' 起）与 RETR 点终止多行后流仍对齐（NOOP 成功）
+    let c2: Ptr = connect_tls_retry(port, tr)
+    let list_ok: I32 = 0
+    when c2 != null && hub_pop3_login(c2, "user", "pass"):
+        let lb: Ptr = hub_pop3_list(c2, 0)
+        when lb != null && ptr_read_u8(lb) == 43:
+            list_ok = 1
+    u("pop3.tls_list", list_ok, 1)
+    when c2 != null: hub_pop3_close(c2)
+
+    let c3: Ptr = connect_tls_retry(port, tr)
+    let retr_ok: I32 = 0
+    when c3 != null && hub_pop3_login(c3, "user", "pass"):
+        hub_pop3_retr(c3, 1)
+        when hub_pop3_noop(c3):
+            retr_ok = 1
+    u("pop3.tls_retr_noop", retr_ok, 1)
+    when c3 != null: hub_pop3_close(c3)
+
+    # 坏锚：证书不在这张 trust 里 —— 必须拒接（不降级明文）
+    u("pop3.badca", yes(hub_pop3_connect_tls("127.0.0.1", port, tro) == null), 1)
+
+    # 明文口上跑隐式 TLS：握手必失败（不是「先明文再假装 TLS」）
+    let cpw: Ptr = hub_pop3_connect_tls("127.0.0.1", port2, tr)
+    u("pop3.tls_on_plain", yes(cpw == null), 1)
+    when cpw != null: hub_pop3_close(cpw)
+
+    # 明文口正常可用（证明 TLS 改动没把明文路径弄坏）
+    let cpp: Ptr = hub_pop3_connect("127.0.0.1", port2)
+    u("pop3.plain_ok", yes(cpp != null && hub_pop3_login(cpp, "user", "pass")), 1)
+    when cpp != null: hub_pop3_close(cpp)
+
+    # 端口没人：隐式 TLS 连接失败
+    u("pop3.closed", yes(hub_pop3_connect_tls("127.0.0.1", 1, tr) == null), 1)
+
+    proc_run(hub_format("kill %d > /dev/null 2>&1" as Ptr, kid) as Ptr)
+    code("pop3.units", yes(units == POP3_UNITS), 1)
+    hub_println(hub_format("== POP3 TLS 对拍完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return 0

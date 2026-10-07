@@ -11279,3 +11279,17 @@ python TLS 服务当对面，测试 CA 作锚：
 **诚实记账**：TLS 记录层的字节级对拍在 `tls_net_con`/`tls_ossl`，本卷不重复造；
 `smtp_tls` 管的是**接线**（465 真握手 / STARTTLS 就地升格 / 失败不降级 /
 明文口不放宽）。python3 与 openssl 是既有的门外依赖（tls_net_con 同款）。
+
+### 111 T-NET-03（POP3 切片）：`hub_pop3` 零 TLS 引用 → pop3s 走真握手 【已修复】【高危】
+
+- **现象**：`hub_pop3.bs` 全文无任何 TLS 引用，只有 `hub_pop3_connect(server, 110)` 一条明文路径；995/POP3S 无从谈起，且 `hub_pop3_login` 会把口令明文写进 socket。
+- **根源**：POP3 客户端自迁移以来从未接入传输层加密；同族的 SMTP/SSE/jsonrpc 已收口（§109/§110），POP3 是 T-NET-03 五协议里先做的一格。
+- **解决**：
+  - conn 结构 76 → 104：加 `tls_con@80`（HubTlsCon，明文为 null）、`tls_rbuf@88`（记录读缓冲）、`tls_rlen@96`、`tls_rpos@100`。同步 `L4-domain/README.md` 的 `HUB_POP3_CONN` 字节数。
+  - 新增 `hub_pop3_connect_tls(server, port, trust)`：`hub_tls_open` 真握手后建 conn（sock=-1，fd 归 TLS 句柄）。信任锚缺省回落 `hub_tls_trust_sys()`，**装不上即拒接、绝不降级明文**。
+  - 收发统一包装：`hub_pop3_write` / `hub_pop3_send_line`（TLS 走 `hub_tls_send_all`，明文走 `net_send_all`/`net_send_line`）、`hub_pop3_read_line` / `hub_pop3_read_byte`（TLS 走 `hub_tls_read`，明文走 `net_recv_line`/`hub_recv`）。`hub_pop3_close` 按 `tls_con` 分派 `hub_tls_close` 或 `hub_sys_close`，并释放 `tls_rbuf`。
+  - 记录层语义：`hub_tls_read` 整条记录返回，而 POP3 逐字节读行/读正文，边界不一致。`hub_pop3_tls_fill` 把多余字节留在 `tls_rbuf` 跨调用续用（**不能用 cap=1 读一字节**：`hub_hs_read` 对 `plen > bcap` 直接返错、绝不截断）。
+  - 顺带修既存 bug：RETR 点终止只断在 `.`，不消费终止行的 CRLF，导致其后任何命令先读到残留空行而错位（TLS/明文同此）。改为吃掉到 LF。
+- **门禁**：`tests/cases/pop3_tls.bs`（11 格 + units 守线），夹具 `tests/pop3_tls_server.py`（隐式 TLS 口 + 明文口，只谈 TLS1.2 + AES256-GCM-SHA384，形状同 smtp_tls_server）。覆盖：真握手/登录/STAT/LIST/RETR→NOOP 流对齐/坏锚拒接/明文口上跑隐式 TLS 必败/明文口正常/端口无人。夹具把 STAT 与 RETR 响应**故意拆成两条 TLS 记录**发，专验跨记录续用缓冲。
+- **反向注入 4 条各精确红**：A 握手失败降级明文 → `tls_on_plain` 红；B 读缓冲不跨记录续用（每字节重取记录）→ `tls_ok/tls_login/tls_stat/tls_list/tls_retr_noop/plain_ok` 红；C TLS 发送分支不真写 → `tls_login/tls_stat/tls_list/tls_retr_noop/plain_ok` 红；D 不消费点终止 CRLF → `tls_retr_noop` 红。恢复后与金标逐字节一致。
+- **位置**：`L4-domain/network/hub_pop3.bs`（conn 结构与 connect/收发/close）、`tests/pop3_tls_server.py`、`tests/cases/pop3_tls.bs`。T-NET-03 仍余 imap→imaps、ftp→ftps、mqtt→mqtts（ws_server 视范围）。

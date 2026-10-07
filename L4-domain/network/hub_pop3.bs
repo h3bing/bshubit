@@ -2,10 +2,10 @@
 # @title: HubPOP3 — 邮件协议
 # @layer: L4-domain/network
 # @category: network
-# @description: POP3 客户端 (RFC 1939)：收发/行读取复用公共层，命令拼接用 L1 文本模块，正文用 L2 缓冲自动扩容
-# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_buffer.bs, L2-structure/hub_slice.bs, net_common.bs, hub_message.bs, hub_url.bs
+# @description: POP3 客户端 (RFC 1939)：收发/行读取复用公共层，命令拼接用 L1 文本模块，正文用 L2 缓冲自动扩容；995 隐式 TLS 走 hub_tls_con 真握手
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_buffer.bs, L2-structure/hub_slice.bs, net_common.bs, hub_tls_con.bs, hub_message.bs, hub_url.bs
 # @ai_keywords: hub, pop3, 邮件, 行协议, L4
-# @usage: conn = hub_pop3_connect(server, 110) 后 hub_pop3_login/hub_pop3_list/hub_pop3_retr 操作
+# @usage: conn = hub_pop3_connect(server, 110) 或用 hub_pop3_connect_tls(server, 995, trust) 走隐式 TLS，再 hub_pop3_login/hub_pop3_list/hub_pop3_retr 操作
 # @complexity: high
 # ================================================================
 # ================================================================
@@ -18,6 +18,7 @@ import "L2-structure/hub_slice.bs"
 import "L2-structure/hub_buffer.bs"
 import "L4-domain/network/hub_url.bs"
 import "L4-domain/network/net_common.bs"
+import "L4-domain/network/hub_tls_con.bs"
 import "L1-base/hub_text.bs"
 
 # ============ 迁移自 hub/net/pop3.bs ============
@@ -41,25 +42,33 @@ view HubPOP3Conn:
     buf_len: I32 @ 64       # buffer size
     msg_count: I32 @ 68     # mailbox message count
     total_size: I32 @ 72    # mailbox total size in octets
+    tls_con: Ptr @ 80       # TLS 通道句柄（HubTlsCon；明文为 null）
+    tls_rbuf: Ptr @ 88      # TLS 记录读缓冲（跨记录续用；明文路径不用）
+    tls_rlen: I32 @ 96      # 缓冲中有效字节数
+    tls_rpos: I32 @ 100     # 缓冲读位置
+
+# POP3 连接结构字节数（含 TLS 那四个字段）
+const POP3_CONN_SIZE: I32 = 104
 
 # POP3 response codes
 const POP3_OK: I32 = 1
 const POP3_ERR: I32 = 2
 
 # --------------------------------------------------------
-# 连接 to POP3 server
+# 信任锚：显式锚优先；缺省回落系统 CA（装不上返回 null → 调用方拒接，绝不降级明文）
 # --------------------------------------------------------
-fn hub_pop3_connect(server: string, port: I32) -> Ptr:
-    when server == null: return null
-    # TCP 连接建立复用网络公共层
-    let sock: I32 = net_connect_tcp(server, port)
-    when sock < 0: return null
-    let conn: Ptr = ptr_alloc(76 as U64)
-    when conn == null:
-        hub_sys_close(sock)
-        return null
-    # 初始化统一头部（type = HUB_POP3_CONN, size = 76）
-    let conn_header: HubHeader = hub_header_create(HUB_POP3_CONN, 76 as U32)
+fn hub_pop3_trust_or_sys(trust: Ptr) -> Ptr:
+    when trust != null: return trust
+    return hub_tls_trust_sys()
+
+# --------------------------------------------------------
+# 分配并初始化一条 POP3 连接。sock = -1 表示底层 fd 已归 TLS 句柄保管。
+# --------------------------------------------------------
+fn hub_pop3_conn_new(server: string, port: I32, sock: I32, tls: Ptr) -> Ptr:
+    let conn: Ptr = ptr_alloc(POP3_CONN_SIZE as U64)
+    when conn == null: return null
+    # 初始化统一头部（type = HUB_POP3_CONN）
+    let conn_header: HubHeader = hub_header_create(HUB_POP3_CONN, POP3_CONN_SIZE as U32)
     ptr_memcpy(conn, conn_header as Ptr, HUB_HEADER_SIZE as U64)
     ptr_write_i32(ptr_add(conn, 32 as I32), sock)
     ptr_write_ptr(ptr_add(conn, 40 as I32), server)
@@ -70,7 +79,137 @@ fn hub_pop3_connect(server: string, port: I32) -> Ptr:
     ptr_write_i32(ptr_add(conn, 64 as I32), 65536)
     ptr_write_i32(ptr_add(conn, 68 as I32), 0)
     ptr_write_i32(ptr_add(conn, 72 as I32), 0)
+    ptr_write_ptr(ptr_add(conn, 80 as I32), tls)
+    ptr_write_ptr(ptr_add(conn, 88 as I32), null)
+    ptr_write_i32(ptr_add(conn, 96 as I32), 0)
+    ptr_write_i32(ptr_add(conn, 100 as I32), 0)
+    return conn
+
+# --------------------------------------------------------
+# 发送：TLS 走 hub_tls_send_all（真密封），明文走 net_send_all。返回是否全送出。
+# --------------------------------------------------------
+fn hub_pop3_write(conn: Ptr, data: Ptr, len: I32) -> Bool:
+    let tls: Ptr = ptr_read_ptr(ptr_add(conn, 80 as I32))
+    when tls != null:
+        return hub_tls_send_all(tls, data, len) == len
+    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    return net_send_all(sock, data, len)
+
+# 行发送（自动追加 CRLF）：TLS 走 write，明文走 net_send_line
+fn hub_pop3_send_line(conn: Ptr, cmd: string) -> Bool:
+    let tls: Ptr = ptr_read_ptr(ptr_add(conn, 80 as I32))
+    when tls == null:
+        let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        return net_send_line(sock, cmd)
+    let line: Ptr = hub_text_cat2(cmd, "\r\n")
+    when line == null: return false
+    let ok: Bool = hub_pop3_write(conn, line, hub_bytes(line))
+    ptr_free(line)
+    return ok
+
+# 确保 TLS 读缓冲里有未消费字节；没有则拉一条记录。返回 true 表示可读。
+# TLS 记录整条返回、POP3 是逐字节读行，边界不一致，多出来的字节留在缓冲里跨调用续用。
+fn hub_pop3_tls_fill(conn: Ptr, tls: Ptr) -> Bool:
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(conn, 88 as I32))
+    when rbuf == null:
+        rbuf = ptr_alloc(4096 as U64)
+        when rbuf == null: return false
+        ptr_write_ptr(ptr_add(conn, 88 as I32), rbuf)
+        ptr_write_i32(ptr_add(conn, 96 as I32), 0)
+        ptr_write_i32(ptr_add(conn, 100 as I32), 0)
+    when ptr_read_i32(ptr_add(conn, 100 as I32)) >= ptr_read_i32(ptr_add(conn, 96 as I32)):
+        let got: I32 = hub_tls_read(tls, rbuf, 4096)
+        when got <= 0: return false
+        ptr_write_i32(ptr_add(conn, 96 as I32), got)
+        ptr_write_i32(ptr_add(conn, 100 as I32), 0)
+    return true
+
+# 读一行（自动剥离 CRLF、NUL 结尾）：TLS 走真记录层，明文走 net_recv_line。
+# 语义与 net_recv_line 对齐（读到 \n、剥行尾 \r、返回字节数）。
+fn hub_pop3_read_line(conn: Ptr, buf: Ptr, cap: I32) -> I32:
+    let tls: Ptr = ptr_read_ptr(ptr_add(conn, 80 as I32))
+    when tls == null:
+        let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        return net_recv_line(sock, buf, cap)
+    when buf == null || cap <= 0:
+        return -1
+    let pos: I32 = 0
+    loop:
+        when pos >= cap - 1:
+            return -1
+        when hub_pop3_tls_fill(conn, tls) == false:
+            when pos == 0:
+                return -1
+            break
+        let rbuf: Ptr = ptr_read_ptr(ptr_add(conn, 88 as I32))
+        let rpos: I32 = ptr_read_i32(ptr_add(conn, 100 as I32))
+        let b: U8 = ptr_read_u8(ptr_add(rbuf, rpos))
+        ptr_write_i32(ptr_add(conn, 100 as I32), rpos + 1)
+        when b == 10:  # \n
+            break
+        ptr_write_u8(ptr_add(buf, pos as I32), b)
+        pos = pos + 1
+    when pos > 0:
+        when ptr_read_u8(ptr_add(buf, (pos - 1) as I32)) == 13:  # \r
+            pos = pos - 1
+    ptr_write_u8(ptr_add(buf, pos as I32), 0 as U8)
+    return pos
+
+# 读一个字节（RETR 多行正文用）：TLS 走缓冲，明文走裸 fd。
+fn hub_pop3_read_byte(conn: Ptr) -> I32:
+    let tls: Ptr = ptr_read_ptr(ptr_add(conn, 80 as I32))
+    when tls == null:
+        let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        let tmp: Ptr = ptr_alloc(1 as U64)
+        when tmp == null: return -1
+        let n: I32 = hub_recv(sock, tmp, 1 as U64, 0)
+        when n <= 0:
+            ptr_free(tmp)
+            return -1
+        let b: I32 = ptr_read_u8(tmp) as I32
+        ptr_free(tmp)
+        return b
+    when hub_pop3_tls_fill(conn, tls) == false:
+        return -1
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(conn, 88 as I32))
+    let rpos: I32 = ptr_read_i32(ptr_add(conn, 100 as I32))
+    let b: I32 = ptr_read_u8(ptr_add(rbuf, rpos)) as I32
+    ptr_write_i32(ptr_add(conn, 100 as I32), rpos + 1)
+    return b
+
+# --------------------------------------------------------
+# 连接 to POP3 server (plain TCP)
+# --------------------------------------------------------
+fn hub_pop3_connect(server: string, port: I32) -> Ptr:
+    when server == null: return null
+    # TCP 连接建立复用网络公共层
+    let sock: I32 = net_connect_tcp(server, port)
+    when sock < 0: return null
+    let conn: Ptr = hub_pop3_conn_new(server, port, sock, null)
+    when conn == null:
+        hub_sys_close(sock)
+        return null
     # Read server greeting (+OK ...)
+    let greeting: I32 = hub_pop3_recv_response(conn)
+    when greeting != POP3_OK:
+        hub_pop3_close(conn)
+        return null
+    return conn
+
+# --------------------------------------------------------
+# 隐式 TLS 连接（POP3S，端口 995）：TCP 连上即握手，读 +OK 问候。
+# 信任锚缺省回落系统 CA，装机失败即拒接、绝不降级明文。
+# --------------------------------------------------------
+fn hub_pop3_connect_tls(server: string, port: I32, trust: Ptr) -> Ptr:
+    when server == null: return null
+    let anchor: Ptr = hub_pop3_trust_or_sys(trust)
+    when anchor == 0: return null
+    let tls: Ptr = hub_tls_open(server, port as U16, 30000 as I32, anchor)
+    when tls == 0: return null
+    let conn: Ptr = hub_pop3_conn_new(server, port, -1, tls)
+    when conn == null:
+        hub_tls_close(tls)
+        return null
     let greeting: I32 = hub_pop3_recv_response(conn)
     when greeting != POP3_OK:
         hub_pop3_close(conn)
@@ -83,12 +222,11 @@ fn hub_pop3_connect(server: string, port: I32) -> Ptr:
 # --------------------------------------------------------
 fn hub_pop3_recv_response(conn: Ptr) -> I32:
     when conn == null: return POP3_ERR
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
     let buf_len: I32 = ptr_read_i32(ptr_add(conn, 64 as I32))
     when buf == null: return POP3_ERR
-    # 行读取复用网络公共层（自动剥离 CRLF 并追加终止符）
-    let n: I32 = net_recv_line(sock, buf, buf_len)
+    # 行读取：TLS 走真记录层，明文走网络公共层（都自动剥离 CRLF 并追加终止符）
+    let n: I32 = hub_pop3_read_line(conn, buf, buf_len)
     # Check +OK or -ERR
     when n < 3: return POP3_ERR
     let first: U8 = ptr_read_u8(buf)
@@ -101,8 +239,7 @@ fn hub_pop3_recv_response(conn: Ptr) -> I32:
 # --------------------------------------------------------
 fn hub_pop3_send_cmd(conn: Ptr, cmd: string) -> Bool:
     when conn == null: return false
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    return net_send_all(sock, cmd, hub_bytes(cmd))
+    return hub_pop3_write(conn, cmd, hub_bytes(cmd))
 
 # --------------------------------------------------------
 # USER 命令
@@ -113,8 +250,7 @@ fn hub_pop3_user(conn: Ptr, user: string) -> Bool:
     # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
     let cmd: Ptr = hub_text_cat2("USER ", user)
     when cmd == null: return false
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    let ok: Bool = net_send_line(sock, cmd)
+    let ok: Bool = hub_pop3_send_line(conn, cmd)
     ptr_free(cmd)
     when ok == false: return false
     return hub_pop3_recv_response(conn) == POP3_OK
@@ -128,8 +264,7 @@ fn hub_pop3_pass(conn: Ptr, pass: string) -> Bool:
     # 命令拼接复用 L1 文本模块；行发送复用网络公共层（自动追加 CRLF）
     let cmd: Ptr = hub_text_cat2("PASS ", pass)
     when cmd == null: return false
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    let ok: Bool = net_send_line(sock, cmd)
+    let ok: Bool = hub_pop3_send_line(conn, cmd)
     ptr_free(cmd)
     when ok == false: return false
     let resp: I32 = hub_pop3_recv_response(conn)
@@ -155,11 +290,10 @@ fn hub_pop3_stat(conn: Ptr) -> I32:
     when conn == null: return -1
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return -1
     when hub_pop3_send_cmd(conn, "STAT\r\n") == false: return -1
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
     when buf == null: return -1
-    # Read response line: +OK msg_count total_size（复用网络公共层，自动剥离 CRLF）
-    let pos: I32 = net_recv_line(sock, buf, 4096)
+    # Read response line: +OK msg_count total_size（TLS/明文都自动剥离 CRLF）
+    let pos: I32 = hub_pop3_read_line(conn, buf, 4096)
     when pos < 3: return -1
     # Parse "+OK N NN"
     when ptr_read_u8(buf) != 43: return -1  # not '+'
@@ -208,18 +342,16 @@ fn hub_pop3_list(conn: Ptr, msg_id: I32) -> Ptr:
         let list_cmd: Ptr = hub_text_cat2("LIST ", id_str)
         ptr_free(id_str)
         when list_cmd == null: return null
-        let lsock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-        let l_ok: Bool = net_send_line(lsock, list_cmd)
+        let l_ok: Bool = hub_pop3_send_line(conn, list_cmd)
         ptr_free(list_cmd)
         when l_ok == false: return null
     else:
         # LIST (all)
         when hub_pop3_send_cmd(conn, "LIST\r\n") == false: return null
-    # Read response（复用网络公共层，自动剥离 CRLF）
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    # Read response（TLS 走真记录层，明文走网络公共层）
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
     when buf == null: return null
-    when net_recv_line(sock, buf, 4096) < 0: return null
+    when hub_pop3_read_line(conn, buf, 4096) < 0: return null
     return buf
 
 # --------------------------------------------------------
@@ -229,21 +361,19 @@ fn hub_pop3_retr(conn: Ptr, msg_id: I32) -> HubMessage:
     let m: HubMessage = hub_message_create(0, null)
     when conn == null: return m
     when ptr_read_bool(ptr_add(conn, 53 as I32)) == false: return m
-    # RETR msg_id（命令拼接复用 L1 文本模块；行发送复用网络公共层）
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+    # RETR msg_id（命令拼接复用 L1 文本模块；行发送 TLS/明文分流）
     let id_str: Ptr = hub_string(msg_id)
     when id_str == null: return m
     let retr_cmd: Ptr = hub_text_cat2("RETR ", id_str)
     ptr_free(id_str)
     when retr_cmd == null: return m
-    let rsock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    let r_ok: Bool = net_send_line(rsock, retr_cmd)
+    let r_ok: Bool = hub_pop3_send_line(conn, retr_cmd)
     ptr_free(retr_cmd)
     when r_ok == false: return m
-    # Read response (+OK ... or -ERR)（复用网络公共层，自动剥离 CRLF）
+    # Read response (+OK ... or -ERR)（TLS 走真记录层，明文走网络公共层）
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
     when buf == null: return m
-    let pos: I32 = net_recv_line(sock, buf, 4096)
+    let pos: I32 = hub_pop3_read_line(conn, buf, 4096)
     when pos < 3: return m
     when ptr_read_u8(buf) != 43: return m  # not '+'
     # Read multiline data until .\r\n（复用 L2 缓冲结构，自动扩容避免截断）
@@ -253,8 +383,9 @@ fn hub_pop3_retr(conn: Ptr, msg_id: I32) -> HubMessage:
         buffer_free(data_buf)
         return m
     loop:
-        let n: I32 = hub_recv(sock, byte_tmp, 1 as U64, 0)
-        when n <= 0: break
+        let b: I32 = hub_pop3_read_byte(conn)
+        when b < 0: break
+        ptr_write_u8(byte_tmp, b as U8)
         buffer_write(data_buf, byte_tmp, 1 as U32)
         # Check for .\r\n termination
         let wp: I32 = data_buf.write_pos as I32
@@ -265,6 +396,12 @@ fn hub_pop3_retr(conn: Ptr, msg_id: I32) -> HubMessage:
             when b0 == 13 && b1 == 10 && b2 == 46:
                 # Remove the leading .\r\n (was actually \n.\r\n)
                 data_buf.write_pos = (wp - 2) as U32
+                # 终止行是 ".CRLF"：上一步断在 "."，还要吃掉终止的 CRLF，
+                # 否则后续命令会先把残留的空行读成回应而错位（TLS/明文同此）。
+                loop:
+                    let t: I32 = hub_pop3_read_byte(conn)
+                    when t < 0: break
+                    when t == 10: break
                 break
     let data_pos: I32 = data_buf.write_pos as I32
     buffer_ensure(data_buf, 1 as U32)
@@ -288,10 +425,9 @@ fn hub_pop3_dele(conn: Ptr, msg_id: I32) -> Bool:
     ptr_memcpy(ptr_add(cmd, 5 as I32), id_str, id_len as U64)
     ptr_memcpy(ptr_add(cmd, 5 + id_len as I32), "\r\n", 2 as U64)
     let len: I32 = 5 + id_len + 2
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    let sent: I32 = hub_send(sock, cmd, len as U64, 0)
+    let ok: Bool = hub_pop3_write(conn, cmd, len)
     ptr_free(cmd)
-    when sent <= 0: return false
+    when ok == false: return false
     return hub_pop3_recv_response(conn) == POP3_OK
 
 # --------------------------------------------------------
@@ -327,9 +463,15 @@ fn hub_pop3_quit(conn: Ptr) -> Bool:
 # --------------------------------------------------------
 fn hub_pop3_close(conn: Ptr) -> Void:
     when conn == null: return
-    let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    when sock > 0:
-        hub_sys_close(sock)
+    let tls: Ptr = ptr_read_ptr(ptr_add(conn, 80 as I32))
+    when tls != null:
+        hub_tls_close(tls)
+    else:
+        let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
+        when sock > 0:
+            hub_sys_close(sock)
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(conn, 88 as I32))
+    when rbuf != null: ptr_free(rbuf)
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 56 as I32))
     when buf != null: ptr_free(buf)
     ptr_free(conn)

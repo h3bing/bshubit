@@ -19,7 +19,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 |---|---|---|---|
 | HUB_PACKET | 400 | 网络包 | — |
 | HUB_TCP_SOCKET | 401 | TCP 套接字 | — |
-| HUB_POP3_CONN | 402 | POP3 连接 | 76 字节 |
+| HUB_POP3_CONN | 402 | POP3 连接 | 104 字节 |
 | HUB_FTP_CONN | 403 | FTP 连接 | 84 字节 |
 | HUB_SMTP_CONN | 404 | SMTP 连接 | 104 字节 |
 | HUB_IMAP_CONN | 405 | IMAP 连接 | 84 字节 |
