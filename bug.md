@@ -11306,3 +11306,14 @@ python TLS 服务当对面，测试 CA 作锚：
 - **反向注入 4 条各精确红**：A 握手失败降级明文 → `tls_on_plain`；B 读缓冲不跨记录 → `tls_login/tls_select/tls_logout/tls_search/tls_list/tls_noop/plain_ok`（7 格）；C TLS 发送分支不真写 → 同上 7 格；D 读行从不走 TLS 分支 → 含 `tls_ok` 在内 7 格。恢复后与金标逐字节一致。
 - **诚实记账**：select 所有权那处属**防御性修正**（原行为在本运行时未见崩溃），本卷的判据不隔离它，故不把它算进「4 条注入」。T-NET-03 仍余 ftp→ftps、mqtt→mqtts。
 - **位置**：`L4-domain/network/hub_imap.bs`、`tests/imap_tls_server.py`、`tests/cases/imap_tls.bs`。
+
+### 113 T-NET-03（MQTT 切片）：`hub_mqtt` 零 TLS 引用 → mqtts 走真握手，并揪出两个「只发不收」时被掩盖的既存 bug 【已修复】【高危】
+
+- **现象**：`hub_mqtt.bs` 全文无 TLS 引用，只有 `hub_mqtt_connect(server, 1883, id)`；8883/MQTTS 无从谈起。更糟的是：这个客户端**从不读 CONNACK**，所以它一直「看起来能发出报文」，直到本卷用「对面真解报文」的办法去验，才暴露两个早已存在的发送 bug。
+- **顺带修既存 bug ①（长度用 strlen）**：构建器返回 `ptr_alloc` 出来的二进制缓冲，调用方却用 `hub_bytes(pkt)` 当长度。`hub_bytes` 就是 `strlen`（见 `bootcompiler/bscc_runtime.h:570`），遇 MQTT 报文里第一个 `0x00` 就截断——CONNECT 只发得出 2 字节、PUBLISH 3 字节。改为新增 `hub_mqtt_pkt_len(pkt)`：从固定头解 remaining-length 变长整数，`总长 = 1 + 变长字节数 + remaining_len`，五处发送/建连全改用它。
+- **顺带修既存 bug ②（多字节字段本机小端）**：`ptr_write_u16` 写的是本机小端（keepalive 60 写成 `3c 00`、topic 长度 4 写成 `04 00`），而 MQTT 是网络序大端。对端按大端读会被放大到 1024 之类，报文全废。新增 `hub_mqtt_write_u16be` 并替换构建器里全部 7 处 `ptr_write_u16`。另外 `hub_mqtt_build_connect` 的 `var_header_len` 写成 `10+1+1+2+1+1+2 = 18`，而实际只写 11 字节变长头——remaining_len 凭空多 7，改为 `6+1+1+2+1 = 11`。
+- **TLS 接线**：conn 结构 76 → 80：加 `tls_con@72`；同步 `L4-domain/README.md` 的 `HUB_MQTT_CONN` 字节数。新增 `hub_mqtt_connect_tls(server, port, client_id, trust)`：`hub_tls_open` 真握手后建 conn（sock=-1）；信任锚缺省回落 `hub_tls_trust_sys()`，装不上即拒接、绝不降级明文。明文 `hub_mqtt_connect` 保持原样。发送统一到 `hub_mqtt_write`（TLS 走 `hub_tls_send_all`，明文走 `hub_send`）+ `hub_mqtt_writable`；`hub_mqtt_close` 按 `tls_con` 分派。（只发不收，故不需要记录读缓冲。）
+- **门禁**：`tests/cases/mqtt_tls.bs`（14 格 + units 守线），夹具 `tests/mqtt_tls_server.py`（隐式 TLS 口 + 明文口，只谈 TLS1.2 + AES256-GCM-SHA384）。因为客户端不收报文，改用**跨进程验收**：对面把从密封通道里真解出来的 CONNECT/PUB/SUB/UNSUB/DISC 写成标记文件，bshost 侧 `hub_file_exists` 断言。降级把明文灌进 TLS 口时 `wrap_socket` 必失败、标记不出现。覆盖：真握手/CONNECT 被解出/发布/订阅/退订/断开/坏锚拒接/明文口上跑隐式 TLS 必败/明文口可用/端口无人。夹具对 CONNECT 做结构校验（协议名必须 `\x00\x04MQTT`），使「长度被 strlen 截断后错位」也会被拒。
+- **反向注入 4 条各精确红**：A 握手失败降级明文 → `badca`+`tls_on_plain`；B TLS 发送分支不真写 → `tls_connect`+4 个 `*_seen`（5 格）；C 长度退回 `hub_bytes` → `tls_connect`+4 个 `*_seen`+`plain_ok`（6 格）；D 多字节字段退回本机小端 → `tls_pub_seen/tls_sub_seen/tls_disc_seen/plain_ok`（4 格）。恢复后与金标逐字节一致。
+- **诚实记账**：注入 C 起初「没变红」是因为夹具当时对 CONNECT 不做结构校验、TLS 记录框架让对端在错位后碰巧重新同步；给夹具加上协议名校验后 C 才稳定变红——判据力不足时应该改夹具，而不是把「没变红」记成「等价」。
+- **位置**：`L4-domain/network/hub_mqtt.bs`、`tests/mqtt_tls_server.py`、`tests/cases/mqtt_tls.bs`。T-NET-03 仍余 ftp→ftps（ws_server 视范围）。

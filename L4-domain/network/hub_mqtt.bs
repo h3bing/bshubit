@@ -2,10 +2,10 @@
 # @title: HubMQTT — MQTT 客户端
 # @layer: L4-domain/network
 # @category: network
-# @description: MQTT 客户端：发布/订阅/保活，连接对象已融合（408），连接建立复用公共层
-# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, net_common.bs
+# @description: MQTT 客户端：发布/订阅/保活，连接对象已融合（408），连接建立复用公共层；8883 隐式 TLS 走 hub_tls_con 真握手
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, net_common.bs, hub_tls_con.bs
 # @ai_keywords: hub, mqtt, 消息, 二进制协议, L4
-# @usage: c = hub_mqtt_connect(server, 1883, id) 后 hub_mqtt_publish/hub_mqtt_subscribe 操作
+# @usage: c = hub_mqtt_connect(server, 1883, id) 或用 hub_mqtt_connect_tls(server, 8883, id, trust) 走隐式 TLS，再 hub_mqtt_publish/hub_mqtt_subscribe 操作
 # @complexity: high
 # ================================================================
 # ================================================================
@@ -15,6 +15,7 @@ import "L1-base/hub_ptr.bs"
 import "L1-base/hub_header.bs"
 import "L4-domain/network/net_common.bs"
 import "L2-structure/hub_slice.bs"
+import "L4-domain/network/hub_tls_con.bs"
 
 # ================================================================
 # ByteStream Net 库 — MQTT 客户端
@@ -34,18 +35,27 @@ view HubMQTTConn:
     client_id: Ptr @ 56
     keepalive: I32 @ 64
     next_packet_id: I32 @ 68  # Auto-incrementing packet identifier
+    tls_con: Ptr @ 72         # TLS 句柄（HubTlsCon）；明文连接为 null
 
-fn hub_mqtt_connect(server: string, port: I32, client_id: string) -> Ptr:
-    when server == null: return null
-    # TCP 连接建立复用网络公共层
-    let sock: I32 = net_connect_tcp(server, port)
-    when sock < 0: return null
-    let c: Ptr = ptr_alloc(76 as U64)
-    when c == null:
-        hub_sys_close(sock)
-        return null
-    # 初始化统一头部（type = HUB_MQTT_CONN, size = 76）
-    let conn_header: HubHeader = hub_header_create(HUB_MQTT_CONN, 76 as U32)
+# MQTT 发送：TLS 走 hub_tls_send_all（真密封），明文走 hub_send。返回是否送出。
+fn hub_mqtt_write(c: Ptr, data: Ptr, len: I32) -> Bool:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
+    when tls != null:
+        return hub_tls_send_all(tls, data, len) == len
+    let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
+    when sock <= 0: return false
+    return hub_send(sock, data, len as U64, 0) > 0
+
+# 可写判定：TLS 句柄在，或明文 fd 有效
+fn hub_mqtt_writable(c: Ptr) -> Bool:
+    when ptr_read_ptr(ptr_add(c, 72 as I32)) != null: return true
+    return ptr_read_i32(ptr_add(c, 44 as I32)) > 0
+
+fn hub_mqtt_conn_new(server: string, port: I32, client_id: string, sock: I32, tls: Ptr) -> Ptr:
+    let c: Ptr = ptr_alloc(80 as U64)
+    when c == null: return null
+    # 初始化统一头部（type = HUB_MQTT_CONN, size = 80）
+    let conn_header: HubHeader = hub_header_create(HUB_MQTT_CONN, 80 as U32)
     ptr_memcpy(c, conn_header as Ptr, HUB_HEADER_SIZE as U64)
     ptr_write_ptr(ptr_add(c, 32 as I32), server)
     ptr_write_i32(ptr_add(c, 40 as I32), port)
@@ -53,19 +63,51 @@ fn hub_mqtt_connect(server: string, port: I32, client_id: string) -> Ptr:
     ptr_write_bool(ptr_add(c, 48 as I32), true)
     ptr_write_ptr(ptr_add(c, 56 as I32), client_id)
     ptr_write_i32(ptr_add(c, 64 as I32), 60)
+    ptr_write_ptr(ptr_add(c, 72 as I32), tls)
     # Send CONNECT packet
     let pkt: Ptr = hub_mqtt_build_connect(client_id, 60, true)
     when pkt != null:
-        hub_send(sock, pkt, hub_bytes(pkt) as U64, 0)
+        hub_mqtt_write(c, pkt, hub_mqtt_pkt_len(pkt))
         ptr_free(pkt)
+    return c
+
+fn hub_mqtt_connect(server: string, port: I32, client_id: string) -> Ptr:
+    when server == null: return null
+    # TCP 连接建立复用网络公共层
+    let sock: I32 = net_connect_tcp(server, port)
+    when sock < 0: return null
+    let c: Ptr = hub_mqtt_conn_new(server, port, client_id, sock, null)
+    when c == null:
+        hub_sys_close(sock)
+        return null
+    return c
+
+# 隐式 TLS 连接（MQTTS，端口 8883）：TCP 连上即真握手，CONNECT 走密封通道。
+# 信任锚缺省回落系统 CA；装不上即拒接、绝不降级明文。
+fn hub_mqtt_connect_tls(server: string, port: I32, client_id: string, trust: Ptr) -> Ptr:
+    when server == null: return null
+    let anchor: Ptr = trust
+    when anchor == null:
+        anchor = hub_tls_trust_sys()
+    when anchor == 0: return null
+    let tls: Ptr = hub_tls_open(server, port as U16, 30000 as I32, anchor)
+    when tls == 0: return null
+    let c: Ptr = hub_mqtt_conn_new(server, port, client_id, -1, tls)
+    when c == null:
+        hub_tls_close(tls)
+        return null
     return c
 
 fn hub_mqtt_close(c: Ptr) -> Void:
     when c == null: return
     ptr_write_bool(ptr_add(c, 48 as I32), false)
-    let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
-    when sock > 0:
-        hub_sys_close(sock)
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
+    when tls != null:
+        hub_tls_close(tls)
+    else:
+        let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
+        when sock > 0:
+            hub_sys_close(sock)
     ptr_free(c)
     return
 
@@ -78,49 +120,45 @@ fn hub_mqtt_publish(c: Ptr, topic: string, payload: HubSlice, qos: I32) -> Bool:
     when c == null: return false
     when !ptr_read_bool(ptr_add(c, 48 as I32)): return false
     when topic == null: return false
-    let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
-    when sock <= 0: return false
+    when !hub_mqtt_writable(c): return false
     let pkt: Ptr = hub_mqtt_build_publish(topic, payload, qos, false)
     when pkt == null: return false
-    let pkt_len: I32 = hub_bytes(pkt)
-    let sent: I32 = hub_send(sock, pkt, pkt_len as U64, 0)
+    let pkt_len: I32 = hub_mqtt_pkt_len(pkt)
+    let ok: Bool = hub_mqtt_write(c, pkt, pkt_len)
     ptr_free(pkt)
-    return sent > 0
+    return ok
 
 fn hub_mqtt_subscribe(c: Ptr, topic: string, qos: I32) -> Bool:
     when c == null: return false
     when !ptr_read_bool(ptr_add(c, 48 as I32)): return false
     when topic == null: return false
-    let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
-    when sock <= 0: return false
+    when !hub_mqtt_writable(c): return false
     let pkt: Ptr = hub_mqtt_build_subscribe(topic, qos)
     when pkt == null: return false
-    let pkt_len: I32 = hub_bytes(pkt)
-    let sent: I32 = hub_send(sock, pkt, pkt_len as U64, 0)
+    let pkt_len: I32 = hub_mqtt_pkt_len(pkt)
+    let ok: Bool = hub_mqtt_write(c, pkt, pkt_len)
     ptr_free(pkt)
-    return sent > 0
+    return ok
 
 fn hub_mqtt_unsubscribe(c: Ptr, topic: string) -> Bool:
     when c == null: return false
     when !ptr_read_bool(ptr_add(c, 48 as I32)): return false
     when topic == null: return false
-    let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
-    when sock <= 0: return false
+    when !hub_mqtt_writable(c): return false
     let pkt: Ptr = hub_mqtt_buildunsubscribe(topic)
     when pkt == null: return false
-    let pkt_len: I32 = hub_bytes(pkt)
-    let sent: I32 = hub_send(sock, pkt, pkt_len as U64, 0)
+    let pkt_len: I32 = hub_mqtt_pkt_len(pkt)
+    let ok: Bool = hub_mqtt_write(c, pkt, pkt_len)
     ptr_free(pkt)
-    return sent > 0
+    return ok
 
 fn hub_mqtt_disconnect(c: Ptr) -> Bool:
     when c == null: return false
     when !ptr_read_bool(ptr_add(c, 48 as I32)): return false
-    let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
-    when sock <= 0: return false
+    when !hub_mqtt_writable(c): return false
     let pkt: Ptr = hub_mqtt_builddisconnect()
     when pkt != null:
-        hub_send(sock, pkt, hub_bytes(pkt) as U64, 0)
+        hub_mqtt_write(c, pkt, hub_mqtt_pkt_len(pkt))
         ptr_free(pkt)
     ptr_write_bool(ptr_add(c, 48 as I32), false)
     return true
@@ -158,11 +196,33 @@ fn hub_mqtt_rlnglenbytes(len: I32) -> I32:
     when len < 2097152: return 3
     return 4
 
+# MQTT 多字节字段是网络序（大端）。ptr_write_u16 是本机小端，不能直接用。
+fn hub_mqtt_write_u16be(p: Ptr, v: I32) -> Void:
+    ptr_write_u8(p, ((v >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(p, 1 as I32), (v & 0xFF) as U8)
+    return
+
+# 从报文本身解出总字节数（固定头 1 + remaining length 变长 + remaining length）。
+# MQTT 报文是二进制、内含 0x00，绝不能用 hub_bytes（那是 strlen）当长度。
+fn hub_mqtt_pkt_len(pkt: Ptr) -> I32:
+    when pkt == null: return 0
+    let pos: I32 = 1
+    let mult: I32 = 1
+    let rl: I32 = 0
+    loop:
+        let b: I32 = ptr_read_u8(ptr_add(pkt, pos as I32)) as I32
+        rl = rl + (b & 127) * mult
+        mult = mult * 128
+        pos = pos + 1
+        when (b & 128) == 0: break
+        when pos >= 4: break
+    return 1 + (pos - 1) + rl
+
 # 构建 CONNECT packet (MQTT 5.0)
 fn hub_mqtt_build_connect(client_id: string, keepalive: I32, clean_start: Bool) -> Ptr:
     let cid_len: I32 = hub_bytes(client_id)
     # Variable header: protocol name "MQTT" + level 5 + connect flags + keepalive + properties length
-    let var_header_len: I32 = 10 + 1 + 1 + 2 + 1 + 1 + 2  # simplified
+    let var_header_len: I32 = 6 + 1 + 1 + 2 + 1  # protocol name(2+4) + level(1) + flags(1) + keepalive(2) + props_len(1) = 11
     # Payload: client_id
     let payload_len: I32 = 2 + cid_len
     let remaining_len: I32 = var_header_len + payload_len
@@ -203,13 +263,13 @@ fn hub_mqtt_build_connect(client_id: string, keepalive: I32, clean_start: Bool) 
     ptr_write_u8(ptr_add(pkt, pos as I32), flags as U8)
     pos = pos + 1
     # Keepalive
-    ptr_write_u16(ptr_add(pkt, pos as I32), keepalive as U16)
+    hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), keepalive)
     pos = pos + 2
     # 属性 length (0 = no properties)
     ptr_write_u8(ptr_add(pkt, pos as I32), 0)
     pos = pos + 1
     # Payload: client_id length + data
-    ptr_write_u16(ptr_add(pkt, pos as I32), cid_len as U16)
+    hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), cid_len)
     pos = pos + 2
     ptr_memcpy(ptr_add(pkt, pos as I32), client_id, cid_len as U64)
     return pkt
@@ -237,7 +297,7 @@ fn hub_mqtt_build_publish(topic: string, payload: HubSlice, qos: I32, retain: Bo
     ptr_free(rl_buf)
     pos = pos + rl_bytes
     # Topic
-    ptr_write_u16(ptr_add(pkt, pos as I32), topic_len as U16)
+    hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), topic_len)
     pos = pos + 2
     ptr_memcpy(ptr_add(pkt, pos as I32), topic, topic_len as U64)
     pos = pos + topic_len
@@ -267,12 +327,12 @@ fn hub_mqtt_build_subscribe(topic: string, qos: I32) -> Ptr:
     pos = pos + rl_bytes
     # Variable header: packet identifier (auto-increment, start at 1)
     _hub_mqtt_pkt_id = 1
-    ptr_write_u16(ptr_add(pkt, pos as I32), _hub_mqtt_pkt_id as U16)
+    hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), _hub_mqtt_pkt_id)
     pos = pos + 2
     _hub_mqtt_pkt_id = _hub_mqtt_pkt_id + 1
     when _hub_mqtt_pkt_id > 65535: _hub_mqtt_pkt_id = 1
     # Payload: topic length + topic + QoS
-    ptr_write_u16(ptr_add(pkt, pos as I32), topic_len as U16)
+    hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), topic_len)
     pos = pos + 2
     ptr_memcpy(ptr_add(pkt, pos as I32), topic, topic_len as U64)
     pos = pos + topic_len
@@ -300,12 +360,12 @@ fn hub_mqtt_buildunsubscribe(topic: string) -> Ptr:
     ptr_free(rl_buf)
     pos = pos + rl_bytes
     # Variable header: packet identifier (auto-increment)
-    ptr_write_u16(ptr_add(pkt, pos as I32), _hub_mqtt_pkt_id as U16)
+    hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), _hub_mqtt_pkt_id)
     pos = pos + 2
     _hub_mqtt_pkt_id = _hub_mqtt_pkt_id + 1
     when _hub_mqtt_pkt_id > 65535: _hub_mqtt_pkt_id = 1
     # Payload: topic length + topic
-    ptr_write_u16(ptr_add(pkt, pos as I32), topic_len as U16)
+    hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), topic_len)
     pos = pos + 2
     ptr_memcpy(ptr_add(pkt, pos as I32), topic, topic_len as U64)
     return pkt

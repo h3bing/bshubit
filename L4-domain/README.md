@@ -25,7 +25,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 | HUB_IMAP_CONN | 405 | IMAP 连接 | 112 字节 |
 | HUB_SSE_EVENT | 406 | SSE 事件 | 64 字节 |
 | HUB_SSE_CLIENT | 407 | SSE 客户端 | 72 字节 |
-| HUB_MQTT_CONN | 408 | MQTT 连接 | 76 字节 |
+| HUB_MQTT_CONN | 408 | MQTT 连接 | 80 字节 |
 | HUB_WS_CONN | 409 | WebSocket 服务端连接 | 72 字节 |
 | HUB_WS_FRAME | 410 | WebSocket 服务端帧 | 56 字节 |
 | HUB_H2_CONN | 411 | HTTP/2 连接 | 96 字节 |
