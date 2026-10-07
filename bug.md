@@ -11293,3 +11293,16 @@ python TLS 服务当对面，测试 CA 作锚：
 - **门禁**：`tests/cases/pop3_tls.bs`（11 格 + units 守线），夹具 `tests/pop3_tls_server.py`（隐式 TLS 口 + 明文口，只谈 TLS1.2 + AES256-GCM-SHA384，形状同 smtp_tls_server）。覆盖：真握手/登录/STAT/LIST/RETR→NOOP 流对齐/坏锚拒接/明文口上跑隐式 TLS 必败/明文口正常/端口无人。夹具把 STAT 与 RETR 响应**故意拆成两条 TLS 记录**发，专验跨记录续用缓冲。
 - **反向注入 4 条各精确红**：A 握手失败降级明文 → `tls_on_plain` 红；B 读缓冲不跨记录续用（每字节重取记录）→ `tls_ok/tls_login/tls_stat/tls_list/tls_retr_noop/plain_ok` 红；C TLS 发送分支不真写 → `tls_login/tls_stat/tls_list/tls_retr_noop/plain_ok` 红；D 不消费点终止 CRLF → `tls_retr_noop` 红。恢复后与金标逐字节一致。
 - **位置**：`L4-domain/network/hub_pop3.bs`（conn 结构与 connect/收发/close）、`tests/pop3_tls_server.py`、`tests/cases/pop3_tls.bs`。T-NET-03 仍余 imap→imaps、ftp→ftps、mqtt→mqtts（ws_server 视范围）。
+
+### 112 T-NET-03（IMAP 切片）：`hub_imap` 零 TLS 引用 → imaps 走真握手 【已修复】【高危】
+
+- **现象**：`hub_imap.bs` 全文无 TLS 引用，只有 `hub_imap_connect(server, 143)`；993/IMAPS 无从谈起，`hub_imap_login`（LOGIN 明文口令）无保护。
+- **解决**：
+  - conn 结构 84 → 112：加 `tls_con@88` / `tls_rbuf@96` / `tls_rlen@104` / `tls_rpos@108`；同步 `L4-domain/README.md` 的 `HUB_IMAP_CONN` 字节数。
+  - 新增 `hub_imap_connect_tls(server, port, trust)`：`hub_tls_open` 真握手后建 conn（sock=-1）；信任锚缺省回落 `hub_tls_trust_sys()`，装不上即拒接、绝不降级明文。明文 `hub_imap_connect` 保持原样。
+  - 收发统一包装：`hub_imap_write` / `hub_imap_send_line`（TLS 走 `hub_tls_send_all`，明文走 `net_send_all`/`net_send_line`）、`hub_imap_read_line_buf`（TLS 走 `hub_tls_read` + `hub_imap_tls_fill` 跨记录续用，明文走 `net_recv_line`）；`hub_imap_recv_line` 改为调它。`hub_imap_close` 按 `tls_con` 分派并释放 `tls_rbuf`。
+  - 顺手修既存 bug：`hub_imap_select` 把**调用方的 folder 指针**直接挂到 `conn+56`，而 `hub_imap_close` 会 `ptr_free` 它——所有权错位（调用方再 free 即二次释放）。改为存一份自有副本，并先释放旧副本。（本卷不单独隔离此格，见下。）
+- **门禁**：`tests/cases/imap_tls.bs`（13 格 + units 守线），夹具 `tests/imap_tls_server.py`（隐式 TLS 口 + 明文口，只谈 TLS1.2 + AES256-GCM-SHA384）。覆盖：真握手/LOGIN/SELECT/LOGOUT/SEARCH/LIST/NOOP/坏锚拒接/明文口上跑隐式 TLS 必败/明文口可用/端口无人。夹具把 greeting 与 LOGIN 回应**拆成两条 TLS 记录**发，专验跨记录续用。
+- **反向注入 4 条各精确红**：A 握手失败降级明文 → `tls_on_plain`；B 读缓冲不跨记录 → `tls_login/tls_select/tls_logout/tls_search/tls_list/tls_noop/plain_ok`（7 格）；C TLS 发送分支不真写 → 同上 7 格；D 读行从不走 TLS 分支 → 含 `tls_ok` 在内 7 格。恢复后与金标逐字节一致。
+- **诚实记账**：select 所有权那处属**防御性修正**（原行为在本运行时未见崩溃），本卷的判据不隔离它，故不把它算进「4 条注入」。T-NET-03 仍余 ftp→ftps、mqtt→mqtts。
+- **位置**：`L4-domain/network/hub_imap.bs`、`tests/imap_tls_server.py`、`tests/cases/imap_tls.bs`。

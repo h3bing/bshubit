@@ -2,10 +2,10 @@
 # @title: HubIMAP — 邮件协议
 # @layer: L4-domain/network
 # @category: network
-# @description: IMAP 客户端：带标签命令/邮箱选择/邮件读取，行读取复用公共层
-# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, net_common.bs
+# @description: IMAP 客户端：带标签命令/邮箱选择/邮件读取，行读取复用公共层；993 隐式 TLS 走 hub_tls_con 真握手
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, net_common.bs, hub_tls_con.bs
 # @ai_keywords: hub, imap, 邮件, 行协议, L4
-# @usage: conn = hub_imap_connect(server, 143) 后 hub_imap_login/hub_imap_select 操作
+# @usage: conn = hub_imap_connect(server, 143) 或用 hub_imap_connect_tls(server, 993, trust) 走隐式 TLS，再 hub_imap_login/hub_imap_select 操作
 # @complexity: high
 # ================================================================
 # ================================================================
@@ -14,6 +14,7 @@
 import "L1-base/hub_ptr.bs"
 import "L1-base/hub_header.bs"
 import "L4-domain/network/net_common.bs"
+import "L4-domain/network/hub_tls_con.bs"
 import "L1-base/hub_text.bs"
 import "L3-interaction/hub_message.bs"
 import "L2-structure/hub_slice.bs"
@@ -41,6 +42,13 @@ view HubIMAPConn:
     tag_counter: I32 @ 64   # command tag counter
     buffer: Ptr @ 72        # recv buffer
     buf_len: I32 @ 80       # buffer size
+    tls_con: Ptr @ 88       # TLS 通道句柄（HubTlsCon；明文为 null）
+    tls_rbuf: Ptr @ 96      # TLS 记录读缓冲（跨记录续用；明文路径不用）
+    tls_rlen: I32 @ 104     # 缓冲中有效字节数
+    tls_rpos: I32 @ 108     # 缓冲读位置
+
+# IMAP 连接结构字节数（含 TLS 那四个字段）
+const IMAP_CONN_SIZE: I32 = 112
 
 # IMAP response
 view HubIMAPResponse:
@@ -59,19 +67,20 @@ const IMAP_BYE: I32 = 5
 const IMAP_CONTINUE: I32 = 6  # + continuation
 
 # --------------------------------------------------------
-# 连接 to IMAP server
+# 信任锚：显式锚优先；缺省回落系统 CA（装不上返回 null → 调用方拒接，绝不降级明文）
 # --------------------------------------------------------
-fn hub_imap_connect(server: string, port: I32) -> Ptr:
-    when server == null: return null
-    # TCP 连接建立复用网络公共层
-    let sock: I32 = net_connect_tcp(server, port)
-    when sock < 0: return null
-    let c: Ptr = ptr_alloc(84 as U64)
-    when c == null:
-        hub_sys_close(sock)
-        return null
-    # 初始化统一头部（type = HUB_IMAP_CONN, size = 84）
-    let conn_header: HubHeader = hub_header_create(HUB_IMAP_CONN, 84 as U32)
+fn hub_imap_trust_or_sys(trust: Ptr) -> Ptr:
+    when trust != null: return trust
+    return hub_tls_trust_sys()
+
+# --------------------------------------------------------
+# 分配并初始化一条 IMAP 连接。sock = -1 表示底层 fd 已归 TLS 句柄保管。
+# --------------------------------------------------------
+fn hub_imap_conn_new(server: string, port: I32, sock: I32, tls: Ptr) -> Ptr:
+    let c: Ptr = ptr_alloc(IMAP_CONN_SIZE as U64)
+    when c == null: return null
+    # 初始化统一头部（type = HUB_IMAP_CONN）
+    let conn_header: HubHeader = hub_header_create(HUB_IMAP_CONN, IMAP_CONN_SIZE as U32)
     ptr_memcpy(c, conn_header as Ptr, HUB_HEADER_SIZE as U64)
     ptr_write_i32(ptr_add(c, 32 as I32), sock)
     ptr_write_ptr(ptr_add(c, 40 as I32), server)
@@ -82,7 +91,46 @@ fn hub_imap_connect(server: string, port: I32) -> Ptr:
     ptr_write_i32(ptr_add(c, 64 as I32), 0)
     ptr_write_ptr(ptr_add(c, 72 as I32), ptr_alloc(65536 as U64))
     ptr_write_i32(ptr_add(c, 80 as I32), 65536)
+    ptr_write_ptr(ptr_add(c, 88 as I32), tls)
+    ptr_write_ptr(ptr_add(c, 96 as I32), null)
+    ptr_write_i32(ptr_add(c, 104 as I32), 0)
+    ptr_write_i32(ptr_add(c, 108 as I32), 0)
+    return c
+
+# --------------------------------------------------------
+# 连接 to IMAP server (plain TCP)
+# --------------------------------------------------------
+fn hub_imap_connect(server: string, port: I32) -> Ptr:
+    when server == null: return null
+    # TCP 连接建立复用网络公共层
+    let sock: I32 = net_connect_tcp(server, port)
+    when sock < 0: return null
+    let c: Ptr = hub_imap_conn_new(server, port, sock, null)
+    when c == null:
+        hub_sys_close(sock)
+        return null
     # Read server greeting
+    let greeting: Ptr = hub_imap_recv_line(c)
+    when greeting == null:
+        hub_imap_close(c)
+        return null
+    ptr_free(greeting)
+    return c
+
+# --------------------------------------------------------
+# 隐式 TLS 连接（IMAPS，端口 993）：TCP 连上即真握手，再读 greeting。
+# 信任锚缺省回落系统 CA；装不上即拒接、绝不降级明文。
+# --------------------------------------------------------
+fn hub_imap_connect_tls(server: string, port: I32, trust: Ptr) -> Ptr:
+    when server == null: return null
+    let anchor: Ptr = hub_imap_trust_or_sys(trust)
+    when anchor == 0: return null
+    let tls: Ptr = hub_tls_open(server, port as U16, 30000 as I32, anchor)
+    when tls == 0: return null
+    let c: Ptr = hub_imap_conn_new(server, port, -1, tls)
+    when c == null:
+        hub_tls_close(tls)
+        return null
     let greeting: Ptr = hub_imap_recv_line(c)
     when greeting == null:
         hub_imap_close(c)
@@ -95,9 +143,15 @@ fn hub_imap_connect(server: string, port: I32) -> Ptr:
 # --------------------------------------------------------
 fn hub_imap_close(c: Ptr) -> Void:
     when c == null: return
-    let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
-    when sock > 0:
-        hub_sys_close(sock)
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 88 as I32))
+    when tls != null:
+        hub_tls_close(tls)
+    else:
+        let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
+        when sock > 0:
+            hub_sys_close(sock)
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(c, 96 as I32))
+    when rbuf != null: ptr_free(rbuf)
     let buf: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
     when buf != null: ptr_free(buf)
     let selected: Ptr = ptr_read_ptr(ptr_add(c, 56 as I32))
@@ -106,16 +160,67 @@ fn hub_imap_close(c: Ptr) -> Void:
     return
 
 # --------------------------------------------------------
+# 确保 TLS 读缓冲里有未消费字节；没有则拉一条记录。返回 true 表示可读。
+# TLS 记录整条返回、IMAP 逐行读，边界不一致，多出来的字节留在缓冲里跨调用续用。
+# --------------------------------------------------------
+fn hub_imap_tls_fill(c: Ptr, tls: Ptr) -> Bool:
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(c, 96 as I32))
+    when rbuf == null:
+        rbuf = ptr_alloc(4096 as U64)
+        when rbuf == null: return false
+        ptr_write_ptr(ptr_add(c, 96 as I32), rbuf)
+        ptr_write_i32(ptr_add(c, 104 as I32), 0)
+        ptr_write_i32(ptr_add(c, 108 as I32), 0)
+    when ptr_read_i32(ptr_add(c, 108 as I32)) >= ptr_read_i32(ptr_add(c, 104 as I32)):
+        let got: I32 = hub_tls_read(tls, rbuf, 4096)
+        when got <= 0: return false
+        ptr_write_i32(ptr_add(c, 104 as I32), got)
+        ptr_write_i32(ptr_add(c, 108 as I32), 0)
+    return true
+
+# --------------------------------------------------------
+# 读一行到 buf（NUL 结尾，剥 CRLF）：TLS 走真记录层，明文走 net_recv_line。
+# 语义与 net_recv_line 对齐（读到 \n、剥行尾 \r、返回字节数）。
+# --------------------------------------------------------
+fn hub_imap_read_line_buf(c: Ptr, buf: Ptr, cap: I32) -> I32:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 88 as I32))
+    when tls == null:
+        let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
+        return net_recv_line(sock, buf, cap)
+    when buf == null || cap <= 0:
+        return -1
+    let pos: I32 = 0
+    loop:
+        when pos >= cap - 1:
+            return -1
+        when hub_imap_tls_fill(c, tls) == false:
+            when pos == 0:
+                return -1
+            break
+        let rbuf: Ptr = ptr_read_ptr(ptr_add(c, 96 as I32))
+        let rpos: I32 = ptr_read_i32(ptr_add(c, 108 as I32))
+        let b: U8 = ptr_read_u8(ptr_add(rbuf, rpos))
+        ptr_write_i32(ptr_add(c, 108 as I32), rpos + 1)
+        when b == 10:  # \n
+            break
+        ptr_write_u8(ptr_add(buf, pos as I32), b)
+        pos = pos + 1
+    when pos > 0:
+        when ptr_read_u8(ptr_add(buf, (pos - 1) as I32)) == 13:  # \r
+            pos = pos - 1
+    ptr_write_u8(ptr_add(buf, pos as I32), 0 as U8)
+    return pos
+
+# --------------------------------------------------------
 # 读取 single IMAP response line
 # --------------------------------------------------------
 fn hub_imap_recv_line(c: Ptr) -> Ptr:
     when c == null: return null
-    let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
     let buf: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
     let buf_len: I32 = ptr_read_i32(ptr_add(c, 80 as I32))
     when buf == null: return null
-    # 行读取复用网络公共层（自动剥离 CRLF 并追加终止符）
-    let pos: I32 = net_recv_line(sock, buf, buf_len)
+    # 行读取：TLS 走真记录层，明文走网络公共层（都自动剥离 CRLF 并追加终止符）
+    let pos: I32 = hub_imap_read_line_buf(c, buf, buf_len)
     when pos < 0: return null
     # Copy line
     let line: Ptr = ptr_alloc((pos + 1) as U64)
@@ -125,12 +230,33 @@ fn hub_imap_recv_line(c: Ptr) -> Ptr:
     return line
 
 # --------------------------------------------------------
+# 发送：TLS 走 hub_tls_send_all（真密封），明文走 net_send_all。返回是否全送出。
+# --------------------------------------------------------
+fn hub_imap_write(c: Ptr, data: Ptr, len: I32) -> Bool:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 88 as I32))
+    when tls != null:
+        return hub_tls_send_all(tls, data, len) == len
+    let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
+    return net_send_all(sock, data, len)
+
+# 行发送（自动追加 CRLF）：TLS 走 write，明文走 net_send_line
+fn hub_imap_send_line(c: Ptr, cmd: string) -> Bool:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 88 as I32))
+    when tls == null:
+        let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
+        return net_send_line(sock, cmd)
+    let line: Ptr = hub_text_cat2(cmd, "\r\n")
+    when line == null: return false
+    let ok: Bool = hub_imap_write(c, line, hub_bytes(line))
+    ptr_free(line)
+    return ok
+
+# --------------------------------------------------------
 # 发送 IMAP command with tag
 # --------------------------------------------------------
 fn hub_imap_send_cmd(c: Ptr, cmd: string) -> Bool:
     when c == null: return false
     when ptr_read_bool(ptr_add(c, 52 as I32)) == false: return false
-    let sock: I32 = ptr_read_i32(ptr_add(c, 32 as I32))
     let tag_num: I32 = ptr_read_i32(ptr_add(c, 64 as I32))
     ptr_write_i32(ptr_add(c, 64 as I32), tag_num + 1)
     # Build tagged command: A0001 CMD...\r\n
@@ -143,7 +269,7 @@ fn hub_imap_send_cmd(c: Ptr, cmd: string) -> Bool:
     let full_cmd: Ptr = hub_text_cat2(tagged, cmd)
     ptr_free(tagged)
     when full_cmd == null: return false
-    let ok: Bool = net_send_line(sock, full_cmd)
+    let ok: Bool = hub_imap_send_line(c, full_cmd)
     ptr_free(full_cmd)
     return ok
 
@@ -267,7 +393,14 @@ fn hub_imap_select(c: Ptr, folder: string) -> Bool:
     let status: I32 = hub_imap_parse_status(response)
     ptr_free(response)
     when status == IMAP_OK:
-        ptr_write_ptr(ptr_add(c, 56 as I32), folder)
+        # 存一份自有的邮箱名：close 会释放 conn+56，不能直接把调用方的指针塞进去
+        let sel_old: Ptr = ptr_read_ptr(ptr_add(c, 56 as I32))
+        when sel_old != null: ptr_free(sel_old)
+        let sel: Ptr = ptr_alloc((folder_len + 1) as U64)
+        when sel != null:
+            ptr_memcpy(sel, folder, folder_len as U64)
+            ptr_write_u8(ptr_add(sel, folder_len as I32), 0)
+        ptr_write_ptr(ptr_add(c, 56 as I32), sel)
         return true
     return false
 

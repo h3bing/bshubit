@@ -1,0 +1,146 @@
+# ================================================================
+# @title: imap_tls 门禁 — IMAP 隐式 TLS（IMAPS）改走真 TLS（hub_tls_con）
+# @layer: tests
+# @category: test
+# @description: 收 T-NET-03 的 imap 一格：hub_imap 原零 TLS 引用。新增
+#   `hub_imap_connect_tls(server,port,trust)` 走真握手（缺省锚回落系统 CA、
+#   装不上即拒接**绝不降级明文**）；行收发统一到 `hub_imap_write`/
+#   `hub_imap_send_line`/`hub_imap_read_line_buf`：TLS 走 `hub_tls_send_all`/
+#   `hub_tls_read`（记录整条返回 vs 逐行读，加 `tls_rbuf` 跨记录续用），明文仍走
+#   net_send_line/net_recv_line。本卷起 tests/imap_tls_server.py（隐式 TLS 口 +
+#   明文口，只谈 TLS1.2 + AES256-GCM-SHA384）：隐式 TLS 要真握手并把
+#   LOGIN/SELECT/SEARCH/LIST/NOOP/LOGOUT 在密封通道上走通；夹具把 greeting 与
+#   LOGIN 回应故意拆两条 TLS 记录发，验跨记录续用；坏锚必须拒接；明文口上跑
+#   隐式 TLS 必须失败。顺手修 select 把调用方 folder 指针直接挂到 conn+56、
+#   而 close 会 ptr_free 它的所有权错位（改为存自有副本）。
+# @related: L4-domain/network/hub_imap.bs, L4-domain/network/hub_tls_con.bs, tests/imap_tls_server.py
+# @usage: bash tests/run.sh imap_tls    # 需要 openssl 与 python3
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/network/hub_tls_con.bs"
+import "L4-domain/network/hub_imap.bs"
+
+const IMAP_UNITS: I32 = 13
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, got: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(got == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s got=%d want=%d ok=%d" as Ptr, tag, got, want, ok) as Ptr)
+    return
+
+fn code(tag: Ptr, got: I32, want: I32):
+    let ok: I32 = yes(got == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, got, want, ok) as Ptr)
+    return
+
+fn pjoin(dir: Ptr, name: Ptr) -> Ptr:
+    return hub_format("%s/%s" as Ptr, dir, name) as Ptr
+
+fn mint(dir: Ptr, cn: Ptr):
+    proc_run(hub_format("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/%s.key -out %s/%s.pem -days 1 -subj \"/CN=%s\" -addext \"subjectAltName=DNS:www.example.com,IP:127.0.0.1\" -addext \"basicConstraints=critical,CA:TRUE\" -addext \"keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\" -addext \"extendedKeyUsage=serverAuth\" > /dev/null 2>&1" as Ptr, dir, cn, dir, cn, cn) as Ptr)
+    return
+
+fn main() -> I32:
+    let pid: I32 = hub_getpid()
+    let dir: Ptr = hub_format("/tmp/bshu_imap_tls%d" as Ptr, pid) as Ptr
+    let base: I32 = 36000 + (pid * 7 + (hub_time_micros() % 1000) as I32) % 2000
+    let port: I32 = base          # 隐式 TLS 口（993 形状）
+    let port2: I32 = base + 1     # 明文口（143 形状）
+    proc_run(hub_format("rm -rf %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    proc_run(hub_format("mkdir -p %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    mint(dir, "srv" as Ptr)
+    mint(dir, "other" as Ptr)
+
+    let tr: Ptr = hub_trust_new()
+    let ac: Ptr = ptr_calloc(1, 8 as U64)
+    let wc: Ptr = ptr_calloc(1, 8 as U64)
+    u("imap.trust", hub_trust_load_file(tr, pjoin(dir, "srv.pem"), ac, wc), 0)
+    let tro: Ptr = hub_trust_new()
+    let ac2: Ptr = ptr_calloc(1, 8 as U64)
+    let wc2: Ptr = ptr_calloc(1, 8 as U64)
+    u("imap.trust_other", hub_trust_load_file(tro, pjoin(dir, "other.pem"), ac2, wc2), 0)
+
+    let kid: I32 = proc_fork()
+    when kid == 0:
+        proc_run(hub_format("timeout 25 python3 tests/imap_tls_server.py %d %d %s %s > /dev/null 2>&1" as Ptr, port, port2, pjoin(dir, "srv.pem"), pjoin(dir, "srv.key")) as Ptr)
+        proc_exit(0)
+
+    # 隐式 TLS：greeting 跨两条 TLS 记录；LOGIN 回应也跨记录
+    let c: Ptr = null
+    let tries: I32 = 0
+    loop:
+        when tries >= 40: break
+        c = hub_imap_connect_tls("127.0.0.1", port, tr)
+        when c != null: break
+        hub_sleep_ms(200 as U32)
+        tries = tries + 1
+    u("imap.tls_ok", yes(c != null), 1)
+    u("imap.tls_login", yes(c != null && hub_imap_login(c, "u", "p")), 1)
+    u("imap.tls_select", yes(c != null && hub_imap_select(c, "INBOX")), 1)
+    u("imap.tls_logout", yes(c != null && hub_imap_logout(c)), 1)
+    when c != null: hub_imap_close(c)
+
+    # SEARCH：* SEARCH 1 2 → 2
+    let cs: Ptr = hub_imap_connect_tls("127.0.0.1", port, tr)
+    u("imap.tls_search", yes(cs != null && hub_imap_login(cs, "u", "p") && hub_imap_search(cs, "ALL") == 2), 1)
+    when cs != null: hub_imap_close(cs)
+
+    # LIST：未标记行的字节必须从密封通道读回来（空缓冲 = TLS 读失败）
+    let cl: Ptr = hub_imap_connect_tls("127.0.0.1", port, tr)
+    let l_ok: I32 = 0
+    when cl != null && hub_imap_login(cl, "u", "p"):
+        let lb: Ptr = hub_imap_list(cl, "")
+        when lb != null && hub_bytes(lb) > 0:
+            l_ok = 1
+    u("imap.tls_list", l_ok, 1)
+    when cl != null: hub_imap_close(cl)
+
+    # NOOP：跳过未标记 * EXISTS，直到标记 OK
+    let cn: Ptr = hub_imap_connect_tls("127.0.0.1", port, tr)
+    u("imap.tls_noop", yes(cn != null && hub_imap_login(cn, "u", "p") && hub_imap_noop(cn)), 1)
+    when cn != null: hub_imap_close(cn)
+
+    # 坏锚：证书不在这张 trust 里 —— 必须拒接（不降级明文）
+    u("imap.badca", yes(hub_imap_connect_tls("127.0.0.1", port, tro) == null), 1)
+
+    # 明文口上跑隐式 TLS：握手必失败
+    let cpw: Ptr = hub_imap_connect_tls("127.0.0.1", port2, tr)
+    u("imap.tls_on_plain", yes(cpw == null), 1)
+    when cpw != null: hub_imap_close(cpw)
+
+    # 明文口仍可用
+    let cp: Ptr = null
+    let tries2: I32 = 0
+    loop:
+        when tries2 >= 40: break
+        cp = hub_imap_connect("127.0.0.1", port2)
+        when cp != null: break
+        hub_sleep_ms(200 as U32)
+        tries2 = tries2 + 1
+    u("imap.plain_ok", yes(cp != null && hub_imap_login(cp, "u", "p")), 1)
+    when cp != null: hub_imap_close(cp)
+
+    # 端口没人
+    u("imap.closed", yes(hub_imap_connect_tls("127.0.0.1", 1, tr) == null), 1)
+
+    proc_run(hub_format("kill %d > /dev/null 2>&1" as Ptr, kid) as Ptr)
+    code("imap.units", yes(units == IMAP_UNITS), 1)
+    hub_println(hub_format("== IMAP TLS 对拍完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return 0
