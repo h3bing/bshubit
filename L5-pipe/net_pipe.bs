@@ -15,6 +15,7 @@ import "L1-base/hub_header.bs"
 import "L2-structure/hub_slice.bs"
 import "L3-interaction/hub_message.bs"
 import "L4-domain/network/hub_http.bs"
+import "L4-domain/network/hub_tls_con.bs"
 import "L4-domain/network/hub_ws_server.bs"
 import "L4-domain/network/hub_mqtt.bs"
 import "L4-domain/network/hub_ssh.bs"
@@ -72,10 +73,11 @@ view NetPipeOptions:
     user:      Ptr @ 48         # 用户名（认证用）
     pass:      Ptr @ 56         # 密码（认证用）
     key_path:  Ptr @ 64         # 密钥路径（SSH 等）
-    use_tls:   U8 @ 72          # 是否启用 TLS（http connect 绑定实际消费）
+    use_tls:   U8 @ 72          # 是否启用 TLS（http connect 真接 hub_tls_con）
     client_id: Ptr @ 80         # 客户端标识（MQTT 等）
+    trust:     Ptr @ 88         # TLS 信任锚（0 = 回落系统 CA；由调用方持有）
 
-const NET_PIPE_OPTS_SIZE = 88
+const NET_PIPE_OPTS_SIZE = 96
 
 # ----------------------------------------------------------------
 # 三、协议 Ops 注册表（照 DocFormatOps 形状；唯一装载查找点）
@@ -114,6 +116,14 @@ fn net_opt_host(p: Ptr) -> Ptr:
         return 0 as Ptr
     let o: NetPipeOptions = *(p as *NetPipeOptions)
     return o.host
+
+# TLS 信任锚：0 表示让 http 连接回落系统 CA（hub_tls_trust_sys）
+fn net_opt_trust(p: Ptr) -> Ptr:
+    when p == 0:
+        return 0 as Ptr
+    when *(p as *U16) != HUB_PACKET:
+        return 0 as Ptr
+    return *(ptr_add(p, 88) as *Ptr)
 
 # 装载 8 个内置协议行（一次性）。
 # 本表保留 calloc 堆表形态而非 §7.7 静态表字面量：net_proto_register 支持
@@ -231,8 +241,14 @@ fn net_conn_connect(p: NetPipe, host: Ptr, port: I32) -> I32:
         pt = o.port
     when p.connect_fn == 0:
         return NET_ERR_SKIP
-    let rc: I32 = p.connect_fn(p as Ptr, h, pt)
+    # view 形参 `p as Ptr` 给的是**调用方对象**地址，但函数出口会把入口副本写回、
+    # **覆盖**掉经它落下的写（E1029 说明的 A/B 通路之别）。故连接槽不能经 `p as Ptr` 落：
+    # 先把连接槽拷进局部 `q`（局部 as Ptr 是真地址），调完 impl 再用 A 通路 `p.ctx = q.ctx`
+    # 写回——这一步随入口副本出口写回而生效。否则 send/recv/close 全拿到空 ctx（bug.md §108）。
+    let q: NetPipe = p
+    let rc: I32 = p.connect_fn(q as Ptr, h, pt)
     when rc == 0:
+        p.ctx = q.ctx
         p.state = NET_PIPE_CONNECTED
     return rc
 
@@ -329,32 +345,121 @@ fn net_pipe_load(p: NetPipe) -> I32:
 # ----------------------------------------------------------------
 
 # ---- HTTP ----
-# ctx 布局（ptr_calloc(8,8)）：fd@0(I32) host@8(Ptr) port@16(I32)
-# use_tls 由连接选项实际消费并传给 hub_http_connect
+# ctx 布局（ptr_calloc(8,8)，64 字节）：fd@0(I32) host@8(Ptr) port@16(I32)
+#   tls_con@24(Ptr)：TLS 时持 HubTlsCon 句柄，明文时为 0（裸 fd 走 fd 槽）
+#   rbuf@32(Ptr) / rlen@40(I32) / rpos@44(I32)：TLS 记录跨调用续读的行缓冲
 fn net_http_ctx_fd(c: Ptr) -> I32:
     return *(c as *I32)
 
+fn net_http_ctx_tls(c: Ptr) -> Ptr:
+    return *(ptr_add(c, 24) as *Ptr)
+
+fn net_http_ctx_rbuf(c: Ptr) -> Ptr:
+    return *(ptr_add(c, 32) as *Ptr)
+
+fn net_http_ctx_rlen(c: Ptr) -> I32:
+    return *(ptr_add(c, 40) as *I32)
+
+fn net_http_ctx_rpos(c: Ptr) -> I32:
+    return *(ptr_add(c, 44) as *I32)
+
+fn net_http_set_rlen(c: Ptr, v: I32):
+    *(ptr_add(c, 40) as *I32) = v
+    return
+
+fn net_http_set_rpos(c: Ptr, v: I32):
+    *(ptr_add(c, 44) as *I32) = v
+    return
+
+# TLS 版本的行读取：语义对齐 net_recv_line（读到 \n、剥 \r、NUL 结尾，返回字节数）。
+# TLS 记录边界与行边界不一致：当前记录用不完的部分留在 ctx 里跨调用续用。
+fn net_http_tls_recv_line(c: Ptr, buf: Ptr, cap: I32) -> I32:
+    when buf == 0 || cap <= 0:
+        return -1
+    let tls: Ptr = net_http_ctx_tls(c)
+    when tls == 0:
+        return -1
+    let rbuf: Ptr = net_http_ctx_rbuf(c)
+    when rbuf == 0:
+        rbuf = ptr_alloc(4096 as U64)
+        when rbuf == 0:
+            return -1
+        *(ptr_add(c, 32) as *Ptr) = rbuf
+        net_http_set_rlen(c, 0)
+        net_http_set_rpos(c, 0)
+    let pos: I32 = 0
+    loop:
+        when pos >= cap - 1:
+            break
+        when net_http_ctx_rpos(c) >= net_http_ctx_rlen(c):
+            let got: I32 = hub_tls_read(tls, rbuf, 4096)
+            when got <= 0:
+                break
+            net_http_set_rlen(c, got)
+            net_http_set_rpos(c, 0)
+        let b: U8 = ptr_read_u8(ptr_add(rbuf, net_http_ctx_rpos(c)))
+        net_http_set_rpos(c, net_http_ctx_rpos(c) + 1)
+        when b == 10:
+            break
+        ptr_write_u8(ptr_add(buf, pos as I32), b)
+        pos = pos + 1
+    when pos == 0:
+        return -1
+    when ptr_read_u8(ptr_add(buf, (pos - 1) as I32)) == 13:
+        pos = pos - 1
+    ptr_write_u8(ptr_add(buf, pos as I32), 0 as U8)
+    return pos
+
+# 连接：use_tls=1 时持真 TLS 通道（hub_tls_con），否则走明文 TCP。
+# 信任锚取 opts.trust，缺省回落系统 CA；装机失败即拒接，绝不静默退回明文。
 fn net_http_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let pipe: NetPipe = *(p as *NetPipe)
-    let tls: U8 = net_opt_tls(pipe.opts)
-    let fd: I32 = hub_http_connect(host, port, tls == 1)
-    when fd < 0:
+    when host == 0 || port <= 0:
         return NET_ERR_CONNECT
     let c: Ptr = ptr_calloc(8 as U64, 8 as U64)
-    *(c as *I32) = fd
+    when c == 0:
+        return NET_ERR_CONNECT
     *(ptr_add(c, 8) as *Ptr) = host
     *(ptr_add(c, 16) as *I32) = port
-    pipe.ctx = c
-    pipe.state = NET_PIPE_CONNECTED
+    *(ptr_add(c, 24) as *Ptr) = 0 as Ptr
+    *(ptr_add(c, 32) as *Ptr) = 0 as Ptr
+    let tls: U8 = net_opt_tls(pipe.opts)
+    when tls == 1:
+        let trust: Ptr = net_opt_trust(pipe.opts)
+        when trust == 0:
+            trust = hub_tls_trust_sys()
+        when trust == 0:
+            ptr_free(c)
+            return NET_ERR_CONNECT
+        let tc: Ptr = hub_tls_open(host, port as U16, 10000 as I32, trust)
+        when tc == 0:
+            ptr_free(c)
+            return NET_ERR_CONNECT
+        *(ptr_add(c, 24) as *Ptr) = tc
+        *(c as *I32) = -1
+    else:
+        let fd: I32 = hub_http_connect(host, port, false)
+        when fd < 0:
+            ptr_free(c)
+            return NET_ERR_CONNECT
+        *(c as *I32) = fd
+    (*(p as *NetPipe)).ctx = c
+    (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
 
-# 发送：frame 为 HubSlice，原始字节整段写出
+# 发送：frame 为 HubSlice，原始字节整段写出（TLS 走 hub_tls_send_all）
 fn net_http_send_impl(p: Ptr, frame: Ptr) -> I32:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx == 0 || frame == 0:
         return NET_ERR_SEND
     let s: HubSlice = *(frame as *HubSlice)
     when s.len == 0:
+        return NET_ERR_OK
+    let tc: Ptr = net_http_ctx_tls(pipe.ctx)
+    when tc != 0:
+        let sent: I32 = hub_tls_send_all(tc, s.data, s.len as I32)
+        when sent != s.len as I32:
+            return NET_ERR_SEND
         return NET_ERR_OK
     when net_send_all(net_http_ctx_fd(pipe.ctx), s.data, s.len as I32) == false:
         return NET_ERR_SEND
@@ -366,7 +471,14 @@ fn net_http_recv_impl(p: Ptr, out: Ptr) -> I32:
     when pipe.ctx == 0 || out == 0:
         return NET_ERR_RECV
     let buf: Ptr = ptr_calloc(4096 as U64, 1 as U64)
-    let n: I32 = net_recv_line(net_http_ctx_fd(pipe.ctx), buf, 4095)
+    when buf == 0:
+        return NET_ERR_RECV
+    let n: I32 = 0
+    let tc: Ptr = net_http_ctx_tls(pipe.ctx)
+    when tc != 0:
+        n = net_http_tls_recv_line(pipe.ctx, buf, 4095)
+    else:
+        n = net_recv_line(net_http_ctx_fd(pipe.ctx), buf, 4095)
     when n < 0:
         ptr_free(buf)
         return NET_ERR_RECV
@@ -377,14 +489,23 @@ fn net_http_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx == 0:
         return
+    let tc: Ptr = net_http_ctx_tls(pipe.ctx)
+    when tc != 0:
+        hub_tls_close(tc)
+        *(ptr_add(pipe.ctx, 24) as *Ptr) = 0 as Ptr
     let fd: I32 = *(pipe.ctx as *I32)
     when fd >= 0:
         net_close(fd)
+    return
 
 fn net_http_free_ctx_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
+        let rbuf: Ptr = net_http_ctx_rbuf(pipe.ctx)
+        when rbuf != 0:
+            ptr_free(rbuf)
         ptr_free(pipe.ctx)
+    return
 
 # ---- SSH ----
 fn net_ssh_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
@@ -400,14 +521,14 @@ fn net_ssh_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let s: Ptr = hub_ssh_connect(user, host, port, key)
     when s == 0:
         return NET_ERR_CONNECT
-    pipe.ctx = s
+    (*(p as *NetPipe)).ctx = s
     return NET_ERR_OK
 
 fn net_ssh_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
         hub_ssh_disconnect(pipe.ctx)
-        pipe.ctx = 0 as Ptr
+        (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- SMTP ----
 fn net_smtp_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
@@ -415,8 +536,8 @@ fn net_smtp_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let c: Ptr = hub_smtp_connect(host, port)
     when c == 0:
         return NET_ERR_CONNECT
-    pipe.ctx = c
-    pipe.state = NET_PIPE_CONNECTED
+    (*(p as *NetPipe)).ctx = c
+    (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
 
 # 认证公共收口：凭据取 opts 的 user/pass（空则回退入参）
@@ -440,7 +561,7 @@ fn net_smtp_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
         hub_smtp_close(pipe.ctx)
-        pipe.ctx = 0 as Ptr
+        (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- POP3 ----
 fn net_pop3_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
@@ -448,8 +569,8 @@ fn net_pop3_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let c: Ptr = hub_pop3_connect(host, port)
     when c == 0:
         return NET_ERR_CONNECT
-    pipe.ctx = c
-    pipe.state = NET_PIPE_CONNECTED
+    (*(p as *NetPipe)).ctx = c
+    (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
 
 fn net_pop3_auth_impl(p: Ptr, creds: Ptr) -> I32:
@@ -472,7 +593,7 @@ fn net_pop3_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
         hub_pop3_close(pipe.ctx)
-        pipe.ctx = 0 as Ptr
+        (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- IMAP ----
 fn net_imap_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
@@ -480,8 +601,8 @@ fn net_imap_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let c: Ptr = hub_imap_connect(host, port)
     when c == 0:
         return NET_ERR_CONNECT
-    pipe.ctx = c
-    pipe.state = NET_PIPE_CONNECTED
+    (*(p as *NetPipe)).ctx = c
+    (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
 
 fn net_imap_auth_impl(p: Ptr, creds: Ptr) -> I32:
@@ -504,7 +625,7 @@ fn net_imap_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
         hub_imap_close(pipe.ctx)
-        pipe.ctx = 0 as Ptr
+        (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- FTP ----
 fn net_ftp_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
@@ -512,8 +633,8 @@ fn net_ftp_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let c: Ptr = hub_ftp_connect(host, port)
     when c == 0:
         return NET_ERR_CONNECT
-    pipe.ctx = c
-    pipe.state = NET_PIPE_CONNECTED
+    (*(p as *NetPipe)).ctx = c
+    (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
 
 fn net_ftp_auth_impl(p: Ptr, creds: Ptr) -> I32:
@@ -536,7 +657,7 @@ fn net_ftp_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
         hub_ftp_close(pipe.ctx)
-        pipe.ctx = 0 as Ptr
+        (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- WS ----
 # ctx 布局（ptr_alloc(16)）：sockfd@0(I32)；send/recv 未注册 = 专属错误码
@@ -547,8 +668,8 @@ fn net_ws_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
         return NET_ERR_CONNECT
     let conn: Ptr = ptr_alloc(16 as U64)
     ptr_write_i32(conn, sock)
-    pipe.ctx = conn
-    pipe.state = NET_PIPE_CONNECTED
+    (*(p as *NetPipe)).ctx = conn
+    (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
 
 fn net_ws_handshake_impl(p: Ptr, data: Ptr) -> I32:
@@ -585,11 +706,11 @@ fn net_mqtt_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let c: Ptr = hub_mqtt_connect(host, port, cid)
     when c == 0:
         return NET_ERR_CONNECT
-    pipe.ctx = c
+    (*(p as *NetPipe)).ctx = c
     return NET_ERR_OK
 
 fn net_mqtt_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
         hub_mqtt_close(pipe.ctx)
-        pipe.ctx = 0 as Ptr
+        (*(p as *NetPipe)).ctx = 0 as Ptr

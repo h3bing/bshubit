@@ -11090,3 +11090,62 @@ hub_notify 按 scheme 选通道）已网落（通知即 Done）。剩余未做�
 逐字节）与 `tls_ossl`（32 格对拍）里完成；`jsonrpc_tls` 的正例是
 「不回 null」的弱断言 + 上面手工 probe 的实证，没有把编造的本地 JSON-RPC
 服务器作为 run.sh 的 live 依赖——锁住端口会让该卷在别人机器上红。
+
+### 108 T-NET-01 ②：net_pipe 的 http 真接 TLS，并拔掉「连接槽根本写不回」的既存总 bug（2026-10-07）
+
+**缺口补判**：T-NET-01 ② 收掉 JSON-RPC（§107）后，`L5-pipe/net_pipe.bs`
+的 http 行仍是最赤裸的一条：`net_http_connect_impl` 把 `net_opt_tls(opts)==1`
+算成 `tls == 1` 传进 `hub_http_connect`，而后者**根本不消费第三个参数**——
+ctx 里只留一个裸 fd。接口承诺 TLS、唯一调用方传了 true、实现悄悄没做，
+三方都不报错。
+
+**先归因（写实）**：动手接 TLS 时发现改完仍 `npt.send=-5`，追下去是一个**比
+本条缺口更靠底的总 bug**，把 net_pipe 整层都架空了：
+
+- 各 connect impl 写 `let pipe: NetPipe = *(p as *NetPipe); pipe.ctx = c`——
+  这是**按值拷贝**一份 NetPipe，写进副本的 ctx 立即丢弃；
+- 更外层 `net_conn_connect(p: NetPipe, ...)` 又把 `p as Ptr` 当 impl 出的
+  连接槽地址——但 `view 形参 as Ptr` 给的是**调用方对象**地址，而函数出口会把
+  **入口副本写回**、**覆盖**掉经它落下的写（E1029 的 A/B 通路之别）。两处叠加：
+  connect 之后 caller 的 `ctx` 恒为 0，于是 send/recv/close/free_ctx **全部拿到空 ctx**。
+
+这不是本轮引入的：`bug.md §79.4` 早就记着「net_pipe 各测试从不真正执行阶段函数」，
+于是这个洞被「从未有门禁连接过真协议再用它」**完整地掩盖**了。
+
+**修法（最小、A 通路）**：`net_conn_connect` 里先把连接槽拷进**局部** `q`
+（局部 `as Ptr` 才是真地址），用 `q as Ptr` 调 connect impl，成功后再用 A 通路
+`p.ctx = q.ctx` 写回（这一步随入口副本的出口写回而生效）；八条协议行的 connect
+impl 一并把 `pipe.ctx = c` 改成写穿 `(*(p as *NetPipe)).ctx`（close impl 同理）。
+这不是本条的权宜之计——**任何**已连接的 net_pipe 管道此前都拿不到 ctx。
+
+**TLS 接线（http 行）**：ctx 由「裸 fd」扩成「裸 fd 或 `HubTlsCon` 句柄」的
+形状——`fd@0 / host@8 / port@16 / tls_con@24 / rbuf@32 / rlen@40 / rpos@44`。
+`use_tls=1` 走 `hub_tls_open`（信任锚取新增的 `opts.trust@88`，缺省回落
+`hub_tls_trust_sys()`；装不上锚即拒接，**绝不静默退回明文**），send/recv 分派
+`hub_tls_send_all` / 新写的 `net_http_tls_recv_line`（TLS 记录边界 ≠ 行边界，
+记录用不完的部分留在 ctx 里跨调用续用），close 走 `hub_tls_close`；`use_tls=0`
+仍是原来的裸 fd 明文路径。`NetPipeOptions` 因此 88 → 96 字节。
+
+**门禁 `net_pipe_tls`（进门禁，10 格 + 覆盖行数守线）**：起本地 python TLS
+服务（`tests/pki_jr_server.py`，只答 POST，自签 2048 位 CA:TRUE + serverAuth）
+当对面，测试 CA 作 `opts.trust`：
+- `npt.trust`/`npt.trust_other`：两张测试锚装机成功；
+- `npt.tls_ok` + `npt.send`/`npt.recv_ok`/`npt.status200`：真握手 + 密封往返，
+  把 `HTTP/1.0 200 OK` 状态行**回读出来**（不是「连上就算」）；
+- `npt.badca`：同一 host/port，换成无关锚 → 必须 `NET_ERR_CONNECT`
+  （信任失败不降级明文）；
+- `npt.plain_open`：同一 host/port，`use_tls=0` 明文连接**应通**
+  （证明 `use_tls` 真的在选通道，而不是「凡 TLS 档全拒」）；
+- `npt.closed`：闭端口 TLS 档必须 `NET_ERR_CONNECT`。
+
+**反向注入 3 条，每条精确红、恢复后逐字节一致**：
+- 注入 A（撤 `net_conn_connect` 的 `q` 写回，回到 `p as Ptr`）→
+  `npt.send`/`npt.recv_ok`/`npt.status200` 三格红（ctx 又丢）；
+- 注入 B（`net_http_connect_impl` 里把 `tls` 写死 `0`，永远明文）→
+  `npt.recv_ok`/`npt.status200`/`npt.badca` 三格红；
+- 注入 C（`hub_tls_open` 失败时退回明文连接）→ `npt.badca` 单格红。
+
+**诚实记账**：TLS 记录层的字节级对拍在 `tls_net_con`（`to.status` 逐字节）
+与 `tls_ossl`（32 格）里完成，本卷不重复造；`net_pipe_tls` 管的是**接线**
+——「`use_tls` 真的选了通道 / 失败不降级 / 同一 host 明文仍通」。
+python3 与 openssl 是既有的门外依赖（tls_net_con 同款），不是本卷新引入的。
