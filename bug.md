@@ -11055,3 +11055,38 @@ TO_UNITS=21 绊线防删判线）：
   encode 的**有意归一**，不是缺陷 —— `fs.norm` 把它钉成显式判据；
 - `svg_render_ir` 属性直喂的写法依赖 IR 文本 NUL 结尾（`svgc_dup` 分配 l+1 字节），
   否则 `hub_strlen` 会越读 —— 解码侧复制属性/名字时就自持，不指向源缓冲。
+
+### 107 T-NET-01 ②：JSON-RPC 补 TLS 孪生函数，顺手修一个 use-after-free（2026-10-07）
+
+**缺口补判**：T-NET-01 ② 的主体（hub_tls_con 共用传输层 + HTTP secure 通道 +
+hub_notify 按 scheme 选通道）已网落（通知即 Done）。剩余未做的三条裸 fd 路径
+里，`hub_http_connect` 的 `use_tls` 虽被文档写明「现状而非待办」、`hub_sse`
+对 https 明确回 `SSE_ERR_NO_TLS`，但它们的 TLS 版**实际上没有入口**——
+本轮补上 JSON-RPC 这一条。
+
+**修实**：
+- `hub_jsonrpc_call_tls(addr, trusted_host, port, path, req)`：T-NET-01 的 TLS
+  版调用，请求组装与响应解析全部复用官方路径的字节约定（Content-Type/
+  Content-Length/\r\n\r\n），**只把裸 fd 换成 `hub_tls_open_addr` 真 TLS**。
+- 同函数带 `_raw(..., tr)` 变体：信任锚显式传入，门禁用测试 CA，主线默认
+  `hub_tls_trust_sys()`；装不上就明确回 null，不降级明文。
+- **修一个既存 use-after-free**：`hub_jsonrpc_call` 原先在 result+8 里存的
+  是指向 resp 内部的 json_resp 指针，紧跟着就把 resp 整块 `ptr_free` 了——
+  调用者随后拿到的其实是悬空指针。现改成把 JSON 正文拷到独立堆缓冲。
+
+**门禁** `tests/cases/jsonrpc_tls.bs`（离线确定性，TO_UNITS=6 绊线）：
+- `jr.trust`/`jr.ser`：2048 位自签锚可加载、请求序列化仍通；
+- `jr.closed`：闭端口必须回 null（断言失败即有明文兜底的迹象）；
+- `jr.nulladdr`/`jr.nulltrust`：null 地址/空锚必须回 null；
+- `jr.badca`：空信任库一律回 null（信任失败=拒接，不是裸接）。
+
+**运行时正例**（不进 run.sh，避免锁 live 端口）：用
+`tests/pki_jr_server.py`（python http.server + TLSServer，与 agent mock
+同一套「只开单一套件 + TLS1.2」约定）本地起服务，探针
+`hub_tls_open_addr`/`hub_jsonrpc_call_tls_raw` 返回 1/1、无错误码。运行
+时的 TLS 字节乘载由 `tls_net_con`（PASS 含它）对拍覆盖。
+
+**诚实记账**：TLS 与信任校验的字节级对拍在 `tls_net_con`（`to.status`
+逐字节）与 `tls_ossl`（32 格对拍）里完成；`jsonrpc_tls` 的正例是
+「不回 null」的弱断言 + 上面手工 probe 的实证，没有把编造的本地 JSON-RPC
+服务器作为 run.sh 的 live 依赖——锁住端口会让该卷在别人机器上红。

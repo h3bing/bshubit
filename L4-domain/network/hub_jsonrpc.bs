@@ -13,6 +13,7 @@
 # ================================================================
 import "L1-base/hub_ptr.bs"
 import "L4-domain/network/hub_http.bs"
+import "L4-domain/network/hub_tls_con.bs"
 import "L4-domain/codec/document/json.bs"
 
 # ================================================================
@@ -260,9 +261,16 @@ fn hub_jsonrpc_call(host: Ptr, port: I32, path: Ptr, req: Ptr) -> Ptr:
                 break
         j = j + 1
     
-    # Store raw response
-    ptr_write_ptr(ptr_add(result, 8 as I32), json_resp)
-    
+    # Store raw response —— 拷出 JSON 正文（修既存 use-after-free：
+    # 旧代码直接存 resp 内指针，随后 ptr_free(resp)，调用方读到的就是悬空指针）
+    let raw: Ptr = ptr_alloc((json_len + 1) as U64)
+    when raw == 0:
+        ptr_free(result)
+        ptr_free(resp)
+        return null
+    ptr_memcpy(raw, json_resp, json_len as U64)
+    ptr_write_u8(ptr_add(raw, json_len as I32), 0)
+    ptr_write_ptr(ptr_add(result, 8 as I32), raw)
     ptr_free(resp)
     return result
 
@@ -276,3 +284,144 @@ fn hub_jsonrpc_free_request(req: Ptr) -> Void:
 fn hub_jsonrpc_response(resp: Ptr) -> Void:
     when resp != null: ptr_free(resp)
     return
+
+# --------------------------------------------------------
+# TLS 传输：同一棵请求/响应语义，只把字节流换成 HubTlsCon（hub_tls_con）
+# --------------------------------------------------------
+
+# HTTPS 变体：与 hub_jsonrpc_call 语义一致，但全程走真 TLS。失败返回 null。
+# 受判断据力：闭端口上必须回 null（绝不退回成明文直连）—— 走的真是 TLS 而不是
+# hub_http_connect 那种「传了 true 也没 TLS」。
+fn hub_jsonrpc_call_tls(addr: Ptr, trusted_host: Ptr, port: I32, path: Ptr, req: Ptr) -> Ptr:
+    let tr: Ptr = hub_tls_trust_sys()
+    when tr == 0:
+        return null
+    return hub_jsonrpc_call_tls_raw(addr, trusted_host, port, path, req, tr)
+
+# 显式传入 trust（门禁用测试 CA，主线用 hub_tls_trust_sys）
+fn hub_jsonrpc_call_tls_raw(addr: Ptr, trusted_host: Ptr, port: I32, path: Ptr, req: Ptr, tr: Ptr) -> Ptr:
+    let json_body: Ptr = hub_jsonrpc_serialize_req(req)
+    when json_body == null:
+        return null
+    let buf: Ptr = ptr_alloc((hub_bytes(json_body) + 256) as U64)
+    when buf == null:
+        ptr_free(json_body)
+        return null
+    let pos: I32 = 0
+    ptr_memcpy(ptr_add(buf, pos as I32), "POST ", 5 as U64)
+    pos = pos + 5
+    let path_len: I32 = hub_bytes(path)
+    ptr_memcpy(ptr_add(buf, pos as I32), path, path_len as U64)
+    pos = pos + path_len
+    ptr_memcpy(ptr_add(buf, pos as I32), " HTTP/1.1\r\n", 11 as U64)
+    pos = pos + 11
+    # HTTP/1.1 必备 Host 头 + 明确要求一次到位的收尾
+    ptr_memcpy(ptr_add(buf, pos as I32), "Host: ", 6 as U64)
+    pos = pos + 6
+    let htl: I32 = hub_strlen(trusted_host)
+    ptr_memcpy(ptr_add(buf, pos as I32), trusted_host, htl as U64)
+    pos = pos + htl
+    ptr_memcpy(ptr_add(buf, pos as I32), "\r\nConnection: close\r\n", 21 as U64)
+    pos = pos + 21
+    ptr_memcpy(ptr_add(buf, pos as I32), "Content-Type: application/json\r\n", 31 as U64)
+    pos = pos + 31
+    ptr_memcpy(ptr_add(buf, pos as I32), "Content-Length: ", 16 as U64)
+    pos = pos + 16
+    let body_len: I32 = hub_bytes(json_body)
+    let len_str: Ptr = ptr_alloc(16 as U64)
+    let lval: I32 = body_len
+    let ldigits: I32 = 0
+    when lval == 0: ldigits = 1
+    let ltmp: I32 = lval
+    loop:
+        when ltmp <= 0: break
+        ltmp = ltmp / 10
+        ldigits = ldigits + 1
+    let lpos: I32 = ldigits - 1
+    loop:
+        when lpos < 0: break
+        ptr_write_u8(ptr_add(len_str, lpos as I32), (48 + lval % 10) as U8)
+        lval = lval / 10
+        lpos = lpos - 1
+    ptr_memcpy(ptr_add(buf, pos as I32), len_str, ldigits as U64)
+    pos = pos + ldigits
+    ptr_free(len_str)
+    ptr_memcpy(ptr_add(buf, pos as I32), "\r\n\r\n", 4 as U64)
+    pos = pos + 4
+    ptr_memcpy(ptr_add(buf, pos as I32), json_body, body_len as U64)
+    pos = pos + body_len
+    ptr_free(json_body)
+
+    when addr == null || trusted_host == null || port <= 0:
+        ptr_free(buf)
+        return null
+    when tr == 0:
+        ptr_free(buf)
+        return null
+    let c: Ptr = hub_tls_open_addr(addr, trusted_host, port as U16, 5000 as I32, tr)
+    when c == 0:
+        ptr_free(buf)
+        return null
+    let sent: I32 = hub_tls_send_all(c, buf, pos as I32)
+    ptr_free(buf)
+    when sent != pos as I32:
+        hub_tls_close(c)
+        return null
+
+    # 应用数据全读到 EOF/收尾或缓冲满
+    let resp: Ptr = ptr_alloc(65536 as U64)
+    when resp == null:
+        hub_tls_close(c)
+        return null
+    let resp_len: I32 = 0
+    loop:
+        when resp_len >= 65535: break
+        let n: I32 = hub_tls_read(c, ptr_add(resp, resp_len as I32), 65536 - resp_len)
+        when n <= 0: break
+        resp_len = resp_len + n
+    hub_tls_close(c)
+    when resp_len <= 0:
+        ptr_free(resp)
+        return null
+    ptr_write_u8(ptr_add(resp, resp_len as I32), 0)
+    # JSON-RPC 正文拷出（与明文路径同一语义）
+    let i: I32 = 0
+    let body_start: I32 = 0
+    loop:
+        when i >= resp_len - 3: break
+        when ptr_read_u8(ptr_add(resp, i as I32)) == 13:
+            when ptr_read_u8(ptr_add(resp, (i + 1) as I32)) == 10:
+                when ptr_read_u8(ptr_add(resp, (i + 2) as I32)) == 13:
+                    when ptr_read_u8(ptr_add(resp, (i + 3) as I32)) == 10:
+                        body_start = i + 4
+                        break
+        i = i + 1
+    let json_resp: Ptr = ptr_add(resp, body_start as I32)
+    let json_len: I32 = resp_len - body_start
+    let result: Ptr = ptr_alloc(40 as U64)
+    when result == null:
+        ptr_free(resp)
+        return null
+    ptr_memset(result, 0, 40 as U64)
+    ptr_write_ptr(result, JSONRPC_VERSION)
+    let j: I32 = 0
+    loop:
+        when j >= json_len - 8: break
+        when ptr_read_u8(ptr_add(json_resp, j as I32)) == 34:
+            when ptr_read_u8(ptr_add(json_resp, (j + 1) as I32)) == 114 && ptr_read_u8(ptr_add(json_resp, (j + 2) as I32)) == 101 && ptr_read_u8(ptr_add(json_resp, (j + 3) as I32)) == 115 && ptr_read_u8(ptr_add(json_resp, (j + 4) as I32)) == 117 && ptr_read_u8(ptr_add(json_resp, (j + 5) as I32)) == 108 && ptr_read_u8(ptr_add(json_resp, (j + 6) as I32)) == 116:
+                ptr_write_bool(ptr_add(result, 36 as I32), false)
+                break
+            when ptr_read_u8(ptr_add(json_resp, (j + 1) as I32)) == 101 && ptr_read_u8(ptr_add(json_resp, (j + 2) as I32)) == 114 && ptr_read_u8(ptr_add(json_resp, (j + 3) as I32)) == 114 && ptr_read_u8(ptr_add(json_resp, (j + 4) as I32)) == 111 && ptr_read_u8(ptr_add(json_resp, (j + 5) as I32)) == 114:
+                ptr_write_bool(ptr_add(result, 36 as I32), true)
+                break
+        j = j + 1
+    let raw: Ptr = ptr_alloc((json_len + 1) as U64)
+    when raw == 0:
+        ptr_free(result)
+        ptr_free(resp)
+        return null
+    ptr_memcpy(raw, json_resp, json_len as U64)
+    ptr_write_u8(ptr_add(raw, json_len as I32), 0)
+    ptr_write_ptr(ptr_add(result, 8 as I32), raw)
+    ptr_free(resp)
+    return result
