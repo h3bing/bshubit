@@ -32,6 +32,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 | HUB_SSH_CRYPTO | 412 | SSH 密码学状态 | 96 字节 |
 | HUB_HTTP | 413 | HTTP 消息 | — |
 | HUB_URL | 414 | URL | 80 字节 |
+| HUB_REDIS_CONN | 416 | Redis RESP 连接 | 80 字节 |
 
 其余领域常量：WEBSOCKET=420、FILE=500、PROCESS=510、TIME=520、RESULT_SET=600、ARCHIVE=700、HASH=800、KEY=801、CERT=802、TLS_SESSION=803、TENSOR=900、MODEL=901、WIDGET=1000 等，定义见 `core.bs`。
 
@@ -60,6 +61,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 | `hub_jsonrpc.bs` | JSON-RPC 2.0 over HTTP | 手工构建 JSON 字符串路线（未使用的视图定义已清理） |
 | `hub_notify.bs` | 通知推送 | — |
 | `hub_scraper.bs` | 网页抓取 | 纯算法实现，无领域结构 |
+| `hub_redis.bs` | Redis RESP 客户端 | 连接对象融合（416）；回复解码为**树**（数组递归挂子回复），读缓冲跨 TLS 记录续用；明文 6379 / rediss 隐式 TLS 双通道 |
 
 ### 二进制协议类（已全面融合）
 

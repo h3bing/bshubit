@@ -1,9 +1,15 @@
 #!/bin/bash
-# 彻底自足门禁: 仅用 bshost（不调用 bscc）重建全部 .bs 交付物, 与仓内已提交
-# 二进制逐字节比对。通过即证明 C 引导编译器对"构建产物"已非必需（bscc 只剩
+# 彻底自足门禁: 仅用 bshost（不调用 bscc）重建全部 .bs 交付物, 与仓内 bin/ 下的
+# 交付件逐字节比对。通过即证明 C 引导编译器对"构建产物"已非必需（bscc 只剩
 # 差分测试基准的角色）。边界如实声明: bootcompiler/compiler.c 与 bscc_runtime.h
 # + 内嵌 libtcc 是 C 运行时/引导层, 无法由任何 .bs 编译器产出（与 GCC/clang/GHC
 # 依赖 C 运行时的固有边界同构）。
+#
+# 比对对象是 **.gitignore 的构建产物、不入库**（原先这里写"仓内已提交二进制"，
+# 是错的: git 不兜底，源码动了而没重建就只有这条门禁会红）。
+# bug.md §117: 本脚本头部写的是"全部交付物"，实际只 rebuild 了 bshost/bslsp ——
+# bsagent / bsclientgui 长期在承诺之外，bin/bsclientgui 与源码漂了 2416 字节而
+# 没有任何门禁会红。**声称全覆盖比明说"只覆盖两件"更危险**，下面补上。
 cd "$(dirname "$0")/.." || exit 1
 R="$(pwd)"
 W=$(mktemp -d /tmp/bsonly.XXXXXX); trap 'rm -rf "$W"' EXIT
@@ -17,9 +23,9 @@ rebuild() {  # 交付物名 源文件
         echo "FAIL $name: bshost 重建失败"; bad=$((bad+1)); return
     fi
     if cmp -s "$W/$name" "bin/$name"; then
-        echo "OK   $name ← $src （与已提交二进制逐字节一致）"; ok=$((ok+1))
+        echo "OK   $name ← $src （与 bin/ 交付件逐字节一致）"; ok=$((ok+1))
     else
-        echo "FAIL $name: 与已提交二进制不一致"; diff <(od -c "$W/$name"|head -20) <(od -c "bin/$name"|head -20)|head -6
+        echo "FAIL $name: 与 bin/ 交付件不一致"; diff <(od -c "$W/$name"|head -20) <(od -c "bin/$name"|head -20)|head -6
         bad=$((bad+1))
     fi
 }
@@ -28,6 +34,9 @@ echo "[1] bshost 自身可复现构建"
 rebuild bshost L6-app/compiler/bs_host.bs
 echo "[2] bslsp 可复现构建"
 rebuild bslsp L6-app/compiler/bs_lsp.bs
+echo "[2b] bsagent / bsclientgui 可复现构建（§117 补齐，兑现头部的「全部交付物」）"
+rebuild bsagent     L6-app/agent/bs_agent.bs
+rebuild bsclientgui L6-app/gui/bs_client.bs
 
 echo "[3] 二级自举: bshost 重建 bshost, 再重建一次 → 定点稳定"
 "$W/bshost" --root "$R" L6-app/compiler/bs_host.bs -o "$W/bshost.b" >/dev/null 2>&1

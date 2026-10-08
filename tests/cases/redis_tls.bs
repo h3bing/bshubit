@@ -1,0 +1,298 @@
+# ================================================================
+# @title: redis_tls 门禁 — Redis RESP 客户端（明文 6379 / rediss 隐式 TLS）
+# @layer: tests
+# @category: test
+# @description: 收 T-NET-06 的 redis 一格。新增 L4-domain/network/hub_redis.bs：
+#   RESP 数组命令编码 + 回复解码（simple/error/int/bulk/nil/array 含递归），
+#   `hub_redis_connect_tls` 走 hub_tls_con 真握手（缺省锚回落系统 CA、装不上即
+#   拒接**绝不降级明文**），明文仍走 net_connect_tcp。
+#   判据两侧承重：① 夹具把**真实收到的命令**记成标记文件（TLS_<CMD> / PLAIN_<CMD>）
+#   —— 若客户端把明文字节灌进 TLS 口（降级），wrap_socket 直接失败、标记不出现；
+#   ② 客户端侧解析出的值/长度/nil/错误种类与期望逐格比对（对面回放的六种回复
+#   恰好是 RedisReply 树的六种节点）。
+#   第六节另判**下游 net_pipe 接线**：`net_redis_connect_impl`/`close_impl` 此前只有
+#   --check 覆盖、没有门禁在跑；经 `net_conn_create("redis")` 走五种连法，并**先删旧标记、
+#   再经管道 ctx 发一条 PING**让对面重写标记 —— 因为只看 `connect==OK` 判不出
+#   「use_tls 被静默忽略」：明文 connect 撞上 TLS 口照样成功（§115 的缺陷形状）。
+#   夹具 tests/redis_tls_server.py（隐式 TLS 口 + 明文口，只谈 TLS1.2 + AES256-GCM-SHA384）。
+# @related: L4-domain/network/hub_redis.bs, L4-domain/network/hub_tls_con.bs, L5-pipe/net_pipe.bs, tests/redis_tls_server.py
+# @usage: bash tests/run.sh redis_tls    # 需要 openssl 与 python3
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/network/hub_tls_con.bs"
+import "L4-domain/network/hub_redis.bs"
+import "L5-pipe/net_pipe.bs"
+
+const REDIS_UNITS: I32 = 29
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, got: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(got == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s got=%d want=%d ok=%d" as Ptr, tag, got, want, ok) as Ptr)
+    return
+
+# 等对面把标记文件写出来（最多 ~5s）
+fn wait_file(dir: Ptr, name: Ptr) -> Bool:
+    let p: Ptr = hub_format("%s/%s" as Ptr, dir, name) as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= 50:
+            break
+        when hub_file_exists(p):
+            return true
+        hub_sleep_ms(100 as U32)
+        i = i + 1
+    return false
+
+fn mint(dir: Ptr, cn: Ptr):
+    proc_run(hub_format("openssl req -x509 -newkey rsa:2048 -nodes -keyout %s/%s.key -out %s/%s.pem -days 1 -subj \"/CN=%s\" -addext \"subjectAltName=DNS:www.example.com,IP:127.0.0.1\" -addext \"basicConstraints=critical,CA:TRUE\" -addext \"keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\" -addext \"extendedKeyUsage=serverAuth\" > /dev/null 2>&1" as Ptr, dir, cn, dir, cn, cn) as Ptr)
+    return
+
+# 造 net_pipe 连接选项：type=HUB_PACKET、use_tls@72、trust@88（其余 0），
+# 与 net_pipe_implicit_tls.bs 同一份布局约定。
+fn np_opts(use_tls: U8, trust: Ptr) -> Ptr:
+    let o: Ptr = ptr_calloc(NET_PIPE_OPTS_SIZE as U64, 1 as U64)
+    ptr_write_u16(o, HUB_PACKET)
+    ptr_write_u8(ptr_add(o, 72), use_tls)
+    ptr_write_ptr(ptr_add(o, 88), trust)
+    return o
+
+fn main() -> I32:
+    let pid: I32 = hub_getpid()
+    let dir: Ptr = hub_format("/tmp/bshu_redis_tls%d" as Ptr, pid) as Ptr
+    let base: I32 = 41000 + ((pid * 11 + (hub_time_micros() % 1000) as I32) % 1500)
+    let port: I32 = base           # rediss 隐式 TLS 口（6380 形状）
+    let port2: I32 = base + 1      # 明文口（6379 形状）
+    let mdir: Ptr = hub_format("%s/m" as Ptr, dir) as Ptr
+    proc_run(hub_format("rm -rf %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    proc_run(hub_format("mkdir -p %s > /dev/null 2>&1" as Ptr, mdir) as Ptr)
+    mint(dir, "srv" as Ptr)
+    mint(dir, "other" as Ptr)
+
+    let tr: Ptr = hub_trust_new()
+    let ac: Ptr = ptr_calloc(1, 8 as U64)
+    let wc: Ptr = ptr_calloc(1, 8 as U64)
+    u("redis.trust", hub_trust_load_file(tr, hub_format("%s/srv.pem" as Ptr, dir) as Ptr, ac, wc), 0)
+    let tro: Ptr = hub_trust_new()
+    let ac2: Ptr = ptr_calloc(1, 8 as U64)
+    let wc2: Ptr = ptr_calloc(1, 8 as U64)
+    u("redis.trust_other", hub_trust_load_file(tro, hub_format("%s/other.pem" as Ptr, dir) as Ptr, ac2, wc2), 0)
+
+    hub_fflush(hub_stdout())
+    let kid: I32 = proc_fork()
+    when kid == 0:
+        proc_run(hub_format("timeout 120 python3 tests/redis_tls_server.py %d %d %s %s %s > /dev/null 2>&1" as Ptr, port, port2, hub_format("%s/srv.pem" as Ptr, dir) as Ptr, hub_format("%s/srv.key" as Ptr, dir) as Ptr, mdir) as Ptr)
+        proc_exit(0)
+
+    # ---- 一、隐式 TLS 通道：命令在密封通道上往返 ----
+    let c: Ptr = null
+    let tries: I32 = 0
+    loop:
+        when tries >= 40:
+            break
+        c = hub_redis_connect_tls("127.0.0.1", port, tr)
+        when c != null:
+            break
+        hub_sleep_ms(200 as U32)
+        tries = tries + 1
+    u("redis.tls_ok", yes(c != null), 1)
+
+    # 每格都**先算后 u()**，c 为 null 时全部走 0 —— 单元数不随分支增减
+    let c_tping: I32 = 0
+    let c_tping_seen: I32 = 0
+    let c_tset: I32 = 0
+    let c_tset_seen: I32 = 0
+    let c_tget: I32 = 0
+    let c_tget_seen: I32 = 0
+    let c_tarr: I32 = 0
+    let c_tnil: I32 = 0
+    let c_terr: I32 = 0
+    let c_tdel: I32 = 0
+    let c_tdel_seen: I32 = 0
+    when c != null:
+        c_tping = yes(hub_redis_ping(c))
+        c_tping_seen = yes(wait_file(mdir, "TLS_PING" as Ptr))
+
+        c_tset = yes(hub_redis_set(c, "k" as Ptr, "v" as Ptr))
+        c_tset_seen = yes(wait_file(mdir, "TLS_SET" as Ptr))
+
+        let gbuf: Ptr = ptr_alloc(256 as U64)
+        when hub_redis_get(c, "k" as Ptr, gbuf, 256) == 1:
+            when hub_str_eq(gbuf, "v" as Ptr):
+                c_tget = 1
+        c_tget_seen = yes(wait_file(mdir, "TLS_GET" as Ptr))
+
+        # MGET k q → 数组，元素 0 是批量串、元素 1 是 nil：递归解析与 is_nil 都要承重
+        let margv: Ptr = ptr_calloc(3, 8 as U64)
+        ptr_write_ptr(margv, "MGET" as Ptr)
+        ptr_write_ptr(ptr_add(margv, 8), "k" as Ptr)
+        ptr_write_ptr(ptr_add(margv, 16), "q" as Ptr)
+        when hub_redis_command(c, margv, 3):
+            let mr: Ptr = hub_redis_read_reply(c)
+            when mr != null:
+                when hub_redis_reply_count(mr) == 2:
+                    let a0: Ptr = hub_redis_reply_at(mr, 0)
+                    let a1: Ptr = hub_redis_reply_at(mr, 1)
+                    when hub_redis_reply_is_nil(a1) == false:
+                        c_tarr = 0
+                    else:
+                        let t0: Ptr = hub_redis_reply_text(a0)
+                        when t0 != null:
+                            when hub_str_eq(t0, "v" as Ptr):
+                                c_tarr = 1
+                hub_redis_reply_free(mr)
+        ptr_free(margv)
+
+        # 键不存在 → nil，不是空串（判据 4）
+        when hub_redis_get(c, "nope" as Ptr, gbuf, 256) == -2:
+            c_tnil = 1
+
+        # 错误回复 → REDIS_REPLY_ERROR + 正文逐字（判据 5 不细分差在哪，种类要对）
+        let fargv: Ptr = ptr_calloc(1, 8 as U64)
+        ptr_write_ptr(fargv, "FAIL" as Ptr)
+        when hub_redis_command(c, fargv, 1):
+            let fr: Ptr = hub_redis_read_reply(c)
+            when fr != null:
+                when hub_redis_reply_type(fr) == REDIS_REPLY_ERROR:
+                    when hub_str_eq(hub_redis_reply_text(fr), "ERR boom" as Ptr):
+                        c_terr = 1
+                hub_redis_reply_free(fr)
+        ptr_free(fargv)
+
+        c_tdel = yes(hub_redis_del(c, "k" as Ptr) == 1)
+        c_tdel_seen = yes(wait_file(mdir, "TLS_DEL" as Ptr))
+
+        hub_redis_close(c)
+        ptr_free(gbuf)
+    u("redis.tls_ping", c_tping, 1)
+    u("redis.tls_ping_seen", c_tping_seen, 1)
+    u("redis.tls_set", c_tset, 1)
+    u("redis.tls_set_seen", c_tset_seen, 1)
+    u("redis.tls_get", c_tget, 1)
+    u("redis.tls_get_seen", c_tget_seen, 1)
+    u("redis.tls_array", c_tarr, 1)
+    u("redis.tls_nil", c_tnil, 1)
+    u("redis.tls_err", c_terr, 1)
+    u("redis.tls_del", c_tdel, 1)
+    u("redis.tls_del_seen", c_tdel_seen, 1)
+
+    # ---- 二、坏锚：证书不在这张 trust 里 —— 必须拒接（不降级明文）----
+    u("redis.badca", yes(hub_redis_connect_tls("127.0.0.1", port, tro) == null), 1)
+
+    # ---- 三、明文口上跑隐式 TLS：握手必失败 ----
+    u("redis.tls_on_plain", yes(hub_redis_connect_tls("127.0.0.1", port2, tr) == null), 1)
+
+    # ---- 四、明文口仍可用 ----
+    let cp: Ptr = null
+    let tries2: I32 = 0
+    loop:
+        when tries2 >= 40:
+            break
+        cp = hub_redis_connect("127.0.0.1", port2)
+        when cp != null:
+            break
+        hub_sleep_ms(200 as U32)
+        tries2 = tries2 + 1
+    u("redis.plain_ok", yes(cp != null), 1)
+
+    let c_ping: I32 = 0
+    let c_setget: I32 = 0
+    let c_seen: I32 = 0
+    when cp != null:
+        c_ping = yes(hub_redis_ping(cp))
+        c_seen = yes(wait_file(mdir, "PLAIN_PING" as Ptr))
+        when hub_redis_set(cp, "pk" as Ptr, "pv" as Ptr):
+            let pbuf: Ptr = ptr_alloc(256 as U64)
+            when hub_redis_get(cp, "pk" as Ptr, pbuf, 256) == 2:
+                when hub_str_eq(pbuf, "pv" as Ptr):
+                    c_setget = 1
+            ptr_free(pbuf)
+        hub_redis_close(cp)
+    u("redis.plain_ping", c_ping, 1)
+    u("redis.plain_set_get", c_setget, 1)
+    u("redis.plain_seen", c_seen, 1)
+
+    # ---- 五、端口无人：连接即失败 ----
+    u("redis.closed", yes(hub_redis_connect_tls("127.0.0.1", 1, tr) == null), 1)
+
+    # ---- 六、下游 net_pipe 接线：net_ops_load 第 9 行真的按 use_tls 分派 ----
+    # 这一节判 net_redis_connect_impl / net_redis_close_impl —— 它们此前**只有
+    # --check 覆盖、没有门禁在跑**（§115 给另外五条下游接线判据时 redis 还不存在）。
+    # 关键：只看 connect 成功**判不出「use_tls 被静默忽略」**——明文 connect 撞上 TLS 口
+    # 照样成功（正是 §115 的缺陷形状）。所以要两头夹：① 先删旧标记，再经管道 ctx 发一条
+    # PING，让**对面收到的字节**重新写出 TLS_PING / PLAIN_PING；② 让必败的三种连法
+    # （坏锚 / 明文口上跑隐式 TLS / 闭端口）必须 NET_ERR_CONNECT。
+    let ot: Ptr = np_opts(1 as U8, tr)
+    let op: Ptr = np_opts(0 as U8, tr)
+    let ob: Ptr = np_opts(1 as U8, tro)
+    proc_run(hub_format("rm -f %s/TLS_PING %s/PLAIN_PING > /dev/null 2>&1" as Ptr, mdir, mdir) as Ptr)
+
+    let c_ptls: I32 = 0
+    let c_ptls_cmd: I32 = 0
+    let c_ptls_seen: I32 = 0
+    let c_pplain: I32 = 0
+    let c_pplain_seen: I32 = 0
+    let c_pbad: I32 = 0
+    let c_ponplain: I32 = 0
+    let c_pdead: I32 = 0
+
+    let t1: NetPipe = net_conn_create("redis" as Ptr, ot)
+    when net_conn_connect(t1, "127.0.0.1" as Ptr, port) == NET_ERR_OK:
+        c_ptls = 1
+        when t1.ctx != 0:
+            when hub_redis_ping(t1.ctx):
+                c_ptls_cmd = 1
+        c_ptls_seen = yes(wait_file(mdir, "TLS_PING" as Ptr))
+        net_conn_close(t1)
+
+    let t2: NetPipe = net_conn_create("redis" as Ptr, op)
+    when net_conn_connect(t2, "127.0.0.1" as Ptr, port2) == NET_ERR_OK:
+        c_pplain = 1
+        when t2.ctx != 0:
+            when hub_redis_ping(t2.ctx):
+                c_pplain_seen = yes(wait_file(mdir, "PLAIN_PING" as Ptr))
+        net_conn_close(t2)
+
+    let t3: NetPipe = net_conn_create("redis" as Ptr, ob)
+    when net_conn_connect(t3, "127.0.0.1" as Ptr, port) == NET_ERR_CONNECT:
+        c_pbad = 1
+    net_conn_close(t3)
+
+    let t4: NetPipe = net_conn_create("redis" as Ptr, ot)
+    when net_conn_connect(t4, "127.0.0.1" as Ptr, port2) == NET_ERR_CONNECT:
+        c_ponplain = 1
+    net_conn_close(t4)
+
+    let t5: NetPipe = net_conn_create("redis" as Ptr, ot)
+    when net_conn_connect(t5, "127.0.0.1" as Ptr, 1) == NET_ERR_CONNECT:
+        c_pdead = 1
+    net_conn_close(t5)
+
+    u("redis.pipe_tls", c_ptls, 1)
+    u("redis.pipe_tls_cmd", c_ptls_cmd, 1)
+    u("redis.pipe_tls_seen", c_ptls_seen, 1)
+    u("redis.pipe_plain", c_pplain, 1)
+    u("redis.pipe_plain_seen", c_pplain_seen, 1)
+    u("redis.pipe_badca", c_pbad, 1)
+    u("redis.pipe_on_plain", c_ponplain, 1)
+    u("redis.pipe_closed", c_pdead, 1)
+
+    u("redis.units", yes(units == REDIS_UNITS), 1)
+    proc_run(hub_format("rm -rf %s > /dev/null 2>&1" as Ptr, dir) as Ptr)
+    hub_println(hub_format("== Redis RESP 对拍完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return 0

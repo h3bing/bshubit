@@ -1,0 +1,672 @@
+# ================================================================
+# @title: HubRedis — Redis RESP 客户端
+# @layer: L4-domain/network
+# @category: network
+# @description: Redis 协议客户端：RESP 命令编码与回复解码（simple/error/int/bulk/array 含嵌套），明文 6379 与 rediss 隐式 TLS（6380）双通道。TLS 走 hub_tls_con 真握手，信任锚缺省回落系统 CA、装不上即拒接、绝不降级明文
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_header.bs, L1-base/hub_text.bs, net_common.bs, hub_tls_con.bs
+# @ai_keywords: redis, resp, 缓存, key value, rediss, 隐式 tls, L4
+# @usage: c = hub_redis_connect("127.0.0.1", 6379) 或 hub_redis_connect_tls("127.0.0.1", 6380, trust)；再 hub_redis_ping/set/get/del
+# @complexity: medium
+# ================================================================
+# 六条写在这里而不是藏在实现里的判断：
+#
+# 1) **回复是树，不是行**。RESP 的 `*N` 可以嵌套（CONFIG GET / MGET / 调用方自己
+#    拼的数组），所以 `hub_redis_read_reply` 是**递归**的，`RedisReply.items` 是子
+#    回复指针的堆数组，`hub_redis_reply_free` 递归释放。只做平铺解析等于换了个签名
+#    重犯「边界不一致」那一类错。
+# 2) **读缓冲跨记录续用**。TLS 一次 `hub_tls_read` 返回一整条记录、RESP 回复是逐
+#    字节读行/读长度，边界不一致，多出来的字节必须留在 `rbuf` 里跨调用续用（与
+#    pop3/imap/ftp 的 `tls_rbuf` 同形）。明文路径逐字节读，不留缓冲。
+# 3) **长度来自 RESP 自己的 `$`/`*` 字段，不来自 strlen**。本层的 `hub_bytes` 只用
+#    在**编码侧**的 C 字符串参数上（键与值是调用方给的 C 串），解码侧一律用 $ 给的
+#    长度 —— 二进制值里有 0x00 也不会被截断（MQTT 那笔账，bug.md §113）。
+# 4) **nil 是一档，不是空串**。`$-1` 与 `*-1` 记 `is_nil=1`，`hub_redis_get` 回 -2；
+#    调用方能分辨「键不存在」与「键在但值为空」。把 nil 折成空串等于编造数据。
+# 5) **失败种类不外泄**：回复解析失败（对端断流、未知首字节、长度对不上）一律
+#    `null` / 负返回码，不细分「差在哪一步」—— 与本仓 TLS/证书层的取舍一致。
+# 6) 只实现 PING/SET/GET/DEL/ECHO 这五条**去往测试判据的最小面**；其余命令走
+#    `hub_redis_command(c, argv, argc)` 通用通道。多一条命令就多一整套必须被测到
+#    的分支，没有判据的命令宁可不上表。
+# ================================================================
+
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/network/net_common.bs"
+import "L4-domain/network/hub_tls_con.bs"
+
+# ---------------------------------------------------------------
+# 连接视图（显式偏移，与 pop3/imap/ftp 同形）
+# ---------------------------------------------------------------
+
+view HubRedisConn:
+    header: HubHeader @ 0    # type = HUB_REDIS_CONN
+    host: Ptr @ 32           # 目标主机（不拥有）
+    port: I32 @ 40           # 目标端口（6379 明文 / 6380 rediss）
+    sock: I32 @ 44           # TCP fd；TLS 路径为 -1（fd 已归 TLS 句柄保管）
+    connected: Bool @ 48     # 连接态
+    tls_con: Ptr @ 56        # TLS 通道句柄（HubTlsCon；明文为 null）
+    tls_rbuf: Ptr @ 64       # TLS 记录读缓冲（跨记录续用；明文路径不用）
+    tls_rlen: I32 @ 72       # 缓冲中有效字节数
+    tls_rpos: I32 @ 76       # 缓冲读位置
+    # 注：**故意不设 `err` 字段**。判断 ⑤「失败种类不外泄」——解析失败一律回
+    # null / 负码；留一个只写不读的错误码格子，就是「字段存在但不被消费」的形状。
+
+const REDIS_CONN_SIZE: I32 = 80
+
+# ---------------------------------------------------------------
+# 回复视图（树形：数组递归挂 items）
+# ---------------------------------------------------------------
+
+view RedisReply:
+    type: I32 @ 0            # REDIS_REPLY_*
+    is_nil: I32 @ 4          # 1 = nil（$-1 / *-1）
+    integer: I64 @ 8         # :N 的值
+    blen: I32 @ 16           # bulk 长度 / 数组元素数
+    text: Ptr @ 24           # simple/error/bulk 的正文（拥有）
+    items: Ptr @ 32          # 数组子回复指针堆数组（拥有）
+
+const REDIS_REPLY_SIZE: I32 = 40
+
+const REDIS_REPLY_STRING: I32 = 1   # +简单串
+const REDIS_REPLY_ERROR: I32 = 2    # -错误
+const REDIS_REPLY_INT: I32 = 3      # :整数
+const REDIS_REPLY_BULK: I32 = 4     # $批量串
+const REDIS_REPLY_ARRAY: I32 = 6    # *数组
+
+# 信任锚：显式锚优先；缺省回落系统 CA（装不上返回 null → 调用方拒接，绝不降级明文）
+fn hub_redis_trust_or_sys(trust: Ptr) -> Ptr:
+    when trust != null: return trust
+    return hub_tls_trust_sys()
+
+# ---------------------------------------------------------------
+# 编码侧：RESP 数组命令（*N + $len 的两遍写法）
+# ---------------------------------------------------------------
+
+# 十进制位数。负号也是一位 —— 解码侧的 -1 用得上
+fn hub_redis_dec_len(v: I64) -> I32:
+    let x: I64 = v
+    when x < 0:
+        x = 0 - x
+    let n: I32 = 1
+    loop:
+        x = x / 10
+        when x == 0:
+            break
+        n = n + 1
+    when v < 0:
+        n = n + 1
+    return n
+
+fn hub_redis_put_dec(buf: Ptr, pos: I32, v: I64) -> I32:
+    let ds: Ptr = hub_text_cat_int("" as Ptr, v)
+    when ds == null: return pos
+    let l: I32 = hub_bytes(ds)
+    ptr_memcpy(ptr_add(buf, pos), ds, l as U64)
+    ptr_free(ds)
+    return pos + l
+
+fn hub_redis_put_crlf(buf: Ptr, pos: I32) -> I32:
+    ptr_write_u8(ptr_add(buf, pos), 13 as U8)
+    ptr_write_u8(ptr_add(buf, (pos + 1) as I32), 10 as U8)
+    return pos + 2
+
+# parts 是 `*Ptr` 堆数组（连续 8 字节槽），n 是元素数。
+# outlen 收下编码后的字节数（RESP 里有 NUL 与 CRLF，不能拿 strlen 当长度）。
+fn hub_redis_encode(parts: Ptr, n: I32, outlen: Ptr) -> Ptr:
+    when parts == null || n <= 0 || outlen == null:
+        return null
+    # 第一遍：算总长
+    let total: I32 = 1 + hub_redis_dec_len(n as I64) + 2
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let s: Ptr = ptr_read_ptr(ptr_add(parts, i * 8))
+        when s == null:
+            return null
+        let l: I32 = hub_bytes(s)
+        total = total + 1 + hub_redis_dec_len(l as I64) + 2 + l + 2
+        i = i + 1
+    # 第二遍：写
+    let buf: Ptr = ptr_alloc(total as U64)
+    when buf == null:
+        return null
+    let pos: I32 = 0
+    ptr_write_u8(ptr_add(buf, pos), 42 as U8)          # '*'
+    pos = pos + 1
+    pos = hub_redis_put_dec(buf, pos, n as I64)
+    pos = hub_redis_put_crlf(buf, pos)
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let s: Ptr = ptr_read_ptr(ptr_add(parts, i * 8))
+        let l: I32 = hub_bytes(s)
+        ptr_write_u8(ptr_add(buf, pos), 36 as U8)       # '$'
+        pos = pos + 1
+        pos = hub_redis_put_dec(buf, pos, l as I64)
+        pos = hub_redis_put_crlf(buf, pos)
+        ptr_memcpy(ptr_add(buf, pos), s, l as U64)
+        pos = pos + l
+        pos = hub_redis_put_crlf(buf, pos)
+        i = i + 1
+    ptr_write_i32(outlen, pos)
+    return buf
+
+# ---------------------------------------------------------------
+# 字节源：明文走裸 fd 逐字节，TLS 走记录缓冲跨调用续用
+# ---------------------------------------------------------------
+
+fn hub_redis_tls_fill(c: Ptr) -> Bool:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 56))
+    when tls == null:
+        return false
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(c, 64))
+    when rbuf == null:
+        rbuf = ptr_alloc(4096 as U64)
+        when rbuf == null:
+            return false
+        ptr_write_ptr(ptr_add(c, 64), rbuf)
+        ptr_write_i32(ptr_add(c, 72), 0)
+        ptr_write_i32(ptr_add(c, 76), 0)
+    when ptr_read_i32(ptr_add(c, 76)) < ptr_read_i32(ptr_add(c, 72)):
+        return true
+    let got: I32 = hub_tls_read(tls, rbuf, 4096)
+    when got <= 0:
+        return false
+    ptr_write_i32(ptr_add(c, 72), got)
+    ptr_write_i32(ptr_add(c, 76), 0)
+    return true
+
+# 读一个字节：-1 = 断流/不可读
+fn hub_redis_getc(c: Ptr) -> I32:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 56))
+    when tls != null:
+        when hub_redis_tls_fill(c) == false:
+            return -1
+        let rbuf: Ptr = ptr_read_ptr(ptr_add(c, 64))
+        let rpos: I32 = ptr_read_i32(ptr_add(c, 76))
+        let b: I32 = ptr_read_u8(ptr_add(rbuf, rpos)) as I32
+        ptr_write_i32(ptr_add(c, 76), rpos + 1)
+        return b
+    let sock: I32 = ptr_read_i32(ptr_add(c, 44))
+    when sock <= 0:
+        return -1
+    let tmp: Ptr = ptr_alloc(1 as U64)
+    when tmp == null:
+        return -1
+    let n: I32 = hub_recv(sock, tmp, 1 as U64, 0)
+    when n <= 0:
+        ptr_free(tmp)
+        return -1
+    let b: I32 = ptr_read_u8(tmp) as I32
+    ptr_free(tmp)
+    return b
+
+# 读到 \n 为止、剥掉行尾 \r、NUL 结尾。返回去掉 CRLF 后的长度
+fn hub_redis_read_line(c: Ptr, buf: Ptr, cap: I32) -> I32:
+    when buf == null || cap <= 0:
+        return -1
+    let pos: I32 = 0
+    loop:
+        when pos >= cap - 1:
+            return -1
+        let b: I32 = hub_redis_getc(c)
+        when b < 0:
+            when pos == 0:
+                return -1
+            break
+        when b == 10:
+            break
+        ptr_write_u8(ptr_add(buf, pos), b as U8)
+        pos = pos + 1
+    when pos > 0:
+        when ptr_read_u8(ptr_add(buf, (pos - 1) as I32)) == 13:
+            pos = pos - 1
+    ptr_write_u8(ptr_add(buf, pos), 0 as U8)
+    return pos
+
+fn hub_redis_read_exact(c: Ptr, buf: Ptr, n: I32) -> Bool:
+    when n <= 0:
+        return true
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let b: I32 = hub_redis_getc(c)
+        when b < 0:
+            return false
+        ptr_write_u8(ptr_add(buf, i), b as U8)
+        i = i + 1
+    return true
+
+# 吃掉 bulk/array 元素后面的 CRLF。少一个字节都会把下一个回复的首字节认错
+fn hub_redis_slurp_crlf(c: Ptr) -> Bool:
+    when hub_redis_getc(c) != 13:
+        return false
+    when hub_redis_getc(c) != 10:
+        return false
+    return true
+
+# 只解析 RESP 行内的十进制（含可选负号）
+fn hub_redis_parse_i64(buf: Ptr) -> I64:
+    when buf == null:
+        return 0 as I64
+    let i: I32 = 0
+    let neg: I32 = 0
+    when ptr_read_u8(buf) == 45:           # '-'
+        neg = 1
+        i = 1
+    let v: I64 = 0
+    loop:
+        let ch: I32 = ptr_read_u8(ptr_add(buf, i)) as I32
+        when ch == 0:
+            break
+        when ch < 48 || ch > 57:
+            break
+        v = v * 10 + (ch - 48) as I64
+        i = i + 1
+    when neg == 1:
+        v = 0 - v
+    return v
+
+fn hub_redis_dup_text(s: Ptr) -> Ptr:
+    when s == null:
+        return null
+    let l: I32 = hub_bytes(s)
+    let d: Ptr = ptr_alloc((l + 1) as U64)
+    when d == null:
+        return null
+    ptr_memcpy(d, s, l as U64)
+    ptr_write_u8(ptr_add(d, l), 0 as U8)
+    return d
+
+fn hub_redis_reply_new(t: I32) -> Ptr:
+    let r: Ptr = ptr_calloc(1, REDIS_REPLY_SIZE as U64)
+    when r == null:
+        return null
+    ptr_write_i32(r, t)
+    return r
+
+fn hub_redis_reply_free(r: Ptr):
+    when r == null:
+        return
+    let txt: Ptr = ptr_read_ptr(ptr_add(r, 24))
+    when txt != null:
+        ptr_free(txt)
+    let items: Ptr = ptr_read_ptr(ptr_add(r, 32))
+    when items != null:
+        let cnt: I32 = ptr_read_i32(ptr_add(r, 16))
+        let i: I32 = 0
+        loop:
+            when i >= cnt:
+                break
+            hub_redis_reply_free(ptr_read_ptr(ptr_add(items, i * 8)))
+            i = i + 1
+        ptr_free(items)
+    ptr_free(r)
+    return
+
+# 读一个完整回复（递归）。null = 对端断流或首字节不是合法 RESP 类型
+fn hub_redis_read_reply(c: Ptr) -> Ptr:
+    when c == null:
+        return null
+    let t: I32 = hub_redis_getc(c)
+    when t < 0:
+        return null
+    let lbuf: Ptr = ptr_alloc(4096 as U64)
+    when lbuf == null:
+        return null
+    let r: Ptr = 0 as Ptr
+
+    when t == 43:                                   # '+' 简单串
+        when hub_redis_read_line(c, lbuf, 4096) < 0:
+            ptr_free(lbuf)
+            return null
+        r = hub_redis_reply_new(REDIS_REPLY_STRING)
+        when r != null:
+            ptr_write_ptr(ptr_add(r, 24), hub_redis_dup_text(lbuf))
+    else:
+        when t == 45:                               # '-' 错误
+            when hub_redis_read_line(c, lbuf, 4096) < 0:
+                ptr_free(lbuf)
+                return null
+            r = hub_redis_reply_new(REDIS_REPLY_ERROR)
+            when r != null:
+                ptr_write_ptr(ptr_add(r, 24), hub_redis_dup_text(lbuf))
+        else:
+            when t == 58:                           # ':' 整数
+                when hub_redis_read_line(c, lbuf, 4096) < 0:
+                    ptr_free(lbuf)
+                    return null
+                r = hub_redis_reply_new(REDIS_REPLY_INT)
+                when r != null:
+                    ptr_write_i64(ptr_add(r, 8), hub_redis_parse_i64(lbuf))
+            else:
+                when t == 36:                       # '$' 批量串
+                    when hub_redis_read_line(c, lbuf, 4096) < 0:
+                        ptr_free(lbuf)
+                        return null
+                    let bl: I64 = hub_redis_parse_i64(lbuf)
+                    r = hub_redis_reply_new(REDIS_REPLY_BULK)
+                    when r != null:
+                        when bl < 0:
+                            ptr_write_i32(ptr_add(r, 4), 1)          # is_nil
+                            ptr_write_i32(ptr_add(r, 16), -1)
+                        else:
+                            let body: Ptr = ptr_alloc((bl + 1) as U64)
+                            when body == null:
+                                hub_redis_reply_free(r)
+                                ptr_free(lbuf)
+                                return null
+                            let gotb: Bool = hub_redis_read_exact(c, body, bl as I32)
+                            when gotb == false:
+                                ptr_free(body)
+                                hub_redis_reply_free(r)
+                                ptr_free(lbuf)
+                                return null
+                            when hub_redis_slurp_crlf(c) == false:
+                                ptr_free(body)
+                                hub_redis_reply_free(r)
+                                ptr_free(lbuf)
+                                return null
+                            ptr_write_u8(ptr_add(body, bl as I32), 0 as U8)
+                            ptr_write_ptr(ptr_add(r, 24), body)
+                            ptr_write_i32(ptr_add(r, 16), bl as I32)
+                else:
+                    when t == 42:                   # '*' 数组
+                        when hub_redis_read_line(c, lbuf, 4096) < 0:
+                            ptr_free(lbuf)
+                            return null
+                        let cnt: I64 = hub_redis_parse_i64(lbuf)
+                        r = hub_redis_reply_new(REDIS_REPLY_ARRAY)
+                        when r != null:
+                            when cnt < 0:
+                                ptr_write_i32(ptr_add(r, 4), 1)      # is_nil
+                                ptr_write_i32(ptr_add(r, 16), -1)
+                            else:
+                                let items: Ptr = ptr_calloc((cnt + 1) as U64, 8 as U64)
+                                when items == null:
+                                    hub_redis_reply_free(r)
+                                    ptr_free(lbuf)
+                                    return null
+                                ptr_write_ptr(ptr_add(r, 32), items)
+                                ptr_write_i32(ptr_add(r, 16), cnt as I32)
+                                let i: I64 = 0
+                                loop:
+                                    when i >= cnt:
+                                        break
+                                    let sub: Ptr = hub_redis_read_reply(c)
+                                    when sub == null:
+                                        ptr_free(lbuf)
+                                        return null                # 已有 items 挂着，交回复释放
+                                    ptr_write_ptr(ptr_add(items, (i as I32) * 8), sub)
+                                    i = i + 1
+                    else:
+                        # 未知首字节
+                        ptr_free(lbuf)
+                        return null
+    ptr_free(lbuf)
+    return r
+
+# ---------------------------------------------------------------
+# 连接视图装配与连接
+# ---------------------------------------------------------------
+
+fn hub_redis_new(host: Ptr, port: I32, sock: I32, tls: Ptr) -> Ptr:
+    let c: Ptr = ptr_alloc(REDIS_CONN_SIZE as U64)
+    when c == null:
+        return null
+    let h: HubHeader = hub_header_create(HUB_REDIS_CONN, REDIS_CONN_SIZE as U32)
+    ptr_memcpy(c, h as Ptr, HUB_HEADER_SIZE as U64)
+    ptr_write_ptr(ptr_add(c, 32), host)
+    ptr_write_i32(ptr_add(c, 40), port)
+    ptr_write_i32(ptr_add(c, 44), sock)
+    ptr_write_bool(ptr_add(c, 48), true)
+    ptr_write_ptr(ptr_add(c, 56), tls)
+    ptr_write_ptr(ptr_add(c, 64), 0 as Ptr)
+    ptr_write_i32(ptr_add(c, 72), 0)
+    ptr_write_i32(ptr_add(c, 76), 0)
+    return c
+
+# 明文连接（Redis 端口 6379）
+fn hub_redis_connect(host: string, port: I32) -> Ptr:
+    when host == null:
+        return null
+    let sock: I32 = net_connect_tcp(host, port)
+    when sock < 0:
+        return null
+    let c: Ptr = hub_redis_new(host, port, sock, null)
+    when c == null:
+        hub_sys_close(sock)
+        return null
+    return c
+
+# 隐式 TLS 连接（rediss，端口 6380）：TCP 连上即真握手。
+# 信任锚缺省回落系统 CA，装机失败即拒接、绝不降级明文。
+fn hub_redis_connect_tls(host: string, port: I32, trust: Ptr) -> Ptr:
+    when host == null:
+        return null
+    let anchor: Ptr = hub_redis_trust_or_sys(trust)
+    when anchor == 0:
+        return null
+    let tls: Ptr = hub_tls_open(host, port as U16, 30000 as I32, anchor)
+    when tls == 0:
+        return null
+    let c: Ptr = hub_redis_new(host, port, -1, tls)
+    when c == null:
+        hub_tls_close(tls)
+        return null
+    return c
+
+fn hub_redis_close(c: Ptr):
+    when c == null:
+        return
+    ptr_write_bool(ptr_add(c, 48), false)
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 56))
+    when tls != null:
+        hub_tls_close(tls)
+    else:
+        let sock: I32 = ptr_read_i32(ptr_add(c, 44))
+        when sock > 0:
+            hub_sys_close(sock)
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(c, 64))
+    when rbuf != null:
+        ptr_free(rbuf)
+    ptr_free(c)
+    return
+
+# ---------------------------------------------------------------
+# 发送：TLS 走 hub_tls_send_all（真密封），明文走 net_send_all
+# ---------------------------------------------------------------
+
+fn hub_redis_write(c: Ptr, data: Ptr, len: I32) -> Bool:
+    when c == null || data == null || len <= 0:
+        return false
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 56))
+    when tls != null:
+        return hub_tls_send_all(tls, data, len) == len
+    let sock: I32 = ptr_read_i32(ptr_add(c, 44))
+    return net_send_all(sock, data, len)
+
+# 通用命令通道：parts 是 `*Ptr` 槽（调用方给），编码后整条写出
+fn hub_redis_command(c: Ptr, parts: Ptr, n: I32) -> Bool:
+    let cell: Ptr = ptr_calloc(1, 4 as U64)
+    when cell == null:
+        return false
+    let pkt: Ptr = hub_redis_encode(parts, n, cell)
+    when pkt == null:
+        ptr_free(cell)
+        return false
+    let total: I32 = ptr_read_i32(cell)
+    ptr_free(cell)
+    let ok: Bool = hub_redis_write(c, pkt, total)
+    ptr_free(pkt)
+    return ok
+
+fn hub_redis_reply_type(r: Ptr) -> I32:
+    when r == null:
+        return 0
+    return ptr_read_i32(r)
+
+fn hub_redis_reply_is_nil(r: Ptr) -> Bool:
+    when r == null:
+        return true
+    return ptr_read_i32(ptr_add(r, 4)) != 0
+
+fn hub_redis_reply_text(r: Ptr) -> Ptr:
+    when r == null:
+        return null
+    return ptr_read_ptr(ptr_add(r, 24))
+
+fn hub_redis_reply_int(r: Ptr) -> I64:
+    when r == null:
+        return 0 as I64
+    return ptr_read_i64(ptr_add(r, 8))
+
+# 数组元素个数（非数组回 -1）
+fn hub_redis_reply_count(r: Ptr) -> I32:
+    when r == null:
+        return -1
+    when ptr_read_i32(r) != REDIS_REPLY_ARRAY:
+        return -1
+    return ptr_read_i32(ptr_add(r, 16))
+
+# 取数组第 i 个子回复；越界/非数组回 null
+fn hub_redis_reply_at(r: Ptr, i: I32) -> Ptr:
+    when r == null || i < 0:
+        return null
+    when ptr_read_i32(r) != REDIS_REPLY_ARRAY:
+        return null
+    when i >= ptr_read_i32(ptr_add(r, 16)):
+        return null
+    let items: Ptr = ptr_read_ptr(ptr_add(r, 32))
+    when items == null:
+        return null
+    return ptr_read_ptr(ptr_add(items, i * 8))
+
+# ---------------------------------------------------------------
+# 命令面：PING/SET/GET/DEL/ECHO
+# ---------------------------------------------------------------
+
+fn hub_redis_ping(c: Ptr) -> Bool:
+    let argv: Ptr = ptr_calloc(1, 8 as U64)
+    when argv == null:
+        return false
+    ptr_write_ptr(argv, "PING" as Ptr)
+    let ok: Bool = hub_redis_command(c, argv, 1)
+    ptr_free(argv)
+    when ok == false:
+        return false
+    let r: Ptr = hub_redis_read_reply(c)
+    when r == null:
+        return false
+    let good: Bool = false
+    when hub_redis_reply_type(r) == REDIS_REPLY_STRING && hub_redis_reply_is_nil(r) == false:
+        let txt: Ptr = hub_redis_reply_text(r)
+        when txt != null:
+            when hub_str_eq(txt, "PONG" as Ptr):
+                good = true
+    hub_redis_reply_free(r)
+    return good
+
+fn hub_redis_set(c: Ptr, key: Ptr, val: Ptr) -> Bool:
+    let argv: Ptr = ptr_calloc(3, 8 as U64)
+    when argv == null:
+        return false
+    ptr_write_ptr(argv, "SET" as Ptr)
+    ptr_write_ptr(ptr_add(argv, 8), key)
+    ptr_write_ptr(ptr_add(argv, 16), val)
+    let ok: Bool = hub_redis_command(c, argv, 3)
+    ptr_free(argv)
+    when ok == false:
+        return false
+    let r: Ptr = hub_redis_read_reply(c)
+    when r == null:
+        return false
+    let good: Bool = false
+    when hub_redis_reply_type(r) == REDIS_REPLY_STRING:
+        let txt: Ptr = hub_redis_reply_text(r)
+        when txt != null:
+            when hub_str_eq(txt, "OK" as Ptr):
+                good = true
+    hub_redis_reply_free(r)
+    return good
+
+# GET：命中回批量长度（值写入 outbuf 且 NUL 结尾），键不存在回 -2，其它失败回 -1
+fn hub_redis_get(c: Ptr, key: Ptr, outbuf: Ptr, cap: I32) -> I32:
+    let argv: Ptr = ptr_calloc(2, 8 as U64)
+    when argv == null:
+        return -1
+    ptr_write_ptr(argv, "GET" as Ptr)
+    ptr_write_ptr(ptr_add(argv, 8), key)
+    let ok: Bool = hub_redis_command(c, argv, 2)
+    ptr_free(argv)
+    when ok == false:
+        return -1
+    let r: Ptr = hub_redis_read_reply(c)
+    when r == null:
+        return -1
+    when hub_redis_reply_type(r) != REDIS_REPLY_BULK:
+        hub_redis_reply_free(r)
+        return -1
+    when hub_redis_reply_is_nil(r):
+        hub_redis_reply_free(r)
+        return -2
+    let bl: I32 = ptr_read_i32(ptr_add(r, 16))
+    let txt: Ptr = ptr_read_ptr(ptr_add(r, 24))
+    when outbuf != null && cap > bl && txt != null:
+        ptr_memcpy(outbuf, txt, bl as U64)
+        ptr_write_u8(ptr_add(outbuf, bl), 0 as U8)
+    hub_redis_reply_free(r)
+    return bl
+
+# DEL：删除条数（回放得到的整数），失败 -1
+fn hub_redis_del(c: Ptr, key: Ptr) -> I64:
+    let argv: Ptr = ptr_calloc(2, 8 as U64)
+    when argv == null:
+        return -1 as I64
+    ptr_write_ptr(argv, "DEL" as Ptr)
+    ptr_write_ptr(ptr_add(argv, 8), key)
+    let ok: Bool = hub_redis_command(c, argv, 2)
+    ptr_free(argv)
+    when ok == false:
+        return -1 as I64
+    let r: Ptr = hub_redis_read_reply(c)
+    when r == null:
+        return -1 as I64
+    when hub_redis_reply_type(r) != REDIS_REPLY_INT:
+        hub_redis_reply_free(r)
+        return -1 as I64
+    let v: I64 = hub_redis_reply_int(r)
+    hub_redis_reply_free(r)
+    return v
+
+# ECHO：回显（回批量长度；失败 -1 / 空回 -2）
+fn hub_redis_echo(c: Ptr, msg: Ptr, outbuf: Ptr, cap: I32) -> I32:
+    let argv: Ptr = ptr_calloc(2, 8 as U64)
+    when argv == null:
+        return -1
+    ptr_write_ptr(argv, "ECHO" as Ptr)
+    ptr_write_ptr(ptr_add(argv, 8), msg)
+    let ok: Bool = hub_redis_command(c, argv, 2)
+    ptr_free(argv)
+    when ok == false:
+        return -1
+    let r: Ptr = hub_redis_read_reply(c)
+    when r == null:
+        return -1
+    when hub_redis_reply_type(r) != REDIS_REPLY_BULK:
+        hub_redis_reply_free(r)
+        return -1
+    when hub_redis_reply_is_nil(r):
+        hub_redis_reply_free(r)
+        return -2
+    let bl: I32 = ptr_read_i32(ptr_add(r, 16))
+    let txt: Ptr = ptr_read_ptr(ptr_add(r, 24))
+    when outbuf != null && cap > bl && txt != null:
+        ptr_memcpy(outbuf, txt, bl as U64)
+        ptr_write_u8(ptr_add(outbuf, bl), 0 as U8)
+    hub_redis_reply_free(r)
+    return bl
