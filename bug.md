@@ -11328,3 +11328,12 @@ python TLS 服务当对面，测试 CA 作锚：
 - **反向注入 3 条各精确红**：A 握手失败降级明文 → `tls_on_plain`；B 控制写不走 TLS 却假完成 → `tls_login/tls_list/tls_retr/tls_stor`；C 数据通道不升格 TLS → `tls_list/tls_retr/tls_stor`。恢复后与金标逐字节一致。
 - **诚实记账**：FTPS 数据通道用全新 TLS 握手而非会话复用（hub_tls_adopt），真实 FTPS 服务端通常要求复用控制通道的 TLS 会话，本卷门禁对齐 fixture 行为，不宣称对全部真服务端兼容。
 - **位置**：`L4-domain/network/hub_ftp.bs`、`tests/ftp_tls_server.py`、`tests/cases/ftp_tls.bs`。T-NET-03 仍余 ws_server（视范围）。
+
+### 115 T-NET-03 下游接线：net_pipe 的 smtp/pop3/imap/ftp/mqtt 连接忽略 use_tls（静默走明文）【已修】
+
+- **现象**：T-NET-03 已给五个协议各自补了 `_connect_tls`（隐式 TLS 真握手），但统一管道 `L5-pipe/net_pipe.bs` 的 `net_smtp/pop3/imap/ftp/mqtt_connect_impl` 仍一律调明文 `hub_*_connect`，`NetPipeOptions.use_tls`（@72）被完全忽略。调用方写 `net_conn_create("pop3", opts{use_tls=1})` 读起来「TLS 已启用」，实际悄悄走明文 —— 与 T-NET-01 的 `hub_http_connect(use_tls)` 同一形状：接口承诺了 TLS、实现没消费，两边都不报错。http 的 connect_impl 早已改用 `hub_tls_open`，这五个是漏网。
+- **修法**：新增 `net_opt_anchor(opts)`：`opts.trust` 优先，缺省回落 `hub_tls_trust_sys()`，两者都装不上返回 0。五个 connect_impl 改为：`net_opt_tls(opts) == 1` 时取 `net_opt_anchor`，为 0 直接 `NET_ERR_CONNECT`（**绝不降级明文**），否则调该协议的 `_connect_tls`；`use_tls` 否则走原明文 connect。mqtt 保留 `opts.client_id` 逻辑，并补置 `NET_PIPE_CONNECTED`（**仅与其余四者写法一致**；外层 `net_conn_connect` 成功即置位，非缺陷、无判据隔离）。
+- **门禁**：`tests/cases/net_pipe_implicit_tls.bs`（23 格 + 守线），夹具 `tests/net_pipe_implicit_tls_server.py`。夹具为 smtp/pop3/imap/ftp/mqtt 各开「隐式 TLS 口（只谈 TLS1.2 + AES256-GCM-SHA384）+ 明文口」；隐式 TLS 口连上即握手并按协议发问候（mqtt 不发，其 connect 不读问候）。每协议四格：`tls_ok`（use_tls=1 走真握手）、`plain_ok`（use_tls=0 走明文）、`badca`（use_tls=1 + 无关证书当锚 → 拒接）、`closed`（端口无人 → 拒接）；另 trust/trust_other/opt_tls 三格。
+- **反向注入 2 条各精确红**：A 把 smtp 的 use_tls 判据改成恒假（退回原缺陷，use_tls=1 走明文）→ 仅 `smtp.tls_ok` 红（明文灌进 TLS 口，对面 wrap 失败）；B 把 pop3 判据改成恒真（use_tls=0 也强迫 TLS）→ 仅 `pop3.plain_ok` 红。恢复后与金标逐字节一致。
+- **记账教训**：注入 A 第一次跑出「五协议一起红」，看似判据失灵，实为**夹具生命周期太短** —— 明文灌 TLS 口要等对端 socket 超时（原 10s），跑到后面的协议时其余 fixture 的 `timeout 40` 已到期。把服务端超时压到 2s、fixture 存活拉到 120s 后，注入回到「只红该红的那一格」。**「注入没精确红」先怀疑夹具/时序，别急着记成「等价」。**
+- **位置**：`L5-pipe/net_pipe.bs`、`tests/net_pipe_implicit_tls_server.py`、`tests/cases/net_pipe_implicit_tls.bs`。
