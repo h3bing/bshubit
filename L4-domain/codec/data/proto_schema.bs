@@ -1,0 +1,1135 @@
+# ================================================================
+# @title: ProtoSchema — .proto 模式编译器 + 描述符驱动解码
+# @layer: codec/data
+# @category: codec
+# @description: 账本 T-DOC-04：给 protobuf wire 层（protobuf.bs）补一份「字段号 →
+#   名字/类型」的描述符。本模块把最小 .proto3 子集（syntax/package/message/enum、
+#   singular/repeated 字段、标量 + 命名引用类型、字段选项跳过）编译成动态描述符
+#   （ProtoSchema：ProtoMsg 表 + ProtoEnum 表，每字段记 号/名/类型/线型/标签），
+#   并按描述符把 wire 字节解成 HubIrModel 信封：键 = 字段名（未识别字段退化为号
+#   字符串），标量按类型落 INT/FLOAT/TEXT/RAW，子消息递归、repeated 并成 SEQ、
+#   packed 数字展平。名字/类型选「解释」不选「拒绝」：认不出的类型当命名引用，
+#   引用不中消息定义时该字段退化为 RAW（字节保真，不篡改）。
+# @related: core.bs, L4-domain/codec/data/protobuf.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, protobuf, proto, schema, descriptor, 解析, 解码, 描述符
+# @usage: s = proto_schema_parse(text, n) 得描述符（失败回 0）；m = protobuf_decode_with(s, "Item", data, n) 得信封
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+
+# ----------------------------------------------------------------
+# 一、标量类型 / 标签 / 线型常量
+# ----------------------------------------------------------------
+
+const PT_DOUBLE   = 1
+const PT_FLOAT    = 2
+const PT_INT32    = 3
+const PT_INT64    = 4
+const PT_UINT32   = 5
+const PT_UINT64   = 6
+const PT_SINT32   = 7
+const PT_SINT64   = 8
+const PT_FIXED32  = 9
+const PT_FIXED64  = 10
+const PT_SFIXED32 = 11
+const PT_SFIXED64 = 12
+const PT_BOOL     = 13
+const PT_STRING   = 14
+const PT_BYTES    = 15
+const PT_REF      = 16   # 命名类型（消息或枚举），rkind 细分
+const PT_MESSAGE  = 17
+const PT_ENUM     = 18
+
+const PL_SINGULAR = 0
+const PL_REPEATED = 1
+
+const PW_VARINT = 0
+const PW_64BIT  = 1
+const PW_LEN    = 2
+const PW_32BIT  = 5
+
+# ----------------------------------------------------------------
+# 二、描述符布局（切片元素视图，无头部；名字串为堆 C 串）
+# ----------------------------------------------------------------
+
+view ProtoField:
+    number: I32 @ 0    # 字段号
+    tkind:  U8  @ 4    # PT_*（PT_REF 见表 tref/rkind）
+    label:  U8  @ 5    # PL_SINGULAR / PL_REPEATED
+    rkind:  U8  @ 6    # PT_REF 的解析结果：PT_MESSAGE / PT_ENUM
+    pad:    U8  @ 7
+    name:   Ptr @ 8    # 字段名
+    tref:   Ptr @ 16   # 命名类型引用文本（仅 PT_REF）
+
+const PROTO_FIELD_SIZE = 24
+
+view ProtoMsg:
+    name:   Ptr      @ 0
+    fields: HubSlice @ 8
+
+const PROTO_MSG_SIZE = 64
+
+view ProtoEnumVal:
+    name:   Ptr @ 0
+    number: I32 @ 8
+
+const PROTO_ENUM_VAL_SIZE = 16
+
+view ProtoEnum:
+    name:   Ptr      @ 0
+    values: HubSlice @ 8
+
+const PROTO_ENUM_SIZE = 64
+
+# 描述符单元：header(32) + syntax(8) + package(8) + msgs(56) + enums(56)
+view ProtoSchema:
+    header:  HubHeader @ 0
+    syntax:  Ptr @ 32
+    package: Ptr @ 40
+    msgs:    HubSlice @ 48
+    enums:   HubSlice @ 104
+
+const PROTO_SCHEMA_SIZE = 160
+
+# ----------------------------------------------------------------
+# 三、词法状态（模式文本）
+# ----------------------------------------------------------------
+
+let Q_SRC: Ptr = 0 as Ptr
+let Q_POS: I32 = 0
+let Q_LEN: I32 = 0
+let Q_ERR: I32 = 0
+
+fn q_at(i: I32) -> I32:
+    when i < 0 || i >= Q_LEN:
+        return -1
+    return hub_ptr_read_u8(hub_ptr_add(Q_SRC, i)) as I32
+
+fn q_is_alpha(c: I32) -> Bool:
+    when c >= 65 && c <= 90:
+        return true
+    when c >= 97 && c <= 122:
+        return true
+    when c == 95:
+        return true
+    return false
+
+fn q_is_digit(c: I32) -> Bool:
+    when c >= 48 && c <= 57:
+        return true
+    return false
+
+fn q_is_alnum(c: I32) -> Bool:
+    when q_is_alpha(c):
+        return true
+    return q_is_digit(c)
+
+# 跳空白与注释（// 行注释、/* 块注释）
+fn q_skip():
+    loop:
+        when Q_POS >= Q_LEN:
+            return
+        let c: I32 = q_at(Q_POS)
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            Q_POS = Q_POS + 1
+            continue
+        when c == 47:
+            let c2: I32 = q_at(Q_POS + 1)
+            when c2 == 47:
+                Q_POS = Q_POS + 2
+                loop:
+                    when Q_POS >= Q_LEN:
+                        break
+                    when q_at(Q_POS) == 10:
+                        break
+                    Q_POS = Q_POS + 1
+                continue
+            when c2 == 42:
+                Q_POS = Q_POS + 2
+                loop:
+                    when Q_POS >= Q_LEN:
+                        return
+                    when q_at(Q_POS) == 42 && q_at(Q_POS + 1) == 47:
+                        Q_POS = Q_POS + 2
+                        break
+                    Q_POS = Q_POS + 1
+                continue
+        return
+
+# 读一个标识符为堆 C 串；非标识符起头回 0（不置 Q_ERR，供 q_match 探测）
+fn q_ident() -> Ptr:
+    q_skip()
+    let c: I32 = q_at(Q_POS)
+    when q_is_alpha(c) == false:
+        return 0 as Ptr
+    let start: I32 = Q_POS
+    loop:
+        when Q_POS >= Q_LEN:
+            break
+        when q_is_alnum(q_at(Q_POS)) == false:
+            break
+        Q_POS = Q_POS + 1
+    let n: I32 = Q_POS - start
+    let buf: Ptr = hub_calloc((n + 1) as U64, 1)
+    hub_memcpy(buf, hub_ptr_add(Q_SRC, start), n as U64)
+    return buf
+
+# 探测关键字：命中则消费并回 true；不命中不动位置
+fn q_match(kw: Ptr) -> Bool:
+    q_skip()
+    let start: I32 = Q_POS
+    when q_is_alpha(q_at(start)) == false:
+        return false
+    let klen: I32 = hub_strlen(kw)
+    let j: I32 = 0
+    loop:
+        when j >= klen:
+            break
+        when q_at(start + j) != (hub_ptr_read_u8(hub_ptr_add(kw, j)) as I32):
+            return false
+        j = j + 1
+    when q_is_alnum(q_at(start + j)):
+        return false
+    Q_POS = start + j
+    return true
+
+fn q_number() -> I64:
+    q_skip()
+    when q_is_digit(q_at(Q_POS)) == false:
+        return -1 as I64
+    let v: I64 = 0
+    loop:
+        when Q_POS >= Q_LEN:
+            break
+        let c: I32 = q_at(Q_POS)
+        when q_is_digit(c) == false:
+            break
+        v = v * 10 + ((c - 48) as I64)
+        Q_POS = Q_POS + 1
+    return v
+
+fn q_expect(c: I32) -> Bool:
+    q_skip()
+    when q_at(Q_POS) != c:
+        return false
+    Q_POS = Q_POS + 1
+    return true
+
+fn q_string() -> Ptr:
+    q_skip()
+    when q_at(Q_POS) != 34:
+        return 0 as Ptr
+    Q_POS = Q_POS + 1
+    let start: I32 = Q_POS
+    loop:
+        when Q_POS >= Q_LEN:
+            return 0 as Ptr
+        when q_at(Q_POS) == 34:
+            break
+        Q_POS = Q_POS + 1
+    let n: I32 = Q_POS - start
+    Q_POS = Q_POS + 1
+    let buf: Ptr = hub_calloc((n + 1) as U64, 1)
+    hub_memcpy(buf, hub_ptr_add(Q_SRC, start), n as U64)
+    return buf
+
+# 限定名：ident ("." ident)*；串接成堆 C 串
+fn q_qualified() -> Ptr:
+    let first: Ptr = q_ident()
+    when first == 0:
+        Q_ERR = 1
+        return 0 as Ptr
+    let buf: Ptr = hub_calloc(256 as U64, 1)
+    let w: I32 = hub_strlen(first)
+    hub_memcpy(buf, first, w as U64)
+    loop:
+        q_skip()
+        when q_at(Q_POS) != 46:
+            break
+        Q_POS = Q_POS + 1
+        let seg: Ptr = q_ident()
+        when seg == 0:
+            Q_ERR = 1
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), 46)
+        w = w + 1
+        let sl: I32 = hub_strlen(seg)
+        hub_memcpy(hub_ptr_add(buf, w), seg, sl as U64)
+        w = w + sl
+    return buf
+
+fn q_skip_to_semi():
+    loop:
+        when Q_POS >= Q_LEN:
+            return
+        let c: I32 = q_at(Q_POS)
+        Q_POS = Q_POS + 1
+        when c == 59:
+            return
+
+# 跳过字段/枚举值的 [ ... ] 选项块（最小子集：一层，不解析内容）
+fn q_skip_options():
+    q_skip()
+    when q_at(Q_POS) != 91:
+        return
+    Q_POS = Q_POS + 1
+    loop:
+        when Q_POS >= Q_LEN:
+            Q_ERR = 1
+            return
+        let c: I32 = q_at(Q_POS)
+        Q_POS = Q_POS + 1
+        when c == 93:
+            return
+
+fn q_type_kind(s: Ptr) -> I32:
+    when hub_str_eq(s, "double"):
+        return PT_DOUBLE
+    when hub_str_eq(s, "float"):
+        return PT_FLOAT
+    when hub_str_eq(s, "int32"):
+        return PT_INT32
+    when hub_str_eq(s, "int64"):
+        return PT_INT64
+    when hub_str_eq(s, "uint32"):
+        return PT_UINT32
+    when hub_str_eq(s, "uint64"):
+        return PT_UINT64
+    when hub_str_eq(s, "sint32"):
+        return PT_SINT32
+    when hub_str_eq(s, "sint64"):
+        return PT_SINT64
+    when hub_str_eq(s, "fixed32"):
+        return PT_FIXED32
+    when hub_str_eq(s, "fixed64"):
+        return PT_FIXED64
+    when hub_str_eq(s, "sfixed32"):
+        return PT_SFIXED32
+    when hub_str_eq(s, "sfixed64"):
+        return PT_SFIXED64
+    when hub_str_eq(s, "bool"):
+        return PT_BOOL
+    when hub_str_eq(s, "string"):
+        return PT_STRING
+    when hub_str_eq(s, "bytes"):
+        return PT_BYTES
+    return PT_REF
+
+# 命名匹配：相等，或一方是另一方以 '.' 分隔的后缀（package 限定）
+fn q_suffix(full: Ptr, suf: Ptr) -> Bool:
+    let fl: I32 = hub_strlen(full)
+    let sl: I32 = hub_strlen(suf)
+    when sl == 0 || sl >= fl:
+        return false
+    when hub_ptr_read_u8(hub_ptr_add(full, fl - sl - 1)) != 46:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= sl:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(full, fl - sl + i)) != hub_ptr_read_u8(hub_ptr_add(suf, i)):
+            return false
+        i = i + 1
+    return true
+
+fn proto_name_match(a: Ptr, b: Ptr) -> Bool:
+    when a == 0 || b == 0:
+        return false
+    when hub_str_eq(a, b):
+        return true
+    when q_suffix(a, b):
+        return true
+    return q_suffix(b, a)
+
+# ----------------------------------------------------------------
+# 四、语法解析
+# ----------------------------------------------------------------
+
+fn q_field() -> ProtoField:
+    let f: ProtoField
+    f.number = 0
+    f.tkind = 0 as U8
+    f.label = PL_SINGULAR as U8
+    f.rkind = 0 as U8
+    f.pad = 0 as U8
+    f.name = 0 as Ptr
+    f.tref = 0 as Ptr
+    q_skip()
+    when q_match("repeated"):
+        f.label = PL_REPEATED as U8
+    else when q_match("optional"):
+        f.label = PL_SINGULAR as U8
+    else when q_match("required"):
+        f.label = PL_SINGULAR as U8
+    let tname: Ptr = q_qualified()
+    when tname == 0:
+        Q_ERR = 1
+        return f
+    let k: I32 = q_type_kind(tname)
+    f.tkind = k as U8
+    when k == PT_REF:
+        f.tref = tname
+    let fname: Ptr = q_ident()
+    when fname == 0:
+        Q_ERR = 1
+        return f
+    f.name = fname
+    when q_expect(61) == false:
+        Q_ERR = 1
+        return f
+    let num: I64 = q_number()
+    when num <= 0:
+        Q_ERR = 1
+        return f
+    f.number = num as I32
+    q_skip_options()
+    when q_expect(59) == false:
+        Q_ERR = 1
+        return f
+    return f
+
+fn q_add_msg(schema: Ptr, m: ProtoMsg):
+    let s: HubSlice = *(ptr_add(schema, 48) as *HubSlice)
+    slice_push(s, m as Ptr)
+    *(ptr_add(schema, 48) as *HubSlice) = s
+
+fn q_add_enum(schema: Ptr, e: ProtoEnum):
+    let s: HubSlice = *(ptr_add(schema, 104) as *HubSlice)
+    slice_push(s, e as Ptr)
+    *(ptr_add(schema, 104) as *HubSlice) = s
+
+fn q_parse_enum(schema: Ptr):
+    let name: Ptr = q_ident()
+    when name == 0:
+        Q_ERR = 1
+        return
+    let e: ProtoEnum
+    e.name = name
+    e.values = slice_create(PROTO_ENUM_VAL_SIZE as U8, 4)
+    when q_expect(123) == false:
+        Q_ERR = 1
+        return
+    loop:
+        when Q_ERR != 0:
+            break
+        q_skip()
+        when Q_POS >= Q_LEN:
+            Q_ERR = 1
+            break
+        let c: I32 = q_at(Q_POS)
+        when c == 125:
+            Q_POS = Q_POS + 1
+            break
+        when c == 59:
+            Q_POS = Q_POS + 1
+            continue
+        when q_match("option"):
+            q_skip_to_semi()
+            continue
+        when q_match("reserved"):
+            q_skip_to_semi()
+            continue
+        let vn: Ptr = q_ident()
+        when vn == 0:
+            Q_ERR = 1
+            break
+        when q_expect(61) == false:
+            Q_ERR = 1
+            break
+        let num: I64 = q_number()
+        when num < 0:
+            Q_ERR = 1
+            break
+        q_skip_options()
+        when q_expect(59) == false:
+            Q_ERR = 1
+            break
+        let val: ProtoEnumVal
+        val.name = vn
+        val.number = num as I32
+        let vs: HubSlice = e.values
+        slice_push(vs, val as Ptr)
+        e.values = vs
+    when Q_ERR != 0:
+        return
+    q_add_enum(schema, e)
+
+fn q_parse_message(schema: Ptr):
+    let name: Ptr = q_ident()
+    when name == 0:
+        Q_ERR = 1
+        return
+    let m: ProtoMsg
+    m.name = name
+    m.fields = slice_create(PROTO_FIELD_SIZE as U8, 4)
+    when q_expect(123) == false:
+        Q_ERR = 1
+        return
+    loop:
+        when Q_ERR != 0:
+            break
+        q_skip()
+        when Q_POS >= Q_LEN:
+            Q_ERR = 1
+            break
+        let c: I32 = q_at(Q_POS)
+        when c == 125:
+            Q_POS = Q_POS + 1
+            break
+        when c == 59:
+            Q_POS = Q_POS + 1
+            continue
+        when q_match("message"):
+            q_parse_message(schema)
+            continue
+        when q_match("enum"):
+            q_parse_enum(schema)
+            continue
+        when q_match("option"):
+            q_skip_to_semi()
+            continue
+        when q_match("reserved"):
+            q_skip_to_semi()
+            continue
+        when q_match("oneof") || q_match("map") || q_match("extend") || q_match("service"):
+            Q_ERR = 1
+            break
+        let f: ProtoField = q_field()
+        when Q_ERR != 0:
+            break
+        let fs: HubSlice = m.fields
+        slice_push(fs, f as Ptr)
+        m.fields = fs
+    when Q_ERR != 0:
+        return
+    q_add_msg(schema, m)
+
+fn q_find_enum_in(es: HubSlice, name: Ptr) -> Ptr:
+    let n: I32 = slice_len(es)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 0 as Ptr
+        let e: Ptr = slice_get(es, i)
+        when proto_name_match(*(ptr_add(e, 0) as *Ptr), name):
+            return e
+        i = i + 1
+    return 0 as Ptr
+
+# 解析后处理：把 PT_REF 落到 PT_MESSAGE / PT_ENUM
+fn q_resolve(schema: Ptr):
+    let ms: HubSlice = *(ptr_add(schema, 48) as *HubSlice)
+    let es: HubSlice = *(ptr_add(schema, 104) as *HubSlice)
+    let nm: I32 = slice_len(ms)
+    let mi: I32 = 0
+    loop:
+        when mi >= nm:
+            break
+        let m: Ptr = slice_get(ms, mi)
+        let fs: HubSlice = *(ptr_add(m, 8) as *HubSlice)
+        let nf: I32 = slice_len(fs)
+        let fi: I32 = 0
+        loop:
+            when fi >= nf:
+                break
+            let f: Ptr = slice_get(fs, fi)
+            when *(ptr_add(f, 4) as *U8) as I32 == PT_REF:
+                let tref: Ptr = *(ptr_add(f, 16) as *Ptr)
+                let e: Ptr = q_find_enum_in(es, tref)
+                when e != 0:
+                    *(ptr_add(f, 6) as *U8) = PT_ENUM as U8
+                else:
+                    *(ptr_add(f, 6) as *U8) = PT_MESSAGE as U8
+            fi = fi + 1
+        mi = mi + 1
+
+fn proto_schema_parse(text: Ptr, n: I32) -> Ptr:
+    when text == 0 || n <= 0:
+        return 0 as Ptr
+    Q_SRC = text
+    Q_POS = 0
+    Q_LEN = n
+    Q_ERR = 0
+    let cell: Ptr = ptr_calloc(1, PROTO_SCHEMA_SIZE as U64)
+    *(cell as *HubHeader) = hub_header_create(HUB_HEADER, PROTO_SCHEMA_SIZE as U32)
+    *(ptr_add(cell, 32) as *Ptr) = 0 as Ptr
+    *(ptr_add(cell, 40) as *Ptr) = 0 as Ptr
+    *(ptr_add(cell, 48) as *HubSlice) = slice_create(PROTO_MSG_SIZE as U8, 8)
+    *(ptr_add(cell, 104) as *HubSlice) = slice_create(PROTO_ENUM_SIZE as U8, 4)
+    loop:
+        when Q_ERR != 0:
+            break
+        q_skip()
+        when Q_POS >= Q_LEN:
+            break
+        when q_at(Q_POS) == 59:
+            Q_POS = Q_POS + 1
+            continue
+        when q_match("syntax"):
+            when q_expect(61) == false:
+                Q_ERR = 1
+                break
+            let s: Ptr = q_string()
+            when s == 0:
+                Q_ERR = 1
+                break
+            *(ptr_add(cell, 32) as *Ptr) = s
+            when q_expect(59) == false:
+                Q_ERR = 1
+                break
+            continue
+        when q_match("package"):
+            let p: Ptr = q_qualified()
+            when p == 0:
+                Q_ERR = 1
+                break
+            *(ptr_add(cell, 40) as *Ptr) = p
+            when q_expect(59) == false:
+                Q_ERR = 1
+                break
+            continue
+        when q_match("import"):
+            q_skip_to_semi()
+            continue
+        when q_match("option"):
+            q_skip_to_semi()
+            continue
+        when q_match("message"):
+            q_parse_message(cell)
+            continue
+        when q_match("enum"):
+            q_parse_enum(cell)
+            continue
+        Q_ERR = 1
+        break
+    when Q_ERR != 0:
+        proto_schema_free(cell)
+        return 0 as Ptr
+    q_resolve(cell)
+    return cell
+
+fn proto_schema_free(schema: Ptr):
+    when schema == 0:
+        return
+    let ms: HubSlice = *(ptr_add(schema, 48) as *HubSlice)
+    let es: HubSlice = *(ptr_add(schema, 104) as *HubSlice)
+    let nm: I32 = slice_len(ms)
+    let i: I32 = 0
+    loop:
+        when i >= nm:
+            break
+        let m: Ptr = slice_get(ms, i)
+        let fs: HubSlice = *(ptr_add(m, 8) as *HubSlice)
+        slice_free(fs)
+        i = i + 1
+    let ne: I32 = slice_len(es)
+    i = 0
+    loop:
+        when i >= ne:
+            break
+        let e: Ptr = slice_get(es, i)
+        let vs: HubSlice = *(ptr_add(e, 8) as *HubSlice)
+        slice_free(vs)
+        i = i + 1
+    slice_free(ms)
+    slice_free(es)
+    ptr_free(schema)
+
+# ----------------------------------------------------------------
+# 五、描述符查询 API（供上层与门禁）
+# ----------------------------------------------------------------
+
+fn proto_schema_syntax(schema: Ptr) -> Ptr:
+    when schema == 0:
+        return 0 as Ptr
+    return *(ptr_add(schema, 32) as *Ptr)
+
+fn proto_schema_package(schema: Ptr) -> Ptr:
+    when schema == 0:
+        return 0 as Ptr
+    return *(ptr_add(schema, 40) as *Ptr)
+
+fn proto_schema_msg_count(schema: Ptr) -> I32:
+    when schema == 0:
+        return 0
+    let ms: HubSlice = *(ptr_add(schema, 48) as *HubSlice)
+    return slice_len(ms)
+
+fn proto_schema_find_msg(schema: Ptr, name: Ptr) -> Ptr:
+    when schema == 0 || name == 0:
+        return 0 as Ptr
+    let ms: HubSlice = *(ptr_add(schema, 48) as *HubSlice)
+    let n: I32 = slice_len(ms)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 0 as Ptr
+        let m: Ptr = slice_get(ms, i)
+        when proto_name_match(*(ptr_add(m, 0) as *Ptr), name):
+            return m
+        i = i + 1
+    return 0 as Ptr
+
+fn proto_schema_enum_count(schema: Ptr) -> I32:
+    when schema == 0:
+        return 0
+    let es: HubSlice = *(ptr_add(schema, 104) as *HubSlice)
+    return slice_len(es)
+
+fn proto_schema_find_enum(schema: Ptr, name: Ptr) -> Ptr:
+    when schema == 0 || name == 0:
+        return 0 as Ptr
+    let es: HubSlice = *(ptr_add(schema, 104) as *HubSlice)
+    return q_find_enum_in(es, name)
+
+fn proto_schema_enum_value(e: Ptr, name: Ptr) -> I64:
+    when e == 0 || name == 0:
+        return -1 as I64
+    let vs: HubSlice = *(ptr_add(e, 8) as *HubSlice)
+    let n: I32 = slice_len(vs)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return -1 as I64
+        let v: Ptr = slice_get(vs, i)
+        when hub_str_eq(*(ptr_add(v, 0) as *Ptr), name):
+            return *(ptr_add(v, 8) as *I32) as I64
+        i = i + 1
+    return -1 as I64
+
+fn proto_schema_field_count(m: Ptr) -> I32:
+    when m == 0:
+        return 0
+    let fs: HubSlice = *(ptr_add(m, 8) as *HubSlice)
+    return slice_len(fs)
+
+fn proto_schema_field(m: Ptr, idx: I32) -> Ptr:
+    when m == 0:
+        return 0 as Ptr
+    let fs: HubSlice = *(ptr_add(m, 8) as *HubSlice)
+    return slice_get(fs, idx)
+
+fn proto_schema_field_by_number(m: Ptr, number: I32) -> Ptr:
+    when m == 0:
+        return 0 as Ptr
+    let fs: HubSlice = *(ptr_add(m, 8) as *HubSlice)
+    let n: I32 = slice_len(fs)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 0 as Ptr
+        let f: Ptr = slice_get(fs, i)
+        when *(ptr_add(f, 0) as *I32) == number:
+            return f
+        i = i + 1
+    return 0 as Ptr
+
+fn proto_field_number(f: Ptr) -> I32:
+    when f == 0:
+        return -1
+    return *(ptr_add(f, 0) as *I32)
+
+fn proto_field_tkind(f: Ptr) -> I32:
+    when f == 0:
+        return 0
+    return *(ptr_add(f, 4) as *U8) as I32
+
+fn proto_field_rkind(f: Ptr) -> I32:
+    when f == 0:
+        return 0
+    return *(ptr_add(f, 6) as *U8) as I32
+
+fn proto_field_label(f: Ptr) -> I32:
+    when f == 0:
+        return 0
+    return *(ptr_add(f, 5) as *U8) as I32
+
+fn proto_field_name(f: Ptr) -> Ptr:
+    when f == 0:
+        return 0 as Ptr
+    return *(ptr_add(f, 8) as *Ptr)
+
+fn proto_field_tref(f: Ptr) -> Ptr:
+    when f == 0:
+        return 0 as Ptr
+    return *(ptr_add(f, 16) as *Ptr)
+
+# 字段线型：标量按类型、命名引用按解析结果（枚举 = varint，消息 = LEN）
+fn proto_field_wire(f: Ptr) -> I32:
+    when f == 0:
+        return -1
+    let k: I32 = proto_field_tkind(f)
+    when k == PT_DOUBLE || k == PT_FIXED64 || k == PT_SFIXED64:
+        return PW_64BIT
+    when k == PT_FLOAT || k == PT_FIXED32 || k == PT_SFIXED32:
+        return PW_32BIT
+    when k == PT_STRING || k == PT_BYTES:
+        return PW_LEN
+    when k == PT_REF:
+        when proto_field_rkind(f) == PT_ENUM:
+            return PW_VARINT
+        return PW_LEN
+    return PW_VARINT
+
+# 该字段是否可能是 packed（repeated + 可 pack 的数字标量/枚举）
+fn proto_field_packable(f: Ptr) -> Bool:
+    when proto_field_label(f) != PL_REPEATED:
+        return false
+    let k: I32 = proto_field_tkind(f)
+    when k == PT_STRING || k == PT_BYTES:
+        return false
+    when k == 0:
+        return false
+    when k == PT_REF:
+        when proto_field_rkind(f) == PT_MESSAGE:
+            return false
+        return true
+    return true
+
+# ----------------------------------------------------------------
+# 六、wire 解码（描述符驱动）
+# ----------------------------------------------------------------
+
+let W_SRC: Ptr = 0 as Ptr
+let W_POS: I32 = 0
+let W_LEN: I32 = 0
+let W_FAIL: I32 = 0
+let W_SCHEMA: Ptr = 0 as Ptr
+
+fn w_u8() -> I32:
+    when W_POS >= W_LEN:
+        W_FAIL = 1
+        return 0
+    let v: I32 = hub_ptr_read_u8(hub_ptr_add(W_SRC, W_POS)) as I32
+    W_POS = W_POS + 1
+    return v
+
+fn w_varint() -> I64:
+    let u: U64 = 0
+    let shift: I32 = 0
+    let unit: U64 = 1
+    loop:
+        when shift >= 70 || W_FAIL != 0:
+            break
+        let b: I32 = w_u8()
+        u = u + ((b - b / 128 * 128) as U64) * (unit << shift)
+        when b < 128:
+            return u as I64
+        shift = shift + 7
+    when W_FAIL != 0:
+        return 0 as I64
+    return u as I64
+
+fn w_zigzag(u: I64) -> I64:
+    when u - u / 2 * 2 == 0:
+        return u / 2
+    return -1 - (u - 1) / 2
+
+fn w_le32() -> I64:
+    let b0: I32 = w_u8()
+    let b1: I32 = w_u8()
+    let b2: I32 = w_u8()
+    let b3: I32 = w_u8()
+    let v: I64 = (b0 as I64) + (b1 as I64) * 256 + (b2 as I64) * 65536 + (b3 as I64) * 16777216
+    return v
+
+fn w_le64() -> I64:
+    let v: I64 = 0
+    let mul: I64 = 1
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        let b: I32 = w_u8()
+        v = v + (b as I64) * mul
+        mul = mul * 256
+        i = i + 1
+    return v
+
+fn w_read_f32() -> F64:
+    let cell: Ptr = ptr_calloc(4, 1)
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            break
+        ptr_write_u8(ptr_add(cell, i), w_u8() as U8)
+        i = i + 1
+    let f: F32 = hub_ptr_read_f32(cell)
+    ptr_free(cell)
+    return f as F64
+
+fn w_read_f64() -> F64:
+    let cell: Ptr = ptr_calloc(8, 1)
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        ptr_write_u8(ptr_add(cell, i), w_u8() as U8)
+        i = i + 1
+    let f: F64 = hub_ptr_read_f64(cell)
+    ptr_free(cell)
+    return f
+
+# 读 n 字节成 RAW（无损，含 NUL）
+fn w_read_raw(a: Ptr, n: I32) -> U64:
+    when n < 0 || W_POS + n > W_LEN:
+        W_FAIL = 1
+        return 0 as U64
+    let buf: Ptr = hub_calloc((n + 1) as U64, 1)
+    when n > 0:
+        hub_memcpy(buf, hub_ptr_add(W_SRC, W_POS), n as U64)
+    W_POS = W_POS + n
+    return ir_raw_bytes(a, buf, n as U32)
+
+# 读 n 字节成 TEXT（C 串，供 UTF-8 文本）
+fn w_read_text(a: Ptr, n: I32) -> U64:
+    when n < 0 || W_POS + n > W_LEN:
+        W_FAIL = 1
+        return 0 as U64
+    let buf: Ptr = hub_calloc((n + 1) as U64, 1)
+    when n > 0:
+        hub_memcpy(buf, hub_ptr_add(W_SRC, W_POS), n as U64)
+    W_POS = W_POS + n
+    return ir_text(a, buf)
+
+# 读一个字段号 → C 串键
+fn w_key(field: I32) -> Ptr:
+    let buf: Ptr = hub_calloc(12 as U64, 1)
+    when field <= 0:
+        hub_ptr_write_u8(buf, 48)
+        return buf
+    let digits: I32 = 0
+    let t: I32 = field
+    loop:
+        when t <= 0:
+            break
+        digits = digits + 1
+        t = t / 10
+    let i: I32 = digits - 1
+    let v: I32 = field
+    loop:
+        when i < 0:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, i), (v - v / 10 * 10 + 48) as U8)
+        v = v / 10
+        i = i - 1
+    return buf
+
+# 读一个标量值（供 packed 载荷逐值取用），按字段类型落 INT/FLOAT
+fn w_scalar_value(a: Ptr, f: Ptr) -> U64:
+    let k: I32 = proto_field_tkind(f)
+    when k == PT_SINT32 || k == PT_SINT64:
+        return ir_int(a, w_zigzag(w_varint()))
+    when k == PT_FIXED32 || k == PT_SFIXED32:
+        return ir_int(a, w_le32())
+    when k == PT_FIXED64 || k == PT_SFIXED64:
+        return ir_int(a, w_le64())
+    when k == PT_FLOAT:
+        return ir_float(a, w_read_f32())
+    when k == PT_DOUBLE:
+        return ir_float(a, w_read_f64())
+    when k == PT_BOOL:
+        return ir_bool(a, w_varint() != 0)
+    return ir_int(a, w_varint())
+
+# 按实际线型读一个值；有描述符则按类型解释，否则字节保真兜底
+fn w_single(a: Ptr, f: Ptr, wt: I32) -> U64:
+    when wt == PW_VARINT:
+        let u: I64 = w_varint()
+        when f != 0:
+            let k: I32 = proto_field_tkind(f)
+            when k == PT_SINT32 || k == PT_SINT64:
+                return ir_int(a, w_zigzag(u))
+            when k == PT_BOOL:
+                return ir_bool(a, u != 0)
+        return ir_int(a, u)
+    when wt == PW_64BIT:
+        when f != 0:
+            let k1: I32 = proto_field_tkind(f)
+            when k1 == PT_DOUBLE:
+                return ir_float(a, w_read_f64())
+            when k1 == PT_FIXED64 || k1 == PT_SFIXED64:
+                return ir_int(a, w_le64())
+        return w_read_raw(a, 8)
+    when wt == PW_32BIT:
+        when f != 0:
+            let k2: I32 = proto_field_tkind(f)
+            when k2 == PT_FLOAT:
+                return ir_float(a, w_read_f32())
+            when k2 == PT_FIXED32 || k2 == PT_SFIXED32:
+                return ir_int(a, w_le32())
+        return w_read_raw(a, 4)
+    when wt == PW_LEN:
+        let n: I32 = w_varint() as I32
+        when n < 0 || W_POS + n > W_LEN:
+            W_FAIL = 1
+            return 0 as U64
+        when f != 0:
+            let k3: I32 = proto_field_tkind(f)
+            when k3 == PT_STRING:
+                return w_read_text(a, n)
+            when k3 == PT_BYTES:
+                return w_read_raw(a, n)
+            when k3 == PT_REF:
+                when proto_field_rkind(f) == PT_MESSAGE:
+                    let sub: Ptr = proto_schema_find_msg(W_SCHEMA, proto_field_tref(f))
+                    when sub == 0:
+                        return w_read_raw(a, n)
+                    let sub_end: I32 = W_POS + n
+                    let sh: U64 = w_decode_msg(a, sub, sub_end)
+                    when W_FAIL != 0:
+                        return 0 as U64
+                    return sh
+        return w_read_raw(a, n)
+    W_FAIL = 1
+    return 0 as U64
+
+fn w_count_field(flds: HubSlice, field: I32) -> I32:
+    let n: I32 = slice_len(flds)
+    let c: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when *(slice_get(flds, i) as *I32) == field:
+            c = c + 1
+        i = i + 1
+    return c
+
+# I32 入切片：借堆单元当暂存（栈地址不可取；整数→指针转换被 §3.5.2 禁止）
+fn w_push_key(s: HubSlice, v: I32) -> HubSlice:
+    let cell: Ptr = ptr_calloc(4, 1)
+    ptr_write_i32(cell, v)
+    let s2: HubSlice = s
+    slice_push(s2, cell)
+    ptr_free(cell)
+    return s2
+
+# U64 句柄入切片：同上，8 字节暂存
+fn w_push_val(s: HubSlice, v: U64) -> HubSlice:
+    let cell: Ptr = ptr_calloc(8, 1)
+    ptr_write_u64(cell, v)
+    let s2: HubSlice = s
+    slice_push(s2, cell)
+    ptr_free(cell)
+    return s2
+
+fn w_seen_has(seen: HubSlice, field: I32) -> Bool:
+    let n: I32 = slice_len(seen)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return false
+        when *(slice_get(seen, i) as *I32) == field:
+            return true
+        i = i + 1
+    return false
+
+# 解码一个消息体：[start...end) 的 wire 字节 → MAP（键 = 字段名）
+# 两遍：先收集（字段号表 + 值句柄表，packed 展平为多条），再装配
+# 装配时 repeated 并成 SEQ、同号多次也并成 SEQ，未识别字段退化为号字符串
+fn w_decode_msg(a: Ptr, msg: Ptr, end: I32) -> U64:
+    let flds: HubSlice = slice_create(4, 8)
+    let vals: HubSlice = slice_create(8, 8)
+    loop:
+        when W_POS >= end || W_FAIL != 0:
+            break
+        let tag: I64 = w_varint()
+        when W_FAIL != 0:
+            break
+        let wt: I32 = (tag - tag / 8 * 8) as I32
+        let field: I32 = (tag / 8) as I32
+        let f: Ptr = 0 as Ptr
+        when msg != 0:
+            f = proto_schema_field_by_number(msg, field)
+        when f != 0 && wt == PW_LEN && proto_field_packable(f):
+            let blen: I32 = w_varint() as I32
+            when blen < 0 || W_POS + blen > W_LEN:
+                W_FAIL = 1
+                break
+            let sub_end: I32 = W_POS + blen
+            loop:
+                when W_POS >= sub_end || W_FAIL != 0:
+                    break
+                let pv: U64 = w_scalar_value(a, f)
+                when W_FAIL != 0:
+                    break
+                flds = w_push_key(flds, field)
+                vals = w_push_val(vals, pv)
+            continue
+        let vh: U64 = w_single(a, f, wt)
+        when W_FAIL != 0:
+            break
+        flds = w_push_key(flds, field)
+        vals = w_push_val(vals, vh)
+    when W_FAIL != 0:
+        slice_free(flds)
+        slice_free(vals)
+        return 0 as U64
+    let m: U64 = ir_map(a)
+    let seen: HubSlice = slice_create(4, 8)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(vals):
+            break
+        let field2: I32 = *(slice_get(flds, i) as *I32)
+        let vh2: U64 = *(slice_get(vals, i) as *U64)
+        let f2: Ptr = 0 as Ptr
+        when msg != 0:
+            f2 = proto_schema_field_by_number(msg, field2)
+        let name: Ptr = 0 as Ptr
+        when f2 != 0:
+            name = proto_field_name(f2)
+        when name == 0:
+            name = w_key(field2)
+        when w_seen_has(seen, field2):
+            let seq: U64 = ir_map_find(a, m, name)
+            when seq != 0 as U64 && ir_kind(a, seq) == IR_KIND_SEQ:
+                ir_append_child(a, seq, vh2)
+        else:
+            let s2: HubSlice = seen
+            s2 = w_push_key(s2, field2)
+            seen = s2
+            let rep: Bool = false
+            when f2 != 0:
+                when proto_field_label(f2) == PL_REPEATED:
+                    rep = true
+            when w_count_field(flds, field2) > 1:
+                rep = true
+            when rep:
+                let sq: U64 = ir_seq(a)
+                ir_append_child(a, sq, vh2)
+                let pr: U64 = ir_pair(a, name, sq)
+                ir_append_child(a, m, pr)
+            else:
+                let pr2: U64 = ir_pair(a, name, vh2)
+                ir_append_child(a, m, pr2)
+        i = i + 1
+    slice_free(flds)
+    slice_free(vals)
+    slice_free(seen)
+    return m
+
+# 描述符驱动解码入口：schema 描述符 + 顶层消息名 + wire 字节 → HubIrModel 信封
+fn protobuf_decode_with(schema: Ptr, msg_name: Ptr, data: Ptr, n: I32) -> Ptr:
+    when schema == 0 || msg_name == 0 || data == 0 || n < 0:
+        return 0 as Ptr
+    let msg: Ptr = proto_schema_find_msg(schema, msg_name)
+    when msg == 0:
+        return 0 as Ptr
+    W_SCHEMA = schema
+    W_SRC = data
+    W_POS = 0
+    W_LEN = n
+    W_FAIL = 0
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = w_decode_msg(a, msg, n)
+    when W_FAIL != 0 || root == 0 as U64:
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, root)
+    return ir_model_create(a)
