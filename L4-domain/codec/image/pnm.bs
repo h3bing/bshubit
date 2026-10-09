@@ -1,0 +1,314 @@
+# ================================================================
+# @title: PNM 编解码器（PBM / PGM / PPM 全六档）
+# @layer: codec/image
+# @category: codec
+# @description: Netpbm 家族 ↔ HubImage：**都无压缩**，于是这一档把「图像编解码器」
+#   这层本身（净魔数、读头、按像素铺进 HubImage 像素区、再编回去）在 PNG 之外
+#   另立一个真实格式来验一遍。六个魔数都在册：
+#     P1 PBM ASCII（'0'/'1'，1=黑）· P2 PGM ASCII · P3 PPM ASCII
+#     P4 PBM 二进制（MSB 先行、每行补齐到整字节）· P5 PGM 二进制 · P6 PPM 二进制
+#   二进制档 maxval 256..65535 时每样本两字节大端；灰度/彩色按 maxval 缩放到 255。
+#   **映射**：PBM 的 1=黑 → 0x00、0=白 → 0xFF（与 PNM 规范一致，不是反的）；
+#   P2/P5 → HUB_IMG_FMT_GRAY（ch=1），P3/P6 → HUB_IMG_FMT_RGB（ch=3）。
+#   **缩放**：`(样本*255 + maxval/2) / maxval`（四舍五入；maxval==255 时恒为样本本身）。
+#   **明拒**（回 0 而不是拼一张错图）：魔数不在 P1..P6、宽高非正、maxval 越出 1..65535、
+#   ASCII 样本越出 [0,maxval]（PBM 只认 0/1）、二进制栅格截断、超 HUB_IMAGE_MAX。
+#   **编码**明拒 alpha/调色板承载（PNM 没有这些通道，静默丢 alpha 才是篡改）：
+#   只把 GRAY 写成 P5、RGB 写成 P6，其余交回空切片。
+# @related: L4-domain/codec/image/png.bs, L4-domain/media/hub_image.bs, core.bs
+# @ai_keywords: PNM, PBM, PGM, PPM, netpbm, 解码, 编码, codec, image
+# @usage: codec_register(pnm_codec()) 后 codec_decode("pnm", data, n) 返回 HubImage
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# 魔数第二个字符 '1'..'6' 的 ASCII 区间；首个字符恒 'P'
+const PNM_M_P = 80        # 'P'
+const PNM_M_1 = 49        # '1'
+const PNM_M_6 = 54        # '6'
+
+# ----------------------------------------------------------------
+# 一、头部词法：空白与 '#' 注释，再读十进制整数
+# ----------------------------------------------------------------
+
+# 跳过空白（空格/TAB/CR/LF）与 '#' 到行尾注释；就地更新 posc 指向下一个非空白
+# 算法：循环看一个字节；空白前进，'#' 吃到换行，其余停下
+fn pnm_skip_ws(data: Ptr, n: I32, posc: Ptr) -> Void:
+    let pos: I32 = ptr_read_i32(posc)
+    loop:
+        when pos >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            pos = pos + 1
+            continue
+        when c == 35:
+            loop:
+                when pos >= n:
+                    break
+                let d: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+                pos = pos + 1
+                when d == 10:
+                    break
+            continue
+        break
+    ptr_write_i32(posc, pos)
+    return
+
+# 读一个非负十进制整数（先跳空白/注释）；回值，出错回 -1。
+# 上界 1e8 是**入参护栏**：宽高是两个入参，它们的积才是容量判据（那一格在
+# `hub_image_pixel_bytes`），这里只保证单个数字不把累加器撑爆。
+fn pnm_read_int(data: Ptr, n: I32, posc: Ptr) -> I32:
+    pnm_skip_ws(data, n, posc)
+    let pos: I32 = ptr_read_i32(posc)
+    let v: I32 = 0
+    let digits: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+        when c < 48 || c > 57:
+            break
+        v = v * 10 + (c - 48)
+        when v > 100000000:
+            return -1
+        digits = digits + 1
+        pos = pos + 1
+    when digits == 0:
+        return -1
+    ptr_write_i32(posc, pos)
+    return v
+
+# 二进制档（P4/P5/P6）：maxval（或 P4 的高度）之后**恰好一个空白分隔符**，随后就是栅格。
+# 不能「跳过所有空白」—— 栅格首字节本身可以是空白（8 位样本 0x20/0x0A），跳多了就是错位。
+# 兼容 CRLF：分隔符是 CR 且紧接着 LF 时把 LF 也吃掉（二者合起来是一个换行）。
+fn pnm_eat_sep(data: Ptr, n: I32, posc: Ptr) -> I32:
+    let pos: I32 = ptr_read_i32(posc)
+    when pos >= n:
+        return -1
+    let c: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+    when c != 32 && c != 9 && c != 10 && c != 13:
+        return -1
+    pos = pos + 1
+    when c == 13 && pos < n:
+        when hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32 == 10:
+            pos = pos + 1
+    ptr_write_i32(posc, pos)
+    return 0
+
+# 样本 → 255 值域，四舍五入。maxval==255 时逐位恒等；s*255 最大 65535*255=16,711,425 放得进 I32
+fn pnm_scale(s: I32, maxv: I32) -> I32:
+    return (s * 255 + maxv / 2) / maxv
+
+# ----------------------------------------------------------------
+# 二、解码：PNM → HubImage
+# ----------------------------------------------------------------
+
+fn pnm_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n < 3:
+        return 0 as Ptr
+    when hub_ptr_read_u8(data) as I32 != PNM_M_P:
+        return 0 as Ptr
+    let mc: I32 = hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32
+    when mc < PNM_M_1 || mc > PNM_M_6:
+        return 0 as Ptr
+    let kind: I32 = mc - 48
+    let posc: Ptr = hub_calloc(4, 1)
+    ptr_write_i32(posc, 2)
+    let w: I32 = pnm_read_int(data, n, posc)
+    let h: I32 = pnm_read_int(data, n, posc)
+    # maxval 只有 P2/P3/P5/P6 有；P1/P4 读到这里就是栅格
+    let maxv: I32 = 1
+    let has_max: I32 = 0
+    when kind == 2 || kind == 3 || kind == 5 || kind == 6:
+        maxv = pnm_read_int(data, n, posc)
+        has_max = 1
+    when w <= 0 || h <= 0:
+        hub_free(posc)
+        return 0 as Ptr
+    when has_max == 1 && (maxv <= 0 || maxv > 65535):
+        hub_free(posc)
+        return 0 as Ptr
+    let ch: I32 = 1
+    let fmt: I32 = HUB_IMG_FMT_GRAY
+    when kind == 3 || kind == 6:
+        ch = 3
+        fmt = HUB_IMG_FMT_RGB
+    # 尺寸合法性与容量同一格（§62）：越上限/积算不出来，与空图同一出口
+    let need: I64 = hub_image_pixel_bytes(w, h, ch, 8)
+    when need <= 0:
+        hub_free(posc)
+        return 0 as Ptr
+    let img: HubImage = hub_image_create(w as U32, h as U32, ch as U8, 8 as U8, fmt as U8)
+    when img.width == 0:
+        hub_free(posc)
+        return 0 as Ptr
+    when kind == 4 || kind == 5 || kind == 6:
+        when pnm_eat_sep(data, n, posc) != 0:
+            hub_image_free(img)
+            hub_free(posc)
+            return 0 as Ptr
+    let pos: I32 = ptr_read_i32(posc)
+    let filled: I32 = 0
+    when kind == 1 || kind == 2 || kind == 3:
+        filled = pnm_fill_ascii(data, n, posc, img, kind, w, h, ch, maxv)
+    else:
+        filled = pnm_fill_binary(data, n, pos, img, kind, w, h, ch, maxv)
+    when filled != 0:
+        hub_image_free(img)
+        hub_free(posc)
+        return 0 as Ptr
+    hub_free(posc)
+    img.pixels.len = (w * h * ch) as U32
+    let hp: Ptr = hub_calloc(HUB_IMAGE_SIZE as U64, 1)
+    hub_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
+    return hp
+
+# ASCII 栅格（P1/P2/P3）：逐样本 pnm_read_int，边读边写像素；任一越界/越值 → -1（整张不收）
+fn pnm_fill_ascii(data: Ptr, n: I32, posc: Ptr, img: HubImage, kind: I32, w: I32, h: I32, ch: I32, maxv: I32) -> I32:
+    let total: I32 = w * h * ch
+    let i: I32 = 0
+    loop:
+        when i >= total:
+            break
+        let s: I32 = pnm_read_int(data, n, posc)
+        when s < 0:
+            return -1
+        let v: I32 = 0
+        when kind == 1:
+            # PBM：只认 0/1；1=黑
+            when s > 1:
+                return -1
+            v = 255
+            when s == 1:
+                v = 0
+        else:
+            when s > maxv:
+                return -1
+            v = pnm_scale(s, maxv)
+        hub_ptr_write_u8(hub_ptr_add(img.pixels.data, i), v as U8)
+        i = i + 1
+    return 0
+
+# 二进制栅格（P4/P5/P6）。回 0 成功、-1 = 截断（由 decode 收成整张不收）。
+# 失败用 `img.width = 0` 之外的返回码 —— decode 侧只认这一格的返回
+fn pnm_fill_binary(data: Ptr, n: I32, pos: I32, img: HubImage, kind: I32, w: I32, h: I32, ch: I32, maxv: I32) -> I32:
+    when kind == 4:
+        # PBM：每行 ceil(w/8) 字节，MSB 先行，1=黑
+        let rowbytes: I32 = (w + 7) / 8
+        when (pos as I64) + ((rowbytes as I64) * (h as I64)) > (n as I64):
+            return -1
+        let y: I32 = 0
+        loop:
+            when y >= h:
+                break
+            let x: I32 = 0
+            loop:
+                when x >= w:
+                    break
+                let b: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + y * rowbytes + x / 8)) as I32
+                let bit: I32 = (b >> (7 - (x - (x / 8) * 8))) & 1
+                let v: I32 = 255
+                when bit == 1:
+                    v = 0
+                hub_ptr_write_u8(hub_ptr_add(img.pixels.data, y * w + x), v as U8)
+                x = x + 1
+            y = y + 1
+        return 0
+    # P5/P6：maxval<=255 每样本一字节，否则两字节大端
+    let bytes_per: I32 = 1
+    when maxv > 255:
+        bytes_per = 2
+    let total: I32 = w * h * ch
+    let need_bytes: I64 = (total as I64) * (bytes_per as I64)
+    when (pos as I64) + need_bytes > (n as I64):
+        return -1
+    when bytes_per == 1 && maxv == 255:
+        # 值域恰好就是 0..255：整段拷进像素区，无缩放
+        hub_memcpy(img.pixels.data, hub_ptr_add(data, pos), total as U64)
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= total:
+            break
+        let s: I32 = 0
+        when bytes_per == 1:
+            s = hub_ptr_read_u8(hub_ptr_add(data, pos + i)) as I32
+        else:
+            let hi: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + i * 2)) as I32
+            let lo: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + i * 2 + 1)) as I32
+            s = hi * 256 + lo
+        hub_ptr_write_u8(hub_ptr_add(img.pixels.data, i), pnm_scale(s, maxv) as U8)
+        i = i + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 三、编码：HubImage → PNM（GRAY→P5，RGB→P6）
+# ----------------------------------------------------------------
+
+# 十进制整数写进切片（不带符号，v<0 归 0）
+fn pnm_wint(s: HubSlice, v: I32):
+    let val: I32 = v
+    when val < 0:
+        val = 0
+    when val == 0:
+        slice_wbyte(s, 48)
+        return
+    let d: I32 = 1
+    loop:
+        when val / d < 10:
+            break
+        d = d * 10
+    loop:
+        when d == 0:
+            break
+        slice_wbyte(s, 48 + ((val / d) % 10))
+        d = d / 10
+    return
+
+fn pnm_encode(img: HubImage) -> HubSlice:
+    let need: I64 = hub_image_pixel_bytes(img.width as I32, img.height as I32, img.channels as I32, img.depth as I32)
+    when need <= 0:
+        return slice_create(1, 0)
+    when img.depth != 8:
+        return slice_create(1, 0)
+    let f: I32 = img.format as I32
+    # PNM 没有 alpha 通道、也没有调色板载体：GRAYA/RGBA/PAL 一律明拒（回空切片），
+    # 不当成灰度/彩色静默编出去
+    when f != HUB_IMG_FMT_GRAY && f != HUB_IMG_FMT_RGB:
+        return slice_create(1, 0)
+    let out: HubSlice = slice_create(1, (need as I32) + 64)
+    # 魔数
+    slice_wbyte(out, PNM_M_P)
+    when f == HUB_IMG_FMT_GRAY:
+        slice_wbyte(out, 53)   # '5' → P5
+    else:
+        slice_wbyte(out, 54)   # '6' → P6
+    slice_wbyte(out, 10)
+    pnm_wint(out, img.width as I32)
+    slice_wbyte(out, 32)
+    pnm_wint(out, img.height as I32)
+    slice_wbyte(out, 10)
+    pnm_wint(out, 255)
+    slice_wbyte(out, 10)
+    let ch: I32 = img.channels as I32
+    let total: I32 = (img.width as I32) * (img.height as I32) * ch
+    let i: I32 = 0
+    loop:
+        when i >= total:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(img.pixels.data, i)) as I32)
+        i = i + 1
+    return out
+
+# ----------------------------------------------------------------
+# 四、挂载入口
+# ----------------------------------------------------------------
+
+fn pnm_codec() -> Codec:
+    return codec_create("pnm", "pnm,pbm,pgm,ppm", "pgm,ppm", pnm_decode, pnm_encode)

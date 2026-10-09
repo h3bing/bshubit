@@ -11384,3 +11384,23 @@ python TLS 服务当对面，测试 CA 作锚：
 - **反向注入三条，各自精确红**：① 数值分支永不命中（`'#'` 改判 `'('`）→ **10 红 / 13 绿**（正是所有 `&#…` 正例；八类字面格不受影响 —— 它们本来就期望透传）；② `x_cp_ok` 恒真 → **4 红 / 19 绿**（`xe.zero` / `xe.surr` / `xe.oor` / `xe.overflow`；`xe.zero` 变红即「静默截断」那颗钉子起效）；③ 十六进制分支永不命中（`'x'` 改判 `'y'`）→ **6 红 / 17 绿**（`xe.hex` / `xe.hexAB` / `xe.utf3` / `xe.utf4` / `xe.mixed` / `xe.docattr`，十进制格全绿 —— 判据分得清「十进制坏了」还是「十六进制坏了」）。恢复后金标逐字节 `IDENTICAL`。
 - **教训**：① 收一格之前先把 `gap` / `probe` 当成**要核对的断言**而不是**要相信的描述** —— 这次 probe 一句里就有一半是过时的（与 §118 同一根）；② 「合法输入被当普通文本」和「非法输入被强行展开」是两条相反的错，**一条判据里要能分别检出**（正例格 + 字面格并存），否则「全解」和「全不解」两种坏法会有一个悄悄过关。
 - **位置**：`L4-domain/codec/document/xml.bs`（`x_text_decode` + 四个辅助函数）、`tests/cases/xml_entity.bs`（新案 22 格）、`tests/expected/xml_entity.out`（金标）、`plans/gap_todo.bs`（T-DOC-01 记账与 probe 更正）、`README.md`（案数 198→199、在跑 165→166）、`bug.md`（本节）。
+
+### 120 T-IMG-04（图像格式补族）：一次收 BMP / PNM / GIF / ICO 四族 —— 本仓第一个 LZW、第一个容器（2026-10-09）
+
+- **动机与范围**：账本 T-IMG-04 原文「缺 JPEG / GIF / BMP / TIFF / ICO / PPM 系列 / WebP 解码器」，`want` 自己给了取舍——先补最简的 BMP 与 PPM 系列。本轮把范围定成 **BMP + PNM 系列（P1–P6 全六档）+ GIF（第一帧）+ ICO** 四族：前两族无压缩、当「第二/第三个真实格式」把 codec 层本身验一遍；后两族一个逼出仓库里从没有过的 **LZW 变长码**，一个逼出 **容器**（内嵌 PNG / DIB）。JPEG（DCT + 哈夫曼）与 TIFF 没做，如实留在 T-IMG-04；WebP/AVIF/HEIF 仍钉在 T-IMG-05「一期不做」。
+- **四族实现要点（写在模块头的判断，不是实现复述）**：
+  - **BMP**：只收 `BI_RGB`（1/4/8/16/24/32 bpp），压缩位非 0 明拒；调色板项数 `clrUsed` 优先、为 0 才按满 `2^bpp`；32bpp 的第 4 字节**当 alpha**（不是忽略）；编码 GRAY/RGB→24bpp BGR、GRAYA/RGBA→32bpp BGRA，**PAL 编码明拒**（宁可回空切片，不编错图）。
+  - **PNM**：P1–P6 全六档（P1/P4 位图、P2/P5 灰度、P3/P6 RGB），maxval 到 65535；缩放取四舍五入 `(样本*255 + maxval/2)/maxval`——`maxval=65535` 时 `32768→128`（不是截断的 127），这一格单独有判据。
+  - **GIF**：GIF87a / GIF89a，**只解第一帧**。头部→逻辑屏幕描述符→全局调色板→块遍历（`0x21` 图文控制扩展取透明色、`0x2C` 图像描述符、`0x3B` 结束）→ LZW 解压（clear=`1<<mcs`、变长码 2..8→12、KwKwK、clear 复位）→ 局部/全局调色板展开 → 四趟交织行映射。透明→RGBA（该索引 alpha=0），否则 RGB。
+  - **ICO**：ICONDIR + 若干 ICONDIRENTRY，**只取第一项**。内嵌段是 PNG 就整个交给 `png_decode`；是无文件头的 DIB 就补一个 BITMAPFILEHEADER、把高度字段从 `2*h` 改回 `h`（文件里下半是 AND 掩码）交给 `bmp_decode` 解 XOR 位图，≤24bpp 再按 AND 掩码逐位补 alpha 成 RGBA（1=透明），32bpp 直接用像素第 4 字节当 alpha。
+- **LZW 那个坑（夹具生成时才撞上，不是实现里）**：我为了让 GIF/ICO 夹具「我编的它认」，写了个小 LZW 编码器，再用 Pillow 当独立实现解回断言。第一版**只有 2×2 那几张过，交织/局部表/128×128 全被 Pillow 判 `broken data stream`**。根因是**码长增长的时序**：编码器应在「下一可用码 **超过** `2^csize`」时增长，解码器则在「到 **等于** `2^csize`」时增长——两者差一步，正是「编码器比解码器早/晚各一格」的经典 off-by-one。把编码器从 `==` 改成 `>` 后六张正例全过。**这件事的意义**：`gif.bs` 的解码器（用 `==`）从头到尾没改过，被两套产物同时验——Pillow 生成的实现与我校验用的独立解码路径——所以这不是「自己给自己打分」。
+- **夹具与外部实现**：`tests/tools/make_{bmp,pnm,gif,ico}_fixtures.py` 确定性生成，产物入库于 `tests/data/{bmp,pnm,gif,ico}/`。BMP/PNM 的期望值由公式复算；**GIF 与 ICO 的每一张正例都用 Pillow（独立实现）解回逐像素断言**，才允许入库——一张外部 zlib 默认压缩的 4×4 PNG 也随手塞进 ICO 的 PNG 腿，于是 `png_decode` 的 DEFLATE 全集顺带被容器腿压住。
+- **门禁（四张，各自带 `TO_UNITS` 守线——删一行就降覆盖）**：`bmp`（146 格）、`pnm`（121 格）、`gif`（94 格）、`ico`（69 格）。放行档小图逐像素、大图按公式聚合；拒档覆盖坏魔数/截断/越界/坏码长/无调色板/缺 END 等各格式自己那几类；**编码明拒各留一格**（`gif_encode` / `ico_encode` 必须确实回空切片，不许「假装编了」）。
+- **反向注入：四族各一条，精确红集各自单例**。① PNM 去掉四舍五入（`+ maxv/2`）→ 只 `pnm` 红；② BMP 编码把 B/G 字节序写反 → 只 `bmp` 红；③ GIF 交织行映射恒等（传 0）→ 只 `gif` 红；④ ICO 的 AND 掩码 `aa = 0` 改成 `aa = 255` → 只 `ico` 红。四条注入期间相邻案（`png_roundtrip` / `image_cap` / `xml_entity`）全绿，恢复后四案与金标**逐字节 `IDENTICAL`**。
+- **诚实记账（没做的写明白，不冒充覆盖）**：
+  - GIF **只解第一帧**，不按 `left`/`top` 合成逻辑屏幕；动画其余帧未收。`gif_encode` 未收（回空切片）。
+  - ICO **只取第一个 ICONDIRENTRY**，不在多尺寸里挑最大/最合适；光标热点字段不解析；`ico_encode` 未收。
+  - BMP 只收 `BI_RGB`，不含 `BI_RLE*`/位域压缩；PNM 是六档全收但只做解码口径所需的编码子集（编码出 P5/P6/RGB 一类，非全格式矩阵）。
+  - 四族**都没有**做「反向注入证明每一格都承重」的全覆盖——只各挑了一处最承重的逻辑做单例红集证明；这不等于`TO_UNITS` 里每一格都被单独证伪过。
+- **门禁数量**：`tests/cases/` 199→**203**、在跑 166→**170**（`PASS=170 FAIL=0`），跳过仍 33，欠金标 0。账本 `plans/gap_todo.bs` 的 T-IMG-04 `gap` 字段改为「本轮收四族、JPEG/TIFF 未收」，T-IMG-05 维持「一期不做」；`tests/expected/gap_todo.out` 按新文本重生成。
+- **位置**：`L4-domain/codec/image/{bmp,pnm,gif,ico}.bs`、`tests/tools/make_{bmp,pnm,gif,ico}_fixtures.py`、`tests/data/{bmp,pnm,gif,ico}/`、`tests/cases/{bmp,pnm,gif,ico}.bs`、`tests/expected/{bmp,pnm,gif,ico}.out`、`plans/gap_todo.bs`、`tests/expected/gap_todo.out`、`README.md`、`bug.md`（本节）。

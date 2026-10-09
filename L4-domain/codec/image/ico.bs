@@ -1,0 +1,170 @@
+# ================================================================
+# @title: ICO 解码器（Windows 图标/光标容器，内嵌 PNG 或 DIB）
+# @layer: codec/image
+# @category: codec
+# @description: ICO/CUR ↓ HubImage。这一档是**容器**：ICONDIR + 若干 ICONDIRENTRY，
+#   每项指向一段内嵌图像 —— 要么是完整 PNG（交给 png_decode），要么是无文件头的
+#   DIB（BITMAPINFOHEADER + 调色板 + XOR 位图 + AND 掩码）。**只取第一项**（多尺寸
+#   图标里第一个，`rej_count0` 之外不挑大小，诚实记名）。
+#   DIB 那条腿：把 DIB 补一个 BITMAPFILEHEADER、把高度字段改回真高（文件里是 2×，
+#   下半是 AND 掩码），交给 bmp_decode 解 XOR 位图；≤24bpp 再按 AND 掩码逐位补 alpha
+#   成 RGBA（1=透明），32bpp 直接用像素第 4 字节当 alpha（AND 掩码按惯例忽略）。
+#   **明拒**：魔数/保留字非 0、类型不在 {1,2}、项数 0、项字段越界、内嵌段越出文件、
+#   DIB 头 < 40、planes≠1、压缩≠0、位深不在册、宽高非正/高为奇、调色板或 XOR/AND
+#   段越出该段长度。**未收**：多尺寸里挑最大/最合适、光标热点、ICO 编码（`ico_encode`
+#   回空切片）。PNG 那条腿的正确性依赖 png_decode（含它只支持 zlib 直存块的既有边界）。
+# @related: L4-domain/codec/image/bmp.bs, L4-domain/codec/image/png.bs, L4-domain/media/hub_image.bs
+# @ai_keywords: ICO, CUR, 图标, 光标, DIB, AND 掩码, alpha, 容器, codec
+# @usage: codec_register(ico_codec()) 后 codec_decode("ico", data, n) 返回 HubImage
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/image/bmp.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const ICO_PNG_SIG0 = 137   # 0x89
+const ICO_PNG_P = 80       # 'P'
+const ICO_PNG_N = 78       # 'N'
+const ICO_PNG_G = 71       # 'G'
+
+# 内嵌段是不是 PNG（只看 8 字节签名前缀里的前 4 个装不装得下）
+fn ico_is_png(src: Ptr, ln: I32) -> Bool:
+    when ln < 8:
+        return false
+    when hub_ptr_read_u8(src) as I32 != ICO_PNG_SIG0:
+        return false
+    when hub_ptr_read_u8(hub_ptr_add(src, 1)) as I32 != ICO_PNG_P:
+        return false
+    when hub_ptr_read_u8(hub_ptr_add(src, 2)) as I32 != ICO_PNG_N:
+        return false
+    when hub_ptr_read_u8(hub_ptr_add(src, 3)) as I32 != ICO_PNG_G:
+        return false
+    return true
+
+# ≤24bpp：XOR（RGB）按 AND 掩码补 alpha 成 RGBA。1=透明。回本地图像（未拷堆）。
+fn ico_rgba(xv: HubImage, src: Ptr, and_off: I32, and_stride: I32) -> HubImage:
+    let w: I32 = xv.width as I32
+    let h: I32 = xv.height as I32
+    let out: HubImage = hub_image_create(xv.width, xv.height, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let srow: I32 = h - 1 - y
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let si: I32 = (y * w + x) * 3
+            let di: I32 = (y * w + x) * 4
+            hub_ptr_write_u8(hub_ptr_add(out.pixels.data, di), hub_ptr_read_u8(hub_ptr_add(xv.pixels.data, si)))
+            hub_ptr_write_u8(hub_ptr_add(out.pixels.data, di + 1), hub_ptr_read_u8(hub_ptr_add(xv.pixels.data, si + 1)))
+            hub_ptr_write_u8(hub_ptr_add(out.pixels.data, di + 2), hub_ptr_read_u8(hub_ptr_add(xv.pixels.data, si + 2)))
+            let mb: I32 = hub_ptr_read_u8(hub_ptr_add(src, and_off + srow * and_stride + x / 8)) as I32
+            let bit: I32 = (mb >> (7 - (x - (x / 8) * 8))) & 1
+            let aa: I32 = 255
+            when bit == 1:
+                aa = 0
+            hub_ptr_write_u8(hub_ptr_add(out.pixels.data, di + 3), aa as U8)
+            x = x + 1
+        y = y + 1
+    return out
+
+# DIB 腿：补文件头 → bmp_decode 解 XOR → ≤24bpp 补 alpha
+fn ico_dib(src: Ptr, ln: I32) -> Ptr:
+    when ln < 40:
+        return 0 as Ptr
+    let dib: I32 = hub_ptr_read_u32(src) as I32
+    when dib < 40:
+        return 0 as Ptr
+    let w: I32 = hub_ptr_read_i32(hub_ptr_add(src, 4))
+    let h2: I32 = hub_ptr_read_i32(hub_ptr_add(src, 8))
+    let planes: I32 = hub_ptr_read_u16(hub_ptr_add(src, 12)) as I32
+    let bpp: I32 = hub_ptr_read_u16(hub_ptr_add(src, 14)) as I32
+    let comp: I32 = hub_ptr_read_u32(hub_ptr_add(src, 16)) as I32
+    when w <= 0 || h2 <= 0:
+        return 0 as Ptr
+    when planes != 1 || comp != 0:
+        return 0 as Ptr
+    when bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32:
+        return 0 as Ptr
+    # 高必须是偶数（上半 XOR、下半 AND 掩码）
+    when (h2 - (h2 / 2) * 2) != 0:
+        return 0 as Ptr
+    let h: I32 = h2 / 2
+    let palbytes: I32 = 0
+    when bpp <= 8:
+        palbytes = (1 << bpp) * 4
+    let xor_stride: I32 = ((w * bpp + 31) / 32) * 4
+    let and_stride: I32 = ((w + 31) / 32) * 4
+    when (dib as I64) + (palbytes as I64) + ((xor_stride as I64) * (h as I64)) + ((and_stride as I64) * (h as I64)) > (ln as I64):
+        return 0 as Ptr
+    # 补文件头：'BM' + bfSize + 0,0 + offbits（=14+dib+palbytes），随后整段 DIB 原样
+    let total: I32 = 14 + ln
+    let dst: Ptr = hub_calloc(total as U64, 1)
+    hub_ptr_write_u8(dst, 66 as U8)
+    hub_ptr_write_u8(hub_ptr_add(dst, 1), 77 as U8)
+    hub_ptr_write_i32(hub_ptr_add(dst, 2), total)
+    hub_ptr_write_i32(hub_ptr_add(dst, 6), 0)
+    hub_ptr_write_i32(hub_ptr_add(dst, 10), 14 + dib + palbytes)
+    hub_memcpy(hub_ptr_add(dst, 14), src, ln as U64)
+    # 高度字段改回真高（文件里是 2×）
+    hub_ptr_write_i32(hub_ptr_add(dst, 14 + 8), h)
+    let xp: Ptr = bmp_decode(dst, total)
+    hub_free(dst)
+    when xp == 0 as Ptr:
+        return 0 as Ptr
+    when bpp == 32:
+        return xp
+    let xv: HubImage = *(xp as *HubImage)
+    let and_off: I32 = dib + palbytes + xor_stride * h
+    let out: HubImage = ico_rgba(xv, src, and_off, and_stride)
+    hub_image_free(xv)
+    hub_free(xp)
+    out.pixels.len = (out.width as I32 * out.height as I32 * 4) as U32
+    let hp: Ptr = hub_calloc(HUB_IMAGE_SIZE as U64, 1)
+    hub_memcpy(hp, out as Ptr, HUB_IMAGE_SIZE as U64)
+    return hp
+
+fn ico_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n < 22:
+        return 0 as Ptr
+    let reserved: I32 = hub_ptr_read_u16(data) as I32
+    let type: I32 = hub_ptr_read_u16(hub_ptr_add(data, 2)) as I32
+    let count: I32 = hub_ptr_read_u16(hub_ptr_add(data, 4)) as I32
+    when reserved != 0:
+        return 0 as Ptr
+    when type != 1 && type != 2:
+        return 0 as Ptr
+    when count <= 0:
+        return 0 as Ptr
+    # 第一项：ICONDIR 6 + 16
+    let bytes_in_res: I32 = hub_ptr_read_u32(hub_ptr_add(data, 14)) as I32
+    let image_off: I32 = hub_ptr_read_u32(hub_ptr_add(data, 18)) as I32
+    when bytes_in_res <= 0 || image_off < 0:
+        return 0 as Ptr
+    when (image_off as I64) + (bytes_in_res as I64) > (n as I64):
+        return 0 as Ptr
+    let src: Ptr = hub_ptr_add(data, image_off)
+    when ico_is_png(src, bytes_in_res):
+        return png_decode(src, bytes_in_res)
+    return ico_dib(src, bytes_in_res)
+
+# ----------------------------------------------------------------
+# 编码：未收（多尺寸打包/挑图没做，明拒回空切片）
+# ----------------------------------------------------------------
+
+fn ico_encode(img: HubImage) -> HubSlice:
+    return slice_create(1, 0)
+
+# ----------------------------------------------------------------
+# 挂载入口
+# ----------------------------------------------------------------
+
+fn ico_codec() -> Codec:
+    return codec_create("ico", "ico", "", ico_decode, ico_encode)

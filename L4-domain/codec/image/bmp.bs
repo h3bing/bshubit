@@ -1,0 +1,275 @@
+# ================================================================
+# @title: BMP 编解码器（Windows 位图，BI_RGB）
+# @layer: codec/image
+# @category: codec
+# @description: Windows BMP ↔ HubImage。账本 T-IMG-04 要的「最简、无压缩」那一个：
+#   BITMAPFILEHEADER(14) + BITMAPINFOHEADER(≥40) + 调色板(≤8bpp) + 栅格，**全小端**。
+#   在册位深 1/4/8/16/24/32，行按 4 字节对齐，缺省自下而上（高度为负则自上而下）。
+#   映射：≤8bpp 查调色板 → RGB；16bpp 按 X1R5G5B5 → RGB；24bpp BGR → RGB；
+#   32bpp BGRA → RGBA（第 4 字节当 alpha 用，见下）。
+#   **明拒**（回 0，不拼错图）：魔数非 BM、DIB 头 < 40、planes≠1、压缩≠BI_RGB、
+#   位深不在册、宽≤0 或高=0、行/调色板/栅格越出文件、索引越出调色板项数、
+#   超 HUB_IMAGE_MAX。**未收的**：BI_RLE4/8、BI_BITFIELDS、BITMAPCOREHEADER(12)、
+#   OS/2 头 —— 一律明拒（不是静默解错）。
+#   32bpp 一格的取舍：BI_RGB 的规范说高字节「未用」，但真实图标（ICO 内嵌 DIB）
+#   把它当 alpha；本实现**把它当 alpha**，于是 32bpp 图标解出来不透明像素不丢。
+#   编码：GRAY/RGB → 24bpp BGR，GRAYA/RGBA → 32bpp BGRA，自下而上；PAL 明拒。
+# @related: L4-domain/codec/image/png.bs, L4-domain/codec/image/ico.bs, L4-domain/media/hub_image.bs
+# @ai_keywords: BMP, bitmap, DIB, BGR, 调色板, 解码, 编码, codec
+# @usage: codec_register(bmp_codec()) 后 codec_decode("bmp", data, n) 返回 HubImage
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const BMP_B = 66      # 'B'
+const BMP_M = 77      # 'M'
+
+# ----------------------------------------------------------------
+# 一、读文件头 + 调色板 + 行
+# ----------------------------------------------------------------
+
+# 调色板第 idx 项 → RGB 三字节写入像素 x 处。项不在文件里（越界）由调用方先判。
+fn bmp_put_pal(px: Ptr, x: I32, data: Ptr, pal_off: I32, idx: I32) -> Void:
+    let e: I32 = pal_off + idx * 4
+    hub_ptr_write_u8(hub_ptr_add(px, x * 3), hub_ptr_read_u8(hub_ptr_add(data, e + 2)))
+    hub_ptr_write_u8(hub_ptr_add(px, x * 3 + 1), hub_ptr_read_u8(hub_ptr_add(data, e + 1)))
+    hub_ptr_write_u8(hub_ptr_add(px, x * 3 + 2), hub_ptr_read_u8(hub_ptr_add(data, e)))
+    return
+
+# 填一行（源行指针 → 图像第 y 行）。回 0 成功、-1 = 调色板索引越界（整张不收）
+fn bmp_fill_row(row: Ptr, img: HubImage, y: I32, w: I32, bpp: I32, data: Ptr, pal_off: I32, pal_n: I32) -> I32:
+    let ch: I32 = img.channels as I32
+    let px: Ptr = hub_ptr_add(img.pixels.data, y * w * ch)
+    let x: I32 = 0
+    loop:
+        when x >= w:
+            break
+        when bpp == 1:
+            let b: I32 = hub_ptr_read_u8(hub_ptr_add(row, x / 8)) as I32
+            let bit: I32 = (b >> (7 - (x - (x / 8) * 8))) & 1
+            when bit >= pal_n:
+                return -1
+            bmp_put_pal(px, x, data, pal_off, bit)
+        when bpp == 4:
+            let b2: I32 = hub_ptr_read_u8(hub_ptr_add(row, x / 2)) as I32
+            let hi: I32 = b2 / 16
+            let lo: I32 = b2 - hi * 16
+            let idx: I32 = hi
+            when (x - (x / 2) * 2) == 1:
+                idx = lo
+            when idx >= pal_n:
+                return -1
+            bmp_put_pal(px, x, data, pal_off, idx)
+        when bpp == 8:
+            let idx2: I32 = hub_ptr_read_u8(hub_ptr_add(row, x)) as I32
+            when idx2 >= pal_n:
+                return -1
+            bmp_put_pal(px, x, data, pal_off, idx2)
+        when bpp == 16:
+            let v: I32 = hub_ptr_read_u8(hub_ptr_add(row, x * 2)) as I32 + (hub_ptr_read_u8(hub_ptr_add(row, x * 2 + 1)) as I32) * 256
+            let r: I32 = (v >> 10) & 31
+            let g: I32 = (v >> 5) & 31
+            let bl: I32 = v & 31
+            hub_ptr_write_u8(hub_ptr_add(px, x * 3), ((r << 3) | (r >> 2)) as U8)
+            hub_ptr_write_u8(hub_ptr_add(px, x * 3 + 1), ((g << 3) | (g >> 2)) as U8)
+            hub_ptr_write_u8(hub_ptr_add(px, x * 3 + 2), ((bl << 3) | (bl >> 2)) as U8)
+        when bpp == 24:
+            hub_ptr_write_u8(hub_ptr_add(px, x * 3), hub_ptr_read_u8(hub_ptr_add(row, x * 3 + 2)))
+            hub_ptr_write_u8(hub_ptr_add(px, x * 3 + 1), hub_ptr_read_u8(hub_ptr_add(row, x * 3 + 1)))
+            hub_ptr_write_u8(hub_ptr_add(px, x * 3 + 2), hub_ptr_read_u8(hub_ptr_add(row, x * 3)))
+        when bpp == 32:
+            hub_ptr_write_u8(hub_ptr_add(px, x * 4), hub_ptr_read_u8(hub_ptr_add(row, x * 4 + 2)))
+            hub_ptr_write_u8(hub_ptr_add(px, x * 4 + 1), hub_ptr_read_u8(hub_ptr_add(row, x * 4 + 1)))
+            hub_ptr_write_u8(hub_ptr_add(px, x * 4 + 2), hub_ptr_read_u8(hub_ptr_add(row, x * 4)))
+            hub_ptr_write_u8(hub_ptr_add(px, x * 4 + 3), hub_ptr_read_u8(hub_ptr_add(row, x * 4 + 3)))
+        x = x + 1
+    return 0
+
+fn bmp_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n < 54:
+        return 0 as Ptr
+    when hub_ptr_read_u8(data) as I32 != BMP_B:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32 != BMP_M:
+        return 0 as Ptr
+    let offbits: I32 = hub_ptr_read_u32(hub_ptr_add(data, 10)) as I32
+    let dib: I32 = hub_ptr_read_u32(hub_ptr_add(data, 14)) as I32
+    when dib < 40:
+        return 0 as Ptr
+    let w: I32 = hub_ptr_read_i32(hub_ptr_add(data, 18))
+    let hraw: I32 = hub_ptr_read_i32(hub_ptr_add(data, 22))
+    let planes: I32 = hub_ptr_read_u16(hub_ptr_add(data, 26)) as I32
+    let bpp: I32 = hub_ptr_read_u16(hub_ptr_add(data, 28)) as I32
+    let comp: I32 = hub_ptr_read_u32(hub_ptr_add(data, 30)) as I32
+    when w <= 0 || hraw == 0:
+        return 0 as Ptr
+    when planes != 1:
+        return 0 as Ptr
+    when comp != 0:
+        return 0 as Ptr
+    when bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32:
+        return 0 as Ptr
+    let h: I32 = hraw
+    let topdown: I32 = 0
+    when hraw < 0:
+        h = 0 - hraw
+        topdown = 1
+    let ch: I32 = 3
+    let fmt: I32 = HUB_IMG_FMT_RGB
+    when bpp == 32:
+        ch = 4
+        fmt = HUB_IMG_FMT_RGBA
+    let need: I64 = hub_image_pixel_bytes(w, h, ch, 8)
+    when need <= 0:
+        return 0 as Ptr
+    # 调色板项数：clrUsed 优先，为 0 则满 2^bpp；文件里必须有这么多项（每项 4 字节 BGRA）
+    let pal_off: I32 = 14 + dib
+    let pal_n: I32 = 0
+    when bpp <= 8:
+        pal_n = hub_ptr_read_u32(hub_ptr_add(data, 46)) as I32
+        when pal_n == 0:
+            pal_n = 1 << bpp
+        when pal_n > (1 << bpp):
+            return 0 as Ptr
+        when (pal_off as I64) + (pal_n as I64) * 4 > (n as I64):
+            return 0 as Ptr
+    let stride: I32 = ((w * bpp + 31) / 32) * 4
+    when offbits < 0:
+        return 0 as Ptr
+    when (offbits as I64) + (stride as I64) * (h as I64) > (n as I64):
+        return 0 as Ptr
+    let img: HubImage = hub_image_create(w as U32, h as U32, ch as U8, 8 as U8, fmt as U8)
+    when img.width == 0:
+        return 0 as Ptr
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let srow: I32 = h - 1 - y
+        when topdown == 1:
+            srow = y
+        let row: Ptr = hub_ptr_add(data, offbits + srow * stride)
+        when bmp_fill_row(row, img, y, w, bpp, data, pal_off, pal_n) != 0:
+            hub_image_free(img)
+            return 0 as Ptr
+        y = y + 1
+    img.pixels.len = (w * h * ch) as U32
+    let hp: Ptr = hub_calloc(HUB_IMAGE_SIZE as U64, 1)
+    hub_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
+    return hp
+
+# ----------------------------------------------------------------
+# 二、编码：HubImage → BMP（24bpp / 32bpp，自下而上）
+# ----------------------------------------------------------------
+
+fn bmp_wu16le(s: HubSlice, v: U32):
+    slice_wbyte(s, (v & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 8) & 255 as U32) as I32)
+    return
+
+fn bmp_wu32le(s: HubSlice, v: U32):
+    slice_wbyte(s, (v & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 8) & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 16) & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 24) & 255 as U32) as I32)
+    return
+
+# 源像素（格式 f）→ 目的 BGR(A)。bpp 决定 3/4 字节
+fn bmp_enc_px(out: HubSlice, rp: Ptr, x: I32, bpp: I32, f: I32):
+    let r: I32 = 0
+    let g: I32 = 0
+    let b: I32 = 0
+    let a: I32 = 255
+    when f == HUB_IMG_FMT_GRAY:
+        g = hub_ptr_read_u8(hub_ptr_add(rp, x)) as I32
+        r = g
+        b = g
+    when f == HUB_IMG_FMT_GRAYA:
+        g = hub_ptr_read_u8(hub_ptr_add(rp, x * 2)) as I32
+        r = g
+        b = g
+        a = hub_ptr_read_u8(hub_ptr_add(rp, x * 2 + 1)) as I32
+    when f == HUB_IMG_FMT_RGB:
+        r = hub_ptr_read_u8(hub_ptr_add(rp, x * 3)) as I32
+        g = hub_ptr_read_u8(hub_ptr_add(rp, x * 3 + 1)) as I32
+        b = hub_ptr_read_u8(hub_ptr_add(rp, x * 3 + 2)) as I32
+    when f == HUB_IMG_FMT_RGBA:
+        r = hub_ptr_read_u8(hub_ptr_add(rp, x * 4)) as I32
+        g = hub_ptr_read_u8(hub_ptr_add(rp, x * 4 + 1)) as I32
+        b = hub_ptr_read_u8(hub_ptr_add(rp, x * 4 + 2)) as I32
+        a = hub_ptr_read_u8(hub_ptr_add(rp, x * 4 + 3)) as I32
+    slice_wbyte(out, b)
+    slice_wbyte(out, g)
+    slice_wbyte(out, r)
+    when bpp == 32:
+        slice_wbyte(out, a)
+    return
+
+fn bmp_encode(img: HubImage) -> HubSlice:
+    let need: I64 = hub_image_pixel_bytes(img.width as I32, img.height as I32, img.channels as I32, img.depth as I32)
+    when need <= 0:
+        return slice_create(1, 0)
+    when img.depth != 8:
+        return slice_create(1, 0)
+    let f: I32 = img.format as I32
+    when f != HUB_IMG_FMT_GRAY && f != HUB_IMG_FMT_RGB && f != HUB_IMG_FMT_GRAYA && f != HUB_IMG_FMT_RGBA:
+        return slice_create(1, 0)
+    let bpp: I32 = 24
+    when f == HUB_IMG_FMT_GRAYA || f == HUB_IMG_FMT_RGBA:
+        bpp = 32
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let stride: I32 = ((w * bpp + 31) / 32) * 4
+    let raster: I32 = stride * h
+    let out: HubSlice = slice_create(1, 54 + raster + 16)
+    slice_wbyte(out, BMP_B)
+    slice_wbyte(out, BMP_M)
+    bmp_wu32le(out, (54 + raster) as U32)
+    bmp_wu16le(out, 0 as U32)
+    bmp_wu16le(out, 0 as U32)
+    bmp_wu32le(out, 54 as U32)
+    bmp_wu32le(out, 40 as U32)
+    bmp_wu32le(out, w as U32)
+    bmp_wu32le(out, h as U32)
+    bmp_wu16le(out, 1 as U32)
+    bmp_wu16le(out, bpp as U32)
+    bmp_wu32le(out, 0 as U32)
+    bmp_wu32le(out, raster as U32)
+    bmp_wu32le(out, 2835 as U32)
+    bmp_wu32le(out, 2835 as U32)
+    bmp_wu32le(out, 0 as U32)
+    bmp_wu32le(out, 0 as U32)
+    let ch: I32 = img.channels as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let srow: I32 = h - 1 - y
+        let rp: Ptr = hub_ptr_add(img.pixels.data, srow * w * ch)
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            bmp_enc_px(out, rp, x, bpp, f)
+            x = x + 1
+        let pad: I32 = stride - w * (bpp / 8)
+        let i: I32 = 0
+        loop:
+            when i >= pad:
+                break
+            slice_wbyte(out, 0)
+            i = i + 1
+        y = y + 1
+    return out
+
+# ----------------------------------------------------------------
+# 三、挂载入口
+# ----------------------------------------------------------------
+
+fn bmp_codec() -> Codec:
+    return codec_create("bmp", "bmp", "bmp", bmp_decode, bmp_encode)
