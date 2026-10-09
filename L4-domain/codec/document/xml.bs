@@ -57,11 +57,95 @@ fn x_skip_meta():
                 continue
         return
 
-# 实体还原：&lt; &gt; &amp; 逐段拷贝
+# 数字字符 → 数值（base 取 10 或 16；非数字回 -1）
+fn x_digit_val(c: I32, base: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when base == 16 && c >= 97 && c <= 102:
+        return c - 87
+    when base == 16 && c >= 65 && c <= 70:
+        return c - 55
+    return -1
+
+# XML 1.0 Char 产生式：#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+# —— 特别挡住 #x0：它一旦写成字节，这里的 C 字符串就当场截断（与 §113 hub_bytes 同一条纪律）；
+# 代理区 #xD800-#xDFFF 会让产物不是合法 UTF-8，一并拒。
+fn x_cp_ok(cp: I32) -> I32:
+    when cp == 9 || cp == 10 || cp == 13:
+        return 1
+    when cp >= 32 && cp <= 55295:
+        return 1
+    when cp >= 57344 && cp <= 65533:
+        return 1
+    when cp >= 65536 && cp <= 1114111:
+        return 1
+    return 0
+
+# 从 s[i] 的 '&' 识别**数值**字符引用（&#DDD; / &#xHH;，x 只认小写）。
+# 回 -1 = 不是可识别引用（调用方按字面透传）；否则回 cp * 65536 + 消费字节数
+# （cp ≤ 0x10FFFF 只占 21 位，乘 65536 仍稳在 I64 内，不会与低 16 位串味）。
+fn x_scan_charref(s: Ptr, n: I32, i: I32) -> I64:
+    when i + 2 >= n:
+        return -1 as I64
+    when hub_ptr_read_u8(hub_ptr_add(s, i)) != 38:
+        return -1 as I64
+    when hub_ptr_read_u8(hub_ptr_add(s, i + 1)) != 35:
+        return -1 as I64
+    let j: I32 = i + 2
+    let base: I32 = 10
+    when hub_ptr_read_u8(hub_ptr_add(s, j)) == 120:
+        # 只认小写 'x'：XML 的 CharRef 产生式就写小写，`&#X41;` 不是引用
+        base = 16
+        j = j + 1
+    let cp: I64 = 0
+    let digits: I32 = 0
+    loop:
+        when j >= n:
+            break
+        let v: I32 = x_digit_val(hub_ptr_read_u8(hub_ptr_add(s, j)) as I32, base)
+        when v < 0:
+            break
+        # 溢出护栏：数字可以任意长，越过上界就停累加（否则能把 I64 撑爆）
+        when cp <= 1114111:
+            cp = cp * (base as I64) + (v as I64)
+        digits = digits + 1
+        j = j + 1
+    when digits == 0 || j >= n:
+        return -1 as I64
+    when hub_ptr_read_u8(hub_ptr_add(s, j)) != 59:
+        return -1 as I64
+    when x_cp_ok(cp as I32) == 0:
+        return -1 as I64
+    return cp * 65536 + ((j + 1 - i) as I64)
+
+# 码点按 UTF-8 写出（1/2/3/4 字节），回新的写位置
+fn x_put_utf8(out: Ptr, w: I32, cp: I32) -> I32:
+    when cp <= 127:
+        hub_ptr_write_u8(hub_ptr_add(out, w), cp as U8)
+        return w + 1
+    when cp <= 2047:
+        hub_ptr_write_u8(hub_ptr_add(out, w), (192 + (cp / 64)) as U8)
+        hub_ptr_write_u8(hub_ptr_add(out, w + 1), (128 + (cp % 64)) as U8)
+        return w + 2
+    when cp <= 65535:
+        hub_ptr_write_u8(hub_ptr_add(out, w), (224 + (cp / 4096)) as U8)
+        hub_ptr_write_u8(hub_ptr_add(out, w + 1), (128 + ((cp / 64) % 64)) as U8)
+        hub_ptr_write_u8(hub_ptr_add(out, w + 2), (128 + (cp % 64)) as U8)
+        return w + 3
+    hub_ptr_write_u8(hub_ptr_add(out, w), (240 + (cp / 262144)) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, w + 1), (128 + ((cp / 4096) % 64)) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, w + 2), (128 + ((cp / 64) % 64)) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, w + 3), (128 + (cp % 64)) as U8)
+    return w + 4
+
+# 实体还原：五个预定义命名实体（&lt; &gt; &amp; &quot; &apos;）+ 数值字符引用（&#DDD; / &#xHH;）。
+# 认不出的（未声明的命名实体如 &copy;、非法/越界的数值引用）**按字面透传** —— 没有 DTD 就无从
+# 展开，静默换成别的字符才是真篡改；字面保留是无损的（重编码后字符数据不变、第二次起稳定）。
 fn x_text_decode(s: Ptr, n: I32) -> Ptr:
     let out: Ptr = hub_calloc((n + 1) as U64, 1)
     let w: I32 = 0
     let i: I32 = 0
+    let cr: I64 = 0
     loop:
         when i >= n:
             break
@@ -92,6 +176,12 @@ fn x_text_decode(s: Ptr, n: I32) -> Ptr:
             w = w + 1
             i = i + 6
             continue
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 3 < n && hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 35:
+            cr = x_scan_charref(s, n, i)
+            when cr >= 0:
+                w = x_put_utf8(out, w, (cr / 65536) as I32)
+                i = i + ((cr % 65536) as I32)
+                continue
         hub_ptr_write_u8(hub_ptr_add(out, w), hub_ptr_read_u8(hub_ptr_add(s, i)))
         w = w + 1
         i = i + 1
