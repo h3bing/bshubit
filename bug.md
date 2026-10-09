@@ -11361,3 +11361,12 @@ python TLS 服务当对面，测试 CA 作锚：
 - **修复**：① 门禁补两行 `rebuild bsagent L6-app/agent/bs_agent.bs` / `rebuild bsclientgui L6-app/gui/bs_client.bs`，四件交付件全部纳入逐字节比对，`ok=5 fail=0` → **`ok=7 fail=0`**；② 头部与逐行文案里「与仓内**已提交**二进制比对」是错的——`bin/*` 在 `.gitignore` 里、**不入库**，没有 git 兜底，改成「与 `bin/` 交付件比对」并写明这一点；③ 四件全部从当前源码重建（`core.bs` 的变更 + 顺手清掉 `bsclientgui` 的 2416 字节存量漂移）；④ 换编译器之后**重跑全量门禁**，不拿旧 bshost 的绿当作新 bshost 的绿。
 - **教训**：① 引用「复现实验」之前，先证明实验**读的是哪份源码**——这里的自检就是故意弄坏一份源码看构建红不红，一行命令；② 门禁的头部措辞是承诺，实现必须逐条兑现，否则它就是 bug.md 里反复出现的「声称判据 / 实际无判据」那一类；③ 改 `core.bs` 这种所有交付件共同闭包的文件，重建是**四个**不是两个。
 - **位置**：`tests/bshost_only_rebuild.sh`、`bin/`（gitignore 的构建产物，不入库）、`bug.md`（本节）。
+
+### 118 缺口账本挂着 3 个早已收口的 BLOCKER：我改 `want`/`est_note` 却没改 `gap`，而打印与排序只读 `gap`【已修复】
+
+- **怎么撞上的**：T-NET-06 收口后要选下一片，跑 `bin/bshost plans/gap_todo.bs --run` 看队列 —— 队首是 `T-NET-01`、`T-NET-04` 两个 **BLOCKER**，读起来就是「还有两个最严重的东西没修」。逐条核对才发现：这两条的 `want` / `est_note` 早就写满了收口记录（T-NET-01 的 `want` 末尾明写「**T-NET-01 ② 至此收口**」，T-NET-04 的 `est_note` 写着「已收口（§110）」），只有 `gap` 字段还是 2026-10-01 那版原始描述。
+- **为什么一直没人红**：`gap` 是**被打印出来的那一行**（列表里 `T-NET-04 BLOCKER est=1 SMTP 两条 TLS 死路径…` 就是它），`want` / `est_note` 只有读全条目时才看得到。我更新了后两个字段，恰恰漏了被读的那一个。**与 §117 同族**：门禁头部是承诺、字段被读的那一处才是承诺 —— **只更新你写的位置、不更新被读的位置，账就在骗人**。
+- **顺手核出的另外三处**：① `T-NET-01` 写「SSE 一条路仍是裸 fd 明确拒接」是**错的**——裸 fd 只剩 `http://` 一侧，而那一侧正是该明拒的（§109 已补 `hub_sse_connect_tls`，门禁 `sse_tls` 在跑），把「守纪律的明拒」记成了「有洞」；② `T-NET-02` 写「8 个协议里只有 1 个接了 handshake」，§116 加了 redis 行后是 **9**；③ `T-NET-08` 还挂着「但 `--no-arena` 在 bshost 上完全失效」，而 T-NET-09 已修（门禁 `noarena_flag`）。另外给 `T-NET-03` 补上范围注记：这一格要的是**服务端 TLS**（证书加载 / 私钥解密 / 服务端握手状态机），`hub_rsa.bs` 判断 1 明确只做公钥面 —— 免得它继续以「照客户端抄一遍」的面貌排在队里。
+- **核对方法（供下一个人复用，不靠记忆）**：把 `gap` / `want` / `est_note` 三个字段并排读，再拿 `tests/expected/` 里的金标点名 —— **声称的收口必须能指到一张在跑的门禁**。这轮七张逐一 `ls` 过：`tls_net_con` / `jsonrpc_tls` / `net_pipe_tls` / `sse_tls` / `https_no_downgrade` / `smtp_tls` / `noarena_flag`，全在。
+- **后果要说清**：改完后**账面上没有 OPEN 的 BLOCKER**，队首变成 FAKE 族（`T-DOC-01` XML 实体只硬编码三种、`T-REN-01` media 目标是桩、`T-NET-02` handshake 槽）。这**不代表网络域做完了**，只代表账本现在说的是真话 —— 下一片选谁是独立取舍，不由这条账决定。
+- **位置**：`plans/gap_todo.bs`（T-NET-01 / 02 / 03 / 04 / 08 五条的 `gap`，及 T-NET-02 的 `probe`）、`tests/expected/gap_todo.out`（按新文本重新生成）、`bug.md`（本节）。
