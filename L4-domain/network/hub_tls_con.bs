@@ -260,3 +260,57 @@ fn hub_tls_closed(c: Ptr) -> I32:
     when v.hs == 0:
         return 1
     return hub_hs_closed(v.hs)
+# ----------------------------------------------------------------
+# TLS 读缓冲：跨记录续用（2026-10-10 收敛）
+# ----------------------------------------------------------------
+# TLS 是**记录**流：一次 `hub_tls_read` 给出的是一条记录里的明文，而上层的
+# 语义边界是**行**。两者不对齐，所以每个协议都要维护一个「记录缓冲」把没取完
+# 的字节留到下次调用 —— 否则「记录边界与行边界不一致时」会丢字节。
+#
+# 那套三元组 `{buf, len, pos}` 此前在五个协议里各写一遍 `_tls_fill`
+# （smtp/pop3/ftp/imap/redis，合计约 140 行同形逻辑；smtp 那份还内联在
+# `recv_byte_tls` 里没有独立函数）。逻辑完全相同、只有写法一倒一顺。
+#
+# **为什么收 `Ptr` + 三个偏移，而不是收一个 view**：本语言的
+# `*(p as *ViewType)` 给的是**副本**（见 bug.md §124），改动不写回堆里的原对象，
+# 且失败模式是**静默**的。所以共享函数只能经 `Ptr` 就地改。
+#
+# **为什么不统一那五个 conn 的布局**：三元组的偏移在五个 conn 里只分三组
+# （smtp/pop3 = 88/96/100，ftp/imap = 96/104/108，redis = 64/72/76），
+# 硬编码这三元组的地方有 67 处。统一布局要连带改那 67 处与各处 `*_CONN_SIZE`，
+# 收益只是「少传三个参数」，不值。故**各 conn 布局一律不动**，偏移由调用方
+# 以常量传入。
+
+const TLSBUF_CAP: I32 = 4096
+
+# 缓冲未取完则直接返回 true；否则向 tls 要一条记录，失败回 false。
+# 首次调用顺带把缓冲分配出来并把 len/pos 清零。
+fn net_tlsbuf_fill(c: Ptr, ob: I32, ol: I32, op: I32, tls: Ptr, cap: I32) -> Bool:
+    when cap < 1:
+        cap = TLSBUF_CAP
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(c, ob))
+    when rbuf == null:
+        rbuf = ptr_alloc(cap as U64)
+        when rbuf == null:
+            return false
+        ptr_write_ptr(ptr_add(c, ob), rbuf)
+        ptr_write_i32(ptr_add(c, ol), 0)
+        ptr_write_i32(ptr_add(c, op), 0)
+    when ptr_read_i32(ptr_add(c, op)) < ptr_read_i32(ptr_add(c, ol)):
+        return true
+    let got: I32 = hub_tls_read(tls, rbuf, cap)
+    when got <= 0:
+        return false
+    ptr_write_i32(ptr_add(c, ol), got)
+    ptr_write_i32(ptr_add(c, op), 0)
+    return true
+
+# 取一个字节（跨调用续用）；-1 = 断流/不可读。
+fn net_tlsbuf_getc(c: Ptr, ob: I32, ol: I32, op: I32, tls: Ptr, cap: I32) -> I32:
+    when net_tlsbuf_fill(c, ob, ol, op, tls, cap) == false:
+        return -1
+    let rbuf: Ptr = ptr_read_ptr(ptr_add(c, ob))
+    let rpos: I32 = ptr_read_i32(ptr_add(c, op))
+    let b: I32 = ptr_read_u8(ptr_add(rbuf, rpos)) as I32
+    ptr_write_i32(ptr_add(c, op), rpos + 1)
+    return b
