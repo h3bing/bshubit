@@ -1,0 +1,680 @@
+# ================================================================
+# @title: TIFF 解码器（Classic IFD，1/8 位，条状存储）
+# @layer: codec/image
+# @category: codec
+# @description: TIFF ↔ HubImage。账本 T-IMG-04 里 JPEG 与 TIFF 的 **TIFF 这一半**：
+#   Classic TIFF（II/MM 双字节序，magic 42），解析首联 IFD，**条状（strip）存储**。
+#   在册组合（按「常用」收口）：
+#     · 位深 1（二值，仅灰）与 8（每样本同深）；样本数 spp=1 或 3，按 Photometric 校型
+#     · 压缩 1（无）· 5（LZW，**MSB 先出**，CLEAR=256/EOI=257，9 位起涨到 12）
+#       · 8（Deflate，RFC1950 zlib，复用 hub_zlib_inflate）· 32773（PackBits RLE）
+#     · Photometric 0（WhiteIsZero，8 位取反/二值对调）· 1（BlackIsZero）
+#       · 2（RGB，chunky 交错）· 3（调色板，ColorMap 按平面前后 3×2^bits 项，值取高 8 位）
+#     · Predictor 1（无）或 2（水平差分复原，仅 8 位）
+#   **明拒**（回 0 而不是拼错图）：非 II/MM、magic ≠ 42（含 **BigTIFF magic=43**）、
+#   W/H 非正或超 HUB_IMAGE_MAX、位深非 1/8、样本位深不全相等、1 位配 spp≠1、
+#   photo 非要害值、调色板缺 ColorMap 或项数≠3×256、压缩不在册、PlanarConfig≠1（**planar
+#   未收**）、Predictor∉{1,2}、SampleFormat≠1、**有 TileWidth（分块未收）**、无 StripOffsets/
+#   StripByteCounts、光栅（条偏移/长度）越出文件、解压字节数≠应有（含 LZW 坏码/截断）、
+#   条数不足铺不满整张。**未收**（诚实记名）：BigTIFF、分块（tiles）、PlanarConfig=2、
+#   CCITT 传真压缩、多 IFD 链（只看首联）、16 位样本、Float/CMYK/YCbCr 的 photo、
+#   ExtraSamples/alpha、多页 TIFF、TIFF 编码（`tiff_encode` 回空切片）。
+#   **仓库首个 MSB 先出的 LZW 解码器**（gif.bs 是 LSB 先出，两者位序不相容）。
+# @related: L4-domain/codec/image/gif.bs, L4-domain/codec/image/bmp.bs, L1-base/hub_deflate.bs, L4-domain/media/hub_image.bs
+# @ai_keywords: TIFF, IFD, LZW, PackBits, Deflate, 调色板, 大端, 小端, 解码, codec
+# @usage: codec_register(tiff_codec()) 后 codec_decode("tiff", data, n) 返回 HubImage
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_deflate.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const T_M_II = 73       # 'I'
+const T_M_MM = 77       # 'M'
+const T_MAGIC = 42
+
+# 标签号
+const T_W      = 256
+const T_H      = 257
+const T_BPS    = 258
+const T_COMP   = 259
+const T_PHOTO  = 262
+const T_SOFF   = 273
+const T_SPP    = 277
+const T_RPR    = 278
+const T_SCNT   = 279
+const T_PLANAR = 284
+const T_PRED   = 317
+const T_CMAP   = 320
+const T_TILEW  = 322
+const T_SFMT   = 339
+
+# 压缩值
+const T_C_NONE = 1
+const T_C_LZW  = 5
+const T_C_DEF  = 8
+const T_C_PB   = 32773
+
+# Photometric
+const T_P_WIZ  = 0
+const T_P_BIZ  = 1
+const T_P_RGB  = 2
+const T_P_PAL  = 3
+
+const T_LZW_CLEAR = 256
+const T_LZW_EOI   = 257
+const T_LZW_MAX   = 4096
+
+# ----------------------------------------------------------------
+# 一、字节序相关的 16/32 位读取
+# ----------------------------------------------------------------
+
+fn t_u16(p: Ptr, be: I32) -> U32:
+    let a: I32 = hub_ptr_read_u8(p) as I32
+    let b: I32 = hub_ptr_read_u8(hub_ptr_add(p, 1)) as I32
+    when be == 1:
+        return (((a << 8) | b) as U32)
+    return (((b << 8) | a) as U32)
+
+fn t_u32(p: Ptr, be: I32) -> U32:
+    let a: I32 = hub_ptr_read_u8(p) as I32
+    let b: I32 = hub_ptr_read_u8(hub_ptr_add(p, 1)) as I32
+    let c: I32 = hub_ptr_read_u8(hub_ptr_add(p, 2)) as I32
+    let d: I32 = hub_ptr_read_u8(hub_ptr_add(p, 3)) as I32
+    when be == 1:
+        return (((a as U32) << 24) | ((b as U32) << 16) | ((c as U32) << 8) | (d as U32))
+    return (((d as U32) << 24) | ((c as U32) << 16) | ((b as U32) << 8) | (a as U32))
+
+# ----------------------------------------------------------------
+# 二、IFD 扫描：找一个标签的入口；类型/个数/值的字段访问
+# ----------------------------------------------------------------
+
+fn t_etype(e: Ptr, be: I32) -> I32:
+    return t_u16(hub_ptr_add(e, 2), be) as I32
+
+fn t_ecnt(e: Ptr, be: I32) -> I32:
+    return t_u32(hub_ptr_add(e, 4), be) as I32
+
+fn t_eval(e: Ptr, be: I32) -> I32:
+    return t_u32(hub_ptr_add(e, 8), be) as I32
+
+fn t_find(data: Ptr, n: I32, be: I32, ifd: I32, tag: I32) -> Ptr:
+    when ifd + 2 > n:
+        return 0 as Ptr
+    let cnt: I32 = t_u16(hub_ptr_add(data, ifd), be) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return 0 as Ptr
+        when ifd + 2 + i * 12 + 12 > n:
+            return 0 as Ptr
+        let e: Ptr = hub_ptr_add(data, ifd + 2 + i * 12)
+        when t_u16(e, be) as I32 == tag:
+            return e
+        i = i + 1
+    return 0 as Ptr
+
+# 值是否内联在 4 字节 value 字段里（类型尺寸 × 个数 ≤ 4）
+fn t_ins(typ: I32, cnt: I32) -> I32:
+    let sz: I32 = 1
+    when typ == 3:
+        sz = 2
+    when typ == 4:
+        sz = 4
+    when cnt * sz <= 4:
+        return 1
+    return 0
+
+# 单个标量（SHORT/LONG、cnt==1、必须内联）；-1 = 形状不对
+fn t_sv(e: Ptr, be: I32) -> I32:
+    let typ: I32 = t_etype(e, be)
+    let cnt: I32 = t_ecnt(e, be)
+    when typ != 3 && typ != 4:
+        return -1
+    when cnt != 1:
+        return -1
+    when typ == 4:
+        return t_u32(hub_ptr_add(e, 8), be) as I32
+    return t_u16(hub_ptr_add(e, 8), be) as I32
+
+# 第 i 个值（内联或按偏移取，SHORT/LONG）；越界回 -1
+fn t_gv(data: Ptr, n: I32, be: I32, e: Ptr, i: I32) -> I32:
+    let typ: I32 = t_etype(e, be)
+    let cnt: I32 = t_ecnt(e, be)
+    when i < 0 || i >= cnt:
+        return -1
+    when t_ins(typ, cnt) == 1:
+        when typ == 4:
+            return t_u32(hub_ptr_add(e, 8 + i * 4), be) as I32
+        return t_u16(hub_ptr_add(e, 8 + i * 2), be) as I32
+    let off: I32 = t_u32(hub_ptr_add(e, 8), be) as I32
+    when off < 0:
+        return -1
+    when typ == 4:
+        when off + i * 4 + 4 > n:
+            return -1
+        return t_u32(hub_ptr_add(data, off + i * 4), be) as I32
+    when typ == 3:
+        when off + i * 2 + 2 > n:
+            return -1
+        return t_u16(hub_ptr_add(data, off + i * 2), be) as I32
+    return -1
+
+# ----------------------------------------------------------------
+# 三、PackBits（压缩 32773）
+# ----------------------------------------------------------------
+
+fn t_packbits(src: Ptr, slen: I32, dst: Ptr, dcap: I32) -> I32:
+    let sp: I32 = 0
+    let dp: I32 = 0
+    loop:
+        when sp >= slen:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(src, sp)) as I32
+        sp = sp + 1
+        when c < 128:
+            let k: I32 = c + 1
+            when sp + k > slen || dp + k > dcap:
+                return -1
+            let j: I32 = 0
+            loop:
+                when j >= k:
+                    break
+                hub_ptr_write_u8(hub_ptr_add(dst, dp), hub_ptr_read_u8(hub_ptr_add(src, sp)))
+                dp = dp + 1
+                sp = sp + 1
+                j = j + 1
+        else when c > 128:
+            let k: I32 = 257 - c
+            when sp >= slen || dp + k > dcap:
+                return -1
+            let v: I32 = hub_ptr_read_u8(hub_ptr_add(src, sp)) as I32
+            sp = sp + 1
+            let j: I32 = 0
+            loop:
+                when j >= k:
+                    break
+                hub_ptr_write_u8(hub_ptr_add(dst, dp), v as U8)
+                dp = dp + 1
+                j = j + 1
+        else:
+            let x: I32 = 0
+            sp = sp + x
+    return dp
+
+# ----------------------------------------------------------------
+# 四、LZW（压缩 5）：MSB 先出，CLEAR=256 / EOI=257 / 9 位起
+# ----------------------------------------------------------------
+
+# 从位位置读 csize 位（TIFF 是 MSB 先出：高位在前）。越界回 -1。
+fn t_read_code(src: Ptr, slen: I32, bp: Ptr, csize: I32) -> I32:
+    let b0: I32 = ptr_read_i32(bp)
+    let v: I32 = 0
+    let got: I32 = 0
+    loop:
+        when got >= csize:
+            break
+        let bit: I32 = b0 + got
+        let idx: I32 = bit / 8
+        when idx >= slen:
+            return -1
+        let byte: I32 = hub_ptr_read_u8(hub_ptr_add(src, idx)) as I32
+        let sh: I32 = 7 - (bit - idx * 8)
+        let bv: I32 = (byte >> sh) & 1
+        v = (v << 1) | bv
+        got = got + 1
+    ptr_write_i32(bp, b0 + csize)
+    return v
+
+# 把码的索引序列正序写进 dst 的 *posc 处（tmp 是 4096 字节反向栈）。回 0 / -1。
+fn t_emit(cur: I32, prefix: Ptr, suffix: Ptr, tmp: Ptr, dst: Ptr, posc: Ptr, cap: I32) -> I32:
+    let n: I32 = 0
+    let c: I32 = cur
+    loop:
+        when c < 0:
+            break
+        when c >= T_LZW_MAX || n >= T_LZW_MAX:
+            return -1
+        hub_ptr_write_u8(hub_ptr_add(tmp, n), hub_ptr_read_u8(hub_ptr_add(suffix, c)))
+        n = n + 1
+        c = ptr_read_i32(hub_ptr_add(prefix, c * 4))
+    let pos: I32 = ptr_read_i32(posc)
+    let i: I32 = n - 1
+    loop:
+        when i < 0:
+            break
+        when pos >= cap:
+            return -1
+        hub_ptr_write_u8(hub_ptr_add(dst, pos), hub_ptr_read_u8(hub_ptr_add(tmp, i)))
+        pos = pos + 1
+        i = i - 1
+    ptr_write_i32(posc, pos)
+    return 0
+
+# 一个码的序列的首符号（沿 prefix 走到根）
+fn t_first(code: I32, prefix: Ptr, suffix: Ptr) -> I32:
+    let c: I32 = code
+    let guard: I32 = 0
+    loop:
+        when c < 0 || guard >= T_LZW_MAX:
+            return -1
+        let p: I32 = ptr_read_i32(hub_ptr_add(prefix, c * 4))
+        when p < 0:
+            return hub_ptr_read_u8(hub_ptr_add(suffix, c)) as I32
+        c = p
+        guard = guard + 1
+    return -1
+
+# 解 TIFF LZW 码流 → dst（长度恰为 dcap）。回 0 成功 / -1（含长度不齐）。
+fn t_lzw(src: Ptr, slen: I32, dst: Ptr, dcap: I32) -> I32:
+    let prefix: Ptr = hub_calloc(T_LZW_MAX as U64, 4)
+    let suffix: Ptr = hub_calloc(T_LZW_MAX as U64, 1)
+    let tmp: Ptr = hub_calloc(T_LZW_MAX as U64, 1)
+    let i: I32 = 0
+    loop:
+        when i >= 256:
+            break
+        ptr_write_i32(hub_ptr_add(prefix, i * 4), -1)
+        hub_ptr_write_u8(hub_ptr_add(suffix, i), i as U8)
+        i = i + 1
+    let bp: Ptr = hub_calloc(4, 1)
+    let posc: Ptr = hub_calloc(4, 1)
+    ptr_write_i32(bp, 0)
+    ptr_write_i32(posc, 0)
+    let next: I32 = T_LZW_CLEAR + 2
+    let csize: I32 = 9
+    let prev: I32 = -1
+    let ok: I32 = 1
+    loop:
+        when ok == 0:
+            break
+        let code: I32 = t_read_code(src, slen, bp, csize)
+        when code < 0:
+            ok = 0
+            break
+        when code == T_LZW_CLEAR:
+            next = T_LZW_CLEAR + 2
+            csize = 9
+            prev = -1
+            continue
+        when code == T_LZW_EOI:
+            break
+        when prev < 0:
+            when code >= T_LZW_CLEAR:
+                ok = 0
+                break
+            when ptr_read_i32(posc) >= dcap:
+                ok = 0
+                break
+            hub_ptr_write_u8(hub_ptr_add(dst, ptr_read_i32(posc)), code as U8)
+            ptr_write_i32(posc, ptr_read_i32(posc) + 1)
+        else:
+            let firstsym: I32 = 0
+            when code < next:
+                firstsym = t_first(code, prefix, suffix)
+                when firstsym < 0:
+                    ok = 0
+                    break
+                when t_emit(code, prefix, suffix, tmp, dst, posc, dcap) != 0:
+                    ok = 0
+                    break
+            else when code == next:
+                firstsym = t_first(prev, prefix, suffix)
+                when firstsym < 0:
+                    ok = 0
+                    break
+                when t_emit(prev, prefix, suffix, tmp, dst, posc, dcap) != 0:
+                    ok = 0
+                    break
+                when ptr_read_i32(posc) >= dcap:
+                    ok = 0
+                    break
+                hub_ptr_write_u8(hub_ptr_add(dst, ptr_read_i32(posc)), firstsym as U8)
+                ptr_write_i32(posc, ptr_read_i32(posc) + 1)
+            else:
+                ok = 0
+                break
+            when ok == 1 && next < T_LZW_MAX:
+                ptr_write_i32(hub_ptr_add(prefix, next * 4), prev)
+                hub_ptr_write_u8(hub_ptr_add(suffix, next), firstsym as U8)
+                next = next + 1
+                when next == (1 << csize) - 1 && csize < 12:
+                    csize = csize + 1
+        prev = code
+    let out: I32 = 0
+    when ok == 0 || ptr_read_i32(posc) != dcap:
+        out = -1
+    hub_free(prefix)
+    hub_free(suffix)
+    hub_free(tmp)
+    hub_free(bp)
+    hub_free(posc)
+    return out
+
+# ----------------------------------------------------------------
+# 五、Predictor=2 水平差分复原（仅 8 位；对每条 strip 的解压缓冲就地做）
+# ----------------------------------------------------------------
+
+fn t_undiff(buf: Ptr, len: I32, spp: I32, rowb: I32):
+    let y: I32 = 0
+    loop:
+        when y * rowb >= len:
+            break
+        let row: Ptr = hub_ptr_add(buf, y * rowb)
+        let i: I32 = spp
+        loop:
+            when i >= rowb:
+                break
+            let v: I32 = hub_ptr_read_u8(hub_ptr_add(row, i)) as I32
+            let p: I32 = hub_ptr_read_u8(hub_ptr_add(row, i - spp)) as I32
+            hub_ptr_write_u8(hub_ptr_add(row, i), ((v + p) & 255) as U8)
+            i = i + 1
+        y = y + 1
+    return
+
+# ----------------------------------------------------------------
+# 六、条带 → 像素落图
+# ----------------------------------------------------------------
+
+# 一条 strip 解压后的光栅（src）写到图像像素区 dst（从行 y0 起 rows 行）。
+# 8 位按 photo 映射（RGB/灰/取反/调色板），1 位仅二值。
+fn t_plane(src: Ptr, dst: Ptr, w: I32, rows: I32, y0: I32, bits: I32, photo: I32, spp: I32, cm: Ptr, cmo: I32, be: I32) -> I32:
+    let sr: I32 = 0
+    when bits == 8:
+        sr = w * spp
+    else:
+        sr = (w + 7) / 8
+    let y: I32 = 0
+    loop:
+        when y >= rows:
+            break
+        let row: Ptr = hub_ptr_add(src, y * sr)
+        when photo == T_P_RGB:
+            let x: I32 = 0
+            loop:
+                when x >= w:
+                    break
+                let p: Ptr = hub_ptr_add(dst, (y0 + y) * w * 3 + x * 3)
+                hub_ptr_write_u8(p, hub_ptr_read_u8(hub_ptr_add(row, x * 3)))
+                hub_ptr_write_u8(hub_ptr_add(p, 1), hub_ptr_read_u8(hub_ptr_add(row, x * 3 + 1)))
+                hub_ptr_write_u8(hub_ptr_add(p, 2), hub_ptr_read_u8(hub_ptr_add(row, x * 3 + 2)))
+                x = x + 1
+        else when photo == T_P_BIZ:
+            when bits == 8:
+                let x: I32 = 0
+                loop:
+                    when x >= w:
+                        break
+                    hub_ptr_write_u8(hub_ptr_add(dst, (y0 + y) * w + x), hub_ptr_read_u8(hub_ptr_add(row, x)))
+                    x = x + 1
+            else:
+                let x: I32 = 0
+                loop:
+                    when x >= w:
+                        break
+                    let b: I32 = hub_ptr_read_u8(hub_ptr_add(row, x / 8)) as I32
+                    let bit: I32 = (b >> (7 - x % 8)) & 1
+                    let v: I32 = 0
+                    when bit == 1:
+                        v = 255
+                    hub_ptr_write_u8(hub_ptr_add(dst, (y0 + y) * w + x), v as U8)
+                    x = x + 1
+        else when photo == T_P_WIZ:
+            when bits == 8:
+                let x: I32 = 0
+                loop:
+                    when x >= w:
+                        break
+                    let v: I32 = hub_ptr_read_u8(hub_ptr_add(row, x)) as I32
+                    hub_ptr_write_u8(hub_ptr_add(dst, (y0 + y) * w + x), ((255 - v) & 255) as U8)
+                    x = x + 1
+            else:
+                let x: I32 = 0
+                loop:
+                    when x >= w:
+                        break
+                    let b: I32 = hub_ptr_read_u8(hub_ptr_add(row, x / 8)) as I32
+                    let bit: I32 = (b >> (7 - x % 8)) & 1
+                    let v: I32 = 255
+                    when bit == 1:
+                        v = 0
+                    hub_ptr_write_u8(hub_ptr_add(dst, (y0 + y) * w + x), v as U8)
+                    x = x + 1
+        else:
+            let x: I32 = 0
+            loop:
+                when x >= w:
+                    break
+                let b: I32 = hub_ptr_read_u8(hub_ptr_add(row, x)) as I32
+                when b < 0 || b >= 256:
+                    return -1
+                let r2: I32 = (t_u16(hub_ptr_add(cm, cmo + b * 2), be) as I32) >> 8
+                let g2: I32 = (t_u16(hub_ptr_add(cm, cmo + 256 * 2 + b * 2), be) as I32) >> 8
+                let bl: I32 = (t_u16(hub_ptr_add(cm, cmo + 512 * 2 + b * 2), be) as I32) >> 8
+                let p: Ptr = hub_ptr_add(dst, (y0 + y) * w * 3 + x * 3)
+                hub_ptr_write_u8(p, r2 as U8)
+                hub_ptr_write_u8(hub_ptr_add(p, 1), g2 as U8)
+                hub_ptr_write_u8(hub_ptr_add(p, 2), bl as U8)
+                x = x + 1
+        y = y + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 七、解码主流程
+# ----------------------------------------------------------------
+
+fn tiff_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0:
+        return 0 as Ptr
+    when n < 8:
+        return 0 as Ptr
+    let b0: I32 = hub_ptr_read_u8(data) as I32
+    let b1: I32 = hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32
+    let be: I32 = 0
+    when b0 == T_M_II && b1 == T_M_II:
+        be = 0
+    else when b0 == T_M_MM && b1 == T_M_MM:
+        be = 1
+    else:
+        return 0 as Ptr
+    when t_u16(hub_ptr_add(data, 2), be) != T_MAGIC:
+        return 0 as Ptr
+    let ifd: I32 = t_u32(hub_ptr_add(data, 4), be) as I32
+    when ifd < 8 || ifd + 2 > n:
+        return 0 as Ptr
+    # ---- 尺寸 ----
+    let we: Ptr = t_find(data, n, be, ifd, T_W)
+    let he: Ptr = t_find(data, n, be, ifd, T_H)
+    when we == 0 || he == 0:
+        return 0 as Ptr
+    let w: I32 = t_sv(we, be)
+    let h: I32 = t_sv(he, be)
+    when w <= 0 || h <= 0:
+        return 0 as Ptr
+    # ---- 必须条状；分块明拒 ----
+    when t_find(data, n, be, ifd, T_TILEW) != 0:
+        return 0 as Ptr
+    # ---- 样本 ----
+    let spp_e: Ptr = t_find(data, n, be, ifd, T_SPP)
+    let spp: I32 = 1
+    when spp_e != 0:
+        spp = t_sv(spp_e, be)
+        when spp < 1:
+            return 0 as Ptr
+    let bps_e: Ptr = t_find(data, n, be, ifd, T_BPS)
+    # BitsPerSample 缺省按规格是 1（每样本 1 位）
+    let bits: I32 = 1
+    when bps_e != 0:
+        bits = t_gv(data, n, be, bps_e, 0)
+        when bits < 0:
+            return 0 as Ptr
+        let s: I32 = 0
+        loop:
+            when s >= spp:
+                break
+            let sb: I32 = t_gv(data, n, be, bps_e, s)
+            when sb != bits:
+                return 0 as Ptr
+            s = s + 1
+    when bits != 8 && bits != 1:
+        return 0 as Ptr
+    when bits == 1 && spp != 1:
+        return 0 as Ptr
+    # ---- Photometric + 型检 ----
+    let ph_e: Ptr = t_find(data, n, be, ifd, T_PHOTO)
+    let photo: I32 = T_P_BIZ
+    when ph_e != 0:
+        photo = t_sv(ph_e, be)
+    when photo == T_P_RGB:
+        when spp != 3:
+            return 0 as Ptr
+    else when photo == T_P_BIZ || photo == T_P_WIZ:
+        when spp != 1:
+            return 0 as Ptr
+    else when photo == T_P_PAL:
+        when bits != 8 || spp != 1:
+            return 0 as Ptr
+    else:
+        return 0 as Ptr
+    # ---- 压缩 / 平面 / 预测 / 样本格式 ----
+    let comp_e: Ptr = t_find(data, n, be, ifd, T_COMP)
+    let comp: I32 = T_C_NONE
+    when comp_e != 0:
+        comp = t_sv(comp_e, be)
+    when comp != T_C_NONE && comp != T_C_LZW && comp != T_C_DEF && comp != T_C_PB:
+        return 0 as Ptr
+    let pl_e: Ptr = t_find(data, n, be, ifd, T_PLANAR)
+    when pl_e != 0:
+        when t_sv(pl_e, be) != 1:
+            return 0 as Ptr
+    let pr_e: Ptr = t_find(data, n, be, ifd, T_PRED)
+    let pred: I32 = 1
+    when pr_e != 0:
+        pred = t_sv(pr_e, be)
+    when pred != 1 && pred != 2:
+        return 0 as Ptr
+    when bits == 1 && pred != 1:
+        return 0 as Ptr
+    let sf_e: Ptr = t_find(data, n, be, ifd, T_SFMT)
+    when sf_e != 0:
+        when t_sv(sf_e, be) != 1:
+            return 0 as Ptr
+    # ---- 调色板（photo=3）----
+    let cm: Ptr = 0 as Ptr
+    let cmo: I32 = 0
+    when photo == T_P_PAL:
+        let cm_e: Ptr = t_find(data, n, be, ifd, T_CMAP)
+        when cm_e == 0:
+            return 0 as Ptr
+        when t_etype(cm_e, be) != 3 || t_ecnt(cm_e, be) != 768:
+            return 0 as Ptr
+        cmo = t_eval(cm_e, be)
+        when cmo < 0 || cmo + 1536 > n:
+            return 0 as Ptr
+        cm = data
+    # ---- 条带 ----
+    let so_e: Ptr = t_find(data, n, be, ifd, T_SOFF)
+    let sc_e: Ptr = t_find(data, n, be, ifd, T_SCNT)
+    when so_e == 0 || sc_e == 0:
+        return 0 as Ptr
+    when t_ecnt(so_e, be) != t_ecnt(sc_e, be):
+        return 0 as Ptr
+    let rp_e: Ptr = t_find(data, n, be, ifd, T_RPR)
+    let rpr: I32 = h
+    when rp_e != 0:
+        rpr = t_sv(rp_e, be)
+        when rpr <= 0:
+            return 0 as Ptr
+    when rpr > h:
+        rpr = h
+    let outch: I32 = 1
+    let fmt: I32 = HUB_IMG_FMT_GRAY
+    when photo == T_P_RGB:
+        outch = 3
+        fmt = HUB_IMG_FMT_RGB
+    when photo == T_P_PAL:
+        outch = 3
+        fmt = HUB_IMG_FMT_RGB
+    let sr: I32 = 0
+    when bits == 8:
+        sr = w * spp
+    else:
+        sr = (w + 7) / 8
+    let img: HubImage = hub_image_create(w as U32, h as U32, outch as U8, 8 as U8, fmt as U8)
+    when img.width == 0:
+        return 0 as Ptr
+    let nstrips: I32 = t_ecnt(so_e, be)
+    let s2: I32 = 0
+    let covered: I32 = 0
+    loop:
+        when s2 >= nstrips:
+            break
+        let y0: I32 = s2 * rpr
+        when y0 >= h:
+            break
+        let rows: I32 = rpr
+        when h - y0 < rows:
+            rows = h - y0
+        let soff: I32 = t_gv(data, n, be, so_e, s2)
+        let scnt: I32 = t_gv(data, n, be, sc_e, s2)
+        when soff < 0 || scnt < 0:
+            hub_image_free(img)
+            return 0 as Ptr
+        when soff + scnt > n:
+            hub_image_free(img)
+            return 0 as Ptr
+        let dlen: I32 = rows * sr
+        when dlen <= 0:
+            hub_image_free(img)
+            return 0 as Ptr
+        let db: Ptr = ptr_calloc(1, (dlen as U64) + 1)
+        let got: I32 = -1
+        when comp == T_C_NONE:
+            hub_memcpy(db, hub_ptr_add(data, soff), scnt as U64)
+            got = scnt
+        else when comp == T_C_PB:
+            got = t_packbits(hub_ptr_add(data, soff), scnt, db, dlen)
+        else when comp == T_C_LZW:
+            got = -1
+            when t_lzw(hub_ptr_add(data, soff), scnt, db, dlen) == 0:
+                got = dlen
+        else:
+            got = hub_zlib_inflate(hub_ptr_add(data, soff), scnt, db, dlen)
+        when got != dlen:
+            hub_free(db)
+            hub_image_free(img)
+            return 0 as Ptr
+        when pred == 2:
+            t_undiff(db, dlen, spp, sr)
+        when t_plane(db, img.pixels.data, w, rows, y0, bits, photo, spp, cm, cmo, be) != 0:
+            hub_free(db)
+            hub_image_free(img)
+            return 0 as Ptr
+        hub_free(db)
+        covered = covered + rows
+        s2 = s2 + 1
+    when covered != h:
+        hub_image_free(img)
+        return 0 as Ptr
+    img.pixels.len = (w * h * outch) as U32
+    let hp: Ptr = hub_calloc(HUB_IMAGE_SIZE as U64, 1)
+    hub_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
+    return hp
+
+# ----------------------------------------------------------------
+# 八、编码：TIFF 未收，明拒（回空切片）
+# ----------------------------------------------------------------
+
+fn tiff_encode(img: HubImage) -> HubSlice:
+    return slice_create(0, 0)
+
+# ----------------------------------------------------------------
+# 九、挂载入口
+# ----------------------------------------------------------------
+
+fn tiff_codec() -> Codec:
+    return codec_create("tiff", "tiff", "tiff", tiff_decode, tiff_encode)
