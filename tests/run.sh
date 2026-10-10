@@ -2,6 +2,16 @@
 # Tests runner for ByteStream compiler (bshost).
 # Each test: tests/cases/<name>.bs  ->  expected stdout in tests/expected/<name>.out
 #   --args "..."                    ->  extra CLI args to the compiler (e.g. "--check")
+#
+# 2026-10-10：发现范围从 `tests/cases/` **扩到 `tests/L1/` `tests/L2/` `tests/L3/`**。
+# 理由不是「顺手」，是一条硬账：`tests/L1|L2|L3/` 下 25 个单元件**只印读数、不自断言**，
+# 它们的回归网**只能是金标**；而在此之前 run.sh 只扫 `tests/cases/`，于是这 25 件
+# **一次也没被跑过** —— 正是 bug.md §4565 说的「**没有考卷的层不是干净的层，只是没人去看**」，
+# 同一族还有 §5202（test_text 是「休眠证人」）与 §9386（`test_tree.bs` `--check` 零诊断、
+# `--run` 直接 SIGSEGV，当时无人跑所以无人知）。
+# 这一层正是「把 L4-L6 往 L1-L3 数据结构上收敛」的地基，地基自己没网就不能先动上层。
+# 三个目录的文件名与 `tests/cases/` 无撞名（`test_*.bs` 那一族只在 L1/L2/L3 下出现），
+# 故金标仍统一放 `tests/expected/<name>.out`，下面的判据与跳过逻辑一字未改。
 # Usage: bash tests/run.sh [filter]
 set -u
 BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 引导器做差分
@@ -18,7 +28,7 @@ CASE_TIMEOUT=${CASE_TIMEOUT:-120}
 cd "$(dirname "$0")/.." || exit 1
 PASS=0; FAIL=0; FAILED=(); SKIPPED=()
 filter="${1:-}"
-for src in tests/cases/*.bs; do
+for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs; do
   name=$(basename "$src" .bs)
   if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]]; then continue; fi
   expected="tests/expected/$name.out"
