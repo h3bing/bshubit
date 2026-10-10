@@ -11542,3 +11542,77 @@ python TLS 服务当对面，测试 CA 作锚：
   | `lp_jesc` 与 `fmt` 出现分歧 | exit 14 —— 证明 `same.eq` 抓得住「改一份忘一份」 |
   | L2 包装的 `c<32` 分支失效（**两份同时坏**） | exit 12 —— 证明不是只有互相比对才有网 |
 - **门禁**：`run.sh json_escape` PASS；`hub_fmt_flow`（3b 档见 §126）PASS；`bshost_fixed_point` ok=5 fail=0（真跑了 `bs_host.bs` 与 `bs_lsp.bs` 的自举编译与 LSP JSON-RPC 往返）。
+
+### 128 收敛 itoa 时读出的真 bug：JSON-RPC 负 id 只剩最后一位（连负号都没了）—— `-123` 序列化成 `3`（2026-10-10）
+
+- **怎么发现的**：不是测试报出来的，是**为「收敛 itoa」逐字读那 9 处实现**时看出来的。先写了门禁（红），再换实现（绿）。
+- **实测（迁移前，一次性探针，已删）**：
+  ```
+  id=1    → {"jsonrpc":"2.0","method":"m","params":,"id":1}     ✓
+  id=42   → {...,"id":42}                                       ✓
+  id=-123 → {"jsonrpc":"2.0","method":"m","params":,"id":3}      ✗ 应为 -123
+  id=-5   → {"jsonrpc":"2.0","method":"m","params":,"id":5}      ✗ 连负号都没了
+  ```
+- **根因（逐行推演，与实测吻合）**：`hub_jsonrpc_serialize_req` 的 id 分支（`hub_jsonrpc.bs:107-131`）原是手写 itoa：
+  ```
+  let digits: I32 = 0
+  when val == 0: digits = 1
+  let tmp: I64 = val
+  loop:
+      when tmp <= 0: break        # ← tmp 为负 → 一进循环就退出
+      tmp = tmp / 10
+      digits = digits + 1
+  when id < 0:
+      ptr_write_u8(id_str, 45)    # ← '-' 写在 [0]
+      val = -val
+      digits = digits + 1         # ← 此时 digits 只从 0/1 变成 1，长度算错
+  let pos2: I32 = digits - 1     # ← -123 时 pos2 = 0
+  loop:                           #    于是第一位数字被写到 [0]，**把 '-' 覆盖掉**
+      ptr_write_u8(ptr_add(id_str, pos2 as I32), ...)
+  ```
+  数位循环的 `when tmp <= 0: break` 在负数上立刻退出 → `digits` 停在 1 → `pos2 = 0` → 数字**正好落在 '-' 那一格**，符号被抹掉，且高位数字全部没写。
+- **这不是「非法输入的兜底」**：JSON-RPC 2.0 的 `id` 是 `String | Number | NULL`，**负 Number 在规范内**。所以任何用负 id 做请求关联的客户端，收到对端的响应匹配会直接错位。
+- **修法**：那一段换成 `fmt_itoa_alloc(id)`（其底层 `fmt_write_int` 先在 `dst[0]` 写 `-`、再从 `dst[n-1]` 往前填数字，正负都对）。顺带把同文件另两处 Content-Length 的手写 itoa（`hub_jsonrpc.bs:159` 与 `:321`，两处**逐字符相同**）也一并换成同一包装。
+- **门禁**：`tests/cases/jsonrpc_tls.bs` 加 4 条 —— `jr.id.neg123` / `jr.id.neg5` / `jr.id.zero` / `jr.id.pos42`，`TO_UNITS` 6→10。
+  - **`jr.id.zero` 是写这一卷时才发现的一条设计取舍**：`hub_jsonrpc_new_request` 里 `ptr_write_bool(req+32, id == 0)`，即 **id=0 被当作通知**（`hub_jsonrpc_newnotif` 就是这么调的），序列化**不含 id 字段**。JSON-RPC 允许 `id=0` 是个真请求，所以这是个限制；本轮**不动**，只如实钉住现状并写进案头注释。
+  - **反向注入 C（把旧写法原样塞回去）→ 红集精确只有那两条**：`jr.id.neg123` 与 `jr.id.neg5` 红，正 id 与 0 全绿。两条新判据不多不少正好承住它们被写来对付的那个 bug。
+- **另给 `fmt_itoa_alloc` 补判据**：`hub_fmt_flow.bs` 加 3c 档（0 / 42 / **-123** / -5 / I64 两端）。此前它只被**间接**触达（经 jsonrpc 与各处内容长度），自身无判据。另两条注入：`fmt_write_int` 去掉负号 → 红；`fmt_itoa_alloc` 尾部 NUL 少写一格 → 红。
+- **同批收敛的其余四处（如实记账，各有边界差异，写在代码注释里）**：
+  | 位置 | 换法 | 边界差异 |
+  |---|---|---|
+  | `protobuf/p_key` | 换 `fmt_itoa_alloc`，**guard `field<=0 → "0"` 逐字保留** | 无（对所有输入逐字节等价） |
+  | `proto_schema/w_key` | 同上（与 `p_key` **逐行相同**，只差 I64/I32） | 无 |
+  | `bson/b_arr_key` | 直接换 | 返回指针从「缓冲中段」变「块首」；**负数**由越界垃圾字节变正确输出（BSON 数组下标恒非负，不可达） |
+  | `hub_http/hub_http_num_str` | 直接换 | **负数**由**空串**变 `"-5"`（函数契约写明「非负整数」，两个调用点恒非负） |
+  两处**没换**且是判断不是遗漏：`semacore/sm_hint_app_ch` 写的是模块暂存区 `SM_SCR2`、`pnm/pnm_wint` 写的是 `HubSlice` 且把负数钳到 0 —— **形状不同**，套上去反而多一层。
+
+### 129 P0 第三项（逐行读）：**只合并真正等价的那一对**；另两处是策略差异不是重复，不动（2026-10-10）
+
+- **先否掉一个看着很美的方案**。四份 `read_line` 都能用 `HubBuffer` 重写，但把替换后的代码真写出来数了一下：
+  ```
+  let b: HubBuffer = buffer_create(1024)
+  let n: I32 = buffer_read_line(f, b, 1)
+  let buf: Ptr = ptr_calloc((n + 1) as U64, 1)   # 还得再拷回调用方的分配器
+  ptr_memcpy(buf, b.data, n as U64)
+  ptr_write_u8(ptr_add(buf, n), 0 as U8)
+  ```
+  **比原来那 22 行更长。** 被复制的那部分不是扩容循环（`HubBuffer` 确实能替），而是**结尾 NUL 终止 + 空行回 0 + 分配器归属** —— 而这三样是**各调用方的策略**，`HubBuffer` 替不了。硬套只是把重复**搬个地方**，不消重复。故**不采用**。
+- **实测四份，两个真差异挡着「一个共享 API」**：
+  | 位置 | 初 cap | 分配器 | CR 处理 | 扩容时 |
+  |---|---|---|---|---|
+  | `lsp_pipe/lp_read_line` | 1024 | `ptr_calloc`(arena) | **剥** | 旧 buf **不 free** |
+  | `bs_host/bh_read_line` | 512 | `ptr_calloc`(arena) | **剥** | 旧 buf **不 free** |
+  | `bs_client/cl_read_line` | 1024 | `ptr_calloc`(arena) | **不剥** | 旧 buf free |
+  | `agent_host/host_read_line` | HOST_LINE_CHUNK | **`tool_heap_zero`(真堆)** | **不剥** | 真堆，**必须 free** |
+  1. **CR 语义分裂**：两份剥、两份不剥。LSP 那类 CRLF 协议必须剥，裸行协议剥了就是丢数据 —— 统一即**改行为**。
+  2. **分配器归属分裂**：三份走 arena（不 free），一份走真堆（**必须 free**，否则跨轮泄漏）。共享函数无权替调用方定所有权。
+- **实际做法（最小且零语义风险）**：只收敛**真正逐字符相同的那一对** —— `lp_read_line` 与 `bh_read_line`（`diff` 过，除初 cap 1024/512 与函数名外**完全一致**）。新函数落 `L4-domain/system/hub_file.bs`（L5 与 L6 都可 import L4；该文件已有 `hub_file_read_all` 这类整读辅助），签名把 **CR 语义提成显式参数** `skip_cr`，而不是替所有调用方选一个。两处调用点各自退成一行，**CR 语义与分配器口径逐字保留**。
+  - `cl_read_line` / `host_read_line` **不动**，理由写进新函数的注释：它们与前两份的差别是**策略**不是重复。
+- **门禁 `tests/cases/file_read_line.bs`（TO_UNITS=14）**：收敛后它是**单点实现**，必须有网 —— 此前那两份只有 `bshost_fixed_point.sh` 的**冒烟**，而那个冒烟喂的串里没有任何逐行边界。四组判据：① **CRLF 语义**（剥/不剥**都用字节数验** —— CR 是控制字符，印在终端上看不见，**这坑本轮真踩了一次**：第一次只看 `hub_print` 的输出，两档输出一模一样）；② **空行 vs EOF 是两件事**（空行回长度 0 的串，EOF 回空指针）；③ 末行无换行符；④ `cap=16` 时靠翻倍读出 20 字节长行。
+- **反向注入三条，各精确单点红**（恢复后金标逐字节 IDENTICAL）：
+  | 注入 | 红 |
+  |---|---|
+  | `skip_cr` 失效（永不剥 CR） | `rl.cr.len` / `rl.empty.len` / `rl.cap0.len`（三处剥 CR 的都抓到） |
+  | 翻倍逻辑去掉（cap 用尽即静默截断） | 只 `rl.grow.*` 两条 |
+  | 空行与 EOF 混为一谈 | 只 `rl.eof.null` 一条 |
+- **写这卷时自己踩的两个坑（如实记账）**：① 夹具函数里留了一行无用的 `ptr_write_u8(ptr_alloc(1), 0)` 且 `mkdir` 写成了不执行的裸 `hub_format(...)` 语句 —— **直接 segfault**，按 `hub_file_io.bs` 的可用写法（`hub_mkdir` + `hub_file_open`）重写才对；② 夹具只写了 4 字节而期望串写了 5 字节（`no-n` vs `no-nl`），被 `rl.nonl.len rc=4 want=5` 当场抓住，随后 `TO_UNITS` 也从拍脑袋的 26 改成实测的 14。
