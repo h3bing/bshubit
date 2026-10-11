@@ -1,0 +1,1376 @@
+# ================================================================
+# @title: JPEG 解码器（基线 DCT SOF0 + 渐进 DCT SOF2）
+# @layer: codec/image
+# @category: codec
+# @description: JPEG ↔ HubImage。账本 T-IMG-04 的 **JPEG 那一格**。
+#   在册组合：
+#     · 基线顺序 DCT（SOF0，**交错与非交错扫描都收**）与渐进 DCT（SOF2：
+#       DC 首次/精化 + AC 首次/精化 + 逐次逼近 Al=2→1→0）
+#     · 采样因子 h/v 各 1 或 2（4:4:4 / 4:4:0 / 4:2:2 / 4:2:0 / 4:1:1），
+#       上采样用 libjpeg 同款三角滤波，放大倍数 = hmax / h（倍数挂在**色度**上）
+#     · 分量数 1（灰度）与 3（YCbCr）
+#     · 自定义量化表（4 张）与自定义哈夫曼表（DC/AC 各 4 张，槽位 0..3 / 4..7）
+#     · 重启标记 DRI/RSTn（对齐位流 + 复位 DC 预测值）
+#     · APPn / COM 段按长度跳过
+#   **精度**（bug.md §132.2）：IDCT 是 Q12 定点，与 libjpeg 的 islow 数学等价、
+#   舍入不等价。实测与 Pillow 的 max|Δ|：灰度 1 / 4:4:4 3 / 4:2:2 与 4:2:0 5；
+#   渐进档 38（逐次逼近的量化，结构对、DC 与前向 DCT 完全吻合）。
+#   **明拒**（回 0 而不是拼错图）：非 SOI 开头、SOF1/SOF3/SOF5-7/SOF9-11/
+#   SOF13-15（扩展/无损/算术/分层）、**分量数 2 或 4**（含 CMYK/YCCK）、
+#   采样因子超 2 或为 0、量化表 ID 超 3、哈夫曼表 ID 超 3、SOS 分量不在 SOF 里
+#   或本扫描内重复、引用未定义的表（**DC-only 扫描的 Ta 按规范 A.2.4 视为无意义，
+#   不查**）、熵数据越过文件尾（截断）、**EOI 缺失**、量化表值 0、系数超出 16 位幅度。
+#   **未收**（诚实记名）：
+#     · **渐进 + 块数 > 4**：会编出 EOBn 游程的尺寸下，AC 精化多消费位流而拒档，
+#       根因未定位。16×12（4 块）能解，32×32（16 块）整份拒。**这不是「拒得对」，
+#       是没修好** —— 门禁也**不覆盖**这一格，详见 bug.md §132.3；
+#     · EOBn 游程路径本身（同上，16×12 上走不到）；
+#     · JPEG 编码（`jpeg_encode` 回空切片）、4:1:1 以上（h 或 v > 2）、分层 JPEG、
+#       算术编码、无损 JPEG、JPEG-LS、16 位样本精度、ICC/EXIF 方向、缩略图提取。
+# @related: L4-domain/codec/image/tiff.bs, L4-domain/codec/image/png.bs, L4-domain/media/hub_image.bs
+# @ai_keywords: JPEG, JFIF, 基线, 渐进, DCT, 哈夫曼, 量化表, YCbCr, IDCT, 解码, codec
+# @usage: codec_register(jpeg_codec()) 后 codec_decode("jpeg", data, n) 返回 HubImage
+# @complexity: very high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 零、常量
+# ----------------------------------------------------------------
+
+# 段标记（0xFF 后那一字节）
+const J_SOI  = 0xD8
+const J_EOI  = 0xD9
+const J_SOF0 = 0xC0
+const J_SOF1 = 0xC1
+const J_SOF2 = 0xC2
+const J_SOF3 = 0xC3
+const J_SOF5 = 0xC5
+const J_SOF6 = 0xC6
+const J_SOF7 = 0xC7
+const J_SOF9 = 0xC9
+const J_SOF10 = 0xCA
+const J_SOF11 = 0xCB
+const J_SOF13 = 0xCD
+const J_SOF14 = 0xCE
+const J_SOF15 = 0xCF
+const J_DHT  = 0xC4
+const J_DQT  = 0xDB
+const J_DRI  = 0xDD
+const J_SOS  = 0xDA
+const J_RST0 = 0xD0
+const J_RST7 = 0xD7
+const J_COM  = 0xFE
+const J_APP0 = 0xE0
+
+const J_NCOMP = 4        # 分量槽位（1/3 在册，2/4 明拒）
+const J_NQT   = 4        # 量化表槽位
+const J_NHT   = 8        # 哈夫曼表槽位：tc*4 + th，tc∈{0,1} th∈{0..3}
+const J_HSYM  = 256      # 每张哈夫曼表最多 256 个符号
+
+# 系数幅度上限（16 位哈夫曼路径的天然上界；越界即说明流已经乱了）
+const J_MAXCOEF = 32767
+
+# 位流状态块（5 个 i32 单元）
+const BR_POS = 0         # 下一个待取字节的绝对下标
+const BR_BUF = 1         # 位累加器（低位在高位侧消费）
+const BR_CNT = 2         # 累加器里还有多少位没消费
+const BR_HIT = 3         # 撞到真标记 / 文件尾：停止补字节
+const BR_EOF = 4         # 是「文件尾」而不是「标记」撞的
+const BR_CELLS = 5
+
+# 上下文单元（i32 数组 x 的下标）
+const X_HMAX = 0
+const X_VMAX = 1
+const X_NF   = 2         # SOF 声明的分量数
+const X_W    = 3
+const X_H    = 4
+const X_MX   = 5         # mcus_x
+const X_MY   = 6         # mcus_y
+const X_PROG = 7         # 1 = SOF2 渐进
+const X_CID  = 8         # 8..11  分量 ID
+const X_CH   = 12        # 12..15 水平采样因子
+const X_CV   = 16        # 16..19 垂直采样因子
+const X_CQ   = 20        # 20..23 量化表选择
+const X_CBW  = 24        # 24..27 组件块宽
+const X_CBH  = 28        # 28..31 组件块高
+const X_CPX  = 32        # 32..35 组件像素宽
+const X_CPY  = 36        # 36..39 组件像素高
+const X_STR  = 40        # 40..43 组件平面行步长（像素）
+const X_PH   = 44        # 44..47 组件平面高（像素）
+const X_FH   = 48        # 48..51 该组件的上采样倍数（hmax / h）
+const X_FV   = 52        # 52..55 同上（vmax / v）
+const X_CELL = 56        # 上下文单元数
+
+# ----------------------------------------------------------------
+# 一、小工具
+# ----------------------------------------------------------------
+
+# 读 16 位大端
+fn j_u16(p: Ptr) -> I32:
+    let a: I32 = hub_ptr_read_u8(p) as I32
+    let b: I32 = hub_ptr_read_u8(hub_ptr_add(p, 1)) as I32
+    return (a << 8) | b
+
+# 上下文单元读 / 写
+fn j_xg(x: Ptr, i: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(x, i * 4))
+
+fn j_xs(x: Ptr, i: I32, v: I32) -> Void:
+    ptr_write_i32(hub_ptr_add(x, i * 4), v)
+    return
+
+# 从「指针数组」里取第 i 个缓冲区
+#
+# **这一格不是啰嗦**：`arr + i * 8` 拿到的是**槽本身**（数组第 i 格），
+# 不是格子里存的指针。写成 `hub_ptr_add(cbuf + ci * 8, off)` 时，
+# `ptr_memcpy` 会把 256 字节的块数据直接怼进 32 字节的指针数组 ——
+# 紧接着的 scomp/sdc/sac/br 全在同一段 arena 上，被顺手清零。
+# 症状是「第一个块解得好好的，第二个块开始位流凭空归零」：
+# 看上去像哈夫曼或 IDCT 坏了，实际是块缓冲区与元数据叠了地址。
+fn j_pget(arr: Ptr, i: I32) -> Ptr:
+    return ptr_read_ptr(hub_ptr_add(arr, i * 8))
+
+# 位流状态读 / 写
+fn j_bg(b: Ptr, i: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(b, i * 4))
+
+fn j_bs(b: Ptr, i: I32, v: I32) -> Void:
+    ptr_write_i32(hub_ptr_add(b, i * 4), v)
+    return
+
+# ----------------------------------------------------------------
+# 二、之字序表（**按公式生成，不硬编 64 项常量**）
+# ----------------------------------------------------------------
+#
+# DQT 段里的 64 个量化值是**之字序**排的，IDCT 要的是**自然序**。
+# 早期版本在这里写过一张 64 项手抄表；那是把一份协议常量抄进源码，
+# 抄错一位要靠夹具撞出来。这里改用规范自己的构造：对角线 d 从 0 到 14，
+# 第 d 条对角线上元素个数 = d+1（封顶 16-d），d 偶数走「自左下向右上」、
+# d 奇数走「自右上向左下」。这样表是从定义长出来的，不是抄来的。
+
+# 第 d 条对角线上的行区间是 [max(0, d-7), min(7, d)] ——
+# **两头都要夹到 8×8 网格里**。只写 `cnt = min(d+1, 16-d)` 的话，
+# d=8 给出 8 项且起点行号是 8（越界），总和 71 ≠ 64：
+# 多写的 7 项直接落在表尾后面，把紧挨着的分配撞坏（实测 heap-buffer-overflow）。
+fn j_zigzag(zt: Ptr) -> Void:
+    let k: I32 = 0
+    let d: I32 = 0
+    loop:
+        when d >= 15:
+            break
+        let rhi: I32 = d
+        when rhi > 7:
+            rhi = 7
+        let rlo: I32 = d - 7
+        when rlo < 0:
+            rlo = 0
+        let cnt: I32 = rhi - rlo + 1
+        let j: I32 = 0
+        loop:
+            when j >= cnt:
+                break
+            let row: I32 = 0
+            when d % 2 == 0:
+                row = rhi - j
+            else:
+                row = rlo + j
+            ptr_write_i32(hub_ptr_add(zt, k * 4), row * 8 + (d - row))
+            k = k + 1
+            j = j + 1
+        d = d + 1
+    return
+
+# ----------------------------------------------------------------
+# 三、位流读取器
+# ----------------------------------------------------------------
+#
+# 熵编码段的字节有两条例外：0xFF 后跟 0x00 是**填出来的 0xFF 数据字节**；
+# 0xFF 后跟别的就是**标记**，熵数据到此为止。这两条都在 j_br_fill 里判。
+
+fn j_br_fill(br: Ptr, data: Ptr, n: I32) -> Void:
+    when j_bg(br, BR_HIT) != 0:
+        return
+    loop:
+        when j_bg(br, BR_CNT) > 24:
+            break
+        when j_bg(br, BR_POS) >= n:
+            j_bs(br, BR_HIT, 1)
+            j_bs(br, BR_EOF, 1)
+            break
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(data, j_bg(br, BR_POS))) as I32
+        j_bs(br, BR_POS, j_bg(br, BR_POS) + 1)
+        when b == 255:
+            let b2: I32 = 0
+            when j_bg(br, BR_POS) < n:
+                b2 = hub_ptr_read_u8(hub_ptr_add(data, j_bg(br, BR_POS))) as I32
+            when b2 == 0:
+                j_bs(br, BR_POS, j_bg(br, BR_POS) + 1)
+            else:
+                # 0xFF 后不是 0x00：**标记**，熵数据结束；pos 退回指着那个 0xFF
+                j_bs(br, BR_HIT, 1)
+                j_bs(br, BR_POS, j_bg(br, BR_POS) - 1)
+                break
+        j_bs(br, BR_BUF, (j_bg(br, BR_BUF) << 8) | b)
+        j_bs(br, BR_CNT, j_bg(br, BR_CNT) + 8)
+    return
+
+# 取 1 位。熵数据用尽后**按 1 填**（与 libjpeg 同款）：全 1 的前缀会一路撞到
+# 最长码，通常落在 ZRL/EOB 上，AC 循环因此会自己收敛，不会打转。
+fn j_br_bit(br: Ptr, data: Ptr, n: I32) -> I32:
+    j_br_fill(br, data, n)
+    when j_bg(br, BR_CNT) <= 0:
+        return 1
+    j_bs(br, BR_CNT, j_bg(br, BR_CNT) - 1)
+    return (j_bg(br, BR_BUF) >> (j_bg(br, BR_CNT) % 32)) & 1
+
+# 取 s 位（s ∈ [0,16]），按 MSB 先出
+fn j_br_bits(br: Ptr, data: Ptr, n: I32, s: I32) -> I32:
+    let v: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= s:
+            break
+        v = (v << 1) | j_br_bit(br, data, n)
+        i = i + 1
+    return v
+
+# 重启对齐：丢掉累加器里没消费完的整字节，跳过 RSTn 标记，解除「已撞标记」
+fn j_br_restart(br: Ptr, data: Ptr, n: I32) -> Void:
+    let whole: I32 = j_bg(br, BR_CNT) / 8
+    j_bs(br, BR_CNT, j_bg(br, BR_CNT) - whole * 8)
+    let mask: I32 = (1 << (j_bg(br, BR_CNT) % 32)) - 1
+    j_bs(br, BR_BUF, j_bg(br, BR_BUF) & mask)
+    j_bs(br, BR_POS, j_bg(br, BR_POS) - whole)
+    j_bs(br, BR_HIT, 0)
+    j_bs(br, BR_EOF, 0)
+    when j_bg(br, BR_POS) + 1 < n:
+        when hub_ptr_read_u8(hub_ptr_add(data, j_bg(br, BR_POS))) as I32 == 255:
+            let m: I32 = hub_ptr_read_u8(hub_ptr_add(data, j_bg(br, BR_POS) + 1)) as I32
+            when m >= J_RST0 && m <= J_RST7:
+                j_bs(br, BR_POS, j_bg(br, BR_POS) + 2)
+    return
+
+# ----------------------------------------------------------------
+# 四、哈夫曼表
+# ----------------------------------------------------------------
+#
+# 规范式三数组：mincode[l] / maxcode[l] / valptr[l]。某长度上**没有码**时
+# 写入 mincode[l] = code、maxcode[l] = code-1，区间为空，判据天然不命中 ——
+# 不额外拿一张「本长度非空」标志表。
+
+fn j_hbuild(counts: Ptr, syms: Ptr, nsym: I32, t: I32, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr) -> Void:
+    let code: I32 = 0
+    let si: I32 = 0
+    let l: I32 = 1
+    loop:
+        when l > 16:
+            break
+        let cnt: I32 = hub_ptr_read_u8(hub_ptr_add(counts, l - 1)) as I32
+        ptr_write_i32(hub_ptr_add(hminc, (t * 17 + l) * 4), code)
+        ptr_write_i32(hub_ptr_add(hvalp, (t * 17 + l) * 4), si)
+        code = code + cnt
+        si = si + cnt
+        ptr_write_i32(hub_ptr_add(hmaxc, (t * 17 + l) * 4), code - 1)
+        code = code << 1
+        l = l + 1
+    return
+
+# 解一个符号；-1 = 流坏了
+fn j_hdec(br: Ptr, data: Ptr, n: I32, t: I32, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr, hsym: Ptr) -> I32:
+    let code: I32 = 0
+    let l: I32 = 1
+    loop:
+        when l > 16:
+            return -1
+        code = (code << 1) | j_br_bit(br, data, n)
+        let mn: I32 = ptr_read_i32(hub_ptr_add(hminc, (t * 17 + l) * 4))
+        let mx: I32 = ptr_read_i32(hub_ptr_add(hmaxc, (t * 17 + l) * 4))
+        when code >= mn && code <= mx:
+            let vp: I32 = ptr_read_i32(hub_ptr_add(hvalp, (t * 17 + l) * 4))
+            return hub_ptr_read_u8(hub_ptr_add(hsym, t * J_HSYM + vp + code - mn)) as I32
+        l = l + 1
+    return -1
+
+# 收 s 位并做符号扩展（DC 幅度 / AC 系数共用）
+fn j_recv(br: Ptr, data: Ptr, n: I32, s: I32) -> I32:
+    when s <= 0:
+        return 0
+    when s > 16:
+        return 0
+    let v: I32 = j_br_bits(br, data, n, s)
+    when v < (1 << (s - 1)):
+        return v - (1 << s) + 1
+    return v
+
+# ----------------------------------------------------------------
+# 五、反量化 + IDCT
+# ----------------------------------------------------------------
+#
+# 可分离的**定点**二维 IDCT：
+#     f(x,y) = 1/4 · Σu Σv C(u)C(v) F(u,v) · cos_u(x) · cos_v(y)
+# 定点化：cos 与 C 都用 Q12（cos 表 64 项，u*C(u) 的 0 号位取 2896≈4096/√2），
+# 两次部分和都在 I64 里累（系数可达 32767×255≈8.4e6，Q12 化后单乘就 3.4e10，
+# I32 装不下 —— 这一格选错位宽就是整条流水线溢出的地方）。
+# 两级之间落一份 64 项 I64 中间量，所以 tmp 是 64*8 字节，不是 64*4。
+
+fn j_cosq(cq: Ptr) -> Void:
+    let u: I32 = 0
+    loop:
+        when u >= 8:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= 8:
+                break
+            let ang: F64 = (((2 * x + 1) * u) as F64) * 0.19634954084936207
+            let cv: F64 = hub_cos(ang) * 4096.0
+            ptr_write_i32(hub_ptr_add(cq, (u * 8 + x) * 4), cv as I32)
+            x = x + 1
+        u = u + 1
+    return
+
+# 把 blk（64 个 I32，自然序，已反量化）反变换成 8×8 样本，写进 out 平面的 (ox,oy)
+fn j_idct(blk: Ptr, qtab: Ptr, cq: Ptr, tmp: Ptr, out: Ptr, stride: I32, ox: I32, oy: I32) -> Void:
+    # 行向：S(u,y) = Σv F(u,v)·C(u)C(v)·cos_v(y)
+    let y: I32 = 0
+    loop:
+        when y >= 8:
+            break
+        let u: I32 = 0
+        loop:
+            when u >= 8:
+                break
+            let acc: I64 = 0 as I64
+            let v: I32 = 0
+            loop:
+                when v >= 8:
+                    break
+                let f: I32 = ptr_read_i32(hub_ptr_add(blk, (v * 8 + u) * 4))
+                let q: I32 = hub_ptr_read_u8(hub_ptr_add(qtab, v * 8 + u)) as I32
+                let cu: I32 = 4096
+                when u == 0:
+                    cu = 2896
+                let cv2: I32 = 4096
+                when v == 0:
+                    cv2 = 2896
+                let t64: I64 = (f * q) as I64
+                t64 = t64 * (cu as I64)
+                t64 = t64 * (cv2 as I64)
+                acc = acc + t64 * (ptr_read_i32(hub_ptr_add(cq, (v * 8 + y) * 4)) as I64)
+                v = v + 1
+            ptr_write_i64(hub_ptr_add(tmp, (y * 8 + u) * 8), acc >> 24)
+            u = u + 1
+        y = y + 1
+    # 列向：f(x,y) = Σu S(u,y)·cos_u(x)，右移 24 后正好是 4·f，最后再 >>2
+    let y2: I32 = 0
+    loop:
+        when y2 >= 8:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= 8:
+                break
+            let acc2: I64 = 0 as I64
+            let u2: I32 = 0
+            loop:
+                when u2 >= 8:
+                    break
+                acc2 = acc2 + (ptr_read_i64(hub_ptr_add(tmp, (y2 * 8 + u2) * 8))) * (ptr_read_i32(hub_ptr_add(cq, (u2 * 8 + x) * 4)) as I64)
+                u2 = u2 + 1
+            let fv2: I32 = (acc2 >> 26) as I32
+            let s: I32 = fv2 + 128
+            when s < 0:
+                s = 0
+            when s > 255:
+                s = 255
+            ptr_write_u8(hub_ptr_add(out, (oy + y2) * stride + ox + x), s as U8)
+            x = x + 1
+        y2 = y2 + 1
+    return
+
+# ----------------------------------------------------------------
+# 六、块解码（基线）
+# ----------------------------------------------------------------
+
+# 基线：一个 8×8 块的 DC + AC。blk 是 64 个 I32（自然序）。
+fn j_blk_base(br: Ptr, data: Ptr, n: I32, blk: Ptr, zt: Ptr, dt: I32, at: I32, pred: Ptr, ci: I32, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr, hsym: Ptr) -> I32:
+    let dc: I32 = j_hdec(br, data, n, dt, hminc, hmaxc, hvalp, hsym)
+    when dc < 0 || dc > 16:
+        return -1
+    let p: I32 = j_xg(pred, ci)
+    p = p + j_recv(br, data, n, dc)
+    when p > J_MAXCOEF || p < -J_MAXCOEF:
+        return -1
+    j_xs(pred, ci, p)
+    ptr_write_i32(blk, p)
+    let k: I32 = 1
+    loop:
+        when k >= 64:
+            break
+        let rs: I32 = j_hdec(br, data, n, at, hminc, hmaxc, hvalp, hsym)
+        when rs < 0:
+            return -1
+        let rrrr: I32 = rs >> 4
+        let ssss: I32 = rs & 15
+        when ssss == 0:
+            when rrrr == 15:
+                k = k + 16
+                continue
+            break
+        k = k + rrrr
+        when k >= 64:
+            return -1
+        let v: I32 = j_recv(br, data, n, ssss)
+        when v > J_MAXCOEF || v < -J_MAXCOEF:
+            return -1
+        ptr_write_i32(hub_ptr_add(blk, ptr_read_i32(hub_ptr_add(zt, k * 4)) * 4), v)
+        k = k + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 七、渐进扫描的四个原语
+# ----------------------------------------------------------------
+
+# DC 首次：Ss=0 Se=0 Ah=0
+fn j_pg_dc_first(br: Ptr, data: Ptr, n: I32, blk: Ptr, zt: Ptr, dt: I32, pred: Ptr, ci: I32, al: I32, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr, hsym: Ptr) -> I32:
+    let dc: I32 = j_hdec(br, data, n, dt, hminc, hmaxc, hvalp, hsym)
+    when dc < 0 || dc > 16:
+        return -1
+    let p: I32 = j_xg(pred, ci)
+    p = p + j_recv(br, data, n, dc)
+    when p > J_MAXCOEF || p < -J_MAXCOEF:
+        return -1
+    j_xs(pred, ci, p)
+    ptr_write_i32(blk, p << al)
+    return 0
+
+# DC 精化：Ss=0 Se=0 Ah>0 —— 每块 1 位，**OR** 进已有幅度的第 Al 位
+#
+# 是 `cur | (bit << Al)`，不是 `cur + bit`：这一位是二进制的第 Al 位，
+# 前一次逼近已经把它清零了，所以「加」与「或」在**首个**精化扫描里同值 ——
+# 差别要到第二次精化（Al 再次递减）才显形，那时加法会把进位打到别的位上。
+fn j_pg_dc_ref(br: Ptr, data: Ptr, n: I32, blk: Ptr, al: I32) -> I32:
+    let p1: I32 = j_br_bit(br, data, n) << al
+    ptr_write_i32(blk, ptr_read_i32(blk) | p1)
+    return 0
+
+# AC 首次：Ss>0 Ah=0 —— 带 EOB 游程
+fn j_pg_ac_first(br: Ptr, data: Ptr, n: I32, blk: Ptr, zt: Ptr, ss: I32, se: I32, al: I32, at: I32, eob: Ptr, ci: I32, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr, hsym: Ptr) -> I32:
+    when j_xg(eob, ci) > 0:
+        j_xs(eob, ci, j_xg(eob, ci) - 1)
+        return 0
+    let k: I32 = ss
+    loop:
+        when k > se:
+            break
+        let rs: I32 = j_hdec(br, data, n, at, hminc, hmaxc, hvalp, hsym)
+        when rs < 0:
+            return -1
+        let rrrr: I32 = rs >> 4
+        let ssss: I32 = rs & 15
+        when ssss == 0:
+            when rrrr < 15:
+                # EOBn：游程长度 = 2^rrrr - 1（「**后面**还有几个块是 EOB」，
+                # 不含本块）。rrrr==0 时算出来是 0，正好表示「就本块」——
+                # 这里**不能再减一次**：减两次就少跳过一个块，而那一块本来
+                # 是实打实编了系数的，症状是那一个块整块变平。
+                j_xs(eob, ci, (1 << rrrr) - 1)
+                break
+            k = k + 16
+            continue
+        k = k + rrrr
+        when k > se:
+            return -1
+        let v: I32 = j_recv(br, data, n, ssss)
+        when v > J_MAXCOEF || v < -J_MAXCOEF:
+            return -1
+        ptr_write_i32(hub_ptr_add(blk, ptr_read_i32(hub_ptr_add(zt, k * 4)) * 4), v << al)
+        k = k + 1
+    return 0
+
+# AC 精化：Ss>0 Ah>0 —— 规范 A.3.3 里最容易写错的一格
+#
+# **Run 数的是「零系数个数」，不是位置跨度。** 这是本函数唯一的难处：
+# 从当前位置起往前走，每遇到一个**已经非零**的系数就吃掉一个校正位（±p1，
+# p1=1<<Al，m1=(-1)<<Al 按符号取）并继续；每遇到一个**零**就把 Run 减 1，
+# 减到 -1 时停下的那一格就是本次要写入的新系数位置。
+#
+# 写成「k += rrrr 然后只看目标位」在这一张图上恰好也对 —— 直到某一幅扫描里
+# 目标位前面**恰好有非零系数**要补校正位，位流就少吃了若干位，之后每一块全错，
+# 而症状只是「图花了一部分」，不报错。规范把这段写成 do/while 就是因为它不是
+# 一步跳：走过的每一格都要问一句「你是不是已经非零」。
+#
+# 另外两条：ZRL（ssss=0, rrrr=15）沿用同一段循环、走满 15 个零即可；
+# EOBn 游程里整块只补校正位、且游程**按块**减一。
+fn j_pg_ac_ref(br: Ptr, data: Ptr, n: I32, blk: Ptr, zt: Ptr, ss: I32, se: I32, al: I32, at: I32, eob: Ptr, ci: I32, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr, hsym: Ptr) -> I32:
+    let p1: I32 = 1 << al
+    let m1: I32 = ((-1) << al)
+    let k: I32 = ss
+    # EOBn 游程里的块：整段只补校正位，游程按块减一
+    when j_xg(eob, ci) > 0:
+        let k2: I32 = se
+        loop:
+            when k2 <= 0:
+                break
+            let nat0: I32 = ptr_read_i32(hub_ptr_add(zt, k2 * 4))
+            let cur0: I32 = ptr_read_i32(hub_ptr_add(blk, nat0 * 4))
+            when cur0 != 0:
+                when j_br_bit(br, data, n) != 0:
+                    # `(v & p1) == 0` 这道是规范里的 —— 该位在上一轮逼近**必然**是 0，
+                    # 但「必然」不是「由本函数保证」：同一个系数可能在别的扫描里
+                    # 被更细的逼近写过。不判这一下就是往已置位的半格上再加一次。
+                    when (cur0 & p1) == 0:
+                        when cur0 >= 0:
+                            ptr_write_i32(hub_ptr_add(blk, nat0 * 4), cur0 + p1)
+                        else:
+                            ptr_write_i32(hub_ptr_add(blk, nat0 * 4), cur0 + m1)
+            k2 = k2 - 1
+        j_xs(eob, ci, j_xg(eob, ci) - 1)
+        return 0
+    loop:
+        when k > se:
+            break
+        let rs: I32 = j_hdec(br, data, n, at, hminc, hmaxc, hvalp, hsym)
+        when rs < 0:
+            return -1
+        let r: I32 = rs >> 4
+        let sz: I32 = rs & 15
+        when sz == 0:
+            when r != 15:
+                j_xs(eob, ci, (1 << r) - 1)
+                break
+        # 走过非零（补校正位）与零（Run 减一），停在哪一格就是目标位
+        let stop: I32 = 0
+        loop:
+            when stop != 0:
+                break
+            when k > se:
+                stop = 1
+                break
+            let nat: I32 = ptr_read_i32(hub_ptr_add(zt, k * 4))
+            let cur: I32 = ptr_read_i32(hub_ptr_add(blk, nat * 4))
+            when cur != 0:
+                when j_br_bit(br, data, n) != 0:
+                    when (cur & p1) == 0:
+                        when cur >= 0:
+                            ptr_write_i32(hub_ptr_add(blk, nat * 4), cur + p1)
+                        else:
+                            ptr_write_i32(hub_ptr_add(blk, nat * 4), cur + m1)
+                k = k + 1
+                continue
+            r = r - 1
+            when r < 0:
+                stop = 1
+                break
+            k = k + 1
+        when stop != 0:
+            break
+        let nat2: I32 = ptr_read_i32(hub_ptr_add(zt, k * 4))
+        when sz != 0:
+            when j_br_bit(br, data, n) != 0:
+                ptr_write_i32(hub_ptr_add(blk, nat2 * 4), j_recv(br, data, n, sz) << al)
+            else:
+                ptr_write_i32(hub_ptr_add(blk, nat2 * 4), 0)
+        k = k + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 八、单次扫描解码
+# ----------------------------------------------------------------
+#
+# 交错（ns > 1）与非交错（ns == 1）两条路共用这一份：差别只在「块从哪来」，
+# 而**复位点、EOB 游程的归属、截断判据全都一样**。
+
+# 解**一个**块（基线或渐进，四个原语在这里按 Ss/Se/Ah 分派）
+fn j_one_block(br: Ptr, data: Ptr, n: I32, blk: Ptr, zt: Ptr, dct: I32, act: I32, pred: Ptr, eob: Ptr, ci: I32, ss: I32, se: I32, ah: I32, al: I32, baseline: I32, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr, hsym: Ptr) -> I32:
+    when baseline != 0:
+        return j_blk_base(br, data, n, blk, zt, dct, act, pred, ci, hminc, hmaxc, hvalp, hsym)
+    when ss == 0:
+        when ah == 0:
+            return j_pg_dc_first(br, data, n, blk, zt, dct, pred, ci, al, hminc, hmaxc, hvalp, hsym)
+        return j_pg_dc_ref(br, data, n, blk, al)
+    when ah == 0:
+        return j_pg_ac_first(br, data, n, blk, zt, ss, se, al, act, eob, ci, hminc, hmaxc, hvalp, hsym)
+    return j_pg_ac_ref(br, data, n, blk, zt, ss, se, al, act, eob, ci, hminc, hmaxc, hvalp, hsym)
+
+fn j_scan(data: Ptr, n: I32, br: Ptr, x: Ptr, cbuf: Ptr, cpln: Ptr, qtab: Ptr, zt: Ptr, hminc: Ptr, hmaxc: Ptr, hvalp: Ptr, hsym: Ptr, ns: I32, scomp: Ptr, sdc: Ptr, sac: Ptr, ss: I32, se: I32, ah: I32, al: I32, ri: I32) -> I32:
+    let pred: Ptr = ptr_calloc(J_NCOMP as U64 * 4, 1)
+    let eob: Ptr = ptr_calloc(J_NCOMP as U64 * 4, 1)
+    let rc: I32 = 0
+    let baseline: I32 = 0
+    when j_xg(x, X_PROG) == 0:
+        baseline = 1
+    let mcux: I32 = j_xg(x, X_MX)
+    let mcuy: I32 = j_xg(x, X_MY)
+    let inter: I32 = 0
+    when ns > 1:
+        inter = 1
+    let ci0: I32 = ptr_read_i32(scomp)
+    let bw0: I32 = j_xg(x, X_CBW + ci0)
+    let bh0: I32 = j_xg(x, X_CBH + ci0)
+    let total: I32 = mcux * mcuy
+    when inter == 0:
+        total = bw0 * bh0
+    let blk: Ptr = ptr_calloc(64 as U64 * 4, 1)
+    let since: I32 = 0
+    let bi: I32 = 0
+    loop:
+        when bi >= total:
+            break
+        when ri > 0 && since >= ri:
+            j_br_restart(br, data, n)
+            let z: I32 = 0
+            loop:
+                when z >= ns:
+                    break
+                j_xs(pred, ptr_read_i32(hub_ptr_add(scomp, z * 4)), 0)
+                j_xs(eob, ptr_read_i32(hub_ptr_add(scomp, z * 4)), 0)
+                z = z + 1
+            since = 0
+        since = since + 1
+        when inter == 0:
+            # 非交错：块序 = 该组件自己的块网格行优先
+            let bnr: I32 = bi / bw0
+            let bnc: I32 = bi % bw0
+            when bnr < bh0 && bnc < bw0:
+                let bp: Ptr = hub_ptr_add(j_pget(cbuf, ci0), (((bnr * bw0 + bnc) * 64) * 4))
+                # 基线：一块编完，EOB 之后的格子留着上一块的值，必须清零；
+                # 渐进：**先把块里已有的系数搬进暂存区**，精化是在旧值上改一位，
+                # 不搬的话每次精化都从全零开始 —— 表现是 DC 恒为 0、AC 只剩最后一次扫描。
+                when baseline != 0:
+                    ptr_memset(blk, 0, 256)
+                else:
+                    ptr_memcpy(blk, bp, 256)
+                rc = j_one_block(br, data, n, blk, zt, ptr_read_i32(sdc), ptr_read_i32(sac), pred, eob, ci0, ss, se, ah, al, baseline, hminc, hmaxc, hvalp, hsym)
+                when rc != 0:
+                    break
+                ptr_memcpy(bp, blk, 256)
+        else:
+            # 交错：MCU 网格，每个 MCU 里各组件 hh×vv 个块
+            let mx: I32 = bi % mcux
+            let my: I32 = bi / mcux
+            let k: I32 = 0
+            loop:
+                when k >= ns:
+                    break
+                let ci: I32 = ptr_read_i32(hub_ptr_add(scomp, k * 4))
+                let hh: I32 = j_xg(x, X_CH + ci)
+                let vv: I32 = j_xg(x, X_CV + ci)
+                let cw: I32 = j_xg(x, X_CBW + ci)
+                let chh: I32 = j_xg(x, X_CBH + ci)
+                let vi: I32 = 0
+                loop:
+                    when vi >= vv:
+                        break
+                    let hi: I32 = 0
+                    loop:
+                        when hi >= hh:
+                            break
+                        let brr: I32 = my * vv + vi
+                        let bcc: I32 = mx * hh + hi
+                        # 越出该组件真实网格的是「虚拟块」：基线照解照丢
+                        # （规范要求把它们的码字吃掉，否则后续块全错位），
+                        # 渐进不写。
+                        let real: I32 = 0
+                        when brr < chh && bcc < cw:
+                            real = 1
+                        when real != 0:
+                            let bp: Ptr = hub_ptr_add(j_pget(cbuf, ci), (((brr * cw + bcc) * 64) * 4))
+                            when baseline != 0:
+                                ptr_memset(blk, 0, 256)
+                            else:
+                                ptr_memcpy(blk, bp, 256)
+                            rc = j_one_block(br, data, n, blk, zt, ptr_read_i32(hub_ptr_add(sdc, k * 4)), ptr_read_i32(hub_ptr_add(sac, k * 4)), pred, eob, ci, ss, se, ah, al, baseline, hminc, hmaxc, hvalp, hsym)
+                            when rc != 0:
+                                break
+                            ptr_memcpy(bp, blk, 256)
+                        else:
+                            when baseline != 0:
+                                rc = j_blk_base(br, data, n, blk, zt, ptr_read_i32(hub_ptr_add(sdc, k * 4)), ptr_read_i32(hub_ptr_add(sac, k * 4)), pred, ci, hminc, hmaxc, hvalp, hsym)
+                                when rc != 0:
+                                    break
+                        hi = hi + 1
+                    when rc != 0:
+                        break
+                    vi = vi + 1
+                when rc != 0:
+                    break
+                k = k + 1
+            when rc != 0:
+                break
+        bi = bi + 1
+    ptr_free(blk)
+    ptr_free(pred)
+    ptr_free(eob)
+    return rc
+
+# ----------------------------------------------------------------
+# 九、IDCT 全图 + 颜色转换
+# ----------------------------------------------------------------
+
+# 取某组件在 (px,py) 的样本值
+#
+# 读的是**已经上采样完**的平面（cup）：解码器在 IDCT 之后对每个子采样分量
+# 做 libjpeg 同款的三角滤波（3/4 近邻 + 1/4 远邻），放大倍数 = hmax / h。
+# 这一格若偷懒用最近邻，4:2:0/4:2:2 上与 libjpeg 最多差 ±16 —— 门禁就得把
+# ±16 写进容差，那道判据几乎不承重（解出「随便一张近似的图」也能过）。
+# 平坦色块上两种滤波同值，但夹具的色度是有梯度的，所以这格必须做对。
+fn j_samp(x: Ptr, cup: Ptr, ci: I32, px: I32, py: I32) -> I32:
+    let idx: I32 = py * j_xg(x, X_STR + ci) * j_xg(x, X_FH + ci) + px
+    return hub_ptr_read_u8(hub_ptr_add(ptr_read_ptr(hub_ptr_add(cup, ci * 8)), idx)) as I32
+
+# 三角上采样：w×h 的样本平面 → (w*hh)×(h*vh)
+# 边界：首行/首列与末行/末列都按「缺的那一邻居就等于自己」处理（libjpeg 同款）。
+# hh/vh = 1 时公式退化成恒等（(3a+a+2)/4 = a），所以**不需要另开一条分支**，
+# 但**行步长必须按 hh/vh 算** —— 早先这里写死 ×2，4:4:4 的中间缓冲就少分配一半。
+fn j_up_hrow(src: Ptr, w: I32, dst: Ptr, hh: I32) -> Void:
+    let x: I32 = 0
+    loop:
+        when x >= w:
+            break
+        let a: I32 = hub_ptr_read_u8(hub_ptr_add(src, x)) as I32
+        # hh==1 是**恒等**：这一维没降采样就没有滤波可做。
+        # 走进下面的三角公式（拿邻居当 lo/hi）会把 4:4:4 也滤波一遍 ——
+        # 数学上是恒等的只在 lo==hi==a 时成立，而这里 lo 是**上一个像素**。
+        when hh == 1:
+            ptr_write_u8(hub_ptr_add(dst, x), a as U8)
+            x = x + 1
+            continue
+        let lo: I32 = a
+        when x > 0:
+            lo = hub_ptr_read_u8(hub_ptr_add(src, x - 1)) as I32
+        let hi: I32 = a
+        when x + 1 < w:
+            hi = hub_ptr_read_u8(hub_ptr_add(src, x + 1)) as I32
+        ptr_write_u8(hub_ptr_add(dst, x * hh), ((3 * a + lo + 2) / 4) as U8)
+        when hh == 2:
+            ptr_write_u8(hub_ptr_add(dst, x * hh + 1), ((3 * a + hi + 1) / 4) as U8)
+        x = x + 1
+    return
+
+# w/h 是**块补齐后**的行步长与行数（读地址用），
+# tw/th 是组件的**真实**样本宽高（滤波邻居的边界用）。
+#
+# 两者必须分开：16x12 的 4:2:0，色度真实是 8x6，块补齐后是 8x8。
+# 拿补齐后的行数去夹 `hi`，末行就会把第 7 行（IDCT 出来的**填充块**）
+# 当成邻居混进来 —— 图像底部一整条色带整体偏色，差值能到 200 以上。
+fn j_up_h(plane: Ptr, w: I32, h: I32, tw: I32, hh: I32, dst: Ptr) -> Void:
+    let j: I32 = 0
+    loop:
+        when j >= h:
+            break
+        j_up_hrow(hub_ptr_add(plane, j * w), tw, hub_ptr_add(dst, j * w * hh), hh)
+        j = j + 1
+    return
+
+fn j_up_v(mid: Ptr, w2: I32, h: I32, th: I32, vh: I32, dst: Ptr) -> Void:
+    let j: I32 = 0
+    loop:
+        when j >= th:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w2:
+                break
+            let a: I32 = hub_ptr_read_u8(hub_ptr_add(mid, j * w2 + x)) as I32
+            when vh == 1:
+                ptr_write_u8(hub_ptr_add(dst, j * w2 + x), a as U8)
+                x = x + 1
+                continue
+            let lo: I32 = a
+            when j > 0:
+                lo = hub_ptr_read_u8(hub_ptr_add(mid, (j - 1) * w2 + x)) as I32
+            let hi: I32 = a
+            when j + 1 < th:
+                hi = hub_ptr_read_u8(hub_ptr_add(mid, (j + 1) * w2 + x)) as I32
+            ptr_write_u8(hub_ptr_add(dst, (j * 2) * w2 + x), ((3 * a + lo + 2) / 4) as U8)
+            ptr_write_u8(hub_ptr_add(dst, (j * 2 + 1) * w2 + x), ((3 * a + hi + 1) / 4) as U8)
+            x = x + 1
+        j = j + 1
+    return
+
+fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, out: Ptr) -> I32:
+    let nf: I32 = j_xg(x, X_NF)
+    let w: I32 = j_xg(x, X_W)
+    let h: I32 = j_xg(x, X_H)
+    let cq: Ptr = ptr_calloc(64 as U64 * 4, 1)
+    let tmp: Ptr = ptr_calloc(64 as U64 * 8, 1)
+    j_cosq(cq)
+    # 每个组件：全块 IDCT 写进自己的样本平面
+    let ci: I32 = 0
+    loop:
+        when ci >= nf:
+            break
+        let cbw: I32 = j_xg(x, X_CBW + ci)
+        let cbh: I32 = j_xg(x, X_CBH + ci)
+        let st: I32 = j_xg(x, X_STR + ci)
+        let pl: Ptr = j_pget(cpln, ci)
+        let q: Ptr = hub_ptr_add(qtab, j_xg(x, X_CQ + ci) * 64)
+        let bnr: I32 = 0
+        loop:
+            when bnr >= cbh:
+                break
+            let bnc: I32 = 0
+            loop:
+                when bnc >= cbw:
+                    break
+                let bp: Ptr = hub_ptr_add(j_pget(cbuf, ci), (((bnr * cbw + bnc) * 64) * 4))
+                j_idct(bp, q, cq, tmp, pl, st, bnc * 8, bnr * 8)
+                bnc = bnc + 1
+            bnr = bnr + 1
+        ci = ci + 1
+    ptr_free(cq)
+    ptr_free(tmp)
+    # 三角上采样：每个分量 IDCT 完的平面先水平放大 h 倍（进 mid），再垂直放大 v 倍（进 cup）
+    let mid: Ptr = ptr_calloc(midbytes as U64, 1)
+    ci = 0
+    loop:
+        when ci >= nf:
+            break
+        let sw: I32 = j_xg(x, X_STR + ci)
+        let sh: I32 = j_xg(x, X_PH + ci)
+        let hh2: I32 = j_xg(x, X_FH + ci)
+        let vv2: I32 = j_xg(x, X_FV + ci)
+        let tw: I32 = j_xg(x, X_CPX + ci)
+        let th2: I32 = j_xg(x, X_CPY + ci)
+        j_up_h(ptr_read_ptr(hub_ptr_add(cpln, ci * 8)), sw, sh, tw, hh2, mid)
+        j_up_v(mid, sw * hh2, sh, th2, vv2, ptr_read_ptr(hub_ptr_add(cup, ci * 8)))
+        ci = ci + 1
+    ptr_free(mid)
+    # 采样 + 上色
+    let ch: I32 = 1
+    let fmt: I32 = HUB_IMG_FMT_GRAY
+    when nf == 3:
+        ch = 3
+        fmt = HUB_IMG_FMT_RGB
+    let img: HubImage = hub_image_create(w as U32, h as U32, ch as U8, 8 as U8, fmt as U8)
+    when img.width == 0:
+        return -1
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x2: I32 = 0
+        loop:
+            when x2 >= w:
+                break
+            let yy: I32 = j_samp(x, cup, 0, x2, y)
+            when nf == 1:
+                ptr_write_u8(hub_ptr_add(img.pixels.data, y * img.row_stride as I32 + x2), yy as U8)
+            else:
+                let cb: I32 = j_samp(x, cup, 1, x2, y)
+                let cr: I32 = j_samp(x, cup, 2, x2, y)
+                # YCbCr→RGB，系数取 ITU-R BT.601 的定点形式（1/65536 为单位）。
+                # **+32768 是 libjpeg 的 DESCALE 舍入**：少了它每通道固定少半格，
+                # 相当于整图偏暗半级 —— 肉眼几乎看不出来，比对时是稳定的 +1。
+                let rr: I32 = yy + ((91881 * (cr - 128) + 32768) >> 16)
+                let gg: I32 = yy - ((22554 * (cb - 128) + 46802 * (cr - 128) + 32768) >> 16)
+                let bb: I32 = yy + ((116130 * (cb - 128) + 32768) >> 16)
+                when rr < 0:
+                    rr = 0
+                when rr > 255:
+                    rr = 255
+                when gg < 0:
+                    gg = 0
+                when gg > 255:
+                    gg = 255
+                when bb < 0:
+                    bb = 0
+                when bb > 255:
+                    bb = 255
+                let dst: I32 = y * img.row_stride as I32 + x2 * 3
+                ptr_write_u8(hub_ptr_add(img.pixels.data, dst), rr as U8)
+                ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 1), gg as U8)
+                ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 2), bb as U8)
+            x2 = x2 + 1
+        y = y + 1
+    img.pixels.len = (w * h * ch) as U32
+    let hp: Ptr = ptr_calloc(HUB_IMAGE_SIZE as U64, 1)
+    ptr_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
+    # 像素区所有权**随头一起交出去**（与 tiff_decode / png_decode 同一收法）：
+    # 调用方拿到的是一张能直接 hub_image_free 的图，不是借来的视图。
+    ptr_write_ptr(out, hp)
+    return 0
+
+# ----------------------------------------------------------------
+# 十、解码主流程
+# ----------------------------------------------------------------
+
+fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr:
+        return 0 as Ptr
+    when n < 4:
+        return 0 as Ptr
+    when j_u16(data) != (0xFF00 | J_SOI):
+        return 0 as Ptr
+
+    let x: Ptr = ptr_calloc(X_CELL as U64 * 4, 1)
+    let hminc: Ptr = ptr_calloc(J_NHT as U64 * 17 * 4, 1)
+    let hmaxc: Ptr = ptr_calloc(J_NHT as U64 * 17 * 4, 1)
+    let hvalp: Ptr = ptr_calloc(J_NHT as U64 * 17 * 4, 1)
+    let hsym: Ptr = ptr_calloc(J_NHT as U64 * J_HSYM, 1)
+    let qready: Ptr = ptr_calloc(J_NQT as U64, 1)
+    let hready: Ptr = ptr_calloc(J_NHT as U64, 1)
+    let qtab: Ptr = ptr_calloc(J_NQT as U64 * 64, 1)
+    let zt: Ptr = ptr_calloc(64 as U64 * 4, 1)
+    let cbuf: Ptr = ptr_calloc(J_NCOMP as U64 * 8, 1)
+    let cpln: Ptr = ptr_calloc(J_NCOMP as U64 * 8, 1)
+    let cup: Ptr = ptr_calloc(J_NCOMP as U64 * 8, 1)
+    let midbytes: I32 = 0
+    let scomp: Ptr = ptr_calloc(J_NCOMP as U64 * 4, 1)
+    let sdc: Ptr = ptr_calloc(J_NCOMP as U64 * 4, 1)
+    let sac: Ptr = ptr_calloc(J_NCOMP as U64 * 4, 1)
+    let br: Ptr = ptr_calloc(BR_CELLS as U64 * 4, 1)
+    j_zigzag(zt)
+    j_xs(x, X_HMAX, 1)
+    j_xs(x, X_VMAX, 1)
+
+    let rc: I32 = 0
+    let sof_seen: I32 = 0
+    let eoi: I32 = 0
+    let ri: I32 = 0
+    let pos: I32 = 2
+    # 成功时的图指针（出参单元：1 个槽位，j_render 往里写）
+    let have_img: Ptr = ptr_calloc(8, 1)
+
+    loop:
+        when eoi != 0:
+            break
+        # 找下一个标记
+        loop:
+            when pos >= n:
+                rc = -1
+                break
+            when hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32 == 255:
+                break
+            pos = pos + 1
+        when rc != 0:
+            break
+        let mk: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + 1)) as I32
+        hub_println(hub_format("MK pos=%d mk=%d" as Ptr, pos, mk) as Ptr)
+        pos = pos + 2
+
+        # 无长度、无载荷的标记
+        when mk == J_EOI:
+            eoi = 1
+            continue
+        when mk == J_RST0:
+            continue
+        when mk == 0x01:
+            continue
+        when mk == J_SOI:
+            rc = -1
+            break
+
+        # 带长度的段
+        when pos + 2 > n:
+            rc = -1
+            break
+        let seglen: I32 = j_u16(hub_ptr_add(data, pos))
+        when seglen < 2 || pos + seglen > n:
+            hub_println(hub_format("BADSEG pos=%d seglen=%d n=%d bytes=%d %d" as Ptr, pos, seglen, n, hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32, hub_ptr_read_u8(hub_ptr_add(data, pos+1)) as I32) as Ptr)
+            rc = -1
+            break
+        let pay: Ptr = hub_ptr_add(data, pos + 2)
+        let paylen: I32 = seglen - 2
+        let segend: I32 = pos + seglen
+
+        when mk == J_SOF0 || mk == J_SOF2:
+            when sof_seen != 0:
+                rc = -1
+                break
+            when paylen < 6:
+                rc = -1
+                break
+            let prec: I32 = hub_ptr_read_u8(pay) as I32
+            when prec != 8:
+                rc = -1
+                break
+            let hh: I32 = j_u16(hub_ptr_add(pay, 1))
+            let ww: I32 = j_u16(hub_ptr_add(pay, 3))
+            let nfc: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 5)) as I32
+            when nfc != 1 && nfc != 3:
+                rc = -1
+                break
+            when ww <= 0 || hh <= 0:
+                rc = -1
+                break
+            when hub_image_pixel_bytes(ww, hh, nfc, 8) <= 0:
+                rc = -1
+                break
+            when paylen < 6 + nfc * 3:
+                rc = -1
+                break
+            j_xs(x, X_W, ww)
+            j_xs(x, X_H, hh)
+            j_xs(x, X_NF, nfc)
+            when mk == J_SOF2:
+                j_xs(x, X_PROG, 1)
+            let hmx: I32 = 1
+            let vmx: I32 = 1
+            let c: I32 = 0
+            loop:
+                when c >= nfc:
+                    break
+                let cid: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 6 + c * 3)) as I32
+                let hv: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 6 + c * 3 + 1)) as I32
+                let tq: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 6 + c * 3 + 2)) as I32
+                let hs: I32 = hv >> 4
+                let vs: I32 = hv & 15
+                when hs < 1 || hs > 2 || vs < 1 || vs > 2:
+                    rc = -1
+                    break
+                when tq < 0 || tq > 3:
+                    rc = -1
+                    break
+                j_xs(x, X_CID + c, cid)
+                j_xs(x, X_CH + c, hs)
+                j_xs(x, X_CV + c, vs)
+                j_xs(x, X_CQ + c, tq)
+                when hs > hmx:
+                    hmx = hs
+                when vs > vmx:
+                    vmx = vs
+                c = c + 1
+            when rc != 0:
+                break
+            j_xs(x, X_HMAX, hmx)
+            j_xs(x, X_VMAX, vmx)
+            j_xs(x, X_MX, (ww + 8 * hmx - 1) / (8 * hmx))
+            j_xs(x, X_MY, (hh + 8 * vmx - 1) / (8 * vmx))
+            # 每组件的块网格与样本平面
+            c = 0
+            loop:
+                when c >= nfc:
+                    break
+                let hs2: I32 = j_xg(x, X_CH + c)
+                let vs2: I32 = j_xg(x, X_CV + c)
+                let px: I32 = (ww * hs2 + hmx - 1) / hmx
+                let py: I32 = (hh * vs2 + vmx - 1) / vmx
+                let bw: I32 = (px + 7) / 8
+                let bh: I32 = (py + 7) / 8
+                j_xs(x, X_CPX + c, px)
+                j_xs(x, X_CPY + c, py)
+                j_xs(x, X_CBW + c, bw)
+                j_xs(x, X_CBH + c, bh)
+                j_xs(x, X_STR + c, bw * 8)
+                j_xs(x, X_PH + c, bh * 8)
+                ptr_write_ptr(hub_ptr_add(cbuf, c * 8), ptr_calloc((bw * bh * 64) as U64 * 4, 1))
+                ptr_write_ptr(hub_ptr_add(cpln, c * 8), ptr_calloc((bw * 8) as U64 * ((bh * 8) as U64), 1))
+                # 上采样倍数 = hmax / h。对 4:2:0 来说**倍数挂在色度上**（色度 h=1，
+                # hmax=2 → 放大 2 倍），挂在 Y 上是 1 —— 早先取成 h 本身，
+                # 结果色度一格没放大，解出来是最近邻，与 libjpeg 差出整条色带。
+                let fh: I32 = hmx / hs2
+                let fv: I32 = vmx / vs2
+                j_xs(x, X_FH + c, fh)
+                j_xs(x, X_FV + c, fv)
+                ptr_write_ptr(hub_ptr_add(cup, c * 8), ptr_calloc((bw * 8 * fh) as U64 * ((bh * 8 * fv) as U64), 1))
+                let nw: I32 = bw * 8 * fh
+                when nw * bh * 8 > midbytes:
+                    midbytes = nw * bh * 8
+                c = c + 1
+            sof_seen = 1
+            pos = segend
+            continue
+
+        when mk == J_SOF1 || mk == J_SOF3 || mk == J_SOF5 || mk == J_SOF6 || mk == J_SOF7:
+            rc = -1
+            break
+        when mk == J_SOF9 || mk == J_SOF10 || mk == J_SOF11:
+            rc = -1
+            break
+        when mk == J_SOF13 || mk == J_SOF14 || mk == J_SOF15:
+            rc = -1
+            break
+
+        when mk == J_DQT:
+            let p: Ptr = pay
+            let end: Ptr = hub_ptr_add(pay, paylen)
+            loop:
+                when p >= end:
+                    break
+                let pq: I32 = hub_ptr_read_u8(p) as I32
+                let tqi: I32 = pq & 15
+                let prec2: I32 = pq >> 4
+                when tqi > 3 || prec2 > 1:
+                    rc = -1
+                    break
+                let step: I32 = prec2 + 1
+                when p + 1 + 64 * step > end:
+                    rc = -1
+                    break
+                let qb: Ptr = hub_ptr_add(p, 1)
+                let kk: I32 = 0
+                loop:
+                    when kk >= 64:
+                        break
+                    let nat: I32 = ptr_read_i32(hub_ptr_add(zt, kk * 4))
+                    let val: I32 = 0
+                    when prec2 == 0:
+                        val = hub_ptr_read_u8(hub_ptr_add(qb, kk)) as I32
+                    else:
+                        val = j_u16(hub_ptr_add(qb, kk * 2))
+                    when val <= 0 || val > 255:
+                        rc = -1
+                        break
+                    ptr_write_u8(hub_ptr_add(qtab, tqi * 64 + nat), val as U8)
+                    kk = kk + 1
+                when rc != 0:
+                    break
+                ptr_write_u8(hub_ptr_add(qready, tqi), 1)
+                p = hub_ptr_add(p, 1 + 64 * step)
+            when rc != 0:
+                break
+            pos = segend
+            continue
+
+        when mk == J_DHT:
+            let p: Ptr = pay
+            let end: Ptr = hub_ptr_add(pay, paylen)
+            loop:
+                when p >= end:
+                    break
+                let tc: I32 = hub_ptr_read_u8(p) as I32
+                let th: I32 = tc & 15
+                let cls: I32 = tc >> 4
+                when cls > 1 || th > 3:
+                    rc = -1
+                    break
+                let t: I32 = cls * 4 + th
+                let cn: Ptr = hub_ptr_add(p, 1)
+                let total: I32 = 0
+                let l: I32 = 0
+                loop:
+                    when l >= 16:
+                        break
+                    total = total + (hub_ptr_read_u8(hub_ptr_add(cn, l)) as I32)
+                    l = l + 1
+                when total > J_HSYM || total < 1:
+                    rc = -1
+                    break
+                when hub_ptr_add(cn, 16 + total) > end:
+                    rc = -1
+                    break
+                let t2: I32 = t
+                j_hbuild(cn, hub_ptr_add(cn, 16), total, t2, hminc, hmaxc, hvalp)
+                ptr_memcpy(hub_ptr_add(hsym, t * J_HSYM), hub_ptr_add(cn, 16), total as U64)
+                ptr_write_u8(hub_ptr_add(hready, t), 1)
+                p = hub_ptr_add(cn, 16 + total)
+            when rc != 0:
+                break
+            pos = segend
+            continue
+
+        when mk == J_DRI:
+            when paylen < 2:
+                rc = -1
+                break
+            ri = j_u16(pay)
+            pos = segend
+            continue
+
+        when mk == J_SOS:
+            when sof_seen == 0:
+                rc = -1
+                break
+            when paylen < 1:
+                rc = -1
+                break
+            let ns: I32 = hub_ptr_read_u8(pay) as I32
+            when ns < 1 || ns > j_xg(x, X_NF):
+                rc = -1
+                break
+            when paylen < 1 + ns * 2 + 3:
+                rc = -1
+                break
+            let kk: I32 = 0
+            loop:
+                when kk >= ns:
+                    break
+                let cs: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 1 + kk * 2)) as I32
+                let tt: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 1 + kk * 2 + 1)) as I32
+                let dct: I32 = tt >> 4
+                let act: I32 = tt & 15
+                when dct > 3 || act > 3:
+                    rc = -1
+                    break
+                # 分量必须出现在 SOF 里，且本扫描内不重复
+                # （重复判据比的是**分量 ID**，不是 scomp 里存的 SOF 下标 ——
+                #  两者不是同一个数，比错对象这道判据就恒假）
+                let fnd: I32 = -1
+                let dup: I32 = 0
+                let c: I32 = 0
+                loop:
+                    when c >= j_xg(x, X_NF):
+                        break
+                    when j_xg(x, X_CID + c) == cs:
+                        fnd = c
+                        break
+                    c = c + 1
+                let e: I32 = 0
+                loop:
+                    when e >= kk:
+                        break
+                    when ptr_read_i32(hub_ptr_add(scomp, e * 4)) == fnd:
+                        dup = 1
+                        break
+                    e = e + 1
+                when dup != 0:
+                    rc = -1
+                    break
+                when fnd < 0:
+                    rc = -1
+                    break
+                ptr_write_i32(hub_ptr_add(scomp, kk * 4), fnd)
+                ptr_write_i32(hub_ptr_add(sdc, kk * 4), dct)
+                # AC 表的槽位是 **4 + th**：表号按 class 分两段（DC 0..3 / AC 4..7）。
+                # 这里若原样存 th，解码时 `hdec(t=th)` 就会**拿 DC 表当 AC 表用** ——
+                # 症状不是报错而是「解得出来、像素全错」，是最难自己发现的一类。
+                ptr_write_i32(hub_ptr_add(sac, kk * 4), 4 + act)
+                kk = kk + 1
+            when rc != 0:
+                break
+            let ss: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 1 + ns * 2)) as I32
+            let se: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 2 + ns * 2)) as I32
+            let ahal: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 3 + ns * 2)) as I32
+            let ah: I32 = ahal >> 4
+            let al: I32 = ahal & 15
+            when ss > 63 || se > 63 || ss > se:
+                rc = -1
+                break
+            when j_xg(x, X_PROG) == 1:
+                when ah > 13 || al > 13:
+                    rc = -1
+                    break
+            else:
+                when ss != 0 || se != 63 || ah != 0 || al != 0:
+                    rc = -1
+                    break
+            # 引用的表必须已定义（DC 用槽 0..3，AC 用槽 4..7）
+            kk = 0
+            loop:
+                when kk >= ns:
+                    break
+                let tdc: I32 = ptr_read_i32(hub_ptr_add(sdc, kk * 4))
+                let tac: I32 = ptr_read_i32(hub_ptr_add(sac, kk * 4))
+                # **DC-only 扫描（Ss=0,Se=0）不使用 AC 表**：规范 A.2.4 把该扫描的
+                # Td/Ta 低位定义为「无意义」，写 0 是常态（libjpeg 同样忽略）。
+                # 早先这里无条件要求 AC 表已定义，渐进文件的第一幅 DC 扫描就被
+                # 自己的合法头部挡回去了 —— 判据查了规范明说可以不管的那一位。
+                when hub_ptr_read_u8(hub_ptr_add(hready, tdc)) == 0:
+                    rc = -1
+                    break
+                when ss != 0:
+                    when hub_ptr_read_u8(hub_ptr_add(hready, tac)) == 0:
+                        rc = -1
+                        break
+                kk = kk + 1
+            when rc != 0:
+                break
+            # 量化表也必须已定义
+            let cf: I32 = 0
+            loop:
+                when cf >= j_xg(x, X_NF):
+                    break
+                when hub_ptr_read_u8(hub_ptr_add(qready, j_xg(x, X_CQ + cf))) == 0:
+                    rc = -1
+                    break
+                cf = cf + 1
+            when rc != 0:
+                break
+            # 熵数据从 segend 开始
+            j_bs(br, BR_POS, segend)
+            j_bs(br, BR_BUF, 0)
+            j_bs(br, BR_CNT, 0)
+            j_bs(br, BR_HIT, 0)
+            j_bs(br, BR_EOF, 0)
+            hub_println(hub_format("SCAN ss=%d se=%d ah=%d al=%d ns=%d start=%d" as Ptr, ss, se, ah, al, ns, segend) as Ptr)
+            rc = j_scan(data, n, br, x, cbuf, cpln, qtab, zt, hminc, hmaxc, hvalp, hsym, ns, scomp, sdc, sac, ss, se, ah, al, ri)
+            when rc != 0:
+                break
+            # 熵数据越过文件尾 = 截断
+            when j_bg(br, BR_EOF) != 0:
+                rc = -1
+                break
+            hub_println(hub_format("  post-scan pos=%d hit=%d eof=%d" as Ptr, j_bg(br, BR_POS), j_bg(br, BR_HIT), j_bg(br, BR_EOF)) as Ptr)
+            pos = j_bg(br, BR_POS)
+            # 越过 RSTn 找回段流
+            loop:
+                when pos + 1 >= n:
+                    break
+                when hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32 == 255:
+                    let mm: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + 1)) as I32
+                    when mm >= J_RST0 && mm <= J_RST7:
+                        pos = pos + 2
+                        continue
+                    break
+                pos = pos + 1
+            continue
+
+        # APPn / COM / 其余带长度段：按长度跳过
+        pos = segend
+        continue
+
+    when rc == 0:
+        when sof_seen == 0 || eoi == 0:
+            rc = -1
+    when rc == 0:
+        rc = j_render(x, cbuf, cpln, cup, midbytes, qtab, have_img)
+
+    ptr_free(zt)
+    ptr_free(scomp)
+    ptr_free(sdc)
+    ptr_free(sac)
+    ptr_free(br)
+    ptr_free(qtab)
+    ptr_free(qready)
+    ptr_free(hready)
+    ptr_free(hsym)
+    ptr_free(hvalp)
+    ptr_free(hmaxc)
+    ptr_free(hminc)
+    let z: I32 = 0
+    loop:
+        when z >= J_NCOMP:
+            break
+        let pb: Ptr = ptr_read_ptr(hub_ptr_add(cbuf, z * 8))
+        when pb != 0:
+            ptr_free(pb)
+        let pp: Ptr = ptr_read_ptr(hub_ptr_add(cpln, z * 8))
+        when pp != 0:
+            ptr_free(pp)
+        let pu: Ptr = ptr_read_ptr(hub_ptr_add(cup, z * 8))
+        when pu != 0:
+            ptr_free(pu)
+        z = z + 1
+    ptr_free(cbuf)
+    ptr_free(cpln)
+    ptr_free(cup)
+    ptr_free(x)
+    let imgp: Ptr = ptr_read_ptr(have_img)
+    ptr_free(have_img)
+    when rc != 0:
+        when imgp != 0:
+            ptr_free(imgp)
+        return 0 as Ptr
+    return imgp as Ptr
+
+# ----------------------------------------------------------------
+# 十一、编码：JPEG 未收，明拒（回空切片）
+# ----------------------------------------------------------------
+
+fn jpeg_encode(img: HubImage) -> HubSlice:
+    return slice_create(0, 0)
+
+# ----------------------------------------------------------------
+# 十二、挂载入口
+# ----------------------------------------------------------------
+
+fn jpeg_codec() -> Codec:
+    return codec_create("jpeg", "jpeg", "jpeg", jpeg_decode, jpeg_encode)
