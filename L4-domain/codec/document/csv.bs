@@ -5,7 +5,7 @@
 # @description: CSV ↔ IR 双向转换：引号字段/转义引号解析；解码落点为 IR arena，
 # 模型 = MAP{columns: SEQ[TEXT], rows: SEQ[SEQ[TEXT]]}；编码按子链插入序输出
 # @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, codec_registry.bs
-# @ai_keywords: hub, csv, 编解码, 表格, 文档, ir
+# @ai_keywords: hub, csv, tsv, 方言, 编解码, 表格, 文档, ir
 # @usage: csv_decode(text, n) 返回模型信封；csv_encode(model) 输出 CSV 文本
 # @complexity: medium
 # ================================================================
@@ -18,6 +18,64 @@ import "L4-domain/codec/codec_registry.bs"
 # ----------------------------------------------------------------
 # 一、解析游标
 # ----------------------------------------------------------------
+
+# ----------------------------------------------------------------
+# 零、方言选项（4 个 i32 单元的选项目标）
+# ----------------------------------------------------------------
+#
+# 为什么不走一个 `view CsvOpts`：解码器已经用**模块级游标**（CSV_SRC/POS/LEN），
+# 状态全在那里；再让选项绕函数参数传一遍，就得给 7 个函数各加一个形参。沿用同一
+# 形状 —— 选项也放模块级，由 `csv_decode_opts` 统一写一次。这不是给「全局可变
+# 状态」开例外，是**这一份解析器本来就是单趟非重入**，选项与游标同生共死。
+# **下标**（选项目标里的格号）
+const CO_DELIM  = 0
+const CO_QUOTE  = 1
+const CO_ESCAPE = 2
+const CO_HEADER = 3
+const CO_CELLS  = 4
+
+# **默认值**（RFC 4180）。与上面一组**必须是两套常量**：早先合成一组
+# （下标 44/34/34/1），`csv_set_opts` 于是按偏移 44/34 去读一张 16 字节的
+# 选项表——读的是表外的堆内存，选项静默全不生效，而门禁里看到的是
+# 「每一格都返回默认值」，与「配置根本没生效」这两件事长得一模一样。
+const CSV_DEF_DELIM  = 44
+const CSV_DEF_QUOTE  = 34
+const CSV_DEF_ESCAPE = 34
+const CSV_DEF_HEADER = 1
+
+let CSV_DELIM: I32 = CSV_DEF_DELIM
+let CSV_QUOTE: I32 = CSV_DEF_QUOTE
+let CSV_ESCAPE: I32 = CSV_DEF_ESCAPE
+let CSV_HEADER: I32 = CSV_DEF_HEADER
+
+# 把选项目标写进模块级状态；opt 为 0 时落到 RFC 4180 默认方言。
+# **逐格判存在**（0 = 该格不存在）：少写一格就静默用默认值，而「哪几格生效」
+# 取决于本函数的哪几行被读过 —— 那种读数比「全部不生效」更难查。
+# 分隔符/引号/转义再各判一档 1..255：0 字节是 NUL，当分隔符没有意义，
+# 而把它当成「该格不存在」比让解析器去切 NUL 更安全。
+#
+# `CO_*` 是**格号（i32 下标）**，所以取格要 `+ CO_x * 4` —— 少乘这一个 4，
+# 三格全从同一处读、第四格读的是别的格的字节，读数是「配置完全没生效」，
+# 与「下标写错」长得一模一样。
+fn csv_set_opts(opt: Ptr) -> Void:
+    CSV_DELIM = CSV_DEF_DELIM
+    CSV_QUOTE = CSV_DEF_QUOTE
+    CSV_ESCAPE = CSV_DEF_ESCAPE
+    CSV_HEADER = CSV_DEF_HEADER
+    when opt == 0 as Ptr:
+        return
+    let d: I32 = hub_ptr_read_u8(hub_ptr_add(opt, CO_DELIM * 4)) as I32
+    let q: I32 = hub_ptr_read_u8(hub_ptr_add(opt, CO_QUOTE * 4)) as I32
+    let e: I32 = hub_ptr_read_u8(hub_ptr_add(opt, CO_ESCAPE * 4)) as I32
+    let h: I32 = hub_ptr_read_u8(hub_ptr_add(opt, CO_HEADER * 4)) as I32
+    when d > 0:
+        CSV_DELIM = d
+    when q > 0:
+        CSV_QUOTE = q
+    when e > 0:
+        CSV_ESCAPE = e
+    CSV_HEADER = h
+    return
 
 let CSV_SRC: Ptr = 0 as Ptr
 let CSV_POS: I32 = 0
@@ -38,33 +96,55 @@ fn csv_cur() -> I32:
 fn csv_parse_field() -> Ptr:
     let buf: Ptr = hub_calloc((CSV_LEN - CSV_POS + 2) as U64, 1)
     let w: I32 = 0
-    when csv_cur() == 34:
-        # 引号模式
+    when csv_cur() == CSV_QUOTE:
+        # 引号模式：**只有引号与转义两种字节有语法意义**，其余（含换行）按字面收。
+        # 这一格是 RFC 4180 §2.6 的「quoted field 允许内嵌 CRLF」，也是本片
+        # 三件方言里最容易写坏的一条 —— 把 `10/13` 一起塞进终止条件，
+        # 引号字段会在第一行就断开，多行字段静默只拿到第一行。
         CSV_POS = CSV_POS + 1
         loop:
             when CSV_POS >= CSV_LEN:
                 break
             let c: I32 = hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS)) as I32
-            when c == 34:
-                # 成对引号 → 字面引号；否则闭引号结束
-                when CSV_POS + 1 < CSV_LEN && hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS + 1)) as I32 == 34:
-                    hub_ptr_write_u8(hub_ptr_add(buf, w), 34)
+            # **顺序即语义**，三格不能换：
+            #   ① 引号与转义**同字节**（默认方言）⇒ 成对引号 = 字面引号。
+            #      它必须排在最前：若先撞上 ③ 的「转义后吃一个字节」，
+            #      `""` 会被吃成「一个引号 + 后一个字节」，RFC 4180 的翻倍规则整个失效。
+            when c == CSV_QUOTE && c == CSV_ESCAPE:
+                when CSV_POS + 1 < CSV_LEN && hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS + 1)) as I32 == CSV_QUOTE:
+                    hub_ptr_write_u8(hub_ptr_add(buf, w), CSV_QUOTE as U8)
                     w = w + 1
                     CSV_POS = CSV_POS + 2
                 else:
                     CSV_POS = CSV_POS + 1
                     break
-            else:
-                hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
-                w = w + 1
+                continue
+            # ② 闭引号（escape 配成别的字节时才轮得到这里）
+            when c == CSV_QUOTE:
                 CSV_POS = CSV_POS + 1
+                break
+            # ③ 转义字符后**必有**一个字节（哪怕紧跟行尾）：吃掉它按字面写。
+            #    越界就写转义符自己 —— 少写一个字节会让后面整段错位。
+            when c == CSV_ESCAPE:
+                when CSV_POS + 1 < CSV_LEN:
+                    hub_ptr_write_u8(hub_ptr_add(buf, w), hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS + 1)))
+                    w = w + 1
+                    CSV_POS = CSV_POS + 2
+                else:
+                    hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+                    w = w + 1
+                    CSV_POS = CSV_POS + 1
+                continue
+            hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+            w = w + 1
+            CSV_POS = CSV_POS + 1
         return buf
     # 普通模式
     loop:
         when CSV_POS >= CSV_LEN:
             break
         let c: I32 = hub_ptr_read_u8(hub_ptr_add(CSV_SRC, CSV_POS)) as I32
-        when c == 44 || c == 10 || c == 13:
+        when c == CSV_DELIM || c == 10 || c == 13:
             break
         hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
         w = w + 1
@@ -81,7 +161,7 @@ fn csv_parse_row(a: Ptr, seq: U64) -> Void:
         let f: Ptr = csv_parse_field()
         ir_append_child(a, seq, ir_text(a, f))
         let c: I32 = csv_cur()
-        when c == 44:
+        when c == CSV_DELIM:
             CSV_POS = CSV_POS + 1
             continue
         # 换行容错：\r\n 或 \n 均视为行结束
@@ -93,6 +173,14 @@ fn csv_parse_row(a: Ptr, seq: U64) -> Void:
         when c == 10:
             CSV_POS = CSV_POS + 1
             return
+        # **必须推进一格**：字段解析器可能一个字节都没吃（首字节就是它的终止符），
+        # 而这里又不认它 —— 于是外层 `while CSV_POS < CSV_LEN` 以零步长转圈，
+        # **解码器挂死**。挂死比报错糟得多：报错至少是有限的动作，挂死是把
+        # 一个畸形输入放大成一次超时。这里吃掉一个字节，代价是多出一个空字段
+        # （数据损坏是**可见且有限**的）。形状正确的输入走不到这一格 ——
+        # 字段解析器与本函数用的是同一个 CSV_DELIM。
+        when CSV_POS < CSV_LEN:
+            CSV_POS = CSV_POS + 1
         return
 
 # ----------------------------------------------------------------
@@ -101,7 +189,8 @@ fn csv_parse_row(a: Ptr, seq: U64) -> Void:
 # 空文件返回空模型；列数以表头为准，短行缺列不补
 # ----------------------------------------------------------------
 
-fn csv_decode(data: Ptr, n: I32) -> Ptr:
+fn csv_decode_opts(opt: Ptr, data: Ptr, n: I32) -> Ptr:
+    csv_set_opts(opt)
     CSV_SRC = data
     CSV_POS = 0
     CSV_LEN = n
@@ -110,7 +199,11 @@ fn csv_decode(data: Ptr, n: I32) -> Ptr:
     ir_set_root(a, root)
     # columns
     let cols: U64 = ir_seq(a)
-    csv_parse_row(a, cols)
+    # **表头语义**：header==0 时首行也是数据，columns 留空 —— 不能照样
+    # `csv_parse_row` 一次，那会把第一行数据**同时**吃掉（列名里是它、
+    # rows 里没有它），往返一次就少一行，且丢的是哪一行取决于内容。
+    when CSV_HEADER != 0:
+        csv_parse_row(a, cols)
     let pc: U64 = ir_pair(a, "columns" as Ptr, cols)
     ir_append_child(a, root, pc)
     # rows
@@ -125,6 +218,9 @@ fn csv_decode(data: Ptr, n: I32) -> Ptr:
     ir_append_child(a, root, pr)
     return ir_model_create(a)
 
+fn csv_decode(data: Ptr, n: I32) -> Ptr:
+    return csv_decode_opts(0 as Ptr, data, n)
+
 # ----------------------------------------------------------------
 # 五、编码：IR → CSV
 # 算法：columns 与 rows 两个序列逐元素输出；含逗号/引号/换行的
@@ -133,14 +229,15 @@ fn csv_decode(data: Ptr, n: I32) -> Ptr:
 
 fn csv_write_field(out: HubSlice, s: Ptr):
     let n: I32 = hub_strlen(s)
-    # 探测是否需要引号包裹
+    # 探测是否需要引号包裹。**分隔符按方言取**：写死 44 的话，
+    # 分号方言下含分号的字段会被裸写出去，解回来就是一个字段（分隔符丢失）。
     let need: U8 = 0
     let i: I32 = 0
     loop:
         when i >= n:
             break
         let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
-        when c == 44 || c == 34 || c == 10 || c == 13:
+        when c == CSV_DELIM || c == CSV_QUOTE || c == CSV_ESCAPE || c == 10 || c == 13:
             need = 1 as U8
         i = i + 1
     when need == 0:
@@ -151,20 +248,34 @@ fn csv_write_field(out: HubSlice, s: Ptr):
             slice_push(out, hub_ptr_add(s, j))
             j = j + 1
         return
-    slice_wbyte(out, 0x22)
+    slice_wbyte(out, CSV_QUOTE as I32)
     let k: I32 = 0
     loop:
         when k >= n:
             break
         let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, k)) as I32
-        when c == 34:
-            # 引号翻倍转义
-            slice_wbyte(out, 0x22)
-            slice_wbyte(out, 0x22)
-        else:
-            slice_push(out, hub_ptr_add(s, k))
+        # **每个分支自己 `k = k + 1; continue`**：本语言的 `when` 是**一串独立
+        # 的 if**，不是 else-if 链 —— 写 `when A: ... else: ...` 才是链。写成
+        # 「三个 when + 一个 else」时，命中的分支做完还会**继续往下走**，
+        # 于是一个引号被转义两次（`""` 出去变成 `"""`），往返直接破。
+        when c == CSV_ESCAPE:
+            # **写成「转义 + 自己」而不是「转义翻倍」**：escape 配成 `\` 时
+            # 引号字段内的 `\` 要写成 `\\`、引号要写成 `\"`；默认方言下
+            # escape==quote，这一格就是 RFC 4180 的 `""`。
+            slice_wbyte(out, CSV_ESCAPE)
+            slice_wbyte(out, c)
+            k = k + 1
+            continue
+        when c == CSV_QUOTE && CSV_QUOTE != CSV_ESCAPE:
+            # 引号与转义不同字节时，闭引号字符**在字段内部**必须转义，
+            # 否则它会被解回来当成闭引号，字段从那里截断。
+            slice_wbyte(out, CSV_ESCAPE)
+            slice_wbyte(out, c)
+            k = k + 1
+            continue
+        slice_push(out, hub_ptr_add(s, k))
         k = k + 1
-    slice_wbyte(out, 0x22)
+    slice_wbyte(out, CSV_QUOTE as I32)
 
 # 输出一行：SEQ 的 TEXT 子逐个写出
 fn csv_write_row(out: HubSlice, a: Ptr, seq: U64):
@@ -174,14 +285,15 @@ fn csv_write_row(out: HubSlice, a: Ptr, seq: U64):
         when i >= n:
             break
         when i > 0:
-            slice_wbyte(out, 0x2C)
+            slice_wbyte(out, CSV_DELIM)
         let s: Ptr = ir_text_of(a, ir_child_at(a, seq, i as I32))
         when s != 0:
             csv_write_field(out, s)
         i = i + 1
     slice_wbyte(out, 0x0A)
 
-fn csv_encode(hub: Ptr) -> HubSlice:
+fn csv_encode_opts(opt: Ptr, hub: Ptr) -> HubSlice:
+    csv_set_opts(opt)
     let out: HubSlice = slice_create(1, 256)
     when hub == 0:
         return out
@@ -191,8 +303,13 @@ fn csv_encode(hub: Ptr) -> HubSlice:
     let root: U64 = ir_model_root(hub)
     let cols: U64 = ir_map_find(a, root, "columns")
     let rows: U64 = ir_map_find(a, root, "rows")
+    # **空列名不写行**：header=0 模型的 columns 是个空序列，
+    # 只判 `cols != 0` 会照样走 csv_write_row —— 零个子元素写出来就是一个
+    # 裸换行，于是**每行数据前面多一行空行**，往返一次行数就 +1。
+    # 这是「元素个数为 0 的序列」与「不存在」两件事的差别。
     when cols != 0:
-        csv_write_row(out, a, cols)
+        when ir_child_count(a, cols) > 0:
+            csv_write_row(out, a, cols)
     when rows != 0:
         let m: U32 = ir_child_count(a, rows)
         let i: U32 = 0
@@ -207,5 +324,12 @@ fn csv_encode(hub: Ptr) -> HubSlice:
 # 六、挂载入口
 # ----------------------------------------------------------------
 
+fn csv_encode(hub: Ptr) -> HubSlice:
+    return csv_encode_opts(0 as Ptr, hub)
+
+# 按方言注册一个具名 codec（`csv_codec_dialect("tsv", opt)` → `codec_decode("tsv", …)`）。
+# **注册表里的 decode_fn 签名固定是 `(Ptr, I32)`**，方言塞不进签名，所以这条路
+# 只能是「注册时把选项烤进一张表、decode_fn 从表里取」——本轮不收，
+# 免得一个签名不匹配的门禁红在那里没人看见。方言的正规入口是 `_opts` 两个函数。
 fn csv_codec() -> Codec:
     return codec_create("csv", "csv", "csv", csv_decode, csv_encode)
