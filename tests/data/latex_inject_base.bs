@@ -1,0 +1,525 @@
+# ================================================================
+# @title: LaTeX 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: LaTeX ↔ IR DOC 双向转换：`\section`/`\subsection`/`\subsubsection`/
+#   `\paragraph` → HEADING（级别 1/2/3/4）；`\begin{itemize}`+`\item` → LIST；
+#   `\begin{quote}` → QUOTE；`\begin{verbatim}` → CODE；`\title{}` → 文档标题；
+#   其余非空行 → PARA。**行内命令（`\textbf{}` 等）不进 IR** —— DOC 树只有块级
+#   节点，行内标记在块文本里**原样保留**（解出来是什么，编回去还是什么）。
+#   **未识别的环境与命令不丢**：作为 PARA 文本透传，于是任何输入都不会被吃掉一段。
+#   **往返不是逐字节一致**（有意记下，不靠注释声称）：`\begin{itemize}` 这类
+#   定界行在 IR 里没有落点，编码侧按**规范形**重新发出；原文里的空行、注释、
+#   缩进差异一律不保留。门禁 `tests/cases/latex.bs` 用规范形夹具钉逐字节往返，
+#   另用非规范形夹具钉「归一化到什么形状」。
+#   **不解析**：`\documentclass`/`\usepackage`/`\begin{document}` 等导言区命令
+#   按 PARA 透传（它们是文档结构的一部分，但本期 IR 没有对应节点）。
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs, codec_registry.bs
+# @ai_keywords: hub, latex, tex, 编解码, 文档, 块级元素, ir
+# @usage: codec_register(latex_codec()) 后 codec_decode("latex", data, n) 返回 HubIrModel 信封
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、解析游标
+# ----------------------------------------------------------------
+
+let L_SRC: Ptr = 0 as Ptr
+let L_POS: I32 = 0
+let L_LEN: I32 = 0
+let L_ACC: Ptr = 0 as Ptr
+
+# 读取一行到堆串（不含换行），游标越过 CRLF/LF；返回行长
+fn l_read_line(out_ptr: Ptr) -> I32:
+    let buf: Ptr = hub_calloc(1024, 1)
+    let w: I32 = 0
+    loop:
+        when L_POS >= L_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(L_SRC, L_POS)) as I32
+        when c == 10:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        L_POS = L_POS + 1
+    when L_POS < L_LEN && hub_ptr_read_u8(hub_ptr_add(L_SRC, L_POS)) == 13:
+        L_POS = L_POS + 1
+    when L_POS < L_LEN:
+        L_POS = L_POS + 1
+    *(out_ptr as *Ptr) = buf
+    return w
+
+# 行首空白数（用于判断缩进；本解析器不靠缩进分派，只用于诊断）
+fn l_indent(line: Ptr, len: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) != 32:
+            break
+        i = i + 1
+    return i
+
+# 段落累积缓冲（**模块级**：BS 的嵌套函数在 codegen 阶段被拒，
+# 「cannot use local functions」，所以累积状态只能提到模块级）
+
+# 把累积缓冲 flush 成指定块
+fn l_flush(a: Ptr, root: U64, btype: U8, level: I32) -> Void:
+    when L_ACC != 0:
+        l_add_block(a, root, btype, level, L_ACC)
+        L_ACC = 0 as Ptr
+    return
+
+# 去掉行首空白后的视图（不复制，只移指针）
+fn l_trim(line: Ptr, len: I32) -> Ptr:
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) != 32:
+            break
+        i = i + 1
+    return hub_ptr_add(line, i)
+
+# 块子节点：TEXT 载荷 + tag 低 8 位块种类、位 8-15 标题级别
+fn l_add_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    let h: U64 = ir_text(a, text)
+    ir_set_tag(a, h, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_append_child(a, root, h)
+
+# ----------------------------------------------------------------
+# 二、命令识别
+# ----------------------------------------------------------------
+
+# 行是否以 `\cmd{` 开头（cmd 为反斜杠后的名字，不含反斜杠）
+fn l_at_cmd(line: Ptr, len: I32, cmd: Ptr) -> Bool:
+    let cn: I32 = hub_strlen(cmd)
+    when len < cn + 2:
+        return false
+    when hub_ptr_read_u8(line) != 92:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= cn:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, 1 + i)) != hub_ptr_read_u8(hub_ptr_add(cmd, i)):
+            return false
+        i = i + 1
+    return hub_ptr_read_u8(hub_ptr_add(line, 1 + cn)) == 123
+
+# 行是否以 `\cmd` 开头且**后面不是字母**（`\item` 的参数是空格分隔的，
+# 不是花括号 —— 拿 `l_at_cmd` 去匹配 `\item one` 会因为它后面是空格而失配，
+# 于是列表项全部掉进「透传成段落」那一支，`egin{itemize}` 一个也出不来）
+fn l_at_word(line: Ptr, len: I32, cmd: Ptr) -> Bool:
+    let cn: I32 = hub_strlen(cmd)
+    when len < cn + 1:
+        return false
+    when hub_ptr_read_u8(line) != 92:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= cn:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, 1 + i)) != hub_ptr_read_u8(hub_ptr_add(cmd, i)):
+            return false
+        i = i + 1
+    # 命令名后面必须是非字母（空格 / 行尾 / 数字参数）
+    when len == cn + 1:
+        return true
+    let c: I32 = hub_ptr_read_u8(hub_ptr_add(line, 1 + cn)) as I32
+    when c >= 97 && c <= 122:
+        return false
+    when c >= 65 && c <= 90:
+        return false
+    return true
+
+# 取 `\cmd` 之后的剩余部分（跳过空白）
+fn l_word_rest(line: Ptr, len: I32, cmd: Ptr) -> Ptr:
+    let cn: I32 = hub_strlen(cmd)
+    let i: I32 = cn + 1
+    loop:
+        when i >= len:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) != 32:
+            break
+        i = i + 1
+    when i >= len:
+        return hub_strdup("" as Ptr)
+    let buf: Ptr = hub_calloc((len - i + 1) as U64, 1)
+    let w: I32 = 0
+    loop:
+        when i >= len:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), hub_ptr_read_u8(hub_ptr_add(line, i)))
+        w = w + 1
+        i = i + 1
+    return buf
+
+# 取 `\cmd{...}` 的花括号内容（**只取第一层**，不配平嵌套括号）。
+# 返回 0 表示没有闭合括号。
+fn l_cmd_arg(line: Ptr, len: I32, cmd: Ptr) -> Ptr:
+    let cn: I32 = hub_strlen(cmd)
+    let start: I32 = cn + 2
+    when start >= len:
+        return 0 as Ptr
+    let buf: Ptr = hub_calloc((len - start + 1) as U64, 1)
+    let w: I32 = 0
+    let i: I32 = start
+    loop:
+        when i >= len:
+            hub_free(buf)
+            return 0 as Ptr
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) == 125:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), hub_ptr_read_u8(hub_ptr_add(line, i)))
+        w = w + 1
+        i = i + 1
+    return buf
+
+# ----------------------------------------------------------------
+# 三、解码：LaTeX → IR DOC 树
+# 算法：逐行状态机。`\begin{X}`/`\end{X}` 切换列表/引用/代码三种模式；
+# `\item` 在列表模式里成块；`\section` 系列与 `\title` 直接成块；
+# 其余非空行累积成段落（空行 flush）。**未识别命令按 PARA 透传**。
+# ----------------------------------------------------------------
+
+fn latex_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 || n <= 0:
+        return 0 as Ptr
+    L_SRC = data
+    L_POS = 0
+    L_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_doc(a)
+    ir_set_root(a, root)
+    let title_set: U8 = 0
+    # 模式：0 无 / 1 itemize / 2 enumerate / 3 quote / 4 verbatim
+    let mode: I32 = 0
+
+    loop:
+        when L_POS >= L_LEN:
+            break
+        let linep: Ptr = hub_calloc(8, 1)
+        let len: I32 = l_read_line(linep)
+        let line: Ptr = *(linep as *Ptr)
+        hub_free(linep)
+        let t: Ptr = l_trim(line, len)
+        let tl: I32 = len - l_indent(line, len)
+
+        # ---- verbatim：内容逐行原样累积，直到 \end{verbatim} ----
+        when mode == 4:
+            when l_at_cmd(t, tl, "end") == true:
+                let arg: Ptr = l_cmd_arg(t, tl, "end")
+                when arg != 0:
+                    when hub_str_eq(arg, "verbatim") == true:
+                        l_flush(a, root, DOC_BLOCK_CODE as U8, 0)
+                        mode = 0
+                        hub_free(arg)
+                        hub_free(line)
+                        continue
+                    hub_free(arg)
+            when L_ACC != 0:
+                # **分隔符加在两行之间，不是末尾**：`cat(cat(acc,t),"\n")` 得到的是
+                # `line oneline two\n` —— 换行跑到了段落最后，写回去段落就散了。
+                let m1: Ptr = hub_text_cat2(L_ACC, "\n")
+                let m2: Ptr = hub_text_cat2(m1, t)
+                hub_free(L_ACC)
+                hub_free(m1)
+                L_ACC = m2
+            else:
+                L_ACC = hub_strdup(t)
+            hub_free(line)
+            continue
+
+        # ---- 列表/引用的 \end ----
+        when mode == 1 || mode == 2:
+            when l_at_cmd(t, tl, "end") == true:
+                let arg: Ptr = l_cmd_arg(t, tl, "end")
+                when arg != 0:
+                    when hub_str_eq(arg, "itemize") == true || hub_str_eq(arg, "enumerate") == true:
+                        l_flush(a, root, DOC_BLOCK_LIST as U8, mode - 1)
+                        mode = 0
+                        hub_free(arg)
+                        hub_free(line)
+                        continue
+                    hub_free(arg)
+            when l_at_word(t, tl, "item") == true:
+                let arg: Ptr = l_word_rest(t, tl, "item")
+                when arg != 0:
+                    l_flush(a, root, DOC_BLOCK_LIST as U8, mode - 1)
+                    l_add_block(a, root, DOC_BLOCK_LIST as U8, mode - 1, arg)
+                    hub_free(line)
+                    continue
+            # 列表里的其他行：透传成段落（不丢）
+            when tl > 0:
+                l_flush(a, root, DOC_BLOCK_LIST as U8, 0)
+                l_add_block(a, root, DOC_BLOCK_PARA as U8, 0, t)
+                hub_free(line)
+                continue
+            hub_free(line)
+            continue
+
+        when mode == 3:
+            when l_at_cmd(t, tl, "end") == true:
+                let arg: Ptr = l_cmd_arg(t, tl, "end")
+                when arg != 0:
+                    when hub_str_eq(arg, "quote") == true:
+                        l_flush(a, root, DOC_BLOCK_QUOTE as U8, 0)
+                        mode = 0
+                        hub_free(arg)
+                        hub_free(line)
+                        continue
+                    hub_free(arg)
+            when L_ACC != 0:
+                # **分隔符加在两行之间，不是末尾**：`cat(cat(acc,t),"\n")` 得到的是
+                # `line oneline two\n` —— 换行跑到了段落最后，写回去段落就散了。
+                let m1: Ptr = hub_text_cat2(L_ACC, "\n")
+                let m2: Ptr = hub_text_cat2(m1, t)
+                hub_free(L_ACC)
+                hub_free(m1)
+                L_ACC = m2
+            else:
+                L_ACC = hub_strdup(t)
+            hub_free(line)
+            continue
+
+        # ---- 顶层 ----
+        when tl == 0:
+            l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+            hub_free(line)
+            continue
+
+        # \title → 文档标题
+        when l_at_cmd(t, tl, "title") == true:
+            let arg: Ptr = l_cmd_arg(t, tl, "title")
+            when arg != 0:
+                l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+                when title_set == 0:
+                    title_set = 1 as U8
+                    let th: U64 = ir_text(a, arg)
+                    ir_set_tag(a, th, DOC_IR_TAG_TITLE)
+                    ir_append_child(a, root, th)
+                else:
+                    l_add_block(a, root, DOC_BLOCK_PARA as U8, 0, arg)
+                hub_free(line)
+                continue
+
+        # \section 系列 → HEADING
+        when l_at_cmd(t, tl, "section") == true:
+            let arg: Ptr = l_cmd_arg(t, tl, "section")
+            when arg != 0:
+                l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+                l_add_block(a, root, DOC_BLOCK_HEADING as U8, 1, arg)
+                hub_free(line)
+                continue
+        when l_at_cmd(t, tl, "subsection") == true:
+            let arg: Ptr = l_cmd_arg(t, tl, "subsection")
+            when arg != 0:
+                l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+                l_add_block(a, root, DOC_BLOCK_HEADING as U8, 2, arg)
+                hub_free(line)
+                continue
+        when l_at_cmd(t, tl, "subsubsection") == true:
+            let arg: Ptr = l_cmd_arg(t, tl, "subsubsection")
+            when arg != 0:
+                l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+                l_add_block(a, root, DOC_BLOCK_HEADING as U8, 3, arg)
+                hub_free(line)
+                continue
+        when l_at_cmd(t, tl, "paragraph") == true:
+            let arg: Ptr = l_cmd_arg(t, tl, "paragraph")
+            when arg != 0:
+                l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+                l_add_block(a, root, DOC_BLOCK_HEADING as U8, 4, arg)
+                hub_free(line)
+                continue
+
+        # \begin 系列
+        when l_at_cmd(t, tl, "begin") == true:
+            let arg: Ptr = l_cmd_arg(t, tl, "begin")
+            when arg != 0:
+                l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+                when hub_str_eq(arg, "itemize") == true:
+                    mode = 1
+                else when hub_str_eq(arg, "enumerate") == true:
+                    mode = 2
+                    # **有序/无序必须落进 IR**：`\begin{enumerate}` 解完再编回成
+                    # `itemize` 的话，「这是有序列表」这条信息凭空消失，
+                    # 而两份内容只差编号的文档在 IR 里变得一模一样。
+                    # 落在 LIST 块的 level 位上（LIST 本来不用 level）。
+                else when hub_str_eq(arg, "quote") == true:
+                    mode = 3
+                else when hub_str_eq(arg, "verbatim") == true:
+                    mode = 4
+                else:
+                    # **未识别的环境不丢**：定界行与内容都按 PARA 透传
+                    l_add_block(a, root, DOC_BLOCK_PARA as U8, 0, t)
+                hub_free(arg)
+                hub_free(line)
+                continue
+
+        # \item 出现在列表模式之外：透传
+        when l_at_word(t, tl, "item") == true:
+            l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+            l_add_block(a, root, DOC_BLOCK_PARA as U8, 0, t)
+            hub_free(line)
+            continue
+
+        # 其余：累积成段落（行间补换行）
+        when L_ACC != 0:
+            let m1: Ptr = hub_text_cat2(L_ACC, "\n")
+            let m2: Ptr = hub_text_cat2(m1, t)
+            hub_free(L_ACC)
+            hub_free(m1)
+            L_ACC = m2
+        else:
+            L_ACC = hub_strdup(t)
+        hub_free(line)
+
+    l_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+    when L_ACC != 0:
+        hub_free(L_ACC)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 四、编码：IR DOC 树 → LaTeX
+# 算法：遍历 DOC 子链，按 tag 还原命令语法。**规范形**：
+#   列表 = `\begin{itemize}` + 每项 `\item X` + `\end{itemize}`；
+#   引用 = `\begin{quote}` + 文本 + `\end{quote}`；
+#   代码 = `\begin{verbatim}` + 文本 + `\end{verbatim}`。
+#   原文的空行/注释/缩进**不保留**（见头注释的往返不对称说明）。
+# ----------------------------------------------------------------
+
+fn lt_puts(out: HubSlice, s: Ptr):
+    when s == 0:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+fn lt_nl(out: HubSlice):
+    slice_wbyte(out, 0x0A)
+
+fn lt_enc_heading(out: HubSlice, level: I32, text: Ptr):
+    when level == 1:
+        lt_puts(out, "\\section{" as Ptr)
+    else when level == 2:
+        lt_puts(out, "\\subsection{" as Ptr)
+    else when level == 3:
+        lt_puts(out, "\\subsubsection{" as Ptr)
+    else:
+        lt_puts(out, "\\paragraph{" as Ptr)
+    lt_puts(out, text)
+    lt_puts(out, "}" as Ptr)
+    lt_nl(out)
+    lt_nl(out)
+
+fn lt_enc_block(out: HubSlice, btype: U8, level: I32, text: Ptr):
+    when btype == DOC_BLOCK_HEADING:
+        lt_enc_heading(out, level, text)
+        return
+    when btype == DOC_BLOCK_PARA:
+        lt_puts(out, text)
+        lt_nl(out)
+        lt_nl(out)
+        return
+    when btype == DOC_BLOCK_CODE:
+        lt_puts(out, "\\begin{verbatim}" as Ptr)
+        lt_nl(out)
+        lt_puts(out, text)
+        lt_nl(out)
+        lt_puts(out, "\\end{verbatim}" as Ptr)
+        lt_nl(out)
+        return
+    when btype == DOC_BLOCK_QUOTE:
+        lt_puts(out, "\\begin{quote}" as Ptr)
+        lt_nl(out)
+        lt_puts(out, text)
+        # **文本与 `\end{quote}` 之间要有换行**：少了它写回去是
+        # `quoted\end{quote}` —— 同一行，而原文是两行。
+        lt_nl(out)
+        lt_puts(out, "\\end{quote}" as Ptr)
+        lt_nl(out)
+        return
+    when btype == DOC_BLOCK_LIST:
+        lt_puts(out, "\\begin{itemize}" as Ptr)
+        lt_nl(out)
+        lt_puts(out, "\\item " as Ptr)
+        lt_puts(out, text)
+        lt_nl(out)
+        lt_puts(out, "\\end{itemize}" as Ptr)
+        lt_nl(out)
+        return
+    when btype == DOC_BLOCK_HR:
+        lt_puts(out, "\\hrule" as Ptr)
+        lt_nl(out)
+
+fn latex_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return out
+    let n: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        let tg: U16 = ir_tag(a, h)
+        let text: Ptr = ir_text_of(a, h)
+        when tg == DOC_IR_TAG_TITLE:
+            lt_puts(out, "\\title{" as Ptr)
+            lt_puts(out, text)
+            lt_puts(out, "}" as Ptr)
+            lt_nl(out)
+            lt_nl(out)
+            i = i + 1
+        else when (tg & 255) as U8 == DOC_BLOCK_LIST:
+            # **连续 LIST 项合并成一个环境**。逐项各包一个 `itemize` 也能编译，
+            # 但那是把「解码时一个 `\item` 一个块」的决策漏进了输出 ——
+            # 原文里两个项本该在同一个环境里，合并才叫往返。
+            let ord0: I32 = (tg / DOC_IR_TAG_HLEVEL) as I32
+            when ord0 != 0:
+                lt_puts(out, "\\begin{enumerate}" as Ptr)
+            else:
+                lt_puts(out, "\\begin{itemize}" as Ptr)
+            lt_nl(out)
+            loop:
+                when i >= n:
+                    break
+                let h2: U64 = ir_child_at(a, root, i)
+                let tg2: U16 = ir_tag(a, h2)
+                when (tg2 & 255) as U8 != DOC_BLOCK_LIST:
+                    break
+                lt_puts(out, "\\item " as Ptr)
+                lt_puts(out, ir_text_of(a, h2))
+                lt_nl(out)
+                i = i + 1
+            when ord0 != 0:
+                lt_puts(out, "\\end{enumerate}" as Ptr)
+            else:
+                lt_puts(out, "\\end{itemize}" as Ptr)
+            lt_nl(out)
+        else:
+            lt_enc_block(out, (tg & 255) as U8, (tg / DOC_IR_TAG_HLEVEL) as I32, text)
+            i = i + 1
+    return out
+
+fn latex_codec() -> Codec:
+    return codec_create("latex", "latex", "latex", latex_decode, latex_encode)

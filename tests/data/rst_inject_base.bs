@@ -1,0 +1,467 @@
+# ================================================================
+# @title: reStructuredText 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: reStructuredText ↔ IR DOC 双向转换：下划线标题（`=`→1 / `-`→2 /
+#   `~`→3 / `^`→4 / `"`→5，**固定映射**，不按 reST 的「出现顺序定级」）、
+#   无序列表（`* ` / `- ` / `+ `）与有序列表（`1. ` / `1) `）→ LIST
+#   （有序落在 level 位）、字面块（`::` 后接缩进段）→ CODE、指令（`.. name::`）
+#   → QUOTE、其余非空行 → PARA。**行内标记（`**bold**` 等）不进 IR**，
+#   在块文本里原样保留。**未识别构造不丢**：作为 PARA 透传。
+#   **往返不是逐字节一致**（有意记下）：编码侧按规范形重新发出
+#   （标题下划线取级别对应字符、列表符统一为 `* `、字面块统一 `::` + 4 空格缩进），
+#   原文的空行/缩进差异/注释一律不保留。门禁 `tests/cases/rst.bs` 用规范形夹具
+#   钉逐字节往返，另用非规范形夹具钉归一化形状。
+#   **不实现**：reST 的「下划线字符按**出现顺序**定级」（第一次出现的字符是 1 级、
+#   第二次是 2 级……）。本期用固定字符→级别映射，于是同一份文档里
+#   `---` 永远是 2 级 —— 与 reST 语义不同，如实记在此。
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs, codec_registry.bs
+# @ai_keywords: hub, rst, restructuredtext, 编解码, 文档, 块级元素, ir
+# @usage: codec_register(rst_codec()) 后 codec_decode("rst", data, n) 返回 HubIrModel 信封
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、解析游标
+# ----------------------------------------------------------------
+
+let R_SRC: Ptr = 0 as Ptr
+let R_POS: I32 = 0
+let R_LEN: I32 = 0
+# 段落累积与「下划线标题候选行」缓冲（**全部模块级**：BS 的嵌套函数在
+# codegen 阶段被拒，「cannot use local functions」，这些状态只能提到模块级）
+let R_ACC: Ptr = 0 as Ptr
+let R_PEND: Ptr = 0 as Ptr
+let R_PEND_LEN: I32 = 0
+let R_PEND_IND: I32 = 0
+
+fn r_read_line(out_ptr: Ptr) -> I32:
+    let buf: Ptr = hub_calloc(1024, 1)
+    let w: I32 = 0
+    loop:
+        when R_POS >= R_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(R_SRC, R_POS)) as I32
+        when c == 10:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        R_POS = R_POS + 1
+    when R_POS < R_LEN && hub_ptr_read_u8(hub_ptr_add(R_SRC, R_POS)) == 13:
+        R_POS = R_POS + 1
+    when R_POS < R_LEN:
+        R_POS = R_POS + 1
+    *(out_ptr as *Ptr) = buf
+    return w
+
+fn r_add_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    let h: U64 = ir_text(a, text)
+    ir_set_tag(a, h, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_append_child(a, root, h)
+
+fn r_flush(a: Ptr, root: U64, btype: U8, level: I32) -> Void:
+    when R_ACC != 0:
+        r_add_block(a, root, btype, level, R_ACC)
+        R_ACC = 0 as Ptr
+    return
+
+# 行首空白数
+fn r_indent(line: Ptr, len: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) != 32:
+            break
+        i = i + 1
+    return i
+
+# 下划线字符 → 级别；不是下划线字符返回 0
+fn r_uline_level(c: I32) -> I32:
+    when c == 61:
+        return 1
+    when c == 45:
+        return 2
+    when c == 126:
+        return 3
+    when c == 94:
+        return 4
+    when c == 34:
+        return 5
+    return 0
+
+# 级别 → 下划线字符
+fn r_uline_char(level: I32) -> I32:
+    when level == 1:
+        return 61
+    when level == 2:
+        return 45
+    when level == 3:
+        return 126
+    when level == 4:
+        return 94
+    return 34
+
+# 整行是否同一种下划线字符（长度 >= 1）
+fn r_is_uline(line: Ptr, len: I32) -> Bool:
+    when len < 1:
+        return false
+    let c: I32 = hub_ptr_read_u8(line) as I32
+    when r_uline_level(c) == 0:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(line, i)) as I32 != c:
+            return false
+        i = i + 1
+    return true
+
+# 把 R_PEND 当作普通段落出掉（结构性规则撞上它时用）
+fn r_pend_para(a: Ptr, root: U64) -> Void:
+    when R_PEND != 0:
+        r_add_block(a, root, DOC_BLOCK_PARA as U8, 0, R_PEND)
+        R_PEND = 0 as Ptr
+        R_PEND_LEN = 0
+    return
+
+# flush 全部：先 R_PEND 后 R_ACC
+fn r_flush_all(a: Ptr, root: U64) -> Void:
+    r_pend_para(a, root)
+    r_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+    return
+
+# ----------------------------------------------------------------
+# 二、解码：reST → IR DOC 树
+# 算法：逐行状态机，**需要向前看一行**（下划线标题的判定依赖下一行），
+# 所以用 `prev` 缓冲上一行文本；字面块用缩进判定。
+# ----------------------------------------------------------------
+
+fn rst_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 || n <= 0:
+        return 0 as Ptr
+    R_SRC = data
+    R_POS = 0
+    R_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_doc(a)
+    ir_set_root(a, root)
+    let title_set: U8 = 0
+    let in_code: I32 = 0
+    let code_ind: I32 = 0
+    loop:
+        when R_POS >= R_LEN:
+            break
+        let linep: Ptr = hub_calloc(8, 1)
+        let len: I32 = r_read_line(linep)
+        let line: Ptr = *(linep as *Ptr)
+        hub_free(linep)
+        let ind: I32 = r_indent(line, len)
+        # 预读用的游标快照（**块内空行判断要向前看一行**，而 `r_read_line`
+        # 是消费型的，看完必须还原，否则那一行被静默吃掉）
+        let save: I32 = R_POS
+
+        # ---- 字面块：缩进段逐行原样累积 ----
+        # `code_ind == 0` 表示**还没定**：字面块的缩进由**第一个非空内容行**决定，
+        # 而不是由 `::` 那行的缩进 +1 猜 —— 猜的话 `A literal::` 后面跟 4 空格
+        # 的块会被剥成 3 空格，写回去缩进就变了。
+        when in_code == 1:
+            when len == 0:
+                # 空行：看下一行缩进决定是否出块。**BS 的 when 守卫不支持 `or`**。
+                let lp2: Ptr = hub_calloc(8, 1)
+                let l2: I32 = r_read_line(lp2)
+                let ln2: Ptr = *(lp2 as *Ptr)
+                hub_free(lp2)
+                # **必须还原游标**：`r_read_line` 是**消费型**的，预读一行就把它
+                # 从输入里吃掉。不还原的话，块内空行之后那一行内容会被静默跳过
+                # —— 症状是「字面块只剩第一行」，而没有任何报错。
+                R_POS = save
+                let endblk: I32 = 0
+                when l2 == 0:
+                    endblk = 1
+                when code_ind > 0 && r_indent(ln2, l2) < code_ind:
+                    endblk = 1
+                when endblk == 1:
+                    in_code = 0
+                    r_flush(a, root, DOC_BLOCK_CODE as U8, 0)
+                    hub_free(ln2)
+                    hub_free(line)
+                    continue
+                # **块内空行不保留**（本期取舍，见头注释）：保留它就要处理
+                # 「空行后跟更浅缩进」与「块内真空行」的歧义，而规范形夹具
+                # 本来就不用块内空行。
+                hub_free(ln2)
+                hub_free(line)
+                continue
+            when code_ind == 0:
+                # 第一个内容行：它的缩进就是块的缩进
+                code_ind = ind
+            when ind < code_ind:
+                in_code = 0
+                r_flush(a, root, DOC_BLOCK_CODE as U8, 0)
+                # **不 continue**：这一行本身还要按顶层规则再判一次
+            else:
+                let body: Ptr = hub_ptr_add(line, code_ind)
+                when R_ACC != 0:
+                    let m1: Ptr = hub_text_cat2(R_ACC, "\n")
+                    let m2: Ptr = hub_text_cat2(m1, body)
+                    hub_free(R_ACC)
+                    hub_free(m1)
+                    R_ACC = m2
+                else:
+                    R_ACC = hub_strdup(body)
+                hub_free(line)
+                continue
+
+        when len == 0:
+            r_flush_all(a, root)
+            continue
+
+        # ---- 下划线标题 ----
+        when R_PEND != 0 && r_is_uline(line, len) == true:
+            let lv: I32 = r_uline_level(hub_ptr_read_u8(line) as I32)
+            when len >= R_PEND_LEN - R_PEND_IND:
+                # **只 flush R_ACC，不能 flush_all**：R_PEND 是标题文本本身，
+                # 被 r_pend_para 当段落出掉之后，下面 ir_text(a, R_PEND) 读到的是
+                # 已清空的指针 —— 症状是「标题文本出现在段落里、标题位置只剩一条
+                # 下划线」，而 IR 里那个 TITLE 节点的 text 是 null。
+                r_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+                when lv == 1 && title_set == 0:
+                    title_set = 1 as U8
+                    let th: U64 = ir_text(a, R_PEND)
+                    ir_set_tag(a, th, DOC_IR_TAG_TITLE)
+                    ir_append_child(a, root, th)
+                else:
+                    r_add_block(a, root, DOC_BLOCK_HEADING as U8, lv, R_PEND)
+                R_PEND = 0 as Ptr
+                R_PEND_LEN = 0
+                hub_free(line)
+                continue
+            # 下划线太短：两行都按段落
+            r_pend_para(a, root)
+            r_add_block(a, root, DOC_BLOCK_PARA as U8, 0, line)
+            continue
+
+        # ---- 指令 `.. name::` ----
+        when len >= 4 && hub_ptr_read_u8(line) == 46 && hub_ptr_read_u8(hub_ptr_add(line, 1)) == 46 && hub_ptr_read_u8(hub_ptr_add(line, 2)) == 32:
+            r_flush_all(a, root)
+            r_add_block(a, root, DOC_BLOCK_QUOTE as U8, 0, line)
+            hub_free(line)
+            continue
+
+        # ---- 无序列表 ----
+        when len >= 2 && (hub_ptr_read_u8(line) == 42 || hub_ptr_read_u8(line) == 43 || hub_ptr_read_u8(line) == 45) && hub_ptr_read_u8(hub_ptr_add(line, 1)) == 32:
+            r_flush_all(a, root)
+            r_add_block(a, root, DOC_BLOCK_LIST as U8, 0, hub_ptr_add(line, 2))
+            hub_free(line)
+            continue
+
+        # ---- 有序列表 `1. ` / `1) ` ----
+        when len >= 3 && hub_ptr_read_u8(line) >= 48 && hub_ptr_read_u8(line) <= 57:
+            let c2: I32 = hub_ptr_read_u8(hub_ptr_add(line, 1)) as I32
+            when c2 == 46 || c2 == 41:
+                when hub_ptr_read_u8(hub_ptr_add(line, 2)) == 32:
+                    r_flush_all(a, root)
+                    r_add_block(a, root, DOC_BLOCK_LIST as U8, 1, hub_ptr_add(line, 3))
+                    hub_free(line)
+                    continue
+
+        # ---- 字面块：行尾 `::` ----
+        when len >= 2 && hub_ptr_read_u8(hub_ptr_add(line, len - 1)) == 58 && hub_ptr_read_u8(hub_ptr_add(line, len - 2)) == 58:
+            r_flush_all(a, root)
+            when len > 2:
+                # lead **不含 `::`**：`::` 由 CODE 编码侧补出。整行透传的话
+                # `::` 会出现两次（段落里一次、字面块标记再一次）。
+                let lead: Ptr = hub_calloc((len - 1) as U64, 1)
+                hub_memcpy(lead, line, (len - 2) as U64)
+                r_add_block(a, root, DOC_BLOCK_PARA as U8, 0, lead)
+            in_code = 1
+            code_ind = 0
+            hub_free(line)
+            continue
+
+        # ---- 水平分隔线：整行 4 个以上同种下划线字符 ----
+        when len >= 4 && r_is_uline(line, len) == true:
+            r_flush_all(a, root)
+            r_add_block(a, root, DOC_BLOCK_HR as U8, 0, 0 as Ptr)
+            hub_free(line)
+            continue
+
+        # ---- 普通文本行：先让出旧 R_PEND（它没被下划线跟上），再把新行挂上去 ----
+        when R_PEND != 0:
+            when R_ACC != 0:
+                # **分隔符加在两行之间，不是末尾**（同 latex.bs 那处）
+                let m1: Ptr = hub_text_cat2(R_ACC, "\n")
+                let m2: Ptr = hub_text_cat2(m1, R_PEND)
+                hub_free(R_ACC)
+                hub_free(m1)
+                R_ACC = m2
+                hub_free(R_PEND)
+            else:
+                R_ACC = R_PEND
+            # **必须清空 R_PEND**：它已把所有权交给 R_ACC。不清的话下次
+            # `rst_decode` 调用会拿这个悬垂指针当「下划线标题候选」，
+            # 症状是**时对时错**的标题识别（取决于 arena 复用了哪块内存）。
+            R_PEND = 0 as Ptr
+            R_PEND_LEN = 0
+        R_PEND = hub_strdup(line)
+        R_PEND_LEN = len
+        R_PEND_IND = ind
+        hub_free(line)
+
+    when R_PEND != 0:
+        when R_ACC != 0:
+            let m1: Ptr = hub_text_cat2(R_ACC, "\n")
+            let m2: Ptr = hub_text_cat2(m1, R_PEND)
+            hub_free(R_ACC)
+            hub_free(m1)
+            R_ACC = m2
+            hub_free(R_PEND)
+        else:
+            R_ACC = R_PEND
+        R_PEND = 0 as Ptr
+        R_PEND_LEN = 0
+    when in_code == 1:
+        r_flush(a, root, DOC_BLOCK_CODE as U8, 0)
+    r_flush(a, root, DOC_BLOCK_PARA as U8, 0)
+    when R_ACC != 0:
+        hub_free(R_ACC)
+    R_ACC = 0 as Ptr
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 三、编码：IR DOC 树 → reST
+# 算法：遍历 DOC 子链，按块类型还原标记语法。**规范形**：
+#   标题 = 文本 + 下划线（长度取文本长度）；列表 = `* `；有序 = `1. `；
+#   字面块 = `::` + 空行 + 4 空格缩进；引用 = 4 空格缩进（reST 无块引用语法，
+#   缩进即引用）。原文的空行/缩进差异不保留（见头注释）。
+# ----------------------------------------------------------------
+
+fn rs_puts(out: HubSlice, s: Ptr):
+    when s == 0:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+fn rs_nl(out: HubSlice):
+    slice_wbyte(out, 0x0A)
+
+fn rs_indent(out: HubSlice, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_wbyte(out, 0x20)
+        i = i + 1
+
+fn rs_enc_heading(out: HubSlice, level: I32, text: Ptr):
+    rs_puts(out, text)
+    rs_nl(out)
+    let c: I32 = r_uline_char(level)
+    let n: I32 = hub_strlen(text)
+    when n < 1:
+        n = 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(out, c as I32)
+        i = i + 1
+    rs_nl(out)
+    rs_nl(out)
+
+fn rs_enc_block(out: HubSlice, btype: U8, level: I32, text: Ptr):
+    when btype == DOC_BLOCK_HEADING:
+        rs_enc_heading(out, level, text)
+        return
+    when btype == DOC_BLOCK_PARA:
+        rs_puts(out, text)
+        rs_nl(out)
+        rs_nl(out)
+        return
+    when btype == DOC_BLOCK_CODE:
+        rs_puts(out, "::" as Ptr)
+        rs_nl(out)
+        rs_nl(out)
+        rs_indent(out, 4)
+        rs_puts(out, text)
+        rs_nl(out)
+        return
+    when btype == DOC_BLOCK_QUOTE:
+        # **原文 + 单换行，不加缩进**：reST 的 QUOTE 只由指令行（`.. name::`）
+        # 产生，原样渲染才对。加缩进的话 `.. note::` 变成 `    .. note::`，
+        # 而缩进过的指令在 reST 里是**嵌套**，语义变了。
+        rs_puts(out, text)
+        rs_nl(out)
+        return
+    when btype == DOC_BLOCK_LIST:
+        when level != 0:
+            rs_puts(out, "1. " as Ptr)
+        else:
+            rs_puts(out, "* " as Ptr)
+        rs_puts(out, text)
+        rs_nl(out)
+        return
+    when btype == DOC_BLOCK_HR:
+        rs_puts(out, "----" as Ptr)
+        rs_nl(out)
+
+fn rst_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return out
+    let n: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    # `prev_blank` = 前一块的输出**是否以空行结尾**。
+    # PARA 与 HEADING 自带尾随空行（`text\n\n`），LIST/QUOTE/CODE/HR 只带一个
+    # 换行 —— 不区分这两类的话，段落与列表之间会出现**两个**空行，
+    # 而列表与代码之间又会**一个都没有**。
+    let prev_blank: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        let tg: U16 = ir_tag(a, h)
+        let text: Ptr = ir_text_of(a, h)
+        let is_list: I32 = 0
+        when (tg & 255) as U8 == DOC_BLOCK_LIST:
+            is_list = 1
+        # **连续列表项之间不空**（`* a` / `* b` 之间空行合法但不是规范形）；
+        # 其余相邻块之间，当前一块没以空行结尾时补一个。
+        when i > 0 && is_list == 0 && prev_blank == 0:
+            rs_nl(out)
+        when tg == DOC_IR_TAG_TITLE:
+            rs_enc_heading(out, 1, text)
+        else:
+            rs_enc_block(out, (tg & 255) as U8, (tg / DOC_IR_TAG_HLEVEL) as I32, text)
+        # 更新 prev_blank：PARA 与 HEADING 以空行结尾，其余以单换行结尾。
+        # **TITLE 节点的 tag 是 255，`tg & 255` 也是 255**，不匹配 HEADING ——
+        # 漏了它，标题与下一段之间会多出一个空行。
+        when tg == DOC_IR_TAG_TITLE || (tg & 255) as U8 == DOC_BLOCK_PARA || (tg & 255) as U8 == DOC_BLOCK_HEADING:
+            prev_blank = 1
+        else:
+            prev_blank = 0
+        i = i + 1
+    return out
+
+fn rst_codec() -> Codec:
+    return codec_create("rst", "rst", "rst", rst_decode, rst_encode)
