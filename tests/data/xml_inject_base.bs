@@ -1,0 +1,747 @@
+# ================================================================
+# @title: XML 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: XML ↔ IR 双向转换：元素/属性/文本解析，同名兄弟并入 SEQ；编码侧按插入序输出（规范 §10.6）。元素 = MAP 节点，保留键 #name（标签名）/#text（文本）/#selfclosed（自闭合）/#ns（解析出的命名空间 URI，**仅解码侧写**），其余字符串值为属性或子元素。**T-DOC-02**：CDATA 段落按**字面**收（不解实体/字符引用）；`xmlns` / `xmlns:p` 声明按**作用域**解析，元素把解析出的 URI 记在 `#ns`；**DOCTYPE 明确拒收**（回空信封），不再静默跳过。
+#   **命名空间的三条语义**（都按规范，不按「常见做法」）：
+#     · `xmlns` 设**默认**命名空间，只作用于**元素**；不带前缀的**属性**不在任何
+#       命名空间里（规范 Namespaces in XML §3：属性名没有默认值可继承）。
+#     · `xmlns:p` 设前缀 p；未声明的前缀是**命名空间错误 → 整份拒收**，
+#       而不是「当成本地名继续解析」（后者会把一份坏文档解成一份看似合理的树）。
+#     · 声明的作用域是**所在元素及其后代**，闭标签处出栈。
+#   **往返有三处不对称，都由门禁 `tests/cases/xml_ns.bs` 钉住，不靠嘴说**：
+#     · `xmlns` 声明**不重现**。声明吃进了作用域栈，IR 里没有落点，编码无从写回；
+#       `#ns` 同样只是解码侧注解（编码直接跳过，否则会输出 `<#ns>urn:x</#ns>`）。
+#       于是 `<r xmlns="u"><a>x</a></r>` 解完再编是 `<r><a>x</a></r>` ——
+#       **含命名空间的文档往返不是逐字节一致**。元素名/属性名本身仍是限定名、
+#       照原样写回，那部分对称；解析结果以 `#ns` 的形式**可查但不可还原**。
+#       补齐它需要把声明也存进 IR（新增一个 `#nsdecls` 键），本片不做。
+#     · CDATA 解出来是字面文本，编码侧按普通文本转义输出 —— **语义等价、
+#       字节不等价**（CDATA 里的 `&`/`>` 出时会变成 `&amp;`/`&gt;`）。
+#     · 属性键里的 `URI|` 前缀编码时剥掉（`urn:q|q:z="1"` 压根不是合法 XML 名字）。
+#   无命名空间的老文档往返**逐字节不变**（`#ns` 不存在 ⇒ 编码侧一条不多）。
+#   （另有一条**早于本片**的不对称：`#selfclosed` 解出来但编码侧不输出，
+#   `<c/>` 出去是 `<c></c>`。不是本片引入的，钉在 `tests/cases/fmt_xml.bs` 的现状里。）
+#   @related: core.bs, L2-structure/hub_ir.bs, codec_registry.bs
+# @ai_keywords: hub, xml, xmlns, 命名空间, cdata, 编解码, 标记, 文档, ir
+# @usage: codec_register(xml_codec()) 后 codec_decode("xml", data, n) 返回 HubIrModel 信封
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+let X_SRC: Ptr = 0 as Ptr
+let X_POS: I32 = 0
+let X_LEN: I32 = 0
+# 解析错误标志：命名空间未声明前缀 / DOCTYPE 等**明拒**形状都往这里置位，
+# 由 xml_decode 统一出口。局部 return 只退出**一层**递归，错误会一路穿出去
+# 而不被看见 —— 标志位是让「深层的一个错」能变成「整份拒收」的唯一形状。
+let X_ERR: I32 = 0
+
+# ----------------------------------------------------------------
+# 命名空间作用域栈：24 字节一节 {next, prefix, uri}，prefix 为 "" 即默认
+# ----------------------------------------------------------------
+let X_NS: Ptr = 0 as Ptr
+
+fn x_strdup(s: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(s)
+    let c: Ptr = hub_calloc((n + 1) as U64, 1)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        hub_ptr_write_u8(hub_ptr_add(c, i), hub_ptr_read_u8(hub_ptr_add(s, i)))
+        i = i + 1
+    return c
+
+fn x_ns_push(prefix: Ptr, uri: Ptr) -> Void:
+    let nd: Ptr = ptr_calloc(24, 1)
+    ptr_write_ptr(nd, X_NS)
+    ptr_write_ptr(hub_ptr_add(nd, 8), prefix)
+    ptr_write_ptr(hub_ptr_add(nd, 16), uri)
+    X_NS = nd
+    return
+
+fn x_ns_pop() -> Void:
+    when X_NS != 0 as Ptr:
+        X_NS = ptr_read_ptr(X_NS)
+    return
+
+# 查前缀对应 URI；查不到返回 0
+fn x_ns_find(prefix: Ptr) -> Ptr:
+    let c: Ptr = X_NS
+    loop:
+        when c == 0 as Ptr:
+            return 0 as Ptr
+        when hub_str_eq(ptr_read_ptr(hub_ptr_add(c, 8)), prefix):
+            return ptr_read_ptr(hub_ptr_add(c, 16))
+        c = ptr_read_ptr(c)
+    return 0 as Ptr
+
+# 前缀截断（qname 在第一个 ':' 之前的部分）；无 ':' 返回 0
+fn x_prefix_of(qname: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(qname)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 0 as Ptr
+        when hub_ptr_read_u8(hub_ptr_add(qname, i)) == 58 as U8:
+            break
+        i = i + 1
+    when i == 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc((i + 1) as U64, 1)
+    let j: I32 = 0
+    loop:
+        when j >= i:
+            break
+        hub_ptr_write_u8(hub_ptr_add(p, j), hub_ptr_read_u8(hub_ptr_add(qname, j)))
+        j = j + 1
+    hub_ptr_write_u8(hub_ptr_add(p, i), 0 as U8)
+    return p
+
+# 解析限定名 → URI。`is_attr != 0` 时不套用默认命名空间（规范的属性语义）。
+# **未声明的前缀是错误**：置 X_ERR 并回 0，调用方凭 X_ERR 拒收整份文档。
+fn x_ns_resolve(qname: Ptr, is_attr: I32) -> Ptr:
+    let p: Ptr = x_prefix_of(qname)
+    when p == 0 as Ptr:
+        when is_attr != 0:
+            return 0 as Ptr
+        return x_ns_find("" as Ptr)
+    let u: Ptr = x_ns_find(p)
+    hub_free(p)
+    when u == 0 as Ptr:
+        X_ERR = 1
+    return u
+
+fn x_cur() -> I32:
+    when X_POS >= X_LEN:
+        return 0
+    return hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)) as I32
+
+# 跳过空白、注释与处理指令
+#
+# **DOCTYPE 明拒**（`X_ERR = 1`）：它会带来实体定义、内部子集、外部实体与
+# 递归实体展开 —— 一份 `<!DOCTYPE x [<!ENTITY e "…">]>` 能把「解析一个实体」
+# 变成「解析一段由实体拼出来的标记」。早先这里是**静默跳过**：解析器一路读下去，
+# 把声明丢掉当没事，调用方拿到一份看起来正常的树，而**没有任何一处说过它
+# 不完整**。明拒比静默跳过诚实。
+fn x_skip_meta():
+    loop:
+        when X_POS >= X_LEN:
+            return
+        let c: I32 = x_cur()
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            X_POS = X_POS + 1
+            continue
+        when c == 60 && X_POS + 1 < X_LEN:
+            # <!DOCTYPE —— 明拒（CDATA 是 <![CDATA[，不在这条上，见 x_is_cdata）
+            when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 33 as U8 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 2)) == 68 as U8:
+                X_ERR = 1
+                return
+            # <!-- 注释
+            when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 33 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 2)) == 45:
+                X_POS = X_POS + 4
+                loop:
+                    when X_POS + 2 >= X_LEN:
+                        return
+                    when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)) == 45 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 45 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 2)) == 62:
+                        X_POS = X_POS + 3
+                        break
+                    X_POS = X_POS + 1
+                continue
+            # <? 处理指令
+            when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 63:
+                X_POS = X_POS + 2
+                loop:
+                    when X_POS + 1 >= X_LEN:
+                        return
+                    when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)) == 63 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 62:
+                        X_POS = X_POS + 2
+                        break
+                    X_POS = X_POS + 1
+                continue
+        return
+
+# 数字字符 → 数值（base 取 10 或 16；非数字回 -1）
+fn x_digit_val(c: I32, base: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when base == 16 && c >= 97 && c <= 102:
+        return c - 87
+    when base == 16 && c >= 65 && c <= 70:
+        return c - 55
+    return -1
+
+# XML 1.0 Char 产生式：#x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]
+# —— 特别挡住 #x0：它一旦写成字节，这里的 C 字符串就当场截断（与 §113 hub_bytes 同一条纪律）；
+# 代理区 #xD800-#xDFFF 会让产物不是合法 UTF-8，一并拒。
+fn x_cp_ok(cp: I32) -> I32:
+    when cp == 9 || cp == 10 || cp == 13:
+        return 1
+    when cp >= 32 && cp <= 55295:
+        return 1
+    when cp >= 57344 && cp <= 65533:
+        return 1
+    when cp >= 65536 && cp <= 1114111:
+        return 1
+    return 0
+
+# 从 s[i] 的 '&' 识别**数值**字符引用（&#DDD; / &#xHH;，x 只认小写）。
+# 回 -1 = 不是可识别引用（调用方按字面透传）；否则回 cp * 65536 + 消费字节数
+# （cp ≤ 0x10FFFF 只占 21 位，乘 65536 仍稳在 I64 内，不会与低 16 位串味）。
+fn x_scan_charref(s: Ptr, n: I32, i: I32) -> I64:
+    when i + 2 >= n:
+        return -1 as I64
+    when hub_ptr_read_u8(hub_ptr_add(s, i)) != 38:
+        return -1 as I64
+    when hub_ptr_read_u8(hub_ptr_add(s, i + 1)) != 35:
+        return -1 as I64
+    let j: I32 = i + 2
+    let base: I32 = 10
+    when hub_ptr_read_u8(hub_ptr_add(s, j)) == 120:
+        # 只认小写 'x'：XML 的 CharRef 产生式就写小写，`&#X41;` 不是引用
+        base = 16
+        j = j + 1
+    let cp: I64 = 0
+    let digits: I32 = 0
+    loop:
+        when j >= n:
+            break
+        let v: I32 = x_digit_val(hub_ptr_read_u8(hub_ptr_add(s, j)) as I32, base)
+        when v < 0:
+            break
+        # 溢出护栏：数字可以任意长，越过上界就停累加（否则能把 I64 撑爆）
+        when cp <= 1114111:
+            cp = cp * (base as I64) + (v as I64)
+        digits = digits + 1
+        j = j + 1
+    when digits == 0 || j >= n:
+        return -1 as I64
+    when hub_ptr_read_u8(hub_ptr_add(s, j)) != 59:
+        return -1 as I64
+    when x_cp_ok(cp as I32) == 0:
+        return -1 as I64
+    return cp * 65536 + ((j + 1 - i) as I64)
+
+# 码点按 UTF-8 写出（1/2/3/4 字节），回新的写位置
+fn x_put_utf8(out: Ptr, w: I32, cp: I32) -> I32:
+    when cp <= 127:
+        hub_ptr_write_u8(hub_ptr_add(out, w), cp as U8)
+        return w + 1
+    when cp <= 2047:
+        hub_ptr_write_u8(hub_ptr_add(out, w), (192 + (cp / 64)) as U8)
+        hub_ptr_write_u8(hub_ptr_add(out, w + 1), (128 + (cp % 64)) as U8)
+        return w + 2
+    when cp <= 65535:
+        hub_ptr_write_u8(hub_ptr_add(out, w), (224 + (cp / 4096)) as U8)
+        hub_ptr_write_u8(hub_ptr_add(out, w + 1), (128 + ((cp / 64) % 64)) as U8)
+        hub_ptr_write_u8(hub_ptr_add(out, w + 2), (128 + (cp % 64)) as U8)
+        return w + 3
+    hub_ptr_write_u8(hub_ptr_add(out, w), (240 + (cp / 262144)) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, w + 1), (128 + ((cp / 4096) % 64)) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, w + 2), (128 + ((cp / 64) % 64)) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, w + 3), (128 + (cp % 64)) as U8)
+    return w + 4
+
+# 实体还原：五个预定义命名实体（&lt; &gt; &amp; &quot; &apos;）+ 数值字符引用（&#DDD; / &#xHH;）。
+# 认不出的（未声明的命名实体如 &copy;、非法/越界的数值引用）**按字面透传** —— 没有 DTD 就无从
+# 展开，静默换成别的字符才是真篡改；字面保留是无损的（重编码后字符数据不变、第二次起稳定）。
+fn x_text_decode(s: Ptr, n: I32) -> Ptr:
+    let out: Ptr = hub_calloc((n + 1) as U64, 1)
+    let w: I32 = 0
+    let i: I32 = 0
+    let cr: I64 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 3 < n:
+            # 尝试两类短实体
+            when hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 108 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 116 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 59:
+                hub_ptr_write_u8(hub_ptr_add(out, w), 60)
+                w = w + 1
+                i = i + 4
+                continue
+            when hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 103 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 116 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 59:
+                hub_ptr_write_u8(hub_ptr_add(out, w), 62)
+                w = w + 1
+                i = i + 4
+                continue
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 4 < n && hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 97 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 109 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 112 && hub_ptr_read_u8(hub_ptr_add(s, i + 4)) == 59:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 38)
+            w = w + 1
+            i = i + 5
+            continue
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 5 < n && hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 113 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 117 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 111 && hub_ptr_read_u8(hub_ptr_add(s, i + 4)) == 116 && hub_ptr_read_u8(hub_ptr_add(s, i + 5)) == 59:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 34)
+            w = w + 1
+            i = i + 6
+            continue
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 5 < n && hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 97 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 112 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 111 && hub_ptr_read_u8(hub_ptr_add(s, i + 4)) == 115 && hub_ptr_read_u8(hub_ptr_add(s, i + 5)) == 59:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 39)
+            w = w + 1
+            i = i + 6
+            continue
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 38 && i + 3 < n && hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 35:
+            cr = x_scan_charref(s, n, i)
+            when cr >= 0:
+                w = x_put_utf8(out, w, (cr / 65536) as I32)
+                i = i + ((cr % 65536) as I32)
+                continue
+        hub_ptr_write_u8(hub_ptr_add(out, w), hub_ptr_read_u8(hub_ptr_add(s, i)))
+        w = w + 1
+        i = i + 1
+    return out
+
+# 文本拼接：CDATA 与普通文本交替出现时要并成一段（a 为 0 时等价于复制 b）
+fn x_join(a: Ptr, b: Ptr) -> Ptr:
+    when a == 0 as Ptr:
+        let n0: I32 = hub_strlen(b)
+        let c0: Ptr = hub_calloc((n0 + 1) as U64, 1)
+        let i0: I32 = 0
+        loop:
+            when i0 >= n0:
+                break
+            hub_ptr_write_u8(hub_ptr_add(c0, i0), hub_ptr_read_u8(hub_ptr_add(b, i0)))
+            i0 = i0 + 1
+        return c0
+    let na: I32 = hub_strlen(a)
+    let nb: I32 = hub_strlen(b)
+    let c: Ptr = hub_calloc((na + nb + 1) as U64, 1)
+    let i: I32 = 0
+    loop:
+        when i >= na:
+            break
+        hub_ptr_write_u8(hub_ptr_add(c, i), hub_ptr_read_u8(hub_ptr_add(a, i)))
+        i = i + 1
+    let j: I32 = 0
+    loop:
+        when j >= nb:
+            break
+        hub_ptr_write_u8(hub_ptr_add(c, na + j), hub_ptr_read_u8(hub_ptr_add(b, j)))
+        j = j + 1
+    return c
+
+# 当前是否在 `<![CDATA[` 起点
+fn x_is_cdata() -> Bool:
+    when X_POS + 9 > X_LEN:
+        return false
+    # `<![CDATA[`：`<` `!` `[` 然后 `CDATA[`。**字节序别写反** ——
+    # 反了的话 `x_is_cdata` 恒假，`<![CDATA[` 就掉进「子元素」分支，
+    # `x_read_name()` 把 `![CDATA[abc` 整个当成元素名递归下去，
+    # 症状是**进程被 OOM 杀掉**（rc=137），而不是一条干净的解析错误。
+    when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) != 33 as U8:
+        return false
+    when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 2)) != 91 as U8:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= 6:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 3 + i)) != hub_ptr_read_u8(hub_ptr_add("CDATA[" as Ptr, i)):
+            return false
+        i = i + 1
+    return true
+
+# 读一段 CDATA：**逐字节原样收**，不解实体、不解字符引用、不解 `&`（规范 §2.4.1）。
+# 返回 0 表示「此处不是 CDATA」，调用方按普通标记处理。
+#
+# **不许复用 x_read_text**：那条路会把 `&amp;` 变成 `&`，而 CDATA 里那个
+# 序列是**四个普通字符**。两处症状不同：一个是把不该展开的展开了（丢信息），
+# 另一个是把该展开的没展开（多出字面量）—— 后者恰好是 CDATA 的定义。
+fn x_read_cdata() -> Ptr:
+    when x_is_cdata() == false:
+        return 0 as Ptr
+    X_POS = X_POS + 9
+    let buf: Ptr = hub_calloc((X_LEN - X_POS + 1) as U64, 1)
+    let w: I32 = 0
+    loop:
+        when X_POS >= X_LEN:
+            # **未闭合的 CDATA 是错误**，不是「收到底为止」
+            hub_free(buf)
+            X_ERR = 1
+            return 0 as Ptr
+        when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)) == 93 as U8 && X_POS + 2 < X_LEN:
+            when hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 93 as U8 && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 2)) == 62 as U8:
+                X_POS = X_POS + 3
+                break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS)))
+        w = w + 1
+        X_POS = X_POS + 1
+    return buf
+
+# 读到 <（或可选的第二终止符 stop，0 表示无）为止的文本段
+fn x_read_text(stop: I32) -> Ptr:
+    let raw: Ptr = hub_calloc((X_LEN - X_POS + 1) as U64, 1)
+    let w: I32 = 0
+    loop:
+        when X_POS >= X_LEN:
+            break
+        when x_cur() == 60:
+            break
+        when stop != 0 && x_cur() == stop:
+            break
+        hub_ptr_write_u8(hub_ptr_add(raw, w), x_cur() as U8)
+        w = w + 1
+        X_POS = X_POS + 1
+    let out: Ptr = x_text_decode(raw, w)
+    hub_free(raw)
+    return out
+
+# 读元素名或属性名
+fn x_read_name() -> Ptr:
+    let buf: Ptr = hub_calloc(128, 1)
+    let w: I32 = 0
+    loop:
+        when X_POS >= X_LEN:
+            break
+        let c: I32 = x_cur()
+        when c == 32 || c == 62 || c == 47 || c == 9 || c == 10 || c == 13 || c == 61:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        X_POS = X_POS + 1
+    return buf
+
+# 在 MAP 的 PAIR 子代中按键名找值句柄；未命中返回 0
+fn x_find_child(a: Ptr, h: U64, key: Ptr) -> U64:
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pair: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            when hub_str_eq(ir_text_of(a, ir_child_at(a, pair, 0)), key):
+                return ir_child_at(a, pair, 1)
+        i = i + 1
+    return 0 as U64
+
+# 追加键值：同名已有单值 → 转 SEQ 收集；同名已是 SEQ → 直挂
+fn x_put_child(a: Ptr, h: U64, key: Ptr, value: U64):
+    let exist: U64 = x_find_child(a, h, key)
+    when exist == 0 as U64:
+        let p0: U64 = ir_pair(a, key, value)
+        ir_append_child(a, h, p0)
+        return
+    when ir_kind(a, exist) == IR_KIND_SEQ:
+        ir_append_child(a, exist, value)
+        return
+    let seq: U64 = ir_seq(a)
+    ir_append_child(a, seq, exist)
+    ir_append_child(a, seq, value)
+    let p1: U64 = ir_pair(a, key, seq)
+    ir_append_child(a, h, p1)
+
+# 属性值节点标签：编码侧据此把键值渲染进开标签而非子元素
+const X_TAG_ATTR: U16 = 1
+
+# 解析一个元素：返回 MAP 句柄；属性/子元素按出现序入 MAP，文本末位入 #text
+fn x_parse_element(a: Ptr, name: Ptr) -> U64:
+    # 本元素**进入时**的作用域基线。退出时把 X_NS 还原成它，而不是「弹一格」。
+    # **差别是致命的**：自闭合元素（`<a/>`）自己一个声明都没压，弹一格弹掉的是
+    # **父元素压上去的那一格** —— 于是同一层的兄弟元素凭空丢掉命名空间，
+    # 症状是「`<r xmlns:p=...><a/><p:b/></r>` 里 `<p:b>` 报未声明前缀」，
+    # 而声明明明就在两层之上还好好地摆着。
+    let saved: Ptr = X_NS
+    let h: U64 = ir_map(a)
+    let pn: U64 = ir_pair(a, "#name", ir_text(a, name))
+    ir_append_child(a, h, pn)
+    # 元素名后可有空白（属性未紧跟时先跳过，与子元素路径同法）
+    loop:
+        when x_cur() == 32 || x_cur() == 9 || x_cur() == 10 || x_cur() == 13:
+            X_POS = X_POS + 1
+        else:
+            break
+    x_skip_meta()
+    # 属性区：直到 > 或 />
+    #
+    # **`xmlns` / `xmlns:p` 不是普通属性**：它们是命名空间声明，吃掉**不入 MAP**，
+    # 改为压作用域栈，让后代元素能解析。���把它们当普通属性存下来的话，
+    # `<foo:bar>` 拿不到任何命名空间信息，而「有一条 xmlns 属性」这件事对调用方
+    # 又完全没用 —— 它要的是「这个元素属于哪个命名空间」。
+    loop:
+        when X_POS >= X_LEN:
+            break
+        let c: I32 = x_cur()
+        when c == 62:
+            X_POS = X_POS + 1
+            break
+        when c == 47 && X_POS + 1 < X_LEN && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 62:
+            # 自闭合
+            X_POS = X_POS + 2
+            let ps: U64 = ir_pair(a, "#selfclosed", ir_bool(a, true))
+            ir_append_child(a, h, ps)
+            # **自闭合也要解析命名空间**：这条早返回绕过了下面那格，于是
+            # `<p:r/>`（p 未声明）会被解成成功 —— 一个**根元素带未声明前缀**
+            # 的文档看起来完全正常，因为没人会去查它的 #ns。
+            let uri0: Ptr = x_ns_resolve(name, 0)
+            when uri0 != 0 as Ptr:
+                let pn0: U64 = ir_pair(a, "#ns", ir_text(a, uri0))
+                ir_append_child(a, h, pn0)
+            X_NS = saved
+            return h
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            X_POS = X_POS + 1
+            continue
+        let an: Ptr = x_read_name()
+        when x_cur() == 61:
+            X_POS = X_POS + 1
+            when x_cur() == 34:
+                X_POS = X_POS + 1
+                let av: Ptr = x_read_text(34)
+                let isdef: I32 = 0
+                when hub_str_eq(an, "xmlns"):
+                    isdef = 1
+                let pfx: Ptr = x_prefix_of(an)
+                let isdecl: I32 = 0
+                when pfx != 0 as Ptr:
+                    when hub_str_eq(pfx, "xmlns" as Ptr):
+                        isdecl = 1
+                let handled: I32 = 0
+                when isdef != 0:
+                    x_ns_push("" as Ptr, x_strdup(av))
+                    handled = 1
+                when isdecl != 0:
+                    # `xmlns:p="uri"` ⇒ 声明的前缀是 **`p`，不是 `xmlns:p`**。
+                    # 存整个 an 的话，作用域里查 `p` 查不到，于是每一个带前缀的
+                    # 元素/属性都被判成「未声明前缀」而整份拒收 —— 症状是
+                    # 「带 xmlns 的文档一律解不出来」，看不出是哪一格错了。
+                    # 两份都要**复制**：an 在本分支末尾被 hub_free，
+                    # 压栈存它的指针就是 use-after-free。
+                    x_ns_push(x_strdup(hub_ptr_add(an, 6)), x_strdup(av))
+                    handled = 1
+                when handled != 0:
+                    hub_free(pfx)
+                    when x_cur() == 34:
+                        X_POS = X_POS + 1
+                    hub_free(an)
+                    continue
+                # 普通属性：带前缀的按前缀解析（**不套默认命名空间**，规范 §3），
+                # 键写成 `URI|qname`，不让两个命名空间的同名属性撞成一个键。
+                let key: Ptr = an
+                let newkey: Ptr = 0 as Ptr
+                let au: Ptr = x_ns_resolve(an, 1)
+                when au != 0 as Ptr:
+                    newkey = hub_format("%s|%s" as Ptr, au, an)
+                    key = newkey
+                let vh: U64 = ir_text(a, av)
+                ir_set_tag(a, vh, X_TAG_ATTR)
+                let pa: U64 = ir_pair(a, key, vh)
+                ir_append_child(a, h, pa)
+                when newkey != 0 as Ptr:
+                    hub_free(newkey)
+                when pfx != 0 as Ptr:
+                    hub_free(pfx)
+                when x_cur() == 34:
+                    X_POS = X_POS + 1
+                hub_free(an)
+                continue
+        hub_free(an)
+    # 本元素解析出的命名空间（此时它自己的声明已入栈）
+    let uri: Ptr = x_ns_resolve(name, 0)
+    when uri != 0 as Ptr:
+        let pn2: U64 = ir_pair(a, "#ns", ir_text(a, uri))
+        ir_append_child(a, h, pn2)
+    # 子内容：文本与子元素
+    let text: Ptr = 0 as Ptr
+    loop:
+        when X_POS >= X_LEN:
+            break
+        when X_ERR != 0:
+            break
+        x_skip_meta()
+        when x_is_cdata() == true:
+            # CDATA 与普通文本**交替出现**，所以拼接而不是覆盖
+            let cd: Ptr = x_read_cdata()
+            when cd != 0 as Ptr:
+                text = x_join(text, cd)
+                hub_free(cd)
+                continue
+            break
+        when x_cur() != 60:
+            # **拼接而不是覆盖**：CDATA 与普通文本交替出现是合法的（`a<![CDATA[x]]>b`），
+            # 覆盖式赋值会把 CDATA 前面那段普通文本吃掉。
+            text = x_join(text, x_read_text(0))
+            continue
+        # 闭标签检查
+        when X_POS + 1 < X_LEN && hub_ptr_read_u8(hub_ptr_add(X_SRC, X_POS + 1)) == 47:
+            X_POS = X_POS + 2
+            let cn: Ptr = x_read_name()
+            hub_free(cn)
+            when x_cur() == 62:
+                X_POS = X_POS + 1
+            break
+        # 子元素
+        X_POS = X_POS + 1
+        let en: Ptr = x_read_name()
+        let child: U64 = x_parse_element(a, en)
+        when X_ERR != 0:
+            hub_free(en)
+            break
+        x_put_child(a, h, en, child)
+    when text != 0 as Ptr:
+        let pt: U64 = ir_pair(a, "#text", ir_text(a, text))
+        ir_append_child(a, h, pt)
+    X_NS = saved
+    return h
+
+fn xml_decode(data: Ptr, n: I32) -> Ptr:
+    X_SRC = data
+    X_POS = 0
+    X_LEN = n
+    X_ERR = 0
+    X_NS = 0 as Ptr
+    x_skip_meta()
+    when x_cur() != 60:
+        return 0 as Ptr
+    # 声明在根元素之外（DOCTYPE 走 x_skip_meta 置位，这里再兜一次）
+    when X_ERR != 0:
+        return 0 as Ptr
+    X_POS = X_POS + 1
+    let name: Ptr = x_read_name()
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = x_parse_element(a, name)
+    # **深层错误也要变成整份拒收**：x_parse_element 的 `return h` 只退出**一层**
+    # 递归，未声明前缀这种错误出现在第 3 层时，外层照样一路返回成功 ——
+    # 调用方拿到一份「有几处元素没有 #ns、但没有任何标记说它不完整」的树。
+    when X_ERR != 0:
+        hub_free(name)
+        return 0 as Ptr
+    ir_set_root(a, root)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 编码：IR 元素树 → XML（#name 为标签名，#text 为文本，MAP/SEQ 为子元素）
+# ----------------------------------------------------------------
+
+fn x_puts(out: HubSlice, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 文本段转义写：& → &amp;、< → &lt;、> → &gt;（属性值里再加 " → &quot;）。
+# 解码端 x_text_decode 还原同一组实体，两侧对称，特殊字符往返才逐字节一致
+# —— 修之前 encode 只 x_puts 原样写，`&amp;` 解成 `&` 后回不去，产出的 XML 不合法。
+fn x_escape(out: HubSlice, s: Ptr, in_attr: I32):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c == 38:
+            x_puts(out, "&amp;" as Ptr)
+        else:
+            when c == 60:
+                x_puts(out, "&lt;" as Ptr)
+            else:
+                when c == 62:
+                    x_puts(out, "&gt;" as Ptr)
+                else:
+                    when c == 34 && in_attr != 0:
+                        x_puts(out, "&quot;" as Ptr)
+                    else:
+                        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 值节点：MAP → 元素；SEQ → 逐项；其余文本直写
+fn x_enc_value(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        x_enc_element(out, a, h)
+        return
+    when k == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            x_enc_value(out, a, ir_child_at(a, h, i))
+            i = i + 1
+        return
+    when k == IR_KIND_INT:
+        x_puts(out, hub_string64(ir_int_of(a, h)))
+        return
+    x_escape(out, ir_text_of(a, h), 0)
+
+# 元素节点：开标签 → 子元素（插入序） → #text → 闭标签
+# 属性键在 IR 里是 `URI|qname`（T-DOC-02：不让两个命名空间的同名属性撞成一个键）。
+# 编码时**只写 qname**（`|` 之后那半），否则产出的 `urn:x|id="v"` 不是合法 XML 名字，
+# 含命名空间的文档往返就不是逐字节一致了。键里没有 `|` 时原样返回。
+fn x_attr_key(key: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(key)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return key
+        when hub_ptr_read_u8(hub_ptr_add(key, i)) == 124 as U8:
+            return hub_ptr_add(key, i + 1)
+        i = i + 1
+    return key
+
+fn x_enc_element(out: HubSlice, a: Ptr, h: U64):
+    let name: Ptr = ir_text_of(a, x_find_child(a, h, "#name"))
+    when name == 0 as Ptr:
+        x_puts(out, "<element>")
+    else:
+        slice_wbyte(out, 0x3C)
+        x_puts(out, name)
+    # 属性（tag=attr）以键="值"内联进开标签
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pair: U64 = ir_child_at(a, h, i)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            let vk: U64 = ir_child_at(a, pair, 1)
+            when ir_tag(a, vk) == X_TAG_ATTR:
+                slice_wbyte(out, 0x20)
+                x_puts(out, x_attr_key(ir_text_of(a, ir_child_at(a, pair, 0))))
+                slice_wbyte(out, 0x3D)
+                slice_wbyte(out, 0x22)
+                x_escape(out, ir_text_of(a, vk), 1)
+                slice_wbyte(out, 0x22)
+        i = i + 1
+    slice_wbyte(out, 0x3E)
+    # 子元素（非属性、非保留键）
+    let j: I32 = 0
+    loop:
+        when j >= n:
+            break
+        let pair: U64 = ir_child_at(a, h, j)
+        when ir_kind(a, pair) == IR_KIND_PAIR:
+            let key: Ptr = ir_text_of(a, ir_child_at(a, pair, 0))
+            let vk: U64 = ir_child_at(a, pair, 1)
+            when ir_tag(a, vk) != X_TAG_ATTR && hub_str_eq(key, "#name") == false && hub_str_eq(key, "#text") == false && hub_str_eq(key, "#selfclosed") == false && hub_str_eq(key, "#ns") == false:
+                x_enc_value(out, a, vk)
+        j = j + 1
+    let tv: U64 = x_find_child(a, h, "#text")
+    when tv != 0 as U64:
+        x_escape(out, ir_text_of(a, tv), 0)
+    when name == 0 as Ptr:
+        x_puts(out, "</element>")
+    else:
+        slice_wbyte(out, 0x3C)
+        slice_wbyte(out, 0x2F)
+        x_puts(out, name)
+        slice_wbyte(out, 0x3E)
+
+fn xml_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0:
+        return out
+    when *(hub as *U16) == HUB_IR_MODEL:
+        x_enc_element(out, ir_model_arena(hub), ir_model_root(hub))
+    return out
+
+fn xml_codec() -> Codec:
+    return codec_create("xml", "xml", "xml", xml_decode, xml_encode)
