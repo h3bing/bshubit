@@ -28,18 +28,34 @@ def pix(x, y, c):
     return (x * 40 + y * 9 + c * 7) & 255
 
 
+def adam7_pass_dims(W, H, p):
+    """该趟的 (宽, 高)；宽或高为 0 表示**该趟不产出任何数据**。"""
+    x0, y0, dx, dy = p
+    pw = (W - x0 + dx - 1) // dx if W > x0 else 0
+    ph = (H - y0 + dy - 1) // dy if H > y0 else 0
+    return pw, ph
+
+
 def adam7_body(W, H):
+    """**宽或高为 0 的趟整个跳过**（PNG 规范：那一趟不贡献任何字节）。
+
+    早先这里对每一趟都先写一个滤波标记再进像素循环，于是 1×1 / 4×4 这种
+    「有几趟落不到任何像素」的图会多出**空趟的行标记**（1×1 多 3 字节、4×4 多 1），
+    裸数据长度与规范算得的对不上。真解按规范解交织时，长度对不上的那张会直接
+    被 `raw_len != cap` 判死 —— 也就是**夹具自己不合规**，不是解码器的锅。
+    """
     body = b''
-    for x0, y0, dx, dy in STARTS:
-        py = y0
-        while py < H:
+    for p in STARTS:
+        pw, ph = adam7_pass_dims(W, H, p)
+        if pw == 0 or ph == 0:
+            continue
+        for j in range(ph):
             body += b'\x00'                     # 该趟每行的滤波标记
-            px = x0
-            while px < W:
+            for i in range(pw):
+                x = p[0] + i * p[2]
+                y = p[1] + j * p[3]
                 for c in range(CH):
-                    body += bytes([pix(px, py, c)])
-                px += dx
-            py += dy
+                    body += bytes([pix(x, y, c)])
     return body
 
 
