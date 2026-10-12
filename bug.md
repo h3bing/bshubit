@@ -12142,3 +12142,38 @@ svg_render_ir 直驱结果逐格相等」）。代价是体积（三字符/像�
 
 `render_pipe_flow` 门禁第 3 格同步改：media 对 DOC 树由「UNSUPPORTED 桩」改为回
 `RENDER_ERR_ARG`（码域映射的结果），该门禁仍 1 1 1 1 1 全绿。
+
+### 141 T-NET-02 复核：handshake 列**不是缺口**，但同一张表里藏着一个更大的真缺口（2026-10-12）
+
+原账本 T-NET-02 的读法是「9 个协议里只有 1 个在 ops 表接了 handshake，其余全是 0」。
+逐行读 `net_ops_load` 之后发现：**这句话把两件不同的事混成了一件缺口**，拆开后
+结论与原读法相反：
+
+**一、handshake 列空 = 不经这一层，不是缺功能。**
+handshake 这一层的语义是「TCP 建连**之后**的协议升级」，只有 WebSocket 需要
+（HTTP/1.1 Upgrade）。其余协议各有各的原因：
+- **TLS 类**（http/smtp/pop3/imap/ftp/mqtt/redis）：握手在**建连内**完成 ——
+  `connect_impl` 按 `use_tls` 走 `hub_*_connect_tls`（真 `hub_tls_open` 握手），
+  通道到手已是 TLS。**连接后再补一个 handshake 阶段 = 把已经做完的事再做一遍**。
+- **redis**：RESP 无连接后握手。
+- **ssh**：协议层在 `_unimplemented/`（T-NET-07），包装外部 ssh 命令。
+- **明文 HTTP**：请求/响应直接发数据，无升级阶段（Upgrade 的是 ws）。
+空槽时 `net_conn_handshake` 回 `NET_ERR_SKIP`（显式「跳过」非错误），语义正确。
+⇒ 按 T-NET-02 want 的**第二个选项**（「明确写下哪些协议不经这一层并给出理由」）收口，
+理由逐条写进 `net_ops_load` 的函数头注释。**硬塞一个假握手反而是「参数存在但
+不被消费」的反面问题**——让一个永远不该被调用的阶段看起来可用。
+
+**二、但同一张表的 send/recv 列只��� http 一家 —— 那是真缺口，单独立账 T-NET-11。**
+7 个协议（ssh/smtp/pop3/imap/ftp/mqtt/redis）在管道层**连上了却发不了数据**
+（`net_conn_send/recv` 一律回 `NET_ERR_SEND/RECV`），尽管底层各模块的收发原语
+齐全（`hub_smtp_send_data`/`hub_pop3_send_line`/`hub_redis_read_reply`…）——
+**又是「真能力已存在、只是没接线」**（§115 `use_tls`、§140 media 同族）。
+门禁 `net_pipe_registry` 已钉住「空 send 槽 = NET_ERR_SEND」这条**当前行为**
+（显式专属码、非静默 0），所以它是**未做功能**而非隐藏缺陷。接线是 S 级
+（要处理 TLS/明文双路 + 各协议收发语义 + 帧边界），故 T-NET-11 单独立账，
+不混进 T-NET-02 一起「收口」。
+
+**方法论**：探针给出「N 个里只有 1 个非 0」时，**先问那一列的语义是什么**——
+「不填」可能是「不需要」（非缺口）也可能是「没做」（缺口），两者在计数上长得
+一模一样，**只有读懂那一步在流水线里做什么才能分开**。本例把它们混在一起，
+差点让一个「不该做的」被当成欠账去做，而真正的欠账（T-NET-11）被一笔带过。
