@@ -12269,3 +12269,82 @@ T-NET-11 立项时写的缺口是「7 个协议（ssh/smtp/pop3/imap/ftp/mqtt/re
 **一个自省**：探测（`tests/tools/` 下、不入 run.sh）vs 门禁（`tests/cases/` 下、
 带金标 + 注入）的区别不是「跑不跑」，而是**「有没有判据能被反向注入证明承重」**。
 本轮我做对了「不把探测当门禁」，但也**没做完**把探测升级成门禁那一半。
+
+---
+
+## §145 T-NET-11 收口：把探测升级成正式门禁，以及**门禁自己先坏了一次**
+
+**这一片做了什么**：把 T-NET-11 的「实现 + 端到端探测」推进到**正式门禁**
+`tests/cases/net_pipe_sendrecv.bs`（26 判线 + 金标 + 15 条反向注入）。
+
+### 一、门禁钉的判据（不是「跑通就算」）
+
+| 判线族 | 钉的东西 |
+|---|---|
+| `nsr.{pop3,imap,ftp,redis}.connect` | 真连上活服务（状态 == CONNECTED） |
+| `nsr.*.send` | send 返回值来自**真调用**，不是恒 0 |
+| `nsr.*.{stat,login,user,ping,ok,bulk,int,errtext}` | recv 读回的**完整内容**，不是「非空/长度>0」 |
+| `nsr.*.{stat.n,ping.n,int.n}` | **返回长度 == strlen(文本)** |
+| `nsr.b.noconn.{send,recv}` | 未连接回**专属错码**（-4），不是泛化 -5/-6 |
+
+**redis 渲染覆盖四种回复型**：simple string（`+PONG`/`+OK`）、bulk（`$5 hello`）、
+integer（`:2`）、error（`-ERR unknown`）。**array 与 nil 两支据实标注为未覆盖** ——
+夹具 `redis_pipe_probe_server.py` 只发 PING/SET/GET/ECHO/LLEN/未知六种回复，
+发不出数组与 nil。**没覆盖就说没覆盖**，不拿「渲染分支都测了」糊过去。
+
+### 二、三个真发现（都不是「门禁写错了」）
+
+**1. `connect` 已经消费了服务端问候 —— 我的门禁期望错了，不是实现错了。**
+`hub_pop3_connect` / `hub_imap_connect` / `hub_ftp_connect` / `hub_smtp_connect`
+**内部就读掉了 `+OK`/`220`/`* OK` 问候**（connect 含握手阶段），**只有 redis 没有问候**。
+我按「连上后先 recv 问候」写门禁，于是 pop3/imap/ftp 的第一次 recv 去读一条
+**已被 connect 吃掉**的首行，返回 `NET_ERR_RECV(-6)`。
+**这是既有契约**（模块级 `*_tls` 门禁就是 connect → 命令 → 响应），
+**不是 bug**。教训：**写对拍门禁前，先确认「connect 的边界在哪」** ——
+「连上之后第一行是什么」这个问题，四个协议有**两种不同答案**。
+
+**2. `imap`/`ftp` 的 `recv_impl` 行为完全同构，互换后门禁不红。**
+把 imap 的 recv 换成 ftp 的，`nsr.imap.login` **照样绿** —— 两者 conn 布局一致、
+都走 `hub_*_read_line_buf`，**行为上无法区分**。
+这意味着注册表里这两行的接线**不能靠行为注入证明承重**。
+要区分得换注入形状（换成 redis 的 RESP 解析，读 IMAP 行必然失败）。
+**「底层原语齐全」之外还有一层**：**同构的原语，接线对不对是测不出来的**。
+
+**3. 门禁自己先坏了一次：fork + 带缓冲 stdout ⇒ 输出凭空多一份。**
+首轮注入报告里每条判线出现 **3 次**。查下来不是并发，是
+**`proc_fork()` 时父进程的输出还在 stdio 缓冲区，子进程继承了一份，
+退出时（`hub_exit` 刷缓冲）又写了一遍**。
+`tests/cases/redis_tls.bs` 早年为**同一个坑**在 fork 前加了
+`hub_fflush(hub_stdout())` —— 我写门禁时没抄这一行。
+修掉之后连跑 3 次都是 **27 行、0 红、`完成`×1**，稳定。
+**教训**：**fork 前 flush stdout 是起活服务门禁的必备一行**，
+它和「服务起没起来」无关，但**直接决定金标文件对不对得上**。
+
+### 三、反向注入：15 条，首轮 10 过 5 不符 —— **5 条全是我的红集登记太窄**
+
+首轮 5 条「不符」，**没有一条是门禁或实现的问题**：
+
+| 注入 | 我登记的 | 实际红集 | 为什么实际是对的 |
+|---|---|---|---|
+| `pop3-recv-swap` | `{stat}` | `{stat, stat.n}` | 长度判线在 recv 下游 |
+| `redis-send-invert` | `{send}` | 全部 5 条 send | 共用同一个 send_impl |
+| `redis-render-drop-simple` | `{ping,ok,errtext}` | `{ping,ping.n,ok}` | **errtext 不红才对**：ERROR 是独立条件 |
+| `recv-slot-unwired` | 5 条内容 | 11 条（含长度） | 长度判线在 recv 下游 |
+| `imap-recv-swap` | `{login}` | `∅` | **注入没有分辨力**（见发现 2） |
+
+**`redis-render-drop-simple` 那条最值得记**：我摘掉 `REDIS_REPLY_STRING` 条件后期望
+`errtext` 一起红，**实际它没红** —— 因为 `REDIS_REPLY_ERROR` 是**独立条件**（值 2），
+摘掉 STRING 不影响它。**这恰好证明三个条件各自承重**，
+而我原本的登记会把「三个条件其实是一个」误判成通过。
+
+**修正后重跑：15/15 全过，基线还原后 0 红。**
+
+### 四、方法论
+
+- **「连上之后第一行是什么」要先问，不要假设**：四个协议两种答案（有问候/无问候），
+  假设错了门禁会**稳定地**红在第一次 recv 上，而读数看起来像「recv 坏了」。
+- **注入的分辨力要先验证**：`imap`/`ftp` 同构 ⇒ 互换不红。
+  **「注入了但没红」和「注入了红在别处」一样是失败信号**，都要回头查。
+- **红集登记要包含下游判线**：改坏 recv，内容判线和长度判线**必然一起红**。
+  只登记内容判线，会把「判据串了味」误判成「判据不承重」。
+- **fork 前 flush stdout**：起活服务门禁的必备一行，与业务无关但决定金标对不对得上。

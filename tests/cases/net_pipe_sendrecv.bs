@@ -1,0 +1,188 @@
+# ================================================================
+# @title: net_pipe 管道级 send/recv 对拍（T-NET-11 收口）
+# @layer: tests
+# @category: test
+# @description: 把 `tests/tools/net_pipe_sendrecv_probe.bs`（探测）升级成**正式门禁**：
+#   对 **pop3/imap/ftp/redis** 四个协议，各起一个**明文**活服务（复用既有的
+#   `tests/*_tls_server.py` 明文口 + `tests/tools/redis_pipe_probe_server.py`），
+#   经 `net_conn_create → connect → send → recv` **端到端**发一条命令、收一条响应。
+#
+#   **钉的判据**
+#     · **send 真把字节送出**：服务端只有认得命令才回对应响应 —— 命令拼错就收不到
+#       期望行（不是「send 返回 0 就算过」）。
+#     · **recv 真读回整行**：断言响应的**完整内容**（不只判非空/长度>0）。
+#     · **pop3 的跨包续行**：夹具把 `STAT` 响应**故意拆两次 send**（中间 sleep），
+#       recv 必须跨 TCP 分段拼出一整行 —— 「读行」最容易写坏的一格。
+#     · **imap 的跨包续行**：夹具把 `LOGIN` 响应也拆两条，复验同一格。
+#     · **redis 的 reply→文本渲染**：recv 把 RESP 树渲染成文本，覆盖夹具能发的
+#       **四种回复型**——simple string（`+PONG`/`+OK`）、bulk（`$5 hello`）、
+#       integer（`:2`）、error（`-ERR unknown`）。渲染错型、走错分支、把 `+`/`-`
+#       前缀漏出去都会红；`ping.n`/`int.n` 钉住 **返回长度 == strlen(文本)**
+#       （渲染写 NUL 终止符，终止符不计入返回值）。
+#       **未覆盖（据实标注）**：array 与 nil 两支渲染分支 —— 夹具
+#       `redis_pipe_probe_server.py` 只发 PING/SET/GET/ECHO/LLEN/未知六种回复，
+#       发不出数组与 nil，故这两支在本门禁外。
+#
+#   **connect 已消费服务端问候**：pop3/imap/ftp/smtp 的 `hub_*_connect` 内部就
+#   读掉了 `+OK`/`220`/`* OK` 问候（connect 含握手阶段），**只有 redis 没有问候**。
+#   所以前三个协议是 connect → send → recv；这正是模块级 `*_tls` 门禁的既有形状。
+#
+#   **用明文而非 TLS**：TLS 路径由各 `*_tls` 门禁覆盖；本门禁专钉**管道层 send/recv
+#   自身**（分派、读行、渲染），明文让失败读数干净（TLS 失败常伪装成握手错）。
+#   **固定端口 + 顺序处理**（非动态端口/非并发）：并发 fork 五个服务 + 动态端口
+#   会互相踩（实测挂死），而可复现比并行快更重要。
+# @related: L5-pipe/net_pipe.bs, tests/tools/redis_pipe_probe_server.py, plans/gap_todo.bs T-NET-11
+# @ai_keywords: net_pipe, send, recv, pop3, imap, ftp, redis, 对拍, 门禁
+# @usage: bash tests/run.sh net_pipe_sendrecv
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L5-pipe/net_pipe.bs"
+import "L4-domain/system/hub_process.bs"
+
+const NSR_UNITS: I32 = 25   # 自校验行之前的判线数（与 agent_wire 同口径）
+const PPOP3: I32 = 37601
+const PIMAP: I32 = 37611
+const PFTP: I32 = 37621
+const PREDIS: I32 = 37631
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want:
+        ok = 1
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+# 明文 opts（type=HUB_PACKET；use_tls@72 置 0；其余 0）
+fn nsr_opts() -> Ptr:
+    let o: Ptr = ptr_calloc(NET_PIPE_OPTS_SIZE as U64, 1 as U64)
+    ptr_write_u16(o, HUB_PACKET)
+    ptr_write_u8(ptr_add(o, 72), 0)
+    return o
+
+# 字符串 → HubSlice（供 send 用）
+fn nsr_slice(s: Ptr) -> HubSlice:
+    let sl: HubSlice = slice_create(1, 256)
+    let i: I32 = 0
+    loop:
+        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 0:
+            break
+        slice_wbyte(sl, hub_ptr_read_u8(hub_ptr_add(s, i)) as I32)
+        i = i + 1
+    return sl
+
+# 起一个明文服务。**fork 前必须先 flush stdout** —— 否则父进程此刻还在输出
+# 缓冲区里的判线会被子进程继承一份，子进程退出时再刷一遍，stdout 里就出现
+# 「同几行凭空多出一份」。`tests/cases/redis_tls.bs` 早年为同一个坑加过
+# `hub_fflush(hub_stdout())`，这里沿用。
+# 就绪不靠固定睡眠，靠下面 nsr_conn 的连接重试（固定睡眠在机器被占时会假红）。
+fn nsr_serve(cmd: Ptr) -> Void:
+    hub_fflush(hub_stdout())
+    let kid: I32 = proc_fork()
+    when kid == 0:
+        proc_run(cmd)
+        proc_exit(0)
+    return
+
+# 连上某协议：最多试 30 次、每次隔 200ms（与 redis_tls 同口径）。
+# 连不上就让状态停在非 CONNECTED，由调用方的 connect 判线去红 —— 重试本身不放过线。
+fn nsr_conn(proto: Ptr, port: I32) -> NetPipe:
+    let c: NetPipe = net_conn_create(proto, nsr_opts())
+    let tries: I32 = 0
+    loop:
+        when tries >= 30:
+            break
+        when net_conn_connect(c, "127.0.0.1" as Ptr, port) == 0:
+            break
+        hub_sleep_ms(200 as U32)
+        tries = tries + 1
+    return c
+
+fn main() -> I32:
+    # ---- redis（无问候；reply 渲染）：最小 RESP 服务 ----
+    nsr_serve(hub_format("timeout 40 python3 tests/tools/redis_pipe_probe_server.py %d > /dev/null 2>&1" as Ptr, PREDIS) as Ptr)
+    let cr: NetPipe = nsr_conn("redis" as Ptr, PREDIS)
+    u("nsr.redis.connect", yes(net_conn_state(cr) == NET_PIPE_CONNECTED), 1)
+    u("nsr.redis.send", yes(net_conn_send(cr, nsr_slice("*1\r\n$4\r\nPING\r\n")) == 0), 1)
+    let orr: Ptr = ptr_calloc(8, 1)
+    let nr: I32 = net_conn_recv(cr, orr)
+    u("nsr.redis.ping", yes(hub_str_eq(*(orr as *Ptr), "PONG") == true), 1)
+    u("nsr.redis.ping.n", yes(nr == 4), 1)
+    # SET 的 +OK（simple string 渲染成正文，+ 被剥掉）
+    u("nsr.redis.set", yes(net_conn_send(cr, nsr_slice("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n")) == 0), 1)
+    let os: Ptr = ptr_calloc(8, 1)
+    net_conn_recv(cr, os)
+    u("nsr.redis.ok", yes(hub_str_eq(*(os as *Ptr), "OK") == true), 1)
+    # GET 的 bulk（渲染成正文，不带 $len 前缀）
+    u("nsr.redis.get", yes(net_conn_send(cr, nsr_slice("*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")) == 0), 1)
+    let og: Ptr = ptr_calloc(8, 1)
+    net_conn_recv(cr, og)
+    u("nsr.redis.bulk", yes(hub_str_eq(*(og as *Ptr), "hello") == true), 1)
+    # LLEN 的整数（:2 渲染成十进制文本「2」—— net_i64_str 那一支）
+    u("nsr.redis.llen", yes(net_conn_send(cr, nsr_slice("*2\r\n$4\r\nLLEN\r\n$1\r\nk\r\n")) == 0), 1)
+    let on: Ptr = ptr_calloc(8, 1)
+    let nn: I32 = net_conn_recv(cr, on)
+    u("nsr.redis.int", yes(hub_str_eq(*(on as *Ptr), "2") == true), 1)
+    u("nsr.redis.int.n", yes(nn == 1), 1)
+    # 未知命令的错误回复（-ERR unknown 渲染成正文「ERR unknown」，'-' 被剥掉）
+    u("nsr.redis.err", yes(net_conn_send(cr, nsr_slice("*1\r\n$3\r\nXYZ\r\n")) == 0), 1)
+    let oe: Ptr = ptr_calloc(8, 1)
+    net_conn_recv(cr, oe)
+    u("nsr.redis.errtext", yes(hub_str_eq(*(oe as *Ptr), "ERR unknown") == true), 1)
+
+    # ---- pop3（connect 内已读掉问候；STAT 响应被夹具拆两次 send，验跨包续行）----
+    nsr_serve(hub_format("timeout 40 python3 tests/pop3_tls_server.py %d %d x x > /dev/null 2>&1" as Ptr, PPOP3 + 1, PPOP3) as Ptr)
+    let cp: NetPipe = nsr_conn("pop3" as Ptr, PPOP3)
+    u("nsr.pop3.connect", yes(net_conn_state(cp) == NET_PIPE_CONNECTED), 1)
+    u("nsr.pop3.send", yes(net_conn_send(cp, nsr_slice("STAT\r\n")) == 0), 1)
+    let o2: Ptr = ptr_calloc(8, 1)
+    let n2: I32 = net_conn_recv(cp, o2)
+    u("nsr.pop3.stat", yes(hub_str_eq(*(o2 as *Ptr), "+OK 2 320") == true), 1)
+    u("nsr.pop3.stat.n", yes(n2 == 9), 1)   # 返回长度 == strlen("+OK 2 320") == 9
+
+    # ---- imap（LOGIN 响应也被夹具拆两条，复验跨包续行）----
+    nsr_serve(hub_format("timeout 40 python3 tests/imap_tls_server.py %d %d x x > /dev/null 2>&1" as Ptr, PIMAP + 1, PIMAP) as Ptr)
+    let ci: NetPipe = nsr_conn("imap" as Ptr, PIMAP)
+    u("nsr.imap.connect", yes(net_conn_state(ci) == NET_PIPE_CONNECTED), 1)
+    u("nsr.imap.send", yes(net_conn_send(ci, nsr_slice("a1 LOGIN u p\r\n")) == 0), 1)
+    let oj: Ptr = ptr_calloc(8, 1)
+    net_conn_recv(ci, oj)
+    u("nsr.imap.login", yes(hub_str_eq(*(oj as *Ptr), "a1 OK LOGIN completed") == true), 1)
+
+    # ---- ftp ----
+    nsr_serve(hub_format("timeout 40 python3 tests/ftp_tls_server.py %d %d %d %d x x > /dev/null 2>&1" as Ptr, PFTP + 1, PFTP + 2, PFTP, PFTP + 3) as Ptr)
+    let cf: NetPipe = nsr_conn("ftp" as Ptr, PFTP)
+    u("nsr.ftp.connect", yes(net_conn_state(cf) == NET_PIPE_CONNECTED), 1)
+    u("nsr.ftp.send", yes(net_conn_send(cf, nsr_slice("USER anonymous\r\n")) == 0), 1)
+    let ok2: Ptr = ptr_calloc(8, 1)
+    net_conn_recv(cf, ok2)
+    u("nsr.ftp.user", yes(hub_str_eq(*(ok2 as *Ptr), "331 Password required") == true), 1)
+
+    # ---- 边界：未连接时 send/recv 回专属错码（非静默）----
+    let cx: NetPipe = net_conn_create("redis" as Ptr, nsr_opts())
+    u("nsr.b.noconn.send", net_conn_send(cx, nsr_slice("PING")), NET_ERR_NOT_CONNECTED)
+    let ox: Ptr = ptr_calloc(8, 1)
+    u("nsr.b.noconn.recv", net_conn_recv(cx, ox), NET_ERR_NOT_CONNECTED)
+
+    when units != NSR_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, NSR_UNITS) as Ptr)
+    u("nsr.units", yes(units == NSR_UNITS), 1)
+    hub_println(hub_format("== net_pipe_sendrecv 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0
