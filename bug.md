@@ -12237,3 +12237,35 @@ T-NET-11 立项时写的缺口是「7 个协议（ssh/smtp/pop3/imap/ftp/mqtt/re
 实则沿用了「底层都有实现」这个印象**的说法，而实现的**方向**（只写/只读）与
 「齐不齐」是两个维度。**立项写 want 时，「给 N 个协议接 X」这种句子应当在同句里
 给出「每个都齐」的证据**，否则 N 是一个未经检验的数字。
+
+### 144 T-NET-11 实现：5 协议 send/recv 接线完成，端到端对拍通（正式门禁待补）（2026-10-12）
+
+按 §143 重定义后的范围实施：给 **smtp/pop3/imap/ftp/redis** 各接 send/recv 并挂进
+`net_ops_load`。**原语自带 TLS 分派**（各 ctx 带 TLS 句柄、`hub_X_write`/`read_line`
+内部已判），所以**管道层不重复分派**——这是 §143 把 S 降到 M 的关键。
+
+**实现要点**
+- **send（统一）**：frame 的原始字节整段交给 `hub_X_write`。不做 RESP/行协议的
+  重新编码——**那是模块层已经做过的第二份**，管道层再做一遍就是「两份编码器 =
+  两种同一棵树」（hub.md 渲染≡编码契约的反面）。
+- **recv（三种范式）**：pop3/imap/ftp 读一行（`read_line_buf`/`read_line`）写 out；
+  smtp 用 `recv_response` 读一行到 conn 内部缓冲再**拷一份**给 out（不交出 conn 内部
+  指针——那是下一次 recv 就会被覆写的缓冲）；**redis 特殊**——它收的是 RESP reply
+  树（string/int/bulk/array/nil），管道契约要文本，故写了 `net_redis_render`
+  把 reply 递归渲染成文本（array 每元素一行、nil 渲染成空）。
+
+**验证（两层）**
+1. **不回归**：net_pipe 组门禁 `PASS=3 FAIL=0`（含 TLS 活服务对拍），现有行为全绿。
+2. **端到端对拍**：新增探测 `tests/tools/net_pipe_sendrecv_probe.bs` + 最小 RESP 服务
+   `tests/tools/redis_pipe_probe_server.py`，起服务 → `net_conn_create("redis")` →
+   connect → send(PING) → recv，读数 **connect=0 send=0 recv=5 text=[PONG]** ——
+   **新能力真能用**，不是「编译过就算」。
+
+**按「半成品不提交」记**：这是「实现已完成 + 端到端对拍通 + 正式门禁（5 协议 + 金标 +
+反向注入）未做」的中间态。**不假装收口**——T-NET-11 的 `done_by` 如实写明这个状态。
+下一步该做的是把探测升级成正式门禁（5 协议各一对拍 + 金标 + 注入），而不是
+「实现已通」就把它划掉。
+
+**一个自省**：探测（`tests/tools/` 下、不入 run.sh）vs 门禁（`tests/cases/` 下、
+带金标 + 注入）的区别不是「跑不跑」，而是**「有没有判据能被反向注入证明承重」**。
+本轮我做对了「不把探测当门禁」，但也**没做完**把探测升级成门禁那一半。
