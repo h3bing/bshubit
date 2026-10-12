@@ -1,0 +1,517 @@
+# ================================================================
+# @title: RenderPipe — IR 渲染管道（渲染支柱入口）
+# @layer: main-flow/L5-pipe
+# @category: render
+# @description: 以 IR 节点树为唯一输入通货的渲染分派：RenderTargetOps 注册表（与 DocFormatOps 同构，规范 §6.6.6），后端按 kind-keyed 解释 IR 输出目标文本；markdown/html/a2ui 三实后端 + media 光栅显式未支持桩
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs
+# @ai_keywords: hub, renderpipe, 渲染, IR, 注册表, 分派, markdown, html, a2ui
+# @usage: render_pipe_emit(arena, root, "html", out) 将 IR 子树渲染入 out 指向的堆文本单元；或 render_pipe_model_emit(model, target, out) 直用 HubIrModel 信封
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_gfx.bs"
+import "L4-domain/media/hub_render.bs"
+import "L4-domain/codec/document/svg.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码（与 doc_pipe 同族语义）
+# ----------------------------------------------------------------
+
+const RENDER_ERR_OK           = 0
+const RENDER_ERR_TARGET       = -1   # 目标未注册
+const RENDER_ERR_ARG          = -2   # 空指针参数
+const RENDER_ERR_UNSUPPORTED  = -3   # 目标在册但后端未实现（非静默）
+
+# ----------------------------------------------------------------
+# 二、目标 Ops 注册表（唯一查找点；新增目标 = 表加一行）
+# render_node 契约：(arena, 根句柄, out) -> I32；out 为堆单元，
+# 成功时写入 NUL 结尾文本指针（所有权移交调用方 ptr_free）
+# ----------------------------------------------------------------
+
+view RenderTargetOps:
+    target:      Ptr                              @ 0    # 判别键（目标名）
+    render_node: fn(Ptr, U64, Ptr) -> I32         @ 8
+
+
+
+# ----------------------------------------------------------------
+# 三、公共写入原语
+# ----------------------------------------------------------------
+
+fn rp_puts(out: HubSlice, s: Ptr):
+    when s == 0:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+# 标量叶子 → 字面文本（INT/FLOAT/BOOL 经字符串化原语）
+fn rp_scalar(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_INT:
+        rp_puts(out, hub_string64(ir_int_of(a, h)))
+        return
+    when k == IR_KIND_BOOL:
+        when ir_bool_of(a, h):
+            rp_puts(out, "true")
+        else:
+            rp_puts(out, "false")
+        return
+    when k == IR_KIND_FLOAT:
+        rp_puts(out, hub_stringf(ir_float_of(a, h)))
+        return
+    when k == IR_KIND_TEXT:
+        rp_puts(out, ir_text_of(a, h))
+
+# ----------------------------------------------------------------
+# 四、markdown 后端：kind-keyed 递归解释
+# DOC 子链按 tag 还原块语法（tag 约定见 hub_document 一之二）；
+# SEQ 逐行、MAP 逐 "键: 值"、标量原样
+# ----------------------------------------------------------------
+
+fn rp_md_block(out: HubSlice, a: Ptr, h: U64, btype: U8, level: I32):
+    let text: Ptr = ir_text_of(a, h)
+    when btype == DOC_BLOCK_HEADING:
+        let k: I32 = 0
+        loop:
+            when k >= level:
+                break
+            slice_wbyte(out, 0x23)
+            k = k + 1
+        slice_wbyte(out, 0x20)
+        rp_puts(out, text)
+        slice_wbyte(out, 0x0A)
+        slice_wbyte(out, 0x0A)
+        return
+    when btype == DOC_BLOCK_CODE:
+        rp_puts(out, "```\n")
+        rp_puts(out, text)
+        rp_puts(out, "```\n")
+        return
+    when btype == DOC_BLOCK_QUOTE:
+        slice_wbyte(out, 0x3E)
+        rp_puts(out, text)
+        slice_wbyte(out, 0x0A)
+        return
+    when btype == DOC_BLOCK_LIST:
+        rp_puts(out, "- ")
+        rp_puts(out, text)
+        slice_wbyte(out, 0x0A)
+        return
+    when btype == DOC_BLOCK_HR:
+        rp_puts(out, "---\n")
+        return
+    rp_puts(out, text)
+    slice_wbyte(out, 0x0A)
+    slice_wbyte(out, 0x0A)
+
+fn rp_md_node(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_DOC:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let c: U64 = ir_child_at(a, h, i)
+            when ir_kind(a, c) == IR_KIND_TEXT && ir_tag(a, c) != 0:
+                let tg: U16 = ir_tag(a, c)
+                when tg == DOC_IR_TAG_TITLE:
+                    rp_md_block(out, a, c, DOC_BLOCK_HEADING as U8, 1)
+                else:
+                    rp_md_block(out, a, c, (tg & 255) as U8, (tg / DOC_IR_TAG_HLEVEL) as I32)
+            else:
+                rp_md_node(out, a, c)
+            i = i + 1
+        return
+    when k == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            rp_md_node(out, a, ir_child_at(a, h, i))
+            slice_wbyte(out, 0x0A)
+            i = i + 1
+        return
+    when k == IR_KIND_MAP:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            rp_md_node(out, a, ir_child_at(a, h, i))
+            i = i + 1
+        return
+    when k == IR_KIND_PAIR:
+        rp_md_node(out, a, ir_child_at(a, h, 0))
+        rp_puts(out, ": ")
+        when ir_child_count(a, h) as I32 > 1:
+            rp_md_node(out, a, ir_child_at(a, h, 1))
+        slice_wbyte(out, 0x0A)
+        return
+    rp_scalar(out, a, h)
+
+fn rp_render_md(a: Ptr, h: U64, out: Ptr) -> I32:
+    when a == 0 || out == 0:
+        return RENDER_ERR_ARG
+    let s: HubSlice = slice_create(1, 256)
+    rp_md_node(s, a, h)
+    *(out as *Ptr) = s.data
+    return RENDER_ERR_OK
+
+# ----------------------------------------------------------------
+# 五、html 后端：DOC 子链 → 块级元素；标量 → 转义文本
+# ----------------------------------------------------------------
+
+fn rp_html_esc(out: HubSlice, s: Ptr):
+    when s == 0:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c == 38:
+            rp_puts(out, "&amp;")
+        else:
+            when c == 60:
+                rp_puts(out, "&lt;")
+            else:
+                when c == 62:
+                    rp_puts(out, "&gt;")
+                else:
+                    slice_push(out, hub_ptr_add(s, i))
+        i = i + 1
+
+fn rp_html_block(out: HubSlice, a: Ptr, h: U64, btype: U8, level: I32):
+    let text: Ptr = ir_text_of(a, h)
+    when btype == DOC_BLOCK_HEADING:
+        when level >= 1 && level <= 6:
+            slice_wbyte(out, 0x3C)
+            slice_wbyte(out, 0x68)
+            slice_push(out, hub_ptr_add("123456", (level - 1) as I32))
+            slice_wbyte(out, 0x3E)
+            rp_html_esc(out, text)
+            rp_puts(out, "</h")
+            slice_push(out, hub_ptr_add("123456", (level - 1) as I32))
+            rp_puts(out, ">\n")
+        return
+    when btype == DOC_BLOCK_CODE:
+        rp_puts(out, "<pre><code>")
+        rp_html_esc(out, text)
+        rp_puts(out, "</code></pre>\n")
+        return
+    when btype == DOC_BLOCK_QUOTE:
+        rp_puts(out, "<blockquote>")
+        rp_html_esc(out, text)
+        rp_puts(out, "</blockquote>\n")
+        return
+    when btype == DOC_BLOCK_LIST:
+        rp_puts(out, "<li>")
+        rp_html_esc(out, text)
+        rp_puts(out, "</li>\n")
+        return
+    when btype == DOC_BLOCK_HR:
+        rp_puts(out, "<hr>\n")
+        return
+    rp_puts(out, "<p>")
+    rp_html_esc(out, text)
+    rp_puts(out, "</p>\n")
+
+fn rp_html_node(out: HubSlice, a: Ptr, h: U64):
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_DOC:
+        rp_puts(out, "<html><body>\n")
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let c: U64 = ir_child_at(a, h, i)
+            when ir_kind(a, c) == IR_KIND_TEXT && ir_tag(a, c) != 0:
+                let tg: U16 = ir_tag(a, c)
+                when tg == DOC_IR_TAG_TITLE:
+                    rp_html_block(out, a, c, DOC_BLOCK_HEADING as U8, 1)
+                else:
+                    rp_html_block(out, a, c, (tg & 255) as U8, (tg / DOC_IR_TAG_HLEVEL) as I32)
+            else:
+                rp_html_node(out, a, c)
+            i = i + 1
+        rp_puts(out, "</body></html>\n")
+        return
+    when k == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            rp_html_node(out, a, ir_child_at(a, h, i))
+            i = i + 1
+        return
+    when k == IR_KIND_MAP:
+        rp_puts(out, "<ul>\n")
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let pair: U64 = ir_child_at(a, h, i)
+            when ir_kind(a, pair) == IR_KIND_PAIR:
+                rp_puts(out, "<li>")
+                rp_html_node(out, a, ir_child_at(a, pair, 0))
+                rp_puts(out, ": ")
+                when ir_child_count(a, pair) as I32 > 1:
+                    rp_html_node(out, a, ir_child_at(a, pair, 1))
+                rp_puts(out, "</li>\n")
+            i = i + 1
+        rp_puts(out, "</ul>\n")
+        return
+    when k == IR_KIND_PAIR:
+        rp_html_node(out, a, ir_child_at(a, h, 0))
+        rp_puts(out, ": ")
+        when ir_child_count(a, h) as I32 > 1:
+            rp_html_node(out, a, ir_child_at(a, h, 1))
+        return
+    # 标量（含未标记 TEXT）统一走转义段落
+    when k == IR_KIND_TEXT || k == IR_KIND_INT || k == IR_KIND_FLOAT || k == IR_KIND_BOOL:
+        rp_puts(out, "<p>")
+        # 标量先落临时串再转义
+        let tmp: HubSlice = slice_create(1, 64)
+        rp_scalar(tmp, a, h)
+        rp_html_esc(out, tmp.data)
+        rp_puts(out, "</p>\n")
+
+fn rp_render_html(a: Ptr, h: U64, out: Ptr) -> I32:
+    when a == 0 || out == 0:
+        return RENDER_ERR_ARG
+    let s: HubSlice = slice_create(1, 256)
+    rp_html_node(s, a, h)
+    *(out as *Ptr) = s.data
+    return RENDER_ERR_OK
+
+# ----------------------------------------------------------------
+# 六、media 光栅后端：IR → 光栅 → **P3（ASCII PPM）文本**
+# ----------------------------------------------------------------
+#
+# 这一格原先是 `return RENDER_ERR_UNSUPPORTED` 的空桩，而 `L4-domain/media/hub_render.bs`
+# （939 行）是一套**完整可用的光栅器**，只被 hub_shape 与四张测试案用 —— **真能力
+# 早已存在、只是没接上生产路径**（与 §115 的 `use_tls` 静默忽略同族）。
+# 现接上：IR(SVG) → `svg_render_ir` 光栅到 HubImage → 落成 P3 文本。
+#
+# **为什么输出 P3（ASCII PPM）而不是二进制位图**：`RenderTargetOps` 的契约是
+# `render_node: (arena, 根句柄, out) -> I32`，**out 是堆单元、写 NUL 结尾文本指针**。
+# 位图是二进制、**含 0x00 字节**，塞进去下游按 C 串取长度必然截断。要传二进制
+# 就得改整张表和三个后端的契约（markdown/html/a2ui 都产出文本）。
+# P3 是**ASCII** 的，天然是文本 ⇒ **契约一个字不改**，且 `pnm_decode` 已支持 P3
+# （本仓 pnm 系列 P1–P6 全六档）⇒ 下游可解回像素，**闭环金标成立**。
+# 代价是体积（三字符/像素），作为管道交换格式可接受；已写进本段与门禁注释。
+#
+# **画布尺寸取 IR 根的 `width`/`height` 属性**（SVG 语义同款），缺省 64×64。
+# 缺省值与 `svg_codec` 门禁里 `svg_render` 的调用一致，那两张图用固定尺寸渲染。
+
+# 十进制整数写入 P3 文本（P3 要求 ASCII 十进制，手写避免拉整数格式化依赖）
+fn rp_media_int(s: HubSlice, v: I32):
+    when v == 0:
+        slice_wbyte(s, 0x30)
+        return
+    let buf: Ptr = ptr_calloc(12, 1)
+    let n: I32 = 0
+    let x: I32 = v
+    loop:
+        when x <= 0:
+            break
+        let d: I32 = x % 10
+        hub_ptr_write_u8(hub_ptr_add(buf, n), (48 + d) as U8)
+        n = n + 1
+        x = x / 10
+    let i: I32 = n - 1
+    loop:
+        when i < 0:
+            break
+        slice_push(s, hub_ptr_add(buf, i))
+        i = i - 1
+    ptr_free(buf)
+    return
+
+# 解析十进制整数字符串（**只取整数前缀**）：SVG 的 width/height 按规范允许带单位
+# （`"20cm"`），这里取到第一个非数字为止 —— 与「缺省/非法一律回缺省」的取舍一致。
+# `hub_str_to_int` 在本仓不存在，别去找幻影 API。
+fn rp_media_atoi(t: Ptr) -> I32:
+    let n: I32 = hub_strlen(t)
+    when n < 1:
+        return 0
+    # 首个字符不是数字 ⇒ 非法，回 0（调用方转缺省）
+    let c0: I32 = hub_ptr_read_u8(t) as I32
+    when c0 < 48:
+        return 0
+    when c0 > 57:
+        return 0
+    let v: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(t, i)) as I32
+        when c < 48:
+            break
+        when c > 57:
+            break
+        v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+
+# 从 IR MAP 根读一个数值属性（SVG 属性在 IR 里是 TEXT 值），缺省回 dflt
+fn rp_media_dim(a: Ptr, root: U64, key: Ptr, dflt: I32) -> I32:
+    let vh: U64 = ir_map_find(a, root, key)
+    when vh == 0 as U64:
+        return dflt
+    let t: Ptr = ir_text_of(a, vh)
+    when t == 0 as Ptr:
+        return dflt
+    let v: I32 = rp_media_atoi(t)
+    when v <= 0:
+        return dflt
+    when v > 4096:
+        return 4096
+    return v
+
+fn rp_render_media(a: Ptr, h: U64, out: Ptr) -> I32:
+    when a == 0 || out == 0:
+        return RENDER_ERR_ARG
+    let w: I32 = rp_media_dim(a, h, "width" as Ptr, 64)
+    let ht: I32 = rp_media_dim(a, h, "height" as Ptr, 64)
+    # 自建临时信封指向 (a, h)：`svg_render_ir` 要 HubIrModel，而 render_pipe 的
+    # 契约只给 (arena, root)。**不动 arena 的根** —— render_pipe_emit 允许
+    # arena 与 root 分离（显式传子树），改 arena 根会污染调用方的树。
+    let cell: Ptr = ptr_calloc(1 as U64, HUB_IR_MODEL_SIZE as U64)
+    let m: HubIrModel = *(cell as *HubIrModel)
+    m.header = hub_header_create(HUB_IR_MODEL, HUB_IR_MODEL_SIZE as U32)
+    m.arena = a
+    m.root = h
+    *(cell as *HubIrModel) = m
+
+    let img: HubImage = hub_image_create(w as U32, ht as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    let ctx: HubCtx = hub_ctx_create()
+    # 底色：SVG 默认透明，而 P3 没有 alpha 通道（写它会让三通道错位），故用不透明黑
+    hub_render_bg(img, hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 255 as U8))
+    let rc: I32 = svg_render_ir(img, ctx, cell)
+    # **码域映射**：svg_render_ir 的 SVG_ERR_SYNTAX=-1 与 SVG_ERR_UNSUPPORTED=-2
+    # 与本管线的 RENDER_ERR_TARGET=-1 撞码 —— 直接透传会让「媒体目标拿到一棵非 SVG 树」
+    # 报出「目标未注册」，而后者是一个**完全不同的诊断**（目标在册，只是树不对）。
+    # 这正是 §118 那类「字段被读才对一半」的同族：数值撞了，两边都以为对方负责解释。
+    let rrc: I32 = RENDER_ERR_OK
+    when rc == SVG_ERR_SYNTAX:
+        rrc = RENDER_ERR_ARG        # 树不是可光栅的 SVG 树
+    else when rc == SVG_ERR_UNSUPPORTED:
+        rrc = RENDER_ERR_UNSUPPORTED  # SVG 子集不支持（与本管线同码）
+    else when rc != 0:
+        rrc = RENDER_ERR_UNSUPPORTED
+    # ---- img → P3（ASCII PPM）文本，写回 out ----
+    # P3 格式：`P3\n<W> <H>\n255\n` 后跟 W*H*3 个十进制样本（空格/换行分隔）。
+    # 样本逐个来自 img 的 RGB 像素 ⇒ 与 pnm_decode(P3) 解回来的图**逐格相等**。
+    when rrc == RENDER_ERR_OK:
+        let s: HubSlice = slice_create(1, 256)
+        slice_wbyte(s, 0x50); slice_wbyte(s, 0x33); slice_wbyte(s, 0x0A)   # "P3\n"
+        rp_media_int(s, w)
+        slice_wbyte(s, 0x20)
+        rp_media_int(s, ht)
+        slice_wbyte(s, 0x0A)
+        rp_media_int(s, 255)
+        slice_wbyte(s, 0x0A)
+        let px: Ptr = img.pixels.data
+        let total: I32 = w * ht * 3
+        let i: I32 = 0
+        loop:
+            when i >= total:
+                break
+            rp_media_int(s, hub_ptr_read_u8(hub_ptr_add(px, i)) as I32)
+            # 行分隔：每行末样本后换行，其余空格
+            when (i + 1) % 3 == 0 && (i + 1) < total:
+                slice_wbyte(s, 0x0A)
+            else:
+                slice_wbyte(s, 0x20)
+            i = i + 1
+        slice_wbyte(s, 0)   # NUL 终止（下游按 C 串取长度）
+        *(out as *Ptr) = s.data
+    hub_image_free(img)
+    ptr_free(cell)
+    return rrc
+
+# ----------------------------------------------------------------
+# 六之二、a2ui 后端：UI 帧文本 = 逐字节 JSON（agent ↔ GUI 的唯一接缝）
+# 这一行**不另写一份编码器**：帧文本与 json 编解码器逐字节恒等，正是「渲染≡编码」
+# 契约（hub.md 第七章之二）对 UI 树的要求——两份编码器 = 两种「同一棵树」。
+# 帧的外壳键（page / rev / tpl / tree）由 L6 的页面层拼成一个 MAP 根交进来，
+# 形状是否合法由 `ui_validate_tree` 在拼之前判完；本后端只负责把已判过的树落成字节。
+# ----------------------------------------------------------------
+
+fn rp_render_a2ui(a: Ptr, h: U64, out: Ptr) -> I32:
+    when a == 0 || out == 0:
+        return RENDER_ERR_ARG
+    when h == 0 as U64:
+        return RENDER_ERR_ARG
+    let s: HubSlice = slice_create(1, 256)
+    json_enc_node(s, a, h)
+    # 封尾 NUL：slice 的数据区只在 len < cap 时有 calloc 留下的零字节兜底；
+    # 帧长正好写满容量时终止符就落在分配区外，而下游一律按 C 串取长度
+    slice_wbyte(s, 0)
+    *(out as *Ptr) = s.data
+    return RENDER_ERR_OK
+
+# ----------------------------------------------------------------
+# 七、单例装载与唯一查找点
+# ----------------------------------------------------------------
+
+# 静态 Ops 表（v0.5.0 表字面量）：行数由字面量推导，新增目标 = 表加一行
+let G_RENDER_OPS: [RenderTargetOps; _] = [
+    RenderTargetOps { target: "markdown" as Ptr, render_node: rp_render_md },
+    RenderTargetOps { target: "html" as Ptr, render_node: rp_render_html },
+    RenderTargetOps { target: "media" as Ptr, render_node: rp_render_media },
+    RenderTargetOps { target: "a2ui" as Ptr, render_node: rp_render_a2ui }
+]
+
+# 唯一查找点：未命中 = 目标不受支持
+fn render_find_ops(target: Ptr) -> Ptr:
+    let row: Ptr = G_RENDER_OPS
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_RENDER_OPS):
+            break
+        when hub_str_eq(*(row as *Ptr), target):
+            return row
+        row = ptr_add(row, sizeof(RenderTargetOps))
+        i = i + 1
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 八、统一入口
+# ----------------------------------------------------------------
+
+# 渲染：IR 子树 → 目标文本（out 为堆单元，成功写入文本指针）
+fn render_pipe_emit(arena: Ptr, root: U64, target: Ptr, out: Ptr) -> I32:
+    when arena == 0 || out == 0 || target == 0:
+        return RENDER_ERR_ARG
+    let ops: Ptr = render_find_ops(target)
+    when ops == 0:
+        return RENDER_ERR_TARGET
+    return (*(ops as *RenderTargetOps)).render_node(arena, root, out)
+
+# 便捷入口：直接消费 HubIrModel 信封（编解码管线产物即渲染输入）
+fn render_pipe_model_emit(model: Ptr, target: Ptr, out: Ptr) -> I32:
+    when model == 0 || *(model as *U16) != HUB_IR_MODEL:
+        return RENDER_ERR_ARG
+    return render_pipe_emit(ir_model_arena(model), ir_model_root(model), target, out)

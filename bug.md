@@ -12100,3 +12100,45 @@ maxΔ 收敛」。而这个反馈环每一轮都要**重跑门禁确认只有预
 但**盲信一个「独立实现」当裁判**（§136/§137）同样会——独立实现若带「blk 全零」
 这类前提假设，在 blk 非零的真实场景下就是错的裁判。**唯一可靠的反馈是金标**
 （本例即 Pillow 逐像素），独立实现只在**其前提成立**的窄域内可作参考。
+
+### 140 render media 目标接上真光栅（T-REN-01 收口），以及两个码域/契约决策（2026-10-12）
+
+`rp_render_media` 原是 `return RENDER_ERR_UNSUPPORTED` 的空桩，而
+`L4-domain/media/hub_render.bs`（939 行，trifill/polygon/thick_line 全套）是**完整
+可用的光栅器**、只被 hub_shape 与四张测试案用 —— **真能力早已存在、只是没接上生产
+路径**（与 §115 `use_tls` 静默忽略同族）。本轮接上，13 判线门禁 + **7 条反向注入
+精确红 7/7**。
+
+**决策一：输出 P3（ASCII PPM）而非二进制位图。**
+`RenderTargetOps` 的契约是 `render_node: (arena, 根, out) -> I32`，**out 是堆单元、
+写 NUL 结尾文本指针**。位图是二进制、**含 0x00 字节**，塞进去下游按 C 串取长度必然
+截断；要传二进制得改整张表和三个后端的契约（markdown/html/a2ui 都产出文本）。
+**P3 是 ASCII 的** ⇒ 契约一个字不改，且 `pnm_decode` 本仓已支持 P3（P1–P6 全六档）
+⇒ media 输出**可解回像素**、闭环金标成立（门禁用「pnm_decode(media 输出) 与
+svg_render_ir 直驱结果逐格相等」）。代价是体积（三字符/像素），作为管道交换格式可接受。
+
+**决策二：码域必须映射，不透传。**
+`svg_render_ir` 的 `SVG_ERR_SYNTAX=-1` 与本管线 `RENDER_ERR_TARGET=-1` **撞码**。
+直接透传会让「媒体目标拿到一棵非 SVG 树」报成「目标未注册」—— 而后者是一个**完全
+不同的诊断**（目标在册，只是树不对）。这是 §118「字段被读才对一半」的同族：数值撞了、
+两边都以为对方负责解释。现映射：`SVG_ERR_SYNTAX → RENDER_ERR_ARG`、
+`SVG_ERR_UNSUPPORTED → RENDER_ERR_UNSUPPORTED`。
+**且这个映射必须是 `else` 链**——写成三个独立 `when`（BS 的 `when` 是一串独立 `if`）
+时，最后一条 `when rc != 0` 会把前两条的结果**覆盖掉**，DOC 树又变回 -3；
+门禁当场红，两条注入（透传 / when 链）都精确抓住这一格。
+
+**几个实现细节**
+- **画布尺寸取 IR 根的 `width`/`height`**（SVG 语义同款），缺省 64×64，非法回缺省、
+  超 4096 夹到 4096。手写 `rp_media_atoi`（本仓**没有** `hub_str_to_int`，别找幻影 API）。
+- **底色用不透明黑**：SVG 默认透明，而 P3 没有 alpha 通道，写它会让三通道错位。
+- 构造临时 `HubIrModel` 信封指向 `(arena, root)` 交给 `svg_render_ir`，
+  **不动 arena 的根** —— `render_pipe_emit` 允许 arena 与 root 分离（显式传子树）。
+
+**注入里两条「未变红」是我注入写错、不是判据不承重**（诚实记下）：
+`media_atoi_rejects_all` 把「首字符非数字」分支改成 `return 64`，但合法 SVG 属性
+`width='12'` 首字符是数字、**走正常解析不触发该分支** ⇒ 注入等于没改。改成破坏数字
+累积（`v = v*10 + d` → `v = d`）后 `rm.dim.attr` 精确变红。
+**教训**：注入报「未变红」时，先怀疑注入本身是不是真的改到了执行路径上，再怀疑判据。
+
+`render_pipe_flow` 门禁第 3 格同步改：media 对 DOC 树由「UNSUPPORTED 桩」改为回
+`RENDER_ERR_ARG`（码域映射的结果），该门禁仍 1 1 1 1 1 全绿。
