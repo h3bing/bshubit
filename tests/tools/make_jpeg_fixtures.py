@@ -22,6 +22,39 @@
 # Pillow 的输出，就得把这个 ±16 写进容差，那道判据就几乎不承重了。
 # 把色度做成「每个 hs×vs 块内恒定」之后，两种上采样方式在数学上给同一个结果，
 # 容差就只剩 IDCT 定点舍入那 ±1，门禁重新变紧。
+
+def mk_acrun(w, h):
+    """**让 AC 精化走多零 Run 分支**的图案：横竖条纹块，块内前导几格常非零。
+    scan_prog_fixtures 实测这一档 run>0=11 / 校正位=2 / eobn=3 / 4 块 ——
+    是当前唯一「BS 能解且 AC 精化真的走了多零 Run」的档（见 bug.md §136）。"""
+    im = Image.new('RGB', (w, h))
+    px = im.load()
+    for y in range(h):
+        for x in range(w):
+            v = 255 if ((x % 8 < 4) != (y % 8 < 4)) else 20
+            px[x, y] = (v, v, v)
+    return im
+
+
+def make_acrun():
+    """产出 prog_acrun.jpg（放行档）并用 Pillow 解回 .ref 金标。"""
+    im = mk_acrun(16, 12)
+    p = os.path.join(D, 'prog_acrun.jpg')
+    im.save(p, quality=75, subsampling='4:4:4', progressive=True)
+    d = open(p, 'rb').read()
+    # **金标由 Pillow 解回裸像素**再入库（与其它放行档同一契约）：
+    # 门禁拿它比对 BS 的解码，而不是让门禁现调 Pillow。
+    ref = os.path.join(D, 'prog_acrun.ref')
+    back = Image.open(p)
+    r, g, b = back.split()
+    with open(ref, 'wb') as f:
+        for chan in (r, g, b):
+            f.write(chan.tobytes())
+    print('prog_acrun.jpg', len(d), 'ref', os.path.getsize(ref))
+    return p
+
+
+
 # Y 仍然是满幅梯度（逼 IDCT 与 AC 解码），色度是块内常量（消掉上采样这一维）。
 from PIL import Image
 import io
@@ -175,6 +208,11 @@ def main():
     ns = b[i + 4]
     b[i + 6] = 0x33          # Td=3, Ta=3 —— 3 号 DC 表存在，3 号 AC 表不存在
     write('rej_prog_ac.jpg', bytes(b))
+
+    # **多零 Run 分支的放行夹具**（bug.md §136）：scan_prog_fixtures 实测这是唯一
+    # 「BS 能解且 AC 精化真的走多零 Run」的档 —— run>0=11 / 校正位=2 / eobn=3。
+    # 少了它，改动 AC 精化循环没有任何判据能证明对错（prog.jpg 那张恰好同值）。
+    make_acrun()
 
     print('jpeg fixtures written to', os.path.abspath(D))
 
