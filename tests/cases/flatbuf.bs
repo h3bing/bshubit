@@ -1,0 +1,241 @@
+# ================================================================
+# @title: flatbuf 门禁 — FlatBuffers 只读原语（vtable 寻址 / 字符串 / 向量 / 畸形明拒）
+# @layer: tests
+# @category: test
+# @description: 收 L2 的 `hub_flatbuf`（FlatBuffers **通用只读**层）。做它是因为 Arrow IPC
+#   （含 Feather）的 schema 就是 FlatBuffers 编码的，而仓里此前 `flatbuffer`/`vtable`/`soffset`
+#   **全库零命中** —— 与其写一段「只够 Arrow 用」的特殊化寻址，不如把这层做成可复用地基。
+#
+#   **钉的判据**
+#     · **root / vtable / vtable_bytes / table_bytes**：每张夹具逐项等于**独立金标**。
+#     · **字段槽的绝对位置**：等于 `table + vtable 里记的相对值`。
+#     · **嵌套寻址**（这才是真在测寻址，不是测常量）：`Message.header`(槽2) →
+#       `Schema.fields`(槽1) → 向量元素 uoffset → `Field.name`(槽0) 字符串 /
+#       `Field.nullable`(槽1) / `Field.type_type`(槽2)。**字段名逐字断言**。
+#     · **畸形输入明拒**：截断缓冲、soffset 越界、字段序号越界（回 0 = 缺省）、
+#       字符串长度越界（回 null），**一律不许越界解引用**。
+#     · **空表/单列/嵌套(list/struct) 三种 schema 形状**都要走得通。
+#
+#   **金标怎么来的（据实）**：四张夹具全部由 **pyarrow 产出**（不是手搓的），
+#   期望值由 **FlatBuffers 官方 Python 参考实现**（`flatbuffers` 25.12.19）解出 ——
+#   即「我编的它认」那条陷阱的正面规避。
+#   **中途废掉过一张夹具**：最初手搓了一份 `two_field.fb`，官方解析器**直接崩**
+#   （soffset 指向缓冲外），说明那文件只有我自己错误的理解能接受，遂删除；
+#   改为让 pyarrow 产出 list/struct 两种真实形状。
+#
+#   **覆盖边界**：本门禁只验**只读原语**；Arrow 的 `Message/Schema/Field` **语义**
+#   （字段类型 → 数据类型映射、body 缓冲读取）属另一片，不在这里假装测了。
+# @related: L2-structure/hub_flatbuf.bs, tests/data/flatbuf/*.fb
+# @ai_keywords: flatbuffer, vtable, 寻址, 字符串, 向量, 畸形输入, 门禁
+# @usage: bash tests/run.sh flatbuf
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_file.bs"
+import "L2-structure/hub_flatbuf.bs"
+
+const FB_UNITS: I32 = 45
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want: ok = 1
+    when ok == 0: fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v: return 1
+    return 0
+
+# 读夹具；字节数写入 n_out。**只调一次 hub_file_read_all** ——
+# 先前写了个 blen(b) 想「再读一次拿长度」，却把**缓冲区指针当成了路径**，
+# 于是全部夹具长度得 0、root 越界、后面一片红。长度必须一次读出、同时回填。
+fn load(path: Ptr, n_out: Ptr) -> Ptr:
+    let cell: Ptr = ptr_calloc(4, 1)
+    let b: Ptr = hub_file_read_all(path, 65536, cell)
+    when n_out != null:
+        ptr_write_i32(n_out, ptr_read_i32(cell))
+    ptr_free(cell)
+    return b
+
+# ---- 按 Arrow Schema.fbs 的语义走一遍：Message → Schema → Field ----
+# 返回字段个数；字段表位置写入 cell 数组（每 4 字节一个）
+fn fb_walk_fields(b: Ptr, n: I32, out_cell: Ptr, maxf: I32) -> I32:
+    let root: I32 = fb_root(b, n)
+    when root < 0: return -1
+    let schema_pos: I32 = fb_field_table(b, n, root, 2)     # Message.header
+    when schema_pos < 0: return -2
+    let fv_abs: I32 = fb_field_table(b, n, schema_pos, 1)   # Schema.fields
+    when fv_abs < 0: return -3
+    let cnt_cell: Ptr = ptr_calloc(4, 1)
+    let vp: I32 = fb_vector(b, n, fb_field(b, n, schema_pos, 1), cnt_cell)
+    let cnt: I32 = ptr_read_i32(cnt_cell)
+    ptr_free(cnt_cell)
+    when vp < 0: return -4
+    when cnt > maxf: return -5
+    let i: I32 = 0
+    loop:
+        when i >= cnt: break
+        let ep: I32 = vp + i * 4
+        let fpos: I32 = fb_indirect(b, n, ep)
+        when fpos < 0: return -6
+        ptr_write_i32(ptr_add(out_cell, i * 4 as I32), fpos)
+        i = i + 1
+    return cnt
+
+fn main() -> I32:
+    # ============ 一、四张夹具的 root / vtable / 槽位置（独立金标）============
+    # 金标（由 flatbuffers 官方参考实现解出）：四张都是 Message 表，
+    # root=16, vtable=6, vtable_bytes=10, table_bytes=12, 槽相对值 [6,5,8] -> 绝对 [22,21,24]
+    let lc1: Ptr = ptr_calloc(4, 1)
+    let b1: Ptr = load("tests/data/flatbuf/arrow_schema.fb" as Ptr, lc1)
+    let n1: I32 = ptr_read_i32(lc1)
+    u("fb.basic.len", n1, 304)
+    let r1: I32 = fb_root(b1, n1)
+    u("fb.basic.root", r1, 16)
+    u("fb.basic.vtable", fb_vtable(b1, n1, r1), 6)
+    let vt1: I32 = fb_vtable(b1, n1, r1)
+    u("fb.basic.vtable_bytes", fb_u16(b1, n1, vt1), 10)
+    u("fb.basic.table_bytes", fb_u16(b1, n1, vt1 + 2), 12)
+    u("fb.basic.f0", fb_field(b1, n1, r1, 0), 22)
+    u("fb.basic.f1", fb_field(b1, n1, r1, 1), 21)
+    u("fb.basic.f2", fb_field(b1, n1, r1, 2), 24)
+    # 字段序号越界（vtable 只有 3 槽）=> 0 = 缺省
+    u("fb.basic.f9_oob", fb_field(b1, n1, r1, 9), 0)
+    # 字段序号为负 => -1
+    u("fb.basic.fneg", fb_field(b1, n1, r1, -1), -1)
+
+    # ============ 二、嵌套寻址 + 字符串（这才是真在测寻址）============
+    let cells: Ptr = ptr_calloc(64, 1)
+    let cnt: I32 = fb_walk_fields(b1, n1, cells, 16)
+    u("fb.basic.nfield", cnt, 5)
+    # 金标字段名/nullable/type_type（官方参考实现解出）：
+    #   i/2 l/2 f/3 b/6 s/5，全部 nullable=1
+    let exp_name0: Ptr = "i" as Ptr
+    let exp_name1: Ptr = "l" as Ptr
+    let exp_name2: Ptr = "f" as Ptr
+    let exp_name3: Ptr = "b" as Ptr
+    let exp_name4: Ptr = "s" as Ptr
+    let p0: I32 = ptr_read_i32(ptr_add(cells, 0))
+    let p1: I32 = ptr_read_i32(ptr_add(cells, 4))
+    let p2: I32 = ptr_read_i32(ptr_add(cells, 8))
+    let p3: I32 = ptr_read_i32(ptr_add(cells, 12))
+    let p4: I32 = ptr_read_i32(ptr_add(cells, 16))
+    let s0: Ptr = fb_string_dup(b1, n1, fb_field(b1, n1, p0, 0))
+    let s1: Ptr = fb_string_dup(b1, n1, fb_field(b1, n1, p1, 0))
+    let s2: Ptr = fb_string_dup(b1, n1, fb_field(b1, n1, p2, 0))
+    let s3: Ptr = fb_string_dup(b1, n1, fb_field(b1, n1, p3, 0))
+    let s4: Ptr = fb_string_dup(b1, n1, fb_field(b1, n1, p4, 0))
+    u("fb.basic.name0", yes(hub_str_eq(s0, exp_name0) == true), 1)
+    u("fb.basic.name1", yes(hub_str_eq(s1, exp_name1) == true), 1)
+    u("fb.basic.name2", yes(hub_str_eq(s2, exp_name2) == true), 1)
+    u("fb.basic.name3", yes(hub_str_eq(s3, exp_name3) == true), 1)
+    u("fb.basic.name4", yes(hub_str_eq(s4, exp_name4) == true), 1)
+    u("fb.basic.nul0", fb_read_bool(b1, n1, fb_field(b1, n1, p0, 1)), 1)
+    u("fb.basic.nul3", fb_read_bool(b1, n1, fb_field(b1, n1, p3, 1)), 1)
+    u("fb.basic.tt0", fb_read_u8(b1, n1, fb_field(b1, n1, p0, 2)), 2)
+    u("fb.basic.tt2", fb_read_u8(b1, n1, fb_field(b1, n1, p2, 2)), 3)
+    u("fb.basic.tt3", fb_read_u8(b1, n1, fb_field(b1, n1, p3, 2)), 6)
+    u("fb.basic.tt4", fb_read_u8(b1, n1, fb_field(b1, n1, p4, 2)), 5)
+    when s0 != 0 as Ptr: ptr_free(s0)
+    when s1 != 0 as Ptr: ptr_free(s1)
+    when s2 != 0 as Ptr: ptr_free(s2)
+    when s3 != 0 as Ptr: ptr_free(s3)
+    when s4 != 0 as Ptr: ptr_free(s4)
+
+    # ============ 三、其余三张 schema 形状（单列 / list / struct）============
+    let lc2: Ptr = ptr_calloc(4, 1)
+    let b2: Ptr = load("tests/data/flatbuf/nonnull.fb" as Ptr, lc2)
+    let n2: I32 = ptr_read_i32(lc2)
+    u("fb.nonnull.len", n2, 120)
+    let c2: Ptr = ptr_calloc(16, 1)
+    u("fb.nonnull.nfield", fb_walk_fields(b2, n2, c2, 4), 1)
+    let q0: I32 = ptr_read_i32(c2)
+    let t0: Ptr = fb_string_dup(b2, n2, fb_field(b2, n2, q0, 0))
+    u("fb.nonnull.name", yes(hub_str_eq(t0, "v") == true), 1)
+    u("fb.nonnull.tt", fb_read_u8(b2, n2, fb_field(b2, n2, q0, 2)), 2)
+    when t0 != 0 as Ptr: ptr_free(t0)
+    ptr_free(c2)
+    ptr_free(b2)
+
+    let lc3: Ptr = ptr_calloc(4, 1)
+    let b3: Ptr = load("tests/data/flatbuf/list.fb" as Ptr, lc3)
+    let n3: I32 = ptr_read_i32(lc3)
+    u("fb.list.len", n3, 168)
+    let c3: Ptr = ptr_calloc(16, 1)
+    u("fb.list.nfield", fb_walk_fields(b3, n3, c3, 4), 1)
+    let r0: I32 = ptr_read_i32(c3)
+    let u0: Ptr = fb_string_dup(b3, n3, fb_field(b3, n3, r0, 0))
+    u("fb.list.name", yes(hub_str_eq(u0, "lst") == true), 1)
+    u("fb.list.tt", fb_read_u8(b3, n3, fb_field(b3, n3, r0, 2)), 12)
+    when u0 != 0 as Ptr: ptr_free(u0)
+    ptr_free(c3)
+    ptr_free(b3)
+
+    let lc4: Ptr = ptr_calloc(4, 1)
+    let b4: Ptr = load("tests/data/flatbuf/struct.fb" as Ptr, lc4)
+    let n4: I32 = ptr_read_i32(lc4)
+    u("fb.struct.len", n4, 208)
+    let c4: Ptr = ptr_calloc(16, 1)
+    u("fb.struct.nfield", fb_walk_fields(b4, n4, c4, 4), 1)
+    let w0: I32 = ptr_read_i32(c4)
+    let v0: Ptr = fb_string_dup(b4, n4, fb_field(b4, n4, w0, 0))
+    u("fb.struct.name", yes(hub_str_eq(v0, "st") == true), 1)
+    u("fb.struct.tt", fb_read_u8(b4, n4, fb_field(b4, n4, w0, 2)), 13)
+    when v0 != 0 as Ptr: ptr_free(v0)
+    ptr_free(c4)
+    ptr_free(b4)
+
+    # ============ 四、畸形输入一律明拒（不许越界解引用）============
+    # 1) 缓冲太短（<8）=> root -1
+    let tiny: Ptr = ptr_alloc(16 as U64)
+    ptr_memcpy(tiny, b1, 4 as U64)
+    u("fb.mal.too_short", fb_root(tiny, 4), -1)
+    # 2) soffset 指向缓冲外（把 root table 处的 soffset 改成一个巨大的正数）
+    let m2: Ptr = ptr_alloc((n1 + 16) as U64)
+    ptr_memcpy(m2, b1, n1 as U64)
+    ptr_write_u8(m2, 16 as U8)
+    ptr_write_u8(ptr_add(m2, 17), 0 as U8)
+    ptr_write_u8(ptr_add(m2, 18), 0 as U8)
+    ptr_write_u8(ptr_add(m2, 19), 127 as U8)
+    u("fb.mal.soffset_oob", fb_vtable(m2, n1, 16), -1)
+    ptr_free(m2)
+    # 3) 字符串长度越界（把某个字符串长度格改成巨大值）
+    let m3: Ptr = ptr_alloc((n1 + 16) as U64)
+    ptr_memcpy(m3, b1, n1 as U64)
+    let bad_at: I32 = fb_field(m3, n1, p0, 0)
+    let sp: I32 = fb_indirect(m3, n1, bad_at)
+    ptr_write_u8(ptr_add(m3, sp), 255 as U8)
+    ptr_write_u8(ptr_add(m3, sp + 1), 255 as U8)
+    ptr_write_u8(ptr_add(m3, sp + 2), 127 as U8)
+    ptr_write_u8(ptr_add(m3, sp + 3), 0 as U8)
+    u("fb.mal.strlen_oob", yes(fb_string_dup(m3, n1, bad_at) == 0 as Ptr), 1)
+    ptr_free(m3)
+    # 4) 标量越界读取一律回 0，不得崩
+    u("fb.mal.read_oob_i32", fb_read_i32(b1, n1, n1 - 2), 0)
+    u("fb.mal.read_oob_i64", yes(fb_read_i64(b1, n1, n1 - 2) == 0 as I64), 1)
+    u("fb.mal.read_oob_u8", fb_read_u8(b1, n1, n1), 0)
+    u("fb.mal.read_neg", fb_read_u8(b1, n1, -5), 0)
+    # 5) 空缓冲 / null
+    u("fb.mal.null_root", fb_root(null, 10), -1)
+    u("fb.mal.null_vtable", fb_vtable(null, 10, 0), -1)
+    u("fb.mal.null_string", yes(fb_string_dup(null, 10, 0) == 0 as Ptr), 1)
+    # 6) table 位置越界
+    u("fb.mal.table_oob", fb_vtable(b1, n1, n1 + 100), -1)
+    ptr_free(tiny)
+    ptr_free(cells)
+    ptr_free(b1)
+
+    when units != FB_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, FB_UNITS) as Ptr)
+    u("fb.units", yes(units == FB_UNITS), 1)
+    hub_println(hub_format("== flatbuf 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0: return 1
+    return 0

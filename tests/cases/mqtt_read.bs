@@ -1,0 +1,200 @@
+# ================================================================
+# @title: mqtt_read 门禁 — MQTT 读侧（固定头 + 变长 remaining length + 按类型解包）
+# @layer: tests
+# @category: test
+# @description: 收 T-NET-12 的 mqtt 读侧一格。`hub_mqtt` 此前**只发不收**：写侧
+#   （build_connect/publish/subscribe/...）早就齐了，读侧只有两个 ad-hoc 解析器
+#   —— `parse_connack` 只回一个返回码、`parse_publish` 只回 topic **不回 payload**，
+#   且两者**都没有任何调用方**（死代码）。本轮补上真正的读侧：读固定头定包长 →
+#   按类型解成**报文树** `HubMqttPacket` → 给 `hub_mqtt_recv_*` 便捷层。
+#
+#   **钉的判据**
+#     · **固定头 + 变长 remaining length 真解对**：`rlen`/`pkt_len` 是解出来的，
+#       不是「读满就算」。
+#     · **CONNACK 的返回码**：rc=0 成功，且是真读出来的（不是恒 0）。
+#     · **PUBLISH 的 topic + payload 都解出来**：旧 `parse_publish` 只回 topic
+#       **不回 payload** —— 这一格专门钉「payload 不再丢」。
+#     · **QoS 1 的 packet id 解出来**：PUBLISH 与 PUBACK 两处都要。
+#     · **SUBACK 的 granted qos**：夹具回 **1**（不是 0 —— 给 0 会让判线在包为 null 时假绿）。
+#     · **PINGRESP 空包**：rlen=0 的包也要能解（没有 body 可读）。
+#     · **类型不符/断流回 null，不静默成功**：读侧统一错误码 `MQTT_ERR`。
+#
+#   **覆盖边界（据实标注）**
+#     · 夹具发的包**都是 1 字节变长编码** —— 2/3/4 字节档**未覆盖**
+#       （注入 `rlen-4byte-cap` 钉的就是这条边界，不是假装测了）。
+#     · SUBACK 夹具固定 **pid=2 / granted=1**（**刻意取不同值**）：若两者相等，
+#       `suback-granted-offset` 那条注入改读相邻偏移会读到同一个值、**证明不了**；
+#       且 granted 若为 0，null 包时 `mr_i32` 恰回 0 会让判线**假绿**。
+#       被拒（0x80）档**未覆盖**。
+#     · PUBLISH 按 **MQTT 3.1.1 形状**解：5.0 在 packet_id 之后还有一段 properties，
+#       本仓编码器发的 PUBLISH 不带 properties，故当前无影响。
+#     · **用明文**：TLS 读侧与 redis 同形（`tls_rbuf` 跨记录续用），但本门禁专钉
+#       **解包逻辑自身**；TLS 路径由 `mqtt_tls` 门禁的写侧 + 本门禁的明文读侧共同覆盖。
+#
+#   **门禁自身的一个坑（值得记）**：判线取值**不能**写成
+#   `yes(p != 0) * ptr_read_i32(p)` —— BS 的乘法**两操作数都会求值**，
+#   包为 null 时 `ptr_read_i32(ptr_add(null, off))` 直接 SIGSEGV（实测 rc=-11），
+#   把「判据红」变成「门禁自己崩」，注入脚本会读成「没红」。故一律走
+#   `mr_i32`/`mr_str` 两个空安全 helper。
+# @related: L4-domain/network/hub_mqtt.bs, tests/mqtt_read_server.py, plans/gap_todo.bs T-NET-12
+# @ai_keywords: mqtt, read, 读侧, 变长编码, 报文树, 门禁
+# @usage: bash tests/run.sh mqtt_read
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/network/hub_mqtt.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/system/hub_file.bs"
+
+const MR_UNITS: I32 = 27   # 自校验行之前的判线数
+const MR_PORT: I32 = 37701
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want:
+        ok = 1
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+# 空安全取值：包为 null 时回 0，**不去解引用**。
+# 门禁里 `yes(p != 0) * ptr_read_i32(p)` 这种乘法惯用法在左操作数为 0 时
+# 仍会求值右操作数 —— 包为 null 时 `ptr_read_i32(ptr_add(null, off))` 直接
+# SIGSEGV（实测 rc=-11），把「判据红」变成「门禁自己崩」。故一律走这两个 helper。
+fn mr_i32(p: Ptr, off: I32) -> I32:
+    when p == 0 as Ptr:
+        return 0
+    return ptr_read_i32(ptr_add(p, off))
+
+fn mr_str(p: Ptr, off: I32) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add(p, off))
+
+# 轮询等一个文件出现（夹具是异步处理的：客户端收到 PUBACK 时，服务端可能还没
+# 把标记文件写完）。最多等 ~3s，每 50ms 一次。
+fn mr_wait_file(path: Ptr) -> Bool:
+    let n: I32 = 0
+    loop:
+        when n >= 120:
+            break
+        when hub_file_exists(path) == true:
+            return true
+        hub_sleep_ms(50 as U32)
+        n = n + 1
+    return false
+
+fn main() -> I32:
+    # ---- 起夹具（fork 前必须 flush stdout，否则输出会凭空多一份）----
+    let mdir: Ptr = hub_format("/tmp/bshu_mqtt_read%d" as Ptr, hub_time_micros() % 100000)
+    hub_fflush(hub_stdout())
+    # ---- 防竞态：清掉上一轮残留的夹具 ----
+    # 夹具绑固定端口 37701 且靠 timeout 40 兜底退出；连续两轮运行时旧夹具
+    # 还占着端口，新夹具绑端口失败直接退出，客户端连到旧夹具 —— PID 被
+    # 写进上一轮的目录，mr.wr.pid.* 三项等待 6 秒超时假红。
+    proc_run("pkill -f mqtt_read_server.py > /dev/null 2>&1" as Ptr)
+    hub_sleep_ms(300 as U32)
+    let kid: I32 = proc_fork()
+    when kid == 0:
+        proc_run(hub_format("timeout 40 python3 tests/mqtt_read_server.py %d %s > /dev/null 2>&1" as Ptr, MR_PORT, mdir) as Ptr)
+        proc_exit(0)
+
+    let c: Ptr = 0 as Ptr
+    let tries: I32 = 0
+    loop:
+        when tries >= 30:
+            break
+        c = hub_mqtt_connect("127.0.0.1" as Ptr, MR_PORT, "bs-read")
+        when c != 0 as Ptr:
+            break
+        hub_sleep_ms(200 as U32)
+        tries = tries + 1
+    u("mr.connect", yes(c != 0 as Ptr), 1)
+
+    # ---- CONNACK：rc=0 成功 ----
+    u("mr.connack", hub_mqtt_recv_connack(c), 0)
+
+    # ---- SUBACK：granted qos=0，且 packet_id 回显 ----
+    u("mr.sub.send", yes(hub_mqtt_subscribe(c, "bs/t" as Ptr, 0)), 1)
+    let psub: Ptr = hub_mqtt_read_packet(c)
+    u("mr.suback.nonnull", yes(psub != 0 as Ptr), 1)
+    u("mr.suback.type", yes(mr_i32(psub, 0) == MQTT_SUBACK), 1)
+    u("mr.suback.rlen", yes(mr_i32(psub, 8) == 3), 1)
+    u("mr.suback.granted", yes(mr_i32(psub, 44) == 1), 1)   # 夹具 granted=1；null 包时 mr_i32 回 0 ≠ 1 才会红
+    u("mr.suback.pid", yes(mr_i32(psub, 16) == 2), 1)   # 夹具固定 pid=2（与 granted=1 不同，两条偏移判线才分得开）
+    hub_mqtt_packet_free(psub)
+
+    # ---- 服务端主动推的 PUBLISH：topic + payload 都要解出来 ----
+    let ppub: Ptr = hub_mqtt_read_packet(c)
+    u("mr.pub.nonnull", yes(ppub != 0 as Ptr), 1)
+    u("mr.pub.type", yes(mr_i32(ppub, 0) == MQTT_PUBLISH), 1)
+    u("mr.pub.topic", yes(hub_str_eq(mr_str(ppub, 24), "bs/topic") == true), 1)
+    u("mr.pub.payload", yes(hub_str_eq(mr_str(ppub, 32), "hello-mqtt-read") == true), 1)
+    u("mr.pub.plen", yes(mr_i32(ppub, 40) == 15), 1)
+    hub_mqtt_packet_free(ppub)
+
+    # ---- PINGREQ → PINGRESP（rlen=0 空包）----
+    u("mr.ping.send", yes(hub_mqtt_writable(c)), 1)
+    let ping_pkt: Ptr = ptr_alloc(2 as U64)
+    ptr_write_u8(ping_pkt, MQTT_PINGREQ as U8)
+    ptr_write_u8(ptr_add(ping_pkt, 1), 0 as U8)
+    u("mr.ping.write", yes(hub_mqtt_write(c, ping_pkt, 2) == true), 1)
+    ptr_free(ping_pkt)
+    u("mr.pingresp", yes(hub_mqtt_recv_pingresp(c)), 1)
+
+    # ---- QoS 1 PUBLISH → PUBACK：packet_id 要解出来 ----
+    let payload: HubSlice = slice_create(1, 64)
+    slice_wbyte(payload, 104 as I32)   # h
+    slice_wbyte(payload, 105 as I32)   # i
+    u("mr.qos1.pub", yes(hub_mqtt_publish(c, "bs/q" as Ptr, payload, 1)), 1)
+    let pback: Ptr = hub_mqtt_read_packet(c)
+    u("mr.puback.nonnull", yes(pback != 0 as Ptr), 1)
+    u("mr.puback.type", yes(mr_i32(pback, 0) == MQTT_PUBACK), 1)
+    u("mr.puback.rlen", yes(mr_i32(pback, 8) == 2), 1)
+    u("mr.puback.pid", yes(mr_i32(pback, 16) == 1), 1)
+    hub_mqtt_packet_free(pback)
+
+    # ---- 写侧 packet_id 真写了（夹具记下它收到的 pid）----
+    # 这一格钉的是**写侧**：`hub_mqtt_build_publish` 此前给 packet_id 分配了空间
+    # 却从不写入，发出去的是未初始化的堆垃圾。旧门禁只看 topic 标记文件、
+    # 不看 packet id，所以这个 bug 一直藏着 —— 本门禁要读 PUBACK 的 pid，
+    # 顺着回显才发现。夹具把**收到的** pid 记成文件，门禁读回来断言。
+    let pid_path: Ptr = hub_format("%s/PID_bs_q" as Ptr, mdir)
+    u("mr.wr.pid.seen", yes(mr_wait_file(pid_path)), 1)
+    let pid_cell: Ptr = ptr_calloc(4, 1)
+    let pid_txt: Ptr = hub_file_read_all(pid_path, 64, pid_cell)
+    u("mr.wr.pid.nonnull", yes(pid_txt != 0 as Ptr), 1)
+    u("mr.wr.pid", yes(hub_str_eq(pid_txt, "1") == true), 1)
+    when pid_txt != 0 as Ptr:
+        ptr_free(pid_txt)
+    ptr_free(pid_cell)
+
+    # ---- 便捷层：recv_puback 直接回 packet_id ----
+    u("mr.qos1.pub2", yes(hub_mqtt_publish(c, "bs/q" as Ptr, payload, 1)), 1)
+    u("mr.recv_puback", hub_mqtt_recv_puback(c), 1)
+
+    # ---- 边界：断流后读侧回 MQTT_ERR，不静默成功 ----
+    hub_mqtt_close(c)
+    u("mr.closed.recv", hub_mqtt_recv_connack(c), MQTT_ERR)
+
+    when units != MR_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, MR_UNITS) as Ptr)
+    u("mr.units", yes(units == MR_UNITS), 1)
+    hub_println(hub_format("== mqtt_read 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0

@@ -36,6 +36,11 @@ view HubMQTTConn:
     keepalive: I32 @ 64
     next_packet_id: I32 @ 68  # Auto-incrementing packet identifier
     tls_con: Ptr @ 72         # TLS 句柄（HubTlsCon）；明文连接为 null
+    tls_rbuf: Ptr @ 80        # TLS 记录读缓冲（跨记录续用；明文路径不用）
+    tls_rlen: I32 @ 88        # 缓冲中有效字节数
+    tls_rpos: I32 @ 92        # 缓冲读位置
+
+const MQTT_CONN_SIZE: I32 = 96
 
 # MQTT 发送：TLS 走 hub_tls_send_all（真密封），明文走 hub_send。返回是否送出。
 fn hub_mqtt_write(c: Ptr, data: Ptr, len: I32) -> Bool:
@@ -52,10 +57,10 @@ fn hub_mqtt_writable(c: Ptr) -> Bool:
     return ptr_read_i32(ptr_add(c, 44 as I32)) > 0
 
 fn hub_mqtt_conn_new(server: string, port: I32, client_id: string, sock: I32, tls: Ptr) -> Ptr:
-    let c: Ptr = ptr_alloc(80 as U64)
+    let c: Ptr = ptr_alloc(MQTT_CONN_SIZE as U64)
     when c == null: return null
-    # 初始化统一头部（type = HUB_MQTT_CONN, size = 80）
-    let conn_header: HubHeader = hub_header_create(HUB_MQTT_CONN, 80 as U32)
+    # 初始化统一头部（type = HUB_MQTT_CONN, size = MQTT_CONN_SIZE）
+    let conn_header: HubHeader = hub_header_create(HUB_MQTT_CONN, MQTT_CONN_SIZE as U32)
     ptr_memcpy(c, conn_header as Ptr, HUB_HEADER_SIZE as U64)
     ptr_write_ptr(ptr_add(c, 32 as I32), server)
     ptr_write_i32(ptr_add(c, 40 as I32), port)
@@ -301,6 +306,17 @@ fn hub_mqtt_build_publish(topic: string, payload: HubSlice, qos: I32, retain: Bo
     pos = pos + 2
     ptr_memcpy(ptr_add(pkt, pos as I32), topic, topic_len as U64)
     pos = pos + topic_len
+    # Packet identifier（QoS > 0）。**这一格此前只分配不写** —— remaining_len 加了 2、
+    # total_len 也按 +2 算，但循环里没有写它的那两字节，于是发出去的是**未初始化的
+    # 堆垃圾**（实测读回来是 0x6273 = "bs"，正是邻近的 topic 字节）。
+    # 旧门禁 `mqtt_tls` 只断言服务端记下的 topic 标记文件、**不看 packet id**，
+    # 所以这个 bug 一直藏着；T-NET-12 的读侧门禁要解 PUBACK 的 packet_id，当场暴露。
+    when qos > 0:
+        _hub_mqtt_pkt_id = 1
+        hub_mqtt_write_u16be(ptr_add(pkt, pos as I32), _hub_mqtt_pkt_id)
+        pos = pos + 2
+        _hub_mqtt_pkt_id = _hub_mqtt_pkt_id + 1
+        when _hub_mqtt_pkt_id > 65535: _hub_mqtt_pkt_id = 1
     # Payload
     when payload_len > 0:
         ptr_memcpy(ptr_add(pkt, pos as I32), payload.data, payload_len as U64)
@@ -395,24 +411,327 @@ fn hub_mqtt_builddisconnect() -> Ptr:
     ptr_write_u8(ptr_add(pkt, pos as I32), 0)
     return pkt
 
-# 解析 CONNACK response
-fn hub_mqtt_parse_connack(data: Ptr) -> I32:
-    when hub_bytes(data) < 4: return -1
-    # byte 0: CONNACK type (0x20)
-    # byte 1: remaining length
-    # byte 2: acknowledge flags
-    # byte 3: return code (0 = success)
-    let rc: I32 = ptr_read_u8(ptr_add(data, 3)) as I32
+# ================================================================
+# 读侧：固定头 + 变长 remaining length + 按类型解包（T-NET-12）
+# ================================================================
+# 写侧早就齐了（build_connect/publish/subscribe/...），**读侧此前只有两个
+# ad-hoc 解析器**：`parse_connack` 只回一个返回码、`parse_publish` 只回 topic
+# **不回 payload** —— 且两者都**没有任何调用方**（死代码）。本轮补上真正的读侧：
+# 读固定头定包长 → 按类型解成**报文树** → 给 `hub_mqtt_recv_*` 便捷层。
+#
+# **形状对齐 `hub_redis` 的 reply 树**（本仓最近一份、也是唯一一份「二进制协议
+# 解码成树」的实现）：conn 带 TLS 记录读缓冲三格、读原语 getc/read_exact、
+# 解码失败一律回 null（**不留 err 字段** —— 留一个只写不读的错误码格子，
+# 就是「字段存在但不被消费」的形状，redis 的注释里已经写过这条理由）。
+
+# 报文视图（按类型填不同格子；未用的格子保持 0/null）
+view HubMqttPacket:
+    type: I32 @ 0        # MQTT_* 类型（固定头高 4 位）
+    flags: I32 @ 4       # 固定头低 4 位（PUBLISH 的 qos/retain）
+    rlen: I32 @ 8        # remaining length（变长解码后的值）
+    pkt_len: I32 @ 12    # 整包字节数（1 + 变长字节数 + rlen）
+    packet_id: I32 @ 16  # 报文标识符（QoS>0 PUBLISH / PUBACK / SUBACK）
+    topic: Ptr @ 24      # PUBLISH 的 topic（拥有）
+    payload: Ptr @ 32    # PUBLISH 的 payload（拥有，NUL 结尾）
+    plen: I32 @ 40       # payload 长度
+    rc: I32 @ 44         # CONNACK 返回码 / SUBACK granted qos / DISCONNECT reason
+
+const MQTT_PACKET_SIZE: I32 = 48
+
+const MQTT_UNSUBACK  = 0xB0
+const MQTT_PINGREQ   = 0xC0
+const MQTT_PINGRESP  = 0xD0
+
+# 读侧统一错误码（断流 / 坏包 / 类型不符）。**只此一个** —— 调用方要区分
+# 「对端断了」与「来的是别的包」时，看返回的包类型即可，不需要一整套错误码。
+const MQTT_ERR: I32 = -1
+
+# TLS 记录读缓冲填充（跨记录续用；明文路径不用）。与 hub_redis_tls_fill 同形。
+fn hub_mqtt_tls_fill(c: Ptr) -> Bool:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
+    when tls == null:
+        return false
+    return net_tlsbuf_fill(c, 80, 88, 92, tls, 4096)
+
+# 读一个字节：-1 = 断流/不可读
+fn hub_mqtt_getc(c: Ptr) -> I32:
+    let tls: Ptr = ptr_read_ptr(ptr_add(c, 72 as I32))
+    when tls != null:
+        when hub_mqtt_tls_fill(c) == false:
+            return -1
+        return net_tlsbuf_getc(c, 80, 88, 92, tls, 4096)
+    let sock: I32 = ptr_read_i32(ptr_add(c, 44 as I32))
+    when sock <= 0:
+        return -1
+    let tmp: Ptr = ptr_alloc(1 as U64)
+    when tmp == null:
+        return -1
+    let n: I32 = hub_recv(sock, tmp, 1 as U64, 0)
+    when n <= 0:
+        ptr_free(tmp)
+        return -1
+    let b: I32 = ptr_read_u8(tmp) as I32
+    ptr_free(tmp)
+    return b
+
+# 读满 n 字节；false = 断流/不够
+fn hub_mqtt_read_exact(c: Ptr, buf: Ptr, n: I32) -> Bool:
+    when n <= 0:
+        return true
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let b: I32 = hub_mqtt_getc(c)
+        when b < 0:
+            return false
+        ptr_write_u8(ptr_add(buf, i), b as U8)
+        i = i + 1
+    return true
+
+# 读变长 remaining length：返回 rlen 值；失败返回 -1（断流 / 超过 4 字节）。
+# **字节数不另传出参** —— 编码是最小表示，调用方用既有的 `hub_mqtt_rlnglenbytes`
+# 从 rlen 反推即可，不必为返回值再开一个堆单元。
+fn hub_mqtt_read_rlen(c: Ptr) -> I32:
+    let mult: I32 = 1
+    let val: I32 = 0
+    let n: I32 = 0
+    loop:
+        when n >= 4:
+            return -1
+        let b: I32 = hub_mqtt_getc(c)
+        when b < 0:
+            return -1
+        val = val + (b & 127) * mult
+        mult = mult * 128
+        n = n + 1
+        when (b & 128) == 0:
+            break
+    return val
+
+# 读 remaining length 字节到 body（rlen 已解出）。body 由调用方分配 rlen+1。
+fn hub_mqtt_read_body(c: Ptr, body: Ptr, rlen: I32) -> Bool:
+    when rlen <= 0:
+        return true
+    return hub_mqtt_read_exact(c, body, rlen)
+
+# ---- 按类型填包（每个返回 false = 断流/坏包，调用方负责 free 包）----
+
+# CONNACK：remaining = ack_flags(1) + rc(1) [+ props...]。rc 固定在 remaining[1]，
+# 3.1.1 与 5.0 都一样（5.0 只是后面多一段 properties）。
+fn hub_mqtt_fill_connack(c: Ptr, p: Ptr, rlen: I32) -> Bool:
+    when rlen < 2:
+        return false
+    let body: Ptr = ptr_alloc((rlen + 1) as U64)
+    when body == null:
+        return false
+    when hub_mqtt_read_body(c, body, rlen) == false:
+        ptr_free(body)
+        return false
+    ptr_write_i32(ptr_add(p, 44), ptr_read_u8(ptr_add(body, 1)) as I32)
+    ptr_free(body)
+    return true
+
+# PUBLISH：topic_len(2) + topic [+ packet_id(2) 当 qos>0] + payload。
+# **按 MQTT 3.1.1 形状解**：5.0 在 packet_id 之后、payload 之前还有一段 properties，
+# 本仓编码器发的 PUBLISH 不带 properties，故当前无影响；若将来要解 5.0 properties，
+# 得先读 props_len 再跳过 —— 那是另一片，不在这里假装支持。
+fn hub_mqtt_fill_publish(c: Ptr, p: Ptr, rlen: I32, flags: I32) -> Bool:
+    when rlen < 2:
+        return false
+    let body: Ptr = ptr_alloc((rlen + 1) as U64)
+    when body == null:
+        return false
+    when hub_mqtt_read_body(c, body, rlen) == false:
+        ptr_free(body)
+        return false
+    let pos: I32 = 0
+    let topic_len: I32 = (ptr_read_u8(body) as I32 << 8) | ptr_read_u8(ptr_add(body, 1)) as I32
+    pos = pos + 2
+    when topic_len < 0:
+        ptr_free(body)
+        return false
+    when pos + topic_len > rlen:
+        ptr_free(body)
+        return false
+    let topic: Ptr = ptr_alloc((topic_len + 1) as U64)
+    when topic == null:
+        ptr_free(body)
+        return false
+    ptr_memcpy(topic, ptr_add(body, pos), topic_len as U64)
+    ptr_write_u8(ptr_add(topic, topic_len), 0 as U8)
+    ptr_write_ptr(ptr_add(p, 24), topic)
+    pos = pos + topic_len
+    let qos: I32 = (flags >> 1) & 0x03
+    when qos > 0:
+        when pos + 2 > rlen:
+            ptr_free(body)
+            return false
+        let pid: I32 = (ptr_read_u8(ptr_add(body, pos)) as I32 << 8) | ptr_read_u8(ptr_add(body, pos + 1)) as I32
+        ptr_write_i32(ptr_add(p, 16), pid)
+        pos = pos + 2
+    let plen: I32 = rlen - pos
+    when plen > 0:
+        let pl: Ptr = ptr_alloc((plen + 1) as U64)
+        when pl == null:
+            ptr_free(body)
+            return false
+        ptr_memcpy(pl, ptr_add(body, pos), plen as U64)
+        ptr_write_u8(ptr_add(pl, plen), 0 as U8)
+        ptr_write_ptr(ptr_add(p, 32), pl)
+        ptr_write_i32(ptr_add(p, 40), plen)
+    ptr_free(body)
+    return true
+
+# SUBACK：remaining = packet_id(2) + 返回码列表。granted qos 取第一个返回码
+# （订阅单主题时就是它；多主题时调用方要的是「有没有被拒」，第一个足够判）。
+fn hub_mqtt_fill_suback(c: Ptr, p: Ptr, rlen: I32) -> Bool:
+    when rlen < 3:
+        return false
+    let body: Ptr = ptr_alloc((rlen + 1) as U64)
+    when body == null:
+        return false
+    when hub_mqtt_read_body(c, body, rlen) == false:
+        ptr_free(body)
+        return false
+    let pid: I32 = (ptr_read_u8(body) as I32 << 8) | ptr_read_u8(ptr_add(body, 1)) as I32
+    ptr_write_i32(ptr_add(p, 16), pid)
+    ptr_write_i32(ptr_add(p, 44), ptr_read_u8(ptr_add(body, 2)) as I32)
+    ptr_free(body)
+    return true
+
+# PUBACK / UNSUBACK：remaining 必须是 2，就是 packet_id。
+fn hub_mqtt_fill_pid2(c: Ptr, p: Ptr, rlen: I32) -> Bool:
+    when rlen != 2:
+        return false
+    let body: Ptr = ptr_alloc(3 as U64)
+    when body == null:
+        return false
+    when hub_mqtt_read_body(c, body, 2) == false:
+        ptr_free(body)
+        return false
+    let pid: I32 = (ptr_read_u8(body) as I32 << 8) | ptr_read_u8(ptr_add(body, 1)) as I32
+    ptr_write_i32(ptr_add(p, 16), pid)
+    ptr_free(body)
+    return true
+
+# PINGRESP：remaining 必须是 0。
+fn hub_mqtt_fill_pingresp(c: Ptr, p: Ptr, rlen: I32) -> Bool:
+    return rlen == 0
+
+# DISCONNECT：remaining 0（3.1.1）或 2（5.0：reason(1) + props_len(1)）。
+fn hub_mqtt_fill_disconnect(c: Ptr, p: Ptr, rlen: I32) -> Bool:
+    when rlen == 0:
+        return true
+    when rlen != 2:
+        return false
+    let body: Ptr = ptr_alloc(3 as U64)
+    when body == null:
+        return false
+    when hub_mqtt_read_body(c, body, 2) == false:
+        ptr_free(body)
+        return false
+    ptr_write_i32(ptr_add(p, 44), ptr_read_u8(body) as I32)
+    ptr_free(body)
+    return true
+
+# 读一个完整报文（固定头 + remaining length + body），解成报文树。
+# null = 断流 / 变长超过 4 字节 / 类型不认识 / 包体不够。
+fn hub_mqtt_read_packet(c: Ptr) -> Ptr:
+    when c == null:
+        return null
+    let b0: I32 = hub_mqtt_getc(c)
+    when b0 < 0:
+        return null
+    let ptype: I32 = b0 & 0xF0
+    let flags: I32 = b0 & 0x0F
+    let rlen: I32 = hub_mqtt_read_rlen(c)
+    when rlen < 0:
+        return null
+    let p: Ptr = ptr_calloc(1, MQTT_PACKET_SIZE as U64)
+    when p == null:
+        return null
+    ptr_write_i32(p, ptype)
+    ptr_write_i32(ptr_add(p, 4), flags)
+    ptr_write_i32(ptr_add(p, 8), rlen)
+    ptr_write_i32(ptr_add(p, 12), 1 + hub_mqtt_rlnglenbytes(rlen) + rlen)
+    let ok: Bool = false
+    when ptype == MQTT_CONNACK:
+        ok = hub_mqtt_fill_connack(c, p, rlen)
+    else:
+        when ptype == MQTT_PUBLISH:
+            ok = hub_mqtt_fill_publish(c, p, rlen, flags)
+        else:
+            when ptype == MQTT_PUBACK:
+                ok = hub_mqtt_fill_pid2(c, p, rlen)
+            else:
+                when ptype == MQTT_SUBACK:
+                    ok = hub_mqtt_fill_suback(c, p, rlen)
+                else:
+                    when ptype == MQTT_UNSUBACK:
+                        ok = hub_mqtt_fill_pid2(c, p, rlen)
+                    else:
+                        when ptype == MQTT_PINGRESP:
+                            ok = hub_mqtt_fill_pingresp(c, p, rlen)
+                        else:
+                            when ptype == MQTT_DISCONNECT:
+                                ok = hub_mqtt_fill_disconnect(c, p, rlen)
+    when ok == false:
+        hub_mqtt_packet_free(p)
+        return null
+    return p
+
+# 释放报文树（topic / payload 是拥有的副本）
+fn hub_mqtt_packet_free(p: Ptr):
+    when p == null:
+        return
+    let topic: Ptr = ptr_read_ptr(ptr_add(p, 24))
+    when topic != null:
+        ptr_free(topic)
+    let payload: Ptr = ptr_read_ptr(ptr_add(p, 32))
+    when payload != null:
+        ptr_free(payload)
+    ptr_free(p)
+    return
+
+# ---- 便捷层：按「我发了一条命令，等一条对应回复」的常用形状取包 ----
+
+# 等 CONNACK，返回返回码（0 = 成功）；失败回 MQTT_ERR。
+fn hub_mqtt_recv_connack(c: Ptr) -> I32:
+    let p: Ptr = hub_mqtt_read_packet(c)
+    when p == null:
+        return MQTT_ERR
+    let rc: I32 = ptr_read_i32(ptr_add(p, 44))
+    hub_mqtt_packet_free(p)
     return rc
 
-# 解析 PUBLISH response
-fn hub_mqtt_parse_publish(data: Ptr, len: I32) -> Ptr:
-    when len < 5: return null
-    let pos: I32 = 2  # skip fixed header (simplified)
-    let topic_len: I32 = (ptr_read_u8(ptr_add(data, pos)) as I32 << 8) | ptr_read_u8(ptr_add(data, (pos + 1))) as I32
-    pos = pos + 2
-    when pos + topic_len > len: return null
-    let topic: Ptr = ptr_alloc((topic_len + 1) as U64)
-    ptr_memcpy(topic, ptr_add(data, pos as I32), topic_len as U64)
-    ptr_write_u8(ptr_add(topic, topic_len as I32), 0)
-    return topic
+# 等 PUBACK，返回 packet_id；失败回 MQTT_ERR。
+fn hub_mqtt_recv_puback(c: Ptr) -> I32:
+    let p: Ptr = hub_mqtt_read_packet(c)
+    when p == null:
+        return MQTT_ERR
+    let pid: I32 = ptr_read_i32(ptr_add(p, 16))
+    hub_mqtt_packet_free(p)
+    return pid
+
+# 等 SUBACK，返回 granted qos；失败回 MQTT_ERR。
+fn hub_mqtt_recv_suback(c: Ptr) -> I32:
+    let p: Ptr = hub_mqtt_read_packet(c)
+    when p == null:
+        return MQTT_ERR
+    let rc: I32 = ptr_read_i32(ptr_add(p, 44))
+    hub_mqtt_packet_free(p)
+    return rc
+
+# 等 PINGRESP；false = 断流/来的不是 PINGRESP。
+fn hub_mqtt_recv_pingresp(c: Ptr) -> Bool:
+    let p: Ptr = hub_mqtt_read_packet(c)
+    when p == null:
+        return false
+    let ok: Bool = ptr_read_i32(p) == MQTT_PINGRESP
+    hub_mqtt_packet_free(p)
+    return ok
+
+# 等 PUBLISH，返回报文树（**调用方负责 `hub_mqtt_packet_free`**）；null = 失败。
+fn hub_mqtt_recv_publish(c: Ptr) -> Ptr:
+    return hub_mqtt_read_packet(c)

@@ -1,0 +1,236 @@
+# ================================================================
+# @title: HubFlatBuf — FlatBuffers 读取器（只读）
+# @layer: L2-structure
+# @category: structure
+# @description: FlatBuffers 二进制格式的**通用只读**访问层：vtable 寻址、标量/结构/字符串/向量读取。
+#   FlatBuffers 是「**从尾部向前**写、**从头向后**读」的序列化格式，Table 字段不在固定位置 ——
+#   每个 table 先存一个 soffset 指向它的 vtable，vtable 里才是各字段的偏移量，**字段缺省时该格为 0**。
+#   本组件只提供寻址与读取原语，**不含任何 schema 知识**（Arrow 的 Schema/RecordBatch 解码另立一片）。
+#
+#   **为什么需要它**：Arrow IPC（含 Feather）的 schema 是 FlatBuffers 编码的，
+#   仓里此前没有任何 flatbuffer 读取器（`flatbuffer`/`vtable`/`soffset` 全库零命中）。
+#   与其写一段「只够 Arrow 用」的特殊化寻址，不如把这层寻址做成通用原语 ——
+#   它与协议无关，Arrow 之后任何 flatbuffer 格式都能直接铺在上面。
+#
+#   **只读，不做校验以外的任何事**：所有读函数都做**边界检查**，越界返回 0/false，
+#   绝不越界解引用（畸形输入是常态，不是例外）。
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs
+# @ai_keywords: flatbuffer, vtable, soffset, 二进制格式, 反序列化, L2
+# @usage: t = fb_table_root(buf, n); off = fb_field(t, 0); fb_read_i32(buf, n, fb_indirect(buf, n, t, off))
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+
+# ----------------------------------------------------------------
+# 一、字节序
+# ----------------------------------------------------------------
+# FlatBuffers 用小端还是大端**由缓冲区自己声明**：root table 所在处开头的第一个 u32 就是
+# size_prefix 之外的 endianness 标记。标准 flatbuffer 的 root table 首字段是
+# `uoffset`（指向真正的 table），而 table 的 vtable 里第 0 格存 vtable 长度。
+# 读法：root_uoffset 处放的是 table 起点偏移；再从 table 起点减 soffset 得 vtable。
+# 字节序判定：vtable 第 0 格（vtable 长度）小端读出来应是「一个合理的小整数」。
+
+fn fb_u8(b: Ptr, n: I32, off: I32) -> I32:
+    when b == null: return 0
+    when off < 0 || off + 1 > n: return 0
+    return ptr_read_u8(ptr_add(b, off as I32)) as I32
+
+fn fb_u16(b: Ptr, n: I32, off: I32) -> I32:
+    when b == null: return 0
+    when off < 0 || off + 2 > n: return 0
+    let p: Ptr = ptr_add(b, off as I32)
+    return (ptr_read_u8(p) as I32) | ((ptr_read_u8(ptr_add(p, 1)) as I32) << 8)
+
+# 小端 u32（FlatBuffers 默认字节序）
+fn fb_u32(b: Ptr, n: I32, off: I32) -> I32:
+    when b == null: return 0
+    when off < 0 || off + 4 > n: return 0
+    let p: Ptr = ptr_add(b, off as I32)
+    return (ptr_read_u8(p) as I32) | ((ptr_read_u8(ptr_add(p, 1)) as I32) << 8) | ((ptr_read_u8(ptr_add(p, 2)) as I32) << 16) | ((ptr_read_u8(ptr_add(p, 3)) as I32) << 24)
+
+# 大端 u32（少数格式声明大端时用）
+fn fb_u32be(b: Ptr, n: I32, off: I32) -> I32:
+    when b == null: return 0
+    when off < 0 || off + 4 > n: return 0
+    let p: Ptr = ptr_add(b, off as I32)
+    return ((ptr_read_u8(p) as I32) << 24) | ((ptr_read_u8(ptr_add(p, 1)) as I32) << 16) | ((ptr_read_u8(ptr_add(p, 2)) as I32) << 8) | (ptr_read_u8(ptr_add(p, 3)) as I32)
+
+fn fb_i8(b: Ptr, n: I32, off: I32) -> I32:
+    let v: I32 = fb_u8(b, n, off)
+    return v
+
+# ----------------------------------------------------------------
+# 二、vtable 寻址（FlatBuffers 的核心）
+# ----------------------------------------------------------------
+# table 起始处放一个 **soffset（signed 32 位，相对偏移）**，指向它的 vtable：
+#     vtable = table_pos - soffset
+# soffset 为正时 vtable 在 table 之前；为负时 vtable 可以重复使用（相同的表共享 vtable）。
+#
+# vtable 布局：
+#     u16 vtable_bytes   （vtable 总字节数，含这 2 字节本身）
+#     u16 table_bytes    （table 总字节数）
+#     u16 field[0]       （字段 0 在 table 内的偏移；0 = 该字段缺省）
+#     u16 field[1] ...
+#     ...
+# 因此：字段 i 的偏移 = vtable[4 + 2*i]；越界（i*2+4 >= vtable_bytes）视为缺省。
+
+# table 所在偏移 -> 它的 vtable 偏移；-1 = 越界/非法
+fn fb_vtable(b: Ptr, n: I32, table: I32) -> I32:
+    when b == null: return -1
+    when table < 0 || table + 4 > n: return -1
+    # 读 soffset（有符号：小端补码）
+    let u: I32 = fb_u32(b, n, table)
+    # soffset 是**有符号** 32 位。fb_u32 内部按位拼装、结果落在 I32 里，
+    # 于是 >0x7FFFFFFF 的值**天然就是负数** —— 不需要也不该再手工折算：
+    # 早先写 `soff - 0x100000000` 反而因字面量溢出 I32 被提升成 U64 而编译不过，
+    # 而且那条折算在 fb_u32 已有符号语义下是多余的。
+    let soff: I32 = u
+    let vt: I32 = table - soff
+    when vt < 0 || vt + 4 > n: return -1
+    return vt
+
+# 字段 i 的**绝对**字节偏移（= table + vtable 里记的相对偏移）；0 = 字段缺省；-1 = vtable 不可用。
+# **注意返回的是绝对位置**，可直接喂给 fb_read_*/fb_string 等；vtable 里存的相对值要用
+# `fb_field(...) - table` 才是（供对照用）。
+fn fb_field(b: Ptr, n: I32, table: I32, idx: I32) -> I32:
+    when idx < 0: return -1
+    let vt: I32 = fb_vtable(b, n, table)
+    when vt < 0: return -1
+    let vbytes: I32 = fb_u16(b, n, vt)
+    # vtable 必须至少装下头两格
+    when vbytes < 4: return -1
+    let slot: I32 = 4 + idx * 2
+    when slot + 2 > vbytes: return 0
+    let foff: I32 = fb_u16(b, n, vt + slot)
+    when foff == 0: return 0
+    return table + foff
+
+# ----------------------------------------------------------------
+# 三、root 与解引用
+# ----------------------------------------------------------------
+# 缓冲区首 4 字节是 root uoffset（相对首字节）。返回 root **table** 的偏移。
+fn fb_root(b: Ptr, n: I32) -> I32:
+    when b == null: return -1
+    when n < 8: return -1
+    let u: I32 = fb_u32(b, n, 0)
+    let t: I32 = u
+    when t < 0 || t + 4 > n: return -1
+    return t
+
+# 间接：uoffset 字段的值是「相对该字段所在位置」的偏移。加回去得到目标偏移。
+# 越界返回 -1。
+fn fb_indirect(b: Ptr, n: I32, at: I32) -> I32:
+    when b == null: return -1
+    when at < 0 || at + 4 > n: return -1
+    let u: I32 = fb_u32(b, n, at)
+    let t: I32 = at + u
+    when t < 0 || t + 4 > n: return -1
+    return t
+
+# 组合：字段 i（uoffset 类型）指向的 table 偏移；-1 = 缺省或非法
+fn fb_field_table(b: Ptr, n: I32, table: I32, idx: I32) -> I32:
+    let foff: I32 = fb_field(b, n, table, idx)
+    when foff <= 0: return -1
+    return fb_indirect(b, n, foff)
+
+# ----------------------------------------------------------------
+# 四、标量读取（调用方自己判字节序）
+# ----------------------------------------------------------------
+fn fb_read_i8(b: Ptr, n: I32, off: I32) -> I32:
+    when b == null: return 0
+    when off < 0 || off + 1 > n: return 0
+    let u: I32 = ptr_read_u8(ptr_add(b, off as I32)) as I32
+    when u >= 128: return u - 256
+    return u
+
+fn fb_read_u8(b: Ptr, n: I32, off: I32) -> I32:
+    when b == null: return 0
+    when off < 0 || off + 1 > n: return 0
+    return ptr_read_u8(ptr_add(b, off as I32)) as I32
+
+fn fb_read_bool(b: Ptr, n: I32, off: I32) -> I32:
+    return fb_read_u8(b, n, off)
+
+fn fb_read_i16(b: Ptr, n: I32, off: I32) -> I32:
+    when b == null: return 0
+    when off < 0 || off + 2 > n: return 0
+    let u: I32 = fb_read_u8(b, n, off) | (fb_read_u8(b, n, off + 1) << 8)
+    when u >= 0x8000: return u - 0x10000
+    return u
+
+fn fb_read_i32(b: Ptr, n: I32, off: I32) -> I32:
+    return fb_u32(b, n, off)
+
+fn fb_read_i64(b: Ptr, n: I32, off: I32) -> I64:
+    when b == null: return 0 as I64
+    when off < 0 || off + 8 > n: return 0 as I64
+    let lo: I64 = fb_u32(b, n, off) as I64
+    let hi: I64 = fb_u32(b, n, off + 4) as I64
+    return lo | (hi << 32)
+
+# 浮点：仓内无「位模式重解释」原语，这里给出**原始位模式的 i64**，
+# 由调用方自行按 IEEE-754 组装。这样本原语不必依赖具体浮点表示，也不必
+# 假装自己能解浮点（不会解而返回 0 会让上层拿到静默的错值）。
+fn fb_read_f32(b: Ptr, n: I32, off: I32) -> I64:
+    when b == null: return 0 as I64
+    return fb_u32(b, n, off) as I64
+
+fn fb_read_f64(b: Ptr, n: I32, off: I32) -> I64:
+    when b == null: return 0 as I64
+    return fb_read_i64(b, n, off)
+
+# ----------------------------------------------------------------
+# 五、字符串与向量
+# ----------------------------------------------------------------
+# 字符串：uoffset 指向的���置开头的 u32 是字节长度，紧跟字节内容，末尾 NUL（**不计入长度**）。
+# 返回内容起始偏移；-1 = 非法。长度写入 *len_out（不传则 0）。
+fn fb_string(b: Ptr, n: I32, at: I32, len_out: Ptr) -> I32:
+    when b == null: return -1
+    let sp: I32 = fb_indirect(b, n, at)
+    when sp < 0: return -1
+    let slen: I32 = fb_u32(b, n, sp)
+    when slen < 0: return -1
+    # 长度 + 内容 + NUL 都必须在界内
+    when sp + 4 + slen > n: return -1
+    when len_out != null:
+        ptr_write_i32(len_out, slen)
+    return sp + 4
+
+# 读字符串到堆副本（NUL 结尾，调用方释放）；失败返回 null
+fn fb_string_dup(b: Ptr, n: I32, at: I32) -> Ptr:
+    let cell: Ptr = ptr_calloc(4, 1)
+    let sp: I32 = fb_string(b, n, at, cell)
+    let slen: I32 = ptr_read_i32(cell)
+    ptr_free(cell)
+    when sp < 0: return null
+    let out: Ptr = ptr_alloc((slen + 1) as U64)
+    when out == null: return null
+    when slen > 0:
+        ptr_memcpy(out, ptr_add(b, sp as I32), slen as U64)
+    ptr_write_u8(ptr_add(out, slen), 0 as U8)
+    return out
+
+# 向量：uoffset 指向处开头的 u32 是**元素个数**，紧跟各元素。
+# 返回首个元素的偏移；个数写入 *cnt_out。
+fn fb_vector(b: Ptr, n: I32, at: I32, cnt_out: Ptr) -> I32:
+    when b == null: return -1
+    let vp: I32 = fb_indirect(b, n, at)
+    when vp < 0: return -1
+    let cnt: I32 = fb_u32(b, n, vp)
+    when cnt < 0: return -1
+    when vp + 4 > n: return -1
+    when cnt_out != null:
+        ptr_write_i32(cnt_out, cnt)
+    return vp + 4
+
+# 定长向量（struct vector / 标量数组）：元素宽度固定，首元素偏移 = vector 数据起点
+fn fb_vector_len(b: Ptr, n: I32, at: I32) -> I32:
+    let cell: Ptr = ptr_calloc(4, 1)
+    let vp: I32 = fb_vector(b, n, at, cell)
+    let cnt: I32 = ptr_read_i32(cell)
+    ptr_free(cell)
+    when vp < 0: return -1
+    return cnt

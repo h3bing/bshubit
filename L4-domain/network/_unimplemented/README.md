@@ -45,12 +45,37 @@
 #
 #   ## 什么算「补齐了」
 #
-#   本目录的 13 个名字**全部落地**、这两个文件 `--check` 干净、
-#   且**有门禁在看**（满足「每一条承诺都必须有一张能红的门禁在看着它」），
+#   ~~本目录的 13 个名字**全部落地**、这两个文件 `--check` 干净、且**有门禁在看**~~
+#
+#   **2026-10-13 修订（T-NET-07 方案 A）—— 上面那条补齐条件是错的，已作废。**
+#   搬运时逐个核对那 13 个名字，发现**其中 4 个其实早就有了，只是叫法不同**：
+#
+#   | 幻影名 | 仓里真实存在 |
+#   |--------|--------------|
+#   | `cryp_random_bytes` | `hub_tls_rand`（`L4-domain/crypto/tls_entropy.bs`） |
+#   | `hash_sha256` | `hub_sha2_oneshot` / `hub_sha2_new`（`hub_sha2.bs`） |
+#   | `cryp_aes_set_key` | `hub_aes256_new` / `hub_aes256_encrypt_block`（`hub_aes.bs`） |
+#   | `gcm_ghash` | `hub_gcm_*` 整套，含 `hub_gcm_seal` / `hub_gcm_open`（`hub_gcm.bs`） |
+#
+#   也就是说 **`hub_ssh_proto.bs` 头注释自陈的「AES-GCM 原语待实现」是过时读数** ——
+#   AES-GCM 在本仓是齐的（§118 同族：前提错了）。**真正至今仍缺的只有一样**：
+#   **X25519 / curve25519**（`x25519_keypair` / `x25519_scalarmult` 与它们依赖的
+#   `fe_*` 有限域算术，共 9 个名字）。
+#
+#   本轮已做的拆分：
+#     · **纯结构部分搬出去了** —— `negotiate_version` / `packet_build` / `packet_parse` /
+#       `recv_packet` / `build_kexinit` 接到真 API，落在
+#       `L4-domain/network/hub_ssh_transport.bs`（`--check` 干净，门禁 `ssh_transport` 35 格）。
+#     · **本目录只剩两样**：X25519 域运算（`hub_ssh_crypto.bs` 全篇）与
+#       依赖它的 KEX / 派生密钥 / AES-GCM 通道 / userauth / channel（`hub_ssh_proto.bs` 后半）。
+#
+#   **修订后的补齐条件**：实现 X25519（或改用别的 KEX）→ 这两个文件 `--check` 干净
+#   → **且有门禁在看**（§78.10 那一族的读法：**不在门禁里的东西等于没有**）。
 #   三条齐了才挪回 `L4-domain/network/`。
-#   只把 13 个名字补上、而没有门禁的，不算补齐 —— §78.10 那一族的读法：
-#   **不在门禁里的东西等于没有**。
-# @related: L4-domain/crypto/hub_aes.bs, L4-domain/crypto/hub_gcm.bs, L4-domain/network/hub_ssh.bs, tests/scan.sh
+#
+#   ⚠️ **不要把 13 这个数字当目标**。它把「4 个幻影其实存在」和「9 个真缺」混成了一个数，
+#   照着它做会以为补 13 个名字就算完 —— 实际只有 9 个是欠的。
+# @related: L4-domain/crypto/hub_aes.bs, L4-domain/crypto/hub_gcm.bs, L4-domain/network/hub_ssh_transport.bs, tests/scan.sh
 # @ai_keywords: 未实现, 缺口, 幻影 API, 有限域, 密码原语, SSH, 扫描基线, 诚实记账
 # @usage: 不被任何模块 import；tests/scan.sh 显式跳过本目录
 # @complexity: low

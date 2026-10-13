@@ -12348,3 +12348,335 @@ integer（`:2`）、error（`-ERR unknown`）。**array 与 nil 两支据实标�
 - **红集登记要包含下游判线**：改坏 recv，内容判线和长度判线**必然一起红**。
   只登记内容判线，会把「判据串了味」误判成「判据不承重」。
 - **fork 前 flush stdout**：起活服务门禁的必备一行，与业务无关但决定金标对不对得上。
+
+## §146 T-NET-12（mqtt 读侧 = MQTT 报文解析）—— 2026-10-13
+
+**目标**：补齐 `hub_mqtt.bs` 的**读侧**。此前写侧（`build_connect/publish/subscribe/unsubscribe/disconnect`）
+齐全，读侧**一个读原语都没有**（asymmetric）；只有两个 ad-hoc 解析器 `parse_connack`（只回 rc）、
+`parse_publish`（**只回 topic、不回 payload**），且**无任何调用方** —— 是死代码。
+
+### 一、实现（照 `hub_redis` 的 reply 树范式）
+
+- **conn 扩展**：`HubMQTTConn` 增 `tls_rbuf/tls_rlen/tls_rpos @80/88/92`，`MQTT_CONN_SIZE` 80→96；
+  读原语 `hub_mqtt_tls_fill/getc/read_exact/read_rlen/read_body`，TLS 路径复用
+  `net_tlsbuf_fill/getc`（与 redis 同形）。
+- **报文树**：`view HubMqttPacket`（type/flags/rlen/pkt_len/packet_id/topic/payload/plen/rc），
+  `MQTT_PACKET_SIZE=48`；新增 `MQTT_UNSUBACK/MQTT_PINGREQ/MQTT_PINGRESP` 与统一错误码 `MQTT_ERR=-1`
+  （**故意不留 err 字段**，与 redis 同理由：只写不读的错误码格子就是「字段存在但不被消费」的形状）。
+- **按类型解包**：`fill_connack/publish/suback/pid2/pingresp/disconnect` + `hub_mqtt_read_packet`
+  + `hub_mqtt_packet_free`。
+- **便捷层**：`hub_mqtt_recv_connack/puback/suback/pingresp/publish`。
+- **变长长度不复用编码侧**：`read_rlen` 只返回值，**字节数由调用方用既有
+  `hub_mqtt_rlnglenbytes` 反推** —— 编码是最小表示，反推必然一致；比再开一个堆出参干净。
+
+### 二、三个真发现
+
+1. **写侧真 bug：`hub_mqtt_build_publish` 漏写 packet_id**。
+   `remaining_len` 加了 2、`total_len` 也按 +2 算，但循环里**没有写那两字节** ——
+   发出去的是**未初始化的堆垃圾**（实测读回来 `0x6273` = `"bs"`，正是邻近的 topic 字节）。
+   旧门禁 `mqtt_tls` 只断言服务端记下的 topic 标记文件、**不看 packet id**，所以一直藏着；
+   本轮读侧要解 PUBACK 的 packet_id，顺着回显当场暴露。已修（QoS>0 时写入并 1→65535 循环递增）。
+
+2. **门禁自身的 null-deref 陷阱（BS 求值顺序）**。
+   判线取值写成 `yes(p != 0) * ptr_read_i32(p)` 这种乘法惯用法时，**左操作数为 0 仍会求值右操作数** ——
+   包为 null 时 `ptr_read_i32(ptr_add(null, off))` 直接 **SIGSEGV（rc=-11）**，
+   把「判据红」变成「门禁自己崩」，注入脚本会把它读成「没红」。
+   **教训**：门禁里判据取值一律走空安全 helper（先判 null 再解引用），不要用乘法惯用法做短路。
+
+3. **判据串味：`mr_i32(null, off)` 回 0，若 `want==0` 就假绿**。
+   `mr.suback.granted` 原先期望 0，于是「包为 null → helper 回 0」恰好等于 want，
+   判线**测的是 helper 的空安全行为，不是 granted qos 是否真读对**。
+   注入跑出来看到「连锁红里这一条本该红却没红」才暴露。
+   **修法两条同时上**：夹具 granted 改 **1**（非 0 才不会被 null 的 0 撞上）、
+   且 packet id **固定成 2**（原来回显客户端 pid=1，与 granted=1 相等 ⇒
+   `suback-granted-offset` 那条注入改读 body[1] 读到同一个值，**证明不了**）。
+   **教训**：设计夹具值时要刻意让「相邻字段取值不同」，否则偏移类注入天然无分辨力。
+
+### 三、夹具层三个 bug（都在建夹具时踩到）
+
+- PUBLISH body 漏 2 字节 topic 长度（`rlen` 也随之算错）。
+- 服务端取 `body[2:4]` 当 packet_id —— 那是 topic 头两字节，packet_id 在 topic **之后**。
+- 标记文件名未清洗：topic `bs/q` 的 `/` 变成路径分隔符 ⇒ `open` 失败 ⇒
+  且被 `except: pass` 静默吞掉，表现为「文件不存在」而非报错。
+  **夹具里 `except: pass` 会把夹具 bug 伪装成被验代码的 bug**，排查时先确认夹具自己没错。
+
+### 四、门禁与注入
+
+`tests/cases/mqtt_read.bs` 27 判线 + 金标 `tests/expected/mqtt_read.out`；
+夹具 `tests/mqtt_read_server.py`（明文，响应 CONNECT→CONNACK、SUBSCRIBE→SUBACK+主动推
+PUBLISH、PINGREQ→PINGRESP、PUBLISH QoS1→PUBACK、DISCONNECT→关连接）。
+为钉**写侧** packet_id 真写了，夹具把收到的 packet id 记成标记文件，门禁**轮询等待**后读回断言
+（服务端在发 PUBACK **之后**才写标记，直接读会竞态）。
+
+注入 `tests/tools/inject_mqtt_read.py` 15 条，**精确红集 15/15，基线还原 0 红**。其中 3 条
+在当前夹具集上**证明不了**，按覆盖边界诚实登记 `expect_red=∅` 并写明缘由：
+`rlen-mult`（1 字节变长编码走不到乘数）、`rlen-4byte-cap`（夹具全是 1 字节变长）、
+`publish-qos-pid-skip`（入站 PUBLISH 是 QoS 0，走不到 QoS>0 分支）。
+
+**首轮 15 条里 8 条不符，全部是「红集登记太窄」**：读侧一失败就**流失同步**，
+其后判线连锁红（`rlen-stop-bit` 实测 23 条、`ptype-mask` 实测 16 条）。
+只登记直接红的判线，会把「判据串了味」误判成「判据不承重」——
+与 §145「红集登记要包含下游判线」同一条纪律，这里在**读侧**上同样成立。
+
+### 五、门禁结果
+
+`tests/run.sh` PASS=208 FAIL=0（active cases 216，总 241，pending 1 / skipped 25）；
+`name_uniq.sh` dup_pairs=0；`scan.sh` files=191 total_errors=0；
+`bshost_only_rebuild.sh` ok=5 fail=2（bsclientgui 等与陈旧 `bin/` 产物不一致，**既存非本轮**，见 §117）。
+
+**遗留（据实）**：`net_pipe.bs` 另有一版**未收口的「阶段计划驱动器」**改动
+（`plan/plan_len/plan_cur` + `NET_ERR_STAGE` + `net_conn_plan_set/net_plan_step` + 注册表加 redis），
+**无门禁、无 gap_todo 条目、无 bug.md 记账**，按「半成品不提交」未并入本条。
+
+§146 END
+
+## §147 T-NET-07 方案 A（SSH 传输层结构面）—— 2026-10-13
+
+**背景**：T-NET-07 在账本里的 `want` 原文是**决策项**：「要么明确一期不做协议级 SSH
+（把 `_unimplemented` 降级为文档），要么单独立项补 key exchange + 传输层」，
+`est_note` 明写「**决策项，不是编码项**；列出来的目的是让它不再以『文件在那儿』的形式冒充能力」。
+
+用户选定**方案 A：收结构面**（版本协商 + 二进制包定帧 + KEXINIT 组包），不碰密码学。
+理由是它有硬判据（字节级往返能对拍）、且能真正解开 T-NET-11 在 ssh 上的接线缺口。
+
+### 一、搬运中查出的两处过时读数
+
+`hub_ssh_proto.bs`（1032 行 / 27 函数）按一套**不存在的 API 名**写的，
+`--check` 出 19 错 + `hub_ssh_crypto.bs` 29 错。逐个核对后发现：
+
+| 幻影名 | 仓里真实存在 |
+|--------|--------------|
+| `cryp_random_bytes` | `hub_tls_rand`（`crypto/tls_entropy.bs`） |
+| `hash_sha256` | `hub_sha2_oneshot` / `hub_sha2_new`（`crypto/hub_sha2.bs`） |
+| `cryp_aes_set_key` / `rng_crypaesencblk` | `hub_aes256_new` / `hub_aes256_encrypt_block`（`crypto/hub_aes.bs`） |
+| `gcm_ghash` | `hub_gcm_*` 整套，含 `hub_gcm_seal` / `hub_gcm_open`（`crypto/hub_gcm.bs`） |
+
+① **该文件头注释自陈的「AES-GCM 原语待实现」是错的** —— AES-GCM 早就齐了（§118 同族：前提错了）。
+② **`_unimplemented/README.md` 与 `tests/scan.sh` 里那条「13 个名字全落地才算补齐」的补齐条件
+   据此作废**：13 个里有 **4 个其实存在**，真正仍欠的**只有 X25519/curve25519 一族 9 个**。
+   这两处注释都已改写，并显式写下「**不要把 13 当目标**」——
+   否则照着旧条件做，会以为补 13 个名字就算完，而其中 4 个根本不用补。
+
+### 二、实现（`L4-domain/network/hub_ssh_transport.bs`，新建）
+
+照 `hub_redis` / `hub_mqtt` 的范式：`HubSSHTransport` 连接视图 + 版本协商 +
+`packet_build` / `packet_parse` / `recv_packet` / `build_kexinit` + `connect/close/send/recv`。
+**故意不搬**：`HubSSHCrypto` 视图与全部密码学函数（没有消费者就是「字段存在但不被消费」的形状）。
+
+**一条设计取舍值得记：接收侧只卡 8，发送侧按 16 对齐。**
+RFC 4253 §6 要求整包长度是「cipher block size **或 8，取大者**」的整数倍 ——
+**加密生效前没有 cipher，块大小按 8 算**，这正是版本交换与 KEXINIT 阶段的真实形状。
+发送侧选 16（`aes256-gcm` 的块大小）是因为 16 本身是 8 的倍数，两个阶段都合法；
+接收侧若也卡 16，会把对端在未加密阶段发的合法包拒掉。门禁的夹具**故意按 8 对齐发包**，
+就是为了钉住「卡的是下界 8，不是 16」这条。
+
+### 三、门禁：`ssh_transport` 35 格
+
+夹具 `tests/ssh_transport_server.py`：发版本行 → 读客户端版本行 → **按 8 对齐**发 KEXINIT →
+读客户端 KEXINIT 记包类型 → 发 SERVICE_REQUEST → 读回复（记类型与内容）成标记文件。
+
+三条判据是这轮**先写错、后改对**的，值得留档：
+
+1. **`str.pad_overrun` 判据写错**：我把 padding 设成 19 = plen-1，那**正是合法上限**
+   （padding 可以占满 plen-1），返回 0 是对的。真正的「越界」要 pad > plen-1。
+2. **`str.kexinit.cookie_rand` 判据写错**：用「16 字节非全零」判随机是**坏代理** ——
+   16 个随机字节含 0 的概率约 6%，本来就该有，那条判线会**随机假红**。
+   改成「**组两次包、cookie 必须不同**」，才是直接钉住随机源接上了。
+3. **`str.recv_sreq.len` 数错**：`"ssh-userauth"` 是 **12** 个字符不是 11，
+   所以 payload = 1 + 4 + 12 = 17。
+
+### 四、注入（14 条）与一条必须写清的前置教训
+
+注入脚本 `tests/tools/inject_ssh_transport.py`，配套基线 `tests/data/hub_ssh_transport_inject_base.bs`。
+**最终 14/14 精确红、基线还原 0 红。**
+
+⚠️ **但这个 14/14 是在门禁先被修稳之后才拿到的。** 过程中撞上一个**门禁自身**的缺陷：
+夹具用非原子文件写标记 ⇒ `str.mk.rtype` 在**基线上**偶发红（详见 **§149**）。
+在那之前我先后三轮登记红集，**三轮都不可信**：
+
+- 第一轮把 `parse-align-to-16` 的 `mk.rtype` 登记了进去 —— 那时门禁在抖，是**单次观测当成了事实**；
+- 第二轮 `build-plen-offby1` 漏了三条 `mk.*` —— 那时它们在抖，**测不准**；
+- 第三轮（门禁修稳后）重测：前者**去掉** `mk.rtype`，后者**补上**三条 `mk.*`，两条同时对上了。
+
+**教训两条**：
+1. **注入红集必须在门禁稳定之后登记**。门禁自己在抖时，任何「精确红集」都是拿噪声当信号。
+2. **「注入了没红」与「注入了红在预期外」要先怀疑门禁，再怀疑注入，最后才怀疑被验代码。**
+   本轮我三次都先怀疑后者，方向全反。
+
+两条据实登记 `expect_red=∅` 的（覆盖边界诚实，不假装它们承重）：
+- `ver-empty-accept`：对端不发版本行时本函数直接 break 出循环、`vs_len=0`，走不到被改的那条分支；
+- `recv-ignore-got` / `neg-guard-drop`：夹具发的包都是完整的、sock 不会是负数，那两条分支在正常路径上不可达。
+
+另有一条**结构性冗余**（据实记账，不是缺陷）：`str.pad_overrun` 判线**没有能分辨的注入** ——
+「padding 越过包尾」有**两条护栏**（`pad_len > plen-1` 与 `payload_len < 0`），
+而每条注入只动一处，动哪一条都会被另一条兜住。要分辨必须**同时**动两条，那是另一个注入形状。
+
+### 五、门禁结果与遗留
+
+- **门禁 `ssh_transport` 35 判线** + 金标 `tests/expected/ssh_transport.out`
+- 夹具 `tests/ssh_transport_server.py`（**故意按 8 对齐发包** —— 加密生效前的真实形状，
+  用来钉「接收侧卡的是下界 8 而非 16」）
+- 注入 14 条 14/14 精确红（前提：门禁已修稳，见 §149）
+- **无间隔连跑 10/10 全绿**（稳定性是登记红集的前置条件，本轮为此专门补测）
+
+**遗留（据实）**：
+1. **X25519/curve25519 及其下游**（KEX / 密钥派生 / AES-GCM 通道 / userauth / channel）
+   仍在 `_unimplemented/`。这是 T-NET-07 未收的部分。
+2. **T-NET-11 的 ssh `send`/`recv` 接线不能现在做** —— `net_pipe.bs` 的 ssh 行仍是
+   `send: 0, recv: 0`，且其 `net_ssh_connect_impl` 走的是 **CLI exec 模型**
+   （`hub_ssh_connect`，根本没有 socket）。把它换成 `hub_ssh_tr_connect` 之后，
+   连接能完成版本协商、能定帧，**但完不成 KEX** ⇒ 对端发来 KEXINIT 就卡住。
+   那会造出「看起来接上了、实际一条会话都跑不通」的接线 —— 正是 T-NET-07 立项要防的东西。
+   **前提是 X25519 落地。**
+3. `str.mk.rbody` 只断言长度非负、**不校验内容**（客户端那份 name-list 长度字段写的是 11
+   而串有 12 字节，是已知的自造形状）—— 该格**不承重**，已在门禁头注释里标注。
+
+§147 END
+
+## §148 FlatBuffers 只读层（T-NET-07 之后 / T-DOC-07 之前的地基）—— 2026-10-13
+
+**背景**：用户排序决策是「**文档/图像类编解码优先，音视频最后**」。
+推进 T-DOC-07（Arrow/Feather/ORC）时撞上前置条件：**Arrow IPC 的 schema 是
+FlatBuffers 编码的**，而实测 `flatbuffer` / `vtable` / `soffset` **全库零命中** ——
+仓里没有任何 FlatBuffers 读取器。
+
+**选型**：与用户商定按 **方案 A** —— 先做**通用 FlatBuffers 只读层**（可复用地基），
+而不是写一段「只够 Arrow 用」的特殊化寻址。前者 Arrow 与 Feather 都能铺，
+后者将来一定要还债。代价是两片而不是一片。
+
+### 一、实现
+
+`L2-structure/hub_flatbuf.bs`（新建，约 200 行）：`fb_root` / `fb_vtable` / `fb_field` /
+`fb_indirect` / `fb_field_table` / 标量读 / `fb_string` / `fb_string_dup` / `fb_vector`。
+**不含任何 schema 知识**，所有读函数都做边界检查，越界返回 0/false。
+**只读**——写入侧（builder）另议。
+
+**两个实现期的小坑**：
+- `soffset` 是**有符号** 32 位。原先写 `soff - 0x100000000` 做手工折算，
+  但该字面量**溢出 I32 被提升成 U64** 而编译不过，且在 `fb_u32` 已有符号语义下**本就多余** ——
+  按位拼装落在 I32 里时 `>0x7FFFFFFF` 天然就是负数。
+- `fb_field` 返回的是**绝对**位置（`table + 相对值`），文档原先写成「table 内偏移」，
+  是被自己的探针打脸后改的：探针拿它当相对值用，结果全错。
+
+### 二、验证靠的是**官方实现**，不是自证
+
+装了 `flatbuffers 25.12.19`（FlatBuffers 官方 Python 运行时）当独立对照，
+用它的 `Offset()` / `Indirect()` 解同一批夹具，**逐项吻合**：
+相对槽值 `[6,5,8]`、绝对位置 `[22,21,24]`、`vtable_bytes=10`、`table_bytes=12`。
+
+**一次「以为实现错了」其实是探针错了**：我用 `fb_vector` 读 fields 向量得 -1，
+一度以为寻址有问题；查下来是**我把 Arrow 的 root table 当成了 `Schema`**，
+实际它是 `Message{version, header_type, header}`，fields 在 `Schema` 里。
+**实现没错，我的探针错了** —— 这条与 §145「connect 已消费服务端问候」同族：
+**写对拍前先确认被验对象的边界在哪**。
+
+**四张夹具全部由 pyarrow 产出**（多列含 null / 单列 / `list<>` / `struct<>`），
+字段名/nullable/type_type 的期望值由**官方参考实现**解出：
+`i`/`l`→type_type 2、`f`→3、`s`→5、`b`→6、`lst`→12、`st`→13。
+
+**废掉过一张夹具（据实）**：最初手搓了 `two_field.fb`，官方解析器**直接崩**
+（soffset 指向缓冲外）—— 那文件**只有我自己错误的理解能接受**。
+这正是本仓反复避开的「我编的它认」，遂删除，改让 pyarrow 产出真实形状。
+
+### 三、门禁与注入
+
+门禁 `flatbuf` **45 判线** + 金标；注入 **14 条，14/14 精确红**，基线还原 0 红。
+其中**三条据实登记 `expect_red=∅`**，各自的成因不同，都写进了注入表：
+
+| 注入 | 为什么证明不了 |
+|---|---|
+| `field-no-zero-check` | 四张夹具实际读的槽**全都有值**，**缺省语义从未被读到**。要覆盖得另造一张确有缺省字段的 flatbuffer。 |
+| `oob-check-weak` | FlatBuffers 的长度是**无符号**的，负长度不可达 ⇒ 那条 `slen < 0` 检查**在格式上就是死代码**，任何夹具都证明不了。 |
+| `read-bounds-off` | 去掉 `fb_read_u8` 的上界检查后，越界读拿到的字节**恰好与当前登记值一致** ⇒ **越界检查本身没被钉住**。要钉住需改断言为「读到的值等于金标值」。 |
+
+### 四、两条方法论（本轮吃到的）
+
+**1. 注入脚本自己可能有 bug —— 「注入了没红」要先怀疑测量工具。**
+ssh 那份注入的正则 `^(str\.[a-z0-9_]+)` **不允许 tag 里再出现点**，
+于是 `str.kexinit.cookie_rand`、`str.recv_kexinit.len`、`str.mk.rtype` **全被静默丢掉**：
+红集报 ∅，而同一份输出里的明细明明写着 `ok=0`。
+差点让我把「注入无分辨力」当成结论写进 bug.md。（mqtt 那份正则本来就含点，没中招。）
+
+**2. 红集要按**稳定复测**登记，不按单次。**
+`u16-be` 那条注入的 `fb.basic.tt4`：首轮 learn 实测是**绿的**，
+随后**连续三次复测都是红的**（27 条）⇒ 按复测登记。
+这与 ssh 那个 `mk.rtype` 竞态同族：**单次实测不构成红集**。
+
+**3. 推���出来的红集也会错，要按实测改。**
+`field-ignore-vtable-len`（去掉 vtable 长度检查）实测**只红 1 条**，
+与「越界会毁掉一切」的直觉完全相反 —— 因为正常读的槽本来就在 vtable 长度内，
+**只有那条专门读越界槽的判线才看得见**。这反而是本门禁最精确的一格。
+
+### 五、进度与遗留
+
+- **已完成**：FlatBuffers 只读层 + 门禁 + 注入（T-DOC-07 的**前提**）
+- **未做**：`arrow_decode`/`arrow_encode` 本体、Feather V2、ORC；
+  FlatBuffers **写入侧**（builder）未做
+- **音视频**（用户排序最后做）：`core.bs:77-78` 的 `HUB_AUDIO`/`HUB_VIDEO` 是**预留类型码**，
+  没有任何实现模块 —— 已在 `gap_todo` 的 T-DOC-07 `est_note` 里据实记下，
+  免得下一个人以为音视频已经在那儿。
+
+§148 END
+
+## §149 跨进程标记门禁的通用陷阱：非原子文件写 —— 2026-10-13
+
+**症状**：`ssh_transport` 门禁在**基线上**偶发红，且**每次恰好一条**（`str.mk.rtype`）。
+无间隔连跑 8 次有 3 次红。连跑 8 次基线（放宽超时后）仍有 2 次红，其中一次 **7 条**。
+
+**根因**：夹具的 `marker()` 是
+```python
+with open(path, "w") as f:
+    f.write(text)
+```
+文件在 `write` **之前**就已经以**空文件**出现在目录里。门禁侧
+`hub_file_exists` 立刻看到它、随即 `hub_file_read_all` 读到 **0 字节** → 返回 null
+→ `hub_str_eq(null, "6")` 为假 ⇒ 判线红。
+
+**修法**：先写临时文件，再 `os.replace()` 原子改名 —— 文件**只在内容写完之后才可见**。
+
+```python
+final = os.path.join(d, safe); tmp = final + ".tmp"
+with open(tmp, "w") as f:
+    f.write(text); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, final)
+```
+
+**为什么单列一条**：这不是某个夹具的毛病，而是**所有「轮询文件存在 → 再读内容」的
+跨进程门禁都会中招**的形状。本轮扫出并修掉四处：
+`ssh_transport_server.py` / `mqtt_read_server.py`（本轮新写）、
+`mqtt_tls_server.py` / `redis_tls_server.py`（**既存门禁**，14 格 / 29 格，一直带着这条隐患）。
+
+### 一、我为它错诊过三次（值得留档）
+
+| 我的归因 | 做法 | 实测结果 |
+|---|---|---|
+| 夹具 socket 超时 15s 太短 | 抬到 **120s** | run3 **基线仍红** |
+| 门禁标记等待 6s 不够 | 抬到 **20s** | 8 次连跑**仍红 2 次** |
+| 固定端口被上一个夹具占着 | 改成**每次现选端口** | 红集比例**完全不变**（3/8） |
+
+三次都是「讲得通的机制 + 直接改 + 没先量」。真正的判别信号是：
+**失败恒为恰好一条，且对超时与端口都免疫** —— 那说明不是「等得不够久」，
+而是**读到的内容本来就不存在**。**「恒定条数」与「对参数免疫」比「像什么」更有诊断力。**
+
+### 二、一处必须说清的**掩盖**
+
+`mqtt_read` 门禁当初出现过同样的抖动，我当时的处理是**把轮询从 6s 放宽到 12s**，
+之后就不再红了 —— 那是**掩盖而不是修复**：放宽窗口只是让「读到空文件」的概率变小，
+写文件的竞态原封不动。本轮把它改成原子写之后，**无间隔连跑 8 次 0 红**，
+两条路都能压住症状，但只有一条真的修掉了原因。
+
+**教训**：门禁抖动先定位机制再动手；**用「放宽超时/重试」压住的红，一律当成未定位**。
+
+### 三、仍未隔离的一件事
+
+run3 出现过**一次 7 条红**（`str.connect` 那类大面积红）。原子写解释了「恰好一条」的单红模式，
+但 7 条那次我没有真正隔离出来 —— 「端口被上一个夹具占着」只是**合理怀疑**，
+没有证据。改成现选端口后没再复现，但**一次不出现不等于已定位**。据实记为未决。
+
+### 四、验收
+
+- `ssh_transport` 无间隔连跑 **10/10 全绿**
+- `mqtt_read` 无间隔连跑 **8/8 全绿**
+- `mqtt_tls` / `redis_tls` 改动后各跑 2 次**全绿**
+
+§149 END

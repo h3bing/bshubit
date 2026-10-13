@@ -94,7 +94,7 @@ view NetProtocolOps:
 | `net_conn_close(c)` | `close` 释放协议资源 → `free_ctx` 回收私有内存 → 置 CLOSED |
 | `net_conn_state(c)` | 查询阶段状态（`NET_PIPE_NEW/CONNECTED/AUTHED/HANDSHAKE/CLOSED`） |
 
-### 支持的协议（内置注册表 8 行）
+### 支持的协议（内置注册表 9 行）
 
 | 协议 | 阶段 | 底层实现（L4） |
 |------|------|----------------|
@@ -106,6 +106,7 @@ view NetProtocolOps:
 | `ftp` | 连接 / 认证 / 关闭 | hub_ftp |
 | `ws` | 连接 / 握手 / 关闭 | hub_ws_server + net_common |
 | `mqtt` | 连接 / 关闭 | hub_mqtt |
+| `redis` | 连接 / 发送 / 接收 / 关闭 | hub_redis（按 `use_tls` 分派明文 6379 / rediss 隐式 TLS） |
 
 HTTP 的私有状态 `ctx` 布局：`fd@0(I32) host@8(Ptr) port@16(I32)`；
 `send` 把 HubSlice 原始字节整段写出，`recv` 读一行到堆缓冲交给 out 单元。

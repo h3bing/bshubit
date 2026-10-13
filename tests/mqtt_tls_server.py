@@ -36,9 +36,18 @@ def make_ctx():
 
 def marker(d, name):
     safe = "".join(ch if ch.isalnum() else "_" for ch in name)
+    # **先写临时文件再 os.replace 原子改名**：直接 open(path,"w") 再 write，
+    # 文件在 write 之前就以**空文件**出现；门禁「轮询存在 → 再读内容」会读到 0 字节
+    # ⇒ 判线假红。ssh_transport 那边同样症状（无间隔连跑 8 次红 3 次、每次恰好一条）
+    # 定位到的就是这一条。这是**跨进程标记门禁的通用陷阱**，不是单个夹具的问题。
     try:
-        with open("%s/%s" % (d, safe), "w") as f:
+        final = "%s/%s" % (d, safe)
+        tmp = final + ".tmp"
+        with open(tmp, "w") as f:
             f.write("1")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, final)
     except Exception:
         pass
 

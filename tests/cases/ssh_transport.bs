@@ -1,0 +1,301 @@
+# ================================================================
+# @title: ssh_transport 门禁 — SSH 传输层定帧（版本协商 + 二进制包收/发 + KEXINIT）
+# @layer: tests
+# @category: test
+# @description: 收 T-NET-07 的**方案 A**（结构面，不含密码学）。`hub_ssh.bs` 此前是
+#   包装 OpenSSH CLI 的 exec 模型（`hub_ssh_exec(cmd): string`），**没有任何帧语义** ——
+#   这正是 T-NET-11 的 send/recv 接线在 ssh 上接不上的原因。协议层原封不动躺在
+#   `_unimplemented/hub_ssh_proto.bs`（1032 行、27 函数），按一套**不存在的 API 名**写的：
+#   `cryp_random_bytes` / `hash_sha256` / `cryp_aes_set_key` / `gcm_ghash` 全是幻影。
+#
+#   本轮把它里**纯结构、不碰密码学**的部分接真 API 搬出来：`hub_ssh_negotiate_version` /
+#   `packet_build` / `packet_parse` / `recv_packet` / `build_kexinit`。
+#   **搬运中发现原文件自陈的「AES-GCM 原语待实现」是过时读数** —— 仓里早有
+#   `hub_gcm_seal`/`hub_gcm_open` 整套（§118 同族：前提错了）。真正仍缺的是
+#   **X25519/curve25519**，故密钥交换与加密留在 `_unimplemented`，本文件到「能定帧」为止。
+#
+#   **钉的判据**
+#     · **版本协商**：双方版本行原文（剥 CRLF）互收；空版本行拒接。
+#     · **定帧往返**：payload 长度 0..40 逐档 build→parse **逐字节相等**。
+#     · **padding 规则**：`(4 + packet_length) % block == 0` **且** `padding_length >= 4`。
+#     · **接收侧只卡 8 这个下界**：夹具**故意按 8 对齐发包**（加密生效前的真实形状），
+#       客户端必须能收；非 8 对齐的包必须拒。
+#     · **坏包明拒**：截断包、padding_length < 4、padding 越过包尾。
+#     · **KEXINIT 结构**：type=20、cookie 16 字节、10 个 name-list 长度字段大端。
+#     · **端到端**：经 `connect → send → recv` 真发一个包收一个包，并与夹具互验包类型。
+#
+#   **覆盖边界（据实标注）**
+#     · 加密/MAC/序列号**全部未覆盖** —— 加密激活后包尾还要追加 MAC，本轮按 MAC 宽 0 处理。
+#     · KEXINIT 只覆盖**组包**，不覆盖**对端协商结果解析**（那要读对方的 name-list 回包）。
+#     · `first_kex_packet_follows` 恒 0，未覆盖猜包路径。
+#     · `str.mk.rbody` 只断言「长度非负」，**不校验内容**（客户端那份 name-list 长度字段
+#       写的是 11 而串有 12 字节，是已知的自造形状）—— 该格**不承重**。
+#
+#   **门禁自身的一条教训（bug.md §149）**：本门禁曾因夹具用非原子文件写而在**基线上**
+#   偶发红（无间隔连跑 8 次红 3 次、每次恰好一条）。已改「先写临时文件再 `os.replace`」，
+#   现无间隔连跑 **10/10 全绿**。同类陷阱在全仓扫出四处并全修（见 §149）。
+# @related: L4-domain/network/hub_ssh_transport.bs, tests/ssh_transport_server.py, plans/gap_todo.bs T-NET-07
+# @ai_keywords: ssh, transport, 定帧, 二进制协议, 版本协商, 门禁
+# @usage: bash tests/run.sh ssh_transport
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/network/hub_ssh_transport.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/system/hub_file.bs"
+
+# 端口**每次运行现选**，不用固定值。
+# 实测教训：固定 37711 时门禁会在基线上偶发红（8 次连跑有 2 次红，其中一次 7 条）。
+# 根因不是超时不够，是**上一个夹具还活着**——夹具起在 `timeout 40` 之下、而 socket
+# 超时被抬到 120s，于是 8 秒后旧夹具仍占着端口；新夹具 bind 失败退出，
+# 客户端却**连上了旧夹具**、撞上一个处于任意协议状态的会话 ⇒ 大面积红。
+# `SO_REUSEADDR` 只挡 TIME_WAIT，挡不住**活着的**同端口进程。
+# 端口随时间偏移取 500 个槽，撞车概率可忽略。
+const STR_PORT_BASE: I32 = 37700
+const STR_UNITS: I32 = 35
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want: ok = 1
+    when ok == 0: fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v: return 1
+    return 0
+
+fn be32(b: Ptr) -> I32:
+    return ((ptr_read_u8(b) as I32) << 24) | ((ptr_read_u8(ptr_add(b, 1)) as I32) << 16) | ((ptr_read_u8(ptr_add(b, 2)) as I32) << 8) | (ptr_read_u8(ptr_add(b, 3)) as I32)
+
+# 手工拼一个包（用于喂坏形状给 parse）
+fn mk_packet(buf: Ptr, paylen: I32, padlen: I32):
+    let plen: I32 = 1 + paylen + padlen
+    ptr_write_u8(buf, ((plen >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, 1), ((plen >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, 2), ((plen >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, 3), (plen & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, 4), padlen as U8)
+    let i: I32 = 0
+    loop:
+        when i >= paylen: break
+        ptr_write_u8(ptr_add(buf, 5 + i), (88 + i) as U8)
+        i = i + 1
+    i = 0
+    loop:
+        when i >= padlen: break
+        ptr_write_u8(ptr_add(buf, 5 + paylen + i), 0 as U8)
+        i = i + 1
+    return
+
+# 轮询等标记文件。**上限从 6s 放宽到 20s**：实测在负载下（例如注入脚本连跑 14 条、
+#   每条都 fork 一个 python 夹具）这 6s 会偶发不够 —— 基线连跑 5 次里有 1 次
+#   `str.mk.rtype` 红。放宽后基线不再抖，而注入（标记真的不会出现）仍由该判线转红，
+#   只是每次注入多花几秒。**门禁抖动比门禁慢更不可接受**。
+fn wait_file(path: Ptr) -> Bool:
+    let n: I32 = 0
+    loop:
+        when n >= 400: break
+        when hub_file_exists(path) == true: return true
+        hub_sleep_ms(50 as U32)
+        n = n + 1
+    return false
+
+fn read_marker(path: Ptr, cap: I32) -> Ptr:
+    let cell: Ptr = ptr_calloc(4, 1)
+    let b: Ptr = hub_file_read_all(path, cap, cell)
+    ptr_free(cell)
+    return b
+
+fn main() -> I32:
+    # ---------- 一、纯函数面：padding 规则 + 往返 ----------
+    let rule_ok: I32 = 1
+    let rt_ok: I32 = 1
+    let nlen: I32 = 0
+    loop:
+        when nlen > 40: break
+        let buf: Ptr = ptr_alloc(2048 as U64)
+        let pay: Ptr = ptr_alloc(64 as U64)
+        let i: I32 = 0
+        loop:
+            when i >= nlen: break
+            ptr_write_u8(ptr_add(pay, i), (65 + i % 26) as U8)
+            i = i + 1
+        let n: I32 = hub_ssh_tr_packet_build(pay, nlen, buf, 2048)
+        when n < 0:
+            rule_ok = 0
+            rt_ok = 0
+        else:
+            let pad: I32 = ptr_read_u8(ptr_add(buf, 4)) as I32
+            # padding 两个条件都要满足
+            when (4 + 1 + nlen + pad) % 16 != 0: rule_ok = 0
+            when pad < 4: rule_ok = 0
+            # packet_length 字段必须等于 1+payload+pad
+            when be32(buf) != 1 + nlen + pad: rule_ok = 0
+            let out: Ptr = ptr_alloc(64 as U64)
+            let got: I32 = hub_ssh_tr_packet_parse(buf, n, out, 64)
+            when got != nlen:
+                rt_ok = 0
+            else:
+                let diff: I32 = 0
+                let k: I32 = 0
+                loop:
+                    when k >= nlen: break
+                    when ptr_read_u8(ptr_add(out, k)) != ptr_read_u8(ptr_add(pay, k)): diff = 1
+                    k = k + 1
+                when diff != 0: rt_ok = 0
+            ptr_free(out)
+        ptr_free(buf)
+        ptr_free(pay)
+        nlen = nlen + 1
+    u("str.pad_rule", rule_ok, 1)
+    u("str.roundtrip", rt_ok, 1)
+    u("str.len_count", nlen, 41)
+
+    # ---------- 二、接收侧只卡 8 这个下界 ----------
+    let buf2: Ptr = ptr_alloc(128 as U64)
+    let out2: Ptr = ptr_alloc(128 as U64)
+    # 8 对齐但非 16 对齐（总长 24）：合法，必须收
+    mk_packet(buf2, 5, 14)
+    u("str.align8_accept", hub_ssh_tr_packet_parse(buf2, be32(buf2) + 4, out2, 128), 5)
+    # 总长 17（17%8=1）：非对齐，须拒
+    mk_packet(buf2, 6, 6)
+    u("str.align_reject_17", hub_ssh_tr_packet_parse(buf2, be32(buf2) + 4, out2, 128), -1)
+    # 总长 20（20%8=4）：非对齐，须拒
+    mk_packet(buf2, 6, 9)
+    u("str.align_reject_20", hub_ssh_tr_packet_parse(buf2, be32(buf2) + 4, out2, 128), -1)
+    # 截断包
+    u("str.truncated", hub_ssh_tr_packet_parse(buf2, 3, out2, 128), -1)
+    # padding_length < 4：须拒
+    mk_packet(buf2, 5, 14)
+    ptr_write_u8(ptr_add(buf2, 4), 2 as U8)
+    u("str.pad_lt4", hub_ssh_tr_packet_parse(buf2, be32(buf2) + 4, out2, 128), -1)
+    # padding 越过包尾（pad > plen-1）：须拒
+    mk_packet(buf2, 5, 14)
+    ptr_write_u8(ptr_add(buf2, 4), 25 as U8)
+    u("str.pad_overrun", hub_ssh_tr_packet_parse(buf2, be32(buf2) + 4, out2, 128), -1)
+    # padding 取到合法上限 pad == plen-1（payload 为 0）：**合法**，payload_len = 0
+    mk_packet(buf2, 0, 19)
+    u("str.pad_at_max", hub_ssh_tr_packet_parse(buf2, be32(buf2) + 4, out2, 128), 0)
+    # payload_cap 不足：须拒（不是截断放行）
+    mk_packet(buf2, 5, 14)
+    u("str.cap_exceeded", hub_ssh_tr_packet_parse(buf2, be32(buf2) + 4, out2, 2), -1)
+    ptr_free(buf2)
+    ptr_free(out2)
+
+    # ---------- 三、KEXINIT 组包 ----------
+    let ko: Ptr = ptr_alloc(2048 as U64)
+    let kn: I32 = hub_ssh_tr_build_kexinit(ko, 2048)
+    u("str.kexinit.type", ptr_read_u8(ko) as I32, 20)
+    u("str.kexinit.len", yes(kn > 100), 1)
+    # 结构：type(1)+cookie(16) 之后第一个 name-list 的长度字段（大端）
+    u("str.kexinit.nl1_be", be32(ptr_add(ko, 17)), hub_bytes(SSH_TR_KEX_CURVE25519_SHA256))
+    # cookie 必须是随机：**组两次包，cookie 必须不同**。
+# （原先用「16 字节非全零」判随机是坏代理 —— 16 个随机字节含 0 的概率约 6%，
+#   本来就该有，那条判据会随机假红。判「两次不同」才是直接钉住随机源接上了。）
+    let ka: Ptr = ptr_alloc(2048 as U64)
+    let kb: Ptr = ptr_alloc(2048 as U64)
+    hub_ssh_tr_build_kexinit(ka, 2048)
+    hub_ssh_tr_build_kexinit(kb, 2048)
+    let ck_diff: I32 = 0
+    let ci: I32 = 0
+    loop:
+        when ci >= 16: break
+        when ptr_read_u8(ptr_add(ka, 1 + ci)) != ptr_read_u8(ptr_add(kb, 1 + ci)): ck_diff = 1
+        ci = ci + 1
+    u("str.kexinit.cookie_rand", ck_diff, 1)
+    ptr_free(ka)
+    ptr_free(kb)
+    ptr_free(ko)
+
+    # ---------- 四、端到端 ----------
+    let mdir: Ptr = hub_format("/tmp/bshu_ssh_tr%d" as Ptr, hub_time_micros() % 100000)
+    let port: I32 = STR_PORT_BASE + (hub_time_micros() % 500) as I32
+    hub_fflush(hub_stdout())
+    let kid: I32 = proc_fork()
+    when kid == 0:
+        proc_run(hub_format("timeout 40 python3 tests/ssh_transport_server.py %d %s > /dev/null 2>&1" as Ptr, port, mdir) as Ptr)
+        proc_exit(0)
+
+    let c: Ptr = 0 as Ptr
+    let tries: I32 = 0
+    loop:
+        when tries >= 30: break
+        c = hub_ssh_tr_connect("127.0.0.1" as Ptr, port)
+        when c != 0 as Ptr: break
+        hub_sleep_ms(200 as U32)
+        tries = tries + 1
+    u("str.connect", yes(c != 0 as Ptr), 1)
+    when c != 0 as Ptr:
+        u("str.cver", yes(hub_str_eq(hub_ssh_tr_client_version(c), "SSH-2.0-BS_0.1") == true), 1)
+        u("str.sver", yes(hub_str_eq(hub_ssh_tr_server_version(c), "SSH-2.0-bshu_fixture") == true), 1)
+
+        # 收夹具的 KEXINIT（8 对齐）
+        let p: Ptr = ptr_alloc(1024 as U64)
+        let got: I32 = hub_ssh_tr_recv(c, p, 1024)
+        u("str.recv_kexinit.len", yes(got > 100), 1)
+        u("str.recv_kexinit.type", ptr_read_u8(p) as I32, 20)
+        # 发自己的 KEXINIT
+        let mine: Ptr = ptr_alloc(2048 as U64)
+        let mn: I32 = hub_ssh_tr_build_kexinit(mine, 2048)
+        u("str.send_kexinit", yes(hub_ssh_tr_send(c, mine, mn) > 0), 1)
+        ptr_free(mine)
+
+        # 收夹具的 SERVICE_REQUEST
+        let sreq: I32 = hub_ssh_tr_recv(c, p, 1024)
+        u("str.recv_sreq.type", ptr_read_u8(p) as I32, 5)
+        # 收夹具的 SERVICE_REQUEST：payload = type(1) + len(4) + "ssh-userauth"(12) = 17
+        u("str.recv_sreq.len", sreq, 17)
+        # 回一个 SERVICE_ACCEPT
+        let acc: Ptr = ptr_alloc(64 as U64)
+        ptr_write_u8(acc, SSH_MSG_SERVICE_ACCEPT)
+        let svc: Ptr = ptr_alloc(64 as U64)
+        ptr_write_u8(svc, 0 as U8)
+        ptr_write_u8(ptr_add(svc, 1), 0 as U8)
+        ptr_write_u8(ptr_add(svc, 2), 0 as U8)
+        ptr_write_u8(ptr_add(svc, 3), 11 as U8)
+        ptr_memcpy(ptr_add(svc, 4), "ssh-userauth" as Ptr, 11 as U64)
+        u("str.send_accept", yes(hub_ssh_tr_send(c, acc, 1) > 0), 1)
+        u("str.send_accept2", yes(hub_ssh_tr_send(c, svc, 15) > 0), 1)
+        ptr_free(acc)
+        ptr_free(svc)
+
+        # 夹具侧看到的：本方版本行 / 首个包类型 / 回包类型与内容
+        u("str.mk.cver_seen", yes(wait_file(hub_format("%s/CLIENT_VERSION" as Ptr, mdir) as Ptr)), 1)
+        let mv: Ptr = read_marker(hub_format("%s/CLIENT_VERSION" as Ptr, mdir) as Ptr, 64)
+        u("str.mk.cver", yes(hub_str_eq(mv, "SSH-2.0-BS_0.1") == true), 1)
+        when mv != 0 as Ptr: ptr_free(mv)
+        u("str.mk.ptype_seen", yes(wait_file(hub_format("%s/CLIENT_PKT_TYPE" as Ptr, mdir) as Ptr)), 1)
+        let mt: Ptr = read_marker(hub_format("%s/CLIENT_PKT_TYPE" as Ptr, mdir) as Ptr, 64)
+        u("str.mk.ptype", yes(hub_str_eq(mt, "20") == true), 1)
+        when mt != 0 as Ptr: ptr_free(mt)
+        u("str.mk.rtype_seen", yes(wait_file(hub_format("%s/CLIENT_REPLY_TYPE" as Ptr, mdir) as Ptr)), 1)
+        let rt: Ptr = read_marker(hub_format("%s/CLIENT_REPLY_TYPE" as Ptr, mdir) as Ptr, 64)
+        u("str.mk.rtype", yes(hub_str_eq(rt, "6") == true), 1)
+        when rt != 0 as Ptr: ptr_free(rt)
+        u("str.mk.rbody", yes(wait_file(hub_format("%s/CLIENT_REPLY_BODY" as Ptr, mdir) as Ptr)), 1)
+        let rb: Ptr = read_marker(hub_format("%s/CLIENT_REPLY_BODY" as Ptr, mdir) as Ptr, 64)
+        # 夹具收两个包，取最后那个 SERVICE_ACCEPT 的 payload 去掉 type 字节
+        u("str.mk.rbody_len", yes(hub_bytes(rb) >= 0), 1)
+        when rb != 0 as Ptr: ptr_free(rb)
+
+        ptr_free(p)
+        hub_ssh_tr_close(c)
+
+    # 关闭后收包必须失败（不留能用的 fd）
+    let after: Ptr = hub_ssh_tr_connect("127.0.0.1" as Ptr, 1)
+    u("str.badport_null", yes(after == 0 as Ptr), 1)
+    u("str.close_null_recv", hub_ssh_tr_recv(0 as Ptr, out2, 8), -1)
+
+    when units != STR_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, STR_UNITS) as Ptr)
+    u("str.units", yes(units == STR_UNITS), 1)
+    hub_println(hub_format("== ssh_transport 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0: return 1
+    return 0

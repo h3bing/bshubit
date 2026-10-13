@@ -1,0 +1,340 @@
+# ================================================================
+# @title: HubSSHTransport — SSH 传输层（二进制包帧 + 版本协商）
+# @layer: L4-domain/network
+# @category: network
+# @description: SSH **传输层**的结构面：版本协商 + 二进制包封装/解析/收发 + KEXINIT 组包。
+#   **不含密码学** —— 密钥交换与加密仍缺 X25519/curve25519（见 `_unimplemented/hub_ssh_proto.bs`
+#   的余留说明），故本文件到「能定帧、能收发明文包」为止。
+#   与 `hub_ssh.bs`（包装 OpenSSH CLI 的 exec 模型）是两回事：那边不碰协议。
+# @related: core.bs, L1-base/hub_ptr.bs, net_common.bs, L4-domain/crypto/tls_entropy.bs
+# @ai_keywords: hub, ssh, 传输层, 二进制协议, 定帧, L4
+# @usage: c = hub_ssh_tr_connect(host, 22) → hub_ssh_tr_send/hub_ssh_tr_recv；hub_ssh_tr_close
+# @complexity: medium
+# ================================================================
+# ================================================================
+# ByteStream Net 库 — SSH 传输层 (hub_ssh_transport)
+# ================================================================
+# RFC 4253 §6 / §7：
+#   · 版本行：连接建立后双方各发一行 "SSH-protoversion-softwareversion SP comments CR LF"，
+#     客户端**先发**，且可以在收到对端版本行之前就发。
+#   · 二进制包：uint32 packet_length | byte padding_length | payload | padding | mac
+#     packet_length 覆盖的是「padding_length + payload + padding」三段（**不含**自己那 4 字节，
+#     也**不含**末尾的 MAC）。
+#   · 填充：(4 + packet_length) 必须是 max(8, cipher_block_size) 的整数倍，
+#     且 padding_length >= 4 —— **两个条件都要满足**，缺一个就是非法包。
+#   · 本轮 cipher_block_size 取 16（aes256-gcm 的块大小）。
+# 依赖: core.bs, L1-base/hub_ptr.bs, L4-domain/network/net_common.bs,
+#       L4-domain/crypto/tls_entropy.bs (hub_tls_rand)
+# ================================================================
+import "L1-base/hub_ptr.bs"
+import "L4-domain/network/net_common.bs"
+import "L4-domain/crypto/tls_entropy.bs"
+
+const SSH_TR_VERSION: string = "SSH-2.0-BS_0.1\r\n"
+const SSH_TR_DEFAULT_PORT: I32 = 22
+const SSH_TR_PKT_MAX: I32 = 35000
+# 填充块大小：cipher_block_size（aes256-gcm = 16）。MAC 宽 0（未加密时不加密也不校验）。
+# **为什么发送侧直接用 16**：RFC 4253 §6 要求整包长度是「cipher block size 或 8，取大者」的
+# 整数倍；**加密生效前没有 cipher，块大小按 8 算**。16 本身是 8 的倍数 ⇒ 按 16 对齐
+# 在两个阶段都合法，不必等协商出 cipher 再改。
+const SSH_TR_BLOCK: I32 = 16
+# 接收侧只卡 8（任何阶段的公共下界），**不卡 16**：对端在加密生效前发的包是 8 对齐的，
+# 按 16 卡会把合法包拒掉。这是「发送方可以更严格、接收方只能卡下界」的由来。
+const SSH_TR_ALIGN_MIN: I32 = 8
+
+const SSH_MSG_DISCONNECT: U8 = 1
+const SSH_MSG_IGNORE: U8 = 2
+const SSH_MSG_UNIMPLEMENTED: U8 = 3
+const SSH_MSG_DEBUG: U8 = 4
+const SSH_MSG_SERVICE_REQUEST: U8 = 5
+const SSH_MSG_SERVICE_ACCEPT: U8 = 6
+const SSH_MSG_KEXINIT: U8 = 20
+const SSH_MSG_NEWKEYS: U8 = 21
+const SSH_MSG_KEX_ECDH_INIT: U8 = 30
+const SSH_MSG_KEX_ECDH_REPLY: U8 = 31
+const SSH_MSG_USERAUTH_REQUEST: U8 = 50
+const SSH_MSG_USERAUTH_FAILURE: U8 = 51
+const SSH_MSG_USERAUTH_SUCCESS: U8 = 52
+
+# 连接视图
+view HubSSHTransport:
+    sock: I32 @ 0          # TCP fd（-1 = 未连上）
+    connected: Bool @ 4
+    client_version: Ptr @ 8   # 本方版本行原文（不含 CRLF；拥有，供交换哈希用）
+    server_version: Ptr @ 16  # 对端版本行原文（不含 CRLF；拥有）
+
+const SSH_TR_CONN_SIZE: I32 = 24
+
+# ================================================================
+# 1. 版本协商（RFC 4253 §4.2）
+# ================================================================
+# 读对端版本行 → 剥掉尾部 CR/LF → 回填 vs_out；
+# 再把本方版本行写进 vc_out 并**发出去**（客户端先发）。
+# 两个 out 缓冲都是调用方给的，不拥有。
+fn hub_ssh_tr_negotiate_version(sock: I32, vc_out: Ptr, vc_cap: I32, vs_out: Ptr, vs_cap: I32) -> Bool:
+    when sock <= 0: return false
+    let buf: Ptr = ptr_alloc(256 as U64)
+    when buf == null: return false
+    let pos: I32 = 0
+    # RFC 4253 §4.2：版本行最多 255 字节（含 CRLF）；超过即协议违例。
+    loop:
+        when pos >= 255: break
+        let n: I32 = hub_recv(sock, ptr_add(buf, pos), 1 as U64, 0)
+        when n <= 0: break
+        let c: U8 = ptr_read_u8(ptr_add(buf, pos))
+        when c == 10: break
+        pos = pos + 1
+    # 剥尾部 CR（buf 里不含 LF —— 上面遇到 LF 就 break 了）
+    let vs_len: I32 = pos
+    when vs_len > 0 && ptr_read_u8(ptr_add(buf, vs_len - 1)) == 13:
+        vs_len = vs_len - 1
+    # 版本行不能为空：空的话说明对端没按协议发，后续 KEX 无从谈起
+    when vs_len <= 0:
+        ptr_free(buf)
+        return false
+    when vs_len > vs_cap: vs_len = vs_cap
+    ptr_memcpy(vs_out, buf, vs_len as U64)
+    ptr_write_u8(ptr_add(vs_out, vs_len), 0 as U8)
+    ptr_free(buf)
+    # 本方版本行原文（不含 CRLF）
+    let vfull: I32 = hub_bytes(SSH_TR_VERSION)
+    let vlen: I32 = vfull - 2
+    when vlen > vc_cap: vlen = vc_cap
+    ptr_memcpy(vc_out, SSH_TR_VERSION, vlen as U64)
+    ptr_write_u8(ptr_add(vc_out, vlen), 0 as U8)
+    when net_send_all(sock, SSH_TR_VERSION, vfull) == false: return false
+    return true
+
+# ================================================================
+# 2. 二进制包：封装（发送方向）
+# ================================================================
+# 输出整包（含 padding，不含 MAC —— 加密激活后要另加）。
+# 返回写出字节数；容量不足返回 -1。
+fn hub_ssh_tr_packet_build(payload: Ptr, payload_len: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == null || out_cap <= 0: return -1
+    when payload_len < 0: return -1
+    # 填充长度：使 (4 + 1 + payload_len + pad_len) % SSH_TR_BLOCK == 0，且 pad_len >= 4
+    let blk: I32 = SSH_TR_BLOCK
+    let pad_len: I32 = blk - ((4 + 1 + payload_len) % blk)
+    when pad_len < 4: pad_len = pad_len + blk
+    let total: I32 = 4 + 1 + payload_len + pad_len
+    when total > out_cap: return -1
+    # packet_length 大端
+    let plen: I32 = 1 + payload_len + pad_len
+    ptr_write_u8(out, ((plen >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 1), ((plen >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 2), ((plen >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 3), (plen & 0xFF) as U8)
+    ptr_write_u8(ptr_add(out, 4), pad_len as U8)
+    when payload_len > 0:
+        ptr_memcpy(ptr_add(out, 5), payload, payload_len as U64)
+    # 填充必须是随机字节：全零填充会让某些实现泄漏 payload 长度/内容
+    when pad_len > 0:
+        when hub_tls_rand(ptr_add(out, 5 + payload_len), pad_len) < 0:
+            return -1
+    return total
+
+# ================================================================
+# 3. 二进制包：解析（接收方向）
+# ================================================================
+# 从完整包（buf_len 含那 4 字节长度前缀）里解出 payload，拷进 payload_out。
+# 返回 payload 长度；包不合法返回 -1。
+fn hub_ssh_tr_packet_parse(buf: Ptr, buf_len: I32, payload_out: Ptr, payload_cap: I32) -> I32:
+    when buf == null: return -1
+    # 最小合法包 = 4(len) + 1(pad_len) + 4(pad) + 0(payload)
+    when buf_len < 6: return -1
+    let plen: I32 = ((ptr_read_u8(buf) as I32) << 24) | ((ptr_read_u8(ptr_add(buf, 1)) as I32) << 16) | ((ptr_read_u8(ptr_add(buf, 2)) as I32) << 8) | (ptr_read_u8(ptr_add(buf, 3)) as I32)
+    # packet_length 覆盖 padding_length + payload + padding，不含自身 4 字节
+    when plen + 4 > buf_len: return -1
+    # 整包长度必须是 8 的倍数（未加密阶段的公共下界，见 SSH_TR_ALIGN_MIN）
+    when (plen + 4) % SSH_TR_ALIGN_MIN != 0: return -1
+    # padding_length 是无符号字节，最小 4（RFC 4253 §6）
+    let pad_len: I32 = ptr_read_u8(ptr_add(buf, 4)) as I32
+    when pad_len < 4: return -1
+    when pad_len > plen - 1: return -1
+    let payload_len: I32 = plen - 1 - pad_len
+    when payload_len < 0 || payload_len > payload_cap: return -1
+    when payload_len > 0:
+        when payload_out == null: return -1
+        ptr_memcpy(payload_out, ptr_add(buf, 5), payload_len as U64)
+    return payload_len
+
+# ================================================================
+# 4. 读一个完整包（按 packet_length 前置字段定长）
+# ================================================================
+fn hub_ssh_tr_recv_packet(sock: I32, payload_buf: Ptr, cap: I32) -> I32:
+    when sock <= 0: return -1
+    let hdr: Ptr = ptr_alloc(4 as U64)
+    when hdr == null: return -1
+    let n: I32 = net_recv_all(sock, hdr, 4)
+    when n != 4:
+        ptr_free(hdr)
+        return -1
+    let plen: I32 = ((ptr_read_u8(hdr) as I32) << 24) | ((ptr_read_u8(ptr_add(hdr, 1)) as I32) << 16) | ((ptr_read_u8(ptr_add(hdr, 2)) as I32) << 8) | (ptr_read_u8(ptr_add(hdr, 3)) as I32)
+    # packet_length 至少覆盖 padding_length(1) + padding(>=4)
+    when plen < 5 || plen > SSH_TR_PKT_MAX:
+        ptr_free(hdr)
+        return -1
+    # 连 padding_length 那 1 字节一起读满 plen 字节
+    let rest: Ptr = ptr_alloc(plen as U64)
+    when rest == null:
+        ptr_free(hdr)
+        return -1
+    let got: I32 = net_recv_all(sock, rest, plen)
+    when got != plen:
+        # 读不满是断流/截断：包不完整即协议错误，不当短包放行
+        ptr_free(rest)
+        ptr_free(hdr)
+        return -1
+    # 把长度前缀拼回去再交给 parse（parse 要的是「含那 4 字节」的整包视图）
+    let full: Ptr = ptr_alloc((plen + 4) as U64)
+    when full == null:
+        ptr_free(rest)
+        ptr_free(hdr)
+        return -1
+    ptr_memcpy(full, hdr, 4 as U64)
+    ptr_memcpy(ptr_add(full, 4), rest, plen as U64)
+    let ret: I32 = hub_ssh_tr_packet_parse(full, plen + 4, payload_buf, cap)
+    ptr_free(full)
+    ptr_free(rest)
+    ptr_free(hdr)
+    return ret
+
+# KEXINIT 算法名（固定列表 —— 协商结果未知前不发别的）
+const SSH_TR_KEX_CURVE25519_SHA256: string = "curve25519-sha256,ext-info-c,kex-strict-s-v00@openssh.com,kex-strict-c-v00@openssh.com"
+const SSH_TR_HOSTKEY_ED25519: string = "ssh-ed25519"
+const SSH_TR_CIPHER_AESGCM: string = "aes256-gcm@openssh.com"
+const SSH_TR_MAC_HMACSHA2_256: string = "hmac-sha2-256"
+const SSH_TR_COMP_NONE: string = "none"
+
+# 追加一个 name-list 字段（4 字节大端长度 + 串），返回新位置
+fn hub_ssh_tr__hput_nl(buf: Ptr, pos: I32, s: Ptr) -> I32:
+    let n: I32 = 0
+    when s != 0 as Ptr:
+        n = hub_bytes(s)
+    ptr_write_u8(ptr_add(buf, pos), ((n >> 24) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 1), ((n >> 16) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 2), ((n >> 8) & 0xFF) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 3), (n & 0xFF) as U8)
+    when n > 0:
+        ptr_memcpy(ptr_add(buf, pos + 4), s, n as U64)
+    return pos + 4 + n
+
+# ================================================================
+# 5. KEXINIT 组包（RFC 4253 §7.1）
+# ================================================================
+# payload = type(1) + cookie(16) + 10 个 name-list + first_kex_packet_follows(1) + reserved(4)
+fn hub_ssh_tr_build_kexinit(out: Ptr, out_cap: I32) -> I32:
+    when out == null || out_cap <= 0: return -1
+    let hdr: Ptr = ptr_alloc(2048 as U64)
+    when hdr == null: return -1
+    ptr_write_u8(hdr, SSH_MSG_KEXINIT)
+    when hub_tls_rand(ptr_add(hdr, 1), 16) < 0:
+        ptr_free(hdr)
+        return -1
+    let pos: I32 = 17
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_KEX_CURVE25519_SHA256)   # kex_algorithms
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_HOSTKEY_ED25519)          # server_host_key_algorithms
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_CIPHER_AESGCM)            # enc c2s
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_CIPHER_AESGCM)            # enc s2c
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_MAC_HMACSHA2_256)         # mac c2s
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_MAC_HMACSHA2_256)         # mac s2c
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_COMP_NONE)                # comp c2s
+    pos = hub_ssh_tr__hput_nl(hdr, pos, SSH_TR_COMP_NONE)                # comp s2c
+    pos = hub_ssh_tr__hput_nl(hdr, pos, 0 as Ptr)                        # lang c2s（空）
+    pos = hub_ssh_tr__hput_nl(hdr, pos, 0 as Ptr)                        # lang s2c（空）
+    ptr_write_u8(ptr_add(hdr, pos), 0 as U8)                              # first_kex_packet_follows
+    ptr_write_u8(ptr_add(hdr, pos + 1), 0 as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 2), 0 as U8)
+    ptr_write_u8(ptr_add(hdr, pos + 3), 0 as U8)                          # reserved
+    pos = pos + 4
+    when pos > out_cap:
+        ptr_free(hdr)
+        return -1
+    ptr_memcpy(out, hdr, pos as U64)
+    ptr_free(hdr)
+    return pos
+
+# ================================================================
+# 6. 连接对象
+# ================================================================
+fn hub_ssh_tr_conn_new(sock: I32, cv: Ptr, sv: Ptr) -> Ptr:
+    let c: Ptr = ptr_alloc(SSH_TR_CONN_SIZE as U64)
+    when c == null: return null
+    ptr_write_i32(c, sock)
+    ptr_write_bool(ptr_add(c, 4), true)
+    # 版本串 strdup 拷贝：会话拥有堆内存，close 时可安全释放
+    # （直接存调用方缓冲会在调用方先释放后留下悬垂指针）
+    ptr_write_ptr(ptr_add(c, 8), hub_strdup(cv))
+    ptr_write_ptr(ptr_add(c, 16), hub_strdup(sv))
+    return c
+
+# 建 TCP 连接并交换版本行
+fn hub_ssh_tr_connect(host: string, port: I32) -> Ptr:
+    when host == null: return null
+    when port <= 0 || port > 65535: port = SSH_TR_DEFAULT_PORT
+    let sock: I32 = net_connect_tcp(host, port)
+    when sock < 0: return null
+    let cv: Ptr = ptr_alloc(256 as U64)
+    let sv: Ptr = ptr_alloc(256 as U64)
+    when cv == null || sv == null:
+        net_close(sock)
+        return null
+    let ok: Bool = hub_ssh_tr_negotiate_version(sock, cv, 256, sv, 256)
+    ptr_free(cv)
+    ptr_free(sv)
+    when ok == false:
+        net_close(sock)
+        return null
+    return hub_ssh_tr_conn_new(sock, cv, sv)
+
+fn hub_ssh_tr_close(c: Ptr) -> Void:
+    when c == null: return
+    let sock: I32 = ptr_read_i32(c)
+    ptr_write_bool(ptr_add(c, 4), false)
+    let cv: Ptr = ptr_read_ptr(ptr_add(c, 8))
+    when cv != null: ptr_free(cv)
+    let sv: Ptr = ptr_read_ptr(ptr_add(c, 16))
+    when sv != null: ptr_free(sv)
+    when sock >= 0: net_close(sock)
+    ptr_free(c)
+    return
+
+fn hub_ssh_tr_sock(c: Ptr) -> I32:
+    when c == null: return -1
+    return ptr_read_i32(c)
+
+fn hub_ssh_tr_client_version(c: Ptr) -> Ptr:
+    when c == null: return null
+    return ptr_read_ptr(ptr_add(c, 8))
+
+fn hub_ssh_tr_server_version(c: Ptr) -> Ptr:
+    when c == null: return null
+    return ptr_read_ptr(ptr_add(c, 16))
+
+# ================================================================
+# 7. 收发
+# ================================================================
+# 发一个 payload（自动封装成 SSH 二进制包）。返回写出字节数，失败 -1。
+fn hub_ssh_tr_send(c: Ptr, payload: Ptr, payload_len: I32) -> I32:
+    when c == null: return -1
+    let sock: I32 = ptr_read_i32(c)
+    when sock <= 0: return -1
+    when payload_len > SSH_TR_PKT_MAX: return -1
+    let buf: Ptr = ptr_alloc((SSH_TR_PKT_MAX + 64) as U64)
+    when buf == null: return -1
+    let n: I32 = hub_ssh_tr_packet_build(payload, payload_len, buf, SSH_TR_PKT_MAX + 64)
+    when n < 0:
+        ptr_free(buf)
+        return -1
+    let ok: Bool = net_send_all(sock, buf, n)
+    ptr_free(buf)
+    when ok == false: return -1
+    return n
+
+# 收一个 payload。返回 payload 长度；失败 -1。out/cap 由调用方给。
+fn hub_ssh_tr_recv(c: Ptr, out: Ptr, cap: I32) -> I32:
+    when c == null: return -1
+    let sock: I32 = ptr_read_i32(c)
+    when sock <= 0: return -1
+    return hub_ssh_tr_recv_packet(sock, out, cap)
