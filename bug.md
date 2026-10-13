@@ -12680,3 +12680,99 @@ run3 出现过**一次 7 条红**（`str.connect` 那类大面积红）。原子
 - `mqtt_tls` / `redis_tls` 改动后各跑 2 次**全绿**
 
 §149 END
+
+## §150 Arrow IPC Stream 解码（T-DOC-07 第一落点）—— 2026-10-13
+
+**背景**：用户排序「文档/图像类编解码优先，音视频最后」。T-DOC-07 点名 Arrow / Feather / ORC，
+但**三者都绕不开 FlatBuffers**（Arrow IPC 的 schema 就是 FlatBuffers 编码），故先做了通用只读层
+（§148），本片是它的第一个消费者。
+
+### 一、为什么先做 Stream 而不是 File
+
+Arrow 有两种容器：**File**（`ARROW1` 头 + 尾 footer）和 **Stream**（连续帧、无头无尾）。
+选 Stream 的理由是**可验证性**，不是简单：
+
+- Stream 每帧自带 `bodyLength`，**每个字节的归属都能就地确定**；
+- File 格式的各列 buffer 偏移挂在文件尾 footer 的 `Block{offset, metaDataLength, bodyLength}`
+  里，而那个字段序我**连续四次没解出来**（先试 footer 槽序、再试把 Block 当 uoffset 解、
+  再试向量双解引用、再试跨槽盲扫），外网不通、pyarrow 不发布 `.fbs`、`pip download --no-binary`
+  也取不到源码。
+
+**判据是「每处字节我都有独立佐证才落笔」**。Stream 的全部结构我用 pyarrow 夹具量清了才动手；
+File 格式那部分我没有，所以**不实现**。
+
+### 二、实测（全部量出来，不是推理）
+
+| 项 | 实测值 |
+|---|---|
+| 帧格式 | `[i32 continuation=-1][i32 metadata_size][Message flatbuffer][body]`，**无对齐填充**，不套 `ARROW1` magic |
+| EOS | `metadata_size == 0` |
+| `bodyLength` | Message 槽3（i64）；**为 0 时整槽省略** —— Schema 帧 3 槽、RecordBatch 帧 4 槽 |
+| header_type | 1 = Schema，3 = RecordBatch |
+| `RecordBatch.length` | 在 **header table 的槽0**，且是 **i64**（不是 Message 槽0，那是 version） |
+| `RecordBatch.buffers` | **struct 向量**，元素**内联 16 字节**（`offset:i64` + `length:i64`），**不是 uoffset** |
+| `type_type` | int→2、float→3、utf8→5、bool→6、list→12、struct→13（实测五档） |
+| body 切分 | **完全由 `buffers` 列表决定** —— validity 可能 `length=0`（占位但为空） |
+
+**独立反证**（`f64x5`，`bodyLength=40`）：`(1+4)+(1+8)+(1+8)+(1+1)=25` 补齐 8 对齐 = 32 ≠ 40，
+而实测 40 说明 validity 与值区之间还有对齐；最终以 `buffers` 列表为准 —— 这条反证把我
+「每列必有 validity + 固定宽度」的错法否掉了。
+
+### 三、门禁抓出的六个真实缺陷（全是我的，全已修）
+
+| 缺陷 | 症状 | 根因 |
+|---|---|---|
+| `length` 按 i32 读 | 行数变 10（真值 3） | length 是 i64，低 4 字节读到相邻数据 |
+| body 切分靠推算 | 5 个 double 全成垃圾 | 「每列必有 validity」是错的，validity 可 length=0 |
+| buffers 当 uoffset 解 | 读出垃圾 | Buffer 是 **struct 向量**，内联 16 字节 |
+| `when` 写成并列 | 所有值被覆盖成 null | BS 的 `when` 是**独立 if**，须 else 链（§140 老坑） |
+| 首帧坏仍返回信封 | 截断件被当空表放行 | 循环 break 后无条件返回 |
+| EOS 与坏帧混淆 | 中途截断仍放行 | 二者原本共用一条 break |
+
+### 四、三条零红的注入（覆盖边界诚实）
+
+- **`rowlen-i32`（∅）** —— `fb_read_i32` 读的正是 i64 的**低 4 字节**，而夹具行数都远小于 2^31、
+  高 4 字节恒为 0 ⇒ 两种读法**恰好同值**。**据实记账：行数判据分辨不出 i32/i64。**
+- **`frame-continuation`（∅）** —— 摘掉 `arrow_frame_at` 的检查后，调用处**另有一层**
+  `cont0 != -1 → stopped_bad` 兜住同一条件 ⇒ 行为不变。**冗余守卫，不是缺陷**，
+  但意味着「单条守卫」在本门禁上证明不了。
+- **`header-type-mask`（∅）** —— `ht` 先置 99 随后被真值覆盖（`when` 是独立 if，注入确实生效），
+  但夹具的 header_type 槽都存在 ⇒ 真值总是覆盖 99。**要让它变红得注入一个 header_type 槽缺省的构造件。**
+
+### 五、明拒（不猜、不糊）
+
+**整数列整帧回 null**。Arrow 的 `Int` 是 union，**位宽在 `Field.type` 的 union 值表里**，
+`type_type` 只区分「整数」这一类、不告诉位宽。我用 `bodyLength` 反证过「int32 = 4 字节」
+（`(1+4)+(1+8)+(1+8)+(1+1)=25 → 补齐 8 对齐 = 32` 与实测 `bodyLength=32` 吻合），
+但**反证能证窄、不能定全**，且没有权威 `.fbs` 可依 ⇒ 按「没有权威依据就不落实现」明拒。
+头注释里那句「本仓统一按 i64 读」是我**拍脑袋写的、已被反证推翻**，已改正并留下反证过程。
+
+utf8 变长列、list / struct 嵌套同样未实现。**带未覆盖类型的表整帧回 null，不返回半截结果。**
+
+### 六、门禁与注入
+
+`arrow_stream` **32 判线** + 金标；注入 **13 条，13/13 精确红**，基线还原 0 红；
+**无间隔连跑 6/6 全绿**（本门禁无夹具进程、无固定端口，理论上不该抖，仍复测确认）。
+六张夹具全部由 **pyarrow 产出**，期望值由 pyarrow 解出。
+
+### 七、我在这一片上连续错了几次（如实记）
+
+Arrow 字节布局上累计出错**六次**：body 起点、Message 槽数、Block 语义、union 位宽、
+body 切分、buffers 结构。每一次都是「凭推理下结论、不先量」，每一次都由外部参照纠正
+（pyarrow 回读 / flatbuffers 官方实现 / bodyLength 反证）。这与 ssh 抖动那三次误诊同一类。
+
+**留下的东西**：每处都写了「为什么这么判」的注记（含被推翻的错法与反证过程），
+下次接 union 时不必重走。
+
+§150 END
+
+### 八、一次自造的流程疏漏：金标没跟着判据走
+
+`flatbuf` 门禁从 45 格扩到 60 格（补 struct 向量 15 判据）后，**我忘了更新金标**，
+全量门禁因此红了一条：`FAIL flatbuf: output mismatch`（实际值全对、只是金标仍是旧的 45 格）。
+`run.sh` 如实报出——这正是它的价值。
+
+**纪律**：**门禁判据集一变，金标必须同步重生成**，否则「门禁绿 + 金标旧」必然在
+`tests/run.sh` 上炸。已把金标按当前输出重生成并复核一致（62 行）。
+
+§150 END

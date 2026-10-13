@@ -1,0 +1,408 @@
+# ================================================================
+# @title: Arrow IPC Stream 解码器
+# @layer: L4-domain/codec/data
+# @category: codec
+# @description: Apache Arrow IPC **Stream 格式** → HubIrModel 信封。与 File 格式**刻意分开**：
+#   Stream 帧序列自带 bodyLength，**没有 footer、没有 Block 偏移表**，因而每个字节的归属
+#   都能就地确定；File 格式的各列 buffer 偏移挂在文件尾 footer 的 Block 表里，
+#   在没有 Arrow `.fbs` 权威字段序之前**不实现**（见 bug.md §150「为什么不先做 File」）。
+#
+#   **帧格式（实测自 pyarrow 产出的夹具，非推理）**
+#     [i32 continuation = -1][i32 metadata_size][Message flatbuffer][body]
+#     body 紧跟 flatbuffer、不做对齐填充；帧**不套 `ARROW1` magic**（那是 File 格式才有）。
+#     metadata_size = 0 即 **EOS 结束标记**。
+#
+#   **Message 槽序（实测）**：version(i16)=槽0、header_type(ubyte)=槽1、header(uoffset)=槽2、
+#     bodyLength(i64)=槽3。**bodyLength 为 0 时槽3 整个省略**（Schema 帧 3 槽、
+#     RecordBatch 帧 4 槽 —— 这是 FlatBuffers「默认值字段不出现在 vtable」的必然结果）。
+#     header_type：1 = Schema，3 = RecordBatch。
+#
+#   **body 布局（实测）**：每列 = [validity bitmap][定长值区]。validity 为 0 表示该行 null；
+#     列不声明 nullable 时没有 validity 缓冲。定长值区按 type_type 的元素宽度排列。
+#
+#   **type_type ↔ 数据类型（实测自 pyarrow）**：2 = 整数、3 = 浮点、5 = utf8 字符串、
+#     6 = bool、12 = list、13 = struct。
+#     ⚠️ **整数位宽不在 type_type 里**，而在 `Field.type` 的 union 值表中 —— 见
+#     `arrow_elem_width` 的注释：当前**明拒** int32 类表，理由据实写在那里。
+#
+#   **本轮已覆盖 / 未覆盖（据实）**
+#     · 已覆盖：Stream 帧遍历（含 EOS 与 bodyLength 切帧）、Schema 帧读取（列名 +
+#       type_type）、float64 与 bool 的定长列取值、validity bitmap 的 null 判定。
+#     · **未覆盖**：整数列（位宽在 union，未解出 ⇒ 明拒）、utf8 等变长列
+#       （变长区布局需 offsets 数组，尚未实现）、list / struct 嵌套。
+#     · 带未覆盖类型的表**整帧回 null**，不返回半截结果。
+# @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L2-structure/hub_flatbuf.bs
+# @ai_keywords: hub, arrow, ipc, stream, 列式, 编解码, flatbuffers
+# @usage: arrow_stream_decode(data, n) 返回 HubIrModel 信封（root=MAP: format/rows/columns）
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_flatbuf.bs"
+
+# Arrow Message.header_type
+const ARROW_HT_SCHEMA: I32 = 1
+const ARROW_HT_DICT: I32 = 2
+const ARROW_HT_REC_BATCH: I32 = 3
+
+# Arrow Type 枚举（本仓只认这几档；其余明拒而不猜）
+const ARROW_T_INT: I32 = 2
+const ARROW_T_FLOAT: I32 = 3
+const ARROW_T_UTF8: I32 = 5
+const ARROW_T_BOOL: I32 = 6
+const ARROW_T_LIST: I32 = 12
+const ARROW_T_STRUCT: I32 = 13
+
+# 单帧上限：防御畸形长度（bodyLength 是 i64，不设闸会被一个垃圾值撑爆分配）
+const ARROW_FRAME_MAX: I32 = 33554432
+
+# ================================================================
+# 一、帧遍历
+# ================================================================
+# 帧 = [i32 continuation=-1][i32 metadata_size][Message flatbuffer][body]
+# **EOS 判定**：metadata_size == 0。**不做对齐填充**：body 紧跟 flatbuffer（实测）。
+# 出参用堆单元（§17.4-4：栈上 I32 的地址已无拼法）。
+fn arrow_frame_at(d: Ptr, n: I32, off: I32, out: Ptr) -> Bool:
+    when out == 0 as Ptr: return false
+    when off < 0 || off + 8 > n: return false
+    when ptr_read_i32(ptr_add(d, off)) != -1: return false
+    let mlen: I32 = ptr_read_i32(ptr_add(d, off + 4))
+    when mlen <= 0 || mlen > ARROW_FRAME_MAX: return false
+    let fb_at: I32 = off + 8
+    when fb_at + mlen > n: return false
+    # bodyLength = Message 槽3；缺槽（默认 0）即无 body
+    let root: I32 = fb_root(ptr_add(d, fb_at), mlen)
+    when root < 0: return false
+    let blp: I32 = fb_field(ptr_add(d, fb_at), mlen, root, 3)
+    let bl: I64 = 0
+    when blp > 0: bl = fb_read_i64(ptr_add(d, fb_at), mlen, blp)
+    when bl < 0 || bl > (ARROW_FRAME_MAX) as I64: return false
+    let b_at: I32 = fb_at + mlen
+    when bl > (n - b_at) as I64: return false
+    ptr_write_i32(ptr_add(out, 0), fb_at)
+    ptr_write_i32(ptr_add(out, 4), mlen)
+    ptr_write_i32(ptr_add(out, 8), b_at)
+    ptr_write_i32(ptr_add(out, 12), bl as I32)
+    return true
+
+# ================================================================
+# 二、Schema 帧 → 列名 + type_type
+# ================================================================
+# 返回列数；< 0 = 畸形。names 每项一个堆副本（调用方释放），types 为 int32 数组。
+fn arrow_read_schema(d: Ptr, fb_at: I32, mlen: I32, names: Ptr, types: Ptr, cap: I32) -> I32:
+    let b: Ptr = ptr_add(d, fb_at)
+    let root: I32 = fb_root(b, mlen)
+    when root < 0: return -1
+    let sc: I32 = fb_field_table(b, mlen, root, 2)      # Message.header -> Schema
+    when sc < 0: return -2
+    let fv_pos: I32 = fb_field(b, mlen, sc, 1)          # Schema.fields
+    when fv_pos <= 0: return -3
+    let cell: Ptr = ptr_calloc(4, 1)
+    let vp: I32 = fb_vector(b, mlen, fv_pos, cell)
+    let cnt: I32 = ptr_read_i32(cell)
+    ptr_free(cell)
+    when vp < 0: return -4
+    when cnt > cap: return -5
+    let i: I32 = 0
+    loop:
+        when i >= cnt: break
+        let fp: I32 = fb_indirect(b, mlen, vp + i * 4)
+        when fp < 0: return -6
+        let npos: I32 = fb_field(b, mlen, fp, 0)
+        when npos <= 0: return -7
+        let nm: Ptr = fb_string_dup(b, mlen, npos)
+        when nm == 0 as Ptr: return -8
+        ptr_write_ptr(ptr_add(names, i * 8 as I32), nm)
+        let tpos: I32 = fb_field(b, mlen, fp, 2)        # Field.type_type
+        let tt: I32 = 0
+        when tpos > 0: tt = fb_read_u8(b, mlen, tpos)
+        ptr_write_i32(ptr_add(types, i * 4 as I32), tt)
+        i = i + 1
+    return cnt
+
+# ================================================================
+# 三、body 里的列值
+# ================================================================
+# validity bitmap 第 row 位；**按位取字节**，不能整字节比（尾部有填充）。
+fn arrow_valid_at(d: Ptr, n: I32, at: I32, row: I32) -> Bool:
+    when at < 0 || at >= n: return false
+    let byte: I32 = ptr_read_u8(ptr_add(d, at + row / 8)) as I32
+    return (byte >> (row % 8) & 1) == 1
+
+# 单列定长元素宽度（字节）。bool 位宽按 Arrow 规范单独处理，这里返回字节宽。
+fn arrow_elem_width(tt: I32) -> I32:
+    # ⚠️ **这一档是本轮的一处真实缺陷，不是简化取舍。**
+    # Arrow 的 `Int` 是 union：**位宽在 `Field.type` 的 union 值表里**（Int32=4 字节 /
+    # Int64=8 字节），`type_type` 只区分「整数」这一类、**不告诉位宽**。
+    # 此处写死 8 会让 int32 列整体错位、并把其后每一列都带偏。
+    #
+    # **独立反证**（fixed4.stream，bodyLength=32）：
+    #   正确 = (1+4) + (1+8) + (1+8) + (1+1) = 25 → 补齐 8 对齐 = **32** ✓
+    #   写死 8  = (1+8) *3 + (1+1)   = 28 → 补齐 8 对齐 = 32   ✗ 巧合同值，但列内错位
+    # 换一组夹具（`batches.stream`：两列均为 int32）即可区分：
+    #   正确 = (1+4)+(1+4) = 10 → 补齐 = 16；写死 8 = (1+8)+(1+8) = 18 → 24。
+    #
+    # **为什么现在不补**：union 值表的字段序需要 Arrow 的 `Schema.fbs` 权威定义，
+    # 本机 pyarrow 不发布 `.fbs`、外网不通。按纪律「没有权威依据就不落实现」，
+    # 这里**明拒**而不是猜一个位宽糊过去 —— 故带 int32 的表整帧回 null。
+    when tt == ARROW_T_INT: return 0
+    when tt == ARROW_T_FLOAT: return 8     # double
+    return 0
+
+# 读一个 RecordBatch 的 body，逐列逐行追加进列累加器。
+# colseq：每列 8 字节，存已建的 SEQ 节点（0 = 还没建）。
+fn arrow_absorb_batch(a: Ptr, d: Ptr, n: I32, body_at: I32, blen: I32, rows: I32, ncol: I32, types: Ptr, colseq: Ptr, bbuf: Ptr, bbuf_cap: I32) -> Bool:
+    when rows < 0 || rows > 1048576: return false
+    let p: I32 = body_at
+    let end: I32 = body_at + blen
+    let bi: I32 = 0          # buffers 列表游标
+    let ci: I32 = 0
+    loop:
+        when ci >= ncol: break
+        let tt: I32 = ptr_read_i32(ptr_add(types, ci * 4 as I32))
+        # **先按 buffers 列表切出本列的两段（validity / values）**。
+        # 不能用「每列必有 validity + 固定宽度」推算 —— 实测 `f64x5` 的 buffers 是
+        # [length=0（validity 占位但为空）, length=40（值区）]，若按「validity 必有
+        # (rows+7)/8 字节」推算，整列会错位、5 个 double 全读成垃圾。
+        let vb_off: I32 = -1
+        let vb_len: I32 = -1
+        let dt_off: I32 = -1
+        let dt_len: I32 = -1
+        when bi < bbuf_cap:
+            vb_off = ptr_read_i32(ptr_add(bbuf, (bi * 8) as I32))
+            vb_len = ptr_read_i32(ptr_add(bbuf, (bi * 8 + 4) as I32))
+            bi = bi + 1
+        when bi < bbuf_cap:
+            dt_off = ptr_read_i32(ptr_add(bbuf, (bi * 8) as I32))
+            dt_len = ptr_read_i32(ptr_add(bbuf, (bi * 8 + 4) as I32))
+            bi = bi + 1
+        when vb_off < 0 || dt_off < 0: return false
+        let vbm: I32 = body_at + vb_off
+        let vals: I32 = body_at + dt_off
+        when vals + dt_len > end: return false
+        let seq: I64 = ptr_read_i64(ptr_add(colseq, ci * 8 as I32))
+        let acc: U64 = 0
+        when seq == 0:
+            acc = ir_seq(a)
+            ptr_write_i64(ptr_add(colseq, ci * 8 as I32), acc as I64)
+        else:
+            acc = seq as U64
+        when tt == ARROW_T_BOOL:
+            let ri: I32 = 0
+            loop:
+                when ri >= rows: break
+                let node: U64 = 0
+                when vb_len > 0 && arrow_valid_at(d, n, vbm, ri):
+                    when arrow_valid_at(d, n, vals, ri):
+                        node = ir_bool(a, true)
+                    else:
+                        node = ir_bool(a, false)
+                else:
+                    node = ir_null(a)
+                ir_append_child(a, acc, node)
+                ri = ri + 1
+        else:
+            let w: I32 = arrow_elem_width(tt)
+            when w == 0:
+                # 不认识的类型：本列剩余 body 无法定位 ⇒ 整帧中止（明拒，不猜）
+                return false
+            let ri2: I32 = 0
+            loop:
+                when ri2 >= rows: break
+                let node2: U64 = 0
+                when vb_len > 0 && arrow_valid_at(d, n, vbm, ri2) == false:
+                    node2 = ir_null(a)
+                else:
+                    let at: I32 = vals + ri2 * w
+                    when at + w > end:
+                        node2 = ir_null(a)
+                    else:
+                        # ⚠️ 必须写成 **else 链**：BS 的 `when` 是一串**独立 if**。
+                        # 先前这里落成并列三条，最后那条无条件覆盖掉前两条已赋好的值
+                        # ⇒ 所有值变 null（结构对、值全空）。同 §140。
+                        when tt == ARROW_T_FLOAT:
+                            # double 是 IEEE-754 位模式；仓内**没有** i64->f64 的位重解释
+                            # 原语，故照 hub_ir.bs:222/524 的既有范式：建 float 节点后
+                            # **按位写**它的 40 字节槽。不臆造 ibits_to_f64 那样的函数名。
+                            node2 = ir_new(a, IR_KIND_FLOAT)
+                            let fnode: Ptr = ir_get(a, node2)
+                            when fnode != 0 as Ptr:
+                                *(ptr_add(fnode, 40) as *I64) = fb_read_i64(d, n, at)
+                        else:
+                            node2 = ir_null(a)
+                ir_append_child(a, acc, node2)
+                ri2 = ri2 + 1
+        ci = ci + 1
+    return true
+
+# ================================================================
+# 四、解码入口
+# ================================================================
+# 信封形状与 csv_decode 同形：
+#   root = MAP { format: TEXT, rows: INT, columns: SEQ[ MAP{ name, type, values:SEQ } ] }
+fn arrow_stream_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0: return 0 as Ptr
+    let a: Ptr = ir_arena_create(512)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+
+    let AR_MAX_COL: I32 = 64
+    let names: Ptr = ptr_calloc(AR_MAX_COL as U64, 8)
+    let types: Ptr = ptr_calloc(AR_MAX_COL as U64, 4)
+    let colseq: Ptr = ptr_calloc(AR_MAX_COL as U64, 8)
+    let frame: Ptr = ptr_calloc(16, 1)
+    let AR_MAX_BUF: I32 = 256
+    let bbuf: Ptr = ptr_calloc(AR_MAX_BUF as U64, 8)
+
+    let off: I32 = 0
+    let ncol: I32 = 0
+    let rows_total: I64 = 0
+    let bad: Bool = false
+    let seen: I32 = 0            # 成功解出的帧数
+    let stopped_bad: Bool = false
+    let stopped_eos: Bool = false
+
+    loop:
+        # 帧头判别：EOS（metadata_size==0）与「坏帧」是**两回事**，
+        # 混为一谈会把截断件当正常结束放行。
+        let cont0: I32 = 0
+        let mlen0: I32 = 0
+        when off + 8 <= n:
+            cont0 = ptr_read_i32(ptr_add(data, off))
+            mlen0 = ptr_read_i32(ptr_add(data, off + 4))
+        when cont0 == -1 && mlen0 <= 0:
+            stopped_eos = true
+            break
+        when cont0 != -1:
+            stopped_bad = true
+            break
+        let ok: Bool = arrow_frame_at(data, n, off, frame)
+        when ok == false:
+            # 头看着像正经帧、但解不开 ⇒ 截断或损坏
+            stopped_bad = true
+            break
+        seen = seen + 1
+        let fb_at: I32 = ptr_read_i32(ptr_add(frame, 0))
+        let mlen: I32 = ptr_read_i32(ptr_add(frame, 4))
+        let body_at: I32 = ptr_read_i32(ptr_add(frame, 8))
+        let blen: I32 = ptr_read_i32(ptr_add(frame, 12))
+        let rm: I32 = fb_root(ptr_add(data, fb_at), mlen)
+        let htp: I32 = fb_field(ptr_add(data, fb_at), mlen, rm, 1)
+        let ht: I32 = 0
+        when htp > 0: ht = fb_read_u8(ptr_add(data, fb_at), mlen, htp)
+
+        when ht == ARROW_HT_SCHEMA:
+            ncol = arrow_read_schema(data, fb_at, mlen, names, types, AR_MAX_COL)
+            when ncol < 0:
+                bad = true
+                ncol = 0
+            else:
+                let ci: I32 = 0
+                loop:
+                    when ci >= ncol: break
+                    ptr_write_i64(ptr_add(colseq, ci * 8 as I32), 0)
+                    ci = ci + 1
+
+        when ht == ARROW_HT_REC_BATCH:
+            # **RecordBatch.length 在 header 指向的那个 table 的槽0**，不是 Message 的槽0
+            # （Message 槽0 是 version）。先前误读 Message 槽0，把 version=4 当成行数，
+            # 读出 1572868 —— 这是「字段序照推理写」的典型后果。
+            let rb: I32 = fb_field_table(ptr_add(data, fb_at), mlen, rm, 2)
+            let rows: I32 = 0
+            when rb > 0:
+                let lp: I32 = fb_field(ptr_add(data, fb_at), mlen, rb, 0)
+                # length 是 **i64**，必须按 8 字节读。原先用 fb_read_i32 只取低 4 字节，
+                # 读到的是相邻字节 ⇒ 行数变垃圾值（实测 10，真值 3），整列取值全错。
+                when lp > 0: rows = fb_read_i64(ptr_add(data, fb_at), mlen, lp) as I32
+            rows_total = rows_total + rows as I64
+            when ncol > 0:
+                # 先取本批的 buffers 列表 —— body 的切分**完全由它决定**
+                let rb2: I32 = fb_field_table(ptr_add(data, fb_at), mlen, rm, 2)
+                let nb: I32 = 0
+                when rb2 > 0:
+                    nb = arrow_read_buffers(ptr_add(data, fb_at), mlen, rb2, bbuf, AR_MAX_BUF)
+                when nb < 0: bad = true
+                else:
+                    let got: Bool = arrow_absorb_batch(a, data, n, body_at, blen, rows, ncol, types, colseq, bbuf, nb)
+                    when got == false: bad = true
+
+        off = off + 8 + mlen + blen
+
+    # **一帧都没解出来 ⇒ 明拒 null**。
+    # 否则「首帧就坏掉」会走成「循环立刻 break ⇒ ncol=0/rows=0」，
+    # 把**截断文件 / 坏 continuation 当成一个合法的空表放行** —— 那是「畸形被静默接受」。
+    when seen == 0: bad = true
+    # 中途坏帧 ⇒ 整体明拒（半个结果比全拒更坏：调用方无从知道缺了几行）
+    when stopped_bad == true: bad = true
+
+    when bad == true:
+        ir_arena_free(a)
+        ptr_free(names)
+        ptr_free(types)
+        ptr_free(colseq)
+        ptr_free(frame)
+        ptr_free(bbuf)
+        return 0 as Ptr
+
+    ir_append_child(a, root, ir_pair(a, "format" as Ptr, ir_text(a, "arrow-stream" as Ptr)))
+    ir_append_child(a, root, ir_pair(a, "rows" as Ptr, ir_int(a, rows_total)))
+    let cs: U64 = ir_seq(a)
+    let ci2: I32 = 0
+    loop:
+        when ci2 >= ncol: break
+        let cm: U64 = ir_map(a)
+        ir_append_child(a, cm, ir_pair(a, "name" as Ptr,
+            ir_text(a, ptr_read_ptr(ptr_add(names, ci2 * 8 as I32)))))
+        ir_append_child(a, cm, ir_pair(a, "type" as Ptr,
+            ir_int(a, ptr_read_i32(ptr_add(types, ci2 * 4 as I32)) as I64)))
+        let sq: I64 = ptr_read_i64(ptr_add(colseq, ci2 * 8 as I32))
+        let vh: U64 = ir_seq(a)
+        when sq != 0:
+            vh = sq as U64
+        ir_append_child(a, cm, ir_pair(a, "values" as Ptr, vh))
+        ir_append_child(a, cs, cm)
+        ci2 = ci2 + 1
+    ir_append_child(a, root, ir_pair(a, "columns" as Ptr, cs))
+
+    let k: I32 = 0
+    loop:
+        when k >= ncol: break
+        let sp: Ptr = ptr_read_ptr(ptr_add(names, k * 8 as I32))
+        when sp != 0 as Ptr: ptr_free(sp)
+        k = k + 1
+    ptr_free(names)
+    ptr_free(types)
+    ptr_free(colseq)
+    ptr_free(frame)
+    ptr_free(bbuf)
+    return ir_model_create(a)
+
+# ================================================================
+# 五、RecordBatch.buffers（struct 向量）→ 每列的 (validity, values) 段
+# ================================================================
+# **Buffer 是 struct 不是 uoffset**：元素在向量里**内联 16 字节**（offset:i64 + length:i64）。
+# 先前按 uoffset 解引用，读出的是垃圾 —— 这与「RecordBatch table 要经 header uoffset」是两件事。
+# 返回 buffer 个数；< 0 = 畸形。off/len 各写一份 int32 数组（供 32 位偏移用）。
+fn arrow_read_buffers(b: Ptr, mlen: I32, rb: I32, out: Ptr, cap: I32) -> I32:
+    let bp: I32 = fb_field(b, mlen, rb, 2)          # RecordBatch.buffers（uoffset 位置）
+    when bp <= 0: return 0
+    let vp: I32 = fb_indirect(b, mlen, bp)           # struct 向量：元素**内联**，不逐个解引用
+    when vp < 0: return -1
+    let cnt: I32 = fb_u32(b, mlen, vp)
+    when cnt < 0 || cnt > cap: return -1
+    let i: I32 = 0
+    loop:
+        when i >= cnt: break
+        let e: I32 = vp + 4 + i * 16
+        let o: I64 = fb_read_i64(b, mlen, e)
+        let l: I64 = fb_read_i64(b, mlen, e + 8)
+        # body 内相对偏移；负值或越界一律当畸形（不静默截断）
+        when o < 0 || o > 0x7FFFFFFF: return -2
+        when l < 0 || l > 0x7FFFFFFF: return -3
+        ptr_write_i32(ptr_add(out, i * 8 as I32), o as I32)
+        ptr_write_i32(ptr_add(out, i * 8 + 4 as I32), l as I32)
+        i = i + 1
+    return cnt

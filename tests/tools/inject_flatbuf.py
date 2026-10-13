@@ -37,7 +37,7 @@ INJECTS = [
         name="field-no-abs",
         old="    return table + foff",
         new="    return foff",
-        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt"},
+        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt", "fb.sv.bpos", "fb.sv.count", "fb.sv.e0_at", "fb.sv.e0_len", "fb.sv.e1_at", "fb.sv.e1_len", "fb.sv.e7_at", "fb.sv.e7_off", "fb.sv.rb", "fb.sv.stride"},
         why="**去掉「相对 → 绝对」这一步**：vtable 里存的是相对偏移，直接返回它 ⇒ "
             "所有字段位置整体前移一个 table 长度 ⇒ 嵌套寻址全错 ⇒ "
             "字段名/type_type/槽位置一起红。",
@@ -67,7 +67,7 @@ INJECTS = [
         name="vtable-plus-soffset",
         old="    let vt: I32 = table - soff",
         new="    let vt: I32 = table + soff",
-        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.vtable", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt"},
+        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.vtable", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt", "fb.sv.bpos", "fb.sv.count", "fb.sv.e0_at", "fb.sv.e0_len", "fb.sv.e1_at", "fb.sv.e1_len", "fb.sv.e7_at", "fb.sv.e7_off", "fb.sv.rb", "fb.sv.stride"},
         why="**vtable 寻址方向取反**（`table - soff` → `table + soff`）。"
             "这是 vtable 寻址的核心一步，取反后 vtable 完全错位 ⇒ 大面积红。",
     ),
@@ -75,7 +75,7 @@ INJECTS = [
         name="u32-be",
         old="    return (ptr_read_u8(p) as I32) | ((ptr_read_u8(ptr_add(p, 1)) as I32) << 8) | ((ptr_read_u8(ptr_add(p, 2)) as I32) << 16) | ((ptr_read_u8(ptr_add(p, 3)) as I32) << 24)",
         new="    return ((ptr_read_u8(p) as I32) << 24) | ((ptr_read_u8(ptr_add(p, 1)) as I32) << 16) | ((ptr_read_u8(ptr_add(p, 2)) as I32) << 8) | (ptr_read_u8(ptr_add(p, 3)) as I32)",
-        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.root", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.basic.vtable", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt"},
+        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.root", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.basic.vtable", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt", "fb.sv.bpos", "fb.sv.count", "fb.sv.e0_at", "fb.sv.e0_len", "fb.sv.e1_at", "fb.sv.e1_len", "fb.sv.e7_at", "fb.sv.e7_off", "fb.sv.rb", "fb.sv.stride"},
         why="**小端改大端**（FlatBuffers 默认小端）⇒ 所有 uoffset/长度都读错 ⇒ 大面积红。"
             "本仓 §113 记过「多字节字段用小端写」那族 bug，这里是它的**读侧孪生**。",
     ),
@@ -83,7 +83,7 @@ INJECTS = [
         name="u16-be",
         old="fn fb_u16(b: Ptr, n: I32, off: I32) -> I32:\n    when b == null: return 0\n    when off < 0 || off + 2 > n: return 0\n    let p: Ptr = ptr_add(b, off as I32)\n    return (ptr_read_u8(p) as I32) | ((ptr_read_u8(ptr_add(p, 1)) as I32) << 8)",
         new="fn fb_u16(b: Ptr, n: I32, off: I32) -> I32:\n    when b == null: return 0\n    when off < 0 || off + 2 > n: return 0\n    let p: Ptr = ptr_add(b, off as I32)\n    return ((ptr_read_u8(p) as I32) << 8) | (ptr_read_u8(ptr_add(p, 1)) as I32)",
-        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt"},
+        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt", "fb.sv.bpos", "fb.sv.count", "fb.sv.e0_at", "fb.sv.e0_len", "fb.sv.e1_at", "fb.sv.e1_len", "fb.sv.e7_at", "fb.sv.e7_off", "fb.sv.rb", "fb.sv.stride"},
         why="**vtable 的 u16 改大端读** ⇒ vtable_bytes/槽值全错。"
             "`fb.basic.tt4` 在红集里：槽相对值变大端后是几千，位置越界 ⇒ `fb_read_u8` 回 0。"
             "**注**：首轮 learn 实测这一格是绿的、后续**连续三次复测都是红的** ⇒ "
@@ -93,7 +93,7 @@ INJECTS = [
         name="root-no-plus",
         old="    let t: I32 = u",
         new="    let t: I32 = u + 4",
-        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.root", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.basic.vtable", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt"},
+        expect_red={"fb.basic.f0", "fb.basic.f1", "fb.basic.f2", "fb.basic.f9_oob", "fb.basic.name0", "fb.basic.name1", "fb.basic.name2", "fb.basic.name3", "fb.basic.name4", "fb.basic.nfield", "fb.basic.nul0", "fb.basic.nul3", "fb.basic.root", "fb.basic.table_bytes", "fb.basic.tt0", "fb.basic.tt2", "fb.basic.tt3", "fb.basic.tt4", "fb.basic.vtable", "fb.basic.vtable_bytes", "fb.list.name", "fb.list.nfield", "fb.list.tt", "fb.nonnull.name", "fb.nonnull.nfield", "fb.nonnull.tt", "fb.struct.name", "fb.struct.nfield", "fb.struct.tt", "fb.sv.bpos", "fb.sv.count", "fb.sv.e0_at", "fb.sv.e0_len", "fb.sv.e1_at", "fb.sv.e1_len", "fb.sv.e7_at", "fb.sv.e7_off", "fb.sv.rb", "fb.sv.stride"},
         why="**root uoffset 多加了 4**（root 之后紧跟的是 soffset，不该跳）⇒ root 定位错 ⇒ 大面积红。",
     ),
     dict(
@@ -117,8 +117,8 @@ INJECTS = [
     ),
     dict(
         name="vector-count-plus1",
-        old="    let cnt: I32 = fb_u32(b, n, vp)",
-        new="    let cnt: I32 = fb_u32(b, n, vp) + 1",
+        old="fn fb_vector(b: Ptr, n: I32, at: I32, cnt_out: Ptr) -> I32:\n    when b == null: return -1\n    let vp: I32 = fb_indirect(b, n, at)\n    when vp < 0: return -1\n    let cnt: I32 = fb_u32(b, n, vp)",
+        new="fn fb_vector(b: Ptr, n: I32, at: I32, cnt_out: Ptr) -> I32:\n    when b == null: return -1\n    let vp: I32 = fb_indirect(b, n, at)\n    when vp < 0: return -1\n    let cnt: I32 = fb_u32(b, n, vp) + 1",
         expect_red={"fb.basic.nfield", "fb.list.nfield", "fb.nonnull.nfield", "fb.struct.nfield"},
         why="**向量元素个数多算 1** ⇒ 多读一个不存在的元素 ⇒ 四张夹具的字段数判线同红。"
             "**只有 nfield 红、字段名不红** —— 多读的那个元素 `fb_indirect` 失败返回 -1，"
@@ -161,6 +161,30 @@ INJECTS = [
         why="**堆副本少拷最后一个字节** ⇒ NUL 落在倒数第二个位置 ⇒ 字段名少最后一字 ⇒ 字段名判线红。"
             "（第一版试过「不写 NUL 终止」，实测**零红**：`ptr_alloc` 的内存里本来就有 0，"
             "恰好充当了终止符 —— 又一个「注入落在判据看不见的地方」的实例。）",
+    ),
+    dict(
+        name="structvec-as-uoffset",
+        old="fn fb_vector_struct(b: Ptr, n: I32, at: I32, w: I32, idx: I32) -> I32:\n    when b == null: return -1\n    when w <= 0 || idx < 0: return -1\n    let vp: I32 = fb_indirect(b, n, at)",
+        new="fn fb_vector_struct(b: Ptr, n: I32, at: I32, w: I32, idx: I32) -> I32:\n    when b == null: return -1\n    when w <= 0 || idx < 0: return -1\n    let vp: I32 = at",
+        expect_red={"fb.sv.e0_at", "fb.sv.e0_off", "fb.sv.e1_at", "fb.sv.e1_len", "fb.sv.e7_at", "fb.sv.oob_idx"},
+        why="**struct 向量不再经 uoffset 解引用**（把元素当 uoffset 逐个解）⇒ "
+            "元素位置整体错位 ⇒ sv.* 八条判线红。这是 Arrow 当初踩的那条路。",
+    ),
+    dict(
+        name="structvec-stride-4",
+        old="    let e: I32 = vp + 4 + idx * w",
+        new="    let e: I32 = vp + 4 + idx * 4",
+        expect_red={"fb.sv.e1_at", "fb.sv.e1_len", "fb.sv.e7_at", "fb.sv.e7_off", "fb.sv.stride"},
+        why="**元素步长按 4（变长向量的步长）而非 16** ⇒ 第 2 个及以后的元素全部错位 ⇒ "
+            "sv.e1/e7 与 stride 三条红。**stride 那条判据正是为钉住步长而加的。**",
+    ),
+    dict(
+        name="structvec-no-oob-check",
+        old="    when idx >= cnt: return -1",
+        new="    when idx >= cnt + 1000: return -1",
+        expect_red={"fb.sv.oob_idx"},
+        why="**去掉越界检查** ⇒ 读越界索引时不再回 -1 ⇒ **精确只红 `fb.sv.oob_idx` 一条**。"
+            "这与 `field-ignore-vtable-len` 同族：一条守卫对应一条判据，多余判据不受影响。",
     ),
 ]
 
