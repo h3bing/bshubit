@@ -28,7 +28,7 @@ set -u
 
 cd "$(dirname "$0")/.." || exit 1
 
-# 默认六道：都是「自判红绿且相对快」的。
+# 默认七道：都是「自判红绿且相对快」的。
 GATES=(
   "scan.sh:文件静态扫描"
   "bshost_fixed_point.sh:自举定点"
@@ -36,6 +36,7 @@ GATES=(
   "parser_cross.sh:语法交叉"
   "sema_cross.sh:语义交叉"
   "bshost_failmodes.sh:失败路径"
+  "l123_consumers.sh:L1-L3 消费者"
 )
 
 # `--full` 加三道**全语料级**差分门禁（codegen / bshost 主力 / 编译管道）。
