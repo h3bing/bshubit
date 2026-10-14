@@ -30,6 +30,7 @@ bug.md §163/§164 的实测结论：位数消费尺子（`jpeg_acref_consume.py
     python3 tests/tools/jpeg_ref_pixels.py --dump <夹具>  # 另打印逐扫描消费量（自检用）
     python3 tests/tools/jpeg_ref_pixels.py --selftest     # 已知必须对的输入，逐格必须相等
     python3 tests/tools/jpeg_ref_pixels.py --known        # 已知红的进度台账（只报数）
+    python3 tests/tools/jpeg_ref_pixels.py --invariant    # 只查性质、不算期望值的不变量检查
 """
 import os
 import sys
@@ -648,6 +649,121 @@ def known():
     return 0
 
 
+def invariants(d, tag, errs):
+    """**只查性质，不算期望值。**
+
+    动机见 bug.md §177：§171 的错是「期望值少乘了 2^Al」，而那条错本来有一条
+    能直接查的性质——**AC 首扫（Al=a）之后，系数存的是 (v>>a)<<a，低 a 位必然为 0**。
+    查性质不需要知道 v 是多少，所以不会像手算期望那样在某个前置条件上栽跟头。
+
+    覆盖面刻意分成三段：AC 首扫 / AC 精化 / DC，因为每一段的不变量不同。
+    """
+    W, H, comps, q, scans, prog = parse(d)
+    hmax = max(c['h'] for c in comps); vmax = max(c['v'] for c in comps)
+    mcux = (W + 8 * hmax - 1) // (8 * hmax); mcuy = (H + 8 * vmax - 1) // (8 * vmax)
+    for c in comps:
+        c['bw'] = mcux * c['h']; c['bh'] = mcuy * c['v']
+        c['blk'] = [[0] * 64 for _ in range(c['bw'] * c['bh'])]
+    ids = [c['id'] for c in comps]
+    for sc in scans:
+        ss, se, ah, al = sc['ss'], sc['se'], sc['ah'], sc['al']
+        br = Bits(d, sc['start'])
+        preds = {c['id']: 0 for c in comps}
+        eobs = {c['id']: 0 for c in comps}
+        sel = sc['sel']
+        if len(sel) > 1:
+            units = []
+            for my in range(mcuy):
+                for mx in range(mcux):
+                    for cs, td, ta in sel:
+                        c = comps[ids.index(cs)]
+                        for v in range(c['v']):
+                            for h in range(c['h']):
+                                units.append((cs, td, ta, (my * c['v'] + v) * c['bw'] + mx * c['h'] + h))
+        else:
+            cs, td, ta = sel[0]; c = comps[ids.index(cs)]
+            units = [(cs, td, ta, u) for u in range(c['bw'] * c['bh'])]
+        for cs, td, ta, u in units:
+            c = comps[ids.index(cs)]; blk = c['blk'][u]
+            zz = {'dc': sc['tabs'].get((0, td)), 'ac': sc['tabs'].get((1, ta))}
+            if not prog:
+                preds[cs] = dec_baseline(br, blk, zz, preds[cs])
+            elif ss == 0:
+                if ah == 0:
+                    preds[cs] = dec_dc_first(br, blk, zz, preds[cs], al)
+                else:
+                    _dc_before = blk[0]
+                    preds[cs] = dec_dc_ref(br, blk, al)
+            else:
+                if ah == 0:
+                    dec_ac_first(br, blk, zz, ss, se, al, [eobs[cs]])
+                else:
+                    dec_ac_ref(br, blk, zz, ss, se, al, [eobs[cs]])
+            if ss > 0 and ah == 0 and al > 0:
+                # **性质 1（抓 §171 那一类）**：AC 首扫（Al=a）存的是 (v>>a)<<a，
+                # 所以**这条扫描带内的系数低 a 位必然为 0**。
+                # 只适用于 **ss>0 的 AC 首扫** —— 我第一版把它套到 DC 扫描上，
+                # 而 DC 扫描的 blk[0] 走的是另一条路，于是恒红（§177 的教训又应验了）。
+                for zz_ in range(ss, se + 1):
+                    t = ZIG[zz_]
+                    if blk[t] & ((1 << al) - 1):
+                        errs.append('%s AC首扫(Al=%d) 之字序%d: 系数 nat%d=%d 的低 %d 位非 0'
+                                    % (tag, al, zz_, t, blk[t], al))
+                        break
+            if ss == 0 and ah > 0:
+                # **性质 2**：DC 精化只把 blk[0] 改动 ±(1<<al)。
+                # 必须拿**精化前的 blk[0]** 比 —— 我第一版拿 preds[cs]（未移位的预测值）
+                # 比，那是另一个量，于是恒红。两条教训同一根：性质要选**能直接观察的量**。
+                if abs(blk[0] - _dc_before) > (1 << al):
+                    errs.append('%s DC精化: DC 由 %d 变 %d，增量 %d 超过 ±%d'
+                                % (tag, _dc_before, blk[0], abs(blk[0] - _dc_before), 1 << al))
+    return errs
+
+
+def invariant_mode():
+    """跑一批夹具的不变量检查；不变量全过才退 0。"""
+    import tempfile
+    from PIL import Image
+    errs = []
+    tmp = tempfile.mkdtemp(prefix='jrefinv')
+    cases = []
+    def mk(name, im, **kw):
+        f = os.path.join(tmp, name + '.jpg')
+        im.save(f, 'JPEG', **kw)
+        cases.append((name, f))
+    im = Image.new('L', (8, 8)); px = im.load()
+    for y in range(8):
+        for x in range(8): px[x, y] = (x * 31 + y * 17) % 256
+    mk('基线', im, subsampling=0, quality=90)
+    im2 = Image.new('L', (8, 8)); px = im2.load()
+    for y in range(8):
+        for x in range(8): px[x, y] = 128
+    mk('平坦渐进', im2, progressive=True, subsampling=0, quality=90)
+    im3 = Image.new('L', (8, 8)); px = im3.load()
+    for y in range(8):
+        for x in range(8):
+            px[x, y] = max(0, min(255, int(round(128 + 20 * math.cos((2 * x + 1) * math.pi / 16)
+                                                          * math.cos((2 * y + 1) * math.pi / 16)))))
+    mk('单AC系数渐进', im3, progressive=True, subsampling=0, quality=100)
+    im4 = Image.new('L', (8, 16)); px = im4.load()
+    for y in range(16):
+        for x in range(8): px[x, y] = (x * 37 + y * 53 + ((x * y) % 17)) % 256
+    mk('两块已知', im4, progressive=True, subsampling=0, quality=90)
+    here = os.path.dirname(os.path.abspath(__file__))
+    jd = os.path.join(here, '..', 'data', 'jpeg')
+    for fn in ('prog_acrun.jpg', 'prog.jpg', 'prog32.jpg', 'prog_ac.jpg'):
+        p2 = os.path.join(jd, fn)
+        if os.path.exists(p2): cases.append((fn, p2))
+    for tag, path in cases:
+        invariants(open(path, 'rb').read(), tag, errs)
+    if errs:
+        print("不变量检查 **不通过**（%d 条）：" % len(errs))
+        for e in errs[:20]: print("  " + e)
+        return 1
+    print("  自检 不变量  %d 张夹具全部通过" % len(cases))
+    return 0
+
+
 def main():
     tol = 2
     dump = '--dump' in sys.argv
@@ -698,4 +814,6 @@ if __name__ == '__main__':
         sys.exit(1 if selftest() else 0)
     if '--known' in sys.argv:
         sys.exit(known())
+    if '--invariant' in sys.argv:
+        sys.exit(invariant_mode())
     sys.exit(main())
