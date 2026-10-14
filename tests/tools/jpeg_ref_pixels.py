@@ -353,7 +353,7 @@ def dec_ac_first(br, blk, zz, ss, se, al, eob):
         r, s = rs >> 4, rs & 15
         if s == 0:
             if r != 15:
-                eob[0] = (1 << r) - 1 if OPT['eob_minus1'] else (1 << r)
+                eob[0] = (1 << r) + (br.bits(r) if r else 0) if OPT['eob_spec'] else (1 << r) - 1
                 return True
             k += 16
             continue
@@ -365,7 +365,7 @@ def dec_ac_first(br, blk, zz, ss, se, al, eob):
     return True
 
 
-OPT = {'zrl_write': 0, 'eob_minus1': 1, 'newmode': 'n'}   # 变体搜索的三个自由度
+OPT = {'zrl_write': 0, 'eob_spec': 0, 'newmode': 'n'}   # 变体搜索的三个自由度
 
 
 def dec_ac_ref(br, blk, zz, ss, se, al, eob):
@@ -392,7 +392,18 @@ def dec_ac_ref(br, blk, zz, ss, se, al, eob):
             return False
         r, s = rs >> 4, rs & 15
         if s == 0 and r != 15:
-            eob[0] = (1 << r) - 1 if OPT['eob_minus1'] else (1 << r)
+            # 规范 F.2.3.3 原文：`EOBRUN = 1 << r; if (r) EOBRUN += get_bits(r);`
+            # 两处都要照抄：① r>=1 时**还要读 r 个附加位**（我先前一个都没读 ⇒
+            # 每遇一次 r>=1 的 EOBn 就整段错位）；② **没有 -1** ——
+            # 块首是 `if (EOBRUN > 0) { EOBRUN--; …校正位…; return; }`，
+            # 所以 EOBRUN=1<<0=1 意味着**下一个块还要走一遍校正位**，
+            # 而写 (1<<0)-1=0 会**一个块都不跳**，正好差一块。
+            # 两版可切（§174）：'spec' 照规范（1<<r 再加 r 个附加位），
+            # 'minus1' 是本仓原写法（(1<<r)-1，不读附加位）。**由判据选，不由我拍板**。
+            if OPT['eob_spec']:
+                eob[0] = (1 << r) + (br.bits(r) if r else 0)
+            else:
+                eob[0] = (1 << r) - 1
             return True
         # s 可能是 0（ZRL，r==15）：走 15 个零，不写新系数
         need = r
