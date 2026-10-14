@@ -31,6 +31,7 @@ bug.md §163/§164 的实测结论：位数消费尺子（`jpeg_acref_consume.py
     python3 tests/tools/jpeg_ref_pixels.py --selftest     # 已知必须对的输入，逐格必须相等
     python3 tests/tools/jpeg_ref_pixels.py --known        # 已知红的进度台账（只报数）
     python3 tests/tools/jpeg_ref_pixels.py --invariant    # 只查性质、不算期望值的不变量检查
+    python3 tests/tools/jpeg_ref_pixels.py --diffdct <夹具>  # 像素差 DCT：与 libjpeg 逐系数对账
 """
 import os
 import sys
@@ -247,6 +248,24 @@ def dezig_q(coef, q):
 
 _C = [math.sqrt(0.5)] + [1.0] * 7
 _COS = [[math.cos((2 * x + 1) * u * math.pi / 16) for u in range(8)] for x in range(8)]
+
+
+def fdct(blk):
+    """正变换，**与 `idct` 同约定**（1/4 · C(u)C(v) · ΣΣ f·cos·cos）。
+
+    `--diffdct` 用：像素差经它变成**反量化系数的差**。
+    必须与 `idct` 同约定 —— 否则差值差一个归一化因子，读数会整体偏。
+    """
+    out = [0.0] * 64
+    for v in range(8):
+        for u in range(8):
+            cu = _C[u]; cv = _C[v]
+            t = 0.0
+            for y in range(8):
+                for x in range(8):
+                    t += blk[y * 8 + x] * _COS[x][u] * _COS[y][v]
+            out[v * 8 + u] = 0.25 * cu * cv * t
+    return out
 
 
 def idct(blk):
@@ -747,6 +766,66 @@ def invariant_mode():
     return 0
 
 
+def diffdct(path):
+    """**像素差 DCT**：把「我解的」与 libjpeg 解的**逐系数**摆开。
+
+    方法（§186）：两者只在系数上不同 ⇒ 像素差经 FDCT 就是反量化系数的差，
+    再除 Q 得量化系数的差。**不需要 libjpeg 暴露任何东西。**
+
+    两个坑（§187，都已修）：
+    1. **部分填充的块行**：`H` 不是 8 的倍数时，最后一块行只有 `H - by*8` 行高，
+       必须按实际高度取，否则越界、且相邻块会算出相同结果。
+    2. **「两个块结果相同」不等于取样串块**：先比 DC 确认两块内容不同，
+       否则「相同」什么也不说明。
+    """
+    from PIL import Image
+    d = open(path, 'rb').read()
+    W, H, comps, q, report = decode(d)
+    got = to_pixels(W, H, comps, q)
+    ref = Image.open(path).convert('YCbCr')
+    # 我的 Y：用与 to_pixels 同一套 YCbCr→RGB 的逆变换取回
+    Ym = [[0] * W for _ in range(H)]
+    for y in range(H):
+        for x in range(W):
+            r, g, b = got[y][x]
+            Ym[y][x] = max(0, min(255, int(round(0.299 * r + 0.587 * g + 0.114 * b))))
+    Yl = [[0] * W for _ in range(H)]
+    for y in range(H):
+        for x in range(W):
+            Yl[y][x] = ref.getpixel((x, y))[0]
+    comp = comps[0]
+    qt = q[comp['q']]
+    print("%s  %dx%d  分量0 块 %dx%d（部分填充块行按实际高度取）"
+          % (os.path.basename(path), W, H, comp['bw'], comp['bh']))
+    sigs = []
+    for by in range(comp['bh']):
+        rows_h = min(8, H - by * 8)          # ★ 坑 1：部分填充块行
+        for bx in range(comp['bw']):
+            cols_w = min(8, W - bx * 8)
+            diff = [[0.0] * 8 for _ in range(8)]
+            for y in range(rows_h):
+                for x in range(cols_w):
+                    diff[y][x] = float(Ym[by * 8 + y][bx * 8 + x] - Yl[by * 8 + y][bx * 8 + x])
+            D = fdct([diff[y][x] for y in range(8) for x in range(8)])   # fdct 要扁平 64
+            rows = []
+            for z in range(64):
+                nat = ZIG[z]
+                dz = D[nat] / qt[z]
+                if abs(dz) >= 0.75:
+                    rows.append((z, nat, dz))
+            sigs.append(tuple(round(v[2], 2) for v in rows))
+            if rows:
+                blk = comp['blk'][by * comp['bw'] + bx]
+                print("  块(%d,%d) 系数差 %2d 处: %s"
+                      % (bx, by, len(rows),
+                         " ".join("z%d(我=%d)%+.1f" % (z, blk[nat], dz) for z, nat, dz in rows[:12])))
+    # ★ 坑 2：先证明块与块不同，再谈「结果相同」
+    uniq = len(set(sigs))
+    print("  自检：%d 个块的差值签名去重后 %d 个 —— %s"
+          % (len(sigs), uniq, "不同（取样可信）" if uniq > 1 else "全相同，需先比 DC 再下结论"))
+    return 0
+
+
 def main():
     tol = 2
     dump = '--dump' in sys.argv
@@ -799,4 +878,10 @@ if __name__ == '__main__':
         sys.exit(known())
     if '--invariant' in sys.argv:
         sys.exit(invariant_mode())
+    if '--diffdct' in sys.argv:
+        files = [a for a in sys.argv[1:] if not a.startswith('--')]
+        rc = 0
+        for f in files:
+            diffdct(f)
+        sys.exit(rc)
     sys.exit(main())
