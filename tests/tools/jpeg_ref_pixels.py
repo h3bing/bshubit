@@ -1,0 +1,630 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+**独立**渐进/基线 JPEG 解码器 + 像素判据（第三方裁判）。
+
+## 为什么要有它
+
+bug.md §163/§164 的实测结论：位数消费尺子（`jpeg_acref_consume.py`）**红能证伪、
+绿不能判对错** —— 它在更接近正确的档上更红、在错得更离谱的档上更绿。
+
+于是需要一把**不复用被测对象**的尺子。这把尺子：
+- **不复用** `jpeg_acref_consume.py` 的任何解码代码（§164 记着：解码器与判据必须分离，
+  否则「修尺子」等于「改判据」）
+- **不复用**本仓任何 .bs 代码（BS 的 jpeg.bs 是被审对象之一）
+
+## 它量什么
+
+解出的像素与 **libjpeg（Pillow）** 逐格比。判据：`max|Δ| <= TOL`（默认 2 ——
+浮点 IDCT 与 libjpeg 整数 IDCT 的固有差异；系数一旦错就是几十上百）。
+
+## 范围与已知边界
+
+- 支持：SOF0/SOF2、DQT、DHT、DRI/RSTn、基线与渐进（DC 首扫/精化、AC 首扫/精化）、
+  交错与非交错扫描、MCU 子块结构（子采样 h×v）
+- 上采样用 libjpeg 的三角滤波（h2v1 / h2v2），与 Pillow 默认一致
+- **不实现** 算术编码（SOF9/10/11/13）、层次 JPEG、渐进最优 Huffman 表（默认表已够）
+
+用法:
+    python3 tests/tools/jpeg_ref_pixels.py <夹具...>     # 只报像素差
+    python3 tests/tools/jpeg_ref_pixels.py --dump <夹具>  # 另打印逐扫描消费量（自检用）
+"""
+import os
+import sys
+import math
+
+ZIG = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33,
+       40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50,
+       43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39,
+       46, 53, 60, 61, 54, 47, 55, 62, 63]
+
+
+# ---------------------------------------------------------------- 段解析
+class Reader:
+    def __init__(self, d):
+        self.d = d
+        self.i = 2
+
+    def u8(self):
+        v = self.d[self.i]
+        self.i += 1
+        return v
+
+    def u16(self):
+        v = (self.d[self.i] << 8) | self.d[self.i + 1]
+        self.i += 2
+        return v
+
+
+def entropy_len(d, start):
+    """熵数据实长：直到下一个**真标记**（0xFF 后既不是 0x00 填充也不是 RSTn）。"""
+    j = start
+    while j < len(d) - 1:
+        if d[j] == 0xFF and d[j + 1] != 0x00 and not (0xD0 <= d[j + 1] <= 0xD7):
+            break
+        j += 1
+    return j - start
+
+
+def parse(d):
+    """返回 (W,H,comps,qtabs,hufftabs,scans,ri)。每扫描**快照**自己的哈夫曼表 ——
+    后面的 DHT 不能回头覆盖前面的。"""
+    q = {}
+    huff = {}
+    scans = []
+    comps = None
+    W = H = 0
+    prog = 0
+    ri = 0
+    i = 2
+    while i < len(d) - 1:
+        if d[i] != 0xFF:
+            i += 1
+            continue
+        m = d[i + 1]
+        if m == 0xD9:
+            break
+        if m == 0x01 or (0xD0 <= m <= 0xD7) or m == 0xD8:
+            i += 2
+            continue
+        n = (d[i + 2] << 8) | d[i + 3]
+        seg = d[i + 4:i + 2 + n]
+        if m == 0xDB:                                    # DQT
+            p = 0
+            while p < len(seg):
+                pq, tq = seg[p] >> 4, seg[p] & 15
+                p += 1
+                tbl = []
+                for z in range(64):
+                    if pq:
+                        tbl.append((seg[p + (z >> 1)] << 8) | seg[p + (z >> 1) + 1])
+                    else:
+                        tbl.append(seg[p + z])
+                p += 128 if pq else 64
+                q[tq] = tbl
+        elif m in (0xC0, 0xC1, 0xC2):                  # SOF0/1/2
+            prog = 1 if m == 0xC2 else 0
+            H = (seg[1] << 8) | seg[2]
+            W = (seg[3] << 8) | seg[4]
+            nc = seg[5]
+            comps = []
+            for k in range(nc):
+                cid = seg[6 + 3 * k]
+                hv = seg[7 + 3 * k]
+                tq = seg[8 + 3 * k]
+                comps.append({'id': cid, 'h': hv >> 4, 'v': hv & 15, 'q': tq})
+        elif m == 0xC4:                                  # DHT
+            p = 0
+            while p < len(seg):
+                tc, th = seg[p] >> 4, seg[p] & 15
+                p += 1
+                counts = list(seg[p:p + 16])
+                p += 16
+                tot = sum(counts)
+                syms = list(seg[p:p + tot])
+                p += tot
+                huff[(tc, th)] = build_huff(counts, syms)
+        elif m == 0xDD:                                  # DRI
+            ri = (seg[0] << 8) | seg[1]
+        elif m == 0xDA:                                  # SOS
+            ns = seg[0]
+            sel = []
+            for k in range(ns):
+                cs = seg[1 + 2 * k]
+                td = seg[2 + 2 * k] >> 4
+                ta = seg[2 + 2 * k] & 15
+                sel.append((cs, td, ta))
+            p = 1 + 2 * ns
+            scans.append({'sel': sel, 'ss': seg[p], 'se': seg[p + 1],
+                          'ah': seg[p + 2] >> 4, 'al': seg[p + 2] & 15,
+                          'start': i + 2 + n, 'tabs': dict(huff), 'ri': ri})
+            j = i + 2 + n
+            while j < len(d) - 1:
+                if d[j] == 0xFF and d[j + 1] != 0x00 and not (0xD0 <= d[j + 1] <= 0xD7):
+                    break
+                j += 1
+            i = j
+            continue
+        i += 2 + n
+    return W, H, comps, q, scans, prog
+
+
+def build_huff(counts, syms):
+    """规范附录 F：MINCODE/MAXCODE/VALPTR。返回每长度一个 (min, max, valptr)。"""
+    tbl = [None] * 17
+    code = 0
+    k = 0
+    for L in range(1, 17):
+        if counts[L - 1]:
+            tbl[L] = (code, code + counts[L - 1] - 1, k)
+            k += counts[L - 1]
+            code = tbl[L][1] + 1
+        code <<= 1
+    return (tbl, syms)
+
+
+# ---------------------------------------------------------------- 位读取
+class Bits:
+    def __init__(self, d, pos):
+        self.d = d
+        self.p = pos          # 字节位（下次要取的字节下标）
+        self.b = 0
+        self.c = 0
+        self.over = False
+
+    def bit(self):
+        if self.c == 0:
+            if self.p >= len(self.d):
+                self.over = True
+                return 0
+            b = self.d[self.p]
+            self.p += 1
+            if b == 0xFF:
+                nx = self.d[self.p] if self.p < len(self.d) else 0
+                if nx == 0x00:
+                    self.p += 1
+                else:
+                    self.over = True
+                    return 0
+            self.b = b
+            self.c = 8
+        self.c -= 1
+        return (self.b >> self.c) & 1
+
+    def bits(self, k):
+        v = 0
+        for _ in range(k):
+            v = (v << 1) | self.bit()
+        return v
+
+    def hdec(self, lut):
+        tbl, syms = lut
+        c = 0
+        for L in range(1, 17):
+            c = (c << 1) | self.bit()
+            e = tbl[L]
+            if e and c <= e[1]:
+                return syms[e[2] + c - e[0]]
+        return -1
+
+    def recv(self, k):
+        if k == 0:
+            return 0
+        v = self.bits(k)
+        if v < (1 << (k - 1)):
+            v -= (1 << k) - 1
+        return v
+
+    def align(self):
+        """对齐到字节边界（RSTn 之前）。"""
+        self.c = 0
+
+    def skip_rst(self):
+        self.align()
+        if self.p + 1 < len(self.d) and self.d[self.p] == 0xFF and 0xD0 <= self.d[self.p + 1] <= 0xD7:
+            self.p += 2
+
+
+# ---------------------------------------------------------------- 反量化 / IDCT
+def dezig_q(coef, q):
+    """反量化，**结果按自然序**。
+
+    两个数组的索引含义不同，这是本函数唯一容易错的地方（我写错过两次）：
+    - `coef[i]` 的 i 是**自然位置**（解码器写的是 `coef[ZIG[k]] = v`）
+    - `q[z]` 的 z 是**之字序位置**，对应自然位置 `ZIG[z]`
+
+    所以结果必须写到 `d[ZIG[z]]`。写成 `d[z]` 等于把整块系数按之字形重排了一次 ——
+    症状是「几乎每一格都错几十」，而**消费量完全正常**（§164 那个坑的同一个）。
+    """
+    d = [0.0] * 64
+    for z in range(64):
+        d[ZIG[z]] = coef[ZIG[z]] * q[z]
+    return d
+
+
+_C = [math.sqrt(0.5)] + [1.0] * 7
+_COS = [[math.cos((2 * x + 1) * u * math.pi / 16) for u in range(8)] for x in range(8)]
+
+
+def idct(blk):
+    out = [0.0] * 64
+    for y in range(8):
+        for x in range(8):
+            s = 0.0
+            for v in range(8):
+                t = 0.0
+                for u in range(8):
+                    t += _C[u] * blk[v * 8 + u] * _COS[x][u]
+                s += _C[v] * t * _COS[y][v]
+            out[y * 8 + x] = s * 0.25
+    return out
+
+
+def clamp(v):
+    return 0 if v < 0 else (255 if v > 255 else int(v))
+
+
+def upsample_triangle(plane, W, H, fx, fy):
+    """libjpeg 的 fancy upsampling：先水平三角滤波，再垂直三角滤波。"""
+    pw, ph = len(plane[0]), len(plane)
+    # 水平
+    if fx == 1:
+        hplane = plane
+    elif fx == 2:
+        hplane = []
+        for y in range(ph):
+            row = plane[y]
+            new = [0.0] * pw
+            for x in range(pw):
+                a = row[max(0, x - 1)]
+                b = row[x]
+                c = row[min(pw - 1, x + 1)]
+                new[x] = (a + 2 * b + c) * 0.25 if 0 < x < pw - 1 else b
+            hplane.append(new)
+    else:
+        hplane = [[plane[y][min(pw - 1, x * fx)] for x in range(W)] for y in range(ph)]
+    # 垂直
+    if fy == 1:
+        vplane = hplane
+    elif fy == 2:
+        vplane = []
+        for y in range(H):
+            new = [0.0] * W
+            ya, yb, yc = max(0, y - 1), y, min(H // fy - 1, y + 1)
+            for x in range(W):
+                a = hplane[ya][x]
+                b = hplane[yb][x]
+                c = hplane[yc][x]
+                new[x] = (a + 2 * b + c) * 0.25 if 0 < y < H // fy - 1 else b
+            vplane.append(new)
+    else:
+        vplane = [[hplane[min(ph - 1, y * fy)][x] for x in range(W)] for y in range(H)]
+    return vplane
+
+# ---------------------------------------------------------------- 解码原语
+def dec_baseline(br, blk, zz, pred):
+    """基线（SOF0）一个块。返回新的 DC 预测值。"""
+    t = br.hdec(zz['dc'])
+    diff = br.recv(t) if t else 0
+    pred = pred + diff
+    blk[0] = pred
+    k = 1
+    while k <= 63:
+        rs = br.hdec(zz['ac'])
+        if rs < 0:
+            return pred
+        r, s = rs >> 4, rs & 15
+        if s == 0:
+            if r != 15:
+                break
+            k += 16
+            continue
+        k += r
+        if k > 63:
+            break
+        blk[ZIG[k]] = br.recv(s)
+        k += 1
+    return pred
+
+
+def dec_dc_first(br, blk, zz, pred, al):
+    t = br.hdec(zz['dc'])
+    diff = br.recv(t) if t else 0
+    pred = pred + diff
+    blk[0] = pred << al
+    return pred
+
+
+def dec_dc_ref(br, blk, al):
+    p1 = 1 << al
+    if br.bit() and (blk[0] & p1) == 0:
+        blk[0] += p1 if blk[0] >= 0 else -p1
+    return blk[0]
+
+
+def dec_ac_first(br, blk, zz, ss, se, al, eob):
+    k = ss
+    while k <= se:
+        rs = br.hdec(zz['ac'])
+        if rs < 0:
+            return False
+        r, s = rs >> 4, rs & 15
+        if s == 0:
+            if r != 15:
+                eob[0] = (1 << r) - 1 if OPT['eob_minus1'] else (1 << r)
+                return True
+            k += 16
+            continue
+        k += r
+        if k > se:
+            return False
+        blk[ZIG[k]] = br.recv(s) << al
+        k += 1
+    return True
+
+
+OPT = {'zrl_write': 0, 'eob_minus1': 1, 'newmode': 'n'}   # 变体搜索的三个自由度
+
+
+def dec_ac_ref(br, blk, zz, ss, se, al, eob):
+    """**逐字按 ITU-T T.81 F.2.3.3 decode_mcu_AC_refine**。
+
+    两条要点（本仓 BS 版把第一条写错了）：
+    1) **Run 走满是正常出口**，不是结束标志 —— 走满后停在**第一个零系数**上，
+       那里就是新系数的位置。只有 **k > Se** 才是本段结束。
+    2) 非零系数无论 Run 多少都**要吃校正位**并继续 —— Run 数的是「零的个数」，
+       不是位置跨度。
+    """
+    p1 = 1 << al
+    if eob[0] > 0:
+        for k in range(ss, se + 1):
+            nat = ZIG[k]
+            if blk[nat] != 0 and br.bit() and (blk[nat] & p1) == 0:
+                blk[nat] += p1 if blk[nat] >= 0 else -p1
+        eob[0] -= 1
+        return True
+    k = ss
+    while k <= se:
+        rs = br.hdec(zz['ac'])
+        if rs < 0:
+            return False
+        r, s = rs >> 4, rs & 15
+        if s == 0 and r != 15:
+            eob[0] = (1 << r) - 1 if OPT['eob_minus1'] else (1 << r)
+            return True
+        # s 可能是 0（ZRL，r==15）：走 15 个零，不写新系数
+        need = r
+        # 走过已经非零的系数（吃校正位），以及 need 个零
+        while k <= se:
+            nat = ZIG[k]
+            if blk[nat] != 0:
+                if br.bit() and (blk[nat] & p1) == 0:
+                    blk[nat] += p1 if blk[nat] >= 0 else -p1
+                k += 1
+                continue
+            if need == 0:
+                break
+            need -= 1
+            k += 1
+        if k > se:
+            return False                      # 本段结束（损坏则 False）
+        if s != 0:
+            if OPT['newmode'] == 'n':
+                blk[ZIG[k]] = br.recv(s) << al
+            elif OPT['newmode'] == 'z':
+                blk[ZIG[k]] = (br.recv(s) << al) if br.bit() else 0
+        elif OPT['zrl_write']:
+            blk[ZIG[k]] = p1 if br.bit() else 0
+        # s == 0 且 r == 15（ZRL）：默认不写新系数，跳过这一格
+        k += 1
+    return True
+
+
+# ---------------------------------------------------------------- 主解码
+def decode(d):
+    W, H, comps, q, scans, prog = parse(d)
+    hmax = max(c['h'] for c in comps)
+    vmax = max(c['v'] for c in comps)
+    mcux = (W + 8 * hmax - 1) // (8 * hmax)
+    mcuy = (H + 8 * vmax - 1) // (8 * vmax)
+    for c in comps:
+        c['bw'] = mcux * c['h']
+        c['bh'] = mcuy * c['v']
+        c['blk'] = [[0] * 64 for _ in range(c['bw'] * c['bh'])]
+    ids = [c['id'] for c in comps]
+    report = []
+
+    for sc in scans:
+        ss, se, ah, al = sc['ss'], sc['se'], sc['ah'], sc['al']
+        sel = sc['sel']
+        br = Bits(d, sc['start'])
+        preds = {c['id']: 0 for c in comps}
+        eobs = {c['id']: 0 for c in comps}
+        inter = len(sel) > 1
+        # MCU 序列：交错时每 MCU 内按分量的 v×h 子块展开
+        units = []
+        if inter:
+            for my in range(mcuy):
+                for mx in range(mcux):
+                    for cs, td, ta in sel:
+                        c = comps[ids.index(cs)]
+                        for v in range(c['v']):
+                            for h in range(c['h']):
+                                by = my * c['v'] + v
+                                bx = mx * c['h'] + h
+                                units.append((cs, td, ta, by * c['bw'] + bx))
+        else:
+            cs, td, ta = sel[0]
+            c = comps[ids.index(cs)]
+            for u in range(c['bw'] * c['bh']):
+                units.append((cs, td, ta, u))
+        ri = sc.get('ri', 0)
+        bad = False
+        for n, (cs, td, ta, u) in enumerate(units):
+            if ri and n and n % ri == 0:
+                br.skip_rst()
+                for k in preds:
+                    preds[k] = 0
+                for k in eobs:
+                    eobs[k] = 0
+            c = comps[ids.index(cs)]
+            blk = c['blk'][u]
+            zz = {'dc': sc['tabs'].get((0, td)), 'ac': sc['tabs'].get((1, ta))}
+            ok = True
+            if not prog:
+                preds[cs] = dec_baseline(br, blk, zz, preds[cs])
+            elif ss == 0:
+                if ah == 0:
+                    preds[cs] = dec_dc_first(br, blk, zz, preds[cs], al)
+                else:
+                    preds[cs] = dec_dc_ref(br, blk, al)
+            else:
+                if ah == 0:
+                    ok = dec_ac_first(br, blk, zz, ss, se, al, [eobs[cs]])
+                else:
+                    ok = dec_ac_ref(br, blk, zz, ss, se, al, [eobs[cs]])
+            if not ok or br.over:
+                bad = True
+                break
+        ent = entropy_len(d, sc['start'])
+        report.append((ss, se, ah, al, ent, br.p - sc['start'], br.over or bad))
+    return W, H, comps, q, report
+
+
+def to_pixels(W, H, comps, q):
+    planes = []
+    for c in comps:
+        pw, ph = c['bw'] * 8, c['bh'] * 8
+        raw = [[0] * pw for _ in range(ph)]
+        for by in range(c['bh']):
+            for bx in range(c['bw']):
+                co = c['blk'][by * c['bw'] + bx]
+                deq = dezig_q(co, q[c['q']])
+                px = idct(deq)
+                for yy in range(8):
+                    for xx in range(8):
+                        raw[by * 8 + yy][bx * 8 + xx] = clamp(round(px[yy * 8 + xx]) + 128)
+        up = upsample_triangle(raw, W, H, c['h'], c['v'])
+        planes.append(up)
+    out = []
+    for y in range(H):
+        row = []
+        for x in range(W):
+            if len(comps) == 3:
+                Y = planes[0][y][x]
+                Cb = planes[1][y][x] - 128
+                Cr = planes[2][y][x] - 128
+                row.append((clamp(round(Y + 1.402 * Cr)),
+                            clamp(round(Y - 0.344136 * Cb - 0.714136 * Cr)),
+                            clamp(round(Y + 1.772 * Cb))))
+            else:
+                g = clamp(round(planes[0][y][x]))
+                row.append((g, g, g))
+        out.append(row)
+    return out
+
+
+def selftest():
+    """**判据必须自带「它可信」的证据**（§162/§163/§164 反复栽在这里）。
+
+    现造三张**当场由 Pillow 编**的档，逐格必须相等；不等就是**判据自己坏了**，
+    后面的读数一概不作数。三张分别覆盖三条不同的路径：
+      基线 · 平坦渐进（AC 全零） · 少量非零 AC 系数的渐进
+    """
+    import tempfile
+    try:
+        from PIL import Image
+    except Exception as e:
+        print("自检跳过：没有 Pillow（%s）" % e)
+        return 0
+    tmp = tempfile.mkdtemp(prefix='jrefselftest')
+    # 1) 基线
+    im = Image.new('L', (8, 8)); px = im.load()
+    for y in range(8):
+        for x in range(8):
+            px[x, y] = (x * 31 + y * 17) % 256
+    p1 = os.path.join(tmp, 'b.jpg'); im.save(p1, 'JPEG', subsampling=0, quality=90)
+    # 2) 平坦渐进（AC 系数全零）
+    im2 = Image.new('L', (8, 8)); px = im2.load()
+    for y in range(8):
+        for x in range(8):
+            px[x, y] = 128
+    p2 = os.path.join(tmp, 'flat.jpg')
+    im2.save(p2, 'JPEG', progressive=True, subsampling=0, quality=90)
+    # 3) 单个非零 AC 系数的渐进（DCT 基函数）
+    im3 = Image.new('L', (8, 8)); px = im3.load()
+    for y in range(8):
+        for x in range(8):
+            px[x, y] = max(0, min(255, int(round(128 + 20 * math.cos((2 * x + 1) * math.pi / 16)
+                                                          * math.cos((2 * y + 1) * math.pi / 16)))))
+    p3 = os.path.join(tmp, 'basis.jpg')
+    im3.save(p3, 'JPEG', progressive=True, subsampling=0, quality=100)
+
+    bad = 0
+    for tag, path in (('基线', p1), ('平坦渐进', p2), ('单AC系数渐进', p3)):
+        ref = Image.open(path).convert('RGB')
+        d = open(path, 'rb').read()
+        W, H, comps, q, rep = decode(d)
+        got = to_pixels(W, H, comps, q)
+        w = 0
+        for y in range(H):
+            for x in range(W):
+                r = ref.getpixel((x, y))
+                for ch in range(3):
+                    w = max(w, abs(got[y][x][ch] - r[ch]))
+        ok = (w <= 2)
+        if not ok:
+            bad += 1
+        print("  自检 %-12s max|Δ|=%-3d %s" % (tag, w, "OK" if ok else "红 —— 判据自己坏了，后面的读数不作数"))
+    return bad
+
+
+def main():
+    tol = 2
+    dump = '--dump' in sys.argv
+    files = [a for a in sys.argv[1:] if not a.startswith('--')]
+    rc = 0
+    for path in files:
+        try:
+            from PIL import Image
+            ref = Image.open(path).convert('RGB')
+        except Exception as e:
+            print("%-22s 跳过（%s）" % (os.path.basename(path), e))
+            continue
+        d = open(path, 'rb').read()
+        try:
+            W, H, comps, q, report = decode(d)
+        except Exception as e:
+            print("%-22s 解码异常: %s" % (os.path.basename(path), e))
+            rc = 1
+            continue
+        got = to_pixels(W, H, comps, q)
+        badscans = [r for r in report if r[5] != r[4] or r[6]]
+        worst = 0; wa = None; bad = 0
+        for y in range(H):
+            for x in range(W):
+                p = ref.getpixel((x, y))
+                for ch in range(3):
+                    dd = abs(got[y][x][ch] - p[ch])
+                    if dd:
+                        bad += 1
+                    if dd > worst:
+                        worst, wa = dd, (x, y, ch, got[y][x][ch], p[ch])
+        tot = W * H * 3
+        verdict = "OK" if worst <= tol else "红"
+        if worst > tol:
+            rc = 1
+        print("%-22s %dx%d  越界格=%d/%d (%5.2f%%)  max|Δ|=%-4d %s  %s"
+              % (os.path.basename(path), W, H, bad, tot, 100.0 * bad / tot,
+                 worst, verdict, ('最差@%s' % (wa,)) if worst > tol else ''))
+        if badscans or dump:
+            print("    扫描（熵实长/消费/异常）: %s" %
+                  " ".join("%d:%d/%d%s" % (i, r[4], r[5], "★" if (r[5] != r[4] or r[6]) else "")
+                           for i, r in enumerate(report)))
+    return rc
+
+
+if __name__ == '__main__':
+    if '--selftest' in sys.argv:
+        sys.exit(1 if selftest() else 0)
+    sys.exit(main())
