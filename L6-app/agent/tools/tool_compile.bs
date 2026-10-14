@@ -30,6 +30,7 @@ import "L6-app/agent/tool_ctx.bs"
 import "L6-app/agent/tool_args.bs"
 import "L6-app/agent/tools/tool_common.bs"
 import "L4-domain/system/hub_process.bs"
+import "L6-app/agent/memory/store.bs"
 
 # 编译类专属码：-61 起另开一段带。L5 的 COMPILE_ERR_*（-1..-9）与 TOOL_ERR_*
 # 数值重叠，而 ToolResult.code 不带家族字段，故子进程状态一律翻译后再回。
@@ -163,14 +164,90 @@ fn tool_compile_run(cx: ToolCtx, stage: Ptr, rel: Ptr, target: Ptr, tmp: Ptr, ar
             hub_format("编译未通过 %s: %s（退出码 %d，无诊断输出）" as Ptr, stage, rel, rc) as Ptr)
     # 诊断原文前挂一行头：阶段 + 显示名；content 模式还要说明诊断里的文件名
     # 只是那份内存文本的临时副本，否则模型会去找一个它没写过的路径
+    let hint: Ptr = tool_compile_memhint(cx, diag)
     let head: Ptr = 0 as Ptr
-    when tmp != 0:
+    when hint != 0 && tmp != 0:
+        head = hub_format("%s编译未通过 %s: %s（诊断中的 %s 是这份内存文本的一次性副本）\n" as Ptr,
+                          hint, stage, rel, tmp) as Ptr
+    else when hint != 0:
+        head = hub_format("%s编译未通过 %s: %s\n" as Ptr, hint, stage, rel) as Ptr
+    else when tmp != 0:
         head = hub_format("编译未通过 %s: %s（诊断中的 %s 是这份内存文本的一次性副本）\n" as Ptr,
                           stage, rel, tmp) as Ptr
     else:
         head = hub_format("编译未通过 %s: %s\n" as Ptr, stage, rel) as Ptr
+    when hint != 0:
+        tool_heap_free(hint)
     let joined: Ptr = tool_compile_prepend(head, diag)
     return tool_result_new(0, CMP_ERR_DIAG, joined, hub_strlen(joined))
+
+# ----------------------------------------------------------------
+# 用线（1.1 第三根）：编译失败时先查 bug 库，命中就把**记下的修法**回灌
+# ----------------------------------------------------------------
+# 为什么放在「失败之后」而不是「生成之前」：**写线已经把它放进提示词的「既往踩过的坑」
+# 那一段了**，这里是第二道 —— 前者防「重新犯」，后者救「这一轮正在犯」。
+# 两处并存是有意的：提示词可能被预算挤掉（那段末尾有「(+N 段未注入)」），
+# 而这一道**只依赖诊断本身**，挤不掉。
+#
+# **键的形状是 `bug:<码>`**（如 `bug:E1007`），与 store 的 README 里给的例子同形。
+# 只认**第一个** `[Exxxx]`：一次编译常常报十几条，第一条通常是真因，后面多半是它的
+# 连带；把十几条都查一遍既慢又会把不相干的修法塞给模型。
+#
+# **查不到就什么都不加** —— 不写「暂无记录」之类的话，那对模型没有信息量。
+#
+# **内存归属**（写在这里是因为栽过）：本函数**返回 tool heap 串，调用方 tool_heap_free**
+# —— 与同文件 tool_compile_prepend / tool_result_* 同约定。函数内部的 key 来自
+# hub_format，是 arena，**不能 ptr_free**（本函数第一版就那么写，崩在
+# free(): invalid pointer）。只有 ptr_calloc 出来的 code 归 ptr_free。
+fn tool_compile_memhint(cx: ToolCtx, diag: Ptr) -> Ptr:
+    when cx.workspace == 0 || diag == 0:
+        return 0 as Ptr
+    let at: I32 = hub_text_find(diag, "[E" as Ptr)
+    when at < 0:
+        return 0 as Ptr
+    # 取码**扫数字而不是量宽度**：诊断码是逐处手写的字面量（"[E0001] "），不是格式化
+    # 出来的，所以「几位」是人写的约定、编译器不保证。今天整齐 4 位，写死 5 字节
+    # （E + 4）也对 —— 但下一个写 "[E123] " 的人就能让它失效，且失效是**静默错键**
+    # （查到不存在的 bug:Exxx，少一条提示），不报错、不崩。扫数字没有这个尾巴。
+    let code: Ptr = ptr_calloc(1, 9 as U64)
+    when code == 0:
+        return 0 as Ptr
+    # at 指的是 '[' 的下标，所以 **E 在 at+1、数字从 at+2 起**。
+    # 先把 E 写死再扫数字 —— 键的形状是 "bug:E1007"，E 是键的一部分，
+    # 只扫数字会得到 "1007"，查库时 key 对不上，**静默少一条提示**。
+    ptr_write_u8(code, 69 as U8)
+    let dn: I32 = 1
+    loop:
+        when dn >= 8:
+            break
+        let cb: I32 = ptr_read_u8(ptr_add(diag, at + dn + 1)) as I32
+        when hub_text_isdigit(cb) == false:
+            break
+        ptr_write_u8(ptr_add(code, dn), cb as U8)
+        dn = dn + 1
+    ptr_write_u8(ptr_add(code, dn), 0)
+    when dn <= 0:
+        ptr_free(code)
+        return 0 as Ptr
+    let key: Ptr = hub_format("bug:%s" as Ptr, code)
+    ptr_free(code)
+    when key == 0:
+        return 0 as Ptr
+    let st: Ptr = mem_load(cx.workspace)
+    when st == 0:
+        return 0 as Ptr
+    let fix: Ptr = mem_fix_of(st, key)
+    let out: Ptr = 0 as Ptr
+    when fix != 0 && hub_strlen(fix) > 0:
+        # hub_format 出来的是**堆外（arena）**串。返回值必须是 tool heap ——
+        # 同文件的 tool_compile_prepend 与 tool_result_* 都给堆串，调用方会照那个
+        # 约定 tool_heap_free 它；给 arena 串就是让调用方去 free 一块 arena，
+        # 崩在 free(): invalid pointer。dup_text 是把 arena 串搬进堆的正路。
+        out = tool_heap_dup_text(hub_format("bug 库命中 %s —— 这个坑记过，按记下的修法改：%s\n\n" as Ptr, key, fix))
+    when fix != 0:
+        tool_heap_free(fix)
+    mem_free(st)
+    return out
 
 # 在诊断前拼一行头（head 归 arena、diag 归堆；返回新的堆串，diag 就地回收）
 fn tool_compile_prepend(head: Ptr, diag: Ptr) -> Ptr:

@@ -82,6 +82,15 @@ if [ "$nread" -eq 0 ]; then
     exit 1
 fi
 
-echo "三根线都已接上"
+# **据实说明本门禁只验两根**（写口 / 读口）。第三根「用线」（编译失败时先查 bug 库）
+# 在 `tools/tool_compile.bs` 的 `tool_compile_memhint` 里，**它调用的是读口**
+# （`mem_load` / `mem_fix_of`），所以门禁看见的仍是上面那两个计数 ——
+# **这不是漏报，是本判据的表达力到这儿为止**（§125 那一族：判据声称的要比它验的多）。
+#
+# 用线**另有独立判据**：`tests/cases/agent_mem_hint.bs`（15 条断言，由 run.sh 跑）。
+# 它判的是用线独有的那个面 —— **编译失败且 bug 库有该码时，返回文本必须带上修法** ——
+# 那才是能分开三根线的东西，光数 import/调用是分不开的（§157 写下这条时的推论，
+# 现在兑现了）。本门禁只管接线在不在，那道管它管得对不对。
+echo "写口与读口都已接上；用线由 tests/cases/agent_mem_hint.bs 单独判别（15 条断言）"
 echo "RESULT: PASS"
 exit 0

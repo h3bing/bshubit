@@ -15,16 +15,38 @@
 # Usage: bash tests/run.sh [filter]
 set -u
 BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 引导器做差分
-# 单案超时。**30 秒是拍脑袋的，而最慢的几案实测贴着它跑**（本轮实测，机器空载）：
-#   gui_render_headless 27s · agent_ui_event 25s · agent_four_verbs 24s · agent_cancel 24s
-# 也就是 90% 的余量 —— 于是一有并行任务（另一个门禁、一次变异跑批），
-# 这几案就**假红**：两次实测分别红在 {agent_cancel, agent_four_verbs} 与
-# {agent_ui_event, gui_render_headless} 四对不同的案上，而**逐个单跑全部通过**。
-# 假红的代价比慢的代价大（真红会被追，假红会让人怀疑门禁本身），所以放宽到 120s
-# （= 真值 4 倍以上），并留 `CASE_TIMEOUT` 供 CI 按机器调整。
-# 这**不是**把超时放大到「等不出来」：真挂死的那一档会打印调用栈（§77.5 的读法），
-# 而 120s 足够短到不会让一轮门禁变成一轮小时。
-CASE_TIMEOUT=${CASE_TIMEOUT:-120}
+# 单案超时。
+#
+# **下面这份「真值」名单作废了，别再照它推余量。** 它记的是
+# 「agent_four_verbs 24s」，据此定出「×4 = 96s，留 120s」。实测这个前提**从来就没
+# 成立过**（bug.md §160）：
+#
+#   耗时不在编译器前端，而在 BS→C 代码生成，且**总耗时 ∝ 闭包行数²**。实测曲线
+#   （--emit-c，同机）：4205 行 1s · 8532 行 5s · 13325 行 14s · 23000 行 50s ·
+#   31819 行 113s —— 每行的 ms 数随规模线性上升。`--check`（前端）只要 6 秒。
+#   按这条曲线，闭包 27643 行就已要 ~60 秒；而抽查 7 个历史提交，这个用例的闭包一直
+#   是 72–78 文件 / 27643–31822 行。**所以 24 秒在任何被抽查的历史点上都不成立。**
+#
+# 当前实测最慢的几案（空载，逐个单跑）：
+#   agent_four_verbs 112–116s（31819 行）· agent_ui_show 114s（31954 行，全仓最大闭包）
+#   agent_ui_event / agent_ui_show / probe_av3 同档（31800+ 行）
+# 余量只剩 3–7%，于是这几个案**掷硬币式地假红**。
+#
+# 放宽到 240s：假红的代价比慢的代价大（真红会被追，假红会让人怀疑门禁本身）——
+# 这条判断是本文件原有的，**没变**，只是它当初假定的真值是 24s。
+# **放宽不多花时间**：这些案现在跑满 120s 被杀还判红，放开后它们 115s 自然结束，
+# 反而更快；只有真挂死才会走到 240s。
+# 这**不是**把超时放大到「等不出来」：真挂死的那一档会打印调用栈（§77.5 的读法）。
+# 留 `CASE_TIMEOUT` 供 CI 按机器调整。
+#
+# 想让这几个案回到十几秒，杠杆在**闭包大小**（平方级）：最重的四个用例闭包里有
+# svg.bs / tls_handshake.bs / hub_gfx.bs / net_pipe.bs（net_pipe 一口气 import 了
+# 15 个协议模块），一个只断言四动词的测试要编 3 万行。拆它是独立一项，本文件只记账。
+CASE_TIMEOUT=${CASE_TIMEOUT:-240}
+# 单案输出的临时文件（§161 的替代物，见下面 actual= 那段）
+RUN_TMP=$(mktemp "${TMPDIR:-/tmp}/bsrun_out.XXXXXX") || exit 1
+trap 'rm -f "$RUN_TMP"; exit 130' INT TERM
+trap 'rm -f "$RUN_TMP"' EXIT
 cd "$(dirname "$0")/.." || exit 1
 PASS=0; FAIL=0; FAILED=(); SKIPPED=()
 filter="${1:-}"
@@ -83,8 +105,17 @@ for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs; do
   fi
   extra=""
   if [ -f "tests/cases/$name.args" ]; then extra=$(cat "tests/cases/$name.args"); fi
-  actual=$(timeout "$CASE_TIMEOUT" "$BSCC" "$src" --run --quiet $extra 2>&1)
+  # **不用 `$(...)` 收输出**（§161）：命令替换要等管道 EOF，而管道 EOF 取决于
+  # **最后一个写端持有者** —— 那可能是本该被 CASE_TIMEOUT 杀掉的**孙进程**。
+  # net_pipe_implicit_tls 这一族会起后台活服务并继承被测进程的标准输出，于是
+  # bshost 退了、服务没退，这一行就**永久阻塞**（实测：run.sh 卡 21 分 57 秒、
+  # 零子进程、输出 0 字节，管道写端被 17 个孤儿攥着）。
+  # 写普通文件没有这个问题：文件长度确定，`cat` 读到自己看见的 EOF 就返回，
+  # 不关心还有谁开着它。真挂死仍由 CASE_TIMEOUT 兜住（直接子进程被杀的路径没变）。
+  out=$RUN_TMP
+  timeout "$CASE_TIMEOUT" "$BSCC" "$src" --run --quiet $extra >"$out" 2>&1
   ec=$?
+  actual=$(cat "$out")
   if [ $ec -ne 0 ]; then
     FAIL=$((FAIL+1)); FAILED+=("$name (exit $ec)")
     if [ $ec -eq 124 ]; then
