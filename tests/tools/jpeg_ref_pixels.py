@@ -28,6 +28,8 @@ bug.md §163/§164 的实测结论：位数消费尺子（`jpeg_acref_consume.py
 用法:
     python3 tests/tools/jpeg_ref_pixels.py <夹具...>     # 只报像素差
     python3 tests/tools/jpeg_ref_pixels.py --dump <夹具>  # 另打印逐扫描消费量（自检用）
+    python3 tests/tools/jpeg_ref_pixels.py --selftest     # 已知必须对的输入，逐格必须相等
+    python3 tests/tools/jpeg_ref_pixels.py --known        # 已知红的进度台账（只报数）
 """
 import os
 import sys
@@ -585,6 +587,56 @@ def selftest():
     return bad
 
 
+def known():
+    """**已知红的进度台账** —— 只报数，不参与退出码。
+
+    为什么要有它：§168 记的教训是「单块夹具会掩盖跨块状态这一整类 bug」。
+    自检必须保持绿（它是「工具可信」的证据），所以修不好的那一批**不进自检**；
+    但它们得**有个固定的地方记着当前读数**，否则「修好了」与「碰巧没跑」
+    分不开 —— 一旦有人把 bug 改回去，台账里那一项会重新变红。
+    """
+    import tempfile
+    from PIL import Image
+    tmp = tempfile.mkdtemp(prefix='jrefknown')
+    made = []
+    # **多块**：8x16 与 16x16，分量 1×1 ⇒ 每分量 2×2 / 4×4 块。
+    # 单块夹具测不到 EOB 游程传递、也测不到块间状态接力（§168）。
+    for name, (W, H) in (('blk8x16', (8, 16)), ('blk16x16', (16, 16))):
+        im = Image.new('L', (W, H)); px = im.load()
+        for y in range(H):
+            for x in range(W):
+                px[x, y] = (x * 37 + y * 53 + ((x * y) % 17)) % 256
+        f = os.path.join(tmp, name + '.jpg')
+        im.save(f, 'JPEG', progressive=True, subsampling=0, quality=90)
+        made.append((name + '（多块 %dx%d）' % (W, H), f))
+    # 仓里的渐进夹具（真·多块多分量）
+    here = os.path.dirname(os.path.abspath(__file__))
+    jd = os.path.join(here, '..', 'data', 'jpeg')
+    for f in ('prog_acrun.jpg', 'prog.jpg', 'prog32.jpg', 'prog_ac.jpg'):
+        p2 = os.path.join(jd, f)
+        if os.path.exists(p2):
+            made.append(('仓夹具 ' + f, p2))
+    print("已知红台账（只报数，不判红绿；绿=修好了）：")
+    for tag, path in made:
+        try:
+            ref = Image.open(path).convert('RGB')
+            d = open(path, 'rb').read()
+            W, H, comps, q, rep = decode(d)
+            got = to_pixels(W, H, comps, q)
+            w = 0
+            for y in range(H):
+                for x in range(W):
+                    r = ref.getpixel((x, y))
+                    for ch in range(3):
+                        w = max(w, abs(got[y][x][ch] - r[ch]))
+            badscan = [i for i, r in enumerate(rep) if r[5] != r[4] or r[6]]
+            print("  %-34s max|Δ|=%-5d %-4s 异常扫描=%s"
+                  % (tag, w, "绿" if w <= 2 else "红", badscan if badscan else "无"))
+        except Exception as e:
+            print("  %-34s 异常: %s" % (tag, e))
+    return 0
+
+
 def main():
     tol = 2
     dump = '--dump' in sys.argv
@@ -633,4 +685,6 @@ def main():
 if __name__ == '__main__':
     if '--selftest' in sys.argv:
         sys.exit(1 if selftest() else 0)
+    if '--known' in sys.argv:
+        sys.exit(known())
     sys.exit(main())
