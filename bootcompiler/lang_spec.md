@@ -99,12 +99,15 @@ ByteStream 分为四个独立的层，每层职责严格分离，依赖单向（
 
 ```bs
 fn main() -> I32:
-    print("Hello, ByteStream!
-")
+    hub_print("Hello, ByteStream!\n")
     return 0
 ```
 
 > 运行时函数（`hub_print`/`hub_alloc`/`hub_ptr_*` 等）由编译器**自动加载 `bootcompiler/runtime.bs`** 提供，无需任何 import；运行时函数与 runtime.bs/`bscc_runtime.h` 一一对应，不存在内建别名。需要扩展库时才导入，如 `import "core/std.bs"`（解析规则见 §13.2）。
+>
+> **本文示例里的 `print` / `print_int` 是 `hub_print` / `hub_print_int` 的简写**，
+> 照抄进文件编译不过（实测 `print(...)` 报 `E1005 未定义的函数`，`hub_print(...)` 通过）。
+> 想跑示例就把简写换成真名。
 
 ### 2.2 变量与基本运算
 

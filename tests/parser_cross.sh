@@ -63,4 +63,5 @@ for f in "${IRFILES[@]}"; do
 done
 [ "$irfail" -eq 0 ] || exit 1
 echo "IR 序列化确定性: files=${#IRFILES[@]} pass=$irpass fail=$irfail"
-exit 0
+if [ "$fail" -eq 0 ] && [ "$irfail" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
+[ "$irfail" -eq 0 ] || exit 1

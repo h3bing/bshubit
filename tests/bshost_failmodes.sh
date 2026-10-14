@@ -40,16 +40,35 @@ diffcase "导入设备文件"     "$W/imp_dev.bs"
 diffcase "普通语义错误"     "$W/sema_bad.bs"
 
 echo "[2] 阶段失败必须具名（不再输出误导性的\"编译错误 (0)\"）"
-out=$(bin/bshost --root "$R" --run tests/cases/compile_pipe_drv.bs 2>&1); rc=$?
-if [ "$rc" -eq 0 ]; then
-    echo "FAIL 该用例应当失败（jit 镜像不能解析 exe 才链接的 tcc_* 符号）"; fail=$((fail+1))
-elif printf '%s' "$out" | grep -q '编译错误 (0)'; then
-    echo "FAIL 阶段失败仍报\"编译错误 (0)\""; fail=$((fail+1))
-elif ! printf '%s' "$out" | grep -q 'jit 失败 (rc='; then
-    echo "FAIL 缺少具名阶段错误: $(printf '%s' "$out" | tail -1)"; fail=$((fail+1))
+# 本案原先断言「jit 阶段失败并输出 `jit 失败 (rc=`」—— 那是 bug.md §78.1 的
+# **症状**（被编译的程序自己也调 `hub_tcc_*`，而宿主产物被 strip 后动态符号表
+# 里一个 `tcc_*` 都没有），而那一格**已经被修好**：compile_pipe 的
+# `cp_libtcc_link_jit` 补了符号登记，其回归门禁是 tests/cases/tcc_selfref.bs。
+# 于是本案改为断言**今天真实存在的两类失败都具名**（判据不变：不许是 "(0)"）：
+#   ① check 阶段失败 → `编译错误 (N):` 且 N > 0，附具名诊断
+#   ② 写出阶段失败  → `写出失败: <路径>`
+b2=0
+o1=$(CP_IN="$W/sema_bad.bs" CP_ROOT="$R" CP_OUT="$W/o1.c" \
+     bin/bshost --root "$R" --run tests/cases/compile_pipe_drv.bs 2>&1); r1=$?
+if [ "$r1" -eq 0 ]; then
+    echo "FAIL 语义错误输入应当失败 (rc=0)"; b2=$((b2+1))
+elif printf '%s' "$o1" | grep -q '编译错误 (0)'; then
+    echo "FAIL check 阶段失败仍报\"编译错误 (0)\""; b2=$((b2+1))
+elif printf '%s' "$o1" | grep -qE '编译错误 \([1-9][0-9]*\):'; then
+    echo "OK   check 阶段失败具名: $(printf '%s' "$o1" | head -1)"; pass=$((pass+1))
 else
-    echo "OK   jit 失败具名: $(printf '%s' "$out" | tail -1)"; pass=$((pass+1))
+    echo "FAIL check 阶段失败缺少具名错误: $(printf '%s' "$o1" | head -1)"; b2=$((b2+1))
 fi
+o2=$(CP_IN="$W/ok.bs" CP_ROOT="$R" CP_OUT="/nonexistent_dir_xyz/o.c" \
+     bin/bshost --root "$R" --run tests/cases/compile_pipe_drv.bs 2>&1); r2=$?
+if [ "$r2" -eq 0 ]; then
+    echo "FAIL 不可写的 CP_OUT 应当失败 (rc=0)"; b2=$((b2+1))
+elif printf '%s' "$o2" | grep -q '写出失败:'; then
+    echo "OK   写出阶段失败具名: $(printf '%s' "$o2" | head -1)"; pass=$((pass+1))
+else
+    echo "FAIL 写出阶段失败缺少具名错误: $(printf '%s' "$o2" | head -1)"; b2=$((b2+1))
+fi
+[ "$b2" -eq 0 ] || fail=$((fail+1))
 
 echo "[3] 坏输入后宿主仍可用（jit 与 exe 双路径不被单个坏文件打死）"
 bin/bshost --root "$R" --run /tmp/no_such_file_xyz.bs >/dev/null 2>&1
@@ -64,4 +83,5 @@ fi
 
 echo "============================="
 echo "失败路径门禁: pass=$pass fail=$fail"
+if [ "$fail" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
 [ "$fail" -eq 0 ]

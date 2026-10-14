@@ -43,5 +43,6 @@ for f in "${FILES[@]}"; do
 done
 
 echo "词法交叉: files=$total pass=$pass fail=$fail"
+if [ "$fail" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
 [ "$fail" -eq 0 ] || exit 1
 exit 0

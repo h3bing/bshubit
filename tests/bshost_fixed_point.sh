@@ -63,4 +63,5 @@ PY
 
 echo "============================="
 echo "bshost 定点: ok=$ok fail=$bad"
+if [ "$bad" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
 [ "$bad" -eq 0 ]
