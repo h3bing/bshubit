@@ -479,10 +479,16 @@ def decode(d):
                 else:
                     preds[cs] = dec_dc_ref(br, blk, al)
             else:
+                # **EOBn 游程必须跨块传递** —— 用 `[eobs[cs]]` 现场造一个 list
+                # 的话，函数里的更新全丢，EOB 游程永远传不到下一个块。单块夹具里
+                # EOBn 毫无意义，所以这个错能一直藏着（实测：仓里 prog_ac 的精化
+                # 扫描只读了 183 字节里的 23 字节）。写回靠下面两行。
+                _eob = [eobs[cs]]
                 if ah == 0:
-                    ok = dec_ac_first(br, blk, zz, ss, se, al, [eobs[cs]])
+                    ok = dec_ac_first(br, blk, zz, ss, se, al, _eob)
                 else:
-                    ok = dec_ac_ref(br, blk, zz, ss, se, al, [eobs[cs]])
+                    ok = dec_ac_ref(br, blk, zz, ss, se, al, _eob)
+                eobs[cs] = _eob[0]
             if not ok or br.over:
                 bad = True
                 break
