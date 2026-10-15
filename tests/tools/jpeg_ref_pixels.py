@@ -286,47 +286,65 @@ def clamp(v):
     return 0 if v < 0 else (255 if v > 255 else int(v))
 
 
+def _fancy2(seq):
+    """libjpeg fancy 上采样 2×（h2v1 与 h2v2 是同一套权重）。
+
+    ★ **交错对齐**（§193），不是 `out[2i] = in[i]`：
+
+        out[0]     = in[0]
+        out[2i+1]  = (3*in[i] + in[i+1] + 2) >> 2
+        out[2i+2]  = (in[i] + 3*in[i+1] + 2) >> 2
+        out[2n-1]  = in[n-1]
+
+    即：输出的两个点**夹在相邻两个输入样本之间**，而不是一个对齐、一个插值。
+
+    由**量化表全 1** 的 4:2:0 跳变夹具逐格反推（无钳位，往返可信）：
+    水平、垂直两向最大差 **0.19**；我原先用的对称 1-2-1 在同一夹具上最大差 **29.96**。
+
+    教训（§193 五）：`out[2i]=in[i]` 那版是在**量化表默认**的夹具上推出来的，
+    阶跃的 DCT 量化误差把判据污染了 —— 两个方向给出一模一样的 30.19，
+    而两个方向的夹具根本不同。**「两个方向读数完全相同」本身就是可疑信号。**
+    """
+    n = len(seq)
+    out = [seq[0]]
+    for i in range(n - 1):
+        a, b = seq[i], seq[i + 1]
+        out.append((3 * a + b + 2) // 4)
+        out.append((a + 3 * b + 2) // 4)
+    out.append(seq[n - 1])
+    return out
+
+
+def _fit(seq, want):
+    """上采样结果裁/补到 `want`：**块网格尺寸 ≠ 图尺寸**（§190 第四种长相同根）。"""
+    if len(seq) >= want:
+        return seq[:want]
+    return seq + [seq[-1]] * (want - len(seq))
+
+
 def upsample_triangle(plane, W, H, fx, fy):
-    """libjpeg 的 fancy upsampling：先水平三角滤波，再垂直三角滤波。"""
-    pw, ph = len(plane[0]), len(plane)
+    """libjpeg 的 fancy upsampling：先水平，再垂直。**返回的尺寸保证 ≥ (H, W)**。"""
+    ph = len(plane)
     # 水平
     if fx == 1:
         hplane = plane
     elif fx == 2:
-        # ★ 输出宽度是 **W**（§192）：原写法 `new = [0.0]*pw` + `for x in range(pw)`
+        # 输出宽度是 **W**（§192）：原写法 `new = [0.0]*pw` + `for x in range(pw)`
         # **根本没放大**，只是原地平滑 —— 于是 fx==2 的分量仍只有 pw 列，
         # `to_pixels` 按 W 列索引即越界（rgb_422 就是这么崩的）。
-        hplane = []
-        for y in range(ph):
-            row = plane[y]
-            new = []
-            for x in range(W):
-                sx = min(pw - 1, x // fx)
-                a = row[max(0, sx - 1)]
-                b = row[sx]
-                c = row[min(pw - 1, sx + 1)]
-                new.append((a + 2 * b + c) * 0.25 if 0 < sx < pw - 1 else b)
-            hplane.append(new)
+        hplane = [_fit(_fancy2(plane[y]), W) for y in range(ph)]
     else:
+        pw = len(plane[0])
         hplane = [[plane[y][min(pw - 1, x * fx)] for x in range(W)] for y in range(ph)]
     # 垂直
     if fy == 1:
         vplane = hplane
     elif fy == 2:
-        # ★ 源行号是 **y // fy**（§192）：原写法 `yb = y` 拿**输出行号**当**源行号**
+        # 源行号是 **y // fy**（§192）：原写法 `yb = y` 拿**输出行号**当**源行号**
         # 用，源只有 H//fy 行 ⇒ y 到 H-1 就越界（rgb_420 就是这么崩的）。
-        ph2 = len(hplane)
-        vplane = []
-        for y in range(H):
-            sy = min(ph2 - 1, y // fy)
-            ya, yb, yc = max(0, sy - 1), sy, min(ph2 - 1, sy + 1)
-            new = []
-            for x in range(W):
-                a = hplane[ya][x]
-                b = hplane[yb][x]
-                c = hplane[yc][x]
-                new.append((a + 2 * b + c) * 0.25 if 0 < sy < ph2 - 1 else b)
-            vplane.append(new)
+        # 这里整列做一次 `_fancy2`（它本身就自带 ÷2 与边界退化），再裁到 H。
+        cols = [_fit(_fancy2([hplane[y][x] for y in range(ph)]), H) for x in range(W)]
+        vplane = [[cols[x][y] for x in range(W)] for y in range(H)]
     else:
         vplane = [[hplane[min(ph - 1, y * fy)][x] for x in range(W)] for y in range(H)]
     return vplane
