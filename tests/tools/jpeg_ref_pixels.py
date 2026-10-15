@@ -293,15 +293,19 @@ def upsample_triangle(plane, W, H, fx, fy):
     if fx == 1:
         hplane = plane
     elif fx == 2:
+        # ★ 输出宽度是 **W**（§192）：原写法 `new = [0.0]*pw` + `for x in range(pw)`
+        # **根本没放大**，只是原地平滑 —— 于是 fx==2 的分量仍只有 pw 列，
+        # `to_pixels` 按 W 列索引即越界（rgb_422 就是这么崩的）。
         hplane = []
         for y in range(ph):
             row = plane[y]
-            new = [0.0] * pw
-            for x in range(pw):
-                a = row[max(0, x - 1)]
-                b = row[x]
-                c = row[min(pw - 1, x + 1)]
-                new[x] = (a + 2 * b + c) * 0.25 if 0 < x < pw - 1 else b
+            new = []
+            for x in range(W):
+                sx = min(pw - 1, x // fx)
+                a = row[max(0, sx - 1)]
+                b = row[sx]
+                c = row[min(pw - 1, sx + 1)]
+                new.append((a + 2 * b + c) * 0.25 if 0 < sx < pw - 1 else b)
             hplane.append(new)
     else:
         hplane = [[plane[y][min(pw - 1, x * fx)] for x in range(W)] for y in range(ph)]
@@ -309,15 +313,19 @@ def upsample_triangle(plane, W, H, fx, fy):
     if fy == 1:
         vplane = hplane
     elif fy == 2:
+        # ★ 源行号是 **y // fy**（§192）：原写法 `yb = y` 拿**输出行号**当**源行号**
+        # 用，源只有 H//fy 行 ⇒ y 到 H-1 就越界（rgb_420 就是这么崩的）。
+        ph2 = len(hplane)
         vplane = []
         for y in range(H):
-            new = [0.0] * W
-            ya, yb, yc = max(0, y - 1), y, min(H // fy - 1, y + 1)
+            sy = min(ph2 - 1, y // fy)
+            ya, yb, yc = max(0, sy - 1), sy, min(ph2 - 1, sy + 1)
+            new = []
             for x in range(W):
                 a = hplane[ya][x]
                 b = hplane[yb][x]
                 c = hplane[yc][x]
-                new[x] = (a + 2 * b + c) * 0.25 if 0 < y < H // fy - 1 else b
+                new.append((a + 2 * b + c) * 0.25 if 0 < sy < ph2 - 1 else b)
             vplane.append(new)
     else:
         vplane = [[hplane[min(ph - 1, y * fy)][x] for x in range(W)] for y in range(H)]
@@ -540,6 +548,23 @@ def decode(d, snap=None):
     return W, H, comps, q, report
 
 
+def _fx(comps, c):
+    """水平上采样倍数 = **最大采样因子 / 本分量采样因子**。
+
+    ★ 不是 `c['h']`（§192）：4:2:0 是 luma 2×2 / chroma 1×1，色度该按 **2** 倍
+    放大到图尺寸；传 `c['h']`=1 会走 `upsample_triangle` 的 `fx==1 && fy==1`
+    分支**原样返回**，8×8 的色度平面被当成 16×12 用 ⇒ `to_pixels` 越界崩溃。
+    这与 §187/§189b/§190 是**同一个病根的第四种长相**：
+    `upsample_triangle` 只在 fx/fy ≠ 1 时才把它放大到 (W,H)，其余情况返回原网格。
+    """
+    return max(x['h'] for x in comps) // c['h']
+
+
+def _fy(comps, c):
+    """垂直上采样倍数，理由同 `_fx`。"""
+    return max(x['v'] for x in comps) // c['v']
+
+
 def to_planes(W, H, comps, q):
     """**不过 RGB 往返**，直接给 Y / Cb / Cr 三个上采样平面。
 
@@ -559,7 +584,7 @@ def to_planes(W, H, comps, q):
                 for yy in range(8):
                     for xx in range(8):
                         raw[by * 8 + yy][bx * 8 + xx] = clamp(round(px[yy * 8 + xx]) + 128)
-        up = upsample_triangle(raw, W, H, c['h'], c['v'])
+        up = upsample_triangle(raw, W, H, _fx(comps, c), _fy(comps, c))
         # ★ 裁到图的实际尺寸（§190）：`upsample_triangle` 在 fx==1 且 fy==1 时
         # **原样返回块网格**，16x12 的图会给出 16x16。`to_pixels` 靠只索引
         # [0..H-1] 绕过它，这个出口却没有 —— 于是「全图均值」把 256 个像素的和
@@ -583,7 +608,7 @@ def to_pixels(W, H, comps, q):
                 for yy in range(8):
                     for xx in range(8):
                         raw[by * 8 + yy][bx * 8 + xx] = clamp(round(px[yy * 8 + xx]) + 128)
-        up = upsample_triangle(raw, W, H, c['h'], c['v'])
+        up = upsample_triangle(raw, W, H, _fx(comps, c), _fy(comps, c))
         planes.append(up)
     out = []
     for y in range(H):
