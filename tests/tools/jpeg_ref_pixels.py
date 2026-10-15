@@ -540,6 +540,29 @@ def decode(d, snap=None):
     return W, H, comps, q, report
 
 
+def to_planes(W, H, comps, q):
+    """**不过 RGB 往返**，直接给 Y / Cb / Cr 三个上采样平面。
+
+    为什么需要它（§189）：`to_pixels` 只输出 RGB，要拿 Y 就得走
+    YCbCr→RGB→Y 往返 —— 而**色度若有错，这个往返会在每一个系数上留一点偏差**，
+    形态恰是「所有位置都偏一点」。于是无法区分「Y 也错」与「只有色度错」。
+    这个出口把三条路分开。
+    """
+    out = []
+    for c in comps:
+        pw, ph = c['bw'] * 8, c['bh'] * 8
+        raw = [[0] * pw for _ in range(ph)]
+        for by in range(c['bh']):
+            for bx in range(c['bw']):
+                deq = dezig_q(c['blk'][by * c['bw'] + bx], q[c['q']])
+                px = idct(deq)
+                for yy in range(8):
+                    for xx in range(8):
+                        raw[by * 8 + yy][bx * 8 + xx] = clamp(round(px[yy * 8 + xx]) + 128)
+        out.append(upsample_triangle(raw, W, H, c['h'], c['v']))
+    return out
+
+
 def to_pixels(W, H, comps, q):
     planes = []
     for c in comps:
@@ -772,6 +795,11 @@ def diffdct(path):
     方法（§186）：两者只在系数上不同 ⇒ 像素差经 FDCT 就是反量化系数的差，
     再除 Q 得量化系数的差。**不需要 libjpeg 暴露任何东西。**
 
+    **三路分开**（§189 的判别）：Y 与 Cb/Cr 各算各的。
+    为什么必须分开 —— `to_pixels` 只输出 RGB，要拿 Y 就得走 YCbCr→RGB→Y 往返；
+    而**色度若有错，这个往返会在每一个系数上留一点偏差**，形态恰是「所有位置都偏一点」，
+    于是无法区分「Y 也错」与「只有色度错」。这个函数把三条路分开。
+
     两个坑（§187，都已修）：
     1. **部分填充的块行**：`H` 不是 8 的倍数时，最后一块行只有 `H - by*8` 行高，
        必须按实际高度取，否则越界、且相邻块会算出相同结果。
@@ -781,48 +809,36 @@ def diffdct(path):
     from PIL import Image
     d = open(path, 'rb').read()
     W, H, comps, q, report = decode(d)
-    got = to_pixels(W, H, comps, q)
+    planes = to_planes(W, H, comps, q)
     ref = Image.open(path).convert('YCbCr')
-    # 我的 Y：用与 to_pixels 同一套 YCbCr→RGB 的逆变换取回
-    Ym = [[0] * W for _ in range(H)]
-    for y in range(H):
-        for x in range(W):
-            r, g, b = got[y][x]
-            Ym[y][x] = max(0, min(255, int(round(0.299 * r + 0.587 * g + 0.114 * b))))
-    Yl = [[0] * W for _ in range(H)]
-    for y in range(H):
-        for x in range(W):
-            Yl[y][x] = ref.getpixel((x, y))[0]
-    comp = comps[0]
-    qt = q[comp['q']]
-    print("%s  %dx%d  分量0 块 %dx%d（部分填充块行按实际高度取）"
-          % (os.path.basename(path), W, H, comp['bw'], comp['bh']))
-    sigs = []
-    for by in range(comp['bh']):
-        rows_h = min(8, H - by * 8)          # ★ 坑 1：部分填充块行
-        for bx in range(comp['bw']):
-            cols_w = min(8, W - bx * 8)
-            diff = [[0.0] * 8 for _ in range(8)]
-            for y in range(rows_h):
-                for x in range(cols_w):
-                    diff[y][x] = float(Ym[by * 8 + y][bx * 8 + x] - Yl[by * 8 + y][bx * 8 + x])
-            D = fdct([diff[y][x] for y in range(8) for x in range(8)])   # fdct 要扁平 64
-            rows = []
-            for z in range(64):
-                nat = ZIG[z]
-                dz = D[nat] / qt[z]
-                if abs(dz) >= 0.75:
-                    rows.append((z, nat, dz))
-            sigs.append(tuple(round(v[2], 2) for v in rows))
-            if rows:
-                blk = comp['blk'][by * comp['bw'] + bx]
-                print("  块(%d,%d) 系数差 %2d 处: %s"
-                      % (bx, by, len(rows),
-                         " ".join("z%d(我=%d)%+.1f" % (z, blk[nat], dz) for z, nat, dz in rows[:12])))
-    # ★ 坑 2：先证明块与块不同，再谈「结果相同」
-    uniq = len(set(sigs))
-    print("  自检：%d 个块的差值签名去重后 %d 个 —— %s"
-          % (len(sigs), uniq, "不同（取样可信）" if uniq > 1 else "全相同，需先比 DC 再下结论"))
+    for ci, name in enumerate(("Y", "Cb", "Cr")):
+        P = planes[ci]
+        c = comps[ci]
+        # **按块网格算出来的尺寸可能大于图**（12 行 ⇒ 2 个块行 ⇒ 16 像素高）。
+        # 平面必须裁到图的实际尺寸，否则越界 —— 这与 §187 坑 1 是同一件事的
+        # 另一面：那里是「少取了几行」，这里是「多算了几行」。
+        rw = min(c['bw'] * c['h'] * 8, W)
+        rhh = min(c['bh'] * c['v'] * 8, H)
+        same = 0; diff = 0; worst = 0; wa = None
+        for y in range(rhh):
+            for x in range(rw):
+                pv = ref.getpixel((x, y))[ci]
+                a = P[y][x] if y < len(P) and x < len(P[0]) else None
+                if a is None:
+                    continue
+                dd = abs(a - pv)
+                if dd:
+                    diff += 1
+                    if dd > worst:
+                        worst, wa = dd, (x, y, a, pv)
+                else:
+                    same += 1
+        tot = same + diff
+        print("  %-3s  %dx%d  相等 %d  不等 %d (%5.1f%%)  最大差 %s"
+              % (name, rw, rhh, same, diff, 100.0 * diff / tot if tot else 0,
+                 worst if worst else "-"))
+        if worst and worst >= 3:
+            print("       最差@%s" % (wa,))
     return 0
 
 
