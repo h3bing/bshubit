@@ -68,43 +68,24 @@ ZIG = [
 ]
 
 
-def extract_dht():
-    """从 Pillow 生成的一张**基线**灰度档里原样抄出 DHT（标准 DC/AC 亮度表）。
+def huff_min(symbols):
+    """**最小表**：只放需要的符号，统一码长 `L = ceil(log2(N+1))`。
 
-    ★ 不自己搓表（§195）：我先搓了一张「128 个长度 7 的码」的表，几何上铺满
-    了 7 位空间，但**规范的规范编码算法要跳过全 1 的码** —— 128 个码必然撞上
-    这个保留码。后果是 my 解码器认（它与我的编码器自洽），**libjpeg 不认**，
-    报 "broken data stream"。
+    ★ 不补足、不铺满（§197）。§196 我按「最多 127 个同长码」把表补到 127，
+    Pillow 仍然拒 —— **修到不再撞那条已知规则 ≠ 修对了**。
+    真正管用的是照 libjpeg 自己产出的样子做：它给渐进档发的 AC 表
+    （DHT len=20）**只有 1 个符号**，根本没有「补到 127」这回事。
 
-    > 这正是 §194 那句「写档方的错会污染判据」的现场：**我的解码器和我的
-    > 编码器共享同一个误解**，逐系数对账会显示「0 处不符」—— 一把完美的假绿。
-    > 拦下它的是 `save_checked` 那道「Pillow 也得认」的校验。
-
-    直接抄 libjpeg 自己产出的表，转录风险为零，且它认不认这张表是它自己说了算。
+    `N < 2^L` 天然留出全 1 码（规范预留，§196）。
     """
-    b = io.BytesIO()
-    Image.new('L', (8, 8)).save(b, format='JPEG', quality=95)
-    base = b.getvalue()
-    out = bytearray()
-    i = 0
-    while i < len(base) - 1:
-        if base[i] != 0xFF:
-            i += 1
-            continue
-        mk = base[i + 1]
-        if mk == 0xD8:
-            i += 2
-            continue
-        if mk == 0xD9:
-            break
-        ln = int.from_bytes(base[i + 2:i + 4], 'big')
-        if mk == 0xC4:
-            out += base[i:i + 2 + ln]
-        i += 2 + ln
-    assert out, '没从 Pillow 的档里抄到 DHT'
-    return bytes(out)
-
-
+    syms = sorted(set(symbols))
+    N = len(syms)
+    L = 0
+    while (1 << L) <= N:
+        L += 1
+    bits = [0] * 16
+    bits[L - 1] = N
+    return bits, syms, {s: (k, L) for k, s in enumerate(syms)}
 def canon(dht, want_tc):
     """从 DHT 里取出 Tc == want_tc 的那张表，重建规范码 `{符号: (码值, 码长)}`。
 
@@ -202,18 +183,48 @@ def make_progressive_gray(coefs, W, H, eob_run_at=None):
     bw, bh = (W + 7) // 8, (H + 7) // 8
     nb = bw * bh
 
-    dht = extract_dht()
-    dcc = canon(dht, 0)          # 标准 DC 亮度表（12 符号）
-    acc = canon(dht, 1)          # 标准 AC 亮度表（162 符号）
+    # ★ 最小表（§197）：只放这份系数**真正用得到**的符号。
+    #   先扫一遍算出符号集合，再建表 —— 补足/铺满都是多余且有害的。
+    dc_need = {0}
+    prev = 0
+    for i in range(nb):
+        cur = coefs[i][0]
+        dc_need.add(category(cur - prev))
+        prev = cur
+    ac_need = {0x00, 0xF0}
+    N = nb - eob_run_at if eob_run_at is not None else 0
+    r = 0
+    if N > 1:
+        while (1 << (r + 1)) <= N:
+            r += 1
+        ac_need.add((r << 4) | 0x00)          # ★ EOBn 符号 0x10..0xE0
+    for i in range(nb if eob_run_at is None else eob_run_at):
+        run = 0
+        for z in range(1, 64):
+            v = coefs[i][ZIG[z]]
+            if v == 0:
+                run += 1
+                continue
+            while run >= 16:
+                ac_need.add(0xF0)
+                run -= 16
+            ac_need.add((run << 4) | category(v))
+            run = 0
+
+    dcb, dcv, dcc = huff_min(dc_need)
+    acb, acv, acc = huff_min(ac_need)
 
     # --- DQT：全 1 ---
     dqt = seg(0xDB, bytes([0x00]) + bytes([1] * 64))
+    # --- DHT（两张最小表）---
+    dht_dc = seg(0xC4, bytes([0x00]) + bytes(dcb) + bytes(dcv))
+    dht_ac = seg(0xC4, bytes([0x10]) + bytes(acb) + bytes(acv))
     # --- SOF2 ---
     sof = seg(0xC2, bytes([8]) + H.to_bytes(2, 'big') + W.to_bytes(2, 'big') +
               bytes([1, 1, 0x11, 0]))
 
     out = bytearray(b'\xff\xd8')
-    out += dqt + dht + sof
+    out += dqt + dht_dc + dht_ac + sof
 
     # --- SOS #1：DC 首扫 ---
     out += seg(0xDA, bytes([1, 1, 0x00, 0, 0, 0x00]))
@@ -238,15 +249,14 @@ def make_progressive_gray(coefs, W, H, eob_run_at=None):
     out += seg(0xDA, bytes([1, 1, 0x00, 1, 63, 0x00]))
     w = BitWriter()
     for i in range(nb):
+        # EOBn 游程（§196/§197）：**符号是 `(r<<4)|0x00`，即 `0x10..0xE0`**，
+        # 后面跟 `r` 位，值 = 游程 − 2^r，使得 `EOBRUN = (1<<r) + bits`（F.2.3.3）。
+        # **不是**「`0x00` 符号 + 若干位」—— EOB 符号的 r 恒为 0，读不到额外位。
         if eob_run_at is not None and i == eob_run_at:
-            code, ln = acc[0x00]
+            code, ln = acc[(r << 4) | 0x00]
             w.put(code, ln)
-            n = nb - i
-            extra = 0
-            while (1 << extra) < n:
-                extra += 1
-            if extra:
-                w.put(n - 1, extra)
+            if r:
+                w.put(N - (1 << r), r)
             break
         run = 0
         for z in range(1, 64):
