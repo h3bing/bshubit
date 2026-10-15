@@ -412,6 +412,11 @@ def dec_ac_first(br, blk, zz, ss, se, al, eob):
 
 
 OPT = {'zrl_write': 0, 'eob_spec': 0, 'newmode': 'n'}   # 变体搜索的三个自由度
+# ★ `eob_spec` **不能整体翻**（§197）：规范 F.2.3.3 是 `EOBRUN = (1<<r) + get_bits(r)`，
+# §197 造出真值系数已知的游程夹具后实测：在 **AC 首扫**上 `=1` 零容差全对、
+# `=0` 差 1 个系数。但把默认翻成 1 会让 prog.jpg / prog_acrun.jpg 从绿转红 ——
+# 因为同一个 OPT 也喂给 `dec_ac_ref`（精化），而那张夹具**只覆盖首扫**。
+# ⇒ 这个自由度**要按「首扫 / 精化」拆开**，拆之前不许动默认值。
 
 
 def dec_ac_ref(br, blk, zz, ss, se, al, eob):
