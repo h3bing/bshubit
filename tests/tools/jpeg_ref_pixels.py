@@ -559,7 +559,14 @@ def to_planes(W, H, comps, q):
                 for yy in range(8):
                     for xx in range(8):
                         raw[by * 8 + yy][bx * 8 + xx] = clamp(round(px[yy * 8 + xx]) + 128)
-        out.append(upsample_triangle(raw, W, H, c['h'], c['v']))
+        up = upsample_triangle(raw, W, H, c['h'], c['v'])
+        # ★ 裁到图的实际尺寸（§190）：`upsample_triangle` 在 fx==1 且 fy==1 时
+        # **原样返回块网格**，16x12 的图会给出 16x16。`to_pixels` 靠只索引
+        # [0..H-1] 绕过它，这个出口却没有 —— 于是「全图均值」把 256 个像素的和
+        # 除以 192，凭空造出一个 +43.6 的假偏差。**同一个坑的第三种长相**：
+        # §187 少取了几行、§189b 多算了几个像素、这里是求和时越界。
+        # 三种长相同一个病根：**块网格尺寸 ≠ 图尺寸**。
+        out.append([row[:min(W, len(row))] for row in up[:min(H, len(up))]])
     return out
 
 
