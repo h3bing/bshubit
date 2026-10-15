@@ -391,6 +391,14 @@ def dec_dc_ref(br, blk, al):
 
 
 def dec_ac_first(br, blk, zz, ss, se, al, eob):
+    # ★EOB 游程**必须真的跳块**（§201）：原来这里只把 EOBRUN 存进 `eob`，
+    #   下一块**照旧去读符号** —— 首扫等于**根本没实现 EOB 游程**。
+    #   藏得住是因为所有旧夹具的游程都**顶到扫描末尾**：后面没数据了，
+    #   `hdec` 返回 -1 → 整块保持全零，**结果碰巧是对的**（§195 的假绿）。
+    #   游程一旦在**扫描中间**收尾，后面还有真数据，漏跳立刻暴露。
+    if eob[0] > 0:
+        eob[0] -= 1
+        return True          # 首扫被跳过的块：AC 保持 0
     k = ss
     while k <= se:
         rs = br.hdec(zz['ac'])
@@ -399,7 +407,13 @@ def dec_ac_first(br, blk, zz, ss, se, al, eob):
         r, s = rs >> 4, rs & 15
         if s == 0:
             if r != 15:
-                eob[0] = (1 << r) + (br.bits(r) if r else 0) if OPT['eob_spec'] else (1 << r) - 1
+                v = (1 << r) + (br.bits(r) if r else 0)
+                if OPT['eob_spec'] == 0:
+                    eob[0] = (1 << r) - 1
+                elif OPT['eob_spec'] == 1:
+                    eob[0] = v
+                else:
+                    eob[0] = v - 1
                 return True
             k += 16
             continue
@@ -411,12 +425,19 @@ def dec_ac_first(br, blk, zz, ss, se, al, eob):
     return True
 
 
-OPT = {'zrl_write': 0, 'eob_spec': 0, 'newmode': 'n'}   # 变体搜索的三个自由度
-# ★ `eob_spec` **不能整体翻**（§197）：规范 F.2.3.3 是 `EOBRUN = (1<<r) + get_bits(r)`，
-# §197 造出真值系数已知的游程夹具后实测：在 **AC 首扫**上 `=1` 零容差全对、
-# `=0` 差 1 个系数。但把默认翻成 1 会让 prog.jpg / prog_acrun.jpg 从绿转红 ——
-# 因为同一个 OPT 也喂给 `dec_ac_ref`（精化），而那张夹具**只覆盖首扫**。
-# ⇒ 这个自由度**要按「首扫 / 精化」拆开**，拆之前不许动默认值。
+OPT = {'zrl_write': 0, 'eob_spec': 2, 'newmode': 'n'}   # 变体搜索的三个自由度
+# ★ `eob_spec=2` 是实测判出来的（§201），**三个取值里唯一对的**：
+#   0 → (1<<r)-1        2 → (1<<r)+bits-1  ← 默认
+#   1 → (1<<r)+bits
+# 两件实测撑住这个结论：
+#   ① **编码器口径**（闸二，门禁同口径）：EOB 游程值含**当前块**。
+#      同一张「游程在扫描中间」的档，发 9 ⇒ max|Δ|=1 绿；发 8 ⇒ max|Δ|=31 红。
+#   ② **解码器读法**（同档，我的解码器 vs libjpeg，越界格必须为 0）：
+#      =0 越界 213 / max 31   =1 越界 157 / max 31   =2 越界 0 / max 1 ✓
+# 规范 F.2.3.3 写的是 `EOBRUN = (1<<r) + get_bits(r)`，那是**含当前块**的计数；
+# 而解码器把这个值存给**后续**块用，所以必须先减一。
+# §197/§190 之所以判不出来：所有旧夹具的游程都**顶到扫描末尾**，
+# 多跳/少跳的那一块**根本不存在**，±1 于是被完全掩盖。
 
 
 def dec_ac_ref(br, blk, zz, ss, se, al, eob):
@@ -451,10 +472,13 @@ def dec_ac_ref(br, blk, zz, ss, se, al, eob):
             # 而写 (1<<0)-1=0 会**一个块都不跳**，正好差一块。
             # 两版可切（§174）：'spec' 照规范（1<<r 再加 r 个附加位），
             # 'minus1' 是本仓原写法（(1<<r)-1，不读附加位）。**由判据选，不由我拍板**。
-            if OPT['eob_spec']:
-                eob[0] = (1 << r) + (br.bits(r) if r else 0)
-            else:
+            v = (1 << r) + (br.bits(r) if r else 0)
+            if OPT['eob_spec'] == 0:
                 eob[0] = (1 << r) - 1
+            elif OPT['eob_spec'] == 1:
+                eob[0] = v
+            else:
+                eob[0] = v - 1
             return True
         # s 可能是 0（ZRL，r==15）：走 15 个零，不写新系数
         need = r

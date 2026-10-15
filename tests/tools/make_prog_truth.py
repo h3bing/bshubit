@@ -317,7 +317,110 @@ def save_checked(name, data, coefs=None):
                 ' 固化成规格 —— 不写。' % (name, worst))
     with open(os.path.join(D, name), 'wb') as f:
         f.write(data)
+    # 门禁 `check_pixels` 拿 `<name>.ref` 当唯一金标 —— 与 make_jpeg_fixtures.py
+    # 同一口径：**Pillow（libjpeg）解出来的原始像素**，入库而不是现算（§195）。
+    with open(os.path.join(D, name.replace('.jpg', '.ref')), 'wb') as f:
+        f.write(back.convert('L').tobytes() if back.mode != 'L' else back.tobytes())
     return back.size
+
+
+def make_midrun(W=32, H=32, RUN_S=4, RUN_N=9):
+    """★「游程在扫描**中间**收尾」的档（§201）—— 判 EOB 游程的**计数口径**。
+
+    ★ 为什么必须把游程放在中间：所有旧夹具的游程都**顶到扫描末尾**，
+    于是「多跳一块 / 少跳一块」的那一块**根本不存在**，±1 被完全掩盖（§190/§197
+    判不出来就是这个原因）。这张档游程之后**还有 |AC|=40 的真数据** ——
+    按 §200 实测的灵敏度，Δ=40 的像素签名 ≈10 > 2，**闸二判别得了**。
+
+    游程值口径：编码器发的值**含当前块**（实测：发 9 绿、发 8 红）。
+    """
+    bw, bh = (W + 7) // 8, (H + 7) // 8
+    nb = bw * bh
+    coefs = []
+    for i in range(nb):
+        b = [0] * 64
+        b[0] = 40 + i * 7
+        if i < RUN_S or i >= RUN_S + RUN_N:
+            b[ZIG[1]] = -40 if i % 2 else 40
+            b[ZIG[8]] = 36 if i % 3 else -36
+            b[ZIG[63]] = 40 if i % 2 == 0 else -40
+        coefs.append(b)
+
+    ac_need = {0x00}
+    for i in list(range(RUN_S)) + list(range(RUN_S + RUN_N, nb)):
+        run = 0
+        for z in range(1, 64):
+            v = coefs[i][ZIG[z]]
+            if v == 0:
+                run += 1
+                continue
+            while run >= 16:
+                ac_need.add(0xF0)
+                run -= 16
+            ac_need.add((run << 4) | category(v))
+            run = 0
+    r = 0
+    while (1 << (r + 1)) <= RUN_N:
+        r += 1
+    ac_need.add((r << 4) | 0x00)
+    dc_need = {0}
+    prev = 0
+    for i in range(nb):
+        cur = coefs[i][0]
+        dc_need.add(category(cur - prev))
+        prev = cur
+    dcb, dcv, dcc = huff_min(dc_need)
+    acb, acv, acc = huff_min(ac_need)
+
+    out = bytearray(b'\xff\xd8')
+    out += seg(0xDB, bytes([0x00]) + bytes([1] * 64))
+    out += seg(0xC4, bytes([0x00]) + bytes(dcb) + bytes(dcv))
+    out += seg(0xC4, bytes([0x10]) + bytes(acb) + bytes(acv))
+    out += seg(0xC2, bytes([8]) + H.to_bytes(2, 'big') + W.to_bytes(2, 'big') +
+               bytes([1, 1, 0x11, 0]))
+    out += seg(0xDA, bytes([1, 1, 0x00, 0, 0, 0x00]))
+    w = BitWriter()
+    prev = 0
+    for i in range(nb):
+        diff = coefs[i][0] - prev
+        prev = coefs[i][0]
+        c = category(diff)
+        code, ln = dcc[c]
+        w.put(code, ln)
+        if c:
+            w.put(mag_bits(diff, c), c)
+    out += w.flush()
+    out += seg(0xDA, bytes([1, 1, 0x00, 1, 63, 0x00]))
+    w = BitWriter()
+    for i in range(nb):
+        if i == RUN_S:
+            code, ln = acc[(r << 4) | 0x00]
+            w.put(code, ln)
+            if r:
+                w.put(RUN_N - (1 << r), r)     # ★ 值含当前块
+            continue
+        if RUN_S < i < RUN_S + RUN_N:
+            continue
+        run = 0
+        for z in range(1, 64):
+            v = coefs[i][ZIG[z]]
+            if v == 0:
+                run += 1
+                continue
+            while run >= 16:
+                code, ln = acc[0xF0]
+                w.put(code, ln)
+                run -= 16
+            c = category(v)
+            code, ln = acc[(run << 4) | c]
+            w.put(code, ln)
+            w.put(mag_bits(v, c), c)
+            run = 0
+        if run > 0:
+            code, ln = acc[0x00]
+            w.put(code, ln)
+    out += w.flush() + b'\xff\xd9'
+    return bytes(out), coefs
 
 
 def main():
@@ -365,8 +468,15 @@ def main():
               '按 §195 不入库）')
         print('                       %s' % str(e).replace('★ ', ''))
 
+    # --- 档 C：游程在扫描**中间**收尾（§201）—— 判 EOB 计数口径 ---
+    d, coefs_c = make_midrun()
+    sz = save_checked('truth_midrun.jpg', d, coefs_c)
+    print('truth_midrun.jpg     %d 字节  Pillow 解开 %s  ★ 游程在扫描中间收尾'
+          % (len(d), sz))
+
     # --- 真值落盘（**不经 Pillow**，就是我写进去的那组数）---
-    for name, cc in (('truth_no_eobrun', coefs), ('truth_eobrun', coefs_b)):
+    for name, cc in (('truth_no_eobrun', coefs), ('truth_eobrun', coefs_b),
+                   ('truth_midrun', coefs_c)):
         with open(os.path.join(D, name + '.coef'), 'w') as f:
             f.write('%d %d %d\n' % (W, H, nb))
             for b in cc:
