@@ -10,11 +10,17 @@
 #   gray.jpg       16x12 灰度基线（1 分量，无色度）
 #   prog.jpg       16x12 RGB **渐进**（SOF2，全套扫描脚本）
 #   small.jpg      8x8 RGB 基线 4:4:4（最小尺寸）
+#   cmyk_444.jpg   16x12 **4 分量 CMYK**（Adobe transform=0，四分量都 0x11）
+#   cmyk_420.jpg   16x12 **4 分量 CMYK**（transform=0；Pillow 的 subsampling=2 实际是
+#                  「分量 0（C）0x22、其余 0x11」）—— 这两张的金标是 Pillow 解回再
+#                  `convert('RGB')`，不是 CMYK 裸字节（本仓对 4 分量输出 RGB）
+#   （YCCK 的 `ycck_*.jpg` Pillow 造不出，另由 tests/tools/jpeg_write_ycck.py 生成）
 # 拒档（decode 必须回空指针）：
 #   rej_no_soi / rej_sof1 / rej_sof3 / rej_sof9 / rej_sof13   —— 非 SOF0/SOF2 的 SOF
 #   rej_comp5（5 分量）/ rej_hv3（采样因子 3）/ rej_qt4（量化表 ID 4）
 #   rej_ht4（哈夫曼表 class 4）/ rej_trunc（数据截断）/ rej_no_eoi（缺 EOI）
-#   rej_cmyk（CMYK）/ rej_prog3（渐进里引用的 AC 表未定义）
+#   rej_prog3（渐进里引用的 AC 表未定义）
+#   ★2026-10-16（bug.md §214）：**CMYK 不再是拒档**（4 分量转放行），故 `rej_cmyk` 删除。
 #
 # **色度为什么是「按子采样块取常量」**（这一条不是省事，是判据设计）：
 # 解码器的上采样是最近邻（x·h/hmax 整数除），libjpeg 默认是三角滤波（fancy）。
@@ -121,6 +127,41 @@ def write(name, data):
         f.write(data)
 
 
+def mk_cmyk(w, h):
+    """CMYK 测试图：四通道各一条不同斜率/截距的梯度（四条都上桌）。
+
+    刻意让 C/M/Y/K 都随 x,y 变化 —— 4 分量的合成 `(255-C)*(255-K)/255` 里
+    K 是**乘性**的，只有四通道都动才能把「K 漏掉 / 顺序写反」这类错逼出来。
+    """
+    im = Image.new('CMYK', (w, h))
+    px = im.load()
+    for y in range(h):
+        for x in range(w):
+            px[x, y] = ((x * 9 + y * 5) & 255, (x * 5 + y * 11) & 255,
+                        (x * 13 + y * 3) & 255, (x * 3 + y * 7) & 255)
+    return im
+
+
+def save_checked_cmyk(name, im, **kw):
+    """CMYK（Adobe transform=0）片：Pillow 写出 → Pillow 解回（CMYK）→
+    **convert('RGB')** 存金标。
+
+    本仓解码器对 4 分量**输出 RGB**（见 `jpeg.bs` 的 nf==4 分支），所以金标取
+    `convert('RGB')` 的裸交错字节，而不是 CMYK 裸字节 —— 两端必须同布局（§203）。
+    """
+    b = io.BytesIO()
+    im.save(b, format='JPEG', **kw)
+    data = b.getvalue()
+    write(name, data)
+    back = Image.open(io.BytesIO(data))
+    back.load()
+    assert back.mode == 'CMYK', (name, back.mode)
+    assert back.size == im.size, (name, back.size, im.size)
+    with open(os.path.join(D, name.replace('.jpg', '.ref')), 'wb') as f:
+        f.write(back.convert('RGB').tobytes())
+    return data, back
+
+
 def find(d, marker):
     return d.find(bytes([0xFF, marker]))
 
@@ -146,6 +187,14 @@ def main():
                          quality=95, subsampling='4:4:4', progressive=True)
     d6, _ = save_checked('small.jpg', mk_flat_chroma(8, 8, 1, 1),
                          quality=95, subsampling='4:4:4')
+
+    # ---- 4 分量放行档（bug.md §214）：CMYK（Adobe transform=0）----
+    #   cmyk_444：四分量都 0x11（不降采样）—— 只考 IDCT + 合成公式；
+    #   cmyk_420：**分量 0（C）0x22、其余 0x11**（Pillow 对 CMYK 的 subsampling=2
+    #     实际是「降 C、不降 M/Y/K」）—— 把 4 分量下的**上采样**这一维也考进来。
+    #   YCCK（transform=2）Pillow 造不出，另由 tests/tools/jpeg_write_ycck.py 生成。
+    save_checked_cmyk('cmyk_444.jpg', mk_cmyk(w, h), quality=95, subsampling=0)
+    save_checked_cmyk('cmyk_420.jpg', mk_cmyk(w, h), quality=95, subsampling=2)
 
     # ---- 拒档（手拼，改一个字节就坏在**要说清楚的那一格**上）----
     def sof0_index(d):
@@ -174,7 +223,7 @@ def main():
     #   改的是**分量 id**。三张仍会拒（改坏的字段恰好也让别的判据先红），
     #   于是**没有任何一条门禁在测「采样因子越界」这一格**。这里逐张改到真字段上。
 
-    # 5 分量：Nf = 5（本解码器只收 1 与 3）
+    # 5 分量：Nf = 5（本解码器只收 1 / 3 / 4）
     b = bytearray(d1)
     i = sof0_index(b)
     b[i + 9] = 5
@@ -213,10 +262,8 @@ def main():
     b += b'\xff\xfe\x00\x02'
     write('rej_no_eoi.jpg', bytes(b))
 
-    # CMYK（4 分量）
-    b = io.BytesIO()
-    Image.new('CMYK', (w, h)).save(b, format='JPEG')
-    write('rej_cmyk.jpg', b.getvalue())
+    # CMYK（4 分量）—— **不再是拒档**（bug.md §214）：transform 0 现在**放行**，
+    # 解出 RGB 与 Pillow `convert('RGB')` 比。正面档见下面的 cmyk_444 / cmyk_420。
 
     # 渐进：把某幅 AC 扫描的 Ta 改成一张**从未定义**的表
     b = bytearray(d5)

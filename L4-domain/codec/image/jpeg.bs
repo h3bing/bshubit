@@ -11,7 +11,11 @@
 #       倍数 2 用 libjpeg 的 fancy 三角，倍数 4（即 4:1:1）用 **复制**
 #       （libjpeg 对 >2 走 `int_upsample`，是复制不是三角；实测复制档 maxΔB=0、
 #       三角档可达 8+，见 tests/tools/jpeg_write411.py 的 probe）。
-#     · 分量数 1（灰度）与 3（YCbCr）
+#     · 分量数 1（灰度）/ 3（YCbCr）/ **4（CMYK·YCCK，2026-10-16 收，bug.md §214）**：
+#       按 Adobe APP14 的 transform 分流（0=CMYK、2=YCCK），解出 **RGB**
+#       （本仓图像 API 无 CMYK 格式）。先还原出 libjpeg/Pillow **报告的** CMYK
+#       （`= 255 − 存储值`；YCCK 的 C/M/Y = 夹到 [0,255] 的 R'G'B'），再按 Pillow
+#       `convert('RGB')` 的 `(255-C)*(255-K)/255` 转 RGB。无 APP14 时按 CMYK(0)。
 #     · 自定义量化表（4 张）与自定义哈夫曼表（DC/AC 各 4 张，槽位 0..3 / 4..7）
 #     · 重启标记 DRI/RSTn（对齐位流 + 复位 DC 预测值）
 #     · APPn / COM 段按长度跳过
@@ -30,7 +34,8 @@
 #   同一张图，基线编码与渐进编码重建的是**同一组量化系数**，故两者解码像素
 #   逐格一致（max|Δ| **= 0**）—— 这条对 Q50 量化损失免疫，任何熵编码错位都显形。
 #   **明拒**（回 0 而不是拼错图）：非 SOI 开头、SOF1/SOF3/SOF5-7/SOF9-11/
-#   SOF13-15（扩展/无损/算术/分层）、**分量数 2 或 4**（含 CMYK/YCCK）、
+#   SOF13-15（扩展/无损/算术/分层）、**分量数 2**（无标准色彩空间；
+#   4 分量 CMYK/YCCK 自 §214 起**放行**）、
 #   采样因子不在 {1,2,4}×{1,2} 内（含 3、>4、0）、量化表 ID 超 3、哈夫曼表 ID 超 3、SOS 分量不在 SOF 里
 #   或本扫描内重复、引用未定义的表（**DC-only 扫描的 Ta 按规范 A.2.4 视为无意义，
 #   不查**）、熵数据越过文件尾（截断）、**EOI 缺失**、量化表值 0、系数超出 16 位幅度。
@@ -89,7 +94,7 @@ const J_RST7 = 0xD7
 const J_COM  = 0xFE
 const J_APP0 = 0xE0
 
-const J_NCOMP = 4        # 分量槽位（1/3 在册，2/4 明拒）
+const J_NCOMP = 4        # 分量槽位（1/3/4 在册；2 明拒）
 const J_NQT   = 4        # 量化表槽位
 const J_NHT   = 8        # 哈夫曼表槽位：tc*4 + th，tc∈{0,1} th∈{0..3}
 const J_HSYM  = 256      # 每张哈夫曼表最多 256 个符号
@@ -126,7 +131,8 @@ const X_STR  = 40        # 40..43 组件平面行步长（像素）
 const X_PH   = 44        # 44..47 组件平面高（像素）
 const X_FH   = 48        # 48..51 该组件的上采样倍数（hmax / h）
 const X_FV   = 52        # 52..55 同上（vmax / v）
-const X_CELL = 56        # 上下文单元数
+const X_ADOBE = 56       # Adobe APP14 的 transform 标志（0=CMYK、2=YCCK；无 APP14 时 0）
+const X_CELL = 57        # 上下文单元数
 
 # ----------------------------------------------------------------
 # 一、小工具
@@ -802,6 +808,15 @@ fn j_scan(data: Ptr, n: I32, br: Ptr, x: Ptr, cbuf: Ptr, cpln: Ptr, qtab: Ptr, z
 # 九、IDCT 全图 + 颜色转换
 # ----------------------------------------------------------------
 
+# 夹到 [0,255]：libjpeg range_limit 的语义。
+# YCCK→CMYK 时 R'G'B' 要**先夹再取反**（否则 (−5)→C=260、越界会污染后面的乘法）。
+fn j_cl255(v: I32) -> I32:
+    when v < 0:
+        return 0
+    when v > 255:
+        return 255
+    return v
+
 # 取某组件在 (px,py) 的样本值
 #
 # 读的是**已经上采样完**的平面（cup）：解码器在 IDCT 之后对每个子采样分量
@@ -952,7 +967,7 @@ fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, ou
     # 采样 + 上色
     let ch: I32 = 1
     let fmt: I32 = HUB_IMG_FMT_GRAY
-    when nf == 3:
+    when nf == 3 || nf == 4:
         ch = 3
         fmt = HUB_IMG_FMT_RGB
     let img: HubImage = hub_image_create(w as U32, h as U32, ch as U8, 8 as U8, fmt as U8)
@@ -970,14 +985,42 @@ fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, ou
             when nf == 1:
                 ptr_write_u8(hub_ptr_add(img.pixels.data, y * img.row_stride as I32 + x2), yy as U8)
             else:
-                let cb: I32 = j_samp(x, cup, 1, x2, y)
-                let cr: I32 = j_samp(x, cup, 2, x2, y)
-                # YCbCr→RGB，系数取 ITU-R BT.601 的定点形式（1/65536 为单位）。
-                # **+32768 是 libjpeg 的 DESCALE 舍入**：少了它每通道固定少半格，
-                # 相当于整图偏暗半级 —— 肉眼几乎看不出来，比对时是稳定的 +1。
-                let rr: I32 = yy + ((91881 * (cr - 128) + 32768) >> 16)
-                let gg: I32 = yy - ((22554 * (cb - 128) + 46802 * (cr - 128) + 32768) >> 16)
-                let bb: I32 = yy + ((116130 * (cb - 128) + 32768) >> 16)
+                let rr: I32 = 0
+                let gg: I32 = 0
+                let bb: I32 = 0
+                when nf == 3:
+                    let cb: I32 = j_samp(x, cup, 1, x2, y)
+                    let cr: I32 = j_samp(x, cup, 2, x2, y)
+                    # YCbCr→RGB，系数取 ITU-R BT.601 的定点形式（1/65536 为单位）。
+                    # **+32768 是 libjpeg 的 DESCALE 舍入**：少了它每通道固定少半格，
+                    # 相当于整图偏暗半级 —— 肉眼几乎看不出来，比对时是稳定的 +1。
+                    rr = yy + ((91881 * (cr - 128) + 32768) >> 16)
+                    gg = yy - ((22554 * (cb - 128) + 46802 * (cr - 128) + 32768) >> 16)
+                    bb = yy + ((116130 * (cb - 128) + 32768) >> 16)
+                else:
+                    # **4 分量 CMYK / YCCK → RGB**（bug.md §214）。
+                    # 输出 RGB（不是 CMYK）：本仓图像 API 没有 CMYK 格式。
+                    # 先把 4 个样本还原成 **libjpeg/Pillow 报告的 CMYK**（下称 rc*），
+                    # 再套 Pillow `convert('RGB')` 的公式
+                    # `(255-C)*(255-K)/255`（四舍五入）—— 两步都是**实测**出来的（§214）：
+                    #   · 报告的 CMYK = 255 − **存储值**（四通道一起取反，libjpeg 的
+                    #     Adobe 约定）；凭空猜「存储就是 CMYK」会整图反相（实测 maxΔ=255）；
+                    #   · transform 2（YCCK）：报告 C/M/Y = 夹到 [0,255] 的 R'G'B'（601），
+                    #     报告 K = 255 − 存储 K。
+                    let p1: I32 = j_samp(x, cup, 1, x2, y)
+                    let p2: I32 = j_samp(x, cup, 2, x2, y)
+                    let p3: I32 = j_samp(x, cup, 3, x2, y)
+                    let rc0: I32 = 255 - yy
+                    let rc1: I32 = 255 - p1
+                    let rc2: I32 = 255 - p2
+                    let rk: I32 = 255 - p3
+                    when j_xg(x, X_ADOBE) == 2:
+                        rc0 = j_cl255(yy + ((91881 * (p2 - 128) + 32768) >> 16))
+                        rc1 = j_cl255(yy - ((22554 * (p1 - 128) + 46802 * (p2 - 128) + 32768) >> 16))
+                        rc2 = j_cl255(yy + ((116130 * (p1 - 128) + 32768) >> 16))
+                    rr = ((255 - rc0) * (255 - rk) + 127) / 255
+                    gg = ((255 - rc1) * (255 - rk) + 127) / 255
+                    bb = ((255 - rc2) * (255 - rk) + 127) / 255
                 when rr < 0:
                     rr = 0
                 when rr > 255:
@@ -1101,7 +1144,9 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
             let hh: I32 = j_u16(hub_ptr_add(pay, 1))
             let ww: I32 = j_u16(hub_ptr_add(pay, 3))
             let nfc: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 5)) as I32
-            when nfc != 1 && nfc != 3:
+            # 分量数：1（灰度）/ 3（YCbCr）/ **4（CMYK / YCCK，见 APP14 transform）**。
+            # 2 分量（无标准色彩空间）明拒。
+            when nfc != 1 && nfc != 3 && nfc != 4:
                 rc = -1
                 break
             when ww <= 0 || hh <= 0:
@@ -1421,6 +1466,16 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
                         continue
                     break
                 pos = pos + 1
+            continue
+
+        # Adobe APP14：4 分量时用它区分 CMYK（transform 0）与 YCCK（transform 2）。
+        # 载荷 = "Adobe"(5) + version(2) + flags0(2) + flags1(2) + transform(1)，
+        # 故 transform 在载荷偏移 11。无 APP14 的 4 分量档，libjpeg 也按 CMYK(0)
+        # 处理 —— 与上下文 calloc 的初值（0）一致，不必额外清零。
+        when mk == 0xEE:
+            when paylen >= 12 && hub_ptr_read_u8(pay) as I32 == 0x41 && hub_ptr_read_u8(hub_ptr_add(pay, 1)) as I32 == 0x64 && hub_ptr_read_u8(hub_ptr_add(pay, 2)) as I32 == 0x6F && hub_ptr_read_u8(hub_ptr_add(pay, 3)) as I32 == 0x62 && hub_ptr_read_u8(hub_ptr_add(pay, 4)) as I32 == 0x65:
+                j_xs(x, X_ADOBE, hub_ptr_read_u8(hub_ptr_add(pay, 11)) as I32)
+            pos = segend
             continue
 
         # APPn / COM / 其余带长度段：按长度跳过

@@ -17319,7 +17319,7 @@ libjpeg 的校正位缓冲**分两批**，`emit_eobrun` 只冲**前一批**：
    · **承重核对（逐张反向注入）**：
        - `rej_hv3`（采样 3）：去掉采样校验 ⇒ `rej_hv3.jpg.reject rc=1`（**解出来了**）
          ⇒ **精确承重**（这是本轮新拿到的承重拒档）。
-       - `rej_cmyk`：去掉分量数校验 ⇒ 它变红 ⇒ 分量数校验对 **CMYK** 承重。
+       - `rej_cmyk`：去掉分量数校验 ⇒ 它变红 ⇒ 分量数校验对 **CMYK** 承重（★该拒档已随 §214「4 分量转放行」**删除**；现在分量数校验由 `rej_comp5` 承重，而它只是「命中但不唯一承重」）。
        - `rej_comp5` / `rej_qt4` / `rej_ht4`：去掉各自的那条校验后**仍然拒**
          （comp5 被段长一致性拦、qt4/ht4 被「引用未定义的表」拦）⇒ **命中但不唯一承重**。
          要唯一起红需真造 5 分量 / 用表 4 的档，本仓不收这些形态，故**照实说明、不假装承重**
@@ -17356,3 +17356,55 @@ libjpeg 的校正位缓冲**分两批**，`emit_eobrun` 只冲**前一批**：
      且**进了金标**（`--quiet` 不抑制 `hub_println`）—— 本轮未动，另记一笔。
 
 §213 END
+
+## §214 ★JPEG 4 分量（CMYK / YCCK）转放行：报告的 CMYK ≠ 存储值 —— 2026-10-16
+
+**问题**：用户要求「尽可能实现完整的 jpeg 编解码器」。第一项高价值缺口：**4 分量
+（CMYK / YCCK）此前被明拒**（SOF 校验 `nfc != 1 && nfc != 3`），而它在印刷 / 扫描仪 /
+部分 PDF 抽取里不罕见。本轮收口：**4 分量放行，解出 RGB**，并配可承重的门禁。
+
+**凭据（都是实测，不是读注释）**：
+   · Pillow 能写 CMYK JPEG（4 分量），但**永远发 transform=0**（实测 subsampling 0/1/2
+     三档，APP14 的 transform 字节都是 0）⇒ Pillow **造不出 YCCK**。
+   · 「存储值 vs Pillow 报告值」用**无损常量探针**读出来（我的编码器 + 量化表全 1、
+     恒定四平面，DCT 无损）：
+       - transform 0：存储 (10,20,30,40) → Pillow 报告 (245,235,225,215) = **255−存储**（四通道一起取反）；
+       - transform 2：R'G'B'=(10,20,30)、K 存储=40 → Pillow 报告 (10,20,30,215)，
+         即 C/M/Y = **夹到 [0,255] 的 R'G'B'**、K = **255−存储 K**。
+     ⇒ **存储值不是 CMYK**。拿「存储 = CMYK」直接解，整图反相（实测 maxΔ=**255**）。
+   · Pillow `convert('RGB')` 在**报告的** CMYK 上的公式（全图 1152 样本 0 误差）：
+     `R=((255-C)*(255-K)+127)/255`（四舍五入），G/B 同理。
+
+**修实**（`L4-domain/codec/image/jpeg.bs`，`j_render` 的 nf==4 分支）：
+   · SOF 校验 `nfc != 1 && nfc != 3` → `… && nfc != 4`；
+   · APP14 段读 transform（载荷偏移 11，先校验 `Adobe` 签名）存进**新上下文槽** `X_ADOBE`
+     （`X_CELL` 56→57；无 APP14 时默认 0 = CMYK，与 calloc 初值一致，不必额外清零）；
+   · 先把四个样本还原成**报告的** CMYK（transform 0：`255−存储`；transform 2：
+     `C/M/Y = 夹到[0,255]的R'G'B'`、`K = 255−存储`），再套上面的 `convert` 公式。
+   输出 **RGB**：本仓图像 API 没有 CMYK 格式（只有 GRAY/GRAYA/RGB/RGBA/PAL），
+   且 libjpeg 本身也只给 CMYK、把「CMYK→RGB 怎么合」留给调用方。
+
+**夹具（金标 = Pillow 解回再 `convert('RGB')`）**：
+   · `cmyk_444.jpg` / `cmyk_420.jpg` 由 `make_jpeg_fixtures.py` 用 Pillow 写
+     （**只发 transform=0**）；`cmyk_420` 的 `subsampling=2` 落到「分量 0（C）`0x22`、
+     其余 `0x11`」—— 把 4 分量下的**上采样**这一维也考进来。
+   · `ycck_444.jpg` / `ycck_420.jpg` 由**新写的独立编码器** `tests/tools/jpeg_write_ycck.py`
+     产出（Pillow 造不出 YCCK）；金标仍是 **Pillow（libjpeg）解回** —— 判据是「BS 对 libjpeg」。
+   · 实测与 Pillow 的 max|Δ|：cmyk_444 **2** / cmyk_420 **3** / ycck_444 **3** / ycck_420 **2**。
+
+**门禁承重（三条反向注入，各精确红）**：
+   · 把 SOF 校验改回 `!=1 && !=3` → 精确红 **{cmyk_444.decode, cmyk_420.decode,
+     ycck_444.decode, ycck_420.decode, jpeg.units}**（去放行）；
+   · 禁掉 transform==2 分支（改判 `X_ADOBE==99`）→ 精确红 **{ycck_444.maxdiff,
+     ycck_444.over, ycck_420.maxdiff, ycck_420.over}**（cmyk 两档全绿 —— 证明分流判据
+     确实按 transform 走，不是「只要 4 分量都同一套」）；
+   · 去掉 255 取反（按「存储 = CMYK」解）→ **四张全红**（maxΔ 165~255）。
+   · `rej_cmyk.jpg` **删除**（陈旧拒档），拒档 13 → **12**；`TO_UNITS` 181 → **212**。
+
+**未收 / 边界（诚实记名）**：
+   · 输出 RGB 走的是 Pillow 的 app 级 `convert` 公式，**不是** libjpeg 的 CMYK 输出；
+     对**真正的 Adobe 片**（Photoshop 存的取反 CMYK），本仓与 Pillow 行为一致
+     （都以「存储值取反」为准）—— 这与「人眼看到的色」是否一致是另一码事。
+   · 渐进 4 分量（YCCK 渐进）代码路径通用，但**无夹具、未记门禁** —— 不算已收。
+
+§214 END
