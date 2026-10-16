@@ -11,6 +11,11 @@
 #       倍数 2 用 libjpeg 的 fancy 三角，倍数 4（即 4:1:1）用 **复制**
 #       （libjpeg 对 >2 走 `int_upsample`，是复制不是三角；实测复制档 maxΔB=0、
 #       三角档可达 8+，见 tests/tools/jpeg_write411.py 的 probe）。
+#     · **EXIF**（2026-10-16 收，bug.md §215）：APP1 的 Orientation（IFD0 tag 0x0112）
+#       1..8 解码后**自动转正**（Pillow `ImageOps.exif_transpose` 的八种几何；全局
+#       `j_dec_autorot=0` 回存储序，即 `Image.open` 那份）；另有两只入口
+#       `jpeg_exif_orientation`（取方向档位）与 `jpeg_exif_thumbnail`（解 IFD1 的
+#       `0x0201/0x0202` 指向的**内嵌缩略图**，交给主解码器本身解）。TIFF 大小端都收。
 #     · 分量数 1（灰度）/ 3（YCbCr）/ **4（CMYK·YCCK，2026-10-16 收，bug.md §214）**：
 #       按 Adobe APP14 的 transform 分流（0=CMYK、2=YCCK），解出 **RGB**
 #       （本仓图像 API 无 CMYK 格式）。先还原出 libjpeg/Pillow **报告的** CMYK
@@ -41,7 +46,8 @@
 #   不查**）、熵数据越过文件尾（截断）、**EOI 缺失**、量化表值 0、系数超出 16 位幅度。
 #   **未收**（诚实记名）：渐进编码只支持 4:2:0；采样因子 **3** 与 **>4** 明拒
 #     （解码器只在 {1,2,4}×{1,2} 内收）；分层 JPEG、算术编码、无损 JPEG、
-#     JPEG-LS、16 位样本精度、ICC/EXIF 方向、缩略图提取。
+#     JPEG-LS、16 位样本精度、ICC。编码侧**不写** EXIF（`jpeg_encode` 只收
+#     HubImage，没有元数据入参；方向/缩略图是**解码侧**能力）。
 #   ★2026-10-16 补 4:1:1（bug.md §213）：此前「4:1:1」在记录里指的是 **4:4:0**
 #     （编码器 ssm=2 的 Y 采样 (1,2)），真 4:1:1（h=4）被采样校验 `>2` 明拒 ——
 #     即需求里的 4:1:1 **从未实现**。本轮补：解码收 h=4 并按 libjpeg 用复制上采样、
@@ -54,7 +60,7 @@
 #     ③ 亮度 AC 表从 0xE1 起整段缺失、还混入非法 0x3B/0x3C/0x3D；④ 渐进 DC 首次
 #     对**全精度** DC 差分再移位（应先把 DC 点变换再差分）。逐条与红集见 bug.md §212。
 # @related: L4-domain/codec/image/tiff.bs, L4-domain/codec/image/png.bs, L4-domain/media/hub_image.bs
-# @ai_keywords: JPEG, JFIF, 基线, 渐进, DCT, 哈夫曼, 量化表, YCbCr, IDCT, 解码, codec
+# @ai_keywords: JPEG, JFIF, 基线, 渐进, DCT, 哈夫曼, 量化表, YCbCr, IDCT, 解码, codec, EXIF, 方向, 缩略图
 # @usage: codec_register(jpeg_codec()) 后 codec_decode("jpeg", data, n) 返回 HubImage
 # @complexity: very high
 # ================================================================
@@ -132,7 +138,15 @@ const X_PH   = 44        # 44..47 组件平面高（像素）
 const X_FH   = 48        # 48..51 该组件的上采样倍数（hmax / h）
 const X_FV   = 52        # 52..55 同上（vmax / v）
 const X_ADOBE = 56       # Adobe APP14 的 transform 标志（0=CMYK、2=YCCK；无 APP14 时 0）
-const X_CELL = 57        # 上下文单元数
+const X_EXIF = 57        # APP1 Exif 的 Orientation（1..8；无 Exif / 非法一律 0 = 不转）
+const X_CELL = 58        # 上下文单元数
+
+# EXIF 方向自动转正开关（bug.md §215）。默认**开**：手机照片几乎全带 Orientation，
+# 解码器不转的话调用方拿到的是一张躺着/镜像的图 —— 那是「显示层的事」，但本仓
+# 没有比解码器更适合落这一刀的地方。置 0 回到 libjpeg/Pillow `Image.open` 的**存储序**
+# （Pillow 的 `Image.open` 也不转，要说得转得自己调 `ImageOps.exif_transpose`）。
+# 两档都有独立裁判：开 ↔ `exif_transpose`，关 ↔ `Image.open` 裸像素。
+let j_dec_autorot: I32 = 1
 
 # ----------------------------------------------------------------
 # 一、小工具
@@ -965,12 +979,23 @@ fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, ou
         ci = ci + 1
     ptr_free(mid)
     # 采样 + 上色
+    # EXIF 方向（bug.md §215）：o ∈ {2..8} 时每个像素写到**转正后**的目标坐标，
+    # 目标尺寸在 o>=5 的四档与存储尺寸互换。o==1（无 Exif / 非法值 / 关掉开关）恒等。
+    # 上色仍在**源**坐标 (x2,y) 上做，只有落笔坐标改 —— 转置是双射，逐格写满不重叠。
+    let o: I32 = j_xg(x, X_EXIF)
+    when j_dec_autorot == 0 || o < 2 || o > 8:
+        o = 1
+    let ow: I32 = w
+    let oh: I32 = h
+    when o >= 5:
+        ow = h
+        oh = w
     let ch: I32 = 1
     let fmt: I32 = HUB_IMG_FMT_GRAY
     when nf == 3 || nf == 4:
         ch = 3
         fmt = HUB_IMG_FMT_RGB
-    let img: HubImage = hub_image_create(w as U32, h as U32, ch as U8, 8 as U8, fmt as U8)
+    let img: HubImage = hub_image_create(ow as U32, oh as U32, ch as U8, 8 as U8, fmt as U8)
     when img.width == 0:
         return -1
     let y: I32 = 0
@@ -981,9 +1006,32 @@ fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, ou
         loop:
             when x2 >= w:
                 break
+            # 源 (x2,y) → 目标 (dx,dy)。八档与 Pillow `ImageOps.exif_transpose` 逐格实
+            # 测相同（见 tests/tools/make_jpeg_fixtures.py 的 probe 与门禁 ⑥）。
+            let dx: I32 = x2
+            let dy: I32 = y
+            when o == 2:
+                dx = w - 1 - x2
+            when o == 3:
+                dx = w - 1 - x2
+                dy = h - 1 - y
+            when o == 4:
+                dy = h - 1 - y
+            when o == 5:
+                dx = y
+                dy = x2
+            when o == 6:
+                dx = h - 1 - y
+                dy = x2
+            when o == 7:
+                dx = h - 1 - y
+                dy = w - 1 - x2
+            when o == 8:
+                dx = y
+                dy = w - 1 - x2
             let yy: I32 = j_samp(x, cup, 0, x2, y)
             when nf == 1:
-                ptr_write_u8(hub_ptr_add(img.pixels.data, y * img.row_stride as I32 + x2), yy as U8)
+                ptr_write_u8(hub_ptr_add(img.pixels.data, dy * img.row_stride as I32 + dx), yy as U8)
             else:
                 let rr: I32 = 0
                 let gg: I32 = 0
@@ -1033,18 +1081,169 @@ fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, ou
                     bb = 0
                 when bb > 255:
                     bb = 255
-                let dst: I32 = y * img.row_stride as I32 + x2 * 3
+                let dst: I32 = dy * img.row_stride as I32 + dx * 3
                 ptr_write_u8(hub_ptr_add(img.pixels.data, dst), rr as U8)
                 ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 1), gg as U8)
                 ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 2), bb as U8)
             x2 = x2 + 1
         y = y + 1
-    img.pixels.len = (w * h * ch) as U32
+    img.pixels.len = (ow * oh * ch) as U32
     let hp: Ptr = ptr_calloc(HUB_IMAGE_SIZE as U64, 1)
     ptr_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
     # 像素区所有权**随头一起交出去**（与 tiff_decode / png_decode 同一收法）：
     # 调用方拿到的是一张能直接 hub_image_free 的图，不是借来的视图。
     ptr_write_ptr(out, hp)
+    return 0
+
+# ----------------------------------------------------------------
+# 九·五、EXIF：方向（Orientation）与内嵌缩略图
+#
+# EXIF 装在 APP1（`FF E1`）里，载荷以 `Exif\0\0` 开头，其后是**一小段 TIFF**
+# （"II"/"MM" + 魔数 42 + IFD0 偏移）。方向在 IFD0 的 tag `0x0112`（SHORT，1..8）；
+# 内嵌缩略图在 **IFD1**（IFD0 的 next-IFD 指针指向它），由
+# `0x0201`（JPEGInterchangeFormat，相对 TIFF 头起算的偏移）与
+# `0x0202`（…Length）两张 LONG 标出。缩略图本身是一条完整 JPEG。
+#
+# 这几只函数只做**读**，不判整份文件合不合法：任何形状不对（字节序不认识、
+# 魔数不是 42、IFD 越界、类型不是 SHORT/LONG、计数不是 1……）一律回 -1 / 0，
+# 解主流程照常走 —— **元数据坏不该让主图解不出来**（与 APP14 同一纪律）。
+# ----------------------------------------------------------------
+
+# 读 16 位，字节序由 be 定（be!=0 大端）
+fn j_exu16(p: Ptr, be: I32) -> I32:
+    let a: I32 = hub_ptr_read_u8(p) as I32
+    let b: I32 = hub_ptr_read_u8(hub_ptr_add(p, 1)) as I32
+    when be != 0:
+        return (a << 8) | b
+    return (b << 8) | a
+
+# 读 32 位，字节序由 be 定（返回 I32；EXIF 里的偏移远小于 2^31，不涉符号）
+#
+# ★这里**必须按字节序拼**，不能写死「先读的那半是高 16 位」（2026-10-16，见 bug.md §215）：
+#   写成 `(w0<<16)|w1` 在小端下把偏移乘了 65536 —— 而 Pillow 的 `Image.Exif` 写出来是
+#   **大端（MM）**，恰好对；于是这个错**只在手拼的小端（II）档上现形**。
+#   本仓两类夹具正好各占一端（方向档走 Pillow=MM、缩略图档手拼=II），两笔都进门禁。
+fn j_exu32(p: Ptr, be: I32) -> I32:
+    let w0: I32 = j_exu16(p, be)
+    let w1: I32 = j_exu16(hub_ptr_add(p, 2), be)
+    when be != 0:
+        return (w0 << 16) | w1
+    return (w1 << 16) | w0
+
+# APP1 载荷是否以 `Exif\0\0` 开头；是则回 TIFF 头在载荷内的偏移（恒为 6），否则 -1
+fn j_exif_tiff_off(pay: Ptr, paylen: I32) -> I32:
+    when paylen < 6:
+        return -1
+    when hub_ptr_read_u8(pay) as I32 == 0x45 && hub_ptr_read_u8(hub_ptr_add(pay, 1)) as I32 == 0x78 && hub_ptr_read_u8(hub_ptr_add(pay, 2)) as I32 == 0x69 && hub_ptr_read_u8(hub_ptr_add(pay, 3)) as I32 == 0x66 && hub_ptr_read_u8(hub_ptr_add(pay, 4)) as I32 == 0 && hub_ptr_read_u8(hub_ptr_add(pay, 5)) as I32 == 0:
+        return 6
+    return -1
+
+# 在段流里找 APP1 Exif，回 **TIFF 头在 data 内的绝对偏移**；找不到 / 走到 SOS·EOI 回 -1。
+# 与 `jpeg_decode` 的标记扫描同形：先扫到 0xFF，再读标记码，再按段长跳过。
+# 舍跟 JPEG 解码器「同一条腿」的写法：元数据扫描若自己另发明一套，就会与解码器
+# 对「段长算不算标记那 2 字节」这类口径各说各话（§213 那一族）。
+fn j_exif_seg(data: Ptr, n: I32) -> I32:
+    let pos: I32 = 2
+    loop:
+        # 找下一个标记（跳过填充字节）
+        loop:
+            when pos + 1 >= n:
+                return -1
+            when hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32 == 255:
+                break
+            pos = pos + 1
+        let mk: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + 1)) as I32
+        pos = pos + 2
+        when mk == J_SOS || mk == J_EOI:
+            return -1
+        when mk == 0x01 || (mk >= J_RST0 && mk <= J_RST7):
+            continue
+        when pos + 2 > n:
+            return -1
+        let seglen: I32 = j_u16(hub_ptr_add(data, pos))
+        when seglen < 2 || pos + seglen > n:
+            return -1
+        when mk == 0xE1 && j_exif_tiff_off(hub_ptr_add(data, pos + 2), seglen - 2) == 6:
+            return pos + 2 + 6
+        pos = pos + seglen
+    return -1
+
+# TIFF 头：认字节序 + 魔数 42。回 0/1（0=II 小端、1=MM 大端），坏回 -1
+fn j_ex_bo(data: Ptr, n: I32, tiff: I32) -> I32:
+    when tiff < 0 || tiff + 8 > n:
+        return -1
+    let a: I32 = hub_ptr_read_u8(hub_ptr_add(data, tiff)) as I32
+    let b: I32 = hub_ptr_read_u8(hub_ptr_add(data, tiff + 1)) as I32
+    let be: I32 = -1
+    when a == 0x49 && b == 0x49:
+        be = 0
+    when a == 0x4D && b == 0x4D:
+        be = 1
+    when be < 0:
+        return -1
+    when j_exu16(hub_ptr_add(data, tiff + 2), be) != 42:
+        return -1
+    return be
+
+# IFD0 的绝对偏移；越界回 -1
+fn j_ex_ifd0(data: Ptr, n: I32, tiff: I32, be: I32) -> I32:
+    let off: I32 = j_exu32(hub_ptr_add(data, tiff + 4), be)
+    when off < 8 || tiff + off + 2 > n:
+        return -1
+    return tiff + off
+
+# IFD1（缩略图那本目录）的绝对偏移：IFD0 条目之后 4 字节的 next-IFD 指针。
+# 指针为 0（没有下一本）或越界回 -1。
+fn j_ex_ifd1(data: Ptr, n: I32, tiff: I32, ifd0: I32, be: I32) -> I32:
+    when ifd0 + 2 > n:
+        return -1
+    let cnt: I32 = j_exu16(hub_ptr_add(data, ifd0), be)
+    let nx: I32 = ifd0 + 2 + cnt * 12
+    when nx + 4 > n:
+        return -1
+    let off: I32 = j_exu32(hub_ptr_add(data, nx), be)
+    when off == 0 || tiff + off + 2 > n:
+        return -1
+    return tiff + off
+
+# 在 ifd 里找 tag 的**单个标量**（类型 SHORT=3 / LONG=4、计数=1）。
+# 找到回其值，否则 / 形状不对回 -1。**不跟外链**：EXIF 的方向与缩略图两张
+# 都是计数 1 的内联值，外链那一支不接受（少一支就少一类越界读）。
+fn j_ex_tag(data: Ptr, n: I32, ifd: I32, be: I32, tag: I32) -> I32:
+    when ifd + 2 > n:
+        return -1
+    let cnt: I32 = j_exu16(hub_ptr_add(data, ifd), be)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return -1
+        let e: I32 = ifd + 2 + i * 12
+        when e + 12 > n:
+            return -1
+        when j_exu16(hub_ptr_add(data, e), be) == tag:
+            let typ: I32 = j_exu16(hub_ptr_add(data, e + 2), be)
+            let c: I32 = j_exu32(hub_ptr_add(data, e + 4), be)
+            when c != 1:
+                return -1
+            when typ == 3:
+                return j_exu16(hub_ptr_add(data, e + 8), be)
+            when typ == 4:
+                return j_exu32(hub_ptr_add(data, e + 8), be)
+            return -1
+        i = i + 1
+    return -1
+
+# 从 TIFF 头偏移取方向：1..8 回原值，其余（含缺失 / 非法）回 0
+fn j_exif_orient(data: Ptr, n: I32, tiff: I32) -> I32:
+    let be: I32 = j_ex_bo(data, n, tiff)
+    when be < 0:
+        return 0
+    let ifd0: I32 = j_ex_ifd0(data, n, tiff, be)
+    when ifd0 < 0:
+        return 0
+    let v: I32 = j_ex_tag(data, n, ifd0, be, 0x0112)
+    when v >= 1 && v <= 8:
+        return v
     return 0
 
 # ----------------------------------------------------------------
@@ -1468,6 +1667,14 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
                 pos = pos + 1
             continue
 
+        # APP1 Exif：取 IFD0 的 Orientation（0x0112）。坏 / 缺一律当 0（不转）。
+        # 主图解码照常 —— 元数据坏不该让主图解不出来（与下面 APP14 同一纪律）。
+        when mk == 0xE1:
+            when j_exif_tiff_off(pay, paylen) == 6:
+                j_xs(x, X_EXIF, j_exif_orient(pay, paylen, 6))
+            pos = segend
+            continue
+
         # Adobe APP14：4 分量时用它区分 CMYK（transform 0）与 YCCK（transform 2）。
         # 载荷 = "Adobe"(5) + version(2) + flags0(2) + flags1(2) + transform(1)，
         # 故 transform 在载荷偏移 11。无 APP14 的 4 分量档，libjpeg 也按 CMYK(0)
@@ -1525,6 +1732,50 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
             ptr_free(imgp)
         return 0 as Ptr
     return imgp as Ptr
+
+# ----------------------------------------------------------------
+# 十·五、EXIF 公共入口
+# ----------------------------------------------------------------
+
+# 取一份 JPEG 的 EXIF 方向：1..8 回原值；无 EXIF / 载荷坏 / 值非法回 0。
+# 与 `jpeg_decode` 解主图**各走各的**（这是给「只想问方向、不想解整张图」的调用方）；
+# 两者共用同一套 `j_exif_*` 原语，不会对「方向在哪一格」各说各话。
+fn jpeg_exif_orientation(data: Ptr, n: I32) -> I32:
+    when data == 0 as Ptr || n < 8:
+        return 0
+    let tiff: I32 = j_exif_seg(data, n)
+    when tiff < 0:
+        return 0
+    return j_exif_orient(data, n, tiff)
+
+# 解出内嵌缩略图（IFD1 的 JPEGInterchangeFormat/Length 指出的那条完整 JPEG），
+# 交回一张 HubImage；没有缩略图 / 载荷坏 / 越界一律回 0。
+#
+# 走的是**主解码器本身**（`jpeg_decode`），不是另写一条缩略图解码 —— 缩略图就是
+# 一条普通 JPEG，另写一条等于把「解码器」这一件事做两遍，两遍迟早不一致。
+# 缩略图自带的 EXIF（若有）由这一次 `jpeg_decode` 自己按 `j_dec_autorot` 处置。
+fn jpeg_exif_thumbnail(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n < 8:
+        return 0 as Ptr
+    let tiff: I32 = j_exif_seg(data, n)
+    when tiff < 0:
+        return 0 as Ptr
+    let be: I32 = j_ex_bo(data, n, tiff)
+    when be < 0:
+        return 0 as Ptr
+    let ifd0: I32 = j_ex_ifd0(data, n, tiff, be)
+    when ifd0 < 0:
+        return 0 as Ptr
+    let ifd1: I32 = j_ex_ifd1(data, n, tiff, ifd0, be)
+    when ifd1 < 0:
+        return 0 as Ptr
+    let off: I32 = j_ex_tag(data, n, ifd1, be, 0x0201)
+    let len: I32 = j_ex_tag(data, n, ifd1, be, 0x0202)
+    when off <= 0 || len < 4:
+        return 0 as Ptr
+    when tiff + off + len > n:
+        return 0 as Ptr
+    return jpeg_decode(hub_ptr_add(data, tiff + off), len)
 
 # ----------------------------------------------------------------
 # 十一、编码：基线 DCT SOF0（灰度 + RGB→YCbCr 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4 / 4:1:1）

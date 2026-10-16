@@ -17408,3 +17408,82 @@ libjpeg 的校正位缓冲**分两批**，`emit_eobrun` 只冲**前一批**：
    · 渐进 4 分量（YCCK 渐进）代码路径通用，但**无夹具、未记门禁** —— 不算已收。
 
 §214 END
+
+## §215 ★JPEG EXIF：方向自动转正 + 内嵌缩略图 —— 一个被 Pillow「大端」藏住的字节序 bug —— 2026-10-16
+
+**目标**（完整性清单第 2 项）：手机照片几乎全带 EXIF —— 解码后按 `Orientation` **自动转正**，
+并暴露**内嵌缩略图**。此前 `jpeg.bs` 头注把「ICC/EXIF 方向、缩略图提取」列在**未收**。
+
+**先量，再写**（不猜几何、不猜字节序）：
+
+   · 方向八种几何的裁判是 Pillow 自己的 `ImageOps.exif_transpose`。把我要写的
+     源→目标坐标映射**先写成 Python**，对八档逐格与它比 —— 八档全 IDENTICAL
+     才动手写 BS。映射（源 `(x,y)`，`w×h`；`o>=5` 目标尺寸 `h×w`）：
+       o2 `(w-1-x,y)` · o3 `(w-1-x,h-1-y)` · o4 `(x,h-1-y)` ·
+       o5 `(y,x)` · o6 `(h-1-y,x)` · o7 `(h-1-y,w-1-x)` · o8 `(y,w-1-x)`。
+   · **Pillow 的 `Image.Exif` 写出来的 TIFF 是「大端（MM）」**（实测 `exif_o*.jpg`
+     的 TIFF 头 = `MM`）。它写不出 IFD1 内嵌缩略图 ⇒ 缩略图夹具得**手拼 TIFF**，
+     而手拼那份我用的是**小端（II）**。两类夹具正好各占一端。
+
+**★量出来的真 bug（`j_exu32` 字节序，反思在第 6 条）**：我第一版写的是
+   `let hi = j_exu16(p); let lo = j_exu16(p+2); return (hi<<16)|lo` ——
+   即「先读的 16 位当高半」。这只在**大端**下成立：小端下它把每个偏移乘了 **65536**。
+   症状是缩略图 `decode` 回 0（`j_ex_ifd0` 算出 `tiff+524288`、越界即拒）。
+   **而方向八档一开始全绿** —— 因为 Pillow 写的是 MM，恰好落在正确那一支。
+   写法改成按 `be` 分两支（BE：`w0<<16|w1`；LE：`w1<<16|w0`），八档与小端档才都对。
+
+**修实**（`L4-domain/codec/image/jpeg.bs`）：
+   · 新上下文槽 `X_EXIF`（`X_CELL` 57→**58**）；全局开关 `j_dec_autorot`（默认 1）。
+   · APP1（`FF E1`）解析：载荷以 `Exif\0\0` 开头 → TIFF（`II`/`MM` + 魔数 42 +
+     IFD0 偏移）→ IFD0 的 tag `0x0112`（SHORT）。**坏 / 缺一律当 0（不转）** ——
+     元数据坏不该让主图解不出来（与 APP14 同一纪律）。形状不对（字节序不认识、
+     魔数不是 42、IFD 越界、类型非 SHORT/LONG、计数非 1、外链值）一律回 -1/0。
+   · `j_render` 落笔坐标按方向改（上色仍在**源**坐标做，只有落笔坐标换；
+     `o>=5` 时目标宽高互换）。**不是**解完再整张重排 —— 不额外多一份像素缓冲。
+   · 两只公共入口（主图之外单开，共用同一套 `j_exif_*` 原语）：
+     `jpeg_exif_orientation(data,n)`（取 1..8 / 0）、
+     `jpeg_exif_thumbnail(data,n)`（IFD1 的 `0x0201` JPEGInterchangeFormat +
+     `0x0202` …Length 指出的那条**完整 JPEG**，**交给主解码器 `jpeg_decode` 本身**解 ——
+     缩略图就是一条普通 JPEG，另写一条解码等于把同一件事做两遍）。
+
+**夹具**（`tests/tools/make_jpeg_fixtures.py`，金标全部入库为裸像素）：
+   · `exif_o1..o8.jpg`：Pillow 写方向 1..8，金标 = `exif_transpose` 裸像素
+     （**独立裁判**）；`o5..o8` 宽高互换（16×12 → **12×16**）。
+     `exif_o6.raw` = Pillow 原样解（`j_dec_autorot=0` 那一档的参照）。
+   · `exif_le6.jpg`：**手拼的小端（II）**方向档 6 —— 唯一能照出上面那个字节序 bug 的档。
+   · `exif_thumb.jpg`：主图 16×12 + IFD1 内嵌缩略图（8×6 的完整 JPEG）。手拼的
+     布局由生成端 `parse_exif_thumb`（**另写一遍**的结构化解析）复核后入库 ——
+     自己拼自己验等于没验。`exif_thumb.ref` = 主图、`exif_thumb.thumb.ref` = 缩略图。
+   · `exif_bad.jpg`：方向写成 **9（非法）**、且**无 IFD1** 的边界档。
+   · 实测与 Pillow 的 max|Δ|：方向八档 + 小端档 **全 3**、缩略图 **3**、
+     `j_dec_autorot=0` 回存储序 **3**（都在 TOL_BASE=8 内）。
+
+**门禁**（`tests/cases/jpeg.bs`）：新增 **105** 判线 —— 方向标签 3 + 九档
+   `check_pixels` 72（八方向 + 小端）+ 关开关 8 + 缩略图（主图 8 + 缩略图 8）+
+   三条 `nothumb` 3 + 两条零方向标签 2 + 边界维度 1。`TO_UNITS` 212 → **317**。
+   `check_pixels` 拆成「解码」与「逐格比对（`check_gold`）」两半，让三种金标
+   （`.ref` / `.raw` / `.thumb.ref`）共用同一只比对口 —— 拆完 `tests/expected/jpeg.out`
+   里**只有 `units` 那一行变**（逐行 diff 核对过：无任何旧判线被改动）。
+
+**承重（四笔反向注入，红集全部精确）**：
+   · 关掉方向落笔（`let o = 1`）→ 精确红 **31 行**：o2/o3/o4 各 `.maxdiff`+`.over`（6）、
+     o5~o8 与 le6 各 `.w`+`.h`+`.stride`+`.maxdiff`+`.over`（25）；o1 与 raw/缩略图不动。
+   · APP1 不置 `X_EXIF` → 同样 **31 行**（与上一笔分头证明「读」与「用」两段）。
+   · `j_exu32` 小端拼法退回「先读的是高半」→ 精确红 **{exif_le6.otag, exif_le6.w/h/stride/
+     maxdiff/over, exif_thumb.thumb.decode, jpeg.units}**（**8 行**）——
+     大端的方向档全绿，正是这个 bug 当初藏身之处；`jpeg.units` 跟着红是因为
+     `check_gold` 解码失败即短路、判线数掉下守卫值（**这本身是覆盖守卫在起作用**）。
+   · 缩略图 Length 读成 `0x0201`（偏移当长度）→ 精确红 **{exif_thumb.thumb.decode,
+     jpeg.units}**（**2 行**）。
+
+**未收 / 边界（诚实记名）**：
+   · **编码侧不写 EXIF**：`jpeg_encode(img: HubImage)` 没有元数据入参，方向/缩略图
+     是**解码侧**能力；往返一次会**丢掉**原文件的 EXIF（像素按转正后写出）。
+   · **ICC profile** 仍未收（列在未收里没动）。
+   · 缩略图的 EXIF 若自带方向，由那次 `jpeg_decode` 自己按 `j_dec_autorot` 处置
+     （无专门夹具覆盖这条嵌套；未记门禁）。
+   · 只在**标记扫描到 SOS/EOI 前**找 APP1（EXIF 恒在主图数据之前）；APP1 里
+     `Exif` 标记之后若有别的用途（如 XMP 的 `http://ns.adobe.com/xap/1.0/`）不认，
+     按普通段跳过 —— 不误当方向。
+
+§215 END

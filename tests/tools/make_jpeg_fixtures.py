@@ -15,6 +15,14 @@
 #                  「分量 0（C）0x22、其余 0x11」）—— 这两张的金标是 Pillow 解回再
 #                  `convert('RGB')`，不是 CMYK 裸字节（本仓对 4 分量输出 RGB）
 #   （YCCK 的 `ycck_*.jpg` Pillow 造不出，另由 tests/tools/jpeg_write_ycck.py 生成）
+#   exif_o1..o8.jpg 16x12 基线 4:4:4 **各带一种 EXIF Orientation（1..8）**。
+#                  金标 = Pillow `ImageOps.exif_transpose` 的裸像素（独立裁判）；
+#                  o5..o8 四档宽高互换（→12x16）。exif_o6.raw = Pillow 原样解，
+#                  给 `j_dec_autorot=0`（不转）那一档当参照。
+#   exif_thumb.jpg  16x12 主图 + APP1 的 **IFD1 内嵌缩略图**（8x6 的完整 JPEG）。
+#                  `exif_thumb.ref` = 主图；`exif_thumb.thumb.ref` = 缩略图。
+#   exif_bad.jpg    APP1 方向写成 9（非法）、且**无 IFD1** 的边界档。
+#   exif_le6.jpg    手拼的**小端（II）** EXIF，方向 6（Pillow 写的是大端，II 只能手拼）。
 # 拒档（decode 必须回空指针）：
 #   rej_no_soi / rej_sof1 / rej_sof3 / rej_sof9 / rej_sof13   —— 非 SOF0/SOF2 的 SOF
 #   rej_comp5（5 分量）/ rej_hv3（采样因子 3）/ rej_qt4（量化表 ID 4）
@@ -70,9 +78,10 @@ def make_acrun():
 
 
 # Y 仍然是满幅梯度（逼 IDCT 与 AC 解码），色度是块内常量（消掉上采样这一维）。
-from PIL import Image
+from PIL import Image, ImageOps
 import io
 import os
+import struct
 
 D = os.path.join(os.path.dirname(__file__), '..', 'data', 'jpeg')
 
@@ -164,6 +173,170 @@ def save_checked_cmyk(name, im, **kw):
 
 def find(d, marker):
     return d.find(bytes([0xFF, marker]))
+
+
+# ----------------------------------------------------------------
+# EXIF（bug.md §215）：方向 + 内嵌缩略图
+# ----------------------------------------------------------------
+
+def mk_exif_base(w, h):
+    """方向夹具的底图：**两个方向都随坐标变**，处处不同。
+
+    转置/镜像一旦错一格，就会与金标大面积对不上 —— 若底图在某一轴上是常量，
+    那一轴的镜像就与恒等**逐像素相同**，判据对那一档是瞎的。
+    """
+    im = Image.new('RGB', (w, h))
+    px = im.load()
+    for y in range(h):
+        for x in range(w):
+            px[x, y] = (x * 15, y * 20, ((x + y) * 8) & 255)
+    return im
+
+
+def save_exif_orient(name, im, orient, raw=False, **kw):
+    """Pillow 写出带 EXIF 方向的 JPEG；金标 = Pillow `ImageOps.exif_transpose`。
+
+    **独立裁判**：八种几何由 Pillow 自己实现，不是我按公式算的 —— 公式错、Pillow 对，
+    这条判据就会红。写侧也不用我手拼 APP1，而用 Pillow 自己的 `Image.Exif()`
+    （手拼的话「我拼的它认不认」就成了盲点）。`raw=True` 时**额外**写
+    `<stem>.raw` = Pillow 原样解的裸像素（`j_dec_autorot=0` 那一档的参照）。
+    """
+    ex = Image.Exif()
+    ex[0x0112] = orient
+    b = io.BytesIO()
+    im.save(b, format='JPEG', exif=ex.tobytes(), **kw)
+    data = b.getvalue()
+    assert b'Exif\x00\x00' in data, name
+    write(name, data)
+    back = Image.open(io.BytesIO(data))
+    back.load()
+    assert back.getexif().get(0x0112) == orient, (name, back.getexif().get(0x0112))
+    back_rgb = back.convert('RGB')
+    if raw:
+        with open(os.path.join(D, name.replace('.jpg', '.raw')), 'wb') as f:
+            f.write(back_rgb.tobytes())
+    t = ImageOps.exif_transpose(back).convert('RGB')
+    with open(os.path.join(D, name.replace('.jpg', '.ref')), 'wb') as f:
+        f.write(t.tobytes())
+    return data
+
+
+def build_exif_thumb(main_jpeg, thumb_jpeg, orient):
+    """把 IFD1 的内嵌缩略图拼进主 JPEG 的 APP1（插在 SOI 之后）。
+
+    Pillow 写不出 IFD1（`Image.Exif` 只发 IFD0），所以这一段是**手拼的** TIFF：
+    字节序 II（小端）+ 魔数 42 + IFD0（方向）→ next-IFD 指针 → IFD1
+    （0x0201 JPEGInterchangeFormat、0x0202 …Length）→ 缩略图字节。
+    布局口径按 EXIF 2.3 / TIFF 6.0；正确性由 `parse_exif_thumb`（**另写一遍的
+    结构化解析**，不是本函数自己）在 main 里复核 —— 自己拼自己验等于没验。
+    """
+    ifd0_off = 8
+    ifd0 = struct.pack('<H', 1)
+    ifd0 += struct.pack('<HHI', 0x0112, 3, 1) + struct.pack('<HH', orient, 0)
+    ifd1_off = ifd0_off + 2 + 1 * 12 + 4
+    ifd0 += struct.pack('<I', ifd1_off)
+    thumb_off = ifd1_off + 2 + 2 * 12 + 4
+    ifd1 = struct.pack('<H', 2)
+    ifd1 += struct.pack('<HHI', 0x0201, 4, 1) + struct.pack('<I', thumb_off)
+    ifd1 += struct.pack('<HHI', 0x0202, 4, 1) + struct.pack('<I', len(thumb_jpeg))
+    ifd1 += struct.pack('<I', 0)
+    tiff = (b'II' + struct.pack('<H', 42) + struct.pack('<I', ifd0_off)
+            + ifd0 + ifd1 + thumb_jpeg)
+    payload = b'Exif\x00\x00' + tiff
+    app1 = b'\xff\xe1' + struct.pack('>H', len(payload) + 2) + payload
+    assert main_jpeg[:2] == b'\xff\xd8', 'main must start with SOI'
+    return main_jpeg[:2] + app1 + main_jpeg[2:]
+
+
+def parse_exif_thumb(data):
+    """**独立的**结构化解析：回 (orientation, thumbnail_bytes)。
+
+    与 `build_exif_thumb` 是两套代码 —— 这一支按 TIFF 语义从头读一遍，
+    用来证明拼出来的布局在**别人眼里**也是对的（只靠拼装函数自证不算）。
+    """
+    i = data.find(b'Exif\x00\x00')
+    assert i >= 0, 'no Exif marker'
+    tiff = data[i + 6:]
+    e = '>' if tiff[:2] == b'MM' else '<'
+    assert tiff[:2] in (b'II', b'MM'), tiff[:2]
+    assert struct.unpack(e + 'H', tiff[2:4])[0] == 42, 'bad TIFF magic'
+    ifd0 = struct.unpack(e + 'I', tiff[4:8])[0]
+    n0 = struct.unpack(e + 'H', tiff[ifd0:ifd0 + 2])[0]
+    orient = None
+    for j in range(n0):
+        o = ifd0 + 2 + j * 12
+        if struct.unpack(e + 'H', tiff[o:o + 2])[0] == 0x0112:
+            orient = struct.unpack(e + 'H', tiff[o + 8:o + 10])[0]
+    nx = struct.unpack(e + 'I', tiff[ifd0 + 2 + n0 * 12:ifd0 + 6 + n0 * 12])[0]
+    n1 = struct.unpack(e + 'H', tiff[nx:nx + 2])[0]
+    off = ln = None
+    for j in range(n1):
+        o = nx + 2 + j * 12
+        tag = struct.unpack(e + 'H', tiff[o:o + 2])[0]
+        v = struct.unpack(e + 'I', tiff[o + 8:o + 12])[0]
+        if tag == 0x0201:
+            off = v
+        if tag == 0x0202:
+            ln = v
+    assert orient is not None and off is not None and ln is not None, (orient, off, ln)
+    return orient, tiff[off:off + ln]
+
+
+def build_exif_ifd0(main_jpeg, orient):
+    """只带 IFD0（方向）、**没有 IFD1** 的 APP1 —— 边界档「方向非法 / 无缩略图」用。"""
+    ifd0 = struct.pack('<H', 1)
+    ifd0 += struct.pack('<HHI', 0x0112, 3, 1) + struct.pack('<HH', orient, 0)
+    ifd0 += struct.pack('<I', 0)
+    tiff = b'II' + struct.pack('<H', 42) + struct.pack('<I', 8) + ifd0
+    payload = b'Exif\x00\x00' + tiff
+    app1 = b'\xff\xe1' + struct.pack('>H', len(payload) + 2) + payload
+    return main_jpeg[:2] + app1 + main_jpeg[2:]
+
+
+def make_exif():
+    """方向八档 + 内嵌缩略图 + 一张方向非法（9）的边界档。"""
+    base = mk_exif_base(16, 12)
+    for o in range(1, 9):
+        save_exif_orient('exif_o%d.jpg' % o, base, o,
+                         raw=(o == 6), quality=95, subsampling='4:4:4')
+
+    # 内嵌缩略图：主图 16×12（方向 1）+ IFD1 里一条 8×6 的完整 JPEG。
+    mb = io.BytesIO()
+    base.save(mb, format='JPEG', quality=95, subsampling='4:4:4')
+    tb = io.BytesIO()
+    mk_exif_base(8, 6).save(tb, format='JPEG', quality=80, subsampling='4:4:4')
+    thumb = tb.getvalue()
+    comp = build_exif_thumb(mb.getvalue(), thumb, 1)
+    o2, got = parse_exif_thumb(comp)          # 独立解析复核
+    assert o2 == 1 and got == thumb, 'thumb layout mismatch'
+    write('exif_thumb.jpg', comp)
+    main_back = Image.open(io.BytesIO(comp))
+    main_back.load()
+    assert main_back.getexif().get(0x0112) == 1
+    with open(os.path.join(D, 'exif_thumb.ref'), 'wb') as f:
+        f.write(main_back.convert('RGB').tobytes())
+    tdec = Image.open(io.BytesIO(thumb))
+    tdec.load()
+    with open(os.path.join(D, 'exif_thumb.thumb.ref'), 'wb') as f:
+        f.write(tdec.convert('RGB').tobytes())
+
+    # 边界：方向写成 9（非法）—— 解码器必须当 0（不转）；这份也没有 IFD1，缩略图回 0。
+    mb2 = io.BytesIO()
+    base.save(mb2, format='JPEG', quality=95, subsampling='4:4:4')
+    write('exif_bad.jpg', build_exif_ifd0(mb2.getvalue(), 9))
+
+    # 小端（II）方向档：Pillow 的 `Image.Exif` 写出来是**大端（MM）**，所以
+    # 「II 字节序的 32 位偏移」这一支只有手拼才覆盖得到 —— 而它恰恰是唯一能
+    # 照出 `j_exu32` 字节序写法的那一笔（bug.md §215）。同一张底图 → 金标同 o6。
+    mb3 = io.BytesIO()
+    base.save(mb3, format='JPEG', quality=95, subsampling='4:4:4')
+    le = build_exif_ifd0(mb3.getvalue(), 6)
+    write('exif_le6.jpg', le)
+    lback = Image.open(io.BytesIO(le))
+    lback.load()
+    assert lback.getexif().get(0x0112) == 6, ('Pillow rejected II exif', lback.getexif())
+    with open(os.path.join(D, 'exif_le6.ref'), 'wb') as f:
+        f.write(ImageOps.exif_transpose(lback).convert('RGB').tobytes())
 
 
 def main():
@@ -277,6 +450,9 @@ def main():
     # 「BS 能解且 AC 精化真的走多零 Run」的档 —— run>0=11 / 校正位=2 / eobn=3。
     # 少了它，改动 AC 精化循环没有任何判据能证明对错（prog.jpg 那张恰好同值）。
     make_acrun()
+
+    # ---- EXIF：方向八档 + 内嵌缩略图 + 非法方向边界（bug.md §215）----
+    make_exif()
 
     print('jpeg fixtures written to', os.path.abspath(D))
 
