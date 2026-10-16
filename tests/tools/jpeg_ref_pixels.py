@@ -334,6 +334,8 @@ def upsample_triangle(plane, W, H, fx, fy):
         # `to_pixels` 按 W 列索引即越界（rgb_422 就是这么崩的）。
         hplane = [_fit(_fancy2(plane[y]), W) for y in range(ph)]
     else:
+        # fx>2（4:1:1 时 fx=4）：libjpeg 走 `int_upsample`，是**复制**不是三角
+        # （2026-10-16 用 jpeg_write411.py 的 probe 实测：复制 maxΔB=0、对称三角 4）。
         pw = len(plane[0])
         hplane = [[plane[y][min(pw - 1, x * fx)] for x in range(W)] for y in range(ph)]
     # 垂直

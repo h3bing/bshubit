@@ -12,6 +12,17 @@
 # 这一层正是「把 L4-L6 往 L1-L3 数据结构上收敛」的地基，地基自己没网就不能先动上层。
 # 三个目录的文件名与 `tests/cases/` 无撞名（`test_*.bs` 那一族只在 L1/L2/L3 下出现），
 # 故金标仍统一放 `tests/expected/<name>.out`，下面的判据与跳过逻辑一字未改。
+#
+# 2026-10-15：发现范围**再扩到 `plans/`**（bug.md §205）。同一族、且更难看一档：
+# `plans/gap_todo.bs` 是**缺口账本**，头注释写着「谁改了代码，`--run` 一下就知道
+# 哪几项的现状读数过期了」—— 可它自己在 2026-10-14 之后**编译不过**（81 处
+# view 字段类型不匹配，bscc/bshost 两侧一致），而**没有人知道**，因为
+# ① `plans/` 不在 `tests/scan.sh` 的扫描目录里；② 没有任何门禁 `--run` 过它。
+# **一份用来让读数诚实的账本，读数本身已经读不出来了** —— 且它在 `README` 里被引用、
+# 在 `bug.md` 里被当成判据来源，于是「读它的人」拿到的是一个从未被执行过的文件。
+# 扩进来之后它的定位就明确了：**金标 = 缺口清单本身**，
+# 谁改了 `probe`/`gap`/`sev` 字段而没同步金标 ⇒ 立刻红 —— 这正是它自陈的那个用途。
+# `plans/` 下当前只有 `gap_todo.bs` 一个 `.bs`，文件名与前三个目录无撞名。
 # Usage: bash tests/run.sh [filter]
 set -u
 BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 引导器做差分
@@ -50,7 +61,7 @@ trap 'rm -f "$RUN_TMP"' EXIT
 cd "$(dirname "$0")/.." || exit 1
 PASS=0; FAIL=0; FAILED=(); SKIPPED=()
 filter="${1:-}"
-for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs; do
+for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs plans/*.bs; do
   name=$(basename "$src" .bs)
   if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]]; then continue; fi
   expected="tests/expected/$name.out"

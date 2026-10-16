@@ -44,12 +44,20 @@ def make_acrun():
     d = open(p, 'rb').read()
     # **金标由 Pillow 解回裸像素**再入库（与其它放行档同一契约）：
     # 门禁拿它比对 BS 的解码，而不是让门禁现调 Pillow。
+    #
+    # ★布局必须是**交错 RGB**（bug.md §206 修）：本函数原先按 `split()` 拆通道
+    # 再**逐平面**写（先整张 R、再整张 G、再整张 B），而门禁的 `check_pixels`
+    # 拿 `HubImage.pixels`（`HUB_IMG_FMT_RGB` = **交错**）逐字节比 ⇒ 两端布局不同。
+    # **这道错一直没人看见，因为这张档从未进门禁** —— 而它恰恰是
+    # 「AC 精化走多零 Run」那唯一一档（§136）。拿一个布局都不对的金标去判解码，
+    # 判出来的 max|Δ| = 243 **全是通道错位**，与解码器无关（§203 同款：
+    # **比较的两端必须先核对覆盖范围**）。`save_checked` 走 `back.tobytes()`，
+    # 那才是交错；本函数当时是全仓唯一手写的一条路，也就只有它错。
     ref = os.path.join(D, 'prog_acrun.ref')
     back = Image.open(p)
-    r, g, b = back.split()
+    assert back.mode == 'RGB', back.mode
     with open(ref, 'wb') as f:
-        for chan in (r, g, b):
-            f.write(chan.tobytes())
+        f.write(back.tobytes())          # 交错，**不是** split() 之后逐平面
     print('prog_acrun.jpg', len(d), 'ref', os.path.getsize(ref))
     return p
 
@@ -158,29 +166,38 @@ def main():
         b[i + 1] = mk
         write(name, bytes(b))
 
-    # 5 分量
+    # ★偏移口径（2026-10-16 修，bug.md §213）：`sof0_index` 返回 **0xFF 的下标**，
+    #   于是 SOF 段里各字段的下标是 i+4 precision / i+5..6 高 / i+7..8 宽 /
+    #   i+9 **Nf** / 之后每分量 i+10+3c id、i+11+3c **采样**、i+12+3c **Tq**。
+    #   原先这三张写的是 i+7 / i+9 / i+10 —— **整体少 2**，即改的全是别的字段：
+    #   所谓「5 分量」改的是**宽**、「采样因子 3」改的是 **Nf**、「量化表 ID 4」
+    #   改的是**分量 id**。三张仍会拒（改坏的字段恰好也让别的判据先红），
+    #   于是**没有任何一条门禁在测「采样因子越界」这一格**。这里逐张改到真字段上。
+
+    # 5 分量：Nf = 5（本解码器只收 1 与 3）
     b = bytearray(d1)
     i = sof0_index(b)
-    b[i + 7] = 5
+    b[i + 9] = 5
     write('rej_comp5.jpg', bytes(b))
 
-    # 采样因子 3
+    # 采样因子 3（h=v=3）：本解码器只收 h∈{1,2,4}×v∈{1,2}
     b = bytearray(d1)
     i = sof0_index(b)
-    b[i + 9] = 0x33
+    b[i + 11] = 0x33
     write('rej_hv3.jpg', bytes(b))
 
-    # 量化表 ID 4
+    # 量化表 ID 4：把 **分量 0 的 Tq** 改成 4（>3）
     b = bytearray(d1)
     i = sof0_index(b)
-    b[i + 10] = 0x04
+    b[i + 12] = 0x04
     write('rej_qt4.jpg', bytes(b))
 
-    # 哈夫曼表 class 4（DHT 的 Tc 字段高 4 位）
+    # 哈夫曼表 class 4：DHT 的 **Tc 字段**（TcTh 字节）高 4 位 ——
+    #   下标是 FF C4 len len **TcTh** ⇒ i+4（原先写 i+2 改的是**段长**）。
     b = bytearray(d1)
     i = find(b, 0xC4)
     assert i >= 0
-    b[i + 2] = 0x40
+    b[i + 4] = 0x40
     write('rej_ht4.jpg', bytes(b))
 
     # 数据截断

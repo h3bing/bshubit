@@ -16,13 +16,28 @@
 MINCODE/MAXCODE/VALPTR）、位读取器，以及 DC/AC 首次/精化四类原语。
 
 **它不是门禁的原因**：它给出的是「消费是否精确」这一个侧面，
-不能单独判定解码结果对不对；但它是**给多种写法分胜负**的裁判，
-而 bug.md §151 需要的正是这个 —— 那里的 16 种写法组合里没有一种
-能让 `prog.jpg` 与 `prog_acrun.jpg` 同时全对（见该节实测表）。
+不能单独判定解码结果对不对。
+
+**★2026-10-15：加了 `--variant=L`（bug.md §206），这把量具从此是可信的。**
+原先 VARIANTS 那 48 格晶格是**从 `jpeg_ref_pixels.py` 的 `dec_ac_ref` 反推**的，
+libjpeg 的真实走位规则「一次也没被独立验证过」（§204 原话）——
+于是 §151/§204 都卡在「拿一把没校准的尺子去造夹具，再拿夹具去量这把尺子」。
+本轮取到 libjpeg-turbo `src/jdphuff.c` 的实际源码，把 `decode_mcu_AC_refine`
+**逐行转写**成 `ac_refine_libjpeg`（就是 `--variant=L`），与晶格并排跑：
+
+    --variant=ww10s（原晶格最好的一格）  ⇒ 异常扫描数 18
+    --variant=L   （逐行转写 libjpeg）  ⇒ 异常扫描数  1
+
+剩下的 1 处是 `rej_prog_ac.jpg` 的扫描 0 —— 那是**故意的截断拒绝档**，本来就该断。
+**四处形状差与各自的判据力见 §206 的表**（D1/D2/D3 单独去掉会红到 19/15/17；
+**D4 判不出，因为消费字节数恒等** —— 它只能靠值层判据，也就是 `jpeg` 门禁的
+maxdiff 抓。两把尺子缺一不可。）
 
 用法:
     python3 tests/tools/jpeg_acref_consume.py [夹具...] [--variant 代码]
-    默认跑 tests/data/jpeg/ 下所有渐进夹具，variant 见 VARIANTS。
+    默认跑 tests/data/jpeg/ 下所有渐进夹具。
+    `--variant=L` = 校准档（逐行转写 libjpeg，**日常就用这个**）；
+    不给则跑 48 格晶格（VARIANTS），保留是为了让「晶格为何不够」这件事可复核。
 退出码: 0 = 全部扫描消费精确；1 = 存在少消费/越界的扫描。
 """
 import os
@@ -185,6 +200,94 @@ class BitReader:
         return v
 
 
+# ================================================================================
+# ★ 校准档 `L`（2026-10-15，bug.md §206）—— **逐行照抄 libjpeg 的解码器**
+# ================================================================================
+# 前面那个 48 格 VARIANTS 晶格是**反推出来的**，从没有拿 libjpeg 核对过
+# （§204：「我用一把没校准的尺子去造夹具，再拿夹具去量这把尺子」）。
+# 本轮取到 libjpeg-turbo `src/jdphuff.c` 的实际源码，把 `decode_mcu_AC_refine`
+# **逐行转写**成 `ac_refine_libjpeg`，两者并排跑，差多少是量出来的。
+#
+# 抄出来的形状与原晶格有**四处**不同，每一处都会独立地把位流读歪：
+#
+#   D1 **EOBn 命中后，本块剩余系数仍要读校正位**。
+#      原晶格 `eobs[ci] = (1<<r)-1; break` —— 直接跳出，**本块的尾巴被丢了**。
+#      libjpeg 是 `break` 出符号循环后，再走 `if (EOBRUN > 0)` 那段
+#      「从当前 k 扫到 Se」的尾循环，然后才 `EOBRUN--`。
+#      ⇒ D1 是**最贵的一处**：尾扫的校正位一丢，后面每块都从错位读起。
+#
+#   D2 **EOBRUN = 2^r + GET_BITS(r)**，不是 2^r − 1。
+#      原晶格没读那 r 位追加位。r=0 时两者相同（0），所以旧夹具上**看不出来**；
+#      r>0 时整条游程长度就错。
+#
+#   D3 **新非零只读 1 位（符号位），不读 s 位幅值位**。
+#      libjpeg：`if (s != 1) WARNMS(...); if (GET_BITS(1)) s = p1; else s = m1;`
+#      —— 新非零的幅值恒为 `1<<Al`，所以**只需一个符号位，没有幅值位**。
+#      原晶格最好的 `newmode='p'` 读了符号位之后**又读了 s 位**，白吃 s 位。
+#
+#   D4 **符号位在走位之前读**（libjpeg 在 `if (s)` 分支里就 `GET_BITS(1)`，
+#      走位循环在其后）。原晶格只有 `newmode='p'` 这一格对，其余三格都错。
+#
+# 另有一条**原晶格本来就对、别改掉的**：ZRL（s=0, r=15）**要走位并读校正位**。
+# libjpeg 对 ZRL 不 break，让它落进同一个 `do{}while`，`--r < 0` 要数满 **16 个零**。
+# （「ZRL 直接跳 16 格不读位」那个常见误解，在 AC 精化里是错的。）
+
+def ac_refine_libjpeg(br, blk, lut_ac, ss, se, al, eobrun):
+    """libjpeg `jdphuff.c: decode_mcu_AC_refine` 的逐行转写。返回新的 EOBRUN。"""
+    p1 = 1 << al
+    m1 = -1 << al                      # (NEG_1) << Al
+    k = ss
+    if eobrun == 0:                    # libjpeg: if (EOBRUN == 0) { for (; k <= Se; k++) {
+        while k <= se:
+            s = br.hdec(lut_ac)
+            if s < 0:
+                br.over = True
+                break
+            r = s >> 4
+            s &= 15
+            newnz = False
+            if s:                      # libjpeg: if (s) { ...GET_BITS(1)... }
+                # s != 1 时 libjpeg 只 WARN 不改行为；合法档恒为 1。
+                # ★只吃这 1 位符号位**就在走位之前**（D3/D4）
+                s = p1 if br.bit() else m1
+                newnz = True
+            else:
+                if r != 15:            # EOBn
+                    eobrun = 1 << r    # ★ 2^r + 追加位，不是 2^r − 1（D2）
+                    if r:
+                        eobrun += br.bits(r)
+                    break              # 退出符号循环 —— 但**还要走尾扫**（D1）
+                # r == 15 ⇒ ZRL，s 保持 0，落进下面的走位
+            # do { ... } while (k <= Se)：
+            while True:
+                if k > se:
+                    break
+                nat = ZIG[k]
+                if blk[nat] != 0:      # 已非零 ⇒ 1 位校正位
+                    if br.bit() and (blk[nat] & p1) == 0:
+                        blk[nat] += p1 if blk[nat] >= 0 else m1
+                else:
+                    r -= 1
+                    if r < 0:          # 目标零系数；break **不** k++
+                        break
+                k += 1
+            if newnz:
+                if k > se:             # 越界档兜底：libjpeg 此处会越界写
+                    br.over = True
+                    break
+                blk[ZIG[k]] = s
+            k += 1                     # 外层 for 的 k++
+    if eobrun > 0:                     # ★ D1：EOB 段的尾扫
+        while k <= se:
+            nat = ZIG[k]
+            if blk[nat] != 0:
+                if br.bit() and (blk[nat] & p1) == 0:
+                    blk[nat] += p1 if blk[nat] >= 0 else m1
+            k += 1
+        eobrun -= 1
+    return eobrun
+
+
 def decode(D, variant, detail=False):
     """返回 [(扫描号, Ss, Se, Ah, Al, ns, 熵实长, 消费, 越界)]"""
     (W, H, comps), scans = parse(D)
@@ -196,10 +299,11 @@ def decode(D, variant, detail=False):
             for (cid, hs, vs) in comps]
     blks = [[[0] * 64 for _ in range(x['bw'] * x['bh'])] for x in info]
     ids = [x['id'] for x in info]
+    calibrated = variant[0] == 'L'      # ★ 校准档（见 ac_refine_libjpeg）
     zrl_walk = variant[0] == 'w'
-    after_write = variant[1]
-    zrl_extra = variant[2] == '1'
-    newsign = variant[3] == 's'
+    after_write = variant[1] if len(variant) > 1 else 'w'
+    zrl_extra = len(variant) > 2 and variant[2] == '1'
+    newsign = len(variant) > 3 and variant[3] == 's'
     newmode = variant[4] if len(variant) > 4 else 'z'
     out = []
     for si, sc in enumerate(scans):
@@ -256,6 +360,12 @@ def decode(D, variant, detail=False):
                         k += r
                         blk[ZIG[k]] = br.recv(sz) << al
                         k += 1
+                    continue
+                if calibrated:
+                    # ★ 走逐行转写的 libjpeg 模型，本格完全绕开原晶格
+                    eobs[ci] = ac_refine_libjpeg(br, blk, lut_ac, ss, se, al, eobs[ci])
+                    if br.over:
+                        break
                     continue
                 p1 = 1 << al
                 m1 = (-1) << al
@@ -332,6 +442,23 @@ def main():
     jdir = os.path.join(here, '..', 'data', 'jpeg')
     files = args or [os.path.join(jdir, f) for f in sorted(os.listdir(jdir))
                      if f.endswith('.jpg')]
+    # ★**具名**排除拒绝档（2026-10-15，bug.md §206）。
+    #   `rej_*` 是**故意的畸形档**（缺 SOI / SOF1 / 5 分量 / 截断 / 缺 EOI …），
+    #   它们「解不下去」**是正确行为**。而本量具的退出码把两种东西混成一种：
+    #   「这张合法档读歪了」与「这张畸形档被正确拒了」都会让 `bad += 1`。
+    #   ⇒ 校准之后跑一次满仓，退出码恒为 1，那这个码就**不再携带任何信息**
+    #   （一个永远红的判据等于没有判据 —— §118 那一族）。
+    #   **不是静默跳过**：命中的名字照印，理由写在下面那一行。
+    #   显式给了文件名的（`args`）**一律照跑**，不排除 —— 想量哪张量哪张。
+    rejected = []
+    if not args:
+        keep = []
+        for f in files:
+            if os.path.basename(f).startswith('rej_'):
+                rejected.append(os.path.basename(f))
+            else:
+                keep.append(f)
+        files = keep
     bad = 0
     for path in files:
         D = open(path, 'rb').read()
@@ -357,7 +484,11 @@ def main():
                 bad += 1
             print('  扫描%-2d Ss=%-2d Se=%-2d Ah=%d Al=%d ns=%d  熵=%2d 消费=%2d%s'
                   % (si, ss, se, ah, al, ns, av, used, note))
-    print('== 异常扫描数 %d ==' % bad)
+    if rejected:
+        print('---- 具名排除的拒绝档（解不下去是**正确**行为，不计入异常）----')
+        for name in rejected:
+            print('  rej_*: %s' % name)
+    print('== 异常扫描数 %d（只统计**合法**渐进档）==' % bad)
     return 1 if bad else 0
 
 

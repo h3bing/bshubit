@@ -52,6 +52,16 @@ _sp.loader.exec_module(_n)
 idct = _n.idct
 clamp = _n.clamp
 
+# ★复用照抄 libjpeg `jcphuff.c` 的 **AC 精化编码器**（bug.md §208/§209）。
+# 2026-10-15 之前本文件的精化是**照 `jpeg_ref_pixels.py` 的反推模型**写的，
+# 而那份模型 §206 已证有四处形状错 —— 「拿它造夹具再拿夹具量它」是循环。
+_sp2 = _iu.spec_from_file_location(
+    'jpeg_acref_encode',
+    os.path.join(os.path.dirname(__file__), 'jpeg_acref_encode.py'))
+_e = _iu.module_from_spec(_sp2)
+_sp2.loader.exec_module(_e)
+encode_ac_refine = _e.encode_ac_refine
+
 D = os.path.join(os.path.dirname(__file__), '..', 'data', 'jpeg')
 
 # 之字序（JPEG 规范 Annex K 表 K.1）。**用它而不是自然序**：系数在档里按这个
@@ -283,6 +293,134 @@ def make_progressive_gray(coefs, W, H, eob_run_at=None):
     return bytes(out)
 
 
+def _pt_first(v, al):
+    """AC 首扫的**点变换**：返回 `(nbits, 待发位)`，本档位被清零则返回 `None`。
+
+    逐字照 `jcphuff.c: COMPUTE_ABSVALUES_AC_FIRST`：对 AC 系数是
+    `|v| >> al`（对绝对值右移 = 向零取整），**不是**对有符号值右移（那是向下取整）。
+    发出去的值：正数原码、负数取该 `nbits` 位宽的补码（`emit_bits(temp2, nbits)`）。
+    """
+    a = abs(v) >> al
+    if a == 0:
+        return None
+    nbits = category(a)
+    q = a if v >= 0 else -a
+    return nbits, mag_bits(q, nbits)
+
+
+def make_prog_refine_gray(coefs, W, H, ss=1, se=63, al_first=1, al_ref=0):
+    """★灰度渐进、**带 AC 精化扫描** —— §204 要的那一格「真值系数已知 + 精化」。
+
+    扫描脚本（比 `prog.jpg` 的四扫描更小，**先只动「AC 精化」这一个变量**）：
+
+        ① DC 首扫  `Ss=0 Se=0 Ah=0 Al=0`         DC 一次到位，**不掺精化**
+        ② AC 首扫  `Ss=ss Se=se Ah=0 Al=al_first`
+        ③ AC 精化  `Ss=ss Se=se Ah=al_first Al=al_ref`
+
+    **DC 精化刻意不放**（§176 一次只动一个变量）。AC 首扫与 AC 精化各用一张
+    **最小**哈夫曼表（Ta=0 / Ta=1，§197）—— 首扫的符号集合**解析算**，
+    精化的符号集合**跑一遍编码器收集**（不靠推算）。
+
+    > 这里的 AC 精化不是「照规范意会」，是 `jpeg_acref_encode.encode_ac_refine`
+    > —— 逐行照 `jcphuff.c` 转写、并由自检 10/10 + 五条反向注入承重的那一份
+    > （§209）。**这才是把 §204 那个循环拆掉的地方。**
+    """
+    bw, bh = (W + 7) // 8, (H + 7) // 8
+    nb = bw * bh
+
+    dc_need = {0}
+    prev = 0
+    for i in range(nb):
+        dc_need.add(category(coefs[i][0] - prev))
+        prev = coefs[i][0]
+    dcb, dcv, dcc = huff_min(dc_need)
+
+    ac1_need = {0x00, 0xF0}
+    for i in range(nb):
+        run = 0
+        for z in range(ss, se + 1):
+            got = _pt_first(coefs[i][ZIG[z]], al_first)
+            if got is None:
+                run += 1
+                continue
+            while run >= 16:
+                ac1_need.add(0xF0)
+                run -= 16
+            ac1_need.add((run << 4) | got[0])
+            run = 0
+        if run > 0:
+            ac1_need.add(0x00)
+    ac1b, ac1v, ac1c = huff_min(ac1_need)
+
+    seen = []
+
+    def _collect(sym):
+        seen.append(sym)
+        return (0, 0)                     # 占位码，只为枚举符号
+
+    encode_ac_refine([list(c) for c in coefs], ss, se, al_ref, _collect)
+    ac2_need = set(seen)
+    ac2_need.add(0xF0)
+    ac2b, ac2v, ac2c = huff_min(ac2_need)
+
+    out = bytearray(b'\xff\xd8')
+    out += seg(0xDB, bytes([0x00]) + bytes([1] * 64))
+    out += seg(0xC4, bytes([0x00]) + bytes(dcb) + bytes(dcv))
+    out += seg(0xC4, bytes([0x10]) + bytes(ac1b) + bytes(ac1v))
+    out += seg(0xC4, bytes([0x11]) + bytes(ac2b) + bytes(ac2v))
+    out += seg(0xC2, bytes([8]) + H.to_bytes(2, 'big') + W.to_bytes(2, 'big') +
+               bytes([1, 1, 0x11, 0]))
+
+    # ① DC 首扫（Al=0）
+    out += seg(0xDA, bytes([1, 1, 0x00, 0, 0, 0x00]))
+    w = BitWriter()
+    prev = 0
+    for i in range(nb):
+        diff = coefs[i][0] - prev
+        prev = coefs[i][0]
+        c = category(diff)
+        code, ln = dcc[c]
+        w.put(code, ln)
+        if c:
+            w.put(mag_bits(diff, c), c)
+    out += w.flush()
+
+    # ② AC 首扫（Ta=0，Al=al_first）
+    out += seg(0xDA, bytes([1, 1, 0x00, ss, se, al_first & 0x0F]))
+    w = BitWriter()
+    for i in range(nb):
+        run = 0
+        for z in range(ss, se + 1):
+            got = _pt_first(coefs[i][ZIG[z]], al_first)
+            if got is None:
+                run += 1
+                continue
+            while run >= 16:
+                code, ln = ac1c[0xF0]
+                w.put(code, ln)
+                run -= 16
+            nbits, emitv = got
+            code, ln = ac1c[(run << 4) | nbits]
+            w.put(code, ln)
+            w.put(emitv, nbits)
+            run = 0
+        if run > 0:
+            code, ln = ac1c[0x00]
+            w.put(code, ln)
+    out += w.flush()
+
+    # ③ AC 精化（Ta=1，Ah=al_first, Al=al_ref）
+    out += seg(0xDA, bytes([1, 1, 0x01, ss, se,
+                            ((al_first << 4) | (al_ref & 0x0F)) & 0xFF]))
+    w = BitWriter()
+    encode_ac_refine([list(c) for c in coefs], ss, se, al_ref,
+                     lambda s: ac2c[s], w)
+    out += w.flush()
+
+    out += b'\xff\xd9'
+    return bytes(out)
+
+
 def save_checked(name, data, coefs=None):
     """Pillow 解一遍 —— 我编的档必须**它也认**，才有资格当判据。
 
@@ -423,6 +561,67 @@ def make_midrun(W=32, H=32, RUN_S=4, RUN_N=9):
     return bytes(out), coefs
 
 
+def _save_coef(name, W, H, coefs):
+    """真值系数落盘（**不经 Pillow**）：`W H 块数` + 每块一行 64 个自然序整数。
+
+    与 `truth_no_eobrun/eobrun/midrun.coef` 同一口径。这是**零容差判据**那一侧 ——
+    门禁的 `.ref` 比像素（有 IDCT 舍入），`.coef` 比系数（无舍入）。
+    """
+    with open(os.path.join(D, name + '.coef'), 'w') as f:
+        f.write('%d %d %d\n' % (W, H, len(coefs)))
+        for b in coefs:
+            f.write(' '.join(str(v) for v in b) + '\n')
+
+
+def make_ref_min():
+    """★§210 的**最小**精化档：8×8、单块、单系数 `z1=3`。
+
+    `Al=1` 首扫只发高位（`3>>1=1` ⇒ 解回 2），精化 `Al=0` 补 1 位校正（`3&1=1`）。
+    **没有**新非零、**没有** ZRL、**没有** EOB 游程 —— 先把 AC 精化这一维
+    单独摘出来（§176 一次只动一个变量）。块数=1，故 EOB 也被摘掉。
+    """
+    b = [0] * 64
+    b[ZIG[1]] = 3
+    return [b]
+
+
+def make_ref_ac(W=32, H=32):
+    """★§210 的**有牙**档：32×32 / 16 块，一次把 AC 精化的四条走位全踩一遍。
+
+    实测（跑 `encode_ac_refine` 收集发出的符号）：
+        精化符号 = [33, 0, 17, 0, 240, 1, 32, 1, 48]
+          · 新非零 `(r<<4)|1`：33=(2,1) / 17=(1,1) / 1=(0,1)，**正负都有**
+          · **ZRL `0xF0`**：240 —— 靠 `z1` 与 `z18`（中间 16 个零）+ `z18` 是
+            **精化新非零**（`|±1|>>1==0`）才逼得出（若 `z18` 是已存非零，
+            `EOB` 落在零游程之前，ZRL 会**折进 EOB**，见 `jcphuff.c` 的
+            `cabsvalue <= EOBPTR` 条件 —— 我第一版就是这么错过的）
+          · **EOBn** `(r<<4)|0`：32 / 48 —— 跨块游程（b3..b5、b7..b10、b12..b15）
+          · 校正位：b0 的 z1=3/z2=2、b2 的 z1=5 等，按 `emit_buffered_bits` 暂存后刷出
+    """
+    bw, bh = (W + 7) // 8, (H + 7) // 8
+    nb = bw * bh
+    coefs = [[0] * 64 for _ in range(nb)]
+
+    def put(i, z, v):
+        coefs[i][ZIG[z]] = v
+
+    put(1, 0, 10); put(2, 0, -5); put(6, 0, 20); put(11, 0, -12)
+    put(0, 1, 3); put(0, 2, 2); put(0, 5, 1)        # 已存非零×2 + 新非零(+)
+    put(1, 1, -3); put(1, 3, -1)                    # 已存非零(负) + 新非零(−)
+    put(2, 1, 5); put(2, 18, 1)                     # 16 零 + 新非零 ⇒ ZRL
+    put(6, 1, 7); put(6, 2, 1)                      # 冲 b3..b5 的 EOB 游程
+    put(11, 1, -9); put(11, 30, 4)
+    # ★最后一块**必须有数据**：否则扫描末尾的 `finish_pass_phuff → emit_eobrun`
+    #   会再发一个收尾 EOBn（照 libjpeg 是**对的**），而解码器走完最后一块就不再
+    #   读它 ⇒ 量具 `--variant=L` 报「少消费 1 字节」。实测：编码 43 比特、
+    #   自检解码消费 37、量具消费 40 —— **三个数**，差的全是这个收尾 EOBn。
+    #   Pillow 与 BS 门禁都照常解对（maxdiff 1 / over 0），但留着会让这张档
+    #   成为语料里**唯一**一张量具报异常的合法档，破坏「异常数 = 拒档数」这条
+    #   可复核的不变量。故给最后一块真数据，把这条尾巴摘掉。
+    put(15, 1, -3)
+    return coefs
+
+
 def main():
     os.makedirs(D, exist_ok=True)
     W = H = 32
@@ -474,13 +673,28 @@ def main():
     print('truth_midrun.jpg     %d 字节  Pillow 解开 %s  ★ 游程在扫描中间收尾'
           % (len(d), sz))
 
+    # --- 档 D：**带 AC 精化扫描**（§210）—— 补「真值系数已知 + 精化」这一格 ---
+    # 上面三张全是「DC 首扫 + AC 首扫」，一次精化都没有。AC 精化的形状此前
+    # 从未被独立验证过（§204/§206/§209），这两张就是补它：`.coef` 是零容差真值，
+    # `.ref` 是 Pillow 解回的像素（门禁比逐格）。
+    coefs_d = make_ref_min()
+    d = make_prog_refine_gray(coefs_d, 8, 8)
+    sz = save_checked('truth_ref_min.jpg', d, coefs_d)
+    print('truth_ref_min.jpg    %d 字节  Pillow 解开 %s  ★ 最小精化：单块/单系数'
+          % (len(d), sz))
+
+    coefs_e = make_ref_ac(32, 32)
+    d = make_prog_refine_gray(coefs_e, 32, 32)
+    sz = save_checked('truth_ref_ac.jpg', d, coefs_e)
+    print('truth_ref_ac.jpg     %d 字节  Pillow 解开 %s  ★ 精化四类走位全踩'
+          % (len(d), sz))
+
     # --- 真值落盘（**不经 Pillow**，就是我写进去的那组数）---
-    for name, cc in (('truth_no_eobrun', coefs), ('truth_eobrun', coefs_b),
-                   ('truth_midrun', coefs_c)):
-        with open(os.path.join(D, name + '.coef'), 'w') as f:
-            f.write('%d %d %d\n' % (W, H, nb))
-            for b in cc:
-                f.write(' '.join(str(v) for v in b) + '\n')
+    _save_coef('truth_no_eobrun', W, H, coefs)
+    _save_coef('truth_eobrun', W, H, coefs_b)
+    _save_coef('truth_midrun', W, H, coefs_c)
+    _save_coef('truth_ref_min', 8, 8, coefs_d)
+    _save_coef('truth_ref_ac', 32, 32, coefs_e)
     print('真值系数已写入 truth_*.coef')
 
 
