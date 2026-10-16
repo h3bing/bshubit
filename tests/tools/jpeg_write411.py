@@ -480,6 +480,17 @@ def main_probe():
     }
     for name, arr in cands.items():
         print('  %s maxΔB=%d' % (name, max(abs(_pred_b(arr, W)[x] - got[x]) for x in range(W))))
+    # 目标：3:1:1（h_expand=3）—— 采样因子 3 是 T.81 合法值（h,v ∈ 1..4）。
+    # 若 libjpeg 走 int_upsample，这里应当是**复制**（与 4 倍同族），不是三角/线性。
+    pat, got, W = _probe_one(3, 0x31, '3:1:1')
+    n = len(pat)
+    cands = {
+        '最近邻(复制)': [pat[min(n - 1, x // 3)] for x in range(W)],
+        '线性int     ': [(pat[i] * (3 - h) + (pat[i + 1] if i + 1 < n else pat[i]) * h + 1) // 3
+                         for i in range(n) for h in range(3)][:W],
+    }
+    for name, arr in cands.items():
+        print('  %s maxΔB=%d' % (name, max(abs(_pred_b(arr, W)[x] - got[x]) for x in range(W))))
 
 
 if __name__ == '__main__':

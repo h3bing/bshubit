@@ -23,19 +23,27 @@
 #                  `exif_thumb.ref` = 主图；`exif_thumb.thumb.ref` = 缩略图。
 #   exif_bad.jpg    APP1 方向写成 9（非法）、且**无 IFD1** 的边界档。
 #   exif_le6.jpg    手拼的**小端（II）** EXIF，方向 6（Pillow 写的是大端，II 只能手拼）。
+#   samp31/samp13/samp32/samp23.jpg  采样因子 3 与混合档（Y 3x1 / 1x3 / 3x2 / 2x3），
+#                 由本文件的独立编码器产出（Pillow 造不出 h=3），金标 = Pillow 解回。
+#                 samp32/samp23 的色度放大 (3,2)/(2,3) 专钉「整组分一起判」的 pairwise 判据。
+#                 （3x3 三分量 = 11 块/MCU，超 T.81 的 ≤10 上限，libjpeg 拒，故不进夹具。）
 # 拒档（decode 必须回空指针）：
 #   rej_no_soi / rej_sof1 / rej_sof3 / rej_sof9 / rej_sof13   —— 非 SOF0/SOF2 的 SOF
-#   rej_comp5（5 分量）/ rej_hv3（采样因子 3）/ rej_qt4（量化表 ID 4）
+#   rej_comp5（5 分量）/ rej_samp5（采样因子 5，>4 上界）/ rej_qt4（量化表 ID 4）
 #   rej_ht4（哈夫曼表 class 4）/ rej_trunc（数据截断）/ rej_no_eoi（缺 EOI）
 #   rej_prog3（渐进里引用的 AC 表未定义）
 #   ★2026-10-16（bug.md §214）：**CMYK 不再是拒档**（4 分量转放行），故 `rej_cmyk` 删除。
+#   ★2026-10-16（bug.md §216）：**采样因子 3 不再是拒档**（T.81 合法范围 1..4 全收），
+#     故 `rej_hv3` 删除，改以**自洽的** `rej_samp5`（h=5）钉上界。
 #
 # **色度为什么是「按子采样块取常量」**（这一条不是省事，是判据设计）：
-# 解码器的上采样是最近邻（x·h/hmax 整数除），libjpeg 默认是三角滤波（fancy）。
-# 两者在**平坦色块**上逐字节相同，在有梯度的色块上最多差 ±16 —— 门禁若照抄
-# Pillow 的输出，就得把这个 ±16 写进容差，那道判据就几乎不承重了。
-# 把色度做成「每个 hs×vs 块内恒定」之后，两种上采样方式在数学上给同一个结果，
-# 容差就只剩 IDCT 定点舍入那 ±1，门禁重新变紧。
+# 解码器的上采样与 libjpeg 同款（2× 走 fancy 三角、>2 走复制），但**平坦色块上
+# 两种滤波数学同值**，有梯度时才分叉（实测 4:2:2 三角 vs 最近邻 maxΔB=2）。
+# 把色度做成「每个 hs×vs 块内恒定」之后，上采样这一维在数学上被消掉，
+# 容差就只剩 IDCT 定点舍入那 ±1，门禁重新变紧 —— 否则得把 ±16 写进容差，
+# 那道判据几乎不承重。
+# ★采样因子那几张（samp*）反过来**故意用缓坡色度**：要让「复制 vs 三角」在像素上
+#   显形，好钉住滤波选择（见 make_sampling 的注释）。
 
 def mk_acrun(w, h):
     """**让 AC 精化走多零 Run 分支**的图案：横竖条纹块，块内前导几格常非零。
@@ -339,6 +347,116 @@ def make_exif():
         f.write(ImageOps.exif_transpose(lback).convert('RGB').tobytes())
 
 
+# ----------------------------------------------------------------
+# 采样因子（bug.md §216）：T.81 合法范围 h,v ∈ 1..4 全收
+# ----------------------------------------------------------------
+def _box(plane, W, H, hs, vs, CW, CH):
+    """盒平均降采样：W×H → CW×CH（边缘外按重复取样）。"""
+    out = [0] * (CW * CH)
+    for cy in range(CH):
+        for cx in range(CW):
+            acc = 0
+            cnt = 0
+            for dy in range(vs):
+                y = cy * vs + dy
+                if y >= H:
+                    y = H - 1
+                for dx in range(hs):
+                    x = cx * hs + dx
+                    if x >= W:
+                        x = W - 1
+                    acc += plane[y * W + x]
+                    cnt += 1
+            out[cy * CW + cx] = (acc + cnt // 2) // cnt
+    return out
+
+
+def _mk_samp_planes(W, H):
+    """Y 满幅梯度（逼 IDCT/AC），色度是**缓坡**（相邻子采样样本不同）。
+
+    ★与 rgb_411 的「色度按子采样块取常量」相反：这里刻意让相邻色度样本**不同**，
+      好让上采样滤波（复制 vs 三角）在像素上显形 —— 否则两种滤波在平坦色块上
+      数学同值，门禁对「滤波选错」这一格是瞎的（同 §213 的判据设计）。
+    """
+    Y = [0] * (W * H)
+    Cb = [0] * (W * H)
+    Cr = [0] * (W * H)
+    for y in range(H):
+        for x in range(W):
+            Y[y * W + x] = 80 + ((x * 5 + y * 3) % 96)
+            Cb[y * W + x] = 90 + (x * 120) // W
+            Cr[y * W + x] = 160 - (y * 110) // H
+    return Y, Cb, Cr
+
+
+def _samp_stream(W, H, hs, vs, Y, Cb, Cr):
+    """用 jpeg_write411 的独立编码器写一条 **Y 采样 (hs,vs)、色度 1x1** 的基线 JPEG。
+
+    与 `jpeg_write411.encode_rgb411` 同一纪律：本工具是**我另写的一套编码器**，
+    只证明「BS 能否解出**我写的** (hs,vs)」；判据仍是「BS 对 libjpeg」——
+    产出的档一律先让 Pillow 解一遍，`.ref` 金标就是 Pillow 解回的裸像素。
+    """
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import jpeg_write411 as E
+    ref = open(os.path.join(D, 'rgb_444.jpg'), 'rb').read()
+    dqt_segs, dht_segs = E.collect_tables(ref)
+    dht = E.parse_huff(dht_segs)
+    ql = E.parse_quant(dqt_segs, 0)
+    qc = E.parse_quant(dqt_segs, 1)
+    CW = (W + hs - 1) // hs
+    CH = (H + vs - 1) // vs
+    CbD = _box(Cb, W, H, hs, vs, CW, CH)
+    CrD = _box(Cr, W, H, hs, vs, CW, CH)
+    ent = E.encode_blocks(Y, CbD, CrD, W, H, ql, qc, dht, HMAX=hs, VMAX=vs)
+    return E.build_stream(W, H, ent, dqt_segs, dht_segs, yhv=(hs << 4) | vs)
+
+
+def make_sampling():
+    """产出采样因子放行档（bug.md §216）并用 Pillow 解回 .ref 金标。
+
+    四张覆盖「3 的四种**合法**组合」：
+      samp31  Y 3x1  —— 水平放大 3（复制）
+      samp13  Y 1x3  —— 垂直放大 3（复制；j_up_v 的 vh>2 分支）
+      samp32  Y 3x2  —— 混合 (3,2)：pin pairwise（整组分复制）
+      samp23  Y 2x3  —— 混合 (2,3)：pin pairwise（整组分复制）
+    ★**3x3 不进夹具**：三分量下它是 **11 块/MCU**，超出 T.81 的 **≤10 块/MCU**
+      上限，libjpeg 直接拒（实测 Pillow `load` 失败；4x2=10 块是上限，能过）。
+      h=3 与 v=3 各自与另一维组合已由上面四张覆盖，无需这张非法档。
+    """
+    cases = (
+        ('samp31.jpg', 24, 24, 3, 1),
+        ('samp13.jpg', 24, 24, 1, 3),
+        ('samp32.jpg', 24, 24, 3, 2),
+        ('samp23.jpg', 24, 24, 2, 3),
+    )
+    for name, W, H, hs, vs in cases:
+        Y, Cb, Cr = _mk_samp_planes(W, H)
+        data = _samp_stream(W, H, hs, vs, Y, Cb, Cr)
+        write(name, data)
+        back = Image.open(io.BytesIO(data))
+        back.load()
+        assert back.size == (W, H), (name, back.size, (W, H))
+        assert back.mode == 'RGB', (name, back.mode)
+        with open(os.path.join(D, name.replace('.jpg', '.ref')), 'wb') as f:
+            f.write(back.tobytes())
+        print(name, len(data), 'samp=%02x%02x' % (hs, vs), back.size, back.mode)
+
+
+def make_rej_samp5():
+    """**自洽的** h=5 拒档（bug.md §216）：Y 采样 0x51，其余一切合法。
+
+    与早先 `rej_hv3` 那种「改一个字节、熵流还是 4:4:4 的」不同 —— 这张的熵流是
+    按 5×1 编的，**唯一**的非法处就是采样因子 5（>4）。libjpeg 同样拒（实测
+    `Image.open` 能过、`load` 失败），故它是「上界」这一格的干净判据。
+    """
+    W, H, hs, vs = 32, 8, 5, 1
+    Y, Cb, Cr = _mk_samp_planes(W, H)
+    data = _samp_stream(W, H, hs, vs, Y, Cb, Cr)
+    write('rej_samp5.jpg', data)
+    print('rej_samp5.jpg', len(data), 'samp=%02x%02x' % (hs, vs))
+
+
 def main():
     os.makedirs(D, exist_ok=True)
     w, h = 16, 12
@@ -402,11 +520,8 @@ def main():
     b[i + 9] = 5
     write('rej_comp5.jpg', bytes(b))
 
-    # 采样因子 3（h=v=3）：本解码器只收 h∈{1,2,4}×v∈{1,2}
-    b = bytearray(d1)
-    i = sof0_index(b)
-    b[i + 11] = 0x33
-    write('rej_hv3.jpg', bytes(b))
+    # 采样因子：**3 已放行**（bug.md §216，T.81 合法范围 1..4 全收），故不再有
+    #   「采样因子 3」拒档；上界改由 make_rej_samp5 的**自洽** h=5 来钉。
 
     # 量化表 ID 4：把 **分量 0 的 Tq** 改成 4（>3）
     b = bytearray(d1)
@@ -453,6 +568,10 @@ def main():
 
     # ---- EXIF：方向八档 + 内嵌缩略图 + 非法方向边界（bug.md §215）----
     make_exif()
+
+    # ---- 采样因子（bug.md §216）：h,v ∈ 1..4 全范围 ----
+    make_sampling()
+    make_rej_samp5()
 
     print('jpeg fixtures written to', os.path.abspath(D))
 
