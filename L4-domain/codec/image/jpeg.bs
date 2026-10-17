@@ -497,11 +497,9 @@ fn j_idct(blk: Ptr, qtab: Ptr, cq: Ptr, tmp: Ptr, out: Ptr, stride: I32, bps: I3
                 u2 = u2 + 1
             let fv2: I32 = (acc2 >> 26) as I32
             # 8-bit：中心 128，上限 255；12-bit：中心 2048，上限 4095（低 12 位有效）。
-            let off: I32 = 128
-            let lim: I32 = 255
-            when bps == 2:
-                off = 2048
-                lim = 4095
+            # 两个取值统一走 `j_center`/`j_maxs`（§225 提到一处定义，见那里的注释）。
+            let off: I32 = j_center(bps)
+            let lim: I32 = j_maxs(bps)
             let s: I32 = fv2 + off
             when s < 0:
                 s = 0
@@ -925,6 +923,34 @@ fn j_cl255(v: I32) -> I32:
         return 255
     return v
 
+# --- 样本精度相关的两个量（bug.md §224/§225）---
+# 这两个是**同一件事的两面**，先前在 IDCT 里是内联的两个字面量、
+# 而色度转换那三行又各自写死了 128/255 —— 两处各写一遍就必然有一处漏改。
+# 提到一起之后，「中心/上限」在本仓只有**一个**定义处。
+#
+# 取值来自 IJG 的 `jmorecfg.h`（8-bit 与 12-bit 两支并排写死）：
+#     8-bit : MAXJSAMPLE=255   CENTERJSAMPLE=128
+#     12-bit: MAXJSAMPLE=4095  CENTERJSAMPLE=2048
+# ★**系数本身两档相同**（jdcolor.c 的 `FIX(1.40200)` 等与 BITS_IN_JSAMPLE 无关），
+#   所以 12-bit 的 YCbCr→RGB **只改中心与上限**，不改那四个定点系数 ——
+#   这一点是照 jdcolor.c 的 `build_crange_tables` 抄的，不是推的。
+fn j_center(bps: I32) -> I32:
+    when bps == 2:
+        return 2048
+    return 128
+
+fn j_maxs(bps: I32) -> I32:
+    when bps == 2:
+        return 4095
+    return 255
+
+fn j_clN(v: I32, lim: I32) -> I32:
+    when v < 0:
+        return 0
+    when v > lim:
+        return lim
+    return v
+
 # 取某组件在 (px,py) 的样本值
 #
 # 读的是**已经上采样完**的平面（cup）：解码器在 IDCT 之后对每个子采样分量
@@ -1210,9 +1236,15 @@ fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, ou
                     # YCbCr→RGB，系数取 ITU-R BT.601 的定点形式（1/65536 为单位）。
                     # **+32768 是 libjpeg 的 DESCALE 舍入**：少了它每通道固定少半格，
                     # 相当于整图偏暗半级 —— 肉眼几乎看不出来，比对时是稳定的 +1。
-                    rr = yy + ((91881 * (cr - 128) + 32768) >> 16)
-                    gg = yy - ((22554 * (cb - 128) + 46802 * (cr - 128) + 32768) >> 16)
-                    bb = yy + ((116130 * (cb - 128) + 32768) >> 16)
+                    # ★**彩色 12-bit（bug.md §225）**：四个定点系数**两档相同**
+                    #   （照 jdcolor.c 的 build_crange_tables：FIX() 与 BITS_IN_JSAMPLE 无关），
+                    #   只有**中心**（128 → 2048）与**上限**（255 → 4095）随精度变。
+                    #   此前这三行把 128/255 写死，12-bit 就会拿 8-bit 的中心去减
+                    #   2048 量级的色度 —— 结果整图偏色，不是偏一点点。
+                    let ctr: I32 = j_center(bps)
+                    rr = yy + ((91881 * (cr - ctr) + 32768) >> 16)
+                    gg = yy - ((22554 * (cb - ctr) + 46802 * (cr - ctr) + 32768) >> 16)
+                    bb = yy + ((116130 * (cb - ctr) + 32768) >> 16)
                 else:
                     # **4 分量 CMYK / YCCK → RGB**（bug.md §214）。
                     # 输出 RGB（不是 CMYK）：本仓图像 API 没有 CMYK 格式。
@@ -1237,22 +1269,20 @@ fn j_render(x: Ptr, cbuf: Ptr, cpln: Ptr, cup: Ptr, midbytes: I32, qtab: Ptr, ou
                     rr = ((255 - rc0) * (255 - rk) + 127) / 255
                     gg = ((255 - rc1) * (255 - rk) + 127) / 255
                     bb = ((255 - rc2) * (255 - rk) + 127) / 255
-                when rr < 0:
-                    rr = 0
-                when rr > 255:
-                    rr = 255
-                when gg < 0:
-                    gg = 0
-                when gg > 255:
-                    gg = 255
-                when bb < 0:
-                    bb = 0
-                when bb > 255:
-                    bb = 255
-                let dst: I32 = dy * img.row_stride as I32 + dx * 3
-                ptr_write_u8(hub_ptr_add(img.pixels.data, dst), rr as U8)
-                ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 1), gg as U8)
-                ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 2), bb as U8)
+                rr = j_clN(rr, j_maxs(bps))
+                gg = j_clN(gg, j_maxs(bps))
+                bb = j_clN(bb, j_maxs(bps))
+                # 12-bit 写 u16（§225）：8-bit 那条按字节交错写三格，12-bit 要每格 2 字节。
+                when bps == 2:
+                    let d16: I32 = dy * img.row_stride as I32 + dx * 6
+                    ptr_write_u16(hub_ptr_add(img.pixels.data, d16), rr as U16)
+                    ptr_write_u16(hub_ptr_add(img.pixels.data, d16 + 2), gg as U16)
+                    ptr_write_u16(hub_ptr_add(img.pixels.data, d16 + 4), bb as U16)
+                else:
+                    let dst: I32 = dy * img.row_stride as I32 + dx * 3
+                    ptr_write_u8(hub_ptr_add(img.pixels.data, dst), rr as U8)
+                    ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 1), gg as U8)
+                    ptr_write_u8(hub_ptr_add(img.pixels.data, dst + 2), bb as U8)
             x2 = x2 + 1
         y = y + 1
     img.pixels.len = (ow * oh * ch) as U32
@@ -1521,14 +1551,21 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
             let nfc: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 5)) as I32
             # 分量数：1（灰度）/ 3（YCbCr）/ **4（CMYK / YCCK，见 APP14 transform）**。
             # 2 分量（无标准色彩空间）明拒。
-            # ★12-bit 样本精度（bug.md §218）：仅收灰度（nfc==1）。彩色 12-bit 需
-            #   12-bit 的 YCbCr→RGB 定点常量，且无独立裁判（Pillow/libjpeg 都是 8-bit，
-            #   造不出 12-bit 夹具做金标），故先记为未收；此处 prec==12 && nfc!=1 明拒，
-            #   避免用 8-bit 常量去转 12-bit 样本产出错图。
+            # ★12-bit 样本精度：灰度（bug.md §218）/ **彩色 12-bit（bug.md §225）**。
+            #   §218 当初只收灰度，理由是「彩色需 12-bit 的 YCbCr→RGB 定点常量，且无
+            #   独立裁判」—— 前半句已解（常量照 jdcolor.c 抄：系数两档相同，只改
+            #   中心 128→2048、上限 255→4095），后半句已被 §224 推翻（真 IJG 12-bit
+            #   编解码器可编可跑，夹具与金标两端都是它）。
+            # ★**4 分量 12-bit 仍明拒**，且这条拒档是**有具体理由**的、不是「没顾上」：
+            #   CMYK/YCCK 那条路径里有三处**以 255 为基数**的算法
+            #   （`255 − 存储值` 还原 CMYK、YCCK 的 601 换算后夹到 [0,255]、
+            #   合成 `(255−C)(255−K)/255`），要升到 12-bit 得把分母/基数一并换掉，
+            #   属于**另一处**改写而不是「把常量换成 2048/4095」那么局部。
+            #   现实里 12-bit CMYK 极罕见；明拒 + 写明理由，比顺手放行产错图好。
             when nfc != 1 && nfc != 3 && nfc != 4:
                 rc = -1
                 break
-            when prec == 12 && nfc != 1:
+            when prec == 12 && nfc == 4:
                 rc = -1
                 break
             when ww <= 0 || hh <= 0:

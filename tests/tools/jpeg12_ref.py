@@ -134,20 +134,85 @@ PATTERNS = [
     ('g12_wide',   40, 24, pat_gradient),
 ]
 
+# --- 彩色 12-bit（bug.md §225）---
+# 灰度那组只考「IDCT + u16 写出 + DC 差分」；彩色另考两维：
+#   ① **色度中心**：12-bit 的 CENTERJSAMPLE 是 2048 而非 128。用 8-bit 的中心
+#      去减 2048 量级的色度，误差是**整档**的（不是偏一点点），所以图案必须
+#      在**色度上**也铺开量程才照得出来 —— 纯灰度图案（cb=cr=2048）照不出来。
+#   ② **上采样**：色度平面比亮度小（4:2:0 是 1/4 样本），插值滤波选得对不对
+#      直接落在色带上。
+# 因此这组的图案都**不是**灰度图：色度随坐标大幅摆动，且相邻色度样本刻意取不同值。
+def c_grad(w, h):
+    """RGB 三通道各自铺满量程的缓坡；色度随之大幅摆动。"""
+    out = []
+    for y in range(h):
+        for x in range(w):
+            r = (x * 4095) // max(w - 1, 1)
+            g = (y * 4095) // max(h - 1, 1)
+            b = ((x * 2 + y * 3) * 4095) // (2 * (w - 1) + 3 * (h - 1))
+            out.append((r, g, b))
+    return out
+
+
+def c_chroma(w, h):
+    """**色度主导**：亮度压在中灰不动，色度上下左右摆 —— 专钉「中心 2048」那一格。
+
+    若 BS 仍拿 128 当中心，cb/cr 会在 -1920..+1919 上取样，整片色带全偏；
+    亮度恒定又保证偏差**只可能**来自色度那一维，不会与 IDCT 误差混淆。
+    """
+    out = []
+    for y in range(h):
+        for x in range(w):
+            r = 2048
+            g = 2048
+            b = 2048 + (((x * 2 - (w - 1)) * 2047) // max(w - 1, 1)) + \
+                (((y * 2 - (h - 1)) * 2047) // max(h - 1, 1))
+            out.append((max(0, min(4095, r)), max(0, min(4095, g)), max(0, min(4095, b))))
+    return out
+
+
+def c_sat(w, h):
+    """高饱和色块（相邻块跳变）：逼出**色度 DC 差分**与**块边界**的插值行为。"""
+    out = []
+    for y in range(h):
+        for x in range(w):
+            k = ((x // 8) + (y // 8)) % 2
+            if k == 0:
+                out.append((4095, 0, 0))
+            elif k == 1:
+                out.append((0, 4095, 0))
+            else:
+                out.append((0, 0, 4095))
+    return out
+
+
+COLOR_PATTERNS = [
+    # 名字 / w / h / 图案 / cjpeg 子采样
+    ('c12_444',  16, 12, c_grad,   '1x1'),   # 无上采样，只考色度中心
+    ('c12_422',  16, 12, c_grad,   '2x1'),
+    ('c12_420',  16, 12, c_grad,   '2x2'),
+    ('c12_chroma', 24, 16, c_chroma, '1x1'),  # 亮度恒定、只摆色度：专钉中心 2048
+    ('c12_sat',  24, 16, c_sat,    '2x2'),   # 饱和色块：色度 DC 差分 + 块边界
+]
+
 
 # ---------------------------------------------------------------- IJG 调用
-def write_ppm(path, w, h, samples):
-    """写 16-bit **P6** PPM（maxval 4095），再由 cjpeg `-grayscale` 收成单分量。
+def write_ppm(path, w, h, samples, gray=True):
+    """写 16-bit **P6** PPM（maxval 4095），再由 cjpeg 决定收成 1 还是 3 分量。
 
     为什么不用 P5：**实测** 12-bit 编译版的 cjpeg 拒收 16-bit P5
     （`Bogus input colorspace`，P5/P6 都试过，见 §224 记录），
     而 P6 + `-grayscale` 正常，且产出仍是 Nf=1 灰度 —— 输入容器是 P6，
     但**码流里只有单分量**，不引入任何色度成分。
+    彩色档不加 `-grayscale`，P6 原样进 ⇒ cjpeg 自己转 YCbCr（与 §225 的考题同形）。
     """
     with open(path, 'wb') as f:
         f.write(b'P6\n%d %d\n4095\n' % (w, h))
         for v in samples:
-            f.write(struct.pack('>HHH', v, v, v))
+            if gray:
+                f.write(struct.pack('>HHH', v, v, v))
+            else:
+                f.write(struct.pack('>HHH', v[0], v[1], v[2]))
 
 
 def run(cmd):
@@ -156,27 +221,40 @@ def run(cmd):
         raise RuntimeError('%s failed rc=%d: %s' % (cmd, r.returncode, r.stderr.decode()[:400]))
 
 
-def cjpeg_encode(ppm, jpg, quality, baseline):
-    """调 IJG cjpeg 编码。`baseline` 为真时强制 SOF0（拒 SOF1/extended）。"""
-    cmd = [CJPEG, '-quality', str(quality), '-grayscale']
+def cjpeg_encode(ppm, jpg, quality, baseline, gray=True, sample=None):
+    """调 IJG cjpeg 编码。`baseline` 为真时强制 SOF0（拒 SOF1/extended）。
+
+    ★`-baseline` 对 12-bit **无效**且**不必**指望它：IJG `jcmarker.c:517`
+    在 `data_precision != 8` 时直接 `is_baseline = FALSE` ⇒ 必发 SOF1。
+    参数留着是为了让「压不住」这件事**每次跑都被验证一次**而不是靠注释断言。
+    """
+    cmd = [CJPEG, '-quality', str(quality)]
+    if gray:
+        cmd.append('-grayscale')
+    if sample:
+        cmd += ['-sample', sample]
     if baseline:
         cmd.append('-baseline')
     cmd += ['-outfile', jpg, ppm]
     run(cmd)
 
 
-def djpeg_decode(jpg, pgm):
-    """调 IJG djpeg 解码成 16-bit 灰度 PGM（maxval 4095）。
+def djpeg_decode(jpg, pgm, ch=1):
+    """调 IJG djpeg 解码成 16-bit PGM/PPM（maxval 4095）。`ch` = 1 灰度 / 3 彩色。
 
-    **PGM raw 载荷是大端**（Netpbm 规定 MSB first）—— 首次实现时按小端读，
+    **PGM/PPM raw 载荷是大端**（Netpbm 规定 MSB first）—— 首次实现时按小端读，
     读出 max=65287 的荒谬值才暴露。金标 `.ref` 另存为**小端** u16 以与
     §218 既有夹具（`jpeg_write12.py` 写的是 `.to_bytes(2,'little')`）一致。
+
+    彩色档 djpeg 出的是 **P6**（R'G'B'，非 YCbCr）—— 金标因此在 RGB 域，
+    与 BS 的输出同域，详见 `build_color_one` 的注释。
     """
     run([DJPEG, '-outfile', pgm, jpg])
     with open(pgm, 'rb') as f:
         d = f.read()
-    if d[:2] != b'P5':
-        raise ValueError('not P5: %r' % d[:2])
+    want_magic = b'P5' if ch == 1 else b'P6'
+    if d[:2] != want_magic:
+        raise ValueError('not %s: %r' % (want_magic.decode(), d[:2]))
     # 逐 token 跳过头（magic 之后：w h maxval），不用 isspace 免得空切片死循环
     i = 2
     vals = []
@@ -193,11 +271,12 @@ def djpeg_decode(jpg, pgm):
     w, h, maxval = vals
     if maxval < 256:
         raise ValueError('djpeg produced %d-bit PGM, want 16-bit' % maxval)
-    body = d[i:i + w * h * 2]
-    if len(body) != w * h * 2:
-        raise ValueError('short payload %d != %d' % (len(body), w * h * 2))
-    samples = struct.unpack('>%dH' % (w * h), body)
-    if w * h != len(samples):
+    n = w * h * ch
+    body = d[i:i + n * 2]
+    if len(body) != n * 2:
+        raise ValueError('short payload %d != %d' % (len(body), n * 2))
+    samples = struct.unpack('>%dH' % n, body)
+    if n != len(samples):
         raise ValueError('sample count mismatch')
     return w, h, list(samples)
 
@@ -232,17 +311,71 @@ def build_one(name, w, h, fn, quality=95, baseline=True):
     return len(got), dev, os.path.getsize(jpg)
 
 
+def build_color_one(name, w, h, fn, sample):
+    """彩色档：码流与金标两端都是 IJG。金标 = **djpeg 转回 RGB 后的 u16 平面**。
+
+    ★这里有一处**必须说清**的不对称：djpeg 默认把 YCbCr 转回 **RGB** 输出，
+    所以金标是 RGB，而**不是**原始的 YCbCr 样本。BS 输出的也是 RGB，两边同域
+    才能逐格比 —— 若拿 BS 的 YCbCr 去比 IJG 的 RGB，比的是两样不同的东西。
+    但这也意味着「金标」含**两重**误差：① 有损量化误差；② IJG 自己的 YCbCr→RGB
+    舍入。BS 用的是同一套 BT.601 定点系数（照 jdcolor.c 抄），故 ② 基本抵消，
+    剩下的 ① 与 IDCT 舍入同量级 —— 容差按**实测**定，不按猜。
+    """
+    ppm = os.path.join(D, '.%s.ppm' % name)
+    jpg = os.path.join(D, '%s.jpg' % name)
+    pgm = os.path.join(D, '.%s.ppm.out' % name)
+    ref = os.path.join(D, '%s.ref' % name)
+
+    src = fn(w, h)
+    assert len(src) == w * h
+    for px in src:
+        assert len(px) == 3
+        for v in px:
+            assert 0 <= v <= 4095, 'sample out of 12-bit range: %r' % (px,)
+
+    write_ppm(ppm, w, h, src, gray=False)
+    cjpeg_encode(ppm, jpg, 95, True, gray=False, sample=sample)
+    gw, gh, got = djpeg_decode(jpg, pgm, ch=3)
+    if (gw, gh) != (w, h):
+        raise ValueError('IJG size %dx%d != %dx%d' % (gw, gh, w, h))
+    if len(got) != w * h * 3:
+        raise ValueError('color gold sample count %d != %d' % (len(got), w * h * 3))
+
+    with open(ref, 'wb') as f:
+        for v in got:
+            f.write(struct.pack('<H', v))
+
+    # 逐通道的最大偏离；仅作读数（门禁拿的是 djpeg 的输出，不是这个）
+    # ★首版写成 `got[c]`（把**交错平面**当**逐像素数组**取），报出 max|d|=4095
+    #   的荒谬值 —— 与当年 PGM 大小端那次同一族的「读错导致读数荒谬」。
+    #   正确索引是 `got[i*3 + c]`。
+    dev = 0
+    for i, px in enumerate(src):
+        for c in range(3):
+            dev = max(dev, abs(px[c] - got[i * 3 + c]))
+    for p in (ppm, pgm):
+        os.remove(p)
+    return w * h * 3, dev, os.path.getsize(jpg)
+
+
 def main_build():
     if not (os.path.exists(CJPEG) and os.path.exists(DJPEG)):
         print('!! 缺 IJG 12-bit 裁判：%s / %s 不存在' % (CJPEG, DJPEG))
-        print('   构建：cmake -S <libjpeg-turbo-src> -B <build> -DWITH_12BIT=1 ...')
+        print('   构建：见本文件头注「重建这把裁判的完整步骤」')
         return 1
     total = 0
+    print('--- 灰度 12-bit（SOF1 扩展顺序，§224）---')
     for name, w, h, fn in PATTERNS:
         n, dev, sz = build_one(name, w, h, fn)
         total += 1
-        print('%-12s %2dx%-2d  %4dB  %d samples  IJG 解回 vs 原图 max|d|=%d'
+        print('%-12s %2dx%-2d  %4dB  %5d 样本  IJG 解回 vs 原图 max|d|=%d'
               % (name + '.jpg', w, h, sz, n, dev))
+    print('\n--- 彩色 12-bit（YCbCr 3 分量，§225）---')
+    for name, w, h, fn, sample in COLOR_PATTERNS:
+        n, dev, sz = build_color_one(name, w, h, fn, sample)
+        total += 1
+        print('%-12s %2dx%-2d  %4dB  %5d 样本  %-4s  IJG RGB 解回 vs 原图 max|d|=%d'
+              % (name + '.jpg', w, h, sz, n, sample, dev))
     print('\n共 %d 张，金标 %d 份（.ref = djpeg 裸 u16 小端平面）' % (total, total))
     return 0
 
