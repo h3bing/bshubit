@@ -18035,3 +18035,46 @@ max 同为 5、全在 Cr** ⇒ 与重启无关，是渐进 4:2:0 本身对 libjp
   按「非 Exif」跳过 —— 与 `j_exif_seg` 的判据一致，本轮未改。
 
 §222 END
+
+## §218 JPEG 12-bit 样本精度 —— 灰度基线解码，输出 depth=16 —— 2026-10-16
+
+**目标**（完整性清单第 5 项）：收 T.81 的 12-bit 样本精度（SOF precision=12）。
+Pillow/system libjpeg 都是 8-bit 编译的，造不出 12-bit JPEG，故**无独立裁判**；
+先只收灰度（nfc==1），彩色 12-bit 需 12-bit 的 YCbCr→RGB 定点常量且无金标，记为未收。
+
+**先量，再写**：
+    · 用 `tests/tools/jpeg_write12.py` 独立编码器造 `g12_16x12.jpg`（SOF0 P=12，Nf=1，
+      量化表全 48，16×12 灰度），金标 = 原始 u16 样本平面（0..4095，小端）。
+    · 与 Pillow 交叉验：Pillow 解 12-bit JPEG 会把样本 >>4 降到 8-bit，与 BS 的 depth=16
+      输出不可直接逐字节比，故只用 Pillow 做「认它合法」的冒烟判，不拿它当金标。
+
+**修实**（`L4-domain/codec/image/jpeg.bs`）：
+    · SOF 解析：`prec` 收 8 或 12，`prec != 8 && prec != 12` 明拒；`prec == 12 && nfc != 1` 也明拒
+      （彩色 12-bit 未收）。记录 X_PREC（槽位 58，X_CELL 58→59）。
+    · 像素区深度：8-bit → depth=8（1 字节/样本），12-bit → depth=16（2 字节/样本，12-bit 值
+      存在低 12 位）。`hub_image_pixel_bytes` / `hub_image_create` 按 depth/8 分配，无需改动。
+    · `j_idct`：新增 `bps`（bytes per sample）入参。8-bit 时中心 128/上限 255 / 写 u8；
+      12-bit 时中心 2048/上限 4095 / 写 u16，字节偏移 `((oy + y2) * stride + ox + x) * 2`。
+    · `j_up_hrow` / `j_up_h` / `j_up_v` / `j_samp`：各加 `bps` 入参，bps==2 时按 u16 读写、
+      字节偏移 `* 2`；bps==1 时与原先一致。
+    · `j_render`：按 X_PREC 决定 bps/depth，传给各上采样/取样函数；12-bit 灰度写 u16 像素。
+
+**夹具**（`tests/tools/jpeg_write12.py`，金标入库为 u16 平面）：
+    · `g12_16x12.jpg` + `g12_16x12.ref`：全图常量 2048（中灰），便于验 IDCT 中心化；
+      后续可加梯度图逼 AC 编码。
+
+**门禁**（`tests/cases/jpeg.bs`）：新增 `g12_16x12.jpg` 基础判线 + check_gold 像素比对，
+    `TO_UNITS` 915 → **925**。`TOL_SAMP12=4`（实测 max|Δ|=0，余量 4）。
+
+**承重（两笔反向注入，红集精确）**：
+    · SOF 校验退回 `prec != 8`（拒 12）→ 精确红 **{g12.decode, jpeg.units}**（2 行）；
+      g12 解码失败即短路，判线数掉下守卫值。
+    · `j_idct` 的 u16 写退回 u8 写（丢高字节）→ 精确红 **{g12.maxdiff, jpeg.units}**（2 行）；
+      max|Δ| = 2048（高字节全丢，每个像素差 2048），远超 TOL_SAMP12=4。
+
+**未收 / 边界（诚实记名）**：
+    · **彩色 12-bit 明拒**：无 12-bit YCbCr→RGB 常量，无独立裁判，`prec == 12 && nfc != 1` 回 -1。
+    · **编码侧不产 12-bit**：`jpeg_encode` / `jpeg_encode_prog` 仍按 depth=8 编码，12-bit 仅解码。
+    · 渐进 SOF2 的 12-bit 未单独验（渐进 + 12-bit 组合未进夹支）。
+
+§218 END
