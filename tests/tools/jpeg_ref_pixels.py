@@ -555,9 +555,19 @@ def decode(d, snap=None):
             for u in range(c['bw'] * c['bh']):
                 units.append((cs, td, ta, u))
         ri = sc.get('ri', 0)
+        # ★DRI 的间隔单位是 **MCU**，不是块（T.81 §B.1.2 / K.1；bug.md §221 实测）。
+        #   旧写法拿 `units` 的下标直接取模，交错扫描里一个 MCU 摊成 `h*v` 个块，
+        #   于是 4:2:0 的每一重启被提前 6 倍触发、且落在 MCU **中间**（重启只允许
+        #   出现在 MCU 边界）。症状：libjpeg 自己产的 `restart_marker_blocks=2`
+        #   彩色档，本尺子报「98.83% 越界格 max|Δ|=255」，而灰度档（1 块 = 1 MCU）
+        #   全绿 —— 是尺子的单位错，不是被测解码器的错。
+        bpm = 1
+        if inter:
+            bpm = sum(comps[ids.index(cs)]['h'] * comps[ids.index(cs)]['v']
+                      for cs, td, ta in sel)
         bad = False
         for n, (cs, td, ta, u) in enumerate(units):
-            if ri and n and n % ri == 0:
+            if ri and n and n % (ri * bpm) == 0:
                 br.skip_rst()
                 for k in preds:
                     preds[k] = 0

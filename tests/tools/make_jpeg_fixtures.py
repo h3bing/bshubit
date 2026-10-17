@@ -27,6 +27,13 @@
 #                 由本文件的独立编码器产出（Pillow 造不出 h=3），金标 = Pillow 解回。
 #                 samp32/samp23 的色度放大 (3,2)/(2,3) 专钉「整组分一起判」的 pairwise 判据。
 #                 （3x3 三分量 = 11 块/MCU，超 T.81 的 ≤10 上限，libjpeg 拒，故不进夹具。）
+#   ★2026-10-16（bug.md §221）**重启机器**：rst_b444 / rst_b420 / rst_b420_ri1 /
+#                 rst_p420 / rst_gray / rst_half 由 **libjpeg（Pillow
+#                 `restart_marker_blocks`）自己写出**，标记真在流里；
+#                 rst_tail / rst_p420_mid 是在这两条流里**手插一个 RST** 拼出来的
+#                 （libjpeg 从不发「扫描收尾的重启」，不手插就没有任何判据能考这条）。
+#                 判的是**解码端**（`j_br_restart` 与 RST1..7 分发），与 enc*/encv*/encr*
+#                 （编码端产出、libjpeg 解回）方向相反。见 make_restart 的逐张说明。
 # 拒档（decode 必须回空指针）：
 #   rej_no_soi / rej_sof1 / rej_sof3 / rej_sof9 / rej_sof13   —— 非 SOF0/SOF2 的 SOF
 #   rej_comp5（5 分量）/ rej_samp5（采样因子 5，>4 上界）/ rej_qt4（量化表 ID 4）
@@ -457,6 +464,123 @@ def make_rej_samp5():
     print('rej_samp5.jpg', len(data), 'samp=%02x%02x' % (hs, vs))
 
 
+def make_mcu_cap():
+    """每 MCU 块数上限（T.81 K.1：Σ hi×vi ≤ 10）的**边界对**（bug.md §217）。
+
+    §216 把采样因子放宽到 1..4 之后留了一格：逐分量看每个因子都合法，**组合**
+    仍可能越界。`make_sampling` 的注里早已写明「3x3 不进夹具：三分量下它是
+    11 块/MCU，libjpeg 直接拒」—— 那张当时只当作「不能当正例」，于是**上限本身
+    没有任何判据**：解码器不查这条，会照样去解一张非一致流。这一对把它钉住：
+
+      samp42   Y 4x2 → 8+1+1 = **10** 块/MCU —— 恰在上限，**放行**（Pillow 认，
+               `.ref` = Pillow 解回的裸像素，判据仍是「BS 对 libjpeg」）
+      rej_mcu  Y 3x3 → 9+1+1 = **11** 块/MCU —— 越界 1 块，**明拒**
+               （实测 Pillow `open` 能过、`load` 失败 ⇒ 它确实是非法档，
+                不是「libjpeg 不产所以不认识」）
+
+    两张都由 `_samp_stream` 的**独立编码器**产出（熵流按声明的采样真编一遍），
+    与 `rej_samp5` 同一口径：**唯一**的差别就是块数，不是「改一个字节把流打坏」。
+    尺寸取 32×16 / 24×24，使 MCU 网格恰好覆盖真实块网格 —— **没有虚拟块**，
+    于是「拒」不可能归因于边界补块。
+    """
+    # 正例：4x2 = 10 块/MCU（恰在上限）
+    W, H, hs, vs = 32, 16, 4, 2
+    Y, Cb, Cr = _mk_samp_planes(W, H)
+    data = _samp_stream(W, H, hs, vs, Y, Cb, Cr)
+    back = Image.open(io.BytesIO(data))
+    back.load()
+    assert back.size == (W, H), (back.size, (W, H))
+    assert back.mode == 'RGB', back.mode
+    write('samp42.jpg', data)
+    with open(os.path.join(D, 'samp42.ref'), 'wb') as f:
+        f.write(back.tobytes())
+    print('samp42.jpg', len(data), 'samp=%02x%02x' % (hs, vs), 'blocks/MCU=%d' % (hs * vs + 2),
+          back.size, back.mode)
+
+    # 拒档：3x3 = 11 块/MCU（越界 1）
+    W, H, hs, vs = 24, 24, 3, 3
+    Y, Cb, Cr = _mk_samp_planes(W, H)
+    data = _samp_stream(W, H, hs, vs, Y, Cb, Cr)
+    try:
+        bad = Image.open(io.BytesIO(data))
+        bad.load()
+        lib = 'ACCEPTED'
+    except Exception:
+        lib = 'rejected'
+    assert lib == 'rejected', 'libjpeg 竟接受 11 块/MCU —— 这条上限的前提要重查'
+    write('rej_mcu.jpg', data)
+    print('rej_mcu.jpg', len(data), 'samp=%02x%02x' % (hs, vs), 'blocks/MCU=%d' % (hs * vs + 2),
+          'libjpeg', lib)
+
+
+def make_restart():
+    """**libjpeg 自己写出的重启流**（bug.md §221）—— 解码端的 RST 机器
+    此前只被自己的编码器喂过，而本仓编码器一度一个 DRI/RSTn 都不发；
+    这几张是**别人产的**重启码流，金标仍是 Pillow 解回的裸像素。
+
+    Pillow 的重启开关有两个坑，都是量出来的（Pillow 12.3.0）：
+      · `restart_interval=N` **完全无效** —— DRI 不写、标记一个也没有；
+      · `restart_marker_blocks=N` 把 N **原样写进 DRI**，而 DRI 的计数单位
+        是 **MCU**（T.81 §B.1.2.1），不是名字里的 block。实测：
+        4:2:0 48×32（6 MCU）N=2 ⇒ **2** 个标记（第 6 格是末格，libjpeg 抑制）；
+        若按「块」数（36 块）会得到 17 个。名字骗人，判据只能跟实测走。
+
+    每张各钉一族坏法（`nrst` 与标记序列都是这里量到的，写进门禁金标）：
+      rst_b444      4:4:4 32×32 N=2 → 16 MCU → 7 个标记（RST0..6）
+      rst_b420      4:2:0 48×32 N=2 →  6 MCU → 2 个标记（末格抑制）
+      rst_b420_ri1  4:2:0 48×32 N=1 → 每 MCU 一个 → 5 个标记（最高密度）
+      rst_p420      渐进 4:2:0 32×32 N=2 → 10 个扫描共 34 个标记，
+                    且**每个 SOS 都从 RST0 重新数**（实测序列里 6 之后回到 0）
+      rst_gray      单分量 32×32 N=2 → 7 个标记（1 分量扫描的复位只有 DC 预测器）
+      rst_half      4:2:0 30×26 N=2 → 网格**铺不满**（虚拟块）+ 1 个标记
+    最后两张**不是 libjpeg 产的**（它不发扫描收尾的重启），是在上面两条流里
+    手插一个 RST 拼出来的（判的是走查段头那一趟）：
+      rst_tail      rst_b444 + EOI 前一个 RST7（末格重启）
+      rst_p420_mid  rst_p420 + 第二道 SOS 前一个 RST6（扫描间重启）
+    """
+    d444, back444 = save_checked('rst_b444.jpg', mk_flat_chroma(32, 32, 1, 1),
+                                 quality=90, subsampling=0, restart_marker_blocks=2)
+    save_checked('rst_b420.jpg', mk_flat_chroma(48, 32, 2, 2),
+                 quality=90, subsampling=2, restart_marker_blocks=2)
+    save_checked('rst_b420_ri1.jpg', mk_flat_chroma(48, 32, 2, 2),
+                 quality=90, subsampling=2, restart_marker_blocks=1)
+    dp420, back420 = save_checked('rst_p420.jpg', mk_flat_chroma(32, 32, 2, 2),
+                                  quality=90, subsampling=2, progressive=True,
+                                  restart_marker_blocks=2)
+    save_checked('rst_gray.jpg', mk_gray(32, 32),
+                 quality=90, restart_marker_blocks=2)
+    save_checked('rst_half.jpg', mk_flat_chroma(30, 26, 2, 2),
+                 quality=90, subsampling=2, restart_marker_blocks=2)
+    # ★**扫描末尾的重启**：T.81 允许「恰落在扫描末格上的重启」（§B.2.1.3.3），
+    #   而 libjpeg **不发**（`emit_restart` 在扫描收尾时抑制）—— 于是这一族合法形状
+    #   在 `restart_marker_blocks` 产出的流里**一个都没有**，走查段头的循环
+    #   也就永远遇不到 RSTn。实测（§221 反向注入）：把走查改回「只认 RST0」，
+    #   上面六张**一条都不红**。所以这两张只能**手拼**：
+    #   在已生成的流里、EOI（或下一道 SOS）之前插一个无载荷的 RST，
+    #   金标 = **同一条流不插时**的像素（插它不改任何一个系数）。
+    tail = bytearray(d444)
+    i = tail.rfind(b'\xff\xd9')
+    assert i > 0
+    tail[i:i] = b'\xff\xd7'                      # RST7 收尾
+    write('rst_tail.jpg', bytes(tail))
+    chk = Image.open(io.BytesIO(bytes(tail)))
+    chk.load()
+    assert chk.tobytes() == back444.tobytes(), 'libjpeg 不接受扫描末尾的 RST —— 手拼档的前提要重查'
+    with open(os.path.join(D, 'rst_tail.ref'), 'wb') as f:
+        f.write(back444.tobytes())
+
+    mid = bytearray(dp420)
+    j = mid.find(b'\xff\xda', mid.find(b'\xff\xda') + 2)   # 第二道 SOS
+    assert j > 0
+    mid[j:j] = b'\xff\xd6'                        # 上一道扫描末尾的 RST6
+    write('rst_p420_mid.jpg', bytes(mid))
+    chk2 = Image.open(io.BytesIO(bytes(mid)))
+    chk2.load()
+    assert chk2.tobytes() == back420.tobytes(), 'libjpeg 不接受扫描间的 RST —— 手拼档的前提要重查'
+    with open(os.path.join(D, 'rst_p420_mid.ref'), 'wb') as f:
+        f.write(back420.tobytes())
+
+
 def main():
     os.makedirs(D, exist_ok=True)
     w, h = 16, 12
@@ -572,6 +696,10 @@ def main():
     # ---- 采样因子（bug.md §216）：h,v ∈ 1..4 全范围 ----
     make_sampling()
     make_rej_samp5()
+    make_mcu_cap()
+
+    # ---- 重启机器（bug.md §221）：**libjpeg 产的**重启流，钉解码端 ----
+    make_restart()
 
     print('jpeg fixtures written to', os.path.abspath(D))
 

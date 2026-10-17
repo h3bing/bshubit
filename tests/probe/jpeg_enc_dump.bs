@@ -1,0 +1,215 @@
+# ================================================================
+# @title: 把本仓编码器的输出**落盘**（给外部裁判用）
+# @layer: probe
+# @category: test
+# @description: 编码侧的判据一直是「BS 编 → BS 解 → 对原图」（自洽）。自洽**不能**
+#   证明「别人能读」（bug.md §209 写死的那条纪律）。这个探针把
+#   `jpeg_encode_prog` 五种子采样、`jpeg_encode` 五种子采样各输出一张
+#   `tests/data/jpeg/enc_*.jpg`，随后由 `tests/tools/jpeg_enc_ref.py` 用
+#   **Pillow（libjpeg）解回 `.ref` 金标**，门禁 `jpeg.bs` 再拿 BS 的解码结果
+#   与那份金标逐格比 —— 裁判是 libjpeg，不是我们自己。
+#   ★落盘**三组 × 五档 × {基线, 渐进}** = 30 条：`enc_*` 16×16（整块）、
+#   `encv_*` 20×20（虚拟块 + 半块）、`encr_*` 20×20 **带重启**
+#   （`j_enc_dri=2`，bug.md §221）—— 唯一变量是 DRI，故 `encr_*` 与
+#   `encv_*` 在 libjpeg 眼里的分叉只可能来自重启机器本身。
+#   ★另有灰度一对 `encg_*`（§221）与 **EXIF 方向一组 `encx_*` 11 张**（§222：
+#   无标签孪生 + o1..o8 + 大端 + 渐进），合计 **43 条**。
+#   ★★**改了编码器就必须重跑这三步**：本探针落盘 → `jpeg_enc_ref.py` 重出 `.ref`
+#     → 重生成 `tests/expected/jpeg.out`。门禁吃的是**入库字节**，少一步要么假绿
+#     （注入了缺陷但没重 dump ⇒ 全绿）要么假红（恢复了编码器但没重 dump ⇒ 坏码流
+#     解不出）。两步都在 bug.md §218 的「未收」里有实测记录。
+# @usage: timeout 300 bin/bshost tests/probe/jpeg_enc_dump.bs --run --quiet
+#   完整链：上式 && python3 tests/tools/jpeg_enc_ref.py && bash tests/run.sh jpeg（红则重生成金标）
+# @related: tests/tools/jpeg_enc_ref.py, tests/cases/jpeg.bs, L4-domain/codec/image/jpeg.bs
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/image/jpeg.bs"
+import "L4-domain/system/hub_file.bs"
+
+fn mk_grad_wh(w: I32, h: I32, flat: I32) -> HubImage:
+    let im: HubImage = hub_image_create(w as U32, h as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let off: I32 = y * im.row_stride as I32 + x * 3
+            when flat != 0:
+                ptr_write_u8(hub_ptr_add(im.pixels.data, off), flat as U8)
+                ptr_write_u8(hub_ptr_add(im.pixels.data, off + 1), flat as U8)
+                ptr_write_u8(hub_ptr_add(im.pixels.data, off + 2), flat as U8)
+            else:
+                ptr_write_u8(hub_ptr_add(im.pixels.data, off), (120 + x) as U8)
+                ptr_write_u8(hub_ptr_add(im.pixels.data, off + 1), (90 + y) as U8)
+                ptr_write_u8(hub_ptr_add(im.pixels.data, off + 2), (60 + x / 2 + y / 2) as U8)
+            x = x + 1
+        y = y + 1
+    return im
+
+# 灰度图（单分量）：同一族梯度，只是没有色度平面
+fn mk_gray_wh(w: I32, h: I32) -> HubImage:
+    let im: HubImage = hub_image_create(w as U32, h as U32, 1 as U8, 8 as U8,
+                                        HUB_IMG_FMT_GRAY as U8)
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            ptr_write_u8(hub_ptr_add(im.pixels.data, y * im.row_stride as I32 + x),
+                         (120 + x + y) as U8)
+            x = x + 1
+        y = y + 1
+    return im
+
+# 五档模式名（ssm 0..4 = 4:2:0 / 4:2:2 / 4:4:0 / 4:4:4 / 4:1:1）
+fn mode_name(m: I32) -> Ptr:
+    when m == 0:
+        return "420" as Ptr
+    when m == 1:
+        return "422" as Ptr
+    when m == 2:
+        return "440" as Ptr
+    when m == 3:
+        return "444" as Ptr
+    return "411" as Ptr
+
+fn dump(sl: HubSlice, name: Ptr):
+    let h: Ptr = hub_file_open(name, 1 as U8)
+    when h == 0:
+        hub_println(hub_format("open fail %s" as Ptr, name) as Ptr)
+        return
+    let wr: I32 = hub_file_write_ex(h, sl.data, sl.len as I32)
+    hub_file_close(h)
+    hub_println(hub_format("wrote %s (%d bytes)" as Ptr, name, wr) as Ptr)
+    return
+
+fn cmp_img(tag: Ptr, src: HubImage, imgp: Ptr, n: I32):
+    when imgp == 0:
+        hub_println(hub_format("%s: decode=NULL" as Ptr, tag) as Ptr)
+        return
+    let d: HubImage = *(imgp as *HubImage)
+    let maxd: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let a: I32 = hub_ptr_read_u8(hub_ptr_add(src.pixels.data, i)) as I32
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(d.pixels.data, i)) as I32
+        let e: I32 = a - b
+        when e < 0:
+            e = -e
+        when e > maxd:
+            maxd = e
+        i = i + 1
+    hub_println(hub_format("%s vs_src max=%d" as Ptr, tag, maxd) as Ptr)
+    return
+
+fn main() -> I32:
+    let m: I32 = 0
+    loop:
+        when m > 4:
+            break
+        # ①16×16：每档的「整图恰好铺满 MCU」基线情形
+        let im: HubImage = mk_grad_wh(16, 16, 0)
+        j_enc_ssm = m
+        j_enc_pssm = m
+        let sb: HubSlice = jpeg_encode(im)
+        dump(sb, hub_format("tests/data/jpeg/enc_b%s.jpg" as Ptr, mode_name(m)) as Ptr)
+        let sp: HubSlice = jpeg_encode_prog(im)
+        dump(sp, hub_format("tests/data/jpeg/enc_p%s.jpg" as Ptr, mode_name(m)) as Ptr)
+        cmp_img(hub_format("p%s_vs_src" as Ptr, mode_name(m)), im, jpeg_decode(sp.data, sp.len as I32), 768)
+        cmp_img(hub_format("b%s_vs_src" as Ptr, mode_name(m)), im, jpeg_decode(sb.data, sb.len as I32), 768)
+        hub_image_free(im)
+        # ②20×20：MCU 网格**铺不满**的那一类 —— 右列与下行都有虚拟块，
+        #   且每块网格的最后一行/列是**半块**（越界像素按补全填充）。
+        #   这一档钉两件此前全都漏掉的事：
+        #     · §217「交错扫描漏发虚拟块码字」（4:2:0/4:1:1 的 Y 补全网格）
+        #     · §218「渐进 AC 精化在 ZRL 处把整个校正位缓冲一次发空」——
+        #       只有半块的系数图样才会凑出「16 个零的窗口里只剩 2 位、
+        #       第 3 位在窗口外」的形状，16×16 整块永远碰不到。
+        let vm: HubImage = mk_grad_wh(20, 20, 0)
+        let vb: HubSlice = jpeg_encode(vm)
+        dump(vb, hub_format("tests/data/jpeg/encv_b%s.jpg" as Ptr, mode_name(m)) as Ptr)
+        let vp: HubSlice = jpeg_encode_prog(vm)
+        dump(vp, hub_format("tests/data/jpeg/encv_p%s.jpg" as Ptr, mode_name(m)) as Ptr)
+        cmp_img(hub_format("vp%s_vs_src" as Ptr, mode_name(m)), vm, jpeg_decode(vp.data, vp.len as I32), 1200)
+        cmp_img(hub_format("vb%s_vs_src" as Ptr, mode_name(m)), vm, jpeg_decode(vb.data, vb.len as I32), 1200)
+        hub_image_free(vm)
+        # ③同一张 20×20，但**带重启**（j_enc_dri=2）—— bug.md §221。
+        #   这两条流交给 libjpeg 解：它若**按 MCU 数错一格**（我们复位/落点写歪），
+        #   解出来的像素就与 BS 的解码分叉 ⇒ 门禁 `encr_*` 那两条立刻红。
+        #   与本探针①②同图同尺寸，唯一变量是 DRI，所以分叉只可能来自重启机器。
+        j_enc_dri = 2
+        let rm: HubImage = mk_grad_wh(20, 20, 0)
+        let rb: HubSlice = jpeg_encode(rm)
+        dump(rb, hub_format("tests/data/jpeg/encr_b%s.jpg" as Ptr, mode_name(m)) as Ptr)
+        let rp: HubSlice = jpeg_encode_prog(rm)
+        dump(rp, hub_format("tests/data/jpeg/encr_p%s.jpg" as Ptr, mode_name(m)) as Ptr)
+        cmp_img(hub_format("rp%s_vs_src" as Ptr, mode_name(m)), rm, jpeg_decode(rp.data, rp.len as I32), 1200)
+        cmp_img(hub_format("rb2%s_vs_src" as Ptr, mode_name(m)), rm, jpeg_decode(rb.data, rb.len as I32), 1200)
+        hub_image_free(rm)
+        j_enc_dri = 0
+        m = m + 1
+    # ④**灰度**档（`encg_*`，40×40，固定在 ssm=0）：整套落盘流此前**全是 RGB** ——
+    #   也就是「单分量」那条路径从没被外部裁判看过一眼。本轮量出它的一处现状：
+    #   灰度渐进的 `nblk` 走的是**补全网格** `ceil(w/16)*2 × ceil(h/16)*2`
+    #   （由 `j_enc_pssm` 的 yh/yv 推来），40×40 的真网格是 5×5=25 格而式子给
+    #   6×6=36 ⇒ **每道扫描多发 11 个全零块**。libjpeg 实测**照收**
+    #   （40×40 解回、与 BS 的解码同图），所以它不是解码错误，
+    #   而是**码流里多了没人读的位**（bug.md §221 记为未收）。
+    #   40 这个尺寸是**故意的**：16/20 那几档整除的形状看不见这一格。
+    j_enc_ssm = 0
+    j_enc_pssm = 0
+    let gim: HubImage = mk_gray_wh(40, 40)
+    let gb: HubSlice = jpeg_encode(gim)
+    dump(gb, "tests/data/jpeg/encg_b.jpg" as Ptr)
+    let gp: HubSlice = jpeg_encode_prog(gim)
+    dump(gp, "tests/data/jpeg/encg_p.jpg" as Ptr)
+    cmp_img("g_b40_vs_src" as Ptr, gim, jpeg_decode(gb.data, gb.len as I32), 1600)
+    cmp_img("g_p40_vs_src" as Ptr, gim, jpeg_decode(gp.data, gp.len as I32), 1600)
+    hub_image_free(gim)
+    # ⑤**EXIF 方向**那一组（`encx_*`，16×12 RGB，基线 ssm=0）—— bug.md §222。
+    #   编码侧此前一个 APP1 都不写（§215 那半只有读、没有写）。这一组把**本仓自己
+    #   声明的** Orientation 交给 Pillow 读：它读出的档位与 `exif_transpose` 的像素
+    #   就是门禁的金标 —— 裁判是 libjpeg 的 EXIF 解析器，不是我们自己的那一套。
+    #   ★两张对照是这一组的全部信息量：
+    #     · `encx_n.jpg`（`j_enc_orient=0`）= 同一张图的**无 EXIF 孪生**。裁判逐字节比
+    #       「带标签那八张的存储序像素 == 孪生」—— 写标签若把像素转了、或把段写歪
+    #       挤掉了别的东西，在这里当场分叉；而「BS 编 → BS 解 → 对原图」那半永远绿。
+    #     · `encx_be6.jpg`（`MM` 大端）—— 与默认的 `II` 小端各占一端，§215 那笔
+    #       字节序缺陷正是「只有一端有夹具」时溜过去的。
+    #   16×12 是**故意**的：w≠h 才量得出 5..8 那四档的转置/旋转（正方形图上
+    #   「转 90°」与「不转」在尺寸判据上退化成同一件事）。
+    let xim: HubImage = mk_grad_wh(16, 12, 0)
+    j_enc_orient = 0
+    let xn: HubSlice = jpeg_encode(xim)
+    dump(xn, "tests/data/jpeg/encx_n.jpg" as Ptr)
+    let o: I32 = 1
+    loop:
+        when o > 8:
+            break
+        j_enc_orient = o
+        let xs: HubSlice = jpeg_encode(xim)
+        dump(xs, hub_format("tests/data/jpeg/encx_o%d.jpg" as Ptr, o) as Ptr)
+        o = o + 1
+    j_enc_orient = 6
+    j_enc_exif_be = 1
+    let xb: HubSlice = jpeg_encode(xim)
+    dump(xb, "tests/data/jpeg/encx_be6.jpg" as Ptr)
+    j_enc_exif_be = 0
+    let xp: HubSlice = jpeg_encode_prog(xim)
+    dump(xp, "tests/data/jpeg/encx_p6.jpg" as Ptr)
+    hub_image_free(xim)
+    j_enc_orient = 0
+    j_enc_ssm = 0
+    j_enc_pssm = 0
+    return 0

@@ -18,7 +18,7 @@ MINCODE/MAXCODE/VALPTR）、位读取器，以及 DC/AC 首次/精化四类原�
 **它不是门禁的原因**：它给出的是「消费是否精确」这一个侧面，
 不能单独判定解码结果对不对。
 
-**★2026-10-15：加了 `--variant=L`（bug.md §206），这把量具从此是可信的。**
+**★2026-10-15：加了 `--variant=L`（bug.md §206），走位在「MCU 铺满」的形状上是可信的。**
 原先 VARIANTS 那 48 格晶格是**从 `jpeg_ref_pixels.py` 的 `dec_ac_ref` 反推**的，
 libjpeg 的真实走位规则「一次也没被独立验证过」（§204 原话）——
 于是 §151/§204 都卡在「拿一把没校准的尺子去造夹具，再拿夹具去量这把尺子」。
@@ -33,8 +33,35 @@ libjpeg 的真实走位规则「一次也没被独立验证过」（§204 原话
 **D4 判不出，因为消费字节数恒等** —— 它只能靠值层判据，也就是 `jpeg` 门禁的
 maxdiff 抓。两把尺子缺一不可。）
 
+**★★2026-10-16 复核（bug.md §220）：那句「从此可信」下面埋着三个量具缺陷**。
+本轮重跑时全目录报 L 档 26 处 / 晶格 52 处，第一反应是「编码器退步了」——**错**。
+26 处里一处都不是编码器缺陷；修完尺子后本仓 20 张 `enc*/encv*` 与 §206 那 12 张夹具**全 0**。
+三个缺陷各自单独可证伪、各自单独承重（反向注入：退回 A ⇒ 24 处、B ⇒ 12 处、C ⇒ 16 处）：
+  A **AC 首次扫描的 EOBn 少读 r 位追加位**：原先写 `(1<<r)-1`，而 F.1.2.2.1 /
+    `jdphuff.c decode_mcu_AC_first` 是 `EOBRUN = 2^r (+ GET_BITS(r)) - 1`。§206 的 `--variant=L`
+    **只替换了精化路径**（那一支规范式确实是 `2^r-1`），AC 首次扫描这一支从没被校准碰过 ——
+    §162「EOBn 不是主因」的结论因此被误推广到了这里。
+  B **交错扫描每 MCU 只取 1 块**：`blks[ci][u]` 把分量在 MCU 内的 `hs*vs` 个块当 1 个
+    ⇒ 这把尺子当时实际只能量 4:4:4 / 灰度。
+  C **非交错扫描错用了补满的 MCU 栅格**：含虚拟块的固定栅格是**交错**扫描的规则（§6.3.4.1），
+    非交错按该分量自己的块栅格数块。20×20 4:2:0 的 Y：真实 9 块 vs 栅格 16 块。
+（另：判据原先按**字节**比 `used < av`，而规范允许扫描末尾填 ≤7 位（§B.1.2）
+ ⇒ 末字节几乎全是填充的合法扫描恒报「少消费」。现在按**位**判，`≤7 位`不算异常。）
+
+**教训（§220 要留下的那一条）**：一把尺子的「校准」必须说清校准在**哪些形状**上。
+§206 的验收条件「Pillow 编一张渐进档，尺子必须报 0」只验了**一张**，于是「可信」被顺手推广到
+色度子采样 / 交错扫描 / 非铺满尺寸三处从没验过的地方 —— 验收条件本身要带**矩阵**。
+矩阵就是 `--selfcheck`：3 种采样 × 4 个尺寸 = 12 张 **libjpeg 自产**渐进档、共 120 道扫描，
+被量者不可能错 ⇒ **任何一处非 0 都是尺子的错**。Pillow 这版 `subsampling` 只收整数
+（实测 0=4:4:4、1=4:2:2、2=4:2:0），**4:1:1 / 4:4:0 无 libjpeg 对照档**，那两档弱一级、
+靠 `tests/tools/jpeg_write411.py` 的独立产出与 `truth_*` 夹具覆盖。
+
+**与像素对拍的关系不变**：§217/§218 的结论建立在「BS 解 vs libjpeg 解逐格比」上，与本尺子无关；
+两把尺子缺一不可本来就是 §206 的原话。
+
 用法:
     python3 tests/tools/jpeg_acref_consume.py [夹具...] [--variant 代码]
+    python3 tests/tools/jpeg_acref_consume.py --selfcheck     # 尺子自己的门禁（§220）
     默认跑 tests/data/jpeg/ 下所有渐进夹具。
     `--variant=L` = 校准档（逐行转写 libjpeg，**日常就用这个**）；
     不给则跑 48 格晶格（VARIANTS），保留是为了让「晶格为何不够」这件事可复核。
@@ -310,15 +337,36 @@ def decode(D, variant, detail=False):
         br = BitReader(D, sc['start'])
         ss, se, ah, al = sc['ss'], sc['se'], sc['ah'], sc['al']
         if len(sc['sel']) == 3:
-            order, nunits = [0, 1, 2], mcux * mcuy
+            order = [0, 1, 2]
         else:
-            ci = ids.index(sc['sel'][0][0])
-            order, nunits = [ci], info[ci]['bw'] * info[ci]['bh']
+            order = [ids.index(sc['sel'][0][0])]
+        # ★块序（bug.md §220）：原先每个 MCU 只取**一个**块（`blks[ci][u]`），
+        #   等于把「每 MCU 每分量 hs*vs 个块」当成了 1 个 ⇒ 只适用于 4:4:4/灰度。
+        #   交错扫描必须按 T.81 §6.3.4.1 的 MCU 序展开：MCU → 分量 → MCU 内 hs*vs 个块。
+        #   非交错扫描同样要乘上 hs*vs（块的**序号**在这把尺子上不影响消费量判据，
+        #   但**个数**影响，所以两支共用这一份展开）。
+        units = []
+        if len(sc['sel']) == 3:
+            for u in range(mcux * mcuy):
+                for ci in order:
+                    n = info[ci]['hs'] * info[ci]['vs']
+                    for b in range(n):
+                        units.append((ci, blks[ci][u * n + b]))
+        else:
+            # ★非交错扫描（ns=1）按**该分量自己的块栅格**数块，不是补了虚拟块的
+            #   MCU 栅格（T.81 §6.3.3/§6.3.4.1：只有**交错**扫描的 MCU 栅格是固定的）。
+            #   分量宽 = W*hs/hmax，块数 = ceil(宽/8)×ceil(高/8)。
+            #   实测（bug.md §220）：libjpeg 自己产的 20×20 / 24×24 4:2:0 渐进档，
+            #   用补满的 MCU 栅格数块会让 Y 的 AC 扫描多要 7 个块 ⇒ 越界假阳性。
+            ci = order[0]
+            n = info[ci]['hs'] * info[ci]['vs']
+            bx = (W * info[ci]['hs'] + hmax * 8 - 1) // (hmax * 8)
+            by = (H * info[ci]['vs'] + vmax * 8 - 1) // (vmax * 8)
+            for bi in range(bx * by):
+                units.append((ci, blks[ci][bi]))
         preds = {c: 0 for c in order}
         eobs = {c: 0 for c in order}
-        for u in range(nunits):
-            for ci in order:
-                blk = blks[ci][u]
+        for (ci, blk) in units:
                 slot = sc['sel'][ci] if len(sc['sel']) == 3 else sc['sel'][0]
                 td, ta = slot[1], slot[2]
                 lut_dc = sc['tabs'].get((0, td))
@@ -355,7 +403,17 @@ def decode(D, variant, detail=False):
                             if r == 15:
                                 k += 16
                                 continue
-                            eobs[ci] = (1 << r) - 1
+                            # ★ T.81 F.1.2.2.1 / jdphuff.c `decode_mcu_AC_first`：
+                            #   `EOBRUN = 2^r; if (r) EOBRUN += GET_BITS(r); EOBRUN--`
+                            #   —— 那 r 位**追加位** carrying 游程的低位，缺了它游程就短报，
+                            #   于是本扫描后面的每个块都从错位读起 ⇒ 量具自己造出「越界」
+                            #   假阳性（bug.md §220：libjpeg 自产的 20×20 渐进档被这格判 3 处）。
+                            #   §162 当年量的是**精化**路径（那里的模型确实是 2^r-1，见 D2 注），
+                            #   所以「EOBn 不是主因」的结论不适用于 AC 首次扫描这一支。
+                            run = 1 << r
+                            if r:
+                                run += br.bits(r)
+                            eobs[ci] = run - 1
                             break
                         k += r
                         blk[ZIG[k]] = br.recv(sz) << al
@@ -425,11 +483,57 @@ def decode(D, variant, detail=False):
                     k = tgt + 1
                     if after_write == 'b':
                         break
-            if br.over:
-                break
+                if br.over:
+                    break
         out.append((si, ss, se, ah, al, len(sc['sel']),
-                    entropy_len(D, sc['start']), br.p - sc['start'], br.over))
+                    entropy_len(D, sc['start']), br.p - sc['start'],
+                    # ★按**位**判的消费量（bug.md §220）：字节粒度会把「末字节只剩填充」
+                    #   的合法扫描恒报成少消费；规范允许扫描末尾填 ≤7 位（T.81 §B.1.2）。
+                    (br.p - sc['start']) * 8 - br.c, br.over))
     return out
+
+
+def selfcheck(variant):
+    """★量具自己的门禁（2026-10-16，bug.md §220）。
+    §206 把验收条件写死成「当场用 Pillow 编一张渐进档，尺子必须报 0」，但那条当时
+    只在**一个尺寸、一种采样**上跑过 —— 于是三处量具缺陷（AC 首次扫描 EOBn 少读
+    r 位追加位 / 交错扫描每 MCU 只取 1 块 / 非交错扫描错用了补满的 MCU 栅格）
+    全都藏在「报 0」里。这里把那句话铺成矩阵：**被量的编码器是 libjpeg 自己**，
+    它不可能错，所以任何一处非 0 都是**尺子**的错。
+    覆盖：3 种采样 × 4 个尺寸，含「MCU 铺不满」与铺满两种形状。
+    （4:1:1 / 4:4:0 这两个 libjpeg-turbo 渐进编码不产的形状，由仓里
+      `tests/tools/jpeg_write411.py` 的独立产出档与 `truth_*` 夹具覆盖。）
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        print('selfcheck 需要 Pillow（裁判是 libjpeg）'); return 2
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp(prefix='acref_selfcheck_')
+    bad = 0
+    try:
+        for (w, h) in ((16, 16), (20, 20), (24, 24), (32, 32)):
+            im = Image.new('RGB', (w, h))
+            px = im.load()
+            for y in range(h):
+                for x in range(w):
+                    px[x, y] = ((x * 3 + y * 5) % 256, (x * 11 + y) % 256,
+                                (y * 13 + 40) % 256)
+            for ss in (0, 1, 2):        # Pillow: 0=4:4:4 1=4:2:2 2=4:2:0
+                p = os.path.join(d, 'lj_%dx%d_s%d.jpg' % (w, h, ss))
+                im.save(p, 'JPEG', quality=75, progressive=True, subsampling=ss)
+                rows = decode(open(p, 'rb').read(), variant)
+                n = sum(1 for r in rows
+                        if r[9] or r[8] > r[6] * 8 or r[6] * 8 - r[8] > 7)
+                print('  %dx%d subsampling=%d  扫描 %d  异常 %d%s'
+                      % (w, h, ss, len(rows), n, '' if not n else '  ★'))
+                bad += n
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    print('== selfcheck：%s ==' % ('全部 0 异常 ⇒ 尺子在 libjpeg 档上校准成立'
+                                   if not bad else '%d 处异常 ⇒ **尺子错**，不是被量者错' % bad))
+    return 1 if bad else 0
 
 
 def main():
@@ -438,6 +542,10 @@ def main():
     for a in sys.argv[1:]:
         if a.startswith('--variant='):
             variant = a.split('=', 1)[1]
+    if '--selfcheck' in sys.argv:
+        sc = variant if variant[0] == 'L' else 'L'
+        print('selfcheck variant=%s' % sc)
+        return selfcheck(sc)
     here = os.path.dirname(os.path.abspath(__file__))
     jdir = os.path.join(here, '..', 'data', 'jpeg')
     files = args or [os.path.join(jdir, f) for f in sorted(os.listdir(jdir))
@@ -471,19 +579,22 @@ def main():
             print('%s  %dx%d：无 AC 精化扫描，跳过' % (os.path.basename(path), W, H))
             continue
         print('%s  %dx%d  variant=%s' % (os.path.basename(path), W, H, variant))
-        for (si, ss, se, ah, al, ns, av, used, over) in rows:
+        for (si, ss, se, ah, al, ns, av, used, used_bits, over) in rows:
             note = ''
-            if used > av or (over and used > av):
+            # 判据按**位**：可用位 = 熵实长×8；未读满的部分 ≤7 位是规范允许的末尾填充
+            # （T.81 §B.1.2），不算异常（bug.md §220 —— 原先按字节判，恒报假阳性）。
+            slack = av * 8 - used_bits
+            if used_bits > av * 8:
                 note = '  ★ 越界（消费超过熵实长）'
                 bad += 1
             elif over:
-                note = '  ⚠ 解码中断，少消费 %d 字节' % (av - used)
+                note = '  ⚠ 解码中断，少消费 %d 位' % slack
                 bad += 1
-            elif used < av:
-                note = '  ⚠ 少消费 %d 字节' % (av - used)
+            elif slack > 7:
+                note = '  ⚠ 少消费 %d 位（>7 位不可能是填充）' % slack
                 bad += 1
-            print('  扫描%-2d Ss=%-2d Se=%-2d Ah=%d Al=%d ns=%d  熵=%2d 消费=%2d%s'
-                  % (si, ss, se, ah, al, ns, av, used, note))
+            print('  扫描%-2d Ss=%-2d Se=%-2d Ah=%d Al=%d ns=%d  熵=%2d 消费=%2d(%3d位)%s'
+                  % (si, ss, se, ah, al, ns, av, used, used_bits, note))
     if rejected:
         print('---- 具名排除的拒绝档（解不下去是**正确**行为，不计入异常）----')
         for name in rejected:
