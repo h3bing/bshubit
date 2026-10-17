@@ -18104,3 +18104,122 @@ Pillow/system libjpeg 都是 8-bit 编译的，造不出 12-bit JPEG，故**无�
 §217/§218 的模式补夹具 + 外部裁判链 + 反向注入，再启动实施。
 
 §223 END
+
+## §224 12-bit 裁判链打通 —— 推翻 §218「SOF0 + P=12」，改按 SOF1 收 —— 2026-10-17
+
+**触发**：用户要求「安装一个支持库继续」第 4 组缺口。§218/§223 都写着同一句前提
+「Pillow/libjpeg 是 8-bit 编译，造不出 12-bit 夹具，**故无独立裁判**」。**这句前提
+是错的**，本节把它推翻。
+
+### 一、12-bit 裁判其实一直可得，只是没找对门
+
+`djpeg`/`cjpeg` 报 `Unsupported JPEG data precision 12`，被读成「libjpeg 不支持
+12-bit」。实测那是**发行版二进制**的编译精度问题，不是能力问题：
+
+    $ apt-get source libjpeg-turbo          # 2.1.2 真源码（需先加 deb-src）
+    $ cmake -S . -B b12 -DWITH_12BIT=1 ...  # CMakeLists.txt:187 有这个开关
+    $ cmake --build b12 --target djpeg-static cjpeg-static
+    $ ./djpeg-static -verbose g12_16x12.jpg
+      Start Of Frame 0xc0: width=16, height=12, components=1     # 无精度报错
+    $ ./cjpeg-static -quality 95 out.jpg in.ppm && ...
+      Start Of Frame 0xc1: P=12 12x16 Nf=1                        # 真的编出 12-bit
+
+`WITH_12BIT=1` 编出的 cjpeg/djpeg 就是**货真价实的 IJG 12-bit 编解码器**。
+此前「无独立裁判」的判断漏了「从源码编译」这条路 —— 只在**发行版二进制**上找过。
+
+### 二、顺带查出一处**规格层面的实质错误**：12-bit 不能用 SOF0
+
+    jcmarker.c:517   if (cinfo->arith_code || cinfo->progressive_mode ||
+                            cinfo->data_precision != 8)
+                          is_baseline = FALSE;
+
+即 **IJG 在 `precision != 8` 时强制非基线 ⇒ 发 SOF1**，`-baseline` 也压不住
+（实测：加 `-baseline` 仍是 SOF1）。合 T.81 也一致：12-bit 属**扩展顺序**过程
+（SOF1），SOF0 只定义 8-bit。
+
+后果直指 §218 的夹具：`jpeg_write12.py` 发的是 **SOF0 + P=12**，
+`g12_16x12.jpg` **libjpeg 能解（解码器宽松）但 libjpeg 永远不会编**。
+那张夹具钉住的是一个现实中不存在的形状；max|Δ|=0 只证明
+「自写编码器 ↔ BS 解码器」自洽，**证明不了 BS 能解真 12-bit 文件**。
+
+BS 侧现状：`jpeg.bs` 行 1633 把 `J_SOF1` 与算术/无损/分层一并 **rc=-1 明拒**，
+于是**真 12-bit 文件当前一律解不出**（实测 `g12_grad.jpg` → `ERR decode`）。
+
+### 三、怎么收
+
+SOF1（扩展顺序 Huffman）在**帧结构上与 SOF0 相同**（同一套 DQT/DHT/SOS、
+同一套 `j_idct`/`j_render` 管道），与 SOF0 的差别只有：允许 12-bit 精度、
+允许 16-bit 量化表项（T.81 B.2.4）。故放行 SOF1 的改动面很小，
+且**不需要**动 §223 那些仍明拒的算术/无损/分层档。
+
+夹具链（`tests/tools/jpeg12_ref.py`，**两端都是 IJG**）：
+
+    16-bit PPM → cjpeg(12-bit) → .jpg  → djpeg(12-bit) → .ref（裸 u16 小端平面）
+
+与 §218「我编 → BS 解 → 我写金标」的根本差别：金标**不是原图**，是 **IJG 的解码
+输出**；BS 与 IJG 不可能共享同一个对 T.81 的误读。6 张图案覆盖
+斜坡/棋盘/之字/逐块常量/伪随机/宽图，其中 `g12_ramp`、`g12_check` 块内 AC 全零
+（专钉 DC 差分预测链），其余 AC 饱满。
+
+**修掉的两处实现错**（都是自己写岔了、不是规格难）：
+
+    1. `jpeg12_ref.py` 读 djpeg 的 PGM 按**小端**解 —— Netpbm raw 是**大端**，
+       读出 max=65287 的荒谬值才暴露。
+    2. 12-bit cjpeg **拒收 16-bit P5**（`Bogus input colorspace`），P6 + `-grayscale`
+       正常（产出仍是 Nf=1，不引入色度）。
+
+### 四、连带查出：一条拒档把缺陷固化成了规格
+
+`rej_sof1.jpg` 原来是 `rgb_444.jpg` **只把 SOF 标记从 0xC0 翻成 0xC1**（P=8、Nf=3），
+以「非 SOF0/SOF2 的 SOF」名义钉成**必须拒**。放行 SOF1 后实测：
+
+    $ djpeg rej_sof1.jpg > a.ppm ; djpeg rgb_444.jpg > b.ppm ; cmp a.ppm b.ppm
+    （无输出 = 逐字节相同）
+
+即它是**一张合法的 8-bit SOF1**。继续把它钉成拒档，等于把「SOF1 不收」这个缺陷
+固化成规格 —— 与本仓渐进 32×32 那条教训同一族（「**把一张合法 JPEG 钉成『必须拒』
+比不收更糟**」）。处置：删 `rej_sof1`，同一份字节改以正例 **`sof1_8bit`** 进门禁，
+金标沿用 `rgb_444.ref`（实测同像素）。它与 `g12_*` 那组互补 ——
+**12-bit 载体是 SOF1**，没有 8-bit SOF1 正例，SOF1 那条分支就只有 12-bit 一条路可走。
+
+### 五、实测读数与判据承重
+
+`check_gold12` 每张 = depth 1 条 + `check_gold` 8 条 = **9** 条 ×6 = **54**；
+`sof1_8bit` 走 `check_pixels` **8** 条；删 `rej_sof1` **−1** ⇒ 54+8−1 = **+61**，
+TO_UNITS 925 → **986**（门禁实印 `判线数 986`，与账算一致）。
+
+**BS-vs-IJG max|Δ|**（容差 `TOL_IJG12`，取自实测而非拍脑袋）：
+
+    g12_grad 2   g12_check 1   g12_zigzag 2
+    g12_ramp  0   g12_noise 2   g12_wide    2        → 最坏 2，取容差 4
+
+`g12_ramp` 恰 **0** 不是运气：它是**逐块常量**图案，块内 AC 全零 ⇒ 只有 DC 差分链在动，
+而 DC 走整数路径不碰舍入点。这条 0 单独证明「那 2 是 **IDCT 舍入**、不是系统性偏差」——
+否则六档一起偏 2 与「有一档恒 0」是两种完全不同的病。
+
+**两笔反向注入，红集精确**：
+
+    ① 撤 SOF1 放行（`J_SOF0 || J_SOF2`）⇒ 红集**恰** 7 条 + 守线 1 条：
+         6×`g12_*.decode` + `sof1_8bit.jpg.decode` + `jpeg.units`
+       ★**SOF0 那条 `g12_16x12` 仍绿** —— 它走 `J_SOF0` 分支，与 SOF1 无关。
+         两条路径各自承重，不是同一判据被数两遍。
+    ② 篡改 `g12_noise.ref` **一个 u16**（翻第 50 个样本高字节）⇒ **恰好 2 格红**
+         （`maxdiff rc=154` + `over rc=1`）：证明金标是逐样本真比，
+         不是「两边同样错、恒等于 0」那种假绿。
+
+**修掉的自己的错**（都记在 §224 里，因为它们差点被误读成「规格难」）：
+`jpeg_decode12.py` 的哈夫曼查表键写成 `(td,0)`/`(ta,1)` —— T.81 是 `(0,Td)`/`(1,Ta)`，
+DC 那次蒙对（Td=0）、AC 那次错（取了张 **DC** 表当 AC 表用）⇒ 「码流太长」。
+★该文件**已删**：它头注自称「12-bit 裁判」，但真正的裁判是真 IJG（下面），
+一份自写的解码器**没有资格**自称裁判；且它无任何门禁引用、只支持灰度，
+留着只是给「谁在当裁判」平添一个错误答案。它查出的那个键错仍记在此处以备后鉴；
+探针在 BS 侧连错四处（`argv` 无此 API、`hub_ptr_read_u16` 是单参、
+多行调用不允许、循环收尾是 `loop:` 带冒号）—— **探针自己编译不过就等于没测**；
+`jpeg12_ref.py` 读 djpeg 的 PGM 按小端解（Netpbm 是**大端**，读出 max=65287 才暴露）；
+12-bit cjpeg 拒收 16-bit **P5**（`Bogus input colorspace`），改 P6 + `-grayscale`。
+
+**仍未收**（与 §224 无关，各有各的缺）：彩色 12-bit（需 12-bit 的 YCbCr→RGB 定点常量，
+现在**已有真 IJG 裁判可造夹具**了 —— 这是下一块该做的）、12-bit 渐进 SOF2、
+以及 §223 的算术/无损/分层。
+
+§224 END

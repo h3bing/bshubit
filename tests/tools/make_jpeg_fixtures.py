@@ -35,7 +35,9 @@
 #                 判的是**解码端**（`j_br_restart` 与 RST1..7 分发），与 enc*/encv*/encr*
 #                 （编码端产出、libjpeg 解回）方向相反。见 make_restart 的逐张说明。
 # 拒档（decode 必须回空指针）：
-#   rej_no_soi / rej_sof1 / rej_sof3 / rej_sof9 / rej_sof13   —— 非 SOF0/SOF2 的 SOF
+#   rej_no_soi / rej_sof3 / rej_sof9 / rej_sof13   —— 非 SOF0/SOF1/SOF2 的 SOF
+#   ★2026-10-17（bug.md §224）：**SOF1 转放行**，故 `rej_sof1` 删除，
+#     同一份字节改以正例 `sof1_8bit` 进门禁（djpeg 实测解得与 rgb_444 逐字节相同）。
 #   rej_comp5（5 分量）/ rej_samp5（采样因子 5，>4 上界）/ rej_qt4（量化表 ID 4）
 #   rej_ht4（哈夫曼表 class 4）/ rej_trunc（数据截断）/ rej_no_eoi（缺 EOI）
 #   rej_prog3（渐进里引用的 AC 表未定义）
@@ -622,9 +624,21 @@ def main():
     # 非 SOF 开头
     write('rej_no_soi.jpg', b'\x00\x01\x02\x03' + d1[4:])
 
-    # SOF1 扩展 DCT / SOF3 无损 / SOF9 / SOF13 算术
-    for name, mk in (('rej_sof1.jpg', 0xC1), ('rej_sof3.jpg', 0xC3),
-                     ('rej_sof9.jpg', 0xC9), ('rej_sof13.jpg', 0xCD)):
+    # ★SOF1（扩展顺序 Huffman）**转放行**（bug.md §224），故原 `rej_sof1`
+    #   那张拒档删除：它就是 `rgb_444.jpg` 只翻一个标记字节，实测 djpeg 解出的
+    #   像素与 `rgb_444` **逐字节相同** —— 即一张**合法**的 8-bit SOF1 文件。
+    #   把它钉成「必须拒」等于把缺陷固化成规格（本文件上方已就渐进 32×32
+    #   写过这条教训）。现在它以正例 `sof1_8bit` 进门禁，钉的是「SOF1 走
+    #   同一条 SOF0 管道」—— 这是 12-bit 的载体（IJG 对 P≠8 强制发 SOF1），
+    #   丢了它 12-bit 那组就只剩「非规格 SOF0+P=12」一个形状。
+    b = bytearray(d1)
+    i = sof0_index(b)
+    b[i + 1] = 0xC1
+    write('sof1_8bit.jpg', bytes(b))
+
+    # SOF3 无损 / SOF9 算术 / SOF13 分层 —— 仍明拒（bug.md §223，无独立裁判）
+    for name, mk in (('rej_sof3.jpg', 0xC3), ('rej_sof9.jpg', 0xC9),
+                     ('rej_sof13.jpg', 0xCD)):
         b = bytearray(d1)
         i = sof0_index(b)
         b[i + 1] = mk

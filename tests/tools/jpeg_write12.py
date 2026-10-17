@@ -19,16 +19,32 @@
 #   DQT/DHT 段原字节。DQT 的 Pq 字段改为 1（16-bit 表项），值本身仍 <= 255
 #   （标准 12-bit JPEG 的 Q 表通常也不超过 255），只是存储成 16-bit 项。
 #
-#   @usage: python3 tests/tools/jpeg_write12.py gen   # 生成 g12_*.jpg + .ref
+#   ★§224 更正 —— 本工具发的是 **SOF0 + P=12**，这是**不合规格**的形状：
+#   T.81 里 12-bit 属**扩展顺序**（SOF1），SOF0 只定义 8-bit；IJG 亦强制如此
+#   （`jcmarker.c:517`：`data_precision != 8` ⇒ 非基线 ⇒ 发 SOF1，`-baseline`
+#   压不住）。也就是说 **libjpeg 能解 `g12_16x12.jpg` 但永远不会编出它**。
+#   该夹具**保留**，因为它钉的是「BS 对非规格 SOF0+P=12 的宽容」这条鲁棒性，
+#   而**规格正解的 SOF1 12-bit 另有一组真 IJG 夹具**
+#   （`tests/tools/jpeg12_ref.py` 造的 `g12_grad/check/zigzag/ramp/noise/wide`）。
+#   两组互补，缺一不可：只有前者 = 自证；只有后者 = 没有宽容面判据。
+#
+#   ★§224 更正 —— 「Pillow 认它是合法 JPEG 才入库」**这句从未成立**：
+#   实测 Pillow 对**任何** 12-bit JPEG 都直接拒
+#   （`UnidentifiedImageError: cannot identify image file`），
+#   本文件 `from PIL import Image` **导入了却从未被调用**。此前的记载把
+#   8-bit 那套「先让 Pillow 解一遍」的纪律错记到了本工具头上。现按实测改写。
+#
+#   @usage: python3 tests/tools/jpeg_write12.py gen   # 生成 g12_16x12.jpg + .ref
 # ================================================================
-"""独立 12-bit 基线 JPEG 编码器（灰度）。"""
+"""独立 12-bit 基线 JPEG 编码器（灰度）。**注意：发的是非规格 SOF0+P=12，见头注 §224。**"""
 
-import io
 import math
 import os
 import sys
 
-from PIL import Image
+# §224：原先 `from PIL import Image` 导入了却从未被调用，且头注谎称
+# 「Pillow 认它是合法 JPEG 才入库」—— 实测 Pillow 拒收任何 12-bit JPEG。
+# 死导入与假记载一并删掉。
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 D = os.path.join(HERE, '..', 'data', 'jpeg')
@@ -352,30 +368,6 @@ def main_gen():
         for v in Y:
             f.write(v.to_bytes(2, 'little'))
     print('%s: %d bytes, SOF0 P=12 Nf=1, gray %dx%d, .ref u16 plane' % (name, len(data), W, H))
-
-
-def rebuild12(Y, W, H, qt_lum, dht):
-    """本工具自行逐块 IDCT 重建，作为 12-bit 金标（与 BS 的 Q12 定点 IDCT 可能微差）。"""
-    import cmath
-    # 简单的浮点 IDCT（与 fdct 互逆）
-    def idct(coef):
-        out = [0.0] * 64
-        for x in range(8):
-            for y in range(8):
-                s = 0.0
-                for u in range(8):
-                    cu = _C[u]
-                    for v in range(8):
-                        cv = _C[v]
-                        s += cu * cv * coef[v * 8 + u] * _COS[x][u] * _COS[y][v]
-                out[y * 8 + x] = 0.25 * s + 2048.0
-        return out
-
-    dc_l = build_codes(*dht[(0, 0)])
-    ac_l = build_codes(*dht[(1, 0)])
-    # 这里只做重建框架，实际金标由 gen 时同时计算并写入 .ref
-    # （为了代码简单，gen 里直接算）
-    return None
 
 
 if __name__ == '__main__':
