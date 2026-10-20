@@ -636,11 +636,10 @@ def main():
     b[i + 1] = 0xC1
     write('sof1_8bit.jpg', bytes(b))
 
-    # SOF3 无损 / SOF10 渐进算术 / SOF13 分层 —— 仍明拒（bug.md §223/§230）
-    # ★原 `rej_sof9` 已删（bug.md §230）：**SOF9 顺序算术已收**（有真 IJG 裁判），
-    #   「SOF9 必须拒」的前提作废。改钉 **SOF10**（**渐进**算术）—— 那一族仍未收，
-    #   拒档仍在，但换成真正还没实现的那一档。
-    for name, mk in (('rej_sof3.jpg', 0xC3), ('rej_sof10.jpg', 0xCA),
+    # SOF3 无损 / SOF11 无损算术 / SOF13 分层 —— 仍明拒（bug.md §223/§231）
+    # ★`rej_sof9` 已删（§230，**SOF9 顺序算术**已收）；`rej_sof10` 也已删（§231，
+    #   **SOF10 渐进算术**已收）⇒ 改钉 **SOF11**（**无损算术**）—— 那一族仍未收。
+    for name, mk in (('rej_sof3.jpg', 0xC3), ('rej_sof11.jpg', 0xCB),
                      ('rej_sof13.jpg', 0xCD)):
         b = bytearray(d1)
         i = sof0_index(b)

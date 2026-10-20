@@ -28,6 +28,24 @@ inject_jpeg_enc12 / inject_jpeg_exif 同套：基线必须绿，每条注入必�
   ⑤`arith_ct_init`     算术读器的 `ct` 初值从 -16 退回 0 ⇒ 归一化循环
       「a < 0x8000 就 a <<= 1」在 a=0 时**永远出不来** ⇒ 死循环（门禁超时）。
 
+§231（渐进算术 SOF10）那一族的六条：
+
+  ⑥`arith_seq_combined` 顺序算术（SOF9）的扫描**只解 DC 不解 AC**。
+      ★★这条**专门守 §231 第四节那条教训**：顺序算术的**一道**扫描是
+      **DC + AC 合解**的（IJG 顺序版 `decode_mcu` 一趟做完 DC 再做 AC），
+      **不是**「DC first 扫描」；渐进算术的 DC 扫描才是 Ss=0 **Se=0**。
+      第一版把 §230 **已验证**的顺序路径整体重写成「四路分派」时，
+      顺序档的 AC 整段没解 ⇒ max|Δ| 从 1 变成 255（图像只剩 DC 那一层），
+      而症状像「算术的 AC 路径没实现」，**极具误导性** ⇒ 本轮为此白查了
+      一轮。判据必须**当场抓住**它。
+  ⑦`arith_prog_al`   渐进算术的 `<< Al` 缩放去掉（系数不按逐次逼近的低位左移）。
+  ⑧`arith_fixbin`    符号位的固定概率状态**逐扫描复位**（IJG 是**跨扫描存活**的：
+      `jinit_arith_decoder` 里置一次，`start_pass_arith_decoder` 不复位它）。
+  ⑨`arith_prog_disp`  SOF10 不再置 X_PROG（渐进算术的帧结构分支被摘掉）。
+  ⑩`arith_dc_ref`    DC 精化（DC refine）改成空转。
+  ⑪`arith_restart`   算术档的重启改用**哈夫曼**那个 `j_br_restart`
+      （它复位的是**哈夫曼位读器**，对算术码流**无效**）。
+
 判定口径：期望格**逐条**核对（漏红 = 不承重），族外新红算「意外附带」也判失败。
 
 @usage: python3 tests/tools/inject_jpeg_arith.py            # 跑注入
@@ -49,6 +67,9 @@ GBASE = os.path.join(ROOT, 'tests/data/jpeg_gate_inject_base.bs')
 # ④ 只有 32×24 的 4:2:0 档有虚拟块，故只红 `arith_grad`。
 ARITH = ['arith_gray.jpg', 'arith_grad.jpg', 'arith_check.jpg',
          'arith_noise.jpg', 'arith_flat.jpg']
+# §231 渐进算术族 + 带 DRI 的算术档
+PROG = ['arithp_gray.jpg', 'arithp_grad.jpg', 'arithp_flat.jpg']
+RST = ['arith_rst.jpg']
 
 # 判线数守线（两条）：decode 失败 ⇒ 少跑格 ⇒ 绊线必红。
 # 它们是**声明过**的附带（不是「族外新红」）。
@@ -65,15 +86,15 @@ INJECTIONS = [
      "    ptr_write_i32(hub_ptr_add(t, 0), 1511850369)",
      "    ptr_write_i32(hub_ptr_add(t, 0), 1511850369)\n"
      "    ptr_write_i32(hub_ptr_add(t, 1), 629539342)",
-     cells(ARITH, 'decode') + UNITS_LINES),
+     cells(ARITH, 'decode') + cells(PROG, 'decode') + cells(RST, 'decode') + UNITS_LINES),
 
     # ② DC 符号扩展去掉（-183 当成 65353）
     ('arith_dc_signed',
-     "    let dcv: I32 = ptr_read_i32(dlast)\n"
-     "    when dcv > 32767:\n"
-     "        dcv = dcv - 65536",
-     "    let dcv: I32 = ptr_read_i32(dlast)",
-     cells(ARITH, 'maxdiff') + cells(ARITH, 'over')),
+     "            ptr_write_i32(hub_ptr_add(blk, 0), j_s16((dcv << al) & 0xFFFF))",
+     "            ptr_write_i32(hub_ptr_add(blk, 0), dcv)",
+     cells(ARITH, 'maxdiff') + cells(ARITH, 'over')
+     + cells(PROG, 'maxdiff') + cells(PROG, 'over')
+     + cells(RST, 'maxdiff') + cells(RST, 'over')),
 
     # ③ 忽略 DAC：把 DC 条件化阈值写死成 L=16/U=16（真 IJG 档给的是 0/1）
     ('arith_dac_ignore',
@@ -81,7 +102,9 @@ INJECTIONS = [
      "                    j_xs(x, X_ARITH_U + idx, val >> 4)",
      "                    j_xs(x, X_ARITH_L + idx, 16)\n"
      "                    j_xs(x, X_ARITH_U + idx, 16)",
-     cells(ARITH, 'maxdiff') + cells(ARITH, 'over')),
+     cells(ARITH, 'maxdiff') + cells(ARITH, 'over')
+     + cells(PROG, 'maxdiff') + cells(PROG, 'over')
+     + cells(RST, 'maxdiff') + cells(RST, 'over')),
 
     # ④ 虚拟块退回走哈夫曼
     ('arith_virtual_huff',
@@ -96,13 +119,64 @@ INJECTIONS = [
      "                                rc = j_one_block(br, data, n, blk, zt, ptr_read_i32(hub_ptr_add(sdc, k * 4)), ptr_read_i32(hub_ptr_add(sac, k * 4)), pred, eob, ci, ss, se, ah, al, baseline, hminc, hmaxc, hvalp, hsym, ab)\n"
      "                                when rc != 0:\n"
      "                                    break",
-     cells(['arith_grad.jpg'], 'decode') + UNITS_LINES),
+     cells(['arith_grad.jpg', 'arith_rst.jpg'], 'decode') + UNITS_LINES),
 
     # ⑤ 算术读器 ct 初值 -16 → 0（死循环）
     ('arith_ct_init',
+     "    #   （a=0 本身是对的：IJG 的 `entropy->a = 0; entropy->c = 0;` 就是这么起的。）\n"
      "    ptr_write_i32(hub_ptr_add(b, JAB_AR + JAA_CT), -16)",
+     "    #   （a=0 本身是对的：IJG 的 `entropy->a = 0; entropy->c = 0;` 就是这么起的。）\n"
      "    ptr_write_i32(hub_ptr_add(b, JAB_AR + JAA_CT), 0)",
      []),
+
+    # ⑥ 顺序算术（SOF9）的那一道扫描**只解 DC 不解 AC**
+    #   （§231 第四节那条教训的守门注入）
+    ('arith_seq_combined',
+     "            when se > 0:\n"
+     "                return j_aa_ac(bun, tab, hub_ptr_add(bun, JAB_ACST + actr * JA_STAT_AC), hub_ptr_add(bun, JAB_FIX), blk, zt, 1, se, ack, al, data, n)\n"
+     "            return 0",
+     "            return 0",
+     cells(ARITH, 'maxdiff') + cells(ARITH, 'over')
+     + cells(RST, 'maxdiff') + cells(RST, 'over')),
+
+    # ⑦ 渐进算术的 << Al 缩放去掉
+    ('arith_prog_al',
+     "            ptr_write_i32(hub_ptr_add(blk, 0), j_s16((dcv << al) & 0xFFFF))",
+     "            ptr_write_i32(hub_ptr_add(blk, 0), j_s16(dcv & 0xFFFF))",
+     cells(PROG, 'maxdiff') + cells(PROG, 'over')),
+
+    # ⑧ 符号位的固定概率状态**逐扫描复位**（IJG 是跨扫描存活的）
+    ('arith_fixbin',
+     "                ptr_write_u8(hub_ptr_add(ab, JAB_FIX), (j_xg(x, X_ARITH_FIX) & 255) as U8)",
+     "                ptr_write_u8(hub_ptr_add(ab, JAB_FIX), 0 as U8)",
+     cells(ARITH, 'maxdiff') + cells(ARITH, 'over')
+     + cells(PROG, 'maxdiff') + cells(PROG, 'over') + cells(PROG, 'decode')
+     + cells(RST, 'maxdiff') + cells(RST, 'over') + cells(RST, 'decode')
+     + UNITS_LINES),
+
+    # ⑨ SOF10 不再置 X_PROG（渐进算术的帧结构分支被摘掉）
+    ('arith_prog_disp',
+     "            when mk == J_SOF10:\n"
+     "                j_xs(x, X_PROG, 1)\n"
+     "                j_xs(x, X_ARITH, 1)",
+     "            when mk == J_SOF10:\n"
+     "                j_xs(x, X_ARITH, 1)",
+     cells(PROG, 'decode') + UNITS_LINES),
+
+    # ⑩ DC 精化（DC refine）改成空转
+    ('arith_dc_ref',
+     "    when j_aa_dec(bun, tab, fixed, data, n) != 0:\n"
+     "        let cur: I32 = ptr_read_i32(hub_ptr_add(blk, 0))\n"
+     "        ptr_write_i32(hub_ptr_add(blk, 0), j_s16(cur | (1 << al)))",
+     "    let cur0: I32 = ptr_read_i32(hub_ptr_add(blk, 0))\n"
+     "    ptr_write_i32(hub_ptr_add(blk, 0), j_s16(cur0 | (1 << (al + 8))))",
+     cells(PROG, 'maxdiff') + cells(PROG, 'over')),
+
+    # ⑪ 算术档的重启改用**哈夫曼**那个 j_br_restart（对算术码流无效）
+    ('arith_restart',
+     "                j_aa_restart(ab, data, n)",
+     "                j_br_restart(br, data, n)",
+     cells(RST, 'maxdiff') + cells(RST, 'over')),
 ]
 
 

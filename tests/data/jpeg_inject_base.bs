@@ -200,7 +200,13 @@ const X_ARITH = 59       # 1 = SOF9 顺序算术编码
 const X_ARITH_L = 60      # 60..75 每张算术表的 DC 下阈值 L（DAC 段给）
 const X_ARITH_U = 76      # 76..91 每张算术表的 DC 上阈值 U
 const X_ARITH_K = 92      # 92..107 每张算术表的 AC 阈值 K
-const X_CELL = 108       # 上下文单元数
+# ★符号位的**固定概率**状态（IJG 的 `entropy->fixed_bin`）。它**跨扫描存活**：
+#   IJG 只在 `jinit_arith_decoder` 里置一次（`jdarith.c:768`，值 113），
+#   `start_pass_arith_decoder` **不**复位它 ⇒ 多道扫描共享同一个状态机。
+#   算术状态束是**逐扫描**新建的（条件化状态每扫描清零），所以这一格必须
+#   另放在**逐文件**的上下文里，进出束时搬一次。
+const X_ARITH_FIX = 108   # 符号位固定概率状态（1 字节）
+const X_CELL = 109       # 上下文单元数
 
 # EXIF 方向自动转正开关（bug.md §215）。默认**开**：手机照片几乎全带 Orientation，
 # 解码器不转的话调用方拿到的是一张躺着/镜像的图 —— 那是「显示层的事」，但本仓
@@ -790,7 +796,7 @@ fn j_one_block(br: Ptr, data: Ptr, n: I32, blk: Ptr, zt: Ptr, dct: I32, act: I32
     # ★算术档（SOF9，§230）：熵解码**完全是另一套**（QM-coder，不是哈夫曼），
     #   故在这里分派出去，不与哈夫曼那条路径混写。
     when ptr_read_i32(hub_ptr_add(ab, JAB_ARITH)) != 0:
-        return j_one_block_arith(ab, blk, zt, ci, dct, act, data, n)
+        return j_one_block_arith(ab, blk, zt, ci, dct, act, ss, se, ah, al, data, n)
     when baseline != 0:
         return j_blk_base(br, data, n, blk, zt, dct, act, pred, ci, hminc, hmaxc, hvalp, hsym)
     when ss == 0:
@@ -826,15 +832,28 @@ fn j_scan(data: Ptr, n: I32, br: Ptr, x: Ptr, cbuf: Ptr, cpln: Ptr, qtab: Ptr, z
         when bi >= total:
             break
         when ri > 0 && since >= ri:
-            j_br_restart(br, data, n)
-            let z: I32 = 0
-            loop:
-                when z >= ns:
-                    break
-                j_xs(pred, ptr_read_i32(hub_ptr_add(scomp, z * 4)), 0)
-                j_xs(eob, ptr_read_i32(hub_ptr_add(scomp, z * 4)), 0)
-                z = z + 1
-            since = 0
+            # ★算术档的重启**不是**哈夫曼那个：`j_br_restart` 复位的是**哈夫曼位
+            #   读器**，而算术的码流由**算术读器**消费 ⇒ 位置与 QM 状态都得另复位。
+            #   （IJG `jdarith.c:process_restart`：跳到 RSTn 之后，并复位
+            #   a/c/ct 与相关条件化状态；**固定概率状态不复位**。）
+            when j_xg(x, X_ARITH) == 1:
+                # ★算术档的重启（IJG `jdarith.c:process_restart`）：
+                #   读器遇到标记时只**记下位置**（`JAA_MPOS`）并置 HIT；到这里
+                #   （**MCU 边界**）才把读器挪到标记**之后**、清 HIT、复位解码器。
+                #   ★**时机**是关键：读器是按需读字节的，它撞到标记的时刻不一定
+                #   落在 MCU 边界上 —— 就地复位会发生在块中间 ⇒ 位流错位。
+                j_aa_restart(ab, data, n)
+                since = 0
+            else:
+                j_br_restart(br, data, n)
+                let z: I32 = 0
+                loop:
+                    when z >= ns:
+                        break
+                    j_xs(pred, ptr_read_i32(hub_ptr_add(scomp, z * 4)), 0)
+                    j_xs(eob, ptr_read_i32(hub_ptr_add(scomp, z * 4)), 0)
+                    z = z + 1
+                since = 0
         since = since + 1
         when inter == 0:
             # 非交错：块序 = 该组件自己的块网格行优先
@@ -1352,7 +1371,8 @@ const JA_FIXED: I32 = 113      # IJG fixed_bin[0] = 113（符号位用固定概�
 #         规范要求「之后一直喂 0 数据直到解码完成」（IJG `arith_decode` 同款：
 #         `cinfo->unread_marker = data; data = 0;`）。
 #   照哈夫曼那样「撞标记就停」会把合法算术流**解成噪声**，且不报错。
-fn j_aa_get_byte(ar: Ptr, data: Ptr, n: I32) -> I32:
+fn j_aa_get_byte(bun: Ptr, data: Ptr, n: I32) -> I32:
+    let ar: Ptr = hub_ptr_add(bun, JAB_AR)
     when ptr_read_i32(hub_ptr_add(ar, JAA_HIT)) != 0:
         return 0
     let pos: I32 = ptr_read_i32(hub_ptr_add(ar, JAA_POS))
@@ -1385,6 +1405,13 @@ fn j_aa_get_byte(ar: Ptr, data: Ptr, n: I32) -> I32:
             when b2 == 0:
                 b = 255          # 填充的 0x00 还原成数据字节 0xFF
             else:
+                # ★遇到**标记**（RSTn 重启标记 / EOI 结束标记）：**不当作数据**。
+                #   IJG 用 `unread_marker` 记住它，由 `process_restart`（在 **MCU
+                #   边界**）读掉并复位解码器。本仓照这个模型：这里只**记下那个
+                #   0xFF 的位置**（`JAA_MPOS`）+ 置 HIT（之后喂 0，等扫描层处理）。
+                #   ★**不能**在这里就地复位并跳过 —— 读器是**按需**读字节的，
+                #   它撞到标记的时刻**不一定**落在 MCU 边界上 ⇒ 复位会发生在
+                #   块中间 ⇒ 位流错位（实测 max|Δ| 137）。
                 ptr_write_i32(hub_ptr_add(ar, JAA_HIT), 1)
                 ptr_write_i32(hub_ptr_add(ar, JAA_MARK), b2)
                 # ★记下**0xFF 本身**的位置（不是标记码的位置）：段流续接时
@@ -1398,7 +1425,8 @@ fn j_aa_get_byte(ar: Ptr, data: Ptr, n: I32) -> I32:
 # --- QM 解码一步：返回 1 = MPS（更可能符号）、0 = LPS ---
 # ★逐行照 IJG `jdarith.c:arith_decode` 转写，**含 `sv ^= 0x80` 那个条件交换**。
 #   少了它，解出来是噪声且不报错。
-fn j_aa_dec(ar: Ptr, tab: Ptr, st: Ptr, data: Ptr, n: I32) -> I32:
+fn j_aa_dec(bun: Ptr, tab: Ptr, st: Ptr, data: Ptr, n: I32) -> I32:
+    let ar: Ptr = hub_ptr_add(bun, JAB_AR)
     let a: I64 = ptr_read_i64(hub_ptr_add(ar, JAA_A))
     let c: I64 = ptr_read_i64(hub_ptr_add(ar, JAA_C))
     let ct: I32 = ptr_read_i32(hub_ptr_add(ar, JAA_CT))
@@ -1408,7 +1436,7 @@ fn j_aa_dec(ar: Ptr, tab: Ptr, st: Ptr, data: Ptr, n: I32) -> I32:
             break
         ct = ct - 1
         when ct < 0:
-            let d: I32 = j_aa_get_byte(ar, data, n)
+            let d: I32 = j_aa_get_byte(bun, data, n)
             c = (c << 8) | (d as I64)
             ct = ct + 8
             when ct < 0:
@@ -1450,24 +1478,25 @@ fn j_aa_dec(ar: Ptr, tab: Ptr, st: Ptr, data: Ptr, n: I32) -> I32:
 # --- 算术 DC 差分（T.81 F.1.4.4.1 / Figure F.19~F.24）---
 # `ctx` 存 dc_context（0..15），`lastdc` 存该分量的 DC 预测值。
 # 返回 -1 表示**坏码**（幅值溢出），调用方须据此把整份文件判为拒。
-fn j_aa_dc(ar: Ptr, tab: Ptr, dcst: Ptr, ctx: Ptr, lastdc: Ptr, dcl: I32, dcu: I32, data: Ptr, n: I32) -> I32:
+fn j_aa_dc(bun: Ptr, tab: Ptr, dcst: Ptr, ctx: Ptr, lastdc: Ptr, dcl: I32, dcu: I32, data: Ptr, n: I32) -> I32:
+    let ar: Ptr = hub_ptr_add(bun, JAB_AR)
     let dcc: I32 = ptr_read_i32(hub_ptr_add(ctx, 0))
     let st: Ptr = hub_ptr_add(dcst, dcc)
-    when j_aa_dec(ar, tab, st, data, n) == 0:
+    when j_aa_dec(bun, tab, st, data, n) == 0:
         # 零差分：dc_context 归 0（IJG: entropy->dc_context[ci] = 0）
         ptr_write_i32(hub_ptr_add(ctx, 0), 0)
         return 0
     # 符号（Figure F.22）：用 st+1 这一格
-    let sign: I32 = j_aa_dec(ar, tab, hub_ptr_add(st, 1), data, n)
+    let sign: I32 = j_aa_dec(bun, tab, hub_ptr_add(st, 1), data, n)
     let s2: Ptr = hub_ptr_add(st, 2)
     when sign != 0:
         s2 = hub_ptr_add(st, 3)
     # 幅值类别（Figure F.23）：m = 0 表示「一格就够」
-    let m: I32 = j_aa_dec(ar, tab, s2, data, n)
+    let m: I32 = j_aa_dec(bun, tab, s2, data, n)
     when m != 0:
         s2 = hub_ptr_add(dcst, 20)
         loop:
-            when j_aa_dec(ar, tab, s2, data, n) == 0:
+            when j_aa_dec(bun, tab, s2, data, n) == 0:
                 break
             m = m << 1
             when m == 32768:
@@ -1500,7 +1529,7 @@ fn j_aa_dc(ar: Ptr, tab: Ptr, dcst: Ptr, ctx: Ptr, lastdc: Ptr, dcl: I32, dcu: I
         mm = mm >> 1
         when mm == 0:
             break
-        when j_aa_dec(ar, tab, s3, data, n) != 0:
+        when j_aa_dec(bun, tab, s3, data, n) != 0:
             v = v | mm
     v = v + 1
     when sign != 0:
@@ -1510,34 +1539,43 @@ fn j_aa_dc(ar: Ptr, tab: Ptr, dcst: Ptr, ctx: Ptr, lastdc: Ptr, dcl: I32, dcu: I
     ptr_write_i32(hub_ptr_add(lastdc, 0), old)
     return 0
 
+# 16 位**有符号**扩展：算术系数是 JCOEF（= short），本仓的系数槽是 I32，
+# 存进去之前必须符号扩展 —— 否则 -183 会变成 65353（§230 三②）。
+fn j_s16(v: I32) -> I32:
+    let r: I32 = v & 0xFFFF
+    when r > 32767:
+        return r - 65536
+    return r
+
 # --- 算术 AC 系数（T.81 F.1.4.4.2 / Figure F.20~F.24）---
 # 写进 `blk`（**自然序**！算术 AC 是按**之字序**扫描的，位置 k 映射到自然序
 # `jpeg_natural_order[k]` —— 与哈夫曼那条路径同一张表）。
 # 返回 -1 表示坏码。
-fn j_aa_ac(ar: Ptr, tab: Ptr, acst: Ptr, fixed: Ptr, blk: Ptr, zt: Ptr, ss: I32, se: I32, ack: I32, data: Ptr, n: I32) -> I32:
+fn j_aa_ac(bun: Ptr, tab: Ptr, acst: Ptr, fixed: Ptr, blk: Ptr, zt: Ptr, ss: I32, se: I32, ack: I32, al: I32, data: Ptr, n: I32) -> I32:
+    let ar: Ptr = hub_ptr_add(bun, JAB_AR)
     let k: I32 = ss
     loop:
         when k > se:
             break
         let st: Ptr = hub_ptr_add(acst, 3 * (k - 1))
         # EOB 标志
-        when j_aa_dec(ar, tab, st, data, n) != 0:
+        when j_aa_dec(bun, tab, st, data, n) != 0:
             break
         # 游程：st+1 为 0 表示「再往后一个零系数」
         loop:
-            when j_aa_dec(ar, tab, hub_ptr_add(st, 1), data, n) != 0:
+            when j_aa_dec(bun, tab, hub_ptr_add(st, 1), data, n) != 0:
                 break
             st = hub_ptr_add(st, 3)
             k = k + 1
             when k > se:
                 return -1
         # 符号用**固定概率**的那一格（IJG 的 entropy->fixed_bin）
-        let sign: I32 = j_aa_dec(ar, tab, fixed, data, n)
+        let sign: I32 = j_aa_dec(bun, tab, fixed, data, n)
         st = hub_ptr_add(st, 2)
         # 幅值类别
-        let m: I32 = j_aa_dec(ar, tab, st, data, n)
+        let m: I32 = j_aa_dec(bun, tab, st, data, n)
         when m != 0:
-            when j_aa_dec(ar, tab, st, data, n) != 0:
+            when j_aa_dec(bun, tab, st, data, n) != 0:
                 m = m << 1
                 # Kx = 5：k <= 5 用 189 那组，否则 217（IJG arith_ac_K）
                 when k <= ack:
@@ -1545,7 +1583,7 @@ fn j_aa_ac(ar: Ptr, tab: Ptr, acst: Ptr, fixed: Ptr, blk: Ptr, zt: Ptr, ss: I32,
                 else:
                     st = hub_ptr_add(acst, 217)
                 loop:
-                    when j_aa_dec(ar, tab, st, data, n) == 0:
+                    when j_aa_dec(bun, tab, st, data, n) == 0:
                         break
                     m = m << 1
                     when m == 32768:
@@ -1559,16 +1597,48 @@ fn j_aa_ac(ar: Ptr, tab: Ptr, acst: Ptr, fixed: Ptr, blk: Ptr, zt: Ptr, ss: I32,
             mm = mm >> 1
             when mm == 0:
                 break
-            when j_aa_dec(ar, tab, s3, data, n) != 0:
+            when j_aa_dec(bun, tab, s3, data, n) != 0:
                 v = v | mm
         v = v + 1
         when sign != 0:
             v = 0 - v
         # 自然序落位（`zt` 是之字序→自然序表，与哈夫曼那条路径共用）
+        # ★IJG：`(*block)[jpeg_natural_order[k]] = (JCOEF)((unsigned)v << cinfo->Al)`
+        #   —— **渐进**算术要按 `Al` 左移（逐次逼近的低位），顺序算术 Al=0 不移。
         let nat: I32 = ptr_read_i32(hub_ptr_add(zt, k * 4))
-        ptr_write_i32(hub_ptr_add(blk, nat * 4), v)
+        ptr_write_i32(hub_ptr_add(blk, nat * 4), j_s16((v << al) & 0xFFFF))
         k = k + 1
     return 0
+
+# --- 算术的重启标记（IJG `jdarith.c:process_restart`）---
+# 两件事：① 跳到 RSTn 标记**之后**（算术读器自己的位置）；② 复位 QM 状态与
+# 相关条件化状态。★**固定概率状态不复位**（IJG 也不复位它 —— 与「fixed_bin
+# 跨扫描存活」同源）。
+fn j_aa_restart(b: Ptr, data: Ptr, n: I32) -> Void:
+    # ① 跳过那个标记：读器撞到标记时记下了**0xFF 本身**的位置（`JAA_MPOS`），
+    #    标记码在它后面一个字节 ⇒ 熵数据从 `MPOS + 2` 继续。
+    let mpos: I32 = ptr_read_i32(hub_ptr_add(b, JAB_AR + JAA_MPOS))
+    when mpos > 0 && mpos + 2 <= n:
+        ptr_write_i32(hub_ptr_add(b, JAB_AR + JAA_POS), mpos + 2)
+        ptr_write_i32(hub_ptr_add(b, JAB_AR + JAA_HIT), 0)
+    # ② 复位 QM 状态（IJG process_restart：a=0、c=0、ct=-16）
+    ptr_write_i64(hub_ptr_add(b, JAB_AR + JAA_A), 0)
+    ptr_write_i64(hub_ptr_add(b, JAB_AR + JAA_C), 0)
+    ptr_write_i32(hub_ptr_add(b, JAB_AR + JAA_CT), -16)
+    # ③ 复位条件化状态：IJG 只清「本扫描用到的表」（DC 扫描清 dc 表 + DC 预测，
+    #    AC 扫描清 ac 表），这里**全清**是**超集**，效果等价 ——
+    #    每道扫描开始时本来就全清过，而跨扫描存活的只有「固定概率状态」
+    #    （那个**不复位**，与 IJG 一致）。
+    ptr_memset(hub_ptr_add(b, JAB_DCST), 0, (16 * JA_STAT_DC) as U64)
+    ptr_memset(hub_ptr_add(b, JAB_ACST), 0, (16 * JA_STAT_AC) as U64)
+    let q: I32 = 0
+    loop:
+        when q >= J_NCOMP:
+            break
+        ptr_write_i32(hub_ptr_add(b, JAB_LAST + q * 4), 0)
+        ptr_write_i32(hub_ptr_add(b, JAB_DCC + q * 4), 0)
+        q = q + 1
+    return
 
 # --- 算术状态束（把七样东西打包成一个指针，免得给函数加七个参数）---
 # 布局（字节偏移）：
@@ -1609,26 +1679,109 @@ fn j_ab_init(b: Ptr) -> Void:
 # --- 算术档的「一个块」 ---
 # 顺序算术（SOF9）的一块 = DC 差分 + AC 系数，**没有精化**。
 # `dct`/`act` 是该分量的算术条件化表号（SOS 的 Td/Ta）。
-fn j_one_block_arith(b: Ptr, blk: Ptr, zt: Ptr, ci: I32, dct: I32, act: I32, data: Ptr, n: I32) -> I32:
-    let ar: Ptr = hub_ptr_add(b, JAB_AR)
-    let tab: Ptr = hub_ptr_add(b, JAB_TAB)
-    let dctx: Ptr = hub_ptr_add(b, JAB_DCC + ci * 4)
-    let dlast: Ptr = hub_ptr_add(b, JAB_LAST + ci * 4)
-    let dcl: I32 = ptr_read_i32(hub_ptr_add(b, JAB_L + dct * 4))
-    let dcu: I32 = ptr_read_i32(hub_ptr_add(b, JAB_U + dct * 4))
-    let ack: I32 = ptr_read_i32(hub_ptr_add(b, JAB_K + act * 4))
-    let rc: I32 = j_aa_dc(ar, tab, hub_ptr_add(b, JAB_DCST + dct * JA_STAT_DC), dctx, dlast, dcl, dcu, data, n)
-    when rc != 0:
-        return rc
-    # DC 落位（顺序算术 Al=0，即 DC 预测值原样）。
-    # ★★DC 是**有符号 16 位**（IJG: (*block)[0] = (JCOEF)last_dc_val，JCOEF 是 short）。
-    #   预测值在 IJG 里是 `& 0xffff` 存的（无符号 16 位），落进系数块时**按有符号
-    #   解释**。不符号扩展就会把 -183 当成 65353 喂进 IDCT —— 实测整幅图偏 1920 级。
-    let dcv: I32 = ptr_read_i32(dlast)
-    when dcv > 32767:
-        dcv = dcv - 65536
-    ptr_write_i32(hub_ptr_add(blk, 0), dcv)
-    return j_aa_ac(ar, tab, hub_ptr_add(b, JAB_ACST + act * JA_STAT_AC), hub_ptr_add(b, JAB_FIX), blk, zt, 1, 63, ack, data, n)
+fn j_one_block_arith(bun: Ptr, blk: Ptr, zt: Ptr, ci: I32, dct: I32, act: I32, ss: I32, se: I32, ah: I32, al: I32, data: Ptr, n: I32) -> I32:
+    let tab: Ptr = hub_ptr_add(bun, JAB_TAB)
+    let dctx: Ptr = hub_ptr_add(bun, JAB_DCC + ci * 4)
+    let dlast: Ptr = hub_ptr_add(bun, JAB_LAST + ci * 4)
+    # ★算术的**条件化表号**是 0..15（DC/AC 各自一套），与哈夫曼那套
+    #   「DC 0..3 / AC 4..7」的槽位布局**无关** ⇒ 这里用**原始**表号
+    #   （`sac[k]` 存的是 `4 + act`，减 4 还原）。
+    #   ★已单独量过：用原始值与用 §230 的 `act`（=4+raw）**结果完全相同**
+    #   （max|Δ| 1、ndiff 72 一模一样）—— 因为条件化状态的初值全是 0，
+    #   而「每系数 3 格」的相对偏移在两张表里一致 ⇒ 前若干次解码相同。
+    #   但**原始值才是 IJG 的口径**（`ac_stats[tbl]`，tbl = Ta 原值）。
+    let actr: I32 = act - 4
+    let dcl: I32 = ptr_read_i32(hub_ptr_add(bun, JAB_L + dct * 4))
+    let dcu: I32 = ptr_read_i32(hub_ptr_add(bun, JAB_U + dct * 4))
+    let ack: I32 = ptr_read_i32(hub_ptr_add(bun, JAB_K + actr * 4))
+    # 四道扫描的分工（IJG `jdarith.c` 的 `start_pass_arith_decoder` 分派）：
+    #   Ah==0 && Ss==0 ⇒ DC first     Ah==0 && Ss>0 ⇒ AC first
+    #   Ah>0  && Ss==0 ⇒ DC refine    Ah>0  && Ss>0 ⇒ AC refine
+    when ah == 0:
+        when ss == 0:
+            let rc: I32 = j_aa_dc(bun, tab, hub_ptr_add(bun, JAB_DCST + dct * JA_STAT_DC), dctx, dlast, dcl, dcu, data, n)
+            when rc != 0:
+                return rc
+            # DC 落位：IJG `(*block)[0] = (JCOEF)LEFT_SHIFT(last_dc_val[ci], Al)`
+            # ★★DC 是**有符号 16 位**（IJG: (*block)[0] = (JCOEF)last_dc_val，JCOEF 是 short）。
+            #   预测值在 IJG 里是 `& 0xffff` 存的（无符号 16 位），落进系数块时**按有符号
+            #   解释**。不符号扩展就会把 -183 当成 65353 喂进 IDCT —— 实测整幅图偏 1920 级。
+            #   渐进算术还要按 `Al` **左移**（逐次逼近的低位）。
+            let dcv: I32 = ptr_read_i32(dlast) & 0xFFFF
+            ptr_write_i32(hub_ptr_add(blk, 0), j_s16((dcv << al) & 0xFFFF))
+            # ★★**顺序算术（SOF9）的那一道扫描是 DC + AC 合解的**（IJG 顺序版
+            #   `decode_mcu` 一趟做完 DC 再做 AC）；渐进算术的 DC 扫描则是
+            #   Ss=0 **Se=0**（只含 DC）。
+            #   ⇒ 判据就是 **Se**：DC 之后若 Se>0 就继续把 AC 解掉（1..Se）。
+            #   顺序档 Se=63 ⇒ 解 AC ✓；渐进 DC 扫描 Se=0 ⇒ 不解 ✓。
+            when se > 0:
+                return j_aa_ac(bun, tab, hub_ptr_add(bun, JAB_ACST + actr * JA_STAT_AC), hub_ptr_add(bun, JAB_FIX), blk, zt, 1, se, ack, al, data, n)
+            return 0
+        return j_aa_ac(bun, tab, hub_ptr_add(bun, JAB_ACST + actr * JA_STAT_AC), hub_ptr_add(bun, JAB_FIX), blk, zt, ss, se, ack, al, data, n)
+    when ss == 0:
+        return j_aa_dc_ref(bun, tab, hub_ptr_add(bun, JAB_FIX), blk, al, data, n)
+    return j_aa_ac_ref(bun, tab, hub_ptr_add(bun, JAB_ACST + actr * JA_STAT_AC), hub_ptr_add(bun, JAB_FIX), blk, zt, ss, se, al, data, n)
+
+# --- 算术 DC 精化（IJG `jdarith.c:decode_mcu_DC_refine`）---
+# DC 精化就是把二补数**正在编的那一位**或上去：p1 = 1 << Al（Al = 正在编的位的位置）。
+# 符号位用**固定概率**的那一格（IJG 的 `entropy->fixed_bin`）。
+fn j_aa_dc_ref(bun: Ptr, tab: Ptr, fixed: Ptr, blk: Ptr, al: I32, data: Ptr, n: I32) -> I32:
+    let ar: Ptr = hub_ptr_add(bun, JAB_AR)
+    when j_aa_dec(bun, tab, fixed, data, n) != 0:
+        let cur: I32 = ptr_read_i32(hub_ptr_add(blk, 0))
+        ptr_write_i32(hub_ptr_add(blk, 0), j_s16(cur | (1 << al)))
+    return 0
+
+# --- 算术 AC 精化（IJG `jdarith.c:decode_mcu_AC_refine`）---
+# 与哈夫曼那条 AC 精化**完全不同**（哈夫曼用 EOBn 游程 + 校正位窗口）；
+# 算术版按**每个系数**三问：EOB 标志 / 是不是新变成非零 / 已有非零的下一位。
+# 「上一道扫描的 EOB 位置」kex：从 Se 往下找**最后一个非零**系数。
+fn j_aa_ac_ref(bun: Ptr, tab: Ptr, acst: Ptr, fixed: Ptr, blk: Ptr, zt: Ptr, ss: I32, se: I32, al: I32, data: Ptr, n: I32) -> I32:
+    let ar: Ptr = hub_ptr_add(bun, JAB_AR)
+    let p1: I32 = 1 << al
+    let m1: I32 = 0 - p1
+    let kex: I32 = se
+    loop:
+        when kex <= 0:
+            break
+        let nat0: I32 = ptr_read_i32(hub_ptr_add(zt, kex * 4))
+        when ptr_read_i32(hub_ptr_add(blk, nat0 * 4)) != 0:
+            break
+        kex = kex - 1
+    let k: I32 = ss
+    loop:
+        when k > se:
+            break
+        let st: Ptr = hub_ptr_add(acst, 3 * (k - 1))
+        # k > kex 的部分才是「可能有 EOB 标志」的（kex 之后上一道就是零）
+        when k > kex:
+            when j_aa_dec(bun, tab, st, data, n) != 0:
+                break
+        loop:
+            let nat: I32 = ptr_read_i32(hub_ptr_add(zt, k * 4))
+            let cur: I32 = ptr_read_i32(hub_ptr_add(blk, nat * 4))
+            when cur != 0:
+                # 上一道就非零 ⇒ 这一位是它的**精化**
+                when j_aa_dec(bun, tab, hub_ptr_add(st, 2), data, n) != 0:
+                    when cur < 0:
+                        ptr_write_i32(hub_ptr_add(blk, nat * 4), j_s16(cur + m1))
+                    else:
+                        ptr_write_i32(hub_ptr_add(blk, nat * 4), j_s16(cur + p1))
+                break
+            # 上一道是零 ⇒ 看这一位是不是「**新**变成非零」
+            when j_aa_dec(bun, tab, hub_ptr_add(st, 1), data, n) != 0:
+                let sgn: I32 = j_aa_dec(bun, tab, fixed, data, n)
+                when sgn != 0:
+                    ptr_write_i32(hub_ptr_add(blk, nat * 4), m1)
+                else:
+                    ptr_write_i32(hub_ptr_add(blk, nat * 4), p1)
+                break
+            st = hub_ptr_add(st, 3)
+            k = k + 1
+            when k > se:
+                return -1
+        k = k + 1
+    return 0
 
 # 算术编码 Qe 状态机表（T.81 Table D.2），114 项，索引 0..113。
 # 由 tests/tools/jpeg_arith_tab.py 从 /tmp/opencode/jt/libjpeg-turbo-2.1.2/jaricom.c 搬运。
@@ -1929,6 +2082,9 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
         j_xs(x, X_ARITH_U + adi, 1)
         j_xs(x, X_ARITH_K + adi, 5)
         adi = adi + 1
+    # 符号位的固定概率状态：IJG `jdarith.c:768`（`fixed_bin[0] = 113`），
+    # **只在建解码器时置一次**，逐扫描**不复位** ⇒ 它跨扫描存活。
+    j_xs(x, X_ARITH_FIX, JA_FIXED)
     let hminc: Ptr = ptr_calloc(J_NHT as U64 * 17 * 4, 1)
     let hmaxc: Ptr = ptr_calloc(J_NHT as U64 * 17 * 4, 1)
     let hvalp: Ptr = ptr_calloc(J_NHT as U64 * 17 * 4, 1)
@@ -2007,7 +2163,7 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
         # ★必须收：T.81 里 12-bit 属**扩展顺序**过程，SOF0 只定义 8-bit；
         # IJG 亦然（jcmarker.c:517，`data_precision != 8` ⇒ 强制非基线 ⇒ 发 SOF1，
         # `-baseline` 压不住）。**真 12-bit 文件全是 SOF1**，不收就等于真 12-bit 全解不出。
-        when mk == J_SOF0 || mk == J_SOF1 || mk == J_SOF2 || mk == J_SOF9:
+        when mk == J_SOF0 || mk == J_SOF1 || mk == J_SOF2 || mk == J_SOF9 || mk == J_SOF10:
             when sof_seen != 0:
                 rc = -1
                 break
@@ -2064,6 +2220,13 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
             #   但熵数据是 QM-coder 码流、**没有 DHT 段**（下面那两处
             #   「哈夫曼表必须已定义」的检查对算术**不适用**，故要跳过）。
             when mk == J_SOF9:
+                j_xs(x, X_ARITH, 1)
+            # ★SOF10 = **渐进算术**（§231）：既是渐进的（X_PROG=1）又是算术的
+            #   （X_ARITH=1）—— 两者**独立**，SOF10 要同时置。渐进算术的帧结构
+            #   是**四道扫描**（DC first / AC first / DC refine / AC refine），
+            #   每道扫描前还带一个 **DAC**（条件化表可以逐扫描改）。
+            when mk == J_SOF10:
+                j_xs(x, X_PROG, 1)
                 j_xs(x, X_ARITH, 1)
             let blksum: I32 = 0
             let hmx: I32 = 1
@@ -2153,7 +2316,7 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
         when mk == J_SOF3 || mk == J_SOF5 || mk == J_SOF6 || mk == J_SOF7:
             rc = -1
             break
-        when mk == J_SOF10 || mk == J_SOF11:
+        when mk == J_SOF11:
             rc = -1
             break
         when mk == J_SOF13 || mk == J_SOF14 || mk == J_SOF15:
@@ -2271,9 +2434,17 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
                 let tt: I32 = hub_ptr_read_u8(hub_ptr_add(pay, 1 + kk * 2 + 1)) as I32
                 let dct: I32 = tt >> 4
                 let act: I32 = tt & 15
-                when dct > 3 || act > 3:
-                    rc = -1
-                    break
+                # ★算术档的 Td/Ta 选的是**算术条件化表**（0..15，DC/AC 各自一套），
+                #   **不是**哈夫曼表号（DC 0..3 / AC 4..7）⇒ 算术档放宽到 15。
+                #   照哈夫曼那道 >3 的夹子去卡算术档，会把**合法的**算术文件拒掉。
+                when j_xg(x, X_ARITH) == 1:
+                    when dct > 15 || act > 15:
+                        rc = -1
+                        break
+                else:
+                    when dct > 3 || act > 3:
+                        rc = -1
+                        break
                 # 分量必须出现在 SOF 里，且本扫描内不重复
                 # （重复判据比的是**分量 ID**，不是 scomp 里存的 SOF 下标 ——
                 #  两者不是同一个数，比错对象这道判据就恒假）
@@ -2375,6 +2546,15 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
             when j_xg(x, X_ARITH) == 1:
                 ptr_write_i32(hub_ptr_add(ab, JAB_ARITH), 1)
                 ptr_write_i32(hub_ptr_add(ab, JAB_AR + JAA_POS), segend)
+                # 符号位的固定概率状态是**跨扫描**的：从逐文件上下文搬进来，
+                # 扫描完再搬回去（见 X_ARITH_FIX 的说明）。
+                # ★上下文 `x` 是**格数组**：第 i 格在 **i * 4** 字节处。`j_xg` 内部
+                #   已经乘了 4 ✓；若直接写 `hub_ptr_add(x, X_ARITH_FIX)` 那是**字节**
+                #   偏移（x+108 而不是 x+432）⇒ 读到的不是格 108 ⇒ 固定概率状态读成 0
+                #   （IJG 是 113）⇒ AC 的符号位用错概率 ⇒ 整条 AC 解歪。
+                #   ★与 §230 三①（状态机表的写入步长）**同族**：都是「格数组 vs
+                #   字节偏移」混用，源码看着完全正常。
+                ptr_write_u8(hub_ptr_add(ab, JAB_FIX), (j_xg(x, X_ARITH_FIX) & 255) as U8)
                 # 把 DAC 给的条件化阈值搬进束里（每表 16 项）
                 let ai: I32 = 0
                 loop:
@@ -2389,6 +2569,8 @@ fn jpeg_decode(data: Ptr, n: I32) -> Ptr:
             j_bs(br, BR_HIT, 0)
             j_bs(br, BR_EOF, 0)
             rc = j_scan(data, n, br, x, cbuf, cpln, qtab, zt, hminc, hmaxc, hvalp, hsym, ns, scomp, sdc, sac, ss, se, ah, al, ri, ab)
+            # 固定概率状态搬回逐文件上下文（跨扫描存活的那一格）
+            j_xs(x, X_ARITH_FIX, ptr_read_u8(hub_ptr_add(ab, JAB_FIX)) as I32)
             when rc != 0:
                 break
             # 熵数据越过文件尾 = 截断

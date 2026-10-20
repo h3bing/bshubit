@@ -81,8 +81,8 @@ INJECTIONS = [
 
     # ⑧ 解码端重启**不复位 DC 预测器 / EOB**
     ('dec_no_predictor_reset',
-     "                when z >= ns:\n                    break",
-     "                when z >= 0:\n                    break",
+     "                    when z >= ns:\n                        break",
+     "                    when z >= 0:\n                        break",
      ['rst_b444', 'rst_b420', 'rst_p420', 'rst_gray', 'rst_half']),
 
     # ⑨ ★编码端**灰度渐进按补全网格数块**（§221 本轮实测到的缺陷）：撤掉 `nf==1`

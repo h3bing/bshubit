@@ -102,6 +102,28 @@ PATTERNS = [
 ]
 
 
+# ── 渐进算术（SOF10）一族 ──
+# 覆盖点与顺序算术那族**不同**：SOF10 有**多道扫描**（DC first / AC first /
+# DC refine / AC refine 四种），且**每道扫描前带一个 DAC**（条件化表可以
+# 在扫描之间改）。这三张分别钉：灰度单分量（少一道扫描，最简）、
+# 4:2:0 彩色（**DC refine + AC refine 都要跑**，色度还要上采样）、
+# 纯常量（AC 全零 ⇒ refine 扫描里的「上一道 EOBx 位置」那条分支）。
+PROG_PATTERNS = [
+    ('arithp_gray', 16, 12, pat_gray),
+    ('arithp_grad', 32, 24, pat_grad),
+    ('arithp_flat', 16, 12, pat_flat),
+]
+
+# ── 带 DRI（重启间隔）的算术档：专钉**算术自己的重启标记**路径 ──
+# `cjpeg -arithmetic -restart N` 会写一个 DRI 段，熵数据里每 N 个 MCU 一个 RSTn。
+# 算术档的重启与哈夫曼**完全不同**（要复位 QM 的 a/c/ct 与条件化状态），
+# 而 §230 的实现里算术档**根本没有重启这一路**（`j_br_restart` 复位的是哈夫曼
+# 位读器，对算术码流无效）。这张夹具专钉那一条路。
+DRI_PATTERNS = [
+    ('arith_rst', 32, 24, pat_grad, 1),
+]
+
+
 def run(cmd):
     r = subprocess.run(cmd, capture_output=True)
     if r.returncode != 0:
@@ -139,15 +161,22 @@ def read_ppm(path):
     return w, h, body
 
 
-def cjpeg_cmd(ppm, jpg, quality, gray):
+def cjpeg_cmd(ppm, jpg, quality, gray, prog=False, restart=0):
     cmd = [CJPEG, '-arithmetic', '-quality', str(quality)]
     if gray:
         cmd.append('-grayscale')
+    if prog:
+        # ★`-arithmetic` 与 `-progressive` **可以同时给** ⇒ 产 **SOF10（0xCA）**
+        # 渐进算术档。两开关在 cjpeg 里是独立的（`cjpeg.c:307-312`）。
+        cmd.append('-progressive')
+    if restart:
+        # `-restart N` ⇒ 写 DRI 段 + 每 N 个 MCU 一个 RSTn（专钉算术的重启路径）
+        cmd += ['-restart', str(restart)]
     cmd += ['-outfile', jpg, ppm]
     return cmd
 
 
-def build_one(name, w, h, fn, quality=90, gray=False):
+def build_one(name, w, h, fn, quality=90, gray=False, prog=False, restart=0):
     ppm = os.path.join(D, '.%s.ppm' % name)
     jpg = os.path.join(D, '%s.jpg' % name)
     out = os.path.join(D, '.%s.out.ppm' % name)
@@ -164,7 +193,7 @@ def build_one(name, w, h, fn, quality=90, gray=False):
     else:
         write_ppm(ppm, w, h, src)
     # ★`-arithmetic` 才是算术档；**不加它就是普通哈夫曼档**（两者不可混）
-    run(cjpeg_cmd(ppm, jpg, quality, gray))
+    run(cjpeg_cmd(ppm, jpg, quality, gray, prog, restart))
     run([DJPEG, '-outfile', out, jpg])
     gw, gh, body = read_ppm(out)
     if (gw, gh) != (w, h):
@@ -195,6 +224,18 @@ def main_build():
         sz, dev = build_one(name, w, h, fn, gray=name.endswith('_gray'))
         total += 1
         print('%-14s %2dx%-2d  %4dB   IJG 解回 vs 原图 max|d|=%d' % (name + '.jpg', w, h, sz, dev))
+    # ── 渐进算术（SOF10）一族 ──
+    for name, w, h, fn in PROG_PATTERNS:
+        sz, dev = build_one(name, w, h, fn, gray=name.endswith('_gray'), prog=True)
+        total += 1
+        print('%-14s %2dx%-2d  %4dB   IJG 解回 vs 原图 max|d|=%d（**渐进算术**）'
+              % (name + '.jpg', w, h, sz, dev))
+    # ── 带 DRI（重启间隔）的算术档 ──
+    for name, w, h, fn, ri in DRI_PATTERNS:
+        sz, dev = build_one(name, w, h, fn, restart=ri)
+        total += 1
+        print('%-14s %2dx%-2d  %4dB   IJG 解回 vs 原图 max|d|=%d（**带 DRI，重启间隔 %d**）'
+              % (name + '.jpg', w, h, sz, dev, ri))
     print('\n共 %d 张算术夹具，金标 %d 份（.ref = djpeg 解回的裸 RGB 字节）' % (total, total))
     return 0
 
