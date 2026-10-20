@@ -134,6 +134,25 @@ PATTERNS = [
     ('g12_wide',   40, 24, pat_gradient),
 ]
 
+# --- 12-bit 且 **PQ=1（16-bit 量化表）**（bug.md §228）---
+# 上面六张全是 `-quality 95/75` 档：实测 IJG 12-bit cjpeg 只有 quality≤20 才会
+# 切到 PQ=1。★原因**不是**「按精度把表放大 16 倍」（§228 当初这么猜，本轮读源码
+# 推翻）：`jcparam.c:52-59` 里唯一与精度有关的是 `temp>32767` 那道夹子，表值仍是
+# `basic*5000/quality/100`；而 `cjpeg.c:283` 默认 `force_baseline=FALSE`（"allow
+# 16-bit quantizers"），于是 8-bit 那条 `>255 ⇒ 255` 的钳位**不生效** —— 表值一到
+# 303（q=20）就越过 255，DQT 只能改用 16-bit 表项（PQ=1）。门在 quality≈20 处。
+# 于是「12-bit 解码已收」这个说法在**夹具层面有个洞**：
+# 一批 quality≤20 的真 IJG 文件，本仓解码器当场返回 NULL（实测 q20/q10/q1 三张），
+# 因为 DQT 解析里挂着一条 `val > 255 ⇒ 拒` 的夹子 + qtab 按 u8 存。
+# 这两张就是钉那个洞的：表值 303..6050，全部 >255，走的是 u16 那条槽。
+# ★**这两个 quality 档必须不带 `-baseline`**：实测 IJG 在 baseline 模式下把量化表
+#   项**夹到 ≤255 并发 PQ=0**（q=10 带 `-baseline` ⇒ 表值正好卡在 255），于是
+#   「PQ=1」这个夹具的前提悄悄没了。下面的断言就是为了让这种退化当场响。
+PQ1_PATTERNS = [
+    ('g12_pq1_grad',  16, 12, pat_gradient, 10),
+    ('g12_pq1_noise', 16, 16, pat_noise,     1),
+]
+
 # --- 彩色 12-bit（bug.md §225）---
 # 灰度那组只考「IDCT + u16 写出 + DC 差分」；彩色另考两维：
 #   ① **色度中心**：12-bit 的 CENTERJSAMPLE 是 2048 而非 128。用 8-bit 的中心
@@ -310,6 +329,39 @@ def djpeg_decode(jpg, pgm, ch=1):
 
 
 # ---------------------------------------------------------------- 主流程
+def dqt_info(jpg):
+    """读码流里各张量化表的 (tq, PQ, max)。PQ=1 ⇒ 表项是 16-bit。
+
+    用来**自证夹具的来历**：PQ=1 那组如果哪天 IJG 改flags、或 quality 选得不
+    够低，退化成 PQ=0 表，这批夹具就悄悄不再考 u16 那条槽了 —— 断言让它当场响。
+    """
+    d = open(jpg, 'rb').read()
+    out = []
+    i = 2
+    while i + 4 <= len(d):
+        if d[i] != 0xFF:
+            break
+        mk = d[i + 1]
+        ln = struct.unpack('>H', d[i + 2:i + 4])[0]
+        if mk == 0xDB:
+            p = i + 4
+            end = i + 2 + ln
+            while p < end:
+                pq = d[p] >> 4
+                step = pq + 1
+                if step == 1:
+                    vals = [d[p + 1 + k] for k in range(64)]
+                else:
+                    vals = [struct.unpack('>H', d[p + 1 + 2 * k:p + 3 + 2 * k])[0]
+                            for k in range(64)]
+                out.append((d[p] & 15, pq, max(vals)))
+                p += 1 + 64 * step
+        if mk == 0xDA:
+            break
+        i += 2 + ln
+    return out
+
+
 def build_one(name, w, h, fn, quality=95, baseline=True, prog=False):
     ppm = os.path.join(D, '.%s.ppm' % name)
     jpg = os.path.join(D, '%s.jpg' % name)
@@ -462,6 +514,22 @@ def main_build():
         total += 1
         print('%-12s %2dx%-2d  %4dB  %5d 样本  %-4s  IJG 解回 vs 原图 max|d|=%d'
               % (name + '.jpg', w, h, sz, n, sample, dev))
+    print('\n--- 12-bit **PQ=1（16-bit 量化表）**（bug.md §228）---')
+    for name, w, h, fn, q in PQ1_PATTERNS:
+        # ★`baseline=False` 是**必须**的：实测 `-baseline` 会把量化表**钳到 8-bit**
+        #   （q=10 带 `-baseline` ⇒ PQ=0 max=255；去掉 ⇒ PQ=1 max=605）。也就是说
+        #   `-baseline` 除了压不住 SOF1，还会**改表精度** —— 这一条是本轮断言替我们抓到的。
+        n, dev, sz = build_one(name, w, h, fn, quality=q, baseline=False)
+        info = dqt_info(os.path.join(D, '%s.jpg' % name))
+        if not info or any(t[1] != 1 for t in info):
+            raise ValueError('%s: IJG 没发 PQ=1 表（q=%d，%r）—— 夹具退化，'
+                             '这一组不再考 u16 量化表槽' % (name, q, info))
+        if max(t[2] for t in info) <= 255:
+            raise ValueError('%s: 表值未越过 255（%r）—— 钉不住 u16 槽' % (name, info))
+        total += 1
+        print('%-14s %2dx%-2d  %4dB  %5d 样本  q=%-3d %-24s  IJG 解回 vs 原图 max|d|=%d'
+              % (name + '.jpg', w, h, sz, n, q,
+                 ' '.join('tq%d PQ%d max=%d' % t for t in info), dev))
     sz, off = build_reject_cmyk12()
     print('\n--- 拒档（无金标，判据只有「必须拒档」）---')
     print('rej_cmyk12.jpg  %4dB  SOF1 的 Nf 由 3 改 4（偏移 %d）' % (sz, off))
