@@ -369,7 +369,7 @@ def run_gate(gate: str):
     _, case, want_file = GATES[gate]
     want = want_file.read_text()
     proc = subprocess.run([HOST, str(case), "--run", "--quiet"],
-                          capture_output=True, text=True, timeout=60, cwd=str(ROOT))
+                          capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60, cwd=str(ROOT))
     out = proc.stdout + proc.stderr
     # 编译不过 = 这一格语言自己不让改（ABORT），既不是判据弱，也不许冒充「门禁杀了突变」
     if "E00" in out:
@@ -405,7 +405,7 @@ CUR = {}
 
 def restore_all():
     for src, text in list(CUR.items()):
-        Path(src).write_text(text)
+        Path(src).write_bytes(text.encode())
         CUR.clear() if src == list(CUR.keys())[0] else None
 
 
@@ -414,13 +414,14 @@ CUR = {}
 
 def on_signal(*_a):
     for src, text in list(CUR.items()):
-        Path(src).write_text(text)
+        Path(src).write_bytes(text.encode())
     print("SIGNAL: 已按字节还原")
     sys.exit(3)
 
 
 def main():
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for sig in filter(None, (signal.SIGTERM, signal.SIGINT,
+                             getattr(signal, 'SIGHUP', None))):
         signal.signal(sig, on_signal)
     bases = preflight()
     tally = {"CAUGHT": 0, "MISSED": 0, "ABORT": 0}
@@ -429,13 +430,13 @@ def main():
         key = str(src)
         original = Path(src).read_text()
         CUR[key] = original
-        Path(src).write_text(original.replace(old, new, 1))
+        Path(src).write_bytes(original.replace(old, new, 1).encode())
         try:
             kind, note = run_gate(gate)
         except subprocess.TimeoutExpired:
             kind, note = "CAUGHT", "超时（门禁跑到没有尽头的那条路上了）"
         finally:
-            Path(src).write_text(original)
+            Path(src).write_bytes(original.encode())
             if sha(src) != bases[key]:
                 print("RESTORE-FAIL %s @ %s" % (mid, src))
                 sys.exit(4)

@@ -43,7 +43,7 @@ def marker(d, name):
     try:
         final = "%s/%s" % (d, safe)
         tmp = final + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", newline='') as f:
             f.write("1")
             f.flush()
             os.fsync(f.fileno())

@@ -81,7 +81,7 @@ for sweep in range(SWEEPS):
     CURRENT[0] = f
     text = open(f, encoding="utf-8").read()
     gt = subprocess.run(["bin/bscc", f, "--check", "--quiet"],
-                        capture_output=True, text=True)
+                        capture_output=True, text=True, encoding='utf-8', errors='replace')
     exp = []
     for ln in gt.stderr.splitlines():
         m = ERR_LINE.match(ln)
@@ -132,7 +132,7 @@ print("RSS 采样(前2/末1):", samples[:2], samples[-1:], "sweep_rss:", sweep_r
 
 # didChange 修正 → 诊断清空
 tmp = "/tmp/bslsp_chg.bs"
-open(tmp, "w").write('import "core.bs"\nfn main() -> I32:\n    return missing_ident\n')
+open(tmp, "w", newline='').write('import "core.bs"\nfn main() -> I32:\n    return missing_ident\n')
 uri = Path(tmp).as_uri()
 proc.stdin.write(frame({"jsonrpc": "2.0", "method": "textDocument/didOpen",
     "params": {"textDocument": {"uri": uri, "languageId": "bytestream", "version": 1,

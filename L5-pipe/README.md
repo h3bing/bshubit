@@ -32,8 +32,9 @@ L4 已经实现了各格式编解码、各网络协议、各文档渲染的具�
 
 ## 二、doc_pipe — 统一文档管道
 
-九种格式（json/csv/ini/toml/yaml/xml/html/markdown/table_md）的编解码器
+**十二种格式**（json/csv/ini/toml/yaml/xml/html/markdown/table_md/svg/latex/rst）的编解码器
 全部原生收发 **HubIrModel 信封**（arena + root 句柄，`header.type = HUB_IR_MODEL`）。
+（2026-10-31 实测：`sed -n '/let G_DOC_OPS/,/^\]/p' L5-pipe/doc_pipe.bs | grep -c 'DocFormatOps {'` → **12**；本行此前写「九种」而 `svg`/`latex`/`rst` 三行自 2026-10-07/2026-10-11 起就在表里，属 §118「清单与实现对不上」。）
 
 | 函数 | 作用 |
 |------|------|
@@ -54,8 +55,8 @@ L4 已经实现了各格式编解码、各网络协议、各文档渲染的具�
 |------|------|
 | `markdown` | 已实现（DOC/SEQ/MAP/PAIR/标量） |
 | `html` | 已实现（含 `& < >` 转义） |
-| `media` | 在册桩：返回 `RENDER_ERR_UNSUPPORTED`（非静默） |
-| `a2ui` | **待落地**（UI 树 MAP{t,i,s,l,k} → A2UI 帧文本）：形状与字节契约见 `L6-app/gui/README.md` §六 + `L6-app/agent/README.md` §十三；落地即"渲染≡编码"这条既有契约管住界面投影 |
+| `media` | **已实现**（2026-10-12 收口，bug.md §140/§141 T-REN-01）：`rp_render_media`（`render_pipe.bs:392`，注册表 `:483`）走 IR(SVG) → `svg_render_ir` 真光栅 → **P3 ASCII PPM 文本**。★输出 P3 而非二进制位图是**契约取舍**：`RenderTargetOps` 的 `out` 是 NUL 结尾文本，位图含 0x00 会被下游按 C 串截断；且本仓 `pnm_decode` 认 P3 ⇒ 输出可解回像素、闭环金标成立。★**码域必须映射不透传**（`SVG_ERR_SYNTAX=-1` 撞 `RENDER_ERR_TARGET=-1`，透传会把「树不对」报成「目标未注册」）。门禁 `render_media` 13 格 + 反向注入 7 条全承重 |
+| `a2ui` | **已落地**（2026-10-31 实测：`rp_render_a2ui` 在 `render_pipe.bs:462`、注册表 `:484`；此前本行写「待落地」而实现早已在册）：UI 树 MAP{t,i,s,l,k} → A2UI 帧文本；形状与字节契约见 `L6-app/gui/README.md` §六 + `L6-app/agent/README.md` §十三。「渲染≡编码」这条既有契约管住界面投影 |
 
 ```
 rc = render_pipe_emit(arena, root, "html", out)   # out 为堆 out 单元
@@ -100,13 +101,15 @@ view NetProtocolOps:
 |------|------|----------------|
 | `http` | 连接 / 发送 / 接收 / 关闭 | hub_http + net_common |
 | `ssh` | 连接 / 关闭 | hub_ssh |
-| `smtp` | 连接 / 认证 / 关闭 | hub_smtp |
-| `pop3` | 连接 / 认证 / 关闭 | hub_pop3 |
-| `imap` | 连接 / 认证 / 关闭 | hub_imap |
-| `ftp` | 连接 / 认证 / 关闭 | hub_ftp |
+| `smtp` | 连接 / 认证 / 发送 / 接收 / 关闭 | hub_smtp（`use_tls` 走 `hub_smtp_connect_tls`） |
+| `pop3` | 连接 / 认证 / 发送 / 接收 / 关闭 | hub_pop3（同上） |
+| `imap` | 连接 / 认证 / 发送 / 接收 / 关闭 | hub_imap（同上） |
+| `ftp` | 连接 / 认证 / 发送 / 接收 / 关闭 | hub_ftp（同上，PASV 数据通道另经 `hub_tls_adopt` 升格） |
 | `ws` | 连接 / 握手 / 关闭 | hub_ws_server + net_common |
-| `mqtt` | 连接 / 关闭 | hub_mqtt |
+| `mqtt` | 连接 / 关闭 | hub_mqtt（读侧原语在 L4 已齐：`hub_mqtt_read_packet` + 五类报文便捷层，bug.md §146；**管道层 `send`/`recv` 两槽仍为空**，见下那条 ★） |
 | `redis` | 连接 / 发送 / 接收 / 关闭 | hub_redis（按 `use_tls` 分派明文 6379 / rediss 隐式 TLS） |
+
+★**「N 个里只有 1 个非 0」要先问那一列的语义**（bug.md §141）：`handshake` 列只有 `ws` 一家非空是**不需要**而非没做（TLS 在 connect 内真握手、redis 无握手、ssh 未实现、明文 HTTP 无升级）；而 `send`/`recv` 列的空槽当时是**真缺口**，2026-10-22 由 T-NET-11 收口（本表四行「发送 / 接收」那句就是那次接线，`ssh`/`ws`/`mqtt` 三行仍按实登记为空槽）。门禁 `net_pipe_sendrecv` **26 判线**（pop3/imap/ftp/redis 四协议各起**明文**活服务，端到端一条命令一条响应判**完整内容**；★**既有契约**：`connect` 已消费服务端问候 —— pop3/imap/ftp/smtp 的 `hub_*_connect` 内部就读掉 `+OK`/`220`/`* OK`，**只有 redis 没有问候**，所以「连上后先 recv 问候」这种写法是错的）。另：`imap` 与 `ftp` 两支 `recv_impl` 行为**完全同构**（conn 布局一致、同走 `hub_*_read_line_buf`），互换后门禁**不红** —— 这两行的接线**无法用行为注入证明承重**（bug.md §145 据实记名，不假装已证）。
 
 HTTP 的私有状态 `ctx` 布局：`fd@0(I32) host@8(Ptr) port@16(I32)`；
 `send` 把 HubSlice 原始字节整段写出，`recv` 读一行到堆缓冲交给 out 单元。

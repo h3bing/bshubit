@@ -1,0 +1,488 @@
+# ================================================================
+# @title: HubVideo — 统一视频内部表示门禁
+# @layer: tests
+# @category: test
+# @description: 验证 HubVideo 布局、生命周期、帧别名、时长表、循环三态与容量判据，
+#   外加音轨 / 字幕轨两条挂载腿。
+#   ① 布局：HUB_VIDEO_SIZE 与堆拷贝往返（calloc(368)+memcpy 之后每一格都读得回来 ——
+#      本轮尺寸从 236 变到 368，新增的 subs/sub_text/音轨参数各有一格整块往返读数）
+#   ② 帧：像素面等距、按帧读写、越界钳死
+#   ③ 时长：set/get 越界、总时长必须算在 64 位里、按时刻取帧、有理帧率换算
+#   ④ 容量：越上限 / 帧数越上限 / 积绕回 / 零帧，四档全在**分配之前**判死
+#   ⑤ 失败形状与成功形状同型（空视频可安全 free）
+#   ⑥⑦ 音轨：字节级原语 `set_audio` 与**唯一写入者** `attach_audio` 的不对称
+#      （前者把三条参数格清零 = 如实未声明，后者逐字段等于交进来的那颗 HubAudio）；
+#      ★外加两格 `setshadow.*`：同一个函数按值收视图，**交局部变量落、交临时值/堆拷贝不落**
+#      （bug.md §268 实测的 BS 调用面事实，这条不对称必须由格子钉住而不是由读者记住）
+#   ⑧ 字幕轨：attach 的整份拷贝、别名视图指进本对象、几条拒档、替换不留残余
+#   ⑨ 同一条时间轴上的时刻取样：帧号 / cue 号 / 音频帧号在**同一个 t** 上各自给读数，
+#      其中 `audioframe.clampbig` 与 `audioframe.u64` 两格钉的是 I64 算术（在 I32 里绕回
+#      交回的是**看似合理**的帧号，而不是一个错）
+# @related: L4-domain/media/hub_video.bs, L4-domain/media/hub_image.bs, L4-domain/media/hub_audio.bs, L4-domain/media/hub_subtitle.bs
+# @ai_keywords: HubVideo, 视频, 帧, 时长, 容量, 音轨, 字幕轨, 门禁, video
+# @usage: bash tests/run.sh video
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const TO_UNITS: I32 = 204
+# 测试音轨：5.1 @ 48000 恰好**一秒** ⇒ 样本区 1,152,000 字节。取整秒的理由是 ⑩ 那几格
+# 要同时在「区间内」和「越轨尾钳到末帧」两侧取样，而 I32 绕回交回的 505 必须与真值 47999
+# 落在不同的数上（两边都不报错、不崩，只有格子分得出）。
+const VID_FRAMES: I32 = 48000
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    when rc != want:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, yes(rc == want)) as Ptr)
+    return
+
+# 造一段 2 帧 4×3 的 RGBA 片子，每帧时长 40000 µs（25 fps）
+fn mk_video() -> HubVideo:
+    let v: HubVideo = hub_video_create(4 as U32, 3 as U32, 2 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    hub_video_set_delay(v, 0 as U32, 40000 as U32)
+    hub_video_set_delay(v, 1 as U32, 40000 as U32)
+    return v
+
+fn main() -> I32:
+    # ================= ① 布局与堆拷贝往返 =================
+    u("video.size", HUB_VIDEO_SIZE, 368)
+    # 类型码必须是 core.bs:78 预留的那一个（120），且 hub_type_name 认得它
+    let v0: HubVideo = hub_video_create(4 as U32, 3 as U32, 2 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    hub_video_set_delay(v0, 1 as U32, 40000 as U32)
+    u("video.type", yes(v0.header.type == 120 as U16), 1)
+    u("video.typename", yes(hub_type_name(120 as U16) != null), 1)
+    u("video.valid", yes(hub_type_is_valid(120 as U16)), 1)
+    # 编解码器交回的是**堆上的一块 HUB_VIDEO_SIZE**（calloc+memcpy，与 gif/png 同一条路）。
+    # 这一格钉的是 SIZE 常数：它写小了就把 delays 的描述截掉，而 delays.data 照样是有效指针，
+    # 于是「解出来了、字段也对」而时长表在第 3 帧起是垃圾 —— 只有整块往返测得出来。
+    let hp: Ptr = hub_calloc(HUB_VIDEO_SIZE as U64, 1)
+    hub_memcpy(hp, v0 as Ptr, HUB_VIDEO_SIZE as U64)
+    let hv: HubVideo = *(hp as *HubVideo)
+    u("video.heap.width", hv.width as I32, 4)
+    u("video.heap.frames.len", hv.frames.len as I32, 96)
+    u("video.heap.delays.cap", hv.delays.cap as I32, 2)
+    u("video.heap.delays.data", yes(hv.delays.data != 0), 1)
+    u("video.heap.stride", hv.row_stride as I32, 16)
+    u("video.heap.loop", hv.loop_count as I32, -1)     # 0xFFFFFFFF 收窄到 I32 是 -1
+    u("video.heap.delay1", hub_video_delay(hv, 1 as U32) as I32, 40000)
+    u("video.heap.audio.len", hv.audio.len as I32, 0)
+    u("video.heap.audio.data", yes(hv.audio.data != 0), 0)   # 空轨：len=0，data 不必非空
+    u("video.heap.audio_start", hv.audio_start_us as I32, 0)
+    # ★本轮尺寸 236 → 368：下面这些格钉的是「整块往返之后**最后面**那两块切片还在不在」。
+    #   SIZE 写小了不会让任何一句编译报错，也不会让 frames/delays 读坏 —— 它只把尾巴上的
+    #   subs/sub_text 描述截成 calloc 的零，于是「一切正常，除了字幕凭空消失」。
+    #   这正是 §261 那条「只有整块往返测得出来」在新一格上的版本。
+    u("video.heap.audio_start64", yes(hv.audio_start_us == 0 as U64), 1)
+    u("video.heap.audio_rate", hv.audio_rate as I32, 0)
+    u("video.heap.audio_ch", hv.audio_channels as I32, 0)
+    u("video.heap.audio_layout", hv.audio_layout as I32, 0)
+    u("video.heap.sub_format", hv.sub_format as I32, 0)
+    u("video.heap.subs.step", hv.subs.elem_size as I32, 24)
+    u("video.heap.subs.cap", hv.subs.cap as I32, 0)
+    u("video.heap.subtext.step", hv.sub_text.elem_size as I32, 1)
+    u("video.heap.subtext.cap", hv.sub_text.cap as I32, 0)
+    u("video.heap.reserved3", hv.reserved3 as I32, 0)
+    u("video.heap.reserved9", hv.reserved9 as I32, 0)
+    # `data` 指针必须**原样**穿过整块往返：切片描述里的 cap/len 是元素数（`delays.cap=2`
+    # 那一格就是这条口径的读数），所以 SIZE 一旦写小，被截掉的是「指进地基的哪一格」，
+    # 读出来是个非空但**错**的指针 —— 比空指针坏得多，因为只有逐格比对才看得见。
+    u("video.heap.subs.data", yes(hv.subs.data == v0.subs.data), 1)
+    u("video.heap.subtext.data", yes(hv.sub_text.data == v0.sub_text.data), 1)
+    u("video.ok.heap", yes(hub_video_ok(hp)), 1)
+    u("video.ok.v0", yes(hub_video_ok(v0 as Ptr)), 1)
+    u("video.ok.null", yes(hub_video_ok(null)), 0)
+    u("video.subcount.empty", hub_video_sub_count(v0), 0)
+
+    # ================= ② 帧：像素面等距、读写、越界 =================
+    let v: HubVideo = mk_video()
+    u("video.fb", hub_video_frame_bytes(v), 48)
+    let f0: Ptr = hub_video_frame_ptr(v, 0 as U32)
+    let f1: Ptr = hub_video_frame_ptr(v, 1 as U32)
+    u("video.fptr.gap", yes(f1 == ptr_add(f0, 48)), 1)
+    u("video.fptr.oob", yes(hub_video_frame_ptr(v, 2 as U32) == 0), 1)
+    # 帧视图必须与视频共用同一块像素面（别名），且界封顶在这一帧内
+    let im0: HubImage = hub_video_frame(v, 0 as U32)
+    u("video.alias.data", yes(im0.pixels.data == f0), 1)
+    u("video.alias.len", im0.pixels.len as I32, 48)
+    u("video.alias.stride", im0.row_stride as I32, 16)
+    u("video.alias.oob", yes(hub_image_pixel(im0, 4 as U32, 3 as U32) == 0), 1)
+    # 写第 1 帧的第 (0,0) 像素，从视频侧读回来 —— 帧号进偏移的那一步在这里
+    let q: Ptr = hub_video_pixel(v, 1 as U32, 0 as U32, 0 as U32)
+    ptr_write_u8(q, 7 as U8)
+    ptr_write_u8(ptr_add(q, 1), 8 as U8)
+    ptr_write_u8(ptr_add(q, 2), 9 as U8)
+    ptr_write_u8(ptr_add(q, 3), 255 as U8)
+    let im1: HubImage = hub_video_frame(v, 1 as U32)
+    let c1: HubColor = hub_image_pixel_color(im1, 0 as U32, 0 as U32)
+    u("video.px.write", c1.r as I32, 7)
+    u("video.px.write.g", c1.g as I32, 8)
+    u("video.px.other", yes(hub_image_pixel_color(im0, 0 as U32, 0 as U32).r == 0 as U8), 1)
+
+    # ================= ③ 时长表 / 总时长 / 取帧 / 帧率 =================
+    u("video.delay.oob", hub_video_delay(v, 9 as U32) as I32, 0)
+    u("video.set.oob", hub_video_set_delay(v, 2 as U32, 1 as U32), -1)
+    u("video.set.ok", hub_video_set_delay(v, 1 as U32, 60000 as U32), 0)
+    u("video.delay.reread", hub_video_delay(v, 1 as U32) as I32, 60000)
+    u("video.dur", hub_video_duration_us(v) as I32, 100000)
+    # ★总时长必须算在 64 位里：两帧各写满 U32 上限，和是 8589934590。
+    #   在 I32 里它绕回 -2，在 U32 里钳成 4294967295 —— 两个都「看着像个数」。
+    #   这一格只有**打印不出来的那个数**能证伪，所以直接比对 U64 值。
+    let vb: HubVideo = hub_video_create(1 as U32, 1 as U32, 2 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    hub_video_set_delay(vb, 0 as U32, 4294967295 as U32)
+    hub_video_set_delay(vb, 1 as U32, 4294967295 as U32)
+    u("video.dur.u64", yes(hub_video_duration_us(vb) == (8589934590 as U64)), 1)
+    # 按播放时刻取帧：[0,40000)→0 · [40000,100000)→1 · 越完→末帧
+    u("video.at.0", hub_video_frame_at_us(v, 0 as U64) as I32, 0)
+    u("video.at.39999", hub_video_frame_at_us(v, 39999 as U64) as I32, 0)
+    u("video.at.40000", hub_video_frame_at_us(v, 40000 as U64) as I32, 1)
+    u("video.at.tail", hub_video_frame_at_us(v, 999999999 as U64) as I32, 1)
+    # 零时长（「尽快显示」）的片子：0 延时帧在时间轴上不占位，取样落在**末帧**。
+    # 这一格钉的是 hub_video.bs 里那条「按时刻取样取不到 0 延时帧」的说法本身 ——
+    # 说反了（恒回 0）与算错了（回越界号）都会让它红，而它是播放器会不会少画一帧的依据。
+    let vz: HubVideo = hub_video_create(1 as U32, 1 as U32, 3 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    u("video.at.asap", hub_video_frame_at_us(vz, 5000000 as U64) as I32, 2)
+    # 混档：[40ms, 0, 60ms] 的第 1 帧不占时刻 ⇒ t=40000 直接落到第 2 帧
+    let vm: HubVideo = hub_video_create(1 as U32, 1 as U32, 3 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    hub_video_set_delay(vm, 0 as U32, 40000 as U32)
+    hub_video_set_delay(vm, 1 as U32, 0 as U32)
+    hub_video_set_delay(vm, 2 as U32, 60000 as U32)
+    u("video.at.skip0", hub_video_frame_at_us(vm, 40000 as U64) as I32, 2)
+    u("video.at.dur0sum", hub_video_duration_us(vm) as I32, 100000)
+    u("video.fps.25", hub_video_us_per_frame(25, 1), 40000)
+    u("video.fps.ntsc", hub_video_us_per_frame(30000, 1001), 33367)
+    u("video.fps.zero", hub_video_us_per_frame(0, 1), -1)
+    u("video.fps.neg", hub_video_us_per_frame(-30, 1), -1)
+    u("video.fps.dneg", hub_video_us_per_frame(25, -1), -1)
+    u("video.fps.huge", hub_video_us_per_frame(1, 100000), -1)   # 100 秒/帧：越 U32 µs
+
+    # ================= ④ 容量判据：全部在分配之前 =================
+    u("video.cap.one", hub_video_plane_bytes(4, 3, 4, 8, 2) as I32, 96)
+    # 恰好等于上限 → 放行；再大一帧 → 拒。这一格钉的是「上限」而不是「上限+1」的边界。
+    # 2048×2048 RGBA = 16 MiB/帧，16 帧正好 256 MiB（每帧自己也在 64 MiB 之下）
+    u("video.cap.exact", hub_video_plane_bytes(2048, 2048, 4, 8, 16) as I32, 268435456)
+    u("video.cap.over", hub_video_plane_bytes(2048, 2048, 4, 8, 17) as I32, -1)
+    # 单帧先过 hub_image 那道 64 MiB：一面装得下与一帧装得下是两道独立判据
+    u("video.cap.frame", hub_video_plane_bytes(4096, 4096, 4, 8, 1) as I32, 67108864)
+    u("video.cap.frameover", hub_video_plane_bytes(8192, 8192, 4, 8, 1) as I32, -1)
+    # 1×1 的十万帧：字节数很小，拦住它的是**帧数上限**这一道（否则 delays 表先炸）
+    u("video.cap.nmax", hub_video_plane_bytes(1, 1, 4, 8, 65536) as I32, 262144)
+    u("video.cap.nover", hub_video_plane_bytes(1, 1, 4, 8, 65537) as I32, -1)
+    # §62 那一族的绕回档：`0x80000000` 收到 I32 是负数，必须在收窄之后仍被认出
+    u("video.cap.wrap", hub_video_plane_bytes(1, 1, 4, 8, -2147483648) as I32, -1)
+    u("video.cap.n0", hub_video_plane_bytes(4, 3, 4, 8, 0) as I32, 0)
+    u("video.cap.w0", hub_video_plane_bytes(0, 3, 4, 8, 2) as I32, -1)
+    u("video.cap.neg", hub_video_plane_bytes(-4, 3, 4, 8, 2) as I32, -1)
+
+    # ================= ⑤ 失败形状同型 =================
+    let bad: HubVideo = hub_video_create(4096 as U32, 4096 as U32, 17 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    u("video.bad.count", bad.frame_count as I32, 0)
+    u("video.bad.width", bad.width as I32, 0)
+    u("video.bad.stride", bad.row_stride as I32, 0)
+    u("video.bad.frames0", bad.frames.cap as I32, 0)
+    u("video.bad.delays0", bad.delays.cap as I32, 0)
+    u("video.bad.audio0", bad.audio.len as I32, 0)
+    u("video.bad.audiostart", bad.audio_start_us as I32, 0)
+    hub_video_free(bad)
+    # 零帧的输入与越上限的输入必须交回**同一张**空视频（字段全 0），否则
+    # 「用 frame_count 判成败」这句话在某一个档上是假的
+    let z: HubVideo = hub_video_create(4 as U32, 3 as U32, 0 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    u("video.zero.same", z.frame_count as I32, bad.frame_count as I32)
+    hub_video_free(z)
+
+    # ================= ⑥ 音频轨：字节级原语 / 拒档 / ★栈影子那两格 =================
+    let abuf: Ptr = ptr_calloc(8, 4)
+    u("video.setaudio.ok", hub_video_set_audio(v, 1234 as U64, abuf, 8), 0)
+    u("video.audio.len", hub_video_audio_len(v), 8)
+    u("video.audio.start", hub_video_audio_start_us(v) as I32, 1234 as I32)
+    u("video.setaudio.neg", hub_video_set_audio(v, 1234 as U64, abuf, -1), -1)
+    u("video.setaudio.over", hub_video_set_audio(v, 1234 as U64, abuf, 67108865), -1)
+    let az: HubVideo = hub_video_create(4 as U32, 3 as U32, 0 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    u("video.setaudio.empty", hub_video_set_audio(az, 1234 as U64, abuf, 8), -1)
+    hub_video_free(az)
+    # ★★字节级原语**不知道**采样率 / 声道数 / 布局，所以它把那三格清零（= 未声明）。
+    #   这不是丢了信息，是它唯一的诚实说法：从签名里就看不出几个声道，替它填「立体声」
+    #   就是把猜测写成事实（§262 loop_count、§264 layout 同族的第三次落地）。
+    u("video.setaudio.params.rate", hub_video_audio_rate(v) as I32, 0)
+    u("video.setaudio.params.ch", hub_video_audio_channels(v) as I32, 0)
+    u("video.setaudio.params.layout", hub_video_audio_layout(v) as I32, 0)
+    # 有样本、无采样率 ⇒ 时间轴上问不出帧号：**不猜**，如实回 -1
+    u("video.audioframe.norate", hub_video_audio_frame_at(v, 1234 as U64) as I32, -1)
+    # 声道数未声明 ⇒ `hub_video_audio()` 交出的 frame_count 也只能是 0（它从字节数算，
+    # 而字节 / (0×4) 这个除法本身就没有答案）。★这里**没有**第二个计数格子。
+    u("video.audio.frames.unknown", hub_video_audio(v).frame_count as I32, 0)
+
+    # ★两格钉住「按值收视图」这条**调用面**事实（bug.md §268 实测，不是推测）：
+    #   同一句 `v.audio = sl`，实参是**局部变量**就落得回调用方，是**从堆对象读出的那份
+    #   拷贝**就不落 —— 而两种写法都不报错。只钉一格就说不清这条原语能不能用；
+    #   两格一起，「谁会被改、谁不会被改」才是格子给的读数而不是读者的记性。
+    let cpv: HubVideo = (*(hp as *HubVideo))
+    u("video.setshadow.rc", hub_video_set_audio(cpv, 5 as U64, abuf, 8), 0)
+    u("video.setshadow.hit", cpv.audio.len as I32, 8)
+    u("video.setshadow.lost", (*(hp as *HubVideo)).audio.len as I32, 0)
+
+    # ================= ⑦ 循环三态 =================
+    # 默认是「格式里没说」，不是 1 也不是 0 —— 把缺省折成任何一个真数都是编造
+    u("video.loop.default", v0.loop_count as I32, -1)
+    let pp: Ptr = hub_calloc(HUB_VIDEO_SIZE as U64, 1)
+    hub_memcpy(pp, v0 as Ptr, HUB_VIDEO_SIZE as U64)
+    # 标量字段要落到对象上，必须走 `(p as X).字段 = 值`（hub.md:103：视图拷贝改的是栈影子）
+    (pp as HubVideo).loop_count = 0 as U32
+    u("video.loop.write", (*(pp as *HubVideo)).loop_count as I32, 0)
+    (pp as HubVideo).loop_count = 3 as U32
+    u("video.loop.n", (*(pp as *HubVideo)).loop_count as I32, 3)
+    hub_free(pp)
+
+    # ================= ⑧ 音轨的**唯一写入者**：attach_audio 逐字段等于交进来的那颗 =================
+    # 六声道、每声道给**互不相同**的常数值（同值巧合会让「哪一列是谁」失去分辨力 ——
+    # §261 那条「a24_mono 的率恰好 44100」就是先例）
+    let a51: HubAudio = hub_audio_empty_layout(48000, 6, VID_FRAMES, HUB_AUD_LAYOUT_SURROUND_51)
+    let wi: I32 = 0
+    loop:
+        when wi >= VID_FRAMES * 6:
+            break
+        hub_ptr_write_f32(hub_ptr_add(a51.samples.data, wi * 4), (((wi % 6) as F32) + 0.5) as F32)
+        wi = wi + 1
+    u("video.attach.ok", hub_video_attach_audio(hp, 1000000 as U64, a51), 0)
+    let h1: HubVideo = (*(hp as *HubVideo))
+    u("video.attach.len", h1.audio.len as I32, 1152000)
+    u("video.attach.rate", hub_video_audio_rate(h1) as I32, 48000)
+    u("video.attach.ch", hub_video_audio_channels(h1) as I32, 6)
+    u("video.attach.layout", hub_video_audio_layout(h1) as I32, HUB_AUD_LAYOUT_SURROUND_51 as I32)
+    u("video.attach.start", yes(h1.audio_start_us == 1000000 as U64), 1)
+    u("video.attach.step", h1.audio_channels as I32 * 4, 24)
+    # ★交回来的那颗是**别名视图**：样本区归视频所有，frame_count 从字节数算出来
+    let back: HubAudio = hub_video_audio(h1)
+    u("video.audio.frames", back.frame_count as I32, VID_FRAMES)
+    u("video.audio.rate", back.sample_rate as I32, 48000)
+    u("video.audio.layout", back.layout as I32, HUB_AUD_LAYOUT_SURROUND_51 as I32)
+    u("video.audio.alias", yes(back.samples.data == h1.audio.data), 1)
+    u("video.audio.ch0", yes(hub_audio_channel_at(back, 0, 0) == 0.5 as F32), 1)
+    u("video.audio.ch2", yes(hub_audio_channel_at(back, 0, 2) == 2.5 as F32), 1)
+    u("video.audio.ch5", yes(hub_audio_channel_at(back, 0, 5) == 5.5 as F32), 1)
+    u("video.audio.nextrow", yes(hub_audio_channel_at(back, 1, 0) == 0.5 as F32), 1)
+    u("video.audio.last", yes(hub_audio_channel_at(back, VID_FRAMES - 1, 3) == 3.5 as F32), 1)
+    # ★这一格钉的是「拷贝长度用的是**算出来的** need」而不是自述的 len：把两者写成同一个
+    #   数就看不出区别，所以这里让**源**比自述的长（frames 少报），交回来的必须是 frames 那么多
+    u("video.audio.ch3", yes(hub_audio_channel_at(back, 3, 1) == 1.5 as F32), 1)
+
+    # ---- 拒档：每一档都只可能被**一道**判据挡住（不留「两个守卫都能挡」的巧合格，§265 手法）
+    let z3: HubVideo = hub_video_create(4 as U32, 3 as U32, 0 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    u("video.attach.null", hub_video_attach_audio(null, 0 as U64, a51), -1)
+    u("video.attach.zeroframe", hub_video_attach_audio(z3 as Ptr, 0 as U64, a51), -1)
+    let foreign: Ptr = hub_calloc(1, HUB_IMAGE_SIZE as U64)
+    u("video.attach.foreign", hub_video_attach_audio(foreign, 0 as U64, a51), -2)
+    hub_free(foreign)
+    # 布局位数（2）与声道数（6）不符 ⇒ 拒：交错步长与「哪几列是谁」两处只能有一处是真的
+    let badlay: HubAudio = hub_audio_empty_layout(48000, 6, 4, HUB_AUD_LAYOUT_STEREO)
+    u("video.attach.maskmismatch", hub_video_attach_audio(hp, 0 as U64, badlay), -4)
+    let badch: HubAudio = hub_audio_empty_layout(48000, 65, 4, 0)
+    u("video.attach.chover", hub_video_attach_audio(hp, 0 as U64, badch), -3)
+    let noch: HubAudio = hub_audio_empty_layout(48000, 0, 4, 0)
+    u("video.attach.chzero", hub_video_attach_audio(hp, 0 as U64, noch), -3)
+    # 自述 frames×ch×4 超出样本区实际长度 ⇒ 拒（只信 frames 就是越界读的产地）
+    let shorth: HubAudio = hub_audio_empty_layout(48000, 6, 1000, HUB_AUD_LAYOUT_SURROUND_51)
+    let sht: HubSlice = shorth.samples
+    sht.len = 96 as U32
+    shorth.samples = sht
+    u("video.attach.srclen", hub_video_attach_audio(hp, 0 as U64, shorth), -3)
+    # 积越 64 MiB 政策：先判政策再判源长度，所以这一格落在 -5 而不是 -3
+    let huge: HubAudio = hub_audio_empty_layout(48000, 6, 4, HUB_AUD_LAYOUT_SURROUND_51)
+    huge.frame_count = 2796203 as U32
+    u("video.attach.overcap", hub_video_attach_audio(hp, 0 as U64, huge), -5)
+    # ★拒而不动：六道拒打完，hp 上那份 5.1 轨必须**一格都没变**
+    let h2: HubVideo = (*(hp as *HubVideo))
+    u("video.attach.reject.len", h2.audio.len as I32, 1152000)
+    u("video.attach.reject.rate", hub_video_audio_rate(h2) as I32, 48000)
+    u("video.attach.reject.ch", hub_video_audio_channels(h2) as I32, 6)
+    u("video.attach.reject.start", yes(h2.audio_start_us == 1000000 as U64), 1)
+
+    # ---- 替换：换一份立体声 22050 上来，五条读数必须**全部**跟着变（旧轨不留残余字段）
+    let st: HubAudio = hub_audio_empty_layout(22050, 2, 10, HUB_AUD_LAYOUT_STEREO)
+    u("video.replace.ok", hub_video_attach_audio(hp, 7 as U64, st), 0)
+    let h3: HubVideo = (*(hp as *HubVideo))
+    u("video.replace.len", h3.audio.len as I32, 80)
+    u("video.replace.rate", hub_video_audio_rate(h3) as I32, 22050)
+    u("video.replace.ch", hub_video_audio_channels(h3) as I32, 2)
+    u("video.replace.layout", hub_video_audio_layout(h3) as I32, HUB_AUD_LAYOUT_STEREO as I32)
+    u("video.replace.frames", hub_video_audio(h3).frame_count as I32, 10)
+    # ★★挂载时刻升 U64 的那一格：7,200,000,000 µs（两小时片长的一刻）**存不下 U32 µs**
+    #   （上限 4,294,967,295 ⇒ 绕回 2,905,032,704）。这一格只有「取回来还是不是它」能证伪，
+    #   而 `hub_format` 的 `%d` 是 32 位读数，所以比对必须写成 yes(值 == 常量 as U64)
+    #   —— 与 `video.dur.u64` / `sub.u64.*` 同一个形状（bug.md §262/§267）。
+    u("video.attach.u64", hub_video_attach_audio(hp, 7200000000 as U64, st), 0)
+    let h4: HubVideo = (*(hp as *HubVideo))
+    u("video.attach.u64.read", yes(h4.audio_start_us == 7200000000 as U64), 1)
+    u("video.attach.u64.lost", yes(h4.audio_start_us != 2905032704 as U64), 1)
+    # ★拷贝长度取**算出来的 need**、不取自述的 `samples.len`：源把 len 报得比
+    #   frames×ch×4 长时，交回来的必须正好是 need 字节。写成取 len 就是往一块 need 大小的
+    #   堆上多写 40 字节 —— 它只会写坏隔壁，本文件任何一格读数都看不出来，所以这一族
+    #   必须靠 cap 这一格钉住（§265「只信自述长度」在写侧的镜像）。
+    let longer: HubAudio = hub_audio_empty_layout(48000, 6, 8, HUB_AUD_LAYOUT_SURROUND_51)
+    let lg: HubSlice = longer.samples
+    lg.len = (8 * 6 * 4 + 40) as U32
+    longer.samples = lg
+    u("video.attach.neednotlen", hub_video_attach_audio(hp, 0 as U64, longer), 0)
+    let hl: HubVideo = (*(hp as *HubVideo))
+    u("video.attach.neednotlen.len", hl.audio.len as I32, 192)
+    u("video.attach.neednotlen.cap", hl.audio.cap as I32, 192)
+    u("video.attach.neednotlen.frames", hub_video_audio(hl).frame_count as I32, 8)
+    # 回到 5.1 轨、挂载于 1 s：⑩ 那条时间轴取样用它
+    u("video.attach.restore", hub_video_attach_audio(hp, 1000000 as U64, a51), 0)
+
+    # ================= ⑨ 字幕轨：整份拷贝 / 别名 / 替换不留残余 =================
+    let sub: Ptr = hub_subtitle_new(HUB_SUB_FMT_SRT, 4, 64)
+    hub_subtitle_append(sub, 1000000 as U64, 2000000 as U64, "ab" as Ptr, 2)
+    hub_subtitle_append(sub, 3000000 as U64, 4500000 as U64, "cd" as Ptr, 2)
+    let s1: HubSubtitle = (*(sub as *HubSubtitle))
+    u("video.sub.ok", hub_video_attach_subtitle(hp, s1), 0)
+    let h5: HubVideo = (*(hp as *HubVideo))
+    u("video.sub.count", hub_video_sub_count(h5), 2)
+    u("video.sub.format", hub_video_sub_format(h5), HUB_SUB_FMT_SRT)
+    u("video.sub.textlen", h5.sub_text.len as I32, 4)
+    u("video.sub.step", h5.subs.elem_size as I32, 24)
+    # ★别名视图：两块切片指进**视频自己的地基**，不是又一份副本
+    let alias: HubSubtitle = hub_video_subtitle(h5)
+    u("video.sub.alias.cues", yes(alias.cues.data == h5.subs.data), 1)
+    u("video.sub.alias.text", yes(alias.text.data == h5.sub_text.data), 1)
+    u("video.sub.alias.count", hub_subtitle_count(alias as Ptr), 2)
+    u("video.sub.alias.fmt", hub_subtitle_format(alias as Ptr), HUB_SUB_FMT_SRT)
+    u("video.sub.alias.start", yes(hub_subtitle_cue_start(alias as Ptr, 1) == 3000000 as U64), 1)
+    u("video.sub.alias.end", yes(hub_subtitle_cue_end(alias as Ptr, 1) == 4500000 as U64), 1)
+    u("video.sub.alias.off", hub_subtitle_cue_text_off(alias as Ptr, 1), 2)
+    let obuf: Ptr = hub_calloc(8, 1)
+    u("video.sub.alias.txtn", hub_subtitle_cue_text(alias as Ptr, 1, obuf, 8), 2)
+    u("video.sub.alias.b0", ptr_read_u8(obuf) as I32, 99)
+    u("video.sub.alias.b1", ptr_read_u8(hub_ptr_add(obuf, 1)) as I32, 100)
+    u("video.sub.alias.oob", hub_subtitle_cue_text(alias as Ptr, 2, obuf, 8), -1)
+    # ★证明交进来的是**拷贝**而不是别名：给源对象再加一条，视频那份必须还是 2 条。
+    #   （用「free 掉源再读」来证更危险也更容易假绿：glibc 不涂毒，悬垂指针常常还读得出旧字节）
+    hub_subtitle_append(sub, 5000000 as U64, 6000000 as U64, "ef" as Ptr, 2)
+    u("video.sub.src.grew", hub_subtitle_count(sub), 3)
+    let h6: HubVideo = (*(hp as *HubVideo))
+    u("video.sub.copy.stays", hub_video_sub_count(h6), 2)
+    u("video.sub.copy.textlen", h6.sub_text.len as I32, 4)
+    # 再 attach 一次：条数与文本长度必须**一起**换成新的（旧表不留残余）
+    let s2: HubSubtitle = (*(sub as *HubSubtitle))
+    u("video.sub.replace", hub_video_attach_subtitle(hp, s2), 0)
+    let h7: HubVideo = (*(hp as *HubVideo))
+    u("video.sub.replace.count", hub_video_sub_count(h7), 3)
+    u("video.sub.replace.textlen", h7.sub_text.len as I32, 6)
+    let alias3: HubSubtitle = hub_video_subtitle(h7)
+    u("video.sub.replace.third", yes(hub_subtitle_cue_start(alias3 as Ptr, 2) == 5000000 as U64), 1)
+    u("video.sub.replace.third.text", hub_subtitle_cue_text(alias3 as Ptr, 2, obuf, 8), 2)
+    u("video.sub.replace.third.b0", ptr_read_u8(obuf) as I32, 101)
+    hub_free(obuf)
+
+    # ---- 字幕拒档
+    u("video.sub.null", hub_video_attach_subtitle(null, s2), -1)
+    u("video.sub.zeroframe", hub_video_attach_subtitle(z3 as Ptr, s2), -1)
+    let foreign2: Ptr = hub_calloc(1, HUB_IMAGE_SIZE as U64)
+    u("video.sub.foreign", hub_video_attach_subtitle(foreign2, s2), -2)
+    hub_free(foreign2)
+    # 步长被外来写手改过 ⇒ 这颗字幕不再是 HubSubtitle
+    let tampered: HubSubtitle = (*(sub as *HubSubtitle))
+    tampered.cues.elem_size = 1 as U8
+    u("video.sub.stride", hub_video_attach_subtitle(hp, tampered), -3)
+    # 自述条数越政策 ⇒ 先判政策（真缓冲区只有 3 条，这一档拒的是「自述」而不是「实占」）
+    let liecount: HubSubtitle = (*(sub as *HubSubtitle))
+    liecount.cues.len = 70000 as U32
+    u("video.sub.cueover", hub_video_attach_subtitle(hp, liecount), -4)
+    let lietext: HubSubtitle = (*(sub as *HubSubtitle))
+    lietext.text.len = 9000000 as U32
+    u("video.sub.textover", hub_video_attach_subtitle(hp, lietext), -4)
+    # 空字幕是**正当状态**（一条 cue 也没有），不是缺陷：交回 0 条、格式照抄
+    let emptysub: Ptr = hub_subtitle_new(HUB_SUB_FMT_VTT, 2, 8)
+    let s0: HubSubtitle = (*(emptysub as *HubSubtitle))
+    u("video.sub.empty", hub_video_attach_subtitle(hp, s0), 0)
+    let h8: HubVideo = (*(hp as *HubVideo))
+    u("video.sub.empty.count", hub_video_sub_count(h8), 0)
+    u("video.sub.empty.format", hub_video_sub_format(h8), HUB_SUB_FMT_VTT)
+    # 回到两条 SRT：⑩ 的时间轴取样用它
+    let s3: HubSubtitle = (*(sub as *HubSubtitle))
+    u("video.sub.restore", hub_video_attach_subtitle(hp, s3), 0)
+    hub_subtitle_free(emptysub)
+
+    # ================= ⑨之二、空轨是**正当状态**，不是失败 =================
+    # 一个样本也没有、但采样率与布局说了 ⇒ 挂得上去、`audio.len` 为 0、问不出帧号。
+    # 「一条字幕也没有」「一个样本也没有」与「来源没说」是三件不同的事，各自有格；
+    # 把它们判成错就是把正当的空状态当缺陷（§262 三态那一族）。
+    let v9: HubVideo = hub_video_create(4 as U32, 3 as U32, 2 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    let hp9: Ptr = hub_calloc(1, HUB_VIDEO_SIZE as U64)
+    hub_memcpy(hp9, v9 as Ptr, HUB_VIDEO_SIZE as U64)
+    let empty_a: HubAudio = hub_audio_empty_layout(48000, 2, 0, HUB_AUD_LAYOUT_STEREO)
+    u("video.emptytrack.rc", hub_video_attach_audio(hp9, 0 as U64, empty_a), 0)
+    let h9: HubVideo = (*(hp9 as *HubVideo))
+    u("video.emptytrack.len", h9.audio.len as I32, 0)
+    u("video.emptytrack.rate", hub_video_audio_rate(h9) as I32, 48000)
+    u("video.emptytrack.ch", hub_video_audio_channels(h9) as I32, 2)
+    u("video.emptytrack.frames", hub_video_audio_frame_at(h9, 0 as U64) as I32, -1)
+    u("video.emptytrack.sub", hub_video_attach_subtitle(hp9, s0), 0)
+    u("video.emptytrack.subcount", hub_video_sub_count(h9), 0)
+    hub_video_free(h9)
+    hub_free(hp9)
+
+    # ================= ⑩ 同一条时间轴：帧号 / cue 号 / 音频帧号在同一个 t 上 =================
+    let hvs: HubVideo = (*(hp as *HubVideo))
+    # hp 那份是从 v0 整块拷贝来的，而 v0 只写了第 1 帧的延时（第 0 帧是 ASAP=0）。
+    # 0 延时帧在时间轴上**不占位**（本文件头注那条口径），所以取样前把两帧都写成 40000，
+    # 让 ⑩ 这几格落在一个「两帧各占一格」的干净时间轴上。
+    hub_video_set_delay(hvs, 0 as U32, 40000 as U32)
+    u("video.at.frame0", hub_video_frame_at_us(hvs, 0 as U64) as I32, 0)
+    u("video.at.frame.edge", hub_video_frame_at_us(hvs, 39999 as U64) as I32, 0)
+    u("video.at.frame1", hub_video_frame_at_us(hvs, 40000 as U64) as I32, 1)
+    u("video.at.frame.clamp", hub_video_frame_at_us(hvs, 1500000 as U64) as I32, 1)
+    # cue：口径**只有 hub_subtitle 那一处**（半开区间 `[start, end)`）
+    u("video.at.cue.before", hub_video_subtitle_at(hvs, 999999 as U64), -1)
+    u("video.at.cue.start", hub_video_subtitle_at(hvs, 1000000 as U64), 0)
+    u("video.at.cue.last", hub_video_subtitle_at(hvs, 1999999 as U64), 0)
+    u("video.at.cue.edge", hub_video_subtitle_at(hvs, 2000000 as U64), -1)
+    u("video.at.cue.start2", hub_video_subtitle_at(hvs, 3000000 as U64), 1)
+    u("video.at.cue.gap", hub_video_subtitle_at(hvs, 2500000 as U64), -1)
+    u("video.at.cue.third", hub_video_subtitle_at(hvs, 5500000 as U64), 2)
+    u("video.at.cue.tail", hub_video_subtitle_at(hvs, 9000000 as U64), -1)
+    # 音频帧号：轨头之前 -1 / 轨头 0 / 轨头 +1 s 是 48000 / 越过轨尾钳到末帧
+    u("video.af.before", hub_video_audio_frame_at(hvs, 999999 as U64) as I32, -1)
+    u("video.af.zero", hub_video_audio_frame_at(hvs, 1000000 as U64) as I32, 0)
+    u("video.af.1s", hub_video_audio_frame_at(hvs, 2000000 as U64) as I32, 47999)
+    u("video.af.half", hub_video_audio_frame_at(hvs, 1000521 as U64) as I32, 25)
+    u("video.af.clamp", hub_video_audio_frame_at(hvs, 3000000 as U64) as I32, 47999)
+    # ★★这两格钉的是「`rel × rate` 必须算在 64 位里」。t=101 s ⇒ rel=1e8 µs，
+    #   真值 4,800,000 帧早已越过末帧 ⇒ 该钳到 47999；而 I32 里 1e8×48000 = 4.8e9 绕回
+    #   成 505,032,704 ⇒ 加舍入后除出 **505**，一个落在区间内、**看上去完全合理**的错帧号。
+    #   这一族不会报错、不会崩，只会安静地取错样本 —— §262 `video.dur.u64` 的第二次落地。
+    u("video.af.i64", hub_video_audio_frame_at(hvs, 101000000 as U64) as I32, 47999)
+    u("video.af.u64", hub_video_audio_frame_at(hvs, 7201000000 as U64) as I32, 47999)
+    # 取样点上三件事同时问得出：第 1 帧（延时 40000 µs 的片子在 1.5 s 停在末帧）、
+    # cue 0（[1 s, 2 s)）、音频第 24000 帧（= 轨头起 0.5 s）
+    u("video.same.frame", hub_video_frame_at_us(hvs, 1500000 as U64) as I32, 1)
+    u("video.same.cue", hub_video_subtitle_at(hvs, 1500000 as U64), 0)
+    u("video.same.af", hub_video_audio_frame_at(hvs, 1500000 as U64) as I32, 24000)
+    u("video.same.sample", yes(hub_audio_channel_at(hub_video_audio(hvs), 24000, 4) == 4.5 as F32), 1)
+
+    # 覆盖守线：删掉任何一行断言，下一格就红
+    u("video.units", yes(units == TO_UNITS), 1)
+    when fails == 0:
+        hub_println("ALL OK" as Ptr)
+    else:
+        hub_println(hub_format("FAIL: %d mismatches" as Ptr, fails) as Ptr)
+    return fails

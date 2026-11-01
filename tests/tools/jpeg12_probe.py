@@ -194,7 +194,7 @@ def build_src():
     body = (BS_SRC.replace('@@DDIR@@', D).replace('@@NAMES@@', names)
             .replace('@@WID@@', wids).replace('@@HGT@@', hgts)
             .replace('@@COUNT@@', str(len(FIXTURES))))
-    with open(src, 'w') as f:
+    with open(src, 'w', newline='') as f:
         f.write(body)
     return src
 

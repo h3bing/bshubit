@@ -83,13 +83,13 @@ def run_gate():
     # 直接跑考卷而不是跑 run.sh：门禁脚本只打印一格摘要diff，红的是哪几格得从考卷自己的
     # 点名行里读（`... ok=0`）。M5 那一刀的症状是**转不完**，不是读数错 —— 超时也算抓住。
     try:
-        p = subprocess.run(GATE, capture_output=True, text=True, timeout=45)
+        p = subprocess.run(GATE, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45)
     except subprocess.TimeoutExpired:
         return 124, ["<超时：45 秒没跑完（游标不写回 = 每轮从头重扫）>"]
     got = p.stdout.splitlines()
     red = [l.strip() for l in got if " ok=0" in l]
     if not red:
-        gold = open(GOLD).read().splitlines()
+        gold = open(GOLD, encoding='utf-8').read().splitlines()
         for i, want in enumerate(gold):
             if i >= len(got):
                 red.append("<考卷少了一行: %s>" % want)

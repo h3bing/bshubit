@@ -23,6 +23,10 @@ FILES=(
     L5-pipe/net_pipe.bs
     L5-pipe/doc_pipe.bs
     tests/cases/static_table.bs
+    # 长字面量回归：AST dump 同样必须走完整串（str_val），
+    # 否则 C 侧停在 4095、BS 侧全文（bug.md §262）。
+    tests/cases/long_string.bs
+    plans/gap_todo.bs
 )
 
 pass=0; fail=0; total=0

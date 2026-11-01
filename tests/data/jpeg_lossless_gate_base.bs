@@ -1,0 +1,433 @@
+# ================================================================
+# @title: JPEG 无损（SOF3）解码 + 编码门禁
+# @layer: tests
+# @category: test
+# @description: bug.md §234。夹具 `ll_*.jpg` 由 **libjpeg-turbo 3.2.0**
+#   `cjpeg -lossless P[,Pt]` 生成，`.ref` 是同一版本的 `djpeg` 解回的裸像素
+#   （8-bit 一字节/样本；12/16-bit 小端 u16）。覆盖：
+#     · 预测器 1..7（首行/首列边界 + 重启区间首行的 1-D 规则）
+#     · 8 / 12 / 16-bit 与 precision 2 / 4（输出落 8-bit 或 16-bit）
+#     · RGB（APP14 transform=0，分量 ID R/G/B）与灰度
+#     · DRI/RSTn；点变换 Pt=2
+#     · 类别 16 的固定 +32768 特例（`ll_g16cat16`、`ll_c16cat16`）
+#   拒档：SOF7/11/13/15、precision 1、无损带子采样、4 分量无损。
+#   编码侧：本仓 `jpeg_encode_lossless` 往返（7 个预测器、灰度/RGB、
+#   8/12/16-bit、重启、Pt），并钉 SOF3 头/APP14/采样因子。
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_image.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/image/jpeg.bs"
+
+const D = "./tests/data/jpeg"
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+
+fn slurp(name: Ptr, lenout: Ptr) -> Ptr:
+    let p: Ptr = hub_format("%s/%s" as Ptr, D, name)
+    let n: I32 = hub_file_size(p) as I32
+    when n <= 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    let f: Ptr = hub_fopen(p as Ptr, "rb" as Ptr)
+    when f == 0:
+        ptr_free(buf)
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got)
+    return buf
+
+fn dec(name: Ptr) -> Ptr:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let b: Ptr = slurp(name, lc)
+    let img: Ptr = 0 as Ptr
+    when b != 0:
+        img = jpeg_decode(b, ptr_read_i32(lc))
+        ptr_free(b)
+    ptr_free(lc)
+    return img
+
+fn free_img(img: Ptr):
+    when img != 0:
+        hub_image_free(*(img as *HubImage))
+        hub_free(img)
+    return
+
+# `<name>.jpg` → `<name>.ref`（只换扩展名，不碰目录）
+fn refpath(name: Ptr) -> Ptr:
+    let p: Ptr = ptr_calloc(256, 1)
+    let q: Ptr = p
+    let s: Ptr = name
+    loop:
+        when hub_ptr_read_u8(s) == 0:
+            break
+        when hub_ptr_read_u8(s) == 46:
+            ptr_write_u8(q, 46 as U8)
+            ptr_write_u8(hub_ptr_add(q, 1), 114 as U8)
+            ptr_write_u8(hub_ptr_add(q, 2), 101 as U8)
+            ptr_write_u8(hub_ptr_add(q, 3), 102 as U8)
+            break
+        ptr_write_u8(q, hub_ptr_read_u8(s))
+        q = hub_ptr_add(q, 1)
+        s = hub_ptr_add(s, 1)
+    return p
+
+# 逐行按 row_stride 读，不能假设紧排；ref 是紧排的。
+fn maxdiff(im: HubImage, ref: Ptr, shift: I32) -> I32:
+    let bps: I32 = 1
+    when im.depth as I32 == 16:
+        bps = 2
+    let md: I32 = 0
+    let y: I32 = 0
+    loop:
+        when y >= im.height as I32:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= im.width as I32:
+                break
+            let c: I32 = 0
+            loop:
+                when c >= im.channels as I32:
+                    break
+                let ai: I32 = y * im.row_stride as I32 + (x * im.channels as I32 + c) * bps
+                let bi: I32 = (y * im.width as I32 + x) * im.channels as I32 + c
+                let a: I32 = 0
+                let b: I32 = 0
+                when bps == 2:
+                    a = hub_ptr_read_u16(hub_ptr_add(im.pixels.data, ai)) as I32
+                    b = hub_ptr_read_u16(hub_ptr_add(ref, bi * 2)) as I32
+                else:
+                    a = hub_ptr_read_u8(hub_ptr_add(im.pixels.data, ai)) as I32
+                    b = hub_ptr_read_u8(hub_ptr_add(ref, bi)) as I32
+                a = (a >> shift) << shift
+                b = (b >> shift) << shift
+                let d: I32 = a - b
+                when d < 0:
+                    d = -d
+                when d > md:
+                    md = d
+                c = c + 1
+            x = x + 1
+        y = y + 1
+    return md
+
+# 独立裁判档：cjpeg 产出、djpeg 出金标 ⇒ 必须 **md=0**。
+fn check_dec(name: Ptr, w: I32, h: I32, ch: I32, depth: I32, fmt: I32, shift: I32):
+    let img: Ptr = dec(name)
+    let tag: Ptr = hub_format("ll.dec.%s" as Ptr, name)
+    when img == 0:
+        u(tag, 0, 1)
+        ptr_free(tag)
+        return
+    let im: HubImage = *(img as *HubImage)
+    u(hub_format("%s.w" as Ptr, tag), im.width as I32, w)
+    u(hub_format("%s.h" as Ptr, tag), im.height as I32, h)
+    u(hub_format("%s.ch" as Ptr, tag), im.channels as I32, ch)
+    u(hub_format("%s.depth" as Ptr, tag), im.depth as I32, depth)
+    u(hub_format("%s.fmt" as Ptr, tag), im.format as I32, fmt)
+    let rp: Ptr = refpath(name)
+    let rl: Ptr = ptr_calloc(4, 1)
+    let ref: Ptr = slurp(rp, rl)
+    when ref == 0:
+        u(hub_format("%s.ref" as Ptr, tag), 0, 1)
+    else:
+        u(hub_format("%s.reflen" as Ptr, tag), ptr_read_i32(rl), w * h * ch * (depth / 8))
+        u(hub_format("%s.maxdiff" as Ptr, tag), maxdiff(im, ref, shift), 0)
+        ptr_free(ref)
+    ptr_free(rl)
+    ptr_free(rp)
+    ptr_free(tag)
+    free_img(img)
+    return
+
+fn check_rej(name: Ptr):
+    let img: Ptr = dec(name)
+    let tag: Ptr = hub_format("ll.rej.%s" as Ptr, name)
+    u(tag, yes(img == 0 as Ptr), 1)
+    free_img(img)
+    ptr_free(tag)
+    return
+
+# 从 SOF3 段里读：精度、Nf、各分量采样字节。返回 1 = 头形状对。
+fn sof3_ok(sl: HubSlice, prec: I32, nf: I32, rgb: I32) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32 == J_SOF3:
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32 != prec:
+                return 0
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 9)) as I32 != nf:
+                return 0
+            let k: I32 = 0
+            loop:
+                when k >= nf:
+                    break
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 10 + k * 3 + 1)) as I32 != 0x11:
+                    return 0
+                k = k + 1
+            when rgb == 1:
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 10)) as I32 != 82:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 13)) as I32 != 71:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 16)) as I32 != 66:
+                    return 0
+            return 1
+        i = i + 2 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+    return 0
+
+
+fn dri_ok(sl: HubSlice, want: I32) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == J_DRI:
+            let v: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 5)) as I32)
+            return yes(v == want)
+        i = i + 2 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+    return 0
+
+fn has_adobe0(sl: HubSlice) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == 0xEE:
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32 == 0x41:
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 15)) as I32 == 0:
+                    return 1
+            return 0
+        i = i + 2 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+    return 0
+
+# 编码往返：源图先由独立 cjpeg 夹具解出，再经本仓无损编码、本仓解码。
+# `shift` = 期望的 Pt 量（0 表示无损，逐样本必须相等）。
+fn check_rt(src: Ptr, pred: I32, prec: I32, pt: I32, dri: I32, shift: I32, tag: Ptr):
+    let img: Ptr = dec(src)
+    when img == 0:
+        u(tag, 0, 1)
+        return
+    let im: HubImage = *(img as *HubImage)
+    j_enc_ll_pred = pred
+    j_enc_ll_prec = prec
+    j_enc_ll_pt = pt
+    j_enc_dri = dri
+    let sl: HubSlice = jpeg_encode_lossless(im)
+    u(hub_format("%s.len" as Ptr, tag), yes((sl.len as I32) > 0), 1)
+    when sl.len == 0:
+        free_img(img)
+        return
+    let ch: I32 = im.channels as I32
+    let target_prec: I32 = prec
+    when target_prec == 0:
+        when im.depth as I32 == 16:
+            target_prec = 12
+        else:
+            target_prec = 8
+    u(hub_format("%s.sof3" as Ptr, tag), sof3_ok(sl, target_prec, ch, yes(ch == 3)), 1)
+    when ch == 3:
+        u(hub_format("%s.adobe0" as Ptr, tag), has_adobe0(sl), 1)
+    when dri > 0:
+        let want: I32 = (dri / im.width as I32) * im.width as I32
+        when want <= 0:
+            want = im.width as I32
+        u(hub_format("%s.dri" as Ptr, tag), dri_ok(sl, want), 1)
+    let img2: Ptr = jpeg_decode(sl.data, sl.len as I32)
+    u(hub_format("%s.rtnull" as Ptr, tag), yes(img2 != 0 as Ptr), 1)
+    when img2 != 0:
+        let im2: HubImage = *(img2 as *HubImage)
+        u(hub_format("%s.rtw" as Ptr, tag), im2.width as I32, im.width as I32)
+        u(hub_format("%s.rth" as Ptr, tag), im2.height as I32, im.height as I32)
+        u(hub_format("%s.rtch" as Ptr, tag), im2.channels as I32, im.channels as I32)
+        # 逐样本比较（源与解码；Pt>0 时按 `(x>>pt)<<pt` 比）
+        let md: I32 = 0
+        let bps: I32 = 1
+        when im.depth as I32 == 16:
+            bps = 2
+        let y: I32 = 0
+        loop:
+            when y >= im.height as I32:
+                break
+            let x: I32 = 0
+            loop:
+                when x >= im.width as I32:
+                    break
+                let c: I32 = 0
+                loop:
+                    when c >= im.channels as I32:
+                        break
+                    let i1: I32 = y * im.row_stride as I32 + (x * im.channels as I32 + c) * bps
+                    let i2: I32 = y * im2.row_stride as I32 + (x * im2.channels as I32 + c) * bps
+                    let a: I32 = 0
+                    let b: I32 = 0
+                    when bps == 2:
+                        a = hub_ptr_read_u16(hub_ptr_add(im.pixels.data, i1)) as I32
+                        b = hub_ptr_read_u16(hub_ptr_add(im2.pixels.data, i2)) as I32
+                    else:
+                        a = hub_ptr_read_u8(hub_ptr_add(im.pixels.data, i1)) as I32
+                        b = hub_ptr_read_u8(hub_ptr_add(im2.pixels.data, i2)) as I32
+                    a = (a >> shift) << shift
+                    let d: I32 = a - b
+                    when d < 0:
+                        d = -d
+                    when d > md:
+                        md = d
+                    c = c + 1
+                x = x + 1
+            y = y + 1
+        u(hub_format("%s.rtmaxdiff" as Ptr, tag), md, 0)
+        free_img(img2)
+    ptr_free(sl.data)
+    free_img(img)
+    return
+
+# 非法配置必须回空切片，而不是把样本静默截断后仍叫「无损」。
+fn check_bad_cfg(src: Ptr, prec: I32, pt: I32, tag: Ptr):
+    let img: Ptr = dec(src)
+    when img == 0:
+        u(tag, 0, 1)
+        return
+    let im: HubImage = *(img as *HubImage)
+    j_enc_ll_pred = 1
+    j_enc_ll_prec = prec
+    j_enc_ll_pt = pt
+    j_enc_dri = 0
+    let sl: HubSlice = jpeg_encode_lossless(im)
+    u(tag, yes((sl.len as I32) == 0), 1)
+    when sl.len > 0:
+        ptr_free(sl.data)
+    free_img(img)
+    return
+
+fn main() -> I32:
+    # ① 独立裁判：cjpeg -lossless 产出，djpeg 金标，必须逐样本相等
+    check_dec("ll_g8p1.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g8p2.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g8p3.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g8p4.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g8p5.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g8p6.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g8p7.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c8p1.jpg" as Ptr, 23, 19, 3, 8, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_c8p7r.jpg" as Ptr, 23, 19, 3, 8, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g12p1.jpg" as Ptr, 23, 19, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c12p1.jpg" as Ptr, 23, 19, 3, 16, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g16p1.jpg" as Ptr, 23, 19, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c16p1.jpg" as Ptr, 23, 19, 3, 16, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g4p1.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g2p1.jpg" as Ptr, 31, 17, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    # 精度 2..16 全档（每档一个预测器，P<=8 落 8-bit，P>8 落 16-bit）。
+    # 夹具仍由 cjpeg -lossless 产、djpeg 解回，逐样本必须相等。
+    check_dec("ll_g02p3.jpg" as Ptr, 11, 9, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g03p4.jpg" as Ptr, 11, 9, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g04p5.jpg" as Ptr, 11, 9, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g05p6.jpg" as Ptr, 11, 9, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g06p7.jpg" as Ptr, 11, 9, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g07p1.jpg" as Ptr, 11, 9, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g08p2.jpg" as Ptr, 11, 9, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g09p3.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g10p4.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g11p5.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g12p6.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g13p7.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g14p1.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g15p2.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_g16p3.jpg" as Ptr, 11, 9, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c03p5.jpg" as Ptr, 11, 9, 3, 8, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g12pt2.jpg" as Ptr, 23, 19, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    # 噪声/全量程：预测器 4/6/7、16-bit 大差分、重启
+    check_dec("ll_g8noise_p1.jpg" as Ptr, 31, 17, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c8noise_p7r.jpg" as Ptr, 31, 17, 3, 8, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g12noise_p4.jpg" as Ptr, 31, 17, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c12noise_p6.jpg" as Ptr, 31, 17, 3, 16, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g16noise_p1.jpg" as Ptr, 31, 17, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c16noise_p7r.jpg" as Ptr, 31, 17, 3, 16, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g12p7r.jpg" as Ptr, 31, 17, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    # 真重启（DRI=一行=23，19 行 ⇒ 18 个 RSTn）；cjpeg 的 `-restart N`
+    # 在无损档按 N×一行 MCU 计，故 `-restart 1` 才是每行一个。
+    check_dec("ll_g8rst_p1.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c8rst_p7.jpg" as Ptr, 23, 19, 3, 8, HUB_IMG_FMT_RGB, 0)
+    check_dec("ll_g12rst_p4.jpg" as Ptr, 23, 19, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c16rst_p7.jpg" as Ptr, 23, 19, 3, 16, HUB_IMG_FMT_RGB, 0)
+    # 类别 16 特例（固定 +32768）
+    check_dec("ll_g16cat16.jpg" as Ptr, 2, 2, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("ll_c16cat16.jpg" as Ptr, 2, 2, 3, 16, HUB_IMG_FMT_RGB, 0)
+
+    # ②b **外部裁判读本仓编码器**（bug.md §234）：`llenc_*.jpg` 由
+    #    `tests/probe/jpeg_ll_enc_dump.bs` 现编落盘，`.ref` 由 libjpeg-turbo
+    #    ≥3.0 的 `djpeg` 解回。这里解的是**入库字节** —— 若编码器写坏，
+    #    要么外部 djpeg 当场拒（重生成夹具时发现），要么 BS 解出来与真 IJG
+    #    分叉。覆盖灰度/RGB × 8/12/16-bit × 预测器 1/4/6/7 × 重启 × Pt=2。
+    check_dec("llenc_g8p1.jpg" as Ptr, 23, 19, 1, 8, HUB_IMG_FMT_GRAY, 0)
+    check_dec("llenc_c8p7.jpg" as Ptr, 23, 19, 3, 8, HUB_IMG_FMT_RGB, 0)
+    check_dec("llenc_g12p4.jpg" as Ptr, 23, 19, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("llenc_c12p6.jpg" as Ptr, 23, 19, 3, 16, HUB_IMG_FMT_RGB, 0)
+    check_dec("llenc_g16p1.jpg" as Ptr, 23, 19, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("llenc_c16p7.jpg" as Ptr, 23, 19, 3, 16, HUB_IMG_FMT_RGB, 0)
+    check_dec("llenc_g12pt2.jpg" as Ptr, 23, 19, 1, 16, HUB_IMG_FMT_GRAY, 0)
+    check_dec("llenc_c8rst.jpg" as Ptr, 23, 19, 3, 8, HUB_IMG_FMT_RGB, 0)
+
+    # ② 拒档：未实现的 SOF 族 / 非法精度 / 子采样 / 4 分量无损
+    check_rej("rej_ll_sof7.jpg" as Ptr)
+    check_rej("rej_ll_sof11.jpg" as Ptr)
+    check_rej("rej_ll_sof13.jpg" as Ptr)
+    check_rej("rej_ll_sof15.jpg" as Ptr)
+    check_rej("rej_ll_prec1.jpg" as Ptr)
+    check_rej("rej_ll_subsamp.jpg" as Ptr)
+    check_rej("rej_ll_4comp.jpg" as Ptr)
+    # 重启间隔必须是一行（宽）的整数倍：拿合法重启档把 DRI 23 改成 24。
+    check_rej("rej_ll_dri.jpg" as Ptr)
+
+    # ③ 编码往返：7 个预测器 + 灰度/RGB + 8/12/16-bit + 重启 + Pt
+    check_rt("ll_g8p1.jpg" as Ptr, 1, 8, 0, 0, 0, "ll.enc.g8p1" as Ptr)
+    check_rt("ll_g8p2.jpg" as Ptr, 2, 8, 0, 0, 0, "ll.enc.g8p2" as Ptr)
+    check_rt("ll_g8p3.jpg" as Ptr, 3, 8, 0, 0, 0, "ll.enc.g8p3" as Ptr)
+    check_rt("ll_g8p4.jpg" as Ptr, 4, 8, 0, 0, 0, "ll.enc.g8p4" as Ptr)
+    check_rt("ll_g8p5.jpg" as Ptr, 5, 8, 0, 0, 0, "ll.enc.g8p5" as Ptr)
+    check_rt("ll_g8p6.jpg" as Ptr, 6, 8, 0, 0, 0, "ll.enc.g8p6" as Ptr)
+    check_rt("ll_g8p7.jpg" as Ptr, 7, 8, 0, 0, 0, "ll.enc.g8p7" as Ptr)
+    check_rt("ll_c8p1.jpg" as Ptr, 1, 8, 0, 0, 0, "ll.enc.c8p1" as Ptr)
+    check_rt("ll_c8p7r.jpg" as Ptr, 7, 8, 0, 7, 0, "ll.enc.c8rst" as Ptr)
+    check_rt("ll_g12p1.jpg" as Ptr, 1, 12, 0, 0, 0, "ll.enc.g12" as Ptr)
+    check_rt("ll_c12p1.jpg" as Ptr, 1, 12, 0, 0, 0, "ll.enc.c12" as Ptr)
+    check_rt("ll_g16p1.jpg" as Ptr, 1, 16, 0, 0, 0, "ll.enc.g16" as Ptr)
+    check_rt("ll_c16p1.jpg" as Ptr, 1, 16, 0, 0, 0, "ll.enc.c16" as Ptr)
+    check_rt("ll_g16cat16.jpg" as Ptr, 1, 16, 0, 0, 0, "ll.enc.cat16" as Ptr)
+    check_rt("ll_g12p1.jpg" as Ptr, 1, 12, 2, 0, 2, "ll.enc.g12pt2" as Ptr)
+
+    # ④ 非法配置必须回空
+    check_bad_cfg("ll_g8p1.jpg" as Ptr, 1, 0, "ll.enc.badprec" as Ptr)
+    check_bad_cfg("ll_g8p1.jpg" as Ptr, 17, 0, "ll.enc.badprec2" as Ptr)
+    check_bad_cfg("ll_g8p1.jpg" as Ptr, 8, 8, "ll.enc.badpt" as Ptr)
+    check_bad_cfg("ll_g16p1.jpg" as Ptr, 4, 0, "ll.enc.badrange" as Ptr)
+
+    hub_println(hub_format("units=%d fails=%d" as Ptr, units, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0

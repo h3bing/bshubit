@@ -1,0 +1,453 @@
+# ================================================================
+# @title: HubBinary — 可执行/目标文件统一表示（公共层）
+# @layer: L4-domain/binary
+# @category: binary
+# @description: PE / ELF 等二进制可执行文件解析结果的统一 Hub 数据结构。
+#   本文件只放**格式无关**的部分：根对象 HubBinary、段/节/符号/导入/导出
+#   子对象、生命周期、安全读取与切片辅助。格式解析器分别落在 hub_elf.bs
+#   与 hub_pe.bs；统一探测与分派在 hub_binfmt.bs（避免循环 import）。
+#   所有容器字段统一用 L2 HubSlice（elem_size = 8，元素为堆上子对象指针），
+#   字符串为堆副本，由 hub_binary_free 统一释放。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_header.bs,
+#   L2-structure/hub_slice.bs, L4-domain/binary/hub_elf.bs,
+#   L4-domain/binary/hub_pe.bs, L4-domain/binary/hub_binfmt.bs
+# @ai_keywords: hub, binary, pe, elf, executable, section, segment, symbol, import, export, L4
+# @usage: b = hub_binfmt_parse(data, n)；b == 0 表示拒绝；用完 hub_binary_free(b)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+
+# ----------------------------------------------------------------
+# 一、格式 / 位宽 / 端序 / 文件种类
+# ----------------------------------------------------------------
+
+const HUB_BINFMT_UNKNOWN: U8 = 0   # 未识别
+const HUB_BINFMT_ELF: U8     = 1   # ELF32 / ELF64
+const HUB_BINFMT_PE: U8      = 2   # PE32 / PE32+
+const HUB_BINFMT_MACHO: U8   = 3   # Mach-O（预留；本版不解析）
+
+const HUB_BIN_BITS_32: U8 = 32     # 32 位
+const HUB_BIN_BITS_64: U8 = 64     # 64 位
+
+const HUB_BIN_LE: U8 = 1           # 小端
+const HUB_BIN_BE: U8 = 2           # 大端
+
+const HUB_BIN_KIND_UNKNOWN: U8 = 0 # 未知
+const HUB_BIN_KIND_EXEC: U8    = 1 # 可执行文件
+const HUB_BIN_KIND_SHARED: U8  = 2 # 共享对象 / PIE
+const HUB_BIN_KIND_REL: U8     = 3 # 可重定位目标文件
+const HUB_BIN_KIND_CORE: U8    = 4 # core dump
+const HUB_BIN_KIND_DLL: U8     = 5 # Windows DLL
+
+# ----------------------------------------------------------------
+# 二、错误码（只用于 last_error；解析失败仍统一返回 0）
+# ----------------------------------------------------------------
+
+const HUB_BIN_OK: I32          = 0    # 没有错
+const HUB_BIN_ERR_ARG: I32     = -1   # 空参数 / 负长度
+const HUB_BIN_ERR_MAGIC: I32   = -2   # 魔数不对
+const HUB_BIN_ERR_TRUNC: I32   = -3   # 文件被截断
+const HUB_BIN_ERR_RANGE: I32   = -4   # 偏移 / 长度越界
+const HUB_BIN_ERR_UNSUPPORTED: I32 = -5 # 未支持的格式变体
+const HUB_BIN_ERR_MEM: I32     = -6   # 分配失败
+const HUB_BIN_ERR_TABLE: I32   = -7   # 表项结构非法
+const HUB_BIN_ERR_LIMIT: I32   = -8   # 超过资源上限
+const HUB_BIN_ERR_NAME: I32    = -9   # 名称越界 / 非法
+const HUB_BIN_ERR_MISMATCH: I32 = -10 # 两处声明互相矛盾
+
+# ----------------------------------------------------------------
+# 三、资源上限（都是**政策**上限，防止畸形文件把门禁拖死）
+# ----------------------------------------------------------------
+
+const BIN_MAX_SECTIONS: I32 = 4096
+const BIN_MAX_SEGMENTS: I32 = 1024
+const BIN_MAX_SYMBOLS: I32  = 262144
+const BIN_MAX_IMPORTS: I32  = 65536
+const BIN_MAX_EXPORTS: I32  = 65536
+const BIN_MAX_NAME: I32     = 4096
+
+# ----------------------------------------------------------------
+# 四、布局（字段偏移显式声明，保证字节级确定性）
+# ----------------------------------------------------------------
+
+view HubBinary:
+    header:      HubHeader @ 0    # type = HUB_BINARY
+    format:      U8  @ 32         # HUB_BINFMT_*
+    bits:        U8  @ 33         # 32 / 64
+    endian:      U8  @ 34         # HUB_BIN_LE / HUB_BIN_BE
+    osabi:       U8  @ 35         # ELF EI_OSABI；PE 为 0
+    kind:        U8  @ 36         # HUB_BIN_KIND_*
+    subsystem:   U8  @ 37         # PE Subsystem；ELF 为 0
+    reserved0:   U16 @ 38         # 保留，必须为 0
+    machine:     U16 @ 40         # e_machine / COFF Machine
+    reserved1:   U16 @ 42         # 保留，必须为 0
+    reserved2:   U32 @ 44         # 保留，必须为 0
+    entry:       U64 @ 48         # 入口虚拟地址（PE = ImageBase + AddressOfEntryPoint）
+    image_base:  U64 @ 56         # 映像基址
+    image_size:  U64 @ 64         # 映像大小
+    header_size: U32 @ 72         # 文件头大小
+    flags:       U32 @ 76         # e_flags / COFF Characteristics
+    timestamp:   U64 @ 80         # PE TimeDateStamp；ELF 为 0
+    segments:    HubSlice @ 88    # HUB_BIN_SEGMENT*（ELF program header）
+    sections:    HubSlice @ 144   # HUB_BIN_SECTION*
+    symbols:     HubSlice @ 200   # HUB_BIN_SYMBOL*
+    imports:     HubSlice @ 256   # HUB_BIN_IMPORT*
+    exports:     HubSlice @ 312   # HUB_BIN_EXPORT*
+    last_error:  I32 @ 368        # HUB_BIN_ERR_*；成功 = 0
+    source_size: I32 @ 372        # 输入字节数
+
+const HUB_BINARY_SIZE = 376
+
+view HubBinSection:
+    header:   HubHeader @ 0       # type = HUB_BIN_SECTION
+    name:     Ptr @ 32            # 节名（堆副本）
+    type:     U32 @ 40            # ELF sh_type；PE 为 0
+    reserved: U32 @ 44            # 保留，必须为 0
+    flags:    U64 @ 48            # ELF sh_flags / PE Characteristics
+    addr:     U64 @ 56            # 虚拟地址（PE = ImageBase + VirtualAddress）
+    offset:   U64 @ 64            # 文件偏移
+    size:     U64 @ 72            # 文件内大小
+    mem_size: U64 @ 80            # 内存大小
+    link:     U32 @ 88            # ELF sh_link
+    info:     U32 @ 92            # ELF sh_info
+    align:    U64 @ 96            # ELF sh_addralign
+    entsize:  U64 @ 104           # ELF sh_entsize
+    index:    U32 @ 112           # 表内序号
+    reserved2: U32 @ 116          # 保留，必须为 0
+
+const HUB_BIN_SECTION_SIZE = 120
+
+view HubBinSegment:
+    header:   HubHeader @ 0       # type = HUB_BIN_SEGMENT
+    type:     U32 @ 32            # ELF p_type
+    flags:    U32 @ 36            # ELF p_flags
+    offset:   U64 @ 40            # 文件偏移
+    vaddr:    U64 @ 48            # 虚拟地址
+    paddr:    U64 @ 56            # 物理地址
+    filesz:   U64 @ 64            # 文件内大小
+    memsz:    U64 @ 72            # 内存大小
+    align:    U64 @ 80            # 对齐
+    index:    U32 @ 88            # 表内序号
+    reserved: U32 @ 92            # 保留，必须为 0
+
+const HUB_BIN_SEGMENT_SIZE = 96
+
+view HubBinSymbol:
+    header:   HubHeader @ 0       # type = HUB_BIN_SYMBOL
+    name:     Ptr @ 32            # 符号名（堆副本）
+    value:    U64 @ 40            # 值 / 地址
+    size:     U64 @ 48            # 大小
+    info:     U8  @ 56            # ELF st_info
+    other:    U8  @ 57            # ELF st_other
+    kind:     U8  @ 58            # 符号类型（ELF STT_*）
+    reserved: U8  @ 59            # 保留，必须为 0
+    shndx:    U32 @ 60            # 所属节索引；0 = 未定义
+    index:    U32 @ 64            # 符号表内序号
+    reserved2: U32 @ 68           # 保留，必须为 0
+
+const HUB_BIN_SYMBOL_SIZE = 72
+
+view HubBinImport:
+    header:     HubHeader @ 0     # type = HUB_BIN_IMPORT
+    module:     Ptr @ 32          # 来源模块名（堆副本）
+    name:       Ptr @ 40          # 导入符号名（按序号导入时为空串）
+    hint:       U16 @ 48          # PE hint
+    by_ordinal: U8  @ 50          # 1 = 按序号导入
+    reserved:   U8  @ 51          # 保留，必须为 0
+    ordinal:    U32 @ 52          # 序号
+    iat:        U64 @ 56          # IAT 虚拟地址
+    index:      U32 @ 64          # 导入项序号
+    reserved2:  U32 @ 68          # 保留，必须为 0
+
+const HUB_BIN_IMPORT_SIZE = 72
+
+view HubBinExport:
+    header:    HubHeader @ 0      # type = HUB_BIN_EXPORT
+    name:      Ptr @ 32           # 导出名（堆副本）
+    ordinal:   U32 @ 40           # 序号
+    reserved:  U32 @ 44           # 保留，必须为 0
+    rva:       U64 @ 48           # 相对虚拟地址
+    forwarder: Ptr @ 56           # 转发字符串；无转发为 0
+    index:     U32 @ 64           # 导出项序号
+    reserved2: U32 @ 68           # 保留，必须为 0
+
+const HUB_BIN_EXPORT_SIZE = 72
+
+# ----------------------------------------------------------------
+# 五、安全读取（调用前一律用 bin_has 验界）
+# ----------------------------------------------------------------
+
+# 判断 [off, off+len) 是否完整落在 n 字节输入内；用 I64 做和，避免 I32 绕回
+fn bin_has(data: Ptr, n: I32, off: I32, len: I32) -> Bool:
+    when data == 0:
+        return false
+    when n < 0 || off < 0 || len < 0:
+        return false
+    let end: I64 = (off as I64) + (len as I64)
+    return end <= (n as I64)
+
+# 读 U8（调用方已验界）
+fn bin_u8(data: Ptr, off: I32) -> U8:
+    return ptr_read_u8(ptr_add(data, off))
+
+# 读 U16：big = true 时按大端
+fn bin_u16(data: Ptr, off: I32, big: Bool) -> U16:
+    let a: U16 = bin_u8(data, off) as U16
+    let b: U16 = bin_u8(data, off + 1) as U16
+    when big:
+        return (a * 256 + b) as U16
+    return (b * 256 + a) as U16
+
+# 读 U32：big = true 时按大端
+fn bin_u32(data: Ptr, off: I32, big: Bool) -> U32:
+    let a: U32 = bin_u8(data, off) as U32
+    let b: U32 = bin_u8(data, off + 1) as U32
+    let c: U32 = bin_u8(data, off + 2) as U32
+    let d: U32 = bin_u8(data, off + 3) as U32
+    when big:
+        return (((a * 256 + b) * 256 + c) * 256 + d) as U32
+    return (((d * 256 + c) * 256 + b) * 256 + a) as U32
+
+# 读 U64：big = true 时按大端
+fn bin_u64(data: Ptr, off: I32, big: Bool) -> U64:
+    let hi: U64 = 0 as U64
+    let lo: U64 = 0 as U64
+    when big:
+        hi = (bin_u32(data, off, true) as U64)
+        lo = (bin_u32(data, off + 4, true) as U64)
+    else:
+        lo = (bin_u32(data, off, false) as U64)
+        hi = (bin_u32(data, off + 4, false) as U64)
+    return (hi << 32) | lo
+
+# 读 I32（按端序）
+fn bin_i32(data: Ptr, off: I32, big: Bool) -> I32:
+    return bin_u32(data, off, big) as I32
+
+# 把 data[off..] 的 NUL 结尾字符串复制到堆上；最多 maxlen 字节。
+# 越界返回 0；没有 NUL 时按已见长度复制并补 NUL（截断是显式的，不做越界读）。
+fn bin_dup_range(data: Ptr, n: I32, off: I32, maxlen: I32) -> Ptr:
+    when bin_has(data, n, off, 0) == false:
+        return 0 as Ptr
+    let avail: I32 = n - off
+    let lim: I32 = avail
+    when maxlen >= 0 && maxlen < lim:
+        lim = maxlen
+    let l: I32 = 0
+    loop:
+        when l >= lim:
+            break
+        when bin_u8(data, off + l) == 0 as U8:
+            break
+        l = l + 1
+    let out: Ptr = ptr_calloc((l + 1) as U64, 1)
+    when out == 0:
+        return 0 as Ptr
+    when l > 0:
+        ptr_memcpy(out, ptr_add(data, off), l as U64)
+    return out
+
+# 从字符串表基址 base（长度 blen）的 off 处复制字符串
+fn bin_str_at(base: Ptr, blen: I32, off: I32, maxlen: I32) -> Ptr:
+    when off < 0:
+        return 0 as Ptr
+    when off > blen:
+        return 0 as Ptr
+    return bin_dup_range(base, blen, off, maxlen)
+
+# 向指针切片追加一个堆对象（slice_push 按 elem_size 拷贝源值，故先放进 8 字节单元）
+fn bin_push_ptr(s: HubSlice, obj: Ptr) -> I32:
+    let cell: Ptr = ptr_calloc(8, 1)
+    when cell == 0:
+        return -1
+    ptr_write_ptr(cell, obj)
+    let rc: I32 = slice_push(s, cell)
+    ptr_free(cell)
+    return rc
+
+# 读取指针切片第 i 项；越界返回 0
+fn bin_slice_ptr(s: HubSlice, i: I32) -> Ptr:
+    return ptr_read_ptr(slice_get(s, i))
+
+# ----------------------------------------------------------------
+# 六、子对象构造（头部 type 恒由本层写入）
+# ----------------------------------------------------------------
+
+fn hub_bin_section_new() -> Ptr:
+    let o: Ptr = ptr_calloc(HUB_BIN_SECTION_SIZE as U64, 1)
+    when o == 0:
+        return 0 as Ptr
+    (o as HubBinSection).header = hub_header_create(HUB_BIN_SECTION as U16, HUB_BIN_SECTION_SIZE as U32)
+    return o
+
+fn hub_bin_segment_new() -> Ptr:
+    let o: Ptr = ptr_calloc(HUB_BIN_SEGMENT_SIZE as U64, 1)
+    when o == 0:
+        return 0 as Ptr
+    (o as HubBinSegment).header = hub_header_create(HUB_BIN_SEGMENT as U16, HUB_BIN_SEGMENT_SIZE as U32)
+    return o
+
+fn hub_bin_symbol_new() -> Ptr:
+    let o: Ptr = ptr_calloc(HUB_BIN_SYMBOL_SIZE as U64, 1)
+    when o == 0:
+        return 0 as Ptr
+    (o as HubBinSymbol).header = hub_header_create(HUB_BIN_SYMBOL as U16, HUB_BIN_SYMBOL_SIZE as U32)
+    return o
+
+fn hub_bin_import_new() -> Ptr:
+    let o: Ptr = ptr_calloc(HUB_BIN_IMPORT_SIZE as U64, 1)
+    when o == 0:
+        return 0 as Ptr
+    (o as HubBinImport).header = hub_header_create(HUB_BIN_IMPORT as U16, HUB_BIN_IMPORT_SIZE as U32)
+    return o
+
+fn hub_bin_export_new() -> Ptr:
+    let o: Ptr = ptr_calloc(HUB_BIN_EXPORT_SIZE as U64, 1)
+    when o == 0:
+        return 0 as Ptr
+    (o as HubBinExport).header = hub_header_create(HUB_BIN_EXPORT as U16, HUB_BIN_EXPORT_SIZE as U32)
+    return o
+
+# ----------------------------------------------------------------
+# 七、根对象生命周期
+# ----------------------------------------------------------------
+
+# 创建根对象：五个切片都先建成空切片，格式解析器再逐个追加
+fn hub_binary_new(fmt: U8, bits: U8, endian: U8) -> Ptr:
+    let b: Ptr = ptr_calloc(HUB_BINARY_SIZE as U64, 1)
+    when b == 0:
+        return 0 as Ptr
+    let v: HubBinary = *(b as *HubBinary)
+    v.header = hub_header_create(HUB_BINARY as U16, HUB_BINARY_SIZE as U32)
+    v.format = fmt
+    v.bits = bits
+    v.endian = endian
+    v.osabi = 0 as U8
+    v.kind = HUB_BIN_KIND_UNKNOWN
+    v.subsystem = 0 as U8
+    v.reserved0 = 0 as U16
+    v.machine = 0 as U16
+    v.reserved1 = 0 as U16
+    v.reserved2 = 0 as U32
+    v.entry = 0 as U64
+    v.image_base = 0 as U64
+    v.image_size = 0 as U64
+    v.header_size = 0 as U32
+    v.flags = 0 as U32
+    v.timestamp = 0 as U64
+    v.segments = slice_create(8 as U8, 0)
+    v.sections = slice_create(8 as U8, 0)
+    v.symbols = slice_create(8 as U8, 0)
+    v.imports = slice_create(8 as U8, 0)
+    v.exports = slice_create(8 as U8, 0)
+    v.last_error = HUB_BIN_OK
+    v.source_size = 0
+    *(b as *HubBinary) = v
+    return b
+
+fn hub_binary_add_segment(b: Ptr, o: Ptr) -> I32:
+    return bin_push_ptr((b as HubBinary).segments, o)
+
+fn hub_binary_add_section(b: Ptr, o: Ptr) -> I32:
+    return bin_push_ptr((b as HubBinary).sections, o)
+
+fn hub_binary_add_symbol(b: Ptr, o: Ptr) -> I32:
+    return bin_push_ptr((b as HubBinary).symbols, o)
+
+fn hub_binary_add_import(b: Ptr, o: Ptr) -> I32:
+    return bin_push_ptr((b as HubBinary).imports, o)
+
+fn hub_binary_add_export(b: Ptr, o: Ptr) -> I32:
+    return bin_push_ptr((b as HubBinary).exports, o)
+
+fn hub_binary_set_error(b: Ptr, code: I32):
+    when b == 0:
+        return
+    (b as HubBinary).last_error = code
+
+# 释放一个指针切片里的全部子对象；free_child 决定子对象内部字符串怎么还
+fn bin_free_ptr_slice(s: HubSlice, kind: U8):
+    let i: I32 = 0
+    loop:
+        when i >= s.len as I32:
+            break
+        let o: Ptr = bin_slice_ptr(s, i)
+        when o != 0:
+            when kind == HUB_BIN_SECTION as U8:
+                let nm: Ptr = (o as HubBinSection).name
+                when nm != 0:
+                    ptr_free(nm)
+            when kind == HUB_BIN_SYMBOL as U8:
+                let nm2: Ptr = (o as HubBinSymbol).name
+                when nm2 != 0:
+                    ptr_free(nm2)
+            when kind == HUB_BIN_IMPORT as U8:
+                let md: Ptr = (o as HubBinImport).module
+                when md != 0:
+                    ptr_free(md)
+                let nm3: Ptr = (o as HubBinImport).name
+                when nm3 != 0:
+                    ptr_free(nm3)
+            when kind == HUB_BIN_EXPORT as U8:
+                let nm4: Ptr = (o as HubBinExport).name
+                when nm4 != 0:
+                    ptr_free(nm4)
+                let fw: Ptr = (o as HubBinExport).forwarder
+                when fw != 0:
+                    ptr_free(fw)
+            ptr_free(o)
+        i = i + 1
+    slice_free(s)
+
+# 清空一个根字段：先释放元素，再把切片字段归零，避免重复释放
+fn hub_binary_drop_slice(b: Ptr, which: U8, kind: U8):
+    let s: HubSlice
+    when which == 0:
+        s = (b as HubBinary).segments
+    when which == 1:
+        s = (b as HubBinary).sections
+    when which == 2:
+        s = (b as HubBinary).symbols
+    when which == 3:
+        s = (b as HubBinary).imports
+    when which == 4:
+        s = (b as HubBinary).exports
+    bin_free_ptr_slice(s, kind)
+    s.data = 0 as Ptr
+    s.len = 0 as U32
+    s.cap = 0 as U32
+    when which == 0:
+        (b as HubBinary).segments = s
+    when which == 1:
+        (b as HubBinary).sections = s
+    when which == 2:
+        (b as HubBinary).symbols = s
+    when which == 3:
+        (b as HubBinary).imports = s
+    when which == 4:
+        (b as HubBinary).exports = s
+
+# 释放整棵 HubBinary；空指针幂等
+fn hub_binary_free(b: Ptr):
+    when b == 0:
+        return
+    hub_binary_drop_slice(b, 0 as U8, HUB_BIN_SEGMENT as U8)
+    hub_binary_drop_slice(b, 1 as U8, HUB_BIN_SECTION as U8)
+    hub_binary_drop_slice(b, 2 as U8, HUB_BIN_SYMBOL as U8)
+    hub_binary_drop_slice(b, 3 as U8, HUB_BIN_IMPORT as U8)
+    hub_binary_drop_slice(b, 4 as U8, HUB_BIN_EXPORT as U8)
+    ptr_free(b)
+
+# 根对象是否有效（只检查头部类型与大小，不做格式语义判断）
+fn hub_binary_ok(b: Ptr) -> Bool:
+    when b == 0:
+        return false
+    when (b as HubBinary).header.type != HUB_BINARY:
+        return false
+    when (b as HubBinary).header.size < HUB_BINARY_SIZE as U32:
+        return false
+    return true

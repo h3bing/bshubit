@@ -22,6 +22,15 @@ FILES=(
     L4-domain/network/hub_sse.bs
     L5-pipe/net_pipe.bs
     tests/cases/static_table.bs
+    # ★越界字面量语料（>4095 字节）：plans/gap_todo.bs 的 T-IMG-04 值本体
+    #   4802 / 22649 字节；tests/cases/long_string.bs 是定向回归（4094 个 'a' +
+    #   「中」+ TAIL = 4101 字节，旧上限会切进「中」的 UTF-8 序列）。
+    #   契约：两侧都打**完整**词素 —— C 侧 dump 走 Token.value.str_val（完整串；
+    #   lexeme 仍是 4096 的诊断副本），BS 侧 driver 运行时按需读全文
+    #   （lexcore.bs 的 LEX_CAP / buf_grow）。2026-10-28 对齐后本门禁全绿；
+    #   历史见 bug.md §259 / §261 / §262。
+    plans/gap_todo.bs
+    tests/cases/long_string.bs
 )
 
 pass=0; fail=0; total=0

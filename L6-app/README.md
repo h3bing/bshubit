@@ -36,9 +36,9 @@ AI  范式    人 ──发起──▶ agent ──读写──▶ Hub ──�
 
 | 子系统 | 目录 | 类型段位 | 形状权威 | 状态 |
 |--------|------|----------|----------|------|
-| 智能体 | `L6-app/agent/` | 1200 ～ 1240 | [`agent/README.md`](agent/README.md) | **已落地**（含 §十三 A2UI 投影契约，未落地） |
+| 智能体 | `L6-app/agent/` | 1200 ～ 1240 | [`agent/README.md`](agent/README.md) | **已落地**（§十三 A2UI 投影契约**也已落地**：`agent_show` 在 `agent_verbs.bs:115`、`agent_progress` 在 `ui_stream.bs:184`，渲染管道目标 `"a2ui"` 在册于 `render_pipe.bs:484`；门禁 `agent_ui_show` / `agent_ui_stream` / `agent_ui_tpl` / `agent_ui_event` 四道。★此前本行写「未落地」，是 §118 那一族：契约、实现、门禁三件都在，只有清单没跟上，2026-10-31 改正） |
 | 编译器 | `L6-app/compiler/` | 1100 ～ 1130 | 各 `.bs` 文件头 + `README.md` §六 | **已落地**（bshost / bslsp） |
-| 界面壳 | `L6-app/gui/` | 1300 ～ 1320 | [`gui/README.md`](gui/README.md) | 窗口 + 无头客户端已落地；窗口系统/事件循环待落地 |
+| 界面壳 | `L6-app/gui/` | 1300 ～ 1320 | [`gui/README.md`](gui/README.md) | 无头客户端 `bs_client.bs` + 窗口形状 `gui_window.bs` 已落地；★**真窗口系统后端 / 事件循环**待落地（`core.bs` 的 13xx 只登记到 `HUB_GUI_EVENTQ=1303`） |
 
 注意两处易混：
 
@@ -57,7 +57,7 @@ AI  范式    人 ──发起──▶ agent ──读写──▶ Hub ──�
 | `agent_edit(model, handle, text)` | IR 原语（自动记编辑日志） | 已落地 |
 | `agent_render(model, target, out)` | 渲染管道出 | 已落地 |
 | `agent_send_model(model, proto, conn)` | json 编码 → 网络管道出 | 已落地 |
-| `agent_show(...)` / `agent_progress(...)` | 渲染管道 target `"a2ui"` → UI 树帧下发 | 契约已定（`agent/README.md` §十三），未落地 |
+| `agent_show(...)` / `agent_progress(...)` | 渲染管道 target `"a2ui"` → UI 树帧下发 | **已落地**（`agent_verbs.bs:115` / `ui_stream.bs:184`；管道目标注册在 `render_pipe.bs:462`+`:484`；契约见 `agent/README.md` §十三；门禁 `agent_ui_show` / `agent_ui_stream` / `agent_ui_tpl` / `agent_ui_event`。★此前写「未落地」，2026-10-31 实测改正） |
 
 内部四条纪律，每条都有门禁对号：
 
@@ -142,6 +142,6 @@ GUI 侧的两条（新控件、新平台后端）本表**不重复**：它们的
 
 - **扫描范围**：`tests/scan.sh` 的目录含 `L6-app`（旧名 `agent` 已不存在，那一度是脱扫缺口），但 `L5-pipe` 不在其内；本层任何改动仍要逐文件 `bin/bshost --check` 全绿（`bscc --check --quiet` 为差分基准，两者 stderr 逐字节一致），并跑 `bash tests/run.sh`。
 - **门禁必须断网可重放**：联机路径（LLM 传输、TLS）单列于 `run.sh` 之外，见总纲 §十。
-- **磁盘只有一份**：agent 状态在 `.agent/**`（可重建资产不进红线、不做备份），GUI 侧**不持有任何用户数据**（只有 `resource/` + `themes/` + `config/gui.json` 三类只读素材）。
+- **磁盘只有一份**：agent 状态在 `.agent/**`（可重建资产不进红线、不做备份），GUI 侧**不持有任何用户数据**（只有仓库根的 `resource/` 一类只读素材：`resource/icons.json`、`resource/icons.png`、`resource/LXGWWenKai-Regular.ttf`、`resource/OFL.txt`、`resource/themes/light.json`。★此前那句并列的 `config/gui.json` **在仓里不存在**（2026-10-31 实测 `find . -name gui.json` = 0），主题的实际装载路径写死在 `bs_client.bs:46` 的 `CL_THEME_DEF = "resource/themes/light.json"`）。
 - **后一阶段发现前一阶段的缺陷：回到那一层修复**，不许在下游打补丁——排版缺口回 L4 font 域（`gui/README.md` §十），不在壳里自建。
-- 全库门禁基线：**PASS=83 FAIL=0**（见总纲 §十）。
+- 全库门禁基线：**PASS=235 FAIL=1 SKIPPED=33（探针/活服务 33，欠金标 0）**（2026-10-31 实测 `bash tests/run.sh > log 2>&1; echo rc=$?` → `rc=1`；范围 243 案 + 25 单元件 + 1 份计划档 = **269 件**，减去 33 跳过 = 236 = 235 绿 + 1 红。唯一一条红是图像域**既存**的 `apng` SIGSEGV `exit 139`；`long_string` 那格**已补上金标**（`tests/expected/long_string.out` 在册），故「欠金标」归零。★此前本行写 **PASS=83 FAIL=0** —— 那是好几周前的读数，且**没有标注日期**，读者无法判断它是历史还是现状；★本行一度按 §282 的记述写过 **241**，两次落盘的全量跑都是 **235**，241 凑不回 269 件这个范围，改正见总纲 README 顶部「离线门禁」那一行与 bug.md §283。本仓口径是**每个读数带自己的实测日期、且带复算命令**，见总纲 README §十）。

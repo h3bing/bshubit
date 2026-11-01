@@ -1,0 +1,401 @@
+# ================================================================
+# @title: WAV 编解码 —— RIFF/WAVE PCM 量化与往返门禁
+# @layer: tests
+# @category: test
+# @description: 验证 HubAudio 统一内部表示与 WAV 编解码器的往返正确性。
+#   ① 生成斜坡 f32 PCM → wav_encode → wav_decode → 逐样本整数读数比对
+#   ② 拒档：空指针/超短输入 → 回空指针
+#   ③ **逐样本量化真值**：十二档手推表（期望值由「×32768 四舍五入 + 满幅钳位」这条
+#      口径独立推出，不是从被测程序的输出反推）
+#   ④ **跨 codec 一致**：同一段 HubAudio 交给 wav_encode 与 aiff_encode，各自解回后
+#      逐样本必须落到同一个刻度 —— 两支编码器对同一颗 IR 不许给出两个答案。
+#      ★这一族换形的起因（gap_todo T-AUD-Q1）：往返判据原先用 f32 容差，
+#      偏 1/32768 落在容差内 ⇒ 全绿，「两支 codec 各说各话」这件事**没有任何判线在看**。
+# @related: L4-domain/media/hub_audio.bs, L4-domain/codec/audio/wav.bs, L4-domain/codec/audio/aiff.bs
+# @ai_keywords: WAV, RIFF, PCM, audio, f32, codec, 量化, 门禁, 跨编码器一致
+# @usage: bash tests/run.sh audio
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/codec/codec_registry.bs"
+import "L4-domain/codec/audio/wav.bs"
+import "L4-domain/codec/audio/aiff.bs"
+
+const TO_UNITS: I32 = 85
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    when rc != want:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, yes(rc == want)) as Ptr)
+    return
+
+# 门禁自己的读数器：解码侧写的就是 `sv / 32768`，这里乘回去取整数刻度。
+# ★它**不是**量化公式的复刻 —— 真值由下面每格的字面 want 给出，这一句只负责
+#   「把一份 f32 样本读成可以逐格对字面数的整数」。sv/32768 在 f32 里是**精确**的
+#   （分母是 2 的幂、|sv| ≤ 2^15），所以乘回来没有舍入，截断即读数。
+fn s16_of(a: HubAudio, j: I32) -> I32:
+    when a.samples.data == null:
+        return -1
+    let v: F32 = hub_ptr_read_f32(hub_ptr_add(a.samples.data, j * 4))
+    return (v * 32768.0) as I32
+
+# ★f32 的**位型**读数（逐字节拼小端）—— 下混那几格要判的是「别人算出来的那一个 f32
+#   与我算的是不是同一份字节」，容差做不到这件事，乘回整数也会把两个不同的 f32 撞成
+#   同一个整数。拼字节不做任何浮点运算，所以它是最硬的一把尺（bug.md §263）。
+fn f32_bits(a: HubAudio, j: I32) -> I32:
+    when a.samples.data == null:
+        return -1
+    let p: Ptr = hub_ptr_add(a.samples.data, j * 4)
+    let b0: I32 = ptr_read_u8(p) as I32
+    let b1: I32 = ptr_read_u8(hub_ptr_add(p, 1)) as I32
+    let b2: I32 = ptr_read_u8(hub_ptr_add(p, 2)) as I32
+    let b3: I32 = ptr_read_u8(hub_ptr_add(p, 3)) as I32
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+
+# ★读数器一律带**空样本区守卫**：一份被拒的 HubAudio 其 `samples.data` 是 null
+#   （`hub_audio_reject` 走 frames=0 的分配，而 calloc(0,n) 回 null）。不守就是
+#   「注入把对象打成拒形 ⇒ 门禁自己段错误」—— 崩溃不指名是哪一格，判线全丢。
+fn byte_of(a: HubAudio, j: I32) -> I32:
+    when a.samples.data == null:
+        return -1
+    return ptr_read_u8(hub_ptr_add(a.samples.data, j)) as I32
+
+# ★把解码回来的 `Ptr` 换成视图读数是**先判空后用**的那一步：`null as HubAudio` 是一次
+#   120 字的空指针读 ⇒ 段错误。判空本身由 `wav.dec.ptr` 那格承重，这里只是不让一次
+#   拒档把后面几十格一起带走（崩溃不指名，判线全丢）。回一份「率 0 / 无样本区」的
+#   空对象，后面每格都会如实红。
+fn aud_of(p: Ptr) -> HubAudio:
+    when p == null:
+        return hub_audio_empty(0, 0, 0)
+    return p as HubAudio
+
+# 十二档手挑输入：每一档都有独门职责（同值档刻意留在表里，见 ③ 的注释）
+fn qv(i: I32) -> F32:
+    when i == 0:
+        return 0.0 as F32
+    when i == 1:
+        return 0.01 as F32
+    when i == 2:
+        return 0.03 as F32
+    when i == 3:
+        return 0.5 as F32
+    when i == 4:
+        return 0.25 as F32
+    when i == 5:
+        return 0.75 as F32
+    when i == 6:
+        return 1.0 as F32
+    when i == 7:
+        return (0.0 - 0.01) as F32
+    when i == 8:
+        return (0.0 - 0.5) as F32
+    when i == 9:
+        return (0.0 - 1.0) as F32
+    when i == 10:
+        return 0.33333334 as F32
+    return 0.99999 as F32
+
+fn main() -> I32:
+    # ① WAV 往返：生成斜坡 → encode → decode → 逐样本整数读数
+    const SR: I32 = 44100
+    const FRAMES: I32 = 100
+    const CH: I32 = 1
+    let src: HubAudio = hub_audio_empty(SR, CH, FRAMES)
+    let i: I32 = 0
+    loop:
+        when i >= FRAMES:
+            break
+        let sample: F32 = (((i % 100) as F32) / 100.0) as F32
+        hub_ptr_write_f32(hub_ptr_add(src.samples.data, i * 4), sample)
+        i = i + 1
+    # 编码为 16-bit PCM WAV
+    let enc: HubSlice = wav_encode(src)
+    u("wav.enc.len", yes(enc.len > 44), 1)
+    # 解码回 HubAudio
+    let dec_ptr: Ptr = wav_decode(enc.data, enc.len as I32)
+    u("wav.dec.ptr", yes(dec_ptr != null), 1)
+    let dec: HubAudio = aud_of(dec_ptr)
+    u("wav.dec.sr", yes(dec.sample_rate == SR as U32), 1)
+    u("wav.dec.ch", yes(dec.channels == CH as U8), 1)
+    u("wav.dec.frames", yes(dec.frame_count == FRAMES as U32), 1)
+    # 往返自洽不变量：把解回来的音频再编一次，必须与第一次**逐字节相同**。
+    # 舍入方向若不确定（同值两档之间来回），这一格会留下两份不同的字节。
+    let enc2: HubSlice = wav_encode(dec)
+    let rediff: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= enc.len as I32 || k >= enc2.len as I32:
+            break
+        when ptr_read_u8(hub_ptr_add(enc.data, k)) != ptr_read_u8(hub_ptr_add(enc2.data, k)):
+            rediff = rediff + 1
+        k = k + 1
+    when enc.len != enc2.len:
+        rediff = rediff + 1
+    u("wav.rt.fixed", rediff, 0)
+    # ② 拒档
+    u("wav.rej.null", yes(wav_decode(null, 10) == null), 1)
+    u("wav.rej.short", yes(wav_decode(enc.data, 10) == null), 1)
+
+    # ③ 逐样本量化真值（十二档手推表）
+    #   want 独立推自「×32768 后四舍五入，越界夹到满幅」：
+    #     0.01 → 327.68 → 328        （旧公式 ×32767 截断给 327）
+    #     -0.01 → -327.68 → -328     （截断是**向零**取整 ⇒ 负数还多 1）
+    #     0.33333334 → 10922.67 → 10923
+    #     1.0 → 32768 → 夹成 32767   满幅这一档钉的是「夹」那条腿
+    #   ★0.03 那一档新旧公式**同给 983**：一个格都不差的表里留一档谁都对，
+    #     才看得出「这一格不发言」（同值巧合是分辨力的边界，bug.md §261 同族）。
+    let qsrc: HubAudio = hub_audio_empty(SR, CH, 12)
+    let q: I32 = 0
+    loop:
+        when q >= 12:
+            break
+        hub_ptr_write_f32(hub_ptr_add(qsrc.samples.data, q * 4), qv(q))
+        q = q + 1
+    let qenc: HubSlice = wav_encode(qsrc)
+    let qdec_ptr: Ptr = wav_decode(qenc.data, qenc.len as I32)
+    u("wav.q.dec", yes(qdec_ptr != null), 1)
+    let qdec: HubAudio = aud_of(qdec_ptr)
+    u("wav.q.zero", s16_of(qdec, 0), 0)
+    u("wav.q.pos1", s16_of(qdec, 1), 328)
+    u("wav.q.same", s16_of(qdec, 2), 983)
+    u("wav.q.half", s16_of(qdec, 3), 16384)
+    u("wav.q.quart", s16_of(qdec, 4), 8192)
+    u("wav.q.t3q4", s16_of(qdec, 5), 24576)
+    u("wav.q.full", s16_of(qdec, 6), 32767)
+    u("wav.q.neg1", s16_of(qdec, 7), 0 - 328)
+    u("wav.q.nhalf", s16_of(qdec, 8), 0 - 16384)
+    u("wav.q.nfull", s16_of(qdec, 9), 0 - 32768)
+    u("wav.q.third", s16_of(qdec, 10), 10923)
+    u("wav.q.near", s16_of(qdec, 11), 32767)
+
+    # ④ 跨 codec 一致：同一段音频，wav 与 aiff 两支编码器解回来必须逐样本同值
+    let wenc: HubSlice = wav_encode(qsrc)
+    let aenc: HubSlice = aiff_encode(qsrc)
+    let wptr: Ptr = wav_decode(wenc.data, wenc.len as I32)
+    let aptr: Ptr = aiff_decode(aenc.data, aenc.len as I32)
+    u("wav.x.wdec", yes(wptr != null), 1)
+    u("wav.x.adec", yes(aptr != null), 1)
+    let wback: HubAudio = aud_of(wptr)
+    let aback: HubAudio = aud_of(aptr)
+    let xdiff: I32 = 0
+    let m: I32 = 0
+    loop:
+        when m >= 12:
+            break
+        when s16_of(wback, m) != s16_of(aback, m):
+            xdiff = xdiff + 1
+        m = m + 1
+    u("wav.x.cells", xdiff, 0)
+
+    # ============================================================
+    # ⑤ 声道布局（IR 层）：纯函数 + 构造层是否真把 layout 传下去
+    # ============================================================
+    u("lay.51.bits", hub_audio_layout_channels(HUB_AUD_LAYOUT_SURROUND_51), 6)
+    u("lay.71.bits", hub_audio_layout_channels(HUB_AUD_LAYOUT_SURROUND_71), 8)
+    u("lay.mono.bits", hub_audio_layout_channels(HUB_AUD_LAYOUT_MONO), 1)
+    # ★同值巧合那一档：5.1 与「FL FR FC LFE BL BR」手搭的掩码必须给同一个位数，
+    #   而 7.1 = 5.1 + FLC + BRC ⇒ 位序不同、位数不同 —— 分开两格才分得出谁在起作用
+    u("lay.hand.bits", hub_audio_layout_channels(HUB_AUD_CH_FL | HUB_AUD_CH_FR | HUB_AUD_CH_FC | HUB_AUD_CH_LFE | HUB_AUD_CH_BL | HUB_AUD_CH_BR), 6)
+    u("lay.def.6", yes(hub_audio_layout_default(6) == HUB_AUD_LAYOUT_SURROUND_51), 1)
+    u("lay.def.3", yes(hub_audio_layout_default(3) == HUB_AUDIO_LAYOUT_UNDECLARED), 1)
+    u("lay.ok.match", yes(hub_audio_layout_ok(6, HUB_AUD_LAYOUT_SURROUND_51)), 1)
+    # 半张表（声明了 6 位却只有 5 列）不合法 —— 这正是「不猜」的那条腿
+    u("lay.ok.half", yes(hub_audio_layout_ok(5, HUB_AUD_LAYOUT_SURROUND_51)), 0)
+    u("lay.ok.und", yes(hub_audio_layout_ok(6, HUB_AUDIO_LAYOUT_UNDECLARED)), 1)
+    u("lay.ok.resv", yes(hub_audio_layout_ok(1, 65536)), 0)
+    u("lay.ok.maxch", yes(hub_audio_layout_ok(65, HUB_AUD_LAYOUT_MONO)), 0)
+    u("lay.name.51", yes(hub_str_eq(hub_audio_layout_name(HUB_AUD_LAYOUT_SURROUND_51), "5.1" as Ptr)), 1)
+    u("lay.name.und", yes(hub_str_eq(hub_audio_layout_name(HUB_AUDIO_LAYOUT_UNDECLARED), "undeclared" as Ptr)), 1)
+    # 位序 = 掩码位号升序：STEREO 的第 0 位是 FL、第 1 位是 FR（不是「谁先写进掩码」）
+    u("lay.bit.st0", hub_audio_layout_bit(HUB_AUD_LAYOUT_STEREO, 0), 0)
+    u("lay.bit.st1", hub_audio_layout_bit(HUB_AUD_LAYOUT_STEREO, 1), 1)
+    u("lay.bit.51lfe", hub_audio_layout_bit(HUB_AUD_LAYOUT_SURROUND_51, 3), 3)
+    u("lay.bit.oob", hub_audio_layout_bit(HUB_AUD_LAYOUT_STEREO, 2), -1)
+    # 三个构造入口都必须把 layout 落成**未声明**（不许替来源猜），显式入口才落掩码
+    let c_empty: HubAudio = hub_audio_empty(8000, 6, 4)
+    u("ctor.empty.und", yes(c_empty.layout == HUB_AUDIO_LAYOUT_UNDECLARED), 1)
+    let wbuf: Ptr = hub_calloc(1, 64 as U64)
+    let c_wrap: HubAudio = hub_audio_wrap_buffer(wbuf, 64, 8000, 4, 4)
+    u("ctor.wrap.und", yes(c_wrap.layout == HUB_AUDIO_LAYOUT_UNDECLARED), 1)
+    let c_from: HubAudio = hub_audio_from_buffer(wbuf, 64, 8000, 4, 4)
+    u("ctor.from.und", yes(c_from.layout == HUB_AUDIO_LAYOUT_UNDECLARED), 1)
+    let c_exp: HubAudio = hub_audio_empty_layout(8000, 6, 4, HUB_AUD_LAYOUT_SURROUND_51)
+    u("ctor.explicit", hub_audio_layout_channels(c_exp.layout), 6)
+    # 尺寸没动：layout 落在 frame_count 之后、samples 之前的空档 ⇒ 既有金标零冲击
+    u("lay.size", HUB_AUDIO_SIZE, 120)
+
+    # ============================================================
+    # ⑥ 重排 relayout：列序按掩码位号；缺列填静音，多列丢弃
+    # ============================================================
+    # 源：FL|FC（col0=FL=0.25，col1=FC=0.75），目标 FL|FR|FC ⇒ FR 是**新列**（静音）
+    let rsrc: HubAudio = hub_audio_empty_layout(8000, 2, 1, HUB_AUD_CH_FL | HUB_AUD_CH_FC)
+    hub_ptr_write_f32(hub_ptr_add(rsrc.samples.data, 0), 0.25 as F32)
+    hub_ptr_write_f32(hub_ptr_add(rsrc.samples.data, 4), 0.75 as F32)
+    let rout: HubAudio = hub_audio_relayout(rsrc, HUB_AUD_CH_FL | HUB_AUD_CH_FR | HUB_AUD_CH_FC)
+    u("rl.ch", rout.channels as I32, 3)
+    u("rl.frames", rout.frame_count as I32, 1)
+    u("rl.bits", hub_audio_layout_channels(rout.layout), 3)
+    u("rl.col0", s16_of(rout, 0), 8192)
+    u("rl.col1", s16_of(rout, 1), 0)
+    u("rl.col2", s16_of(rout, 2), 24576)
+    # 丢弃：QUAD → STEREO，后环两列不进目标
+    let qsrc2: HubAudio = hub_audio_empty_layout(8000, 4, 1, HUB_AUD_LAYOUT_QUAD)
+    hub_ptr_write_f32(hub_ptr_add(qsrc2.samples.data, 0), 0.25 as F32)
+    hub_ptr_write_f32(hub_ptr_add(qsrc2.samples.data, 4), 0.5 as F32)
+    hub_ptr_write_f32(hub_ptr_add(qsrc2.samples.data, 8), (0.0 - 0.25) as F32)
+    hub_ptr_write_f32(hub_ptr_add(qsrc2.samples.data, 12), (0.0 - 0.5) as F32)
+    let qout: HubAudio = hub_audio_relayout(qsrc2, HUB_AUD_LAYOUT_STEREO)
+    u("rl.drop.ch", qout.channels as I32, 2)
+    u("rl.drop.lo", s16_of(qout, 0), 8192)
+    u("rl.drop.hi", s16_of(qout, 1), 16384)
+    # ★**多帧**重排：上面两例都只有一帧，于是「步长取源列数还是取目标列数」
+    #   （`(k*wcc+j)` 与 `(k*sc+j)`）与「交错里乘的是帧数还是声道数」
+    #   （`(frame*c+ch)` 与 `(frame*f+ch)`）**在两帧以下根本没有产地** —— §266 里
+    #   `relayout_stride_is_cellcount` 与 `channel_at_stride_is_frames` 两条注入第一遍
+    #   都量出 0 红，追下去就是这里。源 5.1（6 列）× 3 帧 → QUAD（4 列）让两种步长
+    #   分道：目标步长 4、源步长 6，帧数 3 > 1 ⇒ 写侧与读侧各偏各的，一格都藏不住。
+    # 手算真值：源第 i 列第 k 帧 = (i+1)*256 + k*8（全部是 16 的倍数 ⇒ /32768 精确）
+    let wsrc: HubAudio = hub_audio_empty_layout(8000, 6, 3, HUB_AUD_LAYOUT_SURROUND_51)
+    let wk: I32 = 0
+    loop:
+        when wk >= 3:
+            break
+        let wi: I32 = 0
+        loop:
+            when wi >= 6:
+                break
+            hub_ptr_write_f32(hub_ptr_add(wsrc.samples.data, (wk * 6 + wi) * 4),
+                hub_audio_d16((wi + 1) * 256 + wk * 8))
+            wi = wi + 1
+        wk = wk + 1
+    let wout: HubAudio = hub_audio_relayout(wsrc, HUB_AUD_LAYOUT_QUAD)
+    u("rl.wide.ch", wout.channels as I32, 4)
+    u("rl.wide.frames", wout.frame_count as I32, 3)
+    # 目标列序：FL←源 0、FR←源 1、BL←源 4、BR←源 5（FC/LFE 被丢弃）
+    u("rl.wide.f0.c0", s16_of(wout, 0), 256)
+    u("rl.wide.f0.c1", s16_of(wout, 1), 512)
+    u("rl.wide.f0.c2", s16_of(wout, 2), 1280)
+    u("rl.wide.f0.c3", s16_of(wout, 3), 1536)
+    # 第二帧、第三帧：只有步长算得对才落在同一个字节上
+    u("rl.wide.f1.c2", s16_of(wout, 1 * 4 + 2), 1288)
+    u("rl.wide.f2.c0", s16_of(wout, 2 * 4 + 0), 272)
+    u("rl.wide.f2.c3", s16_of(wout, 2 * 4 + 3), 1552)
+    # 恒等重排（want == 源掩码）必须逐字节相同 —— 否则「搬列」这件事本身就在改样本
+    let ident: HubAudio = hub_audio_relayout(qsrc2, HUB_AUD_LAYOUT_QUAD)
+    let idiff: I32 = 0
+    let z: I32 = 0
+    loop:
+        when z >= 16:
+            break
+        when byte_of(ident, z) != byte_of(qsrc2, z):
+            idiff = idiff + 1
+        z = z + 1
+    u("rl.ident.bytes", idiff, 0)
+    # 拒档三种：源布局未声明 / 源声道数与掩码位数不符 / 目标掩码越位域
+    let r_und: HubAudio = hub_audio_relayout(hub_audio_empty(8000, 2, 1), HUB_AUD_LAYOUT_STEREO)
+    u("rl.rej.und", yes(r_und.channels == (0 as U8) && r_und.frame_count == (0 as U32)), 1)
+    let r_half: HubAudio = hub_audio_relayout(hub_audio_empty_layout(8000, 3, 1, HUB_AUD_LAYOUT_STEREO), HUB_AUD_LAYOUT_QUAD)
+    u("rl.rej.half", yes(r_half.channels == (0 as U8)), 1)
+    let r_resv: HubAudio = hub_audio_relayout(qsrc2, 65536)
+    u("rl.rej.resv", yes(r_resv.channels == (0 as U8)), 1)
+
+    # ============================================================
+    # ⑦ 下混到立体声：BS.775 系数、LFE 丢弃、单声道复制、未声明拒、不夹幅
+    #   ★期望位型由 `tests/tools/audio_dmx_ref.py`（python `struct.pack('f')` 逐步
+    #     IEEE-f32 复算，**不是**本仓代码的翻译）算出并写成字面数 —— 自建参照实现。
+    # ============================================================
+    # 对称 5.1：六列全 0.5、LFE 也 0.5 ⇒ 左右两口各自「1×FL/FR + .707×FC + .707×BL/BR」
+    let d51: HubAudio = hub_audio_empty_layout(48000, 6, 1, HUB_AUD_LAYOUT_SURROUND_51)
+    let dd: I32 = 0
+    loop:
+        when dd >= 6:
+            break
+        hub_ptr_write_f32(hub_ptr_add(d51.samples.data, dd * 4), 0.5 as F32)
+        dd = dd + 1
+    let dl: HubAudio = hub_audio_downmix_stereo(d51)
+    u("dmx.s51.ch", dl.channels as I32, 2)
+    u("dmx.s51.layout", yes(dl.layout == HUB_AUD_LAYOUT_STEREO), 1)
+    u("dmx.s51.l", f32_bits(dl, 0), 1067057152)
+    u("dmx.s51.r", f32_bits(dl, 1), 1067057152)
+    u("dmx.s51.lr", yes(f32_bits(dl, 0) == f32_bits(dl, 1)), 1)
+    # LFE 丢弃：只把 LFE 那一列从 0.5 改成 1.0，两口读数必须**一字不差**
+    let d51b: HubAudio = hub_audio_empty_layout(48000, 6, 1, HUB_AUD_LAYOUT_SURROUND_51)
+    let db: I32 = 0
+    loop:
+        when db >= 6:
+            break
+        hub_ptr_write_f32(hub_ptr_add(d51b.samples.data, db * 4), 0.5 as F32)
+        db = db + 1
+    hub_ptr_write_f32(hub_ptr_add(d51b.samples.data, 12), 1.0 as F32)
+    let dl2: HubAudio = hub_audio_downmix_stereo(d51b)
+    u("dmx.lfe.dropped", yes(f32_bits(dl2, 0) == f32_bits(dl, 0) && f32_bits(dl2, 1) == f32_bits(dl, 1)), 1)
+    # 中置单Contributor：FC|LFE 两列、只有 FC = 0.5 ⇒ 两口都恰好是 0.5×(1/√2)
+    let dcf: HubAudio = hub_audio_empty_layout(48000, 2, 1, HUB_AUD_CH_FC | HUB_AUD_CH_LFE)
+    hub_ptr_write_f32(hub_ptr_add(dcf.samples.data, 0), 0.5 as F32)
+    hub_ptr_write_f32(hub_ptr_add(dcf.samples.data, 4), 0.5 as F32)
+    let dc: HubAudio = hub_audio_downmix_stereo(dcf)
+    u("dmx.center.l", f32_bits(dc, 0), 1051983872)
+    u("dmx.center.r", f32_bits(dc, 1), 1051983872)
+    # 7.1 的 FLC（bit 6）只进左口：其余列清零 ⇒ 右口必须是**真零**（位型 0）
+    let d71: HubAudio = hub_audio_empty_layout(48000, 8, 1, HUB_AUD_LAYOUT_SURROUND_71)
+    hub_ptr_write_f32(hub_ptr_add(d71.samples.data, 24), 0.5 as F32)
+    let ds7: HubAudio = hub_audio_downmix_stereo(d71)
+    u("dmx.flc.l", f32_bits(ds7, 0), 1051983872)
+    u("dmx.flc.r", f32_bits(ds7, 1), 0)
+    # 单声道复制：一路给两口（不是「只进左耳」）
+    let dmono: HubAudio = hub_audio_empty_layout(8000, 1, 1, HUB_AUD_LAYOUT_MONO)
+    hub_ptr_write_f32(hub_ptr_add(dmono.samples.data, 0), 0.25 as F32)
+    let dm: HubAudio = hub_audio_downmix_stereo(dmono)
+    u("dmx.mono.l", s16_of(dm, 0), 8192)
+    u("dmx.mono.r", s16_of(dm, 1), 8192)
+    # 不夹幅：FL 1.0 + FC 0.707 ⇒ 左口越过满幅，本层**留着**（夹位是量化那一步的事）
+    let dover: HubAudio = hub_audio_empty_layout(8000, 2, 1, HUB_AUD_CH_FL | HUB_AUD_CH_FC)
+    hub_ptr_write_f32(hub_ptr_add(dover.samples.data, 0), 1.0 as F32)
+    hub_ptr_write_f32(hub_ptr_add(dover.samples.data, 4), 1.0 as F32)
+    let dobm: HubAudio = hub_audio_downmix_stereo(dover)
+    u("dmx.over.clamp", yes(s16_of(dobm, 0) > 32767), 1)
+    # 拒档：布局未声明 ⇒ 不猜列序
+    let dnolay: HubAudio = hub_audio_empty(8000, 6, 1)
+    let dnr: HubAudio = hub_audio_downmix_stereo(dnolay)
+    u("dmx.rej.und", yes(dnr.channels == (0 as U8) && dnr.frame_count == (0 as U32)), 1)
+    # 拒档：帧数 0（没有样本可下混，也不该造一颗 2×0 的空对象冒充成功）
+    let d_z: HubAudio = hub_audio_downmix_stereo(hub_audio_empty_layout(8000, 2, 0, HUB_AUD_LAYOUT_STEREO))
+    u("dmx.rej.frames", yes(d_z.channels == (0 as U8)), 1)
+    # ★**算术路径**那一格（bug.md §263）：三项累加 FL 0.06 + FC 1.0 + BL 1.7，
+    #   参照实现按「每步落回 f32」算给 1073393172，按「全程 double、末尾才舍入」算给
+    #   1073393173 —— 两个位型差 1 ULP，所以这一格**能**分辨本编译器走的是哪条路。
+    #   （上面那批对称取值分辨不出：45/64 与 2 的幂相乘全程精确，两条路给同一个位型，
+    #     故这里刻意换了一组**非二进制有限**的输入 —— 同值巧合是分辨力的边界，§261 同族。）
+    let dpath: HubAudio = hub_audio_empty_layout(8000, 3, 1, HUB_AUD_CH_FL | HUB_AUD_CH_FC | HUB_AUD_CH_BL)
+    hub_ptr_write_f32(hub_ptr_add(dpath.samples.data, 0), 0.06 as F32)
+    hub_ptr_write_f32(hub_ptr_add(dpath.samples.data, 4), 1.0 as F32)
+    hub_ptr_write_f32(hub_ptr_add(dpath.samples.data, 8), 1.7 as F32)
+    let dpm: HubAudio = hub_audio_downmix_stereo(dpath)
+    u("dmx.path.l", f32_bits(dpm, 0), 1073393172)
+    u("dmx.path.r", f32_bits(dpm, 1), 1060372480)
+
+    # 汇总
+    when units != TO_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, TO_UNITS) as Ptr)
+    u("wav.units", yes(units == TO_UNITS), 1)
+    when fails == 0:
+        hub_println("ALL OK" as Ptr)
+    else:
+        hub_println(hub_format("FAIL: %d mismatches" as Ptr, fails) as Ptr)
+    return fails

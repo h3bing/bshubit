@@ -21,7 +21,7 @@ import re
 import subprocess
 import sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BSCC = os.path.join(ROOT, 'bin/bscc')
 DIRS = ['L1-base', 'L2-structure', 'L3-interaction', 'L4-domain', 'L5-pipe', 'L6-app']
 
@@ -42,7 +42,7 @@ def head_fns(text):
 def head_fns_git(path):
     rel = os.path.relpath(path, ROOT)
     p = subprocess.run(['git', 'show', f'HEAD:{rel}'],
-                       capture_output=True, text=True, cwd=ROOT)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=ROOT)
     if p.returncode != 0:
         return None          # 未跟踪文件：git 看不见（§91.5 同一个盲区）
     return head_fns(p.stdout)
@@ -50,7 +50,7 @@ def head_fns_git(path):
 
 def diagnose(path):
     p = subprocess.run([BSCC, os.path.relpath(path, ROOT), '--check', '--quiet'],
-                       capture_output=True, text=True, cwd=ROOT, timeout=120)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=ROOT, timeout=120)
     # 诊断行形如  path:line:col: [Exxxx] ...
     # 注意 `\[E\d+\]`：第一版写成 `\[Ex+\]`（只匹配字母 E），
     # 于是 `[E1005]` 这种带数字的码一个都匹配不上 → 检测器**报 0 条诊断**。

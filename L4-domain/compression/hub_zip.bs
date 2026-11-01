@@ -3,7 +3,9 @@
 # @layer: L4-domain/compression
 # @category: compression
 # @description: ZIP 归档的统一 Hub 表示：条目链 + 压缩数据区；条目含名称/大小/压缩信息与偏移，供归档类场景消费
-# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_header.bs,
+#   L1-base/hub_crc32.bs, L1-base/hub_deflate.bs, L1-base/hub_deflate_enc.bs,
+#   L2-structure/hub_slice.bs
 # @ai_keywords: hub, zip, 归档, 压缩, 条目, L4
 # @usage: z = hub_zip_create() 后 hub_zip_add 添加条目，hub_zip_find 按名检索
 # @complexity: medium
@@ -13,13 +15,48 @@ import "L1-base/hub_ptr.bs"
 import "core.bs"
 import "L1-base/hub_header.bs"
 import "L2-structure/hub_slice.bs"
+import "L1-base/hub_crc32.bs"
+import "L1-base/hub_deflate.bs"
+import "L1-base/hub_deflate_enc.bs"
 
 # ----------------------------------------------------------------
 # 一、压缩方法常量
 # ----------------------------------------------------------------
 
 const HUB_ZIP_STORE = 0    # 不压缩（直存）
-const HUB_ZIP_DEFLATE = 1  # DEFLATE
+# ★方法号是 **8** 不是 1。.zip 格式里 8 = deflate（PKZIP 2.0），1 = shrink
+#   （LHA，历史方法，本仓不收）。这一格曾经写成 `= 1`：编解码两侧都按 8 判
+#   （`hub_zip_parse` 从中央目录读回的是 8、`hub_zip_encode` 只放行 0/8），
+#   于是「用本文件公开常量建一个 deflated 条目」这条**唯一起手路径**恒回
+#   HUB_ZIP_ERR_DATA(-2)，而案体里比对夹具方法号的地方只能改写字面量 8 ——
+#   常量与它自己文件的判据分家，就是「一个功能写了七个 bug」那一族（§97.2）。
+#   实测（2026-10-30）：`hub_zip_add(..., HUB_ZIP_DEFLATE)` → encode rc=-2；
+#   同一内容改成 8 → rc=127、python zipfile 读回逐字节一致、testzip 为空。
+const HUB_ZIP_DEFLATE = 8  # DEFLATE（.zip 方法号 8）
+
+# 文件格式层的错误码（与内存模型的返回值分家：前者来自 .zip 字节，后者来自 API 参数）
+const HUB_ZIP_ERR_ARG  = -1   # 空参数 / 负长度
+const HUB_ZIP_ERR_DATA = -2   # 载荷层结构非法的落点 + **未知码的兜底格**（见 zip_map_infl）
+const HUB_ZIP_ERR_CRC  = -3   # 条目内容与中央目录里的 CRC32 不符
+const HUB_ZIP_ERR_CAP  = -4   # 输出容量不足
+const HUB_ZIP_ERR_MEM  = -5   # 分配失败
+# ★以下八档 2026-10-30 新立（缺口 T-CMP-ZIPERR 收口于 bug.md §279；
+#   量出这一格的是 §278 那轮读代码，同族）。
+#   立的分派标准**不是「实现里第几个 if」**，而是「调用方拿到这个码之后会不会做别的事」：
+#   原先**三十个**失败出口全塌成「一个空模型」（7 个 `hub_zip_none` + 23 个
+#   `zip_parse_fail`，逐个数过），`gap_todo` 那条写的五类原因（坏签名 /
+#   中央目录越界 / ZIP64 / 加密 / 名字越界）在返回值里**一格都读不出来**，
+#   而对用户来说「这不是 zip」与「这是 zip 但我这版不支持 ZIP64」是两句话。
+#   ★同时把原来那句注释里的清单（签名/长度/方法/加密/ZIP64/名字越界）**从 -2 里搬走**：
+#   一个码同时表示六件事 = 没表示任何一件事；-2 现在只当载荷层落点与兜底。
+const HUB_ZIP_ERR_SIG      = -6   # 签名不对（EOCD / 中央目录 / 本地头）⇒ 这**不是** zip
+const HUB_ZIP_ERR_ZIP64    = -7   # 撞到 64 位哨兵或多卷字段 ⇒ 需要 ZIP64 支持（不是坏文件）
+const HUB_ZIP_ERR_ENCRYPT  = -8   # 加密条目（普通位或强加密位）⇒ 本实现没有口令通道
+const HUB_ZIP_ERR_METHOD   = -9   # 方法号不在接受集（非 stored/deflate）⇒ 缺那一族解码器（T-CMP-ALGOFAM）
+const HUB_ZIP_ERR_LIMIT    = -10  # 超资源上限（条目数 / 解压后总大小 / 名字长）⇒ 拒得起，但不是坏文件
+const HUB_ZIP_ERR_RANGE    = -11  # 声明的范围落不进文件（偏移/长度越界、流截断）⇒ 文件被截或改坏
+const HUB_ZIP_ERR_MISMATCH = -12  # 两处声明互相矛盾（中央目录 vs 本地头、目录条目带数据、长度不符）
+const HUB_ZIP_ERR_NAME     = -13  # 条目名非法（含 NUL / 越出中央目录记录）
 
 # ----------------------------------------------------------------
 # 二、布局（hub.md 第六章定义的字段）
@@ -46,8 +83,9 @@ view HubZip:
     compressed_size: U64 @ 48       # 压缩后总大小
     entries:        Ptr @ 56         # 条目链头
     data:           HubSlice @ 64    # 压缩数据区
+    last_error:     I32 @ 120        # ★失败原因（HUB_ZIP_ERR_*；0 = 没有错）
 
-const HUB_ZIP_SIZE = 120
+const HUB_ZIP_SIZE = 124   # 64 + HUB_SLICE_SIZE(56) + last_error(4)——抬尺寸必须与字段同改
 
 # ----------------------------------------------------------------
 # 三、生命周期
@@ -61,6 +99,7 @@ fn hub_zip_create(data_cap: I32) -> HubZip:
     z.compressed_size = 0 as U64
     z.entries = 0 as Ptr
     z.data = slice_create(1, data_cap)
+    z.last_error = 0
     return z
 
 # 释放：数据切片与全部条目节点均为堆资源，逐一归还
@@ -129,7 +168,7 @@ fn hub_zip_find(z: HubZip, name: Ptr) -> Ptr:
     loop:
         when cur == 0:
             return 0 as Ptr
-        when hub_str_eq(*(ptr_add(cur, 32) as *Ptr), name):
+        when hub_str_eq(*(ptr_add(cur, 32) as *Ptr), name) == true:
             return cur
         cur = *(ptr_add(cur, 72) as *Ptr)
     return 0 as Ptr
@@ -139,12 +178,550 @@ fn hub_zip_find(z: HubZip, name: Ptr) -> Ptr:
 fn hub_zip_read(z: HubZip, name: Ptr, out: Ptr) -> I32:
     let e: Ptr = hub_zip_find(z, name)
     when e == 0:
-        return -1
-    let off: U64 = *(ptr_add(e, 56) as *U64)
-    let sz: U64 = *(ptr_add(e, 40) as *U64)
-    ptr_memcpy(out, ptr_add(z.data.data, off as I32), sz)
-    return 0
+        return HUB_ZIP_ERR_ARG
+    return hub_zip_entry_data(z, e, out, z.data.len as I32)
+
+# 按条目把内容拷到 out，返回字节数（< 0 为错误码）。
+# 边界按「还剩多少」判：offset/size 都来自文件时，`off + sz` 会绕，
+# 而 `sz > len - off` 不会（与 bson `b_raw` 同一条纪律）。
+fn hub_zip_entry_data(z: HubZip, e: Ptr, out: Ptr, out_cap: I32) -> I32:
+    when e == 0 || out == 0 || out_cap < 0:
+        return HUB_ZIP_ERR_ARG
+    let off: U64 = ptr_read_u64(ptr_add(e, 56))
+    let sz: U64 = ptr_read_u64(ptr_add(e, 40))
+    let total: U64 = z.data.len as U64
+    when off > total:
+        return HUB_ZIP_ERR_RANGE
+    when sz > total - off:
+        return HUB_ZIP_ERR_RANGE
+    when sz > out_cap as U64:
+        return HUB_ZIP_ERR_CAP
+    when sz > 0:
+        ptr_memcpy(out, ptr_add(z.data.data, off as I32), sz)
+    return sz as I32
 
 # 条目数
 fn hub_zip_count(z: HubZip) -> I32:
     return z.entry_count as I32
+
+# ================================================================
+# 五、ZIP 文件格式（.zip）双向编解码
+# ================================================================
+# 上面一到四节是**内存模型**（HubZip / HubZipEntry）：条目链 + 一段解压后的
+# 数据区。本节把这颗模型与 `.zip` 字节流对接：
+#   hub_zip_parse(src, n)        .zip → HubZip（stored + deflate 两种方法）
+#   hub_zip_encode(z, out, cap)  HubZip → .zip（按条目 method 选 stored/deflate）
+#   hub_zip_entry_data(...)      按条目取解压后的内容
+#
+# 为什么解压后的内容放在 `z.data` 而不是每条目各自一块：HubZip 的既有形状
+# 就是这样（`offset` 指向数据区内偏移），解析时**边解边追加**，条目只记偏移；
+# 条目的 `compressed_size` 记文件里的压缩长度（供回写/取证），`size` 记原始长度。
+#
+# 字节序：ZIP 里所有多字节整数都是**小端**（与 gzip 的 CRC/ISIZE 同向，
+# 与 zlib 的 Adler-32 反向）。这里只用 `zip_r16/zip_r32` 与 `zip_w16/zip_w32`
+# 两个方向各一对，别在别处手写移位——本仓历史上半字节/字节序写反过多次。
+#
+# 明确不收（每条都**明拒**，不硬解）：
+#   - ZIP64（字段取 0xFFFF/0xFFFFFFFF 时拒绝，不猜扩展记录）
+#   - 加密（通用标志 bit0 / bit6）
+#   - 除 stored(0) / deflate(8) 以外的方法（bzip2/lzma/zstd 等）
+#   - 跨盘归档（disk 字段非 0）
+#   - 名字为空、超长（HUB_ZIP_NAME_MAX）或含 NUL
+#   - 解压后总大小超过 HUB_ZIP_MAX_TOTAL（防「一个头声称 4GB」把分配打爆）
+# ================================================================
+
+const HUB_ZIP_SIG_LOCAL   = 0x04034b50
+const HUB_ZIP_SIG_CENTRAL = 0x02014b50
+const HUB_ZIP_SIG_EOCD    = 0x06054b50
+
+const HUB_ZIP_MAX_TOTAL   = 67108864   # 64 MiB：解压后总大小上限
+const HUB_ZIP_MAX_ENTRIES = 4096
+const HUB_ZIP_NAME_MAX    = 1024
+const HUB_ZIP_DOS_DATE    = 0x21       # 1980-01-01（DOS 日期：月=1、日=1）
+const HUB_ZIP_FLAG_UTF8   = 0x0800
+const HUB_ZIP_FLAG_ENCRYPT = 0x0001
+const HUB_ZIP_FLAG_STRONG  = 0x0040
+
+# ----------------------------------------------------------------
+# 小端读写（唯一出处）
+# ----------------------------------------------------------------
+
+fn zip_r16(p: Ptr, off: I32) -> I32:
+    return (ptr_read_u8(ptr_add(p, off)) as I32) + (ptr_read_u8(ptr_add(p, off + 1)) as I32) * 256
+
+# 32 位读回 **I64**：值域 0..4294967295 装不进有符号 I32，
+# 用它算偏移时再判上限，避免「4GB 的头在 I32 里变成负数后绕过边界」。
+fn zip_r32(p: Ptr, off: I32) -> I64:
+    let b0: I64 = ptr_read_u8(ptr_add(p, off)) as I64
+    let b1: I64 = ptr_read_u8(ptr_add(p, off + 1)) as I64
+    let b2: I64 = ptr_read_u8(ptr_add(p, off + 2)) as I64
+    let b3: I64 = ptr_read_u8(ptr_add(p, off + 3)) as I64
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+fn zip_w16(p: Ptr, off: I32, v: I32) -> Void:
+    ptr_write_u8(ptr_add(p, off), (v & 255) as U8)
+    ptr_write_u8(ptr_add(p, off + 1), ((v / 256) & 255) as U8)
+
+fn zip_w32(p: Ptr, off: I32, v: U32) -> Void:
+    ptr_write_u8(ptr_add(p, off), (v & 255) as U8)
+    ptr_write_u8(ptr_add(p, off + 1), ((v / 256) & 255) as U8)
+    ptr_write_u8(ptr_add(p, off + 2), ((v / 65536) & 255) as U8)
+    ptr_write_u8(ptr_add(p, off + 3), ((v / 16777216) & 255) as U8)
+
+# ----------------------------------------------------------------
+# 空壳 / 失败出口
+# ----------------------------------------------------------------
+# 与 base64 的 `data == 0` 同一条判据：**失败**交回 `data.data == null`，
+# **成功但零条目**交回 `data.data != null`（空 zip 是合法输入）。两个态分家，
+# 调用方不必靠 entry_count 猜「空」还是「坏」。
+# 失败出口的空壳。**必须带原因码**：没有默认参数、没有 `hub_zip_none()` 这一形，
+# 因为「忘了给原因」在默认参数下会安静地编过并回 0（= 没有错），而 0 在这里是谎话。
+# 想要「成功但零条目」的真·空模型，走 hub_zip_create()（last_error 天然为 0）。
+fn hub_zip_none(code: I32) -> HubZip:
+    let z: HubZip
+    z.header = hub_header_create(HUB_ARCHIVE, HUB_ZIP_SIZE as U32)
+    z.entry_count = 0 as U32
+    z.total_size = 0 as U64
+    z.compressed_size = 0 as U64
+    z.entries = 0 as Ptr
+    z.data = slice_create(1, 0)
+    z.data.data = null
+    z.data.len = 0 as U32
+    z.data.cap = 0 as U32
+    z.last_error = code
+    return z
+
+# 载荷层（解压）错误码 → 容器层错误码。★与 hub_gzip 的两张表同规：**全表 + 兜底夹住**，
+#   未知码落 HUB_ZIP_ERR_DATA，绝不 `return rc` 透传（透传 = 把隔壁模块的号码表
+#   借到本容器门口，而 -1..-5 两边**同号不同义**）。
+#   CAP 那档不映射成 CAP：这里 out 缓冲是按中央目录声明的 usize 开的，
+#   解出比 usize 多**本身就是「两处声明矛盾」**，报 CAP 会把人往「给大点的缓冲」
+#   那个错方向上支（同一入口的两种处置方向，正是 §278 立 TRUNC 时用的判据）。
+fn zip_map_infl(rc: I32) -> I32:
+    when rc >= 0:
+        return rc
+    when rc == INFLATE_ERR_ARG:
+        return HUB_ZIP_ERR_ARG
+    when rc == INFLATE_ERR_DATA:
+        return HUB_ZIP_ERR_DATA
+    when rc == INFLATE_ERR_TRUNC:
+        return HUB_ZIP_ERR_RANGE
+    when rc == INFLATE_ERR_CAP:
+        return HUB_ZIP_ERR_MISMATCH
+    when rc == INFLATE_ERR_ZLIB:
+        return HUB_ZIP_ERR_DATA
+    return HUB_ZIP_ERR_DATA
+
+# 载荷层（编码）错误码 → 容器层错误码。★此前这里**不分派**：`hub_zip_encode`
+#   把 hub_deflate_fixed 的任何负值一律折成 HUB_ZIP_ERR_CAP ⇒ 空参数与分配失败
+#   都读成「容量不足」（不漏码，但谎报种类 —— 缺口条里本轮补记的那一格）。
+fn zip_map_enc(rc: I32) -> I32:
+    when rc >= 0:
+        return rc
+    when rc == DEFL_ENC_ERR_ARG:
+        return HUB_ZIP_ERR_ARG
+    when rc == DEFL_ENC_ERR_CAP:
+        return HUB_ZIP_ERR_CAP
+    when rc == DEFL_ENC_ERR_MEM:
+        return HUB_ZIP_ERR_MEM
+    return HUB_ZIP_ERR_DATA
+
+fn zip_parse_fail(z: HubZip, code: I32) -> HubZip:
+    hub_zip_free(z)
+    return hub_zip_none(code)
+
+# ----------------------------------------------------------------
+# 数据区追加：整段 memcpy（不走 slice_push 的逐元素路径）
+# ----------------------------------------------------------------
+# `slice_push` 每次只搬 elem_size 字节，解 64 MiB 归档会调用上千万次；
+# 这里一次搬 m 字节，扩容策略与 slice_push 一致（容量翻倍）。
+fn zip_append(s: HubSlice, p: Ptr, m: I32) -> I32:
+    when m < 0:
+        return HUB_ZIP_ERR_ARG
+    when m == 0:
+        return s.len as I32
+    let need: I32 = s.len as I32 + m
+    when need < 0:
+        return HUB_ZIP_ERR_CAP
+    let cap: I32 = s.cap as I32
+    let ncap: I32 = cap
+    when ncap < 4:
+        ncap = 4
+    loop:
+        when ncap >= need:
+            break
+        when ncap > 1073741824:
+            return HUB_ZIP_ERR_CAP
+        ncap = ncap * 2
+    when ncap != cap:
+        let nd: Ptr = ptr_calloc(ncap as U64, 1)
+        when nd == 0:
+            return HUB_ZIP_ERR_MEM
+        when s.data != 0:
+            ptr_memcpy(nd, s.data, s.len as U64)
+            ptr_free(s.data)
+        s.data = nd
+        s.cap = ncap as U32
+        s.header.size = (HUB_SLICE_SIZE + ncap) as U32
+    ptr_memcpy(ptr_add(s.data, s.len as I32), p, m as U64)
+    s.len = (s.len as I32 + m) as U32
+    return s.len as I32
+
+# ----------------------------------------------------------------
+# EOCD 定位：从尾部向前扫，最多 22 + 65535 字节（注释上限）
+# ----------------------------------------------------------------
+fn zip_find_eocd(src: Ptr, n: I32) -> I32:
+    when n < 22:
+        return -1
+    let lo: I32 = n - 22 - 65535
+    when lo < 0:
+        lo = 0
+    let i: I32 = n - 22
+    loop:
+        when i < lo:
+            break
+        when zip_r32(src, i) == (HUB_ZIP_SIG_EOCD as I64):
+            let clen: I32 = zip_r16(src, i + 20)
+            when i + 22 + clen == n:
+                return i
+        i = i - 1
+    return -1
+
+# 名字里是否有非 ASCII 字节（决定 UTF-8 标志位）
+fn zip_name_needs_utf8(p: Ptr, n: I32) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when (ptr_read_u8(ptr_add(p, i)) as I32) >= 128:
+            return true
+        i = i + 1
+    return false
+
+# ----------------------------------------------------------------
+# 解析：.zip → HubZip
+# ----------------------------------------------------------------
+fn hub_zip_parse(src: Ptr, n: I32) -> HubZip:
+    when src == 0 || n < 22:
+        return hub_zip_none(HUB_ZIP_ERR_ARG)
+    let eocd: I32 = zip_find_eocd(src, n)
+    when eocd < 0:
+        return hub_zip_none(HUB_ZIP_ERR_SIG)
+    let disk_a: I32 = zip_r16(src, eocd + 4)
+    let disk_b: I32 = zip_r16(src, eocd + 6)
+    let cnt_disk: I32 = zip_r16(src, eocd + 8)
+    let cnt_total: I32 = zip_r16(src, eocd + 10)
+    let cd_size: I64 = zip_r32(src, eocd + 12)
+    let cd_off: I64 = zip_r32(src, eocd + 16)
+    # 跨盘 / ZIP64 哨兵：都明拒
+    when disk_a != 0 || disk_b != 0 || cnt_disk != cnt_total:
+        return hub_zip_none(HUB_ZIP_ERR_ZIP64)
+    when cnt_total == 65535 || cd_size == 4294967295 || cd_off == 4294967295:
+        return hub_zip_none(HUB_ZIP_ERR_ZIP64)
+    when cnt_total < 0 || cnt_total > HUB_ZIP_MAX_ENTRIES:
+        return hub_zip_none(HUB_ZIP_ERR_LIMIT)
+    when cd_off < 0 || cd_size < 0:
+        return hub_zip_none(HUB_ZIP_ERR_RANGE)
+    when cd_off + cd_size > eocd as I64:
+        return hub_zip_none(HUB_ZIP_ERR_RANGE)
+    let z: HubZip = hub_zip_create(1)
+    let pos: I32 = cd_off as I32
+    let i: I32 = 0
+    let total: I64 = 0 as I64
+    let tail: Ptr = 0 as Ptr
+    loop:
+        when i >= cnt_total:
+            break
+        when pos < 0 || pos + 46 > eocd:
+            return zip_parse_fail(z, HUB_ZIP_ERR_RANGE)
+        when zip_r32(src, pos) != (HUB_ZIP_SIG_CENTRAL as I64):
+            return zip_parse_fail(z, HUB_ZIP_ERR_SIG)
+        let flags: I32 = zip_r16(src, pos + 8)
+        let method: I32 = zip_r16(src, pos + 10)
+        let crc: U32 = zip_r32(src, pos + 16) as U32
+        let csize64: I64 = zip_r32(src, pos + 20)
+        let usize64: I64 = zip_r32(src, pos + 24)
+        let nlen: I32 = zip_r16(src, pos + 28)
+        let elen: I32 = zip_r16(src, pos + 30)
+        let clen: I32 = zip_r16(src, pos + 32)
+        let lho64: I64 = zip_r32(src, pos + 42)
+        when (flags & HUB_ZIP_FLAG_ENCRYPT) != 0 || (flags & HUB_ZIP_FLAG_STRONG) != 0:
+            return zip_parse_fail(z, HUB_ZIP_ERR_ENCRYPT)
+        when method != 0 && method != 8:
+            return zip_parse_fail(z, HUB_ZIP_ERR_METHOD)
+        when csize64 == 4294967295 || usize64 == 4294967295 || lho64 == 4294967295:
+            return zip_parse_fail(z, HUB_ZIP_ERR_ZIP64)
+        when csize64 < 0 || usize64 < 0 || lho64 < 0:
+            return zip_parse_fail(z, HUB_ZIP_ERR_RANGE)
+        when nlen <= 0 || nlen > HUB_ZIP_NAME_MAX:
+            return zip_parse_fail(z, HUB_ZIP_ERR_LIMIT)
+        when pos + 46 + nlen + elen + clen > eocd:
+            return zip_parse_fail(z, HUB_ZIP_ERR_RANGE)
+        total = total + usize64
+        when total > HUB_ZIP_MAX_TOTAL as I64:
+            return zip_parse_fail(z, HUB_ZIP_ERR_LIMIT)
+        # 本地头：真数据从它自己的名字/扩展字段之后开始（不能拿 CD 的长度算）
+        when lho64 + 30 > n as I64:
+            return zip_parse_fail(z, HUB_ZIP_ERR_RANGE)
+        let lho: I32 = lho64 as I32
+        when zip_r32(src, lho) != (HUB_ZIP_SIG_LOCAL as I64):
+            return zip_parse_fail(z, HUB_ZIP_ERR_SIG)
+        let l_method: I32 = zip_r16(src, lho + 8)
+        when l_method != method:
+            return zip_parse_fail(z, HUB_ZIP_ERR_MISMATCH)
+        let l_nlen: I32 = zip_r16(src, lho + 26)
+        let l_elen: I32 = zip_r16(src, lho + 28)
+        let data_off64: I64 = lho64 + 30 + l_nlen + l_elen
+        when data_off64 < 0 || data_off64 + csize64 > n as I64:
+            return zip_parse_fail(z, HUB_ZIP_ERR_RANGE)
+        let data_off: I32 = data_off64 as I32
+        # 名字逐字节检查（含 NUL），并落成「条目节点 + 名字紧贴其后」的一次分配：
+        # 这样 `hub_zip_free` 释放节点时名字自然随之归还，不需要第二套所有权标志。
+        let np: Ptr = ptr_add(src, pos + 46)
+        let k: I32 = 0
+        loop:
+            when k >= nlen:
+                break
+            when (ptr_read_u8(ptr_add(np, k)) as I32) == 0:
+                return zip_parse_fail(z, HUB_ZIP_ERR_NAME)
+            k = k + 1
+        let ep: Ptr = ptr_calloc((HUB_ZIP_ENTRY_SIZE + nlen + 1) as U64, 1)
+        when ep == 0:
+            return zip_parse_fail(z, HUB_ZIP_ERR_MEM)
+        *(ep as *HubHeader) = hub_header_create(HUB_ZIP, (HUB_ZIP_ENTRY_SIZE + nlen + 1) as U32)
+        # name 格是 **Ptr**（指向 NUL 结尾的字符串），不是内联字节串：
+        # 之前用 ptr_memcpy 把名字当字节写进指针格，deref 后拿到的是 ASCII
+        # 码当地址 —— 读它就是段错误。这里改成「单独分配 + NUL 终止 + 指回」。
+        let nm: Ptr = ptr_calloc((nlen + 1) as U64, 1)
+        when nm == 0:
+            ptr_free(ep)
+            return zip_parse_fail(z, HUB_ZIP_ERR_MEM)
+        ptr_memcpy(nm, np, nlen as U64)
+        ptr_write_u8(ptr_add(nm, nlen), 0 as U8)
+        ptr_write_ptr(ptr_add(ep, 32), nm)
+        let is_dir: Bool = (ptr_read_u8(ptr_add(np, nlen - 1)) as I32) == 47
+        when is_dir && usize64 != 0:
+            ptr_free(ep)
+            return zip_parse_fail(z, HUB_ZIP_ERR_MISMATCH)
+        ptr_write_u64(ptr_add(ep, 40), usize64 as U64)
+        ptr_write_u64(ptr_add(ep, 48), csize64 as U64)
+        ptr_write_u64(ptr_add(ep, 56), z.data.len as U64)
+        ptr_write_u32(ptr_add(ep, 64), crc)
+        ptr_write_u8(ptr_add(ep, 68), method as U8)
+        ptr_write_u8(ptr_add(ep, 69), (is_dir as I32) as U8)
+        ptr_write_ptr(ptr_add(ep, 72), 0 as Ptr)
+        # 先挂链再解内容：失败路径只需 hub_zip_free(z)，不会漏掉半成品节点
+        when z.entries == 0:
+            z.entries = ep
+        else:
+            ptr_write_ptr(ptr_add(tail, 72), ep)
+        tail = ep
+        z.entry_count = z.entry_count + 1
+        let usize: I32 = usize64 as I32
+        let dst_off: I32 = z.data.len as I32
+        let rc: I32 = 0
+        when method == 0:
+            when csize64 != usize64:
+                return zip_parse_fail(z, HUB_ZIP_ERR_MISMATCH)
+            rc = zip_append(z.data, ptr_add(src, data_off), usize)
+            when rc < 0:
+                return zip_parse_fail(z, rc)
+        else:
+            let tmp: Ptr = ptr_calloc((usize + 1) as U64, 1)
+            when tmp == 0:
+                return zip_parse_fail(z, HUB_ZIP_ERR_MEM)
+            let got: I32 = hub_inflate(ptr_add(src, data_off), csize64 as I32, tmp, usize)
+            # ★两件事分开说：**载荷层报过错**（got < 0，经表折进本族）与
+            # **没报错但解出的长度和中央目录对不上**（got >= 0 却 != usize）。
+            # 合成一格就等于对调用方说「这里两种坏法是一样的」—— 而处置方式
+            # 完全不同：前者要照 got 的种类决定，后者是归档本身自相矛盾，只能整包拒。
+            when got < 0:
+                ptr_free(tmp)
+                return zip_parse_fail(z, zip_map_infl(got))
+            when got != usize:
+                ptr_free(tmp)
+                return zip_parse_fail(z, HUB_ZIP_ERR_MISMATCH)
+            rc = zip_append(z.data, tmp, usize)
+            ptr_free(tmp)
+            when rc < 0:
+                return zip_parse_fail(z, rc)
+        # CRC 覆盖**解压后**的内容；它同时挡住「结构全对但载荷坏了」
+        let have: U32 = hub_crc32(ptr_add(z.data.data, dst_off), usize)
+        when have != crc:
+            return zip_parse_fail(z, HUB_ZIP_ERR_CRC)
+        z.total_size = z.total_size + usize64 as U64
+        z.compressed_size = z.compressed_size + csize64 as U64
+        pos = pos + 46 + nlen + elen + clen
+        i = i + 1
+    return z
+
+# ----------------------------------------------------------------
+# 编码：HubZip → .zip
+# ----------------------------------------------------------------
+# 中央目录要记本地头的偏移与压缩后长度，所以第一趟写本地头 + 数据时把
+# (crc, csize, usize, lho, method, flags, nlen) 落进一只临时元数据数组，
+# 第二趟只照抄，不重新压缩（重新压缩虽同结果，但多花一倍时间且多一个
+# 「两次结果不一致」的怀疑面）。
+# ★容量契约（2026-10-30 量进 `zip_roundtrip` E 段，别按 stored 的经验推 deflated）：
+#   预筛按**最坏上界** `usize + usize/8 + 16` 逐条目开，而不是按实产出。
+#   实测 mixed.zip（实产出 576）最小可用 out_cap = 2079，差 1503 字节；
+#   stored 条目则 cap = 实产出即可（store.zip 的 126）。
+#   ⇒ 「先编一次量长度、再按那个长度开精确缓冲」这条路**只在纯 stored 时成立**，
+#     含 deflated 条目时会拿到 HUB_ZIP_ERR_CAP。两种形状都由 E 段两侧钉住
+#     （最小 cap 必成功、小一字节必 CAP），所以哪天预筛与载荷下界分叉，门禁会红。
+fn hub_zip_encode(z: HubZip, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0:
+        return HUB_ZIP_ERR_ARG
+    # 条目数按 **U64** 比：`entry_count` 是 U32，折成 I32 再判 `< 0` 会把
+    # 「大到越过 INT32_MAX」读成「参数非法」—— 那是上限问题，不是空参数。
+    when z.entry_count as U64 > HUB_ZIP_MAX_ENTRIES as U64:
+        return HUB_ZIP_ERR_LIMIT
+    let cnt: I32 = z.entry_count as I32
+    let meta: Ptr = ptr_calloc(((cnt + 1) * 24) as U64, 1)
+    when meta == 0:
+        return HUB_ZIP_ERR_MEM
+    let pos: I32 = 0
+    let e: Ptr = z.entries
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        when e == 0:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_MISMATCH
+        let name: Ptr = ptr_read_ptr(ptr_add(e, 32))
+        when name == 0:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_NAME
+        let nlen: I32 = hub_strlen(name)
+        when nlen <= 0 || nlen > 65535:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_NAME
+        let usize64: U64 = ptr_read_u64(ptr_add(e, 40))
+        let off64: U64 = ptr_read_u64(ptr_add(e, 56))
+        when usize64 > HUB_ZIP_MAX_TOTAL as U64:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_LIMIT
+        when off64 > z.data.len as U64:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_RANGE
+        when usize64 > (z.data.len as U64) - off64:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_RANGE
+        let usize: I32 = usize64 as I32
+        let dp: Ptr = ptr_add(z.data.data, off64 as I32)
+        let method: I32 = ptr_read_u8(ptr_add(e, 68)) as I32
+        when method != 0 && method != 8:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_METHOD
+        let flags: I32 = 0
+        when zip_name_needs_utf8(name, nlen):
+            flags = HUB_ZIP_FLAG_UTF8
+        let crc: U32 = hub_crc32(dp, usize)
+        let hdr: I32 = pos + 30 + nlen
+        when hdr < 0 || hdr > out_cap:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_CAP
+        zip_w32(out, pos, HUB_ZIP_SIG_LOCAL as U32)
+        zip_w16(out, pos + 4, 20)
+        zip_w16(out, pos + 6, flags)
+        zip_w16(out, pos + 8, method)
+        zip_w16(out, pos + 10, 0)
+        zip_w16(out, pos + 12, HUB_ZIP_DOS_DATE)
+        zip_w32(out, pos + 14, crc)
+        zip_w32(out, pos + 18, 0 as U32)          # 压缩后长度占位
+        zip_w32(out, pos + 22, usize as U32)
+        zip_w16(out, pos + 26, nlen)
+        zip_w16(out, pos + 28, 0)
+        ptr_memcpy(ptr_add(out, pos + 30), name, nlen as U64)
+        let csize: I32 = 0
+        when method == 8:
+            let bound: I32 = usize + usize / 8 + 16
+            when out_cap - hdr < bound:
+                ptr_free(meta)
+                return HUB_ZIP_ERR_CAP
+            # ★载荷走三档取最小（fixed / dynamic / stored），不再是固定 Huffman 一档
+            csize = hub_deflate_best(dp, usize, ptr_add(out, hdr), out_cap - hdr)
+            when csize < 0:
+                ptr_free(meta)
+                return zip_map_enc(csize)
+        else:
+            when out_cap - hdr < usize:
+                ptr_free(meta)
+                return HUB_ZIP_ERR_CAP
+            when usize > 0:
+                ptr_memcpy(ptr_add(out, hdr), dp, usize as U64)
+            csize = usize
+        when csize < 0 || hdr + csize > out_cap:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_CAP
+        zip_w32(out, pos + 18, csize as U32)
+        let mo: I32 = i * 24
+        ptr_write_u32(ptr_add(meta, mo), crc)
+        ptr_write_u32(ptr_add(meta, mo + 4), csize as U32)
+        ptr_write_u32(ptr_add(meta, mo + 8), usize as U32)
+        ptr_write_u32(ptr_add(meta, mo + 12), pos as U32)
+        ptr_write_u16(ptr_add(meta, mo + 16), method as U16)
+        ptr_write_u16(ptr_add(meta, mo + 18), flags as U16)
+        ptr_write_u16(ptr_add(meta, mo + 20), nlen as U16)
+        pos = hdr + csize
+        e = ptr_read_ptr(ptr_add(e, 72))
+        i = i + 1
+    when i != cnt:
+        ptr_free(meta)
+        return HUB_ZIP_ERR_MISMATCH
+    # 中央目录
+    let cd_start: I32 = pos
+    e = z.entries
+    i = 0
+    loop:
+        when i >= cnt:
+            break
+        let mo: I32 = i * 24
+        let crc2: U32 = ptr_read_u32(ptr_add(meta, mo))
+        let csize2: U32 = ptr_read_u32(ptr_add(meta, mo + 4))
+        let usize2: U32 = ptr_read_u32(ptr_add(meta, mo + 8))
+        let lho2: U32 = ptr_read_u32(ptr_add(meta, mo + 12))
+        let method2: I32 = ptr_read_u16(ptr_add(meta, mo + 16)) as I32
+        let flags2: I32 = ptr_read_u16(ptr_add(meta, mo + 18)) as I32
+        let nlen2: I32 = ptr_read_u16(ptr_add(meta, mo + 20)) as I32
+        let name2: Ptr = ptr_read_ptr(ptr_add(e, 32))
+        when pos + 46 + nlen2 > out_cap:
+            ptr_free(meta)
+            return HUB_ZIP_ERR_CAP
+        zip_w32(out, pos, HUB_ZIP_SIG_CENTRAL as U32)
+        zip_w16(out, pos + 4, 20)                # version made by
+        zip_w16(out, pos + 6, 20)                # version needed
+        zip_w16(out, pos + 8, flags2)
+        zip_w16(out, pos + 10, method2)
+        zip_w16(out, pos + 12, 0)
+        zip_w16(out, pos + 14, HUB_ZIP_DOS_DATE)
+        zip_w32(out, pos + 16, crc2)
+        zip_w32(out, pos + 20, csize2)
+        zip_w32(out, pos + 24, usize2)
+        zip_w16(out, pos + 28, nlen2)
+        zip_w16(out, pos + 30, 0)
+        zip_w16(out, pos + 32, 0)
+        zip_w16(out, pos + 34, 0)
+        zip_w16(out, pos + 36, 0)
+        zip_w32(out, pos + 38, 0 as U32)
+        zip_w32(out, pos + 42, lho2)
+        ptr_memcpy(ptr_add(out, pos + 46), name2, nlen2 as U64)
+        pos = pos + 46 + nlen2
+        e = ptr_read_ptr(ptr_add(e, 72))
+        i = i + 1
+    let cd_size: I32 = pos - cd_start
+    when pos + 22 > out_cap:
+        ptr_free(meta)
+        return HUB_ZIP_ERR_CAP
+    zip_w32(out, pos, HUB_ZIP_SIG_EOCD as U32)
+    zip_w16(out, pos + 4, 0)
+    zip_w16(out, pos + 6, 0)
+    zip_w16(out, pos + 8, cnt)
+    zip_w16(out, pos + 10, cnt)
+    zip_w32(out, pos + 12, cd_size as U32)
+    zip_w32(out, pos + 16, cd_start as U32)
+    zip_w16(out, pos + 20, 0)
+    pos = pos + 22
+    ptr_free(meta)
+    return pos

@@ -1,0 +1,521 @@
+# ================================================================
+# @title: APNG 解码/编码 —— 全画幅帧 ↔ HubVideo（对拍 tests/data/video/*.ref）
+# @layer: tests
+# @category: test
+# @description: 账本 T-VID-APNG 那一格。判据分四组，与门禁 anim_gif 同一套骨架：
+#   ① 解档逐格比对：夹具 tests/data/video/vp_*.png 的**构造真值**写在同目录 .ref 里
+#      （产地 tests/tools/make_video_fixtures.py：构造时用公式算出每像素 RGBA，再用
+#      Pillow 与夹具工具自带的第二个结构解析器各自独立解回、三方对表通过才入库 ——
+#      §209/§232：BS 编完再 BS 解是自己看自己，裁判必须是别人）。
+#      每片问 8 句：解出来了、宽、高、帧数、通道数、循环、逐帧时长失配数、逐像素失配数。
+#      覆盖面：色型 0/2/6（灰/RGB/RGBA）、dispose_op=1 混在接受集里、num_plays=2、
+#      num_plays=1、delay_den=0（规范按 100 处理）、单帧、以及**由 Pillow 自己写出的那一张**
+#      （vp_2f_5x4_pil —— 第三方写手的字节，本仓必须读得动）。
+#   ② 拒档：子矩形、blend_op=1、dispose_op=2、16-bit、交织基图、无 acTL、序号跳号、
+#      acTL 谎报帧数、fcTL 尺寸 0、坏魔数 —— 全部必须回空指针（明拒而不是拼半部动画）。
+#   ③ 编码自洽档：解 → 编 → 解，比帧数/通道/循环/**逐像素**/逐帧时长。
+#      ★APNG 编码**不量化像素**（不像 GIF 要落到 216 色表），所以这一档的逐像素比对
+#      必须**一字不差**；GIF 那一侧做不到这一句。延时做不到：u16/u16 的有理数装不下任意
+#      微秒，故判据是「每帧误差不超过半个厘秒」这一条**性质**，而不是把编码器的
+#      舍入式子在考卷里再抄一遍（抄一遍就只是自证）。
+#      ★这一组仍然**只是自洽**，不是编码正确性的验收；真裁判是 Pillow 读 BS 写出的字节
+#      （链路见 T-VID-REF）。2026-10-27 本轮实测：七张 BS 写出的 APNG 全部被 Pillow 解开，
+#      逐像素与构造真值 0 失配，块 CRC 由独立解析器逐个验过。
+#   ④ 政策判据档：位深 16、格式与通道数不符、行步长不符、零帧、PAL 格式、
+#      延时**往返越 U32**（0xFFFFFFFF µs：界内最优分数 4295/1 读回 4295000000 µs）
+#      ⇒ 必须交回空切片；而 **loop_count=1 在 APNG 里写得出**
+#      （GIF 那一侧是明确拒，T-VID-GIF-LOOP1）—— 两个编码器对同一个 IR 读数给出不同
+#      准入，是格式能力之差，这里各钉一格。以及 µs→(num,den) 的最优近似钉成收据：
+#      误差 0 的**无损**（1000/100000 µs、700 s = 700000000 µs 原样读回 ——
+#      最后这一格正是 APNG 比 GIF 宽的地方，u16 厘秒的上限是 655.35 s），
+#      其余也取界内最优（16667、33333、42857 都读回原值；655345000 → 655344828、
+#      655355000 → 655354839，误差 172/161 µs，旧的厘秒兜底在这里差 5000 µs）。
+# @related: L4-domain/codec/video/apng.bs, tests/cases/anim_gif.bs, tests/tools/make_video_fixtures.py
+# @ai_keywords: APNG, HubVideo, acTL, fcTL, fdAT, 帧, 时长, 循环, 门禁, 对拍
+# @usage: bash tests/run.sh apng
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/codec/video/apng.bs"
+
+const TO_UNITS: I32 = 145
+const D = "./tests/data/video"
+
+# VREF 布局（与 make_video_fixtures.py:write_ref 一字对应）：
+#   4 字节 "VREF" · <IIIII 的 w, h, n, ch, loop · 然后逐帧紧密排列，
+#   每帧 = <I 的 delay_us 再加 w*h 个 RGBA 四字节元组
+#   ⇒ 第 i 帧的延时在 RF_HDR + i × (RF_DLY + w*h*4)，像素紧跟其后再 4 字节处。
+const RF_HDR = 24
+const RF_DLY = 4
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    code(tag, rc, want)
+    return
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n <= 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    let f: Ptr = hub_fopen(path as Ptr, "rb" as Ptr)
+    when f == 0:
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got)
+    return buf
+
+fn rd32(b: Ptr, o: I32) -> I32:
+    return ptr_read_u32(hub_ptr_add(b, o)) as I32
+
+fn rdb(b: Ptr, o: I32) -> I32:
+    return hub_ptr_read_u8(hub_ptr_add(b, o)) as I32
+
+# ----------------------------------------------------------------
+# 一、比对件
+# ----------------------------------------------------------------
+
+fn dly_cmp(rp: Ptr, v: HubVideo, nf: I32, rfstep: I32, hdr: I32) -> I32:
+    let bad: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        when rd32(rp, hdr + i * rfstep) != hub_video_delay(v, i as U32) as I32:
+            bad = bad + 1
+        i = i + 1
+    return bad
+
+# ★`hdr` = 头部长度（8-bit 为 24，16-bit 为 26：多出来的 2 字节是 `VREF16` 的 "16"）。
+# ★`deep` = 1 表示 16-bit 夹具，像素是 **ch × u16**（每通道 2 字节），不是固定 4 字节 RGBA。
+#
+# 这里原先是一处**两个缺陷叠在一起**的地方，记账如下：
+#   ① 16-bit 与 8-bit 两套赋值**并排写在同一层**、没有 `when deep:` 分支 ——
+#      后写的 8-bit 版把先写的 16-bit 版**全覆盖**，于是 `hub_ptr_read_u16` 那两行
+#      是死代码，16-bit 像素一律按 8-bit 比 ⇒ 全错。
+#   ② `pstride` 固定写 4（RGBA 四字节/像素），而 16-bit 是 `ch*2` ⇒ 偏移也错。
+# 两处都改成按 `deep` 分派（不是"两套都写、指望后写的不生效"）。
+fn px_cmp(rp: Ptr, v: HubVideo, w: I32, h: I32, ch: I32, nf: I32, rfstep: I32, hdr: I32, deep: I32) -> I32:
+    let bad: I32 = 0
+    let tot: I32 = w * h
+    let pstride: I32 = 4              # 8-bit：RGBA 始终按 4 字节/像素
+    when deep != 0:
+        pstride = ch * 2              # 16-bit：每通道一个 u16
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let base: Ptr = hub_video_frame_ptr(v, i as U32)
+        when base == 0:
+            return bad + 1
+        let q0: I32 = hdr + i * rfstep + RF_DLY
+        let p: I32 = 0
+        loop:
+            when p >= tot:
+                break
+            let ro: I32 = q0 + p * pstride
+            let c: I32 = 0
+            # 8-bit 真值表**一律按 RGBA 四字节存**（灰度也存成 r=g=b、a=255），而 IR 的面
+            # 只有 ch 个通道。逐通道各取该取的那一格：拿「第 c 个字节」直接对第 c 个
+            # RGBA 分量，在 ch=1 上就是把右邻像素的灰度读进来了 —— 比对件的这个错会让
+            # 一张完全正确的解码被判成 24 处失配（第一版就栽在这，故此处逐通道写）。
+            # ★16-bit 档是单样本一格（深档）：wantc/gotc 走 u16，灰度的 r=g=b 自述不上。
+            loop:
+                when c >= ch:
+                    break
+                let wantc: I32 = 0
+                let gotc: I32 = 0
+                when deep != 0:
+                    wantc = hub_ptr_read_u16(hub_ptr_add(rp, ro + c * 2)) as I32
+                    gotc = hub_ptr_read_u16(hub_ptr_add(base, (p * ch + c) * 2)) as I32
+                else:
+                    wantc = rdb(rp, ro + c)
+                    gotc = rdb(base, p * ch + c)
+                when gotc != wantc:
+                    bad = bad + 1
+                c = c + 1
+            # 8-bit 的「灰度存成 r=g=b」自述只在 8-bit 档成立；16-bit 是单样本，不适用
+            when deep == 0 && ch < 3:
+                when rdb(rp, ro + 1) != rdb(rp, ro) || rdb(rp, ro + 2) != rdb(rp, ro):
+                    bad = bad + 1
+            p = p + 1
+        i = i + 1
+    return bad
+
+# 两帧序列的逐像素失配数（编码自洽档用：APNG 编码不动像素，所以这一格要求 0）
+fn px_between(v1: HubVideo, v2: HubVideo, w: I32, h: I32, ch: I32, nf: I32) -> I32:
+    let bad: I32 = 0
+    let tot: I32 = w * h * ch
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let a: Ptr = hub_video_frame_ptr(v1, i as U32)
+        let b: Ptr = hub_video_frame_ptr(v2, i as U32)
+        when a == 0 || b == 0:
+            return bad + 1
+        let p: I32 = 0
+        loop:
+            when p >= tot:
+                break
+            when rdb(a, p) != rdb(b, p):
+                bad = bad + 1
+            p = p + 1
+        i = i + 1
+    return bad
+
+# 延时误差档：**性质**而不是重抄公式 —— 编码侧要么无损、要么误差不超过半个厘秒。
+# 把 (us+5000)/10000 再抄一遍就只是「编码器自己说自己对」（§209）。
+fn dly_within(v1: HubVideo, v2: HubVideo, nf: I32, tol: I32) -> I32:
+    let bad: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let a: I32 = hub_video_delay(v1, i as U32) as I32
+        let b: I32 = hub_video_delay(v2, i as U32) as I32
+        let d: I32 = b - a
+        when d < 0:
+            d = 0 - d
+        when d > tol:
+            bad = bad + 1
+        i = i + 1
+    return bad
+
+# ----------------------------------------------------------------
+# 二、解档：一份夹具 = 8 句
+# ----------------------------------------------------------------
+
+fn one(base: Ptr) -> I32:
+    let rp: Ptr = hub_format("%s/%s.ref" as Ptr, D, base)
+    let gp: Ptr = hub_format("%s/%s.png" as Ptr, D, base)
+    let lc: Ptr = ptr_calloc(4, 1)
+    let ref: Ptr = slurp(rp, lc)
+    let rn: I32 = 0
+    when ref != 0:
+        rn = ptr_read_i32(lc)
+    # ★**两个魔数**（夹具生成器 write_ref 的口径）：
+    #   8-bit   → `VREF`   + <IIIII>，像素固定 4 字节/像素（RGBA 四元组）
+    #   16-bit  → `VREF16` + <IIIII>，像素是 **ch × u16**
+    # 原实现只认 `VREF`，于是 `VREF16` 的 "16" 两个 ASCII 字节被当成 w 的低位 ——
+    # w 读成 144945、h/n 读成 131072、ch 读成 65536，随后 `dly_cmp` 拿这个垃圾 nf
+    # 越界读，直接 SIGSEGV（"1" = 0x31，"6" = 0x36）。
+    let deep: I32 = 0
+    when ref != 0 && rn >= 6 && rdb(ref, 4) == 49 && rdb(ref, 5) == 54:
+        deep = 1
+    let hb: I32 = 4          # 魔数长度
+    when deep != 0:
+        hb = 6
+    let hdr: I32 = hb + 20   # 魔数 + <IIIII>
+
+    let vp: Ptr = 0 as Ptr
+    when ref != 0 && rn >= hdr:
+        ptr_write_i32(lc, 0)
+        let buf: Ptr = slurp(gp, lc)
+        let n: I32 = ptr_read_i32(lc)
+        when buf != 0:
+            vp = apng_decode(buf, n)
+            ptr_free(buf)
+    u(hub_format("%s.dec" as Ptr, base), yes(vp != 0), 1)
+    when vp == 0:
+        u(hub_format("%s.w" as Ptr, base), -1, -2)
+        u(hub_format("%s.h" as Ptr, base), -1, -2)
+        u(hub_format("%s.n" as Ptr, base), -1, -2)
+        u(hub_format("%s.ch" as Ptr, base), -1, -2)
+        u(hub_format("%s.loop" as Ptr, base), -1, -2)
+        u(hub_format("%s.dly" as Ptr, base), -1, -2)
+        u(hub_format("%s.px" as Ptr, base), -1, -2)
+        ptr_free(lc)
+        when ref != 0:
+            ptr_free(ref)
+        return 0
+    let v: HubVideo = *(vp as *HubVideo)
+    let nf: I32 = rd32(ref, hb + 8)
+    let rw: I32 = rd32(ref, hb + 0)
+    let rh: I32 = rd32(ref, hb + 4)
+    let rch: I32 = rd32(ref, hb + 12)
+    let rloop: I32 = rd32(ref, hb + 16)
+    # 每像素字节数：8-bit 档固定 4（RGBA 四元组）；16-bit 档是 ch × u16
+    let pstep: I32 = 4
+    when deep != 0:
+        pstep = rch * 2
+    let rfstep: I32 = RF_DLY + rw * rh * pstep
+    u(hub_format("%s.w" as Ptr, base), v.width as I32, rw)
+    u(hub_format("%s.h" as Ptr, base), v.height as I32, rh)
+    u(hub_format("%s.n" as Ptr, base), v.frame_count as I32, nf)
+    u(hub_format("%s.ch" as Ptr, base), v.channels as I32, rch)
+    u(hub_format("%s.loop" as Ptr, base), v.loop_count as I32, rloop)
+    u(hub_format("%s.dly" as Ptr, base), dly_cmp(ref, v, nf, rfstep, hdr), 0)
+    u(hub_format("%s.px" as Ptr, base), px_cmp(ref, v, rw, rh, v.channels as I32, nf, rfstep, hdr, deep), 0)
+    hub_video_free(v)
+    hub_free(vp)
+    ptr_free(ref)
+    ptr_free(lc)
+    return 1
+
+# ----------------------------------------------------------------
+# 三、拒档：一份必须回空指针
+# ----------------------------------------------------------------
+
+fn rej(base: Ptr) -> I32:
+    let gp: Ptr = hub_format("%s/%s.png" as Ptr, D, base)
+    let lc: Ptr = ptr_calloc(4, 1)
+    let buf: Ptr = slurp(gp, lc)
+    let n: I32 = ptr_read_i32(lc)
+    let vp: Ptr = 0 as Ptr
+    when buf != 0:
+        vp = apng_decode(buf, n)
+    u(hub_format("apng.rej.%s" as Ptr, base), yes(vp == 0), 1)
+    when vp != 0:
+        hub_video_free(*(vp as *HubVideo))
+        hub_free(vp)
+    ptr_free(lc)
+    when buf != 0:
+        ptr_free(buf)
+    return 0
+
+# ----------------------------------------------------------------
+# 四、编码自洽档
+# ----------------------------------------------------------------
+
+fn rtfail(base: Ptr):
+    u(hub_format("%s.rt.bytes" as Ptr, base), -1, 1)
+    u(hub_format("%s.rt.n" as Ptr, base), -1, -2)
+    u(hub_format("%s.rt.ch" as Ptr, base), -1, -2)
+    u(hub_format("%s.rt.loop" as Ptr, base), -1, -2)
+    u(hub_format("%s.rt.px" as Ptr, base), -1, -2)
+    u(hub_format("%s.rt.dly" as Ptr, base), -1, -2)
+    return
+
+fn rt(base: Ptr) -> I32:
+    let gp: Ptr = hub_format("%s/%s.png" as Ptr, D, base)
+    let lc: Ptr = ptr_calloc(4, 1)
+    let buf: Ptr = slurp(gp, lc)
+    let n: I32 = ptr_read_i32(lc)
+    ptr_free(lc)
+    when buf == 0:
+        rtfail(base)
+        return 0
+    let vp1: Ptr = apng_decode(buf, n)
+    ptr_free(buf)
+    when vp1 == 0:
+        rtfail(base)
+        return 0
+    let v1: HubVideo = *(vp1 as *HubVideo)
+    let s: HubSlice = apng_encode(v1)
+    u(hub_format("%s.rt.bytes" as Ptr, base), yes((s.len as I32) > 0), 1)
+    let vp2: Ptr = 0 as Ptr
+    when (s.len as I32) > 0:
+        vp2 = apng_decode(s.data, s.len as I32)
+    when vp2 == 0:
+        u(hub_format("%s.rt.n" as Ptr, base), -1, -2)
+        u(hub_format("%s.rt.ch" as Ptr, base), -1, -2)
+        u(hub_format("%s.rt.loop" as Ptr, base), -1, -2)
+        u(hub_format("%s.rt.px" as Ptr, base), -1, -2)
+        u(hub_format("%s.rt.dly" as Ptr, base), -1, -2)
+    else:
+        let v2: HubVideo = *(vp2 as *HubVideo)
+        let nf: I32 = v1.frame_count as I32
+        u(hub_format("%s.rt.n" as Ptr, base), v2.frame_count as I32, nf)
+        u(hub_format("%s.rt.ch" as Ptr, base), v2.channels as I32, v1.channels as I32)
+        u(hub_format("%s.rt.loop" as Ptr, base), v2.loop_count as I32, v1.loop_count as I32)
+        u(hub_format("%s.rt.px" as Ptr, base),
+          px_between(v1, v2, v1.width as I32, v1.height as I32, v1.channels as I32, nf), 0)
+        u(hub_format("%s.rt.dly" as Ptr, base), dly_within(v1, v2, nf, 5000), 0)
+        hub_video_free(v2)
+        hub_free(vp2)
+    slice_free(s)
+    hub_video_free(v1)
+    hub_free(vp1)
+    return 1
+
+# ----------------------------------------------------------------
+# 五、政策档
+# ----------------------------------------------------------------
+
+# 造一张 n 帧 w×h 的片子：像素按公式来，通道/延时/循环按参数来
+fn mkv(w: I32, h: I32, nf: I32, ch: I32, us: I32, lp: I32) -> HubVideo:
+    let fmt: I32 = HUB_IMG_FMT_RGB
+    when ch == 4:
+        fmt = HUB_IMG_FMT_RGBA
+    when ch == 1:
+        fmt = HUB_IMG_FMT_GRAY
+    when ch == 2:
+        fmt = HUB_IMG_FMT_GRAYA
+    let v: HubVideo = hub_video_create(w as U32, h as U32, nf as U32, ch as U8, 8 as U8, fmt as U8)
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        hub_video_set_delay(v, i as U32, us as U32)
+        let base: Ptr = hub_video_frame_ptr(v, i as U32)
+        let p: I32 = 0
+        loop:
+            when p >= w * h:
+                break
+            hub_ptr_write_u8(hub_ptr_add(base, p * ch), (p * 7 + i * 40) as U8)
+            when ch >= 3:
+                hub_ptr_write_u8(hub_ptr_add(base, p * ch + 1), (200 - p * 3) as U8)
+                hub_ptr_write_u8(hub_ptr_add(base, p * ch + 2), (p + i * 90) as U8)
+            when ch == 4:
+                hub_ptr_write_u8(hub_ptr_add(base, p * ch + 3), (p + i) as U8)
+            when ch == 2:
+                hub_ptr_write_u8(hub_ptr_add(base, p * ch + 1), (p + i) as U8)
+            p = p + 1
+        i = i + 1
+    v.loop_count = lp as U32
+    return v
+
+fn enc_rej(name: Ptr, v: HubVideo) -> I32:
+    let s: HubSlice = apng_encode(v)
+    let bad: I32 = yes((s.len as I32) == 0)
+    slice_free(s)
+    u(name, bad, 1)
+    return bad
+
+fn enc_ok(name: Ptr, v: HubVideo) -> I32:
+    let s: HubSlice = apng_encode(v)
+    let bad: I32 = yes((s.len as I32) > 0)
+    slice_free(s)
+    u(name, bad, 1)
+    return bad
+
+# 延时收据：编出去再解回来，把「往哪一边损失、损失多少」钉成读数。
+# 这一句不是「测试通过」而是**收据**：谁改了舍入口径，金标立刻变。
+fn qrec(name: Ptr, us: I32, want: I32):
+    let g: HubVideo = mkv(2, 2, 1, 3, us, 0)
+    let s: HubSlice = apng_encode(g)
+    let got: I32 = -1
+    when (s.len as I32) > 0:
+        let vp: Ptr = apng_decode(s.data, s.len as I32)
+        when vp != 0:
+            let v: HubVideo = *(vp as *HubVideo)
+            got = hub_video_delay(v, 0 as U32) as I32
+            hub_video_free(v)
+            hub_free(vp)
+    slice_free(s)
+    u(name, got, want)
+    hub_video_free(g)
+    return
+
+fn main() -> I32:
+    # ================= ① 解档：构造真值 .ref 逐格比对 =================
+    one("vp_2f_4x3" as Ptr)
+    one("vp_3f_2x2_plays2" as Ptr)
+    one("vp_1f_2x2" as Ptr)
+    one("vp_3f_8x8_rgba" as Ptr)
+    one("vp_2f_3x2_gray" as Ptr)
+    one("vp_2f_2x2_denden0" as Ptr)
+    one("vp_2f_2x2_round" as Ptr)        # 2/3 s：四舍五入方向（旧夹具全在向下那一半）
+    one("vp_2f_5x4_pil" as Ptr)          # 第三方写手（Pillow）产出的字节
+    # ★位深 16 接受档（bug.md §276）：灰 / 彩，大端样本 vs 构造表 + Pillow 高字节。
+    one("vp_2f_2x2_gray16" as Ptr)
+    one("vp_2f_4x3_rgb16" as Ptr)
+
+    # ================= ② 拒档 =================
+    rej("vp_rej_subrect" as Ptr)         # 子矩形帧：合成语义本轮不做 ⇒ 明确拒
+    rej("vp_rej_blend1" as Ptr)          # blend_op=1：裁判的混合与规范不同 ⇒ 明确拒
+    rej("vp_rej_disp2" as Ptr)           # dispose_op=2：要快照栈
+    rej("vp_rej_16bit_pal" as Ptr)       # 位深 16 + 调色板色型：位深上限就是 8 ⇒ 明拒
+    rej("vp_rej_ilv" as Ptr)             # Adam7 交织基图
+    rej("vp_rej_noactl" as Ptr)          # 没有 acTL：不是动画，本层不冒充单帧解码器
+    rej("vp_rej_seq" as Ptr)             # fcTL/fdAT 序号跳号
+    rej("vp_rej_fctlseq" as Ptr)         # 仅 fcTL 序号跳号（fdAT 连续）
+    rej("vp_rej_delayover" as Ptr)       # 65535/1 s 越 U32 微秒：明拒不钳位
+    rej("vp_rej_count" as Ptr)           # acTL 谎报帧数
+    rej("vp_rej_zerodim" as Ptr)         # fcTL 尺寸为 0
+    rej("vp_rej_magic" as Ptr)           # 坏魔数
+
+    # ================= ③ 编码自洽（真裁判见 T-VID-REF）=================
+    rt("vp_2f_4x3" as Ptr)
+    rt("vp_3f_2x2_plays2" as Ptr)
+    rt("vp_1f_2x2" as Ptr)
+    rt("vp_3f_8x8_rgba" as Ptr)
+    rt("vp_2f_3x2_gray" as Ptr)
+    rt("vp_2f_5x4_pil" as Ptr)
+
+    # ================= ④ 政策判据 =================
+    let a: HubVideo = mkv(2, 2, 1, 3, 40000, 1)
+    enc_ok("apng.enc.loop1" as Ptr, a)   # APNG 有 num_plays=1 这一格（GIF 没有）
+    hub_video_free(a)
+    let b: HubVideo = mkv(2, 2, 1, 3, -1, 0)
+    enc_rej("apng.enc.delay" as Ptr, b)  # IR 延时 = 0xFFFFFFFF µs：最优分数 4295/1 读回 4295000000 µs 越 U32 ⇒ 明拒
+    hub_video_free(b)
+    let c: HubVideo = mkv(4, 3, 2, 3, 40000, 0)
+    c.row_stride = (4 * 3 + 4) as U32
+    enc_rej("apng.enc.stride" as Ptr, c)
+    hub_video_free(c)
+    let d: HubVideo = hub_video_create(2 as U32, 2 as U32, 1 as U32, 3 as U8, 16 as U8, HUB_IMG_FMT_RGB as U8)
+    enc_rej("apng.enc.depth" as Ptr, d)
+    hub_video_free(d)
+    let e: HubVideo = hub_video_create(2 as U32, 2 as U32, 1 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    enc_rej("apng.enc.chmix" as Ptr, e)  # 通道数与格式不符：不许挑一个色型写下去
+    hub_video_free(e)
+    let f: HubVideo = hub_video_create(2 as U32, 2 as U32, 0 as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    enc_rej("apng.enc.noframes" as Ptr, f)
+    hub_video_free(f)
+    let g2: HubVideo = hub_video_create(2 as U32, 2 as U32, 1 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_PAL as U8)
+    enc_rej("apng.enc.pal" as Ptr, g2)
+    hub_video_free(g2)
+    # 「格式没说」在 APNG 里没有格子 ⇒ 按 0（无限）显式写下来（见 apng_encode 那段 ★）
+    let hh: HubVideo = mkv(2, 2, 1, 3, 40000, 0)
+    hh.loop_count = HUB_VIDEO_LOOP_UNDECLARED as U32
+    let sh: HubSlice = apng_encode(hh)
+    u("apng.enc.undecl.bytes", yes((sh.len as I32) > 0), 1)
+    let got7: I32 = -1
+    when (sh.len as I32) > 0:
+        let vp7: Ptr = apng_decode(sh.data, sh.len as I32)
+        when vp7 != 0:
+            let v7: HubVideo = *(vp7 as *HubVideo)
+            got7 = v7.loop_count as I32
+            hub_video_free(v7)
+            hub_free(vp7)
+    u("apng.enc.undecl.loop", got7, 0)
+    slice_free(sh)
+    hub_video_free(hh)
+
+    qrec("apng.enc.exact.1000" as Ptr, 1000, 1000)         # 1/1000 s：走查里误差 0 早退 ⇒ 无损
+    qrec("apng.enc.exact.100000" as Ptr, 100000, 100000)   # 1/10 s：同上
+    # ★这三格是「退厘秒 vs 最优分数」的对照：旧的厘秒兜底会把 16667 写成 20000、
+    #   33333 写成 30000、42857 写成 40000（最多差 3.3 ms 一帧）；有界最优近似读回来无损。
+    qrec("apng.enc.quant.16667" as Ptr, 16667, 16667)      # ≈60 fps
+    qrec("apng.enc.quant.33333" as Ptr, 33333, 33333)      # ≈30 fps（NTSC 的 33367 同理）
+    qrec("apng.enc.quant.42857" as Ptr, 42857, 42857)      # 夹具 vp_2f_4x3 第二帧的那个读数
+    # ★这两格把「APNG 的延时比 GIF 宽」钉成读数，而不是留在注释里：
+    #   GIF 的字段是 u16 **厘秒**，上限 655.35 s；APNG 的字段是 u16/u16 的**秒**有理数，
+    #   700 s 约分成 700/1 ⇒ 一字不差地写得出、也读得回。同一个 IR 读数在两种格式里
+    #   一个写得一个写不出，是格式能力之差（与 loop_count=1 那格同一族对照）。
+    qrec("apng.enc.rational.700000000" as Ptr, 700000000, 700000000)
+    # 厘秒兜底够不着的地方：655345000 µs 用 19005/29 读回 655344828（差 172 µs，远好于
+    # 退厘秒的 5000 µs）；655355000 µs 原先「两头都越界」而拒，现在写 20316/31 读回
+    # 655354839。旧的「655355000 写不出」界线被最优近似挪到了 U32 往返那一条。
+    qrec("apng.enc.quant.655345000" as Ptr, 655345000, 655344828)
+    qrec("apng.enc.quant.655355000" as Ptr, 655355000, 655354839)
+
+    when units != TO_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, TO_UNITS) as Ptr)
+    code("apng.units" as Ptr, yes(units == TO_UNITS), 1)
+    hub_println(hub_format("== apng 对拍完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails

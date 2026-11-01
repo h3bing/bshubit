@@ -19058,3 +19058,2197 @@ JFIF 的 APP0 段里，版本号是**两个字节**（major、minor；T.81 B.2 /
 `enc12` 7/7、`exif` 9/9、`restart` 9/9、`dqt` 3/3 —— **41/41 全承重**。
 
 §232 END
+
+## §233 net_pipe 阶段计划驱动器收口 + MIN_I64 渲染 + 注入基线同步门禁 —— 2026-10-21
+
+### 一、缺口：驱动器只写了一半
+
+`L5-pipe/net_pipe.bs` 里已有一版**未提交**的阶段计划驱动器（`plan` / `plan_len` /
+`plan_cur` + `net_conn_plan_set` / `net_plan_step` / `net_conn_run`），但没有门禁、
+没有 `gap_todo` 条目、没有本账本记录。逐行读下来，语义上有四处没定义清楚：
+
+1. **`plan_set` 不做校验**：只查 `plan != 0 && n > 0`，未知阶段号（如 99）和
+   `NET_STAGE_FREE_CTX` 都收下 ⇒ 错误被推迟到 `run` 中途才暴露，且计划已被提交。
+2. **`FREE_CTX` 被当可执行阶段静默跳过**：`net_plan_step` 返回 `NET_ERR_SKIP`。
+   它本是 `net_conn_bind` 的**绑定专用**阶段（close 已统一做资源回收），
+   写进计划应判无效，而不是「看起来跑了、其实什么也没做」。
+3. **`run` 返回最后一段的 rc**：计划以 RECV（成功回文本长度 1）或空槽 SKIP（1）
+   结尾时，调用方拿到 1 —— 与「失败」无法区分。完成必须是 `NET_ERR_OK`。
+4. **失败段游标**没有任何判据钉住；`plan_set` 失败时是否改动旧计划也没定义。
+
+修法（语义写成源码头注释，门禁逐条钉）：
+
+- 新增 `net_plan_stage_ok`：只认 connect/auth/handshake/send/recv/close 六段；
+  `FREE_CTX` 与未知号一律 0。
+- `net_conn_plan_set` **先整体校验再提交**：任一段非法返回 `NET_ERR_STAGE`，
+  旧 `plan`/`plan_len`/`plan_cur` 原封不动（原子性）。
+- `net_conn_run` 运行期对调用方持有的数组**再校验一次**（数组可能在 set 之后被改坏），
+  坏段原地停、不推进游标；`rc < 0` 停在该段并返回该 rc；全部走完返回
+  `NET_ERR_OK`，游标停在 `len` ⇒ 再调一次直接 OK（幂等，不重放）。
+- `net_plan_step` 删掉 `FREE_CTX` 分支，末尾统一 `NET_ERR_STAGE`。
+
+### 二、MIN_I64：旧手写十进制只输出一个负号
+
+`net_i64_str` 用 `x = -x` 取绝对值。`v = MIN_I64` 时 `-x` 溢出回绕回自身，
+`when x <= 0: break` 第一次就退出 ⇒ 只写负号，输出 `"-"`。Redis 的整数回复是
+**完整 I64 域**，MIN 是协议内输入（`hub_redis_reply_int` 直接把它交给本函数），
+不是理论边角。
+
+修法是复用 `L2-structure/hub_fmt.bs` 的 `fmt_write_int`（内部按 U64 取绝对值、
+MIN_I64 安全），本函数只负责把结果逐字节追加到 `HubSlice`。这样也消掉了
+「格式化整数」在本仓的第二份手写实现。
+
+### 三、判据
+
+`tests/cases/net_pipe_plan.bs`（22 条判线，假协议、不出网）：
+
+    A 六阶段顺序执行 + SKIP/OK 都算成功 + 走完幂等
+    B rc<0 即停、游标停在故障段、恢复后从该段续跑
+    C plan_set 原子校验（无计划/零长/未知阶段/FREE_CTX）、失败不覆盖已提交的旧计划
+    D set 后把数组改坏 ⇒ run 原地停；改回后续跑
+    E 空槽阶段 = SKIP，计划末尾不再回 1
+    F host/port 由 opts 兜底
+    G plan_set 重置游标（同一计划可重跑）
+
+`tests/cases/net_pipe_i64.bs`（10 条判线）：0 / 正负个位 / 两位 / 万亿 / I64_MAX /
+**I64_MIN** 的十进制逐字节比对。
+
+### 四、反向注入：先量红集，再登记
+
+`tests/tools/inject_net_pipe_plan.py` **6/6 承重、族外 0**：
+
+    ①run-return-last          完成回最后一段 rc      红 a.run,a.idem,b.resume,c.valid,c.atomic,d.resume,e.skip,f.opts,g.reset
+    ②set-no-validate          plan_set 不校验         红 c.unknown,c.free_ctx,c.atomic_reject,c.atomic
+    ③cursor-advance-on-error  失败段也推进游标        红 b.counts
+    ④invalid-advance          运行期坏段也推进游标    红 d.resume
+    ⑤free-ctx-runnable        FREE_CTX 当可执行段     红 c.free_ctx
+    ⑥completed-not-idempotent 完成把游标清零          红 a.idem
+
+`tests/tools/inject_net_pipe_i64.py` **1/1**：把 MIN 的旧可观察行为（只写负号）
+塞回去，**只红 `i64.min`**，其余九档必须全绿。
+
+★第一版注入有两条期望登记错了，是**实测后改期望、不是改门禁**：
+
+- ③原以为 `d.resume` 也会红。实际 D 的坏段在**运行期校验**处就停下，
+  根本没进 `net_plan_step`，所以移游标的注入碰不到它 ⇒ 为此另立④专门钉运行期这条路。
+- ⑥原注入写成「循环顶部直接 return 错误」，结果**第一次 run 的所有档都红**
+  （每份计划走完都会回到循环顶部）⇒ 改成「完成时把游标清零」，
+  只让**第二次 run** 重放，红集才精确到 `a.idem`。
+
+这两条与 §228/§232 同一条纪律：**期望红集必须先量**；「注入没红」和「红在别处」
+一样是失败信号，不能靠放宽判据把它抹平。
+
+### 五、★缺口：注入基线会静默回滚修复
+
+`tests/tools/inject_net_sendrecv.py` 等脚本每次都先从
+`tests/data/net_pipe_inject_base.bs` 还原再注入。该基线停在驱动器加入**之前**
+（`NET_PIPE_SIZE=120`、无 plan 字段）⇒ 只要有人跑一次旧注入脚本，整块驱动器
+和 136 字节布局就会被**静默还原**，而注入结果还可能全绿（金标也是旧的）。
+
+新增 `tests/inject_base_sync.sh`：解析每个 `inject_*.py` 里声明的
+`(TARGET|SRC, BASE)` 与 `(GATE, GBASE|GATE_BASE)`，逐字节比对，缺文件/不一致都红。
+首次运行 **pairs=26 diff=2**：
+
+- `net_pipe.bs` → 基线落后（功能漂移，正是本节的驱动器）；
+- `png.bs` → 基线落后（仅注释，§231 改交织说明时漏同步，同样会回滚文档）。
+
+两条都已同步，现为 **26/26 一致**。该门禁已进 `tests/all_gates.sh`（默认
+**九道**，头部清单同步改为九道）。
+
+### 六、账目
+
+- `bash tests/all_gates.sh` → **9/9 PASS**（新增的 `inject_base_sync.sh` 在列）。
+- `L5-pipe/net_pipe.bs`：驱动器语义收口、`NET_ERR_OK` 返回值、MIN_I64 修复、
+  新增 `hub_fmt` import。
+- 新增门禁 2 张（`net_pipe_plan` 22 判线、`net_pipe_i64` 10 判线）+ 注入脚本 2 个
+  （6+1 条）+ 基线同步门禁 1 道。
+- `tests/data/net_pipe_inject_base.bs` / `png_inject_base.bs` 已与被验对象逐字节同步；
+  `inject_net_sendrecv.py` 在同步后的基线上重跑 **15/15**，确认没有回滚既有修复。
+
+§233 END
+
+## §234 无损 JPEG（SOF3）解码 + 编码落地 —— §223/§230/§231 的「libjpeg 没有无损」前提被第三次推翻 —— 2026-10-21
+
+### 一、缺口与裁判
+
+§223 把 SOF3/7/11/13-15 一并记成「无独立裁判、未收」；§230/§231 收算术档时又重复了
+「libjpeg 没有无损编解码器」这句。**这句只对 libjpeg-turbo < 3.0 成立**：3.0 起
+`cjpeg -lossless` / `djpeg` 支持 SOF3，3.2.0 的普通构建直接可用。本轮用本机编的
+`/tmp/opencode/jt3/build/{cjpeg,djpeg}`（libjpeg-turbo 3.2.0）当裁判：
+
+    cjpeg -precision P -lossless PRED -outfile x.jpg x.ppm
+    djpeg -outfile x.ppm x.jpg        # 金标 = 外部 libjpeg 解回的裸样本
+
+所以「无损没有裁判」是**旧读数**，不是规格限制。仍无裁判的只剩分层/差分族
+（SOF5-7、SOF11、SOF13-15），本轮继续明拒。
+
+### 二、解码（SOF3，T.81 Annex H）
+
+`jpeg.bs` 的帧解析新增 SOF3：precision **2..16**、分量数 1/3、无损帧的
+h=v=1（子采样明拒）；`j_scan_ll` 按样本解码差分，`j_ll_predict` 实现预测器
+1..7（左、上、左上、A+B−C、A+((B−C)>>1)、B+((A−C)>>1)、(A+B)>>1），
+`j_render_ll` 按 `Pt` 左移并输出 8/16-bit。四个容易写错的点都单独钉住：
+
+1. **区间首行**：扫描/重启区间的第一行**整行**用 1-D 预测（首样本用
+   `1 << (P−Pt−1)`，其余用左邻），不是只对第一格用初始值；第一行结束后才切回
+   2-D 预测器。这是 libjpeg `jdlossls.c:jpeg_undifference_first_row` 的行为，
+   首行 + DRI 的注入能精确照出。
+2. **类别 16**：差分 16 位是特例，固定 `+32768`，**不读附加位**；普通
+   `nbits` 路径若也读 16 位追加位，位流会在该样本后整体错位。
+3. **点变换 Pt**：重建值是 `(pred + diff) & 0xFFFF`，渲染时才左移 `Pt`；
+   `Al=Pt` 必须 `0 ≤ Pt < P`，且每个分量可以在各自扫描里取不同 Pt（上下文
+   `X_LL_AL+ci` 逐分量存）。
+4. **重启间隔**：无损 MCU 就是一个样本，一行 = 宽。libjpeg 解码器在
+   `jddiffct.c:start_input_pass` 也要求 `DRI % 宽 == 0`；本仓跟随这条约束，
+   非整数倍明拒（`rej_ll_dri.jpg` 用 2×2、DRI=5 构造：无守卫时能解，有守卫时拒）。
+
+RGB 无损按 **R/G/B 直出**，不做 YCbCr 逆变换；`cjpeg -lossless` 的 RGB 档写
+Adobe APP14 transform=0，本仓编码器也写同一形状。没有 APP14 的三分量无损流
+按 RGB 处理（已在头注释记明；无损 YCbCr→RGB 列未收，不静默猜）。
+
+### 三、编码（`jpeg_encode_lossless`）
+
+新增独立入口（不塞进 `jpeg_codec()` 的单一 encode 回调，因为无损/有损需要
+不同配置）：灰度写 JFIF；RGB 写 Adobe APP14 transform=0 且分量 ID 用 `R/G/B`
+（**少了这个，libjpeg 会把三分量猜成 YCbCr，输出整图偏色**）。DHT 覆盖类别
+0..16，SOF3/SOS 字段按 H.1.2 写，支持预测器 1..7、precision 2..16、Pt 与
+DRI。`j_enc_dri` 在无损档**归一化到宽度的整数倍**：`cjpeg -restart N` 在无损
+模式里 N 是 MCU 行数，直接照抄 DCT 口径会写出 libjpeg 自己拒收的半行重启。
+
+### 四、夹具、门禁与外部裁判
+
+- 独立解码：**45 张** `ll_*.jpg`（P=2..16 全档、预测器 1..7、灰度/RGB、
+  噪声/满量程、Pt=2、类别 16、DRI/RSTn），金标全部是 **3.2.0 `djpeg`** 解回的
+  裸样本；门禁 `jpeg_lossless` 逐样本 `max|Δ|=0`。
+- 编码外部裁判：`tests/probe/jpeg_ll_enc_dump.bs` 把本仓 8 条代表性输出落成
+  `llenc_*.jpg`（灰度/RGB × 8/12/16-bit × 预测器 1/4/6/7 × 重启 × Pt=2），
+  `tests/tools/jpeg_ll_enc_ref.py` 用 **3.2.0 `djpeg`** 解回 `llenc_*.ref`；
+  门禁再拿 BS 解码器对这些**入库字节**逐样本比。外部 djpeg 全部接受、无警告。
+- 拒档 8 张：SOF7/SOF11/SOF13/SOF15、precision=1、子采样、4 分量、非整数倍
+  DRI；全部回 0。
+- 编码活体：灰度/RGB、8/12/16-bit、预测器 1..7、重启、Pt 全部现编现解对原图，
+  逐样本相等；另直接读 SOF3/APP14/DRI/SOS 字节，钉结构与 DRI 归一化。
+- 门禁 `jpeg_lossless`：**493 units、0 fails**，确定性重跑一致。
+
+### 五、反向注入 `tests/tools/inject_jpeg_lossless.py`：10/10 全承重
+
+    ①ll_dc16_special      类别 16 退回普通追加位      红 11
+    ②ll_first_row_restart 区间首行不切 1-D            红 5
+    ③ll_restart_norm      无损 DRI 不归一化            红 2（DRI 字节 + 活体重启解不出）
+    ④ll_range_guard       放开 precision 2..16 下界    红 1
+    ⑤ll_app14_omit        RGB 不写 APP14              红 4
+    ⑥ll_prec_min          P<2 不拒                     红 1
+    ⑦ll_subsamp_guard     无损子采样不拒               红 1
+    ⑧ll_point_transform   Pt 左移丢掉                  红 3
+    ⑨ll_dri_multiple      解码不查 DRI 整数倍           红 1
+    ⑩ll_dht_17            DHT 只写 16 个类别            红 15
+
+  ★⑨的夹具是「2×2、DRI=5」：无守卫时样本总数 4 < 5，重启永不触发 ⇒ **能正常
+  解出**；有守卫才拒。这样注入才是承重的，不是「两条路都返回 null」的假判据。
+  ★③同时证明编码归一化与解码守卫：不归一化时 DRI=7，活体自产流被自己的解码器
+  按整数倍规则拒收。
+
+### 六、本轮顺带修掉的全量回归红：§232 把 `plans/gap_todo.bs` 的字符串/结构截断
+
+全量 `bash tests/run.sh` 在 JPEG 之外报 `FAIL gap_todo`：`plans/gap_todo.bs` 的
+T-IMG-04 `est_note` 在 §232 编辑时**漏了收尾引号和 `GapTodo` 的 `}`**，编译器
+把后续字段当成新的顶层标识符（`id/gap/probe/want/...` 六条 E1005）。补回
+`" },` 后 `--check` 通过、`--run` 与金标逐字节一致。教训与 §233 同族：
+**改了文档/账本也必须跑全量门禁**；`gap_todo` 自己就是那张「读数过期会被抓」
+的网。`tests/tools/inject_gap_todo.py` 仍为 14/14（既有网没有退化）。
+
+### 七、账目
+
+- `bash tests/run.sh jpeg_lossless` → **PASS=1 FAIL=0**（493 units）。
+- `python3 tests/tools/inject_jpeg_lossless.py` → **10/10 承重、0 未命中**。
+- `tests/data/jpeg/`：新增 45 张 `ll_*`（含 `.ref`）、8 张 `llenc_*` + `.ref`、
+  8 张 `rej_ll_*`；`tests/data/jpeg_inject_base.bs` 与源逐字节同步。
+- `tests/all_gates.sh` → **9/9 PASS**；全量 `tests/run.sh` 在补回 `gap_todo` 的 `" },` 后复跑 → **PASS=216 FAIL=0**。
+- 仍未收（诚实记名）：SOF5-7/11/13-15（差分/分层/无损算术）、算术编码**写侧**、
+  无损 4 分量、无损 YCbCr→RGB、JPEG-LS。它们没有「已有能力却被误记成未收」，
+  是真正的下一步，不是本轮遗漏。
+
+§234 END
+
+## §235 `plans/gap_todo.bs` 的 T-IMG-04 记录被截断 —— 全量门禁抓到的文档层语法红
+
+§232 落 JFIF 版本号修复时，T-IMG-04 的 `est_note` 行在编辑中丢了**收尾引号**
+与 `GapTodo` 结构体的 **`}`**，但 `gap_todo` 不在日常单跑列表里，直到本轮
+JPEG 收口后执行 **全量** `bash tests/run.sh` 才报：
+
+    plans/gap_todo.bs:151:9 [E1005] 未定义的标识符 'id'
+    ...（id/gap/probe/want/done_by/est_note 六条）
+
+修法：在该字符串末尾补 `" },`。修后 `bin/bshost plans/gap_todo.bs --check`
+通过，`--run --quiet` 与 `tests/expected/gap_todo.out` **逐字节一致**；
+`tests/tools/inject_gap_todo.py` **14/14** 仍全承重。
+
+★这不是 JPEG 实现的一部分，但它说明「账本自己也要进门禁」不是形式：
+一条漏掉的 `}` 会让整张缺口表编译不过，而单看 JPEG 门禁永远是绿的。
+
+§235 END
+
+## §236 顺序算术编码（SOF9）写侧落地 —— `zc`/`sc` 待发计数未清零是数据相关真 bug；K 阈值「翻转」只是对称操作 —— 2026-10-22
+
+### 一、缺口与裁判
+
+§230/§231 只收了算术档的**解码**（SOF9 顺序、SOF10 渐进），写侧一直空着。
+§223 曾把「算术写侧」记成没有独立裁判；这句和 §230/§231 的解码前提一样
+**只对旧工具链成立**。本机编的 libjpeg-turbo 3.2.0（`/tmp/opencode/jt3/build/`）
+里，`cjpeg -arithmetic` 直接产 SOF9，`djpeg` 能解 —— 裁判链一直是通的：
+
+    cjpeg -quality Q -arithmetic -sample HxV -outfile x.jpg x.ppm
+    djpeg -outfile x.ppm x.jpg        # 金标 = 外部 libjpeg 解回的裸像素
+
+所以本轮不是「又发现一个无裁判的格式」，而是把已有的 SOF9 解码能力
+**补成可写**，并用真 IJG 做双向裁判。
+
+### 二、实现（`jpeg_encode` 的算术分支）
+
+- 入口：全局 `j_enc_arith`，只收 `0/1`；`1` 表示本帧写 **SOF9 顺序算术**。
+- 范围：**8-bit**、灰度/RGB、`j_enc_ssm` **0..4 五种子采样全收**、**DRI=0**。
+- 段：写 **SOF9 + DAC**（L=0 / U=1 / K=5），**不写 DHT**；熵流直接走
+  QM-coder（`j_ae_start` / `j_ae_encode` / `j_ae_finish` / `j_ae_enc_blk`）。
+- 复用：DCT、量化、块循环与哈夫曼路径共用同一组代码，算术只替换**熵层**。
+- 明拒：**12-bit 算术**、**DRI>0 算术**、**渐进算术（SOF10）写侧**、
+  非法 `j_enc_arith` 值。`jpeg_encode_prog` 的算术请求回空，不静默降级成 SOF2。
+
+### 三、真 bug：`zc`/`sc` 发射后没有清零
+
+QM-coder 的字节输出不是「一位一字节」，而是把待发的 `0x00` 记在 `zc`、
+把待发的 `0xFF` 记在 `sc`，等下一个可发字节时成批刷出。第一版在刷出后
+**忘了把计数归零**：
+
+- `zc` 残留 ⇒ 下一轮又把同一批 `0x00` 再发一遍；
+- `sc` 残留 ⇒ 同一批 `0xFF 0x00` 被重复发。
+
+这是**数据相关**的缺陷：平坦图可能一次都不触发，4:2:2 档最先露头。
+更迷惑的是 **BS 自己解码仍「自洽」**（多余字节在 EOI 前，自己的读器不报），
+只有外部 `djpeg` 报：
+
+    Corrupt JPEG data: ... extraneous bytes before marker 0xd9
+
+修法就是两个发射分支末尾各加 `zc = 0` / `sc = 0`（`j_ae_encode` 与
+`j_ae_finish` 里所有「刷出待发字节」的出口）。门禁的**活体字节比对**
+（现编的流必须与入库的 `arenc_*.jpg` **逐字节相同**）专钉这两行；
+只做「BS 自解像素对」是抓不到的 —— 这是 §230 那类「自洽但外部不认」的续集。
+
+### 四、注入方法论：K 阈值「翻转」是 0 红，不是漏测
+
+第一版反向注入把 AC 幅值分组的判据
+
+    when k <= ack: st = acst + 189 else: st = acst + 217
+
+翻成 `k > ack`，预期能抓到「K 用错」。实测 **0 红**，加了专门混频的
+`mix_src.jpg`（同一分量里同时有 k≤K 与 k>K 的大幅值）仍然 **0 红**。
+查实原因不是夹具不够，而是这个注入**本身是对称操作**：
+
+- 两组 AC 条件化上下文的**初态相同**（都从 0 起）；
+- 把 `<=` 反过来，等价于把两组的**标签整体交换**；每个系数位置仍拿到
+  「另一组在同样历史下的状态」，算术码流**逐字节不变**；
+- 码流不变 ⇒ 活体字节比对当然不红；而且它仍能被固定用 K=5 的解码器正确解出，
+  所以这不是一个可观测缺陷。
+
+正确注入必须**破坏分组这件事**，不能只换标签：`ae_ac_k_ignore` 把判据改成
+`when k <= 1000`，所有幅值类别都挤进 189 组，实测 **21 红**，恢复后 0 红。
+这条与 §228 的「期望红集必须实测、不能猜」是同一条纪律：**先跑 `--probe`
+记录红集，再写进 `INJECTIONS`**；猜出来的「应该红」会把对称操作误记成承重。
+
+### 五、门禁与夹具
+
+- 夹具：`tests/data/jpeg/arenc_*.jpg` 共 **12 张** —— 23×19 五档
+  `c23_s0..s4`、16×12 三档 `r16_s1/s1b/s3`、灰度 `g16/g31`、
+  棋盘 `checker`、混频 `mix`。
+- 外部金标：`tests/tools/jpeg_arith_enc_ref.py` 用真 IJG `djpeg` 解回
+  `arenc_*.ref`，**12 张全部无警告**。
+- 门禁：`tests/cases/jpeg_arith_enc.bs`，**172 units**：
+  12 张 × 11 格（宽/高/通道/格式/参考长度/越界数/maxdiff/SOF9/DAC/无 DHT/EOI）
+  + 12 张活体 × 3 格（长度/字节数/**逐字节等于金标**）
+  + 4 条明拒（非法 arith、DRI>0、12-bit、渐进算术）。
+- maxdiff 钉住：`c23_s0/s1/s2=5`、`c23_s3/s4=3`、`r16_s1=4`、
+  `r16_s1b=5`、`r16_s3=3`、`g16=1`、`g31=1`、`checker=1`、`mix=1`；
+  `TOL=8`，放行档都要求 `over=0`。
+- 探针：`tests/probe/jpeg_arith_enc_dump.bs` 是**永久**夹具生成器；
+  临时 smoke 探针已删。
+
+### 六、反向注入（8/8 承重）
+
+`tests/tools/inject_jpeg_arith_enc.py`，每条都先 `--probe` 实测红集：
+
+| 注入 | 改坏的语义 | 红格 |
+|---|---|---:|
+| `ae_zc_reset` | `zc` 发射后不清零 | 10 |
+| `ae_sc_reset` | `sc` 发射后不清零 | 10 |
+| `ae_dc_ctx_hi` | 大 DC 差分的 `dc_context` 不再 +8 | 11 |
+| `ae_ac_k_ignore` | 无视 K，全部挤进 189 组 | 21 |
+| `ae_eob_skip` | 跳过 EOB 标志 | 21 |
+| `ae_dac_u` | 灰度 DAC 的 U 写 0 | 4 |
+| `ae_mps_early` | `a >= 0x8000` 改成 `0x100000` | 24 |
+| `ae_finish_overflow` | `(c & 0xF8000000)` 改成 `0x0` | 2 |
+
+恢复后基线自检 `状态=ok 红=0`；八条全部「期望格红 = 总红」，无族外附带。
+
+### 七、账目与仍明拒
+
+- `bash tests/run.sh jpeg_arith_enc` → **PASS=1 FAIL=0**（172 units）。
+- `python3 tests/tools/inject_jpeg_arith_enc.py` → **8/8 承重、0 未命中**。
+- `tests/data/jpeg/`：新增 12 张 `arenc_*.jpg` + 12 张 `.ref`、
+  `mix_src.jpg`、`checker_src.jpg`；`tests/data/jpeg_inject_base.bs` 与
+  `tests/data/jpeg_arith_enc_gate_base.bs` 均与源/门禁逐字节同步。
+- 全量 `bash tests/run.sh`（2026-10-22）→ **PASS=217 FAIL=0**，`SKIPPED=33`
+  （探针/活服务 33，欠金标 0）；新增本门禁后总件数 **250**、在跑 **217**。
+- `bash tests/inject_base_sync.sh` → **pairs=30 diff=0**（新增
+  `jpeg_arith_enc.bs` ↔ `jpeg_arith_enc_gate_base.bs` 这一对）；
+  `python3 tests/tools/inject_gap_todo.py` 在同步后的账本上仍 **14/14**。
+- `bash tests/all_gates.sh` → **9/9 PASS**（scan / 自举定点 / 词法 / 语法 /
+  语义 / 失败路径 / L1-L3 / 运行时声明 / 注入基线）。
+- 仍明拒（诚实记名）：**渐进算术写侧（SOF10）**、**12-bit 算术**、
+  **DRI>0 算术**；解码侧的 SOF10 已在 §231 收，写侧仍只做到 SOF9 顺序。
+
+§236 END
+
+## §237 12-bit 顺序算术写侧（SOF9 precision=12）—— 「能解不能写」的第三例；SOF9 与 SOF1 混起来外部 djpeg 直接拒 —— 2026-10-22
+
+### 一、缺口与裁判
+
+§236 把算术写侧的范围定成 **8-bit**，12-bit 明拒。但**解码侧早就收 12-bit 算术**：
+SOF9 的 precision 字段与 SOF0/SOF1/SOF2 走**同一条**帧解析（§230/§231），
+12-bit 输出 depth=16 的 u16 平面。于是本仓在这一格上是典型的 **「能解不能写」** ——
+与 §229（12-bit 哈夫曼写侧）、§221（编码器不写 DRI）、§222（编码器不写 EXIF 方向）
+**同一族**：能力早已具备，缺的是**把它打开的那个开关**，而且缺的是**自己产**的证据。
+
+裁判链不变，本机 libjpeg-turbo 3.2.0 直接可用：
+
+    cjpeg -precision 12 -arithmetic -outfile x.jpg x.pgm   # 产 SOF9, P=12
+    djpeg -outfile x.pgm x.jpg                              # 解回 16-bit PGM (maxval=4095)
+
+所以这不是「又发现一种无裁判的格式」，而是**把已有的解码能力补成可写**，
+并用真 IJG 做双向裁判。
+
+### 二、实现（`jpeg_encode` 的算术分支）
+
+- 准入门：算术分支由「只收 `bps==1`」放宽为「**`bps ∈ {1,2}`**」；`DRI>0` 仍明拒。
+- 段：**SOF9 + precision=12 + DAC**（DAC 与精度无关：DC L=0/U=1、AC K=5），
+  **不写 DHT**。
+- 熵层：与 8-bit **完全同一条** QM-coder 路径（`j_ae_start`/`j_ae_encode`/
+  `j_ae_finish`/`j_ae_enc_blk`），DCT/量化/块循环共用（§229 修过的 `j_fdct`
+  i64 回绕与色度读侧 `bps` 这次直接生效，不必再改）。
+- ★**标记是 SOF9，不是 SOF1**：T.81 里 **SOF1 = 扩展顺序 _Huffman_**，
+  **SOF9 = 扩展顺序 _算术_**；12-bit 算术的精度由 **SOF 的 precision 字节**给 12。
+  写成 SOF1 的话，外部 djpeg 会拿哈夫曼读器去读算术码流 ⇒ 直接拒。
+  这正是 §224 已经踩过一次的同一个坑的**算术侧翻版**（当年是「12-bit 不能用 SOF0」，
+  今天是「12-bit 算术不能用 SOF1」）。注入 ⑨ 专门钉这一格。
+- 彩色：色度读侧按 **u16** 取样（§229 修），中心 **2048**、上限 **4095**（§225 修）。
+
+### 三、门禁与夹具
+
+- 新夹具 **7 张**（`tests/data/jpeg/`）：`arenc_g12_grad.jpg` / `arenc_g12_check.jpg`
+  （灰度 16×12，坡与棋盘）、`arenc_c12_s0..s4.jpg`（彩色 16×12，五档子采样
+  4:2:0/4:2:2/4:4:0/4:4:4/4:1:1）。源图是**本仓 12-bit 解码器解出的 u16 平面**
+  （`g12_grad.jpg`/`g12_check.jpg`/`c12_444.jpg`）。
+- 外部金标：`tests/tools/jpeg_arith_enc_ref.py` 用真 IJG `djpeg` 解回 **16-bit**
+  PGM/PPM（**maxval=4095**），按 **u16 小端**入库 `.ref`（与既有 12-bit 金标同口径，
+  不是 PNM 的大端）。**19 张全部无警告**。
+- ★**裁判必须是 12-bit 版的 libjpeg**：本机 **Pillow 12.3.0**（发行版自带的
+  **8-bit** libjpeg）连这 7 张 12-bit 算术流**都认不出**
+  （`UnidentifiedImageError: cannot identify image file`），同一批 8-bit 档却
+  正常打开 —— 这不是我们的流坏了，是 §224 记过的那条环境事实
+  （发行版二进制是 8-bit 编译，12-bit 要 `-DWITH_12BIT=1` / 3.x 的多精度构建）。
+  故 12-bit 的金标只能由那份**多精度** libjpeg-turbo 3.2.0 出。
+- 门禁 `tests/cases/jpeg_arith_enc.bs`：**172 → 289 units**。新增
+  ① 7 张 12-bit × 12 格（宽/高/通道/格式/**depth=16**/参考长度×2/越界数/maxdiff/
+  SOF9/DAC/无 DHT/EOI）② 7 张 12-bit 活体 × 3 格（长度/字节数/逐字节等于金标）
+  ③ 8-bit 那 12 张各多一格 `.depth` ④ 拒档由「12-bit」换成「**12-bit+DRI**」。
+- maxdiff 实测（BS 解 vs 外部 djpeg）：`g12_grad=2`、`g12_check=1`、`c12_s0=4`、
+  `c12_s1=4`、`c12_s2=5`、`c12_s3=4`、`c12_s4=3`；`TOL=8` 不变，放行档 `over=0`。
+- ★**depth 与 precision 不是同一个数**：12-bit 容器的 `im.depth` 是 **16**（两字节
+  一像素），而 SOF 里的 **precision 是 12**。结构判据 `sof9_ok` 第一版把 precision
+  的期望值写成 `bps*8`（=16）⇒ 12-bit 那 7 张全红 —— 这是**判据自己**的错，
+  不是实现的错，记在这里免得下次把两个 16/12 混。
+
+### 四、反向注入（9/9 承重）
+
+`tests/tools/inject_jpeg_arith_enc.py`，新增第 9 条；老 8 条的期望红集也按实测补齐
+（新夹具加入后，12-bit 档同样会被打红，期望红集不补就会被判成「族外新红」）：
+
+| 注入 | 改坏的语义 | 红格 |
+|---|---|---:|
+| `ae_zc_reset` | `zc` 发射后不清零 | 12 |
+| `ae_sc_reset` | `sc` 发射后不清零 | 24 |
+| `ae_dc_ctx_hi` | 大 DC 差分的 `dc_context` 不再 +8 | 11 |
+| `ae_ac_k_ignore` | 无视 K，全部挤进 189 组 | 32 |
+| `ae_eob_skip` | 跳过 EOB 标志 | 32 |
+| `ae_dac_u` | 灰度 DAC 的 U 写 0 | 6 |
+| `ae_mps_early` | `a >= 0x8000` 改成 `0x100000` | 38 |
+| `ae_sof_prec` | **12-bit 的 SOF9 precision 写成 8** | 7 |
+| `ae_finish_overflow` | `(c & 0xF8000000)` 改成 `0x0` | 3 |
+
+`ae_sof_prec` 是本轮新增的那条：它**只打 12-bit 档**（7 条 12-bit 活体字节红），
+**8-bit 档全绿** —— 这条红集是「标记写错」的干净证据。
+恢复后基线自检 `状态=ok 红=0`；九条全部「期望格红 = 总红」，无族外附带。
+
+### 五、顺带修回一条**被静默跳过**的注入（证据链的账）
+
+跑全仓注入时发现 `inject_jpeg_exif.py` 报「**9 条，承重 8，未命中 1**」——
+而 §215 记的是 **9/9**。查实：§234 的**无损渲染器** `j_render_ll` 复制了同一段
+「EXIF 方向归一」
+
+    let o: I32 = j_xg(x, X_EXIF)
+    when j_dec_autorot == 0 || o < 2 || o > 8:
+        o = 1
+
+于是这一行在源里出现**两次**，而注入工具要求「模式必须唯一」（`count==1`，
+否则不知道该改哪一处）⇒ `dec_no_autorot` 被判「模式未命中」而**整条跳过**：
+账面 9 条、**实际只跑了 8 条**，而上一轮还照旧印「9/9」。
+修法：把 DCT 渲染路径的**上一行注释**一并写进模式，使它重新唯一
+（改的仍是同一处语义）。修后 `dec_no_autorot` 承重 **67 红**，
+本工具回到 **9/9 承重、0 未命中**。
+
+★记这一笔是因为它正是本仓反复强调的那条纪律的**反面**：
+「**静默跳过**比红更危险」—— 红的读数会逼人去看，未命中的那一条会被
+「9/9」的旧账盖过去。**注入工具的「未命中」必须当成红处理**，而不是
+「这条大概用不上」。
+
+### 六、账目与仍明拒
+
+- `bash tests/run.sh jpeg_arith_enc` → **PASS=1 FAIL=0**（**289 units**；
+  §238 把它扩到 **338**）。
+- `python3 tests/tools/inject_jpeg_arith_enc.py` → **9/9 承重、0 未命中**
+  （§238 扩到 **14/14**）。
+- `tests/data/jpeg/`：新增 7 张 `arenc_*12*.jpg` + 7 张 `.ref`；
+  `tests/data/jpeg_inject_base.bs` 与 `tests/data/jpeg_arith_enc_gate_base.bs`
+  均与源/门禁逐字节同步。
+- `bash tests/inject_base_sync.sh` → **pairs=30 diff=0**；
+  `python3 tests/tools/inject_gap_todo.py` 在同步后的账本上仍 **14/14**。
+- `bash tests/all_gates.sh` → **9/9 PASS**。
+- 全量 `bash tests/run.sh`（§237/§238 合并一轮，2026-10-22）→ **PASS=217 FAIL=0**，
+  `SKIPPED=33`（欠金标 0）。
+- 仍明拒（诚实记名）：**渐进算术写侧（SOF10）**、**DRI>0 的算术写侧**
+  （解码侧的 SOF10 已在 §231 收，写侧仍只做到 SOF9 顺序；★§238 已作废「DRI>0
+  的算术写侧」这一条）。
+- ★旧记的「**12-bit 算术写侧**未收」于本节作废。
+
+§237 END
+
+## §238 顺序算术写侧支持 DRI/RSTn —— 算术档的「重启」不是哈夫曼那套「补 0 到字节边界」；「什么时候发标记」只许有一处出处 —— 2026-10-22
+
+### 一、缺口与裁判
+
+§236/§237 把顺序算术写侧收成「8/12-bit、**无重启**」，带 DRI 的算术写侧明拒。
+这一格与 §221（编码器不写 DRI）、§229（12-bit 写侧）、§222（EXIF 写侧）同族：
+**解码侧早就收** —— §231 用 IJG 的 `-arithmetic -restart 2` 产的 `arith_rst.jpg`
+钉过算术档自己的重启 —— 而**写侧一次都没写过**。于是「解码支持算术重启」此前
+只在**别人产的文件**上验证过。
+
+裁判链不变：`cjpeg -arithmetic -restart N` 产 SOF9 + DRI + RSTn，`djpeg` 解得动；
+本仓编的流也要被同一个 `djpeg` 解回同一张图。
+
+### 二、语义：**以 IJG `jcarith.c:emit_restart` 为准**，不是猜的
+
+算术档的「重启」与哈夫曼档**不是同一件事**：
+
+| | 哈夫曼档 | 算术档 |
+|---|---|---|
+| 标记前要做什么 | 把位流**补 0 到字节边界** | **终止本段算术码**（T.81 D.1.8「编码终止」= IJG `finish_pass`） |
+| 之后复位什么 | DC 预测器 | **QM 状态**（c=0 / a=0x10000 / sc=0 / zc=0 / ct=11 / buffer=-1）**+ 条件化状态**（DC/AC 状态表清零、每分量 `last_dc_val` 与 `dc_context` 清零） |
+
+★**编码侧与解码侧必须完全对称**：解码侧 `jdarith.c:process_restart` 复位
+`a=0/c=0/ct=-16` 并清同样的条件化状态。**少复位一项，码流就从那个重启点起
+与解码器分道扬镳** —— 而症状是「整张图错」而不是「报错」，BS 自己解码仍可能
+「自洽」，**只有外部 djpeg 才看得出来**（与 §236 的 `zc`/`sc` 同一族）。
+
+★**固定概率状态（符号位用的 `fixed_bin`）不复位**（IJG 也不复位它）——
+本仓 `JAB_FIX` 同。
+
+### 三、「什么时候发标记」只许有一处出处（§62），以及它**逮到**的一个真问题
+
+第一版把「间隔计数 + 末格抑制」在哈夫曼档（`j_rst_mcu`）与算术档
+（`j_ae_rst_mcu`）**各写了一份**。跑全仓注入时发现 `inject_jpeg_restart.py`
+报「**9 条，承重 7，未命中 2**」—— 而 §221 记的是 9/9。查实：那两条注入
+（`enc_interval_double` 改 `j_rst_i = j_rst_i + 1`、`enc_no_last_suppress` 改
+`when last != 0: return`）的模式**在源里出现了两次**，而注入工具要求模式
+唯一（`count == 1`）⇒ **两条被静默跳过**，账面 9 条、实跑 7 条。
+
+这与 §237 记的「exif 那条被静默跳过」是**同一族**，而且是**同一个病根**：
+**判据写了两份**。修法不是给模式加上下文（那只是把症状按住），而是
+**把规则收到一处**：新抽出 `j_rst_hit(dri, last)`（到间隔返回 1、末格返回 0、
+两档共用），`j_rst_mcu` 与 `j_ae_rst_mcu` 都调它 ⇒ 模式重新唯一，
+`inject_jpeg_restart.py` 回到 **9/9 承重、0 未命中**，
+`inject_jpeg_arith_enc.py` 仍是 **14/14**。
+
+★**记这一笔的教训**：「注入工具报未命中」不是工具的毛病，是**被验代码把一条
+规则写了两份**的信号 —— 处理方式应当是**合并出处**，而不是把模式改到唯一了事。
+
+### 四、门禁与夹具
+
+- 新夹具 **3 张**（`tests/data/jpeg/`）：
+  `arenc_rst_g.jpg`（灰度 31×17，ri=**2** ⇒ 12 个 MCU、5 个标记 RST0..RST4）、
+  `arenc_rst_c.jpg`（RGB 23×19 4:2:0，ri=**1** ⇒ 4 个 MCU、3 个标记）、
+  `arenc_rst_g12.jpg`（**12-bit** 灰度 16×12，ri=1 ⇒ 3 个标记）。
+- 外部金标：`tests/tools/jpeg_arith_enc_ref.py` 用真 IJG `djpeg` 解回 ——
+  **22 张全部无警告**（新增三张带 RSTn 的也**无警告**，这本身就是「别人读得动」的证据）。
+- 门禁 `tests/cases/jpeg_arith_enc.bs`：**289 → 338 units**。新增每档 14 格：
+  宽/高/通道/depth/参考长度/越界数/maxdiff/SOF9/DAC/无 DHT/EOI/
+  **DRI 段的值**/**RSTn 个数**/**RSTn 编号序列**（0,1,2,… mod 8）+ 活体 3 格。
+- 实测 maxdiff（BS 解 vs 外部 djpeg）：`rst_g=1`、`rst_c=5`、`rst_g12=2`；
+  `TOL=8`、`over=0`。
+- ★**标记个数的判据不是猜的**：先用 IJG 自己量 ——
+  `cjpeg -arithmetic -restart 1`（32×24 4:2:0）产出 **DRI=2**（证明 DRI 的数字
+  是 **MCU 数**而不是行，§221 的结论在算术档同样成立）与**恰好 1 个**标记；
+  即「标记数 = ⌊(MCU 数−1)/间隔⌋，末格那个不发」。三张新夹具的 5/3/3 与
+  这条式子一致。
+
+### 五、反向注入（14/14 承重）
+
+`tests/tools/inject_jpeg_arith_enc.py` 新增 5 条（⑩~⑭），老 9 条的期望红集
+按实测补齐（带重启的三张新夹具同样会被它们打红）：
+
+| 注入 | 改坏的语义 | 红格 |
+|---|---|---:|
+| `ae_rst_no_finish` | 重启时不**终止本段算术码** | 6 |
+| `ae_rst_no_marker` | 重启时不发 RSTn 标记 | 6 |
+| `ae_rst_no_qm_reset` | 重启时不复位 QM 状态（a/c/ct） | 5 |
+| `ae_rst_no_stats` | 重启时不清 DC/AC 条件化状态表 | 6 |
+| `ae_rst_no_dcpred` | 重启时不复位 DC 预测值与 dc_context | 6 |
+
+五条都**只打带重启的三张夹具**，8-bit/12-bit 无重启档全绿 —— 红集干净。
+
+### 六、账目与仍明拒
+
+- `bash tests/run.sh jpeg_arith_enc` → **PASS=1 FAIL=0**（**338 units**）。
+- `python3 tests/tools/inject_jpeg_arith_enc.py` → **14/14 承重、0 未命中**。
+- `python3 tests/tools/inject_jpeg_restart.py` → **9/9 承重、0 未命中**（修回 §221 的 9/9）。
+- 其余 JPEG 注入：`inject_jpeg_arith` 11/11、`inject_jpeg_enc12` 7/7、
+  `inject_jpeg_lossless` 10/10、`inject_jpeg_app0` 2/2、`inject_jpeg_dqt` 3/3、
+  `inject_jpeg_exif` 9/9。
+- `bash tests/inject_base_sync.sh` → **pairs=30 diff=0**；
+  `python3 tests/tools/inject_gap_todo.py` 在同步后的账本上仍 **14/14**。
+- `bash tests/all_gates.sh` → **9/9 PASS**。
+- 全量 `bash tests/run.sh`（§237/§238 合并一轮，2026-10-22）→ **PASS=217 FAIL=0**，
+  `SKIPPED=33`（欠金标 0）；总件数 **250**、在跑 **217**（门禁件数未变 ——
+  §237/§238 都是**扩已有那张门禁**，不是新案）。
+- 仍明拒（诚实记名）：**渐进算术写侧（SOF10）**（解码侧 §231 已收；
+  写侧要处理四道扫描 + 逐扫描 DAC + Al 左移，是另一处量级的改写）。
+- ★旧记的「**带 DRI 的算术写侧**未收」于本节作废。
+
+§238 END
+
+## §239 渐进**算术**编码（SOF10）写侧落地 —— DAC 必须写在 SOS **之前**；「AC 扫描走真实网格、补全网格只给交错扫描」 —— 2026-10-22
+
+### 一、缺口与裁判
+
+§231 收了算术档的**解码**（SOF9 顺序 + SOF10 渐进），§236/§237/§238 把**顺序**
+写侧补齐（8-bit / 12-bit / 带 DRI），但**渐进算术的写侧一直空着** ——
+与 §221（DRI）、§229（12-bit）、§222（EXIF）同族的「能解不能写」。
+
+裁判链不变：`cjpeg -progressive -arithmetic` 产 SOF10，`djpeg` 解得动；
+本仓编的流也要被同一个 `djpeg` 解回同一张图。
+
+### 二、语义：逐条照 IJG（`jcarith.c` / `jcmarker.c`），不靠猜
+
+- **每道扫描前发一份 DAC**（IJG `jcmarker.c:emit_dac`，在 `write_scan_header`
+  里逐扫描发），且**必须在 SOS 之前** —— 条件化表是给**紧随其后那道扫描**用的。
+- **每道扫描都要重置 QM 状态与条件化状态**（IJG `start_pass`）：c=0、a=0x10000、
+  sc=0、zc=0、ct=11、buffer=−1；DC 预测值与 dc_context 归零；本扫描用到的
+  DC/AC 状态表清零 ⇒ **扫描之间是独立的码段**，不是一条连续的算术码流。
+- **每道扫描末尾 finish_pass**（终止本段算术码）—— 与 §238 的重启同一套。
+- **DC 扫描是交错的**（全部分量一道扫描，MCU 序）：一个 MCU = Y 的 yh×yv 块
+  + Cb + Cr，Y 走**补全网格**（含右/下侧的虚拟块，T.81 §6.3.4.1）。
+- **AC 扫描是每分量一道**（非交错）：Y 走**真实网格**（⌈w/8⌉×⌈h/8⌉），
+  Cb/Cr 走 MCU 网格 —— 与解码器 `j_scan` 的口径一致（§217 实测过）。
+- ★本轮只收 **Al=0**（首扫就把系数编完 ⇒ **不需要**逐次逼近精化扫描；
+  T.81 B.2.3 允许 Ah=Al、Al ∈ 0..13）。**逐次逼近精化扫描尚未收**，明拒。
+
+### 三、两条真 bug（都是外部裁判逮到的）
+
+1. ★**DAC 写在 SOS 之后**：条件化表串到了**下一道**扫描。症状很轻 ——
+   结构还是合法的段序列，只有外部 `djpeg` 会给出**错的像素**；
+   本仓解码器因为默认值恰好相同（L=0/U=1/K=5）连**自解都对** ⇒
+   **自洽判据完全看不见**，必须外部裁判。
+2. ★**灰度也发了三道 AC 扫描**（分量 ID 2/3 在灰度帧里不存在）⇒
+   外部 `djpeg` 直接报 `Invalid component ID 2 in SOS`。
+
+★还有一条**判据层的坑**（不是实现的错）：写对照流时我只设了
+`j_enc_pssm`（渐进档那张子采样表），忘了顺序档那张是 **`j_enc_ssm`** ——
+于是「顺序 vs 渐进」的对照流用了不同的子采样，比出 max|Δ|=60 的**假红**。
+**两个开关不是同一个**（§217 引入 `j_enc_pssm` 时留下的脚枪），记在这里。
+
+### 四、顺带一次**纯重构**（字节级不变）
+
+渐进算术要**分开**用 DC 段与 AC 段（IJG 的 `encode_mcu_DC_first` /
+`encode_mcu_AC_first` 是两个函数），而顺序算术是**一段里 DC+AC 合编**。
+故把 `j_ae_enc_blk` 拆成 `j_ae_enc_dc` + `j_ae_enc_ac`（`j_ae_enc_blk`
+改为调这两个）。★**拆分必须逐字节不变** —— 顺序算术那 27 条夹具的
+**活体字节比对**（现编的流必须与入库字节相同）就是这条不变量的守门人；
+拆完 338 units 仍全绿 ⇒ 不变量成立。
+
+### 五、门禁与夹具
+
+- 新夹具 **6 张**（`tests/data/jpeg/`）：`aprog_g.jpg`（灰度 16×12）、
+  `aprog_g12.jpg`（**12-bit** 灰度）、`aprog_c420.jpg` / `aprog_c422.jpg` /
+  `aprog_c444.jpg`（RGB 三档子采样）、`aprog_c23.jpg`（**23×19 的 4:2:0**）。
+- 外部金标：`tests/tools/jpeg_arith_enc_ref.py` 用真 IJG `djpeg` 解回 ——
+  **28 张全部无警告**（新增六张多道扫描的算术流也**无警告**）。
+- 门禁 `tests/cases/jpeg_arith_enc.bs`：**338 → 419 units**。新增每档 10 格：
+  宽/高/通道/depth/参考长度/越界数/maxdiff/**帧结构**（SOF10 存在 + **每道 SOS
+  之前都有 DAC** + SOS/DAC 道数）/ 无 DHT / EOI；外加 5 张活体 × 3 格。
+- 实测 maxdiff（BS 解 vs 外部 djpeg）：`aprog_g=1`、`aprog_g12=2`、
+  `aprog_c420=5`、`aprog_c422=5`、`aprog_c444=3`、`aprog_c23=5`；`TOL=8`、`over=0`。
+- ★另有一条**强不变量**：本仓的**渐进算术流**与**顺序算术流**（同一张图、
+  同一套量化表）经外部 `djpeg` 解回后**逐样本相等（max|Δ| = 0）** ——
+  两道扫描只是把同一批系数拆开编，理应一模一样。实测灰度 / 4:2:0 / 4:4:4
+  三档全为 0。
+
+### 六、反向注入（18/18 承重）
+
+`tests/tools/inject_jpeg_arith_enc.py` 新增 4 条（⑮~⑱），老 14 条的期望红集
+按实测补齐（渐进那五张同样会被它们打红）：
+
+| 注入 | 改坏的语义 | 红格 |
+|---|---|---:|
+| `aprog_dac_after_sos` | DAC 写在 SOS 之后 | 2 |
+| `aprog_no_scan_reset` | AC 扫描前不重置 QM 状态 | 11 |
+| `aprog_no_dc_finish` | DC 扫描末尾不终止本段算术码 | 12 |
+| `aprog_ac_padded_grid` | AC 扫描走补全网格而不是真实网格 | 2 |
+
+★**`aprog_ac_padded_grid` 第一版实测 0 红** —— 16×12 那批夹具的 Y **补全网格
+与真实网格相等**（都是 2×2），这条规则在它们身上**照不出来**。这正是 §226
+「夹具形状结构性退化」那一族：**判据要挑一个能分辨的形状**。补一张 **23×19 的
+4:2:0**（补全网格 4×4、真实网格 3×3）之后，该注入变 **2 红** ✔。
+—— **注入零红时先怀疑夹具形状，别急着改实现**。
+
+四条都**只打渐进那几张**，顺序档全绿 —— 红集干净。
+
+### 七、顺带又逮到一条**被静默跳过**的注入（第三回，同一个病根）
+
+本轮加 SOF10 写点时，`inject_jpeg_enc12.py` 报「**7 条，承重 6，未命中 1**」——
+查实是 `enc_prog_prec_8_for_12bit` 的模式
+`when bps == 2: slice_wbyte(out, 12)` **在源里出现了两次**：哈夫曼渐进（SOF2）
+那一处与**本轮新增**的算术渐进（SOF10）那一处 —— 同一句「12-bit ⇒ 精度字节 12」
+写了两份，注入工具要求模式唯一 ⇒ **整条被静默跳过**。
+
+修法有两层，**必须分清**：
+- **表层**（本轮采用）：让新写点的**尾部注释**与别处不同 —— 本仓这条链上
+  **本来就是靠注释区分写入点**的（⑤ 带 `# precision = 12`、⑥ 不带），
+  注入的语义因此**原样保住**（⑥ 仍钉哈夫曼渐进那一处）。
+- **根子**（§62：「一格规则只许有一个出处」）：应该把三处（顺序基线 /
+  哈夫曼渐进 / 算术渐进）收成**一个** `j_w_sof_prec(out, bps)` 辅助函数。
+  本轮**未做**，如实记账 —— 做了的话 ⑤/⑥ 两条注入会指向同一处，
+  「两处各自被钉住」的证据就并成了一条。
+★这已经是**第三回**为同一个病根（**判据写了两份 ⇒ 注入被静默跳过**）付账
+（§237 的 exif 那条、§238 的 restart 那条、本轮的 enc12 这条）。
+**纪律**：注入工具报「未命中」时，先查**是不是同一句判据写了两份**，
+再谈改模式 —— 改模式只是把症状按住。
+
+### 八、账目与仍明拒
+
+- `bash tests/run.sh jpeg_arith_enc` → **PASS=1 FAIL=0**（**419 units**）。
+- `python3 tests/tools/inject_jpeg_arith_enc.py` → **18/18 承重、0 未命中**
+  （红格数照实测写进表：zc 16 / sc 40 / dc_ctx 14 / ac_k 49 / eob 50 /
+  dac_u 8 / mps 56 / sof_prec 8 / prog 四条 2、11、12、2 / rst 五条 6、6、5、6、6 /
+  finish 3）。
+- 其余 JPEG 注入（同一批源，全绿）：`inject_jpeg_arith` 11/11、
+  `inject_jpeg_enc12` 7/7、`inject_jpeg_lossless` 10/10、`inject_jpeg_app0` 2/2、
+  `inject_jpeg_dqt` 3/3、`inject_jpeg_exif` 9/9、`inject_jpeg_restart` 9/9、
+  `inject_gap_todo` 14/14。
+- `bash tests/inject_base_sync.sh` → **pairs=30 diff=0**。
+- `bash tests/all_gates.sh` → **9/9 PASS**。
+- `bash tests/inject_base_sync.sh` → **pairs=30 diff=0**。
+- `bash tests/all_gates.sh` → **9/9 PASS**（scan / 自举定点 / 词法 / 语法 /
+  语义 / 失败路径 / L1-L3 / 运行时声明 / 注入基线）。
+- 全量 `bash tests/run.sh`（2026-10-22，本轮**最后一棵树**）→ **PASS=217 FAIL=0**，
+  `SKIPPED=33`（探针/活服务 33，欠金标 0）；总件数 **250**、在跑 **217**
+  （门禁件数未变 —— §237/§238/§239 都是**扩已有那张门禁**，不是新案）。
+- 仍明拒（诚实记名）：
+  ① **逐次逼近精化扫描**（Al=1 + DC/AC 精化）—— 本轮只写 Al=0 的首扫；
+  ② **渐进算术 + DRI**（重启单元语义与顺序档不同）；
+  ③ **渐进算术四分量**（CMYK/YCCK）—— 且这一条**钉不住**：本仓解码器把
+     CMYK/YCCK 一律还原成 RGB（§214），喂进去的图已经是三分量；
+  ④ 渐进算术的**彩色虚拟块**已收（DC 扫描铺满补全网格），但 4:1:1 那一档
+     的虚拟块形状尚未单独钉；
+  ⑤ ~~渐进算术写侧不写 EXIF~~ —— **本轮已补**：SOF10 路径现在也调用
+     `j_w_exif_orient`（与顺序基线 / 哈夫曼渐进 / 无损**同一处**调用），
+     门禁加了 `ae.prog.exif` 三格（现编一遍，APP0 之后应有 APP1 段、
+     其 Orientation 值小端在段内偏移 28/29）——
+     不写就是「**参数存在但不被消费**」（§115 那一族），明拒与静默忽略之间
+     选**让它真的生效**。
+- ★旧记的「**渐进算术写侧（SOF10）**未收」于本节作废。
+
+§239 END
+
+## §240 渐进算术的**逐次逼近精化**（`j_enc_pal=1`：首扫 Al=1 + DC/AC 精化）—— 相机产的那种形状 —— 2026-10-22
+
+### 一、缺口与裁判
+
+§239 收的渐进算术只有 **Al=0 的首扫**（系数一次编完、没有精化扫描）——
+那是 T.81 允许的**合法但少见**的形状：真实世界的渐进算术流（相机/手机产的）
+用的是 **Al=1 首扫 + DC/AC 精化扫描**（IJG 的 `jpeg_simple_progression` 同款）。
+不收这一档，写侧就**产不出相机那种形状**的流 —— 与 §236/§237/§238 同族的
+「能解不能写」（解码侧 §231 早就收了这两种精化扫描）。
+
+裁判链不变：`cjpeg -progressive -arithmetic` 产的正是这种形状，
+`djpeg` 解得动；本仓编的流也要被同一个 `djpeg` 解回同一张图。
+
+### 二、语义：照 IJG（`jcarith.c` 的 `encode_mcu_DC_refine` / `encode_mcu_AC_refine`）
+
+- **脚本**：DC 首扫(Al=1) → AC 首扫(Al=1) → **DC 精化(Ah=1, Al=0)** →
+  **AC 精化(Ah=1, Al=0)**。灰度 **4 道**扫描、彩色 **8 道**（DC 精化是**交错**的）。
+- ★**点变换的两边不一样**：DC 是 `dc >> al`（**向下取整**），AC 是
+  `|v| >> al`（**向零取整**）—— IJG 对 AC 是「先取绝对值再右移」。
+  首扫编的是变换后的值，精化扫描再补回低位。
+- ★**DC 精化那一位**：`(DC >> Al) & 1`，用**固定概率**状态（IJG `fixed_bin`）。
+- ★**AC 精化**（T.81 G.1.3.3 / Figure G.10）：`ke` = 最后一个点变换后非零的
+  系数、`kex` = 最后一个「上一道扫描就非零」的系数；`k > kex` 的部分要发 EOB
+  决策位；每个系数三问 —— EOB 标志 / **新**变成非零 / 已有非零的下一位。
+  与本仓解码侧 `j_aa_ac_ref` **互为镜像**（那两条是 §231 验过的）。
+- ★**DAC 规则**（IJG `jcmarker.c:emit_dac`）：DC 表只用于「DC **首**扫」
+  (`Ss==0 && Ah==0`)、AC 表只用于「`Se!=0`」的扫描（含 AC 精化）；
+  两者皆无 ⇒ **一个 DAC 段都不发** ⇒ **DC 精化那道扫描前面没有 DAC**。
+  （门禁的结构判据为此专门放宽：只有 `Ss==0 && Ah==1` 那道允许前面没有 DAC。）
+
+### 三、门禁与夹具
+
+- 新夹具 **4 张**（`tests/data/jpeg/`）：`apal_g.jpg`（灰度 16×12）、
+  `apal_g12.jpg`（**12-bit** 灰度）、`apal_c420.jpg`（RGB 4:2:0 16×12）、
+  `apal_c23.jpg`（**23×19 的 4:2:0**，Y 的补全网格 4×4 ≠ 真实网格 3×3）。
+- 外部金标：真 IJG `djpeg` 解回 —— **32 条算术流全部无警告**（含 4 张多道
+  扫描、带精化的流）。
+- 门禁 `tests/cases/jpeg_arith_enc.bs`：**419 → 471 units**。每张新夹具 10 格
+  + 活体 3 格；结构判据多了「道数」与「**DC 精化那道没有 DAC**」这条。
+- ★另有一条**强不变量**：`j_enc_pal=1` 的渐进算术流与**顺序算术流**（同一张图、
+  同一套量化表）经外部 `djpeg` 解回后**逐样本相等（max|Δ| = 0）** ——
+  精化扫描补回的正是低位，两条路径必须解出同一张图。实测灰度 / 4:2:0 全为 0。
+- ★**点变换那条**（`dc >> al` 与 `|v| >> al` 的取整方向不同）是本轮最容易
+  写错的地方：DC 写成向零取整 ⇒ 首扫与精化对不上 ⇒ **整图偏**。
+
+### 四、反向注入（22/22 承重）
+
+`tests/tools/inject_jpeg_arith_enc.py` 新增 4 条（⑲~㉒），老 18 条的期望红集
+按实测补齐：
+
+| 注入 | 改坏的语义 | 红格 |
+|---|---|---:|
+| `apal_dc_ref_bit` | DC 精化那一位发 0 | 5 |
+| `apal_ac_ref_newflag` | AC 精化的「新变成非零」标志发错 | 8 |
+| `apal_dc_point_transform` | 首扫不做点变换（DC 不 `>> al`） | 8 |
+| `apal_dc_refine_dac` | 给 DC 精化扫描**加**一份 DAC（不该有） | 4 |
+
+★**这轮又逮到一次「判据写两份 ⇒ 注入被静默跳过」**：新写的 AC 精化编码器把
+**块尾 EOB 决策**那段（`when k <= se: …`）**又抄了一份** ⇒ `ae_eob_skip`
+的模式在源里出现**两次** ⇒ 工具判「模式未命中」而**整条跳过**。修法仍是
+§62 那条：把 EOB 判据收成**一个** `j_ae_eob` helper（AC 段与 AC 精化段共用），
+模式重新唯一，注入语义不变。
+★另有两条 `aprog_*` 注入的模式被本轮的 SOS 参数改动（`0, 0` → `0, al1`）
+**打散了** —— 工具**如实报了「未命中」**（没静默跳过），按新文本重钉即可。
+这一轮把「注入工具报未命中」这件事从**事故**变成了**例行体检**。
+
+### 五、账目与仍明拒
+
+- `bash tests/run.sh jpeg_arith_enc` → **PASS=1 FAIL=0**（**471 units**）。
+- `python3 tests/tools/inject_jpeg_arith_enc.py` → **22/22 承重、0 未命中**
+  （红格数照实测写进表：zc 20 / sc 44 / dc_ctx 17 / ac_k 55 / eob 58 /
+  dac_u 8 / mps 64 / sof_prec 8 / pal 四条 5、8、8、4 / prog 四条 4、18、20、4 /
+  rst 五条 6、6、5、6、6 / finish 5）。
+- 其余 JPEG 注入（同一批源，全绿）：`inject_jpeg_arith` 11/11、
+  `inject_jpeg_enc12` 7/7、`inject_jpeg_lossless` 10/10、`inject_jpeg_app0` 2/2、
+  `inject_jpeg_dqt` 3/3、`inject_jpeg_exif` 9/9、`inject_jpeg_restart` 9/9、
+  `inject_gap_todo` 14/14。
+- `bash tests/inject_base_sync.sh` → **pairs=30 diff=0**。
+- `bash tests/all_gates.sh` → **9/9 PASS**。
+- 仍明拒（诚实记名）：渐进算术**带 DRI**（重启单元语义：交错按 MCU、非交错按块）、
+  渐进算术四分量、**Annex K 标准脚本**（本轮收的是 IJG `simple_progression`
+  那种「DC + 每分量 AC + 两道精化」；IJG `cjpeg -progressive` 默认产的
+  **标准脚本**把 AC 拆成 `Ss=1..5` 与 `Ss=6..63` 两道、且精化分 Ah=2/Ah=1 两次 ——
+  那一形状**尚未收**）。
+- ★旧记的「**渐进算术的逐次逼近精化扫描**未收」于本节作废。
+
+§240 END
+
+## §241 渐进**算术**写侧支持 DRI/RSTn —— 重启单元随扫描类型而变（交错按 MCU、非交错按块）；每道扫描的标记编号从 RST0 重来 —— 2026-10-22
+
+### 一、缺口与裁判
+
+§238 把**顺序**算术的重启收下了；§239/§240 的渐进算术写侧**没有**重启 ——
+与 §217（哈夫曼渐进档的重启）对照，那条路早就通了、还实测过「重启单元随扫描
+类型而变」。本轮把同一条规则搬到**算术**档上：解码侧本来就认（§231 的
+`arith_rst` 夹具是**顺序**档；渐进档的重启由 `j_aa_restart` 统一处理）。
+
+### 二、语义（三条，一条都不能想当然）
+
+1. ★**重启单元随扫描类型而变**（§217 对哈夫曼渐进档实测过的那条）：
+   **交错**扫描（DC 扫描）一个单元 = 一个 MCU ⇒ 间隔按 **MCU 数**计；
+   **非交错**扫描（每分量的 AC 扫描）**一块就是一个 MCU** ⇒ 间隔按**块数**计。
+   本仓解码侧 `j_scan` 早就这么分（`inter == 0` 时 `total = bw0 * bh0`），
+   编码侧必须**一模一样** —— 本轮把 `j_ae_rst_mcu`（§238 的算术重启）接进
+   渐进写侧的每个单元边界。
+2. ★**每道扫描的标记编号从 RST0 重来**（T.81 §B.1.2.2；libjpeg 同此）：
+   渐进算术有**多道**扫描，编号不能一路数到底 —— 门禁的序号判据因此改成
+   **分段**数（`rst_scan` 里每遇一道 SOS 就把段内计数归零）。
+3. ★**DRI 段写在第一道 SOS 之前**（它规定的是「其后各扫描」的间隔）；一份
+   DRI 对其后所有扫描生效，各扫描按自己的「单元」解释它。
+
+### 三、门禁与夹具
+
+- 新夹具 **3 张**：`aprog_rst_g.jpg`（灰度 31×17，ri=2，pal=0 ⇒ 两道扫描各
+  5 个标记 = 10）、`aprog_rst_c.jpg`（RGB 23×19 4:2:0，ri=1 ⇒ DC 扫描 3 个 +
+  Y 的 AC 扫描 8 个 + Cb/Cr 各 3 个 = 17）、`aprog_rst_p1.jpg`（灰度 16×12，
+  ri=1，**pal=1**（带精化）⇒ 四道扫描各 3 个 = 12）。
+- 外部金标：真 IJG `djpeg` 解回 —— **35 条算术流全部无警告**（新增三张
+  「多道扫描 + 每道扫描各自带重启标记」的流也**无警告**）。
+- 门禁 `tests/cases/jpeg_arith_enc.bs`：**471 → 549 units**。每张新夹具 14 格
+  （多出 **DRI 段的值**、**标记个数**、**每扫描分段的编号序列**）+ 活体 3 格。
+- ★**「没有 DRI 段」也是一条判据**：`dri_ok(sl, 0)` 现在判的是「**没有** DRI
+  段」（不是「有段且值为 0」）—— 不重启的档就不该有那一段。
+
+### 四、反向注入（25/25 承重）
+
+新增 3 条（㉓~㉕）：DRI 段里写的间隔**不是**编码时用的那个数（3 红）/
+每道扫描**不重置**重启计数（2 红）/ **不写 DRI 段**（6 红；解码器按「无重启」
+解释 ⇒ 标记全落在错的地方）。
+
+★这两条 DRI 注入第一次写时**模式命中了 3 次** ⇒ 工具判「模式未命中」而**整条
+跳过** —— 原因还是那条老规则：「写 DRI 段」这件事在源里有**三处**（顺序基线 /
+哈夫曼渐进 / 算术渐进），模式必须带上**本路径特有的上下文**（`let dri` 那一段）
+才唯一。这是同一个病的**第五次**现身（§237 exif、§238 restart、§239 enc12、
+§240 EOB、§241 DRI）—— 规律很清楚：**每新增一条写路径，就要检查「同一句判据
+是不是又写了一份」**。
+
+### 五、账目与仍明拒
+
+- `bash tests/run.sh jpeg_arith_enc` → **PASS=1 FAIL=0**（**549 units**）。
+- `python3 tests/tools/inject_jpeg_arith_enc.py` → **25/25 承重、0 未命中**。
+- 其余 JPEG 注入（同一批源，全绿）：`inject_jpeg_arith` 11/11、
+  `inject_jpeg_enc12` 7/7、`inject_jpeg_lossless` 10/10、`inject_jpeg_app0` 2/2、
+  `inject_jpeg_dqt` 3/3、`inject_jpeg_exif` 9/9、`inject_jpeg_restart` 9/9、
+  `inject_gap_todo` 14/14。
+- `bash tests/inject_base_sync.sh` → **pairs=30 diff=0**。
+- `bash tests/all_gates.sh` → **9/9 PASS**。
+- 仍明拒（诚实记名）：渐进算术**四分量**（CMYK/YCCK；且这条**钉不住** ——
+  解码器把 CMYK 还原成 RGB）、**Annex K 标准脚本**（AC 拆成 `Ss=1..5` /
+  `Ss=6..63` 两道、精化分 Ah=2/Ah=1 两次 —— 那是 `cjpeg -progressive` 默认
+  产的形状，本轮收的是 IJG `simple_progression` 那种）。
+- ★旧记的「**渐进算术带 DRI**未收」于本节作废。
+
+§241 END
+
+## §242 §217 那把**零容差**尺子搬到 12-bit —— 十格 `same12_*`；一条注入量出「容差档结构性看不见两侧同错」 —— 2026-10-22
+
+### 一、旧账与本轮补法
+
+§226 当时逐字写着「12-bit **拿不到那张不变量**（`rtp_same*.base-vs-prog` 必须逐格
+max|Δ|=0），因为**编码侧不产 12-bit**」。那个障碍在 §229 打开 `j_enc_bps` 之后就没了，
+但**门禁没跟着补** —— 12-bit 侧只有 `enc12rt_*` / `enc420rt_*`：现编现解、**对原图**、
+容差 64。先做探针 `tests/probe/jpeg12_same_scan.bs`（5 档子采样 × {灰度,彩色}
+× {8-bit,12-bit} = 20 腿）当场量：★**全部 max|Δ|=0** ⇒ 不变量在 12-bit 上成立
+（8-bit 那十腿同为 0，先证尺子没弯）。再落进门禁：helper `rt_same12` +
+十格 `same12_{gray,rgb}{420,422,440,444,411}`，每格 `.decode` + `.base-vs-prog` 两条判线。
+
+### 二、为什么这不是重复劳动（★本节全部理由，是一条注入量出来的）
+
+把 `j_pg_enc_dc_ref` 的 `bit = (dc >> al) & 1` 改成 `(dc >> (al + 1)) & 1`
+（DC 精化整条链一致地取错位）：
+· 十格 `same12_*.base-vs-prog` **全红**，读数一律 **2**；8-bit 那七格 `rtp_same*` 同为
+  2/4/8/8/9/4/13；另三条 8-bit 渐进档（`rtp_rgb.sat`/`prtp444`/`prtp411`）**越过自己的容差**；
+· ★而 12-bit 的**容差档这一族一条不红**：`enc12rt_pgrad` 26 / `enc12rt_prgb` 36 /
+  `enc420rt_prgb.b12` 190（界 208）—— ±2 的偏差整个埋在 `TOL_ENC12 = 64` 底下。
+⇒ 「对原图 + 有容差」这一档**结构性地**看不见**两侧同错**（§209 的另一面），
+  零容差恒等是**唯一**抓得到这一族的尺子。此前这类缺陷在 12-bit 上没有任何格子守着。
+
+### 三、注入工具从七条到八条：期望集是被**实测**改写的
+
+新增 ⑧ `enc_prog_dc_ref_shift`（期望 20 条红、族外附带 0）。同时十格的加入让
+③/⑤/⑥/⑦ 冒「意外附带」—— 按工具的口径（族外红＝期望集写漏，判失败）逐条重量后并入：
+  ③ 12 → **24**（+10 条 `same12_*.decode`，绊线 `!! 判线数 1308 != 1324`，少跑 16 格）
+  ⑤ 18 → **28**、⑥ 9 → **19**（各 +10 条 `same12_*.base-vs-prog`；两侧量程差 16 倍，
+     读数 65535 / 65265~65086 —— 读数是错的，但**必须红**。⑤⑥ 在这十格上**读数逐条相同**：
+     恒等尺子只说「两侧不一致」，说不出哪一侧 ⇒ 区分两个写入点靠各自那 9/18 条）
+  ⑦ 8 → **18**（+10 `.decode`；总红 **49**、声明族附带 **31**、`!! 判线数 1266 != 1324`）
+全套八条重跑：**承重 8、不承重 0、未命中 0**，跑完 `cmp` 源件≡基件、门禁件≡门禁基件。
+
+### 四、踩到的一条命名陷阱（记下来，它会再踩一次）
+
+新格起初叫 `rtp12_*`。⑦ 的附带族是按**前缀**声明的（`rtp`/`prtp`/`psamp`/`rst.`/`exifrt.p6`），
+于是 `rtp12_*` 被 `rtp` **静默吸收** —— 工具报「族外附带 0」，而那 10 条其实是没声明的红。
+★前缀声明的族**会吃掉同前缀的新格**，加格子时起名字要避开既有族 ⇒ 改名 `same12_*`。
+这条不是洁癖：开放式 collateral 的代价就是「漏了也看不见」，与本节二那条盲区同族。
+
+### 五、账目
+
+`TO_UNITS` 1304 → **1324**（绊线当场印 1324，十腿实测全 0）；`tests/expected/jpeg.out`
+重 bless（与旧版差**只有**那 30 行新格 + `units=` 一行，其余逐行相同）；
+`tests/data/jpeg_gate_inject_base.bs` 重同步 ⇒ `tests/inject_base_sync.sh`
+**pairs=30 diff=0 PASS**；`bash tests/run.sh jpeg` **PASS=3 FAIL=0**。
+探针留着当那十格的可读版说明书（门禁只报 rc/want，探针同屏打 depth 与码流长度），
+头注释已改成「已落地」。
+
+### 六、顺手挖出的一条**词法层静默截断**（本轮改账本时撞上的）
+
+给 `plans/gap_todo.bs` 的 `want` 字段补一句「彩色 12-bit 未收（§218 读数）已由
+§225/§226/§229/§237/§242 作废」之后，金标 `tests/expected/gap_todo.out` 里冒出
+**一个孤立的 `0xe7`**（汉字的前导字节，后面两条延续字节没了）。`bash tests/run.sh gap_todo`
+**照样绿** —— run.sh 比的是**字节**，字节比较对「坏编码」完全瞎；而
+`tests/tools/inject_gap_todo.py` 用 `subprocess(..., text=True)` 读门禁 stdout，
+`UnicodeDecodeError` **当场炸退**，连注入的基线自检都没走到。
+
+根因不在格式化和打印，在**词法层**：`L4-domain/compiler/lexcore.bs:165`
+```
+fn buf_put(c: I32) -> Void:
+    when LEX_N < 4095:            # ★越界字节静默丢弃，无诊断、无 E 码
+```
+⇒ **任何超过 4095 字节的字符串字面量，在程序里根本不存在完整形态**。
+实测本档 T-IMG-04 的 `want` 字段**值本体 4532 字节**（连引号 4534），程序里只有前
+4095；截点落进多字节字符就出一个坏字节，落在边界上一切正常 —— **差一个字节都不行**，
+所以它多年没被发现。
+· ★本轮把 `want` 的长度调了两次（−2 字节仍坏、再 −1 字节才好）—— 这不是「凑过了」，
+  是**没有判据**的证据。于是补一道闸，把这一族从「运气」变成**可以被盯着的数**。
+· ★由此也得如实说一句：本轮对 `est_note` 里那段旧「2843 坏在编码侧的表」记述的更正，
+  **运行时读不到**。按字节量：该字段值本体 **23,230 字节**（连引号 23,232），
+  「**§228 未收两条 → 两条都已收**」那个锚点在偏移 **21,815**、「归因错」在 **22,018**、
+  「§242 又把…」在 **22,331** —— 全在 4095 **之外**。
+  改它只让**读源码的人**不再被误导，**不是**门禁读数的修正 —— 别把它记成后者。
+· ★**渲染侧实证**（不靠推算，直接在新 bless 的金标里 `find`）：T-IMG-04 三个字段的
+  4095 截点各自停在 —— `est_note`「…vh>2 写回 2 行→sa」、`want`「…§217 那把零容差恒等」、
+  `gap`「…写 SOF3 + APP14 transform=0 + 分量 ID R」，后面**直接接下一项**。
+  且 `tests/expected/gap_todo.out` **全文**里 `§242` / `§241` / 「仍明拒」**一次都没出现**
+  （`gap` 值本体 7,340 字节，`§236`/`§238`/`§240`/`§241`/「仍明拒」分别在偏移
+  4,241/5,444/6,598/6,974/7,254 ⇒ 全在截点外）。
+  ⇒ 也就是说**这本账对 §234 之后的状态是「渲染不出来」的**：不是写得不对，是**写进去的字面量
+  后半截不存在于程序里**。本仓唯一的**改法**要么让词法层对越界字面量**报诊断**（那是
+  编译器侧的改动），要么把这些字段**拆短**到各自 <4095 字节；★两者本轮**都没做**
+  （本轮只加判据、不让它静默变红），故 §242 的这几处字段更正对门禁**零影响**，
+  如实记在此处而不是记成「已修」。
+· ★**这一族本仓有前账，且当年就登记了这个洞**：§18.12 第 1 条量的是**引导编译器**
+  （`bootcompiler/compiler.h:22` 的 `MAX_STRING_LEN = 4096`，`read_string()` 写满
+  「只是不再往后写」，不报错不警告），结论是「**编译器缺陷，只提单不改**」，
+  落法只在**生成侧**加闸（`tests/pki_gen.py:guard_literals` 拒绝生成超长字面量）。
+  而 §18.12 自己那条表格已经把限制写死：「`guard_literals` 拦的是**生成**，不拦人写死的
+  `.bs` ⇒ 谁手抄一条超长字面量仍然会被静默截断」。**本轮就是这个预告的洞真被咬了一次**：
+  被咬的不是考卷常量，是**手写的账本字段**，而**另一套词法器**（bshost 侧
+  `lexcore.bs:165`）里同样有一道 4095 的静默闸 —— ⇒ 现状是**两处独立实现的同一截断**，
+  一处提过单、一处连名都没挂过。
+· ★**「两处截在同一个地方」现在是判据，不是推论**：把 `plans/gap_todo.bs` 接进
+  `tests/lexer_cross.sh` 的语料（files 10 → **11，pass=11 fail=0**）。实测两侧对该档
+  的 token 流**逐字节相同**（各 **92,622 字节**、184 条 STRING，其中**恰有 3 条 LEXEME
+  是 4095 字节** —— 正是 T-IMG-04 那三个越界字段；其余最长 2488）。★本档是**语料里
+  唯一带越界字面量**的一档 ⇒ 原先那道交叉闸从来没在这条路上守过。截点哪天要是错开
+  （例如 bshost 改 4096、bscc 仍按 `MAX_STRING_LEN - 1` 截 4095），这里当场红，
+  **不用等金标冒出半个汉字**——而本节开头那次正是靠 `UnicodeDecodeError` 才现形的。
+· ★顺带把 `BSCC=bin/bscc bash tests/run.sh gap_todo` 也在同一份 bshost 金标上跑过：
+  **PASS=1 FAIL=0** ⇒ 两套编译器对这本账**渲染结果同字节**。这只是**当下读数**，
+  不等于「以后也一致」——以后一致由上一条那档交叉语料守着。
+
+### 七、新增第十道元门禁：`tests/utf8_out.sh`（金标输出必须是合法 UTF-8）
+
+判据：逐份 `tests/expected/*.out` 按 UTF-8 解码，失败即红并报偏移 + 上下文。
+· **上线第一跑就是红的**，红的正是当时那份未重 bless 的 `gap_todo.out`
+  （217 份金标里 1 份非法）—— 不是构造出来的假靶。
+· ★`--selftest` 一档：给一份金标尾部加一个孤立前导字节 ⇒ 本闸报红 1 处，
+  随后**字节级还原**（`cmp` 过）。第一版 `python3 - <<PY` **漏了 `"$@"`**，
+  heredoc **不继承 shell 参数** ⇒ `--selftest` 走成全量检查、印 PASS ——
+  **一个永远通过的自检**。补 `"$@"` 后自检才真的会红（§207「量具的静默通过比报错更危险」同族）。
+· 接进 `tests/all_gates.sh` 的 `GATES` 数组与头部清单（那道「清单 vs 数组」自检当场跟着数到 **10**）。
+
+### 八、顺手把同一把尺子**试**到算术写侧（§236–§241）—— 40 腿全 0，故**不落地**
+
+新增探针 `tests/probe/jpeg_arith_same_scan.bs`：`j_enc_arith=1` × `j_enc_pal∈{0,1}`
+× bps∈{8,12} × 五档子采样 × {灰度 16×12, 彩色 16×16} = **40 条腿**，量
+「基线算术（SOF9，一道扫描 DC+AC 合解）编的图」与「渐进算术（SOF10，交错 DC 首扫
++ 每分量 AC 首扫，`pal=1` 再叠精化）编的图」**解出来是否逐格相同**。
+· **实测 40 腿全 max|Δ| = 0、非零格 = 0**；码流长度恒为基线 < 渐进
+  （8-bit 灰度 164/207、8-bit 彩色 4:2:0 229/336、12-bit 彩色 4:1:1 309/415）。
+· ⇒ **没抓到缺陷**，所以**不进门禁**：§215「判据必须能红」——要落地得先有一条
+  **只有恒等格抓得到、`jpeg_arith_enc.bs` 既有格全抓不到**的注入，而做那组实验要
+  临时改 `L4-domain/codec/image/jpeg.bs`，那份文件正被另一路 §233–§241 的**未提交**
+  改动占用 ⇒ 本轮只留探针与读数，不擅自落地（也不擅自改别人的在制品）。
+
+### 九、量到的两处**在制文档与实况不符**（只报，不改）
+
+都是另一路 §233–§241 未提交稿里的话，逐条**实测**过，故如实记数，等其作者收口：
+
+1. `L4-domain/codec/image/jpeg.bs:130-132`：「**Annex K 标准脚本**（AC 拆成
+   `Ss=1..5` / `Ss=6..63` 两道那种）尚未收（明拒，**不**静默降级）」这句**写了两次**
+   （130 与 132，后者还丢了前半截「Annex K 」）。而这句话**对解码侧是错的**：
+   现有**门禁夹具里就有 11 张**渐进图带 `(1,5)`/`(6,63)` 这种**部分频段** AC 扫描
+   （`prog`/`prog32`/`prog_ac`/`prog_acrun`/`rej_prog_ac`/`rst_p420`/`rst_p420_mid`/
+   `g12p_gray`/`g12p_noise`/`c12p_444`/`c12p_420`）—— 那本来就是 `cjpeg -progressive`
+   的默认脚本，且都按**外部 `djpeg` 金标**在比像素。本轮另拿 `cjpeg -scans` 现场造了一张
+   **九道扫描**（每分量 AC 拆 `1..5` + `6..63`）的 32×24 图，`djpeg` 认、BS 也解得出，
+   实测 **BS vs 真 IJG max|Δ| = 3、相差格 1513/2304** ⇒ 与其余渐进档同一噪声底。
+   ★**这话对编码侧才成立**：实测 BS 自家渐进编码器的扫描表是
+   `(3,0,0,0,2)` + 每分量 `(1,1,63,0,2)/(2,1)/(1,0)`，AC **恒是一道 `1..63`**，
+   确实不产频段拆分。⇒ 准确说法应是「**编码侧不产**」，而不是列在解码的「明拒」里。
+2. `rej_sof3.jpg` 那张拒档（`check_reject`，门禁读数 `rc=0 want=0 ok=1`）**名字**在
+   §234 收了 SOF3 之后**会误导**：实测它被拒的**真**原因是 SOS 参数非法
+   （无损档要求 `Ss∈1..7` 为预测器号、`Se=0`，而那张是 `Ss=0 Se=63`），
+   守卫在 `jpeg.bs:2812` `when ss < 1 || ss > 7 || se != 0 || ah != 0 || al >= prec`
+   —— **拒得对**，但钉的不再是「SOF3 不收」。按 §227 那条「拒档要改在真字段上」的口径，
+   它该改名成「无损扫描参数非法」那一档（`rej_ll_scanparams` 之类），否则下一个人读到
+   `rej_sof3` 会以为无损仍未收。★**本轮没有动它**（属另一路在制品）。
+
+### 十、把自家产的**渐进算术**流喂给真 IJG —— 顺带量到 `-nosmooth` 那个 190 又出现了一次
+
+本轮另用一次性探针（`/tmp`，不落仓）把**本仓自己编出**的算术流交给
+`/tmp/opencode/jt3/build/{cjpeg,djpeg}`（libjpeg-turbo 3.2.0，§234 那个裁判）：
+
+| 本仓自产流 | 外部 `djpeg` | 与本仓解码比 |
+|---|---|---|
+| 8-bit 灰度 SOF10 `pal=0` / `pal=1` | rc=0 无警告 | max\|Δ\| **1** |
+| 12-bit 灰度 SOF10 `pal=0` / `pal=1` | rc=0 无警告 | max\|Δ\| **2** |
+| **12-bit 彩色** SOF10 `pal=1`（4:2:0） | rc=0 无警告 | **190**（`-nosmooth`）/ **4**（默认平滑） |
+
+· ⇒ **12-bit 渐进算术（SOF10 P=12）写侧外部可读、像素对得上**，与 §225/§226 那组
+  12-bit 档位同一噪声底（`TOL_IJG12 = 8` 档内）。
+· ★**§229 那条「尺子不是被测对象」的教训当场复现**：那张 190 **不是缺陷** ——
+  同一条流，把 `djpeg` 从 `-nosmooth`（最近邻）换成默认（平滑）上采样，
+  190 立刻掉到 **4**。本仓色度上采样用平滑，IJG 的 `-nosmooth` 用最近邻，
+  4:2:0 档两者相差**整档级**。⇒ **谁要补 12-bit 彩色 4:2:0 的算术档，别照 190 定容差**
+  （§209「容差不能照着坏读数定」同族），要么照默认平滑取金标，要么沿用 §229 的
+  **同图案 8-bit 控制档现推界限**。
+· ★**量到一个精确的覆盖缺口（属另一路在制门禁 `tests/cases/jpeg_arith_enc.bs`，本轮只报不改）**：
+  该门禁里 `check_prog` / `check_live_prog` 带 `bps=2` 的档**全是灰度**
+  （`aprog_g12`、`apal_g12`），**彩色档（ch=3）一律 `bps=1`** ⇒
+  「**12-bit 彩色 × 渐进 × 算术**」这条组合**没有任何格钉着**，而上表实测它**是通的**。
+  （`check_enc` 那批 `HUB_IMG_FMT_RGB, 2, 2` 是**顺序**档（SOF9 §237）且那两个 2 是
+  采样因子不是 bps —— 别把它们当成本条。）补法：加 `aprog_c12` / `apal_c12` 两档，
+  金标按上表的**默认平滑**口径取。
+
+### 十一、本轮收尾读数
+
+`bash tests/run.sh` 全量 **PASS=217 FAIL=0**；`bash tests/all_gates.sh`
+**10 道全 PASS**（其中「词法交叉」已含本轮新加的 `plans/gap_todo.bs`，files 10 → **11**）；
+`bash tests/scan.sh` **files=195 clean=195 total_errors=0**；
+`tests/utf8_out.sh` **金标 217 份，非法 UTF-8 0 份**；五支注入工具串行跑完
+**34 条注入全承重、族外附带 0**（app0 2 / dqt 3 / exif 9 / restart 9 / arith 11），
+跑完 `cmp` 源件≡基件、门禁件≡门禁基件。
+
+§242 END
+
+## §243 「12-bit × 彩色 × 渐进 × 算术」那格**交叉空洞**落地 —— 266 判线 + 外部裁判；★三条**猜想**被实测改写、一条**不承重**的注入被换掉 —— 2026-10-23
+
+### 一、补的是哪一格（§242 第十节当场量出来的那个缺口）
+
+§242 记的读数：在制门禁 `tests/cases/jpeg_arith_enc.bs` 里 `check_prog` / `check_live_prog`
+带 `bps=2` 的档**全是灰度**（`aprog_g12`、`apal_g12`），**彩色档（ch=3）一律 `bps=1`** ⇒
+「**12-bit × 彩色 × 渐进 × 算术**」（SOF10 precision=12）这条组合**没有任何格钉着**，
+而同一轮实测它**是通的**（外部 `djpeg` 默认平滑 max|Δ|=4）。两半各自都被外部裁判钉过，
+**交叉那格没人钉** —— 而「彩色 + 12-bit」**特有**的失效模式恰好只长在交叉格里：
+色度块取样按 8-bit 步长读 u16 平面、逐次逼近的点变换在 12 位量程上多移一位，
+**既不犯灰度也不犯 8-bit**。
+
+★**为什么不往那支在飞的门禁里加两格**：`inject_jpeg_app0/arith/dqt/exif/restart/enc12.py`
+**六支**工具共用同一份 `tests/data/jpeg_inject_base.bs` 与 `tests/cases/jpeg.bs`，
+而它们的判据是「族外新红算『意外附带』也判失败」—— 在别人的在飞期里往共享门禁加格，
+等于把我的期望集**盖**到别人的红集上。故**另立一支**：
+`tests/cases/jpeg_arith_enc12.bs`（我的）、基件 `tests/data/jpeg_arith_enc12_gate_base.bs`、
+注入工具 `tests/tools/inject_jpeg_arith_enc12.py`。**`L4-domain/codec/image/jpeg.bs` 一行未动。**
+
+### 二、三件套（★改了编码器必须重跑整条链：dump → 裁判 → 金标）
+
+1. **探针** `tests/probe/jpeg_arith_enc12_dump.bs`：五开关 `j_enc_arith=1` /
+   `j_enc_bps=2` / `j_enc_pssm` / `j_enc_pal` / `j_enc_dri` → `jpeg_encode_prog`，
+   落 14 张 `tests/data/jpeg/a12*.jpg`。形状：`a12p_s0..s4`+`a12p_c23`（`pal=0`，
+   Al=0 首扫 = 交错 DC + 每分量一道 AC）、`a12a_*`（`pal=1`，首扫 Al=1 + DC/AC 精化）、
+   `a12r_*`（带 DRI）。★16x12 与 **23x19** 各一组 —— 23x19 是**唯一**能让
+   「Y 的补全网格(4x4) ≠ 真实网格(3x3)」照形的形状（§239 那笔「夹具形状结构性退化」的账）。
+2. **外部裁判** `tests/tools/jpeg_arith_enc12_ref.py`：真 libjpeg-turbo 3.2.0 的 `djpeg`
+   解回 PPM（maxval=4095）⇒ 按 **u16 小端**入库 `.ref`（PNM 本身是大端 `>H`，
+   入库布局与解码器读的一致才对，§206 为这一格付过账）。★**`rc != 0` 或 stderr 非空
+   都不落盘** —— 「警告也算红」是 §236 那条 extraneous-bytes 换来的规则。读数：**14/14 全被外部解码**。
+3. **门禁** `tests/cases/jpeg_arith_enc12.bs`：**266 判线** + `!! 判线数` 绊线；
+   金标 `tests/expected/jpeg_arith_enc12.out`（268 行）。
+
+### 三、每条流三层格子（19 × 14 = 266，实测逐后缀计数）
+
+· **结构**（自己独立重数一遍标记，不信编码器）`.w/.h/.ch/.depth/.sof10/.prec(=12)/.sos/.dac/.dacrule/.marks/.rstseq/.dri/.eoi`
+· **对金标**（外部像素）`.reflen(=w*h*3*2)/.over(=0)/.maxdiff` —— ★`maxdiff` **逐腿钉实测值**
+  （`a12p_*` = 4/4/5/4/3/5、`a12a_*` = 4/4/5/4/3/5、`a12r_*` = 4/5），不是「≤ 阈值」；
+  `TOL = 8` 只用于 `.over`（越界计数必须为 0）。
+· **零容差活体** `ae12.live.<fixture>.{len,n,bytes}`：同一张源图**现编**一遍 ≡ **入库**字节。
+  这层不依赖任何外部工具，是「重跑链时谁偷偷变了」的那道锁。
+
+结构事实由**第二份实现**复核：本轮另用一次性 Python 段解析器（`/tmp`，不落仓）独立数了
+SOS/DAC/precision/RST 编号 —— 与 BS 侧那套判线**同读数**。★它的两个坑记一下：
+①先读段长再处理**独立标记**（SOI/EOI/RSTn/TEM）会 `struct.error`；
+②把 `0xC4` 当 SOF4（它是 **DHT**）会 `IndexError`。合法 SOF 集合是
+{C0,C1,C2,C3,C5,C6,C7,C9,CA,CD,CE,CF}（C4/C8/CC 不在其中）。
+
+### 四、★三条「我以为这条打的是那格」被实测改写（期望格**先量后定**）
+
+1. **④ `a12e_dac_on_refine`（DC 精化那道多发一份 DAC）不红 `.dac`。** 我原本写
+   「这条专门打结构判据 `.dac`」—— 错：门禁的 `.dac` 数的是**入库**流里的 DAC，
+   改**编码器**不动入库字节 ⇒ 实测只红 `live.*` 两族。**结构格只能由夹具字节注入点到**
+   （下面的 F1/F2），代码注入永远点不到它。⇒ 「结构一条、机器一条」在这里不是修辞，
+   是**两套互不覆盖的触发路径**。
+2. **② `a12e_dc_transform`（`dc >> al` → `dc >> (al+1)`）14 条全红，不是只犯 `pal=1`。**
+   我原本写「`al=0` 的档位不犯」—— 错：`>> (al+1)` 在 **al=0 时照样多移一位**。
+   ②与③的真实分工是「14 条 vs 7 条」，不是「首次 vs 精化」。
+3. **⑨ `a12d_clamp_range_8bit`（`j_maxs(2)` 返 255）只红 11 条活体，不是 14 条。**
+   三条 23x19 的**源**是 `ll_c12p1.jpg`（SOF3 无损档），出图走 `j_render_ll`，
+   **不经过** `j_maxs` 的钳位 ⇒ 现编字节一字不变；只有「解**入库**的渐进流」那一路
+   （走 `j_render`）红。**同一处缺陷在两条读出路径上表现不同** —— 期望集按实测写 11 条，
+   写「全部彩色档」就是把不红的腿塞进「漏红」里。
+4. 补一条同族读数：**⑩ `a1d_up_h_chroma_round`**（色度三角滤波去掉 `+ 2`）实测只 5 条红
+   —— 只有放大倍数为 **2** 的 4:2:0/4:2:2 走到那一支，4:4:0/4:4:4/4:1:1 不红。
+
+### 五、★换掉一条**不承重**的注入（比不留更坏）
+
+原先第六条读侧注入是 `when kex <= 0:` → `when kex < 0:`，`--probe` 实测 **0 红**：
+`kex` 从 `Se` 往下找「上一道扫描就非零」的系数，走到 0 时 `blk[zt[0]]` 是 **DC**，
+而这两道扫描里 DC 都非零 ⇒ 两种边界**同值**，这批夹具形状**照不出来**。
+**留一条不承重的注入比不留更坏** —— 它让下一个人以为那个分支被守住了
+（§95.1「存在但无效的保护」那一族）。故换成 ⑨，并把「要钉 `kex` 得换形状」记在这里。
+
+### 六、注入读数（`python3 tests/tools/inject_jpeg_arith_enc12.py`）
+
+**12 条：承重 12 / 不承重 0 / 未命中 0，族外附带 0**。红集：
+写侧 ①14 ②28 ③14 ④14 ⑤28 ⑥9；读侧 ⑦8 ⑧14 ⑨50 ⑩5；夹具 F1 5、F2 4。
+每条**先量**（`--probe` 记下红集）→ 写回期望 → **再跑真判据**（工具默认模式），
+不是照红集 bless 一遍就宣称承重。
+
+★F2 顺带量到一条**判据分工**事实：把 DRI 段的**高位字节**改 0→3（值 2→770）后
+`.dri`/`.over`/`.maxdiff`/`live.bytes` 红，而「RSTn 的**个数**」与「**编号序列**」那两条
+**不红** —— 它数的是**字节里的标记**，不由 DRI 值决定。⇒ 结构判据必须**分开数**才不自欺。
+
+两条夹具注入（F1 精度字节 12→8、F2 DRI 值）跑完**立刻按内存原件还原并逐字节核对**；
+整轮跑完 `cmp`：`jpeg.bs` ≡ `jpeg_inject_base.bs`、`jpeg_arith_enc12.bs` ≡ 其基件，均一致。
+
+### 七、这道新门禁与「注入基线同步」那道元门禁的关系
+
+`tests/inject_base_sync.sh` 只认识**由 `tests/tools/inject_*.py` 顶层声明**的
+(`TARGET`|`SRC`, `BASE`) 与 (`GATE`, `GBASE`|`GATE_BASE`) 对（AST 求值，不跑代码）。
+本轮的工具**两条都声明了** ⇒ 自动纳入那张表，不需要它也**不需要**别人同步什么；
+而「同一次只许跑一支注入工具」的规矩仍然生效（六支共用 `jpeg.bs` 基件的照旧串行）。
+
+### 八、仍报不改（属另一路在制品 / 别的路）
+
+· 在制门禁 `tests/cases/jpeg_arith_enc.bs` 仍缺 `aprog_c12` / `apal_c12` 两档 ——
+  本轮另立一支钉的是**同一格的交叉**，不代替那一支里的格；两边若都要，金标必须走
+  **默认平滑**口径（§242 第十节那个 190 是 `-nosmooth` 的量具形状，不是缺陷）。
+· `jpeg.bs:130-132` 关于 Annex K 的两处重复/不实陈述；`rej_sof3.jpg` 的命名（§242 第九节已记）。
+
+### 九、收尾读数
+
+· `bash tests/run.sh` 全量 **PASS=218 FAIL=0**（217 → 218，新增本门禁）、
+  **SKIPPED=33**（探针/活服务）、**欠金标 0**。
+  清单：`tests/cases/` **225** 个案 ＋ L1/L2/L3 **25** ＋ `plans/` **1** = **251** 件。
+· `bash tests/all_gates.sh` **10 道全 PASS**（scan / 自举定点 / 词法交叉 / 语法交叉 /
+  语义交叉 / 失败路径 / L1-L3 消费者 / 运行时声明同步 / 注入基线同步 / 金标输出编码）。
+· `bash tests/inject_base_sync.sh` **pairs 31 → 32、diff=0** —— 新工具自己声明了
+  (`SRC`,`BASE`) 与 (`GATE`,`GBASE`) 两对，**自动**进那张表（见第七节）。
+  ★本轮它**先红过一次**：我给 `plans/gap_todo.bs` 的 T-IMG-04 追加记述后
+  `tests/data/gap_todo_inject_base.bs` 落后一行 → `pairs=32 diff=1 RESULT: FAIL`，
+  同步基件后才绿。**这道元门禁抓的就是我自己**，不是摆设。
+· `bash tests/scan.sh` **files=195 clean=195 total_errors=0** ——
+  ★注意它的默认目录**不含 `tests/`**，那 195 里**没有**本门禁（不是「本门禁已扫过」）。
+· `bash tests/utf8_out.sh` **金标 218 份，非法 UTF-8 0 份**。
+· `python3 tests/tools/inject_jpeg_arith_enc12.py` **12 条：承重 12 / 不承重 0 / 未命中 0**；
+  跑完 `cmp`：`jpeg.bs` ≡ `jpeg_inject_base.bs`、`jpeg_arith_enc12.bs` ≡ 其基件、
+  两张夹具按内存原件逐字节核对 —— 全部一致。
+· ★**README 的三处数字本轮起过时**（`PASS=217`、`tests/cases/ 224 个案`、`一键门禁 9/9`；
+  实测应为 **218 / 225 / 10/10**）。`README.md` 工作树是**另一路的在飞改动**（` M`），
+  本轮**只报不改** —— 改数归那一轮收尾的人。
+
+§243 END
+
+## §244 解码器**点名了却没判据**的九条明拒 —— 九张夹具 + 新门禁 `jpeg_reject`（43 判线）；★两条守卫的承重方式是「**不拒就崩**」 —— 2026-10-23
+
+### 一、缺口是**对账**对出来的，不是猜的
+
+`L4-domain/codec/image/jpeg.bs:112-146` 那个文档块逐条**点名**明拒理由；
+`tests/cases/jpeg.bs` 的 `check_reject` 只钉着 13 张。把「点名的理由」与
+「有夹具/有格的判据」一一对完，**九条一条判据都没有**：
+
+| 点名的理由 | 守卫在哪（`jpeg.bs`） | 此前有无判据 |
+| --- | --- | --- |
+| SOF5（差分顺序 DCT） | 2633 `when mk == J_SOF5 \|\| J_SOF6 \|\| J_SOF7` | **无** |
+| SOF6（差分渐进 DCT） | 同上 | **无** |
+| SOF14（差分渐进算术） | 2639 `when mk == J_SOF13 \|\| J_SOF14 \|\| J_SOF15` | 只 0xCD 有（`rej_sof13`），0xCE **无** |
+| 采样因子 **< 1**（下界） | 2559 `hs < 1 \|\| hs > 4 \|\| vs < 1 \|\| vs > 4` | 只有**上界**（`rej_samp5` h=5） |
+| 量化表值 0 | 2673 `val <= 0 \|\| val > 65535` | **无** |
+| 分量数 2 | 2492 `nfc != 1 && nfc != 3 && nfc != 4` | **无**（`rej_comp5` 钉的是 5） |
+| SOS 里分量 ID **重复** | 2786 `dup != 0` | **无** |
+| SOS 里分量 ID **不在 SOF** | 2789 `fnd < 0` | **无** |
+| 引用**未定义**的量化表 | 2904 `qready[…] == 0` | **无**（`rej_qt4` 钉的是 DQT 的**表号** > 3，另一条） |
+
+这正是 §227 那句话的再一次命中：「一条没有判据的明拒等于本来就没测过的那种绿，
+删了那行门禁也不会红」。
+· ★顺手把**差分/算术那一族**做了普查（逐张读出每张 `rej_*.jpg` 的 SOF 标记码，
+  共 12 张拒档在册）：T.81 表 1 那一族七个标记
+  **C5 / C6 / C7 / CB / CD / CE / CF**，此前在册的是 **C7**（`rej_ll_sof7`）、
+  **CB**（`rej_sof11` + `rej_ll_sof11`）、**CD**（`rej_sof13` + `rej_ll_sof13`）、
+  **CF**（`rej_ll_sof15`）四个 ⇒ 缺的正是 **C5 / C6 / CE** 三个，本轮补齐。
+  ★旧注释里把 0xCE 叫「分层无损算术」是**两处**错：0xCE = **差分渐进算术**（过程 35），
+  而「分层（hierarchical）」在表 1 里**根本没有自己的标记** —— 它是**用差分帧搭出来的**。
+  （`jpeg.bs` 的文档块把整段 **SOF13-15** 叫作「分层」——116 行「（差分/分层/无损算术，
+  均未收）」、124 行「分层/差分 JPEG（SOF5-7、SOF13-15）」、1629 行「分层 SOF13-15
+  仍无裁判」——按表 1 这三档是**差分顺序算术 / 差分渐进算术 / 差分无损算术**，
+  「分层」不是标记而是**用差分帧搭出来的结构**。名字与实到夹具（`rej_sof13`=0xCD）
+  都对得上「差分」，对不上「分层」。别人的在飞文件，**只报不改**。）
+
+### 二、夹具：一张供体、一次只翻**一个字段**
+
+生成器 `tests/tools/jpeg_rej_markers.py`（走段表定位 SOF/SOS/DQT，翻一个字节 /
+删一个分量条目）。供体 = `tests/data/jpeg/rgb_444.jpg`（libjpeg 16×12 4:4:4，
+936 字节，段表 APP0,DQT,DQT,SOF0,DHT×4,SOS,EOI）。偏移全部**实测**（不是推算）：
+
+| 夹具 | 偏移 | 翻成 | 旁边钉住的结构字节 |
+| --- | --- | --- | --- |
+| `rej_sof5/6/14.jpg` | 159 | 0xC5 / 0xC6 / 0xCE | 158 = 0xFF（标记前缀没动） |
+| `rej_samp0.jpg` | 172 | 第 2 分量 hv = 0x00 | 171 = 第 2 分量 ID = 2 |
+| `rej_qtzero.jpg` | 31 | DQT#0 第 7 个表项 = 0 | 25 = 第 1 个表项 = 2 |
+| `rej_comp2.jpg` | 167 | Nf = 2（并删第三个分量条目 ⇒ 931） | 610 = SOS 的 Ns = 2 |
+| `rej_sosdup.jpg` | 616 | SOS 第 2 分量 ID = 1（与第 1 个重复） | 615 = 第 1 分量 Td/Ta = 0 |
+| `rej_sosunk.jpg` | 616 | SOS 第 2 分量 ID = 0x99（不在 SOF） | 615 = 0 |
+| `rej_qtundef.jpg` | 170 | 第 1 分量 Tq = 3（未定义） | 169 = hv = 0x11 |
+
+· ★除 `comp2` 外每张与供体**只差一个字节**（逐字节 diff 实测 = 单元素列表）；
+  `comp2` 删了分量 ⇒ 尾部整体位移 5 字节 ⇒ 「与供体的字节差」那条判据对它**不成立**，
+  改钉 `.size=931` + 两个字段字节（★曾经试过 `.delta` 式的格，实测 730，弃）。
+· ★夹具**可重放**：生成器跑两遍，九张 `md5sum -c` 全 OK ⇒ 入库字节与生成器同源。
+
+### 三、外部裁判：八张**同判并报出同一条理由**，一张**不同判**（如实记）
+
+真 IJG `djpeg`（libjpeg-turbo 3.2.0）逐张（`jpeg_rej_markers.py --referee` 实测）：
+`Unsupported JPEG process: SOF type 0xc5 / 0xc6 / 0xce`、`Bogus sampling factors`、
+`PPM output must be grayscale or RGB`、`Invalid component ID 1 in SOS`、
+`Invalid component ID 153 in SOS`、`Quantization table 0x03 was not defined`
+—— 六条**命名理由**与我们的守卫**一一对上**（八张拒）。
+· ★**唯一不一致**：`rej_qtzero` ⇒ `djpeg rc=0` **照收**（libjpeg 不查量化表值为 0）。
+  所以这一格钉的是**本仓的严格选择**（规范禁 0，反量化要除它），不是「与裁判同判」。
+  写进门禁头注释，不粉饰成「外部裁判背书」。
+
+### 四、门禁 `tests/cases/jpeg_reject.bs`（TO_UNITS=43）
+
+· 每张 4 格：`.size` / `.field`（被翻的字节 == 期望值）/ `.field2`（旁边那个字节**没被牵连**）
+  / `.reject`（`jpeg_decode` 回空）。九张 = 36。
+· ★**`ok.donor.*` 七格反向控制**（在场 / 936 / 能解 / 16×12 / 3 通道 / 8 位）：
+  只有 `.reject` 的门禁在 `jpeg_decode` 退化成「一律回空」时会**全绿** ——
+  §209「别把自洽当验收」在拒档这一侧的复现。43 = 36 + 7，`units != TO_UNITS` 那条 trip-wire 原样带上。
+· 基件 `tests/data/jpeg_reject_gate_base.bs`；金标 `tests/expected/jpeg_reject.out`（45 行，
+  `units=43 fails=0`）。
+
+### 五、反向注入 `tests/tools/inject_jpeg_reject.py`：18 条**全承重**
+
+九条**守卫注入** + 九条**夹具注入**（把翻掉的字段翻回供体值，钉门禁自己的
+`.field`/`.field2` 结构格**能红** —— 结构格若恒真，它对字节布局作不了证）。
+· ★**三条 SOF 注入的写法**：不能删 2633/2639 那三段 `rc = -1`。删掉后那个标记被当
+  「未知标记」跳过，流走到最后**仍然被拒**（「没见到 SOF」），`.reject` 一格不红
+  ⇒ 工具会报「不承重」，那是**工具的假阴**。承重的是**放行侧**：把 0xC5 加进
+  `jpeg.bs:2456` 那条接受析取式，它才真按帧头解下去（实测 `rej.sof5.reject rc=1`）。
+· 其余六条走「把比较式改成恒假」那一型：`hs < 1` 拆掉 / `val <= 0` 拆掉 /
+  `nfc != 2` 加进白名单 / `dup != 0 → dup > 1` / `fnd < 0 → fnd < -1` /
+  `qready[…] == 0 → == 2`。★最后一条正是本仓反复点名的「**存在但无效**的保护比没有更坏」
+  那个形状：守卫还在、还在被求值、已经不拦任何东西。
+· `rjf_comp2` 实测**只** `.field2` 红、`.reject` 保持绿（Ns 翻成 1 后仍先被 Nf=2 那条拒掉）
+  ⇒ 「期望格不漏、族外不红」两头同时成立。
+· 读数：`注入 18 条：承重 18（含「崩溃作证」2），不承重 0，未命中 0`；
+  跑完 `cmp` 源 ≡ `jpeg_inject_base.bs`、门禁 ≡ 其基件。
+
+### 六、★本轮最值钱的一条：两条守卫靠「**不拒就崩**」作证，门禁一格都看不见
+
+`rj_samp_lower`（拆 `hs < 1 || vs < 1`）与 `rj_nfc2_accept`（放行 Nf=2）在门禁里
+**红集为空**：进程在打印任何东西之前就被信号打死 —— rc=**-6（SIGABRT）** / **-11（SIGSEGV）**，
+stdout 全缓冲，一死即丢。若按「红集里没有期望格」判，两条都会被记成**不承重**，
+那是**判据看不见**，不是**判据不成立**。
+· 逐个夹具隔离重测（★必须 `stdbuf -oL` 强行行缓冲才看得见死点）：
+  `rej_samp0`（hv=0x00）最后一行 `slurped`、无 `decoded` ⇒ **死在 `jpeg_decode` 里面**；
+  `rej_comp2`（Nf=2）同样死在里面；
+  同一份补丁的源解**供体** `rgb_444.jpg` ⇒ rc=0 且 `end` 正常打印 ⇒ 补丁不是见谁杀谁。
+· 工具因此带 `crash='<夹具文件名>'` 声明并**当场归因**（在补丁还原之前跑）：
+  夹具必须死 **且** 供体必须活 ⇒ 记「承重·崩溃作证」；归因不成立 ⇒ 判失败。
+  两条 `expect` 里的 `.reject` 仍保留：若哪天它不崩了而是解出错图，正常格仍然红。
+· ★顺带量出一个**没收口的事实**（本轮**只报、不改代码**）：`jpeg_decode` 对 `hv=0`
+  与 `Nf=2` **没有内部兜底** —— 那两条守卫一旦被删，症状是**崩溃**而不是错图。
+  守卫在，线上不犯；但「这两条守卫 = 唯一防线」以前没人写过。
+
+### 七、与既有拒档门禁的分工（实测无重叠）
+
+`grep` 全部 `tests/cases/`：九个 stem（`sof5/sof6/sof14/samp0/qtzero/comp2/sosdup/sosunk/qtundef`）
+在本轮之前**一条引用都没有**，本轮之后**只**出现在 `jpeg_reject.bs` 与新工具里
+⇒ 不是把同一件事钉两遍，是补九条真空。`jpeg.bs` 那 13 张拒档一格未动。
+
+### 八、只报不改（别人的在飞文件）
+
+· `L4-domain/codec/image/jpeg.bs:130-132`：Annex K 那三行**重复且互相矛盾**的记述
+  （两条「标准脚本尚未收」并排，其中一条前面还挂着已作废的旧记）—— §243 已报过一次，仍在。
+· ★`tests/cases/jpeg.bs:1445` `check_reject("rej_sof3.jpg")`：这张实测是
+  `rgb_444.jpg` **只把 SOF 标记翻成 0xC3** 的那一张（逐字节 diff = [159]），
+  它今天被拒的是「**无损帧头 + 哈夫曼顺序扫描**」这个组合（SOS 里根本没有 PSv 那个字节），
+  **不是**「SOF3 整族」—— §234 已收**合法**无损 SOF3（`jpeg_lossless` 493 判线在场）。
+  名字容易被读成后者，与 §224 那条「把已放行的东西钉成必须拒」是同形；
+  改名/加注归那一档的 owner。
+· README 三处数字仍过时（本轮起应为 **PASS=219 / tests/cases 226 个案**）；
+  另：`tests/tools/gate_doc_parity.py`、`gate_manifest.py` **不存在**（别按旧记找它们）。
+
+### 九、收尾读数
+
+· 新门禁 `bash tests/run.sh jpeg_reject` → PASS=1 FAIL=0（`units=43 fails=0`）。
+· 全套 `bash tests/run.sh` → **PASS=219 FAIL=0**（上一轮 218 + 本轮新增 1 道）。
+· `bash tests/all_gates.sh` → **10/10**；`inject_base_sync` pairs **32→34**
+  （新工具声明 SRC+BASE 与 GATE+GBASE 两组，`tests/inject_base_sync.sh` 自动扫到）。
+· ★`L4-domain/codec/image/jpeg.bs` **一行未动**：注入前、注入后各 `cmp` 一次，
+  均 ≡ `tests/data/jpeg_inject_base.bs`。
+
+§244 END
+
+## §245 SOS 的**表引用**要按**扫描形状**查 —— 两处过严（IJG 收而我们拒）+ 一处过松；★一条「拆了守卫照样拒」的夹具给不了守卫作证 —— 2026-10-23
+
+### 一、起点是上一轮留下的**两条读数**，不是新想法
+
+§244 收尾时新加的两格注入各留下一件没解释干净的事（当时的原始读数）：
+
+| 注入 | 期望 | 实测 | 当时折成的结论 |
+| --- | --- | --- | --- |
+| `rj_ht_ready_off`（把「哈夫曼表必须已定义」改成恒假） | `rej.htundef.reject` 红 | **红=0、门禁全绿** | 「判据不承重」？—— 存疑 |
+| `rj_dc_only_checks_ta`（把 AC 侧豁免拆掉） | 3 条 `acc.dconly.*` | **红=5**：3 条 + `!! 判线数 54 != 59` + `rej.units` | 期望漏写两条噪声 |
+
+本轮把这两条都量到底：**后者是门禁自己的噪声**（`check_accept` 用短路写法，一挂就
+少打 5 格 ⇒ 游线先红），**前者不是「不承重」，而是「这条夹具根本给不了那道守卫作证」**
+—— 两件事的修法完全不同：一个改判据的形状，一个改**归因口径**。
+
+### 二、真缺陷：`hready` 那道检查把「SOS 里写了表号」当成「本次扫描要用这张表」
+
+`L4-domain/codec/image/jpeg.bs` 的 SOS 处理里，DC 侧**无条件**要求表已定义，
+AC 侧只在 `Ss!=0` 时要求。规范 T.81 **A.2.4** 说的是另一件事：`Td`/`Ta` 只有在
+**本次扫描真的会用到那张表**时才有意义，形状之外那两个半字节是「无意义位」。
+于是有四条形状要分开量（★全部对 IJG 逐条量过，裁判 = libjpeg-turbo 3.2.0 的 `djpeg`）：
+
+| 扫描形状 | 用到哪张表 | 把另一个号翻成**未定义** | `djpeg` 判决 | `-ppm` |
+| --- | --- | --- | --- | --- |
+| DC-only 首扫（Ss=0 Se=0 Al=1，Ah=0） | DC | Ta→3 | **rc=0 放行** | 与 `prog.jpg` **逐字节相同** |
+| DC 逐次逼近（Ss=0 Se=0 **Ah=1**） | **一张都不用**（每块只读 1 位修正位） | Td→2 | **rc=0 放行** | 同上 |
+| AC 扫描（Ss=1 Se=5） | AC | Td→2 | **rc=0 放行** | 同上 |
+| 基线/顺序（Ss=0 **Se=63**） | DC **和** AC | Ta→2 | **rc=1 拒** `Huffman table 0x02 was not defined` | — |
+
+对照本仓改前的行为：**第 2、3 行两张合法流被我们自己的头部挡回去（过严）**，
+第 4 行**该查的那张没查**（`Ss!=0` 在基线扫描里为假 ⇒ 跳过检查），只是空表解码
+随后必然失败，才**侥幸**也拒了（过松）。★「侥幸也拒」正是本仓反复点名的形状 ——
+结论对，理由不在守卫手上。§204 当年只把 AC 侧放宽成「DC-only 不看 AC 表」，
+**DC 侧对称的另一半一直漏着** —— 半个修法就是一个洞。
+
+改法（`jpeg.bs:2896-2905`，只动那两个条件，不碰熵解码路径）：
+DC 表 `Ss==0 && Ah==0` 才查、AC 表 `Se!=0` 才查。算术档仍整体跳过（无 DHT 段）。
+★改后同一批夹具实测：三张放行且**像素与原件逐字节相同**、基线那张**明拒**（理由在守卫手上）。
+
+### 三、夹具十四条、门禁 87 判线（新三条 accept + 一条 reject）
+
+`tests/tools/jpeg_rej_markers.py` 新增第 ⑫⑬⑭ 张（工具自带**形状自检**：
+按段表算出「已定义表集合」和每道扫描的 `Ns/Ss/Se/Ah/Al`，形状不符就 `SystemExit`，
+翻完还必须**只差一个字节**）：
+
+| 夹具 | 供体 | 翻动 | 门禁 |
+| --- | --- | --- | --- |
+| `dcref_undefTd.jpg`（857B） | `prog.jpg` | 偏移 651：DC 逼近扫描（Ah=1）第 1 分量 `Td` 0→2 | `acc.dcref.*`（12 格，须放行且像素=原件） |
+| `acscan_undefTd.jpg`（857B） | `prog.jpg` | 偏移 287：AC 扫描（Ss=1 Se=5）第 1 分量 `Td` 0→2 | `acc.acscan.*`（同上） |
+| `rej_htundefac.jpg`（936B） | `rgb_444.jpg` | 偏移 615：基线扫描第 1 分量 `Ta` 0→2 | `rej.htundefac.*`（4 格，须拒） |
+
+★`defined_tables()` 第一次就写错了偏移（把 DHT 载荷当成从标记后第 2 字节起 ⇒
+`p=off+2`，应为 `off+4`），报「表长算不齐」而死 —— 这是**好**失败：集合算错就等于
+「翻到一张其实已定义的表上」，夹具钉的理由立刻换人。同类：一个 DHT **段**可以串
+**多张表**，按段数数表会把后面的全漏掉。
+
+`tests/cases/jpeg_reject.bs` 的 `check_accept()` 改写成通用的 `check_acc(stem, fname,
+size, off1, val1, off2, val2, donor)`，★关键改动是**每条固定打满 12 格**（拿不到的值
+用 0 当哨兵，几何的**期望由供体实测值给**、不写死数字）：
+· 候选与供体同时失败时几何五格反而**不红**（0==0），这一条被注入实测印证（见五）。
+
+### 四、★「拆掉守卫照样拒」⇒ 这条夹具**不给守卫作证**，也不给它编注入
+
+把 `hready` 那道检查改成恒假（`== 0` → `== 2`），`rej_htundef` 与 `rej_htundefac`
+**两张照样被拒**、门禁一格不红（§244 收尾读到的「红=0」就是这个）。追查死因：
+未定义表的槽位是全零（`hminc/hmaxc/hvalp/hsym` 从未被 `j_hbuild` 填过），
+熵解码走到那张表必然失败 ⇒ **拒绝不是守卫产生的**。
+
+于是本轮立一条口径（写进 `inject_jpeg_reject.py` 文件头与门禁头注）：
+★「引用未定义表」这一族的夹具只能作**行为**判据（IJG 同判：都拒），
+**不作**守卫判据；工具**不收**对应的注入。为什么不收还要写下来 ——
+收一条注定「判据不承重」的注入，每次跑都报同一个假失败，久了就被当成工具的噪声忽略掉；
+「留一条不承重的注入比不留更坏」在这里有了具体的形状：**它把「归因不清」伪装成「工具在响」**。
+· 这两张夹具**留着**，并由夹具注入（把那个字节翻回供体值）证明 `.field`/`.reject`
+  两格**能红**（`rjf_htundef`、`rjf_htundefac` 各红 2 条 ⇒ 结构格读的是对的那一字节）。
+
+### 五、注入 **26/26 承重**（12 条源 + 14 条夹具），三条新读值得单记
+
+`python3 tests/tools/inject_jpeg_reject.py` 全量实测：
+`基线自检 状态=ok 红=0`，逐条 `[承重] 期望格红 N 条（总红 N）`，
+末尾 `注入 26 条：承重 26（含「崩溃作证」2），不承重 0，未命中 0`。
+
+| 新注入 | 把条件改坏成 | 实测红 | 说的是哪件事 |
+| --- | --- | --- | --- |
+| `rj_dc_check_no_ref_exempt` | `Ah==0` → `Ah>=0`（DC 逼近也查 DC 表） | **7**：`acc.dcref` 的 decode/w/h/ch/depth/len/same | DC 侧那一半豁免承重 |
+| `rj_dc_check_in_acscan` | `Ss==0` → `Ss>=0`（AC 扫描也查 DC 表） | **7**：`acc.acscan` 同上 7 格 | 「扫描里没有 DC 系数就不查 DC 表」承重 |
+| `rj_ac_check_always` | `Se!=0` → `Se>=0`（DC-only 也查 AC 表） | **9**：三条 pin 各红 `decode/donor/same` | ★见下 |
+
+★`rj_ac_check_always` 为什么红 **9** 而不是 7（先量后定，期望按实测写）：
+三条 accept 判据**共用供体 `prog.jpg`**，而 `prog.jpg` 自己的**第一道** DC-only 扫描
+（偏移 226，`Ns=3`，三个 `Ta` 全 0）此刻 **AC 表还没出现** —— DHT 要到偏移 248 才来。
+⇒ 把豁免拆掉，**供体自己就先被挡回去**：每条 pin 红 `.decode`+`.donor`+`.same` 三格，
+几何那五格反而不红（候选与供体同时失败，哨兵 0 对 0）。这正是 §204 那个缺陷的
+**原样复活**，红在这里是对的 —— 也是「一条判据的供体挂了会带走三条」的实测账单。
+· 上一轮那两条噪声（`!! 判线数 54 != 59`、`rej.units`）本轮**不再出现**在红集里，
+  `check_acc` 固定 12 格把游线噪声消掉了（期望从 5 条实测回到判据本身）。
+
+### 六、外部裁判读数（`--referee` 可重放）与「同判/不同判」
+
+十四条夹具的 `djpeg` 判决全打印：`sof5/6/14` → `Unsupported JPEG process: SOF type
+0xc5/0xc6/0xce`；`samp0` → `Bogus sampling factors`；`comp2` → `PPM output must be
+grayscale or RGB`（★报的是输出格式，与我们的「分量数 2 无标准色彩空间」**不同轴**）；
+`sosdup`/`sosunk` → `Invalid component ID 1/153 in SOS`；`qtundef` →
+`Quantization table 0x03 was not defined`；`htundef`/`htundefac` →
+`Huffman table 0x02 was not defined`；`qtzero` → `rc=0` **照收**（本仓按头注明拒，
+钉的是**本仓的严格选择**）；`dconly`/`dcref`/`acscan` → `rc=0` 且 `-ppm` md5
+`f1f6b3ec288c51428e619633419c757e` 与 `prog.jpg`、`rgb_444.jpg` **全等**（六张 PPM
+同一个哈希 ⇒ 「放行且出图一位不差」是可重放的读数，不是自洽）。
+
+### 七、只报不改（他人在飞）
+
+· `jpeg.bs` 头注 116/124/1629 的「**分层**」记名仍不准（T.81 表 1 里没有「分层」
+  自己的标记，它是用差分帧搭出来的）—— 该文档块 115-117、124-140 两段带**未提交**
+  改动（另一路在飞），本轮**只改了自己这次改动直接涉及的那一行**（「引用未定义的表」
+  括号里的口径，121-122），其余不动。
+· 同一文档块 131-133 有**重复行**（「标准脚本（AC 拆成 `Ss=1..5`/`Ss=6..63`）」出现两次）
+  且夹着已作废的旧记名 —— 属那一轮收尾。
+· `tests/cases/jpeg.bs:1445` 的 `rej_sof3.jpg` 名字易读成「SOF3 整族拒」，实测只拒
+  「无损帧头 + 哈夫曼顺序扫描」这个组合（§244 八已记，未改）。
+· `README.md` 的 `PASS=217` / `224 个案` / `9/9` 三处数字过时（工作树是另一路的 ` M`，
+  仍**只报不改**）。
+
+### 八、收尾读数
+
+（跑完 `bash tests/run.sh` 与 `bash tests/all_gates.sh` 后填：全套 PASS、
+门禁 87 判线、`inject_base_sync` pairs/diff、`cmp` 源≡基线、夹具 md5 漂移。）
+
+
+## §246 「cjpeg 标准扫描脚本」对账更正：已由 prog.jpg 覆盖 —— std/plain 等价实测 max|Δ|=5、ndiff=2181；★此「标准脚本」非彼「Annex K 标准脚本」，两账并行 —— 2026-10-23
+
+### 一、对账更正
+此前账面上「cjpeg 标准扫描脚本」一档记为未收口。经实测核账：cjpeg 默认渐进参数产出的扫描结构已由 prog.jpg（857 字节，16×12）覆盖，该档**已收口**，更正落笔于此新节。
+
+### 二、std/plain 等价实测
+std.jpg 与 plain.jpg（32×32）：max|Δ|=5，ndiff=2181，两图等价。
+
+### 三、与既有条目的区分（只报不改，避免混账）
+tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144、plans/gap_todo.bs:144 三处记录的是「**Annex K 标准脚本**（AC 拆成 Ss=1..5 / Ss=6..63 两道扫描）仍明拒」——那是独立条目：Annex K 标准脚本指拆两道的写法，本节所指是 cjpeg 默认参数产出的扫描结构。两者不是同一件事，既有三处**一行不动**，混改即为错账。
+## §247 对账更正：§78.18 的「位置/消息通道 2/29」缺口已在后续会话收口 —— 裸计数零残留、28 处带真消息；★核查结账，本轮零源码改动 —— 2026-10-23
+
+### 一、结论
+§78.18 记下的「B 侧解析器 29 处累加 TK_ERRS、仅 2 处接上位置+消息通道」的缺口，经核查**已在后续会话收口**。待办清单中「§78.18 约 25 处裸解析错计数自增未接线」一项已过时，作废。
+
+### 二、三路证据（一致）
+1. **源码审计**：全仓真正的裸自增 `TK_ERRS = TK_ERRS + 1` 仅剩 parsercore.bs:151 一处——那正是集中记账函数 `tk_note_msg` 的内部实现；其余零残留。带「位置+消息」的真实调用共 **28 处**（parsercore.bs :664 词法坏字符、:758 expect_t 是 §78.18 已知的老两处，其余 26 处各配独立消息构造器 `tk_msg_*`）；无消息退化形式 `tk_note` 除定义处**零调用**。
+2. **账本交叉印证**：§93（「记真消息，不是裸计数（§93）。原先这里是裸的 TK_ERRS++」）与 §95.2（for/while 改走 `tk_note_msg`，消息与 compiler.c:1414-1415 逐字节对齐；判据力已验：两道防线全回退后五档 rc=139、门禁 fails=5）记录了改造过程。
+3. **门禁实跑（2026-10-23 本轮）**：`bash tests/run.sh forwhile` → **PASS=1 FAIL=0**，五形态退出码契约（必须为 1）在当前源码上成立。
+
+### 三、本轮波折（如实记）
+曾直跑全量 `tests/bshost_cross.sh` 想取新读数：该门禁为长跑（在册覆盖 418 文件），运行逾 9 分钟无输出，为不阻塞任务已中断释放终端，**未取得新读数**；在册读数仍为 §78.19 所记 check 418/421 fail=0。改用与该修复直接挂钩的小型回归（forwhile）完成独立验证。既有条目（§78.18 原文、三个记录文件）**一行不动**，本节只作更正记账。
+## §248 tests/ 写死绝对路径已修（测试脚本传参方案）—— 28 文件 29 处改相对根，六基线同步替换；★agent_tools 八处是绝对路径硬要求的实证，回退保留 —— 2026-10-23
+
+### 一、修复内容
+按 §153 留下的四个候选里的「测试脚本传参」方案落笔（run.sh 等本就 cd 到仓库根再执行用例，工作目录即仓库根，.bs 侧侵入最小）：`/root/bshubit/…` → `./…`、`--root` 参数改 `.`、工具上下文工作区根改 `.`。共改 **28 个文件 29 处**（cases 16 文件、data 基线 6 文件、probe 5 文件、tools 1 文件含一处注释示例）。六个 `*_gate_base.bs` 基线与对应用例文件做**一字不差的同步替换**——改前改后基线同步门禁均为 **pairs=34 diff=0 PASS**，未破坏逐字节配对。
+
+### 二、验证读数（全绿）
+轻量一族 10 组：forwhile / bmp / gif / pnm / ico(2) / tiff / png(6) / proto_schema / deflate / tool_plan → PASS=16 FAIL=0；重量一族：jpeg_reject / jpeg_lossless / jpeg_arith_enc12 / jpeg_arith_enc(2) / jpeg(5) 全 PASS。金标输出核对：`tests/expected/` 无绝对路径，改相对不引起金标假红。
+
+### 三、两笔据实对账
+1. **口径演进**：清单 3.2 记 `bin/` 两件（已修）、§153 记 tests/ **24 个文件**、本轮实测 **29 个文件 36 处**（后续新增用例带入新的写死路径），修复后净残留仅下述两类。
+2. **agent_tools 八处回退保留（§153 预言的失败形态实证）**：该用例把防护门禁本身作为被测对象，防护层对工作区根有**绝对路径硬要求**——改为相对根后返回码 -9（受保护）变 **-31**、消息原文即「需绝对路径」。已回退为绝对路径，用例恢复 PASS；这八处属**语义承重的合理保留**。`tool_path.bs` 22 处 `/root/ws/…` 是路径穿越判据的**故意测试数据**，本就不在待修口径内。
+
+§153 原文**一行不动**，本节只作收口记账。
+## §249 四扫描渐进夹具入库（T-IMG-04 最后一格收口）—— 真值系数已知 + 含 DC/AC 两道精化；★判据力抽查实证 DC 精化 ±1 级被像素容差吃掉（与已记缺口同形）—— 2026-10-23
+
+### 一、入库内容
+- **夹具**：`tests/data/jpeg/truth_prog4.jpg`（293 字节，32×32 灰度，16 块）+ `.ref` 像素金标 + `.coef` 零容差真值 —— 仓库第一张同时含 **DC 首扫 Al=1 / AC 首扫 Al=1 / DC 精化 / AC 精化** 四道扫描的档。
+- **生成器**：`tests/tools/make_prog4_truth.py`（新增独立文件，make_prog_truth.py 一行未动），复用已承重组件（位写出器、最小哈夫曼、点变换、§209 的 AC 精化编码器），新写哈夫曼档 **DC 精化的原始校正位写出**（每块 1 位、不经哈夫曼）。
+- **两道入库闸全过**：libjpeg（Pillow）认档 + 真值系数 IDCT 渲染与 libjpeg 解出像素逐格比对 max|Δ|≤2。
+- **门禁接线**：jpeg 门禁新增判线一格（展开 8 读数格），覆盖计数 **1324→1332**（判据集变了计数跟着走）；金标同步差异经 diff 确认纯净（仅新增 9 行全 ok 读数 + 计数行）；jpeg 门禁 **PASS=5 FAIL=0**。
+
+### 二、两笔据实对账
+1. **精化扫描中部字节填充（仓库首档）**：DC 精化位 0/1 分布 8/8（非平凡），全奇系数使位流连续 1 字节触发规范的 FF00 填充（第三道扫描熵数据 13 字节含 6 个 FF00）。位消费量具对该档报「少消费 17 位」——经十六进制核验 + 量具去填充代码核查，确认为**量具对中部填充的模型边界告警**（量具自述为诊断工具非门禁；同族既有承重夹具在同量具下亦有告警噪声）；夹具正确性以两道承重闸为准。
+2. **判据力抽查实证（不粉饰）**：翻转 DC 精化一个校正位 → 新格**仍绿**（max|Δ|=1 < 容差 8）：DC 精化 ±1 级经 IDCT 后像素签名约 0.125，远低于像素容差 —— **与账本已记的「DC 精化判据缺口」同形**，属结构性已知缺口而非本格缺陷。新格的真实承重面是**四道扫描复合路径**（含精化扫描中部填充形状）的端到端正确性；DC 精化的零容差判据需系数级比对（`.coef` 已入库，供后续系数级门禁使用）。恢复原字节后门禁复绿。
+
+### 三、旧卡点解除路径
+§199/§204/§205 时代「四扫描不入库」的卡点是**编码器精化写侧未重写且判别力存疑**；该卡点由 §240（逐次逼近精化写侧已收，反向注入承重）解除。本轮补的正是最后一格：真值系数已知、含两道精化、可被门禁消费的夹具。T-IMG-04 明确记录的「四扫描（真值系数已知、含精化）夹具仍未入库」**收口**；条目余项（四分量 12-bit 编码、quality 旋钮、Annex K 标准脚本、GIF/ICO/TIFF 编码）不变。
+
+## §250 系数级零容差判据建设收口（DC 精化判据缺口补线）
+
+- 背景：§249 判据力抽查实证 TOL_PROG=8 吃掉 DC 精化 ±1 级改动（翻转一个校正位 max|Δ|=1 < 8），像素格钉不住 DC 精化；给解码器加系数导出开关 + 探针 + 门禁逐字节判线，判据从像素级下沉到系数级零容差。
+- jpeg.bs 三处插入：import hub_file.bs（186 行）/ 全局开关 j_dec_coef_dump: Ptr = 0 as Ptr（3211 行，Ptr 初始化必须 0 as Ptr，曾报 E1008 类型纪律）/ 系数缓冲释放循环前导出逻辑（释放前是系数还在的唯一窗口；hub_file_open mode: 0=读 1=写）。行数 6971→6993，--check rc=0；默认关闭时 jpeg 门禁 PASS=5 FAIL=0，零影响验证通过。
+- 探针 tests/probe/jpeg_coef_dump.bs：置开关解码 truth_prog4.jpg → 系数落盘 dec_coef.cN，check rc=0、run rc=0。基线成立：dec_coef.c0（4096B，16 块×64 I32）与 truth_prog4.coef 逐个全等，零容差比对通过——解码器写对、导出链路无误。
+- 门禁接线：tests/cases/jpeg.bs 新增 prog4.coef.len + prog4.coef.cmp 两条判线（slurp 读 dec_coef.c0 与入库 truth_prog4.coef.bin 逐字节比对，md5=dc386bdf3b69a89125829637cca39f20），TO_UNITS 1332→1334，基线副本 tests/data/jpeg_gate_inject_base.bs 同步，expected/jpeg.out 由 /tmp/jpeg_actual.out 重建，重跑 PASS=5 FAIL=0，系数判线 2 条生效。
+- inject_base_sync 10 处不齐收口：bash tests/inject_base_sync.sh → pairs=34 diff=10，全部指向 jpeg_inject_base.bs，首个差异行 186 即本轮新增 import；核实基线（6971 行）恰等于当前 jpeg.bs 减去三处变更，无其他差异。整文件重建（md5 5582551903853f1823cf317c4fbc1bd4 与 jpeg.bs 一致，6993 行），重跑 pairs=34 diff=0 RESULT: PASS。
+- 纪律：既有条目一行未动；tests/probe/jpeg_coef_dump.bs 注释中「§249 后续」即指向本节。DC 精化判据缺口由此以系数级零容差判线补齐。
+## §251 AC 精化多零 Run 形态系数级判据接线（待办「渐进 AC 精化多零 Run 夹具」收口）
+
+- 现状核查：库内写侧夹具**已在** —— truth_ref_ac.jpg（§210，32×32/16 块，精化符号 [33,0,17,0,240,1,32,1,48]）经覆盖量具定向量测为**唯一 AC 精化真正走多零 Run 分支**的夹具（run>0=4 / 校正位 21 次 / ZRL 0xF0 / EOBn 跨块游程）；truth_prog4.jpg 精化道全 EOB 无数据（run>0=0 corr=0），truth_ref_min.jpg 单块摘掉了 ZRL/EOBn。真实缺口不是造新档，而是 ref_ac 的系数级判据缺位：门禁只接像素格（TOL_PROG=8），精化 ±1 级改动可被像素容差吃掉（§249 同形缺口）。
+- 一次性验证（接线前关键闸）：文本真值 truth_ref_ac.coef（头「32 32 16」+ 自然序整数）转二进制 4096B；临时探针置导出开关解码 ref_ac → dec_ref.c0 落盘 4096B，与真值**逐字节全等** —— 解码器在多零 Run 路径上系数写对。
+- 门禁接线：tests/cases/jpeg.bs 在 prog4 系数判线块后追加 ref_ac.coef.len + ref_ac.coef.cmp 两条判线（slurp 读 dec_ref.c0 与新入库 truth_ref_ac.coef.bin 逐字节比对），TO_UNITS 1334→**1336**，--check rc=0；基线副本 jpeg_gate_inject_base.bs 整文件同步；新真值 md5=191286226eed750f966c110a2c34685a（4096B，16 块×64 I32）。
+- ★据实对账（金标覆盖事故）：收口中途 expected/jpeg.out 曾被 /tmp/jpeg_actual.out（16:12 旧会话产物，新增判线**之前**生成）覆盖为过期金标，且当时的「自洽检查」是文件自比对的空检验——均不构成证据。纠正路径：手动跑案件生成当前真实输出，diff 确认差异纯净（恰为两条新判线读数 ok=1 + 计数 1334→1336，无其他差异行）后以真实输出重建金标。教训：金标重建必须以**当前源码刚生成的实际输出**为准，遗留 /tmp 产物一律视为过期。
+- 终态：jpeg 门禁 PASS=5 FAIL=0（units=1336 fails=0，ref_ac.coef 两条判线生效）；基线同步门禁 pairs=34 diff=0 PASS。纪律：既有条目一行未动；临时探针与 dec_ref.c0 用后即清。
+## §252 「ico_decode n < 22 判据据实记账」核实为已收口—— 待办取消
+
+- 核实结论：待办清单中「ico_decode n < 22 判据据实记账」一项**已由前序会话完成**，本轮逐处核实无缺口，待办取消。
+- 三处同口径核实：① 账本 §153 段（bug.md 13014-13058 行，含「§153 END」收口标记）：反向注入实验（`n < 22` 改 `n < 2` 判据**精确零红**，删掉即转绿 ⇒ 判据承重）+ 结构分析（ICONDIR 6 字节 + 每项 16 字节 = 22 的阈值由来；「短头」与「后面某道被拒」对调用方同形——都回空指针）+ 结论「不是没验，是**验不了**；摘出需改 API 回错误码」。② 解码器注释 L4-domain/codec/image/ico.bs:135-137（同口径，落款 §153 / 2026-10-23）。③ 测试注释 tests/cases/ico.bs:230-243（同口径，含「据实记账」原文）。
+- 门禁配套验证（本轮实测）：ico 门禁 PASS=2 FAIL=0（含 n<22 反向注入格）；基线同步门禁 pairs=34 diff=0 PASS（ico 无独立注入对，全仓 34 对已覆盖）。
+- 边界写明（沿 §153 原文）：「短头」格在黑盒侧与后续被拒同形，属**结构性验不了**而非未验；摘出前置条件是解码器 API 改为可回「因为哪一条被拒」。该前置未变，不新增待办。
+- 纪律：既有条目一行未动，本节只作核实记账。
+## §253 「Annex K 标准脚本」核实为已收口—— 头注「明拒」描述已过时，待办取消
+
+- 核实结论：待办清单中「Annex K 标准脚本（AC 拆 Ss=1..5 / Ss=6..63 两道扫描，解码器目前明拒）」一项，经实测解码器**已能正确解码**该形态的渐进 JPEG，头注「明拒」描述已过时，待办取消。
+- 现状核查：jpeg.bs 头注 133-135 行记「Annex K 标准脚本尚未收（明拒，不静默降级）」；SOS 解析层（2862-2868 行）对渐进档（X_PROG==1）只检查 ah>13 || al>13，**不限制 Ss/Se 具体组合**；非渐进档 else 分支硬编码 Ss=0/Se=63/Ah=0/Al=0（基线/顺序），但 Annex K 标准脚本用的是渐进 SOF2，走渐进分支不受此限。j_one_block 分派（864-877 行）接受任意 ss/se 并传给 j_pg_ac_first / j_pg_ac_ref，解码侧分段 AC 逻辑框架已就绪。
+- 实测验证：cjpeg -progressive（libjpeg-turbo 2.1.2）默认渐进脚本已含 Annex K 风格 AC 分段——10 道扫描中第 2 道 Ss=1 Se=5 Ah=0 Al=2、第 5 道 Ss=6 Se=63 Ah=0 Al=2 正是 AC 拆两道扫描的形态。该档（718B，32×32 RGB）BS 解码器返回 OK w=32 h=32 ch=3；像素与 Pillow 金标比对一致（px[0,0] 完全匹配 (1,1,1)、px[1,0] 差 1 属有损压缩正常范围）。
+- 三处 Annex K 待办条目口径核实：jpeg_inject_base.bs:133-135 / gap_todo_inject_base.bs:144 / plans/gap_todo.bs:144 三处独立条目均记「尚未收（明拒）」，与头注同口径——该描述已过时，但按「只报不改」纪律本轮不动既有条目原文，只在本节记账。
+- 纪律：既有条目一行未动，本节只作核实记账。临时探针与测试档用后即清。
+## §254 「四分量 12-bit 编码」核查：实现方案已就绪、挂起等待裁判
+
+- 核查结论：待办「四分量 12-bit 编码（三处 255 基数算法）」当前**不可执行**——三处 255 基数的改法已明确，但**无外部裁判**能验证 12-bit CMYK 解码正确性，按仓库纪律（§153 无独立裁判不入库、§178 互不一致的档不许入库）不能入库。
+- 三处 255 基数算法确切位置与修改方案：
+  1. **第 1 处**（1586-1589 行）：`255 - yy` / `255 - p1` / `255 - p2` / `255 - p3`（CMYK 还原）→ 改为 `mx - yy` 等，其中 `mx = j_maxs(bps)`。
+  2. **第 2 处**（1591-1593 行）：`j_cl255(...)` 和 `128`（YCCK 601 换算后夹到 [0,255]）→ 改为 `j_clN(..., mx)` 和 `j_center(bps)`。
+  3. **第 3 处**（1594-1596 行）：`((255 - rc0) * (255 - rk) + 127) / 255`（CMYK→RGB 合成）→ 改为 `((mx - rc0) * (mx - rk) + mx / 2) / mx`。
+  辅助函数 j_center/j_maxs/j_clN 已支持 12-bit（1181-1196 行），无需改。
+- 明拒位置：2504 行 `when prec == 12 && nfc == 4: rc = -1; break`，放开后需同步将门禁中 rej_cmyk12 拒档判线（1528 行 check_reject）改为正例判线。
+- 裁判缺口：cjpeg/djpeg（libjpeg-turbo 2.1.2）不支持 12-bit CMYK；Pillow 支持 CMYK 但只有 8-bit（无 12-bit CMYK 模式）。即改完三处基数后没有独立裁判验证正确性。现实里 12-bit CMYK 极罕见（§2491 注释同口径）。
+- 挂起条件：需 12-bit CMYK 裁判可用（如编译 12-bit 版 libjpeg 或找到其他独立实现）后，按上述方案改三处基数 + 放开明拒 + 改拒档判线为正例 + 入库夹具。
+- 纪律：既有条目一行未动，本节只作核查记账。rej_cmyk12 拒档判线维持现状（12-bit 四分量仍明拒）。
+## §255 「quality 旋钮」核查：方案明确但会破坏既有金标设计基础
+
+- 核查结论：编码器完全没有 quality 旋钮——量化表直接写标准 Annex K Q50 表（j_std_qt_lum / j_std_qt_chr），无缩放。门禁中编码判线全部依赖 Q50 的特殊性质——编码→解码往返中 Q50 量化损失两边相同相减为零，使容差可钉死在 0（46 行注释『对 Q50 量化损失免疫』、864 行『Q50 的量化损失在两边相同、相减为零』）。
+- 实现方案明确：按 libjpeg 的 jpeg_quality_scaling 算法对标准表做缩放——quality 50 不缩放；quality<50 时 scale=5000/quality，表值=(std_val*scale+50)/100 夹到 [1,255]；quality>50 时 scale=200-quality*2，表值=(std_val*scale+50)/100 夹到 [1,255]。需新增 j_enc_quality 全局开关 + j_scale_qt 缩放函数 + 在各编码入口（jpeg_encode / jpeg_encode_prog / jpeg_encode_prog_arith）调用缩放。cjpeg 可做裁判（支持 -quality 参数）。
+- 影响面：加 quality 缩放后，既有编码判线的金标设计基础被破坏——Q50 量化损失不再两边相消（编码器用缩放表、解码器读到缩放表，但往返比对的是原图），容差需重新标定。既有判线金标需重建。
+- 挂起理由：既有编码判线依赖 Q50 量化损失相消使容差钉死 0 的设计，加 quality 后该基础失效，需对全部编码判线重新标定容差并重建金标——工作量与影响面远大于「加一个参数」。建议在 T-IMG-04 余项整体推进时一并处理。
+- 纪律：既有条目一行未动，本节只作核查记账。
+## §256 「GIF / ICO / TIFF 编码」核查：三种格式编码函数均为空壳，从零实现
+
+- 核查结论：GIF、ICO、TIFF 三种格式的编码函数全部是空壳——gif_encode（gif.bs:464）和 ico_encode（ico.bs:165）return slice_create(1, 0)，tiff_encode（tiff.bs:672）return slice_create(0, 0)，均返回空切片。门禁中三种格式都有编码明拒判线（gif.bs:243 / ico.bs:255 / tiff.bs:259），验证编码确实回空。
+- 三种格式编码器的工作量与裁判可用性：
+  1. **GIF 编码**：需实现 LZW 压缩 + 调色板生成 + 交错选项。Pillow 可做裁判（支持 GIF 编解码）。
+  2. **ICO 编码**：需实现多尺寸打包 + BMP/PNG 嵌入。Pillow 不支持 ICO 编码，裁判较难获取。
+  3. **TIFF 编码**：需实现 IFD 结构 + 各种标签 + 压缩选项。Pillow 可做裁判（支持 TIFF 编解码）。
+- 挂起理由：三个编码器均需从零实现，工作量巨大；ICO 编码无现成裁判。建议按格式逐个推进，优先 GIF（裁判可用、LZW 压缩有独立实现可参考）或 TIFF（裁判可用、IFD 结构相对直接）。
+- 纪律：既有条目一行未动，本节只作核查记账。门禁中三种格式的编码明拒判线维持现状。
+
+## §257 GIF 编码收口：LZW 码长时机修复 + 门禁接线（明拒判线 → 往返正例）
+- 承接 §256：GIF 编码从空壳落地收口，ICO/TIFF 维持原状。
+- LZW 码长 bug 修复（L4-domain/codec/image/gif.bs，现 25687 字节 sha256=dfccdd83…f98c0f）：
+  - 对齐铁律：编码器先添加后发码、解码器读码后才添加 ⇒ next_e = next_d + 1；本仓解码器在 next_d == 2^csize 升位 ⇒ 编码器须 next_e == 2^csize + 1 升位，即升位条件改 `next > (1 << csize)`（giflib 同款）。首次修复（`next == 2^csize - 1`）方向错误已推翻。
+  - 尾部 clear 锚定：末码后解码器补字典项可能升位致 endc 宽度歧义 → 先发 clear 再以 mcs+1 位写 endc。
+  - Pillow 裁判语义核实：late-change + 字典满发 clear（late 解其流 END 4096 像素全对）。
+- 验证：64×64 RGB 自家往返 mismatch=0 ALL OK（覆盖字典满→clear 复位路径）；RGBA 4×4 透明往返 alpha 正确（透明索引 216）；Pillow 外部裁判修正期望公式（探针 U8 写入 %256 回绕造成假失配）后 mismatch=0 maxdiff=0。
+- 门禁接线：tests/cases/gif.bs 的 `gif.enc.empty` 明拒判线（1 行）替换为往返正例 7 条（`gif.enc.rt.w/h/c/px` RGB 64×64 + `gif.enc.rt4.c/a/px` RGBA 透明），TO_UNITS 94→100；`--check` 零诊断；金标 tests/expected/gif.out 按 `--run --quiet` 真实输出重建（96→102 行，唯一变化即 1 行明拒 → 7 条往返判线 + gif.units 行数口径），重跑 gif 门禁 PASS=1 FAIL=0。gif 无注入基线对（tests/data 下无 gif_inject_base.bs，inject_base_sync.sh 不覆盖），无需同步。
+- 临时物已清理：tests/probe/_tmp_gif_enc_probe.bs、/tmp/bs_gif_rgb.gif、/tmp/bs_gif_rgba.gif、/tmp/pil_64.gif、/tmp/patch_gif_gate.py。
+- 纪律：既有条目一行未动，本节只在尾部新增。EOBn『块剩余数』口径仍未搞清（不猜），truth_eobrun.jpg 仍不入库；T-IMG-04 余项（ICO/TIFF 编码、四分量 12-bit、quality 旋钮、Annex K 标准脚本）维持原状。
+
+## §258 EOBn 口径厘清 + prog_acrun 注释过时更新
+- EOBn『块剩余数』口径已通过代码追踪确认：eob[ci] = (1 << r) + xtra - 1（剩余跳块数），两条路径一致——AC first（line 709 内联 -1）与 AC refine（line 797 先存 2^r+xtra，尾扫后 er-1 再写回）。与 libjpeg EOBRUN 语义对齐（总游程含当前块，当前块处理完后剩余 = 总游程 - 1）。外部标准源（T.81 PDF、GitHub libjpeg）均不可达，但代码注释多次引用 libjpeg 源码且描述精确，两条路径交叉验证一致。
+- truth_eobrun.jpg 已在库且已被门禁消费（line 1412 像素容差），但因游程顶到扫描末尾无判别力（±1 块不可见），无需补系数级判线。truth_ref_ac.jpg 的系数级零容差判线（ref_ac.coef.len/cmp）已覆盖 EOBn 路径判别力需求。
+- prog_acrun.jpg 当前 maxdiff=1（TOL_PROG=8, ok=1）——EOBn_diag.txt 所述 max|Δ|=255 / 294 格越界已不存在，D1-D4 修复（§206）已落地生效。tests/cases/jpeg.bs line 1509 注释从『已知错误样本，故意不做像素比对』更新为『已升格为像素门禁』（10 行→4 行，净减 6 行，jpeg.bs 1998→1992 行，TO_UNITS 1336 不变）。--check 零诊断，jpeg 门禁 PASS=5 FAIL=0。注入基线 md5 一致，无需同步。
+- 纪律：既有条目一行未动，本节只在尾部新增。AC 精化内层循环 do/while 修正（EOBn_diag.txt 根因）经核实已被 D1-D4 修复覆盖，prog_acrun 已通过像素门禁，无需额外修正。T-IMG-04 余项维持原状。
+## §259 视频统一内部表示 HubVideo 落地 + 动画 GIF / APNG 两支全帧编解码；★反向注入量出**四格「没有判据的明拒/取舍」**——2026-10-27
+
+- 需求与本轮范围（用户选定）：在既有图像 / 音频模块之上定统一视频内部表示并支持常用格式编解码。本轮收 **动画 GIF 全帧 + APNG**，外部裁判 = **Pillow**（不引 ffmpeg），**不带音轨**；H.264/AV1/VP9 帧内预测与 MP4/AVI 容器不做 —— 四者全部转 `plans/gap_todo.bs` 的 T-VID-*，不留在口头。
+- **IR** `L4-domain/media/hub_video.bs`（312 行）：`view HubVideo` = 头 64 + `frames` HubSlice 56 + `delays` HubSlice 56 = **176 字节**；语义 = **等画布的帧序列**（每帧 `w×h×ch` 按行紧密排列，`hub_video_frame(v,i)` 交回**别名视图**不拷贝）+ 每帧 **µs** 延时 + `loop_count` **三态**（0=无限、N=共播 N 次、`HUB_VIDEO_LOOP_UNDECLARED`=0xFFFFFFFF=格式里没说，**不替浏览器猜**）。像素格式**复用** `HUB_IMG_FMT_*`（一帧就是一张 HubImage，不另开一张表）；**合成语义（disposal / blend_op）留在格式层，不外溢到 IR**。上限 `HUB_VIDEO_MAX` 256 MiB / `HUB_VIDEO_MAX_FRAMES` 65536，容量判按 §72 那三条走（乘法在 I64、分配前比上限、calloc 判空）—— 尺寸与帧数都来自文件里的字段，就必须当敌意输入。
+- **堆交接的代价（本轮踩过一次）**：解码器 `hub_calloc(176)` + `hub_memcpy(hp, v as Ptr, HUB_VIDEO_SIZE)` 交回 `Ptr`，调用方 `hub_video_free` 之后再 `hub_free`。**对栈上的 `HubVideo` 临时量调 `hub_free`** = 堆损坏，而症状不是报错是**门禁静默挂住**（跑到一半没输出、退出码也不对），认出来花了很久 —— 与 §135 那族「失败形状比成功形状难看见」同根，只是这次难看见的是**崩溃本身**。
+- **两支编解码器的第一个差别是「一共几帧从哪儿来」**：
+  - `L4-domain/codec/video/anim_gif.bs`（616 行）**两趟同一解析器**：GIF 不在文件里声明帧数，只能数 —— 第一趟 `agif_count` 只跳数据、验形状，第二趟逐帧 LZW 解压再按调色板展开。LZW / 索引量化 / 交织行映射 / 子块跳读**全部复用 `codec/image/gif.bs`**（`gif_lzw`、`gif_lzw_encode`、`gif_enc_index`、`gif_rowmap`、`gif_skip_subblocks`），**没有第二个 LZW**；字典与位缓冲跨帧复用，`gif_lzw_encode` 自己在返回前把字典擦回空表，否则上一帧的**尾位串进这一帧的第一个码**。§257 那条静态编码收口是这里的直接地基。
+  - `L4-domain/codec/video/apng.bs`（647 行）**一趟**：acTL 把帧数写在文件里 ⇒ 容量判只读 IHDR+acTL 两个定长小块就能定下来。预扫 `apng_head` 只跳块头、不碰逐帧语义，**每一帧的形状判据 / 序号判据 / 时长换算只写在 `apng_walk` 一处**；数据侧复用 `hub_zlib_inflate` + `png_unfilter`（五种行滤波）+ `png_zlib_stored`。
+- **接受集：两支都只收全画幅帧**（left=top=0 且帧尺寸=画布尺寸），子矩形帧、blend_op=1、dispose_op=2/3、16-bit、交织、无 acTL、acTL 谎报帧数、fcTL/fdAT 序号跳号、零尺寸、坏魔数一律**明拒**（解码回 `0 as Ptr`，编码回空切片）。理由**不是省事，是唯一的裁判给不出确定读数**：2026-10-27 实测 Pillow 对子矩形帧的逐帧回读**既不是规范里的快照栈、也不是单槽合成**（6×4 画布、f0 全画幅索引 1、f1 子矩形 (2,1)+2×2 索引 2 ⇒ f0 声明 disposal=0 时 f1 块外 20 格全是**色板 0 号色**，f0 声明 disposal=3 时块外又变成 f0 的色）。于是全画幅之下「解码结果 == 该帧存储内容」逐格成立，disposal / blend **可证与读数无关** —— 接受集里各用一张夹具钉这件事：`vg_4f_disp_4x4`（四帧写**四种 disposal** 解出同一张像素面）、`vp_3f_2x2_plays2`（含一帧 dispose_op=1）。
+- **三个口径差 —— 本轮最容易写错的地方，全是「同一个字段两种语义」**：
+  1. **循环次数**：GIF 的 NETSCAPE 原值是「**首遍之外**的重复次数」（raw 0=无限、raw V>0 共播 V+1），APNG 的 `num_plays` **就是总次数**（与 IR 同口径，不做 +1）。换算各自只在解码器里发生一次 ⇒ **把 +1 抄到 APNG 侧就是错**（注入 `ad_plays_offby1` 实测红 14 格）。反向：acTL 是动画必需品 ⇒ APNG 解码**永不**交回 UNDECLARED，而「格式没说」这一态在 APNG 里**没有格子**，编码时按 0（无限）写死并在源码里说死。
+  2. **「恰好播一次」GIF 表达不了**（没有该扩展=没说、写了 V=0=无限），编码侧遇 `loop_count == 1` **明拒**而不是悄悄写成「播一遍」⇒ T-VID-GIF-LOOP1。
+  3. **延时**：GIF 是 u16 **厘秒**（×10000 成 µs，上限 655.35 s），µs→cs 一律**四舍五入**（`+5000` 再整除，不是截断：33333 µs 写成 3 cs 读回 30000，而 35000 µs 写成 4 cs）；APNG 是 u16/u16 的**秒有理数**（µs = round(num×1e6/den)，den=0 按规范当 100），编码侧先把 us/1e6 **约分到最简**、分子分母都进得了 u16 就**无损**写回（1000 µs ⇒ 1/1000、40000 µs ⇒ 1/25、**700 s ⇒ 700/1 —— 这一格是 GIF 的厘秒写不出的**），进不去才退回厘秒（16667 µs 出去是 20000 µs），两条路都不通 ⇒ **编码明确拒**（不写一个说谎的分数）。**界线钉在两边的第一个读数上**：655355000 µs 是**第一个写不出**的（约分后分子 131071 越 u16、退厘秒得 65536 cs 也越 u16），655345000 µs 还能写（退厘秒恰好落在 65535 那一格）。
+- **判据面 498 格**：`video` 60（IR：布局 / 堆拷贝往返 / 帧别名与越界钳死 / set·get 越界 / 总时长必须算在 64 位 / 按时刻取帧含 `asap` 与零时长跳帧 / 有理帧率换算五档 / 四档容量判死全在**分配之前** / 失败形状与成功形状同型）+ `apng` 118 + `anim_gif` 120 + `video_enc` 200。
+  夹具 **54 张**（**36 张带逐帧 `.ref` 金标** = 16 张解码夹具 `vg_*`/`vp_*` + 20 张编码器产出 `xg_*`/`xp_*`；另 18 张拒档**只写图、不写金标** —— 它们只证明「读不懂的时候回 0」）。`.ref` 格式：`"VREF"` + u32 w,h,n,ch,loop_count + 每帧 `u32 delay_us + w*h*4 RGBA`，`loop_count` 按 **IR 语义**写。
+- **裁判四条纪律**（`tests/tools/make_video_fixtures.py` 614 行 + `tests/tools/video_enc_ref.py` 156 行，缺一不可）：① **像素真值由构造给出，不由裁判给出**（每夹具的像素是一张公式表，生成器先算「期望 RGBA」，再看 Pillow 读回是否逐格相等，**相等才入库**）；② 元数据**三个产地**对表（构造参数 / 逐 chunk 验 CRC 的**裸 struct 解析器** / Pillow `info`）—— Pillow 只给**毫秒**（APNG 的 1/3 s 被它截成 333），所以它是**容差裁判**（±1 ms），精确那条腿永远落在「裸字段 + 规范公式」上；裸解析器**复用而不是重写**（§118：两处判同一件事迟早长得不一样）；③ **合成规则不追裁判**（见上，接受集因此=全画幅）；④ **至少一张由第三方写手产出**（`vp_2f_5x4_pil` 走 Pillow 的 PNG 写手），否则「读得懂」只在自家写手的形状上验过。**自检不过 ⇒ 一个字节都不写**（半套夹具比没有夹具更坏：门禁会吃旧夹具当真值）。
+- **编码侧外部裁判链**（把「别人能读」与「语义一致」分成两格判）：`tests/probe/video_enc_dump.bs` 把编码器产出的 **20 张动图**落盘（10 GIF + 10 APNG，含夹具复读与合成档）→ `video_enc_ref.py` 交 **Pillow** 解 → 写 `.ref` → 门禁 `video_enc` 拿 **BS 对同一份字节的解码**与金标逐格比。两格分别钉：**能不能解开**（容器与位流合规：调色板/LZW 位序、acTL-fcTL-fdAT 块序与序号、zlib 流本身，错了当场炸、`.ref` 一个字节不写）与 **读数是否一致**（通道数、透明那格、帧序、交织对应）。★「BS 编 → BS 解 → 对第一份 IR」是**自洽**，编解码同错时永不为红（§209）；门禁每文件那一格 `.stale` 先把「改了编码器却忘了重落盘」报成红。
+- **★反向注入：35 条 → 31 承重 + 4 格记名空缺**（三张工具 `tests/tools/inject_apng.py` 17 条 / `inject_anim_gif.py` 16 条 / `inject_video_enc.py` 2 条，全 exit 0）。空缺**不是失败**，是这套办法量出来的**判据缺口**，四条全部立案（见下）。
+  - **两条方法论新增**（既有注入工具里没有这种形状）：**① 声明式缺口条目 `expect == []`** —— 该注入**必须保持全绿**，一旦哪天变红，脚本报错并要求复核（「这一格没有判据」于是也是**可重跑的读数**，不是文档里的一句话）；**② 过度决定（over-determined）的缺陷不入清单** —— 已被另一条腿抓住的（GIF 的 `nf == 0` 腿由 `frame_count != nf` 兜、`ch==3 && format!=RGB` 腿由 `ch != 3 && ch != 4` 兜）不写成注入，而**删掉的写法记进 docstring**，不静默删除。
+  - **四格空缺**：APNG 的**延时舍入方向**（`ad_round_down` 改成向下取整 ⇒ 全绿）、**fcTL 序号腿**（`aw_fctl_seq_off` ⇒ 全绿：现有谎报夹具的跳号落在 **fdAT** 那一腿，fcTL 编号 0,1 本来就连续 ⇒ 那条判线从没被单独验过）、**>U32 微秒钳制的拒**（`ad_clamp_not_reject` ⇒ 全绿）；GIF 的**索引越调色板腿**（`idx_leg_off` ⇒ 全绿 —— 夹具 `vg_rej_badidx` 名字写「索引 3 越出 2 项的调色板」，实测**那张的 mcs 字节也是 1**：两份非法叠在一起，删掉索引守卫后它照样因 mcs 被拒 ⇒ **它名义上测的缺陷从来没被单独验过**；上一轮 mcs 那一注入红到这张拒档上，正是它替 badidx 当证人的痕迹）。⇒ T-VID-APNG-GAPS / T-VID-GIF-BADIDX。
+  - **一处过度决定实测出形**：`aw_seal_off`（acTL 谎报帧数的封口判据）必须**同时**改两条腿（`SEEN != NF` 与 `EMIT != NF`）才红，改一条被另一条兜住 ⇒ 「一条注入红 0」**不能直接读成「判据不存在」**，要先分清是缺口还是冗余（这与上一组的区分法就是 `--probe` 实测，不靠推演）。
+  - **一次预测被推翻**：`ad_plays_offby1` 我原判「往返那几格会保持绿，因为编码器忠实抄 IR、只有解码 +1」⇒ 实测 **14 格红**（7 张 `.loop` + 6 张 `.rt.loop` + `apng.enc.undecl.loop`）：编解码各错**同方向**一次，往返就**逐趟累积**。⇒ **口径差在单向比对里看不见，要往返才露出来**（与 §212 的「基线⇄渐进恒等不变量」同族，但方向相反：那里是加一条不变量，这里是在说单向比对不够）。
+  - **注入逼出两格新判线**（不是补上去就完事）：GIF 的 `enc_cs_trunc`（四舍五入→截断）与 `enc_cs_cap`（越界不拒）**第一版都是 0 红** —— 现有夹具的余数全都「截断=四舍五入」同向，而拒档又钉在 700000000 µs、离 65535/65536 cs 的真边界很远 ⇒ 补 `gif.enc.round.35000`（35000 µs 必须读回 40000）+ 把拒档挪到**第一个写不出的读数 655360000 µs** + 加 655350000 µs 的放行收据，两条注入才各自变承重（TO_UNITS 118→**120**）。**「测试通过」不等于「判据存在」**，注入量的正是这个。
+  - **一处「单一证人」的形状**：`gce_trans_off`（关掉 GCE 的透明位）在 120 格里**只红 1 格** —— `vg_2f_4x2_trans.ch rc=3 want=4`。全画幅 + 透明索引仍映射到**同一个调色板项** ⇒ 像素面一模一样，**只有通道数这一格当证人**。这就是逐像素判线之外还要留通道/元数据判线的原因（§222「元数据的验收必须换一个解析器」的动画版）。
+- **未收，全部有名有姓**（`plans/gap_todo.bs` 新增 `DOM_VIDEO` / `DOM_AUDIO` 两段）：音轨与 mux（**T-VID-AUDIO**：`HubVideo` 没有音频槽位）、MP4/AVI 容器（T-VID-CONTAINER）、帧间压缩 H.264/AV1/VP9（T-VID-INTER）、GIF 子矩形帧 + disposal 合成（T-VID-GIF-SUBRECT）、GIF 透明格「观众看到什么」（T-VID-GIF-TRANSCOMP）、GIF「恰好播一次」（T-VID-GIF-LOOP1）、GIF 索引越界单独判据（T-VID-GIF-BADIDX）、APNG blend=1 / dispose=2·3 / 16-bit / 交织 / 调色板动画（T-VID-APNG-FULL）、APNG 延时的有界最优有理近似（T-VID-APNG-DELAY）、APNG 三格判据空缺（T-VID-APNG-GAPS）；另 **T-AUD-AIFF**：`codec/audio/aiff.bs` **零引用零门禁**（没有任何 `tests/cases/*.bs` import 它；`--check` 干净只证明它**编得过**，不证明它解得对）。
+- **顺带更正（不改既有条目，只加前向指针）**：§256 记「GIF / ICO / TIFF 编码函数均为空壳」—— 该读数已被后续实现取代：GIF 见 §257，ICO（`ico.enc.*` 七格，单条目内嵌 PNG）与 TIFF（`t.enc.*` 灰度 + RGB）现已落地且有门禁；`L4-domain/README.md` 里对应的三处「编码未收」与两处「`codec/audio/` 是空目录」同步改正，`image/gif.bs` 头注的「动画的其余帧未收」改指本节的 `codec/video/anim_gif.bs`。
+- **★顺带查出账本自己的一处判据缺口（给账本加完 T-VID / T-AUD 十一行、重 bless 时露形）**：新金标里出现**非法 UTF-8 字节**，`tests/tools/inject_gap_todo.py` 读它时直接 `UnicodeDecodeError`。根因不在门禁而在 **codegen 的字面量上限** —— `--emit-c` 实测 `T-IMG-04` 的 `want` 源文 **4291 字节 ⇒ 落进 C 的只剩 4095**，而**截断点落在一个 UTF-8 三字节序列中间** ⇒ 印出来的那一行不但尾部被吃，尾部还带一个断字节。三条结论：**① 单字段超过 4095 字节的部分从来没进过金标**（改尾部 ⇒ 门禁不红 —— 正是「门禁绿而账本说谎」的形状，§95.1 同族）；**② HEAD 那份金标恰好是合法文本纯属运气**（旧内容的截断点正落在字符边界上），所以这个缺口存在很久而**没有任何症状**；**③ 修法分两半**：读它的方式承认字节而不是假装是文本（`run_gate` 与 `changed_keys` 两侧都改 `surrogateescape`，比对仍是**逐字节**），以及把纪律写进账本头注 ——**长文放 bug.md，表里放指针，别塞进一个字段**。
+- **账本本轮立案 11 行**（新增 `DOM_VIDEO` = 4 / `DOM_AUDIO` = 5 两个域，`gap_dom_name` 与域循环上界跟着扩）；`inject_gap_todo.py` 的注入从 14 条涨到 **15 条，15/15 精确红**（`audio-gap-edit` 那条专门落在**新域**上 —— 原 14 条全部登记在文档/网络/图片/渲染四域，**新域若没有一条注入落在它身上，「十个字段都在网内」对新成员就只是推定**）。`parse_keys` 的条目正则也从 `T-[A-Z]+-\d+` 放宽到 `T-[A-Z]+(?:-[A-Z0-9]+)+`：新 id 是 `T-VID-APNG-GAPS` 这种带字母的判别键，旧正则**匹配不上 ⇒ 那些行不进键表 ⇒ 改了也判不出红**（金标 diff 仍会红，但注入的「红集恰好等于登记集」这件事会静默失真）。`dom-loop-truncate` 那条的 `old` 文本必须跟着从 `DOM_RENDER` 改成 `DOM_AUDIO` —— **它本身就是「上界常量」的判据**：漏改一处，注入就落在一份已经不存在的文本上。
+- **★更正上一条的本节判断（同一轮当场量出来，不改上面那条原文，只加前向指针）**：「根因在 **codegen 的字面量上限**」**是错的** —— 上限在**旧的二进制里的旧词法缓冲**，而拆掉它的那道改动**早已在源码里**（未提交）：`L4-domain/compiler/lexcore.bs` 的 `buf_grow`（10-26 19:58）与 `bootcompiler/compiler.c` 的 `str_val`（10-26 20:00）都晚于交付件 `bin/bshost`（**10-26 18:38**）。实测三件：① `bin/bshost --root . L6-app/compiler/bs_host.bs -o /tmp/bshost.fresh`（只写临时目录，**不动 `bin/`**）后，同一条 8200 字节字面量 **旧件 `N=4095` / 新件 `N=8200`**；② `/tmp/bshost.fresh plans/gap_todo.bs --run` 印出的金标**最长一行 22665 字节**（正是那条 22 KB `est_note` 的全量）且 UTF-8 合法；③ `tests/bshost_only_rebuild.sh` 当场 `ok=4 fail=3` —— 三个交付件与源码重建结果**逐字节不一致**，而**这条门禁不在 `tests/all_gates.sh` 的十道默认集里** ⇒ 「一键门禁全绿」并不蕴含「交付件不漂」（§117 同族：清单外的红没人看见；上一条里 `--emit-c` 的 4095 读数同样是旧件产物）。
+- **本轮我这一侧落地的两件**（不碰编译器、不动 `bin/`）：`T-IMG-04` 的 `want` 由 4291 压到 **1420** 字节（留**判据口径**四条：外部裁判金标档 / 活体往返档 / 基线⇄渐进恒等 / 直读字节的元数据判据，形状清单改指 `L4-domain/README.md` 的 image 行与各自 §），金标重 bless ⇒ `utf8_out` 由红转绿（224 份全合法），`inject_gap_todo.py` 仍 **15/15**、`gap_todo` 门禁 PASS、`bin/bshost` 旧件下逐字节可复现。
+- **还剩一道红，且不由本轮裁决**：`lexer_cross` 比的是**两侧 `--emit-tokens` 的 dump** —— BS 侧现已无损，C 侧 dump 仍打 `Token.lexeme` 那道 **4095 诊断前缀**（`compiler.c` 里 `str_val` 只服务于语义与代码生成），语料里仍越界的两条（`gap` 4802、`est_note` 22649）两侧**截点错开** ⇒ 红。★本轮为此**跑了一次 `make`**（重建交付件 `bin/bscc`，它是构建产物、不入库；旧件已留档 `/tmp/bscc.stale.bak`）—— 重建**不改变这一道**的结果（红点完全相同，因为 dump 打的本来就是 `lexeme` 而不是 `str_val`），但把「交付件漂」这一半先收掉；`bin/bshost` 那三个漂移的交付件**没有**重建（重建会连带改金标，见下面 A 项，超出一轮文档的范围，留给裁决）。出路两条，都超出「视频一轮 + 文档」的范围：**A** 把 `--emit-tokens` 改打 `str_val`（两侧同归无损）并重建 `bin/bscc` + `bin/bshost`、重 bless 受影响金标（`gap_todo.out` 会**涨约 28 KB**，那是从前从来没进过金标的尾部）；**B** 把剩下两条字段也拆到 <4095。**B 不能直接删**：那 22 KB 与 4802 字节**不是 bug.md 的逐字副本**（30 字滑窗对拍 **0/40** 命中，是各自独立的措辞）⇒ 「表里放指针」落到这两行上，得**先决定那段话归谁**。
+- **★再更正上一条里「两侧截点错开」那句（本轮末尾实测推翻，不改原文，只加前向指针）**：跑 `tests/lexer_cross.sh` 把两条越界档的 dump 逐字符对了一遍，形状是**单边截断**不是**双边错开** —— C 侧（`bscc --emit-tokens`）两条都是 **4108** 字节（含 `STRING\t<行号>\t` 标签，即 4095 定长 `Token.lexeme` 加标签），BS 侧（`bshost` 现编的 driver）分别 **4815 / 22662** 字节，且 C 侧那一串**逐字符等于** BS 侧的前缀（首个不同下标 = `None`）。⇒ 判据的红**只**来自「C 侧打定长诊断副本、BS 侧打运行时读到的全文」这一个口径差。上一条写成「截点错开」的地方，`tests/lexer_cross.sh` 语料注释与本 README 门禁行**已按实测改正**（旧注释还写着「三个字段 / 7340 / 4532 / 23230」，那是 `want` 压回 1420 **之前**的读数，现在只剩两条：值本体 4802 / 22649）。
+- **顺带说清一个容易想反的地方**（它决定 A/B 两条出路的代价差）：旧 `bin/bshost` 那道 4095 闸**只截它自己编译时看到的字面量**，管不到它编出来的程序**在运行时**读别人的长度 —— 所以 lexer_cross 的 BS 侧读数**本来就是无损的**，与「交付件漂」那件事**没有因果关系**。真正受漂影响的只有**金标里字面量的长度**（`gap_todo.out` 里那两条尾巴），这也是为什么出路 **A** 要连带重 bless：改 `--emit-tokens` 打 `str_val` 之后两侧都无损 ⇒ `gap_todo.out` 涨约 28 KB（那是从前从来没进过金标的尾部）。
+- **本轮末尾把 README 概况表四个读数按实测重定**（它们此前各自都落后于仓里的真实状态，而「概况表读起来是绿的、跑起来不是」正是 §4565 那一族的形状）：`scan.sh` → **`files=201 clean=201 total_errors=0`**（旧 195/195，差额含本轮入库三支**以及此前几轮尚未提交的文件**，已注明未逐只归因）；`bash tests/run.sh` → **`PASS=224 FAIL=0`、`SKIPPED=33（探针/活服务 33，欠金标 0）`**（旧 `PASS=217`）；门禁总量 **231 案 / 257 件 / 224 在跑**（旧 226 / 252 / 219）；交叉验证脚本 **8 条**（`tests/*cross*`：bshost / bshost_serve / codegen / compile_pipe / lexer / parser / reject_input / sema；旧写 7 条）；`tests/mutate_*.py` 复核**仍是 13**，未改。★注意 `226 → 231` 的 +5 与本轮视频四案**不等量** —— 差额属未提交的前几轮，表里照实写「未逐只归因」，不把别人的账并进来。
+- 纪律：既有条目一行未动，本节只在尾部新增。注入基线对已随源码同步（`tests/inject_base_sync.sh`：`apng` / `anim_gif` / `video_enc` / `gap_todo` 各对 md5 一致）。T-IMG-* 余项（ICO 多尺寸、TIFF 分块、quality 旋钮、四分量 12-bit 编码）维持原状。
+
+## §260 跨模块门禁 `video_ximg`：把一帧视频交给六支图像编码器；★第一轮注入量出**本案自己的真值取错了地方** —— 6 条里 4 条 0 红，其中两条是「视图与真值一起错」——2026-10-27
+
+- **缘起是一个问题而不是一条需求**：问「图像 / 音频 / 视频三个模块能协同工作吗」，仓里原来**没有读数**能回答它。实测的边是：`image ⇄ video` 真且已钉（`anim_gif` / `apng` 两支确实 import `codec/image/{gif,png}.bs` 复用 LZW 与 inflate+unfilter，但那是**解码方向**）；音频是**孤岛**（`codec/audio/*` 全库 4 个调用者，跨到 image/video 的边**零条**）；没有 mux（`HubVideo` 没有音频槽位，T-VID-AUDIO）；L5/L6 **零个**视频消费者；`codec_registry` 休眠。其中**唯一没被走过的路**是反方向：`hub_video_frame()` 交回的那只 `HubImage` 视图喂给**图像编码器** —— 改前**全库零调用者**（`video_enc` / `anim_gif` / `apng` 三案的编码组只调 `agif_encode` / `apng_encode`）。⇒ 本案**不新增任何实现**（`hub_video_frame` 与六支 `*_encode(HubImage) -> HubSlice` 早就在），纯粹把没人走过的路变成有人走过的路。
+- **判据面 138 格**（5 片子共 11 帧）：帧头 15（`nf`/`ch`/`fmt`）+ 六方向 66（png / bmp / gif / pnm / tiff / ico）+ **交接三格** 33 + GIF 位置校验和 9 + 摊平读数 5 + 结构判据 10（`.unmut` / `.self` 各 5）。`rc` 是**三态读数**而不是布尔：-1 编码器明拒该色型、-2 编出来但解不回、-4 解回但宽高不对、≥0 逐格失配像素数。
+- **`want` 只有 GIF 那一支是实测常数，其余全部由规则推**：接受集**抄各编码器自己那行 format 判据** —— `pnm.bs:283` 与 `tiff.bs:715` 只走 GRAY(0)/RGB(2)，`gif.bs` 的编码路只走 RGB/RGBA，png / bmp / ico 四色型都收 ⇒ 拒绝档的 `want=-1` 是**读源码推出来的**，不是照着输出填的；无损档 `want=0` 由各族自己的「同色型往返不改值」背书；只有 GIF 是调色板量化、失配数取决于帧内容，才按片子记常数。
+- **★本案最大的一条不是「发现了什么缺陷」而是「我的门禁当时在测什么」**：第一轮 `--probe` 六条注入里 **4 条 0 红**。两条（`frame_index_dropped` 把帧号从偏移里删掉、`frame_bytes_uses_width` 把帧长按宽相乘）红 0 **不是量不出来，是本案的真值取自被测对象自己** —— `base` 写的是 `hub_video_frame_ptr(v, i)`，注入把视图指回第 0 帧，**真值跟着一起指回第 0 帧**，逐格比对自然全绿；判据于是只剩「两边一起错也认」的形状。把真值改成**本案自己算**的 `v.frames.data + i × (行步长 × 高)`（那块像素面本身由 `.unmut` 对副本钉住）之后，两条**各红 30 格**。⇒ **可复用规则：反向注入打的是实现，那么门禁的真值必须由门禁自己独立算出**；这条与前一轮「别把已验证的路径整体重写」不同族 —— 那次是实现写坏，这次是**考卷自己抄被测对象的答案**，而它两边都不会红：门禁绿、注入也绿，只有把注入打在实现上才露形。
+- **另两条 0 红的原因不同，且是真读数**：`pixels_len_is_whole_plane`（帧视图自称的界从一帧放宽成整块像素面）与 `header_size_short`（自称的结构大小少写 8 字节）—— grep 六支编码器：`pixels.len` / `pixels.cap` / `header.size` **一次都没被读过**（那六个文件里 `.len` 只出现在各自 decoder 写产物的地方），所以这两个字段坏了，六个方向全都不会红。补 `.flen` / `.sz` 两格**直接读自报字段**（各红 11 格）不是为了替注入补红，而是把「帧视图自称的界」变成第一次有人真的读它；失败模式也说清在**下游通用路径**（按 size 走内存的序列化 / 树遍历）而不在编码路径。**顺带一条查过才敢写的否定**：不能用 `hub_header_is_valid` 当 `header_size_short` 的判据 —— `HUB_HEADER_SIZE = 32`，`HUB_IMAGE_SIZE - 8 = 112` 照样 ≥ 32，那道校验**根本不会坏**。
+- **6/6 承重 ⇒ 本案没有声明式缺口**（`expect == []` 那条分支留在工具里没有条目走它）。唯一天然分辨不出的档如实记名：**方形片子** `vp_3f_8x8_rgba`（w==h ⇒ 按宽相乘与按长相乘同值），注入② 对它整族不红 —— 这是 **w==h 的定义空缺**，不是判据失效，非方形四片已把它钉住。
+- **协同的实测读数（这是「能不能协同」的第一份数据，全部来自跑过的路而不是推定）**：五个方向 png / bmp / pnm / tiff / ico 在**被接受的色型**上逐格无损（`rc=0`）；GIF 每帧失配 8~64 格（量化，按片子记常数）；RGBA 视频帧转 pnm / tiff **被各自那行 format 判据明拒**（`rc=-1`，不崩、不静默降级成三通道）；`.flat` 全 0 ⇒ 没有任何一支在 RGBA 输入上偷偷摊平半透明格（它要么按通道数走、要么拒）；`.unmut` 全 0 ⇒ 六支编码器都没就地写那只**别名**视图（写了就是改写整块像素面，而调用方以为自己只是转了个格式）；`.self` 全 0 ⇒ `hub_video_free` + `hub_free` 把视频连同像素面整个交回**之后**，先前留下的那段 PNG 字节仍解得出、像素仍与副本一致（产物里若留了指向视频像素面的指针，这一格就是一次读已释放内存）。
+- **本案的族谱**（写清它不是孤立一件）：§115（`use_tls` 参数存在但**没被任何调用方消费**）、§140 / §141（`rp_render_media` 空桩 —— 真能力 `svg_render_ir` 早就在，只是没接进生产路径）都已经证明「**有能力而没人走过去**」这一族缺陷存在；§145 又证明「**接了却只验单向**」（`net_pipe` 的 send/recv 只有 http 一家真接）。⇒ 回答「几个模块能协同吗」的正确形式是**立一条跨模块门禁把那条边走一遍**，而不是读 import 图数边数 —— import 只能证明编得过，不证明走得通，本案之前那六个方向**一个都没被走过**。
+- **注入基线对**新增 `tests/data/hub_video_inject_base.bs`（源 `L4-domain/media/hub_video.bs`）与 `tests/data/video_ximg_gate_base.bs`（门禁件本身）；`tests/inject_base_sync.sh` 自动发现新工具，pairs **40 → 42**、diff=0、RESULT PASS。
+- **落库后的全量读数**（2026-10-27 实测，一次跑齐再写数，不拿单跑的绿当全量的绿）：`bash tests/run.sh` → **`PASS=225 FAIL=0`**、`SKIPPED=33（探针/活服务 33，欠金标 0）`；门禁总量 **232 案 / 258 件 / 225 在跑**（199 案 + 25 单元件 + 1 计划档）；`bash tests/scan.sh` → `files=201 clean=201 total_errors=0`（本案在 `tests/cases/`，不进库文件扫描集）。
+- 纪律：既有条目一行未动，本节只在尾部新增。本案不新增 `T-VID-*`（无声明缺口）；音频那一边界仍按 T-VID-AUDIO 挂账。
+
+## §261 AIFF 收口：一支「零门禁零引用」的 codec 量出**十条**缺陷；★同一轮量出**`--check` 干净 ≠ 文件可用**（字面量当左端一路放行到 JIT 才炸）——2026-10-27
+
+- **本案是账本里最老的一条老实洞**：`plans/gap_todo.bs` 的 **T-AUD-AIFF** 写的是「`L4-domain/codec/audio/aiff.bs` 零门禁、零引用 —— 没有任何 `tests/cases/*.bs` import 它，没有任何一格判线跑过它」。收口前的两个读数都成立：`grep -rn aiff --include=*.bs --include=*.py --include=*.sh .` 除文件自身外**零命中**；`--check` **干净**。⇒ 「编得过」与「解得对」之间**一格判据都没有**。顺序按 §231 那条教训走：**先立考卷量现状，再动实现，不整体重写已经跑通的路径**。
+- **首轮考卷的读数：201 格里 93 红**。十条缺陷全部由那一轮量出（不是读代码读出来的候选，是当场红的格子）：
+  1. **采样率写死 44100** —— 六张正档里五张的率不是 44100（22050 / 48000 / 8000 / 11025 / 16000）一律被读成 44100；
+  2. **80-bit IEEE extended 的尾数忘了剥显式整数位** —— `hi` 带着符号位做**算术**右移，`22050 → 5666`、`48000 → 15232`（**每个率都读成杂数**，比①更狠：①至少还有个像样的数）；
+  3. **8-bit 档当有符号读** —— AIFF 的 8-bit 是**无符号**（与 WAV 相反），零点上移 128；
+  4. **24/32-bit 根本没有转换分支**（8-bit 那一支的条件写成了 `bps == 3`，是**死路**）—— 非 16-bit 的样本区**静默全零**：不崩、不拒、不告警，交出去的是一段真静音。这一条是本案**后果最重**的一条，因为它的失败模式是「绿」；
+  5. **奇数长度块不补那个零字节** —— IFF 的规定是奇数 size 后跟一个填充字节，块扫描不跳它就把后续**全部块表读歪**，于是**一份合法文件被判成坏文件**（假拒，红整族 `a16_extra` 14 格）。★假拒与假放同罪：前者让真能力永远进不来，后者让坏读数出门；
+  6. `bps ∉ {8,16,24,32}` 不拒（12-bit 那张照收）；7. `COMM` 短到放不下采样率不拒；8. **帧数不对照 SSND 声明长度**（谎报帧数的流被接受）；
+  9. **编码器 FORM 长度写成 `total - 3`** —— FORM 的数的是「它自己后面」的字节 = 文件长 − 8；写歪之后本仓自己的解手**照样能解**（它读块表，不读 FORM 长度），只有外部读手看得见；
+  10. **编码侧量化用 `(fv * 32767.0) as I32`**（满量程差一格 + 向零截断）—— 实测 16 个样本里 **12 个偏 1**，`enc.rt.px=12`。
+- **★第十一条不在被测文件里，在构造层**：`hub_audio_empty` 调 `slice_create(1, n)` 之后**不把 `n` 写进 `sl.len`**（`slice_create` 只填 `cap`），于是两份解码器交出去的 `HubAudio` 自述「样本长度 = 0」。为什么此前没人撞见：**全库没有任何判据读过 `samples.len`** —— `audio`（wav）门禁没有、六支图像编码器没有、`hub_audio_*` 的调用方各拿各的 `frame_count × channels` 自己算。这条缺陷在库里**静默躺了整条音频线**。`.slen` 六格是本案第一次有人读它；注入⑫（把 `sl.len = n` 改回 `= 0`）实测 **35 条红**，形状值得记：正面只有六格 `.slen`，剩下 29 格是**级联** —— 编码侧新加的守卫 `wneed > a.samples.len` 从此一律成立 ⇒ 现场编码交出空切片 ⇒ `enc.live.*` / `enc.rt.*` / `enc8k.*` 三族一起塌。「一个没人读的字段」原来撑着整条活体链。
+- **夹具的规矩与上一轮同源**：`tests/tools/make_aiff_fixtures.py` 造 6 张正档 + 12 张拒档，**真值由构造给出**，且每张在落盘前都要过**两个读手**（`aifc` 与本工具自己的裸 struct 走块）——两个都同意才写字，任一条不过就**一张都不写**。正档里刻意放了 `a16_extra`（奇数长度 NAME 块 + 填充字节 + TEXT 块）与 `a16_writ`（**由 `aifc` 亲笔写出**的流，第三方写手那一族）。编码侧另有一条独立链：`tests/probe/aiff_enc_dump.bs` 把 `aiff_encode` 的字节落盘 → `tests/tools/aiff_enc_ref.py` 用 **aifc 与裸 struct 两路**读回、两路不一致就 raise，然后写成 `.aref` 金标 ⇒ 门禁比的是「**别人读我产的流读出什么**」（§209），不是自解自的往返。
+- **★外部裁判的能力边界是实测出来的，三条边界都记进账本**：
+  · **`aifc` 无视 SSND 的 `offset` 字段** —— 造一份 `offset=4 / blksize=2` 的 AIFF，`aifc` 仍从样本区开头返回 `0001000200030004`。⇒ 「实现 offset 语义」这件事**没有裁判**：按规范写是对的，但拿 aifc 当金标会把这个字段判成不存在，两份读数互相矛盾而两边都绿。**本案选择明拒**（`rej.ssndoff`）并**立案记名**（**T-AUD-AIFF-OFFSET**）—— 否则下一轮会话看到 `offset != 0 → return null` 会当成偷懒删掉。
+  · `aifc.open(...,'wb')` 的**缺省产物是 AIFF-C 而不是 AIFF**（`COMPRESSION` 不落默认值那一套），所以「让 aifc 写一张 AIFF」必须显式 `f.aiff()`；而它默认那份正好当**拒档**（`r_aifc`）。
+  · **80-bit extended 全程整数做**：`p = bit_length(rate)−1`、`exp = 16383+p`、`hi = rate << (31−p)`（`hi` 为**负**是正常的 —— 那就是要写的位型，别去 mask bit31）、`lo = 0`；读侧反过来并要求 `hib == ((hib >> k) << k) && lo == 0`（低位有非零就拒，**不猜**）。与 `aifc` 的写手对六个率（8000 / 11025 / 16000 / 22050 / 44100 / 48000）**逐字节相同**，这条一致是「两侧裁判都认」的前提，也是缺陷②能被量出来的原因。
+- **★★本轮第二次撞见「考卷自己缺格」，这次缺在两处不同地方**（§260 是「真值抄被测对象」，本案是「判据读的不是活体」与「夹具造了没人读」）：
+  · 第一轮探针 `form_len_off_by_five` **只红 1 格**（`enc.live.stale`，逐字节比对的**聚合数**），而具名格 `enc.formlen` / `enc.aref.formlen` **纹丝不动** —— 因为那两格读的是**入库金标文件**，判的是「金标自洽」，编码器写手算错长度归它们不着。⇒ 补两格**活体具名**读数（`enc8k.formlen` / `enc8k.ssndsize`，8k 那档不入库、只看现场），判线 204→206。聚合格与具名格**不是重复**：前者保证「现场==金标」，后者保证「金标==真值」，两截接起来才把 FORM 长度这种**本仓没有本地读手**的字段接上判线。
+  · `r_aifc.aif` 这张夹具**生成并落盘了，却一格都没被判** —— 门禁 `main()` 里只有 11 条 `rej()`。⇒ 补 `rej.aifc`（206→207）。**「夹具存在」≠「夹具被读」**，与 §115「参数存在但没被消费」、§140「能力在但没人走过去」同族，只是对象换成了考卷的一方。
+- **反向注入 `tests/tools/inject_aiff.py`：12 条 = 10 承重 + 2 声明缺口**（红集**恰好等于**登记集，族外新红算失败）。两条 `expect == []` 不是凑数：
+  · `comm_size_min_relaxed`（把「COMM ≥ 18」放宽到 8）**全绿** —— `r_commshort` 那张的率正好落在后面那个块的字节上，**率守卫把它二次兜住了**。两条守卫指向同一张拒档 ⇒ 这一条注入**不能**证明前一条承重，照实记名。
+  · `ext_rate_upper_clamp`（率的上界从 2^31 收到 2^21）**全绿** —— 夹具集里没有任何一片的率 ≥ 2^21，分辨力上限写在**夹具集**上而不是判据上。
+  另有一条**同值巧合**如实写进工具注释：`a24_mono` 的率恰好是 44100，所以注入②（率写死）对它天然不红 —— 这不是判据失效，是夹具取值刻意让每一档各有独门职责时留下的**定义空缺**（`ext_rate_keeps_sign_bit` 就把包括它在内的八格率全读成杂数，红 8 条）。
+- **★`--check` 干净 ≠ 文件可用（立案 T-TOOL-CHECK，本表新增「工具链」域第一条）**：本案门禁初稿写出一处**左端是字面量**的赋值（`3 = x + 1` 形状），`bshost --check` **rc=0、零诊断**，`--run` 才在 JIT 阶段炸：`<string>:10: error: lvalue expected` + `jit 失败 (rc=-6)` —— 行号还是**生成 C 的行号**，不是 `.bs` 的行号，报错本身也定位不了。而 `tests/scan.sh:27` 用的正是 `$BSCC $f --check --quiet` ⇒ **全仓扫描这一类是结构性盲区**：账面 `files=201 clean=201 total_errors=0` 与「任何 import 该文件的门禁一跑就死」可以同时成立。⇒ 契约要写在语义层：`--check` 许下的承诺是「过了这道门的文件能被跑起来」，把结论推给下游编译器等于没有这道门。**这一条不在本案里修**（编译器域、需要一条自己的门禁与全仓回归），只在账本里立案。
+- **`wav_encode` 里本案缺陷⑩的同一个形状至今还在**：现场量 `/tmp/wavq.bs` —— 8 个样本 **8 个偏**（`want=1 got=0`、`want=32767 got=32766` 这种本该原样回来的值）。为什么 `audio` 门禁（8 格）看不见它：往返判据用的是 **f32 容差**，偏 1/32768 ≈ 3e-5 落在容差内 ⇒ 绿。⇒ 立案 **T-AUD-Q1**，并把顺序写死：**先换判据形状（f32 容差 → 逐样本整数读数），再改量化式**。没有整数判据时改量化，绿不绿说明不了任何事。顺带一条读数：`aiff` 与 `wav` 两支 codec 对同一段音频目前会给出**不同的样本值**，而「同一个 IR、两支编码器」这件事**没有任何判线在看**。
+- **账本收口的读数**：`plans/gap_todo.bs` 缺口总数 **38 → 41**（T-AUD-AIFF 转「已收口」，新增 T-AUD-Q1 / T-AUD-AIFF-OFFSET / T-TOOL-CHECK；★这是**工作树**读数 —— `HEAD` 那份还是 27，视频域那 11 条至今**没提交**，别拿 41 与 27 相减当本轮增量），并新增**第 7 个域 `DOM_TOOL`「工具链」**（`gap_dom_name` + 域循环上界跟着改）。账本自己的门禁 `gap_todo` 金标重 bless，反向注入 **15 → 16 条、16/16 精确红**（新增 `tool-probe-edit`，理由是「新域必须有一条落在它身上的注入」，选 `probe` 而不是第二个 `gap`）。★这一轮 `dom-loop-truncate` 与 `audio-gap-edit` **两条注入命中 0 次** —— 因为我改了它们指向的文本而没同步注入模式；是脚本那句「须恰好 1 次」把它报出来的，不是靠人记住。这条自证了该工具注释里那句「`old` 跟着账本改，本身就是「上界常量」的判据」。
+- **注入基线对**新增 `tests/data/aiff_inject_base.bs`（源 `L4-domain/codec/audio/aiff.bs`）、`tests/data/hub_audio_inject_base.bs`（源 `L4-domain/media/hub_audio.bs`）、`tests/data/aiff_gate_base.bs`（门禁件本身）；`inject_aiff.py` 是仓里**第一个双源**注入工具（一条注入带 `target` 字段指明动哪份源），因为 `.slen` 那六格钉的缺陷不归 `aiff.bs` 管。★它的存在同时暴露 `tests/inject_base_sync.sh` 的一条**发现规则缺口**：原先只认 `SRC`/`TARGET` + `BASE`，`SRC2`/`BASE2` 那对**不在同步网内** —— 基件落后于源时，注入脚本自己会用「基线不一致」拒绝开跑（那是 fail-safe），而同步门禁**照绿**：它数的是它认识的键。⇒ 发现规则扩到带后缀的第二、三份源（`""`/`2`/`3`/`4`），`pairs` 从**改前的 42** 走到 **45**（+2 属本案两份新基件，+1 属这条规则扩展；同一条 AST 逻辑两种规则下实测 44 / 45，44 那份就是「旧规则漏掉 `BASE2`」的读数）。`RESULT: PASS`、`diff=0`。
+- **落库后的全量读数**（2026-10-27 一次跑齐再写数，不拿单跑的绿当全量的绿）：`bash tests/scan.sh` → `files=201 clean=201 total_errors=0`（本案的门禁件在 `tests/cases/`，不进库文件扫描集；`aiff.bs` / `hub_audio.bs` 本来就在扫描集里，收口后仍全清 —— 而这两份文件在**收口之前也是「`--check` 干净」**的，这正是 T-TOOL-CHECK 那句话的实测形状：`--check` 的读数与「能不能跑、解得对不对」不是一件事）；`bash tests/run.sh` → **`PASS=226 FAIL=0`**、`SKIPPED=33（探针/活服务 33，欠金标 0）`（上一读数 225，+1 = 本案的 `aiff`）；门禁总量 `tests/cases/` **233 案** ＋ L1/L2/L3 **25 单元件** ＋ `plans/` **1 计划档** = **259 件**，**226 在跑**；`bash tests/inject_base_sync.sh` → **`pairs=45 diff=0 RESULT: PASS`**；`bash tests/all_gates.sh` → **9/10，红的是 `lexer_cross`，且不由本轮裁决**：语料里 `plans/gap_todo.bs` 两条字面量越过当年那道 4095 静默闸（4802 / 22649 字节），C 侧 dump 打 `MAX_TOKEN_LEN` 定长诊断副本、BS 侧运行时按需翻倍读全文 ⇒ **红的是「两侧 dump 口径没对齐」而不是「截点错开」**，这个形状 §259 已经量过并记名（那两条越界字段都在视频域那轮之前的账本行里）。**本案新增/改写的账本字段逐条实测最长 864 字节 ⇒ 没有新增越界档**，这条是自证「不是我弄红的」而不是推定；单跑 `bash tests/lexer_cross.sh` 复现同一处 `fail=1`，其余九道全 `RESULT: PASS`。
+- **顺带两条与判线无关但会咬人的实测**：① 编码链与夹具链都可**重放**：`bin/bshost tests/probe/aiff_enc_dump.bs --run --quiet && python3 tests/tools/aiff_enc_ref.py` 之后四份字节（两张 `.aif` + 两张 `.aref`）与入库那份 `cmp` 全同，`python3 tests/tools/make_aiff_fixtures.py` 重造 18 份夹具也与入库逐字节相同 ⇒ 门禁吃的金标不是手抄的；② `hub_audio.bs` 那处 `samples.len` 的修补**没有**碰坏 `audio`（wav）那张金标（`bash tests/run.sh audio` → PASS=1）—— 「补一个此前没人读的字段」会不会惊动邻居，是可测的而不是担心的。
+- **纪律**：既有条目一行未动，本节只在尾部新增。修实现按 §231 那条走：动的是**门禁量出来的那几处**，已验证的路径没有整体重写。新立三条：T-AUD-Q1（wav 量化同形缺陷，先换判据再改实现）/ T-AUD-AIFF-OFFSET（非零 SSND offset 明拒、没有裁判）/ T-TOOL-CHECK（`--check` 的契约缺口，属编译器域，不在本案里修）。
+
+## §262 视频统一内部表示收口：可选音轨槽位落地（T-VID-AUDIO）+ 图像 / 音频 / 视频协同接口；2026-10-28
+
+- **本轮收口**：`L4-domain/media/hub_video.bs` 的 `HubVideo` 从「纯帧序列 + 每帧 µs 时长 + 循环三态」扩展为「帧序列 + 时长 + 循环 + **可选音轨**」。新增 `audio: HubSlice @176`（f32 交错 PCM 样本字节，`len == 0` 表示无声）与 `audio_start_us: U32 @232`（轨从片头起的播放时刻，µs）；`HUB_VIDEO_SIZE` 由 176 扩到 **236**，`HUB_VIDEO_AUDIO_MAX = 67108864`（64 MiB，与 `HubAudio` 同档政策）。接入 `hub_video_set_audio(start_us, data, len)` / `hub_video_audio_len` / `hub_video_audio_start_us`。挂载语义：空视频、空数据、负长度、超 64 MiB 一律拒；无声动画保持 `len == 0`，有声轨由播放器 / 容器层写入。setter 把外部缓冲拷贝进切片并由视频对象持有，释放路径因此与帧数据区一致。
+- **与协同读数有关**：此前「图像 / 音频 / 视频三个模块能不能协同」的答案是——图像 ⇄ 视频已有一条跨模块门禁（`video_ximg`，bug.md §260）；音频是孤岛；视频 IR 没有音轨（T-VID-AUDIO）。本轮补上视频 IR 的音轨槽位，使「有声视频」第一次能在统一内部表示里被表达；容器 / mux（T-VID-CONTAINER）仍未做，故 MP4 / AVI / WebM 仍不在本轮范围。
+- **门禁与注入**：`video` 门禁由 60 格扩到 **71 格**（+11：堆音频 `len` / `data` / `start`、失败形状 `audio0` / `audiostream`、挂载 `setaudio.ok` / 读回 / 负 / 超限 / 空视频），`tests/expected/video.out` 重建；`inject_video_ximg.py` **6/6 全承重**；`inject_gap_todo.py` **16/16 通过**；基线同步 `diff=0`。`bash tests/run.sh video` **PASS=3 FAIL=0**（本次过滤命中 video / video_enc / video_ximg 三案，均绿）。
+- **未收**：`T-VID-CONTAINER`、`T-VID-INTER`，以及 GIF / APNG 的语义缺口（子矩形、disposal、16-bit、调色板、blend、延时最优、loop1 等）—— 本轮没有碰它们，只把「无声」从视频 IR 里抹掉。
+- **纪律**：未动既有 T-VID-* 条目之外的字段语义；只在 T-VID-AUDIO 上补「已收口」结论。容器项的 `blocked` 仍由 T-VID-INTER 与后续 mux 工作共同决定，不在本轮解除。
+
+## §263 音频量化口径收成一处：先换尺子、再改实现（T-AUD-Q1 收口）；2026-10-28
+
+- **缺陷本体**：同一段 f32 音频，`wav.bs` 的编码器写 `(fv * 32767.0) as I32`（向零截断），`aiff.bs` 写 ×32768 就近取整 —— 两份公式各说各话，而 `audio` 门禁的往返判据用 **f32 容差**：偏 1/32768 恰好落在容差里 ⇒ **两支 codec 给出两个答案，全绿**。这不是「测试没覆盖」，是**判据不承重**。
+- **做法顺序由 T-AUD-Q1 的明令定死：先改判据，量出红，再改实现。**
+  - ① 往返判据换成**逐样本整数读数**（`(v * 32768.0) as I32`；`sv / 32768` 在 f32 里是精确的 —— 分母是 2 的幂且 `|sv| ≤ 2^15` ⇒ 乘回来无舍入，截断即读数）。读数器**不是**量化公式的复刻，真值由十二档手推表逐格给字面数（§260：真值不能由被测代码自己给）。
+  - ② 再加两条闭合：**往返自洽**（`decode(encode(x))` 再 `encode` 一次必须**逐字节相同** —— 舍入方向不定时这一格会留下两份字节）与**跨 codec 一致**（同一颗 HubAudio 交给 `wav_encode` 与 `aiff_encode`，各自解回后逐样本必须落同一刻度）。
+  - ③ 最后把公式收进 `L4-domain/media/hub_audio.bs` 的 `hub_audio_q16` / `hub_audio_d16`（唯一一处），两支编码器都调它。
+- **红集实测**：把公式退回「×32767 向零截断」= 注入 `quant_truncate_32767`（靶子现已搬到共享定义处 `hub_audio.bs`，一条 mutation 同时打中两支编码器 —— 这正是「收成一处」想要的效果）⇒ **当时 10 格红**（`enc.live.stale`、`enc.rt.px`、`enc8k.s0..s7`）。换形之前这批全绿。★多声道那轮（§265/§266）之后这一条的具名红集涨到 **11 格**（新增 `enc4.live.stale`，4 声道档的往返自洽格）—— 换成整数判据的收益会随档位增加而扩大，而容差判据永远全绿、看不出多了声道就多了盲区。（注入工具按轮手动跑，不在 `all_gates.sh` 里 ⇒ 「涨到 11 格」是这一轮 §271 重跑量出来的，不是每跑一次全量就多一格。）
+- **★同值档是分辨力的边界，不是冗余**：十二档表里刻意留了 `0.03`（新旧公式同给 983）。它一格不差 —— 「一个格都不差的表里留一档谁都对」这件事要被看见，否则读数器看着像在工作。满幅 `1.0` 那一档钉的是「夹」这条腿；负档钉的是「截断是**向零**取整 ⇒ 负数还多 1」。
+- **门禁与注入**：`audio` 门禁 24 → **76** 格；`inject_aiff.py` 12/12 全承重；`tests/data/{hub_audio_inject_base,aiff_inject_base,audio_gate_base}.bs` 随之逐字节重同步（`inject_base_sync.sh` 强制）。
+
+## §264 `HubAudio` 声道布局进 IR：44..63 那段空位 + 一条把**编译器**量出来的 downmix；2026-10-28
+
+- **零金标冲击的位置**：`layout: U32 @ 44` —— 视图 40 之后本来就是空洞 ⇒ `HUB_AUDIO_SIZE` **仍是 120**，既有金标一个字节都不动。语义 = WAVE/KAVES 位序的声道掩码；`HUB_AUDIO_LAYOUT_UNDECLARED = 0` 是与 §262 `HUB_VIDEO_LOOP_UNDECLARED` 同族的**「格式没说」第三态**（不折成单声道、也不折成立体声）。
+- **收成纯函数**：`hub_audio_layout_channels`（popcount）/ `_default`（1/2/4/6/8 给预设，其余如实回未声明）/ `_name` / `_ok` / `_bit`。上限 `HUB_AUDIO_MAX_CH = 64`（`channels` 是 U8，缺省表只覆盖到 8 ⇒ 越界**明拒，不半张**）。
+- **构造必须委托**：`hub_audio_empty` 改为调 `hub_audio_empty_layout`，因为 `inject_aiff.py` 有一条 mutation 的靶子是 `"    sl.len = n as U32"`，要求**全文唯一命中** —— 「一处改动同时命中两支编码器」的前提就是这行不许有第二份。三个 ctor 全部填 `layout`（漏一个就是 wrap 路径静默读成未声明）。
+- **声道操作**（同文件，样本区的唯一持有者）：`hub_audio_channel_at` 读数、`hub_audio_relayout`（按掩码位序重排 / 扩张，缺的声道填 0.0，多的丢弃 ⇒ **逐样本精确**判据）、`hub_audio_downmix_stereo`（系数表**只此一处**，LFE 不进任一口）。
+- **★★量出编译器的真缺陷（本轮最贵的一条，与音频无关但被音频撞到）**：`0.70710678118654752440` 写进 `.bs` 之后**不是那个数**（偏 +4 ULP）。根因在 `bootcompiler/compiler.c` 的 `gen_literal`：浮点字面量经 `%f` 印出 ⇒ **只保留 6 位小数**，超出部分被静默改写。逐个观测值都恰好等于 `bits(float("%f" % 字面量))`（`0.33333334` 偏 −12 ULP、`0.70703125` 偏 +4 ULP，而 `0.703125 / 0.1 / 0.0625 / 1.7` 分毫不差 —— 判据是「小数位是否 ≤ 6」，不是「值是否复杂」）。**已受害的既有站点**：`L4-domain/media/hub_shape.bs:34-36`（`SHAPE_PI` / `SHAPE_TWO_PI` / `SHAPE_D2R`）、`L4-domain/codec/image/jpeg.bs:524`。本轮**不改编译器**（改 `%f` ⇒ 全仓浮点金标重 bless，面太大且与本轮主题无关），改用二进制精确的 `45/64 = 0.703125` 作 −3dB 系数，并立缺口 **T-COMP-LIT6DIG**。
+- **★同轮量出第二条算术事实**：每一处 `as F32` 都**真的**舍入到 f32 —— 门禁 `dmx.path.l` 交出的是**逐步**舍入的位型 `1073393172`，不是「double 累加再一次舍入」的 `1073393173`。⇒ 参照实现必须按同一条累加顺序逐步 `struct.pack('f')`（`tests/tools/audio_dmx_ref.py`），而两式之差只有 1 ULP：**不专门造一条会区分的向量，这两条路径在判据里是同一格**（全 2 的幂的第一版向量两式同值，作废重做）。
+- **门禁**：`audio` 门禁 76 格（布局 / 重排 / downmix 三族为其中新增），全部对**字面位型数**，金标仍 UTF-8 干净。
+
+## §265 WAV 读侧把边界修死 + EXTENSIBLE 只收读侧；★**第三方读手**当场抓出两条真缺陷，其中一条被另一条缺陷**掩护**；2026-10-28
+
+- **修前实测**（`/tmp/wavrej.bs` 逐档量出来的，不是推测）：
+  - `data` 长度谎报（自述多报 4096 字节）⇒ **解出 1028 帧**（真 4 帧），尾巴全零，**不崩**的越界读；
+  - 文件截断（header 完好、样本区缺一帧）⇒ **照收**；
+  - 顶层块长度 0x7FFFFFE0 ⇒ `off` 在 I32 里加绕成**负数**，只判 `off + 8 > n` 放行负偏移 ⇒ 在缓冲区**之前**取字节，**core dump**；
+  - `blockalign` / `byterate` 两个字段**没有任何人读** ⇒ 「声道数与块对齐说谎」的文件照常出货，只是列序与文件自称的不一致；
+  - `w_ext6`（真 0xFFFE）⇒ `null`（读侧根本不收）。
+  AIFF 侧同类缺陷 §261 已修，WAV 这侧一直没修 —— 同一族缺陷在第二支 codec 上复发，就是因为没人替它跑一遍「零门禁」盘点。
+- **修死**：`data_off + data_len <= n`；块走查三判 `off < 0` / `csize < 0` / `off + 8 + csize > n`；RIFF 块**偶数对齐**（奇数长度补一个填充字节，此前 `off = off + 8 + csize` 会在下一个标签前多跳一格）；`blockalign == ch * (bps >> 3)` 与 `byterate == sr * frame_size`；`1 <= ch <= HUB_AUDIO_MAX_CH`；位深白名单 8/16/24/32（不写分支就静默交回全零音频）；`data` 尾巴不是整帧 ⇒ **帧数取下整、尾巴丢弃并记名**。
+- **EXTENSIBLE（用户裁决：只收读侧）**：`fmt_size >= 40`、`cbSize >= 22`、SubFormat **逐字节**等于 `KSDATAFORMAT_SUBTYPE_PCM`、`popcount(dwChannelMask) == channels` ⇒ `layout = mask`。经典头 1/2 声道落规范缺省（1={FL}、2={FL,FR}），**经典头 3 声道以上留未声明** —— 文件没说，替它猜一个 5.1 就是把猜测写成事实（`w16_ch6.mask rc=0` 钉这条）。写侧一律出经典 `fmt=1`（含 6 声道），于是 `wave` 这个**真外部读手**保住了：缺口 **T-AUD-EXT-JUDGE**（`blocked=1`，本机没有任何读手读得动 0xFFFE）。
+- **★★第三方读手抓出的第一条**：GUID 校验的循环条件写成反向的 `when g < 16: break` ⇒ **循环体一句都没跑**。而它当时**看起来是好的** —— 那张 IEEE-float 夹具的 `blockalign` 也不符（写手按 16-bit 的 4 写、32-bit float 真该是 8），于是被 blockalign 拒掉，门禁 `wav.rej.extfloat` 绿。**一条缺陷替另一条缺陷遮了羞**：单缺陷纪律的第二重价值不只是「分不清谁起作用」，而是**双缺陷夹具会给死掉的守卫发通行证**。
+- **★★第三方读手抓出的第二条**：`make_wav_fixtures.py` 里手抄的 GUID 常量把 `Data3` 写成了**大端**（`…0000 00 10…`，正确的小端序列化是 `…0000 10 00…`；`Data1` 倒是抄对了 ⇒ 这种错只有第三个字段会中）。同文件里的 `bare_wav()` 用**同一个常量**自我校验 ⇒ 写手与读手错得整整齐齐，`--check` 一路干净。现在两边各写两份独立陈述（从数值 `struct.pack('<IHH', …)` 打包 + 逐字节证人表），并把 `wav.bs` 那张表**当文本读回来**逐字节对表（`表对表 ok`）—— 读源文本不是「调用被测代码」，行为那条判据仍是门禁的收下 / 拒掉。
+- **单缺陷审计自动化**（`tests/tools/wav_ext_ref.py`：逐张拒档列出它违反的**全部**不变量，断言「违反集 == 期望那一条」）当场又量出两处双缺陷夹具并重建：`extcb`（`cbSize=0` 连带把 `mask=0` 也违反 ⇒ 现在 validBits / mask / GUID 全留合法值，只坏 cbSize 一格）、`extfloat`（按 32-bit float 的真实长相重写 `bps=32 / ba=8 / byterate=sr*8`，拒因唯一 = GUID 不是 PCM）。审计器自身也要区分**根因与算术后果**：`ch=0` 会连带 `frame_size=0` 与 `frames=0`，块走查中断会连带 `data_missing` / `no_frames` —— 连带项不记账，否则每张夹具看着都「坏了好几处」。
+- **★一条明写的「不判」**：`wav.ok.rifflie` —— 顶层 RIFF 长度说谎、但块表自洽 ⇒ **照收**。本仓解的是「缓冲区里的块表」，不是「容器自述的总长」（AIFF 同口径，它从不看 FORM 长度）。不判也要有名有姓：将来要改成「连顶层长度一起判」，这一格会先变红，逼改的人把话说清楚。
+- **写侧守卫 6 格**：64 声道正例 / 65 拒 / 0 声道 / 率 0 / 帧 0 / `frames*ch*2 > samples.len` 拒。`ch=65` 那格的缓冲**真金白银按 64 声道分配** ⇒ 长度检查仍然过，挡住它的只可能是那条上限（否则就是「两个守卫都能挡」的巧合格，注入时红集会分不清）。
+- **裁判分档（如实）**：`wave` 是正例的**真外部读手**（18 张夹具里 7 张由 `wave` 亲手写、`wave` 读回逐字段核对，且与我们 `wav_encode` 的产物**逐字节相同** —— 含那张 6 声道）；EXTENSIBLE 一族是**自建参照实现**，负控制是「`wave.open()` 必须抛 `unknown format: 65534`」（这句话既是「我们写的确实是 0xFFFE」的活证据，也是裁判边界的记录）。
+- **门禁**：新建 `tests/cases/wav.bs` **199 格**（正例 8×{ptr/ch/sr/fr/slen/mask/逐样本 q/bits} + 明拒 14 + 编码腿 4×6 + 写侧守卫 6 + 口径 2）。`audio` / `aiff` / `video` 三案回归全绿；`inject_aiff.py` 12/12 仍全承重；基线同步 `diff=0`。
+
+## §266 AIFF 多声道 + 同一族 core dump 在**第二支** codec 上复发；★「崩溃」必须成为注入工具的**一等证据形式**，另有一条守卫被量出**逻辑冗余**；2026-10-28
+
+- **同一族缺陷第二次复发的现场**：`aiff.bs` 的块走查原来只有 `when off + 8 > n`，§265 在 wav 侧数到的那条谎报块长在这里一样成立 —— `r_chunkrun`（LIST 块自述 `csize = 0x7FFFFFE0`）把 `off` 在 I32 里加绕成**负数**，只判上界就放行负偏移，于是在缓冲区**之前**取字节。修前实测不是「某个数读错」：
+  ```
+  /bin/bash: line 21: 3502472 Segmentation fault (core dumped)  ./bin/bshost tests/cases/aiff.bs --run --quiet
+  exit=139
+  ```
+  修死 = 与 wav 同型三条：`off < 0 || off + 8 > n`（循环入口）、`csize < 0 || off + 8 + csize > n`（跳块前）、奇数长度补零那一步照旧。声道两侧上限 `1 <= ch <= HUB_AUDIO_MAX_CH` 一并接上（解码侧拒、编码侧交空切片）。
+- **★注入工具的一条规矩改了**：`inject_aiff.py` 过去只认「哪几格变红」。撤掉循环入口守卫之后，门禁**一格都没印出来** —— 按旧逻辑它会被判成「未变红 ⇒ 这一条不承重」，正好把**最强的证据读反**。现在 `run_gate()` 多出 `'crash'` 档（`returncode != 0` **且零行判线输出**，或超时），期望表里 `CRASH = '!crash'` 是一等登记项，报告区分 `[承重·崩溃]` / `[探测·崩溃]` / `[崩溃未登记]`。一条守卫承的是**命**，不是某个数。
+- **★★一条守卫被量出逻辑冗余（如实登记，不编造地位）**：把跳块前的 `off + 8 + csize > n` 撤掉（`chunk_size_unchecked`，`expect = []`）**全绿**。原因不是判据漏了，是两条守卫**结论相同**：正而不绕的 `csize` 把 `off` 加出缓冲 ⇒ 下一轮循环入口的 `off + 8 > n` 交出同一个 `null`；大到把 I32 加绕的 `csize` 先被同一行的 `csize < 0` 拦下。没有造一张「恰好绕过入口守卫的假 SSND」夹具去给这条守卫挣一个红格 —— 那是在为不改变结果的代码编造证据；它的真实价值是**纵深防御**（入口守卫若被后来的改动挪动，这条还站着）。这一条与 §265 的 `wav.ok.rifflie`（明写的「不判」）互为镜像：**冗余守卫也要有名有姓**。
+- **多声道这一格只能由「不猜」来钉**：IFF/AIFF **没有**声道布局字段，于是 `layout` 恒 `HUB_AUDIO_LAYOUT_UNDECLARED`。正例每张新增一格 `*.lay want=0`（七张），四声道那张编码腿另加 `enc4.live.lay`。这与 wav 侧经典头 `ch>2` 留未声明是**同一条口径的第二次落地**：文件没说布局，本层不替它猜（§262 同族）。
+- **新夹具**：正例 `a16_ch4`（4 声道 × 4 帧、22050，逐声道给互不相同的常数值）由 `aifc` 读回验过；拒档 `r_chmax`（`ch=65`，**SSND 给足完整一帧** ⇒ 挡住它的只可能是那条上限，不留「两个守卫都能挡」的巧合格，§265 同一手法）与 `r_chunkrun`。夹具集 7 正 + 14 拒。
+- **写侧也补了「别人读我产的流读出什么」**：`tests/probe/aiff_enc_dump.bs` 新增 `enc_ch4.aif`，`aiff_enc_ref.py` 用 **aifc** 读回 `ch=4 bps=16 rate=22050 frames=4 form_len=78 comm=18 ssnd=40 vals=16` 并写 `.aref` 金标 ⇒ `ch>2` 的**编码**产物第一次有了外部读手（此前只有解码侧）。
+- **门禁**：`tests/cases/aiff.bs` 207 → **269 格**（`a16_ch4` 全套 18 格、`enc4.*` 17 格、两格明拒、七格 `*.lay`），金标 bless 后逐行核对为「只有新增格」；`inject_aiff.py` 12/12 → **15 条 = 12 承重（含 1 条崩溃）+ 3 声明缺口，不承重 0、未命中 0**；`audio`(76) / `wav`(199) / `video`(71) 回归全绿，基线同步 `pairs=45 diff=0`。
+
+## §267 定时文本 IR `HubSubtitle` 落地：字幕第一次在 Hub 里有位置；★★BS 的「经指针碰视图」只有**三种写法过 JIT**，第四种是**静默空写** —— `--check` 对它一路放行（§261 那一族的第三次复发）；2026-10-28
+
+- **落地面**：`core.bs` 新增 `HUB_SUBTITLE = 121`（媒体段，紧跟 120）并接进 `hub_type_is_valid` / `hub_type_name` 两张表；新文件 `L4-domain/media/hub_subtitle.bs`（490 行：视图 176 字节、cue 记录 24 字节 = `start_us U64@0 / end_us U64@8 / text_off U32@16 / text_len U32@20`、十个具名错误码 `-1..-9`）；新门禁 `tests/cases/subtitle.bs`（**112 格** + 判线格，金标 114 行）。
+- ★**偏离计划一处，而且是有意的**：计划里 `HubSubtitle` 有一格 `cue_count U32 @32`。落笔前停住了 —— `cues.len` 存的**已经是条数**，再补一份「条数」就是同时供两个计数格子，而「谁是真的」除了逐格比对没有人能回答。这是 §225（中心与上限两处各写一遍、漏改的正是色度那三行）、§263（量化公式在 wav 与 aiff 各写一遍、写成两个答案）、§264（时长的第三态）同一族的**第三代形态**：重复定义不是风格问题，它是缺陷的产地。⇒ 取消 `cue_count`，一切读数走 `cues.len`；空出来的 @33..35 留作 `reserved*` 并**逐格验 0**。头注「七、读数」那句「这里**没有**第二个计数格子」就是现场记录。
+- **单位算术是三处，不是一处**：`cues.len` 计**条数**（步长 24）、`text.len` 计**字节**、记录里的 `text_off/text_len` 是**进 `text` 切片的字节**。三处单位不同 ⇒ 必得有三处**独立读数**，门禁据此分腿（构造 27 / 单位+时间轴 20 / 交叠 6 / 明拒 23 / 拒而不动 8 / 多行 14 / 堆上一致 14）。§230/§261 同族：把条数当字节乘、或把字节当条数比，红集当场**分头**落在不同的格上 —— 这正是「不能合并成一道判据」的可证伪版本。`hub_sub_rec` 里那条「先比**条数**再乘步长」的顺序不是洁癖：反过来就是一次越界读的产地。
+- **时间轴口径先说死，再写代码**：取样判**半开区间 `[start, end)`**（四格：前一刻 `999999` 不命中 / 起 `1000000` 命中 / 末刻 `1999999` 命中 / 尾 `2000000` 归下一条）加空档一格；**交叠不判死、取表序第一条**（另配「只有后一条覆盖得到」的时刻一格，证明这不是「永远返回 0」的假绿）。先例是 `hub_video_frame_at_us` 那句「0 延时帧在时间轴上不占位」——**口径不写死，将来把交叠改成「取最后一条」也不会红**。
+- ★★**本轮最贵的一格是编译器给的**（这一条本来会烧掉半天）。BS 的 codegen 只认三种「经指针碰视图」的写法：写用 `(p as V).字段 = 值`（含嵌套 `(p as HubSubtitle).cues.len`）、读用 `(*(p as *V)).字段`、建对象用「本地值视图逐字段填满 ⇒ `hub_calloc` ⇒ `hub_memcpy(堆, 值 as Ptr, SIZE)`」。实测**过了 `--check`、到 libtcc 才失败**的有三种：`(*s).字段 = 值`（`struct or union expected`）、把 `(*(p as *V)).成员` 直接交给按值收结构的参数如 `slice_free((*s).text)`（`cannot convert 'struct HubSlice' to 'struct HubSlice *'`）、前缀 `!` 取反。**而最坏的是第四种：`(q as V).字段 = 值`，其中 `q` 本身已经是值视图 —— 不报错、不崩、也不写，是一次彻底静默的空写。** 它就是 §260 那六条「改了个拷贝」的红在**编译器层级**的版本，也是 §261「`--check` 干净 ≠ 文件可用」的**第三次复发**。本轮的处置：形状表写进 `hub_subtitle.bs` 的「三之二」头注，下一个人不必再靠崩一次来重新发现；API 一律**只开 Ptr 出入口**，于是「append 改了个拷贝」被限制成只有一步可能走错（改完忘写堆），而那一步恰好是门禁 ⑦ 腿能验的。
+- **一条由读代码量出、没有红格兜着的缺陷**（如实分档）：`hub_subtitle_new` 里 `cues` 分配成功而 `text` 失败的那条出口原本直接 `return null`，把已分配的那块留在原地 —— 而隔壁 `hub_calloc` 失败那条出口**反倒**写了两条 `slice_free`。已补成对称释放。本仓门禁不测内存占用，所以这一条**没有**对应红格；记在这里，免得它被后人读成「有判据兜着」。
+- **真值的来源全部与实现无关**：UTF-8 的五种坏形状（过长编码 `C0 80`、截断 `E0 A0`、代理位 `ED A0 80`、裸续字节 `80`、≥ `F8`）与三种好形状（2/3/4 字节码点各计**一个码点**）都由门禁**自己拼字节**（`bytes3` 逐格写）给出，不调用被测文件的任何解码函数 —— §260 那条纪律（真值由被测代码给，实现和判据就一起错）在文本层的落地。NUL 与 CR 单列 `-9`：它们是**行结构字节**，编解码器在切行时就该消费掉，进到 IR 里就是上游漏了。
+- **没有外部裁判这一档如实记账**：本机没有任何 SRT/VTT 解析器可对照 ⇒ 本层只判「不需要裁判就能定为真」的那一类（算术、边界、被说死两次口径），语义正确性归 srt/vtt 两支 codec 加 `ref_subtitle.py` 那份**自建参照实现**（缺口 `T-SUB-JUDGE`）。金标里也**不印字幕原文**，只印字节数 / 码点数 / 逐格整数 —— `tests/utf8_out.sh` 会拒非 UTF-8 字节，而坏编码正是本案要收的输入。
+- **回归**：`subtitle` 新案 112 格 ALL OK（金标 bless 两次逐字节相同，含补漏那一处改动之后）；`audio`(76) / `wav`(199) / `aiff`(269) / `video` 三案全绿；`scan.sh` files=202 `total_errors=0`；`utf8_out.sh` 金标 **229 份**非法 0 份；`name_uniq.sh` files=618 `dup_pairs=0`。
+
+## §268 `HubVideo` 的音轨参数与字幕轨：尺寸只动一次；★★**按值实参落不落回调用方，取决于调用方交的是什么** —— 同一个函数体三种结局，没有一种会报错；2026-10-28
+
+- **落地面**（`L4-domain/media/hub_video.bs` 712 行）：`audio_start_us` 由 `U32 @232` 升 **`U64 @232`**（本轮唯一的既有字段宽度变更），新增 `audio_rate U32@240` / `audio_layout U32@244` / `audio_channels U8@248` / `sub_format U8@60` / `subs HubSlice@256`（cue 表，elem_size=24，len/cap 计**条数**）/ `sub_text HubSlice@312`（UTF-8，计**字节**）⇒ `HUB_VIDEO_SIZE` 236 → **368**。计划里写的「约 376」是按字段数量估的，落笔按实际偏移算出来是 368（`reserved*` 少占 8 字节）—— 估的是尺寸，钉的是「一次改到位」：`video.size` 一格就是这件事的守门人。
+- **★为什么非要 U64**：`U32` µs 的上限是 4294.97 秒 ≈ 71.6 分钟，而一部长片的第一行字幕就可能落在那之后。留 `U32` 的实际后果是「音轨被静默截到 71 分钟处」——**没有任何一格会替它红**。换成 U64 之后「表达不出来」这件事在构造那一刻就明拒（`attach_audio` 里换算溢出全部走 `-3/-5`）。承重证据在 §270：时刻 5,000,000,000 µs 上取样。
+- **只留一个写入者**：`hub_video_attach_audio(vp: Ptr, start_us, a: HubAudio) -> I32` 拷样本区 + **逐格镜像** `sample_rate / channels / layout / start_us`。计划里那条「每格一条判据『取自 HubAudio，不是 codec 现算』」落成了 `video.attach.{rate,ch,layout,start,step}` 五格 —— 别名视图 `hub_video_audio(v)` 的 `frame_count` 是**从字节数除出来的**（`video.attach.step rc=24`、`av.back6.frames`），不是谁记过的第三条计数。
+- **既有的 `hub_video_set_audio` 降级为字节级原语**：它按值收、只写 `audio` 与 `audio_start_us`，并把三条音轨参数**清零（=未声明）**。这不是缺陷，是它唯一的诚实说法——它从签名里不知道有几个声道，替它填「44100 / 立体声」就是把猜测写成事实（§262 `loop_count`、§264 `layout` 同族）。这条不对称各配一格：`attach` 保参数（`video.attach.rate rc=48000`）/ `set_audio` 不保参数（`video.setaudio.params.layout rc=0`）。
+- ★★**本轮第二贵的一格是「按值实参」给的**。同一个函数体，三种结局：
+  - `poke(v, n)`，`v` 是**局部变量** ⇒ 写进去了（函数拿到的是那 slots 的地址）；
+  - `poke(make(), n)`，实参是**临时值** ⇒ 写进一个谁也不指的拷贝，**静默丢失**；
+  - `let cp: HubVideo = (*(hp as *HubVideo))` 再 `poke(cp, n)` ⇒ **堆对象不动**。
+  三种都不报错、不过 `--check`（§261 那一族的第二次复发，也是 §267 那条「静默空写」的同族）。处置：`attach_audio` / `attach_subtitle` 这类**必须落到对象上**的写入者一律**只开 Ptr 出入口**，写形用 `(vp as HubVideo).字段 = 值` —— 这样唯一的失败方式是「交进来的指针不是堆对象」，而那在门禁里是一格具体读数（`video.attach.foreign rc=-2`）。既有的按值写入者留着，但配了三格把这条不对称量出来：`video.setshadow.{rc,hit,lost}`（`rc=0` 却 `lost=0` —— 「返回 0」不等于「你那份改了」）。
+- **错误码分档，不合并**：`-1` 没有画布 / `-2` 交错了对象 / `-3` 声道数、帧数、样本区装不下、换算溢出 / `-4` 布局位数 ≠ 声道数 / `-5` 超出 `HUB_VIDEO_AUDIO_MAX` / `-6` 说要 need 字节却拿不出缓冲区。`-2` 必须在 `frame_count == 0` 之前判：把两者合并成一个 `-1`，「你交错了对象」和「这颗对象还没画布」在调用方那里就长成同一个数了。拒而不动也各有一格（`video.attach.reject.{len,rate}` —— 被拒的挂载不许把已有音轨 free 掉或改短）。
+- **空轨与空表是正当状态**：`need == 0`（一个样本也没有的轨）`slice_create` 交回 `data == null`，那是**合法切片**不是失败 —— 「音轨为空但采样率与布局说了话」与「没有音轨」不同一格；`attach_subtitle` 的 `cues == 0` 同口径。反例照旧明拒（`hub_subtitle_new(fmt, 0, 0)` 交回 null，因为那是 `calloc(0)`）。
+- **别名视图的两条警告照 `hub_video_frame` 的原样写进头注**：`hub_video_audio(v)` / `hub_video_subtitle(v)` 的 `data` 指进视频地基，对它调用 `hub_audio_free` / `hub_subtitle_free` / `slice_free` 等于释放对象自己的地基。拷贝语义那一腿由「释放**源的**样本区之后，视频那份读数一格不变」钉（`av.copy.{s0,s3c2}`，§270）。
+- **时间轴算术归一处**：`hub_video_audio_frame_at` 折帧号全在 I64（`rel × rate` 在 I32 里 **48 秒**就绕回：48 × 44100 × 1000 = 2.1e9 > 2^31），步长 `channels × 4`，末帧钳位；`hub_video_subtitle_at` **委托** `hub_subtitle_active_at` —— 半开区间 `[start, end)` 这条口径的**唯一持有者在 IR 层**，视频这一侧不许再写一遍。
+- **门禁/回归**：`video` 案从 §266 记录的 71 格涨到 **204 格**（音轨参数、字幕挂载、拒而不动、堆往返一致性四腿）；金标 bless 后逐行核对为「只有新增格 + `video.size` 一行」；`tests/data/hub_video_inject_base.bs` 同步 `diff=0`，`inject_video_ximg.py` / `inject_anim_gif.py` 的每条 `old` 逐条对新书本重验（改尺寸最贵代价的就是这两件工具的锚点）。
+
+## §269 定时文本两支 codec：`timed_text.bs`（共用语法层）+ `srt.bs` / `vtt.bs`；★两支同时在场量出的第一件事，是**同一段字节在两家门口的两种命运**；2026-10-28
+
+- **落地面**：`L4-domain/codec/video/timed_text.bs` 397 行（共用层：三种换行归一、BOM、空行分块、块分类、时序行与时间戳解析、内联标记明拒、写出侧唯一一把尺）+ `srt.bs` 313 行 + `vtt.bs` 324 行。两支都提供 `srt_codec()` / `vtt_codec()` 交给 `codec_register`，与 png/jpeg/apng 同一挂法（注册表本体不列名单，见 `codec_registry.bs` 的头注）。
+- **为什么两支一起写**：只对着 SRT 过拟合的风险无法用「我自认为看懂了 VTT」来排除。于是**分隔符各只认自家的**：`00:00:01,000 --> 00:00:02,000` 在 VTT 门口是 `TT_E_FSEP`，`00:00:01.000` 在 SRT 门口也是 `TT_E_FSEP` —— 这两格（`tt.srt.*` / `tt.vtt.*`）是「语法层参数化对了」的直接证据：把 `sep` 传反，红的是对面那一族的六格与五格，而不是全都变绿或全都变红。
+- **`&` 的两家口径**（`tt.plain`）：VTT 连 `&` 一起拒，因为字符实体（`&amp;` / `&nbsp;`）要先解码才是文本本体，而那张表同样「今天没有裁判」；SRT 没有实体语义 ⇒ `A & B` 是合法文本。**同一份字节、一读一拒**，这一格钉的是两支**不同**的口径，不是「实现不一致」。
+- **内联标记一律明拒，且不去辨认它是不是真标签**：判据就是「文本里出现 `<`」。辨认需要一套标签文法，而这套文法今天没有裁判（本机没有任何字幕解析器可比），于是「像标签的拒、不像的留下」会把同一份内容读成两种结果。代价（`a < b` 这种写法也被拒）如实记在 `T-SUB-STYLE` 里，不留一个「今天没有写入点」的样式字段。
+- **块分类只看首行的字节前缀，不看内容**（`tt.kind` 六格）：`NOTE` 之后可以是任意文本（照跳），`STYLE` / `REGION` / `X-TIMESTAMP-MAP` 明拒。★这里本轮补了两格才让它**承重**（§271 量出的盲区）：`vtt.reject.stylenext` / `vtt.reject.regionnext` —— 样式行**下一行直接是时序行**的那种写法，原来的夹具都是「样式行后面还跟着空行」，于是撤掉分类守卫也读不红。
+- **VTT 头部：紧接 `WEBVTT` 的那一行必须是空行**（或文件到此为止）。规范里头部块到第一个空行为止，中间可以有 `Kind:` / `Language:` 这类元数据 —— 本层没有格子承接它们，所以**不**「只取第一行、其余当不存在」：把「头部只有一行」写成判据，多余那行当场明拒（`vtt.hdr.*` 11 格）。同样，`WEBVTT` 必须是**整行相等**而不是前缀（`vtt.hdr.prefix.*`）。
+- **SRT 的序号行：有则必须对得上，没则照收**。十进制、纯数字、≤ 10 位（这一条上限是为了「值一定装得进 I64」，再长就是 `TT_E_DIGIT` 而不是截断）、且与 cue 序一致；不一致明拒 —— 猜它想表达什么是猜不得的（`srt.mk.*` 五格）。
+- **时间戳算术的全部否定分支**：组数 1..3、每组 1..2 位（`allow_short` 只在 VTT 的 `MM:SS.mmm` 那一家开）、分与秒 `< 60`、毫秒分隔符之后**恰好三位**、总毫秒 ≤ `TT_TS_MAX_MS`、µs = ms × 1000 精确换算。`tt.arrow` 七格钉形状：`-->` 是**连字符连字符大于号**，多一个空格、少一个空格、写成 `-- >` 或 `->` 都是找不到（`TT_E_ARROW`），替文件容错就是猜它想要什么。
+- **编码侧：一趟算长、一趟写字节，长度公式只有一处**（`srt_row_len` + `hub_subtitle_cue_text_len` 两趟共用）⇒ 「写出来的字节数」与「算出来的容量」必然相等，门禁里 `est == 实际写入` 那一格钉的就是这件事。`srt_measure` 是**上界过估**（安全方向：过估不红，写越界才红）。µs 折 ms 是**下取整**，于是亚毫秒的 cue 在 SRT/VTT 里表达不出来 ⇒ 编码侧另有一格钉「折完 `end <= start` 就交空切片」，**不产自家解码器读不回来的字节**。
+- **往返与规范形**：`srt.enc` 11 / `vtt.enc` 16 格是**逐字节**对照 canonical 夹具（含 CRLF→LF、BOM 剥离、序号补齐这类「规范化之后再写」），`srt.rt` 6 / `vtt.rt` 7 格是活体 `decode(encode(x)) ≡ x` 的逐格读数。
+- **裁判分档（如实）**：本机没有任何 SRT/VTT 解析器 ⇒ 这两支是**自建参照实现**档，缺口 `T-SUB-JUDGE`。真值的独立性靠的是「共用层与 codec 各陈述一遍」：`tt.line` 11 格 / `tt.arrow` 7 格 / `tt.w` 7 格这些**直接问共用层**的格子期望值都是手推的字节位置，不是从被测代码的输出抄的。金标里**不印字幕原文**，只印字节数 / 码点数 / 逐格整数（`utf8_out.sh` 会拒非 UTF-8 字节，而坏编码正是本案要收的输入）。
+- **★偏离计划一处，如实记**：计划里的 `make_subtitle_fixtures.py` + `ref_subtitle.py`（手搭夹具 + 另一个独立裸解析器）**没有建**。理由不是省事：门禁的输入都是 `.bs` 里的**内联字面量**，可逐格审读且没有二进制夹具要同步；而建 `ref_subtitle.py` 会得到一份「把 `timed_text.bs` 翻译成 python」的东西 —— 它共享同一个误解（比如箭头形状、毫秒位数），于是两边一起错、交叉验证是假的（§260 那条纪律：真值由被测代码给，实现和判据就一起错）。代价如实记下：语义层少一份第二实现，这件事由 `T-SUB-JUDGE` 看住，不由「我们有个 python 参照」看住。
+- **门禁**：`tests/cases/srt.bs` **150 格**（金标 152 行）/ `tests/cases/vtt.bs` **156 格**（金标 158 行），两支都含 `tt.*` 共用层腿；`subtitle` 案 135 格同期不变。
+
+## §270 跨模块协同门禁 `av_sync`：一帧画面 + 一条 5.1 音轨 + 一条字幕轨挂在**同一颗** `HubVideo` 上按播放时刻同时取样；★像素那本账是**自洽档**，这句话写进头注、金标与缺口名；2026-10-28
+
+- **落地面**：`tests/cases/av_sync.bs` 680 行、**185 格**（金标 191 行，含四条只记数不判断的取证行）。三腿：`leg_sync`（三把尺在同一个 t 上）/ `leg_big`（U64 承重）/ `leg_burn`（把当时那条 cue 烧进像素）。材料**全是真的**：`vg_4f_64x64.gif` 走 `agif_decode` 拿四帧、`w16_ch6`（经典头，布局未声明）与 `w_ext6`（EXTENSIBLE，`0x3F`）走 `wav_decode`、字幕走内联 SRT 三条 cue（第二条两行，专门覆盖「跨帧 / 末点 / 多行」）。
+- **时间基由本门禁自己设定**：`load_video(d0..d3)` 用 `hub_video_set_delay` 显式写 1e6 / 2e6 / 5e5 / 1e5 ⇒ 累计边界 1,000,000 / 3,000,000 / 3,500,000 / 3,600,000。★这里**不**去「再验一遍 GIF 的 delay 换算」—— 那是 §225/§263 那一族（同一件事实两处陈述）的入口，`anim_gif` 案已经钉过它自己的换算；本案要的是「三条尺在同一时刻各自说话」。
+- **三把尺的联合读数**（`av.j1..j5`）：`t=1,500,000` 是「第 1 帧、cue0 的**末点**取不到、音轨第 0 个样本帧」；`t=1,499,999` 是「同一帧、cue0 还在、音轨还没开始」；`t=1,500,021` 落样本帧 1（就近：1.008 → 1）而 cue 空档；`t=3,000,000` 帧 2 且样本钳在末帧 3。逐声道真值来自 python `wave` 亲手写进夹具的那 16-bit 整数（`av.s.f0.c0 rc=32767` 等），本仓只是读回来 —— 这一族格子的尺是**外部读手**，不是自家算术。
+- **★LFE 那一格同时钉两件事**：`av.s.lfe.name`（`hub_audio_layout_bit(0x3F, 3) == 3`）与 `av.s.lfe.mask`（`HUB_AUD_CH_LFE == 8`）—— 写成「位号 = 掩码值」的人会把第二格填成 3，而 5.1 的第 4 列恰好是 LFE，于是**只有列序真的错时才会红**。这一对是「列序 = 掩码位号升序」的可证伪版本。
+- **U64 承重腿**：每帧 2,000,000,000 µs × 4 帧 ⇒ 总时长 8e9 µs（单格 U32 装得下帧时长、装不下总长）。`av.big.wrap` 钉「不是绕回后的 3,705,032,704」；音轨挂在 5,000,000,000 µs（> U32 上限）上取样。★`av.big.i64` 是**类型伪装不出来的那个数**：`rel = 100,000,000 µs`（时刻 5.1e9）时 `1e8 × 48000 = 4.8e9` 在 I32 里绕回 505,032,704 ⇒ 除出 **505** —— 一个落在区间内、看上去完全合理的错帧号。这一格是 §268 那句「48 秒就绕」的现场证据。
+- **拷贝语义腿**：`slice_free(a51.samples)` 之后视频那份读数一格不变（`av.copy.s0 / s3c2`），`hub_subtitle_free(sub)` 之后条数还是 3 —— 这两格合起来排掉「attach 只是把源指针存下来」。
+- **烧录腿的四条判据**（走现成字体链：`hub_ttf_load` 真 TTF → `hub_font_render_create` → `hub_font_bake_text` → `hub_font_draw_text`，不新造轮子）：① 有 cue 与无 cue 两幅**不同**（`av.burn.diff` 比的是这两幅本身，不比「与谁相同」）；② 同序重放**逐字节相同**（`av.burn.deterministic` —— 不许拿上一幅的像素当底）；③ **墨不越字幕带**（`av.burn.clip.y` 把带外 0..31 行与 pristine 逐字节比，取证行给包围盒）；④ 空 cue 表落**零格墨**（`burn_at` 在 `idx < 0` 时一句都不画并回 0 —— 这一句是负控制的本体：把 -1 当索引用就会画出 cue 0 的字）。所有绘制都发生在 `frame_copy` 的副本上，最后一格 `av.burn.face.untouched` 钉「视频自己的像素面一格没动」（`hub_video_frame` 的别名视图直接画会改像素面，头注那句话在这里有判据）。
+- ★**金标分档，三处都写**：像素这本账的尺是**自家光栅化器** ⇒ 金标是**自洽档**（确定性 + 包围盒 + 带内带外），不是裁判档。裁判问题记名 `T-SUB-RENDER-JUDGE`（`blocked=1`：本机没有可比对的字幕烧录器）。同理多行**不做折行**、只按 `\n` 分行下移基线（`T-SUB-LAYOUT`），带宽超出由 clip 挡住。
+- **本轮为它补的三处产地**（都是 §271 那轮注入量出来的盲区，不是「想到就加」）：`av.sf.edge / edge2 / next` 三格钉末帧钳位的**等号**（`f == last` 只在 rel=73..93 µs 这一小段出现，其他时刻两种写法同解）；`av.burn.hug.*` 四格钉**行方向**的裁剪（带底就是画布底 ⇒ 下沿与「不出画布」同义，只有把基线压到贴带顶才量得出 `cy0`）；`av.att.liar.*` + `av.wr.len` 钉「挂载不许只信交件自述的帧数」（本仓没有 `samples.len > need` 的自然产地，于是这一族只在反方向成立）。
+- **回归**：`av_sync` 185 格 ALL OK；金标 bless 逐行核对为**纯新增**（`diff '^<'` 计数 0）；`video` / `subtitle` / `srt` / `vtt` / `audio` / `wav` / `aiff` 同期全绿。
+
+## §271 本轮反向注入收口：五个工具 95 条，★**门禁自己脆** 是这一族「一格都没印」的真正成因 —— 修的是读手，不是判据；2026-10-28
+
+- **账面（每条都是 `--probe` 先量、再落期望集、最后不带 `--probe` 出结论，`bad=0 / nomatch=0`）**：
+  | 工具 | 条数 | 承重 | 声明缺口 `[]` | 含崩溃登记 |
+  |---|---|---|---|---|
+  | `inject_wav.py`（新） | 17 | 12 | 5 | 1 |
+  | `inject_subtitle.py`（新） | 15 | 15 | 0 | 0 |
+  | `inject_hub_audio.py`（新） | 18 | 17 | 1 | 0 |
+  | `inject_timed_text.py`（新，三支源件 × 两支门禁） | 28 | 26 | 2 | 0 |
+  | `inject_av_sync.py`（新，四支源件） | 17 | 15 | 2 | 0 |
+  | 合计 | **95** | **85** | **10** | 1 |
+  改过 IR 的基线件全部 `cmp` 逐字节同步；受 IR 尺寸/字段变更影响的既有工具（`inject_video_ximg.py`、`inject_anim_gif.py`、`inject_aiff.py`、`inject_gap_todo.py`）在 §273 的收口验证里逐条重跑。
+- ★★**「一格都没印出来」这一族，本轮查清了它的产地在门禁自己**：撤掉一道守卫之后，红集常常是空 —— 不是判据不承重，是进程**当场段错误**。`bshost` 的输出在管道里是全缓冲的，于是崩一次就把已经算好的几十格**一起带走**，报告上表现为「这一条不承重」，正好把最强的证据读反（§266 只把崩溃登记成一等证据形式，这一节回答「为什么会崩」）。两件事分开做：
+  - **定位**：`stdbuf -oL -eL ./bin/bshost <案> --run` 强制行缓冲 ⇒ 最后印出的那一格就是死在它前面的那一格。
+  - **加固读手**（★不是加固判据）：`audio` 案的 `s16_of` / `f32_bits` / `byte_of` / `aud_of` 与 `srt`/`vtt` 案的 `eqbytes`（空切片的 `data == null` 交回 `-2` 而不是去读地址 0）。加固之后 `empty_layout_ignores_param` 从「无输出」变成 **33 格**、`popcount_shifts_two_bits` **29 格**、`byte_count_drops_f32_width` **23 格**、`sample_len_never_written` **20 格**；`line_crlf_lf_left_behind` **14 格**、`srt_sep_becomes_dot` **50 格**、`srt_index_check_off_by_one` **47 格**、`vtt_sep_becomes_comma` **68 格**。
+  - **加固必须自证不改判据**：`audio`(85) / `srt` / `vtt` 三案加固后的**干净金标逐字节不变**（守卫只改「坏路径能不能被打印」，不改任何一条读数）。这一句不写，加固就成了「把红藏起来」的手法。
+- **0 红分三种成因，处置各不相同（这才是这一节有用的部分）**：
+  - ① **夹具盲区 ⇒ 补格**，共 12 格：`tt.arrow.onedash` / `tt.arrow.outofwindow`（撤掉「箭头中间那个字节」和「窗口右界」都不红，因为原来的箭头夹具只在「整行扫描」上落红）、`vtt.reject.stylenext` / `vtt.reject.regionnext`（原夹具都是「块标记后面还有一行文本」，撤掉分类守卫读不红）、`vtt.hdr.kindtight`（头部元数据紧接时序行）、`av.sf.{edge,edge2,next}`（钳位等号）、`av.burn.hug.{clip,inked,inband,touched}`（行裁剪，见 §270）、`av.att.liar.*` 一族。
+  - ② **可证等价或被别道守卫吸收 ⇒ 登记 `[]` 并逐条写清理由**，共 10 条。三例：`downmix_accepts_undeclared`（`mask == UNDECLARED(0)` 一定过不了下一条 `channels(mask) != channels` 的 popcount ⇒ 撤掉「未声明就拒」这道前置判据不改变任何输出，这是**冗余守卫**）；`srt_measure_drops_line_lf`（第一趟是**上界过估**，少算 CRLF 的那一格仍被下一行的字节预算兜住）；`srt_empty_text_block_allowed`（codec 放行了空文本块，IR 的 `HUB_SUB_E_EMPTY_TEXT` 在 append 那一步兜住 —— 防线在**下一层**，不是没有防线）。这一族的反面教材是 §266 那句：不为了让它承重去造一张恰好绕过另一道守卫的假夹具。
+  - ③ **没有产地 ⇒ 记名而不伪造**。`attach_audio_copy_uses_self_len`：仓库里每个 `HubAudio` 的 `samples.len` 都恰好等于算出来的 `frames×ch×4`（codec、三个 ctor、`wrap_buffer` 全按 need 记账），而 `need > len` 那一半早被拒 ⇒ 唯一够得着的差异方向是往小缓冲区里**越界写**，本宿主不 trap、打不出格子。`draw_atlas_bounds_unchecked`：draw 读的图集记录只来自自家 baker，baker 在登记前就量过放不放得下 ⇒ `x0+gw>aw` 恒假，要让它可判只能伪造自家内部结构。
+- ★**工具纪律改了两条**：
+  - `tests/inject_base_sync.sh` 现在按**后缀**配对第二/三/四件（`GATE2`/`GBASE2`、`SRC3`/`BASE3`…）。此前它只校验 `SRC|BASE` 主件 ⇒ 多源件工具（hub_audio 三支、timed_text 三支、av_sync 四支）一直是**基线同步的盲区**：改了别的源件而基件没同步，工具照样起跑、结论照样「干净」。本轮新建的四个工具里三个是多源件，这条不补就等于没校。
+  - 多门禁合并红集（`inject_timed_text.py` 同时跑 `srt` 与 `vtt`）的安全前提是 **tag 前缀不撞**：两支 codec 各自的格是 `srt.` / `vtt.`，共用层的格是 `tt.`。共用层的注入在两支门禁都留痕，正是「语法层参数化对了」的证据形状 —— 只在一家红，就说明它其实没共用。
+- ★**两条工具自己会伤到自己的坑（都是本轮现场）**：
+  - 批量改写期望集的脚本必须**按偏移从后往前**落地，并在落地前断言目标区间确实是那个列表字面量。本轮按名字顺序应用 27 处替换，后面的偏移全部被前面的插入挪掉，把列表插进了别的字符串里，`inject_timed_text.py` 直接被改花 —— 只能整件重写，之后每步都 `ast.parse` 验语法。
+  - **注入工具跑到一半时，不许编辑它登记在 `PAIRS` 里的任何文件**。工具收尾会用它起跑时快照的内容覆盖回去：本轮两处 `§266 → §271` 的引用编号改在 `tests/cases/av_sync.bs` 里，被运行中的工具静默 revert，只有 `cmp` 基线与书本不一致时才现形。凡是并发改动都要在工具收尾后重放并 `cmp` 复验。
+- **TO_UNITS 变化（逐案核对，不是估的）**：`audio` 85（加固未加格）、`wav` 199、`aiff` 269、`subtitle` 135、`srt` 148 → **150**、`vtt` 153 → **156**、`video` 204、`av_sync` 167 → **185**；`gap_todo` 随缺口条目重 bless（见 §272）。★门禁金标的 bless 全部逐行核对为**纯新增**（`diff | grep -c '^<'` == 0），`utf8_out.sh` 复检通过 —— **只有 `gap_todo` 不适用这条**：它是账本不是判据，有意改写条目文本必然产生删除行，判据换成「每一处删除都能指到本轮那几条被改写的条目」，见 §272。
+
+
+## §272 缺口账本跟上这一轮：收口两条、改口一条、新立五条；★账本型门禁的 bless **不该**是纯新增；2026-10-28
+
+- **动的是什么**：`plans/gap_todo.bs` 的缺口总数 **41 → 46**（金标 218 → 245 行）。本轮（§263–§271）落地的东西在账本上有两个方向 —— 该收口的收口（**T-AUD-Q1**、**T-VID-AUDIO**），落地之后**新暴露的缺口**要当场立名（一条音频 + 四条字幕），否则「做了」这一半会被读成「做完了」。
+  - **T-AUD-Q1 收口**：按它自己 `want` 里定的顺序做完了（先换整数判据、量出 10 格红，再改量化并收成 `hub_audio_q16` 一处）。★收口文本里保留的不是「已修复」，是那条**顺序**与「容差判据不承重」这个成因 —— 下一轮要防的是同一个形状，不是同一个 bug。
+  - **T-VID-AUDIO 改口**：§262 那次收口只做到「有槽位」，本轮 §268 补的是「说得清怎么播」：`audio_start_us` 升 U64、加 `audio_rate/channels/layout`、加字幕轨两条切片 ⇒ 尺寸 236→**368**。它的 `est_note` 里留下一句做法层面的话：**结构性字段攒齐了再动一次**（参数与字幕轨合在同一次改写里），比每补一格 bless 一遍金标安全。
+  - **T-VID-CONTAINER 的 blocked 换了理由但保持 blocked=1**：原来挡它的是「IR 没有音轨」（已被 §268 解掉），现在挡它的是 **T-VID-INTER**（没有真码流就没有可验的东西）。★这条是「前置条件被自己解掉之后，要重新问一次还挡不挡」的现场 —— 不重新问，账本会留在一条已经不成立的依赖上，而 `blocked` 那一节的读数就开始骗人。
+- **新立五条（域名与严重度都是实测从金标列出来的，不是猜的）**：
+  | 条目 | 域 / 档 | blocked | 一句话 |
+  |---|---|---|---|
+  | `T-AUD-EXT-JUDGE` | 音频 / WEAK | **1** | 读侧收 `0xFFFE`、写侧只写经典头：**不对称是选择**，因为本机没有任何读手读得动 extensible |
+  | `T-SUB-JUDGE` | 视频 / WEAK | 0 | SRT/VTT 两支没有外部裁判（`ffprobe` 不存在、`import webvtt` / `pysrt` 全 `ModuleNotFoundError`）⇒ 判据是「两层各自陈述 + 手推真值」档 |
+  | `T-SUB-STYLE` | 视频 / NICE | 0 | 样式/定位/实体一律明拒，且**不去辨认是不是真标签** ⇒ 代价（含 `<` 的普通文本被拒）要有名字 |
+  | `T-SUB-LAYOUT` | 视频 / NICE | 0 | 只按 `\n` 分行、**不折行**：长句被 clip 切掉，而现有四条像素判据**看不见这件事** |
+  | `T-SUB-RENDER-JUDGE` | 视频 / WEAK | **1** | 烧进像素那本账是**自洽档**：确定性 + 包围盒 + 带内带外可证，绝对位置不可证 |
+  四条字幕全挂 `DOM_VIDEO` ⇒ **不动枚举、不动域循环上界**（`inject_gap_todo.py` 的 `dom-loop-truncate` 那条注入的 `old` 就写死了 `when dom > DOM_TOOL:` —— 加一个域要同时改枚举、改上界、改这条注入，本轮刻意不走那条路）。
+- **★账本型门禁的 bless 判据与判据型不同，这句话是这一节的正题**：`gap_todo` 的 bless diff **有 15 行删除**，而按 §262 那条「bless 必须逐行核对为纯新增」的规矩它会被判坏。两者不冲突：**门禁金标的「删除」意味着回归，账本金标的「删除」意味着改写** —— 同一份 diff 在两个地方读的是两件事。于是账本这一侧的核对判据是「**每一处删除都能指到本轮有意改写的那几条条目**」，实测这 15 行恰好是 `1`（总数行）+ T-VID-AUDIO `5` + T-VID-CONTAINER `4` + T-AUD-Q1 `5`，没有一行落在没动过的条目上。
+- **注入跟着账本走（16 → 21 条，21/21 全过，首轮即过）**：`tests/tools/inject_gap_todo.py` 的三处清单全部按新金标重列 —— `NICE_KEYS` 12 → **14**（字幕两条落 NICE 档）、`IMG_REN_KEYS` 22 → **27**（五域全量）、并新加**五条落在新条目身上的注入**：`sub-judge-probe-edit`（probe）、`sub-style-want-edit`（want）、`sub-layout-done_by-edit`（done_by）、`aud-ext-est_note-edit`（est_note）、`sub-render-blocked-off`（blocked 位）。
+  - ★为什么结构注入（砍严重度档 / 砍域上界）**不能代替**这五条：那两条红的是**整档 / 整域**，它们证明不了「这一条的这五个字段各读各的」。§205 立这条规矩时读的是「新域在网内只是推定」，这一轮同一个规矩落在**新条目**上 —— 推定的对象会变，规矩不变。
+  - `sub-render-blocked-off` 与既有 `blocked-flag` 是**一对**：一个把 blocked=0 置成 1（渲染域、列表前段），一个把 1 撤成 0（视频域、列表尾段）。两条的红集都**只有 `BLOCKED`**、都不含条目本身 ⇒ 末节那一节是逐条目读自己的位，四个方向都只有一个键动。
+  - `sub-style-want-edit` 改的是内容里的一个数（「三件事」→「两件事」）而不是追加一个占位字符 —— `want` 这一格最容易被写成「已达成」而 `probe` 还说没做（§95.1 那一读的正主），注入要落在**它真的会说谎**的那种改法上。
+- **基线与同步**：`plans/gap_todo.bs` → `tests/data/gap_todo_inject_base.bs` 逐字节 `cmp` 相同；注入工具收尾自动 `restore()` 并复验「还原后 0 红」；跑完再次 `cmp` 与「重跑门禁输出与金标 `cmp` 相同」双检（本轮两处文本改在 §271 的引用编号上，重跑一次确认没有并发编辑被 revert 的坑）。
+- **★补一条**账本自己查出来的账**：写这一节时按「代码里引用的缺口名必须存在于账本」扫了一遍，发现 **§264 那句「并立缺口 T-COMP-LIT6DIG」是空头支票** —— 名字写在 `bug.md` 与 `L4-domain/media/hub_audio.bs:339` 的注释里，而 `plans/gap_todo.bs` **从来没有这一条**。★这类缺陷没有任何门禁在看：`gap_todo` 案判的是「账本自己印出什么」，不判「别人引的缺口名在不在账本里」；而引用它的地方（一句「为什么这里写 0.703125 而不是 0.7071…」的头注）恰恰是**最需要那格账本存在**的地方 —— 后来人顺着注释去找缺口，找不到，就会认为那句话是凭空杜撰。已补 **T-COMP-LIT6DIG**（`DOM_TOOL` / `SEV_FAKE` / `EST_M`）⇒ **缺口总数 46 → 47**（金标 245 → 250 行），注入跟着加一条 `comp-lit-gap-edit`（改的是它 `gap` 里那个**实测位数**，不是措辞）⇒ **22 条全过**。
+  - 补条目时顺手把这条缺陷的**出路**量全了：`gen_literal` 的 TOK_FLOAT 分支里，**带 `f` 后缀**的字面量走的是「按 lexeme 原样吐出」那一支 ⇒ `/tmp/lit7.bs` 实测 `0.7071067811865475244f` 交出**精确的 1060439283**，同一串数字不带后缀交出 1060439287。也就是说 `hub_shape.bs` 的 `SHAPE_PI` 那三处**各加一个字母**就修好，不动编译器 —— 这条绕法此前只存在于代码形状里，没被量过也没被写下来。
+  - ★同一处代码在**两套编译器里各写一遍**（`bootcompiler/compiler.c` 的 `gen_literal` 与 `L4-domain/compiler/codegencore.bs:580` 的 T_FLOAT 分支，逐行同形）⇒ 真修必须两边同改，否则 C↔BS 交叉门红。这一句是「差分自举」这套结构**自己的代价**：两份实现互相验证的地方，也正是两份实现**一起错**的地方 —— 与 §225/§263 的「重复定义是缺陷的产地」同一句读法，只是这次的「定义」是编译器本身。
+- **顺带清掉的三处引用编号**：`L4-domain/codec/audio/wav.bs` 两条（EXTENSIBLE 与 blockalign 校验都写在 §265 里，原先都标 §263）与 `hub_audio.bs` 一条（字面量根因在 §264）。三处都是**注释文本**，改完 `hub_audio_inject_base.bs` / `wav_inject_base.bs` 逐字节重同步，`audio` 案的金标 `cmp` **逐字节不变**（⇒ 这一族引用修改不会污染任何判据），四个共用 `hub_audio.bs` 的注入工具（`inject_aiff` / `inject_wav` / `inject_hub_audio` / `inject_av_sync`）在 §273 的收口验证里重跑确认锚点仍各自唯一命中。
+
+## §273 收口验证：全量 `PASS=232 FAIL=0`、十道门**第一次 10/10**、九支注入 154 条零「不承重」；★★补记一次**账本里从来没有的转绿**（`lexer_cross`）与一整轮**没有条目的新增门禁**（`tests/cases/long_string.bs`）；2026-10-28
+
+- **全量离线门禁**：`bash tests/run.sh` → `PASS=232 FAIL=0`、`SKIPPED=33（探针/活服务 33，欠金标 0）`、退出码 0。件数账：`tests/cases/` **239** + `tests/L1|L2|L3` **25** + `plans/` **1** = **265 件**，其中 **232 在跑**（206 案 + 25 单元件 + 1 计划档）、33 跳过。`tests/expected/*.out` 也是 **232** 份 —— 「在跑的件数」与「金标份数」是同一个数的两种数法，两边不等就说明有人加了案没加考卷（§9386「休眠证人」那一族的守卫）。本轮 **+5 案**（`wav` / `subtitle` / `srt` / `vtt` / `av_sync`）。
+- **`bash tests/all_gates.sh` → 「全部 10 道门禁通过」`RESULT: PASS`**。这是本仓**第一次**十道全绿：§259 / §261 / §262 连着三次读数都是 **9/10**，红的都是同一道 `lexer_cross`。逐道：文件静态扫描、自举定点、词法交叉、语法交叉、语义交叉、失败路径、L1-L3 消费者、运行时声明同步、注入基线同步（`pairs=61 diff=0`）、金标输出编码。
+- **★★`lexer_cross` 那道是怎么变绿的 —— 账本里原来一个字都没有**。本轮只做收口验证，跑齐之后回头核「谁关的门」，量出来的现场是：
+  ```
+  git status --short bootcompiler/ tests/lexer_cross.sh
+      M bootcompiler/compiler.c        M bootcompiler/compiler.h        M tests/lexer_cross.sh
+  git diff --stat   →  compiler.c +76/−13   compiler.h +4   lexer_cross.sh +9
+  ls -l --time-style=+%m-%d_%H:%M bin/  →  bin/bshost 10-28 08:03    bin/bscc 10-28 08:11
+  ```
+  `tests/lexer_cross.sh` 的头注把契约写得很清楚（原文摘录）：「契约：两侧都打**完整**词素 —— C 侧 dump 走 `Token.value.str_val`（完整串；`lexeme` 仍是 4096 的诊断副本），BS 侧 driver 运行时按需读全文（`lexcore.bs` 的 `LEX_CAP` / `buf_grow`）。2026-10-28 对齐后本门禁全绿」，语料新增两档 —— `plans/gap_todo.bs`（T-IMG-04 的字面量值本体 4802 / 22649 字节）与 `tests/cases/long_string.bs`（4094 个 `a` + 「中」+ TAIL = 4101 字节，旧上限会切进「中」的 UTF-8 序列中间）。
+  - **而 `bug.md` 里搜不到这件事**：`grep -n "long_string" bug.md` → **零命中**；`grep -n "LEX_CAP\|MAX_TOKEN_LEN" bug.md` 只命中 §259 那三行「还剩一道红，且不由本轮裁决」的**历史**记述。也就是说：新增了一张门禁案、改了两套编译器的读手、重建了两个交付二进制、把一道一直红的门禁做成全绿 —— **没有落一条 §**。它在账本一侧唯一的痕迹是 `README.md` 门禁总量行里那半句「本轮再 +1 案 = 长字符串字面量完整保留」。
+  - **归因说死**：这处闭合**不是本轮（§263–§272）做的**，时间戳落在今天 08:03–08:11，早于 §263。本节只办两件事：**把读数改对**（README 三处 9/10 已改成 10/10，并把旧读数就地标成历史，不删）、**把这条缺失的记录补上**。
+  - **纪律副产品（这一格最值钱）**：**脚本头注里的「本门禁全绿」不是账本条目**。头注不受「每一次红→绿都要落一条 §」这条纪律约束，于是「改读手让门禁变绿」这件事可以只活在注释里、只活在 `git diff` 里。这与 §272 那条「代码里引用的缺口名必须存在于账本」是**同一族的第二种形态**：证据写在注释里，账本里没有。→ 已立 **T-TOOL-XREF**（工具链 / WEAK / est=中）。
+- **★现场又复发一次，而且复发在我自己手上**：写 T-TOOL-XREF 这一条时，我在它的 `est_note` 里顺手引了一个族名 `T-DOC-LEDGER` —— **账本里没有这一条**。是手工 `grep 'id: "T-' plans/gap_todo.bs` 逐条对名单才抓住的；放着不管，账本里就会多一条「引用了不存在的缺口名」的缺陷，**而它描述的正是它自己**。所以 T-TOOL-XREF 的 `probe` 不是推想出来的例子，是本轮三起现场 + 写它时的第四起。
+- **★注入 fleet 查出的本轮唯一「新形状缺陷」在工具链自己身上**：三处注释引用 `§266 → §271` 的批量修订落在 `tests/cases/{subtitle,srt,vtt}.bs` 上，而三份 `tests/data/*_gate_base.bs` 没跟着同步 ⇒
+  ```
+  python3 tests/tools/inject_subtitle.py    → !! 门禁基件不一致                        （拒绝起跑）
+  python3 tests/tools/inject_timed_text.py  → !! 基线不一致（srt.bs 被改过而基件未同步）（拒绝起跑）
+  ```
+  - **「拒绝起跑」是对的**：两支都在动任何文件**之前**停下，没有拿坏基件去 `restore()` 盖目标树 —— §205 那条「先查 TARGET 与 BASE 是否逐字节相同，且这一步不许碰目标树」的规矩对 GATE 基件同样成立。（第一版这条规矩写在末尾，实测就把坏文件盖回仓里过一次，见 §205 七。）
+  - **这类漂移只有 `inject_base_sync.sh` 看得见**：`--check` 不看文本相等、金标不看基件、单跑门禁不看历史。本轮这道在补同步之前**红**，`cp` 三份基件之后 `pairs=61 diff=0 / RESULT: PASS`。⇒ 写死一条规矩：**改 `tests/cases/*.bs` 的任何一个字节（哪怕一行注释）都要立刻同步它的 `*_gate_base.bs` 并跑 `bash tests/inject_base_sync.sh`**。`pairs` 从 §261 的 45 涨到 **61**，正因为五个新工具的多源件基线全部纳入 —— §271 把配对规则扩到带后缀的第二/三/四件之前，多源件工具一直是基线同步的盲区。
+  - 编号修订本身是对的，别把它读成「改错了」：那一族「撤掉守卫之后一格都没印」的现场在 **§271**，§266 是 AIFF 崩溃那一节 —— 原引用把两件事混成了一节。
+- **九支注入工具逐条重跑**（受 IR 尺寸/字段变更与注释修订影响的都在内）：
+
+  | 工具 | 条数 | 读数 |
+  |---|---|---|
+  | `inject_gap_todo.py` | 24（22 → **24**） | `== 通过 24/24 ==`，起跑前与还原后各一次基线绿，收尾 `cmp` BASE==TARGET |
+  | `inject_hub_audio.py` | 18 | 承重/缺口 18，不承重 0，未命中 0 |
+  | `inject_wav.py` | 17 | 同上 |
+  | `inject_aiff.py` | 15 | 含 **1 条崩溃登记**（`chunk_cursor_sign_unchecked`：`exit!=0` 且零行判线输出，§266 那档） |
+  | `inject_subtitle.py` | 15 | 同上 |
+  | `inject_timed_text.py` | 28 | 双门禁合并红集（`srt.` / `vtt.` / `tt.` 三前缀不撞，§271 那条安全前提） |
+  | `inject_av_sync.py` | 17 | 含 1 条声明缺口（`draw_atlas_bounds_unchecked`） |
+  | `inject_video_ximg.py` | 6 | 不承重 0，未命中 0 |
+  | `inject_anim_gif.py` | 16 | 承重 16，声明式缺口 0 |
+  | **合计** | **154** | 九支全部 `不承重 0、未命中 0` |
+
+  本轮新建/改动的五支（hub_audio / wav / subtitle / timed_text / av_sync）共 **95 条**，与 §271 那张「85 承重 + 10 声明缺口」的表逐条一致，重跑没有新增「不承重」。
+  - ★账本那两条新增的选格：`xref-probe-count` 改 `probe` 里那个**现场计数**（两支 → 三支注入工具），`bintrace-gap-flip` 把 `gap` 的结论**反义**（不可归因 → 可归因）。后者是 §95.1「把 `want` 写成已达成而 `probe` 还说没做」那一族里**最便宜**的写法：不动数字、只去掉一个否定词，一条缺口就从「看不见」变成「看得见」，而四层门全绿 —— 所以它必须有名有姓地红一格。
+- **`bash tests/scan.sh` → `files=205 clean=205 total_errors=0`**（上一读数 201/201）。**差额逐只可归因**：本轮入库的 `L4-domain/media/hub_subtitle.bs` + `L4-domain/codec/video/{srt,vtt,timed_text}.bs` 四支。语料范围不含 `tests/`（`tests/scan.sh:6` 的 `dirs`）⇒ 五张新门禁案不进这个数，它们由 `run.sh` 与 `inject_base_sync.sh` 兜。
+- **★交付件重建门禁（不在十道默认集里——**前向指针**：2026-10-30 起默认集是**十一道**，本轮加了 `compression_gates.sh`，见 §277；改的是「集有多大」这一格，不是这一句的读数）本轮实测 `ok=3 fail=4`**：`bshost` / `bslsp` / `bsagent` / `bsclientgui` **四件**全部与源不一致（定点、可编译可运行、jit 退出码透传三检查仍绿）。本轮**没有**重建它们 —— 重建会连带改金标（§259 记的 A/B 两条出路）。与 README 上一读数 `ok=4 fail=3` 之间，**「哪一件是新漂移的」归不了因**：这道门禁只印即时读数、不落任何档，两次读数的差集没有留档。⇒ 已立 **T-TOOL-BINTRACE**（工具链 / NICE / est=小）。★**「十道全绿」与「`ok=3 fail=4`」同时成立**，这句必须写在 README 的门禁行上，免得下一轮把前者读成后者也绿了。
+- **账本 47 → 49**：新立 T-TOOL-XREF / T-TOOL-BINTRACE；`tests/expected/gap_todo.out` 250 → **260** 行，bless 后逐行核对为「**计数行 1 改 + 新条目 10 行**」（`diff | grep -c '^<'` == 1 且 `'^>'` == 11，那一条删除就是 `缺口总数 47 项` 本身 —— §272 立的账本型 bless 规矩在这里同样成立）；三份基件 `cmp` 逐字节同步；金标 UTF-8 复检通过。新条目字段**最长 774 字节**（逐字段实测），**不新增 >4095 的越界档** —— 这一句现在是必须的：本轮把 `plans/gap_todo.bs` 留在 `lexer_cross` 语料里当回归档，账本再写长就牵动那道刚闭合的门。
+- **文档落点**：`README.md` 顶部表六行按实测改（库文件 205／一键门禁 10/10 并把旧读数标成历史 + `pairs` 45→61／离线门禁 232／门禁总量 265·232／突变脚本 13 + 注入工具 33／统一内部表示加 `HubSubtitle` 与 `HUB_VIDEO_SIZE` 368）；`L4-domain/README.md` 的 `audio/`、`video/` 两行与总结行重写（多声道、EXTENSIBLE 读侧、量化收成 `hub_audio_q16`、定时文本两支 codec + 共用语法层、休眠的 `codec_registry` 第一次有活调用者）。
+- **本轮缺口清单（照账本读，不在正文重复）**：收口 **T-AUD-Q1**、**T-VID-AUDIO**；改口并保持 blocked **T-VID-CONTAINER**（IR 槽位已就位，剩的只有 box/时钟层）；新立 **T-AUD-EXT-JUDGE**、**T-SUB-JUDGE**、**T-SUB-STYLE**、**T-SUB-LAYOUT**、**T-SUB-RENDER-JUDGE**、**T-COMP-LIT6DIG**、**T-TOOL-XREF**、**T-TOOL-BINTRACE**。
+- **明确不做（记名，不沉默）**：容器 mux（T-VID-CONTAINER）、真帧间码流（T-VID-INTER）、EXTENSIBLE 写侧、非 PCM 子格式（IEEE-float WAV）、AIFF-C/MULAW、24-bit 编码、字幕样式/定位/折行/滚动、GIF 子矩形与 disposal 合成（T-VID-GIF-SUBRECT 仍卡在裁判）。
+- ★**一句收口**：本轮查出的三条「看不见」—— T-COMP-LIT6DIG 少 4 ULP、T-TOOL-XREF 引用不存在的名字、T-TOOL-BINTRACE 差集归不了因 ——**没有一条是行为错误**，全是**证据存在而没人比对**。这类缺陷的唯一出路是把比对做成门禁，而不是把它写进注释或写进 README；写成注释的那一条，本轮亲眼看见它在自己手里又复发了一次。
+
+## §274 APNG 写侧时长换成有界最优有理近似：一条「保守兜底」其实是精度更差的选择（T-VID-APNG-DELAY 收口）；2026-10-29
+
+- **缺陷本体**：`apng_delay_split` 原先是两步启发式 —— 先把 `us/1e6` 约分到最简，分子分母都进得了 u16 就无损写回，否则退回厘秒（den=100 四舍五入）。16667 µs（≈60 fps）的 gcd=1 ⇒ 分母 1000000 越 u16 ⇒ 写成 2 cs，读回 20000 µs；33333、42857 同理。**更准的中间分数（1/60、1/30、3/70）一直存在，只是没人去找**。这不是「精度换简单」，是**没量过代价**。
+- **做法**：Stern-Brocot 走查，在分子分母都 ≤65535 的界内找 `us/1e6` 的最优分数。
+  - 走查保持 `lo=ln/ld < us/1e6 < hn/hd=hi` 且 `hn*ld - ln*hd = 1`（Farey 相邻）。撞任一边界即停 —— ★**由 Farey 相邻性质，任何严格落在 lo 与 hi 之间的分数，分子分母都不小于两者之和**，所以界内的最优只可能是 lo 或 hi；比两者的往返误差，**并列取上界**（与四舍五入的向上方向一致）。
+  - `lhs == rhs`（误差 0）当场早退，不做无谓走查；`us == 0` 直接写 0/1。
+  - 出口再验一次「往返读数 ≤ U32」：写出去的 (num, den) 必须能被读侧接住，否则回 -1（不产一个自己读不回来的文件）。
+  - 参数从 `I32` 改成 **`U32`** —— IR 的 `delay` 本来就是 U32，原先的 `as I32` 收窄把 35.8 分钟以上的合法读数变成负数而拒；现在上限由「往返读数 ≤ U32」那条真实边界决定。
+- **实测读数**（全部钉在 `tests/cases/apng.bs` 的收据格里）：
+  | IR µs | 写出的分数 | 读回 µs | 差 |
+  |---|---|---|---|
+  | 1000 | 1/1000 | 1000 | 0 |
+  | 100000 | 1/10 | 100000 | 0 |
+  | 16667 | 833/49979 | 16667 | 0（旧：20000，差 3333） |
+  | 33333 | 2184/65521 | 33333 | 0（旧：30000，差 3333） |
+  | 42857 | 2807/65497 | 42857 | 0（旧：40000，差 2857） |
+  | 700000000 | 700/1 | 700000000 | 0 |
+  | 655345000 | 19005/29 | 655344828 | -172（旧：655350000，差 +5000） |
+  | 655355000 | 20316/31 | 655354839 | -161（旧：**拒**） |
+  | 0xFFFFFFFF | 4295/1 | 4295000000 | 越 U32 ⇒ **拒** |
+- **★「保守兜底」这个说法本身要说清**：厘秒兜底的误差上界是 5000 µs，而有界最优在 `us ≤655.35 s` 时误差恒小于它（本例 172 µs），再往上厘秒根本装不下（65535 cs 的上限）⇒ **兜底没有存在的理由**，不是「安全网」。旧的「写不出的界线在 655355000 µs」是**启发式的性质**，不是格式的性质：换算法之后那条线消失，新的界线是「最优分数的往返读数越 U32」。
+- **门禁与注入**：`apng` 128 → **129 格**（新增 `apng.enc.quant.655355000` 收据；`apng.enc.delay` 改成 U32 上沿的明拒）；`tests/expected/apng.out` 重 bless（5 行改写）。`inject_apng.py` 17 → **18 条**，写侧四条新注入各自精确红：`ae_sb_flip`（走查方向，48 格）、`ae_sb_exact_swap`（误差 0 早退的落位，8 格）、`ae_sb_write_swap`（撞界 lo/hi 的落位，7 格）、`ae_sb_u32_guard`（往返越 U32 的明拒，1 格）；两条读侧注入（`ad_num_den_swap` / `ad_round_down`）的红集各多出新的 655355000/655345000 收据格 —— 证明这两格是**真的在读数**，不是陪跑。
+- **基线与同步**：`L4-domain/codec/video/apng.bs` → `tests/data/apng_inject_base.bs`、`tests/cases/apng.bs` → `tests/data/apng_gate_base.bs`、`plans/gap_todo.bs` → `tests/data/gap_todo_inject_base.bs` 三对逐字节 `cmp` 相同；`inject_gap_todo.py` 24/24、`inject_apng.py` 18/18 全过。
+
+## §275 收口验证顺手翻出的一笔旧账：三支音频注入工具的靶子落后于今晨的 `hub_audio` 改写（**未修，如实记名**）；2026-10-29
+
+- **怎么翻出来的**：跑 `bash tests/inject_base_sync.sh` 时读到 `pairs=61 diff=6`，三对基件落后于被验对象 —— `tests/data/aiff_inject_base.bs`（← `L4-domain/codec/audio/aiff.bs`）、`tests/data/wav_inject_base.bs`（← `wav.bs`）、`tests/data/hub_audio_inject_base.bs`（← `L4-domain/media/hub_audio.bs`，被 `inject_hub_audio` / `inject_wav` / `inject_aiff` / `inject_av_sync` 四支共用）。三份源件的 mtime 是 **10-29 08:31**，四支工具是 **10-28**。
+- **同步之后的实测**（`cp` 三份，`inject_base_sync.sh` → `pairs=61 diff=0 RESULT: PASS`）：
+  | 工具 | 条数 | 读数 |
+  |---|---|---|
+  | `inject_hub_audio.py` | 18 | 承重/缺口 14，不承重 0，**未命中 4**（`empty_layout_ignores_param` / `q16_clamp_upper_absent` / `q16_rounding_dropped` / `d16_scale_by_32767`） |
+  | `inject_wav.py` | 17 | 承重/缺口 13，**不承重 3**，**未命中 1**（`quant_truncate_32767`）；不承重的是 `data_bounds_unchecked` / `chunk_cursor_sign_unchecked`（红了但红集不含期望格）与 `fmt_bounds_unchecked`（声明缺口被打破） |
+  | `inject_aiff.py` | 15 | 承重/缺口 13，不承重 0，**未命中 2**（`bps8_treated_signed` / `quant_truncate_32767`） |
+- **两类根因**（都不是「实现坏了」）：① 靶子指向**已不存在的文本** —— `hub_audio.bs` 的量化从 `hub_audio_q16` 单档扩成 `hub_audio_qscale` 四档（8/16/24/32-bit 共用一把尺子），旧注入仍在找 `(fv * 32768.0) + 0.5`、`* 32767`、`bps == 8` 这些旧串；② **门禁长出新格**而注入的期望红集没跟着长 —— wav 案多了 `.slen` 一族，撤守卫时先红的是那几格。
+- **为什么不在这轮修**：这三支工具与 `hub_audio` 的多比特改写是**另一条工作线**（源件今晨才动），把靶子改到新文本、并按新门禁重推红集，属于那次改写的收口工作；本轮（§274）只做 APNG 时长，硬改会与那条线抢同一批文件。**账本留在这里，下一轮按 §273 的规矩重跑三支并补红集**。
+- **一处必须说清的后果**：同步之前四支工具**拒绝起跑**（基线不一致），同步之后才跑出上面这张表 —— 「拒绝起跑」是对的（§205），但**基件同步门是绿的、注入工具却是红的**这件事本身要有人看见，否则下一个人会把 `diff=0` 读成「四支都过」。
+
+## §277 压缩模块完备性审计收口：**十二格**缺陷（容器层 9 = LZ4 帧 4 + gzip 多成员 + bzip2 多流 + ZIP 方法号 + 错误码撞名 + encode 越界写；inflate 3）；★★这一轮最大的产出是**门禁层那三条静默通过**——压缩五道此前不在任何「一键」路径上，而 `run.sh` 缺金标时**回 rc=0**；2026-10-30
+
+- **怎么翻出来的**：用户问「压缩与解压模块是否完备」，我按**每个格式喂一份外部工具产出的字节流**逐格对（裁判在仓外：python `zlib` / `gzip` / `lz4.frame` / `bz2` / `zipfile`、系统 `gzip`）。
+  「往返自洽」在这一族基本量不出东西——**两端同错才对得上**（小端写反是自产自销的典型）。凡是「外部实现解得开、本仓解不开」的都算一格，不管读数是不是正数。
+- **编号口径**：下面 ①②③④ 与 `L4-domain/compression/hub_lz4_frame.bs` 头部那四格**同号同物**（门禁案体写的就是这两个号）；
+  ⑤ 是 gzip 多成员——★`hub_lz4_frame.bs` 原来把「错误码撞名」也叫 ⑤，与这里同号不同物，本轮把它改成不编圈号（§118 那一族：一个符号在两份文件里各指一件事，读数就会说谎）。
+
+### 一、容器层（解不了真实工具产出——§95 那笔账在压缩侧的复发，方向换到解码）
+
+| # | 缺陷 | 实测读数（修前） | 为什么门禁看不见 |
+|---|---|---|---|
+| ① | LZ4 帧头长写死 `let pos = 7`，FLG 的 C.Size 位（bit3）置位时该再跳 **8 字节** | python `lz4.frame.compress()` **默认就发 C.Size**（FLG=0x68）⇒ 本仓对默认产出的 `.lz4` **一律回 -2**；同一份数据 `store_size=False`（0x60）就正常解出 3000 字节 | 仓内 12 支夹具**全是 0x64/0x60** ⇒ 夹具形状恰好绕开失败格 |
+| ② | 头校验字节**只跳不验**（规格 = `xxHash32(头字段)` 第二字节） | 任意字节流都被当帧头读 | 没有一档注入过这个字节 |
+| ③ | **注释写「明拒」、代码不验就跳过**（B.Checksum） | 注释与行为分家 | 注释本身就是读数，没人去核对代码 |
+| ④ | `SKIPPABLE` 常量**定义了却从不使用**；第二帧起被当垃圾拒 | 多帧串联 / 可跳过帧（`lz4` CLI 与 python 都会产出）全解不回 | 主档一律单帧 |
+| ⑤ | gzip **只当单成员**：`dlen = n - hdr - 8` 把第二个成员的头+载荷喂进第一个 deflate 流 | python `gzip.compress(A)+gzip.compress(B)` = 48 字节（解出 120 字节）本仓回 **-3**，python 自己解得开 | 旧夹具全是单成员 |
+| ⑥ | bzip2 **只解第一条流**就返回 | 回的长度是**正数**、第一流内容**也对**，只有全长不对 ⇒ 多出来的流**静默丢掉** | 判据只比第一流内容；外部裁判这边相反——`bz2.decompress(s1+s2) == expect` **实测 True**，多流是有裁判的 |
+| ⑦ | `HUB_ZIP_DEFLATE = 1`（.zip 里 **8** 才是 deflate，1 是 LHA shrink） | `hub_zip_add(..., HUB_ZIP_DEFLATE)` → **恒回 -2**；同一内容改写字面量 8 → rc=127、python `zipfile` 读回逐字节一致、`testzip()` 为空 | 编解码两侧都按 8 判 ⇒ **只有公开常量这一条起手路径**是坏的，而案体里比对方法号的地方恰好用了字面量 8 |
+| ⑪ | 载荷层 `LZ4_ERR_CAP=-3` 与容器层 `LZ4F_ERR_XXH=-3` **同号** | `out_cap=3` 解 3000 字节帧回 -3，读起来像「校验不过」——「该扩缓冲重试」与「该判数据损坏」**处置方向相反** | 旧注释就写着「载荷层错误码透传」，透传本身是设计而非缺陷，所以没人查同号 |
+| ⑫ | `hub_lz4_encode` **先无条件写 7 字节头、再判 `out_cap`** | 容量不足时**已经写过** ⇒ 越界写 | 容量档只测「回不回 CAP」，不测写没写脏 |
+
+### 二、inflate（`L1-base/hub_deflate.bs`，三格）
+
+- ⑧ **NLEN 判据恒真**：写成 `(len - nlen - 1) != 0`，而 RFC 1951 §3.2.4 的判据是 `LEN + NLEN == 0xFFFF` ⇒ **每个 stored 块都被判坏**（-2）。
+  ★更难看的是遮蔽关系：stored 这一档一倒，另外两档的失败就全落在容器校验处**统一报 -5**，于是「只有压缩过的流解不出」看起来像同一件事——**恒真/恒假的判据比没有判据更坏**（不留痕迹，只是让一条路永远走不通）。
+- ⑨ **stored 块从不推进 `IFL_POS`/`IFL_BITCNT`**：靠「外层循环调 `ifl_block` 之前已经读过 BFINAL/BTYPE」蒙混过关 ⇒ **单个末尾 stored 块**（本仓 `hub_deflate_stored` 产的、也是 zlib level 0 小输入产的）看着是好的，而**stored 块后面还有块**时下一轮从 LEN 那一字节重新读，把数据当块头解。
+  实测：python `zlib.compressobj` + 两次 `Z_SYNC_FLUSH` 的多块流（67 字节，python 自己解得开）本仓回 **-2**。修法是把三步量一起改（`IFL_POS = sp + 4 + len` 与 `BITBUF/BITCNT` 归零是**同一件事的两半**），并新增 `hub_inflate_consumed()` 让容器层知道流走到哪儿——gzip ⑤ 的分成员也靠它，不再写死长度。
+- ⑩ **动态头码长表越界写**：码长流是一条 `total = nlit + ndist`（最大 **320**）的连续序列，却被整条写进 288 项的 `litlen` 段、事后再把 `k ≥ nlit` 的部分**搬**进 `distlen`。
+  ★两处独立受害：写入越界落在 **`distlen[0..31]`**（不是 cllen/clcnt——第一版注释这么写着，本轮按表偏移逐字节重算后改掉：litlen@0/1152B、distlen@1152/128B、cllen@1280），而搬运循环读的 `litlen[nlit+i]` **恰是上一轮刚被覆盖的那一格** ⇒ 解到后段拿错码表回 -2。
+  **两档实测**（这是本案最贵的一格，因为它证明了「绿」与「不越界」可以同真）：越界 **1 格**（`rep.dyn`，nlit=286 ndist=3 total=289）**照样解对** ⇒ 入库门禁一路绿着；越界 **8 格**（total=296）回 -2 而 python 解得开。
+  现在按 `k` 落在哪个区段分别写，搬运循环**整体删除**（不再有「先写错再搬对」这两步之间的窗口）。证人三条入库：`wide.deflate`（nlit/ndist 逼近上限）、`mb.deflate`（多块）、`sdy.deflate`——三条在旧 inflate 上**全红**。
+
+### 三、门禁层（★★这一族的成因比上面十二格更值得记）
+
+- **压缩五道此前不在任何「一键」路径上**：它们只活在 `tests/run.sh` 那套半小时的全量回归里，而 `tests/all_gates.sh` **刻意不接 run.sh**。于是「改了 `hub_deflate.bs` 随手按一下」的压缩覆盖面是**零**。
+- ★**缺金标不是红，是绿**：`bash tests/run.sh bz2cloop`（案在、`tests/expected/` 里没有对应档）回 **rc=0** 且印 `PASS=0 FAIL=0` + 「欠金标 1」。任何「按 rc 判绿」的包装脚本，在这里都会**一道也没验而读数全绿**。
+- ★**filter 是子串，挑一道会跑两道**：`zip_roundtrip` 同时命中 `gzip_roundtrip`，`bzip2_roundtrip` 同时命中 `lz4_bzip2_roundtrip` ⇒ `PASS=2`。红的是邻居也算在这道头上，而「这道案过了」这句话就变成了假的。
+
+**做法**：新增 `tests/compression_gates.sh`（接进 `all_gates.sh`，默认集从十道变**十一道**）——逐道跑、**每道要求恰好 `PASS=1 FAIL=0`**、案文件与金标文件缺一即红；`run.sh` 为本轮加一格 `=精确名`（不带 `=` 的历史用法一字未改）。
+实测：五道合计 **2 分 07 秒**（deflate 1s / gzip 1s / zip 2s / lz4_bzip2 1s / **bzip2 122~124s**——慢全在编码闭环，而 `CASE_TIMEOUT=240` 已被它吃掉一半，换机器要留意）；`--selftest` 四条各验（假案名 / 金标缺失 / 金标改坏一格 → 三条都必须红，一切照旧 → 必须绿）全符合预期，坏金标还原后 `cmp` 逐字节一致。
+
+- ★**接进十一道之后的三次干净全量读数**（2026-10-30，三次全程不并发动树 —— 前两次的教训见下条）：`bash tests/all_gates.sh` → **10/11** 三次同读数，`compression_gates.sh` 在套件里 **PASS**；整轮 **13 分 21 秒 / 13 分 28 秒 / 13 分 19 秒**（第三次跑在**最终树**上，红因块也在：那一道下面贴出 **3 行 `DIFF`** 而不是 20 行 `OK`）。**这 13 分半里本道占 2 分 07 秒，其余约 11 分钟是原有十道的既有代价**（「约 11 分钟」是整轮减去本道实测定出的**推算**，不是另一次单独跑齐的读数 —— 本轮没为它单独计时）。⇒ 结论按 §154 那条口径核对：整轮从「推算 11 分钟」抬到「实测 13 分半」，**没有跨过「太慢所以没人跑」那条线**（真正跨过那条线的是半小时的 `run.sh` 全量，它因此一直不在一键路径上）。唯一红的是 `inject_base_sync`（`pairs=61 diff=3`），三对**全在图像域**：`L4-domain/codec/video/apng.bs` → `apng_inject_base.bs` / `apng_gate_base.bs`，`L4-domain/codec/image/png.bs` → `png_inject_base.bs`。
+  归属靠 mtime + 版本状态两条独立证据，不靠「我觉得不是我」：两份源件都是 **2026-10-29 09:23** 改的（`apng.bs` 与两份 apng 基线至今**未纳入版本控制** = 别人正在写的文件），`png_inject_base.bs` 停在 **2026-10-27 14:41**；且 `git status` 里这三对是**两侧都 M**（`png.bs` 与它的基线都被同一路在途改动各自改过、改在不同的时刻），本轮压缩族的动手时刻全在 10-30 14:00 之后、改动清单里不含其中任何一格 ——「不是我」由 mtime 与版本状态两条独立证据撑着，不由记忆撑着。⇒ 这一红**不由本轮引入，也不由本轮替它修**：修它要么改别人在途的源件，要么把他们的基线重 bless 一遍，两条都是把别人的工作盖掉。
+  ★由此得到一条口径：**「一键门禁全绿」这句话在本仓现在不成立，且不是本轮弄坏的** —— README 那行「2026-10-28 实测 10/10 全绿」随本条改成「2026-10-30 实测 10/11 + 红的归属写清楚」，比继续挂着旧读数诚实；同一处「**本轮**「10/10 全绿」与它 `ok=3 fail=4` 同时成立」里的「本轮」两字**会随下一轮变质**，一并显式改成日期。
+- **★顺带查出 `all_gates.sh` 自己那一格（注释与行为分家，与容器层③同形状）**：包装脚本把每道输出捕进 `$out`，红时只印一行判定，收尾那句却是「详见上方各道的输出」——**上面什么都没有**，`out` 被吞了。于是「一键门禁红」必须再手工逐道跑一遍才知道红在哪。
+  ★**修法的第一版自己不合格，记下来**：初版取「尾 25 行」，图的是有界（`scan.sh` 全绿时上百行，不敢整段贴）。真跑一遍量出来**贴的是错的部位** —— `inject_base_sync` 按脚本名字典序打印，三条 `DIFF` 全在输出头部，尾巴是 20 行 `OK`：**有界不等于有用**，一行没解释与没贴只差一点。改成按**判据自己标红的词**挑行（`FAIL|DIFF|MISS|^!!`，仍限 15 行），挑不到才退回尾 25 行 —— 兜底那一层是防「红但没有一句解释」这个形状本身复发。改后同一道红的读数从「一串 OK」变成三条 `DIFF` + `RESULT: FAIL`，逐字验证过（`bash -n` 通过；挑行逻辑拿真红的那道单独喂过一遍，未并发动树）。
+
+- **反向注入（判据力，四族各精确红、恢复后与备份 `diff` 为空）**：ZIP 方法号、LZ4 **声明长度回验**、bzip2 多流、gzip 多成员。
+  ★**注入这一轮自己栽过一次，必须记**：LZ4 的 C.Size 单字节改坏**被头校验②挡住了**——撤掉「声明长度回验」那道守卫后断言**照样说 ok**，量到的是②不是回验。改法是夹具侧连头校验一起重算（`patch_declared()`：改 `0x08→0x0C` 后用 `hub_xxh32(头字段, 10, 0)` 重算第 14 字节），红才落在回验那一格上。
+  **注入要让被测守卫单独承重，否则量到的是隔壁那道门**（与 §231「别把已验证的路径整体重写」同族：都是「你以为你在验 A，其实你在验 B」）。
+- **夹具入库**（判据要能离线复现，不用当下这台机器的库现压）：`make_deflate_fixtures.py` 新增 `wide`/`mb`/`sdy`/`rej_dist` 四份，且**生成器在 python 不拒 `rej_dist` 时拒绝产出**（负控制：夹具自己的外部裁判也得有人验）；
+  `make_lz4_bzip2_fixtures.py` 新增 `size`（python 默认档 FLG=0x68）/`bchk`/`two`/`skip` + `bzip2/two`；`make_gzip_fixtures.py` 新增 `multi`/`three`，两份串联都带 `assert` 让 python 先认账。
+  ★外部裁判的**边界要如实写**：python `lz4.frame.decompress` **只解第一帧** ⇒ 多帧这一档**没有整条流的外部读数**，判据只能是「每帧由 python 亲手产出并单独验过」+「帧间接缝由规格定义」；bzip2 侧相反，`bz2` 认拼接流。
+- **入库的外部裁判**：`tests/tools/zip_ref_check.py`（`zipfile` 数条目 + `testzip()` 验 CRC + 逐条落盘给 BS 侧比字节）。此前这份判据在 `/tmp` 里手搓 ⇒ 换机器即失效，而「闭环自产自销」两端同错也能对上。
+
+### 四、基线与同步
+
+- 金标：`zip_roundtrip.out` 新建（29 行）、`deflate_roundtrip.out` 纯新增 10 行、`gzip_roundtrip.out` / `lz4_bzip2_roundtrip.out` 按新档重 bless。
+- `bash tests/run.sh roundtrip` 实测 **PASS=9 FAIL=0**；`all_gates.sh` 头表与 `GATES` 数组的自检 **11 == 11**。
+- ★`T-TOOL-BINTRACE` 那句「这道门禁**不在** `all_gates.sh` 的十道默认集里」随本条改成**十一道**（清单与实现对不上正是 §118 那一族，本轮动集就必须同步账本，并因此重 bless `gap_todo.out`）。
+- **缺口账本跟着长**：新增域 `DOM_CMP`（压缩）与 **八条** `T-CMP-*`，总数 49 → **57**；基线 `tests/data/gap_todo_inject_base.bs` 同步后重跑注入。
+  ★**这一改动被账本自己的注入工具当场量出两处**，两处都是「账本长了而名单/靶子没跟着长」（§275 那一族）：
+  ① `dom-loop-truncate` 的 `old` 指向 `when dom > DOM_TOOL:` —— 我把循环界改成了 `DOM_CMP`，**靶子随之消失**，工具报「命中 0 次（须恰好 1 次）」；
+  ② `sev-loop-truncate` 的 `NICE_KEYS` 少三条新落 NICE 档的条目 ⇒ 实得红集比登记红集**多三条**，判「不符」。
+  ⇒ 加一个域要跟着动**三处**（循环界、`gap_dom_name` 的分派、两份红集名单），漏一处就有一条注入退化成**哑弹**或**打在空气上的红**。①尤其阴：注入**不命中**时脚本会红，这一格是**注入工具自己的判据**在起作用，不是运气。
+- **改结构那一格的连带**：`when dom > DOM_TOOL` 那条界是**静默通过**的形状 —— 新域不加进界，那个域的条目**一行都不印**，而首行 `countof` 照样把它们计入（读「57 项」、印出 49 项、门禁不红）。理由写在代码注释里，并写明「抬界必须同时补 `gap_dom_name`」（那里有 `return "渲染"` 兜底，忘了补只是标题印错字，**比整段消失更容易被忽略**）。
+- `L4-domain/README.md` 的 `compression/` 那行此前只写「hub_zip | ZIP 归档」——五支模块（gzip / bzip2 / bzip2_enc / lz4_frame）与下沉到 `L1-base/` 的载荷层都不在册 ⇒ 补齐，并把**为什么没有 gzip/bzip2/lz4 的类型码**写进那一行（读 README 的人拿到的就是这一句）。
+- `T-TOOL-BINTRACE` 里那句「不在 `all_gates.sh` 的**十道**默认集」随本条改口成**十一道** ⇒ `gap_todo.out` 本轮 bless **不是纯新增**（**43 行加、2 行改**，§272 那条口径）。
+- **本轮刻意没做**：`HUB_GZIP` / `HUB_BZIP2` / `HUB_LZ4` 三个类型码**没有加**——这三个模块是**函数形状**（`(Ptr,I32,Ptr,I32)->I32`），仓里没有任何对象承载 `header.type`，加了就是**只有声明、没有构造者、也没有消费者**的幻影常量（§207 删 `hub_isxdigit` 的同一族）。缺口立案在 `plans/gap_todo.bs` 的 T-CMP-* 里，等真要有 handle 对象再谈类型码。
+
+## §278 收 `T-CMP-ERRCOLLIDE`（FAKE）时按「同一族」把容器的**每一条负值出口**都读了一遍，翻出账本没记的第三格：gzip 的**编码侧也在透传**（`DEFL_ENC_ERR_CAP(-2)` 被读成「容器结构不对」、`MEM(-3)` 被读成「CRC 不符」）；★★本轮最有价值的一格不是修好的那三格，是**注入⑤ 全绿**——「删掉调用翻译的那一行」在今日的界公式下**没有任何读数**，于是「修好了」与「修好了但没人看」必须由可达性分开说；2026-10-30
+
+- **怎么翻出来的**：缺口条 `T-CMP-ERRCOLLIDE` 写的是解码侧 `-3` 撞名（估工作量 EST_S）。动手前先把 `hub_gzip.bs` 里**所有** `return` 负值的地方数了一遍（两条：`return rc` 与 `return zlen`）——只按条目原文修就会只修第一条，而文件头 `@usage` 那句「< 0 为 `GZIP_ERR_*`」是对**整个模块**的契约。**「按条目修」与「按契约修」差出来的就是这一格**（与 §277 缺陷⑪ 同族：那边只修了 lz4 的解码侧，本轮 gzip 差点重演一次「同一个 bug 修一半」）。
+
+- **三格与它们的实际读数**（改前 / 改后）：
+
+| 格 | 改前从 `hub_gzip_decode` / `_encode` 读到的 | 现在 |
+|---|---|---|
+| ① 解码侧截断 | `-3` —与「CRC 尾不符」**同号**，处置方向相反（该重取字节 vs 该弃数据） | `GZIP_ERR_TRUNC = -5` |
+| ② 编码侧 CAP | `-2` —读起来像 `GZIP_ERR_DATA`「容器结构不对」 | `GZIP_ERR_CAP = -4` |
+| ③ 编码侧分配失败 | `-3` —读起来像「CRC 不符」 | `GZIP_ERR_MEM = -6` |
+
+- ★**为什么是两张表而不是一张**（本轮的结构性结论）：`INFLATE_ERR_DATA == DEFL_ENC_ERR_CAP == -2`、`INFLATE_ERR_TRUNC == DEFL_ENC_ERR_MEM == -3` —— 两个**载荷族**自己的号码就重叠，一张 `map` 拿到 `-2` 无从知道它来自解压还是压缩，硬合必然把 CAP 读成结构不对。⇒ 翻译表按载荷族分张（`gzip_map_infl` / `gzip_map_enc`），两张都**全表 + 兜底夹住未知码**（`return rc` 式兜底 = 「以后谁给载荷层加一档，就有一个容器层没名字的负数漏出去」）。这也顺手回答了 `hub_zip.bs` 里那族为什么危险：它把编码失败一律折成 `HUB_ZIP_ERR_CAP`，`ARG`/`MEM` 都读成「容量不足」——**不漏码，但谎报种类**，归在 `T-CMP-ZIPERR` 一起收。
+
+- **判据**（`tests/cases/gzip_roundtrip.bs`）：
+  - C⑦ 从「只判 `rc<0`」升级成钉 `GZIP_ERR_TRUNC`，与 ④（`GZIP_ERR_CRC`）**是两个不同读数** —— 这一步升级本身就是缺口条写的**验收判据**。
+  - 新 D 段：两张表**整张印进金标**（`in=-1..-5,-99 → decode->… encode->…`），逐格对期望值 + 值域闭合（容器层只可能出现 `-1..-6`）+ 三格撞名正面钉死。
+  - 新 ⑨：界两侧各一档 —— `out_cap = 界-1` 必回 `-4`，`out_cap = 界` 必须做成（实测 79 字节，与 A 段系统 gzip 裁判那格同数）。
+
+- ★**六次反向注入，第五次全绿——这是本轮真正的产出**：
+  ①复原撞名 `fails=3` 金标红｜②删 MEM 档 `fails=1`｜③CAP 归并 DATA `fails=2`｜④兜底改透传 `fails=3`｜**⑤删掉 `return gzip_map_enc(zlen)` 里的映射调用 → `fails=0`、金标逐字节全绿**｜⑥把载荷改成恒报 CAP：**映射在位读到 `-4`、删掉调用读到 `-2`**，两档都被 ⑨ 抓住。
+  ⑤ 与 ⑥ 合起来才是一句完整的话：**⑤ 不是判据漏了，是那一格今天不可达** —— 容器预筛 `out_cap ≥ 18+n+n/8+16` 与载荷自己的界 `n+n/8+16` **同式**，所以载荷侧 CAP 永远被容器先挡掉；一旦哪天有人收紧载荷界（两侧不同式），⑨ 那两档就是先响的探头。⇒ 口径：**「修好了」必须附上「谁能让它变红」**，否则「已修」与「静默」在账本上长得一样（§277 那一族的反面：这次不是判据恒真，是**判据覆盖不到的那一行没人知道**）。
+  ★另记一格我自己的：`②删 MEM` 第一次只改金标不改判据时也是 **`fails=0`**（-2 落在合法值域里，逐格期望当时还没写）—— 「金标红、案体绿」的分裂由这条 D 段补上，正是 §228/229 那句**两道判据缺一不可**的现场复现。
+
+- **★★脚本化注入把树留在了坏状态里一次**：探针脚本里一段**死代码**（`for p,o,c in [(...)]` 给 2 元组解 3 个名字）抛 `ValueError`，异常点**在「写坏文件」之后、「还原」之前** ⇒ 树里留下 `hub_deflate_enc.bs` + `hub_gzip.bs` 两处未还原注入。发现它靠的是下一句 `cmp` 报 `differ: line 393` 与 `run.sh` 突然 `PASS=0 FAIL=1(退出码 7)` —— 也就是**门禁替我喊的**，不是我自己查的。改法：还原一律进 `finally`（本条后半段就是 finally 版重跑的），且**必须眼看「已还原（cmp 一致）」那一行印出来**才算一次注入跑完；打印 `PASS` 之前先看有没有 `differ`。
+
+- **基线**：`gzip_roundtrip.out` 三处相加 = C⑦ 那一行改 + D 段 8 行 + ⑨ 2 行（该文件本轮新建，未进版本控制，故差值取自现场 `diff` 而非 `git diff`）；`bash tests/run.sh roundtrip` → **PASS=9 FAIL=0**；加完 D 段判据后重跑一次 `diff` **读数未变**（只改注释那一轮的 diff 为空），所以金标没有二次漂移。`gap_todo` 的 `T-CMP-ERRCOLLIDE` 改口成已修（表行留在原处，`gap`/`want` 按惯例写成「**已修**/**已完成**（2026-10-30）」），条目从 FAKE 掉进「已收」，`T-CMP-ZIPERR` 吸收本轮新查出的「ZIP 把 ARG/MEM 折成 CAP」那一格。
+
+## §279 收 `T-CMP-ZIPERR`：把 ZIP 的**三十个**失败出口按「调用方拿到这个码之后会不会做别的事」分派成十二档；★★接上原因通道的**当场**就量出一格名实不符 —— 夹具 `rej_crc.zip` 翻的是 **deflate 流首字节**，被载荷层先挡下而**永远走不到 CRC**，于是「CRC 这一档此前没有任何夹具产生」；顺带量出 `hub_zip_encode` 的容量契约对 stored / deflated **不对称**（实产出 576 而最小可用 `out_cap` = 2079）；2026-10-30
+
+- **分派标准**（这是本条的全部技术内容）：不按「实现里第几个 `if`」，按**处置方向**。原先塌成一格的东西，对用户是三句不同的话：「这不是 zip」（SIG ⇒ 别重试，换文件）、「这是 zip 但我这版不支持」（ZIP64 / ENCRYPT / METHOD ⇒ 该换实现或报能力）、「文件被改坏了」（RANGE / MISMATCH / CRC / NAME ⇒ 该报数据完整性）。⇒ 新立 `-6..-13` 八档，加上原有 `-1..-5` 共十二档；`-2 DATA` 被**从六件事缩成两件事**（载荷层落点 + 未知码兜底）。一个码同时表示六件事 = 没表示任何一件事。
+
+| 夹具 | 改了哪个字段 | 改前读得到什么 | 现在 `z.last_error` |
+|---|---|---|---|
+| `rej_eocd` | EOCD 签名四字节 | 空模型 | `-6 SIG` |
+| `rej_trunc` | 砍掉尾 10 字节 | 空模型 | `-6 SIG`（目录尾**不存在**，不是「存在但坏」） |
+| `rej_encrypted` | 通用标志加密位（本地头 + CD 两处） | 空模型 | `-8 ENCRYPT` |
+| `rej_method` | 方法号 → 12 | 空模型 | `-9 METHOD` |
+| `rej_crc` | **stored 条目载荷翻一字节** | 空模型 | `-3 CRC` ★新夹具 |
+| `rej_payload` | deflate 流首字节 | 空模型 | `-2 DATA`（载荷层先挡）★本轮新增 |
+| `rej_zip64` | EOCD 条目数 = `0xFFFF` | 空模型 | `-7 ZIP64` |
+
+- **★★本轮真正的产出，是接上通道后第一枪就打中的那一格**：旧 `rej_crc.zip`（`make_zip_fixtures.py` 第 5 档）注释写着「载荷翻一个字节：CRC32 必不符（名字/长度/结构全合法）」—— 它翻的是 `mixed.zip` 条目 0 的**压缩数据首字节**，那一改让 BTYPE 读歪、`hub_inflate` 自己先报错，于是**根本走不到 CRC 比较**。实测读数 `code=-2`。三条口径由此定下：①夹具的名字就是它对调用方的承诺，**承诺与字节不符 = 账实不符**（§118 那一族），不是「测得松一点」；②要「只有 CRC 能挡」，必须让载荷**不经解压** —— **stored 条目是唯一干净的那条路**；③旧那个字节并没有白翻，它变成 `rej_payload.zip`，专门钉「载荷层先挡下」这一档 —— 判据升级不该把旧事实扔掉，只该给它换一个诚实的名字。
+
+- **通道形状为什么是一个字段（`HubZip.last_error @ 120`）而不是返回值**：返回值已经被 `HubZip` 本身占了（`hub_zip_parse` 的契约是「交回一个可自由 `hub_zip_free` 的对象」）。抬 `HUB_ZIP_SIZE` 120→124 **必须与字段同改**，这是仓里 `GAP_TODO_SIZE` 那一族的同款纪律。★另有一条写进代码的：`hub_zip_none()` **不给默认参数** —— 因为「忘了给原因码」在默认参数下会安静地编过并回 `0`，而 `0` 在这里的意思是「没有错」，是谎话；现在每个调用点**必须**写出一个码，少写一个就编译不过。
+- **成功侧同源判据**：D 段判「拒 + 报对种」，A/C 段（`dec_fixture` / `dec_empty`）加一条 `last_error != 0 ⇒ 红`。只判失败会漏掉「成功路径把上一次的码带过来」，而 `empty.zip`（合法零条目）正是这条判据唯一能区分「空」与「坏」的地方 —— 与 base64 的 `data == null` 分家同一口径。
+- **`got` 那一格按 §278 的结论原地拆成两格**：`hub_inflate` 报过错（`got < 0` → 经 `zip_map_infl` 折）与「没报错但解出的长度和中央目录对不上」（`got >= 0 && got != usize` → `MISMATCH`）是两件事：前者照载荷种类决定，后者是归档自相矛盾、只能整包拒。合成一格就等于对调用方宣称「这两种坏法一样」。两张表（`zip_map_infl` / `zip_map_enc`）全表 + 兜底**夹住**未知码，不 `return rc` 透传。
+- **编码侧（`hub_zip_encode`）**：`return HUB_ZIP_ERR_CAP` 那一律折格换成 `zip_map_enc(csize)`（缺口条本轮补记的那一格，§278 表末已点名）；结构 guard 从 `DATA` 一锅搬到 `METHOD` / `NAME` / `RANGE` / `LIMIT` / `MISMATCH` 各归各位；条目数上限改按 **U64** 比 —— `entry_count` 是 U32，折成 I32 再判 `< 0` 会把「大到越过 INT32_MAX」读成「空参数」。
+- ★**顺手量出的契约：`out_cap` 对 stored 与 deflated 不一样**。`hub_zip_encode` 对 deflated 条目按**最坏上界** `usize + usize/8 + 16` 预筛，而不是按实产出：实测 `mixed.zip` 实产出 **576** 而 cap=576 仍回 `-4 CAP`，搜出最小可用 **2079** = `30 + 8 + (1800 + 1800/8 + 16)`（本地头 + 名长 + 条目 0 的上界）逐位对上；`store.zip` 则 cap=126=实产出 就够。⇒「先编一次量长度、再按那个长度开精确缓冲」这条路**只在纯 stored 时成立**。这条以前只存在于代码里，现在 E 段两侧钉住（最小 cap 必成功、小一字节必 CAP）并印出那个差值。
+
+- **判据落位**（`tests/cases/zip_roundtrip.bs`）：D 段从「只判拒了」升级成逐格钉 `last_error`，**期望码按「夹具改了哪个字段」写死，不按实测输出抄**；新增 E 段八格 `enc_case`（ARG×2 / CAP 边界 / METHOD / NAME / RANGE×2 / LIMIT / MISMATCH）+ deflate 分支三格 + 两张翻译表整张印进金标 + 三格撞名正面钉（`zip_map_enc(MEM) != zip_map_infl(TRUNC)` ⇒ 两张表不许合成一张）。
+- **八次反向注入**（`/tmp/zip_inject.py`，逐次单点、跑完 `finally` 还原并**眼看「还原后 cmp 一致：True」**那一行 —— §278 那条纪律在这里生效了，本轮树没被留在坏状态里）：
+  ①摘掉原因通道 `bad=14`｜②关掉 CRC guard `bad=3` ★这一枪就是「`rej_crc` 现在真的只被 CRC 挡住」的证明｜③表里把 MEM 折成 CAP `bad=1`｜**④调用点重新一律折成 CAP `bad=0`、金标也绿**｜⑤TRUNC 折回 DATA `bad=1`｜⑥方法号说成「结构不对」`bad=1`｜⑦成功路径带原因码 `bad=10`｜⑧预筛比载荷下界宽 1 字节：**第一版 `bad=0` 只金标红**。
+  ★④ 与 §278 的⑤ 是同一条**可达性**事实（容器预筛与载荷下界同式 ⇒ 载荷侧负值端到端取不到），已在案体里明写「不可达 + 谁先响」；不是判据漏了。
+  ★★⑧ 更值钱：**E 段那个最小 cap 是搜出来的，搜索会自我适配**，所以「预筛被改宽一格」在案体里读不出来 —— 这是 §228/229「两道判据缺一不可」在**我自己本轮新写的判据**上原地复现。补一条按上界式子**硬算**的期望值（`want = 30+8+(1800+1800/8+16)`）后 ⑧ 变 `bad=1` 案体红。⇒ 凡是**测出来的阈值进案体**，必须再配一条**算出来的**，否则阈值一动案体跟着动。
+- **改动清单与基线**：`hub_zip.bs`（十二档 + `last_error@120`/`HUB_ZIP_SIZE=124` + `hub_zip_none(code)`/`zip_parse_fail(z,code)` + 两张表 + 30→31 个出口逐点分派 + 编码侧 guard 归位）；`tests/tools/make_zip_fixtures.py`（第 5 档重造 + 新增 5b）；`tests/cases/zip_roundtrip.bs`（D 段升级 + E 段 + 成功侧判据 + 头注释四段→五段）；`tests/expected/zip_roundtrip.out` **删 7 行 / 加 28 行**（29→50 行，该文件未进版本控制，差值取自现场 `diff`）。
+  ★动夹具脚本之前先量**重建是否逐字节稳定**：不改脚本重跑一次、逐文件 `cmp` → **19/19 全等**，才敢在上面加档；加档后重跑仍是「只有 `rej_crc.zip` 变、其余 19 个不动」。夹具工具的可重复性不是假设出来的。
+  `bash tests/compression_gates.sh` → **5 道全绿**（`bzip2_roundtrip` 两次收尾读数 124s / 122s，与门禁自己标尺里写的「约 122~124s」相符）；`bash tests/run.sh =zip_roundtrip` 与 `=gap_todo` 各 PASS=1；`tests/tools/inject_gap_todo.py` 改口重跑 **24/24**、`[基线绿] 还原后 0 红`、`plans/gap_todo.bs` 与注入基线 `cmp` 一致。
+- **本轮刻意没做**：`HUB_ZIP_ERR_*` 十二档**没有**去做「把码翻成给用户看的一句话」的表（那是 UX 层，没有消费者）；ZIP64 仍只**认得**不支持（`-7` 说的是「缺能力」不是「坏文件」，实现它本体是另一条缺口）；`hub_zip.bs` 第 58 行那句「布局（**hub.md 第六章**定义的字段）」是**一处指向错了的引用** —— ★我写这一句时先查成「hub.md 里没有第六章」，那是**错的**：第六章在（`hub.md:196`「L4 领域层」），但**整章 `grep -in "zip|压缩"` 零命中**、6.1 讲的是 codec 裁决落点，`HubZip` 的字段一处也没定义（`grep -rln "HubZip" --include=*.md .` 只命中 `bug.md`）。⇒ 症状从「悬空引用」纠正为「**引用指向一个存在、却不含它所声称内容的章节**」——后者更难查，因为按章号跳过去会看到一段正经文字。记名不修，避免把文档账一起拖进这一轮。
+
+## §280 收 `T-CMP-BZ2CLOOP`（WEAK/S）走缺口条给的②「删案」，但**没删** —— 该文件从未进过 git，`rm` 会让唯一副本只剩我自己的 `/tmp` ⇒ 改成**挪**；★★动手前把「判据重合」量成了两件事：重合是真的（夹具子集 + 弱一档），而**弱的那一格根本不可达**（23 个翻字节点位全部回负码，`rc == n` 一次没出现）；顺带 `run.sh` 收尾那句「欠金标 0」本轮实测是 **1**（注释里的数也会过期）；2026-10-30
+
+- **为什么「删案」不等于 `rm`**：`git log -- tests/cases/bz2cloop.bs` 空、`git check-ignore` 空、`git ls-files tests/cases` 220 而 `ls` 244 ⇒ 它属于**今天新落进来、还没入库**的 24 个案之一（mtime 2026-10-30 08:36）。对这种文件 `rm` 的「可逆性」全靠我自己那份 `/tmp` 备份，而 `/tmp` 不是版本控制。⇒ 挪到 `tests/data/bz2cloop.bs.retired`：不在 `run.sh` 的四个扫描目录里（`tests/cases` / `tests/L1..L3` / `plans`），字节原样在、可原地挪回；后缀不叫 `.bs` 也就不被任何按 `*.bs` 走目录的扫描器当成活码。**缺口条原文写的是「删案」，落成「挪案」，理由记在这里而不是悄悄换掉判据。**
+- **实测读数（挪前 / 挪后）**：`bash tests/run.sh bz2cloop` → `PASS=0 FAIL=0` + `SKIPPED=1（…欠金标 1）` + rc=**0**；挪后同一目录扫描 → **catch-all 集合为空 ⇒ 欠金标 0**。★`run.sh` 头部自己写的那句「收尾的 SKIPPED 现在读作『本就不进门禁 N，**欠金标 0**』—— 欠金标 0 是一条可以被盯着的数」在本轮**与读数不符**（1 ≠ 0）：那是一句**含数字的注释**，数字会和金标一样过期，而它比金标少一道门禁盯着。本案不收这个（改 `run.sh` 的账要连着那 19 个探针/实时案一起看），只把数改回它说的样子。
+- ★**「判据重合」是量出来的，不是读出来的**：`bzip2_roundtrip` 闭环段 `rc != n ⇒ 红`**且** `diff != 0 ⇒ 红`、六夹具；`bz2cloop` 三夹具（严格子集）且 `chk` 把 `diff` **印出来却从不判**（`return 0` 无条件）。只看「有没有重复覆盖」会漏掉后半句，而真正让人不为难地选②的是下面这一层。
+- ★★**可达性那一层**：拿 pristine 备份的 `text.my.bz2`（209 字节）在 23 个偏移各翻一字节（步长 9），码数分布 `-2`×4 / `-3`×18 / `-4`×1，**`rc == n` 一次都没出现** ⇒ `bz2cloop` 那格「打印了但没判」的 `diff` 不是漏了一个读数，而是**今天取不到**（§278 注入④⑤ 同族）。⇒ 口径：**「判据弱」与「判据覆盖不到」是两句不同的话**，前者该修，后者该说明谁先响；这里两句都成立，而删案不会因为「少了一格没判的 diff」丢掉任何实际保护。外部写手那一判据本来也不在这个案身上，在 `lz4_bzip2_roundtrip`（`tests/data/bzip2/{text,rand,rep,tiny,empty,bin,two}.bz2` 七档全是 python 产的字节流）。
+- ★**本轮我自己翻的一格量具的车，记下来因为它会再犯**：第一段扫描脚本没还原夹具就退出，第二段把**已损坏件**当 pristine 基线，于是读出过一格**根本不存在的**「惰性字节」（`rc=1800, diff=0`）—— 那是「某个偏移翻坏了却没改变解码结果」这种**极像发现**的东西，若第二段没重跑，§280 里就会多一条假结论。发现方式是**两段的码数分布对不上**（`-3`×12 vs ×18，且第一段列表被我自己 `v[:12]` 截断过）。改法：每轮扫描前从 pristine 备份重写基线，末行印「还原一致：True」—— 与 §278 那条「必须眼看『已还原（cmp 一致）』印出来」是同一条纪律的两个方向（**进入时**要干净，**离开时**也要干净）。
+- ★另一格同为量具：第一次报「翻坏载荷后 `rc=0`」，是**我把 `bin/bshost … | tail -5` 的管道退出码当成了被测进程的**（`tail` 永远回 0）；去管道重测真实退出码 = **1**（案体确实在 `rc != n` 上红）。⇒ 凡「用退出码下结论」的实测，先问一句 `$?` 是谁的。
+- **门禁同步**：`tests/compression_gates.sh` 两处头注 —— ①那条「缺金标 ⇒ rc=0 的静默通过」加**前向指针**（★靶子没了 ≠ 失效模式修好了：那是 `run.sh` 里 `if [ ! -f "$expected" ] → continue` 的**形状**，任何新案忘了金标都会复刻它），「本闸不管的」段改写成已收并写明挪动位置与判据重合的实测。`--selftest` 四条**全部符合预期**（假案名 / 金标缺失 / 金标改坏一格 → 各要求本闸红；一切照旧 → 要求绿），且自检自己的还原 `cmp` 一致。
+- **账本**：`T-CMP-BZ2CLOOP` 五格全部改口为已收（`gap`/`probe`/`want`/`done_by`/`est_note`），`gap_todo.out` **删 5 行 / 加 5 行**、总行数 301 不变、`run.sh =gap_todo` PASS=1；`gap_todo_inject_base.bs` 重新同步后 `inject_gap_todo.py` **24/24**、`[基线绿] 还原后 0 红`、跑完与基线 `cmp` 一致。★按 §272 口径，这次 bless **不是纯新增**（5 改 5，无新行）。
+- **本轮刻意没做**：没把 `run.sh` 的「缺金标 ⇒ `continue` 且 rc=0」改成红 —— 那是**门禁工具层**的一处形状问题，牵动那 **33 个不带金标的案**的跳过约定（本轮逐个分类数过：`net_*` 那一族 **19** ＋ `*_probe` **8** ＋ 具名单案 **6**（`tls_ossl` / `agent_bench_live` / `compile_pipe_drv` / `pipe_exe_tool` / `field_fnptr_repro` / `doc_state_probe2`）= 33），属 `T-TOOL-*` 一族的活，不该混在压缩域收口里（§231：一轮里不同时动两件不相关的事）。★本轮实测：33 个不带金标的案**全部**命中具名跳过理由，catch-all（那行「**欠金标文件**」）为 **0** —— 19＋8＋6 加得回来，所以「欠金标 0」这句注释**现在**与读数一致 —— 这是本轮唯一一条能客观确认「注释里那个数」现在对上了的读数。已在本条与 `compression_gates.sh` 头注里写明它是**未修**的失效模式，别让「bz2cloop 没了」被读成「这条不成立了」。
+
+## §281 收 `T-CMP-ZLIBENC`（NICE/S）—— 门禁建起来**当天第一跑**就撞出一个真缺陷：把 Adler-32 留在 **I32** 上拆大端四字节，只有 `adler ≥ 2^31` 的输入才中（≈ 一半输入），而写函数时的冒烟用的 `hello!` 恰好抽到没中的那一半；★★顺带量出「两道判据覆盖的**方向**不一样」：界写窄只有案体能红、界写宽只有金标能红；2026-10-31
+
+- **落地的四件**（缺口条 `done_by` 要的两件之外，另两件是量出来的）：
+  ①`L1-base/hub_deflate_enc.bs` 第七节 `hub_zlib_encode`（CMF=`0x78` / FLG=`0x9c` + `hub_deflate_fixed` 载荷 + Adler-32 **大端**尾）与 `hub_zlib_enc_cap(n)`；Adler 走**复用**（`hub_deflate.bs:814` 那份），闭包代价先核对：本文件现有三个使用者（`hub_gzip.bs` / `hub_zip.bs` / `zip_roundtrip`）**全部**已经 import `hub_deflate.bs` ⇒ 闭包今天不增大。
+  ②`tests/cases/deflate_roundtrip.bs` 新增 **F 段**（六档夹具 × 三层判据 + 头档算式 + 四格空参数 + 界两侧各一档）。
+  ③`tests/tools/zlib_ref_check.py`：外部裁判（python `zlib` 逐字节回原 + 头必须 `78 9c` + FCHECK/FDICT + 尾大端）。
+  ④`tests/tools/make_deflate_fixtures.py` 新增 **`noise.raw`** —— 理由见下面「夹具名实不符」那一格，它是本条里唯一让容量界**有牙**的东西。
+- ★★**真缺陷那一格的读数**（改前 / 改后，同一份 `text.dyn.raw` 1800 字节）：
+  | | 容器尾四字节 | python 裁判 | 自家闭环 |
+  |---|---|---|---|
+  | 改前（`let ad: I32 = hub_adler32(...)`） | `89 0b 87 37` | `Error -3 … incorrect data check` | `rc = -5`（`INFLATE_ERR_ZLIB`） |
+  | 改后（`let ad: U32 = … as U32`） | `88 0a 86 37` | 解得开且逐字节回原 | `rc = 1800`，差 0 |
+  `hub_adler32` 的回程是 `s2 * 65536 + s1` 的**带符号乘加**：`s2 = 0x880a = 34826` 让数值 `0x880a8637` 越过 `2^31`，落在 I32 上是 `-2012576201`。拆字节的 `/16777216`、`/65536`、`/256` 在负数上**向零取整**，`& 255` 又按补码取低字节 ⇒ 高三个字节各 `+1`、最低字节反而**准**。我用 python 把两种取整方向各算了一遍来钉机制：**向下取整会得到 `88 0a 86 37`（正好是对的）**，向零取整得到实测的 `89 0b 87 37` —— ⇒ 这一格由**取整方向**决定，不是由「有没有符号位」决定；所以「先 `& 255` 再除」这类半修不解决问题，唯一稳的是**先把值放进无符号类型再拆**。
+- ★**同款算式在解码侧是安全的，而且安全的原因与这里完全相反**：`hub_zlib_inflate` 那侧写的是 `want = b0*16777216 + … + b3` 与 `have = hub_adler32(...)` 两个 I32 **比相等** —— 两侧同歪，比较结果不变。⇒ 口径：**「同一个表达式在比较里安全」推不出「它在拆字节时安全」**；`hub_gzip.bs` 的 `gzip_wle32(p: Ptr, v: U32)` 之所以没事，是它的**入参本来就是 U32**（`hub_crc32` 也回 U32）。这一格只有建门禁才会撞见，读代码读不出来。
+- ★**冒烟夹具会替 bug 抽签**（本条最该被记住的一格）：写下 `hub_zlib_encode` 后我先拿 `b"hello!"` 与空输入各对了一遍 python —— `adler=0x08620236`、`0x00000001`，**逐字节全等**（短输入 zlib 也选固定 Huffman，所以连载荷都撞上），于是当时判断「与外部裁判字节级相同 ⇒ 头写对了」。而 `s2` 大致均匀落在 `[0, 65520]`，过符号位的概率约 **一半**：入库那六档夹具里只有 `text.dyn`（`0x880a8637`）中签，`rand 0x152ffa4c` / `rep 0x2e5de16b` / `tiny 0x00790079` / `empty 1` / `noise 0x1cf81cb8` 全没中。⇒ **一次冒烟过了不等于对**；「与 python 逐字节相同」在小输入上是巧合，不是判据（`zlib_ref_check.py` 的 docstring 里那条「不判字节相同」就是把这句写死在门禁止外）。
+- ★**夹具名实不符（§118 同族）+ 它连带让某一格判不出来**：`rand.dyn.raw` 名字叫 rand，内容是 `bytes(range(256)) * 12`（生成脚本里就这么写的），实测 python `zlib.compress(…, 9)` **3072 → 305** 字节。而 `hub_zlib_encode` 的容量上界 `6 + n + n/8 + 16` 是**按最坏情况**算的 —— 拿五档全压到原长十分之一的夹具跑，界写宽十倍也照样绿。补 `noise.raw`（LCG 4096，生成脚本**自己 assert python 也压不动**：实测 python `zlib9` 4107、本仓 4331、界 4630、富余 299）之后，`n/8` 那一项才第一次有证人。★`rand` 那份**没改名**：它是解码侧 A 段既有夹具，改名只让金标整行漂移、不换来任何判据。
+- ★★**本轮的结构性结论：两道判据覆盖的方向不一样**（不是「两道都比一道好」这句老话的新证据，而是它的**分工**以前没写清）。把上界抽成 `hub_zlib_enc_cap(n)` 让**案体与编码器共用同一个来源**（第一版是案体另抄一式），两个方向各有探头：
+  · **界改窄** ⇒ **案体**红（注入⑤ `return 6 + n + 16` → `fails=1`，红在 `noise` 那档：案体按新函数给的缓冲不够，载荷回 `DEFL_ENC_ERR_CAP`）；
+  · **界改宽** ⇒ 只有**金标**红（注入⑥ `+216` → `fails=0` 而金标逐字节不一致 —— 案体给缓冲用的是同一个函数，跟着一起宽，唯一露出改动的是 `富余 299 → 499` 那一列的**具体数字**）。
+  ⇒ 口径补一句：**共用一个上界函数是必要的（防止两侧不同式），但它把「宽度」这一维的守卫交给了金标**，所以金标里必须印出实测富余；如果只印「ok」，⑥ 那一格就两头都读不出来。
+- **八格反向注入**（`tests/tools/inject_zlib_enc.py`，每格末行都眼看「已还原（cmp 一致）：是」）：①带符号拆字节 `fails=2`＋金标红｜②尾改小端 `12`＋红｜③FCHECK 错一位 `13`＋红（首条红因来自 python：`头两字节 = 78 9d`）｜④CMF 半字节搞反 `13`＋红｜⑤界删 `n/8` `1`＋红｜⑥界加宽 200 `0`＋**金标红**｜⑦删预筛 `1`＋红（`容量=界-1` 那一档）｜**⑧载荷负码折成 CAP：`fails=0` 且金标一致 = 两判据全绿**。⑧ 与 §278 的注入⑤ 同族：**预筛与载荷同式 ⇒ 载荷侧的 CAP 今天取不到**，所以「透传还是折成 CAP」在 F 段没有任何读数 —— 这一格在账本里写成**不可达**，不写成已覆盖。★⑦ 的红因不在 `!` 行里：那一档是「无条件打印读数 + 判期望值」的形状，`bad` 加一而不另印 `!`（与 §95.4「每处不符都要留一行输出」的口径相比，它留的是**带期望值的那一行**，读数照样查得动）。
+- **基线双份真相**：新脚本一开始把 pristine 放 `/tmp`，改成仓内 `tests/data/hub_deflate_enc_inject_base.bs` 走 `tests/inject_base_sync.sh` 的成对比较（`pairs=62`，我这一对 **OK**；余下 3 条 DIFF 是 `inject_apng.py` 两条 + `inject_png_adam7.py` 一条，**属图像域既存红灯，本轮按口径只报不修**）。★顺带又踩了一次 §280 记过的那格量具车：第一次跑 `bash tests/inject_base_sync.sh 2>&1 | tail -8` 读出 `sync rc=0`，而它实际是 **FAIL** —— `$?` 是 `tail` 的。去管道重跑才拿到 rc=1。**这条已经在 §280 写过一次，我还是犯了**，说明它得靠「凡是下结论前先问 `$?` 是谁的」这类**写进脚本**的纪律，而不是靠记住。
+- **裁判成功时不打印**（`zlib_ref_check.py` 与 `zip_ref_check.py` 同口径）：`proc_run` 的子进程与案体**共用 stdout**，而 `run.sh` 用 `--run --quiet >file 2>&1` 收金标 —— 裁判一打印，那几行就排在案体所有行**之前**（案体自己缓冲、子进程直写），金标凭空多一段与判据无关的前缀。失败时 `fail()` 照样打印并把「小端读法正好相等」这类 hint 写进去，那一行正是要进金标当红因的。
+- **账本**：`tests/expected/deflate_roundtrip.out` **24 → 35 行**（`diff` 只有 `19a20,30` 一处 ⇒ **纯新增 11 行**，前面四段读数一字未变）；`tests/expected/gap_todo.out` **删 5 / 加 5、总行数 301 不变**（★按 §272 口径这次 bless **不是纯新增**）；`gap_todo_inject_base.bs` 重新同步后 `inject_gap_todo.py` **24/24**、`[基线绿] 还原后 0 红`；`bash tests/run.sh =deflate_roundtrip` → **PASS=1 FAIL=0**；`bin/bshost … --check` 两份都 rc=0；`bash tests/scan.sh` → **files=212 clean=212 total_errors=0**。夹具重建前先**不改脚本重跑一次**逐文件 `cmp`：**26/26 全等** ⇒ 新增 `noise.raw` 是唯一变化。
+- **本轮刻意没做**：①PNG 写侧仍只写 stored（`png.bs` 属图像域，按既定口径不动）——★本条原本是它「要真 deflate」的**前置**，前置现在就位了，但本轮没顺手接上，接线与金标是另一轮的事；②`T-CMP-DYNHUFF`（动态表编码器，WEAK/M）是下一格；③`run.sh` 的「缺金标 ⇒ `continue` 且 rc=0」形状仍未改（§280 记过）；④图像域那三条注入基线红灯不修；⑤`hub_zlib_encode` 没有接进任何**产品**代码（今天唯一的调用者是门禁）—— 这是如实状态，不是遗漏：容器 API 先有判据再谈使用者，反过来就会把「没人用过的形状」当成契约钉死。
+
+## §282 收 `T-CMP-DYNHUFF`（WEAK/M）：动态 Huffman 表 + 三档取最小落地，`hub_deflate_best` 写出来的**当天**就被门禁撞出第二个真缺陷 —— 候选发进 `out` 而不是草稿缓冲 ⇒ 返回值、python 裁判、自家闭环**三处全绿**，只有「界外一字节」那一格读得出来；★★另一件不在缺口条里的账：`--check` 对**类型相同**的两个同名 `fn` 完全静默、运行时**先 import 的那份赢**，而仓里 `tests/name_uniq.sh` 一直查得到 —— 它只是**从没进过任何一键路径**；2026-10-31
+
+- **落地的六件**（缺口条 `want` 点名的三件 + 量出来的三件）：①`L1-base/hub_deflate_enc.bs` 第八节 `hub_deflate_dynamic`（字面量/长度/距离三张直方图 → 两张 ≤15 码长表 → CL ≤7 码压表头（19 项按 RFC 置换序）→ RLE 16/17/18 → 发射）；②第九节 `hub_deflate_stored` 与 `hub_deflate_best`（三档**各真发一遍**取最小，★不「估位数」：估出来的位数与实际发出去的字节数是两份真相，差一字节就选歪而没有任何一格会红）；③分派点**两处，正是缺口条点名的两格** —— `hub_gzip_encode`（`L4-domain/compression/hub_gzip.bs:116`）与 `hub_zip_add` 的 deflated 条目（`hub_zip.bs:642`），另把 §281 那个 `hub_zlib_encode` 的载荷同时改走 best；④`tests/cases/deflate_roundtrip.bs` 新增 **G 段**（七档夹具 × 五条判据）；⑤新外部裁判 `tests/tools/deflate_raw_check.py`（裸 deflate：解得开 + 必须读到 EOB + 声明长度内无残余字节；★不判压缩率）；⑥`tests/tools/hl_limit_check.py` 的 `--bs` 模式 + 新反向注入 `tests/tools/inject_deflate_dyn.py`。
+- ★★**真缺陷那一格的读数（三判据全绿、只有一格红）**：`hub_deflate_best` 的第一版按「fixed 直接发进 `out`，更小的候选再覆盖它」写 ⇒ **没被选中那一档的尾巴留在 `out` 里、比返回长度长**。症状：返回值对、`hub_inflate` 闭环逐字节回原、python zlib 也解得开 —— **三处全绿**；抓着它的是 §281 为 `hub_zlib_encode` 立的那条「界外一字节未被动过」自检，红在 `rep.dyn` 第 **34** 字节、`noise` 第 **4107** 字节。改法：**候选一律先发进 `ptr_calloc` 的草稿缓冲，`out` 只接收中选者那一次写入**（`hub_deflate_enc.bs:1166` 起把这条写成了注释里的判据）。谁能让它变红：注入 **N**（`fails=3`，首条红因 `! zl rand.dyn 写越出声明长度（第 304 字节被改）`）。
+  ⇒ 口径补一句：**「缓冲区写入范围」这一维，任何只读返回值或只读 `[0, rc)` 的判据都读不出来** —— 写宽、写歪都在界内，越出去那一字节只能由「声明长度之外不许动」正面看守。而那条自检本轮**值了两次**：§281 为容量界立的，§282 顺路守住了写入范围。
+- ★**读数：「三档取最小」不是照抄 zlib 的形状，是被金标逼出来的形状**（`fixed / dyn / best` 三列都印进金标，单位字节）：
+  | 夹具 | 原始 | fixed | dyn | best |
+  |---|---|---|---|---|
+  | `text.dyn` | 1800 | **61** | 62 | 61 |
+  | `rep.dyn` | 10000 | 68 | **28** | 28 |
+  | `rand.dyn` | 3072 | **298** | 308 | 298 |
+  | `tiny.dyn` | 1 | **3** | 12 | 3 |
+  | `empty.dyn` | 0 | **2** | 12 | 2 |
+  | `noise` | 4096 | 4325 | 4148 | **4101**（stored 胜） |
+  | `src.dyn` | 8192 | 4689 | **4069** | 4069 |
+  缺口条当年那条 probe（8192 字节源文：本仓 4707 / python level9 4057 ⇒ **宽 +16%**）现在读到 **4069 vs 4045 = +0.6%**。★**动态并非处处赢**：`tiny`/`empty` 上建表 + 表头那点固定开销收不回来（12 vs 3、12 vs 2）⇒ 写成「永远动态」红在那两行，写成「永远固定」红在 `rep`/`src`，写成「永远 stored」红在 `noise`。**三个方向都有探头**，这才是判据 ② 那条 `best == 三档最小` 断言的形状。
+  ★容器侧的连带读数（这一档**必须**动的金标行）：`rep` 在 gzip 里 86 → **46**、在 zlib 里 74 → **34**；`noise` 4331 → **4107**（正好等于 §281 记的 python `zlib9` 读数）。而 `zip_roundtrip.out` **一字未变** —— 它那几档夹具上 fixed 仍是最小 ⇒ 这是「分派在选」的证据，不是「到处都在抖」。
+- ★★**min 断言挡不住「这一档全灭」**（本条最结构性的一格，也是判据 ⑤ 的全部理由）：`ld < 0`（动态档建不出表）时「三档最小」就是 fixed，于是 ② 那条断言、闭环、python 裁判**全绿** —— 新写的两百行动态代码可以一行都没进过流。⇒ G 段另立两条计数并印进金标：`动态档中选 2 份 / stored 档中选 1 份（两档各须 > 0）`，任一为 0 直接红 `! 有一档从没被选中过：新写的代码没进过任何一流（§278）`。注入 **K**（把动态档那道 320 上界改成恒不满足 → `fails=8`，红因 `! G text.dyn dynamic rc=-4`）与 **J**（stored 永不参战 → `fails=2`）是这两道计数**有牙**的证据。
+- ★**判据 ④ 为什么要 `--bs` 这半边**：`hl_limit_check.py` 早就是「python 镜像重写 + 暴力枚举」，但镜像判的是「**这条算法设计**对不对」，它**一行 BS 代码都没读过** —— 把 `dflc_huff_lens` 的配平循环改坏，镜像照旧全绿。现在 G 段把 **BS 自己产的表**落成 64 字节定长记录（`n=2..6 × L=2..5 × g=0..14` 里满足 `2^L ≥ n` 的 **270 组**，含「全等权重」与「最后一符号极重」两种边界），交裁判判三件事：合法 / 成本不小于暴力最优 / **镜像建得出而 BS 说建不出**。金标那行读数：`判 270 组全部合法且成本不小于暴力最优；非最优 5 组（最大差 162）、两侧都建不出 0 组、与镜像分配不同 0 组` ——★只有「非法」与「成本小于最优」是判据，后三个数是**记录**（不会红的必须印出来，§277 那条口径）。裁判的「回执」写文件不写 stdout：子进程与案体共用 stdout，一打印就排到金标所有行**之前**（§281 同款，这次照办）。
+- ★**限长码长表不宣称最优**：仓里第一版按教科书移植的是 package-merge，暴力对照 **1244/1500 组非法**（我把「选取」写成了按项数累加）⇒ 整体换成现在这条**测过**的两队列建树 + 整数 Kraft 配平（zlib 的 `blur_tree`/`build_tree` 同族，启发式）。它**不是**最优算法（270 组里非最优 5 组、最大差 162），所以那一列必须印出来：★哪天换成真正最优的算法，「非最优」归零就是那次改动的回归判据。★这一格也是「**已验证的路径别整体重写**」（§231）的反面教材：package-merge 是**没验证**就被当成标准答案抄进来的。
+- ★★**同名遮蔽（不在缺口条里，是本轮最贵的一格工具链账）**：第九节写 `hub_deflate_stored` 时，`L1-base/hub_deflate.bs` 里**已经有一个同名同签名**的旧 stored 函数（解码侧遗留件）。`bin/bshost --check` 对**类型相同**的两个同名 `fn` **完全静默**（它只报跨类型的撞名），而运行时**先 import 的那份赢** ⇒ 症状不是「编译不过」，是「stored 档产出的字节与我刚写的那份不符」。改法：解码侧那份更名 `deflate_stored_legacy` ——★它**零调用者**（全仓只剩它自己的定义与两条注释里提这个名字）⇒ 改名不漂移任何金标、也不需要动任何调用点。★★而**能查这件事的工具仓里早就有** —— `tests/name_uniq.sh`，问题是它**从没进过任何一键路径**（§277 已经为压缩五道记过同一条账，这是第二次撞到同一族）。本轮：给它加 `RESULT: PASS/FAIL` 以对上 `all_gates.sh` 的聚合形状，并接成**第十二道**门禁（自校验 `have=12 want=12`）；实测 `files=647 closures_with_dup=0 dup_pairs=0`。⇒ 口径：**「门禁存在」与「门禁在跑」是两件事**，一条不在一键路径上的判据等于没有判据。
+- **十七格反向注入**（`tests/tools/inject_deflate_dyn.py`，每格末行都眼看「已还原（cmp 一致）」）：**有牙 15/17**。表头/程序那一族预期红在 ①外部裁判（本仓 inflate 与 inflate 是同一批人按同一份 RFC 写的，表歪了两侧一起歪、闭环照绿而 python 当场拒 —— §277 那条口径）：A CL 按自然序发射 `fails=13`｜B RLE 16 允许跟在码长 0 后 `13`｜C `HCLEN` 多削一格 `13`｜D `nlit` 少算一格 `15`｜F 码长表拼接索引差一格 `8`｜M 码号发射改位反转 `30`｜O stored 的 NLEN 不取反 `4`｜P stored 删字节对齐 `4`。选档那一族：I 选最大而不是最小 `7`（红在 ②`best 62 != 三档最小 61`）｜J `2`｜K `8`｜N `3`。★**两格实测无牙、账本写成不可达而不是已覆盖**：E（CL 上限 7 放宽成 8 ⇒ `fails=0` 且金标一字不动，因为 7 层本来就装得下 19 个码字，放宽**无从显现**）、L（距离表不再补齐成完备表 ⇒ 单码 Kraft 不满的表 python 与自家 inflate **都有旁门**，两份产物字节数还一样）。★**三格只红在金标**：G 建树 tie-break 改成先取叶子、H「最重配最短码」配反、E2 CL 上限削窄成 4 —— 表合法、解得开、② 的断言也成立，只是字节变多；这与 §281「界写宽只有金标能红」同族 ⇒ **压缩率那一维由读数看守，不由案体看守**。★另有一条预判被实测推翻：写脚本时判 O「python 的 inflate 不校验 NLEN，所以这格只有自家裁判红」，实测 `fails=4` 且红因来自 python（`Error -3`）—— 外部裁判**在校验**；判据的效力只能实测，不能按对第三方实现的印象写。
+- ★**夹具集里第一次有外部产的动态块**：新增 `src.dyn.raw`（`L1-base/hub_deflate.bs` 前 8192 字节；选真文件而非随机文本，因为动态档赢就赢在**偏斜分布**上：中文注释 UTF-8 三字节 + ASCII 代码两簇），生成脚本**自己 assert python level9 的首块是 BTYPE=2**，不是动态块就退出 1。⇒ 此前解码侧动态表的外部证人**一份都没有**（`rep.dyn` 是自产），「拿自产流喂自产解码」正是 §277 拒绝的形状。★代价如实写进脚本注释：夹具**入库**，源文后续被改动时 `src.dyn.raw` 不跟着变 ⇒ 它代表**生成当日**那份源文。
+- **账本**：`tests/expected/deflate_roundtrip.out` **35 → 45 行**（`diff` = **改 2 增 10**，改的正是 `rep`/`noise` 两行容器字节数 —— 这一档**必须**动的读数）；`gzip_roundtrip.out` **改 1 行**（`rep` 86 → 46）；`zip_roundtrip.out` **未变**；`plans/gap_todo.bs`（缺口条正文所在就是这个文件，跑法是 `bin/bshost plans/gap_todo.bs --run --quiet`）改 `T-CMP-DYNHUFF` 五字段 + `T-CMP-ZLIBENC` 那条「下一格」指针 ⇒ `gap_todo.out` **删 5 / 加 5、总行数 301 不变**（★按 §272 口径这次 bless **不是纯新增**）；`gap_todo_inject_base.bs` 重新同步后 `inject_gap_todo.py` **24/24**、`[基线绿] 还原后 0 红`。
+- **收口验证的四份数**（每一句都是**不带管道**跑出来的，`tail` 只读已落盘的日志 —— §280/§281 记过的那条量具车纪律本轮照办）：①`bash tests/compression_gates.sh` → **压缩族 5 道全绿 / RESULT: PASS**；②`bash tests/all_gates.sh`（新十二道）→ **11 绿 1 红**，红的只有既存那格 `inject_base_sync.sh`（三条图像域基线 DIFF：`inject_apng.py` ×2、`inject_png_adam7.py` ×1；本轮**新加的那两对基线** —— `hub_deflate_enc_inject_base.bs`、`gap_todo_inject_base.bs` —— 都在 OK 侧），★`name_uniq.sh` 作为第十二道**第一次在一键路径上跑**并 PASS；③`bash tests/name_uniq.sh` 单跑 `rc=0`；④全量 `bash tests/run.sh` → **PASS=241 FAIL=1**、金标 **236 份逐字节相符 / 1 份缺金标**（`long_string`，§273 记过的那格）。★那唯一一条红是 `apng` 的 SIGSEGV（`exit 139`，既存、按口径只报不修）——**本轮没有让任何一条既存红变绿，也没有让它变多**。
+- ★**这一句里的两个数当日就被复算推翻，2026-10-31 就地更正（详见 §283）**：全量 `bash tests/run.sh` 落盘读数是 **PASS=235 FAIL=1 SKIPPED=33（探针/活服务 33，欠金标 0）**，不是 241/1；`tests/expected/long_string.out` 也已经在册 ⇒「1 份缺金标」归零。★241 与它自己同句报的 33 跳过**在算术上凑不回**范围 269 件（241+1+33=275），而仓里两份落盘日志（11:33 与本轮）都是 235 —— 也就是说这一格是**抄了一个没复算的数**，正是本节开头那句「不带管道跑」所要防的那一族，而它防住了 rc、没防住**读数本身**。原文保留是为了让「当时写了什么」可复核。
+- **量具车本轮照办了 §280/§281 记的那条纪律**：所有门禁**不带管道**跑（`> log 2>&1; echo rc=$?`），`tail` 只用于读**已经落盘**的日志 —— 上一轮那条「`$?` 是 `tail` 的」没有重演。
+- **本轮刻意没做**：①**图像域一律不动** —— PNG 写侧仍只写 stored，`hub_deflate_best` 这个前置就位两轮了，接线与金标是另一轮的事；②`T-CMP-ALGOFAM` / `T-CMP-STREAM`（多块、流式编码）/ `T-CMP-TYPECODE` 按本轮既定口径**只记不补** ⇒ **压缩族这一轮到此收**；③`run.sh` 的「缺金标 ⇒ `continue` 且 rc=0」形状仍未改（§280 记过）；④`inject_base_sync.sh` 那 3 条图像域注入基线红灯（`inject_apng.py` ×2、`inject_png_adam7.py` ×1）不修、只报；⑤apng 门禁的 SIGSEGV 只报不碰。
+
+## §283 注入工具链的平台口径收口：**30/35 支**工具逐支跑通、5 支平台受限（逐支实测原因）；★★真正的产出是 —— **「基线同步」这道门禁在这台机器上一次都没跑过**，搬进 Python 后**一次抓出 4 处注入残留**，而它们对应的门禁**当时全绿**；2026-11-01
+
+- **先复算 §282 末尾那条前向引用**：全量 `bash tests/run.sh` 的落盘读数是 **PASS=235 FAIL=1 SKIPPED=33**（探针/活服务 33、欠金标 0），`tests/expected/long_string.out` 已在册 ⇒「1 份缺金标」归零。★本轮**没有重跑**全量，这个数来自仓里两份落盘日志；引用它是为了把 §282 那格的更正落到实处，不假装是这一轮的实测。
+- **起因是「18 条判据是否承重」这一问，撞出来的第一道墙却不是判据**：`tests/tools/inject_apng.py` 一跑就崩 —— `for sig in (SIGINT, SIGTERM, SIGHUP)` 的**元组在进循环前就构造**，原有的 `except (ValueError, OSError)` 拦不住 `AttributeError`。仓里 **15 支**脚本同款（`inject_*.py` 13 + `mutate_*.py` 2），统一改成 `getattr(signal, 'SIGHUP', None)` + `filter(None, ...)`：POSIX 行为一字不变，没有信号的那侧自动跳过。
+- **★★第二道墙是这一轮最贵的一条**：注入后 19 条**全报 `[compile]`**，而基线自检是绿的。根因是**文本模式回写**——`open(SRC, 'w', encoding='utf-8')` 在 Windows 上把 `\n` 全翻成 `\r\n`，而**词法器不接受 `\r`**（实测整份文件 `导入文件语法错 (533 处)`，汇总台阶是 `编译错误 (844)`）。于是「注入」变成了「把源文件改成非法语法」，红集恒空 —— 这种**假阴性最危险**：它长得像「判据不承重」。判法是把回写改成**字节级**（`open(..., 'wb')` / `newline=''`），全仓 **95 处**（70 处单引号 + 25 处双引号）。
+- ★**双引号那一批是漏网之鱼**：第一轮只匹配了 `'w'`，`open(TARGET, "w", ...)` 那 **25 处**没被改到 ⇒ `arrow_stream` / `flatbuf` / `gap_todo` / `net_pipe_*` / `ssh_transport` / `zlib_enc` / `jpeg_reject` 这 8 支**全量空红集**（`== 通过 3/13 ==`、`3/17`）。⇒ 口径：**批量修一定要连两种引号一起扫**，「改过了」不等于「改全了」。
+- **第三条同族缺陷：`subprocess(..., text=True)` 不给 `encoding`**（**41 处**，34 个文件）。Windows 按 cp936 解 UTF-8 子进程输出 ⇒ 读线程抛 `UnicodeDecodeError`、`stdout` 变 `None` ⇒ `AttributeError: 'NoneType' object has no attribute 'splitlines'`。另 **7 处** `open()` 连 `encoding` 都没给（`inject_csv.py` 读 `BAK` 直接崩；写回则会把 UTF-8 源码写成 GBK）。
+- **`jpeg_reject` 的「崩溃作证」四改**（这一族靠「不拒就死」承重，门禁一格不红是设计，不是缺口）：①`rc < 0` 判据在 Windows 上永不成立（崩溃回的是**正数 NTSTATUS**）⇒ `died_hard(rc)`：`rc < 0 or rc >= 0xC0000000`；②BS 运行时 abort 在 POSIX 是 `-6`、在有信号的系统之外是 `exit 3`，够不着 NTSTATUS 区 ⇒ 改成「**没红就一律做归因**，由最小桩自己判（期望夹具死、供体跑完）」；③`/tmp` + `stdbuf` 换成 `tempfile.gettempdir()` + `stdbuf` 存在才加；④★**新坑**：`@PATH@` 拼进去的是 Windows 反斜杠路径，而它落在 BS 的**字符串字面量**里会被当转义（`\b`/`\t`/`\r`）⇒ 桩编译不过（rc=1）。换正斜杠后两条都转「承重·崩溃作证」：`rj_samp_lower`（`rc=3`，死在 `jpeg_decode` 里）、`rj_nfc2_accept`（`0xC0000005`，死得连 `slurped` 都没落盘 ⇒ 由 NTSTATUS + 供体对照作证）。**26/26**。
+- **账本补正 7 处**（都不是实现问题）：`inject_apng.py` 3 处 —— `ad_num_den_swap` / `ad_plays_offby1` 的期望集缺了 16 位档新夹具（`vp_2f_2x2_gray16.*` / `vp_2f_4x3_rgb16.*`），`emit_row_marker` 的模式指向已被重构掉的 `y * cw * ch`；顺带发现位深 16 那一腿的「行首标记跳过」是**同一规则的第二份拷贝**、当时无注入打到它 ⇒ 补 `emit_row_marker16`（18 → **19 条**）。`inject_hub_audio.py` 4 处（① 的模式被新插进来的 `a.bits = ...` 一行隔断；⑮⑯⑰ 的 `hub_audio_q16` 单档已扩成 `hub_audio_qscale` 四档、尺子参数化）—— 这就是 §275 记的那笔「未修，如实记名」，本轮**结掉**。`inject_wav.py` / `inject_aiff.py` 的 `quant_truncate_32767`：尺子参数化后**单改一行再也复现不出「×32767 + 截断」这个历史合成形状** ⇒ 改成一次替换整块（尺子与取整方向），**名字保留**（`plans/gap_todo.bs` 按名引用它）。实测红集与 §275 记的一致：wav 4 条（全 `enc.*.bytes`）、aiff **11 条**（`enc.live.stale` / `enc.rt.px` / `enc4.live.stale` / `enc8k.s0..s7`）。
+- ★**aiff 的 8 位注入方向被 §274 反过来了**：口径订正后 AIFF 8 位是**有符号补码**，旧注入「去掉 `-128`」的前提已不存在。改成「让补符号那一判永假」（u8 最大 255，判 `>= 256`），名字按**缺陷方向**改 `bps8_treated_signed` → **`bps8_treated_unsigned`**（留着旧名会指向相反的事实）。红集 4 条，旧期望集前缀恰好覆盖。
+- ★★**四份注入残留（本轮唯一一类「源件被改坏、而门禁照绿」）**：`dec_idct_read_u8`（`jpeg_dqt` ③）、`rj_sof14_accept`（`jpeg_reject`）、`arith_restart`（`j_rst_i + 2`）、`arith_prog_disp`（`when se > 0:` 被换成无条件 `return 0`）。四处都在 `L4-domain/codec/image/jpeg.bs`，四处都**不红 `tests/cases/jpeg.bs`**（打的是别的案）⇒ 门禁绿、`git status` 也只是 ` M`，**只有逐字节比对基线和源才看得见**。来源是**并发**：一支全量批跑被放到后台、与分块跑同时改同一批源件，工具被中断时 `finally` 没跑到。全部按 `tests/data/jpeg_inject_base.bs` 还原，还原后 `tests/cases/jpeg.bs` **rc=0 零红**。
+- ⇒ **口径（本轮最该记住的一条）：反向注入工具必须独占跑**。每支都会改写 `L4-domain` 下的源件，两支并行等于互相往对方补丁上打补丁；而**被中断**的那次留下的不是崩溃日志，是「源件里多一个缺陷」。任何并发跑过的结果都不可信 —— 本轮 `jpeg_arith` 曾报「承重 1/11、10 条族外新红（`psapp0ver.app0ver`、`dri.*.nrst`）」，干净源下重跑是 **11/11**，那些格子是污染态下编译出别的东西的假象。
+- **基线同步门禁搬家（`tests/inject_base_sync.sh` → `tests/inject_base_sync.py`）**：原来那段判据是 bash 里的 heredoc，**在这台机器上根本跑不到**（没有 bash）—— 而这正是唯一能抓上面那四份残留的网。同时它按 `SRC*`/`GATE*` 这几个**名字**配对，用 `GATES = {案: (源, 基件, 门禁案, 门禁基件)}` 字典声明的 `inject_latex_rst.py` **整支不在网内**；搬进 .py 时一并认了字典形式：**61 对 → 67 对**（`latex`+`rst` 各 2 对）。`.sh` 收成一层 `exec python3 tests/inject_base_sync.py` 的壳，避免「一份逻辑两份实现」。★搬的时候自己踩了一格：求值器写成「`os.path.join` 里只要有一项求不出就整条放弃」，而 `ROOT` 是 `Name` 节点 ⇒ **67 对只剩 4 对**、还报 PASS。正确口径与 bash 版一致：**丢掉求不出的项、把剩下的拼起来**。⇒ 「门禁报 PASS」和「门禁数够了」是两件事，**判据的数量本身也要有判据**。
+- ★★**顺着「还有没有东西在网外」再查一层，查出的不是 mutate 而是 csv**：盘上 `*_inject_base.bs` / `*_gate_base.bs` 共 47 份，只有 **`csv_inject_base.bs`** 没被任何一对引用 —— 看着像孤儿，实则是 `inject_csv.py` 把干净基线叫 **`BAK`** 而不是 `BASE` ⇒ **它那对一直不在同步网内**（基件落后时注入会把修复静默回滚，与本节开头那条完全同形）。已按**可选配对**收进来（文件在就比、不在就 SKIP，因为多数工具的 `BAK` 是 `SRC + '.apnginj.bak'` 那种临时备份）⇒ **67 → 68 对**，实测该对 `diff=0`（顺带证明它没落后）。
+- ★**`tests/mutate_*.py` 不是漏网，是本来就没有可纳的**：它们一支都不声明基件，还原靠内存里的原样副本（`mutate_icon_path.py` 的 `GATES` 是 `(源, 门禁案, 金标 .out)` 三元组，还原另走 `preflight()` 的 sha 对照，比 `cp` 更安全）。仍把 `mutate_*.py` 纳入扫描：实测**仍是 68 对、diff=0** —— 这是「扫了但没东西」，不是「没扫」，两种绿在日志里长得一样，所以要把哪一种是说清。
+- **逐支实测（30 支全绿，数字是各自收尾行）**：`apng` 19｜`anim_gif` 16｜`hub_audio` 18｜`wav` 17｜`aiff` 15｜`csv` 13｜`av_sync` 17｜`arrow_stream` 13｜`flatbuf` 17｜`gap_todo` 24｜`subtitle` 15｜`timed_text` 28｜`latex_rst` 14｜`xml` 15｜`render_media` 7｜`png_adam7` 6｜`video_enc` 2｜`video_ximg` 6｜`net_pipe_i64` 1｜`net_pipe_plan` 6｜`jpeg_app0` 2｜`jpeg_arith` 11｜`jpeg_arith_enc` 25｜`jpeg_arith_enc12` 12｜`jpeg_dqt` 3｜`jpeg_enc12` 8｜`jpeg_exif` 9｜`jpeg_lossless` 10｜`jpeg_reject` 26｜`jpeg_restart` 9。**不承重、未命中一律 0**；声明的缺口照旧全绿记名。
+- **5 支平台受限（逐支实测原因，不是账本问题）**：`deflate_dyn` / `zlib_enc` —— 门禁自己调 `rm`（`'rm' is not recognized`），13 格全「落盘失败」，工具正确地拒绝出结论；`mqtt_read` —— 干净源下门禁直接 `0xC0000005`、**零行输出**；`net_pipe_sendrecv` / `ssh_transport` —— 干净源下门禁本身就 **23 / 8 红**（要起后台活服务）。★这五支的共同点：**门禁本身依赖 POSIX 工具或活服务**，与注入账本无关；它们的「不绿」是环境读数，不是覆盖率读数。
+- **本轮刻意没做**：①没有重跑全量 `run.sh`（§282 的数只做引用，不做新结论）；②`mutate_*.py` 那一族（另有 20 余支）没有逐支跑，只顺手修了它们的 `text=True` 与写回；③上面 5 支平台受限的门禁**没有改写成跨平台**——那要动案体本身（`rm` 换成 BS 自己的文件操作、活服务换成本地回环桩），是另一轮的事；④`inject_base_sync.py` 纳的是 `tests/tools/inject_*.py` + `tests/mutate_*.py` 的**声明式**基件，`inject_csv.py` 那种走 `BAK` 的已收（上面那条）；仍未收的是「**基件不存在、靠临时文件还原**」的工具（`inject_apng.py` 的 `SRC + '.apnginj.bak'` 一类）—— 它们在运行期自己备份、自己还原，没有可静态比对的第二份真相，只能靠 `--probe` 跑一次看红集。
+
+## §284 同名同类型 `fn` 从「静默覆盖」变「编译期报错」：★这一格要过两道关 —— **函数会被登记两遍**、**`extern` 声明本来就允许重复**；两侧同改后反例两侧各 1 条、正例两侧 `rc=0`；2026-11-01
+
+- **起因**：§282 记的那格（`hub_deflate_stored` 被同名同签名的旧函数遮住）当时只补了 `name_uniq.sh` 这道**源码文本层**的闸，编译器本身仍静默。`plans/release_readiness.md` 把它列为 S8.2（P1，2 h）。
+- **根因是 `add_sym` 里的一行排除**：`compiler.c:2026` 的判据原是 `s->type == type && type != SYM_FUNCTION`，注释写「函数重复定义: 不报错，允许重载（与 frontend.bs 一致）」。★但 BS **没有重载**：`find_sym` 只按名字查、不按签名，后登记的那份把前一份的 `data_type` free 掉重挂 ⇒ 唯一的效果就是「静默遮蔽」。那句「允许重载」是一个**从未成立过的前提**，而它被当成理由写在了判据里。
+- **第一次改就撞墙**：把排除去掉后 `make bootstrap` 报 **612 条** E0003，全部指向 `bs_host.bs` 自己的函数（`bh_report` / `bh_cfg_str` / `bh_errln` …）。根因：函数会被**登记两遍** —— `semantic_check` 开头「预注册所有函数签名」（`compiler.c:3428`）与 `check_stmt` 的 `AST_FN_DECL` 分支（`compiler.c:3058`），两遍来自**同一个 AST 节点**，`line`/`col` 必然相同。⇒ 判据改成「同类型且**位置不同**才算重复」。
+- ★★**第二堵墙是 `extern`**：改完还剩 1 条 —— `hub_time_now`。它是 `extern fn`（实现在 `bootcompiler/bscc_runtime.h`），而 `runtime.bs:235` 与 `hub_header.bs:48` **各声明一次**；两次都被 parser 建成 `AST_FN_DECL`（节点从 `fn` token 起，`col` 正好落在 `fn` 上 ⇒ 报错位置印成 `48:8`）。⇒ 判据再加一条豁免：**没有函数体**（children 里无 `AST_BLOCK`）且已登记过同名函数时**跳过登记** —— 声明撞声明不是重定义。两侧必须同形状，否则 `sema_cross` 会红。
+- **两侧同改**：`compiler.c` 的 `add_sym`、`semacore.bs` 的 `sm_add_sym` 调用点（`semacore.bs:2914` 之前先扫一遍 `has_body`）。诊断措辞逐字节一致：`[E0003] 函数 'x' 已在同一个 import 闭包内声明过. 改法: 换一个名字(BS 没有重载, 同名同签名时先 import 的那份赢)`。
+- **实测（LF 行尾，两侧各跑一遍）**：反例（同签名 `fn` 定义两次）`bscc` 与 `bshost` **各 1 条** `[E0003]`、文本逐字相同；正例（`extern` 声明两次）两侧 `rc=0`、零诊断。
+- ★**先踩了一个「测试自身」的坑**：临时用例第一版被写成 **CRLF**，`bshost` 的词法器对 `\r` 报 **8 条** `[E0001]`（而 `bscc` 容错、静默跳过）—— 差点把「行尾问题」记成「S8.2 两侧行为不一致」。临时 `.bs` 一律 `newline='\n'` 写；这与 §283 记的那条「文本模式回写把 `\n` 翻成 `\r\n`、词法器不认 `\r`」是同一件事的两头。
+- **反例进网**：`tests/data/parser_diag/dup_fn_same_sig.bs` 成为第 **26** 份夹具，由第十四道 `parser_diag_gate` 看着（判据：两侧都拒绝 / 诊断逐条相同 / 不许 `(E码)` 形状 / 诊断行不许抽到 0 条）。
+- ★**新反例把 `name_uniq.sh` 判红了**：它扫全库 `.bs`，而反例集里**故意**有重名 ⇒ 第一次跑就红在 `dup_fn_same_sig.bs`。已让它收集阶段排除 `parser_diag`。⇒ 口径：**「加一条反例」与「加一条违规」在文本层长得一模一样**，收夹具的目录必须从「源码合法性」那道闸里**显式摘出去**，否则两道闸互相顶牛。
+- **换编译器后的重跑**（不拿旧 `bshost` 的绿当新 `bshost` 的绿）：`mingw32-make` + `mingw32-make bootstrap` 四件全成；`parser_diag_gate` **26/26**；`name_uniq` **`files=627 closures_with_dup=0 dup_pairs=0`**（653 份 `.bs` − 26 份反例 = 627，原读数是 647）；`inject_restore_gate` **4 支全 PASS / 68 对干净 / 139 s**；`apng`、`gui_icon`、`wav` 等 case `rc=0`，`apng` 案仍「失败 0 项」。
+- **口径**：编译器这道闸管**被编到的**代码；`name_uniq` 管**没被编到的**（整支不在任何 import 链上、只剩在 `_unimplemented/` 里的孤儿文件）。两道各管一半，都在默认集里 —— 这不是重复劳动，是**覆盖面不同的两道网**（同 §283 那条「门禁数够了 ≠ 门禁覆盖够了」）。
+- **本轮没做**：①全量 `run.sh` 没跑（这台机器跑不了 bash 门禁，见 §283 的平台口径；`bin/bshost` 在 Windows 上输出 exe 会缺 `tcc_output_file` 符号，定点判据 [1] 也跑不了）；②两道闸的交集没做消重，保留互为兜底。
+
+## §285 view 布局从「实现里写着」变「编不过就发现」：§7.1 的字节级一致现在有编译期断言 + 一道交叉门禁；★踩到 tcc 不认 `_Static_assert`、Windows 的 stdout 是 UTF-16、以及「BS 程序的退出码 = main 最后一条有值语句」；2026-11-01
+
+- **起因**：`plans/release_readiness.md` S7.1。§7.1 的三句话（**无自动 padding**、**偏移显式**、**大小 = 最大字段结束位置**）此前只由 `gen_view` 里「逐字段补 `char _padN[]`」这一个**实现动作**撑着 —— 而实现里写着不等于成立：`view_type_size(ft)` 对某个字段类型估错一个字节，C 的落点就悄悄偏掉，BS 侧仍按自己的 `@偏移` 读写，症状是**字段串位**。这类症状在读数里长得最像「别的东西坏了」，与 §284 记的「同名 fn 静默覆盖」同族：**编译器不说话**。
+- **第一层（编译期）**：`gen_view` 在产物 C 里为每个 view 追加一行布局断言。两侧同改（`compiler.c` 的 `gen_view`、`codegencore.bs` 的对应段），逐字节一致。
+- ★**踩的第一格：`_Static_assert` 不被 tcc 认**。先用 C11 的 `_Static_assert` 写，`make bootstrap` 立刻炸：`<string>:12: error: identifier expected` + `Error -1073741819`。**产物 C 是交给内嵌 tcc 0.9.27 编的**，不是 gcc。换成 C89 的负数组技巧：
+  ```c
+  typedef char __bsl_<View>[(sizeof(<View>) == <total>) ? 1 : -1];
+  ```
+  ★代价如实记：tcc 报的是 `invalid array size`、**不带 view 名**（gcc 会印 `size of array '__bsl_Xxx' is negative`）。定位靠二分或临时打印 —— 这是这套断言已知的短板。
+- **第二层（求值期）**：`tests/data/view_layout_probe.bs` 用 `sizeof` / `offset_of` 把四项布局逐条对一遍（`VLPacked=8`、`VLTight=4`、`VLGap=16`、`VLInner=12`），**全对退出码 0、否则是失败条数**。
+- ★**踩的第二格：本机 stdout 是 UTF-16，金标路走不通**。原计划是「一条 `tests/cases/` 下的 §7.1 spec 案 + 金标」。实测 `bin/bshost <case> --run --quiet` 在 Windows 上输出 **UTF-16LE**（`\xff\xfe` + 每个字符后跟 `\x00`，apng 案 5395 字节金标 → 11054 字节输出），而 `tests/expected/*.out` 是 UTF-8 ⇒ 在本机**生成不出与 Linux 一致的金标**。所以判据改成**退出码**而不是 stdout：平台无关，两侧同一份判据。（同 §283 那条：墙不在判据，在平台。）
+- ★★**踩的第三格（这条是通用知识）：BS 程序的退出码 = main 最后一条有值语句**。写第一版 case 时末尾是 `hub_print_char(10)`，跑出来 `rc=10`；换成 `return` 仍是 **65**（`hub_print_char(65)` 的那一版）。而 `run.sh:151` 的判据是 `if [ $ec -ne 0 ]; then FAIL++` ⇒ **任何新案都必须以「求值为 0 的语句」收口**，否则被判假红。现有案能绿是因为它们末尾恰好是 `chk(...)`（返回 Void，值 0）。这条以后再写 case 会反复用到。
+- **门禁（第十五道）**：`tests/view_layout_gate.py`。判据四条：① 两侧 `--check` 都过；② 探针 `--run` 退出码 0；③ 产物 C 里**每个** view 都有布局断言（防「断言被悄悄删掉」）；④ **交叉**：把产物断言里的 `total` 与人工按 §7.1 推出来的数逐项对上 —— 只比一边的话，编译器和探针一起错会绿。
+- ✅**它第一次跑就红了，红得有价值**：四个 view 全部报 `断言说 total=9/5/17/13，按 §7.1 应为 8/4/16/12` —— 每个都 +1。原因是我做反向验证时把 `current_offset` 临时改成 `current_offset + 1`，**改回源码后忘了重建 `bin/bscc`**。这次意外把「交叉判据有效」实测了一遍：它抓的不是探针，是**编译器自己算错**。
+- **反向验证（两向）**：① 偏 1 字节时 `make bootstrap` 编不过（`bin/bscc` 编 `bs_host.bs` 报 `invalid array size`）；② 把探针期望改成 `!= 9` 时退出码 1，改回即 0。
+- **读数**：`make` + `make bootstrap` 四件全成（649328 / 648961 / 1335118 / 701994 字节 C）；`tests/view_layout_gate.py` → `RESULT: PASS`（4 个 view 的产物断言 ≡ 人工推算）；探针期望数全部与条文一致。
+- **本轮刻意没做**：① `union` 字段组（§7.6）的组宽断言没单独验 —— 它走的是 `gsz`（成员最大尺寸），与普通字段同一套 `current_offset` 推进，已随 bootstrap 全量走过，但**没有专门的探针**；② 没把 `tests/cases/` 下的 §7.1 案补上（金标路在本机不通，见上）；③ `view_type_size` 对 `string`/`Ptr`/`Bool` 那一档的映射没有逐类型探针，目前靠「全仓 view 都 bootstrap 过了」这一条间接覆盖。
+
+## §286 `@ sizeof(Ptr) + 4` 布局 12、账面 `offset_of` 0：字段偏移位从「非字面量归 0」变「编译期求值，求不出 E1030 拒绝」；★真相比计划记的「只认字面量」更糟 —— 是账实分离；2026-11-01
+
+- **起因**：`plans/release_readiness.md` S7.2 原话是「`@sizeof(...)` 偏移未实现（只认字面量）→ 实现或改规范附录 F.2」。实测先于决策：**裸 `sizeof(T)` 早已工作** —— 词法层有 `sizeof` 文本预展开（`lexcore.bs` 一.5 ↔ `bscc_sizeof_preprocess` 逐字节同构），`@ sizeof(Ptr)` 在进 parser 之前就变成了 `@ 8`。所以「只认字面量」对单项 `sizeof` 不成立。
+- ★★**真正的那一格是组合式的账实分离**：`b: I32 @ sizeof(Ptr) + 4` 在 sema 的字段提取里落 0（只认 `K_LITERAL_EXPR`），而 codegen 的常量折叠（`cg_fold` / `constant_fold`，在 sema **之后**跑）把 `8+4` 折成 12 → 产物布局 b 在 12、`__bsl_*` 断言过、**账面 `offset_of(Q.b)` 却是 0**，两侧一致、零诊断。用 `offset_of` 做指针运算或序列化的调用方拿 0 当真 → 字段串位。同 §284/§285 的族：**编译器不说话**；这条更阴的是它*说话了但说的是错的数*。
+- **修法（两侧同构，码取 1030 起的空位）**：sema 字段提取加常量求值器 —— BS `semacore.bs` 的 `sm_off_eval`（放文件级「九·五」节；★第一版把 `fn` 定义嵌进了 `sm_check_stmt_i` 的 `when` 分支里，语式不容，撤出重挂）、C `compiler.c` 的 `eval_view_offset`（★先用后声明撞 C89 隐式声明，前置声明补上）。覆盖：字面量 / 一元负 / `+ - * / %` / `K_SIZEOF`（兜底）/ 跨视图 `offset_of`（读 `VF_OFF`，此时账已落）。求不出 → **`[E1030]`**（诊断文本两侧逐字节一致），且**坏字段不入账**（`fbad`）—— 不再按 0 走重叠检查，消掉「E1030 之后又一条 `[0,4) 与 a 重叠`」的连带噪声。
+- **边界如实写进规范 §7.32 的实现注记**：`const` 标识符在偏移位、本视图自身字段的前向引用（本视图的账要等字段收集完才落 `VF_OFF`）求不出，一律 E1030 —— 是「暂不支持并如实拒绝」，不是「实现完成」。规范本来的句子里「`const` 常量及其算术组合」这条**仍未实现**，注记里点名了。
+- **验证（两侧逐字节对照）**：正向矩阵 `a@0 / b@sizeof(Ptr) / c@sizeof(Ptr)+sizeof(I32) / d@offset_of(Base.y)+12 / e@3*sizeof(I32)-4+12` → `offset_of` 全对（`8 12 16 20`）；除零 `@ sizeof(I32) / 0` → 仅一条 E1030；§285 的 off5 复测 `offset_of(Q.b)` **0 → 12**。金标回归 `view_zero_init` / `agent_ui_tpl` / `agent_wire` / `agent_ui_show` / `agent_gui_roundtrip` 五案逐字节一致；重建链 `mingw32-make`（bscc）+ `bin/bscc bs_host.bs -o bin/bshost.exe`（bshost）四件全成。
+- **刻意没做**：① `union @ N` 的 `N` 仍只认字面量（§285 ①的组宽探针一起欠着）；② `offset_of` 在**表达式位**查无此字段时仍静默发 `0`（`codegencore.bs:1046` 一族，历史行为，账面归 0 的问题在字段位已堵，表达式位另案）；③ 全量 `run.sh` 未跑（§283 平台口径）。
+- ★★**①当轮就补上了（同日同案）**：union 组基址接同一求值器（BS sema `3252` 区 / C sema `AST_UNION_BLOCK` 分支，两侧同构），求不出报 **E1030 的 union 变体**（文本两侧逐字节一致）；codegen 两侧各加兜底（字面量算术早被折叠，剩的是含 `offset_of` 的组合）。★踩了一格**两侧分叉**：求值失败 `sm_off_eval` 返回的是 **0 不是 -1**，BS 侧入账守卫只写 `base >= 0` 拦不住 —— 成员以 0 落账、E1020 连带噪声回来了，而 C 侧有显式 `if (ubad) continue` 是对的 ⇒ **两侧同构必须连「失败值的形状」一起同构**，不能只同构成功路径。补 `&& !ubad` 后两侧逐字节一致（除零各只一条 E1030）。
+- **组宽探针补上（§285 ①另一半）**：`tests/data/view_layout_probe.bs` 增 `VLUGroup`（`tag: U8 @ 0` + `union @ sizeof(Ptr){I32, Ptr}`）——判据三条：组内成员**同址**（`offset_of(a)==offset_of(b)==8`）、组宽 `sizeof==16 = 8 + max(4,8)`；基址顺手钉住组合式那条链。第十五道门禁 `view_layout_gate.py` 的交叉推算表同步（`'VLUGroup': 16`）。★门禁自己也踩了 GBK 打不出 `⇒` 的平台坑（打一半就断、退出码 1 —— 「门禁红」与「门禁没跑完」必须分得开），与 `spelling_probe` 同修法。读数：探针两侧 `--run` 均 0；`view_layout_gate.py` → **RESULT: PASS**（5 个 view 的产物断言 ≡ 人工推算，含 VLUGroup）。
+- ★★**②「表达式位 `offset_of` 静默发 0」同日闭合，根因比记的更深 —— 是一层启发式**：`offset_of(Nope.a)` 此前**两侧一致零诊断通过编译、运行印 0**。剥开是三层叠加：① sema 守卫只认 `TYPE_NAME` 形节点（这条是虚警，parser 对任何标识符都回 `TYPE_NAME`）；② 真正放行的是判据里的启发式——C `is_view_type` / BS `sm_isviewty` 对**大写开头的未知名猜「是视图」**（`return 1`），`view_type_size("Nope") < 0 && !is_view_type("Nope")` 永假 ⇒ 检查被豁免；③ `offset_of(I32.f)`（基本类型）走同一豁免也静默发 0。修法（两侧同构）：sizeof 判据删启发式（`vtsz < 0` 即未知）；offset_of 改查**权威注册表**（BS `vt_find` / C `view_table_find`），查无 → **`[E1031] offset_of 需要已注册的视图名`**；字段查无 → 配码 **`[E1032]`**（此前有诊断无码，按 §18.2 的 `[E` 前缀判据网漏网——S8.1 同族）。规范 §18.1 码表登记两行。★附带读数：E1032 的「同一诊断发射 3 次」在配码同轮消失，两侧各 1 条 —— 成因未追（pass 结构未动），如实记「若再现另案」。
+- **读数**：`offset_of(Nope.a)` → 两侧各 1 条 `[E1031]`（原 rc=0 零诊断）；`offset_of(V.ghost)` → 两侧各 1 条 `[E1032]`；`sizeof(Nope)` → 两侧各 1 条 `[E1031]`。重建链 `mingw32-make` + bshost 全成（全仓 view/sizeof 链在**删掉豁免**后照常通过——这正是修复要证的：豁免从来不是承重的）；金标回归 view_zero_init / agent_ui_tpl / agent_wire / agent_ui_show 逐字节一致；`view_layout_gate.py` PASS。
+- ★**[E1026] 同日落地**（§286 复算表第 3 条的「无位置 tcc 文本 + `bscc` 产物先跑再崩」形态就此消失）：callee 符号是**变量**（`SYM_VARIABLE`/`SM_VAR`）且类型为 `Ptr`/`Ptr32` → `[E1026] 不能直接调用 Ptr 形态的函数地址 'f'. 改法: …`，两侧逐字节一致、rc=1/1 同判据（`spelling_probe` D 段两案实测）。规范 §18.1 的「**尚未实现**」注记同步改写；`ONE_SPELLING.md` 复算节第 3 条更新。★踩一小格：C 侧枚举名是 `SYM_VARIABLE`（BS 侧是 `SM_VAR`），第一版按 BS 名写 `SYM_VAR` 直接编不过 —— **两侧同构连枚举名都要对表**，与「失败值 0 ≠ -1」同一课。
+- ★**`import "..." as 别名` 的误导性误报同日闭合**：此前该语法两侧 parser 都收（BS 侧还会把别名挂进 AST），到 C 引导端把别名当符号查、误报「别名未定义」——「能解析、会误报」的半开口。按 §88 先量后禁：全仓实测 0 处用法，两侧 parser 同构改为**明确拒绝**：`[E0004] import 不支持 as 别名: 语义未实现(§13.2). 改法: 直接写 import "路径.bs", 以路径为唯一名 —— 传递合并下同名文件只导入一次, 无需别名`。规范 §13.2 注记从「不要使用」改写为「两侧明确拒绝」。★同构踩两小格：① BS 侧第一版只在 `as` 后**没有**别名时才报（C 侧是 `as` 出现即报）——**判据的形状**也要同构；② BS 侧顺手把别名挂成 `K_IDENT_EXPR` 子节点，sema 拿去当标识符查、比 C 侧多出一条 `[E1005] 'd' 未定义` —— C 侧只消费 token 不挂节点，照抄。**读数**：`import "dep.bs" as d` 与 `import "dep.bs" as`（无别名）两形状，两侧 stderr 落文件 `git diff --no-index` **逐字节一致**（rc=1/1）；金标回归 view_zero_init / agent_ui_tpl / agent_wire / agent_host / agent_ui_show 全 PASS，`view_layout_gate.py` PASS、`parser_diag_gate.py` PASS、`scan.sh` 216/216、`spelling_probe` rc=0。★又一格平台坑（记账不修）：`view_layout_gate.sh` 壳里 exec 的是 `python3`，Git Bash 下跑时 `tempfile.mkdtemp` 落在 MSYS 侧 tmp、原生 `bscc.exe` 写不进 → `--emit-c` rc=0 但产物缺失、门禁假红；直接 `python tests/view_layout_gate.py`（Windows python）即绿 —— 与 §286 上文 GBK 打不出 `⇒` 同族，都是「门禁红」与「门禁没跑对」要分得开。
+

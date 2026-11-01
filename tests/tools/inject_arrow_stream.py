@@ -147,6 +147,9 @@ INJECTS = [
 
 def restore():
     shutil.copyfile(BASE, TARGET)
+    if open(TARGET, 'rb').read() != open(BASE, 'rb').read():
+        print('!! 还原失败：%s 与基线件 %s 字节不一致，立刻停手' % (TARGET, BASE), flush=True)
+        raise SystemExit(3)
 
 
 def parse_red(out):
@@ -160,7 +163,7 @@ def parse_red(out):
 
 def run_gate(timeout=150):
     p = subprocess.run([os.path.join(ROOT, "bin", "bshost"), CASE, "--run"],
-                       cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+                       cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
     return p.returncode, p.stdout + p.stderr
 
 
@@ -184,7 +187,7 @@ def main():
             print("[注入坏] %-28s 命中 %d 次（须恰好 1 次）" % (inj["name"], n))
             bad.append(inj["name"])
             continue
-        open(TARGET, "w", encoding="utf-8").write(src.replace(inj["old"], inj["new"], 1))
+        open(TARGET, "w", encoding="utf-8", newline='').write(src.replace(inj["old"], inj["new"], 1))
         try:
             rc, out = run_gate()
         except subprocess.TimeoutExpired:

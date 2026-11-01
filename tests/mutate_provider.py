@@ -40,11 +40,11 @@ SEQ_ARM = ('    when ir_kind(a, e) == IR_KIND_SEQ:\n'
 
 def run_gate():
     try:
-        p = subprocess.run(GATE, capture_output=True, text=True, timeout=60)
+        p = subprocess.run(GATE, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
     except subprocess.TimeoutExpired:
         return 124, ["<超时：60 秒没跑完>"]
     got = p.stdout.splitlines()
-    gold = open(GOLD).read().splitlines()
+    gold = open(GOLD, encoding='utf-8').read().splitlines()
     red = []
     for i, want in enumerate(gold):
         if i >= len(got):

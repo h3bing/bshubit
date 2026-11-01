@@ -1,9 +1,9 @@
 # ByteStream Hub 体系总纲
 
-> 版本：2.0（综述性总纲）
+> 文档修订号：2.0（综述性总纲 · **不是产品版本**）
 > 更新日期：2026-09-18
 > 状态：正式发布
-> 语言版本：1.0
+> 语言版本：0.5.0（与 `bootcompiler/lang_spec.md` 一致）
 > 关联文档：ByteStream 语言规范、BS 运行时库、BS 编译器规范
 
 ---
@@ -129,10 +129,19 @@ L1 提供整个 Hub 体系的原子构件，是唯一不依赖其他层的层。
 | HubText | `hub_text.bs` | 文本原语（UTF-8 视图与编码处理） |
 | HubSlot | `hub_slot.bs` | 裸对象（只以 `Ptr` 面世）按公布偏移读写具名字段（§2.4） |
 | HubFn | `hub_fn.bs` | 回调载体视图族（HubCmpFn/HubEqFn/HubEachFn…，§6.6.1 fn 字段的无表头打包） |
+| HubCell | `hub_cell.bs` | 规范 §19.3「堆 out 单元」模式的薄封装：跨帧安全回传一个 I32/I64/Ptr |
+| HubCrc32 | `hub_crc32.bs` | 标准 CRC-32 一份实现，gzip 与 ZIP 两个容器共用（不再各自抄表） |
+| HubLz4 | `hub_lz4.bs` | LZ4 块格式双向（`hub_lz4_block_encode/decode`）+ `hub_xxh32`；帧容器在 L4 `hub_lz4_frame.bs` |
+| HubInflate | `hub_deflate.bs` | DEFLATE **全集解压**：stored / 固定 Huffman / 动态 Huffman 三档全收 + zlib 容器入口 + `hub_adler32` |
+| HubDeflateEnc | `hub_deflate_enc.bs` | DEFLATE **编码侧**：LZ77 贪心匹配 + fixed / dynamic / stored **三档各真发一遍取最小**（`hub_deflate_best`）+ zlib 容器 `hub_zlib_encode` |
+
+★上表 2026-10-31 补了后五只：`hub_cell` / `hub_crc32` / `hub_lz4` / `hub_deflate` / `hub_deflate_enc`。
+本表的「模块清单」曾经停在 9 只而 `ls L1-base/*.bs` 已是 14 只 —— 与 `L1-base/README.md` 同一格账（bug.md §118）。
 
 **内存约定**：L1 不做自动回收，引用计数由 HubRef 提供；每个 Hub 必须提供 `xxx_free`。
 
-**类型段位**：1 ～ 5。
+**类型段位**：1 ～ 5。★一处例外：`HUB_TEXT = 14` 住在 L2 段（10 ～ 25）里，而它的实现 `hub_text.bs` 属 L1 ——
+`core.bs:40` 与 `L1-base/hub_text.bs` 分家，读段位表时别按「14 一定是 L2」推。
 
 **详细规范**：各模块以 `L1-base/` 目录内文件及文件头注释为准。
 
@@ -187,7 +196,7 @@ L3 把结构层数据组织为可通信、可调度的交互语义单元。
 | HubStateMachine | `hub_statemachine.bs` | 状态机 |
 | HubProtocol | `hub_protocol.bs` | 协议帧语义的抽象接口（供 L5 协议适配实现） |
 
-**类型段位**：50 ～ 60。
+**类型段位**：50 ～ 61（61 = `HUB_TIMER`，`core.bs:69`，实现并在册于 `L3-interaction/hub_scheduler.bs`）。
 
 **详细规范**：各模块以 `L3-interaction/` 目录内文件及文件头注释为准。
 
@@ -220,7 +229,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 
 ### 6.1 codec —— 编解码子域（裁决落点）
 
-**目录**：`L4-domain/codec/`（`document/` `data/` `image/` `audio/` + `codec_registry.bs`）
+**目录**：`L4-domain/codec/`（`document/` `data/` `image/` `audio/` `video/` + `codec_registry.bs`）
 
 **裁决**：编解码落 L4 领域层，不落 L6。三条理由：
 
@@ -394,7 +403,7 @@ let len: I32 = lo + hi * 256
 | 1 ～ 5 | L1 基础层 |
 | 10 ～ 21 | L2 结构层 |
 | 22 ～ 24 / 25 / 26 ～ 49 | L2：IR 用 22～24（HUB_IR_NODE / HUB_IR_ARENA / HUB_IR_MODEL），25 = HUB_INTMAP，26～49 仍为 IR 节点代数预留 |
-| 50 ～ 60 | L3 交互层 |
+| 50 ～ 61 | L3 交互层（61 = HUB_TIMER） |
 | 100 ～ 131 | L4 媒体 |
 | 200 ～ 230 | L4 文档 |
 | 300 ～ 304 | L4 字体（HUB_FONT / HUB_TTF / HUB_GLYPH / HUB_FONT_RENDER / HUB_CACHED_GLYPH） |
@@ -448,3 +457,16 @@ let len: I32 = lo + hi * 256
 - 编译器三段表示与 Pass 挂载细节：见 `L6-app/compiler/`（宿主已落地，Pass 挂载为规划中）；
 - 三个子系统谁是主体、唯一接缝与扩展动作：见 `L6-app/README.md`；
 - ACP 消息逐条语义：见 `L6-app/agent/acp.bs`。
+--- 二进制类型段位（1400 段）——已在 core.bs §1400 区间注册
+
+| 常量 | 编号 | 对象 | 结构关联 |
+|------|------|------|----------|
+| HUB_BINARY | 1400 | HubBinary 根对象 | `hub_binary.bs` 全量 |
+| HUB_BIN_SECTION | 1401 | HubBinSection | `hub_binary.bs` 节结构 |
+| HUB_BIN_SEGMENT | 1402 | HubBinSegment | `hub_binary.bs` 段结构 |
+| HUB_BIN_SYMBOL | 1403 | HubBinSymbol | `hub_binary.bs` 符号结构 |
+| HUB_BIN_IMPORT | 1404 | HubBinImport | `hub_binary.bs` 导入结构 |
+| HUB_BIN_EXPORT | 1405 | HubBinExport | `hub_binary.bs` 导出结构 |
+
+这些常量已在 `core.bs` 中注册，并同步更新 `hub_type_is_valid` 与 `hub_type_name` 的 1400 段区间。参见 `L4-domain/binary/hub_binary.bs` 中的 `view HubBinary` 定义与 `hub_header_create` 初始化流程。
+

@@ -73,12 +73,12 @@ MUTS = [
 
 def run_gate():
     try:
-        p = subprocess.run(GATE, capture_output=True, text=True, timeout=45)
+        p = subprocess.run(GATE, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=45)
     except subprocess.TimeoutExpired:
         return 124, ["<超时：45 秒没跑完>"]
     got = p.stdout.splitlines()
     red = [l.strip() for l in got if l.strip().startswith("FAIL id=")]
-    gold = open(GOLD).read().splitlines()
+    gold = open(GOLD, encoding='utf-8').read().splitlines()
     if not red and got != gold:
         red.append("<读数漂移: %s>" % " | ".join(got))
     return p.returncode, red

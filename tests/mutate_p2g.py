@@ -61,7 +61,7 @@ EQUIV = [
 def run_gate():
     """返回 (rc, 红格名册)。OK 行 == 这一刀没被任何一格抓住。"""
     try:
-        p = subprocess.run(GATE, capture_output=True, text=True, timeout=300)
+        p = subprocess.run(GATE, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300)
     except subprocess.TimeoutExpired:
         return 124, ["<超时：5 分钟没跑完（每片重发同一串 = 永远发不完）>"]
     out = p.stdout + p.stderr

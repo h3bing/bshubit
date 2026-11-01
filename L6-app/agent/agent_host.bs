@@ -2,8 +2,8 @@
 # @title: AgentHost — JSON-RPC 方法派发与会话/审批接线
 # @layer: L6-app/agent
 # @category: agent
-# @description: 把帧层接到真东西上：五个方法（initialize / session/new / session/prompt / session/cancel / session/permission）与一行进一行出的 stdio 主循环、按账户挂载会话链、会话落盘走 session.bs、审批经宿主反向发一帧 request_permission 并在「泵到答复」与「墙上截止」两条限内等 —— 拿不到答复就是拒；系统提示构建器由 host_mount_prompt 挂上，每轮 prompt 前经 OrchCfg.fill 注入链首 system 行
-# @related: core.bs, L6-app/agent/rpc_frame.bs, L6-app/agent/session.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/tool_guard.bs, L6-app/agent/orchestrator.bs, L6-app/agent/prompt_build.bs
+# @description: 把帧层接到真东西上：五个方法（initialize / session/new / session/prompt / session/cancel / session/permission）与一行进一行出的 stdio 主循环、按账户挂载会话链、会话落盘走 session.bs、审批经宿主反向发一帧 request_permission 并在「泵到答复」与「墙上截止」两条限内等 —— 拿不到答复就是拒；下行另有 ui/show（host_show_frame 装配 → host_show 泵给对端，发不出去回 HOST_ERR_NOUI）；系统提示构建器由 host_mount_prompt 挂上，每轮 prompt 前经 OrchCfg.fill 注入链首 system 行
+# @related: core.bs, L6-app/agent/rpc_frame.bs, L6-app/agent/session.bs, L6-app/agent/tool_ctx.bs, L6-app/agent/tool_guard.bs, L6-app/agent/orchestrator.bs, L6-app/agent/prompt_build.bs, L6-app/agent/ui_page.bs
 # @ai_keywords: hub, host, 派发, 会话, 审批, 超时即拒, jsonrpc, 系统提示, fill, 注入, L6, agent
 # @usage: h = host_new("/srv/store", "alice", "/root/ws/alice"); host_mount_prompt(h, ckb_default_get()); out = host_serve_line(h, line); when out != 0: 把 out 那一行写回对端并 tool_heap_free(out)
 # @complexity: high
@@ -61,6 +61,9 @@ const HOST_ERR_PERM = -105       # 审批号对不上（已答完、或本来没
 const HOST_ERR_NOTINIT = -106    # initialize 之前来了别的方法
 const HOST_ERR_NOMEM = -107      # 载体分配失败（→ 线上 -32603）
 const HOST_ERR_CLOSED = -108     # 会话已关闭（SESS_ERR_CLOSED 的转译）
+# 反向请求发不出去（没有 pump 通道 / 对端写不进一行）。它与「已下发」必须分开：
+# 调用方据此决定「这一页算不算送到过客户端」，回 0 就是在替没送到担保。
+const HOST_ERR_NOUI = -109
 
 const HOST_APPROVE_MS = 120000     # 一次审批最多等多久；到点即拒
 const HOST_PUMP_BUDGET = 64        # 一次审批最多泵几帧；泵满即拒（防坏 ask_fn 空转）
@@ -541,19 +544,25 @@ fn m_session_permission(h: Ptr, req: Ptr, o: Ptr) -> I32:
 # ----------------------------------------------------------------
 
 fn m_ui_event(h: Ptr, req: Ptr, o: Ptr) -> I32:
-    let id: Ptr = host_param_text(req, "id" as Ptr)
+    # 键名只认 `gui/README.md` §6.2 那一份 —— 线上形状只许有一处定义：
+    # session / page / i / e / v。
+    # 早先这里读的是 id / node / event / value：与客户端文档各写一半，两侧谁都没跑通过
+    # （release_readiness S6.2）。而且 params 里再放一个 "id" 与 JSON-RPC 顶层的 id 同名，
+    # 读帧的人要先分清「哪个 id」；短名与 A2UI 树上那三格 `i`/`e`/`v` 逐字相同，
+    # 客户端把节点上的那三格原样搬过来即可，中间不需要一张翻译表。
+    let sess: Ptr = host_param_text(req, "session" as Ptr)
     let page: Ptr = host_param_text(req, "page" as Ptr)
-    let node: Ptr = host_param_text(req, "node" as Ptr)
-    when id == 0 || page == 0 || node == 0:
+    let node: Ptr = host_param_text(req, "i" as Ptr)
+    when sess == 0 || page == 0 || node == 0:
         return HOST_ERR_ARG
-    let evt: Ptr = host_param_text(req, "event" as Ptr)
-    let val: Ptr = host_param_text(req, "value" as Ptr)
-    let s: Ptr = host_find(h, id)
+    let evt: Ptr = host_param_text(req, "e" as Ptr)
+    let val: Ptr = host_param_text(req, "v" as Ptr)
+    let s: Ptr = host_find(h, sess)
     when s == 0:
         return HOST_ERR_NOTFOUND
     let rc: I32 = ui_page_event(s, page, node, evt, val)
     let r: U64 = host_map(o)
-    host_put_text(o, r, "session_id" as Ptr, id)
+    host_put_text(o, r, "session_id" as Ptr, sess)
     host_put_int(o, r, "code" as Ptr, rc as I64)
     rpc_out_set_result(o, r)
     return 0
@@ -678,6 +687,64 @@ fn host_perm_frame(p: Ptr) -> Ptr:
     let line: Ptr = rpc_out_render(o)
     rpc_out_free(o)
     return line
+
+# ----------------------------------------------------------------
+# 九·二、`ui/show`：把一页的新树作为**反向请求**发给客户端
+#
+# ★补的是 release_readiness S6.1 / bug.md 8356 那一格：`ui/show` 此前**不是方法名**。
+#   上面 `host_registry_init` 那七个是「客户端发起、宿主处理」的表；而「宿主动、
+#   客户端受」这个方向（新树下发）**一个装配点都没有**，于是 `ui/event` 里的
+#   page_id 只能由外部伪造 —— 端到端闭环从来没有被跑通过。
+#   形状照抄 `host_perm_frame`：装配 → 渲染成一行 → 调用方写回对端；客户端按
+#   `session/permission` 同一语义回一行确认（不阻塞等待）。
+# ----------------------------------------------------------------
+fn host_show_frame(p: Ptr) -> Ptr:
+    when p == 0:
+        return 0 as Ptr
+    when ui_page_is(p) == 0:
+        return 0 as Ptr
+    let o: Ptr = rpc_out_new(RPC_OUT_REQUEST)
+    when o == 0:
+        return 0 as Ptr
+    let a: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a)
+    # 会话从**页上那一格**取（借用，见 UiPage.session），不从入参再传一遍：
+    # 传进来就有传错的可能，而「这一页属于哪份会话」页自己知道，两处真相只留一处。
+    ir_append_child(a, prm, ir_pair(a, "session" as Ptr,
+                    ir_text(a, host_text_or_empty(session_id(ui_page_session(p))))))
+    ir_append_child(a, prm, ir_pair(a, "page" as Ptr,
+                    ir_text(a, ui_page_id(p))))
+    ir_append_child(a, prm, ir_pair(a, "rev" as Ptr, ir_int(a, ui_page_rev(p) as I64)))
+    ir_append_child(a, prm, ir_pair(a, "tree" as Ptr,
+                    ir_text(a, host_text_or_empty(ui_page_tree(p)))))
+    rpc_out_set_id_int(o, ui_page_rev(p) as I64)
+    rpc_out_set_method(o, "ui/show" as Ptr)
+    rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    return line
+
+# 下发一页：装配 → 泵给对端 → 释放那一行。回 0 才算「送到过」。
+# 与审批那条通道共用 pump_fn，**不共用等待**：审批要等答复（有墙钟、有额度），
+# 新树只是通知式请求 —— 客户端回一行确认即可，宿主这一侧不挂起、不排链，
+# 于是也不进 HOST_PUMP_BUDGET 那套「泵满即拒」的额度里（那是给等答用的）。
+fn host_show(h: Ptr, p: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    when ui_page_is(p) == 0:
+        return HOST_ERR_ARG
+    let hv: AgentHost = *(h as *AgentHost)
+    # 先判通道再装配：没有 pump 就调用等于把 0 当函数指针用，而「没通道」本来就该如实回一个码
+    when hv.pump_fn == 0:
+        return HOST_ERR_NOUI
+    let line: Ptr = host_show_frame(p)
+    when line == 0:
+        return HOST_ERR_NOMEM
+    let sent: I32 = hv.pump_fn(hv.pump_uctx, line)
+    tool_heap_free(line)
+    when sent == 0:
+        return HOST_ERR_NOUI
+    return 0
 
 # 计数器走视图读-改-写，不写死字节偏移：偏移和视图一旦不同步，遥测数出来是错的但不会崩，
 # 那种错最难查。字段名就在 AgentHost 里，编译器能替我对。

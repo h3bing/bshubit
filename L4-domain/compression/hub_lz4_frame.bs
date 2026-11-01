@@ -1,0 +1,371 @@
+# ================================================================
+# @title: hub_lz4_frame — LZ4 帧格式（LZ4 Frame 1.6.x）双向编解码
+# @layer: L4-domain/compression
+# @category: compression
+# @description: LZ4 帧容器：decode = 逐帧循环（正常帧 + 可跳过帧）
+#   MagicNumber(0x184D2204) / FLG / BD 头**按位逐字段推进**（版本位必验 01、
+#   保留位与 DictID 明拒、C.Size 的 8 字节内容长度跳过并在帧尾回验、
+#   头校验字节**验算**、B.Checksum 逐块验算、C.Checksum 验算）
+#   + 逐块解码 + EndMark；encode = 合法头（版本 01 / B.Indep / C.Checksum，
+#   BD 块大小 4MB 档）+ 单块载荷 + EndMark + xxHash32 内容校验，
+#   产出系统 lz4 与 python lz4.frame 都能解开的帧。
+#
+#   与 gzip 容器同分层：头尾帧结构在本层，载荷编解码全部下沉
+#   L1-base/hub_lz4.bs（块格式 + xxHash32）。
+#
+#   ★2026-10-30 这一轮修掉的四格（都是「解不了真实工具产出」那一族，
+#   bug.md §95 的教训在 lz4 侧复现了一次，只是方向换到解码）：
+#   ★下面 ①②③④ 的编号**与 bug.md §277 缺陷①②③④ 一一对应**（门禁案体里
+#   写的就是那两个号）。第五格不编圈号：它在账本里是缺陷⑪，若在这里也叫 ⑤
+#   就会与 §277 的缺陷⑤（gzip 多成员）**同号不同物** —— 那正是 §118 那一族。
+#   ① **头字段长度写死**：`let pos = 7` 只跳了 FLG+BD 两字节，
+#      而 FLG 的 C.Size 位（bit3）置位时头里还跟 **8 字节 Content Size**，
+#      DictID 位（bit0）置位时跟 4 字节字典号。python `lz4.frame.compress()`
+#      **默认就发 C.Size**（实测 FLG=0x68）⇒ 本仓解码器对默认产出的
+#      .lz4 一律回 LZ4F_ERR_DATA(-2)；同一份数据关掉 store_size（FLG=0x60）
+#      就正常解出 3000 字节。仓内 12 支 lz4 夹具**全是 0x64/0x60**，
+#      即夹具形状恰好绕开失败格 —— 门禁绿着，能力读数却宽。
+#      现在按 FLG 逐字段推进（与 gzip 侧「头长按 FLG 动态算，不写死 10」同规）。
+#   ② **头校验字节只跳不验**：规格要求它 = xxHash32(头字段) 的第二字节。
+#      不验等于把任意字节流当帧头读。现在验算，长度按头字段实际长度算
+#      （含 C.Size 时是 2+8=10 字节，不是恒定 2 —— ①的连带修正）。
+#   ③ **B.Checksum 文件头写「明拒」、代码却是不验就跳过**：注释与行为分家
+#      比缺功能更坏（读数上的「拒」让人以为不会误信，实际是**默许且不验**）。
+#      现在逐块验算压缩后的块字节。
+#   ④ **可跳过帧 / 多帧串联**：SKIPPABLE 常量定义了却从不使用，第二帧起
+#      被当垃圾拒。LZ4 的帧是自_delimiting_ 的，串联与可跳过帧都合法
+#      （`lz4`  CLI 与 python 都会产出），现在外循环逐帧走。
+#   ★另有一格不编圈号：**载荷层错误码透传撞名**（账本记在 §277 缺陷⑪）——旧注释就写着「载荷层 LZ4_ERR_* 透传」，
+#      于是载荷层的 LZ4_ERR_CAP=-3 落在容器层读成 LZ4F_ERR_XXH=-3 ——
+#      「缓冲不够」（该扩缓冲重试）与「校验不过」（该判损坏）同号，处置方向相反。
+#      实测 out_cap=3 解 3000 字节帧旧版回 -3。现在载荷层返回值一律经 lz4f_map
+#      翻译，容器层对外只可能出现 LZ4F_ERR_*（新增 LZ4F_ERR_MEM=-5）。
+#
+#   仍未收（明拒，且拒得起 —— 每条都回专属错误码而不是硬解）：
+#   · DictID 置位的帧（本实现没有预置字典表）
+#   · FLG 保留位 bit1 置位（规格要求置 0）
+#   · encode 单块上限 4MB：多块切分是独立决策，不在这里假装支持
+#   · 解码侧不按 BD 档位上界拒（上限由调用方 out_cap 兜住，超出报 CAP）
+#
+#   沿袭自保纪律：位/字节推进的「位置」与「长度」两量不合并；块长字段
+#   一定在块数据**之前**；容量判定必须在**第一次写入之前**（本轮就修掉一条
+#   「先无条件写 7 字节头、再判 out_cap」的越界写）。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_lz4.bs, L4-domain/compression/hub_gzip.bs
+# @ai_keywords: lz4, frame, 容器, xxhash32, 解压, 压缩, L4, compression
+# @usage: rc = hub_lz4_encode(data, n, out, out_cap)；rc = hub_lz4_decode(src, n, out, out_cap)
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_lz4.bs"
+
+# 错误码：容器层**独立命名且独立取值**。
+# ★旧版注释写「载荷层 LZ4_ERR_* 透传」，实际是个撞名事故：载荷层
+#   LZ4_ERR_CAP=-3 与容器层 LZ4F_ERR_XXH=-3 同号。调用方拿到 -3
+#   分不清「输出缓冲不够」还是「校验不过」——前者该扩缓冲重试，后者该判数据损坏，
+#   两个处置方向相反。实测：out_cap=3 解 3000 字节的帧，旧版回 -3（看着像校验错）。
+#   现在载荷层返回值一律经 lz4f_map 翻译成容器层码，容器层对外只可能出现 LZ4F_ERR_*。
+const LZ4F_ERR_ARG  = -1   # 空参数 / 负长度
+const LZ4F_ERR_DATA = -2   # 帧结构不对（魔数/版本/保留位/头校验/块帧截断/声明长度不符）
+const LZ4F_ERR_XXH  = -3   # 校验不过（内容校验或块校验）
+const LZ4F_ERR_CAP  = -4   # 输出容量不足 / 输入超单块上限
+const LZ4F_ERR_MEM  = -5   # 载荷层分配失败
+
+const LZ4F_MAGIC = 0x184D2204
+const LZ4F_MAGIC_SKIPPABLE_MIN = 0x184D2A50
+const LZ4F_MAGIC_SKIPPABLE_MAX = 0x184D2A5F
+const LZ4F_ENDMARK = 0
+
+# FLG 位布局（Frame 格式原文）：bit7-6 Version / bit5 B.Indep /
+#   bit4 B.Checksum / bit3 C.Size / bit2 C.Checksum / bit1 保留 / bit0 DictID
+const LZ4F_FLG_DICTID    = 1     # bit0：非 0 ⇒ 头里跟 4 字节字典号（本实现明拒）
+const LZ4F_FLG_RESERVED  = 2     # bit1：规格要求置 0
+const LZ4F_FLG_CCHECKSUM = 4     # bit2：帧尾内容校验
+const LZ4F_FLG_CSIZE     = 8     # bit3：头里跟 8 字节未压缩内容长度
+const LZ4F_FLG_BCHECKSUM = 16    # bit4：每个块帧后跟 4 字节块校验
+const LZ4F_BLOCK_UNCOMPR = 0x80000000   # 块长字段 bit31：本块未压缩
+
+# ----------------------------------------------------------------
+# 一、解码
+# ----------------------------------------------------------------
+# 载荷层错误码 → 容器层错误码（唯一翻译处）
+fn lz4f_map(rc: I32) -> I32:
+    when rc >= 0:
+        return rc
+    when rc == LZ4_ERR_DATA:
+        return LZ4F_ERR_DATA
+    when rc == LZ4_ERR_CAP:
+        return LZ4F_ERR_CAP
+    when rc == LZ4_ERR_MEM:
+        return LZ4F_ERR_MEM
+    when rc == LZ4_ERR_ARG:
+        return LZ4F_ERR_ARG
+    return rc
+
+# 块解码：把一个块帧解进 out 的 opos 偏移处，返回新 opos；< 0 报错。
+# 容量用**剩余输出空间**而不是压缩块长 bn——块会膨胀，
+# 用 bn 当容量会把合法膨胀误报 CAP（首轮全档 rc=-3 的根因）
+fn lz4f_block_into(src: Ptr, bn: I32, out: Ptr, opos: I32, ocap: I32) -> I32:
+    let rc: I32 = hub_lz4_block_decode(src, bn, hub_ptr_add(out, opos), ocap - opos)
+    when rc < 0:
+        return lz4f_map(rc)
+    return opos + rc
+
+# 8 字节小端读成 U64（C.Size 字段）。用 U64 不用 I64：本仓没有 I64 幂辅助，
+# 而 256^7 以上的权重一旦落到 I64 符号位，「声明了 4GB+ 的帧」会变成负数
+# 绕过下面的回验。回验只做相等比较，不做算术外推。
+fn lz4f_rd8u(p: Ptr) -> U64:
+    let v: U64 = 0 as U64
+    let k: I32 = 0
+    loop:
+        when k >= 8:
+            break
+        let b: U64 = ptr_read_u8(hub_ptr_add(p, k)) as U64
+        when k == 0:
+            v = (v + b) as U64
+        when k == 1:
+            v = (v + b * 256 as U64) as U64
+        when k == 2:
+            v = (v + b * 65536 as U64) as U64
+        when k == 3:
+            v = (v + b * 16777216 as U64) as U64
+        when k == 4:
+            v = (v + b * 4294967296 as U64) as U64
+        when k == 5:
+            v = (v + b * 1099511627776 as U64) as U64
+        when k == 6:
+            v = (v + b * 281474976710656 as U64) as U64
+        when k == 7:
+            v = (v + b * 72057594037927936 as U64) as U64
+        k = k + 1
+    return v
+
+fn lz4f_read_magic(src: Ptr, pos: I32) -> U32:
+    return lz4_rd4(hub_ptr_add(src, pos))
+
+# 解**一帧**。`pos_cell` 是 I32 的格：进来时指向本帧魔数的第一字节，
+# 出去时指向本帧最后一字节之后（帧与帧之间按字节对齐，故可以直接整字节推进）。
+# 回 ≥ 0 = 新的已输出字节数；< 0 = LZ4F_ERR_*。
+fn lz4f_frame(src: Ptr, n: I32, pos_cell: Ptr, out: Ptr, opos: I32, out_cap: I32) -> I32:
+    let pos: I32 = ptr_read_i32(pos_cell)
+    # 魔数(4) + FLG(1) + BD(1) + 头校验(1) 至少 7 字节
+    when pos + 7 > n:
+        return LZ4F_ERR_DATA
+    let flg: I32 = ptr_read_u8(hub_ptr_add(src, pos + 4)) as I32
+    let bd: I32 = ptr_read_u8(hub_ptr_add(src, pos + 5)) as I32
+    when (flg & 192) != 64:
+        return LZ4F_ERR_DATA                # Version 位必须 01
+    when (flg & LZ4F_FLG_RESERVED) != 0:
+        return LZ4F_ERR_DATA                # FLG bit1 是**保留位**，规格要求置 0
+                                            #   （旧注释把它标成 B.BlockChecksum，位号错了：
+                                            #   块校验在 bit4。标错的代价是下一格判据没人为它负责）
+    when (flg & LZ4F_FLG_DICTID) != 0:
+        return LZ4F_ERR_DATA                # DictID：带预置字典的帧明拒（本实现没有字典表）
+    # BD：bit7 与 bit0..3 保留须 0；bit4..6 档位码 4..7 合法
+    # （4=64KB 5=256KB 6=1MB 7=4MB，规格 Block Maximum Size 表）
+    when (bd & 143) != 0:
+        return LZ4F_ERR_DATA
+    let bmax: I32 = (bd / 16) & 7
+    when bmax < 4 || bmax > 7:
+        return LZ4F_ERR_DATA
+    let hchk: I32 = flg & LZ4F_FLG_CCHECKSUM
+    let bchk: I32 = flg & LZ4F_FLG_BCHECKSUM
+    let has_csize: I32 = flg & LZ4F_FLG_CSIZE
+    # 头字段 = FLG 起到头校验字节**之前**：2 字节 (+8 若 C.Size) (+4 若 DictID，但那条已拒)
+    # 帧头布局：Magic(4) | FLG(1) | BD(1) | [Content Size(8)] | [Dict ID(4)] |
+    #   HeaderChecksum(1)。**Content Size 在头校验字节之前**，不在之后 ——
+    #   「跳过校验字节再读 8 字节」拿到的是块长字段，回验必然假失败。
+    let p0: I32 = pos + 4
+    let hlen: I32 = 2
+    let cs_p: Ptr = 0 as Ptr
+    when has_csize != 0:
+        cs_p = hub_ptr_add(src, p0 + 2)
+        hlen = hlen + 8
+    when pos + 4 + hlen + 1 > n:
+        return LZ4F_ERR_DATA
+    # 头校验字节 = xxHash32(头字段, seed 0) 的第二字节（规格原文口径）。
+    # 长度必须是 hlen 而不是常量 2 —— C.Size 在场时头字段是 10 字节，
+    # 按 2 字节算就验不出「头被人改过」，而①那一格正是这么漏掉的。
+    let hc: U32 = hub_xxh32(hub_ptr_add(src, p0), hlen, 0 as U32)
+    let hc_have: I32 = ((hc >> 8) & 255) as I32
+    let hc_want: I32 = ptr_read_u8(hub_ptr_add(src, p0 + hlen)) as I32
+    when hc_have != hc_want:
+        return LZ4F_ERR_DATA
+    pos = p0 + hlen + 1
+    # C.Size 留到帧尾回验（回验的是**这一帧**产出的字节数，不是整条流的累计
+    # —— 多帧串联时每帧各自声明自己的长度）
+    let declared: U64 = 0 as U64
+    when has_csize != 0:
+        declared = lz4f_rd8u(cs_p)
+    let w: I32 = opos
+    # 逐块帧：4 字节小端块长；0 = EndMark；bit31 置位 = 未压缩块
+    # （python 对不可压数据发未压缩块，tiny 档实测块长 0x80000001）
+    loop:
+        when pos + 4 > n:
+            return LZ4F_ERR_DATA
+        let bu: U32 = lz4_rd4(hub_ptr_add(src, pos))
+        pos = pos + 4
+        when bu as I32 == LZ4F_ENDMARK:
+            break
+        let is_uncomp: I32 = 0
+        when (bu & LZ4F_BLOCK_UNCOMPR) != 0:
+            is_uncomp = 1
+        let blen: I32 = (bu & 2147483647) as I32
+        when blen <= 0:
+            return LZ4F_ERR_DATA
+        when pos + blen > n:
+            return LZ4F_ERR_DATA
+        when bchk != 0:
+            when pos + blen + 4 > n:
+                return LZ4F_ERR_DATA
+        # 块校验算在**压缩后的块字节**上（规格口径），故先算再解
+        let bwant: U32 = 0 as U32
+        when bchk != 0:
+            bwant = lz4_rd4(hub_ptr_add(src, pos + blen))
+        # 块校验算在**压缩后的块字节**上（规格口径），故记下块字节起点，
+        # 推进 w/pos 之后仍能按原样算校验（两个量不合并的同一族纪律）
+        let bpos: I32 = pos
+        when is_uncomp != 0:
+            when w + blen > out_cap:
+                return LZ4F_ERR_CAP
+            ptr_memcpy(hub_ptr_add(out, w), hub_ptr_add(src, pos), blen as U64)
+            w = w + blen
+        else:
+            let nb: I32 = lz4f_block_into(hub_ptr_add(src, pos), blen, out, w, out_cap)
+            when nb < 0:
+                return nb
+            w = nb
+        pos = pos + blen
+        when bchk != 0:
+            let bgot: U32 = hub_xxh32(hub_ptr_add(src, bpos), blen, 0 as U32)
+            when bgot != bwant:
+                return LZ4F_ERR_XXH
+            pos = pos + 4
+    # 帧尾内容校验（C.Checksum）：xxHash32 对**本帧解出的全部数据**，seed 0
+    when hchk != 0:
+        when pos + 4 > n:
+            return LZ4F_ERR_DATA
+        let cwant: U32 = lz4_rd4(hub_ptr_add(src, pos))
+        let cgot: U32 = hub_xxh32(hub_ptr_add(out, opos), w - opos, 0 as U32)
+        when cgot != cwant:
+            return LZ4F_ERR_XXH
+        pos = pos + 4
+    # C.Size 回验：声明值与本帧实际产出不符 ⇒ 结构错（挡住「解到半帧就撞 EndMark」
+    # 这一类静默少解；①那一格的另一面）
+    when has_csize != 0:
+        when declared != (w - opos) as U64:
+            return LZ4F_ERR_DATA
+    ptr_write_i32(pos_cell, pos as I32)
+    return w
+
+# 可跳过帧（magic 0x184D2A50..5F）：4 字节小端长度 + 那么多字节的负载，整段忽略。
+# 回 1 = 跳掉了，回 0 = 不是可跳过帧。
+fn lz4f_skip_frame(src: Ptr, n: I32, pos: I32, magic: U32) -> I32:
+    let m: I32 = magic as I32
+    when m < LZ4F_MAGIC_SKIPPABLE_MIN:
+        return 0
+    when m > LZ4F_MAGIC_SKIPPABLE_MAX:
+        return 0
+    when pos + 8 > n:
+        return -1
+    let sz: I32 = lz4_rd4(hub_ptr_add(src, pos + 4)) as I32
+    when sz < 0:
+        return -1
+    when pos + 8 + sz > n:
+        return -1
+    return 8 + sz
+
+fn hub_lz4_decode(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when src == 0 || out == 0 || out_cap <= 0 || n <= 0:
+        return LZ4F_ERR_ARG
+    when n < 7:
+        return LZ4F_ERR_DATA            # 魔数4 + FLG + BD + 头校验 至少 7
+    let pc: Ptr = ptr_calloc(4, 1)
+    when pc == 0:
+        return LZ4F_ERR_MEM
+    ptr_write_i32(pc, 0)
+    let w: I32 = 0
+    let rc: I32 = 0
+    loop:
+        let pos: I32 = ptr_read_i32(pc)
+        when pos >= n:
+            break
+        when pos + 4 > n:
+            rc = LZ4F_ERR_DATA
+            break
+        let mg: U32 = lz4f_read_magic(src, pos)
+        # 可跳过帧：整段忽略，继续下一帧
+        when mg as I32 != LZ4F_MAGIC:
+            let jumped: I32 = lz4f_skip_frame(src, n, pos, mg)
+            when jumped > 0:
+                ptr_write_i32(pc, pos + jumped)
+                continue
+            rc = LZ4F_ERR_DATA
+            break
+        let nb: I32 = lz4f_frame(src, n, pc, out, w, out_cap)
+        when nb < 0:
+            rc = nb
+            break
+        w = nb
+    ptr_free(pc)
+    when rc != 0:
+        return rc
+    return w
+
+# ----------------------------------------------------------------
+# 二、编码：单块帧（输入 ≤ 4MB 一块；更大输入本实现明拒——
+# 多块切分是独立决策，不在这里假装支持）
+# 头：04 22 4D 18 + FLG(0x64: 版本01/B.Indep/C.Checksum) + BD(0x70: 4MB 档) + 头校验
+# 头校验：xxHash32(FLG..BD 两字节, seed 0) 的第二字节（规格原文 second byte）
+# ----------------------------------------------------------------
+const LZ4F_MAX_INPUT = 4194304
+
+fn hub_lz4_encode(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return LZ4F_ERR_ARG
+    when n > 0 && data == 0:
+        return LZ4F_ERR_ARG
+    when n > LZ4F_MAX_INPUT:
+        return LZ4F_ERR_CAP             # 单块上限：多块切分不假装支持
+    # ★容量判定必须在**第一次写入之前**。旧版只判 `out_cap <= 0` 就无条件
+    # 写魔数+FLG+BD 共 7 字节，再算 `zcap = out_cap - 19` 判不足 ——
+    # 于是 0 < out_cap < 7 的调用**先越界写、后报错**（ptr_write_u8 是
+    # extern 裸写，没有边界检查）。判据挪到写之前的代价是一行，收益是
+    # 「报 CAP 的调用不留痕迹」。
+    let zcap: I32 = out_cap - 19        # 头 7 + 块长 4 + EndMark 4 + 内容校验 4
+    when zcap <= 0:
+        return LZ4F_ERR_CAP
+    ptr_write_u8(hub_ptr_add(out, 0), 0x04 as U8)
+    ptr_write_u8(hub_ptr_add(out, 1), 0x22 as U8)
+    ptr_write_u8(hub_ptr_add(out, 2), 0x4D as U8)
+    ptr_write_u8(hub_ptr_add(out, 3), 0x18 as U8)
+    ptr_write_u8(hub_ptr_add(out, 4), 0x64 as U8)   # FLG: 版本01 + B.Indep(bit5) + C.Checksum(bit2)
+    # BD: 0111 0000 = 档位码 7（4MB）——档位码 4 是 64KB 不是 4MB，
+    # 写 0x40 时单块超 64KB 会被外部裁判拒收（maxBlockSize_invalid）
+    ptr_write_u8(hub_ptr_add(out, 5), 0x70 as U8)
+    # 头校验字节 = xxh32(FLG..BD 两字节, seed 0) 的第二字节（规格原文口径）。
+    # 本实现**不写 C.Size / DictID**，所以头字段恒 2 字节；解码侧按 FLG 动态算，
+    # 读外部实现（默认发 C.Size）的帧才验得对。
+    let hh: U32 = hub_xxh32(hub_ptr_add(out, 4), 2, 0 as U32)
+    ptr_write_u8(hub_ptr_add(out, 6), ((hh >> 8) & 255) as U8)
+    # 块长字段在块数据**之前**（帧格式每块前必有 4 字节小端块长，
+    # bit31=0 表示压缩块）——漏写它外部实现把块数据当块长读
+    let zlen: I32 = hub_lz4_block_encode(data, n, hub_ptr_add(out, 11), zcap)
+    when zlen < 0:
+        return lz4f_map(zlen)
+    ptr_write_u8(hub_ptr_add(out, 7), (zlen & 255) as U8)
+    ptr_write_u8(hub_ptr_add(out, 8), ((zlen / 256) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(out, 9), ((zlen / 65536) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(out, 10), 0 as U8)
+    let p: I32 = 11 + zlen
+    # EndMark（4 字节 0）+ 内容校验（小端 xxHash32）
+    ptr_write_u8(hub_ptr_add(out, p), 0 as U8)
+    ptr_write_u8(hub_ptr_add(out, p + 1), 0 as U8)
+    ptr_write_u8(hub_ptr_add(out, p + 2), 0 as U8)
+    ptr_write_u8(hub_ptr_add(out, p + 3), 0 as U8)
+    let xh: U32 = hub_xxh32(data, n, 0 as U32)
+    ptr_write_u8(hub_ptr_add(out, p + 4), (xh & 255) as U8)
+    ptr_write_u8(hub_ptr_add(out, p + 5), ((xh / 256) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(out, p + 6), ((xh / 65536) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(out, p + 7), ((xh / 16777216) & 255) as U8)
+    return p + 8

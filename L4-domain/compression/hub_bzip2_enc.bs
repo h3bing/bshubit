@@ -1,0 +1,487 @@
+# ================================================================
+# @title: hub_bzip2_enc — bzip2 压缩（0.9.5+ 流格式，等长规范 Huffman）
+# @layer: L4-domain/compression
+# @category: compression
+# @description: bzip2 压缩方向：RLE1 编码 → BWT 正变换（旋转排序）→ MTF+RLE2
+#   → 等长规范 Huffman（ngroups=2 同表，选择器全 0）→ 位流写出（MSB 在先）。
+#   与 hub_bzip2.bs（已门禁验证的解压器）配对成双向闭环。
+#   关键顺序约束：选择器数 nsel 必须按 MTF+RLE2 **之后**的实际符号数（含 EOB）
+#   计算——先用 RLE1 后字节数估算会让解码器多读选择器位，把码长表顶偏
+#   （首跑 text/rep 被 python bz2 拒收的根因）。故流水线先做 MTF+RLE2
+#   落成符号数组，再写块头，最后输出符号位流。
+#   输入按 ≤600000 字节分块：RLE1 最坏 1.25x → 单块 ≤750000 < 900000（lvl 9 上限）。
+#   沿袭解压侧自保纪律：位写入器 POS/BUF/BCNT 三量不合并；
+#   循环出口统一 break 带结果变量，不写不可达 return。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/compression/hub_bzip2.bs
+# @ai_keywords: bzip2, 压缩, BWT, MTF, huffman, rle, crc32, L4, compression
+# @usage: rc = hub_bzip2_encode(data, n, out, out_cap)；rc ≥ 0 为压缩字节数，< 0 为错误码
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+const BZ2_ENC_ERR_ARG = -1
+const BZ2_ENC_ERR_CAP = -2
+const BZ2_ENC_ERR_MEM = -3
+const BZ2_ENC_ERR_DATA = -4
+
+const BZ2E_BLK_HI = 0x31415926
+const BZ2E_BLK_LO = 0x5359
+const BZ2E_EOS_HI = 0x17724538
+const BZ2E_EOS_LO = 0x5090
+const BZ2E_CHUNK = 600000
+
+# — 位写入器（MSB 在先，三量不合并，与解压侧同纪律）—
+let BZE_OUT: Ptr = 0 as Ptr
+let BZE_CAP: I32 = 0
+let BZE_POS: I32 = 0
+let BZE_BUF: I32 = 0
+let BZE_BCNT: I32 = 0
+let BZE_ERR: I32 = 0
+
+fn bze_putbit(bit: I32) -> Void:
+    when BZE_ERR != 0:
+        return
+    BZE_BUF = (BZE_BUF * 2 + (bit & 1)) as I32
+    BZE_BCNT = BZE_BCNT + 1
+    when BZE_BCNT == 8:
+        when BZE_POS >= BZE_CAP:
+            BZE_ERR = BZ2_ENC_ERR_CAP
+            return
+        ptr_write_u8(hub_ptr_add(BZE_OUT, BZE_POS), BZE_BUF as U8)
+        BZE_POS = BZE_POS + 1
+        BZE_BUF = 0
+        BZE_BCNT = 0
+    return
+
+fn bze_putbits(v: I32, nbits: I32) -> Void:
+    when BZE_ERR != 0:
+        return
+    let i: I32 = nbits - 1
+    loop:
+        when i < 0:
+            break
+        bze_putbit((v >> i) & 1)
+        when BZE_ERR != 0:
+            return
+        i = i - 1
+    return
+
+fn bze_put32(v: U32) -> Void:
+    bze_putbits(((v >> 24) & 255) as I32, 8)
+    bze_putbits(((v >> 16) & 255) as I32, 8)
+    bze_putbits(((v >> 8) & 255) as I32, 8)
+    bze_putbits((v & 255) as I32, 8)
+    return
+
+fn bze_flush() -> Void:
+    loop:
+        when BZE_BCNT == 0:
+            break
+        bze_putbit(0)
+    return
+
+# — 块 CRC：MSB-first（0x04C11DB7），初值 0xFFFFFFFF，终取反 —— 与解压器同约定 —
+fn bze_crc(data: Ptr, n: I32) -> U32:
+    let c: U32 = 0xFFFFFFFF as U32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        c = (c ^ ((ptr_read_u8(hub_ptr_add(data, i)) as U32) * 16777216)) as U32
+        let k: I32 = 0
+        loop:
+            when k >= 8:
+                break
+            when (c & 0x80000000) != 0:
+                c = (((c << 1) as U32) ^ 0x04C11DB7) as U32
+            else:
+                c = ((c << 1) as U32) as U32
+            k = k + 1
+        i = i + 1
+    c = (c ^ 0xFFFFFFFF) as U32
+    return c
+
+# — RLE1 编码：≥4 同值 → 4 字节 + (run-4) 计数字节；单次 run ≤ 259 —
+fn bze_rle1(src: Ptr, n: I32, dst: Ptr, dstcap: I32) -> I32:
+    let i: I32 = 0
+    let o: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let b: I32 = ptr_read_u8(hub_ptr_add(src, i)) as I32
+        let run: I32 = 1
+        loop:
+            when i + run >= n:
+                break
+            when (ptr_read_u8(hub_ptr_add(src, i + run)) as I32) != b:
+                break
+            when run >= 259:
+                break
+            run = run + 1
+        let need: I32 = run
+        when run >= 4:
+            need = 5
+        when o + need > dstcap:
+            return -1
+        when run >= 4:
+            let q: I32 = 0
+            loop:
+                when q >= 4:
+                    break
+                ptr_write_u8(hub_ptr_add(dst, o + q), b as U8)
+                q = q + 1
+            ptr_write_u8(hub_ptr_add(dst, o + 4), (run - 4) as U8)
+        else:
+            let q2: I32 = 0
+            loop:
+                when q2 >= run:
+                    break
+                ptr_write_u8(hub_ptr_add(dst, o + q2), b as U8)
+                q2 = q2 + 1
+        i = i + run
+        o = o + need
+    return o
+
+# — 旋转比较：字典序比较从 a / b 起的两个循环旋转 —
+fn bze_rotcmp(buf: Ptr, n: I32, a: I32, b: I32) -> I32:
+    let r: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        let ai: I32 = a + k
+        when ai >= n:
+            ai = ai - n
+        let bi: I32 = b + k
+        when bi >= n:
+            bi = bi - n
+        let ca: I32 = ptr_read_u8(hub_ptr_add(buf, ai)) as I32
+        let cb: I32 = ptr_read_u8(hub_ptr_add(buf, bi)) as I32
+        when ca < cb:
+            r = -1
+            break
+        when ca > cb:
+            r = 1
+            break
+        k = k + 1
+    return r
+
+# — 自底向上归并排序的一趟（宽度 w），比较键是循环旋转 —
+fn bze_merge_pass(idx: Ptr, tmp: Ptr, n: I32, w: I32, buf: Ptr) -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let m1: I32 = i + w
+        when m1 > n:
+            m1 = n
+        let m2: I32 = i + w + w
+        when m2 > n:
+            m2 = n
+        let a: I32 = i
+        let b: I32 = m1
+        let o: I32 = i
+        loop:
+            when a >= m1:
+                break
+            when b >= m2:
+                break
+            let av: I32 = ptr_read_i32(hub_ptr_add(idx, a * 4))
+            let bv: I32 = ptr_read_i32(hub_ptr_add(idx, b * 4))
+            let c: I32 = bze_rotcmp(buf, n, av, bv)
+            when c <= 0:
+                ptr_write_i32(hub_ptr_add(tmp, o * 4), av)
+                a = a + 1
+            else:
+                ptr_write_i32(hub_ptr_add(tmp, o * 4), bv)
+                b = b + 1
+            o = o + 1
+        loop:
+            when a >= m1:
+                break
+            ptr_write_i32(hub_ptr_add(tmp, o * 4), ptr_read_i32(hub_ptr_add(idx, a * 4)))
+            a = a + 1
+            o = o + 1
+        loop:
+            when b >= m2:
+                break
+            ptr_write_i32(hub_ptr_add(tmp, o * 4), ptr_read_i32(hub_ptr_add(idx, b * 4)))
+            b = b + 1
+            o = o + 1
+        i = i + w + w
+    let j: I32 = 0
+    loop:
+        when j >= n:
+            break
+        ptr_write_i32(hub_ptr_add(idx, j * 4), ptr_read_i32(hub_ptr_add(tmp, j * 4)))
+        j = j + 1
+    return
+
+fn hub_bzip2_encode(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when data == 0 || out == 0 || n < 0 || out_cap < 16:
+        return BZ2_ENC_ERR_ARG
+    BZE_OUT = out
+    BZE_CAP = out_cap
+    BZE_POS = 0
+    BZE_BUF = 0
+    BZE_BCNT = 0
+    BZE_ERR = 0
+    # 流头 BZh9（lvl 9 → 单块上限 900000）
+    ptr_write_u8(out, 66 as U8)
+    ptr_write_u8(hub_ptr_add(out, 1), 90 as U8)
+    ptr_write_u8(hub_ptr_add(out, 2), 104 as U8)
+    ptr_write_u8(hub_ptr_add(out, 3), 57 as U8)
+    BZE_POS = 4
+    let crc_all: U32 = 0 as U32
+    let off: I32 = 0
+    loop:
+        when BZE_ERR != 0:
+            break
+        when off >= n:
+            break
+        let clen: I32 = n - off
+        when clen > BZ2E_CHUNK:
+            clen = BZ2E_CHUNK
+        # — RLE1 编码整个分块 —
+        let rlecap: I32 = clen + clen / 4 + 8
+        let rle: Ptr = ptr_calloc(rlecap as U64, 1)
+        let used: Ptr = ptr_calloc(256 as U64, 1)
+        let seq: Ptr = ptr_calloc(256 as U64, 1)
+        when rle == 0 || used == 0 || seq == 0:
+            when rle != 0: ptr_free(rle)
+            when used != 0: ptr_free(used)
+            when seq != 0: ptr_free(seq)
+            BZE_ERR = BZ2_ENC_ERR_MEM
+            break
+        let rlen: I32 = bze_rle1(hub_ptr_add(data, off), clen, rle, rlecap)
+        when rlen < 0:
+            ptr_free(rle); ptr_free(used); ptr_free(seq)
+            BZE_ERR = BZ2_ENC_ERR_CAP
+            break
+        # — BWT 数组按 rlen 分配 —
+        let idx: Ptr = ptr_calloc(rlen as U64, 4)
+        let tmp: Ptr = ptr_calloc(rlen as U64, 4)
+        let bwtout: Ptr = ptr_calloc(rlen as U64, 1)
+        # 符号数组：MTF+RLE2 之后的符号流（含 EOB），上界 rlen+2
+        let syms: Ptr = ptr_calloc((rlen + 2) as U64, 4)
+        when idx == 0 || tmp == 0 || bwtout == 0 || syms == 0:
+            when idx != 0: ptr_free(idx)
+            when tmp != 0: ptr_free(tmp)
+            when bwtout != 0: ptr_free(bwtout)
+            when syms != 0: ptr_free(syms)
+            ptr_free(rle); ptr_free(used); ptr_free(seq)
+            BZE_ERR = BZ2_ENC_ERR_MEM
+            break
+        # — used 位图与升序 seq 表 —
+        let su: I32 = 0
+        loop:
+            when su >= rlen:
+                break
+            ptr_write_u8(hub_ptr_add(used, ptr_read_u8(hub_ptr_add(rle, su)) as I32), 1 as U8)
+            su = su + 1
+        let nused: I32 = 0
+        let q: I32 = 0
+        loop:
+            when q >= 256:
+                break
+            when (ptr_read_u8(hub_ptr_add(used, q)) as I32) != 0:
+                ptr_write_u8(hub_ptr_add(seq, nused), q as U8)
+                nused = nused + 1
+            q = q + 1
+        let alphaSize: I32 = nused + 2
+        # — BWT 正变换：旋转排序 —
+        let si: I32 = 0
+        loop:
+            when si >= rlen:
+                break
+            ptr_write_i32(hub_ptr_add(idx, si * 4), si)
+            si = si + 1
+        let w: I32 = 1
+        loop:
+            when w >= rlen:
+                break
+            bze_merge_pass(idx, tmp, rlen, w, rle)
+            w = w + w
+        let origPtr: I32 = -1
+        let bi: I32 = 0
+        loop:
+            when bi >= rlen:
+                break
+            let ro: I32 = ptr_read_i32(hub_ptr_add(idx, bi * 4))
+            when ro == 0:
+                origPtr = bi
+            let prev: I32 = ro + rlen - 1
+            when prev >= rlen:
+                prev = prev - rlen
+            ptr_write_u8(hub_ptr_add(bwtout, bi), ptr_read_u8(hub_ptr_add(rle, prev)) as U8)
+            bi = bi + 1
+        when origPtr < 0:
+            ptr_free(rle); ptr_free(used); ptr_free(seq); ptr_free(idx); ptr_free(tmp); ptr_free(bwtout); ptr_free(syms)
+            BZE_ERR = BZ2_ENC_ERR_DATA
+            break
+        # — MTF + RLE2 → 符号数组（先于块头，nsel 依赖实际符号数）—
+        let nsym: I32 = 0
+        let zerorun: I32 = 0
+        let mi: I32 = 0
+        loop:
+            when mi >= rlen:
+                break
+            let b: I32 = ptr_read_u8(hub_ptr_add(bwtout, mi)) as I32
+            let v: I32 = -1
+            let f: I32 = 0
+            loop:
+                when f >= nused:
+                    break
+                when (ptr_read_u8(hub_ptr_add(seq, f)) as I32) == b:
+                    v = f
+                    break
+                f = f + 1
+            when v < 0:
+                ptr_free(rle); ptr_free(used); ptr_free(seq); ptr_free(idx); ptr_free(tmp); ptr_free(bwtout); ptr_free(syms)
+                BZE_ERR = BZ2_ENC_ERR_DATA
+                break
+            when v == 0:
+                zerorun = zerorun + 1
+            else:
+                # 冲刷零游程（RUNA/RUNB，bijective base-2）
+                when zerorun > 0:
+                    let r: I32 = zerorun
+                    loop:
+                        let d: I32 = ((r - 1) & 1) + 1
+                        ptr_write_i32(hub_ptr_add(syms, nsym * 4), d - 1)
+                        nsym = nsym + 1
+                        r = (r - d) / 2
+                        when r == 0:
+                            break
+                    zerorun = 0
+                # 字面量符号 v+1
+                ptr_write_i32(hub_ptr_add(syms, nsym * 4), v + 1)
+                nsym = nsym + 1
+                # 移到队首
+                let mv: I32 = v
+                loop:
+                    when mv <= 0:
+                        break
+                    ptr_write_u8(hub_ptr_add(seq, mv), ptr_read_u8(hub_ptr_add(seq, mv - 1)))
+                    mv = mv - 1
+                ptr_write_u8(seq, b as U8)
+            mi = mi + 1
+        when BZE_ERR == 0:
+            # 块尾剩余零游程 + EOB
+            when zerorun > 0:
+                let r2: I32 = zerorun
+                loop:
+                    let d2: I32 = ((r2 - 1) & 1) + 1
+                    ptr_write_i32(hub_ptr_add(syms, nsym * 4), d2 - 1)
+                    nsym = nsym + 1
+                    r2 = (r2 - d2) / 2
+                    when r2 == 0:
+                        break
+            ptr_write_i32(hub_ptr_add(syms, nsym * 4), alphaSize - 1)
+            nsym = nsym + 1
+        # — 块头（nsel 按 MTF+RLE2 后的实际符号数）—
+        when BZE_ERR == 0:
+            let bcrc: U32 = bze_crc(hub_ptr_add(data, off), clen)
+            bze_putbits(BZ2E_BLK_HI, 32)
+            bze_putbits(BZ2E_BLK_LO, 16)
+            bze_put32(bcrc)
+            bze_putbits(0, 1)
+            bze_putbits(origPtr, 24)
+            # 两段式位图
+            let gmap: I32 = 0
+            let g: I32 = 0
+            loop:
+                when g >= 16:
+                    break
+                let anyu: I32 = 0
+                let h: I32 = 0
+                loop:
+                    when h >= 16:
+                        break
+                    when (ptr_read_u8(hub_ptr_add(used, g * 16 + h)) as I32) != 0:
+                        anyu = 1
+                    h = h + 1
+                when anyu != 0:
+                    gmap = (gmap | (1 << (15 - g))) as I32
+                g = g + 1
+            bze_putbits(gmap, 16)
+            let g2: I32 = 0
+            loop:
+                when g2 >= 16:
+                    break
+                when (gmap & (1 << (15 - g2))) != 0:
+                    let bmap: I32 = 0
+                    let h2: I32 = 0
+                    loop:
+                        when h2 >= 16:
+                            break
+                        when (ptr_read_u8(hub_ptr_add(used, g2 * 16 + h2)) as I32) != 0:
+                            bmap = (bmap | (1 << (15 - h2))) as I32
+                        h2 = h2 + 1
+                    bze_putbits(bmap, 16)
+                g2 = g2 + 1
+            # 组数（2 组同表）与选择器（全 0，每选择器 1 个 0 位）
+            bze_putbits(2, 3)
+            let nsel: I32 = (nsym + 49) / 50
+            bze_putbits(nsel, 15)
+            let s: I32 = 0
+            loop:
+                when s >= nsel:
+                    break
+                bze_putbits(0, 1)
+                s = s + 1
+            # — 等长规范码：两组同表，码长 L = ceil(log2(alphaSize)) —
+            let bigL: I32 = 1
+            loop:
+                when (1 << bigL) >= alphaSize:
+                    break
+                bigL = bigL + 1
+            let gi: I32 = 0
+            loop:
+                when gi >= 2:
+                    break
+                bze_putbits(bigL, 5)
+                let ai: I32 = 0
+                loop:
+                    when ai >= alphaSize:
+                        break
+                    bze_putbits(0, 1)
+                    ai = ai + 1
+                gi = gi + 1
+            # — 符号流输出 —
+            let oi: I32 = 0
+            loop:
+                when oi >= nsym:
+                    break
+                bze_putbits(ptr_read_i32(hub_ptr_add(syms, oi * 4)), bigL)
+                when BZE_ERR != 0:
+                    break
+                oi = oi + 1
+            # **不在这里 flush**：bzip2 的块与块之间、块与 EOS 之间是同一个
+            # 连续位流，**不做字节对齐**。此处若 flush 会补 0 位到字节边界，
+            # 解码器从最后一个符号的下一位去读 48 位 EOS 魔数，于是读到
+            # 补的 0 —— 症状是 python bz2 报 "Invalid data stream"，
+            # 而本仓解码器回 BZ2_ERR_DATA，看起来像「编码器算错了」。
+            # 实测：把本文件产出流的块尾 4 个补位删掉后，python 立刻能解。
+            # 只有整条流结束（EOS + 组合 CRC 之后）才允许 flush 一次。
+        ptr_free(rle)
+        ptr_free(used)
+        ptr_free(seq)
+        ptr_free(idx)
+        ptr_free(tmp)
+        ptr_free(bwtout)
+        ptr_free(syms)
+        when BZE_ERR != 0:
+            break
+        crc_all = (((crc_all << 1) | (crc_all >> 31)) ^ bze_crc(hub_ptr_add(data, off), clen)) as U32
+        off = off + clen
+    when BZE_ERR == 0:
+        # 流尾 EOS + 组合 CRC
+        bze_putbits(BZ2E_EOS_HI, 32)
+        bze_putbits(BZ2E_EOS_LO, 16)
+        bze_put32(crc_all)
+        bze_flush()
+    when BZE_ERR != 0:
+        return BZE_ERR
+    return BZE_POS

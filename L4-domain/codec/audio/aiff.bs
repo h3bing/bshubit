@@ -1,0 +1,367 @@
+# ================================================================
+# @title: AIFF Codec — IFF/AIFF PCM 编解码器
+# @layer: L4-domain
+# @category: codec
+# @description: 解码 IFF/AIFF PCM（8/16/24/32-bit 整数）为 HubAudio f32；编码 HubAudio f32 为 16-bit PCM AIFF
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs, L4-domain/media/hub_audio.bs, L4-domain/codec/codec_registry.bs
+# @ai_keywords: aiff, iff, pcm, audio, codec, f32, big-endian
+# @usage: codec_register(aiff_codec()) 后 codec_decode("aiff", data, n) 返回 HubAudio
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/codec_registry.bs"
+import "L4-domain/media/hub_audio.bs"
+
+# ----------------------------------------------------------------
+# 一、大端读写辅助
+# ----------------------------------------------------------------
+fn aiff_r16be(p: Ptr) -> I32:
+    return ((ptr_read_u8(p) as I32) << 8) | (ptr_read_u8(hub_ptr_add(p, 1)) as I32)
+
+fn aiff_r32be(p: Ptr) -> I32:
+    return ((ptr_read_u8(p) as I32) << 24) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 16) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I32) << 8) | (ptr_read_u8(hub_ptr_add(p, 3)) as I32)
+
+fn aiff_w16be(p: Ptr, v: I32) -> Void:
+    ptr_write_u8(p, ((v >> 8) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 1), (v & 255) as U8)
+    return
+
+# 24-bit 大端 packed（三个字节，不补到 4）—— 与 wav 侧的 `wav_w24le` 同一口径，
+#   只是端序。★这里是**现场量出来的**：`aifc` 亲手写的 24-bit AIFF 每样本就是 3 字节
+#   （hex 直接看过：载荷 `010203040506` 对应两个 packed 样本，见 tests/cases/aiff.bs 头注）
+fn aiff_w24be(p: Ptr, v: I32) -> Void:
+    ptr_write_u8(p, ((v >> 16) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 1), ((v >> 8) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 2), (v & 255) as U8)
+    return
+
+fn aiff_w32be(p: Ptr, v: I32) -> Void:
+    ptr_write_u8(p, ((v >> 24) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 1), ((v >> 16) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 2), ((v >> 8) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 3), (v & 255) as U8)
+    return
+
+# ----------------------------------------------------------------
+# 一之二、80-bit IEEE extended 采样率（AIFF 的率就是它，不是整数）
+# ----------------------------------------------------------------
+# 布局：exp(16, 偏置 16383, 最高位是符号) + mantissa(64, **整数位显式存着**)。
+# 本仓只认**正整数**采样率（IR 里 sample_rate 是 U32）：
+#   rate 的位数 p = e - 16383，mantissa 高 32 位 = rate << (31-p)。
+# 解回来时先剥掉符号位与整数位（它恒为 1），右移后再把 2^p 加回去 ——
+# 全程不落浮点，也不依赖 I64 的逻辑右移（I32 的 >> 是**算术**移位，
+# 直接移带符号位的 hi 会把结果少 2^(32-k)，这一族错极难看出来）。
+# 返回 <=0 表示「读不出一个合法整数率」⇒ 调用方明拒。
+fn aiff_ext_rate(p0: Ptr) -> I32:
+    let exp: I32 = aiff_r16be(p0)
+    let hi: I32 = aiff_r32be(hub_ptr_add(p0, 2))
+    let lo: I32 = aiff_r32be(hub_ptr_add(p0, 6))
+    when exp < 0:
+        return -1                  # 符号位：负采样率没有意义
+    when hi == 0 && lo == 0:
+        return -1                  # 全零 = rate 0
+    let e: I32 = exp & 32767
+    let pw: I32 = e - 16383
+    when pw < 0 || pw > 30:
+        return -1                  # 小于 1 或大过 I32 正数域：IR 放不下
+    when lo != 0:
+        return -1                  # 小数采样率（本仓不产、也不猜）
+    let hib: I32 = hi & 2147483647
+    let k: I32 = 31 - pw
+    # 尾数在整数位之后必须**全是零**，否则率不是整数
+    when hib != ((hib >> k) << k):
+        return -1
+    return (hib >> k) + (1 << pw)
+
+# 写：只支持正整数率。rate 的最高位落进 mantissa 的整数位（bit 31），
+# 于是 `rate << (31-p)` 作为 I32 是负数 —— **这正是**要写出的位模式，
+# 不要在这里 & 2147483647（那会把显式整数位抹掉，读手解出 0）。
+fn aiff_wext_rate(p: Ptr, rate: I32) -> Void:
+    when rate <= 0:
+        aiff_w16be(p, 0)
+        aiff_w32be(hub_ptr_add(p, 2), 0)
+        aiff_w32be(hub_ptr_add(p, 6), 0)
+        return
+    let pw: I32 = 0
+    let t: I32 = rate
+    loop:
+        when t <= 1:
+            break
+        t = t >> 1
+        pw = pw + 1
+    aiff_w16be(p, 16383 + pw)
+    aiff_w32be(hub_ptr_add(p, 2), rate << (31 - pw))
+    aiff_w32be(hub_ptr_add(p, 6), 0)
+    return
+
+# ----------------------------------------------------------------
+# 二、解码器：IFF/AIFF → HubAudio (f32)
+# ----------------------------------------------------------------
+# AIFF 格式：FORM(size) AIFF COMM(size=18) ch(2) frames(4) bps(2) ssnd(size) offset(4) blksize(4) <samples>
+fn aiff_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n < 54:
+        return null
+    # FORM
+    when ptr_read_u8(data) != 0x46 || ptr_read_u8(hub_ptr_add(data, 1)) != 0x4f || ptr_read_u8(hub_ptr_add(data, 2)) != 0x52 || ptr_read_u8(hub_ptr_add(data, 3)) != 0x4d:
+        return null
+    # AIFF
+    when ptr_read_u8(hub_ptr_add(data, 8)) != 0x41 || ptr_read_u8(hub_ptr_add(data, 9)) != 0x49 || ptr_read_u8(hub_ptr_add(data, 10)) != 0x46 || ptr_read_u8(hub_ptr_add(data, 11)) != 0x46:
+        return null
+    # COMM chunk
+    when ptr_read_u8(hub_ptr_add(data, 12)) != 0x43 || ptr_read_u8(hub_ptr_add(data, 13)) != 0x4f || ptr_read_u8(hub_ptr_add(data, 14)) != 0x4d || ptr_read_u8(hub_ptr_add(data, 15)) != 0x4d:
+        return null
+    let comm_size: I32 = aiff_r32be(hub_ptr_add(data, 16))
+    # 非压缩 AIFF 的 COMM 载荷至少 18 字节（ch/frames/bps + 80-bit 采样率）；
+    # 6/8 字节那种是 AIFF-C 的形状，率不在里面 —— 声明得比 18 短就**读不到率**，
+    # 而率是 HubAudio 的必填字段，故明拒（bug.md §261）。
+    when comm_size < 18:
+        return null
+    when 20 + comm_size > n:
+        return null
+    let ch: I32 = aiff_r16be(hub_ptr_add(data, 20))
+    let frames: I32 = aiff_r32be(hub_ptr_add(data, 22))
+    let bps: I32 = aiff_r16be(hub_ptr_add(data, 26))
+    when frames < 0:
+        return null
+    # ★声道上限与 wav 同一条（`HUB_AUDIO_MAX_CH`）：AIFF **没有**布局字段，`layout`
+    #   一律留在「未声明」—— 文件没说过任何一个声道的身份，本仓不许替它排（§264）。
+    #   门禁那几格 `*.lay rc=0` 钉的就是这件事：多声道能读通，但身份一个都不编造。
+    when ch < 1 || ch > HUB_AUDIO_MAX_CH:
+        return null
+    let sr: I32 = aiff_ext_rate(hub_ptr_add(data, 28))
+    when sr <= 0:
+        return null
+    # 找 SSND chunk
+    let off: I32 = 20 + comm_size
+    let ssnd_off: I32 = 0
+    let ssnd_len: I32 = 0
+    let ssnd_hdr: I32 = 0
+    loop:
+        # ★三条缺一不可，与 wav 同型（bug.md §265 在 wav 侧量出的 core dump，这里
+        #   是同族缺陷的**第二次复发**：上一条的 csize 大到把 I32 加绕 ⇒ `off` 变负，
+        #   只判 `off + 8 > n` 会放行负偏移 ⇒ 在缓冲区**之前**取字节，实测直接 core dump）
+        when off < 0 || off + 8 > n:
+            return null
+        let tag0: I32 = ptr_read_u8(hub_ptr_add(data, off)) as I32
+        let tag1: I32 = ptr_read_u8(hub_ptr_add(data, off + 1)) as I32
+        let tag2: I32 = ptr_read_u8(hub_ptr_add(data, off + 2)) as I32
+        let tag3: I32 = ptr_read_u8(hub_ptr_add(data, off + 3)) as I32
+        let csize: I32 = aiff_r32be(hub_ptr_add(data, off + 4))
+        when tag0 == 0x53 && tag1 == 0x53 && tag2 == 0x4e && tag3 == 0x44:
+            ssnd_hdr = off             # 块标签起点：offset/blksize 挂在它后面第 8 字节
+            ssnd_off = off + 16        # 载荷前 8 字节是 offset/blksize，样本从第 16 字节起
+            ssnd_len = csize - 8       # csize 数的是**整个载荷**，含那 8 字节
+            break
+        when csize < 0 || off + 8 + csize > n:
+            # 块长度越出缓冲 ⇒ 后面的东西不可信（含 csize 把 off 加绕的情形）
+            return null
+        # ★奇数长度的块后面**补了一个零字节**，跳块时必须把它一起跳掉；
+        #   少了这一位，紧随其后的每个块标签都错位一字节，合法文件会被读成坏文件
+        #   （门禁 `a16_extra` 那条红就是这么量出来的，bug.md §261）
+        off = off + 8 + csize + (csize & 1)
+    when ssnd_off == 0:
+        return null
+    when ssnd_len < 0:
+        return null
+    # SSND 的 offset 字段：非零意味着样本要从数据区更深处起读。本仓**明拒** ——
+    # 实测连 python aifc 都不消费这个字段（它照样从 data[0] 起返回），于是「按规范
+    # 平移」这一条在本机没有任何独立读手可对照；没有裁判的语义不猜（gap_todo
+    # T-AUD-AIFF-OFFSET，bug.md §261）。
+    when aiff_r32be(hub_ptr_add(data, ssnd_hdr + 8)) != 0:
+        return null
+    let nbytes: I32 = 0
+    when bps == 8:
+        nbytes = 1
+    when bps == 16:
+        nbytes = 2
+    when bps == 24:
+        nbytes = 3
+    when bps == 32:
+        nbytes = 4
+    when nbytes == 0:
+        return null
+    let frame_size: I32 = ch * nbytes
+    when frame_size <= 0:
+        return null
+    # ★帧数必须对得上**声明的样本区**与**文件实际长度**：此前 frames 只从 COMM 读、
+    #   从不校验，谎报的帧数会让解码器按 frames 分配并按 frames 读，一路读出缓冲区尾
+    #   （门禁 `r_liessnd` 钉的就是这条，它读到的数是**下一个块的标签和长度**）
+    let needb: I64 = (frames as I64) * (ch as I64) * (nbytes as I64)
+    when needb < 0:
+        return null
+    when needb > (ssnd_len as I64):
+        return null
+    when (ssnd_off as I64) + needb > (n as I64):
+        return null
+    let need: I32 = hub_audio_byte_count(frames, ch)
+    when need <= 0:
+        return null
+    let a: HubAudio = hub_audio_empty(sr, ch, frames)
+    a.bits = bps as U8      # 同 wav.bs：容器自述的位深要留进 IR，编码侧才有的可查
+    let dst: Ptr = a.samples.data
+    let src: Ptr = hub_ptr_add(data, ssnd_off)
+    let total: I32 = frames * ch
+    let i: I32 = 0
+    loop:
+        when i >= total:
+            break
+        when bps == 8:
+            # ★AIFF 的 8-bit 是**有符号**补码，与 WAV 的「无符号 0..255、零点在 128」
+            #   **相反**（Apple AIFF-1.3：每个采样点存为「linear, 2's complement value」
+            #   1..32 位；MMcGill 的 AIFF/AIFF-C 页补了一句「容器宽度按 8 的倍数上取整、
+            #   数据左对齐零填充」—— 说的都是同一件事：符号位永远是**最高那一位**）。
+            #   此前这里按 `(v-128)/128` 读，是把 wav 的口径当成两个容器的共同口径；
+            #   夹具脚本用同一个假设写真值 ⇒ **两侧自洽、外部无人可比**（§274）。
+            let v8: I32 = ptr_read_u8(hub_ptr_add(src, i)) as I32
+            when v8 >= 128:
+                v8 = v8 - 256
+            hub_ptr_write_f32(hub_ptr_add(dst, i * 4), hub_audio_d8(v8))
+        else:
+            when bps == 16:
+                let v16: I32 = aiff_r16be(hub_ptr_add(src, i * 2))
+                when v16 >= 32768:
+                    v16 = v16 - 65536
+                hub_ptr_write_f32(hub_ptr_add(dst, i * 4), hub_audio_d16(v16))
+            else:
+                when bps == 24:
+                    # 24-bit：三个字节大端，二进制补码
+                    let b0: I32 = ptr_read_u8(hub_ptr_add(src, i * 3)) as I32
+                    let b1: I32 = ptr_read_u8(hub_ptr_add(src, i * 3 + 1)) as I32
+                    let b2: I32 = ptr_read_u8(hub_ptr_add(src, i * 3 + 2)) as I32
+                    let v24: I32 = (b0 << 16) | (b1 << 8) | b2
+                    when v24 >= 8388608:
+                        v24 = v24 - 16777216
+                    hub_ptr_write_f32(hub_ptr_add(dst, i * 4), hub_audio_d24(v24))
+                else:
+                    when bps == 32:
+                        # 满幅取 2^31（与 wav.bs 的 32-bit 档同口径）
+                        let v32: I32 = aiff_r32be(hub_ptr_add(src, i * 4))
+                        hub_ptr_write_f32(hub_ptr_add(dst, i * 4), hub_audio_d32(v32 as I64))
+        i = i + 1
+    let ap: Ptr = hub_calloc(1, HUB_AUDIO_SIZE as U64)
+    hub_memcpy(ap, a as Ptr, HUB_AUDIO_SIZE as U64)
+    return ap
+
+# ----------------------------------------------------------------
+# 三、编码器：HubAudio (f32) → AIFF PCM，大端；**位深跟着 `a.bits` 走**
+# ----------------------------------------------------------------
+# 与 wav 写侧同构：未声明（bits=0）走 16-bit（⇒ 既有全部产物逐字节不变），
+#   声明过就写回声明那一档。缺口本身记 `T-AUD-ENC-DEPTH`（读得进 8/16/24/32、
+#   只写得出 16 —— 「往返」其实是降级，bug.md §274）。
+fn aiff_encode(a: HubAudio) -> HubSlice:
+    let bits: I32 = a.bits as I32
+    when bits == HUB_AUDIO_BITS_UNDECLARED as I32:
+        bits = HUB_AUDIO_BITS_DEFAULT as I32
+    return aiff_encode_depth(a, bits)
+
+fn aiff_encode_depth(a: HubAudio, bits: I32) -> HubSlice:
+    let nbytes: I32 = hub_audio_bits_bytes(bits)
+    when nbytes == 0:
+        return slice_create(1 as U8, 0)
+    when a.samples.data == null:
+        return slice_create(1 as U8, 0)
+    let ch: I32 = a.channels as I32
+    let frames: I32 = a.frame_count as I32
+    let sr: I32 = a.sample_rate as I32
+    # 率必须写进 80-bit extended —— 写不出率就**不产文件**（此前这里无视入参的率，
+    # 硬写一份 44100 的常量字节，而那份常量本身还是错的：两个独立读手都解出 3136）
+    # 声道上下限与读侧、与 wav 写侧同一条：**不半张**（越界交空切片，不产一个没人读得动的头）
+    when ch < 1 || ch > HUB_AUDIO_MAX_CH:
+        return slice_create(1 as U8, 0)
+    when sr <= 0 || frames <= 0:
+        return slice_create(1 as U8, 0)
+    # 帧数×声道×字节 不得超过样本区自述长度 —— 编码器同样不能只信 frames。
+    #   ★字节数跟着 nbytes：写死 2 会让 24/32-bit 各少算 1/4 与 1/2 的样本区，
+    #     而「长度够」这道守卫就正好放过那份被截短的输出
+    let wneed: I64 = (frames as I64) * (ch as I64) * (nbytes as I64)
+    when wneed < 0 || wneed > (a.samples.len as I64):
+        return slice_create(1 as U8, 0)
+    when wneed > (HUB_AUDIO_MAX as I64):
+        return slice_create(1 as U8, 0)
+    let data_len: I32 = wneed as I32
+    # ★奇数长度的 SSND 载荷后面补**一个 0x00**，且 `ckSize` 与 FORM 长度都把这个 pad
+    #   算进去。这一条是量出来的不是推的：`aifc` 写 w=1/3 帧给出 `ckSize=12`、尾部
+    #   `…01020300`，写 w=3/1 帧给出 `ckSize=12`、尾部 `…00000100`（IFF 全系同一条规矩，
+    #   读侧当年就是靠它才认出 `a16_extra`，§261）。不补这一位，本仓解码器的走块游标
+    #   与 `aifc` 都会错位一字节 —— 我们**自己写的文件自己读不通**。
+    let pad: I32 = data_len & 1
+    let total: I32 = 54 + data_len + pad
+    let out: HubSlice = slice_create(1 as U8, total)
+    let p: Ptr = out.data
+    # FORM header
+    ptr_write_u8(p, 0x46)
+    ptr_write_u8(hub_ptr_add(p, 1), 0x4f)
+    ptr_write_u8(hub_ptr_add(p, 2), 0x52)
+    ptr_write_u8(hub_ptr_add(p, 3), 0x4d)
+    # FORM 的长度数的是**它自己后面**的字节：文件长 - 8（标签 4 + 长度 4）
+    aiff_w32be(hub_ptr_add(p, 4), total - 8)
+    # AIFF
+    ptr_write_u8(hub_ptr_add(p, 8), 0x41)
+    ptr_write_u8(hub_ptr_add(p, 9), 0x49)
+    ptr_write_u8(hub_ptr_add(p, 10), 0x46)
+    ptr_write_u8(hub_ptr_add(p, 11), 0x46)
+    # COMM chunk
+    ptr_write_u8(hub_ptr_add(p, 12), 0x43)
+    ptr_write_u8(hub_ptr_add(p, 13), 0x4f)
+    ptr_write_u8(hub_ptr_add(p, 14), 0x4d)
+    ptr_write_u8(hub_ptr_add(p, 15), 0x4d)
+    aiff_w32be(hub_ptr_add(p, 16), 18)
+    aiff_w16be(hub_ptr_add(p, 20), ch)
+    aiff_w32be(hub_ptr_add(p, 22), frames)
+    # ★bps 跟着位深写。它同时是**读侧唯一的依据**：留 16 而载荷是 3 字节/样本，
+    #   本仓解码器会按 2 字节走、`aifc` 会按 sampwidth=2 走，两边都读出**错样本**而不是报错
+    aiff_w16be(hub_ptr_add(p, 26), bits)
+    # 10 字节 80-bit extended 采样率（按入参写，见 aiff_wext_rate）
+    aiff_wext_rate(hub_ptr_add(p, 28), sr)
+    # SSND chunk
+    ptr_write_u8(hub_ptr_add(p, 38), 0x53)
+    ptr_write_u8(hub_ptr_add(p, 39), 0x53)
+    ptr_write_u8(hub_ptr_add(p, 40), 0x4e)
+    ptr_write_u8(hub_ptr_add(p, 41), 0x44)
+    aiff_w32be(hub_ptr_add(p, 42), data_len + 8 + pad)
+    aiff_w32be(hub_ptr_add(p, 46), 0)
+    aiff_w32be(hub_ptr_add(p, 50), 0)
+    # 逐样本 f32 → 整数 PCM
+    let src: Ptr = a.samples.data
+    let dp: Ptr = hub_ptr_add(p, 54)
+    let total_s: I32 = frames * ch
+    let j: I32 = 0
+    loop:
+        when j >= total_s:
+            break
+        let fv: F32 = hub_ptr_read_f32(hub_ptr_add(src, j * 4))
+        # 量化口径**不在这里定义**：住 `hub_audio_q8/q16/q24/q32`（同一把尺子：
+        # 满幅 2^(bits-1) 就近取整 + 满幅夹）。这一族此前在 wav 与 aiff 各写一遍、
+        # 写成两个答案，同一段音频解出两个样本值（bug.md §263 量出的红集：十二档里
+        # 九档偏 1）—— 重复定义就是缺陷的产地。
+        when bits == 8:
+            # ★AIFF 的 8-bit 是**有符号**补码（Apple AIFF-1.3：每个采样点存为
+            #   「linear, 2's complement value」1..32 位），与 WAV 的「无符号 0..255、
+            #   零点在 128」**相反** ⇒ 这里不加偏置，wav 侧加。参照只有文档
+            #   （本机 `aifc` 不解释样本值、`audioop` 只认小端），缺口记账本。
+            ptr_write_u8(hub_ptr_add(dp, j), (hub_audio_q8(fv) as I32) as U8)
+        else:
+            when bits == 16:
+                aiff_w16be(hub_ptr_add(dp, j * 2), hub_audio_q16(fv))
+            else:
+                when bits == 24:
+                    aiff_w24be(hub_ptr_add(dp, j * 3), hub_audio_q24(fv))
+                else:
+                    # q32 回 I64（满幅 2^31 装不进 I32）；夹过之后截回 I32 就是补码
+                    aiff_w32be(hub_ptr_add(dp, j * 4), hub_audio_q32(fv) as I32)
+        j = j + 1
+    # 奇数载荷的那一个 pad 字节（slice_create 不清零 ⇒ 必须自己写，否则末尾是**脏字节**，
+    #   而脏字节会进金标：逐字节比对下一次重跑就红，红的是上一条记录里的随机值）
+    when pad != 0:
+        ptr_write_u8(hub_ptr_add(dp, data_len), 0 as U8)
+    out.len = total as U32
+    return out
+
+# ----------------------------------------------------------------
+# 四、注册函数
+# ----------------------------------------------------------------
+fn aiff_codec() -> Codec:
+    return codec_create("aiff", "aiff", "aiff", aiff_decode, aiff_encode)

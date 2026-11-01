@@ -47,7 +47,7 @@ def marker(name, text="1"):
         os.makedirs(MARKER_DIR, exist_ok=True)
         final = os.path.join(MARKER_DIR, safe)
         tmp = final + ".tmp"
-        with open(tmp, "w") as f:
+        with open(tmp, "w", newline='') as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())

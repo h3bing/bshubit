@@ -8,7 +8,7 @@ T-REN-01 反向注入：把 render_pipe.bs 的 media 后端改坏，验证 tests
 """
 import os, re, subprocess, sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L5-pipe/render_pipe.bs')
 BASE = os.path.join(ROOT, 'tests/data/render_pipe_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/render_media.bs')
@@ -93,9 +93,12 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-32s 旧串出现 %d 次' % (name, cur.count(old)))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
             st, red = run_gate()
-            open(SRC, 'w', encoding='utf-8').write(cur)   # 每条后还原
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)   # 每条后还原
+            if open(SRC, 'rb').read() != cur.encode('utf-8'):
+                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+                raise SystemExit(3)
             if st in ('compile', 'kill'):
                 nomatch += 1
                 print('  [%s] %s 打红 %d 条' % (st, name, len(red)))
@@ -112,7 +115,10 @@ def main():
                 print('  [承重] %-32s 红 %d 条：%s' % (name, len(hit), ','.join(hit[:4])))
             load += 1
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+        if open(SRC, 'rb').read() != cur.encode('utf-8'):
+            print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+            raise SystemExit(3)
     print('\n注入 %d 条：承重 %d，不承重 %d，模式未命中 %d' % (load, ok, bad, nomatch))
     return 0 if bad == 0 and nomatch == 0 else 1
 

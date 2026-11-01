@@ -629,7 +629,7 @@ def ossl_checkhost(buf, host):
     open("/tmp/pki_hn.der", "wb").write(buf)
     r = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout",
                         "-checkhost", host, "-in", "/tmp/pki_hn.der"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace')
     if r.returncode != 0:
         raise SystemExit("openssl -checkhost %s rc=%d: %s"
                          % (host, r.returncode, r.stderr.strip()[:160]))
@@ -760,7 +760,7 @@ def verify_with_openssl(tag, buf):
     """把 report() 依赖的同一套 walk 与 `openssl asn1parse` 逐节点对偏移（文件头判据 2）。"""
     open("/tmp/pki_verify.der", "wb").write(buf)
     r = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", "/tmp/pki_verify.der"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace')
     if r.returncode != 0:
         raise SystemExit("%s: openssl 拒收这张 fixture：%s" % (tag, r.stderr.strip()[:200]))
     n = 0
@@ -797,7 +797,7 @@ def ossl_verdict(buf):
     """openssl 收不收：accept / reject。只作证据标注，不参与判定。"""
     open("/tmp/pki_mut.der", "wb").write(buf)
     r = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", "/tmp/pki_mut.der"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace')
     return "accept" if r.returncode == 0 else "reject"
 
 
@@ -951,7 +951,7 @@ def ossl_pem_verdict(data):
     """openssl 收不收这段 PEM（`x509 -inform PEM` 读第一张）。只作证据标注。"""
     open("/tmp/pki_trust.pem", "wb").write(data)
     r = subprocess.run(["openssl", "x509", "-inform", "PEM", "-noout", "-in", "/tmp/pki_trust.pem"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace')
     return 1 if r.returncode == 0 else 0
 
 
@@ -1298,7 +1298,7 @@ def ossl_verify(fx, chain, trust, attime, host):
                         "-untrusted", "/tmp/pki_ch_untr.pem", "-attime", str(attime),
                         "-partial_chain", "-auth_level", "0", "-check_ss_sig",
                         "-verify_hostname", host, tgt],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace')
     if r.returncode == 0:
         return 0, ""
     if r.returncode == 2:
@@ -1469,7 +1469,7 @@ def emit_fx(fx, muts, hmuts, pemfx, chrows):
     emit_chain(out, chrows)
     guard_literals(out)
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pki_fx.bs")
-    open(path, "w").write("\n".join(out) + "\n")
+    open(path, "w", newline='').write("\n".join(out) + "\n")
     print("wrote %s (%d 个 fixture)" % (path, len(rows)))
 
 

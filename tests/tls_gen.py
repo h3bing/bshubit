@@ -436,7 +436,7 @@ def emit(res):
     for line in body.splitlines():
         if len(line) > 8000:
             raise SystemExit("有一行 %d 字节，BS 的词法分析器不该受这份罪" % len(line))
-    with open(FX_OUT, "w") as f:
+    with open(FX_OUT, "w", newline='') as f:
         f.write(body)
     print("wrote %s (%d 行, %d 字节)" % (FX_OUT, body.count("\n"), len(body)))
 

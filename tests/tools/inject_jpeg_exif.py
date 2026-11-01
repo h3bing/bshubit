@@ -28,7 +28,7 @@ inject_jpeg_restart / inject_csv / inject_xml 同套：基线必须绿，每条�
 import os
 import subprocess
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/jpeg.bs')
 BASE = os.path.join(ROOT, 'tests/data/jpeg_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/jpeg.bs')
@@ -91,8 +91,17 @@ INJECTIONS = [
     #   与 §215 那 9 张同时红 —— 这一条是「入库字节」那半的证人。
     #   ★期望格从 `exif_o` 扩到 `exif_`：实测 `exif_le6.jpg.*` 五格同样红（小端那一支
     #   也是走同一条转正机器），列窄了会把「红了但非期望格」当成信号误读。
+    # ★模式必须**唯一**（工具要求 count==1）：§234 的无损渲染器 `j_render_ll`
+    #   复制了同一段「EXIF 方向归一」，于是「when j_dec_autorot == 0 ...」这一行
+    #   在源里出现**两次** ⇒ 第一版注入因此被判「模式未命中」而**静默跳过**
+    #   （账面上 9 条、实际只跑了 8 条）。这里把 DCT 渲染路径的**上一行注释**
+    #   一起带上，使模式重新唯一；改的仍然是同一处语义（关掉自动转正）。
     ('dec_no_autorot',
+     "    # \u4e0a\u8272\u4ecd\u5728**\u6e90**\u5750\u6807 (x2,y) \u4e0a\u505a\uff0c\u53ea\u6709\u843d\u7b14\u5750\u6807\u6539 \u2014\u2014 \u8f6c\u7f6e\u662f\u53cc\u5c04\uff0c\u9010\u683c\u5199\u6ee1\u4e0d\u91cd\u53e0\u3002\n"
+     "    let o: I32 = j_xg(x, X_EXIF)\n"
      "    when j_dec_autorot == 0 || o < 2 || o > 8:\n        o = 1",
+     "    # \u4e0a\u8272\u4ecd\u5728**\u6e90**\u5750\u6807 (x2,y) \u4e0a\u505a\uff0c\u53ea\u6709\u843d\u7b14\u5750\u6807\u6539 \u2014\u2014 \u8f6c\u7f6e\u662f\u53cc\u5c04\uff0c\u9010\u683c\u5199\u6ee1\u4e0d\u91cd\u53e0\u3002\n"
+     "    let o: I32 = j_xg(x, X_EXIF)\n"
      "    when 1 != 0:\n        o = 1",
      ['exif_', 'encx_']),
 
@@ -144,9 +153,12 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur.count(old)))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
             st, red = run_gate()
-            open(SRC, 'w', encoding='utf-8').write(cur)
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+            if open(SRC, 'rb').read() != cur.encode('utf-8'):
+                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+                raise SystemExit(3)
             if st in ('compile', 'kill'):
                 nomatch += 1
                 print('  [%s] %s 红=%d' % (st, name, len(red)))
@@ -163,7 +175,10 @@ def main():
                 print('  [承重] %-28s 期望格红 %d 条（总红 %d）%s' % (
                     name, len(hit), len(red), red[0] if len(red) <= 3 else ''))
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+        if open(SRC, 'rb').read() != cur.encode('utf-8'):
+            print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+            raise SystemExit(3)
     print('\n注入 %d 条：承重 %d，不承重 %d，未命中 %d'
           % (len(INJECTIONS), ok, bad, nomatch))
     return 0 if bad == 0 and nomatch == 0 else 1

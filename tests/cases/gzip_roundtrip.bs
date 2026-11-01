@@ -1,0 +1,417 @@
+# ================================================================
+# @title: gzip_roundtrip 门禁 — gzip 容器双向 + 固定 Huffman 压缩器
+# @layer: tests
+# @category: test
+# @description: 四段判据，裁判全部在 BS 之外：
+#   A. **encode 外部裁判**：hub_gzip_encode 的产物写成临时文件，
+#      交系统 gzip -dc 解开，逐字节比对原始数据——自产自销两端同错
+#      也能对上（小端写反是同错对上的典型），所以压缩侧必须拿
+#      系统实现当裁判（bug.md §39：自己给自己打分不算数）。
+#   B. **decode 夹具比对**：tests/data/gzip/ 的入库夹具（python gzip
+#      预生成，make_gzip_fixtures.py 重建）经 hub_gzip_decode 解出，
+#      与 .raw 逐字节相等——覆盖 level1/level9、FNAME 头、空输入、
+#      **多成员串联**（multi=两成员、three=三成员；RFC 1952 说一个 .gz
+#      本就是成员流式串接，旧实现只解第一个成员就返回，后面的**静默丢掉**
+#      ——长度是个正数、内容也对，只有全长不对，见 bug.md §277）。
+#   C. **篡改必报错**：魔数、CM、FLG 保留位、CRC 尾任一处损坏
+#      都要报专属错码而非硬解出垃圾——静默错误比崩溃坏（§95.4）。
+#      多成员一侧另钉三档：第二成员的 CRC 尾必须**真被验**（只解第一成员的
+#      实现对这一档全绿）、第二成员截断必须**钉死 GZIP_ERR_TRUNC**、
+#      只给完整第一成员时必须正好解出其长度（两头都有才叫钉住边界）。
+#      ★截断那一档 2026-10-30 之前只敢判 `rc<0`：容器码 `GZIP_ERR_CRC` 与
+#      载荷码 `INFLATE_ERR_TRUNC` 同为 -3，钉具体码就等于把「数据坏了」和
+#      「字节给少了」两种**相反处置方向**混成同一个期望值（gap_todo T-CMP-ERRCOLLIDE）。
+#   D. **错误码的命名空间**：两张载荷→容器的翻译表整张印进金标，逐格判
+#      值域闭合（容器层只能出现 -1..-6），并正面钉三格撞名——
+#      截断≠CRC、编码分配失败≠CRC、同一个 -2 在两张表里必须落到不同容器码
+#      （这一格就是「为什么不是一张表」的读数）。
+#
+#   判据是**逐字节相等**，不是「返回了正数」；长度与内容分开判，
+#   「长度对内容错」的损坏由 CRC 尾与逐字节比对双重钉住。
+#
+# @related: L4-domain/compression/hub_gzip.bs、L1-base/hub_deflate_enc.bs、tests/cases/deflate_roundtrip.bs、tests/tools/make_gzip_fixtures.py
+# @ai_keywords: 测试, gzip, deflate, 压缩, 解压, crc32, 外部裁判, 逐字节比对
+# @usage: bash tests/run.sh gzip_roundtrip
+# @complexity: medium
+#
+# 平台边界：数据文件在 tests/data/gzip/，由 make_gzip_fixtures.py 生成
+# 入库（gzip 输出随实现/版本变化，门禁要能离线复现）。
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/compression/hub_gzip.bs"
+import "L1-base/hub_deflate.bs"
+
+const DATA = "./tests/data/gzip"
+const TMP = "/tmp/bs_gzip_gate"
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n < 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    when buf == 0:
+        return 0 as Ptr
+    let f: Ptr = hub_fopen(path as Ptr, "rb" as Ptr)
+    when f == 0:
+        ptr_free(buf)
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got as I32)
+    ptr_write_u8(hub_ptr_add(buf, got), 0 as U8)
+    return buf
+
+fn bytes_diff(a: Ptr, b: Ptr, n: I32) -> I32:
+    let d: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(hub_ptr_add(a, i)) != ptr_read_u8(hub_ptr_add(b, i)):
+            d = d + 1
+        i = i + 1
+    return d
+
+# B 档：decode 入库夹具，与 .raw 逐字节比对
+fn dec_case(name: Ptr) -> I32:
+    let gp: Ptr = hub_format("%s/%s.gz" as Ptr, DATA, name)
+    let rp: Ptr = hub_format("%s/%s.raw" as Ptr, DATA, name)
+    let glc: Ptr = ptr_calloc(4, 1)
+    let rlc: Ptr = ptr_calloc(4, 1)
+    let g: Ptr = slurp(gp, glc)
+    let raw: Ptr = slurp(rp, rlc)
+    when g == 0 || raw == 0:
+        hub_println(hub_format("! %-8s 读不到夹具" as Ptr, name))
+        return 1
+    let glen: I32 = ptr_read_i32(glc)
+    let rawlen: I32 = ptr_read_i32(rlc)
+    let out: Ptr = ptr_calloc(1, (rawlen + 64) as U64)
+    let rc: I32 = hub_gzip_decode(g, glen, out, rawlen + 64)
+    let bad: I32 = 0
+    when rc < 0:
+        hub_println(hub_format("! %-8s 解码失败 rc=%d" as Ptr, name, rc))
+        bad = 1
+    else when rc != rawlen:
+        hub_println(hub_format("! %-8s 长度 %d != 期望 %d" as Ptr, name, rc, rawlen))
+        bad = 1
+    else:
+        let diff: I32 = bytes_diff(out, raw, rawlen)
+        when diff != 0:
+            hub_println(hub_format("! %-8s %d/%d 字节不符" as Ptr, name, diff, rawlen))
+            bad = 1
+    when bad == 0:
+        hub_println(hub_format("  %-8s ok %d 字节" as Ptr, name, rawlen))
+    ptr_free(out)
+    ptr_free(g)
+    ptr_free(raw)
+    ptr_free(glc)
+    ptr_free(rlc)
+    return bad
+
+# A 档：encode 产物落盘 → 系统 gzip -dc 解开 → 与原数据逐字节比对
+# proc_capture 走临时脚本 + 限额限时，命令体逐字进文件，无引号嵌套问题
+fn enc_case(name: Ptr, data: Ptr, n: I32) -> I32:
+    let cap: I32 = 18 + n + n / 8 + 64
+    let gz: Ptr = ptr_calloc(1, cap as U64)
+    when gz == 0:
+        hub_println("! enc 内存分配失败" as Ptr)
+        return 1
+    let zlen: I32 = hub_gzip_encode(data, n, gz, cap)
+    when zlen < 0:
+        hub_println(hub_format("! %-8s 编码失败 rc=%d" as Ptr, name, zlen))
+        ptr_free(gz)
+        return 1
+    let gpath: Ptr = hub_format("%s/%s.mygz" as Ptr, TMP, name)
+    let f: Ptr = hub_fopen(gpath as Ptr, "wb" as Ptr)
+    when f == 0:
+        hub_println(hub_format("! %-8s 落盘失败" as Ptr, name))
+        ptr_free(gz)
+        return 1
+    hub_fwrite(gz, 1, zlen as U64, f)
+    hub_fclose(f)
+    let rpath: Ptr = hub_format("%s/%s.gun" as Ptr, TMP, name)
+    let cmd: Ptr = hub_format("gzip -dc '%s' > '%s'" as Ptr, gpath, rpath)
+    let rc: I32 = proc_run(cmd)
+    when rc != 0:
+        hub_println(hub_format("! %-8s 系统 gzip 拒收（exit %d）" as Ptr, name, rc))
+        ptr_free(gz)
+        return 1
+    let ulc: Ptr = ptr_calloc(4, 1)
+    let un: Ptr = slurp(rpath, ulc)
+    let bad: I32 = 0
+    when un == 0:
+        hub_println(hub_format("! %-8s 解开产物读不回" as Ptr, name))
+        bad = 1
+    else:
+        let ulen: I32 = ptr_read_i32(ulc)
+        when ulen != n:
+            hub_println(hub_format("! %-8s 外裁长度 %d != %d" as Ptr, name, ulen, n))
+            bad = 1
+        else when n > 0:
+            let diff: I32 = bytes_diff(un, data, n)
+            when diff != 0:
+                hub_println(hub_format("! %-8s 外裁 %d/%d 字节不符" as Ptr, name, diff, n))
+                bad = 1
+    when bad == 0:
+        hub_println(hub_format("  %-8s ok 压 %d→%d（系统 gzip 外裁通过）" as Ptr, name, n, zlen))
+    ptr_free(un)
+    ptr_free(ulc)
+    ptr_free(gz)
+    return bad
+
+fn main() -> I32:
+    let bad: I32 = 0
+    proc_run(hub_format("mkdir -p %s" as Ptr, TMP) as Ptr)
+    hub_println("== A. encode → 系统 gzip 外部裁判 ==" as Ptr)
+    # 夹具 .raw 复用为输入：与 decode 侧同一批数据，两张判据对齐
+    let names: Ptr = ptr_calloc(6, 8)
+    ptr_write_ptr(hub_ptr_add(names, 0), "text" as Ptr)
+    ptr_write_ptr(hub_ptr_add(names, 8), "rand" as Ptr)
+    ptr_write_ptr(hub_ptr_add(names, 16), "rep" as Ptr)
+    ptr_write_ptr(hub_ptr_add(names, 24), "tiny" as Ptr)
+    ptr_write_ptr(hub_ptr_add(names, 32), "empty" as Ptr)
+    ptr_write_ptr(hub_ptr_add(names, 40), "named" as Ptr)
+    let k: I32 = 0
+    loop:
+        when k >= 6:
+            break
+        let nm: Ptr = ptr_read_ptr(hub_ptr_add(names, k as I32 * 8))
+        let rp: Ptr = hub_format("%s/%s.raw" as Ptr, DATA, nm)
+        let rlc: Ptr = ptr_calloc(4, 1)
+        let raw: Ptr = slurp(rp, rlc)
+        when raw == 0:
+            hub_println(hub_format("! %s.raw 读不到" as Ptr, nm))
+            bad = bad + 1
+        else:
+            bad = bad + enc_case(nm, raw, ptr_read_i32(rlc))
+            ptr_free(raw)
+        ptr_free(rlc)
+        k = k + 1
+    hub_println("== B. decode 入库夹具（python gzip 产出）逐字节比对 ==" as Ptr)
+    bad = bad + dec_case("text" as Ptr)
+    bad = bad + dec_case("rand" as Ptr)
+    bad = bad + dec_case("rep" as Ptr)
+    bad = bad + dec_case("tiny" as Ptr)
+    bad = bad + dec_case("empty" as Ptr)
+    bad = bad + dec_case("named" as Ptr)
+    # ★多成员串联（RFC 1952：一个 .gz 本就是成员流式串接）——旧实现只解第一个
+    #   成员就返回，后面**静默丢掉**；三成员档是为了测出「循环少走一轮」这一类
+    #   off-by-one（两成员时「只走一轮」与「走两轮但最后一轮空转」都可能对上）。
+    bad = bad + dec_case("multi" as Ptr)
+    bad = bad + dec_case("three" as Ptr)
+    hub_println("== C. 容器损坏必报错（而非硬解）==" as Ptr)
+    let zlc: Ptr = ptr_calloc(4, 1)
+    let gp: Ptr = hub_format("%s/text.gz" as Ptr, DATA)
+    let g: Ptr = slurp(gp, zlc)
+    when g == 0:
+        hub_println("! 读不到夹具" as Ptr)
+        return bad + 1
+    let glen: I32 = ptr_read_i32(zlc)
+    let out: Ptr = ptr_calloc(1, 8192 as U64)
+    # ① 魔数 ID1 改坏
+    let t1: Ptr = ptr_calloc(1, glen as U64)
+    ptr_memcpy(t1, g, glen as U64)
+    ptr_write_u8(t1, 0x1e as U8)
+    let r1: I32 = hub_gzip_decode(t1, glen, out, 8192)
+    hub_println(hub_format("  魔数 0x1e     rc=%d（期望 %d）" as Ptr, r1, GZIP_ERR_DATA))
+    when r1 != GZIP_ERR_DATA:
+        bad = bad + 1
+    # ② CM 改成 9（非 deflate）
+    let t2: Ptr = ptr_calloc(1, glen as U64)
+    ptr_memcpy(t2, g, glen as U64)
+    ptr_write_u8(hub_ptr_add(t2, 2), 9 as U8)
+    let r2: I32 = hub_gzip_decode(t2, glen, out, 8192)
+    hub_println(hub_format("  CM=9         rc=%d（期望 %d）" as Ptr, r2, GZIP_ERR_DATA))
+    when r2 != GZIP_ERR_DATA:
+        bad = bad + 1
+    # ③ FLG 保留位置位（0xE0）
+    let t3: Ptr = ptr_calloc(1, glen as U64)
+    ptr_memcpy(t3, g, glen as U64)
+    ptr_write_u8(hub_ptr_add(t3, 3), 0xE0 as U8)
+    let r3: I32 = hub_gzip_decode(t3, glen, out, 8192)
+    hub_println(hub_format("  FLG 保留位   rc=%d（期望 %d）" as Ptr, r3, GZIP_ERR_DATA))
+    when r3 != GZIP_ERR_DATA:
+        bad = bad + 1
+    # ④ CRC 尾改坏：内容照解，尾验必须挡住（只验长度的话这档是绿的）
+    let t4: Ptr = ptr_calloc(1, glen as U64)
+    ptr_memcpy(t4, g, glen as U64)
+    let tail: I32 = glen - 8
+    let b0: I32 = ptr_read_u8(hub_ptr_add(t4, tail)) as I32
+    ptr_write_u8(hub_ptr_add(t4, tail), ((b0 + 1) & 255) as U8)
+    let r4: I32 = hub_gzip_decode(t4, glen, out, 8192)
+    hub_println(hub_format("  CRC 尾改坏   rc=%d（期望 %d）" as Ptr, r4, GZIP_ERR_CRC))
+    when r4 != GZIP_ERR_CRC:
+        bad = bad + 1
+    # ⑤ 空参数
+    let r5: I32 = hub_gzip_decode(0 as Ptr, 0 as I32, out, 8192)
+    hub_println(hub_format("  空参数       rc=%d（期望 %d）" as Ptr, r5, GZIP_ERR_ARG))
+    when r5 != GZIP_ERR_ARG:
+        bad = bad + 1
+    # ⑥ 多成员的第二档：串接流**后面那个成员**的 CRC 尾改坏，必须报错。
+    #    只解第一成员的旧实现根本走不到第二个尾校验，这一档对它全绿；
+    #    现在它既挡住了「第二成员没验」，也挡住了「尾巴字节被当载荷吞掉」。
+    let mlc: Ptr = ptr_calloc(4, 1)
+    let mp: Ptr = hub_format("%s/multi.gz" as Ptr, DATA)
+    let mg: Ptr = slurp(mp, mlc)
+    when mg == 0:
+        hub_println("! 读不到 multi.gz" as Ptr)
+        bad = bad + 1
+    else:
+        let mn: I32 = ptr_read_i32(mlc)
+        let t6: Ptr = ptr_calloc(1, mn as U64)
+        ptr_memcpy(t6, mg, mn as U64)
+        let c6: I32 = ptr_read_u8(hub_ptr_add(t6, mn - 8)) as I32
+        ptr_write_u8(hub_ptr_add(t6, mn - 8), ((c6 + 1) & 255) as U8)
+        let r6: I32 = hub_gzip_decode(t6, mn, out, 8192)
+        hub_println(hub_format("  二成员 CRC   rc=%d（期望 %d）" as Ptr, r6, GZIP_ERR_CRC))
+        when r6 != GZIP_ERR_CRC:
+            bad = bad + 1
+        # ⑦ 第二成员截断在半途（第一成员 80 字节 + 20）。
+        #   ★2026-10-30 这一档从「只判 rc<0」升级成**钉指定码** —— 旧版不敢钉，
+        #   因为容器码与载荷码是两套族：`GZIP_ERR_CRC` 与 `INFLATE_ERR_TRUNC`
+        #   同为 -3，钉 -3 就把「截断」和「CRC 不符」混成同一个期望值。
+        #   现在载荷码一律经 gzip_map_infl 翻译，截断有专号 GZIP_ERR_TRUNC(-5)，
+        #   与 ④（CRC 尾改坏 = -3）**是两个不同读数** —— 这一档的升级就是
+        #   gap_todo T-CMP-ERRCOLLIDE 的验收判据本身。
+        let t7: Ptr = ptr_calloc(1, mn as U64)
+        ptr_memcpy(t7, mg, mn as U64)
+        let r7: I32 = hub_gzip_decode(t7, 100 as I32, out, 8192)
+        hub_println(hub_format("  二成员截断   rc=%d（期望 %d）" as Ptr, r7, GZIP_ERR_TRUNC))
+        when r7 != GZIP_ERR_TRUNC:
+            bad = bad + 1
+        # ⑧ 只留完整的第一成员（80 字节）：必须正好解出 1800，
+        #    这一档是 ⑦ 的镜像 —— 循环既不能多吃，也不能少吃的判定要两头都有
+        let r8: I32 = hub_gzip_decode(t7, 80 as I32, out, 8192)
+        hub_println(hub_format("  单成员等长   rc=%d（期望 1800）" as Ptr, r8))
+        when r8 != 1800:
+            bad = bad + 1
+        ptr_free(t6)
+        ptr_free(t7)
+    # ================================================================
+    # D. 错误码的**命名空间**（2026-10-30 补，T-CMP-ERRCOLLIDE 的验收判据）。
+    #    C 段那两档证明「端到端分得开」，但那只覆盖 -3 撞 -3 这一对。
+    #    这里把两张翻译表**整张印进金标**并逐格判值域：谁改表、谁给载荷层
+    #    新加一档而忘了登记，这一格当场红 —— 而不是等某个调用方读出
+    #    一个「文档里没有、含义由隔壁模块临时决定」的负数。
+    # ================================================================
+    hub_println("== D. 载荷码 → 容器码：整张表进金标 ==" as Ptr)
+    let codes: Ptr = ptr_calloc(6, 4)
+    ptr_write_i32(hub_ptr_add(codes, 0), -1 as I32)
+    ptr_write_i32(hub_ptr_add(codes, 4), -2 as I32)
+    ptr_write_i32(hub_ptr_add(codes, 8), -3 as I32)
+    ptr_write_i32(hub_ptr_add(codes, 12), -4 as I32)
+    ptr_write_i32(hub_ptr_add(codes, 16), -5 as I32)
+    ptr_write_i32(hub_ptr_add(codes, 20), -99 as I32)   # 未知码：必须被兜底格夹住
+    # ★**期望值也要进判据**，不能只靠金标的字节比对。
+    #   本轮反向注入量出来的一格：删掉编码侧 MEM 那一档，金标行确实变了
+    #   （`run.sh` 的逐字节比较会红），而案体自己的 `fails` 仍是 **0** ——
+    #   因为它只印表、只判值域，而 -2 正好落在合法值域里。「金标红、案体绿」
+    #   这种分裂就是 §228/229 那句**两道判据缺一不可**的现场复现：
+    #   金标管「读数变了」，案体管「变的是不是这一格、为什么红」。
+    let expd: Ptr = ptr_calloc(6, 4)
+    let expe: Ptr = ptr_calloc(6, 4)
+    ptr_write_i32(hub_ptr_add(expd, 0), GZIP_ERR_ARG)
+    ptr_write_i32(hub_ptr_add(expd, 4), GZIP_ERR_DATA)
+    ptr_write_i32(hub_ptr_add(expd, 8), GZIP_ERR_TRUNC)
+    ptr_write_i32(hub_ptr_add(expd, 12), GZIP_ERR_CAP)
+    ptr_write_i32(hub_ptr_add(expd, 16), GZIP_ERR_DATA)
+    ptr_write_i32(hub_ptr_add(expd, 20), GZIP_ERR_DATA)
+    ptr_write_i32(hub_ptr_add(expe, 0), GZIP_ERR_ARG)
+    ptr_write_i32(hub_ptr_add(expe, 4), GZIP_ERR_CAP)
+    ptr_write_i32(hub_ptr_add(expe, 8), GZIP_ERR_MEM)
+    ptr_write_i32(hub_ptr_add(expe, 12), GZIP_ERR_DATA)
+    ptr_write_i32(hub_ptr_add(expe, 16), GZIP_ERR_DATA)
+    ptr_write_i32(hub_ptr_add(expe, 20), GZIP_ERR_DATA)
+    let di: I32 = 0
+    loop:
+        when di >= 6:
+            break
+        let v: I32 = ptr_read_i32(hub_ptr_add(codes, di * 4))
+        let md: I32 = gzip_map_infl(v)
+        let me: I32 = gzip_map_enc(v)
+        hub_println(hub_format("  in=%d  decode->%d  encode->%d" as Ptr, v, md, me))
+        # 值域闭合：容器层对外只可能出现 -1..-6（GZIP_ERR_ARG..GZIP_ERR_MEM）
+        when md < -6 || md > -1:
+            hub_println("    ★解码侧映射漏出容器族" as Ptr)
+            bad = bad + 1
+        when me < -6 || me > -1:
+            hub_println("    ★编码侧映射漏出容器族" as Ptr)
+            bad = bad + 1
+        # 逐格对期望：动了哪一档的映射，案体自己就红（不等金标比字节）
+        when md != ptr_read_i32(hub_ptr_add(expd, di * 4)):
+            hub_println("    ★解码侧这一格与期望不符" as Ptr)
+            bad = bad + 1
+        when me != ptr_read_i32(hub_ptr_add(expe, di * 4)):
+            hub_println("    ★编码侧这一格与期望不符" as Ptr)
+            bad = bad + 1
+        di = di + 1
+    # 撞名的三格正面钉死（等号左边是「修之前」的两个读数，右边是现在）
+    when gzip_map_infl(INFLATE_ERR_TRUNC) == GZIP_ERR_CRC:
+        hub_println("  ★截断仍与 CRC 同号" as Ptr)
+        bad = bad + 1
+    when gzip_map_enc(DEFL_ENC_ERR_MEM) == GZIP_ERR_CRC:
+        hub_println("  ★编码分配失败仍被读成 CRC 不符" as Ptr)
+        bad = bad + 1
+    when gzip_map_enc(DEFL_ENC_ERR_CAP) == gzip_map_infl(INFLATE_ERR_DATA):
+        hub_println("  ★两张表合成一张：-2 无从分辨来自哪层" as Ptr)
+        bad = bad + 1
+    # 兜底格今天不可达（INFLATE_ERR_* 五档全列了），但**表本身要能走到** ——
+    # 拿一个不存在的 -99 走一遍，否则「有兜底」这句话没有读数。
+    when gzip_map_infl(-99 as I32) != GZIP_ERR_DATA || gzip_map_enc(-99 as I32) != GZIP_ERR_DATA:
+        hub_println("  ★未知载荷码没被夹成 GZIP_ERR_DATA" as Ptr)
+        bad = bad + 1
+    hub_println(hub_format("  截断码/内存码 = %d / %d（本轮新增两档）" as Ptr, GZIP_ERR_TRUNC, GZIP_ERR_MEM))
+    # ⑨ encode 侧的容量档（**这半张表此前没有端到端读数**）。
+    #    界公式：容器要求 out_cap ≥ HDR(10)+FTR(8)+n+n/8+16，载荷自己的界是
+    #    n+n/8+16 ⇒ 两者**同式**，容器的预筛把载荷侧的 CAP 挡在可达范围之外。
+    #    于是本轮第⑤次反向注入（把 `return gzip_map_enc(zlen)` 改回 `return zlen`）
+    #    **金标与案体双双无感**（fails=0、逐字节全绿）。这是**可达性**事实，
+    #    不是判据漏洞 —— 实测过它「什么时候会响」：把载荷侧改成恒报 CAP，
+    #    映射在位读到 **-4**、删掉映射调用读到 **-2**（= 「容器结构不对」，
+    #    正是本轮要防的那个误读），两档都被这一格抓住。⇒ 补个断言闭不掉 ⑤，
+    #    能闭的是「界一旦不同式、载荷 CAP 变可达」那天 —— 下面这两档就是那天的探头。
+    #    差一字节必回 CAP、刚好等于界必须做成 —— 它是那条界的回归钉，
+    #    也是将来谁收紧载荷界时**唯一会先响的那一格**（那时载荷 CAP 才可达，
+    #    而有了这张表，它响的是 -4 而不是被读成 -2「结构不对」）。
+    let rlc2: Ptr = ptr_calloc(4, 1)
+    let rp: Ptr = hub_format("%s/text.raw" as Ptr, DATA)
+    let raw2: Ptr = slurp(rp, rlc2)
+    when raw2 == 0:
+        hub_println("  ★读不到 text.raw（⑨ 无从执行）" as Ptr)
+        bad = bad + 1
+    else:
+        let rn: I32 = ptr_read_i32(rlc2)
+        let bound: I32 = 18 + rn + rn / 8 + 16
+        let oc1: Ptr = ptr_calloc(1, (bound - 1) as U64)
+        let e1: I32 = hub_gzip_encode(raw2, rn, oc1, bound - 1)
+        hub_println(hub_format("  界差一字节   rc=%d（期望 %d）" as Ptr, e1, GZIP_ERR_CAP))
+        when e1 != GZIP_ERR_CAP:
+            bad = bad + 1
+        ptr_free(oc1)
+        let oc2: Ptr = ptr_calloc(1, bound as U64)
+        let e2: I32 = hub_gzip_encode(raw2, rn, oc2, bound)
+        hub_println(hub_format("  界刚好等于   rc=%d（期望 ≥0）" as Ptr, e2))
+        when e2 < 0:
+            bad = bad + 1
+        ptr_free(oc2)
+    ptr_free(raw2)
+    ptr_free(rp)
+    ptr_free(rlc2)
+    ptr_free(codes)
+    ptr_free(expd)
+    ptr_free(expe)
+    ptr_free(mg)
+    ptr_free(mlc)
+    ptr_free(t1)
+    ptr_free(t2)
+    ptr_free(t3)
+    ptr_free(t4)
+    ptr_free(g)
+    ptr_free(out)
+    ptr_free(zlc)
+    ptr_free(names)
+    hub_println(hub_format("gzip_roundtrip fails=%d" as Ptr, bad))
+    return bad

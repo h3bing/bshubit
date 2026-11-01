@@ -2,15 +2,18 @@
 # @title: GIF 解码器（GIF87a/89a，第一帧，LZW）
 # @layer: codec/image
 # @category: codec
-# @description: GIF ↔ HubImage，**只解第一帧**（动画的其余帧未收，见下）。这一档把
+# @description: GIF ↔ HubImage，**只解第一帧**（多帧动画在 `L4-domain/codec/video/anim_gif.bs`，
+#   那一层复用本文件的 LZW 与调色板零件）。这一档把
 #   本仓库此前没有的 LZW 变长码解压立起来：头 "GIF87a"/"GIF89a"、逻辑屏幕描述符、
 #   全局/局部调色板、图文控制扩展（透明色索引）、图像描述符、LZW 最小码长与数据子块、
 #   四趟交织还原。输出 RGB（无透明）或 RGBA（GCE 声明透明色时，该索引 alpha=0，其余 255）。
 #   **明拒**（回 0 而不是拼错图）：魔数/版本不对、无调色板、图像宽高非正、
 #   最小码长不在 2..8、子块越界、LZW 码流截断/非法码、解出的索引数 ≠ 宽×高、
 #   索引越出调色板项数、缺 END 码、超 HUB_IMAGE_MAX。
-#   **未收**（诚实记名，不是假装支持）：动画后续帧、索引色之外的子图合成（只看第一帧
-#   矩形本身，不按 left/top 铺到逻辑屏幕）、GIF 编码（`gif_encode` 回空切片）。
+#   **未收**（诚实记名，不是假装支持）：索引色之外的子图合成（只看第一帧
+#   矩形本身，不按 left/top 铺到逻辑屏幕）。**已收**：GIF 编码（GIF89a：256 色 web 安全
+#   调色板 + LZW 压缩，非交织；RGBA 输入支持透明，见 gif_encode）、多帧动画
+#   （见 `codec/video/anim_gif.bs`）。
 # @related: L4-domain/codec/image/png.bs, L4-domain/codec/image/bmp.bs, L4-domain/media/hub_image.bs
 # @ai_keywords: GIF, GIF87a, GIF89a, LZW, 调色板, 透明, 交织, 解码, codec
 # @usage: codec_register(gif_codec()) 后 codec_decode("gif", data, n) 返回 HubImage
@@ -458,11 +461,269 @@ fn gif_decode(data: Ptr, n: I32) -> Ptr:
     return hp
 
 # ----------------------------------------------------------------
-# 四、编码：未收（GIF 的 LZW 压缩没做，明拒回空切片，不假装支持）
+# 四、编码：HubImage → GIF（GIF89a，非交织，256 色全局调色板 + LZW）
 # ----------------------------------------------------------------
 
+# 调色板策略：固定 6×6×6=216 色「web 安全」色立方（r,g,b ∈ {0,51,...,255}），
+# 像素按 (v+25)/51 量化到最近格；RGBA 的 alpha<128 记透明索引 216。
+# 表 pad 到 256 项（GCT 大小字段必须是 2 的幂），mcs=8、csize 9..12。
+# 字典查找用 (prefix,suffix) 直接寻址表：((4097)×256) 的 u16，码+1 存、0=缺席。
+# 字典满（next 到 4096）时按当前码长发 clear，按已占槽位清单回零。
+
+const GIF_ENC_TRANS = 216    # 透明色索引（仅 RGBA 输入使用）
+
+fn gif_q6(v: I32) -> I32:
+    let q: I32 = (v + 25) / 51
+    when q > 5:
+        q = 5
+    return q
+
+fn gif_gct_set(gct: Ptr, i: I32, r: I32, g: I32, b: I32):
+    hub_ptr_write_u8(hub_ptr_add(gct, i * 3), r as U8)
+    hub_ptr_write_u8(hub_ptr_add(gct, i * 3 + 1), g as U8)
+    hub_ptr_write_u8(hub_ptr_add(gct, i * 3 + 2), b as U8)
+    return
+
+# 位写出器：LSB 先行（与解码侧 gif_read_code 对偶）
+fn gif_put_code(bw: Ptr, bwposc: Ptr, code: I32, csize: I32):
+    let i: I32 = 0
+    loop:
+        when i >= csize:
+            break
+        let bp: I32 = ptr_read_i32(bwposc)
+        let idx: I32 = bp / 8
+        let bit: I32 = (code >> i) & 1
+        let cur: I32 = hub_ptr_read_u8(hub_ptr_add(bw, idx)) as I32
+        hub_ptr_write_u8(hub_ptr_add(bw, idx), (cur | (bit << (bp - idx * 8))) as U8)
+        ptr_write_i32(bwposc, bp + 1)
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 四·五、编码侧的两件公用品（2026-10-27 从 gif_encode 体内**原样**提出）
+# 提出的理由不是整洁：动画编码器 `codec/video/anim_gif.bs` 要用同一套调色板政策与
+# 同一个 LZW 压缩器。在 gif_encode 里还嵌在函数体中，提不出来；**复制一份**就得到
+# 第二处真相 —— 本仓 §118 那一族（两处判点将来长得不一样）正是这么长出来的。
+# 提完立刻重跑 `bash tests/run.sh gif` 的金标（§231：已验证的路径只做「搬动」，
+# 不做「顺手重写」，且搬完必须当场证明读数一字未变）。
+# ----------------------------------------------------------------
+
+# 调色板政策的唯一产地：216 色 web 安全立方量化，alpha<128 记透明索引 GIF_ENC_TRANS。
+# 回 1 表示出现过透明像素（调用方据此决定要不要写 GCE 的透明索引）。
+fn gif_enc_index(px: Ptr, ch: I32, total: I32, idx: Ptr) -> I32:
+    let has_trans: I32 = 0
+    let p: I32 = 0
+    loop:
+        when p >= total:
+            break
+        let o: I32 = p * ch
+        let rr: I32 = hub_ptr_read_u8(hub_ptr_add(px, o)) as I32
+        let gg: I32 = hub_ptr_read_u8(hub_ptr_add(px, o + 1)) as I32
+        let bb: I32 = hub_ptr_read_u8(hub_ptr_add(px, o + 2)) as I32
+        let t: I32 = 0
+        when ch == 4:
+            let aa: I32 = hub_ptr_read_u8(hub_ptr_add(px, o + 3)) as I32
+            when aa < 128:
+                t = 1
+        when t == 1:
+            has_trans = 1
+            hub_ptr_write_u8(hub_ptr_add(idx, p), GIF_ENC_TRANS as U8)
+        else:
+            let v: I32 = gif_q6(rr) * 36 + gif_q6(gg) * 6 + gif_q6(bb)
+            hub_ptr_write_u8(hub_ptr_add(idx, p), v as U8)
+        p = p + 1
+    return has_trans
+
+# 字典与「已占槽位清单」的尺寸（清空字典要按清单逐项回零，所以占用槽位必须记下来）
+const GIF_ENC_DICT_U16 = 4097 * 256    # (prefix,suffix) 直接寻址表：码+1 存、0=缺席
+const GIF_ENC_KEYS = 3840              # 字典满前最多占 4096-258 格
+
+# LZW 压缩（GIF 变体：clear 开头、EOF 收尾、码长 9..12、字典满发 clear）。
+# `bw` 由调用方按 `total*2+64` 备好，`bwposc` 是初值为 0 的 i32 格；`dict`/`keys`
+# 也由调用方分配 —— 多帧编码要逐帧复用同一张表，否则每帧白吃 2 MiB 分配。
+# 回写入 `bw` 的字节数。
+fn gif_lzw_encode(idx: Ptr, total: I32, mcs: I32, bw: Ptr, bwposc: Ptr, dict: Ptr, keys: Ptr) -> I32:
+    let clear: I32 = 1 << mcs
+    let endc: I32 = clear + 1
+    gif_put_code(bw, bwposc, clear, mcs + 1)
+    let next: I32 = endc + 1
+    let csize: I32 = mcs + 1
+    let cur: I32 = -1
+    let kp: I32 = 0
+    let p: I32 = 0
+    loop:
+        when p >= total:
+            break
+        let k: I32 = hub_ptr_read_u8(hub_ptr_add(idx, p)) as I32
+        when cur < 0:
+            cur = k
+        else:
+            let key: I32 = (cur + 1) * 256 + k
+            let hit: I32 = hub_ptr_read_u16(hub_ptr_add(dict, key * 2)) as I32
+            when hit != 0:
+                cur = hit
+            else:
+                gif_put_code(bw, bwposc, cur, csize)
+                when next < GIF_MAX_CODE:
+                    ptr_write_u16(hub_ptr_add(dict, key * 2), next as U16)
+                    ptr_write_i32(hub_ptr_add(keys, kp * 4), key)
+                    kp = kp + 1
+                    next = next + 1
+                    # ★码长切换时机：编码器的 next 比解码器领先一码（编码器先添加
+                    #   后发码、解码器读码后才添加）——实测诊断：触发 2^csize 的流
+                    #   恰好被「提前一格」（next_d == 2^csize - 1 升位）的解码器读懂。
+                    #   本仓解码器 gif_lzw 在 next_d == 2^csize 时升位 ⇒ 编码器须在
+                    #   next_e == 2^csize + 1 时升（giflib 同款 ++RunningCode > MaxCode1）。
+                    when next > (1 << csize) && csize < 12:
+                        csize = csize + 1
+                    when next == GIF_MAX_CODE:
+                        # 字典满：按当前码长发 clear，复位字典与码长
+                        gif_put_code(bw, bwposc, clear, csize)
+                        let z: I32 = 0
+                        loop:
+                            when z >= kp:
+                                break
+                            let key2: I32 = ptr_read_i32(hub_ptr_add(keys, z * 4))
+                            ptr_write_u16(hub_ptr_add(dict, key2 * 2), 0 as U16)
+                            z = z + 1
+                        kp = 0
+                        next = endc + 1
+                        csize = mcs + 1
+                cur = k
+        p = p + 1
+    when cur >= 0:
+        gif_put_code(bw, bwposc, cur, csize)
+        # ★末端这一句是**实测量出来的缺陷**（2026-10-27，动画夹具 vg_4f_64x64）：
+        #   最后这条数据码只发码、不配字典项，而解码器读完它**照样添一条**（读码后添加），
+        #   于是解码器的升位判点比编码器多走一格。两边在「数据码 ↔ 字典项」的配对上
+        #   本来就差一格（上面那段 ★），差格在流中间互相抵掉，到了末端这条**没有配对**
+        #   的发码上就抵不掉了：`next == 2^csize` 那一档，解码器已升位、编码器还在旧宽度
+        #   写尾部 clear ⇒ 独立实现读回来的 clear 多吞一位（实测读成 1280 而非 256）。
+        #   判据取 `==`（与解码器同一条），不取 `>`：这一格要比的正是解码器读完码之后的状态。
+        #   命中率约每 1024 个字典项一次 —— 单图 128×128 那张恰好不在格上，所以本仓
+        #   此前从没撞见过；动画每帧独立建流，帧数一多就撞上了。
+        when next == (1 << csize) && csize < 12:
+            csize = csize + 1
+    # 尾部 clear：最后一个数据码之后解码器还会补一条字典项（其 next_d 可能恰好
+    # 触发它的码长升级，而编码器末端没有「添加」可对齐）——先发 clear 把码宽
+    # 锚回 mcs+1：解码器对 clear 之后的 endc 恒用 mcs+1 位读，编码器恒用 9 位写，
+    # 末端宽度歧义整体消除（giflib 解码侧对任意位置的 clear 均合法）。
+    gif_put_code(bw, bwposc, clear, csize)
+    gif_put_code(bw, bwposc, endc, mcs + 1)
+    # 交还前把字典擦干净：调用方（动画编码器逐帧复用同一张表）拿到的必须是空表，
+    # 否则下一帧会命中上一帧留下的前缀 —— 编出来的字节流本机解码没错，
+    # 换独立裁判读就成了另一张图（§209 那类「自洽不等于正确」）。
+    let z2: I32 = 0
+    loop:
+        when z2 >= kp:
+            break
+        let key3: I32 = ptr_read_i32(hub_ptr_add(keys, z2 * 4))
+        ptr_write_u16(hub_ptr_add(dict, key3 * 2), 0 as U16)
+        z2 = z2 + 1
+    return (ptr_read_i32(bwposc) + 7) / 8
+
 fn gif_encode(img: HubImage) -> HubSlice:
-    return slice_create(1, 0)
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let ch: I32 = img.channels as I32
+    when w <= 0 || h <= 0:
+        return slice_create(1, 0)
+    when img.depth != 8:
+        return slice_create(1, 0)
+    when ch != 3 && ch != 4:
+        return slice_create(1, 0)
+    when ch == 3 && img.format != HUB_IMG_FMT_RGB:
+        return slice_create(1, 0)
+    when ch == 4 && img.format != HUB_IMG_FMT_RGBA:
+        return slice_create(1, 0)
+
+    let mcs: I32 = 8
+    let total: I32 = w * h
+
+    # ---- 索引化：每像素查调色板索引 + 建全局调色板 ----
+    let idx: Ptr = ptr_calloc(1, total as U64)
+    let gct: Ptr = ptr_calloc(1, (256 * 3) as U64)
+    let i: I32 = 0
+    loop:
+        when i >= 216:
+            break
+        gif_gct_set(gct, i, (i / 36) * 51, ((i / 6) % 6) * 51, (i % 6) * 51)
+        i = i + 1
+    let has_trans: I32 = gif_enc_index(img.pixels.data, ch, total, idx)
+
+    # ---- LZW 压缩（§四·五 那份；单图与动画共用同一个压缩器）----
+    let lzwcap: I32 = total * 2 + 64
+    let bw: Ptr = ptr_calloc(1, lzwcap as U64)
+    let bwposc: Ptr = ptr_calloc(1, 4 as U64)
+    let dict: Ptr = ptr_calloc(1, (GIF_ENC_DICT_U16 * 2) as U64)
+    let keys: Ptr = ptr_calloc(1, (GIF_ENC_KEYS * 4) as U64)
+    let nbytes: I32 = gif_lzw_encode(idx, total, mcs, bw, bwposc, dict, keys)
+
+    # ---- 文件组装：头 + LSD + GCT + [GCE] + 图像描述符 + mcs + 子块 + trailer ----
+    let out: HubSlice = slice_create(1, 64 + 768 + nbytes + nbytes / 254 + 16)
+    slice_wbyte(out, 71)
+    slice_wbyte(out, 73)
+    slice_wbyte(out, 70)
+    slice_wbyte(out, 56)
+    slice_wbyte(out, 57)
+    slice_wbyte(out, 97)
+    slice_wbyte(out, w & 0xFF)
+    slice_wbyte(out, (w >> 8) & 0xFF)
+    slice_wbyte(out, h & 0xFF)
+    slice_wbyte(out, (h >> 8) & 0xFF)
+    slice_wbyte(out, 0xF7)
+    slice_wbyte(out, 0)
+    slice_wbyte(out, 0)
+    i = 0
+    loop:
+        when i >= 768:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(gct, i)) as I32)
+        i = i + 1
+    when has_trans == 1:
+        slice_wbyte(out, 0x21)
+        slice_wbyte(out, 0xF9)
+        slice_wbyte(out, 4)
+        slice_wbyte(out, 1)
+        slice_wbyte(out, 0)
+        slice_wbyte(out, 0)
+        slice_wbyte(out, GIF_ENC_TRANS)
+        slice_wbyte(out, 0)
+    slice_wbyte(out, 0x2C)
+    slice_wbyte(out, 0)
+    slice_wbyte(out, 0)
+    slice_wbyte(out, 0)
+    slice_wbyte(out, 0)
+    slice_wbyte(out, w & 0xFF)
+    slice_wbyte(out, (w >> 8) & 0xFF)
+    slice_wbyte(out, h & 0xFF)
+    slice_wbyte(out, (h >> 8) & 0xFF)
+    slice_wbyte(out, 0)
+    slice_wbyte(out, mcs)
+    let off: I32 = 0
+    loop:
+        when off >= nbytes:
+            break
+        let chunk: I32 = nbytes - off
+        when chunk > 255:
+            chunk = 255
+        slice_wbyte(out, chunk)
+        let j2: I32 = 0
+        loop:
+            when j2 >= chunk:
+                break
+            slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(bw, off + j2)) as I32)
+            j2 = j2 + 1
+        off = off + chunk
+    slice_wbyte(out, 0)
+    slice_wbyte(out, 0x3B)
+    ptr_free(idx)
+    ptr_free(gct)
+    ptr_free(bw)
+    ptr_free(bwposc)
+    ptr_free(dict)
+    ptr_free(keys)
+    return out
 
 # ----------------------------------------------------------------
 # 五、挂载入口

@@ -49,19 +49,54 @@ TARGET = os.path.join(ROOT, "plans", "gap_todo.bs")
 BASE = os.path.join(ROOT, "tests", "data", "gap_todo_inject_base.bs")
 GOLD = os.path.join(ROOT, "tests", "expected", "gap_todo.out")
 
-# NICE 档的全部 8 条（域/ID 由金标实测列出，不是猜的）：
+
+def read_lossy(path):
+    """按 UTF-8 读，但**非法字节原样保留**（surrogateescape 可逆往返）。
+    为什么必须这样：见 run_gate 上面那段 —— 金标里合法地存在被 4095 字节字面量上限
+    截断出来的非法字节，严格解码会把「读金标」这件事本身变成崩溃点。"""
+    with open(path, "rb") as f:
+        return f.read().decode("utf-8", "surrogateescape")
+
+# NICE 档的全部条目（域/ID 由金标实测列出，不是猜的）：
 # 改分组循环会把这一整档吃掉，多一条少一条都算不符。
+# （2026-10-28 字幕四条立案时 T-SUB-STYLE / T-SUB-LAYOUT 落进这一档，bug.md §272；
+#   2026-10-30 压缩域三条跟着 §277 扩 —— 名单由金标实测重生成，不是手加）
 NICE_KEYS = {
     "文档/T-DOC-06", "文档/T-DOC-07",
     "网络/T-NET-11", "网络/T-NET-12", "网络/T-NET-07",
     "图片/T-IMG-01", "图片/T-IMG-04", "图片/T-IMG-05",
+    "视频/T-VID-APNG-DELAY", "视频/T-VID-GIF-LOOP1",
+    "视频/T-VID-CONTAINER", "视频/T-VID-INTER",
+    "视频/T-SUB-STYLE", "视频/T-SUB-LAYOUT",
+    "工具链/T-TOOL-BINTRACE",
+    "压缩/T-CMP-ALGOFAM", "压缩/T-CMP-ZLIBENC", "压缩/T-CMP-TYPECODE",
 }
-# 图片 + 渲染两域的全部 9 条：改域循环会把这两整域吃掉。
+# 图片 + 渲染 + 视频 + 音频 + 工具链 + 压缩**六域**的全部条目：把域循环上界砍到 NET 会让这六域整域消失。
+# ★变量名是历史简称（早期只有图片+渲染两域），如今涵盖六域 —— 改名会牵动上面所有引用，
+#   留注释在这里比改名便宜（2026-10-30）。
+# （2026-10-27 视频域立案时同步扩，bug.md §259；音频三条与工具链一条是同日 §261 收口时再扩。
+#   2026-10-28 字幕四条 + 音频 EXTENSIBLE 一条跟着 §272 扩。
+#   2026-10-30 压缩域八条跟着 §277 扩。
+#   名单由 `tests/expected/gap_todo.out` 实测，不是猜的）
 IMG_REN_KEYS = {
     "图片/T-IMG-01", "图片/T-IMG-02", "图片/T-IMG-03",
     "图片/T-IMG-04", "图片/T-IMG-05",
     "渲染/T-REN-01", "渲染/T-REN-02", "渲染/T-REN-03",
+    "视频/T-VID-AUDIO", "视频/T-VID-APNG-GAPS", "视频/T-VID-GIF-BADIDX",
+    "视频/T-VID-GIF-TRANSCOMP", "视频/T-VID-GIF-SUBRECT", "视频/T-VID-APNG-FULL",
+    "视频/T-VID-APNG-DELAY", "视频/T-VID-GIF-LOOP1",
+    "视频/T-VID-CONTAINER", "视频/T-VID-INTER",
+    "视频/T-SUB-JUDGE", "视频/T-SUB-STYLE", "视频/T-SUB-LAYOUT",
+    "视频/T-SUB-RENDER-JUDGE",
+    "音频/T-AUD-AIFF", "音频/T-AUD-Q1", "音频/T-AUD-AIFF-OFFSET",
+    "音频/T-AUD-EXT-JUDGE",
+    "工具链/T-TOOL-CHECK", "工具链/T-COMP-LIT6DIG",
+    "工具链/T-TOOL-XREF", "工具链/T-TOOL-BINTRACE",
+    "压缩/T-CMP-ERRCOLLIDE", "压缩/T-CMP-DYNHUFF", "压缩/T-CMP-STREAM",
+    "压缩/T-CMP-ZIPERR", "压缩/T-CMP-BZ2CLOOP", "压缩/T-CMP-ALGOFAM",
+    "压缩/T-CMP-ZLIBENC", "压缩/T-CMP-TYPECODE",
 }
+HDR_DROP = {"HDR:图片", "HDR:渲染", "HDR:视频", "HDR:音频", "HDR:工具链", "HDR:压缩"}
 
 T_REN = 'id: "T-REN-03" as Ptr, domain: DOM_RENDER, sev: SEV_WEAK, est: EST_L, blocked: 0,'
 REN = "渲染/T-REN-03"
@@ -189,7 +224,9 @@ INJECTS = [
         old="            when sev > SEV_NICE:",
         new="            when sev > SEV_WEAK:",
         why="把严重度循环上界从 NICE(3) 砍到 WEAK(2) ⇒ **整个 NICE 档不再打印**。"
-            "红集 = NICE 档全部 8 条，**恰好等于**金标里实测的那 8 条，既不多也不少。"
+            "红集 = NICE 档**全部**条目，恰好等于金标里实测的那一串，既不多也不少。"
+            "（条数随账本长：2026-10-15 立案时 8 条，§272 字幕两条落地后 14 条 —— "
+            "★所以这份名单**必须**从金标实测维护而不是从记忆里抄，见上面 `NICE_KEYS` 的注释）"
             "上界用 `SEV_WEAK`（=2）而不是字面量："
             "**第一版我写的是 `sev > 1`，结果 WEAK 档也被一起吃掉、多红 6 条** —— "
             "`SEV_WEAK` 是 2，`1` 在中间，等于砍了两档。"
@@ -197,23 +234,137 @@ INJECTS = [
     ),
     dict(
         name="dom-loop-truncate", kind="diff",
-        expect_red=set(IMG_REN_KEYS) | {"HDR:图片", "HDR:渲染"},
-        old="        when dom > DOM_RENDER:",
+        expect_red=set(IMG_REN_KEYS) | HDR_DROP,
+        old="        when dom > DOM_CMP:",
         new="        when dom > DOM_NET:",
-        why="把域循环上界从 RENDER(3) 砍到 NET(1) ⇒ **图片与渲染两域整域消失**，"
-            "文档与网络仍在。红集 = 这两域的 9 条 + **两个域标题行** —— "
+        why="把域循环上界从 CMP(7) 砍到 NET(1) ⇒ **图片、渲染、视频、音频、工具链、压缩六域整域消失**，"
+            "文档与网络仍在。红集 = 这六域的全部条目 + **六个域标题行** —— "
             "标题行的缺席单列成 `HDR:*`，证明「域没了」与「域在但条目挪了」"
             "（`dom-reassign`）在本门禁里**分得开**。"
             "**这条与上面 `sev-loop-truncate` 是同一个坑，连栽两次**："
             "第一版我写 `when dom > DOM_IMAGE`（=2），结果**图片域照印、只掉了渲染域**，"
             "少红 5 条。边界该取**最后一个要保留的域**（这里保留文档+网络 ⇒ 取 DOM_NET），"
-            "而不是「第一个要去掉的域」—— 后者会把要去掉的那一域也留下。",
+            "而不是「第一个要去掉的域」—— 后者会把要去掉的那一域也留下。"
+            "（2026-10-27 视频域立案时这一条的 `old` 从 `DOM_RENDER` 跟着改成 `DOM_AUDIO`，"
+            "同日音频收口 + 工具链立案时再跟着改成 `DOM_TOOL`，"
+            "2026-10-30 压缩域立案时跟着改成 `DOM_CMP`（bug.md §277）—— "
+            "**它本身就是「上界常量」的判据**：漏改一处，注入就落在一份已经不存在的文本上，"
+            "而这次真的漏改了：`--check` 不查注入文本，是脚本「命中 0 次（须恰好 1 次）」把它报出来的。"
+            "★同一轮还量出 `sev-loop-truncate` 的 `NICE_KEYS` 少三条 —— **两条名单都是「账本长了而名单没跟着长」**"
+            "（§275 那一族），差别只在这次的长法是**加了一个域**：一处改循环界、两处改名单，"
+            "三处都要跟着动，少动哪一处都有一个注入变成**打在空气上的红**或**永不命中的哑弹）。",
+    ),
+    dict(
+        name="audio-gap-edit", kind="diff", expect_red={"音频/T-AUD-AIFF"},
+        old='gap: "**已收口**（2026-10-27，bug.md §261）：`L4-domain/codec/audio/aiff.bs` 此前**零门禁、零引用**',
+        new='gap: "**已收口**（2026-10-27，bug.md §261）：`L4-domain/codec/audio/aiff.bs` 此前**零门禁、零引用X**',
+        why="把**音频域第一条**（本轮收口）的 `gap` 改一个字符 ⇒ 红集恰好 `{音频/T-AUD-AIFF}`。"
+            "为什么单独立这一条而不是靠上面那两条结构注入：视频/音频两域是 2026-10-27 才加的 "
+            "（bug.md §259），而这套注入原本 14 条全部登记在文档/网络/图片/渲染四域上 —— "
+            "**新域若没有任何一条注入落在它身上，「十个字段都在网内」这句话对新成员就只是推定**。"
+            "这一条同时钉住 `HDR:音频` 那一行被解析成域（键里带域，见 `dom-reassign` 那个坑）。"
+            "★文本本身也在动：收口前它钉的是「零门禁零引用」那句，收口后钉的是「已收口」那句 —— "
+            "**注入跟着账本走，不是账本跟着注入走**；跟着改的成本是一行，不改的成本是"
+            "「注入命中 0 次」这种**红不了也不会骗人**的失败（本脚本把它算失败项，是对的）。",
+    ),
+    dict(
+        name="tool-probe-edit", kind="diff", expect_red={"工具链/T-TOOL-CHECK"},
+        old='probe: "2026-10-27 实测（`/tmp/litbs.bs`：函数体里一行 `3 = x + 1`）',
+        new='probe: "2026-10-27 实测（`/tmp/litbs.bs`：函数体里一行 `3 = x + 2`）',
+        why="把**工具链域第一条**（同日新立的域）的 `probe` 改一个字符 ⇒ 红集恰好 "
+            "{工具链/T-TOOL-CHECK}。这条与 `audio-gap-edit` 同一个规矩：**新域的每一个副字段"
+            "都要有落在它身上的注入**，否则「新域在网内」只是推定。"
+            "选 `probe` 而不选 `gap` 是为了让音频/工具链两域各自验一个**不同字段**："
+            "`audio-gap-edit` 已经盖过 `gap`，同域同字段的第二条不增加覆盖。",
+    ),
+
+    # ---------- 2026-10-28 字幕四条 + 音频 EXTENSIBLE 一条（bug.md §272） ----------
+    # ★这一族的规矩与上面两条同源：**新条目必须有落在它自己身上的注入**。
+    #   「域循环与严重度循环已经覆盖它」只是推定 —— 那两条注入红的是**整档**，
+    #   它们证明不了这一条的这五个字段各自读的是自己那一份。
+    #   于是这一轮按**字段**给字幕族铺网：probe / want / done_by / est_note 各一条，
+    #   外加 blocked 位在**末节**的位置验证一条（同域同字段只留一条，不重复覆盖）。
+    dict(
+        name="sub-judge-probe-edit", kind="diff", expect_red={"视频/T-SUB-JUDGE"},
+        old='probe: "2026-10-28 实测：本机 `ffprobe` 不存在',
+        new='probe: "2026-10-28 实测：本机 `ffprobe` 不存在X',
+        why="改字幕域第一条（T-SUB-JUDGE）的 `probe` ⇒ 红集恰好 {视频/T-SUB-JUDGE}。"
+            "选这一条还有一层：它是**「没有裁判」这件事的读数**，"
+            "把「ffprobe 不存在」改掉而门禁不红，就等于账本可以说任何一句关于裁判的话。",
+    ),
+    dict(
+        name="sub-style-want-edit", kind="diff", expect_red={"视频/T-SUB-STYLE"},
+        old='want: "接样式要先答三件事：① cue 记录加字段',
+        new='want: "接样式要先答两件事：① cue 记录加字段',
+        why="改 T-SUB-STYLE 的 `want`（三件事→两件事）。**改的是内容里的一个数**而不是一串占位字符 —— "
+            "这一族最容易被写成「已达成」而 probe 还说没做（§95.1 那一读的正主）。"
+            "红集恰好一条 ⇒ 同域相邻条目（T-SUB-JUDGE 的 want）没有被牵连。",
+    ),
+    dict(
+        name="sub-layout-done_by-edit", kind="diff", expect_red={"视频/T-SUB-LAYOUT"},
+        old='done_by: "L4-domain/font 侧的 measure + 断点选择',
+        new='done_by: "L4-domain/font 侧的 measurX + 断点选择',
+        why="改 T-SUB-LAYOUT 的 `done_by` 里的**文件名/落点**。这一格错了会让人以为改动落在某个文件里，"
+            "而那个文件从没被碰过 —— 与上面 `done_by-edit`（渲染域）同一个判据，落在新条目上。",
+    ),
+    dict(
+        name="sub-render-blocked-off", kind="diff", expect_red={"BLOCKED"},
+        old='id: "T-SUB-RENDER-JUDGE" as Ptr, domain: DOM_VIDEO, sev: SEV_WEAK, est: EST_L, blocked: 1,',
+        new='id: "T-SUB-RENDER-JUDGE" as Ptr, domain: DOM_VIDEO, sev: SEV_WEAK, est: EST_L, blocked: 0,',
+        why="把一条**本来就 blocked=1** 的条目的位撤掉。红集只有 `BLOCKED`、不含条目本身 —— "
+            "与 `blocked-flag` 同一个形状，但那一条打在渲染域的一条 blocked=0 上（置位）。"
+            "★两条并排才说清末节那一节是**逐条目读自己的位**：一个在列表前段、一个在列表尾段，"
+            "一个从 0 到 1、一个从 1 到 0，四个方向都只有一个键动。",
+    ),
+    dict(
+        name="aud-ext-est_note-edit", kind="diff", expect_red={"音频/T-AUD-EXT-JUDGE"},
+        old='est_note: "小：写侧只是把头加长一段。',
+        new='est_note: "大：写侧只是把头加长一段。',
+        why="改音频域新条目（T-AUD-EXT-JUDGE）的 `est_note` 量级 ⇒ 红集恰好一条。"
+            "这一条与上面四条合起来把字幕/EXTENSIBLE 这五个新条目的**四个副字段各覆盖一遍**"
+            "（gap 由结构注入与 `audio-gap-edit` 盖着，域/严重度由循环那两条盖着）。",
+    ),
+    dict(
+        name="comp-lit-gap-edit", kind="diff", expect_red={"工具链/T-COMP-LIT6DIG"},
+        old='gap: "浮点字面量**不带 `f` 后缀**时被按 `%f`（六位小数）重新吐出',
+        new='gap: "浮点字面量**不带 `f` 后缀**时被按 `%f`（七位小数）重新吐出',
+        why="把 T-COMP-LIT6DIG（本轮 §264 量出、§272 补进账本的编译器缺陷）的 `gap` 里那个**实测数字**"
+            "改一位（六位→七位小数）⇒ 红集恰好 {工具链/T-COMP-LIT6DIG}。"
+            "★这一条与 `want-edit` / `sub-style-want-edit` 同族但更硬：它改的是**读数**而不是措辞 —— "
+            "`%f` 的位数正是这条缺口的定义本身（现场量：`0.7071067811865475244` 落 1060439287 而非 1060439283）。"
+            "这一条是账本里唯一落在编译器域（`DOM_TOOL` 第二条）的注入，"
+            "「新条目要有落在它身上的注入」这条规矩在这里同样成立。",
+    ),
+    dict(
+        name="xref-probe-count", kind="diff", expect_red={"工具链/T-TOOL-XREF"},
+        old='两支注入工具**拒绝起跑**才现形（§273）',
+        new='三支注入工具**拒绝起跑**才现形（§273）',
+        why="把 T-TOOL-XREF 的 `probe` 里那个**现场计数**改一位（两支 → 三支）"
+            "⇒ 红集恰好 {工具链/T-TOOL-XREF}。为什么改这一格而不是改措辞：这一条缺口讲的正是"
+            "「引用与账本对不上，而没有任何一道门看得见」，它的 `probe` 是本轮人工翻出来的**三起现场**"
+            "（§272/§273），把其中一起的数量写错，账本仍然自洽、仍然全绿 —— "
+            "所以判据必须是**读数**而不是语气。与 `comp-lit-gap-edit` 同一个规矩："
+            "新立一条就要有一条落在它身上的注入，否则「新条目在网内」只是推定（§266 同族）。",
+    ),
+    dict(
+        name="bintrace-gap-flip", kind="diff", expect_red={"工具链/T-TOOL-BINTRACE"},
+        old='「哪一件交付件是这一轮新漂移的」这件事**不可归因**',
+        new='「哪一件交付件是这一轮新漂移的」这件事**可归因**',
+        why="把 T-TOOL-BINTRACE 的 `gap` 里那句结论**反过来**（不可归因 → 可归因）"
+            "⇒ 红集恰好 {工具链/T-TOOL-BINTRACE}。★这一条是 §95.1「把 `want` 写成已达成而 `probe` "
+            "还说没做」那一族里**最便宜也最常见**的写法：不动数字、只把一个否定词去掉，"
+            "整条缺口就从「看不见」变成「看得见」，而门禁、扫描、金标全都不会红 —— "
+            "本轮实测 `ok=3 fail=4` 与上一读数 `ok=4 fail=3` 的差集**确实没有留档**，"
+            "所以「可归因」这一句是说谎，红一格就是它该红的样子。",
     ),
 ]
 
 
 def restore():
     shutil.copyfile(BASE, TARGET)
+    if open(TARGET, 'rb').read() != open(BASE, 'rb').read():
+        print('!! 还原失败：%s 与基线件 %s 字节不一致，立刻停手' % (TARGET, BASE), flush=True)
+        raise SystemExit(3)
 
 
 def parse_keys(out):
@@ -238,7 +389,7 @@ def parse_keys(out):
         elif in_blocked:
             keys.setdefault("BLOCKED", []).append(line)
         else:
-            m = re.match(r"^  (T-[A-Z]+-\d+)( |$)", line)
+            m = re.match(r"^  (T-[A-Z]+(?:-[A-Z0-9]+)+)( |$)", line)
             if m:
                 item = "%s/%s" % (dom, m.group(1))
                 keys.setdefault(item, []).append(line)
@@ -251,15 +402,20 @@ def parse_keys(out):
 
 def changed_keys(out):
     """与金标逐键比对，返回「变了或消失了」的键集合。"""
-    gold = open(GOLD, encoding="utf-8").read()
+    gold = read_lossy(GOLD)
     a, b = parse_keys(gold), parse_keys(out)
     return {k for k in set(a) | set(b) if a.get(k) != b.get(k)}
 
 
 def run_gate(timeout=240):
+    # ★**两侧都按 surrogateescape 解，不许用严格 UTF-8**（2026-10-27，bug.md §259）：
+    #   字面量在 codegen 处被截到 **4095 字节**，而 `T-IMG-04` 的 `want`/`gap` 两格源文都
+    #   超过这个数 ⇒ 印出来的那一行**可能断在一个 UTF-8 序列中间**。金标里因此存在
+    #   非法字节，`text=True, encoding='utf-8', errors='replace'` 直接 UnicodeDecodeError（不是门禁坏，是**读它的方式**坏）。
+    #   surrogateescape 把非法字节原样往返，比对仍然是**逐字节**的，不假装它是合法文本。
     p = subprocess.run([os.path.join(ROOT, "bin", "bshost"), TARGET, "--run", "--quiet"],
-                       cwd=ROOT, capture_output=True, text=True, timeout=timeout)
-    return p.returncode, p.stdout + p.stderr
+                       cwd=ROOT, capture_output=True, timeout=timeout)
+    return p.returncode, (p.stdout + p.stderr).decode("utf-8", "surrogateescape")
 
 
 def main():
@@ -306,7 +462,7 @@ def main():
             print("[注入坏] %-20s 命中 %d 次（须恰好 1 次）" % (inj["name"], n))
             bad.append(inj["name"])
             continue
-        open(TARGET, "w", encoding="utf-8").write(src.replace(inj["old"], inj["new"], 1))
+        open(TARGET, "w", encoding="utf-8", newline='').write(src.replace(inj["old"], inj["new"], 1))
         try:
             rc, out = run_gate()
         except subprocess.TimeoutExpired:

@@ -18,11 +18,11 @@
 """
 import re, subprocess, sys, os
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AMP = re.compile(r'&([A-Za-z_]\w*)(\s+as\s+Ptr\b)')
 
 def head_lines(f):
-    p = subprocess.run(['git', 'show', f'HEAD:{f}'], capture_output=True, text=True, cwd=ROOT)
+    p = subprocess.run(['git', 'show', f'HEAD:{f}'], capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=ROOT)
     if p.returncode != 0:
         return None
     return p.stdout.split('\n')
@@ -57,7 +57,7 @@ def recover(f, apply=True):
             curcnt[target] -= 1
             fixed += n; lines += 1
     if apply and fixed:
-        open(path, 'w', encoding='utf-8').write('\n'.join(out))
+        open(path, 'w', encoding='utf-8', newline='').write('\n'.join(out))
     return fixed, lines
 
 if __name__ == '__main__':
@@ -78,7 +78,7 @@ if __name__ == '__main__':
         print(f"合计 {tot} 处" + ('' if apply else '（dry-run）'))
     else:
         files = [l for l in subprocess.run(['git', 'diff', '--name-only', '--', '*.bs'],
-                  capture_output=True, text=True, cwd=ROOT).stdout.split('\n') if l.strip()]
+                  capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=ROOT).stdout.split('\n') if l.strip()]
         tot = 0
         for f in files:
             fx, ln = recover(f, apply)

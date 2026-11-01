@@ -1,0 +1,404 @@
+# ================================================================
+# @title: lz4_bzip2_roundtrip 门禁 — LZ4 帧双向 + bzip2 解压
+# @layer: tests
+# @category: test
+# @description: 五段判据，裁判全部在 BS 之外：
+#   A. LZ4 decode：入库夹具（python lz4.frame 预生成，含免校验帧）
+#      解出与 .raw 逐字节相等。本轮补四档形状：
+#        size  python **默认**档（FLG=0x68，C.Size 在场）——现实里最常喂进来的
+#              那一档，主档一律 store_size=False ⇒ 一条都不测，缺陷就是这么
+#              在门禁全绿下活着的（§277 缺陷①）
+#        bchk  B.Checksum 档（校验算在压缩后的块字节上）
+#        two   两帧串联（帧循环）
+#        skip  可跳过帧 + 真帧（规格要求跳过而非报错）
+#      ★多帧这一档的**外部裁判有边界**：python lz4.frame.decompress 只解第一帧
+#      （实测），所以「整条流」没有外部读数；判据是「每帧由 python 亲手产出并
+#      单独验过」+「帧间接缝由规格定义」。bzip2 侧相反：python bz2 认拼接流。
+#   B. LZ4 encode：产物落盘交 python lz4.frame 解开逐字节比对——
+#      自产帧要被**外部实现**认账，防两端同错（gzip 侧同款纪律）。
+#   C. LZ4 帧损坏：魔数改坏 / 内容校验改坏 / 帧头**每个字段**各改一位
+#      （头校验、DictID、FLG 保留位、版本号、BD 保留位、C.Size）/ 声明长度
+#      与实际产出不符（改完把**头校验一并重算**，否则测不到回验那一格）
+#      / 容量不足与容量刚好两档 —— 全部判**指定错码**，不是判 rc<0。
+#   D. bzip2 decode：入库夹具（python bz2 预生成，level1/9、二进制、
+#      空流、**两条流串联**）解出与 .raw 逐字节相等。
+#      旧解码器解完第一流就**停**：回的长度看起来是个正数、第一流内容也对，
+#      只有全长不对 ⇒ 多出来的流静默丢掉。判据必须比全长。
+#   E. bzip2 流损坏：魔数改坏 / 块 CRC 改坏 / 尾巴垃圾 / 二流级别位非法 /
+#      流截断 / 容量不足与容量刚好 —— 各判指定错码。
+#
+#   判据一律逐字节相等；长度与内容分开判。
+# @related: L1-base/hub_lz4.bs、L4-domain/compression/hub_lz4_frame.bs、L4-domain/compression/hub_bzip2.bs、tests/tools/make_lz4_bzip2_fixtures.py
+# @ai_keywords: 测试, lz4, bzip2, 外部裁判, 逐字节比对, 压缩, 解压
+# @usage: bash tests/run.sh lz4_bzip2_roundtrip
+# @complexity: medium
+#
+# 平台边界：夹具在 tests/data/lz4/ 与 tests/data/bzip2/，由
+# make_lz4_bzip2_fixtures.py 生成入库；外部裁判用 python3（lz4.frame / bz2）。
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/compression/hub_lz4_frame.bs"
+import "L4-domain/compression/hub_bzip2.bs"
+
+const DLZ = "./tests/data/lz4"
+const DBZ = "./tests/data/bzip2"
+const TMP = "/tmp/bs_lz4_bz2_gate"
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n < 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    when buf == 0:
+        return 0 as Ptr
+    let f: Ptr = hub_fopen(path as Ptr, "rb" as Ptr)
+    when f == 0:
+        ptr_free(buf)
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got as I32)
+    ptr_write_u8(hub_ptr_add(buf, got), 0 as U8)
+    return buf
+
+fn bytes_diff(a: Ptr, b: Ptr, n: I32) -> I32:
+    let d: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(hub_ptr_add(a, i)) != ptr_read_u8(hub_ptr_add(b, i)):
+            d = d + 1
+        i = i + 1
+    return d
+
+# 通用解码判档：dir/ext 用哪个格式容器
+fn dec_case(dir: Ptr, ext: Ptr, name: Ptr, out_cap_extra: I32) -> I32:
+    let zp: Ptr = hub_format("%s/%s%s" as Ptr, dir, name, ext)
+    let rp: Ptr = hub_format("%s/%s.raw" as Ptr, dir, name)
+    let zlc: Ptr = ptr_calloc(4, 1)
+    let rlc: Ptr = ptr_calloc(4, 1)
+    let z: Ptr = slurp(zp, zlc)
+    let raw: Ptr = slurp(rp, rlc)
+    when z == 0 || raw == 0:
+        hub_println(hub_format("! %s/%s 读不到夹具" as Ptr, dir, name))
+        return 1
+    let zlen: I32 = ptr_read_i32(zlc)
+    let rawlen: I32 = ptr_read_i32(rlc)
+    let out: Ptr = ptr_calloc(1, (rawlen + out_cap_extra) as U64)
+    let rc: I32
+    when (ext as I32) != 0 && (ptr_read_u8(ext) as I32) == 46 && (ptr_read_u8(hub_ptr_add(ext, 1)) as I32) == 108:
+        rc = hub_lz4_decode(z, zlen, out, rawlen + out_cap_extra)   # .lz4
+    else:
+        rc = hub_bzip2_decode(z, zlen, out, rawlen + out_cap_extra) # .bz2
+    let bad: I32 = 0
+    when rc < 0:
+        hub_println(hub_format("! %s/%s 解码失败 rc=%d" as Ptr, dir, name, rc))
+        bad = 1
+    else when rc != rawlen:
+        hub_println(hub_format("! %s/%s 长度 %d != 期望 %d" as Ptr, dir, name, rc, rawlen))
+        bad = 1
+    else when rawlen > 0:
+        let diff: I32 = bytes_diff(out, raw, rawlen)
+        when diff != 0:
+            hub_println(hub_format("! %s/%s %d/%d 字节不符" as Ptr, dir, name, diff, rawlen))
+            bad = 1
+    when bad == 0:
+        hub_println(hub_format("  %-14s ok %d 字节" as Ptr, name, rawlen))
+    ptr_free(out)
+    ptr_free(z)
+    ptr_free(raw)
+    ptr_free(zlc)
+    ptr_free(rlc)
+    return bad
+
+# 从**合法夹具**改一个真字段，再喂解码器，判它回**指定错码**。
+# 判据是错码相等，不是 rc<0：报哪个码说明它在哪一档拒的，
+# 「所有坏件都回同一个 -2」会把「根本没检查」也一并绿掉。
+fn patch_code(path: Ptr, at: I32, val: U8, want: I32, label: Ptr) -> I32:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let z: Ptr = slurp(path, lc)
+    when z == 0:
+        hub_println(hub_format("! %s 读不到夹具" as Ptr, label))
+        ptr_free(lc)
+        return 1
+    let n: I32 = ptr_read_i32(lc)
+    let out: Ptr = ptr_calloc(1, 20000 as U64)
+    ptr_write_u8(hub_ptr_add(z, at), val)
+    let rc: I32 = hub_lz4_decode(z, n, out, 20000)
+    when rc != want:
+        hub_println(hub_format("! %-14s rc=%d 期望 %d" as Ptr, label, rc, want))
+    else:
+        hub_println(hub_format("  %-14s ok rc=%d" as Ptr, label, rc))
+    ptr_free(out)
+    ptr_free(z)
+    ptr_free(lc)
+    when rc == want:
+        return 0
+    return 1
+
+# 两位一起改：改 C.Size 之后**头校验跟着重算**，否则测不到「声明长度回验」
+# 那一格（单改 C.Size 会被头校验先挡掉 —— 注入实验实测：撤掉回验后单改档仍绿）。
+# 帧头 4..13 共 10 字节进 xxHash32(seed 0)，第 14 字节存 (hc>>8)&0xFF。
+fn patch_declared(path: Ptr, newlo: U8, want: I32, label: Ptr) -> I32:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let z: Ptr = slurp(path, lc)
+    when z == 0:
+        hub_println(hub_format("! %s 读不到夹具" as Ptr, label))
+        ptr_free(lc)
+        return 1
+    let n: I32 = ptr_read_i32(lc)
+    ptr_write_u8(hub_ptr_add(z, 6), newlo)
+    let hc: U32 = hub_xxh32(hub_ptr_add(z, 4), 10 as I32, 0 as U32)
+    ptr_write_u8(hub_ptr_add(z, 14), ((hc >> 8) & 255) as U8)
+    let out: Ptr = ptr_calloc(1, 20000 as U64)
+    let rc: I32 = hub_lz4_decode(z, n, out, 20000)
+    when rc != want:
+        hub_println(hub_format("! %-14s rc=%d 期望 %d" as Ptr, label, rc, want))
+    else:
+        hub_println(hub_format("  %-14s ok rc=%d" as Ptr, label, rc))
+    ptr_free(out)
+    ptr_free(z)
+    ptr_free(lc)
+    when rc == want:
+        return 0
+    return 1
+
+# 容量档：给足 / 差一点，两档一起才钉住边界（只测「不够要报错」，
+# 判据写反了也照样绿）。want < 0 表示必须回该错码，>= 0 表示必须解出该长度。
+fn cap_code(path: Ptr, cap: I32, want: I32, label: Ptr) -> I32:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let z: Ptr = slurp(path, lc)
+    when z == 0:
+        hub_println(hub_format("! %s 读不到夹具" as Ptr, label))
+        ptr_free(lc)
+        return 1
+    let n: I32 = ptr_read_i32(lc)
+    let out: Ptr = ptr_calloc(1, 20000 as U64)
+    let rc: I32 = hub_lz4_decode(z, n, out, cap)
+    when rc != want:
+        hub_println(hub_format("! %-14s cap=%d rc=%d 期望 %d" as Ptr, label, cap, rc, want))
+    else:
+        hub_println(hub_format("  %-14s ok cap=%d rc=%d" as Ptr, label, cap, rc))
+    ptr_free(out)
+    ptr_free(z)
+    ptr_free(lc)
+    when rc == want:
+        return 0
+    return 1
+
+# bzip2 侧同一口径的判据：在**合法流**上追加尾字节 / 缩短读数 / 收容量，
+# 判它回指定错码。extra=0 时只按 len_adj 改长度（截断档），cap 给输出上限。
+fn bz_expect(path: Ptr, extra: Ptr, extra_len: I32, len_adj: I32, cap: I32, want: I32, label: Ptr) -> I32:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let z: Ptr = slurp(path, lc)
+    when z == 0:
+        hub_println(hub_format("! %s 读不到夹具" as Ptr, label))
+        ptr_free(lc)
+        return 1
+    let n: I32 = ptr_read_i32(lc) + len_adj
+    let buf: Ptr = ptr_calloc(1, (n + extra_len + 1) as U64)
+    ptr_memcpy(buf, z, n as U64)
+    let i: I32 = 0
+    loop:
+        when i >= extra_len:
+            break
+        ptr_write_u8(hub_ptr_add(buf, n + i), ptr_read_u8(hub_ptr_add(extra, i)))
+        i = i + 1
+    let out: Ptr = ptr_calloc(1, (cap + 4096) as U64)
+    let rc: I32 = hub_bzip2_decode(buf, n + extra_len, out, cap)
+    when rc != want:
+        hub_println(hub_format("! %-14s rc=%d 期望 %d" as Ptr, label, rc, want))
+    else:
+        hub_println(hub_format("  %-14s ok rc=%d" as Ptr, label, rc))
+    ptr_free(out)
+    ptr_free(buf)
+    ptr_free(z)
+    ptr_free(lc)
+    when rc == want:
+        return 0
+    return 1
+
+fn main() -> I32:
+    let bad: I32 = 0
+    proc_run(hub_format("mkdir -p %s" as Ptr, TMP) as Ptr)
+    hub_println("== A. LZ4 decode 入库夹具（python lz4.frame 产出）逐字节比对 ==" as Ptr)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "text" as Ptr, 64)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "rand" as Ptr, 64)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "rep" as Ptr, 64)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "tiny" as Ptr, 64)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "empty" as Ptr, 64)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "text.nochk" as Ptr, 64)
+    # ★本轮补的四档：python lz4.frame 的**默认**产物（C.Size 在场）此前一条都不测
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "size" as Ptr, 64)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "bchk" as Ptr, 64)
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "two" as Ptr, 64)     # 两帧串联
+    bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "skip" as Ptr, 64)    # 可跳过帧 + 真帧
+    hub_println("== B. LZ4 encode → python lz4.frame 外部裁判 ==" as Ptr)
+    # 取 rep.raw 做输入（高重复，覆盖匹配链）；产物交 python 解
+    let rlc: Ptr = ptr_calloc(4, 1)
+    let rp: Ptr = hub_format("%s/rep.raw" as Ptr, DLZ)
+    let raw: Ptr = slurp(rp, rlc)
+    when raw == 0:
+        hub_println("! rep.raw 读不到" as Ptr)
+        return 1
+    let n: I32 = ptr_read_i32(rlc)
+    let cap: I32 = 15 + n + n / 8 + 64
+    let gz: Ptr = ptr_calloc(1, cap as U64)
+    let zlen: I32 = hub_lz4_encode(raw, n, gz, cap)
+    when zlen < 0:
+        hub_println(hub_format("! lz4 编码失败 rc=%d" as Ptr, zlen))
+        return bad + 1
+    let gpath: Ptr = hub_format("%s/rep.my.lz4" as Ptr, TMP)
+    let upath: Ptr = hub_format("%s/rep.un" as Ptr, TMP)
+    let f: Ptr = hub_fopen(gpath as Ptr, "wb" as Ptr)
+    when f == 0:
+        hub_println("! 落盘失败" as Ptr)
+        return bad + 1
+    hub_fwrite(gz, 1, zlen as U64, f)
+    hub_fclose(f)
+    let cmd: Ptr = hub_format("python3 -c 'import lz4.frame as f,sys; open(sys.argv[2],chr(119)+chr(98)).write(f.decompress(open(sys.argv[1],chr(114)+chr(98)).read()))' '%s' '%s'" as Ptr, gpath, upath)
+    let prc: I32 = proc_run(cmd)
+    when prc != 0:
+        hub_println(hub_format("! python lz4 拒收（exit %d）" as Ptr, prc))
+        bad = bad + 1
+    else:
+        let ulc: Ptr = ptr_calloc(4, 1)
+        let un: Ptr = slurp(upath, ulc)
+        when un == 0:
+            hub_println("! 外裁产物读不回" as Ptr)
+            bad = bad + 1
+        else:
+            let ulen: I32 = ptr_read_i32(ulc)
+            let diff: I32 = bytes_diff(un, raw, n)
+            when ulen != n || diff != 0:
+                hub_println(hub_format("! 外裁不符 len %d/%d diff %d" as Ptr, ulen, n, diff))
+                bad = bad + 1
+            when ulen == n && diff == 0:
+                hub_println(hub_format("  rep ok 压 %d→%d（python lz4 外裁通过）" as Ptr, n, zlen))
+            ptr_free(un)
+        ptr_free(ulc)
+    hub_println("== C. LZ4 帧损坏必报错 ==" as Ptr)
+    let zlc: Ptr = ptr_calloc(4, 1)
+    let zp: Ptr = hub_format("%s/text.lz4" as Ptr, DLZ)
+    let z: Ptr = slurp(zp, zlc)
+    when z == 0:
+        hub_println("! 读不到夹具" as Ptr)
+        return bad + 1
+    let zlen2: I32 = ptr_read_i32(zlc)
+    let out: Ptr = ptr_calloc(1, 8192 as U64)
+    # ① 魔数改坏
+    let t1: Ptr = ptr_calloc(1, zlen2 as U64)
+    ptr_memcpy(t1, z, zlen2 as U64)
+    ptr_write_u8(t1, 0x05 as U8)
+    let r1: I32 = hub_lz4_decode(t1, zlen2, out, 8192)
+    hub_println(hub_format("  魔数改坏     rc=%d（期望 %d）" as Ptr, r1, LZ4F_ERR_DATA))
+    when r1 != LZ4F_ERR_DATA:
+        bad = bad + 1
+    # ② 内容校验改坏（text.lz4 带校验，尾 4 字节）
+    let t2: Ptr = ptr_calloc(1, zlen2 as U64)
+    ptr_memcpy(t2, z, zlen2 as U64)
+    let tb: I32 = ptr_read_u8(hub_ptr_add(t2, zlen2 - 1)) as I32
+    ptr_write_u8(hub_ptr_add(t2, zlen2 - 1), ((tb + 1) & 255) as U8)
+    let r2: I32 = hub_lz4_decode(t2, zlen2, out, 8192)
+    hub_println(hub_format("  xxHash 改坏  rc=%d（期望 %d）" as Ptr, r2, LZ4F_ERR_XXH))
+    when r2 != LZ4F_ERR_XXH:
+        bad = bad + 1
+    # ③ 空参数
+    let r3: I32 = hub_lz4_decode(0 as Ptr, 0 as I32, out, 8192)
+    hub_println(hub_format("  空参数       rc=%d（期望 %d）" as Ptr, r3, LZ4F_ERR_ARG))
+    when r3 != LZ4F_ERR_ARG:
+        bad = bad + 1
+    # ④ 帧头的每一个字段都从**合法件**改动一位，判它回 LZ4F_ERR_DATA。
+    #    帧头实测字节（size.lz4，85 字节）：04 22 4d 18 | FLG 0x68 | BD 0x40
+    #    | C.Size 8 字节小端 = 1800（第 6..13 字节，是**未压缩**内容长度）
+    #    | 头校验 0x4c（第 14 字节）。BD 的块大小码在**高半字节**（0x40=64KB），
+    #    保留位是 bit7 与 bit3-0 —— 改 0x41 才是踩保留位，改 0x05 只是换成 256KB
+    #    档（合法件，测不出任何东西）。
+    #    第一版解码器这些位**一个都不看**：Version、保留位、DictID、头校验、
+    #    C.Size 声明长度全部照读，读到越界处把下一帧的字节当本帧的块长
+    #    （§277 缺陷①②③④）。
+    let sp: Ptr = hub_format("%s/size.lz4" as Ptr, DLZ)
+    bad = bad + patch_code(sp, 14, 0x01 as U8, (LZ4F_ERR_DATA as I32), "头校验改坏" as Ptr)
+    bad = bad + patch_code(sp, 4, 0x69 as U8, (LZ4F_ERR_DATA as I32), "DictID 置位" as Ptr)
+    bad = bad + patch_code(sp, 4, 0x6A as U8, (LZ4F_ERR_DATA as I32), "FLG 保留位" as Ptr)
+    bad = bad + patch_code(sp, 4, 0xA8 as U8, (LZ4F_ERR_DATA as I32), "版本号非 01" as Ptr)
+    bad = bad + patch_code(sp, 5, 0x41 as U8, (LZ4F_ERR_DATA as I32), "BD 保留位" as Ptr)
+    bad = bad + patch_code(sp, 12, 0x01 as U8, (LZ4F_ERR_DATA as I32), "C.Size 越界" as Ptr)
+    # 声明长度与实际产出不符（头校验一并重算，专测回验那一格）：1800 → 1804
+    bad = bad + patch_declared(sp, 0x0C as U8, (LZ4F_ERR_DATA as I32), "声明长度不符" as Ptr)
+    # ⑤ 容量两档：差一点必须 CAP，给够必须**全对**（两档一起才钉住边界）
+    bad = bad + cap_code(sp, 16 as I32, (LZ4F_ERR_CAP as I32), "容量不足" as Ptr)
+    bad = bad + cap_code(sp, 1800 as I32, 1800 as I32, "容量刚好" as Ptr)
+    hub_println("== D. bzip2 decode 入库夹具（python bz2 产出）逐字节比对 ==" as Ptr)
+    bad = bad + dec_case(DBZ as Ptr, ".bz2" as Ptr, "text" as Ptr, 64)
+    bad = bad + dec_case(DBZ as Ptr, ".bz2" as Ptr, "rand" as Ptr, 64)
+    bad = bad + dec_case(DBZ as Ptr, ".bz2" as Ptr, "rep" as Ptr, 64)
+    bad = bad + dec_case(DBZ as Ptr, ".bz2" as Ptr, "tiny" as Ptr, 64)
+    bad = bad + dec_case(DBZ as Ptr, ".bz2" as Ptr, "empty" as Ptr, 64)
+    bad = bad + dec_case(DBZ as Ptr, ".bz2" as Ptr, "bin" as Ptr, 64)
+    # ★两条流串联：旧解码器解完第一流就**停**，多出来的流静默丢掉（回第一流的
+    #   长度、不报错）—— 判据必须比**全长**，光比第一流内容对不算判据。
+    #   外部裁判：python bz2.decompress 认拼接流（实测 True）。
+    bad = bad + dec_case(DBZ as Ptr, ".bz2" as Ptr, "two" as Ptr, 64)
+    hub_println("== E. bzip2 流损坏必报错 ==" as Ptr)
+    let blc: Ptr = ptr_calloc(4, 1)
+    let bp: Ptr = hub_format("%s/text.bz2" as Ptr, DBZ)
+    let bz: Ptr = slurp(bp, blc)
+    when bz == 0:
+        hub_println("! 读不到夹具" as Ptr)
+        return bad + 1
+    let blen: I32 = ptr_read_i32(blc)
+    let out2: Ptr = ptr_calloc(1, 8192 as U64)
+    # ① 流头改坏
+    let t4: Ptr = ptr_calloc(1, blen as U64)
+    ptr_memcpy(t4, bz, blen as U64)
+    ptr_write_u8(t4, 66 as U8)
+    ptr_write_u8(hub_ptr_add(t4, 1), 89 as U8)
+    let r4: I32 = hub_bzip2_decode(t4, blen, out2, 8192)
+    hub_println(hub_format("  流头改坏     rc=%d（期望 %d）" as Ptr, r4, BZ2_ERR_DATA))
+    when r4 != BZ2_ERR_DATA:
+        bad = bad + 1
+    # ② 块 CRC 改坏（流头 4 字节 + 块魔数 6 字节之后是块 CRC 的第 1 字节）
+    let t5: Ptr = ptr_calloc(1, blen as U64)
+    ptr_memcpy(t5, bz, blen as U64)
+    ptr_write_u8(hub_ptr_add(t5, 10), 0xAB as U8)
+    let r5: I32 = hub_bzip2_decode(t5, blen, out2, 8192)
+    when r5 != BZ2_ERR_CRC:
+        hub_println(hub_format("  块 CRC 改坏  rc=%d（期望 %d）" as Ptr, r5, BZ2_ERR_CRC))
+        bad = bad + 1
+    else:
+        hub_println(hub_format("  块 CRC 改坏  rc=%d（期望 %d）" as Ptr, r5, BZ2_ERR_CRC))
+    # ③ 空参数
+    let r6: I32 = hub_bzip2_decode(0 as Ptr, 0 as I32, out2, 8192)
+    hub_println(hub_format("  空参数       rc=%d（期望 %d）" as Ptr, r6, BZ2_ERR_ARG))
+    when r6 != BZ2_ERR_ARG:
+        bad = bad + 1
+    # ④ 多流边界：合法流之后必须是**下一流的真头**（"BZh" + 级别 1..9），
+    #    否则回专属错码。旧解码器解完第一流就停、把余下字节**静默丢掉**（判绿），
+    #    所以这里既测「垃圾尾巴要拒」，也测「两流真数据要全解出」（D 段的 two）。
+    bad = bad + bz_expect(bp as Ptr, "x" as Ptr, 1 as I32, 0 as I32, 20000 as I32, (BZ2_ERR_DATA as I32), "尾巴垃圾" as Ptr)
+    bad = bad + bz_expect(bp as Ptr, "BZh0" as Ptr, 4 as I32, 0 as I32, 20000 as I32, (BZ2_ERR_DATA as I32), "二流级别非法" as Ptr)
+    # ⑤ 截断一字节：尾部的 combined CRC 读不满 ⇒ 报错，不得回「解出来了」
+    bad = bad + bz_expect(bp as Ptr, 0 as Ptr, 0 as I32, (-1) as I32, 20000 as I32, (BZ2_ERR_DATA as I32), "流截断" as Ptr)
+    # ⑥ 容量两档（差一点要 CAP，给够要全对）
+    bad = bad + bz_expect(bp as Ptr, 0 as Ptr, 0 as I32, 0 as I32, 64 as I32, (BZ2_ERR_CAP as I32), "容量不足" as Ptr)
+    bad = bad + bz_expect(bp as Ptr, 0 as Ptr, 0 as I32, 0 as I32, 1800 as I32, 1800 as I32, "容量刚好" as Ptr)
+    ptr_free(t1)
+    ptr_free(t2)
+    ptr_free(t4)
+    ptr_free(t5)
+    ptr_free(z)
+    ptr_free(bz)
+    ptr_free(out)
+    ptr_free(out2)
+    ptr_free(zlc)
+    ptr_free(blc)
+    ptr_free(raw)
+    ptr_free(rlc)
+    ptr_free(gz)
+    hub_println(hub_format("lz4_bzip2_roundtrip fails=%d" as Ptr, bad))
+    return bad

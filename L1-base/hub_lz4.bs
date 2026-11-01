@@ -1,0 +1,290 @@
+# ================================================================
+# @title: hub_lz4 — LZ4 块格式双向编解码 + xxHash32
+# @layer: L1-base
+# @category: compress
+# @description: LZ4 块格式（LZ4 block format）双向：encode = 贪心 LZ77
+#   （4 字节哈希表，16 位桶）+ token/literal/offset 序列；decode = 逐序列
+#   还原，重叠拷贝按字节推进（LZ4 合法且 memcpy 未定义，deflate 侧同款
+#   坑已记）。另含 xxHash32（LZ4 帧的内容校验专用，规格原文算法）。
+#   与 hub_deflate.bs / hub_deflate_enc.bs 同一分层：块格式落 L1，
+#   帧容器（magic/FLG/块帧/校验尾）落 L4 —— 见 L4-domain/compression/hub_lz4_frame.bs。
+#
+#   块格式三条规格约束逐条钉（LZ4 Block Format Description 原文）：
+#   ① 最后 5 字节必须是字面量 → 匹配长度上界 n-i-5；
+#   ② 最后一个匹配必须起于块尾至少 12 字节之前 → 匹配搜索上界 n-12；
+#   ③ offset ≤ 65535 且 ≤ 已输出长度（越界是损坏不是垃圾）。
+#   违反②③的流解码时按损坏报 DATA——不硬解。
+#
+#   xxHash32 依赖 U32 乘法/加法按 2^32 回绕（实测坐实：3000000000*3
+#   = 410065408 = 9000000000 mod 2^32）；素数用十六进制字面量书写，
+#   十进制 2654435761 超出 I32 上界，不赌词法器的符号处理。
+#
+#   沿袭自保纪律：常量表逐项字面量（本文件无表，素数即常量）；
+#   位/字节缓冲的「位置」与「计数」两量不合并（块格式按字节对齐，
+#   无位缓冲，风险点在 token 扩展链的 255 循环上，逐处判界）。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_deflate.bs, L4-domain/compression/hub_lz4_frame.bs
+# @ai_keywords: lz4, block, xxhash32, 压缩, 解压, 贪心lz77, L1
+# @usage: rc = hub_lz4_block_encode(data, n, out, out_cap)；rc = hub_lz4_block_decode(src, n, out, out_cap)；h = hub_xxh32(data, n, seed)
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+# 块格式错误码（独立命名，不借 INFLATE_ERR_*/DEFL_ENC_* 的名）
+const LZ4_ERR_ARG  = -1   # 空参数 / 负长度
+const LZ4_ERR_DATA = -2   # 块结构不对（截断 / offset 越界）
+const LZ4_ERR_CAP  = -3   # 输出容量不足
+const LZ4_ERR_MEM  = -4   # 哈希表分配失败
+
+# ----------------------------------------------------------------
+# 一、xxHash32（xxHash 规格原文算法，LZ4 帧校验专用）
+# ----------------------------------------------------------------
+fn lz4_rd4(p: Ptr) -> U32:
+    let b0: U32 = ptr_read_u8(p) as U32
+    let b1: U32 = ptr_read_u8(hub_ptr_add(p, 1)) as U32
+    let b2: U32 = ptr_read_u8(hub_ptr_add(p, 2)) as U32
+    let b3: U32 = ptr_read_u8(hub_ptr_add(p, 3)) as U32
+    return (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216) as U32
+
+fn lz4_rotl32(v: U32, k: I32) -> U32:
+    return ((v << k) | (v >> (32 - k))) as U32
+
+# seed 传 0 即帧校验用法
+fn hub_xxh32(data: Ptr, n: I32, seed: U32) -> U32:
+    when data == 0 || n < 0:
+        return 0 as U32
+    let i: I32 = 0
+    let h0: U32
+    when n >= 16:
+        let v1: U32 = ((seed + 0x9E3779B1) + 0x85EBCA77) as U32
+        let v2: U32 = (seed + 0x85EBCA77) as U32
+        let v3: U32 = seed
+        let v4: U32 = (seed - 0x9E3779B1) as U32
+        loop:
+            when i + 16 > n:
+                break
+            v1 = (lz4_rotl32((v1 + lz4_rd4(hub_ptr_add(data, i)) * 0x85EBCA77) as U32, 13) * 0x9E3779B1) as U32
+            v2 = (lz4_rotl32((v2 + lz4_rd4(hub_ptr_add(data, i + 4)) * 0x85EBCA77) as U32, 13) * 0x9E3779B1) as U32
+            v3 = (lz4_rotl32((v3 + lz4_rd4(hub_ptr_add(data, i + 8)) * 0x85EBCA77) as U32, 13) * 0x9E3779B1) as U32
+            v4 = (lz4_rotl32((v4 + lz4_rd4(hub_ptr_add(data, i + 12)) * 0x85EBCA77) as U32, 13) * 0x9E3779B1) as U32
+            i = i + 16
+        h0 = (lz4_rotl32(v1, 1) + lz4_rotl32(v2, 7) + lz4_rotl32(v3, 12) + lz4_rotl32(v4, 18)) as U32
+    else:
+        h0 = (seed + 0x165667B1) as U32
+    let h: U32 = (h0 + n) as U32
+    loop:
+        when i + 4 > n:
+            break
+        h = (h + lz4_rd4(hub_ptr_add(data, i)) * 0xC2B2AE3D) as U32
+        h = (lz4_rotl32(h, 17) * 0x27D4EB2F) as U32
+        i = i + 4
+    loop:
+        when i >= n:
+            break
+        h = (h + (ptr_read_u8(hub_ptr_add(data, i)) as U32) * 0x165667B1) as U32
+        h = (lz4_rotl32(h, 11) * 0x9E3779B1) as U32
+        i = i + 1
+    h = (h ^ (h >> 15)) as U32
+    h = (h * 0x85EBCA77) as U32
+    h = (h ^ (h >> 13)) as U32
+    h = (h * 0xC2B2AE3D) as U32
+    h = (h ^ (h >> 16)) as U32
+    return h
+
+# ----------------------------------------------------------------
+# 二、块编码：贪心 LZ77 + token 序列
+# ----------------------------------------------------------------
+let LZ4E_OP: Ptr = 0 as Ptr
+let LZ4E_OCAP: I32 = 0
+let LZ4E_OPOS: I32 = 0
+let LZ4E_OVF: I32 = 0
+
+fn lz4e_wb(b: I32) -> Void:
+    when LZ4E_OVF != 0:
+        return
+    when LZ4E_OPOS >= LZ4E_OCAP:
+        LZ4E_OVF = 1
+        return
+    ptr_write_u8(hub_ptr_add(LZ4E_OP, LZ4E_OPOS), b as U8)
+    LZ4E_OPOS = LZ4E_OPOS + 1
+    return
+
+# 255 扩展链：rest = 值 - 15；≥255 写 255 继续，余量单字节收尾（为 0 也写）
+fn lz4e_ext(rest: I32) -> Void:
+    loop:
+        when rest >= 255:
+            lz4e_wb(255)
+            rest = rest - 255
+        else:
+            lz4e_wb(rest)
+            return
+    return
+
+# 一个序列：token + 字面量长度扩展 + 字面量 + [offset + 匹配长扩展]
+# ml4 = 0 表示末序列（只有字面量）
+fn lz4e_seq(data: Ptr, lit_from: I32, lit_len: I32, moff: I32, ml4: I32) -> Void:
+    let llc: I32 = lit_len
+    when llc > 15:
+        llc = 15
+    let mlc: I32 = 0
+    when ml4 >= 4:
+        mlc = ml4 - 4
+        when mlc > 15:
+            mlc = 15
+    lz4e_wb(llc * 16 + mlc)
+    when lit_len >= 15:
+        lz4e_ext(lit_len - 15)
+    let q: I32 = 0
+    loop:
+        when q >= lit_len:
+            break
+        lz4e_wb(ptr_read_u8(hub_ptr_add(data, lit_from + q)) as I32)
+        q = q + 1
+    when ml4 >= 4:
+        lz4e_wb(moff & 255)
+        lz4e_wb((moff / 256) & 255)
+        when ml4 - 4 >= 15:
+            lz4e_ext(ml4 - 4 - 15)
+    return
+
+fn lz4_hash4(data: Ptr, i: I32) -> I32:
+    let v: U32 = lz4_rd4(hub_ptr_add(data, i))
+    return ((v * 0x9E3779B1) >> 16) as I32
+
+fn lz4_match_len(data: Ptr, cand: I32, i: I32, n: I32) -> I32:
+    # 上界：最后 5 字节保持字面量（规格①）；候选可与自身重叠（读原数据无碍）
+    let cap: I32 = n - i - 5
+    let l: I32 = 0
+    loop:
+        when l >= cap:
+            break
+        when (ptr_read_u8(hub_ptr_add(data, cand + l)) as I32) != (ptr_read_u8(hub_ptr_add(data, i + l)) as I32):
+            break
+        l = l + 1
+    return l
+
+fn hub_lz4_block_encode(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return LZ4_ERR_ARG
+    when n > 0 && data == 0:
+        return LZ4_ERR_ARG
+    let tbl: Ptr = ptr_calloc(65536 as U64, 4)
+    when tbl == 0:
+        return LZ4_ERR_MEM
+    # 链表置空：0xFF 字节即 I32 的 -1
+    ptr_memset(tbl, 255, 65536 as U64 * 4)
+    LZ4E_OP = out
+    LZ4E_OCAP = out_cap
+    LZ4E_OPOS = 0
+    LZ4E_OVF = 0
+    let anchor: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        # 规格②：匹配只许起于 n-12 之前；此后直接收尾字面量
+        when i > n - 12:
+            break
+        let mlen: I32 = 0
+        let moff: I32 = 0
+        let h: I32 = lz4_hash4(data, i)
+        let cand: I32 = ptr_read_i32(hub_ptr_add(tbl, h as I32 * 4))
+        when cand >= 0:
+            when i - cand <= 65535:
+                let l: I32 = lz4_match_len(data, cand, i, n)
+                when l >= 4:
+                    mlen = l
+                    moff = i - cand
+        when mlen > 0:
+            lz4e_seq(data, anchor, i - anchor, moff, mlen)
+            let p: I32 = i
+            loop:
+                when p >= i + mlen:
+                    break
+                when p + 4 <= n:
+                    ptr_write_i32(hub_ptr_add(tbl, lz4_hash4(data, p) as I32 * 4), p)
+                p = p + 1
+            i = i + mlen
+            anchor = i
+        else:
+            when i + 4 <= n:
+                ptr_write_i32(hub_ptr_add(tbl, h as I32 * 4), i)
+            i = i + 1
+    lz4e_seq(data, anchor, n - anchor, 0, 0)
+    ptr_free(tbl)
+    when LZ4E_OVF != 0:
+        return LZ4_ERR_CAP
+    return LZ4E_OPOS
+
+# ----------------------------------------------------------------
+# 三、块解码：逐序列还原，重叠拷贝按字节推进
+# ----------------------------------------------------------------
+fn hub_lz4_block_decode(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when src == 0 || out == 0 || out_cap <= 0 || n <= 0:
+        return LZ4_ERR_ARG
+    let pos: I32 = 0
+    let opos: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let token: I32 = ptr_read_u8(hub_ptr_add(src, pos)) as I32
+        pos = pos + 1
+        # 字面量长度（4 位 + 255 扩展链，逐字节判截断）
+        let ll: I32 = token / 16
+        when ll == 15:
+            let done: I32 = 0
+            loop:
+                when done != 0:
+                    break
+                when pos >= n:
+                    return LZ4_ERR_DATA
+                let b: I32 = ptr_read_u8(hub_ptr_add(src, pos)) as I32
+                pos = pos + 1
+                ll = ll + b
+                when b != 255:
+                    done = 1
+        when opos + ll > out_cap:
+            return LZ4_ERR_CAP
+        when pos + ll > n:
+            return LZ4_ERR_DATA
+        ptr_memcpy(hub_ptr_add(out, opos), hub_ptr_add(src, pos), ll as U64)
+        opos = opos + ll
+        pos = pos + ll
+        # 输入耗尽即末序列（只有字面量）
+        when pos >= n:
+            break
+        # offset（LE16）：0 或越过已输出长度都是损坏
+        when pos + 2 > n:
+            return LZ4_ERR_DATA
+        let off: I32 = (ptr_read_u8(hub_ptr_add(src, pos)) as I32) + (ptr_read_u8(hub_ptr_add(src, pos + 1)) as I32) * 256
+        pos = pos + 2
+        when off <= 0:
+            return LZ4_ERR_DATA
+        when off > opos:
+            return LZ4_ERR_DATA
+        # 匹配长度（4 位 + 4 基数 + 255 扩展链）
+        let ml: I32 = token & 15
+        when ml == 15:
+            let done2: I32 = 0
+            loop:
+                when done2 != 0:
+                    break
+                when pos >= n:
+                    return LZ4_ERR_DATA
+                let b2: I32 = ptr_read_u8(hub_ptr_add(src, pos)) as I32
+                pos = pos + 1
+                ml = ml + b2
+                when b2 != 255:
+                    done2 = 1
+        ml = ml + 4
+        when opos + ml > out_cap:
+            return LZ4_ERR_CAP
+        # 重叠拷贝（off < ml 合法）必须逐字节，memcpy 是未定义行为
+        let j: I32 = 0
+        loop:
+            when j >= ml:
+                break
+            ptr_write_u8(hub_ptr_add(out, opos), ptr_read_u8(hub_ptr_add(out, opos - off)))
+            opos = opos + 1
+            j = j + 1
+    return opos

@@ -12,6 +12,11 @@
 """
 import os, subprocess, sys, tempfile, json
 
+# Windows 控制台默认 GBK，打不出 ✓ 等字符 → 中途 UnicodeEncodeError，
+# 表打了一半就断。探针的读数一律按 UTF-8 出（与 ONE_SPELLING.md 同一编码）。
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PRE = '''import "core.bs"
 import "L1-base/hub_ptr.bs"
@@ -125,10 +130,14 @@ CASES = [
 ]
 
 def run(impl, src, mode):
-    with tempfile.NamedTemporaryFile('w', suffix='.bs', delete=False, encoding='utf-8') as f:
+    # ★newline='\n'：Windows 的文本模式会把 \n 写成 \r\n，而 bshost 的词法器
+    # 拒绝 '\r'（bscc 宽容）—— 不修这一格，本机跑出的 BS 侧读数全是
+    # 「E0001 意外的字符 '\r'」假红，ONE_SPELLING 的结论就会被平台噪声改写
+    # （release_readiness S10.5 记的「结论与现行规范相反」正是这么来的）。
+    with tempfile.NamedTemporaryFile('w', suffix='.bs', delete=False, encoding='utf-8', newline='\n') as f:
         f.write(src); path = f.name
     try:
-        p = subprocess.run([impl, path, mode, '--quiet'], capture_output=True, text=True, timeout=90, cwd=ROOT)
+        p = subprocess.run([impl, path, mode, '--quiet'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=90, cwd=ROOT)
         out = (p.stdout or '') + (p.stderr or '')
         return p.returncode, out.strip()
     except subprocess.TimeoutExpired:

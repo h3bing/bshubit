@@ -57,7 +57,7 @@ import os
 import subprocess
 import sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/jpeg.bs')
 BASE = os.path.join(ROOT, 'tests/data/jpeg_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/jpeg.bs')
@@ -214,6 +214,9 @@ def _restore():
             data = f.read()
         with open(SRC, 'wb') as f:
             f.write(data)
+        if open(SRC, 'rb').read() != data:
+            print('!! 还原失败：%s 字节与备份不一致，立刻停手' % SRC, flush=True)
+            os._exit(3)
         os.remove(BAK)
 
 
@@ -225,7 +228,8 @@ def _on_signal(signum, frame):
 def main():
     probe = '--probe' in sys.argv
     atexit.register(_restore)
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in filter(None, (signal.SIGINT, signal.SIGTERM,
+                             getattr(signal, 'SIGHUP', None))):
         try:
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
@@ -252,9 +256,12 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur.count(old)))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
             st, red = run_gate()
-            open(SRC, 'w', encoding='utf-8').write(cur)
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+            if open(SRC, 'rb').read() != cur.encode('utf-8'):
+                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+                raise SystemExit(3)
             if st in ('compile', 'kill'):
                 # ⑤ 是**故意**的死循环 ⇒ 期望就是 kill
                 if name == 'arith_ct_init' and st == 'kill':
@@ -284,7 +291,10 @@ def main():
                 ok += 1
                 print('  [承重] %-28s 期望格红 %d 条（总红 %d）' % (name, len(hit), len(red)))
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+        if open(SRC, 'rb').read() != cur.encode('utf-8'):
+            print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+            raise SystemExit(3)
     if probe:
         return 0
     print('\n注入 %d 条：承重 %d，不承重 %d，未命中 %d'

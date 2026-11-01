@@ -78,13 +78,13 @@ def rss(pid):
 def bscc_diags(path):
     """bscc --check --quiet 基准: 取缩进的诊断行（去两空格前缀）"""
     r = subprocess.run(["bin/bscc", path, "--check", "--quiet"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding='utf-8', errors='replace')
     return [ln[2:] for ln in r.stderr.splitlines() if ln.startswith("  ")]
 
 
 def bscc_text_diags(text):
     tmp = os.path.join(ROOT, ".serve_cross_tmp.bs")
-    with open(tmp, "w", encoding="utf-8") as fh:
+    with open(tmp, "w", encoding="utf-8", newline='') as fh:
         fh.write(text)
     try:
         return bscc_diags(tmp)

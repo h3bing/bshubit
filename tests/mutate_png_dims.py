@@ -121,7 +121,7 @@ def run_case():
     """返回 (rc, 红格名册, 崩了没有)。绿 = 恰好印出 WANT 那 14 行。"""
     try:
         p = subprocess.run([HOST, CASE, "--run", "--quiet"],
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300)
     except subprocess.TimeoutExpired:
         return 124, ["<超时>"], False
     out = p.stdout + p.stderr
@@ -185,7 +185,7 @@ def apply_and_run(books, tag, what, edits):
     # 现在：内容先算齐，写盘在 try 里，还原在 finally 里。
     try:
         for path, txt in mut.items():
-            open(path, "w", encoding="utf-8").write(txt)
+            open(path, "w", encoding="utf-8", newline='').write(txt)
         rc, red, _ = run_case()
     finally:
         for path, blob in books.items():

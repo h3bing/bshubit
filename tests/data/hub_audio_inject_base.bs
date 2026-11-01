@@ -1,0 +1,482 @@
+# ================================================================
+# @title: HubAudio — 统一音频内部表示
+# @layer: L4-domain
+# @category: media
+# @description: 32 位浮点 PCM 交错排列的统一音频表示，带**声道布局**（掩码，未声明是第三态）；
+#   各音频编解码器（WAV/AIFF 等）解码后返回 HubAudio，编码前消费 HubAudio；本层是样本区的
+#   唯一持有者，故「列」的算术（取列 / 重排 / 下混到立体声）与 f32⇄s16 换算都只写在这里
+# @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_slice.bs, L4-domain/media/hub_image.bs
+# @ai_keywords: hub, audio, pcm, f32, wav, aiff, codec, 声道布局, channel mask, downmix
+# @usage: hub_audio_empty_layout(sr, ch, frames, mask) 造带布局的音频；hub_audio_downmix_stereo 下混
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+
+# ----------------------------------------------------------------
+# 一、常量
+# ----------------------------------------------------------------
+const HUB_AUDIO_FMT_F32: U8 = 1   # 32 位浮点 PCM（唯一内部表示）
+
+# ----------------------------------------------------------------
+# 一之二、f32 ⇄ 整数 PCM 的**唯一一处**换算定义（16-bit 与 8/24/32-bit 全走这把尺子）
+# ----------------------------------------------------------------
+# ★为什么住在这一层而不是各编码器里：`wav.bs` 与 `aiff.bs` 此前**各写了一遍**量化式，
+#   写成两个不同的答案（wav 是 `×32767` 后向零截断，aiff 是 `×32768` 后就近取整），
+#   于是同一段音频交进去、两支编码器给出**不同的样本值**（gap_todo T-AUD-Q1，
+#   bug.md §263 量出的红集：十二档里九档偏 1）。这与 §225「中心/上限在两处各写一遍、
+#   漏改的正是色度那三行」是同一族 —— 重复定义不是风格问题，它是**缺陷的产地**。
+# 口径：**满幅取 2^(bits-1)** 并**就近取整**（远离零），越界夹到 [-2^(bits-1), 2^(bits-1)-1]。
+#   解码侧就是 `sv / 2^(bits-1)`，编码是它的逆；`×(满幅-1) + 截断` 对**每一个**非零样本少 1，
+#   负数还多 1（截断是向零取整）。+1.0 这一档由越界后夹回最大值。
+# ★中间量一律走 **F64**：`fv as F64` 无损，`×2^31` 也仍在 f32 的精确范围内，而**加 0.5**
+#   在 32-bit 档需要 33 位有效位 —— 用 F32 算会把 ±0.5 的进位丢在最低位上，四档里
+#   偏得最狠的正是最宽的那档。尺子只许有一把，故 8/16/24/32 全在这里，两支 codec 不许
+#   再各自写一遍（这一条由 `inject_hub_audio.py` 的量化族钉着）。
+fn hub_audio_qscale(fv: F32, scale: I64) -> I64:
+    let x: F64 = (fv as F64) * (scale as F64)
+    let sv: I64 = 0
+    when x >= 0.0:
+        sv = (x + 0.5) as I64
+    else:
+        sv = (x - 0.5) as I64
+    when sv > scale - 1:
+        sv = scale - 1
+    when sv < (0 - scale):
+        sv = 0 - scale
+    return sv
+
+fn hub_audio_dscale(v: I64, scale: I64) -> F32:
+    return (((v as F64) / (scale as F64)) as F32) as F32
+
+# —— 四档各一个入口：调用点写「几 bit」而不是「除以哪个常数」
+fn hub_audio_q8(fv: F32) -> I32:
+    return hub_audio_qscale(fv, 128) as I32
+
+fn hub_audio_d8(v: I32) -> F32:
+    return hub_audio_dscale(v as I64, 128)
+
+fn hub_audio_q16(fv: F32) -> I32:
+    return hub_audio_qscale(fv, 32768) as I32
+
+# 逆：16-bit PCM 整数 → f32 样本。与 q16 成对，避免「正着改一处、反着还有一处」。
+fn hub_audio_d16(v: I32) -> F32:
+    return hub_audio_dscale(v as I64, 32768)
+
+fn hub_audio_q24(fv: F32) -> I32:
+    return hub_audio_qscale(fv, 8388608) as I32
+
+fn hub_audio_d24(v: I32) -> F32:
+    return hub_audio_dscale(v as I64, 8388608)
+
+# ★32-bit 档的**满幅 2^31 装不进 I32**（最大值只有 2^31-1），故这一档的两端都用 I64：
+#   `q32` 回 I64、`d32` 收 I64。写成 I32 的那一行会**静默回绕**（+1.0 → 2^31 → −2^31），
+#   而且只有满幅那一格看得见。
+fn hub_audio_q32(fv: F32) -> I64:
+    return hub_audio_qscale(fv, 2147483648)
+
+fn hub_audio_d32(v: I64) -> F32:
+    return hub_audio_dscale(v, 2147483648)
+
+# ----------------------------------------------------------------
+# 二、视图定义（对标 HubImage）
+# ----------------------------------------------------------------
+view HubAudio:
+    header:      HubHeader @ 0    # type = HUB_AUDIO
+    sample_rate: U32 @ 32         # 采样率（Hz，如 44100 / 48000）
+    channels:    U8  @ 36         # 声道数（交错步长；布局见 layout）
+    depth:       U8  @ 37         # 位深（恒 32）
+    format:      U8  @ 38         # 音频格式：HUB_AUDIO_FMT_*
+    reserved:    U8  @ 39         # 保留对齐，必须为 0
+    frame_count: U32 @ 40         # 帧数（每声道样本数）
+    layout:      U32 @ 44         # 声道布局掩码（HUB_AUD_CH_* 的位或；0 = 未声明）
+    bits:        U8  @ 48         # 容器位深（8/16/24/32；0 = 未声明）≠ depth（内部恒 32）
+    samples:     HubSlice @ 64    # 样本数据切片（f32 交错排列：L R L R…）
+
+const HUB_AUDIO_SIZE = 120   # 头 64 + HubSlice 56；样本区由 slice.data 另行持有
+#                             ★48..63 原是空档，`bits` 落在 48 上**不动尺寸**
+#                               （与 §264 把 `layout` 塞进 44 同一手法）⇒ 全仓
+#                               `HubVideo`/音频金标零冲击。
+
+# 样本区字节数上限：64 MiB（与 HubImage 同档政策）
+const HUB_AUDIO_MAX = 67108864
+
+# ----------------------------------------------------------------
+# 二之二、声道布局（WAVE / KAVES 位序，与 SMPTE 规范表同一套编号）
+# ----------------------------------------------------------------
+# ★为什么 IR 里要有这一格而 `channels` 不够用：声道数只说「交错了几列」，不说**哪几列是谁**。
+#   6 声道既可能是 5.1（FL FR FC LFE BL BR），也可能是「立体声 + 4 条独立单声道轨」，
+#   两者的下混、重排、烧录策略完全不同 —— 把「谁」丢掉，`hub_audio_downmix_stereo`
+#   就只能猜（LFE 进不进左右？环绕给哪一口？）。这与 §262「时长有第三态『格式没说』」同族：
+#   **未声明是一个状态，不是 1 也不是 2**。
+const HUB_AUDIO_LAYOUT_UNDECLARED: U32 = 0     # 格式没说 ⇒ 不猜（第三态）
+
+# 位序 = WAVE 的 dwChannelMask / KSDATAFORMAT 规定（bit 16..31 保留，本仓不收）
+const HUB_AUD_CH_FL: U32 = 1        # 0  前左
+const HUB_AUD_CH_FR: U32 = 2        # 1  前右
+const HUB_AUD_CH_FC: U32 = 4        # 2  中置
+const HUB_AUD_CH_LFE: U32 = 8       # 3  低频效果（低音炮）
+const HUB_AUD_CH_BL: U32 = 16       # 4  后左
+const HUB_AUD_CH_BR: U32 = 32       # 5  后右
+const HUB_AUD_CH_FLC: U32 = 64      # 6  前左中
+const HUB_AUD_CH_BRC: U32 = 128     # 7  后中
+const HUB_AUD_CH_SL: U32 = 256      # 8  侧左
+const HUB_AUD_CH_SR: U32 = 512      # 9  侧右
+const HUB_AUD_CH_TFL: U32 = 1024    # 10 顶前左
+const HUB_AUD_CH_TFC: U32 = 2048    # 11 顶前中
+const HUB_AUD_CH_TBL: U32 = 4096    # 12 顶后左
+const HUB_AUD_CH_TBC: U32 = 8192    # 13 顶后中
+const HUB_AUD_CH_TBR: U32 = 16384   # 14 顶后右
+const HUB_AUD_CH_ALL: U32 = 65535   # 合法位域（bit 0..15；更高位一律拒）
+
+# 预设（值就是掩码，不是编号 —— 记「这一族由哪些位组成」）
+const HUB_AUD_LAYOUT_MONO: U32 = HUB_AUD_CH_FL
+const HUB_AUD_LAYOUT_STEREO: U32 = HUB_AUD_CH_FL | HUB_AUD_CH_FR
+const HUB_AUD_LAYOUT_QUAD: U32 = HUB_AUD_CH_FL | HUB_AUD_CH_FR | HUB_AUD_CH_BL | HUB_AUD_CH_BR
+const HUB_AUD_LAYOUT_SURROUND_51: U32 = HUB_AUD_CH_FL | HUB_AUD_CH_FR | HUB_AUD_CH_FC | HUB_AUD_CH_LFE | HUB_AUD_CH_BL | HUB_AUD_CH_BR
+const HUB_AUD_LAYOUT_SURROUND_71: U32 = HUB_AUD_LAYOUT_SURROUND_51 | HUB_AUD_CH_FLC | HUB_AUD_CH_BRC
+
+# `channels` 的上限：U8 表达得到 255，但**布局位域只有 16 位**，且真实格式最多 8 声道。
+# 取 64 而不是 8：留出「同一掩码里给多套 speaker」的余量，同时把 U8 溢出挡在前面。
+const HUB_AUDIO_MAX_CH: I32 = 64
+
+# 掩码里的位数（popcount）—— 循环数而不是查表，因为它是**校验**用的，必须对任意掩码成立
+fn hub_audio_layout_channels(mask: U32) -> I32:
+    let n: I32 = 0
+    let m: U32 = mask
+    loop:
+        when m == 0:
+            break
+        when (m & 1) != 0:
+            n = n + 1
+        m = m >> 1
+    return n
+
+# 按声道数给一个**缺省**布局。两种正当来源要分开说：
+#   · 1/2 声道：RIFF 规范**自己写死**的位置（单声道=FL、立体声=FL+FR）⇒ 解码器对这两档
+#     可以直接落地，这不是猜，是照抄格式的缺省表。
+#   · 4/6/8 声道：只有「新建一条本层自己的音轨」和 `hub_audio_downmix_stereo`（产物声道数
+#     由本层决定，所以有权决定布局）用得上。解码器对**经典头 3 声道以上不许调它** ——
+#     文件没说布局时替它猜一个 5.1 就是把猜测写成事实（§262「格式没说」第三态同族；
+#     门禁那一格 `w16_ch6.mask rc=0` 钉的就是这条）。
+# 1/2/4/6/8 之外的奇数没有业界共识 ⇒ 如实回未声明。
+fn hub_audio_layout_default(ch: I32) -> U32:
+    when ch == 1:
+        return HUB_AUD_LAYOUT_MONO
+    when ch == 2:
+        return HUB_AUD_LAYOUT_STEREO
+    when ch == 4:
+        return HUB_AUD_LAYOUT_QUAD
+    when ch == 6:
+        return HUB_AUD_LAYOUT_SURROUND_51
+    when ch == 8:
+        return HUB_AUD_LAYOUT_SURROUND_71
+    return HUB_AUDIO_LAYOUT_UNDECLARED
+
+# 布局名（只印 ASCII，金标里不能有非 UTF-8 字节）
+fn hub_audio_layout_name(mask: U32) -> Ptr:
+    when mask == HUB_AUDIO_LAYOUT_UNDECLARED:
+        return "undeclared" as Ptr
+    when mask == HUB_AUD_LAYOUT_MONO:
+        return "mono" as Ptr
+    when mask == HUB_AUD_LAYOUT_STEREO:
+        return "stereo" as Ptr
+    when mask == HUB_AUD_LAYOUT_QUAD:
+        return "quad" as Ptr
+    when mask == HUB_AUD_LAYOUT_SURROUND_51:
+        return "5.1" as Ptr
+    when mask == HUB_AUD_LAYOUT_SURROUND_71:
+        return "7.1" as Ptr
+    return "custom" as Ptr
+
+# 一致性判据：未声明时**只查声道数**（掩码为 0 是合法状态，不是错误）；
+# 声明了就必须「位数 == 声道数」且不用保留位。半张表（声道对不上掩码）一律不合法。
+fn hub_audio_layout_ok(ch: I32, mask: U32) -> Bool:
+    when ch < 1 || ch > HUB_AUDIO_MAX_CH:
+        return false
+    when mask == HUB_AUDIO_LAYOUT_UNDECLARED:
+        return true
+    when (mask & HUB_AUD_CH_ALL) != mask:
+        return false
+    return hub_audio_layout_channels(mask) == ch
+
+
+# ----------------------------------------------------------------
+# 二之三、整数 PCM 位深（**容器**的位宽，与内部样本的位宽是两件事）
+# ----------------------------------------------------------------
+# ★IR 里本来就有 `depth @ 37`（恒 32），这一格说的是**另一件事**：`depth` 是「内部怎么存」
+#   （永远是 f32），`bits` 是「容器说这几个样本每个几位」。两者必须能不同，否则
+#   「读进来 8-bit 的音频要写回 8-bit」这件事在结构里**没有地方可说** —— 编码器只能
+#   永远写 16-bit（`T-AUD-ENC-DEPTH`，bug.md §274：解码侧早已收 8/16/24/32，写侧只会 16）。
+# 本仓只认 {8,16,24,32} 四档 —— 这是两支解码器共同的白名单，多一档要同时改两处。
+# 未声明 = 0 是**第三态**（§262/§265 同一口径）：它不是「8」也不是「16」，编码侧把它
+# 当作「按缺省那一档写」，而不是替文件猜一个位深。
+const HUB_AUDIO_BITS_UNDECLARED: U8 = 0
+const HUB_AUDIO_BITS_DEFAULT: U8 = 16     # 未声明时编码器走这一档（既有产物逐字节不变）
+
+fn hub_audio_bits_ok(bits: I32) -> Bool:
+    return bits == 8 || bits == 16 || bits == 24 || bits == 32
+
+# 容器里一个样本占几字节。★24-bit 是 **3 字节 packed**，不是塞进 4 字节 —— 这一点
+#   两支编码器都必须从这里取，别再各写一遍：`aifc` 亲手写的 24-bit 文件就是每样本
+#   3 字节（现场 hex 看过，见 tests/cases/aiff.bs 头注的裁判边界表），帧大小算错
+#   一位，blockalign/byterate 与 `frames*ch*nbytes` 会**同时**跟着错。
+fn hub_audio_bits_bytes(bits: I32) -> I32:
+    when bits == 8:
+        return 1
+    when bits == 16:
+        return 2
+    when bits == 24:
+        return 3
+    when bits == 32:
+        return 4
+    return 0
+
+# ----------------------------------------------------------------
+# 三、生命周期
+# ----------------------------------------------------------------
+# 样本区字节数 = frame_count x channels x 4（f32），算在 I64 里，越上限回 -1
+fn hub_audio_byte_count(frames: I32, ch: I32) -> I32:
+    let n: I64 = (frames as I64) * (ch as I64) * 4
+    when n > (HUB_AUDIO_MAX as I64):
+        return -1
+    return n as I32
+
+# 创建空 HubAudio 并**声明**布局（掩码按 WAVE/KAVES 位序）
+fn hub_audio_empty_layout(sr: I32, ch: I32, frames: I32, layout: U32) -> HubAudio:
+    let a: HubAudio
+    a.header = hub_header_create(HUB_AUDIO as U16, HUB_AUDIO_SIZE as U32)
+    a.sample_rate = sr as U32
+    a.channels = ch as U8
+    a.depth = 32 as U8
+    a.format = HUB_AUDIO_FMT_F32
+    a.reserved = 0 as U8
+    a.frame_count = frames as U32
+    a.layout = layout
+    a.bits = HUB_AUDIO_BITS_UNDECLARED
+    let n: I32 = hub_audio_byte_count(frames, ch)
+    when n < 0:
+        return a
+    # ★样本区是**按需分配、整块可用**的：slice_create 只把 cap 填上、len 留 0，
+    #   而 HubAudio 的语义是「这 frames×ch 个样本就在里面」。不写 len 的话，
+    #   任何按 samples.len 取数的消费者（复用器、播放器、长度校验）读到的都是 0
+    #   —— 两份解码器（wav/aiff）原样返回这个结构，于是缺陷长在**构造**这一层。
+    #   与 hub_audio_wrap_buffer / hub_audio_from_buffer 对齐：它们本来就写 len。
+    let sl: HubSlice = slice_create(1 as U8, n)
+    sl.len = n as U32
+    a.samples = sl
+    return a
+
+# 创建空 HubAudio（分配样本区）。★布局取**未声明**：这个入口没有任何来源可问
+#   「哪几列是谁」，所以它不猜；知道布局的调用者（EXTENSIBLE 解码、本层自己的重排与
+#   下混）走 hub_audio_empty_layout。委托而不是复制，是为了样本区长度那一段只有一处。
+fn hub_audio_empty(sr: I32, ch: I32, frames: I32) -> HubAudio:
+    return hub_audio_empty_layout(sr, ch, frames, HUB_AUDIO_LAYOUT_UNDECLARED)
+
+# 从已有缓冲区包装（不拷贝，对标 hub_image_wrap_buffer）
+fn hub_audio_wrap_buffer(buf: Ptr, len: I32, sr: I32, ch: I32, frames: I32) -> HubAudio:
+    let need: I32 = hub_audio_byte_count(frames, ch)
+    when buf == null || need <= 0 || len < need:
+        return hub_audio_empty(sr, ch, 0)
+    let a: HubAudio
+    a.header = hub_header_create(HUB_AUDIO as U16, HUB_AUDIO_SIZE as U32)
+    a.sample_rate = sr as U32
+    a.channels = ch as U8
+    a.depth = 32 as U8
+    a.format = HUB_AUDIO_FMT_F32
+    a.reserved = 0 as U8
+    a.frame_count = frames as U32
+    a.layout = HUB_AUDIO_LAYOUT_UNDECLARED
+    a.bits = HUB_AUDIO_BITS_UNDECLARED
+    let sl: HubSlice
+    sl.header = hub_header_create(HUB_SLICE as U16, HUB_SLICE_SIZE as U32)
+    sl.data = buf
+    sl.len = need as U32
+    a.samples = sl
+    return a
+
+# 从已有缓冲区拷贝
+fn hub_audio_from_buffer(buf: Ptr, len: I32, sr: I32, ch: I32, frames: I32) -> HubAudio:
+    let need: I32 = hub_audio_byte_count(frames, ch)
+    when buf == null || need <= 1 || len < need:
+        return hub_audio_empty(sr, ch, 0)
+    let a: HubAudio
+    a.header = hub_header_create(HUB_AUDIO as U16, HUB_AUDIO_SIZE as U32)
+    a.sample_rate = sr as U32
+    a.channels = ch as U8
+    a.depth = 32 as U8
+    a.format = HUB_AUDIO_FMT_F32
+    a.reserved = 0 as U8
+    a.frame_count = frames as U32
+    a.layout = HUB_AUDIO_LAYOUT_UNDECLARED
+    a.bits = HUB_AUDIO_BITS_UNDECLARED
+    a.samples = slice_create(1 as U8, need)
+    ptr_memcpy(a.samples.data, buf, need as U64)
+    return a
+
+# ----------------------------------------------------------------
+# 四、声道操作（本层是样本区的唯一持有者 ⇒「列」的算术只许写在这里）
+# ----------------------------------------------------------------
+# 第 frame 帧、第 ch 列的样本值。取不到回 0.0（静音）而不是崩：布局与声道数对不对
+# 由 hub_audio_layout_ok 单独裁决，这里只保证「越界的列是静音」。
+fn hub_audio_channel_at(a: HubAudio, frame: I32, ch: I32) -> F32:
+    let c: I32 = a.channels as I32
+    let f: I32 = a.frame_count as I32
+    when a.samples.data == null || c <= 0 || frame < 0 || frame >= f || ch < 0 || ch >= c:
+        return 0.0 as F32
+    return hub_ptr_read_f32(hub_ptr_add(a.samples.data, (frame * c + ch) * 4))
+
+# 掩码里第 idx 个置位（idx 从 0 起）的**位号**；越界回 -1
+fn hub_audio_layout_bit(mask: U32, idx: I32) -> I32:
+    let k: I32 = 0
+    let b: I32 = 0
+    loop:
+        when b >= 32:
+            break
+        when (mask & ((1 << b) as U32)) != 0:
+            when k == idx:
+                return b
+            k = k + 1
+        b = b + 1
+    return -1
+
+# 拒档形状：0 声道 0 帧、布局未声明、样本区为空（一格判据认它，不靠崩）
+fn hub_audio_reject(sr: I32) -> HubAudio:
+    return hub_audio_empty_layout(sr, 0, 0, HUB_AUDIO_LAYOUT_UNDECLARED)
+
+# 按目标掩码重排/扩张声道。**列序 = 掩码位号升序**（WAVE 的交错规矩，不是本仓发明的）：
+#   · 源里有的列 → 原样搬（逐样本精确，判据写成位型相等而不是容差）
+#   · 源里没有的列 → 填 0.0（静音；**不是**拿邻居猜一份复制）
+#   · 源里多出的列 → 丢弃
+# 拒：样本区空、源声道数与源掩码位数不符、源或目标布局未声明、掩码越位域、列数越上限
+fn hub_audio_relayout(a: HubAudio, want: U32) -> HubAudio:
+    let sc: I32 = a.channels as I32
+    let sr: I32 = a.sample_rate as I32
+    let src_mask: U32 = a.layout
+    let wcc: I32 = hub_audio_layout_channels(want)
+    when a.samples.data == null || sc < 1 || wcc < 1 || wcc > HUB_AUDIO_MAX_CH:
+        return hub_audio_reject(sr)
+    when src_mask == HUB_AUDIO_LAYOUT_UNDECLARED || (want & HUB_AUD_CH_ALL) != want:
+        return hub_audio_reject(sr)
+    when (src_mask & HUB_AUD_CH_ALL) != src_mask || hub_audio_layout_channels(src_mask) != sc:
+        return hub_audio_reject(sr)
+    let f: I32 = a.frame_count as I32
+    let need: I32 = hub_audio_byte_count(f, wcc)
+    when need < 0:
+        return hub_audio_reject(sr)
+    let out: HubAudio = hub_audio_empty_layout(sr, wcc, f, want)
+    out.bits = a.bits      # 位深是**样本本身**的属性，重排列不改它 ⇒ 必须跟着过
+    let j: I32 = 0
+    loop:
+        when j >= wcc:
+            break
+        # 目标列 j 的位号，在源掩码里排第几列（找不到就是新列 ⇒ 留静音）
+        let wb: I32 = hub_audio_layout_bit(want, j)
+        let si: I32 = -1
+        let i: I32 = 0
+        loop:
+            when i >= sc:
+                break
+            when hub_audio_layout_bit(src_mask, i) == wb:
+                si = i
+                break
+            i = i + 1
+        when si >= 0:
+            let k: I32 = 0
+            loop:
+                when k >= f:
+                    break
+                hub_ptr_write_f32(hub_ptr_add(out.samples.data, (k * wcc + j) * 4), hub_audio_channel_at(a, k, si))
+                k = k + 1
+        j = j + 1
+    return out
+
+# ----------------------------------------------------------------
+# 五、下混到立体声（系数表**只此一处** —— 别在任何 codec 里再写一遍 0.707）
+# ----------------------------------------------------------------
+# 口径 = ITU-R BS.775 的 −3 dB（1/√2 = 0.70710678…）降混：
+#   · 前置左右照直进左右（增益 1）
+#   · 中置、环绕、侧环绕、前中侧中、以及全部顶部声道 ⇒ 进**各自那一口**，增益 −3 dB；
+#     中置与顶前中/顶后中以同一系数**同时**进两口（这是 BS.775 的原话，不是本仓推广）
+#   · **LFE 丢弃**（它是给低音炮的独立效果通道，折进全频带会糊成轰鸣）—— 这一条
+#     是决策不是事实，所以门禁里有一格专门钉它（把 LFE 填成非零、看两口读数纹丝不动）
+#   · 单声道源：同一路进两口（增益 1），不是「只进左耳」
+#   · 位 15 与保留位：**丢弃**（没有公认的对应口，宁可不给也不猜）
+# 输出**不夹到 [-1,1]**：求和的溢出留给量化那一步（hub_audio_q16 已夹），在这里夹
+#   就把「几路相加」这件事的信息丢了，也就失去了逐样本位型可比性。
+# ★为什么写 0.703125 而不是 0.70710678：本编译器把浮点字面量**按 `%f`（六位小数）
+#   重新吐出**（bootcompiler/compiler.c 的 gen_literal），于是一切超过六位的十进制
+#   常数都被悄悄改写：0.7071067811865475244 落成 0.707107（比最近的 f32 偏 **+4 ULP**），
+#   0.33333334 落成 0.333333（偏 −12 ULP），SHAPE_PI 落成 3.141593（gap_todo T-COMP-LIT6DIG，
+#   bug.md §264 量出的根因，缺口 T-COMP-LIT6DIG 见 §272）。取一个**二进制有限**的系数让两侧（本仓与 python 参照）
+#   说的是同一个数：45/64 = 0.703125，与 1/√2 差 −0.56%（约 −0.048 dB）—— 这正是
+#   杜比/AC-3 时代「六位定点 −3 dB 乘法器」的同一个取值，而 `hub_gpath.bs:189` 给 κ
+#   取 141/256 也是同一族决定的前例。**精度换的是可比性**：位型判据只有在全程精确
+#   的算术里才立得住。
+const HUB_DMX_MINUS3DB: F32 = 0.703125
+
+# 位号 → 左口增益（0 = 不进左）
+fn hub_audio_dmx_gain_l(bit: I32) -> F32:
+    when bit == 0:
+        return 1.0 as F32
+    when bit == 2 || bit == 4 || bit == 6 || bit == 8 || bit == 10 || bit == 11 || bit == 12 || bit == 13:
+        return HUB_DMX_MINUS3DB as F32
+    return 0.0 as F32
+
+# 位号 → 右口增益（0 = 不进右）
+fn hub_audio_dmx_gain_r(bit: I32) -> F32:
+    when bit == 1:
+        return 1.0 as F32
+    when bit == 2 || bit == 5 || bit == 7 || bit == 9 || bit == 11 || bit == 13 || bit == 14:
+        return HUB_DMX_MINUS3DB as F32
+    return 0.0 as F32
+
+# 多声道 → 立体声。布局未声明 ⇒ 拒（不猜列序；AIFF 一类没有布局格子的格式要走这条路，
+# 得先由调用方显式声明布局）。产物布局恒为 HUB_AUD_LAYOUT_STEREO：这一份是**本层造的**，
+# 所以本层有权说清它是哪两口。
+fn hub_audio_downmix_stereo(a: HubAudio) -> HubAudio:
+    let sc: I32 = a.channels as I32
+    let sr: I32 = a.sample_rate as I32
+    let f: I32 = a.frame_count as I32
+    when a.samples.data == null || sc < 1 || f < 1 || sc > HUB_AUDIO_MAX_CH:
+        return hub_audio_reject(sr)
+    let mask: U32 = a.layout
+    when mask == HUB_AUDIO_LAYOUT_UNDECLARED || (mask & HUB_AUD_CH_ALL) != mask:
+        return hub_audio_reject(sr)
+    when hub_audio_layout_channels(mask) != sc:
+        return hub_audio_reject(sr)
+    let out: HubAudio = hub_audio_empty_layout(sr, 2, f, HUB_AUD_LAYOUT_STEREO)
+    out.bits = a.bits      # 同 hub_audio_relayout：混合改变的是列，不是样本的容器位深
+    when out.samples.data == null:
+        return hub_audio_reject(sr)
+    let k: I32 = 0
+    loop:
+        when k >= f:
+            break
+        let l: F32 = 0.0 as F32
+        let r: F32 = 0.0 as F32
+        let i: I32 = 0
+        loop:
+            when i >= sc:
+                break
+            let s: F32 = hub_audio_channel_at(a, k, i)
+            # 单声道源：同一份给两口（不乘任何系数）
+            when sc == 1:
+                l = (l + s) as F32
+                r = (r + s) as F32
+            else:
+                let b: I32 = hub_audio_layout_bit(mask, i)
+                let gl: F32 = hub_audio_dmx_gain_l(b)
+                let gr: F32 = hub_audio_dmx_gain_r(b)
+                when gl != 0.0 as F32:
+                    l = (l + (s * gl)) as F32
+                when gr != 0.0 as F32:
+                    r = (r + (s * gr)) as F32
+            i = i + 1
+        hub_ptr_write_f32(hub_ptr_add(out.samples.data, k * 8), l)
+        hub_ptr_write_f32(hub_ptr_add(out.samples.data, k * 8 + 4), r)
+        k = k + 1
+    return out
+
+

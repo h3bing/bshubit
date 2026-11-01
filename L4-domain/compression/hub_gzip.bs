@@ -1,0 +1,258 @@
+# ================================================================
+# @title: hub_gzip — gzip 容器（RFC 1952）双向编解码
+# @layer: L4-domain/compression
+# @category: compression
+# @description: gzip 容器：encode = 10 字节头（MTIME=0 / XFL=0 / OS=255）+
+#   hub_deflate_best 压缩载荷 + CRC32/ISIZE 小端尾；decode = 头解析
+#   （FEXTRA/FNAME/FCOMMENT/FHCRC 全支持跳读，保留位明拒）+ hub_inflate
+#   全集解压 + CRC32 与 ISIZE 双尾验。压缩走 L1-base/hub_deflate_enc.bs
+#   （三档取最小：fixed / dynamic / stored），解压走 L1-base/hub_deflate.bs
+#   （RFC 1951 全集）——
+#   容器层只管头尾，载荷编解码一律下沉，与 zlib 容器（hub_zlib_inflate）
+#   同一分层。
+#
+#   CRC32 走 L1-base/hub_crc32.bs：与 ZIP 共用同一份按位实现。
+#   不复用 L4 crypto 的 hub_hash_crc32 的理由没变（查表要 8KB 常驻表 +
+#   惰性初始化 + 显式释放，且 crypto 是平行领域包）；区别只是这次没有
+#   在容器层再内联一份，而是落成一个 L1 文件由 gzip/ZIP 共同引用——
+#   「同一算法两处各写一遍」正是本项目要避免的第二条真值链。
+#
+#   与 zlib 容器的三点差异（都是 RFC 1952 与 1950 的原文差异，逐条钉）：
+#   ① 魔数 1f 8b 两字节打头，CM=8（deflate）在第三字节；
+#   ② 尾校验是 CRC32（zlib 是 Adler-32），且**小端**；
+#   ③ 头可变长（FLG 四个可选字段），zlib 恒定 2 字节——所以
+#      「deflate 流从哪开始」必须按 FLG 逐字段推进算出，不能写死 10。
+#
+#   历史坑对照（hub_deflate.bs 的 zlib 容器踩过的，此处逐条规避）：
+#   - 半字节方向：CRC32/ISIZE 是**小端**（zlib 的 Adler 是大端），
+#     写反了症状是「自产自销对、外部工具产物全红」——正因自产自销
+#     两端同错也能对上，门禁必须拿系统 gzip 当外部裁判。
+#   - 拷贝字节数：deflate 流长度 = n - 头长 - 8，头长按 FLG 动态算，
+#     不用 0 也不用写死的 10。
+#   - 内存次序：decode 的临时缓冲整条路径只放一次，成功失败都 free。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_crc32.bs,
+#   L1-base/hub_deflate.bs, L1-base/hub_deflate_enc.bs, L4-domain/compression/hub_zip.bs
+# @ai_keywords: gzip, rfc1952, 容器, crc32, 解压, 压缩, L4, compression
+# @usage: rc = hub_gzip_encode(data, n, out, out_cap)；rc = hub_gzip_decode(gz, n, out, out_cap)；rc ≥ 0 为字节数，< 0 为 GZIP_ERR_*
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_deflate.bs"
+import "L1-base/hub_deflate_enc.bs"
+import "L1-base/hub_crc32.bs"
+
+# 错误码：与 INFLATE_ERR_* / DEFL_ENC_* 各自独立，不借名
+const GZIP_ERR_ARG  = -1   # 空参数 / 负长度
+const GZIP_ERR_DATA = -2   # 容器结构不对（魔数/CM/FLG 保留位/FLG 字段越界；载荷层 DATA/ZLIB 两类都归这一格）
+const GZIP_ERR_CRC  = -3   # 尾校验不过（CRC32 或 ISIZE 不符）——★**只**表示校验不符，不再同时表示截断
+const GZIP_ERR_CAP  = -4   # 输出容量不足
+const GZIP_ERR_TRUNC = -5  # ★2026-10-30 新立：deflate 流提前结束 / 成员尾区不够。
+#   立这一格的理由是**撞名**：旧版把载荷层的 `INFLATE_ERR_TRUNC(-3)` 原样透传，
+#   而容器层 `GZIP_ERR_CRC` 也是 -3 ⇒ 同一个 -3 有两种**处置方向相反**的读法
+#   （「数据坏了，别再重试」vs「字节给少了，多给点再来」）。文件头 `@usage`
+#   那句「< 0 为 GZIP_ERR_*」到本轮之前是**假的**（缺口记 gap_todo T-CMP-ERRCOLLIDE，
+#   严重度 FAKE：门禁绿、错码在那儿、调用方读不出为什么）。与 §277 缺陷⑪
+#   （lz4 侧同号撞名）同一根，那边已修、这边留着就是同一个 bug 只修一半。
+const GZIP_ERR_MEM = -6    # ★同样是本轮补的：载荷层 `DEFL_ENC_ERR_MEM(-3)` 此前也从
+#   encode 原样漏出（见下面 gzip_map_enc），而 -3 在容器层的意思是「CRC 不符」——
+#   编码侧的分配失败会被读成「数据坏了」，处置方向又一次相反（该减负载/看内存，
+#   却去查数据）。容器族要么给一档，要么明写没有；**不许借隔壁的号**。
+
+const GZIP_HDR_FIXED = 10   # 头的固定部分
+const GZIP_FTR_LEN = 8      # 尾：CRC32(4) + ISIZE(4)
+const GZIP_FLG_FTEXT    = 1
+const GZIP_FLG_FHCRC    = 2
+const GZIP_FLG_FEXTRA   = 4
+const GZIP_FLG_FNAME    = 8
+const GZIP_FLG_FCOMMENT = 16
+const GZIP_FLG_RESERVED = 224   # 高 3 位：RFC 1952 §2.3.1.1 要求置位即报错
+const GZIP_OS_UNKNOWN = 255
+
+# ----------------------------------------------------------------
+# 一、CRC32（按位，无表）——与 png.bs 同一实现谱系：0xEDB88320 逐位异或
+# ----------------------------------------------------------------
+# CRC-32 已上收到 L1-base/hub_crc32.bs（与 ZIP 共用同一份实现）。
+# 本文件只保留容器层：头、载荷长度、尾字段的摆放。
+
+# 小端 32 位写（CRC32/ISIZE 尾用；zlib 的 Adler 是大端，方向相反勿混）
+fn gzip_wle32(p: Ptr, v: U32) -> Void:
+    ptr_write_u8(hub_ptr_add(p, 0), (v & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 1), ((v / 256) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 2), ((v / 65536) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(p, 3), ((v / 16777216) & 255) as U8)
+    return
+
+fn gzip_rle32(p: Ptr) -> U32:
+    let b0: U32 = ptr_read_u8(hub_ptr_add(p, 0)) as U32
+    let b1: U32 = ptr_read_u8(hub_ptr_add(p, 1)) as U32
+    let b2: U32 = ptr_read_u8(hub_ptr_add(p, 2)) as U32
+    let b3: U32 = ptr_read_u8(hub_ptr_add(p, 3)) as U32
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+
+# ----------------------------------------------------------------
+# 二、编码：gzip(data) → out
+# out_cap 下界：18 + n + n/8 + 16（头尾 18 + 载荷最坏输出）；不足报 CAP
+# 确定性：头三字节 MTIME 写 0（不落时间戳），同输入同输出
+# ----------------------------------------------------------------
+fn hub_gzip_encode(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return GZIP_ERR_ARG
+    when n > 0 && data == 0:
+        return GZIP_ERR_ARG
+    when out_cap < GZIP_HDR_FIXED + GZIP_FTR_LEN + n + n / 8 + 16:
+        return GZIP_ERR_CAP
+    # 头：ID1 ID2 CM FLG MTIME(4) XFL OS
+    ptr_write_u8(hub_ptr_add(out, 0), 0x1f as U8)
+    ptr_write_u8(hub_ptr_add(out, 1), 0x8b as U8)
+    ptr_write_u8(hub_ptr_add(out, 2), 8 as U8)          # CM = deflate
+    ptr_write_u8(hub_ptr_add(out, 3), 0 as U8)          # FLG = 无可选字段
+    ptr_write_u8(hub_ptr_add(out, 4), 0 as U8)          # MTIME = 0（确定性）
+    ptr_write_u8(hub_ptr_add(out, 5), 0 as U8)
+    ptr_write_u8(hub_ptr_add(out, 6), 0 as U8)
+    ptr_write_u8(hub_ptr_add(out, 7), 0 as U8)
+    ptr_write_u8(hub_ptr_add(out, 8), 0 as U8)          # XFL = 0
+    ptr_write_u8(hub_ptr_add(out, 9), GZIP_OS_UNKNOWN as U8)
+    # ★载荷走三档取最小（fixed / dynamic / stored），不再是固定 Huffman 一档
+    let zlen: I32 = hub_deflate_best(data, n, hub_ptr_add(out, GZIP_HDR_FIXED), out_cap - GZIP_HDR_FIXED - GZIP_FTR_LEN)
+    when zlen < 0:
+        # ★同样要翻译：上面 97 行的容量下界已经筛过一遍 CAP，能走到这里的负值
+        #   只剩「载荷层自己判定装不下」或「分配失败」两格，原样透传就是把
+        #   -2/-3 交给调用方去猜（旧版正是如此，与解码侧同一 bug 的另一半）。
+        return gzip_map_enc(zlen)
+    let tail: Ptr = hub_ptr_add(out, GZIP_HDR_FIXED + zlen)
+    gzip_wle32(tail, hub_crc32(data, n))
+    gzip_wle32(hub_ptr_add(tail, 4), n as U32)          # ISIZE = 原长 mod 2^32（n 非负，直写）
+    return GZIP_HDR_FIXED + zlen + GZIP_FTR_LEN
+
+# ----------------------------------------------------------------
+# 三、解码：gzip 流 → out（原始数据）
+# FLG 四个可选字段全支持跳读（FEXTRA/FNAME/FCOMMENT/FHCRC），
+# 保留位（FLG 高 3 位）置位按 RFC 要求明拒——不猜不硬解。
+# ----------------------------------------------------------------
+# 头解析：返回载荷起始偏移，< 0 为 GZIP_ERR_*
+fn gzip_hdr_skip(src: Ptr, n: I32) -> I32:
+    when n < GZIP_HDR_FIXED + GZIP_FTR_LEN:
+        return GZIP_ERR_DATA
+    when (ptr_read_u8(src) as I32) != 0x1f:
+        return GZIP_ERR_DATA
+    when (ptr_read_u8(hub_ptr_add(src, 1)) as I32) != 0x8b:
+        return GZIP_ERR_DATA
+    when (ptr_read_u8(hub_ptr_add(src, 2)) as I32) != 8:
+        return GZIP_ERR_DATA            # CM 非 deflate
+    let flg: I32 = ptr_read_u8(hub_ptr_add(src, 3)) as I32
+    when (flg & GZIP_FLG_RESERVED) != 0:
+        return GZIP_ERR_DATA            # 保留位明拒
+    let pos: I32 = GZIP_HDR_FIXED
+    when (flg & GZIP_FLG_FEXTRA) != 0:
+        when pos + 2 > n - GZIP_FTR_LEN:
+            return GZIP_ERR_DATA
+        let xlen: I32 = (ptr_read_u8(hub_ptr_add(src, pos)) as I32) + (ptr_read_u8(hub_ptr_add(src, pos + 1)) as I32) * 256
+        pos = pos + 2 + xlen
+    when (flg & GZIP_FLG_FNAME) != 0:
+        loop:
+            when pos >= n - GZIP_FTR_LEN:
+                return GZIP_ERR_DATA    # 名字没等到 0 结尾就进了尾区
+            when (ptr_read_u8(hub_ptr_add(src, pos)) as I32) == 0:
+                pos = pos + 1
+                break
+            pos = pos + 1
+    when (flg & GZIP_FLG_FCOMMENT) != 0:
+        loop:
+            when pos >= n - GZIP_FTR_LEN:
+                return GZIP_ERR_DATA
+            when (ptr_read_u8(hub_ptr_add(src, pos)) as I32) == 0:
+                pos = pos + 1
+                break
+            pos = pos + 1
+    when (flg & GZIP_FLG_FHCRC) != 0:
+        pos = pos + 2
+    when pos > n - GZIP_FTR_LEN:
+        return GZIP_ERR_DATA
+    return pos
+
+# 载荷层（解压）错误码 → 容器层错误码（**唯一翻译处**，与 hub_lz4_frame.bs 的 lz4f_map 同形）。
+# ★兜底那一格不能省：`return rc` 式的透传，等价于「以后谁给 INFLATE_ERR_* 加一档，
+#   就有一个**容器层没有名字**的负数从 hub_gzip_decode 漏出去」—— 而漏出去的那个值
+#   很可能正好撞上 GZIP_ERR_* 里的某格（-3 这一格本轮就是这么栽的）。
+#   未知载荷码一律降级成 GZIP_ERR_DATA：宁可读数粗一点，也不让调用方读到
+#   一个「文档里没有、含义由隔壁模块临时决定」的码。今天 INFLATE_ERR_* 五档
+#   全列在下面，兜底格**不可达**——它是护栏，不是分支。
+# ★**为什么是两张表不是一张**：解压侧 `INFLATE_ERR_DATA=-2` 与编码侧
+#   `DEFL_ENC_ERR_CAP=-2` **同号不同义**（-3 那对也一样：TRUNC vs MEM）。
+#   一张函数拿到 -2 无法知道它来自哪层，硬合就是「把 CAP 读成结构不对」。
+#   ⇒ 翻译表必须按**载荷族**分张，这本身就是「错误码不分命名空间会怎样」的现场证据。
+fn gzip_map_infl(rc: I32) -> I32:
+    when rc >= 0:
+        return rc
+    when rc == INFLATE_ERR_ARG:
+        return GZIP_ERR_ARG
+    when rc == INFLATE_ERR_DATA:
+        return GZIP_ERR_DATA
+    when rc == INFLATE_ERR_CAP:
+        return GZIP_ERR_CAP
+    # 载荷层「比特流提前结束」→ 容器层「成员被截断」：这一格就是撞名的正主
+    when rc == INFLATE_ERR_TRUNC:
+        return GZIP_ERR_TRUNC
+    # 裸 deflate 载荷里读出 zlib 容器头（0x78 那一族）⇒ 对本容器是「结构不对」
+    when rc == INFLATE_ERR_ZLIB:
+        return GZIP_ERR_DATA
+    return GZIP_ERR_DATA
+
+# 载荷层（编码）错误码 → 容器层错误码。★上面那句「encode 只回 GZIP_ERR_*」的
+#   契约，此前在**编码侧同样被违反**：hub_gzip_encode 把 hub_deflate_fixed 的
+#   负值原样 return，于是 DEFL_ENC_ERR_CAP(-2) 读起来像 GZIP_ERR_DATA、
+#   DEFL_ENC_ERR_MEM(-3) 读起来像「CRC 不符」。同一族的第三格（§277 记了两格）。
+fn gzip_map_enc(rc: I32) -> I32:
+    when rc >= 0:
+        return rc
+    when rc == DEFL_ENC_ERR_ARG:
+        return GZIP_ERR_ARG
+    when rc == DEFL_ENC_ERR_CAP:
+        return GZIP_ERR_CAP
+    when rc == DEFL_ENC_ERR_MEM:
+        return GZIP_ERR_MEM
+    return GZIP_ERR_DATA
+
+fn hub_gzip_decode(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when src == 0 || out == 0 || out_cap <= 0 || n <= 0:
+        return GZIP_ERR_ARG
+    # ★RFC 1952 §2.2：**一条 .gz 可以是多个成员的串联**（`gzip -c a b`、
+    #   `cat a.gz b.gz` 都这么产），每个成员各有自己的头/载荷/CRC/ISIZE。
+    #   旧版把整段输入当成**一个**成员：`dlen = n - hdr - 8`，于是第二个成员
+    #   的 10 字节头 + 载荷被当成第一个成员 deflate 流的一部分喂给 inflate。
+    #   实测（2026-10-30）：python `gzip.compress(A)+gzip.compress(B)` 48 字节
+    #   （两个成员、解出来 120 字节）本仓回 **-3**，而 python 自己解得开。
+    #   现在逐成员走：每个成员自己判头、自己验 CRC/ISIZE，
+    #   「流到哪结束」由 inflate 自己报（hub_inflate_consumed），不写死。
+    let pos: I32 = 0
+    let opos: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let hdr: I32 = gzip_hdr_skip(hub_ptr_add(src, pos), n - pos)
+        when hdr < 0:
+            return hdr
+        let rc: I32 = hub_inflate(hub_ptr_add(src, pos + hdr), (n - pos - hdr), hub_ptr_add(out, opos), out_cap - opos)
+        when rc < 0:
+            # ★载荷层码**必须**翻译后再出容器：旧版这里原样透传，于是 -3 同时
+            #   表示「CRC 不符」和「deflate 流截断」，两种相反的处置方向共用一个读数。
+            return gzip_map_infl(rc)
+        let used: I32 = hub_inflate_consumed()
+        let tailp: I32 = pos + hdr + used
+        when tailp + GZIP_FTR_LEN > n:
+            return GZIP_ERR_TRUNC           # 流走完了但 8 字节尾不够 ⇒ 成员被截断
+        # 尾双验：CRC32（内容对不对）+ ISIZE（长度对不对）——
+        # 只验长度不验内容时，「长度对内容错」的损坏是绿的（png_dims 旧账同型）。
+        # **每个成员各自验**：CRC 覆盖的是本成员解出的那段，不是全流。
+        let tp: Ptr = hub_ptr_add(src, tailp)
+        let crc_want: U32 = gzip_rle32(tp)
+        let crc_got: U32 = hub_crc32(hub_ptr_add(out, opos), rc)
+        when crc_got != crc_want:
+            return GZIP_ERR_CRC
+        let isize_want: U32 = gzip_rle32(hub_ptr_add(tp, 4))
+        when isize_want != (rc as U32):
+            return GZIP_ERR_CRC
+        opos = opos + rc
+        pos = tailp + GZIP_FTR_LEN
+    return opos

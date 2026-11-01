@@ -531,6 +531,14 @@ A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 
   两个方法名与「谁发起」的表见 [`../agent/README.md`](../agent/README.md) §十一 末与 §13.5。
   审批那条上行通道仍是 `session/permission`（agent README §3.7），**不由 ui/event 兼任**：
   两者混起来，「点了确认按钮」与「批准了一次越界写」就在同一个码上分不开了。
+- **`bsclientgui` 的 stdin 解复用已落地**（2026-11-01，S6.1 收口）：含 `"jsonrpc"` 的一行按
+  JSON-RPC 解（`ui/show` → 取 `params.tree` 走**同一条** `gui_win_apply`，带 id 的回一行
+  确认到 stdout：`{"jsonrpc":"2.0","id":N,"result":{"applied":<rc>,"page":"…"}}`——
+  `applied` 就是 apply 的判决，`A2UI_ERR_REV_STALE=1` 也照实写，过期不是故障但不冒充成功）；
+  其余一行仍按直出树文本。判据只有一条字节特征（A2UI 树上没有 `jsonrpc` 这个键）；
+  其它方法如实忽略并出声，不装懂。三种形状的联调输入由 `tests/probe/ui_show_line_probe.bs`
+  一条管道给出（直出 rev1 / ui/show rev1=过期 / ui/show rev2=真画）；
+  端到端门禁在 `tests/cases/agent_ui_page_roundtrip.bs`（S6.1）。
 
 ### 6.3 帧的尺寸与截断
 
@@ -758,7 +766,7 @@ tests/cases/
 | **P1 排版与布局** | ✅ `font/hub_text_wrap`（换行地基）+ ✅ `gui_text`（对齐/裁行/省略）+ ✅ `gui_layout`（盒求解 + 后序绘制链）+ ✅ `gui_fontset`（回退链，**定义并发出 -252**） | 逐字节：一段中文需求 + 一个框 → 行盒数组文本（`gui_text_wrap` 判断行、`gui_text_layout` 判原点与裁行）；一棵树 + 一行一节点的 spec 表 + 一个框 → **前序盒数组**（`gui_layout` 判装进框）；三档同尺度的字体 + 一句混排 → **档号、覆盖率报告与两条腿同值的宽度**（`gui_fontset` 判「归谁、自不自足」）。这一关先于任何像素（§十首句） |
 | **P2 自绘 + headless** | **已落地（切口）**：`gui_surface` 合成 + `label`/`progress`/`button`/`pages`/`input_line`/`input_multi`/`list_rows`/`collapse`/`table_view`/`radio_group`/`check_group`/`image` 十二件 `draw`（第 12 件 `image` 是**唯一一条不经过排版的落墨腿**：门牌 → 图集那一格 → 可绘区，取证也从库里回读，见案 23）+ `hub_font_bake`/`hub_font_draw` 字体层桥 + **帧里的 `s` 接到绘制**（案 14）；**没有一件留在 NOOPS**（案 7 的 `landed == 12` / `stubbed == 0` 就是这一句的账） | **门禁 `gui_render_headless` 已登记期望**：A2UI 帧 → 320×240 表面 → 逐字节像素摘要（二十四案；案 23 = 门牌走到像素那七档 A～G，案 24 = **换一座库**走到像素那五档 A～E，其突变靶在 `tests/mutate_icon_path.py`，S1～S7 全灭）。这是本设计能进门禁的唯一原因 |
 | **P3 真后端** | `x11` / `win32` 两行表 + 事件回传 + 单树替换闭环 | 手工验收：登录 → 输入需求 → 看进度 → 收结果，四页跑通；`poll` 与 `present` 各一次 |
-| **P4 与 agent 合流** | 服务端模板目录 + `agent_show` + `ui/event` 通知接线（agent README §十三） | 门禁 `agent_ui`：一个剧本「服务端选模板 → 填槽 → 下发树 → 客户端点按钮 → 事件回灌 → 新树」逐字节可重放（headless 客户端） |
+| **P4 与 agent 合流** | ✅ 2026-11-01：服务端模板目录 + `agent_show` + `ui/show` 下行（`host_show_frame`/`host_show`）+ `ui/event` 通知接线（键名 `session/page/i/e/v`，agent README §十三）+ `bsclientgui` stdin 解复用（§6.2 末） | 门禁 `agent_ui_page_roundtrip`（不再是纸面的 `agent_ui`）：一个剧本「服务端选模板 → 填槽 → 下发树 → 客户端解帧抄节点 id → 点击回灌 → 落账清 waits → 换页再下发」在 `tests/cases/agent_ui_page_roundtrip.bs` 逐字节可重放（headless，47 断言）；联调管道 `tests/probe/ui_show_line_probe.bs`。**点按钮的命中求解（`widget.hit` → 语义事件）仍归 P3 真后端**——门禁里的「点击」是装配层直接给出事件，输入源还没有 |
 | **P5 移动薄适配** | Android / 鸿蒙各一套薄适配（范式 §6.8），仅 `BackendOps` 加行 | 双路径验证：libtcc JIT + 目标工具链 AOT；任何一边失败都是 bug（总纲 §十） |
 
 **阶段 P2 的 headless 后端不是「临时糊的测试分支」，是 `BackendOps` 的正式一行**（§4.3 第 3 条）。

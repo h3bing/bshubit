@@ -93,7 +93,7 @@ EQUIV = EQUIV_PRE + [
 def run_case():
     try:
         p = subprocess.run([HOST, CASE, "--run", "--quiet"],
-                           capture_output=True, text=True, timeout=300)
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300)
     except subprocess.TimeoutExpired:
         return 124, ["<超时>"]
     out = p.stdout + p.stderr
@@ -141,7 +141,7 @@ def apply_and_run(books, tag, what, edits):
     # 内容先算齐，写盘整段在 try 里，还原在 finally 里（§75.3）
     try:
         for path, txt in mut.items():
-            open(path, "w", encoding="utf-8").write(txt)
+            open(path, "w", encoding="utf-8", newline='').write(txt)
         rc, red = run_case()
     finally:
         for path, blob in books.items():

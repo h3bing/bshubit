@@ -1,0 +1,873 @@
+# ================================================================
+# @title: JPEG 顺序算术编码（SOF9）写侧门禁
+# @layer: tests
+# @category: test
+# @description: bug.md §236/§237。`j_enc_arith=1` 走 QM 编码器 + 顺序 DC/AC
+#   块编码；`tests/data/jpeg/arenc_*.jpg` 是本仓现编落盘的字节，`.ref`
+#   是 **libjpeg-turbo 3.2.0 `djpeg`** 解回的裸像素（8-bit 一字节/样本；
+#   **12-bit 两字节 u16 小端/样本**，§237）。
+#   覆盖：灰度 / RGB、4:2:0 / 4:2:2 / 4:4:0 / 4:4:4 / 4:1:1、16x12 与
+#   23x19/31x17 两种边界形状；**8-bit 与 12-bit 两档**（12-bit 写
+#   **SOF9 precision=12**，**不是 SOF1** —— SOF1 是哈夫曼那条扩展顺序，
+#   混了外部 djpeg 直接拒；这是 §224「12-bit 不能用 SOF0」的算术侧翻版）。
+#   结构判据直接读 SOF9/DAC/DHT/EOI 字节（含 precision 字节：8 或 12）。
+#   **带 DRI/RSTn**（§238）：算术档的重启 = 终止本段算术码 + 发 RSTn +
+#   复位 QM 与条件化状态（IJG `emit_restart` 口径），**不是**哈夫曼那套
+#   「补 0 到字节边界」。三张带重启的夹具另钉：DRI 段的间隔值、RSTn 的
+#   **个数与编号序列**、以及外部 djpeg 解得动。
+#   拒档：`j_enc_arith=2`、渐进算术（SOF10）—— 必须回空。
+#   ★外部 djpeg 解码时 stderr 必须为空；`extraneous bytes` 是 zc/sc 未清零
+#     那类状态分叉的硬信号（§236 实测抓到的真 bug）。
+# @usage: bash tests/run.sh jpeg_arith_enc
+# @related: tests/probe/jpeg_arith_enc_dump.bs, tests/tools/jpeg_arith_enc_ref.py
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_image.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/image/jpeg.bs"
+
+const D = "./tests/data/jpeg"
+# 与 `tests/cases/jpeg.bs` 基线档同一容差：IDCT 定点与 libjpeg islow 的
+# 舍入不同；这不是算术熵流的缺口。实测值由下面的 maxdiff 判线钉死。
+const TOL = 8
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+
+fn same_bytes(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(a, i)) != hub_ptr_read_u8(hub_ptr_add(b, i)):
+            return 0
+        i = i + 1
+    return 1
+
+fn slurp(name: Ptr, lenout: Ptr) -> Ptr:
+    let p: Ptr = hub_format("%s/%s" as Ptr, D, name)
+    let n: I32 = hub_file_size(p) as I32
+    when n <= 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    let f: Ptr = hub_fopen(p as Ptr, "rb" as Ptr)
+    when f == 0:
+        ptr_free(buf)
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got)
+    return buf
+
+fn dec(name: Ptr) -> Ptr:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let b: Ptr = slurp(name, lc)
+    let img: Ptr = 0 as Ptr
+    when b != 0:
+        img = jpeg_decode(b, ptr_read_i32(lc))
+        ptr_free(b)
+    ptr_free(lc)
+    return img
+
+fn free_img(img: Ptr):
+    when img != 0:
+        hub_image_free(*(img as *HubImage))
+        hub_free(img)
+    return
+
+fn refpath(name: Ptr) -> Ptr:
+    let p: Ptr = ptr_calloc(256, 1)
+    let q: Ptr = p
+    let s: Ptr = name
+    loop:
+        when hub_ptr_read_u8(s) == 0:
+            break
+        when hub_ptr_read_u8(s) == 46:
+            ptr_write_u8(q, 46 as U8)
+            ptr_write_u8(hub_ptr_add(q, 1), 114 as U8)
+            ptr_write_u8(hub_ptr_add(q, 2), 101 as U8)
+            ptr_write_u8(hub_ptr_add(q, 3), 102 as U8)
+            break
+        ptr_write_u8(q, hub_ptr_read_u8(s))
+        q = hub_ptr_add(q, 1)
+        s = hub_ptr_add(s, 1)
+    return p
+
+# 逐行按 row_stride 读；ref 是紧排的。返回 max|Δ|，越界格数写进 overp。
+# bps 由解码结果 `im.depth` 决定：8-bit 一字节，12-bit 两字节（u16 小端，
+# 与 `tests/tools/jpeg_arith_enc_ref.py` 的 `.ref` 写入口径一致）。
+fn maxdiff_over(im: HubImage, ref: Ptr, tol: I32, overp: Ptr) -> I32:
+    let bps: I32 = 1
+    when im.depth as I32 == 16:
+        bps = 2
+    let md: I32 = 0
+    let over: I32 = 0
+    let y: I32 = 0
+    loop:
+        when y >= im.height as I32:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= im.width as I32:
+                break
+            let c: I32 = 0
+            loop:
+                when c >= im.channels as I32:
+                    break
+                let ai: I32 = y * im.row_stride as I32 + (x * im.channels as I32 + c) * bps
+                let bi: I32 = ((y * im.width as I32 + x) * im.channels as I32 + c) * bps
+                let a: I32 = 0
+                let b: I32 = 0
+                when bps == 2:
+                    a = hub_ptr_read_u16(hub_ptr_add(im.pixels.data, ai)) as I32
+                    b = hub_ptr_read_u16(hub_ptr_add(ref, bi)) as I32
+                else:
+                    a = hub_ptr_read_u8(hub_ptr_add(im.pixels.data, ai)) as I32
+                    b = hub_ptr_read_u8(hub_ptr_add(ref, bi)) as I32
+                let d: I32 = a - b
+                when d < 0:
+                    d = -d
+                when d > md:
+                    md = d
+                when d > tol:
+                    over = over + 1
+                c = c + 1
+            x = x + 1
+        y = y + 1
+    ptr_write_i32(overp, over)
+    return md
+
+fn has_marker(sl: HubSlice, want: I32) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == want:
+            return 1
+        when m == J_SOS:
+            return 0
+        i = i + 2 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+    return 0
+
+fn no_dht(sl: HubSlice) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == J_DHT:
+            return 0
+        when m == J_SOS:
+            return 1
+        i = i + 2 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+    return 0
+
+fn eoi_ok(sl: HubSlice) -> I32:
+    when sl.len < 2:
+        return 0
+    when hub_ptr_read_u8(hub_ptr_add(sl.data, sl.len as I32 - 2)) as I32 != 255:
+        return 0
+    when hub_ptr_read_u8(hub_ptr_add(sl.data, sl.len as I32 - 1)) as I32 != J_EOI:
+        return 0
+    return 1
+
+# 渐进**算术**（SOF10）的帧结构：SOF10 存在、**每道 SOS 之前都有一份 DAC**
+# （IJG `jcmarker.c:write_scan_header` 先 `emit_dac` 再写 SOS —— 条件化表是
+# 给**紧随其后那道扫描**用的）、SOS/DAC 的个数对上。
+# `outp` 写 1/0（结构对不对）。
+fn prog_structure(sl: HubSlice, want_sos: I32, want_dac: I32, outp: Ptr) -> I32:
+    let i: I32 = 2
+    let nsos: I32 = 0
+    let ndac: I32 = 0
+    let nsof10: I32 = 0
+    let last_was_dac: I32 = 0
+    let ok: I32 = 1
+    loop:
+        when i + 3 >= sl.len as I32:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            break
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == J_EOI:
+            break
+        when m == J_SOS:
+            nsos = nsos + 1
+            # SOS 载荷：Ns(1) + Ns×2 + Ss(1) + Se(1) + Ah/Al(1)
+            let nsb: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32
+            let ssb: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 5 + nsb * 2)) as I32
+            let ahal: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 7 + nsb * 2)) as I32
+            # ★**DC 精化扫描（Ss=0、Ah=1）前面没有 DAC** —— IJG `emit_dac` 的规则：
+            #   DC 表只用于「DC 首扫」(Ss==0 && Ah==0)、AC 表只用于「Se!=0」的扫描，
+            #   两者皆无 ⇒ **一个 DAC 段都不发**（DC 精化只用固定概率状态）。
+            #   其余每一道 SOS 都必须**紧跟**一份 DAC。
+            when last_was_dac == 0:
+                when !(ssb == 0 && (ahal >> 4) == 1):
+                    ok = 0
+            last_was_dac = 0
+            # 跳过熵数据：找下一个**真标记**（0xFF 后既不是 0x00 填充、
+            # 也不是 RSTn）
+            let j: I32 = i + 2
+            loop:
+                when j + 1 >= sl.len as I32:
+                    break
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, j)) as I32 == 255:
+                    let m2: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, j + 1)) as I32
+                    when m2 != 0 && !(m2 >= J_RST0 && m2 <= J_RST7):
+                        break
+                    j = j + 2
+                    continue
+                j = j + 1
+            i = j
+            continue
+        let ln: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+        when m == J_DAC:
+            ndac = ndac + 1
+            last_was_dac = 1
+        else:
+            last_was_dac = 0
+            when m == J_SOF10:
+                nsof10 = nsof10 + 1
+        i = i + 2 + ln
+    when nsos != want_sos:
+        ok = 0
+    when ndac != want_dac:
+        ok = 0
+    when nsof10 == 0:
+        ok = 0
+    ptr_write_i32(outp, ok)
+    return ok
+
+# DRI 段的值必须与编码时用的间隔一致（T.81 §B.1.2：单位是 **MCU 数**）。
+fn dri_ok(sl: HubSlice, want: I32) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            # 走到文件尾都没见 DRI 段 ⇒ `want == 0` 才算对（不写 DRI = 不重启）
+            let r0: I32 = 0
+            when want == 0:
+                r0 = 1
+            return r0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == J_DRI:
+            let v: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 5)) as I32)
+            let r: I32 = 0
+            when v == want:
+                r = 1
+            return r
+        when m == J_SOS:
+            # SOS 之前没有 DRI 段 ⇒ 同上
+            let r1: I32 = 0
+            when want == 0:
+                r1 = 1
+            return r1
+        when m == J_SOS:
+            return 0
+        i = i + 2 + (((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32))
+    return 0
+
+# 数熵数据里的 RSTn 标记：个数写进 cntp，**编号序列**（0,1,2,… mod 8）
+# 对不对写进 seqp。熵数据里的 0xFF 必带 0x00 ⇒ 不会被误当标记。
+fn rst_scan(sl: HubSlice, cntp: Ptr, seqp: Ptr) -> I32:
+    let i: I32 = 2
+    let n: I32 = 0
+    let ok: I32 = 1
+    let in_scan: I32 = 0
+    # ★每道扫描的标记**编号从 RST0 重来**（T.81 §B.1.2.2；libjpeg 同此）——
+    #   渐进算术有多道扫描 ⇒ 序号判据要**分段**数，不能一路数到底。
+    let n_scan: I32 = 0
+    loop:
+        when i + 1 >= sl.len as I32:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            i = i + 1
+            continue
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == 0:
+            # 熵数据里的 0xFF 填充（0xFF 0x00）：跳过两字节
+            i = i + 2
+            continue
+        when m == J_EOI:
+            break
+        when m == J_SOS:
+            in_scan = 1
+            n_scan = 0
+            let ln: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+            i = i + 2 + ln
+            continue
+        when m >= J_RST0 && m <= J_RST7:
+            when in_scan == 1:
+                # 序号按**扫描内**计（每道扫描从 RST0 重来）
+                when m - J_RST0 != n_scan % 8:
+                    ok = 0
+                n_scan = n_scan + 1
+                n = n + 1
+            i = i + 2
+            continue
+        # 其它段：按段长跳过
+        let ln2: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+        i = i + 2 + ln2
+    ptr_write_i32(cntp, n)
+    ptr_write_i32(seqp, ok)
+    return n
+
+fn sof9_ok(sl: HubSlice, w: I32, h: I32, nf: I32, yh: I32, yv: I32, prec: I32) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == J_SOF9:
+            let ln: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+            when ln != 8 + nf * 3:
+                return 0
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32 != prec:
+                return 0
+            let gh: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 5)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 6)) as I32)
+            let gw: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 7)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 8)) as I32)
+            when gh != h:
+                return 0
+            when gw != w:
+                return 0
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 9)) as I32 != nf:
+                return 0
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 10)) as I32 != 1:
+                return 0
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 11)) as I32 != ((yh << 4) | yv):
+                return 0
+            when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 12)) as I32 != 0:
+                return 0
+            when nf == 3:
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 13)) as I32 != 2:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 14)) as I32 != 0x11:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 15)) as I32 != 1:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 16)) as I32 != 3:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 17)) as I32 != 0x11:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 18)) as I32 != 1:
+                    return 0
+            return 1
+        when m == J_SOS:
+            return 0
+        i = i + 2 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+    return 0
+
+# IJG 默认 DAC：DC L=0/U=1、AC K=5；灰度两项、RGB 四项。
+fn dac_ok(sl: HubSlice, nf: I32) -> I32:
+    let i: I32 = 2
+    loop:
+        when i + 3 >= sl.len as I32:
+            return 0
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, i)) as I32 != 255:
+            return 0
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, i + 1)) as I32
+        when m == J_DAC:
+            let ln: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+            when nf == 1:
+                when ln != 6:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32 != 0x00:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 5)) as I32 != 0x10:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 6)) as I32 != 0x10:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 7)) as I32 != 0x05:
+                    return 0
+            else:
+                when ln != 10:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 4)) as I32 != 0x00:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 5)) as I32 != 0x10:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 6)) as I32 != 0x10:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 7)) as I32 != 0x05:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 8)) as I32 != 0x01:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 9)) as I32 != 0x10:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 10)) as I32 != 0x11:
+                    return 0
+                when hub_ptr_read_u8(hub_ptr_add(sl.data, i + 11)) as I32 != 0x05:
+                    return 0
+            return 1
+        when m == J_SOS:
+            return 0
+        i = i + 2 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, i + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, i + 3)) as I32)
+    return 0
+
+fn check_enc(name: Ptr, w: I32, h: I32, ch: I32, fmt: I32, yh: I32, yv: I32, want_md: I32):
+    let tag: Ptr = hub_format("ae.dec.%s" as Ptr, name)
+    let img: Ptr = dec(name)
+    when img == 0:
+        u(tag, 0, 1)
+        ptr_free(tag)
+        return
+    let im: HubImage = *(img as *HubImage)
+    let bps: I32 = 1
+    let prec: I32 = 8
+    when im.depth as I32 == 16:
+        bps = 2
+        prec = 12
+    u(hub_format("%s.w" as Ptr, tag), im.width as I32, w)
+    u(hub_format("%s.h" as Ptr, tag), im.height as I32, h)
+    u(hub_format("%s.ch" as Ptr, tag), im.channels as I32, ch)
+    u(hub_format("%s.fmt" as Ptr, tag), im.format as I32, fmt)
+    u(hub_format("%s.depth" as Ptr, tag), im.depth as I32, bps * 8)
+    let rp: Ptr = refpath(name)
+    let rl: Ptr = ptr_calloc(4, 1)
+    let ref: Ptr = slurp(rp, rl)
+    when ref == 0:
+        u(hub_format("%s.ref" as Ptr, tag), 0, 1)
+    else:
+        u(hub_format("%s.reflen" as Ptr, tag), ptr_read_i32(rl), w * h * ch * bps)
+        let op: Ptr = ptr_calloc(4, 1)
+        let md: I32 = maxdiff_over(im, ref, TOL, op)
+        u(hub_format("%s.over" as Ptr, tag), ptr_read_i32(op), 0)
+        u(hub_format("%s.maxdiff" as Ptr, tag), md, want_md)
+        ptr_free(op)
+        ptr_free(ref)
+    ptr_free(rl)
+    ptr_free(rp)
+    free_img(img)
+
+    let lc: Ptr = ptr_calloc(4, 1)
+    let slb: Ptr = slurp(name, lc)
+    when slb == 0:
+        u(hub_format("%s.bytes" as Ptr, tag), 0, 1)
+        ptr_free(lc)
+        ptr_free(tag)
+        return
+    let sl: HubSlice = slice_create(1, 0)
+    sl.data = slb
+    sl.len = ptr_read_i32(lc) as U32
+    u(hub_format("%s.sof9" as Ptr, tag), sof9_ok(sl, w, h, ch, yh, yv, prec), 1)
+    u(hub_format("%s.dac" as Ptr, tag), dac_ok(sl, ch), 1)
+    u(hub_format("%s.nodht" as Ptr, tag), no_dht(sl), 1)
+    u(hub_format("%s.eoi" as Ptr, tag), eoi_ok(sl), 1)
+    ptr_free(slb)
+    ptr_free(lc)
+    ptr_free(tag)
+    return
+
+# 渐进**算术**（SOF10）的整档判据：像素（金标 = 外部 djpeg）+ 帧结构
+# （SOF10 / 每道 SOS 前有 DAC / 道数）+ 活体字节。
+fn check_prog(name: Ptr, w: I32, h: I32, ch: I32, fmt: I32, pssm: I32, bps: I32, pal: I32, dri: I32, want_md: I32, want_sos: I32, want_dac: I32, want_marks: I32):
+    let tag: Ptr = hub_format("ae.prog.%s" as Ptr, name)
+    let img: Ptr = dec(name)
+    when img == 0:
+        u(tag, 0, 1)
+        ptr_free(tag)
+        return
+    let im: HubImage = *(img as *HubImage)
+    u(hub_format("%s.w" as Ptr, tag), im.width as I32, w)
+    u(hub_format("%s.h" as Ptr, tag), im.height as I32, h)
+    u(hub_format("%s.ch" as Ptr, tag), im.channels as I32, ch)
+    u(hub_format("%s.depth" as Ptr, tag), im.depth as I32, bps * 8)
+    let rp: Ptr = refpath(name)
+    let rl: Ptr = ptr_calloc(4, 1)
+    let ref: Ptr = slurp(rp, rl)
+    when ref == 0:
+        u(hub_format("%s.ref" as Ptr, tag), 0, 1)
+    else:
+        u(hub_format("%s.reflen" as Ptr, tag), ptr_read_i32(rl), w * h * ch * bps)
+        let op: Ptr = ptr_calloc(4, 1)
+        let md: I32 = maxdiff_over(im, ref, TOL, op)
+        u(hub_format("%s.over" as Ptr, tag), ptr_read_i32(op), 0)
+        u(hub_format("%s.maxdiff" as Ptr, tag), md, want_md)
+        ptr_free(op)
+        ptr_free(ref)
+    ptr_free(rl)
+    ptr_free(rp)
+    free_img(img)
+
+    let lc: Ptr = ptr_calloc(4, 1)
+    let slb: Ptr = slurp(name, lc)
+    when slb == 0:
+        u(hub_format("%s.bytes" as Ptr, tag), 0, 1)
+        ptr_free(lc)
+        ptr_free(tag)
+        return
+    let sl: HubSlice = slice_create(1, 0)
+    sl.data = slb
+    sl.len = ptr_read_i32(lc) as U32
+    let sp: Ptr = ptr_calloc(4, 1)
+    u(hub_format("%s.struct" as Ptr, tag), prog_structure(sl, want_sos, want_dac, sp), 1)
+    u(hub_format("%s.nodht" as Ptr, tag), no_dht(sl), 1)
+    u(hub_format("%s.eoi" as Ptr, tag), eoi_ok(sl), 1)
+    # DRI 段的值 + 重启标记的个数与编号序列（每道扫描各自从 RST0 重来）
+    u(hub_format("%s.dri" as Ptr, tag), dri_ok(sl, dri), 1)
+    let cp: Ptr = ptr_calloc(4, 1)
+    let sqp: Ptr = ptr_calloc(4, 1)
+    let nm: I32 = rst_scan(sl, cp, sqp)
+    u(hub_format("%s.marks" as Ptr, tag), nm, want_marks)
+    u(hub_format("%s.seq" as Ptr, tag), ptr_read_i32(sqp), 1)
+    ptr_free(cp)
+    ptr_free(sqp)
+    ptr_free(sp)
+    ptr_free(slb)
+    ptr_free(lc)
+    ptr_free(tag)
+    return
+
+# SOF10 路径的 **EXIF 方向标签**：`j_enc_orient` 必须被**消费**（不写就是
+# 「参数存在但不被消费」，§115 那一族）。判据：现编一遍，APP0 之后应有一份
+# **APP1**（段长 34），其 Orientation 值（小端）在段内偏移 28/29。
+fn check_prog_exif(src: Ptr, orient: I32, tag: Ptr):
+    let img: Ptr = dec(src)
+    when img == 0:
+        u(tag, 0, 1)
+        return
+    j_enc_arith = 1
+    j_enc_dri = 0
+    j_enc_bps = 1
+    j_enc_pssm = 3
+    j_enc_orient = orient
+    let sl: HubSlice = jpeg_encode_prog(*(img as *HubImage))
+    u(hub_format("%s.len" as Ptr, tag), yes((sl.len as I32) > 0), 1)
+    # 走标记结构找 APP1
+    let p: I32 = 2
+    let found: I32 = 0
+    loop:
+        when p + 3 >= sl.len as I32:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(sl.data, p)) as I32 != 255:
+            break
+        let m: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, p + 1)) as I32
+        when m == J_APP1:
+            found = 1
+            break
+        let ln: I32 = ((hub_ptr_read_u8(hub_ptr_add(sl.data, p + 2)) as I32) << 8) + (hub_ptr_read_u8(hub_ptr_add(sl.data, p + 3)) as I32)
+        p = p + 2 + ln
+    u(hub_format("%s.app1" as Ptr, tag), found, 1)
+    when found == 1:
+        let v: I32 = hub_ptr_read_u8(hub_ptr_add(sl.data, p + 28)) as I32 + ((hub_ptr_read_u8(hub_ptr_add(sl.data, p + 29)) as I32) << 8)
+        u(hub_format("%s.orient" as Ptr, tag), v, orient)
+    when sl.len > 0:
+        ptr_free(sl.data)
+    j_enc_arith = 0
+    j_enc_dri = 0
+    j_enc_bps = 1
+    j_enc_pssm = 0
+    j_enc_orient = 0
+    free_img(img)
+    return
+
+# 渐进算术的**活体**编码：现编一遍，必须与入库的 `aprog_*.jpg` 逐字节相同。
+fn check_live_prog(src: Ptr, fixture: Ptr, pssm: I32, bps: I32, pal: I32, dri: I32, tag: Ptr):
+    let img: Ptr = dec(src)
+    when img == 0:
+        u(tag, 0, 1)
+        return
+    j_enc_arith = 1
+    j_enc_dri = 0
+    j_enc_bps = bps
+    j_enc_pssm = pssm
+    j_enc_pal = pal
+    j_enc_dri = dri
+    let sl: HubSlice = jpeg_encode_prog(*(img as *HubImage))
+    u(hub_format("%s.len" as Ptr, tag), yes((sl.len as I32) > 0), 1)
+    let lc: Ptr = ptr_calloc(4, 1)
+    let fb: Ptr = slurp(fixture, lc)
+    when fb == 0:
+        u(hub_format("%s.missing" as Ptr, tag), 0, 1)
+    else:
+        let flen: I32 = ptr_read_i32(lc)
+        u(hub_format("%s.n" as Ptr, tag), sl.len as I32, flen)
+        when sl.len as I32 == flen:
+            u(hub_format("%s.bytes" as Ptr, tag), same_bytes(sl.data, fb, flen), 1)
+        else:
+            u(hub_format("%s.bytes" as Ptr, tag), 0, 1)
+        ptr_free(fb)
+    ptr_free(lc)
+    when sl.len > 0:
+        ptr_free(sl.data)
+    j_enc_arith = 0
+    j_enc_dri = 0
+    j_enc_bps = 1
+    j_enc_pssm = 0
+    j_enc_pal = 0
+    j_enc_dri = 0
+    free_img(img)
+    return
+
+# 带 DRI 的整档判据：像素（金标 = 外部 djpeg）+ 结构（DRI 值 / RSTn 个数与
+# 编号序列 / SOF9 / DAC / 无 DHT / EOI）+ 活体字节。
+fn check_enc_rst(name: Ptr, w: I32, h: I32, ch: I32, fmt: I32, yh: I32, yv: I32, dri: I32, want_md: I32, want_marks: I32):
+    let tag: Ptr = hub_format("ae.rst.%s" as Ptr, name)
+    let img: Ptr = dec(name)
+    when img == 0:
+        u(tag, 0, 1)
+        ptr_free(tag)
+        return
+    let im: HubImage = *(img as *HubImage)
+    let bps: I32 = 1
+    let prec: I32 = 8
+    when im.depth as I32 == 16:
+        bps = 2
+        prec = 12
+    u(hub_format("%s.w" as Ptr, tag), im.width as I32, w)
+    u(hub_format("%s.h" as Ptr, tag), im.height as I32, h)
+    u(hub_format("%s.ch" as Ptr, tag), im.channels as I32, ch)
+    u(hub_format("%s.depth" as Ptr, tag), im.depth as I32, bps * 8)
+    let rp: Ptr = refpath(name)
+    let rl: Ptr = ptr_calloc(4, 1)
+    let ref: Ptr = slurp(rp, rl)
+    when ref == 0:
+        u(hub_format("%s.ref" as Ptr, tag), 0, 1)
+    else:
+        u(hub_format("%s.reflen" as Ptr, tag), ptr_read_i32(rl), w * h * ch * bps)
+        let op: Ptr = ptr_calloc(4, 1)
+        let md: I32 = maxdiff_over(im, ref, TOL, op)
+        u(hub_format("%s.over" as Ptr, tag), ptr_read_i32(op), 0)
+        u(hub_format("%s.maxdiff" as Ptr, tag), md, want_md)
+        ptr_free(op)
+        ptr_free(ref)
+    ptr_free(rl)
+    ptr_free(rp)
+    free_img(img)
+
+    let lc: Ptr = ptr_calloc(4, 1)
+    let slb: Ptr = slurp(name, lc)
+    when slb == 0:
+        u(hub_format("%s.bytes" as Ptr, tag), 0, 1)
+        ptr_free(lc)
+        ptr_free(tag)
+        return
+    let sl: HubSlice = slice_create(1, 0)
+    sl.data = slb
+    sl.len = ptr_read_i32(lc) as U32
+    u(hub_format("%s.sof9" as Ptr, tag), sof9_ok(sl, w, h, ch, yh, yv, prec), 1)
+    u(hub_format("%s.dac" as Ptr, tag), dac_ok(sl, ch), 1)
+    u(hub_format("%s.nodht" as Ptr, tag), no_dht(sl), 1)
+    u(hub_format("%s.eoi" as Ptr, tag), eoi_ok(sl), 1)
+    u(hub_format("%s.dri" as Ptr, tag), dri_ok(sl, dri), 1)
+    let cp: Ptr = ptr_calloc(4, 1)
+    let sp: Ptr = ptr_calloc(4, 1)
+    let nm: I32 = rst_scan(sl, cp, sp)
+    u(hub_format("%s.marks" as Ptr, tag), nm, want_marks)
+    u(hub_format("%s.seq" as Ptr, tag), ptr_read_i32(sp), 1)
+    ptr_free(cp)
+    ptr_free(sp)
+    ptr_free(slb)
+    ptr_free(lc)
+    ptr_free(tag)
+    return
+
+# 活体编码：同源、同参数现编一遍，必须与入库的 `arenc_*.jpg` 逐字节相同。
+# 入库字节的 `.ref` 是外部 djpeg 解回的，所以这条把「当前编码器」直接绑到
+# 外部裁判上 —— 只解旧夹具的判据对编码器回归是**失明**的。
+fn check_live_bps(src: Ptr, fixture: Ptr, ssm: I32, bps: I32, dri: I32, tag: Ptr):
+    let img: Ptr = dec(src)
+    when img == 0:
+        u(tag, 0, 1)
+        return
+    j_enc_arith = 1
+    j_enc_dri = dri
+    j_enc_bps = bps
+    j_enc_ssm = ssm
+    let sl: HubSlice = jpeg_encode(*(img as *HubImage))
+    u(hub_format("%s.len" as Ptr, tag), yes((sl.len as I32) > 0), 1)
+    let lc: Ptr = ptr_calloc(4, 1)
+    let fb: Ptr = slurp(fixture, lc)
+    when fb == 0:
+        u(hub_format("%s.missing" as Ptr, tag), 0, 1)
+    else:
+        let flen: I32 = ptr_read_i32(lc)
+        u(hub_format("%s.n" as Ptr, tag), sl.len as I32, flen)
+        when sl.len as I32 == flen:
+            u(hub_format("%s.bytes" as Ptr, tag), same_bytes(sl.data, fb, flen), 1)
+        else:
+            u(hub_format("%s.bytes" as Ptr, tag), 0, 1)
+        ptr_free(fb)
+    ptr_free(lc)
+    when sl.len > 0:
+        ptr_free(sl.data)
+    j_enc_arith = 0
+    j_enc_dri = 0
+    j_enc_bps = 1
+    j_enc_ssm = 0
+    free_img(img)
+    return
+
+fn check_live(src: Ptr, fixture: Ptr, ssm: I32, tag: Ptr):
+    check_live_bps(src, fixture, ssm, 1, 0, tag)
+
+fn check_live12(src: Ptr, fixture: Ptr, ssm: I32, tag: Ptr):
+    check_live_bps(src, fixture, ssm, 2, 0, tag)
+
+fn check_live_rst(src: Ptr, fixture: Ptr, ssm: I32, bps: I32, dri: I32, tag: Ptr):
+    check_live_bps(src, fixture, ssm, bps, dri, tag)
+
+# 非法配置必须回空，而不是静默退回 Huffman / 产一个不完整的段。
+fn check_bad(src: Ptr, arith: I32, bps: I32, dri: I32, prog: I32, tag: Ptr):
+    let img: Ptr = dec(src)
+    when img == 0:
+        u(tag, 0, 1)
+        return
+    j_enc_arith = arith
+    j_enc_bps = bps
+    j_enc_dri = dri
+    j_enc_ssm = 3
+    let sl: HubSlice = slice_create(1, 0)
+    when prog == 1:
+        sl = jpeg_encode_prog(*(img as *HubImage))
+    else:
+        sl = jpeg_encode(*(img as *HubImage))
+    u(tag, yes((sl.len as I32) == 0), 1)
+    when sl.len > 0:
+        ptr_free(sl.data)
+    j_enc_arith = 0
+    j_enc_bps = 1
+    j_enc_dri = 0
+    j_enc_ssm = 0
+    free_img(img)
+    return
+
+fn main() -> I32:
+    # 23x19 RGB：五种子采样。`s1` 同时是 §236 zc/sc 未清零那类状态分叉的证人。
+    check_enc("arenc_c23_s0.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 2, 2, 5)
+    check_enc("arenc_c23_s1.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 2, 1, 5)
+    check_enc("arenc_c23_s2.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 1, 2, 5)
+    check_enc("arenc_c23_s3.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 1, 1, 3)
+    check_enc("arenc_c23_s4.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 4, 1, 3)
+    # 16x12 RGB：小 MCU 网格 + 4:2:2 的两种内容（其中一张曾触发 zc/sc 分叉）。
+    check_enc("arenc_r16_s1.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 2, 1, 4)
+    check_enc("arenc_r16_s1b.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 2, 1, 5)
+    check_enc("arenc_r16_s3.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 1, 1, 3)
+    # 灰度：16x12 小图 + 31x17 噪声。
+    check_enc("arenc_g16.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 1, 1, 1)
+    check_enc("arenc_g31.jpg" as Ptr, 31, 17, 1, HUB_IMG_FMT_GRAY, 1, 1, 1)
+    # 棋盘：AC 在 k>K 处出现幅值 >=4，专门钉 189/217 的上下文分组。
+    check_enc("arenc_checker.jpg" as Ptr, 16, 16, 1, HUB_IMG_FMT_GRAY, 1, 1, 1)
+    # 混频：k<=K 与 k>K 同时出现大幅值，逼两组上下文都更新。
+    check_enc("arenc_mix.jpg" as Ptr, 16, 16, 1, HUB_IMG_FMT_GRAY, 1, 1, 1)
+    # 12-bit 顺序算术：SOF9 precision=12；灰度两图案 + 彩色五档子采样。
+    # `.ref` 是 djpeg 解的 16-bit 平面；`.depth` 必须 16、`.reflen` 必须 ×2。
+    check_enc("arenc_g12_grad.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 1, 1, 2)
+    check_enc("arenc_g12_check.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 1, 1, 1)
+    check_enc("arenc_c12_s0.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 2, 2, 4)
+    check_enc("arenc_c12_s1.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 2, 1, 4)
+    check_enc("arenc_c12_s2.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 1, 2, 5)
+    check_enc("arenc_c12_s3.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 1, 1, 4)
+    check_enc("arenc_c12_s4.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 4, 1, 3)
+
+    # 活体编码：与入库字节逐字节对拍（外部 djpeg 已为入库字节出过金标）。
+    check_live("ll_c8p1.jpg" as Ptr, "arenc_c23_s0.jpg" as Ptr, 0, "ae.live.c23_s0" as Ptr)
+    check_live("ll_c8p1.jpg" as Ptr, "arenc_c23_s1.jpg" as Ptr, 1, "ae.live.c23_s1" as Ptr)
+    check_live("ll_c8p1.jpg" as Ptr, "arenc_c23_s2.jpg" as Ptr, 2, "ae.live.c23_s2" as Ptr)
+    check_live("ll_c8p1.jpg" as Ptr, "arenc_c23_s3.jpg" as Ptr, 3, "ae.live.c23_s3" as Ptr)
+    check_live("ll_c8p1.jpg" as Ptr, "arenc_c23_s4.jpg" as Ptr, 4, "ae.live.c23_s4" as Ptr)
+    check_live("rgb_420.jpg" as Ptr, "arenc_r16_s1.jpg" as Ptr, 1, "ae.live.r16_s1" as Ptr)
+    check_live("rgb_422.jpg" as Ptr, "arenc_r16_s1b.jpg" as Ptr, 1, "ae.live.r16_s1b" as Ptr)
+    check_live("rgb_444.jpg" as Ptr, "arenc_r16_s3.jpg" as Ptr, 3, "ae.live.r16_s3" as Ptr)
+    check_live("gray.jpg" as Ptr, "arenc_g16.jpg" as Ptr, 3, "ae.live.g16" as Ptr)
+    check_live("ll_g8noise_p1.jpg" as Ptr, "arenc_g31.jpg" as Ptr, 3, "ae.live.g31" as Ptr)
+    check_live("checker_src.jpg" as Ptr, "arenc_checker.jpg" as Ptr, 3, "ae.live.checker" as Ptr)
+    check_live("mix_src.jpg" as Ptr, "arenc_mix.jpg" as Ptr, 3, "ae.live.mix" as Ptr)
+    check_live12("g12_grad.jpg" as Ptr, "arenc_g12_grad.jpg" as Ptr, 3, "ae.live.g12_grad" as Ptr)
+    check_live12("g12_check.jpg" as Ptr, "arenc_g12_check.jpg" as Ptr, 3, "ae.live.g12_check" as Ptr)
+    check_live12("c12_444.jpg" as Ptr, "arenc_c12_s0.jpg" as Ptr, 0, "ae.live.c12_s0" as Ptr)
+    check_live12("c12_444.jpg" as Ptr, "arenc_c12_s1.jpg" as Ptr, 1, "ae.live.c12_s1" as Ptr)
+    check_live12("c12_444.jpg" as Ptr, "arenc_c12_s2.jpg" as Ptr, 2, "ae.live.c12_s2" as Ptr)
+    check_live12("c12_444.jpg" as Ptr, "arenc_c12_s3.jpg" as Ptr, 3, "ae.live.c12_s3" as Ptr)
+    check_live12("c12_444.jpg" as Ptr, "arenc_c12_s4.jpg" as Ptr, 4, "ae.live.c12_s4" as Ptr)
+
+    # 带 DRI 的顺序算术（§238）：像素对外部金标 + DRI 值 + RSTn 个数与编号。
+    check_enc_rst("arenc_rst_g.jpg" as Ptr, 31, 17, 1, HUB_IMG_FMT_GRAY, 1, 1, 2, 1, 5)
+    check_enc_rst("arenc_rst_c.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 2, 2, 1, 5, 3)
+    check_enc_rst("arenc_rst_g12.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 1, 1, 1, 2, 3)
+    check_live_rst("ll_g8noise_p1.jpg" as Ptr, "arenc_rst_g.jpg" as Ptr, 3, 1, 2, "ae.live.rst_g" as Ptr)
+    check_live_rst("ll_c8p1.jpg" as Ptr, "arenc_rst_c.jpg" as Ptr, 0, 1, 1, "ae.live.rst_c" as Ptr)
+    check_live_rst("g12_grad.jpg" as Ptr, "arenc_rst_g12.jpg" as Ptr, 3, 2, 1, "ae.live.rst_g12" as Ptr)
+
+    # 渐进**算术**（SOF10，§239）：灰度两道扫描（DC 首扫 + AC 首扫）、
+    # 彩色四道扫描（交错 DC + 每分量一道 AC）。外部 djpeg 解回的 `.ref`
+    # 是**多道扫描**的算术流解码结果 —— 金标必须来自外部裁判。
+    check_prog("aprog_g.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 3, 1, 0, 0, 1, 2, 2, 0)
+    check_prog("aprog_g12.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 3, 2, 0, 0, 2, 2, 2, 0)
+    check_prog("aprog_c420.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 0, 1, 0, 0, 5, 4, 4, 0)
+    check_prog("aprog_c422.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 1, 1, 0, 0, 5, 4, 4, 0)
+    check_prog("aprog_c444.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 3, 1, 0, 0, 3, 4, 4, 0)
+    # ★23x19 的 4:2:0：Y 的补全网格(4x4) ≠ 真实网格(3x3) —— 「AC 扫描走
+    #   **真实**网格」这条规则只在这种形状上照得出来（§226 的退化形状纪律）。
+    check_prog("aprog_c23.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 0, 1, 0, 0, 5, 4, 4, 0)
+    check_live_prog("gray.jpg" as Ptr, "aprog_g.jpg" as Ptr, 3, 1, 0, 0, "ae.live.prog_g" as Ptr)
+    check_live_prog("g12_grad.jpg" as Ptr, "aprog_g12.jpg" as Ptr, 3, 2, 0, 0, "ae.live.prog_g12" as Ptr)
+    check_live_prog("rgb_420.jpg" as Ptr, "aprog_c420.jpg" as Ptr, 0, 1, 0, 0, "ae.live.prog_c420" as Ptr)
+    check_live_prog("rgb_422.jpg" as Ptr, "aprog_c422.jpg" as Ptr, 1, 1, 0, 0, "ae.live.prog_c422" as Ptr)
+    check_live_prog("rgb_444.jpg" as Ptr, "aprog_c444.jpg" as Ptr, 3, 1, 0, 0, "ae.live.prog_c444" as Ptr)
+    check_live_prog("ll_c8p1.jpg" as Ptr, "aprog_c23.jpg" as Ptr, 0, 1, 0, 0, "ae.live.prog_c23" as Ptr)
+
+    # ★`j_enc_pal=1`：首扫 **Al=1** + **DC/AC 精化**（Ah=1、Al=0）—— 相机产的
+    #   那种形状（§240）。灰度 **4 道**扫描 / 彩色 **8 道**；DC 精化那道
+    #   **不发 DAC**（IJG `emit_dac`：DC 表只用于 DC 首扫、AC 表只用于 Se!=0
+    #   的扫描）⇒ 灰度 3 份 DAC、彩色 7 份。
+    check_prog("apal_g.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 3, 1, 1, 0, 1, 4, 3, 0)
+    check_prog("apal_g12.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 3, 2, 1, 0, 2, 4, 3, 0)
+    check_prog("apal_c420.jpg" as Ptr, 16, 12, 3, HUB_IMG_FMT_RGB, 0, 1, 1, 0, 5, 8, 7, 0)
+    check_prog("apal_c23.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 0, 1, 1, 0, 5, 8, 7, 0)
+    check_live_prog("gray.jpg" as Ptr, "apal_g.jpg" as Ptr, 3, 1, 1, 0, "ae.live.apal_g" as Ptr)
+    check_live_prog("g12_grad.jpg" as Ptr, "apal_g12.jpg" as Ptr, 3, 2, 1, 0, "ae.live.apal_g12" as Ptr)
+    check_live_prog("rgb_420.jpg" as Ptr, "apal_c420.jpg" as Ptr, 0, 1, 1, 0, "ae.live.apal_c420" as Ptr)
+    check_live_prog("ll_c8p1.jpg" as Ptr, "apal_c23.jpg" as Ptr, 0, 1, 1, 0, "ae.live.apal_c23" as Ptr)
+
+    # SOF10 路径也要**消费** `j_enc_orient`（写 EXIF 方向标签）。
+    check_prog_exif("gray.jpg" as Ptr, 6, "ae.prog.exif" as Ptr)
+
+    # 拒档：未知模式 / 渐进算术带 DRI / 渐进算术四分量（CMYK）—— 必须回空。
+    # ★「渐进算术本身」已不是拒档（§239 收了），改钉**真拒**的两条：
+    #   ① 带 DRI：渐进算术的「重启单元」语义与顺序档不同（交错扫描按 MCU、
+    #      非交错扫描按块），本轮明拒；
+    #   ② 四分量：渐进算术写侧只收灰度/RGB —— ★这一条**钉不住**：本仓的
+    #      解码器把 CMYK/YCCK 一律还原成 **RGB**（§214），所以喂进去的图
+    #      已经是三分量，渐进算术编码器自然不拒。**要钉它得另造一个四分量
+    #      的 HubImage**（本轮不做，如实记账）。
+    # ★带 DRI 的渐进算术（§241）：重启单元随扫描类型而变 ——
+    #   **交错**扫描（DC）按 MCU 数、**非交错**扫描（每分量 AC）按**块数**；
+    #   每道扫描的标记**编号各自从 RST0 重来**（T.81 §B.1.2.2）。
+    check_prog("aprog_rst_g.jpg" as Ptr, 31, 17, 1, HUB_IMG_FMT_GRAY, 3, 1, 0, 2, 1, 2, 2, 10)
+    check_prog("aprog_rst_c.jpg" as Ptr, 23, 19, 3, HUB_IMG_FMT_RGB, 0, 1, 0, 1, 5, 4, 4, 17)
+    check_prog("aprog_rst_p1.jpg" as Ptr, 16, 12, 1, HUB_IMG_FMT_GRAY, 3, 1, 1, 1, 1, 4, 3, 12)
+    check_live_prog("ll_g8noise_p1.jpg" as Ptr, "aprog_rst_g.jpg" as Ptr, 3, 1, 0, 2, "ae.live.rst_prog_g" as Ptr)
+    check_live_prog("ll_c8p1.jpg" as Ptr, "aprog_rst_c.jpg" as Ptr, 0, 1, 0, 1, "ae.live.rst_prog_c" as Ptr)
+    check_live_prog("gray.jpg" as Ptr, "aprog_rst_p1.jpg" as Ptr, 3, 1, 1, 1, "ae.live.rst_prog_p1" as Ptr)
+
+    # 拒档：未知模式 / **12-bit 源配 8-bit 精度**（渐进算术的精度与源不匹配）。
+    #   ★原「渐进算术带 DRI」那条拒档于 §241 作废（现在**收**了）。
+    check_bad("gray.jpg" as Ptr, 2, 1, 0, 0, "ae.rej.mode2" as Ptr)
+    check_bad("g12_grad.jpg" as Ptr, 1, 1, 0, 1, "ae.rej.prog_bps" as Ptr)
+
+    hub_println(hub_format("units=%d fails=%d" as Ptr, units, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0

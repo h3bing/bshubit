@@ -1,0 +1,256 @@
+# ================================================================
+# 门禁用例：net_pipe 阶段计划驱动器（假协议，不出网）
+# 覆盖：plan_set 原子校验（空计划 / 零长度 / 未知阶段 / 绑定专用阶段）、
+# 六阶段顺序执行、空槽 SKIP 视为成功、rc<0 即停且游标停在故障段、
+# 恢复后从故障段续跑、走完幂等、plan_set 重置游标、host/port 由 opts 兜底。
+# 判据只数「假实现真的被调用了几次」与返回值，不看内部字段。
+# ================================================================
+import "core.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L5-pipe/net_pipe.bs"
+
+let C_CONNECT: I32 = 0
+let C_AUTH: I32 = 0
+let C_HS: I32 = 0
+let C_SEND: I32 = 0
+let C_RECV: I32 = 0
+let C_CLOSE: I32 = 0
+let C_FREE: I32 = 0
+let SEND_RC: I32 = 0
+let CAP_HOST: Ptr = 0 as Ptr
+let CAP_PORT: I32 = 0
+let SENT: Ptr = 0 as Ptr
+
+fn pf_reset():
+    C_CONNECT = 0
+    C_AUTH = 0
+    C_HS = 0
+    C_SEND = 0
+    C_RECV = 0
+    C_CLOSE = 0
+    C_FREE = 0
+    SEND_RC = 0
+    CAP_HOST = 0 as Ptr
+    CAP_PORT = 0
+
+fn pf_connect(p: Ptr, host: Ptr, port: I32) -> I32:
+    C_CONNECT = C_CONNECT + 1
+    CAP_HOST = host
+    CAP_PORT = port
+    (*(p as *NetPipe)).ctx = SENT
+    return 0
+
+fn pf_auth(p: Ptr, creds: Ptr) -> I32:
+    C_AUTH = C_AUTH + 1
+    return 0
+
+fn pf_hs(p: Ptr, data: Ptr) -> I32:
+    C_HS = C_HS + 1
+    return 0
+
+fn pf_send(p: Ptr, frame: Ptr) -> I32:
+    C_SEND = C_SEND + 1
+    return SEND_RC
+
+fn pf_recv(p: Ptr, out: Ptr) -> I32:
+    C_RECV = C_RECV + 1
+    *(out as *Ptr) = "R" as Ptr
+    return 1
+
+fn pf_close(p: Ptr) -> Void:
+    C_CLOSE = C_CLOSE + 1
+    (*(p as *NetPipe)).ctx = 0 as Ptr
+
+fn pf_free(p: Ptr) -> Void:
+    C_FREE = C_FREE + 1
+
+fn pf_row(name: Ptr, full: I32):
+    let c: Ptr = hub_calloc(NET_PROTO_OPS_SIZE as U64, 1)
+    when full == 1:
+        *(c as *NetProtocolOps) = NetProtocolOps { protocol: name as Ptr, connect: pf_connect, auth: pf_auth, handshake: pf_hs, send: pf_send, recv: pf_recv, close: pf_close, free_ctx: pf_free, transport: HUB_TRAN_TCP }
+    else:
+        *(c as *NetProtocolOps) = NetProtocolOps { protocol: name as Ptr, connect: pf_connect, auth: 0, handshake: 0, send: 0, recv: 0, close: pf_close, free_ctx: pf_free, transport: HUB_TRAN_TCP }
+    net_proto_register(c)
+    hub_free(c)
+
+fn plan_put(p: Ptr, i: I32, st: U8):
+    ptr_write_u8(ptr_add(p, i), st)
+
+fn ck(name: Ptr, ok: I32):
+    hub_println(hub_format("%s=%d" as Ptr, name, ok) as Ptr)
+
+fn main() -> I32:
+    SENT = hub_calloc(8 as U64, 1)
+    pf_row("pf" as Ptr, 1)
+    pf_row("pfmin" as Ptr, 0)
+    let plan: Ptr = hub_calloc(8 as U64, 1)
+    let sl: HubSlice = slice_create(1, 4)
+    let out: Ptr = hub_calloc(8 as U64, 1)
+    let ok: I32 = 0
+
+    # ---- A：六阶段顺序执行、SKIP/OK 都算成功、走完幂等 ----
+    pf_reset()
+    let a: NetPipe = net_conn_create("pf" as Ptr, 0 as Ptr)
+    plan_put(plan, 0, NET_STAGE_CONNECT)
+    plan_put(plan, 1, NET_STAGE_AUTH)
+    plan_put(plan, 2, NET_STAGE_HANDSHAKE)
+    plan_put(plan, 3, NET_STAGE_SEND)
+    plan_put(plan, 4, NET_STAGE_RECV)
+    plan_put(plan, 5, NET_STAGE_CLOSE)
+    ok = 0
+    when net_conn_plan_set(a, plan, 6) == NET_ERR_OK:
+        ok = 1
+    ck("a.set" as Ptr, ok)
+    ok = 0
+    when net_conn_run(a, "h" as Ptr, 8080, 0 as Ptr, sl, out) == NET_ERR_OK:
+        ok = 1
+    ck("a.run" as Ptr, ok)
+    ok = 0
+    when C_CONNECT == 1 && C_AUTH == 1 && C_HS == 1 && C_SEND == 1 && C_RECV == 1 && C_CLOSE == 1 && C_FREE == 1:
+        ok = 1
+    ck("a.counts" as Ptr, ok)
+    ok = 0
+    when net_conn_state(a) == NET_PIPE_CLOSED && hub_str_eq(*(out as *Ptr), "R" as Ptr):
+        ok = 1
+    ck("a.state" as Ptr, ok)
+    ok = 0
+    when net_conn_run(a, "h" as Ptr, 8080, 0 as Ptr, sl, out) == NET_ERR_OK && C_CONNECT == 1 && C_SEND == 1:
+        ok = 1
+    ck("a.idem" as Ptr, ok)
+
+    # ---- B：rc<0 即停、游标停在故障段、恢复后续跑 ----
+    pf_reset()
+    let b: NetPipe = net_conn_create("pf" as Ptr, 0 as Ptr)
+    plan_put(plan, 0, NET_STAGE_CONNECT)
+    plan_put(plan, 1, NET_STAGE_SEND)
+    plan_put(plan, 2, NET_STAGE_RECV)
+    plan_put(plan, 3, NET_STAGE_CLOSE)
+    net_conn_plan_set(b, plan, 4)
+    SEND_RC = NET_ERR_SEND
+    ok = 0
+    when net_conn_run(b, "h" as Ptr, 8080, 0 as Ptr, sl, out) == NET_ERR_SEND:
+        ok = 1
+    ck("b.stop" as Ptr, ok)
+    ok = 0
+    when C_CONNECT == 1 && C_SEND == 1 && C_RECV == 0 && C_CLOSE == 0 && net_conn_state(b) == NET_PIPE_CONNECTED:
+        ok = 1
+    ck("b.stopped" as Ptr, ok)
+    SEND_RC = 0
+    ok = 0
+    when net_conn_run(b, "h" as Ptr, 8080, 0 as Ptr, sl, out) == NET_ERR_OK:
+        ok = 1
+    ck("b.resume" as Ptr, ok)
+    ok = 0
+    when C_CONNECT == 1 && C_SEND == 2 && C_RECV == 1 && C_CLOSE == 1:
+        ok = 1
+    ck("b.counts" as Ptr, ok)
+
+    # ---- C：plan_set 原子校验（失败不改动旧计划） ----
+    pf_reset()
+    let c: NetPipe = net_conn_create("pf" as Ptr, 0 as Ptr)
+    ok = 0
+    when net_conn_run(c, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_STAGE:
+        ok = 1
+    ck("c.noplan" as Ptr, ok)
+    ok = 0
+    when net_conn_plan_set(c, 0 as Ptr, 6) == NET_ERR_STAGE && net_conn_plan_set(c, plan, 0) == NET_ERR_STAGE:
+        ok = 1
+    ck("c.empty" as Ptr, ok)
+    plan_put(plan, 0, 99 as U8)
+    ok = 0
+    when net_conn_plan_set(c, plan, 1) == NET_ERR_STAGE:
+        ok = 1
+    ck("c.unknown" as Ptr, ok)
+    ok = 0
+    when net_conn_run(c, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_STAGE:
+        ok = 1
+    ck("c.rejected" as Ptr, ok)
+    plan_put(plan, 0, NET_STAGE_FREE_CTX)
+    ok = 0
+    when net_conn_plan_set(c, plan, 1) == NET_ERR_STAGE:
+        ok = 1
+    ck("c.free_ctx" as Ptr, ok)
+    plan_put(plan, 0, NET_STAGE_CONNECT)
+    ok = 0
+    when net_conn_plan_set(c, plan, 1) == NET_ERR_OK && net_conn_run(c, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_OK && C_CONNECT == 1:
+        ok = 1
+    ck("c.valid" as Ptr, ok)
+
+    # 旧计划已提交后，再送一条坏计划：set 必须整条拒收，旧计划/游标不动。
+    # 单开 c2，避免「走完幂等」与这里的判据互相干扰。
+    let c2: NetPipe = net_conn_create("pf" as Ptr, 0 as Ptr)
+    let plan2: Ptr = hub_calloc(8 as U64, 1)
+    plan_put(plan2, 0, 99 as U8)
+    plan_put(plan, 0, NET_STAGE_CONNECT)
+    plan_put(plan, 1, NET_STAGE_SEND)
+    net_conn_plan_set(c2, plan, 2)
+    ok = 0
+    when net_conn_plan_set(c2, plan2, 1) == NET_ERR_STAGE:
+        ok = 1
+    ck("c.atomic_reject" as Ptr, ok)
+    ok = 0
+    when net_conn_run(c2, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_OK && C_CONNECT == 2 && C_SEND == 1:
+        ok = 1
+    ck("c.atomic" as Ptr, ok)
+
+    # ---- D：set 之后数组被改坏，run 仍在故障段停住；改回后续跑 ----
+    pf_reset()
+    let d: NetPipe = net_conn_create("pf" as Ptr, 0 as Ptr)
+    plan_put(plan, 0, NET_STAGE_CONNECT)
+    plan_put(plan, 1, NET_STAGE_SEND)
+    plan_put(plan, 2, NET_STAGE_RECV)
+    net_conn_plan_set(d, plan, 3)
+    plan_put(plan, 1, 99 as U8)
+    ok = 0
+    when net_conn_run(d, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_STAGE && C_CONNECT == 1 && C_SEND == 0 && C_RECV == 0:
+        ok = 1
+    ck("d.stop" as Ptr, ok)
+    plan_put(plan, 1, NET_STAGE_SEND)
+    ok = 0
+    when net_conn_run(d, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_OK && C_CONNECT == 1 && C_SEND == 1 && C_RECV == 1:
+        ok = 1
+    ck("d.resume" as Ptr, ok)
+
+    # ---- E：空槽阶段 = SKIP，不作为失败（计划末尾不再回 1） ----
+    pf_reset()
+    let e: NetPipe = net_conn_create("pfmin" as Ptr, 0 as Ptr)
+    plan_put(plan, 0, NET_STAGE_AUTH)
+    plan_put(plan, 1, NET_STAGE_HANDSHAKE)
+    net_conn_plan_set(e, plan, 2)
+    ok = 0
+    when net_conn_run(e, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_OK && C_AUTH == 0 && C_HS == 0:
+        ok = 1
+    ck("e.skip" as Ptr, ok)
+
+    # ---- F：host/port 由 opts 兜底 ----
+    pf_reset()
+    let opts: Ptr = hub_calloc(NET_PIPE_OPTS_SIZE as U64, 1)
+    *(opts as *NetPipeOptions) = NetPipeOptions { header: hub_header_create(HUB_PACKET, NET_PIPE_OPTS_SIZE as U32), host: "opt-host" as Ptr, port: 4321, user: 0 as Ptr, pass: 0 as Ptr, key_path: 0 as Ptr, use_tls: 0 as U8, client_id: 0 as Ptr, trust: 0 as Ptr }
+    let f: NetPipe = net_conn_create("pf" as Ptr, opts)
+    plan_put(plan, 0, NET_STAGE_CONNECT)
+    net_conn_plan_set(f, plan, 1)
+    ok = 0
+    when net_conn_run(f, 0 as Ptr, 0, 0 as Ptr, sl, out) == NET_ERR_OK && CAP_HOST != 0 as Ptr && hub_str_eq(CAP_HOST, "opt-host" as Ptr) && CAP_PORT == 4321:
+        ok = 1
+    ck("f.opts" as Ptr, ok)
+    net_conn_close(f)
+
+    # ---- G：plan_set 重置游标（同一计划可重跑） ----
+    pf_reset()
+    let g: NetPipe = net_conn_create("pf" as Ptr, 0 as Ptr)
+    plan_put(plan, 0, NET_STAGE_CONNECT)
+    plan_put(plan, 1, NET_STAGE_SEND)
+    net_conn_plan_set(g, plan, 2)
+    net_conn_run(g, "h" as Ptr, 1, 0 as Ptr, sl, out)
+    ok = 0
+    when net_conn_plan_set(g, plan, 2) == NET_ERR_OK && net_conn_run(g, "h" as Ptr, 1, 0 as Ptr, sl, out) == NET_ERR_OK && C_CONNECT == 2 && C_SEND == 2:
+        ok = 1
+    ck("g.reset" as Ptr, ok)
+
+    hub_free(out)
+    hub_free(plan)
+    hub_free(plan2)
+    hub_free(opts)
+    hub_free(SENT)
+    return 0

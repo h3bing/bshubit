@@ -183,7 +183,7 @@ def run_gate(name):
     src = ROOT / "tests" / "cases" / (name + ".bs")
     try:
         p = subprocess.run([str(HOST), str(src), "--run", "--quiet"],
-                           capture_output=True, text=True, timeout=120)
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=120)
     except subprocess.TimeoutExpired:
         return [], "超时"
     if not p.stdout.strip():

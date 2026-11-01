@@ -14,7 +14,7 @@
 import os, subprocess, sys, tempfile
 from PIL import Image
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TMP = '/tmp/opencode/progscan'
 
 # ---- 图案：三种 AC 分布，用来逼出不同的 run 结构 ----
@@ -251,7 +251,7 @@ fn main() -> I32:
 def bs_decodes(path):
     src = BS_MAIN % path
     bsrc = '/tmp/opencode/progscan/one.bs'
-    open(bsrc, 'w').write(src)
+    open(bsrc, 'w', newline='').write(src)
     r = subprocess.run(['./bin/bshost', bsrc, '--run'], cwd=ROOT,
                        capture_output=True, timeout=120)
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')

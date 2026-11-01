@@ -83,7 +83,7 @@ def dump_ast(path):
     """返回 --dump-ast 的 stdout；失败返回 None。"""
     try:
         r = subprocess.run([BSCC, path, '--dump-ast', '--quiet'],
-                           capture_output=True, text=True, timeout=600)
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=600)
     except Exception:
         return None
     if r.returncode != 0 or not r.stdout.strip():

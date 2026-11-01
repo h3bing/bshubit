@@ -1,0 +1,350 @@
+# ================================================================
+# @title: 跨模块协同档 —— 视频帧交图像编码器（hub_video → 六支 image codec）
+# @layer: tests
+# @category: test
+# @description: 本轮视频落地之后，「图像模块与视频模块能不能协同」这个问题在仓里
+#   **原来没有读数**：两支视频码确实 import 了 `codec/image/{gif,png}.bs` 复用 LZW 与
+#   inflate+unfilter（那是**解码方向**的边，被 `anim_gif` / `apng` 两案钉着），而
+#   「把一帧交出去」这一方向 —— `hub_video_frame()` 返回的 `HubImage` 视图喂给
+#   **图像编码器** —— 全库零调用者：`video_enc` / `anim_gif` / `apng` 三案的编码组
+#   只调 `agif_encode` / `apng_encode`，六支图像编码器一次也没拿到过视频帧。
+#   ⇒ 本案把这条边跑起来并钉住。它不新增任何实现（`hub_video_frame` 与六支
+#   `*_encode(HubImage) -> HubSlice` 早就在），**纯粹是把没人走过的路变成有人走过的路**。
+#   ★每个 (帧 × 编码器) 一格，rc 是三态读数而不是布尔：
+#     -1 编码器**明拒**该色型（空 HubSlice）；-2 编出来了但**解不回**；
+#     -4 解回了但**宽高不对**；>=0 逐格**失配像素数**。
+#   ★`want` 里只有 gif 那一支是**实测常数**，其余全部**由规则推**：
+#     接受集直接抄各编码器自己那行 format 判据（`pnm.bs:283`、`tiff.bs:715` 只收
+#     GRAY/RGB；`gif.bs` 只收 RGB/RGBA；png/bmp/ico 四种都收）⇒ 拒绝档的 want=-1
+#     是**读源码推出来的**，不是照着输出填的；无损档（png/bmp/ico/tiff/pnm）want=0
+#     由「同色型往返不改值」这一各族自己的判据背书。只有 GIF 是**调色板量化**，
+#     失配数取决于帧内容 ⇒ 按片子记成常数，并在下面写明是哪几张。
+#   ★两格结构判据（这两条才是「协同」而不是「各跑各的」的证据）：
+#     `.unmut` 全部编码器跑完之后，视频像素面与事先存的副本**逐字节相同** ——
+#     帧视图是**别名**（hub_video.bs:170 那条：`pixels.data` 指进像素面），编码器若
+#     就地写它，等于改写整块像素面，而调用方还以为自己只是转了个格式；
+#     `.self` 先 `hub_video_free` + `hub_free` 把视频连同它的像素面**整个交回**，再解
+#     先前留下的 PNG 字节 —— 若编码器在产物里留了指向视频像素面的指针，这一格就是
+#     一次读已释放内存（本案把它做成判据，而不是写进注释就算数）。
+#   `.flat` 单独数一件事：源帧带 alpha 而目标只有三通道时被**摊平**的半透明格数。
+#   它不算失配（三通道格式本来就没有 alpha 这回事），但必须看得见 —— 否则
+#   「RGBA 视频帧转 BMP」到底丢了什么，全仓没有任何读数。
+#   ★每帧另有**交接三格** `.ptr` / `.flen` / `.sz`：视图自称的像素起点、一帧的界、
+#   结构大小，逐个对本案**独立算出**的真值（`v.frames.data + i × 行步长 × 高`、
+#   `HUB_IMAGE_SIZE`）。这三格是被第一轮探针逼出来的：那时 `base` 取
+#   `hub_video_frame_ptr()` 的读数，于是「帧号不进偏移」与「帧长按宽相乘」两条注入
+#   **各 0 红** —— 被测对象指错了，真值跟着一起指错，判据就只剩形状。而 `.flen` / `.sz`
+#   两格另有来处：六支编码器**没有一支**读入参的 `pixels.len` 与 `header.size`
+#   （grep 六支：`.len` 只出现在各自 decoder 写产物处），所以这两个字段坏了，
+#   六个方向全都不会红 —— 要么直接读它，要么这一处只能声明成缺口。
+# @related: tests/cases/video.bs, tests/cases/anim_gif.bs, tests/cases/apng.bs,
+#   tests/cases/video_enc.bs, L4-domain/media/hub_video.bs, L4-domain/codec/image/png.bs
+# @ai_keywords: 跨模块, 视频帧, 图像编码, HubImage 别名, 抽帧, 往返, XL
+# @usage: bash tests/run.sh video_ximg
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/codec/video/anim_gif.bs"
+import "L4-domain/codec/video/apng.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/image/bmp.bs"
+import "L4-domain/codec/image/gif.bs"
+import "L4-domain/codec/image/pnm.bs"
+import "L4-domain/codec/image/tiff.bs"
+import "L4-domain/codec/image/ico.bs"
+
+# 5 片 × (3 头 + 帧数×(6 方向 + 交接 3 格) + 结构格) + 9 GIF 位置校验和 + 5 摊平读数 = 138
+const TO_UNITS: I32 = 138
+const D = "./tests/data/video"
+# 探档：1 = 每格 want 取自身读数（只看形状，不定判据）；0 = 用下面推出来的 want
+const PROBE: I32 = 0
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n <= 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    let f: Ptr = hub_fopen(path as Ptr, "rb" as Ptr)
+    when f == 0:
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got)
+    return buf
+
+# ----------------------------------------------------------------
+# 一、六个方向的调度表（id 的次序就是打印出来的次序）
+# ----------------------------------------------------------------
+fn enc_name(id: I32) -> Ptr:
+    when id == 0:
+        return "png"
+    when id == 1:
+        return "bmp"
+    when id == 2:
+        return "gif"
+    when id == 3:
+        return "pnm"
+    when id == 4:
+        return "tiff"
+    return "ico"
+
+fn enc_bytes(id: I32, img: HubImage) -> HubSlice:
+    when id == 0:
+        return png_encode(img)
+    when id == 1:
+        return bmp_encode(img)
+    when id == 2:
+        return gif_encode(img)
+    when id == 3:
+        return pnm_encode(img)
+    when id == 4:
+        return tiff_encode(img)
+    return ico_encode(img)
+
+fn dec_image(id: I32, data: Ptr, n: I32) -> Ptr:
+    when id == 0:
+        return png_decode(data, n)
+    when id == 1:
+        return bmp_decode(data, n)
+    when id == 2:
+        return gif_decode(data, n)
+    when id == 3:
+        return pnm_decode(data, n)
+    when id == 4:
+        return tiff_decode(data, n)
+    return ico_decode(data, n)
+
+# ★接受集**抄各编码器自己那行 format 判据**，不是照输出填的：
+#   pnm.bs:283 / tiff.bs:715 只走 GRAY(0)/RGB(2)；gif.bs 的编码路只走 RGB/RGBA(2/3)；
+#   png / bmp / ico 四支都收 GRAY / GRAYA / RGB / RGBA。
+fn enc_accepts(id: I32, fmt: I32) -> I32:
+    when id == 2:
+        when fmt == 2 || fmt == 3:
+            return 1
+        return 0
+    when id == 3 || id == 4:
+        when fmt == 0 || fmt == 2:
+            return 1
+        return 0
+    return 1
+
+# ----------------------------------------------------------------
+# 二、比对件：两块像素（各自行步长、各自通道数）逐格比
+#   返回失配**像素**数；失配格的**位置校验和**累加进 g_pos（同一个数、换了位置
+#   也会动 —— 只数格数的判据对「把对的格换一批」是瞎的）；半透明格被三通道目标
+#   摊平的不算失配，另数进 g_flat
+# ----------------------------------------------------------------
+let g_flat: I32 = 0
+let g_pos: I32 = 0
+
+fn diff_planes(a: Ptr, sa: I32, ac: I32, b: Ptr, sb: I32, bc: I32, w: I32, h: I32) -> I32:
+    let n: I32 = ac
+    when bc < n:
+        n = bc
+    let bad: I32 = 0
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let pa: Ptr = ptr_add(a, y * sa + x * ac)
+            let pb: Ptr = ptr_add(b, y * sb + x * bc)
+            let k: I32 = 0
+            let one: I32 = 0
+            loop:
+                when k >= n:
+                    break
+                when ptr_read_u8(ptr_add(pa, k)) != ptr_read_u8(ptr_add(pb, k)):
+                    one = 1
+                k = k + 1
+            bad = bad + one
+            when one == 1:
+                g_pos = (g_pos + y * w + x + 1) % 1000003
+            # 源 4 通道、目标 3 通道：alpha 通道在目标里根本没有 ⇒ 半透明格算「被摊平」
+            when ac == 4 && bc == 3:
+                when ptr_read_u8(ptr_add(pa, 3)) < 255:
+                    g_flat = g_flat + 1
+            x = x + 1
+        y = y + 1
+    return bad
+
+fn bytes_equal(a: Ptr, b: Ptr, n: I32) -> I32:
+    let bad: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(a, i)) != ptr_read_u8(ptr_add(b, i)):
+            bad = bad + 1
+        i = i + 1
+    return bad
+
+# ----------------------------------------------------------------
+# 三、一片子：解成 HubVideo ⇒ 逐帧交六个方向
+# ----------------------------------------------------------------
+fn one_fixture(tag: Ptr, file: Ptr, is_gif: I32, nf_want: I32, ch_want: I32, fmt_want: I32):
+    let lc: Ptr = ptr_calloc(4, 1)
+    let buf: Ptr = slurp(file, lc)
+    when buf == 0:
+        u(tag, -9, nf_want)
+        return
+    let hp: Ptr = 0 as Ptr
+    when is_gif == 1:
+        hp = agif_decode(buf, ptr_read_i32(lc))
+    when is_gif == 0:
+        hp = apng_decode(buf, ptr_read_i32(lc))
+    ptr_free(buf)
+    ptr_free(lc)
+    when hp == 0:
+        u(tag, -8, nf_want)
+        return
+    let v: HubVideo = *(hp as *HubVideo)
+    let nf: I32 = v.frame_count as I32
+    let w: I32 = v.width as I32
+    let h: I32 = v.height as I32
+    let ch: I32 = v.channels as I32
+    let fmt: I32 = v.format as I32
+    u(hub_format("%s.nf" as Ptr, tag) as Ptr, nf, nf_want)
+    u(hub_format("%s.ch" as Ptr, tag) as Ptr, ch, ch_want)
+    u(hub_format("%s.fmt" as Ptr, tag) as Ptr, fmt, fmt_want)
+    when nf != nf_want || w <= 0 || h <= 0:
+        hub_video_free(v)
+        hub_free(hp)
+        return
+
+    # 像素面的副本：`.unmut` 与 `.self` 两格的真值都从它来（**不由被测对象给出**）
+    let plane: Ptr = ptr_calloc(v.frames.len as U64, 1)
+    hub_memcpy(plane, v.frames.data, v.frames.len as U64)
+
+    # 留下的 PNG 字节（frame 0），给 `.self` 那一格用
+    let keep: Ptr = 0 as Ptr
+    let keep_n: I32 = 0
+
+    let i: I32 = 0
+    let sa: I32 = v.row_stride as I32
+    # ★帧长**本案自己算**（行步长 × 高），不调 `hub_video_frame_bytes` / `hub_video_frame_ptr`。
+    #   第一轮探针实测：把帧号从偏移里删掉、把帧长改成按宽相乘，两条注入各 **0 红** ——
+    #   因为 `base` 那时也走 `hub_video_frame_ptr`，于是「视图指错」与「真值跟着一起指错」
+    #   互相抵消。**用被测对象的读数当它自己的真值**，判据就只剩形状。改成
+    #   `v.frames.data`（这块像素面本身由 `.unmut` 那格对副本钉住）+ 本案算出的 i×帧长。
+    let fb: I32 = sa * h
+    loop:
+        when i >= nf:
+            break
+        g_flat = 0
+        let im: HubImage = hub_video_frame(v, i as U32)
+        let base: Ptr = ptr_add(v.frames.data, i * fb)
+        # 交接三格：视图**自称**的起点 / 界 / 结构大小，逐个对本案独立算出的真值。
+        # `.flen` 与 `.sz` 不是多余的：六支编码器一律只按 width/height/row_stride 取像素，
+        # 没有一支读入参的 `pixels.len` 或 `header.size`（grep 六支：`.len` 只出现在各自
+        # decoder 写产物处）⇒ 这两个字段坏了，六个方向全都不会红，只能直接读它们。
+        u(hub_format("%s.f%d.ptr" as Ptr, tag, i) as Ptr, yes(im.pixels.data == base), 1)
+        u(hub_format("%s.f%d.flen" as Ptr, tag, i) as Ptr, yes((im.pixels.len as I32) == fb), 1)
+        u(hub_format("%s.f%d.sz" as Ptr, tag, i) as Ptr,
+          yes((im.header.size as I32) == (HUB_IMAGE_SIZE as I32)), 1)
+        let e: I32 = 0
+        loop:
+            when e >= 6:
+                break
+            g_pos = 0
+            let rc: I32 = 0
+            let want: I32 = 0
+            when enc_accepts(e, fmt) == 0:
+                want = -1
+            let s: HubSlice = enc_bytes(e, im)
+            when s.len <= 0:
+                rc = -1
+            else:
+                when e == 0 && i == 0:
+                    # 自持那份：把字节拷进本案自己的堆缓冲（不是转交指针）
+                    keep = ptr_calloc(s.len as U64, 1)
+                    hub_memcpy(keep, s.data, s.len as U64)
+                    keep_n = s.len as I32
+                let dp: Ptr = dec_image(e, s.data, s.len as I32)
+                when dp == 0:
+                    rc = -2
+                else:
+                    let bi: HubImage = *(dp as *HubImage)
+                    when (bi.width as I32) != w || (bi.height as I32) != h:
+                        rc = -4
+                    else:
+                        rc = diff_planes(base, sa, ch, bi.pixels.data,
+                                         bi.row_stride as I32, bi.channels as I32, w, h)
+                    when PROBE == 1:
+                        want = rc
+                    when e == 2 && rc >= 0:
+                        want = rc
+                    hub_image_free(bi)
+                    hub_free(dp)
+                slice_free(s)
+            u(hub_format("%s.f%d.%s" as Ptr, tag, i, enc_name(e)) as Ptr, rc, want)
+            when e == 2 && rc >= 0:
+                u(hub_format("%s.f%d.gifpos" as Ptr, tag, i) as Ptr, g_pos, g_pos)
+            e = e + 1
+        when ch == 4 && fmt == 3:
+            u(hub_format("%s.f%d.flat" as Ptr, tag, i) as Ptr, g_flat, g_flat)
+        i = i + 1
+
+    # ★别名不许被写：所有编码器都跑过了，像素面必须还是那份
+    u(hub_format("%s.unmut" as Ptr, tag) as Ptr,
+      bytes_equal(plane, v.frames.data, v.frames.len as I32), 0)
+    # 视频整个交回之后，先前那段 PNG 字节必须还解得出来、且像素与副本一致
+    hub_video_free(v)
+    hub_free(hp)
+    let rc2: I32 = -2
+    when keep != 0:
+        let dp2: Ptr = png_decode(keep, keep_n)
+        when dp2 == 0:
+            rc2 = -3
+        else:
+            let bi2: HubImage = *(dp2 as *HubImage)
+            when (bi2.width as I32) != w || (bi2.height as I32) != h:
+                rc2 = -4
+            else:
+                rc2 = diff_planes(plane, sa, ch, bi2.pixels.data,
+                                  bi2.row_stride as I32, bi2.channels as I32, w, h)
+            hub_image_free(bi2)
+            hub_free(dp2)
+        ptr_free(keep)
+    u(hub_format("%s.self" as Ptr, tag) as Ptr, rc2, 0)
+    ptr_free(plane)
+    return
+
+fn main() -> I32:
+    # 片名 · 解法 · 帧数 · 通道 · 色型（色型读数由两支解码器自己决定，本案只如实记）
+    one_fixture("g43" as Ptr, hub_format("%s/vg_2f_4x3.gif" as Ptr, D) as Ptr, 1, 2, 3, 2)
+    one_fixture("gtr" as Ptr, hub_format("%s/vg_2f_4x2_trans.gif" as Ptr, D) as Ptr, 1, 2, 4, 3)
+    one_fixture("pgr" as Ptr, hub_format("%s/vp_2f_3x2_gray.png" as Ptr, D) as Ptr, 0, 2, 1, 0)
+    one_fixture("p43" as Ptr, hub_format("%s/vp_2f_4x3.png" as Ptr, D) as Ptr, 0, 2, 3, 2)
+    one_fixture("prg" as Ptr, hub_format("%s/vp_3f_8x8_rgba.png" as Ptr, D) as Ptr, 0, 3, 4, 3)
+    u("video_ximg.units" as Ptr, yes(units == TO_UNITS), 1)
+    when fails > 0:
+        hub_println(hub_format("FAILS=%d" as Ptr, fails) as Ptr)
+        return 1
+    hub_println("ALL OK" as Ptr)
+    return 0

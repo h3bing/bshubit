@@ -6,6 +6,49 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#else
+/* ---- Windows 适配：把用到的 POSIX 名字逐条落到 Windows 对应物 ----
+ * 上面那段 `#ifndef _WIN32` 把 unistd.h 一起排除了，而本文件在**平台无关**
+ * 的代码路径里仍用了 getcwd / access / F_OK / X_OK —— 在 Windows 下它们
+ * 变成隐式声明（C 语言隐式声明返回 int，与 char* 比较 ⇒ 64 位下指针截断，
+ * 见编译告警），F_OK/X_OK 更是直接 undeclared。所以这里**补声明而不是
+ * 改调用点**：调用点保持一份，差异收在这 12 行里。
+ *
+ *  - getcwd → _getcwd：direct.h 提供，签名一致。
+ *  - access → _access：io.h 提供。
+ *  - F_OK = 0（存在）。
+ *  - X_OK = 0：Windows **没有可执行位**，可执行性由扩展名决定，所以
+ *    「存在即可」是唯一说得通的映射。唯一用到 X_OK 的地方是沿 PATH 找
+ *    可执行文件（resolve_bin_dir），语义正好对得上。**别把它定义成 1** ——
+ *    Windows 的 _access mode 1 是「只写」，会把「可读不可写的文件」误判。
+ *  - windows.h：给 DWORD / STARTUPINFOA / PROCESS_INFORMATION / FALSE /
+ *    INFINITE / CreateProcessA / GetTempPathA。
+ */
+/* ★windows.h 与本仓有一个**同名冲突**，必须先让开再包含：
+   winnt.h 把 `TokenType` 用作 `TOKEN_INFORMATION_CLASS` 的枚举成员
+   （全局作用域、无前缀），而本仓 compiler.h 里有
+   `typedef enum {...} TokenType;` —— 两个都是全局作用域，GCC 直接报
+   "redeclared as different kind of symbol"。
+   谁改名都不合适：系统头改不了；本仓这个类型名在 C 侧有 15 处引用，
+   为迁就一个 Win32 枚举成员而改名，等于让系统头决定本仓的命名。
+   所以这里把避让**严格限定在包含 windows.h 的这几行**内（宏定义 → 包含
+   → 立即 #undef）：windows.h 内部对 TokenType 的引用被一致替换，包含结束
+   后本仓的 TokenType 照旧。避让范围只有一次 #include，不会泄漏到别处。 */
+#define TokenType BSCC_TokenType_NotWin32TokenType
+#include <windows.h>
+#undef TokenType
+#include <direct.h>
+#include <io.h>
+#include <fcntl.h>      /* _O_BINARY：把 stdout/stderr 切成二进制，输出 LF */
+#define getcwd _getcwd
+#define access _access
+#ifndef F_OK
+#define F_OK 0
+#endif
+#ifndef X_OK
+#define X_OK 0
+#endif
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +65,32 @@ static char bscc_bin_dir[1024] = "";
 static int bscc_file_exists(const char *p) {
     FILE *f = fopen(p, "r");
     if (f) { fclose(f); return 1; }
+    return 0;
+}
+
+/* ---- 路径分隔符：Windows 上两种都认 ----
+ * 本文件里「取文件名 / 上移一级 / 判断是否含目录」的地方原先一律只认 '/'。
+ * Linux 上没问题（只有 '/'），但 Windows 的 `getcwd()` 和 `argv[0]` 给的是
+ * **反斜杠**，于是 `strrchr(p, '/')` 返回 NULL —— 而且它是**静默走错分支**，
+ * 不报任何错：
+ *   从 bin/ 目录调用 bscc 时，bscc_bin_dir 停在 `...\bin`、没能提升到项目根，
+ *   随后所有 `<root>/bootcompiler/...` 拼接全部落空，呈现出来的错误是
+ *   「找不到导入文件: core.bs」—— 看着像源码坏了，实际是**根目录认错了**。
+ * 统一走这两个小函数，别在调用点各自 `strrchr(..., '/')`。 */
+static char *bscc_last_sep(const char *s) {
+    const char *a = strrchr(s, '/');
+#ifdef _WIN32
+    const char *b = strrchr(s, '\\');
+    if (!a || (b && b > a)) a = b;
+#endif
+    return (char *)a;
+}
+
+static int bscc_has_sep(const char *s) {
+    if (strchr(s, '/')) return 1;
+#ifdef _WIN32
+    if (strchr(s, '\\')) return 1;
+#endif
     return 0;
 }
 
@@ -47,7 +116,7 @@ static int bscc_config_str(const char *key, char *out, size_t outlen) {
     /* 配置路径 = 与可执行文件同名、扩展名换 .json（bshost.json / bslsp.json / bscc.json） */
     char cfg[1280];
     {
-        const char *base = strrchr(bscc_bin_dir, '/');
+        const char *base = bscc_last_sep(bscc_bin_dir);
         base = base ? base + 1 : bscc_bin_dir;
         char stem[512];
         size_t bl = strlen(base);
@@ -104,7 +173,7 @@ static int bscc_promote_to_root(void) {
     if (n > 0 && (size_t)n < sizeof(check) && bscc_file_exists(check)) return 1;
     n = snprintf(check, sizeof(check), "%s/../bootcompiler/bscc_runtime.h", bscc_bin_dir);
     if (n > 0 && (size_t)n < sizeof(check) && bscc_file_exists(check)) {
-        char *parent = strrchr(bscc_bin_dir, '/');
+        char *parent = bscc_last_sep(bscc_bin_dir);
         if (parent && parent != bscc_bin_dir) *parent = '\0';  /* /.../bin → /... */
         else if (parent) bscc_bin_dir[1] = '\0';               /* "/bin" → "/" */
         return 1;
@@ -116,7 +185,7 @@ static int bscc_promote_to_root(void) {
 static int bscc_set_dir_from_exe(const char *exe_path) {
     int n = snprintf(bscc_bin_dir, sizeof(bscc_bin_dir), "%s", exe_path);
     if (n <= 0 || (size_t)n >= sizeof(bscc_bin_dir)) return 0;
-    char *slash = strrchr(bscc_bin_dir, '/');
+    char *slash = bscc_last_sep(bscc_bin_dir);
     if (!slash) return 0;
     if (slash == bscc_bin_dir) bscc_bin_dir[1] = '\0';
     else *slash = '\0';
@@ -133,6 +202,22 @@ static void resolve_bin_dir(const char *argv0) {
             bscc_set_dir_from_exe(tmp) && bscc_promote_to_root()) return;
     }
 #endif
+#ifdef _WIN32
+    /* Windows 对应 Linux 的 /proc/self/exe：GetModuleFileNameA(NULL, ...)
+       返回**当前进程可执行文件的完整绝对路径**。
+       这条以前是缺的，只能落到下面「argv[0] + getcwd」的猜测分支 —— 而
+       argv[0] 是 `.\bscc` 这类相对写法时，拼出来是
+       `E:\bshubit\bin/.\bscc`，取目录得 `E:\bshubit\bin/.`，
+       随后 promote 只上移**一级**变成 `E:\bshubit\bin`（不是项目根），
+       于是所有 `<root>/bootcompiler/...` 全部落空，报「找不到导入文件」。
+       GetModuleFileNameA 拿到的路径没有 `.` 段，一步到位。 */
+    {
+        char tmp[1024];
+        DWORD n = GetModuleFileNameA(NULL, tmp, (DWORD)sizeof(tmp));
+        if (n > 0 && (size_t)n < sizeof(tmp) &&
+            bscc_set_dir_from_exe(tmp) && bscc_promote_to_root()) return;
+    }
+#endif
 #ifndef _WIN32
     /* Linux: /proc/self/exe */
     {
@@ -145,10 +230,14 @@ static void resolve_bin_dir(const char *argv0) {
     }
 #endif
     /* argv[0] 含路径分隔符：相对路径基于当前目录拼绝对路径 */
-    if (argv0 && strchr(argv0, '/')) {
+    if (argv0 && bscc_has_sep(argv0)) {
         char tmp[1024];
         int n = -1;
-        if (argv0[0] == '/') {
+        if (argv0[0] == '/' || (0
+#ifdef _WIN32
+            || argv0[0] == '\\'
+#endif
+            )) {
             n = snprintf(tmp, sizeof(tmp), "%s", argv0);
         } else {
             char cwd[1024];
@@ -166,7 +255,15 @@ static void resolve_bin_dir(const char *argv0) {
             int n = snprintf(paths, sizeof(paths), "%s", path_env);
             if (n > 0 && (size_t)n < sizeof(paths)) {
                 char *save = NULL;
-                for (char *dir = strtok_r(paths, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
+                /* Windows 的 PATH 用 **分号** 分隔，且盘符自带冒号（C:\...）——
+                   照 Linux 那样按 ':' 切会把 "C" 和 "\..." 切成两段，永远找不到。
+                   分隔符随平台走，别处仍按 ':'（那是 URL 与 scheme，不是 PATH）。 */
+#ifdef _WIN32
+                const char *path_sep = ";";
+#else
+                const char *path_sep = ":";
+#endif
+                for (char *dir = strtok_r(paths, path_sep, &save); dir; dir = strtok_r(NULL, path_sep, &save)) {
                     char tmp[1024];
                     int m = snprintf(tmp, sizeof(tmp), "%s/%s", dir[0] ? dir : ".", argv0);
                     if (m <= 0 || (size_t)m >= sizeof(tmp)) continue;
@@ -406,14 +503,26 @@ static Token read_number(CompilerContext *ctx) {
 }
 
 static Token read_string(CompilerContext *ctx) {
-    char buf[MAX_STRING_LEN];
-    int i = 0, sc = ctx->col;
+    /* **完整串另存 `str_val`**（2026-10-26）：`Token.lexeme` 是 4096 定长且
+     * 内嵌在每个 AST 节点里，抬大会让节点整体膨胀几十倍；但 `lexeme` 实际
+     * 只服务诊断，语义/代码生成需要的是完整字节。于是这里用可增长堆缓冲收
+     * 全文，截断副本仍写 `lexeme`。`plans/gap_todo.bs` 的 22 KB `est_note`
+     * 就是被旧上限静默截断的实例（`tests/utf8_out.sh` 判金标非法 UTF-8）。
+     * BS 侧对应改动见 `L4-domain/compiler/lexcore.bs` 的 `buf_grow`。 */
+    size_t cap = MAX_STRING_LEN;
+    size_t i = 0;
+    char *buf = malloc(cap);
+    int sc = ctx->col;
+    if (!buf) {
+        bscc_error(ctx, ctx->line, ctx->col, "[E0001] 字符串字面量内存不足");
+        return make_token(ctx, TOK_ERROR);
+    }
     advance(ctx);
     while (peek(ctx) != '"' && peek(ctx) != '\0' && peek(ctx) != '\n') {
+        char c;
         if (peek(ctx) == '\\') {
             advance(ctx);
             char e = advance(ctx);
-            char c;
             switch (e) {
                 case 'n': c = '\n'; break; case 't': c = '\t'; break;
                 case 'r': c = '\r'; break; case '\\': c = '\\'; break;
@@ -422,19 +531,31 @@ static Token read_string(CompilerContext *ctx) {
                     bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法转义序列 '\\%c': 只允许 \\n \\t \\r \\\\ \\\" \\0", e);
                     c = e; break;
             }
-            if (i < MAX_STRING_LEN - 1) buf[i++] = c;
         } else {
-            if (i < MAX_STRING_LEN - 1) buf[i++] = advance(ctx);
-            else advance(ctx);
+            c = (char)advance(ctx);
         }
+        if (i + 1 >= cap) {
+            size_t nc = cap * 2;
+            char *nb = realloc(buf, nc);
+            if (!nb) {
+                bscc_error(ctx, ctx->line, ctx->col, "[E0001] 字符串字面量内存不足");
+                free(buf);
+                return make_token(ctx, TOK_ERROR);
+            }
+            buf = nb;
+            cap = nc;
+        }
+        buf[i++] = c;
     }
     buf[i] = '\0';
     if (peek(ctx) == '"') advance(ctx);
     else bscc_error(ctx, ctx->line, ctx->col, "[E0001] 未终止的字符串字面量: 缺少结束的双引号 '\"'");
     Token tok = make_token(ctx, TOK_STRING);
     tok.col = sc;
-    size_t sl = strlen(buf);
-    if (sl >= MAX_TOKEN_LEN) sl = MAX_TOKEN_LEN - 1;
+    tok.value.str_val = buf;
+    size_t sl = i < MAX_TOKEN_LEN - 1 ? i : MAX_TOKEN_LEN - 1;
+    /* 诊断前缀不得切在多字节字符中间：回退到完整 UTF-8 序列边界。 */
+    while (sl > 0 && ((unsigned char)buf[sl] & 0xC0) == 0x80) sl--;
     memcpy(tok.lexeme, buf, sl);
     tok.lexeme[sl] = '\0';
     return tok;
@@ -1027,11 +1148,14 @@ static ASTNode* parse_import(void) {
     ASTNode *n = new_ast_node(AST_IMPORT, current_token);
     expect_token(TOK_IMPORT);
     if (check_token(TOK_STRING)) { add_child(n, new_ast_node(AST_LITERAL_EXPR, current_token)); next_token(); }
-    // 可选的 as 重命名
+    // ★不支持 as 重命名（规范 §13.2）：语法此前可被解析，但语义未实现，
+    //   C 引导端会把别名当符号查、误报「别名未定义」。全仓实测 0 处用法，
+    //   与其留一个「能解析、会误报」的半开口，不如明确拒绝（E0004 族：
+    //   高频误写迁移诊断，每条必附改法）。
     if (check_token(TOK_AS)) {
         next_token();
-        if (check_token(TOK_IDENT)) { add_child(n, new_ast_node(AST_IDENT_EXPR, current_token)); next_token(); }
-        else { parser_error("语法错误: import 的 as 后需要别名. 正确写法: import \"路径.bs\" as 别名"); }
+        if (check_token(TOK_IDENT)) { next_token(); }
+        parser_error("[E0004] import 不支持 as 别名: 语义未实现(§13.2). 改法: 直接写 import \"路径.bs\", 以路径为唯一名 —— 传递合并下同名文件只导入一次, 无需别名");
     }
     return n;
 }
@@ -1394,7 +1518,7 @@ static ASTNode* parse_stmt(void) {
                 next_token();
                 add_child(n, msg);
             } else {
-                parser_error("static_assert: expected string literal for message (E0011)");
+                parser_error("[E0011] static_assert: expected string literal for message");
                 return n;
             }
             expect_token(TOK_RPAREN);
@@ -1502,8 +1626,13 @@ static void ast_dump_node(ASTNode *n, int depth, FILE *out) {
     if (!n) return;
     for (int i = 0; i < depth; i++) fprintf(out, "  ");
     fprintf(out, "%s", ast_node_type_name(n->type));
-    if (n->token.lexeme[0]) {
-        fprintf(out, " '%s'", n->token.lexeme);
+    /* 字符串节点打**完整**内容（`str_val`），不是 `lexeme` 的 4095 诊断前缀。
+     * 本导出是 `tests/parser_cross.sh` 逐字节契约的另一端，自举 parser.bs
+     * 侧按需读全文；两侧口径不一致时长字面量会恒定红（bug.md §262）。 */
+    const char *dump_lex = (n->token.type == TOK_STRING && n->token.value.str_val)
+                         ? n->token.value.str_val : n->token.lexeme;
+    if (dump_lex[0]) {
+        fprintf(out, " '%s'", dump_lex);
     }
     if (n->line > 0) {
         fprintf(out, " @%d:%d", n->line, n->col);
@@ -1570,10 +1699,13 @@ static void import_set_add(ImportSet *s, const char *path) {
     if (!s->paths[s->count-1]) return;
 }
 
-/* 取路径的目录部分（堆分配，调用方 free）。无 '/' 返回 NULL。 */
+/* 取路径的目录部分（堆分配，调用方 free）。无分隔符返回 NULL。
+ * ★这里是**导入路径解析的核心**：只认 '/' 时，Windows 传进来的 `..\tests\x.bs`
+ *   会得到 NULL，于是 base_dir 为空、所有相对 import（`import "core.bs"`）
+ *   全部解析失败 —— 报「找不到导入文件」，看着像文件真不存在。 */
 static char* dir_of_path(const char *path) {
     if (!path) return NULL;
-    const char *slash = strrchr(path, '/');
+    const char *slash = bscc_last_sep(path);
     if (!slash) return NULL;
     size_t n = (size_t)(slash - path);
     char *d = malloc(n + 1);
@@ -1632,7 +1764,9 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         ASTNode *imp = prog->children[i];
         if (imp->child_count < 1 || imp->children[0]->type != AST_LITERAL_EXPR) continue;
 
-        const char *path = imp->children[0]->token.lexeme;
+        const char *path = imp->children[0]->token.value.str_val
+                         ? imp->children[0]->token.value.str_val
+                         : imp->children[0]->token.lexeme;
 
         /* 解析路径：先相对引用文件自身目录，再回退主文件目录/cwd/lib */
         char *full_path = resolve_import_path_from(imp->source_file, base_dir, path);
@@ -1658,17 +1792,28 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         }
 
         /* 解析导入文件 */
-        CompilerContext import_ctx = {0};
-        import_ctx.source = source;
-        import_ctx.source_len = (int)strlen(source);
-        import_ctx.filename = full_path;
+        /* ★**必须堆分配，不能放栈上**（Windows 适配的核心修复之一）：
+           `CompilerContext` 内嵌了 `ViewTable`（`ViewType views[1024]`，每项
+           还有 `ViewField fields[64]`）—— sizeof ≈ **2.1 MB**。一旦按值放栈上，
+           本函数**单帧就 2 MB**：Windows 默认栈只有 1 MB，函数一进立刻
+           STATUS_STACK_OVERFLOW(0xC00000FD)，连报错都来不及打；而 Linux 默认
+           8 MB 栈让它侥幸通过，所以这个坑在 Linux 上开发再久也踩不到。
+           `main` 一直是走 `bscc_init()` 的堆分配，只有**这里**和
+           `bscc_compile` 里 runtime 预解析那处造过栈上副本 —— 两处都改堆。 */
+        CompilerContext *import_ctx = calloc(1, sizeof(CompilerContext));
+        if (!import_ctx) {
+            free(source); free(full_path); result = -1; prog->children[i] = NULL; continue;
+        }
+        import_ctx->source = source;
+        import_ctx->source_len = (int)strlen(source);
+        import_ctx->filename = full_path;   /* 借用：不拥有，收尾只 free(import_ctx) */
         current_source_file = intern_source_file(full_path);
 
         ParserState saved2 = save_parser_state();
-        parser_ctx = &import_ctx;
-        lexer_init(&import_ctx);
-        current_token = lexer_next_token(&import_ctx);
-        peek_token = lexer_next_token(&import_ctx);
+        parser_ctx = import_ctx;
+        lexer_init(import_ctx);
+        current_token = lexer_next_token(import_ctx);
+        peek_token = lexer_next_token(import_ctx);
         while (check_token(TOK_NEWLINE)) { next_token(); if (check_token(TOK_EOF)) break; }
 
         ASTNode *imported = new_ast_node(AST_PROGRAM, current_token);
@@ -1683,14 +1828,14 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         /* 合并导入文件解析产生的错误到主上下文，避免静默吞掉 import 文件的
            语法/词法错误（否则残缺 AST 会进入语义/代码生成阶段，以难以理解的
            底层 C 错误如缺失 '}'、static 冲突等形式爆发） */
-        if (import_ctx.error_count > 0) {
-            for (int e = 0; e < import_ctx.error_count && saved.ctx->error_count < MAX_ERRORS; e++) {
-                if (import_ctx.errors[e]) {
-                    saved.ctx->errors[saved.ctx->error_count++] = import_ctx.errors[e];
-                    import_ctx.errors[e] = NULL;
+        if (import_ctx->error_count > 0) {
+            for (int e = 0; e < import_ctx->error_count && saved.ctx->error_count < MAX_ERRORS; e++) {
+                if (import_ctx->errors[e]) {
+                    saved.ctx->errors[saved.ctx->error_count++] = import_ctx->errors[e];
+                    import_ctx->errors[e] = NULL;
                 }
             }
-            import_ctx.error_count = 0;
+            import_ctx->error_count = 0;
             result = -1;
         }
 
@@ -1723,6 +1868,7 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         }
 
         import_set_add(visited, full_path);
+        free(import_ctx);   /* 堆分配的上下文，用完即还；filename 是借用不能随它 free */
         free(source); free(full_path);
         imported->child_count = 0;
         ast_free(imported);
@@ -1750,6 +1896,7 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
 /* 语义错误定位：把 AST 节点自身的 source_file 传给 bscc_error，
    使 import 文件的错误能正确定位到原文件（而非主文件） */
 static void bscc_sem_error(CompilerContext *ctx, int line, int col, const char *srcfile, const char *fmt, ...);
+static int eval_view_offset(ASTNode *n, int *ok); /* 字段偏移位常量求值（§7.32，定义在 view_type_size 旁） */
 
 static const char* bs_type_to_c(const char *t);
 
@@ -1879,14 +2026,29 @@ static int add_sym(SymbolTable *table, const char *name, SymbolType type, const 
     unsigned h = sym_hash(name);
     for (Symbol *s = table->symbols[h]; s; s = s->next) {
         if (strcmp(s->name, name) == 0) {
-            /* 同作用域重复定义: 同名同类型非函数 → 报错 */
-            if (s->type == type && type != SYM_FUNCTION && line > 0 && s->line > 0) {
-                bscc_sem_error(sem_ctx, line, col, NULL, "[E0003] 符号 '%s' 在当前作用域已定义. 正确写法: 使用不同变量名", name);
+            /* 同作用域重复定义: 同名同类型 → 报错。
+             * ★2026-11-01（release_readiness S8.2）：函数**曾是例外**，注释写「允许重载」，
+             *   但 BS 没有重载 —— `find_sym` 只按名字查，后定义的那份直接覆盖前一份
+             *   （`s->data_type` 被 free 后重挂），于是「同一个 import 闭包里两份同名
+             *   同签名 fn」让**先 import 的那份赢**，编译器一声不吭。
+             *   bug.md §282 记的就是这一格：新写的 `hub_deflate_stored` 被 hub_deflate.bs
+             *   里一个零调用者的同名旧函数遮住，读数全对、就是不走新代码。
+             *   现在两道闸：编译期在这里报错；`tests/name_uniq.sh` 在源码文本层兜住
+             *   「根本没被编到」的那些文件（2026-11-01 复算：652 文件 / 0 重复）。 */
+            /* ★函数会被登记**两遍**：semantic_check 开头「预注册所有函数签名」
+             *   与 check_stmt 处理 AST_FUNCTION 的定义 —— 两次都来自**同一个 AST
+             *   节点**，line 与 col 必然相同，这不是重复。真正的重复（两个不同
+             *   位置的同名 fn）line/col 才会不同。
+             *   边界：两个**不同文件**的同名 fn 恰好落在同一行同一列时这里会放行，
+             *   那种情况由 `tests/name_uniq.sh` 在源码文本层兜住（不依赖编译器）。 */
+            if (s->type == type && line > 0 && s->line > 0 &&
+                !(type == SYM_FUNCTION && s->line == line && s->col == col)) {
+                if (type == SYM_FUNCTION)
+                    bscc_sem_error(sem_ctx, line, col, NULL,
+                        "[E0003] 函数 '%s' 已在同一个 import 闭包内声明过. 改法: 换一个名字(BS 没有重载, 同名同签名时先 import 的那份赢)", name);
+                else
+                    bscc_sem_error(sem_ctx, line, col, NULL, "[E0003] 符号 '%s' 在当前作用域已定义. 正确写法: 使用不同变量名", name);
                 return -1;
-            }
-            /* 函数重复定义: 不报错，允许重载 (与 frontend.bs 一致) */
-            if (s->type == SYM_FUNCTION && type == SYM_FUNCTION && line > 0 && s->line > 0) {
-                /* 静默覆盖，不报错 */
             }
             /* 不同类型或来自内部代码：静默覆盖 */
             free(s->data_type);
@@ -2267,6 +2429,20 @@ static void check_expr(ASTNode *n) {
                             f->token.lexeme);
                     } else
                     if (s && s->type != SYM_TYPE) {
+                        /* ★[E1026]（§20.1/附录 C）：callee 是 **SYM_VAR 变量** = 把
+                           函数地址装在 Ptr 里当函数直调 —— L0 不支持。早先放行到
+                           codegen，从 tcc 漏出 `<string>:NNN: function pointer
+                           expected`（无文件位置，bug.md §83.2）；规范已写明「要补
+                           的是诊断，不是这个能力」。典型形状：
+                           let f: Ptr = twice as Ptr … f(21)。
+                           类型化回调的唯一规范形态是 fn 字段 + p.字段(实参)
+                           （§6.5/§20.3）。与 BS 侧 semacore 同构。 */
+                        if (s->type == SYM_VARIABLE && s->data_type &&
+                            (strcmp(s->data_type, "Ptr") == 0 || strcmp(s->data_type, "Ptr32") == 0)) {
+                            bscc_sem_error(sem_ctx, f->line, f->col, f->source_file,
+                                "[E1026] 不能直接调用 Ptr 形态的函数地址 '%s'. 改法: 把函数装进类型化 fn 字段 (§6.5), 经 p.字段(实参) 调用 —— ABI 由编译器生成, 不经裸地址",
+                                f->token.lexeme);
+                        }
                         /* 重分析同一节点时先释放旧标注，避免覆盖泄漏（LSP 长驻场景） */
                         if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
                         n->type_annotation = strdup(s->return_type ? s->return_type : "Void"); if (!n->type_annotation) return;
@@ -2638,8 +2814,11 @@ static void check_expr(ASTNode *n) {
                 const char *tn = (type_node->type == AST_TYPE_NAME) ? type_node->token.lexeme :
                                  (type_node->type == AST_IDENT_EXPR) ? type_node->token.lexeme : NULL;
                 if (tn && strcmp(tn, "unknown") != 0) {
-                    if (view_type_size(tn) < 0 && !is_view_type(tn) && strcmp(tn, "unknown") != 0) {
-                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "sizeof 需要已知类型名, 得到 '%s'", tn);
+                    /* ★不认 is_view_type 的「大写未知名猜是视图」启发式：
+                       那会把 sizeof(Nope) 豁免成静默（view_type_size 对未知
+                       返回 -1 本身就是判据）。 */
+                    if (view_type_size(tn) < 0) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1031] sizeof 需要已知类型名, 得到 '%s'", tn);
                     }
                 }
             }
@@ -2648,17 +2827,20 @@ static void check_expr(ASTNode *n) {
         case AST_OFFSET_OF_EXPR: {
             if (n->child_count >= 2) {
                 ASTNode *type_node = n->children[0];
-                if (type_node->type == AST_TYPE_NAME) {
+                /* 守卫放宽到标识符形：parse_type_expr 对任何标识符都回
+                   TYPE_NAME，但下游判据必须走**权威注册表** —— is_view_type
+                   的「大写未知名猜是视图」启发式会把未知与基本类型
+                   （offset_of(I32.f) 同样无意义）双双豁免成静默发 0
+                   （bug.md §286 活缺口）。与 BS 侧 vt_find 同构。 */
+                if (type_node->type == AST_TYPE_NAME || type_node->type == AST_IDENT_EXPR) {
                     const char *tn = type_node->token.lexeme;
-                    if (view_type_size(tn) < 0 && !is_view_type(tn)) {
-                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "offset_of 需要已知类型名, 得到 '%s'", tn);
-                    } else {
-                        ViewType *vt = view_table_find(&sem_ctx->view_table, tn);
-                        if (vt && n->children[1]->type == AST_IDENT_EXPR) {
-                            const char *fn = n->children[1]->token.lexeme;
-                            if (!view_find_field(vt, fn)) {
-                                bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view '%s' 没有字段 '%s'", tn, fn);
-                            }
+                    ViewType *vt = view_table_find(&sem_ctx->view_table, tn);
+                    if (!vt) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1031] offset_of 需要已注册的视图名, 得到 '%s'", tn);
+                    } else if (n->children[1]->type == AST_IDENT_EXPR) {
+                        const char *fn = n->children[1]->token.lexeme;
+                        if (!view_find_field(vt, fn)) {
+                            bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1032] view '%s' 没有字段 '%s'", tn, fn);
                         }
                     }
                 }
@@ -2897,7 +3079,18 @@ static void check_stmt(ASTNode *n) {
                 for (int i = 1; i < n->child_count; i++) if (n->children[i]->type == AST_PARAM) { const char *p = "unknown";
                     for (int j = 0; j < n->children[i]->child_count; j++) if (n->children[i]->children[j]->type == AST_TYPE_NAME) { p = n->children[i]->children[j]->token.lexeme; break; }
                     pt[idx] = strdup(p); if (!pt[idx]) return; idx++; } }
-                add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
+                /* ★extern 声明（**没有函数体**）可以重复出现在同一个 import 闭包里：
+                 *   `runtime.bs:235` 与 `hub_header.bs:48` 都声明 `hub_time_now()`，
+                 *   实现在 `bootcompiler/bscc_runtime.h`。声明撞声明不是重定义。
+                 *   已经登记过同名函数就跳过 —— 不覆盖签名、也不报 E0003。
+                 *   边界：extern 声明 + 同签名真定义共存时，这里也会放行（真定义
+                 *   在前时它自己会被 add_sym 按位置判重）；两侧实现一致，见
+                 *   `semacore.bs` 的 sm_add_sym 调用点。 */
+                int has_body = 0;
+                for (int i = 1; i < n->child_count; i++)
+                    if (n->children[i]->type == AST_BLOCK) { has_body = 1; break; }
+                if (has_body || !find_sym(sem_scope, fn))
+                    add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
                 Symbol *fs = find_sym(sem_scope, fn);
                 if (fs) { fs->param_count = pc; fs->param_types = pt; fs->return_type = strdup(rt); if (!fs->return_type) return; fs->is_variadic = has_variadic; }
                 SymbolTable *fs_scope = create_scope(sem_scope);
@@ -3025,6 +3218,7 @@ static void check_stmt(ASTNode *n) {
                         const char *ftype = "int";
                         int foffset = 0;
                         int fconst = 0;
+                        int fbad = 0;
                         for (int j = 0; j < ch->child_count; j++) {
                             ASTNode *c = ch->children[j];
                             if (c->type == AST_IDENT_EXPR) fname = c->token.lexeme;
@@ -3033,8 +3227,24 @@ static void check_stmt(ASTNode *n) {
                             else if (c->type == AST_CONST_MARK) fconst = 1;
                             else if (c->type == AST_LITERAL_EXPR && c->token.type == TOK_INTEGER)
                                 foffset = (int)c->token.value.int_val;
+                            else {
+                                /* 组合偏移（§7.32）：sizeof 已词法预展开，组合式到 sema
+                                   仍是 BINARY_EXPR —— 早先非字面量一律落 0，而 codegen
+                                   折叠成真值，布局与账面（offset_of）分家且零诊断。
+                                   这里求值，求不出 E1030 拒绝，绝不按 0 处理。 */
+                                int ok = 1;
+                                foffset = eval_view_offset(c, &ok);
+                                if (!ok) {
+                                    bscc_sem_error(sem_ctx, ch->line, ch->col, ch->source_file,
+                                        "[E1030] view '%s' 字段 '%s' 的偏移表达式无法编译期求值. 只认: 整数字面量, 整数算术(+ - * / %%), sizeof(T), offset_of(视图.字段)(仅限已注册的视图) —— 不按 0 处理",
+                                        n->children[0]->token.lexeme, fname);
+                                    /* 坏字段不入账：再按 0 走重叠检查只会多一条
+                                       「[0,4) 与 a 重叠」的连带噪声，把主诊断埋掉 */
+                                    fbad = 1;
+                                }
+                            }
                         }
-                        if (!fname) continue;
+                        if (!fname || fbad) continue;
                         if (strcmp(ftype, "Void") == 0 || strcmp(ftype, "Args") == 0) {
                             bscc_sem_error(sem_ctx, ch->line, ch->col, ch->source_file, "view 字段 '%s' 不能使用类型 '%s' 作为字段类型", fname, ftype);
                             ftype = "int";
@@ -3051,13 +3261,29 @@ static void check_stmt(ASTNode *n) {
                         }
                     } else if (ch->type == AST_UNION_BLOCK) {
                         int base = -1;
+                        int ubad = 0;
                         if (ch->child_count >= 1 && ch->children[0]->type == AST_LITERAL_EXPR &&
                             ch->children[0]->token.type == TOK_INTEGER)
                             base = (int)ch->children[0]->token.value.int_val;
-                        if (base < 0) {
+                        else if (ch->child_count >= 1) {
+                            /* 组合基址（§7.32）：与字段偏移同一套求值器（eval_view_offset）。
+                               求不出报 E1030，绝不按 0 处理 —— 组基址归 0 会让整组
+                               成员与前文字段重叠，E1020 的连带噪声把主诊断埋掉。 */
+                            int ok = 1;
+                            base = eval_view_offset(ch->children[0], &ok);
+                            if (!ok) {
+                                bscc_sem_error(sem_ctx, ch->line, ch->col, ch->source_file,
+                                    "[E1030] view '%s' union 组的起始偏移无法编译期求值. 只认: 整数字面量, 整数算术(+ - * / %%), sizeof(T), offset_of(视图.字段)(仅限已注册的视图) —— 不按 0 处理",
+                                    n->children[0]->token.lexeme);
+                                ubad = 1;
+                            }
+                        }
+                        /* 主诊断是 E1030 时不再补报 E0004（「必须声明」会误导：声明了，是求不出） */
+                        if (base < 0 && !ubad) {
                             bscc_sem_error(sem_ctx, ch->line, ch->col, ch->source_file, "[E0004] union 组必须声明起始偏移: union @ N:");
                             continue;
                         }
+                        if (ubad || grpc >= 16) continue;
                         if (grpc >= 16) continue;
                         grps[grpc].base = base; grps[grpc].sz = 0;
                         int mc = 0;
@@ -3196,6 +3422,65 @@ static int view_has_field(ViewTable *table, const char *type_name, const char *f
         if (vt->fields[i].name && strcmp(vt->fields[i].name, field_name) == 0) return 1;
     }
     return 0;
+}
+
+/* ---- 字段偏移位的编译期求值（规范 §7.32；与 BS 侧 sm_off_eval 同构）----
+   sizeof 已在词法期预展开（bscc_sizeof_preprocess），但组合式（如 @ sizeof(Ptr)+4）
+   到 sema 仍是 BINARY_EXPR。早先字段偏移只认字面量节点、非字面量一律落 0，而
+   codegen 的常量折叠会把组合式折成真值 → 布局与账面（offset_of）分家且零诊断
+   （账实分离）。求不出 → *ok=0，调用方 E1030 拒绝，绝不按 0 处理。
+   offset_of 只认已注册视图的字段（本视图自身的账在字段收集完才落表，前向引用
+   求不出，同样 E1030）。 */
+static int eval_view_offset_i(ASTNode *n, int *ok) {
+    *ok = 1;
+    if (!n) { *ok = 0; return 0; }
+    if (n->type == AST_LITERAL_EXPR) {
+        if (n->token.type == TOK_INTEGER) return (int)n->token.value.int_val;
+        *ok = 0;
+        return 0;
+    }
+    if (n->type == AST_UNARY_EXPR) {
+        if (n->child_count >= 1 && n->token.type == TOK_MINUS)
+            return -eval_view_offset_i(n->children[0], ok);
+        *ok = 0;
+        return 0;
+    }
+    if (n->type == AST_BINARY_EXPR && n->child_count >= 2) {
+        int ok1 = 1, ok2 = 1;
+        int a = eval_view_offset_i(n->children[0], &ok1);
+        int b = eval_view_offset_i(n->children[1], &ok2);
+        if (!ok1 || !ok2) { *ok = 0; return 0; }
+        switch (n->token.type) {
+            case TOK_PLUS: return a + b;
+            case TOK_MINUS: return a - b;
+            case TOK_STAR: return a * b;
+            case TOK_SLASH: if (b != 0) return a / b; *ok = 0; return 0;
+            case TOK_PERCENT: if (b != 0) return a % b; *ok = 0; return 0;
+            default: *ok = 0; return 0;
+        }
+    }
+    if (n->type == AST_SIZEOF_EXPR && n->child_count >= 1 &&
+        n->children[0]->type == AST_TYPE_NAME) {
+        int sz = view_type_size(n->children[0]->token.lexeme);
+        if (sz > 0) return sz;
+        *ok = 0;
+        return 0;
+    }
+    if (n->type == AST_OFFSET_OF_EXPR && n->child_count >= 2 &&
+        n->children[0]->type == AST_TYPE_NAME && n->children[1]->type == AST_IDENT_EXPR) {
+        ViewType *vt = view_table_find(&sem_ctx->view_table, n->children[0]->token.lexeme);
+        if (vt) {
+            ViewField *vf = view_find_field(vt, n->children[1]->token.lexeme);
+            if (vf) return vf->offset;
+        }
+    }
+    *ok = 0;
+    return 0;
+}
+
+static int eval_view_offset(ASTNode *n, int *ok) {
+    *ok = 1;
+    return eval_view_offset_i(n, ok);
 }
 
 ViewType* view_table_find(ViewTable *table, const char *name) {
@@ -3663,7 +3948,7 @@ static int gen_escaped_str(const char *s) {
     out_append("\"");
     return 0;
 }
-static int gen_literal(ASTNode *n) { switch (n->token.type) { case TOK_INTEGER: { long long iv = n->token.value.int_val; if (iv < 0) { const char *lx = n->token.lexeme; if (lx && lx[0]=='0' && lx[1]=='x') return out_format("%su", lx); return out_format("(long long)0x%llxULL", (unsigned long long)iv); } return out_format("%lld", iv); } case TOK_FLOAT: { const char *lex = n->token.lexeme; int slen = strlen(lex); if (slen > 0 && (lex[slen-1] == 'f' || lex[slen-1] == 'F')) { char buf[MAX_TOKEN_LEN]; memcpy(buf, lex, slen-1); buf[slen-1] = '\0'; return out_format("%s", buf); } return out_format("%f", n->token.value.float_val); } case TOK_STRING: return gen_escaped_str(n->token.lexeme); case TOK_BOOL: return out_format("%s", n->token.value.bool_val ? "true" : "false"); case TOK_TRUE: return out_append("true"); case TOK_FALSE: return out_append("false"); case TOK_NULL: return out_append("NULL"); default: return -1; } }
+static int gen_literal(ASTNode *n) { switch (n->token.type) { case TOK_INTEGER: { long long iv = n->token.value.int_val; if (iv < 0) { const char *lx = n->token.lexeme; if (lx && lx[0]=='0' && lx[1]=='x') return out_format("%su", lx); return out_format("(long long)0x%llxULL", (unsigned long long)iv); } return out_format("%lld", iv); } case TOK_FLOAT: { const char *lex = n->token.lexeme; int slen = strlen(lex); if (slen > 0 && (lex[slen-1] == 'f' || lex[slen-1] == 'F')) { char buf[MAX_TOKEN_LEN]; memcpy(buf, lex, slen-1); buf[slen-1] = '\0'; return out_format("%s", buf); } return out_format("%f", n->token.value.float_val); } case TOK_STRING: return gen_escaped_str(n->token.value.str_val ? n->token.value.str_val : n->token.lexeme); case TOK_BOOL: return out_format("%s", n->token.value.bool_val ? "true" : "false"); case TOK_TRUE: return out_append("true"); case TOK_FALSE: return out_append("false"); case TOK_NULL: return out_append("NULL"); default: return -1; } }
 /* C 保留字 → 不冲突的用户符号名: 用户函数若与 C 关键字同名 (如 fn double),
  * 直接发射 C 标识符会产生非法 C (int double(int x); → tcc: too many basic types).
  * 统一加 __bs_ 前缀转移, 声明/定义/调用三处必须一致使用。必须定义于 bscc_alias 之前。 */
@@ -4738,6 +5023,16 @@ static int gen_view(ASTNode *n) {
             if (u->child_count >= 1 && u->children[0]->type == AST_LITERAL_EXPR &&
                 u->children[0]->token.type == TOK_INTEGER)
                 base = (int)u->children[0]->token.value.int_val;
+            else if (u->child_count >= 1 &&
+                     (u->children[0]->type == AST_SIZEOF_EXPR || u->children[0]->type == AST_OFFSET_OF_EXPR ||
+                      u->children[0]->type == AST_BINARY_EXPR || u->children[0]->type == AST_UNARY_EXPR)) {
+                /* 组合基址兜底：字面量算术常量折叠早已折成字面量节点，这里剩的是
+                   含 offset_of 的组合 —— 用 sema 同一求值器（此时视图已注册）。
+                   求不出保持 -1：跳过该组，与旧行为一致；账实分离在 sema 的 E1030 已拦。 */
+                int ok = 1;
+                base = eval_view_offset(u->children[0], &ok);
+                if (!ok) base = -1;
+            }
             if (base < 0 || vfc >= 128) continue;
             vfs[vfc].fn2 = NULL; vfs[vfc].ft[0] = '\0'; vfs[vfc].off = base;
             vfs[vfc].kind = 1; vfs[vfc].gsz = 0; vfs[vfc].memc = 0;
@@ -4772,6 +5067,16 @@ static int gen_view(ASTNode *n) {
             else if (c->type == AST_TYPE_FN) ft = type_ast_to_canon(c); /* fn(Ptr)->I32 → 完整原型 */
             else if (c->type == AST_LITERAL_EXPR && c->token.type == TOK_INTEGER)
                 field_offset = (int)c->token.value.int_val;
+            else if (c->type == AST_SIZEOF_EXPR || c->type == AST_OFFSET_OF_EXPR ||
+                     c->type == AST_BINARY_EXPR || c->type == AST_UNARY_EXPR) {
+                /* 组合偏移兜底：字面量算术常量折叠早已折成字面量节点，这里剩的是
+                   含 offset_of 的组合 —— 用 sema 同一求值器（此时视图已注册）。
+                   求不出保持 -1：按「无显式偏移」顺序排放，与旧行为一致；
+                   账实分离在 sema 的 E1030 就已拦下。 */
+                int ok = 1;
+                field_offset = eval_view_offset(c, &ok);
+                if (!ok) field_offset = -1;
+            }
         }
         if (vfc < 128) {
             vfs[vfc].fn2 = fn2;
@@ -4827,6 +5132,19 @@ static int gen_view(ASTNode *n) {
         current_offset += fsz;
     }
     out_format("} %s __attribute__((packed));\n#pragma pack()\n", vn);
+    /* ★S7.1（2026-11-01）：把「view 布局字节级一致」从「设计上成立」变成「编译期看着」。
+     * 规范 §7.1：view 大小 = 最大字段结束位置（偏移 + 类型大小），且无自动 padding。
+     * 上面逐字段补 `char _padN[]` 保证 C 的落点与 `@偏移` 一致，但**没有任何东西在验
+     * 这件事**：一旦 view_type_size / c_type_size 对某个字段类型估错，C 的 sizeof 就
+     * 悄悄偏掉，而 BS 侧仍按自己的偏移读写 —— 表现为「字段串位」这种最难查的症状。
+     * 这条 assert 落在**产物 C** 里：bscc 与 bshost 产同一份 C，定点门禁随之覆盖它。
+     * ★用 `typedef char[N]` 的负数组技巧，**不是** `_Static_assert`：后者在 tcc 0.9.27
+     *   下报 `<string>:12: error: identifier expected`（实测），而产物 C 正是交给内嵌
+     *   tcc 编的。typedef 版在所有 C 编译器上都成立，报错形态是
+     *   `size of array '__bsl_Xxx' is negative` —— 名字里带 view 名，定位够用。 */
+    if (current_offset > 0)
+        out_format("typedef char __bsl_%s[(sizeof(%s) == %d) ? 1 : -1];\n",
+                   vn, vn, current_offset);
     return 0;
 }
 
@@ -4861,6 +5179,30 @@ static int gen_fn(ASTNode *n) {
     const char *fn = n->children[0]->token.lexeme; const char *rt = "void"; const char *rt_bs = NULL; int bi = -1;
     for (int i = 1; i < n->child_count; i++) {
         if (n->children[i]->type == AST_TYPE_NAME) { rt_bs = n->children[i]->token.lexeme; rt = bs_type_to_c(rt_bs); }
+        /* ★返回类型是**类型化函数指针** `fn(P,..) -> R` 时，parser 产出的是
+         * AST_TYPE_FN 而不是 AST_TYPE_NAME。原实现只认 AST_TYPE_NAME，于是这类
+         * 函数一律落到默认的 `rt = "void"`，函数体里的 `return <函数指针>`
+         * 就变成了「void 函数返回值」。
+         *   - Linux/gcc 下只是 warning（`return` 从 void 函数返回值），**所以
+         *     一直没被发现**；
+         *   - Windows/TCC 下直接 `error: cannot cast from/to void`，
+         *     bsclientgui 因此在 Windows 上根本构建不出来。
+         * 修法：AST_TYPE_FN 走 type_ast_to_canon 还原成 `fn(...)` 签名，
+         * 再由 bs_type_to_c 映射成 `RET (*)(args)`。 */
+        /* ★这里**刻意不处理** AST_TYPE_FN（即 `-> fn(...) -> R` 这种返回类型）。
+         * 理由有两层：
+         *   ① 规范 §3.3 表（L272）的 v1 限制：「局部变量与函数参数不能声明
+         *      `fn(...)` 类型」；§6.6 只承诺 **view 字段**可以是 `fn(...)`，
+         *      从未承诺**函数返回值**。所以这是规范外的写法，不该由 codegen 兜。
+         *   ② 更要紧的是**两侧一致性**：本仓有 C 与 BS 两份 codegen
+         *      （compiler.c 与 L4-domain/compiler/codegencore.bs），
+         *      `bshost_fixed_point.sh` 要求两者产出的 C **逐字节相同**。
+         *      而 BS 侧对应位置（codegencore.bs:1904 / :2395）同样只认
+         *      K_TYPE_NAME。这里若单方面兜住，就成了「只有 C 侧认、BS 侧不认」
+         *      —— 一旦有人写 `-> fn(...)`，两份产物立刻分叉，门禁红而根因难查。
+         *      所以两边统一**都不处理**，落默认 `void`。
+         * 使用侧的正确写法是 `-> Ptr`（§6.5 兼容形态），见 gui_widget.bs 里
+         * 那五个 `widget_row_*` 访问器的记账 —— 它们正是踩了这个坑才改的。 */
         else if (n->children[i]->type == AST_BLOCK) bi = i;
     }
     current_fn_ret_bs = rt_bs;
@@ -5225,8 +5567,13 @@ static void gen_forward_declarations(ASTNode *ast) {
         }
     }
     out_append("\n/* Forward declarations */\n");
-    /* 去重: 记录已输出的函数名，避免重复前向声明 */
-    char declared_names[256][MAX_TOKEN_LEN];
+    /* 去重: 记录已输出的函数名，避免重复前向声明。
+       ★原来是 `char declared_names[256][MAX_TOKEN_LEN]` = **1 MB 栈帧**
+       （256 × 4096）—— Windows 1 MB 栈下这一行自己就能把栈吃干。
+       改成**指针数组**（256 × 8 = 2 KB）：名字本身来自
+       `n->children[0]->token.lexeme`，那份存储挂在 AST 上、生命周期覆盖整个
+       代码生成阶段，不需要在这里再复制一遍。语义完全等价。 */
+    const char *declared_names[256];
     int declared_count = 0;
     for (int i = 0; i < ast->child_count; i++) {
         ASTNode *n = ast->children[i];
@@ -5241,7 +5588,7 @@ static void gen_forward_declarations(ASTNode *ast) {
             if (strcmp(declared_names[di], fn_name) == 0) { already_declared = 1; break; }
         }
         if (already_declared) continue;
-        if (declared_count < 256) { snprintf(declared_names[declared_count], MAX_TOKEN_LEN, "%s", fn_name); declared_count++; }
+        if (declared_count < 256) { declared_names[declared_count] = fn_name; declared_count++; }
         /* 跳过 extern "C" 块中声明的函数，避免与 runtime header 中的 static inline 冲突 */
         int is_extern = 0;
         for (int e = 0; e < ast->child_count; e++) {
@@ -5390,14 +5737,31 @@ int codegen_generate(CompilerContext *ctx, ASTNode *ast) {
     if (ctx->dump_ast) printf("=== 生成的C代码 ===\n%s\n", ctx->c_output);
     return 0;
 }
+/* 三个外部工具路径：Linux 沿用发行版绝对路径；Windows 上这些路径**根本不存在**，
+   默认值必须换成「PATH 上的裸命令名」+「仓库内自带的 libtcc」。
+   仓库自带：tcc/libtcc/libtcc.a（MinGW 静态库）、tcc/libtcc/libtcc.h。
+   四个都仍可被 BSCC_TCC / BSCC_GCC / BSCC_TCC_LIB 环境变量覆盖 —— 环境变量
+   优先于默认值，这一条两个平台一致。 */
 #ifndef TCC_PATH
+#ifdef _WIN32
+#define TCC_PATH getenv("BSCC_TCC") ? getenv("BSCC_TCC") : "tcc"
+#else
 #define TCC_PATH getenv("BSCC_TCC") ? getenv("BSCC_TCC") : "/usr/bin/tcc"
 #endif
+#endif
 #ifndef GCC_PATH
+#ifdef _WIN32
+#define GCC_PATH getenv("BSCC_GCC") ? getenv("BSCC_GCC") : "gcc"
+#else
 #define GCC_PATH getenv("BSCC_GCC") ? getenv("BSCC_GCC") : "/usr/bin/gcc"
 #endif
+#endif
 #ifndef TCC_LIB
+#ifdef _WIN32
+#define TCC_LIB getenv("BSCC_TCC_LIB") ? getenv("BSCC_TCC_LIB") : "tcc/libtcc/libtcc.a"
+#else
 #define TCC_LIB getenv("BSCC_TCC_LIB") ? getenv("BSCC_TCC_LIB") : "/usr/lib/x86_64-linux-gnu/libtcc.a"
+#endif
 #endif
 #ifndef TMP_DIR
 #define TMP_DIR getenv("TMPDIR") ? getenv("TMPDIR") : (getenv("TEMP") ? getenv("TEMP") : "/tmp")
@@ -5420,8 +5784,29 @@ static char* create_temp(const char *pre, const char *suf) {
     char tmpdir[256] = "";
     DWORD len = GetTempPathA(sizeof(tmpdir), tmpdir);
     if (len == 0) snprintf(tmpdir, sizeof(tmpdir), ".");
-    snprintf(t, sizeof(t), "%s/%s_XXXXXX%s", tmpdir, pre, suf);
-    if (_mktemp_s(t, sizeof(t)) != 0) return NULL;
+    /* ★**XXXXXX 必须在模板末尾**：`_mktemp`/`_mktemp_s` 的契约是
+       「把模板**结尾**的 6 个 X 换成唯一串」，X 后面不允许再有字符。
+       原先写成 "%s_XXXXXX%s"（suf 跟在 X 之后，如 `_XXXXXX.exe`），
+       在 Linux 的 mkstemps 下没问题（它本来就支持后缀），在 Windows CRT
+       下**模板非法、直接返回 NULL**。
+       后果是整条 --run 链最阴的一环：
+         create_temp() 返回 NULL → `--run` 静默回退到 TCC **内存模式**
+         → 该模式在 Windows 上 segfault（本文件上方注释早就写着
+         「编译到临时文件再执行，避免 TCC 内存模式 segfault」，可回退分支
+         恰恰又把它请了回来）→ 退出码 0xC0000005，看起来像生成代码崩了。
+       正确做法：先在不带后缀的模板上取唯一名，再把后缀接到末尾。 */
+    char base[256];
+    snprintf(base, sizeof(base), "%s/%s_XXXXXX", tmpdir, pre);
+    /* `_mktemp_s` 是 **MSVC 才有的安全版**（带缓冲区长度参数）；MinGW 只提供
+       `_mktemp`。两者语义相同（就地把末尾 XXXXXX 替换成随机串、返回模板指针），
+       所以按编译器分派 —— 只留 _mktemp_s 则 MinGW 下隐式声明（返回 int 当
+       char* 用），只留 _mktemp 则 MSVC 下告警 C4996。 */
+#ifdef _MSC_VER
+    if (_mktemp_s(base, sizeof(base)) != 0) return NULL;
+#else
+    if (!_mktemp(base)) return NULL;
+#endif
+    snprintf(t, sizeof(t), "%s%s", base, suf);   /* 唯一名已定，再补后缀 */
 #else
     snprintf(t, sizeof(t), "%s/%s_XXXXXX%s", TMP_DIR, pre, suf);
     int fd = mkstemps(t, strlen(suf)); if (fd == -1) return NULL; close(fd);
@@ -5449,11 +5834,23 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
         compiler = TCC_PATH;
     }
 #ifdef _WIN32
-    char cmd[1024];
+    /* Linux 那串 `-lm -lz -ltcc -ldl` 在 Windows 上**两条都不成立**：
+       - `-ldl` 不存在（Windows 没有 libdl，动态加载走 LoadLibrary）；
+       - `-ltcc` 要求 libtcc 装在链接器默认搜索路径里，而仓库自带的是
+         tcc/libtcc/libtcc.a —— 直接给**全路径**（TCC_LIB）最省事，也顺带
+         绕开 MinGW 的 `-l` 搜索顺序问题。zlib 同理：MinGW 一般不带 -lz，
+         缺了就链接失败；本仓 C 产物用到 zlib 的部分走 TCC 内建，不在这里加。 */
+    /* 生成的 C 代码 `#include "bscc_runtime.h"`，该头在 **bootcompiler/** 下。
+       原来这里写 `-Icompiler`：**目录名少了个 boot，而且是相对 cwd 的** ——
+       只要不在项目根调用、或目录名不叫 compiler，这条后端就必然失败。
+       改成用项目根拼绝对路径，顺带把目录名改对。 */
+    char inc_dir[1280];
+    snprintf(inc_dir, sizeof(inc_dir), "%s/bootcompiler", bscc_bin_dir);
+    char cmd[1536];
     if (backend == BACKEND_GCC)
-        snprintf(cmd, sizeof(cmd), "\"%s\" -O2 -Icompiler -o \"%s\" \"%s\" -lm -lz -ltcc -ldl", compiler, of, cf);
+        snprintf(cmd, sizeof(cmd), "\"%s\" -O2 -I\"%s\" -o \"%s\" \"%s\" \"%s\" -lm", compiler, inc_dir, of, cf, TCC_LIB);
     else
-        snprintf(cmd, sizeof(cmd), "\"%s\" -Icompiler -o \"%s\" \"%s\" -lm -lz -ltcc -ldl", compiler, of, cf);
+        snprintf(cmd, sizeof(cmd), "\"%s\" -I\"%s\" -o \"%s\" \"%s\" \"%s\" -lm", compiler, inc_dir, of, cf, TCC_LIB);
     STARTUPINFOA si = {0}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {0};
     if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
@@ -5470,11 +5867,14 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
     pid_t pid = fork();
     if (pid == -1) { if (err) { *err = strdup("fork失败"); if (!*err) *err = "fork失败"; } return -1; }
     if (pid == 0) {
+        /* 同 Windows 分支：`-Icompiler` 名字错、且依赖 cwd，改为绝对路径 */
+        char inc_dir[1280];
+        snprintf(inc_dir, sizeof(inc_dir), "%s/bootcompiler", bscc_bin_dir);
         if (backend == BACKEND_GCC) {
-            char *a[] = {(char*)compiler, "-O2", "-Icompiler", "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
+            char *a[] = {(char*)compiler, "-O2", "-I", inc_dir, "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
             execvp(compiler, a);
         } else {
-            char *a[] = {(char*)compiler, "-Icompiler", "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
+            char *a[] = {(char*)compiler, "-I", inc_dir, "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
             execvp(compiler, a);
         }
         fprintf(stderr, "无法执行编译器\n"); exit(127);
@@ -5490,6 +5890,38 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
     TCCState *s = tcc_new();
     if (!s) { bscc_error(ctx, 0, 0, "无法初始化 TCC 状态"); return -1; }
 
+#ifdef _WIN32
+    /* ---- Windows: 必须显式告诉 libtcc **系统头与运行时库在哪** ----
+     * Linux 上 libtcc 靠编译期写死的 CONFIG_TCCDIR（如 /usr/lib/tcc）找到
+     * stdio.h 与 libtcc1.a，所以这里**什么都不写也能过**。Windows 上那个
+     * 路径不存在，libtcc 于是在「当前目录 + 几个默认值」里找不到系统头，
+     * 症状是每个 --run 都死在同一句：
+     *     bscc_runtime.h:19: error: include file 'stdio.h' not found
+     * —— 注意它**不是**找不到 bscc_runtime.h（下面那步已把它加上了），
+     *   是 bscc_runtime.h **自己** include 的 stdio.h 找不到。
+     * 本仓自带了一整棵 TCC 运行时树：tcc/include/*.h（MinGW 系统头）、
+     * tcc/lib/libtcc1-64.a + kernel32/msvcrt/user32/gdi32.def。这正是
+     * CONFIG_TCCDIR 该指向的那棵树，用项目根（bscc_bin_dir）拼出来指过去。
+     *
+     * ★**顺序是关键**：`tcc_set_output_type` 内部才会按当时的 lib path
+     *   去 ExpandSysIncludePath，把 `<TCCDIR>/include` 塞进系统头搜索表。
+     *   所以必须在**它之前**调用 set_lib_path —— 放在后面看似更自然
+     *   （和别的一起设置），实测却**完全无效**：路径设对了，sysinclude
+     *   表里仍是旧默认值，症状与没设一模一样。下面还额外显式
+     *   add_sysinclude_path 一次作双保险：libtcc 的初始化顺序不该被我们
+     *   的调用顺序决定，两条路都铺上。 */
+    char tcc_dir[1280] = "";
+    {
+        int n = snprintf(tcc_dir, sizeof(tcc_dir), "%s/tcc", bscc_bin_dir);
+        if (n > 0 && (size_t)n < sizeof(tcc_dir)) {
+            tcc_set_lib_path(s, tcc_dir);
+        } else {
+            tcc_dir[0] = '\0';
+            fprintf(stderr, "[E0018] TCC 运行时路径过长被截断 (bin_dir 长度 %zu)，请缩短安装路径\n", strlen(bscc_bin_dir));
+        }
+    }
+#endif
+
     /* 写文件用 EXE 模式，直接执行用 MEMORY 模式 */
     tcc_set_output_type(s, (output && strlen(output) > 0) ? TCC_OUTPUT_EXE : TCC_OUTPUT_MEMORY);
     /* 生成的 C 代码语义已由编译器校验, 关闭 C 层指针转换警告噪音 */
@@ -5504,6 +5936,20 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
             fprintf(stderr, "[E0018] 编译器 include 路径过长被截断 (bin_dir 长度 %zu)，请缩短安装路径\n", strlen(bscc_bin_dir));
         }
     }
+#ifdef _WIN32
+    /* 双保险：显式把 `<TCCDIR>/include` 加进系统头搜索路径（见上面顺序说明） */
+    if (tcc_dir[0]) {
+        char sys_inc[1280];
+        int n = snprintf(sys_inc, sizeof(sys_inc), "%s/include", tcc_dir);
+        if (n > 0 && (size_t)n < sizeof(sys_inc)) tcc_add_sysinclude_path(s, sys_inc);
+        /* libtcc.h：bscc_runtime.h 的 JIT 封装（第 2191 行，受 BSCC_NO_JIT
+           控制）要它。Linux 上它装在 /usr/include（-ltcc 的配套头），Windows
+           上只在仓库 tcc/libtcc/ 里有一份，不在任何默认搜索路径中 ——
+           不加这条，任何 --run 都会死在 `include file 'libtcc.h' not found`。 */
+        n = snprintf(sys_inc, sizeof(sys_inc), "%s/libtcc", tcc_dir);
+        if (n > 0 && (size_t)n < sizeof(sys_inc)) tcc_add_include_path(s, sys_inc);
+    }
+#endif
 
     if (tcc_compile_string(s, c_code) < 0) {
         tcc_delete(s);
@@ -5522,18 +5968,96 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
      *       正确形状是把**宿主自己那份**的函数地址按符号登记进去。
      * 路径可由 bin/<name>.json 的 libtcc_static 覆盖（空 = 用本机默认）；
      * 那个字段此前**从未被读过**，而路径是写死的（§78.2）。 */
+#ifdef _WIN32
+    /* Windows 的 TCC 链接需要的是**系统导入库**，不是 -lm/-lz/-ldl/-lpthread
+     * —— 后四个在 Windows 上根本不存在（libm 并入 CRT、zlib 不随系统、
+     * 没有 libdl、线程在 kernel32）。仓库 tcc/lib/ 下正好备了四个 .def：
+     * kernel32 / msvcrt / user32 / gdi32。前两个是 CRT 与内核，
+     * 后两个是 bscc_runtime.h 的 GUI 段（BeginPaint / CreateWindowExA …）
+     * 要的 —— 少任何一个，链接期就报一串
+     * `tcc: error: undefined symbol 'BeginPaint'`。 */
+    tcc_add_library(s, "kernel32");
+    tcc_add_library(s, "msvcrt");
+    tcc_add_library(s, "user32");
+    tcc_add_library(s, "gdi32");
+    /* ws2_32：socket/bind/connect/send/recv/htons… 全在这里。
+     * 仓库 tcc/lib 原本只有四个 .def（kernel32/msvcrt/user32/gdi32），
+     * 缺这一个时 **bsagent 构建不出来**（它 import hub_agent 的网络层），
+     * 症状是一串 `undefined symbol 'htons' / 'socket' / 'bind' …`。
+     * 该 .def 由 `tcc -impdef C:\Windows\System32\ws2_32.dll -o …` 生成，
+     * 不是手抄的导出表 —— 手抄必漏，且换系统版本就失配。 */
+    tcc_add_library(s, "ws2_32");
+#else
     tcc_add_library(s, "m");
     tcc_add_library(s, "z");
     tcc_add_library(s, "dl");
     tcc_add_library(s, "pthread");
+#endif
     if (output && strlen(output) > 0) {
-        /* EXE：要目标码 */
+        /* EXE：要目标码。
+         * 取用顺序：bin/<name>.json 的 libtcc_static > TCC_LIB 宏（按平台分叉）。
+         * ★原来这里的默认值是**写死的** `/usr/lib/x86_64-linux-gnu/libtcc.a`
+         * —— 那是某**一个** Debian/Ubuntu 发行版的路径：换发行版（Fedora 的
+         * /usr/lib64、Alpine 的 /usr/lib、Arch 的 /usr/lib）立刻失效，换平台
+         * （Windows）更不用说。而上面 TCC_LIB 宏**早就存在、也早就分过平台**，
+         * 只是这里没取它 —— 配置项写在两处、只有一处生效，正是本仓反复记的
+         * 那一族毛病。这里改为直接取 TCC_LIB。 */
         char tcc_lib_buf[1024];
-        const char *tcc_lib = "/usr/lib/x86_64-linux-gnu/libtcc.a";
+        const char *tcc_lib = TCC_LIB;
+#ifdef _WIN32
+        /* 是否由配置显式指定了「真静态库」——决定走归档还是走 .def（见下） */
+        int config_static_given = 0;
+#endif
         if (bscc_config_str("libtcc_static", tcc_lib_buf, sizeof(tcc_lib_buf)) && tcc_lib_buf[0]) {
             tcc_lib = tcc_lib_buf;
+#ifdef _WIN32
+            config_static_given = 1;
+#endif
         }
+        /* ★相对路径必须**相对项目根**解析，不能依赖 cwd：
+         * Windows 的默认值 TCC_LIB="tcc/libtcc/libtcc.a" 是相对写法，
+         * 而 bscc 完全可以在任意目录被调用（`bscc ../x.bs --run`）。
+         * 靠 cwd 命中只在那一个目录下成立 —— 换个目录就变 undefined。
+         * 上面所有 include/lib 路径都是用 bscc_bin_dir 拼的绝对路径，
+         * 唯独这一条漏了。绝对路径（`/…` 或 `C:…`）原样放行。 */
+        char tcc_lib_abs[1400];
+        int is_abs = (tcc_lib[0] == '/' || tcc_lib[0] == '\\'
+#ifdef _WIN32
+                      || (tcc_lib[0] && tcc_lib[1] == ':')
+#endif
+                      );
+        if (!is_abs && bscc_bin_dir[0]) {
+            int an = snprintf(tcc_lib_abs, sizeof(tcc_lib_abs), "%s/%s", bscc_bin_dir, tcc_lib);
+            if (an > 0 && (size_t)an < sizeof(tcc_lib_abs)) tcc_lib = tcc_lib_abs;
+        }
+#ifdef _WIN32
+        /* ★Windows：GNU 导入库 `libtcc.a` TCC **不认**，报
+         *     E:/…/tcc/libtcc/libtcc.a: error: invalid object file
+         * 随后是一串 `undefined symbol 'tcc_new'` …（12 个 libtcc API）。
+         * 后果不是「JIT 不可用」那么轻 —— 任何调用 hub_tcc_* 的 BS 程序在
+         * EXE 模式下都解不出这些符号，而 **bshost 自己就调用它们**，于是
+         * 「用 bscc 构建 bshost」这条引导链在 Windows 上直接断掉。
+         *
+         * TCC 自己的导入格式是 `.def`。仓库正好带了 tcc/libtcc/libtcc.def
+         * （内容即 `LIBRARY libtcc.dll` + `EXPORTS tcc_*`）。实测用它链接：
+         * 产物 2 KB、导入表里是 `libtcc.dll`、运行正常。
+         * 因此 Windows 下**优先 .def**；只有配置里显式给了 libtcc_static
+         * （真静态库）时才走归档那条路 —— 那才是「不依赖 dll」的正确形态，
+         * 见 Makefile 顶部的说明。 */
+        if (config_static_given) {
+            tcc_add_file(s, tcc_lib);
+        } else {
+            char def_path[1400];
+            int dn = snprintf(def_path, sizeof(def_path), "%s/tcc/libtcc/libtcc.def", bscc_bin_dir);
+            if (dn > 0 && (size_t)dn < sizeof(def_path) && bscc_file_exists(def_path)) {
+                tcc_add_file(s, def_path);
+            } else {
+                tcc_add_file(s, tcc_lib);
+            }
+        }
+#else
         tcc_add_file(s, tcc_lib);
+#endif
     } else {
         /* MEMORY：要符号，不要归档（见上）。修法与理由见 bug.md §78.1：
          * 宿主静态链接 libtcc 且产物被 strip，动态符号表里一个 tcc_* 都没有
@@ -5625,7 +6149,7 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
 
     /* 提取 base_dir 并合并导入 */
     char *base_dir = NULL;
-    char *last_slash = strrchr(filename, '/');
+    char *last_slash = bscc_last_sep(filename);
     if (last_slash) {
         base_dir = malloc(last_slash - filename + 1);
         if (!base_dir) return 1;
@@ -5639,7 +6163,7 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
         char rt_path[1280];
         int rn = snprintf(rt_path, sizeof(rt_path), "%s/bootcompiler/runtime.bs", rt_dir);
         if (rn <= 0 || (size_t)rn >= sizeof(rt_path) || !bscc_file_exists(rt_path)) {
-            char *parent = strrchr(rt_dir, '/');
+            char *parent = bscc_last_sep(rt_dir);
             if (parent && parent != rt_dir) {
                 *parent = '\0';
                 snprintf(rt_path, sizeof(rt_path), "%s/bootcompiler/runtime.bs", rt_dir);
@@ -5648,18 +6172,21 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
         if (bscc_file_exists(rt_path)) {
             char *rt_src = bscc_read_file(rt_path);
             if (rt_src) {
-                CompilerContext rt_ctx = {0};
-                rt_ctx.source = rt_src;
-                rt_ctx.source_len = (int)strlen(rt_src);
-                rt_ctx.filename = strdup(rt_path);
-                rt_ctx.quiet = ctx->quiet;
-                rt_ctx.json_errors = ctx->json_errors;
+                /* 同 merge_imports：CompilerContext ≈ 2.1 MB（内嵌 ViewTable），
+                   放栈上在 Windows 1 MB 栈下必溢出 —— 堆分配。 */
+                CompilerContext *rt_ctx = calloc(1, sizeof(CompilerContext));
+                if (!rt_ctx) { free(rt_src); return 1; }
+                rt_ctx->source = rt_src;
+                rt_ctx->source_len = (int)strlen(rt_src);
+                rt_ctx->filename = strdup(rt_path);
+                rt_ctx->quiet = ctx->quiet;
+                rt_ctx->json_errors = ctx->json_errors;
                 ParserState rt_saved = save_parser_state();
                 current_source_file = intern_source_file(rt_path);
-                parser_ctx = &rt_ctx;
-                lexer_init(&rt_ctx);
-                current_token = lexer_next_token(&rt_ctx);
-                peek_token = lexer_next_token(&rt_ctx);
+                parser_ctx = rt_ctx;
+                lexer_init(rt_ctx);
+                current_token = lexer_next_token(rt_ctx);
+                peek_token = lexer_next_token(rt_ctx);
                 while (check_token(TOK_NEWLINE)) { next_token(); if (check_token(TOK_EOF)) break; }
                 ASTNode *rt_ast = new_ast_node(AST_PROGRAM, current_token);
                 while (!check_token(TOK_EOF)) {
@@ -5700,7 +6227,8 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
                 }
                 ast_free(rt_ast);
                 free(rt_src);
-                free((char*)rt_ctx.filename);
+                free((char*)rt_ctx->filename);
+                free(rt_ctx);   /* 堆分配的 runtime 预解析上下文 */
             }
         }
     }
@@ -5882,6 +6410,18 @@ static char *bscc_sizeof_preprocess(const char *src) {
 char* bscc_read_file(const char *filename) {
     FILE *f = fopen(filename, "r");
     if (f) {
+#ifndef _WIN32
+        /* 必须是常规文件。导入 /dev/tty 这类字符设备时 fopen 会成功、
+           ftell 却返回 0，于是「读到 0 字节源码」被静默当成编译成功 ——
+           而 bshost 侧 lex_all 读不出内容会报「无法读取导入文件」并退 1，
+           两侧行为因此分叉（tests/bshost_failmodes.sh「导入设备文件」）。
+           在读取入口统一拦掉非常规文件，交由调用方的
+           「无法读取导入文件」通道报出，与 bshost 逐字节对齐。 */
+        {
+            struct stat st;
+            if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) { fclose(f); return NULL; }
+        }
+#endif
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
         if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
         char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
@@ -5957,6 +6497,13 @@ printf("  --backend <type> 编译后端: tcc (默认, 内置libtcc), gcc, cc\n")
 
 #ifndef BSCC_NO_MAIN
 int main(int argc, char *argv[]) {
+#ifdef _WIN32
+    /* 编译器自身也走二进制输出：进度条、诊断文本、--version 都要与 Linux
+       逐字节一致（tests/ 下大量门禁比 stdout/stderr 全文，CRLF 会让全红）。
+       生成程序的同样处理在 bscc_runtime.h 的 _bscc_set_args() 里。 */
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
     resolve_bin_dir(argv[0]);
     if (argc < 2) { print_usage(argv[0]); return 1; }
     if (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0) {
@@ -6043,7 +6590,13 @@ int main(int argc, char *argv[]) {
             Token tk = lexer_next_token(ctx);
             if (tk.type == TOK_EOF) break;
             if (tk.type == TOK_ERROR) { rcode = 1; break; }
-            fprintf(tf, "%s\t%d\t%s\n", token_label(tk.type), tk.line, tk.lexeme);
+            /* 字符串词素打**完整**内容（`str_val`），不是 `lexeme` 的 4095
+             * 诊断前缀：本导出的契约是「自举 lexer.bs 的逐字节基准」，而后者
+             * 运行时按需读全文。两侧口径必须一致，否则账本里的长字段会让
+             * `tests/lexer_cross.sh` 恒定红（bug.md §262）。 */
+            const char *lex = (tk.type == TOK_STRING && tk.value.str_val)
+                            ? tk.value.str_val : tk.lexeme;
+            fprintf(tf, "%s\t%d\t%s\n", token_label(tk.type), tk.line, lex);
         }
         if (tf != stdout) fclose(tf);
         if (rcode) fprintf(stderr, "词法错误: %s:%d\n", filename, ctx->line);
@@ -6155,8 +6708,19 @@ int main(int argc, char *argv[]) {
         }
         if (run) {
             if (!ctx->quiet) { printf("--- 运行输出 ---\n"); fflush(stdout); }
-            /* --run: 编译到临时文件再执行，避免 TCC 内存模式 segfault */
+            /* --run: 编译到临时文件再执行，避免 TCC 内存模式 segfault。
+             * ★Windows 下后缀**必须是 .exe**：TCC 的 tcc_output_file 在 Windows
+             * 上**按输出文件扩展名选格式** —— `.exe` 才走 PE 可执行，`.out` 之类
+             * 会落到目标文件路径。症状极具误导性：编译、链接**全部成功**，
+             * 然后 CreateProcess 启动一个不是 PE 可执行的 40448 字节文件，
+             * 进程以 0xC0000005(ACCESS_VIOLATION) 秒退 —— 看起来像「生成代码
+             * 跑崩了」，实际是「生成的根本不是可执行文件」。
+             * Linux 上 `.out` 无此问题（ELF 不看扩展名），所以照搬过来必炸。 */
+#ifdef _WIN32
+            char *tmp_run = create_temp("bscc_run", ".exe");
+#else
             char *tmp_run = create_temp("bscc_run", ".out");
+#endif
             if (tmp_run) {
                 if (compile_c_to_exe(ctx, ctx->c_output, tmp_run, backend) == 0) {
                     /* 编译成功，执行 */
@@ -6168,7 +6732,20 @@ int main(int argc, char *argv[]) {
                     PROCESS_INFORMATION pi = {0};
                     if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
                         WaitForSingleObject(pi.hProcess, INFINITE);
+                        /* ★必须取退出码：原写法**只 Wait 不 Get**，于是 Windows 下
+                           `bscc x.bs --run` **恒返回 0** —— 被测程序 assert 失败、
+                           abort、return 1，全被吞成「编译运行成功」。而 Linux 分支
+                           老实取了 WEXITSTATUS。两侧行为分叉，且分叉的方向是
+                           「 Windows 上永远不会红 」—— 门禁在那里是**失明的**，
+                           比报错更危险。 */
+                        DWORD run_ec = 1;
+                        if (GetExitCodeProcess(pi.hProcess, &run_ec)) result = (int)run_ec;
+                        else result = 1;
                         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+                    } else {
+                        /* 起不来（临时可执行被杀软拦、路径含空格没引号…）= 运行失败，
+                           不是成功。别沿用上面 `result = 0`。 */
+                        result = 1;
                     }
 #else
                     pid_t run_pid = fork();

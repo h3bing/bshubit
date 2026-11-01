@@ -15,14 +15,14 @@
 """
 import re, subprocess, os, sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMPL = 'bin/bscc'
 DIAG = re.compile(r'^(?P<f>[^\s:]+\.bs):(?P<l>\d+):(?P<c>\d+): \[E1001\] .*不能直接转 Ptr')
 IDENT_BEFORE = re.compile(r'([A-Za-z_]\w*)\s*$')
 
 def check(f):
     p = subprocess.run([IMPL, f, '--check', '--quiet'], capture_output=True,
-                       text=True, cwd=ROOT, timeout=180)
+                       text=True, encoding='utf-8', errors='replace', cwd=ROOT, timeout=180)
     return (p.stdout or '') + (p.stderr or '')
 
 def hits(f):
@@ -44,7 +44,7 @@ def fix_one(path, line, col):
     if head[:m.start(1)].rstrip().endswith('&'):
         return None                          # 已有 &
     lines[line - 1] = src[:m.start(1)] + '&' + src[m.start(1):]
-    open(path, 'w', encoding='utf-8').write('\n'.join(lines))
+    open(path, 'w', encoding='utf-8', newline='').write('\n'.join(lines))
     return name
 
 def recover(files, verbose=True):
@@ -76,7 +76,7 @@ if __name__ == '__main__':
         files = [l for l in subprocess.run(['bash', '-c',
             "find . -name '*.bs' -not -path './.git/*' -not -path './bootcompiler/*' "
             "-not -path './tests/fixtures/*' -not -path './tests/probe/*' | sort"],
-            capture_output=True, text=True, cwd=ROOT).stdout.split('\n') if l.strip()]
+            capture_output=True, text=True, encoding='utf-8', errors='replace', cwd=ROOT).stdout.split('\n') if l.strip()]
         print(f"目标 {len(files)} 个文件")
         print(f"补回 {recover(files)} 处")
 

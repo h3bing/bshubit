@@ -529,7 +529,7 @@ edit / bash / compile / api_lookup / api_detail / plan **八行**（含 JSON sch
 | `CMP_ERR_*` | `tools/tool_compile.bs`（P1d） | STAGE -61 / CALL -62 / DIAG -63 / NOMEM -64 / LIMIT -65 |
 | `ORCH_ERR_*` | `orchestrator.bs`（P1d） | ARG -71 / GATE -72 / TRUNC -73 / EMPTY -74 / ROW -75 / **CANCEL -76** |
 | `SESS_ERR_*` | `session.bs`（P4-1 已落地） | ARG -81 / NOTFOUND -82 / CLOSED -83 / TRIM -84 / DEGRADED -85 |
-| `HOST_ERR_*` | `agent_host.bs`（P4-2b 已落地） | ARG -101 / DUP -102 / NOTFOUND -103 / NO_LLM -104 / PERM -105 / NOTINIT -106 / NOMEM -107 / CLOSED -108 |
+| `HOST_ERR_*` | `agent_host.bs`（P4-2b 已落地） | ARG -101 / DUP -102 / NOTFOUND -103 / NO_LLM -104 / PERM -105 / NOTINIT -106 / NOMEM -107 / CLOSED -108 / **NOUI -109**（反向下发发不出去：无 pump 通道或对端写不进一行 —— 与审批的「拒」分开，因为调用方要拿它判「这一页到底送到过没有」） |
 | `RPC_*`（线上） | `rpc_frame.bs`（P4-2 已落地） | OK 0 / PARSE -32700 / INVALID -32600 / NO_METHOD -32601 / BAD_PARAMS -32602 / INTERNAL -32603 / APP_FAIL -32000 |
 | `TREE_ERR_*` | `task_tree.bs`（本轮已落地） | ARG -141 / NODE -142 / DEPS -143 / STATE -144 / RETRY -145 / FULL -146 / NOMEM -147 / **NO_VERIFY -148** / **NO_WRITE -149**；**没有** VERSION / WRITE / DEGRADED —— 本层不落盘（§七） |
 | `PLAN_ERR_*` | `tools/tool_plan.bs`（本轮已落地） | LINE -151（某一行不成节点：段数不够 / 超字段上限 / kind 不认识）—— 只有解析这一件事归它，**业务判据仍归 `TREE_ERR_*`**；两套码不互相代答 |
@@ -1056,7 +1056,7 @@ L6-app/agent/
   # P4-2 已落地（帧层）
   rpc_frame.bs           # 一行一帧的 JSON-RPC 2.0 编解码，无 I/O 无状态（RPC_* 线上码 -32700..-32000）
   # P4-2b 已落地（宿主：派发 + 会话挂载 + 反向审批）
-  agent_host.bs          # 五方法派发 + stdio 主循环、会话链按账户挂、审批「泵到答复 / 墙钟 / 泵额度」三连限（HOST_ERR_* -101..-108）
+  agent_host.bs          # 五方法派发 + stdio 主循环、会话链按账户挂、审批「泵到答复 / 墙钟 / 泵额度」三连限、`ui/show` 反向下发（`host_show_frame` 装配 + `host_show` 泵给对端，发不出去回 -109）（HOST_ERR_* -101..-109）
   # P5 已落地（系统提示构建器：需求 11 的四层在这里合流）
   prompt_build.bs        # 骨架 + L0 地图 + L2 预取 + 画像规则 + 任务树段渲成一段有预算的系统文本，就地改写链首 system 行；sink 整段读写、装不下必说话（PB_ERR_* -111/-112、PB_UNCHANGED +1）
   # P6 已落地（分级记忆 + 模型画像：跨轮存活的两样东西）
@@ -1173,7 +1173,7 @@ ACP 现为进程内 HubMessage 协议（7 个子类型）。P4-2 在其旁边立
 实测（`bin/bsagent` 反复建/关）：**1500 个会话 RSS 恒定 2304 kB、零漂移**。
 与 MCP 共存时同样由 `initialize` 载荷区分。**§十三 的界面投影要往这个方法集里再加两个**：
 `ui/show`（服务端下发一页树，客户端只在同进程形态下直接收到）与
-`ui/event`（客户端 → 服务端通知，§13.5）——**已落地**：`m_ui_event` 进 `agent_host` 派发表（`needs_init=1`，通知不回话），裁决全在 `ui_page_event`。`agent_progress` 已落地在 `ui_stream.bs`，但它**还没有 host 侧的方法名**：
+`ui/event`（客户端 → 服务端通知，§13.5）——**已落地**：`m_ui_event` 进 `agent_host` 派发表（`needs_init=1`，通知不回话），裁决全在 `ui_page_event`。键名只认 `gui/README.md` §6.2 那一份 `session/page/i/e/v`（2026-11-01 对齐，S6.2：早先宿主读 `id/node/event/value`，两侧各写一半谁都没跑通过；`i/e/v` 与树上三格同名，客户端原样搬即可，`params` 里也不再放与 JSON-RPC 顶层 `id` 同名的键）。`ui/show` **下行已落地**（`host_show_frame` 装一行、`host_show` 泵给对端，发不出去回 `HOST_ERR_NOUI -109`；门禁 `tests/cases/agent_host.bs` 的 t30 一组），端到端闭环由 `tests/cases/agent_ui_page_roundtrip.bs` 钉住（S6.1）：出页 → 下行帧 → 客户端用 `rpc_frame` 解帧、从帧里抄节点 id → `ui/event` 落账清 waits → 换页再下发、旧页回传不得冒充。图形客户端 `bsclientgui` 的 stdin 解复用同日接上（gui README §6.2 末：含 `"jsonrpc"` 按 `ui/show` 解、带 id 回一行确认；联调管道 `tests/probe/ui_show_line_probe.bs`）—— 方法集这一格**没有剩余缺口**；「点按钮」的命中求解仍归 gui P3 真后端。`agent_progress` 已落地在 `ui_stream.bs`，但它**还没有 host 侧的方法名**：
 进度帧是服务端自己往当前页刷的（`render_pipe` 的同一条出口），客户端不请求「给我进度」，
 所以它既不是 `ui/*` 也不是 `session/*`——要等 G6 那条端到端水位线定下「客户端怎么拿到中间帧」再补。
 

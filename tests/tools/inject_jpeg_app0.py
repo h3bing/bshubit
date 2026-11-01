@@ -24,7 +24,7 @@ import os
 import subprocess
 import sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/jpeg.bs')
 BASE = os.path.join(ROOT, 'tests/data/jpeg_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/jpeg.bs')
@@ -100,9 +100,12 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur.count(old)))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
             st, red = run_gate()
-            open(SRC, 'w', encoding='utf-8').write(cur)
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+            if open(SRC, 'rb').read() != cur.encode('utf-8'):
+                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+                raise SystemExit(3)
             if st in ('compile', 'kill'):
                 nomatch += 1
                 print('  [%s] %s 红=%d' % (st, name, len(red)))
@@ -122,7 +125,10 @@ def main():
                 ok += 1
                 print('  [承重] %-28s 期望格红 %d 条（总红 %d）' % (name, len(hit), len(red)))
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+        if open(SRC, 'rb').read() != cur.encode('utf-8'):
+            print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+            raise SystemExit(3)
     print('\n注入 %d 条：承重 %d，不承重 %d，未命中 %d'
           % (len(INJECTIONS), ok, bad, nomatch))
     return 0 if bad == 0 and nomatch == 0 else 1

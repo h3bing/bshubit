@@ -36,6 +36,10 @@
 #include <windows.h>
 #include <direct.h>
 #include <sys/stat.h>
+#include <signal.h>     /* 生成代码的 main 前缀里有 signal(SIGPIPE, SIG_IGN) */
+#include <process.h>    /* _getpid：Windows 上 getpid() 的等价物 */
+#include <io.h>         /* _setmode / _fileno */
+#include <fcntl.h>      /* _O_BINARY */
 #ifdef __TINYC__
 #include <sys/unistd.h>
 #include <sys/time.h>
@@ -49,6 +53,26 @@
 #include <sys/types.h>
 #endif
 #define BSCC_PATH_SEP "\\"
+
+/* ---- 生成代码里两个 POSIX 名字的 Windows 落地 ----
+ * 每个被编译的程序的 main 前缀都是 codegen 固定的：
+ *     signal(SIGPIPE, SIG_IGN);
+ *     srand(... time(NULL) ^ ((unsigned long)getpid() << 16));
+ * （模板在 bootcompiler/compiler.c 的代码生成段与 L4-domain/compiler/
+ *   codegencore.bs 里各一份，两者必须一致 —— bshost_fixed_point.sh 会逐字节比）
+ * 这两个名字在 Windows 上不存在：
+ *   - **SIGPIPE**：Windows 没有这个信号。写已关闭的管道返回
+ *     ERROR_BROKEN_PIPE，是**同步错误码**而不是异步信号，所以「忽略 SIGPIPE」
+ *     在 Windows 上是**无害的空操作**。这里给个值只为让那行编译得过；
+ *     MSVCRT 的 signal() 收到未知信号返回 SIG_ERR，不会崩。
+ *   - **getpid**：不存在，process.h 的 _getpid() 是等价物。
+ * ★刻意**不改生成代码文本**：一旦动模板，bscc 与 bshost 两侧都得改，
+ *   且全部金标 C 文本都会变（定点门禁直接红）。把平台差异收在这里，
+ *   生成代码保持平台无关 —— 这也是适配该有的方向。 */
+#ifndef SIGPIPE
+#define SIGPIPE 13
+#endif
+#define getpid _getpid
 #else
 
 #define BSCC_PATH_SEP "/"
@@ -117,6 +141,24 @@ static char **_bscc_argv = NULL;
 static inline void _bscc_set_args(int argc, char **argv) {
     _bscc_argc = argc;
     _bscc_argv = argv;
+#ifdef _WIN32
+    /* ---- 换行语义对齐（Windows 适配的关键一条）----
+     * Windows 的 CRT 默认把文本模式的 stdout 里的 '\n' **自动翻译成 "\r\n"**，
+     * 而 Linux 原样输出 '\n'。后果：同一份 .bs 源码在 Windows 上跑出来的字节
+     * 与 tests/expected/*.out（LF 金标，245 份）**逐字节不等** —— 每一道金标
+     * 都会红，且差异只体现在肉眼看不见的行尾上（PowerShell 里对比甚至显示
+     * 内容一模一样，只有长度 11 vs 8）。
+     * 这里把 stdout/stderr 切成二进制模式，让「同一个程序在哪跑，输出字节
+     * 就一样」—— 这正是金标比对能成立的前提，也是跨平台该有的语义。
+     *
+     * 为什么放在这里：每个生成程序的 main **第一句**都是
+     * `_bscc_set_args(__bscc_argc, __bscc_argv);`（三种模板都一样，
+     * 见 compiler.c / codegencore.bs），所以这是唯一「必然执行、且早于任何
+     * 输出」的点。刻意**不改生成代码模板** —— 那会让 bscc 与 bshost 两份
+     * 模板都要动，且全部金标 C 文本改变（bshost_fixed_point.sh 直接红）。 */
+    _setmode(_fileno(stdout), _O_BINARY);
+    _setmode(_fileno(stderr), _O_BINARY);
+#endif
 }
 
 static inline int hub_argc(void) {
@@ -490,17 +532,40 @@ static inline I32 hub_ptr_read_i32(Ptr p) { return *(I32*)p; }
 static inline void hub_ptr_write_i32(Ptr p, I32 v) { *(I32*)p = v; }
 
 /* 返回毫秒级时间戳 */
+/* ★Windows 上没有 clock_gettime/CLOCK_REALTIME（那是 POSIX；
+ * Windows 的 CRT 直到 VS2015 才有 timespec_get，MinGW/TCC 下并不总是有）。
+ * 直接用 GetSystemTimeAsFileTime：FILETIME 是「自 1601-01-01 起的 100ns 数」，
+ * 除以 10000 得毫秒，再减去两纪元之间的固定偏移才是 Unix 毫秒。
+ * 这是 Windows 上取墙钟时间的标准做法，精度与 clock_gettime 同量级。 */
+#ifdef _WIN32
+#define BSCC_FILETIME_TO_UNIX_MS(ft) \
+    (((I64)((((ULONGLONG)(ft).dwHighDateTime) << 32) | (ft).dwLowDateTime) / 10000LL) - 11644473600000LL)
+#endif
+
 static inline I64 hub_time_millis(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    return BSCC_FILETIME_TO_UNIX_MS(ft);
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (I64)ts.tv_sec * 1000 + (I64)ts.tv_nsec / 1000000;
+#endif
 }
 
 /* 返回微秒级时间戳 */
 static inline I64 hub_time_micros(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    /* 100ns → µs 是 /10；先算成 100ns 再减偏移，避免毫秒精度不够 */
+    return (I64)((((ULONGLONG)ft.dwHighDateTime) << 32) | ft.dwLowDateTime) / 10LL - 11644473600000000LL;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
     return (I64)ts.tv_sec * 1000000 + (I64)ts.tv_nsec / 1000;
+#endif
 }
 
 /* 休眠指定毫秒数 */
@@ -648,7 +713,15 @@ static inline string hub_getenv(char *name) {
  * (so an explicit shell export wins over a .env file). */
 static inline I32 hub_setenv(char *name, char *val) {
     if (!name || !val) return -1;
+#ifdef _WIN32
+    /* Windows 没有 setenv（那是 POSIX），对应物是 _putenv_s（stdlib.h）。
+       语义差异：POSIX 的 overwrite=0 表示「已存在就别动」，_putenv_s 总是覆盖。
+       调用点（.env 加载）本来就在 getenv 为空时才进来，实测等价；
+       若将来真有「不覆盖」需求，要显式补 getenv 判断而不是假设它存在。 */
+    return (I32)_putenv_s(name, val);
+#else
     return (I32)setenv(name, val, 0);
+#endif
 }
 
 static inline I32 hub_system(char *cmd) {
@@ -883,7 +956,14 @@ static inline I32 hub_file_remove(char *path) {
 
 /* 文件权限与目录操作 */
 static inline I32 hub_chmod(char *path, U32 mode) {
+#ifdef _WIN32
+    /* Windows 无 chmod；_chmod 只认 _S_IREAD/_S_IWRITE 两个位，传 Unix 的
+       0644/0755 会被截断成「只读/可写」。这里按可写位折算，让 .bs 侧
+       「让文件可写」的意图成立（只读文件是 Windows 上最常见的实际需求）。 */
+    return (I32)_chmod(path, (mode & 0200) ? _S_IWRITE : _S_IREAD);
+#else
     return (I32)chmod(path, (mode_t)mode);
+#endif
 }
 #ifdef _WIN32
 static inline I32 hub_chown(char *path, U32 uid, U32 gid) {
@@ -1557,6 +1637,46 @@ static inline I32 hub_connect(int sockfd, char *addr, U32 addrlen) {
  * 数分钟, ws/http 客户端因此卡死。timeout_ms <= 0 时退化为阻塞语义。 */
 static inline I32 hub_connect_timeout(I32 sockfd, Ptr addr, U32 addrlen, I32 timeout_ms) {
     if (timeout_ms <= 0) return hub_connect(sockfd, addr, addrlen);
+#ifdef _WIN32
+#if defined(_WINSOCKAPI_) || defined(_WINSOCK2API_) || defined(_WINSOCK2_H)
+    /* Windows 没有 fcntl/F_GETFL/O_NONBLOCK，也没有 poll：
+     *   - 非阻塞开关是 ioctlsocket(FIONBIO)；
+     *   - 等可写用 select（winsock 版的 select，第一个参数忽略，传 0）；
+     *   - 「连接还在进行」的错误码是 WSAEWOULDBLOCK 而不是 EINPROGRESS。
+     * SOCKET 在 win64 上是 UINT_PTR 而不是 int，所以统一按 SOCKET 转换。 */
+    unsigned long nb = 1;   /* 不用 u_long：TCC 的 winnt.h 没有这个 typedef */
+    if (ioctlsocket((SOCKET)sockfd, FIONBIO, &nb) != 0) return -1;
+    int r = (int)connect((SOCKET)sockfd, (const struct sockaddr *)addr, (int)addrlen);
+    if (r == 0) { nb = 0; ioctlsocket((SOCKET)sockfd, FIONBIO, &nb); return 0; }
+    if (WSAGetLastError() != WSAEWOULDBLOCK) {
+        nb = 0; ioctlsocket((SOCKET)sockfd, FIONBIO, &nb); return -1;
+    }
+    fd_set wfds;
+    FD_ZERO(&wfds);
+    FD_SET((SOCKET)sockfd, &wfds);
+    struct timeval tv;
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    int pr = select(0, NULL, &wfds, NULL, &tv);
+    int err = 0; int el = (int)sizeof(err);
+    getsockopt((SOCKET)sockfd, SOL_SOCKET, SO_ERROR, (char *)&err, &el);
+    nb = 0; ioctlsocket((SOCKET)sockfd, FIONBIO, &nb);
+    if (pr <= 0 || err != 0) return -1;
+    return 0;
+#else
+    /* ★**能力探测**：内嵌 libtcc 的 win32 头集合里**没有 winsock.h**
+     * （tcc/include/winapi/windows.h 第 87 行无条件 `#include <winsock.h>`，
+     * 而该文件在整棵 tcc/include 里不存在），因此没有 `SOCKET` typedef、
+     * 也没有 `ioctlsocket`/`WSAGetLastError`。socket/bind/connect 本身倒是有
+     * 声明（来自 sys/socket.h 一路），所以代码能编到这一行为止。
+     * 这里的取舍：**超时是可选优化，编译不过才是致命的**。没有 winsock
+     * 就退化为阻塞 connect —— 与 timeout_ms<=0 的语义一致，只是黑洞地址
+     * 上会等系统默认超时（约 20s）而不是 timeout_ms。
+     * 用 MinGW gcc 编译生成物时 _WINSOCK2API_ 有定义，走上面那条完整路径。 */
+    (void)timeout_ms;
+    return hub_connect(sockfd, addr, addrlen);
+#endif
+#else
     int flags = fcntl(sockfd, F_GETFL, 0);
     if (flags < 0) return -1;
     if (fcntl(sockfd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
@@ -1571,6 +1691,7 @@ static inline I32 hub_connect_timeout(I32 sockfd, Ptr addr, U32 addrlen, I32 tim
     fcntl(sockfd, F_SETFL, flags);
     if (pr <= 0 || err != 0) return -1;
     return 0;
+#endif
 }
 
 /* 发送 */
@@ -1744,6 +1865,16 @@ static inline string hub_exe_dir(void) {
     extern int _NSGetExecutablePath(char *bufp, unsigned int *bufsz);
     unsigned int sz = (unsigned int)sizeof(buf);
     if (_NSGetExecutablePath(buf, &sz) == 0) n = (ssize_t)strlen(buf);
+#elif defined(_WIN32)
+    /* ★Windows 原本只能靠下方 argv[0] 回退，而 argv[0] 可能是 `.\bin\bshost`
+     * 这种相对写法 —— 拼出来的目录随 cwd 漂移。GetModuleFileNameA 给的是
+     * **完整绝对路径**，与 Linux 的 /proc/self/exe 对称。
+     * 这条直接影响 bshost 的 JIT：它要用本函数定位 `<root>/tcc`（TCC 的系统
+     * 头与 libtcc1），路径漂了就是 `include file 'stdio.h' not found`。 */
+    {
+        DWORD wl = GetModuleFileNameA(NULL, buf, (DWORD)sizeof(buf));
+        if (wl > 0 && (size_t)wl < sizeof(buf)) n = (ssize_t)wl;
+    }
 #endif
     if (n <= 0) {
         if (_bscc_argv && _bscc_argv[0]) {
@@ -1776,6 +1907,7 @@ static inline I32 hub_chdir(char *path) {
 
 /* DNS 解析 — 获取主机名的 IP 地址 */
 #ifdef _WIN32
+#if defined(_WINSOCKAPI_) || defined(_WINSOCK2API_) || defined(_WINSOCK2_H)
 static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
     struct addrinfo hints, *res = NULL;
     memset(&hints, 0, sizeof(hints));
@@ -1788,6 +1920,26 @@ static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
     freeaddrinfo(res);
     return 0;
 }
+#else
+/* 同 hub_connect_timeout：内嵌 libtcc 没有 winsock.h，`struct addrinfo`
+ * 只是个不完整类型（TCC 报 `unknown type size`），getaddrinfo/inet_ntop
+ * 也没有声明。这里退化为「只认点分十进制」：name 本身是合法 IPv4 就原样
+ * 拷贝进 buf，否则返回 -1（主机名解析不可用）。
+ * ★这是**能力降级**，不是静默失败：调用方拿到 -1 会走自己的错误分支，
+ *   与 DNS 真的解析失败是同一条路径。用 MinGW gcc 编译则走上面完整实现。 */
+static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
+    if (!name || !buf || bufsize == 0) return -1;
+    unsigned a, b, c, d; char tail;
+    if (sscanf(name, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) == 4 &&
+        a < 256 && b < 256 && c < 256 && d < 256) {
+        size_t n = strlen(name);
+        if (n + 1 > (size_t)bufsize) return -1;
+        memcpy(buf, name, n + 1);
+        return 0;
+    }
+    return -1;
+}
+#endif
 #else
 static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
     struct addrinfo hints, *res = NULL;
@@ -2093,22 +2245,40 @@ static inline I32 hub_rename(const char* old_path, const char* new_path) {
 }
 
 #ifdef _WIN32
+/* ---- 目录遍历：直接用 Win32 FindFirstFile/FindNextFile ----
+ * 原实现走 `_findfirst/_findnext`，有两个问题：
+ *   1. `_findfirst(pattern, NULL)` 把「结果结构」传 NULL —— 那么**第一项永久丢失**，
+ *      任何目录都会少第一个条目（MSVC 文档要求非 NULL）。Linux 分支用的是
+ *      opendir/readdir，不丢项 ⇒ 同一段 .bs 在两个平台遍历出的条目数不同。
+ *   2. 它的结构体类型靠 io.h 里一组 `#define _finddata_t _finddata32_t |
+ *      _finddata64i32_t` 别名。这套别名在 MinGW 与 TCC 自带的 io.h 之间不一致，
+ *      TCC 下直接 `_finddata64i32_t undeclared` —— 编译就过不去。
+ * FindFirstFileA/FindNextFileA 是 windows.h 的稳定 API，两个编译器一模一样，
+ * 顺带把「第一项丢失」也修了（与 Linux 分支语义对齐）。 */
+typedef struct {
+    HANDLE h;
+    WIN32_FIND_DATAA d;
+    int pending;    /* FindFirstFile 已带回第一项，等第一次 readdir 取走 */
+} BsccDirIter;
+
 static inline Ptr hub_opendir(const char* path) {
-    /* Windows: use _findfirst/_findnext pattern */
     char pattern[4096];
-    snprintf(pattern, sizeof(pattern), "%s\\*", path);
-    char * handle = (char *)_findfirst(pattern, NULL);
-    if (handle == (char *)-1) return NULL;
-    return (Ptr)handle;
+    int n = snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    if (n <= 0 || (size_t)n >= sizeof(pattern)) return NULL;
+    BsccDirIter *it = (BsccDirIter *)malloc(sizeof(BsccDirIter));
+    if (!it) return NULL;
+    it->h = FindFirstFileA(pattern, &it->d);
+    if (it->h == INVALID_HANDLE_VALUE) { free(it); return NULL; }
+    it->pending = 1;
+    return (Ptr)it;
 }
 
 static inline Ptr hub_readdir(Ptr dir) {
-    if (!dir) return NULL;
-    static char name[4096];
-    _finddata_t fd;
-    if (_findnext((HANDLE)dir, &fd) != 0) return NULL;
-    snprintf(name, sizeof(name), "%s", fd.name);
-    return (Ptr)hub_strdup((Ptr)name);
+    BsccDirIter *it = (BsccDirIter *)dir;
+    if (!it) return NULL;
+    if (it->pending) it->pending = 0;
+    else if (!FindNextFileA(it->h, &it->d)) return NULL;
+    return (Ptr)hub_strdup((Ptr)it->d.cFileName);
 }
 
 static inline Ptr hub_dir_name(Ptr ent) {
@@ -2116,12 +2286,15 @@ static inline Ptr hub_dir_name(Ptr ent) {
 }
 
 static inline I32 hub_dir_is_dir(Ptr ent) {
-    /* Placeholder: always returns 0 on Windows for simplicity */
+    /* ent 是 readdir 返回的**名字**（与 Linux 分支的 dirent* 不同），
+       这里拿不到目录上下文，保持原有占位语义（恒 0），不擅自改变接口。 */
+    (void)ent;
     return 0;
 }
 
 static inline void hub_closedir(Ptr dir) {
-    if (dir) _findclose((HANDLE)dir);
+    BsccDirIter *it = (BsccDirIter *)dir;
+    if (it) { if (it->h != INVALID_HANDLE_VALUE) FindClose(it->h); free(it); }
 }
 #else
 static inline Ptr hub_opendir(const char* path) {
@@ -2191,7 +2364,36 @@ static inline I32 hub_sys_shm_unlink(char *name) {
 #include <libtcc.h>
 
 static inline Ptr hub_tcc_new(void) {
-    return (Ptr)tcc_new();
+    TCCState *s = tcc_new();
+#ifdef _WIN32
+    /* ★与 C 侧 `compile_with_tcc` 同款的 Windows 修复，但这里是 **BS 侧**
+     * （bshost / bslsp 走这条）：
+     * libtcc 在 Linux 上靠编译期写死的 CONFIG_TCCDIR 找到 stdio.h 与
+     * libtcc1-64.a；Windows 上那个路径不存在，于是任何 JIT 都死在
+     *     bscc_runtime.h:19: error: include file 'stdio.h' not found
+     * 仓库自带了一整棵 TCC 运行时树（tcc/include + tcc/lib），
+     * 用 hub_exe_dir()（bin/）上移一级拼出 `<root>/tcc` 指过去。
+     * ★**顺序**：必须在任何 tcc_compile/tcc_set_output_type 之前调用 ——
+     *   sysinclude 表是在 set_output_type 时按当时的 lib path 展开的。 */
+    if (s) {
+        char tcc_dir[4096];
+        snprintf(tcc_dir, sizeof(tcc_dir), "%s/../tcc", hub_exe_dir());
+        tcc_set_lib_path(s, tcc_dir);
+        /* libtcc.h：生成的 C 里 bscc_runtime.h 的 JIT 段要 include 它。
+         * Linux 上它在 /usr/include（-ltcc 的配套头），Windows 上只有
+         * `tcc/libtcc/libtcc.h` 这一份，不在任何默认搜索路径中 ——
+         * 不加这条，bshost 的每一次 JIT 都死在
+         *     bscc_runtime.h:2364: error: include file 'libtcc.h' not found */
+        {
+            char inc_dir[4096];
+            snprintf(inc_dir, sizeof(inc_dir), "%s/libtcc", tcc_dir);
+            tcc_add_include_path(s, inc_dir);
+        }
+        /* Win32 导入库**不在这里加** —— 见 hub_tcc_set_output_type 里的说明：
+         * tcc_add_library 必须在 set_output_type 之后调用才进链接列表。 */
+    }
+#endif
+    return (Ptr)s;
 }
 
 static inline void hub_tcc_delete(Ptr s) {
@@ -2199,7 +2401,22 @@ static inline void hub_tcc_delete(Ptr s) {
 }
 
 static inline I32 hub_tcc_set_output_type(Ptr s, I32 output_type) {
-    return tcc_set_output_type((TCCState*)s, output_type);
+    I32 rc = (I32)tcc_set_output_type((TCCState*)s, (int)output_type);
+#ifdef _WIN32
+    /* ★Win32 导入库必须在这里加，**不能**在 hub_tcc_new 里加：
+     * `tcc_add_library` 要在 `tcc_set_output_type` 之后调用才进入链接列表，
+     * 太早调用会被静默忽略 —— 症状是路径明明设对了、def 文件明明在
+     * `<root>/tcc/lib/` 下，链接仍报一串
+     *     tcc: error: undefined symbol 'BeginPaint' / 'DefWindowProcA' …
+     * （C 侧 compile_with_tcc 是在 tcc_compile_string 之后加的库，所以那边
+     *   一直是好的；BS 侧走 hub_tcc_* 封装，加库时机跟着这条路走。） */
+    tcc_add_library((TCCState*)s, "kernel32");
+    tcc_add_library((TCCState*)s, "msvcrt");
+    tcc_add_library((TCCState*)s, "user32");
+    tcc_add_library((TCCState*)s, "gdi32");
+    tcc_add_library((TCCState*)s, "ws2_32");
+#endif
+    return rc;
 }
 
 static inline I32 hub_tcc_add_include_path(Ptr s, const char* pathname) {

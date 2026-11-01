@@ -60,7 +60,7 @@ def main() -> int:
     proc = subprocess.Popen(
         [BSAGENT, "--account", "soak", "--ws", WS, "--store", STORE],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, text=True, bufsize=1,
+        stderr=subprocess.DEVNULL, text=True, encoding='utf-8', errors='replace', bufsize=1,
     )
     marks = []
     rc = 0

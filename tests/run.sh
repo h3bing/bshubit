@@ -24,6 +24,13 @@
 # 谁改了 `probe`/`gap`/`sev` 字段而没同步金标 ⇒ 立刻红 —— 这正是它自陈的那个用途。
 # `plans/` 下当前只有 `gap_todo.bs` 一个 `.bs`，文件名与前三个目录无撞名。
 # Usage: bash tests/run.sh [filter]
+#        filter 默认是**子串**；写成 `=精确名` 则只匹配那一案。
+#        为什么要加这一格（2026-10-30，bug.md §277）：`tests/compression_gates.sh`
+#        要**逐道**跑压缩案并对每道单独计数，而子串匹配下
+#        `zip_roundtrip` 同时命中 `gzip_roundtrip`、`bzip2_roundtrip` 同时命中
+#        `lz4_bzip2_roundtrip` —— 靠子串挑一道案会把邻居一起跑掉，
+#        「这道案红了吗」的读数被邻居污染（PASS=2 而不是 1）。
+#        不带 `=` 的历史用法一字未改。
 set -u
 BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 引导器做差分
 # 单案超时。
@@ -43,28 +50,42 @@ BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 
 #   agent_ui_event / agent_ui_show / probe_av3 同档（31800+ 行）
 # 余量只剩 3–7%，于是这几个案**掷硬币式地假红**。
 #
-# 放宽到 240s：假红的代价比慢的代价大（真红会被追，假红会让人怀疑门禁本身）——
-# 这条判断是本文件原有的，**没变**，只是它当初假定的真值是 24s。
-# **放宽不多花时间**：这些案现在跑满 120s 被杀还判红，放开后它们 115s 自然结束，
-# 反而更快；只有真挂死才会走到 240s。
+# 放宽到 400s（2026-11-01，发布就绪 S5.3）：假红的代价比慢的代价大（真红会被追，
+# 假红会让人怀疑门禁本身）—— 这条判断是本文件原有的，**没变**，它先后假定的真值是
+# 24s → 120s → 240s，本轮到 400s。理由：最慢几案仍在 112–116s，而机器空载/满载的
+# 抖动本身就能吃掉几十秒；**放宽不多花时间** —— 这些案 115s 自然结束，只有真挂死
+# 才会走到 400s。
+# ★**更正一处转抄错误**：`release_readiness.md` S5.3 那句「最慢案 116s，当前余量仅
+# 3–7%」是 **120s 时代**的读数（116/120），被原样带进计划后又落在 240s 这一版上；
+# 240s 对 116s 的余量是 **~107%**，不是 3–7%。判据不变、依据更正 ——「清单与实现
+# 对不上」这一族连**计划文档里的百分数**也算（§118）。
 # 这**不是**把超时放大到「等不出来」：真挂死的那一档会打印调用栈（§77.5 的读法）。
 # 留 `CASE_TIMEOUT` 供 CI 按机器调整。
 #
 # 想让这几个案回到十几秒，杠杆在**闭包大小**（平方级）：最重的四个用例闭包里有
 # svg.bs / tls_handshake.bs / hub_gfx.bs / net_pipe.bs（net_pipe 一口气 import 了
 # 15 个协议模块），一个只断言四动词的测试要编 3 万行。拆它是独立一项，本文件只记账。
-CASE_TIMEOUT=${CASE_TIMEOUT:-240}
+CASE_TIMEOUT=${CASE_TIMEOUT:-400}
 # 单案输出的临时文件（§161 的替代物，见下面 actual= 那段）
 RUN_TMP=$(mktemp "${TMPDIR:-/tmp}/bsrun_out.XXXXXX") || exit 1
 trap 'rm -f "$RUN_TMP"; exit 130' INT TERM
 trap 'rm -f "$RUN_TMP"' EXIT
 cd "$(dirname "$0")/.." || exit 1
-PASS=0; FAIL=0; FAILED=(); SKIPPED=()
+PASS=0; FAIL=0; FAILED=(); SKIPPED=(); SCOPE=0
 filter="${1:-}"
+exact=""
+if [ "${filter:0:1}" = "=" ]; then exact=1; filter="${filter:1}"; fi
 for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs plans/*.bs; do
   name=$(basename "$src" .bs)
-  if [ -n "$filter" ] && [[ "$name" != *"$filter"* ]]; then continue; fi
+  if [ -n "$filter" ]; then
+    if [ -n "$exact" ]; then
+      if [ "$name" != "$filter" ]; then continue; fi
+    elif [[ "$name" != *"$filter"* ]]; then
+      continue
+    fi
+  fi
   expected="tests/expected/$name.out"
+  SCOPE=$((SCOPE+1))
   # **不许静默跳过**（bug.md §77.2）。这一个 `continue` 曾经让
   # `tests/cases/` 里 168 个案中的 57 个**一次也没跑过**，而收尾那行读出来
   # 仍然是「PASS=110 FAIL=0」—— 一个让人以为全套都跑过的数字。
@@ -164,5 +185,17 @@ if [ ${#SKIPPED[@]} -gt 0 ]; then
   echo "SKIPPED=${#SKIPPED[@]}（探针/活服务 ${#probe[@]}，欠金标 ${#owe[@]}）"
   [ ${#owe[@]} -gt 0 ] && printf '  欠金标（还没进门禁）: %s\n' "${owe[@]}"
   [ ${#probe[@]} -gt 0 ] && printf '  探针/活服务（本就不进门禁）: %s\n' "${probe[@]}"
+else
+  echo "SKIPPED=0（探针/活服务 0，欠金标 0）"
+fi
+# ★**守恒行**（bug.md §283）：收尾的三行读数过去**不做自检**，于是「PASS=241 FAIL=1」
+# 被抄进两份文档时没人发现它凑不回来 —— 241+1+33=275 而范围里没有 275 这一档。
+# 这一行把「范围」也印出来，并把三档加起来对一次：等式不成立就当场印 !!，
+# 让**读数自己携带它的算术约束**，而不是让读者去心算。
+SUM=$((PASS + FAIL + ${#SKIPPED[@]}))
+if [ "$SUM" = "$SCOPE" ]; then
+  echo "SCOPE=$SCOPE（PASS $PASS + FAIL $FAIL + SKIPPED ${#SKIPPED[@]} = $SUM ✓）"
+else
+  echo "SCOPE=$SCOPE（PASS $PASS + FAIL $FAIL + SKIPPED ${#SKIPPED[@]} = $SUM）!! 三档之和不等于范围：有案既没跑也没被记进 SKIPPED"
 fi
 exit $((FAIL>0))

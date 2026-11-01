@@ -16,7 +16,9 @@ T-DOC-02 反向注入：把 xml.bs 的实现改坏，验证 tests/cases/xml_ns.b
 """
 import os, re, subprocess, sys, shutil
 
-ROOT = '/root/bshubit'
+# 仓库根按**本脚本自身位置**反推（tests/tools/ 上两级），不写死绝对路径：
+# 这样整套测试换个目录解压也能跑（bug.md §153 记的未修项）。
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/document/xml.bs')
 BASE = os.path.join(ROOT, 'tests/data/xml_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/xml_ns.bs')
@@ -156,7 +158,7 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-30s 旧串出现 %d 次' % (name, src.count(old)))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(src.replace(old, new, 1))
+            open(SRC, 'w', encoding='utf-8', newline='').write(src.replace(old, new, 1))
             st, red = run_gate()
             if st in ('compile', 'kill'):
                 nomatch += 1
@@ -174,7 +176,10 @@ def main():
                 print('  [承重] %-30s 红 %d 条：%s' % (name, len(hit), ','.join(hit[:4])))
             load += 1
     finally:
-        open(SRC, 'w', encoding='utf-8').write(src)
+        open(SRC, 'w', encoding='utf-8', newline='').write(src)
+        if open(SRC, 'rb').read() != src.encode('utf-8'):
+            print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
+            raise SystemExit(3)
 
     print('\n注入 %d 条：承重 %d，不承重 %d，模式未命中 %d' % (load, ok, bad, nomatch))
     return 0 if bad == 0 and nomatch == 0 else 1

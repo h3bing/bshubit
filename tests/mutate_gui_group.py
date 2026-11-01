@@ -251,7 +251,8 @@ def run():
     orig = SRC.read_text()
     global ORIG_BYTES
     ORIG_BYTES = orig.encode()
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for sig in filter(None, (signal.SIGTERM, signal.SIGINT,
+                             getattr(signal, 'SIGHUP', None))):
         signal.signal(sig, lambda *_: (restore(), sys.exit(130)))
     sha0 = hashlib.sha256(orig.encode()).hexdigest()
     lines = orig.splitlines(keepends=True)
@@ -264,10 +265,10 @@ def run():
             print(f"{cid} ANCHOR-BAD count={n} :: {desc}")
             continue
         mutated = win.replace(old, new, 1)
-        SRC.write_text("".join(lines[:w0]) + mutated + "".join(lines[w1:]))
+        SRC.write_bytes("".join(lines[:w0]) + mutated + "".join(lines[w1:]).encode('utf-8'))
         try:
             p = subprocess.run([str(HOST), str(CASE), "--run", "--quiet"],
-                               capture_output=True, text=True, timeout=300)
+                               capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300)
             out = p.stdout + p.stderr
         finally:
             restore()

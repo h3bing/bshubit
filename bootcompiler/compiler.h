@@ -14,8 +14,13 @@
 #include <getopt.h>
 #endif
 
-#define BSCC_VERSION "0.1.0"
-#define BSCC_LANG_VERSION "0.1.0"
+/* 版本号单一真相（见 plans/release_readiness.md S2.3）：
+ * 全仓此前并存四套读数 —— compiler.h 的 0.1.0、bshost 的 v0.5、
+ * lang_spec.md 的 0.5.0、lang_spec.clean.md 的 2.2、hub.md 的「语言 1.0」。
+ * 统一到 **0.5.0**：以语言规范为准（它自带 0.1.0→0.5.0 的语义化变更记录），
+ * 其余各处要么改成同值，要么明确标注为「文档修订号」而非产品版本。 */
+#define BSCC_VERSION "0.5.0"
+#define BSCC_LANG_VERSION "0.5.0"
 
 #define MAX_TOKEN_LEN 4096
 #define MAX_IDENT_LEN 128
@@ -57,6 +62,10 @@ typedef struct {
         long long int_val;
         double float_val;
         bool bool_val;
+        /* TOK_STRING：**完整字面量**（堆分配，进程生命周期内不释放）。
+         * `lexeme` 仍是 MAX_TOKEN_LEN 定长副本，只服务诊断；语义/代码生成
+         * 必须用这里 —— 否则 >4095 字节的串会被静默截断（2026-10-26）。 */
+        char *str_val;
     } value;
     int line, col;
 } Token;
