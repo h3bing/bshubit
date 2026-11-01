@@ -24,11 +24,11 @@
 | ID | 任务 | 阻断级别 | 预估 | 依赖 |
 |---|---|---|---|---|
 | S1.1 | 清理仓库脏文件（乱码产物、临时件）✅ 2026-11-01（见进度快照 §S1.1） | P0 | 10 min | — |
-| S1.2 | 提交 504 个变更（含 28 个 `.bs` 源码） | **P0** | 30 min | S1.1 |
+| S1.2 | 提交（用户明确授权后执行）✅ 2026-11-01（commit `9f6500d`：**920 files，+105493/−1080**，含 28 个 `.bs` 源码 + 全部发布就绪新件 + vendored `tcc/libtcc.dll`；提交前清扫 2 个一次性 tmp 审计件、`.gitignore` 补 `/libtcc.dll` 规则） | **P0** | 30 min | S1.1 |
 | S2.1 | 加 `LICENSE`（主项目）✅ 2026-11-01（MIT；D1 按默认假设执行，如需变更请告知） | **P0** | 20 min | 需决策 D1 |
 | S2.2 | TCC 的 LGPL-2.1 合规（COPYING + 源码获取途径）✅ 2026-11-01（`tcc/COPYING` LGPL-2.1 全文 + `tcc/THIRD_PARTY_LICENSES.md`） | **P0** | 20 min | — |
 | S2.3 | 版本号统一（0.5.0 单一真相）✅ 2026-11-01（4 处收敛到 0.5.0） | **P0** | 30 min | — |
-| S2.4 | 建 `CHANGELOG.md` + 打第一个 tag（**CHANGELOG 已建 2026-11-01；tag 待 S1.2**） | P0 | 20 min | S2.3 |
+| S2.4 | 建 `CHANGELOG.md` + 打第一个 tag ✅ 2026-11-01（附注 tag **v0.5.0** 指向 `9f6500d`） | P0 | 20 min | S2.3 |
 | S3.1 | Makefile 加 `bootstrap` / `dist` / `test` 目标 ✅ 2026-11-01（本机实测 `mingw32-make` / `bootstrap` / `dist` / `test`） | **P0** | 40 min | — |
 | S3.2 | README 加「Quick Start」（放最前，不放进 §一 之后）✅ 2026-11-01（§零，含排错表） | **P0** | 40 min | S3.1 |
 | S3.3 | 依赖清单 `DEPENDENCIES.md`（openssl 3.x / python3 / Pillow / protobuf / libtcc）✅ 2026-11-01 | P0 | 30 min | — |
@@ -167,8 +167,8 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | S5.1 | ✅ | 复测 `bin/bshost tests/cases/apng.bs --run` → `rc=0`、**失败 0 项** |
 | S5.2 | ✅ | `inject_base_sync` **68 对 diff=0**（§277 记的那三对图像域基线已闭合） |
 | S5.3 | ✅ | `run.sh` `CASE_TIMEOUT` 240 → **400s**；同时更正计划里那句「余量仅 3–7%」—— 那是 **120s 时代**的读数（116/120），240s 对 116s 的余量是 ~107% |
-| S2.4 | ⏳ | `CHANGELOG.md` 已建（0.5.0 条目）；**tag 仍待 S1.2 首次提交之后** |
-| S1.2 | ⏸ | 仍未执行 —— 提交需人工确认。★本轮清点：`.github/`、`DEPENDENCIES.md`、`plans/release_readiness.md`、`CHANGELOG.md` 至今**全是未跟踪文件**（`??`），即「发布就绪计划」本身还没进过库 |
+| S2.4 | ✅ | 附注 tag **v0.5.0** 已打在 commit `9f6500d` 上（2026-11-01） |
+| S1.2 | ✅ | commit `9f6500d`（920 files，+105493/−1080）。★提交前清扫：删除 2 个一次性 tmp 审计件（`tmp_scan_restore.py`/`tmp_sr.log`）；`.gitignore` 补 `/libtcc.dll`（根目录构建副本，与 `bin/libtcc.dll` 同类，留档不进库）；**vendored `tcc/libtcc.dll` 入库**——Makefile 的 `copy /Y tcc\libtcc.dll bin\` 证实它是 fresh clone 引导链的必需件，此前从未被跟踪是个缺口 |
 | S10.1 | ✅ | README §十四 与 §结语两处「15 支格式」→ **20 支**（12 document + 8 data，附 `grep -l ir_model_create L4-domain/codec/*/*.bs \| wc -l` 复算命令，2026-11-01 实测 20） |
 | S10.2 | ✅ | `bug.md §283` 已落盘（bug.md:21188），悬空引用核销 |
 | S10.3 | ✅ | `L4-domain/README.md`：`gui/` 七支 → **八支**（补 `gui_icon`）；「图标、后端仍欠」→「**图标已落地**（484 行 / 20 支 `fn`，门禁 `gui_icon`）、后端仍欠」 |
