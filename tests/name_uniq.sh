@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # 全库顶层函数重名检查：BS 没有命名空间，一个文件只要 import 闭包里出现两个同名顶层
 # 函数，后声明的那个就把前一个遮掉 —— 于是**类型不同的同名函数会在调用点报类型错**。
+# ★而类型**相同**的那一对**完全静默**：`--check` 一个字都不报，实际生效的是
+#   **先 import 的那一份**，新写的那一份一次都不会被执行。bug.md §282 实测踩过：
+#   新写的 `hub_deflate_stored` 被 `hub_deflate.bs` 里一个零调用者的同名旧函数遮住，
+#   症状是「stored 档产出的字节与我刚写的那份不符」—— 本闸一跑就指名道姓。
+#   ⇒ 2026-10-31 起本闸进 `tests/all_gates.sh` 默认集（此前它只能手动跑，所以没人跑）。
 # 用法: bash tests/name_uniq.sh        # 无违规退 0，有违规退 1 并逐条指名
 set -u
 cd "$(dirname "$0")/.." || exit 1
@@ -58,6 +63,8 @@ def closure(p, seen=None):
 # ---- 判据：每个文件的闭包内，同一函数名只能被一个文件声明一次 ----
 # 注意判据的形状：**不是**「全库不许重名」（用例各写各的 c1/b2i 是常态，全库重名有几百处），
 # 而是「同一个闭包里不许有两个声明」—— 因为遮蔽只在这时候才发生。
+# ★这一格补的是 `--check` 的那半边盲区：它只在两侧**类型不同**时于调用点报类型错，
+#   类型相同的一对**静默取先 import 的那份**（bug.md §282 实测）。
 bad = defaultdict(list)
 for p in sorted(files):
     seen = defaultdict(list)
@@ -80,5 +87,7 @@ if n_pairs:
         print('\n%s  (%d)' % (p, len(v)))
         for name, locs in v:
             print('   %s: %s' % (name, ', '.join('%s:%d' % (q, l) for q, l in locs)))
+    print('RESULT: FAIL')
     sys.exit(1)
+print('RESULT: PASS')
 PY

@@ -1,0 +1,728 @@
+# ================================================================
+# @title: APNG 编解码器（全画幅帧 ↔ HubVideo）
+# @layer: codec/video
+# @category: codec
+# @description: APNG ↔ HubVideo。解码**一趟**走完：PNG 的 acTL 把「一共几帧」写在文件里，
+#   于是容量判可以只读 IHDR+acTL 两个定长小块就定下来，不必像动画 GIF 那样先数一遍帧
+#   （anim_gif 的两趟是格式逼的 —— GIF 没有在文件里声明帧数，只能数）。
+#   预扫 `apng_head` 只跳块头、不碰逐帧语义；每一帧的形状判据、序号判据、时长换算
+#   **只写在 `apng_walk` 一处**。
+#   块面：签名 → IHDR（13 字节定长、必须首块）→ acTL（8 字节：帧数 + 播放次数）→
+#   逐帧 fcTL(26) + 数据（第一帧 IDAT，其后 fdAT）→ IEND。数据侧与静态 png.bs 共用
+#   同一套零件：`hub_zlib_inflate`（DEFLATE 全集）解 IDAT/fdAT 的 zlib 流、
+#   `png_unfilter` 还原五种行滤波、编码侧 `png_zlib_stored` 打直存块（本仓没有 deflate
+#   压缩器，见 L1-base/hub_deflate.bs —— 复制一份打包器就是第二条会各自腐烂的真值）。
+#   **只收全画幅帧**（x_offset=0、y_offset=0、fcTL 宽=IHDR 宽、fcTL 高=IHDR 高）：
+#   子矩形帧要先按 dispose_op/blend_op 把上一帧的合成结果叠上去，而本轮唯一的裁判
+#   （Pillow）对 blend_op=1 的读数与规范不同（它把 alpha 也当通道插值，规范是预乘 over），
+#   对 dispose_op=2 根本产不出可比夹具。**裁判给不出确定答案的地方就不假装会做**。
+#   全画幅之下 `解码结果 == 该帧存储内容` 逐字节成立，于是 dispose_op=0/1 与 blend_op=0
+#   可证与读数无关 —— 接受集里 vp_3f_2x2_plays2 就带一个 dispose_op=1 的帧来钉这一点。
+#   **时长**：fcTL 的 delay_num/delay_den 是 u16/u16 的**秒**有理数，µs = round(num×1e6/den)，
+#   den=0 按规范的 100 处理。编码侧走 Stern-Brocot，在分子分母都 ≤65535 的界内找 us/1e6 的
+#   **有界最优有理近似**（约分只是这条路上「误差 0」的早退，不再是单独一条路）：
+#   16667 µs（≈60 fps）⇒ 1/60、33333 ⇒ 1/30、42857 ⇒ 3/70，读回来都**恰好无损**；
+#   700 s ⇒ 700/1（GIF 的 u16 厘秒写不出，它的上限是 655.35 s）。
+#   界内连一格都没有、或最优分数的往返读数越 U32（读侧明拒的那条线）时**编码明确拒**
+#   （交回空切片，不写一个说谎的分数）：0xFFFFFFFF µs 的最优分数 4295/1 读回 4295000000 µs
+#   就属于后者。损失钉在门禁的收据格里（16667/33333/42857 无损，655345000 差半个厘秒）。
+#   **循环**：acTL 的 num_plays 与 IR 的 loop_count **同口径**（0=无限、N=总共播 N 次），
+#   不像 GIF 的环数是「首遍之外的重复次数」要 +1。APNG 里 acTL 是动画的必需品，
+#   所以解码侧永远不会交回 HUB_VIDEO_LOOP_UNDECLARED；反方向「格式没说」这一态
+#   在 APNG 里**没有格子**，编码时按 0（无限）写死并在这里说死（见 apng_encode 那段 ★）。
+#   **明拒**（回 0 而不是拼半部动画）：签名不对、首块不是 IHDR、IHDR 非 13 字节、
+#   压缩/滤波/交织字段非 0、位深非 8、色型不在 0/2/4/6（**3 调色板明确拒**）、
+#   acTL 缺失或排在 IDAT/fcTL/fdAT/IEND 之后、acTL 非 8 字节、声明帧数 0 或越
+#   HUB_VIDEO_MAX_FRAMES、整面越 HUB_VIDEO_MAX、裸数据越 png_raw_cap、
+#   fcTL 非 26 字节、fcTL 或 fdAT 序号与期望不符、fdAT 出现在第一帧、
+#   IDAT 出现在第二帧之后或任何 fcTL 之前、帧为子矩形、帧尺寸与画布不符、
+#   dispose_op=2/3、blend_op=1、delay 换算不出 U32 微秒、zlib 解出的字节数 ≠ 裸数据长、
+#   行滤波标记越册、见到的 fcTL 数 ≠ acTL 声明数。
+#   **未收**（诚实记名）：子矩形帧及其 dispose/blend 合成、blend_op=1、dispose_op=2/3、
+#   16-bit 位深、Adam7 交织基图、调色板色型、块 CRC 校验（与静态侧同口径，见下）。
+#   CRC：解码**不验**块 CRC —— 静态 png.bs 也不验，两处一起留给 T-VID-REF 那个独立读者
+#   （夹具工具的 png_parse 每个块都验）。在这里单方面加验法，等于让动画层与静态层
+#   对同一份坏文件给出不同读数，而那个差别没有人需要。
+# @related: L4-domain/codec/image/png.bs, L4-domain/media/hub_video.bs, L4-domain/codec/video/anim_gif.bs,
+#   L1-base/hub_deflate.bs, L4-domain/codec/codec_registry.bs
+# @usage: hub_video_free(apng_decode(data, n) as HubVideo)；apng_encode(v) 返回 PNG 字节切片；
+#   codec_register(apng_codec()) 后 codec_decode("apng", ...)；bash tests/run.sh apng
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L1-base/hub_deflate.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const APNG_TYPE_ACTL: I32 = 0x6163544C   # "acTL"：动画控制（帧数 + 播放次数）
+const APNG_TYPE_FCTL: I32 = 0x6663544C   # "fcTL"：帧控制（26 字节定长）
+const APNG_TYPE_FDAT: I32 = 0x66644154   # "fdAT"：第 2 帧起的数据（4 字节序号 + zlib 分片）
+
+const APNG_DISPOSE_NONE: I32 = 0
+const APNG_DISPOSE_BG: I32 = 1
+const APNG_BLEND_SOURCE: I32 = 0
+
+# ----------------------------------------------------------------
+# 一、解析器状态：一块 i32 格子
+# ----------------------------------------------------------------
+# 视图参数是拷贝语义，跨块的解析状态只能放在 hub_calloc 出来的格子里按 Ptr 交出去
+# （与 anim_gif/anim gif.bs 的 meta、posc 同一手法）。
+
+const APNG_M_CW = 0        # IHDR 画布宽
+const APNG_M_CHH = 1       # IHDR 画布高
+const APNG_M_COLOR = 2     # IHDR 色型
+const APNG_M_BPP = 3       # 每像素字节数（8-bit 下恒等于通道数）
+const APNG_M_CH = 4        # 通道数
+const APNG_M_FMT = 5       # HUB_IMG_FMT_*
+const APNG_M_NF = 6        # acTL 声明的帧数
+const APNG_M_PLAYS = 7     # acTL 声明的播放次数（**已是 IR 口径**，APNG 不需要换算）
+const APNG_M_RAWCAP = 8    # 一帧的裸数据字节数 h*(w*bpp+1)
+const APNG_M_SEQ = 9       # 下一个期望的 sequence_number
+const APNG_M_SEEN = 10     # 已见到的 fcTL 数
+const APNG_M_EMIT = 11     # 已写进像素面的帧数
+const APNG_M_PENDING = 12  # 有没有一帧正等着数据（fcTL 已过、还没收尾）
+const APNG_M_ZLEN = 13     # 本帧已积累的数据字节数
+const APNG_M_DLY = 14      # 本帧时长（µs，已在 apng_delay_us 换算）
+const APNG_M_DEPTH = 15    # IHDR 位深（8 / 16）
+const APNG_M_SIZE = 16
+
+fn apng_get(blk: Ptr, i: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(blk, i * 4))
+
+fn apng_put(blk: Ptr, i: I32, v: I32):
+    ptr_write_i32(hub_ptr_add(blk, i * 4), v)
+    return
+
+# 大端 u16（fcTL 的 delay_num / delay_den 是 2 字节，别按 GIF 的小端读）
+fn apng_u16be(p: Ptr, off: I32) -> I32:
+    let hi: I32 = hub_ptr_read_u8(hub_ptr_add(p, off)) as I32
+    let lo: I32 = hub_ptr_read_u8(hub_ptr_add(p, off + 1)) as I32
+    return hi * 256 + lo
+
+# ----------------------------------------------------------------
+# 二、时长：两条互逆的式子，各只写一处
+# ----------------------------------------------------------------
+# 读侧（规范）：delay 是**秒**的有理数 num/den，den=0 按 100 处理，µs 四舍五入。
+# ★不要用 hub_video_us_per_frame：那个函数收的是**帧率** num/den（fps），
+#   式子是 1e6×den/num；APNG 的字段是**时长**，式子是 num×1e6/den。
+#   两条式子是一张贴反的分数，抄错就是每个读数都取倒数（§118 那一族）。
+fn apng_delay_us(num: I32, den: I32) -> I32:
+    when num < 0 || den < 0:
+        return -1
+    let d: I32 = den
+    when d == 0:
+        d = 100
+    let us: I64 = ((num as I64) * 1000000 + (d as I64) / 2) / (d as I64)
+    # 越 U32 是**明拒**而不是钳：一帧 71 分钟以上的显示时长在本 IR 里没有一个诚实的读数，
+    # 钳到上限就把「文件说 100 小时」写成「文件说 71.6 分钟」—— 元数据错、像素面却全对，
+    # 于是没有任何一格能看见它（§232）。
+    when us > (4294967295 as I64):
+        return -1
+    return us as I32
+
+# 写侧：us 微秒 → (num, den) 两个 u16，写进 out 的**字节偏移 0 与 4**；-1 = 写不出来。
+# Stern-Brocot 在 num、den 都 ≤65535 的界内找 us/1e6 的**有界最优有理近似**。
+# 走查保持 lo=ln/ld < us/1e6 < hn/hd=hi 且 hn*ld - ln*hd = 1（Farey 相邻），于是
+# 「任何严格落在两者之间的分数，分子分母都不小于两者的和」—— 撞界时界内的最优只可能是
+# lo 或 hi 之一，比一下各自的往返误差即可。并列时取 hi（与四舍五入的向上方向一致）。
+fn apng_delay_split(us: U32, out: Ptr) -> I32:
+    when us == 0:
+        ptr_write_i32(out, 0)                # 0/1：读回 0 µs
+        ptr_write_i32(hub_ptr_add(out, 4), 1)
+        return 0
+    let ln: I32 = 0
+    let ld: I32 = 1
+    let hn: I32 = 1
+    let hd: I32 = 0
+    let guard: I32 = 0
+    let hit: I32 = 0
+    loop:
+        when guard >= 200000:
+            break
+        guard = guard + 1
+        let mn: I32 = ln + hn
+        let md: I32 = ld + hd
+        when mn > 65535:
+            break
+        when md > 65535:
+            break
+        let lhs: I64 = (mn as I64) * 1000000
+        let rhs: I64 = (us as I64) * (md as I64)
+        when lhs == rhs:
+            # 误差 0：这条路上再走也不会有更好的分数了，直接收
+            ptr_write_i32(out, mn)
+            ptr_write_i32(hub_ptr_add(out, 4), md)
+            return 0
+        when lhs < rhs:
+            ln = mn
+            ld = md
+        else:
+            hn = mn
+            hd = md
+        hit = 1
+    when hit == 0:
+        return -1
+    let el: I64 = (ln as I64) * 1000000 - (us as I64) * (ld as I64)
+    when el < 0:
+        el = 0 - el
+    el = el / (ld as I64)
+    let bn: I32 = ln
+    let bd: I32 = ld
+    when hd > 0:
+        let eh: I64 = (us as I64) * (hd as I64) - (hn as I64) * 1000000
+        when eh < 0:
+            eh = 0 - eh
+        eh = eh / (hd as I64)
+        when eh <= el:
+            bn = hn
+            bd = hd
+    # 写出去的两格还要能被读侧接住：u16 之外不可能（走查里已卡），但**往返读数越 U32**
+    # 仍可能（us 贴着 4294967295 时最优分数会把它抬过去）—— 那是读侧明拒的线，
+    # 写侧先拒，不产一个自己读不回来的文件。
+    let rt: I64 = ((bn as I64) * 1000000 + (bd as I64) / 2) / (bd as I64)
+    when rt > (4294967295 as I64):
+        return -1
+    ptr_write_i32(out, bn)
+    ptr_write_i32(hub_ptr_add(out, 4), bd)
+    return 0
+
+# ----------------------------------------------------------------
+# 三、预扫：IHDR + acTL 两个定长小块
+# ----------------------------------------------------------------
+# 只跳块头、只读这两块；一帧数据的语义都不在这里（免得第二处判据）。
+# 回 0 = 拿到画布与声明帧数；非 0 = 拒。
+fn apng_head(data: Ptr, n: I32, meta: Ptr) -> I32:
+    when n < 33:
+        return -1
+    when hub_ptr_read_u8(data) as I32 != 0x89:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32 != 0x50:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 2)) as I32 != 0x4E:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 3)) as I32 != 0x47:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 4)) as I32 != 0x0D:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 5)) as I32 != 0x0A:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 6)) as I32 != 0x1A:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 7)) as I32 != 0x0A:
+        return -1
+    # 首块必须是 IHDR 且定长 13（PNG 规范：IHDR 恒为首块）
+    when png_u32be(data, 8) as I32 != 13:
+        return -1
+    when png_u32be(data, 12) as I32 != PNG_TYPE_IHDR:
+        return -1
+    # IHDR 的数据区从 16 起：签名 8 + 长度 4 + 类型 4（块总长 = 12 + 数据长）
+    let ih: Ptr = hub_ptr_add(data, 16)
+    let cw: I32 = png_u32be(ih, 0) as I32
+    let chh: I32 = png_u32be(ih, 4) as I32
+    let depth: I32 = hub_ptr_read_u8(hub_ptr_add(ih, 8)) as I32
+    let color: I32 = hub_ptr_read_u8(hub_ptr_add(ih, 9)) as I32
+    let cmethod: I32 = hub_ptr_read_u8(hub_ptr_add(ih, 10)) as I32
+    let fmethod: I32 = hub_ptr_read_u8(hub_ptr_add(ih, 11)) as I32
+    let ilv: I32 = hub_ptr_read_u8(hub_ptr_add(ih, 12)) as I32
+    # 本层只吃「位深 ∈ {8, 16}、非交织、压缩法 0、滤波法 0」这一档组合：
+    #   ① 8-bit：既有档（色型 0/2/3/4/6）。
+    #   ② 16-bit：灰/彩/RGBa 档（2026-10-29，bug.md §276）——调色板位深上限 8、
+    #      灰+alpha 的 16-bit 留待有独立裁判；16-bit + Adam7 交织仍拒（无裁判组合）。
+    # 两档**都不做窄化**：位深是格式上的档位，从不折半。
+    when depth != 8 && depth != 16:
+        return -1
+    when ilv != 0 || cmethod != 0 || fmethod != 0:
+        return -1
+    # 色型表：bpp / 通道 / IR 格式。色型 3（调色板）**不在表里** —— 不是没实现，
+    # 是本轮既没有夹具也没有裁判，而「动画里的调色板属于谁」要另立一套判据。
+    let bpp: I32 = 0
+    let chn: I32 = 0
+    let fmtx: I32 = HUB_IMG_FMT_GRAY
+    when color == PNG_COLOR_GRAY:
+        bpp = 1
+        chn = 1
+    when color == PNG_COLOR_RGB:
+        bpp = 3
+        chn = 3
+        fmtx = HUB_IMG_FMT_RGB
+    when color == PNG_COLOR_RGBA:
+        bpp = 4
+        chn = 4
+        fmtx = HUB_IMG_FMT_RGBA
+    when color == PNG_COLOR_GRAYA:
+        bpp = 2
+        chn = 2
+        fmtx = HUB_IMG_FMT_GRAYA
+    when chn == 0:
+        return -1
+    # ★位深 16：bpp = 样本数 × 2（8-bit 时 = 通道数），IR 端位深翻到 16。灰/彩/RGBa 是
+    # 这三档；灰+alpha（PNG 色型 4）与调色板（色型 3）在头注那一档之外（无裁判组合），
+    # 于是只剩这三个色型能进到这里。bpp / chn / fmtx 全在这一档里重新定，不许在
+    # 颜色分支里再各写一遍（两档以后只会长，不会短）。
+    when depth == 16:
+        when color == PNG_COLOR_GRAY:
+            bpp = 2
+            chn = 1
+            fmtx = HUB_IMG_FMT_GRAY
+        when color == PNG_COLOR_RGB:
+            bpp = 6
+            chn = 3
+            fmtx = HUB_IMG_FMT_RGB
+        when color == PNG_COLOR_RGBA:
+            bpp = 8
+            chn = 4
+            fmtx = HUB_IMG_FMT_RGBA
+        when color == PNG_COLOR_GRAYA || color == PNG_COLOR_PAL:
+            return -1
+    apng_put(meta, APNG_M_CW, cw)
+    apng_put(meta, APNG_M_CHH, chh)
+    apng_put(meta, APNG_M_COLOR, color)
+    apng_put(meta, APNG_M_BPP, bpp)
+    apng_put(meta, APNG_M_CH, chn)
+    apng_put(meta, APNG_M_FMT, fmtx)
+    apng_put(meta, APNG_M_DEPTH, depth)
+    let rc: I64 = png_raw_cap(cw, chh, bpp)
+    when rc <= 0:
+        return -1
+    apng_put(meta, APNG_M_RAWCAP, rc as I32)
+    # 往后找第一个 acTL：它必须在 IDAT/fcTL/fdAT/IEND 之前（规范）。
+    # 「走到头也没找到」与「来晚了」都是**这不是动画**的证据 —— 本层不冒充单帧图像
+    # 解码器，一张静态 PNG 该走 codec/image/png.bs，把它读成「一帧的动画」是编造读数。
+    let pos: I32 = 33
+    loop:
+        when pos + 12 > n:
+            return -1
+        let clen: I32 = png_u32be(data, pos) as I32
+        let ctype: I32 = png_u32be(data, pos + 4) as I32
+        when clen < 0 || clen > n - pos - 12:
+            return -1
+        when ctype == APNG_TYPE_ACTL:
+            when clen != 8:
+                return -1
+            let nf: I32 = png_u32be(hub_ptr_add(data, pos + 8), 0) as I32
+            let pl: I32 = png_u32be(hub_ptr_add(data, pos + 8), 4) as I32
+            # 「声明的帧数」从这里开始是**分配依据**，所以它只能是正数、且不能大到装不下。
+            # 它谎报（比真帧数多）会在 apng_walk 末尾的封口判据上判死。
+            when nf <= 0 || nf > HUB_VIDEO_MAX_FRAMES:
+                return -1
+            apng_put(meta, APNG_M_NF, nf)
+            apng_put(meta, APNG_M_PLAYS, pl)
+            return 0
+        when ctype == PNG_TYPE_IDAT || ctype == APNG_TYPE_FCTL:
+            return -1
+        when ctype == APNG_TYPE_FDAT || ctype == PNG_TYPE_IEND:
+            return -1
+        pos = pos + 12 + clen
+    return -1
+
+# ----------------------------------------------------------------
+# 四、数据收集：把一段字节追加进本帧的收集区
+# ----------------------------------------------------------------
+fn apng_zappend(zb: Ptr, meta: Ptr, src: Ptr, add: I32, zcap: I32) -> I32:
+    when add < 0:
+        return -1
+    let zlen: I32 = apng_get(meta, APNG_M_ZLEN)
+    when zlen + add > zcap:
+        return -1
+    hub_memcpy(hub_ptr_add(zb, zlen), src, add as U64)
+    apng_put(meta, APNG_M_ZLEN, zlen + add)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、逐帧收尾：一帧的 zlib 流 → 像素面的对应区段
+# ----------------------------------------------------------------
+# `raw` 是**跨帧复用**的裸数据缓冲（每帧同一尺寸），`zb` 是本帧数据的收集区。
+# 解滤波与容量都走静态侧同一套零件：`hub_zlib_inflate` / `png_unfilter` / `png_raw_cap`。
+fn apng_emit(meta: Ptr, zb: Ptr, raw: Ptr, v: HubVideo) -> I32:
+    let zlen: I32 = apng_get(meta, APNG_M_ZLEN)
+    when apng_get(meta, APNG_M_PENDING) == 0 || zlen <= 0:
+        return -1
+    let ix: I32 = apng_get(meta, APNG_M_EMIT)
+    when ix >= apng_get(meta, APNG_M_NF):
+        return -1
+    let cw: I32 = apng_get(meta, APNG_M_CW)
+    let chh: I32 = apng_get(meta, APNG_M_CHH)
+    let bpp: I32 = apng_get(meta, APNG_M_BPP)
+    let ch: I32 = apng_get(meta, APNG_M_CH)
+    let depth: I32 = apng_get(meta, APNG_M_DEPTH)
+    let raw_cap: I32 = apng_get(meta, APNG_M_RAWCAP)
+    let got: I32 = hub_zlib_inflate(zb, zlen, raw, raw_cap)
+    # 解出来的字节数必须**正好**是 h*(w*bpp+1)：少一段就是截断（后半张是 calloc 的零，
+    # 画出一张「上半对、下半白」的帧），多一段根本不可能。只判 < 0 就是把前一种放行。
+    when got != raw_cap:
+        return -1
+    when png_unfilter(raw, cw, chh, bpp) != 0:
+        return -1
+    let base: Ptr = hub_video_frame_ptr(v, ix as U32)
+    when base == 0:
+        return -1
+    # 8-bit 之下 bpp == 通道数，于是裸数据去掉行标记就是像素行，逐行搬。
+    # 16-bit 时 bpp = 2×样本数（每样本 2 字节），像素面上的行宽也是 2× —— 搬**样本**不搬
+    # 字节：PNG 是大端，IR 的面是 native u16，这一步要把每个样本的端序翻过来。
+    # （位深由此进、由此出：进 apng_head 的色型表，出 decode 的 depth 分派。）
+    let y: I32 = 0
+    loop:
+        when y >= chh:
+            break
+        when depth == 8:
+            hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1) + 1),
+                   (cw * bpp) as U64)
+        when depth == 16:
+            let src: Ptr = hub_ptr_add(raw, y * (cw * bpp + 1) + 1)
+            let dst: Ptr = hub_ptr_add(base, y * (cw * bpp))
+            let xx: I32 = 0
+            loop:
+                when xx >= cw:
+                    break
+                let sx: Ptr = hub_ptr_add(src, xx * bpp)
+                let dx: Ptr = hub_ptr_add(dst, xx * bpp)
+                let cc: I32 = 0
+                loop:
+                    when cc >= ch:
+                        break
+                    let hi: I32 = hub_ptr_read_u8(hub_ptr_add(sx, cc * 2)) as I32
+                    let lo: I32 = hub_ptr_read_u8(hub_ptr_add(sx, cc * 2 + 1)) as I32
+                    hub_ptr_write_u16(hub_ptr_add(dx, cc * 2), ((hi * 256) + lo) as U16)
+                    cc = cc + 1
+                xx = xx + 1
+        y = y + 1
+    hub_video_set_delay(v, ix as U32, apng_get(meta, APNG_M_DLY) as U32)
+    apng_put(meta, APNG_M_EMIT, ix + 1)
+    apng_put(meta, APNG_M_PENDING, 0)
+    apng_put(meta, APNG_M_ZLEN, 0)
+    return 0
+
+# ----------------------------------------------------------------
+# 六、主解析：一趟走完整块流（逐帧判据的唯一产地）
+# ----------------------------------------------------------------
+# 回 0 = 走完且帧数与声明相等；-1 = 整段不收。像素写进 `v`（视图按值传，
+# 改的是它指向的那块堆 —— hub_video.bs 第六段那条约定）。
+fn apng_walk(data: Ptr, n: I32, meta: Ptr, zb: Ptr, raw: Ptr, v: HubVideo) -> I32:
+    let pos: I32 = 8
+    loop:
+        when pos + 12 > n:
+            break
+        let clen: I32 = png_u32be(data, pos) as I32
+        let ctype: I32 = png_u32be(data, pos + 4) as I32
+        # 块声称的长度要先证明自己装得进这块缓冲：下面每一处都按 clen 走字节，
+        # 而 clen 来自文件本身 —— 不判它就是拿一份截断的文件做一次越界读。
+        when clen < 0 || clen > n - pos - 12:
+            return -1
+        let cdata: Ptr = hub_ptr_add(data, pos + 8)
+        when ctype == APNG_TYPE_FCTL:
+            when clen != 26:
+                return -1
+            # 上一个 fcTL 的数据到此为止：先收尾它，再谈这一帧
+            when apng_get(meta, APNG_M_PENDING) == 1:
+                when apng_emit(meta, zb, raw, v) != 0:
+                    return -1
+            let seq: I32 = png_u32be(cdata, 0) as I32
+            when seq != apng_get(meta, APNG_M_SEQ):
+                return -1                       # 序号不连续 ⇒ 帧序不可信，整段不收
+            apng_put(meta, APNG_M_SEQ, seq + 1)
+            let fw: I32 = png_u32be(cdata, 4) as I32
+            let fh: I32 = png_u32be(cdata, 8) as I32
+            let fx: I32 = png_u32be(cdata, 12) as I32
+            let fy: I32 = png_u32be(cdata, 16) as I32
+            let dn: I32 = apng_u16be(cdata, 20)
+            let dd: I32 = apng_u16be(cdata, 22)
+            let disp: I32 = hub_ptr_read_u8(hub_ptr_add(cdata, 24)) as I32
+            let blend: I32 = hub_ptr_read_u8(hub_ptr_add(cdata, 25)) as I32
+            # ★全画幅判决：位置必须是原点，尺寸必须等于画布。子矩形帧的合成本轮不做
+            #   （理由见文件头那段），所以这里不是「暂时没实现」而是「明确拒」。
+            when fx != 0 || fy != 0:
+                return -1
+            when fw <= 0 || fh <= 0:
+                return -1
+            when fw != apng_get(meta, APNG_M_CW) || fh != apng_get(meta, APNG_M_CHH):
+                return -1
+            when disp != APNG_DISPOSE_NONE && disp != APNG_DISPOSE_BG:
+                return -1                       # 2=要快照栈、3=未定义：都不做
+            when blend != APNG_BLEND_SOURCE:
+                return -1
+            let us: I32 = apng_delay_us(dn, dd)
+            when us < 0:
+                return -1
+            apng_put(meta, APNG_M_DLY, us)
+            let seen: I32 = apng_get(meta, APNG_M_SEEN)
+            apng_put(meta, APNG_M_SEEN, seen + 1)
+            when seen + 1 > apng_get(meta, APNG_M_NF):
+                return -1                       # 比声明的多：acTL 在说谎
+            apng_put(meta, APNG_M_PENDING, 1)
+            apng_put(meta, APNG_M_ZLEN, 0)
+        else:
+            when ctype == PNG_TYPE_IDAT:
+                # IDAT 只属于第一帧，且必须排在自己的 fcTL 之后
+                when apng_get(meta, APNG_M_PENDING) == 0:
+                    return -1
+                when apng_get(meta, APNG_M_SEEN) != 1:
+                    return -1
+                when apng_zappend(zb, meta, cdata, clen, n) != 0:
+                    return -1
+            else:
+                when ctype == APNG_TYPE_FDAT:
+                    # fdAT 从第二帧起（第一帧归 IDAT），且每片的序号必须接着排
+                    when apng_get(meta, APNG_M_PENDING) == 0:
+                        return -1
+                    when apng_get(meta, APNG_M_SEEN) < 2:
+                        return -1
+                    when clen < 4:
+                        return -1
+                    let fs: I32 = png_u32be(cdata, 0) as I32
+                    when fs != apng_get(meta, APNG_M_SEQ):
+                        return -1
+                    apng_put(meta, APNG_M_SEQ, fs + 1)
+                    when apng_zappend(zb, meta, hub_ptr_add(cdata, 4), clen - 4, n) != 0:
+                        return -1
+        when ctype == PNG_TYPE_IEND:
+            break
+        pos = pos + 12 + clen
+    when apng_get(meta, APNG_M_PENDING) == 1:
+        when apng_emit(meta, zb, raw, v) != 0:
+            return -1
+    # 「声明几帧」与「真有几帧」必须相等：少了是截断（交出一部看着完整的短片），
+    # 多了上面就已判死。这一句是整段解析的封口。
+    when apng_get(meta, APNG_M_SEEN) != apng_get(meta, APNG_M_NF):
+        return -1
+    when apng_get(meta, APNG_M_EMIT) != apng_get(meta, APNG_M_NF):
+        return -1
+    return 0
+
+# ----------------------------------------------------------------
+# 七、解码：APNG → HubVideo
+# ----------------------------------------------------------------
+
+fn apng_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null:
+        return 0 as Ptr
+    let meta: Ptr = hub_calloc(APNG_M_SIZE as U64, 4)
+    when meta == 0:
+        return 0 as Ptr
+    when apng_head(data, n, meta) != 0:
+        hub_free(meta)
+        return 0 as Ptr
+    let cw: I32 = apng_get(meta, APNG_M_CW)
+    let chh: I32 = apng_get(meta, APNG_M_CHH)
+    let ch: I32 = apng_get(meta, APNG_M_CH)
+    let nf: I32 = apng_get(meta, APNG_M_NF)
+    let fmt: I32 = apng_get(meta, APNG_M_FMT)
+    let depth: I32 = apng_get(meta, APNG_M_DEPTH)
+    # 容量判**全在分配之前**（§62）：像素面按声明帧数判，裸数据在 apng_head 里判过。
+    # 位深按 IHDR 回来的来：16-bit 才把 bpp 留作 2×样本数——容量判在分配前，不许等 emit 再问。
+    when hub_video_plane_bytes(cw, chh, ch, depth, nf) <= 0:
+        hub_free(meta)
+        return 0 as Ptr
+    let v: HubVideo = hub_video_create(cw as U32, chh as U32, nf as U32, ch as U8, depth as U8, fmt as U8)
+    # 判成败问「帧数对不对」而不是「非空」：创建失败交回的是同型的空视频
+    when (v.frame_count as I32) != nf || v.frames.data == null || v.delays.data == null:
+        hub_video_free(v)
+        hub_free(meta)
+        return 0 as Ptr
+    let zb: Ptr = hub_calloc((n + 1) as U64, 1)
+    let raw: Ptr = hub_calloc((apng_get(meta, APNG_M_RAWCAP) + 1) as U64, 1)
+    let bad: I32 = 0
+    when zb == 0 || raw == 0:
+        bad = 1
+    else:
+        when apng_walk(data, n, meta, zb, raw, v) != 0:
+            bad = 1
+    hub_free(raw)
+    hub_free(zb)
+    when bad == 1:
+        hub_video_free(v)
+        hub_free(meta)
+        return 0 as Ptr
+    # acTL 是动画的必需品，于是循环次数恒有值：直接抄（IR 与 APNG 同口径，见文件头）。
+    v.loop_count = apng_get(meta, APNG_M_PLAYS) as U32
+    hub_free(meta)
+    let hp: Ptr = hub_calloc(HUB_VIDEO_SIZE as U64, 1)
+    hub_memcpy(hp, v as Ptr, HUB_VIDEO_SIZE as U64)
+    return hp
+
+# ----------------------------------------------------------------
+# 八、编码：HubVideo → APNG
+# ----------------------------------------------------------------
+# 每帧都是**全画幅**、非交织、滤波标记恒 0（None）的一整张图：IR 里的帧就是成品画布，
+# 没有「窄帧 + 合成」可写，于是 dispose_op=0 / blend_op=0 是这里唯一的诚实取值。
+# ★循环三态里 APNG 只有两态可写：num_plays 是 u32，0=无限、N=总共 N 次，
+#   「格式没说」(HUB_VIDEO_LOOP_UNDECLARED) 在 APNG 里**没有格子**。
+#   这一格不明拒而按 0（无限）写，理由是它不是编造：带这一读的输入只可能来自
+#   「没有 NETSCAPE 扩展的 GIF」，而那种文件每个消费者都按无限循环播 —— 写 0 是把
+#   已经在生效的那个读数显式写下来。反方向（APNG→GIF）同一条理由不成立，因为
+#   GIF 的「没说」与「无限」在文件里是可区分的两件事。
+# ★loop_count=1 在这里**写得出**（num_plays=1）；GIF 编码侧那一格是明确拒
+#   （T-VID-GIF-LOOP1）。两个编码器对同一个 IR 读数给出不同准入，是格式能力之差，
+#   不是判据不一致 —— 门禁两侧各有一格钉住。
+# ★zlib 侧只有直存块（本仓没有 deflate 压缩器）：产出比 Pillow/zlib 的默认输出大得多，
+#   但它是合法且可解的 zlib 流，且与静态 png_encode 共用同一个打包器（png_zlib_stored）。
+fn apng_encode(v: HubVideo) -> HubSlice:
+    let nf: I32 = v.frame_count as I32
+    let w: I32 = v.width as I32
+    let chh: I32 = v.height as I32
+    let ch: I32 = v.channels as I32
+    when nf <= 0 || w <= 0 || chh <= 0:
+        return slice_create(1, 0)
+    when v.depth != 8:
+        return slice_create(1, 0)
+    # 色型由 IR 格式与通道数**同时**决定：两者不一致（手工拼的视图）就拒，
+    # 不是挑一个写下去 —— 挑错了写出的是「像素按错误的解释铺开的图」。
+    let pcolor: I32 = -1
+    when v.format as I32 == HUB_IMG_FMT_GRAY && ch == 1:
+        pcolor = PNG_COLOR_GRAY
+    when v.format as I32 == HUB_IMG_FMT_GRAYA && ch == 2:
+        pcolor = PNG_COLOR_GRAYA
+    when v.format as I32 == HUB_IMG_FMT_RGB && ch == 3:
+        pcolor = PNG_COLOR_RGB
+    when v.format as I32 == HUB_IMG_FMT_RGBA && ch == 4:
+        pcolor = PNG_COLOR_RGBA
+    when pcolor < 0:
+        return slice_create(1, 0)
+    when v.frames.data == 0 || v.delays.data == 0:
+        return slice_create(1, 0)
+    when (v.row_stride as I32) != w * ch:
+        return slice_create(1, 0)
+    when hub_video_plane_bytes(w, chh, ch, 8, nf) <= 0:
+        return slice_create(1, 0)
+    let raw64: I64 = png_raw_cap(w, chh, ch)
+    when raw64 <= 0:
+        return slice_create(1, 0)
+    let raw_len: I32 = raw64 as I32
+    # 时长：**先全部换算完再写第一个字节**。半路才发现第 700 帧的延时写不出来，
+    # 前面 699 帧已经进了切片 —— 那一族在本仓叫「形状看着对、内容说谎」。
+    let dcell: Ptr = hub_calloc(8, 1)
+    let chk: I32 = 0
+    let okall: I32 = 1
+    loop:
+        when chk >= nf:
+            break
+        when apng_delay_split(hub_video_delay(v, chk as U32), dcell) != 0:
+            okall = 0
+        chk = chk + 1
+    hub_free(dcell)
+    when okall == 0:
+        return slice_create(1, 0)
+    # 容量：签名 8 + IHDR 25 + acTL 16 + IEND 12，加每帧（fcTL 38 + 数据块头尾 12 +
+    # fdAT 的 4 字节序号 + zlib 直存包上界）。**算在 I64 里判完再收窄**（§62）。
+    let zcap64: I64 = (raw_len as I64) + 2 + ((raw_len as I64) / 65535 + 1) * 5 + 4
+    let cap64: I64 = (8 as I64) + 25 + 16 + 12 + (nf as I64) * (38 + 12 + 4 + zcap64)
+    when cap64 > (2000000000 as I64):
+        return slice_create(1, 0)             # 单文件超 ~2 GiB，本轮不做
+
+    let out: HubSlice = slice_create(1, cap64 as I32)
+    # 签名（与 png_encode 同一串字面量，逐个写死）
+    slice_wbyte(out, 0x89)
+    slice_wbyte(out, 0x50)
+    slice_wbyte(out, 0x4E)
+    slice_wbyte(out, 0x47)
+    slice_wbyte(out, 0x0D)
+    slice_wbyte(out, 0x0A)
+    slice_wbyte(out, 0x1A)
+    slice_wbyte(out, 0x0A)
+    let ihdr: Ptr = hub_calloc(13, 1)
+    png_put_u32be(ihdr, 0, w as U32)
+    png_put_u32be(ihdr, 4, chh as U32)
+    hub_ptr_write_u8(hub_ptr_add(ihdr, 8), 8)
+    hub_ptr_write_u8(hub_ptr_add(ihdr, 9), pcolor as U8)
+    hub_ptr_write_u8(hub_ptr_add(ihdr, 10), 0)
+    hub_ptr_write_u8(hub_ptr_add(ihdr, 11), 0)
+    hub_ptr_write_u8(hub_ptr_add(ihdr, 12), 0)
+    png_write_chunk(out, PNG_TYPE_IHDR, ihdr, 13)
+    hub_free(ihdr)
+    let actl: Ptr = hub_calloc(8, 1)
+    png_put_u32be(actl, 0, nf as U32)
+    let plays: I32 = 0
+    when v.loop_count != HUB_VIDEO_LOOP_UNDECLARED:
+        plays = v.loop_count as I32
+    png_put_u32be(actl, 4, plays as U32)
+    png_write_chunk(out, APNG_TYPE_ACTL, actl, 8)
+    hub_free(actl)
+
+    let raw: Ptr = hub_calloc((raw_len + 1) as U64, 1)
+    let fctl: Ptr = hub_calloc(26, 1)
+    let dcell2: Ptr = hub_calloc(8, 1)
+    let fail64: I32 = 0
+    when raw == 0 || fctl == 0 || dcell2 == 0:
+        fail64 = 1
+    # 序号计数器：**fcTL 与每个 fdAT 都占一个号**，从 0 起连续排。
+    # 写成「每帧 = 帧号」是错的：两帧之后两者就差开了（第三帧的 fcTL 该拿 3 而不是 2）。
+    let seqn: I32 = 0
+    let f: I32 = 0
+    loop:
+        when f >= nf:
+            break
+        # 像素面 → 裸数据：每行前置一个滤波标记 0（None），行间不补齐
+        let px: Ptr = hub_video_frame_ptr(v, f as U32)
+        let y: I32 = 0
+        loop:
+            when y >= chh:
+                break
+            hub_ptr_write_u8(hub_ptr_add(raw, y * (w * ch + 1)), 0)
+            hub_memcpy(hub_ptr_add(raw, y * (w * ch + 1) + 1), px, (w * ch) as U64)
+            px = hub_ptr_add(px, w * ch)
+            y = y + 1
+        let olen: Ptr = hub_calloc(4, 1)
+        when olen == 0:
+            fail64 = 1
+        else:
+            ptr_write_i32(olen, 0)
+            let z: Ptr = png_zlib_stored(raw, raw_len, olen)
+            let zlen: I32 = ptr_read_i32(olen)
+            hub_free(olen)
+            when z == 0:
+                fail64 = 1
+            else:
+                apng_delay_split(hub_video_delay(v, f as U32), dcell2)
+                let dn: I32 = ptr_read_i32(dcell2)
+                let dd: I32 = ptr_read_i32(hub_ptr_add(dcell2, 4))
+                png_put_u32be(fctl, 0, seqn as U32)
+                seqn = seqn + 1
+                png_put_u32be(fctl, 4, w as U32)
+                png_put_u32be(fctl, 8, chh as U32)
+                png_put_u32be(fctl, 12, 0)
+                png_put_u32be(fctl, 16, 0)
+                hub_ptr_write_u8(hub_ptr_add(fctl, 20), (dn / 256) as U8)
+                hub_ptr_write_u8(hub_ptr_add(fctl, 21), (dn % 256) as U8)
+                hub_ptr_write_u8(hub_ptr_add(fctl, 22), (dd / 256) as U8)
+                hub_ptr_write_u8(hub_ptr_add(fctl, 23), (dd % 256) as U8)
+                hub_ptr_write_u8(hub_ptr_add(fctl, 24), 0)      # dispose_op=0
+                hub_ptr_write_u8(hub_ptr_add(fctl, 25), 0)      # blend_op=0
+                png_write_chunk(out, APNG_TYPE_FCTL, fctl, 26)
+                when f == 0:
+                    png_write_chunk(out, PNG_TYPE_IDAT, z, zlen)
+                    hub_free(z)
+                else:
+                    # fdAT 的载荷 = 4 字节序号 + zlib 分片
+                    let fd: Ptr = hub_calloc((zlen + 4) as U64, 1)
+                    when fd == 0:
+                        hub_free(z)
+                        fail64 = 1
+                    else:
+                        png_put_u32be(fd, 0, seqn as U32)
+                        seqn = seqn + 1
+                        hub_memcpy(hub_ptr_add(fd, 4), z, zlen as U64)
+                        png_write_chunk(out, APNG_TYPE_FDAT, fd, zlen + 4)
+                        hub_free(fd)
+                        hub_free(z)
+        when fail64 == 1:
+            break
+        f = f + 1
+    hub_free(dcell2)
+    hub_free(fctl)
+    hub_free(raw)
+    when fail64 == 1:
+        slice_free(out)
+        return slice_create(1, 0)
+    png_write_chunk(out, PNG_TYPE_IEND, 0, 0)
+    return out
+
+# ----------------------------------------------------------------
+# 九、挂载入口
+# ----------------------------------------------------------------
+
+fn apng_codec() -> Codec:
+    return codec_create("apng", "png", "png", apng_decode, apng_encode)

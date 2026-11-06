@@ -1,0 +1,509 @@
+# ================================================================
+# @title: WebVTT 编解码器门禁 — 文件标识、NOTE 跳过、cue settings 与规范形编码
+# @layer: tests
+# @category: test
+# @description: 验证 `L4-domain/codec/video/vtt.bs`（语法件在 `timed_text.bs`，与 srt.bs 共用）。
+#   本机没有任何 VTT 解析器可对照 ⇒ 字幕的外部裁判这一格欠着（gap_todo T-SUB-JUDGE），
+#   所以全部真值是**门禁按定义手写的数**：
+#   ① **文件标识**：首行必须**整行**等于 `WEBVTT`（大小写敏感、不许尾随内容），且
+#      紧接的那一行必须是空行 —— `Kind:`/`Language:` 这类头部元数据本层没有格子承接，
+#      判据写成「头部只有一行」而不是静默丢弃。
+#   ② **NOTE 的两侧**：NOTE 块不进 IR（计数、文本字节都不算），且**注释里长得像时序行的
+#      那一行不许漏成 cue** —— 这一条本轮就是这么一条真缺陷，两格（NOTE 在中间 / NOTE 在
+#      文件末尾）钉住它。块数与文本字节是**过估的容量**，过估量由门禁手算（55 字节）。
+#   ③ **交叉分隔符**：`00:00:01,000` 在 VTT 是 TT_E_FSEP（语法件一层、整档解码一层）。
+#      与 srt.bs 的门禁正相反 ⇒ 只改一家的常量必红一边。
+#   ④ **明拒**：`STYLE` / `REGION` / `X-TIMESTAMP-MAP`（样式与定位 → T-SUB-STYLE，
+#      时间戳映射挂的是本层没有的外部时钟）、字符实体 `&`（解码表今天没有裁判，
+#      按「出现即拒」这条可判口径办）、`<i>` 标签、cue settings 的两种落点
+#      （`TT_E_FSEP`：毫秒位后还有字节；`TT_E_GROUPS`：settings 里的冒号把分段数顶过 3）。
+#   ⑤ **省小时**：`MM:SS.mmm` 收（01:30.500 = 90,500,000 µs，按定义算），`SS.mmm` 拒
+#      —— 本层只认这两段与三段两种形状，不是「VTT 规范就这么窄」。
+#   ⑥ **标识符行**：首行不是时序行就当标识符**丢弃**（IR 的记录只有四格，给它留一格就是
+#      「今天没有写入点的字段」）；数字标识符**不校验**（与 SRT 的序号校验是相反的选择，
+#      因为 VTT 的标识符按定义不承载顺序）。
+#   ⑦ **编码规范形**：`WEBVTT\n\n` 开头、LF、时间戳一律写全小时、**不写标识符行**；
+#      CRLF + 数字标识符的输入编码后**逐字节等于**手写的 90 字节规范串（归一化因此是
+#      可比字节的）。µs 折毫秒**下取整**由 99:59:59.998 那一格钉住；亚毫秒与 100 小时
+#      都交空切片（不产自家解码器读不回的字节）。
+#   ⑧ **活体往返** `decode(encode(x)) ≡ x` —— 它是**自洽**判据（同一支实现的两端），
+#      只钉「长度公式与写入一致」，不代替 ⑦ 的手写字节比对。
+#   ★金标里**不印原文**（`tests/utf8_out.sh` 要求全 UTF-8）：文本只印字节数与行数。
+# @related: L4-domain/codec/video/vtt.bs, L4-domain/codec/video/timed_text.bs,
+#   L4-domain/codec/video/srt.bs, L4-domain/media/hub_subtitle.bs, tests/cases/srt.bs
+# @usage: bash tests/run.sh vtt
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/codec/video/timed_text.bs"
+import "L4-domain/codec/video/vtt.bs"
+
+const TO_UNITS: I32 = 156
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    units = units + 1
+    return
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    code(tag, rc, want)
+    return
+
+fn u64(tag: Ptr, rc: U64, want: U64):
+    code(tag, yes(rc == want) as I32, 1)
+    return
+
+fn eqbytes(a: Ptr, b: Ptr, n: I32) -> I32:
+    # ★空指针守卫：回 -2（既不是「相等」的 -1，也不是合法下标）。上一段解码一旦交回
+    #   null，编码侧就交空切片（data 为 null），这里不守是**读 null** ⇒ 段错误把后面
+    #   几十格一起带走 —— 崩溃不指名是哪条判线（bug.md §271 同族，audio 案已修过）。
+    when a == null || b == null:
+        return -2
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when (ptr_read_u8(hub_ptr_add(a, i)) as I32) != (ptr_read_u8(hub_ptr_add(b, i)) as I32):
+            return i
+        i = i + 1
+    return -1
+
+fn dd(s: Ptr) -> Ptr:
+    return vtt_decode(s, hub_strlen(s))
+
+# 正例主夹具（两条 cue，第二条前面有一行数字标识符）
+const GOOD: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nfirst line\nsecond\n\n3\n00:05:00.000 --> 00:05:04.500\nx\n"
+
+# ①文件标识 + 头部元数据那一行必须为空 + BOM + 换行三态
+fn leg_hdr():
+    let p: Ptr = dd(GOOD)
+    u("vtt.hdr.count", hub_subtitle_count(p), 2)
+    u("vtt.hdr.fmt", hub_subtitle_format(p), HUB_SUB_FMT_VTT)
+    hub_subtitle_free(p)
+    let none: Ptr = "00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.reject.nohdr", yes(vtt_decode(none, hub_strlen(none)) == null), 1)
+    let bare: Ptr = "WEBVTT" as Ptr
+    u("vtt.hdr.bare", yes(vtt_decode(bare, 6) == null), 1)
+    let only: Ptr = "WEBVTT\n" as Ptr
+    u("vtt.hdr.only", yes(vtt_decode(only, hub_strlen(only)) == null), 1)
+    let trail: Ptr = "WEBVTT foo\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.hdr.trail", yes(vtt_decode(trail, hub_strlen(trail)) == null), 1)
+    let glued: Ptr = "WEBVTTFoo\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.hdr.glued", yes(vtt_decode(glued, hub_strlen(glued)) == null), 1)
+    let lower: Ptr = "webvtt\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.hdr.lower", yes(vtt_decode(lower, hub_strlen(lower)) == null), 1)
+    # 头部元数据：本层没有格子承接 ⇒ 「头部只有一行」写成判据，多余那行当场拒
+    let meta: Ptr = "WEBVTT\nKind: captions\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.hdr.kind", yes(vtt_decode(meta, hub_strlen(meta)) == null), 1)
+    let lang: Ptr = "WEBVTT\nLanguage: zh\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.hdr.lang", yes(vtt_decode(lang, hub_strlen(lang)) == null), 1)
+    # 整行相等的语法件（大小写与尾随字节各一格）
+    let hb: Ptr = ptr_calloc(16, 1 as U64)
+    hub_memcpy(hb, "WEBVTT" as Ptr, 6 as U64)
+    u("vtt.heq.exact", yes(tt_line_eq(hb, 6, "WEBVTT" as Ptr)), 1)
+    hub_memcpy(hb, "webvtt" as Ptr, 6 as U64)
+    u("vtt.heq.lower", yes(tt_line_eq(hb, 6, "WEBVTT" as Ptr)), 0)
+    hub_memcpy(hb, "WEBVTT x" as Ptr, 8 as U64)
+    u("vtt.heq.trail", yes(tt_line_eq(hb, 8, "WEBVTT" as Ptr)), 0)
+    hub_memcpy(hb, "WEBVT" as Ptr, 5 as U64)
+    u("vtt.heq.short", yes(tt_line_eq(hb, 5, "WEBVTT" as Ptr)), 0)
+    hub_memcpy(hb, "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr, 40 as U64)
+    let bp: Ptr = vtt_decode(hb, 40)
+    u("vtt.hdr.heap", hub_subtitle_count(bp), 1)
+    hub_subtitle_free(bp)
+    ptr_free(hb)
+    # CRLF 版头部 + CRLF 全文：与 LF 版给出同一组数
+    let cr: Ptr = ptr_calloc(128, 1 as U64)
+    let crg: Ptr = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.500\r\nfirst line\r\nsecond\r\n\r\n3\r\n00:05:00.000 --> 00:05:04.500\r\nx\r\n" as Ptr
+    let cgl: I32 = hub_strlen(crg)
+    hub_memcpy(cr, crg, cgl as U64)
+    let cp: Ptr = vtt_decode(cr, cgl)
+    u("vtt.crlf.count", hub_subtitle_count(cp), 2)
+    u("vtt.crlf.tlen", hub_subtitle_cue_text_len(cp, 0), 17)
+    u64("vtt.crlf.start", hub_subtitle_cue_start(cp, 1), 300000000 as U64)
+    # CR 单独作换行（老 Mac 写法）：块之间仍要一个**空行**，所以是连续的 `\r\r`
+    let crlf: Ptr = ptr_calloc(128, 1 as U64)
+    let csrc: Ptr = "WEBVTT\r\r00:00:01.000 --> 00:00:02.500\rfirst line\rsecond\r\r3\r00:05:00.000 --> 00:05:04.500\rx\r" as Ptr
+    hub_memcpy(crlf, csrc, hub_strlen(csrc) as U64)
+    let rp: Ptr = vtt_decode(crlf, hub_strlen(csrc))
+    u("vtt.cr.count", hub_subtitle_count(rp), 2)
+    u("vtt.cr.tlen", hub_subtitle_cue_text_len(rp, 0), 17)
+    u("vtt.cr.lines", hub_subtitle_cue_lines(rp, 0), 2)
+    u64("vtt.cr.c1.start", hub_subtitle_cue_start(rp, 1), 300000000 as U64)
+    ptr_free(cr)
+    ptr_free(crlf)
+    hub_subtitle_free(cp)
+    hub_subtitle_free(rp)
+    return
+
+# ②语法件层：分隔符、省小时、cue settings 的两种落点、写回
+fn leg_syntax():
+    let iv: Ptr = ptr_calloc(2, 8 as U64)
+    let comma: Ptr = "00:00:01,000 --> 00:00:02,000" as Ptr
+    u("vtt.tt.comma", tt_timing_line(comma, hub_strlen(comma), 0, hub_strlen(comma), VTT_SEP, true, iv, hub_ptr_add(iv, 8)), TT_E_FSEP)
+    let dot: Ptr = "00:00:01.000 --> 00:00:02.000" as Ptr
+    u("vtt.tt.dot", tt_timing_line(dot, hub_strlen(dot), 0, hub_strlen(dot), VTT_SEP, true, iv, hub_ptr_add(iv, 8)), TT_OK)
+    u64("vtt.tt.dot.start", (ptr_read_i64(iv) as U64), 1000000 as U64)
+    # 省小时：MM:SS.mmm ⇒ 1 分 30.5 秒
+    let sh: Ptr = "01:30.500 --> 02:00.000" as Ptr
+    u("vtt.tt.short", tt_timing_line(sh, hub_strlen(sh), 0, hub_strlen(sh), VTT_SEP, true, iv, hub_ptr_add(iv, 8)), TT_OK)
+    u64("vtt.tt.short.start", (ptr_read_i64(iv) as U64), 90500000 as U64)
+    u64("vtt.tt.short.end", (ptr_read_i64(hub_ptr_add(iv, 8)) as U64), 120000000 as U64)
+    # 同一串交 SRT 口径（不许省小时）⇒ TT_E_GROUPS：两支的差别就在这一格
+    u("vtt.tt.short.srt", tt_timing_line(sh, hub_strlen(sh), 0, hub_strlen(sh), 44, false, iv, hub_ptr_add(iv, 8)), TT_E_GROUPS)
+    # 只剩秒的一段（SS.mmm）本层不收：要写就写 00:00:ss.mmm
+    let ssr: Ptr = "02.500 --> 05.000" as Ptr
+    u("vtt.tt.ssonly", tt_timing_line(ssr, hub_strlen(ssr), 0, hub_strlen(ssr), VTT_SEP, true, iv, hub_ptr_add(iv, 8)), TT_E_GROUPS)
+    # cue settings 的两种落点
+    let set1: Ptr = "00:00:01.000 --> 00:00:02.000 align:start" as Ptr
+    u("vtt.tt.settings", tt_timing_line(set1, hub_strlen(set1), 0, hub_strlen(set1), VTT_SEP, true, iv, hub_ptr_add(iv, 8)), TT_E_GROUPS)
+    let set2: Ptr = "00:00:01.000 --> 00:00:02.0000" as Ptr
+    u("vtt.tt.ms4", tt_timing_line(set2, hub_strlen(set2), 0, hub_strlen(set2), VTT_SEP, true, iv, hub_ptr_add(iv, 8)), TT_E_FSEP)
+    let set3: Ptr = "00:00:01.000 --> 00:00:02.000 line:50%" as Ptr
+    u("vtt.tt.line50", tt_timing_line(set3, hub_strlen(set3), 0, hub_strlen(set3), VTT_SEP, true, iv, hub_ptr_add(iv, 8)), TT_E_GROUPS)
+    ptr_free(iv)
+    # 写回：一律全小时 + 自家的分隔符，四位上限各一格
+    let wb: Ptr = ptr_calloc(20, 1 as U64)
+    u("vtt.w.zero", tt_write_us(wb, 0 as I64, VTT_SEP), 12)
+    u("vtt.w.zero.eq", eqbytes(wb, "00:00:00.000" as Ptr, 12), -1)
+    u("vtt.w.max", tt_write_us(wb, 359999999999 as I64, VTT_SEP), 12)
+    u("vtt.w.max.eq", eqbytes(wb, "99:59:59.999" as Ptr, 12), -1)
+    u("vtt.w.over", tt_write_us(wb, 360000000000 as I64, VTT_SEP), -1)
+    u("vtt.w.dot", tt_write_us(wb, 1000000 as I64, VTT_SEP), 12)
+    u("vtt.w.dot.eq", eqbytes(wb, "00:00:01.000" as Ptr, 12), -1)
+    u("vtt.w.sep.pos", ptr_read_u8(hub_ptr_add(wb, 8)) as I32, 46)
+    # 同一个数交给 SRT 的分隔符（44 ','）写出来**只有第 8 字节**不同：sep 真的在参数里
+    u("vtt.w.comma.rc", tt_write_us(wb, 1000000 as I64, 44), 12)
+    u("vtt.w.comma.eq", eqbytes(wb, "00:00:01.000" as Ptr, 12), 8)
+    u("vtt.w.comma.dot", eqbytes(wb, "00:00:01,000" as Ptr, 12), -1)
+    ptr_free(wb)
+    # BOM 件：只在偏移 0 处剥
+    let bom: Ptr = ptr_calloc(16, 1 as U64)
+    ptr_write_u8(bom, 239 as U8)
+    ptr_write_u8(hub_ptr_add(bom, 1), 187 as U8)
+    ptr_write_u8(hub_ptr_add(bom, 2), 191 as U8)
+    u("vtt.bom.len", tt_bom(bom, 16), 3)
+    ptr_write_u8(bom, 65 as U8)
+    u("vtt.bom.no", tt_bom(bom, 16), 0)
+    ptr_write_u8(bom, 239 as U8)
+    u("vtt.bom.short", tt_bom(bom, 2), 0)
+    let body: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    let bl: I32 = hub_strlen(body)
+    ptr_write_u8(bom, 239 as U8)
+    ptr_write_u8(hub_ptr_add(bom, 1), 187 as U8)
+    ptr_write_u8(hub_ptr_add(bom, 2), 191 as U8)
+    hub_memcpy(hub_ptr_add(bom, 3), body, bl as U64)
+    let bvp: Ptr = vtt_decode(bom, 3 + bl)
+    u("vtt.bom.count", hub_subtitle_count(bvp), 1)
+    hub_subtitle_free(bvp)
+    ptr_free(bom)
+    # kind 判定：只有 NOTE 会跳过，其余三种都是明拒
+    let kb: Ptr = ptr_calloc(32, 1 as U64)
+    hub_memcpy(kb, "NOTE anything" as Ptr, 13 as U64)
+    u("vtt.kind.note", tt_kind(kb, 13), TT_BLK_NOTE)
+    hub_memcpy(kb, "STYLE" as Ptr, 5 as U64)
+    u("vtt.kind.style", tt_kind(kb, 5), TT_BLK_STYLE)
+    hub_memcpy(kb, "REGION" as Ptr, 6 as U64)
+    u("vtt.kind.region", tt_kind(kb, 6), TT_BLK_REGION)
+    hub_memcpy(kb, "X-TIMESTAMP-MAP=1" as Ptr, 17 as U64)
+    u("vtt.kind.map", tt_kind(kb, 17), TT_BLK_MAP)
+    hub_memcpy(kb, "note low" as Ptr, 8 as U64)
+    u("vtt.kind.lower", tt_kind(kb, 8), TT_BLK_CUE)
+    hub_memcpy(kb, "00:00:01.000 --> 00:00:02.000" as Ptr, 29 as U64)
+    u("vtt.kind.cue", tt_kind(kb, 29), TT_BLK_CUE)
+    ptr_free(kb)
+    return
+
+# ③正例逐格读数：条数 / 起止 µs / 三个口径（条数、字节、偏移）/ 分行 / 取样
+fn leg_good():
+    let p: Ptr = dd(GOOD)
+    u("vtt.good.count", hub_subtitle_count(p), 2)
+    u("vtt.good.text.bytes", hub_subtitle_text_len(p), 18)
+    u("vtt.good.c0.start", yes(hub_subtitle_cue_start(p, 0) == (1000000 as U64)), 1)
+    u("vtt.good.c0.end", yes(hub_subtitle_cue_end(p, 0) == (2500000 as U64)), 1)
+    u("vtt.good.c0.tlen", hub_subtitle_cue_text_len(p, 0), 17)
+    u("vtt.good.c0.toff", hub_subtitle_cue_text_off(p, 0), 0)
+    u("vtt.good.c1.tlen", hub_subtitle_cue_text_len(p, 1), 1)
+    u("vtt.good.c1.toff", hub_subtitle_cue_text_off(p, 1), 17)
+    u64("vtt.good.c1.start", hub_subtitle_cue_start(p, 1), 300000000 as U64)
+    u64("vtt.good.c1.end", hub_subtitle_cue_end(p, 1), 304500000 as U64)
+    # 数字标识符行**不**成为第三条：上面 count=2 是这件事的读数，这里补一条容量读数
+    u("vtt.good.lines0", hub_subtitle_cue_lines(p, 0), 2)
+    u("vtt.good.lines1", hub_subtitle_cue_lines(p, 1), 1)
+    let lb: Ptr = ptr_calloc(32, 1 as U64)
+    u("vtt.good.line0.1", hub_subtitle_cue_line(p, 0, 1, lb, 32), 6)
+    u("vtt.good.line0.2", hub_subtitle_cue_line(p, 0, 2, lb, 32), -1)
+    u("vtt.good.line0.0", hub_subtitle_cue_line(p, 0, 0, lb, 32), 10)
+    u("vtt.good.line1.0", hub_subtitle_cue_line(p, 1, 0, lb, 32), 1)
+    u("vtt.good.line.trunc", hub_subtitle_cue_line(p, 0, 0, lb, 6), -1)
+    ptr_free(lb)
+    # 半开区间 [start, end)：末点归空档，不归本条
+    u("vtt.at.before", hub_subtitle_active_at(p, 999999 as U64), -1)
+    u("vtt.at.start", hub_subtitle_active_at(p, 1000000 as U64), 0)
+    u("vtt.at.mid", hub_subtitle_active_at(p, 1750000 as U64), 0)
+    u("vtt.at.end", hub_subtitle_active_at(p, 2500000 as U64), -1)
+    u("vtt.at.gap", hub_subtitle_active_at(p, 100000000 as U64), -1)
+    u("vtt.at.c1", hub_subtitle_active_at(p, 304499999 as U64), 1)
+    u("vtt.at.c1.end", hub_subtitle_active_at(p, 304500000 as U64), -1)
+    u("vtt.at.null", hub_subtitle_active_at(null, 1000000 as U64), -1)
+    hub_subtitle_free(p)
+    # 标识符不必等于顺序号：VTT 的标识符按定义不承载顺序（SRT 正相反）
+    let id7: Ptr = "WEBVTT\n\n7\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    let ip: Ptr = dd(id7)
+    u("vtt.ident.seven", hub_subtitle_count(ip), 1)
+    u("vtt.ident.seven.start", yes(hub_subtitle_cue_start(ip, 0) == (1000000 as U64)), 1)
+    hub_subtitle_free(ip)
+    return
+
+# ④NOTE / STYLE / REGION / MAP 四类块形状的读数
+fn leg_note():
+    let nt: Ptr = "WEBVTT\n\nNOTE\nthis is a comment\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    let p: Ptr = dd(nt)
+    u("vtt.note.count", hub_subtitle_count(p), 1)
+    u("vtt.note.text.bytes", hub_subtitle_text_len(p), 1)
+    # ★容量是**过估**的（第一趟只量不判）：55 = NOTE(4+1)+注释行(17+1)+时序行(29+1)+'x'(1+1)
+    u("vtt.note.text.cap", hub_subtitle_text_cap(p), 55)
+    u("vtt.note.cue.cap", hub_subtitle_cue_cap(p), 2)
+    u("vtt.note.fmt", hub_subtitle_format(p), HUB_SUB_FMT_VTT)
+    hub_subtitle_free(p)
+    # NOTE 里那一行长得像时序行 ⇒ 不许漏成一条 cue
+    let leak: Ptr = "WEBVTT\n\nNOTE\n00:00:01.000 --> 00:00:02.000\nhidden\n\n00:00:05.000 --> 00:00:06.000\nreal\n" as Ptr
+    let lp: Ptr = dd(leak)
+    u("vtt.note.leak.count", hub_subtitle_count(lp), 1)
+    u64("vtt.note.leak.start", hub_subtitle_cue_start(lp, 0), 5000000 as U64)
+    u("vtt.note.leak.tlen", hub_subtitle_cue_text_len(lp, 0), 4)
+    hub_subtitle_free(lp)
+    # NOTE 顶到文件末尾：EOF 收尾也不能替它闭合
+    let tail: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nx\n\nNOTE\ntail\n" as Ptr
+    let tp: Ptr = dd(tail)
+    u("vtt.note.tail.count", hub_subtitle_count(tp), 1)
+    u64("vtt.note.tail.end", hub_subtitle_cue_end(tp, 0), 2000000 as U64)
+    hub_subtitle_free(tp)
+    # 只有 NOTE 的文件：没有 cue ⇒ 拒（不是「返回空表」）
+    let non: Ptr = "WEBVTT\n\nNOTE\njust a note\n" as Ptr
+    u("vtt.note.only", yes(dd(non) == null), 1)
+    let one: Ptr = "WEBVTT\n\nNOTE\n" as Ptr
+    u("vtt.note.bare", yes(dd(one) == null), 1)
+    # 明拒三族
+    let st: Ptr = "WEBVTT\n\nSTYLE\n::cue { color: red; }\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.reject.style", yes(dd(st) == null), 1)
+    let rg: Ptr = "WEBVTT\n\nREGION\nid: top\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.reject.region", yes(dd(rg) == null), 1)
+    # ★上面两格的文件里，STYLE/REGION 之后还跟着一个**空行**，于是即便「明拒」这一腿
+    #   被撤掉，那一行样式声明也会在下一格被当成标识符行、再下一格被当成文本——
+    #   最终仍然没有文本可收（`tb<=0`）⇒ 撤掉也全绿。下面三格把**紧跟着**的写法补上：
+    #   样式/区域行的下一行直接是时序行，头部元数据的下一行不是空行（bug.md §271）。
+    let stn: Ptr = "WEBVTT\n\nSTYLE\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.reject.stylenext", yes(dd(stn) == null), 1)
+    let rgn: Ptr = "WEBVTT\n\nREGION\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.reject.regionnext", yes(dd(rgn) == null), 1)
+    let kindt: Ptr = "WEBVTT\nKind: captions\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.hdr.kindtight", yes(dd(kindt) == null), 1)
+    let mp: Ptr = "WEBVTT\n\nX-TIMESTAMP-MAP=MPEGTS:900000,LOCAL:00:00:00.000\n\n00:00:01.000 --> 00:00:02.000\nx\n" as Ptr
+    u("vtt.reject.map", yes(dd(mp) == null), 1)
+    # 坏块在中间 ⇒ 整档不产半张表
+    let mid: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nok\n\nSTYLE\nbad\n" as Ptr
+    u("vtt.reject.mid", yes(dd(mid) == null), 1)
+    return
+
+# ⑤明拒族：实体、标签、settings、序号式写法、空块、时间轴倒转
+fn leg_reject():
+    let ent: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA &amp; B\n" as Ptr
+    u("vtt.reject.entity", yes(dd(ent) == null), 1)
+    let amp: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nA & B\n" as Ptr
+    u("vtt.reject.amp", yes(dd(amp) == null), 1)
+    let tag: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<i>hi</i>\n" as Ptr
+    u("vtt.reject.tag", yes(dd(tag) == null), 1)
+    # 交叉分隔符（整档层）：同一串字节在 SRT 是能读的
+    let cm: Ptr = "WEBVTT\n\n00:00:01,000 --> 00:00:02,000\nx\n" as Ptr
+    u("vtt.reject.comma", yes(dd(cm) == null), 1)
+    let set: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000 align:start\nx\n" as Ptr
+    u("vtt.reject.settings", yes(dd(set) == null), 1)
+    let ms4: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.0000\nx\n" as Ptr
+    u("vtt.reject.ms4", yes(dd(ms4) == null), 1)
+    # 没有文本行的块 / 标识符后面不是时序行 / 只有头
+    let notext: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n\n" as Ptr
+    u("vtt.reject.notext", yes(dd(notext) == null), 1)
+    let idid: Ptr = "WEBVTT\n\nfoo\nbar\n" as Ptr
+    u("vtt.reject.idid", yes(dd(idid) == null), 1)
+    let idonly: Ptr = "WEBVTT\n\nfoo\n" as Ptr
+    u("vtt.reject.idonly", yes(dd(idonly) == null), 1)
+    let hdr: Ptr = "WEBVTT\n\n" as Ptr
+    u("vtt.reject.hdronly", yes(dd(hdr) == null), 1)
+    u("vtt.reject.empty", yes(vtt_decode("", 0) == null), 1)
+    u("vtt.reject.n0", yes(vtt_decode(hdr, 0) == null), 1)
+    u("vtt.reject.null", yes(vtt_decode(null, 10) == null), 1)
+    # 时间轴：end == start / end < start（判据在 IR 层，本层不复制它的错误码）
+    let eqz: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:01.000\nx\n" as Ptr
+    u("vtt.reject.endsame", yes(dd(eqz) == null), 1)
+    let rev: Ptr = "WEBVTT\n\n00:00:02.000 --> 00:00:01.000\nx\n" as Ptr
+    u("vtt.reject.rev", yes(dd(rev) == null), 1)
+    # 60 秒 / 3 位以外的毫秒位数
+    let s60: Ptr = "WEBVTT\n\n00:00:60.000 --> 00:00:61.000\nx\n" as Ptr
+    u("vtt.reject.sec60", yes(dd(s60) == null), 1)
+    let h3: Ptr = "WEBVTT\n\n100:00:01.000 --> 100:00:02.000\nx\n" as Ptr
+    u("vtt.reject.h3", yes(dd(h3) == null), 1)
+    # 非法 UTF-8（0xC0 0x80 过长编码）与 NUL：由门禁自己拼字节
+    let bad: Ptr = ptr_calloc(64, 1 as U64)
+    let bhead: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n" as Ptr
+    let bhl: I32 = hub_strlen(bhead)
+    hub_memcpy(bad, bhead, bhl as U64)
+    ptr_write_u8(hub_ptr_add(bad, bhl), 192 as U8)
+    ptr_write_u8(hub_ptr_add(bad, bhl + 1), 128 as U8)
+    ptr_write_u8(hub_ptr_add(bad, bhl + 2), 10 as U8)
+    u("vtt.reject.badutf8", yes(vtt_decode(bad, bhl + 3) == null), 1)
+    ptr_free(bad)
+    let nb: Ptr = ptr_calloc(64, 1 as U64)
+    let nhead: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\na" as Ptr
+    let nhl: I32 = hub_strlen(nhead)
+    hub_memcpy(nb, nhead, nhl as U64)
+    ptr_write_u8(hub_ptr_add(nb, nhl), 0 as U8)
+    hub_memcpy(hub_ptr_add(nb, nhl + 1), "b\n" as Ptr, 2 as U64)
+    u("vtt.reject.nul", yes(vtt_decode(nb, nhl + 3) == null), 1)
+    ptr_free(nb)
+    # 只有空格的那一行是文本，不是空行 ⇒ 这块有内容，编码读得出 1 字节
+    let sp: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n \n" as Ptr
+    let spp: Ptr = dd(sp)
+    u("vtt.space.count", hub_subtitle_count(spp), 1)
+    u("vtt.space.tlen", hub_subtitle_cue_text_len(spp, 0), 1)
+    hub_subtitle_free(spp)
+    return
+
+# ⑥编码规范形 + 活体往返 + 两条「自家读不回就交空切片」
+fn leg_encode():
+    let p: Ptr = dd(GOOD)
+    let e: HubSlice = vtt_encode(p)
+    # 手数字节：头 8 + 第一条(12+5+12+1+17+2=49) + 第二条(12+5+12+1+1+2=33) = 90
+    u("vtt.enc.len", e.len as I32, 90)
+    u("vtt.enc.canon", eqbytes(e.data, "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nfirst line\nsecond\n\n00:05:00.000 --> 00:05:04.500\nx\n\n" as Ptr, 90), -1)
+    # ★规范形的两条归一化在字节上可见：标识符行「3」不见了、CRLF 输入产物与 LF 输入产物**相同**
+    let cp: Ptr = ptr_calloc(128, 1 as U64)
+    let crg: Ptr = "WEBVTT\r\n\r\n00:00:01.000 --> 00:00:02.500\r\nfirst line\r\nsecond\r\n\r\n3\r\n00:05:00.000 --> 00:05:04.500\r\nx\r\n" as Ptr
+    hub_memcpy(cp, crg, hub_strlen(crg) as U64)
+    let q: Ptr = vtt_decode(cp, hub_strlen(crg))
+    let e2: HubSlice = vtt_encode(q)
+    u("vtt.enc.crlf.len", e2.len as I32, 90)
+    u("vtt.enc.crlf.same", eqbytes(e2.data, e.data, 90), -1)
+    ptr_free(cp)
+    # 活体往返：编码产物交回自家解码器，逐格与原点一致
+    let r: Ptr = vtt_decode(e.data, e.len as I32)
+    u("vtt.rt.count", hub_subtitle_count(r), 2)
+    u("vtt.rt.fmt", hub_subtitle_format(r), HUB_SUB_FMT_VTT)
+    u64("vtt.rt.c0.start", hub_subtitle_cue_start(r, 0), hub_subtitle_cue_start(p, 0))
+    u64("vtt.rt.c0.end", hub_subtitle_cue_end(r, 0), hub_subtitle_cue_end(p, 0))
+    u("vtt.rt.c0.tlen", hub_subtitle_cue_text_len(r, 0), hub_subtitle_cue_text_len(p, 0))
+    u("vtt.rt.c1.toff", hub_subtitle_cue_text_off(r, 1), hub_subtitle_cue_text_off(p, 1))
+    u("vtt.rt.bytes", hub_subtitle_text_len(r), hub_subtitle_text_len(p))
+    hub_subtitle_free(r)
+    slice_free(e)
+    slice_free(e2)
+    hub_subtitle_free(q)
+    # 省小时的输入编码后写成全小时（规范形只有一种写法）
+    let sh: Ptr = "WEBVTT\n\n01:30.500 --> 02:00.000\nz\n" as Ptr
+    let qp: Ptr = dd(sh)
+    let e3: HubSlice = vtt_encode(qp)
+    # 手数字节：头 8 + (12+5+12+1+1+2 = 33) = 41
+    u("vtt.enc.short.len", e3.len as I32, 41)
+    u("vtt.enc.short.canon", eqbytes(e3.data, "WEBVTT\n\n00:01:30.500 --> 00:02:00.000\nz\n\n" as Ptr, 41), -1)
+    slice_free(e3)
+    hub_subtitle_free(qp)
+    # 空切片三族：亚毫秒、100 小时、零条 cue
+    let mk: Ptr = hub_subtitle_new(HUB_SUB_FMT_UNDECLARED, 4, 64)
+    u("vtt.mk.ok", yes(mk != null), 1)
+    let tx: Ptr = ptr_calloc(16, 1 as U64)
+    hub_memcpy(tx, "sub-ms" as Ptr, 6 as U64)
+    u("vtt.mk.ap1", hub_subtitle_append(mk, 1000000 as U64, 1000500 as U64, tx, 6), HUB_SUB_OK)
+    let e4: HubSlice = vtt_encode(mk)
+    u("vtt.enc.subms", e4.len as I32, 0)
+    u("vtt.enc.subms.data", yes(e4.data == null), 1)
+    slice_free(e4)
+    u("vtt.mk.ap2", hub_subtitle_append(mk, 360000000000 as U64, 360000999000 as U64, tx, 6), HUB_SUB_OK)
+    let e5: HubSlice = vtt_encode(mk)
+    u("vtt.enc.100h", e5.len as I32, 0)
+    slice_free(e5)
+    # 两次失败的编码没有改动对象：第 1 条仍按交进去的 6 字节读回
+    u("vtt.enc.fail.nomutate", hub_subtitle_cue_text(mk, 1, tx, 16), 6)
+    hub_subtitle_free(mk)
+    # 上限那一侧写得出去，且起点 µs 折毫秒是**下取整**（不是就近）
+    let mk2: Ptr = hub_subtitle_new(HUB_SUB_FMT_VTT, 2, 32)
+    hub_memcpy(tx, "edge" as Ptr, 4 as U64)
+    u("vtt.mk.edge", hub_subtitle_append(mk2, 359999999999 as U64, 359999999999 as U64, tx, 4), HUB_SUB_E_RANGE)
+    u("vtt.mk.edge2", hub_subtitle_append(mk2, 359999998999 as U64, 359999999999 as U64, tx, 4), HUB_SUB_OK)
+    let e6: HubSlice = vtt_encode(mk2)
+    u("vtt.enc.edge.len", e6.len as I32, 44)
+    u("vtt.enc.edge.eq", eqbytes(e6.data, "WEBVTT\n\n99:59:59.998 --> 99:59:59.999\nedge\n\n" as Ptr, 44), -1)
+    slice_free(e6)
+    # ★编码不看来源语法：这张表的 format 是 VTT，但产物由**这支 codec** 决定；
+    #   交给 UNDECLARED 的对象照样写出 VTT（下面那格的 8 字节头是这件事的读数）
+    let mk3: Ptr = hub_subtitle_new(HUB_SUB_FMT_UNDECLARED, 2, 32)
+    hub_subtitle_append(mk3, 0 as U64, 1000000 as U64, tx, 4)
+    let e7: HubSlice = vtt_encode(mk3)
+    u("vtt.enc.fmt.head", eqbytes(e7.data, "WEBVTT\n\n" as Ptr, 8), -1)
+    u("vtt.enc.fmt.source", hub_subtitle_format(mk3), HUB_SUB_FMT_UNDECLARED)
+    slice_free(e7)
+    hub_subtitle_free(mk3)
+    hub_subtitle_free(mk2)
+    let mk0: Ptr = hub_subtitle_new(HUB_SUB_FMT_VTT, 2, 8)
+    let e8: HubSlice = vtt_encode(mk0)
+    u("vtt.enc.zero", e8.len as I32, 0)
+    slice_free(e8)
+    hub_subtitle_free(mk0)
+    # 交外来指针（不是 HubSubtitle）⇒ 空切片，不越界读
+    let fake: Ptr = hub_calloc(1, HUB_SUBTITLE_SIZE as U64)
+    let e9: HubSlice = vtt_encode(fake)
+    u("vtt.enc.badtype", e9.len as I32, 0)
+    slice_free(e9)
+    hub_free(fake)
+    ptr_free(tx)
+    return
+
+# ⑦注册表：按名挂载，且**只有自家的格式名**读得动
+fn leg_registry():
+    u("vtt.reg.rc", codec_register(vtt_codec()), 0)
+    u("vtt.reg.dup", codec_register(vtt_codec()), -1)
+    let src: Ptr = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nhi\n" as Ptr
+    let p: Ptr = codec_decode("vtt" as Ptr, src, hub_strlen(src))
+    u("vtt.reg.count", hub_subtitle_count(p), 1)
+    # srt 今天没挂载 ⇒ 按名查不到就是空指针（不是「换个 codec 试试」）
+    u("vtt.reg.absent", yes(codec_decode("srt" as Ptr, src, hub_strlen(src)) == null), 1)
+    hub_subtitle_free(p)
+    # 挂载后的入口与直调给出同一组数
+    let q: Ptr = dd(GOOD)
+    let enc: HubSlice = vtt_encode(q)
+    let r: Ptr = codec_decode("vtt" as Ptr, enc.data, enc.len as I32)
+    u("vtt.reg.rt.count", hub_subtitle_count(r), 2)
+    u("vtt.reg.rt.bytes", hub_subtitle_text_len(r), hub_subtitle_text_len(q))
+    slice_free(enc)
+    hub_subtitle_free(r)
+    hub_subtitle_free(q)
+    u("vtt.reg.count.at", codec_count(), 1)
+    return
+
+fn main() -> I32:
+    leg_hdr()
+    leg_syntax()
+    leg_good()
+    leg_note()
+    leg_reject()
+    leg_encode()
+    leg_registry()
+    u("vtt.units", yes(units == TO_UNITS), 1)
+    when fails == 0:
+        hub_println("ALL OK" as Ptr)
+    else:
+        hub_println(hub_format("FAIL: %d mismatches" as Ptr, fails) as Ptr)
+    return 0

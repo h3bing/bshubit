@@ -1,0 +1,313 @@
+# ================================================================
+# @title: SRT 字幕编解码器（SubRip 文本 ↔ HubSubtitle）
+# @layer: codec/video
+# @category: codec
+# @description: SRT ⇄ HubSubtitle。语法收成一句话：**块 = 可选的纯数字序号行 + 一行
+#   `HH:MM:SS,mmm --> HH:MM:SS,mmm` + 至少一行文本**，块之间以**内容长度为 0 的空行**分隔。
+#   时间轴一律 `毫秒 × 1000 = µs` 精确换算（没有任何舍入），写回时 `µs / 1000` **下取整**。
+#   ★**毫秒分隔符只认 `,`**：`00:00:01.000` 在这里是 TT_E_FSEP（vtt.bs 只认 `.`，
+#     两支各自把对方那一家钉成明拒格 —— 这是「不是只对着 SRT 过拟合」的唯一可证形状）。
+#   **明拒**（回 null，不产出「半张表」）：
+#     · 序号行有但不是纯十进制，或是纯十进制却与 cue 序不一致（`1,3,4` 那种跳号 —— 
+#       猜它是「作者漏了一条」还是「本来就没有序号」都不比拒更诚实）；
+#     · 时序行缺 ` --> ` 那五个字节（`-- >`、`->`、缺空格都算缺）；
+#     · 时间戳位数越界（时/分/秒各 1..2 位、毫秒恰 3 位）、分秒 ≥ 60；
+#     · 一块没有文本行（空文本在 IR 层是 HUB_SUB_E_EMPTY_TEXT，这里不替它填空格凑数）；
+#     · `end_us <= start_us`（IR 层判的，本层不复制那条判据）；
+#     · 文本含 `<`（内联标签 `<i>/<b>/<font>`，gap_todo T-SUB-STYLE：辨认标签需要一套
+#       今天没有裁判的文法，所以按「出现 `<` 即拒」这条**可判**的口径办）；
+#     · 文本非良构 UTF-8 / 含 NUL 或 CR（IR 层的 append 判，错误码原样带不回 —— 
+#       解码器的对外读数只有一个 null，细粒度判据在 `tt_*` 与 `hub_subtitle_append` 上各有一格）。
+#   **`&` 在 SRT 里是合法文本**（SRT 没有字符实体语义）—— 与 vtt.bs 正是**相反**的一条口径，
+#     两支各钉一格，谁改成「顺手都拒」都会当场红。
+#   编码侧写**规范形**：LF 换行、序号行必写、`HH:MM:SS,mmm` 补零、每块末尾一个空行、
+#   文件以 `\n\n` 收尾。产物必须**自家解码器读得回来**，于是两条判据长在编码侧：
+#   µs 折成毫秒后 `end <= start`（亚毫秒的 cue 在 SRT 里表达不出来）与
+#   `start > 99:59:59.999`（小时只有两位可写）都交**空切片**，不产读不回的字节。
+#   文本本体逐字节照抄（不 trim、不折行、不解释 `<`），换行由解码归一成 LF。
+# @related: L4-domain/codec/video/timed_text.bs, L4-domain/codec/video/vtt.bs,
+#   L4-domain/media/hub_subtitle.bs, L4-domain/codec/codec_registry.bs
+# @usage: hub_subtitle_free(srt_decode(data, n))；srt_encode(p) 返回 SRT 字节切片；
+#   codec_register(srt_codec()) 后 codec_decode("srt", data, n)；bash tests/run.sh srt
+# @ai_keywords: SRT, SubRip, 字幕, 解码, 编码, 时间戳, 明拒
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/codec/video/timed_text.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const SRT_SEP: I32 = 44         # ',' —— 本层的毫秒分隔符，只有这一个
+
+const SR_OK: I32 = 0
+const SR_E: I32 = -1            # 语法不成立 / IR 拒收：对外只有一个出口（null）
+
+# ----------------------------------------------------------------
+# 一、第一趟：只量不判（块数 + 文本字节上界）
+# ----------------------------------------------------------------
+# ★**过估是安全的**：cap 只用来挡「写越界」，第二趟产出的条数与字节数必然 ≤ 这里算的。
+#   这一趟故意**不做任何语法判定** —— 判定只做一遍（在第二趟），两趟分头长着
+#   「哪里拒」就是 §225/§263 那族「同一件事两处定义」的复发。
+#   块 = 连续的非空行；空行的定义见 tt_line 的头注（内容长度 0，只有空格不算空行）。
+fn srt_measure(data: Ptr, n: I32, base: I32, ls: Ptr, caps: Ptr) -> I32:
+    let blocks: I32 = 0
+    let tbytes: I32 = 0
+    let pos: I32 = base
+    let inblock: Bool = false
+    loop:
+        when pos >= n:
+            break
+        let nx: I32 = tt_line(data, n, pos, ls, hub_ptr_add(ls, 4))
+        when nx < 0:
+            return SR_E
+        let clen: I32 = ptr_read_i32(ls)
+        when clen == 0:
+            inblock = false
+        else:
+            when inblock == false:
+                inblock = true
+                blocks = blocks + 1
+            # +1 = 这一行**最多**贡献一个换行符（块内行间分隔）
+            tbytes = tbytes + clen + 1
+        pos = nx
+    ptr_write_i32(caps, blocks)
+    ptr_write_i32(hub_ptr_add(caps, 4), tbytes)
+    return SR_OK
+
+# ----------------------------------------------------------------
+# 二、第二趟：逐行状态机
+# ----------------------------------------------------------------
+# stage：0 = 在块外（等下一块首行）；1 = 序号行已消费、等时序行；2 = 正在收文本行
+# tb：已拼进 scratch 的文本字节数；start/end：本块时序行的两个 µs
+fn srt_close(p: Ptr, scratch: Ptr, tb: I32, start_us: U64, end_us: U64, cue: I32) -> I32:
+    when tb <= 0:
+        return SR_E                       # 一块没有文本行
+    when tt_plain(scratch, tb, false) != TT_OK:
+        return SR_E                       # 内联标签：明拒（T-SUB-STYLE）
+    return hub_subtitle_append(p, start_us, end_us, scratch, tb)
+
+fn srt_fill(data: Ptr, n: I32, base: I32, ls: Ptr, iv: Ptr, p: Ptr, scratch: Ptr) -> I32:
+    let pos: I32 = base
+    let cue: I32 = 0
+    let stage: I32 = 0
+    let tb: I32 = 0
+    let err: I32 = SR_OK
+    loop:
+        when pos >= n:
+            break
+        let nx: I32 = tt_line(data, n, pos, ls, hub_ptr_add(ls, 4))
+        when nx < 0:
+            err = SR_E
+            break
+        let clen: I32 = ptr_read_i32(ls)
+        when clen == 0:
+            # 空行 = 块结束
+            when stage > 0:
+                err = srt_close(p, scratch, tb,
+                    (ptr_read_i64(iv) as U64), (ptr_read_i64(hub_ptr_add(iv, 8)) as U64), cue)
+                when err != SR_OK:
+                    break
+                cue = cue + 1
+            stage = 0
+            tb = 0
+        else:
+            when stage == 0:
+                # 首行：纯十进制 ⇒ 序号行；否则本行就是时序行
+                let drc: I32 = tt_digits_value(data, pos, clen, hub_ptr_add(iv, 16))
+                when drc == TT_OK:
+                    when ptr_read_i64(hub_ptr_add(iv, 16)) != ((cue + 1) as I64):
+                        err = SR_E
+                        break
+                    stage = 1
+                else:
+                    err = srt_time(data, n, pos, clen, iv)
+                    when err != SR_OK:
+                        break
+                    stage = 2
+            else:
+                when stage == 1:
+                    err = srt_time(data, n, pos, clen, iv)
+                    when err != SR_OK:
+                        break
+                    stage = 2
+                else:
+                    # 文本行：行间补一个 LF（CRLF/CR 已被 tt_line 消费掉，不进本体）
+                    when tb > 0:
+                        ptr_write_u8(hub_ptr_add(scratch, tb), 10 as U8)
+                        tb = tb + 1
+                    hub_memcpy(hub_ptr_add(scratch, tb), hub_ptr_add(data, pos), clen as U64)
+                    tb = tb + clen
+        pos = nx
+    when err != SR_OK:
+        return err
+    # 文件末尾没有空行收尾的那一块
+    when stage > 0:
+        err = srt_close(p, scratch, tb,
+            (ptr_read_i64(iv) as U64), (ptr_read_i64(hub_ptr_add(iv, 8)) as U64), cue)
+        when err != SR_OK:
+            return err
+        cue = cue + 1
+    when cue == 0:
+        return SR_E
+    return SR_OK
+
+# 时序行：两个时间戳进 iv 的 0/8 两槽
+fn srt_time(data: Ptr, n: I32, pos: I32, len: I32, iv: Ptr) -> I32:
+    return tt_timing_line(data, n, pos, len, SRT_SEP, false, iv, hub_ptr_add(iv, 8))
+
+# ----------------------------------------------------------------
+# 三、解码入口
+# ----------------------------------------------------------------
+fn srt_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n <= 0:
+        return null
+    let base: I32 = tt_bom(data, n)
+    let ls: Ptr = ptr_calloc(2, 4 as U64)
+    let caps: Ptr = ptr_calloc(2, 4 as U64)
+    let iv: Ptr = ptr_calloc(3, 8 as U64)
+    when ls == null || caps == null || iv == null:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    let rc: I32 = srt_measure(data, n, base, ls, caps)
+    when rc != SR_OK:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    let blocks: I32 = ptr_read_i32(caps)
+    let tbytes: I32 = ptr_read_i32(hub_ptr_add(caps, 4))
+    when blocks <= 0 || tbytes <= 0:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    let p: Ptr = hub_subtitle_new(HUB_SUB_FMT_SRT, blocks, tbytes)
+    when p == null:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    let scratch: Ptr = ptr_calloc((tbytes + 1) as U64, 1 as U64)
+    when scratch == null:
+        hub_subtitle_free(p)
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    rc = srt_fill(data, n, base, ls, iv, p, scratch)
+    ptr_free(scratch)
+    ptr_free(ls)
+    ptr_free(caps)
+    ptr_free(iv)
+    when rc != SR_OK:
+        hub_subtitle_free(p)
+        return null
+    return p
+
+# ----------------------------------------------------------------
+# 四、编码：规范形 SRT
+# ----------------------------------------------------------------
+# 一趟算长度、一趟写字节。长度公式只有一处（两趟共用 srt_row_len 与 hub_subtitle_cue_text_len），
+# 于是「写出来的字节数」与「算出来的容量」必然相等 —— 门禁里 `est == 实际写入` 那一格钉这件事。
+fn srt_row_len(digs: I32, tlen: I32) -> I32:
+    return digs + 1 + 12 + 5 + 12 + 1 + tlen + 2
+
+fn srt_encode(p: Ptr) -> HubSlice:
+    when hub_subtitle_ok(p) == false:
+        return slice_create(1 as U8, 0)
+    let cnt: I32 = hub_subtitle_count(p)
+    when cnt < 0:
+        return slice_create(1 as U8, 0)
+    when cnt == 0:
+        return slice_create(1 as U8, 0)
+    let iv: Ptr = ptr_calloc(2, 8 as U64)
+    let tmp: Ptr = ptr_calloc(20, 1 as U64)
+    let text: Ptr = ptr_calloc((hub_subtitle_text_len(p) + 1) as U64, 1 as U64)
+    when iv == null || tmp == null || text == null:
+        ptr_free(iv)
+        ptr_free(tmp)
+        ptr_free(text)
+        return slice_create(1 as U8, 0)
+    # ---- 第一趟：可行 + 算长 ----
+    let total: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let st: U64 = hub_subtitle_cue_start(p, i)
+        let en: U64 = hub_subtitle_cue_end(p, i)
+        when (tt_write_us(tmp, (st as I64), SRT_SEP) as I32) != 12:
+            ptr_free(iv)
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        when (tt_write_us(tmp, (en as I64), SRT_SEP) as I32) != 12:
+            ptr_free(iv)
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        # 毫秒折完必须仍是「后于起」：亚毫秒的 cue 在 SRT 里表达不出来 ⇒ 交空切片，
+        # 不产自家解码器读不回来的字节
+        when (en as I64) / (1000 as I64) <= (st as I64) / (1000 as I64):
+            ptr_free(iv)
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        let tlen: I32 = hub_subtitle_cue_text_len(p, i)
+        when tlen <= 0:
+            ptr_free(iv)
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        total = total + srt_row_len(tt_write_dec(tmp, ((i + 1) as I64)), tlen)
+        i = i + 1
+    let out: HubSlice = slice_create(1 as U8, total + 1)
+    let w: Ptr = out.data
+    let cur: I32 = 0
+    # ---- 第二趟：写 ----
+    let k: I32 = 0
+    loop:
+        when k >= cnt:
+            break
+        let dl: I32 = tt_write_dec(hub_ptr_add(w, cur), ((k + 1) as I64))
+        cur = cur + dl
+        ptr_write_u8(hub_ptr_add(w, cur), 10 as U8)
+        cur = cur + 1
+        let st2: U64 = hub_subtitle_cue_start(p, k)
+        let en2: U64 = hub_subtitle_cue_end(p, k)
+        cur = cur + tt_write_us(hub_ptr_add(w, cur), (st2 as I64), SRT_SEP)
+        hub_memcpy(hub_ptr_add(w, cur), " --> " as Ptr, 5 as U64)
+        cur = cur + 5
+        cur = cur + tt_write_us(hub_ptr_add(w, cur), (en2 as I64), SRT_SEP)
+        ptr_write_u8(hub_ptr_add(w, cur), 10 as U8)
+        cur = cur + 1
+        let tn: I32 = hub_subtitle_cue_text(p, k, text, (hub_subtitle_text_len(p) + 1) as I32)
+        when tn < 0:
+            slice_free(out)
+            ptr_free(iv)
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        hub_memcpy(hub_ptr_add(w, cur), text, tn as U64)
+        cur = cur + tn
+        ptr_write_u8(hub_ptr_add(w, cur), 10 as U8)
+        cur = cur + 1
+        ptr_write_u8(hub_ptr_add(w, cur), 10 as U8)
+        cur = cur + 1
+        k = k + 1
+    ptr_free(iv)
+    ptr_free(tmp)
+    ptr_free(text)
+    out.len = cur as U32
+    return out
+
+# ----------------------------------------------------------------
+# 五、挂载入口
+# ----------------------------------------------------------------
+fn srt_codec() -> Codec:
+    return codec_create("srt", "srt", "srt", srt_decode, srt_encode)

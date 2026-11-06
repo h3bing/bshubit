@@ -1,0 +1,135 @@
+# ================================================================
+# @title: HubFontDraw — 把位图字体的覆盖度着上前景色叠进目标面（图集的唯一的消费者）
+# @layer: L4-domain/font
+# @category: font
+# @description: `HubFont` 的图集存的是覆盖度不是颜色（烘焙那侧的判断⑥），于是「画一个字」必然分成三件事：按码点取记录 → 从图集读那一格的覆盖度 → 与前景色混进目标像素。本模块是这三件事在**字体层**的唯一实现处：`hub_font_draw_cp` 画一个码点并回它的前进量，`hub_font_draw_text` 沿同一条解码腿走一段。四条判断：① **量的尺与画的尺是同一个数** —— 前进量只从 `HubGlyphInfo.advance` 取，与 `hub_text_measure` 读的是同一格，本层一个字节都不重算；② **混合只用现成的那一个点** —— 逐像素落色全走 `hub_font_mix`，不在这里再写一条乘加公式（两条混色公式 = 两种灰边）；③ **覆盖度只读 `.r`** —— 图集按三通道同值写入，读第一格与读灰度值同解，本层不设格式分支；④ **画不出就出声** —— 记录里没有这个码点回 TEXT_ERR_NOGLYPH 并停在原地，不画豆腐块：占位是回退链的概念（`gui_fontset` 要显式登记才有），字体层自己代绘方块等于替上层决定「没字也当有字」
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_header.bs, L4-domain/font/hub_font.bs, L4-domain/font/hub_font_render.bs, L4-domain/font/hub_text_wrap.bs, L4-domain/media/hub_color.bs, L4-domain/media/hub_image.bs, ../../L6-app/gui/README.md
+# @ai_keywords: font, 绘制, 图集, 覆盖度, 前景色, draw, blit, baseline, clip, 两把尺
+# @usage: hub_font_draw_text(fp, dst, txt, 0, n, x, baseline, hub_color_unpack_rgba(fg), cx0, cy0, cx1, cy1) -> 累计前进量
+# @complexity: medium
+# ================================================================
+#
+# 这一层为什么归 font、不归 gui：它读的是 `HubFont` 自己的记录与自己的图集，
+# 偏移口径（bearing_y 是「基线到顶」还是「基线到底」、x/y 是架位左上角）全在字体层定义。
+# 搬到 gui 去画，就是每个控件各自解释一遍这 12 字节 —— 十处真相。铁律「回到那一层修复」。
+#
+# 与隔壁那只**生产者**的分工（同一只图集，一进一出）：
+#
+#   hub_font_bake_cover(bk, cp, cg)   写入：覆盖度进图集 + 登记矩形/前进量/基线偏移
+#   hub_font_draw_cp(f, dst, cp, ...) 读出：按登记取回那一格，着色叠进目标
+#
+# 两者对 bearing_y 的解读必须互逆，这条由门禁 `gui_render_headless` 拿真实字面钉住：
+# 烘焙登记的是 `off_y - h`，绘制回推的是 `baseline - bearing_y - h == baseline - off_y`，
+# 与 `hub_font_draw_glyph`（走缓存字形那份）在同一基线下落在同一行 —— 两个来源、一个位置。
+#
+# 记录里没有左 bearing（`HubGlyphInfo` 12 字节只剩一个 reserved0），所以横向一律按
+# `pen_x` 起画。这不是漏了一项：烘焙时覆盖图就是贴着架位原点写的，登记与绘制同一条约定，
+# 字形自己的左侧空隙被并进了 advance。LXGW 在西文与汉字的 advance 都留了余量，
+# 视觉上少的那几像素是恒定的，不会随字号漂。
+#
+# 本层不判断行、不判对齐、不判裁行：那些是排版（`gui_text` / `hub_text_wrap`）的判据。
+# 本层只回答「这几个字节画在 (x, baseline) 起会长成哪些像素、占多宽」。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L1-base/hub_cell.bs"
+
+# ----------------------------------------------------------------
+# 一、一个字：取记录 -> 读覆盖 -> 混进目标
+# 回前进量（>= 0）。零墨迹（空格类）照样回它的 advance —— 「占位不占墨」是登记时就定的事实。
+# 记录查不到回 -251 且目标一个字节不动；调用方据此停在坏处，不静默跳字。
+# ----------------------------------------------------------------
+
+fn hub_font_draw_cp(f: Ptr, dst: HubImage, cp: I32, pen_x: I32, baseline: I32, fore: HubColor, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
+    when f == 0 || (*(f as *HubFont)).header.type != HUB_FONT:
+        return TEXT_ERR_ARG
+    when dst.pixels.data == 0:
+        return TEXT_ERR_ARG
+    let gi: HubGlyphInfo
+    when hub_font_glyph(*(f as *HubFont), cp, gi as Ptr) == 0:
+        return TEXT_ERR_NOGLYPH
+    let gw: I32 = hub_font_rec_w(gi as Ptr) as I32
+    let gh: I32 = hub_font_rec_h(gi as Ptr) as I32
+    let adv: I32 = hub_font_rec_advance(gi as Ptr) as I32
+    let ax: I32 = hub_font_rec_x(gi as Ptr) as I32
+    let ay: I32 = hub_font_rec_y(gi as Ptr) as I32
+    let bear: I32 = hub_font_rec_bearing_y(gi as Ptr) as I32
+    when gw < 0 || gh < 0 || adv < 0:
+        return TEXT_ERR_ARG
+    when gw == 0 || gh == 0:
+        return adv
+    let atlas: HubImage = (*(f as *HubFont)).atlas
+    when atlas.pixels.data == 0:
+        return TEXT_ERR_ARG
+    let aw: I32 = atlas.width as I32
+    let ah: I32 = atlas.height as I32
+    let dw: I32 = dst.width as I32
+    let dh: I32 = dst.height as I32
+    let x0: I32 = ax
+    let y0: I32 = ay
+    when x0 + gw > aw || y0 + gh > ah:
+        return TEXT_ERR_ARG                       # 记录越出图集：登记与像素对不上，不猜
+    # 基线约定与生产者互逆：bearing_y = off_y - h，于是顶沿 = baseline - bearing_y - h
+    let gx0: I32 = pen_x
+    let gy0: I32 = baseline - bear - gh
+    let j: I32 = 0
+    loop:
+        when j >= gh:
+            break
+        let dy: I32 = gy0 + j
+        when dy >= cy0 && dy < cy1 && dy >= 0 && dy < dh:
+            let i: I32 = 0
+            loop:
+                when i >= gw:
+                    break
+                let dx: I32 = gx0 + i
+                when dx >= cx0 && dx < cx1 && dx >= 0 && dx < dw:
+                    let a: I32 = ptr_read_u8(hub_image_pixel(atlas, (x0 + i) as U32, (y0 + j) as U32)) as I32
+                    when a > 0:
+                        hub_font_mix(dst, dx, dy, fore, a)
+                i = i + 1
+        j = j + 1
+    return adv
+
+# ----------------------------------------------------------------
+# 二、一段字节：走 wrap 那条唯一的解码腿
+#
+# 参数口径与 `hub_text_measure` 逐字对齐 —— [from, to) 是**字节区间**，不是（偏移，长度）：
+# 两只入口一套口径，排版算出的行盒交给绘制时，`start/len` 直接就是这里的 `from/to`。
+# 回累计前进量（= 末笔 pen - 起笔 pen），负码 = 停在第一个画不出的码点。
+#
+# 已画的不回滚：绘制不是事务。走到一半撞 -251 只有一种现场——排版与绘制不是同一只字面，
+# 那是调用方的装配错，半行的像素比一行的错更容易被看见。
+# ----------------------------------------------------------------
+
+fn hub_font_draw_text(f: Ptr, dst: HubImage, text: Ptr, from: I32, to: I32, x: I32, baseline: I32, fore: HubColor, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
+    when f == 0 || (*(f as *HubFont)).header.type != HUB_FONT:
+        return TEXT_ERR_ARG
+    when text == 0 || dst.pixels.data == 0:
+        return TEXT_ERR_ARG
+    when from < 0 || to < from:
+        return TEXT_ERR_ARG
+    let pen: I32 = x
+    let i: I32 = from
+    loop:
+        when i >= to:
+            break
+        # `out_len` 是 `tw_cp` 的 `I32` 出参 → 堆 out 单元（§17.4-4）
+        let cl_cell: Ptr = cell_new_i32(0)
+        let cp: I32 = tw_cp(text, i, to, cl_cell)
+        let cl: I32 = cell_get_i32(cl_cell)
+        cell_free(cl_cell)
+        when cp < 0 || cl <= 0:
+            return TEXT_ERR_ARG                   # 截断/坏字节：不拿半截序列当一个字
+        let adv: I32 = hub_font_draw_cp(f, dst, cp, pen, baseline, fore, cx0, cy0, cx1, cy1)
+        when adv < 0:
+            return adv
+        pen = pen + adv
+        i = i + cl
+    return pen - x

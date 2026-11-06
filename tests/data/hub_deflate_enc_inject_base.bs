@@ -1,0 +1,1288 @@
+# ================================================================
+# @title: hub_deflate_enc — DEFLATE 压缩（RFC 1951，三档取最小，单块）
+# @layer: L1-base
+# @category: compress
+# @description: DEFLATE 压缩方向：LZ77 贪心匹配（窗口 32768 / 链长 32）+ **同一输入把
+#   fixed / dynamic / stored 三档各真发一遍取最小**（`hub_deflate_best`），单块输出。
+#   与 L1-base/hub_deflate.bs（解压全集）配对：那个文件自写下之日起只承诺解压方向，
+#   注释明说「本文件不含压缩器——那是一项独立决策，不在这里假装」；本文件把另一半补上，
+#   PNG/ZIP/gzip 等容器从此有双向能力。
+#
+#   三档都在，是因为**只有 fixed 一档时会输得很难看而且没人红**（缺口 T-CMP-DYNHUFF）：
+#   实测本仓一份 58153 字节的 `.bs` 源文 —— fixed **21686** / dynamic **19032** /
+#   python zlib level9 18533（原来只有 fixed 时比外部裁判宽 +16% 那一档，现在 +2.7%）；
+#   `core.bs` 17702 字节 —— fixed 6542 / dynamic 5802；`hub_ptr.bs` 3742 —— 1267 / 1164。
+#   ★但**动态档不是永远赢**：`tiny`(1 字节) fixed 3 / dynamic 12，`empty` fixed 2 /
+#   dynamic 12 —— 表头那 HLIT/HDIST/HCLEN 加码长流最少十几字节，小输入上必然亏。
+#   所以「建了动态表」和「只在合适时选它」是两件事，只建不选与选了不建同样坏。
+#   stored 档也不是凑数：`noise.raw`（4096 字节随机）fixed 4325 / dynamic 4148 /
+#   stored 4101 ⇒ **best 选的是 stored**，而这一档存在的证明就是金标里那个数字掉到 4101。
+#
+#   输出上界：每字节至多 9 位（Lit 144..255）+ 块头 3 位 + 块尾 EOB 7 位
+#   → out_cap ≥ n + n/8 + 16 必容；超容报 DEFL_ENC_ERR_CAP，不静默截断。
+#   ★这一式子只写在一处（`hub_zlib_enc_cap`，容器层再 +6）：案体与编码器共用它，
+#     否则「有人把界改窄」在两侧同式的门禁里读不出来（§281）。
+#   ★三档取最小**不抬高**这个界：best ≤ fixed，而 dynamic 只是在装不下的那一档
+#     如实报 CAP 并被选档器丢掉 —— 所以换了分派之后容器层的界一个字都不用改。
+#
+#   确定性：同一输入逐字节同输出（无时间戳、无随机源），
+#   容器层（hub_gzip）据此写死 MTIME=0 的头。三档取最小同样是确定性的
+#   （比较的是实写字节数，不是任何依赖机器的东西）。
+#
+#   沿袭 hub_deflate.bs 的自保纪律：
+#   ① 长度/距离两张 (base, extra) 表**逐项字面量**，绝不用算术推——
+#      那张表在本仓历史上被算术推错过三回（见 hub_deflate.bs 文件头）。
+#   ② 位写入器的 OP（字节位置）/ BBUF（位缓冲）/ BCNT（有效位数）
+#      三个量不可合并——与解压侧同一条纪律的两个方向。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_deflate.bs,
+#   tests/tools/hl_limit_check.py（限长码长的独立裁判）
+# @ai_keywords: deflate, compress, huffman, dynamic huffman, package-merge, 限长huffman, lz77, 固定huffman, stored, 压缩, zlib, rfc1950, L1
+# @usage: rc = hub_deflate_best(data, n, out, out_cap)（三档取最小，容器层用它）；rc = hub_deflate_fixed / hub_deflate_dynamic / hub_deflate_stored(data, n, out, out_cap)（单档，调试与门禁用）；rc = hub_zlib_encode(data, n, out, hub_zlib_enc_cap(n))（RFC 1950 容器）；rc ≥ 0 为输出字节数，< 0 为错误码（DEFL_ENC_ERR_ARG/CAP/MEM/TAB）
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+# `hub_zlib_encode` 的 Adler-32 尾要用解码侧那一份实现（`hub_adler32`）。
+# ★这里**复用而不另写**：容器封装修饰器与校验器如果各有一份 Adler，
+#   「自家编码自家解码永远对、外部工具读不进」就是标准的自产自销闭环（§118 那一族）。
+#   代价核对过：本文件现有的三个使用者（`hub_gzip.bs` / `hub_zip.bs` / `zip_roundtrip`）
+#   **全部**已经同时 import 了 `hub_deflate.bs` ⇒ 闭包今天不增大。
+import "L1-base/hub_deflate.bs"
+
+# 错误码独立命名，不借解压侧 INFLATE_ERR_* 的名——两侧行为语义不同，
+# 借名会让调用方把「压缩失败」误读成「解压失败」
+const DEFL_ENC_ERR_ARG = -1   # 空参数 / 负长度
+const DEFL_ENC_ERR_CAP = -2   # out_cap 不足以容纳最坏输出
+const DEFL_ENC_ERR_MEM = -3   # 哈希链表分配失败
+const DEFL_ENC_ERR_TAB = -4   # 限长码表给不出（动态档专属：固定档不需要建表，不受影响）
+
+const DEFL_ENC_WIN       = 32768  # LZ77 滑动窗口（RFC 1951 上限）
+const DEFL_ENC_WMASK     = 32767
+const DEFL_ENC_MIN_MATCH = 3      # 最短匹配（再短不如字面量：3 字节码 ≥ 3×8 位以内）
+const DEFL_ENC_MAX_MATCH = 258    # 最长匹配（RFC 1951 §3.2.5）
+const DEFL_ENC_MAX_CHAIN = 32     # 哈希链最大步数：压缩率与速度的折中
+
+# ----------------------------------------------------------------
+# 一、固定 Huffman 字面量/长度码表（RFC 1951 §3.2.6）——惰性构建
+# 四段码区间是 RFC 原文逐段写死的（区间首尾逐段对照，不是全表算术推）：
+#   Lit 0..143   → 8 位，码 0x030..0x0BF
+#   Lit 144..255 → 9 位，码 0x190..0x1FF
+#   Lit 256..279 → 7 位，码 0x000..0x017（256 = 块结束符 EOB）
+#   Lit 280..287 → 8 位，码 0x0C0..0x0C7（长度符号 284..287 落在这里）
+# 距离码：符号 0..29 一律 5 位，码值 = 符号值，不需要表。
+# 任何一段写错，门禁里「自产 inflate 解回」与「系统 gzip 解开」两条
+# 独立路径同时红——表错不可能只红一条。
+# ----------------------------------------------------------------
+let DFLC_LIT_CODE: Ptr = 0 as Ptr
+let DFLC_LIT_LEN: Ptr = 0 as Ptr
+let DFLC_TABS_READY: I32 = 0
+
+fn dflc_lcode(sym: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(DFLC_LIT_CODE, sym as I32 * 4))
+
+fn dflc_llen(sym: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(DFLC_LIT_LEN, sym as I32 * 4))
+
+fn dflc_tabs() -> Void:
+    when DFLC_TABS_READY != 0:
+        return
+    DFLC_LIT_CODE = ptr_calloc(288, 4)
+    DFLC_LIT_LEN = ptr_calloc(288, 4)
+    let i: I32 = 0
+    # 段一：Lit 0..143 → 8 位，码 0x30 起（ASCII 常用区）
+    i = 0
+    loop:
+        when i >= 144:
+            break
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_CODE, i as I32 * 4), (0x30 + i) as I32)
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_LEN, i as I32 * 4), 8 as I32)
+        i = i + 1
+    # 段二：Lit 144..255 → 9 位，码 0x190 起
+    i = 144
+    loop:
+        when i >= 256:
+            break
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_CODE, i as I32 * 4), (0x190 + i - 144) as I32)
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_LEN, i as I32 * 4), 9 as I32)
+        i = i + 1
+    # 段三：Lit 256..279 → 7 位，码 0x000 起（含 EOB=256）
+    i = 256
+    loop:
+        when i >= 280:
+            break
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_CODE, i as I32 * 4), (i - 256) as I32)
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_LEN, i as I32 * 4), 7 as I32)
+        i = i + 1
+    # 段四：Lit 280..287 → 8 位，码 0xC0 起
+    i = 280
+    loop:
+        when i >= 288:
+            break
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_CODE, i as I32 * 4), (0xC0 + i - 280) as I32)
+        ptr_write_i32(hub_ptr_add(DFLC_LIT_LEN, i as I32 * 4), 8 as I32)
+        i = i + 1
+    DFLC_TABS_READY = 1
+    return
+
+# ----------------------------------------------------------------
+# 二、长度与距离的 (base, extra) 表（RFC 1951 §3.2.5）
+# 与 hub_deflate.bs 解压侧 IFL_LEN_BASE/IFL_LEN_EXTRA、IFL_DIST_BASE/
+# IFL_DIST_EXTRA 是同两张 RFC 表的逐项拷贝——两侧可逐项互核。
+# ----------------------------------------------------------------
+let DFLC_LEN_BASE: Ptr = 0 as Ptr
+let DFLC_LEN_EXTRA: Ptr = 0 as Ptr
+let DFLC_DIST_BASE: Ptr = 0 as Ptr
+let DFLC_DIST_EXTRA: Ptr = 0 as Ptr
+
+fn dflc_ldtab(v: Ptr, e: Ptr, idx: I32, base: I32, extra: I32) -> Void:
+    ptr_write_i32(hub_ptr_add(v, idx as I32 * 4), base)
+    ptr_write_i32(hub_ptr_add(e, idx as I32 * 4), extra)
+    return
+
+fn dflc_ldtabs() -> Void:
+    when DFLC_LEN_BASE != 0:
+        return
+    DFLC_LEN_BASE = ptr_calloc(29, 4)
+    DFLC_LEN_EXTRA = ptr_calloc(29, 4)
+    # 长度 3,4,5,6,7,8,9,10 —— extra 全 0
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 0, 3, 0)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 1, 4, 0)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 2, 5, 0)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 3, 6, 0)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 4, 7, 0)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 5, 8, 0)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 6, 9, 0)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 7, 10, 0)
+    # 11,13,15,17 —— extra 1
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 8, 11, 1)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 9, 13, 1)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 10, 15, 1)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 11, 17, 1)
+    # 19,23,27,31 —— extra 2
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 12, 19, 2)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 13, 23, 2)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 14, 27, 2)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 15, 31, 2)
+    # 35,43,51,59 —— extra 3
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 16, 35, 3)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 17, 43, 3)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 18, 51, 3)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 19, 59, 3)
+    # 67,83,99,115 —— extra 4
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 20, 67, 4)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 21, 83, 4)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 22, 99, 4)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 23, 115, 4)
+    # 131,163,195,227 —— extra 5
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 24, 131, 5)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 25, 163, 5)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 26, 195, 5)
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 27, 227, 5)
+    # 258 —— 单项，extra 0
+    dflc_ldtab(DFLC_LEN_BASE, DFLC_LEN_EXTRA, 28, 258, 0)
+    DFLC_DIST_BASE = ptr_calloc(30, 4)
+    DFLC_DIST_EXTRA = ptr_calloc(30, 4)
+    # 距离 1,2,3,4 —— extra 0
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 0, 1, 0)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 1, 2, 0)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 2, 3, 0)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 3, 4, 0)
+    # 5,7 —— extra 1
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 4, 5, 1)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 5, 7, 1)
+    # 9,13 —— extra 2
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 6, 9, 2)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 7, 13, 2)
+    # 17,25 —— extra 3
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 8, 17, 3)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 9, 25, 3)
+    # 33,49 —— extra 4
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 10, 33, 4)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 11, 49, 4)
+    # 65,97 —— extra 5
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 12, 65, 5)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 13, 97, 5)
+    # 129,193 —— extra 6
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 14, 129, 6)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 15, 193, 6)
+    # 257,385 —— extra 7
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 16, 257, 7)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 17, 385, 7)
+    # 513,769 —— extra 8
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 18, 513, 8)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 19, 769, 8)
+    # 1025,1537 —— extra 9
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 20, 1025, 9)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 21, 1537, 9)
+    # 2049,3073 —— extra 10
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 22, 2049, 10)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 23, 3073, 10)
+    # 4097,6145 —— extra 11
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 24, 4097, 11)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 25, 6145, 11)
+    # 8193,12289 —— extra 12
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 26, 8193, 12)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 27, 12289, 12)
+    # 16385,24577 —— extra 13（24577 + 2^13-1 = 32768 = 窗口上限）
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 28, 16385, 13)
+    dflc_ldtab(DFLC_DIST_BASE, DFLC_DIST_EXTRA, 29, 24577, 13)
+    return
+
+# ----------------------------------------------------------------
+# 三、位写入器（RFC 1951 §3.1.1）
+# 纪律②：OP / BBUF / BCNT 三个量不可合并——「缓冲有效位数」与
+# 「输出字节位置」是两个方向的量，混写必在跨字节处错一位。
+# ----------------------------------------------------------------
+let DFLC_OP: Ptr = 0 as Ptr     # 输出缓冲基址
+let DFLC_OCAP: I32 = 0          # 输出容量
+let DFLC_OPOS: I32 = 0          # 已写完整字节数
+let DFLC_BBUF: I32 = 0          # 位缓冲（低 BCNT 位有效）
+let DFLC_BCNT: I32 = 0          # 缓冲有效位数
+let DFLC_OVF: I32 = 0           # 超容旗标：置位后余下位全部丢弃，最后统一报 CAP
+
+fn dflc_flush() -> Void:
+    when DFLC_OVF != 0:
+        return
+    when DFLC_OPOS >= DFLC_OCAP:
+        DFLC_OVF = 1
+        return
+    ptr_write_u8(hub_ptr_add(DFLC_OP, DFLC_OPOS), (DFLC_BBUF & 255) as U8)
+    DFLC_OPOS = DFLC_OPOS + 1
+    DFLC_BBUF = 0
+    DFLC_BCNT = 0
+    return
+
+fn dflc_put1(bit: I32) -> Void:
+    when DFLC_BCNT == 8:
+        dflc_flush()
+    when DFLC_OVF != 0:
+        return
+    DFLC_BBUF = DFLC_BBUF + ((bit & 1) << DFLC_BCNT)
+    DFLC_BCNT = DFLC_BCNT + 1
+    return
+
+# 值位写入：低位在先（块头 BFINAL/BTYPE 与 extra bits 走这条）
+fn dflc_bits(v: I32, n: I32) -> Void:
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        dflc_put1((v >> k) & 1)
+        k = k + 1
+    return
+
+# Huffman 码写入：MSB 在先（RFC 1951 §3.1.1：码从最高有效位起装）
+fn dflc_code(code: I32, n: I32) -> Void:
+    let k: I32 = n - 1
+    loop:
+        when k < 0:
+            break
+        dflc_put1((code >> k) & 1)
+        k = k - 1
+    return
+
+# 补齐到字节边界（stored 块的 LEN/NLEN 必须从整字节起读，RFC 1951 §3.2.4）。
+# ★不能直接叫 dflc_flush：BCNT==0 时 flush 会再写一个 0 字节，
+#   那正是一个「看起来无害、字节数差一」的错——判据在最难压的那档才看得见。
+fn dflc_align() -> Void:
+    when DFLC_BCNT > 0:
+        dflc_flush()
+    return
+
+# 三个档位（fixed / dynamic / stored）**各自**要在自己的 out 缓冲上从头写一遍，
+# 这六行初始化因此不能在三处各写一遍（§118：改一处忘两处就是双份真相）。
+fn dflc_begin(out: Ptr, out_cap: I32) -> Void:
+    DFLC_OP = out
+    DFLC_OCAP = out_cap
+    DFLC_OPOS = 0
+    DFLC_BBUF = 0
+    DFLC_BCNT = 0
+    DFLC_OVF = 0
+    return
+
+# 收尾：补尾字节，再把超容旗标翻成返回值。★**尾字节也算在 CAP 判定之前**——
+# 差一字节就给不下是这一族缓冲算式的常见歪法，判序反了会报出「装得下」的假绿。
+fn dflc_end() -> I32:
+    dflc_align()
+    when DFLC_OVF != 0:
+        return DEFL_ENC_ERR_CAP
+    return DFLC_OPOS
+
+# ----------------------------------------------------------------
+# 四、LZ77 匹配器（哈希链，贪心）
+# ----------------------------------------------------------------
+# 3 字节哈希：乘 33 混合后取 15 位。冲突由链表消化，哈希质量只影响速度
+fn dflc_hash3(data: Ptr, i: I32) -> I32:
+    let b0: I32 = ptr_read_u8(hub_ptr_add(data, i)) as I32
+    let b1: I32 = ptr_read_u8(hub_ptr_add(data, i + 1)) as I32
+    let b2: I32 = ptr_read_u8(hub_ptr_add(data, i + 2)) as I32
+    return ((b0 * 33 + b1) * 33 + b2) & DEFL_ENC_WMASK
+
+# data[a..] 与 data[b..] 的最长公共前缀，上界 min(258, n-b)；a < b
+fn dflc_match_len(data: Ptr, a: I32, b: I32, n: I32) -> I32:
+    let cap: I32 = n - b
+    when cap > DEFL_ENC_MAX_MATCH:
+        cap = DEFL_ENC_MAX_MATCH
+    let l: I32 = 0
+    loop:
+        when l >= cap:
+            break
+        when (ptr_read_u8(hub_ptr_add(data, a + l)) as I32) != (ptr_read_u8(hub_ptr_add(data, b + l)) as I32):
+            break
+        l = l + 1
+    return l
+
+# 位置 i 入哈希链（i 处须有完整 3 字节，调用方保证 i+2 < n）
+fn dflc_insert(data: Ptr, i: I32, n: I32, head: Ptr, prev: Ptr) -> Void:
+    when i + 2 >= n:
+        return
+    let h: I32 = dflc_hash3(data, i)
+    ptr_write_i32(hub_ptr_add(prev, (i & DEFL_ENC_WMASK) as I32 * 4), ptr_read_i32(hub_ptr_add(head, h as I32 * 4)))
+    ptr_write_i32(hub_ptr_add(head, h as I32 * 4), i)
+    return
+
+# 长度 → 符号 257+li（表从高往低扫，首个 base ≤ len 即所求）
+fn dflc_len_sym(l: I32) -> I32:
+    let li: I32 = 28
+    loop:
+        when l >= ptr_read_i32(hub_ptr_add(DFLC_LEN_BASE, li as I32 * 4)):
+            break
+        li = li - 1
+    return 257 + li
+
+fn dflc_len_extra(l: I32, sym: I32) -> I32:
+    return l - ptr_read_i32(hub_ptr_add(DFLC_LEN_BASE, (sym - 257) as I32 * 4))
+
+fn dflc_dist_sym(d: I32) -> I32:
+    let di: I32 = 29
+    loop:
+        when d >= ptr_read_i32(hub_ptr_add(DFLC_DIST_BASE, di as I32 * 4)):
+            break
+        di = di - 1
+    return di
+
+# ----------------------------------------------------------------
+# 五、LZ77 一次：token 表（**固定档与动态档共用这一份匹配器**）
+# ----------------------------------------------------------------
+# tk_sym[k] = 字面量 0..255，或长度符号 257..285
+# tk_dist[k] = 匹配距离（字面量那一格写 0；0 不是合法距离，两者不会混）
+# ★为什么先出 token 表而不是「边匹配边发射」：动态档要**先看直方图**才能建表，
+#   而直方图必须来自与发射完全同一份匹配结果 —— 两处各写一个匹配器，
+#   就是「统计的是 A 的 token、发的是 B 的 token」这种双份真相（§118 那族），
+#   而且它不会红：两条都各自能编出 python 解得开的流，只是压缩率对不上账。
+#   固定档改走这条路之后**逐字节不变**（发射顺序 = token 顺序，插入哈希链的
+#   时机不影响匹配结果），三份金标（deflate / gzip / zip roundtrip）当场比对验证。
+fn dflc_tokenize(data: Ptr, n: I32, tk_sym: Ptr, tk_dist: Ptr) -> I32:
+    let head: Ptr = ptr_calloc(DEFL_ENC_WIN as U64, 4)
+    let prev: Ptr = ptr_calloc(DEFL_ENC_WIN as U64, 4)
+    when head == 0 || prev == 0:
+        when head != 0:
+            ptr_free(head)
+        when prev != 0:
+            ptr_free(prev)
+        return DEFL_ENC_ERR_MEM
+    ptr_memset(head, 255, DEFL_ENC_WIN as U64 * 4)
+    ptr_memset(prev, 255, DEFL_ENC_WIN as U64 * 4)
+    let nt: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let best_len: I32 = 0
+        let best_dist: I32 = 0
+        when i + 2 < n:
+            let h: I32 = dflc_hash3(data, i)
+            let cand: I32 = ptr_read_i32(hub_ptr_add(head, h as I32 * 4))
+            let chain: I32 = DEFL_ENC_MAX_CHAIN
+            loop:
+                when cand < 0:
+                    break
+                when i - cand > DEFL_ENC_WIN:
+                    break
+                when chain <= 0:
+                    break
+                let l: I32 = dflc_match_len(data, cand, i, n)
+                when l > best_len:
+                    best_len = l
+                    best_dist = i - cand
+                when best_len >= DEFL_ENC_MAX_MATCH:
+                    break
+                cand = ptr_read_i32(hub_ptr_add(prev, (cand & DEFL_ENC_WMASK) as I32 * 4))
+                chain = chain - 1
+        when best_len >= DEFL_ENC_MIN_MATCH:
+            ptr_write_i32(hub_ptr_add(tk_sym, nt as I32 * 4), dflc_len_sym(best_len))
+            ptr_write_i32(hub_ptr_add(tk_dist, nt as I32 * 4), best_len * 65536 + best_dist)
+            nt = nt + 1
+            let p: I32 = i
+            loop:
+                when p >= i + best_len:
+                    break
+                dflc_insert(data, p, n, head, prev)
+                p = p + 1
+            i = i + best_len
+        else:
+            ptr_write_i32(hub_ptr_add(tk_sym, nt as I32 * 4), ptr_read_u8(hub_ptr_add(data, i)) as I32)
+            ptr_write_i32(hub_ptr_add(tk_dist, nt as I32 * 4), 0)
+            nt = nt + 1
+            dflc_insert(data, i, n, head, prev)
+            i = i + 1
+    ptr_free(head)
+    ptr_free(prev)
+    return nt
+
+# ----------------------------------------------------------------
+# 六、固定 Huffman 发射（BTYPE=01）
+# ----------------------------------------------------------------
+fn hub_deflate_fixed(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return DEFL_ENC_ERR_ARG
+    when n > 0 && data == 0:
+        return DEFL_ENC_ERR_ARG
+    dflc_tabs()
+    dflc_ldtabs()
+    let tk_sym: Ptr = ptr_calloc((n + 1) as U64, 4)
+    let tk_dist: Ptr = ptr_calloc((n + 1) as U64, 4)
+    when tk_sym == 0 || tk_dist == 0:
+        when tk_sym != 0:
+            ptr_free(tk_sym)
+        when tk_dist != 0:
+            ptr_free(tk_dist)
+        return DEFL_ENC_ERR_MEM
+    let nt: I32 = dflc_tokenize(data, n, tk_sym, tk_dist)
+    when nt < 0:
+        ptr_free(tk_sym)
+        ptr_free(tk_dist)
+        return nt
+    dflc_begin(out, out_cap)
+    # 块头：BFINAL=1、BTYPE=01（固定 Huffman）。三个值位低位在先：
+    # 位流顺序 = 1(final) 1 0(btype 低位在前)——合成值 3，取 3 位
+    dflc_bits(3, 3)
+    let k: I32 = 0
+    loop:
+        when k >= nt:
+            break
+        let sym: I32 = ptr_read_i32(hub_ptr_add(tk_sym, k as I32 * 4))
+        dflc_code(dflc_lcode(sym), dflc_llen(sym))
+        when sym >= 256:
+            # 打包值：高 16 位 = 长度，低 16 位 = 距离（两者各自都 < 65536）
+            let pk: I32 = ptr_read_i32(hub_ptr_add(tk_dist, k as I32 * 4))
+            let l: I32 = pk / 65536
+            let d: I32 = pk % 65536
+            let li: I32 = sym - 257
+            dflc_bits(dflc_len_extra(l, sym), ptr_read_i32(hub_ptr_add(DFLC_LEN_EXTRA, li as I32 * 4)))
+            let di: I32 = dflc_dist_sym(d)
+            dflc_code(di, 5)
+            dflc_bits(d - ptr_read_i32(hub_ptr_add(DFLC_DIST_BASE, di as I32 * 4)), ptr_read_i32(hub_ptr_add(DFLC_DIST_EXTRA, di as I32 * 4)))
+        k = k + 1
+    ptr_free(tk_sym)
+    ptr_free(tk_dist)
+    # 块结束符 EOB（符号 256，7 位码 0）
+    dflc_code(dflc_lcode(256), dflc_llen(256))
+    # 尾字节（不足 8 位也占一字节，余位补 0）
+    return dflc_end()
+
+# ----------------------------------------------------------------
+# 七、码长表生成：限长 Huffman（建树 → 堆到第 L 层 → 按层配平）+ canonical 码号
+# ----------------------------------------------------------------
+# ★为什么不用「普通 Huffman 建完再把超长的那截压回来」的**朴素**写法（截断之后
+#   不管 Kraft）：那种表发出去 python 直接拒，倒是会红；真正坏的是**配平配歪**
+#   —— 表合法、解得开、往返对得上，只有压缩率掉了，而掉了没有任何一格会红。
+#   本文件这一档存在的理由就是压缩率，所以这一节的判据不能只在 BS 里闭环。
+# 三条判据分别从三个方向来：
+#   ① `dflc_huff_lens` 末尾的**整数 Kraft 自检**（Σ 2^(L-len) == 2^L，不过就回
+#      DEFL_ENC_PM_BAD，这一档当场作废、由三档取小那步退回固定档）；
+#   ② `tests/tools/hl_limit_check.py`：同一条算法在 python 里**独立重写**一遍，
+#      与暴力枚举对照（合法性是硬判据；「离最优差多少」是**记录**，实测 300 组里
+#      超长触发 76 组、其中 16 组非最优、最大差 206/Σw·len 单位）；
+#   ③ 外部裁判 python zlib 读得进我们产的动态块（表歪它就不解）。
+# ★这里**不是**「限长最优」：配平那一步是启发式（zlib 的 blur_tree/build_tree
+#   同族）。原先按教科书写的 package-merge 移植被暴力对照打回（1244/1500 组非法，
+#   选取规则我记错了），换成现在这条**测过**的路。差多少、怎么知道的，都在 ②。
+# 两处 tie-break 不是风格问题：
+#   · 建树时平权重**先取内部节点** ⇒ 树尽量浅 ⇒ 需要配平的格数少；
+#   · 配平后**最重的符号配最短的码**（交换论证）⇒ 同一层层分布里成本最低的一配。
+# scratch 一次分配（arena + 槽位偏移）：五份独立 calloc 就有五条失败路径，
+#   漏一条就是漏一条内存；一份 arena 只有一个「分配失败」出口。
+const DEFL_ENC_PM_BAD = -1    # 限长表给不出 ⇒ 调用方退回固定档（名字沿用，含义已换）
+
+# 读/写 arena 里第 slot 个 I32（槽位单位，不是字节）
+fn dflc_pd(base: Ptr, slot: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(base, slot * 4))
+
+fn dflc_pw(base: Ptr, slot: I32, v: I32) -> Void:
+    ptr_write_i32(hub_ptr_add(base, slot * 4), v)
+    return
+
+# 两队列建树的游标（叶子队列读位、内部节点队列的读位与写位、符号数）。
+# ★为什么放模块级而不是当参数传来传去：取最小者要在两轮里各推进一次，
+#   BS 没有多返回值，写成两个出参就变成「调用方自己记得推进哪个」——
+#   那是 §118「清单与实现对不上」最容易长出来的形状。这三个量只在
+#   dflc_huff_lens 里活着一趟，中途不调别的编码器，重入问题今天不存在。
+let DFLC_QA: I32 = 0
+let DFLC_QB: I32 = 0
+let DFLC_QE: I32 = 0
+let DFLC_QN: I32 = 0
+let DFLC_AR: Ptr = 0 as Ptr
+
+# 取两条队列当前最小者的节点 id；**平权重取内部节点**（树尽量浅）
+fn dflc_qpick() -> I32:
+    let a: I32 = DFLC_QA
+    let b: I32 = DFLC_QB
+    when a >= DFLC_QN:
+        DFLC_QB = b + 1
+        return b
+    when b >= DFLC_QE:
+        DFLC_QA = a + 1
+        return a
+    when dflc_pd(DFLC_AR, b) <= dflc_pd(DFLC_AR, a):
+        DFLC_QB = b + 1
+        return b
+    DFLC_QA = a + 1
+    return a
+
+# wt[0..n-1] = 活跃符号的权重（**全部 > 0**），sym[0..n-1] = 对应符号槽位
+# （传 0 表示恒等映射）；结果写进 lens[符号] = 码长，其余格保持调用方清的 0。
+# 返回 0 = 成功；DEFL_ENC_PM_BAD = 给不出（放不下 / 分配失败 / 配不平 / 自检不过）。
+fn dflc_huff_lens(wt: Ptr, n: I32, max_len: I32, sym: Ptr, lens: Ptr) -> I32:
+    when n < 2 || max_len < 1:
+        return DEFL_ENC_PM_BAD
+    # L 层最多放 2^L 个码字，符号数超了就是本来无解（n ≤ 286、L ≥ 7 ⇒ 取不到）
+    when n > (1 << max_len):
+        return DEFL_ENC_PM_BAD
+    let nodes: I32 = 2 * n
+    let ar: Ptr = ptr_calloc((10 * n + max_len + 2) as U64, 4)
+    when ar == 0:
+        return DEFL_ENC_PM_BAD
+    let o_sy: I32 = nodes          # 排序后的符号槽位（叶子 id i ↔ o_sy[i]）
+    let o_c1: I32 = nodes + n
+    let o_c2: I32 = o_c1 + nodes
+    let o_dp: I32 = o_c2 + nodes
+    let o_ct: I32 = o_dp + nodes   # 每层的码字数（1..max_len）
+    # ---- 一、按权重升序插入排序（n ≤ 286 ⇒ 最坏 4.1 万次比较，比塞一份堆划算）
+    #      排完：arena 槽位 0..n-1 = 权重，叶子节点 id 也就是这个升序下标
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let w: I32 = ptr_read_i32(hub_ptr_add(wt, i * 4))
+        let s0: I32 = i
+        when sym != 0:
+            s0 = ptr_read_i32(hub_ptr_add(sym, i * 4))
+        let j: I32 = i
+        loop:
+            when j <= 0:
+                break
+            when dflc_pd(ar, j - 1) <= w:
+                break
+            dflc_pw(ar, j, dflc_pd(ar, j - 1))
+            dflc_pw(ar, o_sy + j, dflc_pd(ar, o_sy + j - 1))
+            j = j - 1
+        dflc_pw(ar, j, w)
+        dflc_pw(ar, o_sy + j, s0)
+        i = i + 1
+    # ---- 二、两队列建树：内部节点 id n..2n-2，父 id 恒大于子 id（后面靠这条）
+    i = 0
+    loop:
+        when i >= n:
+            break
+        dflc_pw(ar, o_c1 + i, -1)
+        dflc_pw(ar, o_c2 + i, -1)
+        i = i + 1
+    DFLC_AR = ar
+    DFLC_QN = n
+    DFLC_QA = 0
+    DFLC_QB = n
+    DFLC_QE = n
+    i = 0
+    loop:
+        when i >= n - 1:
+            break
+        let p1: I32 = dflc_qpick()
+        let p2: I32 = dflc_qpick()
+        let nid: I32 = n + i
+        dflc_pw(ar, nid, dflc_pd(ar, p1) + dflc_pd(ar, p2))
+        dflc_pw(ar, o_c1 + nid, p1)
+        dflc_pw(ar, o_c2 + nid, p2)
+        DFLC_QE = nid + 1
+        i = i + 1
+    # ---- 三、深度回传：父先于子被处理（id 降序 = 拓扑序），一趟就够
+    let root: I32 = 2 * n - 2
+    let gx: I32 = root
+    loop:
+        when gx < 0:
+            break
+        let c1: I32 = dflc_pd(ar, o_c1 + gx)
+        when c1 >= 0:
+            let dd: I32 = dflc_pd(ar, o_dp + gx) + 1
+            dflc_pw(ar, o_dp + c1, dd)
+            dflc_pw(ar, o_dp + dflc_pd(ar, o_c2 + gx), dd)
+        gx = gx - 1
+    # ---- 四、按层数码字：超长的先全堆到第 max_len 层（整数 Kraft 读法由此偏大）
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let d: I32 = dflc_pd(ar, o_dp + i)
+        when d > max_len:
+            d = max_len
+        dflc_pw(ar, o_ct + d, dflc_pd(ar, o_ct + d) + 1)
+        i = i + 1
+    let full: I32 = 1 << max_len
+    let tot: I32 = 0
+    i = 1
+    loop:
+        when i > max_len:
+            break
+        tot = tot + dflc_pd(ar, o_ct + i) * (full >> i)
+        i = i + 1
+    # ---- 五、配平：每次挪**一条码字**上下移一层，步长是 2 的幂且从最深的有货层
+    #      开始挪（步长最小）。★两个方向都要：堆到第 L 层让 tot 偏大，往下挪
+    #      可能一次跨过 full 变成偏小，这时得往上挪回来。挪不满 2n+max_len 次
+    #      还不平 = 收不上敛，回 BAD 退固定档（不硬造一张歪表）。
+    let mv: I32 = 0
+    let stuck: I32 = 0
+    loop:
+        when tot == full || stuck != 0:
+            break
+        when mv >= 2 * n + max_len:
+            stuck = 1
+        mv = mv + 1
+        when tot > full:
+            let j2: I32 = max_len - 1
+            loop:
+                when j2 <= 0:
+                    break
+                when dflc_pd(ar, o_ct + j2) > 0:
+                    break
+                j2 = j2 - 1
+            when j2 <= 0:
+                stuck = 1
+            else:
+                dflc_pw(ar, o_ct + j2, dflc_pd(ar, o_ct + j2) - 1)
+                dflc_pw(ar, o_ct + j2 + 1, dflc_pd(ar, o_ct + j2 + 1) + 1)
+                tot = tot - (full >> (j2 + 1))
+        else:
+            let j3: I32 = max_len
+            loop:
+                when j3 <= 1:
+                    break
+                when dflc_pd(ar, o_ct + j3) > 0:
+                    break
+                j3 = j3 - 1
+            when j3 <= 1:
+                stuck = 1
+            else:
+                dflc_pw(ar, o_ct + j3, dflc_pd(ar, o_ct + j3) - 1)
+                dflc_pw(ar, o_ct + j3 - 1, dflc_pd(ar, o_ct + j3 - 1) + 1)
+                tot = tot + (full >> j3)
+    when stuck != 0 || tot != full:
+        ptr_free(ar)
+        return DEFL_ENC_PM_BAD
+    # ---- 六、层分布 → 码长：最重的符号配最短的码，从排序表**尾部**往前取
+    let ptr: I32 = n - 1
+    i = 1
+    loop:
+        when i > max_len:
+            break
+        let c: I32 = dflc_pd(ar, o_ct + i)
+        let t: I32 = 0
+        loop:
+            when t >= c:
+                break
+            when ptr < 0:
+                break
+            ptr_write_i32(hub_ptr_add(lens, dflc_pd(ar, o_sy + ptr) * 4), i)
+            ptr = ptr - 1
+            t = t + 1
+        i = i + 1
+    when ptr != -1:
+        # 层分布的总数与符号数对不上：Σ cnt 该等于 n，这里必然等于
+        ptr_free(ar)
+        return DEFL_ENC_PM_BAD
+    # ---- 七、Kraft 自检**读 lens**（前五步读的是 cnt，下标混用只有这一读能发现）
+    tot = 0
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let L: I32 = ptr_read_i32(hub_ptr_add(lens, dflc_pd(ar, o_sy + i) * 4))
+        when L <= 0 || L > max_len:
+            ptr_free(ar)
+            return DEFL_ENC_PM_BAD
+        tot = tot + (full >> L)
+        i = i + 1
+    ptr_free(ar)
+    when tot != full:
+        return DEFL_ENC_PM_BAD
+    return 0
+# 一张直方图 → 码长表。活跃符号不足两个时**补到两个 1 位码**：
+# deflate 允许「只有一个 1 位码」的退化树（zlib 确实发过），但那要求解码器
+# 专门开一条侧门（python 的 inflate 有，我们自己的 `ifl_huff_build` 有没有
+# 得当场问）；补齐成两个 1 位码之后树是**完备**的（Kraft=1），走的是与正常表
+# 完全同一条判据路径，代价只有表头多一格。返回补过没有（1 = 补过）。
+fn dflc_tab_lens(hist: Ptr, nsym: I32, max_len: I32, lens: Ptr) -> I32:
+    let act: I32 = 0
+    let first: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= nsym:
+            break
+        when ptr_read_i32(hub_ptr_add(hist, i * 4)) > 0:
+            act = act + 1
+            when first < 0:
+                first = i
+        i = i + 1
+    when act <= 1:
+        # 只有一个活跃符号（或一个都没有）时补一个**同区段内**的伙伴，凑成两条
+        # 1 位码 ⇒ 表自己就完备（Kraft 恰满），不靠读侧那条「单码旁门」。
+        # ★伙伴不能落到 nsym 之外：nsym 是调用方声明的**传输格数**，写了区段外
+        #   就是「内存里的表有这一格、发出去的流里没这一格」——两份真相。
+        let s0: I32 = 0
+        let s1: I32 = 1
+        when act == 1:
+            s0 = first
+            when first + 1 < nsym:
+                s1 = first + 1
+            else:
+                s1 = first - 1
+        ptr_write_i32(hub_ptr_add(lens, s0 * 4), 1)
+        when s1 >= 0 && s1 < nsym:
+            ptr_write_i32(hub_ptr_add(lens, s1 * 4), 1)
+        return 1
+    let aw: Ptr = ptr_calloc(act as U64, 4)
+    let asy: Ptr = ptr_calloc(act as U64, 4)
+    when aw == 0 || asy == 0:
+        when aw != 0:
+            ptr_free(aw)
+        when asy != 0:
+            ptr_free(asy)
+        return DEFL_ENC_PM_BAD
+    let k: I32 = 0
+    i = 0
+    loop:
+        when i >= nsym:
+            break
+        let h: I32 = ptr_read_i32(hub_ptr_add(hist, i * 4))
+        when h > 0:
+            ptr_write_i32(hub_ptr_add(aw, k * 4), h)
+            ptr_write_i32(hub_ptr_add(asy, k * 4), i)
+            k = k + 1
+        i = i + 1
+    let rc: I32 = dflc_huff_lens(aw, act, max_len, asy, lens)
+    ptr_free(aw)
+    ptr_free(asy)
+    when rc != 0:
+        return rc
+    return 0
+
+# canonical 码号分配（RFC 1951 §3.2.2：同码长按**符号升序**给递增码号）。
+# ★码号**不做位反转**：本文件的 dflc_code 是「最高有效位先发射」，与固定表
+#   那一档存的值同一口径（固定表 0..143 存 0x30..0xBF 也是升序不反转）。
+#   反转/不反转在这里是两条都能「自产自销」的写法，只有外部裁判分得开
+#   —— 所以门禁那侧必须留 python 一路，不能只靠自家 inflate。
+fn dflc_canon(lens: Ptr, n: I32, max_len: I32, codes: Ptr) -> I32:
+    let bc: Ptr = ptr_calloc((max_len + 2) as U64, 4)
+    let nx: Ptr = ptr_calloc((max_len + 2) as U64, 4)
+    when bc == 0 || nx == 0:
+        when bc != 0:
+            ptr_free(bc)
+        when nx != 0:
+            ptr_free(nx)
+        # ★必须回一个码：分配失败时 codes 全是 0，而**0 码 0 位发出去什么也不写**
+        #   —— 静默产出一流垃圾而不是报错，是这一族最难发现的那种（§95.4 反面）。
+        return DEFL_ENC_PM_BAD
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let L: I32 = ptr_read_i32(hub_ptr_add(lens, i * 4))
+        when L > 0:
+            ptr_write_i32(hub_ptr_add(bc, L * 4), ptr_read_i32(hub_ptr_add(bc, L * 4)) + 1)
+        i = i + 1
+    let code: I32 = 0
+    let l: I32 = 1
+    loop:
+        when l > max_len:
+            break
+        code = (code + ptr_read_i32(hub_ptr_add(bc, (l - 1) * 4))) * 2
+        ptr_write_i32(hub_ptr_add(nx, l * 4), code)
+        l = l + 1
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let L2: I32 = ptr_read_i32(hub_ptr_add(lens, i * 4))
+        when L2 > 0:
+            ptr_write_i32(hub_ptr_add(codes, i * 4), ptr_read_i32(hub_ptr_add(nx, L2 * 4)))
+            ptr_write_i32(hub_ptr_add(nx, L2 * 4), ptr_read_i32(hub_ptr_add(nx, L2 * 4)) + 1)
+        i = i + 1
+    ptr_free(bc)
+    ptr_free(nx)
+    return 0
+
+# ----------------------------------------------------------------
+# 八、动态 Huffman 块（BTYPE=10）：三张直方图 → 两张限长码表 → CL 压表头 → 发射
+# ----------------------------------------------------------------
+# 这一档存在的唯一理由是**压缩率**（缺口 T-CMP-DYNHUFF）：固定档在长匹配输入上比
+# python level9 宽 +16%，而**宽了没有任何一格会红** —— 自家闭环解得开、python
+# 也解得开，只是字节多几个。所以判据必须同时有两条：①「同一输入三档取最小」
+# （挡住「动态档建出来了但选歪」）②外部裁判逐字节回原（挡住「码长流写歪而两家
+# 一起歪」）。都落在 tests/cases/deflate_roundtrip.bs 的 G 段。
+#
+# ★两条写进**代码形状**而不是写进注释的纪律：
+#   ① **码长流不落成真缓冲**。litlen(nlit ≤ 286) 与 dist(ndist ≤ 30) 在内存里是
+#      两个独立区段，而 RFC 的表头流是它们的**拼接**（≤ 316 格）。本仓 inflate
+#      的多块缺陷（§277⑩）正是「按 total 连续写、越界写进隔壁区段」—— 这里用
+#      读访问器 dflc_tlen_at 把「拼接」留在**索引**层面：那条 316 的流在内存里
+#      从来不存在，越界由构造排除，而不是靠「我记得这次没写出去」。
+#   ② **RLE 程序只 materialize 一次**：CL 直方图与表头发射读**同一份** rs/rv/rb。
+#      各推一遍就是双份真相（§118 那一族）：一遍数出 12 条 18、另一遍只发 11 条，
+#      建出来的 CL 表与实际发出去的符号不符。差一整条会红，坏的是差一格的版本
+#      —— 表里多一个没人用的码长、流里少一条，Kraft 照样满，只有外部裁判分得开。
+
+# 单块 stored 的上限与固定开销（RFC 1951 §3.2.4：LEN 是 16 位 ⇒ 一块最多 65535 字节；
+# 头 3 位补齐成 1 字节 + LEN/NLEN 4 字节 = 5）
+const DEFL_ENC_STORED_MAX = 65535
+const DEFL_ENC_STORED_HDR = 5
+
+# 动态档一用的草稿区（I32 槽位，不是字节）。★一张缓冲、若干区段，
+# 每段的大小都由下面这一列 const 定死；越界的可能由「槽位只从这些偏移起算」挡掉。
+const DFLB_HLIT  = 0       # 字面量/长度直方图（288 格：符号 0..287 都在范围内）
+const DFLB_HDIST = 288     # 距离直方图（32 格：0..29 + 富余）
+const DFLB_LLIT  = 320     # 字面量/长度**码长**表（288 格）
+const DFLB_CLIT  = 608     # 字面量/长度**码号**表（288 格）
+const DFLB_LDIST = 896     # 距离码长表（32 格）
+const DFLB_CDIST = 928     # 距离码号表（32 格）
+const DFLB_CHIST = 960     # CL 码长直方图（19 格）
+const DFLB_CLEN  = 979     # CL 码长表（19 格）
+const DFLB_CCOD  = 998     # CL 码号表（19 格）
+const DFLB_RSYM  = 1017    # RLE 程序：符号（每条最多消耗 1 格流 ⇒ ≤ 316，开 320）
+const DFLB_RVAL  = 1337    # RLE 程序：附加位值
+const DFLB_RBIT  = 1657    # RLE 程序：附加位数
+const DFLB_TOTAL = 1977
+
+# 建表期间的模块级状态（同 DFLC_AR 那一处理由：BS 没有多返回值，
+# 出参传来传去会变成「调用方自己记得推进哪个」）。一趟动态档里活着一段，
+# 中途不调别的编码器，重入问题今天不存在。
+let DFLC_TMP: Ptr = 0 as Ptr
+let DFLC_TNP: I32 = 0
+
+let DFLC_CLPERM: Ptr = 0 as Ptr
+
+fn dflc_clperm(i: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(DFLC_CLPERM, i * 4))
+
+# CL 码长码的**传输顺序**（RFC 1951 §3.2.7）：16,17,18,0,8,7,9,...,15。
+# ★这一串数字不是 0..18 —— 写歪一位 python 当场解不开，而**自家 inflate 若照抄
+#   同一份错误顺序就跟着一起解得开**（自产自销判不出），所以这一格的外部裁判一条省不得。
+fn dflc_clperm_init() -> Void:
+    when DFLC_CLPERM != 0:
+        return
+    DFLC_CLPERM = ptr_calloc(19 as U64, 4)
+    when DFLC_CLPERM == 0:
+        return
+    let v: Ptr = 0 as Ptr
+    v = DFLC_CLPERM
+    ptr_write_i32(hub_ptr_add(v, 0), 16)
+    ptr_write_i32(hub_ptr_add(v, 4), 17)
+    ptr_write_i32(hub_ptr_add(v, 8), 18)
+    ptr_write_i32(hub_ptr_add(v, 12), 0)
+    ptr_write_i32(hub_ptr_add(v, 16), 8)
+    ptr_write_i32(hub_ptr_add(v, 20), 7)
+    ptr_write_i32(hub_ptr_add(v, 24), 9)
+    ptr_write_i32(hub_ptr_add(v, 28), 6)
+    ptr_write_i32(hub_ptr_add(v, 32), 10)
+    ptr_write_i32(hub_ptr_add(v, 36), 5)
+    ptr_write_i32(hub_ptr_add(v, 40), 11)
+    ptr_write_i32(hub_ptr_add(v, 44), 4)
+    ptr_write_i32(hub_ptr_add(v, 48), 12)
+    ptr_write_i32(hub_ptr_add(v, 52), 3)
+    ptr_write_i32(hub_ptr_add(v, 56), 13)
+    ptr_write_i32(hub_ptr_add(v, 60), 2)
+    ptr_write_i32(hub_ptr_add(v, 64), 14)
+    ptr_write_i32(hub_ptr_add(v, 68), 1)
+    ptr_write_i32(hub_ptr_add(v, 72), 15)
+    return
+
+# 拼接流上第 i 格的码长（纪律①：只有索引，没有那条流）
+fn dflc_tlen_at(nlit: I32, i: I32) -> I32:
+    when i < nlit:
+        return dflc_pd(DFLC_TMP, DFLB_LLIT + i)
+    return dflc_pd(DFLC_TMP, DFLB_LDIST + (i - nlit))
+
+# 往 RLE 程序里追加一条，**顺带**把 CL 直方图数出来（纪律②：同一处写两次读）
+fn dflc_prg_push(s: I32, val: I32, nb: I32) -> Void:
+    dflc_pw(DFLC_TMP, DFLB_RSYM + DFLC_TNP, s)
+    dflc_pw(DFLC_TMP, DFLB_RVAL + DFLC_TNP, val)
+    dflc_pw(DFLC_TMP, DFLB_RBIT + DFLC_TNP, nb)
+    dflc_pw(DFLC_TMP, DFLB_CHIST + s, dflc_pd(DFLC_TMP, DFLB_CHIST + s) + 1)
+    DFLC_TNP = DFLC_TNP + 1
+    return
+
+# 把 nlit+ndist 格的码长流压成 (16/17/18) RLE 程序。三条 RLE 符号的**取值区间**
+# 各不同（16: 3..6 / 17: 3..10 / 18: 11..138），剩下 1..2 个只能照原值写；
+# ★而 16 复用「上一条码长」，那条码长**不能是 0**（要压一串零只能走 17/18）——
+#   这一条是 `last` 那个变量存在的全部理由：少了它，非零段紧接在零段后面时
+#   会发出一条指向 0 的 16，读侧解出 0 长度的码然后拿 0 位码去解下一个符号。
+fn dflc_rle_prog(nlit: I32, tl: I32) -> Void:
+    let i: I32 = 0
+    let last: I32 = -1
+    let take: I32 = 0
+    loop:
+        when i >= tl:
+            break
+        let v: I32 = dflc_tlen_at(nlit, i)
+        let run: I32 = 1
+        loop:
+            when i + run >= tl:
+                break
+            when dflc_tlen_at(nlit, i + run) != v:
+                break
+            run = run + 1
+        let z: I32 = run
+        when v == 0:
+            loop:
+                when z <= 0:
+                    break
+                when z >= 11:
+                    take = z
+                    when take > 138:
+                        take = 138
+                    dflc_prg_push(18, take - 11, 7)
+                    z = z - take
+                else when z >= 3:
+                    take = z
+                    when take > 10:
+                        take = 10
+                    dflc_prg_push(17, take - 3, 3)
+                    z = z - take
+                else:
+                    dflc_prg_push(0, 0, 0)
+                    z = z - 1
+            last = 0
+        else:
+            # 上一条就是同一个值且这一串够 3 个 ⇒ 连头一条原值都省掉
+            when last != v || z < 3:
+                dflc_prg_push(v, 0, 0)
+                z = z - 1
+            last = v
+            loop:
+                when z <= 0:
+                    break
+                when z >= 3:
+                    take = z
+                    when take > 6:
+                        take = 6
+                    dflc_prg_push(16, take - 3, 2)
+                    z = z - take
+                else:
+                    dflc_prg_push(v, 0, 0)
+                    z = z - 1
+        i = i + run
+    return
+
+# 建齐动态档要用的三张码长表 + 三张码号表。回 0 = 齐。
+# ★拆出来是为了**只留一条释放路径**：建表这一步有四处会失败，
+#   失败时要放掉三张缓冲，写在主函数里就是四份「记得 free 哪三张」——
+#   那种重复正是 §118「清单与实现对不上」的温床（改一处忘三处，漏的是内存不是正确性）。
+fn dflc_dyn_tables(nlit: I32, ndist: I32) -> I32:
+    when dflc_tab_lens(hub_ptr_add(DFLC_TMP, DFLB_HLIT * 4), nlit, 15, hub_ptr_add(DFLC_TMP, DFLB_LLIT * 4)) < 0:
+        return DEFL_ENC_ERR_TAB
+    when dflc_tab_lens(hub_ptr_add(DFLC_TMP, DFLB_HDIST * 4), ndist, 15, hub_ptr_add(DFLC_TMP, DFLB_LDIST * 4)) < 0:
+        return DEFL_ENC_ERR_TAB
+    when dflc_canon(hub_ptr_add(DFLC_TMP, DFLB_LLIT * 4), nlit, 15, hub_ptr_add(DFLC_TMP, DFLB_CLIT * 4)) != 0:
+        return DEFL_ENC_ERR_TAB
+    when dflc_canon(hub_ptr_add(DFLC_TMP, DFLB_LDIST * 4), ndist, 15, hub_ptr_add(DFLC_TMP, DFLB_CDIST * 4)) != 0:
+        return DEFL_ENC_ERR_TAB
+    return 0
+
+fn dflc_dyn_run(data: Ptr, n: I32, out: Ptr, out_cap: I32, tk_sym: Ptr, tk_dist: Ptr, ar: Ptr) -> I32:
+    let nt: I32 = dflc_tokenize(data, n, tk_sym, tk_dist)
+    when nt < 0:
+        return nt
+    DFLC_TMP = ar
+    # ---- 一、三张直方图。★数的是**这一份** token 表，发的也是这一份
+    #（第五节把匹配器抽成公共 token 化的全部理由）：两处各跑一遍匹配器，
+    #  统计与发射就分成两条真相，而两条各自都能编出 python 解得开的流。
+    let nlit: I32 = 257
+    let ndist: I32 = 0
+    dflc_pw(ar, DFLB_HLIT + 256, 1)     # EOB 恒计数（不计数就没有码长表可言）
+    let i: I32 = 0
+    loop:
+        when i >= nt:
+            break
+        let s: I32 = ptr_read_i32(hub_ptr_add(tk_sym, i * 4))
+        dflc_pw(ar, DFLB_HLIT + s, dflc_pd(ar, DFLB_HLIT + s) + 1)
+        when s >= 257:
+            when s + 1 > nlit:
+                nlit = s + 1
+            let pk: I32 = ptr_read_i32(hub_ptr_add(tk_dist, i * 4))
+            let di: I32 = dflc_dist_sym(pk % 65536)
+            dflc_pw(ar, DFLB_HDIST + di, dflc_pd(ar, DFLB_HDIST + di) + 1)
+            when di + 1 > ndist:
+                ndist = di + 1
+        i = i + 1
+    # ★没有匹配也要给一张**完备**的表：ndist 至少 2、两条 1 位码（走 dflc_tab_lens
+    #   那条补伙伴的路）。RFC 只规定 ndist ≥ 1，而「1 个码长为 1 的距离码」是
+    #   Kraft 不满的表 —— 本仓 inflate 有单码旁门、python 也不报错，但那是
+    #   「靠读侧兜住写侧的洞」，第七节「表要自己完备」那条口径在这里同样适用。
+    when ndist < 2:
+        ndist = 2
+    # ---- 二、两张限长码长表（≤ 15）+ canonical 码号
+    let rc: I32 = dflc_dyn_tables(nlit, ndist)
+    when rc != 0:
+        return rc
+    # ---- 三、码长流 → RLE 程序 → CL 码长表（≤ 7）
+    DFLC_TNP = 0
+    let tl: I32 = nlit + ndist
+    dflc_rle_prog(nlit, tl)
+    let np: I32 = DFLC_TNP
+    # 上界由构造给出（每条程序至少消耗流里 1 格 ⇒ np ≤ tl ≤ 316 < 320）。
+    # 判出来是防**以后改 RLE 那一段**时把「至少消耗一格」这条弄丢 —— 那条一改就是静默越界。
+    when np > 320 || tl > 320:
+        return DEFL_ENC_ERR_TAB
+    when dflc_tab_lens(hub_ptr_add(ar, DFLB_CHIST * 4), 19, 7, hub_ptr_add(ar, DFLB_CLEN * 4)) < 0:
+        return DEFL_ENC_ERR_TAB
+    # HCLEN：置换序里从后往前第一个非零码长（★只许削**零**——削掉非零那一格，
+    # 读侧把它当码长 0，而流里偏发了一个指向它的码 ⇒「声明没传」与「真传了」两份真相）。
+    # 下限 4：RFC 的 HCLEN 字段是 (HCLEN+4)*3 位。
+    let hclen: I32 = 0
+    let j: I32 = 18
+    loop:
+        when j < 0:
+            break
+        when hclen > 0:
+            break
+        when dflc_pd(ar, DFLB_CLEN + dflc_clperm(j)) > 0:
+            hclen = j + 1
+        j = j - 1
+    when hclen < 4:
+        hclen = 4
+    when dflc_canon(hub_ptr_add(ar, DFLB_CLEN * 4), 19, 7, hub_ptr_add(ar, DFLB_CCOD * 4)) != 0:
+        return DEFL_ENC_ERR_TAB
+    # ---- 四、发射
+    dflc_begin(out, out_cap)
+    dflc_bits(1, 1)                    # BFINAL=1（本文件仍是单块流）
+    dflc_bits(2, 2)                    # BTYPE=10：LSB 在先 ⇒ 位流里是 0 1
+    dflc_bits(nlit - 257, 5)
+    dflc_bits(ndist - 1, 5)
+    dflc_bits(hclen - 4, 4)
+    j = 0
+    loop:
+        when j >= hclen:
+            break
+        dflc_bits(dflc_pd(ar, DFLB_CLEN + dflc_clperm(j)), 3)
+        j = j + 1
+    i = 0
+    loop:
+        when i >= np:
+            break
+        let s2: I32 = dflc_pd(ar, DFLB_RSYM + i)
+        dflc_code(dflc_pd(ar, DFLB_CCOD + s2), dflc_pd(ar, DFLB_CLEN + s2))
+        let nb: I32 = dflc_pd(ar, DFLB_RBIT + i)
+        when nb > 0:
+            dflc_bits(dflc_pd(ar, DFLB_RVAL + i), nb)
+        i = i + 1
+    i = 0
+    loop:
+        when i >= nt:
+            break
+        let s3: I32 = ptr_read_i32(hub_ptr_add(tk_sym, i * 4))
+        dflc_code(dflc_pd(ar, DFLB_CLIT + s3), dflc_pd(ar, DFLB_LLIT + s3))
+        when s3 >= 257:
+            let pk2: I32 = ptr_read_i32(hub_ptr_add(tk_dist, i * 4))
+            let li: I32 = s3 - 257
+            dflc_bits(dflc_len_extra(pk2 / 65536, s3), ptr_read_i32(hub_ptr_add(DFLC_LEN_EXTRA, li * 4)))
+            let di2: I32 = dflc_dist_sym(pk2 % 65536)
+            dflc_code(dflc_pd(ar, DFLB_CDIST + di2), dflc_pd(ar, DFLB_LDIST + di2))
+            dflc_bits(pk2 % 65536 - ptr_read_i32(hub_ptr_add(DFLC_DIST_BASE, di2 * 4)), ptr_read_i32(hub_ptr_add(DFLC_DIST_EXTRA, di2 * 4)))
+        i = i + 1
+    dflc_code(dflc_pd(ar, DFLB_CLIT + 256), dflc_pd(ar, DFLB_LLIT + 256))
+    return dflc_end()
+
+fn hub_deflate_dynamic(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return DEFL_ENC_ERR_ARG
+    when n > 0 && data == 0:
+        return DEFL_ENC_ERR_ARG
+    dflc_ldtabs()
+    dflc_clperm_init()
+    when DFLC_CLPERM == 0:
+        return DEFL_ENC_ERR_MEM
+    let tk_sym: Ptr = ptr_calloc((n + 1) as U64, 4)
+    let tk_dist: Ptr = ptr_calloc((n + 1) as U64, 4)
+    let ar: Ptr = ptr_calloc(DFLB_TOTAL as U64, 4)
+    when tk_sym == 0 || tk_dist == 0 || ar == 0:
+        when tk_sym != 0:
+            ptr_free(tk_sym)
+        when tk_dist != 0:
+            ptr_free(tk_dist)
+        when ar != 0:
+            ptr_free(ar)
+        return DEFL_ENC_ERR_MEM
+    let rc: I32 = dflc_dyn_run(data, n, out, out_cap, tk_sym, tk_dist, ar)
+    ptr_free(tk_sym)
+    ptr_free(tk_dist)
+    ptr_free(ar)
+    DFLC_TMP = 0 as Ptr
+    return rc
+
+# ----------------------------------------------------------------
+# 九、直存块（BTYPE=00）与「同一输入三档取最小」
+# ----------------------------------------------------------------
+# stored 不是凑数的：它唯一的用处就是**压不动的那一类输入**（随机/已压缩数据），
+# 那种输入上固定档要膨胀 ~6%、动态档要膨胀更多，而协议给了一个「原样搬」的档位。
+# ★本仓的 rand/noise 夹具正是这类输入 ⇒ 这一档一旦接进分派，金标的字节数**必须**掉，
+#   掉了才证明分派真的在选（没选=「建了不接」，是这一族最静默的错）。
+fn hub_deflate_stored(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return DEFL_ENC_ERR_ARG
+    when n > 0 && data == 0:
+        return DEFL_ENC_ERR_ARG
+    # 多块切分是另一件事（缺口 T-CMP-STREAM），这里**如实**报容量不足而不是偷偷只搬 64KB
+    when n > DEFL_ENC_STORED_MAX:
+        return DEFL_ENC_ERR_CAP
+    when n + DEFL_ENC_STORED_HDR > out_cap:
+        return DEFL_ENC_ERR_CAP
+    dflc_begin(out, out_cap)
+    dflc_bits(1, 1)                          # BFINAL=1
+    dflc_bits(0, 2)                          # BTYPE=00
+    dflc_align()                             # ★LEN/NLEN 必须从整字节起（§3.2.4）
+    dflc_bits(n, 16)                         # LEN
+    dflc_bits(65535 - n, 16)                 # NLEN = ~LEN（16 位取反，写成减法不用 ~）
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        dflc_bits(ptr_read_u8(hub_ptr_add(data, i)) as I32, 8)
+        i = i + 1
+    return dflc_end()
+
+# 同一输入把三档**各真发一遍**取最小。★为什么不用「估位数」选档：
+# 估出来的位数与实际发出去的字节数（尾字节补齐、CL 表头那 5 位）是两份真相，
+# 差一字节就会选歪而没有任何一格会红；重发一遍多花的是 CPU，不是正确性。
+# stored 是唯一例外：它的长度是闭合式 n+5，不是估值。
+#
+# ★★**候选一律先发进草稿缓冲，`out` 只接收中选者那一次写入**（这一条是门禁当场撞出来的）：
+#   第一版按「fixed 直接发进 out，更小的候选再覆盖它」写，于是**没被选中那一档的尾巴
+#   留在 out 里比返回长度长**。症状是「返回值对、python 也解得开、只有 out[rc] 这一字节
+#   是上一轮候选的残字节」—— 本文件 F 段那条「界外一字节未被动过」的自检把它抓了个正着
+#   （rep.dyn 第 34 字节、noise 第 4107 字节）。对调用方来说这是契约违约：
+#   「缓冲要么完整要么没动」，而复用缓冲的人读到的是**上一轮的尾部**。
+fn hub_deflate_best(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return DEFL_ENC_ERR_ARG
+    when n > 0 && data == 0:
+        return DEFL_ENC_ERR_ARG
+    let tmp: Ptr = ptr_calloc(out_cap as U64, 1)
+    when tmp == 0:
+        return DEFL_ENC_ERR_MEM
+    let lf: I32 = hub_deflate_fixed(data, n, tmp, out_cap)
+    let ld: I32 = hub_deflate_dynamic(data, n, tmp, out_cap)
+    let ls: I32 = -1
+    when n <= DEFL_ENC_STORED_MAX && n + DEFL_ENC_STORED_HDR <= out_cap:
+        ls = n + DEFL_ENC_STORED_HDR
+    # 中选者按**实际字节数**定，平手取靠前的那一档（fixed > dynamic > stored）——
+    # 取谁都不会错，但必须有定则：三档都各自确定，而「谁赢」如果依赖内存里的残字节
+    # 就不是确定性编码了（容器层据此写死 MTIME=0，靠的就是「同输入同输出」）。
+    let win: I32 = 0
+    let lw: I32 = -1
+    when lf >= 0:
+        win = 1
+        lw = lf
+    when ld >= 0 && (lw < 0 || ld < lw):
+        win = 2
+        lw = ld
+    when ls >= 0 && (lw < 0 || ls < lw):
+        win = 3
+        lw = ls
+    when win == 0:
+        # 三档全废。★报**固定档那一格**的码，不是最后一档的：fixed 是唯一不需要
+        # 建表的退路，它失败的原因（ARG / CAP / MEM）才是调用方能处置的那一件。
+        # 尤其不能把动态档的 ERR_TAB 报上去 —— 容器层那两个映射器
+        # （`gzip_map_enc` / `zip_map_enc`）对没登记的码一律落到 `*_ERR_DATA`，
+        # 而「我们建不出表」被读成「这文件坏了」正是 §279 刚清掉的那一类误读。
+        ptr_free(tmp)
+        return lf
+    # ---- 现在才第一次动 out，且只写 lw 字节
+    when win == 1:
+        lw = hub_deflate_fixed(data, n, out, out_cap)
+    else when win == 2:
+        lw = hub_deflate_dynamic(data, n, out, out_cap)
+    else:
+        lw = hub_deflate_stored(data, n, out, out_cap)
+    ptr_free(tmp)
+    return lw
+
+# ----------------------------------------------------------------
+# 十、zlib 容器封装（RFC 1950）—— 修饰器：头两字节 + 裸流 + Adler-32 大端尾
+# ----------------------------------------------------------------
+
+# 缺口 T-CMP-ZLIBENC（2026-10-30 收，bug.md §281）。存在的理由写在
+# `hub_deflate.bs` 那边：`hub_zlib_inflate` 自写下之日起就有，PNG / APNG 都在用它
+# 解 IDAT 之外的流，而**要产一份合法 zlib 流只能借道 gzip 再手改头**
+# —— FCHECK 还得重算，等于没有 API。
+#
+# 头两字节的取值不是随手挑的：
+#   CMF = 0x78 ⇒ CM(低 4 位) = 8（deflate）、CINFO(高 4 位) = 7（窗口 2^(7+8) = 32768）
+#         —— CINFO 要**如实**写本编码器真正使用的窗口（DEFL_ENC_WIN = 32768），
+#            报 7 以下会让别人的解码器只回看 16 KiB 而把我们的远匹配读歪；
+#   FLG = 0x9c ⇒ FLEVEL = 2（"default"）、FDICT = 0、FCHECK 使 (CMF<<8|FLG) % 31 == 0。
+# ★这两个字节与 python `zlib.compress(data)`（默认级别）产出的**逐字节相同**
+#   ⇒ 头可以拿外部件做字节比对，不必只靠「能解开」这种弱判据。
+#   注意 FLEVEL 是**建议字段**（RFC 1950 §2.2：只作 encoder speed/size trade-off 提示，
+#   不影响解法），而本编码器是**单块**流（三档取最小，见第九节）—— 报 2 是
+#   「与外部裁判的默认头对齐」，不是宣称自己是 zlib level 6。这条差别必须写出来，
+#   否则下一个人会以为改 FLG 能改压缩率。
+# 尾四字节：Adler-32 **大端**（与 CRC-32 的 LE 相反，写反了自家解码器会报 -5 而
+#   外部裁判也解不开 —— 两个方向同时红，正是这一格最好的自证）。
+const DEFL_ENC_ZLIB_CMF = 0x78
+const DEFL_ENC_ZLIB_FLG = 0x9c
+
+# ★容量上界**只有一个来源**：编码器自己按它筛，调用方也按它算缓冲。
+#   写成两处算式（第一版就是两处）的后果不是「改起来麻烦」，而是
+#   **窄掉的那一格读不出来**：案体若自带一份 `6 + n + n/8 + 16`，
+#   有人把这里的 `n/8` 删了，案体给的是**更宽**的缓冲 ⇒ 一切照绿，
+#   而真实调用方按新公式给缓冲就会撞上写越界/漏报。
+#   共用一个函数之后两个方向都有牙：变窄 ⇒ `zl_enc_case` 在最难压的
+#   `noise` 上拿不到足够容量而回 CAP；变宽 ⇒ `zl_enc_edge` 的「容量=界必须做成」红。
+#   与 §278 那条「界两侧各一档」是同一件事的两半。
+fn hub_zlib_enc_cap(n: I32) -> I32:
+    # 2 头 + 载荷最坏 + 4 尾。载荷最坏 = 全字面量且一半以上 ≥ 144
+    # （固定 Huffman 那一段是 9 位）⇒ 9/8 字节，再加块头/EOB/尾字节的余量。
+    return 6 + n + n / 8 + 16
+
+# 返回容器总字节数；< 0 为 DEFL_ENC_ERR_*（**沿用编码族，不另立码**：
+# 这一层新增的失败模式只有「参数不合法」与「容量不足」两种，都已有档）。
+fn hub_zlib_encode(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when out == 0 || out_cap <= 0 || n < 0:
+        return DEFL_ENC_ERR_ARG
+    when n > 0 && data == 0:
+        return DEFL_ENC_ERR_ARG
+    # 2 字节头 + 载荷上界 + 4 字节 Adler：**先报 CAP 再动手**，
+    # 不写半个头就把 out 改坏（调用方拿到的缓冲必须是「要么完整要么没动」）。
+    when out_cap < hub_zlib_enc_cap(n):
+        return DEFL_ENC_ERR_CAP
+    ptr_write_u8(out, DEFL_ENC_ZLIB_CMF as U8)
+    ptr_write_u8(hub_ptr_add(out, 1), DEFL_ENC_ZLIB_FLG as U8)
+    # ★这里从 hub_deflate_fixed 换成 hub_deflate_best（缺口 T-CMP-DYNHUFF 的落地）：
+    #   三档各真发一遍取最小，载荷可以是 fixed / dynamic / stored 三者之一。
+    let zlen: I32 = hub_deflate_best(data, n, hub_ptr_add(out, 2), out_cap - 6)
+    when zlen < 0:
+        return zlen
+    # Adler-32 走大端：b3 是低位（s1），b0 是高位（s2）—— 与 hub_gzip 那两笔
+    # CRC 小端写序**正相反**，抄那边会静默错，所以逐字节写出来而不是循环推。
+    # ★必须先 `as U32` 再拆字节。`hub_adler32` 的回程是 `s2*65536 + s1` 的 **I32**
+    #   乘加：数值 ≥ 2^31 时它已经是负数了，带符号除法向零取整，
+    #   `-2012520393 / 16777216 & 255` 得到 0x89 而不是 0x88 —— 四个字节里高两位全歪。
+    #   第一版就是这里没转 U32：**text.dyn 红、rand/rep/tiny/empty 全绿**，
+    #   差别只在各自 adler 有没有过符号位（≈ 一半输入会中），
+    #   而冒烟那格用的 `hello!`（adler=0x08620236）恰好没中（bug.md §281）。
+    #   解码侧同款算式之所以没事：它拿 I32 与 I32 **比相等**，两侧同歪比较结果不变。
+    let ad: U32 = hub_adler32(data, n) as U32
+    let tail: Ptr = hub_ptr_add(out, 2 + zlen)
+    ptr_write_u8(tail, ((ad / 16777216) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(tail, 1), ((ad / 65536) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(tail, 2), ((ad / 256) & 255) as U8)
+    ptr_write_u8(hub_ptr_add(tail, 3), (ad & 255) as U8)
+    return 2 + zlen + 4

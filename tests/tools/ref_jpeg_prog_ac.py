@@ -15,10 +15,12 @@ AC 精化循环。用途是在 bug.md §132.3 的「EOBn 游程」诊断里充�
 只用本文件里的位读取器与 DHT 表，自带之字序与 A.3.3 的 AC 精化循环。
 需要正确的块系数状态；本实现跑两种假设（全零 / 全非零）取消费字节数的上下界。
 """
-import sys
+import os, sys
 
+# 默认样本路径按**本脚本自身位置**反推（tests/tools/ 上三级），不写死绝对路径。
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PATH = sys.argv[1] if len(sys.argv) > 1 else \
-    '/root/bshubit/tests/data/jpeg/prog_ac.jpg'
+    os.path.join(ROOT, 'tests/data/jpeg/prog_ac.jpg')
 START = int(sys.argv[2]) if len(sys.argv) > 2 else 1056
 
 d = open(PATH, 'rb').read()

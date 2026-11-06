@@ -8,7 +8,7 @@ T-REN-01 反向注入：把 render_pipe.bs 的 media 后端改坏，验证 tests
 """
 import os, re, subprocess, sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L5-pipe/render_pipe.bs')
 BASE = os.path.join(ROOT, 'tests/data/render_pipe_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/render_media.bs')

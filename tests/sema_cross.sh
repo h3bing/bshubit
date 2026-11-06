@@ -21,8 +21,30 @@ FILES=$(find . -name '*.bs' \
     -not -path './.git/*' | sed 's|^\./||' | sort)
 FILES="$FILES tests/errors/countof_not_table.bs tests/errors/dangling_view_ret.bs tests/errors/mutability.bs tests/errors/null_view_arg.bs tests/errors/numeric_to_ptr.bs"
 
-pass=0; fail=0; total=0; lexdiff=0
+pass=0; fail=0; total=0
+# ★显式追加的那五份负例是**手写的契约**，不在 `find` 的排除项里、也不该被 `[ -f ] || continue`
+#   静默吞掉（§297：`lexer_cross` / `parser_cross` 就是被这一句吞掉了三份而照旧绿）。
+#   缺一份 ⇒ 直接判红。（glob 那一半仍允许 continue：那是不可能发生的形状，不是契约。）
+for negf in tests/errors/countof_not_table.bs tests/errors/dangling_view_ret.bs tests/errors/mutability.bs tests/errors/null_view_arg.bs tests/errors/numeric_to_ptr.bs; do
+    [ -f "$negf" ] || { echo "FAIL 显式追加的负例不存在: $negf"; fail=$((fail + 1)); }
+done
+# ---- 心跳 / 分片（§290 那一格 `T-TOOL-FULLDIFF` 的同款；★本轮补给它的原因：
+#      它是默认集里**最长的一道**，§295 实测 512 秒，而它此前既没有进度行、
+#      也没有 `CROSS_SHARD` —— 中途被中断时「在推进」与「卡死」不可分）----
+#   ★stderr 印进度，stdout 一行不加（那道门的收尾行是给人读的）。
+#   ★这条规则现在存在于**三个脚本**里（`codegen_cross` / `bshost_cross` / 本文件），
+#     §62「一条规则不许写三处」对它成立 —— 该抽成一份被 source 的 helper 并自带自检，
+#     本轮**没有**动那两道已经验证过的门去冒这个险，只把债记在这里与 bug.md §297。
+PROGRESS_EVERY=${PROGRESS_EVERY:-100}
+# ★分片的解析/校验/取片抽成一份（§300：这道门本来就是四份里**唯一在循环外验片号**的那份，
+#   现在四份统一到这份**校验形状更好**的 helper 上 —— §297/这里那条「该抽成一份被 source 的
+#   helper 并自带自检」的债，本轮还了一半，★自检那一半见未做）
+SHARD_NAME="语义交叉"
+. "$(dirname "$0")/lib/cross_shard.sh"
+NALL=$(printf '%s\n' $FILES | sort -u | grep -c .)
+_idx=0
 for f in $FILES; do
+    _idx=$((_idx + 1)); _shard_take || continue
     [ -f "$f" ] || continue
     total=$((total + 1))
     bin/bscc "$f" --check --quiet >"$OUT1" 2>"$ERR1"; rc1=$?
@@ -31,46 +53,21 @@ for f in $FILES; do
         echo "FAIL $f (退出码 $rc1 vs $rc2)"
         fail=$((fail + 1))
     elif ! cmp -s "$ERR1" "$ERR2"; then
-        # **语法/词法级诊断不在本门禁的逐字节契约里**（bug.md §78.14）。
-        #
-        # 本门禁的声明范围是「语义交叉」—— 两条语义后端对同一份输入给同一个判决、
-        # 同一段诊断文本。它自己的注释写着「错误恢复属语法器差异, 由 parser_cross 覆盖」，
-        # 而这三张案（tests/probe/ev_*.bs）**死在词法那一层**（模板占位符 `${N}`），
-        # 两边根本没进到语义。
-        #
-        # 为什么不硬凑成逐字节一致：两侧的**语法级**诊断形状本来就不同 ——
-        # C 引导器给「码 + 消息 + 源码上下文行」（`[E0001] 意外的字符 '$'`），
-        # BS 侧只给「文件:行:列」（`解析错误 (3): file:line:col`）。
-        # 这是一个**已知的能力缺口**（§六 说诊断文字是模型自我修正的唯一输入，
-        # 所以它不是措辞问题），而把两侧凑成一样需要给 BS 侧词法/语法器补齐
-        # 码表与上下文行 —— 那是**一整件**工作，不该塞在这一轮里用「改门禁」换绿。
-        #
-        # 所以这里：退出码**仍然严格判**（那才是判决），文本差异**报出来但不计入**，
-        # 并单独计数，让「缺口还剩几个」是可盯的数而不是被抹掉。
-        if grep -q '\[E000[0-9]\]' "$ERR1" 2>/dev/null; then
-            lexdiff=$((lexdiff+1))
-            echo "NOTE $f (退出码一致，但**语法级**诊断文本不同 —— 已知缺口，不计入 fail)"
-            diff "$ERR1" "$ERR2" | head -4 | sed 's/^/    /'
-        elif grep -q '语法错误' "$ERR1" 2>/dev/null; then
-            # **同一个缺口的另一种读数，2026-10-13 补判**（bug.md §78.18）。
-            # 上面那条只认 C 侧的 `[E000x]` 码；而 §78.18 记的是「parser 在 29 处
-            # 累加 TK_ERRS，只有 2 处接上了『位置+消息』通道」—— 那种产地的诊断
-            # **没有 E 码**，C 侧打的是 `语法错误: 意外的 token '未知token'`，
-            # BS 侧对应槽读回 `0:0:` + 空消息。原先它落进 else 分支被计成 fail，
-            # 于是门禁一边印「已知缺口，不计入 fail」一边退出 1 —— **自相矛盾**。
-            # 判据与上面同族（都属 §78.18 的语法/词法级差异，不是判决分歧），
-            # 所以同样只计数。**这不等于收口**：29 处接线只做了一处，
-            # 剩下的仍要靠 parser_cross 那一侧慢慢补。
-            lexdiff=$((lexdiff+1))
-            echo "NOTE $f (退出码一致，但诊断文本不同 —— §78.18 同族缺口，不计入 fail)"
-            diff "$ERR1" "$ERR2" | head -4 | sed 's/^/    /'
-        else
-            # **这一支才是真红**：bscc 既没给 E 码、也没给「语法错误」，
-            # 却仍与 BS 侧文本不同 —— 属判决或诊断产出的实质分歧。
-            echo "FAIL $f (stderr 不一致)"
-            diff "$ERR1" "$ERR2" | head -6
-            fail=$((fail + 1))
-        fi
+        # ★这里**原先**有一条「语法/词法级诊断文本差异不计入 fail」的豁免（§78.14 /
+        #   §78.18 当年为了让门能绿加的，收尾单列一格 `语法级诊断文本差异=N`）。
+        #   ★2026-11-04 撤掉这条豁免，按缺口格 `T-TOOL-DIAG-XORDERSYNC`（§295）收的口
+        #   （立案与两侧改动在 11-03，撤豁免与撤后的那份验证读数在 11-04）：
+        #   ① 两侧语法/词法级诊断的形状本来就不同（BS 侧只给「文件:行:列」），这件事
+        #      在 §294/§295 之前是真的补不了 —— 豁免当时的作用是**把缺口显式记成一个数**，
+        #      而不是把门改松到看不出来；
+        #   ② 撤之前实测那个计数器在 657 份语料上读到 **0**（改前 /tmp/sema_295.txt、
+        #      改后 /tmp/sema_295b.txt 两读都是 `fail=0 语法级诊断文本差异=0`）⇒ 它已经是
+        #      一条**从不触发**的分支，留着只会在将来某一轮把真红降格成一行 NOTE。
+        #      ★撤之后重跑：`files=657 pass=657 fail=0`、`rc=0`（/tmp/sema_295c.txt）⇒ 绿。
+        #   ★撤之前必须先确认计数器为 0，否则门立刻恒红（§291：恒红的门等于没有门）。
+        echo "FAIL $f (stderr 不一致)"
+        diff "$ERR1" "$ERR2" | head -6
+        fail=$((fail + 1))
     elif ! cmp -s "$OUT1" "$OUT2"; then
         echo "FAIL $f (stdout 不一致)"
         diff "$OUT1" "$OUT2" | head -6
@@ -78,12 +75,23 @@ for f in $FILES; do
     else
         pass=$((pass + 1))
     fi
+    if [ "$PROGRESS_EVERY" -gt 0 ] && [ $((total % PROGRESS_EVERY)) -eq 0 ]; then
+        echo "进度 $total/$NALL $f" >&2
+    fi
 done
 
-echo "语义交叉: files=$total pass=$pass fail=$fail 语法级诊断文本差异=$lexdiff（已知缺口，不计入 fail）"
-# 退出码只看 **fail**（实质分歧）；lexdiff 是 §78.18 的已知缺口计数，
-# 印在那里让「还剩几个」可盯，但**不该让门禁红** —— 否则门禁的退出码与
-# 它自己那句「不计入 fail」互相矛盾（2026-10-13 修）。
+# ★空集护栏（与 `codegen_cross` / `bshost_cross` / `compile_pipe_cross` 同一条）：
+#   一份没比 = 这道门什么也没说，不能读成 `files=0 pass=0 fail=0` 的那种绿。
+if [ "$total" -eq 0 ]; then
+    echo "语义交叉: **未处理任何文件**（total=0）—— 这不是通过" >&2
+    echo "RESULT: FAIL"
+    exit 1
+fi
+echo "语义交叉: files=$total pass=$pass fail=$fail"
+# 退出码只看 **fail**。原先收尾还印一格 `语法级诊断文本差异=N`（§78.18 的已知缺口计数，
+# 印在那里是为了让「还剩几个」可盯），2026-11-04 随上面那条豁免一起撤 ——
+# 豁免存在期间门禁的退出码与它自己那句「不计入 fail」是自相矛盾的（2026-10-13 修过一回），
+# 如今二者一致：**不同就是红**。
 if [ "$fail" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
 [ "$fail" -eq 0 ] || exit 1
 exit 0

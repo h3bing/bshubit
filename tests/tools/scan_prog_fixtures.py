@@ -14,7 +14,7 @@
 import os, subprocess, sys, tempfile
 from PIL import Image
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TMP = '/tmp/opencode/progscan'
 
 # ---- 图案：三种 AC 分布，用来逼出不同的 run 结构 ----

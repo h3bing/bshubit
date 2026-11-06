@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """
 §229 反向注入：把 JPEG **编码端**的 12-bit 那条路各改坏一次，验证
-`tests/cases/jpeg.bs` 新加的 `enc12rt_*` / `enc8rt_*` 判线确实**承重**。
+`tests/cases/jpeg.bs` 新加的 `enc12rt_*` / `enc8rt_*` / 恒等尺子 `same12_*` 判线
+确实**承重**（⑧ 那条 2026-10-22 补：§217 的零容差尺子搬到 12-bit，见 bug.md §226 作废）。
 规则与 inject_jpeg_dqt / inject_jpeg_restart / inject_jpeg_exif 同套：
 基线必须绿，每条注入必须**在期望的那一格**红。
 
@@ -19,7 +20,7 @@
 所以本工具的**每一条注入都不重 dump 夹具** —— 若某条注入把金标档也弄红，
 那说明判据建错了方向，得回头查。
 
-七条注入（形状全是当场量出来的，期望格照读数定，不是反过来；
+八条注入（形状全是当场量出来的，期望格照读数定，不是反过来；
 每条末尾那行「期望格红 N、总红 M、族外附带 K」也是量出来的，K≠0 就说明期望集写漏）：
   ①`enc_fdct_overflow` 把 §229 修掉的那条 I64 溢出改回去
      （`((acc2>>12)*cu2)>>38` → `(acc2*cu2)>>50`）⇒ 红 **8** 条 `.maxdiff`：
@@ -39,11 +40,14 @@
        ★同一趟里 `enc8rt_rgb` 仍 **28**、两条 `.b8` 腿仍 **13** 全绿 ——
        「按 bps 读」这件事**只在 12-bit 路径露头**。
   ③`enc_prog_guard_8bit` 渐进入口守卫退回 `img.depth != 8`（§229 之前那一行）
-     ⇒ 渐进 12-bit 整条路变**死码**：红 3 个渐进格（`enc12rt_pgrad`、
-       `enc12rt_prgb`、`enc420rt_prgb.b12`）的 encode/sof/prec/decode = 12 条，
-       附带**判线绊线** 2 条：`!! 判线数 1224 != 1230` + `jpeg.units` ——
+     ⇒ 渐进 12-bit 整条路变**死码**：红 **24** 条 = 3 个渐进格（`enc12rt_pgrad`、
+       `enc12rt_prgb`、`enc420rt_prgb.b12`）的 encode/sof/prec/decode 12 条
+       + 恒等尺子那 10 条 `same12_*.decode`（`jpeg_encode_prog` 退成 1 字节空片
+       ⇒ 渐进侧解不出，两侧一比就没法比）
+       + **判线绊线** 2 条：`!! 判线数 1308 != 1324` + `jpeg.units` ——
        helper 在 decode 失败处提前返回，每张跳过 `.depth`/`.maxdiff` 两格
-       ⇒ 3 张少 6 格。这正是「判线数」存在的理由：**少跑一格不会静悄悄**。
+       ⇒ 3 张少 6 格，加上 10 条 `same12_*.base-vs-prog` 少跑 ⇒ 共少 16 格。
+       这正是「判线数」存在的理由：**少跑一格不会静悄悄**。
   ④`enc_sof0_for_12bit` 基线 12-bit 也发 SOF0（T.81 不允许；IJG 会直接拒）
      ⇒ 红 **6** 条基线 `.sof`（5 张 4:4:4 + `enc420rt_rgb.b12`），**像素一格不红**
        —— 证明 `.sof` 这条**结构直钉**不是往返比画的陪跑：往返档对「发了哪种
@@ -51,19 +55,36 @@
        ★渐进那张**不在此列**：渐进走另一个写入点（恒发 SOF2，见 ⑦），
          这条注入只够得着基线；把渐进也算进期望格就是瞎猜。
   ⑤`enc_prec_8_for_12bit` 基线精度字节写 8 而其余按 12-bit 编
-     ⇒ **18** 条：6 `.prec` + **同一处缺陷必然带出的** 6 `.depth`（解出 8-bit 图）
-       + 6 `.maxdiff`（量程差 16 倍）。三族同源于一个字节，都在期望内。
+     ⇒ **28** 条：18 = 6 `.prec` + **同一处缺陷必然带出的** 6 `.depth`（解出 8-bit 图）
+       + 6 `.maxdiff`（量程差 16 倍），三族同源于一个字节；再加恒等尺子 10 条
+       `same12_*.base-vs-prog`（基线侧出 8-bit 图、渐进侧仍 12-bit ⇒ 两侧**不同量程**
+       直接比，实测灰度 65535 / 彩色 65265~65086 —— 读数是错的，但**必须红**。
+       判线数**不绊**：这一条注入里没有任何格子被跳过。
   ⑥`enc_prog_prec_8_for_12bit` 渐进精度字节写 8 —— 与 ⑤ 是**另一个写入点**
-     （`jpeg.bs:3753`）。⑤/⑥ 分开才证明两处 12-bit 精度各自被钉住，
-     合成一条会漏掉「只改坏其中一处」。红 **9** 条：3 prec + 3 depth + 3 maxdiff。
+     （`jpeg_encode_prog` 里那一处，与 ⑤ 的 `jpeg_encode` 分开）。⑤/⑥ 分开才证明
+     两处 12-bit 精度各自被钉住，合成一条会漏掉「只改坏其中一处」。
+     红 **19** 条 = 3 prec + 3 depth + 3 maxdiff + 同样那 10 条 `same12_*.base-vs-prog`
+     （这回是**渐进**侧变 8-bit）。★那 10 条的读数与 ⑤ **逐条相同**（65535/65265/…）
+     —— 恒等尺子只说「两侧不一致」，说不出是哪一侧；分清 ⑤/⑥ 靠各自那 9/18 条。
   ⑦`enc_prog_sof1_for_prog` 渐进标记整 byte 换成 SOF1 ⇒ 目标格是 4 条渐进腿
      （`enc12rt_pgrad`、`enc12rt_prgb`、`enc420rt_prgb.b8`、`enc420rt_prgb.b12`）
-     的 `.sof` + `.decode` = **8** 条；★这条附带**很大**（实测总红 **39**，
-     族外附带 **0**）：SOF2 那个写入点**所有**渐进流共用、不分 bps，于是
-     8-bit 渐进族（`rtp*`/`prtp*`/`psamp*`/`rst.*`/`exifrt.p6`）跟着红 31 条，
-     判线数也绊响（`!! 判线数 1182 != 1230` ⇒ 渐进族整体解码失败、少跑 48 格）。
+     的 `.sof` + `.decode` 8 条，再加 10 条 `same12_*.decode`（渐进侧整体解不出）
+     = 期望 **18** 条；★这条附带**很大**（实测总红 **49**，族外附带 **0**）：
+     SOF2 那个写入点**所有**渐进流共用、不分 bps，于是 8-bit 渐进族
+     （`rtp*`/`prtp*`/`psamp*`/`rst.*`/`exifrt.p6`）跟着红 31 条，
+     判线数也绊响（`!! 判线数 1266 != 1324` ⇒ 渐进族整体解码失败、少跑 58 格）。
      族按前缀**声明**在 `allow` 里，族外再冒红就记「意外附带」算失败 ——
      不接受开放式 collateral。
+  ⑧`enc_prog_dc_ref_shift` 渐进 **DC 精化取错位**（`(dc >> al) & 1` →
+     `(dc >> (al + 1)) & 1`）⇒ ★**这一条是十格 `same12_*` 存在的实测答案**：
+     红 **20** 条几乎全是**零容差**那一族 —— 8-bit 七格 `rtp_same*`
+     （2/4/8/8/9/4/13）+ 12-bit 十格 `same12_*`（一律 **2**），族外附带 **0**；
+     另三条是**自己越过容差**的 8-bit 渐进档（`rtp_rgb.sat` / `prtp444` /
+     `prtp411`），它们是确定读数，一并写进期望集而不是记作「意外附带」。
+     ★而 12-bit 的**容差档**在这一条注入下**全绿**（实测 `enc12rt_pgrad` 26 /
+       `enc12rt_prgb` 36 / `enc420rt_prgb.b12` 190，界 208 —— 都压在容差之下）：
+       两侧同错、相减不出来，「对原图 + 有容差」那一档**结构性地**看不见这一族
+       （§209）。⇒ 十格不是重复劳动，这条注入就是量出来的那笔账。
 
 判定口径：`missing`（期望格漏红）与族外 `extra`（意外附带）**都**算失败、退出码非 0。
 期望格照本轮实测读数写；改了判线、容差或夹具就要重跑一遍重新定。
@@ -76,7 +97,7 @@ import os
 import subprocess
 import sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/jpeg.bs')
 BASE = os.path.join(ROOT, 'tests/data/jpeg_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/jpeg.bs')
@@ -93,6 +114,12 @@ BASE12 = RT12[:5] + RT420_12[:1]
 PROG12 = RT12[5:] + RT420_12[1:]
 # 所有**渐进**腿（⑦ 那个写入点不分 bps，两腿一起中招）
 PROG_ALL = ['enc12rt_pgrad', 'enc12rt_prgb', 'enc420rt_prgb.b8', 'enc420rt_prgb.b12']
+# base⇄prog **零容差**恒等尺子的两族：8-bit 七格（§217）+ 12-bit 十格（2026-10-22）。
+# ⑧ 的存在理由就是这两族之差 —— 同一处缺陷 8-bit 那族早抓到了，12-bit 那族十年前还没有格子。
+SAME8 = ['rtp_same.gray', 'rtp_same.rgb', 'rtp_same444', 'rtp_same422',
+         'rtp_same440', 'rtp_same420', 'rtp_same411']
+SAME12 = ['same12_' + k + s for k in ('gray', 'rgb')
+          for s in ('420', '422', '440', '444', '411')]
 
 # 判线数绊线：helper 提前返回 ⇒ 少跑格 ⇒ 这条**必须**跟着红，故列为期望内
 UNITS = ['!! 判线数', 'jpeg.units']
@@ -146,7 +173,8 @@ INJECTIONS = [
 
     ('enc_prog_guard_8bit', PROG_OLD, PROG_NEW, 1,
      cells(PROG12, 'encode') + cells(PROG12, 'sof') +
-     cells(PROG12, 'prec') + cells(PROG12, 'decode') + UNITS, []),
+     cells(PROG12, 'prec') + cells(PROG12, 'decode') +
+     cells(SAME12, 'decode') + UNITS, []),
 
     ('enc_sof0_for_12bit',
      "        slice_wbyte(out, J_SOF1)", "        slice_wbyte(out, J_SOF0)", 1,
@@ -157,21 +185,37 @@ INJECTIONS = [
     ('enc_prec_8_for_12bit',
      "        slice_wbyte(out, 12)   # precision = 12",
      "        slice_wbyte(out, 8)    # precision = 12", 1,
-     cells(BASE12, 'prec') + cells(BASE12, 'depth') + cells(BASE12, 'maxdiff'), []),
+     cells(BASE12, 'prec') + cells(BASE12, 'depth') + cells(BASE12, 'maxdiff') +
+     cells(SAME12, 'base-vs-prog'), []),
 
     # ⑥ 渐进精度写入点 —— 与 ⑤ 是两处独立代码
     ('enc_prog_prec_8_for_12bit',
      "    when bps == 2:\n        slice_wbyte(out, 12)\n",
      "    when bps == 2:\n        slice_wbyte(out, 8)\n", 1,
-     cells(PROG12, 'prec') + cells(PROG12, 'depth') + cells(PROG12, 'maxdiff'), []),
+     cells(PROG12, 'prec') + cells(PROG12, 'depth') + cells(PROG12, 'maxdiff') +
+     cells(SAME12, 'base-vs-prog'), []),
 
     # ⑦ 渐进标记整 byte 换掉：这个写入点**所有**渐进流共用（不分 bps），
     #    故附带红必然铺满 8-bit 渐进族（rtp*/prtp*/psamp*/rst*/exifrt.p6 以及
     #    4:2:0 那对的 `.b8` 腿）并绊响判线数。族按前缀声明，多出来的红才算「意外」。
     ('enc_prog_sof1_for_prog',
      "    slice_wbyte(out, J_SOF2)", "    slice_wbyte(out, J_SOF1)", 1,
-     cells(PROG_ALL, 'sof') + cells(PROG_ALL, 'decode'),
+     cells(PROG_ALL, 'sof') + cells(PROG_ALL, 'decode') + cells(SAME12, 'decode'),
      ['rtp', 'prtp', 'psamp', 'rst.', 'exifrt.p6', 'enc420rt_prgb.b8'] + UNITS),
+
+    # ⑧ 渐进 **DC 精化取错位**（`dc >> al` → `dc >> (al+1)`，整条精化链一致地错一位）：
+    #   ★这一条是 12-bit 那十格 `same12_*.base-vs-prog` **为什么存在**的实测答案。
+    #   同一处缺陷，容差档**全绿** —— `enc12rt_pgrad` 26 / `enc12rt_prgb` 36 /
+    #   `enc420rt_prgb.b12` 190（界 208），偏差 ±2 埋在 `TOL_ENC12 = 64` 底下；
+    #   而零容差的恒等尺子两侧同错**相减不出来**、照样显形：8-bit 七格 + 12-bit 十格
+    #   共 17 格红（8-bit 2/4/8/8/9/4/13，12-bit 一律 **2**）。
+    #   另三条 8-bit 渐进容差格（`rtp_rgb.sat` / `prtp444` / `prtp411`）也红，
+    #   它们是**越过自己容差**的确定读数，一并列进期望集，不记作「意外附带」。
+    ('enc_prog_dc_ref_shift',
+     "let bit: I32 = (dc >> al) & 1",
+     "let bit: I32 = (dc >> (al + 1)) & 1", 1,
+     cells(SAME8 + SAME12, 'base-vs-prog') +
+     ['rtp_rgb.sat.maxdiff', 'prtp444.maxdiff', 'prtp411.maxdiff'], []),
 ]
 
 

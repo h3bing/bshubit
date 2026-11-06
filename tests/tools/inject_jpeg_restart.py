@@ -23,7 +23,7 @@ inject_xml / inject_png_adam7 同套：基线必须绿，每条注入必须**在
 """
 import os, subprocess, sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/jpeg.bs')
 BASE = os.path.join(ROOT, 'tests/data/jpeg_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/jpeg.bs')

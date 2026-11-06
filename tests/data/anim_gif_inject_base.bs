@@ -1,0 +1,620 @@
+# ================================================================
+# @title: 动画 GIF 编解码器（全画幅帧 ↔ HubVideo）
+# @layer: codec/video
+# @category: codec
+# @description: 动画 GIF ↔ HubVideo。解码走「两趟同一解析器」：第一趟只跳数据、数帧并
+#   验形状，第二趟逐帧 LZW 解压并按调色板展开成像素面；延时取自图文控制扩展（厘秒 ×10000
+#   成微秒），循环次数取自 NETSCAPE 应用扩展（原始值 0→无限、N→N+1 次；没有该扩展即
+#   HUB_VIDEO_LOOP_UNDECLARED，**不替浏览器猜**）。编码侧与静态 gif.bs 共用同一套
+#   216 色 web 安全调色板政策（gif_enc_index）与同一个 LZW 压缩器（gif_lzw_encode），
+#   每帧写局部控制但不写局部调色板（全局表够用），disposal 恒 0。
+#   **只收全画幅帧**（left=0、top=0、宽=画布宽、高=画布高）：子矩形帧的合成语义在这一层
+#   无法诚实表达 —— 实测（tests/tools/make_video_fixtures.py 的裁判段）Pillow 对子矩形帧
+#   的逐帧回读既不是「规格里的快照栈」也不是「单槽合成」，块外像素读出色板 0 号色，且结果
+#   依赖上一帧的 disposal。既然唯一的裁判给不出确定答案，就不假装会做：**子矩形帧明拒**。
+#   全画幅之下 `解码结果 == 存储内容` 逐字节成立，disposal 因此可证与读数无关
+#   （夹具 vg_4f_disp_4x4 用 0/1/2/3 四种 disposal 写出同一张像素面来钉死这件事）。
+#   ★这句只对**存储侧的逐格读数**成立，不对「观众看到什么」成立：GIF 没有「连同 alpha 一起
+#   覆盖」这种 disposal，于是透明格在 disposal=0 时暴露的是**上一帧**的画布，而本层交回的是
+#   「本格索引的颜色 + alpha=0」。两种读法都合法、但不相同，差别记在 plans/gap_todo.bs 的
+#   T-VID-GIF-TRANSCOMP，不在这里假装它们是一回事。
+#   **明拒**（回 0 而不是拼错图）：魔数/版本不对、无调色板、画布宽高非正、任一帧是子矩形、
+#   帧尺寸与画布不符、最小码长不在 2..8、子块越界、LZW 截断/非法码、索引数 ≠ 宽×高、
+#   索引越出调色板项数、一帧图都没有、帧数越 HUB_VIDEO_MAX_FRAMES、整面越 HUB_VIDEO_MAX。
+#   **未收**（诚实记名）：子矩形帧与其 disposal 合成、disposal=3（本仓解码按不透明读，
+#   裁判侧同样给不出可比读数）、交织+子矩形叠加、GIF 的「恰好播一次」表达不出来（见编码侧）。
+# @related: L4-domain/codec/image/gif.bs, L4-domain/media/hub_video.bs, L4-domain/media/hub_image.bs,
+#   L4-domain/codec/codec_registry.bs
+# @usage: hub_video_free(agif_decode(data, n) as HubVideo)；agif_encode(v) 返回 GIF 字节切片；
+#   codec_register(agif_codec()) 后 codec_decode("anim_gif", ...)；bash tests/run.sh anim_gif
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/codec/image/gif.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# NETSCAPE 扩展的 11 字节签名字面量（同一串在编码侧逐字节写出，两处不许有第三种写法）
+const AGIF_NS: Ptr = "NETSCAPE2.0"
+
+# ----------------------------------------------------------------
+# 一、解析器状态：两块 i32 格
+# ----------------------------------------------------------------
+# 视图参数是拷贝语义，解析位置只能放在 `hub_calloc` 出来的格子里按 Ptr 交出去
+# （与 gif.bs 的 posc/lzwlenc 同一手法）。两张表**分开**是有理由的：
+# 屏幕级事实（画布、全局表、循环、最终通道数）与逐帧事实生命周期不同 ——
+# 前者跨两趟解析存活，后者每帧覆写。塞进一张表就会长出「这一格是屏幕的还是帧的」
+# 这种要靠读注释才答得上的问题。
+
+const AGIF_M_POS = 0        # 下一个块的起始偏移
+const AGIF_M_CW = 1         # 逻辑屏幕宽
+const AGIF_M_CHH = 2        # 逻辑屏幕高
+const AGIF_M_GCTOFF = 3     # 全局调色板偏移（无表时 0）
+const AGIF_M_GCTN = 4       # 全局调色板项数（无表时 0）
+const AGIF_M_LOOP = 5       # 循环次数：**已换算成 IR 口径**（见 agif_netscape 那段）
+const AGIF_M_HASLOOP = 6    # 文件里有没有说循环（NETSCAPE 扩展在不在）
+const AGIF_M_CHOUT = 7      # 输出通道数（3 或 4，任一帧声明透明即 4）
+const AGIF_M_SIZE = 8
+
+const AGIF_F_X = 0          # 帧左上 x
+const AGIF_F_Y = 1          # 帧左上 y
+const AGIF_F_W = 2          # 帧宽
+const AGIF_F_H = 3          # 帧高
+const AGIF_F_ILV = 4        # 交织标志
+const AGIF_F_MCS = 5        # LZW 最小码长
+const AGIF_F_TRANS = 6      # 透明索引，-1 = 本帧不声明透明
+const AGIF_F_DISP = 7       # disposal 方法（全画幅下不参与任何判决，只留作读数）
+const AGIF_F_TBLOFF = 8     # 本帧调色板偏移（局部表优先）
+const AGIF_F_TBLN = 9       # 本帧调色板项数
+const AGIF_F_DLY = 10       # 延时，单位**厘秒**（原样，不在这张表里换算）
+const AGIF_F_SIZE = 12
+
+fn agif_get(blk: Ptr, i: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(blk, i * 4))
+
+fn agif_put(blk: Ptr, i: I32, v: I32):
+    ptr_write_i32(hub_ptr_add(blk, i * 4), v)
+    return
+
+# GIF 的小端 u16（两处描述符、延时、环数都用它）
+fn agif_u16(data: Ptr, off: I32) -> I32:
+    let lo: I32 = hub_ptr_read_u8(hub_ptr_add(data, off)) as I32
+    let hi: I32 = hub_ptr_read_u8(hub_ptr_add(data, off + 1)) as I32
+    return lo + hi * 256
+
+# ----------------------------------------------------------------
+# 二、屏幕头：魔数 + 逻辑屏幕描述符 + 全局调色板
+# ----------------------------------------------------------------
+
+# 回 0 成功；非 0 一律拒。`meta` 已清零，所以「无全局表」就是 GCTN=0。
+fn agif_screen(data: Ptr, n: I32, meta: Ptr) -> I32:
+    when n < 14:
+        return -1
+    when hub_ptr_read_u8(data) as I32 != 71:                       # 'G'
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32 != 73:       # 'I'
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 2)) as I32 != 70:       # 'F'
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 3)) as I32 != 56:       # '8'
+        return -1
+    let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, 4)) as I32
+    when ver != 55 && ver != 57:                                  # '7' / '9'
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, 5)) as I32 != 97:      # 'a'
+        return -1
+    agif_put(meta, AGIF_M_CW, agif_u16(data, 6))
+    agif_put(meta, AGIF_M_CHH, agif_u16(data, 8))
+    when agif_get(meta, AGIF_M_CW) <= 0 || agif_get(meta, AGIF_M_CHH) <= 0:
+        return -1
+    let packed: I32 = hub_ptr_read_u8(hub_ptr_add(data, 10)) as I32
+    let pos: I32 = 13
+    when (packed >> 7) & 1 == 1:
+        let gn: I32 = 1 << ((packed & 7) + 1)
+        when 13 + gn * 3 > n:
+            return -1
+        agif_put(meta, AGIF_M_GCTOFF, 13)
+        agif_put(meta, AGIF_M_GCTN, gn)
+        pos = 13 + gn * 3
+    agif_put(meta, AGIF_M_POS, pos)
+    # 循环初值：「文件里没说」这一事实单独占一格（HASLOOP=0），不拿 4294967295 当哨兵
+    # —— 那个数是 IR 的表达，把它抄进解析器的 i32 格子里比较，等于在两种类型之间
+    # 来回换算同一个含义（本仓 §118 那一族的成因）。换算只发生在交回 HubVideo 那一刻。
+    agif_put(meta, AGIF_M_HASLOOP, 0)
+    agif_put(meta, AGIF_M_LOOP, 0)
+    return 0
+
+# NETSCAPE2.0 应用扩展（环数）。回 >0 = 新偏移且已记录环数；
+# 回 0 = 「这不是 NETSCAPE」（调用方按普通扩展跳过）；回 -1 = 是 NETSCAPE 但形状坏了。
+# ★换算只在这一处：原始字段是**重复次数**，0 表示无限重复，N 表示「首遍之后再重复 N 次」。
+#   IR 的 loop_count 是**总遍数**，于是 0→0（无限那格两口径都留 0）、N→N+1。
+#   反方向在编码侧 agif_encode 里，两条式子互为逆运算，隔得再远也不许写出第三种换算。
+#   缺这个扩展时**不写任何换算**：GIF 无 NETSCAPE 时浏览器按无限播，而 APNG 的
+#   num_plays 缺省也是 0（无限）—— 同一个数在两种格式里不是同一个意思，所以这里交回
+#   「格式没说」（HUB_VIDEO_LOOP_UNDECLARED），而不是替格式回答。
+fn agif_netscape(data: Ptr, n: I32, pos: I32, meta: Ptr) -> I32:
+    when pos + 3 > n:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, pos + 2)) as I32 != 11:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= 11:
+            break
+        let got: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + 3 + i)) as I32
+        let want: I32 = hub_ptr_read_u8(hub_ptr_add(AGIF_NS, i)) as I32
+        when got != want:
+            return 0                       # 别的厂商扩展（Adobe/XMP 同用 0xFF）
+        i = i + 1
+    when pos + 19 > n:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, pos + 14)) as I32 != 3:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, pos + 15)) as I32 != 1:
+        return -1
+    when hub_ptr_read_u8(hub_ptr_add(data, pos + 18)) as I32 != 0:
+        return -1
+    let raw: I32 = agif_u16(data, pos + 16)
+    agif_put(meta, AGIF_M_HASLOOP, 1)
+    agif_put(meta, AGIF_M_LOOP, 0)
+    when raw != 0:
+        agif_put(meta, AGIF_M_LOOP, raw + 1)
+    return pos + 19
+
+# ----------------------------------------------------------------
+# 三、逐帧解析（一个解析器，两个消费者）
+# ----------------------------------------------------------------
+# `lzw == null` ⇒ 只跳数据子块、不解压：这是第一趟「数帧 + 验形状」。
+# 否则把 LZW 码流收进 lzw 缓冲：这是第二趟。两趟**共用同一段语法代码**，
+# 于是「第一趟数出来的帧」与「第二趟解出来的帧」不可能是两批帧 —— 若各写一趟，
+# 边界判据迟早长得不一样（§118 那一族），而这里的后果是帧数与像素面对不上。
+# 回 0 = 解出一帧（写入 fr）；回 1 = 走到文件结束符；回 -1 = 畸形。
+fn agif_next_frame(data: Ptr, n: I32, meta: Ptr, fr: Ptr, lzw: Ptr, lzwlenc: Ptr) -> I32:
+    let pos: I32 = agif_get(meta, AGIF_M_POS)
+    let gce_tr: I32 = 0
+    let gce_ix: I32 = 0
+    let gce_dy: I32 = 0
+    let gce_dp: I32 = 0
+    loop:
+        when pos >= n:
+            return -1
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+        when b == 59:                                     # 0x3B 文件结束符
+            agif_put(meta, AGIF_M_POS, pos + 1)
+            return 1
+        when b == 33:                                     # 0x21 扩展
+            when pos + 2 > n:
+                return -1
+            let lbl: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + 1)) as I32
+            when lbl == 249:                              # 0xF9 图文控制
+                # 0x21 F9 块长(4) packed 延时(2) 透明索引 终止符(0) = 8 字节
+                when pos + 8 > n:
+                    return -1
+                when hub_ptr_read_u8(hub_ptr_add(data, pos + 2)) as I32 != 4:
+                    return -1
+                let gp: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + 3)) as I32
+                gce_tr = gp & 1
+                gce_dp = (gp >> 2) & 7
+                gce_ix = hub_ptr_read_u8(hub_ptr_add(data, pos + 6)) as I32
+                gce_dy = agif_u16(data, pos + 4)
+                pos = pos + 8
+            else:
+                when lbl == 255 && agif_get(meta, AGIF_M_HASLOOP) == 0:
+                    let np0: I32 = agif_netscape(data, n, pos, meta)
+                    when np0 < 0:
+                        return -1
+                    when np0 > 0:
+                        pos = np0
+                        continue
+                let np: I32 = gif_skip_subblocks(data, n, pos + 2)
+                when np < 0:
+                    return -1
+                pos = np
+            continue
+        when b == 44:                                     # 0x2C 图像描述符
+            break
+        return -1                                         # 别的块类型不认识
+    when pos + 10 > n:
+        return -1
+    let fx: I32 = agif_u16(data, pos + 1)
+    let fy: I32 = agif_u16(data, pos + 3)
+    let fw: I32 = agif_u16(data, pos + 5)
+    let fh: I32 = agif_u16(data, pos + 7)
+    let ip: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos + 9)) as I32
+    let lct: I32 = (ip >> 7) & 1
+    let ilv: I32 = (ip >> 6) & 1
+    let ln: I32 = 1 << ((ip & 7) + 1)
+    let q: I32 = pos + 10
+    let toff: I32 = 0
+    let tn: I32 = 0
+    when lct == 1:
+        when q + ln * 3 > n:
+            return -1
+        toff = q
+        tn = ln
+        q = q + ln * 3
+    else:
+        toff = agif_get(meta, AGIF_M_GCTOFF)
+        tn = agif_get(meta, AGIF_M_GCTN)
+        when tn == 0:                                     # 无局部表又无全局表
+            return -1
+    when fw <= 0 || fh <= 0:
+        return -1
+    when q >= n:
+        return -1
+    let mcs: I32 = hub_ptr_read_u8(hub_ptr_add(data, q)) as I32
+    when mcs < 2 || mcs > 8:
+        return -1
+    q = q + 1
+    agif_put(meta, AGIF_M_POS, q)
+    when lzw == null:
+        let np2: I32 = gif_skip_subblocks(data, n, q)
+        when np2 < 0:
+            return -1
+        agif_put(meta, AGIF_M_POS, np2)
+    else:
+        when gif_collect(data, n, hub_ptr_add(meta, AGIF_M_POS * 4), lzw, lzwlenc) != 0:
+            return -1
+    agif_put(fr, AGIF_F_X, fx)
+    agif_put(fr, AGIF_F_Y, fy)
+    agif_put(fr, AGIF_F_W, fw)
+    agif_put(fr, AGIF_F_H, fh)
+    agif_put(fr, AGIF_F_ILV, ilv)
+    agif_put(fr, AGIF_F_MCS, mcs)
+    agif_put(fr, AGIF_F_TRANS, -1)
+    when gce_tr == 1:
+        agif_put(fr, AGIF_F_TRANS, gce_ix)
+    agif_put(fr, AGIF_F_DISP, gce_dp)
+    agif_put(fr, AGIF_F_TBLOFF, toff)
+    agif_put(fr, AGIF_F_TBLN, tn)
+    agif_put(fr, AGIF_F_DLY, gce_dy)
+    return 0
+
+# 第一趟：数帧、验「全画幅」、定通道数。回帧数；-1 = 拒。
+fn agif_count(data: Ptr, n: I32, meta: Ptr) -> I32:
+    let cw: I32 = agif_get(meta, AGIF_M_CW)
+    let chh: I32 = agif_get(meta, AGIF_M_CHH)
+    let fr: Ptr = hub_calloc(AGIF_F_SIZE as U64, 4)
+    let nf: I32 = 0
+    let any_tr: I32 = 0
+    let bad: I32 = 0
+    loop:
+        let r: I32 = agif_next_frame(data, n, meta, fr, null, null)
+        when r == 1:
+            break
+        when r < 0:
+            bad = 1
+            break
+        # ★全画幅判决：位置必须是原点，尺寸必须等于逻辑屏幕。子矩形帧的合成本轮不做
+        #   （理由见文件头那段实测），所以这里不是「暂时没实现」而是「明确拒」。
+        when agif_get(fr, AGIF_F_X) != 0 || agif_get(fr, AGIF_F_Y) != 0:
+            bad = 1
+            break
+        when agif_get(fr, AGIF_F_W) != cw || agif_get(fr, AGIF_F_H) != chh:
+            bad = 1
+            break
+        nf = nf + 1
+        # 帧数上限**逐帧判**，不数完再判：越界的十万帧输入若先数完，
+        # 中间那份「已经解出来但没有落地处」的工作既白花又要把缓冲撑到最大。
+        when nf > HUB_VIDEO_MAX_FRAMES:
+            bad = 1
+            break
+        when agif_get(fr, AGIF_F_TRANS) >= 0:
+            any_tr = 1
+    hub_free(fr)
+    when bad == 1 || nf == 0:
+        return -1
+    agif_put(meta, AGIF_M_CHOUT, 3)
+    when any_tr == 1:
+        agif_put(meta, AGIF_M_CHOUT, 4)
+    return nf
+
+# ----------------------------------------------------------------
+# 四、第二趟：一帧 → 像素面的对应区段
+# ----------------------------------------------------------------
+# 帧的索引解到 idxbuf，再按本帧调色板展开成 RGB/RGBA 写进 `base`。
+# `base` 是 hub_video_frame_ptr 给的**别名**（不分配、不拷贝），越界判由调用方
+# 传进来的界内偏移保证；这里只做「索引数恰好铺满一帧」这一条判据。
+fn agif_frame_fill(data: Ptr, n: I32, fr: Ptr, lzw: Ptr, lzwlenc: Ptr, idxbuf: Ptr, tmp: Ptr, rowof: Ptr, base: Ptr, ch: I32) -> I32:
+    let w: I32 = agif_get(fr, AGIF_F_W)
+    let h: I32 = agif_get(fr, AGIF_F_H)
+    let total: I32 = w * h
+    when gif_lzw(lzw, ptr_read_i32(lzwlenc), agif_get(fr, AGIF_F_MCS), idxbuf, total, tmp) != 0:
+        return -1
+    gif_rowmap(rowof, h, agif_get(fr, AGIF_F_ILV))
+    let toff: I32 = agif_get(fr, AGIF_F_TBLOFF)
+    let tn: I32 = agif_get(fr, AGIF_F_TBLN)
+    let trans: I32 = agif_get(fr, AGIF_F_TRANS)
+    let r: I32 = 0
+    loop:
+        when r >= h:
+            break
+        let y: I32 = ptr_read_i32(hub_ptr_add(rowof, r * 4))
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let ix: I32 = hub_ptr_read_u8(hub_ptr_add(idxbuf, r * w + x)) as I32
+            when ix >= tn:                                # 索引越出调色板
+                return -1
+            let src: I32 = toff + ix * 3
+            let o: I32 = (y * w + x) * ch
+            hub_ptr_write_u8(hub_ptr_add(base, o), hub_ptr_read_u8(hub_ptr_add(data, src)))
+            hub_ptr_write_u8(hub_ptr_add(base, o + 1), hub_ptr_read_u8(hub_ptr_add(data, src + 1)))
+            hub_ptr_write_u8(hub_ptr_add(base, o + 2), hub_ptr_read_u8(hub_ptr_add(data, src + 2)))
+            when ch == 4:
+                let aa: I32 = 255
+                when trans >= 0 && ix == trans:
+                    aa = 0
+                hub_ptr_write_u8(hub_ptr_add(base, o + 3), aa as U8)
+            x = x + 1
+        r = r + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 五、解码：动画 GIF → HubVideo
+# ----------------------------------------------------------------
+
+fn agif_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null:
+        return 0 as Ptr
+    let meta: Ptr = hub_calloc(AGIF_M_SIZE as U64, 4)
+    when agif_screen(data, n, meta) != 0:
+        hub_free(meta)
+        return 0 as Ptr
+    let cw: I32 = agif_get(meta, AGIF_M_CW)
+    let chh: I32 = agif_get(meta, AGIF_M_CHH)
+    # 一帧的索引面先判容量：`total = cw*chh` 之后要在 I32 里当乘数用，
+    # 而 65535×65535 已经出了 I32 —— 这道判据必须在分配 idxbuf 之前落地（§62）。
+    when hub_image_pixel_bytes(cw, chh, 1, 8) <= 0:
+        hub_free(meta)
+        return 0 as Ptr
+    let hdr_end: I32 = agif_get(meta, AGIF_M_POS)
+    let nf: I32 = agif_count(data, n, meta)
+    when nf < 0:
+        hub_free(meta)
+        return 0 as Ptr
+    let ch: I32 = agif_get(meta, AGIF_M_CHOUT)
+    let fmt: I32 = HUB_IMG_FMT_RGB
+    when ch == 4:
+        fmt = HUB_IMG_FMT_RGBA
+    let v: HubVideo = hub_video_create(cw as U32, chh as U32, nf as U32, ch as U8, 8 as U8, fmt as U8)
+    # 判成败问「帧数对不对」而不是「非空」：创建失败交回的是同型的空视频，
+    # 越界/超容量/分配失败都从这一句走（hub_video.bs 第四段那条约定）。
+    when (v.frame_count as I32) != nf || v.frames.data == null || v.delays.data == null:
+        hub_video_free(v)
+        hub_free(meta)
+        return 0 as Ptr
+    let total: I32 = cw * chh
+    let lzw: Ptr = hub_calloc((n + 1) as U64, 1)
+    let lzwlenc: Ptr = hub_calloc(4, 1)
+    let idxbuf: Ptr = hub_calloc(total as U64, 1)
+    let tmp: Ptr = hub_calloc(GIF_MAX_CODE as U64, 1)
+    let rowof: Ptr = hub_calloc(chh as U64, 4)
+    let fr: Ptr = hub_calloc(AGIF_F_SIZE as U64, 4)
+    agif_put(meta, AGIF_M_POS, hdr_end)                   # 第二趟从屏幕头之后重走
+    let bad: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let r: I32 = agif_next_frame(data, n, meta, fr, lzw, lzwlenc)
+        when r != 0:
+            bad = 1
+            break
+        let base: Ptr = hub_video_frame_ptr(v, i as U32)
+        when agif_frame_fill(data, n, fr, lzw, lzwlenc, idxbuf, tmp, rowof, base, ch) != 0:
+            bad = 1
+            break
+        # 厘秒 → 微秒：×10000，**不四舍五入也不钳**，因为这是精确换算而不是估计。
+        # u16 最大 65535 cs = 655350000 µs，还在 U32 里（4294967295），不绕。
+        hub_video_set_delay(v, i as U32, (agif_get(fr, AGIF_F_DLY) * 10000) as U32)
+        i = i + 1
+    hub_free(fr)
+    hub_free(rowof)
+    hub_free(tmp)
+    hub_free(idxbuf)
+    hub_free(lzwlenc)
+    hub_free(lzw)
+    when bad == 1:
+        hub_video_free(v)
+        hub_free(meta)
+        return 0 as Ptr
+    # 「文件没说」与「播一次」不许互相冒充：只有真的读到 NETSCAPE 才覆盖
+    # hub_video_create 留下的 UNDECLARED 初值（换算式见 agif_netscape）。
+    when agif_get(meta, AGIF_M_HASLOOP) == 1:
+        v.loop_count = agif_get(meta, AGIF_M_LOOP) as U32
+    hub_free(meta)
+    let hp: Ptr = hub_calloc(HUB_VIDEO_SIZE as U64, 1)
+    hub_memcpy(hp, v as Ptr, HUB_VIDEO_SIZE as U64)
+    return hp
+
+# ----------------------------------------------------------------
+# 六、编码：HubVideo → 动画 GIF
+# ----------------------------------------------------------------
+# 与静态侧同一条调色板政策（216 色 web 安全立方 + 索引 216 为透明），
+# 同一个 LZW 压缩器（gif_lzw_encode）；字典与位缓冲**跨帧复用**，
+# 每帧开头把 bwposc 归零、把 bw 擦净 —— 写码器是「读—或—写」，留着上一帧的
+# 尾位会串进这一帧的第一个码。gif_lzw_encode 自己在返回前把字典擦回空表，
+# 于是复用的是内存，不是状态。
+# ★透明索引**恒声明**（只要输入是 RGBA），哪怕这一帧一个透明像素都没有：
+#   解码侧的通道数判决是「任一帧声明透明 ⇒ 整面 RGBA」，如实按「有没有出现过」写，
+#   RGBA 输入就会被解成 RGB —— 通道数本身是读数的一部分，不许悄悄改。
+# ★disposal 恒 0（不处理）：全画幅之下每帧就是一整张画布，「下一帧之前该拿这块
+#   干什么」没有可区别的效果 —— 已由夹具 vg_4f_disp_4x4 实测钉死（四种 disposal
+#   写出同一张像素面）。写 0 而不是写 2，是因为 0 不需要读取方实现任何动作。
+# ★「恰好播一次」写不出来：GIF 的环数字段是**重复**次数（0=无限），NETSCAPE 扩展缺失
+#   又是「没说」（浏览器按无限播）。三条路里只有「明确拒」不编造读数，故 loop_count==1
+#   返回空切片，缺口记在 plans/gap_todo.bs 的 T-VID-GIF-LOOP1。
+fn agif_encode(v: HubVideo) -> HubSlice:
+    let nf: I32 = v.frame_count as I32
+    let w: I32 = v.width as I32
+    let chh: I32 = v.height as I32
+    let ch: I32 = v.channels as I32
+    when nf <= 0 || w <= 0 || chh <= 0:
+        return slice_create(1, 0)
+    when w > 65535 || chh > 65535:                        # 屏幕描述符是 u16
+        return slice_create(1, 0)
+    when v.depth != 8:
+        return slice_create(1, 0)
+    when ch != 3 && ch != 4:
+        return slice_create(1, 0)
+    when ch == 3 && v.format != HUB_IMG_FMT_RGB:
+        return slice_create(1, 0)
+    when ch == 4 && v.format != HUB_IMG_FMT_RGBA:
+        return slice_create(1, 0)
+    when v.frames.data == 0 || v.delays.data == 0:
+        return slice_create(1, 0)
+    # 行步长必须与「宽 × 通道」相符：hub_video_create 出来的必然满足，
+    # 手工拼出来的视图若不满足，逐帧偏移就会写出界 —— 这里当场拒，不靠下游运气。
+    when (v.row_stride as I32) != w * ch:
+        return slice_create(1, 0)
+    when v.loop_count == 1:                               # 见上面那段 ★
+        return slice_create(1, 0)
+    when hub_video_plane_bytes(w, chh, ch, 8, nf) <= 0:
+        return slice_create(1, 0)
+    let total: I32 = w * chh
+    let mcs: I32 = 8
+    let lzwcap: I32 = total * 2 + 64
+    # 输出容量：头 13 + GCT 768 + 环数块 19 + 每帧（GCE 8 + 描述符 10 + 码长 1 +
+    # 数据 + 分块头 nbytes/254 + 终止符 1）+ 文件结束符 1。**算在 I64 里判完再收窄**
+    # —— 十万帧 × 每帧 2 MiB 的乘积在 I32 里绕回，绕回来的小值会让 slice_create
+    # 分出一张「装得下」的表，然后一路越界写。
+    let cap64: I64 = (13 as I64) + 768 + 19 + (nf as I64) * (30 + (lzwcap as I64)) + 1
+    when cap64 > (2000000000 as I64):
+        return slice_create(1, 0)                         # 单文件超 ~2 GiB，本轮不做
+
+    let out: HubSlice = slice_create(1, cap64 as I32)
+    let gct: Ptr = ptr_calloc(1, (256 * 3) as U64)
+    let i: I32 = 0
+    loop:
+        when i >= 216:
+            break
+        gif_gct_set(gct, i, (i / 36) * 51, ((i / 6) % 6) * 51, (i % 6) * 51)
+        i = i + 1
+    let idx: Ptr = ptr_calloc(1, total as U64)
+    let bw: Ptr = ptr_calloc(1, lzwcap as U64)
+    let bwposc: Ptr = ptr_calloc(1, 4 as U64)
+    let dict: Ptr = ptr_calloc(1, (GIF_ENC_DICT_U16 * 2) as U64)
+    let keys: Ptr = ptr_calloc(1, (GIF_ENC_KEYS * 4) as U64)
+
+    slice_wbyte(out, 71)                                  # 'G'
+    slice_wbyte(out, 73)                                  # 'I'
+    slice_wbyte(out, 70)                                  # 'F'
+    slice_wbyte(out, 56)                                  # '8'
+    slice_wbyte(out, 57)                                  # '9'
+    slice_wbyte(out, 97)                                  # 'a'
+    slice_wbyte(out, w & 0xFF)
+    slice_wbyte(out, (w >> 8) & 0xFF)
+    slice_wbyte(out, chh & 0xFF)
+    slice_wbyte(out, (chh >> 8) & 0xFF)
+    slice_wbyte(out, 0xF7)                                # 有 GCT、256 项、不排序
+    slice_wbyte(out, 0)
+    slice_wbyte(out, 0)
+    i = 0
+    loop:
+        when i >= 768:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(gct, i)) as I32)
+        i = i + 1
+    when v.loop_count != HUB_VIDEO_LOOP_UNDECLARED:
+        let raw: I32 = 0                              # 总遍数 0 = 无限 → 环数 0
+        when v.loop_count > 1:
+            raw = (v.loop_count as I32) - 1           # 首遍之外的重复次数
+        slice_wbyte(out, 0x21)
+        slice_wbyte(out, 0xFF)
+        slice_wbyte(out, 11)
+        i = 0
+        loop:
+            when i >= 11:
+                break
+            slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(AGIF_NS, i)) as I32)
+            i = i + 1
+        slice_wbyte(out, 3)
+        slice_wbyte(out, 1)
+        slice_wbyte(out, raw & 0xFF)
+        slice_wbyte(out, (raw >> 8) & 0xFF)
+        slice_wbyte(out, 0)
+
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        let us: I32 = hub_video_delay(v, i as U32) as I32
+        # 微秒 → 厘秒：**四舍五入**（+5000 再整除），不是向下取整 —— 33333 µs 的
+        # 一帧若截成 3 cs，30 帧就少掉整帧的显示时间；量化误差留在这里是本格式的
+        # 分辨率上限，不是我们的算法选择（缺口另记：µs→cs 是有损的）。
+        let cs: I32 = (us + 5000) / 10000
+        when cs > 65535:                                  # u16 装不下 ⇒ 整段拒
+            ptr_free(keys)
+            ptr_free(dict)
+            ptr_free(bwposc)
+            ptr_free(bw)
+            ptr_free(idx)
+            ptr_free(gct)
+            return slice_create(1, 0)
+        ptr_write_i32(bwposc, 0)
+        ptr_memset(bw, 0, lzwcap as U64)
+        let px: Ptr = hub_video_frame_ptr(v, i as U32)
+        gif_enc_index(px, ch, total, idx)
+        let nbytes: I32 = gif_lzw_encode(idx, total, mcs, bw, bwposc, dict, keys)
+        slice_wbyte(out, 0x21)
+        slice_wbyte(out, 0xF9)
+        slice_wbyte(out, 4)
+        # disposal=0（不处理）+ 透明位按输入通道数；透明索引那格恒写 GIF_ENC_TRANS，
+        # 是否生效由 packed 的低位决定 —— 与静态侧 gif_encode 同一写法。
+        let gp2: I32 = 0
+        when ch == 4:
+            gp2 = 1
+        slice_wbyte(out, gp2)
+        slice_wbyte(out, cs & 0xFF)
+        slice_wbyte(out, (cs >> 8) & 0xFF)
+        slice_wbyte(out, GIF_ENC_TRANS)
+        slice_wbyte(out, 0)
+        slice_wbyte(out, 0x2C)
+        slice_wbyte(out, 0)
+        slice_wbyte(out, 0)
+        slice_wbyte(out, 0)
+        slice_wbyte(out, 0)
+        slice_wbyte(out, w & 0xFF)
+        slice_wbyte(out, (w >> 8) & 0xFF)
+        slice_wbyte(out, chh & 0xFF)
+        slice_wbyte(out, (chh >> 8) & 0xFF)
+        slice_wbyte(out, 0)                               # 无局部表、非交织
+        slice_wbyte(out, mcs)
+        let off: I32 = 0
+        loop:
+            when off >= nbytes:
+                break
+            let chunk: I32 = nbytes - off
+            when chunk > 255:
+                chunk = 255
+            slice_wbyte(out, chunk)
+            let j: I32 = 0
+            loop:
+                when j >= chunk:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(bw, off + j)) as I32)
+                j = j + 1
+            off = off + chunk
+        slice_wbyte(out, 0)
+        i = i + 1
+    slice_wbyte(out, 0x3B)
+    ptr_free(keys)
+    ptr_free(dict)
+    ptr_free(bwposc)
+    ptr_free(bw)
+    ptr_free(idx)
+    ptr_free(gct)
+    return out
+
+# ----------------------------------------------------------------
+# 七、挂载入口
+# ----------------------------------------------------------------
+
+fn agif_codec() -> Codec:
+    return codec_create("anim_gif", "gif", "gif", agif_decode, agif_encode)

@@ -18,7 +18,7 @@
 """
 import re, subprocess, sys, os
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AMP = re.compile(r'&([A-Za-z_]\w*)(\s+as\s+Ptr\b)')
 
 def head_lines(f):

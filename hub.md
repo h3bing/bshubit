@@ -129,10 +129,19 @@ L1 提供整个 Hub 体系的原子构件，是唯一不依赖其他层的层。
 | HubText | `hub_text.bs` | 文本原语（UTF-8 视图与编码处理） |
 | HubSlot | `hub_slot.bs` | 裸对象（只以 `Ptr` 面世）按公布偏移读写具名字段（§2.4） |
 | HubFn | `hub_fn.bs` | 回调载体视图族（HubCmpFn/HubEqFn/HubEachFn…，§6.6.1 fn 字段的无表头打包） |
+| HubCell | `hub_cell.bs` | 规范 §19.3「堆 out 单元」模式的薄封装：跨帧安全回传一个 I32/I64/Ptr |
+| HubCrc32 | `hub_crc32.bs` | 标准 CRC-32 一份实现，gzip 与 ZIP 两个容器共用（不再各自抄表） |
+| HubLz4 | `hub_lz4.bs` | LZ4 块格式双向（`hub_lz4_block_encode/decode`）+ `hub_xxh32`；帧容器在 L4 `hub_lz4_frame.bs` |
+| HubInflate | `hub_deflate.bs` | DEFLATE **全集解压**：stored / 固定 Huffman / 动态 Huffman 三档全收 + zlib 容器入口 + `hub_adler32` |
+| HubDeflateEnc | `hub_deflate_enc.bs` | DEFLATE **编码侧**：LZ77 贪心匹配 + fixed / dynamic / stored **三档各真发一遍取最小**（`hub_deflate_best`）+ zlib 容器 `hub_zlib_encode` |
+
+★上表 2026-10-31 补了后五只：`hub_cell` / `hub_crc32` / `hub_lz4` / `hub_deflate` / `hub_deflate_enc`。
+本表的「模块清单」曾经停在 9 只而 `ls L1-base/*.bs` 已是 14 只 —— 与 `L1-base/README.md` 同一格账（bug.md §118）。
 
 **内存约定**：L1 不做自动回收，引用计数由 HubRef 提供；每个 Hub 必须提供 `xxx_free`。
 
-**类型段位**：1 ～ 5。
+**类型段位**：1 ～ 5。★一处例外：`HUB_TEXT = 14` 住在 L2 段（10 ～ 25）里，而它的实现 `hub_text.bs` 属 L1 ——
+`core.bs:40` 与 `L1-base/hub_text.bs` 分家，读段位表时别按「14 一定是 L2」推。
 
 **详细规范**：各模块以 `L1-base/` 目录内文件及文件头注释为准。
 
@@ -187,7 +196,7 @@ L3 把结构层数据组织为可通信、可调度的交互语义单元。
 | HubStateMachine | `hub_statemachine.bs` | 状态机 |
 | HubProtocol | `hub_protocol.bs` | 协议帧语义的抽象接口（供 L5 协议适配实现） |
 
-**类型段位**：50 ～ 60。
+**类型段位**：50 ～ 61（61 = `HUB_TIMER`，`core.bs:69`，实现并在册于 `L3-interaction/hub_scheduler.bs`）。
 
 **详细规范**：各模块以 `L3-interaction/` 目录内文件及文件头注释为准。
 
@@ -212,6 +221,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 | AI / ML | `ai-ml/` | 900 |
 | GUI（领域能力） | `L4-domain/gui/`（**已落地 8 个模块**：widget / frame / surface / text / layout / theme / icon / fontset） | 1000 ～ 1020（1000 `HUB_WIDGET` 起，十二件控件闭集已登记并逐件自绘；1006 `HUB_GUI_BACKEND` 是空壳段位，**后端仍待落地**） |
 | 编解码 | `codec/` | —（注册表复用 HUB_HEADER，无独立段位） |
+| 可执行容器 | `binary/`（`hub_binary` / `hub_elf` / `hub_pe` / `hub_binfmt`；ELF32/64 × 双端序 + PE32/64 解析，Mach-O **只识别不解析**（段位预留），门禁 `binary_formats` 六份接受档 + 十六份拒解档，外部裁判 binutils，bug.md §287/§288） | 1400 ～ 1405 |
 | 编译器前端（自举） | `compiler/`（自带 `README.md`） | —（复用编译期段位 1100 ～ 1130，见第八章；那些类型由 L6 宿主消费） |
 
 **内存约定**：L4 复合 Hub 的释放为递归释放（逐字段调用下层 `xxx_free`）。
@@ -220,7 +230,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 
 ### 6.1 codec —— 编解码子域（裁决落点）
 
-**目录**：`L4-domain/codec/`（`document/` `data/` `image/` `audio/` + `codec_registry.bs`）
+**目录**：`L4-domain/codec/`（`document/` `data/` `image/` `audio/` `video/` + `codec_registry.bs`）
 
 **裁决**：编解码落 L4 领域层，不落 L6。三条理由：
 
@@ -230,9 +240,9 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 
 按载荷形态的分类保持不变：
 
-- `document/`：十种文档格式（json / csv / ini / toml / yaml / xml / html / markdown / table_md / csv 方言三件），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（`HUB_IR_MODEL=24`），encode 自校验信封；由 L5 doc_pipe 的 `DocFormatOps` 注册表绑定分派。**两处能力边界如实标在文件头注释里，各有门禁钉住**：`xml` 支（`xml.bs`）解 CDATA 按字面、`xmlns` 按作用域解析进 `#ns`、DOCTYPE **明拒**；但编码侧**不重现 `xmlns` 声明**（声明吃进作用域栈、IR 里无落点），故**含命名空间的文档往返不是逐字节一致** —— 往返不对称逐条断言在 `tests/cases/xml_ns.bs`，不靠注释声称。`csv` 支的 `csv_decode_opts`/`csv_encode_opts` 把分隔符/引号/转义三件做成可选方言，原 `csv_decode`/`csv_encode` 退化成默认方言的包装。`latex` 支与 `rst` 支是 T-DOC-06 新增（此前不存在）：`\section` 系列 → HEADING、`itemize`/`enumerate` → LIST（有序/无序落 level 位）、`::` + 缩进段 → CODE；**行内标记不进 IR**（DOC 树只有块级节点），在块文本里原样保留。
+- `document/`：十二种文档格式（json / csv / ini / toml / yaml / xml / html / markdown / table_md / svg / latex / rst；2026-11-02 复算 `ls L4-domain/codec/document/*.bs` = 12），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（`HUB_IR_MODEL=24`），encode 自校验信封；由 L5 doc_pipe 的 `DocFormatOps` 注册表绑定分派。**两处能力边界如实标在文件头注释里，各有门禁钉住**：`xml` 支（`xml.bs`）解 CDATA 按字面、`xmlns` 按作用域解析进 `#ns`、DOCTYPE **明拒**；但编码侧**不重现 `xmlns` 声明**（声明吃进作用域栈、IR 里无落点），故**含命名空间的文档往返不是逐字节一致** —— 往返不对称逐条断言在 `tests/cases/xml_ns.bs`，不靠注释声称。`csv` 支的 `csv_decode_opts`/`csv_encode_opts` 把分隔符/引号/转义三件做成可选方言，原 `csv_decode`/`csv_encode` 退化成默认方言的包装。`latex` 支与 `rst` 支是 T-DOC-06 新增（此前不存在）：`\section` 系列 → HEADING、`itemize`/`enumerate` → LIST（有序/无序落 level 位）、`::` + 缩进段 → CODE；**行内标记不进 IR**（DOC 树只有块级节点），在块文本里原样保留。
   **2026-10-11 补 csv 方言**（T-DOC-05）：分隔符 / 引号 / 转义三件可配 + 表头语义开关，走 `csv_decode_opts(opt, data, n)` / `csv_encode_opts(opt, hub)`；原 `csv_decode`/`csv_encode` 退化成**默认方言（RFC 4180）的包装**，不是另一条实现。引号字段内嵌换行按字面收（RFC 4180 §2.6）。门禁 `tests/cases/csv_dialect.bs` 75 判线，**13 条反向注入精确红 13/13**（注入脚本 `tests/tools/inject_csv.py` 把「未变红 / 超时 / 模式未命中」分开计数 —— 「挂死」与「判据红」不是同一读数）。顺带修两个门禁逼出来的真 bug：空 `columns` 多写一行（往返行数 +1）、行不保证前进导致解码器可挂死（bug.md §133）。
-- `data/`：六支数据格式（bson / cbor / msgpack / protobuf / avro / parquet），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（根 = MAP；二进制载荷 = RAW），encode 自校验信封，与 `document/` 同一契约（门禁 `tests/cases/data_ir_roundtrip.bs`）。**裁决豁免**：base64 是字节转换工具（transport transform，ssh/ws/smtp 直调，不是格式↔Hub 编解码器）；png 是图像域编解码（像素不进树，载荷不是树的载体）——两支均不落信封契约，理由记于此。
+- `data/`：**八支**数据格式（bson / cbor / msgpack / protobuf / proto_schema / avro / parquet / arrow_stream；2026-11-02 复算 `ls L4-domain/codec/data/*.bs` = 10 支文件，其中 base64 与 table_csv 按下方裁决**不落信封契约**），全部 **IR 原生**——decode 统一返回 HubIrModel 信封（根 = MAP；二进制载荷 = RAW），encode 自校验信封，与 `document/` 同一契约（门禁 `tests/cases/data_ir_roundtrip.bs`）。**裁决豁免**：base64 是字节转换工具（transport transform，ssh/ws/smtp 直调，不是格式↔Hub 编解码器）；png 是图像域编解码（像素不进树，载荷不是树的载体）——两支均不落信封契约，理由记于此。
 - `image/`、`audio/`：媒体载荷编解码（同上豁免理据：媒体像素/采样不进树）。
 - `codec_registry.bs`：**休眠的发现层**（`Codec` 视图 + `codec_create()`/`codec_find()`，当前零调用者；`codec_encode` 是**桩**，直接回空指针）；文档管线的分派只走 `DocFormatOps`，不经此注册表。
 
@@ -394,7 +404,7 @@ let len: I32 = lo + hi * 256
 | 1 ～ 5 | L1 基础层 |
 | 10 ～ 21 | L2 结构层 |
 | 22 ～ 24 / 25 / 26 ～ 49 | L2：IR 用 22～24（HUB_IR_NODE / HUB_IR_ARENA / HUB_IR_MODEL），25 = HUB_INTMAP，26～49 仍为 IR 节点代数预留 |
-| 50 ～ 60 | L3 交互层 |
+| 50 ～ 61 | L3 交互层（61 = HUB_TIMER） |
 | 100 ～ 131 | L4 媒体 |
 | 200 ～ 230 | L4 文档 |
 | 300 ～ 304 | L4 字体（HUB_FONT / HUB_TTF / HUB_GLYPH / HUB_FONT_RENDER / HUB_CACHED_GLYPH） |
@@ -408,6 +418,7 @@ let len: I32 = lo + hi * 256
 | 1100 ～ 1130 | L6 编译器（HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC） |
 | 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器；1237～1240 A2UI 投影（UI_PAGE / UI_TEMPLATE / UI_FILL / UI_STREAM，**已落地**），见 `L6-app/agent/README.md`） |
 | 1300 ～ 1320 | L6 GUI 展示壳（1300 APP / 1301 WINDOW / 1302 FRAME / 1303 EVENTQ；1301 **已落地** `L6-app/gui/gui_window.bs`，余待落地，见 `L6-app/gui/README.md` §二） |
+| 1400 ～ 1405 | L4 可执行容器（1400 `HUB_BINARY` 根对象 / 1401 节 / 1402 段 / 1403 符号 / 1404 导入 / 1405 导出，`L4-domain/binary/hub_binary.bs` 全量落地；格式分派码 `HUB_BINFMT_*` 不占对象段位，Mach-O 一档**只识别不解析**，见 bug.md §288 与账本 `T-BIN-*`） |
 
 ---
 
@@ -448,3 +459,16 @@ let len: I32 = lo + hi * 256
 - 编译器三段表示与 Pass 挂载细节：见 `L6-app/compiler/`（宿主已落地，Pass 挂载为规划中）；
 - 三个子系统谁是主体、唯一接缝与扩展动作：见 `L6-app/README.md`；
 - ACP 消息逐条语义：见 `L6-app/agent/acp.bs`。
+--- 二进制类型段位（1400 段）——已在 core.bs §1400 区间注册
+
+| 常量 | 编号 | 对象 | 结构关联 |
+|------|------|------|----------|
+| HUB_BINARY | 1400 | HubBinary 根对象 | `hub_binary.bs` 全量 |
+| HUB_BIN_SECTION | 1401 | HubBinSection | `hub_binary.bs` 节结构 |
+| HUB_BIN_SEGMENT | 1402 | HubBinSegment | `hub_binary.bs` 段结构 |
+| HUB_BIN_SYMBOL | 1403 | HubBinSymbol | `hub_binary.bs` 符号结构 |
+| HUB_BIN_IMPORT | 1404 | HubBinImport | `hub_binary.bs` 导入结构 |
+| HUB_BIN_EXPORT | 1405 | HubBinExport | `hub_binary.bs` 导出结构 |
+
+这些常量已在 `core.bs` 中注册，并同步更新 `hub_type_is_valid` 与 `hub_type_name` 的 1400 段区间。参见 `L4-domain/binary/hub_binary.bs` 中的 `view HubBinary` 定义与 `hub_header_create` 初始化流程。
+

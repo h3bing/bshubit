@@ -17,7 +17,10 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/document/csv.bs')
-BAK = os.path.join(ROOT, 'tests/data/csv_inject_base.bs')
+# ★键名是 **BASE** 而不是早先那个三字缩写：`tests/inject_base_sync.sh` 按**键名**发现配对
+#   （`SRC`/`BASE`、`TARGET`/`BASE`、`GATE`/`GBASE`，含 2/3/4 后缀），名字不合规的那份基线
+#   整件**逃在同步网外** —— 它落后时这道门照样绿（bug.md §303 查出）。
+BASE = os.path.join(ROOT, 'tests/data/csv_inject_base.bs')
 
 INJS = [
     ("分隔符写死 44（解码侧）",
@@ -86,7 +89,7 @@ def run_one(name, src, a, b):
 def main():
     idx = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     total = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-    src = open(BAK).read()
+    src = open(BASE).read()
     tally = {'red': 0, 'green': 0, 'hang': 0, 'miss': 0}
     for i, (name, a, b) in enumerate(INJS):
         if i % total != idx:

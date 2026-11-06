@@ -6,7 +6,7 @@ T-IMG-03 反向注入：把 png.bs 的 Adam7 真解改坏，验证 tests/cases/p
 """
 import os, re, subprocess, sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/png.bs')
 BASE = os.path.join(ROOT, 'tests/data/png_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/png_interlace.bs')

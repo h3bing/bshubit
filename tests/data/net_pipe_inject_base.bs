@@ -13,6 +13,7 @@ import "core.bs"
 import "L1-base/hub_ptr.bs"
 import "L1-base/hub_header.bs"
 import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_fmt.bs"
 import "L3-interaction/hub_message.bs"
 import "L4-domain/network/hub_http.bs"
 import "L4-domain/network/hub_tls_con.bs"
@@ -59,8 +60,11 @@ view NetPipe:
     ctx:         Ptr @ 96         # 协议私有状态
     opts:        Ptr @ 104        # 连接参数（端口/密钥/TLS 选项）
     free_ctx_fn: fn(Ptr) -> Void @ 112         # 私有状态内存回收（close 后调用；空 = ctx 由协议层自管）
+    plan:        Ptr @ 120        # 阶段计划数组（NET_STAGE_* 的 U8 序列；0 = 无计划，走传统调用式）
+    plan_len:    I32 @ 128        # 计划长度（阶段个数；计划由调用方持有并保证存活期）
+    plan_cur:    I32 @ 132        # 驱动器游标（下一待执行下标；失败即停时停在故障段）
 
-const NET_PIPE_SIZE = 120
+const NET_PIPE_SIZE = 136
 
 # ----------------------------------------------------------------
 # 2.5 统一连接选项视图
@@ -237,6 +241,7 @@ const NET_ERR_NOT_CONNECTED = -4  # 发送/接收前未建立连接
 const NET_ERR_SEND        = -5    # 发送失败（含未实现：不再静默 0）
 const NET_ERR_RECV        = -6    # 接收失败（含未实现：不再静默 0）
 const NET_ERR_BIND        = -7    # 绑定无效阶段 / 注册表满
+const NET_ERR_STAGE       = -8    # 阶段计划无效（未设置 / 空计划 / 未知阶段号）
 
 # 绑定的阶段码（net_conn_bind 的 stage 判别，窄类型）
 const NET_STAGE_CONNECT: U8 = 1
@@ -257,6 +262,9 @@ fn net_conn_create(protocol: Ptr, opts: Ptr) -> NetPipe:
     p.state = NET_PIPE_NEW
     p.ctx = 0 as Ptr
     p.opts = opts
+    p.plan = 0 as Ptr
+    p.plan_len = 0
+    p.plan_cur = 0
     let row: Ptr = net_find_ops(protocol)
     when row != 0:
         let ops: NetProtocolOps = *(row as *NetProtocolOps)
@@ -339,6 +347,78 @@ fn net_conn_close(p: NetPipe):
 # 查询当前阶段状态
 fn net_conn_state(p: NetPipe) -> U8:
     return p.state
+
+# ----------------------------------------------------------------
+# 阶段计划驱动器（循环与复合的数据基础）
+# 计划 = NET_STAGE_* 的 U8 数组，由调用方持有；驱动器按下标逐段执行：
+#   · 只接受六种「可执行」阶段（connect/auth/handshake/send/recv/close）；
+#     FREE_CTX 仅供 net_conn_bind 覆写槽位，不是可执行阶段——资源回收
+#     已由 close 统一完成，写进计划一律判无效，不静默跳过；
+#   · 每段委托同名阶段入口函数（typed 直调、空槽 SKIP 语义不变）；
+#   · rc < 0（真错）即停，返回该段 rc，游标停在故障段（可修复后续跑）；
+#   · rc >= 0（OK/SKIP）继续下一段；全部走完返回 NET_ERR_OK，游标 = len；
+#   · 走完后再调 run 直接返回 NET_ERR_OK（幂等，不重放任何阶段）。
+# plan_set 先整体校验再提交：任一段非法即返回 NET_ERR_STAGE，且旧计划、
+# 旧游标原封不动（原子性，避免半提交后 run 跑到一半才发现坏段）。
+# 无计划（plan = 0 或 len <= 0）返回 NET_ERR_STAGE，不落兜底——
+# 传统调用式（net_conn_connect/auth/...）仍是零开销首选路径。
+# ----------------------------------------------------------------
+
+# 可执行阶段判定：FREE_CTX 等绑定专用/未知阶段号一律为 0
+fn net_plan_stage_ok(stage: U8) -> I32:
+    when stage == NET_STAGE_CONNECT || stage == NET_STAGE_AUTH || stage == NET_STAGE_HANDSHAKE || stage == NET_STAGE_SEND || stage == NET_STAGE_RECV || stage == NET_STAGE_CLOSE:
+        return 1
+    return 0
+
+fn net_conn_plan_set(p: NetPipe, plan: Ptr, n: I32) -> I32:
+    when plan == 0 as Ptr || n <= 0:
+        return NET_ERR_STAGE
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when net_plan_stage_ok(*(ptr_add(plan, i) as *U8)) == 0:
+            return NET_ERR_STAGE
+        i = i + 1
+    p.plan = plan
+    p.plan_len = n
+    p.plan_cur = 0
+    return NET_ERR_OK
+
+# 驱动一段：按阶段号分派到既有入口函数（复用其全部语义与错误码）
+fn net_plan_step(p: NetPipe, stage: U8, host: Ptr, port: I32, data: Ptr, frame: HubSlice, out: Ptr) -> I32:
+    when stage == NET_STAGE_CONNECT:
+        return net_conn_connect(p, host, port)
+    else when stage == NET_STAGE_AUTH:
+        return net_conn_auth(p, data)
+    else when stage == NET_STAGE_HANDSHAKE:
+        return net_conn_handshake(p, data)
+    else when stage == NET_STAGE_SEND:
+        return net_conn_send(p, frame)
+    else when stage == NET_STAGE_RECV:
+        return net_conn_recv(p, out)
+    else when stage == NET_STAGE_CLOSE:
+        net_conn_close(p)
+        return NET_ERR_OK
+    return NET_ERR_STAGE
+
+# 按计划驱动：host/port/data/frame/out 透传给对应阶段（无关阶段忽略）
+fn net_conn_run(p: NetPipe, host: Ptr, port: I32, data: Ptr, frame: HubSlice, out: Ptr) -> I32:
+    when p.plan == 0 as Ptr || p.plan_len <= 0:
+        return NET_ERR_STAGE
+    loop:
+        when p.plan_cur >= p.plan_len:
+            break
+        let st: U8 = *(ptr_add(p.plan, p.plan_cur) as *U8)
+        # 数组由调用方持有，set 之后仍可能被改坏：运行期再校验一次，
+        # 坏段停在原位、不推进游标（测试 D 证明可修复后续跑）。
+        when net_plan_stage_ok(st) == 0:
+            return NET_ERR_STAGE
+        let rc: I32 = net_plan_step(p, st, host, port, data, frame, out)
+        when rc < 0:
+            return rc
+        p.plan_cur = p.plan_cur + 1
+    return NET_ERR_OK
 
 # 覆写单连接阶段实现：impl_fn 为 NetProtocolOps 载体视图指针，
 # 按 stage 取载体对应 typed 字段真正写入连接槽位（typed fn→fn，无指针强转）
@@ -930,32 +1010,18 @@ fn net_redis_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
 # 唯一的落差，渲染规则写在这里，不另写一份 RESP 编码器。
 
 # I64 → 十进制，追加到 HubSlice
+# 直接复用 hub_fmt 的 MIN_I64 安全实现：先按 U64 取绝对值再逐位回写。
+# 旧写法 `x = -x` 在 v = MIN_I64 时溢出回绕，循环一次都不走，
+# 只剩负号（bug.md §233）。
 fn net_i64_str(s: HubSlice, v: I64) -> Void:
-    when v == 0:
-        slice_wbyte(s, 0x30)
-        return
-    let neg: I32 = 0
-    let x: I64 = v
-    when x < 0:
-        neg = 1
-        x = -x
     let buf: Ptr = hub_calloc(24, 1)
-    let n: I32 = 0
+    let n: I32 = fmt_write_int(buf, 24, v)
+    let i: I32 = 0
     loop:
-        when x <= 0:
+        when i >= n:
             break
-        let d: I32 = (x % 10) as I32
-        hub_ptr_write_u8(hub_ptr_add(buf, n), (48 + d) as U8)
-        n = n + 1
-        x = x / 10
-    when neg != 0:
-        slice_wbyte(s, 0x2D)
-    let i: I32 = n - 1
-    loop:
-        when i < 0:
-            break
-        slice_push(s, hub_ptr_add(buf, i))
-        i = i - 1
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(buf, i)) as I32)
+        i = i + 1
     hub_free(buf)
     return
 

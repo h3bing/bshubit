@@ -1,0 +1,601 @@
+# ================================================================
+# @title: zip_roundtrip 门禁 — ZIP 归档（HubZip 内存模型 ↔ .zip 字节流）
+# @layer: tests
+# @category: test
+# @description: 四段判据，裁判全部在 BS 之外：
+#   A. **decode 夹具比对**：tests/data/zip/ 的入库夹具（python zipfile
+#      亲手写，make_zip_fixtures.py 重建）经 hub_zip_parse 解出，按条目
+#      字段（size/method/is_dir）与解压后内容（.raw）逐字节比对——
+#      覆盖 stored / deflate / 目录 / 空 / Unicode 名。
+#   B. **encode 外部裁判**：BS 自己组装的 HubZip（含 deflated 条目）
+#      → hub_zip_encode → /tmp/bs_zip_gate/bs_*.zip → python zipfile 读回
+#      逐字节比对原始内容。自产自销两端同错不可上闸（同一套 deflate 编码
+#      走 L1-base/hub_deflate_enc.bs，编码器已由 gzip 门禁外部钉死）。
+#      裁判脚本入库在 **tests/tools/zip_ref_check.py**（含 zipfile.testzip 的
+#      CRC 复验）；此前它只是一份 /tmp 里的手搓件 ⇒ 换机器即红且红因查不到。
+#      跑前先 `rm -rf` 工作目录：留着上一轮的产物，「本轮没产出」会伪装成
+#      「本轮产出对」。
+#   C. **闭环**：encode 出来的 .zip 再交给 hub_zip_parse，逐条目钉
+#      方法号/原始长度并把内容比回夹具 .raw。B 段只证明 python 读得回，
+#      **不**证明 BS 自己读得回自己写的件 —— parse 与 encode 是两条独立路径，
+#      方法号 1↔8 那一类缺陷正是只坏在其中一条上。
+#   D. **篡改必被拒，且报对是哪一类**：EOCD 签名 / 截断 / 加密标志 / 方法号 /
+#      stored 载荷字节（只 CRC 挡得住）/ deflate 流首字节（载荷层先挡）/ CRC /
+#      ZIP64 哨兵 —— 每条都是从合法件上**改动一个真字段**，必须**拒**（返回空模型）
+#      而非硬解出垃圾（§95.4：静默错误比崩溃坏），并且 `z.last_error` 必须等于
+#      「改了哪个字段」对应的那一档。
+#      口径变化（2026-10-30，T-CMP-ZIPERR）：这里**从「只判拒了」升级为「判哪一种」**。
+#      升级的当场就量出一格名实不符：旧 rej_crc 夹具翻的是 deflate 流首字节，
+#      被载荷层先挡下而**永远走不到 CRC** —— CRC 那一档此前没有任何夹具产生
+#      （bug.md §279）。
+#   E. **编码侧的原因码**：把 HubZip 摆成八种「不该成功」的形状，逐格钉它读出的
+#      种类（ARG/CAP/METHOD/NAME/RANGE/LIMIT/MISMATCH），外加两张载荷码→容器码
+#      的翻译表整张进金标。改前这些出口一律折成 CAP 或 DATA —— 不漏码但谎报种类。
+#      E 段顺手量出一条契约并钉在案体里：deflated 条目的 out_cap 要按**最坏上界**
+#      给（实测 mixed.zip 实产出 576 而最小可用 cap=2079），stored 才是「精确长度就够」
+#      （store.zip 的 126）——「先量长度再开精确缓冲」这条路含 deflated 就会拿到 CAP。
+#
+#   判据是**逐字节相等**与**字段逐一钉死**，不是「返回了正数」。
+#
+# @related: L4-domain/compression/hub_zip.bs、L1-base/hub_deflate_enc.bs、L1-base/hub_crc32.bs、tests/tools/make_zip_fixtures.py、tests/tools/zip_ref_check.py
+# @ai_keywords: 测试, zip, archive, deflate, 压缩, 解压, crc32, 外部裁判, 逐字节比对
+# @usage: bash tests/run.sh zip_roundtrip
+# @complexity: medium
+#
+# 平台边界：数据文件在 tests/data/zip/，由 make_zip_fixtures.py 生成
+# 入库（zip 的字节流随 deflated 实现/版本变化，门禁要能离线复现）。
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/compression/hub_zip.bs"
+import "L1-base/hub_deflate.bs"
+import "L1-base/hub_deflate_enc.bs"
+
+const DATA = "./tests/data/zip"
+const TMP = "/tmp/bs_zip_gate"
+const REFDIR = "/tmp/bs_zip_gate/ref_out"
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n < 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    when buf == 0:
+        return 0 as Ptr
+    let f: Ptr = hub_fopen(path as Ptr, "rb" as Ptr)
+    when f == 0:
+        ptr_free(buf)
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got as I32)
+    ptr_write_u8(hub_ptr_add(buf, got), 0 as U8)
+    return buf
+
+fn bytes_diff(a: Ptr, b: Ptr, n: I32) -> I32:
+    let d: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(hub_ptr_add(a, i)) != ptr_read_u8(hub_ptr_add(b, i)):
+            d = d + 1
+        i = i + 1
+    return d
+
+fn dec_fixture(label: Ptr, zpath: Ptr, rpath: Ptr, ename: Ptr, exp_size: I32, exp_method: I32, exp_dir: Bool, out: Ptr, bad: I32) -> I32:
+    let zlc: Ptr = ptr_calloc(4, 1)
+    let g: Ptr = slurp(zpath, zlc)
+    let bad2: I32 = bad
+    when g == 0:
+        hub_println(hub_format("! %s 读不到 zip" as Ptr, label))
+        ptr_free(zlc)
+        return 1
+    let glen: I32 = ptr_read_i32(zlc)
+    let z: HubZip = hub_zip_parse(g, glen)
+    when z.data.data == 0:
+        hub_println(hub_format("! %s 解析失败 code=%d" as Ptr, label, z.last_error))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    # ★成功的一侧也要钉：data.data 非空却留着原因码 = 「两个态没分家」，
+    #   正是 D 段那条判据的反面（只判失败会漏掉「成功路径把上一次的码带过来」）。
+    when z.last_error != 0:
+        hub_println(hub_format("! %s 解析成功却带原因码 last_error=%d" as Ptr, label, z.last_error))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    when hub_zip_count(z) < 1:
+        hub_println(hub_format("! %s 条目数 %d" as Ptr, label, hub_zip_count(z)))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    let e: Ptr = hub_zip_find(z, ename)
+    when e == 0:
+        hub_println(hub_format("! %s 条目未命中" as Ptr, label))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    let esize: U64 = ptr_read_u64(ptr_add(e, 40))
+    let m: I32 = ptr_read_u8(ptr_add(e, 68)) as I32
+    let d: I32 = ptr_read_u8(ptr_add(e, 69)) as I32
+    when esize as I32 != exp_size || m != exp_method || d != exp_dir:
+        hub_println(hub_format("! %s 元信息 size=%d method=%d dir=%d" as Ptr, label, esize as I32, m, d))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    let got: I32 = hub_zip_entry_data(z, e, out, exp_size)
+    when got != exp_size:
+        hub_println(hub_format("! %s 内容 rc=%d" as Ptr, label, got))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    let rlc: Ptr = ptr_calloc(4, 1)
+    let raw: Ptr = slurp(rpath, rlc)
+    when raw == 0:
+        hub_println(hub_format("! %s raw 读不到" as Ptr, label))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        ptr_free(rlc)
+        return 1
+    let rlen: I32 = ptr_read_i32(rlc)
+    let diff: I32 = 0
+    when rlen == exp_size:
+        diff = bytes_diff(out, raw, rlen)
+    when rlen != exp_size || diff != 0:
+        hub_println(hub_format("! %s raw 期望 %d 实际 %d diff %d" as Ptr, label, exp_size, rlen, diff))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        ptr_free(rlc)
+        ptr_free(raw)
+        return 1
+    hub_zip_free(z)
+    ptr_free(g)
+    ptr_free(zlc)
+    ptr_free(rlc)
+    ptr_free(raw)
+    when bad2 == 0:
+        hub_println(hub_format("  %-10s ok 条目=%s size=%d" as Ptr, label, ename, got))
+    return bad2
+
+fn dec_empty(label: Ptr, zpath: Ptr) -> I32:
+    let zlc: Ptr = ptr_calloc(4, 1)
+    let g: Ptr = slurp(zpath, zlc)
+    when g == 0:
+        hub_println(hub_format("! %s 读不到" as Ptr, label))
+        ptr_free(zlc)
+        return 1
+    let glen: I32 = ptr_read_i32(zlc)
+    let z: HubZip = hub_zip_parse(g, glen)
+    when z.data.data == 0:
+        hub_println(hub_format("! %s 解析失败 code=%d" as Ptr, label, z.last_error))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    # ★成功的一侧也要钉：data.data 非空却留着原因码 = 「两个态没分家」，
+    #   正是 D 段那条判据的反面（只判失败会漏掉「成功路径把上一次的码带过来」）。
+    when z.last_error != 0:
+        hub_println(hub_format("! %s 解析成功却带原因码 last_error=%d" as Ptr, label, z.last_error))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    let cnt: I32 = hub_zip_count(z)
+    when cnt != 0:
+        hub_println(hub_format("! %s 条目数 %d 期望 0" as Ptr, label, cnt))
+        hub_zip_free(z)
+        ptr_free(g)
+        ptr_free(zlc)
+        return 1
+    hub_zip_free(z)
+    ptr_free(g)
+    ptr_free(zlc)
+    hub_println(hub_format("  %-10s ok 空归档" as Ptr, label))
+    return 0
+
+# 拒档：不但要「拒」，还要**报对是哪一类**。2026-10-30 之前这里只能判
+# 「空模型」（parse 的失败通道只有形状没有种类），于是夹具 rej_crc 翻的是
+# deflate 流首字节、被载荷层先挡下而**永远走不到 CRC** 这一格，名与实对不上
+# 也没有任何地方能读出来。接上 z.last_error 后当场量到（bug.md §279）。
+# ★期望码按**夹具改了哪个字段**写死，不按实测输出抄 —— 实测与期望不符就是红，
+#   而不是把当轮读数裱进金标。
+fn expect_reject(label: Ptr, zpath: Ptr, expect: I32) -> I32:
+    let zlc: Ptr = ptr_calloc(4, 1)
+    let g: Ptr = slurp(zpath, zlc)
+    let bad: I32 = 0
+    when g == 0:
+        hub_println(hub_format("! %s 读不到" as Ptr, label))
+        ptr_free(zlc)
+        return 1
+    let glen: I32 = ptr_read_i32(zlc)
+    let z: HubZip = hub_zip_parse(g, glen)
+    let code: I32 = z.last_error
+    when z.data.data != 0:
+        hub_println(hub_format("! %s 应拒未拒（被硬解出）" as Ptr, label))
+        bad = 1
+    when code != expect:
+        hub_println(hub_format("! %s 拒了但码不对：得 %d 期望 %d" as Ptr, label, code, expect))
+        bad = bad + 1
+    when code == 0:
+        hub_println(hub_format("! %s 失败却没留原因（last_error=0 是谎话）" as Ptr, label))
+        bad = bad + 1
+    hub_zip_free(z)
+    ptr_free(g)
+    ptr_free(zlc)
+    when bad == 0:
+        hub_println(hub_format("  %-12s ok 拒于 code=%d" as Ptr, label, code))
+    return bad
+
+# 编码侧一格：把 HubZip 摆成某种「不该成功」的形状，钉它读出的**种类**。
+# ★期望值是按「哪一条 guard 该先命中」写死的，不是把当轮 rc 裱进金标。
+fn enc_case(label: Ptr, z: HubZip, out: Ptr, cap: I32, expect: I32, bad: I32) -> I32:
+    let rc: I32 = hub_zip_encode(z, out, cap)
+    when rc != expect:
+        hub_println(hub_format("! %s encode rc=%d 期望 %d" as Ptr, label, rc, expect))
+        return bad + 1
+    hub_println(hub_format("  %-13s ok encode=%d" as Ptr, label, rc))
+    return bad
+
+# 读 python 裁判产物 <ref_out>/<i> 与期望内容比对
+# 返回累计的失败数；长度与内容分开钉死（「长度对内容错」也要红），
+# 且**每一处不符都要打印** —— 只加 bad 不留一行输出，红的就是查不动的
+# （§95.4 同一口径：静默失败比崩溃坏；B2 曾经就是这么一条哑支）。
+fn ref_cmp(i: I32, label: Ptr, content: Ptr, exp_len: I32, bad: I32) -> I32:
+    let rl: Ptr = ptr_calloc(4, 1)
+    let p: Ptr = hub_format("%s/%d" as Ptr, REFDIR, i) as Ptr
+    let b: Ptr = slurp(p, rl)
+    let bad2: I32 = bad
+    when b == 0:
+        hub_println(hub_format("! %s 裁判产物 #%d 读不到" as Ptr, label, i))
+        bad2 = bad2 + 1
+    else:
+        when ptr_read_i32(rl) != exp_len:
+            hub_println(hub_format("! %s 裁判长度 %d 期望 %d" as Ptr, label, ptr_read_i32(rl), exp_len))
+            bad2 = bad2 + 1
+        else:
+            when exp_len > 0:
+                let d: I32 = bytes_diff(b, content, exp_len)
+                when d != 0:
+                    hub_println(hub_format("! %s 裁判内容差 %d 字节" as Ptr, label, d))
+                    bad2 = bad2 + 1
+            when bad2 == bad:
+                hub_println(hub_format("  %-10s ok 裁判逐字节 len=%d" as Ptr, label, exp_len))
+    ptr_free(rl)
+    ptr_free(b)
+    return bad2
+
+# 闭环单条目：在 BS 自己 encode 出的 HubZip 里检索 ename，
+# 钉死「方法号 + 原始长度」两个字段，再把内容取出来与夹具 .raw 逐字节比。
+# 判据是字段逐一相等，不是「find 返回了非空」。
+fn loop_entry(z: HubZip, ename: Ptr, rpath: Ptr, exp_method: I32, out: Ptr, bad: I32) -> I32:
+    let rlc: Ptr = ptr_calloc(4, 1)
+    let raw: Ptr = slurp(rpath, rlc)
+    let bad2: I32 = bad
+    when raw == 0:
+        hub_println(hub_format("! 闭环 %s 夹具读不到" as Ptr, ename))
+        ptr_free(rlc)
+        return bad2 + 1
+    let rlen: I32 = ptr_read_i32(rlc)
+    let e: Ptr = hub_zip_find(z, ename)
+    when e == 0:
+        hub_println(hub_format("! 闭环 %s 条目未命中" as Ptr, ename))
+        bad2 = bad2 + 1
+    else:
+        let m: I32 = ptr_read_u8(ptr_add(e, 68)) as I32
+        let esize: I32 = ptr_read_u64(ptr_add(e, 40)) as I32
+        when m != exp_method || esize != rlen:
+            hub_println(hub_format("! 闭环 %s method=%d size=%d 期望 %d/%d" as Ptr, ename, m, esize, exp_method, rlen))
+            bad2 = bad2 + 1
+        else:
+            let got: I32 = hub_zip_entry_data(z, e, out, rlen)
+            let d: I32 = bytes_diff(out, raw, rlen)
+            when got != rlen || d != 0:
+                hub_println(hub_format("! 闭环 %s rc=%d 长度=%d 差=%d" as Ptr, ename, got, rlen, d))
+                bad2 = bad2 + 1
+            else:
+                hub_println(hub_format("  %-10s ok 闭环往返 len=%d" as Ptr, ename, rlen))
+    ptr_free(rlc)
+    ptr_free(raw)
+    return bad2
+
+# C 段：BS 写出的 .zip（B2 的 bs_multi.zip，两条目均 deflated）再交给
+# hub_zip_parse。外部裁判（B 段）只证明「python 能读 BS 的产物」，**不**证明
+# 「BS 自己读得回自己的产物」——parse 与 encode 是两条独立路径，
+# 方法号 1↔8 那一类缺陷正是只坏在其中一条上（写侧照 python 抄、读侧自执一套）。
+fn zip_loop(data_dir: Ptr, tmp: Ptr, out: Ptr, bad: I32) -> I32:
+    let zlc: Ptr = ptr_calloc(4, 1)
+    let g: Ptr = slurp(hub_format("%s/bs_multi.zip" as Ptr, tmp) as Ptr, zlc)
+    let bad2: I32 = bad
+    when g == 0:
+        hub_println("! 闭环 bs_multi.zip 读不到（B2 未落盘）" as Ptr)
+        ptr_free(zlc)
+        return bad2 + 1
+    let z: HubZip = hub_zip_parse(g, ptr_read_i32(zlc))
+    when z.data.data == 0:
+        hub_println(hub_format("! 闭环解析失败 rc=%d" as Ptr, z.entry_count))
+        bad2 = bad2 + 1
+    else:
+        when hub_zip_count(z) != 2:
+            hub_println(hub_format("! 闭环条目数 %d 期望 2" as Ptr, hub_zip_count(z)))
+            bad2 = bad2 + 1
+        else:
+            bad2 = loop_entry(z, "text.txt" as Ptr, hub_format("%s/mixed.zip.0.raw" as Ptr, data_dir) as Ptr, (HUB_ZIP_DEFLATE as I32), out, bad2)
+            bad2 = loop_entry(z, "dir/nested.txt" as Ptr, hub_format("%s/mixed.zip.3.raw" as Ptr, data_dir) as Ptr, (HUB_ZIP_DEFLATE as I32), out, bad2)
+    hub_zip_free(z)
+    ptr_free(g)
+    ptr_free(zlc)
+    return bad2
+
+fn main() -> I32:
+    let bad: I32 = 0
+    # 先清空工作目录：留着上一轮的 bs_*.zip，B2 写失败时 C 段仍会读到**旧件**
+    # 而判绿 —— 「本轮没产出」和「本轮产出对」必须是两回事。
+    proc_run(hub_format("rm -rf %s" as Ptr, TMP) as Ptr)
+    proc_run(hub_format("mkdir -p %s" as Ptr, TMP) as Ptr)
+    proc_run(hub_format("mkdir -p %s" as Ptr, REFDIR) as Ptr)
+    let zbuf: Ptr = ptr_calloc(4096 as U64, 1)
+    hub_println("== A. decode 夹具（python zipfile 产出） ==" as Ptr)
+    bad = dec_fixture("store" as Ptr, hub_format("%s/store.zip" as Ptr, DATA) as Ptr, hub_format("%s/store.zip.0.raw" as Ptr, DATA) as Ptr, "hello.txt" as Ptr, 10, (HUB_ZIP_STORE as I32), false, zbuf, 0)
+    bad = bad + dec_fixture("mixed0" as Ptr, hub_format("%s/mixed.zip" as Ptr, DATA) as Ptr, hub_format("%s/mixed.zip.0.raw" as Ptr, DATA) as Ptr, "text.txt" as Ptr, 1800, (HUB_ZIP_DEFLATE as I32), false, zbuf, bad)
+    bad = bad + dec_fixture("mixed1" as Ptr, hub_format("%s/mixed.zip" as Ptr, DATA) as Ptr, hub_format("%s/mixed.zip.1.raw" as Ptr, DATA) as Ptr, "empty.bin" as Ptr, 0, (HUB_ZIP_STORE as I32), false, zbuf, bad)
+    bad = bad + dec_fixture("mixed2" as Ptr, hub_format("%s/mixed.zip" as Ptr, DATA) as Ptr, hub_format("%s/mixed.zip.2.raw" as Ptr, DATA) as Ptr, "dir/" as Ptr, 0, (HUB_ZIP_STORE as I32), true, zbuf, bad)
+    bad = bad + dec_fixture("mixed3" as Ptr, hub_format("%s/mixed.zip" as Ptr, DATA) as Ptr, hub_format("%s/mixed.zip.3.raw" as Ptr, DATA) as Ptr, "dir/nested.txt" as Ptr, 7, (HUB_ZIP_DEFLATE as I32), false, zbuf, bad)
+    bad = bad + dec_fixture("mixed4" as Ptr, hub_format("%s/mixed.zip" as Ptr, DATA) as Ptr, hub_format("%s/mixed.zip.4.raw" as Ptr, DATA) as Ptr, "utf8/空.txt" as Ptr, 8, (HUB_ZIP_DEFLATE as I32), false, zbuf, bad)
+    bad = bad + dec_fixture("multi0" as Ptr, hub_format("%s/multi.zip" as Ptr, DATA) as Ptr, hub_format("%s/multi.zip.0.raw" as Ptr, DATA) as Ptr, "a.txt" as Ptr, 1000, (HUB_ZIP_STORE as I32), false, zbuf, bad)
+    bad = bad + dec_fixture("multi1" as Ptr, hub_format("%s/multi.zip" as Ptr, DATA) as Ptr, hub_format("%s/multi.zip.1.raw" as Ptr, DATA) as Ptr, "b.txt" as Ptr, 1000, (HUB_ZIP_DEFLATE as I32), false, zbuf, bad)
+    bad = bad + dec_fixture("multi2" as Ptr, hub_format("%s/multi.zip" as Ptr, DATA) as Ptr, hub_format("%s/multi.zip.2.raw" as Ptr, DATA) as Ptr, "rand.bin" as Ptr, 4096, (HUB_ZIP_DEFLATE as I32), false, zbuf, bad)
+    bad = bad + dec_empty("empty" as Ptr, hub_format("%s/empty.zip" as Ptr, DATA) as Ptr)
+    hub_println("== B. encode → python zipfile 外部裁判 ==" as Ptr)
+    # B1: hello.txt stored → /tmp/bs_zip_gate/bs_hello.zip
+    let ch: Ptr = ptr_calloc(16 as U64, 1)
+    ptr_write_u8(hub_ptr_add(ch, 0), 104 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 1), 101 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 2), 108 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 3), 108 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 4), 111 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 5), 32 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 6), 122 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 7), 105 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 8), 112 as U8)
+    ptr_write_u8(hub_ptr_add(ch, 9), 10 as U8)
+    let zh: HubZip = hub_zip_create(512)
+    hub_zip_add(zh, "hello.txt" as Ptr, ch, 10 as U64, (HUB_ZIP_STORE as U8), false)
+    let out1: Ptr = ptr_calloc(4096 as U64, 1)
+    let zlen1: I32 = hub_zip_encode(zh, out1, 4096)
+    when zlen1 <= 0:
+        hub_println(hub_format("! encode hello rc=%d" as Ptr, zlen1))
+        bad = bad + 1
+    else:
+        hub_println(hub_format("  encode hello len=%d" as Ptr, zlen1))
+        let bf1: Ptr = hub_fopen(hub_format("%s/bs_hello.zip" as Ptr, TMP) as Ptr, "wb" as Ptr)
+        when bf1 == 0:
+            hub_println("! bs_hello.zip 落盘失败" as Ptr)
+            bad = bad + 1
+        else:
+            hub_fwrite(out1, 1, zlen1 as U64, bf1)
+            hub_fclose(bf1)
+            let r1: I32 = proc_run(hub_format("python3 tests/tools/zip_ref_check.py '%s/bs_hello.zip' %s %d" as Ptr, TMP, REFDIR, 1) as Ptr)
+            when r1 != 0:
+                hub_println(hub_format("! python ref hello rc=%d" as Ptr, r1))
+                bad = bad + 1
+            else:
+                bad = ref_cmp(0, "b1_store" as Ptr, ch, 10, bad)
+    hub_zip_free(zh)
+    ptr_free(out1)
+    ptr_free(ch)
+    # B2: BS 自组的 deflated 归档（两条目）→ python zipfile 读回逐字节比对
+    let tlc: Ptr = ptr_calloc(4, 1)
+    let tg: Ptr = slurp(hub_format("%s/mixed.zip.0.raw" as Ptr, DATA) as Ptr, tlc)
+    let tlen: I32 = ptr_read_i32(tlc)
+    let nlc: Ptr = ptr_calloc(4, 1)
+    let ng: Ptr = slurp(hub_format("%s/mixed.zip.3.raw" as Ptr, DATA) as Ptr, nlc)
+    let nlen: I32 = ptr_read_i32(nlc)
+    when tg == 0 || ng == 0:
+        hub_println("! B2 夹具读不到" as Ptr)
+        bad = bad + 1
+    let zm: HubZip = hub_zip_create(1024)
+    hub_zip_add(zm, "text.txt" as Ptr, tg, tlen as U64, (HUB_ZIP_DEFLATE as U8), false)
+    hub_zip_add(zm, "dir/nested.txt" as Ptr, ng, nlen as U64, (HUB_ZIP_DEFLATE as U8), false)
+    let outm: Ptr = ptr_calloc(8192 as U64, 1)
+    let zlenm: I32 = hub_zip_encode(zm, outm, 8192)
+    when zlenm <= 0:
+        hub_println(hub_format("! encode multi rc=%d" as Ptr, zlenm))
+        bad = bad + 1
+    else:
+        hub_println(hub_format("  encode multi len=%d" as Ptr, zlenm))
+        let bfm: Ptr = hub_fopen(hub_format("%s/bs_multi.zip" as Ptr, TMP) as Ptr, "wb" as Ptr)
+        when bfm == 0:
+            hub_println("! bs_multi.zip 落盘失败" as Ptr)
+            bad = bad + 1
+        else:
+            hub_fwrite(outm, 1, zlenm as U64, bfm)
+            hub_fclose(bfm)
+            let rm2: I32 = proc_run(hub_format("python3 tests/tools/zip_ref_check.py '%s/bs_multi.zip' %s %d" as Ptr, TMP, REFDIR, 2) as Ptr)
+            when rm2 != 0:
+                hub_println(hub_format("! python ref multi rc=%d" as Ptr, rm2))
+                bad = bad + 1
+            else:
+                bad = ref_cmp(0, "b2_text" as Ptr, tg, tlen, bad)
+                bad = ref_cmp(1, "b2_nest" as Ptr, ng, nlen, bad)
+    hub_zip_free(zm)
+    ptr_free(outm)
+    ptr_free(tlc)
+    ptr_free(tg)
+    ptr_free(nlc)
+    ptr_free(ng)
+
+    hub_println("== C. 闭环：encode 的 .zip 再交给 hub_zip_parse ==" as Ptr)
+    bad = zip_loop(DATA as Ptr, TMP as Ptr, zbuf, bad)
+
+    hub_println("== D. 拒档必报错：拒 + 报对是哪一类 ==" as Ptr)
+    # 期望码来自「夹具改了哪个字段」（make_zip_fixtures.py 的 make_rejects），
+    # 逐条写明，不留「反正拒了都行」这种弱判据。
+    bad = bad + expect_reject("rej_eocd" as Ptr, hub_format("%s/rej_eocd.zip" as Ptr, DATA) as Ptr, (HUB_ZIP_ERR_SIG as I32))
+    bad = bad + expect_reject("rej_trunc" as Ptr, hub_format("%s/rej_trunc.zip" as Ptr, DATA) as Ptr, (HUB_ZIP_ERR_SIG as I32))
+    bad = bad + expect_reject("rej_encrypted" as Ptr, hub_format("%s/rej_encrypted.zip" as Ptr, DATA) as Ptr, (HUB_ZIP_ERR_ENCRYPT as I32))
+    bad = bad + expect_reject("rej_method" as Ptr, hub_format("%s/rej_method.zip" as Ptr, DATA) as Ptr, (HUB_ZIP_ERR_METHOD as I32))
+    bad = bad + expect_reject("rej_crc" as Ptr, hub_format("%s/rej_crc.zip" as Ptr, DATA) as Ptr, (HUB_ZIP_ERR_CRC as I32))
+    bad = bad + expect_reject("rej_payload" as Ptr, hub_format("%s/rej_payload.zip" as Ptr, DATA) as Ptr, (HUB_ZIP_ERR_DATA as I32))
+    bad = bad + expect_reject("rej_zip64" as Ptr, hub_format("%s/rej_zip64.zip" as Ptr, DATA) as Ptr, (HUB_ZIP_ERR_ZIP64 as I32))
+    # ================================================================
+    # E. 编码侧的原因码（T-CMP-ZIPERR 的另一半）。
+    #    改前 hub_zip_encode 把 hub_deflate_fixed 的任何负值一律折成 CAP，
+    #    结构类 guard 又全落 DATA —— 不漏码，但**谎报种类**，而调用方对
+    #    「容量不足 / 方法号不认识 / 名字是空指针 / 声明互相矛盾」的处置各不相同。
+    #    夹具取 store.zip 的解析结果：它是**外部写手产出**的合法件，
+    #    在它上面改字段比「BS 自组再自解」更接近真实调用方拿到的形状。
+    # ================================================================
+    hub_println("== E. 编码侧原因码：种类不许折格 ==" as Ptr)
+    let elc: Ptr = ptr_calloc(4, 1)
+    let eg: Ptr = slurp(hub_format("%s/store.zip" as Ptr, DATA) as Ptr, elc)
+    when eg == 0:
+        hub_println("! E 段夹具读不到" as Ptr)
+        bad = bad + 1
+    let zc: HubZip = hub_zip_parse(eg, ptr_read_i32(elc))
+    let ob: Ptr = ptr_calloc(4096 as U64, 1)
+    let e0: Ptr = zc.entries
+    when e0 == 0:
+        hub_println("! E 段：store.zip 没解析出条目链" as Ptr)
+        bad = bad + 1
+    let full: I32 = hub_zip_encode(zc, ob, 4096)
+    when full <= 0:
+        hub_println(hub_format("! E 段基线 encode 失败 rc=%d" as Ptr, full))
+        bad = bad + 1
+    else:
+        hub_println(hub_format("  base          ok full=%d" as Ptr, full))
+    bad = enc_case("arg_nullout", zc, 0 as Ptr, 4096, (HUB_ZIP_ERR_ARG as I32), bad)
+    bad = enc_case("arg_zerocap", zc, ob, 0, (HUB_ZIP_ERR_ARG as I32), bad)
+    # 容量档走**整长度边界**：差一字节必须 CAP，正好必须写得下（同 gzip ⑨ 的形状）
+    bad = enc_case("cap_minus1", zc, ob, full - 1, (HUB_ZIP_ERR_CAP as I32), bad)
+    bad = enc_case("cap_exact", zc, ob, full, full, bad)
+    # 逐字段摆坏，每格钉它自己的码（改完复位，否则下一格读到的不是它声称的那件事）
+    ptr_write_u8(ptr_add(e0, 68), 12 as U8)
+    bad = enc_case("method12", zc, ob, 4096, (HUB_ZIP_ERR_METHOD as I32), bad)
+    ptr_write_u8(ptr_add(e0, 68), 0 as U8)
+    let keep_name: Ptr = ptr_read_ptr(ptr_add(e0, 32))
+    ptr_write_ptr(ptr_add(e0, 32), 0 as Ptr)
+    bad = enc_case("name_null", zc, ob, 4096, (HUB_ZIP_ERR_NAME as I32), bad)
+    ptr_write_ptr(ptr_add(e0, 32), keep_name)
+    ptr_write_u64(ptr_add(e0, 40), (zc.data.len as U64) + 1)
+    bad = enc_case("size_over", zc, ob, 4096, (HUB_ZIP_ERR_RANGE as I32), bad)
+    ptr_write_u64(ptr_add(e0, 40), (HUB_ZIP_MAX_TOTAL as U64) + 1)
+    bad = enc_case("size_huge", zc, ob, 4096, (HUB_ZIP_ERR_LIMIT as I32), bad)
+    ptr_write_u64(ptr_add(e0, 40), 10 as U64)
+    ptr_write_u64(ptr_add(e0, 56), (zc.data.len as U64) + 5)
+    bad = enc_case("off_over", zc, ob, 4096, (HUB_ZIP_ERR_RANGE as I32), bad)
+    ptr_write_u64(ptr_add(e0, 56), 0 as U64)
+    zc.entry_count = zc.entry_count + 1
+    bad = enc_case("cnt_over", zc, ob, 4096, (HUB_ZIP_ERR_MISMATCH as I32), bad)
+    zc.entry_count = zc.entry_count - 1
+    # ★deflate 分支也要有位置：上面全部用 store.zip（方法号 0），而 `method == 8`
+    #   那一路的容量预筛（out_cap - hdr < bound）此前**一支没被跑到** ——
+    #   注入「把调用点负值一律折成 CAP」之所以测不出红，一半原因在这里
+    #   （另一半是下面那行写明的可达性）。取 mixed.zip 的 deflated 条目重走三格。
+    let mlc: Ptr = ptr_calloc(4, 1)
+    let mg: Ptr = slurp(hub_format("%s/mixed.zip" as Ptr, DATA) as Ptr, mlc)
+    when mg == 0:
+        hub_println("! E 段 deflated 夹具读不到" as Ptr)
+        bad = bad + 1
+    let zd: HubZip = hub_zip_parse(mg, ptr_read_i32(mlc))
+    let ob2: Ptr = ptr_calloc(8192 as U64, 1)
+    let full2: I32 = hub_zip_encode(zd, ob2, 8192)
+    when full2 <= 0:
+        hub_println(hub_format("! E 段 deflated 基线 rc=%d" as Ptr, full2))
+        bad = bad + 1
+    else:
+        hub_println(hub_format("  defl_base     ok full=%d（条目 0 方法号=8）" as Ptr, full2))
+    bad = enc_case("defl_cap-1", zd, ob2, full2 - 1, (HUB_ZIP_ERR_CAP as I32), bad)
+    # ★deflated 条目的 out_cap 契约与 stored **不一样**：cap 正好等于实际产出
+    #   （576）仍报 CAP —— 预筛按 `usize + usize/8 + 16` 的**最坏上界**开，
+    #   而实产出的 576 远小于上界。上面 `cap_exact` 那一格（stored，126 就够）
+    #   恰好是不对称的另一半。调用方若按 stored 的经验「先量长度再开精确缓冲」
+    #   会栽在 deflated 上，所以这条差异必须由门禁说出来、而不是靠读代码发现。
+    #   这里**搜出**最小可用 cap（不硬写魔法数），并钉它两侧：mc-1 必 CAP、mc 必成功。
+    let mc: I32 = full2
+    loop:
+        when mc - full2 > 4096:
+            break
+        when hub_zip_encode(zd, ob2, mc) >= 0:
+            break
+        mc = mc + 1
+    when mc - full2 > 4096:
+        hub_println("! deflated 连 full+4096 的 cap 都编不出来（预筛算错了）" as Ptr)
+        bad = bad + 1
+    else:
+        hub_println(hub_format("  defl_mincap   ok cap=%d 而实产出=%d ⇒ 差 %d（按上界开，不是按实产出）" as Ptr,
+                    mc, full2, mc - full2) as Ptr)
+        # ★第二道判据：搜索会把「最小可用 cap」**自我适配**地重新量出来，所以单靠
+        #   它抓不到「预筛式子被改宽一格」（实测注入 `bound + 1`：案体绿、只有金标红
+        #   —— §278 那条「两道判据缺一不可」在这里原地复现）。这里按上界**硬算**一个
+        #   期望值：绑定的是 mixed.zip 条目 0（本地头 30 + 名长 8 + 上界 1800+1800/8+16），
+        #   其余条目在它之前已写完、但 hdr 更靠后而各自上界更小，不构成绑定约束。
+        let want: I32 = 30 + 8 + (1800 + 1800 / 8 + 16)
+        when mc != want:
+            hub_println(hub_format("! deflated 最小 cap 与上界式子对不上：得 %d 按式子算应 %d" as Ptr, mc, want))
+            bad = bad + 1
+        bad = enc_case("defl_at_min", zd, ob2, mc, full2, bad)
+        bad = enc_case("defl_min_m1", zd, ob2, mc - 1, (HUB_ZIP_ERR_CAP as I32), bad)
+    hub_zip_free(zd)
+    ptr_free(mg)
+    ptr_free(mlc)
+    ptr_free(ob2)
+    # 两张翻译表整张进金标（口径同 gzip_roundtrip D 段）：判**每一行的值**，
+    # 不只判值域 —— 值域内错一格是测不出来的（§278 注入② 就是这么量到的）。
+    hub_println(hub_format("  infl: -1->%d -2->%d -3->%d -4->%d -5->%d 未知->%d" as Ptr,
+        zip_map_infl(-1), zip_map_infl(-2), zip_map_infl(-3),
+        zip_map_infl(-4), zip_map_infl(-5), zip_map_infl(-99)) as Ptr)
+    hub_println(hub_format("  enc : -1->%d -2->%d -3->%d 未知->%d" as Ptr,
+        zip_map_enc(-1), zip_map_enc(-2), zip_map_enc(-3), zip_map_enc(-99)) as Ptr)
+    when zip_map_infl(INFLATE_ERR_ARG) != (HUB_ZIP_ERR_ARG as I32):
+        hub_println("! inflate ARG 没落到容器 ARG" as Ptr)
+        bad = bad + 1
+    when zip_map_infl(INFLATE_ERR_TRUNC) != (HUB_ZIP_ERR_RANGE as I32):
+        hub_println("! inflate TRUNC 没落到 RANGE（流截断＝声明的范围落不进文件）" as Ptr)
+        bad = bad + 1
+    when zip_map_infl(INFLATE_ERR_CAP) != (HUB_ZIP_ERR_MISMATCH as I32):
+        hub_println("! inflate CAP 没落到 MISMATCH（按 usize 开的缓冲却装不下，是两处声明互相矛盾）" as Ptr)
+        bad = bad + 1
+    when zip_map_infl(INFLATE_ERR_ZLIB) != (HUB_ZIP_ERR_DATA as I32):
+        hub_println("! inflate ZLIB 没落到 DATA" as Ptr)
+        bad = bad + 1
+    when zip_map_enc(DEFL_ENC_ERR_MEM) != (HUB_ZIP_ERR_MEM as I32):
+        hub_println("! ★编码侧把 MEM 折成别的格 = 本轮要收的那一格的定义" as Ptr)
+        bad = bad + 1
+    # ★兜底格必须**夹住**，不许 `return rc` 透传：透传 = 以后谁给载荷层加一档，
+    #   就有一个容器层没名字的负数漏出去（§278 的结构性结论，这里再钉一遍）。
+    when zip_map_infl(-99) != (HUB_ZIP_ERR_DATA as I32) || zip_map_enc(-99) != (HUB_ZIP_ERR_DATA as I32):
+        hub_println("! 未知码没被兜底格夹住" as Ptr)
+        bad = bad + 1
+    # 两张表不许合成一张：INFLATE_ERR_DATA(-2) 与 DEFL_ENC_ERR_CAP(-2) 同号，
+    # INFLATE_ERR_TRUNC(-3) 与 DEFL_ENC_ERR_MEM(-3) 也同号。
+    when zip_map_enc(DEFL_ENC_ERR_MEM) == zip_map_infl(INFLATE_ERR_TRUNC):
+        hub_println("! 两张表在 -3 上合成了同一格 ⇒ 容器分不出载荷来自解压还是压缩" as Ptr)
+        bad = bad + 1
+    # 可达性要说清（不写就是谎报覆盖面，§278 注入⑤ 那条）：编码侧 MEM 今天
+    # **不可达** —— out_cap 的预筛与 hub_deflate_fixed 的下界是同一个式子
+    # `n + n/8 + 16`，所以 -2/-3 两档只有表本身在守，端到端走不到。
+    # cap_minus1 / cap_exact 那两格守的是「两式哪天分叉时预筛仍然先命中」。
+    hub_println("  （注：编码侧 ARG/MEM 端到端今天不可达 —— 预筛与载荷下界同式；两表逐行钉住，分叉时 cap_minus1 / defl_min_m1 先红）" as Ptr)
+    hub_zip_free(zc)
+    ptr_free(eg)
+    ptr_free(elc)
+    ptr_free(ob)
+    ptr_free(zbuf)
+    hub_println(hub_format("zip_roundtrip bad=%d" as Ptr, bad) as Ptr)
+    when bad != 0:
+        hub_println("zip_roundtrip FAIL" as Ptr)
+        return 1
+    hub_println("zip_roundtrip PASS" as Ptr)
+    return 0

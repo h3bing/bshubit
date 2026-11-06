@@ -23,11 +23,17 @@ FILES=(
     L5-pipe/net_pipe.bs
     L5-pipe/doc_pipe.bs
     tests/cases/static_table.bs
+    # 长字面量回归：AST dump 同样必须走完整串（str_val），
+    # 否则 C 侧停在 4095、BS 侧全文（bug.md §262）。
+    tests/cases/long_string.bs
+    plans/gap_todo.bs
 )
 
 pass=0; fail=0; total=0
 for f in "${FILES[@]}"; do
-    [ -f "$f" ] || { echo "SKIP 缺失文件: $f"; continue; }
+    # ★与 `lexer_cross.sh` 同一条规则（§297）：手写固定清单里缺一份 = 门禁覆盖面自己缩水 ⇒ 红。
+    #   旧写法 `echo SKIP; continue`，实测把三份改名后仍读 `files=9 pass=9 fail=0` + `RESULT: PASS`。
+    [ -f "$f" ] || { echo "FAIL 清单里的语料不存在: $f（固定清单少一份 = 门禁覆盖面自己缩水）"; fail=$((fail + 1)); continue; }
     total=$((total + 1))
     bin/bscc "$f" --emit-ast - >"$BSPARSE.c" 2>/dev/null; rc1=$?
     BSPARSE_IN="$f" "$BSPARSE" >"$BSPARSE.bs" 2>/dev/null; rc2=$?
@@ -48,9 +54,14 @@ echo "语法交叉: files=$total pass=$pass fail=$fail"
 
 # AST→hub_ir 确定性: 同文件两次规范序列化 hex 必须逐字节一致
 IRFILES=(tests/fixtures/parse_edge.bs tests/cases/static_table.bs L4-domain/compiler/parser.bs)
-irpass=0; irfail=0
+irpass=0; irfail=0; irrun=0
 for f in "${IRFILES[@]}"; do
-    [ -f "$f" ] || continue
+    # ★旧写法是**连一句都不印**的 `[ -f "$f" ] || continue`，而收尾那行印的是
+    #   `${#IRFILES[@]}` —— **声明数**而不是处理数。实测（§297）：把三份全换成不存在的路径，
+    #   读数仍是 `IR 序列化确定性: files=3 pass=0 fail=0` + `RESULT: PASS`、rc=0，
+    #   即「一份没跑」被写成了「三份里过了零份但没人说」的形状。⇒ 缺件必红 + `files=` 改印处理数。
+    [ -f "$f" ] || { echo "FAIL IR 清单里的夹具不存在: $f"; irfail=$((irfail + 1)); continue; }
+    irrun=$((irrun + 1))
     BSPARSE_IR=1 BSPARSE_IN="$f" "$BSPARSE" >/tmp/pzir1.$$ 2>/dev/null; r1=$?
     BSPARSE_IR=1 BSPARSE_IN="$f" "$BSPARSE" >/tmp/pzir2.$$ 2>/dev/null; r2=$?
     if [ "$r1" -ne "$r2" ] || ! cmp -s /tmp/pzir1.$$ /tmp/pzir2.$$ || [ ! -s /tmp/pzir1.$$ ]; then
@@ -61,7 +72,14 @@ for f in "${IRFILES[@]}"; do
     fi
     rm -f /tmp/pzir1.$$ /tmp/pzir2.$$
 done
-[ "$irfail" -eq 0 ] || exit 1
-echo "IR 序列化确定性: files=${#IRFILES[@]} pass=$irpass fail=$irfail"
-if [ "$fail" -eq 0 ] && [ "$irfail" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
-[ "$irfail" -eq 0 ] || exit 1
+# ★原先这里先 `[ "$irfail" -eq 0 ] || exit 1` 再打印 —— 红的时候那句「IR 序列化确定性: …」
+#   根本不会出现，`all_gates` 只收到一个 rc=1（§277 同族：判据拒绝说出它看见了什么）。
+echo "IR 序列化确定性: files=$irrun/${#IRFILES[@]} pass=$irpass fail=$irfail"
+# ★两段都必须**真的处理过东西**（§300，同 `lexer_cross`：此前这两道交叉门没有这条护栏，
+#   清空清单 ⇒ `fail=0` 而 `files=0/0` ⇒ 绿）。★`total` 是 AST 段、`irrun` 是 IR 段。
+if [ "$fail" -eq 0 ] && [ "$irfail" -eq 0 ] && [ "$total" -gt 0 ] && [ "$irrun" -gt 0 ]; then
+    echo "RESULT: PASS"
+    exit 0
+fi
+echo "RESULT: FAIL"
+exit 1

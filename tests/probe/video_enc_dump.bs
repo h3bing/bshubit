@@ -1,0 +1,240 @@
+# ================================================================
+# @title: 把本仓**视频编码器**的输出落盘（给外部裁判用）
+# @layer: probe
+# @category: test
+# @description: 编码侧的门禁判据是「BS 解 → BS 编 → 再 BS 解」，那是**自洽**，
+#   不是「别人能读」（bug.md §209 写死的那条纪律）。这个探针把两个视频编码器
+#   （动画 GIF `agif_encode`、APNG `apng_encode`）的产出逐个写成
+#   `tests/data/video/xg_*.gif` 与 `tests/data/video/xp_*.png`，随后由
+#   `tests/tools/video_enc_ref.py` 交给 **Pillow** 解回 `.ref` 金标，
+#   门禁 `tests/cases/video_enc.bs` 再拿 **BS 对同一份字节的解码结果**与那份金标
+#   逐格比 —— 裁判是 Pillow，不是我们自己。与 jpeg 那一族（jpeg_enc_dump.bs +
+#   jpeg_enc_ref.py + jpeg.bs 的⑥d）同一条链，只是这里换成了逐帧的 HubVideo。
+#   ★两路进料，钉的是编码器的不同半边：
+#     · **夹具路**（`vg_*` / `vp_*` 先 BS 解一遍再编）钉「读到的那份 IR 编出去别人还
+#       认不认」，输入是真文件的形状（交织、局部表、透明索引、256 色、delay_den=0）。
+#     · **合成路**（mkv 直接造 HubVideo）钉夹具里**没有**的编码器分支：RGBA 但一个
+#       透明像素也没有（★透明索引恒声明那条政策）、GRAYA 双通道（色型 4，接受集里
+#       唯一的来路）、`loop_count=1`（APNG 独有）、700 s 的有理时长（约分成 700/1，
+#       GIF 的 u16 厘秒写不出）、65535 厘秒的时长上沿（GIF 那一侧的最大读数）。
+#   ★★**改了编码器就必须连着重跑这三步**：本探针落盘 →
+#     `python3 tests/tools/video_enc_ref.py` 重出 `.ref` → `bash tests/run.sh video_enc`
+#     （红则重生成金标）。门禁吃的是**入库字节**，少一步要么假绿（注入了缺陷却没
+#     重 dump ⇒ 新旧两份读数仍一致）要么假红（恢复了编码器却没重 dump）。
+#     门禁那边另有每文件一格的 `.stale`：拿门禁自己重跑编码器得到的**字节数**与入库
+#     文件的字节数比 —— 忘重跑时它先红，把「忘了中间那步」从静默变响。
+# @usage: timeout 300 bin/bshost tests/probe/video_enc_dump.bs --run --quiet
+#   完整链：上式 && python3 tests/tools/video_enc_ref.py && bash tests/run.sh video_enc（红则重生成金标）
+# @related: tests/tools/video_enc_ref.py, tests/cases/video_enc.bs, L4-domain/codec/video/anim_gif.bs,
+#   L4-domain/codec/video/apng.bs, tests/probe/jpeg_enc_dump.bs
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/codec/video/anim_gif.bs"
+import "L4-domain/codec/video/apng.bs"
+
+const D: Ptr = "./tests/data/video"
+
+# ----------------------------------------------------------------
+# 一、读写零件
+# ----------------------------------------------------------------
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n <= 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    let f: Ptr = hub_fopen(path, "rb" as Ptr)
+    when f == 0:
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got)
+    return buf
+
+fn dump(sl: HubSlice, path: Ptr) -> I32:
+    when (sl.len as I32) <= 0:
+        hub_println(hub_format("!! 编码器交回空切片，没落盘：%s" as Ptr, path) as Ptr)
+        return -1
+    let h: Ptr = hub_file_open(path, 1 as U8)
+    when h == 0:
+        hub_println(hub_format("!! open fail %s" as Ptr, path) as Ptr)
+        return -1
+    let wr: I32 = hub_file_write_ex(h, sl.data, sl.len as I32)
+    hub_file_close(h)
+    hub_println(hub_format("wrote %s (%d bytes)" as Ptr, path, wr) as Ptr)
+    when wr != (sl.len as I32):
+        return -1
+    return wr
+
+# ----------------------------------------------------------------
+# 二、合成一路 HubVideo
+# ----------------------------------------------------------------
+# 与门禁 anim_gif/apng 的 mkv 同一套公式，多一个 `op` 参数：
+# op != 0 ⇒ alpha 恒 255（ RGBA 却一个透明像素也没有，专供「透明索引恒声明」那条政策）；
+# op == 0 ⇒ alpha = p+i，第 0 帧第 0 格就是 0（有透明）。
+fn mkv(w: I32, h: I32, nf: I32, ch: I32, us: I32, lp: I32, op: I32) -> HubVideo:
+    let fmt: I32 = HUB_IMG_FMT_RGB
+    when ch == 4:
+        fmt = HUB_IMG_FMT_RGBA
+    when ch == 1:
+        fmt = HUB_IMG_FMT_GRAY
+    when ch == 2:
+        fmt = HUB_IMG_FMT_GRAYA
+    let v: HubVideo = hub_video_create(w as U32, h as U32, nf as U32, ch as U8, 8 as U8, fmt as U8)
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        hub_video_set_delay(v, i as U32, us as U32)
+        let base: Ptr = hub_video_frame_ptr(v, i as U32)
+        let p: I32 = 0
+        loop:
+            when p >= w * h:
+                break
+            hub_ptr_write_u8(hub_ptr_add(base, p * ch), (p * 7 + i * 40) as U8)
+            when ch >= 3:
+                hub_ptr_write_u8(hub_ptr_add(base, p * ch + 1), (200 - p * 3) as U8)
+                hub_ptr_write_u8(hub_ptr_add(base, p * ch + 2), (p + i * 90) as U8)
+            when ch == 4:
+                when op != 0:
+                    hub_ptr_write_u8(hub_ptr_add(base, p * ch + 3), 255 as U8)
+                else:
+                    hub_ptr_write_u8(hub_ptr_add(base, p * ch + 3), (p + i) as U8)
+            when ch == 2:
+                when op != 0:
+                    hub_ptr_write_u8(hub_ptr_add(base, p * ch + 1), 255 as U8)
+                else:
+                    hub_ptr_write_u8(hub_ptr_add(base, p * ch + 1), (p + i) as U8)
+            p = p + 1
+        i = i + 1
+    v.loop_count = lp as U32
+    return v
+
+# ----------------------------------------------------------------
+# 三、四路落盘
+# ----------------------------------------------------------------
+
+# 夹具 GIF → IR → GIF 字节
+fn gfix(base: Ptr, out: Ptr) -> I32:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let buf: Ptr = slurp(hub_format("%s/%s.gif" as Ptr, D, base), lc)
+    let r: I32 = -1
+    when buf != 0:
+        let vp: Ptr = agif_decode(buf, ptr_read_i32(lc))
+        when vp != 0:
+            let v: HubVideo = *(vp as *HubVideo)
+            let s: HubSlice = agif_encode(v)
+            r = dump(s, hub_format("%s/%s.gif" as Ptr, D, out))
+            slice_free(s)
+            hub_video_free(v)
+            hub_free(vp)
+        ptr_free(buf)
+    hub_free(lc)
+    when r < 0:
+        hub_println(hub_format("!! %s 没落成" as Ptr, out) as Ptr)
+    return r
+
+# 夹具 PNG → IR → PNG 字节
+fn pfix(base: Ptr, out: Ptr) -> I32:
+    let lc: Ptr = ptr_calloc(4, 1)
+    let buf: Ptr = slurp(hub_format("%s/%s.png" as Ptr, D, base), lc)
+    let r: I32 = -1
+    when buf != 0:
+        let vp: Ptr = apng_decode(buf, ptr_read_i32(lc))
+        when vp != 0:
+            let v: HubVideo = *(vp as *HubVideo)
+            let s: HubSlice = apng_encode(v)
+            r = dump(s, hub_format("%s/%s.png" as Ptr, D, out))
+            slice_free(s)
+            hub_video_free(v)
+            hub_free(vp)
+        ptr_free(buf)
+    hub_free(lc)
+    when r < 0:
+        hub_println(hub_format("!! %s 没落成" as Ptr, out) as Ptr)
+    return r
+
+fn gsynth(out: Ptr, w: I32, h: I32, nf: I32, ch: I32, us: I32, lp: I32, op: I32) -> I32:
+    let v: HubVideo = mkv(w, h, nf, ch, us, lp, op)
+    let s: HubSlice = agif_encode(v)
+    let r: I32 = dump(s, hub_format("%s/%s.gif" as Ptr, D, out))
+    slice_free(s)
+    hub_video_free(v)
+    hub_println(hub_format("   ^ %s %dx%d nf=%d ch=%d us=%d loop=%d op=%d" as Ptr, out, w, h, nf, ch, us, lp, op) as Ptr)
+    return r
+
+fn psynth(out: Ptr, w: I32, h: I32, nf: I32, ch: I32, us: I32, lp: I32, op: I32) -> I32:
+    let v: HubVideo = mkv(w, h, nf, ch, us, lp, op)
+    let s: HubSlice = apng_encode(v)
+    let r: I32 = dump(s, hub_format("%s/%s.png" as Ptr, D, out))
+    slice_free(s)
+    hub_video_free(v)
+    hub_println(hub_format("   ^ %s %dx%d nf=%d ch=%d us=%d loop=%d op=%d" as Ptr, out, w, h, nf, ch, us, lp, op) as Ptr)
+    return r
+
+fn main() -> I32:
+    let bad: I32 = 0
+    # ============ GIF：夹具路 ============
+    # 延时 0 与 1、2 cs 那几张（vg_5f_1x1）是「DELAYS_ASAP 写出去还读得回 0」的唯一证据；
+    # vg_2f_ilv_8x8 的**输入**交织而编码器只会写非交织，于是裁判这边的读数
+    # 必须与「交织无关」这件事一致（不一致就是编码器把交织丢了却没人发现）。
+    when gfix("vg_2f_4x3" as Ptr, "xg_2f_4x3" as Ptr) < 0:
+        bad = bad + 1
+    when gfix("vg_2f_4x2_trans" as Ptr, "xg_2f_4x2_trans" as Ptr) < 0:
+        bad = bad + 1
+    when gfix("vg_3f_2x2_loop2" as Ptr, "xg_3f_2x2_loop2" as Ptr) < 0:
+        bad = bad + 1
+    when gfix("vg_2f_ilv_8x8" as Ptr, "xg_2f_ilv_8x8" as Ptr) < 0:
+        bad = bad + 1
+    when gfix("vg_4f_64x64" as Ptr, "xg_4f_64x64" as Ptr) < 0:
+        bad = bad + 1
+    when gfix("vg_1f_2x2" as Ptr, "xg_1f_2x2" as Ptr) < 0:
+        bad = bad + 1
+    when gfix("vg_5f_1x1" as Ptr, "xg_5f_1x1" as Ptr) < 0:
+        bad = bad + 1
+    # ============ GIF：合成路（夹具里没有的编码器分支）============
+    # RGBA、255 不透明 ⇒ 检验「透明索引恒声明」之下别人的读数：文件里声明了透明却
+    # 没有一个透明像素，通道数仍是 4。
+    when gsynth("xg_synth_opaque" as Ptr, 4 as I32, 3 as I32, 2 as I32, 4 as I32, 40000 as I32, 0 as I32, 1 as I32) < 0:
+        bad = bad + 1
+    # 65535 厘秒：GIF 延时字段的量程上沿（4294967295 µs 装得下，越界即编码拒）
+    when gsynth("xg_synth_dmax" as Ptr, 2 as I32, 2 as I32, 2 as I32, 3 as I32, 655350000 as I32, 0 as I32, 0 as I32) < 0:
+        bad = bad + 1
+
+    # ============ APNG：夹具路 ============
+    when pfix("vp_2f_4x3" as Ptr, "xp_2f_4x3" as Ptr) < 0:
+        bad = bad + 1
+    when pfix("vp_3f_2x2_plays2" as Ptr, "xp_3f_2x2_plays2" as Ptr) < 0:
+        bad = bad + 1
+    when pfix("vp_1f_2x2" as Ptr, "xp_1f_2x2" as Ptr) < 0:
+        bad = bad + 1
+    when pfix("vp_3f_8x8_rgba" as Ptr, "xp_3f_8x8_rgba" as Ptr) < 0:
+        bad = bad + 1
+    when pfix("vp_2f_3x2_gray" as Ptr, "xp_2f_3x2_gray" as Ptr) < 0:
+        bad = bad + 1
+    when pfix("vp_2f_2x2_denden0" as Ptr, "xp_2f_2x2_denden0" as Ptr) < 0:
+        bad = bad + 1
+    when pfix("vp_2f_5x4_pil" as Ptr, "xp_2f_5x4_pil" as Ptr) < 0:
+        bad = bad + 1
+    # ============ APNG：合成路 ============
+    # GRAYA（色型 4）：接受集里的夹具没有这张，只有编码器能写出来
+    when psynth("xp_synth_graya" as Ptr, 3 as I32, 2 as I32, 2 as I32, 2 as I32, 40000 as I32, 0 as I32, 0 as I32) < 0:
+        bad = bad + 1
+    # loop_count=1：GIF 那一侧明确拒（T-VID-GIF-LOOP1），APNG 有 num_plays 这一格
+    when psynth("xp_synth_loop1" as Ptr, 2 as I32, 2 as I32, 2 as I32, 3 as I32, 40000 as I32, 1 as I32, 0 as I32) < 0:
+        bad = bad + 1
+    # 700 s：约分成 700/1 的**无损**有理时长，u16 厘秒装不下（GIF 上沿 655.35 s）
+    when psynth("xp_synth_700s" as Ptr, 2 as I32, 2 as I32, 2 as I32, 3 as I32, 700000000 as I32, 0 as I32, 0 as I32) < 0:
+        bad = bad + 1
+    # 4 通道 + 每帧不同 alpha：透明像素真的存在，裁判侧 alpha 必须跟着来
+    when psynth("xp_synth_opaque0" as Ptr, 4 as I32, 3 as I32, 2 as I32, 4 as I32, 33333 as I32, 2 as I32, 0 as I32) < 0:
+        bad = bad + 1
+
+    hub_println(hub_format("== video_enc_dump 落盘结束，失败 %d 张 ==" as Ptr, bad) as Ptr)
+    return bad

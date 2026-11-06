@@ -6,6 +6,7 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,45 @@ static int bscc_file_exists(const char *p) {
     FILE *f = fopen(p, "r");
     if (f) { fclose(f); return 1; }
     return 0;
+}
+
+/* 诊断里引用一个字节时**不许切开 UTF-8 序列**（bug.md §294；判据 `tests/diag_utf8.sh`）：
+ * ASCII 原样印，>= 0x80 一律印成小写十六进制 `0xNN`。把原始字节直接打进诊断文本会让
+ * **诊断自己**不是合法 UTF-8，于是任何按文本消费它的下游（金标比对、日志、
+ * `utf8_out` 那一族）都得先替它兜着 —— §290 记过一次：同一形状先被当成
+ * 「agent 写坏了会话文件」，逐字节增量解码数出 4854 处**假**位点。
+ * ★BS 侧 `tk_msg_byte`（`L4-domain/compiler/parsercore.bs`）与本函数**逐字节同形**，
+ *   两侧一致性由 `tests/bshost_cross.sh` 与新门 `tests/diag_utf8.sh` 共同把关。 */
+static void fmt_diag_byte(char *out, size_t n, int c) {
+    unsigned char b = (unsigned char)c;
+    if (b < 0x80) snprintf(out, n, "%c", (char)b);
+    else snprintf(out, n, "0x%02x", b);
+}
+
+/* 把**按字节**截断的源码片段退回字符边界：截点落在多字节序列中间时，整段残缺序列
+ * 都不印（不是补 U+FFFD —— 那是对**解码器**的要求；诊断片段该做的是「不印半个字」，
+ * 与 `want` 的这一处不逐字苟同，理由记在 §294）。
+ * 返回可安全打印的前缀长度。BS 侧 `diag_ctx_cut`（`L4-domain/compiler/semacore.bs`）
+ * 与本函数逐分支同形。 */
+static int diag_utf8_backoff(const char *s, int n) {
+    int i, need;
+    unsigned char lead;
+    if (n <= 0) return 0;
+    i = n;
+    while (i > 0 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) i--;   /* 续字节 */
+    if (i == n) {
+        lead = (unsigned char)s[n - 1];
+        if (lead < 0x80) return n;      /* ASCII：本来就完整 */
+        return n - 1;                   /* 首字节后面没有续字节（或非法字节） */
+    }
+    if (i == 0) return 0;                            /* 整段都是续字节 */
+    lead = (unsigned char)s[i - 1];
+    if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    else return i - 1;                               /* 非法首字节 */
+    if (n - (i - 1) < need) return i - 1;            /* 序列没走完整 */
+    return n;
 }
 
 /* 读 bin/<可执行名>.json 里的一个字符串字段。返回 1 = 读到（out 非空即有效）。
@@ -337,11 +377,20 @@ static TokenType lookup_keyword(const char *ident) {
 static Token read_ident(CompilerContext *ctx) {
     char buf[MAX_IDENT_LEN];
     int i = 0, sc = ctx->col;
+    int dropped = 0;
     while (isalnum((unsigned char)peek(ctx)) || peek(ctx) == '_') {
         if (i < MAX_IDENT_LEN - 1) buf[i++] = peek(ctx);
+        else dropped++;
         advance(ctx);
     }
     buf[i] = '\0';
+    /* 放不下就必须说出来：截断后的前缀会被 lookup_keyword 和语义层当成**完整**
+     * 名字，于是两个只在第 MAX_IDENT_LEN 个字符之后才分开的标识符绑到同一个
+     * 符号 —— 静默的错绑定比一次编译失败难查得多。 */
+    if (dropped > 0)
+        bscc_error(ctx, ctx->line, sc,
+                   "[E0001] 标识符超长: 最长 %d 字节, 第 %d 字节起的 %d 个字符被丢弃, 前缀 '%.*s'",
+                   MAX_IDENT_LEN - 1, MAX_IDENT_LEN, dropped, 40, buf);
     Token tok = make_token(ctx, lookup_keyword(buf));
     tok.col = sc;
     snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", buf);
@@ -406,35 +455,60 @@ static Token read_number(CompilerContext *ctx) {
 }
 
 static Token read_string(CompilerContext *ctx) {
-    char buf[MAX_STRING_LEN];
-    int i = 0, sc = ctx->col;
+    /* **完整串另存 `str_val`**（2026-10-26）：`Token.lexeme` 是 4096 定长且
+     * 内嵌在每个 AST 节点里，抬大会让节点整体膨胀几十倍；但 `lexeme` 实际
+     * 只服务诊断，语义/代码生成需要的是完整字节。于是这里用可增长堆缓冲收
+     * 全文，截断副本仍写 `lexeme`。`plans/gap_todo.bs` 的 22 KB `est_note`
+     * 就是被旧上限静默截断的实例（`tests/utf8_out.sh` 判金标非法 UTF-8）。
+     * BS 侧对应改动见 `L4-domain/compiler/lexcore.bs` 的 `buf_grow`。 */
+    size_t cap = MAX_STRING_LEN;
+    size_t i = 0;
+    char *buf = malloc(cap);
+    int sc = ctx->col;
+    if (!buf) {
+        bscc_error(ctx, ctx->line, ctx->col, "[E0001] 字符串字面量内存不足");
+        return make_token(ctx, TOK_ERROR);
+    }
     advance(ctx);
     while (peek(ctx) != '"' && peek(ctx) != '\0' && peek(ctx) != '\n') {
+        char c;
         if (peek(ctx) == '\\') {
             advance(ctx);
             char e = advance(ctx);
-            char c;
             switch (e) {
                 case 'n': c = '\n'; break; case 't': c = '\t'; break;
                 case 'r': c = '\r'; break; case '\\': c = '\\'; break;
                 case '"': c = '"'; break; case '0': c = '\0'; break;
                 default:
-                    bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法转义序列 '\\%c': 只允许 \\n \\t \\r \\\\ \\\" \\0", e);
+                    { char bb[8]; fmt_diag_byte(bb, sizeof bb, e);
+                      bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法转义序列 '\\%s': 只允许 \\n \\t \\r \\\\ \\\" \\0", bb); }
                     c = e; break;
             }
-            if (i < MAX_STRING_LEN - 1) buf[i++] = c;
         } else {
-            if (i < MAX_STRING_LEN - 1) buf[i++] = advance(ctx);
-            else advance(ctx);
+            c = (char)advance(ctx);
         }
+        if (i + 1 >= cap) {
+            size_t nc = cap * 2;
+            char *nb = realloc(buf, nc);
+            if (!nb) {
+                bscc_error(ctx, ctx->line, ctx->col, "[E0001] 字符串字面量内存不足");
+                free(buf);
+                return make_token(ctx, TOK_ERROR);
+            }
+            buf = nb;
+            cap = nc;
+        }
+        buf[i++] = c;
     }
     buf[i] = '\0';
     if (peek(ctx) == '"') advance(ctx);
     else bscc_error(ctx, ctx->line, ctx->col, "[E0001] 未终止的字符串字面量: 缺少结束的双引号 '\"'");
     Token tok = make_token(ctx, TOK_STRING);
     tok.col = sc;
-    size_t sl = strlen(buf);
-    if (sl >= MAX_TOKEN_LEN) sl = MAX_TOKEN_LEN - 1;
+    tok.value.str_val = buf;
+    size_t sl = i < MAX_TOKEN_LEN - 1 ? i : MAX_TOKEN_LEN - 1;
+    /* 诊断前缀不得切在多字节字符中间：回退到完整 UTF-8 序列边界。 */
+    while (sl > 0 && ((unsigned char)buf[sl] & 0xC0) == 0x80) sl--;
     memcpy(tok.lexeme, buf, sl);
     tok.lexeme[sl] = '\0';
     return tok;
@@ -516,7 +590,7 @@ Token lexer_next_token(CompilerContext *ctx) {
         case ':': advance(ctx); if (peek(ctx) == ':') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法运算符 '::': 不支持命名空间, BS 使用平坦命名空间, 用 import 导入"); return make_token(ctx, TOK_ERROR); } return punct_token(ctx, TOK_COLON, ":", sc);
         case '\'': advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0006] 字符字面量不被支持: 请使用整数 0x41 或字符串 \"A\""); return make_token(ctx, TOK_ERROR);
         case '?': advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法运算符 '?': 不支持三元运算符, 请使用 when/else 或 match"); return make_token(ctx, TOK_ERROR);
-        default: advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 意外的字符 '%c': 此处不允许出现该字符", c); return make_token(ctx, TOK_ERROR);
+        default: advance(ctx); { char bb[8]; fmt_diag_byte(bb, sizeof bb, c); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 意外的字符 '%s': 此处不允许出现该字符", bb); } return make_token(ctx, TOK_ERROR);
     }
 }
 
@@ -1502,8 +1576,13 @@ static void ast_dump_node(ASTNode *n, int depth, FILE *out) {
     if (!n) return;
     for (int i = 0; i < depth; i++) fprintf(out, "  ");
     fprintf(out, "%s", ast_node_type_name(n->type));
-    if (n->token.lexeme[0]) {
-        fprintf(out, " '%s'", n->token.lexeme);
+    /* 字符串节点打**完整**内容（`str_val`），不是 `lexeme` 的 4095 诊断前缀。
+     * 本导出是 `tests/parser_cross.sh` 逐字节契约的另一端，自举 parser.bs
+     * 侧按需读全文；两侧口径不一致时长字面量会恒定红（bug.md §262）。 */
+    const char *dump_lex = (n->token.type == TOK_STRING && n->token.value.str_val)
+                         ? n->token.value.str_val : n->token.lexeme;
+    if (dump_lex[0]) {
+        fprintf(out, " '%s'", dump_lex);
     }
     if (n->line > 0) {
         fprintf(out, " @%d:%d", n->line, n->col);
@@ -1632,7 +1711,9 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         ASTNode *imp = prog->children[i];
         if (imp->child_count < 1 || imp->children[0]->type != AST_LITERAL_EXPR) continue;
 
-        const char *path = imp->children[0]->token.lexeme;
+        const char *path = imp->children[0]->token.value.str_val
+                         ? imp->children[0]->token.value.str_val
+                         : imp->children[0]->token.lexeme;
 
         /* 解析路径：先相对引用文件自身目录，再回退主文件目录/cwd/lib */
         char *full_path = resolve_import_path_from(imp->source_file, base_dir, path);
@@ -1686,6 +1767,8 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         if (import_ctx.error_count > 0) {
             for (int e = 0; e < import_ctx.error_count && saved.ctx->error_count < MAX_ERRORS; e++) {
                 if (import_ctx.errors[e]) {
+                    saved.ctx->err_line[saved.ctx->error_count] = import_ctx.err_line[e];
+                    saved.ctx->err_col[saved.ctx->error_count] = import_ctx.err_col[e];
                     saved.ctx->errors[saved.ctx->error_count++] = import_ctx.errors[e];
                     import_ctx.errors[e] = NULL;
                 }
@@ -3663,7 +3746,7 @@ static int gen_escaped_str(const char *s) {
     out_append("\"");
     return 0;
 }
-static int gen_literal(ASTNode *n) { switch (n->token.type) { case TOK_INTEGER: { long long iv = n->token.value.int_val; if (iv < 0) { const char *lx = n->token.lexeme; if (lx && lx[0]=='0' && lx[1]=='x') return out_format("%su", lx); return out_format("(long long)0x%llxULL", (unsigned long long)iv); } return out_format("%lld", iv); } case TOK_FLOAT: { const char *lex = n->token.lexeme; int slen = strlen(lex); if (slen > 0 && (lex[slen-1] == 'f' || lex[slen-1] == 'F')) { char buf[MAX_TOKEN_LEN]; memcpy(buf, lex, slen-1); buf[slen-1] = '\0'; return out_format("%s", buf); } return out_format("%f", n->token.value.float_val); } case TOK_STRING: return gen_escaped_str(n->token.lexeme); case TOK_BOOL: return out_format("%s", n->token.value.bool_val ? "true" : "false"); case TOK_TRUE: return out_append("true"); case TOK_FALSE: return out_append("false"); case TOK_NULL: return out_append("NULL"); default: return -1; } }
+static int gen_literal(ASTNode *n) { switch (n->token.type) { case TOK_INTEGER: { long long iv = n->token.value.int_val; if (iv < 0) { const char *lx = n->token.lexeme; if (lx && lx[0]=='0' && lx[1]=='x') return out_format("%su", lx); return out_format("(long long)0x%llxULL", (unsigned long long)iv); } return out_format("%lld", iv); } case TOK_FLOAT: { const char *lex = n->token.lexeme; int slen = strlen(lex); if (slen > 0 && (lex[slen-1] == 'f' || lex[slen-1] == 'F')) { char buf[MAX_TOKEN_LEN]; memcpy(buf, lex, slen-1); buf[slen-1] = '\0'; return out_format("%s", buf); } return out_format("%f", n->token.value.float_val); } case TOK_STRING: return gen_escaped_str(n->token.value.str_val ? n->token.value.str_val : n->token.lexeme); case TOK_BOOL: return out_format("%s", n->token.value.bool_val ? "true" : "false"); case TOK_TRUE: return out_append("true"); case TOK_FALSE: return out_append("false"); case TOK_NULL: return out_append("NULL"); default: return -1; } }
 /* C 保留字 → 不冲突的用户符号名: 用户函数若与 C 关键字同名 (如 fn double),
  * 直接发射 C 标识符会产生非法 C (int double(int x); → tcc: too many basic types).
  * 统一加 __bs_ 前缀转移, 声明/定义/调用三处必须一致使用。必须定义于 bscc_alias 之前。 */
@@ -5806,6 +5889,7 @@ void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
                 context_line[ci++] = *p;
                 p++;
             }
+            ci = diag_utf8_backoff(context_line, ci);   /* 截点退回字符边界（§294） */
             context_line[ci] = '\0';
         }
     }
@@ -5822,6 +5906,8 @@ void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
             snprintf(m + n, msz - n, "\n  --> %s", context_line);
         }
     }
+    ctx->err_line[ctx->error_count] = line;
+    ctx->err_col[ctx->error_count] = col;
     ctx->errors[ctx->error_count++] = m;
 }
 
@@ -5834,6 +5920,36 @@ static void bscc_sem_error(CompilerContext *ctx, int line, int col, const char *
     char buf[2048]; vsnprintf(buf, sizeof(buf), fmt, a); va_end(a);
     bscc_error(ctx, line, col, "%s", buf);
     current_source_file = saved_src;
+}
+
+/* 诊断的**规范序**（bug.md §295，缺口格 `T-TOOL-DIAG-XORDERSYNC`）。
+ * 两侧架构不同：BS 侧 `lex_tokens()` 预词法整文件 ⇒ 词法错一律排在语法错之前，
+ * C 侧惰性逐 token ⇒ 两者按读取顺序交错 ⇒ 同一批诊断在两个实现之间没有唯一顺序。
+ * 键取 (行, 列, 消息逐字节) 升序：行/列与 `%s:%d:%d:` 里打印的是同两个数，
+ * 所以「两侧消息多重集相同」蕴含「两侧排序结果逐字节相同」；对用户而言它就是
+ * 从上往下读源码的顺序。★排的位置是**报告层**（`main` 里两个打印分支各自之前各调一次，
+ * 而不是把循环抄进每个打印点）—— 与 BS 侧同一条理由：一条规则抄在多个出口就会漂成三个样（§295）。
+ * 两侧都不动词法架构。
+ * 两侧必须算出同一个全序：`strcmp` 按无符号字节比（C 标准如此），BS 侧那一半
+ * 也按无符号字节比 —— 消息里有中文，有符号比出来的序不一样。 */
+static int bscc_err_before(CompilerContext *ctx, int a, int b) {
+    if (ctx->err_line[a] != ctx->err_line[b]) return ctx->err_line[a] < ctx->err_line[b];
+    if (ctx->err_col[a] != ctx->err_col[b]) return ctx->err_col[a] < ctx->err_col[b];
+    if (!ctx->errors[a] || !ctx->errors[b]) return 0;
+    return strcmp(ctx->errors[a], ctx->errors[b]) < 0;
+}
+
+static void bscc_errors_canonicalize(CompilerContext *ctx) {
+    int n = ctx->error_count;
+    if (n <= 1) return;
+    for (int i = 0; i + 1 < n; i++) {
+        int m = i;
+        for (int j = i + 1; j < n; j++) if (bscc_err_before(ctx, j, m)) m = j;
+        if (m == i) continue;
+        char *e = ctx->errors[i]; ctx->errors[i] = ctx->errors[m]; ctx->errors[m] = e;
+        int l = ctx->err_line[i]; ctx->err_line[i] = ctx->err_line[m]; ctx->err_line[m] = l;
+        int c = ctx->err_col[i]; ctx->err_col[i] = ctx->err_col[m]; ctx->err_col[m] = c;
+    }
 }
 
 /* sizeof(Type) 源码级预展开 (与 frontend.bs sizeof_preprocess 行为一致) */
@@ -5882,6 +5998,18 @@ static char *bscc_sizeof_preprocess(const char *src) {
 char* bscc_read_file(const char *filename) {
     FILE *f = fopen(filename, "r");
     if (f) {
+#ifndef _WIN32
+        /* 必须是常规文件。导入 /dev/tty 这类字符设备时 fopen 会成功、
+           ftell 却返回 0，于是「读到 0 字节源码」被静默当成编译成功 ——
+           而 bshost 侧 lex_all 读不出内容会报「无法读取导入文件」并退 1，
+           两侧行为因此分叉（tests/bshost_failmodes.sh「导入设备文件」）。
+           在读取入口统一拦掉非常规文件，交由调用方的
+           「无法读取导入文件」通道报出，与 bshost 逐字节对齐。 */
+        {
+            struct stat st;
+            if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) { fclose(f); return NULL; }
+        }
+#endif
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
         if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
         char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
@@ -6043,7 +6171,13 @@ int main(int argc, char *argv[]) {
             Token tk = lexer_next_token(ctx);
             if (tk.type == TOK_EOF) break;
             if (tk.type == TOK_ERROR) { rcode = 1; break; }
-            fprintf(tf, "%s\t%d\t%s\n", token_label(tk.type), tk.line, tk.lexeme);
+            /* 字符串词素打**完整**内容（`str_val`），不是 `lexeme` 的 4095
+             * 诊断前缀：本导出的契约是「自举 lexer.bs 的逐字节基准」，而后者
+             * 运行时按需读全文。两侧口径必须一致，否则账本里的长字段会让
+             * `tests/lexer_cross.sh` 恒定红（bug.md §262）。 */
+            const char *lex = (tk.type == TOK_STRING && tk.value.str_val)
+                            ? tk.value.str_val : tk.lexeme;
+            fprintf(tf, "%s\t%d\t%s\n", token_label(tk.type), tk.line, lex);
         }
         if (tf != stdout) fclose(tf);
         if (rcode) fprintf(stderr, "词法错误: %s:%d\n", filename, ctx->line);
@@ -6068,6 +6202,7 @@ int main(int argc, char *argv[]) {
         if (af != stdout) fclose(af);
         if (rcode) {
             fprintf(stderr, "语法错误: %s\n", filename);
+            bscc_errors_canonicalize(ctx);
             for (int i = 0; i < ctx->error_count && i < 3; i++)
                 fprintf(stderr, "  %s\n", ctx->errors[i]);
         }
@@ -6077,6 +6212,7 @@ int main(int argc, char *argv[]) {
     int result = bscc_compile(ctx, filename);
 
     if (ctx->error_count > 0) {
+        bscc_errors_canonicalize(ctx);
         if (ctx->json_errors) {
             fprintf(stdout, "{\"error_count\":%d,\"errors\":[", ctx->error_count);
             for (int i = 0; i < ctx->error_count; i++) {

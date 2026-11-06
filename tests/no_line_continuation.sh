@@ -39,12 +39,28 @@ while IFS= read -r f; do
     echo "FAIL $f"
     echo "$hits" | head -4 | sed 's/^/      /'
   fi
-done < <(find . -name '*.bs' -not -path './.git/*' | sort)
+# ★`tests/data/` **必须排除**（bug.md §291）：那底下是**故意写坏**的输入夹具
+#   （`parser_diag/` 一族：`let x: I32 = 1 +` 这种），它们**正是**「跨行续行」的
+#   形状 —— 门禁扫它们就永远红，而红的不是「仓里有代码违规」，是「门禁自己不认识
+#   夹具目录」。一条长期红着的门禁等于没有门禁：它只能靠「已知它红着」来读，
+#   于是新增的真违规混在假红里看不见。夹具的**内容**由各自的案判，不归这条管。
+done < <(find . -name '*.bs' -not -path './.git/*' -not -path './tests/data/*' | sort)
 
 echo "============================================"
+# ★空集护栏 + 判决行（§297）：这道门此前**不印** `RESULT:` 行，而 `all_gates` 的判定式是
+#   「rc==0 且没有 `RESULT: FAIL`」⇒ 「一句不说」与「说了绿」在它眼里是同一件事。
+#   同一句 `all_gates.sh:41` 的注释自己写着「每道末尾都印 `RESULT: PASS` / `RESULT: FAIL`」——
+#   ★那句话在本轮之前对 `scan.sh` 与这道门都是假的。
+if [ "$files" -eq 0 ]; then
+  echo "no_line_continuation: **未处理任何文件**（files=0）—— 这不是通过" >&2
+  echo "RESULT: FAIL"
+  exit 1
+fi
 if [ "$bad" -eq 0 ]; then
   echo "no_line_continuation: 扫 $files 个 .bs，跨行续行 0 处 (PASS)"
+  echo "RESULT: PASS"
   exit 0
 fi
 echo "no_line_continuation: $bad 个文件含跨行续行 —— 改法是拆中间 let（hub.md 那一节）"
+echo "RESULT: FAIL"
 exit 1

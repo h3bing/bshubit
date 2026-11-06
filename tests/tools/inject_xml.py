@@ -16,7 +16,9 @@ T-DOC-02 反向注入：把 xml.bs 的实现改坏，验证 tests/cases/xml_ns.b
 """
 import os, re, subprocess, sys, shutil
 
-ROOT = '/root/bshubit'
+# 仓库根按**本脚本自身位置**反推（tests/tools/ 上两级），不写死绝对路径：
+# 这样整套测试换个目录解压也能跑（bug.md §153 记的未修项）。
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/document/xml.bs')
 BASE = os.path.join(ROOT, 'tests/data/xml_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/xml_ns.bs')

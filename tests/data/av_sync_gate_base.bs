@@ -1,0 +1,680 @@
+# ================================================================
+# @title: av_sync — 画面 / 音轨 / 字幕轨在同一颗 HubVideo 上按播放时刻协同取样
+# @layer: tests
+# @category: test
+# @description: 本仓第一支**跨模块**门禁：真 GIF 帧序列（`anim_gif` 解出的 4 帧 64×64）
+#   + 真 6 声道音轨（`wav` 解出的经典头与 WAVE_FORMAT_EXTENSIBLE 各一支）
+#   + 真字幕（`srt` 解出的三条 cue）挂在**同一颗** HubVideo 上，然后只问一件事：
+#   「在播放时刻 t，第几帧、哪条 cue、哪个样本帧、各声道是什么值」。
+#   ① **时间轴算术全在 U64/I64**：帧号取自时长累加（`hub_video_frame_at_us`），样本帧号取自
+#      `(t − start) × rate / 1e6` **就近取整**（`hub_video_audio_frame_at`，算在 I64 里 ——
+#      这一句在 I32 里约 48 秒就绕回）。两把尺的口径都由门禁手算：`rel=10 µs`（48 kHz 的
+#      半帧是 10.417 µs）→ 0，`rel=11` → 1 —— **这一对格把「就近」与「下取整」分开**。
+#   ② **挂在 U32 µs 表达不了的时刻上取样**：另建一片每帧 2,000,000,000 µs 的时长表
+#      （总时长 8,000,000,000 µs > U32 上限 4,294,967,295），在 4,294,967,295 µs 与
+#      7,000,000,000 µs 两个时刻各取一帧，音轨起点挂 5,000,000,000 µs，cue 挂 6e9/7.1e9。
+#      若时长累加或起点是 U32，读数会变成 3,705,032,704 / 落在错的帧上 ——
+#      这两格是 S7 那个 U64 决定的**承重证据**。
+#   ③ **三个口径各一条读数，互不顶包**：帧号（画面）、cue 号（时间轴取样）、样本帧号（音频）。
+#      同一个 t 上三者可以**各自处在不同的边界**：t=1,500,000 是第 1 帧、却是 cue0 的**末点**
+#      （半开区间取不到）、又恰好是音轨的第 0 个样本帧。
+#   ④ **布局的两种正当来源**：`w16_ch6.wav`（经典头，6 声道但**没说**哪六个）挂上来的
+#      `audio_layout` 必须是未声明 0；`w_ext6.wav`（EXTENSIBLE，掩码 0x3F）挂上来才是 5.1。
+#      同一段样本字节、两种声明，各配一格 —— 猜布局与丢布局在这里都当场红。
+#      逐声道值取 python `wave` 亲手写进夹具的那 24 个 int16（外部读手的真值，不是本仓算的）。
+#   ⑤ **拷贝语义与别名单据**：`attach_audio` / `attach_subtitle` 交回来的 `hub_video_audio` /
+#      `hub_video_subtitle` 是**别名视图**（样本区与 cue 表归视频所有，不许 free）；
+#      释放**源的样本区**后视频读数一格不变 ⇒ 证明真的拷过，而不是留了个指针。
+#   ⑥ **字幕烧进像素**（走现成链路 `hub_ttf_load` → `hub_font_render_create` →
+#      `hub_font_baker_create` → `hub_font_bake_text` → `hub_font_draw_text`，不新造轮子）：
+#      画在帧的**副本**上（别名视图直接画会改像素面，最后一格证明像素面一格没动）。
+#      四条判据：有 cue 与无 cue 两幅**不同**；同序重放**逐字节相同**（确定性）；
+#      墨**不出字幕带**（带外与 pristine 逐字节全等，含横向往裁一格 + 包围盒不越带两把尺）；
+#      取样落空（cue 末点 / 空 cue 表）落**零格**墨 —— 这一条是负控制：把 -1 当 0 画就当场红。
+#      ★这条像素账的尺是**自家光栅化器** ⇒ 金标是**自洽档**，不是裁判档（问题记名
+#      T-SUB-RENDER-JUDGE）；能判的是「画没画、画在哪、稳不稳」，不是「字形对不对」。
+#   ★时间基由本门禁**自己设定**（把每条 cue 的 GIF delay 再验一遍是重复定义，§225/§263
+#     那一族 —— GIF 的时长解码已由 anim_gif 门禁对着 .ref 金标判过）。四帧时长表
+#     1e6/2e6/5e5/1e5 µs 由 `load_video` 显式写入，**不留「传一个数当统一时长」的口子**：
+#     统一时长会把累计边界推成等差，手算的那三格边界就退化成「除以 1e6」的同义反复。
+#   ★金标里不印原文、不印像素，只印**数**（格数、包围盒、读数）；取证行 `inkzone` 只**记数**
+#     不判断（不计进 units，删一行照样被金标抓到）。
+# @related: L4-domain/media/hub_video.bs, L4-domain/media/hub_audio.bs, L4-domain/media/hub_subtitle.bs,
+#   L4-domain/codec/video/anim_gif.bs, L4-domain/codec/audio/wav.bs, L4-domain/codec/video/srt.bs,
+#   L4-domain/font/hub_font_draw.bs, tests/cases/{video,audio,wav,srt,vtt,gui_render_headless}.bs
+# @usage: bash tests/run.sh av_sync
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/codec/audio/wav.bs"
+import "L4-domain/codec/video/timed_text.bs"
+import "L4-domain/codec/video/srt.bs"
+import "L4-domain/codec/video/anim_gif.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/font/hub_font_draw.bs"
+
+const D_VID: Ptr = "./tests/data/video"
+const D_AUD: Ptr = "./tests/data/audio"
+const FT_PX: I32 = 16
+const VW: I32 = 64
+const VH: I32 = 64
+const VBAND: I32 = 32          # 字幕带 = 行 32..63（含），带外必须一格不动
+const LSP: I32 = 12            # 行距（16 px 字配 12 px 步进 —— 两行都留在带内）
+
+const TO_UNITS: I32 = 185
+
+let fails: I32 = 0
+let units: I32 = 0
+
+# 取证行的读数（与 gui_render_headless 的 G_* 同族：只有一处写入点，判据在调用方）
+let IZ_N: I32 = 0
+let IZ_MINX: I32 = 0
+let IZ_MINY: I32 = 0
+let IZ_MAXX: I32 = 0
+let IZ_MAXY: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn code(tag: Ptr, rc: I32, want: I32):
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    units = units + 1
+    return
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    code(tag, rc, want)
+    return
+
+fn u64(tag: Ptr, rc: U64, want: U64):
+    code(tag, yes(rc == want) as I32, 1)
+    return
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n <= 0:
+        return null
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    let f: Ptr = hub_fopen(path, "rb" as Ptr)
+    when f == null:
+        return null
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got)
+    return buf
+
+fn eqbytes(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(hub_ptr_add(a, i)) != ptr_read_u8(hub_ptr_add(b, i)):
+            return i
+        i = i + 1
+    return -1
+
+# 有多少个字节被改动（像素判据：不看合计看「动没动」）
+fn diffbytes(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    let cnt: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(hub_ptr_add(a, i)) != ptr_read_u8(hub_ptr_add(b, i)):
+            cnt = cnt + 1
+        i = i + 1
+    return cnt
+
+# 逐区取证：与 pristine 比，改动过的**像素格数**与其包围盒（无墨时四个 -1）。
+# 一格「改动」= 该像素各通道里任一通道不同（抗锯齿糊半格也算动了，这正是「与底不同」那把尺）。
+# ★这函数**只记数不判断**，所以不计进 units —— 它的行由金标看住，判断在上层做。
+#   `stride`/`bpp` 由调用方从视频对象取（本夹具是 3 通道 RGB：写死 4 就会把「下一像素的
+#   R」当成本像素的 A 来比，取证数照旧非零、看着没错，只有包围盒会歪 —— §261 那一族）。
+fn inkzone(tag: Ptr, dst: Ptr, refp: Ptr, stride: I32, bpp: I32, y0: I32, y1: I32, x0: I32, x1: I32):
+    let n: I32 = 0
+    let minx: I32 = 0 - 1
+    let miny: I32 = 0 - 1
+    let maxx: I32 = 0 - 1
+    let maxy: I32 = 0 - 1
+    let y: I32 = y0
+    loop:
+        when y >= y1:
+            break
+        let x: I32 = x0
+        loop:
+            when x >= x1:
+                break
+            let off: I32 = y * stride + x * bpp
+            let hit: Bool = false
+            let k: I32 = 0
+            loop:
+                when k >= bpp:
+                    break
+                when ptr_read_u8(hub_ptr_add(dst, off + k)) != ptr_read_u8(hub_ptr_add(refp, off + k)):
+                    hit = true
+                k = k + 1
+            when hit:
+                n = n + 1
+                when minx < 0 || x < minx:
+                    minx = x
+                when maxx < 0 || x > maxx:
+                    maxx = x
+                when miny < 0 || y < miny:
+                    miny = y
+                when maxy < 0 || y > maxy:
+                    maxy = y
+            x = x + 1
+        y = y + 1
+    IZ_N = n
+    IZ_MINX = minx
+    IZ_MINY = miny
+    IZ_MAXX = maxx
+    IZ_MAXY = maxy
+    hub_println(hub_format("%s n=%d bb=%d,%d,%d,%d" as Ptr, tag, n, minx, miny, maxx, maxy) as Ptr)
+    return
+
+# ----------------------------------------------------------------
+# 一、材料：真 GIF 的四帧 + **显式**时长表（时间基归本门禁）
+# ----------------------------------------------------------------
+fn load_video(d0: I32, d1: I32, d2: I32, d3: I32) -> Ptr:
+    let lc: Ptr = ptr_calloc(1, 4 as U64)
+    let gp: Ptr = hub_format("%s/vg_4f_64x64.gif" as Ptr, D_VID)
+    let buf: Ptr = slurp(gp, lc)
+    let n: I32 = ptr_read_i32(lc)
+    ptr_free(gp)
+    ptr_free(lc)
+    when buf == null || n <= 0:
+        return null
+    let hp: Ptr = agif_decode(buf, n)
+    ptr_free(buf)
+    when hp == null:
+        return null
+    let v: HubVideo = (*(hp as *HubVideo))
+    hub_video_set_delay(v, 0 as U32, d0 as U32)
+    hub_video_set_delay(v, 1 as U32, d1 as U32)
+    hub_video_set_delay(v, 2 as U32, d2 as U32)
+    hub_video_set_delay(v, 3 as U32, d3 as U32)
+    return hp
+
+# ----------------------------------------------------------------
+# 二、音轨：两支真夹具 —— 经典头（布局未声明）与 EXTENSIBLE（5.1）
+# ----------------------------------------------------------------
+fn load_audio(name: Ptr, lenout: Ptr) -> Ptr:
+    let p: Ptr = hub_format("%s/%s.wav" as Ptr, D_AUD, name)
+    let buf: Ptr = slurp(p, lenout)
+    ptr_free(p)
+    when buf == null:
+        return null
+    let ap: Ptr = wav_decode(buf, ptr_read_i32(lenout))
+    ptr_free(buf)
+    return ap
+
+# 字幕：三条 cue，第二条两行 —— 覆盖「跨帧的 cue」「末点」「多行」三种位置
+const SRT_TXT: Ptr = "1\n00:00:00,200 --> 00:00:01,500\ncue one\n\n2\n00:00:02,000 --> 00:00:03,200\ncue two\n\n3\n00:00:03,500 --> 00:00:03,600\nline a\nline b\n"
+
+# ----------------------------------------------------------------
+# 三、取样腿：帧号 / 样本帧号 / cue 号 三把尺在同一个 t 上
+# ----------------------------------------------------------------
+# 时长表 1e6 / 2e6 / 5e5 / 1e5 ⇒ 累计边界 1,000,000 / 3,000,000 / 3,500,000 / 3,600,000
+fn leg_sync():
+    let hp: Ptr = load_video(1000000, 2000000, 500000, 100000)
+    u("av.vid.ok", yes(hp != null), 1)
+    let v: HubVideo = (*(hp as *HubVideo))
+    u("av.vid.frames", hub_video_frame_count(v) as I32, 4)
+    u("av.vid.w", hub_video_width(v) as I32, VW)
+    u("av.vid.h", hub_video_height(v) as I32, VH)
+    u("av.vid.ch", hub_video_channels(v) as I32, 3)
+    u("av.vid.depth", hub_video_depth(v) as I32, 8)
+    u("av.vid.stride", v.row_stride as I32, VW * 3)
+    # ---- 手设时长表的逐格读数（这一组是后面所有边界的**地基**，先各自钉死）
+    u64("av.delay.0", (hub_video_delay(v, 0 as U32) as U64), 1000000 as U64)
+    u64("av.delay.1", (hub_video_delay(v, 1 as U32) as U64), 2000000 as U64)
+    u64("av.delay.2", (hub_video_delay(v, 2 as U32) as U64), 500000 as U64)
+    u64("av.delay.3", (hub_video_delay(v, 3 as U32) as U64), 100000 as U64)
+    u64("av.dur", hub_video_duration_us(v), 3600000 as U64)
+    # ---- 帧号：边界由累计时长给出（手算；末段之后一律钳末帧）
+    u("av.f.0", hub_video_frame_at_us(v, 0 as U64) as I32, 0)
+    u("av.f.999999", hub_video_frame_at_us(v, 999999 as U64) as I32, 0)
+    u("av.f.1e6", hub_video_frame_at_us(v, 1000000 as U64) as I32, 1)
+    u("av.f.2999999", hub_video_frame_at_us(v, 2999999 as U64) as I32, 1)
+    u("av.f.3e6", hub_video_frame_at_us(v, 3000000 as U64) as I32, 2)
+    u("av.f.3499999", hub_video_frame_at_us(v, 3499999 as U64) as I32, 2)
+    u("av.f.35e5", hub_video_frame_at_us(v, 3500000 as U64) as I32, 3)
+    u("av.f.36e5", hub_video_frame_at_us(v, 3600000 as U64) as I32, 3)
+    u("av.f.pastend", hub_video_frame_at_us(v, 9999999999 as U64) as I32, 3)
+    # ---- 音轨：经典头的 6 声道 —— 布局**未声明**，挂上来还是未声明
+    let al: Ptr = ptr_calloc(1, 4 as U64)
+    let c6: Ptr = load_audio("w16_ch6" as Ptr, al)
+    u("av.a.classic", yes(c6 != null), 1)
+    let a6: HubAudio = (*(c6 as *HubAudio))
+    u("av.a6.ch", a6.channels as I32, 6)
+    u("av.a6.rate", a6.sample_rate as I32, 48000)
+    u("av.a6.frames", a6.frame_count as I32, 4)
+    u("av.a6.layout.undecl", a6.layout as I32, HUB_AUDIO_LAYOUT_UNDECLARED as I32)
+    u("av.att6.ok", hub_video_attach_audio(hp, 0 as U64, a6), 0)
+    let v6: HubVideo = (*(hp as *HubVideo))
+    u("av.att6.layout", hub_video_audio_layout(v6) as I32, HUB_AUDIO_LAYOUT_UNDECLARED as I32)
+    u("av.att6.rate", hub_video_audio_rate(v6) as I32, 48000)
+    u("av.att6.ch", hub_video_audio_channels(v6) as I32, 6)
+    u("av.att6.bytes", v6.audio.len as I32, 4 * 6 * 4)
+    # ★这一格钉「视频侧不替文件猜布局」：源未声明 ⇒ 别名视图交回的 frame_count 也是
+    #   **从字节数算出来的**（96/24），不是某个被猜出来的声道数
+    let back6: HubAudio = hub_video_audio(v6)
+    u("av.back6.frames", back6.frame_count as I32, 4)
+    u("av.back6.layout", back6.layout as I32, HUB_AUDIO_LAYOUT_UNDECLARED as I32)
+    # ---- 换成 EXTENSIBLE 的同一批样本：布局这才是有产地的那个值
+    let e6p: Ptr = load_audio("w_ext6" as Ptr, al)
+    u("av.a.ext", yes(e6p != null), 1)
+    let a51: HubAudio = (*(e6p as *HubAudio))
+    u("av.a51.layout", a51.layout as I32, HUB_AUD_LAYOUT_SURROUND_51 as I32)
+    u("av.a51.bits", hub_audio_layout_channels(a51.layout), 6)
+    u("av.att51.ok", hub_video_attach_audio(hp, 1500000 as U64, a51), 0)
+    let vv: HubVideo = (*(hp as *HubVideo))
+    u("av.att51.layout", hub_video_audio_layout(vv) as I32, HUB_AUD_LAYOUT_SURROUND_51 as I32)
+    u64("av.att51.start", hub_video_audio_start_us(vv), 1500000 as U64)
+    # 别名视图：样本区指进视频地基，frame_count 从字节数算
+    let back: HubAudio = hub_video_audio(vv)
+    u("av.alias.data", yes(back.samples.data == vv.audio.data), 1)
+    u("av.alias.frames", back.frame_count as I32, 4)
+    u("av.alias.layout", back.layout as I32, HUB_AUD_LAYOUT_SURROUND_51 as I32)
+    # ---- 样本帧号：rel=10 → 0 与 rel=11 → 1 这一对分开「就近」与「下取整」
+    #      （48 kHz 的半帧 = 10.4167 µs；下取整会把 rel=11 也读成 0）
+    u("av.sf.before", yes(hub_video_audio_frame_at(vv, 1499999 as U64) == (0 as I64 - 1 as I64)), 1)
+    u("av.sf.0", yes(hub_video_audio_frame_at(vv, 1500000 as U64) == (0 as I64)), 1)
+    u("av.sf.10", yes(hub_video_audio_frame_at(vv, 1500010 as U64) == (0 as I64)), 1)
+    u("av.sf.11", yes(hub_video_audio_frame_at(vv, 1500011 as U64) == (1 as I64)), 1)
+    u("av.sf.21", yes(hub_video_audio_frame_at(vv, 1500021 as U64) == (1 as I64)), 1)
+    u("av.sf.32", yes(hub_video_audio_frame_at(vv, 1500032 as U64) == (2 as I64)), 1)
+    u("av.sf.42", yes(hub_video_audio_frame_at(vv, 1500042 as U64) == (2 as I64)), 1)
+    u("av.sf.53", yes(hub_video_audio_frame_at(vv, 1500053 as U64) == (3 as I64)), 1)
+    u("av.sf.clamp", yes(hub_video_audio_frame_at(vv, 1500100 as U64) == (3 as I64)), 1)
+    u("av.sf.clamp.big", yes(hub_video_audio_frame_at(vv, 3000000 as U64) == (3 as I64)), 1)
+    # ★钳位的**边界格**：4 帧 × 48 kHz ⇒ `last = 4`，而 rel=73…93 µs 折出来的 f **恰好等于 4**。
+    #   上面两格的时刻折出的是 48000/72005 这种远超 last 的数 —— 「f >= last」与「f > last」
+    #   在那些时刻同解，只有 f == last 这一格能把两种写法分开（§271 实测：撤掉 `>=` 的等号
+    #   之后全门禁只有这两格红）。rel=94 ⇒ f=5 又回到同解，所以这一小段是**唯一**有分辨力的地方。
+    u("av.sf.edge", yes(hub_video_audio_frame_at(vv, 1500073 as U64) == (4 as I64 - 1 as I64)), 1)
+    u("av.sf.edge2", yes(hub_video_audio_frame_at(vv, 1500093 as U64) == (4 as I64 - 1 as I64)), 1)
+    u("av.sf.next", yes(hub_video_audio_frame_at(vv, 1500094 as U64) == (4 as I64 - 1 as I64)), 1)
+    # ---- 逐声道真值：python `wave` 写进夹具的 int16（外部读手的数，不是本仓算的）
+    #      帧 0 = 32767,-32768,1,-2,12345,-23456 / 帧 1 = 32703,-32704,-63,62,12281,-23392
+    #      帧 3 = 32575,-32576,-191,190,12153,-23264（满幅值在 /32768 下**精确**可逆）
+    u("av.s.f0.c0", hub_audio_q16(hub_audio_channel_at(back, 0, 0)), 32767)
+    u("av.s.f0.c1", hub_audio_q16(hub_audio_channel_at(back, 0, 1)), 0 - 32768)
+    u("av.s.f0.c2", hub_audio_q16(hub_audio_channel_at(back, 0, 2)), 1)
+    u("av.s.f0.c3", hub_audio_q16(hub_audio_channel_at(back, 0, 3)), 0 - 2)
+    u("av.s.f0.c4", hub_audio_q16(hub_audio_channel_at(back, 0, 4)), 12345)
+    u("av.s.f0.c5", hub_audio_q16(hub_audio_channel_at(back, 0, 5)), 0 - 23456)
+    u("av.s.f1.c0", hub_audio_q16(hub_audio_channel_at(back, 1, 0)), 32703)
+    u("av.s.f1.c3", hub_audio_q16(hub_audio_channel_at(back, 1, 3)), 62)
+    u("av.s.f1.c5", hub_audio_q16(hub_audio_channel_at(back, 1, 5)), 0 - 23392)
+    u("av.s.f3.c0", hub_audio_q16(hub_audio_channel_at(back, 3, 0)), 32575)
+    u("av.s.f3.c4", hub_audio_q16(hub_audio_channel_at(back, 3, 4)), 12153)
+    u("av.s.f3.c5", hub_audio_q16(hub_audio_channel_at(back, 3, 5)), 0 - 23264)
+    # LFE（掩码值 8 = bit 3）在 5.1 里是第 4 列：`layout_bit` 回的是**位号**不是掩码值，
+    # 这一格钉「列序 = 掩码位号升序」而不只是「一共六列」（写成 8 就是把两者当同一件事）
+    u("av.s.lfe.name", hub_audio_layout_bit(HUB_AUD_LAYOUT_SURROUND_51, 3), 3)
+    u("av.s.lfe.mask", HUB_AUD_CH_LFE as I32, 8)
+    u("av.s.lfe.val", hub_audio_q16(hub_audio_channel_at(back, 0, 3)), 0 - 2)
+    # ---- 字幕：SRT 三条 cue 挂上同一颗
+    let sub: Ptr = srt_decode(SRT_TXT, hub_strlen(SRT_TXT))
+    u("av.sub.ok", yes(sub != null), 1)
+    u("av.sub.count", hub_subtitle_count(sub), 3)
+    u("av.attsub.ok", hub_video_attach_subtitle(hp, *(sub as *HubSubtitle)), 0)
+    let vs: HubVideo = (*(hp as *HubVideo))
+    u("av.sub.attached", hub_video_sub_count(vs), 3)
+    u("av.sub.fmt", hub_video_sub_format(vs), HUB_SUB_FMT_SRT)
+    let vsub: HubSubtitle = hub_video_subtitle(vs)
+    u("av.sub.alias", yes(vsub.text.data == vs.sub_text.data), 1)
+    u("av.sub.cues.alias", yes(vsub.cues.data == vs.subs.data), 1)
+    u64("av.sub.cue0.start", hub_subtitle_cue_start(vsub as Ptr, 0), 200000 as U64)
+    u64("av.sub.cue0.end", hub_subtitle_cue_end(vsub as Ptr, 0), 1500000 as U64)
+    u("av.sub.cue2.tlen", hub_subtitle_cue_text_len(vsub as Ptr, 2), 13)
+    # ---- ★三把尺在同一个 t 上的联合读数（每一格都是手算的三条边界之一）
+    # t=1,500,000：第 1 帧（1e6 ≤ t < 3e6）；cue0 的**末点** ⇒ 取不到；音轨第 0 个样本帧
+    u("av.j1.frame", hub_video_frame_at_us(vs, 1500000 as U64) as I32, 1)
+    u("av.j1.cue", hub_video_subtitle_at(vs, 1500000 as U64), 0 - 1)
+    u("av.j1.sample", yes(hub_video_audio_frame_at(vs, 1500000 as U64) == (0 as I64)), 1)
+    # t=1,499,999：同一帧、cue0 还在、音轨还没开始
+    u("av.j2.frame", hub_video_frame_at_us(vs, 1499999 as U64) as I32, 1)
+    u("av.j2.cue", hub_video_subtitle_at(vs, 1499999 as U64), 0)
+    u("av.j2.sample", yes(hub_video_audio_frame_at(vs, 1499999 as U64) == (0 as I64 - 1 as I64)), 1)
+    # t=1,500,021：第 1 帧、无 cue、样本帧 1（就近：1.008 → 1）
+    u("av.j3.frame", hub_video_frame_at_us(vs, 1500021 as U64) as I32, 1)
+    u("av.j3.cue", hub_video_subtitle_at(vs, 1500021 as U64), 0 - 1)
+    u("av.j3.sfx", yes(hub_video_audio_frame_at(vs, 1500021 as U64) == (1 as I64)), 1)
+    let av3: HubAudio = hub_video_audio(vs)
+    u("av.j3.lfe", hub_audio_q16(hub_audio_channel_at(av3, 1, 3)), 62)
+    # t=3,000,000：帧 2（3e6 是帧 2 的起点）、cue1 在（2e6 ≤ t < 3.2e6）、样本钳在末帧 3
+    u("av.j4.frame", hub_video_frame_at_us(vs, 3000000 as U64) as I32, 2)
+    u("av.j4.cue", hub_video_subtitle_at(vs, 3000000 as U64), 1)
+    u("av.j4.sample", yes(hub_video_audio_frame_at(vs, 3000000 as U64) == (3 as I64)), 1)
+    let av4: HubAudio = hub_video_audio(vs)
+    u("av.j4.fr", hub_audio_q16(hub_audio_channel_at(av4, 3, 1)), 0 - 32576)
+    # t=3,500,000：帧 3（末帧）、cue2（多行那条）、样本仍钳 3
+    u("av.j5.frame", hub_video_frame_at_us(vs, 3500000 as U64) as I32, 3)
+    u("av.j5.cue", hub_video_subtitle_at(vs, 3500000 as U64), 2)
+    u("av.j5.lines", hub_subtitle_cue_lines(vsub as Ptr, 2), 2)
+    # 取样口径**只此一处**：视频这一侧的读数必须与直接问 hub_subtitle 一致
+    u("av.delegate.1", hub_video_subtitle_at(vs, 1500000 as U64), hub_subtitle_active_at(sub, 1500000 as U64))
+    u("av.delegate.2", hub_video_subtitle_at(vs, 1499999 as U64), hub_subtitle_active_at(sub, 1499999 as U64))
+    u("av.delegate.3", hub_video_subtitle_at(vs, 3500000 as U64), hub_subtitle_active_at(sub, 3500000 as U64))
+    # ---- ★拷贝语义：释放**源的样本区**，视频那份读数一格不变
+    slice_free(a6.samples)
+    slice_free(a51.samples)
+    let vnow: HubVideo = (*(hp as *HubVideo))
+    u("av.copy.ch", hub_video_audio_channels(vnow) as I32, 6)
+    u("av.copy.layout", hub_video_audio_layout(vnow) as I32, HUB_AUD_LAYOUT_SURROUND_51 as I32)
+    let vcopy: HubAudio = hub_video_audio(vnow)
+    # 挂上去的是**后一份**（EXTENSIBLE 的 a51）：帧 0 列 0 还是 32767，
+    # 而布局是 0x3F —— 这两格合起来才排掉「attach 只是把源指针存下来」
+    u("av.copy.s0", hub_audio_q16(hub_audio_channel_at(vcopy, 0, 0)), 32767)
+    u("av.copy.s3c2", hub_audio_q16(hub_audio_channel_at(vcopy, 3, 2)), 0 - 191)
+    u("av.copy.count", hub_video_sub_count(vnow), 3)
+    let vsubnow: HubSubtitle = hub_video_subtitle(vnow)
+    u64("av.copy.cue1.start", hub_subtitle_cue_start(vsubnow as Ptr, 1), 2000000 as U64)
+    hub_subtitle_free(sub)
+    u("av.copy.afterfree", hub_video_sub_count((*(hp as *HubVideo))), 3)
+    # ---- ★交件自述长度 vs 算出来的 need：两个方向分开钉
+    #   本仓**没有**「samples.len > frames×ch×4」的自然产地 —— 两支 codec 与三个 ctor
+    #   一律把 samples.len 写成算出来的 need，`hub_audio_wrap_buffer` 也只按 need 记账
+    #   （下面 `av.wr.len` 钉的就是这句话：交进来 256 字节的缓冲，自述长度是 96）。
+    #   于是「拷贝按 need 走」这一改在 API 边界上取不到任何可印的差 ⇒ 记名缺口，不假装有判据。
+    #   反方向（自述帧数多到 need 装不下样本区）是**调用方造得出的交件**，挂载这一层
+    #   不许只信自述的数 ⇒ 那格判得住，并且要判住「被拒的挂载不许动已有音轨」。
+    let bigbuf: Ptr = ptr_calloc(256, 1 as U64)
+    let wa: HubAudio = hub_audio_wrap_buffer(bigbuf, 256, 48000, 6, 4)
+    u("av.wr.len", wa.samples.len as I32, 4 * 6 * 4)
+    u("av.wr.frames", wa.frame_count as I32, 4)
+    let liar: HubAudio = wa
+    liar.frame_count = 8 as U32
+    u("av.att.liar", hub_video_attach_audio(hp, 0 as U64, liar), 0 - 3)
+    let vkeep: HubVideo = (*(hp as *HubVideo))
+    u64("av.att.liar.start", hub_video_audio_start_us(vkeep), 1500000 as U64)
+    u("av.att.liar.survive", hub_audio_q16(hub_audio_channel_at(hub_video_audio(vkeep), 0, 0)), 32767)
+    u("av.att.liar.ch", hub_video_audio_channels(vkeep) as I32, 6)
+    # 缓冲比 need 长 ⇒ 挂得进，视频侧记账的仍是 need（不跟着自述的容量走）
+    u("av.att.pad.ok", hub_video_attach_audio(hp, 0 as U64, wa), 0)
+    let vpad: HubVideo = (*(hp as *HubVideo))
+    u("av.att.pad.bytes", vpad.audio.len as I32, 4 * 6 * 4)
+    u("av.att.pad.frames", hub_video_audio(vpad).frame_count as I32, 4)
+    u("av.att.pad.rate", hub_video_audio_rate(vpad) as I32, 48000)
+    u("av.att.pad.layout", hub_video_audio_layout(vpad) as I32, HUB_AUDIO_LAYOUT_UNDECLARED as I32)
+    ptr_free(bigbuf)
+    ptr_free(al)
+    let vf: HubVideo = (*(hp as *HubVideo))
+    hub_video_free(vf)
+    hub_free(hp)
+    return
+
+# ----------------------------------------------------------------
+# 四、U64 承重腿：U32 µs 表达不了的时刻
+# ----------------------------------------------------------------
+fn leg_big():
+    # 每帧 2,000,000,000 µs（单格 U32 装得下）× 4 帧 ⇒ 总时长 8,000,000,000 µs（装不下）
+    let hp: Ptr = load_video(2000000000, 2000000000, 2000000000, 2000000000)
+    let v: HubVideo = (*(hp as *HubVideo))
+    u64("av.big.dur", hub_video_duration_us(v), 8000000000 as U64)
+    # 若累加在 U32 里绕回，读数会是 8e9 − 2^32 = 3,705,032,704 —— 与上面这格必有一红
+    u("av.big.wrap", yes(hub_video_duration_us(v) != (3705032704 as U64)), 1)
+    # U32 能表达的最大时刻 4,294,967,295 µs ≈ 4295 秒：帧区间 [4e9, 6e9) ⇒ 帧 2
+    u("av.big.u32max", hub_video_frame_at_us(v, 4294967295 as U64) as I32, 2)
+    u("av.big.t7e9", hub_video_frame_at_us(v, 7000000000 as U64) as I32, 3)
+    u("av.big.t2e9", hub_video_frame_at_us(v, 2000000000 as U64) as I32, 1)
+    u("av.big.t0", hub_video_frame_at_us(v, 0 as U64) as I32, 0)
+    # 音轨挂在 5,000,000,000 µs（> U32 上限）：起点存得下、算得出
+    let al: Ptr = ptr_calloc(1, 4 as U64)
+    let e6p: Ptr = load_audio("w_ext6" as Ptr, al)
+    u("av.big.aok", yes(e6p != null), 1)
+    let a51: HubAudio = (*(e6p as *HubAudio))
+    u("av.big.attach", hub_video_attach_audio(hp, 5000000000 as U64, a51), 0)
+    let v2: HubVideo = (*(hp as *HubVideo))
+    u64("av.big.start", hub_video_audio_start_us(v2), 5000000000 as U64)
+    u("av.big.sf0", yes(hub_video_audio_frame_at(v2, 5000000000 as U64) == (0 as I64)), 1)
+    u("av.big.sf11", yes(hub_video_audio_frame_at(v2, 5000000011 as U64) == (1 as I64)), 1)
+    u("av.big.before", yes(hub_video_audio_frame_at(v2, 4999999999 as U64) == (0 as I64 - 1 as I64)), 1)
+    # ★这一格是「`rel × rate` 必须算在 64 位里」的**类型伪装不出来**的那个数：
+    #   rel = 40,000 µs ⇒ 真值 1920 帧，早越过末帧 3 ⇒ 该钳 3；
+    #   而 rel = 100,000,000 µs（时刻 5.1e9）时 I32 里 1e8×48000 = 4.8e9 绕回 505,032,704
+    #   ⇒ 除出 505 —— 一个**落在区间内、看上去完全合理**的错帧号。
+    u("av.big.clamp", yes(hub_video_audio_frame_at(v2, 5040000000 as U64) == (3 as I64)), 1)
+    u("av.big.i64", yes(hub_video_audio_frame_at(v2, 5100000000 as U64) == (3 as I64)), 1)
+    # 帧号与样本帧号在同一个「深时刻」上各自说话：t=5,000,000,000 落帧 2（[4e9,6e9)）而音轨第 0 帧
+    u("av.big.frame", hub_video_frame_at_us(v2, 5000000000 as U64) as I32, 2)
+    # ---- 字幕轨也要挂得下这个尺度：cue 用 µs 直接构造（不走 SRT 的 ms 上限）
+    let sb: Ptr = hub_subtitle_new(HUB_SUB_FMT_UNDECLARED, 4, 64)
+    let tx: Ptr = ptr_calloc(16, 1 as U64)
+    hub_memcpy(tx, "deep" as Ptr, 4 as U64)
+    u("av.big.cue1", hub_subtitle_append(sb, 6000000000 as U64, 6500000000 as U64, tx, 4), HUB_SUB_OK)
+    u("av.big.cue2", hub_subtitle_append(sb, 7100000000 as U64, 7600000000 as U64, tx, 4), HUB_SUB_OK)
+    u("av.big.attsub", hub_video_attach_subtitle(hp, *(sb as *HubSubtitle)), 0)
+    let v3: HubVideo = (*(hp as *HubVideo))
+    u("av.big.cue.at", hub_video_subtitle_at(v3, 6400000000 as U64), 0)
+    u("av.big.cue.gap", hub_video_subtitle_at(v3, 6600000000 as U64), 0 - 1)
+    u("av.big.cue.at2", hub_video_subtitle_at(v3, 7100000000 as U64), 1)
+    u("av.big.cue.endpt", hub_video_subtitle_at(v3, 6500000000 as U64), 0 - 1)
+    let vsub: HubSubtitle = hub_video_subtitle(v3)
+    u64("av.big.cue.end", hub_subtitle_cue_end(vsub as Ptr, 1), 7600000000 as U64)
+    # 三条尺在 t=7,100,000,000 上：帧 3（钳末帧）、cue 1、样本钳 3
+    u("av.big.deep.frame", hub_video_frame_at_us(v3, 7100000000 as U64) as I32, 3)
+    u("av.big.deep.cue", hub_video_subtitle_at(v3, 7100000000 as U64), 1)
+    u("av.big.deep.sample", yes(hub_video_audio_frame_at(v3, 7100000000 as U64) == (3 as I64)), 1)
+    # 未声明布局在这一腿里仍然是**未声明**（手工构造的字幕轨不该把音轨布局带歪）
+    u("av.big.sub.fmt", hub_video_sub_format(v3), HUB_SUB_FMT_UNDECLARED)
+    u("av.big.audio.layout", hub_video_audio_layout(v3) as I32, HUB_AUD_LAYOUT_SURROUND_51 as I32)
+    ptr_free(tx)
+    ptr_free(al)
+    hub_subtitle_free(sb)
+    slice_free(a51.samples)
+    let vf: HubVideo = (*(hp as *HubVideo))
+    hub_video_free(vf)
+    hub_free(hp)
+    return
+
+# ----------------------------------------------------------------
+# 五、烧录腿：把当前 cue 画进帧的**副本**，四条像素判据
+# ----------------------------------------------------------------
+fn mkfont(aw: I32) -> Ptr:
+    let atlas: HubImage = hub_image_create(aw as U32, aw as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let f: HubFont = hub_font_create(atlas, FT_PX as U16, (FT_PX + 4) as U16)
+    let fp: Ptr = ptr_calloc(1, HUB_FONT_SIZE as U64)
+    *(fp as *HubFont) = f
+    return fp
+
+# 帧 i 拷成一张独立可自由处置的 HubImage（别名视图直接画会改像素面 ——
+# hub_video_frame 的头注已经把这条代价说死：对返回的视图调用 hub_image_free
+# 等于释放视频的地基）。
+fn frame_copy(v: HubVideo, i: I32) -> HubImage:
+    let dst: HubImage = hub_image_create(hub_video_width(v), hub_video_height(v),
+        hub_video_channels(v), hub_video_depth(v), hub_video_format(v))
+    let fb: I32 = hub_video_frame_bytes(v)
+    ptr_memcpy(dst.pixels.data, hub_video_frame_ptr(v, i as U32), fb as U64)
+    return dst
+
+# 把 cue idx 的文本逐行画进 dst 的字幕带（第一行贴带顶，往下按行距排）
+fn burn_lines(f: Ptr, dst: HubImage, sv: Ptr, idx: I32, buf: Ptr, clipx1: I32) -> I32:
+    let nl: I32 = hub_subtitle_cue_lines(sv, idx)
+    when nl < 0:
+        return 0 - 1
+    let ln: I32 = 0
+    loop:
+        when ln >= nl:
+            break
+        let got: I32 = hub_subtitle_cue_line(sv, idx, ln, buf, 64)
+        when got < 0:
+            return 0 - 1
+        let baseline: I32 = VBAND + FT_PX - 1 + (ln * LSP)
+        hub_font_draw_text(f, dst, buf, 0, got, 2, baseline,
+            hub_color_rgba(255 as U8, 255 as U8, 255 as U8, 255 as U8), 0, VBAND, clipx1, VH)
+        ln = ln + 1
+    return nl
+
+# ★取样→烧录的唯一入口：`idx < 0` 时**一行都不画**并回 0。
+#   这一句是负控制的本体：把「这里没字」的 -1 当索引用，就会画出 cue 0 的字。
+fn burn_at(f: Ptr, dst: HubImage, sv: Ptr, t: U64, buf: Ptr, clipx1: I32) -> I32:
+    let idx: I32 = hub_subtitle_active_at(sv, t)
+    when idx < 0:
+        return 0
+    return burn_lines(f, dst, sv, idx, buf, clipx1)
+
+fn leg_burn():
+    let hp: Ptr = load_video(1000000, 2000000, 500000, 100000)
+    let v: HubVideo = (*(hp as *HubVideo))
+    let al: Ptr = ptr_calloc(1, 4 as U64)
+    let e6p: Ptr = load_audio("w_ext6" as Ptr, al)
+    let a51: HubAudio = (*(e6p as *HubAudio))
+    u("av.burn.audio", hub_video_attach_audio(hp, 1500000 as U64, a51), 0)
+    let sub: Ptr = srt_decode(SRT_TXT, hub_strlen(SRT_TXT))
+    u("av.burn.sub", yes(sub != null), 1)
+    u("av.burn.attsub", hub_video_attach_subtitle(hp, *(sub as *HubSubtitle)), 0)
+    let v2: HubVideo = (*(hp as *HubVideo))
+    let fb: I32 = hub_video_frame_bytes(v2)
+    let stride: I32 = v2.row_stride as I32
+    let bpp: I32 = hub_video_channels(v2) as I32
+    u("av.burn.fb", fb, 12288)
+    u("av.burn.stride", stride, 192)
+    u("av.burn.bpp", bpp, 3)
+    # ---- 字体链：真 TTF 烘出本案要用的那些码点
+    let t: HubTtf = hub_ttf_load("resource/LXGWWenKai-Regular.ttf" as Ptr)
+    u("av.burn.ttf", hub_ttf_ok(t), 1)
+    let rend: Ptr = hub_font_render_create(t as Ptr, FT_PX)
+    u("av.burn.rend", yes(rend != null), 1)
+    let f: Ptr = mkfont(256)
+    let bk: Ptr = ptr_calloc(1, HUB_GLYPH_BAKER_SIZE as U64)
+    u("av.burn.baker", hub_font_baker_create(f, rend, bk), 0)
+    # 三行 cue 文本用到的**全部**字符：c u e 空格 o n w t l i a b（少烘一个就是 -251）
+    u("av.burn.bake", hub_font_bake_text(bk, "cue one two line ab" as Ptr, hub_strlen("cue one two line ab" as Ptr)), 0)
+    ptr_free(bk)
+    let linebuf: Ptr = ptr_calloc(64, 1 as U64)
+    # ---- pristine：末帧（t=3,500,000 那条两行 cue 落在它上面）的 untouched 副本
+    let pristine: HubImage = frame_copy(v2, 3)
+    let pp: Ptr = pristine.pixels.data
+    let vsub: HubSubtitle = hub_video_subtitle(v2)
+    # ①取样落空的一幅（cue0 末点 ⇒ burn_at 回 0）与 ②有 cue 的一幅 —— **同一张底**
+    let none: HubImage = frame_copy(v2, 3)
+    let n_nl: I32 = burn_at(f, none, vsub as Ptr, 1500000 as U64, linebuf, VW)
+    u("av.burn.none.lines", n_nl, 0)
+    let np0: Ptr = none.pixels.data
+    u("av.burn.none.ink", diffbytes(np0, pp, fb), 0)
+    let drawn: HubImage = frame_copy(v2, 3)
+    let nl: I32 = burn_at(f, drawn, vsub as Ptr, 3500000 as U64, linebuf, VW)
+    u("av.burn.lines", nl, 2)
+    let dp: Ptr = drawn.pixels.data
+    # ★判据①：有 cue 与无 cue 两幅**不同**（不比「与谁相同」，比的是这两幅本身）
+    u("av.burn.diff", yes(diffbytes(dp, np0, fb) > 0), 1)
+    # ★判据③：墨不出字幕带 —— 带外（行 0..VBAND-1）与 pristine **逐字节相同**
+    u("av.burn.clip.y", eqbytes(dp, pp, VBAND * stride), 0 - 1)
+    # ★判据②：同序重放逐字节相同（确定性：不许拿上一幅的像素当底）
+    let again: HubImage = frame_copy(v2, 3)
+    burn_at(f, again, vsub as Ptr, 3500000 as U64, linebuf, VW)
+    u("av.burn.deterministic", eqbytes(again.pixels.data, dp, fb), 0 - 1)
+    # 逐区取证（**自洽档**：尺是自家光栅化器，只记数不判对错）
+    inkzone("av.px.two" as Ptr, dp, pp, stride, bpp, VBAND, VH, 0, VW)
+    let two_lo: I32 = IZ_MINY
+    let two_hi: I32 = IZ_MAXY
+    let two_n: I32 = IZ_N
+    u("av.burn.two.inked", yes(two_n > 0), 1)
+    u("av.burn.two.inband", yes(two_lo >= VBAND && two_hi < VH), 1)
+    # ---- ★空 cue 表：同一个时刻（末帧那条本来有字）取样落空 ⇒ 零格墨
+    # ★「零条 cue」的正当构造是**有容量、零条目**：`hub_subtitle_new(fmt, 0, 0)` 交回 null
+    #   （`slice_create` 走 `ptr_calloc(0, 24)`，本宿主 calloc(0) 给 NULL ⇒ 构造函数如实拒）。
+    #   所以这一格先钉住「cap=0 是拒、不是空表」，再用 cap 4/零条目当那个空表。
+    let zc: Ptr = hub_subtitle_new(HUB_SUB_FMT_SRT, 0, 0)
+    u("av.burn.zerocap", yes(zc == null), 1)
+    let empty: Ptr = hub_subtitle_new(HUB_SUB_FMT_SRT, 4, 64)
+    u("av.burn.empty.new", yes(empty != null), 1)
+    u("av.burn.empty", hub_video_attach_subtitle(hp, *(empty as *HubSubtitle)), 0)
+    let v3: HubVideo = (*(hp as *HubVideo))
+    u("av.burn.empty.count", hub_video_sub_count(v3), 0)
+    u("av.burn.empty.at", hub_video_subtitle_at(v3, 3500000 as U64), 0 - 1)
+    let esub: HubSubtitle = hub_video_subtitle(v3)
+    let noburn: HubImage = frame_copy(v3, 3)
+    let en_nl: I32 = burn_at(f, noburn, esub as Ptr, 3500000 as U64, linebuf, VW)
+    u("av.burn.empty.lines", en_nl, 0)
+    u("av.burn.empty.ink", diffbytes(noburn.pixels.data, pp, fb), 0)
+    # ---- ★横向裁剪：把 clip 收到 x<40，那之后的竖带必须一格不动
+    let narrow: HubImage = frame_copy(v2, 3)
+    burn_lines(f, narrow, vsub as Ptr, 2, linebuf, 40)
+    let wp: Ptr = narrow.pixels.data
+    u("av.burn.clip.x", eqbytes(hub_ptr_add(wp, 40 * bpp), hub_ptr_add(pp, 40 * bpp), (VH - VBAND) * ((VW - 40) * bpp)), 0 - 1)
+    inkzone("av.px.narrow" as Ptr, wp, pp, stride, bpp, VBAND, VH, 0, VW)
+    let narrow_n: I32 = IZ_N
+    u("av.burn.narrow.maxx", yes(IZ_MAXX < 40), 1)
+    u("av.burn.narrow.less", yes(narrow_n < two_n && narrow_n > 0), 1)
+    # ---- ★单行 cue 的墨带比两行 cue 矮（多行确实往下排，不是画在同一基线上）
+    let one: HubImage = frame_copy(v2, 2)
+    let one_ref: HubImage = frame_copy(v2, 2)
+    burn_lines(f, one, vsub as Ptr, 1, linebuf, VW)
+    u("av.burn.one.lines", hub_subtitle_cue_lines(sub, 1), 1)
+    u("av.burn.one.diff", yes(diffbytes(one.pixels.data, one_ref.pixels.data, fb) > 0), 1)
+    u("av.burn.one.clip", eqbytes(one.pixels.data, one_ref.pixels.data, VBAND * stride), 0 - 1)
+    inkzone("av.px.one" as Ptr, one.pixels.data, one_ref.pixels.data, stride, bpp, VBAND, VH, 0, VW)
+    let one_lo: I32 = IZ_MINY
+    let one_hi: I32 = IZ_MAXY
+    u("av.burn.two.lower", yes(two_hi > one_hi), 1)
+    u("av.burn.two.span", yes((two_hi - two_lo) > (one_hi - one_lo)), 1)
+    # ---- ★纵向裁剪的产地：把基线**压到贴带顶**（baseline = VBAND + 2）⇒ 上伸部（ascender）
+    #      想写的那些行全在带**外**（上方）。带底就是画布底（VH == dh）⇒「墨不出下沿」与
+    #      「不出画布」在这一层是同一句话，**只有上沿能把 cy0 这道守卫单独量出来**：
+    #      §271 实测撤掉行裁剪后原来的判线全绿 —— 因为按 LSP 排的三行字没有任何一行想去带顶之上。
+    let hug: HubImage = frame_copy(v2, 3)
+    hub_font_draw_text(f, hug, "tablet" as Ptr, 0, 6, 2, VBAND + 2,
+        hub_color_rgba(255 as U8, 255 as U8, 255 as U8, 255 as U8), 0, VBAND, VW, VH)
+    let hg: Ptr = hug.pixels.data
+    u("av.burn.hug.clip", eqbytes(hg, pp, VBAND * stride), 0 - 1)
+    inkzone("av.px.hug" as Ptr, hg, pp, stride, bpp, VBAND, VH, 0, VW)
+    u("av.burn.hug.inked", yes(IZ_N > 0), 1)
+    u("av.burn.hug.inband", yes(IZ_MINY >= VBAND && IZ_MAXY < VH), 1)
+    u("av.burn.hug.touched", yes(diffbytes(hg, pp, fb) > 0), 1)
+    # 最后一格：所有绘制都发生在副本上，视频自己的像素面**一格没动**
+    let ref0: HubImage = frame_copy(v2, 0)
+    u("av.burn.face.untouched", eqbytes(hub_video_frame_ptr(v3, 3 as U32), pp, fb), 0 - 1)
+    u("av.burn.face.untouched0", eqbytes(hub_video_frame_ptr(v3, 0 as U32), ref0.pixels.data, fb), 0 - 1)
+    hub_image_free(pristine)
+    hub_image_free(none)
+    hub_image_free(drawn)
+    hub_image_free(again)
+    hub_image_free(narrow)
+    hub_image_free(one)
+    hub_image_free(one_ref)
+    hub_image_free(noburn)
+    hub_image_free(hug)
+    hub_image_free(ref0)
+    ptr_free(linebuf)
+    hub_font_free(*(f as *HubFont))
+    ptr_free(f)
+    hub_font_render_free(rend)
+    hub_ttf_free(t)
+    hub_subtitle_free(empty)
+    hub_subtitle_free(sub)
+    slice_free(a51.samples)
+    ptr_free(al)
+    let vf: HubVideo = (*(hp as *HubVideo))
+    hub_video_free(vf)
+    hub_free(hp)
+    return
+
+fn main() -> I32:
+    leg_sync()
+    leg_big()
+    leg_burn()
+    u("av_sync.units", yes(units == TO_UNITS), 1)
+    when fails == 0:
+        hub_println("ALL OK" as Ptr)
+    else:
+        hub_println(hub_format("FAIL: %d mismatches" as Ptr, fails) as Ptr)
+    return 0

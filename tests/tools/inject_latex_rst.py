@@ -18,16 +18,23 @@ tests/cases/rst.bs 的判据确实**承重**（能红），而不是凑出来的
 """
 import os, re, subprocess, sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# ★四份源件/门禁与四份基线各写成**模块级键名** `SRC`/`BASE`/`GATE`/`GBASE`（rst 用 2 后缀），
+#   不再只藏在 `GATES` 一个字典里：`tests/inject_base_sync.sh` 只在模块级**赋值**按键名发现配对，
+#   字典里的四项它一个都读不到 ⇒ 这五份基件此前整件逃在同步网外（bug.md §303 查出）。
+#   字典留着，只是改成引用这些键 —— 下面的跑法一字未动。
+SRC = 'L4-domain/codec/document/latex.bs'
+BASE = 'tests/data/latex_inject_base.bs'
+GATE = 'tests/cases/latex.bs'
+GBASE = 'tests/data/latex_gate_base.bs'
+SRC2 = 'L4-domain/codec/document/rst.bs'
+BASE2 = 'tests/data/rst_inject_base.bs'
+GATE2 = 'tests/cases/rst.bs'
+GBASE2 = 'tests/data/rst_gate_base.bs'
+
 GATES = {
-    'latex': ('L4-domain/codec/document/latex.bs',
-              'tests/data/latex_inject_base.bs',
-              'tests/cases/latex.bs',
-              'tests/data/latex_gate_base.bs'),
-    'rst':   ('L4-domain/codec/document/rst.bs',
-              'tests/data/rst_inject_base.bs',
-              'tests/cases/rst.bs',
-              'tests/data/rst_gate_base.bs'),
+    'latex': (SRC, BASE, GATE, GBASE),
+    'rst':   (SRC2, BASE2, GATE2, GBASE2),
 }
 
 # 文件里的 "\n" 是**两个字符**（反斜杠 + n），Python 串里要写 "\\n"。

@@ -1,0 +1,397 @@
+# ================================================================
+# @title: 定时文本语法公共件（SRT / WebVTT 共用的那一小块）
+# @layer: codec/video
+# @category: codec
+# @description: 给 `srt.bs` 与 `vtt.bs` 共用的**纯语法件**：行扫描（LF/CRLF/CR 三种换行）、
+#   UTF-8 BOM 剥离、块首行分类（cue / NOTE / STYLE / REGION / X-TIMESTAMP-MAP）、
+#   时间戳 `H:M:S<sep>mmm` 解析与写出、时序行 `... --> ...` 切分、内联标记字节的明拒判定。
+#   ★**只共享真正同构的那几件**：两支语法在「毫秒分隔符是哪个字节」「要不要写序号行」
+#     「有没有文件标识」这三处**本来就不同**，那些判据一律留在各自的文件里 ——
+#     把它们塞进公共件就成了「一个参数顺手支持两家」，正是过拟合的温床。
+#   这里共享的是**参数化的同构**：`sep` 由调用方交进来（SRT 交 `,`=44、VTT 交 `.`=46），
+#   `allow_short` 由调用方交进来（只有 VTT 允许省小时），`reject_amp` 同理。
+#   于是「各只认自家的分隔符」这句话的落点是**调用点上的那个常量**，门禁能对着它注入。
+#   ★错误码不回布尔：门禁要的是「哪一种形状落在哪一格」，一个 Bool 会把
+#     「位数顶到三位」和「分秒 ≥60」压成同一个读数（那种红集没有分辨力）。
+# @related: L4-domain/codec/video/srt.bs, L4-domain/codec/video/vtt.bs, L4-domain/media/hub_subtitle.bs,
+#   L1-base/hub_ptr.bs, L2-structure/hub_slice.bs
+# @ai_keywords: timed text, SRT, WebVTT, 时间戳, 换行, BOM, 语法公共件
+# @usage: tt_line / tt_timestamp / tt_timing_line / tt_kind / tt_write_us；bash tests/run.sh srt
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码（每条都要在门禁里有一格具体读数；明拒要有名字）
+# ----------------------------------------------------------------
+const TT_OK: I32 = 0
+const TT_E_BOUNDS: I32 = -1     # 空指针 / 区间越出缓冲 / 长度为负 / 暂存分配失败
+const TT_E_DIGIT: I32 = -2      # 该段不是 1..2 位十进制（非数字、空段、**三位以上**都算这一档）
+const TT_E_GROUPS: I32 = -3     # 冒号分段数不符（SRT 要 3 段；VTT 要 2 或 3 段）
+const TT_E_RANGE: I32 = -4      # 分或秒 ≥ 60
+const TT_E_FSEP: I32 = -5       # 毫秒分隔符不是调用方那一个 / 其后的位数不是恰好 3
+const TT_E_ARROW: I32 = -6      # 时序行里没有「空格 + '-->' + 空格」那五个字节
+const TT_E_MARK: I32 = -7       # 文本含明拒的标记字节（`<`；VTT 另加 `&`）
+
+# 块首行分类
+const TT_BLK_CUE: I32 = 0       # 可能是字幕块
+const TT_BLK_NOTE: I32 = 1      # VTT 注释块：整块跳过，不进 IR
+const TT_BLK_STYLE: I32 = 2     # VTT 样式块
+const TT_BLK_REGION: I32 = 3    # VTT 区域定义块
+const TT_BLK_MAP: I32 = 4       # VTT X-TIMESTAMP-MAP：与外部媒体时钟挂钩，本层没有那条时间轴
+
+# 可写时间戳的上界：99:59:59.999（小时只有两位可写）
+const TT_TS_MAX_MS: I64 = 359999999 as I64
+
+# ----------------------------------------------------------------
+# 二、字节层的读法
+# ----------------------------------------------------------------
+# UTF-8 BOM：有则回 3（要跳过的字节数），没有回 0。只在**偏移 0** 判 —— BOM 出现在
+# 文件中间就是文本内容，替它做「再剥一次」的决定会把可见字符吃掉。
+fn tt_bom(data: Ptr, n: I32) -> I32:
+    when data == null || n < 3:
+        return 0
+    when (ptr_read_u8(data) as I32) != 0xEF:
+        return 0
+    when (ptr_read_u8(hub_ptr_add(data, 1)) as I32) != 0xBB:
+        return 0
+    when (ptr_read_u8(hub_ptr_add(data, 2)) as I32) != 0xBF:
+        return 0
+    return 3
+
+# 取一行：`out_len` 回内容字节数（**不含**终结符）、`out_eol` 回终结符字节数
+# （1=LF、2=CRLF、1=CR、0=文件末尾没有换行），返回值 = 下一行的起始下标。
+# ★三种换行都在这里归一：`CRLF` 的两个字节只被消费掉，绝不进文本本体 ——
+#   文本区一旦混进 CR，`hub_subtitle_append` 会按 HUB_SUB_E_CTRL 整条拒掉
+#   （那是 IR 层的口径，这里是它唯一的上游）。
+# ★「空行」的判据是**内容长度为 0**：一行里只有空格不算空行，它照原文进文本。
+#   替文件把 "   " 读成空行就是猜。
+fn tt_line(data: Ptr, n: I32, pos: I32, out_len: Ptr, out_eol: Ptr) -> I32:
+    when data == null || n < 0 || pos < 0 || pos > n:
+        return TT_E_BOUNDS
+    let j: I32 = pos
+    loop:
+        when j >= n:
+            break
+        let c: I32 = ptr_read_u8(hub_ptr_add(data, j)) as I32
+        when c == 10 || c == 13:
+            break
+        j = j + 1
+    let clen: I32 = j - pos
+    let eol: I32 = 0
+    when j < n:
+        let c2: I32 = ptr_read_u8(hub_ptr_add(data, j)) as I32
+        when c2 == 10:
+            eol = 1
+        when c2 == 13:
+            eol = 1
+            when j + 1 < n:
+                when (ptr_read_u8(hub_ptr_add(data, j + 1)) as I32) == 10:
+                    eol = 2
+    ptr_write_i32(out_len, clen)
+    ptr_write_i32(out_eol, eol)
+    return pos + clen + eol
+
+# 前缀判定：`s` 的前 `plen` 字节与字面串逐字节相等。
+fn tt_prefix(s: Ptr, plen: I32, p: Ptr) -> Bool:
+    when s == null || p == null:
+        return false
+    let n: I32 = hub_strlen(p)
+    when plen < n:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let a: I32 = ptr_read_u8(hub_ptr_add(s, i)) as I32
+        let b: I32 = ptr_read_u8(hub_ptr_add(p, i)) as I32
+        when a != b:
+            return false
+        i = i + 1
+    return true
+
+# 整行等于某个字面串（先比长度再比字节 —— `WEBVTTx` 不是 `WEBVTT`）
+fn tt_line_eq(s: Ptr, plen: I32, p: Ptr) -> Bool:
+    when plen != hub_strlen(p):
+        return false
+    return tt_prefix(s, plen, p)
+
+# ----------------------------------------------------------------
+# 三、块首行分类（两支解码共用同一把分类器，两趟解析才不会分头长）
+# ----------------------------------------------------------------
+# ★判据只看**首行的字节前缀**，不看内容：`NOTE` 之后可以是任意文本，`STYLE`/`REGION`
+#   之后的内容本层根本不解释。大小写敏感：把 `note` 折成 `NOTE` 就是替作者猜
+#   「他大概想写注释块」，而小写的 `note` 在 VTT 里是一个合法的 cue 标识符。
+fn tt_kind(first: Ptr, len: I32) -> I32:
+    when first == null || len <= 0:
+        return TT_BLK_CUE
+    when tt_prefix(first, len, "NOTE" as Ptr):
+        return TT_BLK_NOTE
+    when tt_prefix(first, len, "STYLE" as Ptr):
+        return TT_BLK_STYLE
+    when tt_prefix(first, len, "REGION" as Ptr):
+        return TT_BLK_REGION
+    when tt_prefix(first, len, "X-TIMESTAMP-MAP" as Ptr):
+        return TT_BLK_MAP
+    return TT_BLK_CUE
+
+# ----------------------------------------------------------------
+# 四、时间戳
+# ----------------------------------------------------------------
+# 一段十进制：1..2 位，值交回 I64 槽。**三位即拒**（这就是「位数上限」的落点，
+# 也正因为如此，`I64` 溢出在这一层没有产地 —— 见头注）。
+fn tt_group(data: Ptr, pos: I32, len: I32, out: Ptr) -> I32:
+    when data == null || out == null || len < 1 || len > 2:
+        return TT_E_DIGIT
+    let v: I64 = 0 as I64
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = ptr_read_u8(hub_ptr_add(data, pos + i)) as I32
+        when c < 48 || c > 57:
+            return TT_E_DIGIT
+        v = (v * (10 as I64)) + ((c - 48) as I64)
+        i = i + 1
+    ptr_write_i64(out, v)
+    return TT_OK
+
+# 纯十进制整段（SRT 的序号行）：1..10 位，值交回 I64 槽。
+# ★上限 10 位是为了「值一定装得进 I64」；再长就是 TT_E_DIGIT，不做截断。
+fn tt_digits_value(data: Ptr, pos: I32, len: I32, out: Ptr) -> I32:
+    when data == null || out == null || len < 1 || len > 10:
+        return TT_E_DIGIT
+    let v: I64 = 0 as I64
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = ptr_read_u8(hub_ptr_add(data, pos + i)) as I32
+        when c < 48 || c > 57:
+            return TT_E_DIGIT
+        v = (v * (10 as I64)) + ((c - 48) as I64)
+        i = i + 1
+    ptr_write_i64(out, v)
+    return TT_OK
+
+# 时间戳：`[pos, pos+len)` 必须**整段**被语法吃掉，不留尾随字节。
+# 「不留尾」顺手替本层做掉了两件明拒：VTT 的 cue settings（`align:start`、`line:0`）
+#   与任何手写尾注 —— 落点是 TT_E_FSEP（毫秒位后还有字节）或 TT_E_GROUPS
+#   （settings 里的冒号把分段数顶过 3）。两支各有一格钉住这两种形状。
+# `sep` = 毫秒分隔符**必须是哪一个字节**（SRT 交 44 ','，VTT 交 46 '.'）：
+#   另一家的写法在这里就是 TT_E_FSEP —— 这是「不是只对着 SRT 过拟合」的承重面。
+# `allow_short` = 是否允许省小时（只有 VTT 交 true）。
+# µs 交回 I64 槽（真值域 ≤ 3.6e11，U64 的读取端再转）。
+fn tt_timestamp(data: Ptr, n: I32, pos: I32, len: I32, sep: I32, allow_short: Bool, out_us: Ptr) -> I32:
+    when data == null || out_us == null || len < 0 || pos < 0 || (pos + len) > n:
+        return TT_E_BOUNDS
+    when len == 0:
+        return TT_E_GROUPS
+    let end: I32 = pos + len
+    let c1: I32 = -1
+    let c2: I32 = -1
+    let c3: I32 = -1
+    let i: I32 = pos
+    loop:
+        when i >= end:
+            break
+        when (ptr_read_u8(hub_ptr_add(data, i)) as I32) == 58:
+            when c1 < 0:
+                c1 = i
+            else:
+                when c2 < 0:
+                    c2 = i
+                else:
+                    c3 = i
+        i = i + 1
+    when c3 >= 0:
+        return TT_E_GROUPS
+    when c1 < 0:
+        return TT_E_GROUPS
+    when c2 < 0:
+        when allow_short == false:
+            return TT_E_GROUPS
+    # 最后一段里找毫秒分隔符：它必须在最后一段之内，且其后**恰好三位**
+    let last: I32 = c1 + 1
+    when c2 >= 0:
+        last = c2 + 1
+    let fp: I32 = -1
+    let k: I32 = last
+    loop:
+        when k >= end:
+            break
+        when (ptr_read_u8(hub_ptr_add(data, k)) as I32) == sep:
+            fp = k
+            break
+        k = k + 1
+    when fp < 0:
+        return TT_E_FSEP
+    when (end - fp - 1) != 3:
+        return TT_E_FSEP
+    let vals: Ptr = ptr_calloc(3, 8 as U64)
+    when vals == null:
+        return TT_E_BOUNDS
+    let h: I64 = 0 as I64
+    let m: I64 = 0 as I64
+    let sec: I64 = 0 as I64
+    let sec_pos: I32 = c1 + 1
+    let rc: I32 = TT_OK
+    when c2 >= 0:
+        rc = tt_group(data, pos, c1 - pos, vals)
+        when rc == TT_OK:
+            h = ptr_read_i64(vals)
+            rc = tt_group(data, c1 + 1, c2 - c1 - 1, hub_ptr_add(vals, 8))
+            when rc == TT_OK:
+                m = ptr_read_i64(hub_ptr_add(vals, 8))
+                sec_pos = c2 + 1
+    else:
+        rc = tt_group(data, pos, c1 - pos, hub_ptr_add(vals, 8))
+        when rc == TT_OK:
+            m = ptr_read_i64(hub_ptr_add(vals, 8))
+    when rc == TT_OK:
+        rc = tt_group(data, sec_pos, fp - sec_pos, hub_ptr_add(vals, 16))
+        when rc == TT_OK:
+            sec = ptr_read_i64(hub_ptr_add(vals, 16))
+    when rc == TT_OK:
+        when m >= (60 as I64) || sec >= (60 as I64):
+            rc = TT_E_RANGE
+    let ms: I64 = 0 as I64
+    when rc == TT_OK:
+        let j: I32 = 0
+        loop:
+            when j >= 3:
+                break
+            let c: I32 = ptr_read_u8(hub_ptr_add(data, fp + 1 + j)) as I32
+            when c < 48 || c > 57:
+                rc = TT_E_FSEP
+                j = 3
+            else:
+                ms = (ms * (10 as I64)) + ((c - 48) as I64)
+                j = j + 1
+    ptr_free(vals)
+    when rc != TT_OK:
+        return rc
+    let total_ms: I64 = (((h * (3600 as I64)) + (m * (60 as I64)) + sec) * (1000 as I64)) + ms
+    ptr_write_i64(out_us, total_ms * (1000 as I64))
+    return TT_OK
+
+# 时序行里的箭头：形状写死为「空格 + '-' + '-' + '>' + 空格」那五个字节
+#   （`-->` 是**连字符连字符大于号**，不是三个连字符 —— 门禁里有一格把 `-- >`、`-->`
+#   外加两个空格这种写法钉在 TT_E_ARROW 上，另一格钉 `->` 只有两字符的写法）。
+# 多一个空格、少一个空格都是找不到（TT_E_ARROW）—— 替文件容错就是猜它想要什么。
+fn tt_arrow(data: Ptr, pos: I32, len: I32) -> I32:
+    let end: I32 = pos + len
+    let i: I32 = pos
+    loop:
+        when (i + 4) >= end:
+            break
+        let a0: I32 = ptr_read_u8(hub_ptr_add(data, i)) as I32
+        let a1: I32 = ptr_read_u8(hub_ptr_add(data, i + 1)) as I32
+        let a2: I32 = ptr_read_u8(hub_ptr_add(data, i + 2)) as I32
+        let a3: I32 = ptr_read_u8(hub_ptr_add(data, i + 3)) as I32
+        let a4: I32 = ptr_read_u8(hub_ptr_add(data, i + 4)) as I32
+        when a0 == 32 && a1 == 45 && a2 == 45 && a3 == 62 && a4 == 32:
+            return i
+        i = i + 1
+    return -1
+
+fn tt_timing_line(data: Ptr, n: I32, pos: I32, len: I32, sep: I32, allow_short: Bool, out_s: Ptr, out_e: Ptr) -> I32:
+    when data == null || out_s == null || out_e == null:
+        return TT_E_BOUNDS
+    when len < 0 || pos < 0 || (pos + len) > n:
+        return TT_E_BOUNDS
+    let a: I32 = tt_arrow(data, pos, len)
+    when a < 0:
+        return TT_E_ARROW
+    let rs: I32 = tt_timestamp(data, n, pos, a - pos, sep, allow_short, out_s)
+    when rs != TT_OK:
+        return rs
+    let bp: I32 = a + 5
+    return tt_timestamp(data, n, bp, (pos + len) - bp, sep, allow_short, out_e)
+
+# ----------------------------------------------------------------
+# 五、文本本体的明拒标记
+# ----------------------------------------------------------------
+# 口径：内联标签一律**明拒**（gap_todo T-SUB-STYLE）。判据是「文本里出现 `<`」，
+# ★**不去辨认它是不是一个真标签** —— 辨认需要一套标签文法，而这套文法今天没有裁判
+#   （本机没有任何字幕解析器可比），于是「像标签的拒、不像的留下」会把同一份内容
+#   读成两种结果。`a < b` 这种写法因此也被拒：这条代价如实记在 T-SUB-STYLE 里。
+# `reject_amp`：VTT 的字符实体（`&amp;` / `&nbsp;`）要先解码才是文本本体，而那张表
+#   同样属于「今天没有裁判」⇒ VTT 交 true，连 `&` 一起拒；SRT 没有实体语义，
+#   交 false（`A & B` 在 SRT 里是合法文本，这一格钉的就是两支**不同**的口径）。
+fn tt_plain(data: Ptr, len: I32, reject_amp: Bool) -> I32:
+    when data == null || len < 0:
+        return TT_E_BOUNDS
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = ptr_read_u8(hub_ptr_add(data, i)) as I32
+        when c == 60:
+            return TT_E_MARK
+        when reject_amp != false:
+            when c == 38:
+                return TT_E_MARK
+        i = i + 1
+    return TT_OK
+
+# ----------------------------------------------------------------
+# 六、写出（编码侧的唯一一把尺）
+# ----------------------------------------------------------------
+# 十进制写进 buf，回字节数；不写结尾 0。buf 至少要 20 字节。
+fn tt_write_dec(buf: Ptr, v: I64) -> I32:
+    when buf == null || v < (0 as I64):
+        return -1
+    let tmp: Ptr = ptr_calloc(20, 1 as U64)
+    when tmp == null:
+        return -1
+    let x: I64 = v
+    let k: I32 = 0
+    loop:
+        when k >= 20:
+            break
+        ptr_write_u8(hub_ptr_add(tmp, k), ((48 as I64) + (x % (10 as I64))) as U8)
+        k = k + 1
+        x = x / (10 as I64)
+        when x == (0 as I64):
+            break
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        ptr_write_u8(hub_ptr_add(buf, i), ptr_read_u8(hub_ptr_add(tmp, (k - 1) - i)))
+        i = i + 1
+    ptr_free(tmp)
+    return k
+
+# 写 12 字节的 `HH:MM:SS<sep>mmm`，回写出的字节数；越出可写范围回 -1。
+# ★µs 折成 ms 是**下取整**（`us / 1000`）：SRT/VTT 的最小粒度就是毫秒，
+#   亚毫秒的 cue 在这一层表达不出来 —— 往返只对**毫秒对齐**的表成立，
+#   编码侧另有一格钉住「折完 end <= start 就交空切片」，不产自家解码器读不回的产物。
+fn tt_write_us(buf: Ptr, us: I64, sep: I32) -> I32:
+    when buf == null || us < (0 as I64):
+        return -1
+    let total_ms: I64 = us / (1000 as I64)
+    when total_ms > TT_TS_MAX_MS:
+        return -1
+    let ms: I64 = total_ms % (1000 as I64)
+    let sec_all: I64 = total_ms / (1000 as I64)
+    let s: I64 = sec_all % (60 as I64)
+    let min_all: I64 = sec_all / (60 as I64)
+    let m: I64 = min_all % (60 as I64)
+    let h: I64 = min_all / (60 as I64)
+    ptr_write_u8(hub_ptr_add(buf, 0), ((48 as I64) + (h / (10 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 1), ((48 as I64) + (h % (10 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 2), 58 as U8)
+    ptr_write_u8(hub_ptr_add(buf, 3), ((48 as I64) + (m / (10 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 4), ((48 as I64) + (m % (10 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 5), 58 as U8)
+    ptr_write_u8(hub_ptr_add(buf, 6), ((48 as I64) + (s / (10 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 7), ((48 as I64) + (s % (10 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 8), sep as U8)
+    ptr_write_u8(hub_ptr_add(buf, 9), ((48 as I64) + (ms / (100 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 10), ((48 as I64) + ((ms / (10 as I64)) % (10 as I64))) as U8)
+    ptr_write_u8(hub_ptr_add(buf, 11), ((48 as I64) + (ms % (10 as I64))) as U8)
+    return 12

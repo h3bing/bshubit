@@ -15,7 +15,7 @@
 """
 import re, subprocess, os, sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMPL = 'bin/bscc'
 DIAG = re.compile(r'^(?P<f>[^\s:]+\.bs):(?P<l>\d+):(?P<c>\d+): \[E1001\] .*不能直接转 Ptr')
 IDENT_BEFORE = re.compile(r'([A-Za-z_]\w*)\s*$')

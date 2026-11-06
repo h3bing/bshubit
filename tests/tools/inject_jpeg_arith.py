@@ -57,7 +57,7 @@ import os
 import subprocess
 import sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/jpeg.bs')
 BASE = os.path.join(ROOT, 'tests/data/jpeg_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/jpeg.bs')

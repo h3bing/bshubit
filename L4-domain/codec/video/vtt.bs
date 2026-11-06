@@ -1,0 +1,324 @@
+# ================================================================
+# @title: WebVTT 字幕编解码器（VTT 文本 ↔ HubSubtitle）
+# @layer: codec/video
+# @category: codec
+# @description: WebVTT ⇄ HubSubtitle。与 srt.bs **同时在场**的意义不是「多支持一种格式」，
+#   而是**互相把对方的写法钉成明拒**：本层的毫秒分隔符只有 `.`，`00:00:01,000` 在这里是
+#   TT_E_FSEP；srt.bs 正相反。两支共用 timed_text.bs，差别全部落在**调用点上的三个常量**
+#   （`VTT_SEP`、`allow_short=true`、`reject_amp=true`）—— 于是「顺手支持另一家」这种改动
+#   一定落在门禁的红集里，不落在注释里。
+#   语法：文件首行**必须逐字节等于 `WEBVTT`**（`WEBVTT - 片名`、`WEBVTTFoo`、`webvtt` 都拒：
+#     头部元数据 `Kind:`/`Language:` 本层没有格子承接，替它「取前半」就是猜）；
+#     紧接其后的那一行必须是空行 —— 头部只有一行，第二行是元数据就拒，不静默丢弃；
+#   块 = 连续非空行；`NOTE` 块整块跳过（注释不是字幕）；`STYLE`/`REGION`/`X-TIMESTAMP-MAP`
+#     **明拒**（样式与定位 → gap_todo T-SUB-STYLE；时间戳映射挂的是外部媒体时钟，
+#     本层没有那条时间轴）。
+#   cue 块 = 可选的**标识符行**（首行不是时序行时按标识符处理并丢弃：IR 的记录只有
+#     起/止/文本偏/文本长四格，给标识符留一格就是「今天没有写入点的字段」）+ 一行
+#     `... --> ...` + 至少一行文本。时间戳可省小时（`MM:SS.mmm`），SRT 不行。
+#   **明拒**（另加 SRT 那一条 `<`）：字符实体 `&amp;`/`&nbsp;` —— VTT 的文本本体是**解码之后**
+#     的那串字节，而解码表今天没有裁判（本机没有任何 VTT 解析器），所以按「出现 `&` 即拒」
+#     这条可判的口径办；cue settings（`align:`/`line:`/`position:`）没有独立错误码，
+#     它是时间戳的尾随字节，落点是 TT_E_FSEP（毫秒位后还有字节）或 TT_E_GROUPS
+#     （settings 里的冒号把分段数顶过 3）—— 两种形状各有一格钉住。
+#   编码侧写规范形：`WEBVTT\n\n` 开头、LF 换行、时间戳**一律写全小时**（12 字节）、
+#     **不写标识符行**（写一个数字标识符就是把 SRT 的序号习惯塞进 VTT）、每块末尾一个空行。
+#     与 SRT 同意的两条：µs 折成毫秒后 `end <= start` 或 `start > 99:59:59.999` ⇒ 交空切片，
+#     不产自家解码器读不回的字节。
+# @related: L4-domain/codec/video/timed_text.bs, L4-domain/codec/video/srt.bs,
+#   L4-domain/media/hub_subtitle.bs, L4-domain/codec/codec_registry.bs
+# @usage: hub_subtitle_free(vtt_decode(data, n))；vtt_encode(p) 返回 VTT 字节切片；
+#   codec_register(vtt_codec()) 后 codec_decode("vtt", data, n)；bash tests/run.sh vtt
+# @ai_keywords: WebVTT, VTT, 字幕, 解码, 编码, WEBVTT 头, NOTE, 明拒
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/codec/video/timed_text.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const VTT_SEP: I32 = 46         # '.' —— 本层的毫秒分隔符，只有这一个
+const VTT_HDR: I32 = 6          # "WEBVTT" 的字节数（首行必须**整行**等于它）
+
+const VT_OK: I32 = 0
+const VT_E: I32 = -1
+
+# ----------------------------------------------------------------
+# 一、第一趟：只量不判
+# ----------------------------------------------------------------
+# 块数按「全部非空行段」过估（NOTE 块也计进去）：cap 只要 ≥ 实际条数就安全，
+# 而**判定只做一遍** —— 两趟各判一次就是两处定义。
+fn vtt_measure(data: Ptr, n: I32, base: I32, ls: Ptr, caps: Ptr) -> I32:
+    let blocks: I32 = 0
+    let tbytes: I32 = 0
+    let pos: I32 = base
+    let inblock: Bool = false
+    loop:
+        when pos >= n:
+            break
+        let nx: I32 = tt_line(data, n, pos, ls, hub_ptr_add(ls, 4))
+        when nx < 0:
+            return VT_E
+        let clen: I32 = ptr_read_i32(ls)
+        when clen == 0:
+            inblock = false
+        else:
+            when inblock == false:
+                inblock = true
+                blocks = blocks + 1
+            tbytes = tbytes + clen + 1
+        pos = nx
+    ptr_write_i32(caps, blocks)
+    ptr_write_i32(hub_ptr_add(caps, 4), tbytes)
+    return VT_OK
+
+# ----------------------------------------------------------------
+# 二、第二趟：逐行状态机
+# ----------------------------------------------------------------
+# stage：0 = 块外；1 = 首行已过、等时序行；2 = 收文本行
+# VTT 的「首行是标识符」与「首行就是时序行」在这里是同一条判据的两侧：
+# 先按时序行解析，解析不过 ⇒ 本行当标识符，下一条必须当时序行。
+fn vtt_close(p: Ptr, scratch: Ptr, tb: I32, start_us: U64, end_us: U64) -> I32:
+    when tb <= 0:
+        return VT_E
+    when tt_plain(scratch, tb, true) != TT_OK:
+        return VT_E                       # `<` 标签与 `&` 实体：明拒
+    return hub_subtitle_append(p, start_us, end_us, scratch, tb)
+
+fn vtt_time(data: Ptr, n: I32, pos: I32, len: I32, iv: Ptr) -> I32:
+    return tt_timing_line(data, n, pos, len, VTT_SEP, true, iv, hub_ptr_add(iv, 8))
+
+fn vtt_fill(data: Ptr, n: I32, base: I32, ls: Ptr, iv: Ptr, p: Ptr, scratch: Ptr) -> I32:
+    let pos: I32 = base
+    let cue: I32 = 0
+    let stage: I32 = 0
+    let skip: Bool = false                # 本块是 NOTE 块：整块不进 IR
+    let tb: I32 = 0
+    let err: I32 = VT_OK
+    loop:
+        when pos >= n:
+            break
+        let nx: I32 = tt_line(data, n, pos, ls, hub_ptr_add(ls, 4))
+        when nx < 0:
+            err = VT_E
+            break
+        let clen: I32 = ptr_read_i32(ls)
+        when clen == 0:
+            when skip == false:
+                when stage > 0:
+                    err = vtt_close(p, scratch, tb,
+                        (ptr_read_i64(iv) as U64), (ptr_read_i64(hub_ptr_add(iv, 8)) as U64))
+                    when err != VT_OK:
+                        break
+                    cue = cue + 1
+            stage = 0
+            skip = false
+            tb = 0
+        else:
+            when skip == false:
+                when stage == 0:
+                    let kind: I32 = tt_kind(hub_ptr_add(data, pos), clen)
+                    when kind == TT_BLK_NOTE:
+                        skip = true
+                    else:
+                        when kind != TT_BLK_CUE:
+                            err = VT_E    # STYLE / REGION / X-TIMESTAMP-MAP：明拒
+                            break
+                        err = vtt_time(data, n, pos, clen, iv)
+                        when err == VT_OK:
+                            stage = 2
+                        else:
+                            stage = 1     # 首行不是时序行 ⇒ 当标识符丢掉
+                        err = VT_OK
+                else:
+                    when stage == 1:
+                        err = vtt_time(data, n, pos, clen, iv)
+                        when err != VT_OK:
+                            break
+                        stage = 2
+                    else:
+                        when tb > 0:
+                            ptr_write_u8(hub_ptr_add(scratch, tb), 10 as U8)
+                            tb = tb + 1
+                        hub_memcpy(hub_ptr_add(scratch, tb), hub_ptr_add(data, pos), clen as U64)
+                        tb = tb + clen
+        pos = nx
+    when err != VT_OK:
+        return err
+    when skip == false:
+        when stage > 0:
+            err = vtt_close(p, scratch, tb,
+                (ptr_read_i64(iv) as U64), (ptr_read_i64(hub_ptr_add(iv, 8)) as U64))
+            when err != VT_OK:
+                return err
+            cue = cue + 1
+    when cue == 0:
+        return VT_E
+    return VT_OK
+
+# ----------------------------------------------------------------
+# 三、解码入口
+# ----------------------------------------------------------------
+fn vtt_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n <= 0:
+        return null
+    let base: I32 = tt_bom(data, n)
+    let ls: Ptr = ptr_calloc(2, 4 as U64)
+    let caps: Ptr = ptr_calloc(2, 4 as U64)
+    let iv: Ptr = ptr_calloc(2, 8 as U64)
+    when ls == null || caps == null || iv == null:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    # 文件标识：首行**整行**等于 WEBVTT
+    let nx0: I32 = tt_line(data, n, base, ls, hub_ptr_add(ls, 4))
+    when nx0 < 0:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    when tt_line_eq(hub_ptr_add(data, base), ptr_read_i32(ls), "WEBVTT" as Ptr) == false:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    # ★紧接 WEBVTT 的那一行**必须是空行**（或文件到此为止）。规范里头部块到第一个空行为止，
+    #   头部里可以有 `Kind:` / `Language:` 这类元数据 —— 本层没有格子承接它们，
+    #   所以不「只取第一行、其余当不存在」：把「头部只有一行」写成判据，多余的那行当场拒。
+    when nx0 < n:
+        let nx1: I32 = tt_line(data, n, nx0, ls, hub_ptr_add(ls, 4))
+        when nx1 < 0:
+            ptr_free(ls)
+            ptr_free(caps)
+            ptr_free(iv)
+            return null
+        when ptr_read_i32(ls) != 0:
+            ptr_free(ls)
+            ptr_free(caps)
+            ptr_free(iv)
+            return null
+    let rc: I32 = vtt_measure(data, n, nx0, ls, caps)
+    when rc != VT_OK:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    let blocks: I32 = ptr_read_i32(caps)
+    let tbytes: I32 = ptr_read_i32(hub_ptr_add(caps, 4))
+    when blocks <= 0 || tbytes <= 0:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    let p: Ptr = hub_subtitle_new(HUB_SUB_FMT_VTT, blocks, tbytes)
+    when p == null:
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    let scratch: Ptr = ptr_calloc((tbytes + 1) as U64, 1 as U64)
+    when scratch == null:
+        hub_subtitle_free(p)
+        ptr_free(ls)
+        ptr_free(caps)
+        ptr_free(iv)
+        return null
+    rc = vtt_fill(data, n, nx0, ls, iv, p, scratch)
+    ptr_free(scratch)
+    ptr_free(ls)
+    ptr_free(caps)
+    ptr_free(iv)
+    when rc != VT_OK:
+        hub_subtitle_free(p)
+        return null
+    return p
+
+# ----------------------------------------------------------------
+# 四、编码：规范形 VTT
+# ----------------------------------------------------------------
+# 头 8 字节 = "WEBVTT\n\n"；每块 = 12 + 5 + 12 + 1 + 文本 + 2。**不写标识符行**（写一个
+# 数字标识符就是把 SRT 的序号习惯塞进 VTT，而 IR 里没有那一格可来源）。
+const VTT_HDR_BYTES: I32 = 8
+
+fn vtt_row_len(tlen: I32) -> I32:
+    return 12 + 5 + 12 + 1 + tlen + 2
+
+fn vtt_encode(p: Ptr) -> HubSlice:
+    when hub_subtitle_ok(p) == false:
+        return slice_create(1 as U8, 0)
+    let cnt: I32 = hub_subtitle_count(p)
+    when cnt <= 0:
+        return slice_create(1 as U8, 0)
+    let tmp: Ptr = ptr_calloc(20, 1 as U64)
+    let text: Ptr = ptr_calloc((hub_subtitle_text_len(p) + 1) as U64, 1 as U64)
+    when tmp == null || text == null:
+        ptr_free(tmp)
+        ptr_free(text)
+        return slice_create(1 as U8, 0)
+    let total: I32 = VTT_HDR_BYTES
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let st: U64 = hub_subtitle_cue_start(p, i)
+        let en: U64 = hub_subtitle_cue_end(p, i)
+        when (tt_write_us(tmp, (st as I64), VTT_SEP) as I32) != 12:
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        when (tt_write_us(tmp, (en as I64), VTT_SEP) as I32) != 12:
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        when (en as I64) / (1000 as I64) <= (st as I64) / (1000 as I64):
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        let tlen: I32 = hub_subtitle_cue_text_len(p, i)
+        when tlen <= 0:
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        total = total + vtt_row_len(tlen)
+        i = i + 1
+    let out: HubSlice = slice_create(1 as U8, total + 1)
+    let w: Ptr = out.data
+    hub_memcpy(w, "WEBVTT\n\n" as Ptr, VTT_HDR_BYTES as U64)
+    let cur: I32 = VTT_HDR_BYTES
+    let k: I32 = 0
+    loop:
+        when k >= cnt:
+            break
+        cur = cur + tt_write_us(hub_ptr_add(w, cur), ((hub_subtitle_cue_start(p, k) as I64)), VTT_SEP)
+        hub_memcpy(hub_ptr_add(w, cur), " --> " as Ptr, 5 as U64)
+        cur = cur + 5
+        cur = cur + tt_write_us(hub_ptr_add(w, cur), ((hub_subtitle_cue_end(p, k) as I64)), VTT_SEP)
+        ptr_write_u8(hub_ptr_add(w, cur), 10 as U8)
+        cur = cur + 1
+        let tn: I32 = hub_subtitle_cue_text(p, k, text, (hub_subtitle_text_len(p) + 1) as I32)
+        when tn < 0:
+            slice_free(out)
+            ptr_free(tmp)
+            ptr_free(text)
+            return slice_create(1 as U8, 0)
+        hub_memcpy(hub_ptr_add(w, cur), text, tn as U64)
+        cur = cur + tn
+        ptr_write_u8(hub_ptr_add(w, cur), 10 as U8)
+        cur = cur + 1
+        ptr_write_u8(hub_ptr_add(w, cur), 10 as U8)
+        cur = cur + 1
+        k = k + 1
+    ptr_free(tmp)
+    ptr_free(text)
+    out.len = cur as U32
+    return out
+
+# ----------------------------------------------------------------
+# 五、挂载入口
+# ----------------------------------------------------------------
+fn vtt_codec() -> Codec:
+    return codec_create("vtt", "vtt", "vtt", vtt_decode, vtt_encode)

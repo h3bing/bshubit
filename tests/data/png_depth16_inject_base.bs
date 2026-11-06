@@ -1,0 +1,972 @@
+# ================================================================
+# @title: PNG 编解码器
+# @layer: codec/image
+# @category: codec
+# @description: HubImage ↔ PNG 双向转换：魔数校验、块解析、zlib 解压、行滤波还原；经 codec_register("png") 挂载。**解压走 `L1-base/hub_deflate.bs` 的 DEFLATE 全集**（stored / 固定 Huffman / 动态 Huffman）+ zlib 容器校验（CM 是 CMF 低 4 位、(CMF*256+FLG)%31==0、FDICT 明确拒绝、Adler-32 尾必验）。2026-09-30 之前这里只有 `png_inflate_stored`（只认 BTYPE=0 直存块），于是**解不了任何外部工具产出的 PNG** —— 实测：zlib 默认压缩的那张解码返回 0，而自产自销那张成功；门禁密度很高（png_roundtrip/png_filter/png_dims/image_cap）却**只覆盖自产自销闭环**，读数比能力宽。现已修掉，实测 zlib 默认压缩（BTYPE=1/2）的 4×4 灰度图逐格解出且与源数据完全相同。
+#   **仍未收的**（不要再把「PNG 支持」读成全支持）：子字节位深（1/2/4-bit 调色板）与**真解 Adam7 交织**。
+#   2026-10-06（bug.md §105）色型 3（调色板 PLTE+tRNS，8-bit 索引按表展开 RGB/RGBA）与
+#   色型 4（灰度+alpha → HUB_IMG_FMT_GRAYA）已收；灰/RGB 的 tRNS 透明键与 PAL 格式编码改**明拒**
+#   （原先一个静默忽略、一个静默编错图），门禁 png_palette 二十条判线 + 五条反向注入验过。
+#   交织：**判定 + 真解都已收口**（T-IMG-03，2026-10-12）。interlace 字段**只接受 0/1**（其余非法回空指针）；1 走七趟重组：各趟按自己的步长散射回**标准布局**缓冲、**每趟独立解滤波**（滤波的「上行」只在同一趟内、不跨趟），散射出的缓冲带行标记 ⇒ 下游直读/调色板路径一行未改。门禁 png_interlace：3 档真实档放行且**逐格等于金标**（金标 = 夹具工具的像素公式，独立于解码器）、2 档伪造档（长度截短）仍拒，**6 条反向注入精确红 6/6**。
+#   顺带纠正一个原先的错误说法：「交织会静默出错图」**不成立** —— 真实 Adam7 恒被长度检查挡下（实测 10 种尺寸全部如此）；但**伪造的等长交织流确实能静默出错图**，那才是补判定的原因。
+#   **实测（2026-09-30）**：一张 68 字节、外部 zlib 产的 PNG（BTYPE=1 固定 Huffman）
+#   整份读入后 `png_decode` 回 0 —— 确认这条边界是真的。
+#   **顺带一条读素材时的坑**：`hub_readfile` 按 `strlen` 取长度，而 PNG 第 8 字节
+#   就是 `0x00` —— 那张 68 字节的图用它只能读出**前 8 字节**，且**不报错**。
+#   读二进制要用 `hub_file_size` + `hub_fopen`/`hub_fread`（库层目前没有这么用的地方，
+#   所以这是**要摄取素材时**才会撞上的坑，不是已发生的 bug）。
+# @related: core.bs, L4-domain/media/hub_image.bs, codec_registry.bs
+# @ai_keywords: hub, png, 编解码, 图像, 魔数
+# @usage: codec_register(png_codec()) 后 codec_decode("png", data, n) 返回 HubImage
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L4-domain/media/hub_image.bs"
+import "L1-base/hub_deflate.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、PNG 常量
+# 魔数：89 50 4E 47 0D 0A 1A 0A（hub.md 记载的小端聚合值
+# 0x0A1A0A0D474E5089 与之一致）；块类型用四字节 ASCII 直接比较
+# ----------------------------------------------------------------
+
+const PNG_TYPE_IHDR: I32 = 0x49484452   # "IHDR" 大端读值（与 png_u32be 对齐）
+const PNG_TYPE_IDAT: I32 = 0x49444154   # "IDAT"
+const PNG_TYPE_IEND: I32 = 0x49454E44   # "IEND"
+const PNG_TYPE_PLTE: I32 = 0x504C5445   # "PLTE"：调色板（每项 3 字节 RGB，最多 256 项）
+const PNG_TYPE_TRNS: I32 = 0x74524E53   # "tRNS"：透明信息（调色板逐项 alpha / 非调色板透明键）
+
+const PNG_COLOR_GRAY  = 0
+const PNG_COLOR_RGB   = 2
+const PNG_COLOR_PAL   = 3   # 调色板索引（索引不能直接用，要按 PLTE 展开）
+const PNG_COLOR_GRAYA = 4   # 灰度 + alpha（像素 2 字节）
+const PNG_COLOR_RGBA  = 6
+const PNG_PAL_MAX = 768      # 256 项 × 3 字节
+const PNG_TRNS_MAX = 256     # 至多与调色板项数同长
+
+# 解出来的裸滤波数据（像素 + 每行那个标记）上限：64 MiB。
+# 这个数是**政策**不是协议 —— 协议只规定单边到 2^31-1，而 2^31-1 × 4 早就越出
+# I32 了。选它的理由：4096×4096 的 RGBA 正好 64 MiB，本仓库的真素材（图标图集、
+# 门禁那张 out.png、渲染产物）离它三个数量级，而一份照这个上限分配的文件仍然
+# 能在今天的机器上安稳落地。**判死点在分配之前**，与 `png_inflate_stored`
+# 里那句「上限先于一切」同一条纪律（见 §69.3）。
+# 那个数**不写在这里**（§62）：`67108864` 与它的理由都归 `HUB_IMAGE_MAX`
+# （`media/hub_image.bs`）一处 —— 那才是「一张图能有多少像素字节」的判点，
+# `png_raw_cap` 与 `png_encode` 都是它的使用者。这一边多出来的那一格是
+# **每行那个滤波标记**（裸数据比像素区多 `h` 字节），所以 `png_raw_cap` 报的
+# 上界是「`HUB_IMAGE_MAX` + `h`」，而像素区本身仍在 `HUB_IMAGE_MAX` 之内 ——
+# 两者是**包含关系**（裸 ⊇ 像素），不是两个政策。选 64 MiB 的理由见
+# `HUB_IMAGE_MAX` 那段注释；**判死点在分配之前**（bug.md §72.3 / §73.3）。
+
+const ZLIB_STORED = 0   # zlib 直存块（本编解码器支持的块类型）
+
+# ----------------------------------------------------------------
+# 二、基础工具
+# ----------------------------------------------------------------
+
+# 大端读 U32
+fn png_u32be(p: Ptr, off: I32) -> U32:
+    let v: U32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            return v
+        v = v * 256 + hub_ptr_read_u8(hub_ptr_add(p, off + i)) as U32
+        i = i + 1
+    return v
+
+# 大端写 U32 到指针缓冲区的 off 处
+# 用移位+掩码，不用「除以 2 的幂再减」的取余写法：那种写法在 shift=24 时要算
+# `1 << (24 + 8)` = `1 << 32`，32 位量移满宽度是未定义行为，这里落到除数为 0，
+# 第一个字节就把进程打崩（同一表达式在 shift<24 的三档却"看着是对的"）。
+fn png_put_u32be(p: Ptr, off: I32, v: U32):
+    ptr_write_u8(ptr_add(p, off), ((v >> 24) & 255 as U32) as U8)
+    ptr_write_u8(ptr_add(p, off + 1), ((v >> 16) & 255 as U32) as U8)
+    ptr_write_u8(ptr_add(p, off + 2), ((v >> 8) & 255 as U32) as U8)
+    ptr_write_u8(ptr_add(p, off + 3), (v & 255 as U32) as U8)
+
+# 大端追加 U32 到字节切片
+fn png_wu32be(s: HubSlice, v: U32):
+    slice_wbyte(s, ((v >> 24) & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 16) & 255 as U32) as I32)
+    slice_wbyte(s, ((v >> 8) & 255 as U32) as I32)
+    slice_wbyte(s, (v & 255 as U32) as I32)
+
+# 内联 CRC32（按位计算，无表）：包依赖规范限定本包仅依赖媒体包，
+# 故不复用 crypto 领域的查表实现
+fn png_crc32(data: Ptr, n: I32) -> U32:
+    let crc: U32 = 0xFFFFFFFF
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        crc = crc ^ (hub_ptr_read_u8(hub_ptr_add(data, i)) as U32)
+        let k: I32 = 0
+        loop:
+            when k >= 8:
+                break
+            when (crc & 1) != 0:
+                crc = (0xEDB88320 ^ (crc / 2)) as U32
+            else:
+                crc = (crc / 2) as U32
+            k = k + 1
+        i = i + 1
+    return crc ^ 0xFFFFFFFF
+
+# ----------------------------------------------------------------
+# 三、zlib 直存块解压
+# 算法：跳过 2 字节 zlib 头后逐块解析；仅处理 BTYPE=00 直存块，
+# 固定/动态 Huffman 块由扩展解码模块处理，遇之返回 -1
+# ----------------------------------------------------------------
+
+fn png_inflate_stored(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    let pos: I32 = 2
+    let written: I32 = 0
+    loop:
+        when pos + 4 >= n:
+            break
+        let b: I32 = hub_ptr_read_u8(hub_ptr_add(src, pos)) as I32
+        pos = pos + 1
+        let btype: I32 = (b / 2) - (b / 4) * 2
+        let bfinal: I32 = b - (b / 2) * 2
+        when btype != ZLIB_STORED:
+            return -1
+        let len: I32 = (hub_ptr_read_u8(hub_ptr_add(src, pos)) as I32) + (hub_ptr_read_u8(hub_ptr_add(src, pos + 1)) as I32) * 256
+        pos = pos + 4   # LEN + NLEN
+        # 目的侧有 `out_cap` 拦着，源侧一个字节都没判过：块头说「后面 65535 字节都归我」
+        # 而流只剩 20 字节时，这一跳就是往缓冲外读
+        when pos + len > n:
+            return -1
+        when written + len > out_cap:
+            return -1
+        hub_memcpy(hub_ptr_add(out, written), hub_ptr_add(src, pos), len as U64)
+        written = written + len
+        pos = pos + len
+        when bfinal == 1:
+            return written
+    return written
+
+# ----------------------------------------------------------------
+# 四、行滤波还原
+# 算法：逐字节滤波，bpp 为每像素字节数；Sub 用左邻、Up 用上行、
+# Average 取两者均值、Paeth 按三点预测；解码即逆变换
+# ----------------------------------------------------------------
+
+fn png_paeth(a: I32, b: I32, c: I32) -> I32:
+    let p: I32 = a + b - c
+    let pa: I32 = p - a
+    when pa < 0:
+        pa = 0 - pa
+    let pb: I32 = p - b
+    when pb < 0:
+        pb = 0 - pb
+    let pc: I32 = p - c
+    when pc < 0:
+        pc = 0 - pc
+    when pa <= pb && pa <= pc:
+        return a
+    when pb <= pc:
+        return b
+    return c
+
+# ----------------------------------------------------------------
+# Adam7 交织：七趟的 (x0, y0, dx, dy)
+# ----------------------------------------------------------------
+#
+# **真解的落点刻意选在「解压后、unfilter 前」**：先把七趟按各自步长散射回一张
+# **标准布局**的 filtered 缓冲（每行补一个滤波标记 0），再交给既有的
+# `png_unfilter` 与既有的直读/调色板展开路径 —— 下游一行不改。
+# 这样做的理由与 JPEG 那次相反（见 bug.md §138/§139）：**改核心解码路径时，
+# 把新逻辑的插入面收得越窄、复用的既有代码越多，回归面越小**。
+# 散射出来的那张是 calloc 的零 + 像素字节，滤波标记补 0（None）——
+# 每趟自己的滤波类型在**各自**的裸数据里已经解过一遍（见 png_adam7_scatter 注释）。
+# 第 p 趟（0..6）的 (x0, y0, dx, dy) 写进 out（4 个 I32）。
+# 用函数而非静态表：BS 的 `[I32; _]` 表字面量在本仓没有稳定的下标读取范式
+# （jpeg 的之字序就是动态填一个 Ptr，见 j_zigzag）。七趟是编译期常量，
+# 写成 when 链最直白，也省掉一次全局表。
+fn adam7_pass(p: I32, out: Ptr) -> Void:
+    ptr_write_i32(hub_ptr_add(out, 0), 0)
+    ptr_write_i32(hub_ptr_add(out, 4), 0)
+    ptr_write_i32(hub_ptr_add(out, 8), 8)
+    ptr_write_i32(hub_ptr_add(out, 12), 8)
+    when p == 1:
+        ptr_write_i32(hub_ptr_add(out, 0), 4)
+        ptr_write_i32(hub_ptr_add(out, 8), 8)
+    when p == 2:
+        ptr_write_i32(hub_ptr_add(out, 4), 4)
+        ptr_write_i32(hub_ptr_add(out, 8), 4)
+        ptr_write_i32(hub_ptr_add(out, 12), 8)
+    when p == 3:
+        ptr_write_i32(hub_ptr_add(out, 0), 2)
+        ptr_write_i32(hub_ptr_add(out, 8), 4)
+        ptr_write_i32(hub_ptr_add(out, 12), 4)
+    when p == 4:
+        ptr_write_i32(hub_ptr_add(out, 4), 2)
+        ptr_write_i32(hub_ptr_add(out, 8), 2)
+        ptr_write_i32(hub_ptr_add(out, 12), 4)
+    when p == 5:
+        ptr_write_i32(hub_ptr_add(out, 0), 1)
+        ptr_write_i32(hub_ptr_add(out, 8), 2)
+        ptr_write_i32(hub_ptr_add(out, 12), 2)
+    when p == 6:
+        ptr_write_i32(hub_ptr_add(out, 4), 1)
+        ptr_write_i32(hub_ptr_add(out, 8), 1)
+        ptr_write_i32(hub_ptr_add(out, 12), 2)
+    return
+
+# 第 p 趟（0..6）在 WxH 下的 (宽, 高)。宽或高为 0 ⇒ **该趟不产出任何字节**
+# （PNG 规范）。**这一条不是边角**：1×1 的图有 3 趟落不到任何像素，
+# 早先夹具工具没跳这些空趟，于是裸数据比规范多几个空的行标记，
+# 真解按规范解时会被「长度对不上」判死 —— 那是**夹具不合规**，不是解码器的锅。
+fn adam7_dim(w: I32, h: I32, p: I32, out_wh: Ptr) -> Void:
+    let par: Ptr = hub_calloc(16, 1)
+    adam7_pass(p, par)
+    let x0: I32 = ptr_read_i32(par)
+    let y0: I32 = ptr_read_i32(hub_ptr_add(par, 4))
+    let dx: I32 = ptr_read_i32(hub_ptr_add(par, 8))
+    let dy: I32 = ptr_read_i32(hub_ptr_add(par, 12))
+    hub_free(par)
+    let pw: I32 = 0
+    let ph: I32 = 0
+    when w > x0:
+        pw = (w - x0 + dx - 1) / dx
+    when h > y0:
+        ph = (h - y0 + dy - 1) / dy
+    ptr_write_i32(hub_ptr_add(out_wh, 0), pw)
+    ptr_write_i32(hub_ptr_add(out_wh, 4), ph)
+    return
+
+# Adam7 裸数据的字节数（Σ 每趟 ph*(pw*bpp+1)，跳过空趟）。在 I64 里算；
+# 越上限 / 尺寸非法回 -1（与 png_raw_cap 同一套纪律：乘法不绕回、上限先于分配）。
+fn png_adam7_cap(w: I32, h: I32, bpp: I32) -> I64:
+    when w <= 0 || h <= 0 || bpp <= 0:
+        return -1 as I64
+    let wh: Ptr = hub_calloc(8, 1)
+    let tot: I64 = 0
+    let p: I32 = 0
+    loop:
+        when p >= 7:
+            break
+        adam7_dim(w, h, p, wh)
+        let pw: I32 = ptr_read_i32(wh)
+        let ph: I32 = ptr_read_i32(hub_ptr_add(wh, 4))
+        when pw != 0 && ph != 0:
+            tot = tot + (ph as I64) * ((pw as I64) * (bpp as I64) + 1)
+        p = p + 1
+    hub_free(wh)
+    # 上界：七趟之和最多是「整图再乘几倍」，用「像素区上限 × 8 + 行标记」把住量级；
+    # 精确上界没有必要 —— 超过这个量级的图本机也装不下，且 hub_calloc 会失败。
+    when tot > (HUB_IMAGE_MAX as I64) * 8 + (h as I64) * 8:
+        return -1 as I64
+    return tot
+
+# 七趟裸数据 → 标准布局（每行补滤波标记 0）的 filtered 缓冲。
+# src 是已解压的 Adam7 裸数据（各趟自己的滤波**尚未**还原——那由每趟独立的
+# unfilter 之后各自完成？**不**：这里必须先解每趟自己的滤波再散射，
+# 因为滤波的「上行」在**同一趟内**、不跨趟。所以本函数**先逐趟解滤波再散射**。
+# 实现：直接借 png_unfilter 逐趟（传该趟 pw/ph/bpp），把解好的行像素散射到 dst 的
+# 对应 (x,y)；dst 每行首字节补 0。**dst 是 w*h*bpp 像素（无标记）**——
+# 因此不能直接喂 png_unfilter（它按 stride+1 读），故这里每趟解完立即散射。
+# 回 0 成功；任何一趟解滤波失败回 -1。
+fn png_adam7_scatter(src: Ptr, w: I32, h: I32, bpp: I32) -> Ptr:
+    # 目标：**标准布局的 filtered 缓冲** —— h 行，每行 = 1 个滤波标记(0/None) + w*bpp
+    # 像素字节。**带行标记是刻意的**：下游的直读与调色板展开都按 `y*(stride+1)+1`
+    # 跳标记取像素（见 png_decode 末尾那两支），产出带标记的布局 ⇒ **下游一行不改**。
+    # 这就是头注释说的「插入面收窄」：新逻辑只负责「七趟 → 一张标准布局」。
+    let stride: I32 = w * bpp
+    let dst: Ptr = hub_calloc(((h as I64) * ((stride as I64) + 1)) as U64, 1)
+    when dst == 0:
+        return 0 as Ptr
+    let wh: Ptr = hub_calloc(8, 1)
+    let off: I64 = 0
+    let p: I32 = 0
+    loop:
+        when p >= 7:
+            break
+        adam7_dim(w, h, p, wh)
+        let pw: I32 = ptr_read_i32(wh)
+        let ph: I32 = ptr_read_i32(hub_ptr_add(wh, 4))
+        let par: Ptr = hub_calloc(16, 1)
+        adam7_pass(p, par)
+        let x0: I32 = ptr_read_i32(par)
+        let y0: I32 = ptr_read_i32(hub_ptr_add(par, 4))
+        let dx: I32 = ptr_read_i32(hub_ptr_add(par, 8))
+        let dy: I32 = ptr_read_i32(hub_ptr_add(par, 12))
+        when pw != 0 && ph != 0:
+            let pass_bytes: I64 = (ph as I64) * ((pw as I64) * (bpp as I64) + 1)
+            # 每趟在 src 里的起点；**就地解滤波**（该趟的宽高），再散射
+            let pass_raw: Ptr = hub_ptr_add(src, off as I32)
+            when png_unfilter(pass_raw, pw, ph, bpp) != 0:
+                hub_free(wh)
+                hub_free(dst)
+                return 0 as Ptr
+            let j: I32 = 0
+            loop:
+                when j >= ph:
+                    break
+                # 该趟行像素起点（跳过行首那个滤波标记）
+                let rowpix: Ptr = hub_ptr_add(pass_raw, j * (pw * bpp + 1) + 1)
+                let i: I32 = 0
+                loop:
+                    when i >= pw:
+                        break
+                    let x: I32 = x0 + i * dx
+                    let y: I32 = y0 + j * dy
+                    hub_memcpy(hub_ptr_add(dst, y * (stride + 1) + 1 + x * bpp), hub_ptr_add(rowpix, i * bpp), bpp as U64)
+                    i = i + 1
+                j = j + 1
+            off = off + pass_bytes
+            hub_free(par)
+        p = p + 1
+    hub_free(wh)
+    return dst
+
+# 就地还原整幅 filtered 数据；bpp 每像素字节数。回 0 成功、-1 = 这一行的滤波标记不在册
+#
+# `ft` 只有 0..4 五个值，而 `when ft == 1..4` 之外什么都不做的话，5..255 全被当成 None：
+# 一个坏掉的标记字节（真实文件里翻掉一位就够了）于是画出一张「看着正常」的错图，
+# 而调用方拿到的是一张非空的图 —— 「解不出来」又一次伪装成「解出来一张」。这里出声，
+# 由 `png_decode` 收成整张不收。
+fn png_unfilter(raw: Ptr, w: I32, h: I32, bpp: I32) -> I32:
+    let stride: I32 = w * bpp
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let row: Ptr = hub_ptr_add(raw, y * (stride + 1))
+        let ft: I32 = hub_ptr_read_u8(row) as I32
+        when ft > 4:
+            return -1
+        let x: I32 = 0
+        loop:
+            when x >= stride:
+                break
+            let cur: Ptr = hub_ptr_add(row, 1 + x)
+            let v: I32 = hub_ptr_read_u8(cur) as I32
+            let left: I32 = 0
+            when x >= bpp:
+                left = hub_ptr_read_u8(hub_ptr_add(cur, 0 - bpp)) as I32
+            let up: I32 = 0
+            let ul: I32 = 0
+            when y > 0:
+                up = hub_ptr_read_u8(hub_ptr_add(cur, 0 - (stride + 1))) as I32
+                when x >= bpp:
+                    ul = hub_ptr_read_u8(hub_ptr_add(cur, 0 - (stride + 1) - bpp)) as I32
+            when ft == 1:
+                v = v + left
+            when ft == 2:
+                v = v + up
+            when ft == 3:
+                v = v + (left + up) / 2
+            when ft == 4:
+                v = v + png_paeth(left, up, ul)
+            hub_ptr_write_u8(cur, v as U8)
+            x = x + 1
+        y = y + 1
+    return 0
+
+# 裸滤波数据的字节数（像素 + 每行那个标记）。**算在 I64 里**，于是三个来自文件的数
+# 乘起来不会绕回；非法或越上限回 -1。
+#
+# **尺寸的合法性与容量是同一格**，所以两道判都收在这里，`png_decode` 里不再留第二份
+# （§62）：`w = 0` 时 `h*(0*ch+1) = h` 是个**看着很正常**的正数，容量判会放行；
+# 而 0 宽的图一路走下去是 `hub_image_create(0, h, ...)` 与 `slice_create(1, 0)` ——
+# 回一张**非空的零宽图**，调用方看不出任何不对（与 §60 那几条负路同一族）。
+# 负数同理：`w = -1` 在 `ch = 1` 时算出 0，在 `ch >= 2` 时算出负数，而负数会被
+# `hub_calloc` 当成天文数字的 size。
+#
+# 上界是「像素区上限 + 每行那个标记」：裸数据是像素区的**超集**（多 h 字节），
+# 而像素区那一半仍然守 `HUB_IMAGE_MAX`（`hub_image_create` 造的图不会越它）——
+# 一个数、两个量、包含关系，判点只有 `hub_image_pixel_bytes` 那一个出处（§62）。
+#
+# 「装不下」与「算错」与「不合法」在调用方那里是同一个动作（整张不收），
+# 所以 -1 是三者的统一出口，不必两写一遍。
+fn png_raw_cap(w: I32, h: I32, ch: I32) -> I64:
+    when w <= 0 || h <= 0:
+        return -1 as I64
+    let cap: I64 = (h as I64) * ((w as I64) * (ch as I64) + 1)
+    when cap > (HUB_IMAGE_MAX as I64) + (h as I64):
+        return -1 as I64
+    return cap
+
+# ----------------------------------------------------------------
+# 五、解码：PNG → HubImage
+# 算法：魔数校验 → 块遍历（IHDR 取元信息、IDAT 拼接、IEND 终止）
+# → zlib 解压 → 滤波还原 → 拷入 HubImage 像素区
+# ----------------------------------------------------------------
+
+fn png_decode(data: Ptr, n: I32) -> Ptr:
+    # 魔数校验：8 字节逐一比较
+    when n < 8:
+        return 0 as Ptr
+    let sig: Ptr = hub_ptr_add(data, 0)
+    when hub_ptr_read_u8(sig) != 0x89:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 1)) != 0x50:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 2)) != 0x4E:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 3)) != 0x47:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 4)) != 0x0D:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 5)) != 0x0A:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 6)) != 0x1A:
+        return 0 as Ptr
+    when hub_ptr_read_u8(hub_ptr_add(sig, 7)) != 0x0A:
+        return 0 as Ptr
+    # 块遍历
+    let w: I32 = 0
+    let h: I32 = 0
+    let color: I32 = 0
+    let depth: I32 = 0
+    let idat: Ptr = hub_calloc(n as U64, 1)
+    let idat_len: I32 = 0
+    # 调色板与透明信息的收集区：PLTE/tRNS 都是小块（≤768/≤256 字节），
+    # 随 idat 同生命周期，所有出口与 idat 一起释放
+    let pal: Ptr = hub_calloc(PNG_PAL_MAX as U64, 1)
+    let pal_len: I32 = 0
+    let trns: Ptr = hub_calloc(PNG_TRNS_MAX as U64, 1)
+    let trns_len: I32 = 0
+    let interlace: I32 = 0
+    let pos: I32 = 8
+    loop:
+        when pos + 12 > n:
+            break
+        let clen: I32 = png_u32be(data, pos) as I32
+        let ctype: I32 = png_u32be(data, pos + 4) as I32
+        # 块声称的长度必须先证明自己装得进这块缓冲：下面每一处都按 `clen` 走字节，
+        # 而 `clen` 来自文件本身 —— 不判它，一份截断的（或专门做的）PNG 就是一次越界读，
+        # 且解出来的图照样非空（「解不出来」伪装成「解出来一张」）
+        when clen < 0 || clen > n - pos - 12:
+            break
+        let cdata: Ptr = hub_ptr_add(data, pos + 8)
+        when ctype == PNG_TYPE_IHDR:
+            when clen != 13:
+                break                           # IHDR 定长 13：不足 13 就别去读第 9 那格
+            w = png_u32be(cdata, 0) as I32
+            h = png_u32be(cdata, 4) as I32
+            # **位深 ∈ {8, 16}**：16-bit 不做静默窄化（折成 8 是把量级错成一半）。16-bit
+            # 只收灰/彩/RGBa；调色板位深上限 8；灰+alpha 的 16-bit 留待有独立裁判，因此
+            # 这一档的色型分派在下方收口（bug.md §276）。
+            let bitd: I32 = hub_ptr_read_u8(hub_ptr_add(cdata, 8)) as I32
+            when bitd != 8 && bitd != 16:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            depth = bitd
+            color = hub_ptr_read_u8(hub_ptr_add(cdata, 9)) as I32
+            # **interlace 字节（IHDR 第 12 格）必须显式判**。
+            #
+            # 此前完全没读它，于是「读不懂交织」这件事是靠**长度检查巧合**挡住的：
+            # Adam7 的裸数据恒比 h*(w*ch+1) 长（每趟多一个滤波标记），于是
+            # `raw_len != raw_cap` 回空指针。实测 10 种尺寸（1×1…16×16、1×8、8×1、
+            # 7×13）**全部**被这样挡下 —— 所以「解交织图会出错图」这个说法是**错的**，
+            # 本文件原先的头注释也是这么写的，一并纠正。
+            #
+            # 但它挡不住**伪造的**：把 Adam7 流的滤波标记全置 0、再截到恰好
+            # h*(w*ch+1) 字节，两道检查（长度、滤波标记值 5..255）**同时失效**，
+            # 实测解出一张 4×4 的**错图且不报错**（像素 `0 7 14 0 0 80 87 94 …`
+            # 而正确值是 `0 7 14 40 47 54 80 87 94 …`）。
+            #
+            # 所以判据必须**落在字段上**，不能依赖别的检查的副作用。
+            # 交织是**明确不支持**（`svg` 那条路也没有），回专属错码而不是错图。
+            # interlace 字段：**读到并存进函数级标志**，分支放到解码段走真解
+            # （T-IMG-03 收口）。原先这里是「≠0 即拒」，而那只是**占位**——
+            # 拒绝是对的默认，但把「支持」和「不支持」混成一个拒会让
+            # 「真解有没有做对」这件事**在读数上完全看不出来**：
+            # 合法交织与坏交织都回同一个 0（见 png_interlace 门禁的六档断言）。
+            # 现在：字段仍然**只接受 0/1**（其余非法），1 走七趟重组路径。
+            let ilv: I32 = hub_ptr_read_u8(hub_ptr_add(cdata, 12)) as I32
+            when ilv != 0 && ilv != 1:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            interlace = ilv
+            # 位深 16 与 Adam7 交织：字节层散射与 bpp 已经能扛，但这是「没人验过的组合」
+            # （T-VID-APNG-FULL），于是 16-bit 那半**拒**而不是放（8-bit 那半交织另有档）。
+            when depth == 16 && ilv != 0:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+        when ctype == PNG_TYPE_IDAT:
+            hub_memcpy(hub_ptr_add(idat, idat_len), cdata, clen as U64)
+            idat_len = idat_len + clen
+        when ctype == PNG_TYPE_PLTE:
+            # 调色板数据整块收进收集区；超长/非「3 的倍数」都在色型分派处判
+            # （PLTE 的合法性依赖色型：灰/灰alpha 根本不该带 PLTE）
+            when clen > PNG_PAL_MAX:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            hub_memcpy(pal, cdata, clen as U64)
+            pal_len = clen
+        when ctype == PNG_TYPE_TRNS:
+            when clen > PNG_TRNS_MAX:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            hub_memcpy(trns, cdata, clen as U64)
+            trns_len = clen
+        when ctype == PNG_TYPE_IEND:
+            break
+        pos = pos + 12 + clen
+    # `w`/`h` 的合法性**不在这里判** —— 它与容量是同一格，收在 `png_raw_cap` 里（§62）。
+    # 这里只判「流里根本没有 IDAT 数据」：那是**流**的事实，与尺寸无关
+    when idat_len == 0:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # 色型 → 三件事：滤波还原的每像素字节数 bpp（调色板=1=索引）、展开后的像素通道数
+    # fx、HubImage 格式 fmtx。灰度(0)/RGB(2)/RGBA(6) 是既有直读路径；灰度+alpha(4)
+    # 落在已有的 HUB_IMG_FMT_GRAYA 上（hub_image 层早已分派它）；调色板(3) 按 PLTE
+    # 展开成 RGB/RGBA —— HubImage 没有调色板载体，展开是唯一忠实的落点
+    let bpp: I32 = 0
+    let fx: I32 = 0
+    let fmtx: I32 = HUB_IMG_FMT_GRAY
+    when color == PNG_COLOR_GRAY:
+        bpp = 1
+        fx = 1
+    when color == PNG_COLOR_RGB:
+        bpp = 3
+        fx = 3
+        fmtx = HUB_IMG_FMT_RGB
+    when color == PNG_COLOR_RGBA:
+        bpp = 4
+        fx = 4
+        fmtx = HUB_IMG_FMT_RGBA
+    when color == PNG_COLOR_GRAYA:
+        bpp = 2
+        fx = 2
+        fmtx = HUB_IMG_FMT_GRAYA
+    when color == PNG_COLOR_PAL:
+        # PLTE 是色型 3 的**必需品**（规范要求）：没有它索引无表可查；长度须为 3 的倍数
+        when pal_len < 3 || pal_len % 3 != 0:
+            hub_free(idat)
+            hub_free(pal)
+            hub_free(trns)
+            return 0 as Ptr
+        bpp = 1
+        when trns_len != 0:
+            # tRNS 给逐项 alpha：展开成 RGBA
+            when trns_len > pal_len / 3:
+                hub_free(idat)
+                hub_free(pal)
+                hub_free(trns)
+                return 0 as Ptr
+            fx = 4
+            fmtx = HUB_IMG_FMT_RGBA
+        else:
+            fx = 3
+            fmtx = HUB_IMG_FMT_RGB
+    when fx == 0:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # 两道「规范只许几种组合」的闸：
+    # ① PLTE 只允许出现在色彩图(2/3/6)里 —— 灰/灰alpha 带 PLTE 是违规，拒；
+    # ② tRNS 只在调色板里实现（逐项 alpha）。灰(0)/RGB(2) 的透明键是**明拒**而不是
+    #    静默忽略：忽略它等于给「本该透明的像素」配了一张不透明的图 —— 最坏的一种错图
+    when pal_len != 0 && (color == PNG_COLOR_GRAY || color == PNG_COLOR_GRAYA):
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    when trns_len != 0 && color != PNG_COLOR_PAL:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # ★位深 16：bpp = 样本数 × 2（8-bit 时 = 通道数），HubImage 位深也翻到 16。灰/彩/RGBa
+    # 进得来；调色板（色型 3）与灰+alpha（色型 4）在头注那一档之外，因此只剩这三个
+    # 色型能进到这里。位深从 IHDR 读进来，8-bit 走旧档（bpp = 通道数）。
+    when depth == 16:
+        when color == PNG_COLOR_GRAY:
+            bpp = 2
+            fx = 1
+        when color == PNG_COLOR_RGB:
+            bpp = 6
+            fx = 3
+        when color == PNG_COLOR_RGBA:
+            bpp = 8
+            fx = 4
+        when color == PNG_COLOR_GRAYA || color == PNG_COLOR_PAL:
+            hub_free(idat)
+            hub_free(pal)
+            hub_free(trns)
+            return 0 as Ptr
+    # 解压到 raw（每行多 1 字节滤波标记）
+    #
+    # 这三行是**本文件最危险的一格**：`w`/`h`/`ch` 三个数都来自文件本身，而
+    # `h * (w*ch + 1)` 在 I32 里会绕回 —— 2^30 × 1 × 4 行算出来是 2^32+4，
+    # I32 里只剩 **4**：于是缓冲真的只分到 4 字节，而 `png_unfilter` 按 2^30 宽的
+    # 行一路写下去。**一份 72 字节的 PNG 就是一次越界写**（实测 SIGSEGV）。
+    # 上一句 `w <= 0 || h <= 0` 拦不住它：2^30 是正的。
+    #
+    # 修法是三件事，缺一不可：
+    #   1) 乘法在 **I64** 里做（那里 2^32+4 还是 2^32+4），再收窄成本机偏移 ——
+    #      这一格是 `png_raw_cap`，单独成函数是为了让考卷能**零分配**地问它的边界
+    #      （在 `png_decode` 那一层要问「放行侧真的解出来了」就得让 IDAT 里真有
+    #      几十 MiB 字节，见门禁 `png_dims` 的 B 族）；
+    #   2) 收窄之前先比 `HUB_IMAGE_MAX + h` —— 与 `png_inflate_stored` 里那句
+    #      「上限先于一切：线上来的数可以大到本机不可能装下，判死要在**分配**之前」
+    #      同一条纪律。位宽够宽只保证**不绕**，不保证**装得下**；
+    #   3) calloc 的返回值要判 —— 判了上限也不代表分配成功，而 `hub_image_fx`
+    #      那边早就写着 `when img.pixels.data == null`，同一件事不许两处两样。
+    # 一个 `PNG_DIM_MAX` 单边上限是多余的：`w>=1 且 h>=1` 时 `raw_cap >= w + h - 1`，
+    # 任何一边大到能绕 I32，字节上限一定先叫出声（2^30 已经 > 64Mi）。
+    # 容量：非交织 = h*(w*bpp+1)；交织 = 七趟之和（png_adam7_cap）。
+    # 两路的**出口统一**：都回 -1 表示「整张不收」，理由同 png_raw_cap 那段注释。
+    let raw64: I64 = png_raw_cap(w, h, bpp)
+    when interlace == 1:
+        raw64 = png_adam7_cap(w, h, bpp)
+    when raw64 < 0:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    let raw_cap: I32 = raw64 as I32
+    let raw: Ptr = hub_calloc(raw_cap as U64, 1)
+    when raw == 0:
+        hub_free(idat)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # **走 zlib 容器入口**，不再走只认 BTYPE=0 的 `png_inflate_stored`。
+    # PNG 的 IDAT 载荷就是 RFC 1950 的 zlib 流（两字节头 + deflate + Adler-32），
+    # 所以该走 `hub_zlib_inflate` 而不是裸 `hub_inflate` —— 容器层会验
+    # 「CM 是 CMF 低 4 位 / (CMF*256+FLG)%31==0 / FDICT 拒绝」与 Adler-32 尾，
+    # 而这三样正是「读外部产出的图」最容易出错的地方。
+    let raw_len: I32 = hub_zlib_inflate(idat, idat_len, raw, raw_cap)
+    hub_free(idat)
+    # 解出来的字节数必须**正好**是 h*(行宽+1)：少一段就是截断（后半张图是 calloc 的零，
+    # 画出来是一张「上半对、下半白」的图），多一段根本不可能。只判 `< 0` 就是把这两种
+    # 都放行 —— 而这一格的产地只有解码器自己看得见
+    when raw_len != raw_cap:
+        hub_free(raw)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # 滤波还原后拷入 HubImage。标记不在册（`ft > 4`）就是整张不收：放行它的后果不是
+    # 「这一行没解好」，而是**回一张非空的错图** —— 调用方看不出任何不对
+    # —— 调色板按 bpp=1（索引）还原，展开发生在滤波之后；
+    #
+    # **交织分叉**：`png_adam7_scatter` **内部已逐趟解完滤波**（每趟的「上行」只在
+    # 同一趟内，见该函数注释），并把结果散射成一张**标准布局**的缓冲。因此交织路
+    # **不再走整图 `png_unfilter`** —— 再解一遍就是按错误基准滤波，整张错。
+    # 非交织路的 `png_unfilter` 一行未动。
+    when interlace == 1:
+        let sc: Ptr = png_adam7_scatter(raw, w, h, bpp)
+        hub_free(raw)
+        raw = sc
+        when raw == 0:
+            hub_free(pal)
+            hub_free(trns)
+            return 0 as Ptr
+    else:
+        when png_unfilter(raw, w, h, bpp) != 0:
+            hub_free(raw)
+            hub_free(pal)
+            hub_free(trns)
+            return 0 as Ptr
+    # ★`depth` 必须进 `hub_image_create`：像素区的容量与 row_stride 都是
+    # `通道 × (位深/8)` 的函数（`hub_image.bs:hub_image_create`），按 8 报进去就是
+    # 给 16-bit 只分一半的缓冲，而下面那一路照 2 字节/样本写 —— **每次解一张
+    # 16-bit PNG 都是一次堆越界写**（bug.md §283）。
+    let img: HubImage = hub_image_create(w as U32, h as U32, fx as U8, depth as U8, fmtx as U8)
+    # 像素区那一次分配与 `raw` 一样可能失败：不判就拿一个空指针去 memcpy，
+    # 症状与越界写一模一样（崩在别人的地址上），而 §60 那几条负路全是回 0
+    when img.pixels.data == null:
+        hub_free(raw)
+        hub_free(pal)
+        hub_free(trns)
+        return 0 as Ptr
+    # 调色板：索引逐像素查表展开（越界索引 = 整张不收，回 0 而不是错图）；
+    # 其余色型：直读路径照旧（bpp == fx，滤波还原后的字节就是像素字节）。
+    # 逐行搬，跳过每行开头那一个滤波标记字节 —— 编码侧那腿是 `+1` 跳过去的，
+    # 这里是它的逆，两边必须各跳一次而不是只有一边跳
+    when color == PNG_COLOR_PAL:
+        let ncolors: I32 = pal_len / 3
+        let yy: I32 = 0
+        loop:
+            when yy >= h:
+                break
+            let rx: Ptr = hub_ptr_add(raw, yy * (w + 1) + 1)
+            let px: Ptr = hub_ptr_add(img.pixels.data, yy * (w * fx))
+            let xx: I32 = 0
+            loop:
+                when xx >= w:
+                    break
+                let idx: I32 = hub_ptr_read_u8(hub_ptr_add(rx, xx)) as I32
+                when idx >= ncolors:
+                    hub_image_free(img)
+                    hub_free(raw)
+                    hub_free(pal)
+                    hub_free(trns)
+                    return 0 as Ptr
+                hub_ptr_write_u8(hub_ptr_add(px, xx * fx), hub_ptr_read_u8(hub_ptr_add(pal, idx * 3)))
+                hub_ptr_write_u8(hub_ptr_add(px, xx * fx + 1), hub_ptr_read_u8(hub_ptr_add(pal, idx * 3 + 1)))
+                hub_ptr_write_u8(hub_ptr_add(px, xx * fx + 2), hub_ptr_read_u8(hub_ptr_add(pal, idx * 3 + 2)))
+                when fx == 4:
+                    let a: I32 = 255
+                    when idx < trns_len:
+                        a = hub_ptr_read_u8(hub_ptr_add(trns, idx)) as I32
+                    hub_ptr_write_u8(hub_ptr_add(px, xx * fx + 3), a as U8)
+                xx = xx + 1
+            yy = yy + 1
+    else:
+        let yy: I32 = 0
+        loop:
+            when yy >= h:
+                break
+            when depth == 8:
+                hub_memcpy(hub_ptr_add(img.pixels.data, yy * (w * fx)), hub_ptr_add(raw, yy * (w * bpp + 1) + 1), (w * fx) as U64)
+            when depth == 16:
+                # 16-bit：每样本**大端**读 → **native u16** 写（PNG 大端、IR native），
+                # 逐行逐样本搬。bpp = 2×样本数，行宽随之翻倍。
+                let src: Ptr = hub_ptr_add(raw, yy * (w * bpp + 1) + 1)
+                let dst: Ptr = hub_ptr_add(img.pixels.data, yy * (w * bpp))
+                let xx: I32 = 0
+                loop:
+                    when xx >= w:
+                        break
+                    let sx: Ptr = hub_ptr_add(src, xx * bpp)
+                    let dx: Ptr = hub_ptr_add(dst, xx * bpp)
+                    let cc: I32 = 0
+                    loop:
+                        when cc >= fx:
+                            break
+                        let hi: I32 = hub_ptr_read_u8(hub_ptr_add(sx, cc * 2)) as I32
+                        let lo: I32 = hub_ptr_read_u8(hub_ptr_add(sx, cc * 2 + 1)) as I32
+                        hub_ptr_write_u16(hub_ptr_add(dx, cc * 2), ((hi * 256) + lo) as U16)
+                        cc = cc + 1
+                    xx = xx + 1
+            yy = yy + 1
+    # `pixels.len` 不在这里重算：`hub_image_create` 已把 len 置成 cap（= w*h*通道*(位深/8)），
+    # 在这里再写一遍同一个数就是**第二份真值**（§118 那一族）—— 上一版正是这么写的：
+    # 它把 `depth/8` 误写成 `depth/2`，8-bit 的 len 成了容量的 **4 倍**，而静态 PNG 的
+    # 金标只逐像素取值、没人按 len 读，于是四倍也全绿（bug.md §284）。
+    hub_free(raw)
+    hub_free(pal)
+    hub_free(trns)
+    # 将栈上 HubImage 拷贝到堆，避免返回悬垂栈地址
+    let hp: Ptr = hub_calloc(HUB_IMAGE_SIZE as U64, 1)
+    hub_memcpy(hp, img as Ptr, HUB_IMAGE_SIZE as U64)
+    return hp
+
+# ----------------------------------------------------------------
+# 六、编码：HubImage → PNG
+# 算法：签名 + IHDR + IDAT（zlib 直存块，含 adler32）+ IEND；
+# 每行滤波标记固定 0（None）；CRC 逐块计算写入
+# ----------------------------------------------------------------
+
+fn png_adler32(data: Ptr, n: I32) -> U32:
+    let a: U32 = 1
+    let b: U32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        a = (a + (hub_ptr_read_u8(hub_ptr_add(data, i)) as U32)) % 65521
+        b = (b + a) % 65521
+        i = i + 1
+    return b * 65536 + a
+
+# 内部工具：写入一个完整块（长度 + 类型 + 数据 + CRC）
+fn png_write_chunk(out: HubSlice, ctype: I32, cdata: Ptr, clen: I32):
+    # 长度 + 类型，都是大端 32 位
+    png_wu32be(out, clen as U32)
+    png_wu32be(out, ctype as U32)
+    # 数据
+    let i: I32 = 0
+    loop:
+        when i >= clen:
+            break
+        slice_push(out, hub_ptr_add(cdata, i))
+        i = i + 1
+    # CRC 覆盖类型 + 数据
+    let crc_src: Ptr = hub_calloc((clen + 4) as U64, 1)
+    png_put_u32be(crc_src, 0, ctype as U32)
+    hub_memcpy(hub_ptr_add(crc_src, 4), cdata, clen as U64)
+    let crc: U32 = png_crc32(crc_src, clen + 4)
+    hub_free(crc_src)
+    png_wu32be(out, crc)
+# 交回空切片 —— 本包既有的「没编出来」口径（document 那一族：`形状不符输出空切片`）
+fn png_encode_nothing() -> HubSlice:
+    return slice_create(1, 0)
+
+# 内部工具：把 raw 打成 zlib **直存块**流（头 `78 01` + 若干 ≤65535 的块 + adler32 尾）。
+# 交回缓冲指针，总长度写进 `olen` 那一格；分配不出交回 0。
+#
+# ★这一格是从 `png_encode` 里**原样搬出来**的，不是重写（§231：已验证的路径只做搬动）。
+#   搬动的理由是**避开第二份真值**（§118 那一族）：APNG 编码要写 IDAT/fdAT 的像素流，
+#   而本仓库**没有 deflate 压缩器**（`L1-base/hub_deflate.bs` 只有解压），
+#   所以 APNG 只能复用同一个直存打包器 —— 复制一份就是两条会各自腐烂的实现。
+#   搬完当场逐字节比对 png 金样，一字未变才算搬对。
+fn png_zlib_stored(raw: Ptr, raw_len: I32, olen: Ptr) -> Ptr:
+    # 计算需要的块数
+    let MAX_BLOCK: I32 = 65535
+    let nb: I32 = raw_len / MAX_BLOCK
+    when raw_len % MAX_BLOCK != 0:
+        nb = nb + 1
+    when nb == 0:
+        nb = 1
+    # 总长度：2(zlib头) + nb*(5(块头)) + raw_len + 4(adler32)
+    let zlen: I32 = 2 + nb * 5 + raw_len + 4
+    let z: Ptr = hub_calloc(zlen as U64, 1)
+    when z == 0:
+        ptr_write_i32(olen, 0)
+        return 0 as Ptr
+    hub_ptr_write_u8(z, 0x78)
+    hub_ptr_write_u8(hub_ptr_add(z, 1), 0x01)
+    let pos: I32 = 2
+    let off: I32 = 0
+    let bi: I32 = 0
+    loop:
+        when bi >= nb:
+            break
+        let clen: I32 = MAX_BLOCK
+        when off + clen > raw_len:
+            clen = raw_len - off
+        # 块头：BFINAL(最后一块=1) + BTYPE=00
+        let bfinal: I32 = 0
+        when bi == nb - 1:
+            bfinal = 1
+        hub_ptr_write_u8(hub_ptr_add(z, pos), bfinal as U8)
+        # LEN (小端)
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 1), (clen - clen / 256 * 256) as U8)
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 2), (clen / 256) as U8)
+        # NLEN = ~LEN & 0xFFFF
+        let nlen2: I32 = 65535 - clen
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 3), (nlen2 - nlen2 / 256 * 256) as U8)
+        hub_ptr_write_u8(hub_ptr_add(z, pos + 4), (nlen2 / 256) as U8)
+        # 数据
+        hub_memcpy(hub_ptr_add(z, pos + 5), hub_ptr_add(raw, off), clen as U64)
+        pos = pos + 5 + clen
+        off = off + clen
+        bi = bi + 1
+    let ad: U32 = png_adler32(raw, raw_len)
+    png_put_u32be(z, pos, ad)
+    ptr_write_i32(olen, zlen)
+    return z
+
+fn png_encode(img: HubImage) -> HubSlice:
+    # 编码侧只收 8-bit：**16-bit 是解码已能收的档，但编码不动它**（bug.md §276 的政策：
+    # 位深 16 的往返只到「解码可解、再编拒」）。写一个 depth=16 的图而把 IHDR 的位深
+    # 写成 8，等于产出一份「8-bit 解释器」读不回来的文件 —— 宁可交出空切片。
+    when img.depth != 8:
+        return png_encode_nothing()
+    # 容量判**在写第一个字节之前**（判据同 `png_raw_cap` 那一格：手上的数可以大到
+    # 本机装不下，判死要在分配之前）。空图与超上限走**同一个出口**。
+    #
+    # 为什么空图要在这里就收掉，而不是让流程走完：走完会交出一具
+    # **只有签名与 IHDR 的 33 字节** PNG —— 它非空（于是「编出去了」成立）、
+    # 它过得了魔数校验（于是「这是一张 PNG」成立），而它**解不回来**
+    # （`png_decode` 里 `idat_len == 0` 就整张不收）。
+    # 一张永远解不回来的 PNG 是本模块里最难查的那一族产物：
+    # 它从 `codec_encode` 出去之后，链路上**每一格都只问「有没有字节」**。
+    #
+    # 判据**不能靠 `hub_image_create` 兜着**：`HubImage` 是一个公开视图，
+    # 调用方可以自己把 `width/height` 写上去，而那样进来的越限图在撤掉这一判之后
+    # 是 `raw_len = -1 + 16384 = 16383` 分到一块小缓冲、像素区是空指针。
+    let need0: I64 = hub_image_pixel_bytes(img.width as I32, img.height as I32,
+                                           img.channels as I32, img.depth as I32)
+    when need0 <= 0:
+        return png_encode_nothing()
+    # PAL（调色板索引）格式**明拒**：HubImage 没有调色板载体，索引像素没有可写出的
+    # 合法 PNG（旧行为是把它当 ch=1 灰度编出去 —— 一张缺 PLTE 的错图，解不回来）
+    when img.format as I32 == HUB_IMG_FMT_PAL:
+        return png_encode_nothing()
+    let out: HubSlice = slice_create(1, 1024)
+    # 签名
+    slice_wbyte(out, 0x89)
+    slice_wbyte(out, 0x50)
+    slice_wbyte(out, 0x4E)
+    slice_wbyte(out, 0x47)
+    slice_wbyte(out, 0x0D)
+    slice_wbyte(out, 0x0A)
+    slice_wbyte(out, 0x1A)
+    slice_wbyte(out, 0x0A)
+    # IHDR：宽/高/位深/颜色类型/压缩0/滤波0/隔行0
+    # 用切片值语义接口构建，避免低级指针操作
+    let ihdr: HubSlice = slice_create(1, 13)
+    # 宽/高大端写入
+    png_wu32be(ihdr, img.width)
+    png_wu32be(ihdr, img.height)
+    # 位深 8
+    slice_wbyte(ihdr, 8)
+    # 颜色类型：Hub 内部格式枚举与 PNG 规范不同，需映射（GRAY→0, RGB→2, RGBA→6,
+    # GRAYA→4）；pcolor 决定解码侧看到的色型，必须与像素布局严格一致
+    let pcolor: I32 = PNG_COLOR_GRAY
+    when img.format as I32 == HUB_IMG_FMT_RGB:
+        pcolor = PNG_COLOR_RGB
+    when img.format as I32 == HUB_IMG_FMT_RGBA:
+        pcolor = PNG_COLOR_RGBA
+    when img.format as I32 == HUB_IMG_FMT_GRAYA:
+        pcolor = PNG_COLOR_GRAYA
+    slice_wbyte(ihdr, pcolor)
+    # 压缩0/滤波0/隔行0
+    slice_wbyte(ihdr, 0)
+    slice_wbyte(ihdr, 0)
+    slice_wbyte(ihdr, 0)
+    png_write_chunk(out, PNG_TYPE_IHDR, ihdr.data, 13)
+    slice_free(ihdr)
+    # IDAT：每行前置滤波标记 0，再打 zlib 直存包
+    #
+    # 容量算术**不在这里**（§62）：这一格曾经是 `height * (stride + 1)` 的 I32 乘积，
+    # 于是同一张「`width=65536 / row_stride=262144` 而 `cap=0`」的图
+    # （`hub_image_create` 那一格绕回造成的，见 bug.md §73）在这里算出 67584，
+    # 分到一块小缓冲，接着那趟 `for y < height` 的 memcpy 按 262144 的行宽写出去 ——
+    # **一次越界写**（实测 SIGSEGV）。现在用函数头算出来的那个数，只多出每行那个标记
+    let stride: I32 = img.row_stride as I32
+    let raw_len: I32 = (need0 + (img.height as I64)) as I32
+    let raw: Ptr = hub_calloc(raw_len as U64, 1)
+    when raw == 0:
+        slice_free(out)
+        return png_encode_nothing()
+    let y: I32 = 0
+    loop:
+        when y >= img.height as I32:
+            break
+        hub_memcpy(hub_ptr_add(raw, y * (stride + 1) + 1), hub_ptr_add(img.pixels.data, y * stride), stride as U64)
+        y = y + 1
+    # zlib 流：见 `png_zlib_stored`（这一格原本是内联的同一段算术，2026-10-27 原样搬出，
+    # 搬后逐字节比对 png 金样 —— 一字未变）
+    let zlen_c: Ptr = hub_calloc(4, 1)
+    when zlen_c == 0:
+        hub_free(raw)
+        slice_free(out)
+        return png_encode_nothing()
+    ptr_write_i32(zlen_c, 0)
+    let z: Ptr = png_zlib_stored(raw, raw_len, zlen_c)
+    let zlen: I32 = ptr_read_i32(zlen_c)
+    hub_free(zlen_c)
+    when z == 0:
+        hub_free(raw)
+        slice_free(out)
+        return png_encode_nothing()
+    png_write_chunk(out, PNG_TYPE_IDAT, z, zlen)
+    hub_free(z)
+    hub_free(raw)
+    # IEND
+    png_write_chunk(out, PNG_TYPE_IEND, 0, 0)
+    return out
+
+# ----------------------------------------------------------------
+# 七、挂载入口
+# ----------------------------------------------------------------
+
+fn png_codec() -> Codec:
+    return codec_create("png", "png", "png", png_decode, png_encode)

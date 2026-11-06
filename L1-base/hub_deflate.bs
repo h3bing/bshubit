@@ -31,7 +31,11 @@
 #   ③ **区间边界要数清段数。** 固定字面量表是 **4 段**（0..143 / 144..255 /
 #      256..279 / 280..287），漏掉一个上界就让整张表超订被拒。
 #
-# @related: L4-domain/codec/image/png.bs（唯一现有调用方）、
+# @related: 调用方共 6 处（2026-10-31 实测 `grep -rl 'import "L1-base/hub_deflate.bs"'`）：
+#   L4-domain/codec/image/png.bs · codec/image/tiff.bs · codec/video/apng.bs ·
+#   compression/hub_gzip.bs · compression/hub_zip.bs · L1-base/hub_deflate_enc.bs；
+#   另有三张门禁案（deflate_roundtrip / gzip_roundtrip / zip_roundtrip）。
+#   （旧记述写「png.bs（唯一现有调用方）」，那是 tiff/apng/容器族接入之前的事。）
 #   L4-domain/network/hub_hpack.bs（HPACK 自成一套 Huffman，与本文件无关，不要混用）
 # @ai_keywords: deflate, inflate, zlib, huffman, lz77, 压缩, 解压, 比特流
 # @usage: let n: I32 = hub_inflate(src, len, out, out_cap)  # ≥0 字节数 / <0 错误码
@@ -126,9 +130,22 @@ fn ifl_align() -> Void:
         rem = rem - 1
     return
 
-# 下一个未读字节的下标（存储块读 LEN/NLEN 起点用；**用 IFL_POS 而不是 IFL_BITCNT/8**）
-fn ifl_tell() -> I32:
-    return IFL_POS
+# ★字节口径的真位置：`IFL_POS` 是「下一个**要拉的**字节」，而 BITBUF 里
+#   可能还压着**已拉未用**的整字节（ifl_align 之后 BITCNT ∈ {0,8,16}）。
+#   存储块按字节搬数据，起点必须是「第一个已拉未用字节」= POS - BITCNT/8，
+#   否则对齐后还剩整字节时，LEN 会读晚一字节。
+#   旧版这里叫 `ifl_tell()` 直接回 IFL_POS，注释还写着「用 IFL_POS 而不是
+#   IFL_BITCNT/8」——那个判据在**位**口径下成立、在**字节**口径下正好反了，
+#   是同一个混淆的两面。
+fn ifl_byte_pos() -> I32:
+    return IFL_POS - (IFL_BITCNT / 8)
+
+# 本条 deflate 流**消费到的字节数**（相对传入 hub_inflate 的 src）。
+# 容器层（gzip 多成员 / ZIP 条目）拿它定位「流之后的第一字节」：
+# gzip 的 CRC32/ISIZE 尾、ZIP 的下一条目。必须在 hub_inflate 返回后**立即**读，
+# 它是同一组位读取器状态的另一面（值 = POS - BITCNT/8 = 最后一个被消费字节之后）。
+fn hub_inflate_consumed() -> I32:
+    return ifl_byte_pos()
 
 # 2 的幂
 fn hub_ipow2(k: I32) -> I32:
@@ -502,6 +519,21 @@ fn ifl_read_dynamic(t: Ptr) -> I32:
     when rc != INFLATE_OK:
         return rc
     # 用码长码解出 nlit + ndist 个码长；16=复制前一个（3~6 次）、17=零（3~10）、18=零（11~138）
+    #
+    # ★码长流是**一条连续序列**（前 nlit 个是字面量/长度码，后 ndist 个是距离码），
+    #   但两张表在 t 里是**两个独立区段**（litlen 288 项 @0、distlen 32 项 @1152）。
+    #   第一版把整条流写进 litlen 段，事后再把 k≥nlit 的部分搬进 distlen：
+    #   `total = nlit + ndist` 最大 **320 > 288**，于是 k∈[288,320) 的写入
+    #   **越过 litlen 段尾，直接踩进 cllen(1280) 与 clcnt(1484)** ——
+    #   而 clcnt/clsym 正是这个循环自己用来解码码长符号的表（第 512 行）。
+    #   症状不是崩，是**解到后段拿错码表 → 回 INFLATE_ERR_DATA**：
+    #   python zlib level 9 压 3000 字节周期 26 的数据，动态头给出 nlit=288、
+    #   ndist=30 ⇒ total=318，本仓解它回 -2，而 python 自己解得开（实测）。
+    #   同一档位压 1800 字节文本给出 total≤288，恰好不越界 ⇒ 入库门禁一路绿着。
+    #   **越界写不崩、只在越界之后改变行为**，正是本文件开头警告的
+    #   「表格布局用算术推比直接写更容易错，而且错了不崩」那一族的实例。
+    #   现在按 k 落在哪个区段分别写，搬运循环随之删除（不再有「先写错再搬对」
+    #   这两步之间的窗口）。
     let litlen: Ptr = hub_ptr_add(t, ifl_o_litlen())
     let distlen: Ptr = hub_ptr_add(t, ifl_o_distlen())
     let total: I32 = nlit + ndist
@@ -513,7 +545,10 @@ fn ifl_read_dynamic(t: Ptr) -> I32:
         when sym < 0:
             return sym
         when sym < 16:
-            ptr_write_i32(hub_ptr_add(litlen, k as I32 * 4), sym as I32)
+            when k < nlit:
+                ptr_write_i32(hub_ptr_add(litlen, k as I32 * 4), sym as I32)
+            else:
+                ptr_write_i32(hub_ptr_add(distlen, (k - nlit) as I32 * 4), sym as I32)
             k = k + 1
             continue
         let rep: I32 = 0
@@ -522,7 +557,12 @@ fn ifl_read_dynamic(t: Ptr) -> I32:
             when k == 0:
                 return INFLATE_ERR_DATA
             rep = 3 + ifl_bits(2)
-            val = ptr_read_i32(hub_ptr_add(litlen, (k - 1) as I32 * 4))
+            # 「前一个码长」也要按区段取：k 正好等于 nlit 时前一个在字面量段末尾
+            let pk: I32 = k - 1
+            when pk < nlit:
+                val = ptr_read_i32(hub_ptr_add(litlen, pk as I32 * 4))
+            else:
+                val = ptr_read_i32(hub_ptr_add(distlen, (pk - nlit) as I32 * 4))
         else when sym == 17:
             rep = 3 + ifl_bits(3)
         else:
@@ -535,16 +575,11 @@ fn ifl_read_dynamic(t: Ptr) -> I32:
         loop:
             when k >= lim:
                 break
-            ptr_write_i32(hub_ptr_add(litlen, k as I32 * 4), val as I32)
+            when k < nlit:
+                ptr_write_i32(hub_ptr_add(litlen, k as I32 * 4), val as I32)
+            else:
+                ptr_write_i32(hub_ptr_add(distlen, (k - nlit) as I32 * 4), val as I32)
             k = k + 1
-    # distlen 在 litlen 之后：把前 nlit 之后的搬进 distlen 段
-    i = 0
-    loop:
-        when i >= ndist:
-            break
-        let srcv: I32 = ptr_read_i32(hub_ptr_add(litlen, (nlit + i) as I32 * 4))
-        ptr_write_i32(hub_ptr_add(distlen, i as I32 * 4), srcv)
-        i = i + 1
     rc = ifl_huff_build(litlen, nlit, hub_ptr_add(t, ifl_o_litcnt()), hub_ptr_add(t, ifl_o_litsym()))
     when rc != INFLATE_OK:
         return rc
@@ -567,7 +602,7 @@ fn ifl_block(t: Ptr, btype: I32, out: Ptr, out_cap: I32, written: Ptr) -> I32:
     # ---- stored ----
     when btype == 0:
         ifl_align()
-        let sp: I32 = ifl_tell()
+        let sp: I32 = ifl_byte_pos()
         when IFL_LEN - sp < 4:
             return INFLATE_ERR_TRUNC
         let lo: I32 = hub_ptr_read_u8(hub_ptr_add(IFL_SRC, sp)) as I32
@@ -590,6 +625,20 @@ fn ifl_block(t: Ptr, btype: I32, out: Ptr, out_cap: I32, written: Ptr) -> I32:
             return INFLATE_ERR_TRUNC
         hub_memcpy(hub_ptr_add(out, w), hub_ptr_add(IFL_SRC, sp + 4), len as U64)
         ptr_write_i32(written, w + len as I32)
+        # ★把读位推进到**下一个块头**：LEN(2)+NLEN(2)+data(len) 共 4+len 字节。
+        #   第一版按裸字节读+搬，**从不推进 IFL_POS/IFL_BITCNT**，靠「外层循环在
+        #   调 ifl_block 之前就已经读过 BFINAL/BTYPE」蒙混过关——所以**单个末尾
+        #   stored 块**（本仓 `hub_deflate_enc.bs` 的 stored 档产的、也是 zlib level 0 小输入产的）
+        #   看起来是好的，而**stored 块后面还有块**时，下一轮 ifl_bits 从 LEN
+        #   那一字节重新读，把数据当块头解 ⇒ 回 INFLATE_ERR_DATA。
+        #   实测：python `zlib.compressobj` + 两次 `Z_SYNC_FLUSH` 的多块流
+        #   （67 字节，python 自己解得开）本仓解回 -2。
+        #   三步量在此必须一起改：POS 前进到 sp+4+len，BITBUF/BITCNT 归零——
+        #   对齐后 BITBUF 里剩的整字节正是 sp 处那几个（LEN/NLEN），它们已被
+        #   裸字节读消费，归零与前进是同一件事的两半。
+        IFL_POS = sp + 4 + len
+        IFL_BITBUF = 0
+        IFL_BITCNT = 0
         return INFLATE_OK
     # ---- 建表（fixed 与 dynamic 共用 decode 路径）----
     let litcnt: Ptr = hub_ptr_add(t, ifl_o_litcnt())
@@ -702,7 +751,16 @@ fn hub_inflate(src: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
     when rc == INFLATE_OK:
         total = ptr_read_i32(wcell)
     ptr_free(wcell)
-    return rc as I32 + total as I32
+    # ★失败就**原样回错误码**。旧写法 `return rc + total`：只有 rc==0 时它对，
+    #   而 `written` 格在 stored 块与「块正常结束」两条路上是**会被写回**的，
+    #   于是「前一块解出 1000 字节、后一块出错」会返回 1000-3=997 —— 一个正数，
+    #   调用方按「≥0 是字节数」的约定直接当成功收下（静默少解，比崩坏）。
+    #   现存的每个错误 return 都发生在写 written 之前，所以这条今天量不出来；
+    #   但它把「错误码」和「长度」放进同一个整数里做加法，正是 lz4 侧
+    #   那条撞名事故的同一形状，一并钉掉。
+    when rc != INFLATE_OK:
+        return rc
+    return total
 
 # zlib 容器（RFC 1950）：两字节头（CMF/FLG）+ deflate + 4 字节 Adler-32（big-endian）
 # 头的高 4 位必须是 8（deflate），低 4 位是窗口对数；CMF/FLG 那 16 位要被 31 整除。
@@ -772,3 +830,42 @@ fn hub_adler32(data: Ptr, n: I32) -> I32:
             s2 = s2 - 65521
         i = i + 1
     return (s2 * 65536 + s1 as I32)
+
+
+
+# DEFLATE stored block (BTYPE=0)：不压缩，直接在 5 字节头后搬运原始数据。
+# 头格式：1 字节 BTYPE=0，2 字节 NLEN（数据长度的按位取反），2 字节 data_len（实际长度），
+# 然后是 data_len 字节的原始数据。
+# 注意：NLEN 必须满足 NLEN == 65535 - data_len（16-bit 按位取反）。
+# 实际编程时，可用 65535 - n 表示 ~n（在 16-bit 范围内）。
+#
+# ★★**已作废，且有两处按本注释写就不对**（2026-10-31 查出来，见 bug.md）：
+#   ① `out[0] = 0` ⇒ **BFINAL=0**，流因此宣称「后面还有块」，喂自家 inflate 回
+#      TRUNC（-3）而不是解出 n 字节 —— 本函数**从来没有被任何调用方用过**
+#      （全仓搜 `hub_deflate_stored` 只有这里的定义与一条注释引用），
+#      所以那个症状一直没人撞见；
+#   ② `return n` 而不是 `n + 5` ⇒ 头那 5 个字节在返回值里不存在，
+#      调用方按 rc 取「有效字节数」会少读 5 字节，而解得开的假象让它看起来是对的。
+#   现职由**编码侧**那份取代：`L1-base/hub_deflate_enc.bs` 的 `hub_deflate_stored`
+#   （BFINAL=1、位写入器记账、回真实字节数，并且是三档取最小里的一档）。
+#   留在这里不删是因为：删掉就等于把「曾经有一份放在错文件里的同名件」这件事
+#   从历史里抹掉，而**重名本身**才是要记住的那一课（见下面那条 ★）。
+#   ★那一课：BS 的 `--check` 对**跨文件同名 fn 不报任何诊断**，而 import 顺序
+#     决定哪一个生效（实测：**先 import 的那份**赢）。于是「在编码模块里新写一个
+#     同名函数」这件事的 symptoms 是**静默调到解压模块那份坏件** —— 我这轮就是这么
+#     撞上的：`hub_deflate_best` 印出来的字节数正好等于输入长度，第一反应是
+#     「我的 stored 少写了头」，实际是**根本没调到我自己那份**。
+fn deflate_stored_legacy(data: Ptr, n: I32, out: Ptr, out_cap: I32) -> I32:
+    when data == 0 || n <= 0 || out == 0 || out_cap < 5 + n:
+        return INFLATE_ERR_ARG
+    # 5 字节头：BFINAL=0+BTYPE=00（一个整字节，天然位对齐），LEN 小端 2 字节，
+    # NLEN（LEN 的 16 位按位取反）小端 2 字节 —— 顺序与字节序与解压端
+    # （lo + hi*256，先 LEN 后 NLEN）严格一致。
+    let nlen: I32 = 65535 - n
+    hub_ptr_write_u8(out, 0 as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, 1), (n & 255) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, 2), ((n >> 8) & 255) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, 3), (nlen & 255) as U8)
+    hub_ptr_write_u8(hub_ptr_add(out, 4), ((nlen >> 8) & 255) as U8)
+    hub_memcpy(hub_ptr_add(out, 5), data, n as U64)
+    return n

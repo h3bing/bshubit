@@ -22,8 +22,17 @@ L1 是 ByteStream 项目的最底层，负责提供所有上层模块共用的�
 | HubPtr | `hub_ptr.bs` | 28 | 指针操作封装：偏移、多宽度读写、内存分配/拷贝/释放/填充、时间获取 |
 | HubFn | `hub_fn.bs` | 0（纯视图） | 回调**载体视图族**：`HubReleaseFn`/`HubCmpFn`/`HubEqFn`/`HubEachFn`/`HubHandleEachFn`/`HubDisposeFn`/`HubTreeEachFn`——typed `fn` 字段只能存在于视图中（规范 §6.6.1） |
 | HubSlot | `hub_slot.bs` | 6 | 裸对象（只以 `Ptr` 面世）按公布偏移读写具名字段：`hub_slot_read_{u8,i32,ptr}` / `hub_slot_write_{u8,i32,ptr}` |
+| HubCell | `hub_cell.bs` | 10 | 规范 §19.3「堆 out 单元」模式的薄封装：跨帧安全回传一个 I32/I64/Ptr（`cell_new_*` / `cell_get_*` / `cell_set_*` / `cell_free`） |
+| HubCrc32 | `hub_crc32.bs` | 1 | 标准 CRC-32（多项式 `0xEDB88320` 反射写法、初值与末异或 `0xFFFFFFFF`）：`hub_crc32(data, n)` —— gzip 与 ZIP 两个容器共用这一份，不再各自抄表 |
+| HubLz4 | `hub_lz4.bs` | 10 | LZ4 块格式（LZ4 block format）双向：`hub_lz4_block_encode`（贪心 LZ77）/ `hub_lz4_block_decode`，外加帧头校验用的 `hub_xxh32`（帧容器在 L4 `hub_lz4_frame.bs`） |
+| HubInflate | `hub_deflate.bs` | 28 | DEFLATE **全集解压**：stored / 固定 Huffman / 动态 Huffman 三档全收（`hub_inflate`）+ zlib 容器入口（`hub_zlib_inflate`）+ `hub_adler32` + `hub_inflate_consumed`；其余多为内部件 |
+| HubDeflateEnc | `hub_deflate_enc.bs` | 38 | DEFLATE **编码侧**：LZ77 贪心匹配（窗口 32768 / 链长 32）+ **同一输入把 fixed / dynamic / stored 三档各真发一遍取最小**（`hub_deflate_best`，单档 `hub_deflate_fixed` / `hub_deflate_dynamic` / `hub_deflate_stored` 也对外）+ zlib 容器 `hub_zlib_encode` 与其容量上界 `hub_zlib_enc_cap` |
 
-**总计：9 个模块，139 个函数，1886 行代码**
+**总计：14 个模块，226 个函数，4519 行代码**
+
+★上表后五行（`hub_cell` / `hub_crc32` / `hub_lz4` / `hub_deflate` / `hub_deflate_enc`）是 2026-10-31 补登记：
+本 README 的模块清单曾长期停在 9 只（总计写作「9 个模块，139 个函数，1886 行」），而函数数恰好一直对得上
+—— 即**漏登记的不是新改动，是清单本身没跟着长**（bug.md §118「清单与实现对不上」那一族）。
 
 ## 依赖关系
 
@@ -179,7 +188,6 @@ data:   Ptr @ 40         # -> 内容区（bytes + 1 字节）；0 = 没有这段
 - `ptr_calloc(count, size)` — 内存分配并清零
 - `ptr_free(p)` — 内存释放
 - `ptr_memset(p, v, n)` — 内存填充
-- 回调调用：`ptr_call1(fn, arg)` / `ptr_call_i32_ptr(fn, arg)`
 - 时间获取：`ptr_time_now()`
 
 **没有回调调用**：遗留的 `ptr_call1` / `ptr_call_i32_ptr`（把裸 `Ptr` 当函数指针调）已全库清零、

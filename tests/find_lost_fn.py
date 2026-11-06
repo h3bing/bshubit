@@ -21,7 +21,7 @@ import re
 import subprocess
 import sys
 
-ROOT = '/root/bshubit'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BSCC = os.path.join(ROOT, 'bin/bscc')
 DIRS = ['L1-base', 'L2-structure', 'L3-interaction', 'L4-domain', 'L5-pipe', 'L6-app']
 
