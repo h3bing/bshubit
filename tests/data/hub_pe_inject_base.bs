@@ -41,6 +41,15 @@ const PE_SECTION_HEADER_SIZE: I32 = 40
 const PE_IMPORT_DESC_SIZE: I32     = 20
 const PE_EXPORT_DIR_SIZE: I32      = 40
 
+# COFF 符号表：每个记录 18 字节；字符串表紧跟在**全部记录**之后，
+# 头 4 字节是「含这 4 字节在内」的总长（又是「偏移当尺寸」的高危落位）。
+const PE_SYM_SIZE: I32      = 18
+const PE_SYM_STR_HDR: I32   = 4
+const PE_SYM_AUX_OFF: I32   = 17
+const PE_SYM_SEC_OFF: I32   = 12
+const PE_SYM_TYPE_OFF: I32  = 14
+const PE_SYM_CLASS_OFF: I32 = 16
+
 # ----------------------------------------------------------------
 # 二、RVA → 文件偏移
 # ----------------------------------------------------------------
@@ -368,20 +377,111 @@ fn pe_parse_exports(b: Ptr, data: Ptr, n: I32, dir_rva: U32, dir_size: U32, tota
     return HUB_BIN_OK
 
 # ----------------------------------------------------------------
-# 五、主入口
+# 五、COFF 符号表
 # ----------------------------------------------------------------
 
+# 读一个符号名：8 字节内联名，或「前 4 字节为 0、后 4 字节是串表偏移」的长名。
+# 失败一律回 0；调用方把它翻译成专属负码。
+fn pe_coff_symbol_name(data: Ptr, n: I32, rec_off: I32, str_off: I32, str_size: I32) -> Ptr:
+    let inline0: U32 = bin_u32(data, rec_off, false)
+    when inline0 != 0 as U32:
+        return bin_dup_range(data, n, rec_off, 8)
+    let so: U32 = bin_u32(data, rec_off + 4, false)
+    # 偏移 0..3 落在串表头（那是长度字段）里，不可能是字符串起点。
+    when so < PE_SYM_STR_HDR as U32:
+        return 0 as Ptr
+    when (so as I64) >= (str_size as I64):
+        return 0 as Ptr
+    return bin_str_at(ptr_add(data, str_off), str_size, so as I32, BIN_MAX_NAME)
+
+# 把 COFF 符号表（PointerToSymbolTable / NumberOfSymbols）物化成 HubBinSymbol。
+# ★这两个字段从 §288 起就被读出来了，但**从来没有消费者** —— 本函数就是消费者。
+# 语义映射（HubBinSymbol 原为 ELF 设计，这里给出可复核的对应）：
+#   value = COFF Value（节内偏移，原样，不叠 ImageBase）
+#   info  = COFF StorageClass（External=2 / Static=3 / File=103 …）
+#   kind  = COFF Type 的低字节（0x20 = 函数；高字节是复杂类型，不进 kind）
+#   shndx = SectionNumber 的正值；0 / -1 / -2 统一记 0（未定义 / 绝对 / 调试）
+#   index = **记录号**（含辅助记录），与 objdump -t 的序号口径一致
+# 辅助记录（NumberOfAuxSymbols）不物化，但计入表长、也计入 index。
+fn pe_parse_coff_symbols(b: Ptr, data: Ptr, n: I32, psym: U32, nsym: U32) -> I32:
+    when psym == 0 as U32 && nsym == 0 as U32:
+        return HUB_BIN_OK
+    when psym == 0 as U32 || nsym == 0 as U32:
+        return HUB_BIN_ERR_MISMATCH
+    when nsym > BIN_MAX_SYMBOLS as U32:
+        return HUB_BIN_ERR_LIMIT
+    let cnt: I32 = nsym as I32
+    let tbl_size: I32 = cnt * PE_SYM_SIZE
+    when bin_has(data, n, psym as I32, tbl_size) == false:
+        return HUB_BIN_ERR_TRUNC
+    let str_off: I32 = (psym as I32) + tbl_size
+    when bin_has(data, n, str_off, PE_SYM_STR_HDR) == false:
+        return HUB_BIN_ERR_TRUNC
+    let str_size: U32 = bin_u32(data, str_off, false)
+    when str_size < PE_SYM_STR_HDR as U32:
+        return HUB_BIN_ERR_TABLE
+    when (str_size as I64) > (n as I64) - (str_off as I64):
+        return HUB_BIN_ERR_TRUNC
+    let nsec: I32 = (b as HubBinary).sections.len as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let ro: I32 = (psym as I32) + i * PE_SYM_SIZE
+        let aux: I32 = bin_u8(data, ro + PE_SYM_AUX_OFF) as I32
+        when i + 1 + aux > cnt:
+            return HUB_BIN_ERR_TABLE
+        let nm: Ptr = pe_coff_symbol_name(data, n, ro, str_off, str_size as I32)
+        when nm == 0:
+            return HUB_BIN_ERR_NAME
+        let secno: I32 = bin_u16(data, ro + PE_SYM_SEC_OFF, false) as I32
+        when secno > 32767:
+            secno = secno - 65536
+        when secno > nsec:
+            ptr_free(nm)
+            return HUB_BIN_ERR_TABLE
+        let o: Ptr = hub_bin_symbol_new()
+        when o == 0:
+            ptr_free(nm)
+            return HUB_BIN_ERR_MEM
+        (o as HubBinSymbol).name = nm
+        (o as HubBinSymbol).value = bin_u32(data, ro + 8, false) as U64
+        (o as HubBinSymbol).size = 0 as U64
+        (o as HubBinSymbol).info = bin_u8(data, ro + PE_SYM_CLASS_OFF)
+        (o as HubBinSymbol).other = 0 as U8
+        (o as HubBinSymbol).kind = (bin_u16(data, ro + PE_SYM_TYPE_OFF, false) & 255 as U16) as U8
+        when secno > 0:
+            (o as HubBinSymbol).shndx = secno as U32
+        else:
+            (o as HubBinSymbol).shndx = 0 as U32
+        (o as HubBinSymbol).index = i as U32
+        when hub_binary_add_symbol(b, o) < 0:
+            ptr_free(nm)
+            ptr_free(o)
+            return HUB_BIN_ERR_MEM
+        # 跳过辅助记录：它们不是独立符号（.file / .text 各带 1 条时序号会对不上）。
+        i = i + 1 + aux
+    return HUB_BIN_OK
+
+# ----------------------------------------------------------------
+# 六、主入口
+# ----------------------------------------------------------------
+# 拒解统一出口（T-BIN-REJPOLICY）：与 ELF 侧同一条 errno 通道
+# （hub_binary.bs 二·五节 G_BIN_LAST_ERROR），先记档再回 0。
+fn pe_rej(code: I32) -> Ptr:
+    G_BIN_LAST_ERROR = code
+    return 0 as Ptr
 fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
     when bin_has(data, n, 0, 64) == false:
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_TRUNC)
     when bin_u16(data, 0, false) != PE_DOS_MZ:
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_MAGIC)
     let e_lfanew: U32 = bin_u32(data, 60, false)
     when (e_lfanew as I64) + 24 > (n as I64):
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_RANGE)
     let peoff: I32 = e_lfanew as I32
     when bin_u32(data, peoff, false) != PE_SIGNATURE:
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_MAGIC)
     let coff: I32 = peoff + 4
     let machine: U16 = bin_u16(data, coff, false)
     let nsec: I32 = bin_u16(data, coff + 2, false) as I32
@@ -391,20 +491,22 @@ fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
     let optsz: I32 = bin_u16(data, coff + 16, false) as I32
     let chars: U16 = bin_u16(data, coff + 18, false)
     when nsec > BIN_MAX_SECTIONS:
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_LIMIT)
     let opt: I32 = coff + 20
-    when optsz < 72 || (opt as I64) + (optsz as I64) > (n as I64):
-        return 0 as Ptr
+    when optsz < 72:
+        return pe_rej(HUB_BIN_ERR_TABLE)
+    when (opt as I64) + (optsz as I64) > (n as I64):
+        return pe_rej(HUB_BIN_ERR_RANGE)
     let magic: U16 = bin_u16(data, opt, false)
     when magic != PE_OPT32 && magic != PE_OPT64:
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_UNSUPPORTED)
     let bits: U8 = HUB_BIN_BITS_32
     let min_opt: I32 = 96
     when magic == PE_OPT64:
         bits = HUB_BIN_BITS_64
         min_opt = 112
     when optsz < min_opt:
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_TABLE)
 
     let entry_rva: U32 = bin_u32(data, opt + 16, false)
     let image_base: U64 = 0 as U64
@@ -433,11 +535,11 @@ fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
 
     let sec_off: I32 = opt + optsz
     when (sec_off as I64) + (nsec as I64) * (PE_SECTION_HEADER_SIZE as I64) > (n as I64):
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_RANGE)
 
     let b: Ptr = hub_binary_new(HUB_BINFMT_PE, bits, HUB_BIN_LE)
     when b == 0:
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_MEM)
     (b as HubBinary).osabi = 0 as U8
     (b as HubBinary).machine = machine
     (b as HubBinary).subsystem = subsystem as U8
@@ -465,7 +567,7 @@ fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
         let nm: Ptr = bin_dup_range(data, n, so, 8)
         when nm == 0:
             hub_binary_free(b)
-            return 0 as Ptr
+            return pe_rej(HUB_BIN_ERR_MEM)
         let vsize: U32 = bin_u32(data, so + 8, false)
         let va: U32 = bin_u32(data, so + 12, false)
         let rsize: U32 = bin_u32(data, so + 16, false)
@@ -475,12 +577,12 @@ fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
             when rptr > (n as U32) || rsize > ((n as U32) - rptr):
                 ptr_free(nm)
                 hub_binary_free(b)
-                return 0 as Ptr
+                return pe_rej(HUB_BIN_ERR_RANGE)
         let sec: Ptr = hub_bin_section_new()
         when sec == 0:
             ptr_free(nm)
             hub_binary_free(b)
-            return 0 as Ptr
+            return pe_rej(HUB_BIN_ERR_MEM)
         (sec as HubBinSection).name = nm
         (sec as HubBinSection).type = 0 as U32
         (sec as HubBinSection).flags = schars as U64
@@ -497,7 +599,7 @@ fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
             ptr_free(nm)
             ptr_free(sec)
             hub_binary_free(b)
-            return 0 as Ptr
+            return pe_rej(HUB_BIN_ERR_MEM)
         i = i + 1
 
     # 数据目录
@@ -520,19 +622,26 @@ fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
         when exp_total != 0:
             ptr_free(exp_total)
         hub_binary_free(b)
-        return 0 as Ptr
+        return pe_rej(HUB_BIN_ERR_MEM)
     let irc: I32 = pe_parse_imports(b, data, n, imp_rva, imp_size, bits, imp_total)
     when irc != HUB_BIN_OK:
         ptr_free(imp_total)
         ptr_free(exp_total)
         hub_binary_free(b)
-        return 0 as Ptr
+        return pe_rej(irc)
     let erc: I32 = pe_parse_exports(b, data, n, exp_rva, exp_size, exp_total)
     when erc != HUB_BIN_OK:
         ptr_free(imp_total)
         ptr_free(exp_total)
         hub_binary_free(b)
-        return 0 as Ptr
+        return pe_rej(erc)
+    # COFF 符号表（.obj 之外，PE 映像也可带；MSVC 默认不带，但字段就在 COFF 头里）。
+    let src: I32 = pe_parse_coff_symbols(b, data, n, psym, nsym)
+    when src != HUB_BIN_OK:
+        ptr_free(imp_total)
+        ptr_free(exp_total)
+        hub_binary_free(b)
+        return pe_rej(src)
     ptr_free(imp_total)
     ptr_free(exp_total)
     (b as HubBinary).last_error = HUB_BIN_OK

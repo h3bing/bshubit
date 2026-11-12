@@ -1,0 +1,161 @@
+# ================================================================
+# @title: QrRender — 二维码出图（点阵 → 灰度位图 / PNG / PGM / ASCII）
+# @layer: L4-domain/codec/barcode
+# @category: codec
+# @description: QrCode 的平面点阵 → 四种出口：① GRAY/8 的 HubImage（暗=0x00、亮=0xFF，一模块一个 scale×scale 的方块，四周 quiet 模块的静区）；② PNG（把 ① 交给 png_encode）；③ PGM P5 二进制（一条不碰 zlib/滤波的光栅腿）；④ ASCII 文本（一模块两个字符宽 —— 终端字符宽高比≈2:1，取 1 会印成竖条）。★渲染只做「模块 → 像素」这一件事：不判可读性、不做纠错、不加任何装饰。
+# @related: L4-domain/codec/barcode/qr.bs, L4-domain/codec/image/png.bs, L4-domain/media/hub_image.bs
+# @ai_keywords: qr, 二维码, 渲染, 出图, png, pgm, ascii, 静区, quiet zone
+# @usage: qr_render_png(c, 4, 4) 交出一份 PNG 字节；用毕 slice_free
+# @complexity: medium
+# ================================================================
+#
+# 三条写在这里而不是藏在实现里的判断：
+#
+# 1) **尺寸算术先收界、再谈乘积，容量判决只交给 hub_image_create 那一份**。
+#    边长 = (side + 2·quiet) · scale，三个入参都是 I32 而它们的**积**可以越过 I32 ——
+#    hub_image.bs 的 `hub_image_pixel_bytes` 已经数过这一族的两种死法（绕成负数 ⇒
+#    分配处 arena abort；绕成 0 ⇒ 一张字段自相矛盾的「看着正常」的图，bug.md §72/§73）。
+#    所以这里先把 scale/quiet 各自收进 4096（(177+8192)·4096 = 3.4e7 稳在 I32 里），
+#    然后**不在这里重算容量**（§62：一条判点写两处，必有一处漏改）。
+# 2) **失败形状 = 空图 / 空切片 / 空串**，与各层既有的出口同型；不新增错误码段。
+#    「非法入参」与「画不出」在调用方是同一个动作（问一句 width 或长度）。
+# 3) ★**GIF 不出**：gif_encode 只收 ch=3/4，QR 的点是 1 通道灰度 ⇒ 交过去得到的是
+#    **空切片**，那是既有的**明拒**。本模块不替它包一个「假装支持」的入口，
+#    而门禁**直接钉那句明拒**（账本 T-IMG-QR-GIF）—— 一条没有判据的明拒等于没测过。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/barcode/qr.bs"
+
+const QR_RENDER_MAX_SCALE = 4096
+const QR_RENDER_DARK = 0
+const QR_RENDER_LIGHT = 255
+# ASCII 腿是**终端预览**，不是交付物：字符数收在 400 万（≈ 一张 2000×2000 的图），
+# 越界回空串而不是把 140 MB 文本塞进一次 slice_create。
+const QR_RENDER_ASCII_MAX_CHARS = 4000000
+
+# 边长 = (side + 2·quiet) · scale；非法回 -1（★先各自收界，再谈乘积）
+fn qr_render_side(side: I32, scale: I32, quiet: I32) -> I32:
+    when side < 21 || side > 177:
+        return -1
+    when scale < 1 || scale > QR_RENDER_MAX_SCALE:
+        return -1
+    when quiet < 0 || quiet > QR_RENDER_MAX_SCALE:
+        return -1
+    return (side + 2 * quiet) * scale
+
+# 点阵 → GRAY/8 图。失败形状 = hub_image_create 那一张空图（width == 0）
+fn qr_render_image(c: QrCode, scale: I32, quiet: I32) -> HubImage:
+    let side: I32 = qr_render_side(c.side as I32, scale, quiet)
+    when side < 0:
+        return hub_image_create(0 as U32, 0 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let img: HubImage = hub_image_create(side as U32, side as U32, 1 as U8, 8 as U8,
+                                         HUB_IMG_FMT_GRAY as U8)
+    when img.width as I32 <= 0:
+        return img
+    let base: Ptr = img.pixels.data
+    let stride: I32 = img.row_stride as I32
+    let ss: I32 = c.side as I32
+    let y: I32 = 0
+    loop:
+        when y >= side:
+            break
+        let py: I32 = y / scale - quiet
+        let x: I32 = 0
+        loop:
+            when x >= side:
+                break
+            let px: I32 = x / scale - quiet
+            let v: I32 = QR_RENDER_LIGHT
+            when px >= 0 && py >= 0 && px < ss && py < ss:
+                when qr_at(c.modules, ss, px, py) == 1:
+                    v = QR_RENDER_DARK
+            ptr_write_u8(ptr_add(base, y * stride + x), v as U8)
+            x = x + 1
+        y = y + 1
+    return img
+
+# 点阵 → PNG 字节。★png_encode 目前只用 STORED 块（账本 T-IMG-PNGZLIB），
+# 所以这份 PNG 比外部工具产的大一圈 —— 尺寸不是判据，读回来的像素才是。
+fn qr_render_png(c: QrCode, scale: I32, quiet: I32) -> HubSlice:
+    let img: HubImage = qr_render_image(c, scale, quiet)
+    let s: HubSlice = png_encode(img)
+    hub_image_free(img)
+    return s
+
+fn qr_render_empty() -> Ptr:
+    return ptr_calloc(1, 1 as U64)
+
+# 点阵 → PGM P5（二进制灰度：无压缩、无校验和）。
+# ★交回的是 **HubSlice 而不是 C 串**：暗像素本身就是 0x00 ⇒ 按 strlen 取长度会在
+#   **第一个暗模块处截断**（实测那张 116×116 的 PGM 从 13,470 字节被读成 1,887 ——
+#   文件写出去了、不报错、内容少了 86%）。与「hub_readfile 按 strlen 读 PNG 只读到
+#   前 8 字节」是同一个坑，这一次坑的是**写侧的交付形状**：调用方唯一能拿到长度的
+#   办法就是切片自己报，所以这一腿不许退回字符串。
+fn qr_render_pgm(c: QrCode, scale: I32, quiet: I32) -> HubSlice:
+    let side: I32 = qr_render_side(c.side as I32, scale, quiet)
+    when side < 0:
+        return slice_create(1, 0)
+    let img: HubImage = qr_render_image(c, scale, quiet)
+    when img.width as I32 <= 0:
+        hub_image_free(img)
+        return slice_create(1, 0)
+    let head: Ptr = hub_format("P5\n%d %d\n255\n" as Ptr, side, side)
+    let hn: I32 = hub_strlen(head)
+    let out: HubSlice = slice_create(1, hn + side * side + 32)
+    let i: I32 = 0
+    loop:
+        when i >= hn:
+            break
+        slice_wbyte(out, ptr_read_u8(ptr_add(head, i)) as I32)
+        i = i + 1
+    let y: I32 = 0
+    loop:
+        when y >= side:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= side:
+                break
+            slice_wbyte(out, ptr_read_u8(ptr_add(img.pixels.data, y * side + x)) as I32)
+            x = x + 1
+        y = y + 1
+    hub_image_free(img)
+    return out
+
+# 点阵 → ASCII 文本：一模块两字符宽，暗 "##"、亮 "  "，静区是空格，行间 '\n'。
+# ★返回值是 NUL 结尾的堆串（所有权交调用方 ptr_free），与 render_pipe 的 out
+#   契约同型（那边受 C 串接口限制的理由写在 T-REN-01）。
+fn qr_render_ascii(c: QrCode, quiet: I32) -> Ptr:
+    let ss: I32 = c.side as I32
+    when ss < 21 || ss > 177 || quiet < 0 || quiet > QR_RENDER_MAX_SCALE:
+        return qr_render_empty()
+    let rows: I32 = ss + 2 * quiet
+    let wide: I32 = rows * 2
+    when rows * (wide + 1) > QR_RENDER_ASCII_MAX_CHARS:
+        return qr_render_empty()
+    let out: HubSlice = slice_create(1, rows * (wide + 1) + 8)
+    let y: I32 = 0
+    loop:
+        when y >= rows:
+            break
+        let py: I32 = y - quiet
+        let x: I32 = 0
+        loop:
+            when x >= wide:
+                break
+            let px: I32 = x / 2 - quiet
+            let ch: I32 = 32
+            when px >= 0 && py >= 0 && px < ss && py < ss:
+                when qr_at(c.modules, ss, px, py) == 1:
+                    ch = 35
+            slice_wbyte(out, ch)
+            x = x + 1
+        slice_wbyte(out, 10)
+        y = y + 1
+    slice_wbyte(out, 0)
+    return out.data

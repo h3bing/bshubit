@@ -55,10 +55,11 @@ W=$(mktemp -d /tmp/agentwired.XXXXXX)
 trap 'rm -rf "$W"' EXIT
 M="$W/mock.py"
 
-# ---- 本地 mock：为每个请求记下 body 里的 model，回一个合法的 chat.completion ----
+# ---- 本地 mock：为每个请求记下 body 里的 model（可选：header 里的 Authorization），回一个合法的 chat.completion ----
 cat > "$M" <<'PYEOF'
 import json, socket, sys
 port_file, body_file = sys.argv[1], sys.argv[2]
+auth_file = sys.argv[3] if len(sys.argv) > 3 else None
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 srv.bind(("127.0.0.1", 0)); srv.listen(8)
 open(port_file, "w").write(str(srv.getsockname()[1]))
@@ -74,9 +75,12 @@ while True:
         data += chunk
     head, _, rest = data.partition(b"\r\n\r\n")
     cl = 0
+    authhdr = ""
     for line in head.split(b"\r\n")[1:]:
         if line.lower().startswith(b"content-length:"):
             cl = int(line.split(b":")[1])
+        elif line.lower().startswith(b"authorization:"):
+            authhdr = line.split(b":", 1)[1].strip().decode("utf-8", "replace")
     while len(rest) < cl:
         more = c.recv(65536)
         if not more: break
@@ -88,6 +92,9 @@ while True:
         pass
     with open(body_file, "a") as f:
         f.write(json.dumps({"model": model}, ensure_ascii=False) + "\n")
+    if auth_file:
+        with open(auth_file, "a") as f:
+            f.write(authhdr + "\n")
     payload = json.dumps(REPLY, ensure_ascii=False).encode()
     c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
               b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(payload) + payload)
@@ -112,7 +119,7 @@ MOCK_PID=""
 mock_start() {                       # 置 MOCK_PORT / MOCK_BODIES
     MOCK_BODIES="$W/bodies.$1"
     : > "$MOCK_BODIES"
-    python3 "$M" "$W/port.$1" "$MOCK_BODIES" >/dev/null 2>&1 &
+    python3 "$M" "$W/port.$1" "$MOCK_BODIES" "$W/auth.$1" >/dev/null 2>&1 &
     MOCK_PID=$!
     local _i=0
     while [ ! -s "$W/port.$1" ] && [ $_i -lt 100 ]; do sleep 0.05; _i=$((_i+1)); done
@@ -232,6 +239,33 @@ if ! grep -q '"code":-52' "$W/dead.out"; then
     fail=1
 fi
 [ "$fail" = "0" ] && echo "ok ④: 接死端点 ⇒ -52 且未崩"
+
+# ---------- ⑤ 环境变量 BSAGENT_AUTH（T-TOOL-AGENT-AUTHARG）----------
+# 把 auth 从命令行/配置文件挪到环境变量，验证 LLM 请求带上了该凭据。
+# 这一条是：当 --config 里没 auth 字段、但 BSAGENT_AUTH 环境变量设了，
+# bsagent 应把环境变量值原样放进 Authorization: 头，且请求成功发出。
+mock_start env
+export BSAGENT_AUTH="Bearer gate-env"
+printf '{"model":"%s","transport":"http","host":"127.0.0.1","port":%s,"path":"/v1/chat/completions"}' \
+    "$MODEL" "$MOCK_PORT" > "$W/agent.env.json"
+drive env "$W/env.out" --config "$W/agent.env.json"
+mock_stop
+unset BSAGENT_AUTH
+if [ "$RC" != "0" ]; then
+    echo "FAIL ⑤: env auth 进程退出码 $RC（0 才对）"
+    fail=1
+fi
+[ "$NSTATUS" != "2" ] && { echo "FAIL ⑤: env auth 两轮 prompt 非 status:0"; fail=1; }
+if [ "$NREQ" != "2" ]; then
+    echo "FAIL ⑤: env auth mock 收到 $NREQ 请求（应为 2）"
+    fail=1
+fi
+if ! grep -q "Bearer gate-env" "$W/auth.env" 2>/dev/null; then
+    echo "FAIL ⑤: env auth 下 mock 未收到 BSAGENT_AUTH='Bearer gate-env' 的 Authorization"
+    fail=1
+else
+    echo "ok ⑤: 环境变量凭据 ⇒ Authorization='Bearer gate-env' 且请求成功"
+fi
 
 if [ "$fail" = "0" ]; then
     echo "RESULT: PASS"

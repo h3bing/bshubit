@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-反向注入：把 **二进制格式解析**（ELF32/64 · 大小端 · PE32/PE32+）的各一处语义改坏，
+反向注入：把 **二进制格式解析**（ELF32/64 · 大小端 · PE32/PE32+ · Mach-O）的各一处语义改坏，
 验证 `tests/cases/binary_formats.bs` 的判线确实承重。
 
 ★为什么要单独建这一支：`binary_formats` 这份案体在 2026-11-02 之前是**空转**的
@@ -18,9 +18,10 @@
 不红分两种，都要写清楚而不是把注入删掉：
   (a) **过度确定** —— 该判据被别处兜住（例如宽度读错会连带触发 `pe_rva_to_off` 的越界
       拒绝，于是红的是 REJECT 而不是那格字段）。本脚本不收这种注入的「零红」，收到就复核。
-  (b) **覆盖缺口** —— 本批夹具走不到那条判据（PN_XNUM 的 e_phnum 扩展计数、Mach-O 分派、
-      COFF 符号表 PointerToSymbolTable 这三条写成 `expect == []` 的声明式条目：注入必须
-      **不红**，脚本记下它；哪天补了夹具就转成正常注入）。
+  (b) **覆盖缺口** —— 本批夹具走不到那条判据（只剩 Mach-O 分派这一条写成
+      `expect == []` 的声明式条目：注入必须**不红**，脚本记下它；哪天补了夹具就
+      转成正常注入）。★PN_XNUM / PE 短目录 / COFF 符号表 2026-10~11 转正常；★Mach-O
+      2026-11-12 闭环后 `macho_dispatch_to_elf` 也转正常（见上）⇒ **本域声明式缺口清零**。
 
 @usage: python3 tests/tools/inject_binary.py --probe   # 只打印每条注入红在哪些行
 @usage: python3 tests/tools/inject_binary.py
@@ -41,6 +42,8 @@ SRC2 = os.path.join(ROOT, 'L4-domain/binary/hub_pe.bs')
 BASE2 = os.path.join(ROOT, 'tests/data/hub_pe_inject_base.bs')
 SRC3 = os.path.join(ROOT, 'L4-domain/binary/hub_binfmt.bs')
 BASE3 = os.path.join(ROOT, 'tests/data/hub_binfmt_inject_base.bs')
+SRC4 = os.path.join(ROOT, 'L4-domain/binary/hub_macho.bs')
+BASE4 = os.path.join(ROOT, 'tests/data/hub_macho_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/binary_formats.bs')
 GBASE = os.path.join(ROOT, 'tests/data/binary_formats_gate_base.bs')
 
@@ -54,7 +57,7 @@ INJECTIONS = [
      "    when bits == HUB_BIN_BITS_64:\n        ehsize = 64",
      "    let ehsize: I32 = 40\n    let shent_expect: I32 = 40\n"
      "    when bits == HUB_BIN_BITS_64:\n        ehsize = 52",
-     ['header_size']),
+     ['header_size', 'r_elf_trunchead: 拒错码得到 -7']),
 
     # ② 字节序判据拿掉：大端那份夹具按小端读，整表读数一起歪。
     ('endian_always_le', 0,
@@ -66,7 +69,8 @@ INJECTIONS = [
     ('class64_as_class32', 0,
      "fn elf_bits(cls: U8) -> U8:\n    when cls == ELF_CLASS64:\n        return HUB_BIN_BITS_64",
      "fn elf_bits(cls: U8) -> U8:\n    when cls == 255 as U8:\n        return HUB_BIN_BITS_64",
-     ['elf64_le.bin !! REJECT', 'elf64_ext.bin !! REJECT']),
+     ['elf64_le.bin !! REJECT', 'elf64_ext.bin !! REJECT',
+      'elf64_phnum.bin !! REJECT', '拒错码得到 -7']),
 
     # ④ kind 的两档读反：ET_EXEC/ET_DYN 互换 ⇒ kind 一格、且 .so 与可执行分不开。
     ('kind_exec_dyn_swap', 0,
@@ -100,7 +104,8 @@ INJECTIONS = [
      "    when bits == HUB_BIN_BITS_64:\n        return bin_u32(data, off + 40, big)",
      "fn elf_sh_link(data: Ptr, off: I32, bits: U8, big: Bool) -> U32:\n"
      "    when bits == HUB_BIN_BITS_64:\n        return bin_u32(data, off + 44, big)",
-     ['elf64_le.bin !! REJECT', 'elf64_ext.bin !! REJECT']),
+     ['elf64_le.bin !! REJECT', 'elf64_ext.bin !! REJECT',
+      'elf64_phnum.bin !! REJECT']),
 
     # ⑨ 符号 info 的低四位（type）当 bind 用 ⇒ 导入/导出分类整族歪（Global 判定失效）。
     ('sym_bind_from_low_nibble', 0,
@@ -163,7 +168,7 @@ INJECTIONS = [
     ('sec_addr_no_imagebase', 1,
      "        (sec as HubBinSection).addr = image_base + va as U64",
      "        (sec as HubBinSection).addr = va as U64",
-     ['pe32.exe !! REJECT', 'pe64.exe !! REJECT']),
+     ['pe32.exe !! REJECT', 'pe64.exe !! REJECT', '拒错码得到 -4']),
 
     # ⑲ 按序号导入的最高位判据（32-bit 的 0x80000000）挪一位 ⇒ 序号项被当成 RVA 去解引用。
     ('imp_ordinal_flag32_shift', 1,
@@ -210,19 +215,22 @@ INJECTIONS = [
      "            when func_rva >= dir_rva:",
      ['pe64 exp[2].forwarder']),
 
-    # 26. 数据目录计数上限判据改成「一律 16」⇒ NumberOfRvaAndSizes=0 的文件不再被兜住。
-    #     夹具的 nrva 正好是 16 ⇒ 本批不红（声明式缺口：要一份 nrva<16 的夹具）。
+    # 26. 数据目录计数上限判据改成「一律 16」⇒ NumberOfRvaAndSizes=0 的短目录档
+    #     会把字节里保留的 import/export 目录项真解出来 ⇒ `imports`/`exports` 两格红。
+    #     ★这一条曾经**没有证人**：四份 PE 夹具 nrva 都 ≥16 ⇒ clamp 两半都不进入。
+    #     现在有 `pe_dirs_short.exe`（nrva=0、optsz 给满、目录字节保留）盯着它。
     ('ndir_no_clamp', 1,
      "    when ndir > PE_DIR_MAX:\n        ndir = PE_DIR_MAX",
      "    when ndir > PE_DIR_MAX:\n        ndir = PE_DIR_MAX\n    ndir = PE_DIR_MAX",
-     []),
+     ['imports', 'exports']),
 
     # ---------------- 分派：L4-domain/binary/hub_binfmt.bs ----------------
     # 27. PE 分派接到 ELF 解析器上 ⇒ 两份 .exe 一律 REJECT。
     ('dispatch_pe_to_elf', 2,
      "    when fmt == HUB_BINFMT_PE:\n        return hub_pe_parse(data, n)",
      "    when fmt == HUB_BINFMT_PE:\n        return hub_elf_parse(data, n)",
-     ['pe32.exe !! REJECT', 'pe64.exe !! REJECT']),
+     ['pe32.exe !! REJECT', 'pe64.exe !! REJECT',
+      'pe_dirs_short.exe !! REJECT', '拒错码得到 -2']),
 
     # ★曾经还有一条 `dispatch_no_pe_signature`（`e_lfanew` 处不看 `PE\0\0` 就当 PE 收），
     #   复核后**删掉**，也不留成声明式缺口：同一件事在两处各查一遍 —— 分派层
@@ -232,35 +240,82 @@ INJECTIONS = [
     #   （它看起来像「功能没做」，其实功能做了两遍）。
 
     # ---------------- 声明式缺口（本批夹具走不到，注入必须**不红**）----------------
-    # 28. e_phnum 的 PN_XNUM 扩展计数（>65535 个程序头）：夹具只有 1~2 条段。
+    # ★`elf_phnum_xnum_off` 与 `ndir_no_clamp` 原属本节；2026-11-10 各补一份夹具
+    #   （`elf64_phnum.bin` / `pe_dirs_short.exe`）后**已转成正常注入**（见上）。
+    # 28. e_phnum 的 PN_XNUM 扩展计数（>65535 个程序头）：注入把判据改成 0xFFFE ⇒
+    #     `elf64_phnum.bin` 不再走扩展分支，phnum=65535 越 BIN_MAX_SEGMENTS 被拒。
+    #     ★这一条曾经**没有证人**：夹具只有 1~2 条段。现在 `elf64_phnum.bin`
+    #     （e_phnum=0xFFFF、真条数 2 放 0 号节 sh_info）盯着它。
     ('elf_phnum_xnum_off', 0,
      "    when phnum_raw == ELF_PN_XNUM:",
      "    when phnum_raw == 0xFFFE as U16:",
-     []),
+     ['elf64_phnum.bin !! REJECT']),
 
-    # 29. COFF 符号表：**读了不用**。`hub_pe_parse` 把 `PointerToSymbolTable`(+8) 与
-    #     `NumberOfSymbols`(+10) 取回来落在 `psym`/`nsym` 两个局部变量上，此后**没有任何
-    #     一处消费它们** —— PE 的 `symbols` 恒空（`objdump -x` 那句 "not a dynamic object"
-    #     说的就是这件事：夹具没有 .debug 段，COFF 符号表也压根没写）。
-    #     ★注入因此**必须不红**：它记录的是「这条读数没有消费者」，不是「判据不承重」。
-    #     哪天实现 COFF 符号表，就把两份 .exe 各补一段真符号表、转成正常注入。
+    # 29. COFF 符号表：2026-11-11 起**有消费者**（`pe_parse_coff_symbols`）。两份 .exe
+    #     各带一段真符号表（含辅助记录与长名）⇒ 把 psym/nsym 归零后 `symbols` 从 4/2/4
+    #     变成 0，`wi("symbols", …)` 当场红。★这一条此前是**声明式缺口**（读了不用），
+    #     注入必须不红；本轮补夹具 + 实现后转成正常注入。
     ('pe_coff_symtab_off', 1,
      "    let psym: U32 = bin_u32(data, coff + 8, false)\n    let nsym: U32 = bin_u32(data, coff + 12, false)",
      "    let psym: U32 = 0 as U32\n    let nsym: U32 = 0 as U32",
-     []),
+     ['symbols',
+      'r_pe_symtab_oob: 本该拒解而解开了',
+      'r_pe_symstr_oob: 本该拒解而解开了',
+      'r_pe_symlimit: 本该拒解而解开了']),
 
-    # 30. Mach-O 只识别不解析（h = 0）：本批没有 Mach-O 夹具。
-    ('macho_detect_magic_wide', 2,
-     "    when bin_u8(data, 0) == 0xFE as U8 && bin_u8(data, 1) == 0xED as U8 && bin_u8(data, 2) == 0xFA as U8 && bin_u8(data, 3) == 0xCE as U8:",
-     "    when bin_u8(data, 0) == 0xFE as U8 && bin_u8(data, 1) == 0x00 as U8 && bin_u8(data, 2) == 0x00 as U8 && bin_u8(data, 3) == 0x00 as U8:",
-     []),
+    # 30. COFF 辅助记录必须按 NumberOfAuxSymbols 跳过：不跳的话，`.file` 后面那条
+    #     全零辅助记录会被当成符号，名字为空 ⇒ 整份 PE 被拒（三份带符号表的夹具全红）。
+    ('coff_aux_skip_off', 1,
+     "        i = i + 1 + aux",
+     "        i = i + 1",
+     ['pe32.exe !! REJECT', 'pe64.exe !! REJECT',
+      'pe_dirs_short.exe !! REJECT']),
+
+    # 31. Mach-O 闭环后的第一条正常注入：分派层把 `HUB_BINFMT_MACHO` 送进
+    #     `hub_macho_parse` ⇒ 新接受档 `macho_le.bin` 照解并进金标（fmt=3 / bits=64 /
+    #     sec=1 / seg=1 / sym=1），拒解档 `r_macho_trunc` 由同一分派兜掉 ⇒ 红在
+    #     `macho_le.bin !! REJECT` 与 `macho_le: 拒错码得到 -2`。★这一条曾经是
+    #     **声明式缺口**（`macho_detect_magic_wide`：`expect == []` —— 本批没有 Mach-O
+    #     夹具，检测判据放宽也只在「有夹具才红」的土壤里长出根）。本轮补齐了 `macho_le.bin`
+    #     夹具 + `hub_macho_parse` 实现 + 接受档 / 拒解档，缺口随之**填平** ⇒ 转正常注入。
+    ('macho_dispatch_to_elf', 2,
+     "    when fmt == HUB_BINFMT_MACHO:\n        return hub_macho_parse(data, n)",
+     "    when fmt == HUB_BINFMT_MACHO:\n        return hub_elf_parse(data, n)",
+     ['macho_le.bin !! REJECT', 'macho_le: 拒错码得到 -2',
+      'macho32_le.bin !! REJECT', 'macho32_be.bin !! REJECT',
+      'macho_fat.bin !! REJECT',
+      'r_macho_fat_nfat: 拒错码得到 -2, 期望 -8',
+      'r_macho32_cmdsize: 拒错码得到 -2, 期望 -7',
+      'r_macho_fat_short: 拒错码得到 -2, 期望 -3']),
+
+    # 32. FAT 的 `fat_arch.offset` 读错位（把 cputype 当 offset）⇒ 切片定位失败、
+    #     `macho_fat.bin` 被拒。★这一条此前**没有证人**：FAT 分支只有代码、没有夹具，
+    #     端序/字段偏移写反也全绿；§309 补 FAT 夹具后转成正常注入。
+    ('macho_fat_slice_off', 3,
+     "        let aoff: U32 = bin_u32(data, 16, fat_be)",
+     "        let aoff: U32 = bin_u32(data, 8, fat_be)",
+     ['macho_fat.bin !! REJECT']),
+
+    # 33. 32 位节表步长写回 64 位的 80（真实值 68）⇒ 第二节的读数错位。
+    #     ★这与 §308 抓到的「1 节时步长错误完全隐形」同形：夹具必须 ≥2 节才量得到。
+    ('macho32_section_step_off', 3,
+     "            let secsz: I32 = SECTION32_SIZE",
+     "            let secsz: I32 = SECTION64_SIZE",
+     ['macho32_le.bin !! REJECT', 'macho32_be.bin !! REJECT']),
+
+    # 34. 端序判据恒为 false ⇒ 大端切片（MH_CIGAM）的字段全读错、64 位头凑不齐 ⇒ 拒。
+    #     ★这条钉的是 `be` 那一行本身：小端夹具全绿、只有 `macho32_be.bin` 会红。
+    ('macho_be_flag_off', 3,
+     "    let be: Bool = magic == MACH_CIGAM_32 || magic == MACH_CIGAM_64",
+     "    let be: Bool = false",
+     ['macho32_be.bin !! REJECT']),
 ]
 
 # 占位标签：跑 --probe 时把真实红行贴回来，人读后写进 expect 列表。
 SEE = '__SEE_PROBE__'
 NONE = '__NONE__'
 
-SOURCES = [SRC, SRC2, SRC3]
+SOURCES = [SRC, SRC2, SRC3, SRC4]
 BAKS = [s + '.bininj.bak' for s in SOURCES]
 CUR = {}
 
@@ -305,7 +360,7 @@ def main():
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
             pass
-    for src, base in ((SRC, BASE), (SRC2, BASE2), (SRC3, BASE3)):
+    for src, base in ((SRC, BASE), (SRC2, BASE2), (SRC3, BASE3), (SRC4, BASE4)):
         if open(src, encoding='utf-8').read() != open(base, encoding='utf-8').read():
             print('!! 基线不一致（%s 被改过而基件未同步）' % os.path.basename(src))
             return 2

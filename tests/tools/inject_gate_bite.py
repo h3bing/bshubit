@@ -193,6 +193,21 @@ BITES = [
          "自己的判据接没接上」，而它用的机制是**建文件**而不是改文件（还原=删除）。",
          files={".gatebite/a.bs": 'import "b.bs"\nfn bite_dup(x: I32) -> I32:\n    return x\n',
                 ".gatebite/b.bs": 'fn bite_dup(x: I32) -> I32:\n    return x\n'}),
+    Bite("xref-phantom-gapname", "xref_ledger.sh", "FAIL",
+         "往一份**已入库**的文档（`ARCH_REVIEW.md`）末尾追加一行「引用缺口『本 Bite 自己造的假名』」"
+         "⇒ 名单里没有这一条 ⇒ 必须红。这条量的是 ① 那半（缺口名子集判定）**端到端**接在聚合器"
+         "那一圈上。★假名在本文件里一律**拆成两段拼**（`b\"T-\" + b\"…\"`）：本门判的是**源码文本**，"
+         "而本文件正被它扫 —— 写成整串就等于在自己的量具上刻一个假名，主判先把探针读成缺陷"
+         "（本轮实测过：门扩到未入库文件之后，第一批红里有三处来自自家注释与自家探针）。"
+         "★机制口径也随本轮改：名单已是「已入库 ∪ 未入库但没被 .gitignore 排除」，"
+         "`files=` 那种新建临时件如今**也在射程内**；这里仍走 `append`，为的是量「已入库正文里"
+         "指一个不存在的缺口名」那一档真形状。",
+         append=[("ARCH_REVIEW.md", b"\n<!-- gate-bite: cite gap " + b"T-" + b"GATE-BITE-PHANTOM -->\n")]),
+    Bite("xref-phantom-section", "xref_ledger.sh", "FAIL",
+         "同一处追加的是一个**远大于** bug.md 现存最大节号的节号（同样拆开写，理由同上一条）⇒ ② 那半必须红。"
+         "★这一条与上一条分家是因为**两个判定读的是两份名单**（账本 `id:` 与 `^## §` 标题），合成一条就变成"
+         "「一条红掩盖另一条根本没跑」；代价同上一条（基线 6 秒级）。",
+         append=[("ARCH_REVIEW.md", b"\n<!-- gate-bite: cite bug.md " + "§".encode() + b"99999 -->\n")]),
     Bite("hang-outer-ceiling", "bscc_ident.sh", "TIMEOUT",
          "★期望的是**超时被杀**而不是实现红：把被测件换成一个只睡不回的桩 ⇒ 这道门自己"
          "没有内部限时（`bscc_ident` 全道无 `timeout`），于是**必须**由聚合器外面那一枪"

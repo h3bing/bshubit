@@ -221,7 +221,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 | AI / ML | `ai-ml/` | 900 |
 | GUI（领域能力） | `L4-domain/gui/`（**已落地 8 个模块**：widget / frame / surface / text / layout / theme / icon / fontset） | 1000 ～ 1020（1000 `HUB_WIDGET` 起，十二件控件闭集已登记并逐件自绘；1006 `HUB_GUI_BACKEND` 是空壳段位，**后端仍待落地**） |
 | 编解码 | `codec/` | —（注册表复用 HUB_HEADER，无独立段位） |
-| 可执行容器 | `binary/`（`hub_binary` / `hub_elf` / `hub_pe` / `hub_binfmt`；ELF32/64 × 双端序 + PE32/64 解析，Mach-O **只识别不解析**（段位预留），门禁 `binary_formats` 六份接受档 + 十六份拒解档，外部裁判 binutils，bug.md §287/§288） | 1400 ～ 1405 |
+| 可执行容器 | `binary/`（`hub_binary` / `hub_elf` / `hub_pe` / `hub_macho` / `hub_binfmt`；ELF32/64 × 双端序 + PE32/64 + Mach-O 32/64 位、`MH_CIGAM` 大端与 FAT 解析，门禁 `binary_formats` 十二份接受档 + 二十二份拒解档，外部裁判 binutils + macholib，bug.md §287/§288/§308/§309） | 1400 ～ 1405 |
 | 编译器前端（自举） | `compiler/`（自带 `README.md`） | —（复用编译期段位 1100 ～ 1130，见第八章；那些类型由 L6 宿主消费） |
 
 **内存约定**：L4 复合 Hub 的释放为递归释放（逐字段调用下层 `xxx_free`）。
@@ -418,7 +418,7 @@ let len: I32 = lo + hi * 256
 | 1100 ～ 1130 | L6 编译器（HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC） |
 | 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器；1237～1240 A2UI 投影（UI_PAGE / UI_TEMPLATE / UI_FILL / UI_STREAM，**已落地**），见 `L6-app/agent/README.md`） |
 | 1300 ～ 1320 | L6 GUI 展示壳（1300 APP / 1301 WINDOW / 1302 FRAME / 1303 EVENTQ；1301 **已落地** `L6-app/gui/gui_window.bs`，余待落地，见 `L6-app/gui/README.md` §二） |
-| 1400 ～ 1405 | L4 可执行容器（1400 `HUB_BINARY` 根对象 / 1401 节 / 1402 段 / 1403 符号 / 1404 导入 / 1405 导出，`L4-domain/binary/hub_binary.bs` 全量落地；格式分派码 `HUB_BINFMT_*` 不占对象段位，Mach-O 一档**只识别不解析**，见 bug.md §288 与账本 `T-BIN-*`） |
+| 1400 ～ 1405 | L4 可执行容器（1400 `HUB_BINARY` 根对象 / 1401 节 / 1402 段 / 1403 符号 / 1404 导入 / 1405 导出，`L4-domain/binary/hub_binary.bs` 全量落地；格式分派码 `HUB_BINFMT_*` 不占对象段位，Mach-O 一档已由 `hub_macho.bs` 解析（§308/§309），见 bug.md §288 与账本 `T-BIN-*`） |
 
 ---
 
@@ -459,7 +459,7 @@ let len: I32 = lo + hi * 256
 - 编译器三段表示与 Pass 挂载细节：见 `L6-app/compiler/`（宿主已落地，Pass 挂载为规划中）；
 - 三个子系统谁是主体、唯一接缝与扩展动作：见 `L6-app/README.md`；
 - ACP 消息逐条语义：见 `L6-app/agent/acp.bs`。
---- 二进制类型段位（1400 段）——已在 core.bs §1400 区间注册
+--- 二进制类型段位（1400 段）——已在 core.bs 的 1400 号段注册
 
 | 常量 | 编号 | 对象 | 结构关联 |
 |------|------|------|----------|

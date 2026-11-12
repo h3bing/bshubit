@@ -1,0 +1,750 @@
+# ================================================================
+# @title: Qr — QR 码编码器（ISO/IEC 18004，数字/字母数字/字节三模式，v1–40 全谱）
+# @layer: L4-domain/codec/barcode
+# @category: codec
+# @description: 载荷 → 位流 → 分块 Reed–Solomon → 交织码字流 → 平面点阵 + 8 掩码惩罚选型。输出 QrCode（side×side 的 0/1 字节阵 + 交织码字流 + 元数据 ver/ecl/mask/mode）。★只做编码，不做识读；★Kanji/ECI 明确拒绝
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/codec/barcode/barcode_err.bs, L4-domain/codec/barcode/qr_tables.bs, L4-domain/codec/image/png.bs
+# @ai_keywords: qr, qrcode, 二维码, barcode, mask, penalty, zigzag, interleave, reed-solomon, L4
+# @usage: let c: QrCode；qr_encode(c, data, len, QRT_ECL_M, 1)；用毕 qr_free(c)
+# @complexity: high
+# ================================================================
+#
+# 四条写在这里而不是藏在实现里的判断：
+#
+# 1) **点阵是平面行主序，功能区归属只有一份谓词**。BS 没有数组也没有下标运算符，
+#    所以 side×side 是一块 ptr_calloc 的字节区，模块值 0/1（1 = 暗）。
+#    「哪些格子是功能区」这件事全库只有 qrt_function_at() 一处（§62）：放置、加掩、
+#    数空闲模块三条路径都问它。写第二份的那一刻起，「图看着完整、扫出来差几格」
+#    就没有判据了。
+# 2) ★**位流自己写**，不复用 jpeg.bs 的 j_bw_putbyte 也不复用 gif_put_code：
+#    前者遇 0xFF 要做 JPEG 字节填充、后者是变长码字典写入，两者的「一个字节」
+#    都不是 QR 要的那个字节。QR 的位流是纯 MSB-first，无任何填充规则。
+# 3) **掩码选型与掩码应用是两件事**。选型按 ISO 表 24 的四条惩罚取最小；金标里另有
+#    「同一份载荷 × 8 个掩码」那一组，走 mask_req 钉死 —— 不钉死就只能证明
+#    「我选的答案和我选的答案一样」。★实测本实现与 qrencode 的**选型**在 32 组里
+#    只对上 4 组（规格里「等价分数任选」是允许的实现差异），所以选型**不是**对账
+#    判据；而**逐掩码点阵**全部逐模块相同 —— 见 tests/tools/make_qr_fixtures.py 腿②。
+# 4) 内存归 QrCode 持有（modules + cws 两块），★必须由 qr_free() 放。分配失败一律
+#    回 QR_ERR_TABLE（与 qr_tables 同口径：堆不够与表装不下在调用方是同一个动作）。
+#
+# 拒绝清单（★三处同写：本头注 / tests/cases/qr.bs 的 rc 金标 / plans/gap_todo.bs 账本行）：
+#   · mode_req 给 7(ECI) 或 8(Kanji) ⇒ QR_ERR_MODE。★不静默退回字节模式：退回会改变
+#     载荷字节数，产出的图照样能扫出来、内容却已经不是用户给的那一份（§137）。
+#   · mode_req 给 1/2 而载荷含该字符集外的字符 ⇒ QR_ERR_MODE（同上，不退回）。
+#   · 载荷超出 v40、或 min_ver 把可用版本筛空 ⇒ QR_ERR_LEN；
+#     ecl/mode_req/mask_req 非法 ⇒ QR_ERR_ARG。
+#   · 空载荷（len == 0）不拒：字节模式 0 字符是合法符号（空 QR 是真的）。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/codec/barcode/barcode_err.bs"
+import "L4-domain/codec/barcode/qr_tables.bs"
+
+# ----------------------------------------------------------------
+# 一、结果记录
+# ----------------------------------------------------------------
+
+view QrCode:
+    ver:     U32 @ 0        # 1..40
+    ecl:     U32 @ 4        # QRT_ECL_*
+    mask:    U32 @ 8        # 0..7，实际用的那个
+    mode:    U32 @ 12       # QRT_MODE_*
+    side:    U32 @ 16       # 4·ver+17
+    ncw:     U32 @ 20       # 交织码字流长度（= 总码字 T）
+    nbyte:   U32 @ 24       # 点阵字节数（= side·side）
+    rembits: U32 @ 28       # 余数位 0..7（★当场数出来的那个，不是抄的）
+    modules: Ptr  @ 32      # -> nbyte 字节，行主序，1 = 暗
+    cws:     Ptr  @ 40      # -> ncw 字节，交织后的码字流
+
+const QR_CODE_SIZE = 48
+
+fn qr_zero(out: QrCode):
+    out.ver = 0 as U32
+    out.ecl = 0 as U32
+    out.mask = 0 as U32
+    out.mode = 0 as U32
+    out.side = 0 as U32
+    out.ncw = 0 as U32
+    out.nbyte = 0 as U32
+    out.rembits = 0 as U32
+    out.modules = 0 as Ptr
+    out.cws = 0 as Ptr
+    return
+
+fn qr_free(out: QrCode):
+    when out.modules != 0:
+        ptr_free(out.modules)
+    when out.cws != 0:
+        ptr_free(out.cws)
+    qr_zero(out)
+    return
+
+# 模块读写的唯一一处（★行主序 + side 这个概念不许在别处再算一遍）
+fn qr_at(mat: Ptr, side: I32, x: I32, y: I32) -> I32:
+    return ptr_read_u8(ptr_add(mat, y * side + x)) as I32
+
+fn qr_put(mat: Ptr, side: I32, x: I32, y: I32, v: I32):
+    ptr_write_u8(ptr_add(mat, y * side + x), (v & 1) as U8)
+    return
+
+# 「沿某个方向的第 idx 格」：d=0 取第 line 行、d=1 取第 line 列。
+# ★惩罚规则的四条腿全靠这一处换算方向，写两遍就能出现「行列口径不一致」那种错。
+fn qr_line_at(mat: Ptr, side: I32, d: I32, line: I32, idx: I32) -> I32:
+    when d == 1:
+        return qr_at(mat, side, line, idx)
+    return qr_at(mat, side, idx, line)
+
+# ----------------------------------------------------------------
+# 二、位流：纯 MSB-first（★不复用 JPEG/GIF 的位写入器，见头注判断 2）
+# ----------------------------------------------------------------
+
+fn qr_bw_put(buf: Ptr, bitpos: I32, val: I32, cnt: I32) -> I32:
+    when cnt < 0 || cnt > 16 || val < 0:
+        return -1
+    let i: I32 = cnt - 1
+    loop:
+        when i < 0:
+            break
+        when ((val >> i) & 1) == 1:
+            let b: I32 = bitpos + (cnt - 1 - i)
+            ptr_write_u8(ptr_add(buf, b / 8), (ptr_read_u8(ptr_add(buf, b / 8)) as I32 | (128 >> (b % 8))) as U8)
+        i = i - 1
+    return bitpos + cnt
+
+fn qr_charset_ok(data: Ptr, len: I32, mode: I32) -> Bool:
+    when mode == QRT_MODE_BYTE:
+        return true
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(data, i)) as I32
+        when mode == QRT_MODE_NUMERIC:
+            when !qrt_is_digit(c):
+                return false
+        else:
+            when qrt_alnum_val(c) < 0:
+                return false
+        i = i + 1
+    return true
+
+fn qr_write_payload(buf: Ptr, bitpos: I32, mode: I32, data: Ptr, len: I32, ver: I32) -> I32:
+    let cci: I32 = qrt_cci(mode, ver)
+    when cci < 0:
+        return -1
+    let p: I32 = qr_bw_put(buf, bitpos, mode, 4)
+    when p < 0:
+        return -1
+    p = qr_bw_put(buf, p, len, cci)
+    when p < 0:
+        return -1
+    let i: I32 = 0
+    when mode == QRT_MODE_NUMERIC:
+        loop:
+            when i + 3 > len:
+                break
+            let v: I32 = (ptr_read_u8(ptr_add(data, i)) as I32 - 0x30) * 100
+            v = v + (ptr_read_u8(ptr_add(data, i + 1)) as I32 - 0x30) * 10
+            v = v + (ptr_read_u8(ptr_add(data, i + 2)) as I32 - 0x30)
+            p = qr_bw_put(buf, p, v, 10)
+            i = i + 3
+        let rn: I32 = len - i
+        when rn == 2:
+            let v2: I32 = (ptr_read_u8(ptr_add(data, i)) as I32 - 0x30) * 10
+            v2 = v2 + (ptr_read_u8(ptr_add(data, i + 1)) as I32 - 0x30)
+            p = qr_bw_put(buf, p, v2, 7)
+        when rn == 1:
+            p = qr_bw_put(buf, p, ptr_read_u8(ptr_add(data, i)) as I32 - 0x30, 4)
+        return p
+    when mode == QRT_MODE_ALNUM:
+        loop:
+            when i + 2 > len:
+                break
+            let v: I32 = qrt_alnum_val(ptr_read_u8(ptr_add(data, i)) as I32) * 45
+            v = v + qrt_alnum_val(ptr_read_u8(ptr_add(data, i + 1)) as I32)
+            p = qr_bw_put(buf, p, v, 11)
+            i = i + 2
+        when len - i == 1:
+            p = qr_bw_put(buf, p, qrt_alnum_val(ptr_read_u8(ptr_add(data, i)) as I32), 6)
+        return p
+    loop:
+        when i >= len:
+            break
+        p = qr_bw_put(buf, p, ptr_read_u8(ptr_add(data, i)) as I32, 8)
+        i = i + 1
+    return p
+
+# ----------------------------------------------------------------
+# 三、码字流：位流 → 补尾 → 填充 → 分块 → RS → 交织
+# ----------------------------------------------------------------
+
+fn qr_rs_block(data: Ptr, dlen: I32, nsym: I32, ecout: Ptr, gen: Ptr) -> I32:
+    let work: Ptr = ptr_calloc(1, (dlen + nsym + 1) as U64)
+    when work == 0:
+        return QR_ERR_TABLE
+    ptr_memcpy(work, data, dlen as U64)
+    let i: I32 = 0
+    loop:
+        when i >= dlen:
+            break
+        let coef: I32 = ptr_read_u8(ptr_add(work, i)) as I32
+        when coef != 0:
+            let j: I32 = 1
+            loop:
+                when j > nsym:
+                    break
+                let at: I32 = ptr_read_u8(ptr_add(work, i + j)) as I32
+                ptr_write_u8(ptr_add(work, i + j), (at ^ qrt_gmul(ptr_read_u8(ptr_add(gen, j)) as I32, coef)) as U8)
+                j = j + 1
+        i = i + 1
+    ptr_memcpy(ecout, ptr_add(work, dlen), nsym as U64)
+    ptr_free(work)
+    return 0
+
+# 第 gi 块的数据起点：短块 d1 字节、长块 d1+1，长块全排在后面
+fn qr_block_pos(gi: I32, b1: I32, d1: I32) -> I32:
+    let pos: I32 = gi * d1
+    when gi > b1:
+        pos = pos + gi - b1
+    return pos
+
+fn qr_build_cw(out: QrCode, data: Ptr, len: I32, ver: I32, mode: I32) -> I32:
+    let ecl: I32 = out.ecl as I32
+    let ec: I32 = qrt_ec(ver, ecl)
+    let b1: I32 = qrt_b1(ver, ecl)
+    let d1: I32 = qrt_d1(ver, ecl)
+    let b2: I32 = qrt_b2(ver, ecl)
+    let k: I32 = qrt_data_cw(ver, ecl)
+    let t: I32 = qrt_total_cw(ver, ecl)
+    when ec < 1 || b1 < 1 || d1 < 1 || b2 < 0 || k < 0 || t < 0:
+        return QR_ERR_TABLE
+    let cw: Ptr = ptr_calloc(1, (k + 1) as U64)
+    when cw == 0:
+        return QR_ERR_TABLE
+    let p: I32 = qr_write_payload(cw, 0, mode, data, len, ver)
+    when p < 0:
+        ptr_free(cw)
+        return QR_ERR_MODE
+    let room: I32 = k * 8 - p
+    when room < 0:
+        ptr_free(cw)
+        return QR_ERR_LEN
+    # ★结束符「有地方才加」，最多 4 个 0 位；补齐到整字节同样只落 0（calloc 已是 0）
+    let term: I32 = 4
+    when term > room:
+        term = room
+    let np: I32 = p + term
+    np = np + ((8 - np % 8) % 8)
+    let nb: I32 = np / 8
+    let pad: I32 = nb
+    loop:
+        when pad >= k:
+            break
+        let pv: I32 = QRT_PAD2
+        when (pad - nb) % 2 == 0:
+            pv = QRT_PAD1
+        ptr_write_u8(ptr_add(cw, pad), pv as U8)
+        pad = pad + 1
+    out.cws = ptr_calloc(1, (t + 1) as U64)
+    when out.cws == 0:
+        ptr_free(cw)
+        return QR_ERR_TABLE
+    out.ncw = t as U32
+    let nblk: I32 = b1 + b2
+    let dmax: I32 = d1
+    when b2 > 0:
+        dmax = d1 + 1
+    let ecb: Ptr = ptr_calloc(1, (nblk * ec + 1) as U64)
+    let gen: Ptr = ptr_calloc(1, (ec + 2) as U64)
+    when ecb == 0 || gen == 0:
+        ptr_free(cw)
+        when ecb != 0:
+            ptr_free(ecb)
+        when gen != 0:
+            ptr_free(gen)
+        return QR_ERR_TABLE
+    when qrt_genpoly(ec, gen) != 0:
+        ptr_free(cw)
+        ptr_free(ecb)
+        ptr_free(gen)
+        return QR_ERR_TABLE
+    let gi: I32 = 0
+    loop:
+        when gi >= nblk:
+            break
+        let dl: I32 = d1
+        when gi >= b1:
+            dl = d1 + 1
+        when qr_rs_block(ptr_add(cw, qr_block_pos(gi, b1, d1)), dl, ec, ptr_add(ecb, gi * ec), gen) != 0:
+            ptr_free(cw)
+            ptr_free(ecb)
+            ptr_free(gen)
+            return QR_ERR_TABLE
+        gi = gi + 1
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= dmax:
+            break
+        gi = 0
+        loop:
+            when gi >= nblk:
+                break
+            let dl2: I32 = d1
+            when gi >= b1:
+                dl2 = d1 + 1
+            when i < dl2:
+                ptr_write_u8(ptr_add(out.cws, w), ptr_read_u8(ptr_add(cw, qr_block_pos(gi, b1, d1) + i)) as U8)
+                w = w + 1
+            gi = gi + 1
+        i = i + 1
+    i = 0
+    loop:
+        when i >= ec:
+            break
+        gi = 0
+        loop:
+            when gi >= nblk:
+                break
+            ptr_write_u8(ptr_add(out.cws, w), ptr_read_u8(ptr_add(ecb, gi * ec + i)) as U8)
+            w = w + 1
+            gi = gi + 1
+        i = i + 1
+    ptr_free(cw)
+    ptr_free(ecb)
+    ptr_free(gen)
+    when w != t:
+        return QR_ERR_TABLE
+    return 0
+
+# ----------------------------------------------------------------
+# 四、点阵：功能图形 → 码字放置 → 掩码 → 格式/版本信息
+# ----------------------------------------------------------------
+
+fn qr_draw_function(mat: Ptr, ver: I32, side: I32):
+    let y: I32 = 0
+    loop:
+        when y >= side:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= side:
+                break
+            let f: I32 = qrt_function_at(ver, side, x, y)
+            when f != QRT_F_DATA:
+                qr_put(mat, side, x, y, f & 1)
+            x = x + 1
+        y = y + 1
+    return
+
+# ★返回落进点阵的数据位数；调用方拿它验「余数位 0..7」（qr_tables 头注判断 4）
+fn qr_place(mat: Ptr, ver: I32, side: I32, cws: Ptr, ncw: I32) -> I32:
+    let idx: I32 = 0
+    let total: I32 = ncw * 8
+    let right: I32 = side - 1
+    loop:
+        when right < 1:
+            break
+        when right == 6:
+            right = right - 1
+        let vert: I32 = 0
+        loop:
+            when vert >= side:
+                break
+            let j: I32 = 0
+            loop:
+                when j >= 2:
+                    break
+                let x: I32 = right - j
+                let y: I32 = vert
+                when ((right + 1) & 2) == 0:
+                    y = side - 1 - vert
+                # ★守卫问的必须是**要写的那一格**：先问 (x,vert) 再写 (x,y)，向上那些列
+                #   就把码字撒进功能区、把数据格留空 —— 落点总数不变（余数位照样 0..7），
+                #   所以自查全绿，只有逐模块比对看得见 —— 开发时第一次整图比对就为 v1 差出 46 个模块。
+                when qrt_function_at(ver, side, x, y) == QRT_F_DATA:
+                    let v: I32 = 0
+                    when idx < total:
+                        v = (ptr_read_u8(ptr_add(cws, idx / 8)) as I32 >> (7 - idx % 8)) & 1
+                    qr_put(mat, side, x, y, v)
+                    idx = idx + 1
+                j = j + 1
+            vert = vert + 1
+        right = right - 2
+    return idx
+
+fn qr_mask_at(mask: I32, x: I32, y: I32) -> Bool:
+    when mask == 0:
+        return (x + y) % 2 == 0
+    when mask == 1:
+        return y % 2 == 0
+    when mask == 2:
+        return x % 3 == 0
+    when mask == 3:
+        return (x + y) % 3 == 0
+    when mask == 4:
+        return (x / 3 + y / 2) % 2 == 0
+    when mask == 5:
+        return (x * y) % 2 + (x * y) % 3 == 0
+    when mask == 6:
+        return ((x * y) % 2 + (x * y) % 3) % 2 == 0
+    when mask == 7:
+        return ((x + y) % 2 + (x * y) % 3) % 2 == 0
+    return false
+
+# 掩码只作用在数据格上（★功能区一律不动）
+fn qr_apply_mask(base: Ptr, res: Ptr, ver: I32, side: I32, mask: I32):
+    let y: I32 = 0
+    loop:
+        when y >= side:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= side:
+                break
+            let v: I32 = qr_at(base, side, x, y)
+            when qrt_function_at(ver, side, x, y) == QRT_F_DATA:
+                when qr_mask_at(mask, x, y):
+                    v = v ^ 1
+            qr_put(res, side, x, y, v)
+            x = x + 1
+        y = y + 1
+    return
+
+# 格式信息第 i 位的第一份落点。★位 6 落 (8,7)、位 8 落 (7,8)：6 号行/列是定时线，
+#   落点表当初把 (8,6)/(6,8) 也算进去过，于是格式信息把定时线压掉了一格。
+fn qr_fmt_pos1(i: I32, xy: Ptr) -> I32:
+    when i < 0 || i > 14:
+        return -1
+    let x: I32 = 8
+    let y: I32 = 8
+    when i <= 5:
+        y = i
+    when i == 6:
+        y = 7
+    when i == 8:
+        x = 7
+    when i >= 9:
+        x = 14 - i
+    ptr_write_i32(xy, x)
+    ptr_write_i32(ptr_add(xy, 4), y)
+    return 0
+
+fn qr_fmt_pos2(i: I32, side: I32, xy: Ptr) -> I32:
+    when i < 0 || i > 14:
+        return -1
+    let x: I32 = side - 1 - i
+    let y: I32 = 8
+    when i >= 8:
+        x = 8
+        y = side - 15 + i
+    ptr_write_i32(xy, x)
+    ptr_write_i32(ptr_add(xy, 4), y)
+    return 0
+
+fn qr_draw_format(mat: Ptr, side: I32, ecl: I32, mask: I32) -> I32:
+    let bits: I32 = qrt_fmt_bits(ecl, mask)
+    when bits < 0:
+        return QR_ERR_ARG
+    let xy: Ptr = ptr_calloc(1, 8 as U64)
+    when xy == 0:
+        return QR_ERR_TABLE
+    let i: I32 = 0
+    loop:
+        when i >= 15:
+            break
+        let v: I32 = (bits >> i) & 1
+        qr_fmt_pos1(i, xy)
+        qr_put(mat, side, ptr_read_i32(xy) as I32, ptr_read_i32(ptr_add(xy, 4)) as I32, v)
+        qr_fmt_pos2(i, side, xy)
+        qr_put(mat, side, ptr_read_i32(xy) as I32, ptr_read_i32(ptr_add(xy, 4)) as I32, v)
+        i = i + 1
+    ptr_free(xy)
+    return 0
+
+fn qr_draw_version(mat: Ptr, side: I32, ver: I32) -> I32:
+    when ver < 7:
+        return 0
+    let bits: I32 = qrt_bch_ver(ver)
+    let xy: Ptr = ptr_calloc(1, 8 as U64)
+    when xy == 0:
+        return QR_ERR_TABLE
+    let i: I32 = 0
+    loop:
+        when i >= 18:
+            break
+        let v: I32 = (bits >> i) & 1
+        ptr_write_i32(xy, i / 3)
+        ptr_write_i32(ptr_add(xy, 4), side - 11 + i % 3)
+        qr_put(mat, side, ptr_read_i32(xy) as I32, ptr_read_i32(ptr_add(xy, 4)) as I32, v)
+        ptr_write_i32(xy, side - 11 + i % 3)
+        ptr_write_i32(ptr_add(xy, 4), i / 3)
+        qr_put(mat, side, ptr_read_i32(xy) as I32, ptr_read_i32(ptr_add(xy, 4)) as I32, v)
+        i = i + 1
+    ptr_free(xy)
+    return 0
+
+# ----------------------------------------------------------------
+# 五、惩罚分（ISO 表 24 的四条规则）
+# parts 需 4 个 I32（r1..r4）；回总分。★规则 3 的判据按规格原文「1011101 之后
+#   还有一串同色四格」实现 —— 常见库把它简化成「见到 1011101 就 40 分」，
+#   在边界上分数不同；金标 tests/data/qr/pen.bin 钉住的是原文那版。
+# ----------------------------------------------------------------
+
+# 规则 1：单方向上同色行程 ≥5 → 3 + (长 - 5)
+fn qr_pen1(mat: Ptr, side: I32, d: I32, line: I32) -> I32:
+    let s: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= side:
+            break
+        let h: I32 = qr_line_at(mat, side, d, line, i)
+        let j: I32 = i + 1
+        loop:
+            when j >= side:
+                break
+            when qr_line_at(mat, side, d, line, j) != h:
+                break
+            j = j + 1
+        when j - i >= 5:
+            s = s + 3 + (j - i - 5)
+        i = j
+    return s
+
+# 规则 3 的一格：第 i 位起是 1011101，且**前面或后面确实还有四格全亮**才算 40 分
+fn qr_pen3_at(mat: Ptr, side: I32, d: I32, line: I32, i: I32) -> Bool:
+    let s: I32 = 0
+    loop:
+        when s >= 7:
+            break
+        let want: I32 = 1
+        when s == 1 || s == 5:
+            want = 0
+        when qr_line_at(mat, side, d, line, i + s) != want:
+            return false
+        s = s + 1
+    let lead: I32 = 0
+    let n: I32 = 0
+    let b: I32 = i - 4
+    loop:
+        when b >= i:
+            break
+        when b >= 0:
+            lead = lead + qr_line_at(mat, side, d, line, b)
+            n = n + 1
+        b = b + 1
+    when n == 4 && lead == 0:
+        return true
+    let trail: I32 = 0
+    let m: I32 = 0
+    let a: I32 = i + 7
+    loop:
+        when a >= i + 11:
+            break
+        when a < side:
+            trail = trail + qr_line_at(mat, side, d, line, a)
+            m = m + 1
+        a = a + 1
+    when m == 4 && trail == 0:
+        return true
+    return false
+
+fn qr_pen3(mat: Ptr, side: I32, d: I32, line: I32) -> I32:
+    let s: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i + 7 > side:
+            break
+        when qr_pen3_at(mat, side, d, line, i):
+            s = s + 40
+            i = i + 7
+        else:
+            i = i + 1
+    return s
+
+fn qr_penalty(mat: Ptr, side: I32, parts: Ptr) -> I32:
+    let r1: I32 = 0
+    let r3: I32 = 0
+    let dark: I32 = 0
+    let line: I32 = 0
+    loop:
+        when line >= side:
+            break
+        let d: I32 = 0
+        loop:
+            when d >= 2:
+                break
+            let i: I32 = 0
+            loop:
+                when i >= side:
+                    break
+                dark = dark + qr_line_at(mat, side, d, line, i)
+                i = i + 1
+            r1 = r1 + qr_pen1(mat, side, d, line)
+            r3 = r3 + qr_pen3(mat, side, d, line)
+            d = d + 1
+        line = line + 1
+    # 规则 2：2×2 同色块 → 每块 3 分
+    let r2: I32 = 0
+    let y: I32 = 0
+    loop:
+        when y >= side - 1:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= side - 1:
+                break
+            let v: I32 = qr_at(mat, side, x, y)
+            when qr_at(mat, side, x + 1, y) == v:
+                when qr_at(mat, side, x, y + 1) == v:
+                    when qr_at(mat, side, x + 1, y + 1) == v:
+                        r2 = r2 + 3
+            x = x + 1
+        y = y + 1
+    # 规则 4：暗模块比例偏离 50%，每 5% → 10 分。★dark 被行与列各数了一遍，先折半
+    let total: I32 = side * side
+    let half: I32 = dark / 2
+    let prev5: I32 = (half * 100 / total) / 5 * 5
+    let g1: I32 = prev5 - 50
+    when g1 < 0:
+        g1 = -g1
+    let g2: I32 = prev5 + 5 - 50
+    when g2 < 0:
+        g2 = -g2
+    let r4: I32 = g1
+    when g2 < r4:
+        r4 = g2
+    r4 = r4 / 5 * 10
+    ptr_write_i32(parts, r1)
+    ptr_write_i32(ptr_add(parts, 4), r2)
+    ptr_write_i32(ptr_add(parts, 8), r3)
+    ptr_write_i32(ptr_add(parts, 12), r4)
+    return r1 + r2 + r3 + r4
+
+# ----------------------------------------------------------------
+# 六、入口
+# ----------------------------------------------------------------
+
+# 从 min_ver 起第一个装得下的版本（★选版只问 qrt_bits 这一份位宽公式）
+fn qr_pick_version(mode: I32, len: I32, ecl: I32, min_ver: I32) -> I32:
+    let v: I32 = min_ver
+    loop:
+        when v > QRT_MAX_VER:
+            break
+        let k: I32 = qrt_data_cw(v, ecl)
+        when k < 0:
+            return -1
+        when qrt_bits(mode, len, v) <= k * 8:
+            return v
+        v = v + 1
+    return -1
+
+fn qr_encode_ex(out: QrCode, data: Ptr, len: I32, ecl: I32, min_ver: I32, mode_req: I32, mask_req: I32) -> I32:
+    qr_zero(out)
+    when !qrt_ecl_ok(ecl):
+        return QR_ERR_ARG
+    when !qrt_ver_ok(min_ver):
+        return QR_ERR_VER
+    when len < 0:
+        return QR_ERR_ARG
+    when len > 0 && data == null:
+        return QR_ERR_ARG
+    when mask_req < -1 || mask_req > 7:
+        return QR_ERR_ARG
+    let mode: I32 = mode_req
+    when mode == -1:
+        when len == 0:
+            mode = QRT_MODE_BYTE
+        else:
+            mode = qrt_mode_of(data, len)
+    when mode == QRT_MODE_KANJI || mode == QRT_MODE_ECI:
+        return QR_ERR_MODE
+    when mode != QRT_MODE_NUMERIC && mode != QRT_MODE_ALNUM && mode != QRT_MODE_BYTE:
+        return QR_ERR_ARG
+    when !qr_charset_ok(data, len, mode):
+        return QR_ERR_MODE
+    let ver: I32 = qr_pick_version(mode, len, ecl, min_ver)
+    when ver < 0:
+        return QR_ERR_LEN
+    when len > qrt_max_len(mode, ver, ecl):
+        return QR_ERR_LEN
+    let side: I32 = qrt_side(ver)
+    when side < 0:
+        return QR_ERR_VER
+    out.ver = ver as U32
+    out.ecl = ecl as U32
+    out.mode = mode as U32
+    out.side = side as U32
+    out.nbyte = (side * side) as U32
+    out.modules = ptr_calloc(1, (side * side + 1) as U64)
+    when out.modules == 0:
+        return QR_ERR_TABLE
+    let rcb: I32 = qr_build_cw(out, data, len, ver, mode)
+    when rcb != 0:
+        qr_free(out)
+        return rcb
+    let base: Ptr = ptr_calloc(1, (side * side + 1) as U64)
+    let cand: Ptr = ptr_calloc(1, (side * side + 1) as U64)
+    let parts: Ptr = ptr_calloc(1, 16 as U64)
+    when base == 0 || cand == 0 || parts == 0:
+        when base != 0:
+            ptr_free(base)
+        when cand != 0:
+            ptr_free(cand)
+        when parts != 0:
+            ptr_free(parts)
+        qr_free(out)
+        return QR_ERR_TABLE
+    qr_draw_function(base, ver, side)
+    let placed: I32 = qr_place(base, ver, side, out.cws, out.ncw as I32)
+    let rembits: I32 = placed - (out.ncw as I32) * 8
+    when rembits < 0 || rembits > 7:
+        ptr_free(base)
+        ptr_free(cand)
+        ptr_free(parts)
+        qr_free(out)
+        return QR_ERR_TABLE
+    out.rembits = rembits as U32
+    let best: I32 = 0
+    when mask_req >= 0:
+        best = mask_req
+    else:
+        let bestsc: I32 = -1
+        let m: I32 = 0
+        loop:
+            when m >= 8:
+                break
+            qr_apply_mask(base, cand, ver, side, m)
+            when qr_draw_format(cand, side, ecl, m) != 0:
+                ptr_free(base)
+                ptr_free(cand)
+                ptr_free(parts)
+                qr_free(out)
+                return QR_ERR_ARG
+            qr_draw_version(cand, side, ver)
+            let sc: I32 = qr_penalty(cand, side, parts)
+            when bestsc < 0 || sc < bestsc:
+                bestsc = sc
+                best = m
+            m = m + 1
+    out.mask = best as U32
+    qr_apply_mask(base, out.modules, ver, side, best)
+    when qr_draw_format(out.modules, side, ecl, best) != 0:
+        ptr_free(base)
+        ptr_free(cand)
+        ptr_free(parts)
+        qr_free(out)
+        return QR_ERR_ARG
+    qr_draw_version(out.modules, side, ver)
+    ptr_free(base)
+    ptr_free(cand)
+    ptr_free(parts)
+    return 0
+
+fn qr_encode(out: QrCode, data: Ptr, len: I32, ecl: I32, min_ver: I32) -> I32:
+    return qr_encode_ex(out, data, len, ecl, min_ver, -1, -1)
+
+# 该 (模式, 版本, 档) 装得下的最大字符数（★上限只由 qrt_max_len 那一份公式决定）
+fn qr_max_payload(ecl: I32, ver: I32, mode: I32) -> I32:
+    return qrt_max_len(mode, ver, ecl)

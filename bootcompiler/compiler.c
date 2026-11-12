@@ -2913,6 +2913,10 @@ static void check_stmt(ASTNode *n) {
                         }
                     }
                 }
+                if (n->children[0]->type == AST_LITERAL_EXPR)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给字面量赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
+                if (n->children[0]->type == AST_CALL_EXPR)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给函数调用结果赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
                 check_expr(n->children[0]); check_expr(n->children[1]);
                 /* 检测 string 移动语义: b = a 会使 a 失效 */
                 if (n->children[1]->type == AST_IDENT_EXPR) {
