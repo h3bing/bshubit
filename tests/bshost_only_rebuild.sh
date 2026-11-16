@@ -22,6 +22,12 @@ rebuild() {  # 交付物名 源文件
     if ! bin/bshost --root "$R" "$src" -o "$W/$name" >/dev/null 2>&1; then
         echo "FAIL $name: bshost 重建失败"; bad=$((bad+1)); return
     fi
+    # 「交付件不在」与「交付件不一致」是两件事：前者是没构建，后者才是缺陷。
+    # 旧写法在文件缺失时拿 od 去读空文件，报出来的是 20 行 diff，读者得自己猜。
+    if [ ! -f "bin/$name" ]; then
+        echo "FAIL $name: bin/$name 不存在 —— 这是「没构建」不是「不一致」（先 make）"
+        bad=$((bad+1)); return
+    fi
     if cmp -s "$W/$name" "bin/$name"; then
         echo "OK   $name ← $src （与 bin/ 交付件逐字节一致）"; ok=$((ok+1))
     else

@@ -8,7 +8,12 @@ cd "$(dirname "$0")/.." || exit 1
 #   零命中，近 200 个 revision 的文件清单里 `^(codec|protocol)/` 计数 0）⇒
 #   它们是重命名前的旧路径残留，配上原先那句 `[ -d "$d" ] || continue` 就是
 #   **两个谁都不扫的死条目 + 一句都不吭的跳过**。⇒ 删掉，并让目录缺失变成红（见下）。
-dirs="${1:-L1-base L2-structure L3-interaction L4-domain L6-app}"
+# ★L5-pipe 曾经不在默认清单里（这是一层完整目录，不是"重命名前的死条目"）。
+#   它只是被 L6 的 import 闭包间接检查过：编译 L6 任一入口都会走到 compile_pipe /
+#   net_pipe 等文件，可**单独改坏一个没被任何入口 import 的 L5 文件**，扫描门
+#   不会变色（run.sh 里也只有 compile_pipe_drv 这一个驱动件，且缺金标被跳过）。
+#   默认清单 = 全部库层，L5 必须在里面。
+dirs="${1:-L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app}"
 # 显式跳过「写下但没写完」的一层（bug.md §78.17）。**跳过要有名有姓**：
 # `L4-domain/network/_unimplemented/` 里那两个文件引用的一批 API 全项目不存在
 # （`fe_*` 有限域算术 / `x25519_*` / `cryp_*` / `rng_crypaesencblk`），
