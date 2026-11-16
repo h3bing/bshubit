@@ -58,6 +58,12 @@
 本轮补了 `.githooks/pre-push`（第 18 条）作为本机兜底，但它不是 CI：
 不覆盖异地/定时/全量，且 `git push --no-verify` 一次就能绕过 —— **P0 结论不变**。
 
+> **★ 2026-11-16 已处理。** 补了 `.workflow/MasterPipeline.yml`（push 到 master 跑快档）
+> 与 `.workflow/FullPipeline.yml`（每天 03:00 跑全量），判定逻辑收在 `tests/ci.sh`
+> （`make ci` 可本地复现）。快档实测 40.6 秒全绿；失败路径实测：注入一个坏 `.bs` 后
+> `ci.sh` 退出码 1 且**停在 scan 那一步**、不继续跑后续门禁。
+> 本机 `pre-push` 钩子保留为互补层（更快、推送前就拦）。
+
 ### P1 — 两份实现只靠差分耦合
 
 C 引导器与 `.bs` 自举编译器共享语言规范，但不共享实现，耦合它们的只有差分测试。
