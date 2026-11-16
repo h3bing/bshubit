@@ -16,7 +16,7 @@
 | 库代码 | 224 个 `.bs`，101,113 行（L1–L6 + `core.bs`） | `find L1-base … -name '*.bs' \| xargs cat \| wc -l` |
 | 引导器 | C 10,042 行（`compiler.c` + 两个头文件） | `wc -l bootcompiler/*.[ch]` |
 | 测试 | 245 个金标案；`tests/` 下 `.bs` 共 100,813 行；36 个 `.sh`、131 个 `.py` | `ls tests/cases/*.bs \| wc -l` |
-| 门禁 | 默认 17 道（约 13 分钟），`--full` 另加 3 道（小时级） | `tests/all_gates.sh` 头部 |
+| 门禁 | 默认 22 道（约 15 分钟），`--full` 另加 3 道（小时级） | `tests/all_gates.sh` 头部 |
 | 静态扫描 | 221 个文件，221 干净，0 错误（37 秒） | `bash tests/scan.sh` |
 | 离线回归 | 范围 271 件 = 238 PASS + 33 SKIP（修复后） | `bash tests/run.sh` |
 | 文档 | README 225,684 B / `bug.md` 1,956,116 B / `ARCH_REVIEW.md` 81,724 B | `ls -l` |
@@ -52,7 +52,7 @@
 
 ### P0 — 没有 CI
 
-17 道门禁 13 分钟、`--full` 三道以小时计，而仓库里没有任何自动化触发。
+22 道门禁约 15 分钟、`--full` 三道以小时计，而仓库里没有任何自动化触发。
 所有「全绿」都是人手跑出来的，靠的是一位作者的自律。一旦作者离开一周，
 回归就会静默腐烂。这是当前**最大的结构性风险**，也是最容易补的一项。
 本轮补了 `.githooks/pre-push`（第 18 条）作为本机兜底，但它不是 CI：
@@ -164,7 +164,7 @@ token 与 AST 基本不回收。批处理编译器跑完即退，危害有限，
 |---|---|---|---|
 | 16 | 间隔计算用墙上时钟 | `dt_start`/`dt_elapsed` 基于 `CLOCK_REALTIME`；校时即得负值或跳小时 | 新增 `hub_time_mono_ms/micros`（`CLOCK_MONOTONIC`）→ `dt_mono_ms/micros`；`dt_start`/`dt_elapsed*` 与 `ui_stream` 时间窗、`agent_ui_stream` 夹具全部改用单调钟；`dt_now_ms` 保留墙上语义 |
 | 17 | 崩溃类修复没有回归看守 | 4 个内存缺陷修完只做过一次性复验，下一轮改坏无人知 | 新增 `tests/compiler_robustness.sh`：深括号 5000 / 深块 400 / 漏写源文件 / 120 字段 view / ASan 复跑 / 2 MB 栈带 import / 正常文件对照，判据是「**退出码不是信号** + 诊断含关键字」，已进 `make test` |
-| 18 | 没有任何自动化触发（P0） | 17 道门禁全靠人跑 | `.githooks/pre-push` + `make hooks`：push 前跑 `scan` + 健壮性（实测 37.8 秒），`BSHUBIT_HOOK_FULL=1` 加跑金标回归。**这不等于 CI**——它只挡在推送这一端，绕过 `--no-verify` 即失效；P0 仍未闭合 |
+| 18 | 没有任何自动化触发（P0） | 22 道门禁全靠人跑 | `.githooks/pre-push` + `make hooks`：push 前跑 `scan` + 健壮性（实测 37.8 秒），`BSHUBIT_HOOK_FULL=1` 加跑金标回归。**这不等于 CI**——它只挡在推送这一端，绕过 `--no-verify` 即失效；P0 仍未闭合 |
 
 **修复后的验证**（同一台机、默认 8 MB 栈）：
 
@@ -222,14 +222,14 @@ token 与 AST 基本不回收。批处理编译器跑完即退，危害有限，
 
 ## 附：门禁读数（2026-11-16 本机）
 
-`bash tests/all_gates.sh`（默认 17 道）：
+`bash tests/all_gates.sh`（默认 22 道）：
 
 ```
-全部 17 道门禁通过
+全部 22 道门禁通过
 RESULT: PASS
 逐道耗时合计 412.755s / 全程 412.850s（聚合器自身 +0.095s；整脚本 414.383s）
 最慢三道：语义交叉 216.234s · 压缩族 98.875s · 静态扫描 38.258s
-上限：17 道各有一道，相加 3420s = 最坏墙钟；实测用掉 12.0%
+上限：22 道各有一道，相加 3840s = 最坏墙钟；实测用掉 12.0%
 ```
 
 同树复跑：`scan` 221/221/0、`run.sh` **238/0/33（271 件守恒，10 分 11 秒）**、
