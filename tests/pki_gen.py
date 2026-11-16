@@ -42,6 +42,7 @@ import sys
 import datetime as dt
 
 from cryptography import x509
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.x509.oid import ExtensionOID, NameOID, ObjectIdentifier
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -284,7 +285,7 @@ def der(c):
     return c.public_bytes(serialization.Encoding.DER)
 
 
-def build():
+def build(skip_sha1=False):
     rk, ik, lk = sk("rk"), sk("ik"), sk("lk")
     rn, inm, ln = cn("Bshu Test Root"), cn("Bshu Test Intermediate"), cn("Bshu Test Leaf")
     san = x509.SubjectAlternativeName([
@@ -364,10 +365,21 @@ def build():
     # 不与验签失败混档」。openssl 3.0 在默认安全级也拒 SHA-1 签名（理由不同：它按
     # 「不安全」判，我们按「本层不支持」判），所以这一格 pass/fail 与基准一致，
     # 只有返回码是本层主张。
-    fx["sha1leaf"] = der(cert(ln, inm, "20240101000000Z", "20350630235959Z", 12, ik,
-                              [BC_LEAF, EKU_SERVER,
-                               (x509.SubjectAlternativeName([x509.DNSName("example.com")]), False)],
-                              pub=lk.public_key(), algo=hashes.SHA1()))
+    # ★cryptography ≥42（OpenSSL 3 策略）直接拒绝用 SHA-1 签证书
+    #   （UnsupportedAlgorithm: Hash algorithm "sha1" not supported for signatures）。
+    #   `--pem-out` 只落 root/int/leaf 给 openssl s_server 用，与本张无关，故允许
+    #   跳过；其余用途（--emit / chain / report）必须照旧剖红 —— 静默少一张 fixture
+    #   等于悄悄降掉 crypto_chain 的一格覆盖。
+    try:
+        fx["sha1leaf"] = der(cert(ln, inm, "20240101000000Z", "20350630235959Z", 12, ik,
+                                  [BC_LEAF, EKU_SERVER,
+                                   (x509.SubjectAlternativeName([x509.DNSName("example.com")]), False)],
+                                  pub=lk.public_key(), algo=hashes.SHA1()))
+    except UnsupportedAlgorithm:
+        if not skip_sha1:
+            raise
+        print("WARN: 本机 cryptography 不支持 SHA-1 签名，--pem-out 跳过 sha1leaf",
+              file=sys.stderr)
     # ecint：**与 int 同名**（issuer→leaf 的 link 那一步照样过）但公钥是 EC，仍由 root 正常
     # 签发。判据 2 的第三挡：两处算法标识一致且在白名单里，可父键不是 rsaEncryption ⇒
     # 拿不到 RSA 键，why=SPKI 而不是 SIG。为什么不用「把某张 RSA 证书的 SPKI OID 改掉」的
@@ -1507,7 +1519,7 @@ def pem_out(fx, d):
 def main():
     want = sys.argv[1] if len(sys.argv) > 1 else None
     if want == "--pem-out":
-        pem_out(build(), sys.argv[2])
+        pem_out(build(skip_sha1=True), sys.argv[2])
         return
     fx = build()
     muts = mutations(fx)

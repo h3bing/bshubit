@@ -1,21 +1,107 @@
 # ================================================================
-# ByteStream — C版引导编译器构建
-# 产物: bin/bscc (C版引导编译器)
+# ByteStream — 从零构建
+#
+#   make            # 引导编译器 bin/bscc + 自举产物 bin/bshost / bin/bslsp
+#   make test       # 静态扫描 + 金标回归 + 引导器健壮性（本机实测约 11 分钟）
+#   make gates      # 全部门禁（约 13 分钟，见 tests/all_gates.sh）
+#   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
+#   make clean
+#
+# 依赖（Debian/Ubuntu）：
+#   sudo apt-get install -y build-essential libtcc-dev tcc zlib1g-dev
+#   ★libtcc-dev 只给 libtcc.a 与 libtcc.h；<stddef.h> 等 TCC 自带头文件在
+#     tcc 包里 —— 两个都要装，否则 libtcc 编译任何程序都报
+#     "include file 'stddef.h' not found"。
+# 测试侧另需（缺了对应门禁会红，不会静默跳过）：
+#   sudo apt-get install -y python3-cryptography python3-lz4
+#   （tls_net_con 生成 PKI 夹具、lz4_bzip2_roundtrip 解压中间产物）
+#
+#   make asan       # 另建 bin/bscc-asan（ASan/LSan），用于复查内存安全
+#
+# 产物（.gitignore 忽略，不入库）：
+#   bin/bscc   C 引导编译器（唯一需要 C 工具链的一步）
+#   bin/bshost 自举编译器（L6-app/compiler/bs_host.bs）
+#   bin/bslsp  语言服务器（L6-app/compiler/bs_lsp.bs）
 # ================================================================
-CC       := gcc
-CFLAGS   := -O2
-TCC_INC  := /usr/include/tcc
-TCC_LIBS := -ltcc -ldl -lm -lz
+CC       = gcc
+CFLAGS   = -O2
+# libtcc 头文件位置随发行版而异：Debian/Ubuntu 装在 /usr/include，
+# 部分 tcc 安装放在 /usr/include/tcc。两个都试，缺失的 -I 目录 gcc 会忽略。
+TCC_INC  ?= $(shell test -f /usr/include/tcc/libtcc.h && echo -I/usr/include/tcc)
+TCC_LIBS ?= -ltcc -ldl -lm -lz -lpthread
 
-BSCC  := bin/bscc
+BSCC   := bin/bscc
+BSHOST := bin/bshost
+BSLSP  := bin/bslsp
+# tests/bshost_only_rebuild.sh 把这两个也算「交付物」（[2b] 段）；
+# 它们和 bshost 一样是 .bs 产物、同样被 .gitignore 忽略 ⇒ 必须由 make 生成，
+# 否则干净克隆跑那道门会拿「文件不存在」当「字节不一致」报红。
+BSAGENT     := bin/bsagent
+BSCLIENTGUI := bin/bsclientgui
+
 COMPILER_SRC := bootcompiler/compiler.c
+BS_SOURCES   := $(shell find core.bs L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app -name '*.bs' 2>/dev/null)
 
-.PHONY: all clean
+.PHONY: all bootstrap bshost bslsp bsagent bsclientgui asan test gates hooks clean
 
-all: $(BSCC)
+all: $(BSCC) bootstrap
 
+# 第一级：C 引导编译器。之后所有 .bs 产物都可由它构建。
 $(BSCC): $(COMPILER_SRC) bootcompiler/compiler.h bootcompiler/bscc_runtime.h
-	$(CC) $(CFLAGS) -I$(TCC_INC) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
+	@mkdir -p bin
+	$(CC) $(CFLAGS) $(TCC_INC) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
+
+# 第二级：自举。用 bscc 编译四个交付物；默认后端 libtcc，
+# 与 tests/bshost_only_rebuild.sh 的定点比对同一形状（不要加 --backend）。
+bootstrap: $(BSHOST) $(BSLSP) $(BSAGENT) $(BSCLIENTGUI)
+
+$(BSHOST): $(BSCC) $(BS_SOURCES)
+	$(BSCC) L6-app/compiler/bs_host.bs -o $@
+
+$(BSLSP): $(BSCC) $(BS_SOURCES)
+	$(BSCC) L6-app/compiler/bs_lsp.bs -o $@
+
+$(BSAGENT): $(BSCC) $(BS_SOURCES)
+	$(BSCC) L6-app/agent/bs_agent.bs -o $@
+
+$(BSCLIENTGUI): $(BSCC) $(BS_SOURCES)
+	$(BSCC) L6-app/gui/bs_client.bs -o $@
+
+# 内存安全检查档：本轮审计里 4 个内存/健壮性缺陷（栈越界、use-after-scope、
+# 双重 fclose、NULL strdup）都是先被这一档抓到的。独立产物，不覆盖 bin/bscc。
+#   ASAN_OPTIONS=detect_leaks=0 bin/bscc-asan <file>.bs --check
+#   ★detect_leaks=0 是**已知债务**不是掩饰：编译器是「进程跑完就退」的一次性
+#     工具，词法器/解析器的 token 与 AST 基本不释放（hub_text.bs 单跑 --check：
+#     2035 次分配 / 566 KB 未释放）。要看的是**越界与悬垂**，不是退出前的常驻。
+#     清账需要给 AST 加一套完整的 teardown，属独立工程，不在本轮范围。
+ASAN_FLAGS = -O1 -g -fsanitize=address -fsanitize-address-use-after-scope -fno-omit-frame-pointer
+
+asan: $(COMPILER_SRC) bootcompiler/compiler.h bootcompiler/bscc_runtime.h
+	@mkdir -p bin
+	$(CC) $(ASAN_FLAGS) $(TCC_INC) -o bin/bscc-asan $(COMPILER_SRC) $(TCC_LIBS)
+
+bshost: $(BSHOST)
+bslsp:  $(BSLSP)
+bsagent: $(BSAGENT)
+bsclientgui: $(BSCLIENTGUI)
+
+# 健壮性回归放在最后：它只花几秒，但前面的 scan/run 挂了就没必要再跑；
+# 反过来它抓的是「编译器崩了」——那类问题 scan 与金标都可能报成普通 FAIL。
+test: $(BSHOST)
+	bash tests/scan.sh
+	bash tests/run.sh
+	bash tests/compiler_robustness.sh
+
+gates: $(BSHOST)
+	bash tests/all_gates.sh
+
+# 没有 CI 的替代品：把最便宜的两道门禁挂到推送前。它拦不住所有回归，
+# 但能拦住「推上去的编译器连 5000 层括号都扛不住」这种。
+# 跳过一次用 `git push --no-verify`；跳过全部用 `git config --unset core.hooksPath`。
+hooks:
+	git config core.hooksPath .githooks
+	@echo "已启用 .githooks：push 前跑 scan + compiler_robustness（约 45 秒）"
+	@echo "完整回归用 BSHUBIT_HOOK_FULL=1 git push；临时跳过用 git push --no-verify"
 
 clean:
-	rm -f $(BSCC)
+	rm -f $(BSCC) $(BSHOST) $(BSLSP) $(BSAGENT) $(BSCLIENTGUI) bin/bscc-asan
