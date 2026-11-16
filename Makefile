@@ -91,6 +91,7 @@ test: $(BSHOST)
 	bash tests/scan.sh
 	bash tests/run.sh
 	bash tests/compiler_robustness.sh
+	BSCC=bin/bscc-asan bash tests/compiler_robustness.sh
 
 gates: $(BSHOST)
 	bash tests/all_gates.sh
