@@ -42,7 +42,7 @@ const FFR_HT_SIZE = 256     # 1 << FFR_HT_BITS
 const FFR_HT_MASK = 255
 const FFR_SLOT_EMPTY = 0
 const FFR_SLOT_USED  = 1
-const FFR_SLOT_SIZE  = 16   # state I32@0 key I32@4 val Ptr@8
+const FFR_SLOT_SIZE  = 20   # state I32@0 key I32@4 val Ptr@8 clock I32@16
 const FFR_MAX_SIDE   = 256  # 超采样掩膜单边像素上限
 const FFR_PAD        = 1    # 掩膜四周留白（px，超采样空间）
 const FFR_TOL        = 20   # 二次展平容差（1/256 设备像素，1x 空间）
@@ -56,6 +56,7 @@ view HubFontRender:
     size_px: I32 @ 44
     aa:      I32 @ 48      # 1 / 2 / 4
     sk:      I32 @ 52      # 字体单位 → 超采样设备像素的 1/256 定点乘子
+    clock:   I32 @ 56      # 全局 LRU 时钟（自增，每次命中/插入赋值给槽位）
     ht:      Ptr @ 64      # 哈希槽数组
     used:    I32 @ 72
     hits:    I32 @ 76
@@ -116,7 +117,10 @@ fn _ffr_hash(k: I32) -> I32:
         i = i + 1
     return (h & FFR_HT_MASK as U32) as I32
 
-fn _ffr_ht_get(ht: Ptr, key: I32) -> Ptr:
+fn _ffr_ht_get(r: Ptr, key: I32) -> Ptr:
+    when r == 0:
+        return 0 as Ptr
+    let ht: Ptr = (r as HubFontRender).ht
     when ht == 0:
         return 0 as Ptr
     let idx: I32 = _ffr_hash(key)
@@ -130,33 +134,68 @@ fn _ffr_ht_get(ht: Ptr, key: I32) -> Ptr:
             return 0 as Ptr
         when st == FFR_SLOT_USED:
             when ptr_read_i32(ptr_add(slot, 4)) == key:
+                ptr_write_i32(ptr_add(slot, 16), (r as HubFontRender).clock)
+                (r as HubFontRender).clock = (r as HubFontRender).clock + 1
                 return ptr_read_ptr(ptr_add(slot, 8))
         idx = (idx + 1) & FFR_HT_MASK
         step = step + 1
     return 0 as Ptr
 
-# 放入：只覆盖同 key，不淘汰旧项；表满则不存（下次重算，结果一致）
-fn _ffr_ht_put(ht: Ptr, key: I32, val: Ptr) -> I32:
+# 放入：表满时淘汰 LRU（clock 最小者）。★返回值区分「占了一个新槽」与「只是改写」：
+#   -1  = 参数坏（r / ht 为空），不会发生在这里
+#    1  = 落进一个**原本空**的槽 ⇒ 占用数 +1（调用方据此维护 `used`）
+#    0  = 同 key 改写、或淘汰了一个**已占用**的槽（占用数不变）
+# 这个区分是必须的：`used` 是 `hub_font_render_cache_count` 的读数，语义是
+# **当前缓存了几个字形**。淘汰复用旧槽 ⇒ 占用数不涨；若把每次成功都算 +1，
+# 表一满 `used` 就随插入次数无界增长，而「缓存计数」却永远对不上实际占用（§317 同族）。
+fn _ffr_ht_put(r: Ptr, key: I32, val: Ptr) -> I32:
+    when r == 0:
+        return -1
+    let ht: Ptr = (r as HubFontRender).ht
     when ht == 0:
         return -1
     let idx: I32 = _ffr_hash(key)
     let step: I32 = 0
     loop:
         when step >= FFR_HT_SIZE:
-            return -1
+            break
         let slot: Ptr = ptr_add(ht, idx * FFR_SLOT_SIZE)
         let st: I32 = ptr_read_i32(slot)
         when st != FFR_SLOT_USED:
             ptr_write_i32(slot, FFR_SLOT_USED)
             ptr_write_i32(ptr_add(slot, 4), key)
             ptr_write_ptr(ptr_add(slot, 8), val)
-            return 0
+            ptr_write_i32(ptr_add(slot, 16), (r as HubFontRender).clock)
+            (r as HubFontRender).clock = (r as HubFontRender).clock + 1
+            return 1
         when ptr_read_i32(ptr_add(slot, 4)) == key:
             ptr_write_ptr(ptr_add(slot, 8), val)
+            ptr_write_i32(ptr_add(slot, 16), (r as HubFontRender).clock)
+            (r as HubFontRender).clock = (r as HubFontRender).clock + 1
             return 0
         idx = (idx + 1) & FFR_HT_MASK
         step = step + 1
-    return -1
+    # 表满：全扫描找 clock 最小的槽位淘汰
+    let worst_idx: I32 = 0
+    let worst_clock: I32 = 2147483647
+    let si: I32 = 0
+    loop:
+        when si >= FFR_HT_SIZE:
+            break
+        let ss: Ptr = ptr_add(ht, si * FFR_SLOT_SIZE)
+        let ss_clk: I32 = ptr_read_i32(ptr_add(ss, 16))
+        when ss_clk < worst_clock:
+            worst_clock = ss_clk
+            worst_idx = si
+        si = si + 1
+    let evict: Ptr = ptr_add(ht, worst_idx * FFR_SLOT_SIZE)
+    hub_cached_glyph_free(ptr_read_ptr(ptr_add(evict, 8)))
+    ptr_write_i32(evict, FFR_SLOT_USED)
+    ptr_write_i32(ptr_add(evict, 4), key)
+    ptr_write_ptr(ptr_add(evict, 8), val)
+    ptr_write_i32(ptr_add(evict, 16), (r as HubFontRender).clock)
+    (r as HubFontRender).clock = (r as HubFontRender).clock + 1
+    return 0
 # ----------------------------------------------------------------
 # 四、渲染器生命周期
 # ----------------------------------------------------------------
@@ -187,6 +226,7 @@ fn hub_font_render_create(ttf: Ptr, size_px: I32) -> Ptr:
     (r as HubFontRender).aa = aa
     (r as HubFontRender).sk = (size_px * aa * HUB_GPATH_ONE) / upem
     (r as HubFontRender).ht = ptr_calloc(FFR_HT_SIZE as U64, FFR_SLOT_SIZE as U64)
+    (r as HubFontRender).clock = 0
     return r
 
 fn hub_font_render_free(r: Ptr):
@@ -524,7 +564,7 @@ fn hub_font_glyph_downsample(cg: Ptr, mask: HubImage, aa: I32):
 fn hub_font_render_glyph(r: Ptr, key: I32, g: HubGlyph) -> Ptr:
     when r == 0:
         return 0 as Ptr
-    let hit: Ptr = _ffr_ht_get((r as HubFontRender).ht, key)
+    let hit: Ptr = _ffr_ht_get(r, key)
     when hit != 0:
         (r as HubFontRender).hits = (r as HubFontRender).hits + 1
         return hit
@@ -532,18 +572,16 @@ fn hub_font_render_glyph(r: Ptr, key: I32, g: HubGlyph) -> Ptr:
     when cg == 0:
         (r as HubFontRender).misses = (r as HubFontRender).misses + 1
         return 0 as Ptr
-    when _ffr_ht_put((r as HubFontRender).ht, key, cg) == 0:
+    when _ffr_ht_put(r, key, cg) == 1:
         (r as HubFontRender).used = (r as HubFontRender).used + 1
-    else:
-        hub_cached_glyph_free(cg)
     (r as HubFontRender).misses = (r as HubFontRender).misses + 1
-    return _ffr_ht_get((r as HubFontRender).ht, key)
+    return _ffr_ht_get(r, key)
 
 # 按码点取字形：先查缓存，未命中则向 ttf 取轮廓再烘焙；无字体或无映射返回空
 fn hub_font_render_cached(r: Ptr, ch: I32) -> Ptr:
     when r == 0:
         return 0 as Ptr
-    let hit: Ptr = _ffr_ht_get((r as HubFontRender).ht, ch)
+    let hit: Ptr = _ffr_ht_get(r, ch)
     when hit != 0:
         (r as HubFontRender).hits = (r as HubFontRender).hits + 1
         return hit

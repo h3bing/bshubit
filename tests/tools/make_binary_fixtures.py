@@ -5,7 +5,7 @@
 每个文件都带完整的节表/段表/符号表/导入表/导出表，供
 `tests/cases/binary_formats.bs` 逐字段断言。
 
-除六份「该解开的」之外还产 **19 份「该拒解的」**（`r_*`）：解析器的越界/上限/魔数
+除十三份「该解开的」之外还产 **25 份「该拒解的」**（`r_*`）：解析器的越界/上限/名字/魔数
 判据全在拒解那一侧，而案体过去只有接受档 ⇒ 那些守卫**一条都没被量过**。
 每份 `r_*` 都由**好件改一处**得来，改动点写在名字与注释里；同一处改动另由
 binutils（`readelf` / `objdump`）**独立判一次**：裁判说坏才算坏，自家判据不算证人。
@@ -428,6 +428,54 @@ def macho_fat():
     return bytes(b)
 
 
+# ----------------------------------------------------------------
+# Mach-O 64 位 + LC_MAIN（入口点）—— §315
+# ----------------------------------------------------------------
+def macho_main():
+    """手工 Mach-O：`LC_SEGMENT_64`（1 节）+ `LC_MAIN`（entryoff=0x100）+ `LC_SYMTAB`。
+
+    ★`HubBinary.entry` 在 ELF/PE 侧都有真读数，Mach-O 侧此前恒 0：`LC_MAIN` 是
+    `cmd=0x80000028` 的入口点命令，`entryoff` 相对 `__TEXT` 文件起点 ⇒ 绝对入口 =
+    映像基址 + entryoff（本例 0x100000000 + 0x100 = 0x100000100）。独立裁判
+    `macholib` 的 `entry_point_command.entryoff` 给出同一个 0x100（§209）。
+    """
+    b = bytearray(0x1000)
+    # 头（32 字节）：3 条命令，sizeofcmds = 152 + 24 + 24 = 200
+    put(b, 0x00, "<I", 0xFEEDFACF)
+    put(b, 0x04, "<I", 0x01000007)      # CPU_TYPE_X86_64
+    put(b, 0x08, "<I", 0x000003)        # CPU_SUBTYPE_X86_64_ALL
+    put(b, 0x0C, "<I", 2)               # MH_EXECUTE
+    put(b, 0x10, "<I", 3)               # ncmds
+    put(b, 0x14, "<I", 152 + 24 + 24)   # sizeofcmds
+    put(b, 0x18, "<I", 0)
+    put(b, 0x1C, "<I", 0)
+    # LC_SEGMENT_64 @0x20：72 + 1×80 = 152
+    put(b, 0x20, "<II", 0x19, 152)
+    cstr(b, 0x28, "__TEXT")
+    put(b, 0x38, "<QQQQ", 0x100000000, 0x1000, 0, 0x1000)
+    put(b, 0x58, "<IIII", 7, 7, 1, 0)
+    # section_64 @0x68（__text，64 字节代码）
+    cstr(b, 0x68, "__text")
+    cstr(b, 0x78, "__TEXT")
+    put(b, 0x88, "<Q", 0x100000000)     # addr
+    put(b, 0x90, "<Q", 0x100)           # size
+    put(b, 0x98, "<I", 0)               # offset（相对切片；非 FAT 即文件偏移）
+    put(b, 0x9C, "<I", 4)               # align
+    put(b, 0xA0, "<I", 0)               # reloff
+    put(b, 0xA4, "<I", 0)               # nreloc
+    put(b, 0xA8, "<I", 0x80000400)      # S_ATTR_PURE|SOME_INSTRUCTIONS
+    put(b, 0xAC, "<I", 0)
+    put(b, 0xB0, "<I", 0)
+    put(b, 0xB4, "<I", 0)
+    # LC_MAIN @0xB8：cmd/cmdsize + entryoff + stacksize
+    put(b, 0xB8, "<IIQQ", 0x80000028, 24, 0x100, 0)
+    # LC_SYMTAB @0xD0：symoff=0xE8 / nsyms=1 / stroff=0xF8 / strsize=7
+    put(b, 0xD0, "<IIIIII", 0x2, 24, 0xE8, 1, 0xF8, 7)
+    put(b, 0xE8, "<IBBHQ", 1, 0x0F, 1, 0, 0x100000100)   # nlist_64: _main
+    b[0xF8:0xF8 + 7] = b"\x00_main\x00"
+    return bytes(b)
+
+
 def check_with_macholib(names, reject_names=()):
     """★Mach-O 的独立裁判（§209）：binutils 读不了 Mach-O ⇒ 用 python `macholib`。
 
@@ -476,6 +524,10 @@ def check_with_macholib(names, reject_names=()):
                     st = c[1]
                     print("        SYMTAB symoff=%x nsyms=%d stroff=%x strsize=%x" % (
                         st.symoff, st.nsyms, st.stroff, st.strsize))
+                elif cmd.cmd == 0x80000028:
+                    ep = c[1]
+                    print("        MAIN entryoff=%x stacksize=%x" % (
+                        ep.entryoff, ep.stacksize))
             # FAT 的负载在窗口内是偏移过的；SymbolTable 自己会按 header.offset 定位。
             try:
                 for sym, nm in SymbolTable(m, h).nlists:
@@ -560,6 +612,12 @@ def rejects(good):
     #     表从 +8 起 ⇒ 28 字节才够。★此前只查 +8 的 8 字节，随后从 +16/+20 读首片
     #     offset/size ⇒ 越界读；补整表守卫后这里是 TRUNC（不是 RANGE）。
     r["r_macho_fat_short.bin"] = good["macho_fat.bin"][:24]
+    # ㉓ LC_MAIN 的 cmdsize 小于 24 ⇒ TABLE（入口点命令自己的长度守卫）。
+    bad("r_macho_main_short.bin", "macho_main.bin", lambda b: put(b, 0xBC, "<I", 16))
+    # ㉕ 符号的 `n_strx` 恰好等于 `strsize`（越界一格）⇒ NAME(-9)。★这一格此前是
+    #    「静默回空名」：ELF/PE 都按名字越界拒解，Mach-O 却把坏 strx 读成「没名字」，
+    #    坏档与无名符号在读出口上分不开（§316）。macholib 同样判坏（strx 索引越界）。
+    bad("r_macho_strx.bin", "macho_main.bin", lambda b: put(b, 0xE8, "<I", 7))
     return r
 
 
@@ -656,6 +714,7 @@ def main():
         "macho32_le.bin": macho32(False),
         "macho32_be.bin": macho32(True),
         "macho_fat.bin": macho_fat(),
+        "macho_main.bin": macho_main(),
     }
     for name, data in files.items():
         p = os.path.join(OUT, name)
@@ -690,6 +749,12 @@ def main():
         if verdict == "broken":
             nerr += 1
             print("!! Mach-O 接受档 %s 被 macholib 判坏：%s" % (name, diag))
+        # ★Mach-O 拒解档上「裁判读得下去」也要数进 silent：macholib 只读头/命令，
+        #   对符号名越界（`n_strx >= strsize`）一律回空名、不判坏 ⇒ 这一格没有
+        #   外部证人，只有自家判据（§316）。不能让它混在「有裁判」的读数里。
+        if verdict == "ok" and name in r:
+            nsilent += 1
+            print("%-20s %5d bytes  裁判=silent（macholib 不校验符号名）" % (name, len(r[name])))
     print("接受档 %d 份 / 拒解档 %d 份（其中裁判一声不吭、只有自家判据的 %d 份）"
           "，反向不一致或裁判缺席 %d 份" % (len(files), len(r), nsilent, nerr))
     return 1 if nerr else 0

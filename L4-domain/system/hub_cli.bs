@@ -1,0 +1,243 @@
+# ================================================================
+# @title: HubCLI — 声明式命令行解析
+# @layer: L4-domain/system
+# @category: system
+# @description: 声明式 CLI 解析框架。调用方声明一组 CliFlag + CliCommand
+#   静态数组（handler 字段写 as Ptr），cli_parse() 一次走完 argv 并分发。
+#   handler 存 Ptr 而非 fn 类型是因为 codegen 不支持文件级静态数组里 fn 字段的
+#   brace-init（C 端报 initializer element is not constant）。调用时经 __CliFnWrap
+#   view 间接调：符合 BS v0.3.0「fn 字段只存在于 view」的规则。
+#   --help / -h 从声明的表自动生成，不再手写固定字符串。
+# @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs,
+#   L1-base/hub_text.bs, L3-interaction/hub_command.bs
+# @ai_keywords: cli, 命令行, 解析, 声明式, argv, --help
+# @usage: cli_parse(spec as Ptr)
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+
+# ----------------------------------------------------------------
+# 一、视图
+# ----------------------------------------------------------------
+# 函数指针包装（BS v0.3.0：fn 类型只能出现在 view 字段里；本 view 提供间接调用点）
+view __CliFnWrap:
+    call: fn(Ptr) -> Void @ 0
+
+# 标志声明：handler 存 Ptr（as Ptr 是常数表达式，codegen 接受），
+# 调用时 *(ptr_add(row,32) as *__CliFnWrap).call(arg)
+view CliFlag:
+    name:        Ptr @ 0
+    shrt:        Ptr @ 8
+    has_value:   U8  @ 16
+    has_default: U8  @ 17
+    description: Ptr @ 24
+    handler:     Ptr @ 32               # 存 __CliFnWrap 首地址；as Ptr 常数 = codegen OK
+const CLI_FLAG_SIZE = 40
+
+view CliCommand:
+    name:        Ptr @ 0
+    description: Ptr @ 8
+    handler:     fn(Ptr) -> I32 @ 16
+const CLI_CMD_SIZE = 24
+
+view CliSpec:
+    prog_name:   Ptr @ 0
+    description: Ptr @ 8
+    flags:       Ptr @ 16
+    flag_count:  I32 @ 24
+    commands:    Ptr @ 32
+    cmd_count:   I32 @ 40
+    footer:      Ptr @ 48
+const CLI_SPEC_SIZE = 56
+
+# ----------------------------------------------------------------
+# 二、工具函数
+# ----------------------------------------------------------------
+fn cli_parse_int(s: Ptr, cur: I32) -> I32:
+    when s == 0 || hub_strlen(s) == 0:
+        return cur
+    let n: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= hub_strlen(s):
+            break
+        let d: I32 = ptr_read_u8(ptr_add(s, k)) as I32
+        when d < 48 || d > 57:
+            return cur
+        n = n * 10 + (d - 48)
+        k = k + 1
+    return n
+
+fn __cli_is_dd(s: Ptr) -> I32:
+    when s == 0 || hub_strlen(s) < 2:
+        return 0
+    let b0: U8 = ptr_read_u8(s as Ptr)
+    let b1: U8 = ptr_read_u8(ptr_add(s, 1))
+    when b0 != 45 || b1 != 45:
+        return 0
+    return 1
+
+fn __cli_is_s(s: Ptr) -> I32:
+    when s == 0 || hub_strlen(s) < 2:
+        return 0
+    let b0: U8 = ptr_read_u8(s as Ptr)
+    let b1: U8 = ptr_read_u8(ptr_add(s, 1))
+    when b0 != 45:
+        return 0
+    when b1 == 45:
+        return 0
+    return 1
+
+fn __cli_find_by_name(arr: Ptr, count: I32, size: I32, name: Ptr) -> I32:
+    when arr == 0 || count <= 0:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= count:
+            break
+        let row: Ptr = ptr_add(arr, i * size)
+        let fname: Ptr = *(row as *Ptr)
+        when fname != 0 && hub_str_eq(fname, name):
+            return i
+        i = i + 1
+    return -1
+
+fn __cli_find_by_shrt(arr: Ptr, count: I32, shrt: Ptr) -> I32:
+    when arr == 0 || count <= 0:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= count:
+            break
+        let row: Ptr = ptr_add(arr, i * 40)
+        let s: Ptr = *(ptr_add(row, 8) as *Ptr)
+        when s != 0 && hub_str_eq(s, shrt):
+            return i
+        i = i + 1
+    return -1
+
+# ---- handler 间接调用入口：调用方只经这一个函数调 ----
+# row = 指向 CliFlag 的 Ptr, arg = 参数（有值传值针、无值传空针）
+fn __cli_call_handler(row: Ptr, arg: Ptr) -> Void:
+    let wrap: Ptr = ptr_add(row, 32)
+    let f: __CliFnWrap = *(wrap as *__CliFnWrap)
+    f.call(arg)
+
+# ----------------------------------------------------------------
+# 三、--help 自动生成
+# ----------------------------------------------------------------
+let __cli_spaces: Ptr = "                        " as Ptr
+fn cli_usage(s: Ptr) -> Void:
+    let v: CliSpec = *(s as *CliSpec)
+    let title: Ptr
+    when v.description != 0:
+        title = hub_format("%s — %s" as Ptr, v.prog_name, v.description) as Ptr
+    else:
+        title = v.prog_name
+    hub_println(title as Ptr)
+    when v.flags != 0 && v.flag_count > 0:
+        let i: I32 = 0
+        loop:
+            when i >= v.flag_count:
+                break
+            let row: Ptr = ptr_add(v.flags, i * 40)
+            let f: CliFlag = *(row as *CliFlag)
+            when f.name != 0:
+                let flag_part: Ptr
+                when f.shrt != 0:
+                    flag_part = hub_format("  %s %s" as Ptr, f.name, f.shrt) as Ptr
+                else:
+                    flag_part = hub_format("  %s" as Ptr, f.name) as Ptr
+                let line: Ptr
+                when f.description != 0:
+                    let pad_len: I32 = 24 - hub_strlen(flag_part) as I32
+                    let pad: Ptr
+                    when pad_len > 0:
+                        pad = ptr_add(__cli_spaces, hub_strlen(flag_part) as I32) as Ptr
+                    else:
+                        pad = "" as Ptr
+                    line = hub_format("%s%s" as Ptr, flag_part, pad) as Ptr
+                    line = hub_format("%s%s" as Ptr, line, f.description) as Ptr
+                else:
+                    line = flag_part
+                hub_println(line as Ptr)
+            i = i + 1
+    when v.commands != 0 && v.cmd_count > 0:
+        hub_println("子命令:" as Ptr)
+        let i: I32 = 0
+        loop:
+            when i >= v.cmd_count:
+                break
+            let row: Ptr = ptr_add(v.commands, i * 24)
+            let c: CliCommand = *(row as *CliCommand)
+            when c.name != 0:
+                hub_println(hub_format("  %s  %s" as Ptr, c.name, c.description) as Ptr)
+            i = i + 1
+    when v.footer != 0:
+        hub_println(v.footer)
+
+# ----------------------------------------------------------------
+# 四、主解析器
+# ----------------------------------------------------------------
+fn cli_parse(s: Ptr) -> I32:
+    let v: CliSpec = *(s as *CliSpec)
+    let n: I32 = hub_argc()
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let arg: Ptr = hub_argv(i) as Ptr
+        when arg == 0:
+            i = i + 1
+            continue
+        when hub_str_eq(arg, "--help") || hub_str_eq(arg, "-h"):
+            cli_usage(s)
+            return -2
+        when __cli_is_dd(arg):
+            let fi: I32 = __cli_find_by_name(v.flags, v.flag_count, 40, arg)
+            when fi < 0:
+                hub_fprintf(hub_stderr(), "%s: 未知选项 %s（用 --help 查看可用选项）\n" as Ptr, v.prog_name, arg)
+                return -1
+            let row: Ptr = ptr_add(v.flags, fi * 40)
+            let f: CliFlag = *(row as *CliFlag)
+            when f.has_value != 0:
+                i = i + 1
+                when i < n:
+                    __cli_call_handler(row, hub_argv(i) as Ptr)
+                else:
+                    hub_fprintf(hub_stderr(), "%s: %s 缺少参数\n" as Ptr, v.prog_name, arg)
+                    return -1
+            else:
+                __cli_call_handler(row, 0 as Ptr)
+        else when __cli_is_s(arg):
+            let fi: I32 = __cli_find_by_shrt(v.flags, v.flag_count, arg)
+            when fi < 0:
+                hub_fprintf(hub_stderr(), "%s: 未知选项 %s（用 --help 查看可用选项）\n" as Ptr, v.prog_name, arg)
+                return -1
+            let row: Ptr = ptr_add(v.flags, fi * 40)
+            let f: CliFlag = *(row as *CliFlag)
+            when f.has_value != 0:
+                i = i + 1
+                when i < n:
+                    __cli_call_handler(row, hub_argv(i) as Ptr)
+                else:
+                    hub_fprintf(hub_stderr(), "%s: %s 缺少参数\n" as Ptr, v.prog_name, arg)
+                    return -1
+            else:
+                __cli_call_handler(row, 0 as Ptr)
+        else when v.commands != 0 && v.cmd_count > 0:
+            let ci: I32 = __cli_find_by_name(v.commands, v.cmd_count, 24, arg)
+            when ci < 0:
+                hub_fprintf(hub_stderr(), "%s: 未知参数 %s（用 --help 查看可用选项）\n" as Ptr, v.prog_name, arg)
+                return -1
+            let row: Ptr = ptr_add(v.commands, ci * 24)
+            let c: CliCommand = *(row as *CliCommand)
+            return c.handler(0 as Ptr)
+        else:
+            hub_fprintf(hub_stderr(), "%s: 未知参数 %s（用 --help 查看可用选项）\n" as Ptr, v.prog_name, arg)
+            return -1
+        i = i + 1
+    return 0

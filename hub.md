@@ -221,7 +221,7 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 | AI / ML | `ai-ml/` | 900 |
 | GUI（领域能力） | `L4-domain/gui/`（**已落地 8 个模块**：widget / frame / surface / text / layout / theme / icon / fontset） | 1000 ～ 1020（1000 `HUB_WIDGET` 起，十二件控件闭集已登记并逐件自绘；1006 `HUB_GUI_BACKEND` 是空壳段位，**后端仍待落地**） |
 | 编解码 | `codec/` | —（注册表复用 HUB_HEADER，无独立段位） |
-| 可执行容器 | `binary/`（`hub_binary` / `hub_elf` / `hub_pe` / `hub_macho` / `hub_binfmt`；ELF32/64 × 双端序 + PE32/64 + Mach-O 32/64 位、`MH_CIGAM` 大端与 FAT 解析，门禁 `binary_formats` 十二份接受档 + 二十二份拒解档，外部裁判 binutils + macholib，bug.md §287/§288/§308/§309） | 1400 ～ 1405 |
+| 可执行容器 | `binary/`（`hub_binary` / `hub_elf` / `hub_pe` / `hub_macho` / `hub_binfmt`；ELF32/64 × 双端序 + PE32/64 + Mach-O 32/64 位、`MH_CIGAM` 大端、FAT 与 `LC_MAIN` 入口点解析，门禁 `binary_formats` 十三份接受档 + 二十五份拒解档，外部裁判 binutils + macholib，bug.md §287/§288/§308/§309/§315/§316） | 1400 ～ 1405 |
 | 编译器前端（自举） | `compiler/`（自带 `README.md`） | —（复用编译期段位 1100 ～ 1130，见第八章；那些类型由 L6 宿主消费） |
 
 **内存约定**：L4 复合 Hub 的释放为递归释放（逐字段调用下层 `xxx_free`）。
@@ -414,7 +414,7 @@ let len: I32 = lo + hi * 256
 | 700 | L4 压缩 |
 | 800 | L4 加密 |
 | 900 | L4 AI/ML |
-| 1000 ～ 1020 | L4 GUI（1000 = `HUB_WIDGET`、1001 = `HUB_GUI_SURFACE`、1003 = `HUB_GUI_TEXT`、1005 = `HUB_GUI_LAYOUT`、1007 = `HUB_GUI_FONTSET`，**均已落地**：`L4-domain/gui/gui_widget.bs`、`gui_surface.bs`（可绘表面：自有像素 + 本帧现场 + 前序走树合成；**不设脏标记**）、`gui_text.bs`、`gui_layout.bs`、`gui_fontset.bs`（多字体回退链，`TEXT_ERR_FALLBACK -252` 的唯一产地）。1002 THEME/1004 ICON **已落地**（`gui_theme.bs` / `gui_icon.bs` + 素材 `resource/icons.json`）；1006 BACKEND 仍待落地（C runtime 已有 9 个 `hub_x11_*` extern 且是真实现，BS 侧零封装）。换行的行盒数组 `HubTextLine` **不占段位**——它是 `L4-domain/font/hub_text_wrap.bs` 里的普通 view，1003 留给 `gui_text` 组装出的 `GuiTextLayout`。形状见 `L6-app/gui/README.md` §二） |
+| 1000 ～ 1020 | L4 GUI（1000 = `HUB_WIDGET`、1001 = `HUB_GUI_SURFACE`、1003 = `HUB_GUI_TEXT`、1005 = `HUB_GUI_LAYOUT`、1007 = `HUB_GUI_FONTSET`，**均已落地**：`L4-domain/gui/gui_widget.bs`、`gui_surface.bs`（可绘表面：自有像素 + 本帧现场 + 前序走树合成；**不设脏标记**）、`gui_text.bs`、`gui_layout.bs`、`gui_fontset.bs`（多字体回退链，`TEXT_ERR_FALLBACK -252` 的唯一产地）。1002 THEME/1004 ICON **已落地**（`gui_theme.bs` / `gui_icon.bs` + 素材 `resource/icons.json`）；1006 BACKEND **薄封装已落地**（`L4-domain/gui/gui_backend.bs`：9 个 `hub_x11_*` FFI 收口 + `gui_backend_pack_rgb` 的 RGBA→RGB 逐行打包，C runtime 本就是真实现；bug.md §317）。换行的行盒数组 `HubTextLine` **不占段位**——它是 `L4-domain/font/hub_text_wrap.bs` 里的普通 view，1003 留给 `gui_text` 组装出的 `GuiTextLayout`。形状见 `L6-app/gui/README.md` §二） |
 | 1100 ～ 1130 | L6 编译器（HUB_AST / HUB_IR / HUB_BYTECODE / HUB_DIAGNOSTIC） |
 | 1200 ～ 1240 | L6 智能体（1200/1210/1220 既有；1221～1231 编程智能体子系统，含 1231 传输注册行；1232～1235 帧层与宿主；1236 `HUB_PROMPT_CTX` 系统提示构建器；1237～1240 A2UI 投影（UI_PAGE / UI_TEMPLATE / UI_FILL / UI_STREAM，**已落地**），见 `L6-app/agent/README.md`） |
 | 1300 ～ 1320 | L6 GUI 展示壳（1300 APP / 1301 WINDOW / 1302 FRAME / 1303 EVENTQ；1301 **已落地** `L6-app/gui/gui_window.bs`，余待落地，见 `L6-app/gui/README.md` §二） |

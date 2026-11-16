@@ -35,5 +35,12 @@ w('ascii_badchar.bs', 'fn main() -> I32:\n    let stage: I32 = 1\n    $\n    ret
 #   那半边不是 UTF-8 问题」的证人。§295 定下规范序之后它钉的是**回归**：顺序再漂一次，
 #   这一档立刻红，而它不含任何多字节 ⇒ 不需要先怀疑编码
 w('ascii_multierr.bs', 'fn main() -> I32:\n    $ $ $\n    return 0\n')
+# ★常量表达式溢出的 [E1019] 诊断文本里带着**运算符**：C 侧是三元
+#   `(bop==PLUS)?"+":(bop==MINUS)?"-":"*"`，只吐一个符号；BS 侧原写成并列
+#   `when`+`else`（末尾 `else` 只跟最后一个 `when` 配对）⇒ 对 `+` 会吐 `+*`
+#   （算式与改法括注各一处，bug.md §319）。它不含多字节 ⇒ 归 `diag_bytesync`
+#   那一半（两侧文本分叉），放进共用夹具单两道同时看见它。
+#   ★`*` 恰好走 `else` 才一直没红 —— 现成的 `const_i32_overflow` 用的是 `*`。
+w('const_ovf_plus.bs', 'fn main() -> I32:\n    let x: I32 = 2147483647 + 1\n    return 0\n')
 PY
 }

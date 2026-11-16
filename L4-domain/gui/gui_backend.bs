@@ -1,0 +1,143 @@
+# ================================================================
+# @title: gui_backend — 窗口后端薄封装层
+# @layer: L4-domain/gui
+# @category: gui
+# @description: 集中声明所有 hub_x11_* FFI（运行时已做跨平台封装），
+#   提供 gui_backend_* 统一 API。BS 层不感知 X11/Win32 平台差异。
+# @related: bootcompiler/runtime.bs, L6-app/gui/gui_window.bs
+# @usage: gui_backend_init(); let h = gui_backend_create_window("T", 800, 600)
+# @complexity: low
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/media/hub_image.bs"
+
+# ----------------------------------------------------------------
+# FFI 声明（9 个 hub_x11_*，运行时已跨平台）
+# ----------------------------------------------------------------
+
+extern fn hub_x11_init() -> I32
+extern fn hub_x11_create_window(title: Ptr, w: I32, h: I32) -> Ptr
+extern fn hub_x11_blit_rgb(rgb_data: Ptr, w: I32, h: I32) -> Void
+extern fn hub_x11_poll_event() -> I32
+extern fn hub_x11_close() -> Void
+extern fn hub_x11_set_event_callback(fn: Ptr) -> Void
+extern fn hub_x11_dispatch(type: I32, x: I32, y: I32, btn: I32, key: I32, w: I32, h: I32) -> Void
+extern fn hub_x11_message_loop(idle_fn: Ptr) -> I32
+extern fn hub_x11_resize(w: I32, h: I32) -> Void
+
+# ----------------------------------------------------------------
+# 返回码
+# ----------------------------------------------------------------
+
+const GUI_BACKEND_OK: I32       = 0
+const GUI_BACKEND_ERR_ARG: I32  = -301
+const GUI_BACKEND_ERR_INIT: I32 = -302
+const GUI_BACKEND_ERR_FMT: I32  = -303
+
+# ----------------------------------------------------------------
+# 薄封装 API
+# ----------------------------------------------------------------
+
+fn gui_backend_init() -> I32:
+    let rc: I32 = hub_x11_init()
+    when rc != 0:
+        return GUI_BACKEND_ERR_INIT
+    return GUI_BACKEND_OK
+
+fn gui_backend_create_window(title: Ptr, w: I32, h: I32) -> Ptr:
+    when title == 0 || w <= 0 || h <= 0:
+        return 0 as Ptr
+    return hub_x11_create_window(title, w, h)
+
+fn gui_backend_blit(rgb: Ptr, w: I32, h: I32) -> Void:
+    when rgb == 0 || w <= 0 || h <= 0:
+        return
+    hub_x11_blit_rgb(rgb, w, h)
+
+# 把一张 HubImage 逐行打包成 `hub_x11_blit_rgb` 要的**紧密 3 字节 RGB**。
+#
+# 为什么必须有这一层：surface 的像素是 RGBA（`ch=4`），而运行时按
+# `rgb_data[(y*w + x)*3 + {0,1,2}]` 读 —— 把 RGBA 缓冲直接递进去，颜色会整体
+# 错位（每个像素的 G 被当成 B、下一像素的 R 被当成 G）。行距取 `row_stride`
+# 而不是 `w*channels`：hub_image 允许行对齐，两者不一定相等。
+#
+# 认 1/2/3/4 通道（灰度 / 灰度+透明 / RGB / RGBA）；透明通道不参与合成
+# （surface 已铺过底，窗口这一层不做 alpha 混合）。调色板索引不是颜色，
+# 深度不是 8 的一律回 -303 —— 不拿一行「看着有输出」的垃圾像素充当成功。
+fn gui_backend_pack_rgb(img: HubImage, out: Ptr) -> I32:
+    when out == 0 || img.pixels.data == 0:
+        return GUI_BACKEND_ERR_ARG
+    when img.width == 0 as U32 || img.height == 0 as U32:
+        return GUI_BACKEND_ERR_ARG
+    when img.depth != 8 as U8 || img.format == HUB_IMG_FMT_PAL:
+        return GUI_BACKEND_ERR_FMT
+    let ch: I32 = img.channels as I32
+    when ch < 1 || ch > 4:
+        return GUI_BACKEND_ERR_FMT
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let stride: I32 = img.row_stride as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let src: Ptr = ptr_add(img.pixels.data, y * stride)
+        let dst: Ptr = ptr_add(out, y * w * 3)
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let sp: Ptr = ptr_add(src, x * ch)
+            let r: U8 = ptr_read_u8(sp)
+            let g: U8 = r
+            let b: U8 = r
+            when ch >= 3:
+                g = ptr_read_u8(ptr_add(sp, 1))
+                b = ptr_read_u8(ptr_add(sp, 2))
+            let dp: Ptr = ptr_add(dst, x * 3)
+            ptr_write_u8(dp, r)
+            ptr_write_u8(ptr_add(dp, 1), g)
+            ptr_write_u8(ptr_add(dp, 2), b)
+            x = x + 1
+        y = y + 1
+    return GUI_BACKEND_OK
+
+# 一帧的 RGB 打包缓冲：跨帧复用，避免每帧在 arena 里再占一块。
+let GB_RGB: Ptr = 0 as Ptr
+let GB_RGB_CAP: I32 = 0
+
+# 把任意受支持格式的 HubImage 打包后提交给窗口。返回 0 或 <0（不静默）。
+fn gui_backend_blit_image(img: HubImage) -> I32:
+    when img.pixels.data == 0:
+        return GUI_BACKEND_ERR_ARG
+    let need: I64 = (img.width as I64) * (img.height as I64) * 3 as I64
+    when need <= 0 as I64 || need > HUB_IMAGE_MAX as I64:
+        return GUI_BACKEND_ERR_ARG
+    let n: I32 = need as I32
+    when GB_RGB == 0 || GB_RGB_CAP < n:
+        GB_RGB = ptr_alloc(n as U64)
+        when GB_RGB == 0:
+            return GUI_BACKEND_ERR_ARG
+        GB_RGB_CAP = n
+    let rc: I32 = gui_backend_pack_rgb(img, GB_RGB)
+    when rc < 0:
+        return rc
+    hub_x11_blit_rgb(GB_RGB, img.width as I32, img.height as I32)
+    return GUI_BACKEND_OK
+
+fn gui_backend_poll() -> I32:
+    return hub_x11_poll_event()
+
+fn gui_backend_close() -> Void:
+    hub_x11_close()
+
+fn gui_backend_set_callback(fn: Ptr) -> Void:
+    when fn == 0:
+        return
+    hub_x11_set_event_callback(fn)
+
+fn gui_backend_dispatch(type: I32, x: I32, y: I32, btn: I32, key: I32, w: I32, h: I32) -> Void:
+    hub_x11_dispatch(type, x, y, btn, key, w, h)

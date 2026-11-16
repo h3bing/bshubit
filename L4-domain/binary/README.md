@@ -13,7 +13,7 @@
 - `hub_binary.bs`：公共类型、常量、安全读取、生命周期、子对象构造/释放
 - `hub_elf.bs`：ELF32/64、LE/BE、节/段/符号/导入导出
 - `hub_pe.bs`：PE32/PE32+、DOS/PE/COFF/Optional Header、节、导入、导出
-- `hub_macho.bs`：Mach-O 32/64 位 + 大小端（`MH_CIGAM`）+ FAT 首架构、`LC_SEGMENT`/`LC_SEGMENT_64` 段/节、`LC_SYMTAB` 符号与串表名
+- `hub_macho.bs`：Mach-O 32/64 位 + 大小端（`MH_CIGAM`）+ FAT 首架构、`LC_SEGMENT`/`LC_SEGMENT_64` 段/节、`LC_SYMTAB` 符号与串表名、`LC_MAIN` 入口点
 - `hub_binfmt.bs`：格式探测与统一入口，避免循环 import
 
 ### 统一入口
@@ -117,12 +117,12 @@
 
 - **ELF32/ELF64、小端/大端**：通过 `/bin/ls` 实测成功，输出示例：`fmt=1 bits=64 endian=1 kind=2 machine=62 entry=27312`
 - **PE32/PE32+**：通过自建夹具验证，导入 `ExitProcess`+序号 7，导出 `Demo`（PE32） / `Forwarded -> OTHER.Func`（PE64）
-- **Mach-O 32/64 位 + 大小端 + FAT 首架构**（T-BIN-MACHO，`bug.md §308/§309`）：自建夹具验证，`LC_SEGMENT`/`LC_SEGMENT_64` 2 节 / `LC_SYMTAB` 2 符号 + 串表名 / 映像基址；32 位节表 68 字节、`nlist` 12 字节，大端以 `MH_CIGAM` 开头、FAT 头与 `fat_arch` 按大端读；独立裁判 `macholib` 1.16.4 对同字节逐字段吻合。`machine=7` 是 U16 槽位把 64-bit 架构标记 `0x01000000` 裁掉的诚实读数（schema 层固有上限）；FAT 切片的段/节/符号偏移已归一化为**整份文件**的绝对偏移
+- **Mach-O 32/64 位 + 大小端 + FAT 首架构 + `LC_MAIN` 入口点**（T-BIN-MACHO，`bug.md §308/§309/§315/§316`）：自建夹具验证，`LC_SEGMENT`/`LC_SEGMENT_64` 2 节 / `LC_SYMTAB` 2 符号 + 串表名 / 映像基址；入口 `entryoff` 相对 `__TEXT` 起点换算为绝对地址（`macholib` 的 `entry_point_command` 独立读出 0x100）；32 位节表 68 字节、`nlist` 12 字节，大端以 `MH_CIGAM` 开头、FAT 头与 `fat_arch` 按大端读；符号名偏移 `n_strx` 越出串表按 `NAME -9` 拒解（与 ELF/PE 同口径，§316）；独立裁判 `macholib` 1.16.4 对同字节逐字段吻合。`machine=7` 是 U16 槽位把 64-bit 架构标记 `0x01000000` 裁掉的诚实读数（schema 层固有上限）；FAT 切片的段/节/符号偏移已归一化为**整份文件**的绝对偏移
 
 ### 测试
 
-- `tests/cases/binary_formats.bs`：十二份接受档 + 二十三份拒解档（`rej(..., want_err)` 逐档钉自家错码）
-- `tests/data/binary/`：ELF64_le / ELF64_ext / ELF64_phnum / ELF32_le / ELF32_be / PE32 / PE64 / pe_dirs_short / macho_le / macho32_le / macho32_be / macho_fat + 二十三份 `r_*.bin`（Mach-O 四份拒解档均由 `macholib` 独立判坏）
+- `tests/cases/binary_formats.bs`：十三份接受档 + 二十五份拒解档（`rej(..., want_err)` 逐档钉自家错码）
+- `tests/data/binary/`：ELF64_le / ELF64_ext / ELF64_phnum / ELF32_le / ELF32_be / PE32 / PE64 / pe_dirs_short / macho_le / macho32_le / macho32_be / macho_fat / macho_main + 二十五份 `r_*.bin`（Mach-O 六份拒解档；其中 `r_macho_strx` 由**自家判据**钉住 —— `macholib` 不校验符号名，如实标为 silent）
 - 金标输出 `tests/expected/binary_formats.out`：字段值与数量对拍 + `reject=1 err=-N` 拒错码行
 - 门禁：`tests/run.sh binary_formats`、`tests/scan.sh`、`tests/name_uniq.sh` 均通过
 

@@ -71,8 +71,8 @@ INJECTIONS = [
      ['cd.']),
 
     ('cd.cdata_skip_len',
-     '    X_POS = X_POS + 9\n    let buf: Ptr = hub_calloc((X_LEN - X_POS + 1) as U64, 1)',
-     '    X_POS = X_POS + 3\n    let buf: Ptr = hub_calloc((X_LEN - X_POS + 1) as U64, 1)',
+     '    X_POS = X_POS + 9',
+     '    X_POS = X_POS + 3',
      ['cd.']),
 
     ('cd.mix_overwrites',

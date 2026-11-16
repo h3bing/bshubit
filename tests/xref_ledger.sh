@@ -172,7 +172,12 @@ sec_bad_line() {  # $1=一行文本 → 把 > MAXSEC 的节号（**裸数字**�
     #   再给缺口名那一半加一道 `*T-*` 闸门（`§` 的行远多于缺口名的行）⇒ 落回 **5.2 秒**（888 件）。
     local s=$1 n
     SEC_HITS=()
-    while [[ $s =~ §([0-9]+) ]]; do
+    # ★`[0-9]` **不是 ASCII 数字**：在 en_US.UTF-8 下，bash 的区间匹配按 collation
+    #   走，`§277⑩` 里的 `⑩` 会被吞进 `[0-9]+` ⇒ `BASH_REMATCH[1]="277⑩"`，
+    #   下一行 `(( 10#$n > MAXSEC ))` 当场语法错（stderr 一片），而整道门仍印 PASS。
+    #   那是「量具静默跳过」的又一例：症状只出现在 stderr，判据看不见它。
+    #   用 POSIX 字符类（实测 `[[:digit:]]` 不吞 `⑩`；更保守可写 `[0123456789]`）。
+    while [[ $s =~ §([[:digit:]]+) ]]; do
         n=${BASH_REMATCH[1]}
         (( 10#$n > MAXSEC )) && SEC_HITS+=("$n")
         s=${s#*"§$n"}
@@ -217,6 +222,10 @@ run_selftest() {
     sec_bad_line "这就是 bug.md §$oldline 说的"; if [ "${SEC_HITS[*]:-}" = "$oldline" ]; then say 0 "行号式旧引用判红（取回裸数字）"; else say 1 "行号式旧引用未被判红 [${SEC_HITS[*]:-}]"; fi
     sec_bad_line "规范 §6.2 与 §7.6a";   if [ "${#SEC_HITS[@]}" -eq 0 ]; then say 0 "规范小节号不误报（远小于上界）"; else say 1 "规范小节号被误报 [${SEC_HITS[*]}]"; fi
     sec_bad_line "core.bs 的 1400 号段"; if [ "${#SEC_HITS[@]}" -eq 0 ]; then say 0 "类型码改写成号段后不落在 § 记号上"; else say 1 "号段写法仍被当节号 [${SEC_HITS[*]}]"; fi
+    # ★带圈数字后缀（`§277⑩`）不能吞进节号：`[0-9]` 在 UTF-8 collation 下会吞 `⑩`，
+    #   于是 `10#277⑩` 语法错、stderr 一片而门照绿（见 sec_bad_line 上的长注释）。
+    sec_bad_line "§$((MAXSEC + 1))⑩ 的同族引用"; circled="${SEC_HITS[*]:-}"
+    if [ "$circled" = "$((MAXSEC + 1))" ]; then say 0 "带圈后缀只取 ASCII 数字 $((MAXSEC + 1))"; else say 1 "带圈后缀解析成 [$circled]（要 $((MAXSEC + 1))）"; fi
     # 同一行里既有合法节号又有越界节号 ⇒ 只该报后者（免得「一红全红」把定位信息淹掉）
     sec_bad_line "§118/§$huge 同族"; mixed="${SEC_HITS[*]:-}"
     if [ "$mixed" = "99999" ]; then say 0 "同行混合只报越界那一个"; else say 1 "同行混合报成 [$mixed]（要 99999）"; fi
@@ -281,14 +290,14 @@ for f in "${SRCS[@]}"; do
             SEENSEC["§$sn"]=1
             badsec=$((badsec + 1))
         done
-    done < <(grep -nE '§[0-9]|\bT-[A-Z]' "$f" 2>/dev/null)
+    done < <(grep -nE '§[[:digit:]]|\bT-[A-Z]' "$f" 2>/dev/null)
 done
 
 # ---- 心跳（stderr，stdout 不加行；分片照 cross_shard 的口径：这里单趟扫文件，无需分片）----
 # ★② 的**读数**单独再数一遍：上面只数**越界**的，这里要的是「一共多少处」，
 #   因为注释里抄这个数会烂（§118 那一族）⇒ 让它每次由门自己印出来。
-sec_refs=$(grep -ohE '§[0-9]+' "${SRCS[@]}" 2>/dev/null | wc -l)
-sec_files=$(grep -olE '§[0-9]+' "${SRCS[@]}" 2>/dev/null | wc -l)
+sec_refs=$(grep -ohE '§[[:digit:]]+' "${SRCS[@]}" 2>/dev/null | wc -l)
+sec_files=$(grep -olE '§[[:digit:]]+' "${SRCS[@]}" 2>/dev/null | wc -l)
 echo "进度 $scanned/$total_files 文件已扫" >&2
 
 echo "============================="

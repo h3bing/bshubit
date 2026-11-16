@@ -19,7 +19,7 @@
 #   「没崩」既不等于「对」，也不等于「这条腿没问题」——必须验内容，且**两帧之间
 #   必须再走一轮 prompt**（第一次 arena_reset 之后那份才算被测到）。
 #
-# 四条判据各钉一件事，全部只碰 127.0.0.1（本地 mock，不出公网）：
+# 六条判据各钉一件事，前五条只碰 127.0.0.1（本地 mock，不出公网）：
 #   ① argv 接线（`--model/--transport/--host/--port/--path/--auth`）⇒ 两轮 prompt
 #      都 `status":0`、进程 rc=0，且 **mock 收到的每一个请求体里 "model" 逐字节等于
 #      接线时给的那个名字**。一次挡住 139（请求数为 0）与「悄悄发歪」两种形状。
@@ -30,6 +30,10 @@
 #      挡住「把『没接』与『接了但连不上』混成一种红」。
 #   ④ 接一个**没人监听**的端点 ⇒ `-52`（连接建立失败）且 rc=0，不许崩；
 #      钉失败路径本身，与 ① 的成功路径互补。
+#   ⑤ `BSAGENT_AUTH` 通道 ⇒ mock 收到的 Authorization: 头逐字节等于环境变量值，
+#      把凭据从命令行挪到进程环境之后仍能发出请求。
+#   ⑥ `--help` ⇒ 退出码 0，且 `--auth` 的 /proc/<pid>/cmdline 警告与
+#      `BSAGENT_AUTH` 替代通道都在输出里（声明式 CLI 的 -2 不许漏成 254）。
 #
 # 缺 `bin/bsagent` 或缺 `python3` 时 SKIP 而不是 FAIL（与两张 soak 门禁同口径：
 # 没有交付件是「还没构建」，不是「构建坏了」；mock 需要解释器）。
@@ -266,6 +270,22 @@ if ! grep -q "Bearer gate-env" "$W/auth.env" 2>/dev/null; then
 else
     echo "ok ⑤: 环境变量凭据 ⇒ Authorization='Bearer gate-env' 且请求成功"
 fi
+
+# ---------- ⑥ --help 的退出码与凭据警告（T-TOOL-AGENT-AUTHARG ①）----------
+# 这一腿为什么值一条：帮助改走声明式 `hub_cli` 之后，`cli_parse` 用 -2 区分
+# 「已打印帮助」，而 `main` 曾把任何非零都原样 return ⇒ `--help` 退出码 254、
+# 末尾两行凭据警告也没人打印。判据只看**交付件自己**：0 退出 + 两行警告都在。
+RC=0
+timeout 30 "$BSAGENT" --help > "$W/help.out" 2>&1 || RC=$?
+if [ "$RC" != "0" ]; then
+    echo "FAIL ⑥: --help 退出码 $RC（应为 0；254 = cli_parse 的 -2 被原样返回）"
+    fail=1
+fi
+if ! grep -q '/proc/<pid>/cmdline' "$W/help.out" || ! grep -q 'BSAGENT_AUTH' "$W/help.out"; then
+    echo "FAIL ⑥: --help 没打印 --auth 的 /proc/<pid>/cmdline 警告或 BSAGENT_AUTH 替代通道"
+    fail=1
+fi
+[ "$fail" = "0" ] && echo "ok ⑥: --help ⇒ 退出码 0 且两行凭据警告都在"
 
 if [ "$fail" = "0" ]; then
     echo "RESULT: PASS"

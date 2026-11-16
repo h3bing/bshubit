@@ -283,10 +283,12 @@ INJECTIONS = [
      "    when fmt == HUB_BINFMT_MACHO:\n        return hub_elf_parse(data, n)",
      ['macho_le.bin !! REJECT', 'macho_le: 拒错码得到 -2',
       'macho32_le.bin !! REJECT', 'macho32_be.bin !! REJECT',
-      'macho_fat.bin !! REJECT',
+      'macho_fat.bin !! REJECT', 'macho_main.bin !! REJECT',
       'r_macho_fat_nfat: 拒错码得到 -2, 期望 -8',
       'r_macho32_cmdsize: 拒错码得到 -2, 期望 -7',
-      'r_macho_fat_short: 拒错码得到 -2, 期望 -3']),
+      'r_macho_fat_short: 拒错码得到 -2, 期望 -3',
+      'r_macho_main_short: 拒错码得到 -2, 期望 -7',
+      'r_macho_strx: 拒错码得到 -2, 期望 -9']),
 
     # 32. FAT 的 `fat_arch.offset` 读错位（把 cputype 当 offset）⇒ 切片定位失败、
     #     `macho_fat.bin` 被拒。★这一条此前**没有证人**：FAT 分支只有代码、没有夹具，
@@ -309,6 +311,30 @@ INJECTIONS = [
      "    let be: Bool = magic == MACH_CIGAM_32 || magic == MACH_CIGAM_64",
      "    let be: Bool = false",
      ['macho32_be.bin !! REJECT']),
+
+    # 34. FAT 表守卫只查 8 字节（旧形状）⇒ 24 字节的「半条 fat_arch」不判 TRUNC，
+    #     转而从 +16/+20 读首片、判成 RANGE。★这是补 FAT 夹具时同批查到的越界读：
+    #     `nfat × 20` 的整表守卫此前不存在（§309）。
+    ('macho_fat_table_short', 3,
+     "        when bin_has(data, n, 8, ((nfat as I32) * 20)) == false:",
+     "        when bin_has(data, n, 8, 8) == false:",
+     ['r_macho_fat_short: 拒错码得到 -4, 期望 -3']),
+
+    # 35. LC_MAIN 的 entryoff 从 +8 读成 +12（即 stacksize，本夹具为 0）⇒
+    #     入口从 0x100000100 掉成映像基址 0x100000000。★这是 `entry` 字段在
+    #     Mach-O 侧的**第一条**证人（此前恒 0，改不改都全绿，§315）。
+    ('macho_main_entry_off', 3,
+     "            entry_off = bin_u64(data, coff2 + 8, be)",
+     "            entry_off = bin_u64(data, coff2 + 12, be)",
+     ['!! entry: 得到 4294967296, 期望 4294967552']),
+
+    # 36. 符号名偏移的边界从 `>=` 放宽成 `>` ⇒ `n_strx == strsize` 那一格被当成
+    #     合法空名，坏档解开。★这一格此前**整段不存在**：越界 strx 静默落空名，
+    #     与「符号本来没名字」在读出口上分不开（§316）。
+    ('macho_sym_strx_guard', 3,
+     "                    when (n_strx as I64) >= (strsize as I64):",
+     "                    when (n_strx as I64) > (strsize as I64):",
+     ['r_macho_strx: 本该拒解而解开了']),
 ]
 
 # 占位标签：跑 --probe 时把真实红行贴回来，人读后写进 expect 列表。
