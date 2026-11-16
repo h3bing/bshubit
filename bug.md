@@ -21834,5 +21834,6 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - **合并结果**：`git merge --no-edit refs/remotes/gitee/master` 于 `2e3e19e` 之上**自动无冲突**合并；Makefile 两侧改动共存（ASan 测试档行 + `ci:` 入口）。
 - **未做**：CI（`.workflow`）尚未被真实触发一次；`make test` 现含 ASan 档（`BSCC=bin/bscc-asan bash tests/compiler_robustness.sh`）。
 - **合并后最终复跑读数**：在 `2e3e19e` + `26f9ead` 并上后的最终树上重跑——`all_gates` **19/19 PASS**（实测合计 **848.962s**，预算 3540s 用掉 **23.9%**；最慢三道 `sema` / 压缩族 / `scan`），`run.sh` **PASS=241 FAIL=0 / SKIPPED=33 / SCOPE=274, rc=0**；两遍同日、同前一次全绿（run.sh 两遍数字逐字相同）。
+- **CI 入口实跑（`tests/ci.sh --fast`）**：在最终树上执行 → rc=0、`RESULT: PASS`（build + 静态扫描 **files=230 clean=230 total_errors=0** + 引导器健壮性 **PASS=6 FAIL=0 SKIP=1**，ASan 档因 `make clean` 清掉 `bin/bscc-asan` 而 SKIP，已重建恢复）。
 
 
