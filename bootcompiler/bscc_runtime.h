@@ -503,6 +503,22 @@ static inline I64 hub_time_micros(void) {
     return (I64)ts.tv_sec * 1000000 + (I64)ts.tv_nsec / 1000;
 }
 
+/* 单调时钟（毫秒/微秒）—— **只用于算间隔**。
+ * 上面两个是墙上时间：NTP 校时或手动改表会让它跳（甚至倒退），
+ * 拿它做「两次调用相隔多久」的判断，一次校时就能把 40ms 窗口
+ * 变成几小时或负数。CLOCK_MONOTONIC 不受改表影响。 */
+static inline I64 hub_time_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (I64)ts.tv_sec * 1000 + (I64)ts.tv_nsec / 1000000;
+}
+
+static inline I64 hub_time_mono_micros(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (I64)ts.tv_sec * 1000000 + (I64)ts.tv_nsec / 1000;
+}
+
 /* 休眠指定毫秒数 */
 static inline void hub_sleep_ms(U32 ms) {
 #ifdef _WIN32

@@ -2,8 +2,9 @@
 # ByteStream — 从零构建
 #
 #   make            # 引导编译器 bin/bscc + 自举产物 bin/bshost / bin/bslsp
-#   make test       # 静态扫描 + 金标回归（等价于 tests/scan.sh + tests/run.sh）
+#   make test       # 静态扫描 + 金标回归 + 引导器健壮性（本机实测约 11 分钟）
 #   make gates      # 全部门禁（约 13 分钟，见 tests/all_gates.sh）
+#   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
 #   make clean
 #
 # 依赖（Debian/Ubuntu）：
@@ -41,7 +42,7 @@ BSCLIENTGUI := bin/bsclientgui
 COMPILER_SRC := bootcompiler/compiler.c
 BS_SOURCES   := $(shell find core.bs L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app -name '*.bs' 2>/dev/null)
 
-.PHONY: all bootstrap bshost bslsp bsagent bsclientgui asan test gates clean
+.PHONY: all bootstrap bshost bslsp bsagent bsclientgui asan test gates hooks clean
 
 all: $(BSCC) bootstrap
 
@@ -84,12 +85,23 @@ bslsp:  $(BSLSP)
 bsagent: $(BSAGENT)
 bsclientgui: $(BSCLIENTGUI)
 
+# 健壮性回归放在最后：它只花几秒，但前面的 scan/run 挂了就没必要再跑；
+# 反过来它抓的是「编译器崩了」——那类问题 scan 与金标都可能报成普通 FAIL。
 test: $(BSHOST)
 	bash tests/scan.sh
 	bash tests/run.sh
+	bash tests/compiler_robustness.sh
 
 gates: $(BSHOST)
 	bash tests/all_gates.sh
+
+# 没有 CI 的替代品：把最便宜的两道门禁挂到推送前。它拦不住所有回归，
+# 但能拦住「推上去的编译器连 5000 层括号都扛不住」这种。
+# 跳过一次用 `git push --no-verify`；跳过全部用 `git config --unset core.hooksPath`。
+hooks:
+	git config core.hooksPath .githooks
+	@echo "已启用 .githooks：push 前跑 scan + compiler_robustness（约 45 秒）"
+	@echo "完整回归用 BSHUBIT_HOOK_FULL=1 git push；临时跳过用 git push --no-verify"
 
 clean:
 	rm -f $(BSCC) $(BSHOST) $(BSLSP) $(BSAGENT) $(BSCLIENTGUI) bin/bscc-asan

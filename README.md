@@ -583,12 +583,14 @@ bash tests/l123_consumers.sh           # L1–L3 消费者：新加一个上层�
 bash tests/runtime_sync.sh             # `bootcompiler/runtime.bs` ↔ `bscc_runtime.h` 一一对应核对（extern 声明与 C 实现两侧不许单边增长，§207）
 bash tests/inject_base_sync.sh         # 反向注入基线同步：每个 `tests/tools/inject_*.py` 的 `tests/data/*_inject_base.bs` 必须与被测源逐字节相同
 bash tests/utf8_out.sh                 # 金标输出必须是合法 UTF-8（半个汉字的坏字节会让 diff 读出「改了字」而不是「改了数」，§242）
+bash tests/compiler_robustness.sh      # 引导器崩溃回归：5000 层括号 / 400 层块 / 漏写源文件 / 120 字段 view / 2 MB 栈带 import —— 判据是「非信号退出 + 含诊断关键字」（约 5 秒，已进 `make test` 与 pre-push）
 bash tests/compression_gates.sh        # 压缩族五道金标案逐道跑，并把「到底跑了几道」也当判据（少于五道即红，§277）
 bash tests/memory_wired.sh             # 记忆通道「有读取方」：`L6-app/agent/memory/store.bs` 不许只剩它自己的测试当唯一引用者
 bash tests/no_line_continuation.sh     # 全树机检「表达式不能跨行」：踩中时诊断空泛指不出位置，只能靠二分截文件（§97）
 bash tests/diag_utf8.sh                # 编译器**自己的诊断输出**必须能按 UTF-8 严格解码（8 份临时夹具、两侧各判；§294，已进默认集第 16 道，§294 单跑 0.662 秒 / 2026-11-04 最终树单跑 0.575 秒）
 bash tests/diag_bytesync.sh            # 同一份坏输入两侧诊断**逐字节相同**：★它是全仓**第一个**判「两侧诊断文本逐字节相同」的东西（`lexer_cross` 比 token 流、`parser_cross` 比 IR、`sema_cross` 历史上对语法/词法级差异**计数不判红**）—— 2026-11-03 一立就红 3 档（含一份**纯 ASCII** 的 `$ $ $` ⇒ 病因不是编码而是顺序），按「红着的门不进必跑集」留在集外（§294）；★★2026-11-04 收口后进默认集**第 17 道**、实测 8/8 绿（契约 = 按 (行, 列, 消息逐字节) 的规范序，排序落在诊断表完整的那一点而非打印函数；同轮撤掉 `sema_cross` 那条豁免），单跑 0.418 秒（§295）
 bash tests/diag_utf8_cases.sh          # 上面两道**共用**的夹具单（被 source，不单独跑；夹具只有一份，改一处两侧同时生效）
+make hooks                             # 启用 `.githooks/pre-push`：推送前跑 scan + compiler_robustness（约 45 秒）；`BSHUBIT_HOOK_FULL=1 git push` 加跑 `run.sh`
 bash tests/all_gates.sh                # 一键门禁：上面十七道自判红绿的依次跑完 + 总红绿（2026-10-14 新增；2026-10-26 起含 utf8_out，2026-10-30 起含压缩族门禁，2026-10-31 起含 `name_uniq`，2026-11-02 起含 `bscc_ident`（§286），2026-11-03 起含 `agent_llm_wired_stdio`（§289）、同日再含 `no_line_continuation`（§291）与 `diag_utf8`（§294），2026-11-04 起含 `diag_bytesync`（§295）⇒ **默认集十七道**（同日读数链：十三道 13/13 → 十四道 14/14 → 十五道 15/15 → 十六道 16/16 → 十七道见本行顶格那格；★它自己带一道「头部清单 ↔ GATES 数组」自检，本轮实测 清单 17 / 数组 17）；整轮耗时见顶格「一键门禁」那一行，其中 compression_gates 一道约 2 分）
 bash tests/bench.sh                    # 三档基准（write / change / review；--live 才打真端点）
 python3 tests/bshost_serve_cross.py bin/bshost # 长驻 --serve: 帧/JSON 合法性 + 诊断逐条对 bscc + jit 折叠常量 + RSS 收敛
