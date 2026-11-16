@@ -21826,3 +21826,13 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - **推送**：`git push https://h3bing:<令牌>@gitee.com/h3bing/bshubit.git master`。★令牌**不写进** `.git/config`（push 后 `git remote -v` 仍为空）；远端 `master` 在合并提交上是**快进**（远端三提交已含在本地历史里）。★远端另有一个**未合并**的 `refs/pull/1/*`（`3905df4`「Update README.md」，把这份长 README 换成简版），**本轮不并它** —— 它是提案、不是 `master` 的一部分。
 - **未做（如实列）**：① 未启用 `make hooks`（push 不会触发 pre-push；已单独跑过 `scan` + `compiler_robustness`，均绿）；② 未跑 `all_gates --full`（三道全语料差分，外推约 7 小时，账本 `T-TOOL-FULLRUN` 盯着）；③ `bin/bscc-asan` 未建（`make asan` 留待）；④ README「代码规模」「离线门禁」等按日期标注的历史行未逐行重算（合并不改 `.bs` 库源码行数，只改 `compiler.c`/`bscc_runtime.h`，已重算的那两行见上）。
 
+## §321 与 Gitee 远端（h3bing/bshubit）第二次合并 + CI 自动化落地：★本地在 `2e3e19e`（`make test` 已接 ASan 健壮性档）之上，远端又推进两笔（`65b0c39` 修 `tls_net_con` 临时目录竞态；`26f9ead` 补 CI 自动化 P0），本次把后者并上。2026-11-16
+
+- **背景**：上次合并收口于 `5e84117`（§320），本地又补 `2e3e19e`（`make test` 接入 ASan 健壮性档）。远端随后新增两笔，本地与远端**同时在交错前进**——故第二次合并前 `git push` 被拒为非 fast-forward（远端已到 `26f9ead`，本地只到 `2e3e19e`）—— 即**本地与远端同时在交错前进**。
+- **远端新笔 1（`65b0c39`）**：`tests/cases/tls_net_con.bs` +4 —— `ifsetup()` 里 `serve()` 启动的 s_server 用 `> srv.log` 重定向，而目录原本要等 `pki_gen.py --pem-out` 才 makedirs，二者竞态 → 用例红。改为 ifsetup 开头显式 `hub_mkdir(dir, 493)` 钉死顺序（测试脚手架顺序缺陷，非库实现缺陷）。复验 `PASS=1`。
+- **远端新笔 2（`26f9ead`）**：补 CI 自动化（P0）：`.workflow/MasterPipeline.yml`（push/PR 到 master 快档 ≈1 分钟）、`.workflow/FullPipeline.yml`（每天 03:00 全量）、`tests/ci.sh`（判定逻辑收一处：三档 `--fast`/`--full`/`--gates`，红就停、不吞输出、缺依赖当场点名）、`Makefile make ci`（`CI_MODE` 切全量）、`.gitignore` 加 `/core`、`core.[0-9]*`、`*.core`、`.githooks/pre-push` 注释改为「本机兜底层」、EVALUATION/README/REVIEW_bshubit 同步 P0。验证（实测）：快档全绿 40.6 秒（五产物齐备）；失败路径（注入不存在函数 → `scan.sh` 报 `total_errors=4` → `ci.sh` 退出 1 停在 scan 步）；全量回归 SCOPE=271（PASS 238 + FAIL 0 + SKIPPED 33）rc=0；两个 yml 经 YAML 解析校验。
+- **合并结果**：`git merge --no-edit refs/remotes/gitee/master` 于 `2e3e19e` 之上**自动无冲突**合并；Makefile 两侧改动共存（ASan 测试档行 + `ci:` 入口）。
+- **未做**：CI（`.workflow`）尚未被真实触发一次；`make test` 现含 ASan 档（`BSCC=bin/bscc-asan bash tests/compiler_robustness.sh`）。
+- **合并后最终复跑读数**：在 `2e3e19e` + `26f9ead` 并上后的最终树上重跑——`all_gates` **19/19 PASS**（实测合计 **848.962s**，预算 3540s 用掉 **23.9%**；最慢三道 `sema` / 压缩族 / `scan`），`run.sh` **PASS=241 FAIL=0 / SKIPPED=33 / SCOPE=274, rc=0**；两遍同日、同前一次全绿（run.sh 两遍数字逐字相同）。
+
+
