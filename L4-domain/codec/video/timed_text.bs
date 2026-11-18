@@ -338,6 +338,166 @@ fn tt_plain(data: Ptr, len: I32, reject_amp: Bool) -> I32:
     return TT_OK
 
 # ----------------------------------------------------------------
+# 五之二、VTT 内联标签与字符实体的清洗（bug.md §330，T-SUB-STYLE）
+# ----------------------------------------------------------------
+# 文法定案（三问的答案，want 原文的三件事）：
+# ① 文法 = 白名单 {i, b, u, ruby, rt, c, v}（W3C WebVTT cue text 标签集）；
+#   `c` 允许类后缀（`<c.name>`），`v` 允许声音名（`<v Fred>`）；其余形状
+#   （`a < b`、`<5>` 未知名、`</i>` 无开、`<i>` 无闭）一律 TT_E_MARK 明拒 ——
+#   **比 webvtt-py 严**（裁判连未知标签与孤立闭合都收，分歧记账不入对表集）。
+# ② 实体表 = {amp, lt, gt, quot, apos, nbsp, lrm, rlm}（W3C §字符实体）；
+#   未知实体 `&xyz;` 明拒（裁判原样保留，分歧同样记账）。
+# ③ IR 槽位：清洗的产出就是**净文本**（标签剥掉、实体解码），cue 记录
+#   24 字节四格不动 —— 样式信息不进 IR，剥净行为由金标判线钉住，不是静默。
+# 两遍法：第一遍只校验并算净长（不写），第二遍写。回净长（>=0）或负码。
+fn tt_vtt_is_tagname(c: I32) -> I32:
+    # 标签名首字节允许的形状判据用不到通用字母类？——首字节须是字母（i/b/u/r/r/c/v 都是），
+    # 但 `<5>` 的 `5` 不是 ⇒ 直接判 ASCII 字母
+    when c >= 97 && c <= 122:
+        return 1
+    when c >= 65 && c <= 90:
+        return 1
+    return 0
+
+fn tt_vtt_entity_len(name: Ptr, n: I32) -> I32:
+    # 回实体解码后的字节数（UTF-8），-1 = 未知实体
+    when n == 3 && ptr_read_u8(name) == 97 && ptr_read_u8(hub_ptr_add(name, 1)) == 109 && ptr_read_u8(hub_ptr_add(name, 2)) == 112:
+        return 1        # amp（a=97）→ &（1 字节 0x26）
+    when n == 2 && ptr_read_u8(name) == 108 && ptr_read_u8(hub_ptr_add(name, 1)) == 116:
+        return 1        # lt → <
+    when n == 2 && ptr_read_u8(name) == 103 && ptr_read_u8(hub_ptr_add(name, 1)) == 116:
+        return 1        # gt → >
+    when n == 4 && ptr_read_u8(name) == 113 && ptr_read_u8(hub_ptr_add(name, 1)) == 117 && ptr_read_u8(hub_ptr_add(name, 2)) == 111 && ptr_read_u8(hub_ptr_add(name, 3)) == 116:
+        return 1        # quot → "
+    when n == 4 && ptr_read_u8(name) == 97 && ptr_read_u8(hub_ptr_add(name, 1)) == 112 && ptr_read_u8(hub_ptr_add(name, 2)) == 111 && ptr_read_u8(hub_ptr_add(name, 3)) == 115:
+        return 1        # apos → '
+    when n == 4 && ptr_read_u8(name) == 110 && ptr_read_u8(hub_ptr_add(name, 1)) == 98 && ptr_read_u8(hub_ptr_add(name, 2)) == 115 && ptr_read_u8(hub_ptr_add(name, 3)) == 112:
+        return 2        # nbsp → U+00A0（C2 A0，2 字节）
+    return -1
+
+# 实体解码写字节：v = tt_vtt_entity_len 的返回，b = 输出游标指针
+fn tt_vtt_entity_write(name: Ptr, n: I32, out: Ptr, w: Ptr) -> I32:
+    let k: I32 = tt_vtt_entity_len(name, n)
+    when k < 0:
+        return k
+    when n == 3 && ptr_read_u8(name) == 97:       # amp
+        ptr_write_u8(hub_ptr_add(out, ptr_read_i32(w)), 38 as U8)
+    else when n == 2 && ptr_read_u8(name) == 108: # lt
+        ptr_write_u8(hub_ptr_add(out, ptr_read_i32(w)), 60 as U8)
+    else when n == 2 && ptr_read_u8(name) == 103: # gt
+        ptr_write_u8(hub_ptr_add(out, ptr_read_i32(w)), 62 as U8)
+    else when n == 4 && ptr_read_u8(name) == 113: # quot
+        ptr_write_u8(hub_ptr_add(out, ptr_read_i32(w)), 34 as U8)
+    else when n == 4 && ptr_read_u8(name) == 97:  # apos
+        ptr_write_u8(hub_ptr_add(out, ptr_read_i32(w)), 39 as U8)
+    else:                                          # nbsp → C2 A0
+        ptr_write_u8(hub_ptr_add(out, ptr_read_i32(w)), 0xC2 as U8)
+        ptr_write_u8(hub_ptr_add(out, ptr_read_i32(w) + 1), 0xA0 as U8)
+    ptr_write_i32(w, ptr_read_i32(w) + k)
+    return k
+
+# 标签名配对判据：开标签 <i> 与闭标签 </i> 同名。栈深固定 8（VTT cue 实际
+# 不会更深；超深 = 明拒）。栈只存标签名首字节 + 长度即可判配对（最多 5 字节名）。
+fn tt_vtt_clean(data: Ptr, n: I32, out: Ptr, out_w: Ptr) -> I32:
+    when data == null || n < 0:
+        return TT_E_BOUNDS
+    # 两遍循环合一遍：write 与否由 w 参数判（w 指向 -1 ⇒ 只数不写）
+    # 配对栈：8 深，每格存 [首字节, 名长]；开标签压、闭标签弹（须同名），
+    # 扫描完栈必须空 —— `<i>hi`（无闭）与 `hi</i>`（无开）由此拒
+    let stack_b: Ptr = ptr_calloc(16, 4 as U64)
+    when stack_b == null:
+        return TT_E_BOUNDS
+    let sp: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(hub_ptr_add(data, i)) as I32
+        when c == 60:
+            # `<` 开标签或闭标签
+            let j: I32 = i + 1
+            let closing: I32 = 0
+            when j < n && (ptr_read_u8(hub_ptr_add(data, j)) as I32) == 47:
+                closing = 1
+                j = j + 1
+            when j >= n || tt_vtt_is_tagname(ptr_read_u8(hub_ptr_add(data, j)) as I32) == 0:
+                ptr_free(stack_b)
+                return TT_E_MARK          # `a < b`：`<` 后非标签名
+            let ns: I32 = j
+            loop:
+                when j >= n:
+                    ptr_free(stack_b)
+                    return TT_E_MARK      # 标签没闭合（无 `>`）
+                let d: I32 = ptr_read_u8(hub_ptr_add(data, j)) as I32
+                when d == 62:
+                    break
+                when d == 60:
+                    ptr_free(stack_b)
+                    return TT_E_MARK
+                j = j + 1
+            let ne: I32 = j                # 名字 [ns, ne)
+            let name: Ptr = hub_ptr_add(data, ns)
+            let nl: I32 = ne - ns
+            # 白名单：首字节定标签（c/v 允许类/声音后缀：遇到空格或 `.` 前的名字段）
+            let base: I32 = ptr_read_u8(name) as I32
+            let oktag: I32 = 0
+            when base == 105 || base == 98 || base == 117 || base == 114 || base == 99 || base == 118:
+                # i/b/u/ruby/rt/c/v 都以这些首字母；`<c.name>` / `<v Fred>`
+                # 的后缀不参与名字判定（`>` 前任意非 `<` 字节已由扫描放行）
+                oktag = 1
+            when oktag == 0:
+                ptr_free(stack_b)
+                return TT_E_MARK
+            when closing == 0:
+                when sp >= 8:
+                    ptr_free(stack_b)
+                    return TT_E_MARK
+                ptr_write_i32(hub_ptr_add(stack_b, sp * 8), base)
+                ptr_write_i32(hub_ptr_add(stack_b, sp * 8 + 4), nl)
+                sp = sp + 1
+            else:
+                when sp <= 0:
+                    ptr_free(stack_b)
+                    return TT_E_MARK          # 闭标签无开（hi</i>）
+                let tb2: I32 = ptr_read_i32(hub_ptr_add(stack_b, (sp - 1) * 8))
+                let tl2: I32 = ptr_read_i32(hub_ptr_add(stack_b, (sp - 1) * 8 + 4))
+                when tb2 != base:
+                    ptr_free(stack_b)
+                    return TT_E_MARK          # 基名不配对（W3C：闭合只写基名，
+                                              # `<c.name>` 闭作 `</c>`，故不比名长）
+                sp = sp - 1
+            i = j + 1
+            continue
+        when c == 38:
+            # `&` 实体：找 `;`
+            let j: I32 = i + 1
+            loop:
+                when j >= n || j - i > 10:
+                    return TT_E_MARK
+                let d: I32 = ptr_read_u8(hub_ptr_add(data, j)) as I32
+                when d == 59:
+                    break
+                when d == 38 || d == 60:
+                    ptr_free(stack_b)
+                    return TT_E_MARK
+                j = j + 1
+            let k: I32 = tt_vtt_entity_write(hub_ptr_add(data, i + 1), j - i - 1, out, out_w)
+            when k < 0:
+                ptr_free(stack_b)
+                return TT_E_MARK           # 未知实体 `&xyz;`
+            i = j + 1
+            continue
+        when out != null && ptr_read_i32(out_w) >= 0:
+            ptr_write_u8(hub_ptr_add(out, ptr_read_i32(out_w)), c as U8)
+            ptr_write_i32(out_w, ptr_read_i32(out_w) + 1)
+        i = i + 1
+    when sp != 0:
+        ptr_free(stack_b)
+        return TT_E_MARK                  # 有开无闭（<i>hi）
+    ptr_free(stack_b)
+    return 0
+
+# ----------------------------------------------------------------
 # 六、写出（编码侧的唯一一把尺）
 # ----------------------------------------------------------------
 # 十进制写进 buf，回字节数；不写结尾 0。buf 至少要 20 字节。

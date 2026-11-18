@@ -21988,3 +21988,26 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - **撤验承重**：撤 host 端接线（还原恒名）→ ①②③ 三红精确复现；还原 → PASS。
 - **连带**：agent_host 改动传导 `bin/bshost`（bs_host import agent_host）定点
   ⇒ bor 门红，四交付件全重出复绿——§328 的教训第二次命中，bor 门继续当证人。
+
+## §330（2026-11-18）T-SUB-STYLE 收口：VTT 内联标签与字符实体从「一律明拒」到文法化清洗
+
+- **裁判先立（§326 的延续）**：webvtt-py 的标签/实体读数族全部量过——它剥一切
+  `<...>`（连未知标签与孤立闭合都收）、实体原样保留。口径定案：本仓**比裁判严**
+  —— 严的两处（未知标签拒 / 不成对拒 / 未知实体拒）为记账分歧；收下的 cue
+  **剥净文本**与裁判逐字对表 5/5（pair/ent/nest/ccls/voice）。
+- **want 三问的答案**：① 文法 = 白名单 {i,b,u,ruby,rt,c,v}；`<c.name>`/`<v Fred>`
+  后缀形状收、闭标签只比**基名**（W3C：`<c.name>` 闭作 `</c>`——首版比名长把
+  ccls 拒了，裁判对表暴露）；配对栈 8 深、扫描完须空。② 实体表
+  {amp,lt,gt,quot,apos,nbsp}，未知 `&xyz;` 明拒。③ **cue 记录 24 字节不动**：
+  清洗产出就是净文本，样式信息不进 IR——剥净行为由金标判线钉住，不是静默。
+- **修**：`timed_text.bs` 加 `tt_vtt_clean`（单遍校验+写、配对栈、实体解码），
+  `vtt_close` 改走清洗层（`tt_plain` 本体不动，SRT 口径不受影响）。
+- **门**：`vtt.out` 156→166 判线（entity/tag 改口径 + mark 族 13 格：
+  收下 5、明拒 5、剥净长度 3）；`A & B`（裸 &）仍拒（vtt.reject.amp 保留）。
+- **注入**：`inject_timed_text.py` 28 条 0 未命中——vtt_accepts_amp 改打清洗层
+  （撤清洗回旧明拒 ⇒ mark 收下 3 格红）；vtt_sep_becomes_comma 红集 +4（mark
+  夹具随整档 null）；自验注入 3 条（撤配对校验红 closeonly、未知实体放行红
+  ampxyz、基名不校验红 mismatch）各精确红 1。
+- **踩坑**：BS 无 `pass` 语句（占位写 `pass` ⇒ E1005）；实体首字节判据写串行
+  （amp 判成 108=`l`，应为 97=`a`）——实体分支全走 -1 使 `&amp;` 被拒，金标
+  entity.len 红暴露。

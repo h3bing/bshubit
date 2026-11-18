@@ -340,6 +340,10 @@ INJECTIONS = [
      "const VTT_SEP: I32 = 46         # '.' —— 本层的毫秒分隔符，只有这一个",
      "const VTT_SEP: I32 = 44         # '.' —— 本层的毫秒分隔符，只有这一个",
      [
+      'vtt.mark.entity.ok',
+      'vtt.mark.tag.ok',
+      'vtt.mark.ccls.ok',
+      'vtt.units',
       'vtt.cr',
       'vtt.good.c0',
       'vtt.good.c1',
@@ -438,10 +442,12 @@ INJECTIONS = [
      ['vtt.hdr.kindtight'], SRC2),
 
     # ㉗ VTT 不再拒 `&`：字符实体原文进本体
+    # §330 后 vtt_close 走 tt_vtt_clean（不再直接 tt_plain）；注入：清洗层
+    # 整个撤掉（回退旧明拒）⇒ mark.* 收下格全红
     ('vtt_accepts_amp',
-     "    when tt_plain(scratch, tb, true) != TT_OK:",
-     "    when tt_plain(scratch, tb, false) != TT_OK:",
-     ['vtt.reject.amp', 'vtt.reject.entity'], SRC2),
+     "    let rc: I32 = tt_vtt_clean(scratch, tb, clean, w)",
+     "    let rc: I32 = tt_plain(scratch, tb, true)",
+     ['vtt.mark.entity.ok', 'vtt.mark.tag.ok', 'vtt.mark.ccls.ok'], SRC2),
 ]
 
 PAIRS = [(SRC, BASE), (SRC2, BASE2), (SRC3, BASE3), (GATE, GBASE), (GATE2, GBASE2)]
