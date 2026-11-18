@@ -21926,3 +21926,27 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   （序号、BOM、CRLF、无尾换行、NOTE/STYLE/REGION/X-TIMESTAMP-MAP/短时戳/
   元数据行、`A & B`）与两家主流解析器一致——之前 150/156 格里手推的
   真值方向是对的。
+
+## §327（2026-11-18）T-NET-05 收口：HTTP/2 帧层从 0 门禁到 44 判线，顺带修 GOAWAY 语义错位
+
+- **账本处置**：原记「缺流优先级调度」——查证 **RFC 9113 已把流优先级从规范
+  移除**（httpwg/http2-spec#795 merged，RFC 9218 另立优先级提示），PRIORITY
+  帧降为「收到忽略即可」⇒ 不实现优先级调度是**决策**不是欠账，账本改写为已收口。
+  帧层真正的缺口是：561 行**零门禁**（全仓只有 HPACK 有案）。
+- **新门禁 `http2_frames`（44 判线 + all_gates 第 26 道，上限 60 秒）**：
+  ① parse_frame 六种帧 9 字节头门禁**手算**逐字段（3B 大端长 + type + flags +
+    4B sid & 0x7FFFFFFF）；② 长度边界三臂（<9 拒 / 声明越实拒 / length=0 ⇒
+    payload=null）；③ CONTINUATION 重组（两段 feed、END_HEADERS 落位、take
+    合并逐字节、换流号 -2）；④ 回环真套接字往返（先例 = tls_record）：cli 发
+    手算 SETTINGS → handle_frame → 对端收 Settings ACK（type=0x4 flags=0x1）；
+  ⑤ PRIORITY 帧忽略且连接存活（弃用决策钉格）；⑥ GOAWAY 处理。
+- **修出一处真 bug**：GOAWAY 的 Last-Stream-ID 此前读**帧头 stream_id**（恒 0），
+  RFC 9113 §6.8 规定它在**载荷**前 4 字节大端——改从载荷读
+  （门禁 `h2.goaway.lastrec` 钉格：手算 last=7，修复前读出 0）。
+- **反向注入 `tests/tools/inject_http2.py` 3/3 承重**（红集 set vs set）：
+  goaway_last_from_hdr / cont_xstream_allowed / parse_overclaim_ok 各精确红 1 格。
+  坑两条：BS 无 `False` 字面量（注入写成 `when False` ⇒ 编译失败不是语义破坏，
+  改 `return 0` 形）；门禁的换流判线踩的是 **cont_stream=-1（上轮已完成）分支**，
+  注入必须打中真正被执行的那条判定（改写 stream_id 的注入等价没破坏）。
+- **门禁收尾形状**：聚合器要求 `RESULT: PASS` 行（gatebite §313 的回声）——
+  初版只印 `http2_frames_gate: PASS` 被聚合器判 FAIL（rc=0 也不行）。
