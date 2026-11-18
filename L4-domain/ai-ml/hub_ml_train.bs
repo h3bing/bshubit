@@ -1,0 +1,398 @@
+# ================================================================
+# @title: HubMlTrain — 训练与微调
+# @layer: L4-domain/ai-ml
+# @category: ai-ml
+# @description: 稠密/稀疏模型的训练与微调：优化器（SGD/Adam）、梯度应用、损失与简单反向辅助、训练上下文与循环控制
+# @related: core.bs, L4-domain/ai-ml/hub_tensor.bs, L4-domain/ai-ml/hub_tensor_ops.bs, L4-domain/ai-ml/hub_ml_model.bs
+# @ai_keywords: hub, train, training, finetune, 微调, 训练, optimizer, SGD, Adam, L4
+# @usage: ctx = hub_train_ctx_create(model, HUB_OPT_SGD, 0.01f); hub_train_step_mse(...)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_tensor_ops.bs"
+import "L4-domain/ai-ml/hub_sparse_tensor.bs"
+import "L4-domain/ai-ml/hub_ml_model.bs"
+
+extern fn hub_sqrt(x: F64) -> F64
+
+# 优化器类型
+const HUB_OPT_SGD = 0
+const HUB_OPT_ADAM = 1
+
+view HubOptimizer:
+    header: HubHeader @ 0      # HUB_OPTIMIZER
+    kind: U8 @ 32
+    reserved: U8 @ 33
+    reserved2: U16 @ 34
+    lr: F32 @ 36               # 学习率
+    beta1: F32 @ 40            # Adam
+    beta2: F32 @ 44            # Adam
+    eps: F32 @ 48              # Adam
+    weight_decay: F32 @ 52     # L2
+    step: U32 @ 56
+    # Adam 状态按参数槽存储：m/v 指针数组（与模型参数对齐），由训练上下文管理
+    m_state: Ptr @ 64          # Ptr 数组，长度=模型参数数
+    v_state: Ptr @ 72          # Ptr 数组
+    n_slots: I32 @ 80
+
+const HUB_OPTIMIZER_SIZE = 88
+
+view HubTrainCtx:
+    header: HubHeader @ 0      # HUB_TRAIN_CTX
+    mode: U8 @ 32              # 0=train, 1=finetune
+    reserved: U8 @ 33
+    reserved2: U16 @ 34
+    epoch: I32 @ 36
+    max_epochs: I32 @ 40
+    batch_size: I32 @ 44
+    log_every: I32 @ 48
+    last_loss: F32 @ 52
+    best_loss: F32 @ 56
+    model: Ptr @ 64            # HubMlModel 指针
+    optimizer: HubOptimizer @ 72
+
+const HUB_TRAIN_CTX_SIZE = 160
+
+# ----------------------------------------------------------------
+# 优化器
+# ----------------------------------------------------------------
+
+fn hub_optimizer_create(kind: U8, lr: F32, n_params: I32) -> HubOptimizer:
+    let o: HubOptimizer
+    o.header = hub_header_create(HUB_OPTIMIZER, HUB_OPTIMIZER_SIZE as U32)
+    o.kind = kind
+    o.reserved = 0 as U8
+    o.reserved2 = 0 as U16
+    o.lr = lr
+    o.beta1 = 0.9 as F32
+    o.beta2 = 0.999 as F32
+    o.eps = 0.00000001 as F32
+    o.weight_decay = 0.0 as F32
+    o.step = 0 as U32
+    o.n_slots = n_params
+    when n_params > 0:
+        o.m_state = ptr_calloc(n_params as U64, 8 as U64)
+        o.v_state = ptr_calloc(n_params as U64, 8 as U64)
+    else:
+        o.m_state = 0 as Ptr
+        o.v_state = 0 as Ptr
+    return o
+
+fn hub_optimizer_free(o: HubOptimizer):
+    # 释放 Adam 状态张量
+    let i: I32 = 0
+    loop:
+        when i >= o.n_slots:
+            break
+        when o.m_state != 0:
+            let mp: Ptr = *(ptr_add(o.m_state, i * 8) as *Ptr)
+            when mp != 0:
+                let t: HubTensor = *(mp as *HubTensor)
+                hub_tensor_free(t)
+                ptr_free(mp)
+        when o.v_state != 0:
+            let vp: Ptr = *(ptr_add(o.v_state, i * 8) as *Ptr)
+            when vp != 0:
+                let t2: HubTensor = *(vp as *HubTensor)
+                hub_tensor_free(t2)
+                ptr_free(vp)
+        i = i + 1
+    when o.m_state != 0:
+        ptr_free(o.m_state)
+    when o.v_state != 0:
+        ptr_free(o.v_state)
+
+fn hub_optimizer_ensure_adam_slot(o: Ptr, idx: I32, like: HubTensor):
+    let ov: HubOptimizer = *(o as *HubOptimizer)
+    when ov.kind != HUB_OPT_ADAM as U8:
+        return
+    when idx < 0 || idx >= ov.n_slots:
+        return
+    let mp: Ptr = *(ptr_add(ov.m_state, idx * 8) as *Ptr)
+    when mp == 0:
+        let mt: HubTensor = hub_tensor_create(like.dims.data, like.rank as I32, like.dtype)
+        hub_tensor_zero(mt)
+        let mpp: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+        *(mpp as *HubTensor) = mt
+        *(ptr_add(ov.m_state, idx * 8) as *Ptr) = mpp
+    let vp: Ptr = *(ptr_add(ov.v_state, idx * 8) as *Ptr)
+    when vp == 0:
+        let vt: HubTensor = hub_tensor_create(like.dims.data, like.rank as I32, like.dtype)
+        hub_tensor_zero(vt)
+        let vpp: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+        *(vpp as *HubTensor) = vt
+        *(ptr_add(ov.v_state, idx * 8) as *Ptr) = vpp
+
+# SGD: param = param - lr * grad  (可选 weight_decay)
+fn hub_optimizer_sgd_step(o: HubOptimizer, param: HubTensor, grad: HubTensor):
+    when param.elems != grad.elems:
+        return
+    let n: I32 = param.elems as I32
+    let lr: F32 = o.lr
+    let wd: F32 = o.weight_decay
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pp: Ptr = ptr_add(param.data.data, i * 4)
+        let gp: Ptr = ptr_add(grad.data.data, i * 4)
+        let pv: F32 = *(pp as *F32)
+        let gv: F32 = *(gp as *F32)
+        when wd != 0.0 as F32:
+            gv = gv + wd * pv
+        *(pp as *F32) = pv - lr * gv
+        i = i + 1
+
+# Adam step for one parameter tensor (m,v 为对应状态张量)
+fn hub_optimizer_adam_step(o: Ptr, param: HubTensor, grad: HubTensor, idx: I32):
+    let ov: HubOptimizer = *(o as *HubOptimizer)
+    when param.elems != grad.elems:
+        return
+    hub_optimizer_ensure_adam_slot(o, idx, param)
+    ov = *(o as *HubOptimizer)
+    let mp: Ptr = *(ptr_add(ov.m_state, idx * 8) as *Ptr)
+    let vp: Ptr = *(ptr_add(ov.v_state, idx * 8) as *Ptr)
+    when mp == 0 || vp == 0:
+        return
+    let m: HubTensor = *(mp as *HubTensor)
+    let v: HubTensor = *(vp as *HubTensor)
+    ov.step = ov.step + 1 as U32
+    let tstep: F32 = ov.step as F32
+    let b1: F32 = ov.beta1
+    let b2: F32 = ov.beta2
+    let eps: F32 = ov.eps
+    let lr: F32 = ov.lr
+    # bias correction factors
+    let bc1: F64 = 1.0 - hub_exp(hub_log(b1 as F64) * (tstep as F64))
+    let bc2: F64 = 1.0 - hub_exp(hub_log(b2 as F64) * (tstep as F64))
+    when bc1 < 0.0000001:
+        bc1 = 0.0000001
+    when bc2 < 0.0000001:
+        bc2 = 0.0000001
+    let n: I32 = param.elems as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let g: F32 = *(ptr_add(grad.data.data, i * 4) as *F32)
+        let pm: Ptr = ptr_add(m.data.data, i * 4)
+        let pv2: Ptr = ptr_add(v.data.data, i * 4)
+        let mv: F32 = *(pm as *F32) * b1 + g * (1.0 as F32 - b1)
+        let vv: F32 = *(pv2 as *F32) * b2 + g * g * (1.0 as F32 - b2)
+        *(pm as *F32) = mv
+        *(pv2 as *F32) = vv
+        let mhat: F64 = (mv as F64) / bc1
+        let vhat: F64 = (vv as F64) / bc2
+        let denom: F64 = hub_sqrt(vhat) + (eps as F64)
+        let pp: Ptr = ptr_add(param.data.data, i * 4)
+        *(pp as *F32) = *(pp as *F32) - (lr as F64 * mhat / denom) as F32
+        i = i + 1
+    *(mp as *HubTensor) = m
+    *(vp as *HubTensor) = v
+    *(o as *HubOptimizer) = ov
+
+# 对模型中所有可训练稠密参数应用梯度（grads 数组与参数同序，长度 n）
+fn hub_optimizer_step_model(o: Ptr, model: Ptr, grads: Ptr, n: I32):
+    let ov: HubOptimizer = *(o as *HubOptimizer)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ml_model_is_trainable(model, i) == 1:
+            when hub_ml_model_param_kind(model, i) == HUB_ML_PARAM_DENSE as I32:
+                let gp: Ptr = *(ptr_add(grads, i * 8) as *Ptr)
+                let pp: Ptr = hub_ml_model_get_dense_ptr(model, i)
+                when gp != 0 && pp != 0:
+                    let g: HubTensor = *(gp as *HubTensor)
+                    let p: HubTensor = *(pp as *HubTensor)
+                    when ov.kind == HUB_OPT_ADAM as U8:
+                        hub_optimizer_adam_step(o, p, g, i)
+                    else:
+                        hub_optimizer_sgd_step(ov, p, g)
+                    *(pp as *HubTensor) = p
+        i = i + 1
+    *(o as *HubOptimizer) = ov
+
+# ----------------------------------------------------------------
+# 训练上下文
+# ----------------------------------------------------------------
+
+fn hub_train_ctx_create(model: Ptr, opt_kind: U8, lr: F32) -> Ptr:
+    let n: I32 = hub_ml_model_param_count(model)
+    let p: Ptr = ptr_calloc(1 as U64, HUB_TRAIN_CTX_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let c: HubTrainCtx
+    c.header = hub_header_create(HUB_TRAIN_CTX, HUB_TRAIN_CTX_SIZE as U32)
+    c.mode = 0 as U8
+    c.reserved = 0 as U8
+    c.reserved2 = 0 as U16
+    c.epoch = 0
+    c.max_epochs = 1
+    c.batch_size = 1
+    c.log_every = 1
+    c.last_loss = 0.0 as F32
+    c.best_loss = 1000000000.0 as F32
+    c.model = model
+    c.optimizer = hub_optimizer_create(opt_kind, lr, n)
+    *(p as *HubTrainCtx) = c
+    return p
+
+fn hub_finetune_ctx_create(model: Ptr, opt_kind: U8, lr: F32) -> Ptr:
+    let p: Ptr = hub_train_ctx_create(model, opt_kind, lr)
+    when p == 0:
+        return 0 as Ptr
+    let c: HubTrainCtx = *(p as *HubTrainCtx)
+    c.mode = 1 as U8
+    *(p as *HubTrainCtx) = c
+    return p
+
+fn hub_train_ctx_free(p: Ptr):
+    when p == 0:
+        return
+    let c: HubTrainCtx = *(p as *HubTrainCtx)
+    hub_optimizer_free(c.optimizer)
+    ptr_free(p)
+
+fn hub_train_ctx_set_epochs(p: Ptr, epochs: I32):
+    let c: HubTrainCtx = *(p as *HubTrainCtx)
+    c.max_epochs = epochs
+    *(p as *HubTrainCtx) = c
+
+fn hub_train_ctx_set_lr(p: Ptr, lr: F32):
+    let c: HubTrainCtx = *(p as *HubTrainCtx)
+    c.optimizer.lr = lr
+    *(p as *HubTrainCtx) = c
+
+fn hub_train_ctx_model(p: Ptr) -> Ptr:
+    return (*(p as *HubTrainCtx)).model
+
+fn hub_train_ctx_epoch(p: Ptr) -> I32:
+    return (*(p as *HubTrainCtx)).epoch
+
+fn hub_train_ctx_last_loss(p: Ptr) -> F32:
+    return (*(p as *HubTrainCtx)).last_loss
+
+# 冻结/解冻参数（微调用）
+fn hub_train_freeze_param(ctx: Ptr, idx: I32):
+    hub_ml_model_set_trainable((*(ctx as *HubTrainCtx)).model, idx, 0 as U8)
+
+fn hub_train_unfreeze_param(ctx: Ptr, idx: I32):
+    hub_ml_model_set_trainable((*(ctx as *HubTrainCtx)).model, idx, 1 as U8)
+
+fn hub_train_freeze_all(ctx: Ptr):
+    let m: Ptr = (*(ctx as *HubTrainCtx)).model
+    let n: I32 = hub_ml_model_param_count(m)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        hub_ml_model_set_trainable(m, i, 0 as U8)
+        i = i + 1
+
+fn hub_train_unfreeze_all(ctx: Ptr):
+    let m: Ptr = (*(ctx as *HubTrainCtx)).model
+    let n: I32 = hub_ml_model_param_count(m)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        hub_ml_model_set_trainable(m, i, 1 as U8)
+        i = i + 1
+
+# 记录一次 loss 并推进 epoch 计数（由调用方在每个 epoch 后调用）
+fn hub_train_record_epoch(ctx: Ptr, loss: F32):
+    let c: HubTrainCtx = *(ctx as *HubTrainCtx)
+    c.last_loss = loss
+    when loss < c.best_loss:
+        c.best_loss = loss
+    c.epoch = c.epoch + 1
+    *(ctx as *HubTrainCtx) = c
+
+# ----------------------------------------------------------------
+# 简单反向辅助（稠密 MLP 常用）
+# ----------------------------------------------------------------
+
+# dL/dx for y = x*W + b: dx = dy * W^T ; 返回 dx (MxK)
+fn hub_grad_linear_x(dy: HubTensor, w: HubTensor) -> HubTensor:
+    let wt: HubTensor = hub_tensor_transpose2d(w)
+    let dx: HubTensor = hub_tensor_matmul(dy, wt)
+    hub_tensor_free(wt)
+    return dx
+
+# dL/dW: dW = x^T * dy ; 返回 dW (KxN)
+fn hub_grad_linear_w(x: HubTensor, dy: HubTensor) -> HubTensor:
+    let xt: HubTensor = hub_tensor_transpose2d(x)
+    let dw: HubTensor = hub_tensor_matmul(xt, dy)
+    hub_tensor_free(xt)
+    return dw
+
+# dL/db: sum over batch rows of dy -> (N)
+fn hub_grad_linear_b(dy: HubTensor) -> HubTensor:
+    let m: I32 = hub_tensor_dim(dy, 0)
+    let n: I32 = hub_tensor_dim(dy, 1)
+    let db: HubTensor = hub_tensor_create_1d(n, HUB_TENSOR_F32 as U8)
+    hub_tensor_zero(db)
+    let i: I32 = 0
+    loop:
+        when i >= m:
+            break
+        let j: I32 = 0
+        loop:
+            when j >= n:
+                break
+            let p: Ptr = ptr_add(db.data.data, j * 4)
+            let v: F32 = *(ptr_add(dy.data.data, (i * n + j) * 4) as *F32)
+            *(p as *F32) = *(p as *F32) + v
+            j = j + 1
+        i = i + 1
+    db.data.len = db.elems
+    return db
+
+# ReLU backward: dx = dy * (x > 0)
+fn hub_grad_relu(x: HubTensor, dy: HubTensor, dx: HubTensor):
+    let n: I32 = x.elems as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let xv: F32 = *(ptr_add(x.data.data, i * 4) as *F32)
+        let dv: F32 = *(ptr_add(dy.data.data, i * 4) as *F32)
+        when xv > 0.0 as F32:
+            *(ptr_add(dx.data.data, i * 4) as *F32) = dv
+        else:
+            *(ptr_add(dx.data.data, i * 4) as *F32) = 0.0 as F32
+        i = i + 1
+
+# MSE loss gradient w.r.t pred: 2*(pred-target)/N
+fn hub_grad_mse(pred: HubTensor, target: HubTensor, grad: HubTensor):
+    let n: I32 = pred.elems as I32
+    when n <= 0:
+        return
+    let scale: F32 = 2.0 as F32 / (n as F32)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let d: F32 = *(ptr_add(pred.data.data, i * 4) as *F32) - *(ptr_add(target.data.data, i * 4) as *F32)
+        *(ptr_add(grad.data.data, i * 4) as *F32) = d * scale
+        i = i + 1
+
+# Softmax + CrossEntropy (合并) gradient w.r.t logits 输入前的概率 pred: (pred - target)/N
+fn hub_grad_softmax_ce(pred: HubTensor, target: HubTensor, grad: HubTensor):
+    let n: I32 = pred.elems as I32
+    when n <= 0:
+        return
+    let scale: F32 = 1.0 as F32 / (n as F32)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let d: F32 = *(ptr_add(pred.data.data, i * 4) as *F32) - *(ptr_add(target.data.data, i * 4) as *F32)
+        *(ptr_add(grad.data.data, i * 4) as *F32) = d * scale
+        i = i + 1
