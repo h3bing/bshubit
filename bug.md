@@ -21970,3 +21970,21 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   都要重出**（bshost/bslsp/bsagent/bsclientgui），bor 门是这一格的证人。
 - **账本**：T-TOOL-LEXDIAG 改写已收口；受影响门 diag_utf8 / diag_bytesync /
   bor_gate / bshost_fixed_point / scan 255 全绿。
+
+## §329（2026-11-18）T-TOOL-AGENT-ERRMSG 收口：失败帧带上原因文本
+
+- **病**：`session/prompt` 失败帧恒为 `message:"method failed"`——但行层的诊断
+  （「上游返回 HTTP 503：…」「无法连接传输 http 指向的端点…」）早就产出过，
+  且 §二之二 已把诊断抄进 OrchCfg（`orch_err_msg` 取）——缺的只是**从编排层
+  到派发层的那条通道**。
+- **修**：`AgentHost` 加 `last_reason: Ptr @ 216`（SIZE 216→224）：宿主自有分配、
+  截 256、每次派发前清空、读一次即取走；`m_session_prompt` 在 `orch_cfg_free`
+  前把非零 `st` 的 `orch_err_msg` 抄进槽；`host_serve_line` 失败分支的
+  `host_fail_line` message 用它，无诊断退回恒名。不挂内部对象（want 的红线）。
+- **门**：`tests/agent_reason_frame.sh`（all_gates 第 27 道，上限 240s）：
+  ① 死端点 → `message="无法连接传输 http 指向的端点（端口未监听或被防火墙拦）"`；
+  ② mock 回 500 → `message="上游返回 HTTP 500：{…}"`；
+  ③ 两种红文本**互不相同**且都非恒名（want 钉的判据形状）；④ 均在 256 字节内。
+- **撤验承重**：撤 host 端接线（还原恒名）→ ①②③ 三红精确复现；还原 → PASS。
+- **连带**：agent_host 改动传导 `bin/bshost`（bs_host import agent_host）定点
+  ⇒ bor 门红，四交付件全重出复绿——§328 的教训第二次命中，bor 门继续当证人。
