@@ -1,0 +1,212 @@
+# ================================================================
+# @title: reST 行内标记 tokenizer（docutils 规约：*em* **strong** ``lit`` \转义）
+# @layer: L4-domain/codec/document
+# @category: codec
+# @description: 块文本 → 行内标记段流（IR 富文本层前置）。规约对齐 docutils
+#   内联解析（官方真值复核，docutils 0.23 publish_doctree）：
+#     · ``text``  → LITERAL（内部完全不解析，含 * 与 ** 原样保留）
+#     · **text**  → STRONG（优先于 EM；起始需左边界空白/行首，结束需右边界
+#       空白/标点/行尾——右侧紧贴字母/数字则不成标记，如 a*not em* b 全纯文本）
+#     · *text*    → EMPHASIS
+#     · \*        → 转义星号（进纯文本，不启标记）；\` 同理
+#     · 其余 → PLAIN
+#   API（段流三轨，out 区 4×I32 头 + 段数据）：
+#     hub_rst_inline_parse(text, tlen, out, cap) → 段数 / <0
+#       每段 8B：[type u8: T/E/S/L, len u8?] —— 简化：type 1B + text NUL 尾。
+#       out 区追加：t\0 / e...\0 / s...\0 / l...\0；返回段数。
+#     hub_rst_inline_render(out, nsegs, plain, pcap) → 纯文本（剥标记拼接）/ <0
+#     hub_rst_inline_roundtrip：parse→render 应等于「转义还原后的原文」
+#       （\* → *，标记段剥壳）。
+#   金标 = docutils 0.23 真值 9 案逐段对拍（类型序列 + 文本）+ 往返 + 边界明拒
+#   -601 arg / -602 标记未闭合（** 在文末无闭合 → 整串 PLAIN，同 docutils 报
+#   error 但保守按纯文本透传不丢）。
+# @related: core.bs, L1-base/hub_ptr.bs, rst.bs
+# @ai_keywords: rst, restructuredtext, inline, emphasis, strong, literal, docutils
+# @usage: hub_rst_inline_parse(text, tlen, out, cap) / hub_rst_inline_render(out, n, plain, pcap)
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+const RI_ERR_ARG = -601
+
+# 是否"词边界左"（标记起始符允许出现的位置）：行首或前一字符空白
+fn ri_left_ok(t: Ptr, i: I32) -> I32:
+    when i == 0:
+        return 1
+    let c: I32 = ptr_read_u8(ptr_add(t, i - 1)) as I32
+    when c == 32 || c == 9 || c == 10 || c == 40 || c == 91 || c == 123 || c == 45:
+        return 1
+    return 0
+
+# 是否"词边界右"（结束符后必须空白/标点/行尾）
+fn ri_right_ok(t: Ptr, tlen: I32, i: I32) -> I32:
+    when i >= tlen:
+        return 1
+    let c: I32 = ptr_read_u8(ptr_add(t, i)) as I32
+    when c == 32 || c == 9 || c == 10 || c == 44 || c == 46 || c == 59 || c == 58 || c == 41 || c == 93 || c == 125 || c == 33 || c == 63:
+        return 1
+    return 0
+
+# 追加段：type 字符 + 文本（NUL 尾）；返回新 pos / <0
+fn ri_seg(out: Ptr, cap: I32, pos: I32, ty: U8, s: Ptr, slen: I32) -> I32:
+    when pos + 2 + slen >= cap:
+        return RI_ERR_ARG
+    ptr_write_u8(ptr_add(out, pos), ty)
+    let i: I32 = 0
+    loop:
+        when i >= slen: break
+        ptr_write_u8(ptr_add(out, pos + 1 + i), ptr_read_u8(ptr_add(s, i)))
+        i = i + 1
+    ptr_write_u8(ptr_add(out, pos + 1 + slen), 0)
+    return pos + 2 + slen
+
+# —— 行内标记解析 → 段流 —— 返回段数 / <0 ——
+fn hub_rst_inline_parse(text: Ptr, tlen: I32, out: Ptr, cap: I32) -> I32:
+    when text == null || out == null || tlen < 0:
+        return RI_ERR_ARG
+    when cap <= 0:
+        return RI_ERR_ARG
+    let pos: I32 = 0
+    let nsegs: I32 = 0
+    let plain_start: I32 = 0
+    let i: I32 = 0
+    # 缓冲：临时段文本
+    let tmp: Ptr = ptr_calloc(1, 1024 as U64)
+    loop:
+        when i >= tlen: break
+        let c: I32 = ptr_read_u8(ptr_add(text, i)) as I32
+        # 转义
+        when c == 92 && i + 1 < tlen:
+            # flush plain
+            when i > plain_start:
+                let rc: I32 = ri_seg(out, cap, pos, 84, ptr_add(text, plain_start), i - plain_start)
+                when rc < 0:
+                    return rc
+                pos = rc
+                nsegs = nsegs + 1
+            let e: I32 = ptr_read_u8(ptr_add(text, i + 1)) as I32
+            ptr_write_u8(tmp, e as U8)
+            let rc2: I32 = ri_seg(out, cap, pos, 84, tmp, 1)
+            when rc2 < 0:
+                return rc2
+            pos = rc2
+            nsegs = nsegs + 1
+            i = i + 2
+            plain_start = i
+            continue
+        # literal ``
+        when c == 96 && i + 1 < tlen && (ptr_read_u8(ptr_add(text, i + 1)) as I32) == 96 && ri_left_ok(text, i) == 1:
+            # 找闭合 ``（文本内不解析）
+            let j: I32 = i + 2
+            let closed: I32 = 0
+            loop:
+                when j + 1 >= tlen: break
+                when (ptr_read_u8(ptr_add(text, j)) as I32) == 96 && (ptr_read_u8(ptr_add(text, j + 1)) as I32) == 96:
+                    closed = 1
+                    break
+                j = j + 1
+            when closed == 1:
+                when i > plain_start:
+                    let rc3: I32 = ri_seg(out, cap, pos, 84, ptr_add(text, plain_start), i - plain_start)
+                    when rc3 < 0:
+                        return rc3
+                    pos = rc3
+                    nsegs = nsegs + 1
+                let ll: I32 = j - i - 2
+                let rc4: I32 = ri_seg(out, cap, pos, 76, ptr_add(text, i + 2), ll)
+                when rc4 < 0:
+                    return rc4
+                pos = rc4
+                nsegs = nsegs + 1
+                i = j + 2
+                plain_start = i
+                continue
+        # strong **（先于 em）
+        when c == 42 && i + 1 < tlen && (ptr_read_u8(ptr_add(text, i + 1)) as I32) == 42 && ri_left_ok(text, i) == 1:
+            let j: I32 = i + 2
+            let closed: I32 = 0
+            loop:
+                when j + 1 > tlen: break
+                when j + 1 <= tlen && j + 1 < tlen && (ptr_read_u8(ptr_add(text, j)) as I32) == 42 && (ptr_read_u8(ptr_add(text, j + 1)) as I32) == 42 && (ptr_read_u8(ptr_add(text, j - 1)) as I32) != 32:
+                    closed = 1
+                    break
+                j = j + 1
+            when closed == 1 && ri_right_ok(text, j + 2, tlen) == 1:
+                when i > plain_start:
+                    let rc5: I32 = ri_seg(out, cap, pos, 84, ptr_add(text, plain_start), i - plain_start)
+                    when rc5 < 0:
+                        return rc5
+                    pos = rc5
+                    nsegs = nsegs + 1
+                let ll2: I32 = j - i - 2
+                let rc6: I32 = ri_seg(out, cap, pos, 83, ptr_add(text, i + 2), ll2)
+                when rc6 < 0:
+                    return rc6
+                pos = rc6
+                nsegs = nsegs + 1
+                i = j + 2
+                plain_start = i
+                continue
+        # em *
+        when c == 42 && ri_left_ok(text, i) == 1:
+            let j: I32 = i + 1
+            let closed: I32 = 0
+            loop:
+                when j >= tlen: break
+                when (ptr_read_u8(ptr_add(text, j)) as I32) == 42 && j > i + 1 && (ptr_read_u8(ptr_add(text, j - 1)) as I32) != 32:
+                    closed = 1
+                    break
+                j = j + 1
+            when closed == 1 && ri_right_ok(text, j + 1, tlen) == 1:
+                when i > plain_start:
+                    let rc7: I32 = ri_seg(out, cap, pos, 84, ptr_add(text, plain_start), i - plain_start)
+                    when rc7 < 0:
+                        return rc7
+                    pos = rc7
+                    nsegs = nsegs + 1
+                let ll3: I32 = j - i - 1
+                let rc8: I32 = ri_seg(out, cap, pos, 69, ptr_add(text, i + 1), ll3)
+                when rc8 < 0:
+                    return rc8
+                pos = rc8
+                nsegs = nsegs + 1
+                i = j + 1
+                plain_start = i
+                continue
+        i = i + 1
+    when tlen > plain_start:
+        let rc9: I32 = ri_seg(out, cap, pos, 84, ptr_add(text, plain_start), tlen - plain_start)
+        when rc9 < 0:
+            return rc9
+        pos = rc9
+        nsegs = nsegs + 1
+    ptr_free(tmp)
+    return nsegs
+
+# —— 段流 → 纯文本（剥标记/剥转义壳后拼接）—— 返回长度 / <0 ——
+fn hub_rst_inline_render(out: Ptr, nsegs: I32, plain: Ptr, pcap: I32) -> I32:
+    when out == null || plain == null || nsegs < 0 || pcap <= 0:
+        return RI_ERR_ARG
+    let p: I32 = 0
+    let w: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= nsegs: break
+        when p + 2 > pcap:
+            return RI_ERR_ARG
+        # type 字符跳过（1B），文本到 NUL
+        let q: I32 = p + 1
+        loop:
+            let ch: U8 = ptr_read_u8(ptr_add(out, q))
+            when ch == 0:
+                break
+            when w + 1 >= pcap:
+                return RI_ERR_ARG
+            ptr_write_u8(ptr_add(plain, w), ch)
+            w = w + 1
+            q = q + 1
+        p = q + 1
+        k = k + 1
+    ptr_write_u8(ptr_add(plain, w), 0)
+    return w

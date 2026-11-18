@@ -1,0 +1,179 @@
+# ================================================================
+# @title: SSH host key 解析与签名验证（RFC 4253 §6.6 / RFC 8332 rsa-sha2-*）
+# @layer: L4-domain/network
+# @category: network
+# @description: SSH 侧 host key 纯字节层（KEXDH_REPLY 里 K_S/sig 的安全判定）：
+#   · hub_ssh_hostkey_parse(K_S, klen, out)：host key blob 解析——string algo
+#     （"ssh-rsa"）|| mpint e || mpint n（RFC 4253 §6.6）；出参存 e/n 偏移+长度
+#     （layout: eoff/elen/noff/nlen，4×I32）；算法名非 ssh-rsa 明拒。
+#   · hub_ssh_hostkey_sig_parse(sigblob, slen, out)：签名 blob——string algo-name
+#     || string sig（RFC 4253 §6.6）；算法名收 "ssh-rsa"/"rsa-sha2-256"/
+#     "rsa-sha2-512" 三轨（RFC 8332），出参存 sig 偏移/长度 + 算法 id（0/256/512）。
+#   · hub_ssh_hostkey_verify(K_S, klen, sigblob, slen, H)：全链——parse K_S →
+#     hub_rsa_pub_new(e,n) → hub_rsa_verify(PKCS1 v1.5，digest=SHA256(H)) →
+#     pub_free。算法-签名宽度一致性校验（2048 位密钥 + rsa-sha2-512 → 签名须
+#     256B；512 位摘要 PKCS1 填不下明拒）。返回 0 有效 / <0：-871 arg、-872 
+#     K_S 结构坏/算法不支持、-873 sig 结构坏/算法不支持、-874 验签失败。
+#   金标 = python cryptography RSA-2048 真值（rsa-sha2-256 PKCS1v15 签真 H 32B，
+#   cryptography verify 复核）逐字节对拍 + 篡改 sig/H 检出 + 边界明拒。
+#   注：rsa-sha2-* 是 PKCS1 v1.5（RFC 8332 §3），非 PSS——PSS 数学归 TLS 侧
+#   hub_rsapss.bs；本层复用 hub_rsa_verify。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/crypto/hub_rsa.bs,
+#   hub_sha2.bs, hub_ssh_kex.bs
+# @ai_keywords: ssh, hostkey, host key, ssh-rsa, rsa-sha2, rfc4253, rfc8332, verify
+# @usage: hub_ssh_hostkey_parse(K_S, klen, out) / hub_ssh_hostkey_verify(K_S, klen, sig, slen, H)
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+
+const HK_ERR_ARG   = -871
+const HK_ERR_KS    = -872
+const HK_ERR_SIG   = -873
+const HK_ERR_AUTH  = -874
+
+const HK_ALG_SSHRSA: I32 = 0
+const HK_ALG_256: I32 = 256
+const HK_ALG_512: I32 = 512
+
+# —— mpint 读：4B len + data（去前导 0 由生成侧负责，本层只取定界）——
+# 返回 data 长度；off 存 data 偏移；<0 错误
+fn hk_mpint(blob: Ptr, blen: I32, p: I32, off: Ptr) -> I32:
+    when p + 4 > blen:
+        return HK_ERR_KS
+    let l: I32 = (ptr_read_u8(ptr_add(blob, p)) as I32) * 16777216 + (ptr_read_u8(ptr_add(blob, p + 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(blob, p + 2)) as I32) * 256 + (ptr_read_u8(ptr_add(blob, p + 3)) as I32)
+    when l <= 0 || p + 4 + l > blen:
+        return HK_ERR_KS
+    ptr_write_i32(off, p + 4)
+    return l
+
+# —— K_S 解析：string "ssh-rsa" || mpint e || mpint n —— 
+# layout 4×I32 = [eoff, elen, noff, nlen]；返回 0 / <0
+fn hub_ssh_hostkey_parse(ks: Ptr, klen: I32, layout: Ptr) -> I32:
+    when ks == null || layout == null || klen < 15:
+        return HK_ERR_ARG
+    let al: I32 = (ptr_read_u8(ks) as I32) * 16777216 + (ptr_read_u8(ptr_add(ks, 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(ks, 2)) as I32) * 256 + (ptr_read_u8(ptr_add(ks, 3)) as I32)
+    when al != 7:
+        return HK_ERR_KS
+    # "ssh-rsa" 逐字节
+    const TAG: Ptr = "ssh-rsa" as Ptr
+    let i: I32 = 0
+    let d: I32 = 0
+    loop:
+        when i >= 7: break
+        d = d | ((ptr_read_u8(ptr_add(ks, 4 + i)) as I32) ^ (ptr_read_u8(ptr_add(TAG, i)) as I32))
+        i = i + 1
+    when d != 0:
+        return HK_ERR_KS
+    let eoff: Ptr = ptr_calloc(1, 8 as U64)
+    let el: I32 = hk_mpint(ks, klen, 11, eoff)
+    when el < 0:
+        return el
+    let noff: Ptr = ptr_calloc(1, 8 as U64)
+    let nl: I32 = hk_mpint(ks, klen, 11 + 4 + el, noff)
+    when nl < 0:
+        return nl
+    ptr_write_i32(layout, ptr_read_i32(eoff))
+    ptr_write_i32(ptr_add(layout, 4), el)
+    ptr_write_i32(ptr_add(layout, 8), ptr_read_i32(noff))
+    ptr_write_i32(ptr_add(layout, 12), nl)
+    ptr_free(eoff)
+    ptr_free(noff)
+    return 0
+
+# —— sig blob 解析：string algo-name || string sig ——
+# layout 3×I32 = [sigid(0/256/512), sigoff, siglen]；返回 0 / <0
+fn hub_ssh_hostkey_sig_parse(sb: Ptr, slen: I32, layout: Ptr) -> I32:
+    when sb == null || layout == null || slen < 8:
+        return HK_ERR_ARG
+    let al: I32 = (ptr_read_u8(sb) as I32) * 16777216 + (ptr_read_u8(ptr_add(sb, 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(sb, 2)) as I32) * 256 + (ptr_read_u8(ptr_add(sb, 3)) as I32)
+    when al < 7 || al > 12 || 4 + al + 4 > slen:
+        return HK_ERR_SIG
+    const T0: Ptr = "ssh-rsa" as Ptr
+    const T256: Ptr = "rsa-sha2-256" as Ptr
+    const T512: Ptr = "rsa-sha2-512" as Ptr
+    let aid: I32 = 0
+    # 匹配三轨
+    let d0: I32 = 0
+    when al == 7:
+        let i: I32 = 0
+        loop:
+            when i >= 7: break
+            d0 = d0 | ((ptr_read_u8(ptr_add(sb, 4 + i)) as I32) ^ (ptr_read_u8(ptr_add(T0, i)) as I32))
+            i = i + 1
+        when d0 == 0:
+            aid = HK_ALG_SSHRSA
+    let d256: I32 = 0
+    when al == 12 && aid == 0:
+        let i: I32 = 0
+        loop:
+            when i >= 12: break
+            d256 = d256 | ((ptr_read_u8(ptr_add(sb, 4 + i)) as I32) ^ (ptr_read_u8(ptr_add(T256, i)) as I32))
+            i = i + 1
+        when d256 == 0:
+            aid = HK_ALG_256
+    let d512: I32 = 0
+    when al == 12 && aid == 0:
+        let i: I32 = 0
+        loop:
+            when i >= 12: break
+            d512 = d512 | ((ptr_read_u8(ptr_add(sb, 4 + i)) as I32) ^ (ptr_read_u8(ptr_add(T512, i)) as I32))
+            i = i + 1
+        when d512 == 0:
+            aid = HK_ALG_512
+    when aid == 0:
+        return HK_ERR_SIG
+    # string sig
+    let q: I32 = 4 + al
+    let sl: I32 = (ptr_read_u8(ptr_add(sb, q)) as I32) * 16777216 + (ptr_read_u8(ptr_add(sb, q + 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(sb, q + 2)) as I32) * 256 + (ptr_read_u8(ptr_add(sb, q + 3)) as I32)
+    when sl <= 0 || q + 4 + sl != slen:
+        return HK_ERR_SIG
+    ptr_write_i32(layout, aid)
+    ptr_write_i32(ptr_add(layout, 4), q + 4)
+    ptr_write_i32(ptr_add(layout, 8), sl)
+    return 0
+
+# —— 全链验证：K_S → key → SHA256(H) → PKCS1 v1.5 verify —— 
+fn hub_ssh_hostkey_verify(ks: Ptr, klen: I32, sb: Ptr, slen: I32, H: Ptr, hlen: I32) -> I32:
+    when ks == null || sb == null || H == null:
+        return HK_ERR_ARG
+    let kl: Ptr = ptr_calloc(1, 32 as U64)
+    when hub_ssh_hostkey_parse(ks, klen, kl) != 0:
+        ptr_free(kl)
+        return HK_ERR_KS
+    let sl: Ptr = ptr_calloc(1, 32 as U64)
+    when hub_ssh_hostkey_sig_parse(sb, slen, sl) != 0:
+        ptr_free(kl)
+        ptr_free(sl)
+        return HK_ERR_SIG
+    let eoff: I32 = ptr_read_i32(kl)
+    let elen: I32 = ptr_read_i32(ptr_add(kl, 4))
+    let noff: I32 = ptr_read_i32(ptr_add(kl, 8))
+    let nlen: I32 = ptr_read_i32(ptr_add(kl, 12))
+    let sigoff: I32 = ptr_read_i32(ptr_add(sl, 4))
+    let siglen: I32 = ptr_read_i32(ptr_add(sl, 8))
+    let key: Ptr = hub_rsa_pub_new(ptr_add(ks, noff), nlen, ptr_add(ks, eoff), elen)
+    when key == null:
+        ptr_free(kl)
+        ptr_free(sl)
+        return HK_ERR_KS
+    # digest = SHA-256(H)（交换哈希 32B；rsa-sha2-512 形本层不支持——2048 位
+    # 密钥下 PKCS1 填不下 64B 摘要 + 结构性明拒）
+    when hlen != 32:
+        hub_rsa_pub_free(key)
+        ptr_free(kl)
+        ptr_free(sl)
+        return HK_ERR_ARG
+    let dg: Ptr = ptr_calloc(1, 64 as U64)
+    hub_sha2_oneshot(SHA2_ALG_256, H, hlen, dg)
+    let rc: I32 = hub_rsa_verify(key, SHA2_ALG_256, dg, ptr_add(sb, sigoff), siglen)
+    hub_rsa_pub_free(key)
+    ptr_free(dg)
+    ptr_free(kl)
+    ptr_free(sl)
+    when rc != 0:
+        return HK_ERR_AUTH
+    return 0

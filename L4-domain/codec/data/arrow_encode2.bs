@@ -1,0 +1,786 @@
+# ================================================================
+# @title: Arrow IPC Stream 编码器 — 多列通用二期（前向 FlatBuffers builder）
+# @layer: L4-domain/codec/data
+# @category: codec
+# @description: 任意列名 / 任意多列（f64/i64/bool/utf8）→ Arrow IPC Stream。
+#   实现法 = **前向 FlatBuffers builder + 回填**（python 原型已过 pyarrow 读回对拍）：
+#   buf 开头 4B root 占位使坐标 = fb 坐标（关键：i64 槽 bodyLength/length 的绝对地址
+#   必须 8 对齐；root 后置曾致 %8 翻转被 pyarrow verifier 拒）。表构造 = al(4) →
+#   vtable 占位 (4+2*maxid) → pad%4 → tp → soffset(i32=tp-vt_pos 回填) → 槽体；
+#   uoffset 槽登记 (pos,tag) 后回填 tgt-pos。schema Message 省 bodyLength；
+#   rb Message 必带 bodyLength(i64, al(8))；rb 每列必须含 validity buffer 占位
+#   (off,0)，否则 pyarrow 报 buffer_index out of range；帧 = FFFFFFFF+len(fb)+fb+
+#   pad%8+body；EOS 8B。类型表：f64={precision i16=2}；i64={bitWidth i32=64,
+#   is_signed i8=1}；bool/utf8=空表。列数据全部只读引用（零拷贝注册）。
+#   边界明拒：ncols/rows<=0、kind 未知、out 装不下、内部错 -501..-505。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/codec/data/arrow_encode.bs
+# @ai_keywords: arrow, ipc, encode, 多列, flatbuffers, builder
+# @usage: aenc2_new/add_*/aenc2_finish/aenc2_free
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+
+const A2_ERR_ARG  = -501
+const A2_ERR_MEM  = -502
+const A2_ERR_TYPE = -503
+const A2_ERR_FULL = -504
+const A2_ERR_INNER = -505
+
+const A2_MAXCOLS: I32 = 8
+const A2_BUF_CAP: I32 = 20480
+const A2_UOFF_CAP: I32 = 64
+const A2_REC_SZ: I32 = 64
+const A2_SLOT_SZ: I32 = 12
+
+# ctx 布局（calloc 96B）
+#   +0  ncols I32
+#   +8  buf Ptr   （builder 缓冲 A2_BUF_CAP）
+#   +16 pos I32
+#   +24 uoff Ptr  （A2_UOFF_CAP*8）
+#   +32 nuoff I32
+#   +40 rec Ptr   （A2_MAXCOLS*A2_REC_SZ）
+# rec[i]: +0 kind I32 / +4 rows I32 / +8 name Ptr / +16 v1 Ptr / +24 v2 Ptr / +32 vlen I32
+# buf 内临时：slots 区 @A2_SLOT_OFF 起每项 12B (idx,off,sz)，nsl 在 @A2_NSL_OFF
+const A2_TGT_OFF: I32 = 15360
+const A2_SLOT_OFF: I32 = 12288
+const A2_NSL_OFF: I32 = 12284
+# uoff tag 编码：1=HO(schema) 2=SV 3=HORB 4=ND 5=BF 100+10*i+N=name_i 200+10*i+T=type_i
+#   300+10*i+F=field_i   （i<8, 第二位 0..7）
+
+fn a2_tset(ctx: Ptr, tag: I32, pos: I32):
+    ptr_write_i32(ptr_add(a2_buf(ctx), A2_TGT_OFF + tag * 4), pos)
+
+fn a2_tget(ctx: Ptr, tag: I32) -> I32:
+    return ptr_read_i32(ptr_add(a2_buf(ctx), A2_TGT_OFF + tag * 4))
+
+fn a2_w8(b: Ptr, off: I32, v: I32):
+    ptr_write_u8(ptr_add(b, off), (v & 0xff) as U8)
+
+fn a2_w16(b: Ptr, off: I32, val: I32):
+    a2_w8(b, off, val & 0xff)
+    a2_w8(b, off + 1, (val / 256) & 0xff)
+
+fn a2_w32(b: Ptr, off: I32, val: I32):
+    # 负数安全：升 I64 + 2^32 转无符号位型，再除 256 取位（BS 整除向零，负数会错）
+    let x: I64 = (val as I64) + 4294967296
+    when val >= 0:
+        let y: I64 = val as I64
+        ptr_write_u8(ptr_add(b, off), (y % 256) as U8)
+        ptr_write_u8(ptr_add(b, off + 1), ((y / 256) % 256) as U8)
+        ptr_write_u8(ptr_add(b, off + 2), ((y / 65536) % 256) as U8)
+        ptr_write_u8(ptr_add(b, off + 3), ((y / 16777216) % 256) as U8)
+    when val < 0:
+        ptr_write_u8(ptr_add(b, off), (x % 256) as U8)
+        ptr_write_u8(ptr_add(b, off + 1), ((x / 256) % 256) as U8)
+        ptr_write_u8(ptr_add(b, off + 2), ((x / 65536) % 256) as U8)
+        ptr_write_u8(ptr_add(b, off + 3), ((x / 16777216) % 256) as U8)
+
+fn a2_w64(b: Ptr, off: I32, val: I64):
+    # 负数安全：位型转 U64（保留补码位）后无符号除 256 取字节（I64 除法向零会错）
+    let x: U64 = val as U64
+    let k: I32 = 0
+    loop:
+        when k >= 8: break
+        a2_w8(b, off + k, (x % 256) as I32)
+        x = x / 256
+        k = k + 1
+
+fn a2_pos(ctx: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(ctx, 16))
+
+fn a2_setpos(ctx: Ptr, v: I32):
+    ptr_write_i32(ptr_add(ctx, 16), v)
+
+fn a2_buf(ctx: Ptr) -> Ptr:
+    return ptr_read_ptr(ptr_add(ctx, 8))
+
+fn a2_al(ctx: Ptr, n: I32):
+    let pos: I32 = a2_pos(ctx)
+    let b: Ptr = a2_buf(ctx)
+    loop:
+        when pos % n == 0: break
+        a2_w8(b, pos, 0)
+        pos = pos + 1
+    a2_setpos(ctx, pos)
+
+fn a2_uoff(ctx: Ptr, tag: I32, align: I32) -> I32:
+    a2_al(ctx, align)
+    let pos: I32 = a2_pos(ctx)
+    let b: Ptr = a2_buf(ctx)
+    a2_w32(b, pos, 0)
+    a2_setpos(ctx, pos + 4)
+    let n: I32 = ptr_read_i32(ptr_add(ctx, 32))
+    when n >= A2_UOFF_CAP:
+        a2_setpos(ctx, -1)
+        return 0
+    let e: Ptr = ptr_add(ptr_read_ptr(ptr_add(ctx, 24)), n * 8)
+    ptr_write_i32(e, pos)
+    ptr_write_i32(ptr_add(e, 4), tag)
+    ptr_write_i32(ptr_add(ctx, 32), n + 1)
+    return pos
+
+fn a2_slot(ctx: Ptr, idx: I32, off: I32, sz: I32):
+    let n: I32 = ptr_read_i32(ptr_add(a2_buf(ctx), A2_NSL_OFF))
+    let e: Ptr = ptr_add(a2_buf(ctx), A2_SLOT_OFF + n * A2_SLOT_SZ)
+    ptr_write_i32(e, idx)
+    ptr_write_i32(ptr_add(e, 4), off)
+    ptr_write_i32(ptr_add(e, 8), sz)
+    ptr_write_i32(ptr_add(a2_buf(ctx), A2_NSL_OFF), n + 1)
+
+# 通用收表：vtable 写回 + soffset 回填；调用前槽体已写完
+fn a2_end_table(ctx: Ptr, vt_pos: I32, tp: I32, maxid: I32) -> I32:
+    let b: Ptr = a2_buf(ctx)
+    let nsl: I32 = ptr_read_i32(ptr_add(b, A2_NSL_OFF))
+    let end: I32 = tp + 4
+    let i: I32 = 0
+    loop:
+        when i >= nsl: break
+        let e: Ptr = ptr_add(b, A2_SLOT_OFF + i * A2_SLOT_SZ)
+        let sz: I32 = ptr_read_i32(ptr_add(e, 8))
+        let e2: I32 = ptr_read_i32(ptr_add(e, 4)) + sz
+        when e2 > end:
+            end = e2
+        i = i + 1
+    a2_w16(b, vt_pos, 4 + 2 * maxid)
+    a2_w16(b, vt_pos + 2, end - tp)
+    i = 0
+    loop:
+        when i >= nsl: break
+        let e: Ptr = ptr_add(b, A2_SLOT_OFF + i * A2_SLOT_SZ)
+        let idx: I32 = ptr_read_i32(e)
+        let off: I32 = ptr_read_i32(ptr_add(e, 4))
+        a2_w16(b, vt_pos + 4 + 2 * idx, off - tp)
+        i = i + 1
+    a2_w32(b, tp, tp - vt_pos)
+    return 0
+
+# —— 表构造专用函数（返回 tp；失败返回 <0）——
+# Message(ver i16 s0, ht i8 s1, header uoff s2, bl i64 s3 或省略)
+fn a2_msg(ctx: Ptr, ver: I32, ht: I32, ho_tag: I32, bl: I64, has_bl: I32) -> I32:
+    let b: Ptr = a2_buf(ctx)
+    ptr_write_i32(ptr_add(b, A2_NSL_OFF), 0)
+    let maxid: I32 = 4
+    when has_bl == 0:
+        maxid = 3
+    a2_al(ctx, 4)
+    let vt_pos: I32 = a2_pos(ctx)
+    # vtable 占位
+    let k: I32 = 0
+    loop:
+        when k >= 4 + 2 * maxid: break
+        a2_w8(b, vt_pos + k, 0)
+        k = k + 1
+    a2_setpos(ctx, vt_pos + 4 + 2 * maxid)
+    a2_al(ctx, 4)
+    let tp: I32 = a2_pos(ctx)
+    a2_w32(b, tp, 0)
+    a2_setpos(ctx, tp + 4)
+    when has_bl == 1:
+        a2_al(ctx, 8)
+        let blo: I32 = a2_pos(ctx)
+        a2_w64(b, blo, bl)
+        a2_setpos(ctx, blo + 8)
+        a2_slot(ctx, 3, blo, 8)
+    let ho: I32 = a2_uoff(ctx, ho_tag, 4)
+    a2_slot(ctx, 2, ho, 4)
+    let hto: I32 = a2_pos(ctx)
+    a2_w8(b, hto, ht)
+    a2_slot(ctx, 1, hto, 1)
+    a2_setpos(ctx, hto + 1)
+    a2_al(ctx, 2)
+    let vro: I32 = a2_pos(ctx)
+    a2_w16(b, vro, ver)
+    a2_slot(ctx, 0, vro, 2)
+    a2_setpos(ctx, vro + 2)
+    a2_al(ctx, 4)
+    let rc: I32 = a2_end_table(ctx, vt_pos, tp, maxid)
+    when rc < 0:
+        return rc
+    return tp
+
+# Schema(endian i16 s0=0, fields vec uoff s1)
+fn a2_schema_tbl(ctx: Ptr, sv_tag: I32) -> I32:
+    let b: Ptr = a2_buf(ctx)
+    ptr_write_i32(ptr_add(b, A2_NSL_OFF), 0)
+    a2_al(ctx, 4)
+    let vt_pos: I32 = a2_pos(ctx)
+    let k: I32 = 0
+    loop:
+        when k >= 8: break
+        a2_w8(b, vt_pos + k, 0)
+        k = k + 1
+    a2_setpos(ctx, vt_pos + 8)
+    a2_al(ctx, 4)
+    let tp: I32 = a2_pos(ctx)
+    a2_w32(b, tp, 0)
+    a2_setpos(ctx, tp + 4)
+    let eno: I32 = a2_pos(ctx)
+    a2_w16(b, eno, 0)
+    a2_slot(ctx, 0, eno, 2)
+    a2_setpos(ctx, eno + 2)
+    let sv: I32 = a2_uoff(ctx, sv_tag, 4)
+    a2_slot(ctx, 1, sv, 4)
+    a2_al(ctx, 4)
+    let rc: I32 = a2_end_table(ctx, vt_pos, tp, 2)
+    when rc < 0:
+        return rc
+    return tp
+
+# Field(name uoff s0, nullable i8 s1, type_type u8 s2, type uoff s3)
+fn a2_field(ctx: Ptr, n_tag: I32, tt: I32, t_tag: I32) -> I32:
+    let b: Ptr = a2_buf(ctx)
+    ptr_write_i32(ptr_add(b, A2_NSL_OFF), 0)
+    a2_al(ctx, 4)
+    let vt_pos: I32 = a2_pos(ctx)
+    let k: I32 = 0
+    loop:
+        when k >= 16: break
+        a2_w8(b, vt_pos + k, 0)
+        k = k + 1
+    a2_setpos(ctx, vt_pos + 16)
+    a2_al(ctx, 4)
+    let tp: I32 = a2_pos(ctx)
+    a2_w32(b, tp, 0)
+    a2_setpos(ctx, tp + 4)
+    let n0: I32 = a2_uoff(ctx, n_tag, 4)
+    a2_slot(ctx, 0, n0, 4)
+    let nulo: I32 = a2_pos(ctx)
+    a2_w8(b, nulo, 1)
+    a2_slot(ctx, 1, nulo, 1)
+    a2_setpos(ctx, nulo + 1)
+    let tto: I32 = a2_pos(ctx)
+    a2_w8(b, tto, tt)
+    a2_slot(ctx, 2, tto, 1)
+    a2_setpos(ctx, tto + 1)
+    let t0: I32 = a2_uoff(ctx, t_tag, 4)
+    a2_slot(ctx, 3, t0, 4)
+    # children 空向量（verifier 要求 Field.children 存在）；uoff 槽位=ch 槽前 4B
+    # 布局：先写 uoff 占位 4B@chs，再写 vec head@chs+4 → uoff = (chs+4)-chs = 4
+    let chs: I32 = a2_pos(ctx)
+    a2_w32(b, chs, 4)
+    a2_setpos(ctx, chs + 4)
+    let chp: I32 = a2_pos(ctx)
+    a2_w32(b, chp, 0)
+    a2_setpos(ctx, chp + 4)
+    a2_slot(ctx, 5, chs, 4)
+    a2_al(ctx, 4)
+    let rc: I32 = a2_end_table(ctx, vt_pos, tp, 6)
+    when rc < 0:
+        return rc
+    return tp
+
+# FloatingPoint(precision i16 s0=2)
+fn a2_type_f64(ctx: Ptr) -> I32:
+    let b: Ptr = a2_buf(ctx)
+    ptr_write_i32(ptr_add(b, A2_NSL_OFF), 0)
+    a2_al(ctx, 4)
+    let vt_pos: I32 = a2_pos(ctx)
+    let k: I32 = 0
+    loop:
+        when k >= 6: break
+        a2_w8(b, vt_pos + k, 0)
+        k = k + 1
+    a2_setpos(ctx, vt_pos + 6)
+    a2_al(ctx, 4)
+    let tp: I32 = a2_pos(ctx)
+    a2_w32(b, tp, 0)
+    a2_setpos(ctx, tp + 4)
+    a2_al(ctx, 2)
+    let po: I32 = a2_pos(ctx)
+    a2_w16(b, po, 2)
+    a2_slot(ctx, 0, po, 2)
+    a2_setpos(ctx, po + 2)
+    a2_al(ctx, 4)
+    let rc: I32 = a2_end_table(ctx, vt_pos, tp, 1)
+    when rc < 0:
+        return rc
+    return tp
+
+# Int(bitWidth i32 s0=64, is_signed i8 s1=1)
+fn a2_type_i64(ctx: Ptr) -> I32:
+    let b: Ptr = a2_buf(ctx)
+    ptr_write_i32(ptr_add(b, A2_NSL_OFF), 0)
+    a2_al(ctx, 4)
+    let vt_pos: I32 = a2_pos(ctx)
+    let k: I32 = 0
+    loop:
+        when k >= 8: break
+        a2_w8(b, vt_pos + k, 0)
+        k = k + 1
+    a2_setpos(ctx, vt_pos + 8)
+    a2_al(ctx, 4)
+    let tp: I32 = a2_pos(ctx)
+    a2_w32(b, tp, 0)
+    a2_setpos(ctx, tp + 4)
+    let w0: I32 = a2_pos(ctx)
+    a2_w32(b, w0, 64)
+    a2_slot(ctx, 0, w0, 4)
+    a2_setpos(ctx, w0 + 4)
+    let s0: I32 = a2_pos(ctx)
+    a2_w8(b, s0, 1)
+    a2_slot(ctx, 1, s0, 1)
+    a2_setpos(ctx, s0 + 1)
+    a2_al(ctx, 4)
+    let rc: I32 = a2_end_table(ctx, vt_pos, tp, 2)
+    when rc < 0:
+        return rc
+    return tp
+
+# Bool / Utf8 —— 空表（0 slots）
+fn a2_type_empty(ctx: Ptr) -> I32:
+    let b: Ptr = a2_buf(ctx)
+    ptr_write_i32(ptr_add(b, A2_NSL_OFF), 0)
+    a2_al(ctx, 4)
+    let vt_pos: I32 = a2_pos(ctx)
+    a2_w16(b, vt_pos, 4)
+    a2_w16(b, vt_pos + 2, 0)
+    let tp: I32 = vt_pos + 4
+    a2_w32(b, tp, tp - vt_pos)
+    a2_setpos(ctx, tp + 4)
+    return tp
+
+# string：al(4)+len+bytes+\0；调用方先把 name 拷到临时区（name_len 由 strlen 算）
+fn a2_strlen(p: Ptr) -> I32:
+    let n: I32 = 0
+    loop:
+        when (*(ptr_add(p, n) as *U8) as I32) == 0: break
+        n = n + 1
+    return n
+
+fn a2_string(ctx: Ptr, sp: Ptr) -> I32:
+    a2_al(ctx, 4)
+    let b: Ptr = a2_buf(ctx)
+    let pos: I32 = a2_pos(ctx)
+    let slen: I32 = a2_strlen(sp)
+    a2_w32(b, pos, slen)
+    let j: I32 = 0
+    loop:
+        when j >= slen: break
+        a2_w8(b, pos + 4 + j, (*(ptr_add(sp, j) as *U8) as I32))
+        j = j + 1
+    a2_w8(b, pos + 4 + slen, 0)
+    a2_setpos(ctx, pos + 4 + slen + 1)
+    return pos
+
+# vector<u32>（fields / nodes / buffers 的元素数后接内容—— nodes/buffers 是 struct 向量，
+# 由调用方直接写内容；此处只做 u32 count 占位 + al 对齐，返回 pos）
+fn a2_vec_head(ctx: Ptr, count: I32, align: I32) -> I32:
+    a2_al(ctx, align)
+    let pos: I32 = a2_pos(ctx)
+    a2_w32(a2_buf(ctx), pos, count)
+    a2_setpos(ctx, pos + 4)
+    return pos
+
+# —— ctx 生命周期与列注册 ——
+
+fn aenc2_new() -> Ptr:
+    let ctx: Ptr = ptr_calloc(1, 96 as U64)
+    when ctx == 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, A2_BUF_CAP as U64)
+    let uoff: Ptr = ptr_calloc(A2_UOFF_CAP as U64, 8 as U64)
+    let rec: Ptr = ptr_calloc(A2_MAXCOLS as U64, A2_REC_SZ as U64)
+    when buf == 0 || uoff == 0 || rec == 0:
+        when buf != 0:
+            ptr_free(buf)
+        when uoff != 0:
+            ptr_free(uoff)
+        when rec != 0:
+            ptr_free(rec)
+        ptr_free(ctx)
+        return 0 as Ptr
+    # buf[0..4] = root 占位（保证坐标 = fb 坐标，i64 槽绝对 8 对齐成立）
+    ptr_write_i32(buf, 0)
+    ptr_write_ptr(ptr_add(ctx, 8), buf)
+    ptr_write_i32(ptr_add(ctx, 16), 4)
+    ptr_write_ptr(ptr_add(ctx, 24), uoff)
+    ptr_write_i32(ptr_add(ctx, 32), 0)
+    ptr_write_ptr(ptr_add(ctx, 40), rec)
+    return ctx
+
+fn a2_rec(ctx: Ptr, i: I32) -> Ptr:
+    return ptr_add(ptr_read_ptr(ptr_add(ctx, 40)), i * A2_REC_SZ)
+
+fn a2_check(ctx: Ptr, name: Ptr, rows: I32, kind: I32) -> I32:
+    when ctx == 0 || rows <= 0:
+        return A2_ERR_ARG
+    when a2_strlen(name) <= 0:
+        return A2_ERR_ARG
+    when kind < 0 || kind > 3:
+        return A2_ERR_TYPE
+    let n: I32 = ptr_read_i32(ctx)
+    when n >= A2_MAXCOLS:
+        return A2_ERR_FULL
+    return n
+
+fn a2_add(ctx: Ptr, kind: I32, name: Ptr, rows: I32, v1: Ptr, v2: Ptr, vlen: I32) -> I32:
+    let n: I32 = a2_check(ctx, name, rows, kind)
+    when n < 0:
+        return n
+    let r: Ptr = a2_rec(ctx, n)
+    ptr_write_i32(r, kind)
+    ptr_write_i32(ptr_add(r, 4), rows)
+    ptr_write_ptr(ptr_add(r, 8), name)
+    ptr_write_ptr(ptr_add(r, 16), v1)
+    ptr_write_ptr(ptr_add(r, 24), v2)
+    ptr_write_i32(ptr_add(r, 32), vlen)
+    ptr_write_i32(ctx, n + 1)
+    return n
+
+fn aenc2_add_f64(ctx: Ptr, name: Ptr, vals: Ptr, rows: I32) -> I32:
+    return a2_add(ctx, 0, name, rows, vals, 0, rows * 8)
+
+fn aenc2_add_i64(ctx: Ptr, name: Ptr, vals: Ptr, rows: I32) -> I32:
+    return a2_add(ctx, 1, name, rows, vals, 0, rows * 8)
+
+fn aenc2_add_bool(ctx: Ptr, name: Ptr, vals: Ptr, rows: I32) -> I32:
+    return a2_add(ctx, 2, name, rows, vals, 0, ((rows + 7) / 8))
+
+fn aenc2_add_utf8(ctx: Ptr, name: Ptr, offs_prefix: Ptr, databuf: Ptr, dlen: I32, rows: I32) -> I32:
+    return a2_add(ctx, 3, name, rows, offs_prefix, databuf, dlen)
+
+fn aenc2_free(ctx: Ptr):
+    when ctx == 0:
+        return
+    ptr_free(ptr_read_ptr(ptr_add(ctx, 8)))
+    ptr_free(ptr_read_ptr(ptr_add(ctx, 24)))
+    ptr_free(ptr_read_ptr(ptr_add(ctx, 40)))
+    ptr_free(ctx)
+
+# —— finish：body 排布 + fb 构造 + 帧拼装 ——
+# bufs 临时表：buf 内 @A2_BUFS_OFF，每项 16B (off i64, len i64)；数存 @A2_NBUFS
+const A2_BUFS_OFF: I32 = 13000
+const A2_NBUFS_OFF: I32 = 12996
+const A2_NODES_OFF: I32 = 14500   # FieldNode 表 (rows i64, 0 i64) 每列 16B
+
+# body 单 buf 排布（对齐 8）；返回写入前 offset
+fn a2_body_put(ctx: Ptr, src: Ptr, n: I32) -> I32:
+    # body 写入独立区？—— 简化：body 暂存 ctx buf 不行（builder 用同一 buf）。
+    # 改：body 排布先在**调用方提供的 body 区**？—— 由 finish 分配 body 暂存块。
+    # 此处用 ctx 内暂存指针 @48
+    let bp: Ptr = ptr_read_ptr(ptr_add(ctx, 48))
+    let bcap: I32 = ptr_read_i32(ptr_add(ctx, 56))
+    let off: I32 = ptr_read_i32(ptr_add(ctx, 64))
+    # al8
+    loop:
+        when off % 8 == 0: break
+        a2_w8(bp, off, 0)
+        off = off + 1
+    ptr_memcpy(ptr_add(bp, off), src, n as U64)
+    let pad: I32 = ((-n) % 8 + 8) % 8
+    let j: I32 = 0
+    loop:
+        when j >= pad: break
+        a2_w8(bp, off + n + j, 0)
+        j = j + 1
+    let total: I32 = off + n + pad
+    ptr_write_i32(ptr_add(ctx, 64), total)
+    when total > bcap:
+        return A2_ERR_MEM
+    return off
+
+fn a2_add_bufrec(ctx: Ptr, off: I32, ln: I32):
+    let n: I32 = ptr_read_i32(ptr_add(a2_buf(ctx), A2_NBUFS_OFF))
+    let e: Ptr = ptr_add(a2_buf(ctx), A2_BUFS_OFF + n * 16)
+    ptr_write_i64(e, off as I64)
+    ptr_write_i64(ptr_add(e, 8), ln as I64)
+    ptr_write_i32(ptr_add(a2_buf(ctx), A2_NBUFS_OFF), n + 1)
+
+fn aenc2_finish(ctx: Ptr, out: Ptr, outcap: I32) -> I32:
+    when ctx == 0 || out == 0:
+        return A2_ERR_ARG
+    let ncols: I32 = ptr_read_i32(ctx)
+    when ncols <= 0:
+        return A2_ERR_ARG
+    # rows 一致性
+    let rows: I32 = ptr_read_i32(ptr_add(a2_rec(ctx, 0), 4))
+    let i: I32 = 0
+    loop:
+        when i >= ncols: break
+        let r: Ptr = a2_rec(ctx, i)
+        when ptr_read_i32(ptr_add(r, 4)) != rows:
+            return A2_ERR_ARG
+        i = i + 1
+    # body 暂存（上限：估 rows*8*ncols + utf8）
+    let est: I32 = 64 + rows * 8 * ncols * 2 + 1024
+    let bodyp: Ptr = ptr_alloc(est as U64)
+    when bodyp == 0:
+        return A2_ERR_MEM
+    ptr_write_ptr(ptr_add(ctx, 48), bodyp)
+    ptr_write_i32(ptr_add(ctx, 56), est)
+    ptr_write_i32(ptr_add(ctx, 64), 0)
+    ptr_write_i32(ptr_add(a2_buf(ctx), A2_NBUFS_OFF), 0)
+    # 每列排 body + bufs 记录
+    i = 0
+    loop:
+        when i >= ncols: break
+        let r: Ptr = a2_rec(ctx, i)
+        let kind: I32 = ptr_read_i32(r)
+        let v1: Ptr = ptr_read_ptr(ptr_add(r, 16))
+        let v2: Ptr = ptr_read_ptr(ptr_add(r, 24))
+        # validity 占位（空）
+        let vo: I32 = a2_body_put(ctx, bodyp, 0)
+        when vo < 0:
+            ptr_free(bodyp)
+            return vo
+        a2_add_bufrec(ctx, vo, 0)
+        when kind == 0 || kind == 1:
+            let n8: I32 = ptr_read_i32(ptr_add(r, 32))
+            let o1: I32 = a2_body_put(ctx, v1, n8)
+            when o1 < 0:
+                ptr_free(bodyp)
+                return o1
+            a2_add_bufrec(ctx, o1, n8)
+        when kind == 2:
+            let nb: I32 = ptr_read_i32(ptr_add(r, 32))
+            # bitmap 补齐 8 已由调用方算？rows<=64 → nbytes 补齐 8：此处按补齐写
+            let nbp: I32 = ((nb + 7) / 8) * 8
+            let o1: I32 = a2_body_put(ctx, v1, nbp)
+            when o1 < 0:
+                ptr_free(bodyp)
+                return o1
+            a2_add_bufrec(ctx, o1, nb)
+        when kind == 3:
+            let dlen: I32 = ptr_read_i32(ptr_add(r, 32))
+            let ob: I32 = (rows + 1) * 4
+            let opad: I32 = ((ob + 7) / 8) * 8
+            let o1: I32 = a2_body_put(ctx, v1, opad)
+            when o1 < 0:
+                ptr_free(bodyp)
+                return o1
+            a2_add_bufrec(ctx, o1, ob)
+            let o2: I32 = a2_body_put(ctx, v2, dlen)
+            when o2 < 0:
+                ptr_free(bodyp)
+                return o2
+            a2_add_bufrec(ctx, o2, dlen)
+        when kind < 0 || kind > 3:
+            ptr_free(bodyp)
+            return A2_ERR_TYPE
+        i = i + 1
+    let blen: I32 = ptr_read_i32(ptr_add(ctx, 64))
+
+    # —— schema fb 构造（builder reset 到 4）——
+    a2_setpos(ctx, 4)
+    ptr_write_i32(ptr_add(ctx, 32), 0)
+    # targets 区（buf 内 @A2_TGT_OFF，tag→pos i32，tag 直接作索引偏移：tag 上限 380）
+    # 存目标：a2_tset(ctx, tag, pos) / a2_tget(ctx, tag)
+    let msg_s: I32 = a2_msg(ctx, 4, 1, 1, 0, 0)
+    when msg_s < 0:
+        ptr_free(bodyp)
+        return msg_s
+    let sch: I32 = a2_schema_tbl(ctx, 2)
+    when sch < 0:
+        ptr_free(bodyp)
+        return sch
+    a2_tset(ctx, 1, sch)
+    let vhead: I32 = a2_vec_head(ctx, ncols, 4)
+    a2_tset(ctx, 2, vhead)
+    # field uoff 占位（vec 元素）
+    i = 0
+    loop:
+        when i >= ncols: break
+        let fpos: I32 = a2_uoff(ctx, 300 + 10 * i + 3, 4)
+        i = i + 1
+    # strings 先记 target? —— strings 必须高地址：field/type 表 → strings ✓ 此序：
+    # type 表们 → field 表们？field 槽引用 type（更高地址）→ type 先建；field 槽引用
+    # string（更高）→ string 更后。序：type 表们 → field 表们 → strings ✓
+    i = 0
+    loop:
+        when i >= ncols: break
+        let r: Ptr = a2_rec(ctx, i)
+        let kind: I32 = ptr_read_i32(r)
+        let tt: I32 = 0
+        when kind == 0:
+            tt = 3
+        when kind == 1:
+            tt = 2
+        when kind == 2:
+            tt = 6
+        when kind == 3:
+            tt = 5
+        let fpos: I32 = a2_field(ctx, 100 + 10 * i + 1, tt, 200 + 10 * i + 1)
+        when fpos < 0:
+            ptr_free(bodyp)
+            return fpos
+        a2_tset(ctx, 300 + 10 * i + 3, fpos)
+        i = i + 1
+    i = 0
+    loop:
+        when i >= ncols: break
+        let r: Ptr = a2_rec(ctx, i)
+        let kind: I32 = ptr_read_i32(r)
+        let tp0: I32 = 0
+        when kind == 0:
+            tp0 = a2_type_f64(ctx)
+        when kind == 1:
+            tp0 = a2_type_i64(ctx)
+        when kind == 2:
+            tp0 = a2_type_empty(ctx)
+        when kind == 3:
+            tp0 = a2_type_empty(ctx)
+        when tp0 < 0:
+            ptr_free(bodyp)
+            return tp0
+        a2_tset(ctx, 200 + 10 * i + 1, tp0)
+        i = i + 1
+    i = 0
+    loop:
+        when i >= ncols: break
+        let r: Ptr = a2_rec(ctx, i)
+        let s: I32 = a2_string(ctx, ptr_read_ptr(ptr_add(r, 8)))
+        when s < 0:
+            ptr_free(bodyp)
+            return s
+        a2_tset(ctx, 100 + 10 * i + 1, s)
+        i = i + 1
+    # 回填 schema 部分所有已登记 uoffs
+    let nua: I32 = ptr_read_i32(ptr_add(ctx, 32))
+    let uoff: Ptr = ptr_read_ptr(ptr_add(ctx, 24))
+    let b: Ptr = a2_buf(ctx)
+    i = 0
+    loop:
+        when i >= nua: break
+        let e: Ptr = ptr_add(uoff, i * 8)
+        let pos: I32 = ptr_read_i32(e)
+        let tag: I32 = ptr_read_i32(ptr_add(e, 4))
+        let tgt: I32 = a2_tget(ctx, tag)
+        a2_w32(b, pos, tgt - pos)
+        i = i + 1
+    # fb 尾 pad 到 8（官方 builder pad 到 minalign）
+    a2_al(ctx, 8)
+    # root 回填（buf[0..4]）
+    a2_w32(b, 0, msg_s)
+
+    # —— rb fb 构造（builder 续写；坐标继续增长 —— 两个 fb 共用 buf 无妨，rb fb 起点 =
+    # 4+msg_s? 不 —— **rb fb 是独立 fb**：root 独立。builder 继续：rb fb 起点 = 当前
+    # pos（记 sfb_end），rb 的 root 值 = 相对 rb fb 起点！坐标偏移 = sfb_end。
+    # 处理：rb 构造完取 pos_end，rb fb = buf[sfb_end..pos_end]，所有 tp/uoff 差值以
+    # sfb_end 为基 —— **uoff 回填 tgt-pos 自动相对** ✓（差值不变）；但 root = msg_r - sfb_end
+    # 需减。sfb_end = 4 + sfb_pad? —— schema fb 占 buf[0..sfb_end)，其中 root 4B + fb。
+    # 即 sfb_end = sfb_pad（pos 已含 root 4B 与 pad）。
+    let sfb_end: I32 = a2_pos(ctx)
+    # rb builder：重置 pos = sfb_end，uoffs 清（targets 保留）
+    a2_setpos(ctx, sfb_end + 4)   # rb fb 的 root u32 占 4B（坐标差 4 恒定）
+    ptr_write_i32(ptr_add(ctx, 32), 0)
+    # bufs/nodes 内容先写在**rb fb 之后的尾部区**（向量内容：nodes 每 (rows,0) 16B、
+    # bufs 每对 16B）—— 但向量必须在 uoff 目标的高地址 ✓（rb 表前向，向量后写）。
+    # 顺序：msg_r → rb 表 → nodes vec → bufs vec
+    let msg_r: I32 = a2_msg(ctx, 4, 3, 3, blen as I64, 1)
+    when msg_r < 0:
+        ptr_free(bodyp)
+        return msg_r
+    let rbt: I32 = 0
+    # rb 表（length i64 s0, nodes uoff s1, bufs uoff s2）—— 手写（复用通用收表）
+    ptr_write_i32(ptr_add(b, A2_NSL_OFF), 0)
+    a2_al(ctx, 4)
+    let vt_pos: I32 = a2_pos(ctx)
+    let k: I32 = 0
+    loop:
+        when k >= 10: break
+        a2_w8(b, vt_pos + k, 0)
+        k = k + 1
+    a2_setpos(ctx, vt_pos + 10)
+    a2_al(ctx, 4)
+    rbt = a2_pos(ctx)
+    a2_w32(b, rbt, 0)
+    a2_setpos(ctx, rbt + 4)
+    let ndo: I32 = a2_uoff(ctx, 4, 8)
+    a2_slot(ctx, 1, ndo, 4)
+    let bfo: I32 = a2_uoff(ctx, 5, 8)
+    a2_slot(ctx, 2, bfo, 4)
+    a2_al(ctx, 8)
+    let lno: I32 = a2_pos(ctx)
+    a2_w64(b, lno, rows as I64)
+    a2_slot(ctx, 0, lno, 8)
+    a2_setpos(ctx, lno + 8)
+    a2_al(ctx, 4)
+    let rc2: I32 = a2_end_table(ctx, vt_pos, rbt, 3)
+    when rc2 < 0:
+        ptr_free(bodyp)
+        return rc2
+    a2_tset(ctx, 4, rbt)
+    a2_tset(ctx, 5, rbt)   # 占位 —— nodes/bufs vec pos 在下面写
+    # nodes vec（struct: 每 (rows,0) 16B）
+    let nodes_pos: I32 = a2_vec_head(ctx, ncols, 8)
+    a2_tset(ctx, 3, rbt)
+    a2_tset(ctx, 4, nodes_pos)
+    i = 0
+    loop:
+        when i >= ncols: break
+        a2_w64(b, a2_pos(ctx), rows as I64)
+        a2_w64(b, a2_pos(ctx) + 8, 0)
+        a2_setpos(ctx, a2_pos(ctx) + 16)
+        i = i + 1
+    # bufs vec
+    let nbu: I32 = ptr_read_i32(ptr_add(b, A2_NBUFS_OFF))
+    let bufs_pos: I32 = a2_vec_head(ctx, nbu, 8)
+    a2_tset(ctx, 5, bufs_pos)
+    i = 0
+    loop:
+        when i >= nbu: break
+        let e: Ptr = ptr_add(b, A2_BUFS_OFF + i * 16)
+        a2_w64(b, a2_pos(ctx), ptr_read_i64(e))
+        a2_w64(b, a2_pos(ctx) + 8, ptr_read_i64(ptr_add(e, 8)))
+        a2_setpos(ctx, a2_pos(ctx) + 16)
+        i = i + 1
+    # 回填 rb 部分 uoffs
+    let nurb: I32 = ptr_read_i32(ptr_add(ctx, 32))
+    i = 0
+    loop:
+        when i >= nurb: break
+        let e: Ptr = ptr_add(uoff, i * 8)
+        let pos: I32 = ptr_read_i32(e)
+        let tag: I32 = ptr_read_i32(ptr_add(e, 4))
+        let tgt: I32 = a2_tget(ctx, tag)
+        a2_w32(b, pos, tgt - pos)
+        i = i + 1
+    a2_al(ctx, 8)
+    let rfb_end: I32 = a2_pos(ctx)
+    a2_w32(b, sfb_end, msg_r - sfb_end)
+    let rfb_len: I32 = rfb_end - sfb_end
+
+    # —— 帧拼装 ——
+    # schema 帧: FFFFFFFF + mlen(=sfb_pad-4) + fb[sfb.. ] + pad；注意 fb 起点 = buf[4..]
+    #   mlen = sfb_pad - 4 - 4? 重算：buf[0..4]=root（schema fb 的一部分）→ schema fb =
+    #   buf[0..sfb_end)，len = sfb_end。帧 = FFFFFFFF + sfb_end + fb + pad%8。
+    # rb 帧: FFFFFFFF + rfb_len + buf[sfb_end..rfb_end] + pad%8 + body[0..blen]
+    # EOS: 8B
+    let total: I32 = 8 + sfb_end + ((-sfb_end) % 8 + 8) % 8 + 8 + rfb_len + ((-rfb_len) % 8 + 8) % 8 + blen + 8
+    when outcap < total:
+        ptr_free(bodyp)
+        return A2_ERR_MEM
+    let p: I32 = 0
+    # schema 帧
+    a2_w32(out, p, -1)
+    a2_w32(out, p + 4, sfb_end)
+    p = p + 8
+    ptr_memcpy(ptr_add(out, p), ptr_add(b, 0), sfb_end as U64)
+    p = p + sfb_end
+    loop:
+        when p % 8 == 0: break
+        a2_w8(out, p, 0)
+        p = p + 1
+    # rb 帧
+    a2_w32(out, p, -1)
+    a2_w32(out, p + 4, rfb_len)
+    p = p + 8
+    ptr_memcpy(ptr_add(out, p), ptr_add(b, sfb_end), rfb_len as U64)
+    p = p + rfb_len
+    loop:
+        when p % 8 == 0: break
+        a2_w8(out, p, 0)
+        p = p + 1
+    ptr_memcpy(ptr_add(out, p), bodyp, blen as U64)
+    p = p + blen
+    # EOS
+    a2_w32(out, p, -1)
+    a2_w32(out, p + 4, 0)
+    p = p + 8
+    ptr_free(bodyp)
+    when p != total:
+        return A2_ERR_INNER
+    return total
+

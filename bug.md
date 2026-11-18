@@ -21837,3 +21837,92 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - **CI 入口实跑（`tests/ci.sh --fast`）**：在最终树上执行 → rc=0、`RESULT: PASS`（build + 静态扫描 **files=230 clean=230 total_errors=0** + 引导器健壮性 **PASS=6 FAIL=0 SKIP=1**，ASan 档因 `make clean` 清掉 `bin/bscc-asan` 而 SKIP，已重建恢复）。
 
 
+
+## §322（2026-11-18）T-TOOL-BINTRACE 收口：交付件重建读数留档 + 按件名对表
+
+- **病**（§293 那族）：`tests/bshost_only_rebuild.sh` 只印即时 `ok/fail` 件数，读数不落档 ⇒ 「哪一件交付件这一轮新漂移」不可归因；`ok=6/7` 的件数会把「换了一件漂」和「多漂一件」混成同一个读数。
+- **改**：① `bshost_only_rebuild.sh` 每件印**稳定判线** `bor.<件名> ok|fail`（bshost/bslsp/bsagent/bsclientgui + 定点/运行链/jit 共 7 条；od diff 只给人看不进判线）；② 金标 `tests/expected/bshost_only_rebuild.out`（7 判线期望全绿）；③ 新门禁 `tests/bor_gate.sh`：判线与金标逐行对表，**判线缺席也红**、**多出判线也红**、**判线全绿但脚本 rc≠0 也红**（计数与判线打架 = 判据自身坏）；④ 接进 `all_gates.sh` 第 20 道（头部清单与 GATES 数组同步 19→20，上限 240 秒——由实测 ~75 秒推出，不是拍的）。
+- **顺带**：bin/bsagent 与源码真漂移（cmp 不一致，§289 的修复没进交付件）——按源码重建装回，7/7 全绿。
+- **量具自红**（T-TOOL-GATEBIT 精神）：破坏 `bin/bsagent` 一字节 ⇒ bor_gate 精确红到 `bor.bsagent` 一条，其余 6 件不受牵连；还原后复绿。
+- **验证**：`all_gates --gate=bor_gate.sh` PASS（74.156s）；`xref_ledger` PASS（未定义引用 0）；`scan` 255 clean；`=gap_todo` PASS（T-TOOL-BINTRACE 记收讫）。
+
+## §323（2026-11-18）T-TOOL-GATEBIT ②收口：量具的量具登记表落金标 + 接成门
+
+- **病**（§303 留下的半条）：`inject_gate_bite.py` 的登记表结果只在终端打印，「这道门判据能红」的证据随终端滚动消失；把它接成门曾被估算为要在多处读数里各改一次道数而搁置。
+- **改**：① 金标 `tests/expected/gate_bite.out`——25 条**稳定判线**（`条目名 期望->读到 落位`）；自报秒数与 rc 是**读数**不是判据，不进对表；② 新门禁 `tests/gatebite_gate.sh`：跑登记表（9 条注入 × 基线/注入/还原三档），判线与金标逐行对表——缺席/多出/落位不符一律红，工具 rc≠0 直接红；③ 接进 `all_gates.sh` 第 21 道（头表+GATES 同步 20→21，上限 600 秒由实测 ~172 秒推出）。
+- **量具自红**：改金标一判线（✓→✗）⇒ 精确红 2 条（期望不符 + 实测多出），其余 24 条不受牵连；还原复绿。
+- **验证**：`all_gates --gate=gatebite_gate.sh` PASS（172.350s，预算 28.7%）；`=gap_todo` PASS（② 记收讫，`sema_cross` 与 `--full` 三道仍未配，账本留名）。
+
+## §324（2026-11-18）AIFF SSND offset：从「非零明拒」到「按规范平移 + 越界明拒」
+
+- **病**（§261 留下的欠账，gap_todo `T-AUD-AIFF-OFFSET`）：SSND 的 `offset` 字段
+  非零一律 `return null`。当时量到 python `aifc` 根本不消费这个字段（offset=4 照样
+  从 data[0] 读）——「按规范平移」在本机没有独立读手可对照，于是按「没有裁判的
+  语义不猜」明拒。代价：一份**完全合法**的 AIFF（AIFF 1.3 规范明文定义 offset）
+  被当坏件拒掉。
+- **修**（路线②，want 明文允许）：`aiff.bs` 消费 offset —— 样本区起点 =
+  `ssnd_off + offset`（`ssnd_off` 已含 8 字节 offset/blksize 头）；负值、或平移后
+  越出 SSND 数据区 / 文件尾仍明拒。拒语义从「非零即拒」**收紧**为「越界即拒」，
+  明拒的地盘没有变大：原来拒掉的合法文件现在解得动，原来就该拒的照样拒。
+- **裁判分歧记账（这是本节存在的第一理由）**：正例 `a16_off8` 的真值是**规范
+  手算**的（offset=8 ⇒ 8 字节垫料后才是第一样本），与 `aifc` 的读数**有意不一致**
+  —— aifc 读到的是垫料。金标钉的是规范读数；夹具自检里 aifc 腿对这一张跳过
+  字节比对，注明分歧原因。这不是本仓缺陷，是第二家读手自身的缺口。
+- **夹具**：`r_ssndoff` 从 offset=4（合法）改为 offset=1000（越出数据区）；
+  新正例 `a16_off8`（offset=8、blksize=1）。★夹具脚本 `ssnd()` 会对 vals 再跑
+  一次 `pack_samples`，带垫料的块必须手工 `chunk(b'SSND', ...)` 拼。
+- **门禁**：金标 269→282 判线（a16_off8 十三条：ptr/ch/sr/fr/dep/fmt/slen/lay/
+  q0..q3/bits）；`TO_UNITS` 常量同步。
+- **注入**：`ssnd_offset_ignored`（`ssnd_sk` 置 0）红 6 条精确对表：
+  `a16_off8.q0..q3`、`a16_off8.bits`（读到垫料）、`rej.ssndoff`（越界档被静默
+  接受）—— 正反两面一次盖住。
+- **教训**：「明拒要有名字」这条 est_note 有效的另一面是——**拒也要有边界**。
+  「非零即拒」把规范明文定义的字段整个拒掉，其实是一种过宽的明拒；收窄到
+  「越界即拒」后，明拒只保护真正没有裁判的地带（语义本身），不再替自己的
+  偷懒挡箭。
+
+## §325（2026-11-18）T-COMP-LIT6DIG 短期项：位型判据成门 + hub_shape 修复；jpeg 站点待裁判链
+
+- **病**（§264 时代现场探针量的）：不带 `f` 后缀的浮点字面量被 `%f` 六位小数
+  重吐——`0.33333334` 落成 f32(0.333333)（偏 −12 ULP）、f64 pi 落成
+  f64(3.141593)。**没有一格判据在看**：`--check` 不报、scan 不报、金标自洽。
+- **位型判据（want ② 明文要的那格）**：新门禁 `tests/cases/float_lit.bs`
+  8 判线——f64 pi（0x400921FB54442D18，小端 lo=1413754136 / hi=1074340347）
+  带 f 必须逐半等于手算真值；不带 f 的低半必须**不同**；f32 0.33333334f =
+  1051372203 同理；另钉 `nf_hi_same`（六位重吐只动尾数低位 ⇒ 高半巧合相同
+  是数学事实，钉住它防止后人「顺手修成全 64 位比较」反而失真）。
+- **修复站点**：`hub_shape.bs` 的 SHAPE_PI / SHAPE_TWO_PI / SHAPE_D2R 各补
+  一个 `f`（F64 档同样走「按 lexeme 原样吐出」支，实测 flit.d2r 两半精确）。
+- **jpeg.bs:524 站点没有落**：补 `f` 会改编码字节 ⇒ 活体夹具
+  （arenc_*.jpg 由本仓编码器落盘、.ref 由本机 djpeg 产）必须整链重生成，
+  而本机 djpeg（/tmp/opencode/jt3）已不在——中途试落导致 jpeg/
+  jpeg_arith_enc/jpeg_arith_enc12 三案 n±1/bytes 红，已回退并 `git checkout`
+  恢复三案金标；jpeg 家族 5 案全绿。修复待 djpeg 可用，账本留名。
+- **教训**：这类「金标自洽」缺陷修复的成本不在改那一个字母，而在**下游
+  活体夹具的再裁判链**——先确认裁判（djpeg）在场，再动受害站点。
+
+## §326（2026-11-18）T-SUB-JUDGE 收口：字幕拿到外部裁判（pysrt + webvtt-py）
+
+- **病**（§269 时代的形状）：SRT 150 格 / VTT 156 格证的都是「自家两层各自
+  陈述一遍 + 与手推真值相符」——本机 `ffprobe` 不存在、`import webvtt` /
+  `import pysrt` 双双 ModuleNotFoundError，字幕是全仓少数**没有第二家读数**的域。
+- **修**：两包装进 /tmp/vv（PEP 668 只挡系统 python，venv 可装）。新量具
+  `tests/tools/ref_subtitle.py`：15 张正档夹具（与门禁内嵌串逐字同源）交给
+  pysrt / webvtt-py 逐 cue 解析，条数 + 起止 + 文本与手推真值对表 —— **15/15 OK**。
+  金标 `tests/expected/subtitle_aref.out`；第 22 道门 `subtitle_aref_gate.sh`
+  （金标逐行 diff；量具自红验证：改金标一行精确红）。
+- **裁判分歧三条（按 want 的规矩：记账，不改实现）**：
+  ① VTT notetail——NOTE 块内带时序行的 hidden 块，本仓算 1 条 cue、
+     webvtt-py 算 2 条：本仓把 NOTE 块体**整体**当注释是对的（时序行出现在
+     NOTE 里不是 cue 起点），裁判更松；分歧夹具不进对表集。
+  ② `<i>hi</i>`——webvtt-py 剥标签收下，本仓 `TT_E_MARK` 明拒：这是
+     T-SUB-STYLE 的地盘（标签文法没裁判就没槽位），收与拒都等那条立项。
+  ③ `&amp;`——webvtt-py 保留原样，本仓 VTT 连 `&` 一起拒：同上。
+- **SKIP 档的教训（§297 的回声）**：gate 初版在裁判 python 不在场时
+  `exit 2` 想当 SKIP——聚合器没有 SKIP 档（rc==0 + RESULT: PASS 才绿），
+  事实上那会把「环境缺裁判」装成过。改为：不在场 = 红 + 把原因说清
+  （是环境缺裁判，不是实现漂移），装回即复绿。
+- **对金标判据形状的印证**：15 张全对表说明本仓 SRT/VTT 的**正档口径**
+  （序号、BOM、CRLF、无尾换行、NOTE/STYLE/REGION/X-TIMESTAMP-MAP/短时戳/
+  元数据行、`A & B`）与两家主流解析器一致——之前 150/156 格里手推的
+  真值方向是对的。

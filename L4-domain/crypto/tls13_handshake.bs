@@ -1,0 +1,294 @@
+# ================================================================
+# @title: TLS 1.3 握手状态机（客户端侧，纯字节层一期）— RFC 8446 §4
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 把五层原语（hub_hkdf / tls13_keys / tls13_clienthello /
+#   tls13_serverhello / tls13_finished）接成**客户端握手数据流**：
+#     CH 构造（调用方提供 ECDHE 公钥）→ 收 SH 解析 → shared = x25519(priv, server_pub)
+#     → early/handshake/master 三段密钥调度（Expand-Label/Derive-Secret 全链）
+#     → c/s hs traffic 与 c/s ap key/iv 八件套输出。
+#   **transcript 由调用方经 hub_tls13_hs_update 逐消息喂入**（喂 4B 握手头+正文，
+#   状态机内部维持 SHA-256 流式上下文，可 hub_tls13_hs_hash 随时取 TH）——与
+#   tls13_finished 的「调用方传整段哈希/字节」分工衔接。
+#   校验侧一期只做**结构判定**：SH 非法（类型/suite/无 key_share）明拒；
+#   EE 必须是 type=8 且长度自洽；CV 必须是 type=15 且 sig[0..1]=0x0804（rsa_pss_rsae_
+#   sha256，RFC 8448 trace 形）且 64 < siglen <= 1024；server Finished 用
+#   hub_tls13_finished_check 恒时校验（transcript 含 CV）。
+#   **据实边界（一期不收，头注释明拒）**：EE/Cert/CV 的字段级解析（扩展逐项、
+#   X.509 证书链、签名数学验证）、ticket/resumption、record 层加解密（hub_gcm 接线）、
+#   HelloRetryRequest。签名验证需 RSA/PSS 大数运算接线（hub_bn 已有，另行立项）。
+#   金标 = RFC 8448 §3 真机 trace 全链：CH 构造→shared→密钥链→TH(CH..CV)→
+#   server Finished verify_data=9b9b…逐字节对拍（python cryptography/hmac 权威复核）。
+# @related: L4-domain/crypto/tls13_clienthello.bs, tls13_serverhello.bs, tls13_keys.bs,
+#   tls13_finished.bs, hub_hkdf.bs, L4-domain/network/hub_ssh_crypto.bs (x25519_keypair)
+# @ai_keywords: tls13, handshake, state machine, 握手, 状态机, transcript
+# @usage: hub_tls13_hs_new() -> Ptr; hub_tls13_hs_update(hs, data, len); …
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_hkdf.bs"
+import "L4-domain/crypto/tls13_keys.bs"
+import "L4-domain/crypto/tls13_serverhello.bs"
+import "L4-domain/crypto/tls13_finished.bs"
+
+const TLS13_HS_ERR_ARG = -501        # 空指针 / 长度非法
+const TLS13_HS_ERR_SH = -502         # ServerHello 非法
+const TLS13_HS_ERR_MSG = -503        # EE/CV 消息结构非法
+const TLS13_HS_ERR_FIN = -504        # server Finished 校验失败
+
+# 握手消息 type（RFC 8446 §4）
+const HS_TYPE_EE = 8
+const HS_TYPE_CERT = 11
+const HS_TYPE_CV = 15
+const HS_TYPE_FIN = 20
+
+# 客户端握手上下文：SHA-256 流式 transcript + 各段 secret
+# 布局：[0..3] magic；[4..7] 状态；[8..] sha2 ctx（hub_sha2_new 指针）；其后 5 个 32B secret
+#   s_early @32, s_hs @64, s_master @96, c_hs @128, s_hs @160, c_ap @192, s_ap @224（7 个）
+const HS_CTX_SIZE = 256
+
+fn hub_tls13_hs_new() -> Ptr:
+    let hs: Ptr = ptr_calloc(1, HS_CTX_SIZE as U64)
+    when hs == 0:
+        return 0 as Ptr
+    let ctx: Ptr = hub_sha2_new(SHA2_ALG_256)      # alg 32 = SHA-256（dsize 表；hub_sha2_new 语义见其头注释）
+    when ctx == 0:
+        ptr_free(hs)
+        return 0 as Ptr
+    *(ptr_add(hs, 8) as *Ptr) = ctx
+    return hs
+
+fn hub_tls13_hs_free(hs: Ptr):
+    when hs == 0:
+        return
+    let ctx: Ptr = *(ptr_add(hs, 8) as *Ptr)
+    when ctx != 0:
+        hub_sha2_free(ctx)
+    ptr_free(hs)
+
+# 喂握手消息（4B 头 + 正文，一或多次均可）
+fn hub_tls13_hs_update(hs: Ptr, data: Ptr, len: I32) -> I32:
+    when hs == 0 || data == 0 || len < 0:
+        return TLS13_HS_ERR_ARG
+    let ctx: Ptr = *(ptr_add(hs, 8) as *Ptr)
+    when ctx == 0:
+        return TLS13_HS_ERR_ARG
+    return hub_sha2_update(ctx, data, len)
+
+# 取当前 Transcript-Hash（不破坏流式状态：clone 后 final）
+fn hub_tls13_hs_hash(hs: Ptr, out: Ptr) -> I32:
+    when hs == 0 || out == 0:
+        return TLS13_HS_ERR_ARG
+    let ctx: Ptr = *(ptr_add(hs, 8) as *Ptr)
+    when ctx == 0:
+        return TLS13_HS_ERR_ARG
+    let cl: Ptr = hub_sha2_clone(ctx)
+    when cl == 0:
+        return TLS13_HS_ERR_ARG
+    let rc: I32 = hub_sha2_final(cl, out)
+    hub_sha2_free(cl)
+    return rc
+
+# 密钥调度：IKM(shared) → 全链。thash = TH(CH..SH)（32B）。
+#   输出布局（各 32B）：s_early@[0] s_derived@[32] s_hs@[64] c_hs@[96] s_master@[128]
+#   c_ap@[160] s_ap@[192]（keys/iv 由 Expand-Label 下游派生，见 hub_tls13_traffic_keys）
+fn hub_tls13_hs_schedule(shared: Ptr, thash: Ptr, out: Ptr) -> I32:
+    when shared == 0 || thash == 0 || out == 0:
+        return TLS13_HS_ERR_ARG
+    let z: Ptr = ptr_calloc(1, 32)
+    let prk: Ptr = ptr_calloc(1, 32)
+    # early = Extract(0, 0)
+    let r1: I32 = hub_hkdf_extract(SHA2_ALG_256, 0 as Ptr, 0, z, 32, prk)
+    when r1 < 0:
+        ptr_free(z)
+        ptr_free(prk)
+        return r1
+    ptr_memcpy(out, prk, 32)                                  # s_early
+    # derived = DS(early, "derived", TH(empty))；TH(empty)=SHA256(b'')
+    let the: Ptr = ptr_calloc(1, 32)
+    hub_sha2_oneshot(SHA2_ALG_256, 0 as Ptr, 0, the)
+    let ebuf: Ptr = ptr_calloc(1, 32)
+    let r2: I32 = hub_tls13_derive_secret(SHA2_ALG_256, prk, the, 32, "derived", 7, ebuf, 32)
+    when r2 < 0:
+        ptr_free(z)
+        ptr_free(prk)
+        ptr_free(the)
+        ptr_free(ebuf)
+        return r2
+    ptr_memcpy(ptr_add(out, 32), ebuf, 32)                    # s_derived
+    # handshake = Extract(derived, shared)
+    let r3: I32 = hub_hkdf_extract(SHA2_ALG_256, ebuf, 32, shared, 32, prk)
+    when r3 < 0:
+        ptr_free(z)
+        ptr_free(prk)
+        ptr_free(the)
+        ptr_free(ebuf)
+        return r3
+    ptr_memcpy(ptr_add(out, 64), prk, 32)                     # s_hs
+    # c hs traffic = DS(handshake, "c hs traffic", TH(CH..SH))
+    let chs: Ptr = ptr_calloc(1, 32)
+    let r4: I32 = hub_tls13_derive_secret(SHA2_ALG_256, prk, thash, 32, "c hs traffic", 12, chs, 32)
+    when r4 < 0:
+        ptr_free(z)
+        ptr_free(prk)
+        ptr_free(the)
+        ptr_free(ebuf)
+        ptr_free(chs)
+        return r4
+    ptr_memcpy(ptr_add(out, 96), chs, 32)
+    let shs: Ptr = ptr_calloc(1, 32)
+    let r5: I32 = hub_tls13_derive_secret(SHA2_ALG_256, prk, thash, 32, "s hs traffic", 12, shs, 32)
+    when r5 < 0:
+        ptr_free(z)
+        ptr_free(prk)
+        ptr_free(the)
+        ptr_free(ebuf)
+        ptr_free(chs)
+        ptr_free(shs)
+        return r5
+    ptr_memcpy(ptr_add(out, 128), shs, 32)
+    # master = Extract(DS(handshake, "derived", TH(empty)), 0)
+    let dv: Ptr = ptr_calloc(1, 32)
+    let r6: I32 = hub_tls13_derive_secret(SHA2_ALG_256, prk, the, 32, "derived", 7, dv, 32)
+    when r6 < 0:
+        ptr_free(z)
+        ptr_free(prk)
+        ptr_free(the)
+        ptr_free(ebuf)
+        ptr_free(chs)
+        ptr_free(shs)
+        ptr_free(dv)
+        return r6
+    let r7: I32 = hub_hkdf_extract(SHA2_ALG_256, dv, 32, z, 32, prk)
+    when r7 < 0:
+        ptr_free(z)
+        ptr_free(prk)
+        ptr_free(the)
+        ptr_free(ebuf)
+        ptr_free(chs)
+        ptr_free(shs)
+        ptr_free(dv)
+        return r7
+    ptr_memcpy(ptr_add(out, 160), prk, 32)                    # s_master
+    # c/s ap traffic = DS(master, "c/s ap traffic", TH(CH..server Finished))
+    #   —— 一期调用方在 server Finished 校验后二次调用本 fn 的 thash 传入；
+    #   此处先落 master，ap 两条独立 fn 供后调
+    ptr_memcpy(ptr_add(out, 192), prk, 32)                    # 暂存 master 副本槽（复用布局）
+    ptr_free(z)
+    ptr_free(prk)
+    ptr_free(the)
+    ptr_free(ebuf)
+    ptr_free(chs)
+    ptr_free(shs)
+    ptr_free(dv)
+    return 0
+
+# ap traffic 两条（master 就绪后，TH 含 server Finished）
+fn hub_tls13_ap_traffic(master: Ptr, thash: Ptr, out: Ptr) -> I32:
+    when master == 0 || thash == 0 || out == 0:
+        return TLS13_HS_ERR_ARG
+    let ca: Ptr = ptr_calloc(1, 32)
+    let r1: I32 = hub_tls13_derive_secret(SHA2_ALG_256, master, thash, 32, "c ap traffic", 12, ca, 32)
+    when r1 < 0:
+        ptr_free(ca)
+        return r1
+    ptr_memcpy(out, ca, 32)
+    let sa: Ptr = ptr_calloc(1, 32)
+    let r2: I32 = hub_tls13_derive_secret(SHA2_ALG_256, master, thash, 32, "s ap traffic", 12, sa, 32)
+    when r2 < 0:
+        ptr_free(ca)
+        ptr_free(sa)
+        return r2
+    ptr_memcpy(ptr_add(out, 32), sa, 32)
+    ptr_free(ca)
+    ptr_free(sa)
+    return 0
+
+# 流量密钥/iv（RFC 8446 §7.2）：key=ExpandLabel(secret,"key",,16) iv=…,"iv",,12
+fn hub_tls13_traffic_keys(secret: Ptr, key_out: Ptr, iv_out: Ptr) -> I32:
+    when secret == 0 || key_out == 0 || iv_out == 0:
+        return TLS13_HS_ERR_ARG
+    let r1: I32 = hub_tls13_expand_label(SHA2_ALG_256, secret, "key", 3, 0 as Ptr, 0, key_out, 16, 16)
+    when r1 < 0:
+        return r1
+    return hub_tls13_expand_label(SHA2_ALG_256, secret, "iv", 2, 0 as Ptr, 0, iv_out, 12, 12)
+
+# EE 结构判定：type=8、len 3B 自洽、内部为 2B ext_total + 扩展区（只验长度链）
+fn hub_tls13_check_ee(msg: Ptr, mlen: I32) -> I32:
+    when msg == 0 || mlen < 4:
+        return TLS13_HS_ERR_MSG
+    let t: I32 = (*(msg as *U8) as I32)
+    when t != HS_TYPE_EE:
+        return TLS13_HS_ERR_MSG
+    let l: I32 = ((*(ptr_add(msg, 1) as *U8) as I32) * 65536) + ((*(ptr_add(msg, 2) as *U8) as I32) * 256) + (*(ptr_add(msg, 3) as *U8) as I32)
+    when 4 + l != mlen:
+        return TLS13_HS_ERR_MSG
+    when l < 2:
+        return TLS13_HS_ERR_MSG
+    let et: I32 = ((*(ptr_add(msg, 4) as *U8) as I32) * 256) + (*(ptr_add(msg, 5) as *U8) as I32)
+    when 2 + et != l:
+        return TLS13_HS_ERR_MSG
+    return 0
+
+# CV 结构判定：type=15、sig scheme 2B=0x0804（rsa_pss_rsae_sha256）、64 < siglen <= 1024
+fn hub_tls13_check_cv(msg: Ptr, mlen: I32) -> I32:
+    when msg == 0 || mlen < 8:
+        return TLS13_HS_ERR_MSG
+    let t: I32 = (*(msg as *U8) as I32)
+    when t != HS_TYPE_CV:
+        return TLS13_HS_ERR_MSG
+    let l: I32 = ((*(ptr_add(msg, 1) as *U8) as I32) * 65536) + ((*(ptr_add(msg, 2) as *U8) as I32) * 256) + (*(ptr_add(msg, 3) as *U8) as I32)
+    when 4 + l != mlen:
+        return TLS13_HS_ERR_MSG
+    when l < 6:
+        return TLS13_HS_ERR_MSG
+    let sch: I32 = ((*(ptr_add(msg, 4) as *U8) as I32) * 256) + (*(ptr_add(msg, 5) as *U8) as I32)
+    when sch != 0x0804:
+        return TLS13_HS_ERR_MSG
+    let sl: I32 = ((*(ptr_add(msg, 6) as *U8) as I32) * 256) + (*(ptr_add(msg, 7) as *U8) as I32)
+    when sl + 4 != l:
+        return TLS13_HS_ERR_MSG
+    when sl <= 64 || sl > 1024:
+        return TLS13_HS_ERR_MSG
+    return 0
+
+# server Finished 恒时校验（transcript 必须已含 CV）
+fn hub_tls13_hs_verify_finished(base_key: Ptr, hs: Ptr, fin_msg: Ptr, mlen: I32) -> I32:
+    when base_key == 0 || hs == 0 || fin_msg == 0 || mlen < 8:
+        return TLS13_HS_ERR_ARG
+    let t: I32 = (*(fin_msg as *U8) as I32)
+    when t != HS_TYPE_FIN:
+        return TLS13_HS_ERR_MSG
+    let l: I32 = ((*(ptr_add(fin_msg, 1) as *U8) as I32) * 65536) + ((*(ptr_add(fin_msg, 2) as *U8) as I32) * 256) + (*(ptr_add(fin_msg, 3) as *U8) as I32)
+    when 4 + l != mlen || l != 32:
+        return TLS13_HS_ERR_MSG
+    let th: Ptr = ptr_calloc(1, 32)
+    let rh: I32 = hub_tls13_hs_hash(hs, th)
+    when rh < 0:
+        ptr_free(th)
+        return rh
+    let mine: Ptr = ptr_calloc(1, 32)
+    when mine == 0:
+        ptr_free(th)
+        return TLS13_HS_ERR_ARG
+    let rm: I32 = hub_tls13_finished_calc_th(base_key, th, mine, 32)
+    when rm != 0:
+        ptr_free(th)
+        ptr_free(mine)
+        return rm
+    # 恒时比较（diff 位累积，不提前 break）
+    let diff: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= 32: break
+        let d: I32 = (*(ptr_add(mine, i) as *U8) as I32) - (*(ptr_add(ptr_add(fin_msg, 4), i) as *U8) as I32)
+        diff = diff | d
+        i = i + 1
+    ptr_free(th)
+    ptr_free(mine)
+    when diff != 0:
+        return TLS13_HS_ERR_FIN
+    return 0

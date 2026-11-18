@@ -115,11 +115,14 @@ INJECTIONS = [
      "    aiff_w32be(hub_ptr_add(p, 4), total - 3)",
      ['enc.live.stale', 'enc8k.formlen', 'enc4.live.stale'], None),
 
-    # ⑩ SSND 的 offset 字段不再校验：非零率的那张被静默接受
+    # ⑩ SSND 的 offset 不再平移样本区（§324）：a16_off8 读到垫料、
+    #    越界 offset 的落点校验也一并失效
     ('ssnd_offset_ignored',
-     "    when aiff_r32be(hub_ptr_add(data, ssnd_hdr + 8)) != 0:",
-     "    when aiff_r32be(hub_ptr_add(data, ssnd_hdr + 8)) < 0:",
-     ['rej.ssndoff'], None),
+     "    let ssnd_sk: I32 = aiff_r32be(hub_ptr_add(data, ssnd_hdr + 8)) as I32",
+     "    let ssnd_sk: I32 = 0 as I32",
+     ['rej.ssndoff',
+      'a16_off8.q0', 'a16_off8.q1', 'a16_off8.q2', 'a16_off8.q3',
+      'a16_off8.bits'], None),
 
     # ⑪ 量化退回「×32767 后向零截断」：每个非零样本偏 1。
     #    ★2026-10-28（bug.md §263）这一族**搬到共享定义处**了：公式此前在 wav 与 aiff

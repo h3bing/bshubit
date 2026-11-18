@@ -190,6 +190,52 @@ INJECTS = [
             "recv 的内容来自真调用，不是「只判了 rc」。"
             "长度判线跟着红是**对的**：它们都在 recv 下游。",
     ),
+    dict(
+        name="ssh-send-invert",
+        old="when hub_ssh_tr_send(pipe.ctx, s.data, s.len as I32) <= 0:",
+        new="when hub_ssh_tr_send(pipe.ctx, s.data, s.len as I32) > 0:",
+        expect_red={"nsr.ssh.send", "nsr.ssh.send2"},
+        why="ssh 的 tr_send 成功判据取反 ⇒ 封包发送成功反而回 NET_ERR_SEND："
+            "「send 真把 SSH 二进制包送出」这一格承重。"
+            "nsr.ssh.close.send 不红是**对的**：net_conn_send 的 "
+            "NOT_CONNECTED 守卫在 send_fn 分派**之前**，state==CLOSED 直接回 -4，"
+            "走不到 send_impl —— 守卫层与实现层各管一段、互不搭车。"
+            "echo 判线不红也是对的：send 报错但门禁继续跑，夹具**收到了包**"
+            "（取反只坏返回值不坏发送）并正常回显，echo 仍绿 —— 恰好证明"
+            "这条注入只坏「返回值语义」不坏「字节真的送出」。",
+    ),
+    dict(
+        name="ssh-recv-free-skip",
+        old="""    when n < 0:
+        ptr_free(buf)
+        return NET_ERR_RECV
+    ptr_write_u8(ptr_add(buf, n), 0 as U8)
+    *(out as *Ptr) = buf
+    return n""",
+        new="""    when n < 0:
+        ptr_free(buf)
+        return NET_ERR_RECV
+    ptr_free(buf)
+    return n""",
+        expect_red={"nsr.ssh.echo", "nsr.ssh.echo2"},
+        why="ssh 的 recv 不再移交 payload 指针（收到后即 free、恒回长度）⇒ "
+            "out 里是旧堆内容 ⇒ echo 内容判线红："
+            "「recv 真把解包后的 payload 还给调用方」这一格承重。"
+            "长度判线 .n 不红是**对的**：长度判线读的是 recv 返回值（真 n），"
+            "不是 out 内容 —— 两条判线各自承重、互不搭车。",
+    ),
+    dict(
+        name="ssh-connect-cli-regress",
+        old="    let c: Ptr = hub_ssh_tr_connect(host, port)",
+        new="    let c: Ptr = 0 as Ptr",
+        expect_red={"nsr.ssh.connect", "nsr.ssh.send", "nsr.ssh.echo",
+                    "nsr.ssh.echo.n", "nsr.ssh.send2", "nsr.ssh.echo2",
+                    "nsr.ssh.echo2.n"},
+        why="ssh connect 恒失败（丢 hub_ssh_tr_connect）⇒ 状态停在非 CONNECTED："
+            "「ssh 行真接了传输层 socket 而非 CLI exec」这一格承重。"
+            "close.send 不红是对的：NOT_CONNECTED 检查在 send_impl 之前，"
+            "与 connect 无关。",
+    ),
 ]
 
 # ---------------------------------------------------------------- 执行

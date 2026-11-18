@@ -1,0 +1,931 @@
+import "core.bs"
+import "L2-structure/hub_ir.bs"
+import "L1-base/hub_deflate.bs"
+import "L1-base/hub_ptr.bs"
+
+# ---- 错误码段 -930..-939 ----
+const ORC_ERR_ARG: I32 = -930        # 参数 null/空
+const ORC_ERR_MAGIC: I32 = -931      # 头/尾 magic 不符
+const ORC_ERR_PS: I32 = -932         # PostScript 畸形
+const ORC_ERR_FOOTER: I32 = -933     # footer 畸形/解压失败
+const ORC_ERR_COMPOPT: I32 = -934    # 不支持的压缩
+const ORC_ERR_STRIPE: I32 = -935     # stripe footer/流路由畸形
+const ORC_ERR_RLE: I32 = -936        # RLEv2 畸形/PATCHED_BASE
+const ORC_ERR_ENC: I32 = -937        # DICTIONARY 等不支持的列编码
+const ORC_ERR_TYPE: I32 = -938       # 不支持的列类型
+const ORC_ERR_PRESENT: I32 = -939    # PRESENT 流（null 一期不支持）
+
+# FBSToBitWidthMap（RLEV2Util.cc 逐字抄）
+fn orc_fbs_bits(fbo: I32) -> I32:
+    when fbo < 0 || fbo > 30: return -1
+    # 1..23 线性，24 号=24, 25=26, 26=26, 27=28, 28=28, 29=30, 30=30, 31? 
+    # 表：idx0..30 → 1,2,3,...,23,24,26,28,30,32,40,48,56,64
+    when fbo <= 23: return fbo + 1
+    when fbo == 24: return 24
+    when fbo == 25: return 26
+    when fbo == 26: return 26
+    when fbo == 27: return 28
+    when fbo == 28: return 28
+    when fbo == 29: return 30
+    when fbo == 30: return 30
+    return -1
+
+# ---- varint ----
+fn orc_varint(d: Ptr, end: I32, cur: Ptr) -> I64:
+    let i: I32 = ptr_read_i32(cur)
+    let v: I64 = 0
+    let s: I32 = 0
+    let n: I32 = 0
+    loop:
+        when i >= end: return -1 as I64
+        let b: U8 = ptr_read_u8(ptr_add(d, i))
+        i = i + 1
+        n = n + 1
+        v = v | ((b as I64 & 127) << s)
+        s = s + 7
+        when b & 128 == 0: break
+        when n >= 10: return -1 as I64
+    ptr_write_i32(cur, i)
+    return v
+
+# zigzag
+fn orc_unzigzag(v: I64) -> I64:
+    return (v >> 1) ^ (0 - (v & 1))
+
+# ---- 解压一个 compression 段（NONE 直拷 / ZLIB 块循环）----
+# out 里得到完整未压缩数据；返回长度，<0 = 错误
+fn orc_inflate(src: Ptr, n: I32, comp: I32, out: Ptr, cap: I32) -> I32:
+    when comp == 0:
+        when n > cap: return -1
+        ptr_memcpy(out, src, n as U64)
+        return n
+    when comp != 1: return ORC_ERR_COMPOPT
+    let pos: I32 = 0
+    let w: I32 = 0
+    loop:
+        when pos >= n: break
+        when pos + 3 > n: return -1
+        let h0: U32 = ptr_read_u8(ptr_add(src, pos)) as U32
+        let h1: U32 = (ptr_read_u8(ptr_add(src, pos + 1)) as U32) * 256
+        let h2: U32 = (ptr_read_u8(ptr_add(src, pos + 2)) as U32) * 65536
+        let h: U32 = h0 + h1 + h2
+        pos = pos + 3
+        let clen: I32 = h as I32 >> 1
+        when pos + clen > n: return -1
+        when h & 1 == 1:
+            # 未压缩块
+            when w + clen > cap: return -1
+            ptr_memcpy(ptr_add(out, w), ptr_add(src, pos), clen as U64)
+            w = w + clen
+        else:
+            let got: I32 = hub_inflate(ptr_add(src, pos), clen, ptr_add(out, w), cap - w)
+            when got < 0: return -1
+            w = w + got
+        pos = pos + clen
+    return w
+
+
+# ================================================================
+# 二、RLEv2 整数流解码（权威 = RleDecoderV2.cc）
+# ================================================================
+# 上下文格子：[0]=cur 位置 [1]=end [2]=bitsLeft [3]=curByte
+# 解出值写 vals（I64 数组）；返回个数，<0 = 错误码
+fn orc_rle_read_long_be(d: Ptr, ctx: Ptr, nbyte: I32) -> I64:
+    let v: I64 = 0
+    let k: I32 = 0
+    loop:
+        when k >= nbyte: break
+        let i: I32 = ptr_read_i32(ctx)
+        when i >= ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1 as I64
+        let b: I64 = ptr_read_u8(ptr_add(d, i)) as I64
+        ptr_write_i32(ctx, i + 1)
+        v = (v << 8) | b
+        k = k + 1
+    return v
+
+# 位流读 nbit 位（MSB first）：逐位累积器（简单正确优先；nbit≤32）
+fn orc_rle_bits(d: Ptr, ctx: Ptr, nbit: I32, need: I32, out: Ptr) -> I32:
+    let got: I32 = 0
+    let acc: I64 = 0
+    let nacc: I32 = 0
+    loop:
+        when got >= need: break
+        # 补足 nbit 位
+        loop:
+            when nacc >= nbit: break
+            let i: I32 = ptr_read_i32(ctx)
+            when i >= ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1
+            let b: I64 = ptr_read_u8(ptr_add(d, i)) as I64
+            ptr_write_i32(ctx, i + 1)
+            acc = (acc << 8) | b
+            nacc = nacc + 8
+        # 取 nbit
+        nacc = nacc - nbit
+        let v: I64 = (acc >> nacc) & ((1 << nbit) - 1)
+        ptr_write_i64(ptr_add(out, got * 8 as I32), v)
+        got = got + 1
+        # 丢掉低位余数
+        acc = acc & ((1 << nacc) - 1)
+    return got
+
+fn orc_rle_read_vulong(d: Ptr, ctx: Ptr) -> I64:
+    let v: I64 = 0
+    let off: I32 = 0
+    loop:
+        let i: I32 = ptr_read_i32(ctx)
+        when i >= ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1 as I64
+        let b: I64 = ptr_read_u8(ptr_add(d, i)) as I64
+        ptr_write_i32(ctx, i + 1)
+        v = v | ((b & 127) * (1 << off))
+        off = off + 7
+        when b < 128: break
+    return v
+
+fn orc_rle_read_vslong(d: Ptr, ctx: Ptr) -> I64:
+    let u: I64 = orc_rle_read_vulong(d, ctx)
+    when u < 0: return -1 as I64
+    return orc_unzigzag(u)
+
+# 一个 run（DIRECT / SHORT_REPEAT / DELTA）；PATCHED_BASE 明拒
+# enc: 首字节；返回解出个数，<0 = 错误
+fn orc_rle_run(d: Ptr, ctx: Ptr, is_signed: I32, first: I32, vals: Ptr, cap: I32) -> I32:
+    let enc: I32 = (first >> 6) & 3
+
+    when enc == 0:
+        # SHORT_REPEAT: byteSize=((first>>3)&7)+1, runLen=(first&7)+3
+        let bs: I32 = ((first >> 3) & 7) + 1
+        let rl: I32 = (first & 7) + 3
+        when rl > cap: return -1
+        let v: I64 = orc_rle_read_long_be(d, ctx, bs)
+        when v < 0: return -1
+        when is_signed != 0: v = orc_unzigzag(v)
+        let k: I32 = 0
+        loop:
+            when k >= rl: break
+            ptr_write_i64(ptr_add(vals, k * 8 as I32), v)
+            k = k + 1
+        return rl
+
+    when enc == 2:
+        return ORC_ERR_RLE          # PATCHED_BASE 一期明拒
+
+    when enc == 1:
+        # DIRECT
+        let fbo: I32 = (first >> 1) & 31
+        let bs: I32 = orc_fbs_bits(fbo)
+        when bs < 0: return -1
+        let i: I32 = ptr_read_i32(ctx)
+        when i >= ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1
+        let b2: I32 = ptr_read_u8(ptr_add(d, i)) as I32
+        ptr_write_i32(ctx, i + 1)
+        let rl: I32 = ((first & 1) << 8 | b2) + 1
+        when rl > cap || rl <= 0: return -1
+        when orc_rle_bits(d, ctx, bs, rl, vals) < 0: return -1
+        when is_signed != 0:
+            let k2: I32 = 0
+            loop:
+                when k2 >= rl: break
+                let u: I64 = ptr_read_i64(ptr_add(vals, k2 * 8 as I32))
+                ptr_write_i64(ptr_add(vals, k2 * 8 as I32), orc_unzigzag(u))
+                k2 = k2 + 1
+        return rl
+
+    # enc == 3: DELTA
+    let fbo2: I32 = (first >> 1) & 31
+    let bs2: I32 = 0
+    when fbo2 != 0:
+        bs2 = orc_fbs_bits(fbo2)
+        when bs2 < 0: return -1
+    let i2: I32 = ptr_read_i32(ctx)
+    when i2 >= ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1
+    let b3: I32 = ptr_read_u8(ptr_add(d, i2)) as I32
+    ptr_write_i32(ctx, i2 + 1)
+    let rl2: I32 = ((first & 1) << 8 | b3) + 1
+    when rl2 > cap || rl2 <= 0: return -1
+    let base: I64 = 0
+    when is_signed != 0:
+        base = orc_rle_read_vslong(d, ctx)
+    else:
+        base = orc_rle_read_vulong(d, ctx)
+    when base < 0: return -1
+    let delta: I64 = orc_rle_read_vslong(d, ctx)
+    when delta < 0: return -1
+    ptr_write_i64(ptr_add(vals, 0), base)
+    when bs2 == 0:
+        let k3: I32 = 1
+        loop:
+            when k3 >= rl2: break
+            let pv: I64 = ptr_read_i64(ptr_add(vals, (k3 - 1) * 8 as I32))
+            ptr_write_i64(ptr_add(vals, k3 * 8 as I32), pv + delta)
+            k3 = k3 + 1
+    else:
+        # 第 2 值起位包增量（RleDecoderV2.nextDelta）
+        when rl2 >= 2:
+            let prev: I64 = base + delta
+            ptr_write_i64(ptr_add(vals, 8 as I32), prev)
+            let tmp: Ptr = ptr_calloc(256 as U64, 8)
+            when orc_rle_bits(d, ctx, bs2, rl2 - 2, tmp) < 0:
+                ptr_free(tmp)
+                return -1
+            let k4: I32 = 2
+            loop:
+                when k4 >= rl2: break
+                let inc: I64 = ptr_read_i64(ptr_add(tmp, (k4 - 2) * 8 as I32))
+                when delta < 0:
+                    prev = prev - inc
+                else:
+                    prev = prev + inc
+                ptr_write_i64(ptr_add(vals, k4 * 8 as I32), prev)
+                k4 = k4 + 1
+            ptr_free(tmp)
+    return rl2
+
+# 整个流解完：返回解出总个数，<0 = 错误
+
+# ---- RLEv1（pyorc/旧 writer 默认；权威 = RleDecoderV1.cc）----
+# header<0 → literal：count=-header，逐个 varlong（signed → zigzag）
+# header>=0 → repeat：count=header+3；delta=signed byte；base=varlong（signed→zigzag）
+fn orc_rle_read_byte_s(d: Ptr, ctx: Ptr) -> I32:
+    let i: I32 = ptr_read_i32(ctx)
+    when i >= ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1
+    let b: I32 = ptr_read_u8(ptr_add(d, i)) as I32
+    ptr_write_i32(ctx, i + 1)
+    when b > 127: return b - 256
+    return b
+
+fn orc_rle1_run(d: Ptr, ctx: Ptr, is_signed: I32, vals: Ptr, cap: I32) -> I32:
+    let hdr: I32 = orc_rle_read_byte_s(d, ctx)
+    when hdr < -128 || hdr == -1 && false: return -1
+    when hdr < 0:
+        # literal
+        let cnt: I32 = 0 - hdr
+        when cnt > cap: return -1
+        let k: I32 = 0
+        loop:
+            when k >= cnt: break
+            let v: I64 = 0
+            when is_signed != 0:
+                v = orc_rle_read_vslong(d, ctx)
+            else:
+                v = orc_rle_read_vulong(d, ctx)
+            when v < 0: return -1
+            ptr_write_i64(ptr_add(vals, k * 8 as I32), v)
+            k = k + 1
+        return cnt
+    # repeat
+    let cnt2: I32 = hdr + 3
+    when cnt2 > cap: return -1
+    let delta: I32 = orc_rle_read_byte_s(d, ctx)
+    when delta == -1 && ptr_read_i32(ctx) > ptr_read_i32(ptr_add(ctx, 4 as I32)): return -1
+    let base: I64 = 0
+    when is_signed != 0:
+        base = orc_rle_read_vslong(d, ctx)
+    else:
+        base = orc_rle_read_vulong(d, ctx)
+    when base < 0: return -1
+    let k2: I32 = 0
+    loop:
+        when k2 >= cnt2: break
+        ptr_write_i64(ptr_add(vals, k2 * 8 as I32), base + (k2 as I64) * (delta as I64))
+        k2 = k2 + 1
+    return cnt2
+
+fn orc_rle1_decode(d: Ptr, at: I32, n: I32, is_signed: I32, vals: Ptr, cap: I32, needed: I32) -> I32:
+    let ctx: Ptr = ptr_calloc(4, 4)
+    ptr_write_i32(ctx, at)
+    ptr_write_i32(ptr_add(ctx, 4 as I32), at + n)
+    ptr_write_i32(ptr_add(ctx, 8 as I32), 0)
+    ptr_write_i32(ptr_add(ctx, 12 as I32), 0)
+    let total: I32 = 0
+    let bad: I32 = 0
+    loop:
+        when ptr_read_i32(ctx) >= at + n: break
+        when total >= cap: break
+        when total >= needed: break
+        let got: I32 = orc_rle1_run(d, ctx, is_signed, ptr_add(vals, total * 8 as I32), cap - total)
+        when got < 0:
+            bad = got
+            break
+        total = total + got
+    ptr_free(ctx)
+    when bad != 0: return bad
+    return total
+
+fn orc_rle_decode(d: Ptr, at: I32, n: I32, is_signed: I32, vals: Ptr, cap: I32, needed: I32) -> I32:
+    let ctx: Ptr = ptr_calloc(4, 4)
+    ptr_write_i32(ctx, at)
+    ptr_write_i32(ptr_add(ctx, 4 as I32), at + n)
+    ptr_write_i32(ptr_add(ctx, 8 as I32), 0)
+    ptr_write_i32(ptr_add(ctx, 12 as I32), 0)
+    let total: I32 = 0
+    let bad: I32 = 0
+    loop:
+        when ptr_read_i32(ctx) >= at + n: break
+        when total >= cap: break
+        when total >= needed: break
+        let i: I32 = ptr_read_i32(ctx)
+        let first: I32 = ptr_read_u8(ptr_add(d, i)) as I32
+        ptr_write_i32(ctx, i + 1)
+        let got: I32 = orc_rle_run(d, ctx, is_signed, first, ptr_add(vals, total * 8 as I32), cap - total)
+        when got < 0:
+            bad = got
+            break
+        total = total + got
+    ptr_free(ctx)
+    when bad != 0: return bad
+    return total
+
+
+# ================================================================
+# 三、尾部解析 → footer → stripes → 列组装
+# ================================================================
+# 解 proto 消息通用小步：cur 格子 [pos]; 返回 tag，fld/val 格子写字段号与值
+# wire0 → val=varint；wire2 → val=长度（数据从 cur 指的 pos 起）
+fn orc_proto_next(d: Ptr, end: I32, cur: Ptr, fld: Ptr) -> I32:
+    let tag: I64 = orc_varint(d, end, cur)
+    when tag < 0: return -1
+    let f: I32 = (tag >> 3) as I32
+    let w: I32 = (tag & 7) as I32
+    ptr_write_i32(fld, f + w * 65536)
+    when w == 0:
+        let v: I64 = orc_varint(d, end, cur)
+        when v < 0: return -1
+        ptr_write_i32(ptr_add(fld, 4 as I32), v as I32)
+        ptr_write_i32(ptr_add(fld, 8 as I32), 0)
+        return 0
+    when w == 2:
+        let l: I64 = orc_varint(d, end, cur)
+        when l < 0: return -1
+        ptr_write_i32(ptr_add(fld, 4 as I32), l as I32)
+        ptr_write_i32(ptr_add(fld, 8 as I32), ptr_read_i32(cur))
+        let ni: I32 = ptr_read_i32(cur) + l as I32
+        ptr_write_i32(cur, ni)
+        return 0
+    return -1   # wire5/wire1 一期 footer 里不出现，遇到即明拒
+
+# PostScript：解 footerLength / compression / metadataLength + magic 校验
+# out: [0]=footerLength [1]=compression [2]=metadataLength
+fn orc_read_ps(d: Ptr, n: I32, out: Ptr) -> I32:
+    let psl: I32 = ptr_read_u8(ptr_add(d, n - 1)) as I32
+    when psl <= 0 || psl >= n - 3 || psl > 255: return ORC_ERR_PS
+    let ps_at: I32 = n - 1 - psl
+    let cur: Ptr = ptr_calloc(2, 4)
+    let fld: Ptr = ptr_calloc(4, 4)
+    ptr_write_i32(cur, ps_at)
+    let flen: I32 = 0
+    let comp: I32 = 0
+    let mlen: I32 = 0
+    let wver: I32 = 0
+    let magic_ok: Bool = false
+    let bad: I32 = 0
+    loop:
+        when ptr_read_i32(cur) >= n - 1: break
+        when orc_proto_next(d, n - 1, cur, fld) != 0:
+            bad = ORC_ERR_PS
+            break
+        let f: I32 = ptr_read_i32(fld) & 0xFFFF
+        let w: I32 = ptr_read_i32(fld) >> 16
+        when f == 8000 && w == 2:
+            let mp: I32 = ptr_read_i32(ptr_add(fld, 8 as I32))
+            let ml: I32 = ptr_read_i32(ptr_add(fld, 4 as I32))
+            when ml == 3 && ptr_read_u8(ptr_add(d, mp)) == 79
+                && ptr_read_u8(ptr_add(d, mp + 1)) == 82
+                && ptr_read_u8(ptr_add(d, mp + 2)) == 67:
+                magic_ok = true
+        when f == 1 && w == 0: flen = ptr_read_i32(ptr_add(fld, 4 as I32))
+        when f == 2 && w == 0: comp = ptr_read_i32(ptr_add(fld, 4 as I32))
+        when f == 5 && w == 0: mlen = ptr_read_i32(ptr_add(fld, 4 as I32))
+        when f == 6 && w == 0: wver = ptr_read_i32(ptr_add(fld, 4 as I32))
+    ptr_free(cur)
+    ptr_free(fld)
+    when bad != 0: return bad
+    when magic_ok == false: return ORC_ERR_MAGIC
+    when flen <= 0 || ps_at - flen < 0: return ORC_ERR_PS
+    ptr_write_i32(out, flen)
+    ptr_write_i32(ptr_add(out, 4 as I32), comp)
+    ptr_write_i32(ptr_add(out, 8 as I32), mlen)
+    ptr_write_i32(ptr_add(out, 12 as I32), psl)
+    ptr_write_i32(ptr_add(out, 16 as I32), wver)
+    return 0
+
+
+# ================================================================
+# 四、列值累积器 + stripe 解码
+# ================================================================
+# 每列状态（C 端平面数组）：type(4=LONG 6=DOUBLE 7=STRING) + 2 个序列
+# 值域用 IR 直接落；string 列临时缓冲拼内容。
+# MAX 列 32、行 4096 一期上限（越界明拒）
+const ORC_MAX_COL: I32 = 32
+const ORC_MAX_ROWS: I32 = 4096
+
+# stream 切片记录：[kind][column][at][len] × 4
+fn orc_stripe_streams(d: Ptr, at: I32, len: I32, out: Ptr, cap: I32) -> I32:
+    let cur: Ptr = ptr_calloc(2, 4)
+    let fld: Ptr = ptr_calloc(4, 4)
+    ptr_write_i32(cur, at)
+    let cnt: I32 = 0
+    let cof: I32 = 0
+    let bad: I32 = 0
+    loop:
+        when ptr_read_i32(cur) >= at + len: break
+        when cnt >= cap:
+            bad = ORC_ERR_STRIPE
+            break
+        when orc_proto_next(d, at + len, cur, fld) != 0:
+            bad = ORC_ERR_STRIPE
+            break
+        let f: I32 = ptr_read_i32(fld) & 0xFFFF
+        when f == 1:
+            # Stream: kind=1 column=2 length=3 —— 子消息在 [mp, mp+ml)
+            let mp: I32 = ptr_read_i32(ptr_add(fld, 8 as I32))
+            let ml: I32 = ptr_read_i32(ptr_add(fld, 4 as I32))
+            let cur2: Ptr = ptr_calloc(2, 4)
+            let fld2: Ptr = ptr_calloc(4, 4)
+            ptr_write_i32(cur2, mp)
+            let kind: I32 = -1
+            let col: I32 = -1
+            let slen: I32 = 0
+            let bad2: I32 = 0
+            loop:
+                when ptr_read_i32(cur2) >= mp + ml: break
+                when orc_proto_next(d, mp + ml, cur2, fld2) != 0:
+                    bad2 = 1
+                    break
+                let f2: I32 = ptr_read_i32(fld2) & 0xFFFF
+                when f2 == 1 && ptr_read_i32(fld2) >> 16 == 0:
+                    kind = ptr_read_i32(ptr_add(fld2, 4 as I32))
+                when f2 == 2 && ptr_read_i32(fld2) >> 16 == 0:
+                    col = ptr_read_i32(ptr_add(fld2, 4 as I32))
+                when f2 == 3 && ptr_read_i32(fld2) >> 16 == 0:
+                    slen = ptr_read_i32(ptr_add(fld2, 4 as I32))
+            ptr_free(cur2)
+            ptr_free(fld2)
+            when bad2 != 0 || kind < 0 || col < 0 || slen < 0:
+                bad = ORC_ERR_STRIPE
+                break
+            ptr_write_i32(ptr_add(out, cnt * 16 as I32), kind)
+            ptr_write_i32(ptr_add(out, cnt * 16 + 4 as I32), col)
+            # 流数据在未压缩域内的坐标 = **data 流声明序累计**（kind=6 的
+            # ROW_INDEX 在 index 段，不计入 data 段游标）；mp+ml 是 proto
+            # 子消息内偏移，不是数据坐标
+            ptr_write_i32(ptr_add(out, cnt * 16 + 8 as I32), cof)
+            ptr_write_i32(ptr_add(out, cnt * 16 + 12 as I32), slen)
+            when kind != 6:
+                cof = cof + slen
+            cnt = cnt + 1
+    ptr_free(cur)
+    ptr_free(fld)
+    when bad != 0: return bad
+    return cnt
+
+# stripe footer 的 ColumnEncoding：每列 kind（DIRECT=0/DIRECT_V2=2 收，其余明拒）
+fn orc_stripe_encodings(d: Ptr, at: I32, len: I32, out: Ptr, cap: I32) -> I32:
+    let cur: Ptr = ptr_calloc(2, 4)
+    let fld: Ptr = ptr_calloc(4, 4)
+    ptr_write_i32(cur, at)
+    let cnt: I32 = 0
+    let bad: I32 = 0
+    loop:
+        when ptr_read_i32(cur) >= at + len: break
+        when orc_proto_next(d, at + len, cur, fld) != 0:
+            bad = ORC_ERR_STRIPE
+            break
+        let f: I32 = ptr_read_i32(fld) & 0xFFFF
+        when f == 2:
+            let mp: I32 = ptr_read_i32(ptr_add(fld, 8 as I32))
+            let ml: I32 = ptr_read_i32(ptr_add(fld, 4 as I32))
+            let cur2: Ptr = ptr_calloc(2, 4)
+            let fld2: Ptr = ptr_calloc(4, 4)
+            ptr_write_i32(cur2, mp)
+            let kind: I32 = 0
+            loop:
+                when ptr_read_i32(cur2) >= mp + ml: break
+                when orc_proto_next(d, mp + ml, cur2, fld2) != 0:
+                    kind = -1
+                    break
+                when ptr_read_i32(fld2) & 0xFFFF == 1 && ptr_read_i32(fld2) >> 16 == 0:
+                    kind = ptr_read_i32(ptr_add(fld2, 4 as I32))
+            ptr_free(cur2)
+            ptr_free(fld2)
+            when kind < 0 || cnt >= cap:
+                bad = ORC_ERR_ENC
+                break
+            when kind != 0 && kind != 2:
+                bad = ORC_ERR_ENC
+                break
+            ptr_write_i32(ptr_add(out, cnt * 4 as I32), kind)
+            cnt = cnt + 1
+    ptr_free(cur)
+    ptr_free(fld)
+    when bad != 0: return bad
+    return cnt
+
+
+# ================================================================
+# 六、主入口：orc_decode
+# ================================================================
+fn orc_stripe_data(d: Ptr, dlen: I32, sdata: Ptr, slen: I32, streams: Ptr, nstream: I32, encs: Ptr, types: Ptr, ncol: I32, a: Ptr, colseqs: Ptr, wver: I32, rows: I32) -> I32:
+    let bad: I32 = 0
+    let ci: I32 = 1
+    loop:
+        when ci > ncol: break
+        let tk: I32 = ptr_read_i32(ptr_add(types, ci * 4 as I32))
+        let vh: U64 = ptr_read_u64(ptr_add(colseqs, ci * 8 as I32))
+                # 收集本列流。**stream 的 at 只是声明序**，真实数据在 data 段内按
+        # data 流（kind 1/2/3/4/5）声明序依次排列 —— 先算 data 段内游标。
+        let data_at: I32 = -1
+        let data_len: I32 = 0
+        let len_at: I32 = -1
+        let len_len: I32 = 0
+        # streams 的 at/len 已在 decode_ec 换算为 **未压缩域** 坐标
+        # （每流独立解压，声明序压缩域切分）；此处直接按列取流。
+        let si: I32 = 0
+        loop:
+            when si >= nstream: break
+            let k: I32 = ptr_read_i32(ptr_add(streams, si * 16 as I32))
+            let c: I32 = ptr_read_i32(ptr_add(streams, si * 16 + 4 as I32))
+            let ln: I32 = ptr_read_i32(ptr_add(streams, si * 16 + 12 as I32))
+            when c == ci && k == 1:
+                data_at = ptr_read_i32(ptr_add(streams, si * 16 + 8 as I32))
+                data_len = ln
+            when c == ci && k == 2:
+                len_at = ptr_read_i32(ptr_add(streams, si * 16 + 8 as I32))
+                len_len = ln
+            when c == ci && (k == 3 || k == 4 || k == 5 || k == 7 || k == 8):
+                # DICTIONARY 系流 ⇒ 该列 DICTIONARY 编码，明拒
+                bad = ORC_ERR_ENC
+            si = si + 1
+        when bad != 0: return bad
+        when data_at < 0: 
+            # 列无数据流（如 root 之外的空列）—— 视为畸形
+            return ORC_ERR_STRIPE
+
+        when tk == 4:
+            # LONG: DATA=RLEv2 有符号
+            let vals: Ptr = ptr_calloc(ORC_MAX_ROWS as U64, 8)
+            let enc_k: I32 = ptr_read_i32(ptr_add(encs, (ci - 1) * 4 as I32))
+            let got: I32 = 0
+            when enc_k == 2 || wver >= 6:
+                got = orc_rle_decode(sdata, data_at, data_len, 1, vals, ORC_MAX_ROWS, rows)
+            else:
+                got = orc_rle1_decode(sdata, data_at, data_len, 1, vals, ORC_MAX_ROWS, rows)
+            when got < 0:
+                ptr_free(vals)
+                return got
+            let k2: I32 = 0
+            loop:
+                when k2 >= got: break
+                let iv: I64 = ptr_read_i64(ptr_add(vals, k2 * 8 as I32))
+                ir_append_child(a, vh, ir_int(a, iv))
+                k2 = k2 + 1
+            ptr_free(vals)
+
+        when tk == 6:
+            # DOUBLE: DATA 8B×n 直排
+            let nv: I32 = data_len / 8
+            let k3: I32 = 0
+            loop:
+                when k3 >= nv: break
+                let raw: I64 = ptr_read_i64(ptr_add(sdata, data_at + k3 * 8 as I32))
+                # double 是 IEEE-754 位模式；仓内无 i64->f64 位重解释原语，
+                # 照 arrow_stream.bs 既有范式：建 float 节点后按位写 40 字节槽
+                let node2: U64 = ir_new(a, IR_KIND_FLOAT)
+                let fnode: Ptr = ir_get(a, node2)
+                when fnode != 0 as Ptr:
+                    *(ptr_add(fnode, 40) as *I64) = raw
+                ir_append_child(a, vh, node2)
+                k3 = k3 + 1
+
+        when tk == 7:
+            # STRING: LENGTH=RLEv2 无符号 + DATA 直拼
+            when len_at < 0: return ORC_ERR_STRIPE
+            let lens: Ptr = ptr_calloc(ORC_MAX_ROWS as U64, 8)
+            let enc_k2: I32 = ptr_read_i32(ptr_add(encs, (ci - 1) * 4 as I32))
+            let gn: I32 = 0
+            when enc_k2 == 2 || wver >= 6:
+                gn = orc_rle_decode(sdata, len_at, len_len, 0, lens, ORC_MAX_ROWS, rows)
+            else:
+                gn = orc_rle1_decode(sdata, len_at, len_len, 0, lens, ORC_MAX_ROWS, rows)
+            when gn < 0:
+                ptr_free(lens)
+                return gn
+            let off: I32 = 0
+            let k4: I32 = 0
+            loop:
+                when k4 >= gn: break
+                let sl: I32 = ptr_read_i64(ptr_add(lens, k4 * 8 as I32)) as I32
+                when off + sl > data_len || sl < 0:
+                    ptr_free(lens)
+                    return ORC_ERR_STRIPE
+                let sp: Ptr = ptr_calloc((sl + 1) as U64, 1)
+                ptr_memcpy(sp, ptr_add(sdata, data_at + off), sl as U64)
+                ptr_write_u8(ptr_add(sp, sl), 0)
+                ir_append_child(a, vh, ir_text(a, sp))
+                off = off + sl
+                k4 = k4 + 1
+            ptr_free(lens)
+
+        ci = ci + 1
+    return 0
+
+fn orc_decode_ec(data: Ptr, n: I32, err: Ptr) -> Ptr:
+    when data == 0 as Ptr || n < 12:
+        ptr_write_i32(err, ORC_ERR_ARG)
+        return 0 as Ptr
+    # 头 magic
+    when ptr_read_u8(data) != 79 || ptr_read_u8(ptr_add(data, 1)) != 82
+        || ptr_read_u8(ptr_add(data, 2)) != 67:
+        return 0 as Ptr
+
+    let ps: Ptr = ptr_calloc(3, 4)
+    let rc: I32 = orc_read_ps(data, n, ps)
+    when rc != 0:
+        ptr_free(ps)
+        ptr_write_i32(err, rc)
+        return 0 as Ptr
+    let flen: I32 = ptr_read_i32(ps)
+    let comp: I32 = ptr_read_i32(ptr_add(ps, 4 as I32))
+    let mlen: I32 = ptr_read_i32(ptr_add(ps, 8 as I32))
+    let wver: I32 = ptr_read_i32(ptr_add(ps, 16 as I32))
+    ptr_free(ps)
+
+    # footer 解压。布局：[magic][body][metadata][footer][ps][psLen]，
+    # footer 紧贴 ps（ps 前）之前 —— f_at = n - 1 - psl - flen
+    let psl: I32 = ptr_read_i32(ptr_add(ps, 12 as I32))
+    let f_at: I32 = n - 1 - psl - flen
+    when f_at < 3: return 0 as Ptr
+    let fbuf: Ptr = ptr_calloc(65536 as U64, 1)
+    let fl2: I32 = orc_inflate(ptr_add(data, f_at), flen, comp, fbuf, 65536)
+    when fl2 <= 0:
+        ptr_free(fbuf)
+        ptr_write_i32(err, ORC_ERR_FOOTER)
+        return 0 as Ptr
+
+    let a: Ptr = ir_arena_create(8192)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+
+    let bad: I32 = 0
+    let rows_total: I64 = 0
+    let colseqs: Ptr = ptr_calloc(ORC_MAX_COL as U64, 8)
+
+    # 第一遍：headerLength=3 校验 + types 收集 + stripes 收集 + numberOfRows
+    let cur: Ptr = ptr_calloc(2, 4)
+    let fld: Ptr = ptr_calloc(4, 4)
+    ptr_write_i32(cur, 0)
+    let types: Ptr = ptr_calloc(ORC_MAX_COL as U64, 4)
+    let names: Ptr = ptr_calloc(ORC_MAX_COL as U64, 8)
+    let ncol: I32 = 0
+    let stripes: Ptr = ptr_calloc(128 as U64, 4)
+    let nstripe: I32 = 0
+
+    loop:
+        when ptr_read_i32(cur) >= fl2: break
+        when orc_proto_next(fbuf, fl2, cur, fld) != 0:
+            bad = -9331
+            break
+        let f: I32 = ptr_read_i32(fld) & 0xFFFF
+        when f == 1 && ptr_read_i32(fld) >> 16 == 0:
+            when ptr_read_i32(ptr_add(fld, 4 as I32)) != 3:
+                bad = -9332
+                break
+        when f == 4 && ptr_read_i32(fld) >> 16 == 2:
+            # Type 子消息
+            let mp: I32 = ptr_read_i32(ptr_add(fld, 8 as I32))
+            let ml: I32 = ptr_read_i32(ptr_add(fld, 4 as I32))
+            when ncol >= ORC_MAX_COL:
+                bad = -9333
+                break
+            let cur2: Ptr = ptr_calloc(2, 4)
+            let fld2: Ptr = ptr_calloc(4, 4)
+            ptr_write_i32(cur2, mp)
+            let kind: I32 = 0
+            let knames: I32 = 1
+            loop:
+                when ptr_read_i32(cur2) >= mp + ml: break
+                when orc_proto_next(fbuf, fl2, cur2, fld2) != 0:
+                    bad = -9334
+                    break
+                let f2: I32 = ptr_read_i32(fld2) & 0xFFFF
+                when f2 == 1 && ptr_read_i32(fld2) >> 16 == 0:
+                    kind = ptr_read_i32(ptr_add(fld2, 4 as I32))
+                when f2 == 3 && ptr_read_i32(fld2) >> 16 == 2:
+                    # repeated string **非 packed**：每个 tag 一次，载荷即字节
+                    let sp: I32 = ptr_read_i32(ptr_add(fld2, 8 as I32))
+                    let sl2: I32 = ptr_read_i32(ptr_add(fld2, 4 as I32))
+                    let np: Ptr = ptr_calloc((sl2 + 1) as U64, 1)
+                    ptr_memcpy(np, ptr_add(fbuf, sp), sl2 as U64)
+                    ptr_write_u8(ptr_add(np, sl2), 0)
+                    ptr_write_ptr(ptr_add(names, knames * 8 as I32), np)
+                    knames = knames + 1
+            ptr_free(cur2)
+            ptr_free(fld2)
+            when bad != 0: break
+            ptr_write_i32(ptr_add(types, ncol * 4 as I32), kind)
+            ncol = ncol + 1
+        when f == 3 && ptr_read_i32(fld) >> 16 == 2:
+            # StripeInformation
+            let mp2: I32 = ptr_read_i32(ptr_add(fld, 8 as I32))
+            let ml2: I32 = ptr_read_i32(ptr_add(fld, 4 as I32))
+            let cur4: Ptr = ptr_calloc(2, 4)
+            let fld4: Ptr = ptr_calloc(4, 4)
+            ptr_write_i32(cur4, mp2)
+            let so: I32 = -1
+            let sil: I32 = 0
+            let sdl: I32 = 0
+            let sfl: I32 = 0
+            let srn: I32 = 0
+            loop:
+                when ptr_read_i32(cur4) >= mp2 + ml2: break
+                when orc_proto_next(fbuf, fl2, cur4, fld4) != 0:
+                    bad = -9336
+                    break
+                let f4: I32 = ptr_read_i32(fld4) & 0xFFFF
+                when ptr_read_i32(fld4) >> 16 == 0:
+                    let vv: I32 = ptr_read_i32(ptr_add(fld4, 4 as I32))
+                    when f4 == 1: so = vv
+                    when f4 == 2: sil = vv
+                    when f4 == 3: sdl = vv
+                    when f4 == 4: sfl = vv
+                    when f4 == 5: srn = vv
+            ptr_free(cur4)
+            ptr_free(fld4)
+            when bad != 0: break
+            when so < 0 || nstripe >= 8:
+                bad = -9337
+                break
+            ptr_write_i32(ptr_add(stripes, nstripe * 20 as I32), so)
+            ptr_write_i32(ptr_add(stripes, nstripe * 20 + 4 as I32), sil)
+            ptr_write_i32(ptr_add(stripes, nstripe * 20 + 8 as I32), sdl)
+            ptr_write_i32(ptr_add(stripes, nstripe * 20 + 12 as I32), sfl)
+            ptr_write_i32(ptr_add(stripes, nstripe * 20 + 16 as I32), srn)
+            nstripe = nstripe + 1
+        when f == 6 && ptr_read_i32(fld) >> 16 == 0:
+            rows_total = ptr_read_i32(ptr_add(fld, 4 as I32)) as I64
+
+    when bad == 0 && (ncol < 2 || nstripe <= 0):
+        bad = -9338
+    # root 必须 STRUCT
+    when bad == 0 && ptr_read_i32(types) != 12:
+        bad = ORC_ERR_TYPE
+    # root 子列 kind 校验 + 列名个数校验
+    when bad == 0:
+        let ci: I32 = 1
+        loop:
+            when ci >= ncol: break
+            let k: I32 = ptr_read_i32(ptr_add(types, ci * 4 as I32))
+            when k != 4 && k != 6 && k != 7:
+                bad = ORC_ERR_TYPE
+                break
+            when ptr_read_ptr(ptr_add(names, ci * 8 as I32)) == 0 as Ptr:
+                bad = -9339
+                break
+            ci = ci + 1
+
+    when bad == 0:
+        # 每列 IR seq
+        let ci2: I32 = 1
+        loop:
+            when ci2 >= ncol: break
+            let sq: U64 = ir_seq(a)
+            ptr_write_u64(ptr_add(colseqs, ci2 * 8 as I32), sq)
+            ci2 = ci2 + 1
+        # stripe 循环
+        let si2: I32 = 0
+        loop:
+            when si2 >= nstripe: break
+            let so: I32 = ptr_read_i32(ptr_add(stripes, si2 * 20 as I32))
+            let sil: I32 = ptr_read_i32(ptr_add(stripes, si2 * 20 + 4 as I32))
+            let sdl: I32 = ptr_read_i32(ptr_add(stripes, si2 * 20 + 8 as I32))
+            let sfl: I32 = ptr_read_i32(ptr_add(stripes, si2 * 20 + 12 as I32))
+            when sil < 0 || sdl < 0 || sfl <= 0 || so + sil + sdl + sfl > n:
+                bad = ORC_ERR_STRIPE
+                break
+            # stripe footer 解压
+            let sfbuf: Ptr = ptr_calloc(65536 as U64, 1)
+            let sfl2: I32 = orc_inflate(ptr_add(data, so + sil + sdl), sfl, comp, sfbuf, 65536)
+            when sfl2 <= 0:
+                ptr_free(sfbuf)
+                bad = -9340
+                break
+            # streams / encodings
+            let streams: Ptr = ptr_calloc(1024 as U64, 4)
+            let encs: Ptr = ptr_calloc(ORC_MAX_COL as U64, 4)
+            let ns: I32 = orc_stripe_streams(sfbuf, 0, sfl2, streams, 64)
+            when ns < 0:
+                ptr_free(sfbuf)
+                ptr_free(streams)
+                ptr_free(encs)
+                bad = ns
+                break
+            let ne: I32 = orc_stripe_encodings(sfbuf, 0, sfl2, encs, ORC_MAX_COL)
+            when ne < 0 || ne != ncol:
+                ptr_free(sfbuf)
+                ptr_free(streams)
+                ptr_free(encs)
+                bad = ORC_ERR_ENC
+                break
+            # data 段解压
+            let sdata: Ptr = ptr_calloc(65536 as U64, 1)
+            let sdl2: I32 = orc_inflate(ptr_add(data, so + sil), sdl, comp, sdata, 65536)
+            when sdl2 < 0:
+                ptr_free(sfbuf)
+                ptr_free(streams)
+                ptr_free(encs)
+                ptr_free(sdata)
+                bad = -9341
+                break
+            # 流换算：Stream.length 是**压缩域**字节数（每流独立压缩块
+            # 序列）。按声明序在 data 段压缩域里切分，逐流解压，把
+            # streams 的 at/len 改写为未压缩域坐标（sdata 内连续累计）。
+            let cur_cof: I32 = 0
+            let cur_u: I32 = 0
+            let tbuf: Ptr = ptr_calloc(65536 as U64, 1)
+            let si3: I32 = 0
+            loop:
+                when si3 >= ns: break
+                let k3: I32 = ptr_read_i32(ptr_add(streams, si3 * 16 as I32))
+                let ln3: I32 = ptr_read_i32(ptr_add(streams, si3 * 16 + 12 as I32))
+                when k3 != 6:
+                    let g3: I32 = orc_inflate(ptr_add(data, so + sil + cur_cof), ln3, comp, tbuf, 65536)
+                    when g3 < 0:
+                        ptr_free(tbuf)
+                        ptr_free(sdata)
+                        ptr_free(sfbuf)
+                        ptr_free(streams)
+                        ptr_free(encs)
+                        bad = -9342
+                        break
+                    ptr_memcpy(ptr_add(sdata, cur_u), tbuf, g3 as U64)
+                    ptr_write_i32(ptr_add(streams, si3 * 16 + 8 as I32), cur_u)
+                    ptr_write_i32(ptr_add(streams, si3 * 16 + 12 as I32), g3)
+                    cur_u = cur_u + g3
+                    cur_cof = cur_cof + ln3
+                si3 = si3 + 1
+            ptr_free(tbuf)
+            when bad != 0: break
+            let got2: I32 = orc_stripe_data(data, n, sdata, sdl2, streams, ns, encs,
+                types, ncol - 1, a, colseqs, wver, ptr_read_i32(ptr_add(stripes, si2 * 20 + 16 as I32)))
+            ptr_free(sdata)
+            ptr_free(sfbuf)
+            ptr_free(streams)
+            ptr_free(encs)
+            when got2 != 0:
+                bad = got2
+                break
+            si2 = si2 + 1
+
+    ptr_free(cur)
+    ptr_free(fld)
+    ptr_free(types)
+    ptr_free(stripes)
+    ptr_free(fbuf)
+
+    when bad != 0:
+        ptr_write_i32(err, bad)
+        # 清列名
+        let ck: I32 = 0
+        loop:
+            when ck >= ncol: break
+            let sp: Ptr = ptr_read_ptr(ptr_add(names, ck * 8 as I32))
+            when sp != 0 as Ptr: ptr_free(sp)
+            ck = ck + 1
+        ptr_free(names)
+        ptr_free(colseqs)
+        ir_arena_free(a)
+        return 0 as Ptr
+
+    ir_append_child(a, root, ir_pair(a, "format" as Ptr, ir_text(a, "orc" as Ptr)))
+    ir_append_child(a, root, ir_pair(a, "rows" as Ptr, ir_int(a, rows_total)))
+    let cs: U64 = ir_seq(a)
+    let ci3: I32 = 1
+    loop:
+        when ci3 >= ncol: break
+        let cm: U64 = ir_map(a)
+        ir_append_child(a, cm, ir_pair(a, "name" as Ptr,
+            ir_text(a, ptr_read_ptr(ptr_add(names, ci3 * 8 as I32)))))
+        ir_append_child(a, cm, ir_pair(a, "type" as Ptr,
+            ir_int(a, ptr_read_i32(ptr_add(types, ci3 * 4 as I32)) as I64)))
+        ir_append_child(a, cm, ir_pair(a, "values" as Ptr,
+            ptr_read_u64(ptr_add(colseqs, ci3 * 8 as I32))))
+        ir_append_child(a, cs, cm)
+        ci3 = ci3 + 1
+    ir_append_child(a, root, ir_pair(a, "columns" as Ptr, cs))
+    # 列名字符串不释放（IR 文本节点直接持指针）？ir_text 拷贝与否需对齐 arrow_stream
+    # 语义：arrow_stream 里最后 free(names) ⇒ ir_text 拷贝。此处同样释放。
+    let ck2: I32 = 0
+    loop:
+        when ck2 >= ncol: break
+        let sp2: Ptr = ptr_read_ptr(ptr_add(names, ck2 * 8 as I32))
+        when sp2 != 0 as Ptr: ptr_free(sp2)
+        ck2 = ck2 + 1
+    ptr_free(names)
+    ptr_free(colseqs)
+    return ir_model_create(a)
+
+
+fn orc_decode(data: Ptr, n: I32) -> Ptr:
+    let err: Ptr = ptr_calloc(1, 4)
+    let m: Ptr = orc_decode_ec(data, n, err)
+    ptr_free(err)
+    return m

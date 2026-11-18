@@ -1,0 +1,145 @@
+# ================================================================
+# @title: TLS 1.3 ServerHello 解析 — supported_versions/key_share 协商（纯字节层）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 解析 TLS1.3 ServerHello（RFC 8446 §4.1.3）：legacy_version 必须
+#   0x0303、random 32 字节、session_id 边界、cipher_suite 必须是本层 offer 的 TLS1.3
+#   套件之一、扩展里必须同时有 supported_versions（含 0x0304）与 key_share
+#   （x25519, 32 字节公钥）。产出：选中的套件、服务端 x25519 公钥。纯字节驱动，
+#   不碰状态机不碰 fd —— 可用 RFC 8448 §3 的 90 字节 ServerHello 逐字节对拍。
+#   边界明拒：长度越界一律拒（return 负数），不做任何猜测性读取。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/crypto/tls_consts.bs, L4-domain/crypto/tls13_clienthello.bs, L4-domain/crypto/tls13_keys.bs
+# @ai_keywords: tls13, serverhello, supported_versions, key_share, rfc8446, rfc8448
+# @usage: hub_tls13_parse_sh(sh: Ptr, n: I32, out: Ptr, outcap: I32) -> I32
+#          out 是 T13SH view 所在缓冲（T13SH_SIZE）；返回 0 成功 / 负数错误
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/tls_consts.bs"
+
+const T13SH_LEGACY_VER = 0x0303
+const T13SH_SIZE = 128
+const T13SH_SUITE = 0        # I32 @ 0：选中的套件
+const T13SH_PUB = 4          # 32 字节 @ 4：服务端 x25519 公钥
+const T13SH_SID = 36         # 32 字节 @ 36：session_id（ echoes 时的原样）
+const T13SH_SIDLEN = 68      # I32 @ 68
+const T13SH_EXTVER = 72      # I32 @ 72：supported_versions 里的 0x0304
+
+const T13SH_ERR_SHORT = -301     # 消息短于最小骨架
+const T13SH_ERR_TYPE = -302      # 首字节不是 ServerHello(2)
+const T13SH_ERR_VER = -303       # legacy_version 不是 0x0303
+const T13SH_ERR_SID = -304       # session_id 长度越界
+const T13SH_ERR_SUITE = -305     # 套件不是 TLS1.3
+const T13SH_ERR_EXT = -306       # 扩展区越界 / 结构坏
+const T13SH_ERR_NOSV = -307      # 无 supported_versions
+const T13SH_ERR_NOT13 = -308     # supported_versions 无 0x0304
+const T13SH_ERR_NOKS = -309      # 无 key_share
+const T13SH_ERR_KSBAD = -310     # key_share 非 x25519/32B
+
+fn t13sh_w16(p: Ptr, off: I32) -> I32:
+    let hi: I32 = (*(ptr_add(p, off) as *U8) as I32)
+    let lo: I32 = (*(ptr_add(p, off + 1) as *U8) as I32)
+    return hi * 256 + lo
+
+# sh 指向**握手消息本体**（含 4 字节头）；outcap >= T13SH_SIZE
+fn hub_tls13_parse_sh(sh: Ptr, n: I32, out: Ptr, outcap: I32) -> I32:
+    when sh == 0 || out == 0 || outcap < T13SH_SIZE:
+        return CR_ERR_ARG
+    when n < 4 + 2 + 32 + 1 + 2 + 2:
+        return T13SH_ERR_SHORT
+    when (*(ptr_add(sh, 0) as *U8) as I32) != TLS_HS_SERVER_HELLO:
+        return T13SH_ERR_TYPE
+    # 头里的 len 与实际长度一致才认（防越界读）
+    let blen: I32 = t13sh_w16(sh, 2)
+    when 4 + blen != n:
+        return T13SH_ERR_SHORT
+    let v16: I32 = t13sh_w16(sh, 4)
+    when v16 != T13SH_LEGACY_VER:
+        return T13SH_ERR_VER
+    # session_id
+    let sidlen: I32 = (*(ptr_add(sh, 38) as *U8) as I32)
+    when sidlen > 32:
+        return T13SH_ERR_SID
+    let off: I32 = 39 + sidlen
+    when off + 2 > n:
+        return T13SH_ERR_SHORT
+    # cipher_suite
+    let suite: I32 = t13sh_w16(sh, off)
+    when suite != TLS_CS_AES128GCM_SHA256 && suite != TLS_CS_AES256GCM_SHA384 && suite != TLS_CS_CHACHA20_POLY1305:
+        return T13SH_ERR_SUITE
+    off = off + 2
+    when off >= n:
+        return T13SH_ERR_SHORT
+    # compression methods：RFC 8446 §4.1.3 说必须 [0]，但 RFC 8448 真实 trace 是
+    # 空表（单字节 00）。两形都收：len=0；或 len=1 且内容 0。
+    let complen: I32 = (*(ptr_add(sh, off) as *U8) as I32)
+    off = off + 1
+    when complen > 1 || off + complen > n:
+        return T13SH_ERR_EXT
+    when complen == 1 && (*(ptr_add(sh, off) as *U8) as I32) != 0:
+        return T13SH_ERR_EXT
+    off = off + complen
+    when off + 2 > n:
+        return T13SH_ERR_EXT
+    let exttotal: I32 = t13sh_w16(sh, off)
+    off = off + 2
+    when off + exttotal != n:
+        return T13SH_ERR_EXT
+    # 逐扩展扫：supported_versions(43) 与 key_share(51)
+    let extend: I32 = off + exttotal
+    let havesv: I32 = 0
+    let haveks: I32 = 0
+    let getver: I32 = 0
+    let pub: Ptr = ptr_add(out, T13SH_PUB)
+    ptr_memset(pub, 0, 32 as U64)
+    loop:
+        when off + 4 > extend: break
+        let etype: I32 = t13sh_w16(sh, off)
+        let elen: I32 = t13sh_w16(sh, off + 2)
+        when off + 4 + elen > extend:
+            return T13SH_ERR_EXT
+        when etype == TLS_EXT_VERSION:
+            # ServerHello 的 supported_versions 是**单条 selected_version**（2 字节，
+            # 无 ClientHello 的 1 字节 list 长度前缀 —— RFC 8446 §4.2.1，RFC 8448 trace 证实）
+            when elen != 2:
+                return T13SH_ERR_EXT
+            when t13sh_w16(sh, off + 4) == 0x0304:
+                getver = 0x0304
+            havesv = 1
+        when etype == TLS_EXT_KEY_SHARE:
+            # client_shares…服务端是一条 share：group(2)+klen(2)+key
+            when elen < 4:
+                return T13SH_ERR_EXT
+            let grp: I32 = t13sh_w16(sh, off + 4)
+            let kl: I32 = t13sh_w16(sh, off + 6)
+            when grp == TLS_GROUP_X25519 && kl == 32:
+                when off + 8 + 32 > extend:
+                    return T13SH_ERR_EXT
+                let k: I32 = 0
+                loop:
+                    when k >= 32: break
+                    ptr_write_u8(ptr_add(pub, k), (*(ptr_add(sh, off + 8 + k) as *U8)))
+                    k = k + 1
+                haveks = 1
+        off = off + 4 + elen
+    when havesv != 1:
+        return T13SH_ERR_NOSV
+    when getver != 0x0304:
+        return T13SH_ERR_NOT13
+    when haveks != 1:
+        return T13SH_ERR_NOKS
+    let sv: Ptr = out
+    *(sv as *I32) = suite
+    # sid 原样拷（<=32）
+    let k2: I32 = 0
+    loop:
+        when k2 >= sidlen: break
+        ptr_write_u8(ptr_add(out, T13SH_SID + k2), (*(ptr_add(sh, 39 + k2) as *U8)))
+        k2 = k2 + 1
+    let sv2: Ptr = ptr_add(out, T13SH_SIDLEN)
+    *(sv2 as *I32) = sidlen
+    let sv3: Ptr = ptr_add(out, T13SH_EXTVER)
+    *(sv3 as *I32) = getver
+    return 0

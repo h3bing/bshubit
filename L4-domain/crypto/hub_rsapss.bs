@@ -1,0 +1,160 @@
+# ================================================================
+# @title: HubRsaPss — RSA-PSS 签名验证（EMSA-PSS-VERIFY，RFC 8017 §9.1.3）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 建立在 hub_bn + hub_rsa（pubmod）+ hub_sha2 之上的 PSS 验签：
+#   EM = sig^e mod n → maskedDB||H||0xBC；dbMask = MGF1(H, emLen-hLen-1)；
+#   DB = maskedDB ⊕ dbMask（最高字节清最高位）；DB = PS||0x01||salt；
+#   H == Hash(0x00×8 || mHash || salt)。TLS 1.3 的 rsa_pss_rsae_sha256/384
+#   （RFC 8446 §4.2.3）CertificateVerify 验签用的就是这条 —— PKCS#1 v1.5
+#   （hub_rsa_verify）在 TLS1.3 里不被允许。
+#   salt 由 em 还原（sLen = emLen - hLen - 2 处的 0x01 分界），不要求调用方预知。
+#   失败种类不外泄：格式/填充/哈希任何一处不对 → 同一个 CR_ERR_AUTH(-85)；
+#   本机递错（key/sig 空、siglen≠k、未知摘要、modBits 非 8 倍数且 em[0] 高位不为 0
+#   的合法组合装不下）→ CR_ERR_ARG(-81)/CR_ERR_SIZE(-86)。
+# @related: core.bs, L1-base/hub_ptr.bs, hub_crerr.bs, hub_bn.bs, hub_sha2.bs, hub_rsa.bs
+# @ai_keywords: rsa, pss, emsa-pss, mgf1, rfc8017, tls13, certificateverify, 验签
+# @usage: hub_rsapss_verify(key, SHA2_ALG_256, mhash, sig, siglen) -> I32（0 / <0）
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+
+# MGF1(seed, mask, masklen)：mask = Hash(seed||C) 拼接截断，C = 32 位大端计数
+fn pss_mgf1(seed: Ptr, seedlen: I32, mask: Ptr, masklen: I32, alg: U8):
+    let hs: I32 = hub_sha2_dsize(alg)
+    let cnt: I32 = 0
+    let done: I32 = 0
+    loop:
+        when done >= masklen: break
+        let hh: Ptr = ptr_calloc(1, 96 as U64)
+        let src: Ptr = ptr_calloc(1, (seedlen + 4) as U64)
+        ptr_memcpy(src, seed, seedlen as U64)
+        let c3: I32 = cnt / 16777216
+        let c2: I32 = (cnt / 65536) - c3 * 256
+        let c1: I32 = (cnt / 256) - c3 * 256 * 256 - c2 * 256
+        let c0: I32 = cnt - (cnt / 256) * 256
+        ptr_write_u8(ptr_add(src, seedlen), c3 as U8)
+        ptr_write_u8(ptr_add(src, seedlen + 1), c2 as U8)
+        ptr_write_u8(ptr_add(src, seedlen + 2), c1 as U8)
+        ptr_write_u8(ptr_add(src, seedlen + 3), c0 as U8)
+        hub_sha2_oneshot(alg, src, seedlen + 4, hh)
+        let take: I32 = hs
+        when done + take > masklen:
+            take = masklen - done
+        ptr_memcpy(ptr_add(mask, done), hh, take as U64)
+        ptr_free(hh)
+        ptr_free(src)
+        cnt = cnt + 1
+        done = done + take
+    return
+
+# 常量时间比较（累加异或，判 4 沿用 hub_rsa）
+fn pss_bytes_neq(a: Ptr, b: Ptr, n: I32) -> I32:
+    let d: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n: break
+        d = d | ((ptr_read_u8(ptr_add(a, i)) as I32) ^ (ptr_read_u8(ptr_add(b, i)) as I32))
+        i = i + 1
+    return d
+
+# EMSA-PSS-VERIFY。alg ∈ SHA2_ALG_256/384；mhash = 消息摘要（hLen 字节）；
+# salt 从 em 还原。返回 0 = 有效；<0 = 无效/错误。
+fn hub_rsapss_verify(key: Ptr, alg: U8, mhash: Ptr, sig: Ptr, siglen: I32) -> I32:
+    when key == null || mhash == null || sig == null:
+        return CR_ERR_ARG
+    let hlen: I32 = hub_sha2_dsize(alg)
+    when hlen == 0:
+        return CR_ERR_ARG
+    let k: I32 = hub_rsa_pub_k(key)
+    when k == 0 || siglen != k:
+        return CR_ERR_ARG
+    # emBits = 8k - 1（modBits 假设 8 的倍数；最高字节最高位必须 0）
+    let em: Ptr = ptr_calloc(1, (k + 1) as U64)
+    when em == 0:
+        return CR_ERR_SIZE
+    let rc: I32 = hub_rsa_pubmod(key, sig, em, k)
+    when rc != 0:
+        ptr_free(em)
+        return CR_ERR_AUTH
+    let diff: I32 = 0
+    # em[k-1] = 0xBC；em[0] 最高位 = 0
+    diff = diff | ((ptr_read_u8(ptr_add(em, k - 1)) as I32) ^ 0xBC)
+    diff = diff | (ptr_read_u8(em) as I32 & 0x80)
+    # maskedDB = em[0 .. k-hlen-2]，H = em[k-hlen-1 .. k-2]
+    let dblen: I32 = k - hlen - 1
+    when dblen < 1:
+        ptr_free(em)
+        return CR_ERR_AUTH
+    let hbuf: Ptr = ptr_calloc(1, 96 as U64)
+    let mask: Ptr = ptr_calloc(1, (dblen + 1) as U64)
+    let db: Ptr = ptr_calloc(1, (dblen + 1) as U64)
+    let mm: Ptr = ptr_calloc(1, 96 as U64)
+    when hbuf == 0 || mask == 0 || db == 0 || mm == 0:
+        ptr_free(em)
+        ptr_free(hbuf)
+        ptr_free(mask)
+        ptr_free(db)
+        ptr_free(mm)
+        return CR_ERR_SIZE
+    ptr_memcpy(hbuf, ptr_add(em, dblen), hlen as U64)
+    pss_mgf1(hbuf, hlen, mask, dblen, alg)
+    # DB = maskedDB ⊕ dbMask；同时清 DB[0] 最高位、累加异或记 PS/0x01 检查
+    let i: I32 = 0
+    loop:
+        when i >= dblen: break
+        let bv: I32 = (ptr_read_u8(ptr_add(em, i)) as I32) ^ (ptr_read_u8(ptr_add(mask, i)) as I32)
+        when i == 0:
+            bv = bv & 0x7f
+        ptr_write_u8(ptr_add(db, i), bv as U8)
+        i = i + 1
+    # PS：DB[0..dblen-slen-2] 全 0、DB[dblen-slen-1] = 1、salt = DB[dblen-slen ..]
+    # slen 未知 → 找 0x01 分界：跳过前导 0，第一个非 0 必须是 0x01
+    let one: I32 = -1
+    i = 0
+    loop:
+        when i >= dblen: break
+        let bv: I32 = ptr_read_u8(ptr_add(db, i)) as I32
+        when bv == 1:
+            one = i
+            break
+        when bv != 0:
+            break
+        i = i + 1
+    # slen = dblen - one - 1；RFC 8017 要求 slen ≥ 0；TLS 惯例 slen = hlen
+    when one < 0 || dblen - one - 1 != hlen:
+        diff = diff | 1
+    when diff == 0:
+        let slen: I32 = hlen
+        # H' = Hash(0x00×8 || mhash || salt)
+        let ml: I32 = 8 + hlen + slen
+        let mp: Ptr = ptr_calloc(1, (ml + 1) as U64)
+        when mp == 0:
+            ptr_free(em)
+            ptr_free(hbuf)
+            ptr_free(mask)
+            ptr_free(db)
+            ptr_free(mm)
+            return CR_ERR_SIZE
+        let j: I32 = 0
+        loop:
+            when j >= 8: break
+            ptr_write_u8(ptr_add(mp, j), 0)
+            j = j + 1
+        ptr_memcpy(ptr_add(mp, 8), mhash, hlen as U64)
+        ptr_memcpy(ptr_add(mp, 8 + hlen), ptr_add(db, dblen - slen), slen as U64)
+        hub_sha2_oneshot(alg, mp, ml, mm)
+        diff = diff | pss_bytes_neq(hbuf, mm, hlen)
+        ptr_free(mp)
+    ptr_free(em)
+    ptr_free(hbuf)
+    ptr_free(mask)
+    ptr_free(db)
+    ptr_free(mm)
+    when diff != 0:
+        return CR_ERR_AUTH
+    return 0

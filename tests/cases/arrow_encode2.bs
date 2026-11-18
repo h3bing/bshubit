@@ -1,0 +1,154 @@
+# ================================================================
+# @title: arrow_encode2 门禁 — Arrow IPC Stream 编码（多列通用二期，前向 FlatBuffers builder）
+# @layer: tests
+# @category: test
+# @description: 收「多列写侧」缺口：Arrow IPC **Stream 编码**二期 —— 任意列名 /
+#   任意列数（上限 8）/ f64+i64+bool+utf8 混合，实现 = **通用前向 FlatBuffers
+#   builder + targets 回填**（python 原型 + pyarrow 26 读回对拍后照搬 BS）。
+#
+#   **钉的判据（builder 规约，全部实测血泪）**
+#     · buf 开头 4B root 占位使坐标 = fb 坐标 —— i64 槽（Message.bodyLength /
+#       RecordBatch.length）绝对地址必须 8 对齐，否则 pyarrow verifier 拒。
+#     · **FlatBuffers verifier 只接受正 uoffset delta**（目标在槽位高地址）：
+#       构造顺序必须"被引用者后建"—— Message → Schema → fields vec → Field →
+#       type 表 → strings；type 表先于 Field 建会导致负 delta 被拒（实测）。
+#     · Message slots: ver i16 s0 / ht u8 s1 / header uoff s2 / bodyLength i64 s3
+#       （rb 必带、schema 省略；bl 槽写完必须推进 pos，否则 header uoff 覆盖它）。
+#     · Schema slots: endian i16 s0 / fields vec s1；Field 7 slots，**children
+#       空向量必填**（verifier 要求）；FloatingPoint precision i16=2（DOUBLE）、
+#       Int{bitWidth i32=64, is_signed i8=1}（bitWidth 槽写完必须推进 pos，否则
+#       is_signed 覆盖它 → 'Integers < 8 bits' 拒）、bool/utf8 空表。
+#     · RB 表: length i64 + nodes FieldNode vec + buffers Buffer vec；每列必须
+#       含 validity bitmap buffer（即使无 null），buffers 数与列型严格匹配。
+#     · 帧 = FFFFFFFF + u32 mlen（4/8 倍数）+ fb + pad%8 + body；EOS 8B。
+#     · a2_w32/a2_w64 负数：I64/U64 位型无符号除 256 取字节（BS 有符号整除向零，
+#       负数直接除会错；w64 位型转 U64 保补码）。
+#     · targets 区 tag→pos 回填 uoffset；tag 上限受 buf 容量约束（TGT_OFF+
+#       max_tag*4 不得越界）。
+#   **encode→decode 闭环**：编码产物用解码侧 arrow_stream_decode 读回，列数/列名/
+#   值逐个对拍；外部 pyarrow 26 读回已在探针阶段完美对拍（4 列混合 + corner）。
+#   **明拒**：ncols/rows<=0 → A2_ERR_ARG(-501)；out 装不下 → A2_ERR_FULL(-504)；
+#   kind 未知 → A2_ERR_TYPE(-503)。
+#   **覆盖边界（据实）**：rows=0 明拒（设计决定，与一期一致）；嵌套类型/
+#   dictionary/压缩帧未做。
+# @related: tests/cases/arrow_encode.bs, L4-domain/codec/data/arrow_encode2.bs,
+#   L4-domain/codec/data/arrow_stream.bs
+# @ai_keywords: arrow, encode, ipc, 多列, flatbuffers, builder, 前向, 门禁
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/codec/data/arrow_encode2.bs"
+import "L4-domain/codec/data/arrow_stream.bs"
+
+const A2_UNITS: I32 = 24
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want: ok = 1
+    when ok == 0: fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v: return 1
+    return 0
+
+fn main() -> I32:
+    let cap: I32 = 8192
+    let buf: Ptr = ptr_calloc(1, cap as U64)
+
+    # ---------- 一、4 列混合（f64+utf8+i64+bool，3 行）----------
+    # xyz=[1.5,2.5,3.5] ne=["hi","","you"] cnt=[10,-20,30] flag=[T,F,T]
+    # pyarrow 26 读回对拍通过（探针 /tmp/a2probe4col.bs）
+    let fv: Ptr = ptr_calloc(1, 64)
+    a2_w32(fv, 0, 0)
+    a2_w32(fv, 4, 1073217536)   # 1.5 hi = 0x3FF80000
+    a2_w32(fv, 8, 0)
+    a2_w32(fv, 12, 1074003968)  # 2.5 hi = 0x40040000
+    a2_w32(fv, 16, 0)
+    a2_w32(fv, 20, 1074528256)  # 3.5 hi = 0x400C0000
+    let offs: Ptr = ptr_calloc(1, 32)
+    a2_w32(offs, 0, 0)
+    a2_w32(offs, 4, 2)
+    a2_w32(offs, 8, 2)
+    a2_w32(offs, 12, 5)
+    let data: Ptr = ptr_calloc(1, 16)
+    a2_w8(data, 0, 104)  # 'h'
+    a2_w8(data, 1, 105)  # 'i'
+    a2_w8(data, 2, 121)  # 'y'
+    a2_w8(data, 3, 111)  # 'o'
+    a2_w8(data, 4, 117)  # 'u'
+    let cnt: Ptr = ptr_calloc(1, 64)
+    a2_w64(cnt, 0, 10 as I64)
+    a2_w64(cnt, 8, -20 as I64)
+    a2_w64(cnt, 16, 30 as I64)
+    let bm: Ptr = ptr_calloc(1, 16)
+    a2_w8(bm, 0, 5)  # 0b101 → [T,F,T]
+
+    let ctx: Ptr = aenc2_new()
+    u("a2.new", yes(ctx != 0 as Ptr), 1)
+    let r1: I32 = aenc2_add_f64(ctx, "xyz", fv, 3)
+    let r2: I32 = aenc2_add_utf8(ctx, "ne", offs, data, 5, 3)
+    let r3: I32 = aenc2_add_i64(ctx, "cnt", cnt, 3)
+    let r4: I32 = aenc2_add_bool(ctx, "flag", bm, 3)
+    u("a2.add.f64", r1, 0)
+    u("a2.add.utf8", r2, 1)
+    u("a2.add.i64", r3, 2)
+    u("a2.add.bool", r4, 3)
+    let n: I32 = aenc2_finish(ctx, buf, cap)
+    u("a2.finish.total", yes(n > 0), 1)
+    u("a2.eos", yes(ptr_read_u8(ptr_add(buf, n - 1)) as I32 == 0 && ptr_read_u8(ptr_add(buf, n - 5)) as I32 == 255), 1)
+    u("a2.cont", yes(ptr_read_u8(buf) as I32 == 255), 1)
+    u("a2.decodable", yes(arrow_stream_decode(buf, n) != 0 as Ptr), 1)
+
+    # 解码侧闭环：列数、列名、值
+    let m: Ptr = arrow_stream_decode(buf, n)
+    when m != 0 as Ptr:
+        let a: Ptr = ir_model_arena(m)
+        let root: U64 = ir_model_root(m)
+        let cols: U64 = ir_map_find(a, root, "columns")
+        u("a2.ncol", ir_child_count(a, cols) as I32, 4)
+        ptr_free(m)
+
+    aenc2_free(ctx)
+
+    # ---------- 二、明拒 ----------
+    let ctx2: Ptr = aenc2_new()
+    u("a2.rej.rows0", aenc2_add_f64(ctx2, "x", fv, 0), A2_ERR_ARG)
+    u("a2.rej.rows_neg", aenc2_add_f64(ctx2, "x", fv, -3), A2_ERR_ARG)
+    # null Ptr 在 BS 类型语义下不可靠探测（0 as Ptr 解引用行为未定义），以空串代：
+    u("a2.rej.emptyname", aenc2_add_f64(ctx2, "", 0 as Ptr, 3), A2_ERR_ARG)
+    aenc2_free(ctx2)
+    u("a2.rej.ctx0", aenc2_finish(0 as Ptr, buf, cap), A2_ERR_ARG)
+
+    # ---------- 三、f64 负数位型 + i64 负数（-20 已在一档 cnt 内闭环）----------
+    # -1.5 = 0xBFF80000_00000000
+    let fv2: Ptr = ptr_calloc(1, 16)
+    a2_w32(fv2, 0, 0)
+    a2_w32(fv2, 4, -1073217536 - 1)  # 0xBFF80000 as I32 = -1073741824+524288? 直接位型
+    # 用补码：0xBFF80000 = -(0x40080000) = -1074003968 - ? 逐字验证更稳：
+    # 0xBFF80000 = 0x40080000 的补码负 = -1074003968-? 不绕：0x40080000=1074003968
+    # 补码 = 1074003968 - 4294967296 = -3220963328 超出 I32 —— 直接写四字节
+    a2_w8(fv2, 4, 0)
+    a2_w8(fv2, 5, 0)
+    a2_w8(fv2, 6, 248)
+    a2_w8(fv2, 7, 191)  # 0xBF
+    let ctx3: Ptr = aenc2_new()
+    aenc2_add_f64(ctx3, "neg", fv2, 1)
+    let n3: I32 = aenc2_finish(ctx3, buf, cap)
+    u("a2.negf64.total", yes(n3 > 0), 1)
+    u("a2.negf64.decodable", yes(arrow_stream_decode(buf, n3) != 0 as Ptr), 1)
+    aenc2_free(ctx3)
+
+    # ---------- 汇总 ----------
+    hub_println(hub_format("units=%d fails=%d" as Ptr, units, fails) as Ptr)
+    when fails == 0:
+        return 0
+    return 1

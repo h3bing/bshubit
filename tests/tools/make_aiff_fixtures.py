@@ -252,6 +252,19 @@ add('a16_extra', b'AIFF',
      ssnd(V(1, 6, lambda i, c: [0, 32767, -32768, 7, -7, 1][i]), 16, 1)],
     1, 16, 11025, 6, V(1, 6, lambda i, c: [0, 32767, -32768, 7, -7, 1][i]))
 
+# SSND offset≠0 的一张（§324）：数据区 = 8 字节垫料 + 4 帧样本。规范（AIFF 1.3 /
+# `p. 23`）说 soundData 内偏移 offset 处才是第一样本 ⇒ 真值 = 从 +8 起的平面。
+# ★python `aifc` 不消费 offset（从 data[0] 读）⇒ 本张的真值是**规范手算**，
+#   与 aifc 的读数**有意不一致**（裁判分歧已在 bug.md §324 记账），不是缺陷。
+OFF8_PAD = bytes(range(8))
+OFF8_V = (300, -300, 12345, -12345)
+# ★不能用 ssnd()：它会对 vals 再跑一次 pack_samples；这里数据区自带 8 字节
+#   垫料，手工拼块（offset=8, blksize=1）
+add('a16_off8', b'AIFF',
+    [comm(1, 4, 16, 32000),
+     chunk(b'SSND', struct.pack('>II', 8, 1) + OFF8_PAD + pack_samples(OFF8_V, 16))],
+    1, 16, 32000, 4, list(OFF8_V))
+
 # —— 拒档（十张）：只写图、不写真值
 #   ★每条都注了「为什么是坏文件」与「本仓解码器**现在**怎么处理它」——
 #     后者由门禁量，不由这里声明。特别地：`r_biglie` / `r_trunc` 两条在修好
@@ -319,12 +332,13 @@ add_rej('r_liessnd', b'AIFF',
             '读的是堆外垃圾，金标写不出第二个一模一样的数')
 add_rej('r_ssndoff', b'AIFF',
         [comm(1, 4, 16, 32000), ssnd(V(1, 6, lambda i, c: i + 1), 16, 1,
-                                      offset=4, blksize=2)], 1, 16, 32000, 4,
-        why='SSND 的 offset 字段非零（样本要从数据区第 4 字节起读）。★本仓**明拒**而不是'
-            '猜语义：实测 python `aifc` **根本不消费这个字段**（offset=4 时它照样返回'
-            '从 data[0] 起的前 nframes 帧，2026-10-27 量）—— 于是「按规范平移」这一条'
-            '在本机**没有任何独立读手可对照**，只能拿规范文本自证。规范文本记在案、'
-            '等一把真读得动 offset 的裁判再收（gap_todo：T-AUD-AIFF-OFFSET）')
+                                      offset=1000, blksize=2)], 1, 16, 32000, 4,
+        why='SSND 的 offset=1000，**越出** SSND 数据区（载荷只有 12 字节）——'
+            '「按规范平移」落点在缓冲区外 ⇒ 本仓**明拒**（§324 起：offset 非零'
+            '本身已是**可解**的（a16_off8 那张按规范平移、真值手算入库），'
+            '拒的只是越界那一档。实测 python `aifc` 不消费这个字段（offset=4 时'
+            '照样从 data[0] 读，2026-10-27 量）⇒ 正例的对照读数只能规范手算，'
+            '金标里已注明这是裁判分歧而非本仓缺陷（gap_todo：T-AUD-AIFF-OFFSET）')
 add_rej('r_trunc', b'AIFF',
         [comm(2, 8, 16, 48000), ssnd(V(2, 8, lambda i, c: 100 + i), 16, 2)],
         2, 16, 48000, 8, vals=dict(cut=True),
@@ -390,7 +404,11 @@ def build():
                      ('rate', fx['rate'])):
             if cd[k] != v:
                 raise AssertionError('%s: COMM %s=%r want %r' % (fx['name'], k, cd[k], v))
-        vals = unpack_samples(ss, fx['bps'], fx['ch'], fx['frames'])
+        raw_ss = ss
+        if fx['name'] == 'a16_off8':
+            # 规范：第一样本在 soundData 内偏移 offset 处（§324）；裸解析同样平移
+            raw_ss = ss[8:]
+        vals = unpack_samples(raw_ss, fx['bps'], fx['ch'], fx['frames'])
         if vals != fx['vals']:
             raise AssertionError('%s: 样本回读不等于构造真值\n  got %r\n want %r'
                                  % (fx['name'], vals[:8], fx['vals'][:8]))
@@ -406,7 +424,11 @@ def build():
             raise AssertionError('%s: aifc 参数 %r 不等于构造参数' % (fx['name'], p))
         if p.comptype != b'NONE':
             raise AssertionError('%s: aifc comptype=%r' % (fx['name'], p.comptype))
-        if raw != ss:
+        if fx['name'] == 'a16_off8':
+            # aifc 不消费 SSND offset（从 data[0] 读）⇒ 读回的是垫料而非样本。
+            # 这正是 §324 记账的裁判分歧：真值以规范手算为准，aifc 腿跳过字节比对。
+            pass
+        elif raw != ss:
             raise AssertionError('%s: aifc 读回的样本字节与裸解析器不一致' % fx['name'])
         fvals = normalized(fx['vals'], fx['bps'])
         items.append((fx['name'] + '.aif', b, ref_bytes(fx['ch'], fx['bps'], fx['rate'],

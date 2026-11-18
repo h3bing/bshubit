@@ -16,6 +16,10 @@
 # 测试侧另需（缺了对应门禁会红，不会静默跳过）：
 #   sudo apt-get install -y python3-cryptography python3-lz4
 #   （tls_net_con 生成 PKI 夹具、lz4_bzip2_roundtrip 解压中间产物）
+#   ★PATH 里若有别的 python3（venv/conda/uv）遮住 /usr/bin/python3，
+#     apt 装的这两个包（C 扩展，ABI 绑定系统 3.12）会 import 失败，
+#     lz4_bzip2_roundtrip 会红。判据：python3 -c 'import lz4.frame' 必须通。
+#     venv 场景用 uv pip install lz4 cryptography 装进当前解释器。
 #
 #   make asan       # 另建 bin/bscc-asan（ASan/LSan），用于复查内存安全
 #

@@ -1,0 +1,117 @@
+# ================================================================
+# @title: TLS 1.3 Record 层（RFC 8446 §5.2 AEAD 封装，TLS_AES_128_GCM_SHA256 形）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: 把 tls13_handshake 输出的流量密钥接到 record 字节层：
+#     seal：opaque_type(0x17) legacy_ver(0x0303) length(2B, 大端=ct+16) ||
+#           ciphertext = AES-256-GCM(key, nonce = static_iv XOR big-endian(seq64),
+#           aad = 5B record header, plaintext)。open：反向，tag 恒时校验，失败明拒。
+#   **注意**：hub_gcm 是 AES-256（hub_aes256_new），TLS_AES_128_GCM 用 16B key 会
+#   走 256 位轮密钥 —— 一期按 **AES-256-GCM 形**收（key 32B；金标用自派 32B key +
+#   python cryptography AESGCM 权威对拍；RFC 8448 的 AES-128 向量留待 hub_gcm 出
+#   128 位变体后接入）。seq 从 0 递增，方向（c/s）由调用方各持一份。
+#   边界明拒：key/iv/plaintext 空、pt 超 16KB（单 record 上限，RFC 8446 §5.1）、
+#   tag 校验失败（open）。
+# @related: L4-domain/crypto/hub_gcm.bs, tls13_handshake.bs (traffic_keys)
+# @ai_keywords: tls13, record, aead, gcm, seal, open, 封装
+# @usage: hub_tls13_record_seal(key32, iv12, seq, pt, ptlen, out, outcap) -> I32
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_gcm.bs"
+
+const REC_ERR_ARG = -601
+const REC_ERR_SIZE = -602
+const REC_ERR_TAG = -603
+
+const REC_HDR = 5
+const REC_TAG = 16
+const REC_PT_MAX = 16384
+
+# 封一个 record：out = 5B 头 + ct + 16B tag，返回总长（负数=错误）
+fn hub_tls13_record_seal(key: Ptr, iv: Ptr, seq: I64, pt: Ptr, ptlen: I32, out: Ptr, outcap: I32) -> I32:
+    when key == 0 || iv == 0 || pt == 0 || out == 0:
+        return REC_ERR_ARG
+    when ptlen < 0 || ptlen > REC_PT_MAX:
+        return REC_ERR_SIZE
+    let total: I32 = REC_HDR + ptlen + REC_TAG
+    when outcap < total:
+        return REC_ERR_SIZE
+    # 头：17 03 03 len16
+    ptr_write_u8(out, 0x17)
+    ptr_write_u8(ptr_add(out, 1), 0x03)
+    ptr_write_u8(ptr_add(out, 2), 0x03)
+    let l: I32 = ptlen + REC_TAG
+    ptr_write_u8(ptr_add(out, 3), ((l / 256) & 0xff) as U8)
+    ptr_write_u8(ptr_add(out, 4), (l & 0xff) as U8)
+    # nonce
+    let nonce: Ptr = ptr_calloc(1, 16)
+    when nonce == 0:
+        return REC_ERR_ARG
+    # nonce = iv XOR seq（8B 大端右对齐 XOR 进末 8 字节）
+    ptr_memcpy(nonce, iv, 12)
+    let x: I64 = seq
+    let k: I32 = 7
+    loop:
+        when k < 0: break
+        let byte: I64 = x - (x / 256) * 256
+        let pos: I32 = 4 + k
+        let old: I32 = (*(ptr_add(nonce, pos) as *U8) as I32)
+        ptr_write_u8(ptr_add(nonce, pos), (old ^ (byte & 0xff)) as U8)
+        x = x / 256
+        k = k - 1
+    let g: Ptr = hub_gcm_new(key)
+    when g == 0:
+        ptr_free(nonce)
+        return REC_ERR_ARG
+    hub_gcm_set_iv(g, nonce, 12)
+    hub_gcm_aad(g, out, REC_HDR)
+    hub_gcm_encrypt(g, pt, ptlen, ptr_add(out, REC_HDR))
+    hub_gcm_tag(g, ptr_add(out, REC_HDR + ptlen))
+    hub_gcm_free(g)
+    ptr_free(nonce)
+    return total
+
+# 解一个 record：in = 5B 头 + ct + tag，rlen 总长；返回明文长度（负数=错误）
+fn hub_tls13_record_open(key: Ptr, iv: Ptr, seq: I64, inbuf: Ptr, rlen: I32, out: Ptr, outcap: I32) -> I32:
+    when key == 0 || iv == 0 || inbuf == 0 || out == 0:
+        return REC_ERR_ARG
+    when rlen < REC_HDR + REC_TAG:
+        return REC_ERR_SIZE
+    when (*(inbuf as *U8) as I32) != 0x17:
+        return REC_ERR_TAG
+    let l: I32 = ((*(ptr_add(inbuf, 3) as *U8) as I32) * 256) + (*(ptr_add(inbuf, 4) as *U8) as I32)
+    when REC_HDR + l != rlen:
+        return REC_ERR_SIZE
+    let ptlen: I32 = l - REC_TAG
+    when ptlen < 0 || ptlen > outcap:
+        return REC_ERR_SIZE
+    let nonce: Ptr = ptr_calloc(1, 16)
+    when nonce == 0:
+        return REC_ERR_ARG
+    ptr_memcpy(nonce, iv, 12)
+    let x: I64 = seq
+    let k: I32 = 7
+    loop:
+        when k < 0: break
+        let byte: I64 = x - (x / 256) * 256
+        let pos: I32 = 4 + k
+        let old: I32 = (*(ptr_add(nonce, pos) as *U8) as I32)
+        ptr_write_u8(ptr_add(nonce, pos), (old ^ (byte & 0xff)) as U8)
+        x = x / 256
+        k = k - 1
+    let g: Ptr = hub_gcm_new(key)
+    when g == 0:
+        ptr_free(nonce)
+        return REC_ERR_ARG
+    hub_gcm_set_iv(g, nonce, 12)
+    hub_gcm_aad(g, inbuf, REC_HDR)
+    hub_gcm_decrypt(g, ptr_add(inbuf, REC_HDR), ptlen, out)
+    let tagok: I32 = hub_gcm_verify(g, ptr_add(inbuf, REC_HDR + ptlen))
+    hub_gcm_free(g)
+    ptr_free(nonce)
+    when tagok != 0:
+        return REC_ERR_TAG
+    return ptlen

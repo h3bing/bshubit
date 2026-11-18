@@ -1,0 +1,278 @@
+# ================================================================
+# @title: SSH 密码原语适配层 — 把 _unimplemented 的幻影名字接上真实现
+# @layer: L4-domain/network
+# @category: network
+# @description: `_unimplemented/hub_ssh_{crypto,proto}.bs` 引用的 API
+#   全项目不存在，导致这两个模块（1,179 行）通不过编译。本模块用
+#   L4-domain/crypto/ 的已验证原语把它们补齐，使 SSH 层回到可编译状态：
+#
+#     · fe_add / fe_sub / fe_mul / fe_square / fe_invert / fe_zero /
+#       fe_one / fe_from_bytes / fe_pack —— 有限域 GF(2^255-19)，
+#       以 hub_bn 大整数为载体（mod 走 hub_bn_mod，模数 2^255-19）。
+#       X25519 的 fe_* 允许结果 ≥ p 未归约（RFC 7748），bn 包装层统一
+#       归约，语义不变、值等价。
+#     · cryp_random_bytes(n) —— hub_tls_rand（/dev/urandom）。
+#     · cryp_aes_set_key(key) + rng_crypaesencblk(block) —— 进程级
+#       AES-256-ECB 单块上下文（SSH proto 的 AES-GCM 手工实现按「先设钥、
+#       后逐块加密」的顺序调用，进程级单上下文即其假设）。
+#     · gcm_ghash(h, aad, aad_len, ct, ct_len) —— H 已由调用方算好放进
+#       h（16B GF(2^128) 元素）；用 gcm_gf_mul 做 GHASH 累加。
+# @related: L4-domain/crypto/hub_bn.bs, L4-domain/crypto/hub_aes.bs,
+#   L4-domain/crypto/hub_gcm.bs, L4-domain/crypto/tls_entropy.bs,
+#   L4-domain/network/_unimplemented/
+# @ai_keywords: ssh, x25519, fe, 有限域, aes, gcm, ghash, 适配层
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/crypto/hub_bn.bs"
+import "L4-domain/crypto/hub_aes.bs"
+import "L4-domain/crypto/hub_gcm.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/tls_entropy.bs"
+
+# ----------------------------------------------------------------
+# 一、有限域 GF(2^255-19)：载体 = hub_bn
+# ----------------------------------------------------------------
+# p = 2^255 - 19 的大端 32 字节
+fn fe_p_bytes(p: Ptr):
+    let i: I32 = 0
+    loop:
+        when i >= 32: break
+        ptr_write_u8(ptr_add(p, i), 0xff as U8)
+        i = i + 1
+    ptr_write_u8(p, 0x7f as U8)      # 位 255 = 0
+    ptr_write_u8(ptr_add(p, 31), 0xed as U8)   # 32 字节 = 2^255 - 19
+    return
+
+# 进程级模数（单线程够用）
+let FE_P_BN: Ptr = null
+fn fe_p() -> Ptr:
+    when FE_P_BN == null:
+        FE_P_BN = hub_bn_new(8)
+        let tmp: Ptr = ptr_alloc(32)
+        fe_p_bytes(tmp)
+        hub_bn_from_be(FE_P_BN, tmp, 32)
+        ptr_free(tmp)
+    return FE_P_BN
+
+# 工作域统一 10 limb：fe 值 8 limb（256 位）+ 余数工作区需 nd+1=9 limb（bn_div_knuth
+# 对 r 的 cap 要求），多留一档到 10。乘法中间积 16 limb 另行分配。
+fn fe_new() -> Ptr:
+    return hub_bn_new(10)
+
+# fe_from_bytes(u: 32B **小端**) -> bn（RFC 7748 的字节序是小端；先 mod p）
+fn fe_from_bytes(u: Ptr) -> Ptr:
+    let a: Ptr = fe_new()
+    let tmp: Ptr = ptr_alloc(32)
+    ptr_memset(tmp, 0, 32 as U64)
+    # 小端 → 大端：反转 32 字节（u[0]=最低字节 → tmp[31]）
+    let i: I32 = 0
+    loop:
+        when i >= 32: break
+        let bv: U8 = ptr_read_u8(ptr_add(u, i))
+        # RFC 7748：u 最高位（bit 255，小端 byte 31 的 bit 7）必须屏蔽。
+        # _unimplemented 的 decode_u8 试图自己屏蔽，但作用在 bn limb 上字节错位 ——
+        # 本层在字节序转换时顺带屏蔽，语义正确。
+        when i == 31:
+            bv = (bv & 127) as U8
+        ptr_write_u8(ptr_add(tmp, 31 - i), bv)
+        i = i + 1
+    hub_bn_from_be(a, tmp, 32)
+    ptr_free(tmp)
+    let r: Ptr = fe_new()
+    hub_bn_mod(a, fe_p(), r)
+    hub_bn_free(a)
+    return r
+
+# fe_pack(fe) -> 32B **小端**（调用者 ptr_free）
+fn fe_pack(fe: Ptr) -> Ptr:
+    let be: Ptr = ptr_alloc(32)
+    ptr_memset(be, 0, 32 as U64)
+    hub_bn_to_be(fe, be, 32)
+    let out: Ptr = ptr_alloc(32)
+    let i: I32 = 0
+    loop:
+        when i >= 32: break
+        ptr_write_u8(ptr_add(out, i), ptr_read_u8(ptr_add(be, 31 - i)))
+        i = i + 1
+    ptr_free(be)
+    return out
+
+fn fe_add(a: Ptr, b: Ptr) -> Ptr:
+    # 先各归约再相加再归约：和 < 2^256，8 limb 容得下
+    let ra: Ptr = fe_new()
+    hub_bn_mod(a, fe_p(), ra)
+    let rb: Ptr = fe_new()
+    hub_bn_mod(b, fe_p(), rb)
+    let s: Ptr = fe_new()
+    hub_bn_add(ra, rb, s)
+    let out: Ptr = fe_new()
+    hub_bn_mod(s, fe_p(), out)
+    hub_bn_free(ra)
+    hub_bn_free(rb)
+    hub_bn_free(s)
+    return out
+
+fn fe_sub(a: Ptr, b: Ptr) -> Ptr:
+    # sub 可能下溢：被减数先加 2p（ra+2p < 2^256 ✓）再减
+    let ra: Ptr = fe_new()
+    hub_bn_mod(a, fe_p(), ra)
+    let rb: Ptr = fe_new()
+    hub_bn_mod(b, fe_p(), rb)
+    let pp: Ptr = fe_new()
+    hub_bn_add(fe_p(), fe_p(), pp)
+    let ra2: Ptr = fe_new()
+    hub_bn_add(ra, pp, ra2)
+    let d: Ptr = fe_new()
+    hub_bn_sub(ra2, rb, d)
+    let out: Ptr = fe_new()
+    hub_bn_mod(d, fe_p(), out)
+    hub_bn_free(ra)
+    hub_bn_free(rb)
+    hub_bn_free(pp)
+    hub_bn_free(ra2)
+    hub_bn_free(d)
+    return out
+
+fn fe_mul(a: Ptr, b: Ptr) -> Ptr:
+    let m: Ptr = hub_bn_new(16)
+    hub_bn_mul(a, b, m)
+    let out: Ptr = fe_new()
+    hub_bn_mod(m, fe_p(), out)
+    hub_bn_free(m)
+    return out
+
+fn fe_square(a: Ptr) -> Ptr:
+    return fe_mul(a, a)
+
+# fe_zero() / fe_one() 无参返回新元素（_unimplemented 的调用形状）
+fn fe_zero() -> Ptr:
+    let z: Ptr = fe_new()
+    hub_bn_zero(z)
+    return z
+
+fn fe_one() -> Ptr:
+    let o: Ptr = fe_new()
+    hub_bn_zero(o)
+    hub_bn_set_u32(o, 1 as U32)
+    return o
+
+fn fe_invert(a: Ptr) -> Ptr:
+    # 指数 = p-2（费马小定理）
+    let eb: Ptr = ptr_alloc(32)
+    fe_p_bytes(eb)
+    let e: Ptr = fe_new()
+    hub_bn_from_be(e, eb, 32)
+    ptr_free(eb)
+    let two: Ptr = hub_bn_new(1)
+    hub_bn_set_u32(two, 2 as U32)
+    let d: Ptr = fe_new()
+    hub_bn_sub(e, two, d)
+    let out: Ptr = fe_new()
+    hub_bn_modexp(a, d, fe_p(), out)
+    hub_bn_free(e)
+    hub_bn_free(two)
+    hub_bn_free(d)
+    return out
+
+# ----------------------------------------------------------------
+# 二、随机 / AES / GCM 适配
+# ----------------------------------------------------------------
+# cryp_random_bytes(n) -> HubSlice（n 字节；失败回空 slice）
+fn cryp_random_bytes(n: I32) -> HubSlice:
+    let p: Ptr = ptr_alloc(n as U64)
+    let rc: I32 = hub_tls_rand(p, n)
+    when rc != 0:
+        ptr_free(p)
+        let e: HubSlice
+        e.data = 0 as Ptr
+        e.len = 0 as U32
+        return e
+    let s: HubSlice
+    s.data = p
+    s.len = n as U32
+    return s
+
+# 进程级 AES-256-ECB 上下文（调用序：set_key → 逐块 encblk）
+let SSH_AES_CTX: Ptr = null
+fn cryp_aes_set_key(key: Ptr) -> I32:
+    when SSH_AES_CTX != null:
+        hub_aes256_free(SSH_AES_CTX)
+        SSH_AES_CTX = null
+    SSH_AES_CTX = hub_aes256_new(key)
+    when SSH_AES_CTX == null:
+        return 0 - 1
+    return 0
+
+# 就地加密一个 16 字节块
+fn rng_crypaesencblk(block: Ptr) -> I32:
+    when SSH_AES_CTX == null:
+        return 0 - 1
+    let tmp: Ptr = ptr_alloc(16)
+    let rc: I32 = hub_aes256_encrypt_block(SSH_AES_CTX, block, tmp)
+    when rc == 0:
+        ptr_memcpy(block, tmp, 16 as U64)
+    ptr_free(tmp)
+    return rc
+
+# gcm_ghash(h, aad, aad_len, ct, ct_len) -> 16B 堆缓冲。
+# h 是调用方算好的 H；GHASH(A || pad || C || pad || lenblk)。
+fn gcm_ghash(h: Ptr, aad: Ptr, aad_len: I32, ct: Ptr, ct_len: I32) -> Ptr:
+    let acc: Ptr = ptr_alloc(16)
+    ptr_memset(acc, 0, 16 as U64)
+    let blk: Ptr = ptr_alloc(16)
+    let done: I32 = 0
+    loop:
+        when done >= aad_len: break
+        ptr_memset(blk, 0, 16 as U64)
+        let take: I32 = 16
+        when take > aad_len - done:
+            take = aad_len - done
+        ptr_memcpy(blk, ptr_add(aad, done), take as U64)
+        gcm_gf_mul(acc, blk, acc)
+        done = done + take
+    done = 0
+    loop:
+        when done >= ct_len: break
+        ptr_memset(blk, 0, 16 as U64)
+        let take: I32 = 16
+        when take > ct_len - done:
+            take = ct_len - done
+        ptr_memcpy(blk, ptr_add(ct, done), take as U64)
+        gcm_gf_mul(acc, blk, acc)
+        done = done + take
+    # 长度块：bit 长度大端
+    ptr_memset(blk, 0, 16 as U64)
+    let al: I64 = aad_len as I64
+    let cl: I64 = ct_len as I64
+    let i: I32 = 0
+    loop:
+        when i >= 8: break
+        let sh: I32 = 56 - i * 8
+        ptr_write_u8(ptr_add(blk, 7 - i), ((al >> sh) & 0xff) as U8)
+        ptr_write_u8(ptr_add(blk, 15 - i), ((cl >> sh) & 0xff) as U8)
+        i = i + 1
+    gcm_gf_mul(acc, blk, acc)
+    ptr_free(blk)
+    return acc
+
+# hash_sha256(data: HubSlice) -> HubSlice（32 字节堆缓冲；失败回空 slice）
+import "L4-domain/crypto/hub_sha2.bs"
+
+fn hash_sha256(data: HubSlice) -> HubSlice:
+    let ctx: Ptr = hub_sha2_new(SHA2_ALG_256 as U8)
+    when ctx == null:
+        let e: HubSlice
+        e.data = 0 as Ptr
+        e.len = 0 as U32
+        return e
+    hub_sha2_update(ctx, data.data, data.len as I32)
+    let out: Ptr = ptr_alloc(32)
+    hub_sha2_final(ctx, out)
+    hub_sha2_free(ctx)
+    let s: HubSlice
+    s.data = out
+    s.len = 32 as U32
+    return s

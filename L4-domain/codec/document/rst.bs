@@ -2,19 +2,25 @@
 # @title: reStructuredText 编解码器
 # @layer: codec/document
 # @category: codec
-# @description: reStructuredText ↔ IR DOC 双向转换：下划线标题（`=`→1 / `-`→2 /
-#   `~`→3 / `^`→4 / `"`→5，**固定映射**，不按 reST 的「出现顺序定级」）、
+# @description: reStructuredText ↔ IR DOC 双向转换：下划线标题（字符按 docutils
+#   的「**出现顺序**定级」：文档里第一个出现的下划线字符定级 1，第二个**新**字符
+#   定级 2…同一字符复用沿用首次级别；每次解码重置表。首个下划线字符的标题
+#   即文档 TITLE）、
 #   无序列表（`* ` / `- ` / `+ `）与有序列表（`1. ` / `1) `）→ LIST
 #   （有序落在 level 位）、字面块（`::` 后接缩进段）→ CODE、指令（`.. name::`）
-#   → QUOTE、其余非空行 → PARA。**行内标记（`**bold**` 等）不进 IR**，
+#   → QUOTE、表格（simple ==== / grid +--+) → 列文本 PARA、其余非空行 → PARA。**行内标记（`**bold**` 等）不进 IR**，
 #   在块文本里原样保留。**未识别构造不丢**：作为 PARA 透传。
 #   **往返不是逐字节一致**（有意记下）：编码侧按规范形重新发出
 #   （标题下划线取级别对应字符、列表符统一为 `* `、字面块统一 `::` + 4 空格缩进），
 #   原文的空行/缩进差异/注释一律不保留。门禁 `tests/cases/rst.bs` 用规范形夹具
 #   钉逐字节往返，另用非规范形夹具钉归一化形状。
-#   **不实现**：reST 的「下划线字符按**出现顺序**定级」（第一次出现的字符是 1 级、
-#   第二次是 2 级……）。本期用固定字符→级别映射，于是同一份文档里
-#   `---` 永远是 2 级 —— 与 reST 语义不同，如实记在此。
+#   **表格已收**（2026-11-16）：simple 表（==== 定界）按 2+ 空格切列、grid 表
+#   （+--+ 框线）按 | 切列，单元格拼成 "a | b" 的 PARA（IR DOC 本期无 TABLE
+#   块类型 —— 内容不丢、列分隔可读；TABLE 节点属 IR 扩展，单独立项）。
+#   孤立的 ==== 行（后面没有数据行）仍按水平分隔线（lookahead 判定）。
+#   「出现顺序定级」**已实现**（2026-11-16）：表 `R_ULINE_SEEN` 最多记 5 个新字符，
+#   记满后新字符按习惯映射兜底（= → 1 …）。门禁 rst.bs 钉：同文档四级递增、
+#   同字符复用沿用首级、新文档重置（孤立 `-` 标题 = TITLE）。
 # @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs, codec_registry.bs
 # @ai_keywords: hub, rst, restructuredtext, 编解码, 文档, 块级元素, ir
 # @usage: codec_register(rst_codec()) 后 codec_decode("rst", data, n) 返回 HubIrModel 信封
@@ -42,6 +48,8 @@ let R_PEND: Ptr = 0 as Ptr
 let R_PEND_LEN: I32 = 0
 let R_PEND_IND: I32 = 0
 
+# 表格模式（simple/grid）：进表后数据行按单元格拼 PARA，框线/定界行丢弃
+let R_IN_TABLE: I32 = 0
 fn r_read_line(out_ptr: Ptr) -> I32:
     let buf: Ptr = hub_calloc(1024, 1)
     let w: I32 = 0
@@ -83,8 +91,66 @@ fn r_indent(line: Ptr, len: I32) -> I32:
         i = i + 1
     return i
 
-# 下划线字符 → 级别；不是下划线字符返回 0
+# 下划线字符是否合法（不查固定级别表）——级别由「出现顺序」定
+fn r_is_uline_char(c: I32) -> Bool:
+    when c == 61:
+        return true      # =
+    when c == 45:
+        return true      # -
+    when c == 126:
+        return true      # ~
+    when c == 94:
+        return true      # ^
+    when c == 34:
+        return true      # "
+    when c == 39:
+        return true      # '
+    when c == 96:
+        return true      # `
+    when c == 58:
+        return true      # :
+    when c == 43:
+        return true      # +
+    when c == 42:
+        return true      # *
+    when c == 95:
+        return true      # _
+    when c == 60:
+        return true      # <
+    when c == 62:
+        return true      # >
+    when c == 35:
+        return true      # #
+    return false
+
+# 出现顺序定级：本文件内的下划线字符表。docutils 语义 —— 一份文档里
+# 第一次出现的下划线字符是章节级 1，第二次出现的**新**字符是级 2……
+# 同一字符复用时沿用它首次出现时的级别；字符库用满 5 级后新字符不再
+# 入表、沿用固定兜底（= → 1 …）以免越界。
+let R_ULINE_SEEN: Ptr = 0 as Ptr      # 16 字节：8 个 (char, level) 对
+let R_ULINE_N: I32 = 0
+
+fn r_ord_reset() -> Void:
+    R_ULINE_N = 0
+    return
+
 fn r_uline_level(c: I32) -> I32:
+    when R_ULINE_SEEN == 0 as Ptr:
+        R_ULINE_SEEN = hub_calloc(16, 1)
+    let i: I32 = 0
+    loop:
+        when i >= R_ULINE_N:
+            break
+        when *(ptr_add(R_ULINE_SEEN, i * 2) as *U8) as I32 == c:
+            return *(ptr_add(R_ULINE_SEEN, i * 2 + 1) as *U8) as I32
+        i = i + 1
+    when R_ULINE_N < 5:
+        let lv: I32 = R_ULINE_N + 1
+        *(ptr_add(R_ULINE_SEEN, R_ULINE_N * 2) as *U8) = c as U8
+        *(ptr_add(R_ULINE_SEEN, R_ULINE_N * 2 + 1) as *U8) = lv as U8
+        R_ULINE_N = R_ULINE_N + 1
+        return lv
+    # 字符库满：兜底按字符的常规习惯级（只对表内已知字符）
     when c == 61:
         return 1
     when c == 45:
@@ -93,9 +159,7 @@ fn r_uline_level(c: I32) -> I32:
         return 3
     when c == 94:
         return 4
-    when c == 34:
-        return 5
-    return 0
+    return 5
 
 # 级别 → 下划线字符
 fn r_uline_char(level: I32) -> I32:
@@ -114,7 +178,7 @@ fn r_is_uline(line: Ptr, len: I32) -> Bool:
     when len < 1:
         return false
     let c: I32 = hub_ptr_read_u8(line) as I32
-    when r_uline_level(c) == 0:
+    when r_is_uline_char(c) == false:
         return false
     let i: I32 = 0
     loop:
@@ -124,6 +188,135 @@ fn r_is_uline(line: Ptr, len: I32) -> Bool:
             return false
         i = i + 1
     return true
+
+# 表格定界行：simple 表的 ==== 行或 grid 表的 +--+ 行
+fn r_is_table_rule(line: Ptr, len: I32) -> Bool:
+    when len < 3:
+        return false
+    let eq: I32 = 0
+    let dash: I32 = 0
+    let plus: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(line, i)) as I32
+        when c == 61:
+            eq = eq + 1
+        else when c == 45:
+            dash = dash + 1
+        else when c == 43:
+            plus = plus + 1
+        else when c == 32:
+            i = i + 1
+            continue
+        else:
+            return false
+        i = i + 1
+    when plus > 0 && dash > 0:
+        return true
+    when eq > 0 && plus == 0 && dash == 0:
+        return true
+    return false
+
+# 去两端空白（返回原串内的指针，NUL 截断尾部）
+fn r_trim(p: Ptr, n: I32) -> Ptr:
+    when n <= 0:
+        return p
+    let st: I32 = 0
+    loop:
+        when st >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(p, st)) != 32:
+            break
+        st = st + 1
+    let en: I32 = n
+    loop:
+        when en <= st:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(p, en - 1)) != 32:
+            break
+        en = en - 1
+    when en <= st:
+        # 全空白段：截在 st（空串）
+        *(hub_ptr_add(p, st) as *U8) = 0 as U8
+        return hub_ptr_add(p, st)
+    *(hub_ptr_add(p, en) as *U8) = 0 as U8
+    return hub_ptr_add(p, st)
+
+# 表数据行 → 单元格拼 PARA 文本（"a | b | c"）。grid 行按 | 切；simple 行
+# （无 |）按 **2+ 空格**切（reST simple table 的列定界）。单空格不切 ——
+# 单元格文本内部的单词间距保留。
+fn r_table_row_text(line: Ptr, len: I32) -> Ptr:
+    # ★r_trim 是**就地写 NUL**的 —— 绝不能直接对调用方的 line 用（会覆盖分隔符、
+    # 把后面还没扫到的字节毁掉，实测 grid 行输出重复内容）。先整行复制到
+    # work 缓冲，切分全部在 work 上做。
+    let work: Ptr = hub_calloc((len + 1) as U64, 1)
+    hub_memcpy(work, line, len as U64)
+    let out: Ptr = hub_calloc((len + 16) as U64, 1)
+    let has_bar: I32 = 0
+    let i0: I32 = 0
+    loop:
+        when i0 >= len:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(work, i0)) as I32 == 124:
+            has_bar = 1
+        i0 = i0 + 1
+    let w: I32 = 0
+    let cell_start: I32 = 0
+    let i: I32 = 0
+    let sp_run: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(work, i)) as I32
+        let cut: Bool = false
+        when c == 124:
+            cut = true
+        else when has_bar == 0 && c == 32:
+            # ★只有**空格段收口**（下一个字符不是空格）才切 —— 否则一个
+            # 5 空格的分隔会连切 4 次，产出空单元格（实测 "A |  | B"）。
+            let nxt: I32 = 32
+            when i + 1 < len:
+                nxt = hub_ptr_read_u8(hub_ptr_add(work, i + 1)) as I32
+            when nxt != 32:
+                when sp_run >= 2:
+                    cut = true
+            sp_run = sp_run + 1
+        else:
+            sp_run = 0
+        when cut == true:
+            # ★空单元格（cell_start == i，典型是行首 '|'）**绝不能**调
+            # r_trim(work+cs, 0) —— n<=0 时它原样返回指针且没写 NUL，
+            # strlen 会一路读到整行尾，把**整行**当成一个单元格拷进 out
+            #（实测 grid 行输出成「原行 + 拼好的单元格」两份内容）。
+            when i > cell_start:
+                let cs: Ptr = r_trim(hub_ptr_add(work, cell_start), i - cell_start)
+                when *(cs) != 0:
+                when w > 0:
+                    *(hub_ptr_add(out, w) as *U8) = 32 as U8
+                    *(hub_ptr_add(out, w + 1) as *U8) = 124 as U8
+                    *(hub_ptr_add(out, w + 2) as *U8) = 32 as U8
+                    w = w + 3
+                let cl: I32 = hub_strlen(cs)
+                hub_memcpy(hub_ptr_add(out, w), cs, cl as U64)
+                w = w + cl
+            cell_start = i + 1
+            sp_run = 0
+        i = i + 1
+    let cs2: Ptr = r_trim(hub_ptr_add(work, cell_start), len - cell_start)
+    when *(cs2) != 0:
+        when w > 0:
+            *(hub_ptr_add(out, w) as *U8) = 32 as U8
+            *(hub_ptr_add(out, w + 1) as *U8) = 124 as U8
+            *(hub_ptr_add(out, w + 2) as *U8) = 32 as U8
+            w = w + 3
+        let cl2: I32 = hub_strlen(cs2)
+        hub_memcpy(hub_ptr_add(out, w), cs2, cl2 as U64)
+        w = w + cl2
+    *(hub_ptr_add(out, w) as *U8) = 0 as U8
+    hub_free(work)
+    return out
 
 # 把 R_PEND 当作普通段落出掉（结构性规则撞上它时用）
 fn r_pend_para(a: Ptr, root: U64) -> Void:
@@ -151,6 +344,8 @@ fn rst_decode(data: Ptr, n: I32) -> Ptr:
     R_SRC = data
     R_POS = 0
     R_LEN = n
+    r_ord_reset()   # 出现顺序定级表：每次解码重置
+    R_IN_TABLE = 0
     let a: Ptr = ir_arena_create(64)
     let root: U64 = ir_doc(a)
     ir_set_root(a, root)
@@ -195,9 +390,17 @@ fn rst_decode(data: Ptr, n: I32) -> Ptr:
                     hub_free(ln2)
                     hub_free(line)
                     continue
-                # **块内空行不保留**（本期取舍，见头注释）：保留它就要处理
-                # 「空行后跟更浅缩进」与「块内真空行」的歧义，而规范形夹具
-                # 本来就不用块内空行。
+                # **块内空行保留**（2026-11-18）：不出块（EOF 之外且下一行缩进
+                # >= code_ind，或 code_ind 未定）时空行作为块内容行追加 ——
+                # docutils 语义：字面块内空行属于块内容。EOF/浅缩进才出块。
+                when endblk == 0:
+                    when R_ACC != 0:
+                        let b1: Ptr = hub_text_cat2(R_ACC, "\n")
+                        hub_free(R_ACC)
+                        R_ACC = b1
+                    hub_free(ln2)
+                    hub_free(line)
+                    continue
                 hub_free(ln2)
                 hub_free(line)
                 continue
@@ -273,6 +476,47 @@ fn rst_decode(data: Ptr, n: I32) -> Ptr:
                     r_add_block(a, root, DOC_BLOCK_LIST as U8, 1, hub_ptr_add(line, 3))
                     hub_free(line)
                     continue
+
+        # ---- 表格（simple ==== / grid +--+）----
+        when R_IN_TABLE == 1 && r_is_table_rule(line, len) == true:
+            # 表格**内部**的 rule 行（表尾 ====、grid 中间 +--+）直接吃掉
+            hub_free(line)
+            continue
+        when r_is_table_rule(line, len) == true:
+            # ★lookahead：**孤立**的 ==== 行（下一行空 / 没了 / 还是 rule）不是表
+            # 定界 —— 落到后面 HR 分支（旧金标 `=====` 单行 = 分隔线）。
+            # grid (+--+) 行不需要 lookahead：+ 字符不可能出现在下划线/HR 语法里。
+            let is_plus_rule: Bool = hub_ptr_read_u8(line) as I32 == 43
+            let table_next: Bool = false
+            when is_plus_rule == false:
+                let l2p: Ptr = hub_calloc(8, 1)
+                let l2len: I32 = r_read_line(l2p)
+                let l2: Ptr = *(l2p as *Ptr)
+                hub_free(l2p)
+                when l2len > 0 && r_is_table_rule(l2, l2len) == false:
+                    table_next = true
+                hub_free(l2)
+                # 预读是消费型的：还原游标
+                R_POS = save
+            when table_next == true || is_plus_rule == true:
+                r_flush_all(a, root)
+                R_IN_TABLE = 1
+                hub_free(line)
+                continue
+        when R_IN_TABLE == 1:
+            when len == 0:
+                # 空行 = 表结束
+                R_IN_TABLE = 0
+                hub_free(line)
+                continue
+            # 数据行：按 | 切单元格拼 PARA（grid 框线行在 rule 分支吃掉；
+            # simple 无 | 的行整行当一个单元格）
+            let rt: Ptr = r_table_row_text(line, len)
+            when *(rt) != 0:
+                r_add_block(a, root, DOC_BLOCK_TABLE as U8, 0, rt)
+            hub_free(rt)
+            hub_free(line)
+            continue
 
         # ---- 字面块：行尾 `::` ----
         when len >= 2 && hub_ptr_read_u8(hub_ptr_add(line, len - 1)) == 58 && hub_ptr_read_u8(hub_ptr_add(line, len - 2)) == 58:
@@ -392,12 +636,32 @@ fn rs_enc_block(out: HubSlice, btype: U8, level: I32, text: Ptr):
         rs_nl(out)
         rs_nl(out)
         return
+    when btype == DOC_BLOCK_TABLE:
+        # 表格重发为 "c1 | c2" 文本行（同 PARA 形）：表格**结构**经块类型在
+        # md/html/latex 渲染面还原；rst 文本形本身不做 grid 重发（往返降级，
+        # 与头注「往返不是逐字节一致」同哲学）—— 单元格内容不丢。
+        rs_puts(out, text)
+        rs_nl(out)
+        rs_nl(out)
+        return
     when btype == DOC_BLOCK_CODE:
         rs_puts(out, "::" as Ptr)
         rs_nl(out)
         rs_nl(out)
         rs_indent(out, 4)
-        rs_puts(out, text)
+        # **多行 CODE 每行都要缩进**（首行由上面 rs_indent 负责，续行在此补）：
+        # 内嵌 \n 后若无缩进，decode 顶层规则会把它当 PARA/列表 → 往返破坏。
+        let ci: I32 = 0
+        loop:
+            let ch: U8 = ptr_read_u8(ptr_add(text, ci))
+            when ch == 0:
+                break
+            when ch == 10:
+                slice_wbyte(out, 10)
+                rs_indent(out, 4)
+            else:
+                slice_wbyte(out, ch as I32)
+            ci = ci + 1
         rs_nl(out)
         return
     when btype == DOC_BLOCK_QUOTE:
@@ -456,7 +720,7 @@ fn rst_encode(hub: Ptr) -> HubSlice:
         # 更新 prev_blank：PARA 与 HEADING 以空行结尾，其余以单换行结尾。
         # **TITLE 节点的 tag 是 255，`tg & 255` 也是 255**，不匹配 HEADING ——
         # 漏了它，标题与下一段之间会多出一个空行。
-        when tg == DOC_IR_TAG_TITLE || (tg & 255) as U8 == DOC_BLOCK_PARA || (tg & 255) as U8 == DOC_BLOCK_HEADING:
+        when tg == DOC_IR_TAG_TITLE || (tg & 255) as U8 == DOC_BLOCK_PARA || (tg & 255) as U8 == DOC_BLOCK_HEADING || (tg & 255) as U8 == DOC_BLOCK_TABLE:
             prev_blank = 1
         else:
             prev_blank = 0

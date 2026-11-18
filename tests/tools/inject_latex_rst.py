@@ -101,6 +101,16 @@ INJECTIONS = [
      '            let m2: Ptr = hub_text_cat2(m1, "' + BS_N + '")',
      ['rst.table.t']),
 
+    ('rst', 'table_btype_para',
+     'r_add_block(a, root, DOC_BLOCK_TABLE as U8, 0, rt)',
+     'r_add_block(a, root, DOC_BLOCK_PARA as U8, 0, rt)',
+     ['rst.tbl.simple.c0', 'rst.tbl.grid.b0']),
+
+    ('rst', 'table_prev_blank_lost',
+     ' || (tg & 255) as U8 == DOC_BLOCK_HEADING || (tg & 255) as U8 == DOC_BLOCK_TABLE:',
+     ' || (tg & 255) as U8 == DOC_BLOCK_HEADING:',
+     ['rst.tbl.grid.enc']),
+
     ('rst', 'title_prev_blank',
      '        when tg == DOC_IR_TAG_TITLE || (tg & 255) as U8 == DOC_BLOCK_PARA'
      ' || (tg & 255) as U8 == DOC_BLOCK_HEADING:\n            prev_blank = 1',
