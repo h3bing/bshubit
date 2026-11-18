@@ -1,0 +1,263 @@
+# ================================================================
+# @title: HubMlRuntime — 推理、部署与调用
+# @layer: L4-domain/ai-ml
+# @category: ai-ml
+# @description: ML 模型的部署与调用运行时：加载模型、管理推理上下文、执行稠密/稀疏前向计算与批量调用
+# @related: core.bs, L4-domain/ai-ml/hub_tensor.bs, L4-domain/ai-ml/hub_tensor_ops.bs, L4-domain/ai-ml/hub_sparse_tensor.bs, L4-domain/ai-ml/hub_ml_model.bs
+# @ai_keywords: hub, infer, inference, deploy, invoke, 调用, 部署, 推理, 稠密, 稀疏, L4
+# @usage: ctx = hub_infer_deploy_path("model.bml" as Ptr); y = hub_infer_mlp(ctx, x, 2)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_tensor_ops.bs"
+import "L4-domain/ai-ml/hub_sparse_tensor.bs"
+import "L4-domain/ai-ml/hub_ml_model.bs"
+
+# 运行时状态
+const HUB_INFER_INIT = 0
+const HUB_INFER_READY = 1
+const HUB_INFER_ERROR = 2
+
+view HubInferCtx:
+    header: HubHeader @ 0      # HUB_INFER_CTX
+    status: U8 @ 32
+    owns_model: U8 @ 33        # 1=ctx 负责释放 model
+    reserved: U16 @ 34
+    invoke_count: U32 @ 36
+    max_batch: I32 @ 40
+    model: Ptr @ 48            # HubMlModel*
+
+const HUB_INFER_CTX_SIZE = 56
+
+# ----------------------------------------------------------------
+# 部署/生命周期
+# ----------------------------------------------------------------
+
+fn hub_infer_ctx_create(model: Ptr, owns_model: U8) -> Ptr:
+    let p: Ptr = ptr_calloc(1 as U64, HUB_INFER_CTX_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let c: HubInferCtx
+    c.header = hub_header_create(HUB_INFER_CTX, HUB_INFER_CTX_SIZE as U32)
+    c.model = model
+    c.owns_model = owns_model
+    c.reserved = 0 as U16
+    c.invoke_count = 0 as U32
+    c.max_batch = 0
+    when model != 0:
+        c.status = HUB_INFER_READY as U8
+    else:
+        c.status = HUB_INFER_ERROR as U8
+    *(p as *HubInferCtx) = c
+    return p
+
+# 从模型文件部署（加载+就绪）
+fn hub_infer_deploy_path(path: Ptr) -> Ptr:
+    let m: Ptr = hub_ml_model_load_path(path)
+    when m == 0:
+        return hub_infer_ctx_create(0 as Ptr, 0 as U8)
+    return hub_infer_ctx_create(m, 1 as U8)
+
+# 从已构建模型部署（不接管所有权）
+fn hub_infer_deploy_model(model: Ptr) -> Ptr:
+    return hub_infer_ctx_create(model, 0 as U8)
+
+fn hub_infer_free(ctx: Ptr):
+    when ctx == 0:
+        return
+    let c: HubInferCtx = *(ctx as *HubInferCtx)
+    when c.owns_model == 1 && c.model != 0:
+        hub_ml_model_free(c.model)
+    ptr_free(ctx)
+
+fn hub_infer_status(ctx: Ptr) -> I32:
+    when ctx == 0:
+        return HUB_INFER_ERROR
+    return (*(ctx as *HubInferCtx)).status as I32
+
+fn hub_infer_model(ctx: Ptr) -> Ptr:
+    when ctx == 0:
+        return 0 as Ptr
+    return (*(ctx as *HubInferCtx)).model
+
+fn hub_infer_invoke_count(ctx: Ptr) -> I32:
+    when ctx == 0:
+        return 0
+    return (*(ctx as *HubInferCtx)).invoke_count as I32
+
+fn hub_infer_bump(ctx: Ptr):
+    let c: HubInferCtx = *(ctx as *HubInferCtx)
+    c.invoke_count = c.invoke_count + 1 as U32
+    *(ctx as *HubInferCtx) = c
+
+# ----------------------------------------------------------------
+# 基础调用原语
+# ----------------------------------------------------------------
+
+# 稠密线性层前向：y = x*W (+b)，W/b 可按参数索引取
+fn hub_infer_linear(ctx: Ptr, x: HubTensor, w_idx: I32, b_idx: I32) -> HubTensor:
+    let m: Ptr = hub_infer_model(ctx)
+    when m == 0:
+        return hub_tensor_create_2d(0, 0, HUB_TENSOR_F32 as U8)
+    let wkind: I32 = hub_ml_model_param_kind(m, w_idx)
+    let y: HubTensor
+    when wkind == HUB_ML_PARAM_SPARSE as I32:
+        let sp: HubSparseTensor = hub_ml_model_get_sparse(m, w_idx)
+        y = hub_sparse_dense_matmul(sp, x)
+        # 注意：sparse_dense_matmul 做的是 sp(MxK)*dense(KxN)，
+        # 线性层常见 x(batch,in)*W(in,out)，若权重存为稀疏(in,out)可直接乘
+    else:
+        let w: HubTensor = hub_ml_model_get_dense(m, w_idx)
+        y = hub_tensor_matmul(x, w)
+    when b_idx >= 0:
+        let bp: Ptr = hub_ml_model_get_dense_ptr(m, b_idx)
+        when bp != 0:
+            let bt: HubTensor = *(bp as *HubTensor)
+            let rows: I32 = hub_tensor_dim(y, 0)
+            let cols: I32 = hub_tensor_dim(y, 1)
+            let i: I32 = 0
+            loop:
+                when i >= rows:
+                    break
+                let j: I32 = 0
+                loop:
+                    when j >= cols:
+                        break
+                    let p: Ptr = ptr_add(y.data.data, (i * cols + j) * 4)
+                    let bv: F32 = *(ptr_add(bt.data.data, j * 4) as *F32)
+                    *(p as *F32) = *(p as *F32) + bv
+                    j = j + 1
+                i = i + 1
+    hub_infer_bump(ctx)
+    return y
+
+# 通用：按参数名做线性层
+fn hub_infer_linear_named(ctx: Ptr, x: HubTensor, w_name: Ptr, b_name: Ptr) -> HubTensor:
+    let m: Ptr = hub_infer_model(ctx)
+    let wi: I32 = hub_ml_model_find(m, w_name)
+    let bi: I32 = -1
+    when b_name != 0:
+        bi = hub_ml_model_find(m, b_name)
+    return hub_infer_linear(ctx, x, wi, bi)
+
+# ----------------------------------------------------------------
+# MLP 前向调用（约定参数命名：w0,b0,w1,b1,... 或按索引顺序成对）
+# n_layers: 层数；每层后可选激活：0=none,1=relu,2=sigmoid,3=tanh,4=softmax(仅末层)
+# 参数按 (w0,b0,w1,b1,...) 顺序存储在模型中
+# ----------------------------------------------------------------
+
+fn hub_infer_mlp(ctx: Ptr, x: HubTensor, n_layers: I32, hidden_act: I32, out_act: I32) -> HubTensor:
+    let cur: HubTensor = hub_tensor_clone(x)
+    let i: I32 = 0
+    loop:
+        when i >= n_layers:
+            break
+        let wi: I32 = i * 2
+        let bi: I32 = i * 2 + 1
+        let nxt: HubTensor = hub_infer_linear(ctx, cur, wi, bi)
+        hub_tensor_free(cur)
+        cur = nxt
+        when i < n_layers - 1:
+            when hidden_act == 1:
+                hub_tensor_relu_inplace(cur)
+            when hidden_act == 2:
+                hub_tensor_sigmoid_inplace(cur)
+            when hidden_act == 3:
+                hub_tensor_tanh_inplace(cur)
+        else:
+            when out_act == 1:
+                hub_tensor_relu_inplace(cur)
+            when out_act == 2:
+                hub_tensor_sigmoid_inplace(cur)
+            when out_act == 3:
+                hub_tensor_tanh_inplace(cur)
+            when out_act == 4:
+                hub_tensor_softmax_inplace(cur)
+        i = i + 1
+    return cur
+
+# 便捷：两层 MLP (ReLU 隐层 + 可选输出激活)
+fn hub_infer_mlp2(ctx: Ptr, x: HubTensor, out_act: I32) -> HubTensor:
+    return hub_infer_mlp(ctx, x, 2, 1, out_act)
+
+# 直接调用单个稠密参数作为变换矩阵：y = x * W(idx)
+fn hub_infer_matmul_param(ctx: Ptr, x: HubTensor, idx: I32) -> HubTensor:
+    let m: Ptr = hub_infer_model(ctx)
+    when m == 0:
+        return hub_tensor_create_2d(0, 0, HUB_TENSOR_F32 as U8)
+    let kind: I32 = hub_ml_model_param_kind(m, idx)
+    when kind == HUB_ML_PARAM_SPARSE as I32:
+        let sp: HubSparseTensor = hub_ml_model_get_sparse(m, idx)
+        let y: HubTensor = hub_sparse_dense_matmul(sp, x)
+        hub_infer_bump(ctx)
+        return y
+    let w: HubTensor = hub_ml_model_get_dense(m, idx)
+    let y2: HubTensor = hub_tensor_matmul(x, w)
+    hub_infer_bump(ctx)
+    return y2
+
+# 批量调用：inputs 为 HubTensor* 数组指针，n 个样本；逐个调用 fn 语义由 caller 组合
+# 这里提供“逐样本同模型前向”辅助：对每个输入跑单层线性+激活并收集输出到 out 数组
+fn hub_infer_batch_linear(ctx: Ptr, inputs: Ptr, n: I32, w_idx: I32, b_idx: I32, outputs: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let xp: Ptr = *(ptr_add(inputs, i * 8) as *Ptr)
+        when xp != 0:
+            let x: HubTensor = *(xp as *HubTensor)
+            let y: HubTensor = hub_infer_linear(ctx, x, w_idx, b_idx)
+            let yp: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+            *(yp as *HubTensor) = y
+            *(ptr_add(outputs, i * 8) as *Ptr) = yp
+        else:
+            *(ptr_add(outputs, i * 8) as *Ptr) = 0 as Ptr
+        i = i + 1
+    return n
+
+# 稀疏模型判定：模型含稀疏参数或整体为 sparse/mixed
+fn hub_infer_is_sparse_model(ctx: Ptr) -> I32:
+    let m: Ptr = hub_infer_model(ctx)
+    when m == 0:
+        return 0
+    let k: U8 = hub_ml_model_kind(m)
+    when k == HUB_ML_MODEL_SPARSE as U8 || k == HUB_ML_MODEL_MIXED as U8:
+        return 1
+    return 0
+
+# 部署信息摘要（写入调用方提供缓冲，返回长度）
+fn hub_infer_describe(ctx: Ptr, buf: Ptr, cap: I32) -> I32:
+    when ctx == 0 || buf == 0 || cap <= 0:
+        return 0
+    let c: HubInferCtx = *(ctx as *HubInferCtx)
+    let m: Ptr = c.model
+    let nparams: I32 = 0
+    let mkind: I32 = 0
+    when m != 0:
+        nparams = hub_ml_model_param_count(m)
+        mkind = hub_ml_model_kind(m) as I32
+    # 简单文本描述
+    let msg: Ptr = hub_format("status=%d params=%d kind=%d invokes=%d" as Ptr,
+                              c.status as I32, nparams, mkind, c.invoke_count as I32) as Ptr
+    let len: I32 = ml_rt_strlen(msg)
+    when len >= cap:
+        len = cap - 1
+    when len > 0:
+        ptr_memcpy(buf, msg, len as U64)
+    ptr_write_u8(ptr_add(buf, len), 0 as U8)
+    return len
+
+fn ml_rt_strlen(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    let n: I32 = 0
+    loop:
+        when ptr_read_u8(ptr_add(s, n)) == 0:
+            break
+        n = n + 1
+    return n
