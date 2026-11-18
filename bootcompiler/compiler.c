@@ -66,6 +66,36 @@ static int diag_utf8_backoff(const char *s, int n) {
     return n;
 }
 
+/* 行级 UTF-8 清洗（bug.md §328）：上下文行里**任何位置**的非法 / 残缺序列
+ * 都替换成 U+FFFD（EF BF BD），不只处理截断点 —— `ä¸` 后跟 ASCII 时
+ * backoff 对每个字节单独放行，原样进诊断，输出不再是合法 UTF-8。
+ * 返回清洗后的长度（U+FFFD 占 3 字节，按 500 字节缓冲原样可能溢出 ⇒
+ * 调用方缓冲按 512+ 预留，清洗最长膨胀 3 倍于坏字节数；此处按逐字节
+ * 就地写回、坏字节三字节计，输入 ci<500 ⇒ 输出 < 1500 < 2048 安全余量内
+ * 由调用方缓冲保证）。 */
+static int diag_utf8_sanitize(char *s, int n) {
+    int rd = 0, wr = 0;
+    while (rd < n) {
+        unsigned char c = (unsigned char)s[rd];
+        int need = 1, ok = 1, k;
+        if (c < 0x80) need = 1;
+        else if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        else ok = 0;
+        if (ok && rd + need > n) ok = 0;            /* 残缺：行尾截断 */
+        for (k = 1; ok && k < need; k++)
+            if (((unsigned char)s[rd + k] & 0xC0) != 0x80) ok = 0;
+        if (!ok) { s[wr++] = (char)0xEF; s[wr++] = (char)0xBF; s[wr++] = (char)0xBD; rd++; }
+        else {
+            int j;
+            for (j = 0; j < need; j++) s[wr++] = s[rd + j];
+            rd += need;
+        }
+    }
+    return wr;
+}
+
 /* 读 bin/<可执行名>.json 里的一个字符串字段。返回 1 = 读到（out 非空即有效）。
  *
  * 为什么现在才有这个函数（bug.md §78.2）：bin/bshost.json 一直带着
@@ -6073,7 +6103,7 @@ void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
     const char *fname = current_source_file ? current_source_file : (ctx->filename ? ctx->filename : "<unknown>");
     int msglen = strlen(fname) + 32 + strlen(buf);
     /* 添加源码上下文行 */
-    char context_line[512] = "";
+    char context_line[1600] = "";   /* §328: 清洗最坏膨胀 3×500 ⇒ 512 不够 */
     if (ctx->source && line > 0) {
         const char *src = ctx->source;
         int current_line = 1;
@@ -6090,6 +6120,7 @@ void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
                 p++;
             }
             ci = diag_utf8_backoff(context_line, ci);   /* 截点退回字符边界（§294） */
+            ci = diag_utf8_sanitize(context_line, ci);  /* 行中坏序列 → U+FFFD（§328） */
             context_line[ci] = '\0';
         }
     }

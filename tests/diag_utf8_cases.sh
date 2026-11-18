@@ -22,6 +22,9 @@ w('mb_ident.bs', 'fn main() -> I32:\n    let 冷: I32 = 1\n    return 0\n')
 w('mb_escape.bs', 'fn main() -> I32:\n    let s: Str = "a\\冷b"\n    return 0\n')
 # 文件结尾截断在多字节序列中间
 w('mb_partial.bs', b'fn main() -> I32:\n    \xe5\n    return 0\n')
+# 行**中段**残缺序列（bug.md §328）：`ä¸` 后跟 ASCII —— backoff 只管截点，
+# 行中残缺序列原样进上下文行 ⇒ 输出非法 UTF-8。与 mb_partial（行尾截断）不同因
+w('mb_midrow.bs', b'fn main() -> I32:\n    let x: I32 = 3 \\xe4\\xb8 4\n    return 0\n')
 # 尾字节孤立（continuation byte 单独出现）
 w('mb_trail.bs', b'fn main() -> I32:\n    \x86\x00return 0\n')
 # 上下文行截断：源码行 >500 字节，且第 500 字节正好落在一个三字节字符**中间**

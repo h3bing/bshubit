@@ -21950,3 +21950,23 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   注入必须打中真正被执行的那条判定（改写 stream_id 的注入等价没破坏）。
 - **门禁收尾形状**：聚合器要求 `RESULT: PASS` 行（gatebite §313 的回声）——
   初版只印 `http2_frames_gate: PASS` 被聚合器判 FAIL（rc=0 也不行）。
+
+## §328（2026-11-18）T-TOOL-LEXDIAG 收口：诊断上下文行的「行中段」残缺序列
+
+- **病**（§294 只修了一半）：`diag_utf8_backoff` / `diag_ctx_cut` 只处理
+  **截断点**退字符边界；源码行**中段**的残缺序列（`ä¸` 后跟 ASCII `4`）
+  对每个字节单独放行，原样进 ``  --> `` 上下文行 ⇒ 诊断整体不是合法 UTF-8
+  （bscc / bshost 双侧实测，非法 @124，`ä¸ 4`）。
+- **修**：两侧各加**行级清洗**——C `diag_utf8_sanitize`（compiler.c，逐序列
+  校验：完整合法原样、非法/残缺 → U+FFFD）、BS `sm_ctx_sanitize`（semacore，
+  逐分支同形）；SM_SCR 512→1600（U+FFFD 三字节替换最坏 3×500 膨胀，512 会溢）。
+  §294 的「不印半个字」只对**截点**成立，行中该做的是**替换**而非丢弃整行。
+- **门**：`diag_utf8.sh` 夹具 9→10（新 `mb_midrow`：行中段残缺，与
+  `mb_partial` 的行尾截断**不同因**）；10/10 全绿。
+- **双向撤验承重**：撤 BS 调用 → bshost 非法 @124 复现；撤 C 调用 → bscc
+  非法 @124 复现；各自还原 → 门 10/10 复绿。
+- **连带**：semacore 改动传导到 `bin/bslsp` 定点 ⇒ bor 门红（`bor.bslsp fail`
+  重建不一致）——`make bin/bslsp` 重出交付件复绿。改编译器库后**四个交付件
+  都要重出**（bshost/bslsp/bsagent/bsclientgui），bor 门是这一格的证人。
+- **账本**：T-TOOL-LEXDIAG 改写已收口；受影响门 diag_utf8 / diag_bytesync /
+  bor_gate / bshost_fixed_point / scan 255 全绿。
