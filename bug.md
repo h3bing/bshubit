@@ -22050,3 +22050,18 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   compile_pipe_cross / codegen_cross 印「进度 k/728 文件名」，bshost_cross
   印「进度 check k/728」三段式心跳；stdout 收尾行不受影响（心跳全走 stderr）。
 - 注：未端到端跑完 --full（T-TOOL-FULLRUN 仍开放，与全量耗时约束冲突，另一格）。
+
+## §334（2026-11-19）T-TOOL-GATEBIT 增量收口：sema_cross 入「量具的量具」登记表（25→28 判线）
+
+- want 原文「sema_cross 485 秒/遍 ⇒ 三档 16 分钟」的价码被 `base_env` 拆掉：
+  基线/注入/还原三档都透传 `CROSS_SHARD=1/40`，各 **11 秒**；注入档此前没带
+  分片 ⇒ 全量 485s 会被门禁上限 600s 杀进程 ⇒ **finally 不执行 ⇒ 负例
+  mutability.bs 泄漏在树里**（实测发生一次，后一条目基线读红的根因）。
+- 新机制 `remove`（移走一份在库件、还原=移回+存在性校验）：sema_cross 的
+  必红形状是「显式追加的五份手写负例**缺席**」（§297 契约），append 塞内容
+  两侧诊断一致不红，只有缺席才红。
+- 门禁读数：`gatebite_gate` 28/28 档全落期望位（sema 三档 = 基线 PASS ⇒
+  注入 FAIL「显式追加的负例不存在」⇒ 还原 PASS），还原核验逐字节全对上。
+- `--full` 三道的必红证明：手工实证 bshost 换空壳 ⇒ emit-c 字节不一致
+  精确红（4.6 秒）；三道不在 `--gate` 可选名单 ⇒ 不入登记表（工具绕聚合器
+  的设计原则），记账即可。
