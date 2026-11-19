@@ -22029,3 +22029,14 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - **撤验承重**：撤纯文本分支 ⇒ ① 变 error 帧（status 读不出）精确红；还原 ⇒ PASS。
 - **顺带**：T-VID-GIF-LOOP1 账本补「决策定案：保持明拒，不立项」戳（NETSCAPE
   raw 语义无「1」是格式边界，want 已写死）。
+
+## §332（2026-11-19）T-TOOL-GATECEIL 收口：门禁天花板全部就位（实证超时归因）
+
+- want 两半：① 每道门带内部 timeout；② 聚合器外层有天花板 + 「第 N 道超时」可归因。
+- **①口径为设计决策**（代码注释明写）：「一处加天花板，不动十五道各拍一个数」——
+  GATES 数组每条 `script:label:秒` 三元组，缺秒数条目 grep 实测 0（现 28 道），
+  头部清单 vs 数组长度自检（§207）在场。
+- **②实证**：临时挂死门 gateceil_probe.sh（sleep 600，上限 2 秒）跑聚合器：
+  rc=124 被识别 ⇒ 印「★本轮 1 道被上限杀掉 ⇒ 判决是预算不够或真挂死，不是
+  实现红；不许把上限调大交差」+ 该道停点说明；预算比 100.0%；探针已清、
+  all_gates 还原（agent_pure_text 单跑 PASS）。
