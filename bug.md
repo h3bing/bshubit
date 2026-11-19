@@ -22113,7 +22113,7 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 余量：agent_ui_event 3.6s > want 的 ≤2s，残余是语句级 O(N^1.7)（作用域
   链查重/符号查找的 strcmp 密度），已不影响 --full 可跑性，余项记账不追。
 
-## 338. ml_dense_sparse 环境依赖段错误（bshost_cross --full 首跑抓获）
+## §338（2026-11-19）ml_dense_sparse 环境依赖段错误：bshost_cross --full 首跑抓获，路径改 /tmp 根
 - 病：case 保存路径硬编码 /tmp/opencode/（目录通常不存在）⇒ save_rc=-1，
   hub_ml_model_load_path 失败返回 0，case 不判 0 继续读模型 ⇒ SIGSEGV（-11，
   JIT 与 C 侧同崩、stdout 空）。
@@ -22124,7 +22124,7 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 验：=ml_dense_sparse PASS（金标 save_rc=0 本就按可用目录期望）。
 
 
-## 339（续）. agent_host / agent_trunc 既存红清零（run.sh 恢复 0 FAIL）
+## §340（2026-11-19）agent_host / agent_trunc 既存红清零（run.sh 恢复 0 FAIL）
 - agent_host：§329（T-TOOL-AGENT-ERRMSG）把失败帧从恒名 "method failed" 升级
   为 handler 诊断（留了就用），case 的 FAIL_ 模板 25 处里 3 处 -51 传输未
   注册帧过期 ⇒ 加 diag_fail_line（诊断文案逐字节钉 llm_provider.bs:693），
@@ -22136,3 +22136,24 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   ⇒ ORCH_ERR_EMPTY —— 模式常量加新档前先查全表。
 - 验：run.sh 全量 301 案 PASS 268 / FAIL 0 / SKIP 33（历史基线恢复且案数
   更高），scan PASS，agent_pure_text / bor 门 PASS。
+
+
+## §339（2026-11-19）run.sh 全量 9 FAIL 摸底清剿：jpeg 算术金标随 §336 精度修复重出（自举 12-bit djpeg）；agent_cancel 是 §331 真回归（orch_closing_gate 加 left==0 前提）
+- 摸底：全量 301 案 9 FAIL，分三簇。
+- ① jpeg 簇（jpeg/jpeg_arith_enc/jpeg_arith_enc12）：§336 浮点字面量 lexeme
+  直吐的连带——jpeg.bs:524 的 0.19634954084936207（=π/16）此前被 %f 压成
+  0.196350，Q12 cos 表微变 ⇒ 熵编码字节数漂 ±1；金标与 fixture 钉的是病态
+  精度时代的读数。修：自举 libjpeg-turbo 3.1.0（WITH_12BIT + ARITH，
+  cmake/nasm 现装）编 djpeg，重跑 dump probe（新编码器落盘）→ djpeg 重出
+  49 条 .ref（外部裁判 stderr 全净）→ 金标重出。两条 ref 工具的环境变量名
+  不同（JPEG_ARITH_DJPEG / JPEG_ARITH12_DJPEG）。
+- ② agent_cancel：§331 真回归——纯文本收口豁免（writes==0 && tool_calls==0
+  && fin==STOP）没有排除「许过愿」的轮次，mock 里申报计划树在槽也放行，
+  E 组对照证据（门拦两次）被架空，bshost_cross --full 全量也抓不到（不在
+  运行段）。修：orch_closing_gate 豁免分支加 tree_plan_left==0 前提；mock
+  E 组改「先 plan 申报、后纯文本收口」，判据用 REQ_N-G_REQ0 相对数（G_TURN
+  跨 case_run 累计不可用）。
+- ③ gap_todo/agent_loop_min/render_pipe_flow：账本补戳与修复合法演进，
+  金标重出。
+- 教训：when 嵌套 else 链尾接新 when 不生效（须同构嵌套）；all_gates 28 道
+  不含 run.sh 独有的 case ⇒ 门禁全绿 ≠ 全量绿，全量摸底仍有独立价值。
