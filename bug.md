@@ -22122,3 +22122,17 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 修：case 路径改 /tmp 根（/tmp/ml_dense_sparse_case.bml、/tmp/ml_sparse.bml），
   任何机器可复现；load 返回 0 由调用方判（契约保持，case 不加冗余判）。
 - 验：=ml_dense_sparse PASS（金标 save_rc=0 本就按可用目录期望）。
+
+
+## 339（续）. agent_host / agent_trunc 既存红清零（run.sh 恢复 0 FAIL）
+- agent_host：§329（T-TOOL-AGENT-ERRMSG）把失败帧从恒名 "method failed" 升级
+  为 handler 诊断（留了就用），case 的 FAIL_ 模板 25 处里 3 处 -51 传输未
+  注册帧过期 ⇒ 加 diag_fail_line（诊断文案逐字节钉 llm_provider.bs:693），
+  金标重出。其余 22 处 handler 未留诊断仍回退恒名，金标不动。
+- agent_trunc：GOAL_EDIT 门拦对照需「许过愿 + 不落盘」——mock 加
+  G_PLANTHENOK 档（首发 plan 申报、之后纯文本收口），判据用 case 内相对
+  请求数 REQ_N-G_REQ0（G_TURN 跨 case_run 累计不可用）。★撞号教训：首版
+  G_PLANTHENOK=3 与 G_EMPTY=3 撞号 ⇒ 每轮命中 R_EMPTY（空 content 收口）
+  ⇒ ORCH_ERR_EMPTY —— 模式常量加新档前先查全表。
+- 验：run.sh 全量 301 案 PASS 268 / FAIL 0 / SKIP 33（历史基线恢复且案数
+  更高），scan PASS，agent_pure_text / bor 门 PASS。
