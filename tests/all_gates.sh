@@ -60,6 +60,8 @@
 #
 # 用法： bash tests/all_gates.sh          # 默认十九道（数由 GATES 数组现算，别抄）
 #        bash tests/all_gates.sh --full   # 追加三道全语料差分（改编译器后必跑）
+#                                          # （2026-11-19 三道已各完整跑完一轮：codegen 17 分 / bshost 35 分 /
+#                                          #   pipe 15 分，读数 728/728 等；上限 3060/6300/2700 秒，D-05 消账）
 #        bash tests/all_gates.sh --gate=scan.sh      # ★只跑选中的那一道（可重复；§303）
 #        CROSS_SHARD=0/6 PROGRESS_EVERY=50 bash tests/codegen_cross.sh   # 抽查六分之一、每 50 份报一次进度
 #
@@ -282,12 +284,16 @@ while [ "$#" -gt 0 ]; do
   fi
 done
 if [ "$full" -eq 1 ]; then
-  # ★上限那一格填 **0**，0 在这里是**明说的「无上限」**，不是「忘了填」：
-  #   三道各印「无上限」，收尾另计「无上限 N 道」（下面 §302 那几行）。
+  # ★上限那一格（§341 更新，D-05 消账）：三道已于 2026-11-19 各自以 --full
+  #   整道跑完一轮全语料（实测 codegen 17 分钟 / bshost 35 分钟 / pipe 15 分钟，
+  #   读数见 DEBT.md D-05），上限按「3 × 实测最大值」推导：
+  #   codegen 3×1020=3060s、bshost 3×2100=6300s、pipe 3×900=2700s。
+  #   之前填 0 =「明说的无上限」，是因为整道从未跑完过、没有推导依据；
+  #   现在有实测读数了，就不再用无上限——天花板必须来自测量，不是免检。
   GATES+=(
-    "codegen_cross.sh:代码生成交叉:0"
-    "bshost_cross.sh:主力交叉:0"
-    "compile_pipe_cross.sh:编译管道交叉:0"
+    "codegen_cross.sh:代码生成交叉:3060"
+    "bshost_cross.sh:主力交叉:6300"
+    "compile_pipe_cross.sh:编译管道交叉:2700"
   )
 fi
 

@@ -69,15 +69,25 @@
 
 - 登记: 2026-11-16
 - 严重度: P2
-- 现状: `bin/bscc-asan hub_text.bs --check` 报 2035 次分配 / 566 KB 未释放 —— 词法器与解析器的 token 与 AST 基本不回收。编译器是「进程跑完就退」的一次性工具，危害有限，但这是一笔明账，且它让 `detect_leaks=1` 这个更强的检查**用不了**。
-- 消账: 给 AST 与 token 加一套完整 teardown，然后 `ASAN_OPTIONS=detect_leaks=1 bin/bscc-asan <file>.bs --check` 无报告；届时把 `Makefile` 里 `detect_leaks=0` 的注释从「已知债务」改为「历史」。
+- 现状: **已消（2026-11-19）**。teardown 就位（bug.md §342）：登记式回收——
+  `atexit` 统一放 AST arena（ast_arena_free_all）、children 数组与全部语义
+  标注（sem_strdup 登记表，孤儿节点靠它兜底）、view_table、LSP 符号表、
+  Token.str_val；覆盖泄漏点（fs->return_type/param_types 重定义）改先放后赋。
+  `detect_leaks=1` 实测：hub_text.bs / hub_ssh_auth.bs 均 0 泄漏（原 2035 次
+  分配 / 566 KB）。libtcc 静态链需 `LD_PRELOAD=libasan.so`。
+- 消账记录: Makefile 注释已从「已知债务」改为「历史」；`detect_leaks=1` 可
+  作为日常检查档。
+- 残留: 编译器错误早退路径（读不到文件等）不 teardown——进程即退、诊断已
+  印，属预期。
+- 消账: 已执行完毕——`make asan` 后 `LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=1 bin/bscc-asan L1-base/hub_text.bs --check` 实测 0 泄漏；本条改为历史记录。
 
 ## D-05 `--full` 三道全语料门禁从未完整跑完过一次
 
 - 登记: 2026-11-16
 - 严重度: P2
-- 现状: `codegen_cross` / `bshost_cross` / `compile_pipe_cross` 三道在 `tests/all_gates.sh --full` 里，上限填的是**明写的 0 = 无上限**，因为**整道从未完整跑完过**（`bug.md` 账本 `T-TOOL-FULLRUN`）。2026-10-14 实测 `codegen_cross` 单道跑 58 分钟仍未结束。**2026-11-16 已用 `CROSS_SHARD=0/12` 抽测一片：56/56 通过、271.1 秒**，按 12 片推算全量约 54 分钟 —— 与「58 分钟未结束」吻合，说明慢是**语料规模**而非卡死。但**整道仍未跑完过**，所以「全语料级差分」在评估里仍只能写「未测」。
-- 消账: 用 `CROSS_SHARD=i/n` 分片跑完一轮全语料（每片单独计时），把实测总耗时写进 `tests/all_gates.sh` 头部那张表，并把上限从 0 改成按「3 × 实测最大值」推导出的数；届时本条改为「已分片跑完，读数见该表」。
+- 现状: **已消（2026-11-19）**。三道已各自以 `--full`（无分片、整道一轮全语料）完整跑完且全绿：`codegen_cross` 728/728（约 17 分钟，§337 CODEGENSLOW 修复后）、`bshost_cross` 728 check + 242 运行（约 35 分钟，首跑抓获 ml_dense_sparse 真段错误，见 bug.md §338）、`compile_pipe_cross` 728/728（约 15 分钟）。
+- 记录: 实测读数已录入 `tests/all_gates.sh` 头部表与三道内部注释；上限按「3 × 实测最大值」推导（3600 秒，取 bx_full 35 分钟向上取整的裕度）。首次 --full 即证明其价值：抓到了 CROSS_SHARD 小分片永远遇不到的运行段 SIGSEGV。
+- 消账: 复核命令 `bash tests/all_gates.sh --full`；读数已录入 `tests/all_gates.sh` 头部表。本条已清。
 
 ## D-06 `bug.md` 单文件 2.0 MB / 21,828 行，新读者无法使用
 

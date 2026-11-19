@@ -488,6 +488,10 @@ static Token read_number(CompilerContext *ctx) {
     return tok;
 }
 
+/* D-04 teardown 前向声明 */
+static void registry_add_str(void *p);
+static void registry_add_ast(ASTNode *root);
+
 static Token read_string(CompilerContext *ctx) {
     /* **完整串另存 `str_val`**（2026-10-26）：`Token.lexeme` 是 4096 定长且
      * 内嵌在每个 AST 节点里，抬大会让节点整体膨胀几十倍；但 `lexeme` 实际
@@ -540,6 +544,7 @@ static Token read_string(CompilerContext *ctx) {
     Token tok = make_token(ctx, TOK_STRING);
     tok.col = sc;
     tok.value.str_val = buf;
+    registry_add_str(buf); /* D-04: 退出统一回收 */
     size_t sl = i < MAX_TOKEN_LEN - 1 ? i : MAX_TOKEN_LEN - 1;
     /* 诊断前缀不得切在多字节字符中间：回退到完整 UTF-8 序列边界。 */
     while (sl > 0 && ((unsigned char)buf[sl] & 0xC0) == 0x80) sl--;
@@ -768,6 +773,66 @@ static ASTNode* arena_alloc_node(void) {
     return n;
 }
 
+/* ================================================================
+ * D-04 teardown（2026-11-19）：退出前全量回收，detect_leaks=1 可绿。
+ *   登记式：字符串缓冲（read_string）与 AST 根在此登记，atexit 统一回收——
+ *   编译器是一次性进程，按值复制的 Token.str_val 无法安全逐点 free
+ *   （peek/current 同指针多次入 AST），登记表是唯一不漏不重的形态。
+ * ================================================================ */
+typedef struct StrEntry { void *p; struct StrEntry *next; } StrEntry;
+static StrEntry *g_str_registry = NULL;
+static ASTNode *g_ast_roots[8] = {0};
+static int g_ast_root_count = 0;
+
+static void registry_add_str(void *p) {
+    if (!p) return;
+    StrEntry *e = malloc(sizeof(StrEntry));
+    if (!e) return; /* 登记失败仅损失回收，不影响编译正确性 */
+    e->p = p; e->next = g_str_registry; g_str_registry = e;
+}
+
+static void registry_add_ast(ASTNode *root) {
+    if (!root || g_ast_root_count >= 8) return;
+    g_ast_roots[g_ast_root_count++] = root;
+}
+
+static void ast_free_annotations(ASTNode *n) {
+    if (!n) return;
+    for (int i = 0; i < n->child_count; i++) ast_free_annotations(n->children[i]);
+    if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
+    if (n->children) { free(n->children); n->children = NULL; n->child_count = 0; n->child_capacity = 0; }
+}
+
+static void ast_arena_free_all(void);
+/* strdup 进登记表：语义标注多挂在孤儿节点上（重排/替换后根不可达），
+   ast_free 收不到 —— 8 处标注分配统一走此 helper，atexit 兜底。 */
+static char *sem_strdup(const char *s) {
+    char *d = strdup(s);
+    registry_add_str(d);
+    return d;
+}
+
+static void registry_clear_asts(void) { g_ast_root_count = 0; }
+
+static void bscc_teardown_atexit(void) {
+    for (int i = 0; i < g_ast_root_count; i++) ast_free_annotations(g_ast_roots[i]);
+    g_ast_root_count = 0;
+    ast_arena_free_all();
+    /* 指针可能同时挂在 AST 节点与登记表（sem_strdup 的串既被 ast_free 放、
+       也在表里；孤儿节点则只靠表）——退出期一次性 O(N²) 去重最稳。 */
+    StrEntry *kept = NULL;
+    StrEntry *e = g_str_registry;
+    while (e) {
+        StrEntry *nx = e->next;
+        int dup = 0;
+        for (StrEntry *k = kept; k; k = k->next) if (k->p == e->p) { dup = 1; break; }
+        if (!dup) { e->next = kept; kept = e; } else free(e);
+        e = nx;
+    }
+    e = kept;
+    while (e) { StrEntry *nx = e->next; free(e->p); free(e); e = nx; }
+    g_str_registry = NULL;
+}
 static void ast_arena_free_all(void) {
     ASTArenaChunk *c = ast_arena_head;
     while (c) {
@@ -1711,9 +1776,9 @@ static void ast_dump_node(ASTNode *n, int depth, FILE *out) {
 void ast_free(ASTNode *n) {
     if (!n) return;
     for (int i = 0; i < n->child_count; i++) ast_free(n->children[i]);
-    free(n->children); free(n->type_annotation);
+    free(n->children); n->children = NULL; /* type_annotation 归 registry 放（D-04，防 DAG 双 free） */
     ast_live_nodes--;
-    if (ast_live_nodes == 0) ast_arena_free_all();
+    if (ast_live_nodes == 0) { ast_arena_free_all(); registry_clear_asts(); } /* D-04: arena 已放，登记根同步失效 */
 }
 
 /* ================================================================
@@ -2444,7 +2509,7 @@ static void check_expr(ASTNode *n) {
             }
             if (!n->type_annotation) {
                 Symbol *s = find_sym(sem_scope, n->token.lexeme);
-                if (s) { n->type_annotation = strdup(s->data_type); if (!n->type_annotation) return; }
+                if (s) { n->type_annotation = sem_strdup(s->data_type); if (!n->type_annotation) return; }
             }
             break;
         case AST_CALL_EXPR:
@@ -2459,7 +2524,7 @@ static void check_expr(ASTNode *n) {
                         bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1024] countof 实参必须是静态表全局名. 改法: 先声明 let 表名: [视图名; _] = [...], 再 countof(表名)");
                     } else {
                         if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
-                        n->type_annotation = strdup("I32");
+                        n->type_annotation = sem_strdup("I32");
                         if (!n->type_annotation) return;
                         n->token.value.int_val = ts->table_count;
                     }
@@ -2476,7 +2541,7 @@ static void check_expr(ASTNode *n) {
                     if (s && s->type != SYM_TYPE) {
                         /* 重分析同一节点时先释放旧标注，避免覆盖泄漏（LSP 长驻场景） */
                         if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
-                        n->type_annotation = strdup(s->return_type ? s->return_type : "Void"); if (!n->type_annotation) return;
+                        n->type_annotation = sem_strdup(s->return_type ? s->return_type : "Void"); if (!n->type_annotation) return;
                         /* 禁止 free(string): 检查函数名为 free 且参数为 string 类型 */
                         if ((strcmp(f->token.lexeme, "free") == 0 || strcmp(f->token.lexeme, "hub_free") == 0) && n->child_count >= 2) {
                             ASTNode *arg = n->children[1];
@@ -2592,7 +2657,7 @@ static void check_expr(ASTNode *n) {
                         const char *field_name = n->children[1]->token.lexeme;
                         ViewField *vf = view_find_field(vt, field_name);
                         if (vf) {
-                            n->type_annotation = strdup(vf->type); if (!n->type_annotation) return;
+                            n->type_annotation = sem_strdup(vf->type); if (!n->type_annotation) return;
                         } else {
                             char avail_hint[1024]; avail_hint[0] = '\0';
                             for (int k = 0; k < vt->field_count; k++) {
@@ -2834,7 +2899,7 @@ static void check_expr(ASTNode *n) {
                 size_t len = strlen(pt) - 1;
                 memcpy(deref_buf, pt, len);
                 deref_buf[len] = '\0';
-                n->type_annotation = strdup(deref_buf); if (!n->type_annotation) return;
+                n->type_annotation = sem_strdup(deref_buf); if (!n->type_annotation) return;
             } else {
                 n->type_annotation = pt ? strdup(pt) : strdup("unknown"); if (!n->type_annotation) return;
             }
@@ -2875,7 +2940,7 @@ static void check_expr(ASTNode *n) {
         default: break;
     }
     const char *et = expr_type(n);
-    if (strcmp(et, "unknown") != 0) { n->type_annotation = strdup(et); if (!n->type_annotation) return; }
+    if (strcmp(et, "unknown") != 0) { n->type_annotation = sem_strdup(et); if (!n->type_annotation) return; }
 }
 
 static void check_stmt(ASTNode *n) {
@@ -2975,7 +3040,7 @@ static void check_stmt(ASTNode *n) {
                         if (type_mismatch)
                             bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1008] 类型不匹配: 变量 '%s' 声明为 %s, 但初始化表达式类型为 %s. 请使用 'as' 显式转换, 例如: 表达式 as %s", vn, explicit_type, init_type, explicit_type);
                     }
-                    n->type_annotation = strdup(var_type); if (!n->type_annotation) return;
+                    n->type_annotation = sem_strdup(var_type); if (!n->type_annotation) return;
                     add_sym(sem_scope, vn, SYM_VARIABLE, var_type, n->line, n->col);
                     /* 统一可变性: let 默认可变 (const 才不可变) */
                     { Symbol *vs = find_sym(sem_scope, vn); if (vs) vs->is_mut = 1; }
@@ -2987,7 +3052,7 @@ static void check_stmt(ASTNode *n) {
                     if (!explicit_type) {
                         bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "类型标注强制: let 语句必须显式标注类型. 正确写法: let %s: 类型, 例如: let %s: I32", vn, vn);
                     }
-                    n->type_annotation = strdup(explicit_type ? explicit_type : "unknown"); if (!n->type_annotation) return;
+                    n->type_annotation = sem_strdup(explicit_type ? explicit_type : "unknown"); if (!n->type_annotation) return;
                     add_sym(sem_scope, vn, SYM_VARIABLE, explicit_type ? explicit_type : "unknown", n->line, n->col);
                     { Symbol *vs = find_sym(sem_scope, vn); if (vs) vs->is_mut = 1; }
                 }
@@ -3110,7 +3175,8 @@ static void check_stmt(ASTNode *n) {
                     pt[idx] = strdup(p); if (!pt[idx]) return; idx++; } }
                 add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
                 Symbol *fs = find_sym(sem_scope, fn);
-                if (fs) { fs->param_count = pc; fs->param_types = pt; fs->return_type = strdup(rt); if (!fs->return_type) return; fs->is_variadic = has_variadic; }
+                if (fs) { fs->param_count = pc; if (fs->param_types && fs->param_types != pt) { for (int pi2 = 0; pi2 < fs->param_count; pi2++) free(fs->param_types[pi2]); free(fs->param_types); } /* D-04 */
+                            fs->param_types = pt; if (fs->return_type) free(fs->return_type); fs->return_type = strdup(rt); if (!fs->return_type) return; fs->is_variadic = has_variadic; }
                 SymbolTable *fs_scope = create_scope(sem_scope);
                 for (int i = 1; i < n->child_count; i++) if (n->children[i]->type == AST_PARAM && n->children[i]->child_count >= 1) {
                     ASTNode *pn = NULL; const char *p = "unknown";
@@ -3422,6 +3488,17 @@ ViewType* view_table_find(ViewTable *table, const char *name) {
     return NULL;
 }
 
+/* D-04: view 表退出回收（name/field 串均为 strdup，挂 ctx 内嵌表） */
+void view_table_free(ViewTable *table) {
+    if (!table) return;
+    for (int i = 0; i < table->count; i++) {
+        ViewType *vt = &table->views[i];
+        free(vt->name);
+        for (int j = 0; j < vt->field_count; j++) { free(vt->fields[j].name); free(vt->fields[j].type); }
+    }
+    table->count = 0;
+}
+
 int view_table_add(ViewTable *table, const char *name, ViewType **out) {
     if (!table || !name) return -1;
     ViewType *existing = view_table_find(table, name);
@@ -3481,6 +3558,7 @@ int semantic_check(CompilerContext *ctx, ASTNode *ast) {
                         add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
                         Symbol *fs = find_sym(sem_scope, fn);
                         if (!fs) continue;
+                        free(fs->return_type); /* D-04: 重定义覆盖时先放旧串 */
                         fs->return_type = strdup(rt);
                         if (!fs->return_type) return -1;
                         fs->line = n->line; fs->col = n->col;
@@ -5924,7 +6002,7 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
     if (lexer_init(ctx) != 0) { bscc_error(ctx, 0, 0, "词法分析器初始化失败"); return 1; }
     /* 主源文件节点需带 source_file，嵌套 import 才能相对各自文件目录解析 */
     current_source_file = intern_source_file(ctx->filename);
-    PROGRESS("🌳 语法分析...\n"); ASTNode *ast = parser_parse(ctx); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
+    PROGRESS("🌳 语法分析...\n"); ASTNode *ast = parser_parse(ctx); registry_add_ast(ast); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
     if (ctx->dump_ast) { PROGRESS("\n=== AST 结构 ===\n"); ast_dump_node(ast, 0, stdout); PROGRESS("\n"); }
 
     /* 提取 base_dir 并合并导入 */
@@ -6003,7 +6081,7 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
                                             }
                                             add_sym(sem_scope, rn, SYM_FUNCTION, rrt, 0, 0);
                                             Symbol *rfs = find_sym(sem_scope, rn);
-                                            if (rfs) { rfs->return_type = strdup(rrt); rfs->is_builtin = 1; rfs->param_count = 0; }
+                                            if (rfs) { if (rfs->return_type) free(rfs->return_type); rfs->return_type = strdup(rrt); rfs->is_builtin = 1; rfs->param_count = 0; }
                                         }
                                     }
                                 }
@@ -6055,7 +6133,7 @@ int bscc_compile_string(CompilerContext *ctx, const char *source, const char *na
     if (!ctx->filename) return 1;
     if (!ctx->lsp_mode) PROGRESS("📖 编译字符串源: %zu 字节\n🔤 词法分析...\n", strlen(ctx->source));
     if (lexer_init(ctx) != 0) { bscc_error(ctx, 0, 0, "词法分析器初始化失败"); return 1; }
-    ASTNode *ast = parser_parse(ctx); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
+    ASTNode *ast = parser_parse(ctx); registry_add_ast(ast); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
     if (ctx->dump_ast) { PROGRESS("\n=== AST 结构 ===\n"); ast_dump_node(ast, 0, stdout); PROGRESS("\n"); }
     if (semantic_check(ctx, ast) != 0) { if (!ctx->lsp_mode) ast_free(ast); return 1; }
     constant_fold(ast);
@@ -6071,7 +6149,9 @@ int bscc_compile_string(CompilerContext *ctx, const char *source, const char *na
 
 CompilerContext* bscc_init(void) { return calloc(1, sizeof(CompilerContext)); }
 
-void bscc_free(CompilerContext *ctx) { if (!ctx) return; free(ctx->source); free(ctx->filename); free(ctx->c_output); free(ctx->cc_path); for (int i = 0; i < ctx->error_count; i++) free(ctx->errors[i]); free(ctx); }
+void view_table_free(ViewTable *table);
+void free_scope(SymbolTable *t);
+void bscc_free(CompilerContext *ctx) { if (!ctx) return; view_table_free(&ctx->view_table); if (ctx->lsp_sym_table) { free_scope(ctx->lsp_sym_table); ctx->lsp_sym_table = NULL; } free(ctx->source); free(ctx->filename); free(ctx->c_output); free(ctx->cc_path); for (int i = 0; i < ctx->error_count; i++) free(ctx->errors[i]); free(ctx); }
 
 /* 合并文件源码映射：把合并行号 line 映射回原单元。
    查 <fname>.srcmap（每行: 合并行<TAB>原基名<TAB>原行），命中返回 1 并写出原基名/原行。
@@ -6319,6 +6399,7 @@ printf("  --backend <type> 编译后端: tcc (默认, 内置libtcc), gcc, cc\n")
 
 #ifndef BSCC_NO_MAIN
 int main(int argc, char *argv[]) {
+    atexit(bscc_teardown_atexit); /* D-04 */
     resolve_bin_dir(argv[0]);
     if (argc < 2) { print_usage(argv[0]); return 1; }
     if (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0) {
@@ -6437,7 +6518,7 @@ int main(int argc, char *argv[]) {
         ctx->source_len = (int)strlen(ctx->source);
         if (lexer_init(ctx) != 0) { fprintf(stderr, "词法分析器初始化失败\n"); return 1; }
         current_source_file = intern_source_file(filename);
-        ASTNode *ast = parser_parse(ctx);
+        ASTNode *ast = parser_parse(ctx); registry_add_ast(ast);
         FILE *af = (strcmp(emit_ast, "-") == 0) ? stdout : fopen(emit_ast, "w");
         if (!af) { fprintf(stderr, "无法写入: %s\n", emit_ast); return 1; }
         int rcode = (!ast || ctx->error_count > 0) ? 1 : 0;

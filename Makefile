@@ -75,10 +75,12 @@ $(BSCLIENTGUI): $(BSCC) $(BS_SOURCES)
 # 内存安全检查档：本轮审计里 4 个内存/健壮性缺陷（栈越界、use-after-scope、
 # 双重 fclose、NULL strdup）都是先被这一档抓到的。独立产物，不覆盖 bin/bscc。
 #   ASAN_OPTIONS=detect_leaks=0 bin/bscc-asan <file>.bs --check
-#   ★detect_leaks=0 是**已知债务**不是掩饰：编译器是「进程跑完就退」的一次性
-#     工具，词法器/解析器的 token 与 AST 基本不释放（hub_text.bs 单跑 --check：
-#     2035 次分配 / 566 KB 未释放）。要看的是**越界与悬垂**，不是退出前的常驻。
-#     清账需要给 AST 加一套完整的 teardown，属独立工程，不在本轮范围。
+#   ★detect_leaks=0 是**历史**（D-04 已消，2026-11-19）：teardown 就位后
+#     `detect_leaks=1` 干净（hub_text.bs / ssh_auth 等实测 0 泄漏），
+#     日常可直接用 `detect_leaks=1`。libtcc 静态链先于 ASan runtime 时
+#     加 `LD_PRELOAD=$(gcc -print-file-name=libasan.so)`。
+#     残留：编译器中途 `return 1` 的少数错误路径（无法读取文件等）仍直退，
+#     那些路径泄漏属预期（进程即退、诊断已印）。
 ASAN_FLAGS = -O1 -g -fsanitize=address -fsanitize-address-use-after-scope -fno-omit-frame-pointer
 
 asan: $(COMPILER_SRC) bootcompiler/compiler.h bootcompiler/bscc_runtime.h

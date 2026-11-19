@@ -22157,3 +22157,37 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   金标重出。
 - 教训：when 嵌套 else 链尾接新 when 不生效（须同构嵌套）；all_gates 28 道
   不含 run.sh 独有的 case ⇒ 门禁全绿 ≠ 全量绿，全量摸底仍有独立价值。
+
+
+## §341（2026-11-19）D-05 消账：--full 三道全语料完整跑通读数入表 + 上界从「明写的 0」改为实测推导
+- DEBT.md D-05（登记 2026-11-16）说「整道从未跑完过」。2026-11-19 已各自以 --full
+  （无分片、整道一轮全语料）跑完且全绿：codegen_cross 728/728（约 17 分，§337
+  CODEGENSLOW 修复后）、bshost_cross 728 check + 242 运行（约 35 分，首跑即抓获
+  ml_dense_sparse 真段错误——CROSS_SHARD 小分片永远遇不到的运行段 SIGSEGV，
+  见 §338）、compile_pipe_cross 728/728（约 15 分）。
+- 消账动作：实测读数写入 all_gates.sh 头部表与 GATES 追加处注释；--full 三道
+  上限从 0（明说的无上限）改为 3× 实测：3060/6300/2700 秒。天花板必须来自
+  测量，不是免检——这是本条消账留下的原则。
+- 教训：耗时取数不要猜，从会话消息时间戳反推（启动消息 ts 与完成通知 ts 之差）。
+
+
+## §342（2026-11-19）D-04 消账：bscc teardown 就位，detect_leaks=1 转绿
+- 原 2035 次分配 / 566 KB 未释放（hub_text.bs --check），主体=语义标注
+  （type_annotation，220 处 strdup）、AST arena、token str_val、view 表、
+  符号表。teardown 采用**登记式**而非逐出口插桩：
+  ① atexit 统一入口 bscc_teardown_atexit——AST 根登记后递归放 children
+    数组、arena chunk（ast_arena_free_all）、登记串全量 free；
+  ② 语义标注 8 处 strdup 改 sem_strdup（登记表）——孤儿节点（重排/替换后
+    根不可达）ast_free 收不到，登记表兜底；AST 节点的标注改由表唯一持有
+    （ast_free 不再 free，防 DAG 共享子树双 free）；
+  ③ read_string 缓冲（Token.str_val）登记（peek/current 同值多节点复制，
+    无法逐点安全放）；
+  ④ view_table_free 新增挂进 bscc_free；lsp_sym_table 同放；
+  ⑤ 覆盖泄漏三处（fs->return_type ×2、fs->param_types 重定义）先放后赋。
+- 实测：detect_leaks=1 下 hub_text.bs / hub_ssh_auth.bs 均 0 泄漏；
+  自举定点（bshost_fixed_point）与 lexer/parser cross 全 PASS——teardown
+  不改编译语义。
+- 教训：①libtcc 静态链先于 ASan runtime ⇒ 运行时拒启，需
+  LD_PRELOAD=libasan.so；②DAG 形 AST 的递归 free 必须先定「唯一 owner」
+  （双 parent 引用节点逐点 free 必双放）；③跨帧泄漏读数别信栈帧
+  计数（#1 帧才是分配点）。
