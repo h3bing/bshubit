@@ -22091,3 +22091,24 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 回归：bshost_cross / codegen_cross / compile_pipe_cross 1/40 分片全绿
   （check/emit-c/运行三段 0 fail）；四交付件重出；bor_gate PASS。
 - want ①「已受害站点各加一个字母」绕法作废（不再需要）。
+
+## §337（2026-11-19）T-COMP-CODEGENSLOW 收口：定位并修掉 O(N²) 热点（extern 全 AST 重扫）
+
+- **定位**（合成输入分档法，want 指定形状）：把「函数定义数」与「调用数」
+  解耦——1600 定义 + 100 调用 = **21.2s**，100 定义 + 1600 调用 = 0.42s ⇒
+  平方因子在**定义侧**。审读 `cg_gen_header` 的 Forward-declarations 段：
+  对**每个** fn 做「是否 extern」判定时**重扫全 AST**（每顶层节点 × 每 extern
+  子项 strcmp）⇒ O(N×E)。
+- **修**：先**一遍**把 extern 段的 fn 名收进 `exn` 名单（≤256），每 fn 只查
+  名单。（另试过 pinsert 暂存复用 CG_ITMP，4000 语句合成案 6.1→3.1s，但
+  bshost_cross/pipe 门出现运行退出码与 .c 不一致红 ⇒ **撤回**，记账不取。）
+- **修效**：`agent_ui_event.bs`（want 判据①的档）emit-c **53.6s → 3.5s**
+  （15×，与 C 侧 0.45s 比值 200×→8×）；合成案 1600 fn 21.2s→0.66s（32×）。
+  输出逐字节不变。
+- **want 判据② 达成**：`codegen_cross` **--full 端到端完整跑完**
+  **728/728 全绿**（历史 58 分钟跑不完、rc=124；本轮实测完成）——
+  全语料差分首次有完整读数（顺带清掉 T-TOOL-FULLRUN 三道之一）。
+- 回归：bshost_cross / compile_pipe_cross / codegen_cross 1/40 分片全绿、
+  =float_lit PASS、bor/scan PASS（extern 修复单独验证；ITMP 撤回后重验）。
+- 余量：agent_ui_event 3.6s > want 的 ≤2s，残余是语句级 O(N^1.7)（作用域
+  链查重/符号查找的 strcmp 密度），已不影响 --full 可跑性，余项记账不追。
