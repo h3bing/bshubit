@@ -22065,3 +22065,16 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - `--full` 三道的必红证明：手工实证 bshost 换空壳 ⇒ emit-c 字节不一致
   精确红（4.6 秒）；三道不在 `--gate` 可选名单 ⇒ 不入登记表（工具绕聚合器
   的设计原则），记账即可。
+
+## §335（2026-11-19）账本补戳扫尾：QR-PNGREF / QR-GIF / T-IMG-QR / T-DOC-07 / T-NET-07 五条欠戳
+
+- 核账发现五条「实现/门禁已落地、账本仍是旧叙述」的欠戳：
+  ① **T-IMG-QR-PNGREF**——`tests/qr_png_ref.sh` 已接 all_gates（Pillow 读回
+  逐字节对表、裁判缺席即红），「不在任何门禁里」已不成立；
+  ② **T-IMG-QR-GIF**——「现况即目标」达成（qr.bs 出图腿逐 tag rc 进金标）；
+  ③ **T-IMG-QR**——能力已收（v1–40 × 四档 EC × 三模式），§313 补立；
+  ④ **T-DOC-07**——Arrow IPC 二期 / Feather V2 / ORC 三族全收，各有外部裁判；
+  ⑤ **T-NET-07**——SSH 协议层与加密已真实现（X25519/KEX/cipher/auth/hostkey
+  + T-NET-11 socket 串联），方案 A 的「纯结构搬运」早已越过。
+- 均为账本改写，无代码改动；bscc --check PASS、inject_base 同步 PASS、
+  xref_ledger PASS。
