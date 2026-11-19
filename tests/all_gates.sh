@@ -35,6 +35,7 @@
 #   gatebite_gate.sh         量具的量具登记表对表（账本 T-TOOL-GATEBIT ②）：跑 inject_gate_bite.py（9 条注入 × 三档：基线绿/注入落期望档/还原回绿），稳定判线与金标逐行对表；档不落位或还原比对失败即红 〔上限 600 秒〕
 #   http2_frames_gate.sh    HTTP/2 帧层分格真值（账本 T-NET-05）：hub_h2_parse_frame 六种帧 9 字节头手算逐字段、长度边界三臂、CONTINUATION 重组、回环真套接字往返（Settings ACK）、PRIORITY 忽略（RFC 9113 弃用优先级）、GOAWAY 载荷 Last-Stream-ID 〔上限 60 秒〕
 #   agent_reason_frame.sh   失败帧带原因文本（账本 T-TOOL-AGENT-ERRMSG）：死端点 / 回 500 两种红的失败帧 message 各自携带行层诊断、互不相同且非恒名 "method failed"、有界 256；撤验承重 〔上限 240 秒〕
+#   agent_pure_text.sh      纯文本交付收口（账本 T-TOOL-AGENT-GOAL）：默认 goal 下零工具调用 + finish=stop 按 read 口径收口，同题两种 goal 轮末读数一致；调过工具零写文件不豁免 〔上限 240 秒〕
 #   subtitle_aref_gate.sh    字幕外部裁判（账本 T-SUB-JUDGE）：pysrt + webvtt-py 复验正档口径，15 夹具读数与金标逐行一致；裁判 python 不在场红并明说（SKIP 档不存在，装回即复绿） 〔上限 60 秒〕
 #
 # ★这两道**共用**夹具单 `tests/diag_utf8_cases.sh`（8 档，全在临时目录里造、不入库）：
@@ -217,6 +218,7 @@ GATES=(
   "gatebite_gate.sh:量具的量具登记表对表:600"
   "http2_frames_gate.sh:HTTP/2 帧层分格真值:60"
   "agent_reason_frame.sh:失败帧带原因文本:240"
+  "agent_pure_text.sh:纯文本交付收口:240"
   "subtitle_aref_gate.sh:字幕外部裁判对表:60"
 )
 # ★默认集的条数（§302）：**在这里**取，不是在 `--full` 追加之后 —— 下面那道逐道比对

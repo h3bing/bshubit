@@ -22011,3 +22011,21 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - **踩坑**：BS 无 `pass` 语句（占位写 `pass` ⇒ E1005）；实体首字节判据写串行
   （amp 判成 108=`l`，应为 97=`a`）——实体分支全走 -1 使 `&amp;` 被拒，金标
   entity.len 红暴露。
+
+## §331（2026-11-18）T-TOOL-AGENT-GOAL 收口：纯文本交付不再被 edit 收尾门推着调工具
+
+- **病**（2026-11-02 真实上游实测）：不带 goal（默认 GOAL_EDIT）的纯文本交付
+  （诗/文案）被收尾门推着反复调工具（「请用 write 落盘…」×2 ⇒ ORCH_ERR_GATE），
+  同一道题 goal=read 9 秒收口、不带 goal 80 秒 -53——内容两次都对。
+- **修**（want 出路①，判据配离线）：`orch_closing_gate` 签名加 `fin: U8`
+  （调用点唯一），入口加纯文本收口：`v.writes == 0 && v.tool_calls == 0 &&
+  fin == FIN_STOP` ⇒ 放行。★`tool_calls==0` 是豁免的边界：模型调过工具却
+  零写文件（writes==0 但 tool_calls>0）**不适用**——那是「说过要干活却撂下」，
+  原提醒照来；fin 判据挡住被 max_tokens 切半的轮次（那在上面就退出了）。
+- **门**：`tests/agent_pure_text.sh`（all_gates 第 28 道，上限 240s）：
+  ① 纯文本 + 默认 goal ⇒ status=0 turns=1（改前 gate 红）；② 同一道题两种
+  goal 轮末读数一致（want 钉的判据形状）；③ mock 回 tool_calls 零写文件 ⇒
+  收尾门仍在场。
+- **撤验承重**：撤纯文本分支 ⇒ ① 变 error 帧（status 读不出）精确红；还原 ⇒ PASS。
+- **顺带**：T-VID-GIF-LOOP1 账本补「决策定案：保持明拒，不立项」戳（NETSCAPE
+  raw 语义无「1」是格式边界，want 已写死）。
