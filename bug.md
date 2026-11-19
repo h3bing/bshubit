@@ -22112,3 +22112,13 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   =float_lit PASS、bor/scan PASS（extern 修复单独验证；ITMP 撤回后重验）。
 - 余量：agent_ui_event 3.6s > want 的 ≤2s，残余是语句级 O(N^1.7)（作用域
   链查重/符号查找的 strcmp 密度），已不影响 --full 可跑性，余项记账不追。
+
+## 338. ml_dense_sparse 环境依赖段错误（bshost_cross --full 首跑抓获）
+- 病：case 保存路径硬编码 /tmp/opencode/（目录通常不存在）⇒ save_rc=-1，
+  hub_ml_model_load_path 失败返回 0，case 不判 0 继续读模型 ⇒ SIGSEGV（-11，
+  JIT 与 C 侧同崩、stdout 空）。
+- 发现途径：T-TOOL-FULLRUN 的 bshost_cross --full 端到端首跑（1/40 分片永远
+  抓不到——全量 728 案中唯一环境依赖案）。
+- 修：case 路径改 /tmp 根（/tmp/ml_dense_sparse_case.bml、/tmp/ml_sparse.bml），
+  任何机器可复现；load 返回 0 由调用方判（契约保持，case 不加冗余判）。
+- 验：=ml_dense_sparse PASS（金标 save_rc=0 本就按可用目录期望）。
