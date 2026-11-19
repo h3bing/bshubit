@@ -62,8 +62,13 @@
 
 - 登记: 2026-11-16
 - 严重度: P1
-- 现状: C 引导器（`bootcompiler/compiler.c`，约 1 万行）与 `.bs` 自举编译器（`bshost`）共享语言规范、不共享实现，耦合它们的只有 `lexer_cross` / `parser_cross` / `sema_cross` / `diag_bytesync` 四道差分门。差分能抓「两边不一致」，**抓不到「两边一起错」**。`ARCH_REVIEW.md` 自己把这条列为「缺口 B」，至今未闭合。
-- 消账: 短期把 C 侧冻结为「参考实现」、只修安全（写进 `bootcompiler/README` 或 `Makefile` 头注即可算消账）；长期用 `.bs` 单实现 + 极小 C 启动器，把「两份实现」降为「一份实现 + 一份引导」。
+- 现状: **短期档已消（2026-11-19）**。C 引导器（`bootcompiler/compiler.c`）
+  已在 `bootcompiler/README.md` 明文冻结为「参考实现」：只修安全类缺陷
+  （崩/越界/泄漏），不加功能、不扩诊断、不改代码生成策略；功能演进只在
+  `.bs` 自举侧发生。
+- 消账: 冻结声明见 `bootcompiler/README.md`（含改动前三自查：安全缺陷？
+  差分门绿？定点绿？）。**长期档仍未消**：`.bs` 单实现 + 极小 C 启动器，
+  把「两份实现」降为「一份实现 + 一份引导」——独立大工程，另立账本条目。
 
 ## D-04 AST / token 没有 teardown，`make asan` 只能在 `detect_leaks=0` 下绿
 
