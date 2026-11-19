@@ -22195,3 +22195,15 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   AST_TYPE_FN 临时 `e.ty` 的 strdup（vf->type 另拷一份入表，临时串用完即弃）
   —— 2 处改 sem_strdup 后 orchestrator/ssh_cipher/compile_pipe/agent_host/
   hub_ml_model 五文件 detect_leaks=1 全 0 泄漏。
+
+
+## §343（2026-11-19）D-07 消账 + D-06 轻量改进：run.sh 跳过件按缺因分组、bug.md 分章归档
+- D-07：run.sh 收尾新增「按缺因分组」段——SKIPPED 条目按括号原因短语归组
+  计数（驱动件/复现件/非确定/外部依赖/探针活服务/欠金标），分母不再是
+  黑盒总数；DEBT.md 为每组写明「谁能补」。debt_ledger PASS。
+- D-06（轻量档）：新增 bug-archive/（94 章分章只读副本 + README 索引），
+  按旧账章标题切块；正本 bug.md 不动，三门（xref/doc_index/debt_ledger）
+  与 71 处 case 注释引用零扰动。真拆分（多文件正本+改三门耦合）仍列为
+  独立大项，本条只把「新读者可按章浏览」做掉。
+- 教训：clarify 未获回复时选可逆、不破坏门禁耦合的最小路径（归档副本），
+  真拆分等用户明确点头。

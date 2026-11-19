@@ -180,6 +180,25 @@ if [ ${#SKIPPED[@]} -gt 0 ]; then
   echo "SKIPPED=${#SKIPPED[@]}（探针/活服务 ${#probe[@]}，欠金标 ${#owe[@]}）"
   [ ${#owe[@]} -gt 0 ] && printf '  欠金标（还没进门禁）: %s\n' "${owe[@]}"
   [ ${#probe[@]} -gt 0 ] && printf '  探针/活服务（本就不进门禁）: %s\n' "${probe[@]}"
+  # D-07（2026-11-19）：按「缺什么」细分打印——括号里的原因短语归组计数，
+  # 让「33 个跳过件」读得出成分，而不是一个黑盒总数。
+  declare -A reason_cnt=()
+  for s in "${SKIPPED[@]}"; do
+    reason="其它"
+    case "$s" in
+      *驱动件*) reason="驱动件：要 env 喂输入，裸跑只回用法" ;;
+      *复现件*) reason="复现件：设计成固定 exit 42" ;;
+      *非确定*) reason="非确定：印地址（ASLR）" ;;
+      *外部依赖*) reason="外部依赖：系统 openssl s_server 当对面" ;;
+      *探针/活服务*|*探针*) reason="探针/活服务（本就不进门禁）" ;;
+      *欠金标文件*) reason="欠金标文件（还没进门禁）" ;;
+    esac
+    reason_cnt[$reason]=$(( ${reason_cnt[$reason]:-0} + 1 ))
+  done
+  echo "  按缺因分组:"
+  for k in "${!reason_cnt[@]}"; do
+    echo "    ${reason_cnt[$k]} × $k"
+  done | sort -rn
 else
   echo "SKIPPED=0（探针/活服务 0，欠金标 0）"
 fi
