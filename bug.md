@@ -22040,3 +22040,13 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   rc=124 被识别 ⇒ 印「★本轮 1 道被上限杀掉 ⇒ 判决是预算不够或真挂死，不是
   实现红；不许把上限调大交差」+ 该道停点说明；预算比 100.0%；探针已清、
   all_gates 还原（agent_pure_text 单跑 PASS）。
+
+## §333（2026-11-19）T-TOOL-FULLDIFF 收口：三道 --full 差分心跳/分片/天花板全就位（实证）
+
+- want：收尾才有一行读数 ⇒ 中途被中断时分不清「还在推进」与「已死锁」。
+- 核账：§290（bshost_cross 心跳+分片）、§298/§299（三道共用天花板
+  cross_timeouts.sh）、§300（运行段也吃 CROSS_SHARD）已把三半全解掉，账本欠改写。
+- **实证**：三道各 `CROSS_SHARD=1/40 PROGRESS_EVERY=1` 跑 ≤60 秒——
+  compile_pipe_cross / codegen_cross 印「进度 k/728 文件名」，bshost_cross
+  印「进度 check k/728」三段式心跳；stdout 收尾行不受影响（心跳全走 stderr）。
+- 注：未端到端跑完 --full（T-TOOL-FULLRUN 仍开放，与全量耗时约束冲突，另一格）。
