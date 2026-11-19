@@ -22207,3 +22207,15 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   独立大项，本条只把「新读者可按章浏览」做掉。
 - 教训：clarify 未获回复时选可逆、不破坏门禁耦合的最小路径（归档副本），
   真拆分等用户明确点头。
+
+
+## §344（2026-11-19）teardown 回归一例：语法失败路径残缺节点 NULL 子 —— all_gates 全量再次证明其价值
+- diag_bytesync 红：mb_widectx.bs（长串截断 + 多字节诊断档）C 侧退出码
+  139(SIGSEGV) vs BS 侧 1。ASan 钉死在 ast_free_annotations 解引用 NULL：
+  语法失败时树里存在 child_count>0 但 children 部分为 NULL（或 child[i]
+  为 NULL）的残缺节点——ast_free 原版有 if(!n) 防护，teardown 新递归漏了。
+- 修：递归前判 n->children 非空 + 逐子跳过 NULL；type_annotation/children
+  free 移入同一守卫。修后 diag_bytesync / diag_utf8 / bshost_fixed_point
+  全 PASS；gatebite（量具的量具 28/28）PASS。
+- 教训：新写的递归 teardown 与既有 ast_free 逐条对照防护清单（NULL 节点/
+  NULL children/NULL 子/DAG 共享）——差一条就是一档回归。

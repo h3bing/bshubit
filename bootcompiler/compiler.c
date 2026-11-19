@@ -798,9 +798,13 @@ static void registry_add_ast(ASTNode *root) {
 
 static void ast_free_annotations(ASTNode *n) {
     if (!n) return;
-    for (int i = 0; i < n->child_count; i++) ast_free_annotations(n->children[i]);
+    if (n->children) {
+        for (int i = 0; i < n->child_count; i++) {
+            if (n->children[i]) ast_free_annotations(n->children[i]); /* 语法失败路径的残缺节点 child 可为 NULL */
+        }
+        free(n->children); n->children = NULL; n->child_count = 0; n->child_capacity = 0;
+    }
     if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
-    if (n->children) { free(n->children); n->children = NULL; n->child_count = 0; n->child_capacity = 0; }
 }
 
 static void ast_arena_free_all(void);
