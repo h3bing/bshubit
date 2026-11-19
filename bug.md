@@ -22191,3 +22191,7 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   LD_PRELOAD=libasan.so；②DAG 形 AST 的递归 free 必须先定「唯一 owner」
   （双 parent 引用节点逐点 free 必双放）；③跨帧泄漏读数别信栈帧
   计数（#1 帧才是分配点）。
+- 泛测补验（同日）：orchestrator 首测 264B/15 处残留——view/union 字段
+  AST_TYPE_FN 临时 `e.ty` 的 strdup（vf->type 另拷一份入表，临时串用完即弃）
+  —— 2 处改 sem_strdup 后 orchestrator/ssh_cipher/compile_pipe/agent_host/
+  hub_ml_model 五文件 detect_leaks=1 全 0 泄漏。

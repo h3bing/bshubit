@@ -3306,7 +3306,7 @@ static void check_stmt(ASTNode *n) {
                             ASTNode *c = ch->children[j];
                             if (c->type == AST_IDENT_EXPR) fname = c->token.lexeme;
                             else if (c->type == AST_TYPE_NAME) ftype = c->token.lexeme;
-                            else if (c->type == AST_TYPE_FN) ftype = strdup(type_ast_to_canon(c)); /* fn(Ptr)->I32 (v0.3.0); 必须拷贝: canon_buf 是共享静态缓冲 */
+                            else if (c->type == AST_TYPE_FN) ftype = sem_strdup(type_ast_to_canon(c)); /* 拷贝: canon_buf 共享；临时 ty 登记兜底（vf->type 另 strdup） */ /* fn(Ptr)->I32 (v0.3.0); 必须拷贝: canon_buf 是共享静态缓冲 */
                             else if (c->type == AST_CONST_MARK) fconst = 1;
                             else if (c->type == AST_LITERAL_EXPR && c->token.type == TOK_INTEGER)
                                 foffset = (int)c->token.value.int_val;
@@ -3346,7 +3346,7 @@ static void check_stmt(ASTNode *n) {
                                 ASTNode *c = m->children[k];
                                 if (c->type == AST_IDENT_EXPR) fname = c->token.lexeme;
                                 else if (c->type == AST_TYPE_NAME) ftype = c->token.lexeme;
-                                else if (c->type == AST_TYPE_FN) ftype = strdup(type_ast_to_canon(c)); /* 拷贝: canon_buf 共享 */
+                                else if (c->type == AST_TYPE_FN) ftype = sem_strdup(type_ast_to_canon(c)); /* 拷贝: canon_buf 共享；临时 ty 登记兜底（vf->type 另 strdup） */ /* 拷贝: canon_buf 共享 */
                             }
                             if (!fname) continue;
                             if (strcmp(ftype, "Void") == 0 || strcmp(ftype, "Args") == 0) {
