@@ -22078,3 +22078,16 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   + T-NET-11 socket 串联），方案 A 的「纯结构搬运」早已越过。
 - 均为账本改写，无代码改动；bscc --check PASS、inject_base 同步 PASS、
   xref_ledger PASS。
+
+## §336（2026-11-19）T-COMP-LIT6DIG 收口：无 f 后缀浮点字面量按 lexeme 原样吐出（双侧编译器）
+
+- 病：`gen_literal`（C）/ codegencore:580（BS）对无 `f` 后缀字面量走 `%f`
+  六位重吐 ⇒ 小数位 >6 的常数被静默改写（0.70710678… 落 f32(0.707107)，偏 4 ULP）。
+- 修：**两侧同改**为按 lexeme 原样吐出（与 f 后缀那支同路径）——比 want ② 的
+  `%.9g/%.17g` 更简更对：不经格式化，十进制串原样交 C 编译器，赋 F32/F64 都精确。
+- 修效实证：`SHAPE_PI` 等以 17 位全精度落 C 源（修前 `3.141593`）；双侧 emit-c 逐字节一致。
+- 判据改形：`float_lit` 的三条「无 f ≠ 有 f」判据翻转为「无 f == 有 f」（nf_eq
+  族），金标重出，`run.sh =float_lit` ALL OK。
+- 回归：bshost_cross / codegen_cross / compile_pipe_cross 1/40 分片全绿
+  （check/emit-c/运行三段 0 fail）；四交付件重出；bor_gate PASS。
+- want ①「已受害站点各加一个字母」绕法作废（不再需要）。
