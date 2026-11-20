@@ -122,7 +122,12 @@ for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs plans/*.bs
       #    代价要说清：**本机 openssl 不是 3.x 时这一案会红**，那时该修的是环境或该案，
       #    不是把跳过理由加回来把读数吞掉（这正是 §100 记的那笔账）。
       tls_ossl)
-        SKIPPED+=("$name (外部依赖：拿系统 openssl 的 s_server 当对面)") ;;
+        # §345（2026-11-19 改判）：真跑过一次（本机 OpenSSL 3.0.13，全部
+        # 断言 ok=1、0 失败）——它不是「依赖缺失」而是**非确定**：
+        # to.wait 印的是微秒级等待实测数（170480/171474/…每次不同），
+        # 金标会每次都红，与 doc_state_probe2 同档。跳过理由如实改写；
+        # 探针读数见 bug.md §345。
+        SKIPPED+=("$name (非确定：to.wait 印微秒实测数 + 要 openssl ≥3 当对面)") ;;
       *_probe|net_*_realtime|net_*_debug|net_dns_debug*|agent_bench_live|net_udp_raw|net_udp_send)
         SKIPPED+=("$name (探针/活服务)") ;;
       *)
@@ -188,6 +193,7 @@ if [ ${#SKIPPED[@]} -gt 0 ]; then
     case "$s" in
       *驱动件*) reason="驱动件：要 env 喂输入，裸跑只回用法" ;;
       *复现件*) reason="复现件：设计成固定 exit 42" ;;
+      *to.wait*微秒*|*非确定：to.wait*) reason="非确定：印实测等待数（微秒）" ;;
       *非确定*) reason="非确定：印地址（ASLR）" ;;
       *外部依赖*) reason="外部依赖：系统 openssl s_server 当对面" ;;
       *探针/活服务*|*探针*) reason="探针/活服务（本就不进门禁）" ;;
