@@ -676,10 +676,48 @@ fn llm_toolcall_arguments(c: Ptr) -> Ptr:
     let v: ToolCallView = *(c as *ToolCallView)
     return v.arguments
 
+extern fn hub_sleep_ms(ms: U32) -> Void
+
 # ----------------------------------------------------------------
 # 七、一轮对话：查传输行 → open → exchange → parse → close
 # 传输错误与解析错误都收敛成 LlmResponse{err, err_msg}，调用方只看一处。
+#
+# 瞬时失败自动重试（退避）：open 失败与部分 exchange 失败（超时/断连/429/5xx 等）
+# 在有限次数内重试，避免上游抖动或限流把整轮直接判死。4xx 鉴权/参数类错误不重试。
 # ----------------------------------------------------------------
+
+fn llm_retryable_exchange(msg: Ptr) -> I32:
+    when msg == 0:
+        return 0
+    # 典型瞬时/限流/网关错误
+    when hub_text_find(msg, "HTTP 429" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "HTTP 500" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "HTTP 502" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "HTTP 503" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "HTTP 504" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "too many requests" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "Too Many Requests" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "ResourceExhausted" as Ptr) >= 0:
+        return 1
+    # 超时/连接中断类
+    when hub_text_find(msg, "超时" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "连接断开" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "未回完整响应头" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "连接被断" as Ptr) >= 0:
+        return 1
+    when hub_text_find(msg, "发送请求时连接断开" as Ptr) >= 0:
+        return 1
+    return 0
 
 fn llm_chat(req: Ptr) -> Ptr:
     when req == 0:
@@ -696,33 +734,63 @@ fn llm_chat(req: Ptr) -> Ptr:
     when body == 0:
         llm_response_set_err(resp, LLM_ERR_PARSE, "请求体装配失败" as Ptr)
         return resp
-    let conn: Ptr = llm_transport_row_open(row, v.endpoint)
-    when conn == 0:
-        tool_heap_free(body)
-        llm_response_set_err(resp, LLM_ERR_OPEN, hub_format("无法连接传输 %s 指向的端点（端口未监听或被防火墙拦）" as Ptr, v.transport) as Ptr)
-        return resp
-    let unit: Ptr = ptr_calloc(1 as U64, 8 as U64)
-    when unit == 0:
-        tool_heap_free(body)
+    let attempt: I32 = 0
+    let max_attempts: I32 = 3
+    loop:
+        attempt = attempt + 1
+        let conn: Ptr = llm_transport_row_open(row, v.endpoint)
+        when conn == 0:
+            when attempt < max_attempts:
+                let wait_open: U32 = 300 as U32
+                when attempt == 2:
+                    wait_open = 900 as U32
+                hub_sleep_ms(wait_open)
+                continue
+            tool_heap_free(body)
+            llm_response_set_err(resp, LLM_ERR_OPEN, hub_format("无法连接传输 %s 指向的端点（端口未监听或被防火墙拦）" as Ptr, v.transport) as Ptr)
+            return resp
+        let unit: Ptr = ptr_calloc(1 as U64, 8 as U64)
+        when unit == 0:
+            tool_heap_free(body)
+            llm_transport_row_close(row, conn)
+            llm_response_set_err(resp, LLM_ERR_EXCHANGE, "出参单元分配失败" as Ptr)
+            return resp
+        let rc: I32 = llm_transport_row_exchange(row, conn, body, unit)
         llm_transport_row_close(row, conn)
-        llm_response_set_err(resp, LLM_ERR_EXCHANGE, "出参单元分配失败" as Ptr)
-        return resp
-    let rc: I32 = llm_transport_row_exchange(row, conn, body, unit)
-    tool_heap_free(body)
-    llm_transport_row_close(row, conn)
-    let reply: Ptr = *(unit as *Ptr)
-    ptr_free(unit)
-    when rc != 0:
+        let reply: Ptr = *(unit as *Ptr)
+        ptr_free(unit)
+        when rc == 0:
+            tool_heap_free(body)
+            let got: Ptr = llm_resp_parse(reply)
+            tool_heap_free(reply)
+            when got == 0:
+                llm_response_set_err(resp, LLM_ERR_PARSE, "响应解析失败" as Ptr)
+                return resp
+            llm_response_absorb(resp, got)
+            return resp
+        # 失败：可重试则退避后重试（需释放本次 reply），否则落定
+        let retry: I32 = 0
+        when rc == LLM_ERR_OPEN:
+            retry = 1
+        else:
+            when rc == LLM_ERR_EXCHANGE:
+                retry = llm_retryable_exchange(reply)
+        when retry != 0 && attempt < max_attempts:
+            tool_heap_free(reply)
+            let wait_ms: U32 = 500 as U32
+            when attempt == 2:
+                wait_ms = 1500 as U32
+            hub_sleep_ms(wait_ms)
+            continue
+        tool_heap_free(body)
         llm_response_set_err(resp, rc, reply)
         tool_heap_free(reply)
         return resp
-    let got: Ptr = llm_resp_parse(reply)
-    tool_heap_free(reply)
-    when got == 0:
-        llm_response_set_err(resp, LLM_ERR_PARSE, "响应解析失败" as Ptr)
-        return resp
-    llm_response_absorb(resp, got)
+    # loop 正常不会从这里退出；防御性收尾
+    tool_heap_free(body)
+    llm_response_set_err(resp, LLM_ERR_EXCHANGE, "请求重试耗尽" as Ptr)
     return resp
+
 
 # 把解析产物并入调用方持有的响应壳（解析函数造的是独立对象，此处移交而非复制）
 fn llm_response_absorb(dst: Ptr, src: Ptr) -> I32:
