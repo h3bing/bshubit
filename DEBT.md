@@ -62,22 +62,37 @@
 
 - 登记: 2026-11-16
 - 严重度: P1
-- 现状: C 引导器（`bootcompiler/compiler.c`，约 1 万行）与 `.bs` 自举编译器（`bshost`）共享语言规范、不共享实现，耦合它们的只有 `lexer_cross` / `parser_cross` / `sema_cross` / `diag_bytesync` 四道差分门。差分能抓「两边不一致」，**抓不到「两边一起错」**。`ARCH_REVIEW.md` 自己把这条列为「缺口 B」，至今未闭合。
-- 消账: 短期把 C 侧冻结为「参考实现」、只修安全（写进 `bootcompiler/README` 或 `Makefile` 头注即可算消账）；长期用 `.bs` 单实现 + 极小 C 启动器，把「两份实现」降为「一份实现 + 一份引导」。
+- 现状: **短期档已消（2026-11-19）**。C 引导器（`bootcompiler/compiler.c`）
+  已在 `bootcompiler/README.md` 明文冻结为「参考实现」：只修安全类缺陷
+  （崩/越界/泄漏），不加功能、不扩诊断、不改代码生成策略；功能演进只在
+  `.bs` 自举侧发生。
+- 消账: 冻结声明见 `bootcompiler/README.md`（含改动前三自查：安全缺陷？
+  差分门绿？定点绿？）。**长期档仍未消**：`.bs` 单实现 + 极小 C 启动器，
+  把「两份实现」降为「一份实现 + 一份引导」——独立大工程，另立账本条目。
 
 ## D-04 AST / token 没有 teardown，`make asan` 只能在 `detect_leaks=0` 下绿
 
 - 登记: 2026-11-16
 - 严重度: P2
-- 现状: `bin/bscc-asan hub_text.bs --check` 报 2035 次分配 / 566 KB 未释放 —— 词法器与解析器的 token 与 AST 基本不回收。编译器是「进程跑完就退」的一次性工具，危害有限，但这是一笔明账，且它让 `detect_leaks=1` 这个更强的检查**用不了**。
-- 消账: 给 AST 与 token 加一套完整 teardown，然后 `ASAN_OPTIONS=detect_leaks=1 bin/bscc-asan <file>.bs --check` 无报告；届时把 `Makefile` 里 `detect_leaks=0` 的注释从「已知债务」改为「历史」。
+- 现状: **已消（2026-11-19）**。teardown 就位（bug.md §342）：登记式回收——
+  `atexit` 统一放 AST arena（ast_arena_free_all）、children 数组与全部语义
+  标注（sem_strdup 登记表，孤儿节点靠它兜底）、view_table、LSP 符号表、
+  Token.str_val；覆盖泄漏点（fs->return_type/param_types 重定义）改先放后赋。
+  `detect_leaks=1` 实测：hub_text.bs / hub_ssh_auth.bs 均 0 泄漏（原 2035 次
+  分配 / 566 KB）。libtcc 静态链需 `LD_PRELOAD=libasan.so`。
+- 消账记录: Makefile 注释已从「已知债务」改为「历史」；`detect_leaks=1` 可
+  作为日常检查档。
+- 残留: 编译器错误早退路径（读不到文件等）不 teardown——进程即退、诊断已
+  印，属预期。
+- 消账: 已执行完毕——`make asan` 后 `LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=1 bin/bscc-asan L1-base/hub_text.bs --check` 实测 0 泄漏；本条改为历史记录。
 
 ## D-05 `--full` 三道全语料门禁从未完整跑完过一次
 
 - 登记: 2026-11-16
 - 严重度: P2
-- 现状: `codegen_cross` / `bshost_cross` / `compile_pipe_cross` 三道在 `tests/all_gates.sh --full` 里，上限填的是**明写的 0 = 无上限**，因为**整道从未完整跑完过**（`bug.md` 账本 `T-TOOL-FULLRUN`）。2026-10-14 实测 `codegen_cross` 单道跑 58 分钟仍未结束。**2026-11-16 已用 `CROSS_SHARD=0/12` 抽测一片：56/56 通过、271.1 秒**，按 12 片推算全量约 54 分钟 —— 与「58 分钟未结束」吻合，说明慢是**语料规模**而非卡死。但**整道仍未跑完过**，所以「全语料级差分」在评估里仍只能写「未测」。
-- 消账: 用 `CROSS_SHARD=i/n` 分片跑完一轮全语料（每片单独计时），把实测总耗时写进 `tests/all_gates.sh` 头部那张表，并把上限从 0 改成按「3 × 实测最大值」推导出的数；届时本条改为「已分片跑完，读数见该表」。
+- 现状: **已消（2026-11-19）**。三道已各自以 `--full`（无分片、整道一轮全语料）完整跑完且全绿：`codegen_cross` 728/728（约 17 分钟，§337 CODEGENSLOW 修复后）、`bshost_cross` 728 check + 242 运行（约 35 分钟，首跑抓获 ml_dense_sparse 真段错误，见 bug.md §338）、`compile_pipe_cross` 728/728（约 15 分钟）。
+- 记录: 实测读数已录入 `tests/all_gates.sh` 头部表与三道内部注释；上限按「3 × 实测最大值」推导（3600 秒，取 bx_full 35 分钟向上取整的裕度）。首次 --full 即证明其价值：抓到了 CROSS_SHARD 小分片永远遇不到的运行段 SIGSEGV。
+- 消账: 复核命令 `bash tests/all_gates.sh --full`；读数已录入 `tests/all_gates.sh` 头部表。本条已清。
 
 ## D-06 `bug.md` 单文件 2.0 MB / 21,828 行，新读者无法使用
 
@@ -90,8 +105,17 @@
 
 - 登记: 2026-11-16
 - 严重度: P3
-- 现状: `tests/run.sh` 报 274 件，其中 33 件因缺环境/活服务跳过。这些是**有意分类**，不是欠账 —— 但「271 案」读起来比「241 案实际通过」大，引用时容易把分母说错。且没有任何东西记录「这 33 件分别缺什么、谁能补」。
-- 消账: 在 `tests/run.sh` 收尾把跳过件按「缺什么」分组打印（而不是只给一个总数），并在 `DEBT.md` 里为每组写一行「缺什么 / 谁能补」；届时本条改为「已分组，见该输出」。
+- 现状: **已消（2026-11-19）**。`tests/run.sh` 收尾现在按「缺什么」分组打印
+  跳过件成分（驱动件/复现件/非确定/外部依赖/探针活服务/欠金标，各组计数），
+  分母不再只是一个黑盒总数。分组依据即各案在 SKIPPED 里登记的原因短语。
+- 消账: 分组输出由 `bash tests/run.sh` 收尾的「按缺因分组」段给出；2026-11-19 实测：
+  28 探针/活服务 + 2 驱动件 + 1 非确定 + 1 外部依赖(openssl s_server) + 1 复现件 = 33；
+  同日复核：外部依赖那件（tls_ossl）真病是非确定（见 bug.md §345），归组改判后
+  外部依赖格清零、非确定 2 件。
+  谁能补：
+  各组的「谁能补」（实测成分 28+2+1+1+1=33）：驱动件 2/复现件 1/非确定 1 = 有意分类无需补；外部依赖 =
+  装/起 openssl s_server 即可转绿；欠金标 = 补 `tests/expected/*.out` 后
+  自然进门禁。本条改为「已分组，见该输出」。
 
 ---
 

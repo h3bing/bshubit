@@ -86,10 +86,10 @@ def load_ceilings():
     ceil = {}
     with open(AGG, encoding="utf-8") as f:
         for line in f:
-            m = re.match(r'^  "([A-Za-z0-9_]+\.sh):([^:]*):([0-9]+)"$', line)
+            m = re.match(r'^\s+"([A-Za-z0-9_]+\.sh):([^:]*):([0-9]+)"$', line)
             if m:
                 ceil[m.group(1)] = int(m.group(3))
-    if len(ceil) < 17:
+    if len(ceil) < 28:
         die("从 %s 的 GATES 数组只读出 %d 条上限（<17）⇒ 聚合器那张表的形状变了，"
             "本工具的墙钟护栏就没有依据了" % (AGG, len(ceil)))
     return ceil
@@ -104,7 +104,7 @@ CEIL = load_ceilings()
 #   files    —— 新建临时文件。还原=删除（并删空目录）。
 
 class Bite:
-    def __init__(self, bid, gate, expect, why, env=None, append=None, files=None):
+    def __init__(self, bid, gate, expect, why, env=None, append=None, files=None, remove=None, base_env=None):
         self.id = bid
         self.gate = gate
         self.expect = expect          # "FAIL" | "SKIP" | "TIMEOUT"
@@ -112,6 +112,8 @@ class Bite:
         self.env = env or {}
         self.append = append or []    # [(相对路径, bytes)]
         self.files = files or {}      # {相对路径: 文本}
+        self.remove = remove or []    # [相对路径]（移走一份在库件，还原=移回）
+        self.base_env = base_env or {}  # 基线/还原档透传的环境（如 CROSS_SHARD 小分片）
         self._orig = {}               # 相对路径 -> 原字节 / None（原本不存在）
 
     def apply(self):
@@ -122,6 +124,14 @@ class Bite:
             self._orig[rel] = open(p, "rb").read()
             with open(p, "wb") as f:
                 f.write(self._orig[rel] + data)
+        for rel in self.remove:
+            p = os.path.join(ROOT, rel)
+            if not os.path.isfile(p):
+                raise RuntimeError("remove 目标不存在: %s" % rel)
+            tmp = os.path.join(SCRATCH, os.path.basename(rel) + ".bite_away")
+            os.makedirs(SCRATCH, exist_ok=True)
+            shutil.move(p, tmp)
+            self._orig[rel] = tmp          # 记移走后的暂存路径，undo 移回
         for rel, text in self.files.items():
             p = os.path.join(ROOT, rel)
             if os.path.exists(p):
@@ -136,7 +146,11 @@ class Bite:
         bad = []
         for rel, raw in self._orig.items():
             p = os.path.join(ROOT, rel)
-            if raw is None:
+            if isinstance(raw, str):
+                shutil.move(raw, p)        # remove 档：从暂存处移回
+                if not os.path.isfile(p):
+                    bad.append("%s 移回后不存在" % rel)
+            elif raw is None:
                 try:
                     os.remove(p)
                 except OSError as e:
@@ -215,6 +229,14 @@ BITES = [
          "（§302 那句「归因不含糊」）。§302 记下过：十七道的上限此前**只咬过合成的挂死**，"
          "而那一枪是当场造的；这一条把它变成**登记表里可重跑的一档**。代价 = 该道上限 60 秒。",
          env={"BSCC": os.path.join(SCRATCH, "hang.sh")}),
+    Bite("sema-missing-negfixture", "sema_cross.sh", "FAIL",
+         "显式追加的五份负例是**手写的契约**（§297：缺一份不许被 `[ -f ] || continue` "
+         "静默吞掉）⇒ 移走一份（`tests/errors/mutability.bs`）必须把整道门按红，"
+         "读数 `FAIL 显式追加的负例不存在`。量的是「语料契约」那一半判据。"
+         "★用 remove 机制而不是 append：这份负例参与语料，往里塞内容两侧都会诊断出"
+         "同样的错、诊断比对仍然一致 —— 只有**缺席**才是这半判据的必红形状。"
+         "代价 = 该道小分片基线（CROSS_SHARD=1/40 约 11 秒；全量 485 秒不在此跑）。",
+         remove=["tests/errors/mutability.bs"], base_env={"CROSS_SHARD": "1/40", "PROGRESS_EVERY": "100"}),
 ]
 
 STATUS_RE_TMPL = r'\b(PASS|FAIL|SKIP)  \(%s, '
@@ -271,7 +293,8 @@ def main():
             print("%-22s %-26s 期望 %-7s 机制 %s" % (
                 b.id, b.gate, b.expect,
                 "env" if b.env and not b.append and not b.files else
-                ("append" if b.append else ("files" if b.files else "?"))))
+                ("append" if b.append else ("files" if b.files else
+                ("remove" if b.remove else "?")))))
         print("条目 %d / 门 %d" % (len(BITES), len({b.gate for b in BITES})))
         print("RESULT: PASS")
         return 0
@@ -310,7 +333,7 @@ def main():
     try:
         for b in bites:
             if b.gate not in baselined:
-                tier, rc, killed, sec, out = run_phase(b.gate)
+                tier, rc, killed, sec, out = run_phase(b.gate, env=b.base_env)
                 ok, note = judge("GREEN", tier, rc, killed)
                 rows.append(("%s#baseline" % b.gate, "GREEN", tier, rc, sec, ok, note))
                 if not ok:
@@ -321,7 +344,7 @@ def main():
                 baselined.add(b.gate)
 
             b.apply()
-            tier, rc, killed, sec, out = run_phase(b.gate, b.env)
+            tier, rc, killed, sec, out = run_phase(b.gate, env={**b.base_env, **b.env})
             ok, note = judge(b.expect, tier, rc, killed)
             rows.append((b.id, b.expect, tier, rc, sec, ok, note))
             if not ok:
@@ -332,7 +355,7 @@ def main():
             if bad:
                 leaks.extend(bad)
 
-            tier, rc, killed, sec, out = run_phase(b.gate)
+            tier, rc, killed, sec, out = run_phase(b.gate, env=b.base_env)
             ok2, note2 = judge("GREEN", tier, rc, killed)
             rows.append(("%s#restored" % b.id, "GREEN", tier, rc, sec, ok2, note2))
             if not ok2:

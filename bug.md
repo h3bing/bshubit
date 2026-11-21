@@ -21950,3 +21950,304 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   注入必须打中真正被执行的那条判定（改写 stream_id 的注入等价没破坏）。
 - **门禁收尾形状**：聚合器要求 `RESULT: PASS` 行（gatebite §313 的回声）——
   初版只印 `http2_frames_gate: PASS` 被聚合器判 FAIL（rc=0 也不行）。
+
+## §328（2026-11-18）T-TOOL-LEXDIAG 收口：诊断上下文行的「行中段」残缺序列
+
+- **病**（§294 只修了一半）：`diag_utf8_backoff` / `diag_ctx_cut` 只处理
+  **截断点**退字符边界；源码行**中段**的残缺序列（`ä¸` 后跟 ASCII `4`）
+  对每个字节单独放行，原样进 ``  --> `` 上下文行 ⇒ 诊断整体不是合法 UTF-8
+  （bscc / bshost 双侧实测，非法 @124，`ä¸ 4`）。
+- **修**：两侧各加**行级清洗**——C `diag_utf8_sanitize`（compiler.c，逐序列
+  校验：完整合法原样、非法/残缺 → U+FFFD）、BS `sm_ctx_sanitize`（semacore，
+  逐分支同形）；SM_SCR 512→1600（U+FFFD 三字节替换最坏 3×500 膨胀，512 会溢）。
+  §294 的「不印半个字」只对**截点**成立，行中该做的是**替换**而非丢弃整行。
+- **门**：`diag_utf8.sh` 夹具 9→10（新 `mb_midrow`：行中段残缺，与
+  `mb_partial` 的行尾截断**不同因**）；10/10 全绿。
+- **双向撤验承重**：撤 BS 调用 → bshost 非法 @124 复现；撤 C 调用 → bscc
+  非法 @124 复现；各自还原 → 门 10/10 复绿。
+- **连带**：semacore 改动传导到 `bin/bslsp` 定点 ⇒ bor 门红（`bor.bslsp fail`
+  重建不一致）——`make bin/bslsp` 重出交付件复绿。改编译器库后**四个交付件
+  都要重出**（bshost/bslsp/bsagent/bsclientgui），bor 门是这一格的证人。
+- **账本**：T-TOOL-LEXDIAG 改写已收口；受影响门 diag_utf8 / diag_bytesync /
+  bor_gate / bshost_fixed_point / scan 255 全绿。
+
+## §329（2026-11-18）T-TOOL-AGENT-ERRMSG 收口：失败帧带上原因文本
+
+- **病**：`session/prompt` 失败帧恒为 `message:"method failed"`——但行层的诊断
+  （「上游返回 HTTP 503：…」「无法连接传输 http 指向的端点…」）早就产出过，
+  且 §二之二 已把诊断抄进 OrchCfg（`orch_err_msg` 取）——缺的只是**从编排层
+  到派发层的那条通道**。
+- **修**：`AgentHost` 加 `last_reason: Ptr @ 216`（SIZE 216→224）：宿主自有分配、
+  截 256、每次派发前清空、读一次即取走；`m_session_prompt` 在 `orch_cfg_free`
+  前把非零 `st` 的 `orch_err_msg` 抄进槽；`host_serve_line` 失败分支的
+  `host_fail_line` message 用它，无诊断退回恒名。不挂内部对象（want 的红线）。
+- **门**：`tests/agent_reason_frame.sh`（all_gates 第 27 道，上限 240s）：
+  ① 死端点 → `message="无法连接传输 http 指向的端点（端口未监听或被防火墙拦）"`；
+  ② mock 回 500 → `message="上游返回 HTTP 500：{…}"`；
+  ③ 两种红文本**互不相同**且都非恒名（want 钉的判据形状）；④ 均在 256 字节内。
+- **撤验承重**：撤 host 端接线（还原恒名）→ ①②③ 三红精确复现；还原 → PASS。
+- **连带**：agent_host 改动传导 `bin/bshost`（bs_host import agent_host）定点
+  ⇒ bor 门红，四交付件全重出复绿——§328 的教训第二次命中，bor 门继续当证人。
+
+## §330（2026-11-18）T-SUB-STYLE 收口：VTT 内联标签与字符实体从「一律明拒」到文法化清洗
+
+- **裁判先立（§326 的延续）**：webvtt-py 的标签/实体读数族全部量过——它剥一切
+  `<...>`（连未知标签与孤立闭合都收）、实体原样保留。口径定案：本仓**比裁判严**
+  —— 严的两处（未知标签拒 / 不成对拒 / 未知实体拒）为记账分歧；收下的 cue
+  **剥净文本**与裁判逐字对表 5/5（pair/ent/nest/ccls/voice）。
+- **want 三问的答案**：① 文法 = 白名单 {i,b,u,ruby,rt,c,v}；`<c.name>`/`<v Fred>`
+  后缀形状收、闭标签只比**基名**（W3C：`<c.name>` 闭作 `</c>`——首版比名长把
+  ccls 拒了，裁判对表暴露）；配对栈 8 深、扫描完须空。② 实体表
+  {amp,lt,gt,quot,apos,nbsp}，未知 `&xyz;` 明拒。③ **cue 记录 24 字节不动**：
+  清洗产出就是净文本，样式信息不进 IR——剥净行为由金标判线钉住，不是静默。
+- **修**：`timed_text.bs` 加 `tt_vtt_clean`（单遍校验+写、配对栈、实体解码），
+  `vtt_close` 改走清洗层（`tt_plain` 本体不动，SRT 口径不受影响）。
+- **门**：`vtt.out` 156→166 判线（entity/tag 改口径 + mark 族 13 格：
+  收下 5、明拒 5、剥净长度 3）；`A & B`（裸 &）仍拒（vtt.reject.amp 保留）。
+- **注入**：`inject_timed_text.py` 28 条 0 未命中——vtt_accepts_amp 改打清洗层
+  （撤清洗回旧明拒 ⇒ mark 收下 3 格红）；vtt_sep_becomes_comma 红集 +4（mark
+  夹具随整档 null）；自验注入 3 条（撤配对校验红 closeonly、未知实体放行红
+  ampxyz、基名不校验红 mismatch）各精确红 1。
+- **踩坑**：BS 无 `pass` 语句（占位写 `pass` ⇒ E1005）；实体首字节判据写串行
+  （amp 判成 108=`l`，应为 97=`a`）——实体分支全走 -1 使 `&amp;` 被拒，金标
+  entity.len 红暴露。
+
+## §331（2026-11-18）T-TOOL-AGENT-GOAL 收口：纯文本交付不再被 edit 收尾门推着调工具
+
+- **病**（2026-11-02 真实上游实测）：不带 goal（默认 GOAL_EDIT）的纯文本交付
+  （诗/文案）被收尾门推着反复调工具（「请用 write 落盘…」×2 ⇒ ORCH_ERR_GATE），
+  同一道题 goal=read 9 秒收口、不带 goal 80 秒 -53——内容两次都对。
+- **修**（want 出路①，判据配离线）：`orch_closing_gate` 签名加 `fin: U8`
+  （调用点唯一），入口加纯文本收口：`v.writes == 0 && v.tool_calls == 0 &&
+  fin == FIN_STOP` ⇒ 放行。★`tool_calls==0` 是豁免的边界：模型调过工具却
+  零写文件（writes==0 但 tool_calls>0）**不适用**——那是「说过要干活却撂下」，
+  原提醒照来；fin 判据挡住被 max_tokens 切半的轮次（那在上面就退出了）。
+- **门**：`tests/agent_pure_text.sh`（all_gates 第 28 道，上限 240s）：
+  ① 纯文本 + 默认 goal ⇒ status=0 turns=1（改前 gate 红）；② 同一道题两种
+  goal 轮末读数一致（want 钉的判据形状）；③ mock 回 tool_calls 零写文件 ⇒
+  收尾门仍在场。
+- **撤验承重**：撤纯文本分支 ⇒ ① 变 error 帧（status 读不出）精确红；还原 ⇒ PASS。
+- **顺带**：T-VID-GIF-LOOP1 账本补「决策定案：保持明拒，不立项」戳（NETSCAPE
+  raw 语义无「1」是格式边界，want 已写死）。
+
+## §332（2026-11-19）T-TOOL-GATECEIL 收口：门禁天花板全部就位（实证超时归因）
+
+- want 两半：① 每道门带内部 timeout；② 聚合器外层有天花板 + 「第 N 道超时」可归因。
+- **①口径为设计决策**（代码注释明写）：「一处加天花板，不动十五道各拍一个数」——
+  GATES 数组每条 `script:label:秒` 三元组，缺秒数条目 grep 实测 0（现 28 道），
+  头部清单 vs 数组长度自检（§207）在场。
+- **②实证**：临时挂死门 gateceil_probe.sh（sleep 600，上限 2 秒）跑聚合器：
+  rc=124 被识别 ⇒ 印「★本轮 1 道被上限杀掉 ⇒ 判决是预算不够或真挂死，不是
+  实现红；不许把上限调大交差」+ 该道停点说明；预算比 100.0%；探针已清、
+  all_gates 还原（agent_pure_text 单跑 PASS）。
+
+## §333（2026-11-19）T-TOOL-FULLDIFF 收口：三道 --full 差分心跳/分片/天花板全就位（实证）
+
+- want：收尾才有一行读数 ⇒ 中途被中断时分不清「还在推进」与「已死锁」。
+- 核账：§290（bshost_cross 心跳+分片）、§298/§299（三道共用天花板
+  cross_timeouts.sh）、§300（运行段也吃 CROSS_SHARD）已把三半全解掉，账本欠改写。
+- **实证**：三道各 `CROSS_SHARD=1/40 PROGRESS_EVERY=1` 跑 ≤60 秒——
+  compile_pipe_cross / codegen_cross 印「进度 k/728 文件名」，bshost_cross
+  印「进度 check k/728」三段式心跳；stdout 收尾行不受影响（心跳全走 stderr）。
+- 注：未端到端跑完 --full（T-TOOL-FULLRUN 仍开放，与全量耗时约束冲突，另一格）。
+
+## §334（2026-11-19）T-TOOL-GATEBIT 增量收口：sema_cross 入「量具的量具」登记表（25→28 判线）
+
+- want 原文「sema_cross 485 秒/遍 ⇒ 三档 16 分钟」的价码被 `base_env` 拆掉：
+  基线/注入/还原三档都透传 `CROSS_SHARD=1/40`，各 **11 秒**；注入档此前没带
+  分片 ⇒ 全量 485s 会被门禁上限 600s 杀进程 ⇒ **finally 不执行 ⇒ 负例
+  mutability.bs 泄漏在树里**（实测发生一次，后一条目基线读红的根因）。
+- 新机制 `remove`（移走一份在库件、还原=移回+存在性校验）：sema_cross 的
+  必红形状是「显式追加的五份手写负例**缺席**」（§297 契约），append 塞内容
+  两侧诊断一致不红，只有缺席才红。
+- 门禁读数：`gatebite_gate` 28/28 档全落期望位（sema 三档 = 基线 PASS ⇒
+  注入 FAIL「显式追加的负例不存在」⇒ 还原 PASS），还原核验逐字节全对上。
+- `--full` 三道的必红证明：手工实证 bshost 换空壳 ⇒ emit-c 字节不一致
+  精确红（4.6 秒）；三道不在 `--gate` 可选名单 ⇒ 不入登记表（工具绕聚合器
+  的设计原则），记账即可。
+
+## §335（2026-11-19）账本补戳扫尾：QR-PNGREF / QR-GIF / T-IMG-QR / T-DOC-07 / T-NET-07 五条欠戳
+
+- 核账发现五条「实现/门禁已落地、账本仍是旧叙述」的欠戳：
+  ① **T-IMG-QR-PNGREF**——`tests/qr_png_ref.sh` 已接 all_gates（Pillow 读回
+  逐字节对表、裁判缺席即红），「不在任何门禁里」已不成立；
+  ② **T-IMG-QR-GIF**——「现况即目标」达成（qr.bs 出图腿逐 tag rc 进金标）；
+  ③ **T-IMG-QR**——能力已收（v1–40 × 四档 EC × 三模式），§313 补立；
+  ④ **T-DOC-07**——Arrow IPC 二期 / Feather V2 / ORC 三族全收，各有外部裁判；
+  ⑤ **T-NET-07**——SSH 协议层与加密已真实现（X25519/KEX/cipher/auth/hostkey
+  + T-NET-11 socket 串联），方案 A 的「纯结构搬运」早已越过。
+- 均为账本改写，无代码改动；bscc --check PASS、inject_base 同步 PASS、
+  xref_ledger PASS。
+
+## §336（2026-11-19）T-COMP-LIT6DIG 收口：无 f 后缀浮点字面量按 lexeme 原样吐出（双侧编译器）
+
+- 病：`gen_literal`（C）/ codegencore:580（BS）对无 `f` 后缀字面量走 `%f`
+  六位重吐 ⇒ 小数位 >6 的常数被静默改写（0.70710678… 落 f32(0.707107)，偏 4 ULP）。
+- 修：**两侧同改**为按 lexeme 原样吐出（与 f 后缀那支同路径）——比 want ② 的
+  `%.9g/%.17g` 更简更对：不经格式化，十进制串原样交 C 编译器，赋 F32/F64 都精确。
+- 修效实证：`SHAPE_PI` 等以 17 位全精度落 C 源（修前 `3.141593`）；双侧 emit-c 逐字节一致。
+- 判据改形：`float_lit` 的三条「无 f ≠ 有 f」判据翻转为「无 f == 有 f」（nf_eq
+  族），金标重出，`run.sh =float_lit` ALL OK。
+- 回归：bshost_cross / codegen_cross / compile_pipe_cross 1/40 分片全绿
+  （check/emit-c/运行三段 0 fail）；四交付件重出；bor_gate PASS。
+- want ①「已受害站点各加一个字母」绕法作废（不再需要）。
+
+## §337（2026-11-19）T-COMP-CODEGENSLOW 收口：定位并修掉 O(N²) 热点（extern 全 AST 重扫）
+
+- **定位**（合成输入分档法，want 指定形状）：把「函数定义数」与「调用数」
+  解耦——1600 定义 + 100 调用 = **21.2s**，100 定义 + 1600 调用 = 0.42s ⇒
+  平方因子在**定义侧**。审读 `cg_gen_header` 的 Forward-declarations 段：
+  对**每个** fn 做「是否 extern」判定时**重扫全 AST**（每顶层节点 × 每 extern
+  子项 strcmp）⇒ O(N×E)。
+- **修**：先**一遍**把 extern 段的 fn 名收进 `exn` 名单（≤256），每 fn 只查
+  名单。（另试过 pinsert 暂存复用 CG_ITMP，4000 语句合成案 6.1→3.1s，但
+  bshost_cross/pipe 门出现运行退出码与 .c 不一致红 ⇒ **撤回**，记账不取。）
+- **修效**：`agent_ui_event.bs`（want 判据①的档）emit-c **53.6s → 3.5s**
+  （15×，与 C 侧 0.45s 比值 200×→8×）；合成案 1600 fn 21.2s→0.66s（32×）。
+  输出逐字节不变。
+- **want 判据② 达成**：`codegen_cross` **--full 端到端完整跑完**
+  **728/728 全绿**（历史 58 分钟跑不完、rc=124；本轮实测完成）——
+  全语料差分首次有完整读数（顺带清掉 T-TOOL-FULLRUN 三道之一）。
+- 回归：bshost_cross / compile_pipe_cross / codegen_cross 1/40 分片全绿、
+  =float_lit PASS、bor/scan PASS（extern 修复单独验证；ITMP 撤回后重验）。
+- 余量：agent_ui_event 3.6s > want 的 ≤2s，残余是语句级 O(N^1.7)（作用域
+  链查重/符号查找的 strcmp 密度），已不影响 --full 可跑性，余项记账不追。
+
+## §338（2026-11-19）ml_dense_sparse 环境依赖段错误：bshost_cross --full 首跑抓获，路径改 /tmp 根
+- 病：case 保存路径硬编码 /tmp/opencode/（目录通常不存在）⇒ save_rc=-1，
+  hub_ml_model_load_path 失败返回 0，case 不判 0 继续读模型 ⇒ SIGSEGV（-11，
+  JIT 与 C 侧同崩、stdout 空）。
+- 发现途径：T-TOOL-FULLRUN 的 bshost_cross --full 端到端首跑（1/40 分片永远
+  抓不到——全量 728 案中唯一环境依赖案）。
+- 修：case 路径改 /tmp 根（/tmp/ml_dense_sparse_case.bml、/tmp/ml_sparse.bml），
+  任何机器可复现；load 返回 0 由调用方判（契约保持，case 不加冗余判）。
+- 验：=ml_dense_sparse PASS（金标 save_rc=0 本就按可用目录期望）。
+
+
+## §340（2026-11-19）agent_host / agent_trunc 既存红清零（run.sh 恢复 0 FAIL）
+- agent_host：§329（T-TOOL-AGENT-ERRMSG）把失败帧从恒名 "method failed" 升级
+  为 handler 诊断（留了就用），case 的 FAIL_ 模板 25 处里 3 处 -51 传输未
+  注册帧过期 ⇒ 加 diag_fail_line（诊断文案逐字节钉 llm_provider.bs:693），
+  金标重出。其余 22 处 handler 未留诊断仍回退恒名，金标不动。
+- agent_trunc：GOAL_EDIT 门拦对照需「许过愿 + 不落盘」——mock 加
+  G_PLANTHENOK 档（首发 plan 申报、之后纯文本收口），判据用 case 内相对
+  请求数 REQ_N-G_REQ0（G_TURN 跨 case_run 累计不可用）。★撞号教训：首版
+  G_PLANTHENOK=3 与 G_EMPTY=3 撞号 ⇒ 每轮命中 R_EMPTY（空 content 收口）
+  ⇒ ORCH_ERR_EMPTY —— 模式常量加新档前先查全表。
+- 验：run.sh 全量 301 案 PASS 268 / FAIL 0 / SKIP 33（历史基线恢复且案数
+  更高），scan PASS，agent_pure_text / bor 门 PASS。
+
+
+## §339（2026-11-19）run.sh 全量 9 FAIL 摸底清剿：jpeg 算术金标随 §336 精度修复重出（自举 12-bit djpeg）；agent_cancel 是 §331 真回归（orch_closing_gate 加 left==0 前提）
+- 摸底：全量 301 案 9 FAIL，分三簇。
+- ① jpeg 簇（jpeg/jpeg_arith_enc/jpeg_arith_enc12）：§336 浮点字面量 lexeme
+  直吐的连带——jpeg.bs:524 的 0.19634954084936207（=π/16）此前被 %f 压成
+  0.196350，Q12 cos 表微变 ⇒ 熵编码字节数漂 ±1；金标与 fixture 钉的是病态
+  精度时代的读数。修：自举 libjpeg-turbo 3.1.0（WITH_12BIT + ARITH，
+  cmake/nasm 现装）编 djpeg，重跑 dump probe（新编码器落盘）→ djpeg 重出
+  49 条 .ref（外部裁判 stderr 全净）→ 金标重出。两条 ref 工具的环境变量名
+  不同（JPEG_ARITH_DJPEG / JPEG_ARITH12_DJPEG）。
+- ② agent_cancel：§331 真回归——纯文本收口豁免（writes==0 && tool_calls==0
+  && fin==STOP）没有排除「许过愿」的轮次，mock 里申报计划树在槽也放行，
+  E 组对照证据（门拦两次）被架空，bshost_cross --full 全量也抓不到（不在
+  运行段）。修：orch_closing_gate 豁免分支加 tree_plan_left==0 前提；mock
+  E 组改「先 plan 申报、后纯文本收口」，判据用 REQ_N-G_REQ0 相对数（G_TURN
+  跨 case_run 累计不可用）。
+- ③ gap_todo/agent_loop_min/render_pipe_flow：账本补戳与修复合法演进，
+  金标重出。
+- 教训：when 嵌套 else 链尾接新 when 不生效（须同构嵌套）；all_gates 28 道
+  不含 run.sh 独有的 case ⇒ 门禁全绿 ≠ 全量绿，全量摸底仍有独立价值。
+
+
+## §341（2026-11-19）D-05 消账：--full 三道全语料完整跑通读数入表 + 上界从「明写的 0」改为实测推导
+- DEBT.md D-05（登记 2026-11-16）说「整道从未跑完过」。2026-11-19 已各自以 --full
+  （无分片、整道一轮全语料）跑完且全绿：codegen_cross 728/728（约 17 分，§337
+  CODEGENSLOW 修复后）、bshost_cross 728 check + 242 运行（约 35 分，首跑即抓获
+  ml_dense_sparse 真段错误——CROSS_SHARD 小分片永远遇不到的运行段 SIGSEGV，
+  见 §338）、compile_pipe_cross 728/728（约 15 分）。
+- 消账动作：实测读数写入 all_gates.sh 头部表与 GATES 追加处注释；--full 三道
+  上限从 0（明说的无上限）改为 3× 实测：3060/6300/2700 秒。天花板必须来自
+  测量，不是免检——这是本条消账留下的原则。
+- 教训：耗时取数不要猜，从会话消息时间戳反推（启动消息 ts 与完成通知 ts 之差）。
+
+
+## §342（2026-11-19）D-04 消账：bscc teardown 就位，detect_leaks=1 转绿
+- 原 2035 次分配 / 566 KB 未释放（hub_text.bs --check），主体=语义标注
+  （type_annotation，220 处 strdup）、AST arena、token str_val、view 表、
+  符号表。teardown 采用**登记式**而非逐出口插桩：
+  ① atexit 统一入口 bscc_teardown_atexit——AST 根登记后递归放 children
+    数组、arena chunk（ast_arena_free_all）、登记串全量 free；
+  ② 语义标注 8 处 strdup 改 sem_strdup（登记表）——孤儿节点（重排/替换后
+    根不可达）ast_free 收不到，登记表兜底；AST 节点的标注改由表唯一持有
+    （ast_free 不再 free，防 DAG 共享子树双 free）；
+  ③ read_string 缓冲（Token.str_val）登记（peek/current 同值多节点复制，
+    无法逐点安全放）；
+  ④ view_table_free 新增挂进 bscc_free；lsp_sym_table 同放；
+  ⑤ 覆盖泄漏三处（fs->return_type ×2、fs->param_types 重定义）先放后赋。
+- 实测：detect_leaks=1 下 hub_text.bs / hub_ssh_auth.bs 均 0 泄漏；
+  自举定点（bshost_fixed_point）与 lexer/parser cross 全 PASS——teardown
+  不改编译语义。
+- 教训：①libtcc 静态链先于 ASan runtime ⇒ 运行时拒启，需
+  LD_PRELOAD=libasan.so；②DAG 形 AST 的递归 free 必须先定「唯一 owner」
+  （双 parent 引用节点逐点 free 必双放）；③跨帧泄漏读数别信栈帧
+  计数（#1 帧才是分配点）。
+- 泛测补验（同日）：orchestrator 首测 264B/15 处残留——view/union 字段
+  AST_TYPE_FN 临时 `e.ty` 的 strdup（vf->type 另拷一份入表，临时串用完即弃）
+  —— 2 处改 sem_strdup 后 orchestrator/ssh_cipher/compile_pipe/agent_host/
+  hub_ml_model 五文件 detect_leaks=1 全 0 泄漏。
+
+
+## §343（2026-11-19）D-07 消账 + D-06 轻量改进：run.sh 跳过件按缺因分组、bug.md 分章归档
+- D-07：run.sh 收尾新增「按缺因分组」段——SKIPPED 条目按括号原因短语归组
+  计数（驱动件/复现件/非确定/外部依赖/探针活服务/欠金标），分母不再是
+  黑盒总数；DEBT.md 为每组写明「谁能补」。debt_ledger PASS。
+- D-06（轻量档）：新增 bug-archive/（94 章分章只读副本 + README 索引），
+  按旧账章标题切块；正本 bug.md 不动，三门（xref/doc_index/debt_ledger）
+  与 71 处 case 注释引用零扰动。真拆分（多文件正本+改三门耦合）仍列为
+  独立大项，本条只把「新读者可按章浏览」做掉。
+- 教训：clarify 未获回复时选可逆、不破坏门禁耦合的最小路径（归档副本），
+  真拆分等用户明确点头。
+
+
+## §344（2026-11-19）teardown 回归一例：语法失败路径残缺节点 NULL 子 —— all_gates 全量再次证明其价值
+- diag_bytesync 红：mb_widectx.bs（长串截断 + 多字节诊断档）C 侧退出码
+  139(SIGSEGV) vs BS 侧 1。ASan 钉死在 ast_free_annotations 解引用 NULL：
+  语法失败时树里存在 child_count>0 但 children 部分为 NULL（或 child[i]
+  为 NULL）的残缺节点——ast_free 原版有 if(!n) 防护，teardown 新递归漏了。
+- 修：递归前判 n->children 非空 + 逐子跳过 NULL；type_annotation/children
+  free 移入同一守卫。修后 diag_bytesync / diag_utf8 / bshost_fixed_point
+  全 PASS；gatebite（量具的量具 28/28）PASS。
+- 教训：新写的递归 teardown 与既有 ast_free 逐条对照防护清单（NULL 节点/
+  NULL children/NULL 子/DAG 共享）——差一条就是一档回归。
+
+
+## §345（2026-11-19）tls_ossl 跳过理由改判：不是缺依赖，是非确定
+- D-07 分组后复核「外部依赖」那一格（唯一一件 tls_ossl）：本机有
+  OpenSSL 3.0.13（≥3 满足），真跑一遍——**全部断言 ok=1、0 失败**，
+  案本身是绿的。
+- 为什么不能进门禁：to.wait 那一行印的是微秒级等待实测数
+  （170480/171474/171485，每次不同）——金标会每次都红，与
+  doc_state_probe2（印地址，ASLR）同档非确定。
+- 处置：run.sh 跳过理由如实改写为「非确定：to.wait 印微秒实测数 +
+  要 openssl ≥3 当对面」；分组段加专属归组（非确定：印实测等待数）。
+  外部依赖格清零——DEBT D-07 的「谁能补」里那一项不再有待办。
+- 教训：跳过理由写「外部依赖」之前先探一遍依赖在不在；在场的要真跑
+  一次再定案——真跑了才知道真病是非确定性，不是依赖。
+
+
+## §346（2026-11-21）通讯连接器工具三件套：mail_send / mail_read / notify
+- 需求：hub agent 与常用通讯软件交互。盘点发现协议层已在（hub_smtp 22 函
+  数、hub_imap 20 函数、hub_notify/hub_http、hub_web_socket、agent 工具注
+  册表三件套），缺的只是 L6 薄壳。
+- 落地：`L6-app/agent/tools/tool_mail_send.bs`（包 hub_smtp_send_auth，
+  465 隐式 TLS/587 STARTTLS/其余明文，port 用 tool_args_int）、
+  `tool_mail_read.bs`（包 hub_imap 993 TLS login/select/search/fetch 取最
+  新一封）、`tool_notify.bs`（包 hub_notify_post_json，webhook 一行通）。
+  registry.bs 注册三件（RISK_NETWORK + APPROVE_ALWAYS），工具数 8→11。
+- 连带修复：hub_imap_fetch 的 msg_body 只落局部变量没挂 payload（补
+  `m.payload = hub_text_create(msg_body) as Ptr`）——此前取信永远空载荷。
+- 验证：新门案 tc_tool_mail（count=11、三 call_fn 可寻址、缺参负码、
+  不可达 URL 失败不崩，P=8 F=0 金标落盘）；count 断言联动案 agent_bench/
+  agent_cancel/agent_plan/agent_sched 8→11（loop_min 金标重出 tools=11）；
+  imap_tls PASS；scan 263 clean；inject_base 83 对 PASS。邮箱/飞书/企微/
+  Slack 经 webhook 可通；个人 QQ/微信无官方 bot API 仍需桥接。

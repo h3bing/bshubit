@@ -34,6 +34,8 @@
 #   bor_gate.sh              交付件重建按件名对表（账本 T-TOOL-BINTRACE）：跑 bshost_only_rebuild.sh，稳定判线 bor.<件名> 与金标逐行对表，漂移**精确红到件名**；判线缺席也红 〔上限 240 秒〕
 #   gatebite_gate.sh         量具的量具登记表对表（账本 T-TOOL-GATEBIT ②）：跑 inject_gate_bite.py（9 条注入 × 三档：基线绿/注入落期望档/还原回绿），稳定判线与金标逐行对表；档不落位或还原比对失败即红 〔上限 600 秒〕
 #   http2_frames_gate.sh    HTTP/2 帧层分格真值（账本 T-NET-05）：hub_h2_parse_frame 六种帧 9 字节头手算逐字段、长度边界三臂、CONTINUATION 重组、回环真套接字往返（Settings ACK）、PRIORITY 忽略（RFC 9113 弃用优先级）、GOAWAY 载荷 Last-Stream-ID 〔上限 60 秒〕
+#   agent_reason_frame.sh   失败帧带原因文本（账本 T-TOOL-AGENT-ERRMSG）：死端点 / 回 500 两种红的失败帧 message 各自携带行层诊断、互不相同且非恒名 "method failed"、有界 256；撤验承重 〔上限 240 秒〕
+#   agent_pure_text.sh      纯文本交付收口（账本 T-TOOL-AGENT-GOAL）：默认 goal 下零工具调用 + finish=stop 按 read 口径收口，同题两种 goal 轮末读数一致；调过工具零写文件不豁免 〔上限 240 秒〕
 #   subtitle_aref_gate.sh    字幕外部裁判（账本 T-SUB-JUDGE）：pysrt + webvtt-py 复验正档口径，15 夹具读数与金标逐行一致；裁判 python 不在场红并明说（SKIP 档不存在，装回即复绿） 〔上限 60 秒〕
 #
 # ★这两道**共用**夹具单 `tests/diag_utf8_cases.sh`（8 档，全在临时目录里造、不入库）：
@@ -58,6 +60,8 @@
 #
 # 用法： bash tests/all_gates.sh          # 默认十九道（数由 GATES 数组现算，别抄）
 #        bash tests/all_gates.sh --full   # 追加三道全语料差分（改编译器后必跑）
+#                                          # （2026-11-19 三道已各完整跑完一轮：codegen 17 分 / bshost 35 分 /
+#                                          #   pipe 15 分，读数 728/728 等；上限 3060/6300/2700 秒，D-05 消账）
 #        bash tests/all_gates.sh --gate=scan.sh      # ★只跑选中的那一道（可重复；§303）
 #        CROSS_SHARD=0/6 PROGRESS_EVERY=50 bash tests/codegen_cross.sh   # 抽查六分之一、每 50 份报一次进度
 #
@@ -215,6 +219,8 @@ GATES=(
   "bor_gate.sh:交付件重建按件名对表:240"
   "gatebite_gate.sh:量具的量具登记表对表:600"
   "http2_frames_gate.sh:HTTP/2 帧层分格真值:60"
+  "agent_reason_frame.sh:失败帧带原因文本:240"
+  "agent_pure_text.sh:纯文本交付收口:240"
   "subtitle_aref_gate.sh:字幕外部裁判对表:60"
 )
 # ★默认集的条数（§302）：**在这里**取，不是在 `--full` 追加之后 —— 下面那道逐道比对
@@ -278,12 +284,16 @@ while [ "$#" -gt 0 ]; do
   fi
 done
 if [ "$full" -eq 1 ]; then
-  # ★上限那一格填 **0**，0 在这里是**明说的「无上限」**，不是「忘了填」：
-  #   三道各印「无上限」，收尾另计「无上限 N 道」（下面 §302 那几行）。
+  # ★上限那一格（§341 更新，D-05 消账）：三道已于 2026-11-19 各自以 --full
+  #   整道跑完一轮全语料（实测 codegen 17 分钟 / bshost 35 分钟 / pipe 15 分钟，
+  #   读数见 DEBT.md D-05），上限按「3 × 实测最大值」推导：
+  #   codegen 3×1020=3060s、bshost 3×2100=6300s、pipe 3×900=2700s。
+  #   之前填 0 =「明说的无上限」，是因为整道从未跑完过、没有推导依据；
+  #   现在有实测读数了，就不再用无上限——天花板必须来自测量，不是免检。
   GATES+=(
-    "codegen_cross.sh:代码生成交叉:0"
-    "bshost_cross.sh:主力交叉:0"
-    "compile_pipe_cross.sh:编译管道交叉:0"
+    "codegen_cross.sh:代码生成交叉:3060"
+    "bshost_cross.sh:主力交叉:6300"
+    "compile_pipe_cross.sh:编译管道交叉:2700"
   )
 fi
 
