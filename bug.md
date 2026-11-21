@@ -22233,3 +22233,21 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   外部依赖格清零——DEBT D-07 的「谁能补」里那一项不再有待办。
 - 教训：跳过理由写「外部依赖」之前先探一遍依赖在不在；在场的要真跑
   一次再定案——真跑了才知道真病是非确定性，不是依赖。
+
+
+## §346（2026-11-21）通讯连接器工具三件套：mail_send / mail_read / notify
+- 需求：hub agent 与常用通讯软件交互。盘点发现协议层已在（hub_smtp 22 函
+  数、hub_imap 20 函数、hub_notify/hub_http、hub_web_socket、agent 工具注
+  册表三件套），缺的只是 L6 薄壳。
+- 落地：`L6-app/agent/tools/tool_mail_send.bs`（包 hub_smtp_send_auth，
+  465 隐式 TLS/587 STARTTLS/其余明文，port 用 tool_args_int）、
+  `tool_mail_read.bs`（包 hub_imap 993 TLS login/select/search/fetch 取最
+  新一封）、`tool_notify.bs`（包 hub_notify_post_json，webhook 一行通）。
+  registry.bs 注册三件（RISK_NETWORK + APPROVE_ALWAYS），工具数 8→11。
+- 连带修复：hub_imap_fetch 的 msg_body 只落局部变量没挂 payload（补
+  `m.payload = hub_text_create(msg_body) as Ptr`）——此前取信永远空载荷。
+- 验证：新门案 tc_tool_mail（count=11、三 call_fn 可寻址、缺参负码、
+  不可达 URL 失败不崩，P=8 F=0 金标落盘）；count 断言联动案 agent_bench/
+  agent_cancel/agent_plan/agent_sched 8→11（loop_min 金标重出 tools=11）；
+  imap_tls PASS；scan 263 clean；inject_base 83 对 PASS。邮箱/飞书/企微/
+  Slack 经 webhook 可通；个人 QQ/微信无官方 bot API 仍需桥接。
