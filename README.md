@@ -415,11 +415,11 @@ GUI 是「把 agent 状态投影成界面」的一个工具。
 
 Agent 不接触裸文本与裸 socket；一切能力都是「查表 → 调表里的函数 → 翻错误码」。
 
-### 4.2 已落地的八件子系统件（要点）
+### 4.2 已落地的工具与子系统（要点）
 
 | 件 | 一句话 | 权威节 |
 |---|---|---|
-| 八件工具（read/write/edit/bash/compile/api_lookup/api_detail/plan） | 唯一挂载点 `tools/registry.bs`，带 JSON schema + risk + approval | agent README §四 |
+| 十一件工具（read/write/edit/bash/compile/api_lookup/api_detail/plan/mail_send/mail_read/notify） | 唯一挂载点 `tools/registry.bs`，带 JSON schema + risk + approval；通讯三件为 `RISK_NETWORK`+显式审批，凭据仅入参不落盘 | agent README §四 |
 | `tool_guard` | **全库唯一**工具调用路径：查表→enabled→预算→红线→审批→执行→截断，七环一条路 | §六 |
 | 三条保护红线 | 禁改 `tests/expected/**`、`bootcompiler/**`、放宽门禁/守卫自身——**用代码而非提示词约束模型** | §六 |
 | `LoopBudget` | 六格额度（turns/compiles/tools/tokens/wall/gate）唯一削减点 `budget_charge`；超额读数不夹回 | §3.2 |
@@ -434,8 +434,7 @@ Agent 不接触裸文本与裸 socket；一切能力都是「查表 → 调表�
 - **A2UI**（agent ↔ GUI 传 UI 树）：一行一帧 JSON，**复用 `rpc_frame.bs` 的换行分帧**，不另立帧层。
 - **JSON**：控件树、图标库、模板、配置的载体格式。
 - **部署**：GUI 是客户端；agent 可驻服务器，也可驻本地（`host_serve_stdio` / TCP 同一份代码）。
-- 方法集现状：`initialize` / `session/new` / `session/prompt` / `session/cancel` / `session/permission`；
-  界面投影要再加 `ui/show`（服务端反向请求）与 `ui/event`（客户端通知）——**未落地**。
+- 方法集现状：`initialize` / `session/new` / `session/prompt` / `session/cancel` / `session/permission` / `session/close` / `ui/event`（客户端通知，`host_handle` 返回 `HOST_NOTIFY_QUEUED` 不回包）；服务端反向 `ui/show` 请求仍**待落地**。
 
 ### 4.4 与 GUI 的唯一接缝
 
@@ -1305,7 +1304,7 @@ GUI 哑终端、JSON 控件树、模板选择、客户端无状态、host_api、
 都指向同一个目标：**让大模型能可靠地端到端完成客户工作流。**
 
 已落地的部分（L1～L6 六层、**15 支格式同一枚 IR**、三支柱、编译器主力化与差分自举、
-八件工具与守卫、常驻宿主、知识底座、三档基准、GUI 渲染十门禁）与只定契约的部分
+十一件工具与守卫、常驻宿主、知识底座、三档基准、GUI 渲染十门禁）与只定契约的部分
 （A2UI 投影只余 G6、GUI 的 `grow=fit` 槽回 -242）用同一把尺子量：
 **每一条承诺都必须有一张能红的门禁在看着它**（§十末条）。
 尝试未必一次成功，但方向是清晰的：**主体变了，整套体系都要跟着变。**

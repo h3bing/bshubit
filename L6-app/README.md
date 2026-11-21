@@ -61,7 +61,7 @@ AI  范式    人 ──发起──▶ agent ──读写──▶ Hub ──�
 
 内部四条纪律，每条都有门禁对号：
 
-- **唯一调用路径**：`tool_guard_invoke` 一条链走完 查表 → enabled → 预算 → 红线 → 审批 → `call_fn` → 截断。八件工具（read / write / edit / bash / compile / api_lookup / api_detail / plan）没有第二条入口，绕开这条链 = 门禁直接红。
+- **唯一调用路径**：`tool_guard_invoke` 一条链走完 查表 → enabled → 预算 → 红线 → 审批 → `call_fn` → 截断。十一件工具（read / write / edit / bash / compile / api_lookup / api_detail / plan / mail_send / mail_read / notify）没有第二条入口，绕开这条链 = 门禁直接红。
 - **预算与审批**：`LoopBudget` 六格、唯一削减点 `budget_charge`；审批**超时即拒**（不允许 fail-open）。
 - **计划校验是代码**：`tree_validate_plan` 先 re-plan 一次，仍失败降级扁平并记 `plan_rejected`，禁止静默继续。
 - **收尾门**：改动类目标「写过却没编译通过」不放行，两次提醒即判负；只读类目标不受此门约束。
