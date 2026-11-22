@@ -14,6 +14,8 @@ for src in tests/errors/*.bs; do
   ok=1
   while IFS= read -r code; do
     [ -n "$code" ] || continue
+    code=${code%$'\r'}   # Windows checkout（core.autocrlf=true）会给 .codes 落 CRLF，
+                         # 剥掉 \r 再比对 —— Linux（LF）下这一条是空操作
     if ! printf '%s' "$out" | grep -qF "$code"; then
       ok=0
       echo "FAIL $name: missing $code"

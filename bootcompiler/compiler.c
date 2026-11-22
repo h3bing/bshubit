@@ -3241,17 +3241,13 @@ static void check_stmt(ASTNode *n) {
         } break;
         case AST_ASSIGN_STMT:
             if (n->child_count >= 2) {
-                /* 左值检查 (E1033): 赋值目标只允许 变量 / 字段访问 / 解引用 三种
-                 * 节点形。字面量、二元/一元运算、调用结果、类型转换、取址等一律
-                 * 在此拒绝 —— 否则代码生成照样吐出 `3 = 4` 形状, 由 libtcc 在
-                 * JIT 阶段才报 lvalue expected, 而 --check 安静放行, 等于这道门
-                 * 不承重 (T-TOOL-CHECK, 与 BS 侧 sm_check_stmt 同码同措辞)。 */
-                if (n->children[0]->type != AST_IDENT_EXPR
-                    && n->children[0]->type != AST_FIELD_ACCESS
-                    && n->children[0]->type != AST_DEREF_EXPR) {
-                    bscc_sem_error(sem_ctx, n->children[0]->line, n->children[0]->col, n->children[0]->source_file,
-                        "[E1033] 非法赋值目标: 赋值语句左端必须是变量、字段 (a.b) 或解引用 (*p), 不能是表达式或字面量");
-                }
+                /* 左值检查走 E1010 分型（字面量 / 调用结果 / 表达式各一档，见下方
+                 * LITERAL / CALL 两档与 check_expr 里的运算/转换档）——与 BS 侧
+                 * sm_check_stmt 同码同措辞（T-TOOL-CHECK：--check 必须挡住
+                 * 「代码生成才炸」的左值形状）。★合并注记：本地 v0.5.0 曾以
+                 * [E1033] 泛化一档实现同一检查，远程以 [E1010] 分型实现并已进
+                 * semacore 与负例金标——两侧并存会对同一赋值语句报两条且互不同步，
+                 * 故撤 E1033 档、统一走 E1010 分型。 */
                 if (n->children[0]->type == AST_IDENT_EXPR && sem_borrow_count_for(n->children[0]->token.lexeme) > 0)
                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "不能赋值给 '%s': 已有活跃借用存在", n->children[0]->token.lexeme);
                 /* 统一可变性检查: const 绑定 / const 参数 / const 字段 均不可写 */
@@ -3286,6 +3282,14 @@ static void check_stmt(ASTNode *n) {
                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给字面量赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
                 if (n->children[0]->type == AST_CALL_EXPR)
                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给函数调用结果赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
+                /* 表达式档（合并补齐）：二元/一元运算、类型转换、取址等节点形作左端
+                 * 与 lit/call 同码同段位 —— 本地 v0.5.0 的 [E1033] 泛化档覆盖过它，
+                 * 撤泛化保分型时把它落回 E1010 分型（两侧同形，判据
+                 * tests/errors/assign_lvalue_expr.bs）。 */
+                if (n->children[0]->type != AST_IDENT_EXPR
+                    && n->children[0]->type != AST_FIELD_ACCESS
+                    && n->children[0]->type != AST_DEREF_EXPR)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给表达式赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
                 check_expr(n->children[0]); check_expr(n->children[1]);
                 /* 检测 string 移动语义: b = a 会使 a 失效 */
                 if (n->children[1]->type == AST_IDENT_EXPR) {

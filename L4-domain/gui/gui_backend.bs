@@ -12,7 +12,12 @@
 import "core.bs"
 import "L1-base/hub_header.bs"
 import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/gui/gui_widget.bs"
 import "L4-domain/media/hub_image.bs"
+# ★不 import gui_surface：本文件对它零符号依赖，而 gui_surface 的融合段调
+#   gui_backend_init（本文件的远程 API）—— 双向 import 会把 merge_imports 的
+#   visited 集合绕成自环，同一文件被并进编译单元两次，全部顶层符号 E0003。
 
 # ----------------------------------------------------------------
 # FFI 声明（9 个 hub_x11_*，运行时已跨平台）
@@ -141,3 +146,378 @@ fn gui_backend_set_callback(fn: Ptr) -> Void:
 
 fn gui_backend_dispatch(type: I32, x: I32, y: I32, btn: I32, key: I32, w: I32, h: I32) -> Void:
     hub_x11_dispatch(type, x, y, btn, key, w, h)
+
+# ================================================================
+# 【融合段】平台后端表（第三张表：BackendOps）—— 本地 v0.5.0 路线
+# 与上面的 X11 薄封装（gui_backend_*，gui_surface 调用方）并存：
+#   · gui_backend_*（上）：单后端薄封装，gui_surface 的 present 腿走它；
+#   · backend_*（下）：多后端注册表（win32 / headless 两行 + 事件环），
+#     gui_app / gui_demo_tabs 的窗口循环走它。两套 API 无撞名，
+#     调用方各自独立（合并解算：同名文件两路线双保留）。
+# ================================================================
+
+view BackendOps:
+    name:       Ptr @ 0     # "win32" / "headless"（A2UI 帧与 CLI --backend 认的名字）
+    reserved:   I32 @ 8
+    init:       fn() -> I32 @ 16
+    open:       fn(Ptr, I32, I32) -> Ptr @ 24      # (title, w, h) -> 实例句柄
+    present:    fn(Ptr, Ptr, I32, I32) -> I32 @ 32 # (inst, surface, w, h) 提交一帧
+    poll:       fn(Ptr, Ptr) -> I32 @ 40           # (inst, out GuiEvent) -> 1 有 / 0 空
+    close:      fn(Ptr) -> I32 @ 48               # (inst)
+
+# 实例（win32 行）：窗柄 + 当前表面像素的三个影子格（PAINT 回调要用）
+# headless 行：帧计数 + 出图目录
+view BackendInst:
+    hwnd:       Ptr @ 0     # win32 窗柄（hub_win_create 的产出，原样转交）
+    pixels:     Ptr @ 8     # 当前帧像素起点（PAINT 时 blit 用；0 = 还没画过）
+    px_w:       I32 @ 16
+    px_h:       I32 @ 20
+    out_dir:    Ptr @ 24    # headless：PNG 落哪（0 = 不落盘）
+    frames:     I32 @ 32    # headless：已提交帧数（PNG 文件名序号）
+    quit:       I32 @ 36    # 收到 CLOSE/DESTROY 后置 1 —— 消息循环据此退出
+
+const BACKEND_INST_SIZE = 40
+
+# ----------------------------------------------------------------
+# 二、事件桥：C 回调 → GuiEvent 环形队列
+# ----------------------------------------------------------------
+# hub_win 的回调收的是 48 字节裸缓冲（type@0 x@4 y@8 button@12 key@16
+# width@20 height@24 hdc@32 hwnd@40 —— 布局由 bscc_runtime.h 那一段注释钉死）。
+# 这里翻译成 GuiEvent（gui/README §4.4 的形状），先进先出环形 64 深。
+# **深度是判据**：深了掩盖「泵得太慢」，浅了真丢事件 —— 64 是一屏交互
+# （按住拖动 + 滚轮连发）不丢事件的实测下界；满了丢**最旧**并计数，
+# 丢计数 backend_dropped_events() 可读 —— 不静默。
+const BEV_CAP = 64
+
+let BEV_RING: Ptr = 0 as Ptr     # BEV_CAP 个 GuiEvent 连排
+let BEV_HEAD: I32 = 0             # 下一个可读位
+let BEV_TAIL: I32 = 0             # 下一个可写位
+let BEV_COUNT: I32 = 0
+let BEV_DROPPED: I32 = 0
+
+# XWIN 事件类型 → GuiEvent kind（DEV_*）的映射表。
+# KEY_CHAR 与 KEY_DOWN 都映射成 DEV_KEY，用 reserved@3 那一格分岔：
+# 0 = 设备键码（VK_*），1 = 输入字符 —— 输入类控件只认后者。
+fn bev_kind_of(t: I32) -> U8:
+    when t == 2:
+        return DEV_MOTION
+    when t == 3:
+        return DEV_DOWN
+    when t == 4:
+        return DEV_UP
+    when t == 5:
+        return DEV_KEY
+    when t == 6:
+        return DEV_KEY
+    when t == 10:
+        return DEV_WHEEL
+    when t == 7:
+        return DEV_RESIZE
+    when t == 8:
+        return DEV_QUIT
+    when t == 9:
+        return DEV_QUIT
+    return 0 as U8
+
+fn bev_ring_init() -> I32:
+    when BEV_RING != 0:
+        return GUI_ERR_OK
+    BEV_RING = ptr_calloc(BEV_CAP as U64, sizeof(GuiEvent) as U64)
+    when BEV_RING == 0:
+        return GUI_ERR_NOMEM
+    BEV_HEAD = 0
+    BEV_TAIL = 0
+    BEV_COUNT = 0
+    BEV_DROPPED = 0
+    return GUI_ERR_OK
+
+fn bev_push(kind: U8, btn: U8, pressed: U8, sub: U8, x: I32, y: I32, key: I32, wheel: I32):
+    when BEV_RING == 0:
+        return
+    when BEV_COUNT >= BEV_CAP:
+        # 丢最旧：头进一格，计数少一 —— 丢这件事本身要可见（BEV_DROPPED）
+        BEV_HEAD = (BEV_HEAD + 1) % BEV_CAP
+        BEV_COUNT = BEV_COUNT - 1
+        BEV_DROPPED = BEV_DROPPED + 1
+    let slot: Ptr = ptr_add(BEV_RING, BEV_TAIL * sizeof(GuiEvent))
+    let v: GuiEvent = *(slot as *GuiEvent)
+    v.kind = kind
+    v.btn = btn
+    v.pressed = pressed
+    v.reserved = sub
+    v.node_id = 0 as Ptr
+    v.x = x
+    v.y = y
+    v.key = key
+    v.wheel = wheel
+    v.ts_ms = hub_time_millis()
+    *(slot as *GuiEvent) = v
+    BEV_TAIL = (BEV_TAIL + 1) % BEV_CAP
+    BEV_COUNT = BEV_COUNT + 1
+    return
+
+# hub_win 的 C 回调入口：fn(Ptr evt_buf) → Void（hub_win_set_event_callback 收
+# `bev_on_win_event as Ptr`）。PAINT 不进队列 —— 提交走 WM_PAINT 里现成的 hdc，
+# 那是双缓冲零闪烁的正路；这里当场把影子像素 blit 上屏。
+fn bev_on_win_event(buf: Ptr) -> Void:
+    when buf == 0:
+        return
+    let t: I32 = ptr_read_i32(buf)
+    when t == 1:
+        # PAINT：hdc@32。当前帧像素在影子格（backend_present 装的）。
+        when G_BEV_INST != 0:
+            let inst: BackendInst = *(G_BEV_INST as *BackendInst)
+            when inst.pixels != 0:
+                let hdc: Ptr = ptr_read_ptr(ptr_add(buf, 32))
+                hub_gdi_blit_rgba(hdc, 0, 0, inst.px_w, inst.px_h, inst.pixels)
+        return
+    let x: I32 = ptr_read_i32(ptr_add(buf, 4))
+    let y: I32 = ptr_read_i32(ptr_add(buf, 8))
+    let button: I32 = ptr_read_i32(ptr_add(buf, 12))
+    let key: I32 = ptr_read_i32(ptr_add(buf, 16))
+    when t == 5 || t == 6:
+        # KEY_DOWN/KEY_CHAR：key@16 是键码或字符；sub=1 标「这是输入字符」。
+        # button@12 在键事件里装**修饰键位**（C 侧：bit0 = Shift）—— 焦点环的
+        # Shift+Tab 就靠这一格；鼠标三件用同一个字段表示按钮号，两类事件不混。
+        bev_push(bev_kind_of(t), button as U8, 1 as U8, (t == 6) as U8, 0, 0, key, 0)
+        return
+    when t == 10:
+        bev_push(DEV_WHEEL, 0 as U8, 0 as U8, 0 as U8, x, y, 0, key)
+        return
+    when t == 7:
+        # RESIZE：x/y 字段即新宽高（C 侧就这么填的）
+        bev_push(DEV_RESIZE, 0 as U8, 0 as U8, 0 as U8, x, y, 0, 0)
+        return
+    when t == 8 || t == 9:
+        when G_BEV_INST != 0:
+            let inst2: BackendInst = *(G_BEV_INST as *BackendInst)
+            inst2.quit = 1
+            *(G_BEV_INST as *BackendInst) = inst2
+        bev_push(DEV_QUIT, 0 as U8, 0 as U8, 0 as U8, 0, 0, 0, 0)
+        return
+    when t == 2:
+        # MOVE：key@16 装的是 C 侧给的「按住的键位掩码」（§300，bscc_runtime.h WM_MOUSEMOVE）——
+        # pressed = 有键按住 = 拖动；0 = 纯悬停。button 沿用 0/2/3（LEFT=0 的既有口径）。
+        bev_push(DEV_MOTION, button as U8, (key != 0) as U8, 0 as U8, x, y, 0, 0)
+        return
+    # 鼠标两件（DOWN/UP）：button 0/1/2 → GuiEvent.btn 同值
+    bev_push(bev_kind_of(t), button as U8, (t == 3) as U8, 0 as U8, x, y, 0, 0)
+    return
+
+# 当前 win32 实例（PAINT 回调要拿影子像素；单窗口语义，GuiApp 本就单窗口）
+let G_BEV_INST: Ptr = 0 as Ptr
+
+# ----------------------------------------------------------------
+# 三、win32 行的八个槽
+# ----------------------------------------------------------------
+
+fn be_win32_init() -> I32:
+    let rc: I32 = hub_win_init()
+    when rc != 0:
+        return GUI_ERR_BACKEND
+    let rrc: I32 = bev_ring_init()
+    when rrc != 0:
+        return rrc
+    hub_win_set_event_callback(bev_on_win_event as Ptr)
+    return GUI_ERR_OK
+
+fn be_win32_open(title: Ptr, w: I32, h: I32) -> Ptr:
+    let hwnd: Ptr = hub_win_create(title, w, h)
+    when hwnd == 0:
+        return 0 as Ptr
+    let inst: Ptr = ptr_calloc(1 as U64, BACKEND_INST_SIZE as U64)
+    when inst == 0:
+        hub_win_destroy(hwnd)
+        return 0 as Ptr
+    let v: BackendInst = *(inst as *BackendInst)
+    v.hwnd = hwnd
+    v.quit = 0
+    *(inst as *BackendInst) = v
+    G_BEV_INST = inst
+    hub_win_show(hwnd)
+    return inst
+
+# 提交一帧：把表面像素装进影子格再 invalidate —— WM_PAINT 的回调拿 BeginPaint
+# 的 hdc 当场 blit（双缓冲在 hub_gdi_blit_rgba 里）。表面为空/尺寸不合回 -209。
+fn be_win32_present(inst: Ptr, pixels: Ptr, w: I32, h: I32) -> I32:
+    when inst == 0 || pixels == 0 || w <= 0 || h <= 0:
+        return GUI_ERR_SURFACE
+    let v: BackendInst = *(inst as *BackendInst)
+    when v.hwnd == 0:
+        return GUI_ERR_ARG
+    v.pixels = pixels
+    v.px_w = w
+    v.px_h = h
+    *(inst as *BackendInst) = v
+    G_BEV_INST = inst
+    hub_win_invalidate(v.hwnd)
+    return GUI_ERR_OK
+
+fn be_win32_poll(inst: Ptr, out: Ptr) -> I32:
+    when inst == 0 || out == 0:
+        return GUI_ERR_ARG
+    when BEV_RING == 0 || BEV_COUNT <= 0:
+        return 0
+    let slot: Ptr = ptr_add(BEV_RING, BEV_HEAD * sizeof(GuiEvent))
+    hub_memcpy(out, slot, sizeof(GuiEvent) as U64)
+    BEV_HEAD = (BEV_HEAD + 1) % BEV_CAP
+    BEV_COUNT = BEV_COUNT - 1
+    return 1
+
+fn be_win32_close(inst: Ptr) -> I32:
+    when inst == 0:
+        return GUI_ERR_ARG
+    let v: BackendInst = *(inst as *BackendInst)
+    when v.hwnd != 0:
+        hub_win_destroy(v.hwnd)
+    ptr_free(inst)
+    G_BEV_INST = 0 as Ptr
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 四、headless 行：帧落 PNG，事件由测试注入（门禁的确定性来源）
+# ----------------------------------------------------------------
+# 注：出图走 gui_surface 的 HubImage；PNG 编码 import L4 codec 的 png.bs。
+# 事件注入口 backend_inject_event：测试把 GuiEvent 原文推进同一条环形队列 ——
+# 真窗口与门禁走**同一条**事件路径，这是「headless 是表里的正式一行」的兑现。
+import "L4-domain/codec/image/png.bs"
+
+fn be_headless_init() -> I32:
+    let rc: I32 = bev_ring_init()
+    when rc != 0:
+        return rc
+    return GUI_ERR_OK
+
+fn be_headless_open(title: Ptr, w: I32, h: I32) -> Ptr:
+    when w <= 0 || h <= 0:
+        return 0 as Ptr
+    let inst: Ptr = ptr_calloc(1 as U64, BACKEND_INST_SIZE as U64)
+    when inst == 0:
+        return 0 as Ptr
+    let v: BackendInst = *(inst as *BackendInst)
+    v.hwnd = 0 as Ptr
+    v.px_w = w
+    v.px_h = h
+    v.frames = 0
+    v.quit = 0
+    *(inst as *BackendInst) = v
+    return inst
+
+fn be_headless_present(inst: Ptr, pixels: Ptr, w: I32, h: I32) -> I32:
+    when inst == 0 || pixels == 0 || w <= 0 || h <= 0:
+        return GUI_ERR_SURFACE
+    let v: BackendInst = *(inst as *BackendInst)
+    v.frames = v.frames + 1
+    v.pixels = pixels
+    v.px_w = w
+    v.px_h = h
+    *(inst as *BackendInst) = v
+    return GUI_ERR_OK
+
+fn be_headless_poll(inst: Ptr, out: Ptr) -> I32:
+    when inst == 0 || out == 0:
+        return GUI_ERR_ARG
+    when BEV_RING == 0 || BEV_COUNT <= 0:
+        return 0
+    let slot: Ptr = ptr_add(BEV_RING, BEV_HEAD * sizeof(GuiEvent))
+    hub_memcpy(out, slot, sizeof(GuiEvent) as U64)
+    BEV_HEAD = (BEV_HEAD + 1) % BEV_CAP
+    BEV_COUNT = BEV_COUNT - 1
+    return 1
+
+fn be_headless_close(inst: Ptr) -> I32:
+    when inst == 0:
+        return GUI_ERR_ARG
+    ptr_free(inst)
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 五、表本体 + 唯一查找点
+# ----------------------------------------------------------------
+let G_BACKEND_OPS: [BackendOps; _] = [
+    BackendOps { name: "win32" as Ptr, reserved: 0, init: be_win32_init, open: be_win32_open, present: be_win32_present, poll: be_win32_poll, close: be_win32_close },
+    BackendOps { name: "headless" as Ptr, reserved: 0, init: be_headless_init, open: be_headless_open, present: be_headless_present, poll: be_headless_poll, close: be_headless_close }
+]
+
+fn backend_ops_n() -> I32:
+    return countof(G_BACKEND_OPS)
+
+fn backend_find(name: Ptr) -> Ptr:
+    when name == 0:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= countof(G_BACKEND_OPS):
+            return 0 as Ptr
+        let row: Ptr = ptr_add(G_BACKEND_OPS as Ptr, i * sizeof(BackendOps))
+        when hub_str_eq((*(row as *BackendOps)).name, name) == true:
+            return row
+        i = i + 1
+    return 0 as Ptr
+
+fn backend_row_name(row: Ptr) -> Ptr:
+    when row == 0:
+        return 0 as Ptr
+    return (*(row as *BackendOps)).name
+
+# 表行四槽的类型化调用：拷贝行到局部视图、经字段调用（§6.5/§6.6 的规范形态 ——
+# 函数指针局部变量是 v1 禁区，调用必须落在 view 字段上）
+fn backend_row_init(row: Ptr) -> I32:
+    when row == 0:
+        return GUI_ERR_BACKEND
+    let v: BackendOps = *(row as *BackendOps)
+    return v.init()
+
+fn backend_row_open(row: Ptr, title: Ptr, w: I32, h: I32) -> Ptr:
+    when row == 0:
+        return 0 as Ptr
+    let v: BackendOps = *(row as *BackendOps)
+    return v.open(title, w, h)
+
+fn backend_row_present(row: Ptr, inst: Ptr, pixels: Ptr, w: I32, h: I32) -> I32:
+    when row == 0:
+        return GUI_ERR_BACKEND
+    let v: BackendOps = *(row as *BackendOps)
+    return v.present(inst, pixels, w, h)
+
+fn backend_row_poll(row: Ptr, inst: Ptr, out: Ptr) -> I32:
+    when row == 0:
+        return GUI_ERR_BACKEND
+    let v: BackendOps = *(row as *BackendOps)
+    return v.poll(inst, out)
+
+fn backend_row_close(row: Ptr, inst: Ptr) -> I32:
+    when row == 0:
+        return GUI_ERR_BACKEND
+    let v: BackendOps = *(row as *BackendOps)
+    return v.close(inst)
+
+# ----------------------------------------------------------------
+# 六、面向 GuiApp 的组合口（一行内四个槽的次序是判据：init → open → present/poll → close）
+# ----------------------------------------------------------------
+
+fn backend_dropped_events() -> I32:
+    return BEV_DROPPED
+
+fn backend_quit(inst: Ptr) -> I32:
+    when inst == 0:
+        return 0
+    return (*(inst as *BackendInst)).quit
+
+# 事件注入（headless 门禁专用；真窗口行不会调它 —— 设备事件只从窗来）
+fn backend_inject_event(ev: Ptr) -> I32:
+    when ev == 0:
+        return GUI_ERR_ARG
+    let rc: I32 = bev_ring_init()
+    when rc != 0:
+        return rc
+    let v: GuiEvent = *(ev as *GuiEvent)
+    bev_push(v.kind, v.btn, v.pressed, v.reserved, v.x, v.y, v.key, v.wheel)
+    return GUI_ERR_OK
+
+# 消息循环（win32 专用；idle 由 GuiApp 给 —— 泵帧输入与事件路由都在那里）。
+# headless 不进循环：门禁直接驱动 backend_poll。
+fn backend_run_loop(inst: Ptr, idle: Ptr) -> I32:
+    when inst == 0:
+        return GUI_ERR_ARG
+    return hub_win_message_loop(idle)

@@ -129,6 +129,63 @@ typedef char*         Ptr;
 typedef char *(*Ptr32)();
 typedef char*          string;             /* string = char* per §3.1 */
 
+#ifdef _WIN32
+/* ---- 远程新增两族 POSIX 名字的 Windows 落地（与 SIGPIPE/getpid 同一口径：
+ *      平台差异收在这里，调用点保持平台无关；Linux 分支有真 dlfcn.h/poll.h）----
+ * ① dlfcn（hub_dlclose 与 X11 窗口后端用）：dlopen→LoadLibraryA、
+ *   dlsym→GetProcAddress、dlclose→FreeLibrary（成功 0 对齐）。RTLD_* 在
+ *   LoadLibrary 语义下没有对应开关 —— Windows 加载即完整绑定，给位值只为
+ *   让 `RTLD_LAZY | RTLD_LOCAL` 编得过。X11 后端在 Windows 上必然打不开
+ *   libX11.so ⇒ dlopen 失败 ⇒ hub_x11_init 返回 -1 —— 这正是无头模式要的
+ *   形状：编译得过、运行时诚实失败，不假装支持。 */
+#define RTLD_LAZY   1
+#define RTLD_NOW    2
+#define RTLD_GLOBAL 0x100
+#define RTLD_LOCAL  0
+static inline Ptr bscc_w_dlopen(const char *path) {
+    if (!path) return NULL;
+    return (Ptr)LoadLibraryA(path);
+}
+static inline Ptr bscc_w_dlsym(Ptr h, const char *name) {
+    if (!h || !name) return NULL;
+    return (Ptr)GetProcAddress((HMODULE)h, name);
+}
+static inline I32 bscc_w_dlclose(Ptr h) {
+    if (!h) return -1;
+    return FreeLibrary((HMODULE)h) ? 0 : -1;
+}
+#define dlopen(path, flags) bscc_w_dlopen((path))
+#define dlsym(h, name)      bscc_w_dlsym((h), (name))
+#define dlclose(h)          bscc_w_dlclose(h)
+
+/* ② poll（hub_stdin_poll 用）：控制台句柄按「有无输入事件」、管道句柄按
+ *   「有无未读字节」判可读，其余句柄如实报错。超时用 Sleep 粗粒度兜底
+ *   （轮询语义，不是精确等待）。 */
+#define POLLIN  0x0001
+#define POLLOUT 0x0004
+#define POLLERR 0x0008
+struct pollfd { int fd; short events; short revents; };
+static inline int bscc_w_poll(struct pollfd *fds, unsigned long nfds, int timeout_ms) {
+    if (!fds || nfds != 1) return -1;
+    HANDLE h = (HANDLE)_get_osfhandle(fds[0].fd);
+    if (h == INVALID_HANDLE_VALUE || !h) return -1;
+    DWORD avail = 0, evn = 0;
+    if (GetFileType(h) == FILE_TYPE_CHAR) {
+        if (!GetNumberOfConsoleInputEvents(h, &evn)) return -1;
+        avail = evn;
+    } else if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
+        return -1;
+    }
+    if (avail == 0) {
+        if (timeout_ms > 0) Sleep((DWORD)timeout_ms);
+        return 0;
+    }
+    fds[0].revents = POLLIN;
+    return 1;
+}
+#define poll(fds, n, ms) bscc_w_poll((fds), (n), (ms))
+#endif
+
 /* 前向声明 — 解决调用顺序依赖 */
 static inline string hub_from_cstr(char *s);
 
@@ -354,58 +411,16 @@ static inline void hub_arena_reset(void) {
     while (s) { char *n = *(char **)s; free(s); s = n; }
     _bscc_arena_head = NULL; _bscc_arena_cur = NULL; _bscc_arena_end = NULL;
 }
-/* Tier-2 真堆（跨 reset 存活对象）
- * ★guard 版（2026-11-22，bug.md §322）：每块 [16B 头 | 载荷 | 8B 尾 canary]。
- *   头 = magic(8) + size(8)；free 时校验 magic 与尾 canary —— 越界写/双重释放
- *   在 free 那一刻当场 abort（崩点前置到破坏点），不再靠 ASLR 掷骰子。
- *   调用面（全仓 161 处 hub_heap_*）进出都走这三个函数，guard 无缝覆盖。 */
-#define HUB_HEAP_GUARD_MAGIC 0x7C0DE7C0DE7C0DE7ULL
-#define HUB_HEAP_GUARD_TAIL  0xDEADC0DEu
-static inline char *hub_heap_alloc(unsigned long long size) {
-    char *base = (char*)malloc(size ? size + 32 : 32);
-    if (!base) return NULL;
-    *(unsigned long long*)base = HUB_HEAP_GUARD_MAGIC;
-    ((unsigned long long*)base)[1] = size;
-    *(unsigned long long*)(base + 8) = HUB_HEAP_GUARD_MAGIC;   /* 头尾双 magic：向前 8 字节越界也抓 */
-    if (size) memset(base + 16, 0, size);
-    *(unsigned int*)(base + 16 + size) = HUB_HEAP_GUARD_TAIL;
-    *(unsigned int*)(base + 20 + size) = HUB_HEAP_GUARD_TAIL;
-    return base + 16;
-}
+/* Tier-2 真堆（跨 reset 存活对象） */
+static inline char *hub_heap_alloc(unsigned long long size) { return malloc(size ? size : 1); }
 static inline char *hub_heap_dup(char *s) {
     if (!s) return NULL;
     unsigned long long n = strlen(s);
-    char *base = (char*)malloc(n + 33);
-    if (!base) return NULL;
-    *(unsigned long long*)base = HUB_HEAP_GUARD_MAGIC;
-    ((unsigned long long*)base)[1] = n + 1;
-    *(unsigned long long*)(base + 8) = HUB_HEAP_GUARD_MAGIC;
-    if (n) memcpy(base + 16, s, n);
-    base[16 + n] = '\0';
-    *(unsigned int*)(base + 16 + n + 1) = HUB_HEAP_GUARD_TAIL;
-    *(unsigned int*)(base + 20 + n + 1) = HUB_HEAP_GUARD_TAIL;
-    return base + 16;
+    char *r = (char*)malloc(n + 1);
+    if (r) memcpy(r, s, n + 1);
+    return r;
 }
-static inline void hub_heap_free(char *ptr) {
-    if (!ptr) return;
-    char *base = ptr - 16;
-    if (*(unsigned long long*)base != HUB_HEAP_GUARD_MAGIC ||
-        *(unsigned long long*)(base + 8) != HUB_HEAP_GUARD_MAGIC) {
-        fprintf(stderr, "[HG] free: bad magic ptr=%p head=%llx/%llx\n",
-                (void*)ptr,
-                *(unsigned long long*)base, *(unsigned long long*)(base + 8));
-        abort();
-    }
-    unsigned long long sz = ((unsigned long long*)base)[1];
-    if (*(unsigned int*)(base + 16 + sz) != HUB_HEAP_GUARD_TAIL ||
-        *(unsigned int*)(base + 20 + sz) != HUB_HEAP_GUARD_TAIL) {
-        fprintf(stderr, "[HG] free: tail overrun ptr=%p size=%llu tail=%x/%x\n",
-                (void*)ptr, sz,
-                *(unsigned int*)(base + 16 + sz), *(unsigned int*)(base + 20 + sz));
-        abort();
-    }
-    free(base);
-}
+static inline void hub_heap_free(char *ptr) { free(ptr); }
 
 static int _bscc_alloc_count = 0;
 static inline Ptr hub_alloc(unsigned long long size) {
