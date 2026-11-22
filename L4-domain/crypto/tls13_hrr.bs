@@ -1,0 +1,165 @@
+# ================================================================
+# @title: TLS1.3 HelloRetryRequest 识别与响应层（RFC 8446 §4.1.2/§4.1.3/§4.4.1）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: HRR 纯字节层（不含 P-256 点乘——key share 生成本层不产出）：
+#   · hub_tls13_hrr_is_hrr(sh)：ServerHello 伪装判定——**random 必须精确等于
+#     RFC 8446 §4.1.3 魔数** CF 21 AD 74 E5 9A 61 11 BE 1D 8C 02 1E 65 B8 91
+#     C2 A2 11 16 7A BB 8C 5E 07 9E 09 E2 C8 A8 33 9C；恒时比较。
+#   · hub_tls13_hrr_parse(sh, mlen, out)：逐段复验（type/len/suite/sid/compression）
+#     + 提取 selected_group（key_share ext 形 = ext_data 仅 2B group，RFC §4.2.9
+#     HelloRetryRequest 形；真 SH 形带 share 长度前缀，须明拒）；出参存 group。
+#   · hub_tls13_hrr_check_ch2(ch2, mlen, group)：客户端第二条 CH 响应校验——
+#     CH2 的 key_share 里**必须含该 group 的条目**（含 share，非 HRR 形），
+#     且 CH2 不得再含 HRR 魔数 random；缺条目 → 明拒。
+#   · hub_tls13_hrr_msg_hash(th, out)：**HRR transcript 规则**（RFC §4.4.1）——
+#     重发 CH 以 MessageHash(fe 00 00 <hashlen> || Hash(CH1)) 进入后续 transcript，
+#     即后续 TH = Hash(MessageHash || HRR || CH2 || ...)。本层给出 MessageHash
+#     构造（SHA-256: 36B）。
+#   金标 = RFC 8448 §5 真 trace 全链：CH1(180B x25519)→HRR(176B, random 魔数,
+#   selected_group=secp256r1 0x0017)→CH2(512B 含 p256 share)→SH(123B)→EE/CERT/CV；
+#   MessageHash 规则下 c hs traffic TH = 8aa8e828…、server Finished verify =
+#   8863e6bf…、CV 用证书公钥 PSS 验签 0（python cryptography 权威复核）。
+#   边界明拒：-951 arg、-952 非 HRR（random 不匹配/长度）、-953 结构坏、
+#   -954 group 缺失、-955 HRR 形 key_share 出现在真 SH / CH2 复用 HRR 魔数。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/crypto/hub_sha2.bs,
+#   tls13_serverhello.bs, tls13_clienthello.bs, tls13_handshake.bs
+# @ai_keywords: tls13, helloretryrequest, hrr, messagehash, rfc8446, rfc8448, hrr
+# @usage: hub_tls13_hrr_is_hrr(sh) / hub_tls13_hrr_parse(sh, mlen, out) /
+#   hub_tls13_hrr_check_ch2(ch2, mlen, group) / hub_tls13_hrr_msg_hash(th, out)
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+
+const HRR_ERR_ARG    = -951
+const HRR_ERR_NOTHRR = -952
+const HRR_ERR_STRUCT = -953
+const HRR_ERR_GROUP  = -954
+const HRR_ERR_SHAPE  = -955
+
+const HRR_MAGIC_HEX: Ptr = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c" as Ptr
+const GRP_SECP256R1: I32 = 0x0017
+
+# —— HRR 判定：random 32B 恒时比对魔数（SH 头合法前提由调用方/parse 复验）——
+fn hub_tls13_hrr_is_hrr(sh: Ptr) -> I32:
+    when sh == null:
+        return HRR_ERR_ARG
+    let mg: Ptr = ptr_calloc(1, 40 as U64)
+    hub_text_hex_to_bin(HRR_MAGIC_HEX, mg, 32)
+    let i: I32 = 0
+    let d: I32 = 0
+    loop:
+        when i >= 32: break
+        d = d | ((ptr_read_u8(ptr_add(sh, 6 + i)) as I32) ^ (ptr_read_u8(ptr_add(mg, i)) as I32))
+        i = i + 1
+    when d != 0:
+        return HRR_ERR_NOTHRR
+    return 0
+
+# —— HRR 解析：复验 SH 头 + 提取 selected_group（key_share ext 2B HRR 形）——
+# 返回 group（>0）/ <0 错误。out 可空（只要 rc）。
+fn hub_tls13_hrr_parse(sh: Ptr, mlen: I32, out: Ptr) -> I32:
+    when sh == null || mlen < 34:
+        return HRR_ERR_ARG
+    when ptr_read_u8(sh) as I32 != 2:
+        return HRR_ERR_STRUCT
+    let blen: I32 = (ptr_read_u8(ptr_add(sh, 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(sh, 2)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, 3)) as I32)
+    when 4 + blen != mlen:
+        return HRR_ERR_STRUCT
+    let rc: I32 = hub_tls13_hrr_is_hrr(sh)
+    when rc != 0:
+        return rc
+    # legacy_version(2) random(32) = @4..38 → @38 suite(2)（random @6..38）
+    let p: I32 = 38
+    # suite 任意（trace 1301）@38..40；compression len @40 = 0
+    let comp_len: I32 = ptr_read_u8(ptr_add(sh, p + 2)) as I32
+    p = p + 3 + comp_len
+    # extensions: 2B total
+    when p + 2 > mlen:
+        return HRR_ERR_STRUCT
+    let exts: I32 = (ptr_read_u8(ptr_add(sh, p)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, p + 1)) as I32)
+    p = p + 2
+    when p + exts != mlen:
+        return HRR_ERR_STRUCT
+    let g: I32 = 0
+    loop:
+        when p + 4 > mlen: break
+        let et: I32 = (ptr_read_u8(ptr_add(sh, p)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, p + 1)) as I32)
+        let el: I32 = (ptr_read_u8(ptr_add(sh, p + 2)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, p + 3)) as I32)
+        p = p + 4
+        when et == 51:
+            when el != 2:
+                return HRR_ERR_SHAPE
+            g = (ptr_read_u8(ptr_add(sh, p)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, p + 1)) as I32)
+        p = p + el
+    when g == 0:
+        return HRR_ERR_GROUP
+    when out != null:
+        ptr_write_i32(out, g)
+    return g
+
+# —— CH2 响应校验：key_share 必含 group 条目（带 share 长>0），random 非魔数 ——
+fn hub_tls13_hrr_check_ch2(ch2: Ptr, mlen: I32, group: I32) -> I32:
+    when ch2 == null || mlen < 38 || group <= 0:
+        return HRR_ERR_ARG
+    when ptr_read_u8(ch2) as I32 != 1:
+        return HRR_ERR_STRUCT
+    let rc: I32 = hub_tls13_hrr_is_hrr(ptr_add(ch2, 4))
+    when rc == 0:
+        return HRR_ERR_SHAPE
+    let blen: I32 = (ptr_read_u8(ptr_add(ch2, 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(ch2, 2)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, 3)) as I32)
+    when 4 + blen != mlen:
+        return HRR_ERR_STRUCT
+    # 扫 extensions（结构同 clienthello：legacy(2)+random(32)+sid+suite+cipher+comp+exts）
+    let p: I32 = 38
+    let sidl: I32 = ptr_read_u8(ptr_add(ch2, p)) as I32
+    p = p + 1 + sidl
+    let csl: I32 = (ptr_read_u8(ptr_add(ch2, p)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, p + 1)) as I32)
+    p = p + 2 + csl
+    let comp: I32 = ptr_read_u8(ptr_add(ch2, p)) as I32
+    p = p + 1 + comp
+    when p + 2 > mlen:
+        return HRR_ERR_STRUCT
+    let exts: I32 = (ptr_read_u8(ptr_add(ch2, p)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, p + 1)) as I32)
+    p = p + 2
+    when p + exts != mlen:
+        return HRR_ERR_STRUCT
+    let found: I32 = 0
+    loop:
+        when p + 4 > mlen: break
+        let et: I32 = (ptr_read_u8(ptr_add(ch2, p)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, p + 1)) as I32)
+        let el: I32 = (ptr_read_u8(ptr_add(ch2, p + 2)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, p + 3)) as I32)
+        p = p + 4
+        when et == 51:
+            # key_share list: 2B total + (group 2B + klen 2B + share)…
+            when el < 6:
+                return HRR_ERR_SHAPE
+            let q: I32 = p
+            let ll: I32 = (ptr_read_u8(ptr_add(ch2, q)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, q + 1)) as I32)
+            q = q + 2
+            when 2 + ll != el:
+                return HRR_ERR_SHAPE
+            loop:
+                when q + 4 > p + 2 + ll: break
+                let gg: I32 = (ptr_read_u8(ptr_add(ch2, q)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, q + 1)) as I32)
+                let kl: I32 = (ptr_read_u8(ptr_add(ch2, q + 2)) as I32) * 256 + (ptr_read_u8(ptr_add(ch2, q + 3)) as I32)
+                when gg == group && kl > 0:
+                    found = 1
+                q = q + 4 + kl
+        p = p + el
+    when found == 0:
+        return HRR_ERR_GROUP
+    return 0
+
+# —— HRR transcript 规则：MessageHash(fe 00 00 20 || Hash(CH1)) 36B —— 
+fn hub_tls13_hrr_msg_hash(ch1: Ptr, mlen: I32, out: Ptr) -> I32:
+    when ch1 == null || out == null || mlen <= 0:
+        return HRR_ERR_ARG
+    ptr_write_u8(out, 0xfe)
+    ptr_write_u8(ptr_add(out, 1), 0)
+    ptr_write_u8(ptr_add(out, 2), 0)
+    ptr_write_u8(ptr_add(out, 3), 32)
+    hub_sha2_oneshot(SHA2_ALG_256, ch1, mlen, ptr_add(out, 4))
+    return 36

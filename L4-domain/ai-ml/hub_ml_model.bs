@@ -1,0 +1,539 @@
+# ================================================================
+# @title: HubMlModel — ML 模型容器
+# @layer: L4-domain/ai-ml
+# @category: ai-ml
+# @description: 稠密/稀疏/混合模型的统一容器：管理命名参数、元数据与序列化，支撑部署、调用、训练与微调场景
+# @related: core.bs, L4-domain/ai-ml/hub_tensor.bs, L4-domain/ai-ml/hub_sparse_tensor.bs
+# @ai_keywords: hub, model, 模型, 稠密, 稀疏, 部署, 训练, 微调, 调用, L4
+# @usage: m = hub_ml_model_create("net" as Ptr, HUB_ML_MODEL_DENSE); hub_ml_model_add_dense(m, "w" as Ptr, t)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_sparse_tensor.bs"
+
+# 模型类型
+const HUB_ML_MODEL_DENSE = 0
+const HUB_ML_MODEL_SPARSE = 1
+const HUB_ML_MODEL_MIXED = 2
+
+# 参数类型
+const HUB_ML_PARAM_DENSE = 0
+const HUB_ML_PARAM_SPARSE = 1
+
+# 参数槽（固定大小，存放元信息与堆上对象指针）
+view HubMlParamSlot:
+    kind: U8 @ 0
+    dtype: U8 @ 1
+    trainable: U8 @ 2        # 1=可训练/可微调，0=冻结
+    reserved: U8 @ 3
+    name: Ptr @ 8            # 堆上 C 字符串副本
+    obj: Ptr @ 16            # 堆上 HubTensor 或 HubSparseTensor
+
+const HUB_ML_PARAM_SLOT_SIZE = 24
+
+view HubMlModel:
+    header: HubHeader @ 0    # type = HUB_MODEL
+    kind: U8 @ 32            # HUB_ML_MODEL_*
+    reserved: U8 @ 33
+    reserved2: U16 @ 34
+    param_count: I32 @ 36
+    capacity: I32 @ 40
+    name: Ptr @ 48           # 堆上 C 字符串
+    params: Ptr @ 56         # HubMlParamSlot 数组
+
+const HUB_ML_MODEL_SIZE = 64
+
+# ----------------------------------------------------------------
+# 内部：字符串复制/比较
+# ----------------------------------------------------------------
+
+fn ml_strlen(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    let n: I32 = 0
+    loop:
+        when ptr_read_u8(ptr_add(s, n)) == 0:
+            break
+        n = n + 1
+    return n
+
+fn ml_strdup(s: Ptr) -> Ptr:
+    when s == 0:
+        return 0 as Ptr
+    let n: I32 = ml_strlen(s)
+    let p: Ptr = ptr_calloc((n + 1) as U64, 1 as U64)
+    when p == 0:
+        return 0 as Ptr
+    ptr_memcpy(p, s, n as U64)
+    return p
+
+fn ml_streq(a: Ptr, b: Ptr) -> I32:
+    when a == 0 || b == 0:
+        when a == b:
+            return 1
+        return 0
+    let i: I32 = 0
+    loop:
+        let ca: U8 = ptr_read_u8(ptr_add(a, i))
+        let cb: U8 = ptr_read_u8(ptr_add(b, i))
+        when ca != cb:
+            return 0
+        when ca == 0:
+            return 1
+        i = i + 1
+    return 0
+
+fn ml_slot_at(m: HubMlModel, i: I32) -> Ptr:
+    when i < 0 || i >= m.param_count:
+        return 0 as Ptr
+    return ptr_add(m.params, i * HUB_ML_PARAM_SLOT_SIZE)
+
+fn ml_slot_read(p: Ptr) -> HubMlParamSlot:
+    return *(p as *HubMlParamSlot)
+
+fn ml_slot_write(p: Ptr, s: HubMlParamSlot):
+    *(p as *HubMlParamSlot) = s
+
+# ----------------------------------------------------------------
+# 生命周期
+# ----------------------------------------------------------------
+
+fn hub_ml_model_create(name: Ptr, kind: U8) -> HubMlModel:
+    let m: HubMlModel
+    m.header = hub_header_create(HUB_MODEL, HUB_ML_MODEL_SIZE as U32)
+    m.kind = kind
+    m.reserved = 0 as U8
+    m.reserved2 = 0 as U16
+    m.param_count = 0
+    m.capacity = 8
+    m.name = ml_strdup(name)
+    m.params = ptr_calloc(m.capacity as U64, HUB_ML_PARAM_SLOT_SIZE as U64)
+    return m
+
+fn hub_ml_model_ensure_cap(m: Ptr) -> I32:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    when mv.param_count < mv.capacity:
+        return 0
+    let new_cap: I32 = mv.capacity * 2
+    when new_cap <= 0:
+        new_cap = 8
+    let np: Ptr = ptr_calloc(new_cap as U64, HUB_ML_PARAM_SLOT_SIZE as U64)
+    when np == 0:
+        return -1
+    ptr_memcpy(np, mv.params, (mv.capacity * HUB_ML_PARAM_SLOT_SIZE) as U64)
+    ptr_free(mv.params)
+    mv.params = np
+    mv.capacity = new_cap
+    *(m as *HubMlModel) = mv
+    return 0
+
+# 指针版 API（推荐）：模型以堆对象指针形式管理
+fn hub_ml_model_add_dense_p(m: Ptr, name: Ptr, t: HubTensor) -> I32:
+    when m == 0:
+        return -1
+    when hub_ml_model_ensure_cap(m) != 0:
+        return -1
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let slotp: Ptr = ptr_add(mv.params, mv.param_count * HUB_ML_PARAM_SLOT_SIZE)
+    let tp: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+    *(tp as *HubTensor) = t
+    let s: HubMlParamSlot
+    s.kind = HUB_ML_PARAM_DENSE as U8
+    s.dtype = t.dtype
+    s.trainable = 1 as U8
+    s.reserved = 0 as U8
+    s.name = ml_strdup(name)
+    s.obj = tp
+    ml_slot_write(slotp, s)
+    mv.param_count = mv.param_count + 1
+    when mv.kind == HUB_ML_MODEL_SPARSE as U8:
+        mv.kind = HUB_ML_MODEL_MIXED as U8
+    *(m as *HubMlModel) = mv
+    return mv.param_count - 1
+
+fn hub_ml_model_add_sparse_p(m: Ptr, name: Ptr, sp: HubSparseTensor) -> I32:
+    when m == 0:
+        return -1
+    when hub_ml_model_ensure_cap(m) != 0:
+        return -1
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let slotp: Ptr = ptr_add(mv.params, mv.param_count * HUB_ML_PARAM_SLOT_SIZE)
+    let sp_ptr: Ptr = ptr_calloc(1 as U64, HUB_SPARSE_TENSOR_SIZE as U64)
+    *(sp_ptr as *HubSparseTensor) = sp
+    let s: HubMlParamSlot
+    s.kind = HUB_ML_PARAM_SPARSE as U8
+    s.dtype = sp.dtype
+    s.trainable = 1 as U8
+    s.reserved = 0 as U8
+    s.name = ml_strdup(name)
+    s.obj = sp_ptr
+    ml_slot_write(slotp, s)
+    mv.param_count = mv.param_count + 1
+    when mv.kind == HUB_ML_MODEL_DENSE as U8:
+        mv.kind = HUB_ML_MODEL_MIXED as U8
+    *(m as *HubMlModel) = mv
+    return mv.param_count - 1
+
+fn hub_ml_model_param_count(m: Ptr) -> I32:
+    when m == 0:
+        return 0
+    return (*(m as *HubMlModel)).param_count
+
+fn hub_ml_model_kind(m: Ptr) -> U8:
+    when m == 0:
+        return HUB_ML_MODEL_DENSE as U8
+    return (*(m as *HubMlModel)).kind
+
+fn hub_ml_model_param_kind(m: Ptr, idx: I32) -> I32:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let sp: Ptr = ml_slot_at(mv, idx)
+    when sp == 0:
+        return -1
+    return ml_slot_read(sp).kind as I32
+
+fn hub_ml_model_param_name(m: Ptr, idx: I32) -> Ptr:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let sp: Ptr = ml_slot_at(mv, idx)
+    when sp == 0:
+        return 0 as Ptr
+    return ml_slot_read(sp).name
+
+fn hub_ml_model_get_dense(m: Ptr, idx: I32) -> HubTensor:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let sp: Ptr = ml_slot_at(mv, idx)
+    let empty: HubTensor
+    empty.rank = 0 as U8
+    when sp == 0:
+        empty.header = hub_header_create(HUB_TENSOR, HUB_TENSOR_SIZE as U32)
+        empty.dims = slice_create(4, 0)
+        empty.data = slice_create(4, 0)
+        return empty
+    let slot: HubMlParamSlot = ml_slot_read(sp)
+    when slot.kind != HUB_ML_PARAM_DENSE as U8 || slot.obj == 0:
+        empty.header = hub_header_create(HUB_TENSOR, HUB_TENSOR_SIZE as U32)
+        empty.dims = slice_create(4, 0)
+        empty.data = slice_create(4, 0)
+        return empty
+    return *(slot.obj as *HubTensor)
+
+fn hub_ml_model_get_dense_ptr(m: Ptr, idx: I32) -> Ptr:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let sp: Ptr = ml_slot_at(mv, idx)
+    when sp == 0:
+        return 0 as Ptr
+    let slot: HubMlParamSlot = ml_slot_read(sp)
+    when slot.kind != HUB_ML_PARAM_DENSE as U8:
+        return 0 as Ptr
+    return slot.obj
+
+fn hub_ml_model_get_sparse(m: Ptr, idx: I32) -> HubSparseTensor:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let sp: Ptr = ml_slot_at(mv, idx)
+    let empty: HubSparseTensor
+    empty.format = HUB_SPARSE_COO as U8
+    empty.nnz = 0 as U32
+    when sp == 0:
+        empty.header = hub_header_create(HUB_SPARSE_TENSOR, HUB_SPARSE_TENSOR_SIZE as U32)
+        return empty
+    let slot: HubMlParamSlot = ml_slot_read(sp)
+    when slot.kind != HUB_ML_PARAM_SPARSE as U8 || slot.obj == 0:
+        empty.header = hub_header_create(HUB_SPARSE_TENSOR, HUB_SPARSE_TENSOR_SIZE as U32)
+        return empty
+    return *(slot.obj as *HubSparseTensor)
+
+fn hub_ml_model_find(m: Ptr, name: Ptr) -> I32:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let i: I32 = 0
+    loop:
+        when i >= mv.param_count:
+            break
+        let sp: Ptr = ptr_add(mv.params, i * HUB_ML_PARAM_SLOT_SIZE)
+        let slot: HubMlParamSlot = ml_slot_read(sp)
+        when ml_streq(slot.name, name) == 1:
+            return i
+        i = i + 1
+    return -1
+
+fn hub_ml_model_set_trainable(m: Ptr, idx: I32, flag: U8) -> I32:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let sp: Ptr = ml_slot_at(mv, idx)
+    when sp == 0:
+        return -1
+    let slot: HubMlParamSlot = ml_slot_read(sp)
+    slot.trainable = flag
+    ml_slot_write(sp, slot)
+    return 0
+
+fn hub_ml_model_is_trainable(m: Ptr, idx: I32) -> I32:
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let sp: Ptr = ml_slot_at(mv, idx)
+    when sp == 0:
+        return 0
+    let slot: HubMlParamSlot = ml_slot_read(sp)
+    return slot.trainable as I32
+
+# 释放模型及其拥有的所有参数对象
+fn hub_ml_model_free(m: Ptr):
+    when m == 0:
+        return
+    let mv: HubMlModel = *(m as *HubMlModel)
+    let i: I32 = 0
+    loop:
+        when i >= mv.param_count:
+            break
+        let sp: Ptr = ptr_add(mv.params, i * HUB_ML_PARAM_SLOT_SIZE)
+        let slot: HubMlParamSlot = ml_slot_read(sp)
+        when slot.name != 0:
+            ptr_free(slot.name)
+        when slot.obj != 0:
+            when slot.kind == HUB_ML_PARAM_DENSE as U8:
+                let t: HubTensor = *(slot.obj as *HubTensor)
+                hub_tensor_free(t)
+            when slot.kind == HUB_ML_PARAM_SPARSE as U8:
+                let st: HubSparseTensor = *(slot.obj as *HubSparseTensor)
+                hub_sparse_free(st)
+            ptr_free(slot.obj)
+        i = i + 1
+    when mv.params != 0:
+        ptr_free(mv.params)
+    when mv.name != 0:
+        ptr_free(mv.name)
+    ptr_free(m)
+
+# ----------------------------------------------------------------
+# 序列化/部署：简单二进制格式 (BML1)
+# magic[4]='B','M','L','1', version:u8, kind:u8, reserved:u16, param_count:u32
+# 然后每个参数: kind:u8,dtype:u8,trainable:u8,name_len:u8,name[name_len], payload...
+# dense payload: hub_tensor_serialize
+# sparse payload: format:u8,pad3,rows:u32,cols:u32,nnz:u32, then indices/indptr/values
+# ----------------------------------------------------------------
+
+fn hub_ml_model_save_path(m: Ptr, path: Ptr) -> I32:
+    when m == 0 || path == 0:
+        return -1
+    let mv: HubMlModel = *(m as *HubMlModel)
+    # 计算总大小
+    let total: I32 = 8
+    let i: I32 = 0
+    loop:
+        when i >= mv.param_count:
+            break
+        let sp: Ptr = ptr_add(mv.params, i * HUB_ML_PARAM_SLOT_SIZE)
+        let slot: HubMlParamSlot = ml_slot_read(sp)
+        let nlen: I32 = ml_strlen(slot.name)
+        total = total + 4 + nlen
+        when slot.kind == HUB_ML_PARAM_DENSE as U8:
+            let t: HubTensor = *(slot.obj as *HubTensor)
+            total = total + hub_tensor_serial_size(t)
+        else:
+            let st: HubSparseTensor = *(slot.obj as *HubSparseTensor)
+            total = total + 16
+            when st.format == HUB_SPARSE_COO as U8:
+                total = total + (st.nnz as I32) * 8 + (st.nnz as I32) * 4
+            else:
+                total = total + ((st.rows as I32) + 1) * 4 + (st.nnz as I32) * 4 + (st.nnz as I32) * 4
+        i = i + 1
+    let buf: Ptr = ptr_calloc(total as U64, 1 as U64)
+    when buf == 0:
+        return -1
+    ptr_write_u8(buf, 66 as U8)      # B
+    ptr_write_u8(ptr_add(buf, 1), 77 as U8)  # M
+    ptr_write_u8(ptr_add(buf, 2), 76 as U8)  # L
+    ptr_write_u8(ptr_add(buf, 3), 49 as U8)  # 1
+    ptr_write_u8(ptr_add(buf, 4), 1 as U8)
+    ptr_write_u8(ptr_add(buf, 5), mv.kind)
+    ptr_write_u16(ptr_add(buf, 6), 0 as U16)
+    # param count at 8? total header 8 bytes so far; use 8..11? we set 8 bytes total header - adjust
+    # better layout: 0:magic4,4:ver,5:kind,6:pad2,8:param_count(u32) = 12 bytes header
+    ptr_free(buf)
+    total = 12
+    i = 0
+    loop:
+        when i >= mv.param_count:
+            break
+        let sp2: Ptr = ptr_add(mv.params, i * HUB_ML_PARAM_SLOT_SIZE)
+        let slot2: HubMlParamSlot = ml_slot_read(sp2)
+        let nlen2: I32 = ml_strlen(slot2.name)
+        when nlen2 > 255:
+            nlen2 = 255
+        total = total + 4 + nlen2
+        when slot2.kind == HUB_ML_PARAM_DENSE as U8:
+            let t2: HubTensor = *(slot2.obj as *HubTensor)
+            total = total + hub_tensor_serial_size(t2)
+        else:
+            let st2: HubSparseTensor = *(slot2.obj as *HubSparseTensor)
+            total = total + 16
+            when st2.format == HUB_SPARSE_COO as U8:
+                total = total + (st2.nnz as I32) * 8 + (st2.nnz as I32) * 4
+            else:
+                total = total + ((st2.rows as I32) + 1) * 4 + (st2.nnz as I32) * 4 + (st2.nnz as I32) * 4
+        i = i + 1
+    buf = ptr_calloc(total as U64, 1 as U64)
+    when buf == 0:
+        return -1
+    ptr_write_u8(buf, 66 as U8)
+    ptr_write_u8(ptr_add(buf, 1), 77 as U8)
+    ptr_write_u8(ptr_add(buf, 2), 76 as U8)
+    ptr_write_u8(ptr_add(buf, 3), 49 as U8)
+    ptr_write_u8(ptr_add(buf, 4), 1 as U8)
+    ptr_write_u8(ptr_add(buf, 5), mv.kind)
+    ptr_write_u16(ptr_add(buf, 6), 0 as U16)
+    ptr_write_u32(ptr_add(buf, 8), mv.param_count as U32)
+    let off: I32 = 12
+    i = 0
+    loop:
+        when i >= mv.param_count:
+            break
+        let sp3: Ptr = ptr_add(mv.params, i * HUB_ML_PARAM_SLOT_SIZE)
+        let slot3: HubMlParamSlot = ml_slot_read(sp3)
+        let nlen3: I32 = ml_strlen(slot3.name)
+        when nlen3 > 255:
+            nlen3 = 255
+        ptr_write_u8(ptr_add(buf, off), slot3.kind)
+        ptr_write_u8(ptr_add(buf, off + 1), slot3.dtype)
+        ptr_write_u8(ptr_add(buf, off + 2), slot3.trainable)
+        ptr_write_u8(ptr_add(buf, off + 3), nlen3 as U8)
+        off = off + 4
+        when nlen3 > 0:
+            ptr_memcpy(ptr_add(buf, off), slot3.name, nlen3 as U64)
+        off = off + nlen3
+        when slot3.kind == HUB_ML_PARAM_DENSE as U8:
+            let t3: HubTensor = *(slot3.obj as *HubTensor)
+            let sz: I32 = hub_tensor_serialize(t3, ptr_add(buf, off))
+            off = off + sz
+        else:
+            let st3: HubSparseTensor = *(slot3.obj as *HubSparseTensor)
+            ptr_write_u8(ptr_add(buf, off), st3.format)
+            ptr_write_u8(ptr_add(buf, off + 1), 0 as U8)
+            ptr_write_u16(ptr_add(buf, off + 2), 0 as U16)
+            ptr_write_u32(ptr_add(buf, off + 4), st3.rows)
+            ptr_write_u32(ptr_add(buf, off + 8), st3.cols)
+            ptr_write_u32(ptr_add(buf, off + 12), st3.nnz)
+            off = off + 16
+            when st3.format == HUB_SPARSE_COO as U8:
+                let ib: I32 = (st3.nnz as I32) * 8
+                let vb: I32 = (st3.nnz as I32) * 4
+                when ib > 0:
+                    ptr_memcpy(ptr_add(buf, off), st3.indices_ptr, ib as U64)
+                off = off + ib
+                when vb > 0:
+                    ptr_memcpy(ptr_add(buf, off), st3.values_ptr, vb as U64)
+                off = off + vb
+            else:
+                let ipb: I32 = ((st3.rows as I32) + 1) * 4
+                let cib: I32 = (st3.nnz as I32) * 4
+                let vb2: I32 = (st3.nnz as I32) * 4
+                when ipb > 0:
+                    ptr_memcpy(ptr_add(buf, off), st3.indptr_ptr, ipb as U64)
+                off = off + ipb
+                when cib > 0:
+                    ptr_memcpy(ptr_add(buf, off), st3.indices_ptr, cib as U64)
+                off = off + cib
+                when vb2 > 0:
+                    ptr_memcpy(ptr_add(buf, off), st3.values_ptr, vb2 as U64)
+                off = off + vb2
+        i = i + 1
+    # 写文件：用 hub_writefile(hub_from_cstr(path), hub_from_cstr(buf_as_str)) 不适合二进制
+    # 使用运行时文件接口：hub_fopen/hub_fwrite/hub_fclose
+    let f: Ptr = hub_fopen(path, "wb" as Ptr)
+    when f == 0:
+        ptr_free(buf)
+        return -1
+    hub_fwrite(buf, 1 as U64, off as U64, f)
+    hub_fclose(f)
+    ptr_free(buf)
+    return 0
+
+fn hub_ml_model_load_path(path: Ptr) -> Ptr:
+    when path == 0:
+        return 0 as Ptr
+    let f: Ptr = hub_fopen(path, "rb" as Ptr)
+    when f == 0:
+        return 0 as Ptr
+    hub_fseek(f, 0, 2)
+    let sz: I32 = hub_ftell(f) as I32
+    hub_fseek(f, 0, 0)
+    when sz < 12:
+        hub_fclose(f)
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(sz as U64, 1 as U64)
+    hub_fread(buf, 1 as U64, sz as U64, f)
+    hub_fclose(f)
+    when ptr_read_u8(buf) != 66 as U8 || ptr_read_u8(ptr_add(buf, 1)) != 77 as U8:
+        ptr_free(buf)
+        return 0 as Ptr
+    when ptr_read_u8(ptr_add(buf, 2)) != 76 as U8 || ptr_read_u8(ptr_add(buf, 3)) != 49 as U8:
+        ptr_free(buf)
+        return 0 as Ptr
+    let kind: U8 = ptr_read_u8(ptr_add(buf, 5))
+    let pcount: I32 = ptr_read_u32(ptr_add(buf, 8)) as I32
+    let mp: Ptr = ptr_calloc(1 as U64, HUB_ML_MODEL_SIZE as U64)
+    let mv: HubMlModel = hub_ml_model_create("loaded" as Ptr, kind)
+    *(mp as *HubMlModel) = mv
+    let off: I32 = 12
+    let i: I32 = 0
+    loop:
+        when i >= pcount:
+            break
+        when off + 4 > sz:
+            break
+        let pk: U8 = ptr_read_u8(ptr_add(buf, off))
+        let pd: U8 = ptr_read_u8(ptr_add(buf, off + 1))
+        let pt: U8 = ptr_read_u8(ptr_add(buf, off + 2))
+        let nlen: I32 = ptr_read_u8(ptr_add(buf, off + 3)) as I32
+        off = off + 4
+        let nbuf: Ptr = ptr_calloc((nlen + 1) as U64, 1 as U64)
+        when nlen > 0:
+            ptr_memcpy(nbuf, ptr_add(buf, off), nlen as U64)
+        off = off + nlen
+        when pk == HUB_ML_PARAM_DENSE as U8:
+            let t: HubTensor = hub_tensor_deserialize(ptr_add(buf, off), sz - off)
+            let idx: I32 = hub_ml_model_add_dense_p(mp, nbuf, t)
+            when idx >= 0:
+                hub_ml_model_set_trainable(mp, idx, pt)
+            off = off + hub_tensor_serial_size(t)
+        else:
+            let fmt: U8 = ptr_read_u8(ptr_add(buf, off))
+            let rows: I32 = ptr_read_u32(ptr_add(buf, off + 4)) as I32
+            let cols: I32 = ptr_read_u32(ptr_add(buf, off + 8)) as I32
+            let nnz: I32 = ptr_read_u32(ptr_add(buf, off + 12)) as I32
+            off = off + 16
+            let st: HubSparseTensor
+            when fmt == HUB_SPARSE_COO as U8:
+                st = hub_sparse_coo_create(rows, cols, nnz, pd)
+            else:
+                st = hub_sparse_csr_create(rows, cols, nnz, pd)
+            when fmt == HUB_SPARSE_COO as U8:
+                let ib: I32 = nnz * 8
+                let vb: I32 = nnz * 4
+                when ib > 0:
+                    ptr_memcpy(st.indices_ptr, ptr_add(buf, off), ib as U64)
+                off = off + ib
+                when vb > 0:
+                    ptr_memcpy(st.values_ptr, ptr_add(buf, off), vb as U64)
+                off = off + vb
+            else:
+                let ipb: I32 = (rows + 1) * 4
+                let cib: I32 = nnz * 4
+                let vb2: I32 = nnz * 4
+                when ipb > 0:
+                    ptr_memcpy(st.indptr_ptr, ptr_add(buf, off), ipb as U64)
+                off = off + ipb
+                when cib > 0:
+                    ptr_memcpy(st.indices_ptr, ptr_add(buf, off), cib as U64)
+                off = off + cib
+                when vb2 > 0:
+                    ptr_memcpy(st.values_ptr, ptr_add(buf, off), vb2 as U64)
+                off = off + vb2
+            let idx2: I32 = hub_ml_model_add_sparse_p(mp, nbuf, st)
+            when idx2 >= 0:
+                hub_ml_model_set_trainable(mp, idx2, pt)
+        ptr_free(nbuf)
+        i = i + 1
+    ptr_free(buf)
+    return mp

@@ -34,7 +34,7 @@
     ⑦ blend_op 必须为 source；
     ⑧ 封口判据「看到的帧数 == 发出的帧数 == acTL 声明的帧数」；
     ⑨ acTL 的 num_plays 与 IR loop_count **同口径**（差一格就是 GIF 那个 +1 陷阱）；
-    ⑩ 逐行搬像素时行首那个滤波标记的位置（8 位一腿 + 16 位一腿各一条注入）。
+    ⑩ 逐行搬像素时行首那个滤波标记的位置。
   写侧（编）：
     ⑪ Stern-Brocot 走查的**方向**（该收下界/上界的比较）；
     ⑫ 误差 0 早退时 (num, den) 的落位；
@@ -79,10 +79,10 @@ INJECTIONS = [
      ['vp_2f_4x3.dly', 'vp_3f_2x2_plays2.dly', 'vp_1f_2x2.dly',
       'vp_3f_8x8_rgba.dly', 'vp_2f_3x2_gray.dly', 'vp_2f_2x2_denden0.dly',
       'vp_2f_2x2_round.dly', 'vp_2f_5x4_pil.dly',
-      'vp_2f_2x2_gray16.dly', 'vp_2f_4x3_rgb16.dly',
       'apng.rej.vp_rej_delayover',
       'vp_2f_4x3.rt.dly', 'vp_3f_2x2_plays2.rt.dly', 'vp_1f_2x2.rt.dly',
       'vp_3f_8x8_rgba.rt.dly', 'vp_2f_3x2_gray.rt.dly', 'vp_2f_5x4_pil.rt.dly',
+      'vp_2f_2x2_gray16.dly', 'vp_2f_4x3_rgb16.dly', 'vp_2f_2x2_rgba16.dly',
       'apng.enc.exact.1000', 'apng.enc.exact.100000', 'apng.enc.quant.16667',
       'apng.enc.quant.33333', 'apng.enc.quant.42857',
       'apng.enc.rational.700000000', 'apng.enc.quant.655345000',
@@ -149,34 +149,53 @@ INJECTIONS = [
      "    v.loop_count = (apng_get(meta, APNG_M_PLAYS) + 1) as U32",
      ['vp_2f_4x3.loop', 'vp_3f_2x2_plays2.loop', 'vp_1f_2x2.loop',
       'vp_3f_8x8_rgba.loop', 'vp_2f_3x2_gray.loop', 'vp_2f_2x2_denden0.loop',
-      'vp_2f_2x2_round.loop', 'vp_2f_5x4_pil.loop',
-      'vp_2f_2x2_gray16.loop', 'vp_2f_4x3_rgb16.loop', 'apng.enc.undecl.loop',
+      'vp_2f_2x2_round.loop', 'vp_2f_5x4_pil.loop', 'apng.enc.undecl.loop',
       'vp_2f_4x3.rt.loop', 'vp_3f_2x2_plays2.rt.loop', 'vp_1f_2x2.rt.loop',
       'vp_3f_8x8_rgba.rt.loop', 'vp_2f_3x2_gray.rt.loop',
-      'vp_2f_5x4_pil.rt.loop']),
+      'vp_2f_5x4_pil.rt.loop', 'vp_2f_2x2_gray16.loop', 'vp_2f_4x3_rgb16.loop',
+      'vp_2f_2x2_rgba16.loop']),
 
     # ⑩ 逐行搬像素时忘了跳过行首那个滤波标记：整帧左移一字节、行与行串位。
-    #    ★2026-10-31：位深 16 分派进来后，8 位那一腿的目标偏移写成 y*(cw*bpp)，
-    #    旧模式（y*cw*ch）已不命中（记成「模式未命中」而不是承重）。这里跟到**当行**：
-    #    只注入 8 位那一腿；16 位那一腿（`let src = ... + 1`）是同一规则的**另一份**拷贝，
-    #    本注入打不到它，见下面 ⑩b。
+    #     （模式文本按 2026-10-29 之后的源码：行步长写作 `y * (cw * bpp)`，
+    #     8-bit 与 16-bit 各一条分支 —— 基线刷新后这条一度**未命中**，
+    #     这正是 inject_base_sync 要防的「源码改了而注入没人管」。）
     ('emit_row_marker',
-     "        when depth == 8:\n"
-     "            hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1) + 1),",
-     "        when depth == 8:\n"
-     "            hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1)),",
+     "            hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1) + 1),\n"
+     "                   (cw * bpp) as U64)",
+     "            hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1)),\n"
+     "                   (cw * bpp) as U64)",
      ['vp_2f_4x3.px', 'vp_3f_2x2_plays2.px', 'vp_1f_2x2.px',
       'vp_3f_8x8_rgba.px', 'vp_2f_3x2_gray.px', 'vp_2f_2x2_denden0.px',
       'vp_2f_2x2_round.px', 'vp_2f_5x4_pil.px',
       'vp_2f_4x3.rt.px', 'vp_3f_2x2_plays2.rt.px', 'vp_1f_2x2.rt.px',
       'vp_3f_8x8_rgba.rt.px', 'vp_2f_3x2_gray.rt.px', 'vp_2f_5x4_pil.rt.px']),
 
-    # ⑩b 同一条规则在 16 位那一腿的**第二份拷贝**：搬样本时不跳过行首标记。
-    #     16 位档不进 rt()（用例只对 8 位夹具做往返），所以只有解档的 .px 会红。
-    ('emit_row_marker16',
+    # ⑩b 位深 16 的接受档：把 16 挡回头闸 ⇒ 两张 16-bit 片子整组判线一起红
+    #     （这一条是 2026-10-29 §276 那半落进金标后**才可能**写出来的：
+    #     在那之前 apng 的 16-bit 一路连夹具都没有，撤掉守卫无人看得见）。
+    ('depth16_rejected',
+     "    when depth != 8 && depth != 16:",
+     "    when depth != 8:",
+     ['vp_2f_2x2_gray16.', 'vp_2f_4x3_rgb16.', 'vp_2f_2x2_rgba16.']),
+
+    # ⑩c 16-bit 逐样本搬运时忘了跳过行首滤波标记（8-bit 那侧的同名注入是 ⑩）
+    ('emit16_row_marker',
      "            let src: Ptr = hub_ptr_add(raw, y * (cw * bpp + 1) + 1)",
      "            let src: Ptr = hub_ptr_add(raw, y * (cw * bpp + 1))",
-     ['vp_2f_2x2_gray16.px', 'vp_2f_4x3_rgb16.px']),
+     ['vp_2f_2x2_gray16.px', 'vp_2f_4x3_rgb16.px', 'vp_2f_2x2_rgba16.px']),
+
+    # ⑩d 16-bit 的行步长按**通道数**算而不是按字节数：样本数 ×2 那一半被吞掉，
+    #     第一行对、往下的行全串位（8-bit 下 bpp == ch，所以这条只对 16-bit 有效）
+    ('emit16_row_step_channels',
+     "            let dst: Ptr = hub_ptr_add(base, y * (cw * bpp))",
+     "            let dst: Ptr = hub_ptr_add(base, y * (cw * ch))",
+     ['vp_2f_2x2_gray16.px', 'vp_2f_4x3_rgb16.px', 'vp_2f_2x2_rgba16.px']),
+
+    # ⑩e 大端装配反了：PNG 是大端，写成 lo*256+hi 就是每个样本取倒数量级
+    ('emit16_endian_swap',
+     "                    hub_ptr_write_u16(hub_ptr_add(dx, cc * 2), ((hi * 256) + lo) as U16)",
+     "                    hub_ptr_write_u16(hub_ptr_add(dx, cc * 2), ((lo * 256) + hi) as U16)",
+     ['vp_2f_2x2_gray16.px', 'vp_2f_4x3_rgb16.px', 'vp_2f_2x2_rgba16.px']),
 
     # ⑪ 走查方向拧反：该收下界时收上界、该收上界时收下界 ⇒ 逼近的分数跑偏，
     #    连编出来的文件都读不回来 ⇒ 整组 rt 格与每个延时收据一起红。
@@ -270,9 +289,6 @@ def _restore():
             data = f.read()
         with open(SRC, 'wb') as f:
             f.write(data)
-        if open(SRC, 'rb').read() != data:
-            print('!! 还原失败：%s 字节与备份不一致，立刻停手' % SRC, flush=True)
-            os._exit(3)
         os.remove(BAK)
 
 
@@ -281,29 +297,10 @@ def _on_signal(signum, frame):
     sys.exit(130)
 
 
-def _read(path):
-    # 字节级读写：Windows 文本模式会把 '\n' 翻成 '\r\n'，而词法器不接受 '\r'，
-    # 那样注入后整份文件都成了语法错（实测 533 处），全被记成 [compile]。
-    with open(path, 'rb') as f:
-        return f.read().decode('utf-8')
-
-
-def _write_src(text):
-    with open(SRC, 'wb') as f:
-        f.write(text.encode('utf-8'))
-    # 写盘是**先截断再写**，中途出错就留半套。注入与还原都走这里，
-    # 所以这条读回比对同时兜住两件事：注入文本真的落到了盘上、还原真的回到了原样。
-    if _read(SRC) != text:
-        print('!! 写回失败：%s 与预期文本不一致，立刻停手' % SRC, flush=True)
-        raise SystemExit(3)
-
-
 def run_gate(timeout=240):
     try:
-        # ★WSL→Windows 互操作：bin/bshost 是 PE,绝对 WSL 路径（/mnt/e/...）会被
-        #   当成盘符根相对路径 ⇒ 读不到文件。配合 cwd=ROOT 传**仓库内相对路径**。
-        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'],
-                           cwd=ROOT, capture_output=True, timeout=timeout)
+        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
+                           capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'kill', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
@@ -316,16 +313,15 @@ def run_gate(timeout=240):
 def main():
     probe = '--probe' in sys.argv
     atexit.register(_restore)
-    for sig in filter(None, (signal.SIGINT, signal.SIGTERM,
-                             getattr(signal, 'SIGHUP', None))):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
             pass
-    if _read(SRC) != _read(BASE):
+    if open(SRC, encoding='utf-8').read() != open(BASE, encoding='utf-8').read():
         print('!! 基线不一致（源文件被改过而基件未同步）')
         return 2
-    if _read(GATE) != _read(GBASE):
+    if open(GATE, encoding='utf-8').read() != open(GBASE, encoding='utf-8').read():
         print('!! 门禁基件不一致')
         return 2
     st, red = run_gate()
@@ -335,7 +331,7 @@ def main():
         return 2
 
     ok = bad = nomatch = gaps = 0
-    cur = _read(SRC)
+    cur = open(SRC, encoding='utf-8').read()
     with open(BAK, 'wb') as f:
         f.write(cur.encode('utf-8'))
     try:
@@ -344,9 +340,9 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur.count(old)))
                 continue
-            _write_src(cur.replace(old, new, 1))
+            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
             st, red = run_gate()
-            _write_src(cur)
+            open(SRC, 'w', encoding='utf-8').write(cur)
             if st in ('compile', 'kill'):
                 nomatch += 1
                 print('  [%s] %-28s 红=%d' % (st, name, len(red)))
@@ -382,7 +378,7 @@ def main():
                 print('  [承重] %-28s 期望格红 %d 条（总红 %d）'
                       % (name, len(hit), len(red)))
     finally:
-        _write_src(cur)
+        open(SRC, 'w', encoding='utf-8').write(cur)
     if probe:
         return 0
     print('\n注入 %d 条：承重 %d，声明式缺口 %d，不承重 %d，未命中 %d'

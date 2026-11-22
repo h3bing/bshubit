@@ -1,0 +1,277 @@
+# ================================================================
+# @title: Arrow IPC Stream 编码器 — 单列定长/utf8 一期（模板法）
+# @layer: L4-domain/codec/data
+# @category: codec
+# @description: float64 / int64 / bool / utf8 单列（列名 "a" 一期）→ Arrow IPC
+#   Stream 字节流。实现法 = **pyarrow 真帧模板**：单列固定时 Schema 帧与 RecordBatch
+#   Message flatbuffer 是字节级固定形状（实测 pyarrow 产出，rows 变化只动若干长度
+#   槽），encode = 模板拷贝 + 长度槽打补丁 + body 排布 + EOS。通用 FlatBuffers
+#   builder（任意列名/多列/嵌套）不作一期 —— 模板法把 vtable dedup/union 复杂度
+#   全部消掉，可对拍性最好。
+#   帧形状沿用解码侧实测：[continuation=-1][metadata_size][Message fb][body]，末尾
+#   EOS = [ff ff ff ff][00 00 00 00]。
+#   补丁槽（实测，相对 rbfb 起点）：
+#     定长 f64/i64（rbfb 136B）：[32]=i64 值区字节数、[64]=i32 rows、[104]=i64 值区、
+#       [120]=i32 rows；body = rows*8 小端值（i64 位型按 int64 位）。
+#     bool（136B）：[32]=[104]=i64 bitmap 补齐 8 字节数、[64]=[120]=i32 rows；
+#       body = bitmap（LSB 首行）补齐 8。
+#     utf8（152B）：[32]=i64 body 总长、[64]=i32 rows、[104]=i64 offsets 长度
+#       （未补齐）、[112]=i64 data buffer offset（=opad）、[120]=i64 data 长度
+#       （未补齐）、[136]=i32 rows；body = offsets(rows+1 个 i32) 补齐 8
+#       + data 补齐 8。
+#   边界明拒：rows<=0、类型不支持（一期明拒）、out 装不下。
+# @related: core.bs, L4-domain/codec/data/arrow_stream.bs
+# @ai_keywords: arrow, ipc, encode, stream, 列式, 模板
+# @usage: arrow_stream_encode_f64(vals, rows, out, outcap) -> I32（>0 总长 / <0 错误）
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+const AENC_ERR_ARG = -401
+const AENC_ERR_MEM = -402
+const AENC_ERR_TYPE = -403
+
+# —— 模板 hex（pyarrow 真帧，32B/行）——
+const AENC_S_F64_A = "ffffffff700000001000000000000a000c000600050008000a00000000010400"
+const AENC_S_F64_B = "0c00000008000800000004000800000004000000010000001400000010001400"
+const AENC_S_F64_C = "0800060007000c00000010001000000000000103100000001800000004000000"
+const AENC_S_F64_D = "000000000100000061000600080006000600000000000200"
+
+const AENC_S_I64_A = "ffffffff780000001000000000000a000c000600050008000a00000000010400"
+const AENC_S_I64_B = "0c00000008000800000004000800000004000000010000001400000010001400"
+const AENC_S_I64_C = "0800060007000c00000010001000000000000102100000001c00000004000000"
+const AENC_S_I64_D = "00000000010000006100000008000c0008000700080000000000000140000000"
+
+const AENC_S_BOOL_A = "ffffffff700000001000000000000a000c000600050008000a00000000010400"
+const AENC_S_BOOL_B = "0c00000008000800000004000800000004000000010000001400000010001400"
+const AENC_S_BOOL_C = "0800060007000c00000010001000000000000106100000001800000004000000"
+const AENC_S_BOOL_D = "000000000100000061000000040004000400000000000000"
+
+const AENC_S_UTF8_A = "ffffffff700000001000000000000a000c000600050008000a00000000010400"
+const AENC_S_UTF8_B = "0c00000008000800000004000800000004000000010000001400000010001400"
+const AENC_S_UTF8_C = "0800060007000c00000010001000000000000105100000001800000004000000"
+const AENC_S_UTF8_D = "000000000100000061000000040004000400000000000000"
+
+# RecordBatch Message fb（无帧头）
+const AENC_R_FIX_A = "14000000000000000c0016000600050008000c000c0000000003040018000000"
+const AENC_R_FIX_B = "080000000000000000000a0018000c00040008000a0000003c00000010000000"
+const AENC_R_FIX_C = "0100000000000000000000000200000000000000000000000000000000000000"
+const AENC_R_FIX_D = "0000000000000000080000000000000000000000010000000100000000000000"
+const AENC_R_FIX_E = "0000000000000000"
+# bool 变体（[96]=01）
+const AENC_R_BOOL_C = "0100000000000000000000000200000000000000000000000000000000000000"
+const AENC_R_BOOL_D = "0000000000000000010000000000000000000000010000000100000000000000"
+# utf8 变体（152B）
+const AENC_R_U8_A = "14000000000000000c0016000600050008000c000c0000000003040018000000"
+const AENC_R_U8_B = "100000000000000000000a0018000c00040008000a0000004c00000010000000"
+const AENC_R_U8_C = "0100000000000000000000000300000000000000000000000000000000000000"
+const AENC_R_U8_D = "0000000000000000080000000000000008000000000000000100000000000000"
+const AENC_R_U8_E = "000000000100000001000000000000000000000000000000"
+
+fn aenc_hv(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    return c - 87
+
+# hex 常量 → dst 的第 hoff 字节起（hhex = 本段字节数）
+fn aenc_seg(dst: Ptr, hoff: I32, hexs: Ptr, hhex: I32):
+    let i: I32 = 0
+    loop:
+        when i >= hhex: break
+        let c1: I32 = (*(ptr_add(hexs, i * 2) as *U8) as I32)
+        let c2: I32 = (*(ptr_add(hexs, i * 2 + 1) as *U8) as I32)
+        ptr_write_u8(ptr_add(dst, hoff + i), ((aenc_hv(c1) * 16 + aenc_hv(c2)) & 0xff) as U8)
+        i = i + 1
+
+fn aenc_w32(out: Ptr, off: I32, val: I32):
+    ptr_write_u8(ptr_add(out, off), (val & 0xff) as U8)
+    ptr_write_u8(ptr_add(out, off + 1), ((val / 256) & 0xff) as U8)
+    ptr_write_u8(ptr_add(out, off + 2), ((val / 65536) & 0xff) as U8)
+    ptr_write_u8(ptr_add(out, off + 3), ((val / 16777216) & 0xff) as U8)
+
+fn aenc_w64(out: Ptr, off: I32, val: I64):
+    let x: I64 = val
+    let k: I32 = 0
+    loop:
+        when k >= 8: break
+        let digit: I64 = x - (x / 256) * 256
+        ptr_write_u8(ptr_add(out, off + k), (digit & 0xff) as U8)
+        x = x / 256
+        k = k + 1
+
+# f64 列（vals: rows 个 f64 小端已就绪的缓冲）
+fn aenc_frame(schema: Ptr, slen: I32, rbfb: Ptr, rlen: I32, body: Ptr, blen: I32, out: Ptr, outcap: I32) -> I32:
+    let total: I32 = slen + 8 + rlen + blen + 8   # slen 已含 8B 帧头
+    when outcap < total:
+        return AENC_ERR_MEM
+    let p: I32 = 0
+    # schema 帧（模板含帧头）
+    ptr_memcpy(ptr_add(out, p), schema, slen as U64)
+    p = p + slen
+    # rb 帧头：continuation -1, metadata_size=rlen
+    ptr_write_u8(ptr_add(out, p), 0xff)
+    ptr_write_u8(ptr_add(out, p + 1), 0xff)
+    ptr_write_u8(ptr_add(out, p + 2), 0xff)
+    ptr_write_u8(ptr_add(out, p + 3), 0xff)
+    aenc_w32(out, p + 4, rlen)
+    p = p + 8
+    ptr_memcpy(ptr_add(out, p), rbfb, rlen as U64)
+    p = p + rlen
+    ptr_memcpy(ptr_add(out, p), body, blen as U64)
+    p = p + blen
+    # EOS
+    ptr_write_u8(ptr_add(out, p), 0xff)
+    ptr_write_u8(ptr_add(out, p + 1), 0xff)
+    ptr_write_u8(ptr_add(out, p + 2), 0xff)
+    ptr_write_u8(ptr_add(out, p + 3), 0xff)
+    ptr_write_u8(ptr_add(out, p + 4), 0)
+    ptr_write_u8(ptr_add(out, p + 5), 0)
+    ptr_write_u8(ptr_add(out, p + 6), 0)
+    ptr_write_u8(ptr_add(out, p + 7), 0)
+    return total
+
+fn aenc_load_fix(out: Ptr, is_bool: I32):
+    aenc_seg(out, 0, AENC_R_FIX_A as Ptr, 32)
+    aenc_seg(out, 32, AENC_R_FIX_B as Ptr, 32)
+    when is_bool == 1:
+        aenc_seg(out, 64, AENC_R_BOOL_C as Ptr, 32)
+        aenc_seg(out, 96, AENC_R_BOOL_D as Ptr, 32)
+        aenc_seg(out, 128, AENC_R_FIX_E as Ptr, 8)
+    else:
+        aenc_seg(out, 64, AENC_R_FIX_C as Ptr, 32)
+        aenc_seg(out, 96, AENC_R_FIX_D as Ptr, 32)
+        aenc_seg(out, 128, AENC_R_FIX_E as Ptr, 8)
+
+# rows 个 f64（valbuf：小端位型），编码到 out
+fn arrow_stream_encode_fixed(valbuf: Ptr, rows: I32, kind: I32, out: Ptr, outcap: I32) -> I32:
+    when rows <= 0 || valbuf == 0 || out == 0:
+        return AENC_ERR_ARG
+    when kind != 0 && kind != 1:
+        return AENC_ERR_TYPE          # 0=f64, 1=i64
+    let blen: I32 = rows * 8
+    let schema: Ptr = ptr_calloc(1, 128 as U64)
+    let rbfb: Ptr = ptr_calloc(1, 152 as U64)
+    let body: Ptr = ptr_calloc(1, (blen + 8) as U64)
+    when schema == 0 || rbfb == 0 || body == 0:
+        return AENC_ERR_MEM
+    let slen: I32 = 0
+    when kind == 0:
+        slen = 120
+        aenc_seg(schema, 0, AENC_S_F64_A as Ptr, 32)
+        aenc_seg(schema, 32, AENC_S_F64_B as Ptr, 32)
+        aenc_seg(schema, 64, AENC_S_F64_C as Ptr, 32)
+        aenc_seg(schema, 96, AENC_S_F64_D as Ptr, 24)
+    else:
+        slen = 128
+        aenc_seg(schema, 0, AENC_S_I64_A as Ptr, 32)
+        aenc_seg(schema, 32, AENC_S_I64_B as Ptr, 32)
+        aenc_seg(schema, 64, AENC_S_I64_C as Ptr, 32)
+        aenc_seg(schema, 96, AENC_S_I64_D as Ptr, 32)
+    aenc_load_fix(rbfb, 0)
+    ptr_memcpy(body, valbuf, blen as U64)
+    aenc_w64(rbfb, 32, blen as I64)
+    aenc_w32(rbfb, 64, rows)
+    aenc_w64(rbfb, 104, blen as I64)
+    aenc_w32(rbfb, 120, rows)
+    let rc: I32 = aenc_frame(schema, slen, rbfb, 136, body, blen, out, outcap)
+    ptr_free(schema)
+    ptr_free(rbfb)
+    ptr_free(body)
+    return rc
+
+# rows 个 bool（vals: 非零为真），编码到 out
+fn arrow_stream_encode_bool(vals: Ptr, rows: I32, out: Ptr, outcap: I32) -> I32:
+    when rows <= 0 || vals == 0 || out == 0:
+        return AENC_ERR_ARG
+    let nbytes: I32 = ((rows + 7) / 8)
+    let bpad: I32 = ((nbytes + 7) / 8) * 8
+    let schema: Ptr = ptr_calloc(1, 128 as U64)
+    let rbfb: Ptr = ptr_calloc(1, 152 as U64)
+    let body: Ptr = ptr_calloc(1, (bpad + 8) as U64)
+    when schema == 0 || rbfb == 0 || body == 0:
+        return AENC_ERR_MEM
+    let slen: I32 = 120
+    aenc_seg(schema, 0, AENC_S_BOOL_A as Ptr, 32)
+    aenc_seg(schema, 32, AENC_S_BOOL_B as Ptr, 32)
+    aenc_seg(schema, 64, AENC_S_BOOL_C as Ptr, 32)
+    aenc_seg(schema, 96, AENC_S_BOOL_D as Ptr, 24)
+    aenc_load_fix(rbfb, 1)
+    # bitmap LSB 首行
+    let i: I32 = 0
+    loop:
+        when i >= rows: break
+        when (*(ptr_add(vals, i) as *U8) as I32) != 0:
+            let bit: I32 = i & 7
+            let byte: I32 = i / 8
+            let old: I32 = (*(ptr_add(body, byte) as *U8) as I32)
+            # 置位 bit：加 (2^bit)。BS 无移位 —— 查表
+            let pow: I32 = aenc_pow2(bit)
+            ptr_write_u8(ptr_add(body, byte), (old + pow) as U8)
+        i = i + 1
+    aenc_w64(rbfb, 32, bpad as I64)
+    aenc_w32(rbfb, 64, rows)
+    aenc_w64(rbfb, 104, bpad as I64)
+    aenc_w32(rbfb, 120, rows)
+    let rc: I32 = aenc_frame(schema, slen, rbfb, 136, body, bpad, out, outcap)
+    ptr_free(schema)
+    ptr_free(rbfb)
+    ptr_free(body)
+    return rc
+
+fn aenc_pow2(bit: I32) -> I32:
+    # 2^bit，bit 0..7（bitmap 组字节内）
+    when bit == 0:
+        return 1
+    when bit == 1:
+        return 2
+    when bit == 2:
+        return 4
+    when bit == 3:
+        return 8
+    when bit == 4:
+        return 16
+    when bit == 5:
+        return 32
+    when bit == 6:
+        return 64
+    return 128
+
+# rows 个 utf8（offs_prefix: rows+1 个 i32 小端字节前缀 [0..dlen]，databuf 连排数据），编码到 out
+# 注：BS 解释器对 *(p as *I32) 按 limb 大端语义解引用，故 offsets 由调用方以 aenc_w32（已验小端）预制。
+fn arrow_stream_encode_utf8(offs_prefix: Ptr, databuf: Ptr, dlen: I32, rows: I32, out: Ptr, outcap: I32) -> I32:
+    when rows <= 0 || offs_prefix == 0 || databuf == 0 || out == 0:
+        return AENC_ERR_ARG
+    let offs_bytes: I32 = (rows + 1) * 4
+    let opad: I32 = ((offs_bytes + 7) / 8) * 8
+    let dpad: I32 = ((dlen + 7) / 8) * 8
+    let blen: I32 = opad + dpad
+    let schema: Ptr = ptr_calloc(1, 128 as U64)
+    let rbfb: Ptr = ptr_calloc(1, 160 as U64)
+    let body: Ptr = ptr_calloc(1, (blen + 8) as U64)
+    when schema == 0 || rbfb == 0 || body == 0:
+        return AENC_ERR_MEM
+    let slen: I32 = 120
+    aenc_seg(schema, 0, AENC_S_UTF8_A as Ptr, 32)
+    aenc_seg(schema, 32, AENC_S_UTF8_B as Ptr, 32)
+    aenc_seg(schema, 64, AENC_S_UTF8_C as Ptr, 32)
+    aenc_seg(schema, 96, AENC_S_UTF8_D as Ptr, 24)
+    aenc_seg(rbfb, 0, AENC_R_U8_A as Ptr, 32)
+    aenc_seg(rbfb, 32, AENC_R_U8_B as Ptr, 32)
+    aenc_seg(rbfb, 64, AENC_R_U8_C as Ptr, 32)
+    aenc_seg(rbfb, 96, AENC_R_U8_D as Ptr, 32)
+    aenc_seg(rbfb, 128, AENC_R_U8_E as Ptr, 24)
+    # offsets：调用方预制小端 i32 前缀，整块拷贝
+    ptr_memcpy(body, offs_prefix, ((rows + 1) * 4) as U64)
+    ptr_memcpy(ptr_add(body, opad), databuf, dlen as U64)
+    aenc_w64(rbfb, 32, blen as I64)
+    aenc_w32(rbfb, 64, rows)
+    aenc_w64(rbfb, 104, offs_bytes as I64)   # offsets buffer length（未补齐）
+    aenc_w64(rbfb, 112, opad as I64)         # data buffer offset（补齐后的 body 内偏移）
+    aenc_w64(rbfb, 120, dlen as I64)         # data buffer length（未补齐）
+    aenc_w32(rbfb, 136, rows)
+    let rc: I32 = aenc_frame(schema, slen, rbfb, 152, body, blen, out, outcap)
+    ptr_free(schema)
+    ptr_free(rbfb)
+    ptr_free(body)
+    return rc

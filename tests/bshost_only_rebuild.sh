@@ -17,16 +17,25 @@ W=$(mktemp -d /tmp/bsonly.XXXXXX); trap 'rm -rf "$W"' EXIT
 if [ ! -x bin/bshost ]; then echo "FAIL: bin/bshost 不存在"; exit 1; fi
 
 ok=0; bad=0
+# T-TOOL-BINTRACE：每件一条**稳定判线** `bor.<name> ok|fail`（金标按件名对齐，
+# 漂移精确红到件名，不再靠 ok=6/7 这种会把「换了一件漂」和「多漂一件」
+# 混成同一读数的计数）。od diff 只给人看，不进判线。
 rebuild() {  # 交付物名 源文件
     local name="$1" src="$2"
     if ! bin/bshost --root "$R" "$src" -o "$W/$name" >/dev/null 2>&1; then
-        echo "FAIL $name: bshost 重建失败"; bad=$((bad+1)); return
+        echo "FAIL $name: bshost 重建失败"; bad=$((bad+1)); echo "bor.$name fail"; return
+    fi
+    # 「交付件不在」与「交付件不一致」是两件事：前者是没构建，后者才是缺陷。
+    # 旧写法在文件缺失时拿 od 去读空文件，报出来的是 20 行 diff，读者得自己猜。
+    if [ ! -f "bin/$name" ]; then
+        echo "FAIL $name: bin/$name 不存在 —— 这是「没构建」不是「不一致」（先 make）"
+        bad=$((bad+1)); echo "bor.$name fail"; return
     fi
     if cmp -s "$W/$name" "bin/$name"; then
-        echo "OK   $name ← $src （与 bin/ 交付件逐字节一致）"; ok=$((ok+1))
+        echo "OK   $name ← $src （与 bin/ 交付件逐字节一致）"; ok=$((ok+1)); echo "bor.$name ok"
     else
         echo "FAIL $name: 与 bin/ 交付件不一致"; diff <(od -c "$W/$name"|head -20) <(od -c "bin/$name"|head -20)|head -6
-        bad=$((bad+1))
+        bad=$((bad+1)); echo "bor.$name fail"
     fi
 }
 
@@ -41,23 +50,24 @@ rebuild bsclientgui L6-app/gui/bs_client.bs
 echo "[3] 二级自举: bshost 重建 bshost, 再重建一次 → 定点稳定"
 "$W/bshost" --root "$R" L6-app/compiler/bs_host.bs -o "$W/bshost.b" >/dev/null 2>&1
 if cmp -s "$W/bshost" "$W/bshost.b"; then
-    echo "OK   定点: 重建的 bshost 再构建产出相同二进制"; ok=$((ok+1))
+    echo "OK   定点: 重建的 bshost 再构建产出相同二进制"; ok=$((ok+1)); echo "bor.fixedpoint ok"
 else
-    echo "FAIL 定点: 二次重建不一致"; bad=$((bad+1))
+    echo "FAIL 定点: 二次重建不一致"; bad=$((bad+1)); echo "bor.fixedpoint fail"
 fi
 
 echo "[4] 运行时链验证: 重建产物能编译并运行程序（内部 libtcc, 无外部编译器）"
 printf 'import "core.bs"\nfn main() -> I32:\n    hub_print("rebuild-ok" as Ptr)\n    return 0\n' > "$W/prog.bs"
 "$W/bshost" --root "$R" "$W/prog.bs" -o "$W/prog" >/dev/null 2>&1 && "$W/prog" > "$W/prog.out" 2>&1
 if [ "$?" -eq 0 ] && grep -q rebuild-ok "$W/prog.out" 2>/dev/null; then
-    echo "OK   重建产物可编译可运行"; ok=$((ok+1))
+    echo "OK   重建产物可编译可运行"; ok=$((ok+1)); echo "bor.runlink ok"
 else
-    echo "FAIL 重建产物运行异常: $(head -3 "$W/prog.out" 2>/dev/null)"; bad=$((bad+1))
+    echo "FAIL 重建产物运行异常: $(head -3 "$W/prog.out" 2>/dev/null)"; bad=$((bad+1)); echo "bor.runlink fail"
 fi
 "$W/bshost" --root "$R" --jit --string 'fn main() -> I32:
     return 5' >/dev/null 2>&1
-if [ "$?" -eq 5 ]; then echo "OK   重建产物 jit 退出码透传"; ok=$((ok+1)); else echo "FAIL jit"; bad=$((bad+1)); fi
+if [ "$?" -eq 5 ]; then echo "OK   重建产物 jit 退出码透传"; ok=$((ok+1)); echo "bor.jit ok"; else echo "FAIL jit"; bad=$((bad+1)); echo "bor.jit fail"; fi
 
 echo "============================="
 echo "bshost-only 重建: ok=$ok fail=$bad"
+echo "bor ok=$ok fail=$bad"
 [ "$bad" -eq 0 ]

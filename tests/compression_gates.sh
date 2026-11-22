@@ -56,7 +56,7 @@ ALL_CASES=(
   "deflate_roundtrip:裸 deflate + zlib 容器**双向**（多块/码长表越界证人/编码侧 F 段/注入）"
   "gzip_roundtrip:gzip 容器（多成员、CRC、损坏必报错）"
   "zip_roundtrip:ZIP 容器（encode→parse 闭环 + 外部裁判 zipfile）"
-  "lz4_bzip2_roundtrip:LZ4 帧 + bzip2 容器（多帧/多流/头校验）"
+  "lz4_bzip2_roundtrip:LZ4 帧 + 裸块 255 扩展链逐字节判界（F 段）+ bzip2 容器（多帧/多流/头校验）"
   "bzip2_roundtrip:bzip2 编解码闭环（★最慢一道，约 122~124s）"
 )
 

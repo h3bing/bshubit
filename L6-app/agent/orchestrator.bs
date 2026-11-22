@@ -52,6 +52,15 @@ const ORCH_ERR_EMPTY = -74   # 既无内容也无工具调用（端点行为异�
 const ORCH_ERR_ROW   = -75   # 载体分配失败
 const ORCH_ERR_CANCEL = -76  # 本轮被取消：与「额度花光」是两回事，见 §三之二
 
+# T14 失败档位（累计失败点，落 OrchCfg.fail_kinds 堆块；读取口见 orch_fail_stats）
+const ORCH_FAIL_TRUNC  = 0   # 被 max_tokens 切断（ORCH_ERR_TRUNC）
+const ORCH_FAIL_EMPTY  = 1   # HTTP 成了但内容与 tool_calls 都为空（ORCH_ERR_EMPTY）
+const ORCH_FAIL_LLM    = 2   # 收发层失败（LLM_ERR_* 统管）
+const ORCH_FAIL_GATE   = 3   # 收尾门失败（ORCH_ERR_GATE）
+const ORCH_FAIL_CANCEL = 4   # 本轮被取消（ORCH_ERR_CANCEL）
+const ORCH_FAIL_TOOL   = 5   # 工具调用未执行（guard 判非 OK）
+const ORCH_FAIL_KINDS  = 6   # fail_kinds 堆块的档位数
+
 # 正数按库惯例 = 「跳过/继续」：收尾门提醒过了，本轮不算失败也不收工
 const ORCH_AGAIN = 1
 # 单轮的第三种结局必须与「继续」区分开：0 同时表示「跑完工具接着来」和
@@ -66,6 +75,11 @@ const GOAL_READ: U8 = 2      # 只读类：分析、审查、答疑
 const ORCH_GATE_RETRY = 2    # 收尾门最多提醒两次，第三次仍不改口即判失败
 const ORCH_PLAN_RETRY = 2    # 计划校验最多退回两次：第一次给 re-plan 的机会，第二次降级
 const ORCH_HEAD_MAX   = 120  # 回灌给模型的原文摘要上限（字节）
+# T9：单条工具结果入日志的软上限。超了保留头尾，中间写明省略了多少字节 ——
+# 既不把关键结论（头）和报错尾部（尾）丢掉，也不让一条 1MB 的 grep 淹没整轮上下文。
+const ORCH_LOG_BODY_MAX  = 6000
+const ORCH_LOG_BODY_HEAD = 4200
+const ORCH_LOG_BODY_TAIL = 1500
 
 # 一次外循环的注入面（载体视图，无头部；字段全显式偏移）
 view OrchCfg:
@@ -90,8 +104,20 @@ view OrchCfg:
     plan_left:   I32 @ 96    # 轮末快照：申报的树里还剩几项没落地（没申报即 0）
     fill_uctx: Ptr @ 104     # fill 的第二参：回调自己的用户上下文（借用，谁挂的钩子谁负责它活过本 cfg）
     err_msg:   Ptr @ 112     # 最后一次收发失败的诊断文本（Tier-2，本 cfg 所有；见 §二之二）
+    last_name: Ptr @ 120     # 最近一次可比较工具名（Tier-2 副本，用于跨轮重复探查检测）
+    last_key:  Ptr @ 128     # 最近一次可比较关键参数（Tier-2 副本）
+    last_streak: I32 @ 136   # 连续重复次数
+    stall_warned: I32 @ 140  # 重复探查告警是否已注入过一次用户提示
+    turns_no_progress: I32 @ 144  # 连续无实质进展的轮数（T5/T6）
+    np_warned: I32 @ 148          # 无进展告警是否已注入
+    turn_progress: I32 @ 152      # 本轮是否出现进展（写/编译成功等）
+    fail_kinds: Ptr @ 160        # T14：6 种失败档位的累计次数堆块（见下方常量，读取口见 orch_fail_stats）
+    fail_hinted: I32 @ 168       # T14：跨批次「换词/换目录」提示是否已注入
+    route_reads: I32 @ 172       # T13：累计只读调用数（read/grep 白名单）
+    route_writes: I32 @ 176      # T13：累计非只读（变更/执行）调用数
+    route_batches: I32 @ 180     # T13：累计只读批次数（连续只读算一批）
 
-const ORCH_CFG_SIZE = 120
+const ORCH_CFG_SIZE = 184
 
 # ----------------------------------------------------------------
 # 一、配置载体
@@ -112,18 +138,87 @@ fn orch_cfg_new(ctx: Ptr, log: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr, g
         fill: 0, fill_uctx: 0 as Ptr, goal: goal, max_tokens: 0, temperature_centi: 0,
         gate_used: 0, turns: 0, writes: 0, open_writes: 0, compiles_ok: 0, tool_calls: 0,
         plan_rejects: 0, plan_degraded: 0, plan_passed: -1, plan_left: 0,
-        err_msg: 0 as Ptr
+        err_msg: 0 as Ptr, last_name: 0 as Ptr, last_key: 0 as Ptr, last_streak: 0, stall_warned: 0,
+        turns_no_progress: 0, np_warned: 0, turn_progress: 0,
+        fail_kinds: tool_heap_zero(ORCH_FAIL_KINDS * 4), fail_hinted: 0,
+        route_reads: 0, route_writes: 0, route_batches: 0
     }
     return p
 
 fn orch_cfg_free(cfg: Ptr):
     when cfg == 0:
         return
-    # 诊断副本是 Tier-2（tool_heap_dup_text 造的），跟 cfg 同生共死：漏这一句就是一块
-    # 够不着的孤儿，而这一块的存活期正好跨过一次失败轮 —— 最容易漏清的那一类
+    # 诊断副本与重复探查跟踪串都是 Tier-2，跟 cfg 同生共死
     let v: OrchCfg = *(cfg as *OrchCfg)
     tool_heap_free(v.err_msg)
+    tool_heap_free(v.last_name)
+    tool_heap_free(v.last_key)
+    when v.fail_kinds != 0:
+        tool_heap_free(v.fail_kinds)
     tool_heap_free(cfg)
+
+# ----------------------------------------------------------------
+# T14：结构化失败归因 —— 累计失败点与跨批次换词换目录提示
+# ----------------------------------------------------------------
+
+# 失败点累加（单一落点函数，类型/范围守卫在一处）
+fn orch_fail_add(cfg: Ptr, kind: I32):
+    when cfg == 0 || kind < 0 || kind >= ORCH_FAIL_KINDS:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    when v.fail_kinds == 0:
+        return
+    ptr_write_i32(ptr_add(v.fail_kinds, kind * 4), ptr_read_i32(ptr_add(v.fail_kinds, kind * 4)) + 1)
+    return
+
+# 累计失败总点数（读取口配套计算）
+fn orch_fail_total(cfg: Ptr) -> I32:
+    when cfg == 0:
+        return 0
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    when v.fail_kinds == 0:
+        return 0
+    let total: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= ORCH_FAIL_KINDS:
+            break
+        total = total + ptr_read_i32(ptr_add(v.fail_kinds, i * 4))
+        i = i + 1
+    return total
+
+# 读取口：把 6 种失败档位的累计拷走给调用方。out 必须分配 ≥ 24 字节
+# （6 × I32）；分配不下时什么都不做，空值也什么都不做 —— 不编造 0。
+fn orch_fail_stats(cfg: Ptr, out: Ptr):
+    when cfg == 0 || out == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    let i: I32 = 0
+    loop:
+        when i >= ORCH_FAIL_KINDS:
+            break
+        when v.fail_kinds == 0:
+            ptr_write_i32(ptr_add(out, i * 4), 0)
+        else:
+            ptr_write_i32(ptr_add(out, i * 4), ptr_read_i32(ptr_add(v.fail_kinds, i * 4)))
+        i = i + 1
+    return
+
+# 跨批次读取注入：累计失败 ≥ 2 后注入一次「换词/换目录」提示，不动结构化统计本体
+fn orch_fail_hint(cfg: Ptr, log: Ptr):
+    when cfg == 0 || log == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    when v.fail_hinted != 0:
+        return
+    when orch_fail_total(cfg) < 2:
+        return
+    let vw: OrchCfg = *(cfg as *OrchCfg)
+    vw.fail_hinted = 1
+    *(cfg as *OrchCfg) = vw
+    msg_log_push(log, MSG_ROLE_USER,
+                 "提示：近期失败累计 ≥ 2（结构化统计：LLM/TRUNC/EMPTY/GATE/CANCEL/TOOL 各计数）。连续重试前先换一种表述与路径（换词/换目录/换文件），再落盘验证；别盯着同一个失败点空转。" as Ptr,
+                 0 as Ptr)
     return
 
 # 最后一次收发失败的诊断文本。回 0 有两种来路（这一轮没失败过 / 失败时行层本来就没话
@@ -227,12 +322,27 @@ fn orch_run(cfg: Ptr) -> I32:
     # 日志就断在模型上一轮的半截话上 —— 下一轮（或重启后读盘）看到的是一份没有结局的
     # 对话，那比一句难听的收尾更坏。取消不走这里：那是人按的，工具回执已经说了实况。
     when st == BUDGET_ERR_EXHAUST || st == BUDGET_ERR_WALL:
-        orch_budget_say(chk.ctx, chk.log)
+        orch_budget_say(cfg, chk.ctx, chk.log)
     # 同一处病的另一格：这一轮没拿到可用回答。行层把话说到了字（"上游返回 HTTP 503：…"），
     # 编排层以前只带走一个码，那句诊断随 resp 一起被 free —— 见 §二之二。该档现已含
     # -73/-74 两种由编排层自己判出的形状（话被切半、200 但全空）
     when orch_no_answer(st):
-        orch_no_answer_say(chk.log, st, (*(cfg as *OrchCfg)).err_msg, chk.max_tokens)
+        orch_no_answer_say(cfg, chk.log, st, (*(cfg as *OrchCfg)).err_msg, chk.max_tokens)
+    # 其它非 LLM 终止态也补可读诊断，便于宿主透传（T3）
+    when st == ORCH_ERR_GATE:
+        let gp: Ptr = tool_ctx_plan(chk.ctx)
+        let gleft: I32 = tree_plan_left(gp)
+        let gtxt: Ptr = hub_format("收尾门未通过（%d）：改动未完成验证或计划未落地（剩余 %d 项）。请先完成写入/编译/验证后再结束，或用 plan 重报可执行计划。" as Ptr, st, gleft) as Ptr
+        orch_set_err_msg(cfg, gtxt)
+    else:
+        when st == ORCH_ERR_CANCEL:
+            orch_set_err_msg(cfg, "本轮已取消：收到取消请求后停止执行；已完成与未完成内容以日志为准，可按需重试。" as Ptr)
+        else:
+            when st == ORCH_ERR_ARG:
+                orch_set_err_msg(cfg, "编排参数或运行环境不完整（配置/模型/端点/上下文缺失），请检查 session 与 LLM 配置。" as Ptr)
+            else:
+                when st == ORCH_ERR_ROW:
+                    orch_set_err_msg(cfg, "内部资源分配失败（内存/载体不足），可缩短上下文或稍后重试。" as Ptr)
     # 树的结论只能在树还活着的时候取：`tree_plan_clear` 之后一切都来不及了（判断 5：
     # 本层不落盘，跨进程恢复靠重新规划）。所以快照排在回收前面 —— 反过来的话宿主
     # 永远读到「没申报」，而基准要看恰恰是这一个数
@@ -259,7 +369,7 @@ fn orch_plan_snapshot(cfg: Ptr):
 # 超额那一格故意写成 3/2 而不是 2/2，「超出多少」本身就是模型和宿主需要知道的事实。
 # 没挂预算（b==0）就一个字都不写：那种 ctx 没人判过额度，出现额度码说明上面出了缺陷，
 # 造一句假话比留空更难查。
-fn orch_budget_say(ctx: Ptr, log: Ptr) -> Void:
+fn orch_budget_say(cfg: Ptr, ctx: Ptr, log: Ptr) -> Void:
     let cx: ToolCtx = *(ctx as *ToolCtx)
     when cx.budget == 0 || log == 0:
         return
@@ -270,6 +380,7 @@ fn orch_budget_say(ctx: Ptr, log: Ptr) -> Void:
                                lv.compiles_used, lv.max_compiles, lv.tool_calls_used,
                                lv.max_tool_calls, lv.tokens_used, lv.tokens_cap) as Ptr
     msg_log_push(log, MSG_ROLE_USER, text, 0 as Ptr)
+    orch_set_err_msg(cfg, text)
     return
 
 # ----------------------------------------------------------------
@@ -305,24 +416,37 @@ fn orch_cut_text(cap: I32) -> Ptr:
         return hub_format("回答在 max_tokens=%d 处被切断（finish_reason=length），末尾那句可能没说出口" as Ptr, cap) as Ptr
     return "回答在端点自己的输出上限处被切断（这一发请求没带 max_tokens），末尾那句可能没说出口" as Ptr
 
-fn orch_no_answer_say(log: Ptr, code: I32, msg: Ptr, cap: I32) -> Void:
+fn orch_set_err_msg(cfg: Ptr, msg: Ptr):
+    when cfg == 0 || msg == 0:
+        return
+    let cur: OrchCfg = *(cfg as *OrchCfg)
+    tool_heap_free(cur.err_msg)
+    cur.err_msg = tool_heap_dup_text(msg)
+    *(cfg as *OrchCfg) = cur
+    return
+
+fn orch_no_answer_say(cfg: Ptr, log: Ptr, code: I32, msg: Ptr, cap: I32) -> Void:
     when log == 0:
         return
     let text: Ptr = 0 as Ptr
     # 行层的原话优先：那是最具体的一笔（"上游返回 HTTP 503：…"），编排层不替它改写
     when msg != 0 && hub_strlen(msg) > 0:
         text = hub_format("端点这一轮没有可用回答（%d）：%s。这一格是收发层断的，不是你干得不好 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code, msg)
+        msg_log_push(log, MSG_ROLE_USER, text, 0 as Ptr)
+        # orch_ask 已把原始诊断存入 cfg.err_msg；保留原文供宿主/测试读取，日志中使用带建议的完整说明
+        return
+    # -51..-55 里空诊断的那一档：请求发出去了、响应没成形，行层本来就没话可说。
+    # 这里既不留空串，也不替它编一句「连接失败」—— 码才是那件确定发生了的事
+    when code == ORCH_ERR_TRUNC:
+        text = hub_format("端点这一轮没有可用回答（%d）：%s。话没说完不算说完 —— 请把要交付的内容拆成更短的几轮，或直接落盘；本轮到此为止。" as Ptr, code, orch_cut_text(cap))
     else:
-        # -51..-55 里空诊断的那一档：请求发出去了、响应没成形，行层本来就没话可说。
-        # 这里既不留空串，也不替它编一句「连接失败」—— 码才是那件确定发生了的事
-        when code == ORCH_ERR_TRUNC:
-            text = hub_format("端点这一轮没有可用回答（%d）：%s。话没说完不算说完 —— 请把要交付的内容拆成更短的几轮，或直接落盘；本轮到此为止。" as Ptr, code, orch_cut_text(cap))
+        when code == ORCH_ERR_EMPTY:
+            text = hub_format("端点这一轮没有可用回答（%d）：HTTP 成了，但 content 与 tool_calls 都是空的 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code)
         else:
-            when code == ORCH_ERR_EMPTY:
-                text = hub_format("端点这一轮没有可用回答（%d）：HTTP 成了，但 content 与 tool_calls 都是空的 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code)
-            else:
-                text = hub_format("端点这一轮没有可用回答（%d）：行层没给出诊断。这一格是收发层断的，不是你干得不好 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code)
+            text = hub_format("端点这一轮没有可用回答（%d）：行层没给出诊断。这一格是收发层断的，不是你干得不好 —— 请把已经做完与没做完的分别说清楚，不许当成已完成。" as Ptr, code)
     msg_log_push(log, MSG_ROLE_USER, text, 0 as Ptr)
+    # TRUNC/EMPTY 为编排层自身判定且无行层原话，保留 err_msg==0 的既有契约（测试/调用方据此区分来源）。
+    # 宿主侧可按 code 补出可读提示。
     return
 
 fn orch_loop(cfg: Ptr) -> I32:
@@ -332,6 +456,7 @@ fn orch_loop(cfg: Ptr) -> I32:
         # 取消排在额度前面：作废的一轮不该再花一次 turn 记账，否则预算读数会把
         # 「被人掐了」和「自己跑光」混成同一本账
         when orch_cancelled(cfg) != 0:
+            orch_fail_add(cfg, ORCH_FAIL_CANCEL)
             return ORCH_ERR_CANCEL
         # 回合额度：一次请求一步。守卫只记工具次数，轮次在这里记
         when cx.budget != 0:
@@ -345,12 +470,54 @@ fn orch_loop(cfg: Ptr) -> I32:
                 return trc
         let v: OrchCfg = *(cfg as *OrchCfg)
         v.turns = v.turns + 1
+        v.turn_progress = 0
+        # 跨批次失败注入（T14）：累计失败 ≥ 2 后给模型一句换词/换目录的提示
+        when v.fail_kinds != 0:
+            orch_fail_hint(cfg, v.log)
+        # 轮次预算接近上限时提醒收敛，减少无效探索导致的 -21（T5/T6）
+        when cx.budget != 0:
+            let lv: LoopBudget = *(cx.budget as *LoopBudget)
+            let left_turns: I32 = lv.max_turns - v.turns
+            when lv.max_turns > 4 && left_turns == 3:
+                msg_log_push(v.log, MSG_ROLE_USER,
+                             "提示：本轮剩余可用回合不多。请停止重复探索，优先完成当前关键步骤并给出明确结论/结果；若无法全部完成，请说明已完成与待完成项。" as Ptr,
+                             0 as Ptr)
+        let plan_left_before: I32 = -1
+        let plan_pass_before: I32 = -1
+        let tp: Ptr = tool_ctx_plan(v.ctx)
+        when tp != 0:
+            plan_left_before = tree_plan_left(tp)
+            plan_pass_before = tree_plan_passed(tp)
         when v.fill != 0:
             # 链、钩子的上下文、本轮的 ctx 一起交出去：任务树那一段从此有了一条
             # 不经过进程级状态的来路（P7-5c 拆掉的就是那一份）
             v.fill(v.log, v.fill_uctx, v.ctx)
         *(cfg as *OrchCfg) = v
         let rc: I32 = orch_ask(cfg, cx)
+        # 被取消的一轮是作废的：既不记「无进展」也不推收敛提醒。
+        # 给作废的轮次推提醒，就是让下一轮开头多读一句没人说的话（同收尾门的口径）。
+        when rc != ORCH_ERR_CANCEL:
+            # 按轮更新“无实质进展”计数（T5/T6）：本轮若有写/编译、任务树推进等进展则清零
+            let vr: OrchCfg = *(cfg as *OrchCfg)
+            let tp2: Ptr = tool_ctx_plan(vr.ctx)
+            when tp2 != 0:
+                let left_after: I32 = tree_plan_left(tp2)
+                let pass_after: I32 = tree_plan_passed(tp2)
+                when plan_left_before >= 0 && left_after < plan_left_before:
+                    vr.turn_progress = 1
+                when pass_after == 1 && plan_pass_before != 1:
+                    vr.turn_progress = 1
+            when vr.turn_progress != 0:
+                vr.turns_no_progress = 0
+                vr.np_warned = 0
+            else:
+                vr.turns_no_progress = vr.turns_no_progress + 1
+                when vr.turns_no_progress >= 2 && vr.np_warned == 0:
+                    vr.np_warned = 1
+                    msg_log_push(vr.log, MSG_ROLE_USER,
+                                 "提示：连续多轮未观察到实质进展（如成功写入/编译、计划项推进、grep/验证等成功探查）。请收敛探索范围，明确当前阻塞点，优先执行最小可验证步骤或给出阶段性结论。" as Ptr,
+                                 0 as Ptr)
+            *(cfg as *OrchCfg) = vr
         # 收口与继续是两个不同的返回值：都回 0 的话这条 loop 永远出不去
         when rc == ORCH_DONE:
             return TOOL_ERR_OK
@@ -370,9 +537,12 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
     let resp: Ptr = llm_chat(req)
     llm_request_free(req)
     when resp == 0:
+        orch_fail_add(cfg, ORCH_FAIL_LLM)
         return LLM_ERR_PARSE
     let err: I32 = llm_response_err(resp)
     when err != 0:
+        # 失败点累计（T14）：LLM_ERR_*（-51..-58）共用 ORCH_FAIL_LLM 档，连正常码也都算
+        orch_fail_add(cfg, ORCH_FAIL_LLM)
         # 诊断必须在 free 之前抄走：resp 一没，那句"上游返回 HTTP 503"就再没人能读到。
         # 一份 cfg 至多一条：失败即终止本轮（orch_loop 拿到非 0 就 return），所以这里不是
         # "在多条里挑最后一条"，而是把唯一一条搬出 resp 的寿命。赋值前 free 旧值守的是
@@ -420,14 +590,16 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
     # 由参数解析与守卫逐条判，本轮继续）。界线写在位置上而不是再加一个 `calls == 0`：
     # 走到这一行本来就没有工具调用，多写一遍就是两个答案（§62）
     when fin == FIN_LENGTH:
+        orch_fail_add(cfg, ORCH_FAIL_TRUNC)
         return ORCH_ERR_TRUNC
     # 没有工具调用 = 模型想收口。改动类目标在此过门
-    let gate: I32 = orch_closing_gate(cfg)
+    let gate: I32 = orch_closing_gate(cfg, fin)
     when gate == ORCH_AGAIN:
         return TOOL_ERR_OK
     when gate != TOOL_ERR_OK:
         return gate
     when content == 0 && raw == 0:
+        orch_fail_add(cfg, ORCH_FAIL_EMPTY)
         return ORCH_ERR_EMPTY
     return ORCH_DONE
 
@@ -437,13 +609,26 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
 # 所以它只约束自己许过愿的轮次。提醒仍以 user 角色入日志；两次不改口即判失败，不静默放行。
 # 只读目标（GOAL_READ）仍然整体豁免这道门：它的正确交付物就是文本，
 # 给审查类任务加落盘门会把需求 12 堵死（判断 2）。
-fn orch_closing_gate(cfg: Ptr) -> I32:
+fn orch_closing_gate(cfg: Ptr, fin: U8) -> I32:
     let v: OrchCfg = *(cfg as *OrchCfg)
     when v.goal != GOAL_EDIT:
         return TOOL_ERR_OK
+    # §331（T-TOOL-AGENT-GOAL，want 出路①）：**纯文本交付**不再被 edit 的
+    # 落盘门推着反复调工具 —— 本轮一次工具都没调（tool_calls==0）、回答以
+    # finish=stop 正常说完（不是 length 切半也不是 tool 转工具），交付物就是
+    # 文本本身，按 read 的口径收口。模型调过工具却没写文件（tool_calls>0 且
+    # writes==0）**不适用**：那是「说过要干活却撂下」，仍走原来的提醒。
+    when v.writes == 0 && v.tool_calls == 0 && fin == FIN_STOP:
+        # §338 回归修正：申报了计划（槽里有树）的轮次仍按「说了要干活却撂下」
+        # 处理 —— 放行判据只豁免**没有许过愿**的纯文本轮；否则 agent_cancel
+        # E 组的对照证据（GOAL_EDIT+计划未跑 ⇒ 门拦）被架空。
+        when tree_plan_left(tool_ctx_plan(v.ctx)) == 0:
+            return TOOL_ERR_OK
     let left: I32 = tree_plan_left(tool_ctx_plan(v.ctx))
     when v.gate_used >= ORCH_GATE_RETRY:
         when v.open_writes > 0 || v.writes == 0 || left > 0:
+            # GATE 档累计：失败结构化落点
+            orch_fail_add(cfg, ORCH_FAIL_GATE)
             return ORCH_ERR_GATE
         return TOOL_ERR_OK
     when v.open_writes > 0:
@@ -474,9 +659,167 @@ fn orch_closing_gate(cfg: Ptr) -> I32:
 # 回填，次序与模型给出的 tool_calls 一致（多模型要求这一顺序，乱码也比乱序好修）
 # ----------------------------------------------------------------
 
+# 是否包含子串：返回 1 包含 / 0 不包含。沿用「复用既有机制」原则：重复使用
+# `hub_strcmp` + `hub_strlen` 的原始字节比对，不引入新底座 API；仅用于成功
+# 工具的进展嗅探（含一种「常见运维/验证命令签名」），宽松判定可以接受误判 ——
+# 误判的方向是“多计为进展”，比误漏报（连续无进展）的误判成本低
+fn orch_substr_contains(haystack: Ptr, needle: Ptr) -> I32:
+    when haystack == 0 || needle == 0:
+        return 0
+    let hlen: I32 = hub_strlen(haystack)
+    let nlen: I32 = hub_strlen(needle)
+    when nlen == 0 || hlen < nlen:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i + nlen > hlen:
+            break
+        let seg: Ptr = ptr_add(haystack, i)
+        # `hub_strcmp` 要求段末可读；段等于 needle 时先判段内字节逐一相等再返回 1，
+        # 否则宁可走 `hub_str_eq` 普通比对（也允许段内有空串情形），都不会误报
+        when hub_str_eq(seg, needle) == true:
+            return 1
+        # 汉字等多字节场景用“开头字节 + 长度”做快速过滤，再逐字节比
+        when ptr_read_u8(seg) == ptr_read_u8(needle):
+            let j: I32 = 1
+            loop:
+                when j >= nlen:
+                    break
+                when ptr_read_u8(ptr_add(seg, j)) != ptr_read_u8(ptr_add(needle, j)):
+                    break
+                j = j + 1
+            when j >= nlen:
+                return 1
+        i = i + 1
+    return 0
+
+fn orch_repeat_key(name: Ptr, args: Ptr) -> Ptr:
+    when name == 0 || args == 0:
+        return 0 as Ptr
+    when hub_str_eq(name, "read" as Ptr) == true || hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true:
+        return tool_args_get(args, TOOL_KEY_PATH as Ptr)
+    when hub_str_eq(name, "bash" as Ptr) == true:
+        return tool_args_get(args, TOOL_KEY_COMMAND as Ptr)
+    when hub_str_eq(name, "api_lookup" as Ptr) == true:
+        return tool_args_get(args, "query" as Ptr)
+    when hub_str_eq(name, "api_detail" as Ptr) == true:
+        return tool_args_get(args, "name" as Ptr)
+    return 0 as Ptr
+
+fn orch_repeat_watch(name: Ptr) -> I32:
+    when name == 0:
+        return 0
+    # compile/write/edit/plan 往往是必要重复或状态推进，不在此做同批次告警
+    when hub_str_eq(name, "compile" as Ptr) == true || hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true || hub_str_eq(name, "plan" as Ptr) == true:
+        return 0
+    # bash 的重复跟踪是全局的（不分 goal）：同一条命令连发三次在只读还是改动目标下
+    # 都是空转信号。而「成功的一次 bash 算不算进展」才按 goal 分流 —— 那一格在 orch_note
+    # （读目标下成功即推进；改动目标下要兑现验证模式），两处别混。
+    return 1
+
+fn orch_result_append_hint(r: Ptr, hint: Ptr) -> Void:
+    when r == 0 || hint == 0:
+        return
+    let rv: ToolResult = *(r as *ToolResult)
+    let body: Ptr = rv.data
+    when body == 0:
+        body = "" as Ptr
+    let joined: Ptr = hub_format("%s\n\n%s" as Ptr, body, hint) as Ptr
+    when joined == 0:
+        return
+    let dup: Ptr = tool_heap_dup_text(joined)
+    when dup == 0:
+        return
+    tool_heap_free(rv.data)
+    rv.data = dup
+    rv.bytes = hub_strlen(dup)
+    *(r as *ToolResult) = rv
+    return
+
+fn orch_track_reset(v: Ptr):
+    when v == 0:
+        return
+    let c: OrchCfg = *(v as *OrchCfg)
+    tool_heap_free(c.last_name)
+    tool_heap_free(c.last_key)
+    c.last_name = 0 as Ptr
+    c.last_key = 0 as Ptr
+    c.last_streak = 0
+    *(v as *OrchCfg) = c
+    return
+
+# ----------------------------------------------------------------
+# T13：只读并行子任务/Router 雏形（安全红线在前）
+# 路由分类：模型说按批次发出只读探索时，哪些调用是「可并行、无副作用」的；
+# 变更/编译类调用全部归另一档 —— 现在执行仍按序等结果，路由决策为将来并行化留入口。
+# 写死的红线优先：bash/write/edit/compile/plan 即使某天加 glob 等只读工具，
+# 一律以白名单为准（宁可错漏只读，不可误把有写入语义的工具算只读）。
+# ----------------------------------------------------------------
+fn orch_route_readonly(name: Ptr) -> I32:
+    when name == 0:
+        return 0
+    when hub_str_eq(name, "read" as Ptr) == true:
+        return 1
+    when hub_str_eq(name, "grep" as Ptr) == true:
+        return 1
+    when hub_str_eq(name, "api_lookup" as Ptr) == true:
+        return 1
+    when hub_str_eq(name, "api_detail" as Ptr) == true:
+        return 1
+    return 0
+
+# 路由扫描（T13 雏形）：把本批调用按路由分类计数。执行次序不变 —— 顺序还是按序等。
+# （路由决策：连续只读批允许未来批次并行发出；写调用等结果）
+fn orch_route_scan(cfg: Ptr, calls: Ptr) -> I32:
+    when cfg == 0 || calls == 0:
+        return 0
+    let cur: Ptr = calls
+    let read_calls: I32 = 0
+    let reads_total: I32 = 0
+    let read_batches: I32 = 0
+    let write_calls: I32 = 0
+    loop:
+        when cur == 0:
+            break
+        let name: Ptr = llm_toolcall_name(cur)
+        when orch_route_readonly(name) == 1:
+            read_calls = read_calls + 1
+            reads_total = reads_total + 1
+        else:
+            when read_calls > 0:
+                read_batches = read_batches + 1
+                read_calls = 0
+            write_calls = write_calls + 1
+        cur = llm_toolcall_next(cur)
+    when read_calls > 0:
+        read_batches = read_batches + 1
+    # 累计到 cfg：路由决策不只活在这一次调用里（T13 遥测；读取口 orch_route_stats）
+    let rv: OrchCfg = *(cfg as *OrchCfg)
+    rv.route_reads = rv.route_reads + reads_total
+    rv.route_writes = rv.route_writes + write_calls
+    rv.route_batches = rv.route_batches + read_batches
+    *(cfg as *OrchCfg) = rv
+    return read_batches * 100 + write_calls
+
+# T13 读取口：把本任务的只读/变更路由计数拷走。out 需 ≥ 12 字节
+# （reads / writes / batches 三个 I32）。空值什么都不写，不编造 0。
+fn orch_route_stats(cfg: Ptr, out: Ptr):
+    when cfg == 0 || out == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    ptr_write_i32(out, v.route_reads)
+    ptr_write_i32(ptr_add(out, 4), v.route_writes)
+    ptr_write_i32(ptr_add(out, 8), v.route_batches)
+    return
+
 fn orch_do_calls(cfg: Ptr, calls: Ptr) -> I32:
     let v: OrchCfg = *(cfg as *OrchCfg)
+    # T13 路由雏形：扫一遍分类，执行仍按序等结果（并行化是将来）
+    orch_route_scan(cfg, calls)
     let cur: Ptr = calls
+    let prev_name: Ptr = v.last_name
+    let prev_key: Ptr = v.last_key
+    let prev_count: I32 = v.last_streak
     loop:
         when cur == 0:
             break
@@ -489,11 +832,71 @@ fn orch_do_calls(cfg: Ptr, calls: Ptr) -> I32:
         let rawargs: Ptr = llm_toolcall_arguments(cur)
         let args: Ptr = orch_parse_args(rawargs)
         when args == 0:
+            # 参数不合法 = 工具调用没有执行，计入 T14 TOOL 档
+            orch_fail_add(cfg, ORCH_FAIL_TOOL)
             msg_log_push(v.log, MSG_ROLE_TOOL,
                          hub_format("参数不是合法 JSON 对象，未执行 %s。arguments=[%s]" as Ptr,
                                     name, orch_head(rawargs)) as Ptr, id)
+            # 参数坏掉等同于打断可比较序列
+            let vc: OrchCfg = *(cfg as *OrchCfg)
+            tool_heap_free(vc.last_name)
+            tool_heap_free(vc.last_key)
+            vc.last_name = 0 as Ptr
+            vc.last_key = 0 as Ptr
+            vc.last_streak = 0
+            *(cfg as *OrchCfg) = vc
+            prev_name = 0 as Ptr
+            prev_key = 0 as Ptr
+            prev_count = 0
         else:
+            let rkey: Ptr = orch_repeat_key(name, args)
+            let watch: I32 = orch_repeat_watch(name)
+            let same: I32 = 0
+            when watch == 1 && prev_name != 0 && prev_key != 0 && rkey != 0 && hub_str_eq(name, prev_name) == true && hub_strcmp(rkey, prev_key) == 0:
+                same = 1
+            when same == 1:
+                prev_count = prev_count + 1
+            else:
+                when watch == 1 && rkey != 0:
+                    let vc2: OrchCfg = *(cfg as *OrchCfg)
+                    tool_heap_free(vc2.last_name)
+                    tool_heap_free(vc2.last_key)
+                    vc2.last_name = tool_heap_dup_text(name)
+                    vc2.last_key = tool_heap_dup_text(rkey)
+                    vc2.last_streak = 1
+                    *(cfg as *OrchCfg) = vc2
+                    prev_name = vc2.last_name
+                    prev_key = vc2.last_key
+                    prev_count = 1
+                else:
+                    let vc3: OrchCfg = *(cfg as *OrchCfg)
+                    tool_heap_free(vc3.last_name)
+                    tool_heap_free(vc3.last_key)
+                    vc3.last_name = 0 as Ptr
+                    vc3.last_key = 0 as Ptr
+                    vc3.last_streak = 0
+                    *(cfg as *OrchCfg) = vc3
+                    prev_name = 0 as Ptr
+                    prev_key = 0 as Ptr
+                    prev_count = 0
             let r: Ptr = tool_guard_invoke(v.ctx, name, args)
+            # guard 判非 OK = 工具调用没有执行，计入 T14 TOOL 档
+            when r != 0 && ((*(r as *ToolResult)).ok == 0):
+                orch_fail_add(cfg, ORCH_FAIL_TOOL)
+            when prev_count >= 3:
+                orch_result_append_hint(r, "提示：检测到连续重复相同操作（含跨轮）。请基于已有结果推进、缩小范围或更换策略，避免无效循环消耗预算。" as Ptr)
+                # 同一轮后续调用若仍重复也会带提示；首次触发时额外给一条用户级收敛提醒
+                let vw: OrchCfg = *(cfg as *OrchCfg)
+                when vw.stall_warned == 0:
+                    vw.stall_warned = 1
+                    *(cfg as *OrchCfg) = vw
+                    msg_log_push(v.log, MSG_ROLE_USER,
+                                 "检测到你在重复执行相同的读/查操作且进展不足。请停止重复探索，改为总结已知信息、调整检索范围/路径，或直接推进修改与验证。" as Ptr,
+                                 0 as Ptr)
+            # 同步 streak 到 cfg（same 分支下计数增长但 name/key 未变）
+            let vs: OrchCfg = *(cfg as *OrchCfg)
+            vs.last_streak = prev_count
+            *(cfg as *OrchCfg) = vs
             orch_note(cfg, name, id, args, r)
             tool_args_free(args)
         cur = llm_toolcall_next(cur)
@@ -513,6 +916,53 @@ fn orch_cancel_skip(cfg: Ptr, from: Ptr) -> I32:
         cur = llm_toolcall_next(cur)
     return ORCH_ERR_CANCEL
 
+# T9：超长工具结果入日志前压成「头 + 省略标记 + 尾」。
+# 只在日志侧做（ToolResult 原样交给调用方），保留结论头与报错尾，中间写清省略量，
+# 让模型知道「不是全文」并给出再读办法。返回新分配的堆串；未超限返回 0。
+fn orch_utf8_floor(p: Ptr, n: I32) -> I32:
+    let m: I32 = n
+    loop:
+        when m <= 0:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(p, m)) as I32
+        when b < 128 || b >= 192:
+            break
+        m = m - 1
+    return m
+
+fn orch_utf8_ceil(p: Ptr, i: I32, n: I32) -> I32:
+    let m: I32 = i
+    loop:
+        when m >= n:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(p, m)) as I32
+        when b < 128 || b >= 192:
+            break
+        m = m + 1
+    return m
+
+fn orch_compact_body(body: Ptr) -> Ptr:
+    when body == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(body)
+    when n <= ORCH_LOG_BODY_MAX:
+        return 0 as Ptr
+    let head_n: I32 = orch_utf8_floor(body, ORCH_LOG_BODY_HEAD)
+    let tail_at: I32 = orch_utf8_ceil(body, n - ORCH_LOG_BODY_TAIL, n)
+    when tail_at <= head_n:
+        return 0 as Ptr
+    let omitted: I32 = tail_at - head_n
+    let mid: Ptr = hub_format("\n[...中间 %d 字节已省略；需要完整内容请缩小范围、分段读取或针对性检索...]\n" as Ptr, omitted) as Ptr
+    let mid_n: I32 = hub_strlen(mid)
+    let tail_n: I32 = n - tail_at
+    let out: Ptr = tool_heap_zero(head_n + mid_n + tail_n + 1)
+    when out == 0:
+        return 0 as Ptr
+    ptr_memcpy(out, body, head_n as U64)
+    ptr_memcpy(ptr_add(out, head_n), mid, mid_n as U64)
+    ptr_memcpy(ptr_add(out, head_n + mid_n), ptr_add(body, tail_at), tail_n as U64)
+    return out
+
 # 记账 + 回填 + 落证据：写类工具成功即记一处「待编译」，compile 成功则清零。
 # bash 不计入写额度：它能改文件，但那是审批与围栏口径下的显式越权路径，
 # 把「用 bash 落盘」当成待编译改动，反而会让门控在合法轨迹上误伤。
@@ -523,20 +973,54 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
     let body: Ptr = res.data
     when body == 0:
         body = "" as Ptr
-    msg_log_push(v.log, MSG_ROLE_TOOL, body, id)
+    # T9：超长结果先压成头+尾（不改 ToolResult 本体），截断标记再叠加
+    let compacted: Ptr = orch_compact_body(body)
+    let body_use: Ptr = body
+    when compacted != 0:
+        body_use = compacted
+    # 截断时给模型明确的按需再读提示（T9），不改变 ToolResult 结构/契约
+    when res.truncated == 1:
+        let body_log: Ptr = hub_format("%s\n[提示：输出已被截断，请缩小范围、分段读取或针对性检索以获取缺失部分]" as Ptr, body_use) as Ptr
+        msg_log_push(v.log, MSG_ROLE_TOOL, body_log, id)
+    else:
+        msg_log_push(v.log, MSG_ROLE_TOOL, body_use, id)
+    when compacted != 0:
+        tool_heap_free(compacted)
     when res.ok == 1:
         when hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true:
             v.writes = v.writes + 1
             v.open_writes = v.open_writes + 1
+            v.turn_progress = 1
         else:
             when hub_str_eq(name, "compile" as Ptr) == true:
                 v.compiles_ok = v.compiles_ok + 1
                 v.open_writes = 0
+                v.turn_progress = 1
+            else:
+                # 只读/分析目标下，成功的检索与读取本身就是推进；避免对合法探索误报“无进展”
+                when v.goal == GOAL_READ:
+                    v.turn_progress = 1
+                else:
+                    # 改动目标下，成功的定位与检索（read/api_lookup/api_detail/grep）
+                    # 同样是实质推进：合法探索不应被误判为停滞而被过早催收敛
+                    when orch_read_tool(name) == 1 || hub_str_eq(name, "grep" as Ptr) == true:
+                        v.turn_progress = 1
+                    else:
+                        # 成功退出的 bash（rc==0）通常是验证/检查/构建探查，计为进展
+                        let cmd: Ptr = orch_repeat_key(name, args)
+                        when hub_str_eq(name, "bash" as Ptr) == true && cmd != 0 && res.code == 0:
+                            v.turn_progress = 1
+                # 只读目标下成功工具执行计为进展；改动目标下成功的 read/api_lookup/api_detail/grep
+                # 与成功退出的 bash 计为进展，降低合法定位/验证阶段的停滞误报
     *(cfg as *OrchCfg) = v
     # 顺序有讲究：证据要读 ToolResult 的 ok 与正文，`tool_result_free` 之后两者都没了；
     # 而 `orch_plan_note` 可能因降级把整棵树清掉，所以它必须排在证据之后 ——
     # 早清一次，这条证据就落空，模型做了事而树不动
-    orch_tree_evidence(cfg, name, args, r)
+    let prog: I32 = orch_tree_evidence(cfg, name, args, r)
+    when prog == 1:
+        let vp: OrchCfg = *(cfg as *OrchCfg)
+        vp.turn_progress = 1
+        *(cfg as *OrchCfg) = vp
     orch_plan_note(cfg, res.code)
     tool_result_free(r)
     return
@@ -566,11 +1050,11 @@ fn orch_why(body: Ptr) -> Ptr:
         return "工具失败，无正文" as Ptr
     return orch_head(body)
 
-fn orch_tree_evidence(cfg: Ptr, name: Ptr, args: Ptr, res: Ptr) -> Void:
+fn orch_tree_evidence(cfg: Ptr, name: Ptr, args: Ptr, res: Ptr) -> I32:
     let v: OrchCfg = *(cfg as *OrchCfg)
     let p: Ptr = tool_ctx_plan(v.ctx)
     when p == 0 || args == 0 || res == 0:
-        return
+        return 0
     let kind: U8 = 0 as U8
     let text: Ptr = 0 as Ptr
     when hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true:
@@ -584,22 +1068,26 @@ fn orch_tree_evidence(cfg: Ptr, name: Ptr, args: Ptr, res: Ptr) -> Void:
             when orch_read_tool(name) == 1:
                 kind = TREE_KIND_ACTION as U8
     when kind == 0:
-        return
+        return 0
     let r: ToolResult = *(res as *ToolResult)
     # 只读那一档只在成功时推进：读失败不该把计划里的一条"去查 X"判成已完成，
     # 也不该把它砸成 FAILED 连累下游（节点留在 PENDING，模型可以再查）
     when kind == TREE_KIND_ACTION:
         when r.ok != 1:
-            return
-        tree_evidence(p, kind, 0 as Ptr, 1 as U8, 0 as Ptr)
-        return
+            return 0
+        let rc: I32 = tree_evidence(p, kind, 0 as Ptr, 1 as U8, 0 as Ptr)
+        when rc == 0:
+            return 1
+        return 0
     let why: Ptr = 0 as Ptr
     let okv: U8 = 1 as U8
     when r.ok != 1:
         okv = 0 as U8
         why = orch_why(r.data)
-    tree_evidence(p, kind, text, okv, why)
-    return
+    let erc: I32 = tree_evidence(p, kind, text, okv, why)
+    when erc == 0:
+        return 1
+    return 0
 
 # 轮末快照两读数。**读的是 cfg，不再回头看树** —— 树在 `orch_run` 出口就回收了，
 # 一轮结束后还去 ToolCtx 上要计划，只能拿到「没有」。宿主与基准只能靠这两份快照
@@ -615,6 +1103,20 @@ fn orch_plan_passed(cfg: Ptr) -> I32:
         return -1
     let v: OrchCfg = *(cfg as *OrchCfg)
     return v.plan_passed
+
+fn orch_turns_no_progress(cfg: Ptr) -> I32:
+    when cfg == 0:
+        return 0
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    return v.turns_no_progress
+
+fn orch_soft_stalled(cfg: Ptr) -> I32:
+    when cfg == 0:
+        return 0
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    when v.turns_no_progress >= 2:
+        return 1
+    return 0
 
 # 计划退回的记账（判断 3 的第二步与第三步）。只有 TREE 段 -142..-149 算「计划被代码
 # 判退回」：行式解析错（PLAN_ERR_LINE -151）是话没说清、守卫拒（-11/-12）是行为越界，

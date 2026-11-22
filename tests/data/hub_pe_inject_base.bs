@@ -1,0 +1,648 @@
+# ================================================================
+# @title: HubPe — PE32 / PE32+ 解析
+# @layer: L4-domain/binary
+# @category: binary
+# @description: 把 Windows PE32 / PE32+ 映像解析成 HubBinary。
+#   读 DOS 头、PE 签名、COFF 头、Optional Header、数据目录、节表，
+#   再按 RVA 映射读导入表与导出表。所有表项都先验界，畸形输入返回 0。
+#   明确不做：资源目录、重定位应用、延迟导入、绑定导入、调试目录、
+#   导出表里**没有名字**的函数项（只物化有名字的导出，避免静默造名）。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_header.bs,
+#   L2-structure/hub_slice.bs, L4-domain/binary/hub_binary.bs
+# @ai_keywords: hub, pe, pe32, pe32+, coff, optional header, import, export, section, L4
+# @usage: b = hub_pe_parse(data, n)；失败回 0；成功由 hub_binary_free 释放
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/binary/hub_binary.bs"
+
+# ----------------------------------------------------------------
+# 一、PE 常量
+# ----------------------------------------------------------------
+
+const PE_DOS_MZ: U16     = 0x5A4D  # "MZ"
+const PE_SIGNATURE: U32  = 0x00004550 # "PE\0\0"
+const PE_OPT32: U16      = 0x010B  # PE32
+const PE_OPT64: U16      = 0x020B  # PE32+
+
+const PE_CHAR_RELOCS_STRIPPED: U16 = 0x0001
+const PE_CHAR_EXECUTABLE: U16      = 0x0002
+const PE_CHAR_DLL: U16             = 0x2000
+
+const PE_DIR_EXPORT: I32 = 0
+const PE_DIR_IMPORT: I32 = 1
+const PE_DIR_MAX: I32    = 16
+
+const PE_SECTION_HEADER_SIZE: I32 = 40
+const PE_IMPORT_DESC_SIZE: I32     = 20
+const PE_EXPORT_DIR_SIZE: I32      = 40
+
+# COFF 符号表：每个记录 18 字节；字符串表紧跟在**全部记录**之后，
+# 头 4 字节是「含这 4 字节在内」的总长（又是「偏移当尺寸」的高危落位）。
+const PE_SYM_SIZE: I32      = 18
+const PE_SYM_STR_HDR: I32   = 4
+const PE_SYM_AUX_OFF: I32   = 17
+const PE_SYM_SEC_OFF: I32   = 12
+const PE_SYM_TYPE_OFF: I32  = 14
+const PE_SYM_CLASS_OFF: I32 = 16
+
+# ----------------------------------------------------------------
+# 二、RVA → 文件偏移
+# ----------------------------------------------------------------
+
+# 把 RVA 映射成文件偏移；成功回 0 并把偏移写入 out，失败回 -1。
+# 规则：RVA < SizeOfHeaders 时线性映射；否则逐节找 [VA, VA+max(VirtualSize, RawSize))。
+fn pe_rva_to_off(b: Ptr, rva: U32, n: I32, out: Ptr) -> I32:
+    when b == 0 || out == 0:
+        return -1
+    let hdr: U32 = (b as HubBinary).header_size
+    when rva < hdr:
+        when rva > (n as U32):
+            return -1
+        ptr_write_i32(out, rva as I32)
+        return 0
+    let secs: HubSlice = (b as HubBinary).sections
+    let i: I32 = 0
+    loop:
+        when i >= secs.len as I32:
+            break
+        let sp: Ptr = bin_slice_ptr(secs, i)
+        when sp != 0:
+            let va: U64 = (sp as HubBinSection).addr
+            let base: U64 = (b as HubBinary).image_base
+            let sec_rva: U64 = va - base
+            let vsize: U64 = (sp as HubBinSection).mem_size
+            let rsize: U64 = (sp as HubBinSection).size
+            let span: U64 = vsize
+            when rsize > span:
+                span = rsize
+            let r: U64 = rva as U64
+            when r >= sec_rva && (r - sec_rva) < span:
+                let delta: U64 = r - sec_rva
+                when delta >= rsize:
+                    return -1
+                let off: U64 = (sp as HubBinSection).offset + delta
+                when off > (n as U64):
+                    return -1
+                ptr_write_i32(out, off as I32)
+                return 0
+        i = i + 1
+    return -1
+
+# 从 RVA 读 NUL 结尾字符串；失败回 0
+fn pe_cstr_rva(b: Ptr, data: Ptr, n: I32, rva: U32, maxlen: I32) -> Ptr:
+    when rva == 0 as U32:
+        return 0 as Ptr
+    let cell: Ptr = ptr_calloc(4, 1)
+    when cell == 0:
+        return 0 as Ptr
+    let rc: I32 = pe_rva_to_off(b, rva, n, cell)
+    when rc != 0:
+        ptr_free(cell)
+        return 0 as Ptr
+    let off: I32 = ptr_read_i32(cell)
+    ptr_free(cell)
+    return bin_dup_range(data, n, off, maxlen)
+
+# 在节切片里找序号对应的节；越界回 0
+fn pe_section_ptr(b: Ptr, index: I32) -> Ptr:
+    when b == 0 || index < 0:
+        return 0 as Ptr
+    return bin_slice_ptr((b as HubBinary).sections, index)
+
+# ----------------------------------------------------------------
+# 三、导入表
+# ----------------------------------------------------------------
+
+# 追加一条导入；module 会再复制一份，调用方保留自己的副本
+fn pe_add_import(b: Ptr, module: Ptr, name: Ptr, hint: U16, by_ord: Bool, ordinal: U32, iat: U64, total: Ptr) -> I32:
+    let t: I32 = ptr_read_i32(total)
+    when t >= BIN_MAX_IMPORTS:
+        return HUB_BIN_ERR_LIMIT
+    let mod2: Ptr = bin_dup_range(module, hub_strlen(module), 0, BIN_MAX_NAME)
+    when mod2 == 0:
+        return HUB_BIN_ERR_MEM
+    let nm2: Ptr = bin_dup_range(name, hub_strlen(name), 0, BIN_MAX_NAME)
+    when nm2 == 0:
+        ptr_free(mod2)
+        return HUB_BIN_ERR_MEM
+    let imp: Ptr = hub_bin_import_new()
+    when imp == 0:
+        ptr_free(mod2)
+        ptr_free(nm2)
+        return HUB_BIN_ERR_MEM
+    (imp as HubBinImport).module = mod2
+    (imp as HubBinImport).name = nm2
+    (imp as HubBinImport).hint = hint
+    when by_ord:
+        (imp as HubBinImport).by_ordinal = 1 as U8
+    else:
+        (imp as HubBinImport).by_ordinal = 0 as U8
+    (imp as HubBinImport).ordinal = ordinal
+    (imp as HubBinImport).iat = iat
+    (imp as HubBinImport).index = t as U32
+    when hub_binary_add_import(b, imp) < 0:
+        ptr_free(mod2)
+        ptr_free(nm2)
+        ptr_free(imp)
+        return HUB_BIN_ERR_MEM
+    ptr_write_i32(total, t + 1)
+    return HUB_BIN_OK
+
+fn pe_parse_imports(b: Ptr, data: Ptr, n: I32, dir_rva: U32, dir_size: U32, bits: U8, total: Ptr) -> I32:
+    when dir_rva == 0 as U32 || dir_size == 0 as U32:
+        return HUB_BIN_OK
+    let cell: Ptr = ptr_calloc(4, 1)
+    when cell == 0:
+        return HUB_BIN_ERR_MEM
+    let rc0: I32 = pe_rva_to_off(b, dir_rva, n, cell)
+    when rc0 != 0:
+        ptr_free(cell)
+        return HUB_BIN_ERR_RANGE
+    let desc0: I32 = ptr_read_i32(cell)
+    let image_base: U64 = (b as HubBinary).image_base
+    let thunk_sz: I32 = 4
+    when bits == HUB_BIN_BITS_64:
+        thunk_sz = 8
+    let d: I32 = 0
+    loop:
+        let doff: I32 = desc0 + d * PE_IMPORT_DESC_SIZE
+        when bin_has(data, n, doff, PE_IMPORT_DESC_SIZE) == false:
+            ptr_free(cell)
+            return HUB_BIN_ERR_TRUNC
+        let oft: U32 = bin_u32(data, doff, false)
+        let tds: U32 = bin_u32(data, doff + 4, false)
+        let fchain: U32 = bin_u32(data, doff + 8, false)
+        let name_rva: U32 = bin_u32(data, doff + 12, false)
+        let ft: U32 = bin_u32(data, doff + 16, false)
+        when oft == 0 as U32 && tds == 0 as U32 && fchain == 0 as U32 && name_rva == 0 as U32 && ft == 0 as U32:
+            break
+        when d >= BIN_MAX_IMPORTS:
+            ptr_free(cell)
+            return HUB_BIN_ERR_LIMIT
+        when name_rva == 0 as U32 || ft == 0 as U32:
+            ptr_free(cell)
+            return HUB_BIN_ERR_TABLE
+        let module: Ptr = pe_cstr_rva(b, data, n, name_rva, BIN_MAX_NAME)
+        when module == 0:
+            ptr_free(cell)
+            return HUB_BIN_ERR_NAME
+        let thunk_rva: U32 = oft
+        when thunk_rva == 0 as U32:
+            thunk_rva = ft
+        let k: I32 = 0
+        loop:
+            let toff: I32 = 0
+            let trc: I32 = pe_rva_to_off(b, thunk_rva, n, cell)
+            when trc != 0:
+                ptr_free(module)
+                ptr_free(cell)
+                return HUB_BIN_ERR_RANGE
+            toff = ptr_read_i32(cell) + k * thunk_sz
+            when bin_has(data, n, toff, thunk_sz) == false:
+                ptr_free(module)
+                ptr_free(cell)
+                return HUB_BIN_ERR_TRUNC
+            let by_ord: Bool = false
+            let ordv: U32 = 0 as U32
+            let nrva: U32 = 0 as U32
+            when bits == HUB_BIN_BITS_64:
+                let v64: U64 = bin_u64(data, toff, false)
+                when v64 == 0 as U64:
+                    break
+                when (v64 & (1 as U64 << 63)) != 0 as U64:
+                    by_ord = true
+                    ordv = (v64 & 65535 as U64) as U32
+                else:
+                    nrva = (v64 & 0x7FFFFFFFFFFFFFFF as U64) as U32
+            else:
+                let v32: U32 = bin_u32(data, toff, false)
+                when v32 == 0 as U32:
+                    break
+                when (v32 & 0x80000000 as U32) != 0 as U32:
+                    by_ord = true
+                    ordv = v32 & 65535 as U32
+                else:
+                    nrva = v32 & 0x7FFFFFFF as U32
+            let hint: U16 = 0 as U16
+            let name: Ptr = 0 as Ptr
+            when by_ord:
+                name = ptr_calloc(1, 1)
+                when name == 0:
+                    ptr_free(module)
+                    ptr_free(cell)
+                    return HUB_BIN_ERR_MEM
+            else:
+                let nrc: I32 = pe_rva_to_off(b, nrva, n, cell)
+                when nrc != 0:
+                    ptr_free(module)
+                    ptr_free(cell)
+                    return HUB_BIN_ERR_RANGE
+                let noff: I32 = ptr_read_i32(cell)
+                when bin_has(data, n, noff, 2) == false:
+                    ptr_free(module)
+                    ptr_free(cell)
+                    return HUB_BIN_ERR_TRUNC
+                hint = bin_u16(data, noff, false)
+                name = bin_dup_range(data, n, noff + 2, BIN_MAX_NAME)
+                when name == 0:
+                    ptr_free(module)
+                    ptr_free(cell)
+                    return HUB_BIN_ERR_NAME
+            let iat: U64 = image_base + ft as U64 + (k as U64) * (thunk_sz as U64)
+            let arc: I32 = pe_add_import(b, module, name, hint, by_ord, ordv, iat, total)
+            ptr_free(name)
+            when arc != HUB_BIN_OK:
+                ptr_free(module)
+                ptr_free(cell)
+                return arc
+            k = k + 1
+        ptr_free(module)
+        d = d + 1
+    ptr_free(cell)
+    return HUB_BIN_OK
+
+# ----------------------------------------------------------------
+# 四、导出表
+# ----------------------------------------------------------------
+
+fn pe_parse_exports(b: Ptr, data: Ptr, n: I32, dir_rva: U32, dir_size: U32, total: Ptr) -> I32:
+    when dir_rva == 0 as U32 || dir_size == 0 as U32:
+        return HUB_BIN_OK
+    let cell: Ptr = ptr_calloc(4, 1)
+    when cell == 0:
+        return HUB_BIN_ERR_MEM
+    let rc: I32 = pe_rva_to_off(b, dir_rva, n, cell)
+    when rc != 0:
+        ptr_free(cell)
+        return HUB_BIN_ERR_RANGE
+    let eoff: I32 = ptr_read_i32(cell)
+    when bin_has(data, n, eoff, PE_EXPORT_DIR_SIZE) == false:
+        ptr_free(cell)
+        return HUB_BIN_ERR_TRUNC
+    let base: U32 = bin_u32(data, eoff + 16, false)
+    let nfunc: U32 = bin_u32(data, eoff + 20, false)
+    let nname: U32 = bin_u32(data, eoff + 24, false)
+    let aof: U32 = bin_u32(data, eoff + 28, false)
+    let aon: U32 = bin_u32(data, eoff + 32, false)
+    let aoo: U32 = bin_u32(data, eoff + 36, false)
+    when nname > (BIN_MAX_EXPORTS as U32) || nfunc > (BIN_MAX_EXPORTS as U32):
+        ptr_free(cell)
+        return HUB_BIN_ERR_LIMIT
+    when nname > 0 as U32:
+        when aof == 0 as U32 || aon == 0 as U32 || aoo == 0 as U32:
+            ptr_free(cell)
+            return HUB_BIN_ERR_TABLE
+        let frc: I32 = pe_rva_to_off(b, aof, n, cell)
+        when frc != 0:
+            ptr_free(cell)
+            return HUB_BIN_ERR_RANGE
+        let foff: I32 = ptr_read_i32(cell)
+        let nrc: I32 = pe_rva_to_off(b, aon, n, cell)
+        when nrc != 0:
+            ptr_free(cell)
+            return HUB_BIN_ERR_RANGE
+        let noff: I32 = ptr_read_i32(cell)
+        let orc: I32 = pe_rva_to_off(b, aoo, n, cell)
+        when orc != 0:
+            ptr_free(cell)
+            return HUB_BIN_ERR_RANGE
+        let ooff: I32 = ptr_read_i32(cell)
+        let need_f: I64 = (nfunc as I64) * 4
+        let need_n: I64 = (nname as I64) * 4
+        let need_o: I64 = (nname as I64) * 2
+        when bin_has(data, n, foff, need_f as I32) == false:
+            ptr_free(cell)
+            return HUB_BIN_ERR_TRUNC
+        when bin_has(data, n, noff, need_n as I32) == false:
+            ptr_free(cell)
+            return HUB_BIN_ERR_TRUNC
+        when bin_has(data, n, ooff, need_o as I32) == false:
+            ptr_free(cell)
+            return HUB_BIN_ERR_TRUNC
+        let i: I32 = 0
+        loop:
+            when i >= nname as I32:
+                break
+            let name_rva: U32 = bin_u32(data, noff + i * 4, false)
+            let ord_idx: U32 = bin_u16(data, ooff + i * 2, false) as U32
+            when ord_idx >= nfunc:
+                ptr_free(cell)
+                return HUB_BIN_ERR_TABLE
+            let func_rva: U32 = bin_u32(data, foff + ord_idx as I32 * 4, false)
+            let name: Ptr = pe_cstr_rva(b, data, n, name_rva, BIN_MAX_NAME)
+            when name == 0:
+                ptr_free(cell)
+                return HUB_BIN_ERR_NAME
+            let fw: Ptr = 0 as Ptr
+            when func_rva >= dir_rva && (func_rva as U64) < (dir_rva as U64 + dir_size as U64):
+                fw = pe_cstr_rva(b, data, n, func_rva, BIN_MAX_NAME)
+                when fw == 0:
+                    ptr_free(name)
+                    ptr_free(cell)
+                    return HUB_BIN_ERR_NAME
+            let t: I32 = ptr_read_i32(total)
+            when t >= BIN_MAX_EXPORTS:
+                ptr_free(name)
+                when fw != 0:
+                    ptr_free(fw)
+                ptr_free(cell)
+                return HUB_BIN_ERR_LIMIT
+            let exp: Ptr = hub_bin_export_new()
+            when exp == 0:
+                ptr_free(name)
+                when fw != 0:
+                    ptr_free(fw)
+                ptr_free(cell)
+                return HUB_BIN_ERR_MEM
+            (exp as HubBinExport).name = name
+            (exp as HubBinExport).ordinal = base + ord_idx
+            (exp as HubBinExport).rva = func_rva as U64
+            (exp as HubBinExport).forwarder = fw
+            (exp as HubBinExport).index = t as U32
+            when hub_binary_add_export(b, exp) < 0:
+                ptr_free(name)
+                when fw != 0:
+                    ptr_free(fw)
+                ptr_free(exp)
+                ptr_free(cell)
+                return HUB_BIN_ERR_MEM
+            ptr_write_i32(total, t + 1)
+            i = i + 1
+    ptr_free(cell)
+    return HUB_BIN_OK
+
+# ----------------------------------------------------------------
+# 五、COFF 符号表
+# ----------------------------------------------------------------
+
+# 读一个符号名：8 字节内联名，或「前 4 字节为 0、后 4 字节是串表偏移」的长名。
+# 失败一律回 0；调用方把它翻译成专属负码。
+fn pe_coff_symbol_name(data: Ptr, n: I32, rec_off: I32, str_off: I32, str_size: I32) -> Ptr:
+    let inline0: U32 = bin_u32(data, rec_off, false)
+    when inline0 != 0 as U32:
+        return bin_dup_range(data, n, rec_off, 8)
+    let so: U32 = bin_u32(data, rec_off + 4, false)
+    # 偏移 0..3 落在串表头（那是长度字段）里，不可能是字符串起点。
+    when so < PE_SYM_STR_HDR as U32:
+        return 0 as Ptr
+    when (so as I64) >= (str_size as I64):
+        return 0 as Ptr
+    return bin_str_at(ptr_add(data, str_off), str_size, so as I32, BIN_MAX_NAME)
+
+# 把 COFF 符号表（PointerToSymbolTable / NumberOfSymbols）物化成 HubBinSymbol。
+# ★这两个字段从 §288 起就被读出来了，但**从来没有消费者** —— 本函数就是消费者。
+# 语义映射（HubBinSymbol 原为 ELF 设计，这里给出可复核的对应）：
+#   value = COFF Value（节内偏移，原样，不叠 ImageBase）
+#   info  = COFF StorageClass（External=2 / Static=3 / File=103 …）
+#   kind  = COFF Type 的低字节（0x20 = 函数；高字节是复杂类型，不进 kind）
+#   shndx = SectionNumber 的正值；0 / -1 / -2 统一记 0（未定义 / 绝对 / 调试）
+#   index = **记录号**（含辅助记录），与 objdump -t 的序号口径一致
+# 辅助记录（NumberOfAuxSymbols）不物化，但计入表长、也计入 index。
+fn pe_parse_coff_symbols(b: Ptr, data: Ptr, n: I32, psym: U32, nsym: U32) -> I32:
+    when psym == 0 as U32 && nsym == 0 as U32:
+        return HUB_BIN_OK
+    when psym == 0 as U32 || nsym == 0 as U32:
+        return HUB_BIN_ERR_MISMATCH
+    when nsym > BIN_MAX_SYMBOLS as U32:
+        return HUB_BIN_ERR_LIMIT
+    let cnt: I32 = nsym as I32
+    let tbl_size: I32 = cnt * PE_SYM_SIZE
+    when bin_has(data, n, psym as I32, tbl_size) == false:
+        return HUB_BIN_ERR_TRUNC
+    let str_off: I32 = (psym as I32) + tbl_size
+    when bin_has(data, n, str_off, PE_SYM_STR_HDR) == false:
+        return HUB_BIN_ERR_TRUNC
+    let str_size: U32 = bin_u32(data, str_off, false)
+    when str_size < PE_SYM_STR_HDR as U32:
+        return HUB_BIN_ERR_TABLE
+    when (str_size as I64) > (n as I64) - (str_off as I64):
+        return HUB_BIN_ERR_TRUNC
+    let nsec: I32 = (b as HubBinary).sections.len as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let ro: I32 = (psym as I32) + i * PE_SYM_SIZE
+        let aux: I32 = bin_u8(data, ro + PE_SYM_AUX_OFF) as I32
+        when i + 1 + aux > cnt:
+            return HUB_BIN_ERR_TABLE
+        let nm: Ptr = pe_coff_symbol_name(data, n, ro, str_off, str_size as I32)
+        when nm == 0:
+            return HUB_BIN_ERR_NAME
+        let secno: I32 = bin_u16(data, ro + PE_SYM_SEC_OFF, false) as I32
+        when secno > 32767:
+            secno = secno - 65536
+        when secno > nsec:
+            ptr_free(nm)
+            return HUB_BIN_ERR_TABLE
+        let o: Ptr = hub_bin_symbol_new()
+        when o == 0:
+            ptr_free(nm)
+            return HUB_BIN_ERR_MEM
+        (o as HubBinSymbol).name = nm
+        (o as HubBinSymbol).value = bin_u32(data, ro + 8, false) as U64
+        (o as HubBinSymbol).size = 0 as U64
+        (o as HubBinSymbol).info = bin_u8(data, ro + PE_SYM_CLASS_OFF)
+        (o as HubBinSymbol).other = 0 as U8
+        (o as HubBinSymbol).kind = (bin_u16(data, ro + PE_SYM_TYPE_OFF, false) & 255 as U16) as U8
+        when secno > 0:
+            (o as HubBinSymbol).shndx = secno as U32
+        else:
+            (o as HubBinSymbol).shndx = 0 as U32
+        (o as HubBinSymbol).index = i as U32
+        when hub_binary_add_symbol(b, o) < 0:
+            ptr_free(nm)
+            ptr_free(o)
+            return HUB_BIN_ERR_MEM
+        # 跳过辅助记录：它们不是独立符号（.file / .text 各带 1 条时序号会对不上）。
+        i = i + 1 + aux
+    return HUB_BIN_OK
+
+# ----------------------------------------------------------------
+# 六、主入口
+# ----------------------------------------------------------------
+# 拒解统一出口（T-BIN-REJPOLICY）：与 ELF 侧同一条 errno 通道
+# （hub_binary.bs 二·五节 G_BIN_LAST_ERROR），先记档再回 0。
+fn pe_rej(code: I32) -> Ptr:
+    G_BIN_LAST_ERROR = code
+    return 0 as Ptr
+fn hub_pe_parse(data: Ptr, n: I32) -> Ptr:
+    when bin_has(data, n, 0, 64) == false:
+        return pe_rej(HUB_BIN_ERR_TRUNC)
+    when bin_u16(data, 0, false) != PE_DOS_MZ:
+        return pe_rej(HUB_BIN_ERR_MAGIC)
+    let e_lfanew: U32 = bin_u32(data, 60, false)
+    when (e_lfanew as I64) + 24 > (n as I64):
+        return pe_rej(HUB_BIN_ERR_RANGE)
+    let peoff: I32 = e_lfanew as I32
+    when bin_u32(data, peoff, false) != PE_SIGNATURE:
+        return pe_rej(HUB_BIN_ERR_MAGIC)
+    let coff: I32 = peoff + 4
+    let machine: U16 = bin_u16(data, coff, false)
+    let nsec: I32 = bin_u16(data, coff + 2, false) as I32
+    let tds: U32 = bin_u32(data, coff + 4, false)
+    let psym: U32 = bin_u32(data, coff + 8, false)
+    let nsym: U32 = bin_u32(data, coff + 12, false)
+    let optsz: I32 = bin_u16(data, coff + 16, false) as I32
+    let chars: U16 = bin_u16(data, coff + 18, false)
+    when nsec > BIN_MAX_SECTIONS:
+        return pe_rej(HUB_BIN_ERR_LIMIT)
+    let opt: I32 = coff + 20
+    when optsz < 72:
+        return pe_rej(HUB_BIN_ERR_TABLE)
+    when (opt as I64) + (optsz as I64) > (n as I64):
+        return pe_rej(HUB_BIN_ERR_RANGE)
+    let magic: U16 = bin_u16(data, opt, false)
+    when magic != PE_OPT32 && magic != PE_OPT64:
+        return pe_rej(HUB_BIN_ERR_UNSUPPORTED)
+    let bits: U8 = HUB_BIN_BITS_32
+    let min_opt: I32 = 96
+    when magic == PE_OPT64:
+        bits = HUB_BIN_BITS_64
+        min_opt = 112
+    when optsz < min_opt:
+        return pe_rej(HUB_BIN_ERR_TABLE)
+
+    let entry_rva: U32 = bin_u32(data, opt + 16, false)
+    let image_base: U64 = 0 as U64
+    let image_size: U64 = bin_u32(data, opt + 56, false) as U64
+    let hdr_size: U32 = bin_u32(data, opt + 60, false)
+    let subsystem: U16 = bin_u16(data, opt + 68, false)
+    let nrva: U32 = 0 as U32
+    when bits == HUB_BIN_BITS_64:
+        image_base = bin_u64(data, opt + 24, false)
+        nrva = bin_u32(data, opt + 108, false)
+    else:
+        image_base = bin_u32(data, opt + 28, false) as U64
+        nrva = bin_u32(data, opt + 92, false)
+    let dir_off: I32 = opt + 96
+    when bits == HUB_BIN_BITS_64:
+        dir_off = opt + 112
+    let ndir: I32 = nrva as I32
+    when ndir > PE_DIR_MAX:
+        ndir = PE_DIR_MAX
+    when ndir < 0:
+        ndir = 0
+    when (dir_off - opt) + ndir * 8 > optsz:
+        ndir = (optsz - (dir_off - opt)) / 8
+        when ndir < 0:
+            ndir = 0
+
+    let sec_off: I32 = opt + optsz
+    when (sec_off as I64) + (nsec as I64) * (PE_SECTION_HEADER_SIZE as I64) > (n as I64):
+        return pe_rej(HUB_BIN_ERR_RANGE)
+
+    let b: Ptr = hub_binary_new(HUB_BINFMT_PE, bits, HUB_BIN_LE)
+    when b == 0:
+        return pe_rej(HUB_BIN_ERR_MEM)
+    (b as HubBinary).osabi = 0 as U8
+    (b as HubBinary).machine = machine
+    (b as HubBinary).subsystem = subsystem as U8
+    (b as HubBinary).entry = image_base + entry_rva as U64
+    (b as HubBinary).image_base = image_base
+    (b as HubBinary).image_size = image_size
+    (b as HubBinary).header_size = hdr_size
+    (b as HubBinary).flags = chars as U32
+    (b as HubBinary).timestamp = tds as U64
+    (b as HubBinary).source_size = n
+    (b as HubBinary).kind = HUB_BIN_KIND_UNKNOWN
+    when (chars & PE_CHAR_EXECUTABLE) != 0 as U16:
+        (b as HubBinary).kind = HUB_BIN_KIND_EXEC
+    when (chars & PE_CHAR_DLL) != 0 as U16:
+        (b as HubBinary).kind = HUB_BIN_KIND_DLL
+    when (chars & PE_CHAR_RELOCS_STRIPPED) != 0 as U16 && (b as HubBinary).kind == HUB_BIN_KIND_UNKNOWN:
+        (b as HubBinary).kind = HUB_BIN_KIND_REL
+
+    # 节表
+    let i: I32 = 0
+    loop:
+        when i >= nsec:
+            break
+        let so: I32 = sec_off + i * PE_SECTION_HEADER_SIZE
+        let nm: Ptr = bin_dup_range(data, n, so, 8)
+        when nm == 0:
+            hub_binary_free(b)
+            return pe_rej(HUB_BIN_ERR_MEM)
+        let vsize: U32 = bin_u32(data, so + 8, false)
+        let va: U32 = bin_u32(data, so + 12, false)
+        let rsize: U32 = bin_u32(data, so + 16, false)
+        let rptr: U32 = bin_u32(data, so + 20, false)
+        let schars: U32 = bin_u32(data, so + 36, false)
+        when rsize > 0 as U32:
+            when rptr > (n as U32) || rsize > ((n as U32) - rptr):
+                ptr_free(nm)
+                hub_binary_free(b)
+                return pe_rej(HUB_BIN_ERR_RANGE)
+        let sec: Ptr = hub_bin_section_new()
+        when sec == 0:
+            ptr_free(nm)
+            hub_binary_free(b)
+            return pe_rej(HUB_BIN_ERR_MEM)
+        (sec as HubBinSection).name = nm
+        (sec as HubBinSection).type = 0 as U32
+        (sec as HubBinSection).flags = schars as U64
+        (sec as HubBinSection).addr = image_base + va as U64
+        (sec as HubBinSection).offset = rptr as U64
+        (sec as HubBinSection).size = rsize as U64
+        (sec as HubBinSection).mem_size = vsize as U64
+        (sec as HubBinSection).link = 0 as U32
+        (sec as HubBinSection).info = 0 as U32
+        (sec as HubBinSection).align = 0 as U64
+        (sec as HubBinSection).entsize = 0 as U64
+        (sec as HubBinSection).index = i as U32
+        when hub_binary_add_section(b, sec) < 0:
+            ptr_free(nm)
+            ptr_free(sec)
+            hub_binary_free(b)
+            return pe_rej(HUB_BIN_ERR_MEM)
+        i = i + 1
+
+    # 数据目录
+    let imp_rva: U32 = 0 as U32
+    let imp_size: U32 = 0 as U32
+    let exp_rva: U32 = 0 as U32
+    let exp_size: U32 = 0 as U32
+    when ndir > PE_DIR_IMPORT:
+        imp_rva = bin_u32(data, dir_off + PE_DIR_IMPORT * 8, false)
+        imp_size = bin_u32(data, dir_off + PE_DIR_IMPORT * 8 + 4, false)
+    when ndir > PE_DIR_EXPORT:
+        exp_rva = bin_u32(data, dir_off + PE_DIR_EXPORT * 8, false)
+        exp_size = bin_u32(data, dir_off + PE_DIR_EXPORT * 8 + 4, false)
+
+    let imp_total: Ptr = ptr_calloc(4, 1)
+    let exp_total: Ptr = ptr_calloc(4, 1)
+    when imp_total == 0 || exp_total == 0:
+        when imp_total != 0:
+            ptr_free(imp_total)
+        when exp_total != 0:
+            ptr_free(exp_total)
+        hub_binary_free(b)
+        return pe_rej(HUB_BIN_ERR_MEM)
+    let irc: I32 = pe_parse_imports(b, data, n, imp_rva, imp_size, bits, imp_total)
+    when irc != HUB_BIN_OK:
+        ptr_free(imp_total)
+        ptr_free(exp_total)
+        hub_binary_free(b)
+        return pe_rej(irc)
+    let erc: I32 = pe_parse_exports(b, data, n, exp_rva, exp_size, exp_total)
+    when erc != HUB_BIN_OK:
+        ptr_free(imp_total)
+        ptr_free(exp_total)
+        hub_binary_free(b)
+        return pe_rej(erc)
+    # COFF 符号表（.obj 之外，PE 映像也可带；MSVC 默认不带，但字段就在 COFF 头里）。
+    let src: I32 = pe_parse_coff_symbols(b, data, n, psym, nsym)
+    when src != HUB_BIN_OK:
+        ptr_free(imp_total)
+        ptr_free(exp_total)
+        hub_binary_free(b)
+        return pe_rej(src)
+    ptr_free(imp_total)
+    ptr_free(exp_total)
+    (b as HubBinary).last_error = HUB_BIN_OK
+    return b

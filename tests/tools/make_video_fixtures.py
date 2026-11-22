@@ -457,6 +457,10 @@ apng_fix('vp_2f_2x2_round', 2, 2, [(1, 100, 0, 0), (2, 3, 0, 0)])
 # Pillow（只给高字节）钉死高字节 —— 两端一起，16-bit 的「真值」才有了裁判。
 apng_fix('vp_2f_2x2_gray16', 2, 2, [(1, 100, 0, 0), (2, 100, 1, 0)], mode='gray', bitdepth=16)
 apng_fix('vp_2f_4x3_rgb16', 4, 3, [(1, 100, 0, 0), (3, 70, 1, 0)], mode='rgb', bitdepth=16)
+# ★RGBA 16-bit：四通道 × 2 字节 ⇒ bpp=8，是行宽/行距那一族里**最宽**的一档
+#   （`y * (cw * bpp)` 一旦写成 `y * (cw * ch)` 只在这一档会歪，因为 ch=4 而 bpp=8）。
+#   也是 §284 那两处堆越界的同族证人：灰/彩两档当年都过，缺的就是这一档。
+apng_fix('vp_2f_2x2_rgba16', 2, 2, [(1, 100, 0, 0), (2, 100, 1, 0)], mode='rgba', bitdepth=16)
 
 
 # ================================================================
@@ -551,22 +555,10 @@ def pil_read_bytes(data, suffix):
                 fr.append({'px': [(v, v, v, 255) for v in f.getdata()],
                            'info': dict(f.info)})
             else:
-                # ★Pillow 版本兼容：`get_flattened_data()` 是 11.2 才加的，
-                # 11.1 及更早只有 `getdata()`。写死任一个，换版本就 AttributeError。
-                _conv = f.convert('RGBA')
-                _px = list(_conv.get_flattened_data()) if hasattr(_conv, 'get_flattened_data') else list(_conv.getdata())
-                fr.append({'px': _px, 'info': dict(f.info)})
+                fr.append({'px': list(f.convert('RGBA').get_flattened_data()), 'info': dict(f.info)})
         return {'size': im.size, 'n': getattr(im, 'n_frames', 1), 'info': dict(im.info),
                 'mode': im.mode, 'frames': fr}
     finally:
-        # ★Windows 适配：Pillow 的 `Image.open` 持有文件句柄，
-        # 不 close 就 unlink 会 WinError 32（"另一个程序正在使用此文件"）。
-        # Linux 允许删除打开中的文件，所以这条在 Linux 上从来不会暴露 ——
-        # 症状是"夹具生成器在 Linux 上一直好好的，到 Windows 上第一步就 PermissionError"。
-        try:
-            im.close()
-        except Exception:
-            pass
         os.unlink(p)
 
 
@@ -580,9 +572,7 @@ def pil_written_apng():
     try:
         imgs[0].save(p, save_all=True, append_images=imgs[1:], duration=durs, loop=plays,
                      disposal=[1, 1], blend=[0, 0])
-        # ★Windows：`open(...).read()` 不 close 会泄漏句柄，随后的 unlink 报 WinError 32。
-        with open(p, 'rb') as fh:
-            data = fh.read()
+        data = open(p, 'rb').read()
     finally:
         os.unlink(p)
     ihdr, actl, fctls, order = png_parse(data)
@@ -670,7 +660,10 @@ def check_png(f):
         if exp.get('bitdepth', 8) == 16:
             # Pillow 只给 8-bit 高字节（灰度档是 I;16，单样本一格）；低字节由构造表钉死
             # （sample = hi*256 + lo），所以这里比较 hi，并把灰度的单样本展开成 RGBA。
-            want = [(r >> 8, g >> 8, b >> 8, a) for (r, g, b, a) in exp['frames'][i]['px']]
+            # ch=4 时 alpha 也是一个 16-bit 样本（Pillow 同样只给高字节）；ch=1/3 时
+            # 表里的 alpha 是**造出来的 8-bit 常量 255**，不右移。
+            ah = 256 if exp['ch'] == 4 else 1
+            want = [(r >> 8, g >> 8, b >> 8, a // ah) for (r, g, b, a) in exp['frames'][i]['px']]
             got = pf['px']
             if res['mode'] == 'I;16':
                 got = [(p[0] >> 8, p[0] >> 8, p[0] >> 8, p[3]) for p in got]

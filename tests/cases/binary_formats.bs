@@ -1,50 +1,475 @@
+# ================================================================
+# @title: binary 格式解析对拍（ELF32/64 · 大小端 · PE32/PE32+ · Mach-O）
+# @layer: L4
+# @category: test
+# @description: 十三份手写字节夹具逐个喂给 `hub_binfmt_parse`，把**解出来的字段**
+#   打进金标（读数本身就是断言），同时逐字段核对期望值并把**不符**打出来；
+#   另有 **25 份「该拒解」档**（每份从好件改一个字段）钉住越界/上限/魔数那一侧的守卫
+#   —— 拒解档一格都没有过，所以那些守卫此前**全部没被量过**。
+#   ★十三份接受档 = 六份基线 + 两份「边界扩展」+ 五份 Mach-O：`elf64_phnum`（PN_XNUM
+#   扩展计数）与 `pe_dirs_short`（`NumberOfRvaAndSizes=0` 的短数据目录）不是拒解档，
+#   是**让一条 clamp/扩展分支第一次被读到**的接受档；Mach-O（T-BIN-MACHO，§308/§309）
+#   带 2 节 2 符号 + 串表名 + 映像基址，64 位小端 / 32 位小端 / 32 位大端（MH_CIGAM）/
+#   FAT 首架构 / LC_MAIN 入口点五档；段/节/符号/入口三层读数与独立裁判 `macholib` 1.16.4 逐字段吻合（§209）。
+#   ★COFF 符号表（T-BIN-COFF，2026-11-11）：PE 的两份 `.exe` 各带一段真符号表
+#   （含辅助记录与长名），`symbols` 从恒空变成可读数；拒解侧另补三份坏符号表档
+#   （表越界 / 串表长度撒谎 / 条数越政策上限，三份都被 binutils 独立判坏）。
+#   ★这份案体此前是**空转**的：`g_buf` 从声明起没被赋过值，六次都拿空指针喂解析器，
+#   而金标里那句「失败 0 项」是**硬编码的字面量** —— 也就是说解析器整个坏掉它照样绿
+#   （2026-11-02 查出，见 bug.md §287）。夹具那边同时修了一处 PE 布局缺陷：ILT 与
+#   终止描述子重叠，导致两份 .exe **从来没被任何解析器解通过**（旧金标里连一条
+#   读数都没有，所以没人知道）。同一轮还查出 ELF 的「偏移当尺寸」：`e_ehsize` 字段的
+#   **偏移**（40/52）被当成整张头的**长度**用了，头长读数永远差 12（§288）。
+#   期望值的**独立裁判**是 binutils：`readelf -hSW` 与 `objdump -xT` 对同一批字节
+#   给出同样的节数/符号/导入/导出（§209「裁判必须是别人」）；拒解档由生成脚本
+#   逐份让 binutils 再判一次，判不出坏的（政策上限那四档）**当场数出来**。
+#   谁能把这份门禁变红：`tests/tools/inject_binary.py`（36 条反向注入，实测承重 36、
+#   声明式缺口 0 —— 本域声明式缺口 2026-11-12 清零）；★另有一格红**不**由它管 —— `pe32 越界下标回空` 那一条，还原
+#   `bin_slice_ptr` 的守卫会让本案 **exit 139 且零读数**，接住它的是 `tests/run.sh`
+#   的退出码那一格（崩溃不能当判线，§209）。
+# @usage: timeout 120 bin/bshost tests/cases/binary_formats.bs --run --quiet
+# @related: L4-domain/binary/hub_binfmt.bs, L4-domain/binary/hub_macho.bs,
+#   tests/tools/make_binary_fixtures.py, tests/tools/inject_binary.py
+# ================================================================
 import "core.bs"
 import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
 import "L4-domain/system/hub_file.bs"
 import "L4-domain/binary/hub_binary.bs"
 import "L4-domain/binary/hub_elf.bs"
 import "L4-domain/binary/hub_pe.bs"
 import "L4-domain/binary/hub_binfmt.bs"
 
-fn main() -> I32:
-    let g_buf: Ptr = 0 as Ptr
-    let g_n: I32 = 0
-    let b: Ptr
-    let v: HubBinary
+let BAD: I32 = 0
+
+# ---- 读数核对：不符就打一行 `!!`，并计入 BAD（金标里 `!!` 一出现就是红）----
+fn nm(p: Ptr) -> Ptr:
+    when p == 0:
+        return "(nil)" as Ptr
+    return p
+
+fn wi(label: Ptr, got: I64, exp: I64):
+    when got != exp:
+        BAD = BAD + 1
+        hub_println(hub_format(" !! %s: 得到 %ld, 期望 %ld" as Ptr, label, got, exp) as Ptr)
+    return
+
+fn ws(label: Ptr, got: Ptr, exp: Ptr):
+    when got == 0:
+        BAD = BAD + 1
+        hub_println(hub_format(" !! %s: 名字为空, 期望 %s" as Ptr, label, exp) as Ptr)
+        return
+    when hub_str_eq(got, exp) == false:
+        BAD = BAD + 1
+        hub_println(hub_format(" !! %s: 得到 %s, 期望 %s" as Ptr, label, got, exp) as Ptr)
+    return
+
+# ---- 把整个文件读进堆；失败回空指针（调用方负责释放）----
+fn slurp(path: Ptr, out_n: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n <= 0:
+        hub_println(hub_format(" !! %s: 文件大小 %d" as Ptr, path, n) as Ptr)
+        BAD = BAD + 1
+        return 0 as Ptr
+    let f: Ptr = hub_fopen(path, "rb" as Ptr)
+    when f == 0:
+        hub_println(hub_format(" !! %s: 打不开" as Ptr, path) as Ptr)
+        BAD = BAD + 1
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    when buf == 0:
+        hub_fclose(f)
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    when got != n:
+        hub_println(hub_format(" !! %s: 读到 %d, 期望 %d" as Ptr, path, got, n) as Ptr)
+        BAD = BAD + 1
+        ptr_free(buf)
+        return 0 as Ptr
+    ptr_write_i32(out_n, got)
+    return buf
+
+# ---- 一行汇总读数：金标的主体就是这行 ----
+fn show(tag: Ptr, v: HubBinary):
+    hub_println(hub_format("%s fmt=%ld bits=%ld ed=%ld kind=%ld mach=%ld entry=%ld img=%ld hd=%ld isz=%ld sec=%ld seg=%ld sym=%ld exp=%ld imp=%ld err=%ld" as Ptr,
+        tag, v.format as I64, v.bits as I64, v.endian as I64, v.kind as I64,
+        v.machine as I64, v.entry as I64, v.image_base as I64,
+        v.header_size as I64, v.image_size as I64,
+        v.sections.len as I64, v.segments.len as I64, v.symbols.len as I64,
+        v.exports.len as I64, v.imports.len as I64, v.last_error as I64) as Ptr)
+    return
+
+fn dump_sections(v: HubBinary):
     let i: I32 = 0
     loop:
-        when i >= 6:
+        when i >= v.sections.len as I32:
             break
-        when i == 0:
-            g_n = hub_file_size("./tests/data/binary/elf64_le.bin" as Ptr) as I32
-        when i == 1:
-            g_n = hub_file_size("./tests/data/binary/elf64_ext.bin" as Ptr) as I32
-        when i == 2:
-            g_n = hub_file_size("./tests/data/binary/elf32_le.bin" as Ptr) as I32
-        when i == 3:
-            g_n = hub_file_size("./tests/data/binary/elf32_be.bin" as Ptr) as I32
-        when i == 4:
-            g_n = hub_file_size("./tests/data/binary/pe32.exe" as Ptr) as I32
-        when i == 5:
-            g_n = hub_file_size("./tests/data/binary/pe64.exe" as Ptr) as I32
-        when g_n <= 0:
-            hub_println(hub_format(" %d: slurp FAIL" as Ptr, i) as Ptr)
-            i = i + 1
-            continue
-        b = hub_binfmt_parse(g_buf, g_n)
-        when b != 0:
-            v = *(b as *HubBinary)
-            hub_println(hub_format(" %d fmt=%d bits=%d kind=%d sec=%d sym=%d exp=%d imp=%d" as Ptr,
-                i, v.format as I32, v.bits as I32, v.kind as I32,
-                v.sections.len as I32, v.symbols.len as I32,
-                v.exports.len as I32, v.imports.len as I32) as Ptr)
-        when b != 0:
-            hub_binary_free(b)
-        ptr_free(g_buf)
+        let p: Ptr = bin_slice_ptr(v.sections, i)
+        let s: HubBinSection = *(p as *HubBinSection)
+        hub_println(hub_format("   sec[%d] %s type=%ld addr=%ld off=%ld size=%ld" as Ptr,
+            i, nm(s.name), s.type as I64, s.addr as I64, s.offset as I64, s.size as I64) as Ptr)
         i = i + 1
-        continue
+    return
 
-    # 关键断言汇总
-    hub_println(hub_format("verified: 6cases fmt_bits_kind_secsymexpimp" as Ptr) as Ptr)
-    hub_println("== binary_formats 对拍完成，失败 0 项 ==" as Ptr)
-    return 0
+fn dump_syms(v: HubBinary):
+    let i: I32 = 0
+    loop:
+        when i >= v.symbols.len as I32:
+            break
+        let p: Ptr = bin_slice_ptr(v.symbols, i)
+        let s: HubBinSymbol = *(p as *HubBinSymbol)
+        hub_println(hub_format("   sym[%d] %s val=%ld size=%ld kind=%ld shndx=%ld" as Ptr,
+            i, nm(s.name), s.value as I64, s.size as I64, s.kind as I64, s.shndx as I64) as Ptr)
+        i = i + 1
+    return
+
+fn dump_imports(v: HubBinary):
+    let i: I32 = 0
+    loop:
+        when i >= v.imports.len as I32:
+            break
+        let p: Ptr = bin_slice_ptr(v.imports, i)
+        let e: HubBinImport = *(p as *HubBinImport)
+        hub_println(hub_format("   imp[%d] %s ! %s hint=%ld byord=%ld ord=%ld iat=%ld" as Ptr,
+            i, nm(e.module), nm(e.name), e.hint as I64, e.by_ordinal as I64,
+            e.ordinal as I64, e.iat as I64) as Ptr)
+        i = i + 1
+    return
+
+fn dump_exports(v: HubBinary):
+    let i: I32 = 0
+    loop:
+        when i >= v.exports.len as I32:
+            break
+        let p: Ptr = bin_slice_ptr(v.exports, i)
+        let e: HubBinExport = *(p as *HubBinExport)
+        hub_println(hub_format("   exp[%d] %s ord=%ld rva=%ld fwd=%s" as Ptr,
+            i, nm(e.name), e.ordinal as I64, e.rva as I64, nm(e.forwarder)) as Ptr)
+        i = i + 1
+    return
+
+# 解一个文件；成功回结构指针（调用方 free），失败回 0 并已经记一笔 BAD
+fn parse(path: Ptr) -> Ptr:
+    let n: I32 = 0
+    let cell: Ptr = ptr_calloc(1, 4)
+    let buf: Ptr = slurp(path, cell)
+    when buf == 0:
+        ptr_free(cell)
+        return 0 as Ptr
+    let b: Ptr = hub_binfmt_parse(buf, ptr_read_i32(cell))
+    ptr_free(buf)
+    ptr_free(cell)
+    when b == 0:
+        hub_println(hub_format("%s !! REJECT" as Ptr, path) as Ptr)
+        BAD = BAD + 1
+        return 0 as Ptr
+    return b
+
+fn one(tag: Ptr, path: Ptr, fmt: I64, bits: I64, ed: I64, kind: I64, mach: I64, entry: I64, img: I64, hd: I64, isz: I64, sec: I64, seg: I64, sym: I64, expn: I64, impn: I64):
+    let b: Ptr = parse(path)
+    when b == 0:
+        return
+    let v: HubBinary = *(b as *HubBinary)
+    show(tag, v)
+    dump_sections(v)
+    dump_syms(v)
+    dump_imports(v)
+    dump_exports(v)
+    wi("fmt" as Ptr, v.format as I64, fmt)
+    wi("bits" as Ptr, v.bits as I64, bits)
+    wi("endian" as Ptr, v.endian as I64, ed)
+    wi("kind" as Ptr, v.kind as I64, kind)
+    wi("machine" as Ptr, v.machine as I64, mach)
+    wi("entry" as Ptr, v.entry as I64, entry)
+    wi("image_base" as Ptr, v.image_base as I64, img)
+    wi("header_size" as Ptr, v.header_size as I64, hd)
+    wi("image_size" as Ptr, v.image_size as I64, isz)
+    wi("sections" as Ptr, v.sections.len as I64, sec)
+    wi("segments" as Ptr, v.segments.len as I64, seg)
+    wi("symbols" as Ptr, v.symbols.len as I64, sym)
+    wi("exports" as Ptr, v.exports.len as I64, expn)
+    wi("imports" as Ptr, v.imports.len as I64, impn)
+    wi("last_error" as Ptr, v.last_error as I64, 0)
+    hub_binary_free(b)
+    return
+
+# ★want_err 按「改了哪个字段 ⇒ 该落哪一档」从夹具意图推（T-BIN-REJPOLICY，
+#   bug.md §307；纪律同 §279 zip 错码那格：期望从意图推，不从当轮读数裱）。
+fn rej(tag: Ptr, path: Ptr, want_err: I32):
+    let n: I32 = 0
+    let cell: Ptr = ptr_calloc(1, 4)
+    let buf: Ptr = slurp(path, cell)
+    when buf == 0:
+        ptr_free(cell)
+        return
+    let b: Ptr = hub_binfmt_parse(buf, ptr_read_i32(cell))
+    ptr_free(buf)
+    ptr_free(cell)
+    let r: I64 = 0
+    let err: I64 = 0
+    when b == 0:
+        r = 1 as I64
+        err = hub_binfmt_last_error() as I64
+    else:
+        hub_binary_free(b)
+    hub_println(hub_format("%s reject=%ld err=%ld" as Ptr, tag, r, err) as Ptr)
+    when r == 0:
+        BAD = BAD + 1
+        hub_println(hub_format(" !! %s: 本该拒解而解开了" as Ptr, tag) as Ptr)
+    when r == 1 && err != (want_err as I64):
+        BAD = BAD + 1
+        hub_println(hub_format(" !! %s: 拒错码得到 %ld, 期望 %ld" as Ptr, tag, err, want_err as I64) as Ptr)
+    return
+
+fn extra():
+    # ELF64：符号表、动态导入导出、节名（readelf --syms / --dyn-syms 同读数）
+    let b: Ptr = parse("./tests/data/binary/elf64_le.bin" as Ptr)
+    when b != 0:
+        let v: HubBinary = *(b as *HubBinary)
+        let s0: Ptr = bin_slice_ptr(v.symbols, 1)
+        when s0 != 0:
+            let s: HubBinSymbol = *(s0 as *HubBinSymbol)
+            ws("elf64_le sym[1].name" as Ptr, s.name, "foo" as Ptr)
+            wi("elf64_le sym[1].value" as Ptr, s.value as I64, 4198400)
+            wi("elf64_le sym[1].shndx" as Ptr, s.shndx as I64, 1)
+        let sc: Ptr = bin_slice_ptr(v.sections, 1)
+        when sc != 0:
+            ws("elf64_le sec[1].name" as Ptr, (*(sc as *HubBinSection)).name, ".text" as Ptr)
+        let ip: Ptr = bin_slice_ptr(v.imports, 0)
+        when ip != 0:
+            let ie: HubBinImport = *(ip as *HubBinImport)
+            ws("elf64_le imp[0].name" as Ptr, ie.name, "puts" as Ptr)
+            wi("elf64_le imp[0].by_ordinal" as Ptr, ie.by_ordinal as I64, 0)
+        let ep: Ptr = bin_slice_ptr(v.exports, 0)
+        when ep != 0:
+            let ee: HubBinExport = *(ep as *HubBinExport)
+            ws("elf64_le exp[0].name" as Ptr, ee.name, "foo" as Ptr)
+        hub_binary_free(b)
+    # 扩展节表（e_shnum=0 ⇒ 计数搬到 section[0].sh_size）
+    let b2: Ptr = parse("./tests/data/binary/elf64_ext.bin" as Ptr)
+    when b2 != 0:
+        let v2: HubBinary = *(b2 as *HubBinary)
+        wi("elf64_ext sections" as Ptr, v2.sections.len as I64, 5)
+        hub_binary_free(b2)
+    # PE32：导入两条 —— 按名（hint 1 / ExitProcess）与按序号（7）
+    let b3: Ptr = parse("./tests/data/binary/pe32.exe" as Ptr)
+    when b3 != 0:
+        let v3: HubBinary = *(b3 as *HubBinary)
+        let p0: Ptr = bin_slice_ptr(v3.imports, 0)
+        when p0 != 0:
+            let e0: HubBinImport = *(p0 as *HubBinImport)
+            ws("pe32 imp[0].module" as Ptr, e0.module, "KERNEL32.dll" as Ptr)
+            ws("pe32 imp[0].name" as Ptr, e0.name, "ExitProcess" as Ptr)
+            wi("pe32 imp[0].hint" as Ptr, e0.hint as I64, 1)
+            wi("pe32 imp[0].by_ordinal" as Ptr, e0.by_ordinal as I64, 0)
+            wi("pe32 imp[0].iat" as Ptr, e0.iat as I64, 4206656)
+        let p1: Ptr = bin_slice_ptr(v3.imports, 1)
+        when p1 != 0:
+            let e1: HubBinImport = *(p1 as *HubBinImport)
+            wi("pe32 imp[1].by_ordinal" as Ptr, e1.by_ordinal as I64, 1)
+            wi("pe32 imp[1].ordinal" as Ptr, e1.ordinal as I64, 7)
+        let x0: Ptr = bin_slice_ptr(v3.exports, 0)
+        when x0 != 0:
+            let f0: HubBinExport = *(x0 as *HubBinExport)
+            ws("pe32 exp[0].name" as Ptr, f0.name, "Demo" as Ptr)
+            wi("pe32 exp[0].ordinal" as Ptr, f0.ordinal as I64, 5)
+            wi("pe32 exp[0].rva" as Ptr, f0.rva as I64, 4096)
+        # 头字段三读数：`objdump -x` 给同一批字节的 Characteristics / Subsystem /
+        # TimeDateStamp（0x102 / 3=Windows CUI / 0x12345678）。
+        wi("pe32 subsystem" as Ptr, v3.subsystem as I64, 3)
+        wi("pe32 flags" as Ptr, v3.flags as I64, 0x102)
+        wi("pe32 timestamp" as Ptr, v3.timestamp as I64, 0x12345678)
+        # ★**越界下标必须回空指针**：`bin_slice_ptr` 的注释承诺「越界返回 0」，而 §288
+        #   查出的实现是 `ptr_read_ptr(slice_get(...))` —— 空指针进 `ptr_read_ptr` 就是
+        #   SIGSEGV，控制流根本到不了调用方那句 `when p == 0`。这一格是那条修复的证人：
+        #   还原修复 ⇒ 本案 **exit 139 且零读数**，`tests/run.sh` 在非零退出码那一格判 FAIL。
+        #   ★它的红**不是**一条 `!!` 读数，所以 `inject_binary.py` 不把它当判线收录
+        #     （崩溃不能冒充裁判，§209）—— 能跑的那句话是 `bash tests/run.sh binary_formats`。
+        let oob: Ptr = bin_slice_ptr(v3.imports, 99)
+        let oobv: I64 = 0
+        when oob != 0:
+            oobv = 1 as I64
+        wi("pe32 越界下标回空" as Ptr, oobv, 0)
+        # COFF 符号表：四条物化项。辅助记录必须**跳过**（`.text` 的名字若被 aux
+        # 顶掉，这里会先红在 sym[1].name 上）；长名走串表偏移；StorageClass 落在
+        # HubBinSymbol.info（ELF 的 st_info 字段），Type 低字节落在 kind。
+        let c0: Ptr = bin_slice_ptr(v3.symbols, 0)
+        when c0 != 0:
+            let cs0: HubBinSymbol = *(c0 as *HubBinSymbol)
+            ws("pe32 coff sym[0].name" as Ptr, cs0.name, ".file" as Ptr)
+            wi("pe32 coff sym[0].storage" as Ptr, cs0.info as I64, 103)
+            wi("pe32 coff sym[0].shndx" as Ptr, cs0.shndx as I64, 0)
+        let c1: Ptr = bin_slice_ptr(v3.symbols, 1)
+        when c1 != 0:
+            let cs1: HubBinSymbol = *(c1 as *HubBinSymbol)
+            ws("pe32 coff sym[1].name" as Ptr, cs1.name, ".text" as Ptr)
+            wi("pe32 coff sym[1].shndx" as Ptr, cs1.shndx as I64, 1)
+            wi("pe32 coff sym[1].index" as Ptr, cs1.index as I64, 2)
+        let c2: Ptr = bin_slice_ptr(v3.symbols, 2)
+        when c2 != 0:
+            let cs2: HubBinSymbol = *(c2 as *HubBinSymbol)
+            ws("pe32 coff sym[2].name" as Ptr, cs2.name, "_main" as Ptr)
+            wi("pe32 coff sym[2].value" as Ptr, cs2.value as I64, 4096)
+            wi("pe32 coff sym[2].kind" as Ptr, cs2.kind as I64, 32)
+            wi("pe32 coff sym[2].storage" as Ptr, cs2.info as I64, 2)
+            wi("pe32 coff sym[2].index" as Ptr, cs2.index as I64, 4)
+        let c3: Ptr = bin_slice_ptr(v3.symbols, 3)
+        when c3 != 0:
+            let cs3: HubBinSymbol = *(c3 as *HubBinSymbol)
+            ws("pe32 coff sym[3].name" as Ptr, cs3.name, "long_symbol_name" as Ptr)
+            wi("pe32 coff sym[3].index" as Ptr, cs3.index as I64, 5)
+        hub_binary_free(b3)
+    # PE32+：两条导出 —— 普通 + **转发**（forwarder 字符串必须原样带出）
+    let b4: Ptr = parse("./tests/data/binary/pe64.exe" as Ptr)
+    when b4 != 0:
+        let v4: HubBinary = *(b4 as *HubBinary)
+        let q0: Ptr = bin_slice_ptr(v4.exports, 0)
+        when q0 != 0:
+            let g0: HubBinExport = *(q0 as *HubBinExport)
+            ws("pe64 exp[0].name" as Ptr, g0.name, "Demo" as Ptr)
+            wi("pe64 exp[0].ordinal" as Ptr, g0.ordinal as I64, 1)
+            wi("pe64 exp[0].rva" as Ptr, g0.rva as I64, 4096)
+            when g0.forwarder != 0:
+                BAD = BAD + 1
+                hub_println(" !! pe64 exp[0].forwarder: 不该有转发" as Ptr)
+        let q1: Ptr = bin_slice_ptr(v4.exports, 1)
+        when q1 != 0:
+            let g1: HubBinExport = *(q1 as *HubBinExport)
+            ws("pe64 exp[1].name" as Ptr, g1.name, "Forwarded" as Ptr)
+            ws("pe64 exp[1].forwarder" as Ptr, g1.forwarder, "OTHER.Func" as Ptr)
+            wi("pe64 exp[1].ordinal" as Ptr, g1.ordinal as I64, 2)
+        # ★第三条导出：RVA 0x3080 落在 .idata —— **在导出目录之外**的普通函数。
+        #   「是不是转发」的判据是 `dir_rva <= rva < dir_rva+dir_size`，下界由 exp[0]
+        #   （0x1000，目录之前）钉、上界只有这一条钉得住：把上界拿掉，exp[0] 与 exp[1]
+        #   照旧，只有它会去解引用 0x3080 那个 hint 字节 ⇒ 转发判据的两半都有证人。
+        let q2: Ptr = bin_slice_ptr(v4.exports, 2)
+        when q2 != 0:
+            let g2: HubBinExport = *(q2 as *HubBinExport)
+            ws("pe64 exp[2].name" as Ptr, g2.name, "Far" as Ptr)
+            wi("pe64 exp[2].ordinal" as Ptr, g2.ordinal as I64, 3)
+            wi("pe64 exp[2].rva" as Ptr, g2.rva as I64, 0x3080)
+            when g2.forwarder != 0:
+                BAD = BAD + 1
+                hub_println(" !! pe64 exp[2].forwarder: 不该有转发" as Ptr)
+        let r0: Ptr = bin_slice_ptr(v4.imports, 0)
+        when r0 != 0:
+            let h0: HubBinImport = *(r0 as *HubBinImport)
+            ws("pe64 imp[0].module" as Ptr, h0.module, "KERNEL32.dll" as Ptr)
+            wi("pe64 imp[0].iat" as Ptr, h0.iat as I64, 5368721472)
+        # 64-bit 那一档的**按序号导入**：thunk 是 0x80000000_00000007，判据取 bit63、
+        #   序号取低 16 位。★pe32 同族读数早就在，64 位这一档一直没核对过 ——
+        #   「序号掩码取宽」（0xFFFF → 0xFFFF00）那条注入因此**零红**（§288 查出）。
+        let r1: Ptr = bin_slice_ptr(v4.imports, 1)
+        when r1 != 0:
+            let h1: HubBinImport = *(r1 as *HubBinImport)
+            wi("pe64 imp[1].by_ordinal" as Ptr, h1.by_ordinal as I64, 1)
+            wi("pe64 imp[1].ordinal" as Ptr, h1.ordinal as I64, 7)
+        # 同一族读数：0x22 / 2=Windows GUI / 0x22334455。★这一档的**位深**还多钉一处：
+        #   ImageBase 是 opt+24 的 u64（PE32 在 opt+28 的 u32），读错一档就是两个都歪。
+        wi("pe64 subsystem" as Ptr, v4.subsystem as I64, 2)
+        wi("pe64 flags" as Ptr, v4.flags as I64, 0x22)
+        wi("pe64 timestamp" as Ptr, v4.timestamp as I64, 0x22334455)
+        # 64 位这一档的 COFF 符号表：一条节内符号 + 一条长名未定义符号。
+        let d0: Ptr = bin_slice_ptr(v4.symbols, 0)
+        when d0 != 0:
+            let ds0: HubBinSymbol = *(d0 as *HubBinSymbol)
+            ws("pe64 coff sym[0].name" as Ptr, ds0.name, "_start" as Ptr)
+            wi("pe64 coff sym[0].value" as Ptr, ds0.value as I64, 4096)
+            wi("pe64 coff sym[0].kind" as Ptr, ds0.kind as I64, 32)
+            wi("pe64 coff sym[0].shndx" as Ptr, ds0.shndx as I64, 1)
+        let d1: Ptr = bin_slice_ptr(v4.symbols, 1)
+        when d1 != 0:
+            let ds1: HubBinSymbol = *(d1 as *HubBinSymbol)
+            ws("pe64 coff sym[1].name" as Ptr, ds1.name, "pe64_long_symbol" as Ptr)
+            wi("pe64 coff sym[1].shndx" as Ptr, ds1.shndx as I64, 0)
+        hub_binary_free(b4)
+    return
+
+fn main() -> I32:
+    one("elf64_le" as Ptr, "./tests/data/binary/elf64_le.bin" as Ptr,
+        1, 64, 1, 2, 62, 4198400, 4194304, 64, 4352, 5, 2, 4, 1, 1)
+    one("elf64_ext" as Ptr, "./tests/data/binary/elf64_ext.bin" as Ptr,
+        1, 64, 1, 2, 62, 4198400, 4194304, 64, 4352, 5, 2, 4, 1, 1)
+    # PN_XNUM：e_phnum=0xFFFF ⇒ 真实程序头条数从 0 号节的 sh_info 读（=2）。
+    # ★这一档此前没有证人：把 `when phnum_raw == ELF_PN_XNUM` 改成别的值，金标零红。
+    one("elf64_phnum" as Ptr, "./tests/data/binary/elf64_phnum.bin" as Ptr,
+        1, 64, 1, 2, 62, 4198400, 4194304, 64, 4352, 5, 2, 4, 1, 1)
+    one("elf32_le" as Ptr, "./tests/data/binary/elf32_le.bin" as Ptr,
+        1, 32, 1, 1, 3, 134512640, 134512640, 52, 512, 3, 1, 0, 0, 0)
+    one("elf32_be" as Ptr, "./tests/data/binary/elf32_be.bin" as Ptr,
+        1, 32, 2, 1, 8, 4194304, 4194304, 52, 512, 3, 1, 0, 0, 0)
+    # ★PE 的两份夹具现在各带一段**真 COFF 符号表**（T-BIN-COFF）。`sym=` 不再是 0：
+    #   pe32 六条记录（四个真符号 + `.file` / `.text` 的两条辅助记录）= 物化 4 条；
+    #   pe64 两条 = 物化 2 条；pe_dirs_short 是 pe32 的副本，同 4 条。
+    one("pe32" as Ptr, "./tests/data/binary/pe32.exe" as Ptr,
+        2, 32, 1, 1, 332, 4198400, 4194304, 1024, 16384, 3, 0, 4, 1, 2)
+    one("pe64" as Ptr, "./tests/data/binary/pe64.exe" as Ptr,
+        2, 64, 1, 1, 34404, 5368713216, 5368709120, 1024, 16384, 3, 0, 2, 3, 2)
+    # 短数据目录：NumberOfRvaAndSizes=0（optsz 给满 0xE0）⇒ export(0)/import(1)
+    # 两档都不存在，`imports`/`exports` 必须为空而文件照解。
+    # ★这一档此前没有证人：四份 PE 夹具的 nrva 都 ≥16，clamp 分支从不进入。
+    one("pe_dirs_short" as Ptr, "./tests/data/binary/pe_dirs_short.exe" as Ptr,
+        2, 32, 1, 1, 332, 4198400, 4194304, 1024, 16384, 3, 0, 4, 0, 0)
+    # Mach-O（T-BIN-MACHO，2026-11-11）：原生 64 位 LE + LC_SEGMENT_64（2 节）+ LC_SYMTAB（2 符号 + 串表）。
+    #   fmt=3 bits=64 kind=1（MH_EXECUTE）mach=7（cputype=0x01000007，U16 槽位把
+    #   0x01000000 的 64-bit 架构标记裁掉 ⇒ 低 16 位 7 —— schema 层固有上限，§308 记）；
+    #   sec=2 seg=1 sym=2；映像基址/大小取段 vmaddr 最小值与末端最大值（同 ELF PT_LOAD 口径）。
+    #   节名/符号名走堆副本串表；独立裁判 macholib 1.16.4 对同字节读数吻合（§209）。
+    one("macho_le" as Ptr, "./tests/data/binary/macho_le.bin" as Ptr,
+        3, 64, 1, 1, 7, 0, 4294967296, 32, 4096, 2, 1, 2, 0, 0)
+    # 32 位 Mach-O（§309）：LC_SEGMENT 头 56 / 节表 68 / nlist 12 全走另一套布局。
+    #   大端版以 MH_CIGAM 开头（ed=2），与小端版共用同一份结构读数 ⇒ 端序分支被钉住。
+    one("macho32_le" as Ptr, "./tests/data/binary/macho32_le.bin" as Ptr,
+        3, 32, 1, 1, 7, 0, 4096, 28, 8192, 2, 1, 2, 0, 0)
+    one("macho32_be" as Ptr, "./tests/data/binary/macho32_be.bin" as Ptr,
+        3, 32, 2, 1, 7, 0, 4096, 28, 8192, 2, 1, 2, 0, 0)
+    # FAT 容器（§309）：头/`fat_arch` 大端；取首个架构（切片放在 0x1000）⇒ 读数与
+    #   直接解 macho_le 完全一致。★这一档此前没有证人：FAT 分支的字段端序写反也全绿。
+    one("macho_fat" as Ptr, "./tests/data/binary/macho_fat.bin" as Ptr,
+        3, 64, 1, 1, 7, 0, 4294967296, 32, 4096, 2, 1, 2, 0, 0)
+    # LC_MAIN 入口点（§315）：entryoff=0x100 相对 __TEXT 文件起点 ⇒ entry =
+    #   映像基址 0x100000000 + 0x100 = 0x100000100。★此前 Mach-O 的 entry 恒 0
+    #   （ELF/PE 两侧都有真读数）；macholib 的 entry_point_command 读出同一个 0x100。
+    one("macho_main" as Ptr, "./tests/data/binary/macho_main.bin" as Ptr,
+        3, 64, 1, 1, 7, 4294967552, 4294967296, 32, 4096, 1, 1, 1, 0, 0)
+    extra()
+    # ---- 拒解档 ----
+    # 每份都是**从好件改一处**得来（`make_binary_fixtures.py:rejects`），改的就是名字里
+    # 那一个字段。★这一族此前**一格都没有**：六份夹具全走接受路径，于是解析器的
+    # 越界/上限/魔数守卫一条都没被量过（bug.md §288）—— 「空转的门禁」的另一半。
+    rej("r_elf_trunchead" as Ptr, "./tests/data/binary/r_elf_trunchead.bin" as Ptr, HUB_BIN_ERR_TRUNC)
+    rej("r_elf_class" as Ptr, "./tests/data/binary/r_elf_class.bin" as Ptr, HUB_BIN_ERR_UNSUPPORTED)
+    rej("r_elf_data" as Ptr, "./tests/data/binary/r_elf_data.bin" as Ptr, HUB_BIN_ERR_UNSUPPORTED)
+    rej("r_elf_magic" as Ptr, "./tests/data/binary/r_elf_magic.bin" as Ptr, HUB_BIN_ERR_MAGIC)
+    rej("r_elf_shnum" as Ptr, "./tests/data/binary/r_elf_shnum.bin" as Ptr, HUB_BIN_ERR_LIMIT)
+    rej("r_elf_phnum" as Ptr, "./tests/data/binary/r_elf_phnum.bin" as Ptr, HUB_BIN_ERR_LIMIT)
+    rej("r_elf_shstrndx" as Ptr, "./tests/data/binary/r_elf_shstrndx.bin" as Ptr, HUB_BIN_ERR_TABLE)
+    rej("r_elf_shoff" as Ptr, "./tests/data/binary/r_elf_shoff.bin" as Ptr, HUB_BIN_ERR_RANGE)
+    rej("r_elf_shnum_partial" as Ptr, "./tests/data/binary/r_elf_shnum_partial.bin" as Ptr, HUB_BIN_ERR_RANGE)
+    rej("r_pe_sig" as Ptr, "./tests/data/binary/r_pe_sig.bin" as Ptr, HUB_BIN_ERR_MAGIC)
+    rej("r_pe_lfanew" as Ptr, "./tests/data/binary/r_pe_lfanew.bin" as Ptr, HUB_BIN_ERR_MAGIC)
+    rej("r_pe_optsz" as Ptr, "./tests/data/binary/r_pe_optsz.bin" as Ptr, HUB_BIN_ERR_TABLE)
+    rej("r_pe_nsec" as Ptr, "./tests/data/binary/r_pe_nsec.bin" as Ptr, HUB_BIN_ERR_LIMIT)
+    rej("r_pe_secoob" as Ptr, "./tests/data/binary/r_pe_secoob.bin" as Ptr, HUB_BIN_ERR_RANGE)
+    rej("r_pe_impoob" as Ptr, "./tests/data/binary/r_pe_impoob.bin" as Ptr, HUB_BIN_ERR_RANGE)
+    rej("r_pe_expobb" as Ptr, "./tests/data/binary/r_pe_expobb.bin" as Ptr, HUB_BIN_ERR_RANGE)
+    # COFF 符号表新写就的三条守卫：表伸出文件外 / 串表长度撒谎 / 条数越政策上限。
+    rej("r_pe_symtab_oob" as Ptr, "./tests/data/binary/r_pe_symtab_oob.bin" as Ptr, HUB_BIN_ERR_TRUNC)
+    rej("r_pe_symstr_oob" as Ptr, "./tests/data/binary/r_pe_symstr_oob.bin" as Ptr, HUB_BIN_ERR_TRUNC)
+    rej("r_pe_symlimit" as Ptr, "./tests/data/binary/r_pe_symlimit.bin" as Ptr, HUB_BIN_ERR_LIMIT)
+    # Mach-O 拒绝档：魔数对（0xFEEDFACF）但整份头（32 字节）被截断 ⇒ TRUNC。
+    rej("r_macho_trunc" as Ptr, "./tests/data/binary/r_macho_trunc.bin" as Ptr, HUB_BIN_ERR_TRUNC)
+    # FAT 的 nfat_arch 越政策上限（16→17）⇒ LIMIT；32 位段命令 cmdsize < 8 ⇒ TABLE。
+    rej("r_macho_fat_nfat" as Ptr, "./tests/data/binary/r_macho_fat_nfat.bin" as Ptr, HUB_BIN_ERR_LIMIT)
+    rej("r_macho32_cmdsize" as Ptr, "./tests/data/binary/r_macho32_cmdsize.bin" as Ptr, HUB_BIN_ERR_TABLE)
+    # FAT 表被截断（头和半条 fat_arch = 24 字节，整表要 28）⇒ TRUNC，不是「首片越界」的 RANGE。
+    rej("r_macho_fat_short" as Ptr, "./tests/data/binary/r_macho_fat_short.bin" as Ptr, HUB_BIN_ERR_TRUNC)
+    # LC_MAIN 的 cmdsize < 24 ⇒ TABLE（入口点命令长度守卫）。
+    rej("r_macho_main_short" as Ptr, "./tests/data/binary/r_macho_main_short.bin" as Ptr, HUB_BIN_ERR_TABLE)
+    # 符号 `n_strx` 越过串表（== strsize）⇒ NAME(-9)；ELF/PE 两侧同口径，Mach-O 此前
+    #   静默落成空名（§316）。macholib 不校验符号名，这一格没有外部证人，只有自家判据。
+    rej("r_macho_strx" as Ptr, "./tests/data/binary/r_macho_strx.bin" as Ptr, HUB_BIN_ERR_NAME)
+    hub_println(hub_format("verified: 13cases+25rejects fmt_bits_kind_secsymexpimp_hd_isz" as Ptr) as Ptr)
+    hub_println(hub_format("== binary_formats 对拍完成，失败 %d 项 ==" as Ptr, BAD) as Ptr)
+    return BAD

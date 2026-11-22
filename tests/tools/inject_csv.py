@@ -17,7 +17,10 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/document/csv.bs')
-BAK = os.path.join(ROOT, 'tests/data/csv_inject_base.bs')
+# ★键名是 **BASE** 而不是早先那个三字缩写：`tests/inject_base_sync.sh` 按**键名**发现配对
+#   （`SRC`/`BASE`、`TARGET`/`BASE`、`GATE`/`GBASE`，含 2/3/4 后缀），名字不合规的那份基线
+#   整件**逃在同步网外** —— 它落后时这道门照样绿（bug.md §303 查出）。
+BASE = os.path.join(ROOT, 'tests/data/csv_inject_base.bs')
 
 INJS = [
     ("分隔符写死 44（解码侧）",
@@ -69,10 +72,10 @@ def run_one(name, src, a, b):
     if a not in src:
         print('%-40s !! 模式未命中' % name)
         return 'miss'
-    open(SRC, 'w', encoding='utf-8', newline='').write(src.replace(a, b, 1))
+    open(SRC, 'w').write(src.replace(a, b, 1))
     try:
         r = subprocess.run(['./bin/bshost', 'tests/cases/csv_dialect.bs', '--run'],
-                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=25, cwd=ROOT)
+                           capture_output=True, text=True, timeout=25, cwd=ROOT)
     except subprocess.TimeoutExpired:
         print('%-40s !! 超时（注入把解码器弄挂死了）' % name)
         return 'hang'
@@ -86,16 +89,13 @@ def run_one(name, src, a, b):
 def main():
     idx = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     total = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-    src = open(BAK, encoding='utf-8').read()
+    src = open(BASE).read()
     tally = {'red': 0, 'green': 0, 'hang': 0, 'miss': 0}
     for i, (name, a, b) in enumerate(INJS):
         if i % total != idx:
             continue
         tally[run_one(name, src, a, b)] += 1
-    open(SRC, 'w', encoding='utf-8', newline='').write(src)
-    if open(SRC, 'rb').read() != src.encode('utf-8'):
-        print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
-        raise SystemExit(3)
+    open(SRC, 'w').write(src)
     n = tally['red'] + tally['green'] + tally['hang'] + tally['miss']
     print('\n本批：承重 %d / %d（未变红 %d，超时 %d，未命中 %d）'
           % (tally['red'], n, tally['green'], tally['hang'], tally['miss']))

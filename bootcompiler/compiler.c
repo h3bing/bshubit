@@ -122,6 +122,75 @@ static int bscc_has_sep(const char *s) {
     return 0;
 }
 
+/* 诊断里引用一个字节时**不许切开 UTF-8 序列**（bug.md §294；判据 `tests/diag_utf8.sh`）：
+ * ASCII 原样印，>= 0x80 一律印成小写十六进制 `0xNN`。把原始字节直接打进诊断文本会让
+ * **诊断自己**不是合法 UTF-8，于是任何按文本消费它的下游（金标比对、日志、
+ * `utf8_out` 那一族）都得先替它兜着 —— §290 记过一次：同一形状先被当成
+ * 「agent 写坏了会话文件」，逐字节增量解码数出 4854 处**假**位点。
+ * ★BS 侧 `tk_msg_byte`（`L4-domain/compiler/parsercore.bs`）与本函数**逐字节同形**，
+ *   两侧一致性由 `tests/bshost_cross.sh` 与新门 `tests/diag_utf8.sh` 共同把关。 */
+static void fmt_diag_byte(char *out, size_t n, int c) {
+    unsigned char b = (unsigned char)c;
+    if (b < 0x80) snprintf(out, n, "%c", (char)b);
+    else snprintf(out, n, "0x%02x", b);
+}
+
+/* 把**按字节**截断的源码片段退回字符边界：截点落在多字节序列中间时，整段残缺序列
+ * 都不印（不是补 U+FFFD —— 那是对**解码器**的要求；诊断片段该做的是「不印半个字」，
+ * 与 `want` 的这一处不逐字苟同，理由记在 §294）。
+ * 返回可安全打印的前缀长度。BS 侧 `diag_ctx_cut`（`L4-domain/compiler/semacore.bs`）
+ * 与本函数逐分支同形。 */
+static int diag_utf8_backoff(const char *s, int n) {
+    int i, need;
+    unsigned char lead;
+    if (n <= 0) return 0;
+    i = n;
+    while (i > 0 && ((unsigned char)s[i - 1] & 0xC0) == 0x80) i--;   /* 续字节 */
+    if (i == n) {
+        lead = (unsigned char)s[n - 1];
+        if (lead < 0x80) return n;      /* ASCII：本来就完整 */
+        return n - 1;                   /* 首字节后面没有续字节（或非法字节） */
+    }
+    if (i == 0) return 0;                            /* 整段都是续字节 */
+    lead = (unsigned char)s[i - 1];
+    if ((lead & 0xE0) == 0xC0) need = 2;
+    else if ((lead & 0xF0) == 0xE0) need = 3;
+    else if ((lead & 0xF8) == 0xF0) need = 4;
+    else return i - 1;                               /* 非法首字节 */
+    if (n - (i - 1) < need) return i - 1;            /* 序列没走完整 */
+    return n;
+}
+
+/* 行级 UTF-8 清洗（bug.md §328）：上下文行里**任何位置**的非法 / 残缺序列
+ * 都替换成 U+FFFD（EF BF BD），不只处理截断点 —— `ä¸` 后跟 ASCII 时
+ * backoff 对每个字节单独放行，原样进诊断，输出不再是合法 UTF-8。
+ * 返回清洗后的长度（U+FFFD 占 3 字节，按 500 字节缓冲原样可能溢出 ⇒
+ * 调用方缓冲按 512+ 预留，清洗最长膨胀 3 倍于坏字节数；此处按逐字节
+ * 就地写回、坏字节三字节计，输入 ci<500 ⇒ 输出 < 1500 < 2048 安全余量内
+ * 由调用方缓冲保证）。 */
+static int diag_utf8_sanitize(char *s, int n) {
+    int rd = 0, wr = 0;
+    while (rd < n) {
+        unsigned char c = (unsigned char)s[rd];
+        int need = 1, ok = 1, k;
+        if (c < 0x80) need = 1;
+        else if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        else ok = 0;
+        if (ok && rd + need > n) ok = 0;            /* 残缺：行尾截断 */
+        for (k = 1; ok && k < need; k++)
+            if (((unsigned char)s[rd + k] & 0xC0) != 0x80) ok = 0;
+        if (!ok) { s[wr++] = (char)0xEF; s[wr++] = (char)0xBF; s[wr++] = (char)0xBD; rd++; }
+        else {
+            int j;
+            for (j = 0; j < need; j++) s[wr++] = s[rd + j];
+            rd += need;
+        }
+    }
+    return wr;
+}
+
 /* 读 bin/<可执行名>.json 里的一个字符串字段。返回 1 = 读到（out 非空即有效）。
  *
  * 为什么现在才有这个函数（bug.md §78.2）：bin/bshost.json 一直带着
@@ -185,7 +254,10 @@ static int bscc_config_str(const char *key, char *out, size_t outlen) {
     size_t o = 0;
     while (*p && *p != '"') {
         if (*p == '\\' && p[1]) p++;      /* 跳过转义对（值里是路径，用不到但别数错） */
-        if (o + 1 >= outlen) { fclose(f); return 0; }  /* 截断 = 读不成，不给半截 */
+        /* 截断 = 读不成，不给半截。★这里曾多写一句 fclose(f)，而 f 在
+         * 上面 fread 之后已经关过 —— 对已释放的 FILE* 再 fclose 是 UB
+         * （-Wall 实测 use-after-free 告警）。 */
+        if (o + 1 >= outlen) return 0;
         out[o++] = *p++;
     }
     if (*p != '"') return 0;              /* 没闭合 → 读不成 */
@@ -462,11 +534,20 @@ static TokenType lookup_keyword(const char *ident) {
 static Token read_ident(CompilerContext *ctx) {
     char buf[MAX_IDENT_LEN];
     int i = 0, sc = ctx->col;
+    int dropped = 0;
     while (isalnum((unsigned char)peek(ctx)) || peek(ctx) == '_') {
         if (i < MAX_IDENT_LEN - 1) buf[i++] = peek(ctx);
+        else dropped++;
         advance(ctx);
     }
     buf[i] = '\0';
+    /* 放不下就必须说出来：截断后的前缀会被 lookup_keyword 和语义层当成**完整**
+     * 名字，于是两个只在第 MAX_IDENT_LEN 个字符之后才分开的标识符绑到同一个
+     * 符号 —— 静默的错绑定比一次编译失败难查得多。 */
+    if (dropped > 0)
+        bscc_error(ctx, ctx->line, sc,
+                   "[E0001] 标识符超长: 最长 %d 字节, 第 %d 字节起的 %d 个字符被丢弃, 前缀 '%.*s'",
+                   MAX_IDENT_LEN - 1, MAX_IDENT_LEN, dropped, 40, buf);
     Token tok = make_token(ctx, lookup_keyword(buf));
     tok.col = sc;
     snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", buf);
@@ -530,6 +611,10 @@ static Token read_number(CompilerContext *ctx) {
     return tok;
 }
 
+/* D-04 teardown 前向声明 */
+static void registry_add_str(void *p);
+static void registry_add_ast(ASTNode *root);
+
 static Token read_string(CompilerContext *ctx) {
     /* **完整串另存 `str_val`**（2026-10-26）：`Token.lexeme` 是 4096 定长且
      * 内嵌在每个 AST 节点里，抬大会让节点整体膨胀几十倍；但 `lexeme` 实际
@@ -556,7 +641,8 @@ static Token read_string(CompilerContext *ctx) {
                 case 'r': c = '\r'; break; case '\\': c = '\\'; break;
                 case '"': c = '"'; break; case '0': c = '\0'; break;
                 default:
-                    bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法转义序列 '\\%c': 只允许 \\n \\t \\r \\\\ \\\" \\0", e);
+                    { char bb[8]; fmt_diag_byte(bb, sizeof bb, e);
+                      bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法转义序列 '\\%s': 只允许 \\n \\t \\r \\\\ \\\" \\0", bb); }
                     c = e; break;
             }
         } else {
@@ -581,6 +667,7 @@ static Token read_string(CompilerContext *ctx) {
     Token tok = make_token(ctx, TOK_STRING);
     tok.col = sc;
     tok.value.str_val = buf;
+    registry_add_str(buf); /* D-04: 退出统一回收 */
     size_t sl = i < MAX_TOKEN_LEN - 1 ? i : MAX_TOKEN_LEN - 1;
     /* 诊断前缀不得切在多字节字符中间：回退到完整 UTF-8 序列边界。 */
     while (sl > 0 && ((unsigned char)buf[sl] & 0xC0) == 0x80) sl--;
@@ -665,7 +752,7 @@ Token lexer_next_token(CompilerContext *ctx) {
         case ':': advance(ctx); if (peek(ctx) == ':') { advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法运算符 '::': 不支持命名空间, BS 使用平坦命名空间, 用 import 导入"); return make_token(ctx, TOK_ERROR); } return punct_token(ctx, TOK_COLON, ":", sc);
         case '\'': advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0006] 字符字面量不被支持: 请使用整数 0x41 或字符串 \"A\""); return make_token(ctx, TOK_ERROR);
         case '?': advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 非法运算符 '?': 不支持三元运算符, 请使用 when/else 或 match"); return make_token(ctx, TOK_ERROR);
-        default: advance(ctx); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 意外的字符 '%c': 此处不允许出现该字符", c); return make_token(ctx, TOK_ERROR);
+        default: advance(ctx); { char bb[8]; fmt_diag_byte(bb, sizeof bb, c); bscc_error(ctx, ctx->line, ctx->col, "[E0001] 意外的字符 '%s': 此处不允许出现该字符", bb); } return make_token(ctx, TOK_ERROR);
     }
 }
 
@@ -702,6 +789,59 @@ static void parser_error(const char *fmt, ...) {
     char buffer[1024]; vsnprintf(buffer, sizeof(buffer), fmt, args); va_end(args);
     bscc_error(parser_ctx, current_token.line, current_token.col, "%s", buffer);
 }
+
+/* 有界追加：诊断提示里的字段名/函数名直接来自输入，用 strcat 拼 100+ 个
+ * 字段就会打穿固定长度的栈缓冲（ASan 实测 stack-buffer-overflow；100 个
+ * 字段名足够越过 1KB）。诊断可以截断，内存不可以越界。 */
+static void diag_strcat(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || !src) return;
+    size_t used = strlen(dst);
+    if (used + 1 >= cap) return;
+    strncat(dst, src, cap - used - 1);
+}
+
+/* 解析递归硬限。本语言没有 goto/label，嵌套只能来自括号、一元运算与
+ * 缩进块；不设限时一份 5000 层括号的输入会把 C 栈打穿（实测 SIGSEGV，
+ * 而「对畸形输入给诊断而不是崩溃」是编译器本层的契约）。与 bshost 侧
+ * expr_depth（默认 128）同族。
+ *
+ * ★上限不能只按语义拍 128：这个解析器**每层很贵**。一次括号嵌套要走
+ *   parse_primary → parse_paren → parse_expr → 十余个二元运算层，而沿途
+ *   每个函数都按值带一份 4 KB 的 Token（MAX_TOKEN_LEN=4096），实测约
+ *   **32 KB / 层**（-O2, x86-64）。于是 128 层要吃掉 4 MB 栈：
+ *     8 MB 栈 → n=130 报 [E1006]（正常）
+ *     4 MB / 2 MB 栈 → n=130 **SIGSEGV**（护栏还没轮到就先把栈打穿了）
+ *   而 Windows 主线程默认栈只有 1 MB ⇒ 一个 25 层嵌套的表达式就能崩。
+ *   ⇒ 上限按 RLIMIT_STACK 折算（每层按 64 KB 计，含 2 倍余量），并给
+ *   ASan 档单独收紧（红区让每帧变得更大：实测 8 MB 栈上约 120 层就崩）。 */
+#define BSCC_PARSE_MAX_DEPTH 128
+
+static int parse_depth_limit(void) {
+#ifdef __SANITIZE_ADDRESS__
+    /* ASan 给每个栈对象加红区，实测每层约 64 KB；留一倍余量 */
+    return 32;
+#elif defined(_WIN32)
+    /* 主线程默认 1 MB；64 KB/层 ⇒ 16 层是稳的 */
+    return 16;
+#else
+    static int cached = 0;
+    if (cached > 0) return cached;
+    int lim = BSCC_PARSE_MAX_DEPTH;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        unsigned long long per = 64ull * 1024ull;          /* 32 KB 实测 + 100% 余量 */
+        unsigned long long n = (unsigned long long)rl.rlim_cur / per;
+        if (n < 8) n = 8;                                   /* 再小的栈也不给 0 */
+        if (n > (unsigned long long)BSCC_PARSE_MAX_DEPTH) n = BSCC_PARSE_MAX_DEPTH;
+        lim = (int)n;
+    }
+    cached = lim;
+    return cached;
+#endif
+}
+
+static int parse_expr_depth = 0;
+static int parse_block_depth = 0;
 
 typedef struct {
     CompilerContext *ctx;
@@ -756,6 +896,70 @@ static ASTNode* arena_alloc_node(void) {
     return n;
 }
 
+/* ================================================================
+ * D-04 teardown（2026-11-19）：退出前全量回收，detect_leaks=1 可绿。
+ *   登记式：字符串缓冲（read_string）与 AST 根在此登记，atexit 统一回收——
+ *   编译器是一次性进程，按值复制的 Token.str_val 无法安全逐点 free
+ *   （peek/current 同指针多次入 AST），登记表是唯一不漏不重的形态。
+ * ================================================================ */
+typedef struct StrEntry { void *p; struct StrEntry *next; } StrEntry;
+static StrEntry *g_str_registry = NULL;
+static ASTNode *g_ast_roots[8] = {0};
+static int g_ast_root_count = 0;
+
+static void registry_add_str(void *p) {
+    if (!p) return;
+    StrEntry *e = malloc(sizeof(StrEntry));
+    if (!e) return; /* 登记失败仅损失回收，不影响编译正确性 */
+    e->p = p; e->next = g_str_registry; g_str_registry = e;
+}
+
+static void registry_add_ast(ASTNode *root) {
+    if (!root || g_ast_root_count >= 8) return;
+    g_ast_roots[g_ast_root_count++] = root;
+}
+
+static void ast_free_annotations(ASTNode *n) {
+    if (!n) return;
+    if (n->children) {
+        for (int i = 0; i < n->child_count; i++) {
+            if (n->children[i]) ast_free_annotations(n->children[i]); /* 语法失败路径的残缺节点 child 可为 NULL */
+        }
+        free(n->children); n->children = NULL; n->child_count = 0; n->child_capacity = 0;
+    }
+    if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
+}
+
+static void ast_arena_free_all(void);
+/* strdup 进登记表：语义标注多挂在孤儿节点上（重排/替换后根不可达），
+   ast_free 收不到 —— 8 处标注分配统一走此 helper，atexit 兜底。 */
+static char *sem_strdup(const char *s) {
+    char *d = strdup(s);
+    registry_add_str(d);
+    return d;
+}
+
+static void registry_clear_asts(void) { g_ast_root_count = 0; }
+
+static void bscc_teardown_atexit(void) {
+    for (int i = 0; i < g_ast_root_count; i++) ast_free_annotations(g_ast_roots[i]);
+    g_ast_root_count = 0;
+    ast_arena_free_all();
+    /* 指针可能同时挂在 AST 节点与登记表（sem_strdup 的串既被 ast_free 放、
+       也在表里；孤儿节点则只靠表）——退出期一次性 O(N²) 去重最稳。 */
+    StrEntry *kept = NULL;
+    StrEntry *e = g_str_registry;
+    while (e) {
+        StrEntry *nx = e->next;
+        int dup = 0;
+        for (StrEntry *k = kept; k; k = k->next) if (k->p == e->p) { dup = 1; break; }
+        if (!dup) { e->next = kept; kept = e; } else free(e);
+        e = nx;
+    }
+    e = kept;
+    while (e) { StrEntry *nx = e->next; free(e->p); free(e); e = nx; }
+    g_str_registry = NULL;
+}
 static void ast_arena_free_all(void) {
     ASTArenaChunk *c = ast_arena_head;
     while (c) {
@@ -986,9 +1190,24 @@ static ASTNode* parse_call(void) {
 }
 
 static ASTNode* parse_primary(void);
+static ASTNode* parse_primary_inner(void);
 static ASTNode* parse_view_construct(void);
 
+/* 包一层只为计深度：parse_primary 里有多处 return，逐个配对递减太容易漏，
+ * 于是把原函数体改成 parse_primary_inner，由本包装器统一增减。 */
 static ASTNode* parse_primary(void) {
+    int depth_limit = parse_depth_limit();
+    if (parse_expr_depth >= depth_limit) {
+        parser_error("[E1006] 表达式嵌套过深（超过 %d 层）：请拆成临时变量，或简化括号/一元运算嵌套", depth_limit);
+        return NULL;
+    }
+    parse_expr_depth++;
+    ASTNode *node = parse_primary_inner();
+    parse_expr_depth--;
+    return node;
+}
+
+static ASTNode* parse_primary_inner(void) {
 
     ASTNode *node = NULL;
     switch (current_token.type) {
@@ -1145,6 +1364,12 @@ static ASTNode* parse_expr(void) {
  * 迁移写法: let mut r: T = 缺省值; when 条件: r = A else: r = B */
 
  static ASTNode* parse_block(int base_indent) {
+     int depth_limit = parse_depth_limit();
+     if (parse_block_depth >= depth_limit) {
+         parser_error("[E1007] 语句块嵌套过深（超过 %d 层）：请拆分函数或减少缩进层级", depth_limit);
+         return NULL;
+     }
+     parse_block_depth++;
      ASTNode *n = new_ast_node(AST_BLOCK, current_token);
      while (!check_token(TOK_EOF)) {
          if (current_token.col <= base_indent && current_token.type != TOK_NEWLINE) break;
@@ -1156,6 +1381,7 @@ static ASTNode* parse_expr(void) {
          while (check_token(TOK_SEMICOLON)) next_token();
          while (check_token(TOK_NEWLINE)) next_token();
      }
+     parse_block_depth--;
      return n;
  }
 
@@ -1680,9 +1906,9 @@ static void ast_dump_node(ASTNode *n, int depth, FILE *out) {
 void ast_free(ASTNode *n) {
     if (!n) return;
     for (int i = 0; i < n->child_count; i++) ast_free(n->children[i]);
-    free(n->children); free(n->type_annotation);
+    free(n->children); n->children = NULL; /* type_annotation 归 registry 放（D-04，防 DAG 双 free） */
     ast_live_nodes--;
-    if (ast_live_nodes == 0) ast_arena_free_all();
+    if (ast_live_nodes == 0) { ast_arena_free_all(); registry_clear_asts(); } /* D-04: arena 已放，登记根同步失效 */
 }
 
 /* ================================================================
@@ -1819,22 +2045,23 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
             free(full_path); result = -1; prog->children[i] = NULL; continue;
         }
 
-        /* 解析导入文件 */
-        /* ★**必须堆分配，不能放栈上**（Windows 适配的核心修复之一）：
-           `CompilerContext` 内嵌了 `ViewTable`（`ViewType views[1024]`，每项
-           还有 `ViewField fields[64]`）—— sizeof ≈ **2.1 MB**。一旦按值放栈上，
-           本函数**单帧就 2 MB**：Windows 默认栈只有 1 MB，函数一进立刻
-           STATUS_STACK_OVERFLOW(0xC00000FD)，连报错都来不及打；而 Linux 默认
-           8 MB 栈让它侥幸通过，所以这个坑在 Linux 上开发再久也踩不到。
-           `main` 一直是走 `bscc_init()` 的堆分配，只有**这里**和
-           `bscc_compile` 里 runtime 预解析那处造过栈上副本 —— 两处都改堆。 */
+        /* 解析导入文件。
+         * ★import_ctx 必须上堆：CompilerContext 内嵌 ViewTable
+         *   （1024 × ViewType，每个又带 64 个 ViewField）≈ **2.1 MB**。
+         *   原先它是栈上 `{0}`，而这个函数会在主编译的栈帧之上再压一层
+         *   （bscc_compile 里另有一份同尺寸的 rt_ctx，见那里的注释）。
+         *   两者叠加 ≈ 4.2 MB，2–3 MB 栈的进程在**任何**带 import 的输入上
+         *   直接 SIGSEGV —— 与输入深度无关。 */
         CompilerContext *import_ctx = calloc(1, sizeof(CompilerContext));
         if (!import_ctx) {
-            free(source); free(full_path); result = -1; prog->children[i] = NULL; continue;
+            bscc_error(saved.ctx, imp->line, imp->col, "内存不足: 无法为导入文件分配编译上下文");
+            free(source); free(full_path);
+            result = -1; prog->children[i] = NULL;
+            continue;
         }
         import_ctx->source = source;
         import_ctx->source_len = (int)strlen(source);
-        import_ctx->filename = full_path;   /* 借用：不拥有，收尾只 free(import_ctx) */
+        import_ctx->filename = full_path;   /* 不拥有：与 full_path 一起释放 */
         current_source_file = intern_source_file(full_path);
 
         ParserState saved2 = save_parser_state();
@@ -1859,6 +2086,8 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         if (import_ctx->error_count > 0) {
             for (int e = 0; e < import_ctx->error_count && saved.ctx->error_count < MAX_ERRORS; e++) {
                 if (import_ctx->errors[e]) {
+                    saved.ctx->err_line[saved.ctx->error_count] = import_ctx->err_line[e];
+                    saved.ctx->err_col[saved.ctx->error_count] = import_ctx->err_col[e];
                     saved.ctx->errors[saved.ctx->error_count++] = import_ctx->errors[e];
                     import_ctx->errors[e] = NULL;
                 }
@@ -1896,7 +2125,9 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
         }
 
         import_set_add(visited, full_path);
-        free(import_ctx);   /* 堆分配的上下文，用完即还；filename 是借用不能随它 free */
+        /* 上下文本身不含自有内存（source / filename 归本函数的两个指针所有，
+         * 诊断串已移交给主编译上下文），只释放结构体。 */
+        free(import_ctx);
         free(source); free(full_path);
         imported->child_count = 0;
         ast_free(imported);
@@ -2427,7 +2658,7 @@ static void check_expr(ASTNode *n) {
             }
             if (!n->type_annotation) {
                 Symbol *s = find_sym(sem_scope, n->token.lexeme);
-                if (s) { n->type_annotation = strdup(s->data_type); if (!n->type_annotation) return; }
+                if (s) { n->type_annotation = sem_strdup(s->data_type); if (!n->type_annotation) return; }
             }
             break;
         case AST_CALL_EXPR:
@@ -2442,7 +2673,7 @@ static void check_expr(ASTNode *n) {
                         bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1024] countof 实参必须是静态表全局名. 改法: 先声明 let 表名: [视图名; _] = [...], 再 countof(表名)");
                     } else {
                         if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
-                        n->type_annotation = strdup("I32");
+                        n->type_annotation = sem_strdup("I32");
                         if (!n->type_annotation) return;
                         n->token.value.int_val = ts->table_count;
                     }
@@ -2473,7 +2704,7 @@ static void check_expr(ASTNode *n) {
                         }
                         /* 重分析同一节点时先释放旧标注，避免覆盖泄漏（LSP 长驻场景） */
                         if (n->type_annotation) { free(n->type_annotation); n->type_annotation = NULL; }
-                        n->type_annotation = strdup(s->return_type ? s->return_type : "Void"); if (!n->type_annotation) return;
+                        n->type_annotation = sem_strdup(s->return_type ? s->return_type : "Void"); if (!n->type_annotation) return;
                         /* 禁止 free(string): 检查函数名为 free 且参数为 string 类型 */
                         if ((strcmp(f->token.lexeme, "free") == 0 || strcmp(f->token.lexeme, "hub_free") == 0) && n->child_count >= 2) {
                             ASTNode *arg = n->children[1];
@@ -2498,11 +2729,11 @@ static void check_expr(ASTNode *n) {
                                 /* 构建调用链消息 */
                                 char chain[1024] = "";
                                 for (int si = 0; si < sem_fn_stack_depth; si++) {
-                                    if (si > 0) strcat(chain, " → ");
-                                    strcat(chain, sem_fn_stack[si]);
+                                    if (si > 0) diag_strcat(chain, sizeof(chain), " → ");
+                                    diag_strcat(chain, sizeof(chain), sem_fn_stack[si]);
                                 }
-                                strcat(chain, " → ");
-                                strcat(chain, f->token.lexeme);
+                                diag_strcat(chain, sizeof(chain), " → ");
+                                diag_strcat(chain, sizeof(chain), f->token.lexeme);
                                 bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1011] 检测到互递归调用: %s. 互递归可能导致无限代码生成, 请使用单层递归或循环替代", chain);
                             }
                         }
@@ -2589,14 +2820,14 @@ static void check_expr(ASTNode *n) {
                         const char *field_name = n->children[1]->token.lexeme;
                         ViewField *vf = view_find_field(vt, field_name);
                         if (vf) {
-                            n->type_annotation = strdup(vf->type); if (!n->type_annotation) return;
+                            n->type_annotation = sem_strdup(vf->type); if (!n->type_annotation) return;
                         } else {
                             char avail_hint[1024]; avail_hint[0] = '\0';
                             for (int k = 0; k < vt->field_count; k++) {
-                                if (k > 0) strcat(avail_hint, ", ");
-                                strcat(avail_hint, vt->fields[k].name);
-                                strcat(avail_hint, ": ");
-                                strcat(avail_hint, vt->fields[k].type);
+                                if (k > 0) diag_strcat(avail_hint, sizeof(avail_hint), ", ");
+                                diag_strcat(avail_hint, sizeof(avail_hint), vt->fields[k].name);
+                                diag_strcat(avail_hint, sizeof(avail_hint), ": ");
+                                diag_strcat(avail_hint, sizeof(avail_hint), vt->fields[k].type);
                             }
                             bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view '%s' 没有字段 '%s'. 可用字段: %s", base_type, field_name, avail_hint);
                         }
@@ -2631,9 +2862,9 @@ static void check_expr(ASTNode *n) {
                             /* 构建正确写法提示 */
                             char fields_hint[2048]; fields_hint[0] = '\0';
                             for (int k = 0; k < vt->field_count; k++) {
-                                if (k > 0) strcat(fields_hint, ", ");
-                                strcat(fields_hint, vt->fields[k].name);
-                                strcat(fields_hint, ": ...");
+                                if (k > 0) diag_strcat(fields_hint, sizeof(fields_hint), ", ");
+                                diag_strcat(fields_hint, sizeof(fields_hint), vt->fields[k].name);
+                                diag_strcat(fields_hint, sizeof(fields_hint), ": ...");
                             }
                             bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view 构造缺少字段 '%s.%s'. 需要提供所有字段. 正确写法: %s { %s }", vtype, vt->fields[i].name, vtype, fields_hint);
                         }
@@ -2647,8 +2878,8 @@ static void check_expr(ASTNode *n) {
                         if (!found) {
                             char avail_hint[1024]; avail_hint[0] = '\0';
                             for (int k = 0; k < vt->field_count; k++) {
-                                if (k > 0) strcat(avail_hint, ", ");
-                                strcat(avail_hint, vt->fields[k].name);
+                                if (k > 0) diag_strcat(avail_hint, sizeof(avail_hint), ", ");
+                                diag_strcat(avail_hint, sizeof(avail_hint), vt->fields[k].name);
                             }
                             bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "view '%s' 没有字段 '%s'. 可用字段: %s", vtype, provided_names[j], avail_hint);
                         }
@@ -2831,7 +3062,7 @@ static void check_expr(ASTNode *n) {
                 size_t len = strlen(pt) - 1;
                 memcpy(deref_buf, pt, len);
                 deref_buf[len] = '\0';
-                n->type_annotation = strdup(deref_buf); if (!n->type_annotation) return;
+                n->type_annotation = sem_strdup(deref_buf); if (!n->type_annotation) return;
             } else {
                 n->type_annotation = pt ? strdup(pt) : strdup("unknown"); if (!n->type_annotation) return;
             }
@@ -2878,7 +3109,7 @@ static void check_expr(ASTNode *n) {
         default: break;
     }
     const char *et = expr_type(n);
-    if (strcmp(et, "unknown") != 0) { n->type_annotation = strdup(et); if (!n->type_annotation) return; }
+    if (strcmp(et, "unknown") != 0) { n->type_annotation = sem_strdup(et); if (!n->type_annotation) return; }
 }
 
 static void check_stmt(ASTNode *n) {
@@ -2978,7 +3209,7 @@ static void check_stmt(ASTNode *n) {
                         if (type_mismatch)
                             bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1008] 类型不匹配: 变量 '%s' 声明为 %s, 但初始化表达式类型为 %s. 请使用 'as' 显式转换, 例如: 表达式 as %s", vn, explicit_type, init_type, explicit_type);
                     }
-                    n->type_annotation = strdup(var_type); if (!n->type_annotation) return;
+                    n->type_annotation = sem_strdup(var_type); if (!n->type_annotation) return;
                     add_sym(sem_scope, vn, SYM_VARIABLE, var_type, n->line, n->col);
                     /* 统一可变性: let 默认可变 (const 才不可变) */
                     { Symbol *vs = find_sym(sem_scope, vn); if (vs) vs->is_mut = 1; }
@@ -2990,7 +3221,7 @@ static void check_stmt(ASTNode *n) {
                     if (!explicit_type) {
                         bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "类型标注强制: let 语句必须显式标注类型. 正确写法: let %s: 类型, 例如: let %s: I32", vn, vn);
                     }
-                    n->type_annotation = strdup(explicit_type ? explicit_type : "unknown"); if (!n->type_annotation) return;
+                    n->type_annotation = sem_strdup(explicit_type ? explicit_type : "unknown"); if (!n->type_annotation) return;
                     add_sym(sem_scope, vn, SYM_VARIABLE, explicit_type ? explicit_type : "unknown", n->line, n->col);
                     { Symbol *vs = find_sym(sem_scope, vn); if (vs) vs->is_mut = 1; }
                 }
@@ -3051,6 +3282,10 @@ static void check_stmt(ASTNode *n) {
                         }
                     }
                 }
+                if (n->children[0]->type == AST_LITERAL_EXPR)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给字面量赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
+                if (n->children[0]->type == AST_CALL_EXPR)
+                    bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给函数调用结果赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
                 check_expr(n->children[0]); check_expr(n->children[1]);
                 /* 检测 string 移动语义: b = a 会使 a 失效 */
                 if (n->children[1]->type == AST_IDENT_EXPR) {
@@ -3131,7 +3366,8 @@ static void check_stmt(ASTNode *n) {
                 if (has_body || !find_sym(sem_scope, fn))
                     add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
                 Symbol *fs = find_sym(sem_scope, fn);
-                if (fs) { fs->param_count = pc; fs->param_types = pt; fs->return_type = strdup(rt); if (!fs->return_type) return; fs->is_variadic = has_variadic; }
+                if (fs) { fs->param_count = pc; if (fs->param_types && fs->param_types != pt) { for (int pi2 = 0; pi2 < fs->param_count; pi2++) free(fs->param_types[pi2]); free(fs->param_types); } /* D-04 */
+                            fs->param_types = pt; if (fs->return_type) free(fs->return_type); fs->return_type = strdup(rt); if (!fs->return_type) return; fs->is_variadic = has_variadic; }
                 SymbolTable *fs_scope = create_scope(sem_scope);
                 for (int i = 1; i < n->child_count; i++) if (n->children[i]->type == AST_PARAM && n->children[i]->child_count >= 1) {
                     ASTNode *pn = NULL; const char *p = "unknown";
@@ -3262,7 +3498,7 @@ static void check_stmt(ASTNode *n) {
                             ASTNode *c = ch->children[j];
                             if (c->type == AST_IDENT_EXPR) fname = c->token.lexeme;
                             else if (c->type == AST_TYPE_NAME) ftype = c->token.lexeme;
-                            else if (c->type == AST_TYPE_FN) ftype = strdup(type_ast_to_canon(c)); /* fn(Ptr)->I32 (v0.3.0); 必须拷贝: canon_buf 是共享静态缓冲 */
+                            else if (c->type == AST_TYPE_FN) ftype = sem_strdup(type_ast_to_canon(c)); /* 拷贝: canon_buf 共享；临时 ty 登记兜底（vf->type 另 strdup） */ /* fn(Ptr)->I32 (v0.3.0); 必须拷贝: canon_buf 是共享静态缓冲 */
                             else if (c->type == AST_CONST_MARK) fconst = 1;
                             else if (c->type == AST_LITERAL_EXPR && c->token.type == TOK_INTEGER)
                                 foffset = (int)c->token.value.int_val;
@@ -3334,7 +3570,7 @@ static void check_stmt(ASTNode *n) {
                                 ASTNode *c = m->children[k];
                                 if (c->type == AST_IDENT_EXPR) fname = c->token.lexeme;
                                 else if (c->type == AST_TYPE_NAME) ftype = c->token.lexeme;
-                                else if (c->type == AST_TYPE_FN) ftype = strdup(type_ast_to_canon(c)); /* 拷贝: canon_buf 共享 */
+                                else if (c->type == AST_TYPE_FN) ftype = sem_strdup(type_ast_to_canon(c)); /* 拷贝: canon_buf 共享；临时 ty 登记兜底（vf->type 另 strdup） */ /* 拷贝: canon_buf 共享 */
                             }
                             if (!fname) continue;
                             if (strcmp(ftype, "Void") == 0 || strcmp(ftype, "Args") == 0) {
@@ -3535,6 +3771,17 @@ ViewType* view_table_find(ViewTable *table, const char *name) {
     return NULL;
 }
 
+/* D-04: view 表退出回收（name/field 串均为 strdup，挂 ctx 内嵌表） */
+void view_table_free(ViewTable *table) {
+    if (!table) return;
+    for (int i = 0; i < table->count; i++) {
+        ViewType *vt = &table->views[i];
+        free(vt->name);
+        for (int j = 0; j < vt->field_count; j++) { free(vt->fields[j].name); free(vt->fields[j].type); }
+    }
+    table->count = 0;
+}
+
 int view_table_add(ViewTable *table, const char *name, ViewType **out) {
     if (!table || !name) return -1;
     ViewType *existing = view_table_find(table, name);
@@ -3594,6 +3841,7 @@ int semantic_check(CompilerContext *ctx, ASTNode *ast) {
                         add_sym(sem_scope, fn, SYM_FUNCTION, rt, n->line, n->col);
                         Symbol *fs = find_sym(sem_scope, fn);
                         if (!fs) continue;
+                        free(fs->return_type); /* D-04: 重定义覆盖时先放旧串 */
                         fs->return_type = strdup(rt);
                         if (!fs->return_type) return -1;
                         fs->line = n->line; fs->col = n->col;
@@ -3987,7 +4235,10 @@ static int gen_escaped_str(const char *s) {
     out_append("\"");
     return 0;
 }
-static int gen_literal(ASTNode *n) { switch (n->token.type) { case TOK_INTEGER: { long long iv = n->token.value.int_val; if (iv < 0) { const char *lx = n->token.lexeme; if (lx && lx[0]=='0' && lx[1]=='x') return out_format("%su", lx); return out_format("(long long)0x%llxULL", (unsigned long long)iv); } return out_format("%lld", iv); } case TOK_FLOAT: { const char *lex = n->token.lexeme; int slen = strlen(lex); if (slen > 0 && (lex[slen-1] == 'f' || lex[slen-1] == 'F')) { char buf[MAX_TOKEN_LEN]; memcpy(buf, lex, slen-1); buf[slen-1] = '\0'; return out_format("%s", buf); } return out_format("%f", n->token.value.float_val); } case TOK_STRING: return gen_escaped_str(n->token.value.str_val ? n->token.value.str_val : n->token.lexeme); case TOK_BOOL: return out_format("%s", n->token.value.bool_val ? "true" : "false"); case TOK_TRUE: return out_append("true"); case TOK_FALSE: return out_append("false"); case TOK_NULL: return out_append("NULL"); default: return -1; } }
+static int gen_literal(ASTNode *n) { switch (n->token.type) { case TOK_INTEGER: { long long iv = n->token.value.int_val; if (iv < 0) { const char *lx = n->token.lexeme; if (lx && lx[0]=='0' && lx[1]=='x') return out_format("%su", lx); return out_format("(long long)0x%llxULL", (unsigned long long)iv); } return out_format("%lld", iv); } case TOK_FLOAT: { const char *lex = n->token.lexeme; int slen = strlen(lex); if (slen > 0 && (lex[slen-1] == 'f' || lex[slen-1] == 'F')) { char buf[MAX_TOKEN_LEN]; memcpy(buf, lex, slen-1); buf[slen-1] = '\0'; return out_format("%s", buf); } /* §336（T-COMP-LIT6DIG）：无 f 后缀的浮点字面量也按 lexeme 原样吐出 —— %f 六位小数会把
+           小数位 >6 的常数静默改写（0.70710678… 落成 f32(0.707107)，偏 4 ULP）。原样交
+           十进制串给 C 编译器，赋 F32/F64 都由它精确 round，与 f 后缀那支同路径。 */
+      return out_format("%s", lex); } case TOK_STRING: return gen_escaped_str(n->token.value.str_val ? n->token.value.str_val : n->token.lexeme); case TOK_BOOL: return out_format("%s", n->token.value.bool_val ? "true" : "false"); case TOK_TRUE: return out_append("true"); case TOK_FALSE: return out_append("false"); case TOK_NULL: return out_append("NULL"); default: return -1; } }
 /* C 保留字 → 不冲突的用户符号名: 用户函数若与 C 关键字同名 (如 fn double),
  * 直接发射 C 标识符会产生非法 C (int double(int x); → tcc: too many basic types).
  * 统一加 __bs_ 前缀转移, 声明/定义/调用三处必须一致使用。必须定义于 bscc_alias 之前。 */
@@ -5799,6 +6050,10 @@ int codegen_generate(CompilerContext *ctx, ASTNode *ast) {
 #define GCC_PATH getenv("BSCC_GCC") ? getenv("BSCC_GCC") : "/usr/bin/gcc"
 #endif
 #endif
+/* ★TCC_LIB 默认值：Windows 侧仍在用（下方 gcc 后端命令与 EXE 归档供给两处引用；
+ *   Linux 侧 EXE 模式已改由 find_libtcc_archive() 现搜，不再读这个宏 —— 写死
+ *   发行版多架构路径换一家就失效）。bin/<name>.json 的 libtcc_static 字段可覆盖
+ *   两者（见 compile_with_tcc）。 */
 #ifndef TCC_LIB
 #ifdef _WIN32
 #define TCC_LIB getenv("BSCC_TCC_LIB") ? getenv("BSCC_TCC_LIB") : "tcc/libtcc/libtcc.a"
@@ -5876,6 +6131,16 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
     } else {
         compiler = TCC_PATH;
     }
+    /* 运行时头文件目录必须绝对定位：旧参数写死 `-Icompiler`，而仓里的目录
+     * 早已叫 `bootcompiler/` —— 从别处调用时生成的 C 连 bscc_runtime.h 都找不到。
+     * -Wno-error=incompatible-pointer-types：runtime 里 FileHandle(char*) 与
+     * FILE* 是有意的类型双关，gcc 14 默认 C23 会把它当错误。 */
+    char inc_dir[1280];
+    int inc_n = snprintf(inc_dir, sizeof(inc_dir), "%s/bootcompiler", bscc_bin_dir);
+    if (inc_n <= 0 || (size_t)inc_n >= sizeof(inc_dir)) {
+        if (err) *err = strdup("include 路径过长");
+        return -1;
+    }
 #ifdef _WIN32
     /* Linux 那串 `-lm -lz -ltcc -ldl` 在 Windows 上**两条都不成立**：
        - `-ldl` 不存在（Windows 没有 libdl，动态加载走 LoadLibrary）；
@@ -5883,12 +6148,10 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
          tcc/libtcc/libtcc.a —— 直接给**全路径**（TCC_LIB）最省事，也顺带
          绕开 MinGW 的 `-l` 搜索顺序问题。zlib 同理：MinGW 一般不带 -lz，
          缺了就链接失败；本仓 C 产物用到 zlib 的部分走 TCC 内建，不在这里加。 */
-    /* 生成的 C 代码 `#include "bscc_runtime.h"`，该头在 **bootcompiler/** 下。
-       原来这里写 `-Icompiler`：**目录名少了个 boot，而且是相对 cwd 的** ——
-       只要不在项目根调用、或目录名不叫 compiler，这条后端就必然失败。
-       改成用项目根拼绝对路径，顺带把目录名改对。 */
-    char inc_dir[1280];
-    snprintf(inc_dir, sizeof(inc_dir), "%s/bootcompiler", bscc_bin_dir);
+     /* 生成的 C 代码 `#include "bscc_runtime.h"`，该头在 **bootcompiler/** 下。
+        原来这里写 `-Icompiler`：**目录名少了个 boot，而且是相对 cwd 的** ——
+        只要在不在项目根调用、或目录名不叫 compiler，这条后端必然失败。
+        改成用项目根拼绝对路径，顺带把目录名改对（inc_dir 由函数顶部声明并填充）。 */
     char cmd[1536];
     if (backend == BACKEND_GCC)
         snprintf(cmd, sizeof(cmd), "\"%s\" -O2 -I\"%s\" -o \"%s\" \"%s\" \"%s\" -lm", compiler, inc_dir, of, cf, TCC_LIB);
@@ -5914,10 +6177,12 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
         char inc_dir[1280];
         snprintf(inc_dir, sizeof(inc_dir), "%s/bootcompiler", bscc_bin_dir);
         if (backend == BACKEND_GCC) {
-            char *a[] = {(char*)compiler, "-O2", "-I", inc_dir, "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
+            char *a[] = {(char*)compiler, "-O2", "-w", "-Wno-error=incompatible-pointer-types", "-I", inc_dir,
+                         "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", "-lpthread", NULL};
             execvp(compiler, a);
         } else {
-            char *a[] = {(char*)compiler, "-I", inc_dir, "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", NULL};
+            char *a[] = {(char*)compiler, "-I", inc_dir, "-o", (char*)of, (char*)cf,
+                         "-lm", "-lz", "-ltcc", "-ldl", "-lpthread", NULL};
             execvp(compiler, a);
         }
         fprintf(stderr, "无法执行编译器\n"); exit(127);
@@ -5928,6 +6193,52 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
     return -1;
 #endif
 }
+/* libtcc 的 sysinclude 目录由编译期的 CONFIG_TCCDIR 决定。部分发行版
+ * （如 Debian 的 libtcc-dev）只装库、不装 tcc 二进制/头目录，于是
+ * tcc_new() 之后连 <stddef.h> 都找不到（实测：安装 libtcc-dev 而没装
+ * tcc 时，任何 BS 程序都死在 `include file 'stddef.h' not found`）。
+ * 按常见安装位置探测一次；找不到就沿用 libtcc 的编译内置路径。 */
+static void tcc_set_runtime_path(TCCState *s) {
+    const char *cands[] = {
+        "/usr/lib/tcc",
+        "/usr/lib/x86_64-linux-gnu/tcc",
+        "/usr/lib/aarch64-linux-gnu/tcc",
+        "/usr/lib/arm-linux-gnueabihf/tcc",
+        "/usr/lib64/tcc",
+        "/usr/local/lib/tcc",
+        "/usr/local/lib64/tcc",
+        NULL
+    };
+    for (int i = 0; cands[i]; i++) {
+        char p[512];
+        int n = snprintf(p, sizeof(p), "%s/include/stddef.h", cands[i]);
+        if (n > 0 && (size_t)n < sizeof(p) && access(p, R_OK) == 0) {
+            tcc_set_lib_path(s, cands[i]);
+            return;
+        }
+    }
+}
+
+/* libtcc 静态归档的位置随发行版而变（Debian 多架构目录 / Arch /usr/lib /
+ * Fedora /usr/lib64）。只用于「产物里可能调用 tcc_* API」的那一组符号；
+ * 普通程序不需要它，所以找不到就跳过，而不是拿一个不存在的路径让链接失败。 */
+static const char *find_libtcc_archive(void) {
+    const char *cands[] = {
+        "/usr/lib/x86_64-linux-gnu/libtcc.a",
+        "/usr/lib/aarch64-linux-gnu/libtcc.a",
+        "/usr/lib/arm-linux-gnueabihf/libtcc.a",
+        "/usr/lib/libtcc.a",
+        "/usr/lib64/libtcc.a",
+        "/usr/local/lib/libtcc.a",
+        "/usr/local/lib64/libtcc.a",
+        NULL
+    };
+    for (int i = 0; cands[i]; i++) {
+        if (access(cands[i], R_OK) == 0) return cands[i];
+    }
+    return NULL;
+}
+
 /* TCC 编译: 内存编译 + 写入可执行文件 或 直接执行 */
 static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char *output) {
     TCCState *s = tcc_new();
@@ -5963,6 +6274,12 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
             fprintf(stderr, "[E0018] TCC 运行时路径过长被截断 (bin_dir 长度 %zu)，请缩短安装路径\n", strlen(bscc_bin_dir));
         }
     }
+#else
+    /* Linux：libtcc 靠编译期 CONFIG_TCCDIR 找到系统头与 libtcc1.a，无需在此设置。
+     * ★远程版此处曾有 `tcc_set_runtime_path(s)` 一行 —— 仓库自带的 libtcc
+     *   （tcc/libtcc/libtcc.h）**没有这个 API**（实测只有 tcc_set_lib_path），
+     *   系统发行版 libtcc-dev 0.9.27 同样没有；带上它任何平台都编不过，故不保留。
+     *   本地版对应的 Windows 段（set_lib_path + 双保险 sysinclude）见 #ifdef _WIN32。 */
 #endif
 
     /* 写文件用 EXE 模式，直接执行用 MEMORY 模式 */
@@ -6046,10 +6363,15 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
          * 只是这里没取它 —— 配置项写在两处、只有一处生效，正是本仓反复记的
          * 那一族毛病。这里改为直接取 TCC_LIB。 */
         char tcc_lib_buf[1024];
-        const char *tcc_lib = TCC_LIB;
 #ifdef _WIN32
+        const char *tcc_lib = TCC_LIB;
         /* 是否由配置显式指定了「真静态库」——决定走归档还是走 .def（见下） */
         int config_static_given = 0;
+#else
+        /* Linux：现搜 libtcc 归档（写死发行版多架构路径换一家就失效）；
+         * 找不到为 NULL，下方按空判跳过 —— 普通程序不引用 tcc_*，
+         * 加一个不存在的归档反而会让所有 EXE 编译失败。 */
+        const char *tcc_lib = find_libtcc_archive();
 #endif
         if (bscc_config_str("libtcc_static", tcc_lib_buf, sizeof(tcc_lib_buf)) && tcc_lib_buf[0]) {
             tcc_lib = tcc_lib_buf;
@@ -6099,7 +6421,7 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
             }
         }
 #else
-        tcc_add_file(s, tcc_lib);
+        if (tcc_lib) tcc_add_file(s, tcc_lib);
 #endif
     } else {
         /* MEMORY：要符号，不要归档（见上）。修法与理由见 bug.md §78.1：
@@ -6165,10 +6487,31 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
 }
 
 static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char *output, BackendType backend) {
-    (void)backend;
     if (!c_code) { bscc_error(ctx, 0, 0, "无效的输入参数"); return -1; }
 
-    /* 仅使用 libtcc 内存编译: 写文件或直接执行, 不降级到 gcc/命令行 tcc, 不产生临时缓存文件 */
+    /* --backend gcc/cc 此前是**死选项**：main 里照收不误，这里却 `(void)backend`
+     * 一律走 libtcc —— 用户以为换了编译器，实际一个字节都没换。
+     * 现在 EXE 模式真的调外部编译器；MEMORY 模式（--run 的兜底路径）仍走
+     * libtcc，因为「进程内执行」没有等价物。 */
+    if (backend == BACKEND_GCC && output && output[0]) {
+        char *cf = create_temp("bscc_c", ".c");
+        if (cf && write_temp(cf, c_code) == 0) {
+            char *err = NULL;
+            int r = exec_compiler(cf, output, backend, ctx->cc_path, &err);
+            remove_temp(cf);
+            free(cf);
+            if (r != 0) {
+                bscc_error(ctx, 0, 0, "外部编译器失败: %s（可用 --cc 指定编译器，或去掉 --backend 使用内置 libtcc）",
+                           err ? err : "未知原因");
+                free(err);
+            }
+            return r;
+        }
+        free(cf);
+        if (!ctx->quiet) fprintf(stderr, "警告: 无法创建临时文件，退回内置 libtcc\n");
+    }
+
+    /* 默认路径：libtcc 进程内编译（写文件或直接执行），不产生缓存文件 */
     return compile_with_tcc(ctx, c_code, output);
 }
 
@@ -6182,6 +6525,8 @@ static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char
 #define PROGRESS(...) do { if (ctx->json_errors) fprintf(stderr, __VA_ARGS__); else if (!ctx->quiet) printf(__VA_ARGS__); } while(0)
 
 int bscc_compile(CompilerContext *ctx, const char *filename) {
+    /* 库入口也要自守：调用方漏传源文件名时给诊断，而不是 strdup(NULL) 崩掉 */
+    if (!ctx || !filename) { if (ctx) bscc_error(ctx, 0, 0, "缺少输入源文件"); return 1; }
     ctx->filename = strdup(filename);
     if (!ctx->filename) return 1;
     ctx->source = bscc_read_file(filename);
@@ -6190,7 +6535,7 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
     if (lexer_init(ctx) != 0) { bscc_error(ctx, 0, 0, "词法分析器初始化失败"); return 1; }
     /* 主源文件节点需带 source_file，嵌套 import 才能相对各自文件目录解析 */
     current_source_file = intern_source_file(ctx->filename);
-    PROGRESS("🌳 语法分析...\n"); ASTNode *ast = parser_parse(ctx); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
+    PROGRESS("🌳 语法分析...\n"); ASTNode *ast = parser_parse(ctx); registry_add_ast(ast); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
     if (ctx->dump_ast) { PROGRESS("\n=== AST 结构 ===\n"); ast_dump_node(ast, 0, stdout); PROGRESS("\n"); }
 
     /* 提取 base_dir 并合并导入 */
@@ -6218,63 +6563,71 @@ int bscc_compile(CompilerContext *ctx, const char *filename) {
         if (bscc_file_exists(rt_path)) {
             char *rt_src = bscc_read_file(rt_path);
             if (rt_src) {
-                /* 同 merge_imports：CompilerContext ≈ 2.1 MB（内嵌 ViewTable），
-                   放栈上在 Windows 1 MB 栈下必溢出 —— 堆分配。 */
+                /* ★必须上堆：CompilerContext 内嵌 ViewTable（1024 × ViewType，
+                 *   每个 ViewType 又带 64 个 ViewField）≈ **2.1 MB**。原先这里是
+                 *   栈上 `{0}`，而本函数自己的栈帧也不小 —— 在 2–3 MB 栈的进程里
+                 *   （Windows 主线程默认只有 1 MB）**任何一次编译**都会在进入
+                 *   runtime.bs 解析时 SIGSEGV，与输入内容无关。
+                 *   分配失败也只是少了 runtime 声明，不值得崩。 */
                 CompilerContext *rt_ctx = calloc(1, sizeof(CompilerContext));
-                if (!rt_ctx) { free(rt_src); return 1; }
-                rt_ctx->source = rt_src;
-                rt_ctx->source_len = (int)strlen(rt_src);
-                rt_ctx->filename = strdup(rt_path);
-                rt_ctx->quiet = ctx->quiet;
-                rt_ctx->json_errors = ctx->json_errors;
-                ParserState rt_saved = save_parser_state();
-                current_source_file = intern_source_file(rt_path);
-                parser_ctx = rt_ctx;
-                lexer_init(rt_ctx);
-                current_token = lexer_next_token(rt_ctx);
-                peek_token = lexer_next_token(rt_ctx);
-                while (check_token(TOK_NEWLINE)) { next_token(); if (check_token(TOK_EOF)) break; }
-                ASTNode *rt_ast = new_ast_node(AST_PROGRAM, current_token);
-                while (!check_token(TOK_EOF)) {
-                    ASTNode *s = parse_stmt();
-                    if (s) add_child(rt_ast, s); else next_token();
-                    while (check_token(TOK_NEWLINE)) next_token();
-                }
-                restore_parser_state(rt_saved);
-                current_source_file = intern_source_file(ctx->filename);
-                int n_rt = rt_ast->child_count;
-                if (n_rt > 0) {
-                    for (int j = 0; j < n_rt; j++) {
-                        ASTNode *rtn = rt_ast->children[j];
-                        /* 将运行时声明的函数注册为 builtin 符号，避免代码生成阶段重复生成 extern */
-                        if (rtn->type == AST_EXTERN) {
-                            int rstart = (rtn->child_count > 0 && rtn->children[0]->type == AST_LITERAL_EXPR) ? 1 : 0;
-                            for (int ri = rstart; ri < rtn->child_count; ri++) {
-                                ASTNode *rfn = rtn->children[ri];
-                                if (rfn->type == AST_FN_DECL && rfn->child_count >= 1) {
-                                    const char *rn = rfn->children[0]->token.lexeme;
-                                    /* sem_scope 在语义分析阶段才创建；语法阶段为 NULL 时跳过注册，
-                                     * 运行时声明节点已挂到主 AST，语义阶段会正常建立符号 */
-                                    if (sem_scope && !find_sym(sem_scope, rn)) {
-                                        const char *rrt = "Void";
-                                        for (int rj = 1; rj < rfn->child_count; rj++) {
-                                            if (rfn->children[rj]->type == AST_TYPE_NAME) { rrt = rfn->children[rj]->token.lexeme; break; }
+                if (!rt_ctx) {
+                    fprintf(stderr, "警告: 内存不足，跳过 runtime.bs 声明注册\n");
+                    free(rt_src);
+                } else {
+                    rt_ctx->source = rt_src;
+                    rt_ctx->source_len = (int)strlen(rt_src);
+                    rt_ctx->filename = strdup(rt_path);
+                    rt_ctx->quiet = ctx->quiet;
+                    rt_ctx->json_errors = ctx->json_errors;
+                    ParserState rt_saved = save_parser_state();
+                    current_source_file = intern_source_file(rt_path);
+                    parser_ctx = rt_ctx;
+                    lexer_init(rt_ctx);
+                    current_token = lexer_next_token(rt_ctx);
+                    peek_token = lexer_next_token(rt_ctx);
+                    while (check_token(TOK_NEWLINE)) { next_token(); if (check_token(TOK_EOF)) break; }
+                    ASTNode *rt_ast = new_ast_node(AST_PROGRAM, current_token);
+                    while (!check_token(TOK_EOF)) {
+                        ASTNode *s = parse_stmt();
+                        if (s) add_child(rt_ast, s); else next_token();
+                        while (check_token(TOK_NEWLINE)) next_token();
+                    }
+                    restore_parser_state(rt_saved);
+                    current_source_file = intern_source_file(ctx->filename);
+                    int n_rt = rt_ast->child_count;
+                    if (n_rt > 0) {
+                        for (int j = 0; j < n_rt; j++) {
+                            ASTNode *rtn = rt_ast->children[j];
+                            /* 将运行时声明的函数注册为 builtin 符号，避免代码生成阶段重复生成 extern */
+                            if (rtn->type == AST_EXTERN) {
+                                int rstart = (rtn->child_count > 0 && rtn->children[0]->type == AST_LITERAL_EXPR) ? 1 : 0;
+                                for (int ri = rstart; ri < rtn->child_count; ri++) {
+                                    ASTNode *rfn = rtn->children[ri];
+                                    if (rfn->type == AST_FN_DECL && rfn->child_count >= 1) {
+                                        const char *rn = rfn->children[0]->token.lexeme;
+                                        /* sem_scope 在语义分析阶段才创建；语法阶段为 NULL 时跳过注册，
+                                         * 运行时声明节点已挂到主 AST，语义阶段会正常建立符号 */
+                                        if (sem_scope && !find_sym(sem_scope, rn)) {
+                                            const char *rrt = "Void";
+                                            for (int rj = 1; rj < rfn->child_count; rj++) {
+                                                if (rfn->children[rj]->type == AST_TYPE_NAME) { rrt = rfn->children[rj]->token.lexeme; break; }
+                                            }
+                                            add_sym(sem_scope, rn, SYM_FUNCTION, rrt, 0, 0);
+                                            Symbol *rfs = find_sym(sem_scope, rn);
+                                            if (rfs) { if (rfs->return_type) free(rfs->return_type); rfs->return_type = strdup(rrt); rfs->is_builtin = 1; rfs->param_count = 0; }
                                         }
-                                        add_sym(sem_scope, rn, SYM_FUNCTION, rrt, 0, 0);
-                                        Symbol *rfs = find_sym(sem_scope, rn);
-                                        if (rfs) { rfs->return_type = strdup(rrt); rfs->is_builtin = 1; rfs->param_count = 0; }
                                     }
                                 }
                             }
+                            add_child(ast, rtn);
+                            rt_ast->children[j] = NULL;
                         }
-                        add_child(ast, rtn);
-                        rt_ast->children[j] = NULL;
                     }
+                    ast_free(rt_ast);
+                    free(rt_src);
+                    free((char*)rt_ctx->filename);
+                    free(rt_ctx);
                 }
-                ast_free(rt_ast);
-                free(rt_src);
-                free((char*)rt_ctx->filename);
-                free(rt_ctx);   /* 堆分配的 runtime 预解析上下文 */
             }
         }
     }
@@ -6313,7 +6666,7 @@ int bscc_compile_string(CompilerContext *ctx, const char *source, const char *na
     if (!ctx->filename) return 1;
     if (!ctx->lsp_mode) PROGRESS("📖 编译字符串源: %zu 字节\n🔤 词法分析...\n", strlen(ctx->source));
     if (lexer_init(ctx) != 0) { bscc_error(ctx, 0, 0, "词法分析器初始化失败"); return 1; }
-    ASTNode *ast = parser_parse(ctx); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
+    ASTNode *ast = parser_parse(ctx); registry_add_ast(ast); if (!ast) { bscc_error(ctx, 0, 0, "语法分析失败"); return 1; }
     if (ctx->dump_ast) { PROGRESS("\n=== AST 结构 ===\n"); ast_dump_node(ast, 0, stdout); PROGRESS("\n"); }
     if (semantic_check(ctx, ast) != 0) { if (!ctx->lsp_mode) ast_free(ast); return 1; }
     constant_fold(ast);
@@ -6329,7 +6682,9 @@ int bscc_compile_string(CompilerContext *ctx, const char *source, const char *na
 
 CompilerContext* bscc_init(void) { return calloc(1, sizeof(CompilerContext)); }
 
-void bscc_free(CompilerContext *ctx) { if (!ctx) return; free(ctx->source); free(ctx->filename); free(ctx->c_output); free(ctx->cc_path); for (int i = 0; i < ctx->error_count; i++) free(ctx->errors[i]); free(ctx); }
+void view_table_free(ViewTable *table);
+void free_scope(SymbolTable *t);
+void bscc_free(CompilerContext *ctx) { if (!ctx) return; view_table_free(&ctx->view_table); if (ctx->lsp_sym_table) { free_scope(ctx->lsp_sym_table); ctx->lsp_sym_table = NULL; } free(ctx->source); free(ctx->filename); free(ctx->c_output); free(ctx->cc_path); for (int i = 0; i < ctx->error_count; i++) free(ctx->errors[i]); free(ctx); }
 
 /* 合并文件源码映射：把合并行号 line 映射回原单元。
    查 <fname>.srcmap（每行: 合并行<TAB>原基名<TAB>原行），命中返回 1 并写出原基名/原行。
@@ -6364,7 +6719,7 @@ void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
     const char *fname = current_source_file ? current_source_file : (ctx->filename ? ctx->filename : "<unknown>");
     int msglen = strlen(fname) + 32 + strlen(buf);
     /* 添加源码上下文行 */
-    char context_line[512] = "";
+    char context_line[1600] = "";   /* §328: 清洗最坏膨胀 3×500 ⇒ 512 不够 */
     if (ctx->source && line > 0) {
         const char *src = ctx->source;
         int current_line = 1;
@@ -6380,6 +6735,8 @@ void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
                 context_line[ci++] = *p;
                 p++;
             }
+            ci = diag_utf8_backoff(context_line, ci);   /* 截点退回字符边界（§294） */
+            ci = diag_utf8_sanitize(context_line, ci);  /* 行中坏序列 → U+FFFD（§328） */
             context_line[ci] = '\0';
         }
     }
@@ -6396,6 +6753,8 @@ void bscc_error(CompilerContext *ctx, int line, int col, const char *fmt, ...) {
             snprintf(m + n, msz - n, "\n  --> %s", context_line);
         }
     }
+    ctx->err_line[ctx->error_count] = line;
+    ctx->err_col[ctx->error_count] = col;
     ctx->errors[ctx->error_count++] = m;
 }
 
@@ -6408,6 +6767,36 @@ static void bscc_sem_error(CompilerContext *ctx, int line, int col, const char *
     char buf[2048]; vsnprintf(buf, sizeof(buf), fmt, a); va_end(a);
     bscc_error(ctx, line, col, "%s", buf);
     current_source_file = saved_src;
+}
+
+/* 诊断的**规范序**（bug.md §295，缺口格 `T-TOOL-DIAG-XORDERSYNC`）。
+ * 两侧架构不同：BS 侧 `lex_tokens()` 预词法整文件 ⇒ 词法错一律排在语法错之前，
+ * C 侧惰性逐 token ⇒ 两者按读取顺序交错 ⇒ 同一批诊断在两个实现之间没有唯一顺序。
+ * 键取 (行, 列, 消息逐字节) 升序：行/列与 `%s:%d:%d:` 里打印的是同两个数，
+ * 所以「两侧消息多重集相同」蕴含「两侧排序结果逐字节相同」；对用户而言它就是
+ * 从上往下读源码的顺序。★排的位置是**报告层**（`main` 里两个打印分支各自之前各调一次，
+ * 而不是把循环抄进每个打印点）—— 与 BS 侧同一条理由：一条规则抄在多个出口就会漂成三个样（§295）。
+ * 两侧都不动词法架构。
+ * 两侧必须算出同一个全序：`strcmp` 按无符号字节比（C 标准如此），BS 侧那一半
+ * 也按无符号字节比 —— 消息里有中文，有符号比出来的序不一样。 */
+static int bscc_err_before(CompilerContext *ctx, int a, int b) {
+    if (ctx->err_line[a] != ctx->err_line[b]) return ctx->err_line[a] < ctx->err_line[b];
+    if (ctx->err_col[a] != ctx->err_col[b]) return ctx->err_col[a] < ctx->err_col[b];
+    if (!ctx->errors[a] || !ctx->errors[b]) return 0;
+    return strcmp(ctx->errors[a], ctx->errors[b]) < 0;
+}
+
+static void bscc_errors_canonicalize(CompilerContext *ctx) {
+    int n = ctx->error_count;
+    if (n <= 1) return;
+    for (int i = 0; i + 1 < n; i++) {
+        int m = i;
+        for (int j = i + 1; j < n; j++) if (bscc_err_before(ctx, j, m)) m = j;
+        if (m == i) continue;
+        char *e = ctx->errors[i]; ctx->errors[i] = ctx->errors[m]; ctx->errors[m] = e;
+        int l = ctx->err_line[i]; ctx->err_line[i] = ctx->err_line[m]; ctx->err_line[m] = l;
+        int c = ctx->err_col[i]; ctx->err_col[i] = ctx->err_col[m]; ctx->err_col[m] = c;
+    }
 }
 
 /* sizeof(Type) 源码级预展开 (与 frontend.bs sizeof_preprocess 行为一致) */
@@ -6550,6 +6939,7 @@ int main(int argc, char *argv[]) {
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
 #endif
+    atexit(bscc_teardown_atexit); /* D-04 */
     resolve_bin_dir(argv[0]);
     if (argc < 2) { print_usage(argv[0]); return 1; }
     if (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0) {
@@ -6613,6 +7003,15 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    /* 有选项会"吃掉"一个路径实参（--emit-c / --emit-tokens / --emit-ast / -o），
+     * 于是 `bscc --emit-c out.c` 这种漏写源文件的调用到这里 filename 仍是 NULL。
+     * 此前没有这道守卫，bscc_compile 直接 strdup(NULL) ── 实测 SIGSEGV。 */
+    if (!filename) {
+        fprintf(stderr, "错误: 缺少输入源文件（用法: bscc <source.bs> [选项]）\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+
     CompilerContext *ctx = bscc_init(); if (!ctx) { fprintf(stderr, "错误: 无法初始化编译器\n"); return 1; }
     ctx->dump_ast = dump_ast;
     ctx->json_errors = json_errors;
@@ -6659,7 +7058,7 @@ int main(int argc, char *argv[]) {
         ctx->source_len = (int)strlen(ctx->source);
         if (lexer_init(ctx) != 0) { fprintf(stderr, "词法分析器初始化失败\n"); return 1; }
         current_source_file = intern_source_file(filename);
-        ASTNode *ast = parser_parse(ctx);
+        ASTNode *ast = parser_parse(ctx); registry_add_ast(ast);
         FILE *af = (strcmp(emit_ast, "-") == 0) ? stdout : fopen(emit_ast, "wb");
         if (!af) { fprintf(stderr, "无法写入: %s\n", emit_ast); return 1; }
         int rcode = (!ast || ctx->error_count > 0) ? 1 : 0;
@@ -6667,6 +7066,7 @@ int main(int argc, char *argv[]) {
         if (af != stdout) fclose(af);
         if (rcode) {
             fprintf(stderr, "语法错误: %s\n", filename);
+            bscc_errors_canonicalize(ctx);
             for (int i = 0; i < ctx->error_count && i < 3; i++)
                 fprintf(stderr, "  %s\n", ctx->errors[i]);
         }
@@ -6676,6 +7076,7 @@ int main(int argc, char *argv[]) {
     int result = bscc_compile(ctx, filename);
 
     if (ctx->error_count > 0) {
+        bscc_errors_canonicalize(ctx);
         if (ctx->json_errors) {
             fprintf(stdout, "{\"error_count\":%d,\"errors\":[", ctx->error_count);
             for (int i = 0; i < ctx->error_count; i++) {
@@ -6748,15 +7149,28 @@ int main(int argc, char *argv[]) {
         /* --check: 只检查语法和语义，不生成任何输出 */
         result = ctx->error_count > 0 ? 1 : 0;
     } else if (result == 0 && !emit_c) {
+        /* ★out_buf 必须活到本分支末尾：此前它声明在 `if (!out)` 块内，
+         * 出了块 out 就是悬垂指针，随后编译成功那句 printf（以及
+         * compile_with_tcc 里的 strlen）都在读一块已失效的栈内存 ——
+         * ASan 实测 stack-use-after-scope。正常 -O2 碰巧还能印对，
+         * 所以它一直没被看见。 */
+        char out_buf[1024];
         const char *out = output;
+        int out_ok = 1;
         if (!out) {
-            char buf[1024];
-            snprintf(buf, sizeof(buf), "%s.out", filename);
-            char *dot = strrchr(buf, '.');
-            if (dot) strcpy(dot, ".out"); else strcat(buf, ".out");
-            out = buf;
+            int n = snprintf(out_buf, sizeof(out_buf), "%s.out", filename);
+            if (n < 0 || (size_t)n >= sizeof(out_buf)) {
+                bscc_error(ctx, 0, 0, "输出路径过长（超过 %d 字节）：请用 -o 指定输出路径", (int)sizeof(out_buf) - 1);
+                out_ok = 0;
+            } else {
+                char *dot = strrchr(out_buf, '.');
+                if (dot) strcpy(dot, ".out");
+                out = out_buf;
+            }
         }
-        if (run) {
+        if (!out_ok) {
+            result = 1;
+        } else if (run) {
             if (!ctx->quiet) { printf("--- 运行输出 ---\n"); fflush(stdout); }
             /* --run: 编译到临时文件再执行，避免 TCC 内存模式 segfault。
              * ★Windows 下后缀**必须是 .exe**：TCC 的 tcc_output_file 在 Windows

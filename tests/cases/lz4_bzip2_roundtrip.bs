@@ -26,6 +26,13 @@
 #      只有全长不对 ⇒ 多出来的流静默丢掉。判据必须比全长。
 #   E. bzip2 流损坏：魔数改坏 / 块 CRC 改坏 / 尾巴垃圾 / 二流级别位非法 /
 #      流截断 / 容量不足与容量刚好 —— 各判指定错码。
+#   F. LZ4 **裸块**（不经帧容器）的 255 扩展链：链上累计值不设界时加到越过
+#      I32 上界就变负，于是「输出越界」与「输入越界」两道判**双双为假**，
+#      `ll as U64` 成为 ~1.8e19 交给 ptr_memcpy ⇒ SIGSEGV（实测坐实）；
+#      匹配链同一条路不崩，但**默默截断**当成功返回，比崩更难查。
+#      改为链上逐字节判上限后：坏档判指定错码，好档判 ~20000 字节不可压
+#      数据的原样往返 + 容量差一（只补坏档会把上限判写得过紧、把合法长
+#      字面量一起毙掉而全绿）（§285）。
 #
 #   判据一律逐字节相等；长度与内容分开判。
 # @related: L1-base/hub_lz4.bs、L4-domain/compression/hub_lz4_frame.bs、L4-domain/compression/hub_bzip2.bs、tests/tools/make_lz4_bzip2_fixtures.py
@@ -38,15 +45,15 @@
 # ================================================================
 import "core.bs"
 import "L1-base/hub_ptr.bs"
-import "L2-structure/hub_path.bs"
 import "L4-domain/system/hub_file.bs"
 import "L4-domain/system/hub_process.bs"
 import "L4-domain/compression/hub_lz4_frame.bs"
+import "L1-base/hub_lz4.bs"
 import "L4-domain/compression/hub_bzip2.bs"
 
 const DLZ = "./tests/data/lz4"
 const DBZ = "./tests/data/bzip2"
-const TMP = "out/lz4_bzip2_roundtrip_gate"
+const TMP = "/tmp/bs_lz4_bz2_gate"
 
 fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
     let n: I32 = hub_file_size(path) as I32
@@ -223,9 +230,100 @@ fn bz_expect(path: Ptr, extra: Ptr, extra_len: I32, len_adj: I32, cap: I32, want
         return 0
     return 1
 
+# ----------------------------------------------------------------
+# F. 裸块（不经帧容器）的 255 扩展链
+#    判据成对：坏档判**指定错码**（不是判 rc<0，更不是判「没崩」），
+#    好档判**原样往返 + 容量边界两档**——只补坏档会把上限判写得过紧、
+#    把合法长字面量一起毙掉而全绿。
+# ----------------------------------------------------------------
+const WRAP_CHAIN = 8421505   # 15 + 8421505*255 = 2147483790 > I32 上界 2147483647
+
+fn blk_code(name: Ptr, src: Ptr, n: I32, cap: I32, want: I32) -> I32:
+    let out: Ptr = ptr_calloc(1, (cap + 8) as U64)
+    let rc: I32 = hub_lz4_block_decode(src, n, out, cap)
+    when rc != want:
+        hub_println(hub_format("! %-14s rc=%d 期望 %d" as Ptr, name, rc, want))
+    else:
+        hub_println(hub_format("  %-14s ok rc=%d" as Ptr, name, rc))
+    ptr_free(out)
+    ptr_free(src)
+    when rc == want:
+        return 0
+    return 1
+
+# token 高 4 位 =15 ⇒ 字面量长度走 255 扩展链，链尾 0x00 收尾
+fn ll_wrapblk() -> Ptr:
+    let src: Ptr = ptr_calloc(1, (WRAP_CHAIN + 2) as U64)
+    ptr_write_u8(src, 240 as U8)
+    ptr_memset(hub_ptr_add(src, 1), 255, WRAP_CHAIN as U64)
+    ptr_write_u8(hub_ptr_add(src, WRAP_CHAIN + 1), 0 as U8)
+    return src
+
+# token 低 4 位 =15 ⇒ 匹配长度走 255 扩展链；前置一个合法字面量与 off=1 的匹配
+fn ml_wrapblk() -> Ptr:
+    let src: Ptr = ptr_calloc(1, (WRAP_CHAIN + 5) as U64)
+    ptr_write_u8(src, 31 as U8)
+    ptr_write_u8(hub_ptr_add(src, 1), 65 as U8)
+    ptr_write_u8(hub_ptr_add(src, 2), 1 as U8)
+    ptr_write_u8(hub_ptr_add(src, 3), 0 as U8)
+    ptr_memset(hub_ptr_add(src, 4), 255, WRAP_CHAIN as U64)
+    ptr_write_u8(hub_ptr_add(src, WRAP_CHAIN + 4), 0 as U8)
+    return src
+
+# 链没有终止字节：长度一路扩到**输入里已经没有字节**为止。容量给得很足，
+# 所以先撞的是输入界。撤掉输入界 ⇒ memcpy 按 ll 越界读、回的是正数，这一档才红。
+fn ll_overin_blk() -> Ptr:
+    let src: Ptr = ptr_calloc(1, 3001 as U64)
+    ptr_write_u8(src, 240 as U8)
+    ptr_memset(hub_ptr_add(src, 1), 255, 3000 as U64)
+    return src
+
+# LCG 造**不可压**字节：贪心编码器几乎找不到匹配，只写得出一条长字面量序列，
+# 扩展链 ~n/255 字节 —— 这正是「上限判写得太紧」的探测器。
+# 往返两档：容量刚好必须全对（长度与内容分开判），差一字节必须 CAP。
+fn blk_roundtrip(name: Ptr, n: I32) -> I32:
+    let buf: Ptr = ptr_calloc(1, n as U64)
+    let s: U32 = 12345 as U32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        s = (s * 1664525 + 1013904223) as U32
+        ptr_write_u8(hub_ptr_add(buf, i), (((s >> 24) as U32 & 255) as U8))
+        i = i + 1
+    let ecap: I32 = n + n / 2 + 64
+    let enc: Ptr = ptr_calloc(1, ecap as U64)
+    let el: I32 = hub_lz4_block_encode(buf, n, enc, ecap)
+    when el <= 0:
+        hub_println(hub_format("! %-14s 编码失败 rc=%d" as Ptr, name, el))
+        ptr_free(enc)
+        ptr_free(buf)
+        return 1
+    let dec: Ptr = ptr_calloc(1, (n + 8) as U64)
+    let dl: I32 = hub_lz4_block_decode(enc, el, dec, n)
+    let bad: I32 = 0
+    when dl != n:
+        hub_println(hub_format("! %-14s 往返长度 %d != %d" as Ptr, name, dl, n))
+        bad = 1
+    else:
+        let diff: I32 = bytes_diff(buf, dec, n)
+        when diff != 0:
+            hub_println(hub_format("! %-14s 往返 %d/%d 字节不符" as Ptr, name, diff, n))
+            bad = 1
+    let tight: I32 = hub_lz4_block_decode(enc, el, dec, n - 1)
+    when tight != LZ4_ERR_CAP:
+        hub_println(hub_format("! %-14s 差一字节 rc=%d 期望 %d" as Ptr, name, tight, LZ4_ERR_CAP))
+        bad = bad + 1
+    when bad == 0:
+        hub_println(hub_format("  %-14s ok %d 字节往返 + 差一 CAP" as Ptr, name, n))
+    ptr_free(dec)
+    ptr_free(enc)
+    ptr_free(buf)
+    return bad
+
 fn main() -> I32:
     let bad: I32 = 0
-    hub_path_mkdirs(TMP as Ptr, 511 as U32)
+    proc_run(hub_format("mkdir -p %s" as Ptr, TMP) as Ptr)
     hub_println("== A. LZ4 decode 入库夹具（python lz4.frame 产出）逐字节比对 ==" as Ptr)
     bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "text" as Ptr, 64)
     bad = bad + dec_case(DLZ as Ptr, ".lz4" as Ptr, "rand" as Ptr, 64)
@@ -261,7 +359,7 @@ fn main() -> I32:
         return bad + 1
     hub_fwrite(gz, 1, zlen as U64, f)
     hub_fclose(f)
-    let cmd: Ptr = hub_format("python3 -c \"import lz4.frame as f,sys; open(sys.argv[2],chr(119)+chr(98)).write(f.decompress(open(sys.argv[1],chr(114)+chr(98)).read()))\" \"%s\" \"%s\"" as Ptr, gpath, upath)
+    let cmd: Ptr = hub_format("python3 -c 'import lz4.frame as f,sys; open(sys.argv[2],chr(119)+chr(98)).write(f.decompress(open(sys.argv[1],chr(114)+chr(98)).read()))' '%s' '%s'" as Ptr, gpath, upath)
     let prc: I32 = proc_run(cmd)
     when prc != 0:
         hub_println(hub_format("! python lz4 拒收（exit %d）" as Ptr, prc))
@@ -401,5 +499,10 @@ fn main() -> I32:
     ptr_free(raw)
     ptr_free(rlc)
     ptr_free(gz)
+    hub_println("== F. LZ4 裸块 255 扩展链：逐字节判上限（bug.md §285）==" as Ptr)
+    bad = bad + blk_code("字面量链回绕" as Ptr, ll_wrapblk(), WRAP_CHAIN + 2, 4096, (LZ4_ERR_CAP as I32))
+    bad = bad + blk_code("匹配链回绕" as Ptr, ml_wrapblk(), WRAP_CHAIN + 5, 4096, (LZ4_ERR_CAP as I32))
+    bad = bad + blk_code("字面量越输入" as Ptr, ll_overin_blk(), 3001, 200000, (LZ4_ERR_DATA as I32))
+    bad = bad + blk_roundtrip("长字面量往返" as Ptr, 20000)
     hub_println(hub_format("lz4_bzip2_roundtrip fails=%d" as Ptr, bad))
     return bad

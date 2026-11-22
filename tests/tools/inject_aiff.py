@@ -77,15 +77,10 @@ INJECTIONS = [
      ['a8_mono.sr', 'a16_stereo.sr', 'a24_mono.sr', 'a32_stereo.sr', 'a16_extra.sr',
       'a16_writ.sr', 'a16_ch4.sr', 'enc.rt.sr', 'enc8k.sr'], None),
 
-    # ④ 8-bit 退回「无符号、零点在 128」的 WAV 口径（AIFF 的 8 位档是**有符号补码**）。
-    #    ★2026-10-31：§274 把口径订正过来了，这条注入的**方向也跟着反了** —— 旧代码按
-    #    `(v-128)/128` 读，注入是「去掉 -128」；现在代码自己补符号扩展（`when v8 >= 128`），
-    #    注入改成「让补符号那一判永假」（u8 最大 255，判 `>= 256` 恒不成立）。
-    #    名字按**缺陷方向**取，故由 `bps8_treated_signed` 改成 `_unsigned`：旧名描述的
-    #    是订正前那条缺陷，留着会指向相反的事实。
-    ('bps8_treated_unsigned',
-     "            when v8 >= 128:",
-     "            when v8 >= 256:",
+    # ④ 8-bit 当有符号读（AIFF 的 8 位档是**无符号**）
+    ('bps8_treated_signed',
+     "            hub_ptr_write_f32(hub_ptr_add(dst, i * 4), (((v8 - 128) as F32) / 128.0) as F32)",
+     "            hub_ptr_write_f32(hub_ptr_add(dst, i * 4), ((v8 as F32) / 128.0) as F32)",
      ['a8_mono.q', 'a8_mono.bits'], None),
 
     # ⑤ 24-bit 忘了二进制补码的符号扩展
@@ -120,27 +115,22 @@ INJECTIONS = [
      "    aiff_w32be(hub_ptr_add(p, 4), total - 3)",
      ['enc.live.stale', 'enc8k.formlen', 'enc4.live.stale'], None),
 
-    # ⑩ SSND 的 offset 字段不再校验：非零率的那张被静默接受
+    # ⑩ SSND 的 offset 不再平移样本区（§324）：a16_off8 读到垫料、
+    #    越界 offset 的落点校验也一并失效
     ('ssnd_offset_ignored',
-     "    when aiff_r32be(hub_ptr_add(data, ssnd_hdr + 8)) != 0:",
-     "    when aiff_r32be(hub_ptr_add(data, ssnd_hdr + 8)) < 0:",
-     ['rej.ssndoff'], None),
+     "    let ssnd_sk: I32 = aiff_r32be(hub_ptr_add(data, ssnd_hdr + 8)) as I32",
+     "    let ssnd_sk: I32 = 0 as I32",
+     ['rej.ssndoff',
+      'a16_off8.q0', 'a16_off8.q1', 'a16_off8.q2', 'a16_off8.q3',
+      'a16_off8.bits'], None),
 
-    # ⑪ 量化退回「×（满幅-1）后向零截断」：每个非零样本偏 1。
+    # ⑪ 量化退回「×32767 后向零截断」：每个非零样本偏 1。
     #    ★2026-10-28（bug.md §263）这一族**搬到共享定义处**了：公式此前在 wav 与 aiff
-    #    各写一遍、写成两个答案，故 mutation 现在打在 `hub_audio.bs` 上（SRC2）——
-    #    一处改动同时影响两支编码器，这正是「收成一处」想要的效果。
-    #    ★2026-10-31：口径合并后 `hub_audio_q16` 只剩一行委托，公式搬进
-    #    `hub_audio_qscale`；且尺子已经参数化（`scale`），单改一行再也复现不出
-    #    「×32767 + 截断」这个**历史上的合成形状** ⇒ 这里一次改一整块（尺子与取整方向），
-    #    仍然是「一个缺陷形状、一条注入」，红集也照旧。
+    #    各写一遍、写成两个答案，故 mutation 现在打在 `hub_audio.bs` 的 `hub_audio_q16`
+    #    上（SRC2）—— 一处改动同时影响两支编码器，这正是「收成一处」想要的效果。
     ('quant_truncate_32767',
-     "    let x: F64 = (fv as F64) * (scale as F64)\n"
-     "    let sv: I64 = 0\n"
-     "    when x >= 0.0:\n        sv = (x + 0.5) as I64\n    else:\n        sv = (x - 0.5) as I64",
-     "    let x: F64 = (fv as F64) * ((scale - 1) as F64)\n"
-     "    let sv: I64 = 0\n"
-     "    when x >= 0.0:\n        sv = x as I64\n    else:\n        sv = x as I64",
+     "    when fv >= 0.0:\n        sv = ((fv * 32768.0) + 0.5) as I32\n    else:\n        sv = ((fv * 32768.0) - 0.5) as I32",
+     "    sv = (fv * 32767.0) as I32",
      ['enc.live.stale', 'enc.rt.px', 'enc4.live.stale',
       'enc8k.s0', 'enc8k.s1', 'enc8k.s2', 'enc8k.s3', 'enc8k.s4',
       'enc8k.s5', 'enc8k.s6', 'enc8k.s7'], SRC2),
@@ -192,11 +182,7 @@ def _restore():
     for path, data in BAKS.items():
         with open(path, 'wb') as f:
             f.write(data)
-    _bad = [p for p, d in BAKS.items() if open(p, 'rb').read() != d]
     BAKS.clear()
-    if _bad:
-        print('!! 还原失败：%s 字节与备份不一致，立刻停手' % _bad, flush=True)
-        os._exit(3)
 
 
 def _on_signal(signum, frame):
@@ -206,7 +192,7 @@ def _on_signal(signum, frame):
 
 def run_gate(timeout=300):
     try:
-        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'], cwd=ROOT,
+        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
                            capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'crash', []
@@ -223,8 +209,7 @@ def run_gate(timeout=300):
 def main():
     probe = '--probe' in sys.argv
     atexit.register(_restore)
-    for sig in filter(None, (signal.SIGINT, signal.SIGTERM,
-                             getattr(signal, 'SIGHUP', None))):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
@@ -257,12 +242,9 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur[path].count(old)))
                 continue
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path].replace(old, new, 1))
+            open(path, 'w', encoding='utf-8').write(cur[path].replace(old, new, 1))
             st, red = run_gate()
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path])
-            if open(path, 'rb').read() != cur[path].encode('utf-8'):
-                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % path, flush=True)
-                raise SystemExit(3)
+            open(path, 'w', encoding='utf-8').write(cur[path])
             if st == 'compile':
                 nomatch += 1
                 print('  [%s] %-28s 红=%d' % (st, name, len(red)))

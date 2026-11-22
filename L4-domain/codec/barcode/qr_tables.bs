@@ -1,0 +1,882 @@
+# ================================================================
+# @title: QrTables — 二维码的常量表与规格派生量（qrt_ 前缀）
+# @layer: L4-domain/codec/barcode
+# @category: codec
+# @description: ISO/IEC 18004 里「查表 + 纯算术」的那一半：160 行分块表（640 字节十六进制串惰性装载）、GF(256) 对数/反对数表（本原多项式 0x11D，★不是 AES 的 0x1B）、Reed–Solomon 生成多项式（★现场乘出来，不抄表）、格式/版本信息的 BCH 长除、校正图形坐标公式、功能图形落点谓词、以及「可放数据的模块数」的几何计数
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, barcode_err.bs, qr.bs
+# @ai_keywords: qr, qrcode, 二维码, reed-solomon, gf256, bch, alignment, error correction level, 分块表, L4
+# @usage: when qrt_tables() == 0: ...；qrt_total_cw(1, 0)、qrt_function_at(7, 45, 22, 6)
+# @complexity: high
+# ================================================================
+#
+# 五条写在这里而不是藏在实现里的判断：
+#
+# 1) **只有「抄了会错」的表才抄**。分块表 160 行 × 4 字段是规格原文，手抄 640 个数
+#    就是 640 次抄错机会 ⇒ 由 tests/tools/get_qr_ec_table.py 从规格镜像页取数、用表内
+#    恒等式自检后**整段粘贴**（bug.md:769：打表类常量由脚本打印、人只核长度）。
+#    GF 两张表同样粘贴，但被 0x11D 的 α 步进逐格钉住（qrt_gf_check）；而 RS 生成
+#    多项式**绝不抄表** —— 它由 GF 乘法现场乘出来。抄表会把「生成多项式错」和
+#    「GF 表错」合并成一个查不出来的错。
+# 2) ★AES 的 xtime 用 0x1B，QR 要 0x11D。两套表**长得一样能用**：错表产出的码字在
+#    自己那套 GF 里校验子仍是 0，只有第三方判据（qrencode 整图逐模块比对 + 对它方
+#    符号算校验子）能识破。所以这里不复用 L4-domain/crypto/hub_aes.bs 的任何 GF 例程。
+# 3) **功能图形落点只有一份谓词** qrt_function_at()。放置码字、加掩码、数空闲模块
+#    三条路径都问它，不各写一份「哪些格子是功能区」—— 同一条规则写三处正是 §62
+#    禁止的形态，而它出错的后果是「图看着挺完整，扫出来差几个模块」。
+# 4) 可放数据的模块数**由谓词当场数出来**，不抄 ISO 表 47 那张「余数位」。
+#    余数位 = 空位数 − 8×总码字，★必须落在 0..7：这是真判据 —— 表错一行或几何
+#    多算/少算一格都会红。抄表则退化成「表与表对账」。
+# 5) ★校正图形的间隔**必须是偶数**，否则定时线会压在校正图形的边上、两套取值不一致。
+#    interval = 2·ceil((last−first)/(2(n−1)))，首格恒 6、末格恒 side−7。对照官方
+#    v2 [6,18] · v7 [6,22,38] · v19 · v26 · v27 [6,34,62,90,118] · v40
+#    [6,30,58,86,114,142,170]（金标 tests/data/qr/*.qrm 覆盖到 v40）。
+#
+# 拒绝清单（★三处同写：本头注 / tests/cases/qr.bs 的 rc 金标 / plans/gap_todo.bs 账本行）：
+#   · 汉字（Kanji, 模式 8）与 ECI（模式 7）**明确拒绝**，回 QR_ERR_MODE；
+#   · 版本 <1 或 >40 回 QR_ERR_VER；载荷超出所选容量回 QR_ERR_LEN；
+#   · 声明为数字/字母数字却含该字符集之外的字符，回 QR_ERR_MODE（★不是静默退回字节模式）。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/codec/barcode/barcode_err.bs"
+
+# ----------------------------------------------------------------
+# 一、规格常量
+# ----------------------------------------------------------------
+
+const QRT_MIN_VER = 1
+const QRT_MAX_VER = 40
+
+const QRT_ECL_L = 0                 # 下面四个值是「档序号」，不是格式信息里的那两位
+const QRT_ECL_M = 1
+const QRT_ECL_Q = 2
+const QRT_ECL_H = 3
+
+# 模式指示（ISO 表 3）。★8=Kanji、7=ECI 只作为**拒绝**的判别值存在，没有编码器。
+const QRT_MODE_TERMINATOR = 0
+const QRT_MODE_NUMERIC = 1
+const QRT_MODE_ALNUM = 2
+const QRT_MODE_BYTE = 4
+const QRT_MODE_ECI = 7
+const QRT_MODE_KANJI = 8
+
+# qrt_function_at() 的四种落点状态
+const QRT_F_DATA = -1               # 可放数据（参与码字放置与掩码）
+const QRT_F_ZERO = 0                # 功能区，恒亮
+const QRT_F_ONE = 1                 # 功能区，恒暗
+const QRT_F_INFO = 2                # 功能区，值留给格式/版本信息去写
+
+const QRT_GEN_FMT = 0x537           # BCH(15,5) 生成式，次数 10
+const QRT_GEN_FMT_DEG = 10
+const QRT_FMT_XOR = 0x5412          # ★格式信息发出前必须异或的这一层
+const QRT_GEN_VER = 0x1F25          # BCH(18,6) 生成式，次数 12
+const QRT_GEN_VER_DEG = 12
+
+const QRT_PAD1 = 0xEC
+const QRT_PAD2 = 0x11
+
+# ----------------------------------------------------------------
+# 二、抄来的表（分块表 + GF 两张）
+# 行序 = (版本-1)*4 + 档，每行 4 字节：ec, b1, d1, b2
+# ★d2 不落盘：恒等于 d1+1（160 行都验过）；b2==0 时第二组不存在，没人去读它。
+# ----------------------------------------------------------------
+
+const QRT_ECB_HEX: Ptr = "070113000a0110000d010d00110109000a01220010011c00160116001c0110000f0137001a012c001202110016020d0014015000120220001a021800100409001a016c0018022b0012020f0216020b021202440010041b00180413001c040f0014024e0012041f0012020e041a040d011802610016022602160412021a040e021e027400160324021404100418040c04120244021a042b01180613021c060f02140451001e0132041c04160418030c0818025c02160624021a0414061c070e041a046b001608250118081404160c0b041e03730118042805140b1005180b0c0516055701180529051e051807180b0c07180562011c072d03180f13021e030f0d1c016b051c0a2e011c01160f1c020e111e0578011a092b041c1116011c020e131c0371041a032c0b1a1115041a090d101c036b051a03290d1e0f18051c0f0f0a1c0474041a112a001c1116061e1310061c026f071c112e001e07181018220d001e0479051c042f0e1e0b180e1e100f0e1e0675041c062d0e1e0b18101e1e10021a086a041c082f0d1e0718161e160f0d1c0a72021c132e041c1c16061e2110041e087a041c162d031e08171a1e0c0f1c1e03750a1c032d171e04181f1e0b0f1f1e0774071c152d071e0117251e130f1a1e05730a1c132f0a1e0f18191e170f191e0d73031c022e1d1e2a18011e170f1c1e1173001c0a2e171e0a18231e130f231e1173011c0e2e151e1d18131e0b0f2e1e0d73061c0e2e171e2c18071e3b10011e0c79071c0c2f1a1e27180e1e160f291e06790e1c062f221e2e180a1e020f401e117a041c1d2e0e1e31180a1e180f2e1e047a121c0d2e201e30180e1e2a0f201e1475041c282f071e2b18161e0a0f431e1376061c122f1f1e2218221e140f3d" as Ptr
+const QRT_GFEXP_HEX: Ptr = "01020408102040801d3a74e8cd8713264c982d5ab475eac98f03060c183060c09d274e9c254a94356ad4b577eec19f23468c050a142850a05dba69d2b96fdea15fbe61c2992f5ebc65ca890f1e3c78f0fde7d3bb6bd6b17ffee1dfa35bb671e2d9af4386112244880d1a3468d0bd67ce811f3e7cf8edc7933b76ecc5973366cc85172e5cb86ddaa94f9e214284152a54a84d9a2952a455aa49923972e4d5b773e6d1bf63c6913f7efce5d7b37bf6f1ffe3dbab4b963162c495376edca557ae4182193264c88d070e1c3870e0dda753a651a259b279f2f9efc39b2b56ac458a09122448903d7af4f5f7f3fbebcb8b0b162c58b07dfae9cf831b366cd8ad478e01" as Ptr
+const QRT_GFLOG_HEX: Ptr = "0000011902321ac603df33ee1b68c74b0464e00e348def811cc169f8c8084c71058a652fe1240f2135938edaf01282451db5c27d6a27f9b9c99a09784de472a606bf8b6266dd30fde29825b31091228836d094ce8f96dbbdf1d2135c833846401e42b6a3c3487e6e6b3a2854fa85ba3dca5e9b9f0a15792b4ed4e5ac73f3a7570770c0f78c80630d674adeed31c5fe18e3a5997726b8b47c114492d92320892e373fd15b95bccfcd908797b2dcfcbe61f256d3ab142a5d9e843c3953476d41a21f2d43d8b77ba476c41749ec7f0c6ff66ca13b52299d55aafb6086b1bbcc3e5acb595fb09ca9a0510bf516eb7a752cd74faed5e9e6e7ade874d6f4eaa85058af" as Ptr
+
+const QRT_ECB_BYTES = 640           # 160 行 × 4
+const QRT_GF_BYTES = 256
+
+const QRT_TAB_ECB = 0
+const QRT_TAB_EXP = 640
+const QRT_TAB_LOG = 896
+const QRT_TAB_SIZE = 1152
+
+let QRT_TAB: Ptr = null
+
+# 惰性装载：任一段没解满就整体回 0（同 hub_aes —— 半张表比整张错表更难查）
+fn qrt_tables() -> Ptr:
+    when QRT_TAB != 0:
+        return QRT_TAB
+    let t: Ptr = ptr_calloc(1, QRT_TAB_SIZE as U64)
+    when t == 0:
+        return 0 as Ptr
+    when hub_text_hex_to_bin(QRT_ECB_HEX, ptr_add(t, QRT_TAB_ECB), QRT_ECB_BYTES) != QRT_ECB_BYTES:
+        ptr_free(t)
+        return 0 as Ptr
+    when hub_text_hex_to_bin(QRT_GFEXP_HEX, ptr_add(t, QRT_TAB_EXP), QRT_GF_BYTES) != QRT_GF_BYTES:
+        ptr_free(t)
+        return 0 as Ptr
+    when hub_text_hex_to_bin(QRT_GFLOG_HEX, ptr_add(t, QRT_TAB_LOG), QRT_GF_BYTES) != QRT_GF_BYTES:
+        ptr_free(t)
+        return 0 as Ptr
+    QRT_TAB = t
+    return t
+
+# ----------------------------------------------------------------
+# 三、分块表读数（K / 总码字 / 块数都由这四字节算出来，不抄第二份表）
+# ----------------------------------------------------------------
+
+fn qrt_ver_ok(ver: I32) -> Bool:
+    return ver >= QRT_MIN_VER && ver <= QRT_MAX_VER
+
+fn qrt_ecl_ok(ecl: I32) -> Bool:
+    return ecl >= QRT_ECL_L && ecl <= QRT_ECL_H
+
+fn qrt_row(ver: I32, ecl: I32) -> I32:
+    return ((ver - 1) * 4 + ecl) * 4
+
+fn qrt_cell(ver: I32, ecl: I32, k: I32) -> I32:
+    when !qrt_ver_ok(ver) || !qrt_ecl_ok(ecl):
+        return -1
+    let t: Ptr = qrt_tables()
+    when t == 0:
+        return -1
+    return ptr_read_u8(ptr_add(t, qrt_row(ver, ecl) + k)) as I32
+
+fn qrt_ec(ver: I32, ecl: I32) -> I32:
+    return qrt_cell(ver, ecl, 0)
+
+fn qrt_b1(ver: I32, ecl: I32) -> I32:
+    return qrt_cell(ver, ecl, 1)
+
+fn qrt_d1(ver: I32, ecl: I32) -> I32:
+    return qrt_cell(ver, ecl, 2)
+
+fn qrt_b2(ver: I32, ecl: I32) -> I32:
+    return qrt_cell(ver, ecl, 3)
+
+fn qrt_d2(ver: I32, ecl: I32) -> I32:
+    let d1: I32 = qrt_d1(ver, ecl)
+    when d1 < 0:
+        return -1
+    return d1 + 1
+
+fn qrt_blocks(ver: I32, ecl: I32) -> I32:
+    let b1: I32 = qrt_b1(ver, ecl)
+    let b2: I32 = qrt_b2(ver, ecl)
+    when b1 < 0 || b2 < 0:
+        return -1
+    return b1 + b2
+
+fn qrt_data_cw(ver: I32, ecl: I32) -> I32:                # K
+    let b1: I32 = qrt_b1(ver, ecl)
+    let d1: I32 = qrt_d1(ver, ecl)
+    let b2: I32 = qrt_b2(ver, ecl)
+    when b1 < 0 || d1 < 0 || b2 < 0:
+        return -1
+    return b1 * d1 + b2 * (d1 + 1)
+
+fn qrt_total_cw(ver: I32, ecl: I32) -> I32:               # T = K + 块数×每块校验
+    let k: I32 = qrt_data_cw(ver, ecl)
+    let nb: I32 = qrt_blocks(ver, ecl)
+    let ec: I32 = qrt_ec(ver, ecl)
+    when k < 0 || nb < 0 || ec < 0:
+        return -1
+    return k + nb * ec
+
+fn qrt_side(ver: I32) -> I32:
+    when !qrt_ver_ok(ver):
+        return -1
+    return 4 * ver + 17
+
+# 字符计数位宽（ISO 表 5/6/7）：数字 10/12/14、字母数字 9/11/13、字节 8/16/16
+fn qrt_cci(mode: I32, ver: I32) -> I32:
+    when !qrt_ver_ok(ver):
+        return -1
+    when mode == QRT_MODE_NUMERIC:
+        when ver <= 9:
+            return 10
+        when ver <= 26:
+            return 12
+        return 14
+    when mode == QRT_MODE_ALNUM:
+        when ver <= 9:
+            return 9
+        when ver <= 26:
+            return 11
+        return 13
+    when mode == QRT_MODE_BYTE:
+        when ver <= 9:
+            return 8
+        return 16
+    return -1
+
+# ----------------------------------------------------------------
+# 四、字符集（模式判别与「声明模式不符」的拒绝都问这两把尺）
+# 字母数字表：0-9 A-Z 空格 $ % * + - . / :   —— 序号即编码值，★顺序不能变
+# ----------------------------------------------------------------
+
+const QRT_ALNUM_SET: Ptr = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:" as Ptr
+const QRT_ALNUM_N = 45
+
+fn qrt_is_digit(c: I32) -> Bool:
+    return c >= 0x30 && c <= 0x39
+
+fn qrt_alnum_val(c: I32) -> I32:
+    let s: Ptr = QRT_ALNUM_SET
+    let i: I32 = 0
+    loop:
+        when i >= QRT_ALNUM_N:
+            break
+        when (ptr_read_u8(ptr_add(s, i)) as I32) == c:
+            return i
+        i = i + 1
+    return -1
+
+# 载荷字符集 → 模式（与 qrencode 默认路径同判据）：全数字 / 全字母数字 / 否则字节
+fn qrt_mode_of(buf: Ptr, len: I32) -> I32:
+    when buf == null || len < 0:
+        return -1
+    let all_num: Bool = true
+    let all_an: Bool = true
+    let i: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(buf, i)) as I32
+        when !qrt_is_digit(c):
+            all_num = false
+        when qrt_alnum_val(c) < 0:
+            all_an = false
+        i = i + 1
+    when len > 0 && all_num:
+        return QRT_MODE_NUMERIC
+    when len > 0 && all_an:
+        return QRT_MODE_ALNUM
+    return QRT_MODE_BYTE
+
+# ----------------------------------------------------------------
+# 五、位宽与选版（★腿 A 的容量判据与 qr.bs 的选版共用这一份）
+# ----------------------------------------------------------------
+
+# 该 (模式, 长度) 在该版本需要多少位。分组余数的位宽不是一次方，逐档列出来。
+# ★结束符（4 个 0 位）「有地方才加」，**不预留**：官方 v1-L 数字容量 41 位用到
+#   151/152 位，预留 4 位会把上界算小 —— 这条当初就是把几十格判成「越界」的原因。
+fn qrt_payload_bits(mode: I32, plen: I32) -> I32:
+    when plen < 0:
+        return -1
+    when mode == QRT_MODE_NUMERIC:
+        let rn: I32 = plen % 3
+        when rn == 2:
+            return 10 * (plen / 3) + 7
+        when rn == 1:
+            return 10 * (plen / 3) + 4
+        return 10 * (plen / 3)
+    when mode == QRT_MODE_ALNUM:
+        when plen % 2 == 1:
+            return 11 * (plen / 2) + 6
+        return 11 * (plen / 2)
+    when mode == QRT_MODE_BYTE:
+        return 8 * plen
+    return -1
+
+fn qrt_bits(mode: I32, plen: I32, ver: I32) -> I32:
+    let cci: I32 = qrt_cci(mode, ver)
+    let pb: I32 = qrt_payload_bits(mode, plen)
+    when cci < 0 || pb < 0:
+        return -1
+    return 4 + cci + pb
+
+fn qrt_fit_version(mode: I32, plen: I32, ecl: I32) -> I32:
+    when !qrt_ecl_ok(ecl):
+        return -1
+    let ver: I32 = QRT_MIN_VER
+    loop:
+        when ver > QRT_MAX_VER:
+            break
+        let k: I32 = qrt_data_cw(ver, ecl)
+        when k < 0:
+            return -1
+        when qrt_bits(mode, plen, ver) <= k * 8:
+            return ver
+        ver = ver + 1
+    return -1
+
+# 该 (模式, 版本, 档) 装得下的最大字符数 —— 选版扫描用它夹住边界
+fn qrt_max_len(mode: I32, ver: I32, ecl: I32) -> I32:
+    let k: I32 = qrt_data_cw(ver, ecl)
+    let cci: I32 = qrt_cci(mode, ver)
+    when k < 0 || cci < 0:
+        return -1
+    let base: I32 = k * 8 - 4 - cci
+    when base < 0:
+        return -1
+    when mode == QRT_MODE_NUMERIC:
+        let g: I32 = base / 10
+        let r: I32 = base % 10
+        when r >= 7:
+            return 3 * g + 2
+        when r >= 4:
+            return 3 * g + 1
+        return 3 * g
+    when mode == QRT_MODE_ALNUM:
+        when base % 11 >= 6:
+            return 2 * (base / 11) + 1
+        return 2 * (base / 11)
+    when mode == QRT_MODE_BYTE:
+        return base / 8
+    return -1
+
+# ----------------------------------------------------------------
+# 六、GF(256)：本原多项式 0x11D（★不是 AES 的 0x1B）
+# ----------------------------------------------------------------
+
+fn qrt_gf_exp(i: I32) -> I32:
+    when i < 0 || i >= 510:
+        return -1
+    when qrt_tables() == 0:
+        return -1
+    let j: I32 = i
+    when j >= 255:
+        j = j - 255
+    return ptr_read_u8(ptr_add(QRT_TAB, QRT_TAB_EXP + j)) as I32
+
+fn qrt_gf_log(v: I32) -> I32:
+    when v < 0 || v > 255:
+        return -1
+    when qrt_tables() == 0:
+        return -1
+    return ptr_read_u8(ptr_add(QRT_TAB, QRT_TAB_LOG + v)) as I32
+
+fn qrt_gmul(a: I32, b: I32) -> I32:
+    when a < 0 || a > 255 || b < 0 || b > 255:
+        return -1
+    when a == 0 || b == 0:
+        return 0
+    let s: I32 = qrt_gf_log(a) + qrt_gf_log(b)
+    when s >= 255:
+        s = s - 255
+    return qrt_gf_exp(s)
+
+# GF 自检（腿 A）：回「不合格格数」，0 = 全过。
+#   · exp(log(x)) == x 且 log(1) == 0 —— 两张表互为逆；
+#   · exp[i+1] == gmul(exp[i], 2) 且 exp[0] == 1 —— ★这一条把表钉到 0x11D 上：
+#     抄成 AES 的 0x1B 表照样能通过「互为逆」，只有它不能；
+#   · a ^ a == 0：GF 的加法就是异或，「同一项相加抵消」是整个 RS 推导的地基；
+#   · 交换律取一批代表（全 256×256 太贵，且贵出来的覆盖并不更值钱）。
+fn qrt_gf_check() -> I32:
+    let bad: I32 = 0
+    when qrt_tables() == 0:
+        return 1
+    let x: I32 = 1
+    loop:
+        when x >= 256:
+            break
+        when qrt_gf_exp(qrt_gf_log(x)) != x:
+            bad = bad + 1
+        when (x ^ x) != 0:
+            bad = bad + 1
+        x = x + 1
+    when qrt_gf_log(1) != 0:
+        bad = bad + 1
+    when qrt_gf_exp(0) != 1:
+        bad = bad + 1
+    let i: I32 = 0
+    loop:
+        when i >= 255:
+            break
+        let cur: I32 = qrt_gf_exp(i)
+        let nxt: I32 = qrt_gf_exp(i + 1)
+        when cur < 0 || nxt < 0 || qrt_gmul(cur, 2) != nxt:
+            bad = bad + 1
+        i = i + 1
+    when qrt_gmul(0, 123) != 0 || qrt_gmul(123, 0) != 0:
+        bad = bad + 1
+    when qrt_gmul(1, 200) != 200 || qrt_gmul(200, 1) != 200:
+        bad = bad + 1
+    when qrt_gmul(2, 128) != 0x1d:
+        bad = bad + 1
+    let a: I32 = 37
+    loop:
+        when a >= 200:
+            break
+        when qrt_gmul(a, 173) != qrt_gmul(173, a):
+            bad = bad + 1
+        a = a + 1
+    return bad
+
+# ----------------------------------------------------------------
+# 七、Reed–Solomon：生成多项式现场乘出来。out 需 nsym+1 字节，降幂，out[0] 恒 1
+# ----------------------------------------------------------------
+
+fn qrt_genpoly(nsym: I32, out: Ptr) -> I32:
+    when nsym < 1 || nsym > 64 || out == null:
+        return QR_ERR_ARG
+    when qrt_tables() == 0:
+        return QR_ERR_TABLE
+    let g: Ptr = ptr_calloc(1, (2 * (nsym + 2)) as U64)
+    when g == 0:
+        return QR_ERR_TABLE
+    ptr_write_u8(g, 1 as U8)
+    let n: I32 = 1
+    let alpha: I32 = 0
+    loop:
+        when alpha >= nsym:
+            break
+        # r[j] = g[j] ⊕ α^alpha · g[j-1]（g 越界当 0），写进 g+n 那一半
+        let j: I32 = 0
+        loop:
+            when j > n:
+                break
+            let acc: I32 = 0
+            when j < n:
+                acc = ptr_read_u8(ptr_add(g, j)) as I32
+            let lo: I32 = 0
+            when j >= 1:
+                lo = ptr_read_u8(ptr_add(g, j - 1)) as I32
+            ptr_write_u8(ptr_add(g, n + j), (acc ^ qrt_gmul(lo, qrt_gf_exp(alpha))) as U8)
+            j = j + 1
+        let c: I32 = 0
+        loop:
+            when c > n:
+                break
+            ptr_write_u8(ptr_add(g, c), ptr_read_u8(ptr_add(g, n + c)) as U8)
+            c = c + 1
+        n = n + 1
+        alpha = alpha + 1
+    let w: I32 = 0
+    loop:
+        when w >= nsym + 1:
+            break
+        ptr_write_u8(ptr_add(out, w), ptr_read_u8(ptr_add(g, w)) as U8)
+        w = w + 1
+    ptr_free(g)
+    when n != nsym + 1:
+        return QR_ERR_TABLE
+    return 0
+
+# g 的降幂 Horner 求值 g(α^root)
+fn qrt_genpoly_eval(nsym: I32, g: Ptr, root: I32) -> I32:
+    let acc: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= nsym + 1:
+            break
+        acc = qrt_gmul(acc, qrt_gf_exp(root)) ^ (ptr_read_u8(ptr_add(g, j)) as I32)
+        j = j + 1
+    return acc & 255
+
+# 生成多项式自检：nsym 1..30（表里的 ec 上限）每档都要
+#   · 首一、长度 nsym+1；
+#   · 在 α^0..α^(nsym-1) 上取值为 0（★根是定义，g 是乘出来的，二者对上才算数）；
+#   · 末项 == α^(0+1+…+(nsym-1))（根的乘积 = 常数项）。
+fn qrt_genpoly_check() -> I32:
+    let bad: I32 = 0
+    when qrt_tables() == 0:
+        return 1
+    let buf: Ptr = ptr_calloc(1, 68 as U64)
+    when buf == 0:
+        return 1
+    let nsym: I32 = 1
+    loop:
+        when nsym > 30:
+            break
+        when qrt_genpoly(nsym, buf) != 0:
+            bad = bad + 1
+        when ptr_read_u8(buf) as I32 != 1:
+            bad = bad + 1
+        let root: I32 = 0
+        loop:
+            when root >= nsym:
+                break
+            when qrt_genpoly_eval(nsym, buf, root) != 0:
+                bad = bad + 1
+            root = root + 1
+        let prod: I32 = 1
+        let r: I32 = 0
+        loop:
+            when r >= nsym:
+                break
+            prod = qrt_gmul(prod, qrt_gf_exp(r))
+            r = r + 1
+        when prod != ptr_read_u8(ptr_add(buf, nsym)) as I32:
+            bad = bad + 1
+        nsym = nsym + 1
+    ptr_free(buf)
+    return bad
+
+# 一字节一系数的多项式长除余数（★RS 校验子的算法，也是 BCH 的整除判据）
+fn qrt_bch_rem(word: I32, gen: I32, deg: I32) -> I32:
+    let r: I32 = word
+    let i: I32 = 30
+    loop:
+        when i < deg:
+            break
+        when ((r >> i) & 1) == 1:
+            r = r ^ (gen << (i - deg))
+        i = i - 1
+    return r & ((1 << deg) - 1)
+
+# ----------------------------------------------------------------
+# 八、BCH：按位消去最高位的长除（★不用 LFSR 技巧式 —— 技巧式的初值/移位差一格，
+# 出来的仍是「看着像」的 15 位字，只有整除判据能识破）
+# ----------------------------------------------------------------
+
+fn qrt_bch_fmt_raw(data5: I32) -> I32:
+    let v: I32 = data5 << 10
+    let i: I32 = 14
+    loop:
+        when i < QRT_GEN_FMT_DEG:
+            break
+        when ((v >> i) & 1) == 1:
+            v = v ^ (QRT_GEN_FMT << (i - QRT_GEN_FMT_DEG))
+        i = i - 1
+    return (data5 << 10) | (v & 1023)
+
+fn qrt_bch_fmt(data5: I32) -> I32:
+    return qrt_bch_fmt_raw(data5) ^ QRT_FMT_XOR
+
+fn qrt_bch_ver(ver: I32) -> I32:
+    let v: I32 = ver << 12
+    let i: I32 = 17
+    loop:
+        when i < QRT_GEN_VER_DEG:
+            break
+        when ((v >> i) & 1) == 1:
+            v = v ^ (QRT_GEN_VER << (i - QRT_GEN_VER_DEG))
+        i = i - 1
+    return (ver << 12) | (v & 4095)
+
+# 格式信息那两位的档编码：L M Q H → 1 0 3 2（★不是 0 1 2 3，抄顺了整图全错）
+fn qrt_ecl_bits(ecl: I32) -> I32:
+    when ecl == QRT_ECL_L:
+        return 1
+    when ecl == QRT_ECL_M:
+        return 0
+    when ecl == QRT_ECL_Q:
+        return 3
+    when ecl == QRT_ECL_H:
+        return 2
+    return -1
+
+fn qrt_fmt_bits(ecl: I32, mask: I32) -> I32:
+    let eb: I32 = qrt_ecl_bits(ecl)
+    when eb < 0 || mask < 0 || mask > 7:
+        return -1
+    return qrt_bch_fmt((eb << 3) | mask)
+
+# BCH 自检（腿 A）：32 组格式数据码字**未加掩时必须被 G 整除**、加掩后再剥掩回到原值；
+# 34 个版本（7..40）同理；三个官方锚点 0x5412 / 0x77C4 / 0x07C94。
+fn qrt_bch_check() -> I32:
+    let bad: I32 = 0
+    let d: I32 = 0
+    loop:
+        when d >= 32:
+            break
+        let raw: I32 = qrt_bch_fmt_raw(d)
+        when qrt_bch_rem(raw, QRT_GEN_FMT, QRT_GEN_FMT_DEG) != 0:
+            bad = bad + 1
+        when (qrt_bch_fmt(raw >> 10) ^ QRT_FMT_XOR) != raw:
+            bad = bad + 1
+        d = d + 1
+    when qrt_bch_fmt(0) != QRT_FMT_XOR:
+        bad = bad + 1
+    when qrt_fmt_bits(QRT_ECL_L, 0) != 0x77C4:
+        bad = bad + 1
+    let v: I32 = 7
+    loop:
+        when v > 40:
+            break
+        let w: I32 = qrt_bch_ver(v)
+        when qrt_bch_rem(w, QRT_GEN_VER, QRT_GEN_VER_DEG) != 0:
+            bad = bad + 1
+        when w >> 12 != v:
+            bad = bad + 1
+        v = v + 1
+    when qrt_bch_ver(7) != 0x07C94:
+        bad = bad + 1
+    when qrt_ecl_bits(0) != 1 || qrt_ecl_bits(1) != 0:
+        bad = bad + 1
+    when qrt_ecl_bits(2) != 3 || qrt_ecl_bits(3) != 2:
+        bad = bad + 1
+    # ★四个档序号 × 八个掩码 = 32 份要发送的字，逐份「剥掩后可整除」且两两不同。
+    #   这一圈是 qrt_fmt_bits 的真实入口：上面那个循环扫的是 data5 数值本身，
+    #   而 ecl_bits 那层置换错了，扫 data5 是看不见的。
+    let ecl: I32 = 0
+    loop:
+        when ecl > 3:
+            break
+        let m: I32 = 0
+        loop:
+            when m > 7:
+                break
+            let w: I32 = qrt_fmt_bits(ecl, m)
+            when w < 0 || w > 32767:
+                bad = bad + 1
+            when w >= 0 && qrt_bch_rem(w ^ QRT_FMT_XOR, QRT_GEN_FMT, QRT_GEN_FMT_DEG) != 0:
+                bad = bad + 1
+            let p: I32 = 0
+            loop:
+                when p > m:
+                    break
+                when p < m && qrt_fmt_bits(ecl, p) == w:
+                    bad = bad + 1
+                p = p + 1
+            let q: I32 = 0
+            loop:
+                when q >= ecl:
+                    break
+                let r2: I32 = 0
+                loop:
+                    when r2 > 7:
+                        break
+                    when qrt_fmt_bits(q, r2) == w:
+                        bad = bad + 1
+                    r2 = r2 + 1
+                q = q + 1
+            m = m + 1
+        ecl = ecl + 1
+    return bad
+
+# ----------------------------------------------------------------
+# 九、几何：校正图形坐标与功能图形落点谓词（★唯一一份）
+# ----------------------------------------------------------------
+
+fn qrt_align_n(ver: I32) -> I32:
+    when !qrt_ver_ok(ver):
+        return -1
+    when ver == 1:
+        return 0
+    return ver / 7 + 2
+
+fn qrt_align_at(ver: I32, i: I32) -> I32:
+    let n: I32 = qrt_align_n(ver)
+    when n <= 0 || i < 0 || i >= n:
+        return -1
+    let first: I32 = 6
+    let last: I32 = ver * 4 + 10
+    when i == 0:
+        return first
+    when i == n - 1:
+        return last
+    # ★间隔必须偶数，否则定时线会压在校正图形的边上
+    let interval: I32 = 2 * ((last - first + 2 * (n - 1) - 1) / (2 * (n - 1)))
+    return last - interval * (n - 1 - i)
+
+fn qrt_align_near(ver: I32, v: I32) -> I32:
+    let n: I32 = qrt_align_n(ver)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = qrt_align_at(ver, i)
+        when v >= c - 2 && v <= c + 2:
+            return c
+        i = i + 1
+    return -1
+
+fn qrt_fmt_cell(side: I32, x: I32, y: I32) -> Bool:
+    # 第一份：左上角绕定位图形，★必须避开 6 号行/列（那是定时线）
+    when x == 8 && y <= 8 && y != 6:
+        return true
+    when y == 8 && x <= 7 && x != 6:
+        return true
+    # 第二份：右下一横 + 左下一竖
+    when y == 8 && x >= side - 8 && x <= side - 1:
+        return true
+    when x == 8 && y >= side - 7 && y <= side - 1:
+        return true
+    return false
+
+fn qrt_ver_cell(side: I32, x: I32, y: I32) -> Bool:
+    when x <= 5 && y >= side - 11 && y <= side - 9:
+        return true
+    when y <= 5 && x >= side - 11 && x <= side - 9:
+        return true
+    return false
+
+# ★功能图形落点的唯一判点：-1 数据 / 0 恒亮 / 1 恒暗 / 2 留给格式·版本信息去写
+fn qrt_function_at(ver: I32, side: I32, x: I32, y: I32) -> I32:
+    when x < 0 || y < 0 || x >= side || y >= side:
+        return QRT_F_DATA
+    let f: I32 = 0
+    loop:
+        when f >= 3:
+            break
+        let cx: I32 = 3
+        let cy: I32 = 3
+        when f == 1:
+            cx = side - 4
+        when f == 2:
+            cy = side - 4
+        let fdx: I32 = x - cx
+        when fdx < 0:
+            fdx = -fdx
+        let fdy: I32 = y - cy
+        when fdy < 0:
+            fdy = -fdy
+        let ch: I32 = fdx
+        when fdy > ch:
+            ch = fdy
+        when ch <= 4:
+            when ch == 0 || ch == 1 || ch == 3:
+                return QRT_F_ONE
+            return QRT_F_ZERO
+        f = f + 1
+    # 那个固定的黑模块 (8, side-8)：★它不在 15 位落点里，是第 16 格
+    when x == 8 && y == side - 8:
+        return QRT_F_ONE
+    when qrt_fmt_cell(side, x, y):
+        return QRT_F_INFO
+    when ver >= 7 && qrt_ver_cell(side, x, y):
+        return QRT_F_INFO
+    when y == 6 && x >= 8 && x <= side - 9:
+        when x % 2 == 0:
+            return QRT_F_ONE
+        return QRT_F_ZERO
+    when x == 6 && y >= 8 && y <= side - 9:
+        when y % 2 == 0:
+            return QRT_F_ONE
+        return QRT_F_ZERO
+    # 校正图形。中心坐标恒为偶数 ⇒ 压在定时线上的那几格**两套取值本来就一致**，
+    # 所以先后顺序不影响结果；三个与定位图形重合的格子不落校正图形。
+    let acx: I32 = qrt_align_near(ver, x)
+    when acx >= 0:
+        let acy: I32 = qrt_align_near(ver, y)
+        when acy >= 0:
+            when acx == 6 && acy == 6:
+                return QRT_F_DATA
+            when acx == 6 && acy == side - 7:
+                return QRT_F_DATA
+            when acx == side - 7 && acy == 6:
+                return QRT_F_DATA
+            let adx: I32 = x - acx
+            when adx < 0:
+                adx = -adx
+            let ady: I32 = y - acy
+            when ady < 0:
+                ady = -ady
+            let adr: I32 = adx
+            when ady > adr:
+                adr = ady
+            when adr == 1:
+                return QRT_F_ZERO
+            return QRT_F_ONE
+    return QRT_F_DATA
+
+# 可放数据的模块数：由谓词当场数（★不抄「余数位」表，见头注判断 4）
+fn qrt_free_modules(ver: I32) -> I32:
+    let side: I32 = qrt_side(ver)
+    when side < 0:
+        return -1
+    let n: I32 = 0
+    let y: I32 = 0
+    loop:
+        when y >= side:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= side:
+                break
+            when qrt_function_at(ver, side, x, y) == QRT_F_DATA:
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    return n
+
+# 余数位 = 空位数 − 8×总码字，★必须落在 0..7（超了就是几何或表错了一整格以上）
+fn qrt_remainder(ver: I32, ecl: I32) -> I32:
+    let t: I32 = qrt_total_cw(ver, ecl)
+    when t < 0:
+        return -1
+    return qrt_free_modules(ver) - 8 * t
+
+# ----------------------------------------------------------------
+# 十、腿 A 的总闸：160 行容量恒等式 + 40 行几何 + 三个锚点
+# 回「不合格格数」。★只回一个聚合数，不打印 160 行 —— 那是噪声不是判据。
+# ----------------------------------------------------------------
+
+fn qrt_capacity_check() -> I32:
+    let bad: I32 = 0
+    when qrt_tables() == 0:
+        return 1
+    let ver: I32 = 1
+    loop:
+        when ver > QRT_MAX_VER:
+            break
+        let side: I32 = qrt_side(ver)
+        let free: I32 = qrt_free_modules(ver)
+        let t0: I32 = qrt_total_cw(ver, QRT_ECL_L)
+        let e: I32 = 0
+        loop:
+            when e > 3:
+                break
+            let ec: I32 = qrt_ec(ver, e)
+            let b1: I32 = qrt_b1(ver, e)
+            let d1: I32 = qrt_d1(ver, e)
+            let b2: I32 = qrt_b2(ver, e)
+            let k: I32 = qrt_data_cw(ver, e)
+            let t: I32 = qrt_total_cw(ver, e)
+            # 字段可读、值域合法（单字节抄歪最常见的一格）
+            when ec < 1 || b1 < 1 || d1 < 1 || b2 < 0 || k < 0 || t < 0:
+                bad = bad + 1
+            # Σ各块(数据+校验) == 总码字
+            when t != k + (b1 + b2) * ec:
+                bad = bad + 1
+            # d2 == d1+1 的等价式：b2·d2 == K − b1·d1
+            when b2 * (d1 + 1) != k - b1 * d1:
+                bad = bad + 1
+            when ec > 30 || b1 + b2 > k:
+                bad = bad + 1
+            # ★同一版本四档的总码字必须相等（T 只由几何决定）
+            when t != t0:
+                bad = bad + 1
+            # 几何 × 表：余数位落在 0..7
+            let rem: I32 = free - 8 * t
+            when rem < 0 || rem > 7:
+                bad = bad + 1
+            e = e + 1
+        when side != 4 * ver + 17:
+            bad = bad + 1
+        let n: I32 = qrt_align_n(ver)
+        when ver >= 2 && n < 2:
+            bad = bad + 1
+        when ver == 1 && n != 0:
+            bad = bad + 1
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let c: I32 = qrt_align_at(ver, i)
+            when c < 6 || c > side - 7:
+                bad = bad + 1
+            when i > 0:
+                let gap: I32 = c - qrt_align_at(ver, i - 1)
+                when gap <= 0 || gap % 2 != 0:
+                    bad = bad + 1
+            i = i + 1
+        when n > 0 && qrt_align_at(ver, 0) != 6:
+            bad = bad + 1
+        when n > 0 && qrt_align_at(ver, n - 1) != side - 7:
+            bad = bad + 1
+        when qrt_cci(QRT_MODE_NUMERIC, ver) < 0:
+            bad = bad + 1
+        when qrt_cci(QRT_MODE_ALNUM, ver) < 0:
+            bad = bad + 1
+        when qrt_cci(QRT_MODE_BYTE, ver) < 0:
+            bad = bad + 1
+        ver = ver + 1
+    when qrt_total_cw(1, QRT_ECL_L) != 26:
+        bad = bad + 1
+    when qrt_total_cw(2, QRT_ECL_L) != 44:
+        bad = bad + 1
+    when qrt_total_cw(40, QRT_ECL_L) != 3706:
+        bad = bad + 1
+    when qrt_free_modules(1) != 208:
+        bad = bad + 1
+    # 校正图形坐标的官方值（★凭记忆抄的那三组「官方表」当初就不自洽，公式才对）
+    when qrt_align_at(2, 1) != 18:
+        bad = bad + 1
+    when qrt_align_at(7, 1) != 22 || qrt_align_at(7, 2) != 38:
+        bad = bad + 1
+    when qrt_align_at(27, 4) != 118:
+        bad = bad + 1
+    when qrt_align_at(40, 6) != 170:
+        bad = bad + 1
+    when qrt_align_at(19, 3) != 86:
+        bad = bad + 1
+    return bad

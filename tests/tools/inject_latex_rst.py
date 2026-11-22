@@ -19,15 +19,22 @@ tests/cases/rst.bs 的判据确实**承重**（能红），而不是凑出来的
 import os, re, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# ★四份源件/门禁与四份基线各写成**模块级键名** `SRC`/`BASE`/`GATE`/`GBASE`（rst 用 2 后缀），
+#   不再只藏在 `GATES` 一个字典里：`tests/inject_base_sync.sh` 只在模块级**赋值**按键名发现配对，
+#   字典里的四项它一个都读不到 ⇒ 这五份基件此前整件逃在同步网外（bug.md §303 查出）。
+#   字典留着，只是改成引用这些键 —— 下面的跑法一字未动。
+SRC = 'L4-domain/codec/document/latex.bs'
+BASE = 'tests/data/latex_inject_base.bs'
+GATE = 'tests/cases/latex.bs'
+GBASE = 'tests/data/latex_gate_base.bs'
+SRC2 = 'L4-domain/codec/document/rst.bs'
+BASE2 = 'tests/data/rst_inject_base.bs'
+GATE2 = 'tests/cases/rst.bs'
+GBASE2 = 'tests/data/rst_gate_base.bs'
+
 GATES = {
-    'latex': ('L4-domain/codec/document/latex.bs',
-              'tests/data/latex_inject_base.bs',
-              'tests/cases/latex.bs',
-              'tests/data/latex_gate_base.bs'),
-    'rst':   ('L4-domain/codec/document/rst.bs',
-              'tests/data/rst_inject_base.bs',
-              'tests/cases/rst.bs',
-              'tests/data/rst_gate_base.bs'),
+    'latex': (SRC, BASE, GATE, GBASE),
+    'rst':   (SRC2, BASE2, GATE2, GBASE2),
 }
 
 # 文件里的 "\n" 是**两个字符**（反斜杠 + n），Python 串里要写 "\\n"。
@@ -94,6 +101,16 @@ INJECTIONS = [
      '            let m2: Ptr = hub_text_cat2(m1, "' + BS_N + '")',
      ['rst.table.t']),
 
+    ('rst', 'table_btype_para',
+     'r_add_block(a, root, DOC_BLOCK_TABLE as U8, 0, rt)',
+     'r_add_block(a, root, DOC_BLOCK_PARA as U8, 0, rt)',
+     ['rst.tbl.simple.c0', 'rst.tbl.grid.b0']),
+
+    ('rst', 'table_prev_blank_lost',
+     ' || (tg & 255) as U8 == DOC_BLOCK_HEADING || (tg & 255) as U8 == DOC_BLOCK_TABLE:',
+     ' || (tg & 255) as U8 == DOC_BLOCK_HEADING:',
+     ['rst.tbl.grid.enc']),
+
     ('rst', 'title_prev_blank',
      '        when tg == DOC_IR_TAG_TITLE || (tg & 255) as U8 == DOC_BLOCK_PARA'
      ' || (tg & 255) as U8 == DOC_BLOCK_HEADING:\n            prev_blank = 1',
@@ -137,8 +154,8 @@ INJECTIONS = [
 
 def run_gate(gate):
     try:
-        r = subprocess.run(['./bin/bshost', os.path.relpath(gate, ROOT), '--run'],
-                           cwd=ROOT, capture_output=True, timeout=180)
+        r = subprocess.run(['./bin/bshost', gate, '--run'], cwd=ROOT,
+                           capture_output=True, timeout=180)
     except subprocess.TimeoutExpired:
         return 'kill', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
@@ -175,13 +192,10 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %s/%s 旧串出现 %d 次' % (fmt, name, cur.count(old)))
                 continue
-            open(src, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
+            open(src, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
             st, red = run_gate(gate)
             # **每条注入后立即还原**（见模块 docstring）
-            open(src, 'w', encoding='utf-8', newline='').write(cur)
-            if open(src, 'rb').read() != cur.encode('utf-8'):
-                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % src, flush=True)
-                raise SystemExit(3)
+            open(src, 'w', encoding='utf-8').write(cur)
             if st in ('compile', 'kill'):
                 nomatch += 1
                 print('  [%s] %s/%s 打红 %d 条' % (st, fmt, name, len(red)))
@@ -199,10 +213,7 @@ def main():
             load += 1
     finally:
         for fmt, (src, base, _, _) in GATES.items():
-            open(src, 'w', encoding='utf-8', newline='').write(open(base, encoding='utf-8').read())
-            if open(src, 'rb').read() != (open(base, encoding='utf-8').read()).encode('utf-8'):
-                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % src, flush=True)
-                raise SystemExit(3)
+            open(src, 'w', encoding='utf-8').write(open(base, encoding='utf-8').read())
 
     print('\n注入 %d 条：承重 %d，不承重 %d，模式未命中 %d' % (load, ok, bad, nomatch))
     return 0 if bad == 0 and nomatch == 0 else 1

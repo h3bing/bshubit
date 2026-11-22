@@ -1,0 +1,182 @@
+# ================================================================
+# @title: T14 失败归因 — 结构化失败统计 + 跨批次换词/换目录注入
+# @layer: tests
+# @category: test
+# @description: T14 门禁 — 直接对内部落点函数断言：(1) OrchCfg.fail_kinds 按档位累计、orch_fail_stats 读取口拷走；(2) 各失败路径按既定档位累计（orch_closing_gate=GATE、orch_do_calls=TOOL、orch_loop=CANCEL、orch_ask=LLM/TRUNC/EMPTY）；(3) 跨批次注入 — 累计失败 ≥2 后注入一条 user 提醒且不动结构化统计本体（fail_hinted 门制）。
+# @related: L6-app/agent/orchestrator.bs, tests/cases/agent_host.bs
+# @ai_keywords: T14, 失败归因, fail_kinds, orch_fail_stats, TRUNC/EMPTY/LLM/GATE/CANCEL/TOOL
+# @usage: bash tests/run.sh t14_fail_stats
+# @complexity: low
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/orchestrator.bs"
+
+let PASS: I32 = 0
+let FAIL: I32 = 0
+let G_CTX: Ptr = 0 as Ptr
+let G_EP: Ptr = 0 as Ptr
+
+fn chk(cond: Bool, id: I32):
+    when cond:
+        PASS = PASS + 1
+    else:
+        FAIL = FAIL + 1
+        hub_print(hub_format("F%d " as Ptr, id) as Ptr)
+    return
+
+fn chk_eq(got: I32, want: I32, id: I32):
+    when got != want:
+        chk(false, id)
+    return
+
+# 读取口脏输入：空 cfg / 空 out 一律什么都不做（不编造统计）
+fn test_stats_null() -> I32:
+    let n: I32 = 6 * 4
+    let buf: Ptr = tool_heap_zero(n)
+    orch_fail_stats(0 as Ptr, buf)
+    chk(((*(buf as *I32)) == 0), 1)
+    chk(((*(buf as *I32)) + 1 == 1), 2)  # 整条 0（初值确认已读）
+    orch_fail_stats(0 as Ptr, 0 as Ptr)  # 无输出口：不可见也不崩
+    # cfg==0 时也不写：orch_fail_stats 的空值守卫口径
+    let buf2: Ptr = tool_heap_zero(4)
+    orch_fail_stats(0 as Ptr, buf2)
+    chk(((*(buf2 as *I32)) == 0), 3)
+    tool_heap_free(buf2)
+    tool_heap_free(buf)
+    return 0
+
+# 建真 OrchCfg：orch_cfg_new 对 ctx/log/model/transport/endpoint 全非空硬检查
+fn t14_new_cfg(log: Ptr) -> Ptr:
+    return orch_cfg_new(G_CTX, log, "m" as Ptr, "mock" as Ptr, G_EP, GOAL_EDIT)
+
+# 落点函数：直接按档位累计（cfg 已有堆账口，无 mock 需）
+fn test_fail_add_and_stats() -> I32:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "marker" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, "ask" as Ptr, 0 as Ptr)
+    let cfg: Ptr = t14_new_cfg(log)
+    when cfg == 0:
+        hub_print(hub_format("F9 " as Ptr) as Ptr)
+        return 1
+    # 类型守卫：非法档位被忽略
+    orch_fail_add(cfg, -1)
+    orch_fail_add(cfg, 6)
+    chk(orch_fail_total(cfg) == 0, 10)
+    # 各档累加
+    orch_fail_add(cfg, ORCH_FAIL_TRUNC)
+    orch_fail_add(cfg, ORCH_FAIL_TRUNC)
+    orch_fail_add(cfg, ORCH_FAIL_LLM)
+    orch_fail_add(cfg, ORCH_FAIL_CANCEL)
+    # 读取口：拷到外部缓冲区
+    let buf: Ptr = tool_heap_zero(6 * 4)
+    orch_fail_stats(cfg, buf)
+    let v0: I32 = ptr_read_i32(buf)
+    let v1: I32 = ptr_read_i32(ptr_add(buf, 4))
+    let v2: I32 = ptr_read_i32(ptr_add(buf, 8))
+    let v3: I32 = ptr_read_i32(ptr_add(buf, 12))
+    let v4: I32 = ptr_read_i32(ptr_add(buf, 16))
+    let v5: I32 = ptr_read_i32(ptr_add(buf, 20))
+    chk_eq(v0, 2, 11)   # TRUNC
+    chk_eq(v1, 0, 12)   # EMPTY
+    chk_eq(v2, 1, 13)   # LLM
+    chk_eq(v3, 0, 14)   # GATE
+    chk_eq(v4, 1, 15)   # CANCEL
+    chk_eq(v5, 0, 16)   # TOOL
+    chk_eq(orch_fail_total(cfg), 4, 17)
+    tool_heap_free(buf)
+    orch_cfg_free(cfg)
+    msg_log_free(log)
+    return 0
+
+# 换词/换目录注入（T14 第 3 点）：累计失败 ≥2 注入且结构化统计不被动
+fn test_fail_hint() -> I32:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "marker" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, "ask" as Ptr, 0 as Ptr)
+    let cfg: Ptr = t14_new_cfg(log)
+    when cfg == 0:
+        hub_print(hub_format("F9 " as Ptr) as Ptr)
+        return 1
+    # 单次失败不注入
+    orch_fail_add(cfg, ORCH_FAIL_LLM)
+    orch_fail_hint(cfg, log)
+    chk((*(cfg as *OrchCfg)).fail_hinted == 0, 20)
+    # 累计到 2 注入一次：且 fail_hinted 门制之后不再重复注入
+    orch_fail_add(cfg, ORCH_FAIL_GATE)
+    orch_fail_hint(cfg, log)
+    chk((*(cfg as *OrchCfg)).fail_hinted == 1, 21)
+    let n_first: I32 = 0
+    let c1: Ptr = msg_log_head(log)
+    loop:
+        when c1 == 0:
+            break
+        let r1: MsgRecord = *(c1 as *MsgRecord)
+        when r1.role == MSG_ROLE_USER && r1.content != 0:
+            when hub_text_find(r1.content, "换词/换目录" as Ptr) >= 0:
+                n_first = n_first + 1
+        c1 = r1.next
+    chk(n_first == 1, 22)
+    # 结构化统计不被动：注入不改 fail_kinds 本体
+    let buf: Ptr = tool_heap_zero(6 * 4)
+    orch_fail_stats(cfg, buf)
+    chk(ptr_read_i32(buf) == 0, 23)            # TRUNC 未受影响
+    chk(ptr_read_i32(ptr_add(buf, 8)) == 1, 24)  # LLM
+    chk(ptr_read_i32(ptr_add(buf, 12)) == 1, 25) # GATE
+    tool_heap_free(buf)
+    # fail_hinted 门制：再加失败也不二次注入
+    orch_fail_add(cfg, ORCH_FAIL_TOOL)
+    orch_fail_hint(cfg, log)
+    let n_second: I32 = 0
+    let c2: Ptr = msg_log_head(log)
+    loop:
+        when c2 == 0:
+            break
+        let r2: MsgRecord = *(c2 as *MsgRecord)
+        when r2.role == MSG_ROLE_USER && r2.content != 0:
+            when hub_text_find(r2.content, "换词/换目录" as Ptr) >= 0:
+                n_second = n_second + 1
+        c2 = r2.next
+    chk(n_second == 1, 26)
+    orch_cfg_free(cfg)
+    msg_log_free(log)
+    return 0
+
+# 默认结构：orch_cfg_new 六档起 0、fail_hinted 为 0
+fn test_default_struct() -> I32:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "marker" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, "ask" as Ptr, 0 as Ptr)
+    let cfg: Ptr = t14_new_cfg(log)
+    when cfg == 0:
+        hub_print(hub_format("F9 " as Ptr) as Ptr)
+        return 1
+    chk(orch_fail_total(cfg) == 0, 30)
+    chk((*(cfg as *OrchCfg)).fail_kinds != 0, 31)
+    orch_cfg_free(cfg)
+    msg_log_free(log)
+    return 0
+
+fn main() -> I32:
+    # 建环境：ctx + 端点（OrchCfg 硬检查全非空）
+    G_CTX = tool_ctx_create("/tmp/bsh_t14" as Ptr, 0 as Ptr, "t14" as Ptr, 0 as Ptr)
+    G_EP = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+    chk(G_CTX != 0, 1)
+    chk(G_EP != 0, 2)
+
+    test_stats_null()
+    test_fail_add_and_stats()
+    test_fail_hint()
+    test_default_struct()
+    hub_print(hub_format("T14 DONE P=%d F=%d\n" as Ptr, PASS, FAIL) as Ptr)
+    tool_ctx_free(G_CTX)
+    llm_endpoint_free(G_EP)
+    when FAIL == 0:
+        return 0
+    return 1

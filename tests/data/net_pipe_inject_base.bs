@@ -20,6 +20,7 @@ import "L4-domain/network/hub_tls_con.bs"
 import "L4-domain/network/hub_ws_server.bs"
 import "L4-domain/network/hub_mqtt.bs"
 import "L4-domain/network/hub_ssh.bs"
+import "L4-domain/network/hub_ssh_transport.bs"
 import "L4-domain/network/hub_smtp.bs"
 import "L4-domain/network/hub_pop3.bs"
 import "L4-domain/network/hub_imap.bs"
@@ -179,7 +180,7 @@ fn net_ops_load() -> Void:
     let r: Ptr = t
     *(r as *NetProtocolOps) = NetProtocolOps { protocol: "http" as Ptr, connect: net_http_connect_impl, auth: 0, handshake: 0, send: net_http_send_impl, recv: net_http_recv_impl, close: net_http_close_impl, free_ctx: net_http_free_ctx_impl, transport: HUB_TRAN_TCP }
     r = ptr_add(r, NET_PROTO_OPS_SIZE)
-    *(r as *NetProtocolOps) = NetProtocolOps { protocol: "ssh" as Ptr, connect: net_ssh_connect_impl, auth: 0, handshake: 0, send: 0, recv: 0, close: net_ssh_close_impl, free_ctx: 0, transport: HUB_TRAN_TCP }
+    *(r as *NetProtocolOps) = NetProtocolOps { protocol: "ssh" as Ptr, connect: net_ssh_connect_impl, auth: 0, handshake: 0, send: net_ssh_send_impl, recv: net_ssh_recv_impl, close: net_ssh_close_impl, free_ctx: 0, transport: HUB_TRAN_TCP }
     r = ptr_add(r, NET_PROTO_OPS_SIZE)
     *(r as *NetProtocolOps) = NetProtocolOps { protocol: "smtp" as Ptr, connect: net_smtp_connect_impl, auth: net_smtp_auth_impl, handshake: 0, send: net_smtp_send_impl, recv: net_smtp_recv_impl, close: net_smtp_close_impl, free_ctx: 0, transport: HUB_TRAN_TCP }
     r = ptr_add(r, NET_PROTO_OPS_SIZE)
@@ -242,6 +243,9 @@ const NET_ERR_SEND        = -5    # 发送失败（含未实现：不再静默 0
 const NET_ERR_RECV        = -6    # 接收失败（含未实现：不再静默 0）
 const NET_ERR_BIND        = -7    # 绑定无效阶段 / 注册表满
 const NET_ERR_STAGE       = -8    # 阶段计划无效（未设置 / 空计划 / 未知阶段号）
+
+# ssh recv 单次解包上限（对齐 hub_ssh_transport 的 SSH_TR_PKT_MAX）
+const SSH_PIPE_RECV_CAP: I32 = 35000
 
 # 绑定的阶段码（net_conn_bind 的 stage 判别，窄类型）
 const NET_STAGE_CONNECT: U8 = 1
@@ -628,26 +632,54 @@ fn net_http_free_ctx_impl(p: Ptr) -> Void:
     return
 
 # ---- SSH ----
+# T-NET-11 接线（2026-11-18）：ctx = hub_ssh_tr_connect 的传输层连接
+# （HubSSHTransport：sock@0 / connected@4 / cv@8 / sv@16），真 socket 版本
+# 交换 + 二进制包收发。CLI exec 模型（hub_ssh_connect，外部 ssh 命令）
+# 已弃用 —— 管道层的 send/recv 语义只有传输层能承接；KEX/加密/userauth
+# 激活前的明文二进制包通道即本层语义（下游层见 hub_ssh_kex/cipher/auth）。
 fn net_ssh_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
-    let pipe: NetPipe = *(p as *NetPipe)
-    let user: Ptr = "root" as Ptr
-    let key: Ptr = "" as Ptr
-    when pipe.opts != 0:
-        let o: NetPipeOptions = *(pipe.opts as *NetPipeOptions)
-        when o.user != 0:
-            user = o.user
-        when o.key_path != 0:
-            key = o.key_path
-    let s: Ptr = hub_ssh_connect(user, host, port, key)
-    when s == 0:
+    when host == 0 || port <= 0:
         return NET_ERR_CONNECT
-    (*(p as *NetPipe)).ctx = s
+    let c: Ptr = hub_ssh_tr_connect(host, port)
+    when c == 0:
+        return NET_ERR_CONNECT
+    (*(p as *NetPipe)).ctx = c
     return NET_ERR_OK
+
+# 发送：frame 为 HubSlice 原始字节 → 整段作 payload 封 SSH 二进制包发出
+fn net_ssh_send_impl(p: Ptr, frame: Ptr) -> I32:
+    let pipe: NetPipe = *(p as *NetPipe)
+    when pipe.ctx == 0 || frame == 0:
+        return NET_ERR_SEND
+    let s: HubSlice = *(frame as *HubSlice)
+    when s.len == 0:
+        return NET_ERR_OK
+    when hub_ssh_tr_send(pipe.ctx, s.data, s.len as I32) <= 0:
+        return NET_ERR_SEND
+    return NET_ERR_OK
+
+# 接收：解一个 SSH 二进制包，payload 写入堆缓冲、NUL 结尾指针入 out，
+# 返回 payload 长度（所有权移交调用方）。payload 为二进制时的约定：
+# 调用方按返回长度读，NUL 仅文本形约定（与 http/redis 各 recv_impl 同形）。
+fn net_ssh_recv_impl(p: Ptr, out: Ptr) -> I32:
+    let pipe: NetPipe = *(p as *NetPipe)
+    when pipe.ctx == 0 || out == 0:
+        return NET_ERR_RECV
+    let buf: Ptr = ptr_alloc((SSH_PIPE_RECV_CAP + 1) as U64)
+    when buf == 0:
+        return NET_ERR_RECV
+    let n: I32 = hub_ssh_tr_recv(pipe.ctx, buf, SSH_PIPE_RECV_CAP)
+    when n < 0:
+        ptr_free(buf)
+        return NET_ERR_RECV
+    ptr_write_u8(ptr_add(buf, n), 0 as U8)
+    *(out as *Ptr) = buf
+    return n
 
 fn net_ssh_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
-        hub_ssh_disconnect(pipe.ctx)
+        hub_ssh_tr_close(pipe.ctx)
         (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- SMTP ----

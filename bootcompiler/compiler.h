@@ -23,6 +23,10 @@
 #define BSCC_LANG_VERSION "0.5.0"
 
 #define MAX_TOKEN_LEN 4096
+/* 引导器的标识符上限：代码生成里符号名都是定长小缓冲（如 `char fnpt[512]`），
+ * 把这一档抬到 lexeme 的 4096 只会把截断**挪到下游**、且下游没人报错。
+ * 所以这里是**声明式上限 + 越界即编译失败**（read_ident），静默截断会把
+ * 两个名字绑成同一个符号。 */
 #define MAX_IDENT_LEN 128
 #define MAX_STRING_LEN 4096
 #define MAX_SOURCE_SIZE (10 * 1024 * 1024)
@@ -194,6 +198,8 @@ typedef struct {
     bool dump_ast;
     int error_count;
     char *errors[MAX_ERRORS];
+    int err_line[MAX_ERRORS];     /* 与 errors[] 平行：规范序排序的键（bug.md §295） */
+    int err_col[MAX_ERRORS];
     /* v0.1.0 new */
     ViewTable view_table;   /* view type table */
     /* Search paths for import resolution */

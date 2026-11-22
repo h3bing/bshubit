@@ -1,4 +1,10 @@
 # ================================================================
+# **2026-11-17 本目录已清空**：X25519（fe_* 9 个 + 适配层）已实现于
+# `L4-domain/network/ssh_crypto_adapt.bs`，`hub_ssh_crypto.bs` / `hub_ssh_proto.bs`
+# 移回 `L4-domain/network/`，门禁 `tests/cases/ssh_x25519.bs`（16 格，RFC 7748
+# 检验向量 + python cryptography 复核）。scan.sh 233/233 全绿。以下原文仅存档。
+# ================================================================
+# ================================================================
 # @title: L4-domain/network/_unimplemented — 写下但**没写完**的一层
 # @layer: L4-domain
 # @category: fixture

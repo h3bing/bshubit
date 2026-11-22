@@ -57,46 +57,80 @@ def read_lossy(path):
     with open(path, "rb") as f:
         return f.read().decode("utf-8", "surrogateescape")
 
+def parse_keys(out):
+    """把输出解析成 {键 -> 该键对应的全部行}；用于逐键比对求差集。"""
+    keys = {}
+    dom = None      # 当前域（由最近的 `== xxx ==` 定）
+    item = None     # 当前条目（主行 + 四个副行都归它）
+    in_blocked = False
+    for line in out.splitlines():
+        if line.startswith("缺口总数 "):
+            keys["COUNT"] = [line]; item = None; in_blocked = False
+        elif line.startswith("== ") and line.endswith(" =="):
+            dom = line[3:-3]
+            keys["HDR:" + dom] = [line]
+            item = None; in_blocked = False
+        elif line.startswith("---- "):
+            keys["BLOCKED"] = [line]
+            item = None; in_blocked = True
+        elif line.strip() == "gap_todo ok":
+            keys["TAIL"] = [line]
+            item = None; in_blocked = False
+        elif in_blocked:
+            keys.setdefault("BLOCKED", []).append(line)
+        else:
+            m = re.match(r"^  (T-[A-Z]+(?:-[A-Z0-9]+)+)( |$)", line)
+            if m:
+                item = "%s/%s" % (dom, m.group(1))
+                keys.setdefault(item, []).append(line)
+            elif item and line.startswith("      "):
+                keys[item].append(line)      # 四个副行归它所属条目
+            else:
+                item = None
+    return keys
+
+# ==== 下面三份名单**从金标实测派生**（2026-11-03，bug.md §289）====
 # NICE 档的全部条目（域/ID 由金标实测列出，不是猜的）：
 # 改分组循环会把这一整档吃掉，多一条少一条都算不符。
 # （2026-10-28 字幕四条立案时 T-SUB-STYLE / T-SUB-LAYOUT 落进这一档，bug.md §272；
 #   2026-10-30 压缩域三条跟着 §277 扩 —— 名单由金标实测重生成，不是手加）
-NICE_KEYS = {
-    "文档/T-DOC-06", "文档/T-DOC-07",
-    "网络/T-NET-11", "网络/T-NET-12", "网络/T-NET-07",
-    "图片/T-IMG-01", "图片/T-IMG-04", "图片/T-IMG-05",
-    "视频/T-VID-APNG-DELAY", "视频/T-VID-GIF-LOOP1",
-    "视频/T-VID-CONTAINER", "视频/T-VID-INTER",
-    "视频/T-SUB-STYLE", "视频/T-SUB-LAYOUT",
-    "工具链/T-TOOL-BINTRACE",
-    "压缩/T-CMP-ALGOFAM", "压缩/T-CMP-ZLIBENC", "压缩/T-CMP-TYPECODE",
-}
-# 图片 + 渲染 + 视频 + 音频 + 工具链 + 压缩**六域**的全部条目：把域循环上界砍到 NET 会让这六域整域消失。
-# ★变量名是历史简称（早期只有图片+渲染两域），如今涵盖六域 —— 改名会牵动上面所有引用，
+#   2026-11-02 可执行容器 NICE 三条跟着 §288 扩。）
+# 派生口径：主行 `  %-9s %-7s est=…` 里 SEV == NICE 的全部条目（id 与 SEV 之间是补位空格，
+#   所以模式用 `\s+` 而不是单个空格 —— 第一版写成一个空格，`T-DOC-06` 这种不足 9 字的 id
+#   整批漏掉，NICE 名单从 22 塌成 13，当场被 `sev-loop-truncate` 的「实得≠期望」抓出来）。
+# ★原先这是一份**手抄名单**，而它**已经两次**因为「账本长了、名单没跟着长」而让一条注入
+#   打在空气上（§275 / §288 各一次，本轮 §289 又撞第三次：新立四条之后
+#   `dom-loop-truncate` 实得多四格红、判为不符）。既然金标本身就是这份名单的唯一来源，
+#   那就没有理由再用手抄的 —— 手抄的代价不是「麻烦」，是**一条会自我否证的注入变成哑弹**。
+_GOLD_PARSED = parse_keys(read_lossy(GOLD))
+
+def _keys_by_sev(sev_name):
+    out = set()
+    for k, lines in _GOLD_PARSED.items():
+        if not k.startswith(("文档/", "网络/", "图片/", "渲染/", "视频/", "音频/",
+                             "工具链/", "压缩/", "可执行/")):
+            continue
+        head = lines[0] if lines else ""
+        m = re.match(r"^  (T-[A-Z]+(?:-[A-Z0-9]+)+)\s+([A-Z]+)", head)
+        if m and m.group(2) == sev_name:
+            out.add(k)
+    return out
+
+NICE_KEYS = _keys_by_sev("NICE")
+# 图片 + 渲染 + 视频 + 音频 + 工具链 + 压缩 + 可执行**七域**的全部条目：把域循环上界砍到 NET 会让这七域整域消失。
+# ★变量名是历史简称（早期只有图片+渲染两域），如今涵盖七域 —— 改名会牵动上面所有引用，
 #   留注释在这里比改名便宜（2026-10-30）。
 # （2026-10-27 视频域立案时同步扩，bug.md §259；音频三条与工具链一条是同日 §261 收口时再扩。
 #   2026-10-28 字幕四条 + 音频 EXTENSIBLE 一条跟着 §272 扩。
 #   2026-10-30 压缩域八条跟着 §277 扩。
+#   2026-11-02 可执行容器五条跟着 §288 扩。
 #   名单由 `tests/expected/gap_todo.out` 实测，不是猜的）
-IMG_REN_KEYS = {
-    "图片/T-IMG-01", "图片/T-IMG-02", "图片/T-IMG-03",
-    "图片/T-IMG-04", "图片/T-IMG-05",
-    "渲染/T-REN-01", "渲染/T-REN-02", "渲染/T-REN-03",
-    "视频/T-VID-AUDIO", "视频/T-VID-APNG-GAPS", "视频/T-VID-GIF-BADIDX",
-    "视频/T-VID-GIF-TRANSCOMP", "视频/T-VID-GIF-SUBRECT", "视频/T-VID-APNG-FULL",
-    "视频/T-VID-APNG-DELAY", "视频/T-VID-GIF-LOOP1",
-    "视频/T-VID-CONTAINER", "视频/T-VID-INTER",
-    "视频/T-SUB-JUDGE", "视频/T-SUB-STYLE", "视频/T-SUB-LAYOUT",
-    "视频/T-SUB-RENDER-JUDGE",
-    "音频/T-AUD-AIFF", "音频/T-AUD-Q1", "音频/T-AUD-AIFF-OFFSET",
-    "音频/T-AUD-EXT-JUDGE",
-    "工具链/T-TOOL-CHECK", "工具链/T-COMP-LIT6DIG",
-    "工具链/T-TOOL-XREF", "工具链/T-TOOL-BINTRACE",
-    "压缩/T-CMP-ERRCOLLIDE", "压缩/T-CMP-DYNHUFF", "压缩/T-CMP-STREAM",
-    "压缩/T-CMP-ZIPERR", "压缩/T-CMP-BZ2CLOOP", "压缩/T-CMP-ALGOFAM",
-    "压缩/T-CMP-ZLIBENC", "压缩/T-CMP-TYPECODE",
-}
-HDR_DROP = {"HDR:图片", "HDR:渲染", "HDR:视频", "HDR:音频", "HDR:工具链", "HDR:压缩"}
+IMG_REN_KEYS = {k for k in _GOLD_PARSED if "/" in k and k.split("/")[0] in
+                ("图片", "渲染", "视频", "音频", "工具链", "压缩", "可执行")}
+
+# 域标题行：文档与网络**保留**，其余一律缺席。同样是派生 —— 新加一个域不必再来改这里。
+HDR_DROP = {k for k in _GOLD_PARSED if k.startswith("HDR:")
+            and k not in ("HDR:文档", "HDR:网络")}
 
 T_REN = 'id: "T-REN-03" as Ptr, domain: DOM_RENDER, sev: SEV_WEAK, est: EST_L, blocked: 0,'
 REN = "渲染/T-REN-03"
@@ -235,10 +269,10 @@ INJECTS = [
     dict(
         name="dom-loop-truncate", kind="diff",
         expect_red=set(IMG_REN_KEYS) | HDR_DROP,
-        old="        when dom > DOM_CMP:",
+        old="        when dom > DOM_BIN:",
         new="        when dom > DOM_NET:",
-        why="把域循环上界从 CMP(7) 砍到 NET(1) ⇒ **图片、渲染、视频、音频、工具链、压缩六域整域消失**，"
-            "文档与网络仍在。红集 = 这六域的全部条目 + **六个域标题行** —— "
+        why="把域循环上界从 BIN(8) 砍到 NET(1) ⇒ **图片、渲染、视频、音频、工具链、压缩、可执行七域整域消失**，"
+            "文档与网络仍在。红集 = 这七域的全部条目 + **七个域标题行** —— "
             "标题行的缺席单列成 `HDR:*`，证明「域没了」与「域在但条目挪了」"
             "（`dom-reassign`）在本门禁里**分得开**。"
             "**这条与上面 `sev-loop-truncate` 是同一个坑，连栽两次**："
@@ -247,7 +281,8 @@ INJECTS = [
             "而不是「第一个要去掉的域」—— 后者会把要去掉的那一域也留下。"
             "（2026-10-27 视频域立案时这一条的 `old` 从 `DOM_RENDER` 跟着改成 `DOM_AUDIO`，"
             "同日音频收口 + 工具链立案时再跟着改成 `DOM_TOOL`，"
-            "2026-10-30 压缩域立案时跟着改成 `DOM_CMP`（bug.md §277）—— "
+            "2026-10-30 压缩域立案时跟着改成 `DOM_CMP`（bug.md §277），"
+            "2026-11-02 可执行容器立案时跟着改成 `DOM_BIN`（bug.md §288）—— "
             "**它本身就是「上界常量」的判据**：漏改一处，注入就落在一份已经不存在的文本上，"
             "而这次真的漏改了：`--check` 不查注入文本，是脚本「命中 0 次（须恰好 1 次）」把它报出来的。"
             "★同一轮还量出 `sev-loop-truncate` 的 `NICE_KEYS` 少三条 —— **两条名单都是「账本长了而名单没跟着长」**"
@@ -357,47 +392,317 @@ INJECTS = [
             "本轮实测 `ok=3 fail=4` 与上一读数 `ok=4 fail=3` 的差集**确实没有留档**，"
             "所以「可归因」这一句是说谎，红一格就是它该红的样子。",
     ),
+
+    # ---------- 2026-11-02 可执行容器域五条（bug.md §288） ----------
+    # 规矩不变：**新域必须有落在自己条目上的注入**。域循环那条盖的是「整域」，
+    # 它证明不了这一域的某一条目读的是自己那一份。这里按老路各钉一个**读数**：
+    # 一条改 probe 里的三方对账数，一条改 gap 里的字段偏移（偏移正是 §288 的病根本身）。
+    dict(
+        name="bin-rej-probe-count", kind="diff", expect_red={"可执行/T-BIN-REJPOLICY"},
+        old="接受档 8 份逐字段核对 + 拒解 19 份**裁判同意 15 / 裁判静默 4 / 裁判缺席 0",
+        new="接受档 8 份逐字段核对 + 拒解 19 份**裁判同意 16 / 裁判静默 4 / 裁判缺席 0",
+        why="把 T-BIN-REJPOLICY 的 `probe` 里那个**实测对账数**改一位（裁判同意 15→16）"
+            "⇒ 红集恰好 {可执行/T-BIN-REJPOLICY}。这一格是 `make_binary_fixtures.py` 末行"
+            "打印出来的三方裁判数，把它改错而门禁不红，等于账本可以随便说一句关于裁判的话"
+            "（与 `xref-probe-count` 同族：改的是**读数**不是措辞）。",
+    ),
+    dict(
+        name="bin-coff-gap-offset", kind="diff", expect_red={"可执行/T-BIN-COFF"},
+        old="`PointerToSymbolTable`(coff+8) 与 `NumberOfSymbols`(coff+12)",
+        new="`PointerToSymbolTable`(coff+9) 与 `NumberOfSymbols`(coff+12)",
+        why="把 T-BIN-COFF 的 `gap` 里那个**字段偏移**改一字节（+8→+9）⇒ 红集恰好 "
+            "{可执行/T-BIN-COFF}。★这一条比寻常的「改一个字符」更对症：§288 整轮修的就是"
+            "「偏移当尺寸」那一族，账本里记录这条缺口的句子**自己就带偏移** —— "
+            "把偏移抄错，下一轮动手的人会把符号表指针读到 TimeDateStamp 的高位里去，"
+            "而门禁、金标、编译全都不会红。",
+    ),
+
+    # ---------- 2026-11-03 智能体交付件四条（bug.md §289） ----------
+    # 同一条规矩：**新立的每一格都要有一条落在它自己读数上的注入**。四条全部改**数**
+    # 或改**否定词**，不改措辞 —— 措辞类注入只能证明「这一行被印出来了」，
+    # 证不了「这一行的内容是读出来的」。
+    dict(
+        name="agent-goal-probe-rows", kind="diff", expect_red={"工具链/T-TOOL-AGENT-GOAL"},
+        old="rows=31",
+        new="rows=32",
+        why="把 T-TOOL-AGENT-GOAL 的 `probe` 里那两档对照的**行数**改一位（31→32）"
+            "⇒ 红集恰好 {工具链/T-TOOL-AGENT-GOAL}。这一格的全部说服力就在这两个数上："
+            "同一首诗，`goal=read` 是 3 行 9 秒、默认 goal 是 31 行 80 秒且结尾 -53 —— "
+            "把 31 抄成 32，缺口仍然自洽、仍然读起来像实测，但已经没人能对得上"
+            "（与 `xref-probe-count` / `bin-rej-probe-count` 同族）。",
+    ),
+    dict(
+        name="agent-errmsg-codes-count", kind="diff", expect_red={"工具链/T-TOOL-AGENT-ERRMSG"},
+        old="有**八处**不同出口",
+        new="有**九处**不同出口",
+        why="把 T-TOOL-AGENT-ERRMSG 的 `probe` 里那个**可复核的 grep 计数**改一位"
+            "⇒ 红集恰好 {工具链/T-TOOL-AGENT-ERRMSG}。这一条之所以必须钉住：那句"
+            "「-53 有八处不同出口」是全仓一条命令就能重量的数，把它写歪之后，"
+            "下一轮动手的人会按九处去分派诊断通道，而分派不完 —— "
+            "账本里凡是能被一条命令重量的数，都要有注入盯着。",
+    ),
+    dict(
+        name="agent-autharg-gap-flip", kind="diff", expect_red={"工具链/T-TOOL-AGENT-AUTHARG"},
+        old="**一句警告都没有**",
+        new="**有一句警告**",
+        why="把 T-TOOL-AGENT-AUTHARG 的 `gap` 里那句结论**反过来**（没有警告 → 有警告）"
+            "⇒ 红集恰好 {工具链/T-TOOL-AGENT-AUTHARG}。★与 `bintrace-gap-flip` 同一族："
+            "不动任何数字、只去掉一个否定词，这条缺口就从「文档推荐了泄漏的那条路」"
+            "变成「文档已经提醒过了」，而门禁、扫描、金标全都不会红 —— "
+            "安全类条目最容易这样被悄悄洗白，所以它必须自己带证人。",
+    ),
+    dict(
+        name="lexdiag-probe-count", kind="diff", expect_red={"工具链/T-TOOL-LEXDIAG"},
+        old="4854 处",
+        new="4855 处",
+        why="把 T-TOOL-LEXDIAG 的 `probe` 里那个**误诊规模**改一位（4854→4855）"
+            "⇒ 红集恰好 {工具链/T-TOOL-LEXDIAG}。这一格的教训本身就是「数字不可信」："
+            "逐字节增量解码报出的 4854 处位点全是**假**的（真凶是编译器打印裸字节），"
+            "所以这条记录的价值全在那个数量级上 —— 抄错它，下一轮会按错的规模去估修复代价。",
+    ),
+    dict(
+        name="codegen-slow-ratio", kind="diff", expect_red={"工具链/T-COMP-CODEGENSLOW"},
+        old="0.662 秒",
+        new="0.663 秒",
+        why="把 T-COMP-CODEGENSLOW 的 `probe` 里**两侧比值的那个分母**改一位"
+            "（C 侧 0.662 秒 → 0.663 秒）⇒ 红集恰好 {工具链/T-COMP-CODEGENSLOW}。"
+            "这一格整条论证架在「同一份输入，C 侧 0.662 秒 vs BS 侧 133 秒」这一对"
+            "数上：抄错任何一个，下一轮判断『要不要为此优化 BS 侧 codegen』的依据就"
+            "变了 —— 而它又是**唯一**能区分「普遍慢」与「个别文件超线性」的证据"
+            "（对照组 0.012 秒 vs 0.002 秒就是为它存在的）。",
+    ),
+    dict(
+        name="fulldiff-corpus-count", kind="diff", expect_red={"工具链/T-TOOL-FULLDIFF"},
+        old="652 份",
+        new="653 份",
+        why="把 T-TOOL-FULLDIFF 的 `probe` 里那个**语料规模**改一位（652→653）"
+            "⇒ 红集恰好 {工具链/T-TOOL-FULLDIFF}。这一格的整个论证挂在「在册绿读数时的"
+            "416–421 份 vs 今天的 652 份」这个比例上：三道门跑得完与否、心跳该印多密，"
+            "都由这个数决定 —— 把它抄歪，下一轮就会按错的规模判断「要不要为 --full 单独留时间」。",
+    ),
+    dict(
+        name="xordersync-shape-count", kind="diff", expect_red={"工具链/T-TOOL-DIAG-XORDERSYNC"},
+        old="pass=5 fail=3",
+        new="pass=5 fail=4",
+        why="把 T-TOOL-DIAG-XORDERSYNC 的 `probe` 里那道**改前逐档读数**改一位（3 档红 → 4 档红）"
+            "⇒ 红集恰好 {工具链/T-TOOL-DIAG-XORDERSYNC}。这一档在本格收口后**不删**（旧读数"
+            "是历史，不是草稿），它全部的分量在「8 份夹具里改前红的是哪 3 份」上：名单一旦"
+            "写错，下一轮就没有可对照的起点 —— 分不清那条修复到底动了 3 档还是 4 档。",
+    ),
+    dict(
+        name="xordersync-ascii-flip", kind="diff", expect_red={"工具链/T-TOOL-DIAG-XORDERSYNC"},
+        old="**纯 ASCII 也红**",
+        new="**纯 ASCII 不红**",
+        why="把 T-TOOL-DIAG-XORDERSYNC 里**那句定性**反过来 ⇒ 红集恰好 "
+            "{工具链/T-TOOL-DIAG-XORDERSYNC}。这一格最容易被读错的地方就在这：它紧挨着 "
+            "UTF-8 那一族立案，读的人会以为「同一批编码夹具的第 3 条红档」，而它想说的是"
+            "**与编码无关**（拿一份不含任何多字节的 `$ $ $` 也能复现）。这句话一旦被抄成"
+            "它的反面，整格就从「另立一个新缺口」变成「`T-TOOL-LEXDIAG` 没修干净」，"
+            "下一轮会把工时派错方向。",
+    ),
+    dict(
+        name="xordersync-green-count", kind="diff", expect_red={"工具链/T-TOOL-DIAG-XORDERSYNC"},
+        old="**8 份夹具 pass=8 fail=0**",
+        new="**8 份夹具 pass=8 fail=1**",
+        why="把 T-TOOL-DIAG-XORDERSYNC 里**收口后那条绿读数**改一位（0 档红 → 1 档红）"
+            "⇒ 红集恰好 {工具链/T-TOOL-DIAG-XORDERSYNC}。★这一条盯的是「已经修好了」这句话"
+            "本身：账本里同一段既留着改前的 5/3 也留着改后的 8/0，两者只差一个数字，抄错的"
+            "成本极低而后果是**整道门的存在理由**——若今天还红 1 档，它就不该进默认集"
+            "（恒红的门等于没有门，§291），下一轮就会顺手把它摘掉。锚点取的是带「8 份夹具」"
+            "前缀的整段：`pass=8 fail=0` 这个形状在本文件里另有**一处**（`T-TOOL-LEXDIAG` "
+            "的 UTF-8 形状判据），只按尾段就过不了「命中恰好 1 次」那条护栏。",
+    ),
+    dict(
+        name="xordersync-cross-corpus", kind="diff", expect_red={"工具链/T-TOOL-DIAG-XORDERSYNC"},
+        old="files=657 pass=657 fail=0",
+        new="files=658 pass=658 fail=0",
+        why="把 T-TOOL-DIAG-XORDERSYNC 里**撤回豁免的依据**那份语料规模改一位（657→658）"
+            "⇒ 红集恰好 {工具链/T-TOOL-DIAG-XORDERSYNC}。撤一条豁免的证据必须是**能在同一"
+            "批语料上重取**的读数：`sema_cross` 的收尾行印 files=，份数写歪之后，下一轮拿"
+            "今天的 find 结果对不上号，只能判「这条记录不可复核」而重新跑一遍 9 分钟的门 —— "
+            "抄错一个数字的代价是让一条已经量过的判据重新变成待量。",
+    ),
+    dict(
+        name="codeslow-control-path-audit", kind="diff", expect_red={"工具链/T-COMP-CODEGENSLOW"},
+        old="**上面那句对照引用的路径在仓里不存在**",
+        new="**上面那句对照引用的路径无误**",
+        why="把 T-COMP-CODEGENSLOW 里**那句复核的定性**反过来 ⇒ 红集恰好 {工具链/"
+            "T-COMP-CODEGENSLOW}。这一格最容易被读错的地方就在这：`probe` 前半段那条"
+            "「对照 0.012 秒 vs 0.002 秒」是 §292 立的**结论依据**，而 2026-11-04 复核查出"
+            "它引用的 `L4-domain/agent/prompt_build.bs` 全仓（含 `git log --diff-filter=A`）"
+            "**从未存在**，真实路径 `L6-app/agent/prompt_build.bs` 今天量到 0.18 vs 6.03 秒。"
+            "这句话一旦被抄成它的反面，下一轮就会拿那条复现不出来的对照去否决六档普查、"
+            "把工时派回「只有个别文件慢」那个错方向。",
+    ),
+    dict(
+        name="codeslow-slope-linear", kind="diff", expect_red={"工具链/T-COMP-CODEGENSLOW"},
+        old="**至少二次、上档更陡**",
+        new="**一次线性、上档不陡**",
+        why="把六档普查的**结论**从「超线性」改成「线性」⇒ 红集恰好 {工具链/T-COMP-CODEGENSLOW}。"
+            "★这条盯的是整格的**方向**：`want` 列的三个候选里，只有按输出长度平方那一类"
+            "（①缓冲整体重扫 / ③重走符号表）与斜率 1.8→3.5 相符，而「②每行回溯找缩进」"
+            "跟的是源文件尺寸 —— 实测 175373 字节的 `semacore` 只要 6.5 秒、6854 字节的"
+            "`agent_ui_event` 要 120 秒，正好把它否掉。定性写反之后，下一轮会先去动缩进那条"
+            "路径，而那是本格里唯一不该花工时的方向。",
+    ),
+    dict(
+        name="codeslow-top-cost", kind="diff", expect_red={"工具链/T-COMP-CODEGENSLOW"},
+        old="（0.089 秒/KB）",
+        new="（0.0089 秒/KB）",
+        why="把最高档的**单位成本**小数点挪一位 ⇒ 红集恰好 {工具链/T-COMP-CODEGENSLOW}。"
+            "★为什么盯这一格而不是那个 120.23 秒：`120.23 秒` 这个字面量在本文件里出现"
+            "**两次**（单档复测 + 六档表），按「命中恰好 1 次」那条护栏就进不去；而秒/KB 是"
+            "把「120 秒」与「1.38 MB 输出」绑在一起的那个数 —— 挪一位之后它与低档的 "
+            "0.012~0.020 只差一个量级，读起来就像「上档其实不陡」，正好是上一条注入想拦的"
+            "那种误读，所以两条各钉一半：**定性**与**定量**。",
+    ),
+    dict(
+        name="gatebit-no-witness", kind="diff", expect_red={"工具链/T-TOOL-GATEBIT"},
+        old="**没有一支钉门禁**",
+        new="**已有一支钉门禁**",
+        why="把这一格的核心断言反写 ⇒ 红集恰好 {工具链/T-TOOL-GATEBIT}。★盯的是「38 支注入钉实现、零支钉门禁」这句话：它一旦被改成看上去像「已经有量具在量量具」，"
+            "下一轮就不会再有人去立 `inject_gate_bite.py` —— 而 §297 的全部教训正是「**一道不可能红的门会一路绿着被引用**」。",
+    ),
+    dict(
+        name="gatebit-declared-count", kind="diff", expect_red={"工具链/T-TOOL-GATEBIT"},
+        old="**声明数**，不是处理数",
+        new="**处理数**，不是声明数",
+        why="把 `parser_cross` 那个 IR 读数的口径反写 ⇒ 只红这一格。★这一格最值得钉：改前它三份夹具全不存在时仍读 `files=3 pass=0 fail=0` + `RESULT: PASS` —— "
+            "「声明数」与「处理数」只差两个字，而正是这两个字让「一份没跑」长得像「三份都过」。",
+    ),
+    dict(
+        name="gatebit-rule-half", kind="diff", expect_red={"工具链/T-TOOL-GATEBIT"},
+        old="且没印 `RESULT: SKIP`",
+        new="且不管有没有印 `RESULT: SKIP`",
+        why="把 §297 那条聚合器规则**去掉一半**（SKIP 那一半）⇒ 红集仍是单格。★规则现在写在这格的 `probe` 里而不是代码注释里，"
+            "所以这一注钉的是「句子有没有被偷偷改松」：真的改松在 `all_gates.sh:447`（★那条四半判决 2026-11-05 实测在 447 行，"
+            "§303 之前写的是 194 —— 行号会随聚合器长，钉不住就回这里重数），而**账本先红**至少让改的人先看一眼账本说什么。",
+    ),
+    dict(
+        name="fullrun-never-red", kind="diff", expect_red={"工具链/T-TOOL-FULLRUN"},
+        old="**一道恒红的门**",
+        new="**一道从未红过的门**",
+        why="§298 那一格的**要害**就是「恒红」两个字：运行段用 60 秒、同一批案在 `run.sh` 里预算 240 秒 ⇒ 那四案**每次**都红。"
+            "把它反写成「从未红过」恰好是这道门此前在仓里的**实际状态**（从未有人跑到过末尾 ⇒ 一次也没红过），"
+            "而这两种说法只差两个字，账本必须能分辨。",
+    ),
+    dict(
+        name="fullrun-cause-moved", kind="diff", expect_red={"工具链/T-TOOL-FULLRUN"},
+        old="红的不是实现，是那一档 60 秒",
+        new="红的不是实现，是那一段语料",
+        why="把「红因」从**天花板**挪到**语料**上 ⇒ 只红这一格。★这一句是逐案实测换来的（四案 `bscc --run` 各 0.7 秒 rc=0、"
+            "`bshost --run` 114.1/115.2/115.7/114.9 秒 rc=0、两侧 stdout 逐字节相同）：改成「语料」就是把一份**已经量过**的归因"
+            "悄悄换成一份没量过的，下一轮就会有人去动语料而不是动那个 60。",
+    ),
+    dict(
+        name="fullrun-margin-gone", kind="diff", expect_red={"工具链/T-TOOL-FULLRUN"},
+        old="**只剩 3.8%**",
+        new="**余量充足**",
+        why="删掉 240 那一档的**余量**读数 ⇒ 只红这一格。★这个数是「115.7 × 2 = 231 秒」推出来的，"
+            "它是这一格「不许拿调小天花板当解法」那半句的唯一支撑；写成「余量充足」之后，把 240 降到 180 看起来就像安全的。",
+    ),
+    dict(
+        name="fullrun-closed-early", kind="diff", expect_red={"工具链/T-TOOL-FULLRUN"},
+        old="（部分，2026-11-04 §298）",
+        new="（已收口，2026-11-04 §298）",
+        why="把「部分」写成「已收口」⇒ 只红这一格。★这一格欠的是**一次真正的 `--full`**（4 小时量级），"
+            "而 `done_by` 里那些已经落地的部分（三段天花板、124 点名、四案逐案实测）**恰恰最容易被读成整格收口** —— "
+            "`want`/`done_by` 分栏就是为了让「做了什么」不能冒充「还欠什么」。",
+    ),
+
+    # ---- §300 新开 `T-TOOL-GATECEIL` + `T-TOOL-FULLRUN` 的 §300 补记 ----
+    dict(
+        name="gateceil-count", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="★默认十七道里有 **15 道一个 `timeout` 都没有**",
+        new="★默认十七道里有 **15 道都配有 `timeout`**",
+        why="这一条的量**就是整格的全部内容**（15 / 2 / 3 三组计数是 `grep -c 'timeout '` 逐道数出来的）。"
+            "把它反成「都有」⇒ 一个凭叙述就能写进账本的缺口，必须让账本自己红。"
+            "★§302 之后这一条**更**要红，因为「都有」从此变成了一句**半个真话**：那 15 **份脚本**自己"
+            "至今一个 `timeout` 都没有（实测各处数不变），上限是**聚合器**替它们持有的 ⇒ "
+            "反写抹掉的是「配在哪儿」这一层：配在聚合器 = 一处、由 17 个数字各自推出来；"
+            "配在 15 份脚本里 = 十五处各拍一个数（§62「一条规则不许写三处」的反面是这个）。",
+    ),
+    dict(
+        name="gateceil-probe-agg", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="★`grep -c timeout tests/all_gates.sh` = **0**",
+        new="★`grep -c timeout tests/all_gates.sh` = **0**（★不写日期、不标注它就是现在时）",
+        why="★这一条在 §302 **改了性质**，必须记：那句「= 0」是 §300 的实测，而 §302 给聚合器装上外层"
+            "`timeout` 之后真实计数是 **5**（`:113`–`:115` 三处是**讲这一节的文字**、`:328`/`:331` 两处是机制）。"
+            "⇒ 探针现在钉的是「**历史读数必须带着日期读**」：把 0 写成现在时，抹掉的是「聚合器自己"
+            "如今也有天花板」这一层，而 `--run` 照样成功（★上一版这里翻成「= 3」，那个数当年是错的、"
+            "今天仍是错的 —— 换成「不标注日期」才是本轮真会犯的那个错）。",
+    ),
+    dict(
+        name="gateceil-order", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="补的顺序按『这条路径最近完整跑完过没有』排",
+        new="补的顺序按『有没有天花板』这个形状排",
+        why="这一行是 §299/§300 反复用的**排序判据**本身：按形状补 = 先给那 15 道各拍一个数（会造恒红，§291），"
+            "按「跑完过没有」补 = 先给从未跑完的 `--full` 补。★反写之后两个方向在文本上都通顺 ⇒ 只能靠账本钉。",
+    ),
+    dict(
+        name="gateceil-closed-early", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="（**已收口**，2026-11-05 §301 计时 + §302 预算）",
+        new="（**部分**，2026-11-05 §301）**①已做**、★②仍欠：天花板一事本轮只量出范围并立案",
+        why="§297/§298/§299 连续三轮都有「把没做的写成做过的」这一格（★本轮自己也撞过一次），"
+            "所以这一条钉住 `done_by` 的状态词。★§302 之后它测的是**反方向**那一格：②已经落地了，"
+            "把状态词写回「仍欠」同样要红 —— 同一个符号在两份账里各指一件事（§118），"
+            "状态词错了，下一轮就有人**再配一遍预算**、把 17 个数字各改一次。",
+    ),
+
+    # ---- §302 新开：预算这一格的**四个内容**各钉一条 ----
+    #   ★这一格的账本从「没数字」变成「有一串数字」，于是探针也得跟着钉**数字的来历**：
+    #   规则、由规则算出的总预算、那几个故意留空的 0、以及 124 的归因 —— 少钉任何一个，
+    #   下一轮都能凭一句通顺的话把它改写成另一种形状。
+    dict(
+        name="gateceil-rule-floor", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="取值规则（机械可复算）= **max( 地板 60 秒, 3 × 该道样本最大值, 内部限时求和 + 60 秒 )**",
+        new="取值规则（机械可复算）= **3 × 该道样本最大值**（★没有地板、也没有内部求和那一道护栏）",
+        why="去掉的那两半各有实测后果：没有地板 ⇒ `utf8_out` 样本 **0.023 秒** ×3 = **0.069 秒**，"
+            "比一次 fork 的抖动还小，那就是 §291 的恒红；没有「内部限时求和」⇒ `agent_llm` 会拿到 "
+            "0.5 秒，而它自己三处 `timeout 90` 加起来是 **270 秒** ⇒ ★外面那一枪会在内层还合规地"
+            "等着的时候把整道门杀掉。**这条规则的全部意义就是那两个护栏，翻掉规则 = 翻掉护栏。**",
+    ),
+    dict(
+        name="gateceil-budget-vs-actual", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="⇒ 用掉那份预算的 **23.0%**",
+        new="⇒ 用掉那份预算的 **92%**",
+        why="预算（3420 = 每道上限相加的最坏墙钟）与实测（788.033 = 今天真跑的全程）是**两个不同问题**的数，"
+            "这一格靠那个比值活着。把它写成 92% ⇒ 下一轮有人以为「余量快用完」而去**收紧**天花板 —— "
+            "★§298 那四案恒红恰恰就是这么来的（拿 60 去收 `--full` 的运行段）。"
+            "★反过来把 3420 写成 789 也一样错：那是把「最坏挂多久」偷换成「跑了多久」"
+            "（§302 第一版就在这里把 22% 手算错过一次，实数 23.09%，已在账本里就地认错）。",
+    ),
+    dict(
+        name="gateceil-noceil-filling", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="★全语料那三道填**明写的 0**，判决行印「无上限」而不是「0 秒」也不是空白，收尾单独数「无上限 N 道」",
+        new="★全语料那三道也各配 **600 秒**上限（与内部逐段限时同数），判决行不必另印",
+        why="那三道整道**从未完整跑完过一次**（`T-TOOL-FULLRUN`）⇒ 外面那个数只能猜，而 600 秒连"
+            "「一片 6 分 18 秒」都装不下（★§300 实测的一片就到 11 案 / 6 分 18 秒，212 案的整道"
+            "是 31 分 18 秒那一档）⇒ 这一条把 600 配上去 = 一道**恒红**的全量门禁。"
+            "★「不许用把天花板调小让 `--full` 跑得快来交这一格」是 §300 的原文，探针钉的就是这句禁令。",
+    ),
+    dict(
+        name="gateceil-attrib-bothhalves", kind="diff", expect_red={"工具链/T-TOOL-GATECEIL"},
+        old="★归因两半都有读数：`rc=124` **且用时 ≥ 上限** 才判「超时被杀，不是实现红」",
+        new="★归因只看退出码：`rc=124` 一律判「超时被杀，不是实现红」",
+        why="合成夹具那两档是**同一个退出码、相反的归因**：`exit 124` 于上限 60 秒只用了 **0.002 秒**，"
+            "按「只看 124」就被判成超时 —— ★方向与 §298 那四案（124 真是超时、却被当成实现不一致）相反，"
+            "但丢的是同一层信息：**这一枪是谁打的**。留下的那一半（「124 而用时低于上限 ⇒ 是这道门自己"
+            "返回 124」）才是这一格比 §298 多走的那一步。",
+    ),
+    dict(
+        name="fullrun-shard-blind", kind="diff", expect_red={"工具链/T-TOOL-FULLRUN"},
+        old="`CROSS_SHARD` 从此**三段都吃**",
+        new="`CROSS_SHARD` 从此**仍只吃前端两段**",
+        why="§300 对这一格的净收益全在这一句（此前运行段根本不认开关 ⇒ 一片 41 分、改后同一片 6 分 18 秒）。"
+            "把「三段都吃」反回「只吃前端」正是改前的实际状态，账本必须能分辨这两个说法。",
+    ),
+
 ]
 
 
 def restore():
     shutil.copyfile(BASE, TARGET)
-    if open(TARGET, 'rb').read() != open(BASE, 'rb').read():
-        print('!! 还原失败：%s 与基线件 %s 字节不一致，立刻停手' % (TARGET, BASE), flush=True)
-        raise SystemExit(3)
-
-
-def parse_keys(out):
-    """把输出解析成 {键 -> 该键对应的全部行}；用于逐键比对求差集。"""
-    keys = {}
-    dom = None      # 当前域（由最近的 `== xxx ==` 定）
-    item = None     # 当前条目（主行 + 四个副行都归它）
-    in_blocked = False
-    for line in out.splitlines():
-        if line.startswith("缺口总数 "):
-            keys["COUNT"] = [line]; item = None; in_blocked = False
-        elif line.startswith("== ") and line.endswith(" =="):
-            dom = line[3:-3]
-            keys["HDR:" + dom] = [line]
-            item = None; in_blocked = False
-        elif line.startswith("---- "):
-            keys["BLOCKED"] = [line]
-            item = None; in_blocked = True
-        elif line.strip() == "gap_todo ok":
-            keys["TAIL"] = [line]
-            item = None; in_blocked = False
-        elif in_blocked:
-            keys.setdefault("BLOCKED", []).append(line)
-        else:
-            m = re.match(r"^  (T-[A-Z]+(?:-[A-Z0-9]+)+)( |$)", line)
-            if m:
-                item = "%s/%s" % (dom, m.group(1))
-                keys.setdefault(item, []).append(line)
-            elif item and line.startswith("      "):
-                keys[item].append(line)      # 四个副行归它所属条目
-            else:
-                item = None
-    return keys
 
 
 def changed_keys(out):
@@ -411,9 +716,9 @@ def run_gate(timeout=240):
     # ★**两侧都按 surrogateescape 解，不许用严格 UTF-8**（2026-10-27，bug.md §259）：
     #   字面量在 codegen 处被截到 **4095 字节**，而 `T-IMG-04` 的 `want`/`gap` 两格源文都
     #   超过这个数 ⇒ 印出来的那一行**可能断在一个 UTF-8 序列中间**。金标里因此存在
-    #   非法字节，`text=True, encoding='utf-8', errors='replace'` 直接 UnicodeDecodeError（不是门禁坏，是**读它的方式**坏）。
+    #   非法字节，`text=True` 直接 UnicodeDecodeError（不是门禁坏，是**读它的方式**坏）。
     #   surrogateescape 把非法字节原样往返，比对仍然是**逐字节**的，不假装它是合法文本。
-    p = subprocess.run(['./bin/bshost', os.path.relpath(TARGET, ROOT), "--run", "--quiet"],
+    p = subprocess.run([os.path.join(ROOT, "bin", "bshost"), TARGET, "--run", "--quiet"],
                        cwd=ROOT, capture_output=True, timeout=timeout)
     return p.returncode, (p.stdout + p.stderr).decode("utf-8", "surrogateescape")
 
@@ -462,7 +767,7 @@ def main():
             print("[注入坏] %-20s 命中 %d 次（须恰好 1 次）" % (inj["name"], n))
             bad.append(inj["name"])
             continue
-        open(TARGET, "w", encoding="utf-8", newline='').write(src.replace(inj["old"], inj["new"], 1))
+        open(TARGET, "w", encoding="utf-8").write(src.replace(inj["old"], inj["new"], 1))
         try:
             rc, out = run_gate()
         except subprocess.TimeoutExpired:

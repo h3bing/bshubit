@@ -165,16 +165,9 @@ INJECTIONS = [
     #       向零截断对正负号两侧偏的方向不同，负样本少 1 而正样本也少 1，
     #       低字节改动只在上半区显形）。逐字节判据把「偏 1/32768」这种容差判据
     #       看不见的缺陷直接量成了非零计数（T-AUD-Q1 当初就是这么漏过去的）。
-    #    ★2026-10-31：口径合并后 `hub_audio_q16` 只剩一行委托、公式搬进 `hub_audio_qscale`，
-    #    且尺子已经参数化（`scale`）—— 单改一行再也复现不出「×32767 + 截断」这个合成形状，
-    #    故改为一次替换一整块（尺子与取整方向），红集不变。
     ('quant_truncate_32767',
-     "    let x: F64 = (fv as F64) * (scale as F64)\n"
-     "    let sv: I64 = 0\n"
-     "    when x >= 0.0:\n        sv = (x + 0.5) as I64\n    else:\n        sv = (x - 0.5) as I64",
-     "    let x: F64 = (fv as F64) * ((scale - 1) as F64)\n"
-     "    let sv: I64 = 0\n"
-     "    when x >= 0.0:\n        sv = x as I64\n    else:\n        sv = x as I64",
+     "        sv = ((fv * 32768.0) + 0.5) as I32\n    else:\n        sv = ((fv * 32768.0) - 0.5) as I32",
+     "        sv = (fv * 32767.0) as I32\n    else:\n        sv = (fv * 32767.0) as I32",
      ['enc.'], SRC2),
 
     # ⑰ 布局算术：popcount 的游标一次移两位 ⇒ 「掩码里有几位」数成位长的一半。
@@ -195,11 +188,7 @@ def _restore():
     for path, data in BAKS.items():
         with open(path, 'wb') as f:
             f.write(data)
-    _bad = [p for p, d in BAKS.items() if open(p, 'rb').read() != d]
     BAKS.clear()
-    if _bad:
-        print('!! 还原失败：%s 字节与备份不一致，立刻停手' % _bad, flush=True)
-        os._exit(3)
 
 
 def _on_signal(signum, frame):
@@ -209,10 +198,8 @@ def _on_signal(signum, frame):
 
 def run_gate(timeout=300):
     try:
-        # ★WSL→Windows 互操作：bin/bshost 是 PE,绝对 WSL 路径（/mnt/e/...）会被
-        #   当成盘符根相对路径 ⇒ 读不到文件。配合 cwd=ROOT 传**仓库内相对路径**。
-        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'],
-                           cwd=ROOT, capture_output=True, timeout=timeout)
+        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
+                           capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'crash', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
@@ -227,8 +214,7 @@ def run_gate(timeout=300):
 def main():
     probe = '--probe' in sys.argv
     atexit.register(_restore)
-    for sig in filter(None, (signal.SIGINT, signal.SIGTERM,
-                             getattr(signal, 'SIGHUP', None))):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
@@ -261,12 +247,9 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur[path].count(old)))
                 continue
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path].replace(old, new, 1))
+            open(path, 'w', encoding='utf-8').write(cur[path].replace(old, new, 1))
             st, red = run_gate()
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path])
-            if open(path, 'rb').read() != cur[path].encode('utf-8'):
-                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % path, flush=True)
-                raise SystemExit(3)
+            open(path, 'w', encoding='utf-8').write(cur[path])
             if st == 'compile':
                 nomatch += 1
                 print('  [%s] %-28s 红=%d' % (st, name, len(red)))

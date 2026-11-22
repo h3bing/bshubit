@@ -88,7 +88,7 @@ view HostPerm:                                    # HUB_HOST_PERM = 1235，SIZE 
 # 而反向请求帧必须点名「是哪份会话在问」—— 从链头猜会问错人，多会话同进程是常事。
 const HOST_PERM_SIZE = 80
 
-view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 176
+view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 216
     header: HubHeader @ 0
     store: Ptr @ 32                               # <store>/<account>/<id>.json 的 store
     account: Ptr @ 40                             # 建宿主时就用白名单判过
@@ -115,7 +115,17 @@ view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE
     reserved3: U8 @ 167
     prompt: Ptr @ 168                           # 系统提示构建器（host_mount_prompt 挂上）；0 = 没挂
 
-const AGENT_HOST_SIZE = 176
+    b_max_turns: I32 @ 176                        # 预算覆盖：<=0 = 用默认（tool_budget_default 的口径）
+    b_max_compiles: I32 @ 180
+    b_max_tools: I32 @ 184
+    b_max_tokens: I32 @ 188
+    b_wall_s: I32 @ 192                           # 墙钟上限（秒）；<=0 = 用默认
+    reserved4: I32 @ 196
+    reserved5: I32 @ 200
+    reserved6: I32 @ 204
+    cc: Ptr @ 208                                 # 编译器绝对路径（compile 工具用）；0 = 退回工作区内 ./bin/bscc
+    last_reason: Ptr @ 216                        # §329：上一条 handler 失败的有界原因文本（宿主分配，256 上限）；0 = 无
+const AGENT_HOST_SIZE = 224
 
 fn host_is_host(h: Ptr) -> I32:
     when h == 0:
@@ -394,6 +404,18 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when gv != 0 && hub_strcmp(gv, "read" as Ptr) == 0:
         goal = GOAL_READ
     let budget: Ptr = tool_budget_default()
+    # 宿主级预算覆盖（host_set_budget，bsagent --max-* 传入）：>0 的格才覆盖默认。
+    # 覆盖写在 tool_ctx_create 之前，编排层读到的就是覆盖后的额度。
+    when budget != 0 && hv.b_max_turns > 0:
+        *(ptr_add(budget, 0) as *I32) = hv.b_max_turns
+    when budget != 0 && hv.b_max_compiles > 0:
+        *(ptr_add(budget, 8) as *I32) = hv.b_max_compiles
+    when budget != 0 && hv.b_max_tools > 0:
+        *(ptr_add(budget, 16) as *I32) = hv.b_max_tools
+    when budget != 0 && hv.b_max_tokens > 0:
+        *(ptr_add(budget, 24) as *I32) = hv.b_max_tokens
+    when budget != 0 && hv.b_wall_s > 0:
+        *(ptr_add(budget, 32) as *I64) = hv.b_wall_s as I64
     let ctx: Ptr = tool_ctx_create(hv.ws_root, s, hv.account, budget)
     when budget == 0 || ctx == 0:
         tool_budget_free(budget)
@@ -401,6 +423,9 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
         return HOST_ERR_NOMEM
     # 回调与它的用户上下文一起挂：这一轮的越界审批只会送到这个宿主面前（§一 之 1）
     tool_ctx_set_approver(ctx, host_approve, h)
+    # 编译器路径随宿主下发给工具上下文（--cc）：配了才覆盖，空则走 ctx 自身默认
+    when hv.cc != 0:
+        tool_ctx_set_cc(ctx, hv.cc)
     when hv.out_cap > 0:
         tool_ctx_set_out_cap(ctx, hv.out_cap)
     session_clear_cancel(s)
@@ -435,6 +460,10 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     let pdeg: I32 = orch_plan_degraded(cfg)
     let ppas: I32 = orch_plan_passed(cfg)
     let pleft: I32 = orch_plan_left(cfg)
+    # §329：这一轮没拿到可用回答时，把行层/编排层的诊断抄进宿主槽 ——
+    # 派发层的失败帧带它（有界 256），不再恒为 "method failed"
+    when st < 0:
+        host_set_reason(h, orch_err_msg(cfg))
     orch_cfg_free(cfg)
     session_note_turn(s, (*(budget as *LoopBudget)).tokens_used)
     tool_ctx_free(ctx)
@@ -854,6 +883,39 @@ fn host_rpc_msg(code: I32) -> Ptr:
         return "host internal error" as Ptr
     return "invalid request frame" as Ptr
 
+# §329（T-TOOL-AGENT-ERRMSG）：handler 把域内诊断交给派发层的通道——
+# 失败帧不再恒为 "method failed"。宿主自己分配/拷贝（截 256），不挂内部对象；
+# 每次派发前清空，读一次即取走。
+fn host_set_reason(h: Ptr, msg: Ptr):
+    let hv: AgentHost = *(h as *AgentHost)
+    when hv.last_reason != 0:
+        ptr_free(hv.last_reason)
+        hv.last_reason = 0 as Ptr
+    when msg == 0:
+        return
+    let n: I32 = hub_strlen(msg)
+    when n > 256:
+        n = 256
+    let p: Ptr = tool_heap_zero(n + 1 as U64)
+    when p == 0:
+        return
+    ptr_memcpy(p, msg, n as U64)
+    hv.last_reason = p
+    *(h as *AgentHost) = hv
+    return
+
+fn host_take_reason(h: Ptr) -> Ptr:
+    let hv: AgentHost = *(h as *AgentHost)
+    let p: Ptr = hv.last_reason
+    hv.last_reason = 0 as Ptr
+    *(h as *AgentHost) = hv
+    return p
+
+fn host_reason_free(h: Ptr, p: Ptr):
+    when p != 0:
+        ptr_free(p)
+    return
+
 fn host_fail_line(req: Ptr, wire: I32, msg: Ptr, domain: I32) -> Ptr:
     let o: Ptr = rpc_out_new(RPC_OUT_RESPONSE)
     when o == 0:
@@ -917,8 +979,15 @@ fn host_serve_line(h: Ptr, line: Ptr) -> Ptr:
         return ok
     # 业务失败：换一具空装配体重出。同一具上既挂 result 又挂 error 时，
     # 渲染只会挑 result —— 于是失败被静默包成成功。宁可扔掉这具重来。
+    # §329：失败帧带 handler 留下的**有界原因文本**（不挂内部对象）；
+    # 没留诊断时退回恒名 "method failed"。
     rpc_out_free(o)
-    let bad: Ptr = host_fail_line(req, RPC_APP_FAIL, "method failed" as Ptr, domain)
+    let why: Ptr = host_take_reason(h)
+    let mname: Ptr = "method failed" as Ptr
+    when why != 0:
+        mname = why
+    let bad: Ptr = host_fail_line(req, RPC_APP_FAIL, mname, domain)
+    host_reason_free(h, why)
     rpc_req_free(req)
     return bad
 
@@ -1023,6 +1092,7 @@ fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
     v.approve_ms = HOST_APPROVE_MS
     v.pump_budget = HOST_PUMP_BUDGET
     v.out_cap = TOOL_CTX_OUT_CAP
+    v.cc = 0 as Ptr
     *(p as *AgentHost) = v
     when v.store == 0 || v.account == 0 || v.ws_root == 0:
         host_free(p)
@@ -1042,6 +1112,17 @@ fn host_set_llm(h: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr):
     *(h as *AgentHost) = v
     return
 
+fn host_set_cc(h: Ptr, cc: Ptr):
+    when host_is_host(h) == 0:
+        return
+    let v: AgentHost = *(h as *AgentHost)
+    let dup: Ptr = 0 as Ptr
+    when cc != 0 && hub_strlen(cc) > 0:
+        dup = tool_heap_dup_text(cc)
+    tool_heap_free(v.cc)
+    v.cc = dup
+    *(h as *AgentHost) = v
+    return
 fn host_set_approval(h: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Ptr, ask: fn(Ptr, Ptr) -> I32, ask_uctx: Ptr):
     when host_is_host(h) == 0:
         return
@@ -1107,6 +1188,24 @@ fn host_set_limits(h: Ptr, approve_ms: I32, pump_budget: I32, out_cap: I32):
     *(h as *AgentHost) = v
     return
 
+# 预算覆盖：<=0 = 该格用默认额度。挂在宿主上，m_session_prompt 建预算时套用 ——
+# 让常驻 agent 能长时间持久工作，而默认额度（24 轮 / 64K tokens / 10 分钟）保持不变。
+fn host_set_budget(h: Ptr, max_turns: I32, max_compiles: I32, max_tools: I32, max_tokens: I32, wall_s: I32):
+    when host_is_host(h) == 0:
+        return
+    let v: AgentHost = *(h as *AgentHost)
+    when max_turns > 0:
+        v.b_max_turns = max_turns
+    when max_compiles > 0:
+        v.b_max_compiles = max_compiles
+    when max_tools > 0:
+        v.b_max_tools = max_tools
+    when max_tokens > 0:
+        v.b_max_tokens = max_tokens
+    when wall_s > 0:
+        v.b_wall_s = wall_s
+    *(h as *AgentHost) = v
+    return
 fn host_ask_count(h: Ptr) -> I32:
     when host_is_host(h) == 0:
         return 0
@@ -1158,6 +1257,7 @@ fn host_free(h: Ptr):
     tool_heap_free(v.store)
     tool_heap_free(v.account)
     tool_heap_free(v.ws_root)
+    tool_heap_free(v.cc)
     # 构建器由宿主自己持有，随宿主释放（P7-5c：它不再挂在进程上，所以这里没有
     # 「忘了 unmount 就把索引交出去」这一格 —— 少一份全局就少一处复位义务）
     when v.prompt != 0:

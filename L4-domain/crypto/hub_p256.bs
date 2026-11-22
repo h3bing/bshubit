@@ -1,0 +1,373 @@
+# ================================================================
+# @title: NIST P-256（secp256r1）点乘：仿射点加/倍点/标量乘 + ECDH 共享
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: RFC 8446 HRR（selected_group=secp256r1 0x0017）后客户端需生成
+#   p256 key share；本模块用 hub_bn 大数基元（modmul/modexp/add/sub/divmod）
+#   实现 NIST P-256 素域椭圆曲线点运算：
+#     · 曲线常量 p（=2^256-2^224+2^192+2^96-1）、a=-3、b、G、阶 n
+#     · 仿射点加（含无穷远/相等特判）、倍点（弦切法）、
+#       左到右 double-add 标量乘
+#     · 模逆 = 费马小定理 a^(p-2) mod p（hub_bn_modexp 现成，正确性优先）
+#     · p256_point_mult(d, Px, Py) → 32B BE x/y
+#     · p256_keygen(d) → Q = d*G（key share）
+#     · p256_shared(d, Qx, Qy) → 共享 x 坐标 32B（ECDH）
+#   无穷远点约定 = x==y==0 全零 32B 对（TLS key share 用不到，
+#   内部 double-add 中间态用）。
+#   金标 = python cryptography（OpenSSL 后端）同标量双实现对齐
+#   （P-256 无独立 RFC 检验向量；NIST SP 800-186 参数权威）。
+# @related: hub_bn.bs, tls13_hrr.bs, RFC 8446 §4.2.8.2, NIST SP 800-186
+# @ai_keywords: p256, secp256r1, 点乘, ecdh, 大数, 门禁
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_bn.bs"
+
+# 负码
+const P256_ERR_ARG  = -921
+const P256_ERR_INF  = -922    # 结果为无穷远点（调用方标量非法/对端点非法）
+
+# 曲线常量（32B BE hex 字面量，hub_text_hex_to_bin 装载）
+const P256_P_HEX:  Ptr = "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff" as Ptr
+const P256_A_HEX:  Ptr = "ffffffff00000001000000000000000000000000fffffffffffffffffffffffc" as Ptr
+const P256_B_HEX:  Ptr = "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b" as Ptr
+const P256_GX_HEX: Ptr = "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296" as Ptr
+const P256_GY_HEX: Ptr = "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5" as Ptr
+const P256_N_HEX:  Ptr = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551" as Ptr
+const P256_P2_HEX: Ptr = "ffffffff00000001000000000000000000000000fffffffffffffffffffffffd" as Ptr   # p-2（费马模逆指数）
+
+const P256_WLEN: I32 = 33     # 256 bit → 4 limb 上限 + 1 余量（bn limb=64bit）
+const P256_BYTES: I32 = 32
+
+# 常量装载：从 BE hex 到 BN（模块级一次性缓存由调用方持有 → 这里每次现装，
+# 常量装载函数不分配新堆（装载到调用方给的 BN）——见 p256_ctx 装 p/a/b/gx/gy/n/p2。
+# BN 约定：hub_bn_from_be 收 BE 字节。
+fn p256_load(hexs: Ptr, out: Ptr) -> I32:
+    let buf: Ptr = ptr_alloc(64 as U64)
+    when buf == 0:
+        return P256_ERR_ARG
+    hub_text_hex_to_bin(hexs, buf, P256_BYTES)
+    let rc: I32 = hub_bn_from_be(out, buf, P256_BYTES)
+    ptr_free(buf)
+    return rc
+
+# ================================================================
+# 一、域算术（包装 hub_bn，模 p）
+# ================================================================
+fn p256_fadd(a: Ptr, b: Ptr, p: Ptr, out: Ptr) -> I32:
+    let t: Ptr = hub_bn_new(P256_WLEN)
+    when t == 0: return P256_ERR_ARG
+    let rc: I32 = hub_bn_add(a, b, t)
+    when rc == 0: rc = hub_bn_mod(t, p, out)
+    hub_bn_free(t)
+    return rc
+
+# a-b mod p：先加 p 再减（避免负中间值）——a,b 已约减 < p，a+p-b ∈ (0, 2p)
+fn p256_fsub(a: Ptr, b: Ptr, p: Ptr, out: Ptr) -> I32:
+    let ap: Ptr = hub_bn_new(P256_WLEN)
+    let t: Ptr = hub_bn_new(P256_WLEN + 1)
+    when ap == 0 || t == 0:
+        hub_bn_free(ap)
+        hub_bn_free(t)
+        return P256_ERR_ARG
+    let rc: I32 = hub_bn_add(a, p, ap)
+    when rc == 0: rc = hub_bn_sub(ap, b, t)
+    when rc == 0: rc = hub_bn_mod(t, p, out)
+    hub_bn_free(ap)
+    hub_bn_free(t)
+    return rc
+
+fn p256_fmul(a: Ptr, b: Ptr, p: Ptr, out: Ptr) -> I32:
+    return hub_bn_modmul(a, b, p, out)
+
+# 模逆：费马 a^(p-2) mod p（a==0 → 错误）
+fn p256_finv(a: Ptr, p: Ptr, p2: Ptr, out: Ptr) -> I32:
+    when hub_bn_is_zero(a) == 1:
+        return P256_ERR_INF
+    return hub_bn_modexp(a, p2, p, out)
+
+# ================================================================
+# 二、点运算（仿射；点 = x BN / y BN 两个 33-limb 堆块，无穷远 = x,y 全零）
+# ================================================================
+fn p256_is_inf(x: Ptr, y: Ptr) -> I32:
+    when hub_bn_is_zero(x) == 1 && hub_bn_is_zero(y) == 1:
+        return 1
+    return 0
+
+# R = P + Q（P 可等于 Q：内部不做倍点特判 —— 通用加法在 P==Q 时切线斜率
+# 分母 = 2y，等价于倍点公式；无穷远特判处理）
+fn p256_point_add(px: Ptr, py: Ptr, qx: Ptr, qy: Ptr, p: Ptr, a: Ptr, p2: Ptr, rx: Ptr, ry: Ptr) -> I32:
+    let infp: I32 = p256_is_inf(px, py)
+    let infq: I32 = p256_is_inf(qx, qy)
+    when infp == 1 && infq == 1:
+        hub_bn_zero(rx)
+        hub_bn_zero(ry)
+        return 0
+    when infp == 1:
+        let r1: I32 = hub_bn_copy(qx, rx)
+        let r2: I32 = hub_bn_copy(qy, ry)
+        when r1 != 0 || r2 != 0: return P256_ERR_ARG
+        return 0
+    when infq == 1:
+        let r1: I32 = hub_bn_copy(px, rx)
+        let r2: I32 = hub_bn_copy(py, ry)
+        when r1 != 0 || r2 != 0: return P256_ERR_ARG
+        return 0
+    # 斜率 λ = (qy-py)/(qx-px)；qx==px 时：py==qy → λ=3x²/2y（切线），否则无穷远
+    let num: Ptr = hub_bn_new(P256_WLEN)
+    let den: Ptr = hub_bn_new(P256_WLEN)
+    let lam: Ptr = hub_bn_new(P256_WLEN)
+    let t1: Ptr = hub_bn_new(P256_WLEN)
+    let t2: Ptr = hub_bn_new(P256_WLEN)
+    when num == 0 || den == 0 || lam == 0 || t1 == 0 || t2 == 0:
+        hub_bn_free(num)
+        hub_bn_free(den)
+        hub_bn_free(lam)
+        hub_bn_free(t1)
+        hub_bn_free(t2)
+        return P256_ERR_ARG
+    let rc: I32 = 0
+    let same: I32 = hub_bn_cmp(px, qx)
+    let samey: I32 = hub_bn_cmp(py, qy)
+    when same == 0:
+        when samey != 0:
+            # P + (-P) = 无穷远
+            hub_bn_zero(rx)
+            hub_bn_zero(ry)
+            hub_bn_free(num)
+            hub_bn_free(den)
+            hub_bn_free(lam)
+            hub_bn_free(t1)
+            hub_bn_free(t2)
+            return 0
+        # 倍点：λ = (3x²+a)/(2y)
+        when rc == 0: rc = p256_fmul(px, px, p, t1)
+        when rc == 0:
+            rc = p256_fadd(t1, t1, p, t2)
+        when rc == 0: rc = p256_fadd(t2, t1, p, num)      # 3x²
+        when rc == 0: rc = p256_fadd(num, a, p, num)      # 3x²+a
+        when rc == 0: rc = p256_fadd(py, py, p, den)      # 2y
+    else:
+        when rc == 0: rc = p256_fsub(qy, py, p, num)
+        when rc == 0: rc = p256_fsub(qx, px, p, den)
+    when rc == 0:
+        rc = p256_finv(den, p, p2, t1)
+    when rc == 0:
+        rc = p256_fmul(num, t1, p, lam)
+    # x3 = λ² - px - qx
+    when rc == 0: rc = p256_fmul(lam, lam, p, t1)
+    when rc == 0: rc = p256_fsub(t1, px, p, t2)
+    when rc == 0: rc = p256_fsub(t2, qx, p, rx)
+    # y3 = λ(px - x3) - py
+    when rc == 0: rc = p256_fsub(px, rx, p, t1)
+    when rc == 0: rc = p256_fmul(lam, t1, p, t2)
+    when rc == 0: rc = p256_fsub(t2, py, p, ry)
+    hub_bn_free(num)
+    hub_bn_free(den)
+    hub_bn_free(lam)
+    hub_bn_free(t1)
+    hub_bn_free(t2)
+    return rc
+
+# R = d·P（左到右 double-add；R 从无穷远起）
+# rx/ry 可与 px/py 同块？不可 —— 中间态互踩，调用方保证独立。
+fn p256_point_mult(d: Ptr, px: Ptr, py: Ptr, p: Ptr, a: Ptr, p2: Ptr, rx: Ptr, ry: Ptr) -> I32:
+    let cx: Ptr = hub_bn_new(P256_WLEN)
+    let cy: Ptr = hub_bn_new(P256_WLEN)
+    let tx: Ptr = hub_bn_new(P256_WLEN)
+    let ty: Ptr = hub_bn_new(P256_WLEN)
+    when cx == 0 || cy == 0 || tx == 0 || ty == 0:
+        hub_bn_free(cx)
+        hub_bn_free(cy)
+        hub_bn_free(tx)
+        hub_bn_free(ty)
+        return P256_ERR_ARG
+    hub_bn_zero(cx)
+    hub_bn_zero(cy)
+    let i: I32 = hub_bn_bits(d) - 1
+    let rc: I32 = 0
+    loop:
+        when rc != 0 || i < 0:
+            break
+        # C = 2C
+        rc = p256_point_add(cx, cy, cx, cy, p, a, p2, tx, ty)
+        when rc == 0:
+            rc = hub_bn_copy(tx, cx)
+        when rc == 0:
+            rc = hub_bn_copy(ty, cy)
+        when rc == 0 && bn_bit_at(d, i) == 1:
+            rc = p256_point_add(cx, cy, px, py, p, a, p2, tx, ty)
+            when rc == 0:
+                rc = hub_bn_copy(tx, cx)
+            when rc == 0:
+                rc = hub_bn_copy(ty, cy)
+        i = i - 1
+    when rc == 0:
+        rc = hub_bn_copy(cx, rx)
+    when rc == 0:
+        rc = hub_bn_copy(cy, ry)
+    hub_bn_free(cx)
+    hub_bn_free(cy)
+    hub_bn_free(tx)
+    hub_bn_free(ty)
+    return rc
+
+# ================================================================
+# 三、对外 API：装载曲线 → keygen / shared
+# ================================================================
+# 曲线上下文：p@0 a@8 b@16 gx@24 gy@32 n@40 p2@48（各 Ptr）
+const P256_CTX_SIZE: I32 = 56
+
+fn hub_p256_ctx_new() -> Ptr:
+    let c: Ptr = ptr_calloc(P256_CTX_SIZE as U64, 1 as U64)
+    when c == 0:
+        return 0 as Ptr
+    let p: Ptr = hub_bn_new(P256_WLEN)
+    let a: Ptr = hub_bn_new(P256_WLEN)
+    let b: Ptr = hub_bn_new(P256_WLEN)
+    let gx: Ptr = hub_bn_new(P256_WLEN)
+    let gy: Ptr = hub_bn_new(P256_WLEN)
+    let n: Ptr = hub_bn_new(P256_WLEN)
+    let p2: Ptr = hub_bn_new(P256_WLEN)
+    when p == 0 || a == 0 || b == 0 || gx == 0 || gy == 0 || n == 0 || p2 == 0:
+        hub_bn_free(p)
+        hub_bn_free(a)
+        hub_bn_free(b)
+        hub_bn_free(gx)
+        hub_bn_free(gy)
+        hub_bn_free(n)
+        hub_bn_free(p2)
+        ptr_free(c)
+        return 0 as Ptr
+    let rc: I32 = p256_load(P256_P_HEX, p)
+    when rc == 0: rc = p256_load(P256_A_HEX, a)
+    when rc == 0: rc = p256_load(P256_B_HEX, b)
+    when rc == 0: rc = p256_load(P256_GX_HEX, gx)
+    when rc == 0: rc = p256_load(P256_GY_HEX, gy)
+    when rc == 0: rc = p256_load(P256_N_HEX, n)
+    when rc == 0: rc = p256_load(P256_P2_HEX, p2)
+    when rc != 0:
+        hub_bn_free(p)
+        hub_bn_free(a)
+        hub_bn_free(b)
+        hub_bn_free(gx)
+        hub_bn_free(gy)
+        hub_bn_free(n)
+        hub_bn_free(p2)
+        ptr_free(c)
+        return 0 as Ptr
+    ptr_write_ptr(c, p)
+    ptr_write_ptr(ptr_add(c, 8), a)
+    ptr_write_ptr(ptr_add(c, 16), b)
+    ptr_write_ptr(ptr_add(c, 24), gx)
+    ptr_write_ptr(ptr_add(c, 32), gy)
+    ptr_write_ptr(ptr_add(c, 40), n)
+    ptr_write_ptr(ptr_add(c, 48), p2)
+    return c
+
+fn hub_p256_ctx_free(c: Ptr) -> Void:
+    when c == 0:
+        return
+    hub_bn_free(ptr_read_ptr(c))
+    hub_bn_free(ptr_read_ptr(ptr_add(c, 8)))
+    hub_bn_free(ptr_read_ptr(ptr_add(c, 16)))
+    hub_bn_free(ptr_read_ptr(ptr_add(c, 24)))
+    hub_bn_free(ptr_read_ptr(ptr_add(c, 32)))
+    hub_bn_free(ptr_read_ptr(ptr_add(c, 40)))
+    hub_bn_free(ptr_read_ptr(ptr_add(c, 48)))
+    ptr_free(c)
+    return
+
+# keygen：d（标量 BN）→ Q = d·G，写 32B BE x/y 到 out（64B）
+# d == 0 或 d ≥ n → P256_ERR_ARG（RFC：私钥必须在 [1, n-1]）
+fn hub_p256_keygen(c: Ptr, d: Ptr, out: Ptr) -> I32:
+    when c == 0 || d == 0 || out == 0:
+        return P256_ERR_ARG
+    let n: Ptr = ptr_read_ptr(ptr_add(c, 40))
+    when hub_bn_is_zero(d) == 1 || hub_bn_cmp(d, n) >= 0:
+        return P256_ERR_ARG
+    let rx: Ptr = hub_bn_new(P256_WLEN)
+    let ry: Ptr = hub_bn_new(P256_WLEN)
+    when rx == 0 || ry == 0:
+        hub_bn_free(rx)
+        hub_bn_free(ry)
+        return P256_ERR_ARG
+    let rc: I32 = p256_point_mult(d, ptr_read_ptr(ptr_add(c, 24)), ptr_read_ptr(ptr_add(c, 32)), ptr_read_ptr(c), ptr_read_ptr(ptr_add(c, 8)), ptr_read_ptr(ptr_add(c, 48)), rx, ry)
+    when rc == 0 && p256_is_inf(rx, ry) == 1:
+        rc = P256_ERR_INF
+    when rc == 0:
+        rc = hub_bn_to_be(rx, out, P256_BYTES)
+    when rc == 0:
+        rc = hub_bn_to_be(ry, ptr_add(out, P256_BYTES), P256_BYTES)
+    hub_bn_free(rx)
+    hub_bn_free(ry)
+    return rc
+
+# ECDH：d × 对端 (Qx32B, Qy32B BE) → 共享 x 坐标 32B BE
+# 对端点必须落在曲线上（y² = x³-3x+b mod p）—— 否则小群攻击面，明拒。
+fn hub_p256_shared(c: Ptr, d: Ptr, qx_be: Ptr, qy_be: Ptr, out: Ptr) -> I32:
+    when c == 0 || d == 0 || qx_be == 0 || qy_be == 0 || out == 0:
+        return P256_ERR_ARG
+    let n: Ptr = ptr_read_ptr(ptr_add(c, 40))
+    when hub_bn_is_zero(d) == 1 || hub_bn_cmp(d, n) >= 0:
+        return P256_ERR_ARG
+    let qx: Ptr = hub_bn_new(P256_WLEN)
+    let qy: Ptr = hub_bn_new(P256_WLEN)
+    let rx: Ptr = hub_bn_new(P256_WLEN)
+    let ry: Ptr = hub_bn_new(P256_WLEN)
+    let l: Ptr = hub_bn_new(P256_WLEN)
+    let r: Ptr = hub_bn_new(P256_WLEN)
+    let t1: Ptr = hub_bn_new(P256_WLEN)
+    let t2: Ptr = hub_bn_new(P256_WLEN)
+    when qx == 0 || qy == 0 || rx == 0 || ry == 0 || l == 0 || r == 0 || t1 == 0 || t2 == 0:
+        hub_bn_free(qx)
+        hub_bn_free(qy)
+        hub_bn_free(rx)
+        hub_bn_free(ry)
+        hub_bn_free(l)
+        hub_bn_free(r)
+        hub_bn_free(t1)
+        hub_bn_free(t2)
+        return P256_ERR_ARG
+    let rc: I32 = hub_bn_from_be(qx, qx_be, P256_BYTES)
+    when rc == 0:
+        rc = hub_bn_from_be(qy, qy_be, P256_BYTES)
+    # 曲线方程校验：y² ≡ x³ - 3x + b (mod p)
+    let p: Ptr = ptr_read_ptr(c)
+    let a: Ptr = ptr_read_ptr(ptr_add(c, 8))
+    let b: Ptr = ptr_read_ptr(ptr_add(c, 16))
+    let p2: Ptr = ptr_read_ptr(ptr_add(c, 48))
+    when rc == 0:
+        rc = p256_fmul(qy, qy, p, t1)
+    when rc == 0:
+        rc = p256_fmul(qx, qx, p, t2)
+    when rc == 0:
+        rc = p256_fmul(t2, qx, p, t2)          # x³
+    when rc == 0:
+        rc = p256_fmul(qx, a, p, r)            # -3x（a 已是 p-3 的模形，乘后即 -3x mod p）
+        # p256_fmul(qx,a) = a·x；a = p-3 ≡ -3 ⇒ a·x ≡ -3x ✓
+    when rc == 0:
+        rc = p256_fadd(t2, r, p, l)            # x³ - 3x
+    when rc == 0:
+        rc = p256_fadd(l, b, p, l)             # + b
+    when rc == 0 && hub_bn_cmp(t1, l) != 0:
+        rc = P256_ERR_ARG
+    when rc == 0:
+        rc = p256_point_mult(d, qx, qy, p, a, p2, rx, ry)
+    when rc == 0 && p256_is_inf(rx, ry) == 1:
+        rc = P256_ERR_INF
+    when rc == 0:
+        rc = hub_bn_to_be(rx, out, P256_BYTES)
+    hub_bn_free(qx)
+    hub_bn_free(qy)
+    hub_bn_free(rx)
+    hub_bn_free(ry)
+    hub_bn_free(l)
+    hub_bn_free(r)
+    hub_bn_free(t1)
+    hub_bn_free(t2)
+    return rc
+

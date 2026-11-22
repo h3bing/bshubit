@@ -1,0 +1,144 @@
+# ================================================================
+# @title: SSH X25519 KEX 一期：KEXDH_REPLY 结构判定 + 共享秘密 + 交换哈希 + 会话密钥派生（RFC 4253 §7.2/§8）
+# @layer: L4-domain/network
+# @category: network
+# @description: curve25519-sha256 KEX 客户端侧纯字节层一期。KEXDH_REPLY = string K_S +
+#   mpint f + string sig（结构判定 + 明拒；host key 签名数学验证未做，见头注释边界）。
+#   共享秘密 K = X25519(priv, f)；交换哈希 H = SHA256(V_C||V_S||I_C||I_S||K_S||e||f||K)；
+#   会话密钥 = HASH(mpint(K)||H||X||session_id)（X='A'..'F'，RFC 4253 §7.2 顺序）。
+#   mpint 编解码按 RFC 4251（uint32 len + 大端，高位 0 前缀规则：负?此处只正数；len 为 0 表 0）。
+#   金标 = python cryptography x25519 + hashlib 对等实现逐字节对拍 + RFC 8731 套件名 + 边界明拒。
+# @ai_keywords: ssh, kex, curve25519, x25519, exchange hash, session key, mpint, kexdh
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/network/hub_ssh_crypto.bs"
+
+const SKEX_ERR_ARG  = -601
+const SKEX_ERR_SIZE = -602
+const SKEX_ERR_POINT = -603   # f 不是合法曲线点（全 0 等）
+const SKEX_ERR_REPLY = -604   # KEXDH_REPLY 结构不合法
+
+# 一、mpint（正数）解码：in=buf/len，返回 0=ok；数值大端拷到 out（去前导 0），实际字节写 *outlen
+fn skex_mpint_get(buf: Ptr, len: I32, out: Ptr, outlen: Ptr) -> I32:
+    when buf == 0 || out == 0 || outlen == 0:
+        return SKEX_ERR_ARG
+    when len < 4:
+        return SKEX_ERR_SIZE
+    let n: I32 = ((*(ptr_add(buf, 0) as *U8) as I32) * 16777216) + ((*(ptr_add(buf, 1) as *U8) as I32) * 65536) + ((*(ptr_add(buf, 2) as *U8) as I32) * 256) + (*(ptr_add(buf, 3) as *U8) as I32)
+    when n > len - 4:
+        return SKEX_ERR_SIZE
+    # 去前导 0
+    let s: I32 = 0
+    loop:
+        when s >= n: break
+        when (*(ptr_add(buf, 4 + s) as *U8) as I32) != 0:
+            break
+        s = s + 1
+    let m: I32 = n - s
+    let i: I32 = 0
+    loop:
+        when i >= m: break
+        ptr_write_u8(ptr_add(out, i), *(ptr_add(buf, 4 + s + i) as *U8))
+        i = i + 1
+    ptr_write_u32(outlen, m as U32)
+    return 0
+
+# 二、KEXDH_REPLY 解析：K_S/e/f 各起偏写 layout（K_S 原样 string，含 4B 头）：
+#   layout[0]=K_S 总长(含头) [4]=f 数值长 [8]=sig 总长(含头) [12]=reply 总长
+#   f 数值拷 f_out
+fn hub_ssh_kex_parse_reply(buf: Ptr, len: I32, f_out: Ptr, layout: Ptr) -> I32:
+    when buf == 0 || f_out == 0 || layout == 0:
+        return SKEX_ERR_ARG
+    when len < 12:
+        return SKEX_ERR_SIZE
+    let ksl: I32 = ((*(ptr_add(buf, 0) as *U8) as I32) * 16777216) + ((*(ptr_add(buf, 1) as *U8) as I32) * 65536) + ((*(ptr_add(buf, 2) as *U8) as I32) * 256) + (*(ptr_add(buf, 3) as *U8) as I32)
+    when 4 + ksl + 4 > len:
+        return SKEX_ERR_REPLY
+    let flen32: Ptr = ptr_calloc(1, 4)
+    let rc: I32 = skex_mpint_get(ptr_add(buf, 4 + ksl), len - 4 - ksl, f_out, flen32)
+    ptr_free(flen32)
+    when rc != 0:
+        return rc
+    let flen: I32 = (*(flen32 as *U32) as I32)
+    # sig string 起偏 = 4+ksl+4+flen
+    let sigoff: I32 = 4 + ksl + 4 + flen
+    when sigoff + 4 > len:
+        return SKEX_ERR_REPLY
+    let sigl: I32 = ((*(ptr_add(buf, sigoff) as *U8) as I32) * 16777216) + ((*(ptr_add(buf, sigoff + 1) as *U8) as I32) * 65536) + ((*(ptr_add(buf, sigoff + 2) as *U8) as I32) * 256) + (*(ptr_add(buf, sigoff + 3) as *U8) as I32)
+    when sigoff + 4 + sigl != len:
+        return SKEX_ERR_REPLY
+    ptr_write_u32(layout, (ksl + 4) as U32)
+    ptr_write_u32(ptr_add(layout, 4), flen as U32)
+    ptr_write_u32(ptr_add(layout, 8), (sigl + 4) as U32)
+    ptr_write_u32(ptr_add(layout, 12), len as U32)
+    return 0
+
+# 三、共享秘密：K = X25519(priv, f)，输出 32B 大端数值字节
+fn hub_ssh_kex_shared(priv: Ptr, f: Ptr) -> Ptr:
+    when priv == 0 || f == 0:
+        return 0 as Ptr
+    return x25519_scalarmult(priv, f)
+
+# 四、交换哈希 H = SHA256(V_C||V_S||I_C||I_S||K_S||e||f||K)，各 string 带 4B 长头、mpint 按编码形
+fn hub_ssh_kex_exchange_hash(v_c: Ptr, vc_len: I32, v_s: Ptr, vs_len: I32, i_c: Ptr, ic_len: I32, i_s: Ptr, is_len: I32, k_s: Ptr, ks_len: I32, e_mpint: Ptr, e_len: I32, f_mpint: Ptr, f_len: I32, k_mpint: Ptr, k_len: I32, out: Ptr) -> I32:
+    when out == 0 || v_c == 0 || v_s == 0 || i_c == 0 || i_s == 0 || k_s == 0:
+        return SKEX_ERR_ARG
+    let total: I32 = (vc_len + 4) + (vs_len + 4) + (ic_len + 4) + (is_len + 4) + ks_len + e_len + f_len + k_len
+    let msg: Ptr = ptr_alloc(total as U64)
+    when msg == 0:
+        return SKEX_ERR_SIZE
+    let o: I32 = 0
+    # 各 string 带 uint32 头
+    o = skex_put_str(msg, o, v_c, vc_len)
+    o = skex_put_str(msg, o, v_s, vs_len)
+    o = skex_put_str(msg, o, i_c, ic_len)
+    o = skex_put_str(msg, o, i_s, is_len)
+    # K_S 原样（已含头）
+    ptr_memcpy(ptr_add(msg, o), k_s, ks_len as U64)
+    o = o + ks_len
+    ptr_memcpy(ptr_add(msg, o), e_mpint, e_len as U64)
+    o = o + e_len
+    ptr_memcpy(ptr_add(msg, o), f_mpint, f_len as U64)
+    o = o + f_len
+    ptr_memcpy(ptr_add(msg, o), k_mpint, k_len as U64)
+    o = o + k_len
+    let h: Ptr = hub_sha2_new(SHA2_ALG_256)
+    hub_sha2_update(h, msg, o)
+    hub_sha2_final(h, out)
+    hub_sha2_free(h)
+    ptr_free(msg)
+    return 0
+
+fn skex_put_str(msg: Ptr, o: I32, p: Ptr, n: I32) -> I32:
+    ptr_write_u8(ptr_add(msg, o), ((n / 16777216) & 0xff) as U8)
+    ptr_write_u8(ptr_add(msg, o + 1), ((n / 65536) & 0xff) as U8)
+    ptr_write_u8(ptr_add(msg, o + 2), ((n / 256) & 0xff) as U8)
+    ptr_write_u8(ptr_add(msg, o + 3), (n & 0xff) as U8)
+    ptr_memcpy(ptr_add(msg, o + 4), p, n as U64)
+    return o + 4 + n
+
+# 五、会话密钥派生：K_X = SHA256(mpint(K)||H||X||session_id)，X='A'..'F'
+#   k_mpint = K 的 mpint 编码形（含 4B 头），H 32B，sid 32B（=H，首块）
+fn hub_ssh_kex_derive_key(k_mpint: Ptr, k_len: I32, h: Ptr, x: I32, sid: Ptr, sid_len: I32, out: Ptr) -> I32:
+    when k_mpint == 0 || h == 0 || sid == 0 || out == 0:
+        return SKEX_ERR_ARG
+    when x < 65 || x > 70:
+        return SKEX_ERR_ARG
+    let total: I32 = k_len + 32 + 1 + sid_len
+    let msg: Ptr = ptr_alloc(total as U64)
+    when msg == 0:
+        return SKEX_ERR_SIZE
+    ptr_memcpy(msg, k_mpint, k_len as U64)
+    ptr_memcpy(ptr_add(msg, k_len), h, 32 as U64)
+    ptr_write_u8(ptr_add(msg, k_len + 32), x as U8)
+    ptr_memcpy(ptr_add(msg, k_len + 33), sid, sid_len as U64)
+    let hh: Ptr = hub_sha2_new(SHA2_ALG_256)
+    hub_sha2_update(hh, msg, total)
+    hub_sha2_final(hh, out)
+    hub_sha2_free(hh)
+    ptr_free(msg)
+    return 0

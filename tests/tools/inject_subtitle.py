@@ -212,11 +212,7 @@ def _restore():
     for path, data in BAKS.items():
         with open(path, 'wb') as f:
             f.write(data)
-    _bad = [p for p, d in BAKS.items() if open(p, 'rb').read() != d]
     BAKS.clear()
-    if _bad:
-        print('!! 还原失败：%s 字节与备份不一致，立刻停手' % _bad, flush=True)
-        os._exit(3)
 
 
 def _on_signal(signum, frame):
@@ -226,7 +222,7 @@ def _on_signal(signum, frame):
 
 def run_gate(timeout=300):
     try:
-        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'], cwd=ROOT,
+        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
                            capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'crash', []
@@ -242,8 +238,7 @@ def run_gate(timeout=300):
 def main():
     probe = '--probe' in sys.argv
     atexit.register(_restore)
-    for sig in filter(None, (signal.SIGINT, signal.SIGTERM,
-                             getattr(signal, 'SIGHUP', None))):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
@@ -276,12 +271,9 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur[path].count(old)))
                 continue
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path].replace(old, new, 1))
+            open(path, 'w', encoding='utf-8').write(cur[path].replace(old, new, 1))
             st, red = run_gate()
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path])
-            if open(path, 'rb').read() != cur[path].encode('utf-8'):
-                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % path, flush=True)
-                raise SystemExit(3)
+            open(path, 'w', encoding='utf-8').write(cur[path])
             if st == 'compile':
                 nomatch += 1
                 print('  [%s] %-28s 红=%d' % (st, name, len(red)))

@@ -1,0 +1,184 @@
+# ================================================================
+# @title: TLS1.3 客户端证书侧（服务端验 client Cert/CV + CertificateRequest 解析）
+# @layer: L4-domain/crypto
+# @category: crypto
+# @description: RFC 8446 §4.3.2（CertificateRequest）+ §4.4.2/4.4.3（client
+#   Certificate/CertificateVerify）：服务端请求客户端证书、客户端带
+#   request_context 回 Certificate、服务端按 **client** context 验 CV 签名。
+#   与 tls13_certverify.bs（server 形）的分界：context 字符串不同（
+#   "TLS 1.3, client CertificateVerify"），且 Certificate 消息的
+#   certificate_request_context 非空（server 请求的上下文原样回传）。
+#   原语：
+#     · hub_tls13_cert_parse_ctx：带 context 的 Certificate 解析（兼容空
+#       context server 形；ctx 拷出）
+#     · hub_tls13_cr_parse：CertificateRequest（type 13）解析——request_context
+#       + extensions，**必须含 signature_algorithms(13)**（RFC 8446 §4.3.2：
+#       该扩展必须），提取 sigalgs 列表
+#     · hub_tls13_client_cv_verify：TBS = 0x20×64 || client ctx || 0x00 || TH
+#       → mhash → 复用 hub_tls13_cv_verify_sig（DER→公钥→PSS）
+#   负码 -911..-916。金标 = python cryptography 真值（RSA-2048 客户端证书 +
+#   PSS 签名 + Certificate/CertificateRequest 构造），双实现对齐惯例。
+# @related: tls13_certverify.bs, hub_rsapss.bs, hub_x509.bs, RFC 8446 §4.3.2/4.4.2/4.4.3
+# @ai_keywords: tls13, client certificate, certificate request, pss, 门禁
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_crerr.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+import "L4-domain/crypto/hub_x509.bs"
+import "L4-domain/crypto/hub_rsapss.bs"
+import "L4-domain/crypto/tls13_certverify.bs"
+
+const CA_ERR_ARG    = -911
+const CA_ERR_HEAD   = -912
+const CA_ERR_CTX    = -913
+const CA_ERR_EXT    = -914
+const CA_ERR_NOALG  = -915
+
+const CV_CTX_CLIENT: Ptr = "TLS 1.3, client CertificateVerify" as Ptr
+const CV_CTX_CLIENT_LEN: I32 = 33
+
+# 握手消息 3B 大端长度（头 4B 之外）
+fn ca_len3(m: Ptr, o: I32) -> I32:
+    return (ptr_read_u8(ptr_add(m, o)) as I32) * 65536 + (ptr_read_u8(ptr_add(m, o + 1)) as I32) * 256 + (ptr_read_u8(ptr_add(m, o + 2)) as I32)
+
+# —— Certificate（client 形）：type=11，context 可非空，拷出到 ctx_out ——
+# 返回第一条 DER 长度（>0）；<0 错误。ctx_len_out 存 context 长度（可 0 指针）。
+# server 形（空 context）天然兼容：ctxlen=0 时与 hub_tls13_cert_parse 同义。
+fn hub_tls13_cert_parse_ctx(msg: Ptr, mlen: I32, ctx_out: Ptr, ctx_cap: I32, ctx_len_out: Ptr, out_der: Ptr, dcap: I32) -> I32:
+    when msg == null || out_der == null || mlen < 8:
+        return CA_ERR_ARG
+    when ptr_read_u8(msg) as I32 != 11:
+        return CA_ERR_HEAD
+    let blen: I32 = ca_len3(msg, 1)
+    when 4 + blen != mlen:
+        return CA_ERR_HEAD
+    let p: I32 = 4
+    let ctxlen: I32 = ptr_read_u8(ptr_add(msg, p)) as I32
+    when 1 + ctxlen + 3 > mlen - 4:
+        return CA_ERR_HEAD
+    when ctxlen > ctx_cap:
+        return CA_ERR_CTX
+    when ctx_out != null:
+        ptr_memcpy(ctx_out, ptr_add(msg, p + 1), ctxlen as U64)
+        ptr_write_u8(ptr_add(ctx_out, ctxlen), 0 as U8)
+    when ctx_len_out != null:
+        ptr_write_i32(ctx_len_out, ctxlen)
+    p = p + 1 + ctxlen
+    let lsz: I32 = ca_len3(msg, p)
+    p = p + 3
+    when p + lsz != mlen:
+        return CA_ERR_HEAD
+    when lsz < 3:
+        return CA_ERR_CTX
+    let clen: I32 = ca_len3(msg, p)
+    p = p + 3
+    when clen <= 0 || p + clen > mlen:
+        return CA_ERR_CTX
+    when clen > dcap:
+        return CA_ERR_CTX
+    ptr_memcpy(out_der, ptr_add(msg, p), clen as U64)
+    return clen
+
+# —— CertificateRequest 解析（type 13）——
+# msg = type(1) || len(3) || request_context(1+data) || extensions(2B len) {...}
+# extensions 必须含 signature_algorithms(ext 13)，其 data = algs(2B len) +
+# 每 alg 2B。ctx 拷出（RFC 8446 §4.3.2：server 生成、client 原样回传进
+# Certificate 消息）。返回 sigalg 条目数（>0）；<0 错误。
+# sigalgs_out 逐个 2B 写出（大端），cap 按**条数**计。
+fn hub_tls13_cr_parse(msg: Ptr, mlen: I32, ctx_out: Ptr, ctx_cap: I32, ctx_len_out: Ptr, sigalgs_out: Ptr, algs_cap: I32) -> I32:
+    when msg == null || ctx_out == null || sigalgs_out == null || mlen < 8:
+        return CA_ERR_ARG
+    when ptr_read_u8(msg) as I32 != 13:
+        return CA_ERR_HEAD
+    let blen: I32 = ca_len3(msg, 1)
+    when 4 + blen != mlen:
+        return CA_ERR_HEAD
+    let p: I32 = 4
+    let ctxlen: I32 = ptr_read_u8(ptr_add(msg, p)) as I32
+    when ctxlen > ctx_cap:
+        return CA_ERR_CTX
+    ptr_memcpy(ctx_out, ptr_add(msg, p + 1), ctxlen as U64)
+    ptr_write_u8(ptr_add(ctx_out, ctxlen), 0 as U8)
+    when ctx_len_out != null:
+        ptr_write_i32(ctx_len_out, ctxlen)
+    p = p + 1 + ctxlen
+    when p + 2 > mlen:
+        return CA_ERR_HEAD
+    let esz: I32 = (ptr_read_u8(ptr_add(msg, p)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, p + 1)) as I32)
+    p = p + 2
+    when p + esz != mlen:
+        return CA_ERR_HEAD
+    # 扫 extensions 找 ext 13
+    let q: I32 = p
+    let found: I32 = 0
+    let nalgs: I32 = 0
+    loop:
+        when q + 4 > p + esz: break
+        let et: I32 = (ptr_read_u8(ptr_add(msg, q)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, q + 1)) as I32)
+        let ed: I32 = (ptr_read_u8(ptr_add(msg, q + 2)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, q + 3)) as I32)
+        q = q + 4
+        when q + ed > p + esz:
+            return CA_ERR_EXT
+        when et == 13:
+            found = 1
+            when ed < 2:
+                return CA_ERR_NOALG
+            let asz: I32 = (ptr_read_u8(ptr_add(msg, q)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, q + 1)) as I32)
+            when 2 + asz != ed || asz % 2 != 0:
+                return CA_ERR_EXT
+            nalgs = asz / 2
+            when nalgs > algs_cap:
+                return CA_ERR_NOALG
+            let i: I32 = 0
+            loop:
+                when i >= nalgs: break
+                let a: I32 = (ptr_read_u8(ptr_add(msg, q + 2 + i * 2)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, q + 3 + i * 2)) as I32)
+                ptr_write_u8(ptr_add(sigalgs_out, i * 2), (a / 256) as U8)
+                ptr_write_u8(ptr_add(sigalgs_out, i * 2 + 1), (a - (a / 256) * 256) as U8)
+                i = i + 1
+        q = q + ed
+    when found == 0:
+        return CA_ERR_NOALG
+    when nalgs == 0:
+        return CA_ERR_NOALG
+    return nalgs
+
+# —— 服务端验 client CV 全链：der → 公钥 → TBS(client ctx) → mhash → PSS ——
+# th = transcript hash（32B）；返回 0 有效 / <0 无效
+fn hub_tls13_client_cv_verify(der: Ptr, dlen: I32, th: Ptr, sig: Ptr, siglen: I32) -> I32:
+    when der == null || th == null || sig == null:
+        return CA_ERR_ARG
+    let tbs: Ptr = ptr_alloc(256 as U64)
+    when tbs == null:
+        return CA_ERR_ARG
+    let tl: I32 = hub_tls13_cv_tbs(CV_CTX_CLIENT, CV_CTX_CLIENT_LEN, th, 32, tbs, 256)
+    when tl < 0:
+        ptr_free(tbs)
+        return tl
+    let mh: Ptr = ptr_alloc(32 as U64)
+    when mh == null:
+        ptr_free(tbs)
+        return CA_ERR_ARG
+    hub_sha2_oneshot(SHA2_ALG_256, tbs, tl, mh)
+    ptr_free(tbs)
+    let rc: I32 = hub_tls13_cv_verify_sig(der, dlen, mh, sig, siglen)
+    ptr_free(mh)
+    return rc
+
+# —— client CV 消息解析 + 验签一步：msg 含头（type 15），der 由 cert_parse_ctx 取 ——
+fn hub_tls13_client_cv_verify_msg(msg: Ptr, mlen: I32, der: Ptr, dlen: I32, th: Ptr) -> I32:
+    when msg == null || der == null:
+        return CA_ERR_ARG
+    let sp: Ptr = ptr_alloc(8 as U64)
+    when sp == null:
+        return CA_ERR_ARG
+    let sl: I32 = hub_tls13_cv_parse(msg, mlen, sp)
+    when sl < 0:
+        ptr_free(sp)
+        return sl
+    let rc: I32 = hub_tls13_client_cv_verify(der, dlen, th, ptr_read_ptr(sp), sl)
+    ptr_free(sp)
+    return rc

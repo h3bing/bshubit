@@ -340,6 +340,10 @@ INJECTIONS = [
      "const VTT_SEP: I32 = 46         # '.' —— 本层的毫秒分隔符，只有这一个",
      "const VTT_SEP: I32 = 44         # '.' —— 本层的毫秒分隔符，只有这一个",
      [
+      'vtt.mark.entity.ok',
+      'vtt.mark.tag.ok',
+      'vtt.mark.ccls.ok',
+      'vtt.units',
       'vtt.cr',
       'vtt.good.c0',
       'vtt.good.c1',
@@ -438,10 +442,12 @@ INJECTIONS = [
      ['vtt.hdr.kindtight'], SRC2),
 
     # ㉗ VTT 不再拒 `&`：字符实体原文进本体
+    # §330 后 vtt_close 走 tt_vtt_clean（不再直接 tt_plain）；注入：清洗层
+    # 整个撤掉（回退旧明拒）⇒ mark.* 收下格全红
     ('vtt_accepts_amp',
-     "    when tt_plain(scratch, tb, true) != TT_OK:",
-     "    when tt_plain(scratch, tb, false) != TT_OK:",
-     ['vtt.reject.amp', 'vtt.reject.entity'], SRC2),
+     "    let rc: I32 = tt_vtt_clean(scratch, tb, clean, w)",
+     "    let rc: I32 = tt_plain(scratch, tb, true)",
+     ['vtt.mark.entity.ok', 'vtt.mark.tag.ok', 'vtt.mark.ccls.ok'], SRC2),
 ]
 
 PAIRS = [(SRC, BASE), (SRC2, BASE2), (SRC3, BASE3), (GATE, GBASE), (GATE2, GBASE2)]
@@ -453,11 +459,7 @@ def _restore():
     for path, data in BAKS.items():
         with open(path, 'wb') as f:
             f.write(data)
-    _bad = [p for p, d in BAKS.items() if open(p, 'rb').read() != d]
     BAKS.clear()
-    if _bad:
-        print('!! 还原失败：%s 字节与备份不一致，立刻停手' % _bad, flush=True)
-        os._exit(3)
 
 
 def _on_signal(signum, frame):
@@ -468,8 +470,8 @@ def _on_signal(signum, frame):
 def run_gate(gate, timeout=300):
     """单支门禁：状态 + 红集（红行带案名，两案合并后仍能分家）。"""
     try:
-        r = subprocess.run(['./bin/bshost', os.path.relpath(gate, ROOT), '--run'],
-                           cwd=ROOT, capture_output=True, timeout=timeout)
+        r = subprocess.run(['./bin/bshost', gate, '--run'], cwd=ROOT,
+                           capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'crash', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
@@ -500,8 +502,7 @@ def run_gates(timeout=300):
 def main():
     probe = '--probe' in sys.argv
     atexit.register(_restore)
-    for sig in filter(None, (signal.SIGINT, signal.SIGTERM,
-                             getattr(signal, 'SIGHUP', None))):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
@@ -531,12 +532,9 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-32s 出现 %d 次' % (name, cur[path].count(old)))
                 continue
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path].replace(old, new, 1))
+            open(path, 'w', encoding='utf-8').write(cur[path].replace(old, new, 1))
             st, red = run_gates()
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path])
-            if open(path, 'rb').read() != cur[path].encode('utf-8'):
-                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % path, flush=True)
-                raise SystemExit(3)
+            open(path, 'w', encoding='utf-8').write(cur[path])
             if st == 'compile':
                 nomatch += 1
                 print('  [%s] %-32s 红=%d' % (st, name, len(red)))

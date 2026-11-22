@@ -42,7 +42,11 @@ FILES=(
 
 pass=0; fail=0; total=0
 for f in "${FILES[@]}"; do
-    [ -f "$f" ] || { echo "SKIP 缺失文件: $f"; continue; }
+    # ★清单里的一份**不存在 = 这道门自己失效了**，不是「跳过这一档」。
+    #   旧写法是 `echo SKIP; continue`（实测 §297：把三份改名后仍能读
+    #   `files=9 pass=9 fail=0` + `RESULT: PASS`，rc=0 —— 少跑了三份而判决一字未变）。
+    #   这里的语料是**手写的固定清单**（不是 glob），清单本身就是契约 ⇒ 缺件必红。
+    [ -f "$f" ] || { echo "FAIL 清单里的语料不存在: $f（固定清单少一份 = 门禁覆盖面自己缩水）"; fail=$((fail + 1)); continue; }
     total=$((total + 1))
     bin/bscc "$f" --emit-tokens - >"$OUT_C" 2>/dev/null; rc1=$?
     BSLEX_IN="$f" "$BSLEX" >"$OUT_BS" 2>/dev/null; rc2=$?
@@ -58,7 +62,10 @@ for f in "${FILES[@]}"; do
     fi
 done
 
-echo "词法交叉: files=$total pass=$pass fail=$fail"
-if [ "$fail" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
-[ "$fail" -eq 0 ] || exit 1
+echo "词法交叉: files=$total/${#FILES[@]} pass=$pass fail=$fail"
+# ★「**一段都没处理**」不是通过（§300 补：那三道差分门早有这条护栏，★这两道交叉门
+#   此前**根本没有** —— 把 `FILES` 清单清空 ⇒ 循环一次不进 ⇒ `fail=0` 读起来就是绿。
+#   §297 修的是「清单里的文件不存在」，这一格修的是「清单本身为空」，两条不是同一条。）
+if [ "$fail" -eq 0 ] && [ "$total" -gt 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi
+[ "$fail" -eq 0 ] && [ "$total" -gt 0 ] || exit 1
 exit 0

@@ -79,10 +79,8 @@ mk == J_SOF6 || mk == J_SOF7: rc = -1` 那一段 —— 删掉之后那个标记
           L4-domain/codec/image/jpeg.bs
 """
 import os
-import shutil
 import subprocess
 import sys
-import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SRC = os.path.join(ROOT, 'L4-domain/codec/image/jpeg.bs')
@@ -208,8 +206,8 @@ FIXTURES = [
 
 def run_gate():
     try:
-        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'],
-                           cwd=ROOT, capture_output=True, timeout=300)
+        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
+                           capture_output=True, timeout=300)
     except subprocess.TimeoutExpired:
         return 'kill', 0, []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
@@ -249,40 +247,19 @@ fn main() -> I32:
 '''
 
 
-def died_hard(rc):
-    """进程是否**异常终止**（不是「跑完回非零」，而是被信号/NTSTATUS 打死）。
-
-    POSIX 回负数（SIGABRT=-6、SIGSEGV=-11）；Windows 没有信号，回的是 NTSTATUS
-    原值（0xC0000409 abort / 0xC0000005 访问违例），**永远是正数**。
-    """
-    if not isinstance(rc, int):
-        return False
-    return rc < 0 or rc >= 0xC0000000
-
-
 def run_scratch(fname):
     """在当前（已打补丁的）jpeg.bs 上喂一张流；返回 (rc, 输出)。"""
-    # ★WSL→Windows 互操作（§291）：bin/bshost 是 PE,草稿与夹具路径都必须落在
-    #   **仓库内相对路径**（PE 不认 `/mnt/e/...` / `/tmp/...` 这类 WSL 绝对路径）。
-    scratch_dir = os.path.join(ROOT, 'tests', '.gates_tmp.rj_%d' % os.getpid())
-    os.makedirs(scratch_dir, exist_ok=True)
-    p = os.path.join(scratch_dir, 'rj_attr_%s.bs' % stem_of(fname))
-    # ★路径里必须是正斜杠：`@PATH@` 落在 BS 的**字符串字面量**里，
-    #   Windows 的反斜杠会被当成转义（`\b`/`\t`/`\r`）⇒ 编译不过或找错文件。
-    fx = os.path.relpath(os.path.join(D, fname), ROOT).replace('\\', '/')
-    open(p, 'w', encoding='utf-8', newline='').write(
-        SCRATCH_TMPL.replace('@PATH@', fx))
-    # stdbuf 只是 POSIX 的**行缓冲**开关：崩溃时别把最后一行丢在缓冲里。
-    # Windows 没有它（有的话也照样用），没有就直接跑 —— 归因判的是 rc 与关键字。
-    cmd = ['./bin/bshost', os.path.relpath(p, ROOT), '--run']
-    if shutil.which('stdbuf'):
-        cmd = ['stdbuf', '-oL'] + cmd
+    p = os.path.join('/tmp', 'rj_attr_%s.bs' % stem_of(fname))
+    open(p, 'w', encoding='utf-8').write(
+        SCRATCH_TMPL.replace('@PATH@', os.path.join(D, fname)))
     try:
-        r = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=300)
+        r = subprocess.run(['stdbuf', '-oL', './bin/bshost', p, '--run'], cwd=ROOT,
+                           capture_output=True, timeout=300)
     except subprocess.TimeoutExpired:
         return 'kill', ''
     finally:
-        shutil.rmtree(scratch_dir, ignore_errors=True)
+        if os.path.exists(p):
+            os.remove(p)
     return r.returncode, (r.stdout + r.stderr).decode('utf-8', 'replace')
 
 
@@ -295,20 +272,9 @@ def attribute(fname):
     rc_fx, out_fx = run_scratch(fname)
     rc_don, out_don = run_scratch('rgb_444.jpg')
     died = rc_fx not in (0, 'kill')
-    # `slurped` 在、`decoded` 不在 ⇒ 死在 `jpeg_decode` 里面。
     inside = 'slurped' in out_fx and 'decoded' not in out_fx
-    # ★Windows 上的第二形态：访问违例（0xC0000005）把进程**直接干掉**，
-    #   stdout 缓冲里那行 `slurped` 一起丢了（POSIX 的 SIGSEGV 也是这样，只是
-    #   那边靠 `stdbuf -oL` 才看得见死点）。此时由 NTSTATUS 本身作证 ——
-    #   干净的拒绝不会带 0xC0000xxx，而供体在同一次跑里 rc=0 跑完。
-    fault = isinstance(rc_fx, int) and rc_fx >= 0xC0000000
-    lost = not out_fx.strip()
-    if died and not inside and fault and lost:
-        inside = True
-        where = '（NTSTATUS 0x%X：死得连 slurped 都没落盘）' % rc_fx
-    else:
-        where = '（死在 jpeg_decode 里面）' if died and inside else ''
     donor_ok = rc_don == 0 and 'end' in out_don
+    where = '（死在 jpeg_decode 里面）' if died and inside else ''
     why = '夹具 rc=%s%s，供体 rc=%s' % (rc_fx, where, rc_don)
     return (died and inside and donor_ok), why
 
@@ -330,7 +296,7 @@ def verdict(name, st, rc, red_lines, expect, attr=None):
     missing = [e for e in expect if not any(e in r for r in red_lines)]
     extra = [r for r in red_lines if not any(e in r for e in expect)]
     if not red_lines:
-        if died_hard(rc):
+        if rc < 0:
             return 'bad', '  [进程被打死但无法归因] %-18s rc=%s（未声明 crash）' % (name, rc)
         return 'bad', '  [未变红] %s  ★判据不承重' % name
     if not hit:
@@ -367,17 +333,13 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-22s 出现 %d 次（期望 %d）' % (name, n, want_n))
                 continue
-            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, want_n))
+            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, want_n))
             st, rc, red_lines = run_gate()
             attr = None
-            if st == 'red' and not red_lines and crash:
+            if st == 'red' and not red_lines and rc < 0 and crash:
                 # ★归因必须在**补丁还没还原**的时候跑（否则测的是干净源的行为）。
-                # ★2026-11-01：原来这里还要求 `died_hard(rc)`，Windows 上会把这条
-                #   判成「未变红」—— BS 运行时 abort 在 POSIX 是 SIGABRT（rc=-6），
-                #   在没有信号的 Windows 上是 `exit 3`（正数、也够不着 NTSTATUS 区）。
-                #   判据交给归因本身：最小桩在期望夹具上死、在供体上跑完 ⇒ 承重。
                 attr = attribute(crash)
-            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
+            open(SRC, 'w', encoding='utf-8').write(cur)
             if open(SRC, encoding='utf-8').read() != cur:
                 print('!! 还原失败：源与运行前不一致，立刻停手')
                 return 3
@@ -430,10 +392,7 @@ def main():
             else:
                 bad += 1
     finally:
-        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
-        if open(SRC, 'rb').read() != cur.encode('utf-8'):
-            print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % SRC, flush=True)
-            raise SystemExit(3)
+        open(SRC, 'w', encoding='utf-8').write(cur)
     if probe:
         return 0
     total = len(INJECTIONS) + len(FIXTURES)

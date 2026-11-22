@@ -44,15 +44,22 @@ import "L4-domain/media/hub_image.bs"
 import "L4-domain/media/hub_video.bs"
 import "L4-domain/codec/video/apng.bs"
 
-const TO_UNITS: I32 = 145
+const TO_UNITS: I32 = 153
 const D = "./tests/data/video"
 
-# VREF 布局（与 make_video_fixtures.py:write_ref 一字对应）：
-#   4 字节 "VREF" · <IIIII 的 w, h, n, ch, loop · 然后逐帧紧密排列，
-#   每帧 = <I 的 delay_us 再加 w*h 个 RGBA 四字节元组
-#   ⇒ 第 i 帧的延时在 RF_HDR + i × (RF_DLY + w*h*4)，像素紧跟其后再 4 字节处。
+# VREF 布局（与 make_video_fixtures.py:write_ref 一字对应）—— **两种**：
+#   8-bit：`"VREF"` + <IIIII 的 w, h, n, ch, loop + 逐帧 [u32 delay_us][w*h 个 RGBA 四字节]
+#   位深 16：`"VREF16"`（表头多两字节）+ 同一段 <IIIII + 逐帧 [u32 delay_us]
+#            [w*h 个 **ch 样本 × u16**]（16-bit 不展开成 RGBA，一个样本一格）
+#   ⇒ 第 i 帧的延时在 hdr + i × rfstep；rfstep = RF_DLY + w*h*每像素字节数。
+# ★表头是**从文件里读的**，不是从夹具名推的：读歪两字节就会拿一个几百万的
+#   rfstep 去越界读比对件（2026-11-02 那次 SIGSEGV 正是 `VREF16` 落地而读手没跟上，
+#   bug.md §284）。所以 `rf_ok` 先把「hdr + n*rfstep ≤ 文件长度」这条判死。
 const RF_HDR = 24
 const RF_DLY = 4
+const RF_TAIL = 2         # "VREF16" 比 "VREF" 多的那一截
+const RF_CH1 = 49         # '1'
+const RF_CH6 = 54         # '6'
 
 let fails: I32 = 0
 let units: I32 = 0
@@ -93,11 +100,32 @@ fn rd32(b: Ptr, o: I32) -> I32:
 fn rdb(b: Ptr, o: I32) -> I32:
     return hub_ptr_read_u8(hub_ptr_add(b, o)) as I32
 
+# 比对件是不是 16-bit 那一档（表头 "VREF16"）
+fn rf_deep(rp: Ptr, rn: I32) -> I32:
+    when rn < RF_HDR + RF_TAIL:
+        return 0
+    when rdb(rp, 4) != RF_CH1 || rdb(rp, 5) != RF_CH6:
+        return 0
+    return 1
+
+# 表头读完之后、按表头去读正文之前必须先问这一句：`w`/`h`/`n`/`ch` 四个数
+# 全都来自文件，其中任何一个读歪（或比对件被截断）都会把后面那两次逐像素
+# 循环推到缓冲区外面 —— 症状是 SIGSEGV，而不是「这一格判红」。
+fn rf_ok(rp: Ptr, rn: I32, hdr: I32, nf: I32, rfstep: I32) -> I32:
+    when nf < 0 || rfstep < 0 || hdr < 0:
+        return 0
+    let need: I64 = (hdr as I64) + (nf as I64) * (rfstep as I64)
+    when need > (rn as I64):
+        return 0
+    when rdb(rp, 0) != 86 || rdb(rp, 1) != 82 || rdb(rp, 2) != 69 || rdb(rp, 3) != 70:
+        return 0                # "VREF"
+    return 1
+
 # ----------------------------------------------------------------
 # 一、比对件
 # ----------------------------------------------------------------
 
-fn dly_cmp(rp: Ptr, v: HubVideo, nf: I32, rfstep: I32, hdr: I32) -> I32:
+fn dly_cmp(rp: Ptr, v: HubVideo, nf: I32, hdr: I32, rfstep: I32) -> I32:
     let bad: I32 = 0
     let i: I32 = 0
     loop:
@@ -108,21 +136,9 @@ fn dly_cmp(rp: Ptr, v: HubVideo, nf: I32, rfstep: I32, hdr: I32) -> I32:
         i = i + 1
     return bad
 
-# ★`hdr` = 头部长度（8-bit 为 24，16-bit 为 26：多出来的 2 字节是 `VREF16` 的 "16"）。
-# ★`deep` = 1 表示 16-bit 夹具，像素是 **ch × u16**（每通道 2 字节），不是固定 4 字节 RGBA。
-#
-# 这里原先是一处**两个缺陷叠在一起**的地方，记账如下：
-#   ① 16-bit 与 8-bit 两套赋值**并排写在同一层**、没有 `when deep:` 分支 ——
-#      后写的 8-bit 版把先写的 16-bit 版**全覆盖**，于是 `hub_ptr_read_u16` 那两行
-#      是死代码，16-bit 像素一律按 8-bit 比 ⇒ 全错。
-#   ② `pstride` 固定写 4（RGBA 四字节/像素），而 16-bit 是 `ch*2` ⇒ 偏移也错。
-# 两处都改成按 `deep` 分派（不是"两套都写、指望后写的不生效"）。
-fn px_cmp(rp: Ptr, v: HubVideo, w: I32, h: I32, ch: I32, nf: I32, rfstep: I32, hdr: I32, deep: I32) -> I32:
+fn px_cmp(rp: Ptr, v: HubVideo, w: I32, h: I32, ch: I32, nf: I32, hdr: I32, rfstep: I32, deep: I32) -> I32:
     let bad: I32 = 0
     let tot: I32 = w * h
-    let pstride: I32 = 4              # 8-bit：RGBA 始终按 4 字节/像素
-    when deep != 0:
-        pstride = ch * 2              # 16-bit：每通道一个 u16
     let i: I32 = 0
     loop:
         when i >= nf:
@@ -131,16 +147,20 @@ fn px_cmp(rp: Ptr, v: HubVideo, w: I32, h: I32, ch: I32, nf: I32, rfstep: I32, h
         when base == 0:
             return bad + 1
         let q0: I32 = hdr + i * rfstep + RF_DLY
+        # 8-bit 的比对件每像素固定 RGBA 四字节；16-bit 每像素只有 ch 个 u16 样本
+        let pstride: I32 = 4
+        when deep != 0:
+            pstride = ch * 2
         let p: I32 = 0
         loop:
             when p >= tot:
                 break
             let ro: I32 = q0 + p * pstride
             let c: I32 = 0
-            # 8-bit 真值表**一律按 RGBA 四字节存**（灰度也存成 r=g=b、a=255），而 IR 的面
-            # 只有 ch 个通道。逐通道各取该取的那一格：拿「第 c 个字节」直接对第 c 个
-            # RGBA 分量，在 ch=1 上就是把右邻像素的灰度读进来了 —— 比对件的这个错会让
-            # 一张完全正确的解码被判成 24 处失配（第一版就栽在这，故此处逐通道写）。
+            # 真值表**一律按 RGBA 四字节存**（灰度也存成 r=g=b、a=255），而 IR 的面只有
+            # ch 个通道。逐通道各取该取的那一格：拿「第 c 个字节」直接对第 c 个 RGBA
+            # 分量，在 ch=1 上就是把右邻像素的灰度读进来了 —— 比对件的这个错会让一张
+            # 完全正确的解码被判成 24 处失配（第一版就栽在这，故此处逐通道写）。
             # ★16-bit 档是单样本一格（深档）：wantc/gotc 走 u16，灰度的 r=g=b 自述不上。
             loop:
                 when c >= ch:
@@ -156,10 +176,9 @@ fn px_cmp(rp: Ptr, v: HubVideo, w: I32, h: I32, ch: I32, nf: I32, rfstep: I32, h
                 when gotc != wantc:
                     bad = bad + 1
                 c = c + 1
-            # 8-bit 的「灰度存成 r=g=b」自述只在 8-bit 档成立；16-bit 是单样本，不适用
-            when deep == 0 && ch < 3:
-                when rdb(rp, ro + 1) != rdb(rp, ro) || rdb(rp, ro + 2) != rdb(rp, ro):
-                    bad = bad + 1
+                when deep == 0 && ch < 3:
+                    when rdb(rp, ro + 1) != rdb(rp, ro) || rdb(rp, ro + 2) != rdb(rp, ro):
+                        bad = bad + 1
             p = p + 1
         i = i + 1
     return bad
@@ -216,22 +235,8 @@ fn one(base: Ptr) -> I32:
     let rn: I32 = 0
     when ref != 0:
         rn = ptr_read_i32(lc)
-    # ★**两个魔数**（夹具生成器 write_ref 的口径）：
-    #   8-bit   → `VREF`   + <IIIII>，像素固定 4 字节/像素（RGBA 四元组）
-    #   16-bit  → `VREF16` + <IIIII>，像素是 **ch × u16**
-    # 原实现只认 `VREF`，于是 `VREF16` 的 "16" 两个 ASCII 字节被当成 w 的低位 ——
-    # w 读成 144945、h/n 读成 131072、ch 读成 65536，随后 `dly_cmp` 拿这个垃圾 nf
-    # 越界读，直接 SIGSEGV（"1" = 0x31，"6" = 0x36）。
-    let deep: I32 = 0
-    when ref != 0 && rn >= 6 && rdb(ref, 4) == 49 && rdb(ref, 5) == 54:
-        deep = 1
-    let hb: I32 = 4          # 魔数长度
-    when deep != 0:
-        hb = 6
-    let hdr: I32 = hb + 20   # 魔数 + <IIIII>
-
     let vp: Ptr = 0 as Ptr
-    when ref != 0 && rn >= hdr:
+    when ref != 0 && rn >= RF_HDR:
         ptr_write_i32(lc, 0)
         let buf: Ptr = slurp(gp, lc)
         let n: I32 = ptr_read_i32(lc)
@@ -252,23 +257,42 @@ fn one(base: Ptr) -> I32:
             ptr_free(ref)
         return 0
     let v: HubVideo = *(vp as *HubVideo)
-    let nf: I32 = rd32(ref, hb + 8)
-    let rw: I32 = rd32(ref, hb + 0)
-    let rh: I32 = rd32(ref, hb + 4)
-    let rch: I32 = rd32(ref, hb + 12)
-    let rloop: I32 = rd32(ref, hb + 16)
-    # 每像素字节数：8-bit 档固定 4（RGBA 四元组）；16-bit 档是 ch × u16
-    let pstep: I32 = 4
+    let deep: I32 = rf_deep(ref, rn)
+    let hb: I32 = deep * RF_TAIL                 # "VREF16" 的表头比 "VREF" 长这一截
+    let hdr: I32 = RF_HDR + hb
+    let nf: I32 = rd32(ref, 12 + hb)
+    let rw: I32 = rd32(ref, 4 + hb)
+    let rh: I32 = rd32(ref, 8 + hb)
+    let rc: I32 = rd32(ref, 16 + hb)
+    let rl: I32 = rd32(ref, 20 + hb)
+    let pbytes: I32 = 4                          # 8-bit：比对件每像素 RGBA 四字节
     when deep != 0:
-        pstep = rch * 2
-    let rfstep: I32 = RF_DLY + rw * rh * pstep
+        pbytes = rc * 2                          # 16-bit：每像素 ch 个 u16 样本
+    let rfstep: I32 = RF_DLY + rw * rh * pbytes
+    # 表头读歪、比对件被截断，都算不出一个能安全去读的 rfstep ⇒ **判死成红**，
+    # 而不是带着几百万的步长去越界读（上一版正是这么崩的：写手换成 "VREF16"
+    # 而读手没跟上，bug.md §284）。红的那几格沿用 vp==0 那一族的 -1/-2 形状，
+    # 判线数因此不随「比对件坏没坏」变。
+    when rf_ok(ref, rn, hdr, nf, rfstep) == 0:
+        u(hub_format("%s.w" as Ptr, base), -1, -2)
+        u(hub_format("%s.h" as Ptr, base), -1, -2)
+        u(hub_format("%s.n" as Ptr, base), -1, -2)
+        u(hub_format("%s.ch" as Ptr, base), -1, -2)
+        u(hub_format("%s.loop" as Ptr, base), -1, -2)
+        u(hub_format("%s.dly" as Ptr, base), -1, -2)
+        u(hub_format("%s.px" as Ptr, base), -1, -2)
+        hub_video_free(v)
+        hub_free(vp)
+        ptr_free(ref)
+        ptr_free(lc)
+        return 0
     u(hub_format("%s.w" as Ptr, base), v.width as I32, rw)
     u(hub_format("%s.h" as Ptr, base), v.height as I32, rh)
     u(hub_format("%s.n" as Ptr, base), v.frame_count as I32, nf)
-    u(hub_format("%s.ch" as Ptr, base), v.channels as I32, rch)
-    u(hub_format("%s.loop" as Ptr, base), v.loop_count as I32, rloop)
-    u(hub_format("%s.dly" as Ptr, base), dly_cmp(ref, v, nf, rfstep, hdr), 0)
-    u(hub_format("%s.px" as Ptr, base), px_cmp(ref, v, rw, rh, v.channels as I32, nf, rfstep, hdr, deep), 0)
+    u(hub_format("%s.ch" as Ptr, base), v.channels as I32, rc)
+    u(hub_format("%s.loop" as Ptr, base), v.loop_count as I32, rl)
+    u(hub_format("%s.dly" as Ptr, base), dly_cmp(ref, v, nf, hdr, rfstep), 0)
+    u(hub_format("%s.px" as Ptr, base), px_cmp(ref, v, rw, rh, v.channels as I32, nf, hdr, rfstep, deep), 0)
     hub_video_free(v)
     hub_free(vp)
     ptr_free(ref)
@@ -433,6 +457,7 @@ fn main() -> I32:
     # ★位深 16 接受档（bug.md §276）：灰 / 彩，大端样本 vs 构造表 + Pillow 高字节。
     one("vp_2f_2x2_gray16" as Ptr)
     one("vp_2f_4x3_rgb16" as Ptr)
+    one("vp_2f_2x2_rgba16" as Ptr)      # 四通道 × 2 字节 = bpp 8：行宽那一族最宽的一档
 
     # ================= ② 拒档 =================
     rej("vp_rej_subrect" as Ptr)         # 子矩形帧：合成语义本轮不做 ⇒ 明确拒

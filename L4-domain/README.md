@@ -34,7 +34,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 | HUB_URL | 414 | URL | 80 字节 |
 | HUB_REDIS_CONN | 416 | Redis RESP 连接 | 80 字节 |
 
-其余领域常量：WEBSOCKET=420、FILE=500、PROCESS=510、TIME=520、RESULT_SET=600、ARCHIVE=700、HASH=800、KEY=801、CERT=802、TLS_SESSION=803、TENSOR=900、MODEL=901、WIDGET=1000 等，定义见 `core.bs`。
+其余领域常量：WEBSOCKET=420、FILE=500、PROCESS=510、TIME=520、RESULT_SET=600、ARCHIVE=700、HASH=800、KEY=801、CERT=802、TLS_SESSION=803、TENSOR=900、MODEL=901、SPARSE_TENSOR=902、OPTIMIZER=903、TRAIN_CTX=904、INFER_CTX=905、WIDGET=1000 等，定义见 `core.bs`。
 
 ## 网络类 (network/)
 
@@ -165,7 +165,7 @@ Codec 只管载荷，不管帧——帧归协议与管道层，二者正交。
 | `font/` | hub_font, hub_font_bake, hub_font_draw, hub_truetype, hub_font_render, hub_text_wrap | 字体：字形登记（码点→记录，内嵌 L2 `hub_intmap`）+ 图集（内嵌图像结构）；`hub_font_bake` = 图集与记录的**唯一生产者**（把光栅出的覆盖度按架式排布搬进图集、并登记同一条度量 —— 量宽与画图从此同一只尺）；`hub_font_draw` = 图集覆盖度 → 目标像素的唯一落色处（读 `.r`、只经 `hub_font_mix` 混色、前进量取自同一条记录、缺字回 -251 不代绘豆腐块）；轮廓程序化给出，光栅化为超采样 + box 降采样的灰度覆盖度；`hub_text_wrap` = 断点求解（CJK 逐字断 / ASCII 按词断 / 行首行尾禁则 / 行尾空白悬挂），宽度只取整数 advance，输出行盒数组 |
 | `database/` | hub_result_set | 查询结果集 |
 | `compression/` | hub_zip, hub_gzip, hub_bzip2, hub_bzip2_enc, hub_lz4_frame | **容器层**（头/尾/成员/帧的字节结构在这一层），载荷算法全部下沉 `L1-base/`：`hub_deflate.bs`（DEFLATE 全集解压 + zlib 容器）、`hub_deflate_enc.bs`（deflate **压缩侧**：`hub_deflate_fixed` / `hub_deflate_dynamic` / `hub_deflate_stored` / `hub_deflate_best`（同一输入三档**各真发一遍**取最小）+ zlib 容器 `hub_zlib_encode` 与其容量上界 `hub_zlib_enc_cap`；★动态表与三档取最小已于 2026-10-31 收口，见 `T-CMP-DYNHUFF` 与 bug.md §282）、`hub_lz4.bs`（块格式 + xxHash32）、`hub_crc32.bs`（标准 CRC-32 一份实现，gzip 与 ZIP 两个容器共用；Adler-32 在 `hub_deflate.bs`）。ZIP 是这一层唯一有 **handle 对象**的一族（`HUB_ARCHIVE=700` / `HUB_ZIP=701` 有真承载者；gzip / bzip2 / lz4 是**函数形状** `(Ptr,I32,Ptr,I32)->I32`，所以 `core.bs` 里**没有**它们的类型码 —— 加了就是无构造者、无消费者的幻影，裁决与判据见 bug.md §277 与 `T-CMP-TYPECODE`）。四族都是「多成员 / 多流 / 多帧串联」合法（gzip 成员流、bzip2 流、LZ4 帧 + 可跳过帧），解码一律走外循环逐段推进，**不写死长度**。「解不了真实工具产出」这一族在 2026-10-30 一次收了十二格（容器层 9 + inflate 3，bug.md §277），门禁 `tests/compression_gates.sh` 五道、外部裁判是 python `zlib`/`gzip`/`zipfile`/`bz2`/`lz4.frame` 与系统 `gzip`。**五道案名逐一登记**（2026-10-31 补，此前这五道与它们的工具在本 README 零命中）：`deflate_roundtrip`（deflate 三档 + zlib 容器 + 动态表 G 段）、`gzip_roundtrip`、`zip_roundtrip`、`bzip2_roundtrip`、`lz4_bzip2_roundtrip`。**外部裁判与夹具/注入工具**：`tests/tools/{zlib_ref_check,zip_ref_check,deflate_raw_check,hl_limit_check}.py`（前三支把产物交给 python 逐字节回原，`hl_limit_check.py` 另有限长码长的暴力枚举裁判与 `--bs` 模式 —— 判**本仓产的表**而不是判镜像算法）、`make_{deflate,gzip,zip,lz4_bzip2}_fixtures.py`（夹具入库，门禁时不现生成）、`inject_{zlib_enc,deflate_dyn}.py`（反向注入，§281 八格 / §282 十七格）。★另有一支与本域直接相关的**全库级**门禁：`tests/name_uniq.sh`（顶层同名 `fn` 遮蔽 —— `--check` 对同类型同名**完全静默**而先 import 的那份赢，bug.md §282 那个「我改的那份没被执行」就是它抓的；2026-10-31 起进 `all_gates.sh` 默认集） |
-| `ai-ml/` | hub_tensor | 张量 |
+| `ai-ml/` | hub_tensor, hub_sparse_tensor, hub_tensor_ops, hub_ml_model, hub_ml_train, hub_ml_runtime | 机器学习：稠密/稀疏张量与算子、模型容器与 BML1 部署格式、SGD/Adam 训练与微调、推理部署与调用。详见 [`ai-ml/README.md`](ai-ml/README.md)。 |
 | `system/` | hub_file, hub_datetime, hub_process, hub_thread, hub_random | 文件/时间/进程/线程/随机数 |
 | `compiler/` | lexer / parser / sema / codegen（+ 四个 `*core.bs` 共享核心） | **自举编译器前端**：以 .bs 复刻 `bootcompiler/compiler.c` 各阶段，与 bscc 逐字节交叉。详见 [`compiler/README.md`](compiler/README.md) |
 | `codec/` | 见上一节 | **编解码子域**：document / data / image / audio / video + 休眠发现层 `codec_registry.bs` |

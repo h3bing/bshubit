@@ -15,10 +15,7 @@ import os, subprocess, sys, tempfile
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-# ★WSL→Windows 互操作（§291）：bin/bshost 是 PE,图片与草稿都要落在**仓库内相对
-#   路径**（PE 不认 `/tmp/...` 这类 WSL 绝对路径）。`tests/` 不在 scan.sh 的扫描
-#   范围（它只扫 L1-base…L6-app）,临时件不会污染静态扫描。
-TMP = os.path.join(ROOT, 'tests', '.gates_tmp.progscan')
+TMP = '/tmp/opencode/progscan'
 
 # ---- 图案：三种 AC 分布，用来逼出不同的 run 结构 ----
 def pat_flat(w, h):
@@ -252,13 +249,11 @@ fn main() -> I32:
 
 
 def bs_decodes(path):
-    # ★BS 源里 `@PATH@` 所在的是**字符串字面量**,反斜杠会被当转义 ⇒ 统一正斜杠;
-    #   且路径必须是仓库内相对路径,PE 不认 WSL 绝对路径。
-    src = BS_MAIN % os.path.relpath(path, ROOT).replace('\\', '/')
-    bsrc = os.path.join(TMP, 'one.bs')
-    open(bsrc, 'w', newline='').write(src)
-    r = subprocess.run(['./bin/bshost', os.path.relpath(bsrc, ROOT), '--run'],
-                       cwd=ROOT, capture_output=True, timeout=120)
+    src = BS_MAIN % path
+    bsrc = '/tmp/opencode/progscan/one.bs'
+    open(bsrc, 'w').write(src)
+    r = subprocess.run(['./bin/bshost', bsrc, '--run'], cwd=ROOT,
+                       capture_output=True, timeout=120)
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
     for line in out.splitlines():
         if line.strip() in ('size0', 'openfail'):

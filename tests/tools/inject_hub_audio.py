@@ -36,12 +36,9 @@ CRASH = '!crash'
 
 INJECTIONS = [
     # ① 构造函数收下 layout 参数却不写进 IR ⇒ wrap/empty_layout 路径静默交回「未声明」
-    #    ★2026-10-31：构造函数里 `a.layout = layout` 与 `let n = ...` 之间插进了
-    #    `a.bits = HUB_AUDIO_BITS_UNDECLARED`，旧模式（直连到 `let n`）不再命中；
-    #    这里改跟 `a.bits` 那一行（实测红 33 条，与 bug.md §271 记的 33 格一致）。
     ('empty_layout_ignores_param',
-     "    a.layout = layout\n    a.bits = HUB_AUDIO_BITS_UNDECLARED",
-     "    a.layout = HUB_AUDIO_LAYOUT_UNDECLARED\n    a.bits = HUB_AUDIO_BITS_UNDECLARED",
+     "    a.layout = layout\n    let n: I32 = hub_audio_byte_count(frames, ch)",
+     "    a.layout = HUB_AUDIO_LAYOUT_UNDECLARED\n    let n: I32 = hub_audio_byte_count(frames, ch)",
      [
       'rl.wide',
       'rl.drop',
@@ -179,25 +176,21 @@ INJECTIONS = [
      ['dmx.mono.r'], None),
 
     # ⑮ 量化丢掉上钳位（满幅 1.0 越界成 32768，写进 int16 就是回绕成 -32768）
-    #    ★2026-10-31：钳位搬进 `hub_audio_qscale` 后上界写成 `scale - 1`（四档共用），
-    #    判据跟着换成 `sv > scale` ⇒ 满幅那一档晚一步钳、仍是 32768 回绕成 -32768。
     ('q16_clamp_upper_absent',
-     "    when sv > scale - 1:\n        sv = scale - 1",
-     "    when sv > scale:\n        sv = scale - 1",
+     "    when sv > 32767:\n        sv = 32767",
+     "    when sv > 2147483647:\n        sv = 32767",
      ['wav.q.full', 'wav.q.near'], None),
 
     # ⑯ 量化不退到最近（只舍不入）⇒ 每一个正样本少 1，`wav.q.half` 这类档当场红
     ('q16_rounding_dropped',
-     "        sv = (x + 0.5) as I64",
-     "        sv = x as I64",
+     "        sv = ((fv * 32768.0) + 0.5) as I32",
+     "        sv = (fv * 32768.0) as I32",
      ['wav.q.pos1', 'wav.q.third'], None),
 
-    # ⑰ 解码侧尺子换成（满幅-1）⇒ q16/d16 不再是互逆的一对
-    #    ★2026-10-31：除法搬进 `hub_audio_dscale`（四档共用），故 `32768 → 32767`
-    #    写成 `scale → scale - 1`；红集不变（`wav.rt` 前缀命中 `wav.rt.fixed`）。
+    # ⑰ 解码侧尺子换成 32767 ⇒ q16/d16 不再是互逆的一对
     ('d16_scale_by_32767',
-     "    return (((v as F64) / (scale as F64)) as F32) as F32",
-     "    return (((v as F64) / ((scale - 1) as F64)) as F32) as F32",
+     "    return ((v as F32) / 32768.0) as F32",
+     "    return ((v as F32) / 32767.0) as F32",
      ['wav.rt', 'wav.q.full', 'wav.q.near', 'wav.q.nfull'], None),
 
     # ⑱ 撤掉「布局未声明 ⇒ 拒」这一腿 —— ★实测**全绿**，不是判据不承重，而是
@@ -218,11 +211,7 @@ def _restore():
     for path, data in BAKS.items():
         with open(path, 'wb') as f:
             f.write(data)
-    _bad = [p for p, d in BAKS.items() if open(p, 'rb').read() != d]
     BAKS.clear()
-    if _bad:
-        print('!! 还原失败：%s 字节与备份不一致，立刻停手' % _bad, flush=True)
-        os._exit(3)
 
 
 def _on_signal(signum, frame):
@@ -232,7 +221,7 @@ def _on_signal(signum, frame):
 
 def run_gate(timeout=300):
     try:
-        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'], cwd=ROOT,
+        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
                            capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'crash', []
@@ -248,8 +237,7 @@ def run_gate(timeout=300):
 def main():
     probe = '--probe' in sys.argv
     atexit.register(_restore)
-    for sig in filter(None, (signal.SIGINT, signal.SIGTERM,
-                             getattr(signal, 'SIGHUP', None))):
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
             signal.signal(sig, _on_signal)
         except (ValueError, OSError):
@@ -282,12 +270,9 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur[path].count(old)))
                 continue
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path].replace(old, new, 1))
+            open(path, 'w', encoding='utf-8').write(cur[path].replace(old, new, 1))
             st, red = run_gate()
-            open(path, 'w', encoding='utf-8', newline='').write(cur[path])
-            if open(path, 'rb').read() != cur[path].encode('utf-8'):
-                print('!! 还原失败：%s 与运行前内存原件字节不一致，立刻停手' % path, flush=True)
-                raise SystemExit(3)
+            open(path, 'w', encoding='utf-8').write(cur[path])
             if st == 'compile':
                 nomatch += 1
                 print('  [%s] %-28s 红=%d' % (st, name, len(red)))
