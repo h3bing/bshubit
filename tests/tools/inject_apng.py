@@ -300,8 +300,10 @@ def _write_src(text):
 
 def run_gate(timeout=240):
     try:
-        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
-                           capture_output=True, timeout=timeout)
+        # ★WSL→Windows 互操作：bin/bshost 是 PE,绝对 WSL 路径（/mnt/e/...）会被
+        #   当成盘符根相对路径 ⇒ 读不到文件。配合 cwd=ROOT 传**仓库内相对路径**。
+        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'],
+                           cwd=ROOT, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'kill', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')

@@ -206,7 +206,7 @@ def _on_signal(signum, frame):
 
 def run_gate(timeout=300):
     try:
-        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
+        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'], cwd=ROOT,
                            capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'crash', []

@@ -60,8 +60,10 @@ INJECTIONS = [
 
 def run_gate():
     try:
-        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
-                           capture_output=True, timeout=120)
+        # ★WSL→Windows 互操作：bin/bshost 是 PE,绝对 WSL 路径（/mnt/e/...）会被
+        #   当成盘符根相对路径 ⇒ 读不到文件。配合 cwd=ROOT 传**仓库内相对路径**。
+        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'],
+                           cwd=ROOT, capture_output=True, timeout=120)
     except subprocess.TimeoutExpired:
         return 'kill', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')

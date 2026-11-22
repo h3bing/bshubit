@@ -1,0 +1,439 @@
+# ================================================================
+# @title: HubFontColr — 彩色矢量分层腿（COLR/CPAL 表，COLRv0 系）
+# @layer: L4-domain/font
+# @category: font
+# @description: 矢量 emoji 的数据腿：码点 → 层序列（每层 = 字形号 + 调色板色）。
+#   管线 = gid（cmap，复用 truetype 的公开查找）→ COLR 找 base glyph record
+#   （查表只回第一条，与 CBDT 的 strike 扫描同句）→ layer records 逐层摘出 →
+#   CPAL 把调色板位号解成 RGBA（表字节序 BGRA，出口转 RGBA）。白名单三条：
+#   ⑴ **只收 COLR v0 / CPAL v0**（v1 的 var 变换与复合结构不在第一版，如实回空
+#   不猜）；⑵ **一处不合法整码点如实回空**（层数零 / 层序列越出 layerRecords /
+#   层字形号越出 maxp / 调色板位号越界 / 色记录越界——与 CBDT 的 plen 越界同句）；
+#   ⑶ **paletteIndex 0xFFFF = 用前景色**，本层不猜前景色是什么——该层的 rgba
+#   四格记 0、pal 位号原样带出，真色由绘制侧出自己的那份前景色。
+#   栅格化腿（§320）：层轮廓（truetype 公开读口按 gid）→ F64 像素空间（scale =
+#   px/upem，y 翻转 baseline - y·scale）→ 二次曲线固定段数展平 → 逐像素非零环绕
+#   填充（水平射线数右侧带号穿越）→ 覆盖度二元 255 → hub_font_mix 同一条乘加
+#   公式落墨；层序 = 绘制序（先层在底）；0xFFFF 层取调用方前景色。advance 合成
+#   = hmtx 前进量 × px / upem（四舍五入）——矢量腿天然可缩放，同尺度约束不适用
+#   （与 CBDT 位图腿的差别就在这一格）。覆盖度二元、色 alpha 不参与混色
+#   （混色 alpha = 覆盖度）是本刀的口径，AA 与覆盖度×色 alpha 合成记账后续。
+#   数据腿独立成考卷（hub_font_colr 门禁），素材在程序内构造
+#   （hub_ttf_from_memory，不落盘）——与 hub_font_color 同一套纪律。
+# @related: L4-domain/font/hub_truetype.bs, L4-domain/font/hub_font_color.bs, ../../L6-app/gui/README.md
+# @ai_keywords: COLR, CPAL, 矢量彩色字形, 分层, 调色板, paletteIndex, base glyph, layer record
+# @usage: g=hub_colr_glyph(t, 0x2764)；g.n > 0 才有分层；hub_colr_glyph_free(g) 归还
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L4-domain/font/hub_font_render.bs"
+
+# ----------------------------------------------------------------
+# 一、出口形状
+# ----------------------------------------------------------------
+
+# 层记录（12 字节/层）：字形号 + 调色板位号 + 解出的色。
+# pal == 0xFFFF 的层 rgba 四格为 0——真色由绘制侧的前景色出，本层不猜
+view HubColrLayer:
+    gid: U16 @ 0        # 这一层的字形号（轮廓从 truetype 的公开读口取，下一刀栅格化）
+    pal: U16 @ 2        # 调色板位号；0xFFFF = 前景色（CPAL 里没有这一格）
+    r:   U8  @ 4
+    g:   U8  @ 5
+    b:   U8  @ 6
+    a:   U8  @ 7        # pal != 0xFFFF 时已从 CPAL 解出（BGRA 表序转 RGBA）
+    reserved: I32 @ 8   # 0
+const HUB_COLR_LAYER_SIZE = 12
+
+view HubColrGlyph:
+    n:      I32 @ 0     # 层数；0 = 非 COLR 码点 / 白名单外（「没有矢量分层」是常态不是故障）
+    layers: Ptr @ 8     # 堆块 n × HUB_COLR_LAYER_SIZE；n == 0 时为 0
+const HUB_COLR_GLYPH_SIZE = 16
+
+fn hub_colr_glyph_empty() -> HubColrGlyph:
+    let g: HubColrGlyph
+    g.n = 0
+    g.layers = 0 as Ptr
+    return g
+
+# 归还层数块（一层一块，块里没有内嵌指针——一个 hub_free 就干净）。
+# 幂等性由运行时分配器保证（与 hub_color_glyph_free 的 free 纪律同句）
+fn hub_colr_glyph_free(g: HubColrGlyph):
+    when g.layers != 0 as Ptr:
+        hub_free(g.layers)
+    return
+
+# ----------------------------------------------------------------
+# 二、主查找
+# ----------------------------------------------------------------
+
+# 码点 → 矢量分层。n == 0 = 无（无表 / 版本白名单外 / 码点不在 / gid 不是
+# base glyph / 层序列越界 / 调色板越界）——「没有矢量分层」是常态不是故障
+#（灰度字体全员无 COLR），调用方按 n 判，回码只有一个形状
+fn hub_colr_glyph(t: HubTtf, ch: I32) -> HubColrGlyph:
+    let g: HubColrGlyph = hub_colr_glyph_empty()
+    when hub_ttf_ok(t) == 0:
+        return g
+    let colr: I32 = hub_ttf_table_off(t, 67, 79, 76, 82)      # 'COLR'
+    when colr == 0:
+        return g
+    let cpal: I32 = hub_ttf_table_off(t, 67, 80, 65, 76)      # 'CPAL'
+    when cpal == 0:
+        return g
+    when hub_ttf_be16_at(t, colr) != 0:                       # COLR v0（v1 不在第一版）
+        return g
+    when hub_ttf_be16_at(t, cpal) != 0:                       # CPAL v0
+        return g
+    let gid: I32 = hub_ttf_char_to_gid(t, ch)
+    when gid <= 0:
+        return g
+    let nb: I32 = hub_ttf_be16_at(t, colr + 2)                # numBaseGlyphRecords
+    when nb <= 0:
+        return g
+    let boff: I32 = colr + hub_ttf_be32_at(t, colr + 4)       # baseGlyphRecords 区
+    let loff: I32 = colr + hub_ttf_be32_at(t, colr + 8)       # layerRecords 区
+    let nl: I32 = hub_ttf_be16_at(t, colr + 12)               # numLayerRecords
+    # base record 6 字节：gid / firstLayerIndex / numLayers——查表只回第一条
+    let hit: I32 = 0 - 1
+    let bi: I32 = 0
+    loop:
+        when bi >= nb:
+            break
+        when hub_ttf_be16_at(t, boff + bi * 6) == gid:
+            hit = bi
+            break
+        bi = bi + 1
+    when hit < 0:
+        return g                                              # gid 不是 base glyph（普通字形照旧走灰度腿）
+    let first: I32 = hub_ttf_be16_at(t, boff + hit * 6 + 2)
+    let cnt: I32 = hub_ttf_be16_at(t, boff + hit * 6 + 4)
+    when cnt <= 0:
+        return g
+    when first < 0 || first + cnt > nl:
+        return g                                              # 层序列越出 layerRecords（素材产错）
+    let ng: I32 = hub_ttf_num_glyphs(t)
+    let npal: I32 = hub_ttf_be16_at(t, cpal + 2)              # numPaletteEntries
+    let nrec: I32 = hub_ttf_be16_at(t, cpal + 6)              # numColorRecords
+    let crec: I32 = cpal + hub_ttf_be32_at(t, cpal + 8)       # colorRecords 区
+    let cidx: I32 = cpal + hub_ttf_be16_at(t, cpal + 12)      # colorRecordIndices 区
+    let p: Ptr = ptr_calloc(cnt as U64, HUB_COLR_LAYER_SIZE as U64)
+    when p == 0 as Ptr:
+        return g                                              # 分配断粮：如实回空
+    # 逐层摘表；任何一层不合法整码点如实回空（一处不合法如实回空，与 CBDT 同句）
+    let k: I32 = 0
+    loop:
+        when k >= cnt:
+            break
+        let lg: I32 = hub_ttf_be16_at(t, loff + (first + k) * 4)
+        let lp: I32 = hub_ttf_be16_at(t, loff + (first + k) * 4 + 2)
+        when lg <= 0 || lg >= ng:
+            hub_free(p)
+            return g                                          # 层字形号越出 maxp（素材产错）
+        let e: Ptr = ptr_add(p, k * HUB_COLR_LAYER_SIZE)
+        ptr_write_u16(e, lg as U16)
+        ptr_write_u16(ptr_add(e, 2), lp as U16)
+        when lp != 65535:
+            when lp >= npal:
+                hub_free(p)
+                return g                                      # 调色板位号越出（素材产错）
+            let ci: I32 = hub_ttf_be16_at(t, cidx + lp * 2)
+            when ci >= nrec:
+                hub_free(p)
+                return g                                      # 色记录越出（素材产错）
+            let c: I32 = crec + ci * 4                        # colorRecord 字节序 BGRA
+            ptr_write_u8(ptr_add(e, 4), hub_ttf_byte(t, c + 2) as U8)   # r
+            ptr_write_u8(ptr_add(e, 5), hub_ttf_byte(t, c + 1) as U8)   # g
+            ptr_write_u8(ptr_add(e, 6), hub_ttf_byte(t, c + 0) as U8)   # b
+            ptr_write_u8(ptr_add(e, 7), hub_ttf_byte(t, c + 3) as U8)   # a
+        k = k + 1
+    g.n = cnt
+    g.layers = p
+    return g
+
+# 有没有矢量分层能力（COLR+CPAL 双表齐且版本白名单过）——挂链侧探测用；
+# 无表回 0，与 ppem 读口同句
+fn hub_colr_present(t: HubTtf) -> I32:
+    when hub_ttf_ok(t) == 0:
+        return 0
+    let colr: I32 = hub_ttf_table_off(t, 67, 79, 76, 82)
+    when colr == 0:
+        return 0
+    let cpal: I32 = hub_ttf_table_off(t, 67, 80, 65, 76)
+    when cpal == 0:
+        return 0
+    when hub_ttf_be16_at(t, colr) != 0:
+        return 0
+    when hub_ttf_be16_at(t, cpal) != 0:
+        return 0
+    return 1
+
+# ----------------------------------------------------------------
+# 三、栅格化腿（§320：层的轮廓 → 像素）
+# ----------------------------------------------------------------
+#
+# 口径四句：
+# ① **浮点直线算**（BS 有 F64）：scale = px / upem；x 伸向笔位右侧、y 翻转
+#    （baseline - y·scale）——与灰度烘焙的「字体单位 y-up」同一句；
+# ② **二次曲线固定段数展平**（HUB_COLR_FLAT_K 段/曲线）：de Casteljau 直接
+#    代入，不做自适应细分——小字号下误差小于半像素，确定性优先；
+# ③ **填充是逐像素非零环绕**：对每个像素中心投水平射线，数右侧的带号穿越
+#    （顶点规则用半开区间）——点数少、实现短、逐像素独立，优化记账后续；
+# ④ **落墨走 hub_font_mix 同一条乘加公式**，覆盖度二元（255/0）——不写
+#    第二条混色；色 alpha 不参与（混色 alpha = 覆盖度），AA 记账后续。
+# 层序 = 绘制序（先层在底）；0xFFFF 层取调用方前景色；层轮廓按 gid 经
+# hub_ttf_glyph_by_gid（§320 与 hub_ttf_glyph 共享同一条解析腿）。
+
+const HUB_COLR_FLAT_K: I32 = 4
+
+# 展平段（32 字节/段）：像素空间直线段
+view ColrSeg:
+    x0: F64 @ 0
+    y0: F64 @ 8
+    x1: F64 @ 16
+    y1: F64 @ 24
+const HUB_COLR_SEG_SIZE = 32
+
+fn _colr_ptx(pts: Ptr, i: I32, scale: F64, pen_x: I32) -> F64:
+    return (ptr_read_i32(ptr_add(pts, i * 12)) as F64) * scale + pen_x as F64
+
+fn _colr_pty(pts: Ptr, i: I32, scale: F64, baseline: I32) -> F64:
+    return baseline as F64 - (ptr_read_i32(ptr_add(pts, i * 12 + 4)) as F64) * scale
+
+# 收一条直线段（零长丢弃；容量守卫——算错丢段不越界）
+fn _colr_line(segs: Ptr, sn: Ptr, cap: I32, x0: F64, y0: F64, x1: F64, y1: F64) -> Void:
+    when x0 == x1 && y0 == y1:
+        return
+    let k: I32 = ptr_read_i32(sn)
+    when k >= cap:
+        return
+    let sv: ColrSeg = ColrSeg { x0: x0, y0: y0, x1: x1, y1: y1 }
+    *(ptr_add(segs, k * HUB_COLR_SEG_SIZE) as *ColrSeg) = sv
+    ptr_write_i32(sn, k + 1)
+    return
+
+# 二次贝塞尔一段 → K 条直线段（de Casteljau 直接代入）
+fn _colr_quad(segs: Ptr, sn: Ptr, cap: I32, x0: F64, y0: F64, cx: F64, cy: F64, x2: F64, y2: F64) -> Void:
+    let i: I32 = 1
+    let px: F64 = x0
+    let py: F64 = y0
+    loop:
+        when i > HUB_COLR_FLAT_K:
+            break
+        let tt: F64 = i as F64 / HUB_COLR_FLAT_K as F64
+        let mt: F64 = 1.0 - tt
+        let nx: F64 = mt * mt * x0 + 2.0 * mt * tt * cx + tt * tt * x2
+        let ny: F64 = mt * mt * y0 + 2.0 * mt * tt * cy + tt * tt * y2
+        _colr_line(segs, sn, cap, px, py, nx, ny)
+        px = nx
+        py = ny
+        i = i + 1
+    return
+
+# 轮廓 → 展平段。TrueType 轮廓句法：on 点为锚，off 点夹在两锚之间——
+# 单 off = 一条二次；连 off = 邻 off 中点是隐式锚；首点 off 时起点 =
+# 末点与首点的中点；末尾闭合回起点
+fn _colr_flatten(segs: Ptr, sn: Ptr, cap: I32, g: HubGlyph, scale: F64, pen_x: I32, baseline: I32) -> Void:
+    let s: I32 = 0
+    loop:
+        when s >= g.n_contours:
+            break
+        let st: I32 = 0
+        when s > 0:
+            st = ptr_read_i32(ptr_add(g.ends, (s - 1) * 4)) + 1
+        let en: I32 = ptr_read_i32(ptr_add(g.ends, s * 4))
+        when en >= st:
+            let sx: F64 = _colr_ptx(g.pts, st, scale, pen_x)
+            let sy: F64 = _colr_pty(g.pts, st, scale, baseline)
+            when ptr_read_i32(ptr_add(g.pts, st * 12 + 8)) != 1:
+                sx = (_colr_ptx(g.pts, en, scale, pen_x) + sx) / 2.0
+                sy = (_colr_pty(g.pts, en, scale, baseline) + sy) / 2.0
+            let curx: F64 = sx
+            let cury: F64 = sy
+            let j: I32 = st + 1
+            loop:
+                when j > en:
+                    break
+                when ptr_read_i32(ptr_add(g.pts, j * 12 + 8)) == 1:
+                    _colr_line(segs, sn, cap, curx, cury,
+                        _colr_ptx(g.pts, j, scale, pen_x), _colr_pty(g.pts, j, scale, baseline))
+                    curx = _colr_ptx(g.pts, j, scale, pen_x)
+                    cury = _colr_pty(g.pts, j, scale, baseline)
+                    j = j + 1
+                else:
+                    let j2: I32 = j
+                    loop:
+                        when j2 > en:
+                            break
+                        when ptr_read_i32(ptr_add(g.pts, j2 * 12 + 8)) == 1:
+                            break
+                        j2 = j2 + 1
+                    let qx: F64 = sx
+                    let qy: F64 = sy
+                    when j2 <= en:
+                        qx = _colr_ptx(g.pts, j2, scale, pen_x)
+                        qy = _colr_pty(g.pts, j2, scale, baseline)
+                    let m: I32 = j
+                    loop:
+                        when m >= j2:
+                            break
+                        when m + 1 < j2:
+                            let mx: F64 = (_colr_ptx(g.pts, m, scale, pen_x) + _colr_ptx(g.pts, m + 1, scale, pen_x)) / 2.0
+                            let my: F64 = (_colr_pty(g.pts, m, scale, baseline) + _colr_pty(g.pts, m + 1, scale, baseline)) / 2.0
+                            _colr_quad(segs, sn, cap, curx, cury,
+                                _colr_ptx(g.pts, m, scale, pen_x), _colr_pty(g.pts, m, scale, baseline), mx, my)
+                            curx = mx
+                            cury = my
+                        else:
+                            _colr_quad(segs, sn, cap, curx, cury,
+                                _colr_ptx(g.pts, m, scale, pen_x), _colr_pty(g.pts, m, scale, baseline), qx, qy)
+                            curx = qx
+                            cury = qy
+                        m = m + 1
+                    j = j2 + 1
+            _colr_line(segs, sn, cap, curx, cury, sx, sy)
+        s = s + 1
+    return
+
+# 非零环绕填充：像素中心投水平射线，数右侧带号穿越；包围盒先算后走，
+# 与裁剪盒、表面三重相交
+fn _colr_fill(segs: Ptr, sn: I32, dst: HubImage, col: HubColor, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> Void:
+    when sn <= 0:
+        return
+    let dw: I32 = dst.width as I32
+    let dh: I32 = dst.height as I32
+    # 包围盒从首段起算（sn >= 1 已由上面守卫），免去指数字面量哨兵
+    let sv0: ColrSeg = *(segs as *ColrSeg)
+    let mnx: F64 = sv0.x0
+    let mny: F64 = sv0.y0
+    let mxx: F64 = sv0.x0
+    let mxy: F64 = sv0.y0
+    let k: I32 = 1
+    loop:
+        when k >= sn:
+            break
+        let sv: ColrSeg = *(ptr_add(segs, k * HUB_COLR_SEG_SIZE) as *ColrSeg)
+        when sv.x0 < mnx:
+            mnx = sv.x0
+        when sv.y0 < mny:
+            mny = sv.y0
+        when sv.x0 > mxx:
+            mxx = sv.x0
+        when sv.y0 > mxy:
+            mxy = sv.y0
+        when sv.x1 < mnx:
+            mnx = sv.x1
+        when sv.y1 < mny:
+            mny = sv.y1
+        when sv.x1 > mxx:
+            mxx = sv.x1
+        when sv.y1 > mxy:
+            mxy = sv.y1
+        k = k + 1
+    let x0: I32 = mnx as I32
+    when (x0 as F64) > mnx:
+        x0 = x0 - 1
+    let x1: I32 = mxx as I32 + 2
+    let y0: I32 = mny as I32
+    when (y0 as F64) > mny:
+        y0 = y0 - 1
+    let y1: I32 = mxy as I32 + 2
+    when x0 < cx0:
+        x0 = cx0
+    when y0 < cy0:
+        y0 = cy0
+    when x1 > cx1:
+        x1 = cx1
+    when y1 > cy1:
+        y1 = cy1
+    when x0 < 0:
+        x0 = 0
+    when y0 < 0:
+        y0 = 0
+    when x1 > dw:
+        x1 = dw
+    when y1 > dh:
+        y1 = dh
+    when x0 >= x1 || y0 >= y1:
+        return
+    let iy: I32 = y0
+    loop:
+        when iy >= y1:
+            break
+        let yc: F64 = iy as F64 + 0.5
+        let ix: I32 = x0
+        loop:
+            when ix >= x1:
+                break
+            let xc: F64 = ix as F64 + 0.5
+            let w: I32 = 0
+            let e: I32 = 0
+            loop:
+                when e >= sn:
+                    break
+                let sv: ColrSeg = *(ptr_add(segs, e * HUB_COLR_SEG_SIZE) as *ColrSeg)
+                when (sv.y0 <= yc && sv.y1 > yc) || (sv.y1 <= yc && sv.y0 > yc):
+                    let xr: F64 = sv.x0 + (yc - sv.y0) * (sv.x1 - sv.x0) / (sv.y1 - sv.y0)
+                    when xr > xc:
+                        when sv.y1 > sv.y0:
+                            w = w + 1
+                        else:
+                            w = w - 1
+                e = e + 1
+            when w != 0:
+                hub_font_mix(dst, ix, iy, col, 255)
+            ix = ix + 1
+        iy = iy + 1
+    return
+
+# 渲染一码：层层轮廓 → 像素。回 base glyph 的前进量（px 口径，四舍五入）；
+# 非 COLR 码点 -251（没有矢量分层）；坏参 -254。层的像素 = 调色板色（0xFFFF
+# 层取 fg）按非零环绕整格落墨——同一条 hub_font_mix
+fn hub_colr_render(t: HubTtf, ch: I32, px: I32, dst: HubImage, pen_x: I32, baseline: I32, fg: HubColor, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
+    when hub_ttf_ok(t) == 0:
+        return TEXT_ERR_ARG
+    when px <= 0 || dst.pixels.data == 0 as Ptr:
+        return TEXT_ERR_ARG
+    let gid: I32 = hub_ttf_char_to_gid(t, ch)
+    when gid <= 0:
+        return TEXT_ERR_NOGLYPH
+    let lg: HubColrGlyph = hub_colr_glyph(t, ch)
+    when lg.n <= 0:
+        return TEXT_ERR_NOGLYPH
+    let upem: I32 = hub_ttf_upem(t)
+    when upem <= 0:
+        hub_colr_glyph_free(lg)
+        return TEXT_ERR_ARG
+    let scale: F64 = px as F64 / upem as F64
+    let adv: I32 = ((hub_ttf_advance(t, gid) as I64 * px as I64 + (upem / 2) as I64) / upem as I64) as I32
+    let k: I32 = 0
+    loop:
+        when k >= lg.n:
+            break
+        let lrec: HubColrLayer = *(ptr_add(lg.layers, k * HUB_COLR_LAYER_SIZE) as *HubColrLayer)
+        let ol: HubGlyph = hub_ttf_glyph_by_gid(t, lrec.gid as I32)
+        when ol.n_contours > 0:
+            let cap: I32 = ol.n_pts * (HUB_COLR_FLAT_K + 1) + 8
+            let segs: Ptr = ptr_calloc(cap as U64, HUB_COLR_SEG_SIZE as U64)
+            when segs != 0 as Ptr:
+                let snc: Ptr = ptr_calloc(1 as U64, 4 as U64)
+                when snc != 0 as Ptr:
+                    ptr_write_i32(snc, 0)
+                    _colr_flatten(segs, snc, cap, ol, scale, pen_x, baseline)
+                    let col: HubColor = fg
+                    when lrec.pal != 65535:
+                        col.r = lrec.r
+                        col.g = lrec.g
+                        col.b = lrec.b
+                        col.a = lrec.a
+                    _colr_fill(segs, ptr_read_i32(snc), dst, col, cx0, cy0, cx1, cy1)
+                    ptr_free(snc)
+                ptr_free(segs)
+        ptr_free(ol.pts)
+        ptr_free(ol.ends)
+        k = k + 1
+    hub_colr_glyph_free(lg)
+    return adv

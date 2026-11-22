@@ -3,8 +3,13 @@
 # 长驻宿主打死（曾经 import 一个目录 → ftell 返回 LONG_MAX → arena OOM abort）。
 # 这些用例都在临时目录里造, 不进仓库语料（不污染 scan 基线）。
 cd "$(dirname "$0")/.." || exit 1
+# ★WSL→Windows 互操作（2026-11-08 定，§291）：产物落**仓库内相对路径** +
+#   `--root` 走 `wslpath -w`。与 `bshost_fixed_point.sh` 同一处方。
+W=$(mktemp -d tests/.gates_tmp.XXXXXX); trap 'rm -rf "$W"' EXIT
 R="$(pwd)"
-W=$(mktemp -d /tmp/bsfail.XXXXXX); trap 'rm -rf "$W"' EXIT
+if command -v wslpath >/dev/null 2>&1; then R="$(wslpath -w "$(pwd)")"; fi
+# CP_* 要传给 PE 驱动件（compile_pipe_drv.bs），同样需登记 WSLENV 才可见。
+export WSLENV=CP_IN:u:CP_ROOT:u:CP_OUT:u
 
 if [ ! -x bin/bshost ] || [ ! -x bin/bscc ]; then echo "FAIL: bin/bshost 或 bin/bscc 不存在"; exit 1; fi
 
@@ -71,7 +76,7 @@ fi
 [ "$b2" -eq 0 ] || fail=$((fail+1))
 
 echo "[3] 坏输入后宿主仍可用（jit 与 exe 双路径不被单个坏文件打死）"
-bin/bshost --root "$R" --run /tmp/no_such_file_xyz.bs >/dev/null 2>&1
+bin/bshost --root "$R" --run "$W/no_such_file_xyz.bs" >/dev/null 2>&1
 r1=$?
 bin/bshost --root "$R" --jit --string 'fn main() -> I32:
     return 9' >/dev/null 2>&1; r2=$?

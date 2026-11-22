@@ -72,7 +72,7 @@ else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
 
-.PHONY: all clean bootstrap test dist
+.PHONY: all clean bootstrap test dist demo
 all: $(BSCC)
 
 # ---- Windows：先链接成 .exe，再复制出**无后缀**的 bin/bscc ----
@@ -129,6 +129,14 @@ $(eval $(call BS_PROG_RULE,bin/bsclientgui,L6-app/gui/bs_client.bs))
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
 bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui
 	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui"
+
+# ---- 示例件（**不**进 bootstrap）：它们不是交付物，只是「怎么用」的活样本 ----
+# gui_demo_tabs：主窗口 tab 条 + 四页十二件控件，直出 PNG 到 out/gui_demo/。
+# 产物目录 out/ 已进 .gitignore —— 它们是可随时重跑的渲染结果，不是要入库的素材。
+$(eval $(call BS_PROG_RULE,bin/gui_demo_tabs,L6-app/gui/gui_demo_tabs.bs))
+
+demo: bin/gui_demo_tabs
+	bin/gui_demo_tabs --out out/gui_demo
 
 # `make test`：跑一键门禁（12 道）。需要 bash（Windows 走 Git Bash / MSYS2）。
 test: $(BSCC) bin/bshost

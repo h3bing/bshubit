@@ -20,6 +20,20 @@ fn proc_run(cmd: Ptr) -> I32:
     when cmd == 0:
         return -1
     return hub_system(cmd)
+
+# 执行 shell 命令，返回**归一后的退出码**（§291）：unix 的 system() 交回的是 wait status
+# （退出码左移 8 位，信号死时是信号号），Windows 的 system() 交回的就是退出码本身。
+# 调用方一律用这一个，别再自己写 `>> 8` —— 那一句在 Windows 上会把 2 变成 0，
+# 于是「编译器拒绝了未知开关」被判成「没报错」（flag_unknown 实测 6 格假红）。
+# 注意：unix 上被信号杀掉时归一结果是 0（wait status 的低 8 位里没有退出码）；
+# 本函数不替调用方分辨这种情况，要分辨请用 proc_capture（超时回 124）。
+fn proc_run_code(cmd: Ptr) -> I32:
+    when cmd == 0:
+        return -1
+    let st: I32 = hub_system(cmd)
+    when proc_is_windows():
+        return st
+    return st >> 8
 # ----------------------------------------------------------------
 # 二、进程创建与等待
 # ----------------------------------------------------------------
@@ -83,6 +97,9 @@ const PROC_ERR_EXEC  = -4   # system 调用自身失败
 fn proc_capture(cmd: Ptr, timeout_ms: I32, memlimit_kb: I32, out: Ptr) -> I32:
     when cmd == 0 || out == 0:
         return PROC_ERR_ARG
+    # Windows 分支：cmd.exe 无 ulimit/timeout/head/mv，走简化捕获
+    when proc_is_windows():
+        return proc_capture_win(cmd, timeout_ms, out)
     let script: string = hub_format("/tmp/bshcap_%d_%d.sh" as Ptr, hub_getpid(), hub_rand())
     let captured: string = hub_format("/tmp/bshcap_%d_%d.out" as Ptr, hub_getpid(), hub_rand())
     let trimmed: string = hub_format("%s.t" as Ptr, captured)
@@ -152,6 +169,55 @@ fn proc_capture(cmd: Ptr, timeout_ms: I32, memlimit_kb: I32, out: Ptr) -> I32:
     *(out as *Ptr) = hub_heap_dup(body)
     return proc_capture_exit(raw)
 
+# Windows 版捕获：用 _popen 直接捕获 stdout，命令内加 2>&1 合并 stderr
+# - 脚本写 .bat，由 _popen → cmd.exe /c 执行
+# - 限时/内存限额在 Windows 下无等价机制，忽略
+fn proc_capture_win(cmd: Ptr, timeout_ms: I32, out: Ptr) -> I32:
+    let tmp: Ptr = proc_tmpdir()
+    let pid: I32 = hub_getpid()
+    let rnd: I32 = hub_rand()
+    let script: string = hub_format("%s\\bshcap_%d_%d.bat" as Ptr, tmp, pid, rnd)
+    let cap: string = hub_format("%s\\bshcap_%d_%d.out" as Ptr, tmp, pid, rnd)
+# @echo off 抑制命令回显；否则每行命令本身也会进捕获输出
+    # ★输出重定向**不进命令行、也不进 .bat**（§291）：前者会被 cmd 的 /c 引号剥离规则
+    #   吃掉一半引号（rc=1、文件不建）；后者要包括号块，而块是一次性解析的 —— 块里的
+    #   `%errorlevel%` 在进入块时就展开，「编译失败」被读成 0（agent_loop_min 的
+    #   compiles_ok 因此多算一次）。改由 hub_run_wait_to 用**继承的句柄**接 stdout+stderr。
+    let prefixed: string = hub_format("@echo off\r\n%s\r\n" as Ptr, cmd)
+    when hub_writefile(script, hub_from_cstr(prefixed)) == false:
+        return PROC_ERR_WRITE
+    let popen_cmd: string = hub_format("cmd /c \"%s\"" as Ptr, script)
+    let rc: I32 = hub_run_wait_to(popen_cmd as Ptr, timeout_ms, cap)
+    hub_unlink(script)
+    when rc < 0:
+        hub_unlink(cap)
+        return PROC_ERR_EXEC
+    # 读回 cap（**文本模式**：与 unix 侧 read_all 的口径一致，CRLF 折成 LF ——
+    # 否则同一段输出在 Windows 上多出每行 1 字节，金标得为「换行符」这个与判据无关的
+    # 事实另开一份；§291 记的就是这条）。
+    let body_ptr: Ptr = ptr_calloc(1, 8 as U64)
+    let n: I32 = 0
+    let f: Ptr = hub_fopen(cap as Ptr, "r" as Ptr)
+    when f != 0:
+        n = hub_read_all(f, body_ptr)
+        hub_fclose(f)
+    hub_unlink(cap)
+    let body: Ptr = *(body_ptr as *Ptr)
+    ptr_free(body_ptr)
+    when body == 0:
+        body = hub_heap_alloc(1 as U64)
+        when body != 0:
+            ptr_write_u8(body, 0 as U8)
+    when n > PROC_CAPTURE_MAX:
+        let cut: Ptr = hub_heap_alloc(PROC_CAPTURE_MAX as U64 + 1)
+        when cut != 0:
+            ptr_memcpy(cut, body, PROC_CAPTURE_MAX as U64)
+            ptr_write_u8(ptr_add(cut, PROC_CAPTURE_MAX), 0)
+            ptr_free(body)
+            body = cut
+    *(out as *Ptr) = body
+    return rc
+
 # 毫秒 → 秒（向上取整，最少 1 秒）：timeout 以秒为粒度
 fn proc_capture_secs(ms: I32) -> I32:
     let s: I32 = ms / 1000
@@ -161,9 +227,28 @@ fn proc_capture_secs(ms: I32) -> I32:
         s = 1
     return s
 
+# 平台检测缓存：hub_platform() 每次都返回静态串，判一次即可
+fn proc_is_windows() -> Bool:
+    return hub_strcmp(hub_platform(), "windows" as Ptr) == 0
+
+# 临时目录： TEMP → TMP → /tmp（与 hub_path_tmpdir 同一次序；那一个是 §291 平台层的
+# 单一出处，本函数暂时保留原实现是为了隔离 agent_budget 的 4-argv 现象 —— 见
+# bug.md §292 的二分记录：两者只留一个改动，读数才能归因）。
+fn proc_tmpdir() -> Ptr:
+    let t: Ptr = hub_getenv("TEMP" as Ptr)
+    when t != 0 && hub_strlen(t) > 0:
+        return t
+    t = hub_getenv("TMP" as Ptr)
+    when t != 0 && hub_strlen(t) > 0:
+        return t
+    return "/tmp" as Ptr
+
 # system() 返回 wait 状态：高 8 位为退出码，低 8 位为终止信号
 # 被信号终止时按 shell 惯例折成 128+N，使调用方总能拿到一个 0..255 的单一数
+# Windows 上 system() 直接返回退出码，原样透传
 fn proc_capture_exit(raw: I32) -> I32:
+    when proc_is_windows():
+        return raw
     let sig: I32 = raw - ((raw / 256) * 256)
     when sig != 0:
         return 128 + sig

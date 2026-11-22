@@ -413,7 +413,7 @@ def run_gate(timeout=240):
     #   超过这个数 ⇒ 印出来的那一行**可能断在一个 UTF-8 序列中间**。金标里因此存在
     #   非法字节，`text=True, encoding='utf-8', errors='replace'` 直接 UnicodeDecodeError（不是门禁坏，是**读它的方式**坏）。
     #   surrogateescape 把非法字节原样往返，比对仍然是**逐字节**的，不假装它是合法文本。
-    p = subprocess.run([os.path.join(ROOT, "bin", "bshost"), TARGET, "--run", "--quiet"],
+    p = subprocess.run(['./bin/bshost', os.path.relpath(TARGET, ROOT), "--run", "--quiet"],
                        cwd=ROOT, capture_output=True, timeout=timeout)
     return p.returncode, (p.stdout + p.stderr).decode("utf-8", "surrogateescape")
 

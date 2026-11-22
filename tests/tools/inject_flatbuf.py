@@ -206,7 +206,7 @@ def parse_red(out):
 
 
 def run_gate(timeout=120):
-    p = subprocess.run([os.path.join(ROOT, "bin", "bshost"), CASE, "--run"],
+    p = subprocess.run(['./bin/bshost', os.path.relpath(CASE, ROOT), "--run"],
                        cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=timeout)
     return p.returncode, p.stdout + p.stderr
 

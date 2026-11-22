@@ -58,6 +58,7 @@ TCC 运行时树（`tcc/`）与 Windows 的 `libtcc.dll` 已随仓库提供，�
 make                # ① C 引导编译器 → bin/bscc
 make bootstrap      # ② 用 bscc 造四个 .bs 交付物 → bshost / bslsp / bsagent / bsclientgui
 make test           # ③ 一键门禁（15 道）
+make demo           # （可选）GUI 示例：tab 条 + 四页控件 → out/gui_demo/*.png
 ```
 
 Windows 把 `make` 换成 `mingw32-make`。
@@ -95,10 +96,12 @@ bin/bscc hello.bs -o hello       # 产出可执行文件
 
 > 基线状态与剩余阻断项见 `plans/release_readiness.md`（阶段 4 起）。
 > 2026-11-01 实测：`bin/bshost tests/cases/apng.bs --run` → `rc=0`、**失败 0 项**
-> —— 此前那条 `apng` SIGSEGV 已闭合；`all_gates` 现为 **13 道**（新增
-> `inject_restore_gate`）。★**整轮 `all_gates` 与全量 `run.sh` 的绿读数需在 Linux
-> 上复测**：本机 bash 是 WSL 的、`bin/bshost` 是 PE32+，`bash tests/all_gates.sh`
-> 在这台机器上跑不起来，所以这里不写「全绿」。
+> —— 此前那条 `apng` SIGSEGV 已闭合；`all_gates` 现为 **15 道**（道数以
+> `tests/all_gates.sh` 的 GATES 数组为唯一真相）。★2026-11-14 起**这台 Windows 机器
+> 也能出全套读数**：bash 是 WSL 的、`bin/bshost` 是 PE32+，经仓库内相对临时路径 +
+> `WSLENV` + `wslpath` 三件互操作（bug.md §291），15 道一键门禁与全量 `run.sh`
+> （金标按运行时平台回落，`proc_capture` 等平台语义案有 `<案>.<平台>.out` 真相）
+> 在本机均有读数；Linux CI 的绿读数由 `.github/workflows/ci.yml` 认领。
 
 ---
 
@@ -1089,6 +1092,19 @@ const NET_ERR_OK = 0              # 参与 I32 返回值的错误码保持默认
   并把 `124` 单独归类打印：124 不是断言红，它说的是「跑太慢 / 挂死 / 机器被占」，
   与「实现坏了」的下一步完全不同。**假红的代价比慢的代价大**（bug.md §78.11）。
 - 后一阶段发现前一阶段的缺陷：**回到那一层修复**，不许在下游打补丁。
+- **测试夹具层**（`tests/helpers/gate_lib.bs`，2026-11-15 新增）：通用「机器事实」助手
+  （`winpath` / `pjoin` / `slurp` / `has_s` / `have` / `yes` / `runcode` / `runlog` /
+  `gate_dir` / `exe_name`）只有一个出处，**判据不进夹具**（want 多少永远是各案自己的）。
+  迁移纪律三条写在夹具文件头：金标零变化 / 重复 ≥3 处才收编 / **收编即删本地副本**
+  —— 同签名重名会被 E0003 红，这条红线就是迁移进度的量具（已迁：
+  `flag_unknown` / `noarena_flag` / `forwhile_nocrash`，金标逐字节不变）。
+- **平台层收口**（bug.md §291 第十节）：临时目录的唯一出处是 `hub_path_tmpdir()`
+  （TEMP → TMP → /tmp；此前 `proc_tmpdir` 与各案硬编码 `/tmp` 三处各说各话，盘一换读数跟着变）；
+  `system()` 返回值的归一收在 `proc_run_code`；`hub_sys_close` / `hub_recv` /
+  `hub_trust_load_system` 的 Windows 分支与来龙去脉同见 §291 第十节。
+- **账本索引**：`bug_index.md`（2026-11-15 首次生成：主节 186 / 显式 § 条目 88）由
+  `tests/tools/bug_index_gen.py` 生成，`--check` 核对**过期即红**（bug.md 变了索引不改，
+  check 退出码 1；做过反向验证：手改索引一字 check 即红，重新生成回绿）。
 
 ---
 
@@ -1386,3 +1402,5 @@ JSON 扩展面是称职的常规工程，不必声称创新。
 **「统一内部表示」要收窄措辞**（它在可读写的结构域证成，在字节与像素域是「载体统一、
 载荷不解释」）。两条能力/测量缺口按重要性排：**SSH crypto/proto 整体缺席**、
 **168 个案里 31 个欠金标**（含 1 个真坏的）—— 见 §12.1b。
+
+> AI生成

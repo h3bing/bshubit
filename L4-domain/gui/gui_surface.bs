@@ -33,14 +33,19 @@ import "L1-base/hub_text.bs"
 import "L4-domain/gui/gui_widget.bs"
 import "L4-domain/gui/gui_icon.bs"
 import "L4-domain/gui/gui_text.bs"
+import "L4-domain/gui/gui_fontset.bs"
 import "L4-domain/gui/gui_icon.bs"
 import "L4-domain/font/hub_font.bs"
 import "L4-domain/font/hub_font_draw.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/font/hub_truetype.bs"
 import "L4-domain/font/hub_text_wrap.bs"
 import "L4-domain/media/hub_color.bs"
 import "L4-domain/media/hub_gfx.bs"
 import "L4-domain/media/hub_gpath.bs"
 import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
 import "L4-domain/media/hub_image_fx.bs"
 
 # 面内视图：像素那一格是内嵌的 HubImage（120 字节），不是指针 —— 面活着像素就活着，
@@ -57,7 +62,7 @@ view GuiSurface:                                   # HUB_GUI_SURFACE = 1001
     painted:  I32 @ 152                            # 遥测：累计成功绘制的控件数
     skipped:  I32 @ 156                            # 遥测：累计回 -212 的控件数（未落地必须数得出来）
     frames:   I32 @ 160                            # 遥测：paint 被调用次数
-    reserved: I32 @ 164
+    clipped:  I32 @ 164                            # 遥测：累计「盒已裁空」的控件数（看不见，不是画坏了）
 
 fn gui_surface_is(s: Ptr) -> I32:
     when s == 0:
@@ -96,6 +101,14 @@ fn gui_surface_frames(s: Ptr) -> I32:
     when gui_surface_is(s) == 0:
         return 0
     return (*(s as *GuiSurface)).frames
+
+# 累计「盒被裁空」的件数：这一格存在的原因只有一个 —— 让「跳过」可被判。
+# 它与 `skipped`（-212 未落地）分开数：一个是「这一帧看不见它」，一个是「这一件还没实现」，
+# 合数成一个数的那一刻，滚动出窗口的行会冒充「未落地」，账就再也对不上。
+fn gui_surface_clipped(s: Ptr) -> I32:
+    when gui_surface_is(s) == 0:
+        return 0
+    return (*(s as *GuiSurface)).clipped
 
 # ----------------------------------------------------------------
 # 二、生命周期与整面铺色
@@ -144,6 +157,144 @@ fn gui_surface_fill(s: Ptr, c: HubColor) -> I32:
 
 let G_GUI_FONT: Ptr = 0 as Ptr
 let G_GUI_STYLE: Ptr = 0 as Ptr
+# 本帧字体回退链（**借用**；0 = 单字体口径，行为与 §314 之前逐字节相同）。
+# 归属与 G_GUI_FONT 同一句：装帧者持有，surface 不 free
+let G_GUI_FONTSET: Ptr = 0 as Ptr
+
+# ----------------------------------------------------------------
+# 三之一、字号缓冲与字形懒烘（§298）
+#
+# 字形缓冲：HubFontRender 的逐码点缓存 + 图集早已在（font 层）；这里补的是
+# **绘制侧的懒烘**——`gui_glyph_text` 先经 `gui_surface_baker_for(fp)` 拿到
+# 该字面自己的 baker 把正文烘一遍再画（已烘的码点重进 baker 是零消耗返回），
+# 于是「应用忘了预烘」不再是一张哑图，而是第一次画就自愈；
+# 控件符号（选择组的勾/点、折叠的箭头）也由此即取即用。
+#
+# 字号缓冲：控件样式各带 font_px，过去「与本帧字面不同尺」一律 -216 ——
+# 一样式一格字号就废一张图。现在按 px 缓存整套（render + 图集 + baker），
+# 缺则现建（需要注册过 TTF 源）；没注册源的现场（门禁手工造的字体）维持
+# -216 旧口径，一行门禁不改。
+# ----------------------------------------------------------------
+
+let G_GUI_TTF: Ptr = 0 as Ptr                   # 字体源：字号槽现建 render 用（借用）
+let G_GUI_BAKER: Ptr = 0 as Ptr                 # 帧字面自己的 baker（应用装配时注册，借用）
+const GF_SLOT_MAX: I32 = 6                      # 字号槽上限：一屏字号超过这个是排版病，不是缓存容量问题
+const GF_SLOT_SIZE: I32 = 24                    # px I32@0  font Ptr@8  baker Ptr@16
+let G_GUI_SLOTS: Ptr = 0 as Ptr
+
+fn gui_surface_set_font_source(ttf: Ptr) -> I32:
+    when ttf != 0:
+        # HubTtf 没有 HubHeader（值视图），身份判据就是它的 ok 格（与 hub_ttf_ok 同一把尺）
+        when (*(ttf as *HubTtf)).ok != 1:
+            return GUI_ERR_ARG
+    G_GUI_TTF = ttf
+    return GUI_ERR_OK
+
+fn gui_surface_set_baker(bk: Ptr) -> I32:
+    when bk != 0:
+        when (*(bk as *HubGlyphBaker)).font == 0 as Ptr:
+            return GUI_ERR_ARG                  # 没装配过的 baker 烘不出任何字，不收
+    G_GUI_BAKER = bk
+    return GUI_ERR_OK
+
+# 按 px 取字面：槽里有就回，没有且注册过 TTF 源就现建一套（render/atlas/baker），
+# 都不成立回 0 —— 调用方维持自己的负路（-216），不在这里静默換尺。
+fn gui_surface_font_for(px: I32) -> Ptr:
+    when px <= 0:
+        return 0 as Ptr
+    when G_GUI_SLOTS == 0 as Ptr:
+        G_GUI_SLOTS = ptr_calloc(GF_SLOT_MAX as U64, GF_SLOT_SIZE as U64)
+        when G_GUI_SLOTS == 0 as Ptr:
+            return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= GF_SLOT_MAX:
+            break
+        let slot: Ptr = ptr_add(G_GUI_SLOTS, i * GF_SLOT_SIZE)
+        when ptr_read_i32(slot) == px:
+            return ptr_read_ptr(ptr_add(slot, 8))
+        i = i + 1
+    when G_GUI_TTF == 0 as Ptr:
+        return 0 as Ptr
+    i = 0
+    loop:
+        when i >= GF_SLOT_MAX:
+            break
+        let slot: Ptr = ptr_add(G_GUI_SLOTS, i * GF_SLOT_SIZE)
+        when ptr_read_i32(slot) == 0:
+            let rend: Ptr = hub_font_render_create(G_GUI_TTF, px)
+            when rend == 0:
+                return 0 as Ptr
+            let atlas: HubImage = hub_image_create(512 as U32, 512 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+            when atlas.pixels.data == 0:
+                hub_font_render_free(rend)
+                return 0 as Ptr
+            let font: Ptr = ptr_calloc(1 as U64, HUB_FONT_SIZE as U64)
+            when font == 0 as Ptr:
+                hub_font_render_free(rend)
+                return 0 as Ptr
+            let hf: HubFont = hub_font_create(atlas, px as U16, (px + 6) as U16)
+            *(font as *HubFont) = hf
+            let bkc: Ptr = ptr_calloc(1 as U64, HUB_GLYPH_BAKER_SIZE as U64)
+            when bkc == 0 as Ptr || hub_font_baker_create(font, rend, bkc) != 0:
+                hub_font_render_free(rend)
+                ptr_free(font)
+                when bkc != 0 as Ptr:
+                    ptr_free(bkc)
+                return 0 as Ptr
+            ptr_write_i32(slot, px)
+            ptr_write_ptr(ptr_add(slot, 8), font)
+            ptr_write_ptr(ptr_add(slot, 16), bkc)
+            return font
+        i = i + 1
+    return 0 as Ptr                              # 槽满：字号数超过上限，不是缓存坏了
+
+# 这只字面自己的 baker：帧字面用应用注册的那只，槽字面用槽里的。
+# 两处都没有回 0（绘制就退回「必预烘」的旧口径，不报错 —— 兼容门禁手工现场）。
+# 帧字面这一档**必须验绑**：注册格是全进程一格的现场，应用换了字面没换注册时，
+# 里面绑的还是旧字面 —— 拿它烘字就是把墨烘进别人的图集（记录查不到是轻的，
+# 旧字面已 free 是重的）。验 `font == fp` 才回，不验就是拿一格现场冒充「这只的」。
+fn gui_surface_baker_for(fp: Ptr) -> Ptr:
+    when fp == 0 as Ptr:
+        return 0 as Ptr
+    when fp == G_GUI_FONT && G_GUI_BAKER != 0 as Ptr:
+        when (*(G_GUI_BAKER as *HubGlyphBaker)).font == fp:
+            return G_GUI_BAKER
+    when G_GUI_SLOTS != 0 as Ptr:
+        let i: I32 = 0
+        loop:
+            when i >= GF_SLOT_MAX:
+                break
+            let slot: Ptr = ptr_add(G_GUI_SLOTS, i * GF_SLOT_SIZE)
+            when ptr_read_i32(slot) != 0 && ptr_read_ptr(ptr_add(slot, 8)) == fp:
+                return ptr_read_ptr(ptr_add(slot, 16))
+            i = i + 1
+    return 0 as Ptr
+
+# 帧内字号解析（**唯一的读点**，五件带正文的 draw 与选择组标记都走它）：
+# 样式 font_px 与本帧字面同尺就直接用帧字面（不另建槽），不同尺走字号槽
+# （gui_surface_font_for：注册过 TTF 源就现建，否则回 0）。回 0 的语义维持
+# 旧口径的 -216（样式值不成像）—— 变的只是「不同尺」不再一律废图：
+# 有源就能画，无源（门禁手工造的字体现场）才回 0。
+fn gui_font_for_px(px: I32) -> Ptr:
+    let frame: Ptr = G_GUI_FONT
+    when frame != 0 as Ptr:
+        when (*(frame as *HubFont)).size_px as I32 == px:
+            return frame
+    return gui_surface_font_for(px)
+
+# 控件符号集：勾/点/空框/箭头全部走**字面字形**（字体管线：有 AA、有缓存），
+# 不再自绘形状。码点按「LXGW WenKai 实测覆盖」选定（cmap 探针，§298）：
+# ● U+25CF / ○ U+25CB / ✓ U+2713 / □ U+25A1 / ▼ U+25BC / ▶ U+25B6。
+# ☑☐▾▸ 这几格 WenKai 没有（探针在册），彩色 emoji（COLR/CBDT）是另一刀：
+# 本管线是 8-bit 灰度覆盖度，上色在绘制时 —— emoji 以单色字形进来的路已由
+# 「字号槽 + 懒烘」铺好，挂第二只字面进链是下一轮的事。
+const GUI_SYM_RADIO_ON: I32 = 0x25CF
+const GUI_SYM_RADIO_OFF: I32 = 0x25CB
+const GUI_SYM_CHECK_ON: I32 = 0x2713
+const GUI_SYM_CHECK_OFF: I32 = 0x25A1
+const GUI_SYM_CHEV_DOWN: I32 = 0x25BC
+const GUI_SYM_CHEV_RIGHT: I32 = 0x25B6
 
 fn gui_surface_frame_font() -> Ptr:
     return G_GUI_FONT
@@ -159,12 +310,99 @@ fn gui_surface_set_frame(font: Ptr, style: Ptr) -> I32:
     G_GUI_STYLE = style
     return GUI_ERR_OK
 
+# 挂/撤本帧回退链（§315）。0 = 撤（回单字体口径）；非链回 -201。
+# 同尺度在 gui_glyph_text 的链分支里与样式 font_px 对判（那里有两把尺的现场）
+fn gui_surface_set_fontset(h: Ptr) -> I32:
+    when h != 0 as Ptr:
+        when gui_fontset_is(h) == 0:
+            return GUI_ERR_ARG
+    G_GUI_FONTSET = h
+    return GUI_ERR_OK
+
+fn gui_surface_frame_fontset() -> Ptr:
+    return G_GUI_FONTSET
+
+# 逐码点烘一段正文（§316）：本帧链的彩色腿在册的码点跳过（那是彩腿的像素，
+# 灰度 baker 对它只会 -251 出声，还会截断 bake_text 的后续烘制）；其余逐个进
+# bk。bad 记失败处数（逐码点计；现场全绿时与 bake_text 的账逐格同）。
+# 链未挂 = 纯逐码点灰度烘，与 bake_text 的差别只剩「不早停」。
+# slot 口不记账 —— 遥测仍只由 pick 记
+fn gui_surface_bake_text(bk: Ptr, text: Ptr, bad: Ptr) -> Void:
+    when bk == 0 || text == 0:
+        return
+    let ch: Ptr = G_GUI_FONTSET
+    let n: I32 = hub_strlen(text)
+    let p: I32 = 0
+    loop:
+        when p >= n:
+            break
+        let cl_cell: Ptr = cell_new_i32(0)
+        let cp: I32 = tw_cp(text, p, n, cl_cell)
+        let cl: I32 = cell_get_i32(cl_cell)
+        cell_free(cl_cell)
+        when cl <= 0:
+            break
+        when ch != 0 as Ptr:
+            when gui_fontset_slot(ch, cp) == FS_COLOR_SLOT:
+                p = p + cl
+                continue
+        let rc: I32 = hub_font_bake_glyph(bk, cp)
+        when rc < 0:
+            ptr_write_i32(bad, ptr_read_i32(bad) + 1)
+        p = p + cl
+    return
+
 # 这一件控件该照哪份样式画：自带优先，其次本帧默认。两处都没有就是 0（调用方出声）。
 fn gui_style_for(w: Ptr) -> Ptr:
     let sp: Ptr = (*(w as *Widget)).style
     when sp != 0:
         return sp
     return G_GUI_STYLE
+
+# 正文源：编辑发生过的输入件读 impl.buf（编辑结果只有那一格知道，树文本还是
+# 编辑前的旧样子），其余读树文本。挂在 gui_surface 是因为 draw 与 measure 两条腿
+# 都要它 ——「正文从哪来」只有这一个读点，两处各猜一遍就是两边漂。
+# impl 字节布局的唯一真相在 gui_interact.bs §一（buf 在 @0）；
+# gui_interact import 本模块，这里反向 import 会成一环，所以偏移以字面写并注释指向。
+fn gui_input_src(w: Ptr) -> Ptr:
+    when widget_is(w) == 0:
+        return 0 as Ptr
+    let v: Widget = *(w as *Widget)
+    when v.impl != 0:
+        let buf: Ptr = ptr_read_ptr(v.impl)
+        when buf != 0:
+            return buf
+    return v.text
+
+# 光标 x：把「光标前那截正文」量一遍宽。与排版同一把尺（本帧字面的 hub_text_measure，
+# 即换行/省略号用的同一只 tw_measure），同一份正文源（gui_input_src）。
+# 无编辑现场（impl==0 或 cursor==0）回可绘区左沿 —— 没进过编辑的光标本来就在开头。
+fn gui_input_cursor_x(w: Ptr, fp: Ptr, ib_x: I32) -> I32:
+    when fp == 0:
+        return ib_x
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return ib_x
+    let cur: I32 = ptr_read_i32(ptr_add(v.impl, 16))    # IM_CURSOR@16（真相在 gui_interact.bs §一）
+    when cur <= 0:
+        return ib_x
+    let src: Ptr = gui_input_src(w)
+    when src == 0:
+        return ib_x
+    let c1: Ptr = ptr_calloc(4, 1)
+    when c1 == 0:
+        return ib_x
+    let c2: Ptr = ptr_calloc(4, 1)
+    when c2 == 0:
+        ptr_free(c1)
+        return ib_x
+    let fnt: HubFont = *(fp as *HubFont)
+    let wid: I32 = hub_text_measure(fnt, src, 0, cur, c1, c2)
+    ptr_free(c1)
+    ptr_free(c2)
+    when wid < 0:
+        return ib_x
+    return ib_x + wid
 
 # 可绘区：盒收进内边距之后那一格。不占段位的普通视图（与 HubTextLine/GuiStyle 同类）——
 # 它只活在一次绘制的手里，存进任何地方都会变成「盒的第二份真相」。
@@ -208,6 +446,69 @@ fn gui_inner_box(w: Ptr, sty: Ptr, out: Ptr) -> I32:
 fn gui_glyph_text(fnt: Ptr, sty: Ptr, text: Ptr, img: HubImage, ib: Ptr, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
     let s: GuiStyle = *(sty as *GuiStyle)
     let box: GuiInner = *(ib as *GuiInner)
+    # 链路径（§315/§316）：排版视图字体（链的 advance 物化，§九）走同一条 layout 腿，
+    # 绘制走链（灰度档出那只档自己的图集、彩腿出位图）。**同尺度才走链**：链标称
+    # 字号 ≠ 样式 font_px 时链不服务这个尺度（§316 修订：§315 首版回 -254，实测
+    # 同一画面里 font_px 天然多尺度——硬拒收等于整页废图；回退单字体腿，缺字
+    # 在那里从 -251 出声，与 gui_font_for_px 的分尺度解析同构）。链路径懒烘
+    # （§316）：灰度档命中的码点逐个进那只档自己的 baker（彩腿不烘；baker 只认
+    # frame/slot 注册过的字体，门禁手工现场没有 baker 就照旧要求预烘）。
+    # 链未挂或尺度不合时下面的旧路径逐字节不变
+    let ch: Ptr = G_GUI_FONTSET
+    when ch != 0 as Ptr:
+        when gui_fontset_size_px(ch) == (s.font_px as I32):
+            let shp: Ptr = gui_fontset_wrap_font(ch, text)
+            when shp == 0 as Ptr:
+                return TEXT_ERR_ARG
+            let n_all: I32 = hub_strlen(text)
+            let wp: I32 = 0
+            loop:
+                when wp >= n_all:
+                    break
+                let wl_cell: Ptr = cell_new_i32(0)
+                let wcp: I32 = tw_cp(text, wp, n_all, wl_cell)
+                let wl: I32 = cell_get_i32(wl_cell)
+                cell_free(wl_cell)
+                when wl <= 0:
+                    break
+                let wslot: I32 = gui_fontset_slot(ch, wcp)
+                when wslot >= 0:
+                    when wslot != FS_COLOR_SLOT:
+                        let wbk: Ptr = gui_surface_baker_for(gui_fontset_font_at(ch, wslot))
+                        when wbk != 0 as Ptr:
+                            hub_font_bake_glyph(wbk, wcp)
+                wp = wp + wl
+            let ht_cell: Ptr = ptr_calloc(8, 1)
+            let rc: I32 = gui_text_layout(*(shp as *HubFont), text, box.w, box.h, s.line_px as I32,
+                s.align as I32, s.valign as I32, s.overflow as I32, ht_cell)
+            let ht: Ptr = ptr_read_ptr(ht_cell)
+            ptr_free(ht_cell)
+            when rc != GUI_ERR_OK:
+                return rc
+            let fore: HubColor = hub_color_unpack_rgba(s.fg)
+            let li: I32 = 0
+            loop:
+                when li >= gui_text_lines(ht):
+                    break
+                let row: Ptr = gui_text_line(ht, li)
+                let stx: I32 = hub_text_line_start(row)
+                let ln: I32 = hub_text_line_len(row)
+                let px: I32 = box.x + gui_text_line_x(ht, li)
+                let py: I32 = box.y + gui_text_line_y(ht, li)
+                let code: I32 = gui_fontset_draw_text(ch, img, text, stx, stx + ln, px,
+                    py + (s.font_px as I32), fore, cx0, cy0, cx1, cy1)
+                when code < 0:
+                    gui_text_free(ht)
+                    return code
+                li = li + 1
+            gui_text_free(ht)
+            return GUI_ERR_OK
+    # 字形懒烘（§298）：这只字面自己的 baker 把正文先烘一遍再画 —— 已烘的码点
+    # 重进 baker 是零消耗返回，应用忘了预烘也不再是哑图。缺字 -251 不在这里拦：
+    # 下面的 draw 会停在**同一个码点**上报同一个码，错误位置不变。
+    let pre: Ptr = gui_surface_baker_for(fnt)
+    when pre != 0 as Ptr && text != 0 as Ptr:
+        hub_font_bake_text(pre, text, hub_strlen(text))
     # `out` 是 `gui_text_layout` 的 **`Ptr` 型出参**（`*（out as *Ptr) = 0`）→
     # 堆 out 单元（§17.4-4）。
     #
@@ -249,8 +550,10 @@ fn gui_glyph_text(fnt: Ptr, sty: Ptr, text: Ptr, img: HubImage, ib: Ptr, cx0: I3
     gui_text_free(ht)
     return GUI_ERR_OK
 
-# label：排版结果直接画进目标面。字面是本帧现场给的，样式取「自带 > 默认」。
-# 基线口径：**行盒顶 + 字号**（字号只由字面说数 —— 样式的 font_px 在这里只当校验用）。
+# label：排版结果直接画进目标面。字面按样式的 font_px 解析（帧字面同尺就用它，
+# 不同尺走字号槽，§298）；样式取「自带 > 默认」。
+# 基线口径：**行盒顶 + 字号**（字号只由所用字面说数 —— 解析出的字面 size_px 恒等于
+# 样式的 font_px，两把尺在 gui_font_for_px 这一个读点合流）。
 # 行高多出来的部分是行间距，落在基线之上；字形自己的下沉（bearing 反推出来的 h-off_y）
 # 落在基线之下，这一部分不出可绘区就按盒裁掉。
 fn gui_label_draw(w: Ptr, dst: Ptr) -> I32:
@@ -261,12 +564,13 @@ fn gui_label_draw(w: Ptr, dst: Ptr) -> I32:
     let sty: Ptr = gui_style_for(w)
     when sty == 0:
         return GUI_ERR_THEME
-    let fp: Ptr = G_GUI_FONT
-    when fp == 0:
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
         return GUI_ERR_SURFACE
     let v: Widget = *(w as *Widget)
     let s: GuiStyle = *(sty as *GuiStyle)
-    when s.font_px as I32 != (*(fp as *HubFont)).size_px as I32:
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
         return GUI_ERR_STYLE
     when v.text == 0:
         return GUI_ERR_OK                           # 空文本是合法状态：无事可画，不是故障
@@ -278,14 +582,16 @@ fn gui_label_draw(w: Ptr, dst: Ptr) -> I32:
     return gui_glyph_text(fp, sty as Ptr, v.text, img, ib as Ptr,
         v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
 
-# progress：底槽 = bg 的圆角矩形，已进度 = accent 的圆角条，可选描边 = border。
-# 三条口径：
+# progress：底槽 = bg 的圆角矩形，已进度 = accent 的圆角条，可选描边 = border，
+# 数值「NN%」居中（§299，见函数尾那段注释）。
+# 四条口径：
 #   ① `v` 越出 0..100 是**钳**不是错 —— 进度是状态显示，模型给 120 的意思就是「画满」，
 #      为它不出声地少画一格比钳到端点更难查，所以端点两格由门禁逐格钉住。
 #      钳在 I64 上做：先收成 I32 再判，2^40 那一档会绕成负数、画成 0%，正好反了。
 #   ② 条宽 = iw * pct / 100 **向下取整** —— 与排版同一只「floor 不算半格」的尺；
 #      pct=100 时正好铺满（整数乘除同尺，不留「看着差一像素」的口子）。
 #   ③ 半径负 = 样式值不成像（-216）；能画成直角不等于「这一格样式合法」。
+#   ④ 数值文字是增益：无字面/缺字形就不画、不出声，条本身一格不减。
 fn gui_progress_draw(w: Ptr, dst: Ptr) -> I32:
     when widget_is(w) == 0 || dst == 0:
         return GUI_ERR_ARG
@@ -327,6 +633,65 @@ fn gui_progress_draw(w: Ptr, dst: Ptr) -> I32:
         gfx_stroke_path(img, ctx, outer)
     hub_gpath_free(outer)
     hub_ctx_free(ctx)
+    # —— 进度数值（§299）：「NN%」居中画在可绘区里。四条口径：
+    #   ⑴ 数字与条的**同源**：pct 就是上面钳进 0..100 的那一格，不另算一次；
+    #   ⑵ 文字是**增益不是骨架**：没有字面 / 有字面但缺字形 → 不画、不出声
+    #      （条的语义不依赖它；某种主题不想要数字，去掉 font_px 就是那个开关）；
+    #   ⑶ 竖排中心取自**字形记录**（'0' 的 bearing/h），横排居中取自逐码点 advance ——
+    #      与 draw 同一条记录尺，本层不引第二把；
+    #   ⑷ 画在**描边之后**（数字压在条与边之上），裁剪按控件自己的盒。
+    #   ⑸ 字色跟底走：中心落在条上（深条）→ 白字，否则样式 fg —— 不给它开第二个
+    #      配色格；判据只有「中心 vs 条右沿」和条自身的灰度（hub_color_gray_value）。
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp != 0 as Ptr:
+        let lbl: Ptr = hub_format("%d%%" as Ptr, pct) as Ptr
+        when lbl != 0 as Ptr:
+            let n: I32 = hub_strlen(lbl)
+            let bk: Ptr = gui_surface_baker_for(fp)
+            when bk != 0 as Ptr:
+                hub_font_bake_text(bk, lbl, n)
+            # 逐码点：宽度 + 第一枚字形的竖排 metric
+            let fnt: HubFont = *(fp as *HubFont)
+            let tw: I32 = 0
+            let gh: I32 = 0
+            let bear: I32 = 0
+            let seen: I32 = 0
+            let pos: I32 = 0
+            loop:
+                when pos >= n:
+                    break
+                let wl_cell: Ptr = cell_new_i32(0)
+                let cp: I32 = tw_cp(lbl, pos, n, wl_cell)
+                let wl: I32 = cell_get_i32(wl_cell)
+                cell_free(wl_cell)
+                when cp < 0 || wl <= 0:
+                    break
+                let gi: HubGlyphInfo
+                when hub_font_glyph(fnt, cp, gi as Ptr) != 0:
+                    tw = tw + (hub_font_rec_advance(gi as Ptr) as I32)
+                    when seen == 0:
+                        gh = hub_font_rec_h(gi as Ptr) as I32
+                        bear = hub_font_rec_bearing_y(gi as Ptr) as I32
+                        seen = 1
+                pos = pos + wl
+            when seen != 0:
+                let tx: I32 = ib.x + (ib.w - tw) / 2
+                let base: I32 = ib.y + ib.h / 2 + bear + gh / 2
+                # 字色跟底走：文字中心落在已进度条上时，条就是它的底 —— 深条配白字、
+                # 浅条配样式 fg。判据只有「中心在不在条右沿之内」+ 条自己的灰度，
+                # 不给进度开第二个配色格（主题想换颜色，换 accent，这一处跟着走）。
+                let fore: HubColor = hub_color_unpack_rgba(s.fg)
+                when tx + tw / 2 < ib.x + bw:
+                    when hub_color_gray_value(hub_color_unpack_rgba(s.accent)) < 140:
+                        fore = hub_color_rgba(255 as U8, 255 as U8, 255 as U8, 255 as U8)
+                let trc: I32 = hub_font_draw_text(fp, img, lbl, 0, n, tx, base,
+                    fore,
+                    v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+                ptr_free(lbl)
+                when trc < 0:
+                    return trc
+            else:
+                ptr_free(lbl)
     return GUI_ERR_OK
 
 # button：脸 = bg 的圆角矩形（**铺满盒**，不是可绘区 —— pad 是把字往里推的，不是把脸缩小的），
@@ -354,6 +719,80 @@ fn gui_face_paint(img: HubImage, x0: I32, y0: I32, x1: I32, y1: I32, sty: Ptr) -
     hub_ctx_free(ctx)
     return
 
+# 状态色调（§300）：hover/按压/禁用不是三个新颜色格（样式键闭集不动），是**底色上叠一
+# 层的统一规则** —— 方向由底色自身灰度定（深底叠白、浅底叠黑），与「progress 数字压在
+# 深条上写白字」是同一类判据：状态视觉来自对比度这个**决定**，不是第四种主题色。
+# 叠量：hover 26、按住 45、禁用 140（0..255 = alpha）。禁用连正文一起洗淡（文字向脸色混）。
+fn gui_state_tint(base: HubColor, amt: I32) -> HubColor:
+    let t: HubColor
+    when hub_color_gray_value(base) < 140:
+        t = hub_color_rgba(255 as U8, 255 as U8, 255 as U8, 255 as U8)
+    else:
+        t = hub_color_rgba(24 as U8, 24 as U8, 28 as U8, 255 as U8)
+    return hub_color_blend(hub_color_scale_alpha(t, amt as U8), base)
+
+# 设计单位（§301）：u = 样式字号；缺席退行高；再退布局盒高 —— 三个产地全是文档/布局给的，
+# 引擎不备第二把尺。所有「与文字高度挂钩」的派生尺寸（轨道高/钮边距/光标宽/环内缩/间离）
+# 都从这一个读点出发：换字号整件跟着缩放，不出现与字脱节的魔法数。
+fn gui_unit_px(s: Ptr, fallback: I32) -> I32:
+    let st: GuiStyle = *(s as *GuiStyle)
+    when st.font_px as I32 > 0:
+        return st.font_px as I32
+    when st.line_px as I32 > 0:
+        return st.line_px as I32
+    return fallback
+
+# 带自定脸色的 face（gui_face_paint 的底色版）：按钮的状态脸用它，其余件照旧走 s.bg。
+fn gui_face_paint_col(img: HubImage, x0: I32, y0: I32, x1: I32, y1: I32, sty: Ptr, face: HubColor) -> Void:
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let ctx: HubCtx = hub_ctx_create()
+    let f: HubGPath = hub_gpath_create()
+    hub_gpath_add_round_rect(f, x0, y0, x1, y1, s.radius)
+    gfx_set_pen(ctx, face)
+    gfx_fill_path(img, ctx, f)
+    when s.border_w > 0:
+        gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
+        gfx_set_width(ctx, s.border_w as I32)
+        gfx_stroke_path(img, ctx, f)
+    hub_gpath_free(f)
+    hub_ctx_free(ctx)
+    return
+
+# 字段件（input_line / input_multi）的脸与聚焦环 —— 网页输入框的形状：
+# 白底 + 1px 边 + 圆角，聚焦时再加一圈 accent 环（内缩两格，不压在描边上）。
+# 这里改的是本层原来那句「叶子不铺脸」：**有 `kinds` 基线之后，字段自己就是一张卡片**，
+# 它的底不归容器 —— 否则「同一个输入框在页面里是平的、在白卡片里是白的」，
+# 两张图的差别只取决于谁先铺过，而那不是一个能写进文档的外观。
+# 全部取值来自样式（bg/border/border_w/radius/accent），本函数不出现颜色字面量。
+# 焦点环（§302）：全库唯一一份「焦点在哪看得见」的画法 —— accent 色、1 格宽、
+# 内缩 max(1, u/8)（u = §301 设计单位），半径取样式 radius。input/select 的字段环、
+# button/slider/switch/checkbox/radio_group 的控件环全走这一份：环的粗细与间离跟
+# 字号挂钩，换主题色/字号这里一处换全体换。
+fn gui_focus_ring(img: HubImage, sty: Ptr, x0: I32, y0: I32, x1: I32, y1: I32, focused: I32) -> Void:
+    when focused == 0:
+        return
+    when x1 - x0 < 6 || y1 - y0 < 6:
+        return
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let u: I32 = gui_unit_px(sty, (x1 - x0) / 2)
+    let ins: I32 = u / 8
+    when ins < 1:
+        ins = 1
+    let ctx: HubCtx = hub_ctx_create()
+    let ring: HubGPath = hub_gpath_create()
+    hub_gpath_add_round_rect(ring, x0 + ins, y0 + ins, x1 - ins, y1 - ins, s.radius)
+    gfx_set_pen(ctx, hub_color_unpack_rgba(s.accent))
+    gfx_set_width(ctx, 1)
+    gfx_stroke_path(img, ctx, ring)
+    hub_gpath_free(ring)
+    hub_ctx_free(ctx)
+    return
+
+fn gui_field_face(img: HubImage, sty: Ptr, x0: I32, y0: I32, x1: I32, y1: I32, focused: I32) -> Void:
+    gui_face_paint(img, x0, y0, x1, y1, sty)
+    gui_focus_ring(img, sty, x0, y0, x1, y1, focused)
+    return
+
 fn gui_button_draw(w: Ptr, dst: Ptr) -> I32:
     when widget_is(w) == 0 || dst == 0:
         return GUI_ERR_ARG
@@ -371,16 +810,58 @@ fn gui_button_draw(w: Ptr, dst: Ptr) -> I32:
     when rc != GUI_ERR_OK:
         return rc
     let img: HubImage = *(dst as *HubImage)
-    gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
+    # 三态脸（§300）：禁用 > 按住 > 悬停。状态产地在 gui_widget（进程唯一两格），
+    # 这里只读不写 —— 写口在 gui_app 的 DOWN/UP/MOTION 三处。
+    # 禁用的正文一起洗淡（文字向脸色混），点不动的件看起来就点不动。
+    # 档位先算平（嵌套 when/else 在这里读过一次走样，拍平后两编译器同像 —— §300 记账）
+    let state: I32 = 0
+    when v.enabled == 0 as U8:
+        state = 3
+    else:
+        when widget_pressed_get() == w:
+            state = 2
+        else:
+            when widget_hover_get() == w:
+                state = 1
+    # ★§300 补记：`x = f(x)` 形态的**结构体**赋值两编译器同坏（探针九 B 实证：sret
+    #   写槽失效，face 保持旧值；btn_probe 里后续读口还可能读到 alpha=0 的栈垃圾，
+    #   整张脸画成透明）。本文件的结构体从此一律「一次 let 初始化、绝不重赋值」：
+    #   档位改走标量 amt（标量的 when 赋值多处实证可靠），amt=0 时 tint 是
+    #   blend(alpha 0) = 原色恒等（probe_tint4 实证），常/悬/按/禁四态走同一条。
+    let amt: I32 = 0
+    when state == 3:
+        amt = 140
+    when state == 2:
+        amt = 45
+    when state == 1:
+        amt = 26
+    let face: HubColor = gui_state_tint(hub_color_unpack_rgba(s.bg), amt)
+    # 禁用连正文一起洗淡：washed 一次 let 初始化，选中与否走标量 fore_pack（无结构体赋值）
+    let fore_washed: HubColor = hub_color_blend(hub_color_scale_alpha(hub_color_unpack_rgba(s.bg), 140 as U8), hub_color_unpack_rgba(s.fg))
+    let fore_pack: U32 = s.fg
+    when state == 3:
+        fore_pack = hub_color_pack_rgba(fore_washed)
+    gui_face_paint_col(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty, face)
+    # 焦点环（§302）：button 进 Tab 环了 —— 键盘过来的焦点必须看得见。
+    gui_focus_ring(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
     when v.text == 0:
         return GUI_ERR_OK
-    let fp: Ptr = G_GUI_FONT
-    when fp == 0:
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
         return GUI_ERR_SURFACE
-    when s.font_px as I32 != (*(fp as *HubFont)).size_px as I32:
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
         return GUI_ERR_STYLE
-    return gui_glyph_text(fp, sty, v.text, img, ib as Ptr,
+    let tsty_cell: Ptr = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+    when tsty_cell == 0:
+        return GUI_ERR_NOMEM
+    let ts: GuiStyle = *(sty as *GuiStyle)
+    ts.fg = fore_pack
+    *(tsty_cell as *GuiStyle) = ts
+    let trc: I32 = gui_glyph_text(fp, tsty_cell, v.text, img, ib as Ptr,
         v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+    ptr_free(tsty_cell)
+    return trc
 
 # input_line：这一件的专属口径是**单行是画出来的**，不是帧里承诺的 —— A2UI 没有
 # 「单行控件排几行」这一格（`s.rows` 是多行控件那两件读的），所以「只排一行」只能在
@@ -400,12 +881,16 @@ fn gui_input_line_draw(w: Ptr, dst: Ptr) -> I32:
         return GUI_ERR_THEME
     let v: Widget = *(w as *Widget)
     let s: GuiStyle = *(sty as *GuiStyle)
-    when v.text == 0:
+    # 正文走 gui_input_src：编辑结果在 impl.buf 里，树文本只是编辑前的旧样子 ——
+    # 画旧文就是「输入框明明进了字、屏上却不变」那种最哑的故障。
+    let src: Ptr = gui_input_src(w)
+    when src == 0:
         return GUI_ERR_OK
-    let fp: Ptr = G_GUI_FONT
-    when fp == 0:
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
         return GUI_ERR_SURFACE
-    when s.font_px as I32 != (*(fp as *HubFont)).size_px as I32:
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
         return GUI_ERR_STYLE
     let ib: GuiInner
     let rc: I32 = gui_inner_box(w, sty, ib as Ptr)
@@ -416,8 +901,33 @@ fn gui_input_line_draw(w: Ptr, dst: Ptr) -> I32:
         when ib.h > one:
             ib.h = one
     let img: HubImage = *(dst as *HubImage)
-    return gui_glyph_text(fp, sty, v.text, img, ib as Ptr,
+    gui_field_face(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
+    let grc: I32 = gui_glyph_text(fp, sty, src, img, ib as Ptr,
         v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+    when grc != GUI_ERR_OK:
+        return grc
+    # 光标：聚焦才画 —— 不聚焦没有输入现场，画一条常亮竖条是把「焦点在哪」画成
+    # 「永远在这里」。竖条宽 = u/16（至少 1 格）、一行高、accent 色，x 取光标前正文的
+    # 实量宽（与排版同一把尺同一份源）。出盒钳在盒内：与省略号「越界停在盒边」同一句话。
+    when v.focused != 0 as U8 && one > 0:
+        let ch: I32 = one
+        when ch > ib.h:
+            ch = ib.h
+        let u: I32 = gui_unit_px(sty, ib.h)
+        let cw: I32 = u / 16
+        when cw < 1:
+            cw = 1
+        let ins: I32 = u / 8
+        when ins < 1:
+            ins = 1
+        let cx: I32 = gui_input_cursor_x(w, fp, ib.x)
+        when cx > v.box_x + v.box_w - ins - cw:
+            cx = v.box_x + v.box_w - ins - cw
+        let cctx: HubCtx = hub_ctx_create()
+        gfx_set_pen(cctx, hub_color_unpack_rgba(s.accent))
+        gfx_fill_rect(img, cctx, cx, ib.y, cx + cw, ib.y + ch - 1)
+        hub_ctx_free(cctx)
+    return GUI_ERR_OK
 
 # input_multi：与 `input_line` 只差一件事 —— 这一件的「几行」**有产地**（样式那一格
 # `s.rows`，A2UI 的 `s` 里带的，`gui_theme` 那张词表在册）。于是两条相反的判据同时成立：
@@ -440,12 +950,15 @@ fn gui_input_multi_draw(w: Ptr, dst: Ptr) -> I32:
         return GUI_ERR_THEME
     let v: Widget = *(w as *Widget)
     let s: GuiStyle = *(sty as *GuiStyle)
-    when v.text == 0:
+    # 正文走 gui_input_src，与 input_line 同一条腿（见那边的注释）
+    let src: Ptr = gui_input_src(w)
+    when src == 0:
         return GUI_ERR_OK
-    let fp: Ptr = G_GUI_FONT
-    when fp == 0:
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
         return GUI_ERR_SURFACE
-    when s.font_px as I32 != (*(fp as *HubFont)).size_px as I32:
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
         return GUI_ERR_STYLE
     let ib: GuiInner
     let rc: I32 = gui_inner_box(w, sty, ib as Ptr)
@@ -460,7 +973,8 @@ fn gui_input_multi_draw(w: Ptr, dst: Ptr) -> I32:
     when fit < ib.h:
         ib.h = fit
     let img: HubImage = *(dst as *HubImage)
-    return gui_glyph_text(fp, sty, v.text, img, ib as Ptr,
+    gui_field_face(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
+    return gui_glyph_text(fp, sty, src, img, ib as Ptr,
         v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
 
 # pages：容器今天只做一件事 —— **铺底**。它是第一件会画的容器，于是「前序」这条
@@ -499,6 +1013,136 @@ fn gui_pages_draw(w: Ptr, dst: Ptr) -> I32:
 #      这一格是 U8，没有负数档可判，所以这里没有 -216 —— 不拿一个不存在的坏值假装严格。
 # 线不许出这个盒：裁剪取**控件自己的盒**，与 `gui_glyph_text`「pad 决定起点、盒决定终点」
 # 同一把尺。子盒越出父盒是 layout 的事，绘制这一层既不替它兜，也不让它刷穿到兄弟身上。
+# ----------------------------------------------------------------
+# §303：行悬停与滚动指示条（list_rows / table_view / select 选项行共用）
+# ----------------------------------------------------------------
+# hover 的行归属：从 hover 件（widget_hover_get 那两格之一）沿 parent 链向上爬，
+# 第一个 parent == w 的那件就是「我的直接子行」。命中是 label（后序最深者胜）、
+# 行是直接子（list_rows）或行容器是直接子（table_view 的 pages）都能解 ——
+# 爬到根没遇到就回 0：hover 在别处，与这件无关。
+fn gui_hover_row_of(w: Ptr) -> Ptr:
+    let hv: Ptr = widget_hover_get()
+    when hv == 0 as Ptr:
+        return 0 as Ptr
+    let cur: Ptr = hv
+    loop:
+        let p: Ptr = (*(cur as *Widget)).parent
+        when p == 0 as Ptr:
+            return 0 as Ptr
+        when p == w:
+            return cur
+        cur = p
+    return 0 as Ptr
+
+# 行悬停铺底：hover 中的直接子行的盒铺 tint(26)（与按钮 hover 同档）。范围 = 行盒的 y
+# ∩ 可绘区的 x；裁剪按容器自己的盒（与行分隔线同一把 viewport 尺 —— 滚出窗的半行
+# 不许把底色刷穿到容器外）。色取 tint 而不是新颜色格：状态视觉来自底色对比度
+# （§300 gui_state_tint 的同一条裁决），主题换肤这里跟着走。
+fn gui_row_hover_paint(img: HubImage, w: Ptr, sty: Ptr, ibx: I32, iby: I32, ibw: I32) -> Void:
+    let row: Ptr = gui_hover_row_of(w)
+    when row == 0 as Ptr:
+        return
+    let rv: Widget = *(row as *Widget)
+    when rv.visible == 0 as U8:
+        return
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let v: Widget = *(w as *Widget)
+    let hy0: I32 = rv.box_y
+    let hy1: I32 = rv.box_y + rv.box_h - 1
+    when hy0 < v.box_y:
+        hy0 = v.box_y
+    when hy1 > v.box_y + v.box_h - 1:
+        hy1 = v.box_y + v.box_h - 1
+    when hy1 < hy0:
+        return
+    let ctx: HubCtx = hub_ctx_create()
+    gfx_set_viewport(img, ctx, v.box_x, v.box_y,
+        v.box_x + v.box_w - 1, v.box_y + v.box_h - 1)
+    gfx_set_pen(ctx, gui_state_tint(hub_color_unpack_rgba(s.bg), 26))
+    gfx_fill_rect(img, ctx, ibx, hy0, ibx + ibw - 1, hy1)
+    hub_ctx_free(ctx)
+    return
+
+# 滚动指示条：内容高（impl@4，布局第三遍写）> 可绘区高才画。滑块长按可视/内容比例、
+# y 按 scroll/最大滚动比例（滚动偏移 impl@0，WHEEL 腿写）；宽 = max(3, u/8)（§301
+# 设计单位，u=字号）；色 = 脸色 tint(45)（按压档量级 —— 纯指示器不另开颜色格）。
+# 「可滚常显」：Windows 桌面口径，不是 overlay 才现。
+# §305：几何算法抽成 `gui_scrollbar_geom`（交互层的命中带/拖拽映射与绘制**同一把尺**，
+# 复算两套迟早各漂各的）；抓取中（impl@12）滑块色提深到 tint(70) —— 持续按压比
+# 静态指示更重一档，仍是脸色 tint、不开新颜色格。
+
+# 滚动条几何（paint 与交互层共用的唯一真相）。out 六格：
+#   bw@0（带宽，右缘内缩）/ bh@4（滑块高）/ by@8（滑块顶）/ maxsc@12（滚动上限）/
+#   visible@16（内容超盒才 1）/ grab@20（impl@12 的抓取位，paint 上色与交互共用读点）
+fn gui_scrollbar_geom(w: Ptr, sty: Ptr, ibx: I32, iby: I32, ibw: I32, ibh: I32, out: Ptr) -> Void:
+    let v: Widget = *(w as *Widget)
+    ptr_write_i32(out, 0)
+    ptr_write_i32(ptr_add(out, 4), 0)
+    ptr_write_i32(ptr_add(out, 8), 0)
+    ptr_write_i32(ptr_add(out, 12), 0)
+    ptr_write_i32(ptr_add(out, 16), 0)
+    ptr_write_i32(ptr_add(out, 20), 0)
+    when v.impl == 0 as Ptr:
+        return
+    let content: I32 = ptr_read_i32(ptr_add(v.impl, 4))
+    when content <= ibh || ibh <= 4:
+        return
+    ptr_write_i32(ptr_add(out, 16), 1)
+    let sc: I32 = ptr_read_i32(v.impl)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let u: I32 = gui_unit_px(sty, ibh)
+    let bw: I32 = u / 8
+    when bw < 3:
+        bw = 3
+    when bw * 4 > ibw:
+        bw = ibw / 4
+    when bw < 1:
+        return
+    let bh: I32 = (ibh * ibh) / content
+    when bh < bw:
+        bh = bw
+    when bh > ibh:
+        bh = ibh
+    let maxsc: I32 = content - ibh
+    let by: I32 = iby
+    when maxsc > 0:
+        by = iby + (sc * (ibh - bh)) / maxsc
+    ptr_write_i32(out, bw)
+    ptr_write_i32(ptr_add(out, 4), bh)
+    ptr_write_i32(ptr_add(out, 8), by)
+    ptr_write_i32(ptr_add(out, 12), maxsc)
+    when ptr_read_i32(ptr_add(v.impl, 12)) != 0:
+        ptr_write_i32(ptr_add(out, 20), 1)
+    return
+
+fn gui_scrollbar_paint(img: HubImage, w: Ptr, sty: Ptr, ibx: I32, iby: I32, ibw: I32, ibh: I32) -> Void:
+    let gcell: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    when gcell == 0 as Ptr:
+        return
+    gui_scrollbar_geom(w, sty, ibx, iby, ibw, ibh, gcell)
+    when ptr_read_i32(ptr_add(gcell, 16)) == 0:
+        ptr_free(gcell)
+        return
+    let bw: I32 = ptr_read_i32(gcell)
+    let bh: I32 = ptr_read_i32(ptr_add(gcell, 4))
+    let by: I32 = ptr_read_i32(ptr_add(gcell, 8))
+    let grab: I32 = ptr_read_i32(ptr_add(gcell, 20))
+    ptr_free(gcell)
+    when bw < 1:
+        return
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let ctx: HubCtx = hub_ctx_create()
+    let r: HubGPath = hub_gpath_create()
+    hub_gpath_add_round_rect(r, ibx + ibw - bw, by, ibx + ibw - 1, by + bh - 1, bw / 2)
+    let tint_amt: I32 = 45
+    when grab != 0:
+        tint_amt = 70                          # 抓取中：持续按压比静态指示重一档
+    gfx_set_pen(ctx, gui_state_tint(hub_color_unpack_rgba(s.bg), tint_amt))
+    gfx_fill_path(img, ctx, r)
+    hub_gpath_free(r)
+    hub_ctx_free(ctx)
+    return
+
 fn gui_list_rows_draw(w: Ptr, dst: Ptr) -> I32:
     when widget_is(w) == 0 || dst == 0:
         return GUI_ERR_ARG
@@ -517,30 +1161,33 @@ fn gui_list_rows_draw(w: Ptr, dst: Ptr) -> I32:
         return rc
     let img: HubImage = *(dst as *HubImage)
     gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
-    when s.border_w == 0:
-        return GUI_ERR_OK
-    let ctx: HubCtx = hub_ctx_create()
-    gfx_set_viewport(img, ctx, v.box_x, v.box_y,
-        v.box_x + v.box_w - 1, v.box_y + v.box_h - 1)
-    gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
-    let bw: I32 = s.border_w as I32
-    let seen: I32 = 0
-    let child: Ptr = v.first_child
-    loop:
-        when child == 0:
-            break
-        let cv: Widget = *(child as *Widget)
-        when cv.visible != 0:
-            when seen > 0:
-                gfx_fill_rect(img, ctx, ib.x, cv.box_y, ib.x + ib.w - 1, cv.box_y + bw - 1)
-            seen = seen + 1
-        child = cv.next
-    hub_ctx_free(ctx)
+    # 行悬停（§303）：铺在脸之上、分隔线之下 —— 子的墨（前序后腿）压在底色上。
+    gui_row_hover_paint(img, w, sty, ib.x, ib.y, ib.w)
+    when s.border_w > 0:
+        let ctx: HubCtx = hub_ctx_create()
+        gfx_set_viewport(img, ctx, v.box_x, v.box_y,
+            v.box_x + v.box_w - 1, v.box_y + v.box_h - 1)
+        gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
+        let bw: I32 = s.border_w as I32
+        let seen: I32 = 0
+        let child: Ptr = v.first_child
+        loop:
+            when child == 0:
+                break
+            let cv: Widget = *(child as *Widget)
+            when cv.visible != 0:
+                when seen > 0:
+                    gfx_fill_rect(img, ctx, ib.x, cv.box_y, ib.x + ib.w - 1, cv.box_y + bw - 1)
+                seen = seen + 1
+            child = cv.next
+        hub_ctx_free(ctx)
+    # 滚动指示条（§303）：内容超盒才画；头手摆盒的门禁里 impl@4 同口径手工给。
+    gui_scrollbar_paint(img, w, sty, ib.x, ib.y, ib.w, ib.h)
     return GUI_ERR_OK
 
-# collapse：容器第三件。它多画的那件事是**顶上那一行标题**，而「哪几行展开」今天不画 ——
-# 展开位图在 `impl` 里没有产地（§5.6），画一个恒定的三角就是拿读一个没人写的字段假装做了。
-# 三条口径：
+# collapse：容器第三件。它多画的那件事是**顶上那一行标题**（§298 起连折叠箭头一起画，
+# 见 ⑷——展开位图在 `impl@0` 有产地了，恒定三角那句话作废）。
+# 四条口径：
 #   ⑴ 标题只占盒顶**一行**（`s.line_px`，词表在册），不是整盒。这一件的盒比字大得多，
 #      因为盒里还要放子：照 button 那样把字排进整个可绘区，标题就落到盒腰，与子的墨叠在
 #      一起。「父的字在上、子的墨在下，两不相干」这句话，是这一件唯一新增的可判东西。
@@ -549,8 +1196,13 @@ fn gui_list_rows_draw(w: Ptr, dst: Ptr) -> I32:
 #      这条差由门禁案 19 逐格钉住（父代子画的那一刻，两幅图并成一幅，判据当场失去证人）。
 #   ⑶ 有字才出声、空标题回 0 而脸照铺（与 button / input_line 同一句）；负路清单与 button
 #      逐条同（-201 认对象也认 kind、-205、-216 半径、-216 负内边距、-209 内边距吃盒、
-#      -209 无字面、-216 字号与本帧字面不合），守卫顺序也照 button：**对象 → 样式 → 样式值
+#      -209 无字面、-216 字号不成像），守卫顺序也照 button：**对象 → 样式 → 样式值
 #      → 可绘区 → 脸 → 字面 → 字号**，每一格各指一把扳手。
+#   ⑷ **折叠箭头（§298）**：展开位图在 `impl@0` 有产地（gui_interact.bs §一，默认 1）——
+#      产地在了，箭头就画：展开 ▼、收起 ▶，字形取自字面（不自绘），画在标题行首，
+#      标题让出箭头的前进量。箭头的基线与标题**同一条排版腿**（对让位后的盒再排一次、
+#      取首行的 y），valign 三档才仍旧是同一幅图；字形缺失（字面没有这一格）退回
+#      无箭头版式 —— 与 image 的「门牌缺席不落墨」同一句话，缺席不是坏。
 fn gui_collapse_draw(w: Ptr, dst: Ptr) -> I32:
     when widget_is(w) == 0 || dst == 0:
         return GUI_ERR_ARG
@@ -571,15 +1223,53 @@ fn gui_collapse_draw(w: Ptr, dst: Ptr) -> I32:
     gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
     when v.text == 0:
         return GUI_ERR_OK
-    let fp: Ptr = G_GUI_FONT
-    when fp == 0:
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
         return GUI_ERR_SURFACE
-    when s.font_px as I32 != (*(fp as *HubFont)).size_px as I32:
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
         return GUI_ERR_STYLE
     let one: I32 = s.line_px as I32
     when one > 0:
         when ib.h > one:
             ib.h = one
+    # —— 箭头：expanded 读 impl@0（偏移的真相在 gui_interact.bs §一，与本文件
+    # gui_input_src 读 buf@0 同一条「反向 import 会成一环、偏移以字面写」的口径）。
+    # impl 没分配（手工造的控件）按默认 1（展开）算，与 im_expanded 的默认同尺。
+    let exp: I32 = 1
+    when v.impl != 0 as Ptr:
+        exp = ptr_read_i32(v.impl)
+    let chev: I32 = GUI_SYM_CHEV_DOWN
+    when exp == 0:
+        chev = GUI_SYM_CHEV_RIGHT
+    # 烘（已烘零消耗）→ 查记录 → 画 → 让位。任何一步缺席都退回无箭头版式：
+    # baker 没注册、字面没有这一格、排版排不出 —— 标题自己该怎么画还怎么画。
+    let gi: HubGlyphInfo
+    let bk: Ptr = gui_surface_baker_for(fp)
+    when bk != 0 as Ptr:
+        hub_font_bake_glyph(bk, chev)
+    when hub_font_glyph(*(fp as *HubFont), chev, gi as Ptr) != 0:
+        let adv: I32 = hub_font_rec_advance(gi as Ptr) as I32
+        let bx0: I32 = ib.x
+        let bw0: I32 = ib.w
+        when adv > 0 && bw0 > adv:
+            # 标题行首行的基线：对**让位后**的盒走同一条排版腿取首行 y ——
+            # 与 gui_glyph_text 内部那份排版同参同源，valign 三档才不会各说各话。
+            let ht_cell: Ptr = ptr_calloc(8, 1)
+            let lrc: I32 = gui_text_layout(*(fp as *HubFont), v.text, bw0 - adv, ib.h,
+                s.line_px as I32, s.align as I32, s.valign as I32, s.overflow as I32, ht_cell)
+            when lrc == GUI_ERR_OK:
+                let ht2: Ptr = ptr_read_ptr(ht_cell)
+                when gui_text_lines(ht2) > 0:
+                    let ly0: I32 = gui_text_line_y(ht2, 0)
+                    let drc: I32 = hub_font_draw_cp(fp, img, chev, bx0,
+                        ib.y + ly0 + (s.font_px as I32), hub_color_unpack_rgba(s.fg),
+                        v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+                    when drc >= 0:
+                        ib.x = bx0 + adv
+                        ib.w = bw0 - adv
+                gui_text_free(ht2)
+            ptr_free(ht_cell)
     return gui_glyph_text(fp, sty, v.text, img, ib as Ptr,
         v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
 
@@ -618,57 +1308,63 @@ fn gui_table_view_draw(w: Ptr, dst: Ptr) -> I32:
         return rc
     let img: HubImage = *(dst as *HubImage)
     gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
-    when s.border_w == 0:
-        return GUI_ERR_OK
-    let ctx: HubCtx = hub_ctx_create()
-    gfx_set_viewport(img, ctx, v.box_x, v.box_y,
-        v.box_x + v.box_w - 1, v.box_y + v.box_h - 1)
-    gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
-    let bw: I32 = s.border_w as I32
-    let seen: I32 = 0
-    let child: Ptr = v.first_child
-    loop:
-        when child == 0:
-            break
-        let cv: Widget = *(child as *Widget)
-        when cv.visible != 0:
-            when seen > 0:
-                gfx_fill_rect(img, ctx, cv.box_x, cv.box_y,
-                    cv.box_x + bw - 1, cv.box_y + cv.box_h - 1)
-            seen = seen + 1
-        child = cv.next
-    hub_ctx_free(ctx)
+    # 行悬停 + 滚动指示条（§303）：与 list_rows 同一份实现 —— 两件是同一族 scroller。
+    gui_row_hover_paint(img, w, sty, ib.x, ib.y, ib.w)
+    when s.border_w > 0:
+        let ctx: HubCtx = hub_ctx_create()
+        gfx_set_viewport(img, ctx, v.box_x, v.box_y,
+            v.box_x + v.box_w - 1, v.box_y + v.box_h - 1)
+        gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
+        let bw: I32 = s.border_w as I32
+        let seen: I32 = 0
+        let child: Ptr = v.first_child
+        loop:
+            when child == 0:
+                break
+            let cv: Widget = *(child as *Widget)
+            when cv.visible != 0:
+                when seen > 0:
+                    gfx_fill_rect(img, ctx, cv.box_x, cv.box_y,
+                        cv.box_x + bw - 1, cv.box_y + cv.box_h - 1)
+                seen = seen + 1
+            child = cv.next
+        hub_ctx_free(ctx)
+    gui_scrollbar_paint(img, w, sty, ib.x, ib.y, ib.w, ib.h)
     return GUI_ERR_OK
 
 # 选择组（`radio_group` / `check_group`）：这一表的第五、第六件容器，也是第一次把
 # 「选项」这个词接到产地上。两件的标记是同一条腿，只有「哪一项算选中」分岔。五条口径：
 #   ⑴ **接产地接的是子链，不是新格键**。选中态早有产地（帧里的 `v` 整数 → `Widget.value`，
 #      字段那句注释写的就是「进度/选择类载荷」），缺的是选项文本 —— 全库只有子链这一个载体，
-#      所以这两个 kind 进了 `widget_kind_is_container`。本轮**没有**给 `GuiStyle` 添一格、
-#      也没有给词表添一个键：画的每一格（位置=子盒、大小=`line_px`、环=`border`+`border_w`、
-#      心=`accent`）都是别的件已经在读的产地。
+#      所以这两个 kind 进了 `widget_kind_is_container`。**形状自 §298 起取自字面字形**
+#      （不自绘）：单选 ○/●、多选 □/✓（码点按 cmap 探针实测 WenKai 在册的那六个选定），
+#      `GuiStyle` 与词表各格都没动：画的每一格（位置=子盒、尺=样式 `font_px` 的字形、
+#      未选中=`border`、选中=`accent`）都是别的件已经在读的产地。
 #   ⑵ **序号跟文档序，不跟可见序**。第 i 项的位就是第 i 位，隐藏的第 3 项不把后面的项往前挪 ——
 #      挪了就把「勾没勾」接到了「屏幕上的第几个」上，而帧说的是「第几项」。这与 `list_rows`
 #      那条「位置取自盒不取自序号」是同一句话的反面：线的**位置**跟着子盒，标记的**身份**跟着序号。
-#   ⑶ **标记压在子盒左端之外，右沿正贴住那条左边线**（`cx = box_x - line_px/2`）。子的盒是子的
+#   ⑶ **标记压在子盒左端之外，笔沿正贴住那条左边线**（`pen = box_x - advance`）。子的盒是子的
 #      —— `collapse` 那条「父不代子画一个字」在这里的对称面：父也不进子的盒里画一个标记，
-#      否则「加一个选项」要先问父的内边距够不够。位置只有一个产地（子盒的左），宽度只有一个
-#      产地（`line_px`）；子盒贴到父盒左沿时这一列放不下，由**父的裁剪**挡（与 `list_rows`
-#      「线不许出这个盒」同一把尺），不改成「画在盒内」也不缩半径。
-#   ⑷ **形状的分岔取自 `kind` 这一格本身**，不开布尔参数：参数能传错，闭集判别键传不错。
-#      圆是单选、方是多选，两件的几何（同心、半径）与配色走同一份实现。
-#   ⑸ **环的有无跟着 `border_w`，心的有无跟着选中**：`border_w == 0` 是合法主题（零个环、
-#      脸照铺、选中仍有点），不拿 1 去兜底；`value < 0` 是「一项都没选」这个合法意图，
-#      不绕回成第 0 项，也不因 -1 的全 1 位图而画成全选。多选超过 64 项出 -217：位图只有
-#      64 位，第 65 项那一格在帧里没有载体 —— 所以这一判**数在铺脸之前**（坏输入不留半张图，
-#      与 `list_rows` / `table_view` 的负路同口径）。
+#      否则「加一个选项」要先问父的内边距够不够。位置只有一个产地（子盒的左 + 字形自己的
+#      advance），墨心对齐子盒行心（baseline 取自字形记录的 bearing/h，一格都不新造）；
+#      子盒贴到父盒左沿时这一列放不下，由**父的裁剪**挡（与 `list_rows`
+#      「线不许出这个盒」同一把尺），不改成「画在盒内」也不缩字号。
+#   ⑷ **符号的分岔取自 `kind` 这一格本身**，不开布尔参数：参数能传错，闭集判别键传不错。
+#      ○/● 是单选、□/✓ 是多选，两件的配色与落位走同一份实现。
+#   ⑸ **颜色产地不变，粗细归字形**：未选中取 `border` 那一格（环的旧产地）、选中取 `accent`
+#      那一格（心的旧产地）；`border_w` 自 §298 起**不再约束标记**（字形自带笔画粗细，
+#      它继续管的是容器脸的描边）。`line_px <= 0` 仍出 -216：它还是布局那一侧「一行多高」
+#      的尺（`gi_row_h` 在读），行高不成像 = 排版病，必须出声。`value < 0` 是「一项都没选」
+#      这个合法意图，不绕回成第 0 项，也不因 -1 的全 1 位图而画成全选。多选超过 64 项出
+#      -217：位图只有 64 位，第 65 项那一格在帧里没有载体 —— 所以这一判**数在铺脸之前**
+#      （坏输入不留半张图，与 `list_rows` / `table_view` 的负路同口径）。
 #      **而且这一判是位谓词的定义域边界，比「静默画成没勾」更硬**：`gui_group_sel_bit` 里的
 #      `sel >> i` 在 `i >= 64` 时语言本身没有定义（codegen 把它编成「越界即 abort」的陷阱）。
 #      门禁的靶 G20（计数改数「可见的孩子」）实测就是这一句的证据：两个编译器停在逐字节相同的
 #      同一处（解释器 rc=134，编译侧 rc=1），而不是同一条错 —— 故那一靶只能记「被语言陷阱抓住」，
 #      不能记成某一格 chk 判住了它。
-# 守卫顺序照 `list_rows` / `table_view` 那一条：对象 → 样式 → 半径 → 标记尺寸 → 可绘区 →
-# 载体容量 → 脸 → 标记，每一格各指一把扳手；坏入参落下零格。
+# 守卫顺序照 `list_rows` / `table_view` 那一条：对象 → 样式 → 半径 → 行高 → 可绘区 →
+# 载体容量 → 脸 → 字面 → 标记，每一格各指一把扳手；坏入参落下零格。
 # 单选：`value` 就是选中项的**序号**（帧里的 `v` 整数）。负数 = 一项都没选，是合法意图不是故障。
 # 序号与下标**按 I64 比**，不先 `as I32`：2^32+1 截断成 1 就是拿一次窄化假装两数相等。
 # 这一版**不判符号**：负数与任何非负下标都不等，那句判负是一条永远走不到的分支（位图那一版
@@ -698,28 +1394,30 @@ fn gui_group_children(w: Ptr) -> I32:
         kid = (*(kid as *Widget)).next
     return n
 
-# 一个标记的外轮廓。`add_rect` 按半开区间、`add_circle` 按半径，两者不等宽是几何本来的事，
-# 本层不抹平它 —— 抹平就是再写一份「多大算一个标记」的真相。
-fn gui_group_shape(p: HubGPath, cx: I32, cy: I32, r: I32, round: I32) -> Void:
-    when round != 0:
-        hub_gpath_add_circle(p, cx, cy, r)
-        return
-    hub_gpath_add_rect(p, cx - r, cy - r, cx + r, cy + r)
-    return
-
+# 标记的画法（§298）：一个码点进 `hub_font_draw_cp`，位置与颜色如 ⑶⑸ ——
+# 自绘几何（add_circle / add_rect / 三点折线的勾）整段退场，那条腿只有字形这一份。
 fn gui_group_marks_paint(dst: Ptr, w: Ptr, sty: Ptr, sel: fn(I64, I32) -> I32) -> I32:
     let v: Widget = *(w as *Widget)
     let s: GuiStyle = *(sty as *GuiStyle)
     let img: HubImage = *(dst as *HubImage)
-    let d: I32 = s.line_px as I32
-    let r: I32 = d / 2
-    let ri: I32 = d / 4
-    let round: I32 = 0
-    when v.kind == WIDGET_RADIO_GROUP:
-        round = 1
-    let ctx: HubCtx = hub_ctx_create()
-    gfx_set_viewport(img, ctx, v.box_x, v.box_y,
-        v.box_x + v.box_w - 1, v.box_y + v.box_h - 1)
+    # 标记是字形：与选项正文同一把尺（font_px，帧字面优先）。没有字面就是画不出，
+    # 与正文同一条 -216 的扳手 —— 标记是选中态唯一的像素证人，哑掉比报错更糟。
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
+        return GUI_ERR_STYLE
+    # 两枚符号先烘（已烘零消耗）：baker 缺席就退回「必预烘」的旧口径，
+    # 缺字由 draw_cp 停在同一个码点上报同一个码 —— 不在这里替字面撒谎。
+    let bk: Ptr = gui_surface_baker_for(fp)
+    let off_sym: I32 = GUI_SYM_CHECK_OFF
+    let on_sym: I32 = GUI_SYM_CHECK_ON
+    when v.kind == WIDGET_RADIO_GROUP || v.kind == WIDGET_SELECT:
+        off_sym = GUI_SYM_RADIO_OFF
+        on_sym = GUI_SYM_RADIO_ON
+    when bk != 0 as Ptr:
+        hub_font_bake_glyph(bk, off_sym)
+        hub_font_bake_glyph(bk, on_sym)
+    let off_col: HubColor = hub_color_unpack_rgba(s.border)     # 环那一格的旧产地
+    let on_col: HubColor = hub_color_unpack_rgba(s.accent)      # 心那一格的旧产地
     let i: I32 = 0
     let child: Ptr = v.first_child
     loop:
@@ -727,24 +1425,25 @@ fn gui_group_marks_paint(dst: Ptr, w: Ptr, sty: Ptr, sel: fn(I64, I32) -> I32) -
             break
         let cv: Widget = *(child as *Widget)
         when cv.visible != 0:
-            let cx: I32 = cv.box_x - r
-            let cy: I32 = cv.box_y + cv.box_h / 2
-            when s.border_w != 0:
-                let p: HubGPath = hub_gpath_create()
-                gui_group_shape(p, cx, cy, r, round)
-                gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
-                gfx_set_width(ctx, s.border_w as I32)
-                gfx_stroke_path(img, ctx, p)
-                hub_gpath_free(p)
+            let sym: I32 = off_sym
+            let col: HubColor = off_col
             when sel(v.value, i) != 0:
-                let q: HubGPath = hub_gpath_create()
-                gui_group_shape(q, cx, cy, ri, round)
-                gfx_set_pen(ctx, hub_color_unpack_rgba(s.accent))
-                gfx_fill_path(img, ctx, q)
-                hub_gpath_free(q)
+                sym = on_sym
+                col = on_col
+            let gi: HubGlyphInfo
+            when hub_font_glyph(*(fp as *HubFont), sym, gi as Ptr) != 0:
+                let adv: I32 = hub_font_rec_advance(gi as Ptr) as I32
+                let gh: I32 = hub_font_rec_h(gi as Ptr) as I32
+                let bear: I32 = hub_font_rec_bearing_y(gi as Ptr) as I32
+                let cy: I32 = cv.box_y + cv.box_h / 2
+                # 墨心 = 行心：ink_top = baseline - bear - h ⟹ baseline = cy + bear + h/2
+                let rc: I32 = hub_font_draw_cp(fp, img, sym, cv.box_x - adv,
+                    cy + bear + gh / 2, col,
+                    v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+                when rc < 0:
+                    return rc
         i = i + 1
         child = cv.next
-    hub_ctx_free(ctx)
     return GUI_ERR_OK
 
 fn gui_radio_group_draw(w: Ptr, dst: Ptr) -> I32:
@@ -767,6 +1466,8 @@ fn gui_radio_group_draw(w: Ptr, dst: Ptr) -> I32:
         return rc
     let img: HubImage = *(dst as *HubImage)
     gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
+    # 焦点环（§302）：radio_group 进 Tab 环（←/→ 快选）—— 环画在标记之下、脸之上。
+    gui_focus_ring(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
     return gui_group_marks_paint(dst, w, sty, gui_group_sel_index)
 
 fn gui_check_group_draw(w: Ptr, dst: Ptr) -> I32:
@@ -828,10 +1529,411 @@ fn gui_image_draw(w: Ptr, dst: Ptr) -> I32:
     when r.w > ib.w || r.h > ib.h:
         return GUI_ERR_SURFACE
     let img: HubImage = *(dst as *HubImage)
+    # 矢量那一格（src = 1）：墨不在图集里，现描。色 = 样式 fg —— 与文字同一条上色口径，
+    # 一份几何画任何色；装载已验「解析全过」，这里几何读不到就是门牌与库脱节（-206 出声）。
+    when r.src == 1:
+        let g: Ptr = gui_icon_svg_geom(cur, s.icon)
+        when g == 0:
+            return GUI_ERR_ICON
+        let vp: I32 = gui_svg_paint(img, g, ib.x, ib.y, hub_color_unpack_rgba(s.fg))
+        when vp < 0:
+            return GUI_ERR_SURFACE
+        return GUI_ERR_OK
     let a: HubImage = *(gui_icon_atlas(cur) as *HubImage)
     let n: I32 = hub_image_blit(img, ib.x, ib.y, a, r.x, r.y, r.w, r.h)
     when n < 0:
         return GUI_ERR_SURFACE
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 十二之一、agent 三件（§300）：select / slider / switch
+# ----------------------------------------------------------------
+# select：头带 + 展开的选项行（子链 = 选项，文本由孩子的 label 自己画，本件只画
+# 头带、当前值、箭头与选中标记）。四条口径：
+#   ⑴ 头带高 = pads_v + line_px —— 与帧层给 SELECT 的 inset_t 同一把尺（gui_frame_specs），
+#     「头带在哪」两处各说一套就必叠字；宽度铺满盒。
+#   ⑵ 当前值取**文档序**孩子的 text（v = 序号，负数/越界 = 空头带 —— 与单选负值
+#     「一项没选」同一句话）；越界不出声是合法状态，不是故障。
+#   ⑶ 箭头 = 字形 ▼/▶（开/收），与 collapse 同一枚符号、同一个「缺字退回无箭头版式」
+#     的口径；画在头带右端（笔沿 = 右缘 - advance），不占正文排版。
+#   ⑷ 选中标记 = gui_group_marks_paint 复用（○/●，选中 accent）——「标记只有字形这一份」
+#     的纪律不为本件开口子；收起时孩子不可见，标记自然一列不画。
+fn gui_select_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_SELECT:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let v: Widget = *(w as *Widget)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    when s.radius < 0:
+        return GUI_ERR_STYLE
+    when s.line_px as I32 <= 0:
+        return GUI_ERR_STYLE
+    let img: HubImage = *(dst as *HubImage)
+    # 整盒脸（展开时选项区也有底）；头带再铺一次字段脸（bg+边+圆角），两块都来自文档
+    gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
+    let hdr_h: I32 = (s.pad_t as I32) + (s.line_px as I32) + (s.pad_b as I32)
+    gui_field_face(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + hdr_h, v.focused as I32)
+    # 头带悬停（§305，§303 记账的那一格收口）：命中件==select 本身 ⟺ 指针在头带 ——
+    # 收起时整盒=头带高、展开时选项区命中子 label，hover 那一格就是鼠标 y 的间接产地
+    # （绘制层不需要坐标，悬停件的盒就是答案），与行悬停同档 tint(26)、零新颜色格。
+    when widget_hover_get() == w:
+        let hctx: HubCtx = hub_ctx_create()
+        gfx_set_viewport(img, hctx, v.box_x, v.box_y, v.box_x + v.box_w - 1, v.box_y + hdr_h - 1)
+        gfx_set_pen(hctx, gui_state_tint(hub_color_unpack_rgba(s.bg), 26))
+        gfx_fill_rect(img, hctx, v.box_x, v.box_y, v.box_x + v.box_w - 1, v.box_y + hdr_h - 1)
+        hub_ctx_free(hctx)
+    # 选项行悬停（§303）：展开时才铺（收起时子不可见，行归属那条爬链自然回 0，
+    # 这里再判一道 open 是同一份保险）。头带悬停见上（§305 落地）。
+    let open_r: I32 = 0
+    when v.impl != 0 as Ptr:
+        open_r = ptr_read_i32(v.impl)
+    when open_r != 0:
+        gui_row_hover_paint(img, w, sty, v.box_x, v.box_y, v.box_w)
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
+        return GUI_ERR_SURFACE
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
+        return GUI_ERR_STYLE
+    # 箭头：开 ▼ / 收 ▶，烘（懒烘在册）→ 查记录 → 画在头带右端
+    let open: I32 = 0
+    when v.impl != 0 as Ptr:
+        open = ptr_read_i32(v.impl)
+    let chev: I32 = GUI_SYM_CHEV_RIGHT
+    when open != 0:
+        chev = GUI_SYM_CHEV_DOWN
+    let gi: HubGlyphInfo
+    let bk: Ptr = gui_surface_baker_for(fp)
+    when bk != 0 as Ptr:
+        hub_font_bake_glyph(bk, chev)
+    let adv: I32 = 0
+    when hub_font_glyph(*(fp as *HubFont), chev, gi as Ptr) != 0:
+        adv = hub_font_rec_advance(gi as Ptr) as I32
+        when adv > 0:
+            let cx: I32 = v.box_x + v.box_w - (s.pad_r as I32) - adv
+            let cy0: I32 = v.box_y + (s.pad_t as I32) + (s.font_px as I32)
+            hub_font_draw_cp(fp, img, chev, cx, cy0, hub_color_unpack_rgba(s.fg),
+                v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + hdr_h)
+    # 当前值文本：头带内、箭头让位后的区域，走同一条排版腿
+    let cur: Ptr = 0 as Ptr
+    when v.value >= 0 as I64 && v.value < gi_select_children_n(w) as I64:
+        let i: I64 = 0
+        let c: Ptr = v.first_child
+        loop:
+            when c == 0:
+                break
+            when i == v.value:
+                cur = (*(c as *Widget)).text
+                break
+            i = i + 1
+            c = (*(c as *Widget)).next
+    when cur != 0:
+        let ib: GuiInner
+        ib.x = v.box_x + (s.pad_l as I32)
+        ib.y = v.box_y + (s.pad_t as I32)
+        ib.w = v.box_w - (s.pad_l as I32) - (s.pad_r as I32) - adv
+        ib.h = s.line_px as I32
+        let tcell: Ptr = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+        when tcell != 0:
+            let ts: GuiStyle = s
+            ts.overflow = GUI_OVERFLOW_ELLIPSIS
+            *(tcell as *GuiStyle) = ts
+            gui_glyph_text(fp, tcell, cur, img, ib as Ptr,
+                v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + hdr_h)
+            ptr_free(tcell)
+    # 展开时的选中标记（收起时孩子不可见，paint 一列不画）
+    when open != 0:
+        let mrc: I32 = gui_group_marks_paint(dst, w, sty, gui_group_sel_index)
+        when mrc < 0:
+            return mrc
+    return GUI_ERR_OK
+
+# select 的选项数（文档序）——gui_interact 那份的绘制侧读点（「选项几项」只有子链知道）
+fn gi_select_children_n(w: Ptr) -> I32:
+    let n: I32 = 0
+    let c: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when c == 0:
+            break
+        n = n + 1
+        c = (*(c as *Widget)).next
+    return n
+
+# slider：轨道 = bg 的横条（高 6，垂直居中在可绘区），已进度 = accent 铺到滑块，
+# 滑块 = accent 的实心圆（直径 = 可绘区高）。三条口径：
+#   ⑴ v 与 progress 同一把甜：0..100 之外钳到端点，端点两档由门禁钉；
+#   ⑵ 填充右沿 = 轨道 x0 + iw * pct / 100（floor），滑块圆心压在右沿 —— 拖到头圆心
+#     贴轨道右端，不溢出可绘区；
+#   ⑶ 禁用整件洗淡（脸与滑块同一层 tint），与按钮禁用同一句话。
+fn gui_slider_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_SLIDER:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let v: Widget = *(w as *Widget)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let ib: GuiInner
+    let rc: I32 = gui_inner_box(w, sty, ib as Ptr)
+    when rc != GUI_ERR_OK:
+        return rc
+    let img: HubImage = *(dst as *HubImage)
+    let raw: I64 = v.value
+    when raw < 0:
+        raw = 0 as I64
+    when raw > 100:
+        raw = 100 as I64
+    let pct: I32 = raw as I32
+    let dis: I32 = 0
+    when v.enabled == 0 as U8:
+        dis = 1
+    # ★§300：结构体不重赋值（探针九 B，两编译器同坏）—— 禁用洗淡走标量 amt 一次 let，
+    # amt=0 时 tint 是 blend(alpha 0) = 原色恒等，启用/禁用两态同一条。
+    # §302 补悬停档：禁用 > 悬停（与按钮三态同一优先级），hover 26 与按钮同量。
+    let ho: I32 = 0
+    when widget_hover_get() == w && v.enabled != 0 as U8:
+        ho = 1
+    let amt: I32 = 0
+    when dis != 0:
+        amt = 140
+    else:
+        when ho != 0:
+            amt = 26
+    let track: HubColor = gui_state_tint(hub_color_unpack_rgba(s.bg), amt)
+    let acc: HubColor = gui_state_tint(hub_color_unpack_rgba(s.accent), amt)
+    # 轨道高与文字高度挂钩（§301 设计单位）：th = u/3（u = 字号，缺席退行高/盒高），
+    # 下限 4 格保底、上限钳在可绘区 —— 换字号整件跟着缩放，不再是与字脱节的魔法数。
+    let u: I32 = gui_unit_px(sty, ib.h)
+    let th: I32 = u / 3
+    when th < 4:
+        th = 4
+    when th > ib.h:
+        th = ib.h
+    let ty0: I32 = ib.y + (ib.h - th) / 2
+    let ctx: HubCtx = hub_ctx_create()
+    let tr: HubGPath = hub_gpath_create()
+    hub_gpath_add_round_rect(tr, ib.x, ty0, ib.x + ib.w, ty0 + th, th / 2)
+    gfx_set_pen(ctx, track)
+    gfx_fill_path(img, ctx, tr)
+    hub_gpath_free(tr)
+    let bw: I32 = (ib.w * pct) / 100
+    when bw > 0:
+        let fil: HubGPath = hub_gpath_create()
+        hub_gpath_add_round_rect(fil, ib.x, ty0, ib.x + bw, ty0 + th, th / 2)
+        gfx_set_pen(ctx, acc)
+        gfx_fill_path(img, ctx, fil)
+        hub_gpath_free(fil)
+    hub_ctx_free(ctx)
+    when ib.h >= 4:
+        let r: I32 = ib.h / 2
+        # 圆心钳在轨道两端内：100% 的圆不出可绘区、0% 的圆不出左端 —— 滑块的常识
+        let cx: I32 = ib.x + bw
+        when cx < ib.x + r:
+            cx = ib.x + r
+        when cx > ib.x + ib.w - r:
+            cx = ib.x + ib.w - r
+        let tctx: HubCtx = hub_ctx_create()
+        let tb: HubGPath = hub_gpath_create()
+        hub_gpath_add_circle(tb, cx, ib.y + ib.h / 2, r)
+        gfx_set_pen(tctx, acc)
+        gfx_fill_path(img, tctx, tb)
+        hub_gpath_free(tb)
+        hub_ctx_free(tctx)
+    # 焦点环（§302）：键盘来的焦点要看得见 —— 环包整个盒，与按钮/输入件同一把尺。
+    gui_focus_ring(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
+    return GUI_ERR_OK
+
+# switch：药丸轨道（radius 钳到半高）+ 实心圆钮。三格颜色全是文档的：
+# off 轨 = s.bg、on 轨 = s.accent、钮 = s.border（light.json 的 switch kinds 就按这个分工给）。
+# 钮位：off 贴左、on 贴右（各留 2 格边距）；v 是布尔载荷，非零归一成「开」。
+fn gui_switch_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_SWITCH:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let v: Widget = *(w as *Widget)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let ib: GuiInner
+    let rc: I32 = gui_inner_box(w, sty, ib as Ptr)
+    when rc != GUI_ERR_OK:
+        return rc
+    let img: HubImage = *(dst as *HubImage)
+    let on: I32 = 0
+    when v.value != 0 as I64:
+        on = 1
+    let dis: I32 = 0
+    when v.enabled == 0 as U8:
+        dis = 1
+    # ★§300：结构体不重赋值（探针九 B，两编译器同坏）—— 轨色选择走标量 U32，
+    # 洗淡走标量 amt 一次 let（amt=0 = 恒等），on/off/禁用四态同一条。
+    # §302 补悬停档：禁用 > 悬停（与按钮同一优先级），hover 26 与按钮同量。
+    let track_sel: U32 = s.bg
+    when on != 0:
+        track_sel = s.accent
+    let ho: I32 = 0
+    when widget_hover_get() == w && v.enabled != 0 as U8:
+        ho = 1
+    let amt: I32 = 0
+    when dis != 0:
+        amt = 140
+    else:
+        when ho != 0:
+            amt = 26
+    let track: HubColor = gui_state_tint(hub_color_unpack_rgba(track_sel), amt)
+    let knob: HubColor = gui_state_tint(hub_color_unpack_rgba(s.border), amt)
+    let rad: I32 = ib.h / 2
+    when s.radius < rad:
+        rad = s.radius
+    # 钮边距与文字高度挂钩（§301 设计单位）：ins = u/8（字号缺席退行高/盒高），至少 1 格 ——
+    # 药丸两端的留白跟着字走，不再写死 2。
+    let u: I32 = gui_unit_px(sty, ib.h)
+    let ins: I32 = u / 8
+    when ins < 1:
+        ins = 1
+    when 2 * ins >= ib.h:
+        ins = (ib.h - 1) / 2
+    let ctx: HubCtx = hub_ctx_create()
+    let t: HubGPath = hub_gpath_create()
+    hub_gpath_add_round_rect(t, ib.x, ib.y, ib.x + ib.w, ib.y + ib.h, rad)
+    gfx_set_pen(ctx, track)
+    gfx_fill_path(img, ctx, t)
+    hub_gpath_free(t)
+    hub_ctx_free(ctx)
+    when ib.h >= 6:
+        let kr: I32 = (ib.h - 2 * ins) / 2
+        let kx: I32 = ib.x + ins + kr
+        when on != 0:
+            kx = ib.x + ib.w - ins - kr
+        let kctx: HubCtx = hub_ctx_create()
+        let k: HubGPath = hub_gpath_create()
+        hub_gpath_add_circle(k, kx, ib.y + ib.h / 2, kr)
+        gfx_set_pen(kctx, knob)
+        gfx_fill_path(img, kctx, k)
+        hub_gpath_free(k)
+        hub_ctx_free(kctx)
+    # 焦点环（§302）：空格翻转的件，焦点必须看得见。
+    gui_focus_ring(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 十二之二、agent 补件（§301，对齐 A2UI 1.0 Basic Catalog 缺口）：checkbox / divider
+# ----------------------------------------------------------------
+# checkbox：单件布尔勾选（A2UI CheckBox 对应件，check_group 是「一组选项」、这一件是
+# 「一个布尔」—— 订阅通知、同意条款这类高频表单项）。三条口径：
+#   ⑴ 标记 = 字形 □/✓（§298 那六枚里的两枚，不自绘）；未选中 = border、选中 = accent
+#     —— 与选择组同一份颜色产地；墨心对齐盒行心（baseline = 行心 + bear + gh/2 同一把尺）。
+#   ⑵ 文本走 gui_glyph_text 同一条排版腿；让位 = 标记 advance + gap（u/4，u = §301 设计
+#     单位，字号缺席退行高/盒高）—— 间隔与字号同源，不再是与字脱节的魔法数。
+#   ⑶ 禁用整件洗淡：标记与文本同公式向 bg 混 140 —— 与按钮禁用正文同一句话。
+fn gui_checkbox_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_CHECKBOX:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let v: Widget = *(w as *Widget)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let img: HubImage = *(dst as *HubImage)
+    let u: I32 = gui_unit_px(sty, v.box_h)
+    let gap: I32 = u / 4
+    when gap < 2:
+        gap = 2
+    let sym: I32 = GUI_SYM_CHECK_OFF
+    when v.value != 0 as I64:
+        sym = GUI_SYM_CHECK_ON
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
+        return GUI_ERR_SURFACE
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    let adv: I32 = 0
+    when fp != 0 as Ptr:
+        let bk: Ptr = gui_surface_baker_for(fp)
+        when bk != 0 as Ptr:
+            hub_font_bake_glyph(bk, sym)
+        let gi: HubGlyphInfo
+        when hub_font_glyph(*(fp as *HubFont), sym, gi as Ptr) != 0:
+            adv = hub_font_rec_advance(gi as Ptr) as I32
+            let gh: I32 = hub_font_rec_h(gi as Ptr) as I32
+            let bear: I32 = hub_font_rec_bearing_y(gi as Ptr) as I32
+            let cy: I32 = v.box_y + v.box_h / 2
+            # 标记色（§302 整理成与 switch 同构）：选择走标量 U32，档位走标量 amt ——
+            # 禁用 140 > 悬停 26（与按钮同优先级），amt=0 恒等；结构体一次 let。
+            let col_src: U32 = s.border
+            when v.value != 0 as I64:
+                col_src = s.accent
+            let mk_amt: I32 = 0
+            when v.enabled == 0 as U8:
+                mk_amt = 140
+            else:
+                when widget_hover_get() == w:
+                    mk_amt = 26
+            let col: HubColor = gui_state_tint(hub_color_unpack_rgba(col_src), mk_amt)
+            hub_font_draw_cp(fp, img, sym, v.box_x, cy + bear + gh / 2, col,
+                v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+    when v.text != 0 as Ptr && fp != 0 as Ptr:
+        let ib: GuiInner
+        ib.x = v.box_x + adv + gap
+        ib.y = v.box_y + (s.pad_t as I32)
+        ib.w = v.box_w - adv - gap - (s.pad_r as I32)
+        ib.h = v.box_h - (s.pad_t as I32) - (s.pad_b as I32)
+        let fgc: HubColor = hub_color_unpack_rgba(s.fg)
+        when v.enabled == 0 as U8:
+            fgc = hub_color_blend(hub_color_scale_alpha(hub_color_unpack_rgba(s.bg), 140 as U8), fgc)
+        let fgc_pack: U32 = hub_color_pack_rgba(fgc)
+        when v.enabled != 0 as U8:
+            fgc_pack = s.fg
+        let tcell: Ptr = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+        when tcell != 0:
+            let ts: GuiStyle = s
+            ts.fg = fgc_pack
+            *(tcell as *GuiStyle) = ts
+            let trc: I32 = gui_glyph_text(fp, tcell, v.text, img, ib as Ptr,
+                v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+            ptr_free(tcell)
+            when trc < 0:
+                return trc
+    # 焦点环（§302）：空格翻转的件，焦点必须看得见 —— 与全套件同一把尺。
+    gui_focus_ring(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
+    return GUI_ERR_OK
+
+# divider：border 色细线，粗细与字号挂钩（u/16，至少 1 格），在盒内垂直居中；
+# 无状态无事件 —— 分隔是结构不是交互。颜色产地只有 border 一格（§301：引擎零颜色字面量）。
+fn gui_divider_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_DIVIDER:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let v: Widget = *(w as *Widget)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let img: HubImage = *(dst as *HubImage)
+    when v.box_h <= 0:
+        return GUI_ERR_OK
+    let u: I32 = gui_unit_px(sty, v.box_h)
+    let th: I32 = u / 16
+    when th < 1:
+        th = 1
+    when th > v.box_h:
+        th = v.box_h
+    let y0: I32 = v.box_y + (v.box_h - th) / 2
+    let ctx: HubCtx = hub_ctx_create()
+    gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
+    # fill_rect 是闭区间 [y0..y1]：th 格高就是 y0+th-1 收口（与 input 光标同一条约定）
+    gfx_fill_rect(img, ctx, v.box_x, y0, v.box_x + v.box_w, y0 + th - 1)
+    hub_ctx_free(ctx)
     return GUI_ERR_OK
 
 # 逐件登记已落地的 draw（唯一的装载点，由 app 初始化与门禁各调一次）。
@@ -871,7 +1973,72 @@ fn gui_surface_install_draws() -> I32:
     when rc != GUI_ERR_OK:
         return rc
     rc = widget_set_draw(WIDGET_IMAGE, gui_image_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_SELECT, gui_select_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_SLIDER, gui_slider_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_SWITCH, gui_switch_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_CHECKBOX, gui_checkbox_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_DIVIDER, gui_divider_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_MODAL, gui_modal_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_DTI, gui_dti_draw)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_draw(WIDGET_VIDEO, gui_video_draw)
     return rc
+
+# ----------------------------------------------------------------
+# 卅六、modal（§306）：遮罩 + 卡片
+# ----------------------------------------------------------------
+# A2UI Modal 的本仓形状：v = 0/1 开合；子链 = 卡片内容；树序约定 modal 必须是
+# 最后一个孩子 —— 遮罩盖兄弟靠前序绘制序（兄弟先画、modal 后画），布局层不设
+# 「浮层」概念。三条口径：
+#   ⑴ closed（v=0）：一格墨都不落（measure 回 0 → 零盒；children 可见性由
+#     set_open 那唯一写口同步关掉）。
+#   ⑵ open：先铺**遮罩**——范围 = 沿 parent 爬到根的盒（全窗），hub_image_scrim
+#     逐格与黑混（alpha 115 = 黑 45%，Material scrim 惯例档；不引入新语义色格，
+#     压暗的是「已画好的下层像素」）；再铺**卡片脸**（field_face：bg+边+圆角，
+#     盒 = 布局给的 fit 居中盒）。children 的墨由 paint_node 前序下钻（modal 是
+#     容器），落在遮罩与卡片之上。
+#   ⑶ 标题/关闭钮不做：children 自己拼（button 关）—— A2UI Modal 无内建 close，
+#     关闭语义在交互层（点遮罩 / Esc）。
+fn gui_modal_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_MODAL:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).value == 0 as I64:
+        return GUI_ERR_OK                          # closed：一格墨都不落
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    when (*(sty as *GuiStyle)).radius < 0:
+        return GUI_ERR_STYLE
+    let v: Widget = *(w as *Widget)
+    let img: HubImage = *(dst as *HubImage)
+    # 遮罩范围：沿 parent 爬到根（根盒 = 全窗）——根读的是布局写回的盒，不另开窗寸产地
+    let top: Ptr = w
+    loop:
+        let p: Ptr = (*(top as *Widget)).parent
+        when p == 0:
+            break
+        top = p
+    let tv: Widget = *(top as *Widget)
+    hub_image_scrim(img, tv.box_x, tv.box_y, tv.box_x + tv.box_w - 1, tv.box_y + tv.box_h - 1, 115)
+    gui_field_face(img, sty, v.box_x, v.box_y, v.box_x + v.box_w - 1, v.box_y + v.box_h - 1, v.focused as I32)
+    return GUI_ERR_OK
 
 # ----------------------------------------------------------------
 # 五、走树合成：前序、子链保序、未落地不中断
@@ -879,12 +2046,60 @@ fn gui_surface_install_draws() -> I32:
 # 返回：>= 0 = 这一帧画完了，数值是「有几件还没落地」；< 0 = 真坏在这一件上。
 # 正数不是错误这件事与解帧的 A2UI_ERR_REV_STALE 同口径：能继续的就不叫失败，
 # 但必须数得出来 —— 未落地静默成功是 §13 那张突变表的第一靶。
+#
+# 三格遥测各记一件事，不许合并：`painted` 画成了、`skipped` 这一件还没实现（-212）、
+# `clipped` 这一帧看不见它（盒被裁空）。第三格是 §295 的产物：滚动容器把滚出窗口的行
+# 裁成 `box_h == 0` 之后，`gui_inner_box` 的 -209 会让**整帧**绘制失败 —— 那是把
+# 「看不见」当成「画坏了」。判据落在盒上（`gui_box_holds_nothing`），不落在 draw 的返回值上。
 # ----------------------------------------------------------------
+
+fn gui_paint_children(s: Ptr, w: Ptr) -> I32:
+    let mine: I32 = 0
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            break
+        let sub: I32 = gui_paint_node(s, child)
+        when sub < 0:
+            return sub
+        mine = mine + sub
+        child = (*(child as *Widget)).next
+    return mine
+
+# 「这一件在这一帧里一格像素都不占」—— 与 `visible == 0` 同类，是**看不见**，不是**画坏了**。
+# 两个产地，判据都是「盒子压根容不下内容」，不是「绘制实现报错」：
+#   ① 盒本身被父的窗口求交裁空（滚动容器里滚出去的行，`box_h == 0`，bug.md §295）；
+#   ② 盒还在、但内边距比盒还大（`gui_inner_box` 回 -209），半行滚进来时会出现。
+# 注意这里**只吃掉 -209 这一种**：负内边距仍是 -216（样式写错，必须出声），
+# 而未落地仍是 -212、字体/表面真缺仍是 -209，两条都不经过这里。
+fn gui_box_holds_nothing(w: Ptr) -> I32:
+    let v: Widget = *(w as *Widget)
+    when v.box_w <= 0 || v.box_h <= 0:
+        return 1
+    # divider（§301）：线画在盒中心、不读内边距 —— 它的全部内容就是那一条线，
+    # 「pad 吃盒」（②）对它不是裁空；①盒真空仍然照判。按 kind 豁免，不开布尔参数。
+    when v.kind == WIDGET_DIVIDER:
+        return 0
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return 0                                    # 没样式由 draw 出自己的码（-205），不在这里替它答
+    let ib: GuiInner
+    when gui_inner_box(w, sty, ib as Ptr) == GUI_ERR_SURFACE:
+        return 1
+    return 0
 
 fn gui_paint_node(s: Ptr, w: Ptr) -> I32:
     let v: Widget = *(w as *Widget)
     when v.visible == 0:
         return 0                                    # 隐藏件连子一起不画：它不在这一帧里
+    when gui_box_holds_nothing(w) == 1:
+        # 裁空的件不画自己，但**子照样走一遍**：子的盒已由布局按同一把窗口尺算过，
+        # 它们要么也落到这里、要么露在窗口里该画（今天 scroller 的子不会露，但别把
+        # 「今天不会」写进驱动层 —— 驱动层只认盒，不认谁是滚动容器的孩子）。
+        let sv0: GuiSurface = *(s as *GuiSurface)
+        sv0.clipped = sv0.clipped + 1
+        *(s as *GuiSurface) = sv0
+        return gui_paint_children(s, w)
     let row: Ptr = widget_ops_row_for(w)
     when row == 0:
         return GUI_ERR_KIND
@@ -900,16 +2115,7 @@ fn gui_paint_node(s: Ptr, w: Ptr) -> I32:
             return code
         sv.painted = sv.painted + 1
     *(s as *GuiSurface) = sv
-    let child: Ptr = v.first_child
-    loop:
-        when child == 0:
-            break
-        let sub: I32 = gui_paint_node(s, child)
-        when sub < 0:
-            return sub
-        mine = mine + sub
-        child = (*(child as *Widget)).next
-    return mine
+    return mine + gui_paint_children(s, w)
 
 fn gui_surface_paint(s: Ptr, root: Ptr) -> I32:
     when gui_surface_is(s) == 0:
@@ -920,3 +2126,425 @@ fn gui_surface_paint(s: Ptr, root: Ptr) -> I32:
     sv.frames = sv.frames + 1
     *(s as *GuiSurface) = sv
     return gui_paint_node(s, root)
+
+# ----------------------------------------------------------------
+# ----------------------------------------------------------------
+# 五·五、datetime（§310，A2UI DateTimeInput）：日期时间输入
+# ----------------------------------------------------------------
+#
+# v = "YYYY-MM-DD HH:MM" 文本（帧里带的）；impl 懒出生（input 同款纪律）：
+# [Y@0][M@4][D@8][H@12][Min@16][Cur@20][buf:Ptr@24] —— 五字段 + 编辑字段游标 +
+# 格式化缓冲（16 字符 + 尾 0，32 字节）。解析是**宽松数字收集**（扫 v.text 收集
+# 前 12 个数字位按 4/2/2/2/2 从右往左切段）：空格与 'T' 两种分隔天然都认，缺段
+# 补 0。编辑：←/→ 切字段、数字**左移键入**（f = (f % 10^(w-1)) * 10 + d，w =
+# 字段位数：年 4 其余 2）、↑/↓ 增减 1；月/日/时/分键入与增减后都钳进合法域
+# （年 0..9999 不钳上 —— 0 是「未设」的合法显示，帧给短值也照实显示）。
+# 渲染复用 input 的正文腿（gui_dti_src = impl.buf）与光标尺（前缀实量宽）。
+# 12 位数字用 I64 收集（202611201030 超 I32 上界 —— 收集位宽不设防就溢出）。
+
+fn gi_dti_pow10(k: I32) -> I32:
+    when k <= 0:
+        return 1
+    let r: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        r = r * 10
+        i = i + 1
+    return r
+
+fn gi_dti_ensure(w: Ptr) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    let v0: Widget = *(w as *Widget)
+    when v0.impl != 0:
+        return GUI_ERR_OK
+    let impl: Ptr = ptr_calloc(1 as U64, 32 as U64)
+    when impl == 0:
+        return GUI_ERR_NOMEM
+    let buf: Ptr = ptr_calloc(1 as U64, 32 as U64)
+    when buf == 0:
+        ptr_free(impl)
+        return GUI_ERR_NOMEM
+    ptr_write_ptr(ptr_add(impl, 24), buf)
+    v0.impl = impl
+    *(w as *Widget) = v0
+    # 解析 v.text：收集数字位（≤12 位，I64 不溢出），从右往左 2 位一段切分/时/日/月，剩余为年
+    let digs: I32 = 0
+    let acc: I64 = 0
+    when v0.text != 0:
+        let n: I32 = hub_strlen(v0.text)
+        let i: I32 = 0
+        loop:
+            when i >= n || digs >= 12:
+                break
+            let c: I32 = ptr_read_u8(ptr_add(v0.text, i)) as I32
+            when c >= 48 && c <= 57:
+                acc = acc * 10 + (c - 48) as I64
+                digs = digs + 1
+            i = i + 1
+    let mn: I32 = 0
+    let hh: I32 = 0
+    let dd: I32 = 0
+    let mm: I32 = 0
+    when digs >= 10:
+        mn = (acc % 100) as I32
+        acc = acc / 100
+    when digs >= 8:
+        hh = (acc % 100) as I32
+        acc = acc / 100
+    when digs >= 6:
+        dd = (acc % 100) as I32
+        acc = acc / 100
+    when digs >= 4:
+        mm = (acc % 100) as I32
+        acc = acc / 100
+    let yy: I32 = acc as I32
+    ptr_write_i32(impl, yy)
+    ptr_write_i32(ptr_add(impl, 4), mm)
+    ptr_write_i32(ptr_add(impl, 8), dd)
+    ptr_write_i32(ptr_add(impl, 12), hh)
+    ptr_write_i32(ptr_add(impl, 16), mn)
+    ptr_write_i32(ptr_add(impl, 20), 0)
+    return GUI_ERR_OK
+
+# 字段合法域的钳位：cur 0=年 1=月 2=日 3=时 4=分。年 0..9999（0 = 「未设」合法显示），
+# 月/日从 1 起。内联域表不抽出参助手 —— BS 对栈变量取址是被禁的整数→指针（E1001），
+# 出参块只能堆分配，为两个 I32 走三行 calloc/free 不如直返。
+fn gi_dti_clamp(cur: I32, f: I32) -> I32:
+    when cur == 0:
+        when f < 0:
+            return 0
+        when f > 9999:
+            return 9999
+        return f
+    when cur == 1:
+        when f < 1:
+            return 1
+        when f > 12:
+            return 12
+        return f
+    when cur == 2:
+        when f < 1:
+            return 1
+        when f > 31:
+            return 31
+        return f
+    when cur == 3:
+        when f < 0:
+            return 0
+        when f > 23:
+            return 23
+        return f
+    when f < 0:
+        return 0
+    when f > 59:
+        return 59
+    return f
+
+# 格式化：五字段 → buf（"YYYY-MM-DD HH:MM"，补零手工 —— 没有格式化函数可借）。
+fn gi_dti_fmt(w: Ptr) -> Void:
+    when w == 0:
+        return
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return
+    let buf: Ptr = ptr_read_ptr(ptr_add(v.impl, 24))
+    when buf == 0:
+        return
+    let yy: I32 = ptr_read_i32(v.impl)
+    let mm: I32 = ptr_read_i32(ptr_add(v.impl, 4))
+    let dd: I32 = ptr_read_i32(ptr_add(v.impl, 8))
+    let hh: I32 = ptr_read_i32(ptr_add(v.impl, 12))
+    let mi: I32 = ptr_read_i32(ptr_add(v.impl, 16))
+    # 年 4 位（数字字符 = 数值 + '0' 基 48 —— 忘加基的 buf 是裸数值：buf[1]=0 提前
+    # 终止串、glyph_text 画到控制码点必回 NOGLYPH —— §310 首跑实测的缺陷）
+    ptr_write_u8(buf, (((yy / 1000) % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 1), (((yy / 100) % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 2), (((yy / 10) % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 3), ((yy % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 4), 45 as U8)
+    # 月/日/时/分各 2 位
+    ptr_write_u8(ptr_add(buf, 5), (((mm / 10) % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 6), ((mm % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 7), 45 as U8)
+    ptr_write_u8(ptr_add(buf, 8), (((dd / 10) % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 9), ((dd % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 10), 32 as U8)
+    ptr_write_u8(ptr_add(buf, 11), (((hh / 10) % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 12), ((hh % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 13), 58 as U8)
+    ptr_write_u8(ptr_add(buf, 14), (((mi / 10) % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 15), ((mi % 10) + 48) as U8)
+    ptr_write_u8(ptr_add(buf, 16), 0 as U8)
+    return
+
+# 渲染的正文源（gui_input_src 同款形状）：impl.buf 是编辑后的真相。
+fn gi_dti_src(w: Ptr) -> Ptr:
+    when w == 0:
+        return 0 as Ptr
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return v.text
+    return ptr_read_ptr(ptr_add(v.impl, 24))
+
+# 卅七、datetime（§310，A2UI DateTimeInput）：日期时间输入的渲染
+# ----------------------------------------------------------------
+# 与 input_line 同一条腿：字段脸（聚焦态）+ 正文（impl.buf = 编辑后的真相）+
+# 光标竖条（focused 才画）。唯一的新产地是「光标停在编辑字段尾」—— 前缀字符数
+# 由 cur 字段决定（年 4 / 月 7 / 日 10 / 时 13 / 分 16），量的尺与正文同一份
+# （hub_text_measure 对同一串同一段）。ensure + fmt 每次画都走：buf 是从五字段
+# 现格式的，不是上一帧的残像。
+fn gui_dti_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_DTI:
+        return GUI_ERR_ARG
+    when gi_dti_ensure(w) != GUI_ERR_OK:
+        return GUI_ERR_NOMEM
+    gi_dti_fmt(w)
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let v: Widget = *(w as *Widget)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let src: Ptr = gi_dti_src(w)
+    when src == 0:
+        return GUI_ERR_OK
+    let fp0: Ptr = G_GUI_FONT
+    when fp0 == 0:
+        return GUI_ERR_SURFACE
+    let fp: Ptr = gui_font_for_px(s.font_px as I32)
+    when fp == 0:
+        return GUI_ERR_STYLE
+    let ib: GuiInner
+    let rc: I32 = gui_inner_box(w, sty, ib as Ptr)
+    when rc != GUI_ERR_OK:
+        return rc
+    let one: I32 = s.line_px as I32
+    when one > 0:
+        when ib.h > one:
+            ib.h = one
+    let img: HubImage = *(dst as *HubImage)
+    gui_field_face(img, sty, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, v.focused as I32)
+    let grc: I32 = gui_glyph_text(fp, sty, src, img, ib as Ptr,
+        v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h)
+    when grc != GUI_ERR_OK:
+        return grc
+    # 光标：聚焦才画（input 同一句话）；x = 编辑字段尾 —— 字段前的字符数是
+    # cur 的函数（when 链，不用静态表 —— [I32;_] 的下标读法没有稳定产地）。
+    when v.focused != 0 as U8 && one > 0:
+        let cur: I32 = ptr_read_i32(ptr_add(v.impl, 20))
+        let pre: I32 = 16
+        when cur == 0:
+            pre = 4
+        when cur == 1:
+            pre = 7
+        when cur == 2:
+            pre = 10
+        when cur == 3:
+            pre = 13
+        let ch: I32 = one
+        when ch > ib.h:
+            ch = ib.h
+        let u: I32 = gui_unit_px(sty, ib.h)
+        let cw: I32 = u / 16
+        when cw < 1:
+            cw = 1
+        let ins: I32 = u / 8
+        when ins < 1:
+            ins = 1
+        let fnt: HubFont = *(fp as *HubFont)
+        let c1: Ptr = ptr_calloc(4, 1)
+        when c1 == 0:
+            return GUI_ERR_NOMEM
+        let c2: Ptr = ptr_calloc(4, 1)
+        when c2 == 0:
+            ptr_free(c1)
+            return GUI_ERR_NOMEM
+        let wid: I32 = hub_text_measure(fnt, src, 0, pre, c1, c2)
+        ptr_free(c1)
+        ptr_free(c2)
+        when wid < 0:
+            wid = 0
+        let cx: I32 = ib.x + wid
+        when cx > v.box_x + v.box_w - ins - cw:
+            cx = v.box_x + v.box_w - ins - cw
+        let cctx: HubCtx = hub_ctx_create()
+        gfx_set_pen(cctx, hub_color_unpack_rgba(s.accent))
+        gfx_fill_rect(img, cctx, cx, ib.y, cx + cw, ib.y + ch - 1)
+        hub_ctx_free(cctx)
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 卅九、video（§311）：帧预览 + 播放态
+# ----------------------------------------------------------------
+# impl 16 字节：vp@0（堆 HubVideo 块，**借用不拥有**）/ frame@8（当前帧号）/
+# playing@12（0/1 运行态）。四条口径：
+#   ⑴ 素材不进帧文档（帧文本不可能带视频字节）：应用侧 `gi_video_attach` 挂一块堆
+#     HubVideo，控件借用不拥有 —— free 只放 impl（与 gi_free_plain 同一形状），视频
+#     归调用方；素材寿命比控件长，借用的东西不替别人放。
+#   ⑵ 未 attach = 合法空态：回 0 不落墨（census 清点每一件都要真落地，缺席不是坏 ——
+#     image 的 icon==0 同款口径）。
+#   ⑶ 帧视图 blit 1:1 不缩放（image 同一句话）：帧 > 可绘区 → -209 出声；帧视图是
+#     别名（pixels.data 指进视频像素面），**不许 free**（hub_video_frame 头注）。
+#   ⑷ 播放态的可见呈现 = 底部进度条（比例 (f+1)/n，accent 色，条高 = u/8 与 DTI
+#     光标同一把 u 尺）—— 不依赖彩色字形（▶⏸ 不在 LXGW 在册，§295 探针）；headless
+#     无时钟，帧号由交互腿（←/→）与应用侧 seek 推进，控件不自备定时器。
+
+fn gi_video_ensure(w: Ptr) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    when v.impl != 0:
+        return GUI_ERR_OK
+    let p: Ptr = ptr_calloc(1 as U64, 16 as U64)
+    when p == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    let nv: Widget = *(w as *Widget)
+    nv.impl = p
+    *(w as *Widget) = nv
+    return GUI_ERR_OK
+
+# 应用侧挂素材：vp 是堆 HubVideo 块（解码器 hub_calloc 交回的那一块）。挂上后
+# 帧号归零、播放态停 —— 素材换了从头播，是播放器的常识不是本层的发明。
+# vp 传 0 = 清空素材（回到合法空态），也收（门禁负路用它测「挂了又清」）。
+fn gi_video_attach(w: Ptr, vp: Ptr) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    when vp != 0 as Ptr:
+        when hub_video_ok(vp) == false:
+            return GUI_ERR_ARG
+    let rc: I32 = gi_video_ensure(w)
+    when rc != GUI_ERR_OK:
+        return rc
+    let v: Widget = *(w as *Widget)
+    ptr_write_ptr(ptr_add(v.impl, 0), vp)
+    ptr_write_i32(ptr_add(v.impl, 8), 0)
+    ptr_write_i32(ptr_add(v.impl, 12), 0)
+    return GUI_ERR_OK
+
+# 步帧（←/→ 腿共用）：dir2=1 下一帧、-1 上一帧；钳在 [0, n-1]。回值三态：
+# GUI_ERR_OK(0) = 真步了（键该吞）；1 = 无事发生（未 attach / 空素材 —— 键不吞，
+# 没有画面的件不冒充播放器）；负 = 错。到头钳住仍是「真步了」（键吞）——
+# 播放器里到头再按方向键不该把键漏给别的件（DTI 游标同一句话）。
+fn gi_video_step(w: Ptr, dir2: I32) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    when gi_video_ensure(w) != GUI_ERR_OK:
+        return GUI_ERR_NOMEM
+    let v: Widget = *(w as *Widget)
+    let vp: Ptr = ptr_read_ptr(ptr_add(v.impl, 0))
+    when vp == 0 as Ptr:
+        return 1
+    let vid: HubVideo = *(vp as *HubVideo)
+    let n: I32 = hub_video_frame_count(vid) as I32
+    when n <= 0:
+        return 1
+    let f: I32 = ptr_read_i32(ptr_add(v.impl, 8))
+    f = f + dir2
+    when f < 0:
+        f = 0
+    when f > n - 1:
+        f = n - 1
+    ptr_write_i32(ptr_add(v.impl, 8), f)
+    return GUI_ERR_OK
+
+# toggle 播放态（点击腿）：0/1 翻转。空素材也翻 —— 播放态是件的属性不是素材的，
+# 先点后挂（或挂了又清）都不丢这个数。
+fn gi_video_toggle(w: Ptr) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    when gi_video_ensure(w) != GUI_ERR_OK:
+        return GUI_ERR_NOMEM
+    let v: Widget = *(w as *Widget)
+    let pl: I32 = ptr_read_i32(ptr_add(v.impl, 12))
+    ptr_write_i32(ptr_add(v.impl, 12), 1 - pl)
+    return GUI_ERR_OK
+
+# 两个读口（门禁/应用要帧号与播放态，不暴露 impl 布局 —— impl 是私有布局，
+# 一旦有人直接读偏移，布局就永远改不动了）：
+fn gi_video_frame_of(w: Ptr) -> I32:
+    when w == 0:
+        return 0 - 1
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return 0 - 1
+    return ptr_read_i32(ptr_add(v.impl, 8))
+
+# fit 的固有高：有素材 = 帧高 + 进度条带（帧高/8 近似 u/8 —— 量具是估不是画）+
+# 上下 pad；无素材 = 一行高（空态也是一件，不是 0 高的洞：census 与 fit 布局都要
+# 正数）。本函数在 surface（impl 与素材 API 都在这层，pads 自读样式不经 interact
+# 的助手 —— 分层方向），interact 的 install 只引用。
+fn gi_video_measure(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let pads: I32 = (s.pad_t as I32) + (s.pad_b as I32)
+    let body: I32 = s.line_px as I32
+    let v: Widget = *(w as *Widget)
+    when v.impl != 0:
+        let vp: Ptr = ptr_read_ptr(ptr_add(v.impl, 0))
+        when vp != 0 as Ptr:
+            let vid: HubVideo = *(vp as *HubVideo)
+            let hgt: I32 = hub_video_height(vid) as I32
+            when hgt > 0:
+                body = hgt + hgt / 8
+    ptr_write_i32(out, body + pads)
+    return GUI_ERR_OK
+
+fn gi_video_playing_of(w: Ptr) -> I32:
+    when w == 0:
+        return 0 - 1
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return 0 - 1
+    return ptr_read_i32(ptr_add(v.impl, 12))
+
+fn gui_video_draw(w: Ptr, dst: Ptr) -> I32:
+    when widget_is(w) == 0 || dst == 0:
+        return GUI_ERR_ARG
+    when (*(w as *Widget)).kind != WIDGET_VIDEO:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return GUI_ERR_OK                 # 未 attach：合法空态（口径 ⑵）
+    let vp: Ptr = ptr_read_ptr(ptr_add(v.impl, 0))
+    when vp == 0 as Ptr:
+        return GUI_ERR_OK                 # 挂过又清空：同一条空态（口径 ⑵ 的兜底腿）
+    let sty: Ptr = gui_style_for(w)
+    when sty == 0:
+        return GUI_ERR_THEME
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let ib: GuiInner
+    let rc: I32 = gui_inner_box(w, sty, ib as Ptr)
+    when rc != GUI_ERR_OK:
+        return rc
+    let vid: HubVideo = *(vp as *HubVideo)
+    let n: I32 = hub_video_frame_count(vid) as I32
+    let f: I32 = ptr_read_i32(ptr_add(v.impl, 8))
+    when n <= 0 || f < 0 || f >= n:
+        return GUI_ERR_SURFACE            # 素材坏了/帧号越界：出声不猜
+    let img: HubImage = *(dst as *HubImage)
+    let fr: HubImage = hub_video_frame(vid, f as U32)
+    when fr.width == 0 as U32 || fr.height == 0 as U32:
+        return GUI_ERR_SURFACE
+    when (fr.width as I32) > ib.w || (fr.height as I32) > ib.h:
+        return GUI_ERR_SURFACE            # 本层不缩放（口径 ⑶）
+    let bn: I32 = hub_image_blit(img, ib.x, ib.y, fr, 0, 0, fr.width as I32, fr.height as I32)
+    when bn < 0:
+        return GUI_ERR_SURFACE
+    let u: I32 = gui_unit_px(sty, ib.h)
+    let bh: I32 = u / 8
+    when bh < 1:
+        bh = 1
+    let fillw: I32 = (ib.w * (f + 1)) / n
+    let cctx: HubCtx = hub_ctx_create()
+    gfx_set_pen(cctx, hub_color_unpack_rgba(s.accent))
+    gfx_fill_rect(img, cctx, ib.x, ib.y + ib.h - bh, ib.x + fillw, ib.y + ib.h)
+    hub_ctx_free(cctx)
+    return GUI_ERR_OK

@@ -3,8 +3,15 @@
 # 两侧对同一文件逐字节比对 token 流 (LABEL \t LINE \t LEXEME), 并核对退出码
 cd "$(dirname "$0")/.." || exit 1
 
-BSLEX="$(mktemp /tmp/bslex.XXXXXX)"
-trap 'rm -f "$BSLEX"' EXIT
+# ★WSL→Windows 互操作两约束（2026-11-08 定，§291）：产物落仓库内相对
+#   路径（`bin/bshost` 是 PE，`-o /tmp/...` 会写到宿主机 `E:\tmp\`）；
+#   `BSLEX_IN` 须登记 WSLENV 才透传给 PE 进程（不登记则驱动读不到输入、
+#   回用法退出码 2）。WSLENV 在原生 Linux（CI）无副作用。
+TMPD="$(mktemp -d tests/.gates_tmp.XXXXXX)"
+BSLEX="$TMPD/bslex"
+OUT_C="$TMPD/out.c"; OUT_BS="$TMPD/out.bs"
+trap 'rm -rf "$TMPD"' EXIT
+export WSLENV=BSLEX_IN:u
 
 if ! bin/bshost L4-domain/compiler/lexer.bs -o "$BSLEX" >/dev/null 2>&1; then
     echo "词法交叉: 构建 lexer.bs 失败"
@@ -37,14 +44,14 @@ pass=0; fail=0; total=0
 for f in "${FILES[@]}"; do
     [ -f "$f" ] || { echo "SKIP 缺失文件: $f"; continue; }
     total=$((total + 1))
-    bin/bscc "$f" --emit-tokens - >"$BSLEX.c" 2>/dev/null; rc1=$?
-    BSLEX_IN="$f" "$BSLEX" >"$BSLEX.bs" 2>/dev/null; rc2=$?
+    bin/bscc "$f" --emit-tokens - >"$OUT_C" 2>/dev/null; rc1=$?
+    BSLEX_IN="$f" "$BSLEX" >"$OUT_BS" 2>/dev/null; rc2=$?
     if [ "$rc1" -ne "$rc2" ]; then
         echo "FAIL $f (退出码 $rc1 vs $rc2)"
         fail=$((fail + 1))
-    elif ! cmp -s "$BSLEX.c" "$BSLEX.bs"; then
+    elif ! cmp -s "$OUT_C" "$OUT_BS"; then
         echo "FAIL $f (token 流不一致)"
-        diff "$BSLEX.c" "$BSLEX.bs" | head -8
+        diff "$OUT_C" "$OUT_BS" | head -8
         fail=$((fail + 1))
     else
         pass=$((pass + 1))

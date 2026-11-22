@@ -1,0 +1,1367 @@
+# ================================================================
+# @title: GuiInteract — 控件的功能补齐层（measure / hit / on_event / free 四槽）
+# @layer: L4-domain/gui
+# @category: gui
+# @description: 十二件控件的交互功能实现：固有尺寸（grow=fit 从此真量）、精确命中、
+#   语义事件（点击/选择/折叠/输入编辑/滚动）、impl 私有状态的释放。由
+#   gui_interact_install() 逐件装进 WidgetOps 四槽 —— 装完 -212/-242 那两个
+#   「桩要出声」的码从此不再出现于交互路径。
+# @related: core.bs, gui_widget.bs（写口/impl 布局）, gui_surface.bs（字体现场/正文源）,
+#   gui_layout.bs（FIT 用 measure）, gui_icon.bs, hub_text_wrap.bs
+# @ai_keywords: hub, gui, 交互, measure, hit, on_event, 输入编辑, 滚动, 折叠, 光标
+# @usage: gui_surface_install_draws() 之后调 gui_interact_install()；之后
+#   WidgetOps.measure/hit/on_event/free 四槽即为本模块实现
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L4-domain/gui/gui_layout.bs"
+import "L4-domain/gui/gui_surface.bs"
+import "L4-domain/gui/gui_icon.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+
+# ----------------------------------------------------------------
+# 一、impl 布局（widget_new 按 kind 分配；此处只读写，形状的真相在这一个表注释里）
+# ----------------------------------------------------------------
+# input_line / input_multi：[buf:Ptr @0][len:I32 @8][cap:I32 @12][cursor:I32 @16]
+#   buf==0 = 从未编辑（正文仍是树文本）；编辑第一次发生时从树文本拷入。
+# list_rows / table_view： [scroll:I32 @0][content_h:I32 @4][grab_off:I32 @8]
+#   [grabbing:I32 @12][down_y:I32 @16]（§305 拖拽三格）
+#   scroll 归交互层写；content_h 归**布局层**写（第三遍排完时，裁之前的总尺）。
+#   两格各有唯一主人，交互层只读 @4 作滚动上限（§295）。@8/@12/@16 归滚动条
+#   拖拽腿：抓点偏移（按下 y − 拇指顶，首拍定格）/ 抓取中（paint 上色与 UP 清位
+#   共用读点）/ 按下 y 快照（快照 != 当前 down_y = 新的一次按下，兜住拖出盒
+#   松手收不到 UP 的残留）。
+# collapse:                [expanded:I32 @0]（默认 1）
+const IM_BUF = 0
+const IM_LEN = 8
+const IM_CAP = 12
+const IM_CURSOR = 16
+const IM_GRAB_OFF = 8
+const IM_GRABBING = 12
+const IM_DOWNY = 16
+
+fn im_buf(w: Ptr) -> Ptr:
+    when w == 0:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add((*(w as *Widget)).impl, IM_BUF))
+
+fn im_len(w: Ptr) -> I32:
+    return ptr_read_i32(ptr_add((*(w as *Widget)).impl, IM_LEN))
+
+fn im_cursor(w: Ptr) -> I32:
+    return ptr_read_i32(ptr_add((*(w as *Widget)).impl, IM_CURSOR))
+
+fn im_scroll(w: Ptr) -> I32:
+    return ptr_read_i32((*(w as *Widget)).impl)
+
+fn im_expanded(w: Ptr) -> I32:
+    return ptr_read_i32((*(w as *Widget)).impl)
+
+# ----------------------------------------------------------------
+# 二、measure：固有尺寸（grow=fit 的唯一供给方）
+# ----------------------------------------------------------------
+# 口径：给可用宽（交叉轴），回**主轴**固有尺寸。字面走 gui_surface 的本帧现场
+# （G_GUI_FONT 那一个读点 —— measure 与 draw 必须同一把尺，两处各取一次就是两边漂）。
+# 无字面/无样式回 line_px 一行 —— 「量不出」不是 -212：measure 槽现在是真实现，
+# 真实现的责任是**给一个诚实的数**（0 高的盒子比报错更难查）。
+
+fn gi_line_px(sty: Ptr) -> I32:
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let lp: I32 = s.line_px as I32
+    when lp <= 0:
+        return 16
+    return lp
+
+fn gi_pads_v(sty: Ptr) -> I32:
+    let s: GuiStyle = *(sty as *GuiStyle)
+    return (s.pad_t + s.pad_b) as I32
+
+# 叶子的通用单行/多行量高（label 按换行数，button/input_line/progress 一行，
+# input_multi 按 rows）
+fn gi_measure_wrap(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    let lines: I32 = 1
+    when avail_w != 0:
+        let aw: I32 = ptr_read_i32(avail_w) - gi_pads_h(sty)
+        when aw > 0:
+            let fp: Ptr = gui_surface_frame_font()
+            let src: Ptr = gui_input_src(w)
+            when fp != 0 && src != 0:
+                let fnt: HubFont = *(fp as *HubFont)
+                let wc: I32 = hub_text_wrap_count(fnt, src, aw)
+                # 断行器回的是行数，但**负值是错误码**（-251 缺字形/-253 满载/-254 入参）：
+                # 拿错误码当行数乘出去就是负固有高，下一道 lay_spec_ok 的 basis<0 必炸
+                #（实测：首帧 fit 的 CJK 在烘字前量宽 → -251 → basis=-5520 → solve -207）。
+                # 量不出按一行 —— 本模块口径：给一个诚实的数，不出声装量出来了。
+                when wc > 0:
+                    lines = wc
+    let h: I32 = lines * gi_line_px(sty) + gi_pads_v(sty)
+    ptr_write_i32(out, h)
+    return GUI_ERR_OK
+
+fn gi_measure_one(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    ptr_write_i32(out, gi_line_px(sty) + gi_pads_v(sty))
+    return GUI_ERR_OK
+
+fn gi_measure_rows(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let rows: I32 = s.rows as I32
+    when rows <= 0:
+        rows = 1
+    ptr_write_i32(out, rows * gi_line_px(sty) + gi_pads_v(sty))
+    return GUI_ERR_OK
+
+# 选择组：一选项一行（文档序孩子数；隐藏的不占位 —— 折叠语义同理见 collapse）
+fn gi_measure_group(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    let n: I32 = gui_visible_children(w)
+    when n <= 0:
+        n = 1
+    ptr_write_i32(out, n * gi_line_px(sty) + gi_pads_v(sty))
+    return GUI_ERR_OK
+
+# 容器：孩子的固有尺寸之和（递归走各自的 measure 槽 —— 通用代数在 gui_layout，
+# 这里的递归只是「把孩子的固有高加起来」这一件事；水平方向 avail 传给孩子）。
+# collapse 折叠时只有标题一行。
+fn gi_measure_children(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    let total: I32 = gi_pads_v(sty)
+    let aw: I32 = 32768
+    when avail_w != 0:
+        aw = ptr_read_i32(avail_w)
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            break
+        when (*(child as *Widget)).visible != 0 as U8:
+            let ops: Ptr = widget_ops_row_for(child)
+            let cell: Ptr = ptr_calloc(4, 1)
+            when ops != 0 && cell != 0:
+                let row: WidgetOps = *(ops as *WidgetOps)
+                let rc: I32 = row.measure(child, avail_w, cell)
+                when rc >= 0:
+                    total = total + ptr_read_i32(cell)
+            when cell != 0:
+                ptr_free(cell)
+        child = (*(child as *Widget)).next
+    ptr_write_i32(out, total)
+    return GUI_ERR_OK
+
+fn gi_measure_collapse(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    when im_expanded(w) == 0:
+        ptr_write_i32(out, gi_line_px(sty) + gi_pads_v(sty))
+        return GUI_ERR_OK
+    return gi_measure_children(w, avail_w, out)
+
+# image：图标矩形的高（每次现查 —— 热换素材尺寸跟着变，这就是「门牌不盖章」）
+fn gi_measure_image(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let h: I32 = gi_line_px(sty)
+    when s.icon != 0:
+        let store: Ptr = gui_icon_current()
+        when store != 0:
+            let rect: Ptr = ptr_calloc(4, 16 as U64)
+            when rect != 0:
+                let rc: I32 = gui_icon_rect_code(store, s.icon, rect)
+                when rc == GUI_ERR_OK:
+                    h = ptr_read_i32(ptr_add(rect, 12))    # 高在 @12（x/y/w/h 四格）
+                ptr_free(rect)
+    ptr_write_i32(out, h + gi_pads_v(sty))
+    return GUI_ERR_OK
+
+fn gi_pads_h(sty: Ptr) -> I32:
+    let s: GuiStyle = *(sty as *GuiStyle)
+    return (s.pad_l + s.pad_r) as I32
+
+fn gui_visible_children(w: Ptr) -> I32:
+    let n: I32 = 0
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            break
+        when (*(child as *Widget)).visible != 0 as U8:
+            n = n + 1
+        child = (*(child as *Widget)).next
+    return n
+
+# ----------------------------------------------------------------
+# 三、hit：精确命中（默认盒内判定已够；这里只加「语义带」判定的那几件）
+# ----------------------------------------------------------------
+# collapse：只有标题带可点（子区是孩子的地盘）—— 折叠控件的身体不该整块都可点，
+# 否则点孩子的同时会把父折叠掉（hit_deep 先子后父，子没命中才落到父 —— 标题带
+# 就是「子没命中的那一片」的精确形状）。
+fn gi_hit_collapse(w: Ptr, x: I32, y: I32) -> I32:
+    when w == 0:
+        return 0
+    let sty: Ptr = gui_style_for(w)
+    let v: Widget = *(w as *Widget)
+    let top: I32 = v.box_y + gi_pads_v(sty)
+    when y < v.box_y || y >= top + gi_line_px(sty) || x < v.box_x || x >= v.box_x + v.box_w:
+        return 0
+    return 1
+
+# input_line：整个盒可点（点击聚焦并把光标放到点击处）—— 用默认盒判定即可，
+# 但列在这里是为了「可聚焦件必有点击语义」这条纪律可检索。
+fn gi_hit_input(w: Ptr, x: I32, y: I32) -> I32:
+    when w == 0:
+        return 0
+    let v: Widget = *(w as *Widget)
+    when x < v.box_x || x >= v.box_x + v.box_w || y < v.box_y || y >= v.box_y + v.box_h:
+        return 0
+    return 1
+
+# ----------------------------------------------------------------
+# 四、on_event：语义事件（0=没吞 / 1=吞了 / 2=吞了且结构变了要重排 / 负=错）
+# ----------------------------------------------------------------
+
+# 通用「点击即吞」：button 的按压语义在 draw 层不另设状态（按压是毫秒级视觉，
+# 不是 A2UI 事件语义的一部分 —— 语义事件是 click，帧里 x 表绑定谁就是谁）
+# §302：聚焦件的 Enter/Space 也是「点」—— 吞掉让装配层走 click 落点（gui_app 的
+# DEV_KEY 分支只对 button×13/32 调 handler）；鼠标两腿不变。
+fn gi_event_button(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind == DEV_DOWN:
+        return 1
+    when e.kind == DEV_UP:
+        return 1
+    when e.kind == DEV_KEY:
+        # 只认 KEYDOWN 那只（reserved=0）：DefWindowProc 跟出来的 WM_CHAR 会再送一只
+        # 同键码的（reserved=1）—— 两只都吞就是路由计数翻倍（Tab 那条腿同一教训）。
+        when e.reserved == 0 as U8 && (e.key == 13 || e.key == 32):
+            return 1
+        return 0
+    return 0
+
+# 单选：点击 → 选项序号。序号不拿 line_px 算术假装等高 —— 选项行高是布局给的
+#（各带各的 basis），按**子盒**判落点（第几个可见孩子的盒含这个 y）；序号本身
+# 跟文档序（隐藏项占号），与绘制侧的标记序号同一条口径。吞掉并改 value；结构不变。
+fn gi_opt_index_at(w: Ptr, y: I32) -> I32:
+    let i: I32 = 0
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            return 0 - 1
+        when (*(child as *Widget)).visible != 0 as U8:
+            let cv: Widget = *(child as *Widget)
+            when y >= cv.box_y && y < cv.box_y + cv.box_h:
+                return i
+        i = i + 1
+        child = (*(child as *Widget)).next
+    return 0 - 1
+
+# 单选：鼠标点击选项行 → 选中序号；键盘 ←/↑/→/↓ 快选（§302）。
+#   快选与 select 的 ↑/↓ 同一族（radio_group 这轮进了 Tab 环）；端点钳位不回绕
+#   （与 select 同一口径）；没改值也吞 —— 焦点在这件上，别的事件腿不该替它消费。
+#   点击时序号按 gi_opt_index_at（可见孩子的子盒），快选按文档序总数（和 value 同纲）。
+fn gi_event_radio(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind == DEV_UP:
+        let idx: I32 = gi_opt_index_at(w, e.y)
+        when idx < 0:
+            return 0
+        let nv: Widget = *(w as *Widget)
+        nv.value = idx as I64
+        *(w as *Widget) = nv
+        return 1
+    when e.kind == DEV_KEY:
+        when e.key == 37 || e.key == 38:
+            let v2: Widget = *(w as *Widget)
+            when v2.value > 0 as I64:
+                let nv2: Widget = *(w as *Widget)
+                nv2.value = v2.value - 1
+                *(w as *Widget) = nv2
+            return 1
+        when e.key == 39 || e.key == 40:
+            # 文档序选项数（与 value 同纲；不引后文的 gi_select_options —— 同文件先定义后用）
+            let n: I32 = 0
+            let cn: Ptr = (*(w as *Widget)).first_child
+            loop:
+                when cn == 0:
+                    break
+                n = n + 1
+                cn = (*(cn as *Widget)).next
+            let v3: Widget = *(w as *Widget)
+            when v3.value + 1 < n as I64:
+                let nv3: Widget = *(w as *Widget)
+                nv3.value = v3.value + 1
+                *(w as *Widget) = nv3
+            return 1
+        return 0
+    return 0
+
+# 多选：点击 → 翻那一位（1<<idx 异或）。序号与单选同一把尺（gi_opt_index_at）。
+# 同 64 位边界：第 65 项的位取不到（-217 由帧侧判过，这里再判一次是同一口径的运行期兜底）。
+fn gi_event_check(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_UP:
+        return 0
+    let idx: I32 = gi_opt_index_at(w, e.y)
+    when idx < 0:
+        return 0
+    when idx >= 64:
+        return GUI_ERR_OPTION
+    let v: Widget = *(w as *Widget)
+    let sel: I64 = v.value ^ (1 << idx) as I64
+    let nv: Widget = *(w as *Widget)
+    nv.value = sel
+    *(w as *Widget) = nv
+    return 1
+
+# 折叠：标题带点击 → 翻展开位。回 2（结构变了：孩子的固有高变了 —— 调用方重排）。
+fn gi_event_collapse(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_UP:
+        return 0
+    when gi_hit_collapse(w, e.x, e.y) == 0:
+        return 0
+    let v: Widget = *(w as *Widget)
+    ptr_write_i32(v.impl, (im_expanded(w) == 0) as I32)
+    return 2
+
+# 输入编辑：KEY_CHAR 插入 / KEY_DOWN 编辑键（光标移动、退格、删除）。
+# 子字段 reserved@3：1 = 输入字符（Win32 KEY_CHAR），0 = 设备键码（KEY_DOWN）。
+# VK：8=Backspace 37=Left 39=Right 35=End 36=Home 46=Delete（A2UI 键集是 Win32 VK 的子集）。
+fn gi_event_input(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_KEY:
+        return 0
+    let v: Widget = *(w as *Widget)
+    when e.reserved == 1 as U8:
+        when gi_input_ensure(w) != GUI_ERR_OK:
+            return GUI_ERR_NOMEM
+        when gi_input_insert(w, e.key) == GUI_ERR_OK:
+            return 1
+        return 0
+    when e.key == 8:
+        when gi_input_ensure(w) == GUI_ERR_OK:
+            when gi_input_backspace(w) == GUI_ERR_OK:
+                return 1
+        return 0
+    when e.key == 46:
+        when gi_input_ensure(w) == GUI_ERR_OK:
+            when gi_input_delete(w) == GUI_ERR_OK:
+                return 1
+        return 0
+    when e.key == 37:
+        gi_cursor_move(w, -1)
+        return 1
+    when e.key == 39:
+        gi_cursor_move(w, 1)
+        return 1
+    when e.key == 36:
+        when v.impl != 0:
+            ptr_write_i32(ptr_add(v.impl, IM_CURSOR), 0)
+        return 1
+    when e.key == 35:
+        when v.impl != 0:
+            ptr_write_i32(ptr_add(v.impl, IM_CURSOR), im_len(w))
+        return 1
+    return 0
+
+# 列表行高：第一个可见且有盒的孩子的盒高（布局已跑过才有）；没布局就 0。
+# 滚动步长按它算 —— 拿 line_px 假装行高会在 basis 与 line_px 不同尺时错位
+#（与选项序号同一个教训，§294 缺陷⑤）。
+fn gi_row_h(w: Ptr) -> I32:
+    let child: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when child == 0:
+            return 0
+        let cv: Widget = *(child as *Widget)
+        when cv.visible != 0 as U8 && cv.box_h > 0:
+            return cv.box_h
+        child = cv.next
+    return 0
+
+# 滚动：list_rows / table_view 通用，三条腿 ——
+#   WHEEL：每档 3 行（Win32 WHEEL_DELTA=120 一档），下滚为正（delta<0 是向下的那一档
+#     —— C 侧 key 存的就是原始 delta）。滚动量 = 3 × 行高，钳到 [0, 内容高-盒高] 后
+#     **对齐整行**：露半行就是字顶错位，行对齐是列表滚动的常识（§295）。
+#   UP（§305 轨道交互）：指针在滚动条带内 —— 滑块上方/下方 = 跳页 ± 一屏（钳位 +
+#     对齐整行；网页/Win32 同一口径：点轨道就是翻页）；点在滑块上 = 纯点一下没拖，
+#     无动作；抓取中松手只清抓取位不跳页（拖过头松在轨道上不许误触翻页）。
+#     带外不吞（冒泡，正文点击无语义也无伤害）。
+#   MOTION（§305 拇指拖拽；装配层拖动腿只在 pressed 时派发）：抓取中（@12==1 且
+#     按下快照同一次按下）**无条件跟随** —— 拖出带内仍跟（抓了就拖到底，与网页一致；
+#     拖出盒则命中别件、这条腿收不到，与 slider 无捕获的口径相同）；非抓取时指针
+#     进带 = 抓取开始：首拍只定格抓点偏移（down_y − 拇指顶，滑块不动 —— 相对跟随
+#     无跳变），后续拍拇指顶跟指针（**连续量，不整行对齐** —— 滚轮腿的对齐纪律是
+#     「露半行像画坏」，拖拽跟手露半行是网页常态，不外溢）。带外不吞。
+# 几何与绘制同一把尺（gui_scrollbar_geom）：命中带、拖拽映射、paint 三处复算两套
+# 迟早各漂各的 —— 算法只有一份。
+# §305 补 KEY 腿：列表标 focusable —— 焦点在列表上时 PgUp/PgDn 屏滚（与 UP 跳页
+# 同一把钳同一把尺）、↑/↓ 单行滚（与滚轮同尺的键等价）。第 33/34/38/40 =
+# Win32 VK_PRIOR/VK_NEXT/VK_UP/VK_DOWN。
+fn gi_event_scroll(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    let sty: Ptr = gui_style_for(w)
+    let v: Widget = *(w as *Widget)
+    when e.kind != DEV_WHEEL && e.kind != DEV_UP && e.kind != DEV_MOTION && e.kind != DEV_KEY:
+        return 0
+    when v.impl == 0 as Ptr:
+        return 0
+    when e.kind == DEV_KEY:
+        let ibk: GuiInner
+        when gui_inner_box(w, sty, ibk as Ptr) != GUI_ERR_OK:
+            return 0
+        let contentk: I32 = lay_content_h_of(w)
+        let mxk: I32 = contentk - ibk.h
+        when mxk < 0:
+            mxk = 0
+        let rhk: I32 = gi_row_h(w)
+        when rhk <= 0:
+            rhk = gi_line_px(sty)
+        let d: I32 = 0
+        when e.key == 33:
+            d = 0 - ibk.h
+        when e.key == 34:
+            d = ibk.h
+        when e.key == 38:
+            d = 0 - rhk
+        when e.key == 40:
+            d = rhk
+        when d == 0:
+            return 0
+        let sck: I32 = im_scroll(w) + d
+        when sck < 0:
+            sck = 0
+        when sck > mxk:
+            sck = mxk
+        when rhk > 0:
+            sck = (sck / rhk) * rhk
+        ptr_write_i32(v.impl, sck)
+        return 1
+    when e.kind == DEV_WHEEL:
+        let steps: I32 = (0 - e.wheel) / 120
+        let rh: I32 = gi_row_h(w)
+        when rh <= 0:
+            rh = gi_line_px(sty)
+        let sc: I32 = im_scroll(w) + steps * 3 * rh
+        when sc < 0:
+            sc = 0
+        # 上限：内容高 - 可绘区高（§305 统一口径 —— 原用盒高，比可绘区小一圈 pads，
+        # 滚轮滚到底滑块到不了底：两把尺在本轮抽 geom 时对齐）。内容高来自布局层
+        # （「滚出一片空白」不许发生）；没有布局过就钳到盒高 —— 不滚比滚过界好。
+        let content: I32 = lay_content_h_of(w)
+        let maxsc: I32 = content - v.box_h
+        let ibw: GuiInner
+        when gui_inner_box(w, sty, ibw as Ptr) == GUI_ERR_OK:
+            when content > ibw.h:
+                maxsc = content - ibw.h
+        when maxsc < 0:
+            maxsc = 0
+        when sc > maxsc:
+            sc = maxsc
+        when rh > 0:
+            sc = (sc / rh) * rh
+        ptr_write_i32(v.impl, sc)
+        return 1
+    # —— UP / MOTION 两腿的公共前提：可绘区 + 滚动条几何（同一把尺）——
+    let ib: GuiInner
+    let irc: I32 = gui_inner_box(w, sty, ib as Ptr)
+    when irc != GUI_ERR_OK:
+        return 0
+    let gcell: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    when gcell == 0 as Ptr:
+        return 0
+    gui_scrollbar_geom(w, sty, ib.x, ib.y, ib.w, ib.h, gcell)
+    let vis: I32 = ptr_read_i32(ptr_add(gcell, 16))
+    let bw: I32 = ptr_read_i32(gcell)
+    let bh: I32 = ptr_read_i32(ptr_add(gcell, 4))
+    let by: I32 = ptr_read_i32(ptr_add(gcell, 8))
+    let maxsc: I32 = ptr_read_i32(ptr_add(gcell, 12))
+    when e.kind == DEV_UP:
+        # 抬手即不抓：先清抓取位，抓取过的这次 UP 不判跳页（拖过头松在轨道上
+        # 不许误触翻页 —— 「松手在滑块上」与「抓取过」两道闸，后者是总闸）
+        let was_grab: I32 = ptr_read_i32(ptr_add(v.impl, IM_GRABBING))
+        ptr_write_i32(ptr_add(v.impl, IM_GRABBING), 0)
+        let act: I32 = 0
+        when vis != 0 && bw > 0 && was_grab == 0:
+            when e.x >= ib.x + ib.w - bw && e.x <= ib.x + ib.w - 1 && e.y >= ib.y && e.y <= ib.y + ib.h - 1:
+                when e.y < by:
+                    act = 1
+                else:
+                    when e.y >= by + bh:
+                        act = 1
+                when act != 0:
+                    # 跳页 ± 一屏，钳位 + 对齐整行（与滚轮腿同一把钳、同一把尺）
+                    let rh2: I32 = gi_row_h(w)
+                    when rh2 <= 0:
+                        rh2 = gi_line_px(sty)
+                    let sc2: I32 = im_scroll(w) - ib.h
+                    when e.y >= by + bh:
+                        sc2 = im_scroll(w) + ib.h
+                    when sc2 < 0:
+                        sc2 = 0
+                    when sc2 > maxsc:
+                        sc2 = maxsc
+                    when rh2 > 0:
+                        sc2 = (sc2 / rh2) * rh2
+                    ptr_write_i32(v.impl, sc2)
+        ptr_free(gcell)
+        return act
+    # —— DEV_MOTION：拇指拖拽 ——
+    let act2: I32 = 0
+    let grabbing: I32 = ptr_read_i32(ptr_add(v.impl, IM_GRABBING))
+    let dysnap: I32 = ptr_read_i32(ptr_add(v.impl, IM_DOWNY))
+    when grabbing != 0 && dysnap == widget_down_y():
+        # 抓取中：无条件跟随（拖出带内仍跟；y 钳位由映射端完成）
+        let go: I32 = ptr_read_i32(ptr_add(v.impl, IM_GRAB_OFF))
+        let ny: I32 = e.y - go
+        let rel: I32 = ny - ib.y
+        when bh > 0 && maxsc > 0 && ib.h > bh:
+            let sc3: I32 = (rel * maxsc) / (ib.h - bh)
+            when sc3 < 0:
+                sc3 = 0
+            when sc3 > maxsc:
+                sc3 = maxsc
+            ptr_write_i32(v.impl, sc3)
+        act2 = 1
+    else:
+        when vis != 0 && bw > 0 && e.x >= ib.x + ib.w - bw && e.y >= ib.y && e.y <= ib.y + ib.h - 1:
+            # 抓取开始：首拍只定格抓点偏移（down_y − 当前拇指顶），滑块不动 ——
+            # 相对跟随无跳变；快照记下这次的按下 y
+            ptr_write_i32(ptr_add(v.impl, IM_GRAB_OFF), widget_down_y() - by)
+            ptr_write_i32(ptr_add(v.impl, IM_GRABBING), 1)
+            ptr_write_i32(ptr_add(v.impl, IM_DOWNY), widget_down_y())
+            act2 = 1
+    ptr_free(gcell)
+    return act2
+
+# ----------------------------------------------------------------
+# 四之一、agent 三件（§300）：select / slider / switch
+# ----------------------------------------------------------------
+# 这三件是「agent 拼表单」缺的那一角：下拉（互斥选择）、滑杆（连续量）、开关（布尔）。
+# 共同的口径：**值只有一个产地**（Widget.value），impl 里只放「打开/展开」这一格
+# 视图状态；键盘与鼠标走同一条 on_event —— 键盘完不了整的输入件不算齐备。
+
+# select 的展开位（impl@0，I32；同 im_expanded 的读法）
+fn gi_select_open(w: Ptr) -> I32:
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return 0
+    return ptr_read_i32(v.impl)
+
+# 开合的唯一写口：**开合与孩子可见性一起翻**。收起 = 选项行整排不可见（布局照旧给盒、
+# 绘制与命中跳过），展开 = 可见。回 2（结构变了要重排）由调用方定。
+fn gi_select_set_open(w: Ptr, open: I32) -> Void:
+    let v: Widget = *(w as *Widget)
+    when v.impl != 0:
+        ptr_write_i32(v.impl, open)
+    let c: Ptr = v.first_child
+    loop:
+        when c == 0:
+            break
+        let cv: Widget = *(c as *Widget)
+        cv.visible = open as U8
+        *(c as *Widget) = cv
+        c = cv.next
+    return
+
+# 选项数按**文档序全数**（隐藏的占号，与选择组标记序号同一条口径 —— 收起状态下
+# 孩子都不可见，按可见数算就是 0，键盘就废了）
+fn gi_select_options(w: Ptr) -> I32:
+    let n: I32 = 0
+    let c: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when c == 0:
+            break
+        n = n + 1
+        c = (*(c as *Widget)).next
+    return n
+
+# fit 固有高：头部一行（line_px）+ 展开时选项行总和（孩子各自 measure）。收起只回头部。
+fn gi_measure_select(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    let sty: Ptr = gui_style_for(w)
+    let h: I32 = gi_line_px(sty) + gi_pads_v(sty)
+    when gi_select_open(w) != 0:
+        let cell: Ptr = ptr_calloc(4, 1)
+        when cell != 0:
+            let c: Ptr = (*(w as *Widget)).first_child
+            loop:
+                when c == 0:
+                    break
+                when (*(c as *Widget)).visible != 0 as U8:
+                    let ops: Ptr = widget_ops_row_for(c)
+                    when ops != 0:
+                        let row: WidgetOps = *(ops as *WidgetOps)
+                        let rc: I32 = row.measure(c, avail_w, cell)
+                        when rc >= 0:
+                            h = h + ptr_read_i32(cell)
+                c = (*(c as *Widget)).next
+            ptr_free(cell)
+    ptr_write_i32(out, h)
+    return GUI_ERR_OK
+
+# select 的 on_event：
+#   UP：头部带 → 开合（回 2）；展开时点在某个选项行的盒里 → 选中并收起（回 2）。
+#   KEY：Enter/Space/↓ 开；↑/↓ 移动选中（收起时也移动 = 无展开快选）；Enter/Space 提交收起；
+#        Esc 收起不改值。全部经 gi_select_set_open 唯一写口。
+fn gi_event_select(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind == DEV_UP:
+        let v: Widget = *(w as *Widget)
+        let sty: Ptr = gui_style_for(w)
+        let hdr_end: I32 = v.box_y + gi_pads_v(sty) + gi_line_px(sty)
+        when e.y < hdr_end:
+            when gi_select_open(w) != 0:
+                gi_select_set_open(w, 0)
+            else:
+                gi_select_set_open(w, 1)
+            return 2
+        when gi_select_open(w) != 0:
+            let idx: I32 = gi_opt_index_at(w, e.y)
+            when idx >= 0:
+                let nv: Widget = *(w as *Widget)
+                nv.value = idx as I64
+                *(w as *Widget) = nv
+                gi_select_set_open(w, 0)
+                return 2
+        return 0
+    when e.kind == DEV_KEY:
+        let n: I32 = gi_select_options(w)
+        let v: Widget = *(w as *Widget)
+        # 开合键：Enter/Space/↓；Esc 永远收起
+        when e.key == 27:
+            when gi_select_open(w) != 0:
+                gi_select_set_open(w, 0)
+                return 2
+            return 0
+        when e.key == 13 || e.key == 32 || e.key == 40:
+            when gi_select_open(w) == 0:
+                gi_select_set_open(w, 1)
+                return 2
+            when e.key == 40:
+                when v.value + 1 < n as I64:
+                    let nv: Widget = *(w as *Widget)
+                    nv.value = v.value + 1
+                    *(w as *Widget) = nv
+                    return 1
+                return 1
+            gi_select_set_open(w, 0)
+            return 2
+        when e.key == 38:
+            when v.value > 0 as I64:
+                let nv: Widget = *(w as *Widget)
+                nv.value = v.value - 1
+                *(w as *Widget) = nv
+            return 1
+        return 0
+    return 0
+
+# slider 的值：x → 0..100（与 progress 同一把甜：钳到端点）。轨道是可绘区那一条，
+# pad 收掉之后才算比例 —— 「按在 pad 上」也算在轨道里，端点两端各留一格甜。
+fn gi_slider_set(w: Ptr, x: I32) -> Void:
+    let v: Widget = *(w as *Widget)
+    let sty: Ptr = gui_style_for(w)
+    let s: GuiStyle = *(sty as *GuiStyle)
+    let iw: I32 = v.box_w - (s.pad_l as I32) - (s.pad_r as I32)
+    when iw <= 0:
+        return
+    let px: I32 = x - v.box_x - (s.pad_l as I32)
+    when px < 0:
+        px = 0
+    when px > iw:
+        px = iw
+    let nv: Widget = *(w as *Widget)
+    nv.value = (px * 100 / iw) as I64
+    *(w as *Widget) = nv
+    return
+
+# slider：DOWN/UP 都取值（点击即跳到那一点）、按住拖动（MOTION + pressed，§300 的键位
+# 掩码那条腿）跟随、键盘 ←/→ ±1、Home/End 到端点。焦点件才收得到键 —— slider 在
+# widget_new 就标了 focusable。UP 也取值的原因：DOWN 不进路由腿（装配层只记按下），
+# 纯点击（按下不动直接抬）只有 UP 那一格能取到 x —— 少它就是「点滑杆没反应」。
+fn gi_event_slider(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind == DEV_DOWN:
+        gi_slider_set(w, e.x)
+        return 1
+    when e.kind == DEV_UP:
+        gi_slider_set(w, e.x)
+        return 1
+    when e.kind == DEV_MOTION:
+        when e.pressed != 0 as U8:
+            gi_slider_set(w, e.x)
+            return 1
+        return 0
+    when e.kind == DEV_KEY:
+        let v: Widget = *(w as *Widget)
+        when e.key == 37:
+            when v.value > 0 as I64:
+                let nv: Widget = *(w as *Widget)
+                nv.value = v.value - 1
+                *(w as *Widget) = nv
+            return 1
+        when e.key == 39:
+            when v.value < 100 as I64:
+                let nv: Widget = *(w as *Widget)
+                nv.value = v.value + 1
+                *(w as *Widget) = nv
+            return 1
+        when e.key == 36:
+            let nv: Widget = *(w as *Widget)
+            nv.value = 0 as I64
+            *(w as *Widget) = nv
+            return 1
+        when e.key == 35:
+            let nv: Widget = *(w as *Widget)
+            nv.value = 100 as I64
+            *(w as *Widget) = nv
+            return 1
+        return 0
+    return 0
+
+# switch：点击翻转（0↔1，把「任何非零」归一成 1 —— value 是布尔载荷不是位图）；
+# 空格/Enter 同一条腿。
+fn gi_event_switch(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_UP && e.kind != DEV_KEY:
+        return 0
+    when e.kind == DEV_KEY:
+        when e.key != 32 && e.key != 13:
+            return 0
+    let v: Widget = *(w as *Widget)
+    let nv: Widget = *(w as *Widget)
+    when v.value == 0 as I64:
+        nv.value = 1 as I64
+    else:
+        nv.value = 0 as I64
+    *(w as *Widget) = nv
+    return 1
+
+# checkbox（§301，A2UI CheckBox）：单件布尔勾选 —— 点击或空格翻转，与 switch 同一条腿、
+# 同一个闸门（enabled==0 已由 widget_ops_hit 拒收，这里不再判）。value 就是 0/1 载荷。
+fn gi_event_checkbox(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_UP && e.kind != DEV_KEY:
+        return 0
+    when e.kind == DEV_KEY:
+        when e.key != 32 && e.key != 13:
+            return 0
+    let v: Widget = *(w as *Widget)
+    let nv: Widget = *(w as *Widget)
+    when v.value == 0 as I64:
+        nv.value = 1 as I64
+    else:
+        nv.value = 0 as I64
+    *(w as *Widget) = nv
+    return 1
+
+# ----------------------------------------------------------------
+# 四之二、modal（§306）：开合唯一写口 + measure + on_event
+# ----------------------------------------------------------------
+# 开合与孩子可见性一起翻（select 同款）：closed = 选项行整排不可见（布局照旧给盒、
+# 绘制与命中跳过）。measure：closed 回 0（零盒零占位），open 回孩子们固有高总和
+# + pads_v —— grow=fit 的卡片尺寸从这条腿来（布局照 fit 消费、居中于父内容区）。
+# on_event：UP —— 点在**卡片盒内**（含空白）不关（children 的事件各自吞，冒到
+# 这里的是卡片空白 = 无语义）；点在**盒外（遮罩）**关（hit 拦截把遮罩命中归
+# modal，UP 的 e 不在盒内 = 点的是遮罩）。KEY 的 Esc 在装配层 route 拦截（浮层
+# 语义优先于焦点件，见 gui_app 的 KEY 分支）。
+fn gi_modal_set_open(w: Ptr, open: I32) -> Void:
+    let v: Widget = *(w as *Widget)
+    let nv: Widget = *(w as *Widget)
+    nv.value = open as I64
+    *(w as *Widget) = nv
+    let c: Ptr = nv.first_child
+    loop:
+        when c == 0:
+            break
+        let cv: Widget = *(c as *Widget)
+        cv.visible = open as U8
+        *(c as *Widget) = cv
+        c = cv.next
+    return
+
+fn gi_modal_open_v(w: Ptr) -> I32:
+    when w == 0:
+        return 0
+    let v: Widget = *(w as *Widget)
+    when v.value != 0 as I64:
+        return 1
+    return 0
+
+fn gi_measure_modal(w: Ptr, avail_w: Ptr, out: Ptr) -> I32:
+    when w == 0 || out == 0:
+        return GUI_ERR_ARG
+    when gi_modal_open_v(w) == 0:
+        ptr_write_i32(out, 0)
+        return GUI_ERR_OK
+    let sty: Ptr = gui_style_for(w)
+    let h: I32 = gi_pads_v(sty)
+    let cell: Ptr = ptr_calloc(4, 1)
+    when cell == 0:
+        return GUI_ERR_NOMEM
+    let c: Ptr = (*(w as *Widget)).first_child
+    loop:
+        when c == 0:
+            break
+        when (*(c as *Widget)).visible != 0 as U8:
+            let ops: Ptr = widget_ops_row_for(c)
+            when ops != 0:
+                let row: WidgetOps = *(ops as *WidgetOps)
+                let rc: I32 = row.measure(c, avail_w, cell)
+                when rc >= 0:
+                    h = h + ptr_read_i32(cell)
+        c = (*(c as *Widget)).next
+    ptr_free(cell)
+    ptr_write_i32(out, h)
+    return GUI_ERR_OK
+
+fn gi_event_modal(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_UP:
+        return 0
+    let v: Widget = *(w as *Widget)
+    let inside: I32 = 0
+    when e.x >= v.box_x && e.x <= v.box_x + v.box_w - 1 && e.y >= v.box_y && e.y <= v.box_y + v.box_h - 1:
+        inside = 1
+    when inside != 0:
+        return 0                                  # 卡片内空白：无语义，不关不吞
+    gi_modal_set_open(w, 0)                       # 遮罩：点到了就关（回 2 = children 可见性变了要重排）
+    return 2
+
+# 全局收拢：DEV_DOWN 落在某个打开的 select 之外时，把它收起（点空白关下拉的常识）。
+# `keep` = 这次命中的件（或它所在 select 的祖先）：点在自己身上不收，否则「点选项」
+# 会在 DOWN 那一刻把整排收走、UP 就什么也点不到了。回收掉的数量（>0 = 要重排）。
+fn gi_select_close_all(root: Ptr, keep: Ptr) -> I32:
+    when root == 0:
+        return 0
+    let n: I32 = 0
+    # 命中件向上找所属 select：点在它身上（头部或选项行）就不收它 —— 否则 DOWN 那一刻
+    # 整排收走、UP 什么也点不到。keep 本身也要跳（keep 可能就在 keep_sel 子树里）。
+    let keep_sel: Ptr = 0 as Ptr
+    let cur: Ptr = keep
+    loop:
+        when cur == 0:
+            break
+        when (*(cur as *Widget)).kind == WIDGET_SELECT:
+            keep_sel = cur
+            break
+        cur = (*(cur as *Widget)).parent
+    let stack: Ptr = ptr_calloc(256 as U64, 8 as U64)
+    when stack == 0:
+        return 0
+    let top: I32 = 0
+    ptr_write_ptr(stack, root)
+    top = 1
+    loop:
+        when top <= 0:
+            break
+        top = top - 1
+        let w: Ptr = ptr_read_ptr(ptr_add(stack, top * 8))
+        let skip: I32 = 0
+        when w == keep:
+            skip = 1
+        when w == keep_sel:
+            skip = 1
+        when skip == 0 && (*(w as *Widget)).kind == WIDGET_SELECT:
+            when gi_select_open(w) != 0:
+                gi_select_set_open(w, 0)
+                n = n + 1
+        let c: Ptr = (*(w as *Widget)).first_child
+        loop:
+            when c == 0:
+                break
+            when top < 256:
+                ptr_write_ptr(ptr_add(stack, top * 8), c)
+                top = top + 1
+            c = (*(c as *Widget)).next
+    ptr_free(stack)
+    return n
+
+# ----------------------------------------------------------------
+# 五、输入编辑的缓冲管理（impl.buf 的三个不变式：零结尾、cursor ∈ [0, len]、len ≤ cap）
+# ----------------------------------------------------------------
+
+# 第一次编辑：把树文本拷进自己的缓冲（buf 从 0 变非 0 那一刻起，正文源换了主人）
+fn gi_input_ensure(w: Ptr) -> I32:
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return GUI_ERR_ARG
+    when im_buf(w) != 0:
+        return GUI_ERR_OK
+    let n: I32 = 0
+    when v.text != 0:
+        n = hub_strlen(v.text)
+    let cap: I32 = n + 32
+    let buf: Ptr = ptr_calloc(1 as U64, cap as U64)
+    when buf == 0:
+        return GUI_ERR_NOMEM
+    when n > 0:
+        ptr_memcpy(buf, v.text, n as U64)
+    ptr_write_u8(ptr_add(buf, n), 0 as U8)
+    ptr_write_ptr(ptr_add(v.impl, IM_BUF), buf)
+    ptr_write_i32(ptr_add(v.impl, IM_LEN), n)
+    ptr_write_i32(ptr_add(v.impl, IM_CAP), cap)
+    ptr_write_i32(ptr_add(v.impl, IM_CURSOR), n)
+    return GUI_ERR_OK
+
+fn gi_input_insert(w: Ptr, cp: I32) -> I32:
+    when cp <= 0 || cp > 0x10FFFF:
+        return GUI_ERR_ARG
+    when gi_input_ensure(w) != GUI_ERR_OK:
+        return GUI_ERR_NOMEM
+    let v: Widget = *(w as *Widget)
+    let len: I32 = im_len(w)
+    let cap: I32 = ptr_read_i32(ptr_add(v.impl, IM_CAP))
+    let cur: I32 = im_cursor(w)
+    # 码点 → UTF-8 字节（写进 buf 前就地编码；长度 1..4）
+    let nb: I32 = 0
+    let tmp: Ptr = ptr_calloc(4, 1)
+    when tmp == 0:
+        return GUI_ERR_NOMEM
+    when cp < 0x80:
+        ptr_write_u8(tmp, cp as U8)
+        nb = 1
+    when cp >= 0x80 && cp < 0x800:
+        ptr_write_u8(tmp, (0xC0 | (cp >> 6)) as U8)
+        ptr_write_u8(ptr_add(tmp, 1), (0x80 | (cp & 0x3F)) as U8)
+        nb = 2
+    when cp >= 0x800 && cp < 0x10000:
+        ptr_write_u8(tmp, (0xE0 | (cp >> 12)) as U8)
+        ptr_write_u8(ptr_add(tmp, 1), (0x80 | ((cp >> 6) & 0x3F)) as U8)
+        ptr_write_u8(ptr_add(tmp, 2), (0x80 | (cp & 0x3F)) as U8)
+        nb = 3
+    when cp >= 0x10000:
+        ptr_write_u8(tmp, (0xF0 | (cp >> 18)) as U8)
+        ptr_write_u8(ptr_add(tmp, 1), (0x80 | ((cp >> 12) & 0x3F)) as U8)
+        ptr_write_u8(ptr_add(tmp, 2), (0x80 | ((cp >> 6) & 0x3F)) as U8)
+        ptr_write_u8(ptr_add(tmp, 3), (0x80 | (cp & 0x3F)) as U8)
+        nb = 4
+    when len + nb + 1 > cap:
+        # 扩容：翻倍起（行缓冲与输入缓冲同一纪律 —— 小步扩容是 O(n²) 的重建）
+        let big: I32 = cap * 2
+        when big < len + nb + 32:
+            big = len + nb + 32
+        let nb2: Ptr = ptr_calloc(1 as U64, big as U64)
+        when nb2 == 0:
+            ptr_free(tmp)
+            return GUI_ERR_NOMEM
+        ptr_memcpy(nb2, im_buf(w), len as U64)
+        ptr_free(im_buf(w))
+        ptr_write_ptr(ptr_add(v.impl, IM_BUF), nb2)
+        ptr_write_i32(ptr_add(v.impl, IM_CAP), big)
+    let buf: Ptr = im_buf(w)
+    # 右移腾位（从尾往前搬，含结尾 0）
+    let i: I32 = len
+    loop:
+        when i < cur:
+            break
+        ptr_write_u8(ptr_add(buf, i + nb), ptr_read_u8(ptr_add(buf, i)))
+        i = i - 1
+    let j: I32 = 0
+    loop:
+        when j >= nb:
+            break
+        ptr_write_u8(ptr_add(buf, cur + j), ptr_read_u8(ptr_add(tmp, j)))
+        j = j + 1
+    ptr_free(tmp)
+    ptr_write_i32(ptr_add(v.impl, IM_LEN), len + nb)
+    ptr_write_i32(ptr_add(v.impl, IM_CURSOR), cur + nb)
+    return GUI_ERR_OK
+
+fn gi_input_backspace(w: Ptr) -> I32:
+    let len: I32 = im_len(w)
+    let cur: I32 = im_cursor(w)
+    when cur <= 0:
+        return GUI_ERR_OK
+    # 光标前一个 UTF-8 序列的起点（10xxxxxx 前缀往前找）
+    let back: I32 = 1
+    loop:
+        when back >= cur:
+            break
+        when (ptr_read_u8(ptr_add(im_buf(w), cur - back)) & 0xC0) as I32 != 0x80:
+            break
+        back = back + 1
+    let buf: Ptr = im_buf(w)
+    let i: I32 = cur - back
+    loop:
+        when i + back >= len:
+            break
+        ptr_write_u8(ptr_add(buf, i), ptr_read_u8(ptr_add(buf, i + back)))
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, len - back), 0 as U8)
+    let v: Widget = *(w as *Widget)
+    ptr_write_i32(ptr_add(v.impl, IM_LEN), len - back)
+    ptr_write_i32(ptr_add(v.impl, IM_CURSOR), cur - back)
+    return GUI_ERR_OK
+
+fn gi_input_delete(w: Ptr) -> I32:
+    let len: I32 = im_len(w)
+    let cur: I32 = im_cursor(w)
+    when cur >= len:
+        return GUI_ERR_OK
+    # 光标后一个序列的长度（0xxxxxxx/11x 开头都是序列起点）
+    let fwd: I32 = 1
+    loop:
+        when cur + fwd >= len:
+            break
+        when (ptr_read_u8(ptr_add(im_buf(w), cur + fwd)) & 0xC0) as I32 != 0x80:
+            break
+        fwd = fwd + 1
+    let buf: Ptr = im_buf(w)
+    let i: I32 = cur
+    loop:
+        when i + fwd >= len:
+            break
+        ptr_write_u8(ptr_add(buf, i), ptr_read_u8(ptr_add(buf, i + fwd)))
+        i = i + 1
+    ptr_write_u8(ptr_add(buf, len - fwd), 0 as U8)
+    let v: Widget = *(w as *Widget)
+    ptr_write_i32(ptr_add(v.impl, IM_LEN), len - fwd)
+    return GUI_ERR_OK
+
+# 光标按**码点**移动（不是字节）—— 左移找序列起点，右移跳过一个序列
+fn gi_cursor_move(w: Ptr, dir: I32):
+    when w == 0:
+        return
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return
+    let cur: I32 = im_cursor(w)
+    when dir < 0:
+        when cur <= 0:
+            return
+        let back: I32 = 1
+        loop:
+            when back >= cur:
+                break
+            when (ptr_read_u8(ptr_add(im_buf(w), cur - back)) & 0xC0) as I32 != 0x80:
+                break
+            back = back + 1
+        ptr_write_i32(ptr_add(v.impl, IM_CURSOR), cur - back)
+        return
+    when cur >= im_len(w):
+        return
+    let fwd: I32 = 1
+    loop:
+        when cur + fwd >= im_len(w):
+            break
+        when (ptr_read_u8(ptr_add(im_buf(w), cur + fwd)) & 0xC0) as I32 != 0x80:
+            break
+        fwd = fwd + 1
+    ptr_write_i32(ptr_add(v.impl, IM_CURSOR), cur + fwd)
+    return
+# on_event：只管 DEV_KEY（input 同口径 —— DOWN 聚焦走装配层、UP 不吞不计数）。
+# 数字左移键入 / ←→ 切字段 / ↑↓ 增减，编辑后统一钳进合法域。
+
+fn gi_event_dti(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_KEY:
+        return 0
+    when gi_dti_ensure(w) != GUI_ERR_OK:
+        return GUI_ERR_NOMEM
+    let v: Widget = *(w as *Widget)
+    let cur: I32 = ptr_read_i32(ptr_add(v.impl, 20))
+    when e.reserved == 1 as U8:
+        let c: I32 = e.key
+        when c >= 48 && c <= 57:
+            let wdt: I32 = 2
+            when cur == 0:
+                wdt = 4
+            let off: I32 = cur * 4
+            let f: I32 = ptr_read_i32(ptr_add(v.impl, off))
+            f = gi_dti_clamp(cur, (f % gi_dti_pow10(wdt - 1)) * 10 + (c - 48))
+            ptr_write_i32(ptr_add(v.impl, off), f)
+            return 1
+        return 0
+    when e.key == 37:
+        when cur > 0:
+            ptr_write_i32(ptr_add(v.impl, 20), cur - 1)
+        return 1
+    when e.key == 39:
+        when cur < 4:
+            ptr_write_i32(ptr_add(v.impl, 20), cur + 1)
+        return 1
+    when e.key == 38 || e.key == 40:
+        let dir2: I32 = 1
+        when e.key == 40:
+            dir2 = 0 - 1
+        let off: I32 = cur * 4
+        let f: I32 = ptr_read_i32(ptr_add(v.impl, off))
+        f = gi_dti_clamp(cur, f + dir2)
+        ptr_write_i32(ptr_add(v.impl, off), f)
+        return 1
+    return 0
+
+# video（§311）：点击/空格/Enter 翻播放态（与 switch 同一条腿、同一个闸门：UP
+# 命中归 route 层的 hit 判，这里不再判盒内）；←/→ 步帧（impl 在 surface 的
+# gi_video_step，分层同 DTI：impl 细节不下泄到 interact）。
+fn gi_event_video(w: Ptr, ev: Ptr) -> I32:
+    when w == 0 || ev == 0:
+        return GUI_ERR_ARG
+    let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind != DEV_UP && e.kind != DEV_KEY:
+        return 0
+    when e.kind == DEV_UP:
+        let rc: I32 = gi_video_toggle(w)
+        when rc != GUI_ERR_OK:
+            return rc
+        return 1
+    when e.key == 32 || e.key == 13:
+        let rc2: I32 = gi_video_toggle(w)
+        when rc2 != GUI_ERR_OK:
+            return rc2
+        return 1
+    when e.key == 37:
+        let rc3: I32 = gi_video_step(w, 0 - 1)
+        when rc3 < 0:
+            return rc3
+        when rc3 == GUI_ERR_OK:
+            return 1
+        return 0                                 # 无事发生（未 attach）：不吞不计数
+    when e.key == 39:
+        let rc4: I32 = gi_video_step(w, 1)
+        when rc4 < 0:
+            return rc4
+        when rc4 == GUI_ERR_OK:
+            return 1
+        return 0
+    return 0
+
+# ----------------------------------------------------------------
+# 六、free：五件有 impl 的私有状态释放（其余走 gui_stub_noops_free）
+# ----------------------------------------------------------------
+
+fn gi_free_input(w: Ptr) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return GUI_ERR_OK
+    let buf: Ptr = im_buf(w)
+    when buf != 0:
+        ptr_free(buf)
+    ptr_free(v.impl)
+    let nv: Widget = *(w as *Widget)
+    nv.impl = 0 as Ptr
+    *(w as *Widget) = nv
+    return GUI_ERR_OK
+
+fn gi_free_plain(w: Ptr) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return GUI_ERR_OK
+    ptr_free(v.impl)
+    let nv: Widget = *(w as *Widget)
+    nv.impl = 0 as Ptr
+    *(w as *Widget) = nv
+    return GUI_ERR_OK
+
+# datetime 的私有状态：格式化缓冲 buf + impl 本体（两块都要放，gi_free_input 同款形状）
+fn gi_free_dti(w: Ptr) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0:
+        return GUI_ERR_OK
+    let buf: Ptr = ptr_read_ptr(ptr_add(v.impl, 24))
+    when buf != 0:
+        ptr_free(buf)
+    ptr_free(v.impl)
+    let nv: Widget = *(w as *Widget)
+    nv.impl = 0 as Ptr
+    *(w as *Widget) = nv
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 七、安装口
+# ----------------------------------------------------------------
+#
+# 内容高**不在这里算**：它是几何，产地是 `gui_layout` 第三遍（`lay_content_h_of`，impl@4）。
+# 本层曾经拿「孩子固有高之和」当内容高 —— 固有高（measure）是 grow=fit 的供给量，
+# 与排完的行盒（grow=fill 分到的 28）不是一把尺：6×24=144 对 6×28=168，
+# 上限 12 再按行对齐取整就成 0，列表于是「滚轮吃进去、画面纹丝不动」（§295）。
+
+# 装载：十五件 × 四槽。measure/hit/on_event 之外的件走通用桩（表里已是默认），
+# 只有有 impl 的件登记 free。
+fn gui_interact_install() -> I32:
+    let rc: I32 = widget_set_measure(WIDGET_LABEL, gi_measure_wrap)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_BUTTON, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_INPUT_LINE, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_INPUT_MULTI, gi_measure_rows)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_PROGRESS, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_IMAGE, gi_measure_image)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_RADIO_GROUP, gi_measure_group)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_CHECK_GROUP, gi_measure_group)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_LIST_ROWS, gi_measure_children)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_TABLE_VIEW, gi_measure_children)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_COLLAPSE, gi_measure_collapse)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_PAGES, gi_measure_children)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_SELECT, gi_measure_select)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_SLIDER, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_SWITCH, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_CHECKBOX, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_DIVIDER, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_MODAL, gi_measure_modal)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_DTI, gi_measure_one)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_measure(WIDGET_VIDEO, gi_video_measure)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_hit(WIDGET_COLLAPSE, gi_hit_collapse)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_hit(WIDGET_INPUT_LINE, gi_hit_input)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_hit(WIDGET_INPUT_MULTI, gi_hit_input)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_BUTTON, gi_event_button)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_RADIO_GROUP, gi_event_radio)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_CHECK_GROUP, gi_event_check)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_COLLAPSE, gi_event_collapse)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_INPUT_LINE, gi_event_input)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_INPUT_MULTI, gi_event_input)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_LIST_ROWS, gi_event_scroll)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_TABLE_VIEW, gi_event_scroll)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_SELECT, gi_event_select)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_SLIDER, gi_event_slider)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_SWITCH, gi_event_switch)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_CHECKBOX, gi_event_checkbox)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_MODAL, gi_event_modal)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_DTI, gi_event_dti)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_on_event(WIDGET_VIDEO, gi_event_video)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_INPUT_LINE, gi_free_input)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_INPUT_MULTI, gi_free_input)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_LIST_ROWS, gi_free_plain)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_TABLE_VIEW, gi_free_plain)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_COLLAPSE, gi_free_plain)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_SELECT, gi_free_plain)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_DTI, gi_free_dti)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_VIDEO, gi_free_plain)
+    when rc != GUI_ERR_OK:
+        return rc
+    return GUI_ERR_OK

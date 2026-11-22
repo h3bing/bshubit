@@ -49,6 +49,11 @@
 #ifndef X_OK
 #define X_OK 0
 #endif
+/* msvcrt 只导出 `_strtoi64/_strtoui64`，没有 C99 名字 `strtoll/strtoull`。
+ * TCC 自带的 stdlib.h 虽然**声明**了后者，链接期仍报 undefined；gcc/MinGW
+ * 则通常由 libmingwex 兜底。统一落到 CRT 的 64 位入口，两边都能链。 */
+#define strtoll  _strtoi64
+#define strtoull _strtoui64
 #endif
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,6 +63,29 @@
 
 #include <libtcc.h>
 #include "compiler.h"
+
+#ifdef _WIN32
+/* Windows 的 C 库头对 strtok_r 的声明不一致：MinGW-w64 某些配置有，
+ * 仓库自带的 TCC 头（tcc/include/string.h）只有 strtok。缺声明时 C 会把
+ * 返回值当 int，64 位下指针被截断 —— 本仓用 `-Werror` 时是编译错，不用时
+ * 是**运行期才炸**。这里给一个自包含实现，三处调用点保持原名。 */
+static char *bscc_strtok_r(char *s, const char *delim, char **save) {
+    char *end;
+    if (!s) s = *save;
+    if (!s) return NULL;
+    s += strspn(s, delim);
+    if (*s == '\0') { *save = s; return NULL; }
+    end = s + strcspn(s, delim);
+    if (*end == '\0') {
+        *save = end;
+    } else {
+        *end = '\0';
+        *save = end + 1;
+    }
+    return s;
+}
+#define strtok_r bscc_strtok_r
+#endif
 
 /* ---- 可执行文件目录（用于 TCC include 路径解析） ---- */
 static char bscc_bin_dir[1024] = "";
@@ -2982,6 +3010,17 @@ static void check_stmt(ASTNode *n) {
         } break;
         case AST_ASSIGN_STMT:
             if (n->child_count >= 2) {
+                /* 左值检查 (E1033): 赋值目标只允许 变量 / 字段访问 / 解引用 三种
+                 * 节点形。字面量、二元/一元运算、调用结果、类型转换、取址等一律
+                 * 在此拒绝 —— 否则代码生成照样吐出 `3 = 4` 形状, 由 libtcc 在
+                 * JIT 阶段才报 lvalue expected, 而 --check 安静放行, 等于这道门
+                 * 不承重 (T-TOOL-CHECK, 与 BS 侧 sm_check_stmt 同码同措辞)。 */
+                if (n->children[0]->type != AST_IDENT_EXPR
+                    && n->children[0]->type != AST_FIELD_ACCESS
+                    && n->children[0]->type != AST_DEREF_EXPR) {
+                    bscc_sem_error(sem_ctx, n->children[0]->line, n->children[0]->col, n->children[0]->source_file,
+                        "[E1033] 非法赋值目标: 赋值语句左端必须是变量、字段 (a.b) 或解引用 (*p), 不能是表达式或字面量");
+                }
                 if (n->children[0]->type == AST_IDENT_EXPR && sem_borrow_count_for(n->children[0]->token.lexeme) > 0)
                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "不能赋值给 '%s': 已有活跃借用存在", n->children[0]->token.lexeme);
                 /* 统一可变性检查: const 绑定 / const 参数 / const 字段 均不可写 */
@@ -5445,9 +5484,13 @@ static int gen_stmt(ASTNode *n) {
         case AST_BLOCK: return gen_block(n);
         case AST_BINARY_EXPR: case AST_IDENT_EXPR: case AST_LITERAL_EXPR: case AST_CALL_EXPR:
         case AST_BORROW_EXPR: case AST_TYPE_CAST:
-        case AST_UNARY_EXPR:
+        case AST_UNARY_EXPR: {
+            /* 加花括号：C 标准不允许「标签后直接跟声明」（C23 前），
+             * gcc 当扩展放行，TCC 直接报 `';' expected (got "stmt_start")`。
+             * 这一处曾让「用仓库自带 tcc.exe 重建 bscc」整条路走不通。 */
             size_t stmt_start = out_size;
             out_indent(); gen_expr(n); pre_insert_at(stmt_start); out_append(";\n"); return 0;
+        }
         case AST_VARIADIC: return out_append("...");
         default: return 0;
     }
@@ -5814,7 +5857,7 @@ static char* create_temp(const char *pre, const char *suf) {
     return strdup(t);
 }
 
-static int write_temp(const char *fn, const char *c) { FILE *f = fopen(fn, "w"); if (!f) return -1; fputs(c, f); fclose(f); return 0; }
+static int write_temp(const char *fn, const char *c) { FILE *f = fopen(fn, "wb"); if (!f) return -1; fputs(c, f); fclose(f); return 0; }
 static void remove_temp(const char *fn) { if (fn) unlink(fn); }
 
 
@@ -6073,6 +6116,9 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
          * 它们其实是**纯 BS 侧**助手（直接调函数指针），libtcc.h 里根本没有这两个（§78.3）。 */
         tcc_add_symbol(s, "tcc_new", (void *)tcc_new);
         tcc_add_symbol(s, "tcc_delete", (void *)tcc_delete);
+        /* hub_tcc_new 的 Windows 分支调用它；漏登记时 --run 的 JIT 产物
+         * 会报 undefined symbol 'tcc_set_lib_path'（见 bscc_runtime.h 同处）。 */
+        tcc_add_symbol(s, "tcc_set_lib_path", (void *)tcc_set_lib_path);
         tcc_add_symbol(s, "tcc_set_output_type", (void *)tcc_set_output_type);
         tcc_add_symbol(s, "tcc_set_options", (void *)tcc_set_options);
         tcc_add_symbol(s, "tcc_add_include_path", (void *)tcc_add_include_path);
@@ -6583,7 +6629,7 @@ int main(int argc, char *argv[]) {
         if (!ctx->source) { fprintf(stderr, "无法读取文件: %s\n", filename); return 1; }
         ctx->source_len = (int)strlen(ctx->source);
         lexer_init(ctx);
-        FILE *tf = (strcmp(emit_tokens, "-") == 0) ? stdout : fopen(emit_tokens, "w");
+        FILE *tf = (strcmp(emit_tokens, "-") == 0) ? stdout : fopen(emit_tokens, "wb");
         if (!tf) { fprintf(stderr, "无法写入: %s\n", emit_tokens); return 1; }
         int rcode = 0;
         for (;;) {
@@ -6614,7 +6660,7 @@ int main(int argc, char *argv[]) {
         if (lexer_init(ctx) != 0) { fprintf(stderr, "词法分析器初始化失败\n"); return 1; }
         current_source_file = intern_source_file(filename);
         ASTNode *ast = parser_parse(ctx);
-        FILE *af = (strcmp(emit_ast, "-") == 0) ? stdout : fopen(emit_ast, "w");
+        FILE *af = (strcmp(emit_ast, "-") == 0) ? stdout : fopen(emit_ast, "wb");
         if (!af) { fprintf(stderr, "无法写入: %s\n", emit_ast); return 1; }
         int rcode = (!ast || ctx->error_count > 0) ? 1 : 0;
         if (ast) ast_dump_node(ast, 0, af);
@@ -6690,7 +6736,11 @@ int main(int argc, char *argv[]) {
     }
 
     if (result == 0 && emit_c) {
-        FILE *f = fopen(emit_c, "w");
+        /* ★Windows 必须二进制写：`"w"` 会把每个 `\n` 翻成 `\r\n`，而
+         * bshost 侧写 C 用的是原样字节。两侧差 22000 个 CR 时，
+         * `bshost_fixed_point.sh` 的「产物 C 逐字节一致」会假红 ——
+         * 墙不在编译器，在 fopen 的文本模式。 */
+        FILE *f = fopen(emit_c, "wb");
         if (f) { fputs(ctx->c_output, f); fclose(f); PROGRESS("C代码已生成: %s\n", emit_c); }
     }
 

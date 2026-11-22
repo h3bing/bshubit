@@ -1,0 +1,1410 @@
+# ================================================================
+# @title: GuiSvg — 矢量图标：SVG 片段的解析、平坦化与现描
+# @layer: L4-domain/gui
+# @category: gui
+# @description: `resource/icons.json` 的 `bscode.icons` 里存着 SVG 图标的**片段本体**
+#   （`<path d>` / `<circle>` / `<rect>`…，viewBox `0 0 24 24`，默认描边 currentColor、
+#   宽 2、圆头圆接）。本层把「文档里的矢量」接进控件：装载时（`gui_icon.bs` 持有文档）
+#   把注册条目（顶层 `vec` 数组：门牌 → 名字）的片段解析成 **1/256 定点、已平坦化的
+#   节点段**（move/line/close，与 `HubGPath` 节点同形同尺），绘制时 `gui_svg_paint`
+#   **现描**进表面——颜色不是烘死的，是绘制那一格的 `fg`（与文字同一条上色口径）。
+#   与 `hub_font_render` 同构：矢量轮廓 → 引擎自己的光栅化 → 前景色上屏；差别只在
+#   字形懒烘成图集缓存、图标每帧现描（一格 24×24、每帧几个图标，量级与铺脸同级）。
+#   七条判断：
+#   ⑴ **解析不认识的就拒收**。元素/属性/颜色值/命令四张白名单，任何一格出了名单，
+#   整个片段 -209（素材坏）：没有「跳过不认识的继续画」——画出来的「少了什么」与
+#   「本来就少」在像素上同形，静默兜底就是这一格的病。
+#   ⑵ **全程 1/256 定点，无浮点、无三角函数库、无负数移位与负数除法**。弧线走
+#   「端点参数化 → 圆心参数化」（SVG 规范 F.6）：圆心偏移与起止角的 cos/sin 全部由
+#   代数式给出；步进角用 CORDIC 定点旋转求 sin/cos。所有移位与除法只作用在**非负
+#   操作数**上（`svg_shr`/`svg_div_sn` 两条幅值helper），两个编译器对有符号移位/除法
+#   的语义分歧在这一层没有落脚点。
+#   ⑶ **每帧现描，不烘第二份像素**。文档仍是唯一真相；解析出的节点段是**处理后的
+#   形态**（同字形记录之于 TTF），归 store 拥有、随库 free。颜色跟 `fg` 走，一份
+#   几何画任何色。
+#   ⑷ **描画不越格**。paint 用 `gfx_set_viewport` 钉在图标矩形（viewBox 宽高）里——
+#   与图集 blit「墨不出格」同一张契约；线宽按设备像素给（变换 1:1，宽 = 单位宽）。
+#   ⑸ **失败不消费出参**。解析失败时本层自己申请的段数组与节点缓冲全部归还，
+#   出参一字不动；`gui_svg_free_geom` 幂等。
+#   ⑹ **上限先于内容**。坐标 ≤ 4096 单位、viewBox 宽高 ≤ 4096、半径 ≤ 4096 单位
+#   （超限弧线在这一格里与直线的像素差小于半格，按超上限拒收而不是猜）；
+#   单段节点 ≤ 8192、单片段段数 ≤ 64。任何一条超限都是 -209，不截断不绕回。
+#   ⑺ **本层不查文档**。片段文本、defaults（fill/stroke 是否 currentColor、描边宽）
+#   都由 `gui_icon.bs`（文档持有者）验好传进来——「哪一格是素材、素材说什么」的判点
+#   全在装载那一侧，本层只对**一段已验过的文本**负责。
+# @related: L4-domain/gui/gui_icon.bs, L4-domain/media/hub_gfx.bs, L4-domain/media/hub_gpath.bs, L4-domain/media/hub_color.bs, ../../L6-app/gui/README.md
+# @ai_keywords: hub, gui, svg, 矢量图标, bscode, viewBox, currentColor, 定点, CORDIC, 弧线, 平坦化, 描边, 填充, 白名单
+# @usage: gui_svg_parse_fragment(text, dfl, outGeom) -> 0 收下 / 负 = 整段拒收；gui_svg_paint(img, geom, x, y, fore) -> >=0 落墨像素数 / 负 = 画不出；gui_svg_free_geom(geomPtr)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_gpath.bs"
+import "L4-domain/media/hub_gfx.bs"
+
+# ----------------------------------------------------------------
+# 一、预算与常量
+# ----------------------------------------------------------------
+
+const GSVG_ONE: I32 = 256                # 1 viewBox 单位 = 1/256 px 定点（与 hub_gfx 同尺）
+const SVG_UNIT_MAX: I32 = 4096          # 坐标/长度/半径的单位上限（viewBox 同尺）
+const SVG_COORD_MAX: I32 = 1048576      # = SVG_UNIT_MAX × 256，定点的绝对上限
+const SVG_NODE_MAX: I32 = 8192          # 单段节点上限（弧采样一条最多 64 点，远够）
+const SVG_SEG_MAX: I32 = 64             # 单片段的段（元素）数上限
+const SVG_STEP: I32 = 32                # 弧采样步长：1/8 弧度（12px 半径的弦 sag < 0.1px）
+const SVG_SAMPLE_MAX: I32 = 64          # 一条弧的采样点上限（2π 全圆 51 点）
+
+# CORDIC：角度单位 1/256 弧度；表只到 2^-9（再小一位对 24px 格没有像素意义）
+const SVG_ANG_2PI: I32 = 1608           # 2π × 256 = 1608.4 → 1608
+const SVG_ANG_PI: I32 = 804
+const SVG_ANG_PI2: I32 = 402
+const SVG_ATAN_N: I32 = 10
+# CORDIC 的 atan(2^-i)×256 表不用静态表：BS 的 `[I32; _]` 表字面量在本仓没有稳定的
+# 下标读取范式（t[i] 求值出的是 Ptr，见 parsercore 与 png 的 adam7 注释）——
+# 十项编译期常量，when 链最直白（与 png adam7_pass 同一条裁决）。
+const SVG_GAIN: I32 = 155               # 1 / ∏√(1+2^-2i)（i=0..9，积 ≈ 1.6467）× 256 ≈ 155.5 → 155
+
+fn svg_atan_val(i: I32) -> I32:
+    when i == 0:
+        return 201
+    when i == 1:
+        return 119
+    when i == 2:
+        return 63
+    when i == 3:
+        return 32
+    when i == 4:
+        return 16
+    when i == 5:
+        return 8
+    when i == 6:
+        return 4
+    when i == 7:
+        return 2
+    when i == 8:
+        return 1
+    when i == 9:
+        return 1
+    return 0
+
+# 元素闭集
+const SVG_EL_PATH: I32 = 1
+const SVG_EL_CIRCLE: I32 = 2
+const SVG_EL_ELLIPSE: I32 = 3
+const SVG_EL_RECT: I32 = 4
+const SVG_EL_LINE: I32 = 5
+const SVG_EL_POLYLINE: I32 = 6
+const SVG_EL_POLYGON: I32 = 7
+
+# 属性闭集
+const SVG_A_D: I32 = 1
+const SVG_A_CX: I32 = 2
+const SVG_A_CY: I32 = 3
+const SVG_A_R: I32 = 4
+const SVG_A_RX: I32 = 5
+const SVG_A_RY: I32 = 6
+const SVG_A_X: I32 = 7
+const SVG_A_Y: I32 = 8
+const SVG_A_WIDTH: I32 = 9
+const SVG_A_HEIGHT: I32 = 10
+const SVG_A_X1: I32 = 11
+const SVG_A_Y1: I32 = 12
+const SVG_A_X2: I32 = 13
+const SVG_A_Y2: I32 = 14
+const SVG_A_POINTS: I32 = 15
+const SVG_A_FILL: I32 = 16
+const SVG_A_STROKE: I32 = 17
+const SVG_A_SW: I32 = 18
+
+# ----------------------------------------------------------------
+# 二、形状
+# ----------------------------------------------------------------
+
+view SvgNum:                # 扫一个数的结果：新下标 + 1/256 定点值（idx = -1 即坏）
+    idx: I32 @ 0
+    v:   I32 @ 4
+
+view SvgSC:                 # 一对 sin/cos（1/256 定点，幅值 ≤ 256）
+    s: I32 @ 0
+    c: I32 @ 4
+
+view SvgDefaults:           # 装载侧验好的片段默认（文档 `bscode.defaults` 的解析结果）
+    fill_cur:   I32 @ 0     # 1 = 默认填充 currentColor
+    stroke_cur: I32 @ 4     # 1 = 默认描边 currentColor
+    sw:         I32 @ 8     # 默认描边宽（定点；≥ 256 = 至少 1 单位）
+
+view SvgSeg:                # 一段：一份节点缓冲 + 它的涂法
+    fill:   I32 @ 0         # 1 = 这一段要填充（pen = fg）
+    stroke: I32 @ 4         # 1 = 这一段要描边（宽 = sw 换算设备像素）
+    sw:     I32 @ 8         # 描边宽（定点）
+    ptr:    Ptr @ 12        # 节点缓冲（kind/x/y 三 I32 一节，与 HubGPath 同 stride）
+    len:    I32 @ 20
+
+const SVG_SEG_SIZE: I32 = 24
+
+view SvgGeom:               # 一个图标的全部几何
+    segs:  Ptr @ 0          # SvgSeg 数组
+    seg_n: I32 @ 8
+    w:     I32 @ 12         # viewBox 宽（**像素**；由装载侧从文档 viewBox 填）
+    h:     I32 @ 16
+
+const SVG_GEOM_SIZE: I32 = 24
+
+# ----------------------------------------------------------------
+# 三、幅值安全算术：移位与除法只落在非负操作数上
+# ----------------------------------------------------------------
+
+# 带符号右移 n 位（n ≥ 0）：符号走幅值，两个编译器对负数移位的语义分歧在这里断根
+fn svg_shr(v: I32, n: I32) -> I32:
+    when v >= 0:
+        return v >> n
+    return 0 - ((0 - v) >> n)
+
+fn svg_shr8(v: I32) -> I32:
+    return svg_shr(v, 8)
+
+# 带符号半值
+fn svg_half(v: I32) -> I32:
+    when v >= 0:
+        return v / 2
+    return 0 - ((0 - v) / 2)
+
+# 带符号 ÷ 正数（den ≤ 0 是调用方的错，回 0 出声不如直接不给值）
+fn svg_div_sn(num: I32, den: I32) -> I32:
+    when den <= 0:
+        return 0
+    let a: I32 = num
+    let neg: I32 = 0
+    when a < 0:
+        a = 0 - a
+        neg = 1
+    let q: I32 = a / den
+    when neg != 0:
+        return 0 - q
+    return q
+
+# 带符号左移 n 位（n ≥ 0）
+fn svg_shl(v: I32, n: I32) -> I32:
+    when v >= 0:
+        return v << n
+    return 0 - ((0 - v) << n)
+
+# ----------------------------------------------------------------
+# 四、CORDIC：atan2（vectoring）与 sin/cos（rotation）
+# ----------------------------------------------------------------
+
+fn svg_is_cmd(c: I32) -> I32:
+    when c == 77 || c == 109 || c == 76 || c == 108 || c == 72 || c == 104 || c == 86 || c == 118 || c == 67 || c == 99 || c == 83 || c == 115 || c == 81 || c == 113 || c == 84 || c == 116 || c == 65 || c == 97 || c == 90 || c == 122:
+        return 1
+    return 0
+
+# atan2(y, x) → 1/256 弧度，范围 (-π, π]。
+# 先把 (|x|, |y|) 同倍放大到较大者落在 [128, 256)（CORDIC 的移位对小幅值吞精度），
+# 再做幅值 vectoring：移位只作用在非负数上。
+fn svg_atan2(y: I32, x: I32) -> I32:
+    when x == 0:
+        when y > 0:
+            return SVG_ANG_PI2
+        when y < 0:
+            return 0 - SVG_ANG_PI2
+        return 0
+    let ax: I32 = x
+    when ax < 0:
+        ax = 0 - ax
+    let ay: I32 = y
+    when ay < 0:
+        ay = 0 - ay
+    let m: I32 = ax
+    when ay > m:
+        m = ay
+    # 预放到较大者落在 [32768, 65536)：CORDIC 的移位对小幅值吞精度，比例悬殊时尤甚
+    let s: I32 = 0
+    loop:
+        when m >= 32768:
+            break
+        when s >= 15:
+            break
+        m = m * 2
+        s = s + 1
+    let xi: I32 = svg_shl(x, s)
+    let yi: I32 = svg_shl(y, s)
+    let ax2: I32 = xi
+    when ax2 < 0:
+        ax2 = 0 - ax2
+    let ang: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= SVG_ATAN_N:
+            break
+        when yi == 0:
+            break
+        let my: I32 = yi
+        when my < 0:
+            my = 0 - my
+        let dy: I32 = my >> i               # ≥ 0
+        let dx: I32 = ax2 >> i              # ax2 恒 ≥ 0（vectoring 的 x 收敛到 R > 0）
+        when yi > 0:
+            ax2 = ax2 + dy                  # y≥0：x' = x + y·2^-i
+            yi = yi - dx
+            ang = ang + svg_atan_val(i)
+        else:
+            ax2 = ax2 + dy                  # y<0：x' = x − y·2^-i = x + |y|·2^-i
+            yi = yi + dx
+            ang = ang - svg_atan_val(i)
+        i = i + 1
+    # 象限还原：CORDIC 只算了 (|x|, y) 那一只，ang = atan2(y, |x|) 已带 y 的符号；
+    # x ≥ 0 时它就是答案本身，只有 x < 0 需要折到另一半平面
+    when x < 0:
+        when y >= 0:
+            ang = SVG_ANG_PI - ang
+        else:
+            ang = 0 - ang - SVG_ANG_PI      # θ = −π − a（a 已带 y 的负号）
+    return ang
+
+# sin/cos(θ)，θ 为 1/256 弧度（任意范围）。旋转 CORDIC + 象限折叠。
+fn svg_sincos(th: I32) -> SvgSC:
+    let t: I32 = th
+    loop:
+        when t < SVG_ANG_2PI:
+            break
+        t = t - SVG_ANG_2PI
+    loop:
+        when t >= 0:
+            break
+        t = t + SVG_ANG_2PI
+    let q: I32 = 0
+    loop:
+        when t < SVG_ANG_PI2:
+            break
+        t = t - SVG_ANG_PI2
+        q = q + 1
+    let xi: I32 = 256
+    let yi: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= SVG_ATAN_N:
+            break
+        let mt: I32 = t
+        when mt < 0:
+            mt = 0 - mt
+        let dt: I32 = mt >> i
+        let dy: I32 = svg_shr(yi, i)        # yi 会过冲变负，幅值移位
+        let dx: I32 = svg_shr(xi, i)        # xi 同样会过冲变负（旋转角逼近 π/2 时），幅值移位
+        when t > 0:
+            xi = xi - dy
+            yi = yi + dx
+            t = t - svg_atan_val(i)
+        else:
+            xi = xi + dy
+            yi = yi - dx
+            t = t + svg_atan_val(i)
+        i = i + 1
+    # 增益补偿：xi ≥ 0 走普通移位；yi 带符号走幅值
+    let cs: I32 = (xi * SVG_GAIN) >> 8
+    let ym: I32 = yi
+    let yn: I32 = 0
+    when ym < 0:
+        ym = 0 - ym
+        yn = 1
+    let sn: I32 = (ym * SVG_GAIN) >> 8
+    when yn != 0:
+        sn = 0 - sn
+    let co: I32 = 0
+    let si: I32 = 0
+    when q == 0:
+        co = cs
+        si = sn
+    when q == 1:
+        co = 0 - sn
+        si = cs
+    when q == 2:
+        co = 0 - cs
+        si = 0 - sn
+    when q == 3:
+        co = sn
+        si = 0 - cs
+    return SvgSC { s: si, c: co }
+
+# ----------------------------------------------------------------
+# 五、扫描器
+# ----------------------------------------------------------------
+
+fn gsvg_skip_ws(p: Ptr, i: I32, n: I32) -> I32:
+    let j: I32 = i
+    loop:
+        when j >= n:
+            return j
+        let c: I32 = hub_ptr_read_u8(ptr_add(p, j)) as I32
+        when c == 32 || c == 9 || c == 10 || c == 13 || c == 44:    # 空白与逗号
+            j = j + 1
+        else:
+            return j
+    return j
+
+# 从 p[i] 扫一个 SVG 数（[+-]?整数[.小数]），产出 1/256 定点。
+# 单位上限 4096（×256 后仍远在 I32 内）；8 位小数截断（1/256 精度用不满）。
+# 不认科学计数法——语料里没有，出现即拒收（白名单纪律）。
+fn svg_scan_num(p: Ptr, i: I32, n: I32) -> SvgNum:
+    let j: I32 = gsvg_skip_ws(p, i, n)
+    let neg: I32 = 0
+    when j < n:
+        let sc0: I32 = hub_ptr_read_u8(ptr_add(p, j)) as I32
+        when sc0 == 45:
+            neg = 1
+            j = j + 1
+        when sc0 == 43:
+            j = j + 1
+    let intv: I64 = 0 as I64
+    let di: I32 = 0
+    loop:
+        when j >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(ptr_add(p, j)) as I32
+        when c < 48 || c > 57:
+            break
+        intv = intv * 10 as I64 + ((c - 48) as I64)
+        when intv > 2097152 as I64:
+            return SvgNum { idx: 0 - 1, v: 0 }
+        di = di + 1
+        j = j + 1
+    let frac: I64 = 0 as I64
+    let fd: I32 = 0
+    let saw_dot: I32 = 0
+    when j < n:
+        when hub_ptr_read_u8(ptr_add(p, j)) == 46:
+            saw_dot = 1
+            j = j + 1
+            loop:
+                when j >= n:
+                    break
+                let c2: I32 = hub_ptr_read_u8(ptr_add(p, j)) as I32
+                when c2 < 48 || c2 > 57:
+                    break
+                when fd < 8:
+                    frac = frac * 10 as I64 + ((c2 - 48) as I64)
+                    fd = fd + 1
+                j = j + 1
+    # 「有点无小数位」（"5." / "."）不是数；整数位与小数位全无也不是
+    when saw_dot != 0 && fd == 0:
+        return SvgNum { idx: 0 - 1, v: 0 }
+    when di == 0 && fd == 0:
+        return SvgNum { idx: 0 - 1, v: 0 }
+    let den: I64 = 1 as I64
+    let k: I32 = 0
+    loop:
+        when k >= fd:
+            break
+        den = den * 10 as I64
+        k = k + 1
+    let total: I64 = intv * 256 as I64 + (frac * 256 as I64) / den
+    when total > SVG_COORD_MAX as I64:
+        return SvgNum { idx: 0 - 1, v: 0 }
+    let v: I32 = total as I32
+    when neg != 0:
+        v = 0 - v
+    return SvgNum { idx: j, v: v }
+
+# 子串与 C 串字面量比对（元素名 / 属性名 / 颜色值共用）
+fn svg_sub_is(p: Ptr, s: I32, l: I32, lit: Ptr) -> I32:
+    let ln: I32 = hub_strlen(lit)
+    when ln != l:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= l:
+            return 1
+        when hub_ptr_read_u8(ptr_add(p, s + i)) != hub_ptr_read_u8(ptr_add(lit, i)):
+            return 0
+        i = i + 1
+    return 0
+
+fn svg_elem_of(p: Ptr, s: I32, l: I32) -> I32:
+    when svg_sub_is(p, s, l, "path" as Ptr) != 0:
+        return SVG_EL_PATH
+    when svg_sub_is(p, s, l, "circle" as Ptr) != 0:
+        return SVG_EL_CIRCLE
+    when svg_sub_is(p, s, l, "ellipse" as Ptr) != 0:
+        return SVG_EL_ELLIPSE
+    when svg_sub_is(p, s, l, "rect" as Ptr) != 0:
+        return SVG_EL_RECT
+    when svg_sub_is(p, s, l, "line" as Ptr) != 0:
+        return SVG_EL_LINE
+    when svg_sub_is(p, s, l, "polyline" as Ptr) != 0:
+        return SVG_EL_POLYLINE
+    when svg_sub_is(p, s, l, "polygon" as Ptr) != 0:
+        return SVG_EL_POLYGON
+    return 0
+
+fn svg_attr_of(p: Ptr, s: I32, l: I32) -> I32:
+    when svg_sub_is(p, s, l, "d" as Ptr) != 0:
+        return SVG_A_D
+    when svg_sub_is(p, s, l, "cx" as Ptr) != 0:
+        return SVG_A_CX
+    when svg_sub_is(p, s, l, "cy" as Ptr) != 0:
+        return SVG_A_CY
+    when svg_sub_is(p, s, l, "r" as Ptr) != 0:
+        return SVG_A_R
+    when svg_sub_is(p, s, l, "rx" as Ptr) != 0:
+        return SVG_A_RX
+    when svg_sub_is(p, s, l, "ry" as Ptr) != 0:
+        return SVG_A_RY
+    when svg_sub_is(p, s, l, "x" as Ptr) != 0:
+        return SVG_A_X
+    when svg_sub_is(p, s, l, "y" as Ptr) != 0:
+        return SVG_A_Y
+    when svg_sub_is(p, s, l, "width" as Ptr) != 0:
+        return SVG_A_WIDTH
+    when svg_sub_is(p, s, l, "height" as Ptr) != 0:
+        return SVG_A_HEIGHT
+    when svg_sub_is(p, s, l, "x1" as Ptr) != 0:
+        return SVG_A_X1
+    when svg_sub_is(p, s, l, "y1" as Ptr) != 0:
+        return SVG_A_Y1
+    when svg_sub_is(p, s, l, "x2" as Ptr) != 0:
+        return SVG_A_X2
+    when svg_sub_is(p, s, l, "y2" as Ptr) != 0:
+        return SVG_A_Y2
+    when svg_sub_is(p, s, l, "points" as Ptr) != 0:
+        return SVG_A_POINTS
+    when svg_sub_is(p, s, l, "fill" as Ptr) != 0:
+        return SVG_A_FILL
+    when svg_sub_is(p, s, l, "stroke" as Ptr) != 0:
+        return SVG_A_STROKE
+    when svg_sub_is(p, s, l, "stroke-width" as Ptr) != 0:
+        return SVG_A_SW
+    return 0
+
+# ----------------------------------------------------------------
+# 六、几何构造（全部 1/256 定点入参）
+# ----------------------------------------------------------------
+
+# 椭圆/圆：四段 κ 三次曲线（与 hub_gpath 的 gpath_ellipse_segs 同式，入参定点化）
+fn svg_emit_ellipse(path: HubGPath, cx: I32, cy: I32, rx: I32, ry: I32) -> Void:
+    let kx: I32 = svg_shr8(rx * 141)
+    let ky: I32 = svg_shr8(ry * 141)
+    let lx: I32 = cx - rx
+    let hx: I32 = cx + rx
+    let uy: I32 = cy - ry
+    let dy2: I32 = cy + ry
+    hub_gpath_move_to(path, hx, cy)
+    hub_gpath_cubic_to(path, hx, cy + ky, cx + kx, dy2, cx, dy2)
+    hub_gpath_cubic_to(path, cx - kx, dy2, lx, cy + ky, lx, cy)
+    hub_gpath_cubic_to(path, lx, cy - ky, cx - kx, uy, cx, uy)
+    hub_gpath_cubic_to(path, cx + kx, uy, hx, cy - ky, hx, cy)
+    hub_gpath_close(path)
+    return
+
+# 矩形（圆角可选）：四条直边夹四个 κ 圆角（与 hub_gpath_add_round_rect 同式，定点化）
+fn svg_emit_round_rect(path: HubGPath, x0: I32, y0: I32, x1: I32, y1: I32, r: I32) -> Void:
+    let rr: I32 = r
+    when rr * 2 > x1 - x0:
+        rr = svg_half(x1 - x0)
+    when rr * 2 > y1 - y0:
+        rr = svg_half(y1 - y0)
+    let k: I32 = svg_shr8(rr * 141)
+    hub_gpath_move_to(path, x0 + rr, y0)
+    hub_gpath_line_to(path, x1 - rr, y0)
+    hub_gpath_cubic_to(path, x1 - rr + k, y0, x1, y0 + rr - k, x1, y0 + rr)
+    hub_gpath_line_to(path, x1, y1 - rr)
+    hub_gpath_cubic_to(path, x1, y1 - rr + k, x1 - rr + k, y1, x1 - rr, y1)
+    hub_gpath_line_to(path, x0 + rr, y1)
+    hub_gpath_cubic_to(path, x0 + rr - k, y1, x0, y1 - rr + k, x0, y1)
+    hub_gpath_line_to(path, x0, y0 + rr)
+    hub_gpath_cubic_to(path, x0, y0 + rr - k, x0 + rr - k, y0, x0 + rr, y0)
+    hub_gpath_close(path)
+    return
+
+# points 属性 → 折线/多边形。少于两对不成线，拒。
+fn svg_parse_points(p: Ptr, i0: I32, endi: I32, path: HubGPath, do_close: I32) -> I32:
+    let i: I32 = gsvg_skip_ws(p, i0, endi)
+    let first: I32 = 1
+    let cnt: I32 = 0
+    loop:
+        when i >= endi:
+            break
+        let nx: SvgNum = svg_scan_num(p, i, endi)
+        when nx.idx < 0:
+            return 0 - 1
+        let ny: SvgNum = svg_scan_num(p, nx.idx, endi)
+        when ny.idx < 0:
+            return 0 - 1
+        when first != 0:
+            hub_gpath_move_to(path, nx.v, ny.v)
+            first = 0
+        else:
+            hub_gpath_line_to(path, nx.v, ny.v)
+        cnt = cnt + 1
+        i = gsvg_skip_ws(p, ny.idx, endi)
+    when cnt < 2:
+        return 0 - 1
+    when do_close != 0:
+        hub_gpath_close(path)
+    return 0
+
+# ----------------------------------------------------------------
+# 七、弧线：端点参数化 → 圆心参数化 → 定点采样
+# 入参全定点；rot ≠ 0、零弦、零/负半径在调用侧已拒。
+# cos/sin(θ1) 与 cos/sin(θ2) 由圆心偏移代数式直接给出（起点不需 atan2）；
+# Δθ 的 cos/sin 由乘积式合成后一次 vectoring CORDIC 求角；步进角再走旋转 CORDIC。
+# 采样终点强制落到名义端点 (x2, y2)——消除旋转累加的漂移，后续命令的坐标状态不歪。
+# ----------------------------------------------------------------
+
+fn svg_arc_to(path: HubGPath, x1: I32, y1: I32, x2: I32, y2: I32, rx0: I32, ry0: I32, laf: I32, saf: I32) -> I32:
+    let rx: I32 = rx0
+    let ry: I32 = ry0
+    let x1p: I32 = svg_half(x1 - x2)
+    let y1p: I32 = svg_half(y1 - y2)
+    # Λ = x1'²/rx² + y1'²/ry²（定点 ×65536；先除后平方，防溢出）
+    let qx: I64 = ((svg_abs_i(x1p) as I64) * 256 as I64) / (rx as I64)
+    let qy: I64 = ((svg_abs_i(y1p) as I64) * 256 as I64) / (ry as I64)
+    let lam: I64 = qx * qx + qy * qy
+    when lam == 0 as I64:
+        # 定点下溢：弦长相对半径极小，弧在这一格里与弦的像素差小于半格 → 诚实退直线
+        hub_gpath_line_to(path, x2, y2)
+        return 0
+    when lam > 65536 as I64:
+        # 半径装不下这条弦：按规范放大半径再走（放大后仍超上限 → 拒收）
+        let s: I64 = gfx_isqrt(lam)
+        let nr: I64 = ((rx as I64) * s) >> 8
+        when nr > SVG_COORD_MAX as I64:
+            return 0 - 1
+        rx = nr as I32
+        let nr2: I64 = ((ry as I64) * s) >> 8
+        when nr2 > SVG_COORD_MAX as I64:
+            return 0 - 1
+        ry = nr2 as I32
+        let qx2: I64 = ((svg_abs_i(x1p) as I64) * 256 as I64) / (rx as I64)
+        let qy2: I64 = ((svg_abs_i(y1p) as I64) * 256 as I64) / (ry as I64)
+        lam = qx2 * qx2 + qy2 * qy2
+    # c² = (1−Λ)/Λ；Λ 定点 ×65536 → c 定点 = isqrt(((65536−Λ)<<16)/Λ)
+    # （Λ ≥ 65536 来自 isqrt 向下取整的残余——圆心落在弦中点，半椭圆，确定性退化）
+    let c_fix: I64 = 0 as I64
+    when lam < 65536 as I64:
+        c_fix = gfx_isqrt((((65536 as I64) - lam) << 16) / lam)
+    let sgn: I32 = 1
+    when laf == saf:
+        sgn = 0 - 1
+    # 圆心偏移：cx' = sgn·c·rx·y1'/ry，cy' = −sgn·c·ry·x1'/rx
+    # 逐步除防溢出；结果按椭圆方程 |cx'| ≤ rx + |x1'| 钳界（一致输入下自动满足）
+    let ac: I32 = c_fix as I32
+    let t1: I64 = (ac as I64) * (rx as I64)
+    let t2: I64 = t1 / (ry as I64)
+    let t3: I64 = t2 * (svg_abs_i(y1p) as I64)
+    let mcx: I64 = t3 >> 8
+    when mcx > (SVG_COORD_MAX * 2) as I64:
+        mcx = (SVG_COORD_MAX * 2) as I64
+    let cxp: I32 = mcx as I32
+    let sy1: I32 = sgn
+    when y1p < 0:
+        sy1 = 0 - sy1
+    when sy1 < 0:
+        cxp = 0 - cxp
+    let t5: I64 = (ac as I64) * (ry as I64)
+    let t6: I64 = t5 / (rx as I64)
+    let t7: I64 = t6 * (svg_abs_i(x1p) as I64)
+    let mcy: I64 = t7 >> 8
+    when mcy > (SVG_COORD_MAX * 2) as I64:
+        mcy = (SVG_COORD_MAX * 2) as I64
+    let cyp: I32 = mcy as I32
+    let sy2: I32 = 0 - sgn
+    when x1p < 0:
+        sy2 = 0 - sy2
+    when sy2 < 0:
+        cyp = 0 - cyp
+    let cx: I32 = svg_half(x1 + x2) + cxp
+    let cy: I32 = svg_half(y1 + y2) + cyp
+    # θ1 / θ2 的 cos/sin（带符号 ÷ 正半径）
+    let cos1: I32 = svg_div_sn(svg_shl(x1p - cxp, 8), rx)
+    let sin1: I32 = svg_div_sn(svg_shl(y1p - cyp, 8), ry)
+    let cos2: I32 = svg_div_sn(svg_shl(0 - x1p - cxp, 8), rx)
+    let sin2: I32 = svg_div_sn(svg_shl(0 - y1p - cyp, 8), ry)
+    # Δθ 的 cos/sin（乘积式：sin(θ2−θ1) = s2·c1 − c2·s1）
+    let cosd: I32 = svg_shr8(cos1 * cos2 + sin1 * sin2)
+    let sind: I32 = svg_shr8(sin2 * cos1 - cos2 * sin1)
+    let dth: I32 = svg_atan2(sind, cosd)
+    when saf == 0 && dth > 0:
+        dth = dth - SVG_ANG_2PI
+    when saf == 1 && dth < 0:
+        dth = dth + SVG_ANG_2PI
+    when dth == 0:
+        return 0                    # 零扫掠： nothing to draw（零弦已在装载侧拒）
+    let adth: I32 = svg_abs_i(dth)
+    let k: I32 = (adth + SVG_STEP - 1) / SVG_STEP
+    when k < 1:
+        k = 1
+    when k > SVG_SAMPLE_MAX:
+        k = SVG_SAMPLE_MAX
+    let sc: SvgSC = svg_sincos(svg_div_sn(dth, k))
+    # 组旋转采样 i = 1..k−1；最后一点强制落 (x2, y2)
+    let cc: I32 = cos1
+    let ss: I32 = sin1
+    let i: I32 = 1
+    loop:
+        when i >= k:
+            break
+        let ncc: I32 = svg_shr8(cc * sc.c - ss * sc.s)
+        let nss: I32 = svg_shr8(ss * sc.c + cc * sc.s)
+        cc = ncc
+        ss = nss
+        hub_gpath_line_to(path, cx + svg_shr8(rx * cc), cy + svg_shr8(ry * ss))
+        i = i + 1
+    hub_gpath_line_to(path, x2, y2)
+    return 0
+
+fn svg_abs_i(v: I32) -> I32:
+    when v < 0:
+        return 0 - v
+    return v
+
+# ----------------------------------------------------------------
+# 八、d 命令解释器
+# M m L l H h V v C c S s Q q T t A a Z z；命令字母可省略（隐式重复），
+# M 的后续坐标对按 L 解释（first 旗区分首对 move 与后续 line）。
+# 第一命令必须是 M/m（没有起点的路径画不成）。S/T 的反射按**有效前一命令**判定
+# （M 的后续对按 L 记，曲线反射随之复位）。A：rot ≠ 0、负半径、flag 非 0/1、
+# 零弦一律拒收（语料全零旋转；零弦弧在 24px 格里要么画不出要么整圆，不猜）；
+# rx/ry 为 0 按 SVG 规范 F.6.2 退直线。
+# ----------------------------------------------------------------
+
+fn svg_parse_d(p: Ptr, i0: I32, n: I32, path: HubGPath) -> I32:
+    let i: I32 = gsvg_skip_ws(p, i0, n)
+    when i >= n:
+        return 0 - 1
+    let c0: I32 = hub_ptr_read_u8(ptr_add(p, i)) as I32
+    when c0 != 77 && c0 != 109:
+        return 0 - 1
+    let cx: I32 = 0
+    let cy: I32 = 0
+    let sxx: I32 = 0
+    let syy: I32 = 0
+    let pc: I32 = 0
+    let prx: I32 = 0
+    let pry: I32 = 0
+    let pqx: I32 = 0
+    let pqy: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(ptr_add(p, i)) as I32
+        let cmd: I32 = c
+        when svg_is_cmd(c) != 0:
+            i = i + 1
+        else:
+            when pc == 0:
+                return 0 - 1
+            cmd = pc
+        when cmd == 90 || cmd == 122:
+            hub_gpath_close(path)
+            cx = sxx
+            cy = syy
+            pc = cmd
+            i = gsvg_skip_ws(p, i, n)
+        else:
+            let rel: I32 = 0
+            when cmd >= 97 && cmd <= 122:
+                rel = 1
+            let is_mv: I32 = 0
+            when cmd == 77 || cmd == 109:
+                is_mv = 1
+            let first: I32 = 1
+            loop:
+                i = gsvg_skip_ws(p, i, n)
+                when i >= n:
+                    break
+                let nc: I32 = hub_ptr_read_u8(ptr_add(p, i)) as I32
+                when nc == 90 || nc == 122:
+                    break
+                when svg_is_cmd(nc) != 0:
+                    break
+                when cmd == 72 || cmd == 104:       # H
+                    let h1: SvgNum = svg_scan_num(p, i, n)
+                    when h1.idx < 0:
+                        return 0 - 1
+                    let hx: I32 = h1.v
+                    when rel != 0:
+                        hx = hx + cx
+                    hub_gpath_line_to(path, hx, cy)
+                    cx = hx
+                    i = h1.idx
+                when cmd == 86 || cmd == 118:       # V
+                    let w1: SvgNum = svg_scan_num(p, i, n)
+                    when w1.idx < 0:
+                        return 0 - 1
+                    let wy: I32 = w1.v
+                    when rel != 0:
+                        wy = wy + cy
+                    hub_gpath_line_to(path, cx, wy)
+                    cy = wy
+                    i = w1.idx
+                when cmd == 76 || cmd == 108 || is_mv != 0 || cmd == 84 || cmd == 116:
+                    let a1: SvgNum = svg_scan_num(p, i, n)
+                    when a1.idx < 0:
+                        return 0 - 1
+                    let a2: SvgNum = svg_scan_num(p, a1.idx, n)
+                    when a2.idx < 0:
+                        return 0 - 1
+                    let tx: I32 = a1.v
+                    let ty: I32 = a2.v
+                    when rel != 0:
+                        tx = tx + cx
+                        ty = ty + cy
+                    when is_mv != 0 && first != 0:
+                        hub_gpath_move_to(path, tx, ty)
+                        sxx = tx
+                        syy = ty
+                    else:
+                        when cmd == 84 || cmd == 116:
+                            let rfx: I32 = cx
+                            let rfy: I32 = cy
+                            when pc == 81 || pc == 113 || pc == 84 || pc == 116:
+                                rfx = cx + cx - pqx
+                                rfy = cy + cy - pqy
+                            hub_gpath_quad_to(path, rfx, rfy, tx, ty)
+                            pqx = rfx
+                            pqy = rfy
+                        else:
+                            hub_gpath_line_to(path, tx, ty)
+                    cx = tx
+                    cy = ty
+                    i = a2.idx
+                when cmd == 81 || cmd == 113:       # Q
+                    let b1: SvgNum = svg_scan_num(p, i, n)
+                    when b1.idx < 0:
+                        return 0 - 1
+                    let b2: SvgNum = svg_scan_num(p, b1.idx, n)
+                    when b2.idx < 0:
+                        return 0 - 1
+                    let b3: SvgNum = svg_scan_num(p, b2.idx, n)
+                    when b3.idx < 0:
+                        return 0 - 1
+                    let b4: SvgNum = svg_scan_num(p, b3.idx, n)
+                    when b4.idx < 0:
+                        return 0 - 1
+                    let qx1: I32 = b1.v
+                    let qy1: I32 = b2.v
+                    let qex: I32 = b3.v
+                    let qey: I32 = b4.v
+                    when rel != 0:
+                        qx1 = qx1 + cx
+                        qy1 = qy1 + cy
+                        qex = qex + cx
+                        qey = qey + cy
+                    hub_gpath_quad_to(path, qx1, qy1, qex, qey)
+                    pqx = qx1
+                    pqy = qy1
+                    cx = qex
+                    cy = qey
+                    i = b4.idx
+                when cmd == 83 || cmd == 115:       # S
+                    let d1: SvgNum = svg_scan_num(p, i, n)
+                    when d1.idx < 0:
+                        return 0 - 1
+                    let d2: SvgNum = svg_scan_num(p, d1.idx, n)
+                    when d2.idx < 0:
+                        return 0 - 1
+                    let d3: SvgNum = svg_scan_num(p, d2.idx, n)
+                    when d3.idx < 0:
+                        return 0 - 1
+                    let d4: SvgNum = svg_scan_num(p, d3.idx, n)
+                    when d4.idx < 0:
+                        return 0 - 1
+                    let sx2: I32 = d1.v
+                    let sy2: I32 = d2.v
+                    let sex: I32 = d3.v
+                    let sey: I32 = d4.v
+                    when rel != 0:
+                        sx2 = sx2 + cx
+                        sy2 = sy2 + cy
+                        sex = sex + cx
+                        sey = sey + cy
+                    let c1x: I32 = cx
+                    let c1y: I32 = cy
+                    when pc == 67 || pc == 99 || pc == 83 || pc == 115:
+                        c1x = cx + cx - prx
+                        c1y = cy + cy - pry
+                    hub_gpath_cubic_to(path, c1x, c1y, sx2, sy2, sex, sey)
+                    prx = sx2
+                    pry = sy2
+                    cx = sex
+                    cy = sey
+                    i = d4.idx
+                when cmd == 67 || cmd == 99:        # C
+                    let e1: SvgNum = svg_scan_num(p, i, n)
+                    when e1.idx < 0:
+                        return 0 - 1
+                    let e2: SvgNum = svg_scan_num(p, e1.idx, n)
+                    when e2.idx < 0:
+                        return 0 - 1
+                    let e3: SvgNum = svg_scan_num(p, e2.idx, n)
+                    when e3.idx < 0:
+                        return 0 - 1
+                    let e4: SvgNum = svg_scan_num(p, e3.idx, n)
+                    when e4.idx < 0:
+                        return 0 - 1
+                    let e5: SvgNum = svg_scan_num(p, e4.idx, n)
+                    when e5.idx < 0:
+                        return 0 - 1
+                    let e6: SvgNum = svg_scan_num(p, e5.idx, n)
+                    when e6.idx < 0:
+                        return 0 - 1
+                    let ccx1: I32 = e1.v
+                    let ccy1: I32 = e2.v
+                    let ccx2: I32 = e3.v
+                    let ccy2: I32 = e4.v
+                    let ccex: I32 = e5.v
+                    let ccey: I32 = e6.v
+                    when rel != 0:
+                        ccx1 = ccx1 + cx
+                        ccy1 = ccy1 + cy
+                        ccx2 = ccx2 + cx
+                        ccy2 = ccy2 + cy
+                        ccex = ccex + cx
+                        ccey = ccey + cy
+                    hub_gpath_cubic_to(path, ccx1, ccy1, ccx2, ccy2, ccex, ccey)
+                    prx = ccx2
+                    pry = ccy2
+                    cx = ccex
+                    cy = ccey
+                    i = e6.idx
+                when cmd == 65 || cmd == 97:        # A
+                    let f1: SvgNum = svg_scan_num(p, i, n)
+                    when f1.idx < 0:
+                        return 0 - 1
+                    let f2: SvgNum = svg_scan_num(p, f1.idx, n)
+                    when f2.idx < 0:
+                        return 0 - 1
+                    let f3: SvgNum = svg_scan_num(p, f2.idx, n)
+                    when f3.idx < 0:
+                        return 0 - 1
+                    let f4: SvgNum = svg_scan_num(p, f3.idx, n)
+                    when f4.idx < 0:
+                        return 0 - 1
+                    let f5: SvgNum = svg_scan_num(p, f4.idx, n)
+                    when f5.idx < 0:
+                        return 0 - 1
+                    let f6: SvgNum = svg_scan_num(p, f5.idx, n)
+                    when f6.idx < 0:
+                        return 0 - 1
+                    let f7: SvgNum = svg_scan_num(p, f6.idx, n)
+                    when f7.idx < 0:
+                        return 0 - 1
+                    when f3.v != 0:
+                        return 0 - 1                # x 轴旋转：语料零旋转，非零拒收
+                    when f1.v < 0 || f2.v < 0:
+                        return 0 - 1                # 负半径不是弧
+                    # 旗标是定点数："1" 扫出来是 256 —— 校验比 0/256，进门先归一化成 0/1
+                    when f4.v != 0 && f4.v != 256:
+                        return 0 - 1                # large-arc 只认 0/1
+                    when f5.v != 0 && f5.v != 256:
+                        return 0 - 1                # sweep 只认 0/1
+                    let lafb: I32 = 0
+                    when f4.v != 0:
+                        lafb = 1
+                    let safb: I32 = 0
+                    when f5.v != 0:
+                        safb = 1
+                    let aex: I32 = f6.v
+                    let aey: I32 = f7.v
+                    when rel != 0:
+                        aex = aex + cx
+                        aey = aey + cy
+                    when f1.v == 0 || f2.v == 0:
+                        hub_gpath_line_to(path, aex, aey)       # F.6.2：零半径退直线
+                    else:
+                        when aex == cx && aey == cy:
+                            return 0 - 1            # 零弦：要么画不出要么整圆，不猜
+                        else:
+                            let arcrc: I32 = svg_arc_to(path, cx, cy, aex, aey, f1.v, f2.v, lafb, safb)
+                            when arcrc != 0:
+                                return 0 - 1
+                    cx = aex
+                    cy = aey
+                    i = f7.idx
+                first = 0
+            when first != 0:
+                return 0 - 1                        # 命令后面没有坐标 = 语法坏
+            # 反射语义按**有效**前一命令记：M 的后续对是 L，A/Q/C 各归各类
+            pc = cmd
+            when is_mv != 0:
+                pc = 76
+    return 0
+
+# ----------------------------------------------------------------
+# 九、片段解析：元素/属性四张白名单 → 每元素一段
+# ----------------------------------------------------------------
+
+# 值子串 [vs, ve) 扫一个数进 cell@0；尾部只许空白。回 0 = 成功。
+fn svg_num_to(p: Ptr, vs: I32, ve: I32, cell: Ptr) -> I32:
+    let r: SvgNum = svg_scan_num(p, vs, ve)
+    when r.idx < 0:
+        return 0 - 1
+    let j: I32 = gsvg_skip_ws(p, r.idx, ve)
+    when j != ve:
+        return 0 - 1
+    ptr_write_i32(cell, r.v)
+    return 0
+
+# 放掉一段数组的全部节点缓冲与数组本体
+fn svg_free_all(segs: Ptr, seg_n: I32) -> Void:
+    when segs == 0 as Ptr:
+        return
+    let k: I32 = 0
+    loop:
+        when k >= seg_n:
+            break
+        let np: Ptr = ptr_read_ptr(ptr_add(segs, k * SVG_SEG_SIZE + 12))
+        when np != 0 as Ptr:
+            ptr_free(np)
+        k = k + 1
+    ptr_free(segs)
+    return
+
+fn gui_svg_parse_fragment(text: Ptr, dfl: SvgDefaults, out: Ptr) -> I32:
+    when text == 0 || out == 0:
+        return GUI_ERR_ARG
+    let n: I32 = hub_strlen(text)
+    when n <= 0:
+        return GUI_ERR_SURFACE
+    let cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when cell == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    let cap: I32 = 4
+    let segs: Ptr = ptr_calloc(4 as U64, SVG_SEG_SIZE as U64)
+    when segs == 0 as Ptr:
+        ptr_free(cell)
+        return GUI_ERR_NOMEM
+    let seg_n: I32 = 0
+    let i: I32 = 0
+    let elems: I32 = 0
+    let rc: I32 = 0
+    loop:
+        i = gsvg_skip_ws(text, i, n)
+        when i >= n:
+            break
+        elems = elems + 1
+        when elems > 512:
+            rc = GUI_ERR_SURFACE            # 片段超长：上限先于内容
+            break
+        when hub_ptr_read_u8(ptr_add(text, i)) != 60:
+            rc = GUI_ERR_SURFACE            # '<' 外的字符不是本层的素材
+            break
+        i = i + 1
+        # 元素名
+        let ens: I32 = i
+        loop:
+            when i >= n:
+                break
+            let ec: I32 = hub_ptr_read_u8(ptr_add(text, i)) as I32
+            when (ec >= 97 && ec <= 122) || (ec >= 65 && ec <= 90):
+                i = i + 1
+            else:
+                break
+        let enl: I32 = i - ens
+        when enl <= 0:
+            rc = GUI_ERR_SURFACE
+            break
+        let el: I32 = svg_elem_of(text, ens, enl)
+        when el == 0:
+            rc = GUI_ERR_SURFACE            # 元素不在册（text/g/…）
+            break
+        # —— 属性区（自闭合收口）——
+        let ds: I32 = 0
+        let dl: I32 = 0
+        let ptss: I32 = 0
+        let ptsl: I32 = 0
+        let fills: I32 = 0
+        let filll: I32 = 0
+        let strokes: I32 = 0
+        let strokel: I32 = 0
+        let hd: I32 = 0
+        let hpts: I32 = 0
+        let hfill: I32 = 0
+        let hstroke: I32 = 0
+        let hsw: I32 = 0
+        let hcx: I32 = 0
+        let hcy: I32 = 0
+        let hr: I32 = 0
+        let hrx: I32 = 0
+        let hry: I32 = 0
+        let hx: I32 = 0
+        let hy: I32 = 0
+        let hw: I32 = 0
+        let hh: I32 = 0
+        let hx1: I32 = 0
+        let hy1: I32 = 0
+        let hx2: I32 = 0
+        let hy2: I32 = 0
+        let vcx: I32 = 0
+        let vcy: I32 = 0
+        let vr: I32 = 0
+        let vrx: I32 = 0
+        let vry: I32 = 0
+        let vx: I32 = 0
+        let vy: I32 = 0
+        let vw: I32 = 0
+        let vh: I32 = 0
+        let vx1: I32 = 0
+        let vy1: I32 = 0
+        let vx2: I32 = 0
+        let vy2: I32 = 0
+        let vsw: I32 = 0
+        loop:
+            i = gsvg_skip_ws(text, i, n)
+            when i >= n:
+                rc = GUI_ERR_SURFACE        # 标签没收口
+                break
+            let ac: I32 = hub_ptr_read_u8(ptr_add(text, i)) as I32
+            when ac == 62:
+                rc = GUI_ERR_SURFACE        # 语料全自闭合；开放标签是没见过的结构
+                break
+            when ac == 47:
+                i = i + 1
+                when i < n:
+                    when hub_ptr_read_u8(ptr_add(text, i)) == 62:
+                        i = i + 1
+                    else:
+                        rc = GUI_ERR_SURFACE
+                else:
+                    rc = GUI_ERR_SURFACE
+                break
+            let ans: I32 = i
+            loop:
+                when i >= n:
+                    break
+                let nc2: I32 = hub_ptr_read_u8(ptr_add(text, i)) as I32
+                when (nc2 >= 97 && nc2 <= 122) || nc2 == 45 || (nc2 >= 48 && nc2 <= 57):
+                    i = i + 1
+                else:
+                    break
+            let anl: I32 = i - ans
+            when anl <= 0:
+                rc = GUI_ERR_SURFACE
+                break
+            i = gsvg_skip_ws(text, i, n)
+            when i >= n:
+                rc = GUI_ERR_SURFACE        # 属性名后没有 '='
+                break
+            when hub_ptr_read_u8(ptr_add(text, i)) != 61:
+                rc = GUI_ERR_SURFACE        # 属性名后没有 '='
+                break
+            i = gsvg_skip_ws(text, i + 1, n)
+            when i >= n:
+                rc = GUI_ERR_SURFACE        # 值必须双引号（语料口径）
+                break
+            when hub_ptr_read_u8(ptr_add(text, i)) != 34:
+                rc = GUI_ERR_SURFACE        # 值必须双引号（语料口径）
+                break
+            i = i + 1
+            let vs: I32 = i
+            loop:
+                when i >= n:
+                    rc = GUI_ERR_SURFACE    # 引号没收口
+                    break
+                when hub_ptr_read_u8(ptr_add(text, i)) == 34:
+                    break
+                i = i + 1
+            when rc != 0:
+                break
+            let ve: I32 = i
+            i = i + 1
+            let av: I32 = svg_attr_of(text, ans, anl)
+            when av == 0:
+                rc = GUI_ERR_SURFACE        # 属性不在册
+                break
+            when av == SVG_A_D:
+                ds = vs
+                dl = ve - vs
+                hd = 1
+            when av == SVG_A_POINTS:
+                ptss = vs
+                ptsl = ve - vs
+                hpts = 1
+            when av == SVG_A_FILL:
+                fills = vs
+                filll = ve - vs
+                hfill = 1
+            when av == SVG_A_STROKE:
+                strokes = vs
+                strokel = ve - vs
+                hstroke = 1
+            when av == SVG_A_CX:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vcx = ptr_read_i32(cell)
+                    hcx = 1
+            when av == SVG_A_CY:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vcy = ptr_read_i32(cell)
+                    hcy = 1
+            when av == SVG_A_R:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vr = ptr_read_i32(cell)
+                    hr = 1
+            when av == SVG_A_RX:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vrx = ptr_read_i32(cell)
+                    hrx = 1
+            when av == SVG_A_RY:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vry = ptr_read_i32(cell)
+                    hry = 1
+            when av == SVG_A_X:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vx = ptr_read_i32(cell)
+                    hx = 1
+            when av == SVG_A_Y:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vy = ptr_read_i32(cell)
+                    hy = 1
+            when av == SVG_A_WIDTH:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vw = ptr_read_i32(cell)
+                    hw = 1
+            when av == SVG_A_HEIGHT:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vh = ptr_read_i32(cell)
+                    hh = 1
+            when av == SVG_A_X1:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vx1 = ptr_read_i32(cell)
+                    hx1 = 1
+            when av == SVG_A_Y1:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vy1 = ptr_read_i32(cell)
+                    hy1 = 1
+            when av == SVG_A_X2:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vx2 = ptr_read_i32(cell)
+                    hx2 = 1
+            when av == SVG_A_Y2:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vy2 = ptr_read_i32(cell)
+                    hy2 = 1
+            when av == SVG_A_SW:
+                when svg_num_to(text, vs, ve, cell) != 0:
+                    rc = GUI_ERR_SURFACE
+                else:
+                    vsw = ptr_read_i32(cell)
+                    when vsw < 1 || vsw > 16384:
+                        rc = GUI_ERR_SURFACE    # 描边宽至少 1/256 单位、至多 64 单位
+                    else:
+                        hsw = 1
+            when rc != 0:
+                break
+        when rc != 0:
+            break
+        # —— 涂法解析：fill/stroke 只认 none 与 currentColor ——
+        let fill_leg: I32 = dfl.fill_cur
+        when rc == 0 && hfill != 0:
+            when svg_sub_is(text, fills, filll, "currentColor" as Ptr) != 0:
+                fill_leg = 1
+            else:
+                when svg_sub_is(text, fills, filll, "none" as Ptr) != 0:
+                    fill_leg = 0
+                else:
+                    rc = GUI_ERR_SURFACE
+        let stroke_leg: I32 = dfl.stroke_cur
+        when rc == 0 && hstroke != 0:
+            when svg_sub_is(text, strokes, strokel, "currentColor" as Ptr) != 0:
+                stroke_leg = 1
+            else:
+                when svg_sub_is(text, strokes, strokel, "none" as Ptr) != 0:
+                    stroke_leg = 0
+                else:
+                    rc = GUI_ERR_SURFACE
+        let sw_eff: I32 = dfl.sw
+        when rc == 0 && hsw != 0:
+            sw_eff = vsw
+        # —— 无墨元素（fill=none 且 stroke=none）：属性已验，跳过不产段 ——
+        when rc == 0 && fill_leg != 0:
+            when stroke_leg != 0:
+                when seg_n >= SVG_SEG_MAX:
+                    rc = GUI_ERR_SURFACE
+            else:
+                when seg_n >= SVG_SEG_MAX:
+                    rc = GUI_ERR_SURFACE
+        when rc == 0 && (fill_leg != 0 || stroke_leg != 0):
+            let path: HubGPath = hub_gpath_create()
+            let brc: I32 = 0
+            when el == SVG_EL_PATH:
+                when hd != 0:
+                    brc = svg_parse_d(text, ds, ds + dl, path)
+                else:
+                    brc = 0 - 1
+            when el == SVG_EL_CIRCLE && brc == 0:
+                when hcx != 0 && hcy != 0 && hr != 0:
+                    svg_emit_ellipse(path, vcx, vcy, vr, vr)
+                else:
+                    brc = 0 - 1
+            when el == SVG_EL_ELLIPSE && brc == 0:
+                when hcx != 0 && hcy != 0 && hrx != 0 && hry != 0:
+                    svg_emit_ellipse(path, vcx, vcy, vrx, vry)
+                else:
+                    brc = 0 - 1
+            when el == SVG_EL_RECT && brc == 0:
+                when hx != 0 && hy != 0 && hw != 0 && hh != 0:
+                    when vw <= 0 || vh <= 0:
+                        brc = 0 - 1             # 零宽零高不成像
+                    else:
+                        let rr0: I32 = 0
+                        when hrx != 0:
+                            rr0 = vrx
+                        when rr0 < 0:
+                            brc = 0 - 1         # 负圆角不是矩形
+                        else:
+                            svg_emit_round_rect(path, vx, vy, vx + vw, vy + vh, rr0)
+                else:
+                    brc = 0 - 1
+            when el == SVG_EL_LINE && brc == 0:
+                when hx1 != 0 && hy1 != 0 && hx2 != 0 && hy2 != 0:
+                    hub_gpath_move_to(path, vx1, vy1)
+                    hub_gpath_line_to(path, vx2, vy2)
+                else:
+                    brc = 0 - 1
+            when (el == SVG_EL_POLYLINE || el == SVG_EL_POLYGON) && brc == 0:
+                when hpts != 0:
+                    let pcl: I32 = 0
+                    when el == SVG_EL_POLYGON:
+                        pcl = 1
+                    brc = svg_parse_points(text, ptss, ptss + ptsl, path, pcl)
+                else:
+                    brc = 0 - 1
+            when brc != 0:
+                hub_gpath_free(path)
+                rc = GUI_ERR_SURFACE
+            else:
+                when path.len == 0:
+                    hub_gpath_free(path)
+                    rc = GUI_ERR_SURFACE        # 命令全空：一格墨都没有
+                else:
+                    when seg_n == cap:
+                        let nc3: I32 = cap * 2
+                        let ns2: Ptr = ptr_calloc(nc3 as U64, SVG_SEG_SIZE as U64)
+                        when ns2 == 0 as Ptr:
+                            hub_gpath_free(path)
+                            rc = GUI_ERR_NOMEM
+                        else:
+                            ptr_memcpy(ns2, segs, (seg_n * SVG_SEG_SIZE) as U64)
+                            ptr_free(segs)
+                            segs = ns2
+                            cap = nc3
+                    when rc == 0:
+                        let sg: SvgSeg
+                        sg.fill = fill_leg
+                        sg.stroke = stroke_leg
+                        sg.sw = sw_eff
+                        sg.ptr = path.ptr
+                        sg.len = path.len
+                        *(ptr_add(segs, seg_n * SVG_SEG_SIZE) as *SvgSeg) = sg
+                        seg_n = seg_n + 1
+        when rc != 0:
+            break
+    ptr_free(cell)
+    when rc != 0:
+        svg_free_all(segs, seg_n)
+        return rc
+    when seg_n == 0:
+        ptr_free(segs)
+        return GUI_ERR_SURFACE                  # 全片段无一格墨：不是图标
+    let gm: SvgGeom
+    gm.segs = segs
+    gm.seg_n = seg_n
+    gm.w = 0
+    gm.h = 0
+    *(out as *SvgGeom) = gm
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 十、绘制：一份几何 → 表面像素（色 = 调用方的 fg）
+# ----------------------------------------------------------------
+
+fn gui_svg_paint(img: HubImage, g: Ptr, dx: I32, dy: I32, fore: HubColor) -> I32:
+    when g == 0:
+        return GUI_ERR_ARG
+    let gm: SvgGeom = *(g as *SvgGeom)
+    when gm.w <= 0 || gm.h <= 0 || gm.segs == 0 as Ptr || gm.seg_n <= 0:
+        return GUI_ERR_SURFACE
+    let total: I32 = 0
+    let bad: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= gm.seg_n:
+            break
+        let sp: Ptr = ptr_add(gm.segs, k * SVG_SEG_SIZE)
+        let sf: I32 = ptr_read_i32(sp)
+        let ss2: I32 = ptr_read_i32(ptr_add(sp, 4))
+        let sww: I32 = ptr_read_i32(ptr_add(sp, 8))
+        let np: Ptr = ptr_read_ptr(ptr_add(sp, 12))
+        let nl: I32 = ptr_read_i32(ptr_add(sp, 20))
+        when np != 0 as Ptr && nl > 0:
+            let p: HubGPath
+            p.ptr = np
+            p.len = nl
+            p.cap = nl
+            let ctx: HubCtx = hub_ctx_create()
+            # 墨不出格：钉在图标矩形里（与图集 blit 同一张契约）
+            gfx_set_viewport(img, ctx, dx, dy, dx + gm.w - 1, dy + gm.h - 1)
+            gfx_set_transform(ctx, dx, dy, GSVG_ONE, GSVG_ONE)
+            gfx_set_cap_join(ctx, HUB_GFX_CAP_ROUND, HUB_GFX_JOIN_ROUND)
+            gfx_set_fill_rule(ctx, HUB_GFX_FILL_NONZERO)
+            gfx_set_pen(ctx, fore)
+            when sf != 0:
+                let rf: I32 = gfx_fill_path(img, ctx, p)
+                when rf < 0:
+                    bad = 1
+                else:
+                    total = total + rf
+            when ss2 != 0:
+                let wd: I32 = (sww + 128) >> 8      # 设备像素（1:1 变换下 = 单位宽四舍五入）
+                when wd < 1:
+                    wd = 1
+                gfx_set_width(ctx, wd)
+                let rs: I32 = gfx_stroke_path(img, ctx, p)
+                when rs < 0:
+                    bad = 1
+                else:
+                    total = total + rs
+            hub_ctx_free(ctx)
+        k = k + 1
+    when bad != 0:
+        return GUI_ERR_SURFACE
+    return total
+
+# 放掉一个几何（幂等：放完整格归零，再放是无害的空操作）
+fn gui_svg_free_geom(g: Ptr) -> Void:
+    when g == 0:
+        return
+    let gm: SvgGeom = *(g as *SvgGeom)
+    svg_free_all(gm.segs, gm.seg_n)
+    ptr_memset(g, 0, SVG_GEOM_SIZE as U64)
+    return

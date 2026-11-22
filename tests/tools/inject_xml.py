@@ -115,7 +115,7 @@ INJECTIONS = [
 def run_gate():
     """跑一次门禁，返回 (状态, 打红 tag 列表)。状态 ∈ ok / red / compile / kill"""
     try:
-        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
+        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'], cwd=ROOT,
                            capture_output=True, timeout=180)
     except subprocess.TimeoutExpired:
         return 'kill', []

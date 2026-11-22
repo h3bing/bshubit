@@ -354,16 +354,58 @@ static inline void hub_arena_reset(void) {
     while (s) { char *n = *(char **)s; free(s); s = n; }
     _bscc_arena_head = NULL; _bscc_arena_cur = NULL; _bscc_arena_end = NULL;
 }
-/* Tier-2 真堆（跨 reset 存活对象） */
-static inline char *hub_heap_alloc(unsigned long long size) { return malloc(size ? size : 1); }
+/* Tier-2 真堆（跨 reset 存活对象）
+ * ★guard 版（2026-11-22，bug.md §322）：每块 [16B 头 | 载荷 | 8B 尾 canary]。
+ *   头 = magic(8) + size(8)；free 时校验 magic 与尾 canary —— 越界写/双重释放
+ *   在 free 那一刻当场 abort（崩点前置到破坏点），不再靠 ASLR 掷骰子。
+ *   调用面（全仓 161 处 hub_heap_*）进出都走这三个函数，guard 无缝覆盖。 */
+#define HUB_HEAP_GUARD_MAGIC 0x7C0DE7C0DE7C0DE7ULL
+#define HUB_HEAP_GUARD_TAIL  0xDEADC0DEu
+static inline char *hub_heap_alloc(unsigned long long size) {
+    char *base = (char*)malloc(size ? size + 32 : 32);
+    if (!base) return NULL;
+    *(unsigned long long*)base = HUB_HEAP_GUARD_MAGIC;
+    ((unsigned long long*)base)[1] = size;
+    *(unsigned long long*)(base + 8) = HUB_HEAP_GUARD_MAGIC;   /* 头尾双 magic：向前 8 字节越界也抓 */
+    if (size) memset(base + 16, 0, size);
+    *(unsigned int*)(base + 16 + size) = HUB_HEAP_GUARD_TAIL;
+    *(unsigned int*)(base + 20 + size) = HUB_HEAP_GUARD_TAIL;
+    return base + 16;
+}
 static inline char *hub_heap_dup(char *s) {
     if (!s) return NULL;
     unsigned long long n = strlen(s);
-    char *r = (char*)malloc(n + 1);
-    if (r) memcpy(r, s, n + 1);
-    return r;
+    char *base = (char*)malloc(n + 33);
+    if (!base) return NULL;
+    *(unsigned long long*)base = HUB_HEAP_GUARD_MAGIC;
+    ((unsigned long long*)base)[1] = n + 1;
+    *(unsigned long long*)(base + 8) = HUB_HEAP_GUARD_MAGIC;
+    if (n) memcpy(base + 16, s, n);
+    base[16 + n] = '\0';
+    *(unsigned int*)(base + 16 + n + 1) = HUB_HEAP_GUARD_TAIL;
+    *(unsigned int*)(base + 20 + n + 1) = HUB_HEAP_GUARD_TAIL;
+    return base + 16;
 }
-static inline void hub_heap_free(char *ptr) { free(ptr); }
+static inline void hub_heap_free(char *ptr) {
+    if (!ptr) return;
+    char *base = ptr - 16;
+    if (*(unsigned long long*)base != HUB_HEAP_GUARD_MAGIC ||
+        *(unsigned long long*)(base + 8) != HUB_HEAP_GUARD_MAGIC) {
+        fprintf(stderr, "[HG] free: bad magic ptr=%p head=%llx/%llx\n",
+                (void*)ptr,
+                *(unsigned long long*)base, *(unsigned long long*)(base + 8));
+        abort();
+    }
+    unsigned long long sz = ((unsigned long long*)base)[1];
+    if (*(unsigned int*)(base + 16 + sz) != HUB_HEAP_GUARD_TAIL ||
+        *(unsigned int*)(base + 20 + sz) != HUB_HEAP_GUARD_TAIL) {
+        fprintf(stderr, "[HG] free: tail overrun ptr=%p size=%llu tail=%x/%x\n",
+                (void*)ptr, sz,
+                *(unsigned int*)(base + 16 + sz), *(unsigned int*)(base + 20 + sz));
+        abort();
+    }
+    free(base);
+}
 
 static int _bscc_alloc_count = 0;
 static inline Ptr hub_alloc(unsigned long long size) {
@@ -729,12 +771,63 @@ static inline I32 hub_system(char *cmd) {
     return (I32)system(cmd);
 }
 
+/* popen 封装：Windows 用 _popen/_pclose，Unix 用 popen/pclose。
+   返回 FILE*（作为 Ptr），失败返回 0。mode 为 "r"/"w"。 */
+static inline Ptr hub_popen(char *cmd, char *mode) {
+    if (!cmd || !mode) return 0;
+#ifdef _WIN32
+    return (Ptr)_popen(cmd, mode);
+#else
+    return (Ptr)popen(cmd, mode);
+#endif
+}
+
+static inline I32 hub_pclose(Ptr f) {
+    if (!f) return -1;
+#ifdef _WIN32
+    return (I32)_pclose((FILE*)f);
+#else
+    return (I32)pclose((FILE*)f);
+#endif
+}
+
+/* 从 FILE* 读全部内容到新分配的堆缓冲区（含 NUL 终止），返回字节数（不含 NUL） */
+static inline I32 hub_read_all(Ptr f, Ptr *out) {
+    if (!f || !out) return -1;
+    size_t cap = 4096, len = 0;
+    char *buf = (char*)malloc(cap);
+    if (!buf) return -1;
+    for (;;) {
+        if (len + 1 >= cap) {
+            size_t ncap = cap * 2;
+            char *nb = (char*)realloc(buf, ncap);
+            if (!nb) { free(buf); return -1; }
+            buf = nb; cap = ncap;
+        }
+        size_t got = fread(buf + len, 1, cap - len - 1, (FILE*)f);
+        len += got;
+        if (got == 0) break;
+    }
+    buf[len] = 0;
+    *out = (Ptr)buf;
+    return (I32)len;
+}
+
 static inline I32 hub_getpid(void) {
 #ifdef _WIN32
     return (I32)GetCurrentProcessId();
 #else
     return (I32)getpid();
 
+#endif
+}
+
+/* 平台检测：返回静态串 "windows" / "unix"，供 BS 层选择兼容代码路径 */
+static inline Ptr hub_platform(void) {
+#ifdef _WIN32
+    return (Ptr)"windows";
+#else
+    return (Ptr)"unix";
 #endif
 }
 
@@ -1094,8 +1187,29 @@ static inline I32        hub_bscc_write(FileHandle f, const Ptr buf, I32 n) {
 static inline I32 hub_sys_open(char *path, int flags, int mode) {
     return (I32)open(path, flags, mode);
 }
+/* ★先套接字、再文件（§291）：Windows 的 SOCKET 是**内核句柄**，不进 CRT 的 fd 表，
+   所以 `close(fd)` 对它只会回 EBADF **而什么都不关** —— 套接字一直开着，对端永远等不到
+   EOF，punp/recv 就阻塞到门禁超时（tls_record 的 `tr.w-eof` 那一格实测挂 200s+、输出 0 行）。
+   closesocket 对非套接字句柄回 WSAENOTSOCK 且不动它，所以这个「先试套接字」的次序是安全的；
+   反过来（先 close）就丢了真正的套接字。unix 一侧 fd 与 socket 同源，无需分派。 */
 static inline I32 hub_sys_close(int fd) {
+#ifdef _WIN32
+    hub_wsa_ensure();
+    /* 不用 `SOCKET` 类型、也不直接调 closesocket：内嵌 tcc 没有 winsock.h，
+       那个 typedef 根本不存在（同 hub_wsa_ensure 的理由，见 §291）。走运行期取址，
+       句柄按 pointer 宽度传（win64 的 SOCKET 是 UINT_PTR，截成 int 会丢高位）。 */
+    {
+        HMODULE h = GetModuleHandleA("ws2_32.dll");
+        if (h) {
+            int (WINAPI *pClose)(void *) =
+                (int (WINAPI *)(void *))GetProcAddress(h, "closesocket");
+            if (pClose && pClose((void *)(size_t)(long long)fd) == 0) return 0;
+        }
+    }
     return (I32)close(fd);
+#else
+    return (I32)close(fd);
+#endif
 }
 static inline I32 hub_sys_read(int fd, char *buf, U64 count) {
     return (I32)read(fd, buf, count);
@@ -1188,6 +1302,56 @@ static inline I32 hub_kill(I32 pid, int sig) {
     (void)pid; (void)sig; return -1;
 #else
     return (I32)kill((pid_t)pid, sig);
+#endif
+}
+
+/* run_wait — 跑一条**命令行**、等它结束、带回退出码；timeout_ms>0 时到点强杀回 124（§291）。
+   Windows 侧此前没有任何带限时的启动原语：`_popen` 只能读到 EOF，读到 EOF 的前提是
+   子进程自己退出 —— 于是 `proc_capture` 的 timeout_ms 在 Windows 上**被整个忽略**，
+   agent 的 bash 工具遇到 `sleep 100000` 会一直挂着（门禁 t9-timeout 想要 124、实得 0）。
+   这里换成 CreateProcess + WaitForSingleObject(超时) + TerminateProcess。
+   返回值约定与 unix 的 `system()` 分开：本函数**只回退出码**（超时回 124），
+   不再有 wait status 的左移 8 位 —— 归一在 BS 侧（proc_run_code）。
+   命令行按 CreateProcessA 的要求是可写缓冲，这里拷贝一份再传。 */
+static inline I32 hub_run_wait(char *cmdline, I32 timeout_ms) {
+#ifdef _WIN32
+    if (!cmdline) return -1;
+    size_t n = strlen(cmdline);
+    char *buf = (char *)malloc(n + 1);
+    if (!buf) return -1;
+    memcpy(buf, cmdline, n + 1);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    I32 rc;
+    /* CREATE_NO_WINDOW(0x08000000)：被测程序是控制台程序，别给它弹窗 */
+    if (!CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0x08000000u, NULL, NULL, &si, &pi)) {
+        free(buf);
+        return -1;
+    }
+    DWORD w = WaitForSingleObject(pi.hProcess, (timeout_ms > 0) ? (DWORD)timeout_ms : 0xFFFFFFFFu);
+    if (w == 0x00000102u /* WAIT_TIMEOUT */) {
+        TerminateProcess(pi.hProcess, 124);
+        WaitForSingleObject(pi.hProcess, 5000);
+        rc = 124;
+    } else {
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        rc = (I32)code;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    free(buf);
+    return rc;
+#else
+    (void)timeout_ms;
+    if (!cmdline) return -1;
+    {
+        int st = system(cmdline);
+        return (I32)(st >> 8);   /* unix wait status → 退出码，与 Windows 侧同口径 */
+    }
 #endif
 }
 
@@ -1604,8 +1768,46 @@ static inline I32 hub_unlink(char *path) {
  * 网络 (BSD Socket)
  * ================================================================ */
 
+#ifdef _WIN32
+/* Winsock 进程级初始化（§291）：Windows 的 socket 族必须先 WSAStartup，
+   否则 socket()/gethostbyname() 一律回 WSANOTINITIALISED —— Linux 无此步，
+   所以整个网络/TLS 家族此前只在 Windows 上整片假红。★tcc 的内嵌头没有
+   winsock.h（WSADATA/WSAStartup 无声明，struct addrinfo 都是不完整类型），
+   所以这里走 GetProcAddress 取 WSAStartup —— ws2_32.dll 必已被本进程加载
+   （socket 符号就来自它），WSADATA 按文档给一块足够大的未初始化缓冲即可，
+   初始化方只写不读。懒初始化一次；进程退出不调 WSACleanup（短命进程无所谓，
+   长驻进程少一次反初始化竞态）。 */
+static int hub_wsa_done = 0;
+static inline void hub_wsa_ensure(void) {
+    if (!hub_wsa_done) {
+        HMODULE h = GetModuleHandleA("ws2_32.dll");
+        if (h) {
+            int (WINAPI *pStartup)(unsigned short, void *) =
+                (int (WINAPI *)(unsigned short, void *))GetProcAddress(h, "WSAStartup");
+            unsigned char buf[512];
+            if (pStartup) (void)pStartup(0x0202, buf);
+        }
+        hub_wsa_done = 1;
+    }
+}
+#else
+static inline void hub_wsa_ensure(void) {}
+#endif
+
+/* 最近一次 socket 调用的错误码（§291 新增）：Windows 回 WSAGetLastError()，
+   unix 回 errno。给网络域的诊断与门禁用 —— 此前 BS 侧只能看到 -1，
+   「bind 被拒」与「句柄无效」长一个样，排查全靠猜。 */
+static inline I32 hub_wsa_lasterror(void) {
+#ifdef _WIN32
+    return (I32)WSAGetLastError();
+#else
+    return (I32)errno;
+#endif
+}
+
 /* 创建套接字 */
 static inline I32 hub_socket(int domain, int type, int protocol) {
+    hub_wsa_ensure();
     return (I32)socket(domain, type, protocol);
 }
 
@@ -1701,6 +1903,29 @@ static inline I32 hub_send(int sockfd, char *buf, U64 len, int flags) {
 
 /* 接收 */
 static inline I32 hub_recv(int sockfd, char *buf, U64 len, int flags) {
+#ifdef _WIN32
+    /* MSG_DONTWAIT 是 Linux 的值（64），Winsock 里**没有这个 flag** —— 原样传给 recv
+       会回 WSAEINVAL(-1)，调用方（如 tls_handshake 的 drain）拿到 -1 就当「没数据」，
+       症状是「服务端明明收到 CH 却说自己一个字节没读到」。Windows 的等价语义是
+       「这一刻非阻塞」，用 ioctlsocket(FIONBIO) 临时切一下再切回来（同样走 GetProcAddress，
+       tcc 内嵌头没有 winsock.h，见 §291）。 */
+    if ((flags & 64) != 0) {
+        HMODULE h = GetModuleHandleA("ws2_32.dll");
+        if (h) {
+            int (WINAPI *pIoctl)(void *, long, void *) =
+                (int (WINAPI *)(void *, long, void *))GetProcAddress(h, "ioctlsocket");
+            if (pIoctl) {
+                unsigned long nb = 1;
+                if (pIoctl((void *)(size_t)(long long)sockfd, 0x8004667EL, &nb) == 0) {
+                    int r = (int)recv(sockfd, buf, (unsigned long long)len, flags & ~64);
+                    nb = 0;
+                    (void)pIoctl((void *)(size_t)(long long)sockfd, 0x8004667EL, &nb);
+                    return (I32)r;
+                }
+            }
+        }
+    }
+#endif
     return (I32)recv(sockfd, buf, (unsigned long long)len, flags);
 }
 
@@ -1708,6 +1933,152 @@ static inline I32 hub_recv(int sockfd, char *buf, U64 len, int flags) {
 static inline I32 hub_shutdown(int sockfd, int how) {
     return (I32)shutdown(sockfd, how);
 }
+
+/* run_wait_to — 同 hub_run_wait，但把子进程的 stdout **与** stderr 一起接到 out_path（§291）。
+   为什么不在命令行里写重定向：Windows 的 cmd 在 `/c "带引号的脚本" > "带引号的输出"` 这
+   种形态下会按引号剥离规则吃掉一半引号（实测 rc=1、输出文件不建）；把重定向挪进 .bat 的
+   括号块里虽然能跑，但**括号块是一次性解析的** —— 块内的 `%errorlevel%` 在进入块时就展开，
+   于是「编译失败」会被读成 0（agent_loop_min 的 compiles_ok 因此多算一次）。
+   两个坑都绕开：重定向交给 CreateProcess 的继承句柄，命令行只剩 `cmd /c "脚本"`。 */
+#ifdef _WIN32
+static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path) {
+    if (!cmdline || !out_path) return -1;
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = (unsigned long)sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = 1;
+    HANDLE hf = CreateFileA(out_path, 0x40000000u /* GENERIC_WRITE */,
+                            1u /* FILE_SHARE_READ */,
+                            &sa, 2u /* CREATE_ALWAYS */, 0x80u /* FILE_ATTRIBUTE_NORMAL */, NULL);
+    if (hf == (HANDLE)(long long)-1) return -1;
+    size_t n = strlen(cmdline);
+    char *buf = (char *)malloc(n + 1);
+    if (!buf) { CloseHandle(hf); return -1; }
+    memcpy(buf, cmdline, n + 1);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = 0x100u /* STARTF_USESTDHANDLES */;
+    si.hStdOutput = hf;
+    si.hStdError = hf;
+    si.hStdInput = GetStdHandle((unsigned long)-10 /* STD_INPUT_HANDLE */);
+    memset(&pi, 0, sizeof(pi));
+    I32 rc;
+    if (!CreateProcessA(NULL, buf, NULL, NULL, TRUE, 0x08000000u, NULL, NULL, &si, &pi)) {
+        free(buf); CloseHandle(hf);
+        return -1;
+    }
+    DWORD w = WaitForSingleObject(pi.hProcess, (timeout_ms > 0) ? (DWORD)timeout_ms : 0xFFFFFFFFu);
+    if (w == 0x00000102u) {
+        TerminateProcess(pi.hProcess, 124);
+        WaitForSingleObject(pi.hProcess, 5000);
+        rc = 124;
+    } else {
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        rc = (I32)code;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hf);
+    free(buf);
+    return rc;
+}
+#else
+static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path) {
+    (void)out_path;
+    return hub_run_wait(cmdline, timeout_ms);
+}
+#endif
+
+/* ================================================================
+ * 系统信任根（Windows 证书库 → PEM 包）（§291）
+ * unix 侧系统 CA 就是 `/etc/ssl/certs/ca-certificates.crt` 这样一个**文件**，
+ * 所以 hub_trust 只要 load_file。Windows 没有这个文件：根证书在注册表背后的
+ * 「ROOT」证书库里，只能经 CryptoAPI 枚举。这里把它**落成同一个形状**（一个 PEM 包），
+ * 让 BS 侧只认识「一个路径」这一种事实，解析/去重/回滚全部复用既有代码。
+ *
+ * tcc 内嵌头里没有 wincrypt.h（也没有 CERT_CONTEXT），所以：
+ *   · 函数指针全部经 GetProcAddress 从 crypt32.dll 取；
+ *   · CERT_CONTEXT 只声明**前三个字段**（编码类型 / 内容指针 / 内容长度）——
+ *     枚举只读这三个，其余字段占位即可（结构体前缀布局是 ABI 的一部分，不会变）。
+ * ================================================================ */
+#ifdef _WIN32
+typedef struct hub_cert_ctx {
+    unsigned long enc_type;
+    unsigned char *pb_cert;
+    unsigned long cb_cert;
+    void *p_cert_info;
+    void *h_store;
+} hub_cert_ctx;
+
+static const char hub_b64_alpha[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/* 把一段字节按 PEM 的 64 列折行 base64 写进流；成功回 0 */
+static inline int hub_pem_write_b64(FILE *f, const unsigned char *d, unsigned long n) {
+    unsigned long i = 0;
+    int col = 0;
+    while (i + 2 < n) {
+        unsigned long v = ((unsigned long)d[i] << 16) | ((unsigned long)d[i + 1] << 8) | d[i + 2];
+        if (fputc(hub_b64_alpha[(v >> 18) & 63], f) == -1) return -1;
+        if (fputc(hub_b64_alpha[(v >> 12) & 63], f) == -1) return -1;
+        if (fputc(hub_b64_alpha[(v >> 6) & 63], f) == -1) return -1;
+        if (fputc(hub_b64_alpha[v & 63], f) == -1) return -1;
+        col += 4;
+        if (col >= 64) { fputc('\n', f); col = 0; }
+        i += 3;
+    }
+    if (i < n) {
+        unsigned long v = (unsigned long)d[i] << 16;
+        int rem = (int)(n - i);
+        if (rem == 2) v |= (unsigned long)d[i + 1] << 8;
+        if (fputc(hub_b64_alpha[(v >> 18) & 63], f) == -1) return -1;
+        if (fputc(hub_b64_alpha[(v >> 12) & 63], f) == -1) return -1;
+        fputc(rem == 2 ? hub_b64_alpha[(v >> 6) & 63] : '=', f);
+        fputc('=', f);
+        fputc('\n', f);
+    }
+    return 0;
+}
+
+/* 把 Windows「ROOT」证书库里的全部根证书写成 PEM 包；返回写入的张数，失败回 -1。
+   枚举到的那一张由下一次 CertEnumCertificatesInStore 自动释放（文档口径）。 */
+static inline I32 hub_win_root_pem_write(char *path) {
+    if (!path) return -1;
+    HMODULE h = LoadLibraryA("crypt32.dll");
+    if (!h) return -1;
+    void * (WINAPI *pOpen)(void *, const char *) =
+        (void * (WINAPI *)(void *, const char *))GetProcAddress(h, "CertOpenSystemStoreA");
+    hub_cert_ctx * (WINAPI *pEnum)(void *, hub_cert_ctx *) =
+        (hub_cert_ctx * (WINAPI *)(void *, hub_cert_ctx *))GetProcAddress(h, "CertEnumCertificatesInStore");
+    int (WINAPI *pCloseStore)(void *, unsigned long) =
+        (int (WINAPI *)(void *, unsigned long))GetProcAddress(h, "CertCloseStore");
+    void * (WINAPI *pOpenFile)(const char *, const char *, unsigned long) =
+        (void * (WINAPI *)(const char *, const char *, unsigned long))GetProcAddress(h, "CertOpenStore");
+    if (!pOpen || !pEnum || !pCloseStore) return -1;
+    (void)pOpenFile;
+    void *store = pOpen(NULL, "ROOT");
+    if (!store) return -1;
+    FILE *f = fopen(path, "wb");
+    if (!f) { pCloseStore(store, 0); return -1; }
+    hub_cert_ctx *c = NULL;
+    I32 n = 0;
+    while ((c = pEnum(store, c)) != NULL) {
+        if (!c->pb_cert || c->cb_cert == 0) continue;
+        if (fputs("-----BEGIN CERTIFICATE-----\n", f) == -1) break;
+        if (hub_pem_write_b64(f, c->pb_cert, c->cb_cert) != 0) break;
+        if (fputs("-----END CERTIFICATE-----\n", f) == -1) break;
+        n = n + 1;
+    }
+    fclose(f);
+    pCloseStore(store, 0);
+    return n;
+}
+#else
+static inline I32 hub_win_root_pem_write(char *path) { (void)path; return -1; }
+#endif
 
 /* ================================================================
  * 网络多路复用 (Linux epoll / macOS kqueue / Windows stub)
@@ -1894,6 +2265,17 @@ static inline string hub_exe_dir(void) {
     return hub_from_cstr(buf[0] ? buf : ".");
 }
 
+/* 可执行文件后缀：Windows 的 PE 加载器与 TCC 的 tcc_output_file 都按
+ * 扩展名决定「可执行 vs 目标文件」，无后缀会写成 .o（见 Makefile 顶部）。
+ * 默认输出名由 .bs 侧拼，平台差异收在这一个函数里，不散落到调用点。 */
+static inline string hub_exe_suffix(void) {
+#ifdef _WIN32
+    return (string)".exe";
+#else
+    return (string)"";
+#endif
+}
+
 /* 设置工作目录 */
 static inline I32 hub_chdir(char *path) {
     return (I32)chdir(path);
@@ -1913,6 +2295,7 @@ static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
+    hub_wsa_ensure();
     int r = getaddrinfo(name, NULL, &hints, &res);
     if (r != 0) return -1;
     struct sockaddr_in *sa = (struct sockaddr_in *)res->ai_addr;
@@ -2114,6 +2497,44 @@ static inline I64 hub_stat_get_mtime(Ptr buf) {
 }
 
 /* ----------------------------------------------------------------
+ * hub_secure_random：从内核 CSPRNG 取 n 字节填进 p
+ * ----------------------------------------------------------------
+ * 2026-11-14（§291 底层请求单落地）：TLS 熵源此前只有 /dev/urandom 一条路，
+ * Windows 上这个设备文件不存在 ⇒ `hub_tls_rand` 必败，整个 TLS 家族门禁
+ * 在本机连环假红。Windows 走 RtlGenRandom（advapi32 的 SystemFunction036）：
+ * **运行期 LoadLibrary 取址**，不给链接线加依赖 —— tcc 的 lib 集里没有
+ * bcrypt/advapi32 的 .def，静态导入会同时断 JIT 与 AOT 两条路。
+ * unix 保持逐次 fopen("/dev/urandom")，与 hub_tls_rand 原实现的口径逐条
+ * 对应（读不满即败、不缓存 fd、绝不回退别的来源）。
+ * 返回 0 = 填好；-1 = 入参不合法或取不到（**不碰 p**，失败清零是调用方的职责）。
+ */
+static inline I32 hub_secure_random(unsigned char *p, I32 n) {
+    if (!p || n <= 0) return -1;
+#ifdef _WIN32
+    static unsigned char (WINAPI *fn)(void *, unsigned long) = NULL;
+    static int done = 0;
+    if (!done) {
+        HMODULE h = LoadLibraryA("advapi32.dll");
+        if (h) fn = (unsigned char (WINAPI *)(void *, unsigned long))
+                    GetProcAddress(h, "SystemFunction036");
+        done = 1;
+    }
+    if (!fn) return -1;
+    if (!fn(p, (unsigned long)n)) return -1;
+    return 0;
+#else
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f) return -1;
+    {
+        size_t got = fread(p, 1, (size_t)n, f);
+        fclose(f);
+        if (got != (size_t)n) return -1;
+    }
+    return 0;
+#endif
+}
+
+/* ----------------------------------------------------------------
  * hub_realpath：把路径解析成**去掉全部符号链接**的绝对路径
  * ----------------------------------------------------------------
  *
@@ -2259,6 +2680,8 @@ typedef struct {
     HANDLE h;
     WIN32_FIND_DATAA d;
     int pending;    /* FindFirstFile 已带回第一项，等第一次 readdir 取走 */
+    char *name;     /* 最近一次 readdir 的名字（下一次 readdir/closedir 前有效） */
+    int isdir;      /* 与 name 同生命周期；hub_dir_is_dir 由此读出 */
 } BsccDirIter;
 
 static inline Ptr hub_opendir(const char* path) {
@@ -2270,6 +2693,8 @@ static inline Ptr hub_opendir(const char* path) {
     it->h = FindFirstFileA(pattern, &it->d);
     if (it->h == INVALID_HANDLE_VALUE) { free(it); return NULL; }
     it->pending = 1;
+    it->name = NULL;
+    it->isdir = 0;
     return (Ptr)it;
 }
 
@@ -2278,23 +2703,40 @@ static inline Ptr hub_readdir(Ptr dir) {
     if (!it) return NULL;
     if (it->pending) it->pending = 0;
     else if (!FindNextFileA(it->h, &it->d)) return NULL;
-    return (Ptr)hub_strdup((Ptr)it->d.cFileName);
+    /* 名字与「是不是目录」必须来自**同一项**。旧实现只回一个 strdup 的名字，
+       目录标志在 Windows 上无处可取，于是 hub_dir_is_dir 恒 0（bug:
+       bsagent 的代码索引只看得见顶层目录）。现在把它们一起存在迭代器里：
+       返回的 ent 就是迭代器本身，hub_dir_name/hub_dir_is_dir 各自取一项，
+       生命周期与 Linux 的 dirent* 相同（下一次 readdir/closedir 前有效）。
+       顺带消掉旧实现每次 readdir 都 strdup 一次的泄漏。 */
+    {
+        size_t n = strlen(it->d.cFileName);
+        char *nm = (char *)realloc(it->name, n + 1);
+        if (!nm) return NULL;
+        it->name = nm;
+        memcpy(it->name, it->d.cFileName, n + 1);
+        it->isdir = (it->d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
+    }
+    return (Ptr)it;
 }
 
 static inline Ptr hub_dir_name(Ptr ent) {
-    return ent;
+    BsccDirIter *it = (BsccDirIter *)ent;
+    return it ? (Ptr)it->name : NULL;
 }
 
 static inline I32 hub_dir_is_dir(Ptr ent) {
-    /* ent 是 readdir 返回的**名字**（与 Linux 分支的 dirent* 不同），
-       这里拿不到目录上下文，保持原有占位语义（恒 0），不擅自改变接口。 */
-    (void)ent;
-    return 0;
+    BsccDirIter *it = (BsccDirIter *)ent;
+    return it ? it->isdir : 0;
 }
 
 static inline void hub_closedir(Ptr dir) {
     BsccDirIter *it = (BsccDirIter *)dir;
-    if (it) { if (it->h != INVALID_HANDLE_VALUE) FindClose(it->h); free(it); }
+    if (it) {
+        if (it->h != INVALID_HANDLE_VALUE) FindClose(it->h);
+        free(it->name);
+        free(it);
+    }
 }
 #else
 static inline Ptr hub_opendir(const char* path) {
@@ -2376,18 +2818,47 @@ static inline Ptr hub_tcc_new(void) {
      * ★**顺序**：必须在任何 tcc_compile/tcc_set_output_type 之前调用 ——
      *   sysinclude 表是在 set_output_type 时按当时的 lib path 展开的。 */
     if (s) {
+        /* TCC 运行时树的定位顺序（Windows 没有编译期 CONFIG_TCCDIR）：
+         *   1. <exe_dir>/../tcc       —— 仓库布局（bin/bshost → <root>/tcc）
+         *   2. $BSCC_TCC              —— 与 C 引导器同一个覆盖口
+         *   3. <cwd>/tcc              —— 产物被复制到别处时（定点门禁的 bshost2）
+         * 第 3 条是「把 bshost 复制出去再自举」能跑通的关键：此时 exe_dir
+         * 已经不再是 bin/，而 cwd 通常仍是项目根。 */
         char tcc_dir[4096];
-        snprintf(tcc_dir, sizeof(tcc_dir), "%s/../tcc", hub_exe_dir());
-        tcc_set_lib_path(s, tcc_dir);
+        char cand[4096];
+        char probe[4096];
+        const char *exed = hub_exe_dir();
+        const char *cwd = hub_getcwd();
+        tcc_dir[0] = '\0';
+        probe[0] = '\0';
+        if (exed && exed[0]) {
+            snprintf(cand, sizeof(cand), "%s/../tcc", exed);
+            snprintf(probe, sizeof(probe), "%s/include", cand);
+        }
+        if ((!probe[0] || !hub_file_exists(probe))) {
+            const char *env = getenv("BSCC_TCC");
+            if (env && env[0]) {
+                snprintf(cand, sizeof(cand), "%s", env);
+                snprintf(probe, sizeof(probe), "%s/include", cand);
+            }
+        }
+        if ((!probe[0] || !hub_file_exists(probe)) && cwd && cwd[0]) {
+            snprintf(cand, sizeof(cand), "%s/tcc", cwd);
+            snprintf(probe, sizeof(probe), "%s/include", cand);
+        }
+        if (probe[0] && hub_file_exists(probe)) {
+            snprintf(tcc_dir, sizeof(tcc_dir), "%s", cand);
+            tcc_set_lib_path(s, tcc_dir);
+        }
         /* libtcc.h：生成的 C 里 bscc_runtime.h 的 JIT 段要 include 它。
          * Linux 上它在 /usr/include（-ltcc 的配套头），Windows 上只有
          * `tcc/libtcc/libtcc.h` 这一份，不在任何默认搜索路径中 ——
          * 不加这条，bshost 的每一次 JIT 都死在
          *     bscc_runtime.h:2364: error: include file 'libtcc.h' not found */
-        {
+        if (tcc_dir[0]) {
             char inc_dir[4096];
             snprintf(inc_dir, sizeof(inc_dir), "%s/libtcc", tcc_dir);
-            tcc_add_include_path(s, inc_dir);
+            if (hub_file_exists(inc_dir)) tcc_add_include_path(s, inc_dir);
         }
         /* Win32 导入库**不在这里加** —— 见 hub_tcc_set_output_type 里的说明：
          * tcc_add_library 必须在 set_output_type 之后调用才进链接列表。 */
@@ -2466,6 +2937,82 @@ static inline I32 hub_tcc_output_file(Ptr s, const char* filename) {
     return tcc_output_file((TCCState*)s, filename);
 }
 
+/* Windows：给 EXE 链接加 libtcc 的导入定义（.def）。
+ *
+ * 仓库里的 tcc/libtcc/libtcc.a 是 GNU 导入库，TCC 0.9.27 **不认**
+ * （`invalid object file`）——C 侧 compile_with_tcc 早已改走 .def，BS 侧的
+ * cp_libtcc_link_exe 却仍只 add_library("tcc")，于是 `bshost -o x.exe` 在
+ * Windows 上解不出 tcc_new/tcc_output_file/tcc_add_symbol 等 12 个符号。
+ * 这里把 C 侧那条路补到 BS 侧：先找 <exe_dir>/libtcc.def（dist 时可放这里），
+ * 再找仓库布局 <exe_dir>/../tcc/libtcc/libtcc.def，最后找 <cwd>/tcc/…
+ * 返回 1 = 已把 .def 加进链接；0 = 非 Windows 或找不到（调用方回退旧路径）。 */
+static inline I32 hub_tcc_add_self_import(Ptr s) {
+#ifdef _WIN32
+    const char *exed = hub_exe_dir();
+    const char *cwd = hub_getcwd();
+    char p[4096];
+    if (exed && exed[0]) {
+        snprintf(p, sizeof(p), "%s/libtcc.def", exed);
+        if (hub_file_exists(p)) { tcc_add_file((TCCState*)s, p); return 1; }
+        snprintf(p, sizeof(p), "%s/../tcc/libtcc/libtcc.def", exed);
+        if (hub_file_exists(p)) { tcc_add_file((TCCState*)s, p); return 1; }
+    }
+    if (cwd && cwd[0]) {
+        snprintf(p, sizeof(p), "%s/tcc/libtcc/libtcc.def", cwd);
+        if (hub_file_exists(p)) { tcc_add_file((TCCState*)s, p); return 1; }
+    }
+    return 0;
+#else
+    (void)s;
+    return 0;
+#endif
+}
+
+/* Windows：把 libtcc.dll 复制到产出 exe 的旁边。
+ *
+ * 用 .def 链接出来的是**导入表**（依赖 libtcc.dll），不是自包含 PE。bin/ 下
+ * 有 dll，所以 `make bootstrap` 的产物能跑；但 bshost 的 `-o` 可以写到任意
+ * 目录（定点门禁写到临时目录），那里没有 dll 就会 0xC0000135。
+ * 这里做一次「缺了才补」的 sidecar 复制；Linux 无操作。
+ * 失败不改变编译结果（返回 -1 只表示 sidecar 没放成），由调用方决定是否理会。 */
+static inline I32 hub_deploy_libtcc_dll(const char* out_path) {
+#ifdef _WIN32
+    if (!out_path || !out_path[0]) return -1;
+    char src[4096], dst[4096];
+    const char *exed = hub_exe_dir();
+    const char *cwd = hub_getcwd();
+    int found = 0;
+    src[0] = '\0';
+    if (exed && exed[0]) {
+        snprintf(src, sizeof(src), "%s/libtcc.dll", exed);
+        if (hub_file_exists(src)) found = 1;
+        else {
+            snprintf(src, sizeof(src), "%s/../tcc/libtcc.dll", exed);
+            if (hub_file_exists(src)) found = 1;
+        }
+    }
+    if (!found && cwd && cwd[0]) {
+        snprintf(src, sizeof(src), "%s/tcc/libtcc.dll", cwd);
+        if (hub_file_exists(src)) found = 1;
+    }
+    if (!found) return -1;
+    {
+        int cut = -1;
+        int i = 0;
+        for (; out_path[i]; i++) {
+            if (out_path[i] == '/' || out_path[i] == '\\') cut = i;
+        }
+        if (cut < 0) snprintf(dst, sizeof(dst), "%s", "libtcc.dll");
+        else snprintf(dst, sizeof(dst), "%.*s/libtcc.dll", cut, out_path);
+    }
+    if (hub_file_exists(dst)) return 0;
+    return CopyFileA(src, dst, TRUE) ? 0 : -1;
+#else
+    (void)out_path;
+    return 0;
+#endif
+}
+
 /* 把 libtcc 的 API 按**符号**登记进一个 TCCState。
  *
  * 为什么必须有它（bug.md §78.1）：宿主是用 `-ltcc` **静态**链接 libtcc 的，
@@ -2497,6 +3044,12 @@ static inline void hub_tcc_register_api(Ptr s) {
     if (!st) return;
     tcc_add_symbol(st, "tcc_new", (void*)tcc_new);
     tcc_add_symbol(st, "tcc_delete", (void*)tcc_delete);
+    /* hub_tcc_new 的 Windows 分支会调 tcc_set_lib_path；漏登记它时，
+     * 任何**自己也用 libtcc** 的 BS 程序在 --jit/--run 下都会死在这一个符号上
+     * （实测 bshost_failmodes：tcc: error: undefined symbol 'tcc_set_lib_path'）。
+     * 这又是「12 个」清单与实现脱节的一格：清单按 grep 取，而 set_lib_path
+     * 是在 Windows #ifdef 里的调用，Linux 上 grep 不到。 */
+    tcc_add_symbol(st, "tcc_set_lib_path", (void*)tcc_set_lib_path);
     tcc_add_symbol(st, "tcc_set_output_type", (void*)tcc_set_output_type);
     tcc_add_symbol(st, "tcc_set_options", (void*)tcc_set_options);
     tcc_add_symbol(st, "tcc_add_include_path", (void*)tcc_add_include_path);
@@ -2564,7 +3117,8 @@ static inline void hub_ptr_call_2(Ptr fn, I32 a1, Ptr a2) {
  *                        5=key_down 6=key_char 7=resize 8=close 9=destroy)
  *     x:      I32 @ 4   (鼠标 X / 宽度)
  *     y:      I32 @ 8   (鼠标 Y / 高度)
- *     button: I32 @ 12  (0=left 1=right 2=middle)
+ *     button: I32 @ 12  (鼠标：0=left 1=right 2=middle；
+ *                        键事件：修饰键位 bit0 = Shift —— 同一格，两类事件不混用)
  *     key:    I32 @ 16  (按键码 / 字符)
  *     width:  I32 @ 20  (窗口客户区宽度)
  *     height: I32 @ 24  (窗口客户区高度)
@@ -2642,10 +3196,19 @@ static LRESULT CALLBACK xwin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_MOUSEMOVE: {
             I32 x = (I32)(short)LOWORD(lp);
             I32 y = (I32)(short)HIWORD(lp);
-            I32 btn = XWIN_BTN_LEFT;
+            /* button 沿用 0/2/3（LEFT=0 是 DOWN/UP 的既有口径，这里不动）；
+               「按住的键位掩码」装进 key@16（MOVE 事件的 key 格本来就空闲）——
+               桥据此给 GuiEvent.pressed：拖动（pressed=1）与悬停（0）从此分得开，
+               slider 拖拽与按钮悬停态都要这一格（§300）。 */
+            I32 held = 0;
+            if (wp & MK_LBUTTON) held = 1;
+            else if (wp & MK_RBUTTON) held = 2;
+            else if (wp & MK_MBUTTON) held = 4;
+            I32 btn = 0;
             if (wp & MK_RBUTTON) btn = XWIN_BTN_RIGHT;
             else if (wp & MK_MBUTTON) btn = XWIN_BTN_MIDDLE;
-            xwin_dispatch(XWIN_EVT_MOUSE_MOVE, x, y, btn, 0, NULL, hwnd);
+            else if (wp & MK_LBUTTON) btn = XWIN_BTN_LEFT;
+            xwin_dispatch(XWIN_EVT_MOUSE_MOVE, x, y, btn, held, NULL, hwnd);
             return 0;
         }
         case WM_LBUTTONDOWN:
@@ -2679,7 +3242,13 @@ static LRESULT CALLBACK xwin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         case WM_KEYDOWN:
-            xwin_dispatch(XWIN_EVT_KEY_DOWN, 0, 0, 0, (I32)wp, NULL, hwnd);
+            /* button 那一格在键事件里空闲，装修饰键位（bit0 = Shift）。焦点环的
+               Shift+Tab 要从这里来：GuiEvent 只有 btn@1 一个 8 位空闲格，
+               且这一位是「方向」不是「按钮」，两类事件不会互相污染。
+               取实时状态（GetKeyState）而不是从 wp/lp 反推：lp 的 bit29 是
+               Alt 上下文位，Shift 要从 GetKeyState 拿才是同一把尺。 */
+            xwin_dispatch(XWIN_EVT_KEY_DOWN, 0, 0,
+                          ((GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0), (I32)wp, NULL, hwnd);
             return 0;
         case WM_CHAR:
             xwin_dispatch(XWIN_EVT_KEY_CHAR, 0, 0, 0, (I32)wp, NULL, hwnd);
@@ -2770,6 +3339,30 @@ static inline void hub_win_destroy(Ptr hwnd) {
 /* 退出消息循环 */
 static inline void hub_win_quit(I32 code) {
     PostQuitMessage((int)code);
+}
+
+/* 改窗口尺寸（等价于用户拖边角）——WM_SIZE 由系统补发，事件桥照常入队 */
+static inline void hub_win_set_size(Ptr hwnd, I32 w, I32 h) {
+    if (!hwnd || w <= 0 || h <= 0) return;
+    SetWindowPos((HWND)hwnd, NULL, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+/* 投递一条窗口消息（自交互/自测用）。等价于系统投递 —— 走同一条 WndProc →
+ * 同一条事件桥，这正是「真窗口交互」与「内存注入」的区别所在。 */
+static inline void hub_win_post(Ptr hwnd, I32 msg, I32 wp, I32 lp) {
+    if (!hwnd) return;
+    PostMessageA((HWND)hwnd, (UINT)msg, (WPARAM)wp, (LPARAM)lp);
+}
+
+/* 客户区坐标 → 消息 lparam 用的屏幕坐标打包（y<<16 | x）。
+ * 点击类消息的 lparam 本身就是客户区坐标，直接用；**滚轮**（WM_MOUSEWHEEL）
+ * 的 lparam 是屏幕坐标（WndProc 里 ScreenToClient 转回来），必须经这一口合成。 */
+static inline I32 hub_win_client_lparam(Ptr hwnd, I32 x, I32 y) {
+    POINT pt;
+    pt.x = x;
+    pt.y = y;
+    if (hwnd) ClientToScreen((HWND)hwnd, &pt);
+    return (I32)((((U32)(pt.y & 0xFFFF)) << 16) | (U32)(pt.x & 0xFFFF));
 }
 
 /* 消息循环 — 阻塞直到窗口销毁。
@@ -2920,9 +3513,58 @@ static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h,
     DeleteDC(mem_dc);
 }
 
+/* 将 RGBA 像素数据 (R,G,B,A 每像素 4 字节) 拷贝到 GDI 设备上下文（§293 GUI 后端）。
+ * 与 hub_gdi_blit_rgb 同一双缓冲路径，多两件事：R/B 交换 + **把 alpha 压到不透明**。
+ * 压法不是乘进 RGB（GDI 32bpp DIB 的 alpha 通道交给驱动时语义不定，classic GDI
+ * 假定 alpha=255 才是「实色」）—— 而 GUI 表面的合成在 hub_image 一侧**早已完成**
+ * （前序树形合成：父先铺底、子后叠上），到 blit 这一格不存在「还要再混一次窗底」的事；
+ * 真把 alpha 当混合权重，半透明格会与屏幕底色相乘，等于每帧偷偷重合成一次。 */
+static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data) {
+    if (!hdc || !rgba_data || w <= 0 || h <= 0) return;
+    I32 pixel_count = w * h;
+    U8 *src = (U8*)rgba_data;
+    static U8 *s_bgra_buf = NULL;
+    static I32 s_bgra_cap = 0;
+    I32 need = pixel_count * 4;
+    if (need > s_bgra_cap) {
+        if (s_bgra_buf) free(s_bgra_buf);
+        s_bgra_buf = (U8*)malloc((unsigned long long)need);
+        s_bgra_cap = need;
+        if (!s_bgra_buf) { s_bgra_cap = 0; return; }
+    }
+    U8 *tmp = s_bgra_buf;
+    for (I32 i = 0; i < pixel_count; i++) {
+        tmp[i * 4 + 0] = src[i * 4 + 2];  /* B = src.R */
+        tmp[i * 4 + 1] = src[i * 4 + 1];  /* G */
+        tmp[i * 4 + 2] = src[i * 4 + 0];  /* R = src.B */
+        tmp[i * 4 + 3] = 255;             /* alpha 压满：合成已在前序完成（见上注释） */
+    }
+    BITMAPINFO bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;  /* 负值 = 自顶向下 */
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    /* 双缓冲: 先画到内存DC，再 BitBlt 到窗口DC (原子操作，彻底消除闪烁) */
+    HDC win_dc = (HDC)hdc;
+    HDC mem_dc = CreateCompatibleDC(win_dc);
+    HBITMAP mem_bmp = CreateCompatibleBitmap(win_dc, w, h);
+    HBITMAP old_bmp = (HBITMAP)SelectObject(mem_dc, mem_bmp);
+    SetDIBitsToDevice(mem_dc, dst_x, dst_y, w, h, 0, 0, 0, h, tmp, &bi, DIB_RGB_COLORS);
+    BitBlt(win_dc, dst_x, dst_y, w, h, mem_dc, dst_x, dst_y, SRCCOPY);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(mem_bmp);
+    DeleteDC(mem_dc);
+}
+
 #else
 /* 非 Windows 平台 — 提供空实现避免链接错误 */
 
+static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data) {
+    (void)hdc; (void)dst_x; (void)dst_y; (void)w; (void)h; (void)rgba_data;
+}
 static inline I32 hub_win_init(void) { return -1; }
 static inline Ptr hub_win_create(char *title, I32 w, I32 h) { (void)title; (void)w; (void)h; return NULL; }
 static inline void hub_win_show(Ptr hwnd) { (void)hwnd; }
@@ -2931,6 +3573,9 @@ static inline Ptr hub_win_get_dc(Ptr hwnd) { (void)hwnd; return NULL; }
 static inline void hub_win_release_dc(Ptr hwnd, Ptr hdc) { (void)hwnd; (void)hdc; }
 static inline void hub_win_destroy(Ptr hwnd) { (void)hwnd; }
 static inline void hub_win_quit(I32 code) { (void)code; }
+static inline void hub_win_set_size(Ptr hwnd, I32 w, I32 h) { (void)hwnd; (void)w; (void)h; }
+static inline void hub_win_post(Ptr hwnd, I32 msg, I32 wp, I32 lp) { (void)hwnd; (void)msg; (void)wp; (void)lp; }
+static inline I32 hub_win_client_lparam(Ptr hwnd, I32 x, I32 y) { (void)hwnd; (void)x; (void)y; return 0; }
 static inline I32 hub_win_message_loop(Ptr idle_callback) { (void)idle_callback; return 0; }
 static inline void hub_win_set_event_callback(Ptr fn) { (void)fn; }
 static inline void hub_win_get_client_size(Ptr hwnd, I32 *w, I32 *h) { (void)hwnd; if (w) *w = 0; if (h) *h = 0; }
@@ -2961,6 +3606,27 @@ static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h,
 #define XWIN_EVT_SIZE 48
 
 #endif /* _WIN32 */
+
+/* stdin（或指定 fd）上现在有没有可读字节 —— 非阻塞（§293 GUI 客户端）。
+ * 真窗口的消息循环要「设备事件 + 帧输入」两个源一起泵：idle 里先问这一格，
+ * 有字节才去读，没有就不读 —— 阻塞的读法会把整个消息循环卡死在等一行上。
+ * Windows：stdin 是管道时 PeekNamedPipe；是控制台时 PeekNamedPipe 失败回 0
+ * （控制台交互输入不归这条腿管，本函数的唯一消费者是 A2UI 帧管道）。
+ * unix：poll 一次 0 超时。只支持 fd 0（stdin）。 */
+static inline I32 hub_pipe_ready(I32 fd) {
+#ifdef _WIN32
+    (void)fd;
+    HANDLE h = GetStdHandle((unsigned long)-10 /* STD_INPUT_HANDLE */);
+    if (!h) return 0;
+    DWORD avail = 0;
+    if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return 0;
+    return (I32)(avail > 0 ? 1 : 0);
+#else
+    struct pollfd p;
+    p.fd = fd; p.events = 0x1 /* POLLIN */; p.revents = 0;
+    return (poll(&p, 1, 0) > 0) ? 1 : 0;
+#endif
+}
 
 /* ================================================================
  * SIMD 加速像素操作 — CPU 软渲染热路径

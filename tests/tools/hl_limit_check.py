@@ -219,7 +219,7 @@ def bs_mode(path, sum_path):
             "两侧都建不出 %d 组、与镜像分配不同 %d 组 —— 后三个数是记录不是判据"
             % (groups, worse, gap_max, both_fail, drift))
     try:
-        with open(sum_path, "w", newline='') as f:
+        with open(sum_path, "w", encoding="utf-8", newline='') as f:
             f.write(line)          # ★不带结尾换行：案体那行是自己补换行的
     except Exception as e:
         print("! 小结写不出去 %s: %r" % (sum_path, e))

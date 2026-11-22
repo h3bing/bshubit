@@ -54,7 +54,9 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 | **Pillow** | 9.x+ | `make_*_fixtures.py`、`jpeg_*_ref.py`（夹具与外部裁判） | 图像族夹具无法重生成（**金标已入库，跑门禁本身不需要**） |
 | **google.protobuf** | 4.x+ | `make_proto_fixtures.py` | 同上 |
 | **cryptography** | 3.x+ | `tests/pki_gen.py` | TLS 证书链夹具 |
-| **libjpeg-turbo** | **3.2**，且需 `-DWITH_12BIT=1` 另编一份 | 12-bit / 算术 / 无损 JPEG 的**独立裁判** | 那些档位无法与外部裁判对拍 |
+| **python 包 lz4** | 任意（提供 `lz4.frame`） | `lz4_bzip2_roundtrip` 的 B 段（本仓 LZ4 帧 encode 产物交 `lz4.frame.decompress` 解开——**活体外部裁判**，金标替代不了） | 该案 B 段红（2026-11-14 实测 `ModuleNotFoundError`；Windows 侧 `pip install lz4` 即修） |
+| gzip 二进制 | 任意 | `gzip_roundtrip` A 段（unix 侧外部裁判） | **仅 unix 需要系统 gzip**；Windows 侧该案已改用 python3 stdlib gzip 当裁判（README §2.4b「python3 zlib」同族，bug.md §291） |
+| libjpeg-turbo | **3.2**，且需 `-DWITH_12BIT=1` 另编一份 | 12-bit / 算术 / 无损 JPEG 的**独立裁判** | 那些档位无法与外部裁判对拍 |
 | curl | 任意 | `bench.sh`、`agent_*_roundtrip.sh` | 基准/联机门禁跳过 |
 
 > ★**金标（`tests/expected/*.out`、`tests/data/*.ref`）已入库**，
@@ -91,3 +93,5 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 改版本号时必须**同时**改：`compiler.h`、`L4-domain/compiler/codegencore.bs`（生成 C 的头部注释）、
 `L6-app/compiler/bs_host.bs`（`--version`）、`Makefile`（`VER`）、本文件。
 漏掉 `codegencore.bs` 会让两个编译器产出的 C **头部不一致**，`bshost_fixed_point` 直接红。
+
+> AI生成

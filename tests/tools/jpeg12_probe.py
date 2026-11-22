@@ -187,11 +187,15 @@ LINE = re.compile(r'^(\S+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)
 
 
 def build_src():
-    src = os.path.join('/tmp/opencode', 'jpeg12_probe_all.bs')
+    os.makedirs(SCRATCH, exist_ok=True)
+    src = os.path.join(SCRATCH, 'jpeg12_probe_all.bs')
+    # ★BS 源里 `@@DDIR@@` 在**字符串字面量**里,反斜杠会被当转义 ⇒ 统一正斜杠;
+    #   且必须是仓库内相对路径（PE 不认 WSL 绝对路径）。
+    ddir = os.path.relpath(D, ROOT).replace('\\', '/')
     names = ','.join(f[0] for f in FIXTURES)
     wids = ','.join(str(f[1]) for f in FIXTURES)
     hgts = ','.join(str(f[2]) for f in FIXTURES)
-    body = (BS_SRC.replace('@@DDIR@@', D).replace('@@NAMES@@', names)
+    body = (BS_SRC.replace('@@DDIR@@', ddir).replace('@@NAMES@@', names)
             .replace('@@WID@@', wids).replace('@@HGT@@', hgts)
             .replace('@@COUNT@@', str(len(FIXTURES))))
     with open(src, 'w', newline='') as f:
@@ -201,7 +205,8 @@ def build_src():
 
 def main():
     src = build_src()
-    r = subprocess.run([BSHOST, src, '--run'], capture_output=True, cwd=ROOT)
+    r = subprocess.run([BSHOST, os.path.relpath(src, ROOT), '--run'],
+                       capture_output=True, cwd=ROOT)
     rows = {}
     for l in r.stdout.decode().splitlines():
         m = LINE.match(l.strip())

@@ -34,6 +34,7 @@
 """
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -110,9 +111,15 @@ def main():
         print('OK    bshost --run rc=0 ⇒ sizeof / offset_of 与 §7.1 条文一致')
 
     # ③④ 编译期断言：存在 + 与人工期望交叉
-    tmpdir = tempfile.mkdtemp(prefix='bslayout_')
+    # ★WSL→Windows 互操作（2026-11-08 定，§291）：产物必须落**仓库内相对路径**。
+    #   `bscc` 是 Windows PE，`/tmp/...` 会写到宿主机 `E:\tmp\`，而 WSL 侧
+    #   `os.path.isfile` 读的是 WSL `/tmp`（两个文件系统）⇒ 本门禁恒红。
+    tmpdir = tempfile.mkdtemp(prefix='.gates_tmp_', dir='tests')
     cpath = os.path.join(tmpdir, 'probe.c')
-    p = run(bscc, [PROBE, '--emit-c', cpath])
+    # PE 的 bscc 不认绝对 WSL 路径（`/mnt/e/...` 落到 `E:\mnt\e\...`），
+    # 传**相对**路径，靠 cwd=ROOT 解析；Python 侧仍用绝对 WSL 路径读写。
+    rel_cpath = os.path.relpath(cpath, ROOT)
+    p = run(bscc, [PROBE, '--emit-c', rel_cpath])
     if p.returncode != 0 or not os.path.isfile(cpath):
         bad += 1
         print('FAIL  bscc --emit-c rc=%d（拿不到产物 C，编译期断言无从核对）'
@@ -135,6 +142,10 @@ def main():
         if extra:
             print('      （产物里另有 %d 个 view 断言：%s）'
                   % (len(extra), ', '.join(sorted(extra)[:6])))
+
+    # 用完即清（§291）：此前每次跑都漏一只 tests/.gates_tmp_* 残壳（probe.c），
+    # gitignore 只能兜住不进库，目录本身还是越积越多 —— 清场是门禁自己的事。
+    shutil.rmtree(tmpdir, ignore_errors=True)
 
     print()
     print('------------------------------')

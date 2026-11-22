@@ -137,8 +137,8 @@ INJECTIONS = [
 
 def run_gate(gate):
     try:
-        r = subprocess.run(['./bin/bshost', gate, '--run'], cwd=ROOT,
-                           capture_output=True, timeout=180)
+        r = subprocess.run(['./bin/bshost', os.path.relpath(gate, ROOT), '--run'],
+                           cwd=ROOT, capture_output=True, timeout=180)
     except subprocess.TimeoutExpired:
         return 'kill', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')

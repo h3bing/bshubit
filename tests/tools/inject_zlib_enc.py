@@ -72,7 +72,7 @@ def read(p):
 
 def run_case():
     """返回 (案体 fails, 金标是否逐字节一致, 第一条红因)。"""
-    p = subprocess.run([os.path.join(ROOT, "bin", "bshost"), GATE, "--run", "--quiet"],
+    p = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), "--run", "--quiet"],
                        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=900, cwd=ROOT)
     fails = "?"
     for line in p.stdout.splitlines():

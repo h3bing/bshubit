@@ -6,8 +6,13 @@
 #   [4] bshost2/bslsp2 冒烟: check/emit-c/jit 各一
 # 全部经内部 libtcc, 无外部预编译。
 cd "$(dirname "$0")/.." || exit 1
+# ★WSL→Windows 互操作（2026-11-08 定，§291）：产物落**仓库内相对路径**，
+#   `$W` 本用 `/tmp/...` —— PE 写到宿主机 `E:\tmp\` 而 bash 读 WSL `/tmp`，
+#   两侧各有一个空壳 ⇒ 本门禁 6 项全挂（FileNotFoundError / 编译产物缺失）。
+#   `--root` 也要走 `wslpath -w`：PE 拿到 `/mnt/e/...` 判否 runtime.bs ⇒ E1005。
+W=$(mktemp -d tests/.gates_tmp.XXXXXX); trap 'rm -rf "$W"' EXIT
 R="$(pwd)"
-W=$(mktemp -d /tmp/bsfp.XXXXXX); trap 'rm -rf "$W"' EXIT
+if command -v wslpath >/dev/null 2>&1; then R="$(wslpath -w "$(pwd)")"; fi
 ok=0; bad=0
 chk() { # name cond...
   local name="$1"; shift

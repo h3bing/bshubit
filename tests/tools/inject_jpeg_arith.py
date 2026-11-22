@@ -184,7 +184,7 @@ INJECTIONS = [
 # 注入⑤是**故意**的死循环 ⇒ 那一条本来就要等满这个超时。
 def run_gate(timeout=180):
     try:
-        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
+        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'], cwd=ROOT,
                            capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'kill', []

@@ -3,10 +3,29 @@
 # 两侧对同一文件逐字节比对 stderr/stdout 并核对退出码
 cd "$(dirname "$0")/.." || exit 1
 
-BSEMA="$(mktemp /tmp/bsema.XXXXXX)"
-OUT1="$(mktemp /tmp/bsema.c.XXXXXX)"; OUT2="$(mktemp /tmp/bsema.bs.XXXXXX)"
-ERR1="$(mktemp /tmp/bsema.cerr.XXXXXX)"; ERR2="$(mktemp /tmp/bsema.bserr.XXXXXX)"
-trap 'rm -f "$BSEMA" "$OUT1" "$OUT2" "$ERR1" "$ERR2"' EXIT
+# ★WSL→Windows 互操作三约束（2026-11-08 定，§291）：
+#   ① 产物落在**仓库内相对路径**。`bin/bshost` 是 Windows PE，`-o /tmp/...`
+#      会把文件写到宿主机 `E:\tmp\`，而 WSL bash 随后执行/比对的是 WSL
+#      `/tmp`（两个文件系统）里的空壳 —— 症状为 126/127（2026-11-08 实测，
+#      664 案全挂就是这条）。
+#   ② `BSSEMA_*` 需登记进 `WSLENV` 才透传给 PE 进程：不登记时驱动读不到
+#      BSSEMA_IN/BSSEMA_ROOT，回「用法」退出码 2（同轮实测）。
+#      相对路径（BSSEMA_IN）原样保留即可。
+#   ③ **绝对路径必须用 `wslpath -w` 手动转**（2026-11-08 实测修正）：
+#      WSLENV 的 `:u` 只让变量「可见」，**不做 Linux→Windows 路径转换** ——
+#      实测 PE 收到的是 `/mnt/e/bshubit` 原样，`hub_file_exists` 判否，
+#      runtime.bs 不加载 ⇒ sweep 在 hub_ptr.bs 等文件上报 E1005
+#      0 vs 1 全红。wslpath 不存在时（原生 Linux CI）回退为原样。
+TMPD="$(mktemp -d tests/.gates_tmp.XXXXXX)"
+BSEMA="$TMPD/bsema"
+OUT1="$TMPD/bsema.c"; OUT2="$TMPD/bsema.bs"
+ERR1="$TMPD/bsema.cerr"; ERR2="$TMPD/bsema.bserr"
+trap 'rm -rf "$TMPD"' EXIT
+export WSLENV=BSSEMA_IN:u:BSSEMA_ROOT:u
+ROOT_WIN="$(pwd)"
+if command -v wslpath >/dev/null 2>&1; then
+    ROOT_WIN="$(wslpath -w "$(pwd)")"
+fi
 
 if ! bin/bshost L4-domain/compiler/sema.bs -o "$BSEMA" >/dev/null 2>&1; then
     echo "语义交叉: 构建 sema.bs 失败"
@@ -26,7 +45,7 @@ for f in $FILES; do
     [ -f "$f" ] || continue
     total=$((total + 1))
     bin/bscc "$f" --check --quiet >"$OUT1" 2>"$ERR1"; rc1=$?
-    BSSEMA_IN="$f" BSSEMA_ROOT="$(pwd)" "$BSEMA" >"$OUT2" 2>"$ERR2"; rc2=$?
+    BSSEMA_IN="$f" BSSEMA_ROOT="$ROOT_WIN" "$BSEMA" >"$OUT2" 2>"$ERR2"; rc2=$?
     if [ "$rc1" -ne "$rc2" ]; then
         echo "FAIL $f (退出码 $rc1 vs $rc2)"
         fail=$((fail + 1))

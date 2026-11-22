@@ -208,8 +208,8 @@ FIXTURES = [
 
 def run_gate():
     try:
-        r = subprocess.run(['./bin/bshost', GATE, '--run'], cwd=ROOT,
-                           capture_output=True, timeout=300)
+        r = subprocess.run(['./bin/bshost', os.path.relpath(GATE, ROOT), '--run'],
+                           cwd=ROOT, capture_output=True, timeout=300)
     except subprocess.TimeoutExpired:
         return 'kill', 0, []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
@@ -262,15 +262,19 @@ def died_hard(rc):
 
 def run_scratch(fname):
     """在当前（已打补丁的）jpeg.bs 上喂一张流；返回 (rc, 输出)。"""
-    p = os.path.join(tempfile.gettempdir(), 'rj_attr_%s.bs' % stem_of(fname))
+    # ★WSL→Windows 互操作（§291）：bin/bshost 是 PE,草稿与夹具路径都必须落在
+    #   **仓库内相对路径**（PE 不认 `/mnt/e/...` / `/tmp/...` 这类 WSL 绝对路径）。
+    scratch_dir = os.path.join(ROOT, 'tests', '.gates_tmp.rj_%d' % os.getpid())
+    os.makedirs(scratch_dir, exist_ok=True)
+    p = os.path.join(scratch_dir, 'rj_attr_%s.bs' % stem_of(fname))
     # ★路径里必须是正斜杠：`@PATH@` 落在 BS 的**字符串字面量**里，
     #   Windows 的反斜杠会被当成转义（`\b`/`\t`/`\r`）⇒ 编译不过或找错文件。
-    fx = os.path.join(D, fname).replace('\\', '/')
+    fx = os.path.relpath(os.path.join(D, fname), ROOT).replace('\\', '/')
     open(p, 'w', encoding='utf-8', newline='').write(
         SCRATCH_TMPL.replace('@PATH@', fx))
     # stdbuf 只是 POSIX 的**行缓冲**开关：崩溃时别把最后一行丢在缓冲里。
     # Windows 没有它（有的话也照样用），没有就直接跑 —— 归因判的是 rc 与关键字。
-    cmd = ['./bin/bshost', p, '--run']
+    cmd = ['./bin/bshost', os.path.relpath(p, ROOT), '--run']
     if shutil.which('stdbuf'):
         cmd = ['stdbuf', '-oL'] + cmd
     try:
@@ -278,8 +282,7 @@ def run_scratch(fname):
     except subprocess.TimeoutExpired:
         return 'kill', ''
     finally:
-        if os.path.exists(p):
-            os.remove(p)
+        shutil.rmtree(scratch_dir, ignore_errors=True)
     return r.returncode, (r.stdout + r.stderr).decode('utf-8', 'replace')
 
 

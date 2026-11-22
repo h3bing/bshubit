@@ -1,0 +1,761 @@
+# ================================================================
+# @title: GuiApp — 组装层与事件路由（真窗口的最后一公里）
+# @layer: L6-app/gui
+# @category: gui
+# @description: 把「12 步装配 → 出帧 → 事件 → 重画」收成一个出处：① `gui_app_init`
+#   一口装完字体/图集/主题/控件表/绘制表/交互表/后端/窗口（bs_client main 里那十二步
+#   的模块化，缺素材即退、逐级出声）；② `gui_app_show_frame` 走 apply→layout→bake→
+#   paint→present 全管线（与 bs_client 同一条腿，只是落点从 PPM 换成后端 present）；
+#   ③ `gui_app_route` 是事件路由的唯一裁决点：DEV_DOWN 记命中 + 焦点跟按下走（可聚焦
+#   才摘挂牌），DEV_UP 与按下同一件才交 on_event（拖出取消），吞掉才叫应用级处理器
+#   （click 语义），DEV_KEY 只进焦点件（输入编辑的光标从这来），DEV_WHEEL 给命中件，
+#   DEV_RESIZE 重建表面；④ `gui_app_run` 进 win32 消息循环，空闲档泵事件 + 按需重画
+#   + 让 CPU 喘气。装配状态进程唯一（同 G_A2UI_MODEL 口径：客户端同一时刻只有一个
+#   窗、一棵树）。
+# @related: L4-domain/gui/gui_backend.bs, L4-domain/gui/gui_interact.bs, L6-app/gui/gui_window.bs,
+#           L6-app/gui/bs_client.bs（装配与 present 管线的出典）, L6-app/gui/README.md §4.3
+# @ai_keywords: gui, app, 组装, 事件路由, 焦点, present, 消息循环, 窗口, 交互
+# @usage: gui_app_init(ttf, icons, theme, "win32", "标题", w, h) → gui_app_set_handler(f)
+#         → gui_app_show_frame(frame_json) → gui_app_run() → gui_app_shutdown()
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_path.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L4-domain/gui/gui_frame.bs"
+import "L4-domain/gui/gui_layout.bs"
+import "L4-domain/gui/gui_theme.bs"
+import "L4-domain/gui/gui_surface.bs"
+import "L4-domain/gui/gui_icon.bs"
+import "L4-domain/gui/gui_backend.bs"
+import "L4-domain/gui/gui_interact.bs"
+import "L6-app/gui/gui_window.bs"
+
+# ----------------------------------------------------------------
+# 一、装配状态（进程唯一）
+# ----------------------------------------------------------------
+
+const GA_FT_PX: I32 = 16
+const GA_FONT_W: U32 = 512
+const GA_FONT_H: U32 = 512
+
+# 页底色与 bs_client 同一份（247,246,243）——「同一客户端两种落点一张脸」
+fn ga_page_color() -> HubColor:
+    return hub_color_rgba(247 as U8, 246 as U8, 243 as U8, 255 as U8)
+
+let GA_WIN: Ptr = 0 as Ptr
+let GA_BE_ROW: Ptr = 0 as Ptr
+let GA_INST: Ptr = 0 as Ptr
+let GA_FONT: Ptr = 0 as Ptr
+let GA_BAKER: Ptr = 0 as Ptr
+let GA_TTF: Ptr = 0 as Ptr                              # 堆载 HubTtf（值型不进全局格）
+let GA_REND: Ptr = 0 as Ptr
+let GA_THEME: Ptr = 0 as Ptr
+let GA_FSTY: Ptr = 0 as Ptr
+let GA_ICONS: Ptr = 0 as Ptr
+let GA_SURFACE: Ptr = 0 as Ptr
+let GA_W: I32 = 0
+let GA_H: I32 = 0
+let GA_QUIT: I32 = 0
+let GA_FOCUSED: Ptr = 0 as Ptr
+let GA_MODAL_OPENER: Ptr = 0 as Ptr        # §308：进浮层前的焦点（opener）——
+                                            # enter 入口 / Tab 圈禁吸入两个产地记；
+                                            # 浮层关（Esc / 遮罩 UP）时还原或清；
+                                            # show_frame 重建树时同步清（防悬空）
+let GA_HANDLER: Ptr = 0 as Ptr                          # fn(Ptr hit, I32 evkind) -> I32
+let GA_DOWN_HIT: Ptr = 0 as Ptr                         # 按下时的命中件（UP 配对）
+let GA_NEEDS: I32 = 0                                   # 路由后要求重画
+let GA_AUTO_MS: I64 = 0                                  # >0 = 起跑后 N ms 自动退出（冒烟测试的确定性出口）
+let GA_T0: I64 = 0
+let GA_FRAMES: I32 = 0
+let GA_PRESENTS: I32 = 0
+let GA_EVENTS: I32 = 0
+let GA_ROUTED: I32 = 0
+
+fn ga_errln(msg: Ptr) -> Void:
+    hub_fprintf(hub_stderr(), "%s\n" as Ptr, msg)
+    return
+
+# 处理器调用形态：函数指针只落在 view 字段上（v1 禁区，§6.5/§6.6）
+view GaHandler:
+    call: fn(Ptr, I32) -> I32 @ 0
+
+# 空闲钩子（每次消息循环空闲档调一次，入参是累计 tick 号）——自交互/动画等
+# 需要「随窗口活着按时序推进」的用法都挂这里；单元范式同 GaHandler
+view GaTick:
+    call: fn(I32) -> Void @ 0
+
+let GA_HANDLER_CELL: Ptr = 0 as Ptr                    # 8 字节堆单元：call 字段住 fn
+let GA_TICK_CELL: Ptr = 0 as Ptr                       # 同上，空闲钩子
+let GA_TICKS: I32 = 0
+
+fn gui_app_set_handler(f: fn(Ptr, I32) -> I32) -> Void:
+    # f 先住进堆单元的 view 字段，GA_HANDLER 存**单元地址** —— 直接存 f 的话，
+    # 路由侧 *(f as *GaHandler) 读到的是函数机器码的头 8 字节，call 出去就是
+    # 跳进代码段当数据（实测：首次点击即崩，rc=5，缓冲里所有 stdout 陪莽）。
+    # 同一范式的在册实现：hub_rpc_register 的 m.call = call。
+    when GA_HANDLER_CELL == 0:
+        GA_HANDLER_CELL = ptr_calloc(1 as U64, sizeof(GaHandler) as U64)
+    when GA_HANDLER_CELL != 0:
+        let h: GaHandler = *(GA_HANDLER_CELL as *GaHandler)
+        h.call = f
+        *(GA_HANDLER_CELL as *GaHandler) = h
+        GA_HANDLER = GA_HANDLER_CELL
+    return
+
+# 空闲钩子登记（同上：fn 住堆单元，存单元地址）
+fn gui_app_set_idle_tick(f: fn(I32) -> Void) -> Void:
+    when GA_TICK_CELL == 0:
+        GA_TICK_CELL = ptr_calloc(1 as U64, sizeof(GaTick) as U64)
+    when GA_TICK_CELL != 0:
+        let t: GaTick = *(GA_TICK_CELL as *GaTick)
+        t.call = f
+        *(GA_TICK_CELL as *GaTick) = t
+    return
+
+# 真窗口句柄读口（win32 行的 BackendInst.hwnd@0；headless 行为 0）——
+# 自交互要往窗口投消息，外部不摸 GA_INST 私有格
+fn gui_app_hwnd() -> Ptr:
+    when GA_INST == 0:
+        return 0 as Ptr
+    return (*(GA_INST as *BackendInst)).hwnd
+
+# 冒烟测试的确定性出口：起跑后 N ms 由空闲档调 hub_win_quit（WM_QUIT →
+# 消息循环自然退出，不走「外部杀进程」那条没有遥测的路）
+fn gui_app_autoclose(ms: I32) -> Void:
+    GA_AUTO_MS = ms as I64
+    GA_T0 = hub_time_millis()
+    return
+
+# 遥测读口（门禁要拿真数，不猜）
+fn gui_app_frames() -> I32:
+    return GA_FRAMES
+fn gui_app_presents() -> I32:
+    return GA_PRESENTS
+fn gui_app_events() -> I32:
+    return GA_EVENTS
+fn gui_app_routed() -> I32:
+    return GA_ROUTED
+fn gui_app_dropped() -> I32:
+    return backend_dropped_events()
+fn gui_app_quit() -> I32:
+    return GA_QUIT
+fn gui_app_focused() -> Ptr:
+    return GA_FOCUSED
+fn gui_app_surface() -> Ptr:
+    return GA_SURFACE
+# 树根读口（门禁/工具从外面找件用 —— GA_WIN 是私有格，外面摸根不摸窗柄）
+fn gui_app_root() -> Ptr:
+    return gui_win_root(GA_WIN)
+
+# ----------------------------------------------------------------
+# 二、装配（bs_client main 十二步的模块化；每步失败即退，码即步号）
+# ----------------------------------------------------------------
+
+fn gui_app_init(ttf_path: Ptr, icons_path: Ptr, theme_path: Ptr, backend_name: Ptr, title: Ptr, w: I32, h: I32) -> I32:
+    when w <= 0 || h <= 0:
+        return -12
+    # ① 字体
+    let t: HubTtf = hub_ttf_load(ttf_path)
+    when hub_ttf_ok(t) == 0:
+        ga_errln("gui_app: 字体装载失败" as Ptr)
+        return -1
+    let tp: Ptr = ptr_calloc(1 as U64, sizeof(HubTtf) as U64)
+    when tp == 0:
+        return -1
+    *(tp as *HubTtf) = t
+    GA_TTF = tp
+    # ② 渲染器 —— 必须给**堆上那份** HubTtf 的地址：hub_font_render_create 只存
+    # 指针不拷值，给局部变量的地址 = 函数返回后读已死的栈帧（实测症状：烘字
+    # 7 处全败、绘制 -251 缺字形；headless demo 的 t 活在 main 帧里才没炸）。
+    GA_REND = hub_font_render_create(tp, GA_FT_PX)
+    when GA_REND == 0:
+        ga_errln("gui_app: 字体渲染器创建失败" as Ptr)
+        return -2
+    # ③ 图集字体
+    let atlas: HubImage = hub_image_create(GA_FONT_W, GA_FONT_H, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let hf: HubFont = hub_font_create(atlas, GA_FT_PX as U16, (GA_FT_PX + 6) as U16)
+    GA_FONT = ptr_calloc(1 as U64, HUB_FONT_SIZE as U64)
+    when GA_FONT == 0:
+        return -3
+    *(GA_FONT as *HubFont) = hf
+    # ④ 烘焙器
+    GA_BAKER = ptr_calloc(1 as U64, HUB_GLYPH_BAKER_SIZE as U64)
+    when GA_BAKER == 0:
+        return -4
+    when hub_font_baker_create(GA_FONT, GA_REND, GA_BAKER) != 0:
+        ga_errln("gui_app: 烘焙器装配失败（字体与渲染器须同尺）" as Ptr)
+        return -4
+    # ⑤ 图标
+    GA_ICONS = ptr_calloc(1 as U64, sizeof(GuiIconStore) as U64)
+    when GA_ICONS == 0:
+        return -5
+    when gui_icon_load(icons_path, GA_ICONS) != GUI_ERR_OK:
+        ga_errln("gui_app: 图集装载失败" as Ptr)
+        return -5
+    gui_icon_set_current(GA_ICONS)
+    # ⑥⑦⑧ 三张表：控件目录 / 绘制槽 / 交互槽（measure/hit/on_event/free）
+    when widget_ops_load() != GUI_ERR_OK:
+        ga_errln("gui_app: 控件表装载失败" as Ptr)
+        return -6
+    when gui_surface_install_draws() != GUI_ERR_OK:
+        ga_errln("gui_app: 绘制表安装失败" as Ptr)
+        return -7
+    when gui_interact_install() != GUI_ERR_OK:
+        ga_errln("gui_app: 交互表安装失败" as Ptr)
+        return -8
+    # ⑨ 主题：装载失败即退，不兜底（gui_theme 装载纪律，bs_client 同一条）
+    GA_THEME = ptr_calloc(1 as U64, sizeof(GuiTheme) as U64)
+    when GA_THEME == 0:
+        return -9
+    let raw: Ptr = hub_readfile(theme_path) as Ptr
+    when raw == 0 || hub_strlen(raw) == 0:
+        ga_errln("gui_app: 主题文档读不出" as Ptr)
+        return -9
+    when gui_theme_parse(raw, GA_THEME) != GUI_ERR_OK:
+        ga_errln("gui_app: 主题解析失败" as Ptr)
+        return -9
+    when gui_theme_set_current(GA_THEME) != GUI_ERR_OK:
+        ga_errln("gui_app: 当前主题设置失败" as Ptr)
+        return -9
+    # ⑩ 帧默认样式（「自带 > 帧级默认 > 无」，真服务端帧常只给少数节点带 s）
+    GA_FSTY = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+    when GA_FSTY == 0:
+        return -10
+    when gui_theme_base(GA_THEME, GA_FSTY) != GUI_ERR_OK:
+        ga_errln("gui_app: 主题基线铺开失败" as Ptr)
+        return -10
+    when gui_surface_set_frame(GA_FONT, GA_FSTY) != GUI_ERR_OK:
+        ga_errln("gui_app: 帧字体/样式安装失败" as Ptr)
+        return -10
+    # ⑩½ 字号槽的字体源 + 绘制侧懒烘的 baker（§298）：样式给出别的 font_px 时槽里
+    # 现建整套字面（不再一律 -216）；控件符号（选择组的勾/点、折叠的箭头）与
+    # 「忘了预烘的正文」第一次画就自愈。两格失败都是装配病，跟 ⑩ 同一条出声路。
+    when gui_surface_set_font_source(GA_TTF) != GUI_ERR_OK:
+        ga_errln("gui_app: 字体源注册失败（字号槽无法现建）" as Ptr)
+        return -10
+    when gui_surface_set_baker(GA_BAKER) != GUI_ERR_OK:
+        ga_errln("gui_app: 懒烘 baker 注册失败" as Ptr)
+        return -10
+    # ⑪ 后端（表行未命中不落兜底，-210 出声）
+    GA_BE_ROW = backend_find(backend_name)
+    when GA_BE_ROW == 0:
+        ga_errln("gui_app: 后端不在册" as Ptr)
+        return -11
+    when backend_row_init(GA_BE_ROW) != GUI_ERR_OK:
+        ga_errln("gui_app: 后端初始化失败" as Ptr)
+        return -11
+    GA_INST = backend_row_open(GA_BE_ROW, title, w, h)
+    when GA_INST == 0:
+        ga_errln("gui_app: 后端开窗失败" as Ptr)
+        return -11
+    # ⑫ 窗口 + 表面
+    GA_WIN = gui_win_new()
+    when GA_WIN == 0:
+        return -12
+    GA_W = w
+    GA_H = h
+    GA_SURFACE = gui_surface_create(w, h, 4, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when GA_SURFACE == 0:
+        return -12
+    gui_surface_fill(GA_SURFACE, ga_page_color())
+    return 0
+
+# ----------------------------------------------------------------
+# 三、present 管线：apply 只换树，画要 layout→bake→paint→present
+# ----------------------------------------------------------------
+
+# 烘一棵树的全部正文（bs_client cl_bake_tree 同一条腿；回码计数在 *bad）
+# 正文源：**只有输入两件**的「编辑结果在 impl.buf」（impl@0 是 buf 指针）；
+# list/table 的 impl@0 是 scroll 整数、collapse 是 expanded —— 一律按指针读
+# 就是拿整数 strlen（实测 collapse 的 expanded=1 → 0xC0000005，§295）。
+fn ga_bake_tree(node: Ptr, bad: Ptr) -> Void:
+    when node == 0:
+        return
+    let v: Widget = *(node as *Widget)
+    let txt: Ptr = v.text
+    when v.kind == WIDGET_INPUT_LINE || v.kind == WIDGET_INPUT_MULTI:
+        txt = gui_input_src(node)
+    when txt != 0:
+        # §316：链感知逐码点烘——本帧链的彩腿在册的码点跳过（灰度 baker 对它
+        # 只会 -251 出声，还会截断 bake_text 的后续烘制）；链未挂时与
+        # bake_text 同账（现场全绿时逐格同，差别只剩「不早停」）
+        gui_surface_bake_text(GA_BAKER, txt, bad)
+    ga_bake_tree(widget_first_child(node), bad)
+    ga_bake_tree(widget_next(node), bad)
+    return
+
+# 布局：规格表走帧 `l` 产；帧对象由窗口暂存格复用、读即清零 → 现铺只读帧头
+#（cl_layout / dm_layout 同一条腿，第三份抄写 —— 三处形状一致由各自的门禁钉）
+fn ga_layout(w: I32, h: I32) -> Ptr:
+    when w <= 0 || h <= 0:
+        return 0 as Ptr
+    let m: Ptr = gui_frame_model()
+    when m == 0:
+        return 0 as Ptr
+    let fr: Ptr = ptr_calloc(1 as U64, sizeof(GuiFrame) as U64)
+    when fr == 0:
+        return 0 as Ptr
+    let fv: GuiFrame = *(fr as *GuiFrame)
+    fv.header = hub_header_create(HUB_GUI_FRAME, sizeof(GuiFrame) as U32)
+    fv.model = m
+    *(fr as *GuiFrame) = fv
+    let cap: I32 = A2UI_NODE_MAX
+    let sp: Ptr = ptr_calloc(cap as U64, LAY_SPEC_SIZE as U64)
+    let n: I32 = 0
+    when sp != 0:
+        n = gui_frame_specs(fr, sp, cap)
+    ptr_free(fr)
+    when n <= 0 || sp == 0:
+        when sp != 0:
+            ptr_free(sp)
+        return 0 as Ptr
+    let lay_cell: Ptr = ptr_calloc(8, 1)
+    when lay_cell == 0:
+        ptr_free(sp)
+        return 0 as Ptr
+    let lrc: I32 = gui_layout_solve(gui_win_root(GA_WIN), sp, n, w, h, lay_cell)
+    let lay: Ptr = ptr_read_ptr(lay_cell)
+    ptr_free(lay_cell)
+    ptr_free(sp)
+    when lrc != GUI_ERR_OK:
+        return 0 as Ptr
+    return lay
+
+# 不换树的重画（事件改了状态之后走这里）
+fn gui_app_repaint() -> I32:
+    when GA_WIN == 0 || GA_SURFACE == 0:
+        return GUI_ERR_ARG
+    let root: Ptr = gui_win_root(GA_WIN)
+    when root == 0:
+        return GUI_ERR_OK
+    # 烘字**先于**布局：grow=fit 的固有尺寸量宽走的就是烘字缓存
+    #（hub_font_glyph → recs，只有 hub_font_bake_text 会往里写）。先布局后烘字 =
+    # 首帧 fit 量到的永远是空缓存（TEXT_ERR_NOGLYPH 被当行数 → 负固有高 →
+    # lay_spec_ok 的 basis<0 → -207）。烘字只需要树上的文本、不需要盒子，
+    # 这条次序是硬约束（bug.md §294）。
+    let bake_bad: I32 = 0
+    let bake_cell: Ptr = ptr_calloc(4, 1)
+    ptr_write_i32(bake_cell, 0)
+    ga_bake_tree(root, bake_cell)
+    bake_bad = ptr_read_i32(bake_cell)
+    ptr_free(bake_cell)
+    when bake_bad != 0:
+        hub_fprintf(hub_stderr(), "gui_app: 字形烘焙失败 %d 处\n" as Ptr, bake_bad)
+    let lay: Ptr = ga_layout(GA_W, GA_H)
+    when lay == 0:
+        ga_errln("gui_app: 布局求解失败，本帧不画" as Ptr)
+        return GUI_ERR_LAYOUT
+    gui_surface_fill(GA_SURFACE, ga_page_color())
+    let prc: I32 = gui_surface_paint(GA_SURFACE, root)
+    gui_layout_free(lay)
+    when prc < 0:
+        hub_fprintf(hub_stderr(), "gui_app: 绘制失败 rc=%d\n" as Ptr, prc)
+        return prc
+    let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    let src: Ptr = img.pixels.data
+    let prc2: I32 = backend_row_present(GA_BE_ROW, GA_INST, src, GA_W, GA_H)
+    when prc2 == GUI_ERR_OK:
+        GA_PRESENTS = GA_PRESENTS + 1
+    return prc2
+
+# 换帧：apply 判 rev/建树，需要重画就走全管线
+fn gui_app_show_frame(text: Ptr) -> I32:
+    when GA_WIN == 0:
+        return GUI_ERR_ARG
+    let rc: I32 = gui_win_apply(GA_WIN, text)
+    when rc != GUI_ERR_OK:
+        return rc
+    # 树已整棵换掉：装配层自己的挂牌指针借的是旧树的内存，跟着一起断 ——
+    # 窗口侧断它自己的（gui_win_apply 里 w.focus=0），这里断 GA_FOCUSED/GA_DOWN_HIT；
+    # 不断的话下一轮 ga_focus_switch / KEY 路由解引用的就是已释放的格。
+    # §308：GA_MODAL_OPENER 同步清 —— opener 指着旧树节点，留着就是悬空指针。
+    GA_FOCUSED = 0 as Ptr
+    GA_MODAL_OPENER = 0 as Ptr
+    GA_DOWN_HIT = 0 as Ptr
+    GA_FRAMES = GA_FRAMES + 1
+    when gui_win_needs_draw(GA_WIN) != 0:
+        gui_win_take_draw(GA_WIN)
+        let rrc: I32 = gui_app_repaint()
+        when rrc < 0:
+            return rrc
+    return GUI_ERR_OK
+
+# ----------------------------------------------------------------
+# 四、事件路由（唯一裁决点）
+# ----------------------------------------------------------------
+# 判据逐条：
+#   - QUT 即刻置退出旗，不再碰树；
+#   - RESIZE 重建表面（x/y 即新宽高，C 侧就这么填）后要求重画；
+#   - DOWN 只记命中 + 焦点跟按下走（focusable 的件才摘挂牌——挂牌那格
+#     `Widget.focused` 是光标绘制读的唯一现场）；
+#   - UP 与**按下同一件**才交 on_event（按在 A 抬在 B = 拖出取消，不叫点击）；
+#     吞掉才叫应用级处理器 —— click 语义的落点；
+#   - KEY 只进焦点件（没有焦点 = 键盘事件无处安放，如实丢弃不猜）；
+#   - Tab / Shift+Tab **就地消费**在这里：焦点环是跨件的次序，任何单件都没有这个视野。
+#     方向取自 `GuiEvent.btn`（KEY 事件里那一格空闲，C 侧把 Shift 状态装进 bit0）；
+#   - WHEEL 给命中件（滚动的就是指针下面那件）。
+
+fn ga_focus_switch(w: Ptr) -> Void:
+    when GA_FOCUSED != 0:
+        let v: Widget = *(GA_FOCUSED as *Widget)
+        v.focused = 0 as U8
+        *(GA_FOCUSED as *Widget) = v
+    GA_FOCUSED = w
+    when w != 0:
+        let v2: Widget = *(w as *Widget)
+        v2.focused = 1 as U8
+        *(w as *Widget) = v2
+    return
+
+# §307 浮层焦点入口：应用开 modal 后调用 —— 焦点移入子树第一个可聚焦件
+# （浏览器 <dialog>.showModal() 口径：焦点默认给浮层内首个可聚焦元素）。
+# 无可聚焦件回 0 不动焦点：焦点维持原状，Esc/遮罩仍能关浮层（route 的
+# 意义键圈禁照旧拦圈外键，链条闭合）。装配层是唯一有「焦点」视野的层，
+# 这条入口不进任何件的 on_event —— 与 Tab 同属跨件事。
+# §308：移入成功且移入前焦点不在浮层子树内 → 记 opener（关浮层时还原；
+# 移入前焦点已在圈内 = 重复调用，不覆盖 —— opener 永远是「进浮层前」那个）。
+fn ga_focus_enter_modal(m: Ptr) -> I32:
+    when widget_is(m) == 0:
+        return 0
+    let prev: Ptr = GA_FOCUSED
+    let nxt: Ptr = widget_focus_next(m, 0 as Ptr, 1)
+    when nxt == 0:
+        return 0
+    when widget_in_subtree(prev, m) == 0:
+        GA_MODAL_OPENER = prev
+    ga_focus_switch(nxt)
+    return 1
+
+# §308 opener 还原：浮层关（Esc / 遮罩 UP rc==2）时焦点还原到进浮层前的件
+# （浏览器 dialog.close() 口径：焦点回先前持有的元素）。opener 不可见（应用
+# 自己把触发件藏了）→ 清焦点兜底 —— 挂牌留在不可见件上会继续收意义键、画
+# 光标，是 §307 清焦点那条缺口的本源。opener 账随浮层关闭结清（下次开关
+# 重新记）；show_frame 重建树时同步清，防旧树指针悬空。
+fn ga_modal_focus_restore(m: Ptr) -> Void:
+    let op: Ptr = GA_MODAL_OPENER
+    GA_MODAL_OPENER = 0 as Ptr
+    when GA_FOCUSED != 0:
+        when widget_in_subtree(GA_FOCUSED, m) == 1:
+            when op != 0:
+                let ov: Widget = *(op as *Widget)
+                when ov.visible != 0 as U8:
+                    ga_focus_switch(op)
+                    return
+            ga_focus_switch(0 as Ptr)
+    return
+
+fn gui_app_route(ev: Ptr) -> I32:
+    when ev == 0:
+        return 0
+    let e: GuiEvent = *(ev as *GuiEvent)
+    GA_EVENTS = GA_EVENTS + 1
+    when e.kind == DEV_QUIT:
+        GA_QUIT = 1
+        return 0
+    when GA_WIN == 0:
+        return 0
+    let root: Ptr = gui_win_root(GA_WIN)
+    when root == 0:
+        return 0
+    when e.kind == DEV_RESIZE:
+        when e.x > 0 && e.y > 0 && (e.x != GA_W || e.y != GA_H):
+            GA_W = e.x
+            GA_H = e.y
+            gui_surface_free(GA_SURFACE)
+            GA_SURFACE = gui_surface_create(GA_W, GA_H, 4, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+            when GA_SURFACE != 0:
+                gui_surface_fill(GA_SURFACE, ga_page_color())
+        GA_NEEDS = 1
+        return 1
+    when e.kind == DEV_DOWN:
+        GA_DOWN_HIT = widget_hit_deep(root, e.x, e.y)
+        # 点空白收下拉（§300）：keep = 这次命中的件 —— 收拢口自己向上找所属 select，
+        # 点在打开的 select 身上（头带/选项行）就不收它，否则 UP 什么也点不到。
+        let closed: I32 = gi_select_close_all(root, GA_DOWN_HIT)
+        when closed > 0:
+            GA_NEEDS = 1
+        when GA_DOWN_HIT != 0:
+            # 焦点落点（§302）：从命中件向上找**最近的可聚焦祖先**（含自身）—— 点单选选项/
+            # 下拉选项行（命中是 label 子件）时，聚焦的是组本身（浏览器「点=聚焦该控件」
+            # 的口径）；沿途任何一级不可见或禁用就断（禁用组不代替孩子收焦点）。
+            let fc: Ptr = GA_DOWN_HIT
+            let fpick: Ptr = 0 as Ptr
+            loop:
+                when fc == 0:
+                    break
+                let fw: Widget = *(fc as *Widget)
+                when fw.visible == 0 as U8 || fw.enabled == 0 as U8:
+                    break
+                when fw.focusable != 0 as U8:
+                    fpick = fc
+                    break
+                fc = fw.parent
+            when fpick != 0:
+                ga_focus_switch(fpick)
+                GA_NEEDS = 1
+            # 按压脸的产地（§300）：按下记、抬起清。任何件按下都记，绘制层只有
+            # 按钮/开关读它 —— 状态格一处真相，读不读是各件自己的事。
+            # §305：按下位置同点同记 —— 滚动条拖拽的抓点偏移要「按下那一刻指针在哪」，
+            # DOWN 不进 on_event 是既有口径，位置由装配层代存（gui_widget 同族全局）。
+            widget_pressed_set(GA_DOWN_HIT)
+            widget_down_pos_set(e.x, e.y)
+            GA_NEEDS = 1
+        return GA_NEEDS
+    when e.kind == DEV_MOTION:
+        when e.pressed != 0 as U8:
+            # 拖动：与滚轮同一条路由腿 —— 命中链逐层 on_event，slider 的跟随在这条腿上
+            let hit3: Ptr = widget_hit_deep(root, e.x, e.y)
+            let cur3: Ptr = hit3
+            loop:
+                when cur3 == 0:
+                    break
+                let ops4: Ptr = widget_ops_row_for(cur3)
+                when ops4 == 0:
+                    break
+                let row4: WidgetOps = *(ops4 as *WidgetOps)
+                let rc4: I32 = row4.on_event(cur3, ev)
+                when rc4 > 0:
+                    GA_ROUTED = GA_ROUTED + 1
+                    GA_NEEDS = 1
+                    break
+                when rc4 < 0 && rc4 != GUI_ERR_NOOPS:
+                    hub_fprintf(hub_stderr(), "gui_app: 拖动处理失败 rc=%d\n" as Ptr, rc4)
+                    break
+                cur3 = (*(cur3 as *Widget)).parent
+            return GA_NEEDS
+        # 纯悬停（§300）：hover 指针换了才值一帧重画 —— 空转的 MOVE 不许烧帧
+        let hv: Ptr = widget_hit_deep(root, e.x, e.y)
+        let chg: I32 = widget_hover_set(hv)
+        when chg != 0:
+            GA_NEEDS = 1
+        return GA_NEEDS
+    when e.kind == DEV_UP:
+        let hit: Ptr = widget_hit_deep(root, e.x, e.y)
+        when hit != 0 && hit == GA_DOWN_HIT:
+            # 冒泡链：命中件 → parent → …；吞掉/真错才停
+            let cur: Ptr = hit
+            loop:
+                when cur == 0:
+                    break
+                let ops: Ptr = widget_ops_row_for(cur)
+                when ops == 0:
+                    break
+                let row: WidgetOps = *(ops as *WidgetOps)
+                let rc: I32 = row.on_event(cur, ev)
+                when rc > 0:
+                    GA_ROUTED = GA_ROUTED + 1
+                    GA_NEEDS = 1
+                    # §308：modal 盒外关（rc==2 是 gi_event_modal 的唯一语义值，
+                    # kind 判双重确认）→ opener 还原 —— 与 Esc 腿同口径（浏览器
+                    # 点遮罩 = cancel，焦点同样回先前持有的元素）。
+                    when rc == 2 && (*(cur as *Widget)).kind == WIDGET_MODAL:
+                        ga_modal_focus_restore(cur)
+                    when GA_HANDLER != 0:
+                        let h: GaHandler = *(GA_HANDLER as *GaHandler)
+                        let hrc: I32 = h.call(hit, e.kind)
+                        when hrc > 0:
+                            GA_NEEDS = 1
+                    break
+                when rc < 0 && rc != GUI_ERR_NOOPS:
+                    hub_fprintf(hub_stderr(), "gui_app: 事件处理失败 rc=%d\n" as Ptr, rc)
+                    break
+                # rc == 0 或 -212：没吞 → 交给爹
+                cur = (*(cur as *Widget)).parent
+        GA_DOWN_HIT = 0 as Ptr
+        # 按压格抬起必清（§300）：按住拖出按钮再松手，脸不能停在按住态
+        widget_pressed_set(0 as Ptr)
+        # §305：按下位置同点同清（抓取判据的快照基准消失 = 新按下才会重新定格）
+        widget_down_pos_set(0, 0)
+        GA_NEEDS = 1
+        return GA_NEEDS
+    when e.kind == DEV_KEY:
+        # §306 Esc 关浮层：子树里有打开的 modal → Esc 先关它（浮层语义优先于焦点件
+        # —— 浏览器口径：Esc 永远先关最上层的浮层，焦点件的 Esc 语义排后面）。
+        # modal 打开时焦点件被遮罩挡着收不到意义键，这一格是 Esc 唯一的产地。
+        # §307 补：焦点若在刚关闭的 modal 子树内跟着还原/清 —— 挂牌留在不可见件上
+        # 是缺口（它还会接着收意义键、画光标）。§308 升级：还原 opener（浏览器
+        # dialog.close() 口径：焦点回先前持有的元素）；opener 不可见则清兜底。
+        when e.key == 27:
+            let gm: Ptr = widget_modal_open_of(root)
+            when gm != 0:
+                gi_modal_set_open(gm, 0)
+                ga_modal_focus_restore(gm)
+                GA_NEEDS = 1
+                return GA_NEEDS
+        # Tab / Shift+Tab = 焦点环。跨件的事只有装配层能判 —— 单个控件看不见兄弟，
+        # 所以它不进任何件的 on_event（进不去也不该进）。顺序由树层给
+        # （widget_focus_next：前序、环形回绕），这里只做「切换 + 要重画」。
+        # §307 圈禁：modal 打开时环根从整树换成打开的 modal 子树 —— 浏览器口径
+        # （Tab 只在浮层里转、圈外件不收焦点）。焦点在圈外时 cur 不在新环里
+        # （at=-1），Tab 从圈首进 = 吸焦点入浮层；Shift+Tab 从圈尾进。modal 无
+        # 可聚焦件时 focus_next 回 0 → 不翻焦点，意义键圈禁照旧拦圈外键。
+        when e.key == 9:
+            # 两只事件都叫「Tab」：WM_KEYDOWN 一只（reserved=0），DefWindowProc 跟出来的
+            # WM_CHAR 一只（reserved=1）。只有**按下**那只翻焦点，字符那只吞掉不翻 ——
+            # 两只都翻就是「按一次 Tab 跳两格」（真窗口实测：自交互第 12 项就是这么红的）。
+            when e.reserved == 0 as U8:
+                let dir: I32 = 1
+                when e.btn == 1 as U8:
+                    dir = 0 - 1
+                let froot: Ptr = root
+                let gmt: Ptr = widget_modal_open_of(root)
+                when gmt != 0:
+                    froot = gmt
+                let nxt: Ptr = widget_focus_next(froot, GA_FOCUSED, dir)
+                when nxt != 0:
+                    # §308：环根换了（圈禁吸入）且移入前焦点不在圈内 → 记 opener
+                    #（圈内的环转不覆盖 —— opener 永远是「进浮层前」那个）。
+                    when gmt != 0:
+                        when widget_in_subtree(GA_FOCUSED, gmt) == 0:
+                            GA_MODAL_OPENER = GA_FOCUSED
+                    ga_focus_switch(nxt)
+                    GA_NEEDS = 1
+                    GA_ROUTED = GA_ROUTED + 1
+            return 1
+        when GA_FOCUSED != 0:
+            # §307 圈禁：modal 打开且焦点在圈外 → 意义键不派发（浏览器口径：浮层
+            # 打开时键盘事件路由到浮层层级，圈外焦点件是「有目标但被浮层挡住」——
+            # 与 Tab 同属装配层吸收路由，吞下计 +1；Esc 关浮层是状态语义不计数，
+            # 两条口径分层见 §306/§307）。焦点在圈内（含 modal 自身）照常派发。
+            let blocked: I32 = 0
+            let gmk: Ptr = widget_modal_open_of(root)
+            when gmk != 0:
+                when widget_in_subtree(GA_FOCUSED, gmk) == 0:
+                    blocked = 1
+                    GA_ROUTED = GA_ROUTED + 1
+            when blocked == 0:
+                let ops2: Ptr = widget_ops_row_for(GA_FOCUSED)
+                when ops2 != 0:
+                    let row2: WidgetOps = *(ops2 as *WidgetOps)
+                    let rc2: I32 = row2.on_event(GA_FOCUSED, ev)
+                    when rc2 > 0:
+                        GA_ROUTED = GA_ROUTED + 1
+                        GA_NEEDS = 1
+                        # 键盘激活（§302）：聚焦按钮的 Enter/Space 就是「点」—— on_event 吞下
+                        # 即 click 语义，与 UP 同一落点交应用处理器。只认 KEYDOWN 那只
+                        # （reserved=0，WM_CHAR 重复那只不重发）；只对 button：输入键入/
+                        # 滑杆步进是值语义不是 click，这条规则不外溢。
+                        when (*(GA_FOCUSED as *Widget)).kind == WIDGET_BUTTON && e.reserved == 0 as U8 && (e.key == 13 || e.key == 32):
+                            when GA_HANDLER != 0:
+                                let h2: GaHandler = *(GA_HANDLER as *GaHandler)
+                                let hrc2: I32 = h2.call(GA_FOCUSED, e.kind)
+                                when hrc2 > 0:
+                                    GA_NEEDS = 1
+                    else when rc2 < 0:
+                        hub_fprintf(hub_stderr(), "gui_app: 键处理失败 rc=%d\n" as Ptr, rc2)
+        return GA_NEEDS
+    when e.kind == DEV_WHEEL:
+        let hit2: Ptr = widget_hit_deep(root, e.x, e.y)
+        let cur2: Ptr = hit2
+        loop:
+            when cur2 == 0:
+                break
+            let ops3: Ptr = widget_ops_row_for(cur2)
+            when ops3 == 0:
+                break
+            let row3: WidgetOps = *(ops3 as *WidgetOps)
+            let rc3: I32 = row3.on_event(cur2, ev)
+            when rc3 > 0:
+                GA_ROUTED = GA_ROUTED + 1
+                GA_NEEDS = 1
+                break
+            when rc3 < 0 && rc3 != GUI_ERR_NOOPS:
+                hub_fprintf(hub_stderr(), "gui_app: 滚轮处理失败 rc=%d\n" as Ptr, rc3)
+                break
+            cur2 = (*(cur2 as *Widget)).parent
+        return GA_NEEDS
+    return 0
+
+# 把后端事件队列排干、逐件路由；回路由掉的事件数
+fn gui_app_pump() -> I32:
+    let n: I32 = 0
+    let cell: Ptr = ptr_calloc(1 as U64, sizeof(GuiEvent) as U64)
+    when cell == 0:
+        return 0
+    loop:
+        when GA_QUIT != 0:
+            break
+        let rc: I32 = backend_row_poll(GA_BE_ROW, GA_INST, cell)
+        when rc <= 0:
+            break
+        gui_app_route(cell)
+        n = n + 1
+    ptr_free(cell)
+    return n
+
+# 消息循环空闲档：泵事件 → 按需重画 → 空闲钩子 → 喘气（PeekMessage 空转是烧 CPU 的，
+# 4ms 一档对交互足够顺滑）
+fn ga_idle() -> Void:
+    gui_app_pump()
+    when GA_NEEDS != 0:
+        GA_NEEDS = 0
+        gui_app_repaint()
+    GA_TICKS = GA_TICKS + 1
+    when GA_TICK_CELL != 0:
+        let tk: GaTick = *(GA_TICK_CELL as *GaTick)
+        tk.call(GA_TICKS)
+    when GA_AUTO_MS > 0 && hub_time_millis() - GA_T0 >= GA_AUTO_MS:
+        hub_win_quit(0)
+        return
+    hub_sleep_ms(4)
+    return
+
+# 真窗口主循环（win32 行；WM_DESTROY → PostQuitMessage → 本函数返回退出码）
+fn gui_app_run() -> I32:
+    when GA_BE_ROW == 0 || GA_INST == 0:
+        return GUI_ERR_ARG
+    let rc: I32 = backend_run_loop(GA_INST, ga_idle as Ptr)
+    GA_QUIT = 1
+    return rc
+
+# ----------------------------------------------------------------
+# 五、拆场
+# ----------------------------------------------------------------
+# 窗口/表面/后端实例逐格放；字体链三件（ttf/rend）照 bs_client 的拆法；
+# font/theme/fsty/baker 是**进程寿命**载体 —— 显式逐块放反而要逐个对上各自的
+# free 口（baker 至今没有 free 口），漏一个就是双重释放，比放着一堆直到 exit 更危险。
+
+fn gui_app_shutdown() -> Void:
+    when GA_INST != 0:
+        backend_row_close(GA_BE_ROW, GA_INST)
+        GA_INST = 0 as Ptr
+        GA_BE_ROW = 0 as Ptr
+    when GA_HANDLER_CELL != 0:
+        ptr_free(GA_HANDLER_CELL)
+        GA_HANDLER_CELL = 0 as Ptr
+        GA_HANDLER = 0 as Ptr
+    when GA_TICK_CELL != 0:
+        ptr_free(GA_TICK_CELL)
+        GA_TICK_CELL = 0 as Ptr
+    when GA_SURFACE != 0:
+        gui_surface_free(GA_SURFACE)
+        GA_SURFACE = 0 as Ptr
+    when GA_WIN != 0:
+        gui_win_close(GA_WIN)
+        GA_WIN = 0 as Ptr
+    when GA_FOCUSED != 0:
+        GA_FOCUSED = 0 as Ptr
+    # §308：opener 也是装配层的树内指针，shutdown 跟着清（悬空指针同款纪律）
+    GA_MODAL_OPENER = 0 as Ptr
+    when GA_ICONS != 0:
+        gui_icon_free(GA_ICONS)
+        ptr_free(GA_ICONS)
+        GA_ICONS = 0 as Ptr
+    when GA_REND != 0:
+        hub_font_render_free(GA_REND)
+        GA_REND = 0 as Ptr
+    when GA_TTF != 0:
+        hub_ttf_free(*(GA_TTF as *HubTtf))
+        ptr_free(GA_TTF)
+        GA_TTF = 0 as Ptr
+    return

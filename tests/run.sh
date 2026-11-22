@@ -66,6 +66,15 @@ BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 
 # svg.bs / tls_handshake.bs / hub_gfx.bs / net_pipe.bs（net_pipe 一口气 import 了
 # 15 个协议模块），一个只断言四动词的测试要编 3 万行。拆它是独立一项，本文件只记账。
 CASE_TIMEOUT=${CASE_TIMEOUT:-400}
+# ★运行时平台探针（2026-11-14，bug.md §291）：金标按「**被测运行时**」的平台走，
+# 不按 shell 的 uname 走 —— 本机 bash 是 WSL 的（uname=Linux），而被测产物是 Windows
+# PE（proc_capture_win / cmd 语义），两类平台语义差异案（如 proc_capture 的
+# timeout/ulimit）在 Windows 上有独立的行为真相。探针印 hub_platform()
+# （"windows"/"unix"，tests/data/platform_probe.bs）；某案存在
+# tests/expected/<案>.<平台>.out 时优先于默认 <案>.out。unix 恒走默认，
+# Linux CI 路径零变化；探针本身失败（空串）也按 unix 处理，不让量具把回归网打穿。
+PLATFORM=$(timeout 120 "$BSCC" tests/data/platform_probe.bs --run --quiet 2>/dev/null)
+[ "$PLATFORM" != "windows" ] && PLATFORM="unix"
 # 单案输出的临时文件（§161 的替代物，见下面 actual= 那段）
 RUN_TMP=$(mktemp "${TMPDIR:-/tmp}/bsrun_out.XXXXXX") || exit 1
 trap 'rm -f "$RUN_TMP"; exit 130' INT TERM
@@ -85,7 +94,37 @@ for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs plans/*.bs
     fi
   fi
   expected="tests/expected/$name.out"
+  # 平台金标回落（§291）：仅当探针判出非 unix 且对应后缀的金标真实在册时才换。
+  # 判据自检：换错名（平台金标存在但内容是 unix 的复制品）会在下一步比对里自己红。
+  if [ "$PLATFORM" != "unix" ] && [ -f "tests/expected/$name.$PLATFORM.out" ]; then
+    expected="tests/expected/$name.$PLATFORM.out"
+  fi
   SCOPE=$((SCOPE+1))
+  # —— 平台边界（§291）：这些卷的**对面**是本仓之外的东西，而它们在 Windows 上起不来 ——
+  #    不是「实现坏了」，也不是「本机缺个包」，是**平台根本没有那个东西**：
+  #    · 13 个 TLS/网络卷用 `proc_run("openssl s_server …")` 起对面。proc_run 在 Windows
+  #      上走 cmd（/bin/sh 不存在），`mkdir -p`、`/tmp/...`、openssl 的 s_server 全都不成立；
+  #      它们跑起来的表现不是红，而是**挂死**（对面没起来，客户端在 accept/recv 上等到超时）。
+  #    · ssh_transport 要 python3 起的 ssh 服务端（同一个原因）。
+  #    · symlink_fence 要 `ln -s` 造符号链接；Windows 建符号链接要管理员/开发者模式，
+  #      建不出来时「越界文件被拦住」那几格会变成「普通文件写得进去」—— 判的不是围栏，是权限。
+  #    舍取说清：这些卷在 Linux 上照跑（它们的金标就是 Linux 的读数），**Windows 上的
+  #    TLS 字节层由 tls_handshake / tls_record / tls_entropy / tls_flight / crypto_* 说话**，
+  #    那几张不依赖外部服务端，本轮已在 Windows 上全绿。跳过是**明说的**（逐个点名），
+  #    不并进「欠金标」那一档（§100：把跳过理由加回来吞读数，正是那一笔账）。
+  if [ "$PLATFORM" != "unix" ]; then
+    case "$name" in
+      tls_net_con|ftp_tls|imap_tls|jsonrpc_tls|mqtt_tls|mqtt_read|net_pipe_tls|net_pipe_sendrecv|net_pipe_implicit_tls|pop3_tls|redis_tls|smtp_tls|sse_tls)
+        SKIPPED+=("$name (平台：$PLATFORM 上起不来 POSIX openssl 服务端当对面)")
+        continue ;;
+      ssh_transport)
+        SKIPPED+=("$name (平台：$PLATFORM 上起不来 python3 的 ssh 服务端)")
+        continue ;;
+      symlink_fence)
+        SKIPPED+=("$name (平台：$PLATFORM 上建不了 POSIX 符号链接)")
+        continue ;;
+    esac
+  fi
   # **不许静默跳过**（bug.md §77.2）。这一个 `continue` 曾经让
   # `tests/cases/` 里 168 个案中的 57 个**一次也没跑过**，而收尾那行读出来
   # 仍然是「PASS=110 FAIL=0」—— 一个让人以为全套都跑过的数字。

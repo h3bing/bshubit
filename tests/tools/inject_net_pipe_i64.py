@@ -57,7 +57,10 @@ def want_vals():
 
 
 def run_gate():
-    p = subprocess.run([os.path.join(ROOT, "bin", "bshost"), CASE, "--run"],
+    # ★WSL→Windows 互操作：bin/bshost 是 PE,绝对 WSL 路径（/mnt/e/...）会被
+    #   当成盘符根相对路径 ⇒ 读不到文件。exe 用相对名、脚本参数用仓库内相对路径,
+    #   两侧都落在 cwd=ROOT 上。
+    p = subprocess.run(['./bin/bshost', os.path.relpath(CASE, ROOT), "--run"],
                        cwd=ROOT, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300)
     return p.returncode, p.stdout + p.stderr
 

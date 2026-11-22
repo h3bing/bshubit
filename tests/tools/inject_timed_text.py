@@ -468,8 +468,8 @@ def _on_signal(signum, frame):
 def run_gate(gate, timeout=300):
     """单支门禁：状态 + 红集（红行带案名，两案合并后仍能分家）。"""
     try:
-        r = subprocess.run(['./bin/bshost', gate, '--run'], cwd=ROOT,
-                           capture_output=True, timeout=timeout)
+        r = subprocess.run(['./bin/bshost', os.path.relpath(gate, ROOT), '--run'],
+                           cwd=ROOT, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return 'crash', []
     out = (r.stdout + r.stderr).decode('utf-8', 'replace')
