@@ -1,0 +1,491 @@
+// ================================================================
+// @title: net_pipe send/recv 反向注入证明（BS 版）
+// @layer: tests/tools
+// @category: tool
+// @description: tests/tools/inject_net_sendrecv.py 的 BS 迁移。17 条注入逐条
+//   改坏 L5-pipe/net_pipe.bs 的 send/recv 接线，跑 net_pipe_sendrecv 门禁，
+//   与登记的 expect_red 精确红集比对（多了少了都不行）；最后还原 + 基线复跑。
+// @related: tests/cases/net_pipe_sendrecv.bs, L5-pipe/net_pipe.bs, tests/inject_base_sync.sh
+// @ai_keywords: inject, net_pipe, sendrecv, 反向注入, 精确红集
+// @usage: bin/bshost tests/tools/inject_net_sendrecv.bs --run
+// @complexity: medium
+// ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/system/hub_process.bs"
+
+let TARGET: Ptr = "L5-pipe/net_pipe.bs"
+let BASE: Ptr = "tests/data/net_pipe_inject_base.bs"
+let CASE: Ptr = "./bin/bshost tests/cases/net_pipe_sendrecv.bs --run"
+
+fn read_all(path: Ptr, cap: I32) -> Ptr:
+    let cell: Ptr = ptr_calloc(8 as U64, 1)
+    let b: Ptr = hub_file_read_all(path, cap, cell)
+    ptr_free(cell)
+    return b
+
+fn write_text(path: Ptr, text: Ptr) -> I32:
+    when hub_writefile(path, text) == false:
+        return 0
+    return 1
+
+fn str_replace_one(src: Ptr, old: Ptr, neu: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(src)
+    let m: I32 = hub_strlen(old)
+    let rl: I32 = hub_strlen(neu)
+    when m <= 0:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i + m > n:
+            break
+        let ok: I32 = 1
+        let j: I32 = 0
+        loop:
+            when j >= m:
+                break
+            when ptr_read_u8(ptr_add(src, i + j)) != ptr_read_u8(ptr_add(old, j)):
+                ok = 0
+                break
+            j = j + 1
+        when ok == 1:
+            let total: I32 = n - m + rl
+            let buf: Ptr = ptr_calloc((total + 1) as U64, 1)
+            when buf == 0:
+                return 0 as Ptr
+            when i > 0:
+                ptr_memcpy(buf, src, i as U64)
+            when rl > 0:
+                ptr_memcpy(ptr_add(buf, i), neu, rl as U64)
+            let tail: I32 = n - (i + m)
+            when tail > 0:
+                ptr_memcpy(ptr_add(buf, i + rl), ptr_add(src, i + m), tail as U64)
+            return buf
+        i = i + 1
+    return 0 as Ptr
+
+fn str_count(src: Ptr, pat: Ptr) -> I32:
+    let n: I32 = hub_strlen(src)
+    let m: I32 = hub_strlen(pat)
+    when m <= 0:
+        return 0
+    let i: I32 = 0
+    let c: I32 = 0
+    loop:
+        when i + m > n:
+            break
+        let ok: I32 = 1
+        let j: I32 = 0
+        loop:
+            when j >= m:
+                break
+            when ptr_read_u8(ptr_add(src, i + j)) != ptr_read_u8(ptr_add(pat, j)):
+                ok = 0
+                break
+            j = j + 1
+        when ok == 1:
+            c = c + 1
+            i = i + m
+        else:
+            i = i + 1
+    return c
+
+# 红集容器：tag 表（每项「nsr.xxx」字符串指针），上限 64
+fn redset_find(tags: Ptr, count: I32, tag: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= count:
+            return -1
+        when hub_strcmp(*(ptr_add(tags, i * 8) as *Ptr), tag) == 0:
+            return i
+        i = i + 1
+    return -1
+
+# 表复用前清空：释放旧 tag 副本并归零计数（跨条目复用同一张表的毒）
+fn redset_clear(tags: Ptr, count: Ptr) -> Void:
+    let n: I32 = *(count as *I32)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_free(*(ptr_add(tags, i * 8) as *Ptr))
+        i = i + 1
+    *(count as *I32) = 0
+    return
+
+fn redset_add(tags: Ptr, count: Ptr, tag: Ptr) -> Void:
+    when redset_find(tags, *(count as *I32), tag) >= 0:
+        return
+    let d: Ptr = hub_heap_dup(tag)
+    *(ptr_add(tags, (*(count as *I32)) * 8) as *Ptr) = d
+    *(count as *I32) = *(count as *I32) + 1
+    return
+
+# 从门禁输出取红掉的判线 tag：行形 `nsr.xxx rc=N want=M ok=0`
+fn parse_red(out: Ptr, tags: Ptr, count: Ptr) -> Void:
+    when out == 0:
+        return
+    let n: I32 = hub_strlen(out)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        # 找行首 "nsr."
+        when ptr_read_u8(ptr_add(out, i)) == 110 && (i == 0 || ptr_read_u8(ptr_add(out, i - 1)) == 10):
+            when i + 4 <= n && ptr_read_u8(ptr_add(out, i + 1)) == 115 && ptr_read_u8(ptr_add(out, i + 2)) == 114 && ptr_read_u8(ptr_add(out, i + 3)) == 46:
+                # 取 tag 到空格为止
+                let e: I32 = i + 4
+                loop:
+                    when e >= n:
+                        break
+                    let c: I32 = ptr_read_u8(ptr_add(out, e)) as I32
+                    when c == 32 || c == 10:
+                        break
+                    e = e + 1
+                let tlen: I32 = e - i
+                let tag: Ptr = ptr_calloc((tlen + 1) as U64, 1)
+                ptr_memcpy(tag, ptr_add(out, i), tlen as U64)
+                # 找该行里 " ok=" 且值是 0
+                let j: I32 = e
+                let isred: I32 = 0
+                loop:
+                    when j + 4 > n || ptr_read_u8(ptr_add(out, j)) == 10:
+                        break
+                    when ptr_read_u8(ptr_add(out, j)) == 32 && ptr_read_u8(ptr_add(out, j + 1)) == 111 && ptr_read_u8(ptr_add(out, j + 2)) == 107 && ptr_read_u8(ptr_add(out, j + 3)) == 61:
+                        let v: I32 = ptr_read_u8(ptr_add(out, j + 4)) as I32
+                        when v == 48:
+                            isred = 1
+                        break
+                    j = j + 1
+                when isred == 1:
+                    redset_add(tags, count, tag)
+                ptr_free(tag)
+                i = e
+                continue
+        i = i + 1
+    return
+
+fn redset_eq(a: Ptr, an: I32, b: Ptr, bn: I32) -> I32:
+    when an != bn:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= an:
+            break
+        when redset_find(b, bn, *(ptr_add(a, i * 8) as *Ptr)) < 0:
+            return 0
+        i = i + 1
+    return 1
+
+fn run_gate(out_cell: Ptr) -> I32:
+    return proc_capture(CASE, 200000, 0, out_cell)
+
+# 每条注入之间歇一拍：门禁内起 python mock server（timeout 40），连续
+# 快速起停会撞 TIME_WAIT/端口时序，让 connect/send 判线随机红（BS 连跑
+# 比 py 密得多，py 每条有 python 启动的天然间隔）。sleep 1 秒对齐节奏。
+fn settle() -> Void:
+    let c: Ptr = ptr_calloc(8 as U64, 1)
+    proc_capture("pkill -f redis_pipe_probe_server; pkill -f pop3_tls_server; pkill -f imap_tls_server; pkill -f ftp_tls_server; pkill -f ssh_pipe_server; sleep 2", 15000, 0, c)
+    ptr_free(*(c as *Ptr))
+    ptr_free(c)
+    return
+
+# 单条注入：restore→替换→跑门→红集比对→还原
+fn run_one(name: Ptr, old: Ptr, neu: Ptr, expect: Ptr, en: I32, bad: Ptr, ok: Ptr) -> Void:
+    # 还原（每条都从干净基线出发）
+    let base: Ptr = read_all(BASE, 4 * 1024 * 1024)
+    when base == 0:
+        hub_println(hub_format("[注入坏] %s 读不到基线" as Ptr, name) as Ptr)
+        *(bad as *I32) = *(bad as *I32) + 1
+        return
+    let n: I32 = str_count(base, old)
+    when n != 1:
+        hub_println(hub_format("[注入坏] %s 命中 %d 次（须恰好 1 次）" as Ptr, name, n) as Ptr)
+        ptr_free(base)
+        *(bad as *I32) = *(bad as *I32) + 1
+        return
+    let replaced: Ptr = str_replace_one(base, old, neu)
+    when replaced == 0:
+        hub_println(hub_format("[注入坏] %s 替换失败" as Ptr, name) as Ptr)
+        ptr_free(base)
+        *(bad as *I32) = *(bad as *I32) + 1
+        return
+    write_text(TARGET, replaced)
+    ptr_free(replaced)
+    # 写盘回读校验（写盘抽风教训）：注入后 TARGET 必须与 replaced 一致
+    let chk: Ptr = read_all(TARGET, 4 * 1024 * 1024)
+    when chk == 0 || hub_strcmp(chk, replaced) != 0:
+        hub_println(hub_format("[注入坏] %s 写盘回读不一致" as Ptr, name) as Ptr)
+        when chk != 0:
+            ptr_free(chk)
+        write_text(TARGET, base)
+        ptr_free(base)
+        *(bad as *I32) = *(bad as *I32) + 1
+        return
+    ptr_free(chk)
+    settle()
+    let out_cell: Ptr = ptr_calloc(8 as U64, 1)
+    run_gate(out_cell)
+    let out: Ptr = *(out_cell as *Ptr)
+    ptr_free(out_cell)
+    let tags: Ptr = ptr_calloc((64 * 8) as U64, 1)
+    let cnt: Ptr = ptr_calloc(4 as U64, 1)
+    parse_red(out, tags, cnt)
+    let rn: I32 = *(cnt as *I32)
+    ptr_free(cnt)
+    let eq: I32 = redset_eq(expect, en, tags, rn)
+    ptr_free(out)
+    # 释放 tag 副本
+    let k: I32 = 0
+    loop:
+        when k >= rn:
+            break
+        ptr_free(*(ptr_add(tags, k * 8) as *Ptr))
+        k = k + 1
+    ptr_free(tags)
+    write_text(TARGET, base)
+    let chk2: Ptr = read_all(TARGET, 4 * 1024 * 1024)
+    when chk2 == 0 || hub_strcmp(chk2, base) != 0:
+        hub_println(hub_format("[还原坏] %s 还原回读不一致" as Ptr, name) as Ptr)
+        *(bad as *I32) = *(bad as *I32) + 1
+    when chk2 != 0:
+        ptr_free(chk2)
+    ptr_free(base)
+    when eq == 1:
+        hub_println(hub_format("[OK]     %s 红集=%d 条" as Ptr, name, rn) as Ptr)
+        *(ok as *I32) = *(ok as *I32) + 1
+    else:
+        let di: I32 = 0
+        loop:
+            when di >= rn:
+                break
+            hub_println(hub_format("    [got] %s" as Ptr, *(ptr_add(tags, di * 8) as *Ptr)) as Ptr)
+            di = di + 1
+        hub_println(hub_format("[不符]   %s 期望=%d 实得=%d" as Ptr, name, en, rn) as Ptr)
+        *(bad as *I32) = *(bad as *I32) + 1
+    return
+
+fn main() -> I32:
+    hub_println("== net_pipe_sendrecv 反向注入：17 条 ==")
+    let ok: Ptr = ptr_calloc(4 as U64, 1)
+    let bad: Ptr = ptr_calloc(4 as U64, 1)
+    # 期望红集（每条一个临时表）
+    let e1: Ptr = ptr_calloc((64 * 8) as U64, 1)
+    let e2: Ptr = ptr_calloc((64 * 8) as U64, 1)
+    let e3: Ptr = ptr_calloc((64 * 8) as U64, 1)
+    let e4: Ptr = ptr_calloc((64 * 8) as U64, 1)
+    let en1: Ptr = ptr_calloc(4 as U64, 1)
+    let en2: Ptr = ptr_calloc(4 as U64, 1)
+    let en3: Ptr = ptr_calloc(4 as U64, 1)
+    let en4: Ptr = ptr_calloc(4 as U64, 1)
+
+    # 1 pop3-recv-swap
+    redset_clear(e1, en1)
+    redset_add(e1, en1, "nsr.pop3.stat")
+    redset_add(e1, en1, "nsr.pop3.stat.n")
+    run_one("pop3-recv-swap" as Ptr,
+        "recv: net_pop3_recv_impl" as Ptr, "recv: net_redis_recv_impl" as Ptr, e1, *(en1 as *I32), bad, ok)
+
+    # 2 imap-recv-swap
+    redset_clear(e2, en2)
+    redset_add(e2, en2, "nsr.imap.login")
+    run_one("imap-recv-swap" as Ptr,
+        "recv: net_imap_recv_impl" as Ptr, "recv: net_redis_recv_impl" as Ptr, e2, *(en2 as *I32), bad, ok)
+
+    # 3 ftp-recv-drop
+    redset_clear(e3, en3)
+    redset_add(e3, en3, "nsr.ftp.user")
+    run_one("ftp-recv-drop" as Ptr,
+        "recv: net_ftp_recv_impl" as Ptr, "recv: 0" as Ptr, e3, *(en3 as *I32), bad, ok)
+
+    # 4 smtp-send-drop（期望空红集：门禁覆盖边界诚实）
+    redset_clear(e4, en4)
+    run_one("smtp-send-drop" as Ptr,
+        "send: net_smtp_send_impl" as Ptr, "send: 0" as Ptr, e4, 0, bad, ok)
+
+    # 5 redis-send-invert（5 条）
+    redset_clear(e1, en1)
+    redset_add(e1, en1, "nsr.redis.send")
+    redset_add(e1, en1, "nsr.redis.set")
+    redset_add(e1, en1, "nsr.redis.get")
+    redset_add(e1, en1, "nsr.redis.llen")
+    redset_add(e1, en1, "nsr.redis.err")
+    run_one("redis-send-invert" as Ptr,
+        "when hub_redis_write(pipe.ctx, s.data, s.len as I32) == false:" as Ptr,
+        "when hub_redis_write(pipe.ctx, s.data, s.len as I32) == true:" as Ptr, e1, *(en1 as *I32), bad, ok)
+
+    # 6 pop3-send-invert
+    redset_clear(e2, en2)
+    *(en2 as *I32) = 0
+    redset_add(e2, en2, "nsr.pop3.send")
+    run_one("pop3-send-invert" as Ptr,
+        "when hub_pop3_write(pipe.ctx, s.data, s.len as I32) == false:" as Ptr,
+        "when hub_pop3_write(pipe.ctx, s.data, s.len as I32) == true:" as Ptr, e2, *(en2 as *I32), bad, ok)
+
+    # 7 imap-send-invert
+    redset_clear(e3, en3)
+    *(en3 as *I32) = 0
+    redset_add(e3, en3, "nsr.imap.send")
+    run_one("imap-send-invert" as Ptr,
+        "when hub_imap_write(pipe.ctx, s.data, s.len as I32) == false:" as Ptr,
+        "when hub_imap_write(pipe.ctx, s.data, s.len as I32) == true:" as Ptr, e3, *(en3 as *I32), bad, ok)
+
+    # 8 ftp-send-invert
+    redset_clear(e4, en4)
+    *(en4 as *I32) = 0
+    redset_add(e4, en4, "nsr.ftp.send")
+    run_one("ftp-send-invert" as Ptr,
+        "when hub_ftp_write(pipe.ctx, s.data, s.len as I32) == false:" as Ptr,
+        "when hub_ftp_write(pipe.ctx, s.data, s.len as I32) == true:" as Ptr, e4, *(en4 as *I32), bad, ok)
+
+    # 9 redis-render-drop-int
+    redset_clear(e1, en1)
+    *(en1 as *I32) = 0
+    redset_add(e1, en1, "nsr.redis.int")
+    run_one("redis-render-drop-int" as Ptr,
+        "    when t == REDIS_REPLY_INT:\n        net_i64_str(s, hub_redis_reply_int(r))" as Ptr,
+        "    when t == REDIS_REPLY_INT:\n        slice_wbyte(s, 48)" as Ptr, e1, *(en1 as *I32), bad, ok)
+
+    # 10 redis-render-drop-bulk
+    redset_clear(e2, en2)
+    *(en2 as *I32) = 0
+    redset_add(e2, en2, "nsr.redis.bulk")
+    run_one("redis-render-drop-bulk" as Ptr,
+        "    when t == REDIS_REPLY_STRING || t == REDIS_REPLY_ERROR || t == REDIS_REPLY_BULK:" as Ptr,
+        "    when t == REDIS_REPLY_STRING || t == REDIS_REPLY_ERROR:" as Ptr, e2, *(en2 as *I32), bad, ok)
+
+    # 11 redis-render-drop-simple（3 条）
+    redset_clear(e3, en3)
+    *(en3 as *I32) = 0
+    redset_add(e3, en3, "nsr.redis.ping")
+    redset_add(e3, en3, "nsr.redis.ping.n")
+    redset_add(e3, en3, "nsr.redis.ok")
+    run_one("redis-render-drop-simple" as Ptr,
+        "    when t == REDIS_REPLY_STRING || t == REDIS_REPLY_ERROR || t == REDIS_REPLY_BULK:" as Ptr,
+        "    when t == REDIS_REPLY_BULK || t == REDIS_REPLY_ERROR:" as Ptr, e3, *(en3 as *I32), bad, ok)
+
+    # 12 redis-recv-len-plus1（2 条）
+    redset_clear(e4, en4)
+    *(en4 as *I32) = 0
+    redset_add(e4, en4, "nsr.redis.ping.n")
+    redset_add(e4, en4, "nsr.redis.int.n")
+    run_one("redis-recv-len-plus1" as Ptr,
+        "    let n: I32 = s.len as I32\n    slice_wbyte(s, 0)" as Ptr,
+        "    let n: I32 = s.len as I32 + 1\n    slice_wbyte(s, 0)" as Ptr, e4, *(en4 as *I32), bad, ok)
+
+    # 13 guard-send-notconn
+    redset_clear(e1, en1)
+    # T-NET-11 实测：close 走同一 send_impl 守卫，NOT_CONNECTED→SEND 连坐红
+    redset_add(e1, en1, "nsr.b.noconn.send")
+    redset_add(e1, en1, "nsr.ssh.close.send")
+    run_one("guard-send-notconn" as Ptr,
+        "fn net_conn_send(p: NetPipe, frame: HubSlice) -> I32:\n    when p.state == NET_PIPE_NEW || p.state == NET_PIPE_CLOSED:\n        return NET_ERR_NOT_CONNECTED" as Ptr,
+        "fn net_conn_send(p: NetPipe, frame: HubSlice) -> I32:\n    when p.state == NET_PIPE_NEW || p.state == NET_PIPE_CLOSED:\n        return NET_ERR_SEND" as Ptr, e1, *(en1 as *I32), bad, ok)
+
+    # 14 guard-recv-notconn
+    redset_clear(e2, en2)
+    *(en2 as *I32) = 0
+    redset_add(e2, en2, "nsr.b.noconn.recv")
+    run_one("guard-recv-notconn" as Ptr,
+        "fn net_conn_recv(p: NetPipe, out: Ptr) -> I32:\n    when p.state == NET_PIPE_NEW || p.state == NET_PIPE_CLOSED:\n        return NET_ERR_NOT_CONNECTED" as Ptr,
+        "fn net_conn_recv(p: NetPipe, out: Ptr) -> I32:\n    when p.state == NET_PIPE_NEW || p.state == NET_PIPE_CLOSED:\n        return NET_ERR_RECV" as Ptr, e2, *(en2 as *I32), bad, ok)
+
+    # 15 recv-slot-unwired（11 条）
+    redset_clear(e3, en3)
+    *(en3 as *I32) = 0
+    redset_add(e3, en3, "nsr.redis.ping")
+    redset_add(e3, en3, "nsr.redis.ping.n")
+    redset_add(e3, en3, "nsr.redis.ok")
+    redset_add(e3, en3, "nsr.redis.bulk")
+    redset_add(e3, en3, "nsr.redis.int")
+    redset_add(e3, en3, "nsr.redis.int.n")
+    redset_add(e3, en3, "nsr.redis.errtext")
+    redset_add(e3, en3, "nsr.pop3.stat")
+    redset_add(e3, en3, "nsr.pop3.stat.n")
+    redset_add(e3, en3, "nsr.imap.login")
+    redset_add(e3, en3, "nsr.ftp.user")
+    # T-NET-11 实测：ssh 行的 echo 走 recv 下游，recv_fn 拆掉后四条连坐红
+    redset_add(e3, en3, "nsr.ssh.echo")
+    redset_add(e3, en3, "nsr.ssh.echo.n")
+    redset_add(e3, en3, "nsr.ssh.echo2")
+    redset_add(e3, en3, "nsr.ssh.echo2.n")
+    run_one("recv-slot-unwired" as Ptr,
+        "    when p.recv_fn == 0:\n        return NET_ERR_RECV\n    return p.recv_fn(p as Ptr, out)" as Ptr,
+        "    when p.recv_fn == 0:\n        return NET_ERR_RECV\n    return 0 as I32" as Ptr, e3, *(en3 as *I32), bad, ok)
+
+    # 16 ssh-send-invert（2 条）
+    redset_clear(e4, en4)
+    *(en4 as *I32) = 0
+    redset_add(e4, en4, "nsr.ssh.send")
+    redset_add(e4, en4, "nsr.ssh.send2")
+    run_one("ssh-send-invert" as Ptr,
+        "when hub_ssh_tr_send(pipe.ctx, s.data, s.len as I32) <= 0:" as Ptr,
+        "when hub_ssh_tr_send(pipe.ctx, s.data, s.len as I32) > 0:" as Ptr, e4, *(en4 as *I32), bad, ok)
+
+    # 17 ssh-recv-free-skip（2 条）
+    redset_clear(e1, en1)
+    *(en1 as *I32) = 0
+    redset_add(e1, en1, "nsr.ssh.echo")
+    redset_add(e1, en1, "nsr.ssh.echo2")
+    run_one("ssh-recv-free-skip" as Ptr,
+        "    when n < 0:\n        ptr_free(buf)\n        return NET_ERR_RECV\n    ptr_write_u8(ptr_add(buf, n), 0 as U8)\n    *(out as *Ptr) = buf\n    return n" as Ptr,
+        "    when n < 0:\n        ptr_free(buf)\n        return NET_ERR_RECV\n    ptr_free(buf)\n    return n" as Ptr, e1, *(en1 as *I32), bad, ok)
+
+    # 18 ssh-connect-cli-regress（7 条）
+    redset_clear(e2, en2)
+    *(en2 as *I32) = 0
+    redset_add(e2, en2, "nsr.ssh.connect")
+    redset_add(e2, en2, "nsr.ssh.send")
+    redset_add(e2, en2, "nsr.ssh.echo")
+    redset_add(e2, en2, "nsr.ssh.echo.n")
+    redset_add(e2, en2, "nsr.ssh.send2")
+    redset_add(e2, en2, "nsr.ssh.echo2")
+    redset_add(e2, en2, "nsr.ssh.echo2.n")
+    run_one("ssh-connect-cli-regress" as Ptr,
+        "    let c: Ptr = hub_ssh_tr_connect(host, port)" as Ptr,
+        "    let c: Ptr = 0 as Ptr" as Ptr, e2, *(en2 as *I32), bad, ok)
+
+    # 基线复跑：还原后必须全绿
+    settle()
+    let out_cell: Ptr = ptr_calloc(8 as U64, 1)
+    run_gate(out_cell)
+    let out: Ptr = *(out_cell as *Ptr)
+    ptr_free(out_cell)
+    let tags: Ptr = ptr_calloc((64 * 8) as U64, 1)
+    let cnt: Ptr = ptr_calloc(4 as U64, 1)
+    parse_red(out, tags, cnt)
+    let bn: I32 = *(cnt as *I32)
+    ptr_free(cnt)
+    ptr_free(out)
+    let k: I32 = 0
+    loop:
+        when k >= bn:
+            break
+        ptr_free(*(ptr_add(tags, k * 8) as *Ptr))
+        k = k + 1
+    ptr_free(tags)
+    when bn > 0:
+        hub_println(hub_format("[基线坏] 还原后仍红：%d 条" as Ptr, bn) as Ptr)
+        *(bad as *I32) = *(bad as *I32) + 1
+    else:
+        hub_println("[基线绿] 还原后 0 红")
+
+    let ov: I32 = *(ok as *I32)
+    let bv: I32 = *(bad as *I32)
+    hub_println(hub_format("== 通过 %d/18（含 1 条空红集）==%s" as Ptr, ov, "") as Ptr)
+    ptr_free(ok)
+    ptr_free(bad)
+    ptr_free(e1)
+    ptr_free(e2)
+    ptr_free(e3)
+    ptr_free(e4)
+    ptr_free(en1)
+    ptr_free(en2)
+    ptr_free(en3)
+    ptr_free(en4)
+    when bv == 0 && ov == 18:
+        hub_println("RESULT: PASS")
+        return 0
+    hub_println("RESULT: FAIL")
+    return 1
