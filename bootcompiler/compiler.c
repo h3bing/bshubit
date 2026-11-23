@@ -1357,7 +1357,19 @@ static ASTNode* parse_fn(void) {
         }
         expect_token(TOK_RPAREN);
     }
-    if (check_token(TOK_ARROW)) { next_token(); ASTNode *r = parse_type_expr(); if (r) add_child(n, r); }
+    if (check_token(TOK_ARROW)) {
+        next_token();
+        ASTNode *r = parse_type_expr();
+        /* v0.3.0 限制（与 .bs 侧 parsercore.bs parse_fn 同一条）：fn 类型只允许
+         * 出现在 view 字段与形参位置。函数返回 fn 指针没有可用的调用形态，
+         * 旧行为是静默落成 void + char* 临时量，生成的 C 在 libtcc 下报
+         * `cannot cast from/to void`（任何 import 该模块的程序都无法 JIT）。 */
+        if (r && r->type == AST_TYPE_FN) {
+            parser_error("[E0019] 函数指针类型不能作返回类型（v0.3.0 限制）；返回类型用基本类型/view/Ptr/Void");
+            return NULL;
+        }
+        if (r) add_child(n, r);
+    }
     /* extern fn has no body - optional colon and no body */
     if (check_token(TOK_COLON)) {
         next_token();

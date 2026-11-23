@@ -22251,3 +22251,38 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   agent_cancel/agent_plan/agent_sched 8→11（loop_min 金标重出 tools=11）；
   imap_tls PASS；scan 263 clean；inject_base 83 对 PASS。邮箱/飞书/企微/
   Slack 经 webhook 可通；个人 QQ/微信无官方 bot API 仍需桥接。
+
+
+## §347（2026-11-21）函数返回 fn(...) 的静默误编译：13 个 import gui_widget 的用例在 libtcc 下全部无法 JIT
+- 现象：全量 `bash tests/run.sh` 15 FAIL，其中 12 个同一行错
+  `<string>:N: error: cannot cast from/to void`（`gui_*` 九案 +
+  `agent_gui_roundtrip` + `image_cap` + 其余导入 `gui_widget.bs` 的案），
+  报错在 JIT 阶段、`--check` 全绿 —— 扫描与前端诊断都看不见它。
+- 根因（三层，缺一层都不会红）：
+  ① `codegencore.bs cg_gen_fn` 只在子节点为 `K_TYPE_NAME` 时取返回类型，
+     `K_TYPE_FN` 被忽略 ⇒ `rt` 落默认 `void`；`cg_gen_return` 的临时量
+     类型落默认 `char*`（C 侧 `compiler.c gen_fn` / `gen_return` 同形）。
+     生成的 C 是 `void f(...) { char* t = fnptr; return t; }`：gcc 只告警，
+     libtcc 报 `cannot cast from/to void` ⇒ **任何 import 该模块的程序整份 JIT 失败**。
+  ② 解析器只拦 `fn(...)->fn(...)` 的嵌套（`tk_msg_nofn_ret`），
+     **函数声明的返回位置从未设防** —— 于是这个不可用形状被静默接受。
+  ③ 库侧 `gui_widget.bs` 的五个读口（`widget_row_measure/layout/draw/hit/on_event`）
+     正好写成该形状。而 v0.3.0 限制是「fn 只允许 view 字段/形参」：局部变量
+     fn 类型被 sema 拒（`函数指针类型仅用于 view 字段`），`f()(...)` 语法也不存在
+     ⇒ 这五个 API 在本语言里**无法被调用**，只留下一份坏 C。
+- 修法：① 双侧 `parse_fn` 在返回位置拦 `K_TYPE_FN`，新增 `[E0019]`
+     （BS/C 两侧消息逐字节相同）；② 五个读口改为 `Ptr` 兼容形态（`fn 字段 as Ptr`），
+     `@usage` 同步成「行内字段直调」；③ 补负向夹具 `tests/errors/fn_ret`
+     （`errors.sh` 12/12）与正向用例 `tests/cases/fnptr_ops`
+     （读口值 = 行内字段同一槽、空行回落桩、桩回 `GUI_ERR_NOOPS`）。
+- 连带（过期金标，不是实现漂移）：`ckb_tools` 的 `tool_registry_init()` 期望
+  8 → 11（§346 挂上 mail_send/mail_read/notify 三件时漏改本案与金标）；
+  `render_pipe_flow` 金标回 `1 1 1 1 1`（79d6e38 修复 HR 块后未回改
+  4a9d83e 的漂移值 `0 0 1 1 1`）。
+- 验证：全量 `run.sh` → `PASS=272 FAIL=0 SKIPPED=33`、守恒行
+  `SCOPE=305 ✓`、`rc_run=0`（real 5m28s）；`scan.sh` 263/263；
+  `errors.sh` 12/12；15 个原红案逐案 `PASS=1 FAIL=0`。
+- 环境口径（不进仓）：本机 tcc/libtcc 由源码构建，自举产物用
+  `bscc --backend gcc` 生成 ⇒ 「自举定点」与 `bor_gate` 两道（判 libtcc
+  后端逐字节）在本机红；证据：`bscc /tmp/na.bs -o` 对一份与本轮无关的最小
+  `.bs` 也报同一组 `tcc_*` 未解析 ⇒ 与本轮改动无关。
