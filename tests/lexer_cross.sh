@@ -7,7 +7,13 @@ cd "$(dirname "$0")/.." || exit 1
 #   路径（`bin/bshost` 是 PE，`-o /tmp/...` 会写到宿主机 `E:\tmp\`）；
 #   `BSLEX_IN` 须登记 WSLENV 才透传给 PE 进程（不登记则驱动读不到输入、
 #   回用法退出码 2）。WSLENV 在原生 Linux（CI）无副作用。
-TMPD="$(mktemp -d tests/.gates_tmp.XXXXXX)"
+TMPD="$(# ★2026-11-23（bug.md §412）：临时目录建在**仓库树内**是刻意的 ——
+# bash 侧与 PE 侧必须看到同一个目录（`-o /tmp/...` 会落到 E:\tmp）。
+# 但 `timeout` 杀进程时 EXIT trap 未必跑得成 ⇒ 被杀的那一遍会留下残壳，
+# 而 `find . -name '*.bs'` 会把它当语料扫（实测 bshost_cross 语料里出现
+# `tests/.gates_tmp.JdWB46/bsema.bs`）。⇒ 启动时先清旧残壳。
+rm -rf tests/.gates_tmp.* 2>/dev/null || true
+mktemp -d tests/.gates_tmp.XXXXXX)"
 BSLEX="$TMPD/bslex"
 OUT_C="$TMPD/out.c"; OUT_BS="$TMPD/out.bs"
 trap 'rm -rf "$TMPD"' EXIT

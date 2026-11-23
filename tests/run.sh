@@ -80,6 +80,18 @@ RUN_TMP=$(mktemp "${TMPDIR:-/tmp}/bsrun_out.XXXXXX") || exit 1
 trap 'rm -f "$RUN_TMP"; exit 130' INT TERM
 trap 'rm -f "$RUN_TMP"' EXIT
 cd "$(dirname "$0")/.." || exit 1
+# ★2026-11-23（bug.md §410）：TEMP/TMP 必须指向**工作区**，否则
+# `bscc_w_path`（`bootcompiler/bscc_runtime.h`）把 `/tmp/...` 映射成
+# `%TEMP%\...`，而本机安全策略只放行工作区写（§405）⇒ 每个写 /tmp 的案假红。
+# 实测：漏这一行时全量回归一次 **10 条假红**（forwhile_nocrash / proc_capture /
+# agent_* 的 `compiles=0` / doc_full_flow 与 ml_dense_sparse 的 exit 139 全是它），
+# 同一份代码补上后 SCOPE=313 PASS=265 FAIL=0。
+# ★写在这里，不在每个启动脚本各写一遍（§62「一条规则不许写三处」）；
+# ★只在**未设置**或指向 `/tmp` 时兜底 —— 显式设了别的目录（Windows 原生 / CI）不受影响。
+if [ -z "${TEMP:-}" ] || [ "${TEMP#/tmp}" != "$TEMP" ] || [ "${TEMP#/private/tmp}" != "$TEMP" ]; then
+  mkdir -p "$PWD/.temp"
+  export TEMP="$PWD/.temp" TMP="$PWD/.temp"
+fi
 PASS=0; FAIL=0; FAILED=(); SKIPPED=(); SCOPE=0
 filter="${1:-}"
 exact=""

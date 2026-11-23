@@ -16,7 +16,13 @@ cd "$(dirname "$0")/.." || exit 1
 #      实测 PE 收到的是 `/mnt/e/bshubit` 原样，`hub_file_exists` 判否，
 #      runtime.bs 不加载 ⇒ sweep 在 hub_ptr.bs 等文件上报 E1005
 #      0 vs 1 全红。wslpath 不存在时（原生 Linux CI）回退为原样。
-TMPD="$(mktemp -d tests/.gates_tmp.XXXXXX)"
+TMPD="$(# ★2026-11-23（bug.md §412）：临时目录建在**仓库树内**是刻意的 ——
+# bash 侧与 PE 侧必须看到同一个目录（`-o /tmp/...` 会落到 E:\tmp）。
+# 但 `timeout` 杀进程时 EXIT trap 未必跑得成 ⇒ 被杀的那一遍会留下残壳，
+# 而 `find . -name '*.bs'` 会把它当语料扫（实测 bshost_cross 语料里出现
+# `tests/.gates_tmp.JdWB46/bsema.bs`）。⇒ 启动时先清旧残壳。
+rm -rf tests/.gates_tmp.* 2>/dev/null || true
+mktemp -d tests/.gates_tmp.XXXXXX)"
 BSEMA="$TMPD/bsema"
 OUT1="$TMPD/bsema.c"; OUT2="$TMPD/bsema.bs"
 ERR1="$TMPD/bsema.cerr"; ERR2="$TMPD/bsema.bserr"
@@ -34,10 +40,19 @@ fi
 
 # 语料: 全仓 .bs（排除 bootcompiler 自举层与 tests/fixtures 语法错误恢复用例）
 # + tests/errors 负例目录（错误恢复属语法器差异, 由 parser_cross 覆盖）
+# ★脚手架/草稿目录一并排除（2026-11-22）：`tmp/`（1115 份，含一份完整的旧检出
+#   `tmp/head_wt/`）、`.temp/`（50 份，门禁自己的 mktemp 落点）、`out/`（5 份）
+#   都不是源件 —— 实测它们占掉全语料的 57%，把本道从 ~500 秒抬到 1470 秒上限
+#   被杀（rc=124），更糟的是 `.temp/bsparse.*.bs` 这类**别的门落下的残壳**会
+#   让两侧诊断不一致而假红（残壳是 AST dump 文本，根本不是 BS 源）。
+#   同一句 glob 在 codegen_cross / bshost_cross 也各有一份（§62 的债）。
 FILES=$(find . -name '*.bs' \
     -not -path './bootcompiler/*' \
     -not -path './tests/fixtures/*' \
-    -not -path './.git/*' | sed 's|^\./||' | sort)
+    -not -path './.git/*' \
+    -not -path './tmp/*' \
+    -not -path './.temp/*' \
+    -not -path './out/*' | sed 's|^\./||' | sort)
 FILES="$FILES tests/errors/countof_not_table.bs tests/errors/dangling_view_ret.bs tests/errors/mutability.bs tests/errors/null_view_arg.bs tests/errors/numeric_to_ptr.bs"
 
 pass=0; fail=0; total=0

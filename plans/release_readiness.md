@@ -12,7 +12,7 @@
 
 1. `git clone` 后**没有未提交变更**、**没有本地产物依赖**
 2. 按 README 的 Quick Start 跑完 3 条命令即可得到可用的 `bin/bscc` 与 `bin/bshost`
-3. `bash tests/all_gates.sh` **15/15 全绿**，`bash tests/run.sh` **FAIL=0**
+3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（本轮 31 道；逐道验证见 bug.md §385），`bash tests/run.sh` **FAIL=0**
 4. LICENSE 明确、TCC 的 LGPL 义务履行
 5. 版本号**单一真相**，有 CHANGELOG、有 tag
 6. CI 在每次推送时自动验证第 2、3 条
@@ -41,7 +41,7 @@
 | S6.2 | `ui/event` 键名两侧对齐（host `id/page/node/event/value` vs client `session/page/i/e/v`）✅ 2026-11-01（按 gui README §6.2 那一份统一：宿主 `m_ui_event` 改读短键，`i/e/v` 与树上三格同名、客户端零翻译；wire 级由 roundtrip 门禁钉） | P1 | 2 h | S6.1 |
 | S7.1 | view 布局门禁：生成 `static_assert(sizeof(T)==total_size)` + 一条 §7.1 spec 案 ✅ 2026-11-01（★改用 `typedef char __bsl_<V>[...]` 而非 `_Static_assert`：tcc 0.9.27 不认后者；★spec 案改成「探针 + 第十五道门禁」而不是 `tests/cases/` 金标案，理由见进度快照） | P1 | 4 h | — |
 | S7.2 | `@sizeof(...)` 偏移未实现（只认字面量）→ 实现或改规范附录 F.2 ✅ 2026-11-01 甲案（**实现**）。实测真相比计划记的更糟：裸 `sizeof(T)` 因词法预展开早已工作；**组合式**（`@ sizeof(Ptr)+4`）sema 归 0 而 codegen 折叠成真值 → 布局 12、账面 `offset_of` 0，**两侧一致零诊断的账实分离**（bug 级）。修法：两侧同构加偏移求值器（BS `sm_off_eval` / C `eval_view_offset`：字面量 + 一元负 + `+ - * / %` + `sizeof` + 跨视图 `offset_of`），求不出报新码 **[E1030]** 且坏字段不入账（消连带 E1020 噪声）。边界如实：`const` 标识符在偏移位、本视图前向引用仍 E1030（规范 §7.32 已注记）。验证：正向 `8 12 16 20`、除零 E1030、off5 复测 `offset_of==12`，两侧逐字节一致；金标回归 view_zero_init / agent_ui_tpl / agent_wire / agent_ui_show / agent_gui_roundtrip 全绿。**同日尾项**：`union @ N` 组基址同构接入求值器（E1030 union 变体）+ 组宽探针（`view_layout_probe.bs` 增 `VLUGroup`，门禁推算表同步）→ `view_layout_gate.py` PASS（5 view，含踩「失败值 0 ≠ -1」的两侧分叉并修复，见 bug.md §286） | P1 | 3 h | S7.1 |
-| S8.1 | `E0011` 发射形状 `(E0011)` → `[E0011]`（按 §18.2 契约会漏判）✅ 2026-11-01（两侧同改 + 第十四道门禁 `parser_diag_gate` 钉回归） | P1 | 30 min | — |
+| S8.1 | `E0011` 发射形状 `(E0011)` → `[E0011]`（按 §18.2 契约会漏判）✅ 2026-11-01（两侧同改 + 门禁 `parser_diag_gate` 钉回归；该门 2026-11-22 才接入 GATES，见 §385） | P1 | 30 min | — |
 | S8.2 | 同名同类型 `fn` 静默覆盖 → 编译器报错（现在只在门禁查）✅ 2026-11-01（两侧同改；`name_uniq` 降为第二道闸，仍管「没被编到的文件」） | P1 | 2 h | — |
 | S9.1 | LSP 措辞：README 改「诊断回灌已落地，交互面待建」或补 completion/definition ✅ 2026-11-01 甲案（**按 D3 默认假设执行，如需变更请告知**：README §6.3 bslsp 行写明能力边界——诊断回灌已落地、悬停/跳转/补全待建，补齐留到 1.0 前） | P1 | 2 h / 3 d | 需决策 D3 |
 | S10.1 | README 自相矛盾（L19「20 支」vs §十四「15 支」）✅ 2026-11-01（§十四 与 §结语两处都改为 20 支，并附复算命令） | P2 | 10 min | — |
@@ -343,15 +343,15 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | S10.4 | ✅ | `L2-structure/README.md` 模块表重算：补 `hub_flatbuf`（23 fn / 256 行），另修 6 行滞后的后两列，总计 15/277/3690 → **16 / 302 / 4091** —— 与 README 顶部「L2 **4,091**（16）」交叉对上，说明滞后的只有那张表 |
 | — | ✅ | 全仓「道数」口径一次同步：README（3 处）、ARCH_REVIEW、DEPENDENCIES、`ci.yml`（含「12 道 · 今天 11/12」的旧理由）、本文件 DoD 与验收行 —— 全部为 **13 道**；同一轮再补 `parser_diag_gate` 后为 **14 道**，以上各处又同步了一遍（`all_gates.sh` 头部已写明「道数以 `GATES` 数组为唯一真相」） |
 | S8.1 | ✅ | `E0011` 形状 `(E0011)` → **`[E0011]`**，C 与 BS 两侧同改（`compiler.c` / `parsercore.bs`）。★全仓其余码都是 `[E码] 描述`，这是唯一的圆括号，而 §18.2 的消费约定是「含 `[E` 即失败」⇒ 该诊断在工具链眼里等于没报错 |
-| — | ✅ | **新增第十四道门禁** `parser_diag_gate`：`tests/data/parser_diag/` 的 **25 份反例**此前 `grep -rn parser_diag` 全仓 0 引用（「存在但不在跑」）。判据四条：两侧都拒绝 / 两侧诊断逐条相同 / 不许 `(E码)` 形状 / 诊断行不许抽到 0 条。实测 2 秒 25/25 |
+| — | ✅ | **门禁** `parser_diag_gate`（脚本早已在册、2026-11-22 才接入 GATES）：`tests/data/parser_diag/` 的 **25 份反例**此前 `grep -rn parser_diag` 全仓 0 引用（「存在但不在跑」）。判据四条：两侧都拒绝 / 两侧诊断逐条相同 / 不许 `(E码)` 形状 / 诊断行不许抽到 0 条。实测 2 秒 25/25 |
 | — | ✅ | `parser_diag_gate` 做过**反向验证**：把 `(E0011)` 塞回 `compiler.c` 并重建 `bin/bscc`，门禁立刻红在「两侧诊断不同」+「bscc 发了圆括号码形状」，并把两侧原文贴出来；改回后回绿 |
 | S8.2 | ✅ | 同名同类型 `fn` 现在**编译器自己报错**：两侧同改（`compiler.c` 的 `add_sym` / `semacore.bs` 的 `sm_add_sym`），发 `[E0003] 函数 'x' 已在同一个 import 闭包内声明过. 改法: 换一个名字(BS 没有重载, 同名同签名时先 import 的那份赢)`。★实现上踩了两处坑，都记在代码注释里：① 函数会被**登记两遍**（`semantic_check` 预注册 + `check_stmt` 定义），按 `line/col` 相同判同一节点放行；② **extern 声明**（无函数体）可以重复出现（`runtime.bs:235` 与 `hub_header.bs:48` 都声明 `hub_time_now()`），无 body 且已有同名函数时跳过登记 |
 | — | ✅ | S8.2 的正反例实测：反例（同签名 `fn` 定义两次）两侧**各 1 条** E0003、文本逐字相同；正例（`extern` 声明两次）两侧 `rc=0` 无诊断；反例已固化为第 26 份 `parser_diag` 夹具 `dup_fn_same_sig.bs` |
-| — | ✅ | 换编译器后的重跑（不拿旧 `bshost` 的绿当新 `bshost` 的绿）：`parser_diag_gate` 26/26、`name_uniq` 627 文件 0 重复、`inject_restore_gate` 4 支全 PASS / 68 对干净（139s）、`apng`·`gui_icon`·`wav` 等 case `rc=0` |
+| — | ✅ | 换编译器后的重跑（不拿旧 `bshost` 的绿当新 `bshost` 的绿）：`parser_diag_gate` 26/26、`name_uniq` 627 文件 0 重复、`inject_restore_gate` 当时 4 支全 PASS / 68 对干净（139s；★当前因在途件改了注入基线源件而红，未接默认集，见 §385）、`apng`·`gui_icon`·`wav` 等 case `rc=0` |
 | — | ✅ | `name_uniq.sh` 排除 `tests/data/parser_diag/`：反例集里**故意**有重名，不排除会把反例当违规判红（第一次跑就红在这里） |
 | S7.1 | ✅ | §7.1「view 布局字节级一致」现在有两层判据：**编译期** `gen_view` 在产物 C 里为每个 view 生成 `typedef char __bsl_<View>[(sizeof(<View>) == <total>) ? 1 : -1];`（`compiler.c` 与 `codegencore.bs` 同改，随每次 `bootstrap` 走）；**求值期** `tests/data/view_layout_probe.bs` 把 `sizeof`/`offset_of` 逐条对一遍，全对退出码 0 |
 | — | ✅ | ★**偏离原计划两处，都记明**：① `_Static_assert` → `typedef char[N]` 负数组 —— tcc 0.9.27 实测报 `<string>:12: error: identifier expected`，而产物 C 正是交给内嵌 tcc 编的（代价：tcc 只报 `invalid array size`、**不带 view 名**）；② 原计划的「一条 `tests/cases/` spec 案」改成 **`tests/data/` 探针 + 第十五道门禁** —— 这台 Windows 机器上 `bshost` 的 stdout 是 **UTF-16**，而 `tests/expected/*.out` 是 UTF-8，金标没法在本机生成（§283 记过同一格：墙不在判据，在平台） |
-| — | ✅ | 第十五道 `view_layout_gate` 的判据是**两个独立来源交叉**：探针里的期望值人按 §7.1 推，产物 C 里的 `total` 编译器算 —— 只比一边的话「编译器和探针一起错」会绿。★**它第一次跑就红了**，红的原因是 `bin/bscc` 还停在我做反向验证时的 `current_offset + 1`（忘了重建）：四个 view 全部报 `断言说 total=N+1，按 §7.1 应为 N`。这次意外正好把「交叉判据有效」实测了一遍 |
+| — | ✅ | 门禁 `view_layout_gate`（2026-11-22 接入 GATES）的判据是**两个独立来源交叉**：探针里的期望值人按 §7.1 推，产物 C 里的 `total` 编译器算 —— 只比一边的话「编译器和探针一起错」会绿。★**它第一次跑就红了**，红的原因是 `bin/bscc` 还停在我做反向验证时的 `current_offset + 1`（忘了重建）：四个 view 全部报 `断言说 total=N+1，按 §7.1 应为 N`。这次意外正好把「交叉判据有效」实测了一遍 |
 | — | ✅ | 反例两向都实测：偏 1 字节时 `make bootstrap` 编不过；探针把期望写错（`!= 9`）时退出码为 1，改回即 0 |
 
 **验证口径（重要）**：这台机器上 **bash 是 WSL 的、`bin/bshost` 是 PE32+**，
@@ -689,5 +689,21 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 定性 | **agent 域某写盘失败分支的 heap 破坏（越界写/UAF）**——写失败时执行、延迟引爆；静态排查 session/host/memory 三模块失败分支全干净，破坏点在 t7-t11 之间（t7.reopen 从盘重开、t9 persist 段最强嫌疑）；**不是最近新增代码**（COLR/gui_fontset 不在崩案闭包） | bug.md §322 二 |
 | 教训 | ① PowerShell 非终止异常后 WriteAllText($null) 继续执行——考卷被写成 0 字节（WriteAllText 前先判非空）；② PowerShell `>` 重定向对原生 exe 输出解码重编码——2MB 生成 C 写坏（二进制安全重定向一律 cmd /c）；③ FileHandle 视图在考卷 JIT 不稳，调试注入用 hub_writefile+序号文件 | bug.md §322 三 |
 | 遗留 | heap 破坏精确到行（候选：arena guard byte）；bscc_runtime.h 的 Windows 编译腿（RTLD_LAZY/poll/psapi 缺失，emit-c+gcc 在 Windows 编不过）；32 个 .sh 工具原生化清点；矢量腿重挂；放行后两驱动器各补 230 绿账 | bug.md §322 未做 |
+
+
+### 2026-11-22 快照（十七）：合并收口 —— Windows 原生全量回归 312 案只余用户侧一红
+
+| 项 | 读数 | 背书 |
+|---|---|---|
+| 合并 | 2d8e0a2（merge 107+ 冲突全解）→ eace120（修正补丁）→ d2aff39（金标行尾）三次提交；bug.md §384 记账 | git log |
+| 门禁 | errors 14/14、scan 269/269、diag_utf8 10/10、diag_bytesync 10/10 全绿维持 | 单跑实测 |
+| 全量终账 | **round5：SCOPE=312（PASS 263 + FAIL 1 + SKIPPED 48）**，唯一红 crypto_trust（QQPCRTP 按进程哈希拦 CertOpenSystemStoreA，§320 挂账的用户侧放行） | run.ps1 -TempRedirect 干净跑日志 |
+| 平台腿 | /tmp→TEMP 映射三处同口径（runtime bscc_w_path、compiler.c bscc_map_path、BS 层 proc_win_cmd/tool_path_to_win）；poll 宏撞名删除；CLOCK_MONOTONIC 补 QPC；E1010 式 %ld→%lld（LLP64） | bug.md §384 |
+| agent 域 | PB_SKEL_2 宣告补齐三件套（对齐 §383 注册表 11 件）；tool_registry_catalog 定长截断改两段式；tool_path_to_win /tmp 漏映射修掉 compiles=2/msgs=13/tmp1=1 三处假读数 | agent_tools/agent_loop_min/prompt_tool_align 对拍 |
+| 假红定性 | agent_session AV、doc_full_flow/ml_dense_sparse/agent_host 400s 全部单案秒级全绿；§322 heap 破坏复现面消失，主线挂起待新证据 | 单案计时跑 |
+| 遗留 | ①crypto_trust 待信任区（用户侧）；②QQPCRTP 间歇拦截面在并发/重写时仍偶发（agent_tools t2 曾 flake，干净跑未现）；③32 个 .sh 原生化、矢量腿重挂（§321）、COLR 突变靶、sret 真修、AudioPlayer 照旧挂账；④.mode 位漂移 43 文件（合并期 checkout 丢可执行位，Windows 无感，Linux 需重标） | git status | 
+
+> AI生成
+> AI生成
 
 > AI生成

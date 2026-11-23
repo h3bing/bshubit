@@ -20,10 +20,16 @@ fi
 
 # 语料: 全仓 .bs（排除 bootcompiler 自举层与 tests/fixtures 语法错误恢复用例）
 # + tests/errors 负例（rc 路径覆盖）
+# ★脚手架/草稿目录一并排除（2026-11-22）：`tmp/`（1115 份，含一份完整的旧检出
+#   `tmp/head_wt/`）、`.temp/`（门禁自己的 mktemp 落点）、`out/`。同一句 glob 在
+#   sema_cross / bshost_cross 也各有一份；它们占掉全语料 57%，把差分门抬到超时被杀。
 FILES=$(find . -name '*.bs' \
     -not -path './bootcompiler/*' \
     -not -path './tests/fixtures/*' \
-    -not -path './.git/*' | sed 's|^\./||' | sort)
+    -not -path './.git/*' \
+    -not -path './tmp/*' \
+    -not -path './.temp/*' \
+    -not -path './out/*' | sed 's|^\./||' | sort)
 FILES="$FILES tests/errors/countof_not_table.bs tests/errors/dangling_view_ret.bs tests/errors/mutability.bs tests/errors/null_view_arg.bs tests/errors/numeric_to_ptr.bs"
 
 # ---- 心跳 / 分片（bug.md §290 那格 `T-TOOL-FULLDIFF`）----

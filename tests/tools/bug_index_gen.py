@@ -61,17 +61,29 @@ def collect():
     return mains, secs
 
 
+def cut_title(title):
+    """截标题时**不许**把 `T-TOOL-GATECEIL` 这类缺口名切成残缺 token：
+    xref_ledger.sh 会把残片当未定义缺口名判红（§385）。
+    截点落在 token 内部时退到该 token 的起点。"""
+    if len(title) <= 96:
+        return title
+    cut = title[:93]
+    if re.search(r'T-[A-Za-z0-9-]*$', cut) and re.match(r'[A-Za-z0-9-]', title[93:94]):
+        cut = cut[:re.search(r'T-[A-Za-z0-9-]*$', cut).start()]
+    return cut.rstrip() + "…"
+
+
 def render(mains, secs):
     out = [HEAD]
     out.append("## § 号速查（显式编号条目，%d 条）\n\n" % len(secs))
     out.append("| § | bug.md 行 | 标题 |\n|---|---|---|\n")
     for n, no, title in secs:
-        title = title if len(title) <= 96 else title[:93] + "…"
+        title = cut_title(title)
         out.append("| §%d | %d | %s |\n" % (n, no, title))
     out.append("\n## 全部主节（`^## `，%d 条，按文件顺序）\n\n" % len(mains))
     out.append("| bug.md 行 | 标题 |\n|---|---|\n")
     for no, title in mains:
-        title = title if len(title) <= 96 else title[:93] + "…"
+        title = cut_title(title)
         out.append("| %d | %s |\n" % (no, title))
     out.append(
         "\n---\n\n**读数**：bug.md 主节 %d 条，其中显式 § 编号 %d 条、"

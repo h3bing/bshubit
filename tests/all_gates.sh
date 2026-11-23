@@ -6,7 +6,8 @@
 # 240s，见该文件头部为何是 240 而不是早先写的 120）**故意不在这里**：把半小时的回归塞进「一键」会让日常改一行代码
 # 也等半天，那就没人跑了。回归仍由 `tests/run.sh` 单独跑（提交前必跑）。
 #
-# 覆盖的**二十五道**（这张表与下面的 GATES 数组必须一致 —— 清单与实现对不上，
+# 覆盖的门禁（道数一律以 GATES 数组现算为准，详见 :229 的 _ndef；这张表与
+# 下面的 GATES 数组必须一致 —— 清单与实现对不上，
 # 是本仓 §118 那一族的又一格；★自 §302 起**每道的上限数字也在表里**，
 #   且表里的数与数组里的数**逐道比对**，见下面那道自检）：
 #   scan.sh                 文件级静态扫描（import 解析/幻影 API/换行参数表） 〔上限 270 秒〕
@@ -32,11 +33,20 @@
 #   debt_ledger.sh           欠账账本可信（2026-11-16 加，DEBT.md）：每条已知欠账都在账上、有登记日期、有可执行消账路径、编号连续无洞 〔上限 60 秒〕
 #   doc_index_sync.sh        文档索引同步（2026-11-16 加，DEBT.md D-06）：bug-index.md 的节号集合必须与 bug.md 的 `^## §` 集合逐条一致，且索引不许含行号 〔上限 60 秒〕
 #   bor_gate.sh              交付件重建按件名对表（账本 T-TOOL-BINTRACE）：跑 bshost_only_rebuild.sh，稳定判线 bor.<件名> 与金标逐行对表，漂移**精确红到件名**；判线缺席也红 〔上限 240 秒〕
-#   gatebite_gate.sh         量具的量具登记表对表（账本 T-TOOL-GATEBIT ②）：跑 inject_gate_bite.py（9 条注入 × 三档：基线绿/注入落期望档/还原回绿），稳定判线与金标逐行对表；档不落位或还原比对失败即红 〔上限 600 秒〕
+#   gatebite_gate.sh         量具的量具登记表对表（账本 T-TOOL-GATEBIT ②）：跑 inject_gate_bite.py（10 条注入 × 三档：基线绿/注入落期望档/还原回绿 = 28 档），稳定判线与金标 tests/expected/gate_bite.out 逐行对表；档不落位或还原比对失败即红 〔上限 1500 秒〕
+#      ★2026-11-22 由 600 改 1500（bug.md §403）：600 是**猜的**，且此前从未被触发 —— 那时 scan.sh 被 §393 的反引号
+#      挂在 vim 上、裸名 bash 又是 WSL（§402）⇒ 工具秒退或读到假读数，从来没有跑满过 28 档。两处修好之后它第一次
+#      真跑，实测 **998 秒**（.temp 里 detached 的同一遍，08:44:59→09:01:37）⇒ 600 就是 §298 那一族的**恒红**。
+#      1500 = 实测的 1.5 倍；大头是 scan.sh 两档（各约 190–200 秒，§401 的 bscc --check 超线性）与 sema_cross
+#      三档（各约 110 秒）。★若哪天 sema/scan 提速，这个数应当跟着降 —— 上限是实测的推论，不是常量。
 #   http2_frames_gate.sh    HTTP/2 帧层分格真值（账本 T-NET-05）：hub_h2_parse_frame 六种帧 9 字节头手算逐字段、长度边界三臂、CONTINUATION 重组、回环真套接字往返（Settings ACK）、PRIORITY 忽略（RFC 9113 弃用优先级）、GOAWAY 载荷 Last-Stream-ID 〔上限 60 秒〕
 #   agent_reason_frame.sh   失败帧带原因文本（账本 T-TOOL-AGENT-ERRMSG）：死端点 / 回 500 两种红的失败帧 message 各自携带行层诊断、互不相同且非恒名 "method failed"、有界 256；撤验承重 〔上限 240 秒〕
 #   agent_pure_text.sh      纯文本交付收口（账本 T-TOOL-AGENT-GOAL）：默认 goal 下零工具调用 + finish=stop 按 read 口径收口，同题两种 goal 轮末读数一致；调过工具零写文件不豁免 〔上限 240 秒〕
 #   subtitle_aref_gate.sh    字幕外部裁判（账本 T-SUB-JUDGE）：pysrt + webvtt-py 复验正档口径，15 夹具读数与金标逐行一致；裁判 python 不在场红并明说（SKIP 档不存在，装回即复绿） 〔上限 60 秒〕
+#   errors.sh                诊断族负例：tests/errors/*.bs 的预期错误码逐案核对；此前**只在 spec.sh 里被提到过**，从未接进门禁网（2026-11-22 接线） 〔上限 60 秒〕
+#   parser_diag_gate.sh      语法/语义诊断差分 26 案（2026-11-22 接线：脚本早已在册却不在 GATES，release_readiness 误称"第十四道"） 〔上限 60 秒〕
+#   view_layout_gate.sh      视图布局/尺寸对表（2026-11-22 接线：同上，"第十五道"实际缺席） 〔上限 60 秒〕
+#   heapguard_gate.sh        HEAPGUARD 探针灵敏度与读数（2026-11-23 加，bug.md §404 / DEBT D-11 ②）：确定性越界写必须命中且程序跑完（钉住「不再故意 AV」），干净档必须 hits=0，另抽 hub_path/vtt 两案读当前命中数。★抽检档**布局敏感**，0 不等于「无越界写」（③未完成）〔上限 240 秒〕
 #
 # ★这两道**共用**夹具单 `tests/diag_utf8_cases.sh`（8 档，全在临时目录里造、不入库）：
 #   `diag_utf8` 判**形状**（诊断文本自己可严格解码），`diag_bytesync` 判**差分**
@@ -58,7 +68,7 @@
 # 「今天全绿了吗」。0.3 之前更糟 —— 定点那道只印 `ok=5 fail=0` 一行，
 # 要人自己读。现在每道自己判、这里只汇总。
 #
-# 用法： bash tests/all_gates.sh          # 默认十九道（数由 GATES 数组现算，别抄）
+# 用法： bash tests/all_gates.sh          # 默认道数由 GATES 数组现算，别抄
 #        bash tests/all_gates.sh --full   # 追加三道全语料差分（改编译器后必跑）
 #                                          # （2026-11-19 三道已各完整跑完一轮：codegen 17 分 / bshost 35 分 /
 #                                          #   pipe 15 分，读数 728/728 等；上限 3060/6300/2700 秒，D-05 消账）
@@ -87,6 +97,32 @@
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
+
+# ---- 本机环境垫片（.gitignore，见 .gitignore:105）--------------------------
+# `.shim/mktemp` 把脚本里写死的 `/tmp/` 模板重写到仓库 `.temp/`。为什么必须
+# **在聚合器里**前置：本机安全策略只放行工作区写 —— 原生 Windows 程序
+# （`bscc` / `bshost` / mingw gcc）写 `C:\Users\...\Temp` 实测 `fopen:
+# Permission denied`，而 bash / cmd / powershell 能写 ⇒ 只有「把输出交给 PE
+# 进程」的门禁才栽（`bor_gate` 的 7 件全 fail 就是这么来的，上一轮 22:53 同红，
+# bug.md §405）。★此前这道垫片**只在本机手工导出 PATH 时才生效**，聚合器
+# 自己不设 ⇒ 以「恒红」的形态长期存在（§291 那一族）。
+# ★CI 上没有 `.shim/` ⇒ 条件化：缺席就什么都不做，不静默假装有。
+if [ -x "$PWD/.shim/mktemp" ]; then
+  PATH="$PWD/.shim:$PATH"
+  export PATH
+fi
+# ★2026-11-23（bug.md §410）：垫片只管**命令行**的 mktemp，管不到**运行时** ——
+# `bscc_w_path`（`bootcompiler/bscc_runtime.h`）把 BS 程序里的 `/tmp/...` 映射成
+# `%TEMP%\...`，而本机只放行工作区写。于是 `mktemp` 垫片修好了、门照样红：
+# 全量回归实测一次 10 条假红（forwhile_nocrash / proc_capture / agent_* 的
+# `compiles=0` / doc_full_flow 与 ml_dense_sparse 的 exit 139 全是它）。
+# ★与 `tests/run.sh` 同一条规则、同一种兜底口径（§62「一条规则不许写三处」——
+# 两处都是「入口各兜一次底」，不是把同一条规则抄两遍：它们兜的是不同的入口）。
+# ★只在**未设置**或指向 `/tmp` 时兜底；CI / Windows 原生设了别的目录不受影响。
+if [ -z "${TEMP:-}" ] || [ "${TEMP#/tmp}" != "$TEMP" ] || [ "${TEMP#/private/tmp}" != "$TEMP" ]; then
+  mkdir -p "$PWD/.temp"
+  export TEMP="$PWD/.temp" TMP="$PWD/.temp"
+fi
 
 # ★纳秒读数。优先用 bash 内建 `$EPOCHREALTIME`（形如 秒.微秒，**展开即得、零 fork**）；
 #   补成纳秒靠的是「微秒后面补三个 0」，★不是浮点 —— 浮点会在 1.79e18 这个量级丢精度。
@@ -217,15 +253,19 @@ GATES=(
   "debt_ledger.sh:欠账账本可信:60"
   "doc_index_sync.sh:文档索引同步:60"
   "bor_gate.sh:交付件重建按件名对表:240"
-  "gatebite_gate.sh:量具的量具登记表对表:600"
+  "gatebite_gate.sh:量具的量具登记表对表:1500"
   "http2_frames_gate.sh:HTTP/2 帧层分格真值:60"
   "agent_reason_frame.sh:失败帧带原因文本:240"
   "agent_pure_text.sh:纯文本交付收口:240"
   "subtitle_aref_gate.sh:字幕外部裁判对表:60"
+  "errors.sh:诊断族负例:60"
+  "parser_diag_gate.sh:语法语义诊断差分:60"
+  "view_layout_gate.sh:视图布局对表:60"
+  "heapguard_gate.sh:HEAPGUARD 探针灵敏度与读数:240"
 )
 # ★默认集的条数（§302）：**在这里**取，不是在 `--full` 追加之后 —— 下面那道逐道比对
 #   靠它区分「该在头部表里有一行」与「全语料那三道、本来不进表」。
-#   ★写死道数是另一格 §118：加一道门忘改这里 ⇒ 比对**默默少验一道**（2026-11-18 合并后 25）。
+#   ★写死道数是另一格 §118：加一道门忘改这里 ⇒ 比对**默默少验一道**（故此处一律现算，不写数字）。
 _ndef=${#GATES[@]}
 
 # `--full` 加三道**全语料级**差分门禁（codegen / bshost 主力 / 编译管道）。

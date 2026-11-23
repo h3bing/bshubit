@@ -169,7 +169,16 @@ foreach ($src in $sources) {
     # PowerShell 直接对齐这一语义：ReadAllText + TrimEnd 换行（\r\n 与 \n 都吞，
     # 与 bash $() 只吞 \n、CRLF 会留 \r 的差异相比，这里**更严一格**；
     # 若某案因此红，属真账 —— 按 §77 纪律查尾换行而不是放宽判据）。
-    $actualText = [System.IO.File]::ReadAllText($out)
+    # ★读回带重试（§384）：案的子进程（bash 工具的 cmd / python 裁判）**继承
+    #   stdout 句柄**，bshost 退出后 straggler 还攥着输出文件几秒 —— 直接
+    #   ReadAllText 会撞「正由另一进程使用」，PS 非终止异常后 $actualText 为
+    #   null 继续执行，把全绿案判成 output mismatch（第三轮 agent_host 实录）。
+    #   5 秒内重试； straggler 迟早退出，句柄随之释放。
+    $actualText = $null
+    for ($try = 0; $try -lt 20; $try++) {
+        try { $actualText = [System.IO.File]::ReadAllText($out); break } catch { Start-Sleep -Milliseconds 250 }
+    }
+    if ($null -eq $actualText) { throw "案输出 $out 5 秒后仍被 straggler 占用" }
     $actualText = $actualText.TrimEnd("`r", "`n")
     $wantText = [System.IO.File]::ReadAllText((Join-Path $repoRoot $expected))
     $wantText = $wantText.TrimEnd("`r", "`n")

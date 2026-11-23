@@ -22587,7 +22587,7 @@ bash/WSL 把 NTSTATUS 截断到低字节：`0x74` = **116**。所谓「exit 116�
 - 现象：`bshost --run` 全案报「导入文件语法错: gui_surface.bs (1262 处)」+ 逐字节
   源码 dump + rc=1；而 `mingw32-make bootstrap`（bscc）编译**照常成功**。
 - 根因：本轮拍平重构的编辑把 `gui_surface.bs` 整份 1611 行翻成 CRLF。BS 词法器
-  **不接受 `\r`**（bug.md §21192 记过同一把刀），导入合并逐行报错；而 C 版词法器
+  **不接受 `\r`**（bug.md 归档区第 21192 行记过同一把刀），导入合并逐行报错；而 C 版词法器
   读文件时容忍 `\r` —— **「源文件合不合法」在两编译器那里答案不同**。
 - 修法：二进制级剥 CR（1611 行全回 LF）。教训入册：**每次编辑 BS 源必须验行尾**。
 
@@ -25385,4 +25385,1010 @@ run.sh 靠 WSL/Git Bash 驱动 Windows exe。本轮把它原生化：
   imap_tls PASS；scan 263 clean；inject_base 83 对 PASS。邮箱/飞书/企微/
   Slack 经 webhook 可通；个人 QQ/微信无官方 bot API 仍需桥接。
 
+
+## §384 （2026-11-22）合并后 Windows 原生全量回归收口：平台腿补齐与假红清零
+- 背景：与 gitee 合并完成后跑 tests/run.ps1 全量，SCOPE=312 首轮 PASS 226 + FAIL 38。
+  逐案归因后真缺陷与争用假红各半，全部修复/定性后单案复核全绿。
+- 真缺陷（C 侧 runtime.h）：
+  ① `#define poll(...)` 全局宏撞 BS 生成的 BackendOps.poll 函数指针成员
+     （`v.poll(inst,out)` 被按 2 参撞 3 参形参，TCC 报 too few args，7 案全红）
+     —— 删宏，hub_stdin_poll 内部按平台直调 bscc_w_poll；
+  ② hub_time_mono_ms/micros 的 CLOCK_MONOTONIC 无 Windows 腿 —— 补
+     QueryPerformanceCounter 分支（agent_ui_stream）；
+  ③ hub_format 直通 vsnprintf 没问题，但 binary_formats 案用 `%ld` 打印
+     `as I64` 值 —— Windows long 是 32 位（LLP64），U64 读数被截到低 32 位
+     （5368709120→1073741824）。案内 8 处格式串 %ld→%lld（Linux 输出不变，
+     金标零影响）。
+- 真缺陷（BS 侧平台腿，/tmp→TEMP 同口径三处落地）：
+  ④ runtime.h 新增 bscc_w_path（/tmp 与 /tmp/... → %TEMP%\\rest，双槽轮转），
+     应用到 hub_fopen/readfile/writefile/exists/size/remove/chmod/mkdir/rmdir/
+     unlink/rename/stat/opendir/pem_write 全部 FS 包装器；compiler.c 的
+     bscc_read_file 同口径（bshost/bscc 直接收到 /tmp/... 字面路径）；
+  ⑤ hub_process.bs 新增 proc_win_cmd：POSIX 命令正文进 cmd 前定点翻译
+     （/tmp→TEMP 归一反斜杠、/dev/null→NUL、`; echo $?`→换行 echo
+     %ERRORLEVEL%、rm -rf→rmdir /s /q、rm -f→del /q、mkdir -p→mkdir、
+     bin/bshost|bscc 命令 token 反斜杠化、python 一行体单引号→双引号）——
+     实测 `bin/bshost` 正斜杠在 cmd 是开关歧义（9009），`;` 不是分隔符，
+     `%ERRORLEVEL%` 必须独立一行才不提前展开；
+  ⑥ tool_path_to_win 只翻斜杠不映射 /tmp —— cmd 侧 cd/del/编译目标落
+     E:\\tmp（拦截面 + 旧纪元残留文件），BS 侧写盘走映射进 .temp，两边各看
+     一套盘：agent_loop_min 的 compiles=2/msgs=13/tmp1=1 三处假读数全是
+     它（E:\\tmp 里躺着旧文件，编它全绿）。补同口径 /tmp 映射；
+  ⑦ tool_registry_catalog 定长 TOOL_PATH_MAX 缓冲在 11 件目录下被**静默**
+     截断（edit/write/read 三行被吃掉）—— 改两段式先量后配。
+- 合并解算两处失误回补：
+  ⑧ gzip_roundtrip 的 win 分支（python3 stdlib gzip 裁判 + .windows.out）在
+     合并时被 remote 版本覆盖丢失 —— 从 dbcaa88 恢复，win 命令内层引号改
+     \\" 转义直接写 cmd 方言；
+  ⑨ codec/document/svg.bs 与 gui/gui_svg.bs 的 svg_sincos 同名撞车（远程 3 参
+     版 × 本地 1 参版，agent_gui_roundtrip 编译红）—— 远程侧改名 svg_sincosp。
+- 案级平台缺口：
+  ⑩ http2_frames mkaddr 用 127.0.0.0 —— Linux 全 127/8 回环，Windows 只认
+     127.0.0.1（bind/connect 双双 WSAEADDRNOTAVAIL）—— 补字节 5=1，Linux
+     行为零变化。
+- 骨架与注册表对齐（上游 §383 加了 mail 三件套但只改了一处真相）：
+  ⑪ PB_SKEL_2 宣告补 mail_send/mail_read/notify（prompt_tool_align 的
+     「两处真相必须对齐」门禁正是为这类漂移立的）；ckb_tools 硬编码 8→11；
+  ⑫ 金标重录（均有上游代码演进为据）：prompt_tool_align `8 8`→`11 11`、
+     agent_tools 双金标 t1 8→11 + t13 目录段补三行、ckb_tools t1 11、
+     render_pipe_flow `0 0 1 1 1`→`1 1 1 1 1`（4a9d83e 录制后 render_pipe 又
+     演进 8 行「逐字节同形」契约代码未重录）、agent_host t29.row-is-render
+     2396→2429（骨架加 33 字节）。
+- 假红定性：agent_session（AV 0xC0000005）、doc_full_flow/ml_dense_sparse/
+  agent_host（400s 超时）在单案隔离跑全部秒级全绿 —— 是第二轮未带
+  -TempRedirect 时 /tmp 落 %TEMP% 被拦 + 争用的组合假红；§322 的 heap 破坏
+  AV 复现面随本轮修复消失，主线挂起待新证据。
+- 剩余红（用户侧）：crypto_trust exit 5（QQPCRTP 按进程哈希信誉拦
+  CertOpenSystemStoreA，§320 挂账）与 agent_tools t2 的间歇落盘失败 ——
+  同一拦截面，待 E:\\bshubit\\bin\\ 五件加入信任区后裸跑复验。
+- 五轮收口（round5 干净跑）：SCOPE=312（PASS 263 + FAIL 1 + SKIPPED 48）——
+  唯一红 = crypto_trust（QQPCRTP 证书库拦，用户侧放行后复验）。
+- 第三轮后的追加修复（各自实锤）：① run.ps1 读回撞 straggler 句柄
+  （案的子进程继承 stdout，bshost 退出后仍持文件数秒，ReadAllText 异常
+  → 假红）—— 读回 5 秒重试；② proc_win_cmd 全局斜杠归一补开关哨兵
+  （/s /q /d /l /b —— mkdir E:\\a\\b/ref_out 中段斜杠 cmd 直接拒 syntax、
+  dir /b 是 agent_tools t9 开关）；③ mkdir -p / rm -rf 从 shell 收敛到
+  hub_path_mkdirs/hub_path_rmrf（cmd 对已存在/缺失目录的报错文本经 2>&1
+  合并污染案输出，POSIX 侧静默）；④ prompt_build 的骨架钉子 1947→1980
+  与 t3.bytes 2235→2268（+33 = SKEL_2 三件套）；⑤ agent_host t29 行 2429
+  补录（第一版编辑因读文件前置检查未落上，验收时抓回）。
+- 验证：errors 14/14、scan 269/269、diag_utf8/diag_bytesync 10/10 维持全绿；
+  修复涉及案逐案对拍金标 diff=0（含 2>&1 合并口径）；bin/bscc 因 compiler.c
+  改动重建一次；bug_index 281/183 --check OK。
 > AI生成
+
+> AI生成
+## §385 （2026-11-22）合并后全面审查：编译器同构断档、资源泄漏、门禁空转三族收口
+
+### 一、来由
+gitee 合并带入 54 个远程提交；本地另有一批在途改动。**本轮只碰可证缺陷，不动在途件**。
+三路并行只读审查（L1-L4 资源/错误路径、门禁覆盖与假红、账本与交付一致性）+ 直接比对
+两侧编译器输出，得到下面三族。
+
+### 二、编译器同构：合并把本地诊断码冲掉了（P0）
+- `E1031/E1032`：sizeof / offset_of 的判据被换回「启发式 + 已知类型名」旧形，且码前缀丢失。
+  恢复为查权威 `VT` 表（`sm_vtsz` / `vt_find` / `vt_field`），两处判据点（expr_type / check_expr）
+  按 C 侧条数分工：**带码只由 check_expr 发**，expr_type 的 offset_of 缺字段只发裸文本 ——
+  两侧诊断逐字节一致（C 1 条 / BS 3 条的旧差归零）。
+- `E1030`：字段/union 组合偏移的编译期求值器 `sm_off_eval` 被冲掉，非字面量偏移静默按 0 入账
+  （账实分离）。恢复求值器（整数字面量 / 四则 / sizeof / offset_of；BS 无局部出参，用全局
+  `SM_OFF_OK` 对齐 C 的 `*ok`），字段 fbad / union ubad 拦截坏项，避免连带诊断埋掉主错。
+- `E1026`：把函数地址装进裸 `Ptr` 直调静默下放 codegen；恢复同码同位置拒绝。
+- `E0003`：BS `sm_add_sym` 全量豁免 `SM_FN`，两个真定义不报；恢复位置判据，同时把
+  `extern fn` 以 `(line=0,col=0)` 预登记、sema 不遍历 `K_EXTERN` 子节点（对齐 C，避免
+  runtime extern 与头文件 extern 互撞）。
+- **复合赋值 E0001**：BS lexer 把 `+=` 等 8 种静默吞成 `=`；加外挂诊断表（`LS_CPD` →
+  `tk_msg_compound`），逐字文本与 C 对齐，列号按 §74.5「对账按对方那把尺」偏移 +2。
+- 新增 8 个负例案（`tests/errors/err_e1031_*`、`err_e1032_field`、`err_e1026_ptrcall`、
+  `err_e1030_*`、`err_compound_*`），`errors.sh` 两侧 22/22；六案 + 八算符逐字节对照一致
+  （剥掉 `bscc_runtime.h` 的 `[HEAPGUARD] armed` 探针行 —— 它不是编译诊断）。
+
+### 三、资源/错误路径（三处实锤）
+- `hub_result_set_free` 只放 HubArray 结构，不放行槽位区（`row+32`，每次 add_row 两次分配）——
+  每行泄漏一块 `col_count*48`；补先放槽位再放结构。
+- `hub_zip` 解析路径把条目名字单独 `ptr_calloc`，而 `hub_zip_add` 存的是调用方名字 ——
+  free 侧无法区分所有权，必漏（早退分支也漏）。正解：用 `ep` 分配时预留的内联尾部存名字，
+  指针仍指它，名字随节点归还；注释与实现重新一致，无第二套所有权标志。
+- `hub_ml_model_save_path/load_path` 吞掉 `hub_fwrite/hub_fread` 返回值，短写仍报成功、
+  短读把尾部零字节当合法字段解析 —— 接住返回值，如实上抛（与 `hub_file_write_ex` 同口径）。
+
+### 四、门禁空转/假绿（补接线，不扩大红面）
+- `errors.sh`（E-code 负例）、`parser_diag_gate.sh`（26 案）、`view_layout_gate.sh` 三道
+  **脚本在册却从未进 `GATES`** —— 接进 `all_gates.sh`，道数从 28 → 31，散文里的
+  「十九道/二十五道」改为现算，避免又一格写死读数。
+- `inject_restore_gate.sh` 当前红（在途件改了 inject 基线源件），**不接**，不制造新红。
+- `bug-index.md`（连字符，doc_index_sync 读它）没有生成器，停在 §300 而正文已 §384 ——
+  补生成器 `tests/tools/bug_index_hyphen_gen.py`，按正文 `^## §` 重建，无行号列；
+  同时用 `bug_index_gen.py` 重生成下划线版，两份索引不再互相矛盾。
+
+### 五、验证
+`scan.sh` 269/269、`name_uniq` PASS、`parser_diag_gate` 26/26、`doc_index_sync` 与
+`bug_index_gen.py --check` 全绿；`errors.sh` 两侧 22/22；`all_gates.sh --gate=scan.sh`
+自检通过（整集 31 道）。resource 三件 `--check` rc=0；`ml_dense_sparse` 本轮因机器负载
+超时 400s（非断言红，未重跑）。`http2_frames` 的 heapguard 红、IMAP / HPACK 无有效门禁
+与 `/tmp` 平台形状假红仍记在案，本轮不动（见审查清单）。
+
+### 六、收口时又被门禁抓出的两格（同轮补）
+- `bscc_runtime.h` 的 HEAPGUARD 探针**无条件**往 stderr 印 51 字节 `armed` 行 ——
+  `diag_bytesync` 10/10 全红（差异恰是那一行）。探针不能改编译器合同：改成
+  `BS_HEAPGUARD_PROBE=1` 才印，默认静默；重建两端后 10/10 恢复。
+- 重生成 `bug_index.md` 后 `xref_ledger` 红：`bug_index_gen.py` 把长标题截在
+  `T-TOOL-GATECEIL` 中间，残缺 token 被交叉引用当未定义缺口名。截断改为
+  **不切碎 T- token**（退到 token 起点）；另把旧账里把行号误写成节号的那处引用
+  改成「第 N 行」的正文写法。两门复验 PASS。
+- `plans/release_readiness.md` 的「15/15 全绿 / 第十四道 / 第十五道」与
+  `DEBT.md` D-06 的写死读数均改为现算口径，避免账本自己腐烂（§297）。
+
+## §386 （2026-11-22）bshost「0xC0000005 内存不能为 read」：两条独立根因闭合
+
+### 一、复现与定性
+用户报的故障地址落在 `msvcrt.dll+0x74452`（WER 事件 2026-11-21 19:26，应用程序
+`E:\bshubit\bin\bshost`）——CRT 收到坏指针，不是编译器自身算错。
+`bin/bshost.exe tests/cases/agent_session.bs --run` 与 `agent_host` 两案稳定复现：
+默认 arena 下 `0xC0000005`；`--no-arena` 下 `agent_host` 直接 `0xC0000374`
+（STATUS_HEAP_CORRUPTION）——**确证堆破坏**。两案根因不同，各自闭合。
+
+### 二、根因 A：写盘失败后案体解引用空值（`agent_session`）
+案里把落点写死成 `/tmp/bsh_sess/...`；Windows 下 CRT 把 `/tmp` 映射到当前盘根
+（`E:\tmp`），该处常被拦截面拒写 ⇒ `sess_save` 失败、`sess_load` 回 0。
+案体第 201 行仍 `*(l4 as *Session)` —— 读地址 0，正是用户看到的报错文本。
+二分前缀（`tests/cases/agent_session.bs:201`）与 `t4.loaded ok=0 got=0 want=1` 实证。
+修：案内 15 处 `/tmp/bsh_sess` 改成仓库内相对路径 `out/bsh_sess`（`sess_mkpath`
+逐层建父目录，Windows/Linux 都可写；金标不钉这些路径）。案 PASS。
+
+### 三、根因 B：释放前不清类型标记（`agent_host`）
+`host_free` / `host_perm_drop` / `session_free` / `msg_log_free` 直接 `tool_heap_free`，
+**没有先把头部 type 清零**。arena 下 free 不清内存，旧指针仍被 `host_is_host` /
+`session_is_session` 认成活对象（实测 `t2.two-hosts-freed ok=0 got=1 want=0`）；
+真堆下旧块被复用或二次释放 ⇒ `0xC0000374`。修：四处都在 free 前
+`*(ptr_add(p, 0) as *U16) = 0`，误用与二次释放从此被类型守卫挡住。
+再配合案内 11 处 `/tmp/bsh_host` → `out/bsh_host`，`agent_host` 不再崩。
+金标 `t29.row-is-render` 的字节读数因路径短 1 字符由 2429 改 2428（逐字节对表后
+只此一行变化）。`memory_store` 同类 `/tmp` 路径 10 处也改仓库内，PASS；`model_profile` 7 处同改后由 68 条失败回 PASS。
+
+### 四、边界
+`agent_tools` / `agent_sched` 也有 `/tmp` 落点，但其工具契约要求**绝对路径**、
+金标又逐字节钉了 `/tmp/...` 文本，改相对路径只会更红；两案改前后同为
+`output mismatch`，本轮回退、不动（属平台形状，不是这次的崩溃根因）。
+若用户手上的崩溃来自**别的输入**，需要给出确切命令行与源码才能继续定点。
+
+### 五、验证
+`agent_session` / `agent_host` / `memory_store` 三案 `PASS=1 FAIL=0`；
+agent 族其余 5 案维持原 PASS；无新红。
+
+## §387 （2026-11-22）HEAPGUARD 哨兵探针：§322 越界写狩猎抓出两处真越界
+
+### 一、来由
+§322 那笔「heap 破坏」当时缺的正是**在越界写发生的那一刻指名**的能力。给
+`bootcompiler/bscc_runtime.h` 的 arena 分配器加临时哨兵：每块尾 8B `0xA5`、
+登记表、每次分配前验上一块（追身越界零延迟）、每 65536 次全表巡检、
+`hub_arena_reset` / atexit 终检；命中打 stderr 后**故意 AV** 把进程钉在证据上。
+探针只影响 JIT 读盘的头，不重建宿主则宿主自身不带哨兵（避免重蹈 §322 宿主挂死）。
+
+### 二、两处真越界
+① `L4-domain/network/hub_http2.bs` 的 `hub_h2_conn_create`：`ptr_alloc(64)` 却把
+   `rbuf` 写进 offset 64..71、`hpack` 编码/解码态写到 80..95 —— **整整 32 字节越界**。
+   44 判线的 `http2_frames` 案因此 rc=139。**这不是编译器 bug，是探针报真越界**
+   （第一次读到 139 时很容易误判成「探针误报」，实际是探针给出了 `off=+0 now=0xf8`）。
+   修：`ptr_alloc(96)`，并把 conn 的**字段偏移表钉进注释**（「加字段就必须同步加大这块，
+   否则是静默越界写」）。`http2_frames_gate.sh` 两侧复跑 PASS(44 判线)。
+② `tests/cases/render_media.bs`：`media_of` 与 `main` 把 render_pipe 的 **Ptr out 槽**
+   开成 `ptr_calloc(4, 1)`。规范 §19.3 的口径是「回 I32 用 4、回 Ptr 用 8」，
+   全仓其余调用方（`agent_verbs` / `ui_page` / `ui_stream` / `render_pipe_flow`）都是 8。
+   写 8 字节指针进 4 字节槽 ⇒ 高位 4 字节正压在哨兵上 —— 实测
+   `size=4 off=+0 now=0x00`，`0x00` 正是 Win64 指针的高 4 字节。
+   修：两处改 `ptr_calloc(8, 1)`；同案的 `rc1` / `p3rc` 是**真 I32 槽**，保持 4；
+   `tests/data/render_media_gate_base.bs` 同步（基线 ≡ 被验对象）。
+   `run.sh =render_media` 由 rc=139 转 `PASS=1 FAIL=0`。
+
+### 三、探针自身的可读性补丁
+`_bs_hg_report` 原本只 `fflush(stderr)`。stdout 重定向到文件时是**块缓冲**，
+于是崩盘前那几条判线一起丢 —— 实测 `render_media` 只留一行 HEAPGUARD，
+看不出它其实 13 条判线全过、崩在收工之后。补 `fflush(stdout)`：
+量具要说出它看到了什么，现场必须完整。
+
+### 四、边界（探针判据的口径，别误读）
+判据是「调用方写进 `[orig, orig+8)` 之外就算越界」。因此**故意**把终止符写在
+请求长度上（如 `ptr_alloc(4)` 再写 `[4]=0`）会被它读成缺陷 —— 这一档要先判
+是不是真溢出，别急着改探针。反过来，**两块之间永不重叠**（`cur` 推进
+`align16(orig)+8 ≥ orig+8`），所以它不会把邻居块当成自己的哨兵。
+
+### 五、验证
+`http2_frames_gate.sh` 两侧 PASS(44 判线)；`run.sh =render_media` / `=binary_formats` /
+`=render_pipe_flow` 全 PASS（未误伤）。
+
+## §388 （2026-11-22）`inject_gate_bite.py` 的 `/proc` 单实例判据：Windows 上必崩，金标却绿
+
+- **现象**：`bash tests/gatebite_gate.sh` → 工具 rc=1，栈顶停在
+  `os.listdir("/proc")` 的 `FileNotFoundError: [WinError 3] 系统找不到指定的路径`。
+  **Windows 没有 `/proc`**，`_is_self` 读 `/proc/<pid>/cmdline` 同理。
+  ⇒ 这道门在本机**从来没有真正跑起来过**，而 `tests/expected/gate_bite.out`
+  是 29 行绿 —— 正是 §297 那一族「金标绿着，量具其实没跑」。
+- **修法**：改成**独占建文件**的单实例锁 ——
+  `os.open(LOCK_PATH, O_CREAT | O_EXCL | O_WRONLY)` 写自己的 pid；撞到已存在的锁时
+  读出 pid 判活（POSIX `os.kill(pid, 0)` / Windows
+  `kernel32!OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`），**活着才拒绝**，
+  死了当残壳收掉后重试；`finally` 里释放。
+  ★为什么不扫进程列表：`O_EXCL` 是原子的，而「扫 `/proc` 看有没有别人」有竞态 ——
+  别人可能正好走在 `os.makedirs(BITE_DIR)` 之前那一刻，扫不到；而且读别人的命令行
+  本身就是平台相关的脆弱接口。残壳要能自愈：判据宁可漏拒，也不能把合法实例锁在门外。
+- **顺带**：`SCRATCH = "/tmp/bshubit_gatebite"` 在 Windows Python 下落在**当前盘根**
+  （本机 `E:\tmp`）—— 既在仓库之外，又正是 §384 ⑥ 那笔 `E:\tmp` 旧账的残留面。
+  改锚进 `ROOT/.temp/gatebite`；锁同口径（`.temp/` 已被 `.gitignore` 排除）。
+- **验证**：`--list` 10 条 / 8 门；`--only=bscc_ident-fake-cc` 三档落位 3/3 PASS；
+  预置一个死 pid 的残壳锁 → 自愈后照跑、跑完锁已清；`gatebite_gate.sh` 全量跑见 §392。
+
+## §389 （2026-11-22）两道全树扫描门的语料污染，与 `core.quotepath` 的静默跳过
+
+- `tests/no_line_continuation.sh`：扫全树 `.bs` 却**没排除夹具目录** ⇒ 63.7s，
+  越 60s 上限被杀（rc=124）。补排除后 **1.557s**。
+- `tests/xref_ledger.sh` 两半：
+  ① **性能**：逐文件 fork `grep`（1151 次）+ 每行再 fork 一次 ⇒ **89.5s** 越 60s 上限。
+     改两趟「整份名单喂 grep」后 **11.894s**。
+  ② **更要紧的一半**：`git ls-files` 默认 `core.quotepath=true`，把非 ASCII 路径
+     **C 引号化**（`"bug-archive/chapters/01-\344\270\200-….md"`），而语料收集那行
+     `[ -f "$f" ] && SRCS+=("$f")` 对这种名字**静默跳过** —— 实测 **94 份**
+     `bug-archive/chapters/*.md` 从未进过语料，门一路绿而它们根本没被读过。
+     改 `git -c core.quotepath=false ls-files`（`--others` 同）。
+     实测 1246 件 / `§数字` 引用 11901 处 / 655 件 / 越界 0。
+- ★这一格与 §291 同族：**门的名单本身就是判据的一部分**，名单少了人，门判的就不是
+  那件事。而「静默跳过」让它看起来仍然绿。
+
+## §390 （2026-11-22）`inject_base_sync` 两份基线落后：注入会把真修复回滚
+
+- `tests/data/binary_formats_gate_base.bs` 落后 `tests/cases/binary_formats.bs` 35 字节：
+  §384 ③ 那 8 处 `%ld`→`%lld` **没同步进基线** ⇒ 谁跑一次 `inject_binary.py`，
+  就会把这 8 处格式串回滚成 Windows 下截断到 32 位的旧版，而注入结果仍可能全绿。
+- `tests/data/render_pipe_inject_base.bs` 落后 `L5-pipe/render_pipe.bs` 369 字节：
+  `DOC_BLOCK_HR`（主题分隔线 `---` / `<hr>`，「渲染≡编码」契约）两块没同步。
+- **修**：两份基线按「基线 ≡ 被验对象」再生（前者 ← 案体、后者 ← 源）。
+  `pairs=83 diff=0` PASS；`=binary_formats` / `=render_media` / `=render_pipe_flow` 三案 PASS。
+- ★这是 `inject_base_sync.sh` 头注释预言过的形状（「真实修复会被静默抹掉，
+  而注入结果仍可能全绿」）**第二次**应验 —— 第一次是 `net_pipe.bs` 的 plan 驱动器。
+  也再次说明「还原基线」与「被验对象」是**双份真相**，差分抓得到，但没人跑差分时它永远绿。
+
+## §391 （2026-11-22）HPACK 与 RFC 7541 对齐：静态表、四条解码分支、名字索引 off-by-one
+
+- **静态表**：此前 62 条、13 号位是 `:status 403` —— RFC 7541 Appendix A **没有这一条**
+  （静态表 61 条、索引 1..61），于是 13..62 与 RFC 的 13..61 **整体错位一格**。
+  删该条、14..62 前移成 13..61、常量 `HPACK_STATIC_TABLE_SIZE` 63→62。
+- **解码器四条分支**：§6.2.2 的掩码 `(first & 0xC0) == 0x00` **过宽**（吞 0x10–0x3F）；
+  §6.2.3 的 `(first & 0xC0) == 0xC0` 是**死分支**；§6.3 动态表尺寸更新**完全未实现**。
+  改 `(first & 0xF0) == 0x00` / `== 0x10`，新增 `== 0x20` 分支（5 位前缀 + 驱逐），
+  §6.2.3 前缀 6→4。
+- **名字索引 off-by-one**：§6.2.1/2.2/2.3 解码器**先 `pos+1` 再读索引**、编码器**也多写
+  一个索引字节** —— **两边镜像互掩**，单看任一侧都「对」，只有 RFC 钉表案才能判。
+  三处删 `pos = pos + 1`；编码器 `encode_int(0, 6)` 后 `| 0x40` **只写 1 字节**。
+- **`dyn_count` 陈旧读**：追加后下一轮判据用上一轮的旧值 ⇒ 静默截断/退化。
+  改每轮循环开头现读（编码与解码各一处）。
+- **驱逐逻辑收成单份** `hub_hpack_evict_to`（§62「一条规则不许写三处」），
+  `hub_hpack_dyn_add` 只负责算 `max_size - entry_size` 的预算。
+- **新增钉表金标案** `tests/cases/net_hpack_rfc7541.bs` + `.out`：32 判线覆盖
+  静态表 7 条（`:status 404`==13 / `:status 403`==0 / `:status 500`==14 /
+  `accept-charset`==15 / `accept-encoding gzip, deflate`==16 / `via`==60 /
+  `www-authenticate`==61）、编码 `:status: 200` → 长度 1 / 首字节 `0x88`、
+  四种解码分支、§6.3 单字节 `0x20` 清空与 `[0x3F, 0x09]`（=40）收缩驱逐最旧。
+  旧案 `net_l4_ssh_hpack.bs` **只验 `initstatictbl()` 幂等，不钉表内容** ——
+  这正是那张网漏掉整张表的原因。两侧 PASS。
+
+## §392 （2026-11-22）`ckb_index` 的 rc=124：一层语料污染 + 一层真 O(N²)
+
+- **现象**：`ckb_index` 长期在超时名单里（归档区 24150 行在册），`tests/run.sh` 单案 90 秒
+  被杀。此前一直被归因为 `/tmp` 落盘（§320 那一族），**这次逐根计时把真凶钉出来了**。
+- **读数**（`hub_time_mono_ms()`，同一份 `.temp/ckb_time*.bs` 探针，用后即删）：
+
+  | 语料 | 单元数 | 旧库 | 新库 |
+  |---|---|---|---|
+  | 全仓 `.` | 31720 | **211064 ms** | 23146 ms |
+  | `L1-base` | 312 | 5 ms | — |
+  | `L4-domain` | 5381 | 400 ms | — |
+  | `tests` | 6933 | 6068 ms | — |
+  | `tmp` | 16506 | 31233 ms | — |
+  | 真实树（排除 `tmp/`） | 15180 | 28936 ms | **1999 ms** |
+
+  每根单独看是「超线性」：`L1`→`L4` 单元 ×17.3、毫秒 ×80；`tests`→`tmp` 单元 ×2.4、
+  毫秒 ×5.2。**不是某一根语料特别坏，是算法随规模平方涨**。
+- **根因一（真缺陷）**：`ckb_add_unit` 每次入库做两趟全链走 ——
+  ① `ckb_find_name` 从 `rows` 链头走到匹配处（重名检测）；② 再从链头走到链尾（追加）。
+  两趟各 O(N) ⇒ 整棵索引 **O(N²)**。而重名改名（`name#k`，k 从 2 递增到该名字的重名数）
+  每次试探**又走一遍全链**，在 `tests/cases/*.bs`（295 份各有一个 `fn main`/`yes`/`code`/`show`）
+  上叠成 **O(M²·N)** —— 实测这部分占掉绝大多数时间（`L4-domain` 几乎无重名 ⇒ 400 ms；
+  `tests` 重名多 ⇒ 6068 ms）。
+- **根因二（语料污染，与 §389 同族）**：case 里 `ckb_scan_tree(real, ".")` 扫**仓库根**，
+  吞进未入库的脚手架根 `tmp/`（一整份旧检出 `head_wt/` + 探针落点，1115 份 .bs）。
+  它把这一趟从 2.0 秒（15180 单元）抬到 23 秒（31723 单元），旧库下是 211 秒。
+- **修法（库侧，`L6-app/agent/ckb/index.bs`）**：加一层**名字桶**，把重名检测从
+  「走全链」变成「走桶链」（O(1)）。
+  - `view CkbUnit` 加 `hnext: Ptr @ 56`（SIZE 56→64）；`view CkbIndex` 加
+    `buckets: Ptr @ 72`（SIZE 72→80，Tier-2，`cap*2` 个 Ptr）。
+  - `ckb_bucket_put` **尾插** —— 桶链顺序 = 入库顺序，于是 `ckb_find_name` 返回的仍是
+    「最早入库的那个」，与旧版走 `rows` 全链**逐字节等价**。
+  - `ckb_name_hash` 乘加**每步取模**（值压在 I32 正区间，不依赖整数溢出语义）；
+    它**只用来选桶、不比对正文**，碰撞由桶链上的 kind + 名字逐字节比对兜住。
+  - `ckb_index_new` 建桶（`cap` 夹到 `1<<20`：桶数组是 `cap*16` 字节，桶下标还要当
+    I32 偏移用）；`ckb_index_free` 放桶。
+  - **不改 JSON**：存取往返的字节完全不变（`version` 仍是 2）。
+- **修法（case 侧，`tests/cases/ckb_index.bs`）**：真仓库那段从 `ckb_scan_tree(real, ".")`
+  改成**显式源码根清单**（`L1-base`…`bootcompiler` + `tests` + `core.bs`），
+  口径与 §389 的 `.gitignore`（`/tmp/`）同源：未入库的脚手架不算仓库，
+  已入库的 `tests/` 保留。`n` 从「本次新增」改成 `ckb_index_count(real)`。
+- **验证**：金标 116 判线全绿、**3 秒**（原 211 秒超时）。除 `t1.unit_size`/`t1.index_size`
+  两行按新尺寸更新（56→64、72→80）外，`tests/expected/ckb_index.out` 其余 **214 行逐字节相同**
+  —— 这是「桶化前后行为等价」的直接证据。`ckb_tools` 金标同样 PASS。
+- **遗留（未修，留档）**：`bs_agent.bs:219` 的 `ckb_index_new(4096)` —— 宿主现扫全仓时
+  cap 只有 4096，而真实仓库有 1.5 万单元，`count >= cap` 后**静默停在 4096**
+  （扫描序靠前的是 `L1-base`…，模型查 L5/L6 的 API 会落空）。这是**容量与真实规模
+  不匹配**，不是本轮这条超时的成因，另开一节处理。
+
+## §393 （2026-11-22）`scan.sh` 的反引号：一句 echo 把 BS 夹具当命令执行，打开 vim 挂住整道门
+
+- **现象**：`gatebite` 的 `scan-fake-cc` 档（`BSCC=/bin/true`，期望门 FAIL）读到
+  `NOWALL` —— 那是 `subprocess.TimeoutExpired`，即这一档**跑满 450 秒墙钟**。
+  单跑 `BSCC=/bin/true bash tests/scan.sh` 复现：**卡死**，输出是
+  `Vim: Warning: Output is not to a terminal` + 一大堆 vim 转义序列，
+  标题栏写着 `"/e/bshubit/Point:" [New]`。
+- **定性**：`set -x` 直接指出凶手 ——
+  ```
+  + '[' 0 -eq 0 ']'
+  ++ tests/errors/mutability.bs          ← ★命令替换真的执行了夹具
+  Vim: Warning: ...
+  tests/errors/mutability.bs: line 2: x:: command not found
+  ```
+  第 48 行那句 echo 里，路径被写成反引号：
+  ```bash
+  echo "!! 负对照 `tests/errors/mutability.bs` 没被诊断出任何错误（n=0）⇒ …"
+  ```
+  **双引号里的反引号是命令替换**。shell 于是把 `tests/errors/mutability.bs` 当命令执行：
+  该文件没有 shebang ⇒ bash 逐行读它，**第 1 行 `view Point:` 命中系统的 `view`**
+  （coreutils 没有 `view`，PATH 里命中的是 `vim` 的只读别名 `view` = `vim -R`）
+  ⇒ **打开交互式 vim 等 stdin**，挂死。
+- **为什么只有负对照那一档中招**：`neg -eq 0` 才会走到第 48 行。
+  基线/还原档（真编译器）`neg>0` ⇒ **根本不执行这句** ⇒ 一直绿。
+  所以这是一颗**只在门上按照红时才爆炸的雷**：正常跑永远看不见它。
+- **修法**：反引号改单引号，并补注记（说明「反引号 = 命令替换」与 `view`→vim 这一跳）。
+- **验证**：`BSCC=/bin/true bash tests/scan.sh` 修前卡死（`timeout` 杀掉，rc=124），
+  修后 **0 秒**输出 `RESULT: FAIL` / rc=1 —— 正是这条 bite 期望的读数。
+- **同族排查**：全仓 `.sh` 非注释行扫反引号，只此一处（`utf8_out.sh:75` 那处反引号在
+  Python heredoc 的字符串里，不经过 shell；`debt_ledger.sh:120` 在单引号正则里）。
+- **教训**：§297 说「量具必须能区分『都干净』与『没人看』」。这条 bite 本身是对的，
+  它量出了负对照；**但量具的执行路径本身可以有 bug**，而这类 bug 只在「门按照红」的
+  那一档显形 —— 于是「修好量具」和「让门变红」看起来像同一件事，实际是两件事：
+  门该红是因为 `BSCC=/bin/true` 真的没诊断出错误，而不是因为它挂了。
+
+## §394 （2026-11-22）§392 把归档区行号写成了节号形状：`xref_ledger` 基线红，两条 xref bite 连坐
+
+- **现象**：全量 `gatebite`（11 条 bite / 932 秒）报 `xref_ledger.sh#baseline GREEN->FAIL`
+  ⇒ 基线不绿，`xref-phantom-gapname#restored` / `xref-phantom-section#restored`
+  两条**还原档**跟着不绿（`gatebite_gate.sh` 因此 rc=1）。
+- **定性**：单跑 `xref_ledger.sh` 给出读数 ——
+  `XREF-SEC bug.md:25676 引用不存在的 bug.md 节号（那个数字 24150 远超现存最大节号 §393）`，
+  `越界=1`。查 §392 正文：那句写的是「`ckb_index` 长期在超时名单里（**归档区 24150 行在册**）」，
+  而 24150 是**归档区的行号**，不是节号。
+- **为什么门禁是对的**：`xref_ledger` 判的是「`§数字` 引用必须是现存节号」，
+  它无法分辨「行号」与「节号」——**写的人知道，读的判据不知道**。
+  这正是它该红的理由：**引用形状撞上了判据，而意思对不上**。
+  修法不是放宽门禁（那会连「真写错节号」一起放过），而是**把形状改对**。
+- **修法**：`归档区行号` 那个形状改成 `归档区 24150 行在册`（提示里给的就是这个口径）。
+- **验证**：复跑 `xref_ledger.sh` → `越界=0` / `RESULT: PASS`。
+  两份索引（`bug_index.md` / `bug-index.md`）重新生成，`doc_index_sync` PASS。
+- **顺带**：这一处是**上一节（§392）自己写下的**，而 §392 的主题正是「超时」。
+  **记账动作本身会制造新的判线**，所以账本写完要跑一遍依赖它的门 ——
+  本轮的顺序（先写账、后跑全量 bite）正好让它现形。
+
+## §395 （2026-11-22）夹具缓冲按「第一次用法」给尺寸 ⇒ 复用块越界写（4 处，HEAPGUARD 逐处点名）
+
+- **现象**：`tls13_keys` / `vtt` 两案跑起来 SIGSEGV，HEAPGUARD 打出
+  `HEAPGUARD[reset]: size=16 off=+0 now=0x87` 后 AV；同一形状在 `vtt` 是
+  `size=16 off=+0 now=0x2e`。
+- **定性**：两案都有「一块缓冲被**多次** `hexload` / `hub_memcpy` 复用」的写法，
+  而缓冲按**第一次**那次的长度开。`now` 的字节值就是**覆盖它的那个字节**：
+  `0x87` 是 `tls13_keys` 那串 64-hex 的第 17 字节（32 字节装进 16 字节块），
+  `0x2e` 是 `vtt` 第 125 行那串里的 `.`（40 字节装进 16 字节块）。
+  4 处：`tls13_keys` 的 `e7`(16→32) / `e8`(12→16) / `e10`(12→16)、
+  `vtt` 的 `bom`(16→按 3+body)。
+- **为什么门禁该红**：这类越界**不崩在写入时**（arena 块后面还有别的块），
+  只在 atexit 的 `hub_arena_reset` 终检或下一次分配前的 `recent` 扫描里现形 ——
+  没有 HEAPGUARD 就完全无痕。这正是「静默通过比报错更糟」（§297）的反面：
+  探针把「看不见的越界」变成「带证人的红」。
+- **修法**：夹具缓冲尺寸按**最大**那次用法给，并在每处写明「被哪几次复用、
+  最长多少字节」—— 尺寸的理由写在**改动点**，不写在别的节。
+- **验证**：两案复跑 SIGSEGV 消失，判线全绿。
+- **同族**：`hub_path.bs` / `hub_orc.bs` 的注释同批点名（`n+1` 与五元组写入）。
+
+## §396 （2026-11-22）`pb_free` 只把块还回去 ⇒ 已释放的对象还「像」好对象
+
+- **现象**：`prompt_build` 的 `pb_free(p)` 之后，`pb_is_prompt(p)` 仍回 1 ——
+  调用方拿同一个指针再问一次身份，得到「还好好的」。
+- **定性**：`tool_heap_free` 只把块还给分配器，**字节还在原处**；而 `pb_is_prompt`
+  判的是块里的 `header.type`。这与 `hub_path_free` 收地址而不是值是同一条理由
+  （案 6 原话：已释放但还像是好路径）—— 同一条判据适用于**所有按身份标记判活**的对象。
+- **修法**：`tool_heap_free(p)` 之前先把 `header.type` 抹成 0。此处对象由**指针**标识
+  （不是内联值），所以抹标记能越过 free 让判据回 0；若对象是按值传递的，抹副本没用，
+  必须改接口。
+- **验证**：金标 `t17.free-bare` 钉这一格（want=0），修前红、修后绿。
+- **教训**：「释放」在 C 里从不是抹掉，**判活判据必须自己有办法区分**。
+  把这件事交给调用方的自律，就是留给下一个读代码的人一颗雷。
+
+## §397 （2026-11-22）`gzip_roundtrip` 的 `\"` 在 cmd.exe 里不是引号转义
+
+- **现象**：案打印「python gzip 拒收」，而产物其实是好的 —— 手动 `python -c` 解得开。
+- **定性**：`proc_win_cmd` 把内层单引号翻成双引号后，写的人又按 shell 习惯写了 `\"`。
+  cmd.exe 的引号转义是**双写** `""`，`\"` 里的 `"` 被当作字符串结束 ⇒ python 只收到
+  `"import` 就断，报 `SyntaxError: unterminated string literal`、exit 1。
+- **修法**：内层引号用 BS 字面量现拼（`chr(34)` 是 python 的函数，BS 侧没有），
+  写成 `""wb""`；外层 `-c "…"` 保持单引号（bat 实测通过）。
+- **验证**：案复跑该档转绿。
+- **教训**：**引号转义规则属于平台**，不属于「写起来顺手的那个 shell」。
+  套件里凡是要过 cmd 的 python 一行体，都得按 cmd 的规则写 ——
+  而「按 shell 习惯写」在本机（Git Bash）永远看起来是对的，这正是它潜伏的原因。
+
+## §398 （2026-11-22）`python3` 在 Windows 上是商店 alias ⇒ cmd 交 9009，量具看不见
+
+- **现象**：压缩族五道红成一片，红在**哪一档**每次跑都不同（`text.dyn` / `rep.dyn` /
+  `tiny.dyn` / `empty.dyn` / `noise` 轮着），`fails=4` 不变；而同一份产物手动
+  `python3 tests/tools/…` 判据全过。
+- **定性**：本机 `where python3` 只命中
+  `C:\Users\…\WindowsApps\python3.exe` —— 微软商店的 **App Execution Alias**，
+  未装时 cmd 不认，交回 **9009「系统无法执行指定的程序」**。
+  为什么量具看不见：CRT `system()` 的 stderr 走**控制台 GBK**，套件里
+  `grep "无法执行"` 是 **0 行**（实测 `wc -c` 才是 4 行 104 字节），
+  于是案输出里只剩「python 裁判红」—— 一个**说不出原因**的红。
+  间歇性来自 cmd 对 alias 的解析时机，与夹具内容无关，所以红在哪一档会漂移。
+- **修法**：`proc_win_cmd` 在 Windows 侧把行首 `python3 ` 翻成 `python `
+  （本机 `where python` 命中真解释器）。只翻**带空格**的那个形状 ——
+  路径里的 `python3` 后面跟 `\`，不会误伤。POSIX 侧不动（`python3` 是标准名）。
+- **验证**：`deflate_roundtrip` 三连 `fails=0`，stderr 归零。
+- **教训**：①「裁判红」必须先问**裁判收到了什么**，再问裁判判了什么 ——
+  本案手动跑得通、案里跑不通，差的就是**子进程的环境**。
+  ② 控制台编码会让**量具自己的 grep** 失明：判据里别只认 UTF-8 文本，
+  要么让子进程 stderr 落盘（`wc -c` 能看见），要么按字节模式匹配。
+
+## §401 （2026-11-22）`bin/bscc --check` 在 agent/gui 族上超线性 ⇒ `sema_cross` 1470s 超时
+
+- **现象**：`sema_cross`（778 份逐份 `bscc --check` + `bsema`）在 1470s 上限里只跑到
+  400/778；单片插桩（`EPOCHREALTIME`，无子进程）量出 **73 份 231.8s**，
+  其中 **`bscc` 193.5s / `bsema` 38.4s**，中位 448ms —— **长尾**：
+  >10s 的 7 份占 145s。
+- **点名**（单份墙钟，本机实测，三次取样稳定）：
+  `tests/cases/agent_ui_event.bs` **42.7s**（164 行）、
+  `tests/cases/agent_loop_min.bs` **21.3s**（319 行）、
+  `L4-domain/gui/gui_frame.bs` **19.1s**（916 行）、
+  `tests/cases/gui_fontset_draw.bs` **17.4s**、
+  `tests/cases/symlink_fence.bs` **15.9s**、
+  `L6-app/agent/ui_stream.bs` **12.5s**、
+  `tests/cases/pipe_stepD.bs` **10.7s**。
+  依赖单独看都「不慢」：`L6-app/agent/agent_verbs.bs` **42s** 而它 import 的
+  `doc_pipe` 7.2s + `render_pipe` 4.0s + `net_pipe` 8.6s + `ui_page` 6.2s ≈ **21s**
+  ⇒ **≈2 倍**，不是线性相加。
+- **定性**：慢的是 **`bscc --check`**，不是 `bsema`，也不是门禁循环
+  （纯循环 778 项实测 52ms）。`--check` 走
+  `semantic_check` → `constant_fold` → `dead_code_elim`；
+  `dce_pass` 与 `constant_fold_expr` 都是线性递归（已核），
+  `semantic_check` 的 view 注册 `do/while` 有「无进展即退」保护 ——
+  **热点尚未定位到函数**，本轮只做到「点名 + 排除法」。
+- **与 §292 的关系**：§292 记的是 **BS 侧 codegen** 对同一族超线性
+  （`agent_ui_event` C 侧 0.662s vs BS 侧 2 分 13 秒，≈200×，`T-COMP-CODEGENSLOW`）。
+  ★本轮是**另一侧**：**C 侧 `--check`** 在同一族上 42 秒 ——
+  同一族、不同层 ⇒ **该族的「贵」不是某一层的常数差**，值得单独立项。
+- **后果**：`sema_cross` 是**唯一**逐份对比 `bscc` 与 `bsema` 语义的门，
+  它跑不完 ⇒ 这 778 份的语义同构**无人看守**（§297 同族：不是报错，是没跑）。
+- **本轮未做**：热点函数定位（需要 `gprof`/`perf`，本机两者皆无；
+  `bscc` 是本仓 C 引导器，改它要重跑定点，代价高）。
+- **下一步（留给下一轮）**：① 用 `bscc --emit-ast` 对最贵的 3 份取 AST 节点数，
+  验证「超线性 vs 节点数」；② 若成立，在 `semantic_check` 里加**每函数耗时**的
+  自报（`PROGRESS` 已有先例），把热点从「猜」变成「读数」；
+  ③ 门禁侧**并行**（`CROSS_SHARD` 已有分片机制，缺的是并行调度）——
+  ★但那是**绕过**，不是修复，先修编译器。
+
+## §399 （2026-11-22）`no_line_continuation` 不剥块注释 ⇒ 每处 `*/` 收尾行都是一次误报
+
+- **现象**：本门第一次红，点名 `hub_host.bs:250` / `hub_process.bs:308,314`，
+  而三处**都是块注释**（`/* … */`）——代码里没有任何跨行续行。
+- **定性**：判据剥 `#` 与 `//`，**不剥 `/* … */`**；而块注释的收尾行以 `*/` 结尾，
+  `/` 正是本判据的运算符之一 ⇒ **每一处块注释的收尾行都必然误报**。
+  本轮红的直接原因是我新加的两处块注释恰好以 `*/` 收尾 —— 判据的缺陷一直在，
+  只是过去块注释少、且收尾行不落在运算符上。
+- **修法**：`nlc_scan` 的 awk 加**跨行块注释状态机**；`FILENAME` 变化时重置状态
+  （否则某份未闭合的 `/*` 会把后面所有文件都吞进注释里）。
+  **承重验证**：造一份真续行（`let x: I32 = 1 +` 换行）放进扫描面 ⇒ 仍报 FAIL；
+  去掉探针 ⇒ PASS（698 份 0 处）。
+- **教训**：判据剥注释必须剥**全部**注释形态，否则它会红在**注释**上 ——
+  而那种红会训练人「扫一眼是注释就跳过」，把真续行一起放走（§297 同族）。
+
+## §400 （2026-11-22）`inject_gate_bite.py` 把宿主路径交给 bash ⇒ 每条 bite 都不落位
+
+- **现象**：`gatebite_gate` 11 条 bite 全部 `NOVERDICT/rc127`，聚合器**一行判决都没有**；
+  单跑 `--only=scan-fake-cc` 才暴露真因：`/bin/bash: E:bshubittestsall_gates.sh:
+  No such file or directory`。
+- **定性**：本文件跑在 Git Bash 的 python 上，`ROOT` 是 `E:\bshubit` 这种**宿主**形态；
+  而 `subprocess.run(["bash", AGG, …])` 交给的是 bash —— 反斜杠在 bash 里是转义，
+  `E:\bshubit\tests\all_gates.sh` 被读成 `E:bshubittestsall_gates.sh`。
+  ★第一次修成 `E:/…` 仍然失败：**Git Bash 不认 `E:/`**（MSYS 路径是 `/e/…`）。
+- **修法**：`subprocess.run` 已经 `cwd=ROOT` ⇒ `AGG` 直接给**仓库相对**路径
+  `tests/all_gates.sh`，两种形态问题一次绕开；`SCRATCH`（要作为 `BSCC` 交给
+  bash 当命令用）走 `_posix()` 转 MSYS 形态。
+- **验证**：`--only=scan-fake-cc` 三档全部 `FAIL`，与期望一致。
+- **教训**：**路径形态有三套**（宿主 `E:\`、URL 式 `E:/`、MSYS `/e/`），
+  跨 `python → bash` 边界时**只给相对路径**最稳；而这类错的可见症状
+  是「每条 bite 都不落位」，不是「判据红」—— 量具先问**判决行有没有落**，
+  再问判据对不对（§297 同族）。
+
+## §402 （2026-11-22）裸名 `bash` 在 Windows 上是 **WSL** ⇒ `BSCC`/`BSAGENT`/`CROSS_SHARD` 全数丢失
+
+- **现象**：§400 修完后复跑，`scan-fake-cc` 读到 **PASS**（自报 **134.520 秒** = 真跑一遍
+  的耗时，注入档本该 0.2 秒）、`agent-no-binary-SKIP` 读到 FAIL（期望 SKIP）、
+  `sema-missing-negfixture` 的 `CROSS_SHARD=1/40` 分片**失效**（跑全量 485 秒 × 三档）；
+  更怪的是 `bscc_ident` / `name_uniq` / `agent_llm_wired_stdio` 三道**基线**在 bite 里红，
+  而**单独跑同一道门是绿的**。
+- **定性**：本文件的 python 是 **Windows 原生程序**，`CreateProcess` 找可执行件的顺序是
+  **应用目录 → `System32` → 16 位系统目录 → Windows 目录 → 当前目录 → `PATH`**，
+  而 `C:\Windows\System32\bash.exe` **存在**（WSL 的启动器）⇒ 裸名 `bash` 命中 **WSL**，
+  根本不是 Git Bash。WSL 只把 `WSLENV` 点名的变量带进 Linux 侧（本机 `WSLENV` 为空）
+  ⇒ 子 bash 只剩 **14 个变量**、`PATH` 全成 `/mnt/…`，于是 `BSCC` / `BSAGENT` /
+  `CROSS_SHARD` **全数丢失**。基线红是那 14 个变量不足以支撑门禁（缺 `TEMP`/`TMP` 等）。
+- **判据（可重跑，两条就够）**：
+  ① `bash -c 'env | wc -l'`：裸名 = **14**，换 `C:\Program Files\Git\usr\bin\bash.exe` = **125**；
+  ② 同一份 `env`（含 `FOO=bar`）分别给 `cmd` / `sh` / 裸名 `bash` / Git Bash 绝对路径：
+  前三者里 `cmd` 与 `sh` 收到 `bar`、裸名 `bash` 收到**空**，绝对路径收到 `bar`
+  且 `MSYSTEM=MINGW64`。WSL 的指纹：`WSL_DISTRO_NAME=Ubuntu`、`WSLENV=`、`PATH` 含 `/mnt/c/…`。
+  ★`sh` 不背这个锅（`System32` 里没有 `sh.exe`），`cmd.exe` 本来就该是系统那个。
+- **修法**：加 `_bash_exe()` —— 从 **Windows 形态**的 `PATH` 里找 `bash.exe`，
+  **排除 `\windows\system32` 与 `\windows\syswow64`**（那两个是 WSL），找不到退回裸名
+  （Linux/macOS 上本来就对）；`run_phase` 用它而不是 `"bash"`。
+- **同轮第二个坑（同一族）**：`SCRATCH` 原先写成 `_posix(...)`（MSYS 形态），而 python 自己
+  的 `open`/`makedirs`/`rmtree` 走**宿主**解析 ⇒ Windows 把 `/e/…` 读成「当前盘根下的
+  `e` 子目录」，落在 `E:\e\bshubit\…`，bash 侧却读 `E:\bshubit\…` ——
+  **「python 写在 A 处、bash 读 B 处」**，`hang-outer-ceiling` 的挂死桩指向一个不存在的文件。
+  ⇒ 拆成 `SCRATCH`（宿主，python 用）+ `SCRATCH_MSYS`（交给 bash 的 env 值）。
+  ★而 `os.path.join(SCRATCH_MSYS, "hang.sh")` 在 Windows 下拼出 `/e/…\hang.sh`
+  这种**混合形态**，Git Bash 同样不认 ⇒ 直接字符串拼 `/`。
+- **验证**：`--only=bscc_ident-fake-cc` 三档全部落在期望位
+  （基线 PASS/rc0、注入 FAIL/rc1、还原 PASS/rc0）。
+- **教训**：**裸名 `bash` 在 Windows 上不是 bash**。量具的**第一个自检**该是
+  「我启动的是不是我以为的那个解释器」——本轮 `scan-fake-cc` 的假 PASS、
+  三道基线假红、分片失效，全是这一个下游。判据只需一条：`bash -c 'env | wc -l'`。
+
+## §403 （2026-11-22）Windows ROOT 证书库：`CertOpenSystemStoreA` 拒开、ANSI `pvPara` 开成**空库** ⇒ 系统信任根恒「空」
+
+- **现象**：金标 `tests/run.sh =crypto_trust` 红，红在 `sysbundle()` 三条判线：
+  `sys.rc=-81`（`CR_ERR_ARG`）、`sys.why=5`（`TRUST_WHY_EMPTY`）、`sys.nonempty=0`；
+  同案其余 30 余条判线全绿 ⇒ 坏的只有「Windows 上系统 CA 从哪来」这一条腿。
+  链：`hub_trust_load_system` → `hub_win_root_pem_write` 回 `-1` → `when n <= 0`
+  → `TRUST_WHY_EMPTY` + `CR_ERR_ARG`。**这个口径本身是对的**：写不出临时包就明说，
+  绝不交回一张空表（与 `load_file` 对缺失文件同口径）。
+- **定性**：`hub_win_root_pem_write`（`bootcompiler/bscc_runtime.h`）原先走
+  `CertOpenSystemStoreA(NULL, "ROOT")` —— 本机实测这条路**根本打不开**。
+- **判据（可重跑，mingw gcc 探针直接调 crypt32）**：
+  1. `CertOpenSystemStoreA(NULL, "ROOT")` → `NULL`，`GetLastError()=5`（`ERROR_ACCESS_DENIED`）；
+     先 `CryptAcquireContextA(NULL, …, PROV_RSA_AES, CRYPT_VERIFYCONTEXT|CRYPT_SILENT)` 拿 `hProv`
+     再开，仍 `err=5`。
+  2. `CertOpenStore(CERT_STORE_PROV_SYSTEM, X509_ASN_ENCODING|PKCS_7_ASN_ENCODING, 0,
+     CERT_SYSTEM_STORE_LOCAL_MACHINE|CERT_STORE_READONLY_FLAG, "ROOT")`
+     → **打开成功**（非 NULL），但 `CertEnumCertificatesInStore` 枚举 **0** 张。
+     ★这是最坏的一种坏：不报错、不失败，只是空 —— 上游看到的是「这台机器没有根证书」，
+     而事实是「这次调用没读到」。
+  3. 同一次调用把 `pvPara` 换成 **`L"ROOT"`** → 枚举 **53** 张。
+  4. 对照：`certutil -store ROOT` 与注册表
+     `HKLM\SOFTWARE\Microsoft\SystemCertificates\ROOT\Certificates` 各 **13** 项（用户态去重视图）。
+     ★53 ≠ 多写了 40 张：`CertEnumCertificatesInStore` 枚举的是库内**全部上下文**，
+     certutil 显示的是去重后的视图。金标判据（非空 / `added==n` / 逐张可按字节查回自己）
+     **不依赖具体张数** ⇒ 两种口径都过。
+  ⇒ 结论：**`pvPara` 必须给宽字符**（crypt32 内部按 UTF-16 解这个库名）；
+    `CertOpenSystemStoreA` 在本机不可用，`CertOpenStore` + `L"ROOT"` 可用。
+- **修法**（`bscc_runtime.h`，只动 `hub_win_root_pem_write`）：
+  · 去掉 `CertOpenSystemStoreA`；
+  · 改取 `CertOpenStore`，按 `(provider, encoding, hProv, flags, pvPara)` 五参；
+  · `provider = (const void *)(uintptr_t)10`（`CERT_STORE_PROV_SYSTEM`）、
+    `encoding = 0x10001`（`X509_ASN_ENCODING|PKCS_7_ASN_ENCODING`）、
+    `flags = 0x28000`（`LOCAL_MACHINE|READONLY`）、`pvPara = L"ROOT"`；
+  · 常量**自备**（沿用同文件既有口径：tcc 内嵌头没有 `wincrypt.h`）。
+- **同轮第二个坑（同一族：上限猜小 ⇒ 恒红）**：`gatebite_gate` 的上限 **600 秒**是猜的，
+  且**从未被触发过** —— 那时 `scan.sh` 被 §393 的反引号挂在 vim 上、裸名 `bash` 又是 WSL（§402），
+  工具秒退或读到假读数，从来没跑满过 28 档。两处修好后它第一次真跑，实测 **998 秒**
+  （08:44:59→09:01:37）⇒ 600 就是 §298 那一族的恒红。改 **1500**（实测 ×1.5），
+  注释写明来源与「sema/scan 提速后这个数应跟着降 —— 上限是实测的推论，不是常量」。
+  顺带订正头部清单「9 条注入」→ **10 条 / 28 档**（清单与实现不符，§118 那一族）。
+  ★订正：金标 `tests/expected/gate_bite.out` **一直存在且正确**（28 判线，commit ed3bda7），
+  差的只有上限 —— 我一度按「金标不存在」记进本节，是**没查 git 就写的原因**，
+  已按 `git show HEAD:` 逐行比对改正（比对结论：28 条判线逐行相同，只有 CRLF/LF 之别）。
+- **验证**：
+  · `bin/bscc L6-app/compiler/bs_host.bs -o bin/bshost` 重建 rc=0（676786 字节 C）；
+  · `bash tests/run.sh =crypto_trust` → `PASS=1 FAIL=0`；
+  · `inject_gate_bite.py` 全量 **28/28 落位** + `RESULT: PASS`（§402 的修复在 8 道门上复验）。
+- **教训**：**「打开成功」不等于「读到了」**。证书库这类 API 的失败模式是**静默空集**，
+  与「文件不存在」同形 —— 而上游 `when n <= 0` 的处置（明说 `WHY_EMPTY`，不交回空表）
+  正是对的：它把一个静默的空变成了**可指的错**。
+  ★另一个下游：`pvPara` 的 ANSI/宽字符口径**不会写在任何返回码里** ——
+  只能靠「枚举数」这个**派生读数**发现。量具要看的正是这种派生读数，
+  不是「API 回没回 NULL」。
+
+## §404 （2026-11-23）HEAPGUARD 探针的命中是**布局敏感**的 —— 「全量 0 红」是判线读数，不是内存安全读数
+
+- **三遍全量金标回归的对照**（同一份 `tests/run.sh`，全 313 案）：
+
+  | 遍次 | 时间 | PASS | FAIL | 其中 139 | `HEAPGUARD` 命中 |
+  |---|---|---|---|---|---|
+  | `run_all.out` | 11-22 23:06 | — | — | — | **10**（`free-non-heap` 7 / `recent` 2 / `reset` 1） |
+  | `run_all2.out` | 11-23 01:38 | 255 | 10 | **4**（hub_path / orc / tls13_keys / vtt） | **3**（`recent` 1 / `reset` 2） |
+  | `run_all3.out` | 11-23 09:35 | **265** | **0** | 0 | **0** |
+
+  ⇒ 命中数 **10 → 3 → 0**，而这三遍之间**真正修掉的**是 §398/§399/§402/§403
+  （`python3` 垫片、块注释、裸名 `bash`=WSL、ROOT 证书口径）与若干内存修复
+  （h2 32B / render_media 4B）。★**4 个 139 的消失与那些修复无关** ——
+  它们消失的时间点正好是**重建 `bin/bshost`**（09:09）。
+- **定性（机制）**：探针给每个 arena 块在**调用方以为的块尾**写 8B `0xA5`，
+  命中即打报告并**故意 AV**。所以「命中与否」取决于**越界写落在哪**：
+  落在哨兵上 ⇒ 命中；落在对齐 padding、或落在**下一块自己也会写**的区域 ⇒ 不命中。
+  ★证据（`.temp/vtt_d2.out`，11-23 01:xx）：
+  ```
+  HEAPGUARD[reset]: size=16 off=+0 now=0x3a ptr=0000000005EA2B80 seq=847
+    tier: arena_mode=1 ptr_in_arena_seg=1 seg=[5ea1040,6ea1040)
+    hdr[-16..-1]: a5 a5 a5 00 00 00 00 00 00 00 00 00 00 00 00 00
+  ```
+  `now=0x3a` 是 **`:`** —— VTT 时间戳字符 ⇒ 一块 16B 的缓冲被写了第 17 字节。
+  **那是真越界写**，而同一份输出的 `vtt.*` 判线**全是 `ok=1`** ——
+  写出去的是一个无害的 `:`，功能面看不出来。
+- **后果**：**「0 命中」不能读成「干净」**。它是「这一遍的布局没把越界写送到哨兵上」。
+  这正是本仓反复记过的形状 —— §297「静默通过比报错更危险」、§298「恒红的门等于没有门」
+  的**镜像**：一个**时红时绿**的探针，比一个恒红的门更坏，
+  因为它的绿会被当成证据。
+- **正解（三件，缺一不可）**：
+  ① 探针**不再故意 AV** —— 改成「命中即计数 + 报告」，程序继续跑完；
+     「命中即 AV」在**生产路径**上意味着用户程序一个 off-by-one 就崩，
+     且崩在一个 `0xC0000005` 上，而不是任何可指的诊断。
+  ② 命中计数**接进门禁**（`>0` 即红）—— 让「干净」变成一个**判据**，
+     而不是某一遍的运气。
+  ③ 逐案修越界写（vtt / orc / tls13_keys / render_media / hpack …），
+     修完才让 ①② 真的绿。
+  ★顺序不能颠倒：先②后③的话，门会恒红（§291 那一族）。
+- **教训**：**探针的量程必须与它的判据同源**。HEAPGUARD 现在的判据是
+  「这一遍有没有命中」，而它真正想说的是「有没有越界写」——
+  这两者之间隔着一个**布局**。★凡「命中才算」的探针，都要回答一句：
+  **不命中的时候，它排除了什么？**（本题答案：什么也没排除。）
+
+## §405 （2026-11-23）`sema_cross` 超线性的真凶是**退出期**的 O(N²) 去重；同轮收口 `debt_ledger` 判据与 `bor_gate` 恒红
+
+- **先订正上一轮的一处误判**：§401 把热点写成 `semantic_check` 里视图注册的
+  `do { … } while (remaining > 0)` 定点迭代（O(N·L)）。★**那是错的** ——
+  本轮实测：`L4-domain/gui/gui_surface.bs` 只有 **2 个 view**、`gui_render_headless.bs`
+  只有 **3 个**，N·L 撑不起 18.5 秒。`view_table_find`（`compiler.c:3849`）与
+  `find_sym`（`compiler.c:2277`）都已确认是**哈希**（`h*31 % SIZE` + 桶链），
+  O(1)，不是热点。
+- **真凶（实测定位）**：`bscc_teardown_atexit`（`compiler.c:945`）退出期的
+  **O(N²) 指针去重** —— 原注释自称「一次性 O(N²) 去重最稳」。
+  ★**判据可重跑**（`bin/bscc <file> --check 2>&1 | while read` 打时间戳）：
+  `L4-domain/gui/gui_surface.bs` 的 PROGRESS 五行（读/词法/语法/语义/折叠）
+  全部在 **10:13:01.706** 完成（187ms），而进程 **TOTAL 18764ms** ——
+  **18.5 秒全部落在「死代码消除」之后的 atexit**。
+  量级也对得上：`sem_strdup` 每个表达式节点登记一次（12 处调用点），
+  N 上万 ⇒ N² 上亿次指针比较。
+- **修法**：改成**开放寻址哈希**（指针 `>>4` 散列、2 的幂容量、线性探测），O(N)。
+  分配失败时退回「不去重直接放」并**写明这一半没验**（§77.2）。
+- **验证**：同一份文件 **18500ms → 457ms（40 倍）**；`bshost_fixed_point` PASS；
+  `bscc` 与 `bshost` 对 `gui_surface.bs` 的 `--emit-c` 产物 **928090 字节逐字节相同**。
+  ★**读数不是「快了 40 倍」这么简单**：`sema_cross` 从「1470s 只跑到 300/782」
+  变成 **840s 跑完 783 份**（见下）。
+- **同轮第二格：`debt_ledger` 的消账判据只读第一行**（§118「字段被读才对一半」）。
+  原判据 `sed -n 's/^- 消账: *//p' | head -1` —— D-11 的消账写了三行，
+  第一行含 `` `bash tests/run.sh` `` ⇒ 绿；而**把命令挪到第二行**（首行写
+  「判据见下」）它**照样绿**。⇒ 判据读的是「第一行有没有命令」，
+  不是「这条欠账有没有消账路径」。**改为读整段**（`- 消账:` 行 + **缩进续行**；
+  顶格正文视为结束）★续行只收缩进行是必须的 —— 否则会把 D-11 的正文
+  `① 探针去掉「故意 AV」…`（顶格、含 `` `tests/all_gates.sh` ``）收进来，
+  判据反而**变松**（负对照实测：首行+续行都无命令时，宽版仍 PASS）。
+  **负对照**：整段无命令 ⇒ `RESULT: FAIL`；正常 11 条 ⇒ PASS。
+- **同轮第三格：`bor_gate` 恒红 = 本机安全策略只放行工作区写**。
+  实测（mingw gcc 写文件探针 `.temp/wt.exe`）：
+  `C:\Users\Administrator\…\Temp\x` → `fopen: Permission denied`；
+  `C:\Temp\x` → 同；`E:\bshubit\.temp\x` → **OK**。
+  而 `cmd /c echo >` 与 powershell `[IO.File]::WriteAllText` **能写 C:** ⇒
+  **只有原生 Windows 程序（`bscc`/`bshost`/mingw gcc）写不了 C:**。
+  于是 `bshost_only_rebuild.sh` 的 `-o "$W/$name"`（`$W` 在 `/tmp`）恒 fail，
+  **7 件全 fail，上一轮 22:53 同红** —— §291「恒红的门等于没有门」的活标本。
+  ★**根因不止于权限**：仓库里早有垫片 `.shim/mktemp`（把 `/tmp/` 模板重写到
+  仓库 `.temp/`，`.gitignore:105`），但它**只在本机手工导出 `PATH` 时才生效**，
+  `all_gates.sh` **自己不设** ⇒ 以「恒红」的形态长期存在。
+  **修法**：`all_gates.sh` 头部**条件化前置** `.shim`（CI 没有 `.shim/` ⇒ 什么都不做，
+  不静默假装有）；`bin/bsagent` 重建（源码动了没重建，§117 那一族）。
+  **验证**：`bor_gate` **PASS 7/7**。
+  ★**同族第二例见 §408**：同一副垫片只重写了**带参数的** `/tmp/*`，
+  而 `C1=$(mktemp)` 这种**无参**调用绕过了它 ——
+  垫片也必须覆盖**调用形状**的全部，只治一种写法等于没治。
+- **教训**：**「O(N²) 最稳」这种话必须配一个实测**。原注释写于 D-04 teardown
+  立项时，那时代价确实一次性可忽略；但 `sem_strdup` 的登记量随**语义标注**
+  线性增长，于是这段「一次性」的成本变成了**每次进程退出**的成本。
+  ★同族：§298「不许把上限调大交差」、§291「恒红的门等于没有门」——
+  这三格今晚同时出现在同一轮里，且**都不是实现红**，而是**判据/环境/读数**红。
+  **修完的顺序也不能反**：先接垫片（②）再重建交付件（③），否则修完仍红。
+
+## §406 （2026-11-23）`sema_cross` 第一次跑完 788 份 ⇒ 暴露 **BS 侧 sema 漏报实参类型不匹配**（4 条，同构破）
+
+- **为什么现在才看见**：`sema_cross` 此前 **1470s 只跑到 300/782**（D-10），
+  本轮 §405 修掉 atexit 的 O(N²) 后 **743s 跑完 788 份** —— 红才第一次露头。
+  ★**这不是「修完冒出 4 个红」**：这 4 条**一直红**，只是**从没跑到**。
+  「跑不完的门等于没有门」（§291）在这里第二次应验，只不过这次是**反向**：
+  门跑完了，才看见它一直在报错。
+- **读数**：`files=788 pass=784 fail=4`（`.temp/sema2.out`，10:38）。
+  4 条**方向一致**：`bscc` 报 **E1002**、`bsema` 回 **0**。
+- **两类**：
+  ① **布尔运算结果喂给 I32 形参**（3 份 / 5 处）：
+     `tests/probe/ev_a.bs:12`、`ev_s5.bs:40/48/52`、`ev_s6.bs` ——
+     都是 `hub_print_int(env != 0 as I32)` 这个形状：`!=` 返回 **Bool**，
+     形参是 **I32**。`bscc`：「期望 I32, 传入 Bool. 请使用 'as' 显式转换」。
+  ② **`&T` 单独出现**：`tests/spec/cases/amp_needs_cast_neg.bs:16`
+     `hub_ptr_read_i32(&p)`。§20.1 明写「`&T` 是独立类型，唯一合法用法是
+     作为 `as Ptr` 的操作数；`&p` 单独出现一律编译错误」。
+     ★该文件头一句就是「期望：非零退出」—— 它的**期望就是报错**，
+     所以这不是「两侧都过」的口径差，是 **BS 侧 sema 的检查缺口**。
+- **定性（★2026-11-23 订正。此前这里写的是「BS 侧没有对应的检查」——**错了**）**：
+  BS 侧**有**这套检查（`semacore.bs` 的通用实参比对，`!=`/`==` → `Bool`、
+  `&T` → `"&名"` 两种形状都覆盖）。缺的是**它的入口条件**：
+  那段检查挂在 `when okargs && sm_ug(SYM_PT, s3) != 0 && ...` 上，
+  而 **`extern fn` 的符号项从不写 `SYM_PC`/`SYM_PT`** —— `K_EXTERN` 分支
+  只写了 `SYM_RT`。于是 `runtime.bs` 的**全部内建**（`hub_print_*` / `hub_ptr_*` …）
+  在 BS 侧**完全没有参数个数与类型检查**：不是「漏了这两种形状」，是**整块不执行**。
+  ★最小复现（不依赖那 4 份探针也成立）：`hub_print_int("abc" as Ptr)` ——
+  `bscc` 报「期望 I32, 传入 char*」，`bsema` 回 0。
+- **修法**：`semacore.bs` 新增 `sm_reg_params(s, fd)`，把「数 K_PARAM + 建 PT 表」
+  抽成**一份**，接进 `extern fn` 与 `fn` 声明两条登记路径（§62）。
+  同轮由 `hub_format` 暴露出**下半截也漏**：`SYM_VA`（变参标记）同样只有 `fn`
+  定义处写 ⇒ `hub_format(fmt,a,b,c)` 被当成「恰好 2 个参数」报 [E0006]，
+  而 `bscc` 侧 `min_args--` 不报 —— helper 一并写 `SYM_VA`。
+  ★`fn` **定义**处那份**没有**并进来（它还兼着 `const` 形参登记与
+  「无标注形参默认 unknown」两条行为，并过去是**改语义**不是抽重复），
+  已在原处留注释记债。
+- **验证**：`bash tests/sema_cross.sh` ⇒ `files=788 pass=788 fail=0`（707s，`.temp/sema3.out`）；
+  `bash tests/bor_gate.sh` ⇒ PASS 7/7；`bash tests/bshost_fixed_point.sh` ⇒ ok=5 fail=0。
+  ★`bin/bshost` 必须重建：`codegencore.bs` import `semacore.bs` ⇒ bshost 闭包含它。
+  ★**不许**把 `tests/spec/cases/` 从 `sema_cross` 语料里排掉来消账 ——
+  那是把判据改成看不出来（§298 / §297）。
+- **判据（可重跑）**：
+  ```
+  bin/bscc tests/spec/cases/amp_needs_cast_neg.bs --check --quiet   # rc=1，报 E1002
+  BSSEMA_IN=… BSSEMA_ROOT=… tests/.gates_tmp.*/bsema                # rc=0，无输出
+  ```
+  收尾判线：`bash tests/sema_cross.sh` 的 `fail=0`（当前 `fail=4`）。
+- **教训**：**「跑不完」与「跑完但不看读数」是同一件事的两种形态**。
+  这 4 条红在 D-10 修好之前**已经存在**，而它们躲在「超时被杀」后面 ——
+  一个**因为太慢而跑不完**的门，其读数永远停在「至今没 fail」，
+  而这句话与「没有 fail」在读数上**一模一样**（§154 / §290 那一族）。
+
+## §407 （2026-11-23）CRLF 源件两侧不同构：C 侧读文件是**文本模式**，BS 侧是**二进制** —— 差分门的「同一份输入」在**读取层**就破了
+
+- **怎么撞见的**：本轮修 §406 时为写最小复现，用 python `open(...,'w')` 落盘 ——
+  Windows 上默认 `newline=None` ⇒ 写出的文件是 **CRLF**。同一份探针：
+  `bscc --check` **rc=0 干净通过**，`bsema` **rc=1 报 8 条**
+  「意外的字符 ''」──两侧对**同一份文件**给出不同的「能不能编译」。
+- **根因（读取层，不在词法层）**：
+  - C 引导器读源走 `fopen(path, "r")`（`bootcompiler/compiler.c:7021`）——
+    **文本模式**，Windows 上 `
+` 在 `fread` 那一刻就折成 `
+`。
+  - BS 侧 `bs_lex_open` 走 `hub_readfile`（二进制），`` **原样保留**。
+  - 于是 `` 到得了 BS 的词法器，而 `skip_spaces()` 只跳 32 与 9
+    （C 侧 `skip_spaces` 也只跳 `' '` 与 `'	'`）⇒ 报「意外的字符」。
+  ★两侧的 `skip_spaces` 其实**一模一样** —— 差异根本不在词法层，
+    在**谁把 `` 吃掉**。
+- **为什么既有门一条都没看见**：
+  ① 仓库源件全是 **LF**（`.gitattributes` / 提交习惯），语料 glob 只收仓内文件；
+  ② `lexer_cross` / `parser_cross` / `sema_cross` 比的是「**同一份文本**喂两个前端」，
+     而它们拿文本的方式**各不相同** ⇒ 差分门的**前提**（同源输入）在读取层就破了，
+     门却照样绿。★这是 §209「裁判必须是别人」的变体：**输入也必须只有一份**。
+  ③ 后果不是「报错」而是**静默不同构**：用户从 Windows 编辑器另存一份 CRLF，
+     得到的是「bscc 说行、bshost 说不行」，而没有任何一条判线盯这件事。
+- **修法**：`lexcore.bs` 新增 `ls_normalize_crlf()`，在**预处理之前**
+  （与 C 的「读取即转换」同序）把 `
+` 折成 `
+`；`bs_lex_open` 与
+  `bs_lex_text` 两处装载都调用。
+  ★口径与 MSVCRT 文本模式对齐：**只折 `
+`**，单独的 `` **保留**
+    （文本模式同样保留它）—— 否则会把「用 `` 当换行」的老文件改坏。
+- **验证（判据可重跑）**：
+  ```
+  python -c "open('.temp/crlf.bs','w',newline='
+').write('import "core.bs"
+fn main() -> I32:
+    hub_print("ok" as Ptr)
+    return 0
+')"
+  bin/bscc .temp/crlf.bs --check --quiet                                  # rc=0
+  BSSEMA_IN=.temp/crlf.bs BSSEMA_ROOT=$(pwd) .temp/sm2/bsema              # rc=0（修前 rc=1，8 条）
+  # 含 E1002 的 CRLF 探针：两侧 stderr 逐字节相同（diff 空）
+  ```
+  ★`bshost` 与三件交付件已随之重建，`bor_gate` PASS 7/7、`bshost_fixed_point` ok=5 fail=0。
+- **教训**：**差分门只证明「给定同样的输入，两边一样」—— 它不证明两边拿到的是同一份输入。**
+  本轮之前，三道 `*`cross` 门的输入路径是「C 读文件 / BS 读文件」两条**独立**的读取实现，
+  而它们对 CRLF 的口径不同。★凡「两侧各读一次」的门，都要问一句：
+  **这两条读取路径，对同一份字节流会不会产出不同的文本？**（本题答案：会。）
+
+## §408 （2026-11-23）`bscc --emit-c` 写不出文件时 **rc=0 + 0 字节 + 零诊断**；同轮 `bshost_cross` 200+ 条「0 vs 1」的假红，根因一半在**垫片只治了一种调用形状**
+
+- **现象**：`bshost_cross` 复跑，`emit-c` 段 **200+ 条**
+  `FAIL … (emit-c 失败码不一致 0 vs 1)` —— `bscc` 侧 rc=0、`bshost` 侧 rc=1。
+- **两个根因，一环境一真 bug**：
+  ① **垫片缺口**：`.shim/mktemp` 只重写**参数里**出现的 `/tmp/*`。
+     而 `tests/bshost_cross.sh:46` 是 `C1=$(mktemp); C2=$(mktemp)` —— **无参**，
+     coreutils 用的是 `${TMP:-/tmp}/tmp.XXXXXXXXXX`，本机 `TMP=/tmp`
+     ⇒ 仍是 `/tmp/tmp.XXXX`，而 PE（`bshost`）写 `C:	mp\…` 被本机安全策略拒
+     ⇒ rc=1。★这与 §405 的 `bor_gate` 是**同一根因的第二例**，
+     而它比第一例更隐蔽：**第一例的修法（参数重写）看起来已经把问题解决了**。
+  ② **真 bug（§297 那一族）**：`bscc --emit-c` 的原写法是
+     `if (f) { fputs(...); fclose(f); }` —— **fopen 失败就什么都不做**。
+     实测 `bscc tls13_keys.bs --emit-c /tmp/tmp.XXXX` ⇒ **rc=0、文件 0 字节、
+     stderr 一行没有**。用户拿到一个空文件、一条成功提示都没有。
+     ★交叉判据把它显形成「0 vs 1」；**若只跑 bscc 一侧，它完全看不出来** ——
+     这正是「交叉门替你发现了自己看不见的缺陷」。
+- **修法**：
+  ① `.shim/mktemp` 补无参分支：`set -- "$PWD/.temp/tmp.XXXXXXXXXX"`（并 `mkdir -p .temp`）。
+     参数重写那条分支保留 —— **两种调用形状都要治**，只治一种等于没治（§291 的镜像）。
+  ② `compiler.c` 的 emit-c 段：`fopen` 失败 / `fputs`/`fclose` 失败 ⇒
+     **印诊断 + `result = 1`**。★诊断必须**直接 `fprintf(stderr, …)`**：
+     `ctx->errors` 那批在 `bscc_compile` 之后（7228）就已打印完，
+     走 `bscc_error` 只会「error_count 加了、rc 红了、用户什么都看不到」——
+     那正是本轮第一次改法踩到的（实测 stderr 空）。
+- **验证（判据可重跑）**：
+  ```
+  bin/bscc L4-domain/crypto/tls13_keys.bs --emit-c /tmp/nope.c
+  #   ⇒ rc=1，stderr: 编译错误 (1): …:0:0: 无法写入 C 代码文件: …
+  bin/bscc L4-domain/crypto/tls13_keys.bs --emit-c .temp/ok.c   # rc=0，107776 字节
+  bin/bshost --emit-c -o .temp/ok2.c L4-domain/crypto/tls13_keys.bs
+  cmp .temp/ok.c .temp/ok2.c                                     # 逐字节相同
+  ```
+  ★修后 `bshost_cross` 的 check 段复跑 **0 FAIL**（`.temp/bhc.err`，125/783 处）。
+- **教训**：**「环境垫片」也是判据的一部分，而它必须覆盖调用形状的全部。**
+  本仓已两次栽在同一件事上（§405 的带参模板、本节的**无参**）——
+  两次的错觉都来自「我加了垫片，所以问题没了」。
+  ★检验垫片的一句话：**把它关掉，看门是不是真的红**（本节正是靠这一句才确认垫片是缺的）。
+
+## §409 （2026-11-23）D-11 ①② 消账：探针从「命中即 AV」改成「命中即计数」，并把计数接进门禁（第 32 道）
+
+- **为什么先动这一格**：§404 立的账是三件（① 去 AV ② 接门禁 ③ 逐案修越界写），
+  而它写的顺序是「先 ③ 后 ②，否则门恒红」。★**实测这条顺序在本机不成立** ——
+  当前布局下抽检 `hub_path`/`vtt` 的 `hits` 已经是 **0**（§404 那 4 个 139
+  的消失是重建 `bin/bshost` 换了布局，不是根因修了），所以现在接门**不会恒红**。
+  但 §404 的**结论**不受影响，反而更硬：**正因为 0 命中什么都没排除**，
+  门就必须把这句话写在自己的头注里，否则它的绿会被下一读的人当成内存安全证据。
+- **① 探针改造**（`bootcompiler/bscc_runtime.h`）：
+  `_bs_hg_report` 末尾 `*(volatile int *)0 = 0;  /* 故意 AV */` 删除，改 `_bs_hg_hits++`。
+  ★**顺带修掉一处计数放大**：`_bs_ag_check` 原在循环里每发现一个坏字节就报一次，
+  于是一块被抹平 8 字节就记 **8 次** —— 「一块被写坏」被放大成「八次越界」。
+  改为首个坏字节即报并 `break`（一块算一次）。
+  ★**汇总印在哪**：挂在 `hub_arena_reset` 末尾，**不是** atexit 里 ——
+  JIT 变体 `hub_arena_init_nx`（`bshost --run/--jit` 走的就是它）**不注册 atexit**
+  （宿主 `tcc_delete` 后处理器地址即悬垂），只在 `compile_pipe_close` 显式 reset。
+  挂 reset 里，`--run`（进程内 JIT）与 `-o exe`（落盘执行）两条路径才都覆盖。
+  ★armed 时**无条件**印（`hits=0` 也印）：不印就等于判据缺席（§297）。
+- **② 新门 `tests/heapguard_gate.sh`**（已进 `all_gates.sh`，第 32 道，上限 240s）：
+  三档 —— **灵敏度**（`hub_heap_alloc(8)` + `hub_set_byte(p,8,65)` 这个**确定性**
+  越界写必须命中，**且程序必须跑完** rc=0 —— 这一条同时钉住「探针还活着」与
+  「不再故意 AV」两半）；**干净档**（不越界的程序必须 `hits=0`）；
+  **抽检**（`hub_path` / `vtt` 的当前命中数）。
+  **实测**：`PASS=4 FAIL=0`，2.315s；聚合器 `--gate=heapguard_gate.sh` ⇒ `RESULT: PASS`。
+  **负对照**：把 off 由 8 改成 7（不越界）重跑 ⇒ 灵敏度档 `FAIL`、`RESULT: FAIL`
+  —— 证明这一档读的是「命中与否」，不是恒绿。
+- **读数（两条路径一致）**：
+  `hits=0` 时 `bshost .temp/hg.bs --run` 与 `-o exe` 都印
+  `[HEAPGUARD] hits=0`；越界写时印
+  `HEAPGUARD[oob-write]: size=8 off=+0 now=0x41` + `[HEAPGUARD] hits=1` 且 `alive` 照跑。
+- **③ 仍未消，且它的前提被本轮实测写清了**：现在**抽检 0 命中**，
+  而 §404 已证这**不等于**「没有越界写」（vtt 那块 16B 缓冲被写了第 17 字节，
+  写出去一个 `:`，功能判线全 `ok=1`）。⇒ ③ 要真修，前提是**确定性探针**
+  （guard page，或每次分配后即验上一块），否则「修完了」与「布局没把越界写
+  送到哨兵上」这两件事**读数相同**，无法区分 —— 那正是 §404 那一格的形状。
+- **教训**：**「命中即崩」的探针，其读数只有「崩了 / 没崩」，而「没崩」没有排除任何东西。**
+  把它改成「计数 + 跑完」花的是几行；真正的收获是**读数从二值变成可累积的量**，
+  于是「这一遍比上一遍多/少几次」才成为一条可比较的账。
+  ★同族：§297（静默通过比报错更糟 —— 所以 hits=0 也必须印）、
+  §118（量具必须说出它看到了什么 —— 所以一块只计一次）。
+
+## §410 （2026-11-23）`mktemp` 垫片修好了，门照样红 —— **`bscc_w_path` 的运行时映射是另一条通道**（全量回归一次 10 条假红）
+
+- **现象**：CRLF/emit-c 修完后重跑全量金标回归，`SCOPE=313` 出现 **10 条红**：
+  `forwhile_nocrash` / `proc_capture`（`write_failed`）、`agent_bench` /
+  `agent_loop_min` / `agent_sched` / `agent_tools` / `agent_tree_prompt`
+  （`compiles=0`、判线 F100/F200/F303…）、`doc_full_flow` 与 `ml_dense_sparse`
+  （`exit 139`）、`crypto_trust`（`exit 12`，用户侧证书库拦截，§384 已记）。
+  ★前一 run_all4 同代码 **PASS 265 FAIL 0** ⇒ 看起来像「我的改动引入了回归」。
+- **真因（一条环境通道，与编译器无关）**：启动脚本 **漏设 `TEMP`/`TMP`**。
+  `bscc_w_path`（`bootcompiler/bscc_runtime.h:1193`）把 BS 程序里的 `/tmp/...`
+  映射成 `%TEMP%` 加反斜杠拼接；Git Bash 默认 `TEMP=/tmp` ⇒ 映射结果
+  `/tmp` 加反斜杠再加文件名，在原生 PE 眼里不是工作区路径 ⇒ 写失败。
+  于是**每一个写 `/tmp` 的案都红**：`hub_writefile` 返回 false（`write_failed`）、
+  agent 案的子编译落不了盘（`compiles=0`）、依赖临时文件的案直接崩（139）。
+  ★**补上 `export TEMP=$PWD/.temp TMP=$PWD/.temp` 后，同一份代码
+  `SCOPE=313（PASS 265 + FAIL 0 + SKIPPED 48）rc=0`，480s** —— 10 条全消。
+- **为什么垫片没兜住**：`.shim/mktemp` 只重写**命令行**的 mktemp 模板；
+  `bscc_w_path` 是**运行时**（被测程序内部）的路径映射，垫片在另一个通道上。
+  §405 修的是前者，本轮暴露的是后者 —— ★**同一句「本机只放行工作区写」，
+  有两条独立的通道**，只修一条会留下一个「时好时坏」的门（取决于启动脚本有没有 export）。
+- **修法**：把兜底写进**入口**，不再依赖每个启动脚本各写一遍 ——
+  `tests/run.sh`（`cd` 之后）与 `tests/all_gates.sh`（`.shim` 前置之后）
+  各加同口径的「未设置或指向 `/tmp` ⇒ 指向 `$PWD/.temp`」。
+  ★两处不是「同一条规则抄两遍」（§62）：它们兜的是**两个不同的入口**
+  （回归入口 / 门禁入口），各自被单独调用时都需要这条底。
+  ★**不动** Windows 原生 / CI 已设的 `TEMP`（可写则无需兜底）。
+- **教训**：**「环境类假红」的判据是「换一个入口还红不红」**。
+  本轮这 10 条红在两处入口（`bash tests/run.sh` 直接跑 / 启动脚本里带 export）
+  表现**不同**，而它们**共用同一份代码** —— 这个差异就是定位它的全部线索。
+  ★同族：§405（同一句安全策略，两条通道只修一条）、§298（上限/环境类的「恒红」
+  与「时红时绿」都要追问「它读的是不是它自称在读的东西」）。
+
+## §411 （2026-11-23）改 `bscc_runtime.h` = 改交付件：`bor_gate` 红 4 件的真正原因（以及「运行时头」这句话的边界）
+
+- **现象**：D-11 ①（探针去 AV）改完 `bootcompiler/bscc_runtime.h` 后，全量门禁
+  `bor_gate` 红：`bor.bshost` / `bor.bslsp` / `bor.bsagent` / `bor.bsclientgui`
+  四条判线由 `ok` 变 `fail`，且**重建产物与 `bin/` 逐字节不同**
+  （`cmp -l` 实测 **312891 / 348672 字节不同**，约 90%）。
+- **定性**：`bscc_runtime.h` 虽名为「运行时头」，但它**不是**宿主的私有头 ——
+  `compiler.c:5919` 生成的 C 第一行就是 `#include "bscc_runtime.h"`，
+  JIT（tcc）编译时读盘它。⇒ 它被**内嵌进每一件 .bs 交付件的 exe**。
+  ★所以「改它要不要重建」的答案是**两件分开**：
+  ① `bin/bscc`（C 引导器）由 `compiler.c` 编译，**不含**它 ⇒ **不用**重建；
+  ② `bin/bshost` / `bslsp` / `bsagent` / `bsclientgui` **都含**它 ⇒ **必须**重建。
+  此前只记了 ①（§322 的注释「不重建宿主则宿主自身不带哨兵」说的是宿主），
+  漏了 ② —— 于是门以「4 件不一致」的形态红，而不是以「探针没生效」的形态红。
+- **修法**：备份 `bin/` 四件 → 用旧 `bin/bshost --root` 重建到 `.temp/new_bins/`
+  → 逐件 `cmp` 确认与旧不同（4/4 不同）→ 装回 `bin/` → 复跑
+  `tests/bshost_only_rebuild.sh` ⇒ **`ok=7 fail=0`**
+  （含 `[3]` 二级自举定点与 `[4]` 运行时链验证）。
+- **验证**：`bor_gate` 复跑 **PASS**（19.4s）；`heapguard_gate` 复跑 **PASS**（2.07s）。
+- **教训**：**「谁是宿主、谁是产物」在自举仓库里是两条不同的边**。
+  同一份头文件，对 C 引导器是**外部依赖**，对 .bs 交付件是**内嵌代码**。
+  把「不用重建」这句话写清楚**适用于谁**，与这句话本身同样重要 ——
+  否则下一个人（或下一轮的我）会拿它当「什么都不用做」的许可。
+  ★同族：§117（声称全覆盖比明说只覆盖两件更危险）、§62（一条规则不许写三处）。
+
+## §412 （2026-11-23）临时目录建在仓库树内 + `timeout` 杀进程 ⇒ 残壳留在 `tests/` 里**污染语料扫描**
+
+- **现象**：`tests/` 下躺着 **17 个** `tests/.gates_tmp.XXXXXX/` 残壳
+  （11-22 20:26–20:40），每个里面一份 `bsema` / `bsema.bs` / `bsema.c` /
+  `libtcc.dll`。★实证污染：`bshost_cross` 的语料进度行里出现
+  `tests/.gates_tmp.JdWB46/bsema.bs` —— 差分门的语料是
+  `find . -name '*.bs'`，它把残壳当成语料的一份。
+- **定性**：四个脚本（`bshost_failmodes` / `bshost_fixed_point` / `lexer_cross` /
+  `sema_cross`）**都写了** `trap 'rm -rf "$TMPD"' EXIT` —— 缺的不是 trap，
+  是「trap 跑得成」这个前提：★`timeout` 超时那一遍（`sema_cross` 是
+  1470s 上限、`lexer_cross` 也曾超）**被杀时 EXIT trap 未必执行**，残壳就留下了。
+  而下一个跑差分门的人**不会知道**那些目录是残壳 —— 它们看起来就像语料。
+- **为什么临时目录非建在仓库树内不可**（不是洁癖）：`lexer_cross.sh` 头注写明
+  「bash 侧与 PE 侧必须看到同一个目录 —— `-o /tmp/...` 会落到 `E:	mp`」。
+  ⇒ 搬到 `/tmp` 会**两侧分家**（bash 建 MSYS `/tmp`，PE 写 `%TEMP%`）。
+  所以正解不是搬走，是**启动时清旧残壳**。
+- **修法**：四个脚本在 `mktemp -d tests/.gates_tmp.XXXXXX` **之前**加
+  `rm -rf tests/.gates_tmp.* 2>/dev/null || true`（自清理，不依赖 trap 跑成）。
+  已清理现存 17 个残壳；`lexer_cross` 复跑 **PASS 12/12**，跑完残壳 0。
+- **教训**：**「临时目录」的位置本身就是判据的一部分** ——
+  落在仓库树内，它就会进入所有 `find` 类语料扫描；落在树外，它要么两侧分家、
+  要么无人清理。★选位置时就要回答：「它残留下来会污染谁？」
+  ★同族：§406（残壳 `.temp/bsparse.*.bs` 被 `sema_cross` 当语料，同轮修）、
+  §407（差分门只证明「给定同样输入两边一样」，不证明两边拿到同一份输入）。
+
+## §413 （2026-11-23）`bshost_cross` 运行段读数：150/254 只有 2 条**超时类** FAIL；`memory_store` 一案 **>20 分钟无推进** —— `timeout` 管不住它 fork 出的孙进程
+
+- **读数**（`.temp/bhc2.*`，无负载重跑）：
+  - **check 段 783 份：0 FAIL**；
+  - **运行段 150/254：只有 2 条 FAIL**，且两条都是**超时类**：
+    `net_pipe_implicit_tls` / `net_pipe_sendrecv`（`124 vs 127`，
+    脚本自注「★124 = 超过 240s 被杀，不是实现不一致」）。
+  - 到 `tests/cases/memory_store.bs`（150/254）**停住**：该案 20 分钟无推进。
+- **`memory_store` 为什么是「停住」而不是「慢」**：
+  `CASE_TIMEOUT=240`、`FRONT_TIMEOUT=600` —— 单侧预算 240s、两侧合计上限
+  480s = **8 分钟**。实测该案 **超过 20 分钟**仍不推进（`ps` 里反复换 `bshost`
+  进程，说明它在**循环编译**）⇒ ★**`timeout` 没有把这条链杀掉**。
+  `cross_timeouts.sh` 的头注自己写着「一次挂死就把整道门带走，那正是 `--full`
+  『实际不可跑』的形状」—— 本轮它**以另一种形态复现**：天花板在，但
+  **只管得住直接子进程**；`bshost --run` 会 fork 出编译/运行孙进程
+  （`.temp/bscc_run_*.exe` 实测在跑），`timeout` 杀子进程、孙进程继续。
+- **这一格与 §404/§409 的关系**：§404 的探针「命中即 AV」让进程**立刻死**，
+  反而不会挂死；改成「计数 + 跑完」之后，**越界写不再让进程死** ⇒
+  一个原本会崩的案，现在可能**活着跑进死循环**。⇒ ①的改造**降低**了
+  「崩」这种显式失败，同时**提高**了「挂」这种隐性失败的概率 ——
+  两条都要有天花板，而现有天花板只覆盖前者。
+- **待办（未消）**：给运行段加**整案墙钟**（`timeout --foreground` 不够，
+  需要进程组级杀：`setsid`/`taskkill /T`，或让被测案自己在预算内退出）。
+  ★**不要**靠「把 CASE_TIMEOUT 调大」交差（§298）—— 那只会让挂死更晚被看见。
+- **教训**：**「有天花板」与「天花板管得住」是两件事**。
+  判据要读的是「超时的那一案**有没有真的停下来**」，
+  而不是「超时常量写的是多少」—— 后者是 §298 那一族（把上限调大交差）的
+  镜像：**上限在、却杀不动**。

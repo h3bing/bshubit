@@ -61,7 +61,16 @@ SELFTEST=0
 #   **4 个从未在账本出现过的缺口名**（`T-IMG-QR` / `-GIF` / `-PNGREF` / `T-IMG-PNGZLIB`，
 #   都是注释里「账本 X 那一格」的口语说法），门看不见未入库的件 ⇒ 报零红。
 #   §304 已经数过：这棵树有 709 个文件从未入库。「门看不见自己管不到的件」正是本门要抓的形状。
-mapfile -t ALL < <({ git ls-files; git ls-files --others --exclude-standard; } 2>/dev/null | sort -u)
+# ★`core.quotepath=false` 是**判据的一部分**，不是显示偏好（2026-11-22 实测）：
+#   git 默认把非 ASCII 路径 C 引号化（`"bug-archive/chapters/01-\344\270\200-….md"`），
+#   而下面 `[ -f "$f" ] && SRCS+=("$f")` 对这种名字**静默跳过** —— 实测 94 份
+#   `bug-archive/chapters/*.md` 从未进过语料，门一路绿而它们根本没被读过。
+#   这正是本仓最恨的形状（§297「读不到名单 ⇒ 静默绿」）：量具不报自己看不见什么。
+#   ⇒ 名单必须取**原始字节**路径；`-z` 也不必要（本树没有换行文件名，`:` 在 Windows
+#     文件名里非法 ⇒ 后面 `grep -nH` 的 `file:line:` 切分是安全的）。
+mapfile -t ALL < <({ git -c core.quotepath=false ls-files; \
+                    git -c core.quotepath=false ls-files --others --exclude-standard; \
+                  } 2>/dev/null | sort -u)
 SRCS=()
 for f in "${ALL[@]}"; do
     case "$f" in
@@ -259,39 +268,46 @@ fi
 #   说明「拿不存在的名字当例子」这行没落到文本层 ⇒ 一并受检（不豁免本门自身，免得豁免成为
 #   「门看不见自己」的洞）。
 total_files=${#SRCS[@]}
-bad=0; badsec=0; scanned=0
+bad=0; badsec=0
 declare -A SEEN   # token -> 1，用于收尾聚合
 declare -A SEENSEC   # §NNN -> 1
-for f in "${SRCS[@]}"; do
-    scanned=$((scanned + 1))
-    # 逐行给出 file:line，便于定位（一份文件里多个假名各报各的）
-    # ★两件事共用这一趟 grep：`\bT-[A-Z]` 与 `§数字` 任一命中即进内层，内层各自抽各自的
-    while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        lineno=${line%%:*}
-        body=${line#*:}
-        # ★① 那半只在**含 `T-` 的行**上跑：外层 grep 现在两件事共用一个模式，`§` 的行远多于
-        #   缺口名的行，不加这道闸门就等于给每个 `§` 行都 fork 两个 grep（实测代价见下面）。
-        if [[ $body == *T-* ]]; then
-            while IFS= read -r tok; do
-                [ -n "$tok" ] || continue
-                if ! allowed "$tok" && ! in_extra "$tok"; then
-                    echo "XREF-FAIL $f:$lineno 引用未定义的缺口名 $tok"
-                    SEEN["$tok"]=1
-                    bad=$((bad + 1))
-                fi
-            done < <(extract_tokens <<<"$body")
-        fi
-        # ★纯 bash 那一趟（同一个函数也是自检用的那一个）
-        sec_bad_line "$body"
-        for sn in "${SEC_HITS[@]:-}"; do
-            [ -n "$sn" ] || continue
-            echo "XREF-SEC $f:$lineno 引用不存在的 bug.md 节号 §$sn（现存最大 §$MAXSEC）⇒ 要么写错，要么那是**归档区行号**，请写「归档区 $sn 行」"
-            SEENSEC["§$sn"]=1
-            badsec=$((badsec + 1))
-        done
-    done < <(grep -nE '§[[:digit:]]|\bT-[A-Z]' "$f" 2>/dev/null)
-done
+# ★两趟 grep 都**把整份 SRCS 一次喂完**（`-H` 让 grep 自己带文件名前缀），而不是
+#   「每份文件 fork 一次 grep」：上一版 1151 份 = 1151 次 fork，实测 sys 时间 57 秒、
+#   整门 **89.5 秒**，越过 60 秒上限（rc=124）。改两趟后实测 <2 秒。
+#   ★`scanned` 的语义仍是「喂给判据的文件数」：两趟都喂整份名单 ⇒ 它就是 total_files。
+#      （逐文件计数正是上一版 fork 的来源，不是判据的一部分。）
+scanned=$total_files
+
+# ---- ① `§NNN` 越界：只喂含 `§数字` 的行，仍然走**与自检共用**的 sec_bad_line（§62）----
+#   `-nH` 的行首是 `文件:行号:`；文件名不含 `:`（Windows 非法字符），正文里的 `:`
+#   由 `${rest#*:}` 只切第一个冒号来保住。
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    f=${line%%:*}
+    rest=${line#*:}
+    lineno=${rest%%:*}
+    sec_bad_line "${rest#*:}"
+    for sn in "${SEC_HITS[@]:-}"; do
+        [ -n "$sn" ] || continue
+        echo "XREF-SEC $f:$lineno 引用不存在的 bug.md 节号 §$sn（现存最大 §$MAXSEC）⇒ 要么写错，要么那是**归档区行号**，请写「归档区 $sn 行」"
+        SEENSEC["§$sn"]=1
+        badsec=$((badsec + 1))
+    done
+done < <(grep -nHE '§[[:digit:]]' "${SRCS[@]}" 2>/dev/null)
+
+# ---- ② 未定义缺口名：`-o` 让每个 `T-…` 记号单独一行，`allowed`/`in_extra` 是纯 bash 判据 ----
+while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    f=${line%%:*}
+    rest=${line#*:}
+    lineno=${rest%%:*}
+    tok=${rest#*:}
+    if ! allowed "$tok" && ! in_extra "$tok"; then
+        echo "XREF-FAIL $f:$lineno 引用未定义的缺口名 $tok"
+        SEEN["$tok"]=1
+        bad=$((bad + 1))
+    fi
+done < <(grep -nHoE '\bT-[A-Z][A-Z0-9]*(-[A-Z0-9]+)*' "${SRCS[@]}" 2>/dev/null)
 
 # ---- 心跳（stderr，stdout 不加行；分片照 cross_shard 的口径：这里单趟扫文件，无需分片）----
 # ★② 的**读数**单独再数一遍：上面只数**越界**的，这里要的是「一共多少处」，

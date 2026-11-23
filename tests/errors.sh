@@ -26,4 +26,13 @@ done
 echo "============================="
 echo "PASS=$PASS FAIL=$FAIL"
 if [ ${#FAILED[@]} -gt 0 ]; then printf 'FAILED: %s\n' "${FAILED[@]}"; fi
-exit $((FAIL>0))
+# ★判决行（§297）：本道此前**只印 PASS=/FAIL= 就 exit** —— 聚合器 `all_gates.sh`
+#   的绿要四半一起点头（rc==0 ∧ ≥1 个 RESULT: PASS ∧ 0 个 FAIL ∧ 0 个 SKIP），
+#   少了这一行，一道 24/24 全绿的门会被读成「一句不说的门 = 没印判决 = 不过」。
+#   2026-11-22 接线时补上。
+if [ "$FAIL" -eq 0 ] && [ "$PASS" -gt 0 ]; then
+  echo "RESULT: PASS"
+  exit 0
+fi
+echo "RESULT: FAIL"
+exit 1

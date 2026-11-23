@@ -13,10 +13,16 @@ if [ ! -x bin/bshost ]; then
     exit 1
 fi
 
+# ★脚手架/草稿目录一并排除（2026-11-22）：`tmp/`（1115 份，含一份完整的旧检出
+#   `tmp/head_wt/`）、`.temp/`（门禁自己的 mktemp 落点）、`out/`。同一句 glob 在
+#   sema_cross / codegen_cross 也各有一份；它们占掉全语料 57%，把差分门抬到超时被杀。
 FILES=$(find . -name '*.bs' \
     -not -path './bootcompiler/*' \
     -not -path './tests/fixtures/*' \
-    -not -path './.git/*' | sed 's|^\./||' | sort)
+    -not -path './.git/*' \
+    -not -path './tmp/*' \
+    -not -path './.temp/*' \
+    -not -path './out/*' | sed 's|^\./||' | sort)
 FILES="$FILES tests/errors/countof_not_table.bs tests/errors/dangling_view_ret.bs tests/errors/mutability.bs tests/errors/null_view_arg.bs tests/errors/numeric_to_ptr.bs"
 
 pass=0; fail=0; total=0; cpass=0; cfail=0; ctotal=0

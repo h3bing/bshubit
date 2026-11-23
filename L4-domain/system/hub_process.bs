@@ -12,6 +12,8 @@ import "core.bs"
 import "L1-base/hub_header.bs"
 import "L1-base/hub_ptr.bs"
 import "L1-base/hub_cell.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_path.bs"
 # ----------------------------------------------------------------
 # 一、命令执行
 # ----------------------------------------------------------------
@@ -19,6 +21,17 @@ import "L1-base/hub_cell.bs"
 fn proc_run(cmd: Ptr) -> I32:
     when cmd == 0:
         return -1
+    when proc_is_windows():
+        # mkdir -p / rm -rf 收敛到 runtime FS 原语（hub_path 案例 9 的既定方向）：
+        # cmd 的 mkdir 对已存在目录报「已存在」、rmdir 对缺失目录报「找不到」，
+        # 这些 stderr 文本经套件的 2>&1 合并会污染案输出（POSIX 侧 mkdir -p /
+        # rm -rf 都静默，金标里没有这些行）。路径是整条命令的其余部分，
+        # /tmp 前缀由 runtime 的映射落到 TEMP，两边落同一目录。
+        when hub_text_find(cmd, "mkdir -p ") == 0:
+            return hub_path_mkdirs(ptr_add(cmd, 9), 511 as U32)
+        when hub_text_find(cmd, "rm -rf ") == 0:
+            return hub_path_rmrf(ptr_add(cmd, 7))
+        return hub_system(proc_win_cmd(cmd))
     return hub_system(cmd)
 
 # 执行 shell 命令，返回**归一后的退出码**（§291）：unix 的 system() 交回的是 wait status
@@ -30,10 +43,83 @@ fn proc_run(cmd: Ptr) -> I32:
 fn proc_run_code(cmd: Ptr) -> I32:
     when cmd == 0:
         return -1
+    when proc_is_windows():
+        when hub_text_find(cmd, "mkdir -p ") == 0:
+            return hub_path_mkdirs(ptr_add(cmd, 9), 511 as U32)
+        when hub_text_find(cmd, "rm -rf ") == 0:
+            return hub_path_rmrf(ptr_add(cmd, 7))
+        return hub_system(proc_win_cmd(cmd))
     let st: I32 = hub_system(cmd)
     when proc_is_windows():
         return st
     return st >> 8
+
+# Windows 命令正文翻译：POSIX 惯用语 → cmd 等价物（§merge 后 Windows 全量回归）。
+# 套件的命令正文按 POSIX shell 统一写法：/tmp 临时区、/dev/null 空设备、
+# `; echo $?` 取上一条退出码、rm/mkdir 的 POSIX 开关、python3 -c 一行体用
+# 单引号（写的时候就按「单引号内无引号」的纪律，见 bzip2_roundtrip 的
+# chr(119) 套路）。cmd.exe 对这六样全不认：/tmp 落 E:\tmp（拦截面）、'…'
+# 不剥引号、$? 不展开、`;` 不是命令分隔符、rm/mkdir -p 没有。翻译在进
+# .bat / system() 之前做，语义一一对应：
+#   /tmp/…    → <TEMP>\…             子进程拿真实路径；父侧 FS 由 runtime 的
+#                                     bscc_w_path 同口径映射，两边落同一目录
+#   /dev/null → NUL                   cmd 的空设备
+#   ; echo $? → 换行 echo %ERRORLEVEL%   .bat 逐行解析才不会把上一行的码提前展开
+#   rm -rf    → rmdir /s /q           递归强制删目录
+#   rm -f     → del /q                删文件
+#   mkdir -p  → mkdir                 cmd 扩展开启时本就递归建父目录
+#   '         → "                     cmd 只认双引号（套件命令体内无嵌套引号）
+#   其余 '/'  → '\'                   路径中段的 '/' 在 cmd 里也是开关
+#                                     （实测 mkdir E:\a\b/ref_out 直接拒
+#                                     syntax 错，ref_out 因此建不出来）；
+#                                     开关斜杠用哨兵先护后还原
+fn proc_win_cmd(cmd: Ptr) -> Ptr:
+    let tmp: Ptr = proc_tmpdir()
+    # TEMP 的值可能是正斜杠形式（MSYS 遗产/调用方写法）；cmd 把 `/xxx` 当
+    # 开关（"Invalid switch - \"bshubit\""），替换前先归一成反斜杠。
+    let tmpw: string = hub_text_replace_all(tmp, "/", "\\")
+    # ① 先做会生成开关的翻译（rm/mkdir），生成的 /s /q 才能被②的哨兵护住
+    let s: string = hub_text_replace_all(cmd, "rm -rf ", "rmdir /s /q ")
+    s = hub_text_replace_all(s, "rm -f ", "del /q ")
+    s = hub_text_replace_all(s, "mkdir -p ", "mkdir ")
+    # ② 开关哨兵：/s /q /d /l /b 的斜杠不是路径，③的全面归一不能吃掉它们
+    #    （/l 是 proc_capture t3/t5 的 for /l；/b 是 agent_tools t9 的 dir /b）
+    s = hub_text_replace_all(s, "/s ", "{[BS]}")
+    s = hub_text_replace_all(s, "/q ", "{[BQ]}")
+    s = hub_text_replace_all(s, "/d ", "{[BD]}")
+    s = hub_text_replace_all(s, "/l ", "{[BL]}")
+    s = hub_text_replace_all(s, "/b ", "{[BB]}")
+    # ③ /tmp 与路径斜杠全面归一；/dev/null 与 `; echo $?` 必须在归一前翻，
+    #    否则形态被改搜索不到
+    s = hub_text_replace_all(s, "/tmp/", hub_format("%s\\" as Ptr, tmpw))
+    s = hub_text_replace_all(s, "/dev/null", "NUL")
+    s = hub_text_replace_all(s, "; echo $?", "\r\necho %ERRORLEVEL%")
+    # 命令 token 的正斜杠在 cmd 里是开关歧义（实测 bin/bshost → 9009，
+    # bin\bshost → 正常）；spawn 的宿主由④的全局归一顺手解决。
+    s = hub_text_replace_all(s, "/bin\\", "\\bin\\")
+    s = hub_text_replace_all(s, "/", "\\")
+    # ★2026-11-22（bug.md §398）：本机 `python3` 是微软商店的 App Execution
+    #   Alias（C:\Users\…\WindowsApps\python3.exe），未装时 cmd 不认它，交回
+    #   9009「系统无法执行指定的程序」—— 而 CRT system() 的 stderr 走控制台
+    #   GBK，套件里 grep "无法执行" 是 0 行，量具看不见，只在案输出里表现为
+    #   「python 裁判红」且红在哪一档**每次都不同**（实测 text.dyn/rep.dyn/
+    #   tiny.dyn/empty.dyn/noise 轮着红，fails=4 不变）。POSIX 侧 `python3`
+    #   是标准名，不动；Windows 侧翻到 `python`（本机实测 `where python` 命中
+    #   真解释器，`where python3` 只命中 alias）。只翻行首的 `python3 `（带空格）
+    #   —— 路径里的 python3 后面跟的是 `\` 不是空格，不会被误伤。
+    s = hub_text_replace_all(s, "python3 ", "python ")
+    # ④ 还原开关
+    s = hub_text_replace_all(s, "{[BS]}", "/s ")
+    s = hub_text_replace_all(s, "{[BQ]}", "/q ")
+    s = hub_text_replace_all(s, "{[BD]}", "/d ")
+    s = hub_text_replace_all(s, "{[BL]}", "/l ")
+    s = hub_text_replace_all(s, "{[BB]}", "/b ")
+    # 单引号只对 python 一行体翻成双引号（cmd 不认单引号，python 的 C 运行
+    # 时参数解析按双引号分组）；其余命令保留原样 —— proc_capture t2 专门考
+    # 「cmd 把引号原样打出」，全局翻会把这场考试改成送分。
+    when hub_text_find(s, "python") >= 0:
+        s = hub_text_replace_all(s, "'", "\"")
+    return s
 # ----------------------------------------------------------------
 # 二、进程创建与等待
 # ----------------------------------------------------------------
@@ -183,7 +269,7 @@ fn proc_capture_win(cmd: Ptr, timeout_ms: I32, out: Ptr) -> I32:
     #   吃掉一半引号（rc=1、文件不建）；后者要包括号块，而块是一次性解析的 —— 块里的
     #   `%errorlevel%` 在进入块时就展开，「编译失败」被读成 0（agent_loop_min 的
     #   compiles_ok 因此多算一次）。改由 hub_run_wait_to 用**继承的句柄**接 stdout+stderr。
-    let prefixed: string = hub_format("@echo off\r\n%s\r\n" as Ptr, cmd)
+    let prefixed: string = hub_format("@echo off\r\n%s\r\n" as Ptr, proc_win_cmd(cmd))
     when hub_writefile(script, hub_from_cstr(prefixed)) == false:
         return PROC_ERR_WRITE
     let popen_cmd: string = hub_format("cmd /c \"%s\"" as Ptr, script)
@@ -204,10 +290,13 @@ fn proc_capture_win(cmd: Ptr, timeout_ms: I32, out: Ptr) -> I32:
     hub_unlink(cap)
     let body: Ptr = *(body_ptr as *Ptr)
     ptr_free(body_ptr)
+    # ★`body` 此刻**还不是** Tier-2：`hub_read_all` 回的是裸 malloc 指针。
+    let from_heap: I32 = 0
     when body == 0:
         body = hub_heap_alloc(1 as U64)
         when body != 0:
             ptr_write_u8(body, 0 as U8)
+            from_heap = 1
     when n > PROC_CAPTURE_MAX:
         let cut: Ptr = hub_heap_alloc(PROC_CAPTURE_MAX as U64 + 1)
         when cut != 0:
@@ -215,6 +304,19 @@ fn proc_capture_win(cmd: Ptr, timeout_ms: I32, out: Ptr) -> I32:
             ptr_write_u8(ptr_add(cut, PROC_CAPTURE_MAX), 0)
             ptr_free(body)
             body = cut
+            from_heap = 1
+    /* ★契约同本文件 unix 分支（proc_capture 末段）：`out` 单元回的是 **Tier-2 堆**
+     * 指针，调用方（tool_bash_call / tool_compile_run）一律 `tool_heap_free`。
+     * Windows 分支原先把 `hub_read_all` 的裸 malloc 指针直接交出去 —— 跨层 free：
+     * arena 模式下 `ptr_free` 是空操作（泄漏），真堆模式下 `free(ptr-16)` 是
+     * **interior free**（堆破坏 0xC0000374）。unix 分支早就 `hub_heap_dup` 了，
+     * Windows 漏了 —— 一条规则写两处、只有一处对，而门禁只在 Linux 上跑，
+     * 于是这条裂缝在 Windows 上一直静默（2026-11-22 HEAPGUARD 实测抓出）。 */
+    when body != 0 && from_heap == 0:
+        let dup: Ptr = hub_heap_dup(body)
+        when dup != 0:
+            ptr_free(body)
+            body = dup
     *(out as *Ptr) = body
     return rc
 

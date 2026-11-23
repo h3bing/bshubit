@@ -202,3 +202,5 @@ stdio 上的 `Content-Length` 帧 + JSON-RPC 分派层。**自己不编译**：
 - 门禁用例：`doc_convert_matrix`（跨格式矩阵）、`render_pipe_flow`（渲染≡编码）、
   `net_pipe_registry`（假协议注册-分派，不出网）、`compile_pipe_drv`（阶段状态机与错误码逐条对号）、
   交叉基准 `tests/codegen_cross.sh` / `tests/compile_pipe_cross.sh` / `tests/bshost_cross.sh`。
+
+> AI生成

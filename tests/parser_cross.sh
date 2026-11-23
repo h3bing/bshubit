@@ -4,7 +4,12 @@
 cd "$(dirname "$0")/.." || exit 1
 
 BSPARSE="$(mktemp /tmp/bsparse.XXXXXX)"
-trap 'rm -f "$BSPARSE"' EXIT
+# ★残壳清单要列**全**（2026-11-22）：下面每轮写出去的是 `$BSPARSE.c` 与 `$BSPARSE.bs`
+#   两份（AST 导出文本），而旧 trap 只删 `$BSPARSE` 本身 —— 两份残壳留在 `.temp/`
+#   里，被 `sema_cross` 的 `find . -name '*.bs'` 当语料扫，两份编译器的诊断还**不一样**
+#   （残壳是 AST dump 文本，根本不是 BS 源）⇒ 假红。同轮实测 `.temp/bsparse.*.bs`
+#   两道 FAIL。已存在的残壳由本次清理（见下）。
+trap 'rm -f "$BSPARSE" "$BSPARSE.c" "$BSPARSE.bs"' EXIT
 
 if ! bin/bshost L4-domain/compiler/parser.bs -o "$BSPARSE" >/dev/null 2>&1; then
     echo "语法交叉: 构建 parser.bs 失败"

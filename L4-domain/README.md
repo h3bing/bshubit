@@ -205,3 +205,4 @@ cd /root/bshubit && bash tests/scan.sh "L4-domain"
 
 | `binary/` | hub_binary, hub_elf, hub_pe, hub_binfmt | **二进制格式解析**：PE、ELF 等可执行文件格式的统一解析模块。见 `L4-domain/binary/README.md`。 |
 
+> AI生成

@@ -69,8 +69,67 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-AGG = os.path.join(ROOT, "tests", "all_gates.sh")
-SCRATCH = "/tmp/bshubit_gatebite"
+# ★2026-11-22（bug.md §400）：本文件跑在 Git Bash 的 python 上，`ROOT` 是
+#   `E:\bshubit` 这种**宿主**形式；而 `subprocess.run(["bash", AGG, …])` 交给的是
+#   bash —— 反斜杠在 bash 里是转义，`E:\bshubit\tests\all_gates.sh` 被读成
+#   `E:bshubittestsall_gates.sh`，实测报 `/bin/bash: E:bshubittestsall_gates.sh:
+#   No such file or directory`、rc=127、聚合器一行判决都没有（NOVERDICT）。
+#   于是每条 bite 都「不落位」，而红因是**路径形态**，不是判据。
+#   凡是要交给 bash 的路径一律走 `_posix`；只在 python 自己手里用的（os.path.*）
+#   保持宿主形态，不绕。
+def _posix(p):
+    """宿主路径 → MSYS 路径。`E:\\x` → `/e/x`；`E:/x` 同样处理（Git Bash 不认 `E:/`）。"""
+    q = p.replace("\\", "/")
+    if len(q) >= 2 and q[1] == ":" and q[0].isalpha():
+        return "/" + q[0].lower() + q[2:]
+    return q
+
+
+# ★2026-11-22（bug.md §402）：`subprocess.run(["bash", …])` 在本机**不是** Git Bash。
+#   python 是 Windows 原生程序，`CreateProcess` 找可执行件的顺序是
+#   应用目录 → **System32** → 16 位系统目录 → Windows 目录 → 当前目录 → PATH，
+#   而 `C:\Windows\System32\bash.exe` 存在（WSL 的启动器）⇒ 裸名 `bash` 命中 **WSL**。
+#   WSL 只把 `WSLENV` 点名的变量带进 Linux 侧（本机 WSLENV 为空 ⇒ 子 bash 只剩
+#   14 个变量、PATH 全成 `/mnt/…`），于是 `BSCC` / `BSAGENT` / `CROSS_SHARD` 全数丢失：
+#   实测 `scan-fake-cc` 读到 PASS（真跑 134 秒）、`sema_cross` 的 1/40 分片失效
+#   （全量 485 秒 × 三档）、`bscc_ident` / `name_uniq` / `agent_llm_wired_stdio`
+#   三道基线在 WSL 的 PATH 下直接红 ⇒ 「基线不绿」一排。
+#   ★判据（可重跑）：`bash -c 'env | wc -l'` 裸名 = 14、换 Git Bash 绝对路径 = 125；
+#   同一份 `env` 里 `FOO=bar` 裸名收不到、绝对路径收得到。
+#   ★不硬编码安装路径：从 **Windows 形态**的 PATH 里找 `bash.exe` 并**排除
+#   `\windows\system32` / `\windows\syswow64`**（那两个是 WSL）；找不到就退回裸名
+#   （Linux/macOS 上本来就对）。
+#   ★`sh` / `cmd` 不背这个锅：System32 里没有 `sh.exe`，`cmd.exe` 本来就该是系统那个。
+def _bash_exe():
+    if os.name != "nt":
+        return "bash"
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        if not d:
+            continue
+        p = os.path.join(d, "bash.exe")
+        low = os.path.normcase(p)
+        if not os.path.isfile(p):
+            continue
+        if "\\windows\\system32\\" in low or "\\windows\\syswow64\\" in low:
+            continue
+        return p
+    return "bash"
+
+# ★`subprocess.run` 已经 `cwd=ROOT` ⇒ 直接给**仓库相对**路径，两形态问题一次绕开
+#   （`E:/…` 不是 MSYS 路径，Git Bash 同样不认，实测 `/bin/bash: E:/bshubit/…:
+#   No such file or directory`）。
+AGG = "tests/all_gates.sh"
+# ★2026-11-22：原先写 `SCRATCH = "/tmp/bshubit_gatebite"`。Windows 的 Python 不认
+#   POSIX 根，`/tmp/…` 会落在**当前盘根**（本机 = `E:\tmp\…`），既在仓库之外、
+#   又不是任何地方都有的目录；同时它还是 `.gitignore` 里 `/tmp/` 想排除的那类东西。
+#   改锚在仓库内、已被 .gitignore 排除的 `.temp/` 下。
+# ★`SCRATCH` 要**两份形态**（§402 同轮）：python 自己 `open/makedirs/rmtree` 用**宿主**形态；
+#   而它作为 `BSCC` / `BSAGENT` 的值交给 bash 时必须是 **MSYS** 形态 ——
+#   写成 `_posix(...)` 的话，python 侧会把它落在 `E:\e\bshubit\…`（Windows 把
+#   `/e/…` 读成「当前盘根下的 e 子目录」），于是「python 写在 A 处、bash 读 B 处」，
+#   `hang-outer-ceiling` 那条的挂死桩就指向一个不存在的文件。
+SCRATCH = os.path.join(ROOT, ".temp", "gatebite")   # python 侧：宿主形态
+SCRATCH_MSYS = _posix(SCRATCH)                        # 交给 bash 的 env：MSYS 形态
 BITE_DIR = os.path.join(ROOT, ".gatebite")          # name_uniq 那条的临时夹具目录
 WALL_PAD = 180                                       # 单档墙钟 = 该道上限 + 这个余量
 
@@ -96,6 +155,7 @@ def load_ceilings():
 
 
 CEIL = load_ceilings()
+BASH = _bash_exe()        # §402：Windows 上裸名 `bash` 是 WSL，不是 Git Bash
 
 # ---------------------------------------------------------------- 单条注入的机制
 # 三种机制，各自的「为什么只有这一种」写在登记表下注里：
@@ -189,7 +249,7 @@ BITES = [
          "★期望的是 **SKIP** 而不是 FAIL：交付件不存在时这道门自己报告没跑并 `exit 0`。"
          "单看 shell 的 rc 它是 0 = 过；只有聚合器那一档把它读成「不算绿」（§297 抓出的"
          "第二半）。⇒ 这条量的正是**本工具为什么必须绕聚合器**那一圈。",
-         env={"BSAGENT": os.path.join(SCRATCH, "no_such_bsagent")}),
+         env={"BSAGENT": SCRATCH_MSYS + "/no_such_bsagent"}),
     Bite("base-one-byte", "inject_base_sync.sh", "FAIL",
          "往一份**在册**基件（`lz4_block_inject_base.bs`，由 `inject_lz4_block.py` 的 "
          "`BASE`/`BASE2` 在册）末尾加一个字节 ⇒ 基线与被验对象不再逐字节相同 ⇒ DIFF。"
@@ -228,7 +288,7 @@ BITES = [
          "（`timeout -k 10 60`）在 60 秒处杀掉，并且聚合器要**点名这是预算不是红**"
          "（§302 那句「归因不含糊」）。§302 记下过：十七道的上限此前**只咬过合成的挂死**，"
          "而那一枪是当场造的；这一条把它变成**登记表里可重跑的一档**。代价 = 该道上限 60 秒。",
-         env={"BSCC": os.path.join(SCRATCH, "hang.sh")}),
+         env={"BSCC": SCRATCH_MSYS + "/hang.sh"}),
     Bite("sema-missing-negfixture", "sema_cross.sh", "FAIL",
          "显式追加的五份负例是**手写的契约**（§297：缺一份不许被 `[ -f ] || continue` "
          "静默吞掉）⇒ 移走一份（`tests/errors/mutability.bs`）必须把整道门按红，"
@@ -248,7 +308,7 @@ def run_phase(gate, env=None):
     e = dict(os.environ)
     if env:
         e.update(env)
-    cmd = ["bash", AGG, "--gate=" + gate]
+    cmd = [BASH, AGG, "--gate=" + gate]
     try:
         p = subprocess.run(cmd, cwd=ROOT, env=e, timeout=CEIL[gate] + WALL_PAD,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -307,11 +367,7 @@ def main():
     if os.path.isdir(BITE_DIR):
         die("上一轮留下的 %s 还在 ⇒ 拒绝开跑（不猜它是不是本轮那份，也不删）。"
             "确认后可手工移除再跑。" % BITE_DIR)
-    others = [pid for pid in os.listdir("/proc") if pid.isdigit() and
-              pid != str(os.getpid()) and _is_self(pid)]
-    if others:
-        die("已有另一个 inject_gate_bite.py 在跑（pid %s）⇒ 拒绝：两份会改同一份基件，"
-            "彼此的「还原逐字节比对」会被对方顶成假读数。" % ",".join(others))
+    lock = _acquire_singleton()
 
     os.makedirs(SCRATCH, exist_ok=True)
     hang = os.path.join(SCRATCH, "hang.sh")
@@ -365,6 +421,7 @@ def main():
         for b in bites:
             leaks.extend(b.undo())
         shutil.rmtree(SCRATCH, ignore_errors=True)
+        _release_singleton(lock)
         if os.path.isdir(BITE_DIR):
             try:
                 os.rmdir(BITE_DIR)
@@ -396,19 +453,70 @@ def main():
     return rc_all
 
 
-def _is_self(pid):
-    """只认「**另一个** 本工具的 python 进程」：argv[0] 得是解释器本身。
-    ★第一版按「cmdline 里出现工具名」判 ⇒ 包装它的那条 shell（`bash -c "python3 …"`）
-    也算一份 ⇒ 自己把自己拒了。判据要指名到「哪个可文件在跑」，不能只比字符串在不在。"""
+# ---- 单实例锁 ----
+# ★2026-11-22：原版是 `os.listdir("/proc")` + `_is_self` 读 `/proc/<pid>/cmdline`。
+#   **Windows 没有 /proc** —— `os.listdir` 直接 FileNotFoundError，工具在 main 里
+#   就崩了（实测 `gatebite_gate` rc=1，栈顶就停在这一行），也就是这道门在
+#   Windows 上**从来没有真正跑起来过**，而金标是 29 行绿。
+# ★改用**独占建文件**（`O_EXCL`，原子）而不是「扫进程列表看有没有别人」：
+#   后者有竞态 —— 别人可能正好走在 `os.makedirs(BITE_DIR)` 之前那一刻，扫不到；
+#   而且它要求「读别人的命令行」，这本身就是平台相关的脆弱接口。
+# ★残壳要能自愈：进程被 kill -9 留下的锁文件，看里面记的 pid 还活不活 ——
+#   活着才拒绝，死了就当残壳收掉。判据宁可漏拒也不能把合法实例锁在门外。
+# ★锁也锚在仓库内（`.temp/` 已被 .gitignore 排除）：`tempfile.gettempdir()` 在本机
+#   返回 `C:\Users\…\AppData\Local\Temp` —— 那是**仓库之外**，且随机器变。
+LOCK_PATH = os.path.join(ROOT, ".temp", "gatebite.lock")
+
+
+def _pid_alive(pid):
+    """进程还活着吗 —— POSIX 用 `kill(pid,0)`，Windows 用 `OpenProcess`。"""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:            # 存在但不归自己 —— 也是「活着」
+            return True
+        return True
+    import ctypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return False
+    k32.CloseHandle(h)
+    return True
+
+
+def _acquire_singleton():
+    os.makedirs(os.path.dirname(LOCK_PATH), exist_ok=True)
+    while True:
+        try:
+            fd = os.open(LOCK_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            try:
+                with open(LOCK_PATH, "r", encoding="utf-8") as f:
+                    old = int((f.read().strip() or "0").split()[0])
+            except (OSError, ValueError, IndexError):
+                old = 0
+            if old and _pid_alive(old):
+                die("已有另一个 inject_gate_bite.py 在跑（pid %d）⇒ 拒绝：两份会改同一份基件，"
+                    "彼此的「还原逐字节比对」会被对方顶成假读数。" % old)
+            try:
+                os.remove(LOCK_PATH)
+            except OSError:
+                die("锁 %s 在，但既读不出 pid、也删不掉 ⇒ 不猜，拒绝开跑。" % LOCK_PATH)
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("%d\n" % os.getpid())
+        return LOCK_PATH
+
+
+def _release_singleton(lock):
     try:
-        with open("/proc/%s/cmdline" % pid, "rb") as f:
-            argv = f.read().decode("utf-8", "replace").split("\0")
+        os.remove(lock)
     except OSError:
-        return False
-    argv = [a for a in argv if a]
-    if not argv or "python" not in os.path.basename(argv[0]):
-        return False
-    return any(a.endswith("inject_gate_bite.py") for a in argv)
+        pass
 
 
 if __name__ == "__main__":

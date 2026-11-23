@@ -45,7 +45,12 @@ dirs="${1:-L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app}"
 #   夹具选 `tests/errors/mutability.bs`：两侧实测各 n=3（`bin/bshost` / `bin/bscc`，2026-11-04）。
 neg=$(timeout 60 "$BSCC" tests/errors/mutability.bs --check --quiet 2>&1 | grep -cE '^  [^ ].*:[0-9]+:[0-9]+:')
 if [ "$neg" -eq 0 ]; then
-    echo "!! 负对照 `tests/errors/mutability.bs` 没被诊断出任何错误（n=0）⇒ 这道门数到的「干净」不可信"
+    # ★这里原先写的是反引号 `` `tests/errors/mutability.bs` `` —— 双引号里的反引号是
+    #   **命令替换**，shell 于是真的把那份 BS 夹具当命令执行：bash 逐行读它，第 1 行
+    #   `view Point:` 命中系统的 `view`（= `vim -R`）⇒ **打开交互式 vim 挂住**。
+    #   2026-11-22 实测：`BSCC=/bin/true bash tests/scan.sh` 卡死在这里，`gatebite` 的
+    #   `scan-fake-cc` 档因此读到 NOWALL（还以为是语料涨了）。点名路径用单引号。
+    echo "!! 负对照 'tests/errors/mutability.bs' 没被诊断出任何错误（n=0）⇒ 这道门数到的「干净」不可信"
     echo "RESULT: FAIL"
     exit 1
 fi

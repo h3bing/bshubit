@@ -78,7 +78,7 @@ const CKB_TOP_MAX = 64
 const CKB_TOK_MAX = 64
 const CKB_TOK_MAXN = 12
 
-view CkbUnit:                                      # 载体视图，SIZE 56
+view CkbUnit:                                      # 载体视图，SIZE 64
     kind: U8 @ 0
     scope: U16 @ 2       # 所属模块序号（1 起，0 = 无归属）
     origin: U8 @ 4       # 预留：0=扫描 1=人工补充
@@ -91,10 +91,11 @@ view CkbUnit:                                      # 载体视图，SIZE 56
     line: I32 @ 40
     score: I32 @ 44      # 不用，见判断 5
     next: Ptr @ 48
+    hnext: Ptr @ 56      # ★名字桶链（§三之一）：只挂同桶单元，重名检测走它
 
-const CKB_UNIT_SIZE = 56
+const CKB_UNIT_SIZE = 64
 
-view CkbIndex:                                     # HUB_CKB_INDEX = 1227，SIZE 72
+view CkbIndex:                                     # HUB_CKB_INDEX = 1227，SIZE 80
     header: HubHeader @ 0
     rows: Ptr @ 32
     count: I32 @ 40
@@ -102,8 +103,9 @@ view CkbIndex:                                     # HUB_CKB_INDEX = 1227，SIZE
     version: U32 @ 48
     scope_map: Ptr @ 56   # L2 import 边表（§十二）：0=还没有边，追加序，见 ckb_scope_add
     dirty: U8 @ 64
+    buckets: Ptr @ 72     # ★名字桶数组（cap*2 个 Ptr，Tier-2）：0=没建，见 ckb_bucket_put
 
-const CKB_INDEX_SIZE = 72
+const CKB_INDEX_SIZE = 80
 
 # ----------------------------------------------------------------
 # 三、索引生命周期
@@ -114,8 +116,17 @@ fn ckb_index_new(cap: I32) -> Ptr:
     let want: I32 = cap
     when want <= 0:
         want = 4096
+    # 桶数 = cap * 2。先把 cap 夹到实用上限：桶数组是 cap*16 字节，
+    # 而桶下标要当 I32 偏移用（`bi * 8`），cap 一大就溢出。真仓库 3 万单元，
+    # 宿主给 4096 —— 1<<20 有余量，超了按上限算（单元数受 cap 限，撑不爆桶）。
+    when want > 1048576:
+        want = 1048576
+    let bk: Ptr = tool_heap_zero(want * 16)
+    when bk == 0:
+        return 0 as Ptr
     let p: Ptr = tool_heap_zero(CKB_INDEX_SIZE)
     when p == 0:
+        tool_heap_free(bk)
         return 0 as Ptr
     let v: CkbIndex
     v.header = hub_header_create(HUB_CKB_INDEX, CKB_INDEX_SIZE as U32)
@@ -125,6 +136,7 @@ fn ckb_index_new(cap: I32) -> Ptr:
     v.version = CKB_INDEX_VERSION
     v.scope_map = 0 as Ptr
     v.dirty = 0 as U8
+    v.buckets = bk
     *(p as *CkbIndex) = v
     return p
 
@@ -151,6 +163,9 @@ fn ckb_index_free(idx: Ptr):
         ckb_unit_free(cur)
         cur = nxt
     ckb_scope_free(idx)
+    # 桶数组是 Tier-2 真堆，与单元同生同死；先放桶再放 idx，顺序不影响
+    # （桶里存的是单元指针，放完已不再被读）
+    tool_heap_free(v.buckets)
     tool_heap_free(idx)
     return
 
@@ -223,17 +238,78 @@ fn ckb_kind_name(kind: U8) -> Ptr:
 # 四、入库（判断 3：重名改名；字符串一律复制进本单元，调用方保留所有权）
 # ----------------------------------------------------------------
 
+# 名字哈希：乘加每步取模，把值压在 I32 正区间里（哈希不该依赖整数溢出语义）。
+# 它**只用来选桶，不比对正文** —— 碰撞由桶链上的 kind + 名字逐字节比对兜住，
+# 所以哈希弱一点只影响速度，不影响正确性。
+fn ckb_name_hash(s: Ptr) -> I32:
+    let h: I32 = 0
+    let i: I32 = 0
+    loop:
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c == 0:
+            break
+        h = (h * 31 + c) % 1048576
+        i = i + 1
+    return h
+
+# 桶数 = cap * 2（单元数 ≤ cap，负载 ≤ 0.5，桶链短到不可测）
+fn ckb_bucket_n(iv: CkbIndex) -> I32:
+    let n: I32 = iv.cap * 2
+    when n <= 0:
+        return 1
+    return n
+
+# 挂进名字桶：**尾插**，于是桶链顺序 = 入库顺序，`ckb_find_name` 返回的仍是
+# 「最早入库的那个」—— 与走 `rows` 全链的旧实现逐字节等价。
+fn ckb_bucket_put(idx: Ptr, u: Ptr):
+    when idx == 0 || u == 0:
+        return
+    let iv: CkbIndex = *(idx as *CkbIndex)
+    when iv.buckets == 0:
+        return
+    let nm: Ptr = (*(u as *CkbUnit)).name
+    when nm == 0:
+        return
+    let nb: I32 = ckb_bucket_n(iv)
+    let bi: I32 = ckb_name_hash(nm) % nb
+    let b: Ptr = ptr_add(iv.buckets, bi * 8)
+    let cur: Ptr = ptr_read_u64(b) as Ptr
+    when cur == 0:
+        ptr_write_u64(b, u as U64)
+        return
+    loop:
+        let nx: Ptr = (*(cur as *CkbUnit)).hnext
+        when nx == 0:
+            let cv: CkbUnit = *(cur as *CkbUnit)
+            cv.hnext = u
+            *(cur as *CkbUnit) = cv
+            return
+        cur = nx
+
+# 重名检测：走名字桶（O(1)），不再走 `rows` 全链。
+# ★为什么非改不可（2026-11-22 实锤）：旧版每次添加都从链头走到匹配处，
+#   是 O(N²)；而重名改名（`name#k`，k 从 2 递增到重名数）每次试探又走一遍，
+#   在 `tests/cases/*.bs` 这种「295 份各有一个 fn main」的语料上叠成 O(M²·N)。
+#   实测全仓 31720 单元 **211 秒**（ckb_index 门禁因此长期 rc=124 超时被杀），
+#   排除未入库脚手架后 15180 单元仍 29 秒。桶化后同一趟降到秒级。
 fn ckb_find_name(idx: Ptr, kind: U8, name: Ptr) -> Ptr:
-    let cur: Ptr = ckb_index_head(idx)
+    when idx == 0 || name == 0:
+        return 0 as Ptr
+    let iv: CkbIndex = *(idx as *CkbIndex)
+    when iv.buckets == 0:
+        return 0 as Ptr
+    let nb: I32 = ckb_bucket_n(iv)
+    let bi: I32 = ckb_name_hash(name) % nb
+    let cur: Ptr = ptr_read_u64(ptr_add(iv.buckets, bi * 8)) as Ptr
     loop:
         when cur == 0:
             return 0 as Ptr
         let v: CkbUnit = *(cur as *CkbUnit)
         when v.kind == kind:
-            when v.name != 0 && name != 0:
+            when v.name != 0:
                 when hub_strcmp(v.name, name) == 0:
                     return cur
-        cur = v.next
+        cur = v.hnext
     return 0 as Ptr
 
 # 返回 0=已入库 / CKB_ERR_* 或 TOOL_ERR_FULL
@@ -275,11 +351,13 @@ fn ckb_add_unit(idx: Ptr, kind: U8, name: Ptr, file: Ptr, sig: Ptr, example: Ptr
     v.line = line
     v.score = 0
     v.next = 0 as Ptr
+    v.hnext = 0 as Ptr
     tool_heap_free(owned)
     when v.name == 0:
         tool_heap_free(u)
         return TOOL_ERR_ROW
     *(u as *CkbUnit) = v
+    ckb_bucket_put(idx, u)
     # 追加到链尾：扫描序 = 源文件里的出现序，`ckb_index_head` 走下来就是文档序
     let now: CkbIndex = *(idx as *CkbIndex)
     now.count = now.count + 1

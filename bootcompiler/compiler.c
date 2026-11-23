@@ -57,6 +57,7 @@
 #endif
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>      /* ERANGE：整数字面量本身 ≥ 2^64 的判据（E1035） */
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
@@ -946,18 +947,40 @@ static void bscc_teardown_atexit(void) {
     g_ast_root_count = 0;
     ast_arena_free_all();
     /* 指针可能同时挂在 AST 节点与登记表（sem_strdup 的串既被 ast_free 放、
-       也在表里；孤儿节点则只靠表）——退出期一次性 O(N²) 去重最稳。 */
-    StrEntry *kept = NULL;
+       也在表里；孤儿节点则只靠表）——必须去重，否则 double free。
+     * ★2026-11-23 由 O(N²) 线性扫改为**开放寻址哈希** O(N)（bug.md §405）：
+     *   原先这里写的是「一次性 O(N²) 去重最稳」——「最稳」没错，但**没量过代价**：
+     *   sem_strdup 每个表达式节点登记一次，而语义标注挂满全树。实测
+     *   `L4-domain/gui/gui_surface.bs` 单份 `--check` **18.5s**，其中 PROGRESS
+     *   五行（读/词法/语法/语义/折叠）只花 **187ms** —— 其余全在这一段。
+     *   `sema_cross` 的 782 份语料里这类大文件是长尾，正是 D-10「1470s 跑不完」
+     *   的超线性真凶（上一轮把热点误判为 semantic_check 的视图 do-while，
+     *   那份视图循环是 O(N·L) 但 N 只有 2-3 个 view，量级差着数量级）。 */
+    int n = 0;
+    for (StrEntry *e = g_str_registry; e; e = e->next) n++;
+    if (n == 0) { g_str_registry = NULL; return; }
+    size_t cap = 16;
+    while (cap < (size_t)n * 2 + 1) cap <<= 1;
+    void **tab = calloc(cap, sizeof(void *));
+    if (!tab) {
+        /* 哈希表分配失败：退回「不去重直接放」。这条路可能 double free ——
+           说清楚「这一半今天没验」，比假装验过好（§77.2）。 */
+        StrEntry *e = g_str_registry;
+        while (e) { StrEntry *nx = e->next; free(e->p); free(e); e = nx; }
+        g_str_registry = NULL;
+        return;
+    }
     StrEntry *e = g_str_registry;
     while (e) {
         StrEntry *nx = e->next;
-        int dup = 0;
-        for (StrEntry *k = kept; k; k = k->next) if (k->p == e->p) { dup = 1; break; }
-        if (!dup) { e->next = kept; kept = e; } else free(e);
+        size_t h = ((uintptr_t)e->p >> 4) & (cap - 1);
+        while (tab[h] && tab[h] != e->p) h = (h + 1) & (cap - 1);
+        if (tab[h] == e->p) { free(e); }        /* 重复：只放登记项，串留给首个 */
+        else { tab[h] = e->p; free(e->p); }
+        free(e);
         e = nx;
     }
-    e = kept;
-    while (e) { StrEntry *nx = e->next; free(e->p); free(e); e = nx; }
+    free(tab);
     g_str_registry = NULL;
 }
 static void ast_arena_free_all(void) {
@@ -3112,6 +3135,52 @@ static void check_expr(ASTNode *n) {
     if (strcmp(et, "unknown") != 0) { n->type_annotation = sem_strdup(et); if (!n->type_annotation) return; }
 }
 
+/* 整数字面量按目标类型做值域检查（lang_spec §5.3；AUDIT-2026-11-21 P1-1）：
+ * U64 的 18446744073709551615 合法，赋给 I64 必须诊断。只看字面量（含一元
+ * 负号），不做变量传播 —— 与 BS 侧 sm_lit_bad 同口径（逐类型同判据，包括
+ * U64 只看 neg 这一条）。**用 lexeme 而非 token.value.int_val**：后者是
+ * `(long long)strtoull`，> 2^63-1 会被截成负数/饱和，值域检查就看不见真值。 */
+static int literal_out_of_range(ASTNode *e, const char *type) {
+    if (!e || !type) return 0;
+    ASTNode *lit = e;
+    int neg = 0;
+    if (e->type == AST_UNARY_EXPR && e->token.type == TOK_MINUS && e->child_count >= 1) {
+        lit = e->children[0]; neg = 1;
+    }
+    if (lit->type != AST_LITERAL_EXPR || lit->token.type != TOK_INTEGER || !lit->token.lexeme)
+        return 0;
+    /* 浮点写法（含小数点/指数）不属整数字面量 */
+    if (strchr(lit->token.lexeme, '.') || strchr(lit->token.lexeme, 'e') || strchr(lit->token.lexeme, 'E'))
+        return 0;
+    /* ★errno 必须先清：strtoull 只在**本次**溢出时置 ERANGE，残留的旧值会
+       让一个正常字面量被误判成溢出。 */
+    errno = 0;
+    unsigned long long v = strtoull(lit->token.lexeme, NULL, 0);
+    /* ★字面量本身 ≥ 2^64：放不进**任何**整数类型（含 U64），一律报 ——
+       与 BS 侧 sm_num_at 的 SM_NUM_OVF 同判据。否则 U64 目标会静默收下
+       饱和值 0xffff…ff（静默错误值）。 */
+    if (errno == ERANGE) return 1;
+    int bits = 0, uns = 0;
+    if (!strcmp(type, "I8")) bits = 8;
+    else if (!strcmp(type, "U8")) { bits = 8; uns = 1; }
+    else if (!strcmp(type, "I16")) bits = 16;
+    else if (!strcmp(type, "U16")) { bits = 16; uns = 1; }
+    else if (!strcmp(type, "I32")) bits = 32;
+    else if (!strcmp(type, "U32")) { bits = 32; uns = 1; }
+    else if (!strcmp(type, "I64")) bits = 64;
+    else if (!strcmp(type, "U64")) { bits = 64; uns = 1; }
+    if (!bits) return 0;
+    if (uns) {
+        /* ★U64 只判 neg（BS sm_lit_bad 的 `return neg`）：-0 也报，与 BS 逐字同判 */
+        if (bits == 64) return neg;
+        if (neg) return v != 0;
+        return v > ((1ULL << bits) - 1);
+    }
+    unsigned long long maxv = (bits == 64) ? 0x7FFFFFFFFFFFFFFFULL : ((1ULL << (bits - 1)) - 1);
+    if (neg) return v > maxv + 1;
+    return v > maxv;
+}
+
 static void check_stmt(ASTNode *n) {
     if (!n) return;
     switch (n->type) {
@@ -3151,6 +3220,12 @@ static void check_stmt(ASTNode *n) {
                 }
                 if (ie) {
                     check_expr(ie);
+                    /* ★值域检查（AUDIT P1-1；lang_spec §5.3）：紧跟 check_expr，
+                       与 BS sm_check_stmt 的 sm_lit_bad 调用同位置（诊断顺序两侧一致） */
+                    if (explicit_type && literal_out_of_range(ie, explicit_type)) {
+                        bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                            "[E1035] 整数字面量超出目标类型 '%s' 的值域. 改法: 换用值域更大的类型或显式 as 转换", explicit_type);
+                    }
                     /* v0.5.0 静态表: 行数/元素类型一致性校验 + is_table 登记（countof 实参资格） */
                     if (table_type) {
                         const char *elem_t = (table_type->child_count >= 1) ? table_type->children[0]->token.lexeme : NULL;
@@ -3660,13 +3735,27 @@ static void check_stmt(ASTNode *n) {
              for (int i = 0; i < n->child_count; i++) check_stmt(n->children[i]);
              break;
          case AST_STATIC_ASSERT: {
-             // static_assert requires a compile-time constant condition
+             /* ★必须真求值，不能只查「类型 known」——过去 1==2 折叠后明明是 0，
+                --check 仍 rc=0（AUDIT-2026-11-21 P1-1）。与 BS sm_check_stmt 的
+                K_STATIC_ASSERT 同构：求不出 → 非常量诊断；求出 0 → 带消息的
+                「条件为假」诊断。消息取第二个子节点的**完整串**（str_val 优先，
+                lexeme 是 4096 截断副本，与 dump/codegen 同一取法）。 */
              if (n->child_count >= 1) {
-                 check_expr(n->children[0]);
-                 // Check if the condition is a compile-time constant
-                 const char *cond_type = expr_type(n->children[0]);
-                 if (strcmp(cond_type, "unknown") == 0) {
-                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "static_assert: condition must be a compile-time constant expression");
+                 ASTNode *cond = n->children[0];
+                 check_expr(cond);
+                 int ok = 1;
+                 int cv = eval_view_offset(cond, &ok);
+                 if (!ok) {
+                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                         "[E1034] static_assert: condition must be a compile-time constant expression");
+                 } else if (cv == 0) {
+                     const char *msg = "";
+                     if (n->child_count >= 2 && n->children[1]->type == AST_LITERAL_EXPR &&
+                         n->children[1]->token.type == TOK_STRING)
+                         msg = n->children[1]->token.value.str_val ? n->children[1]->token.value.str_val
+                                                                  : n->children[1]->token.lexeme;
+                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
+                         "[E1034] static_assert 条件为假: '%s'", msg);
                  }
              } else {
                  bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "static_assert: missing condition");
@@ -3721,6 +3810,11 @@ static int eval_view_offset_i(ASTNode *n, int *ok) {
     if (n->type == AST_UNARY_EXPR) {
         if (n->child_count >= 1 && n->token.type == TOK_MINUS)
             return -eval_view_offset_i(n->children[0], ok);
+        /* ★T_NOT 与 BS sm_off_eval_i 同构（static_assert 的判据要认 !x）：
+           子式求不出时子调用已把 *ok 置 0，这里不再回写 —— 与 BS 的全局
+           SM_OFF_OK 同一语义（失败不会被外层成功覆盖）。 */
+        if (n->child_count >= 1 && n->token.type == TOK_NOT)
+            return eval_view_offset_i(n->children[0], ok) == 0 ? 1 : 0;
         *ok = 0;
         return 0;
     }
@@ -3735,6 +3829,18 @@ static int eval_view_offset_i(ASTNode *n, int *ok) {
             case TOK_STAR: return a * b;
             case TOK_SLASH: if (b != 0) return a / b; *ok = 0; return 0;
             case TOK_PERCENT: if (b != 0) return a % b; *ok = 0; return 0;
+            /* ★比较/逻辑一并认（AUDIT P1-1）：static_assert(1 == 2, msg) 的
+               判据要真求值，不能只看「类型 known」。与 BS sm_off_eval_i 的
+               T_EQ..T_OR 逐条同构；字段偏移位若写 `@ 1 < 2` 两侧同样得 1
+               （BS 用同一个求值器，这里保持一致）。 */
+            case TOK_EQ: return a == b;
+            case TOK_NE: return a != b;
+            case TOK_LT: return a < b;
+            case TOK_GT: return a > b;
+            case TOK_LE: return a <= b;
+            case TOK_GE: return a >= b;
+            case TOK_AND: return (a != 0 && b != 0) ? 1 : 0;
+            case TOK_OR: return (a != 0 || b != 0) ? 1 : 0;
             default: *ok = 0; return 0;
         }
     }
@@ -4509,11 +4615,21 @@ static int gen_binary(ASTNode *n) { if (n->child_count < 2) return -1;
         int rconst_nz = (n->children[1]->type == AST_LITERAL_EXPR && n->children[1]->token.type == TOK_INTEGER &&
                          n->children[1]->token.value.int_val != 0);
         if (li && ri && !rconst_nz) {
-            /* 除数只求值一次: 存入守卫局部变量后复用, 避免副作用重复执行 */
+            /* 除数只求值一次: 存入守卫局部变量后复用, 避免副作用重复执行。
+             * ★守卫的类型必须能装下**两个**操作数: 一律截成有符号 long long 时,
+             *   U64 里 ≥ 2^63 的值会变负, 除法随之算错 —— 实测
+             *   `a / (3 as U64)`（a = 0xffff…ff）运行期得 0（bug.md 本轮）。
+             *   故任一操作数为 U64 时整条守卫走无符号; 其余情况维持原口径
+             *   （有符号 64 位装得下所有 ≤ 32 位的操作数, 不受影响）。 */
+            const char *gty = "long long";
+            if ((lt && strcmp(lt, "U64") == 0) || (rt && strcmp(rt, "U64") == 0) ||
+                (lt && strcmp(lt, "unsigned long long") == 0) ||
+                (rt && strcmp(rt, "unsigned long long") == 0))
+                gty = "unsigned long long";
             int gdv = tmp_counter++;
-            out_format("(({ long long __bs_dv%d = (long long)", gdv);
+            out_format("(({ %s __bs_dv%d = (%s)", gty, gdv, gty);
             gen_expr(n->children[1]);
-            out_format("; __bs_dv%d == 0 ? (abort(), (long long)0) : ((long long)(", gdv);
+            out_format("; __bs_dv%d == 0 ? (abort(), (%s)0) : ((%s)(", gdv, gty, gty);
             gen_expr(n->children[0]);
             out_format(") %s __bs_dv%d); }))", n->token.type == TOK_SLASH ? "/" : "%", gdv);
             return 0;
@@ -6803,14 +6919,44 @@ static void bscc_errors_canonicalize(CompilerContext *ctx) {
     }
 }
 
-/* sizeof(Type) 源码级预展开 (与 frontend.bs sizeof_preprocess 行为一致) */
+/* sizeof(Type) 源码级预展开 (与 frontend.bs sizeof_preprocess 行为一致)。
+ *
+ * ★只许改「代码」里的 sizeof(...)：字符串/字符字面量与注释里出现
+ *   "sizeof(" 是**数据**（如 `let p6 = "sizeof(U8)"`、`# sizeof(I32)`），
+ *   旧实现全文扫，把字面量内容静默改字 —— tests/fixtures/lex_edge.bs
+ *   第 65 行即定向夹具，C 侧打出 `STRING 65 1` 而 BS 侧是全文
+ *   `sizeof(U8)`，词法交叉因此恒红。与 BS 侧 lexcore.bs 的
+ *   `ls_preprocess` 状态机逐字节同构（含转义跳过）。 */
 static char *bscc_sizeof_preprocess(const char *src) {
     if (!src) return NULL;
     size_t slen = strlen(src);
     char *out = malloc(slen * 2 + 16);
     if (!out) return NULL;
     size_t w = 0, i = 0;
+    int in_str = 0, in_chr = 0, in_line = 0, in_block = 0;
     while (i < slen) {
+        unsigned char ci = (unsigned char)src[i];
+        if (in_str || in_chr) {
+            out[w++] = (char)ci; i++;
+            if (ci == '\\' && i < slen) { out[w++] = src[i]; i++; }
+            else if (ci == '"' && in_str) in_str = 0;
+            else if (ci == '\'' && in_chr) in_chr = 0;
+            continue;
+        }
+        if (in_line) {
+            out[w++] = (char)ci; i++;
+            if (ci == '\n') in_line = 0;
+            continue;
+        }
+        if (in_block) {
+            out[w++] = (char)ci; i++;
+            if (ci == '*' && i < slen && src[i] == '/') { out[w++] = src[i]; i++; in_block = 0; }
+            continue;
+        }
+        if (ci == '"') in_str = 1;
+        else if (ci == '\'') in_chr = 1;
+        else if (ci == '/' && i + 1 < slen && src[i + 1] == '/') in_line = 1;
+        else if (ci == '/' && i + 1 < slen && src[i + 1] == '*') in_block = 1;
         if (src[i] == 's' && i + 7 <= slen && strncmp(src + i, "sizeof(", 7) == 0) {
             size_t j = i + 7; int d = 1;
             while (j < slen) {
@@ -7146,7 +7292,26 @@ int main(int argc, char *argv[]) {
          * `bshost_fixed_point.sh` 的「产物 C 逐字节一致」会假红 ——
          * 墙不在编译器，在 fopen 的文本模式。 */
         FILE *f = fopen(emit_c, "wb");
-        if (f) { fputs(ctx->c_output, f); fclose(f); PROGRESS("C代码已生成: %s\n", emit_c); }
+        /* ★2026-11-23（bug.md §408）：原先是 `if (f) { fputs(...); fclose(f); }`
+         * —— **fopen 失败就什么都不做**，退出码仍是 0。实测：
+         * `bscc tls13_keys.bs --emit-c /tmp/tmp.XXXX`（本机安全策略只放行工作区写，
+         * §405）⇒ rc=0 而文件 **0 字节**。用户拿到一个空文件、一条成功提示都没有，
+         * 这正是 §297「静默通过比报错更糟」—— 而且它同时把 `bshost_cross` 的
+         * 交叉判据变成「0 vs 1」的假红（bshost 侧老实报 1）。
+         * 修法：开不了要**报出来**、要**红**；写失败（fputs/fclose）同样。 */
+        if (!f) {
+            /* ★直接印：`ctx->errors` 那批在 7228 就已经打印完了，走 bscc_error
+             * 只会把诊断**吞掉**（error_count 加了、rc 红了、用户什么都看不到）。 */
+            fprintf(stderr, "编译错误 (1):\n  %s:0:0: 无法写入 C 代码文件: %s\n",
+                    filename ? filename : "<string>", emit_c);
+            result = 1;
+        } else if (fputs(ctx->c_output, f) == EOF || fclose(f) != 0) {
+            fprintf(stderr, "编译错误 (1):\n  %s:0:0: 写入 C 代码文件失败: %s\n",
+                    filename ? filename : "<string>", emit_c);
+            result = 1;
+        } else {
+            PROGRESS("C代码已生成: %s\n", emit_c);
+        }
     }
 
     if (check_only) {

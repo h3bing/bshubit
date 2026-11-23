@@ -10,7 +10,13 @@ cd "$(dirname "$0")/.." || exit 1
 #   `$W` 本用 `/tmp/...` —— PE 写到宿主机 `E:\tmp\` 而 bash 读 WSL `/tmp`，
 #   两侧各有一个空壳 ⇒ 本门禁 6 项全挂（FileNotFoundError / 编译产物缺失）。
 #   `--root` 也要走 `wslpath -w`：PE 拿到 `/mnt/e/...` 判否 runtime.bs ⇒ E1005。
-W=$(mktemp -d tests/.gates_tmp.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(# ★2026-11-23（bug.md §412）：临时目录建在**仓库树内**是刻意的 ——
+# bash 侧与 PE 侧必须看到同一个目录（`-o /tmp/...` 会落到 E:\tmp）。
+# 但 `timeout` 杀进程时 EXIT trap 未必跑得成 ⇒ 被杀的那一遍会留下残壳，
+# 而 `find . -name '*.bs'` 会把它当语料扫（实测 bshost_cross 语料里出现
+# `tests/.gates_tmp.JdWB46/bsema.bs`）。⇒ 启动时先清旧残壳。
+rm -rf tests/.gates_tmp.* 2>/dev/null || true
+mktemp -d tests/.gates_tmp.XXXXXX); trap 'rm -rf "$W"' EXIT
 R="$(pwd)"
 if command -v wslpath >/dev/null 2>&1; then R="$(wslpath -w "$(pwd)")"; fi
 ok=0; bad=0
@@ -20,8 +26,14 @@ chk() { # name cond...
 }
 
 echo "[1] bshost 自举 → bshost2 / bslsp2"
+# ★Windows 的 CreateProcess 对**无扩展名**文件会补 `.exe` 再查找：同一条
+#   `bslsp2`  bash 自己能直接跑（MSYS 加载器看 PE 头），但 python 的
+#   subprocess.CreateProcess 会去找 `bslsp2.exe` 而 FileNotFoundError。
+#   产物名跟平台走：Windows 下加 `.exe` 后缀，两侧同一份脚本。
+BSLSP_OUT="$W/bslsp2"
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) BSLSP_OUT="$W/bslsp2.exe";; esac
 bin/bshost --root "$R" L6-app/compiler/bs_host.bs -o "$W/bshost2" 2>"$W/e1"; r1=$?
-bin/bshost --root "$R" L6-app/compiler/bs_lsp.bs -o "$W/bslsp2" 2>"$W/e2"; r2=$?
+bin/bshost --root "$R" L6-app/compiler/bs_lsp.bs -o "$BSLSP_OUT" 2>"$W/e2"; r2=$?
 [ "$r1" -eq 0 ] && [ "$r2" -eq 0 ] && echo "OK   自举编译" || { echo "FAIL 自举编译 ($r1/$r2)"; cat "$W/e1" "$W/e2"; bad=$((bad+1)); }
 
 echo "[2] bshost2 产出 C ≡ bscc 产出 C"
@@ -40,7 +52,7 @@ chk "bshost2 check"  "$W/bshost2" --root "$R" --check L5-pipe/compile_pipe.bs
 "$W/bshost2" --root "$R" --jit --string "fn main() -> I32:
     return 3" >/dev/null 2>&1
 if [ "$?" -eq 3 ]; then echo "OK   bshost2 jit(rc=3)"; ok=$((ok+1)); else echo "FAIL bshost2 jit(期望 rc=3)"; bad=$((bad+1)); fi
-( python3 - "$W/bslsp2" "$R" <<'PY'
+( python3 - "$BSLSP_OUT" "$R" <<'PY'
 import subprocess, json, sys
 ex, root = sys.argv[1], sys.argv[2]
 def frame(o):

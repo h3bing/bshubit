@@ -160,7 +160,11 @@ static inline I32 bscc_w_dlclose(Ptr h) {
 
 /* ② poll（hub_stdin_poll 用）：控制台句柄按「有无输入事件」、管道句柄按
  *   「有无未读字节」判可读，其余句柄如实报错。超时用 Sleep 粗粒度兜底
- *   （轮询语义，不是精确等待）。 */
+ *   （轮询语义，不是精确等待）。
+ *   ★不定义全局 `poll` 宏——BS 生成的 BackendOps 等结构有名为 poll 的
+ *   函数指针成员，`v.poll(inst,out)` 会被全局宏按 2 参撞 3 参形参（TCC
+ *   报 "macro 'poll' used with too few args"）；分派收进 hub_stdin_poll
+ *   内部按平台直调，命名空间保持干净。 */
 #define POLLIN  0x0001
 #define POLLOUT 0x0004
 #define POLLERR 0x0008
@@ -183,7 +187,6 @@ static inline int bscc_w_poll(struct pollfd *fds, unsigned long nfds, int timeou
     fds[0].revents = POLLIN;
     return 1;
 }
-#define poll(fds, n, ms) bscc_w_poll((fds), (n), (ms))
 #endif
 
 /* 前向声明 — 解决调用顺序依赖 */
@@ -289,13 +292,126 @@ static char *_bscc_arena_end   = NULL;                 /* 当前段末 */
 
 static unsigned long long _bscc_arena_total = 0;   /* 诊断: 累计分配量 */
 static int _bscc_arena_segs = 0;                   /* 诊断: 段计数 */
+
+/* ================================================================
+ * ★TEMP-PROBE（§322 越界写狩猎）——用后即删，期间禁止重建 bscc/bshost。
+ * 双轨哨兵：Tier-2 heap 每块 16B 头（size+magic）+ 8B 尾 0xC5（free 时验）；
+ * arena 每块尾 8B 0xA5 + 登记表（真 malloc，防递归），新分配前验上一块、
+ * 每 65536 次全表巡检、reset/atexit 终检。命中即打 stderr 并**计数**。
+ * ★2026-11-23（bug.md §404 / DEBT D-11 ①）：原先命中后 `*(volatile int*)0 = 0`
+ * **故意 AV**「冻结现场」—— 那在生产路径上意味着：用户程序一个 off-by-one
+ * 就崩在 `0xC0000005` 上，而不是任何可指的诊断；且崩了就没有后续读数，
+ * 「命中几次」永远只能知道 ≥1。现在改成**计数 + 报告**，进程跑完，
+ * 收尾印 `[HEAPGUARD] hits=N`（N>0 即红，②接进门禁）。
+ * 探针只影响 JIT 读盘的头，不重建宿主则宿主自身不带哨兵（避免重蹈 §322 宿主挂死）。
+ * ================================================================ */
+#define BS_HG_MAGIC 0xB5C0A11C0FFEE5EELL
+#define BS_HG_FREED 0xB5DEAD5EEDBEEF00LL
+static unsigned long long _bs_hg_seq = 0;
+static unsigned long long _bs_hg_hits = 0;   /* ★D-11 ①：命中累计，收尾印出 */
+/* ★2026-11-22：**最近 16 次分配的环形记录**（地址/尺寸/序号）。
+ * `recent` 那一支报的是「上一块」，可光有「上一块」定位不到人 —— 报出它前后
+ * 各几块的尺寸，就能把它对回源码里那一行分配（尺寸是最好的指纹）。
+ * 只在探针里，默认静默、不改变任何分配行为。 */
+#define BS_AG_RING 16
+typedef struct { char *p; unsigned long long n; unsigned long long seq; } _bs_ag_ent;
+static _bs_ag_ent _bs_ag_ring[BS_AG_RING];
+static unsigned long long _bs_ag_ringn = 0;
+static void _bs_ag_note(char *p, unsigned long long n) {
+    _bs_ag_ring[_bs_ag_ringn % BS_AG_RING].p = p;
+    _bs_ag_ring[_bs_ag_ringn % BS_AG_RING].n = n;
+    _bs_ag_ring[_bs_ag_ringn % BS_AG_RING].seq = _bs_hg_seq;
+    _bs_ag_ringn++;
+}
+static void _bs_hg_report(const char *kind, char *p, unsigned long long n, long long off, unsigned char v) {
+    /* ★2026-11-22：`free-non-heap` 这一支的**定性**信息。原报告只说「magic 不对」，
+     * 可 magic 不对有两种完全不同的成因：① 真跨层 —— 指针是 **arena** 块的，
+     * `ptr-16` 落在前一块的载荷里（读到 0 很正常）；② 头被覆写 —— 指针是真堆块的，
+     * 但 16B 头被程序写坏了。这两种的修法相反（① 要走 `ptr_free`/`_bsa_free`，
+     * ② 要找越界写），不区分就是「报了个判据但没报判据看到了什么」（§297 同族）。
+     * 判据：`_bscc_arena_head` 段链逐段量 `p` 是否落在 `[seg, seg+SEG)` 内。 */
+    int in_arena = 0;
+    void *s;
+    int k;
+    unsigned long long seg_lo = 0, seg_hi = 0;
+    if (_bscc_arena_mode) {
+        for (s = _bscc_arena_head; s; s = *(void **)s) {
+            char *lo = (char *)s, *hi = lo + BSCC_ARENA_SEG;
+            if (p >= lo && p < hi) {
+                in_arena = 1; seg_lo = (unsigned long long)(size_t)lo;
+                seg_hi = (unsigned long long)(size_t)hi;
+                break;
+            }
+        }
+    }
+    fflush(stderr);
+    fprintf(stderr, "\nHEAPGUARD[%s]: size=%llu off=%+lld now=0x%02x ptr=%p seq=%llu\n",
+            kind, n, off, (unsigned int)v, (void *)p, _bs_hg_seq);
+    fprintf(stderr, "  tier: arena_mode=%d ptr_in_arena_seg=%d seg=[%llx,%llx)\n",
+            _bscc_arena_mode, in_arena, seg_lo, seg_hi);
+    /* 头 16B 逐字节。`p` 可能贴着页首，故先挡掉低地址；真 AV 也无所谓 —— 本来就是
+     * 「钉在证据上」的那一步。 */
+    if ((unsigned long long)(size_t)p > 0x10000ULL) {
+        fprintf(stderr, "  hdr[-16..-1]:");
+        for (k = 0; k < 16; k++)
+            fprintf(stderr, " %02x", (unsigned char)p[-16 + k]);
+        fprintf(stderr, "\n");
+    }
+    /* 最近 16 次分配（旧→新）。最后一条就是**触发本次检查**的那一次分配。 */
+    if (_bs_ag_ringn > 0) {
+        unsigned long long start = _bs_ag_ringn > BS_AG_RING ? _bs_ag_ringn - BS_AG_RING : 0;
+        fprintf(stderr, "  ring[%llu..%llu):", start, _bs_ag_ringn);
+        for (k = 0; k < 16; k++) {
+            unsigned long long i = start + (unsigned long long)k;
+            if (i >= _bs_ag_ringn) break;
+            fprintf(stderr, " #%llu:p=%p,n=%llu", i, (void *)_bs_ag_ring[i % BS_AG_RING].p,
+                    _bs_ag_ring[i % BS_AG_RING].n);
+        }
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+    fflush(stdout);   /* ★探针自阐：stdout 重定向到文件时是块缓冲，不刷就连同
+                          「跑死在第几条判线之后」一起丢 —— 现场必须完整 */
+    _bs_hg_hits++;                /* ★D-11 ①：只计数，**不 AV**（原 `*(volatile int*)0=0`） */
+}
+static _bs_ag_ent *_bs_ag_reg = NULL;
+static unsigned long long _bs_ag_regn = 0, _bs_ag_cap = 0;
+static void _bs_ag_check(_bs_ag_ent *e, const char *when) {
+    unsigned char *c;
+    int k;
+    if (!e->p) return;
+    c = (unsigned char *)e->p + e->n;
+    /* ★D-11 ①：一个块只算**一次**命中。原先循环里每发现一个坏字节就报一次，
+     * 于是一块被抹平 8 字节就记 8 次 —— 计数会把「一块被写坏」放大成「八次越界」。 */
+    for (k = 0; k < 8; k++)
+        if (c[k] != 0xA5) { _bs_hg_report(when, e->p, e->n, k, c[k]); break; }
+}
+static void _bs_ag_scan(const char *when) {
+    unsigned long long i;
+    for (i = 0; i < _bs_ag_regn; i++) _bs_ag_check(&_bs_ag_reg[i], when);
+}
+static void _bs_ag_register(char *p, unsigned long long n) {
+    if (_bs_ag_regn > 0) _bs_ag_check(&_bs_ag_reg[_bs_ag_regn - 1], "recent");  /* 新块落盘前验上一块：追身越界零延迟接住 */
+    if (_bs_ag_regn == _bs_ag_cap) {
+        unsigned long long nc = _bs_ag_cap ? _bs_ag_cap * 2 : 8192;
+        _bs_ag_ent *np = (_bs_ag_ent *)realloc(_bs_ag_reg, (size_t)(nc * sizeof(_bs_ag_ent)));
+        if (!np) return;
+        _bs_ag_reg = np;
+        _bs_ag_cap = nc;
+    }
+    _bs_ag_reg[_bs_ag_regn].p = p;
+    _bs_ag_reg[_bs_ag_regn].n = n;
+    _bs_ag_regn++;
+}
 static inline char *_bsa_arena_alloc(unsigned long long size) {
+    unsigned long long orig = size;                 /* ★PROBE: 哨兵钉在「调用方以为的块尾」 */
     size = (size + 15u) & ~(unsigned long long)15u;                /* 16 字节对齐 */
     if (size == 0) size = 16;
-    if (size > (1u<<20)) {
+    unsigned long long want = size + 8u;            /* ★PROBE: 每块多备 8B 哨兵 */
+    if (want > (1u<<20)) {
         /* fprintf(stderr, "[ARENA] big alloc size=%zu\n", size); */
     }
-    if (_bscc_arena_cur == NULL || (unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < size) {
+    if (_bscc_arena_cur == NULL || (unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < want) {
         /* 分支阈值必须把**段头**算进去：段头（`*(char**)nb = prev`，8 字节）是
          * 从这一段里**切出来**的，所以 `seg = BSCC_ARENA_SEG` 时实际可用只有
          * `BSCC_ARENA_SEG - 8`。
@@ -308,7 +424,7 @@ static inline char *_bsa_arena_alloc(unsigned long long size) {
          *       离真正做这次分配的调用点隔了好几层。
          * 判据（新）：段要能装下 `size` **加上**段头，就用大段。
          */
-        unsigned long long need = size + sizeof(char *) + 16u;
+        unsigned long long need = want + sizeof(char *) + 16u;
         unsigned long long seg = need > BSCC_ARENA_SEG ? need : BSCC_ARENA_SEG;
         char *nb = (char*)malloc(seg);
         if (!nb) { fprintf(stderr, "Fatal: arena OOM (%zu bytes)\n", size); abort(); }
@@ -320,7 +436,7 @@ static inline char *_bsa_arena_alloc(unsigned long long size) {
         _bscc_arena_total += seg;
         /* fprintf(stderr, "[ARENA] new segment #%d seg=%zu total=%lluMB\n",
                 _bscc_arena_segs, seg, _bscc_arena_total / (1024u*1024u)); */
-        if ((unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < size) {
+        if ((unsigned long long)(_bscc_arena_end - _bscc_arena_cur) < want) {
             fprintf(stderr,
                 "Fatal: arena segment too small: size=%llu seg=%llu avail=%llu "
                 "hdr=%zu BSCC_ARENA_SEG=%u\n",
@@ -331,7 +447,16 @@ static inline char *_bsa_arena_alloc(unsigned long long size) {
         }
     }
     char *p = _bscc_arena_cur;
-    _bscc_arena_cur += size;
+    _bscc_arena_cur += want;
+    {
+        unsigned char *c = (unsigned char *)p + orig;
+        int k;
+        for (k = 0; k < 8; k++) c[k] = 0xA5;        /* ★PROBE 尾哨兵 */
+    }
+    _bs_ag_register(p, orig);
+    _bs_ag_note(p, orig);
+    _bs_hg_seq++;
+    if ((_bs_hg_seq & 0xFFFFULL) == 0) _bs_ag_scan("periodic");
     return p;
 }
 
@@ -401,26 +526,85 @@ static inline void _bsa_free(char *ptr) {
 /* ---- 编译器/LSP 入口 API ---- */
 static inline void hub_arena_reset(void);
 static void _hub_arena_atexit(void) { hub_arena_reset(); }
-static inline void hub_arena_init(void) { _bscc_arena_mode = 1; atexit(_hub_arena_atexit); }
+/* ★D-11 ①：收尾报总命中数。**印在 `hub_arena_reset` 里**而不是 atexit 里 ——
+ * 因为 JIT 变体（`hub_arena_init_nx`，`bshost --run/--jit` 走的就是它）
+ * **不注册 atexit**（宿主 `tcc_delete` 后处理器地址即悬垂），只在
+ * `compile_pipe_close` 显式 `hub_arena_reset`。印在 reset 里两条路径都覆盖。
+ * 一次性标志：reset 会被多次调用（同进程内多次编译），只报**最后一次**的累计。
+ * ★armed 时**无条件**印（hits=0 也印）：②的门禁要读 `hits=0` 当判据，
+ * 不印就等于判据缺失 —— §297「静默通过比报错更糟」。 */
+static int _bs_hg_reported = 0;
+static void _bs_hg_summary(void) {
+    if (_bs_hg_reported) return;
+    _bs_hg_reported = 1;
+    if (getenv("BS_HEAPGUARD_PROBE") != NULL)
+        fprintf(stderr, "[HEAPGUARD] hits=%llu  (越界写/跨层 free 命中总数)\n", _bs_hg_hits);
+}
+static inline void hub_arena_init(void) {
+    _bscc_arena_mode = 1; atexit(_hub_arena_atexit);
+    /* ★PROBE 默认静默：无条件 fprintf 会让 bshost 的每条 stderr 多 51 字节，
+     * diag_bytesync（两侧诊断逐字节相同）10/10 全红 —— 探针不能改编译器合同。
+     * 需要观察时显式开 BS_HEAPGUARD_PROBE=1（§385）。 */
+    if (getenv("BS_HEAPGUARD_PROBE") != NULL)
+        fprintf(stderr, "[HEAPGUARD] armed (arena+heap canary, §322 probe)\n");
+}
 /* JIT 变体：只开 arena 模式, 不注册 atexit —— 宿主 tcc_delete 后
  * 处理器地址即悬垂; JIT 镜像改由 bs_jit_entry 显式 hub_arena_reset() 收尾 */
 static inline void hub_arena_init_nx(void) { _bscc_arena_mode = 1; }
 static inline int  hub_arena_is_on(void) { return _bscc_arena_mode; }
 static inline void hub_arena_reset(void) {
+    if (_bscc_arena_head) _bs_ag_scan("reset");      /* ★PROBE: 段链还活着时终检，双重 reset 不误报 */
     char *s = _bscc_arena_head;
     while (s) { char *n = *(char **)s; free(s); s = n; }
     _bscc_arena_head = NULL; _bscc_arena_cur = NULL; _bscc_arena_end = NULL;
+    _bs_ag_regn = 0;                                 /* ★PROBE: 旧段已释放，登记表作废 */
+    _bs_hg_summary();                                /* ★D-11 ①：收尾报命中总数 */
 }
-/* Tier-2 真堆（跨 reset 存活对象） */
-static inline char *hub_heap_alloc(unsigned long long size) { return malloc(size ? size : 1); }
+/* Tier-2 真堆（跨 reset 存活对象）
+ * ★PROBE（§322）：16B 头（size+magic）+ 8B 尾 0xC5。载荷指针仍 16 对齐
+ * （raw 16 对齐 + 头 16B），调用方指针算术与 SIMD 对齐不受影响；跨层 free
+ * （arena 指针进 hub_heap_free）与双重 free 由头 magic 拦下，越界写由尾哨兵拦下。 */
+static inline char *hub_heap_alloc(unsigned long long size) {
+    unsigned long long n = size ? size : 1;
+    char *raw = (char*)malloc((size_t)(n + 16 + 8));
+    if (!raw) return NULL;
+    char *p = raw + 16;
+    *(unsigned long long *)(raw + 0) = n;
+    *(unsigned long long *)(raw + 8) = BS_HG_MAGIC;
+    memset(p + n, 0xC5, 8);
+    _bs_hg_seq++;
+    return p;
+}
 static inline char *hub_heap_dup(char *s) {
     if (!s) return NULL;
     unsigned long long n = strlen(s);
-    char *r = (char*)malloc(n + 1);
-    if (r) memcpy(r, s, n + 1);
-    return r;
+    char *raw = (char*)malloc((size_t)(n + 1 + 16 + 8));
+    if (!raw) return NULL;
+    char *p = raw + 16;
+    *(unsigned long long *)(raw + 0) = n + 1;
+    *(unsigned long long *)(raw + 8) = BS_HG_MAGIC;
+    memcpy(p, s, (size_t)(n + 1));
+    memset(p + n + 1, 0xC5, 8);
+    _bs_hg_seq++;
+    return p;
 }
-static inline void hub_heap_free(char *ptr) { free(ptr); }
+static inline void hub_heap_free(char *ptr) {
+    char *raw;
+    unsigned long long m, n;
+    int i;
+    if (!ptr) return;
+    raw = ptr - 16;
+    m = *(unsigned long long *)(raw + 8);
+    n = *(unsigned long long *)(raw + 0);
+    if (m == BS_HG_FREED) _bs_hg_report("double-free", ptr, n, -1, 0);
+    if (m != BS_HG_MAGIC) _bs_hg_report("free-non-heap(cross-tier/header-smashed)", ptr, n, -1, 0);
+    for (i = 0; i < 8; i++) {
+        unsigned char v = (unsigned char)ptr[n + i];
+        if (v != 0xC5) _bs_hg_report("oob-write", ptr, n, i, v);
+    }
+    *(unsigned long long *)(raw + 8) = BS_HG_FREED;
+    free(raw);
+}
 
 static int _bscc_alloc_count = 0;
 static inline Ptr hub_alloc(unsigned long long size) {
@@ -543,7 +727,11 @@ static inline I32 hub_stdin_poll(int timeout_ms) {
     struct pollfd pfd;
     pfd.fd = 0;
     pfd.events = POLLIN;
+#ifdef _WIN32
+    int r = bscc_w_poll(&pfd, 1, timeout_ms);
+#else
     int r = poll(&pfd, 1, timeout_ms);
+#endif
     if (r <= 0) return r;
     if (pfd.revents & POLLIN) return 1;
     return 0;
@@ -628,17 +816,35 @@ static inline I64 hub_time_micros(void) {
 /* 单调时钟（毫秒/微秒）—— **只用于算间隔**。
  * 上面两个是墙上时间：NTP 校时或手动改表会让它跳（甚至倒退），
  * 拿它做「两次调用相隔多久」的判断，一次校时就能把 40ms 窗口
- * 变成几小时或负数。CLOCK_MONOTONIC 不受改表影响。 */
+ * 变成几小时或负数。CLOCK_MONOTONIC 不受改表影响。
+ * Windows：QueryPerformanceCounter（§merge 后 agent_ui_stream 实锤，
+ * POSIX 分支的 CLOCK_MONOTONIC 在 TCC 的 winapi 头集合里不存在）。 */
 static inline I64 hub_time_mono_ms(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER bscc_qpf = {0, 0};
+    LARGE_INTEGER now;
+    if (!bscc_qpf.QuadPart) QueryPerformanceFrequency(&bscc_qpf);
+    QueryPerformanceCounter(&now);
+    return (I64)(now.QuadPart * 1000 / bscc_qpf.QuadPart);
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (I64)ts.tv_sec * 1000 + (I64)ts.tv_nsec / 1000000;
+#endif
 }
 
 static inline I64 hub_time_mono_micros(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER bscc_qpf2 = {0, 0};
+    LARGE_INTEGER now;
+    if (!bscc_qpf2.QuadPart) QueryPerformanceFrequency(&bscc_qpf2);
+    QueryPerformanceCounter(&now);
+    return (I64)(now.QuadPart * 1000000 / bscc_qpf2.QuadPart);
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (I64)ts.tv_sec * 1000000 + (I64)ts.tv_nsec / 1000;
+#endif
 }
 
 /* 休眠指定毫秒数 */
@@ -689,8 +895,20 @@ string hub_string(I32 val);
 string hub_string64(I64 val);
 
 static inline string hub_stringf(F64 val) {
+    /* ★最短往返表示（AUDIT-2026-11-21 P1-1）：%g 只有 6 位有效数字，
+     * 3.141592653589793 会被静默改成 3.14159，数值程序产出「正确的假象」。
+     * 从 1 位到 17 位逐档打印，strtod 回读与原值 bit-equal 的第一档就是
+     * 最短、且无损的十进制写法（17 位覆盖所有 IEEE-754 double）。 */
     char *buf = (char*)_bsa_alloc(64);
-    if (buf) snprintf(buf, 64, "%g", val);
+    if (!buf) return buf;
+    int p;
+    for (p = 1; p <= 17; p++) {
+        char fmt[8];
+        snprintf(fmt, sizeof(fmt), "%%.%dg", p);
+        snprintf(buf, 64, fmt, val);
+        if (strtod(buf, NULL) == val) return buf;
+    }
+    snprintf(buf, 64, "%.17g", val);
     return buf;
 }
 
@@ -957,10 +1175,42 @@ typedef Ptr FileHandle;
 /* fopen/fclose/fwrite/fread/fprintf/fflush/fseek — 这些函数由 core.bs 通过 extern "C" 直通到 C 标准库，不在这里实现。
  * 避免与内部使用 FILE* 的代码产生类型不匹配。 */
 
+/* ================================================================
+ * 路径平台映射 — POSIX "/tmp" → Windows %TEMP%（§merge 后 Windows 全量回归）
+ * 背景：套件与 BS 程序按 POSIX 惯例把临时文件写在 "/tmp/..."；Windows 上
+ * 它按「当前盘根」解析成 E:\tmp 等 —— 那正是安全软件按字面前缀拦截的
+ * 路径（§320 实锤：E:\tmp / C:\tmp / %TEMP% 同面，仓库内路径放行）。
+ * Windows 对 /tmp 的语义等价物是用户 TEMP；run.ps1 -TempRedirect 把 TEMP
+ * 指到仓库 .temp\ 时，/tmp 落盘随之进放行面。
+ * 映射只发生在 C 侧 FS 包装器（本文件）与 compiler.c 的源文件读入两处；
+ * BS 层看到的字符串（含金标里的路径字面量）保持原样。子进程侧的命令
+ * 正文由 hub_process.bs 的 proc_win_cmd 做同一口径翻译，两边落同一目录。
+ * 双槽轮转：rename(a,b)、stat+fopen 连用各占一槽，互不踩。
+ * ================================================================ */
+#ifndef _WIN32
+static inline const char *bscc_w_path(const char *p) { return p; }
+#else
+static inline const char *bscc_w_path(const char *p) {
+    static char bufs[2][1024];
+    static int rot = 0;
+    if (!p) return p;
+    size_t n = strlen(p);
+    if (n >= 4 && p[0] == '/' && p[1] == 't' && p[2] == 'm' && p[3] == 'p'
+        && (n == 4 || p[4] == '/' || p[4] == '\\')) {
+        const char *tmp = getenv("TEMP");
+        if (!tmp || !tmp[0]) tmp = getenv("TMP");
+        if (!tmp || !tmp[0]) return p;
+        int m = snprintf(bufs[rot], sizeof(bufs[0]), "%s\\%s", tmp, (n == 4) ? "" : p + 5);
+        if (m > 0 && (size_t)m < sizeof(bufs[0])) { const char *r = bufs[rot]; rot = (rot + 1) % 2; return r; }
+    }
+    return p;
+}
+#endif
+
 /* 打开文件 */
 static inline FileHandle hub_fopen(char *path, char *mode) {
     if (!path) return NULL;
-    return (Ptr)fopen(path, mode ? mode : "r");
+    return (Ptr)fopen(bscc_w_path(path), mode ? mode : "r");
 }
 
 /* 关闭文件 */
@@ -988,10 +1238,10 @@ static inline string hub_readline(FileHandle f) {
 static inline string hub_readfile(char *path) {
     if (!path) return NULL;
     struct stat _hrst;
-    if (stat(path, &_hrst) != 0) return NULL;
+    if (stat(bscc_w_path(path), &_hrst) != 0) return NULL;
     if (!S_ISREG(_hrst.st_mode)) return NULL;
     if ((unsigned long long)_hrst.st_size > (unsigned long long)HUB_READFILE_MAX) return NULL;
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen(bscc_w_path(path), "rb");
     if (!f) return NULL;
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
@@ -1008,7 +1258,7 @@ static inline string hub_readfile(char *path) {
 /* 写入文件 */
 static inline Bool hub_writefile(char *path, const string data) {
     if (!path || !data) return false;
-    FILE *f = fopen(path, "wb");
+    FILE *f = fopen(bscc_w_path(path), "wb");
     if (!f) return false;
     unsigned long long len = strlen(data);
     unsigned long long wr = fwrite(data, 1, len, f);
@@ -1045,7 +1295,7 @@ static inline U64 hub_fread(Ptr buf, U64 size, U64 count, FileHandle f) {
 static inline Bool hub_file_exists(char *path) {
     if (!path) return false;
 #ifdef _WIN32
-    return _access(path, 0) == 0;
+    return _access(bscc_w_path(path), 0) == 0;
 #else
     return access(path, F_OK) == 0;
 
@@ -1057,7 +1307,7 @@ static inline I64 hub_file_size(char *path) {
     if (!path) return -1;
 #ifdef _WIN32
     struct _stat st;
-    if (_stat(path, &st) != 0) return -1;
+    if (_stat(bscc_w_path(path), &st) != 0) return -1;
 #else
     struct stat st;
     if (stat(path, &st) != 0) return -1;
@@ -1075,7 +1325,7 @@ static inline I64 hub_ftell(FileHandle f) {
 /* 删除文件 */
 static inline I32 hub_file_remove(char *path) {
     if (!path) return -1;
-    return (I32)remove(path);
+    return (I32)remove(bscc_w_path(path));
 }
 
 /* 文件权限与目录操作 */
@@ -1084,7 +1334,7 @@ static inline I32 hub_chmod(char *path, U32 mode) {
     /* Windows 无 chmod；_chmod 只认 _S_IREAD/_S_IWRITE 两个位，传 Unix 的
        0644/0755 会被截断成「只读/可写」。这里按可写位折算，让 .bs 侧
        「让文件可写」的意图成立（只读文件是 Windows 上最常见的实际需求）。 */
-    return (I32)_chmod(path, (mode & 0200) ? _S_IWRITE : _S_IREAD);
+    return (I32)_chmod(bscc_w_path(path), (mode & 0200) ? _S_IWRITE : _S_IREAD);
 #else
     return (I32)chmod(path, (mode_t)mode);
 #endif
@@ -1101,14 +1351,14 @@ static inline I32 hub_chown(char *path, U32 uid, U32 gid) {
 static inline I32 hub_mkdir(char *path, U32 mode) {
 #ifdef _WIN32
     (void)mode;
-    return (I32)_mkdir(path);
+    return (I32)_mkdir(bscc_w_path(path));
 #else
     return (I32)mkdir(path, (mode_t)mode);
 #endif
 }
 static inline I32 hub_rmdir(char *path) {
 #ifdef _WIN32
-    return (I32)_rmdir(path);
+    return (I32)_rmdir(bscc_w_path(path));
 #else
     return (I32)rmdir(path);
 #endif
@@ -1792,7 +2042,7 @@ static inline void hub_x11_close(void) {
 
 /* 删除文件 */
 static inline I32 hub_unlink(char *path) {
-    return (I32)unlink(path);
+    return (I32)unlink(bscc_w_path(path));
 }
 
 /* ================================================================
@@ -2034,6 +2284,16 @@ static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path)
  *   · 函数指针全部经 GetProcAddress 从 crypt32.dll 取；
  *   · CERT_CONTEXT 只声明**前三个字段**（编码类型 / 内容指针 / 内容长度）——
  *     枚举只读这三个，其余字段占位即可（结构体前缀布局是 ABI 的一部分，不会变）。
+ *
+ * ★「ROOT」库的打开口径（2026-11-22 本机实测，判据可重跑，见 bug.md §403）：
+ *   · `CertOpenSystemStoreA(NULL, "ROOT")` → NULL + GetLastError()=5（ACCESS_DENIED），此路不通；
+ *   · `CertOpenStore(CERT_STORE_PROV_SYSTEM, …, LOCAL_MACHINE|READONLY, "ROOT")`
+ *     → 打开**成功**但枚举 **0** 张 —— 拿到一个空库，是最坏的一种：不报错，只是空；
+ *   · 同一调用把 `pvPara` 换成 `L"ROOT"` → 枚举 **53** 张。
+ *   ⇒ `pvPara` 必须给**宽字符**（crypt32 内部按 UTF-16 解这个名字）。
+ *   ★张数口径：certutil / 注册表 HKLM\…\SystemCertificates\ROOT\Certificates 是 **13** 张
+ *     （用户态去重视图），而 `CertEnumCertificatesInStore` 枚举的是库内**全部上下文** ⇒
+ *     53 ≠ 多写了 40 张，是两种口径。判据（非空 / added==n / 逐张可回查）不依赖具体张数。
  * ================================================================ */
 #ifdef _WIN32
 typedef struct hub_cert_ctx {
@@ -2080,19 +2340,19 @@ static inline I32 hub_win_root_pem_write(char *path) {
     if (!path) return -1;
     HMODULE h = LoadLibraryA("crypt32.dll");
     if (!h) return -1;
-    void * (WINAPI *pOpen)(void *, const char *) =
-        (void * (WINAPI *)(void *, const char *))GetProcAddress(h, "CertOpenSystemStoreA");
     hub_cert_ctx * (WINAPI *pEnum)(void *, hub_cert_ctx *) =
         (hub_cert_ctx * (WINAPI *)(void *, hub_cert_ctx *))GetProcAddress(h, "CertEnumCertificatesInStore");
     int (WINAPI *pCloseStore)(void *, unsigned long) =
         (int (WINAPI *)(void *, unsigned long))GetProcAddress(h, "CertCloseStore");
-    void * (WINAPI *pOpenFile)(const char *, const char *, unsigned long) =
-        (void * (WINAPI *)(const char *, const char *, unsigned long))GetProcAddress(h, "CertOpenStore");
-    if (!pOpen || !pEnum || !pCloseStore) return -1;
-    (void)pOpenFile;
-    void *store = pOpen(NULL, "ROOT");
+    void * (WINAPI *pOpenStore)(const void *, unsigned long, void *, unsigned long, const void *) =
+        (void * (WINAPI *)(const void *, unsigned long, void *, unsigned long, const void *))GetProcAddress(h, "CertOpenStore");
+    if (!pOpenStore || !pEnum || !pCloseStore) return -1;
+    /* CERT_STORE_PROV_SYSTEM = (LPCSTR)10；X509_ASN_ENCODING|PKCS_7_ASN_ENCODING = 0x10001；
+       CERT_SYSTEM_STORE_LOCAL_MACHINE|CERT_STORE_READONLY_FLAG = 0x28000。
+       wincrypt.h 的数值随 SDK 不变，但 tcc 内嵌头没有它 ⇒ 自备（与上面 GetProcAddress 同一条理由）。 */
+    void *store = pOpenStore((const void *)(uintptr_t)10, 0x10001UL, NULL, 0x28000UL, L"ROOT");
     if (!store) return -1;
-    FILE *f = fopen(path, "wb");
+    FILE *f = fopen(bscc_w_path(path), "wb");
     if (!f) { pCloseStore(store, 0); return -1; }
     hub_cert_ctx *c = NULL;
     I32 n = 0;
@@ -2492,7 +2752,7 @@ static inline Ptr hub_ptr_call1(Ptr fn, Ptr arg) {
 static inline I32 hub_stat(const char* path, Ptr buf) {
 #ifdef _WIN32
     struct _stat st;
-    int ret = _stat(path, &st);
+    int ret = _stat(bscc_w_path(path), &st);
 #else
     struct stat st;
     int ret = stat(path, &st);
@@ -2693,7 +2953,7 @@ static inline I32 hub_termios_set_baud(I32 fd, I32 baud_code) {
 void hub_term_restore(void);
 
 static inline I32 hub_rename(const char* old_path, const char* new_path) {
-    return rename(old_path, new_path);
+    return rename(bscc_w_path(old_path), bscc_w_path(new_path));
 }
 
 #ifdef _WIN32
@@ -2717,7 +2977,7 @@ typedef struct {
 
 static inline Ptr hub_opendir(const char* path) {
     char pattern[4096];
-    int n = snprintf(pattern, sizeof(pattern), "%s\\*", path);
+    int n = snprintf(pattern, sizeof(pattern), "%s\\*", bscc_w_path(path));
     if (n <= 0 || (size_t)n >= sizeof(pattern)) return NULL;
     BsccDirIter *it = (BsccDirIter *)malloc(sizeof(BsccDirIter));
     if (!it) return NULL;
