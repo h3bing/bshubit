@@ -27257,6 +27257,118 @@ T-NET-11 立项时写的缺口是「7 个协议（ssh/smtp/pop3/imap/ftp/mqtt/re
   「计数型金标被单侧实现写死」（§414）与「基线没跟上被验对象」（本节），
   两者都在合并后**当场定位、当场修掉**，且都留下了独立对照。
 
+## §416 （2026-11-23）GUI 系统审查与现代化：主题基线 `modern` + **热加载/动态展示**（第 33 道门）
+
+**这一片做了什么**：按「全面审查 gui 系统、外观尽量现代、少自绘（可用 SVG/emoji）、
+主要服务热加载与动态展示」的要求，把 L4/L6 的 GUI 层从**结构审查**推进到**外观基线**
+与**帧源抽象**两件事上，各自留下独立读数。
+
+### 一、审查结论先纠两处偏差（不是「找bug」，是防止把已有能力当缺失再造一份）
+
+- **SVG 早已接入**：`gui_image_draw` 里 `when r.src == 1:` → `gui_icon_svg_geom` +
+  `gui_svg_paint(..., s.fg)`，矢量图标与位图**同一条上色口径**（色取样式 fg，
+  一份几何画任何色）。⇒ 不需要「新加 SVG 支持」。
+- **选择组标记早已字形化**：`GUI_SYM_RADIO_ON/OFF`、`CHECK_ON/OFF`、`CHEV_DOWN/RIGHT`
+  经 `hub_font_draw_cp` 落墨，radio_group / check_group / select **共用**
+  `gui_group_marks_paint` ——「标记只有字形这一份」的纪律在合并前就已成立。
+  实测 LXGW WenKai 的字形覆盖（`hub_ttf_char_to_gid`）：✓2713 ◻25FB ◼25FC ●25CF
+  ○25CB ◉25C9 ◎25CE ▪25AA ▫25AB ▶25B6 ▼25BC ▴25B4 ★2605 ☆2606 有；
+  ✔2714 ✅2705 ☑2611 ☐2610 ⬤2B24 ▸25B8 ▾25BE ⚙2699 ✦2726 ↺21BA ❤2764 ✕2715 ✖2716 缺
+  ——**缺的那批不许靠「再画一个方块」补**，那是自绘回潮。
+
+### 一½、审查顺手抓到的真缺陷：`gui_interact` 的「无样式」漏了两格
+
+- **`gi_measure_rows` 裸解引用**：`let sty := gui_style_for(w)` 后直接
+  `*(sty as *GuiStyle)` —— `gui_style_for` 的口径是「自带 > 帧级默认 > **无**」，
+  无样式时回 0，这一格就是空指针读。⇒ 补 `when sty == 0: return GUI_ERR_THEME`
+  （与同文件其余 measure 槽同一条纪律，此前只有它漏）。
+- **`gi_slider_set` 同样裸解引用且无法出声**（返回 `Void`）：点/拖滑杆而样式缺席时
+  既崩又没处报。⇒ 签名改 `-> I32`（成功回 1=吞掉事件，负码=专属失败），
+  `gi_event_slider` 的三处调用改为 `return gi_slider_set(...)` 直接传播。
+- **判空下沉到度量三腿**：`gi_line_px` / `gi_pads_v` / `gi_pads_h` 都直接
+  解引用传入的 `sty`，而 `gui_interact` 里另三处（列表行、折叠头、滑杆命中）
+  只把它们当数字用 —— 在**度量腿里**各判一次（`sty==0` → 行高 16、pad 0），
+  调用点不再各判，避免「同一条规则写三处」。既有金标不受影响：
+  现有用例都带主题/帧默认样式，**够不到** `sty==0` 那一格。
+
+### 二、外观基线：新增 `resource/themes/modern.json`，并把「页面底色」从字面量收回到主题
+
+- **modern.json**（2026-11-23 起的外观基线）：`fg #171A20 / bg #F4F6F8ff /
+  accent #2E6BFF / border #E4E8EE`，`pad [10,6,10,6]`，圆角 **8 / 10 / 14 三档**
+  （控件 8、列表类容器 10、模态 14），`font_px 15 / line_px 22`；tones 五档
+  （text / muted `#6B7480` / danger `#E5484Dff` / accent_soft `#EAF0FFff` / surface `#FFFFFFff`）；
+  kinds 18 件各有独立 padding/圆角（button 蓝底白字胶囊感、input/select 8、
+  list_rows/table_view/collapse/radio_group/check_group 10、progress/slider 6、switch 10）。
+- **`light.json` 复制为 `classic.json` 留档**，默认主题切 modern —— 切换只需改
+  `bs_client.bs` 的一行常量，两条旧配色仍在库里可对照。
+- **页面底色不再硬编码**：`bs_client` 旧写一格米白 `hub_color_rgba(247,246,243)`
+  （主题里改 `bg` 也没人看得见底色），现三处统一读**主题基线 bg** ——
+  `CL_FRAME_STYLE`（bs_client）、`GA_FSTY`（gui_app 的 `ga_page_color()`）、
+  demo 的局部 `fsty`。「外观一律取自样式」这条纪律原先在底色这一格留了口子，本节补上。
+- **读数**：`.temp/demo.exe --out .temp/gui_modern2 --size 520x420` 出图目视确认
+  （圆角卡片、浅边、蓝 accent、胶囊进度条、字形 radio/checkbox 标记）；
+  `bash tests/run.sh gui_` → **PASS=16 FAIL=0**；`gui_interact_graded` 用例的主题参数
+  同步改传 modern（用例自己指定主题文件，是它的夹具而非默认值）。
+
+### 三、热加载/动态展示：`--src` / `--follow` / `--poll`
+
+- **换源不换语义**：`--src <文件>` 把主循环的读行腿从 stdin 换到文件（同一条
+  `cl_read_line`，读完即止，与管道同 EOF 语义）。切页 / 热加载 / 推送因此是
+  **同一条代码路径**（`gui_win_apply` 判 rev）。
+- **尾随追加**：`--follow` 读到 EOF 不退出 —— 按 `--poll` 毫秒重开文件并
+  `hub_fseek(f, src_off, SEEK_SET)` 回到**已读字节数**（`hub_ftell` 逐帧记账）。
+  ★只记偏移、**不重放旧行**：重放会让同一帧把 rev 反复顶回去，「动态展示」退化成闪烁。
+- **统计行带源**：`帧=.. 渲染=.. 过期=.. 关闭=.. 出错=..（源=stdin|.temp/frames.txt）`
+  —— 「它刚才在读什么」是排障第一问，写进读数而不是靠人回忆。
+
+### 四、第 33 道门 `tests/gui_hot_reload_gate.sh`（金标 5 行）
+
+判据全部落在**外部可见物**上（PPM 产物名 + 子进程统计行），不引用实现内部状态：
+
+| 档 | 场景 | 判线 |
+|---|---|---|
+| ① | `--src` 单帧回放 | `once_frames=帧=1 渲染=1`、`once_products=pp1-r1.ppm` |
+| ② | `--follow` + 运行中追加 rev+1 | `follow_products=pp1-r1.ppm,pp1-r2.ppm` |
+| ③ | **不带** `--follow` 同样追加 | `once_has_r2=0`（脚本内另有一道语义闸：不跟随却出 r2 ⇒ 当场红，判据作废） |
+
+★③是②的**对照臂**：没有它，「尾随」在读数上恒真。
+★②档的读数**只认产物**：长驻态终局是「被杀」，stdio 缓冲里的统计行会丢
+（这是杀法的必然后果，不是实现缺陷）；rev 必须递增才会落 `r2`，
+「重放旧行」的读数是 `r1` 再画一次 —— 两者分得开。
+
+### 五、这轮踩的两个真实的坑（编译器接受、运行才现形）
+
+1. **`return` 被工具改写缩进后跑出 `when` 块**：`when f == 0: cl_errln(...); return 1`
+   被改成 `return 1` 与 `when` 同级 ⇒ `--src` 模式**无条件退出**、且**零诊断**
+   （连「打不开」都不打印）。编译期毫无意见。⇒ 纪律：**参数解析/分支类的改动，
+   必须有一次真实运行**，别拿「编译通过」当验证。
+2. **BS 的两个语法边界**（都是这轮实测，不是推测）：
+   ① 实参位置不允许 `when ... else ...` 表达式（E0004「不支持 when 表达式」）——
+   要先给局部变量赋值再传入；
+   ② 字符串字面量**不许跨行**：一行 `
+` 被断成两行后，编译器把后续 tokens
+   当成顶层语句，报的是「未定义标识符 store/rend/t」+「return 不在函数内」，
+   **离真正的病灶隔了十几行** —— 诊断指向别处时，先怀疑最近那处「能编译但很怪」的改动。
+
+### 六、收口读数
+
+- 两编译器差分：`bin/bscc` 与 `bin/bshost` 编译 `L6-app/gui/bs_client.bs`
+  产物**逐字节相同**（`cmp` 通过）；`bor_gate` PASS（含 bsclientgui 与源码一致）。
+- `bash tests/all_gates.sh --gate=gui_hot_reload_gate.sh` → **PASS（9.9s / 上限 120s）**；
+  聚合器现算 **33 道**（天花板合计 6600s），头部表与 GATES 数组同步加行。
+- 全量金标：`SCOPE=315（PASS 267 + FAIL 0 + SKIPPED 48）rc=0`
+  （★与 §415 的 314/266 逐只归因：**+1 = `tests/cases/gui_fit_measure.bs`**，
+  它落在 §415 收口提交 692a807 里、而 §415 那次读数跑在其之前 —— 不是本轮新增）。
+- 全量门禁 `tests/all_gates.sh`：**33 道，32 PASS + 1 FAIL**（逐道合计 1541.7s /
+  天花板 6600s；最慢三道 = gatebite 694.8s、sema_cross 275.5s、scan 184.7s）。
+  唯一红 = `subtitle_aref_gate`（**环境**：本机缺 pysrt / webvtt-py，D-15），
+  与 §415 同一格，不是本轮引入。新门 `gui_hot_reload_gate` **PASS（9.7s / 上限 120s）**。
+- ★中途一次真实漂移（当场抓获）：`bor_gate` 一度红 `bor.bsclientgui fail` ——
+  因为 `bs_client.bs` import 了 `gui_interact.bs`，而我在重建 `bin/bsclientgui`
+  **之后**才修 `gui_interact` ⇒ 交付件与源码漂了。重建后 `bor_gate` PASS，
+  且 `bin/bscc` 与 `bin/bshost` 两侧产物 `cmp` 逐字节相同。
+  教训与 §411 同族：**改了被 import 的层，所有 import 它的交付件都要重建**。
+
 ## §145 T-NET-11 收口：把探测升级成正式门禁，以及**门禁自己先坏了一次**
 
 **这一片做了什么**：把 T-NET-11 的「实现 + 端到端探测」推进到**正式门禁**

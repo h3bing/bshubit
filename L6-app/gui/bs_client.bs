@@ -48,8 +48,10 @@ const CL_FONT_W: U32 = 512
 const CL_FONT_H: U32 = 512
 # 主题**不在代码里**：gui_theme 的装载纪律是「未装载不许有内置默认兜底」——
 # 兜底会掩盖「主题文件缺失」，画出一屏看起来对的界面，而人恰恰看不出它缺了主题。
-# 默认主题是**文件**（`resource/themes/light.json`），走同一条装载腿，让「它从哪来」可追。
-const CL_THEME_DEF: Ptr = "resource/themes/light.json" as Ptr
+# 默认主题是**文件**（`resource/themes/modern.json`），走同一条装载腿，让「它从哪来」可追。
+# `modern` 是 2026-11-23 起的外观基线（浅边 + 8/10/14 三档圆角 + accent `#2E6BFF`）；
+# `light.json` 与 `classic.json` 是同构旧配色留档（切换只需改这一行，见 §十五设计令牌）。
+const CL_THEME_DEF: Ptr = "resource/themes/modern.json" as Ptr
 
 let CL_OUT: Ptr = "/tmp/bsh_gui" as Ptr
 let CL_TTF: Ptr = 0 as Ptr
@@ -60,6 +62,16 @@ let CL_H: I32 = 240
 let CL_FONT_PTR: Ptr = 0 as Ptr
 let CL_BAKER: Ptr = 0 as Ptr
 let CL_FRAME_STYLE: Ptr = 0 as Ptr
+
+# 帧源：默认 stdin（一行一帧）。`--src <文件>` 把同一个读行腿换到文件上 ——
+# 「切页 / 热加载 / 推送」在客户端是同一条代码路径（gui_win_apply 判 rev），
+# 换源不换语义。`--follow` 再进一步：读到 EOF 不退出，按 `--poll` 毫秒重开
+# 并 seek 回**已读字节数**继续（tail -f 口径）—— 动态展示因此可以靠
+# 「往文件里追加一行帧」驱动，不必先有 socket。
+let CL_SRC: Ptr = 0 as Ptr
+let CL_FOLLOW: I32 = 0
+let CL_POLL_MS: I32 = 200
+const CL_SEEK_SET: I32 = 0       # 与 libc SEEK_SET 同值；seek 只用于「回到我已读到的那一格」
 
 # ----------------------------------------------------------------
 # 工具
@@ -320,10 +332,32 @@ fn main() -> I32:
             i = i + 1
             when i < n:
                 cl_parse_size(hub_argv(i) as Ptr)
+        else when hub_str_eq(arg, "--src"):
+            i = i + 1
+            when i < n:
+                CL_SRC = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--follow"):
+            CL_FOLLOW = 1
+        else when hub_str_eq(arg, "--poll"):
+            i = i + 1
+            when i < n:
+                let pv: Ptr = hub_argv(i) as Ptr
+                let pk: I32 = 0
+                let pa: I32 = 0
+                loop:
+                    let pc: I32 = ptr_read_u8(ptr_add(pv, pk)) as I32
+                    when pc >= 48 && pc <= 57:
+                        pa = pa * 10 + (pc - 48)
+                        pk = pk + 1
+                    else:
+                        break
+                when pa > 0:
+                    CL_POLL_MS = pa
         else when hub_str_eq(arg, "--help") || hub_str_eq(arg, "-h"):
             hub_println("用法: bsclientgui [--out 输出目录] [--ttf 字体] [--icons 图集] [--theme 主题文档] [--size WxH]" as string)
+            hub_println("     [--src 帧文件] [--follow] [--poll 毫秒]  —— 帧源换文件；--follow 尾随追加（热加载/动态展示）" as string)
             hub_println("stdin 一行一帧：A2UI 直出树文本，或 JSON-RPC 反向请求 ui/show（含 \"jsonrpc\" 即按后者解，带 id 回一行确认到 stdout）；" as string)
-            hub_println("主题从**文件**装载（默认 resource/themes/light.json），装载失败即退出——" as string)
+            hub_println("主题从**文件**装载（默认 resource/themes/modern.json），装载失败即退出——" as string)
             hub_println("不提供内置兜底主题（那会掩盖「主题缺失」，画出看起来对的界面）。" as string)
             hub_println("帧统计以 JSON 一行收尾在 stdout" as string)
             return 0
@@ -438,7 +472,17 @@ fn main() -> I32:
     when win == 0:
         cl_errln("bsclientgui: 窗口创建失败" as Ptr)
         return 1
+    # 帧源：默认 stdin；`--src` 把同一条读行腿换到文件（读完即止，与管道同语义）
     let f: Ptr = hub_stdin()
+    when CL_SRC != 0:
+        f = hub_fopen(CL_SRC, "r" as Ptr)
+        when f == 0:
+            cl_errln("bsclientgui: 帧源文件打不开（--src）。文件名写错与权限不够是两回事，这里不猜——" as Ptr)
+            return 1
+    # `--follow`：EOF 不是结束而是「等」—— 按 --poll 毫秒重开、seek 回**已读字节数**。
+    # 只记已读偏移（hub_ftell）不重放旧行：重放会让同一帧把 rev 反复顶回去，
+    # 「动态展示」就退化成闪烁。
+    let src_off: I64 = 0
     let frames: I32 = 0
     let rendered: I32 = 0
     let stale: I32 = 0
@@ -447,6 +491,15 @@ fn main() -> I32:
     loop:
         let line: Ptr = cl_read_line(f)
         when line == 0:
+            when CL_FOLLOW != 0 && CL_SRC != 0:
+                hub_sleep_ms(CL_POLL_MS as U32)
+                hub_fclose(f)
+                f = hub_fopen(CL_SRC, "r" as Ptr)
+                when f == 0:
+                    break
+                when hub_fseek(f, src_off, CL_SEEK_SET) != 0:
+                    break
+                continue
             break
         # 先解复用再 apply：JSON-RPC 行由 cl_rpc_frame 取树并回确认，
         # 直出树文本走老路 —— 两种形状殊途同归到同一段渲染
@@ -455,6 +508,8 @@ fn main() -> I32:
             rc = cl_rpc_frame(win, line)
         else:
             rc = gui_win_apply(win, line)
+        when CL_FOLLOW != 0:
+            src_off = hub_ftell(f)
         ptr_free(line)
         frames = frames + 1
         when rc == GUI_ERR_OK:
@@ -482,7 +537,11 @@ fn main() -> I32:
                 else:
                     let s: Ptr = gui_surface_create(CL_W, CL_H, 4, 8 as U8, HUB_IMG_FMT_RGBA as U8)
                     when s != 0:
-                        gui_surface_fill(s, hub_color_rgba(247 as U8, 246 as U8, 243 as U8, 255 as U8))
+                        # 页面底 = **主题基线 bg**，不是字面量：本层旧写的一格米白
+                        # (247,246,243) 让主题里改了 `bg` 也没人看得见底色，
+                        # 而「外观一律取自样式」那条纪律在底色这一格留了口子。
+                        let base: GuiStyle = *(CL_FRAME_STYLE as *GuiStyle)
+                        gui_surface_fill(s, hub_color_unpack_rgba(base.bg))
                         # paint 回的是**画了几件**（正数）——不是 0/1 成败码（gui_paint_node 累加）
                         let prc: I32 = gui_surface_paint(s, gui_win_root(win))
                         when prc < 0:
@@ -509,7 +568,13 @@ fn main() -> I32:
         else:
             hub_fprintf(hub_stderr(), "bsclientgui: 帧被拒 rc=%d\n" as Ptr, rc)
 
-    hub_fprintf(hub_stderr(), "bsclientgui: 帧=%d 渲染=%d 过期=%d 关闭=%d 出错=%d\n" as Ptr, frames, rendered, stale, closed, failed)
+    when CL_SRC != 0:
+        when f != 0:
+            hub_fclose(f)
+    let srcname: Ptr = "stdin" as Ptr
+    when CL_SRC != 0:
+        srcname = CL_SRC
+    hub_fprintf(hub_stderr(), "bsclientgui: 帧=%d 渲染=%d 过期=%d 关闭=%d 出错=%d（源=%s）\n" as Ptr, frames, rendered, stale, closed, failed, srcname)
     hub_fprintf(hub_stdout(), "{\"frames\":%d,\"rendered\":%d,\"stale\":%d,\"closed\":%d}\n" as Ptr, frames, rendered, stale, closed)
     gui_icon_free(store)
     ptr_free(store)

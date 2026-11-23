@@ -644,6 +644,13 @@ GUI_WIN_NEW ──帧(page/tree)──▶ GUI_WIN_SHOWN ──整树替换──
   不接 `hub_statemachine` 的原因是 L3 现状的硬伤：`hub_sm_add_transition` **按值**收
   `HubStateMachine`，链表头写不回调用方那一份，转移根本装不进去。这一处不是设计选择，
   是被审者的实测结论，记在这里；P3 接回原生状态机时**这张表整块删掉**，不留两份「同一个状态机」。
+- **帧源有三种，读行腿只有一条**（2026-11-23 §416）：默认 **stdin**（一行一帧，管道同 EOF 语义）；
+  `--src <文件>` 把同一条 `cl_read_line` 换到文件上（读完即止）；
+  `--follow` 再进一步 —— EOF **不是结束而是「等」**：按 `--poll` 毫秒重开文件，
+  并 `hub_fseek(f, src_off, SEEK_SET)` 回到 `hub_ftell` 逐帧记下的**已读字节数**。
+  ★只记偏移、**不重放旧行**：重放会让同一帧把 rev 反复顶回去，「动态展示」退化成闪烁。
+  这条路径由第 33 道门 `tests/gui_hot_reload_gate.sh` 钉住（跟随追加必出 r2、
+  不跟随追加**不得**出 r2 —— 后者是前者的对照臂）。
 
 ---
 
@@ -1095,6 +1102,21 @@ tests/cases/
 > 这一章是本仓 GUI 的**视觉单一真相**：颜色、间距、尺寸、符号四类令牌的定义与派生公式。
 > 引擎里不允许出现这一章之外的魔法数。
 
+### 15.0 默认主题 = `resource/themes/modern.json`（2026-11-23 §416）
+
+- **它是文件不是代码**：默认值就是 `bs_client.bs` 的一行常量
+  `CL_THEME_DEF = "resource/themes/modern.json"`，换主题改这一行即可 ——
+  装载腿只有一条，`--theme` 覆盖同一条腿，「它从哪来」始终可追。
+- **基线读数**（u = `font_px` = 15）：`fg #171A20` / `bg #F4F6F8ff` /
+  `accent #2E6BFF` / `border #E4E8EE`；`line_px` 22（≈1.47u）；圆角**三档**
+  8（控件）/ 10（列表类容器）/ 14（模态）；`tones` 五档 = text / muted `#6B7480` /
+  danger `#E5484Dff` / accent_soft `#EAF0FFff` / surface `#FFFFFFff`。
+- **`classic.json` 与 `light.json` 是同构旧配色留档**（前者是后者的复制），
+  不删：切换前后可对照，且「外观一律取自样式」的纪律不禁留档。
+- **页面底色也走主题**：三处壳（`bs_client` 的 `CL_FRAME_STYLE`、`gui_app` 的
+  `ga_page_color()`、demo 的 `fsty`）都以主题基线 `bg` 铺底 ——
+  早先是字面量米白 `(247,246,243)`，改主题 `bg` 时**底色不动**，那是一格漏洞。
+
 ### 15.1 标准来源与选型裁决
 
 - **A2UI 1.0 的哲学与本仓既有纪律同构**：v1.0 把协议层的 `theme` 属性**整个移除**
@@ -1128,7 +1150,7 @@ tests/cases/
 | **触控下限** | 可点件高 ≥ `line_px` | 22 | 布局裁决 |
 
 间距统一：同类件的 `pad` 取**同一组 u 的倍数**（字段件 `[u*3/4, u/2]`＝[12,7]@16、
-卡片件 `[12,8]`＝[u*3/4, u/2]、小件 `[u/4, u/8]`）—— `light.json` 全表按此核对，
+卡片件 `[12,8]`＝[u*3/4, u/2]、小件 `[u/4, u/8]`）—— `modern.json` 全表按此核对，
 select 与 input 同为字段件故同尺。
 
 ### 15.3 与 A2UI 1.0 Basic Catalog 的组件对照
