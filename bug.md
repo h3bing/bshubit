@@ -27231,6 +27231,32 @@ T-NET-11 立项时写的缺口是「7 个协议（ssh/smtp/pop3/imap/ftp/mqtt/re
   且重算要有**独立对照**（此处用 origin 快照跑出旧读数自证），
   否则就成了「照着远程的数字改本地的实现」—— 那才是真的把门改松。
 
+## §415 （2026-11-23）合并收口读数：**31/32 道门禁 PASS**，唯一红门是「本机缺第三方库」而非实现
+
+- **最终读数**（合并 ba9dcb6 + 收口 5c5ed75 之后重跑）：
+  - 全量金标：`SCOPE=314（PASS 266 + FAIL 0 + SKIPPED 48）rc=0`；
+  - `tests/all_gates.sh`：**32 道，31 PASS + 1 FAIL**（gatebite 683.8s < 上限 1500s）。
+- **红的那一道 = `subtitle_aref_gate`**，成因已钉死为**环境**：
+  它用外部独立裁判（`ref_subtitle.py` 起子进程做第三方库复核），需要
+  `pysrt` 与 `webvtt`。本机装不上 —— 用仓库自带解释器建 venv 后
+  `pip install pysrt webvtt-py` **10 分钟超时无果**（出网不可用）⇒
+  子进程 `ModuleNotFoundError: No module named 'pysrt'`，被门 `2>&1`
+  并入实际输出。同门金标 7 行（`srt.ok` / `srt.overlap-split` / `srt.strip-cue` /
+  `ass.cjk.ok` / `ass.inline-style.ok` / `vtt.meta` / `vtt.crlfvtt`）逐条比对**全 OK**。
+  ⇒ 立 **D-15**（P3，未消），与 §107 同族；**不改判据、不删金标**
+  （把门改到不再检查，正是「恒红的门等于没有门」的反面）。
+- **合并中带出的两处修**：
+  - `tests/data/hub_http2_inject_base.bs` 落后于被验对象
+    （旧版 `ptr_alloc(64)` vs 现版 96 + §HEAPGUARD 说明）⇒
+    `inject_base_sync.sh` 判红（注入会回滚修复）。逐字节同步后单门复跑
+    **PASS（150 对 0 diff）**。这是 D-11 ③ 那一族「修了实现忘了基线」的实例。
+  - `DEBT.md` union 出**同编号两条 D-08**（本地「L4–L6 329 个零引用」 +
+    远程「CKB 索引容量」）⇒ 后者重排为 **D-14** 并置于末尾
+    （该门按**文件顺序**读编号，见 §413 同源教训），`debt_ledger` PASS 15 条。
+- **结论**：合并本身不引入新的实现缺陷；两处红分别是
+  「计数型金标被单侧实现写死」（§414）与「基线没跟上被验对象」（本节），
+  两者都在合并后**当场定位、当场修掉**，且都留下了独立对照。
+
 ## §145 T-NET-11 收口：把探测升级成正式门禁，以及**门禁自己先坏了一次**
 
 **这一片做了什么**：把 T-NET-11 的「实现 + 端到端探测」推进到**正式门禁**

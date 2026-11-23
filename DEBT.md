@@ -256,4 +256,27 @@
 - 消账: 把 `cap` 改成按真实规模给（或直接 `ckb_index_new(65536)`），然后
   ① `run.sh =ckb_index` / `=ckb_tools` 复跑；② 在 `ckb_index` 金标里加一条
   「宿主真实扫描的单元数 > 4096」的判线，让容量回退时会红。
-
+
+
+## D-15 本机跑不了 `subtitle_aref_gate`：外部独立裁判依赖 `pysrt` / `webvtt-py`，而本机 **pip 出网超时**
+
+- 登记: 2026-11-23
+- 严重度: P3
+- 现状: 未消
+- 消账: 在**有网**的机器上装依赖（见下）后本门转绿；本机 `all_gates.sh`
+  的汇总里它就是那「1 道红」，且已写明成因 —— 不算「静默红」
+- 现状：all_gates 32 道里**唯一**的红门就是它（2026-11-23 合并收口实测
+  **31 PASS + 1 FAIL**）。它判的是 `.srt` / `.vtt` / ASS 归一化与字幕块解析，
+  金标 `tests/expected/subtitle_aref.out` 共 7 行、由第三方库复核。
+- 成因（**不是实现问题**）：门内 `ref_subtitle.py` 用 `PY = $SUB_REF_PY`（默认
+  `/tmp/vv/bin/python3`）起子进程做复核，需要 `pysrt` 与 `webvtt`。本机装不上：
+  用仓库自带解释器建 venv 后 `pip install pysrt webvtt-py` **10 分钟超时无果**
+  （出网不可用）⇒ 子进程 `ModuleNotFoundError: No module named 'pysrt'`，
+  该异常被门 `2>&1` 并入实际输出 ⇒ `RESULT: FAIL`。
+- 负面对照（说明判据本身没坏）：同一份金标 7 行 `OK` 全在，
+  `srt.ok n=2` / `srt.overlap-split n=3` / `srt.strip-cue n=3` 三条主口径逐条比对通过；
+  红的只是**外部复核那一段**。
+- 修法：在**有网**的机器上 `python -m venv /tmp/vv && /tmp/vv/bin/pip install pysrt webvtt-py`
+  后本门即绿；本机可用 `SUB_REF_PY=<装了依赖的解释器>` 覆盖。
+  ★不要为了让它变绿去改判据或删金标 —— 那正是「恒红的门等于没有门」的反面：
+  **把门改到不再检查**。此条与 §107（本机缺 Ruby/Valgrind/cJSON 同源）同族。
