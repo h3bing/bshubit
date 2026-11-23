@@ -27193,6 +27193,44 @@ T-NET-11 立项时写的缺口是「7 个协议（ssh/smtp/pop3/imap/ftp/mqtt/re
 
 ---
 
+## §414 （2026-11-23）合并 gitee/master 后**两条金标读数过时**：本地与远程在 `gui_widget` / `agent` 上**双向分叉**，金标是单值的
+
+- **现象**：merge 完成、重建两编译器 + 四件交付件之后，全量金标回归
+  `SCOPE=314 PASS=264 FAIL=2`，两条都是「output mismatch」：
+  - `tests/expected/fnptr_ops.out`：`0 12` vs 实跑 `0 20`；
+  - `tests/expected/agent_host.out`：`t29.row-is-render ... got=2552 want=2552`
+    vs 实跑 `got=2551`。
+- **根因不是「实现坏了」，是两边各走了一段**：
+  - `L4-domain/gui/gui_widget.bs`：本地在册 **20** 件控件
+    （12 件首批 + `select`/`slider`/`switch`（§300）+ `checkbox`/`divider`（§301）
+    + `modal`（§306）+ `datetime`（§310）+ `video`（§311）），
+    `WIDGET_N=20` 与表体 20 行自洽；origin/master 只有 **12** 件。
+    ⇒ 远程新增的 `fnptr_ops` 用例把 `widget_ops_n()` 的读数写成了 12。
+  - `L6-app/agent/`：本地领先 origin 若干处实质修复
+    （`tools/registry.bs` 的目录缓冲**先量后配**取代定长截断、
+    `tool_common.bs` / `tool_compile.bs` / `tool_path.bs` 若干），
+    `prompt_build.bs` 另有 §396 的释放前抹身份；系统提示文本因此与
+    origin 单侧读数差 1 字节。
+  - **判据（§209「裁判必须是别人」）**：把 `origin/master` 用 `git archive`
+    导出到 `.temp/origin_wt`（补 `tcc/`），用**同一个** `bin/bscc` 跑
+    **origin 版** `tests/cases/agent_host.bs` ⇒ `t29.row-is-render got=2552`
+    —— 与 origin 金标一致。⇒ 2552/12 是**远程单侧实现的读数**，
+    2551/20 是**合并后实现**的读数，差异来自源码而非环境或量具。
+- **处理**：两条金标按合并后实现更新（`0 12 → 0 20`、`2552 → 2551`）。
+  ★这两格**本来就不是断言**：`fnptr_ops` 打印的是 `widget_ops_n()` 的当前值，
+  `t29.row-is-render` 的期望值由用例**动态**取 `pb_bytes_last(host_prompt(h))`
+  代入（`code(...)` 第三参），`got` 与 `want` 恒等 ⇒ 它们记的是**读数**，
+  改的是「读数记账」，不是「判据放宽」（§298 那一族不适用）。
+  真正的断言（`G_BAD=0`、`ok=1`）在合并后依然成立。
+- **重跑**：更新后全量 `PASS=266 FAIL=0`（见收尾读数）。
+- **教训**：**「合并冲突解决了」不等于「两侧的计数型金标还成立」**。
+  计数字（工具数、表行数、字节数）是**实现规模**的函数，
+  而分叉的每一侧都只往自己的金标里写过自己那一版 ——
+  合并把两侧的**实现**并到了一起，却没有任何一侧的金标预告过对方的存在。
+  ⇒ 凡「计数/尺寸型」金标，合并后必须**重算**，
+  且重算要有**独立对照**（此处用 origin 快照跑出旧读数自证），
+  否则就成了「照着远程的数字改本地的实现」—— 那才是真的把门改松。
+
 ## §145 T-NET-11 收口：把探测升级成正式门禁，以及**门禁自己先坏了一次**
 
 **这一片做了什么**：把 T-NET-11 的「实现 + 端到端探测」推进到**正式门禁**
