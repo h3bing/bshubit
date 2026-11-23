@@ -671,7 +671,7 @@ GUI 侧的段**（见 `../gui/README.md` §七）。这条分段线要记住：`
 调用方语义已经接线，不再是待办：**申报 → 校验 → 带理由退回 → 再退回即降级**，
 四步全在代码里（bug.md §二十九）：
 
-1. **申报**：模型只有 `plan` 工具这一条通道（`tools/tool_plan.bs`，注册表第 8 件）。
+1. **申报**：模型只有 `plan` 工具这一条通道（`tools/tool_plan.bs`，注册表中的计划工具）。
    载荷是一串换行分隔的五字段行 `id|kind|title|verify|produce` —— 用行编码而不是嵌套 JSON，
    因为 `ToolArgs` 只运字符串；`kind` 复用 `tree_kind_name` 的词表，不另造一套。
    一行坏就整棵不留（`PLAN_ERR_LINE -151`）：**没有半棵树**这种东西。
@@ -999,7 +999,7 @@ Tier-2 没有计数接口，本仓库量不到泄漏。
 索引原料是 G3 独有的头注释约定（`@title/@layer/@description/@related/@ai_keywords/@usage`）——
 比老版按实现体抽取更准。**这也是每个 `.bs` 必带头注释的第二个理由。**
 现状：**L1 两件已挂载**（`api_lookup` / `api_detail`，注册表因此从 5 件变 7 件；
-本轮 `plan` 再 +1 ⇒ 八件，见 §七），底座是
+其后 `plan` 与网络通讯三件（`mail_send`/`mail_read`/`notify`）接入后共 11 件，见 §七），底座是
 `ckb/index.bs`（扫描/打分/渲染/存取四件事）；**L0 也已落地**（`ckb_capability_map`，
 按目录分组、有序 top-K 组表、1.5KB 硬预算 + 未列域计数，见 §十之末与 bug.md §19.6）；
 **L2 的底座也已落地**（扫描器在顶层认 `import "…"` 并记边，`ckb_scope_api` 渲出一个文件的
@@ -1040,7 +1040,7 @@ L6-app/agent/
   tools/tool_common.bs   # take_path / take_reason / sh_quote / replace_all
   tools/{tool_read,tool_write,tool_edit,tool_bash}.bs
   tools/tool_compile.bs  # 子进程编译裁判：check / emit-c，content 走一次性副本（CMP_ERR_* -61..-65）
-  tools/registry.bs      # 挂载点：八件（read/write/edit/bash/compile/api_lookup/api_detail/plan）
+  tools/registry.bs      # 挂载点：十一件（read/write/edit/bash/compile/api_lookup/api_detail/plan/mail_send/mail_read/notify）
   llm/llm_transport.bs   # 传输注册表 + LlmEndpoint（auth 永不入消息）
   llm/transport_http.bs  # http 行：自写读环（hub_http_send 的 8192 缓冲会截半条 JSON）
   llm/llm_wire.bs        # 报文层唯一一份：拼请求 / 定边界 / 三型收满判定（CL·chunked·EOF）/ 结算与诊断回灌

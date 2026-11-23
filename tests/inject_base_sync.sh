@@ -37,17 +37,32 @@ def ev(node):
     return None
 
 pairs = []
-for path in sorted(glob.glob("tests/tools/inject_*.py")):
-    tree = ast.parse(open(path, encoding="utf-8").read(), filename=path)
+import re as _re
+
+def collect_bs_vals(path):
+    """从 BS 注入工具里提取 SRC/BASE/GATE/GBASE（含后缀）字符串常量。
+    只认 `let KEY: Ptr = "..."` / `let KEY: string = "..."` 这类顶层字面量，
+    路径相对仓库根目录。"""
     vals = {}
-    for node in tree.body:
-        if not isinstance(node, ast.Assign):
-            continue
-        for t in node.targets:
-            if isinstance(t, ast.Name):
-                v = ev(node.value)
-                if v is not None:
-                    vals[t.id] = v
+    txt = open(path, encoding="utf-8").read()
+    for m in _re.finditer(r'(?m)^\s*let\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?:Ptr|string)\s*=\s*"([^"]*)"', txt):
+        vals[m.group(1)] = m.group(2)
+    return vals
+
+for path in sorted(glob.glob("tests/tools/inject_*.py")) + sorted(glob.glob("tests/tools/inject_*.bs")):
+    vals = {}
+    if path.endswith(".py"):
+        tree = ast.parse(open(path, encoding="utf-8").read(), filename=path)
+        for node in tree.body:
+            if not isinstance(node, ast.Assign):
+                continue
+            for t in node.targets:
+                if isinstance(t, ast.Name):
+                    v = ev(node.value)
+                    if v is not None:
+                        vals[t.id] = v
+    else:
+        vals = collect_bs_vals(path)
     # 源件按**后缀**配对：`SRC`/`BASE`、`SRC2`/`BASE2`、`TARGET2`/`BASE2`……
     # 一个注入工具可以同时改几份源（bug.md §261 的 `inject_aiff.py` 是仓里第一个
     # 双源工具：`.slen` 那六格钉的缺陷在 `hub_audio.bs`，不归 codec 那份管）。

@@ -8,6 +8,7 @@
 # Linux 上照旧：                make
 #
 #   make            # 引导编译器 bin/bscc + 自举产物（bin/bshost / bin/bslsp 等）
+#   make deps       # 依赖预检（libtcc 头/库/符号/tcc sysinclude，见 tests/deps_preflight.sh）
 #   make test       # 静态扫描 + 金标回归 + 引导器健壮性（本机实测约 11 分钟）
 #   make gates      # 全部门禁（约 13 分钟，见 tests/all_gates.sh）
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
@@ -21,6 +22,10 @@
 #   ★libtcc-dev 只给 libtcc.a 与 libtcc.h；<stddef.h> 等 TCC 自带头文件在
 #     tcc 包里 —— 两个都要装，否则 libtcc 编译任何程序都报
 #     "include file 'stddef.h' not found"。
+#   ★非标准安装前缀（自建 tcc / 容器）用 LIBTCC_DIR=<prefix> 指定，布局按
+#     include/libtcc.h、lib/libtcc.a、lib/tcc/include/。判据不是「文件在不在」
+#     而是「API 代次在不在」：libtcc.h 必须含 TCC_RELOCATE_AUTO（本仓适配
+#     tinycc 0.9.27；master 已改单参签名，见 tests/deps_preflight.sh）。
 # 测试侧另需（缺了对应门禁会红，不会静默跳过）：
 #   sudo apt-get install -y python3-cryptography python3-lz4
 #   （tls_net_con 生成 PKI 夹具、lz4_bzip2_roundtrip 解压中间产物）
@@ -103,10 +108,15 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean
 
-.PHONY: all clean bootstrap test gates dist demo asan ci hooks \
-        bshost bslsp bsagent bsclientgui
-all: $(BSCC)
+all: deps $(BSCC) bootstrap
+
+# 依赖预检：把「缺什么、装哪个包、API 代次对不对」在构建前说清（bug.md §348）。
+# 它判的正是本仓独有的那一层依赖（libtcc），失败形态与「实现写错」同形。
+deps:
+	@bash tests/deps_preflight.sh
+
 
 # ---- Windows：先链接成 .exe，再复制出**无后缀**的 bin/bscc ----
 # 为什么非要无后缀那份：tests/ 下 19 个门禁脚本与 tests/tools/ 下 48 个
@@ -197,10 +207,19 @@ asan:
 	@mkdir -p bin
 	$(CC) $(ASAN_FLAGS) -I$(TCC_INC) -o bin/bscc-asan $(COMPILER_SRC) $(TCC_LIBS)
 
+bshost: bin/bshost
+bslsp:  bin/bslsp
+bsagent: bin/bsagent
+bsclientgui: bin/bsclientgui
 # `make test`：健壮性回归放在最后：它只花几秒，但前面的 scan/run 挂了就没必要
 # 再跑；反过来它抓的是「编译器崩了」——那类问题 scan 与金标都可能报成普通 FAIL。
 # 需 bash（Windows 走 Git Bash / MSYS2）；Windows 原生全量用 tests/run.ps1。
+# 前面三道（卫生 / 工具数 / 零引用台账）合计 ~10 秒，判的是「改一处漏 K 处」
+# 的漂移类，放在金标之前先拦一道（§348）。
 test: bin/bshost
+	bash tests/hygiene_scan.sh
+	bash tests/tool_count_sync.sh
+	bash tests/l46_consumers.sh
 	bash tests/scan.sh
 	bash tests/run.sh
 	bash tests/compiler_robustness.sh

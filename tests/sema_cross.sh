@@ -1,11 +1,16 @@
 #!/bin/bash
 # 语义交叉验证门禁: bscc --check (C 语义器) vs L4-domain/compiler/sema.bs (BS 语义器)
 # 两侧对同一文件逐字节比对 stderr/stdout 并核对退出码
+#
+# ★并行度（bug.md §348）：CROSS_JOBS=N（默认 = nproc，上限 8；CROSS_JOBS=1 回到串行）。
+#   逐文件的判据彼此独立、输出逐字节比，**并行不改变判定**；聚合按文件序号排序，
+#   失败行顺序与串行一致。动机：默认集里它是最长的一道（§295 实测 512 秒、
+#   本机 774 份语料单线程要跑满 1470 秒天花板），慢机器上会假红。
 cd "$(dirname "$0")/.." || exit 1
 
 # ★WSL→Windows 互操作三约束（2026-11-08 定，§291）：
 #   ① 产物落在**仓库内相对路径**。`bin/bshost` 是 Windows PE，`-o /tmp/...`
-#      会把文件写到宿主机 `E:\tmp\`，而 WSL bash 随后执行/比对的是 WSL
+#      会把文件写到宿主机 `E:	mp\`，而 WSL bash 随后执行/比对的是 WSL
 #      `/tmp`（两个文件系统）里的空壳 —— 症状为 126/127（2026-11-08 实测，
 #      664 案全挂就是这条）。
 #   ② `BSSEMA_*` 需登记进 `WSLENV` 才透传给 PE 进程：不登记时驱动读不到
@@ -16,22 +21,15 @@ cd "$(dirname "$0")/.." || exit 1
 #      实测 PE 收到的是 `/mnt/e/bshubit` 原样，`hub_file_exists` 判否，
 #      runtime.bs 不加载 ⇒ sweep 在 hub_ptr.bs 等文件上报 E1005
 #      0 vs 1 全红。wslpath 不存在时（原生 Linux CI）回退为原样。
-TMPD="$(# ★2026-11-23（bug.md §412）：临时目录建在**仓库树内**是刻意的 ——
-# bash 侧与 PE 侧必须看到同一个目录（`-o /tmp/...` 会落到 E:\tmp）。
-# 但 `timeout` 杀进程时 EXIT trap 未必跑得成 ⇒ 被杀的那一遍会留下残壳，
-# 而 `find . -name '*.bs'` 会把它当语料扫（实测 bshost_cross 语料里出现
-# `tests/.gates_tmp.JdWB46/bsema.bs`）。⇒ 启动时先清旧残壳。
+# ★2026-11-23（bug.md §412）：启动先清旧残壳 —— `timeout` 杀进程时 EXIT trap
+#   未必跑得成，被杀那一遍留下的 `tests/.gates_tmp.*` 会被 `find . -name '*.bs'`
+#   当语料扫（实测 bshost_cross 语料里出现 `tests/.gates_tmp.JdWB46/bsema.bs`）。
 rm -rf tests/.gates_tmp.* 2>/dev/null || true
-mktemp -d tests/.gates_tmp.XXXXXX)"
-BSEMA="$TMPD/bsema"
-OUT1="$TMPD/bsema.c"; OUT2="$TMPD/bsema.bs"
-ERR1="$TMPD/bsema.cerr"; ERR2="$TMPD/bsema.bserr"
-trap 'rm -rf "$TMPD"' EXIT
-export WSLENV=BSSEMA_IN:u:BSSEMA_ROOT:u
-ROOT_WIN="$(pwd)"
-if command -v wslpath >/dev/null 2>&1; then
-    ROOT_WIN="$(wslpath -w "$(pwd)")"
-fi
+BSEMA="$(mktemp /tmp/bsema.XXXXXX)"
+# ★并行化：每份文件的两侧输出落到**自己的**目录，互不覆盖（此前四个共享的
+#   mktemp 文件在并行下会互相踩，读数就不可信）。文件名按 _idx 命名 ⇒ 聚合可排序。
+WORK="$(mktemp -d /tmp/bsema.work.XXXXXX)"
+trap 'rm -rf "$WORK"; rm -f "$BSEMA"' EXIT
 
 if ! bin/bshost L4-domain/compiler/sema.bs -o "$BSEMA" >/dev/null 2>&1; then
     echo "语义交叉: 构建 sema.bs 失败"
@@ -77,40 +75,75 @@ SHARD_NAME="语义交叉"
 . "$(dirname "$0")/lib/cross_shard.sh"
 NALL=$(printf '%s\n' $FILES | sort -u | grep -c .)
 _idx=0
+
+# ---- 并行度（CROSS_JOBS）----
+# 判据逐文件独立 ⇒ 并行只改墙钟。非法值**直接红**（不悄悄退回 1，§300 的教训）。
+JOBS=${CROSS_JOBS:-$(nproc 2>/dev/null || echo 1)}
+case "$JOBS" in
+    ''|*[!0-9]*|0)
+        echo "语义交叉: CROSS_JOBS='$JOBS' 非法（需正整数）" >&2
+        echo "RESULT: FAIL"
+        exit 1 ;;
+esac
+[ "$JOBS" -gt 8 ] && JOBS=8
+# wait -n 需要 bash >= 4.3；老 shell 上退回串行（不是静默降级：stderr 说一句）
+if [ "$JOBS" -gt 1 ] && { [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] || \
+   { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 3 ]; }; }; then
+    echo "语义交叉: bash ${BASH_VERSION} 不支持 wait -n，退回串行" >&2
+    JOBS=1
+fi
+
+# 单份文件的两侧对拍：结果整份写进 $WORK/<idx>.res（首行 PASS/FAIL，失败带 diff）。
+# ★下面这条「语法级诊断文本差异」的历史不能丢：它**原先**是一条不计入 fail 的豁免
+#   （§78.14 / §78.18 为了让门能绿加的，收尾单列一格 `语法级诊断文本差异=N`），
+#   2026-11-04 随 `T-TOOL-DIAG-XORDERSYNC`（§295）一起撤：
+#   ① 两侧语法/词法级诊断的形状本来就不同（BS 侧只给「文件:行:列」），那时真补不了；
+#      豁免的作用是**把缺口显式记成一个数**，而不是把门改松到看不出来；
+#   ② 撤之前实测该计数器在 657 份语料上读到 **0** ⇒ 它已是一条从不触发的分支，
+#      留着只会在将来把真红降格成一行 NOTE。
+#   如今口径：**不同就是红**。
+check_one() {
+    local idx="$1" f="$2"
+    local o1="$WORK/$idx.o1" o2="$WORK/$idx.o2" e1="$WORK/$idx.e1" e2="$WORK/$idx.e2"
+    local rc1 rc2
+    bin/bscc "$f" --check --quiet >"$o1" 2>"$e1"; rc1=$?
+    BSSEMA_IN="$f" BSSEMA_ROOT="$(pwd)" "$BSEMA" >"$o2" 2>"$e2"; rc2=$?
+    if [ "$rc1" -ne "$rc2" ]; then
+        printf 'FAIL %s (退出码 %s vs %s)\n' "$f" "$rc1" "$rc2" >"$WORK/$idx.res"
+    elif ! cmp -s "$e1" "$e2"; then
+        { printf 'FAIL %s (stderr 不一致)\n' "$f"; diff "$e1" "$e2" | head -6; } >"$WORK/$idx.res"
+    elif ! cmp -s "$o1" "$o2"; then
+        { printf 'FAIL %s (stdout 不一致)\n' "$f"; diff "$o1" "$o2" | head -6; } >"$WORK/$idx.res"
+    else
+        printf 'PASS %s\n' "$f" >"$WORK/$idx.res"
+    fi
+    rm -f "$o1" "$o2" "$e1" "$e2"
+}
+
+running=0
 for f in $FILES; do
     _idx=$((_idx + 1)); _shard_take || continue
     [ -f "$f" ] || continue
     total=$((total + 1))
-    bin/bscc "$f" --check --quiet >"$OUT1" 2>"$ERR1"; rc1=$?
-    BSSEMA_IN="$f" BSSEMA_ROOT="$ROOT_WIN" "$BSEMA" >"$OUT2" 2>"$ERR2"; rc2=$?
-    if [ "$rc1" -ne "$rc2" ]; then
-        echo "FAIL $f (退出码 $rc1 vs $rc2)"
-        fail=$((fail + 1))
-    elif ! cmp -s "$ERR1" "$ERR2"; then
-        # ★这里**原先**有一条「语法/词法级诊断文本差异不计入 fail」的豁免（§78.14 /
-        #   §78.18 当年为了让门能绿加的，收尾单列一格 `语法级诊断文本差异=N`）。
-        #   ★2026-11-04 撤掉这条豁免，按缺口格 `T-TOOL-DIAG-XORDERSYNC`（§295）收的口
-        #   （立案与两侧改动在 11-03，撤豁免与撤后的那份验证读数在 11-04）：
-        #   ① 两侧语法/词法级诊断的形状本来就不同（BS 侧只给「文件:行:列」），这件事
-        #      在 §294/§295 之前是真的补不了 —— 豁免当时的作用是**把缺口显式记成一个数**，
-        #      而不是把门改松到看不出来；
-        #   ② 撤之前实测那个计数器在 657 份语料上读到 **0**（改前 /tmp/sema_295.txt、
-        #      改后 /tmp/sema_295b.txt 两读都是 `fail=0 语法级诊断文本差异=0`）⇒ 它已经是
-        #      一条**从不触发**的分支，留着只会在将来某一轮把真红降格成一行 NOTE。
-        #      ★撤之后重跑：`files=657 pass=657 fail=0`、`rc=0`（/tmp/sema_295c.txt）⇒ 绿。
-        #   ★撤之前必须先确认计数器为 0，否则门立刻恒红（§291：恒红的门等于没有门）。
-        echo "FAIL $f (stderr 不一致)"
-        diff "$ERR1" "$ERR2" | head -6
-        fail=$((fail + 1))
-    elif ! cmp -s "$OUT1" "$OUT2"; then
-        echo "FAIL $f (stdout 不一致)"
-        diff "$OUT1" "$OUT2" | head -6
-        fail=$((fail + 1))
-    else
-        pass=$((pass + 1))
+    check_one "$_idx" "$f" &
+    running=$((running + 1))
+    if [ "$running" -ge "$JOBS" ]; then
+        wait -n 2>/dev/null || true
+        running=$((running - 1))
     fi
     if [ "$PROGRESS_EVERY" -gt 0 ] && [ $((total % PROGRESS_EVERY)) -eq 0 ]; then
         echo "进度 $total/$NALL $f" >&2
+    fi
+done
+wait
+
+# 聚合：按文件序号排序 ⇒ 失败行顺序与串行一致（并行不改变可读读数）。
+for res in $(ls "$WORK" 2>/dev/null | grep '\.res$' | sed 's/\.res$//' | sort -n); do
+    if head -1 "$WORK/$res.res" | grep -q '^PASS '; then
+        pass=$((pass + 1))
+    else
+        cat "$WORK/$res.res"
+        fail=$((fail + 1))
     fi
 done
 

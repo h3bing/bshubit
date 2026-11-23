@@ -69,12 +69,15 @@ if [ -n "$missing" ]; then
   echo "RESULT: FAIL"
   exit 1
 fi
-# libtcc 头文件位置随发行版而变（Makefile 里已两处都试）
-if [ ! -f /usr/include/libtcc.h ] && [ ! -f /usr/include/tcc/libtcc.h ]; then
-  echo "!! 找不到 libtcc.h —— 装 libtcc-dev（见 Makefile 头部依赖说明）" >&2
-  echo "RESULT: FAIL"
-  exit 1
-fi
+# libtcc 不只是「头文件在不在」：API 代次（master 已改 tcc_relocate 签名）、
+# 归档里的 tcc_new、tcc 包的 sysinclude 都会让干净构建**在链 C 产物那一步**
+# 才炸，而那时的报错（tcc: undefined symbol / include file not found）与
+# 「实现写错了」长得一模一样。这一段交给预检门一次判完（bug.md §348）。
+step "依赖预检（tests/deps_preflight.sh）" bash tests/deps_preflight.sh
+
+# 入仓卫生：可执行件与凭据样式（0.3 秒）。它判的两类东西「推上去就抹不掉」，
+# 所以既在 pre-push 拦，也在 CI 里留一道（有人 --no-verify 时就靠这里兜底）。
+step "入仓卫生（tests/hygiene_scan.sh）" bash tests/hygiene_scan.sh
 # 测试侧依赖：缺了对应门禁会红，这里提前说清楚是缺依赖而不是实现坏了
 python3 -c 'import lz4' 2>/dev/null || echo "   ⚠ python3 缺 lz4 —— lz4_bzip2_roundtrip 会红（apt: python3-lz4）"
 python3 -c 'import cryptography' 2>/dev/null || echo "   ⚠ python3 缺 cryptography —— tls_net_con 会红（apt: python3-cryptography）"
@@ -92,6 +95,13 @@ for b in bscc bshost bslsp bsagent bsclientgui; do
   fi
 done
 echo "   ✔ 五个产物齐备: bscc bshost bslsp bsagent bsclientgui"
+
+# ---- 1.5 工具数断言单一来源（bug.md §348）------------------------
+# 「注册表加了工具、用例里的字面量没跟着改」是 §346 真实发生过的一类漂移
+# （ckb_tools 期望 8、实得 11，直到全量回归才红）。这道门 0.3 秒，直接问
+# 注册表要真实值，再逐条比对用例里的字面量 —— 漂移在提交时就红，而不是
+# 等到某天有人跑全量。
+step "工具数断言单一来源（tests/tool_count_sync.sh）" bash tests/tool_count_sync.sh
 
 # ---- 2. 静态扫描（221 个 .bs 文件）-------------------------------
 step "静态扫描（tests/scan.sh）" bash tests/scan.sh
