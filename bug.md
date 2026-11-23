@@ -22286,3 +22286,42 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   `bscc --backend gcc` 生成 ⇒ 「自举定点」与 `bor_gate` 两道（判 libtcc
   后端逐字节）在本机红；证据：`bscc /tmp/na.bs -o` 对一份与本轮无关的最小
   `.bs` 也报同一组 `tcc_*` 未解析 ⇒ 与本轮改动无关。
+
+
+## §348（2026-11-23）四条「让证据可信」的门：依赖预检 / 工具数单一来源 / 语义交叉并行 / L4–L6 零引用台账 + 入仓卫生
+- 背景：§347 修完 15 个红案后，剩下的是「同类问题还会不会再长出来」。本轮按
+  **机制**补，而不是再修个案 —— 四条都进 `tests/ci.sh` 快档 / `.githooks/pre-push`
+  （合计 ~10 秒），因为它们判的都是「改一处、漏 K 处」的漂移类。
+- ① `tests/deps_preflight.sh`（接 `make deps` 与快档）：判基础工具、libtcc.h
+  **API 代次**（必须含 `TCC_RELOCATE_AUTO`）、libtcc.a 里真有 `tcc_new`、
+  tcc 包的 sysinclude 与 libtcc1.a 符号。三档实测：`LIBTCC_DIR=<0.9.27 前缀>`
+  → PASS；无系统 libtcc → `ERROR=2 RESULT: FAIL`；拿 tinycc master 的头
+  → `ERR libtcc.h 是 tinycc master 的新 API（无 TCC_RELOCATE_AUTO）`。
+- ② `tests/tool_count_sync.sh`（快档）：先用 `tests/tools/tool_count_probe.bs`
+  跑 `tool_registry_init()` 取**真值**，再逐条比对用例里的字面量（§346 的
+  ckb_tools 8 vs 11 就是这类漂移）。实测 真值=11 / 断言点=1 / 不符=0；
+  把 ckb_tools 改成 12 ⇒ 精确红到 `tests/cases/ckb_tools.bs:85`。
+- ③ `tests/sema_cross.sh` 加 `CROSS_JOBS`（默认 nproc、上限 8、`wait -n` 分派、
+  每文件独立目录、按文件序号聚合 ⇒ 失败行顺序与串行一致）。非法值当场红：
+  `CROSS_JOBS=0` → `CROSS_JOBS='0' 非法（需正整数）` + FAIL。
+  1/16 分片：`files=49 pass=49 fail=0`。★全量 774 份在**本机 2 核 + load 8**
+  的沙箱里跑到 300/775 即停（预算不足，不是实现红）—— 并行是给正常机器用的，
+  沙箱里它救不了「CPU 配额本身不够」。
+- ④ `tests/tools/l46_idle.py` + `tests/tools/l46_idle.baseline` +
+  `tests/l46_consumers.sh`：判 L4–L6（含 `core.bs`）顶层函数的**全仓零引用**。
+  首量：定义 4127、零引用 329（8.0%）—— 这是 l123 那 17 个模块盲区在函数层的
+  同款读数（§347 修的五个 gui 读口就在其中）。只对**基线外新增**判红：
+  注入 `zz_probe_idle_fn` ⇒ `新增=1` 并点名 `L4-domain/system/zz_probe_idle.bs:
+  zz_probe_idle_fn`；撤销后回 `新增=0`。引用计数**跳过整行注释**（`@usage`
+  里正好写着 `widget_row_draw(row)(w, img)`，把注释算引用会把死 API 洗白）。
+- ⑤ `tests/hygiene_scan.sh`（快档 + pre-push）：入仓 ELF/PE/Mach-O 与高置信凭据
+  样式，**只报文件不打印内容**（门禁不该成为泄漏渠道）。首跑抓出 33 个可执行
+  入仓件：37 个 `tests/data/` 解析器夹具（豁免并计数）+ 根目录 `orc_probe5`
+  （108 KB ELF、全仓零引用）⇒ `git rm`；凭据命中 `tests/pki_gen.py`（一次性
+  测试私钥字面量，豁免并计数）。★魔数扫描从「每文件 fork head+od」改成一次
+  python 走完：2491 个入仓件 54 秒 → 0.15 秒，且**旧写法在同一个文件集上只
+  数到 32 件、新写法 37 件**（漏报 5 件）—— 慢代码同时是不可信代码。
+- 验证：`scan` 263/263、`errors` 12/12、`run.sh` `PASS=272 FAIL=0 SKIPPED=33`
+  （`SCOPE=305 ✓`，real 5m37s）、`tool_count` PASS、`l46` PASS、`deps` PASS、
+  `hygiene` PASS；`doc_index_sync` / `xref_ledger` / `debt_ledger` 见收尾读数。
+- 新增欠账 D-08：329 个零引用函数只建了台账，**尚未逐条处置**（接线/删除/登记）。

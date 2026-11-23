@@ -2,6 +2,7 @@
 # ByteStream — 从零构建
 #
 #   make            # 引导编译器 bin/bscc + 自举产物 bin/bshost / bin/bslsp
+#   make deps       # 依赖预检（libtcc 头/库/符号/tcc sysinclude，见 tests/deps_preflight.sh）
 #   make test       # 静态扫描 + 金标回归 + 引导器健壮性（本机实测约 11 分钟）
 #   make gates      # 全部门禁（约 13 分钟，见 tests/all_gates.sh）
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
@@ -13,6 +14,10 @@
 #   ★libtcc-dev 只给 libtcc.a 与 libtcc.h；<stddef.h> 等 TCC 自带头文件在
 #     tcc 包里 —— 两个都要装，否则 libtcc 编译任何程序都报
 #     "include file 'stddef.h' not found"。
+#   ★非标准安装前缀（自建 tcc / 容器）用 LIBTCC_DIR=<prefix> 指定，布局按
+#     include/libtcc.h、lib/libtcc.a、lib/tcc/include/。判据不是「文件在不在」
+#     而是「API 代次在不在」：libtcc.h 必须含 TCC_RELOCATE_AUTO（本仓适配
+#     tinycc 0.9.27；master 已改单参签名，见 tests/deps_preflight.sh）。
 # 测试侧另需（缺了对应门禁会红，不会静默跳过）：
 #   sudo apt-get install -y python3-cryptography python3-lz4
 #   （tls_net_con 生成 PKI 夹具、lz4_bzip2_roundtrip 解压中间产物）
@@ -47,9 +52,14 @@ BSCLIENTGUI := bin/bsclientgui
 COMPILER_SRC := bootcompiler/compiler.c
 BS_SOURCES   := $(shell find core.bs L1-base L2-structure L3-interaction L4-domain L5-pipe L6-app -name '*.bs' 2>/dev/null)
 
-.PHONY: all bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean
 
-all: $(BSCC) bootstrap
+all: deps $(BSCC) bootstrap
+
+# 依赖预检：把「缺什么、装哪个包、API 代次对不对」在构建前说清（bug.md §348）。
+# 它判的正是本仓独有的那一层依赖（libtcc），失败形态与「实现写错」同形。
+deps:
+	@bash tests/deps_preflight.sh
 
 # 第一级：C 引导编译器。之后所有 .bs 产物都可由它构建。
 $(BSCC): $(COMPILER_SRC) bootcompiler/compiler.h bootcompiler/bscc_runtime.h
@@ -94,7 +104,12 @@ bsclientgui: $(BSCLIENTGUI)
 
 # 健壮性回归放在最后：它只花几秒，但前面的 scan/run 挂了就没必要再跑；
 # 反过来它抓的是「编译器崩了」——那类问题 scan 与金标都可能报成普通 FAIL。
+# 前面三道（卫生 / 工具数 / 零引用台账）合计 ~10 秒，判的是「改一处漏 K 处」
+# 的漂移类，放在金标之前先拦一道（§348）。
 test: $(BSHOST)
+	bash tests/hygiene_scan.sh
+	bash tests/tool_count_sync.sh
+	bash tests/l46_consumers.sh
 	bash tests/scan.sh
 	bash tests/run.sh
 	bash tests/compiler_robustness.sh
