@@ -27367,7 +27367,73 @@ T-NET-11 立项时写的缺口是「7 个协议（ssh/smtp/pop3/imap/ftp/mqtt/re
   因为 `bs_client.bs` import 了 `gui_interact.bs`，而我在重建 `bin/bsclientgui`
   **之后**才修 `gui_interact` ⇒ 交付件与源码漂了。重建后 `bor_gate` PASS，
   且 `bin/bscc` 与 `bin/bshost` 两侧产物 `cmp` 逐字节相同。
-  教训与 §411 同族：**改了被 import 的层，所有 import 它的交付件都要重建**。
+-  教训与 §411 同族：**改了被 import 的层，所有 import 它的交付件都要重建**。
+
+## §417 （2026-11-24）`gui_demo_tabs` 在 Windows 真窗口跑通 + 控件功能测试：状态全绿也可能一帧没画出去（两条哑路）＋第 34 道门
+
+**这一片做了什么**：把 `bin/gui_demo_tabs.exe --window --selfplay` 从「34 项状态断言全过」
+推进到**控件功能可证**——前 34 项全是值/盒/命中，它们全过**也可能一帧都没画出去**；
+本轮把「画出去了没有」变成读数（画败计数 + 像素级墨迹），并把它固化成第 34 道门。
+
+### 一、现象：自报全绿，同一进程里 `-251` 了 8 次
+
+- `--window --selfplay` 首轮实测：**34 项 ok=1 / fail=0 / 退出码 0**，看起来全好；
+  但 stderr 里躺着 8 条 `gui_app: 绘制失败 rc=-251 frames=…`。`-251` =
+  `TEXT_ERR_NOGLYPH` —— B6 文案里的 **❤（U+2764）不在烘焙字体**（LXGW WenKai）里，
+  `gui_text_layout` 整帧放弃绘制，而**自交互的 34 项没有一条会因此变红**。
+- 第二条哑路同期暴露：tab5/tab6 的**按钮与输入框没有字**（截图目视判读）。
+  demo 把 basis 手写小了一圈（button 36 < 固有高 40 / input 34 < 38 /
+  multi 54 < 60）⇒ 可绘区容不下一行 ⇒ `gui_text_layout` 返回**零行** ⇒
+  **不报错、只是没字**。「静默通过比报错更糟」在这一格的具体形状就是这个。
+
+### 二、修法：两条哑路各配一个量具
+
+- ① 回负码那条：`gui_app.bs` 加 `GA_DRAW_FAIL` 计数与 `gui_app_draw_fails()`，
+  `gui_surface_paint` 回负码时计数并印 `gui_app: 绘制失败 rc=… frames=…`；
+  demo 第 **35** 项断言 `gui_app_draw_fails() == 0`，统计行加 `画败=%d`。
+  ★为什么必须单独数：`gui_surface_clipped/skipped/frames` 这三个既有读数
+  **看不见「画失败」**——它被 `return code` 吞掉，帧数照长。
+- ② 零行静默那条：demo 新增**像素级探针 `sp_ink(id)`** —— 数盒内与样式 bg
+  三通道绝对差之和 >90 的像素。第 **36**（全量页 bt/in/im）、**37**（多例页 a/b/bt）
+  项要求六处**字面落墨**，阈值 60（实测 198~896，留 3 倍余量）。
+  ★这是本仓第一次把「有字没字」从目视判读变成**可复算的读数**。
+- ③ 文案与基线：m_h 的 ❤ → **★**（★2605 已实测在字形集里）；八处 basis 按度量腿
+  取值（a_bt 40 / a_in 38 / a_im 60 / m_a·m_b 38 / m_bt 40 / row1 312 / left gap 6），
+  出图目视复核恢复。
+
+### 三、第 34 道门：`tests/gui_selfplay_gate.sh`
+
+- 跑**交付件本身**（`bin/gui_demo_tabs.exe --window --selfplay`），不重述逻辑。
+  金标 `tests/expected/gui_selfplay.out` 十行（exit_code / ok_count / zero_ok_count /
+  win_rc / 四个计数器 gt0 / dropped / draw_fails）。三条语义闸不进金标：
+  ① **退出码必须 == fail 计数**（demo 传的就是 `SP_FAILS`，钉住绑定断没断）；
+  ② 帧/present/事件/路由 >0（独立计数器，断言恒真不影响它们）；
+  ③ 六处墨迹 >60（防「阈值贴在噪声上」）。
+- ★**如实声明边界**：本门**没有注入式对照臂**（把某条断言弄坏看它红不红）——
+  那属于 `gatebite` 的机制；本门用「退出码==fail 数 + 独立计数器非零 + 墨迹下界 +
+  金标逐行」四样替代，**不假装覆盖了恒真**。
+- 上限 150s（实测 **11.6s**）；注册进 `all_gates.sh`（头部表 + GATES 数组，
+  34 道，天花板合计 6750s）。
+
+### 四、读数与验证
+
+- 真窗口 selfplay：**37 项全 ok=1 / fail=0 / 退出码 0**，
+  `win=[rc=0 帧=9 present=46 事件=77 路由=37 丢=0 画败=0]`；
+  墨迹 `all bt=198 in=896 im=494` / `multi a=403 b=393 bt=329`。
+- 无头七页冒烟：`页=7 渲染=7 出错=0`。
+- 两编译器差分：`bscc` 与 `bshost` 编译 `L6-app/gui/gui_demo_tabs.bs` 产物
+  **逐字节相同**，且与在册 `bin/gui_demo_tabs.exe` 相同（注释改动不入产物）。
+- 新门 `bash tests/all_gates.sh --gate=gui_selfplay_gate.sh` → **PASS（11.7s / 上限 150s）**。
+- 全量金标 `tests/run.sh`：**PASS=267 FAIL=0 SKIPPED=48 / SCOPE=315 ✓**
+  （与 §416 基线逐只相同，无回归；real 约 7 分钟）。
+- 全量门禁 `tests/all_gates.sh`：**34 道，33 PASS + 1 FAIL**（逐道合计 **1250.663s** /
+  天花板 6750s；整脚本口径 1260.330s；聚合器自身 +7.567s = 34 道 × ~0.22s）。
+  最慢三道 = gatebite **580.565** / sema_cross **203.867** / scan **152.368**（秒）。
+  唯一红 = `subtitle_aref_gate`（**环境**：本机缺 pysrt / webvtt-py，D-15），
+  与 §415/§416 同一格，不是本轮引入。★新门在集内且绿：
+  `GUI 控件自交互 PASS (gui_selfplay_gate.sh, 11.199s / 上限 150 秒)`。
+- 三本账快档：`doc_index_sync`（213 节对齐）/ `xref_ledger`（§上界 417、越界 0）/
+  `debt_ledger`（17 条可信）全 PASS；`bug_index.md` 已用生成器重生（主节 459 / §条目 360，`--check` OK）。
 
 ## §145 T-NET-11 收口：把探测升级成正式门禁，以及**门禁自己先坏了一次**
 

@@ -259,7 +259,7 @@ checkbox 四件输入件、divider 分节、按钮的禁用件与可用件同屏
 make demo                                  # 无头七页 → out/gui_demo/*.png
 bin/gui_demo_tabs --window                 # 真窗口（点得动、滚得动）
 bin/gui_demo_tabs --window --autoclose 1500   # 真窗口 + 1.5s 后自己退（冒烟用）
-bin/gui_demo_tabs --window --selfplay      # 真窗口 + 34 项自交互断言，退出码 = 失败项数
+bin/gui_demo_tabs --window --selfplay      # 真窗口 + 37 项自交互断言，退出码 = 失败项数
 ```
 
 - `--selfplay` 不是「调函数假装点击」：它由 idle tick 驱动状态机，用
@@ -289,6 +289,16 @@ bin/gui_demo_tabs --window --selfplay      # 真窗口 + 34 项自交互断言�
   §311：帧高 36 > 盒内高 26 → draw -209 → B7 页 present 全冻结（resize 判据
   因此误红），与 v="paused" 的拉丁字形不在 demo 烘焙字面 —— 帧高降 18、v 改
   可选（播放态在 impl）后全净）。
+  §417 补 **35/36/37**：**真窗口绘制零负码**、**全量页字面落墨**、**多例页字面落墨**。
+  前 34 项全是状态/盒/命中，它们全过也可能一帧都没画出去 —— 实测 34 项 ok、fail=0，
+  而同一进程里 `-251`（TEXT_ERR_NOGLYPH）了 8 次：B6 文案里的 ❤ 不在烘焙字体里，
+  整帧被放弃（回负码那条哑路）。修法两条：文案换已验证有字形的 ★；gui_app 加
+  `GA_DRAW_FAIL` 计数与 `gui_app_draw_fails()`（状态断言看不见「画失败了」，必须单独数）。
+  另两条是**像素级**探针 `sp_ink`：数盒内与样式 bg 通道绝对差之和 >90 的像素，
+  按钮/单行/多行都要有字 —— 专治另一条哑路「排版零行、静默无字」（demo 曾把
+  tab5/tab6 的 basis 手写小于固有高：button 36<40 / input 34<38 / multi 54<60，
+  可绘区容不下一行 ⇒ gui_text_layout 返回零行 ⇒ 不报错、只是没字）。现 basis
+  全部按度量腿取值（含 row1 312、left gap 6），六处墨迹读数 198~896，阈值 60 留 3 倍余量。
 - 资源自定位：按 `<exe>/resource` → `<exe>/../resource` → 原相对路径找；
   **发布包 = exe + resource/ 目录**，拷到任意目录都能跑（已在仓库根与独立目录两处实测）。
 
