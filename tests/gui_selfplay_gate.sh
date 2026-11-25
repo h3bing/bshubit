@@ -5,15 +5,19 @@
 #
 # 被测的是**交付件本身**（bin/gui_demo_tabs.exe 在 Windows 真窗口下的 --selfplay），
 # 不是重述一遍它的逻辑 —— 「真消息进 Win32 队列、命中件收到、状态翻对」这三件事
-# 只有在真实窗口句柄上才算数。37 项断言覆盖：
+# 只有在真实窗口句柄上才算数。42 项断言覆盖：
 #   · 页签/单选/折叠/列表滚轮/全量页 12 类控件同屏（结构性）
 #   · 输入框聚焦键入 / Home 归位 / Delete / Tab 焦点环 / Enter 触发（键盘路径）
 #   · slider / switch / checkbox / datetime / video toggle（状态翻转）
 #   · 滚动条 DOWN+MOVE+UP 拖拽与轨道点击跳页（连续手势）
 #   · modal 开合、resize 表面重建（窗口级）
-#   · 第 35 项「绘制零负码」+ 第 36/37 项**像素级墨迹**：前 34 项全是状态/盒/命中，
+#   · 第 35 项「绘制零负码」+ 第 36/37/39 项**像素级墨迹**：前 34 项全是状态/盒/命中，
 #     它们全过也可能一帧都没画出去（❤ 缺字形那次 -251×8，状态全绿）。
 #     sp_ink 数盒内与底色绝对差 >90 的像素，按钮/单行/多行都要有字。
+#   · 页 8「陈列」：19 件控件在场（38）+ 落墨（39）+ video 素材挂上可播（40）
+#   · 第 41 项 resize **控件盒随动**：同一 tv_a 盒宽在 960→440 前后必须变化 ——
+#     只判表面重建（第 11 项）看不出「盒子跟着窗口重排」，这一条直接读控件盒。
+#   · 折叠区点开（42）：收起态只看得见标题行，展开后正文（cc0）拿非零盒才算「展示过」。
 #
 # 读数与金标 tests/expected/gui_selfplay.out 逐行对表；另加三条语义闸（不进金标）：
 #   ① 退出码必须 == fail 计数（demo 用 hub_win_quit(SP_FAILS)，这条钉住两者绑定）；
@@ -38,7 +42,7 @@ D=".temp/gui_self_gate"
 rm -rf "$D"; mkdir -p "$D"
 
 # timeout 是外天赋终：门禁自己绝不能挂死（§298 的天花板纪律）
-timeout 150 "$EXE" --window --selfplay --size 520x420 \
+timeout 150 "$EXE" --window --selfplay --size 960x680 \
     > "$D/sp.out" 2> "$D/sp.err"
 rc=$?
 
@@ -53,12 +57,13 @@ WIN_LINE=$(sed -n 's/^gui_demo: 窗口退出 rc=\([0-9]*\) 帧=\([0-9]*\) presen
 INK_ALL=$(sed -n 's/^selfplay ink all: bt=\([0-9]*\) in=\([0-9]*\) im=\([0-9]*\).*/\1 \2 \3/p' "$D/sp.err" | head -1)
 INK_MUL=$(sed -n 's/^selfplay ink multi: a=\([0-9]*\) b=\([0-9]*\) bt=\([0-9]*\).*/\1 \2 \3/p' "$D/sp.err" | head -1)
 echo "读数: exit=$rc ok=$OK_LINES ok0=$ZERO_LINES fail=$FAIL_CNT win=[$WIN_LINE]"
-echo "读数: ink_all=[$INK_ALL] ink_multi=[$INK_MUL]"
+INK_GAL=$(sed -n 's/^selfplay ink gallery: bt=\([0-9]*\) in=\([0-9]*\) im=\([0-9]*\).*/\1 \2 \3/p' "$D/sp.err" | head -1)
+echo "读数: ink_all=[$INK_ALL] ink_multi=[$INK_MUL] ink_gallery=[$INK_GAL]"
 
 # ---- 语义闸：读不到判线即红（量具缺席不是通过，§207 那一族）----
 [ -n "$FAIL_CNT" ] || { echo "FAIL: 没有 selfplay 完成行 —— 自交互没跑到收尾（窗口装配失败？）"; echo "RESULT: FAIL"; exit 1; }
 [ -n "$WIN_LINE" ] || { echo "FAIL: 没有窗口退出行 —— 进程没走到 gui_app_run 的收口"; echo "RESULT: FAIL"; exit 1; }
-[ -n "$INK_ALL" ] && [ -n "$INK_MUL" ] || { echo "FAIL: 缺墨迹读数行 —— 第 36/37 项的像素探针没出声"; echo "RESULT: FAIL"; exit 1; }
+[ -n "$INK_ALL" ] && [ -n "$INK_MUL" ] && [ -n "$INK_GAL" ] || { echo "FAIL: 缺墨迹读数行 —— 第 36/37/39 项的像素探针没出声"; echo "RESULT: FAIL"; exit 1; }
 
 set -- $WIN_LINE
 W_RC=$1; W_FRAMES=$2; W_PRES=$3; W_EVENTS=$4; W_ROUTED=$5; W_DROP=$6; W_DRAWFAIL=$7
@@ -68,14 +73,16 @@ W_RC=$1; W_FRAMES=$2; W_PRES=$3; W_EVENTS=$4; W_ROUTED=$5; W_DROP=$6; W_DRAWFAIL
 # ② 独立计数器非零
 [ "$W_FRAMES" -gt 0 ] && [ "$W_PRES" -gt 0 ] && [ "$W_EVENTS" -gt 0 ] && [ "$W_ROUTED" -gt 0 ] || {
     echo "FAIL: 帧/present/事件/路由 有零 —— 真消息链没在走（$WIN_LINE）"; echo "RESULT: FAIL"; exit 1; }
-# ③ 墨迹下界：六个读数都要有字（当前基线最小 198，阈值 60 留 3 倍余量）
+# ③ 墨迹下界：九个读数都要有字（当前基线最小 146，阈值 60 留 2 倍余量）
 INK_MIN=60
 set -- $INK_ALL; IA_BT=$1; IA_IN=$2; IA_IM=$3
 set -- $INK_MUL; IM_A=$1; IM_B=$2; IM_BT=$3
+set -- $INK_GAL; IG_BT=$1; IG_IN=$2; IG_IM=$3
+if [ -z "${IG_BT:-}" ]; then echo "FAIL: gallery 墨迹读数解析为空"; echo "RESULT: FAIL"; exit 1; fi
 if [ -z "${IA_BT:-}" ] || [ -z "${IM_BT:-}" ]; then
     echo "FAIL: 墨迹读数解析为空"; echo "RESULT: FAIL"; exit 1
 fi
-for v in "$IA_BT" "$IA_IN" "$IA_IM" "$IM_A" "$IM_B" "$IM_BT"; do
+for v in "$IA_BT" "$IA_IN" "$IA_IM" "$IM_A" "$IM_B" "$IM_BT" "$IG_BT" "$IG_IN" "$IG_IM"; do
     if [ "$v" -le "$INK_MIN" ]; then
         echo "FAIL: 墨迹 $v <= 下界 $INK_MIN —— 该控件盒内无字（排版塌了或字形缺失）"
         echo "RESULT: FAIL"; exit 1
@@ -102,6 +109,6 @@ if ! diff -u "$EXPECTED" "$GOT" > /dev/null; then
     echo "RESULT: FAIL"
     exit 1
 fi
-echo "PASS: GUI 自交互 37 项全过、退出码与失败计数绑定、真窗口计数非零、六处字面落墨均过下界"
+echo "PASS: GUI 自交互 42 项全过、退出码与失败计数绑定、真窗口计数非零、九处字面落墨均过下界"
 echo "RESULT: PASS"
 exit 0

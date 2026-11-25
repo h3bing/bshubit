@@ -48,7 +48,7 @@
 #   view_layout_gate.sh      视图布局/尺寸对表（2026-11-22 接线：同上，"第十五道"实际缺席） 〔上限 60 秒〕
 #   heapguard_gate.sh        HEAPGUARD 探针灵敏度与读数（2026-11-23 加，bug.md §404 / DEBT D-11 ②）：确定性越界写必须命中且程序跑完（钉住「不再故意 AV」），干净档必须 hits=0，另抽 hub_path/vtt 两案读当前命中数。★抽检档**布局敏感**，0 不等于「无越界写」（③未完成）〔上限 240 秒〕
 #   gui_hot_reload_gate.sh   GUI 热加载/动态展示（2026-11-23 加，bug.md §416）：真实子进程上验 `--src` 换帧源（单帧回放恰好 r1、EOF 即止）与 `--follow` 尾随追加（追加 rev+1 后必出 r2）；不带 --follow 时追加**不得**出 r2 —— ③是②的对照臂，缺了它「尾随」就是恒真 〔上限 120 秒〕
-#   gui_selfplay_gate.sh     GUI 控件自交互（2026-11-24 加，bug.md §417）：Windows 真窗口下 bin/gui_demo_tabs --selfplay 的 37 项断言（页签/输入/焦点环/slider/switch/checkbox/datetime/video/滚动条拖拽/modal/resize）+ 第 35 项绘制零负码 + 第 36/37 项像素级墨迹（sp_ink 数盒内异色像素）；退出码必须 == fail 计数、四个独立计数器非零、六处墨迹过下界 60（实测 11.6 秒）〔上限 150 秒〕
+#   gui_selfplay_gate.sh     GUI 控件自交互（2026-11-24 加，bug.md §417；2026-11-25 扩到 42 项）：Windows 真窗口下 bin/gui_demo_tabs --selfplay 的 42 项断言（页签/输入/焦点环/slider/switch/checkbox/datetime/video/滚动条拖拽/modal/resize/陈列页 19 件在场/折叠展开/resize 后控件盒随动）+ 第 35 项绘制零负码 + 第 36/37/39 项像素级墨迹（sp_ink 数盒内异色像素）；退出码必须 == fail 计数、四个独立计数器非零、九处墨迹过下界 60（实测 13.6 秒）〔上限 150 秒〕
 #
 # ★这两道**共用**夹具单 `tests/diag_utf8_cases.sh`（8 档，全在临时目录里造、不入库）：
 #   `diag_utf8` 判**形状**（诊断文本自己可严格解码），`diag_bytesync` 判**差分**
