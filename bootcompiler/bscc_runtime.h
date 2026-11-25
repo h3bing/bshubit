@@ -324,6 +324,14 @@ static void _bs_ag_note(char *p, unsigned long long n) {
     _bs_ag_ringn++;
 }
 static void _bs_hg_report(const char *kind, char *p, unsigned long long n, long long off, unsigned char v) {
+    /* ★默认静默（§385/§322 述）：探针的每条报告含**裸机器地址**（ptr=0x7f…，
+     * 每次运行都不同），run.sh 逐字节比 stdout，且它把 stderr 合进输出（2>&1），
+     * 未观察时的全量回归会被这些行污染成红 —— 「不静默」本身破坏了一条门禁
+     * 的契约（hub_path/vtt 那类案必须一如既往地绿）。观察时显式开
+     * BS_HEAPGUARD_PROBE，heapguard_gate 也在此口径上建有真正的判线（§297）。
+     * 命中计数仍然有效：收尾报告的 summary 同样由 arm 控制，不打印即判据缺失。 */
+    if (getenv("BS_HEAPGUARD_PROBE") == NULL)
+        return;
     /* ★2026-11-22：`free-non-heap` 这一支的**定性**信息。原报告只说「magic 不对」，
      * 可 magic 不对有两种完全不同的成因：① 真跨层 —— 指针是 **arena** 块的，
      * `ptr-16` 落在前一块的载荷里（读到 0 很正常）；② 头被覆写 —— 指针是真堆块的，

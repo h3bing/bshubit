@@ -7,6 +7,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sys/stat.h>
+/* parse_depth_limit() 用 getrlimit/RLIMIT_STACK/struct rlimit 按栈大小折算
+ * 递归上限；这些声明只在 <sys/resource.h> 里。不能依赖别的头文件顺带带入
+ * ——glibc 版本不同（如 2.34+）传递包含关系会变，导致编译期
+ * "storage size of 'rl' isn't known / RLIMIT_STACK undeclared"。显式包含。 */
+#include <sys/resource.h>
 #else
 /* ---- Windows 适配：把用到的 POSIX 名字逐条落到 Windows 对应物 ----
  * 上面那段 `#ifndef _WIN32` 把 unistd.h 一起排除了，而本文件在**平台无关**

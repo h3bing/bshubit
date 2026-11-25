@@ -86,8 +86,13 @@ else
   CC      := gcc
   CFLAGS  := -O2
   # libtcc 头文件位置随发行版而异：Debian/Ubuntu 装在 /usr/include，
-  # 部分 tcc 安装放在 /usr/include/tcc。两个都试，缺失的 -I 目录 gcc 会忽略。
-  TCC_INC  ?= $(shell test -f /usr/include/tcc/libtcc.h && echo -I/usr/include/tcc)
+  # 部分 tcc 安装放在 /usr/include/tcc。只在后者存在时才补 -I。
+  # 注意：这里只给「路径」，不含 -I 前缀； recipes 用 $(if ...) 包一层。
+  # Debian/Ubuntu 的 libtcc-dev 把 libtcc.h 直接装在 /usr/include，此时本变量
+  # 为空。若 recipes 写死 -I$(TCC_INC)，空值会退化成裸 -I，gcc 把紧跟的
+  # `-o` 当成它的参数，于是输出文件名反而被 ld 当作输入文件：
+  #   /usr/bin/ld: cannot find bin/bscc: No such file or directory
+  TCC_INC  ?= $(shell test -f /usr/include/tcc/libtcc.h && echo /usr/include/tcc)
   TCC_LIBS := -ltcc -ldl -lm -lz -lpthread
   STACK   :=
   NEED_DLL :=
@@ -126,7 +131,7 @@ deps:
 ifeq ($(OS),Windows_NT)
 $(BSCC_EXE): $(COMPILER_SRC) $(COMPILER_HDR)
 	@if not exist bin mkdir bin
-	$(CC) $(CFLAGS) -I$(TCC_INC) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
+	$(CC) $(CFLAGS) $(if $(TCC_INC),-I$(TCC_INC)) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
 ifdef NEED_DLL
 	@echo [make] libtcc.a 是导入库，随产物分发 libtcc.dll
 	@copy /Y tcc\libtcc.dll bin\libtcc.dll >NUL
@@ -136,7 +141,7 @@ $(BSCC): $(BSCC_EXE)
 	@copy /Y $(subst /,\,$(BSCC_EXE)) $(subst /,\,$(BSCC)) >NUL
 else
 $(BSCC): $(COMPILER_SRC) $(COMPILER_HDR)
-	$(CC) $(CFLAGS) -I$(TCC_INC) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
+	$(CC) $(CFLAGS) $(if $(TCC_INC),-I$(TCC_INC)) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
 endif
 
 # ================================================================
@@ -205,7 +210,7 @@ ASAN_FLAGS = -O1 -g -fsanitize=address -fsanitize-address-use-after-scope -fno-o
 
 asan:
 	@mkdir -p bin
-	$(CC) $(ASAN_FLAGS) -I$(TCC_INC) -o bin/bscc-asan $(COMPILER_SRC) $(TCC_LIBS)
+	$(CC) $(ASAN_FLAGS) $(if $(TCC_INC),-I$(TCC_INC)) -o bin/bscc-asan $(COMPILER_SRC) $(TCC_LIBS)
 
 bshost: bin/bshost
 bslsp:  bin/bslsp
