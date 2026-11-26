@@ -77,6 +77,26 @@ let GA_MODAL_OPENER: Ptr = 0 as Ptr        # §308：进浮层前的焦点（ope
 let GA_HANDLER: Ptr = 0 as Ptr                          # fn(Ptr hit, I32 evkind) -> I32
 let GA_DOWN_HIT: Ptr = 0 as Ptr                         # 按下时的命中件（UP 配对）
 let GA_NEEDS: I32 = 0                                   # 路由后要求重画
+# 重画缓存（★卡顿的第二大头）：hover 只改状态色，不改树、不改盒、不改文本。
+# 旧腿每次重画都把整棵树的文字重烘一遍、再解一遍布局 —— 鼠标划过一排卡片，
+# 每个 hover 切换都白做一次全量 bake + solve。这里只在「树换了 / 非 MOTION 事件 /
+# 尺寸变了 / 拖动手感改了盒」时作废，其余重画复用同一份布局结果。
+# 缓存的 GuiLayout 归装配层所有：换布局时先放旧的，shutdown 时放最后一份。
+let GA_LAY: Ptr = 0 as Ptr
+let GA_LAY_VALID: I32 = 0
+# 只有「这一轮 NEEDS 来自纯 hover」才准复用布局。装配层之外的调用方可以
+# 直接改 widget 状态再直调 gui_app_repaint()（modal 开合就是这样），那条腿
+# 没有任何事件可判，必须一律重排 —— 否则拿旧盒去命中，点空白会点到遮罩上。
+let GA_HOVER_ONLY: I32 = 0
+let GA_CACHE_HITS: I32 = 0
+let GA_CACHE_MISS: I32 = 0
+# 分段计时（累计始终开着；BS_GUI_TIMING 只控制 demo 是否加印 —— 默认一行都不印，
+# 逐字节金标不能被毫秒数污染）。
+# 「画」= 烘字 + 布局 + 整树绘制；「呈」= backend_row_present 那一次搬运。
+# 分开记才能回答「30fps 是画慢还是搬慢」，不再靠猜。
+let GA_MS_PAINT: I64 = 0
+let GA_MS_PRESENT: I64 = 0
+let GA_MS_FRAMES: I32 = 0
 let GA_AUTO_MS: I64 = 0                                  # >0 = 起跑后 N ms 自动退出（冒烟测试的确定性出口）
 let GA_T0: I64 = 0
 let GA_FRAMES: I32 = 0
@@ -144,6 +164,24 @@ fn gui_app_frames() -> I32:
     return GA_FRAMES
 fn gui_app_presents() -> I32:
     return GA_PRESENTS
+
+# 重画缓存读数：hits 是「本次纯状态变化，没重烘没重排」的次数；miss 是真重算的次数。
+# 两者分开印，避免只报一个比例却看不出分母；交互门可以据此钉住「hover 不重排」。
+fn gui_app_cache_hits() -> I32:
+    return GA_CACHE_HITS
+
+fn gui_app_cache_miss() -> I32:
+    return GA_CACHE_MISS
+
+# 分段计时读数（毫秒累计 + 分母），默认全 0；探测模式由 demo 的 BS_GUI_TIMING 打开。
+fn gui_app_ms_paint() -> I64:
+    return GA_MS_PAINT
+
+fn gui_app_ms_present() -> I64:
+    return GA_MS_PRESENT
+
+fn gui_app_ms_frames() -> I32:
+    return GA_MS_FRAMES
 fn gui_app_events() -> I32:
     return GA_EVENTS
 fn gui_app_routed() -> I32:
@@ -341,32 +379,52 @@ fn gui_app_repaint() -> I32:
     let root: Ptr = gui_win_root(GA_WIN)
     when root == 0:
         return GUI_ERR_OK
-    # 烘字**先于**布局：grow=fit 的固有尺寸量宽走的就是烘字缓存
-    #（hub_font_glyph → recs，只有 hub_font_bake_text 会往里写）。先布局后烘字 =
-    # 首帧 fit 量到的永远是空缓存（TEXT_ERR_NOGLYPH 被当行数 → 负固有高 →
-    # lay_spec_ok 的 basis<0 → -207）。烘字只需要树上的文本、不需要盒子，
-    # 这条次序是硬约束（bug.md §294）。
-    let bake_bad: I32 = 0
-    let bake_cell: Ptr = ptr_calloc(4, 1)
-    ptr_write_i32(bake_cell, 0)
-    ga_bake_tree(root, bake_cell)
-    bake_bad = ptr_read_i32(bake_cell)
-    ptr_free(bake_cell)
-    when bake_bad != 0:
-        hub_fprintf(hub_stderr(), "gui_app: 字形烘焙失败 %d 处\n" as Ptr, bake_bad)
-    let lay: Ptr = ga_layout(GA_W, GA_H)
-    when lay == 0:
-        ga_errln("gui_app: 布局求解失败，本帧不画" as Ptr)
-        return GUI_ERR_LAYOUT
+    let t0: I64 = hub_time_millis()
+    # 这一旗是一次性的：谁触发的重画，谁决定能不能复用。直调重画（无事件）
+    # 一律真重算，宁可慢一格也不拿旧盒去判命中。
+    let hover_only: I32 = GA_HOVER_ONLY
+    GA_HOVER_ONLY = 0
+    let lay: Ptr = GA_LAY
+    when hover_only == 0 || GA_LAY_VALID == 0 || lay == 0:
+        # 烘字**先于**布局：grow=fit 的固有尺寸量宽走的就是烘字缓存
+        #（hub_font_glyph → recs，只有 hub_font_bake_text 会往里写）。先布局后烘字 =
+        # 首帧 fit 量到的永远是空缓存（TEXT_ERR_NOGLYPH 被当行数 → 负固有高 →
+        # lay_spec_ok 的 basis<0 → -207）。烘字只需要树上的文本、不需要盒子，
+        # 这条次序是硬约束（bug.md §294）。
+        let bake_bad: I32 = 0
+        let bake_cell: Ptr = ptr_calloc(4, 1)
+        ptr_write_i32(bake_cell, 0)
+        ga_bake_tree(root, bake_cell)
+        bake_bad = ptr_read_i32(bake_cell)
+        ptr_free(bake_cell)
+        when bake_bad != 0:
+            hub_fprintf(hub_stderr(), "gui_app: 字形烘焙失败 %d 处\n" as Ptr, bake_bad)
+        let fresh: Ptr = ga_layout(GA_W, GA_H)
+        when fresh == 0:
+            ga_errln("gui_app: 布局求解失败，本帧不画" as Ptr)
+            return GUI_ERR_LAYOUT
+        when GA_LAY != 0:
+            gui_layout_free(GA_LAY)
+        GA_LAY = fresh
+        lay = fresh
+        GA_LAY_VALID = 1
+        GA_CACHE_MISS = GA_CACHE_MISS + 1
+    else:
+        # 状态色变了但树/盒没变：连烘字都跳过，直接复用上一版的布局。
+        GA_CACHE_HITS = GA_CACHE_HITS + 1
     gui_surface_fill(GA_SURFACE, ga_page_color())
     let prc: I32 = gui_surface_paint(GA_SURFACE, root)
-    gui_layout_free(lay)
+    GA_MS_PAINT = GA_MS_PAINT + (hub_time_millis() - t0)
+    # 布局是缓存件，这一帧**不放**；只在下一次真重算或 shutdown 时放。
     when prc < 0:
         hub_fprintf(hub_stderr(), "gui_app: 绘制失败 rc=%d\n" as Ptr, prc)
         return prc
     let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
     let src: Ptr = img.pixels.data
+    let t1: I64 = hub_time_millis()
     let prc2: I32 = backend_row_present(GA_BE_ROW, GA_INST, src, GA_W, GA_H)
+    GA_MS_PRESENT = GA_MS_PRESENT + (hub_time_millis() - t1)
+    GA_MS_FRAMES = GA_MS_FRAMES + 1
     when prc2 == GUI_ERR_OK:
         GA_PRESENTS = GA_PRESENTS + 1
     return prc2
@@ -385,6 +443,9 @@ fn gui_app_show_frame(text: Ptr) -> I32:
     GA_FOCUSED = 0 as Ptr
     GA_MODAL_OPENER = 0 as Ptr
     GA_DOWN_HIT = 0 as Ptr
+    # 新树的盒和文本都可能不同：上一版的布局是旧树算出来的，禁止复用。
+    GA_LAY_VALID = 0
+    GA_HOVER_ONLY = 0
     GA_FRAMES = GA_FRAMES + 1
     when gui_win_needs_draw(GA_WIN) != 0:
         gui_win_take_draw(GA_WIN)
@@ -462,6 +523,11 @@ fn gui_app_route(ev: Ptr) -> I32:
         return 0
     let e: GuiEvent = *(ev as *GuiEvent)
     GA_EVENTS = GA_EVENTS + 1
+    GA_HOVER_ONLY = 0
+    # 只有「未拖动的纯 MOTION」保证不改盒不改文本：它只换一个 hover 指针。
+    # 拖动虽然也是 MOTION，却会改 slider 的值和 grow=fit 的固有宽，必须重排。
+    when e.kind != DEV_MOTION || e.pressed != 0 as U8:
+        GA_LAY_VALID = 0
     when e.kind == DEV_QUIT:
         GA_QUIT = 1
         return 0
@@ -541,6 +607,7 @@ fn gui_app_route(ev: Ptr) -> I32:
         let chg: I32 = widget_hover_set(hv)
         when chg != 0:
             GA_NEEDS = 1
+            GA_HOVER_ONLY = 1
         return GA_NEEDS
     when e.kind == DEV_UP:
         let hit: Ptr = widget_hit_deep(root, e.x, e.y)
@@ -740,6 +807,11 @@ fn gui_app_shutdown() -> Void:
     when GA_TICK_CELL != 0:
         ptr_free(GA_TICK_CELL)
         GA_TICK_CELL = 0 as Ptr
+    when GA_LAY != 0:
+        gui_layout_free(GA_LAY)
+        GA_LAY = 0 as Ptr
+    GA_LAY_VALID = 0
+    GA_HOVER_ONLY = 0
     when GA_SURFACE != 0:
         gui_surface_free(GA_SURFACE)
         GA_SURFACE = 0 as Ptr
