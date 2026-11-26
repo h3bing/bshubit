@@ -37477,3 +37477,24 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   缓存；emoji 侧 keep 现有 cp→RGBA 解码缓存（`col_decodes` 记账），把逐像素落墨换成
   sprite 只在实测占比成立时才立案。顺手修正 `gui_fontset.bs` 头注里「每问现解无缓存」
   与 §八五 4 槽缓存不一致的当前态陈述。
+
+
+## §351（2026-11-26）静态铺脸层：先证同图，再谈命中
+- 承接 §350 的分段读数：铺脸 1.79ms/帧（41%）是绘制大头，SVG 只有 0.015ms/帧。
+  先做静态层，不碰 SVG/emoji，也不把「预烘 PPM 直接 blit」那种换格式换合成语义的
+  方案混进来。
+- 实现（`gui_surface.bs`）：把 `gui_face_paint_inner` 拆成投影现画 + 不透明脸/描边
+  本体；本体烘成相对坐标 RGBA sprite，16 槽直接映射，键为 (w,h,radius,border_w,
+  bg,border,face,format/channels/depth)。命中后走 `gface_blit_fast` 按行找连续
+  alpha!=0 段直接 memcpy；`hub_image_blit` 的逐像素取色/混色版本实测更慢，已弃用。
+- 两条硬边界：① 两层半透明投影**不进** sprite —— `hub_color_blend` 的整数取整让
+  「先合到透明面再贴底」≠「直接两层贴底」，这一层只能现画；② face/border 有半透明、
+  radius<0、尺寸 >512、pad>8、非 RGBA8 一律退回原绘制腿，退回计数单独记。
+- 200 帧 label+button 探针：禁缓存 `paint=1153ms face=578ms hit=0 miss=0 fb=400`；
+  开缓存 `paint=894ms face=350ms hit=200 miss=1 fb=200`。开缓存后仍有 200 次退回，
+  是透明 `pages` 底按规矩不入缓存，不是漏判；脸本体这一格约快 39%。
+- 门禁 G47：同一棵树换 rev 两次，先禁缓存取全量参照帧，再开缓存逐字节对表；
+  要求 `fb>0 && hit>0 && miss>0 && g_snap_eq==1`。只数命中不算数。
+  7 张 demo PNG 与缓存前逐字节相同；G43–G46 与 resize 四尺同源均未退化。
+- 下一步仍是静态层 + 脏矩形（让未变件的脸整块跳过），再做整段文字 mask 缓存；
+  本轮只把「同形状的脸别每帧重栅化」这一格收口。
