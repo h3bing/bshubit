@@ -1215,7 +1215,7 @@ patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
 尾区，与旧逐格腿逐字节对表。单量 `2870→12ms/200帧`；同一 200 帧 GUI 探针
 `paint=3399→485ms`（相对未优化的 5880ms 约 12×）。
 
-**保留式脏矩阵（当前态，`gui_interact_graded` G50/G51）**：不复用只写不读的
+**保留式脏矩阵（当前态，`gui_interact_graded` G50/G51/G52）**：不复用只写不读的
 `Widget.surface_dirty`，也不给 `GuiSurface` 加第二个 dirty 真相。装配层存两张
 512 槽的逐节点签名（上一帧已呈现的 + 本帧布局后的），身份取 `node_id` 的哈希，
 另比 kind / box / visible / enabled / focused / text / value / GuiStyle 内容；
@@ -1224,10 +1224,17 @@ hover / pressed / focus 指针也折成 id 哈希一起签到。增删节点用 
 的正文在 `impl` 里签到看不见，一律强制整帧；resize / shutdown 清影子。
 绘制**不靠给各 draw 塞 clip**（文字吃显式裁盒、SVG/blit/scrim 自建 ctx、脸快腿直接
 memcpy，外层 ctx 管不到），改为在全尺寸 scratch 面上按前序重画受影响子树，再只把
-脏矩形逐行拷回真面：面外一个字节不碰，面内与全量重画同序同源。`hit/clean/full`
-分开记账；G50 关/开脏矩阵对同一内容两版逐字节相同并要求零脏跳过真涨，
-G51 专验节点增删（删掉的旧盒不进脏区就会留残影）。分级金标当前读数
-`dirty_hit=7 dirty_clean=4 dirty_full=42 dirty_last=1208401`（末次 120×88 / 1 件）。
+脏矩形逐行拷回真面：面外一个字节不碰，面内与全量重画同序同源。
+**只落墨相交自件（`gui_surface_paint_self`，G52）**：最初按「父盒相交就
+`paint_one` 递归整棵子树」选件，容器盒横跨全树 → 改一件照样把几十个没变的兄弟
+全画一遍（20 件帧正文落墨 20 次/帧）。改为前序逐件拿自己的盒（含 GD_PAD 外扩）
+与脏区求交，只画相交的那一件本身、孩子由遍历独立判；draw 出错即退回整帧。
+20 件交替改字探针：`paint=928→521ms`、`text=338→41ms`（落墨 4000→617 次），
+`wall=1604→1172ms`；bake/layout 仍按全树走，是下一段要量的。
+`hit/clean/full` 分开记账；G50 关/开脏矩阵逐字节对表 + 零脏跳过真涨，
+G51 验节点增删，G52 验三件间距 60px 时只落墨相交那一件且逐字节同全量
+（全量落墨 3 次、脏区 1 次）。分级金标当前读数
+`dirty_hit=8 dirty_clean=4 dirty_full=45 dirty_last=1206402`（末次 120×64 / 2 件）。
 
 **尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
 旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又

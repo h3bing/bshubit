@@ -37568,3 +37568,21 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 当前金标：`dirty_hit=7 dirty_clean=4 dirty_full=42 dirty_last=1208401`
   （末次 120×88 / 1 件）。零脏帧跳过整条绘制；但 present 仍交整面 —— 省的是
   bake/layout/paint，不省 Win32 搬运，那段仍须在有显示环境处单独量。
+
+
+## §355（2026-11-26）脏矩阵只落墨相交自件：别让容器盒拖整棵子树重画
+- §354 的脏矩形按「盒与脏区相交的顶层件」调 `gui_surface_paint_one`，而 paint_one
+  内部递归整棵子树。容器（`pages`）的盒横跨所有孩子，必然与任何脏区相交 →
+  改一件也把全树重画，dirty 层虽然记了 `dirty_last` 的「选中件数=1」，落墨却没省。
+  20 件交替改字探针实测 `paint=928ms text=338ms/4000次 wall=1604ms`，与全量重画差不了多少。
+- 修法：新增 `gui_surface_paint_self`（L4-domain/gui/gui_surface.bs）—— 与
+  `gui_paint_node` 的可见性 / 裁空 / draw / painted·skipped 记账逐字同源，但不下钻孩子；
+  裁空只记 clipped，孩子由调用方独立判。`ga_paint_dirty` 改为前序逐件拿自己的盒
+  （含 GD_PAD 外扩）与脏区求交，只画相交的那一件本身；draw 出错立刻上抛，
+  `ga_dirty_render` 借势退回整帧（旧腿忽略 paint_one 回码，局部失败会拷回半张图）。
+- 判据不能只看「像素同」：G52 在同一张 3 件树（间距 60px > 2×GD_PAD）上先关脏矩阵
+  量全量正文落墨次数（3），再开脏矩阵按同内容重走（1），要求落墨数真降且两帧逐字节
+  相同；只数 dirty_hit 或只比像素都抓不到「父盒相交 → 整棵递归」这种假命中。
+- 实测（20 件 / 200 帧交替改首件）：`paint=928→521ms`、`text=338→41ms`
+  （落墨 4000→617 次）、`face=136→28ms`、`wall=1604→1172ms`；bake=293→287ms、
+  layout=116→107ms 基本未动 —— 它们仍按全树走，是下一段先量再做的地方。
