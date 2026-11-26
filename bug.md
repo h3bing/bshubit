@@ -37498,3 +37498,22 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   7 张 demo PNG 与缓存前逐字节相同；G43–G46 与 resize 四尺同源均未退化。
 - 下一步仍是静态层 + 脏矩形（让未变件的脸整块跳过），再做整段文字 mask 缓存；
   本轮只把「同形状的脸别每帧重栅化」这一格收口。
+
+
+## §352（2026-11-26）透明脸空转：先复量，再跳过
+- 承接 §351：静态铺脸层落地后复量 200 帧（900×700，label + 2 buttons），
+  `paint=5880ms face=2488/600 text=179/600 bake=124 layout=14 present=0`，
+  `fc=400/1/200 ac=0/200` —— face 仍占绘制 42%，且 200 次退回全是透明 `pages` 底。
+- 病根：`pages` 的 `bg.a==0`，`gui_face_body_paint` 仍对整张 900×700 跑一遍圆角路径
+  栅格；`gfx_pix` 在 `c.pen.a==0` 时于写像素前返回，`gfx_stroke_path` 用
+  `hub_color_blend(src.a=0,dst)` 也逐字节回 dst。整段只是空转，不是「画了透明色」。
+- 实现（`gui_surface.bs`）：`gface_body_cached` 在算 can/find 之前判「脸全透明 &&
+  (无边 || 边也全透明)」，命中则 `GFACE_NOOP++` 直接返回；`gui_face_noop_set_enabled(0)`
+  可关掉，关掉后仍完整走原绘制腿。noop 与 hit/miss/fallback 分开记账，默认静默，
+  demo 的 `BS_GUI_TIMING` 行加印第四格。
+- 逐字节证据：G48 同 rev 换帧，先关 noop 取参照帧、再开 noop 对表，要求 `noop>0`
+  且两图完全相同；G47 与 G43–G46 未退化，`gui_render_headless` 原样过。
+- 复量（同一探针、同一帧集）：`paint=5880→3399ms`、`face=2488→24ms`、
+  `fc=400/1/0 noop=200`，text/bake/layout 与 SVG/emoji 未动。整帧绘制约快 42%。
+- 这一步没碰脏矩形：未变件仍逐帧重画，只是不再空转栅格。下一步再做脏矩形时，
+  这份 `face≈0.12ms/帧` 的底账要重新量，不能拿旧比例替新判据。

@@ -1200,6 +1200,14 @@ patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
 `pages` 底，本来就不该入缓存）。G47 用同一棵树换 rev 两次，先禁缓存取参照帧，再开
 缓存逐字节对表，并要求退回/命中/未中三格计数都真发生。
 
+**透明脸空转跳过（当前态，`gui_interact_graded` G48）**：复量发现开缓存后 `face` 仍占
+绘制约 42%，而其中几乎全是透明 `pages` 脸：每帧对整张 900×700 面跑一遍圆角路径栅格，
+`pen.a==0` 的 `gfx_pix` 却在写像素前就返回，纯属空转。因此脸全透明且描边不存在（或
+也全透明）时直接跳过本体 —— `hub_color_blend(src.a=0,dst)` 逐字节回 dst，不碰任何像素；
+单独记 `noop`，关掉这一层仍走原绘制腿。G48 用同一棵树换 rev 两次逐字节对表并要求
+`noop>0`。200 帧 label + 2 buttons 探针：`paint=5880→3399ms`、`face=2488→24ms`
+（`noop=200`），文字/SVG/emoji 未动。下一步才轮到脏矩形（让未变件整块跳过）。
+
 **尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
 旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又
 `gui_surface_free` 掉这张表面再建新的；`WM_SIZE → WM_PAINT` 先于下一帧 present 到达，
