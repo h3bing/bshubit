@@ -1149,11 +1149,29 @@ tests/cases/
 一律真重算，否则拿旧盒判命中会把「点卡片空白」判成「点遮罩」——
 `gui_interact_graded` 的 G22/G38 分别钉住这两条腿（G38 读命中增 / 重算不增）。
 
+**像素补丁：layout 缓存之后还有一层**（可复测）：真重算那一帧先把全局 hover 清零，
+画一整张「无 hover」底图存进 `GA_BASE`，再把当前 hover 补回去；后续纯 MOTION
+只 `memcpy` 底图 + 补画当前那一件，`gui_app_cache_patch()` / `gui_app_patch_fallback()`
+分开记账。补画会在盒外再叠一次投影，所以 `ga_patch_restore_outside` 逐行把盒外从底图
+贴回；只有「前序里目标之后没有实盒相交的件」才准走补丁，否则老实整帧重画 ——
+2px 间隙的密集按钮也能吃上补丁，但真重叠不退会让后画件被压在下面。
+`gui_interact_graded` 的 G39（单按钮）/ G40（2px 密集按钮）各自把补丁产物与
+绕开缓存的全量绘制**逐字节对表**，并要求补丁计数真涨；只数 hit 不算证据。
+两条收口腿也钉住了：`list_rows` / `table_view` / `select` 的行底是父沿 hover 子的
+parent 链画的（`gui_hover_row_of`），只补画子会漏色 —— 这类帧父链一命中就退回
+整帧（G41 逐字节同图 + 退回计数涨）；指针离开所有件则底图本来就是无 hover 那帧，
+直接贴回并计入 patch（G42）。真重算那一帧若 hover 正落在行子身上，也必须恢复
+hover 后再整帧画一遍，不能拿「清 hover 的底图 + 补子」当最终像素。
+同一棵树上 80 帧 16 按钮 hover 探针：绘制 **1422ms → 129ms**（82 帧均摊
+17ms → 1.6ms，`patch=80 full=0`）；底图多占一幅 RGBA（600×480 约 1.15 MB）。
+
 **「画」与「搬」分开量，别再把 blit 当替罪羊**：`gui_app_repaint` 现在分别累计
 `gui_app_ms_paint()` / `gui_app_ms_present()`，窗口退出行只在 `BS_GUI_TIMING`
 非空时加印「计时 帧=… 绘制=…ms 呈现=…ms」，默认一行都不多印（金标逐字节不受影响）。
-同一棵树上用 80 帧 hover 探针实测：`frames=82 paint=1432ms present=0ms
-avg_paint=17ms avg_present=0ms hit=80 miss=2` —— 绘制约 17ms/帧，headless 的
+同一棵树上用 80 帧 hover 探针实测：像素补丁前 `frames=82 paint=1422ms
+present=0ms avg_paint=17ms avg_present=0ms hit=80 miss=2`，补丁后
+`frames=82 paint=129ms present=0ms avg_paint=1ms avg_present=0ms hit=80 miss=2
+patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
 `present` 只改影子指针、本来就不搬像素；Win32 的 `be_win32_present` 也只存指针 +
 `InvalidateRect`，真正的 `BitBlt` 在 `WM_PAINT` 里，所以这个 0ms **不是「窗口搬运免费」**，
 而是「提交动作免费；搬像素的那一段还没单独计时」。能说的是：整帧 CPU 生成仍是主要成本。

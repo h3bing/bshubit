@@ -90,6 +90,13 @@ let GA_LAY_VALID: I32 = 0
 let GA_HOVER_ONLY: I32 = 0
 let GA_CACHE_HITS: I32 = 0
 let GA_CACHE_MISS: I32 = 0
+# 像素补丁层：真重算时把「无 hover」的整帧存一份，纯 hover 只贴回底图 + 补画当前件。
+# 这是 layout 缓存之后的一层，不能混成一个数：layout 命中不等于像素补丁命中，
+# 补丁用不了（有重叠/阴影溢出风险）时仍可只省 bake+solve，像素老实全量重画。
+let GA_BASE: HubImage
+let GA_BASE_VALID: I32 = 0
+let GA_CACHE_PATCH: I32 = 0
+let GA_PATCH_FULL: I32 = 0
 # 分段计时（累计始终开着；BS_GUI_TIMING 只控制 demo 是否加印 —— 默认一行都不印，
 # 逐字节金标不能被毫秒数污染）。
 # 「画」= 烘字 + 布局 + 整树绘制；「呈」= backend_row_present 那一次搬运。
@@ -172,6 +179,14 @@ fn gui_app_cache_hits() -> I32:
 
 fn gui_app_cache_miss() -> I32:
     return GA_CACHE_MISS
+
+# 像素补丁读数：patch 是「贴底图 + 补一件」的次数；full 是「本可走补丁但为了
+# 覆盖正确性退回整帧」的次数。两者分开印，避免把「没敢用补丁」伪装成性能收益。
+fn gui_app_cache_patch() -> I32:
+    return GA_CACHE_PATCH
+
+fn gui_app_patch_fallback() -> I32:
+    return GA_PATCH_FULL
 
 # 分段计时读数（毫秒累计 + 分母），默认全 0；探测模式由 demo 的 BS_GUI_TIMING 打开。
 fn gui_app_ms_paint() -> I64:
@@ -372,6 +387,180 @@ fn ga_layout(w: I32, h: I32) -> Ptr:
         return 0 as Ptr
     return lay
 
+# --- 像素补丁：无 hover 底图的存/取 + 补画安全性 -------------------------
+# 底图只在真重算那一帧烘：先把全局 hover 指针清零画一整帧，存下来，再把当前 hover
+# 补画回去。纯 hover 帧就能「贴底图 + 补一件」，不再走整树绘制。
+fn ga_base_free() -> Void:
+    when GA_BASE.pixels.data != 0 as Ptr:
+        hub_image_free(GA_BASE)
+    GA_BASE.pixels.data = 0 as Ptr
+    GA_BASE.pixels.len = 0 as U32
+    GA_BASE_VALID = 0
+    return
+
+fn ga_base_ensure() -> I32:
+    let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    when GA_BASE.pixels.data != 0 as Ptr && GA_BASE.width == img.width && GA_BASE.height == img.height && GA_BASE.channels == img.channels && GA_BASE.depth == img.depth && GA_BASE.format == img.format:
+        return 0
+    ga_base_free()
+    GA_BASE = hub_image_create(img.width, img.height, img.channels, img.depth, img.format)
+    when GA_BASE.pixels.data == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    return 0
+
+fn ga_base_snapshot() -> I32:
+    let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    when ga_base_ensure() != 0:
+        return GUI_ERR_NOMEM
+    when GA_BASE.pixels.len != img.pixels.len || GA_BASE.row_stride != img.row_stride:
+        return GUI_ERR_SURFACE
+    ptr_memcpy(GA_BASE.pixels.data, img.pixels.data, img.pixels.len as U64)
+    GA_BASE_VALID = 1
+    return GUI_ERR_OK
+
+fn ga_base_restore() -> I32:
+    when GA_BASE_VALID == 0 || GA_BASE.pixels.data == 0 as Ptr:
+        return GUI_ERR_SURFACE
+    let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    when GA_BASE.pixels.len != img.pixels.len || GA_BASE.row_stride != img.row_stride || GA_BASE.width != img.width || GA_BASE.height != img.height:
+        return GUI_ERR_SURFACE
+    ptr_memcpy(img.pixels.data, GA_BASE.pixels.data, img.pixels.len as U64)
+    return GUI_ERR_OK
+
+# 补画一件会把它自己的投影也在盒外再叠一次；底图里那份投影已经在，叠两次就深了。
+# 所以补画之后把「盒外」逐行从底图贴回，只留盒内的状态色/字形。投影档是主题级
+# 常量，hover 不改它，这个口径与「全量重画只画一次投影」逐字节同型。
+fn ga_patch_restore_outside(w: Ptr) -> I32:
+    when GA_BASE_VALID == 0 || w == 0 as Ptr || widget_is(w) == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    when GA_BASE.pixels.data == 0 as Ptr || GA_BASE.width != img.width || GA_BASE.height != img.height || GA_BASE.row_stride != img.row_stride:
+        return GUI_ERR_SURFACE
+    let bpp: I32 = img.channels as I32 * (img.depth as I32 / 8)
+    when bpp <= 0:
+        return GUI_ERR_SURFACE
+    let iw: I32 = img.width as I32
+    let ih: I32 = img.height as I32
+    let x0: I32 = v.box_x
+    let y0: I32 = v.box_y
+    let x1: I32 = v.box_x + v.box_w
+    let y1: I32 = v.box_y + v.box_h
+    when x0 < 0:
+        x0 = 0
+    when y0 < 0:
+        y0 = 0
+    when x1 > iw:
+        x1 = iw
+    when y1 > ih:
+        y1 = ih
+    when x1 < x0:
+        x1 = x0
+    when y1 < y0:
+        y1 = y0
+    let y: I32 = 0
+    loop:
+        when y >= ih:
+            break
+        let dst: Ptr = ptr_add(img.pixels.data, y * (img.row_stride as I32))
+        let src: Ptr = ptr_add(GA_BASE.pixels.data, y * (GA_BASE.row_stride as I32))
+        when y < y0 || y >= y1:
+            ptr_memcpy(dst, src, (iw * bpp) as U64)
+        else:
+            when x0 > 0:
+                ptr_memcpy(dst, src, (x0 * bpp) as U64)
+            when x1 < iw:
+                let off: I32 = x1 * bpp
+                ptr_memcpy(ptr_add(dst, off), ptr_add(src, off), ((iw - x1) * bpp) as U64)
+        y = y + 1
+    return GUI_ERR_OK
+
+# 补丁只在「补画这一件不会被后画的件盖住」时才安全：按 gui_paint_node 的前序
+# 顺序扫整棵树，遇到目标后，之后所有**实盒**与它相交的件都判不安全。投影溢出
+# 不算在这里 —— 盒外的那一圈由 ga_patch_restore_outside 从底图贴回，既不会叠深，
+# 也不会因为几像素间隙就把相邻按钮整片判成不安全（密集列表也能吃上补丁）。
+fn ga_patch_box_overlap(a: Ptr, b: Ptr, pad: I32) -> I32:
+    let va: Widget = *(a as *Widget)
+    let vb: Widget = *(b as *Widget)
+    when va.visible == 0 as U8 || vb.visible == 0 as U8:
+        return 0
+    when va.box_w <= 0 || va.box_h <= 0 || vb.box_w <= 0 || vb.box_h <= 0:
+        return 0
+    when va.box_x + va.box_w + pad < vb.box_x - pad || vb.box_x + vb.box_w + pad < va.box_x - pad:
+        return 0
+    when va.box_y + va.box_h + pad < vb.box_y - pad || vb.box_y + vb.box_h + pad < va.box_y - pad:
+        return 0
+    return 1
+
+fn ga_patch_scan(node: Ptr, target: Ptr, seen: Ptr, pad: I32) -> I32:
+    when node == 0:
+        return 1
+    let v: Widget = *(node as *Widget)
+    when v.visible != 0 as U8:
+        when node == target:
+            ptr_write_i32(seen, 1)
+        else:
+            when ptr_read_i32(seen) != 0:
+                when ga_patch_box_overlap(node, target, pad) != 0:
+                    return 0
+        when ga_patch_scan(v.first_child, target, seen, pad) == 0:
+            return 0
+    return ga_patch_scan(v.next, target, seen, pad)
+
+# 父链行悬停：list_rows / table_view / select 的横条不是 hover 件自己的脸，而是
+# `gui_hover_row_of` 沿 hover 子的 parent 链找出来的。底图是「无 hover」画的，只补
+# 画那一个子会漏掉父的行底 —— 这类补丁宁可退回整帧，也不能拿局部图冒充全量图。
+fn ga_patch_row_hover_ancestor(w: Ptr) -> I32:
+    let cur: Ptr = (*(w as *Widget)).parent
+    loop:
+        when cur == 0 as Ptr:
+            return 0
+        let k: U16 = widget_kind(cur)
+        when k == WIDGET_LIST_ROWS || k == WIDGET_TABLE_VIEW || k == WIDGET_SELECT:
+            return 1
+        cur = (*(cur as *Widget)).parent
+    return 0
+
+fn ga_patch_safe(root: Ptr, target: Ptr) -> I32:
+    when GA_BASE_VALID == 0 || target == 0 || widget_is(target) == 0:
+        return 0
+    when ga_patch_row_hover_ancestor(target) != 0:
+        return 0
+    let seen: Ptr = ptr_calloc(4, 1)
+    when seen == 0:
+        return 0
+    ptr_write_i32(seen, 0)
+    let pad: I32 = 0                                     # 实盒相交才退；盒外投影另有还原腿
+    let ok: I32 = ga_patch_scan(root, target, seen, pad)
+    let found: I32 = ptr_read_i32(seen)
+    ptr_free(seen)
+    when ok == 0 || found == 0:
+        return 0
+    return 1
+
+# 真重算那一帧：清 hover 画底图 → 存底图 → 恢复 hover → 补画当前件。
+# hover 为 0 时补画腿自然跳过；底图建不出来就退回旧的全量路径，不谎报补丁命中。
+fn ga_repaint_full(root: Ptr, hv: Ptr) -> I32:
+    when ga_base_ensure() == 0:
+        widget_hover_set(0 as Ptr)
+    gui_surface_fill(GA_SURFACE, ga_page_color())
+    let prc: I32 = gui_surface_paint(GA_SURFACE, root)
+    when prc >= 0 && GA_BASE.pixels.data != 0 as Ptr:
+        ga_base_snapshot()
+    widget_hover_set(hv)
+    when prc >= 0 && hv != 0 as Ptr:
+        # 行悬停的横条是父画的（沿 hover 子的 parent 链找），底图里没有这一条；
+        # 只补画子会漏色。这类帧把 hover 恢复后老实整帧再画一遍，底图仍留给
+        # 后续其它件的补丁用，但这一帧的像素不许走「底图 + 补一件」捷径。
+        when ga_patch_row_hover_ancestor(hv) != 0:
+            gui_surface_fill(GA_SURFACE, ga_page_color())
+            prc = gui_surface_paint(GA_SURFACE, root)
+        else:
+            prc = gui_surface_paint_one(GA_SURFACE, hv)
+            when prc >= 0 && GA_BASE_VALID != 0:
+                ga_patch_restore_outside(hv)
+    return prc
+
 # 不换树的重画（事件改了状态之后走这里）
 fn gui_app_repaint() -> I32:
     when GA_WIN == 0 || GA_SURFACE == 0:
@@ -384,6 +573,7 @@ fn gui_app_repaint() -> I32:
     # 一律真重算，宁可慢一格也不拿旧盒去判命中。
     let hover_only: I32 = GA_HOVER_ONLY
     GA_HOVER_ONLY = 0
+    let hv: Ptr = widget_hover_get()
     let lay: Ptr = GA_LAY
     when hover_only == 0 || GA_LAY_VALID == 0 || lay == 0:
         # 烘字**先于**布局：grow=fit 的固有尺寸量宽走的就是烘字缓存
@@ -412,8 +602,39 @@ fn gui_app_repaint() -> I32:
     else:
         # 状态色变了但树/盒没变：连烘字都跳过，直接复用上一版的布局。
         GA_CACHE_HITS = GA_CACHE_HITS + 1
-    gui_surface_fill(GA_SURFACE, ga_page_color())
-    let prc: I32 = gui_surface_paint(GA_SURFACE, root)
+    # 像素层是 layout 缓存之后的第二层：底图合法 + 补画安全才贴底图补一件；
+    # 其余情况走整帧，但上面的 layout 命中仍然作数（两格不许混成一个数）。
+    let patch: I32 = 0
+    when hover_only != 0 && GA_BASE_VALID != 0:
+        # 指针离开所有件：底图本身就是「无 hover」那一帧，贴回即可，比再画一遍
+        # 整树便宜得多；这一格也要计入 patch，不能让它默默走全量。
+        when hv == 0 as Ptr:
+            when ga_base_restore() == GUI_ERR_OK:
+                patch = 1
+            else:
+                GA_PATCH_FULL = GA_PATCH_FULL + 1
+        else:
+            when ga_patch_safe(root, hv) != 0:
+                when ga_base_restore() == GUI_ERR_OK:
+                    patch = 1
+                else:
+                    GA_PATCH_FULL = GA_PATCH_FULL + 1
+            else:
+                GA_PATCH_FULL = GA_PATCH_FULL + 1
+    let prc: I32 = GUI_ERR_OK
+    when patch != 0:
+        when hv != 0 as Ptr:
+            prc = gui_surface_paint_one(GA_SURFACE, hv)
+            when prc >= 0:
+                ga_patch_restore_outside(hv)
+    else:
+        prc = ga_repaint_full(root, hv)
+    when prc < 0:
+        # 补丁件自己画坏了就退回整帧，不让局部失败变成半张图。
+        prc = ga_repaint_full(root, hv)
+    else:
+        when patch != 0:
+            GA_CACHE_PATCH = GA_CACHE_PATCH + 1
     GA_MS_PAINT = GA_MS_PAINT + (hub_time_millis() - t0)
     # 布局是缓存件，这一帧**不放**；只在下一次真重算或 shutdown 时放。
     when prc < 0:
@@ -443,9 +664,16 @@ fn gui_app_show_frame(text: Ptr) -> I32:
     GA_FOCUSED = 0 as Ptr
     GA_MODAL_OPENER = 0 as Ptr
     GA_DOWN_HIT = 0 as Ptr
+    # 全局 hover/pressed 格指的可能就是刚被 gui_win_apply 放掉的旧树节点：
+    # 以前只拿它做指针相等比较，换成像素补丁后会被 paint_one 真解引用 ——
+    # 换树必须连这两格一起清零，否则下一帧是 use-after-free。
+    widget_hover_set(0 as Ptr)
+    widget_pressed_set(0 as Ptr)
     # 新树的盒和文本都可能不同：上一版的布局是旧树算出来的，禁止复用。
     GA_LAY_VALID = 0
     GA_HOVER_ONLY = 0
+    # 底图也是旧树的成像：留着会让下一帧在旧像素上补新树的 hover。
+    ga_base_free()
     GA_FRAMES = GA_FRAMES + 1
     when gui_win_needs_draw(GA_WIN) != 0:
         gui_win_take_draw(GA_WIN)
@@ -528,6 +756,7 @@ fn gui_app_route(ev: Ptr) -> I32:
     # 拖动虽然也是 MOTION，却会改 slider 的值和 grow=fit 的固有宽，必须重排。
     when e.kind != DEV_MOTION || e.pressed != 0 as U8:
         GA_LAY_VALID = 0
+        GA_BASE_VALID = 0
     when e.kind == DEV_QUIT:
         GA_QUIT = 1
         return 0
@@ -542,6 +771,8 @@ fn gui_app_route(ev: Ptr) -> I32:
             GA_H = e.y
             gui_surface_free(GA_SURFACE)
             GA_SURFACE = gui_surface_create(GA_W, GA_H, 4, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+            # 尺寸换了：旧底图的步长/容量都不是这一面，整张作废而不是冒险复用。
+            ga_base_free()
             when GA_SURFACE != 0:
                 gui_surface_fill(GA_SURFACE, ga_page_color())
         GA_NEEDS = 1
@@ -812,6 +1043,7 @@ fn gui_app_shutdown() -> Void:
         GA_LAY = 0 as Ptr
     GA_LAY_VALID = 0
     GA_HOVER_ONLY = 0
+    ga_base_free()
     when GA_SURFACE != 0:
         gui_surface_free(GA_SURFACE)
         GA_SURFACE = 0 as Ptr
