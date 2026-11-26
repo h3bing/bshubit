@@ -160,23 +160,36 @@ view BackendOps:
     name:       Ptr @ 0     # "win32" / "headless"（A2UI 帧与 CLI --backend 认的名字）
     reserved:   I32 @ 8
     init:       fn() -> I32 @ 16
-    open:       fn(Ptr, I32, I32) -> Ptr @ 24      # (title, w, h) -> 实例句柄
-    present:    fn(Ptr, Ptr, I32, I32) -> I32 @ 32 # (inst, surface, w, h) 提交一帧
-    poll:       fn(Ptr, Ptr) -> I32 @ 40           # (inst, out GuiEvent) -> 1 有 / 0 空
-    close:      fn(Ptr) -> I32 @ 48               # (inst)
+    open:       fn(Ptr, I32, I32) -> Ptr @ 24            # (title, w, h) -> 实例句柄
+    present:    fn(Ptr, Ptr, I32, I32, I32) -> I32 @ 32  # (inst, pixels, w, h, stride) 提交一帧
+    poll:       fn(Ptr, Ptr) -> I32 @ 40                 # (inst, out GuiEvent) -> 1 有 / 0 空
+    close:      fn(Ptr) -> I32 @ 48                      # (inst)
 
-# 实例（win32 行）：窗柄 + 当前表面像素的三个影子格（PAINT 回调要用）
-# headless 行：帧计数 + 出图目录
+# 实例（win32 行）：窗柄 + **后端自有**的帧快照（PAINT 回调要用）。
+# ★为什么不能再存表面像素指针：DEV_RESIZE 会 `gui_surface_free` 掉旧表面再建新的，
+# 而 WM_SIZE → WM_PAINT 先于下一帧 present 到达 —— PAINT 拿旧指针 + 旧 px_w/px_h
+# 去读已经释放（或被新表面复用）的像素，正是「尺寸一变内容整体错位」的产地。
+# 快照逐行拷进后端自己的 db，present 之前 db_valid=0：PAINT 只铺底、绝不读旧帧。
+# headless 行：帧计数 + 出图目录；pixels/px_stride 留作驱动门的口径读口。
 view BackendInst:
     hwnd:       Ptr @ 0     # win32 窗柄（hub_win_create 的产出，原样转交）
-    pixels:     Ptr @ 8     # 当前帧像素起点（PAINT 时 blit 用；0 = 还没画过）
+    pixels:     Ptr @ 8     # headless：表面指针读口；win32：只作诊断，PAINT 不读
     px_w:       I32 @ 16
     px_h:       I32 @ 20
     out_dir:    Ptr @ 24    # headless：PNG 落哪（0 = 不落盘）
     frames:     I32 @ 32    # headless：已提交帧数（PNG 文件名序号）
     quit:       I32 @ 36    # 收到 CLOSE/DESTROY 后置 1 —— 消息循环据此退出
+    db:         Ptr @ 40    # win32：自有 RGBA 快照（紧致 w*h*4），容量够就复用
+    db_cap:     I32 @ 48    # db 的字节容量
+    db_w:       I32 @ 52    # 快照宽高（PAINT 的 blit 实参只认这一对）
+    db_h:       I32 @ 56
+    db_valid:   I32 @ 60    # 0 = 没有可上屏的帧（resize 间隙 / 尚未 present）
+    px_stride:  I32 @ 64    # 最近一帧源行距（口径自检 + 驱动门）
+    bg_r:       U8 @ 68     # resize 间隙铺底色（由 gui_app 每帧同步主题页底色）
+    bg_g:       U8 @ 69
+    bg_b:       U8 @ 70
 
-const BACKEND_INST_SIZE = 40
+const BACKEND_INST_SIZE = 72
 
 # ----------------------------------------------------------------
 # 二、事件桥：C 回调 → GuiEvent 环形队列
@@ -264,12 +277,18 @@ fn bev_on_win_event(buf: Ptr) -> Void:
         return
     let t: I32 = ptr_read_i32(buf)
     when t == 1:
-        # PAINT：hdc@32。当前帧像素在影子格（backend_present 装的）。
+        # PAINT：hdc@32；客户区宽高在 width@20 / height@24（xwin_fill_common 填）。
+        # 先按**当前客户区**铺底：resize 后新露出的区域不许留旧帧残影。
+        # 再 blit 后端自有快照；尺寸只认 db_w/db_h，绝不读可能被释放的表面指针。
         when G_BEV_INST != 0:
             let inst: BackendInst = *(G_BEV_INST as *BackendInst)
-            when inst.pixels != 0:
-                let hdc: Ptr = ptr_read_ptr(ptr_add(buf, 32))
-                hub_gdi_blit_rgba(hdc, 0, 0, inst.px_w, inst.px_h, inst.pixels)
+            let hdc: Ptr = ptr_read_ptr(ptr_add(buf, 32))
+            let cw: I32 = ptr_read_i32(ptr_add(buf, 20))
+            let ch: I32 = ptr_read_i32(ptr_add(buf, 24))
+            when hdc != 0 && cw > 0 && ch > 0:
+                hub_gdi_fill_rect(hdc, 0, 0, cw, ch, inst.bg_r, inst.bg_g, inst.bg_b)
+            when inst.db_valid != 0 && inst.db != 0 && inst.db_w > 0 && inst.db_h > 0 && hdc != 0:
+                hub_gdi_blit_rgba(hdc, 0, 0, inst.db_w, inst.db_h, inst.db, (inst.db_w * 4))
         return
     let x: I32 = ptr_read_i32(ptr_add(buf, 4))
     let y: I32 = ptr_read_i32(ptr_add(buf, 8))
@@ -285,7 +304,15 @@ fn bev_on_win_event(buf: Ptr) -> Void:
         bev_push(DEV_WHEEL, 0 as U8, 0 as U8, 0 as U8, x, y, 0, key)
         return
     when t == 7:
-        # RESIZE：x/y 字段即新宽高（C 侧就这么填的）
+        # RESIZE：x/y 字段即新宽高（C 侧就这么填的）。
+        # ★先作废快照：WM_SIZE 带来的 WM_PAINT 会先于下一帧 present 到达，
+        # 那段时间里旧帧的指针和尺寸都已过期 —— 宁可铺底，也不许读旧像素。
+        when G_BEV_INST != 0:
+            let vr: BackendInst = *(G_BEV_INST as *BackendInst)
+            vr.db_valid = 0
+            vr.px_w = x
+            vr.px_h = y
+            *(G_BEV_INST as *BackendInst) = vr
         bev_push(DEV_RESIZE, 0 as U8, 0 as U8, 0 as U8, x, y, 0, 0)
         return
     when t == 8 || t == 9:
@@ -332,22 +359,53 @@ fn be_win32_open(title: Ptr, w: I32, h: I32) -> Ptr:
     let v: BackendInst = *(inst as *BackendInst)
     v.hwnd = hwnd
     v.quit = 0
+    v.bg_r = 255 as U8                                  # 首帧前的底色；第一帧 present 会同步主题
+    v.bg_g = 255 as U8
+    v.bg_b = 255 as U8
     *(inst as *BackendInst) = v
     G_BEV_INST = inst
     hub_win_show(hwnd)
     return inst
 
-# 提交一帧：把表面像素装进影子格再 invalidate —— WM_PAINT 的回调拿 BeginPaint
-# 的 hdc 当场 blit（双缓冲在 hub_gdi_blit_rgba 里）。表面为空/尺寸不合回 -209。
-fn be_win32_present(inst: Ptr, pixels: Ptr, w: I32, h: I32) -> I32:
+# 提交一帧：把表面像素逐行拷进**后端自有快照**再 invalidate —— WM_PAINT 的回调
+# 只认快照，不认可能已被 gui_surface_free 释放的表面指针。尺寸不合/分配失败出声，
+# 不拿半张旧快照冒充成功。
+fn be_win32_present(inst: Ptr, pixels: Ptr, w: I32, h: I32, stride: I32) -> I32:
     when inst == 0 || pixels == 0 || w <= 0 || h <= 0:
         return GUI_ERR_SURFACE
+    when stride < w * 4:
+        return GUI_ERR_SURFACE
+    let need64: I64 = (w as I64) * (h as I64) * 4 as I64
+    when need64 <= 0 as I64 || need64 > HUB_IMAGE_MAX as I64:
+        return GUI_ERR_SURFACE
+    let need: I32 = need64 as I32
     let v: BackendInst = *(inst as *BackendInst)
     when v.hwnd == 0:
         return GUI_ERR_ARG
-    v.pixels = pixels
+    # 先作废旧快照再动手：中途分配失败时 PAINT 宁可铺底，也不许拿旧尺寸上屏。
+    v.db_valid = 0
+    *(inst as *BackendInst) = v
+    when v.db == 0 as Ptr || v.db_cap < need:
+        let fresh: Ptr = ptr_alloc(need as U64)
+        when fresh == 0 as Ptr:
+            return GUI_ERR_NOMEM
+        when v.db != 0 as Ptr:
+            ptr_free(v.db)
+        v.db = fresh
+        v.db_cap = need
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        hub_memcpy(ptr_add(v.db, y * w * 4), ptr_add(pixels, y * stride), (w * 4) as U64)
+        y = y + 1
+    v.pixels = pixels                                   # 只作诊断记录；PAINT 绝不读它
     v.px_w = w
     v.px_h = h
+    v.px_stride = stride
+    v.db_w = w
+    v.db_h = h
+    v.db_valid = 1
     *(inst as *BackendInst) = v
     G_BEV_INST = inst
     hub_win_invalidate(v.hwnd)
@@ -370,6 +428,8 @@ fn be_win32_close(inst: Ptr) -> I32:
     let v: BackendInst = *(inst as *BackendInst)
     when v.hwnd != 0:
         hub_win_destroy(v.hwnd)
+    when v.db != 0 as Ptr:
+        ptr_free(v.db)
     ptr_free(inst)
     G_BEV_INST = 0 as Ptr
     return GUI_ERR_OK
@@ -403,14 +463,17 @@ fn be_headless_open(title: Ptr, w: I32, h: I32) -> Ptr:
     *(inst as *BackendInst) = v
     return inst
 
-fn be_headless_present(inst: Ptr, pixels: Ptr, w: I32, h: I32) -> I32:
+fn be_headless_present(inst: Ptr, pixels: Ptr, w: I32, h: I32, stride: I32) -> I32:
     when inst == 0 || pixels == 0 || w <= 0 || h <= 0:
+        return GUI_ERR_SURFACE
+    when stride < w * 4:
         return GUI_ERR_SURFACE
     let v: BackendInst = *(inst as *BackendInst)
     v.frames = v.frames + 1
     v.pixels = pixels
     v.px_w = w
     v.px_h = h
+    v.px_stride = stride
     *(inst as *BackendInst) = v
     return GUI_ERR_OK
 
@@ -474,11 +537,11 @@ fn backend_row_open(row: Ptr, title: Ptr, w: I32, h: I32) -> Ptr:
     let v: BackendOps = *(row as *BackendOps)
     return v.open(title, w, h)
 
-fn backend_row_present(row: Ptr, inst: Ptr, pixels: Ptr, w: I32, h: I32) -> I32:
+fn backend_row_present(row: Ptr, inst: Ptr, pixels: Ptr, w: I32, h: I32, stride: I32) -> I32:
     when row == 0:
         return GUI_ERR_BACKEND
     let v: BackendOps = *(row as *BackendOps)
-    return v.present(inst, pixels, w, h)
+    return v.present(inst, pixels, w, h, stride)
 
 fn backend_row_poll(row: Ptr, inst: Ptr, out: Ptr) -> I32:
     when row == 0:
@@ -498,6 +561,51 @@ fn backend_row_close(row: Ptr, inst: Ptr) -> I32:
 
 fn backend_dropped_events() -> I32:
     return BEV_DROPPED
+
+# 页底色同步：resize 间隙 PAINT 铺底要跟主题走 —— 旧腿没有底色，
+# 拖窗口时新露出的区域留的是旧帧残影，看起来就是「内容整体错位」。
+fn backend_set_bg(inst: Ptr, r: U8, g: U8, b: U8) -> I32:
+    when inst == 0:
+        return GUI_ERR_ARG
+    let v: BackendInst = *(inst as *BackendInst)
+    v.bg_r = r
+    v.bg_g = g
+    v.bg_b = b
+    *(inst as *BackendInst) = v
+    return GUI_ERR_OK
+
+# 影子口径读口（驱动门/自交互门只读，不另开第二条真相）：
+# px_w/px_h/px_stride 是最近一次 present 的实参；db_valid/db_w/db_h 是
+# win32 快照的状态，headless 行为 0/0/0（没有快照，不谎报）。
+fn backend_inst_w(inst: Ptr) -> I32:
+    when inst == 0:
+        return 0
+    return (*(inst as *BackendInst)).px_w
+
+fn backend_inst_h(inst: Ptr) -> I32:
+    when inst == 0:
+        return 0
+    return (*(inst as *BackendInst)).px_h
+
+fn backend_inst_stride(inst: Ptr) -> I32:
+    when inst == 0:
+        return 0
+    return (*(inst as *BackendInst)).px_stride
+
+fn backend_inst_db_valid(inst: Ptr) -> I32:
+    when inst == 0:
+        return 0
+    return (*(inst as *BackendInst)).db_valid
+
+fn backend_inst_db_w(inst: Ptr) -> I32:
+    when inst == 0:
+        return 0
+    return (*(inst as *BackendInst)).db_w
+
+fn backend_inst_db_h(inst: Ptr) -> I32:
+    when inst == 0:
+        return 0
+    return (*(inst as *BackendInst)).db_h
 
 fn backend_quit(inst: Ptr) -> I32:
     when inst == 0:

@@ -1172,9 +1172,28 @@ hover 后再整帧画一遍，不能拿「清 hover 的底图 + 补子」当最�
 present=0ms avg_paint=17ms avg_present=0ms hit=80 miss=2`，补丁后
 `frames=82 paint=129ms present=0ms avg_paint=1ms avg_present=0ms hit=80 miss=2
 patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
-`present` 只改影子指针、本来就不搬像素；Win32 的 `be_win32_present` 也只存指针 +
-`InvalidateRect`，真正的 `BitBlt` 在 `WM_PAINT` 里，所以这个 0ms **不是「窗口搬运免费」**，
+`present` 只记影子口径、本来就不搬像素；Win32 的 `be_win32_present` 现在要逐行拷一份
+后端自有快照再 `InvalidateRect`（旧版只存表面指针，resize 时会读到已释放的像素），
+真正的 `BitBlt` 在 `WM_PAINT` 里，所以这个 0ms **不是「窗口搬运免费」**，
 而是「提交动作免费；搬像素的那一段还没单独计时」。能说的是：整帧 CPU 生成仍是主要成本。
+
+**尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
+旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又
+`gui_surface_free` 掉这张表面再建新的；`WM_SIZE → WM_PAINT` 先于下一帧 present 到达，
+PAINT 拿旧指针 + 旧 `px_w/px_h` 按旧几何去读新缓冲（或被复用的已释放块），
+于是拖边角时整张内容错位。修法不是「重画一次碰运气」，而是三件事同时立：
+① `be_win32_present` 按 `row_stride` 逐行拷进后端自有 `db`，`WM_SIZE` 当即将
+`db_valid=0`，PAINT 只按当前客户区铺主题底色 + blit 快照，尺寸只认 `db_w/db_h`；
+② `hub_gdi_blit_rgba` 多收一个源行距，R/B 交换 + alpha 压满抽成跨平台的
+`hub_gdi_pack_bgra`（Win32 blit 与 headless 驱动门共用同一份口径），并修掉
+`BitBlt` 源点误用目标点那一格；③ 装配层在 present 前后各跑一次
+`gui_app_present_check`（表面尺寸/行距/容量、后端影子尺寸/行距/快照所有权同源），
+失败才往 stderr 打一条全口径诊断并拒绝上屏，默认静默，`gui_app_diag_bad()` 记账。
+判据不靠目视：`gui_demo_tabs --window --selfplay` 的第 11 项现在要求
+**客户区 / 表面 / 影子 / 快照四把尺同时同源**；headless 侧 G43 钉健康腿不误报、
+G44 用坏尺寸验证诊断逐字出声、G45 把真实表面过 `hub_gdi_pack_bgra` 逐字节对表并
+拒绝坏 stride、G46 用 3×2 / 行距 16 字节的合成源证明「按 stride 逐行取」而不是
+假设 `w*4`。7 张 demo PNG 与修复前逐字节相同。
 
 **SVG / emoji 不是口号，有读数**：演示页签复用 28 个 `viewBox="0 0 24 24"` 的矢量门牌
 （`resource/icons.json` 的 vec 40–67），总览页新挂一枚 `icon:57`（home）矢量图；

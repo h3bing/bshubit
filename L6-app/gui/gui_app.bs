@@ -110,6 +110,10 @@ let GA_FRAMES: I32 = 0
 let GA_PRESENTS: I32 = 0
 let GA_EVENTS: I32 = 0
 let GA_ROUTED: I32 = 0
+# present 边界口径自检：默认静默，只有查出不一致才往 stderr 出一声并记账。
+# 诊断在**装配层**做而不是在 Win32 回调里做 —— 那里 Linux CI 跑不到，
+# 这条腿必须是 headless 门禁能逐字节验的（G43/G44）。
+let GA_DIAG_BAD: I32 = 0
 
 fn ga_errln(msg: Ptr) -> Void:
     hub_fprintf(hub_stderr(), "%s\n" as Ptr, msg)
@@ -561,6 +565,74 @@ fn ga_repaint_full(root: Ptr, hv: Ptr) -> I32:
                 ga_patch_restore_outside(hv)
     return prc
 
+# ----------------------------------------------------------------
+# present 边界口径自检（「图像错位」的第一现场）
+# ----------------------------------------------------------------
+# 一帧交给后端之前/之后各验一次：表面尺寸、行距、容量与 present 实参同源；
+# 后端影子的尺寸/行距与这一帧同源；win32 快照不得与表面指针相同（相同即
+# 又退回「PAINT 读已释放表面」那条老腿）。任一条不合就拒绝 present 并出声，
+# 不允许「看着有图」盖过口径错误。这里只判不修 —— 修在 gui_backend 的快照腿。
+# 公开给门禁直接调，才能用坏输入证明它真的会红（不能只验健康腿）。
+fn gui_app_present_check(img: HubImage, w: I32, h: I32, stride: I32, inst: Ptr) -> I32:
+    let bpp: I32 = (img.channels as I32) * ((img.depth as I32) / 8)
+    when img.pixels.data == 0 as Ptr || w <= 0 || h <= 0 || bpp <= 0:
+        return GUI_ERR_SURFACE
+    when img.width != (w as U32) || img.height != (h as U32):
+        return GUI_ERR_SURFACE
+    when stride != w * bpp:
+        return GUI_ERR_SURFACE
+    when (img.pixels.len as I32) < stride * h:
+        return GUI_ERR_SURFACE
+    when inst != 0 as Ptr:
+        let v: BackendInst = *(inst as *BackendInst)
+        when v.px_w != w || v.px_h != h || v.px_stride != stride:
+            return GUI_ERR_SURFACE
+        when v.db_valid != 0:
+            when v.db == 0 as Ptr || v.db_w != w || v.db_h != h:
+                return GUI_ERR_SURFACE
+            when v.db == img.pixels.data:
+                return GUI_ERR_SURFACE
+    return GUI_ERR_OK
+
+# 失败时的**唯一**诊断行：把两侧口径全打出来，不让人靠猜定位是哪一格错了。
+# headless 门调用它并对逐字输出立金标 —— 诊断本身也要有考卷。
+fn gui_app_present_diag_line(tag: Ptr, img: HubImage, w: I32, h: I32, stride: I32, inst: Ptr) -> Ptr:
+    let bw: I32 = 0
+    let bh: I32 = 0
+    let bs: I32 = 0
+    let dv: I32 = 0
+    let eq: I32 = 0
+    when inst != 0 as Ptr:
+        let v: BackendInst = *(inst as *BackendInst)
+        bw = v.px_w
+        bh = v.px_h
+        bs = v.px_stride
+        dv = v.db_valid
+        when v.db == img.pixels.data:
+            eq = 1
+    return hub_format("gui_app: present %s surf=%dx%d stride=%d cap=%d arg=%dx%d/%d backend=%dx%d/%d db_valid=%d db_eq_src=%d" as Ptr,
+        tag, img.width as I32, img.height as I32, img.row_stride as I32, img.pixels.len as I32,
+        w, h, stride, bw, bh, bs, dv, eq)
+
+fn gui_app_diag_bad() -> I32:
+    return GA_DIAG_BAD
+
+# 后端影子读口（真窗口自交互门要用，headless 门也用同一把尺）
+fn gui_app_backend_inst() -> Ptr:
+    return GA_INST
+fn gui_app_backend_w() -> I32:
+    return backend_inst_w(GA_INST)
+fn gui_app_backend_h() -> I32:
+    return backend_inst_h(GA_INST)
+fn gui_app_backend_stride() -> I32:
+    return backend_inst_stride(GA_INST)
+fn gui_app_backend_db_valid() -> I32:
+    return backend_inst_db_valid(GA_INST)
+fn gui_app_backend_db_w() -> I32:
+    return backend_inst_db_w(GA_INST)
+fn gui_app_backend_db_h() -> I32:
+    return backend_inst_db_h(GA_INST)
+
 # 不换树的重画（事件改了状态之后走这里）
 fn gui_app_repaint() -> I32:
     when GA_WIN == 0 || GA_SURFACE == 0:
@@ -641,13 +713,30 @@ fn gui_app_repaint() -> I32:
         hub_fprintf(hub_stderr(), "gui_app: 绘制失败 rc=%d\n" as Ptr, prc)
         return prc
     let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    let stride: I32 = img.row_stride as I32
+    # present 之前先验表面口径：不合格就一帧都不交，别让坏像素上屏后再来猜。
+    let pre: I32 = gui_app_present_check(img, GA_W, GA_H, stride, 0 as Ptr)
+    when pre != GUI_ERR_OK:
+        GA_DIAG_BAD = GA_DIAG_BAD + 1
+        hub_fprintf(hub_stderr(), "%s\n" as Ptr,
+            gui_app_present_diag_line("pre" as Ptr, img, GA_W, GA_H, stride, GA_INST))
+        return pre
+    let pc: HubColor = ga_page_color()
+    backend_set_bg(GA_INST, pc.r, pc.g, pc.b)
     let src: Ptr = img.pixels.data
     let t1: I64 = hub_time_millis()
-    let prc2: I32 = backend_row_present(GA_BE_ROW, GA_INST, src, GA_W, GA_H)
+    let prc2: I32 = backend_row_present(GA_BE_ROW, GA_INST, src, GA_W, GA_H, stride)
     GA_MS_PRESENT = GA_MS_PRESENT + (hub_time_millis() - t1)
     GA_MS_FRAMES = GA_MS_FRAMES + 1
     when prc2 == GUI_ERR_OK:
         GA_PRESENTS = GA_PRESENTS + 1
+    # present 之后验后端影子口径：尺寸/行距/快照所有权都必须跟这一帧同源。
+    let post: I32 = gui_app_present_check(img, GA_W, GA_H, stride, GA_INST)
+    when post != GUI_ERR_OK:
+        GA_DIAG_BAD = GA_DIAG_BAD + 1
+        hub_fprintf(hub_stderr(), "%s\n" as Ptr,
+            gui_app_present_diag_line("post" as Ptr, img, GA_W, GA_H, stride, GA_INST))
+        return post
     return prc2
 
 # 换帧：apply 判 rev/建树，需要重画就走全管线

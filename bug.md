@@ -37421,3 +37421,37 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   （`SCOPE=305 ✓`，real 5m37s）、`tool_count` PASS、`l46` PASS、`deps` PASS、
   `hygiene` PASS；`doc_index_sync` / `xref_ledger` / `debt_ledger` 见收尾读数。
 - 新增欠账 D-08：329 个零引用函数只建了台账，**尚未逐条处置**（接线/删除/登记）。
+
+
+## §349（2026-11-26）窗口一改尺寸就「内容整体偏移」：影子指针悬空 + 旧尺寸 PAINT，收口到四把尺同源
+- 现象（用户报）：拖真窗口边角改尺寸后，整张内容相对窗口偏移。入口确认是
+  **Win32 真窗口拖拽**，形态是**内容整体偏移**，不是通道错或局部残影。
+- 先证伪「布局/表面重建」：headless 探针「小窗 320×240 启动 → 注 `DEV_RESIZE`
+  440×340 → 重画」与「直接按 440×340 启动」逐像素同校验和
+  （`1338455724` 对 `1338455724`），五件盒坐标也逐格相同 ⇒ 病根不在
+  `ga_layout` / `gui_surface_create` / `hub_image.row_stride`（后者本就紧凑）。
+- 真病根在平台腿：`be_win32_present` 把表面像素**裸指针**存进
+  `BackendInst.pixels`；`gui_app_route` 的 `DEV_RESIZE` 却 `gui_surface_free`
+  掉旧表面再建新的。`WM_SIZE → WM_PAINT` 先于下一帧 present 到达，PAINT 用
+  **旧指针 + 旧 `px_w/px_h`** 去读已释放/被新表面复用的块，于是新缓冲按旧几何
+  上屏 —— 正是「整体偏移」。同一处还藏着第二格：`hub_gdi_blit_rgba` 的
+  `BitBlt` 把**源点**写成 `dst_x/dst_y`（目标非零必偏）。
+- 修法（三件同时立，不靠「多画一次碰运气」）：
+  ① `BackendInst` 加自有 RGBA 快照（`db/db_cap/db_w/db_h/db_valid`），
+  `be_win32_present` 按 `row_stride` 逐行拷入；`WM_SIZE` 当即将 `db_valid=0`；
+  PAINT 先按事件里的**当前客户区**铺主题底色，再只 blit 快照，尺寸只认
+  `db_w/db_h`，裸指针降级为诊断字段。
+  ② 打包口径抽成跨平台 `hub_gdi_pack_bgra(rgba,w,h,stride,out)`，Win32 blit
+  与 headless 驱动门**共用同一份** R/B 交换 + alpha 压满；`BitBlt` 源点改 (0,0)，
+  DIB 也固定落 memDC 的 (0,0)。
+  ③ 装配层 present 前后各跑一次 `gui_app_present_check`：表面尺寸/行距/容量、
+  后端影子尺寸/行距/快照所有权必须同源；失败拒绝上屏 + 打一条全口径诊断，
+  默认静默，`gui_app_diag_bad()` 单独记账。
+- 可证伪读数：`gui_interact_graded` G43 健康腿不误报；G44 坏尺寸回 -209 且
+  诊断逐字 `surf=300x220 stride=1200 cap=264000 arg=301x220/1200
+  backend=300x220/1200 db_valid=0 db_eq_src=0` 进金标；G45 真实表面过
+  `hub_gdi_pack_bgra` 逐字节同图且 `stride-1` 回 -1；G46 3×2 / 行距 16 的合成源
+  证明按 stride 逐行取（含填充字节不被读、alpha 0 压到 255）；
+  `gui_demo_tabs --window --selfplay` 第 11 项从「表面宽变了」升级为
+  **客户区 / 表面 / 影子 / 快照四尺同源**。7 张 demo PNG 与修复前逐字节相同；
+  `run.sh =gui_` 17/17、全量门禁见收尾。
