@@ -1230,11 +1230,20 @@ memcpy，外层 ctx 管不到），改为在全尺寸 scratch 面上按前序重
 全画一遍（20 件帧正文落墨 20 次/帧）。改为前序逐件拿自己的盒（含 GD_PAD 外扩）
 与脏区求交，只画相交的那一件本身、孩子由遍历独立判；draw 出错即退回整帧。
 20 件交替改字探针：`paint=928→521ms`、`text=338→41ms`（落墨 4000→617 次），
-`wall=1604→1172ms`；bake/layout 仍按全树走，是下一段要量的。
+`wall=1604→1172ms`。
+**烘字跳过（`ga_bake_tree` + G53）**：relayout 帧仍按全树走，但每个文本件先查
+512 槽表；键取 `(node_id hash, 正文源 hash, baker ptr, fontset ptr)`，正文源对输入件
+读 `impl.buf`。字形图集是「覆盖而非颜色」且同一 baker 下只增不减，烘成功过就恒成功；
+烘失败的件不记成功，下帧照旧重试，失败位置与次数不被缓存吞掉。fontset 指针作失效键：
+装配层在 init 挂链、shutdown 撤链，中途不换。命中/未中分开记账。
+20 件交替改字探针 `bake=298→15ms`、`wall=1172→856ms`（`hits=3781 miss=219`），
+layout 仍按全树走，是下一段要量的。
 `hit/clean/full` 分开记账；G50 关/开脏矩阵逐字节对表 + 零脏跳过真涨，
 G51 验节点增删，G52 验三件间距 60px 时只落墨相交那一件且逐字节同全量
-（全量落墨 3 次、脏区 1 次）。分级金标当前读数
-`dirty_hit=8 dirty_clean=4 dirty_full=45 dirty_last=1206402`（末次 120×64 / 2 件）。
+（全量落墨 3 次、脏区 1 次），G53 关/开烘字缓存逐字节对表并要求 miss 真降、
+hit 真涨。分级金标当前读数
+`dirty_hit=8 dirty_clean=4 dirty_full=49 dirty_last=1206402 bake_hit=1 bake_miss=3`
+（末次 120×64 / 2 件）。
 
 **尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
 旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又

@@ -37586,3 +37586,21 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 实测（20 件 / 200 帧交替改首件）：`paint=928→521ms`、`text=338→41ms`
   （落墨 4000→617 次）、`face=136→28ms`、`wall=1604→1172ms`；bake=293→287ms、
   layout=116→107ms 基本未动 —— 它们仍按全树走，是下一段先量再做的地方。
+
+
+## §356（2026-11-26）烘字跳过：别让全树逐码点重烘吃掉脏矩阵的收益
+- 自件重画把 paint 从 521ms 压下来后，20 件 / 200 帧探针里 `bake=298ms` 成了第二 hotspot。
+  `ga_bake_tree` 在每次 relayout 都按全树走，对每个文本件调 `gui_surface_bake_text`；
+  底层 `hub_font_render_cached` / `hub_font_bake_cover` 虽然让真正的 TTF→掩膜栅格化命中，
+  每个码点仍要走 UTF-8 解码 + cell 分配 + cmap 查表 + renderer hash + glyph intmap。
+- 修法：装配层加 512 槽 `GbBakeSlot`，键取 `(node_id hash, 正文源 hash, baker ptr,
+  fontset ptr)`。输入件的正文源读 `impl.buf`（与 §352 的签名口径同源），不是树文本；
+  baker/fontset 换过整表失效。字形图集「覆盖而非颜色」且同一 baker 下只增不减，
+  成功烘过就恒成功；烘失败的件 `ok=0`，下一帧照旧重试，失败位置与次数不被吞。
+  fontset 指针够用是因为它在 init 挂、shutdown 撤，中途不换（demo 与 graded 都是这条路径）。
+  缓存关 / 序号越界照旧逐码点烘，不拿缓存冒充覆盖；shutdown 释放整表。
+- 判据仍要双读数：G53 先关缓存拿两张全量参照，再开缓存同序重走并逐字节对表，
+  要求 `miss` 真降、`hit` 真涨；只比像素抓不到「烘字照旧逐码点重走」。
+- 实测（20 件 / 200 帧交替改首件）：`bake=298→15ms`、`wall=1172→856ms`，
+  `hits=3781 miss=219`；paint 与正文落墨次数未回退。layout≈93ms 仍按全树走，
+  是下一段先量再做的地方。

@@ -121,6 +121,45 @@ let GA_ROUTED: I32 = 0
 let GA_DIAG_BAD: I32 = 0
 
 # ----------------------------------------------------------------
+# 烘字跳过（G53）：正文源 hash 没变的件不再逐码点重烘。
+# 键取「遍历序号上的 (node_id, 正文源, baker, fontset)」：node_id 认身份，
+# 正文源 hash 认内容（输入件读 impl.buf 而非树文本），baker/fontset 换过就整表失效。
+# 字形图集是「覆盖而非颜色」且只增不减，同一 baker 下烘成功过就恒成功；烘失败的
+# 件不记成功，下一帧照旧重试，出错位置与次数都不被缓存吞掉。
+# ----------------------------------------------------------------
+const GB_MAX: I32 = 512
+view GbBakeSlot:
+    idh: U32 @ 0
+    txt: U32 @ 4
+    bk:  Ptr @ 8
+    fs:  Ptr @ 16
+    ok:  U8  @ 24
+let GB_SLOTS: Ptr = 0 as Ptr
+let GB_ENABLED: I32 = 1
+let GB_HITS: I32 = 0
+let GB_MISS: I32 = 0
+
+fn gb_ensure() -> I32:
+    when GB_SLOTS == 0 as Ptr:
+        GB_SLOTS = ptr_calloc(GB_MAX as U64, sizeof(GbBakeSlot) as U64)
+    when GB_SLOTS == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    return GUI_ERR_OK
+
+fn gb_reset() -> Void:
+    GB_HITS = 0
+    GB_MISS = 0
+    when GB_SLOTS != 0 as Ptr:
+        ptr_memset(GB_SLOTS, 0, (GB_MAX as U64) * (sizeof(GbBakeSlot) as U64))
+    return
+
+fn gb_free() -> Void:
+    when GB_SLOTS != 0 as Ptr:
+        ptr_free(GB_SLOTS)
+        GB_SLOTS = 0 as Ptr
+    return
+
+# ----------------------------------------------------------------
 # 保留式脏矩阵（G50）：上一帧已呈现场的影子 + 逐节点签名 + 脏矩形
 # ----------------------------------------------------------------
 # 不复用 `Widget.surface_dirty`（全库只写不读），也不给 GuiSurface 加第二个 dirty
@@ -512,6 +551,19 @@ fn ga_dirty_render(root: Ptr) -> I32:
         y = y + 1
     return GUI_ERR_OK
 
+fn gui_app_bake_set_enabled(v: I32) -> Void:
+    GB_ENABLED = v
+    return
+
+fn gui_app_bake_reset() -> Void:
+    gb_reset()
+    return
+
+fn gui_app_bake_hits() -> I32:
+    return GB_HITS
+fn gui_app_bake_miss() -> I32:
+    return GB_MISS
+
 fn gui_app_dirty_set_enabled(v: I32) -> Void:
     GD_ENABLED = v
     return
@@ -754,20 +806,49 @@ fn gui_app_init(ttf_path: Ptr, icons_path: Ptr, theme_path: Ptr, backend_name: P
 # 正文源：**只有输入两件**的「编辑结果在 impl.buf」（impl@0 是 buf 指针）；
 # list/table 的 impl@0 是 scroll 整数、collapse 是 expanded —— 一律按指针读
 # 就是拿整数 strlen（实测 collapse 的 expanded=1 → 0xC0000005，§295）。
-fn ga_bake_tree(node: Ptr, bad: Ptr) -> Void:
+fn ga_bake_tree(node: Ptr, bad: Ptr, idx: Ptr) -> Void:
     when node == 0:
         return
     let v: Widget = *(node as *Widget)
     let txt: Ptr = v.text
     when v.kind == WIDGET_INPUT_LINE || v.kind == WIDGET_INPUT_MULTI:
         txt = gui_input_src(node)
+    let i: I32 = ptr_read_i32(idx)
+    ptr_write_i32(idx, i + 1)
     when txt != 0:
-        # §316：链感知逐码点烘——本帧链的彩腿在册的码点跳过（灰度 baker 对它
-        # 只会 -251 出声，还会截断 bake_text 的后续烘制）；链未挂时与
-        # bake_text 同账（现场全绿时逐格同，差别只剩「不早停」）
-        gui_surface_bake_text(GA_BAKER, txt, bad)
-    ga_bake_tree(widget_first_child(node), bad)
-    ga_bake_tree(widget_next(node), bad)
+        let use_cache: I32 = 0
+        when GB_ENABLED != 0 && i >= 0 && i < GB_MAX && gb_ensure() == GUI_ERR_OK:
+            use_cache = 1
+        when use_cache != 0:
+            let row: Ptr = ptr_add(GB_SLOTS, i * (sizeof(GbBakeSlot) as I32))
+            let s: GbBakeSlot = *(row as *GbBakeSlot)
+            let idh: U32 = ga_hash_str(v.node_id)
+            let th: U32 = ga_hash_str(txt)
+            let fs: Ptr = gui_surface_frame_fontset()
+            when s.ok == 1 as U8 && s.idh == idh && s.txt == th && s.bk == GA_BAKER && s.fs == fs:
+                GB_HITS = GB_HITS + 1
+            else:
+                let b0: I32 = ptr_read_i32(bad)
+                # §316：链感知逐码点烘——本帧链的彩腿在册的码点跳过（灰度 baker 对它
+                # 只会 -251 出声，还会截断 bake_text 的后续烘制）；链未挂时与
+                # bake_text 同账（现场全绿时逐格同，差别只剩「不早停」）
+                gui_surface_bake_text(GA_BAKER, txt, bad)
+                GB_MISS = GB_MISS + 1
+                s.idh = idh
+                s.txt = th
+                s.bk = GA_BAKER
+                s.fs = fs
+                when ptr_read_i32(bad) == b0:
+                    s.ok = 1 as U8
+                else:
+                    s.ok = 0 as U8
+                *(row as *GbBakeSlot) = s
+        else:
+            # 缓存关 / 序号越界：照旧逐码点烘，不拿缓存冒充覆盖
+            gui_surface_bake_text(GA_BAKER, txt, bad)
+            GB_MISS = GB_MISS + 1
+    ga_bake_tree(widget_first_child(node), bad, idx)
+    ga_bake_tree(widget_next(node), bad, idx)
     return
 
 # 布局：规格表走帧 `l` 产；帧对象由窗口暂存格复用、读即清零 → 现铺只读帧头
@@ -1077,7 +1158,10 @@ fn gui_app_repaint() -> I32:
         let bake_cell: Ptr = ptr_calloc(4, 1)
         ptr_write_i32(bake_cell, 0)
         let tbake: I64 = hub_time_millis()
-        ga_bake_tree(root, bake_cell)
+        let bake_idx: Ptr = ptr_calloc(4, 1)
+        ptr_write_i32(bake_idx, 0)
+        ga_bake_tree(root, bake_cell, bake_idx)
+        ptr_free(bake_idx)
         GA_MS_BAKE = GA_MS_BAKE + (hub_time_millis() - tbake)
         bake_bad = ptr_read_i32(bake_cell)
         ptr_free(bake_cell)
@@ -1582,6 +1666,7 @@ fn gui_app_shutdown() -> Void:
     GA_HOVER_ONLY = 0
     ga_base_free()
     ga_dirty_reset()
+    gb_free()                                         # 烘字覆盖缓存随进程态一起放
     when GD_SIG != 0 as Ptr:
         ptr_free(GD_SIG)
         GD_SIG = 0 as Ptr
