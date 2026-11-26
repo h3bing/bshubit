@@ -1177,6 +1177,18 @@ patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
 真正的 `BitBlt` 在 `WM_PAINT` 里，所以这个 0ms **不是「窗口搬运免费」**，
 而是「提交动作免费；搬像素的那一段还没单独计时」。能说的是：整帧 CPU 生成仍是主要成本。
 
+**「画」再细分一层，别再猜是谁慢**（当前态）：`gui_app_ms_bake()` / `gui_app_ms_layout()`
+量烘字和布局；`gui_surface_ms_text()` / `gui_surface_ms_face()` 量正文整条落墨腿与
+七件共用的铺脸/描边；`gui_svg_ms()` / `gui_fontset_ms_emoji()` 量 SVG 现描与 CBDT
+彩腿落墨，各自附调用次数。全部默认静默，`BS_GUI_TIMING` 才由 demo 加印，毫秒数不进金标。
+200 帧 headless 探针（每帧一 label + 一 24×24 矢量图标）实测：
+`paint=871ms bake=52ms layout=15ms face=357ms/200次 text=65ms/200次 svg=3ms/200次`。
+按均摊看，铺脸约 1.79ms/帧、正文约 0.33ms/帧、烘字约 0.26ms/帧、布局约 0.08ms/帧，
+**SVG 现描只有约 0.015ms/帧**。因此「把 SVG/emoji 预烘成 PPM 再直接 BitBlt」在这份读数上
+不成立：PPM 解出来是 RGB（与 RGBA8 表面格式不合，`hub_image_blit` 会拒），而且现描
+本身只占绘制的零头；真正的大头是铺脸与其余整帧填充。后续提速先走静态层 + 脏矩形，
+再走整段文字 sprite/mask 缓存；每一步仍要逐像素金标与命中/退回读数。
+
 **尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
 旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又
 `gui_surface_free` 掉这张表面再建新的；`WM_SIZE → WM_PAINT` 先于下一帧 present 到达，

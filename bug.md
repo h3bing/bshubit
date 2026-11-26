@@ -37455,3 +37455,25 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   `gui_demo_tabs --window --selfplay` 第 11 项从「表面宽变了」升级为
   **客户区 / 表面 / 影子 / 快照四尺同源**。7 张 demo PNG 与修复前逐字节相同；
   `run.sh =gui_` 17/17、全量门禁见收尾。
+
+
+## §350（2026-11-26）提速前先量：SVG 现描只占绘制零头，「预烘 PPM 直接 blit」在本仓判据下不成立
+- 用户提法：把用到的 SVG / emoji 事先渲成 PPM，运行期直接 BitBlt 提帧率。
+  先不接招，按「新绘制口径必须可证伪」的纪律补分段计时再判。
+- 读数口（默认静默，`BS_GUI_TIMING` 才由 demo 加印，毫秒不进任何金标）：
+  `gui_app_ms_bake/layout` 在装配层；`gui_surface_ms_text/face` 在 `gui_surface.bs`；
+  `gui_svg_ms` 在 `gui_svg.bs`；`gui_fontset_ms_emoji` 在 `gui_fontset.bs`，各自带调用次数。
+  四处落墨都包成「inner + 计时 wrapper」，像素口径一字未改，失败也计入分母。
+- 200 帧 headless 探针（每帧 label + 一个 24×24 矢量图标，icon=40）：
+  `paint=871ms bake=52ms layout=15ms face=357ms/200次 text=65ms/200次 svg=3ms/200次`。
+  均摊：铺脸 1.79ms/帧（41%）、正文 0.33ms/帧（7.5%）、烘字 0.26ms/帧、
+  布局 0.08ms/帧、**SVG 现描 0.015ms/帧（0.3%）**。即使按 16 个图标线性放大，
+  SVG 也只有约 0.24ms/帧，远小于铺脸与其余整帧填充。
+- 判据侧的两条硬事实：① `pnm_decode` 把 P3/P6 解成 `HUB_IMG_FMT_RGB`（3 通道），
+  而 GUI 表面是 RGBA8，`hub_image_blit` 要求 format/channels/depth 完全一致 ⇒
+  PPM 不能当运行期 sprite 格式直接贴；② 逐个 sprite 走 GDI 会绕开前序 OVER 合成、
+  主题 `fg`、hover/disabled 与刚立的后端快照/resize 四尺同源，headless 金标也失去裁判对象。
+- 裁决：**不做 PPM 直贴**。若继续提速，次序是先静态层 + 脏矩形，再整段文字 sprite/mask
+  缓存；emoji 侧 keep 现有 cp→RGBA 解码缓存（`col_decodes` 记账），把逐像素落墨换成
+  sprite 只在实测占比成立时才立案。顺手修正 `gui_fontset.bs` 头注里「每问现解无缓存」
+  与 §八五 4 槽缓存不一致的当前态陈述。
