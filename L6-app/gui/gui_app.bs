@@ -120,6 +120,409 @@ let GA_ROUTED: I32 = 0
 # 这条腿必须是 headless 门禁能逐字节验的（G43/G44）。
 let GA_DIAG_BAD: I32 = 0
 
+# ----------------------------------------------------------------
+# 保留式脏矩阵（G50）：上一帧已呈现场的影子 + 逐节点签名 + 脏矩形
+# ----------------------------------------------------------------
+# 不复用 `Widget.surface_dirty`（全库只写不读），也不给 GuiSurface 加第二个 dirty
+# 真相；只在装配层记「这一帧画出来的节点长什么样」，下一帧布局后逐件比对。
+# 稳定身份是 node_id（新树整棵重分配，指针不能跨帧比）。
+# 绘制不走「给每个 draw 塞 clip」那条路：GUI 里文字吃显式裁盒、SVG/blit/scrim
+# 自建 ctx、脸快腿直接 memcpy，外层 ctx 的 clip 管不到它们。这里改为在独立的
+# 全尺寸 scratch 面上按前序重画受影响子树，再只把脏矩形逐行拷回真面 —— 面外
+# 一个字节都不碰，面内与全量重画同序同源。
+const GD_MAX: I32 = 512                               # 单帧可跟踪节点上限
+const GD_PAD: I32 = 24                                # 投影/face pad 的保守外扩
+const GD_LIMIT_PCT: I32 = 40                          # 脏区超过四成老实整帧
+const GD_LIMIT_CELLS: I32 = 256                       # 小窗口别被百分比卡死
+view GdSig:
+    idh: U32  @ 0
+    kind: U16 @ 4
+    vis:  U8  @ 6
+    foc:  U8  @ 7
+    txt:  U32 @ 8
+    sty:  U32 @ 12
+    val:  I64 @ 16
+    x:    I32 @ 24
+    y:    I32 @ 28
+    w:    I32 @ 32
+    h:    I32 @ 36
+    mark: U8  @ 40
+    enab: U8  @ 41
+let GD_SIG: Ptr = 0 as Ptr                            # 上一帧已呈现的签名
+let GD_NEW: Ptr = 0 as Ptr                            # 本帧布局后的签名
+let GD_TARGET: Ptr = 0 as Ptr
+let GD_COUNT: I32 = 0
+let GD_NEW_COUNT: I32 = 0
+let GD_VALID: I32 = 0
+let GD_ENABLED: I32 = 1
+let GD_HITS: I32 = 0                                  # 走脏矩形重画
+let GD_CLEANS: I32 = 0                                # 零脏：连画都不画
+let GD_FULLS: I32 = 0                                 # 保守退回整帧
+let GD_LAST_W: I32 = 0
+let GD_LAST_H: I32 = 0
+let GD_LAST_N: I32 = 0                                # 本帧重画的节点数
+let GD_PREV: HubImage
+let GD_PREV_VALID: I32 = 0
+let GD_SCRATCH: Ptr = 0 as Ptr
+let GD_HOVER: U32 = 0
+let GD_PRESS: U32 = 0
+let GD_FOCUS: U32 = 0
+let GD_CUR: I32 = 0
+let GD_RX0: I32 = 0
+let GD_RY0: I32 = 0
+let GD_RX1: I32 = 0
+let GD_RY1: I32 = 0
+
+fn ga_hash_mem(p: Ptr, n: I32) -> U32:
+    when p == 0 as Ptr:
+        return 0 as U32
+    let h: U32 = 2166136261 as U32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        h = (h ^ (ptr_read_u8(ptr_add(p, i)) as U32)) * 16777619 as U32
+        i = i + 1
+    return h
+
+fn ga_hash_str(p: Ptr) -> U32:
+    when p == 0 as Ptr:
+        return 0 as U32
+    return ga_hash_mem(p, hub_strlen(p))
+
+fn ga_dirty_reset() -> Void:
+    when GD_PREV.pixels.data != 0 as Ptr:
+        hub_image_free(GD_PREV)
+    GD_PREV.pixels.data = 0 as Ptr
+    GD_PREV.pixels.len = 0 as U32
+    GD_PREV_VALID = 0
+    when GD_SCRATCH != 0 as Ptr:
+        gui_surface_free(GD_SCRATCH)
+    GD_SCRATCH = 0 as Ptr
+    GD_VALID = 0
+    GD_COUNT = 0
+    GD_HOVER = 0 as U32
+    GD_PRESS = 0 as U32
+    GD_FOCUS = 0 as U32
+    return
+
+fn ga_dirty_ensure() -> I32:
+    when GD_SIG == 0 as Ptr:
+        GD_SIG = ptr_calloc(GD_MAX as U64, sizeof(GdSig) as U64)
+    when GD_NEW == 0 as Ptr:
+        GD_NEW = ptr_calloc(GD_MAX as U64, sizeof(GdSig) as U64)
+    when GD_SIG == 0 as Ptr || GD_NEW == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    return GUI_ERR_OK
+
+fn ga_sig_of(w: Ptr, out: Ptr) -> Void:
+    let v: Widget = *(w as *Widget)
+    let s: GdSig
+    s.idh = ga_hash_str(v.node_id)
+    s.kind = v.kind
+    s.vis = v.visible
+    s.enab = v.enabled
+    s.foc = v.focused
+    s.txt = ga_hash_str(v.text)
+    s.sty = ga_hash_mem(v.style as Ptr, sizeof(GuiStyle) as I32)
+    s.val = v.value
+    s.x = v.box_x
+    s.y = v.box_y
+    s.w = v.box_w
+    s.h = v.box_h
+    s.mark = 0 as U8
+    *(out as *GdSig) = s
+    return
+
+fn ga_sig_eq(a: GdSig, b: GdSig) -> I32:
+    when a.idh != b.idh || a.kind != b.kind || a.vis != b.vis || a.enab != b.enab || a.foc != b.foc:
+        return 0
+    when a.txt != b.txt || a.sty != b.sty || a.val != b.val:
+        return 0
+    when a.x != b.x || a.y != b.y || a.w != b.w || a.h != b.h:
+        return 0
+    return 1
+
+fn ga_record_one(w: Ptr) -> Void:
+    when w == 0 as Ptr || widget_is(w) == 0 || GD_CUR >= GD_MAX:
+        return
+    let row: Ptr = ptr_add(GD_TARGET, GD_CUR * (sizeof(GdSig) as I32))
+    ga_sig_of(w, row)
+    GD_CUR = GD_CUR + 1
+    let c: Ptr = widget_first_child(w)
+    loop:
+        when c == 0 as Ptr:
+            break
+        ga_record_one(c)
+        c = widget_next(c)
+    return
+
+fn ga_id_hash_of(w: Ptr) -> U32:
+    when w == 0 as Ptr || widget_is(w) == 0:
+        return 0 as U32
+    return ga_hash_str(widget_node_id(w))
+
+fn ga_dirty_record(root: Ptr) -> Void:
+    when ga_dirty_ensure() != GUI_ERR_OK || GA_SURFACE == 0 as Ptr:
+        GD_VALID = 0
+        return
+    GD_TARGET = GD_SIG
+    GD_CUR = 0
+    ga_record_one(root)
+    GD_COUNT = GD_CUR
+    GD_HOVER = ga_id_hash_of(widget_hover_get())
+    GD_PRESS = ga_id_hash_of(widget_pressed_get())
+    GD_FOCUS = ga_id_hash_of(GA_FOCUSED)
+    GD_VALID = 1
+    return
+
+fn ga_dirty_snapshot() -> I32:
+    when GA_SURFACE == 0 as Ptr:
+        return GUI_ERR_ARG
+    let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    when GD_PREV.pixels.data != 0 as Ptr && (GD_PREV.width != img.width || GD_PREV.height != img.height || GD_PREV.channels != img.channels || GD_PREV.depth != img.depth || GD_PREV.format != img.format):
+        hub_image_free(GD_PREV)
+        GD_PREV.pixels.data = 0 as Ptr
+        GD_PREV.pixels.len = 0 as U32
+    when GD_PREV.pixels.data == 0 as Ptr:
+        GD_PREV = hub_image_create(img.width, img.height, img.channels, img.depth, img.format)
+        when GD_PREV.pixels.data == 0 as Ptr:
+            return GUI_ERR_NOMEM
+    when GD_PREV.pixels.len != img.pixels.len || GD_PREV.row_stride != img.row_stride:
+        return GUI_ERR_SURFACE
+    ptr_memcpy(GD_PREV.pixels.data, img.pixels.data, img.pixels.len as U64)
+    GD_PREV_VALID = 1
+    return GUI_ERR_OK
+
+fn ga_union_box(x: I32, y: I32, w: I32, h: I32) -> Void:
+    when w <= 0 || h <= 0:
+        return
+    when x < GD_RX0:
+        GD_RX0 = x
+    when y < GD_RY0:
+        GD_RY0 = y
+    when x + w > GD_RX1:
+        GD_RX1 = x + w
+    when y + h > GD_RY1:
+        GD_RY1 = y + h
+    return
+
+fn ga_has_dynamic(root: Ptr) -> I32:
+    when root == 0 as Ptr || widget_is(root) == 0:
+        return 0
+    let v: Widget = *(root as *Widget)
+    # input 的正文在 impl.buf、video 的帧号在 impl：两者都不落在可比较的
+    # text/value/box 上，签到里看不见。这类树一律整帧画，不拿签名冒充无变化。
+    when v.kind == WIDGET_INPUT_LINE || v.kind == WIDGET_INPUT_MULTI
+        || v.kind == WIDGET_DTI || v.kind == WIDGET_VIDEO:
+        return 1
+    let c: Ptr = widget_first_child(root)
+    loop:
+        when c == 0 as Ptr:
+            break
+        when ga_has_dynamic(c) != 0:
+            return 1
+        c = widget_next(c)
+    return 0
+
+fn ga_id_in(tab: Ptr, count: I32, idh: U32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= count:
+            break
+        let s: GdSig = *((ptr_add(tab, i * (sizeof(GdSig) as I32))) as *GdSig)
+        when s.idh == idh:
+            return 1
+        i = i + 1
+    return 0
+
+# 只比「两边都有的节点」的前后次序：增删会改整棵树的指纹，但新增/删掉的盒
+# 已经各自进脏区，不该因此退化成整帧；真正的次序调换才需要整帧（前序覆盖变了）。
+fn ga_order_fp(tab: Ptr, count: I32, other: Ptr, other_n: I32) -> U32:
+    let h: U32 = 2166136261 as U32
+    let i: I32 = 0
+    loop:
+        when i >= count:
+            break
+        let s: GdSig = *((ptr_add(tab, i * (sizeof(GdSig) as I32))) as *GdSig)
+        when ga_id_in(other, other_n, s.idh) != 0:
+            h = (h + s.idh) * 16777619 as U32
+        i = i + 1
+    return h
+
+# 回 1 = 有可用脏矩形；2 = 零脏（像素不动）；0 = 退回整帧。
+fn ga_dirty_begin(root: Ptr) -> I32:
+    when GD_ENABLED == 0 || GD_VALID == 0 || GD_PREV_VALID == 0 || root == 0 as Ptr:
+        return 0
+    when GD_COUNT > GD_MAX || widget_tree_count(root) > GD_MAX || ga_has_dynamic(root) != 0:
+        return 0
+    # hover/pressed 命中态在 ga_repaint_full 里走的是「先画无 hover 底图、最后补一件」
+    # 那条腿；带状态走脏矩形会让后画的兄弟盖住状态件，语义不同。交给补丁/整帧。
+    when widget_hover_get() != 0 as Ptr || widget_pressed_get() != 0 as Ptr:
+        return 0
+    when GD_HOVER != ga_id_hash_of(widget_hover_get())
+        || GD_PRESS != ga_id_hash_of(widget_pressed_get())
+        || GD_FOCUS != ga_id_hash_of(GA_FOCUSED):
+        return 0
+    # 本帧签名写进 GD_NEW，上一帧的 GD_SIG 保持只读到比对结束。
+    when ga_dirty_ensure() != GUI_ERR_OK:
+        return 0
+    GD_TARGET = GD_NEW
+    GD_CUR = 0
+    ga_record_one(root)
+    GD_NEW_COUNT = GD_CUR
+    when GD_NEW_COUNT > GD_MAX:
+        return 0
+    when ga_order_fp(GD_NEW, GD_NEW_COUNT, GD_SIG, GD_COUNT) != ga_order_fp(GD_SIG, GD_COUNT, GD_NEW, GD_NEW_COUNT):
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= GD_COUNT:
+            break
+        let o: GdSig = *((ptr_add(GD_SIG, i * (sizeof(GdSig) as I32))) as *GdSig)
+        o.mark = 0 as U8
+        *((ptr_add(GD_SIG, i * (sizeof(GdSig) as I32))) as *GdSig) = o
+        i = i + 1
+    GD_RX0 = GA_W
+    GD_RY0 = GA_H
+    GD_RX1 = 0
+    GD_RY1 = 0
+    let changed: I32 = 0
+    i = 0
+    loop:
+        when i >= GD_NEW_COUNT:
+            break
+        let n: GdSig = *((ptr_add(GD_NEW, i * (sizeof(GdSig) as I32))) as *GdSig)
+        let hit: I32 = 0
+        let j: I32 = 0
+        loop:
+            when j >= GD_COUNT:
+                break
+            let op: Ptr = ptr_add(GD_SIG, j * (sizeof(GdSig) as I32))
+            let o: GdSig = *(op as *GdSig)
+            when o.idh == n.idh:
+                hit = 1
+                o.mark = 1 as U8
+                *(op as *GdSig) = o
+                when ga_sig_eq(o, n) == 0:
+                    ga_union_box(o.x, o.y, o.w, o.h)
+                    ga_union_box(n.x, n.y, n.w, n.h)
+                    changed = 1
+                break
+            j = j + 1
+        when hit == 0:
+            ga_union_box(n.x, n.y, n.w, n.h)
+            changed = 1
+        i = i + 1
+    i = 0
+    loop:
+        when i >= GD_COUNT:
+            break
+        let o: GdSig = *((ptr_add(GD_SIG, i * (sizeof(GdSig) as I32))) as *GdSig)
+        when o.mark == 0:
+            ga_union_box(o.x, o.y, o.w, o.h)
+            changed = 1
+        i = i + 1
+    when changed == 0:
+        return 2
+    GD_RX0 = GD_RX0 - GD_PAD
+    GD_RY0 = GD_RY0 - GD_PAD
+    GD_RX1 = GD_RX1 + GD_PAD
+    GD_RY1 = GD_RY1 + GD_PAD
+    when GD_RX0 < 0:
+        GD_RX0 = 0
+    when GD_RY0 < 0:
+        GD_RY0 = 0
+    when GD_RX1 > GA_W:
+        GD_RX1 = GA_W
+    when GD_RY1 > GA_H:
+        GD_RY1 = GA_H
+    GD_LAST_W = GD_RX1 - GD_RX0
+    GD_LAST_H = GD_RY1 - GD_RY0
+    when GD_LAST_W <= 0 || GD_LAST_H <= 0:
+        return 0
+    when (GD_LAST_W as I64) * (GD_LAST_H as I64) > (GD_LIMIT_CELLS as I64) && (GD_LAST_W as I64) * (GD_LAST_H as I64) * 100 as I64 > (GA_W as I64) * (GA_H as I64) * (GD_LIMIT_PCT as I64):
+        return 0
+    return 1
+
+fn ga_paint_dirty(s: Ptr, w: Ptr, parent_sel: I32, n: Ptr) -> Void:
+    when w == 0 as Ptr || widget_is(w) == 0:
+        return
+    let v: Widget = *(w as *Widget)
+    when v.visible == 0 as U8:
+        return
+    let sel: I32 = parent_sel
+    when sel == 0:
+        when v.box_x - GD_PAD < GD_RX1 && v.box_x + v.box_w + GD_PAD > GD_RX0
+            && v.box_y - GD_PAD < GD_RY1 && v.box_y + v.box_h + GD_PAD > GD_RY0:
+            sel = 1
+    # paint_one 本身递归画整棵子树，父选中就不必再下钻；父没选中才从这里起画。
+    when sel != 0 && parent_sel == 0:
+        gui_surface_paint_one(s, w)
+        let c: I32 = ptr_read_i32(n)
+        ptr_write_i32(n, c + 1)
+        return
+    let ch: Ptr = widget_first_child(w)
+    loop:
+        when ch == 0 as Ptr:
+            break
+        ga_paint_dirty(s, ch, sel, n)
+        ch = widget_next(ch)
+    return
+
+fn ga_dirty_render(root: Ptr) -> I32:
+    when GA_SURFACE == 0 as Ptr:
+        return GUI_ERR_ARG
+    let img: HubImage = *(gui_surface_pixels(GA_SURFACE) as *HubImage)
+    when GD_SCRATCH == 0 as Ptr:
+        GD_SCRATCH = gui_surface_create(img.width as I32, img.height as I32,
+            img.channels, img.depth, img.format)
+    else:
+        let si: HubImage = *(gui_surface_pixels(GD_SCRATCH) as *HubImage)
+        when si.width != img.width || si.height != img.height
+            || si.channels != img.channels || si.depth != img.depth || si.format != img.format:
+            gui_surface_free(GD_SCRATCH)
+            GD_SCRATCH = gui_surface_create(img.width as I32, img.height as I32,
+                img.channels, img.depth, img.format)
+    when GD_SCRATCH == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    let rc: I32 = gui_surface_fill(GD_SCRATCH, ga_page_color())
+    when rc != GUI_ERR_OK:
+        return rc
+    let cell: Ptr = ptr_calloc(4, 1)
+    ptr_write_i32(cell, 0)
+    ga_paint_dirty(GD_SCRATCH, root, 0, cell)
+    GD_LAST_N = ptr_read_i32(cell)
+    ptr_free(cell)
+    let si: HubImage = *(gui_surface_pixels(GD_SCRATCH) as *HubImage)
+    when si.pixels.len != img.pixels.len || si.row_stride != img.row_stride
+        || si.channels != img.channels:
+        return GUI_ERR_SURFACE
+    let ch: I32 = img.channels as I32
+    let bytes: I32 = (GD_RX1 - GD_RX0) * ch
+    let y: I32 = GD_RY0
+    loop:
+        when y >= GD_RY1:
+            break
+        let d: Ptr = ptr_add(img.pixels.data, y * (img.row_stride as I32) + GD_RX0 * ch)
+        let s2: Ptr = ptr_add(si.pixels.data, y * (si.row_stride as I32) + GD_RX0 * ch)
+        ptr_memcpy(d, s2, bytes as U64)
+        y = y + 1
+    return GUI_ERR_OK
+
+fn gui_app_dirty_set_enabled(v: I32) -> Void:
+    GD_ENABLED = v
+    return
+
+fn gui_app_dirty_hits() -> I32:
+    return GD_HITS
+fn gui_app_dirty_cleans() -> I32:
+    return GD_CLEANS
+fn gui_app_dirty_fulls() -> I32:
+    return GD_FULLS
+fn gui_app_dirty_last() -> I32:
+    return GD_LAST_W * 10000 + GD_LAST_H * 100 + GD_LAST_N
+
 fn ga_errln(msg: Ptr) -> Void:
     hub_fprintf(hub_stderr(), "%s\n" as Ptr, msg)
     return
@@ -658,7 +1061,11 @@ fn gui_app_repaint() -> I32:
     GA_HOVER_ONLY = 0
     let hv: Ptr = widget_hover_get()
     let lay: Ptr = GA_LAY
+    # 只有这一帧真重排过才准用脏矩阵：直调 repaint 改了外部状态而无事件可判时，
+    # 拿上一版签名当「没变」会把 modal/输入件的新状态吞掉，宁可整帧画。
+    let relayout: I32 = 0
     when hover_only == 0 || GA_LAY_VALID == 0 || lay == 0:
+        relayout = 1
         # 烘字**先于**布局：grow=fit 的固有尺寸量宽走的就是烘字缓存
         #（hub_font_glyph → recs，只有 hub_font_bake_text 会往里写）。先布局后烘字 =
         # 首帧 fit 量到的永远是空缓存（TEXT_ERR_NOGLYPH 被当行数 → 负固有高 →
@@ -709,19 +1116,42 @@ fn gui_app_repaint() -> I32:
             else:
                 GA_PATCH_FULL = GA_PATCH_FULL + 1
     let prc: I32 = GUI_ERR_OK
+    let gdr: I32 = 0
     when patch != 0:
         when hv != 0 as Ptr:
             prc = gui_surface_paint_one(GA_SURFACE, hv)
             when prc >= 0:
                 ga_patch_restore_outside(hv)
     else:
-        prc = ga_repaint_full(root, hv)
+        when relayout != 0:
+            gdr = ga_dirty_begin(root)
+        when gdr == 2:
+            # 签名全同：像素不动，连 fill 都不做。present 照常交上一帧的成品。
+            GD_CLEANS = GD_CLEANS + 1
+        else when gdr == 1:
+            # 脏帧的面不是「无 hover 底图」，旧底图对下一轮 hover 补丁是假证据。
+            ga_base_free()
+            prc = ga_dirty_render(root)
+            when prc >= 0:
+                GD_HITS = GD_HITS + 1
+            else:
+                GD_FULLS = GD_FULLS + 1
+                prc = ga_repaint_full(root, hv)
+        else:
+            prc = ga_repaint_full(root, hv)
+            GD_FULLS = GD_FULLS + 1
     when prc < 0:
         # 补丁件自己画坏了就退回整帧，不让局部失败变成半张图。
         prc = ga_repaint_full(root, hv)
     else:
         when patch != 0:
             GA_CACHE_PATCH = GA_CACHE_PATCH + 1
+    # 影子必须在最终像素定稿之后取：ga_repaint_full 内部那张是无 hover 底图，
+    # 恢复 hover 后还会补画，拿它当「已呈现」就会让下一帧从错的底上起步。
+    when patch == 0 && gdr != 2 && prc >= 0:
+        ga_dirty_record(root)
+        when ga_dirty_snapshot() != GUI_ERR_OK:
+            GD_PREV_VALID = 0
     GA_MS_PAINT = GA_MS_PAINT + (hub_time_millis() - t0)
     # 布局是缓存件，这一帧**不放**；只在下一次真重算或 shutdown 时放。
     when prc < 0:
@@ -877,6 +1307,7 @@ fn gui_app_route(ev: Ptr) -> I32:
             GA_SURFACE = gui_surface_create(GA_W, GA_H, 4, 8 as U8, HUB_IMG_FMT_RGBA as U8)
             # 尺寸换了：旧底图的步长/容量都不是这一面，整张作废而不是冒险复用。
             ga_base_free()
+            ga_dirty_reset()
             when GA_SURFACE != 0:
                 gui_surface_fill(GA_SURFACE, ga_page_color())
         GA_NEEDS = 1
@@ -1148,6 +1579,13 @@ fn gui_app_shutdown() -> Void:
     GA_LAY_VALID = 0
     GA_HOVER_ONLY = 0
     ga_base_free()
+    ga_dirty_reset()
+    when GD_SIG != 0 as Ptr:
+        ptr_free(GD_SIG)
+        GD_SIG = 0 as Ptr
+    when GD_NEW != 0 as Ptr:
+        ptr_free(GD_NEW)
+        GD_NEW = 0 as Ptr
     # 静态铺脸层是进程级缓存，随本帧表面一起放；不把 sprite 留给下一次 init。
     gui_face_cache_reset()
     when GA_SURFACE != 0:

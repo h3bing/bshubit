@@ -1206,7 +1206,7 @@ patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
 也全透明）时直接跳过本体 —— `hub_color_blend(src.a=0,dst)` 逐字节回 dst，不碰任何像素；
 单独记 `noop`，关掉这一层仍走原绘制腿。G48 用同一棵树换 rev 两次逐字节对表并要求
 `noop>0`。200 帧 label + 2 buttons 探针：`paint=5880→3399ms`、`face=2488→24ms`
-（`noop=200`），文字/SVG/emoji 未动。下一步才轮到脏矩形（让未变件整块跳过）。
+（`noop=200`），文字/SVG/emoji 未动。随后由下面的保留式脏矩阵层接手零脏跳过。
 
 **整面铺色快腿（当前态，`gui_interact_graded` G49）**：再量发现剩余 paint 里约 14.35ms/帧
 是 `hub_image_fill_color` 的逐像素写 —— 900×700 每帧铺一次底色，200 帧单量就是 2870ms。
@@ -1214,6 +1214,20 @@ patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
 行宽（各行重叠、覆盖次序不同）时仍走旧逐格腿。G49 用六种格式/尺寸/颜色加 0×5a 哨兵
 尾区，与旧逐格腿逐字节对表。单量 `2870→12ms/200帧`；同一 200 帧 GUI 探针
 `paint=3399→485ms`（相对未优化的 5880ms 约 12×）。
+
+**保留式脏矩阵（当前态，`gui_interact_graded` G50/G51）**：不复用只写不读的
+`Widget.surface_dirty`，也不给 `GuiSurface` 加第二个 dirty 真相。装配层存两张
+512 槽的逐节点签名（上一帧已呈现的 + 本帧布局后的），身份取 `node_id` 的哈希，
+另比 kind / box / visible / enabled / focused / text / value / GuiStyle 内容；
+hover / pressed / focus 指针也折成 id 哈希一起签到。增删节点用 id 匹配各自把旧盒
+和新盒并进脏区，只剩「两边共有节点的前后次序」变了才整帧退回。输入件、video / DTI
+的正文在 `impl` 里签到看不见，一律强制整帧；resize / shutdown 清影子。
+绘制**不靠给各 draw 塞 clip**（文字吃显式裁盒、SVG/blit/scrim 自建 ctx、脸快腿直接
+memcpy，外层 ctx 管不到），改为在全尺寸 scratch 面上按前序重画受影响子树，再只把
+脏矩形逐行拷回真面：面外一个字节不碰，面内与全量重画同序同源。`hit/clean/full`
+分开记账；G50 关/开脏矩阵对同一内容两版逐字节相同并要求零脏跳过真涨，
+G51 专验节点增删（删掉的旧盒不进脏区就会留残影）。分级金标当前读数
+`dirty_hit=7 dirty_clean=4 dirty_full=42 dirty_last=1208401`（末次 120×88 / 1 件）。
 
 **尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
 旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又

@@ -37538,3 +37538,33 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 到这一步，脏矩形已不是当前瓶颈：face≈0.12ms/帧、text≈0.85ms/帧、
   fill≈0.06ms/帧。若要继续，应先量 Win32 `WM_PAINT → hub_gdi_blit_rgba → BitBlt`
   那段 headless 看不见的搬运，而不是再猜区域级脏区。
+
+
+## §354（2026-11-26）保留式脏矩阵：签名差分 + scratch 重画 + 局部拷回
+- §353 后 headless 绘制已降到 2.4ms/帧；但 40 件帧实测全量重画 6.5ms、单件
+  0.18ms（36× 差），保留式脏矩阵仍是绕不过去的一层：零脏帧连 fill 都不该做。
+- 结论先行：现有 hover 补丁底图不能当脏矩阵底座（它是「无 hover 底图」，
+  不是「上一帧已呈现场」）；`Widget.surface_dirty` 全库只写不读；给 GuiSurface
+  再加一个 dirty 会变成两种「要不要重绘」的真相。故新增装配层签名表：
+  `GD_SIG`（上一帧）/ `GD_NEW`（本帧），512 槽，身份是 `node_id` 哈希，
+  比 kind / box / visible / enabled / focused / text / value / GuiStyle 内容，
+  另把 hover / pressed / focus 的 id 哈希纳入前置闸。
+- 增删节点：按 id 匹配，新树多出的件并新盒、旧树少掉的件并旧盒；只有「两边
+  共有的节点前后次序」变了才整帧退回（前序覆盖语义变了不能局部修）。输入件 /
+  video / DTI 的状态住在 `impl`，签名看不见，强制整帧；有 hover / pressed 时
+  全量那条腿本来就是「先画无 hover 底图、最后补一件」，语义不同于直接带状态
+  重画，也强制整帧。
+- 绘制层不接 clip 栈：只读调研确认文字吃显式 `cx0..cy1`，SVG / blit / scrim
+  自建 ctx，脸 sprite 快腿直接 memcpy，外层 `gfx_clip_push` 管不到它们。做法
+  改为在全尺寸 scratch 面上按前序 `gui_surface_paint_one` 重画「未被父选中的
+  受影响子树」（父选中 = 整棵子树都要重画，不重复下钻），再逐行只拷脏矩形回
+  真面。面外一个字节不碰，面内与全帧同序同源；hit / clean / full 分别记账。
+- 影子在最终像素定稿后、present 前取（`ga_repaint_full` 内部那张是无 hover
+  底图，恢复 hover 后还会补画，不能拿来当已呈现场）；resize / shutdown 清影子。
+- 逐字节证据：G50 关脏矩阵取两张全量参照（内容必须真不同），开脏矩阵按同序
+  重走并逐字节对表，再送同内容一帧验零脏跳过真涨；G51 专验节点增删，删掉
+  的件旧盒不进脏区就会留残影。G47/G48 期间显式关脏矩阵（那两道门量的是 face
+  层自己的命中/退回，零脏跳过会让它们一帧都不画），G43–G46 / G49 未退化。
+- 当前金标：`dirty_hit=7 dirty_clean=4 dirty_full=42 dirty_last=1208401`
+  （末次 120×88 / 1 件）。零脏帧跳过整条绘制；但 present 仍交整面 —— 省的是
+  bake/layout/paint，不省 Win32 搬运，那段仍须在有显示环境处单独量。
