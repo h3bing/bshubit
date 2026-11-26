@@ -52,8 +52,8 @@ for f in $CORPUS; do
     [ -f "$f" ] || continue
     # 1) check
     total=$((total + 1))
-    timeout "$FRONT_TIMEOUT" bin/bscc "$f" --check --quiet >/dev/null 2>"$E1"; r1=$?
-    timeout "$FRONT_TIMEOUT" bin/bshost --check "$f" >/dev/null 2>"$E2"; r2=$?
+    cross_pg_timeout "$FRONT_TIMEOUT" bin/bscc "$f" --check --quiet >/dev/null 2>"$E1"; r1=$?
+    cross_pg_timeout "$FRONT_TIMEOUT" bin/bshost --check "$f" >/dev/null 2>"$E2"; r2=$?
     if [ "$r1" -ne "$r2" ]; then
         echo "FAIL $f (check 退出码 $r1 vs $r2 —— ★124 = 超过 ${FRONT_TIMEOUT}s 被杀)"; fail=$((fail+1))
     elif ! cmp -s "$E1" "$E2"; then
@@ -78,8 +78,8 @@ for f in $CORPUS; do
         pass=$((pass+1))
     fi
     # 2) emit-c
-    timeout "$FRONT_TIMEOUT" bin/bscc "$f" --emit-c "$C1" >/dev/null 2>&1; r1=$?
-    timeout "$FRONT_TIMEOUT" bin/bshost --emit-c -o "$C2" "$f" >/dev/null 2>&1; r2=$?
+    cross_pg_timeout "$FRONT_TIMEOUT" bin/bscc "$f" --emit-c "$C1" >/dev/null 2>&1; r1=$?
+    cross_pg_timeout "$FRONT_TIMEOUT" bin/bshost --emit-c -o "$C2" "$f" >/dev/null 2>&1; r2=$?
     if [ "$r1" -ne 0 ] || [ "$r2" -ne 0 ]; then
         if [ "$r1" -ne "$r2" ]; then
             echo "FAIL $f (emit-c 失败码不一致 $r1 vs $r2 —— ★124 = 超过 ${FRONT_TIMEOUT}s 被杀)"; cfail=$((cfail+1))
@@ -113,8 +113,8 @@ for f in tests/cases/*.bs; do
     [ -f "tests/expected/$(basename "$f" .bs).out" ] || continue
     _idx=$((_idx + 1)); _shard_take || continue
     ntotal=$((ntotal + 1))
-    timeout "$CASE_TIMEOUT" bin/bscc "$f" --run --quiet >"$R1" 2>/dev/null; r1=$?
-    timeout "$CASE_TIMEOUT" bin/bshost --run "$f"       >"$R2" 2>/dev/null; r2=$?
+    cross_pg_timeout "$CASE_TIMEOUT" bin/bscc "$f" --run --quiet >"$R1" 2>/dev/null; r1=$?
+    cross_pg_timeout "$CASE_TIMEOUT" bin/bshost --run "$f"       >"$R2" 2>/dev/null; r2=$?
     if [ "$r1" -ne "$r2" ]; then
         echo "FAIL $f (运行退出码 $r1 vs $r2 —— ★124 = 超过 ${CASE_TIMEOUT}s 被杀，不是实现不一致)"; nfail=$((nfail+1))
     elif ! cmp -s "$R1" "$R2"; then

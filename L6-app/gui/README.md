@@ -676,7 +676,7 @@ A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 
   "page":  "req",                       // 页标识，客户端原样带回
   "rev":   3,                           // 版本号；与当前不同才替换（同则忽略整帧）
   "tpl":   "requirement@2",             // 来源模板 id@version（诊断用，不参与渲染）
-  "theme": "light",                     // 点名本篇树按哪一基线画：缺席 = 不查；与当前主题不合（或没装载）→ -205，整帧不收
+  "theme": "modern",                    // 点名本篇树按哪一基线画：缺席 = 不查；写了就必须与 --theme 装入的那篇同名（默认 modern.json 的名字是 modern），不合 → -205 整帧不收
   "tree": {
     "t": "pages", "i": "root",          // t = 控件类型名（进 WidgetOps 表），i = 稳定节点 ID
     "s": { "fg": "text", "bg": "panel", "pad": [12, 8, 12, 8] },

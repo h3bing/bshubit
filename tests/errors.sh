@@ -23,6 +23,17 @@ for src in tests/errors/*.bs; do
   done < "$codes"
   if [ "$ok" -eq 1 ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); FAILED+=("$name"); fi
 done
+# ★负例也可能落在 tests/cases/ 里：`field_fnptr_repro` 的 stdout 为空、exit 1，
+# run.sh 的「exit 0 + stdout 逐字节」判据天生接不住它（旧注释还写成「固定 exit 42」）。
+# 按本门口径这里点名核对诊断码，不复制源码（复制会漂），金标语义仍只认 E 码。
+if [ -f tests/cases/field_fnptr_repro.bs ]; then
+  case_out=$(timeout 60 "$BSCC" tests/cases/field_fnptr_repro.bs --check --quiet 2>&1)
+  if printf '%s' "$case_out" | grep -qF 'E1026'; then
+    PASS=$((PASS+1)); echo "OK   cases/field_fnptr_repro （E1026）"
+  else
+    FAIL=$((FAIL+1)); FAILED+=("cases/field_fnptr_repro"); echo "FAIL cases/field_fnptr_repro: 缺 E1026"
+  fi
+fi
 echo "============================="
 echo "PASS=$PASS FAIL=$FAIL"
 if [ ${#FAILED[@]} -gt 0 ]; then printf 'FAILED: %s\n' "${FAILED[@]}"; fi

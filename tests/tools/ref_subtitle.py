@@ -11,7 +11,8 @@
   · `<i>hi</i>` —— webvtt-py **剥标签**收下；本仓 `TT_E_MARK` 明拒
     （T-SUB-STYLE）⇒ 同上，正档夹具不含标签。
 
-运行：/tmp/vv/bin/python3 tests/tools/ref_subtitle.py
+运行：python3 tests/tools/ref_subtitle.py（用运行本脚本的解释器当裁判；
+  需要 pysrt + webvtt-py，SUB_REF_PY 可显式覆盖）
   · 逐夹具与手推真值 assert（不一致即 RC=1）；
   · 打印固定读数行（可裱进金标 tests/expected/subtitle_aref.out）。
 """
@@ -21,7 +22,10 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PY = os.environ.get('SUB_REF_PY', '/tmp/vv/bin/python3')
+# 旧版默认 /tmp/vv/bin/python3 —— 那是一次性 venv，换机器就没了，
+# 于是「裁判在别的解释器里装好了」也照样 FileNotFoundError。运行本脚本的解释器
+# 就是最自然的裁判（门已经验过它有 pysrt/webvtt）。
+PY = os.environ.get('SUB_REF_PY') or sys.executable
 
 
 def run_ref(cases):

@@ -604,8 +604,11 @@ static inline void hub_heap_free(char *ptr) {
     raw = ptr - 16;
     m = *(unsigned long long *)(raw + 8);
     n = *(unsigned long long *)(raw + 0);
-    if (m == BS_HG_FREED) _bs_hg_report("double-free", ptr, n, -1, 0);
-    if (m != BS_HG_MAGIC) _bs_hg_report("free-non-heap(cross-tier/header-smashed)", ptr, n, -1, 0);
+    /* 坏头就**到此为止**：旧版报完仍按任意 n 读尾哨兵、并把 ptr-16 当 malloc
+     * 基址交给 free() —— 对 arena 指针或已释放块这是实打实的堆破坏。
+     * 探针默认静默，所以这里不能指望报告本身拦住任何事；提前 return 才是护栏。 */
+    if (m == BS_HG_FREED) { _bs_hg_report("double-free", ptr, n, -1, 0); return; }
+    if (m != BS_HG_MAGIC) { _bs_hg_report("free-non-heap(cross-tier/header-smashed)", ptr, n, -1, 0); return; }
     for (i = 0; i < 8; i++) {
         unsigned char v = (unsigned char)ptr[n + i];
         if (v != 0xC5) _bs_hg_report("oob-write", ptr, n, i, v);
@@ -1270,8 +1273,10 @@ static inline Bool hub_writefile(char *path, const string data) {
     if (!f) return false;
     unsigned long long len = strlen(data);
     unsigned long long wr = fwrite(data, 1, len, f);
-    fclose(f);
-    return wr == len;
+    /* fwrite 只说明进了 stdio 缓冲；ENOSPC 往往在 fclose 的 flush 才暴露。
+     * 旧版吞掉 fclose 的返回值，调用方拿到 true 却并没有落盘。 */
+    int flush_bad = (fclose(f) != 0);
+    return wr == len && !flush_bad;
 }
 
 /* 写入一行到文件 */
@@ -1471,6 +1476,11 @@ static inline I32        hub_bscc_write(FileHandle f, const Ptr buf, I32 n) {
 }
 
 
+
+/* 前向声明：hub_sys_close（下方）先调用、本文件的定义在 :2070 附近。
+ * GCC 下「先隐式声明、后出现 static inline 定义」是编译错误而不是警告，
+ * Windows GCC 后端（--backend gcc/cc）整条链因此编不出来（bug 2026-11-26）。 */
+static inline void hub_wsa_ensure(void);
 
 /* 常用系统调用封装 */
 static inline I32 hub_sys_open(char *path, int flags, int mode) {
@@ -3774,12 +3784,17 @@ static inline void hub_win_set_title(Ptr hwnd, char *title) {
  * 使用 StretchDIBits 实现高效整块复制。 */
 static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgb_data) {
     if (!hdc || !rgb_data || w <= 0 || h <= 0) return;
-    I32 pixel_count = w * h;
     U8 *src = (U8*)rgb_data;
+    /* 24bpp BI_RGB 的每行按 DWORD 对齐：`w=1` 时 GDI 每行读 4 字节，
+     * 而旧缓冲每行只有 3 字节 ⇒ SetDIBitsToDevice 越界读（h 行累计最多 3*(h-1)）。
+     * 行距现算并带整数溢出闸，缓冲按 stride*h 而不是 w*h*3 分配。 */
+    long long stride64 = ((long long)w * 3 + 3) / 4 * 4;
+    long long need64 = stride64 * h;
+    if (need64 <= 0 || need64 > 1073741824LL) return;
+    I32 need = (I32)need64;
     /* 预分配转换缓冲 (按需扩展，避免每帧 malloc/free) */
     static U8 *s_bgr_buf = NULL;
     static I32 s_bgr_cap = 0;
-    I32 need = pixel_count * 3;
     if (need > s_bgr_cap) {
         if (s_bgr_buf) free(s_bgr_buf);
         s_bgr_buf = (U8*)malloc((unsigned long long)need);
@@ -3787,10 +3802,16 @@ static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h,
         if (!s_bgr_buf) { s_bgr_cap = 0; return; }
     }
     U8 *tmp = s_bgr_buf;
-    for (I32 i = 0; i < pixel_count; i++) {
-        tmp[i * 3 + 0] = src[i * 3 + 2];  /* B = src.R */
-        tmp[i * 3 + 1] = src[i * 3 + 1];  /* G = src.G */
-        tmp[i * 3 + 2] = src[i * 3 + 0];  /* R = src.B */
+    for (I32 y = 0; y < h; y++) {
+        U8 *dst_row = tmp + (I32)((long long)y * stride64);
+        U8 *src_row = src + (I32)((long long)y * w * 3);
+        for (I32 x = 0; x < w; x++) {
+            dst_row[x * 3 + 0] = src_row[x * 3 + 2];  /* B = src.R */
+            dst_row[x * 3 + 1] = src_row[x * 3 + 1];  /* G = src.G */
+            dst_row[x * 3 + 2] = src_row[x * 3 + 0];  /* R = src.B */
+        }
+        /* 补齐字节清 0：DIB 读取整行，未写的 pad 字节不能是上一帧残留。 */
+        for (I32 k = w * 3; k < stride64; k++) dst_row[k] = 0;
     }
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));

@@ -152,9 +152,12 @@ for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs plans/*.bs
       # —— 驱动件：靠 env 变量喂输入（CP_IN / CP_ROOT / CP_OUT|CP_EXE），不带就 exit 2
       compile_pipe_drv|pipe_exe_tool)
         SKIPPED+=("$name (驱动件：要 env 喂输入，裸跑只回用法)") ;;
-      # —— 固定返回码的复现件：设计成 exit 42，金标文件对它没有意义
+      # —— 负例诊断复现件：不是「固定 exit 42」（那是注释写错，2026-11-26 实测
+      #    三次都是 exit 1 + [E1026] 诊断），而是一份没有 stdout 金标的负例。
+      #    它该由负例诊断门按「预期非零 + 诊断逐字」接管，不该挂在 run.sh 的
+      #    退出码判据里 —— 后者只认 exit 0，给它补金标也跑不过。
       field_fnptr_repro)
-        SKIPPED+=("$name (复现件：设计成固定 exit 42)") ;;
+        SKIPPED+=("$name (负例诊断件：exit 1 + [E1026]，由 errors.sh 判)") ;;
       # —— 非确定性：印的是地址（ASLR），金标会每次都红
       doc_state_probe2)
         SKIPPED+=("$name (非确定：印地址，ASLR)") ;;

@@ -775,19 +775,29 @@ static Token peek_token;
  * AST 节点的 source_file 指向池中稳定指针，避免引用被释放的临时路径
  * （如 merge_imports 中 free(full_path) 后造成的悬空指针）。
  * 生命周期 = 整个进程（AST arena 不做逐节点释放，池常驻）。 */
-#define MAX_SRC_FILES 256
-static const char *src_file_pool[MAX_SRC_FILES];
+/* 池按需求增长：旧版固定 256 且池满后直接 `return path`，而调用方
+ * merge_imports() 紧接着 free(full_path)（:2171）⇒ AST 节点的 source_file
+ * 变悬垂指针，语义阶段报诊断时 UAF（bug 2026-11-26）。
+ * 新口径：**绝不返回调用方指针**；池满就扩容，扩容/OOM 兜底用稳定字面量。 */
+static const char **src_file_pool = NULL;
 static int src_file_pool_count = 0;
+static int src_file_pool_cap = 0;
 static const char* intern_source_file(const char *path) {
     if (!path) return NULL;
     if (!path[0]) path = "<unknown>";
     for (int i = 0; i < src_file_pool_count; i++)
         if (strcmp(src_file_pool[i], path) == 0) return src_file_pool[i];
-    if (src_file_pool_count < MAX_SRC_FILES) {
-        const char *copy = strdup(path);
-        if (copy) return src_file_pool[src_file_pool_count++] = copy;
+    if (src_file_pool_count >= src_file_pool_cap) {
+        int cap = src_file_pool_cap > 0 ? src_file_pool_cap * 2 : 64;
+        const char **grown = (const char**)realloc(src_file_pool, (size_t)cap * sizeof(*grown));
+        if (!grown) return "<unknown>";
+        src_file_pool = grown;
+        src_file_pool_cap = cap;
     }
-    return path; /* 池满兜底：直接引用（调用方需保证路径存活） */
+    const char *copy = strdup(path);
+    if (!copy) return "<unknown>";
+    src_file_pool[src_file_pool_count++] = copy;
+    return copy;
 }
 
 static void parser_error(const char *fmt, ...) {
@@ -4658,7 +4668,8 @@ static int view_ret_target_ref = 1;       /* 1: 生成 &(target); 0: target 已�
 
 /* 预扫描函数调用参数，将返回 view 类型的函数调用/类型转换参数提升为独立语句。
  * 声明和初始化调用写入 pre_buf（不是 out_buf），由调用者在适当时机插入到输出中。 */
-#define MAX_CALL_ARGS 128
+/* 参数表的长度按 AST 现算（可变参函数没有实参上限）：旧版固定 128，
+ * ≥128 个实参时 child_count = 129，下面的初始化循环直接写越栈（bug 2026-11-26）。 */
 static void hoist_view_ret_call_args(ASTNode *n, int *hoisted_tmp, int *hoisted_as_ptr) {
     for (int i = 0; i < n->child_count; i++) { hoisted_tmp[i] = -1; hoisted_as_ptr[i] = 0; }
     for (int i = 1; i < n->child_count; i++) {
@@ -4721,6 +4732,21 @@ static void hoist_view_ret_call_args(ASTNode *n, int *hoisted_tmp, int *hoisted_
         view_ret_target = svt;
         view_ret_target_ref = svtr;
     }
+}
+
+/* 上面那两张表随调用现算长度，避免任何固定上限被实参个数越过。 */
+static void hoist_args_free(int *hoisted, int *has_ptr) { free(hoisted); free(has_ptr); }
+static int hoist_args_new(ASTNode *n, int **hoisted, int **has_ptr) {
+    size_t slots = (size_t)(n->child_count > 0 ? n->child_count : 1);
+    *hoisted = (int*)calloc(slots, sizeof(int));
+    *has_ptr = (int*)calloc(slots, sizeof(int));
+    if (!*hoisted || !*has_ptr) {
+        hoist_args_free(*hoisted, *has_ptr);
+        *hoisted = *has_ptr = NULL;
+        return -1;
+    }
+    hoist_view_ret_call_args(n, *hoisted, *has_ptr);
+    return 0;
 }
 
 /* 生成调用实参（不含函数名与外层括号）；可变参数按规范 §6.4.2 打包为槽数组：
@@ -4813,8 +4839,8 @@ static int gen_call(ASTNode *n) {
         /* 如果有 view_ret_target（从 gen_let/gen_assign 传入），直接使用它 */
         if (saved_target) {
             /* 提升参数中的 view 返回调用为独立语句 */
-            int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-            hoist_view_ret_call_args(n, hoisted, has_ptr);
+            int *hoisted = NULL, *has_ptr = NULL;
+            if (hoist_args_new(n, &hoisted, &has_ptr) != 0) return -1;
             /* 生成函数调用 */
             gen_expr(func);
             out_append("(");
@@ -4827,13 +4853,14 @@ static int gen_call(ASTNode *n) {
             out_append(")");
             view_ret_target = saved_target;
             view_ret_target_ref = saved_ref;
+            hoist_args_free(hoisted, has_ptr);
             return 0;
         }
         /* 否则（内联调用），创建临时变量并用 GCC statement expression 包装 */
         int my_tmp = tmp_counter++;
         /* 提升参数中的 view 返回调用为独立语句（在 __cret 语句之前） */
-        int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-        hoist_view_ret_call_args(n, hoisted, has_ptr);
+        int *hoisted = NULL, *has_ptr = NULL;
+        if (hoist_args_new(n, &hoisted, &has_ptr) != 0) return -1;
         out_format("({ %s __cret_%d; ", ct, my_tmp);
         gen_expr(func);
         out_format("(&__cret_%d", my_tmp);
@@ -4844,17 +4871,19 @@ static int gen_call(ASTNode *n) {
         out_format("); __cret_%d; })", my_tmp);
         view_ret_target = saved_target;
         view_ret_target_ref = saved_ref;
+        hoist_args_free(hoisted, has_ptr);
         return 0;
     }
     /* 提升参数中的 view 返回调用为独立语句 */
-    int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-    hoist_view_ret_call_args(n, hoisted, has_ptr);
+    int *hoisted = NULL, *has_ptr = NULL;
+    if (hoist_args_new(n, &hoisted, &has_ptr) != 0) return -1;
     gen_expr(func);
     out_append("(");
     emit_call_args(n, va_named, hoisted, has_ptr);
     out_append(")");
     view_ret_target = saved_target;
     view_ret_target_ref = saved_ref;
+    hoist_args_free(hoisted, has_ptr);
     return 0;
 }
 static int gen_borrow(ASTNode *n) { if (n->child_count < 1) return -1; out_append("&"); gen_expr(n->child_count > 1 ? n->children[1] : n->children[0]); return 0; }
@@ -5209,8 +5238,8 @@ static int gen_assign(ASTNode *n) {
         const char *saved_target = view_ret_target;
         int saved_ref = view_ret_target_ref;
         /* 提升参数中的 view 返回调用为独立语句 */
-        int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-        hoist_view_ret_call_args(rhs, hoisted, has_ptr);
+        int *hoisted = NULL, *has_ptr = NULL;
+        if (hoist_args_new(rhs, &hoisted, &has_ptr) != 0) return -1;
         /* 生成函数名 */
         out_indent();
         ASTNode *func = rhs->children[0];
@@ -5236,6 +5265,7 @@ static int gen_assign(ASTNode *n) {
         pre_insert_at(stmt_start);
         view_ret_target = saved_target;
         view_ret_target_ref = saved_ref;
+        hoist_args_free(hoisted, has_ptr);
         return 0;
     }
     ASTNode *lhs = n->children[0];
@@ -6249,7 +6279,15 @@ static char* create_temp(const char *pre, const char *suf) {
     return strdup(t);
 }
 
-static int write_temp(const char *fn, const char *c) { FILE *f = fopen(fn, "wb"); if (!f) return -1; fputs(c, f); fclose(f); return 0; }
+static int write_temp(const char *fn, const char *c) {
+    FILE *f = fopen(fn, "wb");
+    if (!f) return -1;
+    /* fputs 进缓冲区成功不代表落盘；fclose 的 flush 失败必须一道报出来。
+     * 旧版两个返回值都吞掉，磁盘满时把截断的临时 C 交给外部编译器。 */
+    int bad = (fputs(c, f) == EOF);
+    if (fclose(f) != 0) bad = 1;
+    return bad ? -1 : 0;
+}
 static void remove_temp(const char *fn) { if (fn) unlink(fn); }
 
 
@@ -6297,18 +6335,20 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
     STARTUPINFOA si = {0}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {0};
     if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        if (err) { *err = strdup("CreateProcess失败"); if (!*err) *err = "CreateProcess失败"; }
+        /* OOM 时保持 NULL：调用方 free(NULL) 安全，打印走「未知原因」。
+         * 旧版把静态字面量塞进 *err 又在调用点 free(err) ⇒ 非法 free。 */
+        if (err) *err = strdup("CreateProcess失败");
         return -1;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD ec; GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     if (ec == 0) return 0;
-    if (err) { *err = strdup("编译失败"); if (!*err) *err = "编译失败"; }
+    if (err) *err = strdup("编译失败");
     return -1;
 #else
     pid_t pid = fork();
-    if (pid == -1) { if (err) { *err = strdup("fork失败"); if (!*err) *err = "fork失败"; } return -1; }
+    if (pid == -1) { if (err) *err = strdup("fork失败"); return -1; }
     if (pid == 0) {
         /* 同 Windows 分支：`-Icompiler` 名字错、且依赖 cwd，改为绝对路径 */
         char inc_dir[1280];
@@ -6325,8 +6365,8 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
         fprintf(stderr, "无法执行编译器\n"); exit(127);
     }
     int st; waitpid(pid, &st, 0);
-    if (WIFEXITED(st)) { int e = WEXITSTATUS(st); if (e == 0) return 0; if (err) { *err = strdup("编译失败"); if (!*err) *err = "编译失败"; } return -1; }
-    if (err) { *err = strdup("编译器异常终止"); if (!*err) *err = "编译器异常终止"; }
+    if (WIFEXITED(st)) { int e = WEXITSTATUS(st); if (e == 0) return 0; if (err) *err = strdup("编译失败"); return -1; }
+    if (err) *err = strdup("编译器异常终止");
     return -1;
 #endif
 }
@@ -6523,12 +6563,14 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
          * 上面所有 include/lib 路径都是用 bscc_bin_dir 拼的绝对路径，
          * 唯独这一条漏了。绝对路径（`/…` 或 `C:…`）原样放行。 */
         char tcc_lib_abs[1400];
-        int is_abs = (tcc_lib[0] == '/' || tcc_lib[0] == '\\'
+        /* find_libtcc_archive() 在 Linux 找不到归档时返回 NULL；注释承诺
+         * 「下方按空判跳过」，但这一行在空判之前就读了 tcc_lib[0] ⇒ SIGSEGV。 */
+        int is_abs = tcc_lib ? (tcc_lib[0] == '/' || tcc_lib[0] == '\\'
 #ifdef _WIN32
                       || (tcc_lib[0] && tcc_lib[1] == ':')
 #endif
-                      );
-        if (!is_abs && bscc_bin_dir[0]) {
+                      ) : 0;
+        if (!is_abs && tcc_lib && bscc_bin_dir[0]) {
             int an = snprintf(tcc_lib_abs, sizeof(tcc_lib_abs), "%s/%s", bscc_bin_dir, tcc_lib);
             if (an > 0 && (size_t)an < sizeof(tcc_lib_abs)) tcc_lib = tcc_lib_abs;
         }
@@ -6640,7 +6682,7 @@ static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char
             if (r != 0) {
                 bscc_error(ctx, 0, 0, "外部编译器失败: %s（可用 --cc 指定编译器，或去掉 --backend 使用内置 libtcc）",
                            err ? err : "未知原因");
-                free(err);
+                free(err);  /* err 只在 strdup 成功时非 NULL，见 exec_compiler */
             }
             return r;
         }
@@ -7025,7 +7067,9 @@ char* bscc_read_file(const char *filename) {
         }
 #endif
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
+        /* ftell 失败回 -1：不受下面的上限检查拦截，随后 fread(b,1,-1,f)
+         * 会把 -1 转成 SIZE_MAX 写爆 malloc(0) 的缓冲。 */
+        if (sz < 0 || sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
         char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
         size_t rd = fread(b, 1, sz, f); b[rd] = '\0'; fclose(f);
         char *p = bscc_sizeof_preprocess(b); free(b); return p;
@@ -7038,7 +7082,7 @@ char* bscc_read_file(const char *filename) {
         f = fopen(path, "r");
         if (f) {
             fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-            if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
+            if (sz < 0 || sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
             char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
             size_t rd = fread(b, 1, sz, f); b[rd] = '\0'; fclose(f);
         char *p = bscc_sizeof_preprocess(b); free(b); return p;
@@ -7414,9 +7458,14 @@ int main(int argc, char *argv[]) {
                 remove_temp(tmp_run);
                 free(tmp_run);
             } else {
-                /* 无法创建临时文件，回退到内存模式 */
-                if (compile_c_to_exe(ctx, ctx->c_output, NULL, backend) == 0) result = 0;
-                else result = 1;
+                /* 旧版在这里回退到 TCC 内存模式，而本文件 :6228 明确记着该模式
+                 * 在 Windows 上 segfault —— 临时目录不可写时用户看到的是
+                 * 0xC0000005，看着像生成代码崩了。现在如实报「无法建临时文件」，
+                 * 不再把已知会崩的分支请回来。 */
+                /* 不套 E 码：E0015 在本仓已是「不可达代码 / 缺 main」的语义，
+                 * 借它报临时文件失败会误导诊断族门禁的按码检索。 */
+                bscc_error(ctx, 0, 0, "无法创建 --run 临时文件（检查临时目录权限/空间）；不回退到内存模式");
+                result = 1;
             }
         } else {
             if (compile_c_to_exe(ctx, ctx->c_output, out, backend) == 0) {

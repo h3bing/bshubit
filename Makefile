@@ -230,7 +230,7 @@ test: bin/bshost
 	bash tests/compiler_robustness.sh
 	BSCC=bin/bscc-asan bash tests/compiler_robustness.sh
 
-# `make gates`：跑一键门禁（12 道，tests/all_gates.sh）。
+# `make gates`：跑一键门禁（33 道，tests/all_gates.sh；道数以 GATES 数组现算为准）。
 gates: bin/bshost
 	bash tests/all_gates.sh
 

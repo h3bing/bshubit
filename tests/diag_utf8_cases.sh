@@ -45,5 +45,10 @@ w('ascii_multierr.bs', 'fn main() -> I32:\n    $ $ $\n    return 0\n')
 #   那一半（两侧文本分叉），放进共用夹具单两道同时看见它。
 #   ★`*` 恰好走 `else` 才一直没红 —— 现成的 `const_i32_overflow` 用的是 `*`。
 w('const_ovf_plus.bs', 'fn main() -> I32:\n    let x: I32 = 2147483647 + 1\n    return 0\n')
+# ★Tab 缩进：C 侧 skip_spaces 当场发 [E0003]，BS 侧 lexcore 旧版静默吞掉
+#   （`when peek() == 9: adv()`），于是同一份坏输入在 bscc 红、在 bshost 绿。
+#   两档分别钉「单个 Tab 的行首位置」和「连续两个 Tab 各自一条诊断」。
+w('tab_indent.bs', 'fn main() -> I32:\n\treturn 0\n')
+w('tab_double.bs', 'fn main() -> I32:\n\t\treturn 0\n')
 PY
 }

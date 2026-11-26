@@ -12,7 +12,7 @@
 
 1. `git clone` 后**没有未提交变更**、**没有本地产物依赖**
 2. 按 README 的 Quick Start 跑完 3 条命令即可得到可用的 `bin/bscc` 与 `bin/bshost`
-3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（本轮 31 道；逐道验证见 bug.md §385），`bash tests/run.sh` **FAIL=0**
+3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（2026-11-26 复核 **33 道**；清单逐道写在 `tests/all_gates.sh` 头部表，旧写 31 道是上一轮的读数），`bash tests/run.sh` **FAIL=0**
 4. LICENSE 明确、TCC 的 LGPL 义务履行
 5. 版本号**单一真相**，有 CHANGELOG、有 tag
 6. CI 在每次推送时自动验证第 2、3 条
@@ -101,7 +101,9 @@
 - `inject_base_sync`：三对基线（`apng`/`png` 及其 inject_base）落后于源码 mtime，重生成基线
 - 超时余量：`run.sh:63` 240s → 400s（最慢案实测 116s，当前余量仅 3–7%）
 
-**验收**：`all_gates` 15/15，`run.sh` FAIL=0。
+**验收**：`all_gates` 15/15，`run.sh` FAIL=0。（★这是**阶段 4 当时的验收读数**，留在原处当历史；
+现行口径见顶部 DoD —— 门禁数以 `tests/all_gates.sh` 的 GATES 数组现算，2026-11-26 为
+**33 道**，`run.sh` 仍要求 FAIL=0。）
 
 ### 阶段 5：方法论闭环（S6–S9）
 按「接环」的边际收益排序：
@@ -354,7 +356,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | — | ✅ | 门禁 `view_layout_gate`（2026-11-22 接入 GATES）的判据是**两个独立来源交叉**：探针里的期望值人按 §7.1 推，产物 C 里的 `total` 编译器算 —— 只比一边的话「编译器和探针一起错」会绿。★**它第一次跑就红了**，红的原因是 `bin/bscc` 还停在我做反向验证时的 `current_offset + 1`（忘了重建）：四个 view 全部报 `断言说 total=N+1，按 §7.1 应为 N`。这次意外正好把「交叉判据有效」实测了一遍 |
 | — | ✅ | 反例两向都实测：偏 1 字节时 `make bootstrap` 编不过；探针把期望写错（`!= 9`）时退出码为 1，改回即 0 |
 
-**验证口径（重要）**：这台机器上 **bash 是 WSL 的、`bin/bshost` 是 PE32+**，
+**验证口径（重要，历史环境留档）**：下面这一段说的是 **2026-11-01 那台 WSL 机器**（bash 是 WSL 的、`bin/bshost` 是 PE32+）；当前 Linux 构建产物经 `file` 实测是 **ELF 64-bit**（`bin/bscc` / `bin/bshost` 均是），PE 只出现在 MinGW 构建里，不要把这段旧口径读成现状 ——
 `bash tests/all_gates.sh` 跑不起来（`inject_base_sync.sh` 头部 2026-11-01 记的就是
 这件事）。所以本轮所有「门禁绿」的结论都来自 **Python 直跑**：
 `python tests/inject_restore_gate.py` → `RESULT: PASS`（139s，四支全 PASS、前后审计干净），

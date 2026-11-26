@@ -13,7 +13,7 @@ trap 'rm -f "$BSCG" "$CA" "$CB" "$OA" "$OB" "$EA" "$EB"' EXIT
 #   §62「一条规则不许写三处」）。★这道门此前**一个 `timeout` 都没有** ⇒ 任何一份语料挂死就把
 #   整道门带走，而 `--full` 「实际不可跑」那条叙述里「跑不完」的一半原因就是这个（§298）。
 . "$(dirname "$0")/lib/cross_timeouts.sh"
-if ! timeout "$FRONT_TIMEOUT" bin/bshost L4-domain/compiler/codegen.bs -o "$BSCG" >/dev/null 2>&1; then
+if ! cross_pg_timeout "$FRONT_TIMEOUT" bin/bshost L4-domain/compiler/codegen.bs -o "$BSCG" >/dev/null 2>&1; then
     echo "代码生成交叉: 构建 codegen.bs 失败"
     exit 1
 fi
@@ -54,8 +54,8 @@ for f in $CORPUS; do
     _idx=$((_idx + 1)); _shard_take || continue
     [ -f "$f" ] || continue
     total=$((total + 1))
-    timeout "$FRONT_TIMEOUT" bin/bscc "$f" --emit-c "$CA" --quiet >"$OA" 2>"$EA"; rc1=$?
-    BSCODEGEN_IN="$f" BSCODEGEN_ROOT="$(pwd)" BSCODEGEN_OUT="$CB" timeout "$FRONT_TIMEOUT" "$BSCG" >"$OB" 2>"$EB"; rc2=$?
+    cross_pg_timeout "$FRONT_TIMEOUT" bin/bscc "$f" --emit-c "$CA" --quiet >"$OA" 2>"$EA"; rc1=$?
+    BSCODEGEN_IN="$f" BSCODEGEN_ROOT="$(pwd)" BSCODEGEN_OUT="$CB" cross_pg_timeout "$FRONT_TIMEOUT" "$BSCG" >"$OB" 2>"$EB"; rc2=$?
     bad=""
     [ "$rc1" != "$rc2" ] && bad="FAIL $f (rc $rc1 vs $rc2 —— ★124 = 超过 ${FRONT_TIMEOUT}s 被杀，不是实现不一致)"
     [ -z "$bad" ] && ! cmp -s "$OA" "$OB" && bad="FAIL $f (stdout 不一致)"
