@@ -1208,6 +1208,13 @@ patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
 `noop>0`。200 帧 label + 2 buttons 探针：`paint=5880→3399ms`、`face=2488→24ms`
 （`noop=200`），文字/SVG/emoji 未动。下一步才轮到脏矩形（让未变件整块跳过）。
 
+**整面铺色快腿（当前态，`gui_interact_graded` G49）**：再量发现剩余 paint 里约 14.35ms/帧
+是 `hub_image_fill_color` 的逐像素写 —— 900×700 每帧铺一次底色，200 帧单量就是 2870ms。
+现在先落一个像素，再倍增 `ptr_memcpy` 铺满首行、按行 `ptr_memcpy` 复制整面；步长小于
+行宽（各行重叠、覆盖次序不同）时仍走旧逐格腿。G49 用六种格式/尺寸/颜色加 0×5a 哨兵
+尾区，与旧逐格腿逐字节对表。单量 `2870→12ms/200帧`；同一 200 帧 GUI 探针
+`paint=3399→485ms`（相对未优化的 5880ms 约 12×）。
+
 **尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
 旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又
 `gui_surface_free` 掉这张表面再建新的；`WM_SIZE → WM_PAINT` 先于下一帧 present 到达，

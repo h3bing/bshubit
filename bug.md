@@ -37517,3 +37517,24 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   `fc=400/1/0 noop=200`，text/bake/layout 与 SVG/emoji 未动。整帧绘制约快 42%。
 - 这一步没碰脏矩形：未变件仍逐帧重画，只是不再空转栅格。下一步再做脏矩形时，
   这份 `face≈0.12ms/帧` 的底账要重新量，不能拿旧比例替新判据。
+
+
+## §353（2026-11-26）整面铺色：把逐像素循环换成倍增 memcpy
+- 承接 §352：透明空转跳过后复量 200 帧（900×700，label + 2 buttons），
+  `paint=3399ms face=24/600 text=174/600 bake=127 layout=19 present=0`，
+  分项相加仍差约 2800ms。单量 `hub_image_fill_color` 200 次 900×700 = 2870ms，
+  正好是缺口 —— GUI 每帧一次整面铺底色，14.35ms/帧。
+- 实现（`hub_image.bs`）：快腿先按格式落首像素，再以 `done→2*done` 的倍增
+  `ptr_memcpy` 铺满首行，最后按 `row_stride` 把首行 memcpy 到其余各行；只写 w 个
+  像素/行，步长尾区的哨兵字节不动。步长 < 行宽时各行重叠、覆盖次序与逐格腿不同，
+  保留旧逐格慢腿。所有「铺不铺」的前置闸门（空数据、depth、need<=len、格式与通道
+  同调）一字未改。
+- 逐字节证据：G49 在 `gui_interact_graded` 里造两张同形图，先灌 0x5a 哨兵，
+  b 用旧版逐格写法铺参照，a 走 `hub_image_fill_color`；六种格式/尺寸/颜色
+  （RGBA/RGB/GRAY/GRAYA，w=1/2/3/5/7/9，h=1/2/3/4/5）逐字节相同，尾区也相同。
+- 复量：单量 `2870→12ms/200帧`；同一 200 帧 GUI 探针
+  `paint=3399→485ms face=24 text=170 bake=111 layout=18`，G47/G48 与
+  G43–G46 未退化。相对未做任何优化的 5880ms 约 12×。
+- 到这一步，脏矩形已不是当前瓶颈：face≈0.12ms/帧、text≈0.85ms/帧、
+  fill≈0.06ms/帧。若要继续，应先量 Win32 `WM_PAINT → hub_gdi_blit_rgba → BitBlt`
+  那段 headless 看不见的搬运，而不是再猜区域级脏区。
