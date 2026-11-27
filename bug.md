@@ -37596,3 +37596,34 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   故改用 PowerShell `Start-Process bash.exe <脚本>` 起独立进程，
   且脚本内先自行前置 PATH（否则 `timeout` / `bash` / `python3`
   一律 rc=127 —— 那是**环境问题**不是门红）。
+
+## §419 （2026-11-25）guidemo 默认腿改成「开真窗口」：无参数/双击即开窗，无头出图收进 --out；顺带钉出两个工具链地雷（Windows 头宏名 / bscc 遇 tcc 失败即崩）
+
+**用户指令**：「这个 exe 没弹出窗口，只是保存几个图片，不是真实窗口」→「改成默认开窗」。
+- 根因：`DM_OUT` 初值就是 `"out/gui_demo" as Ptr`（非 0），于是「没给 --out」与
+  「给了 --out」分不开，`--window` 成了唯一开关；空参数自然走无头腿出八页 PNG。
+- 改法：`DM_OUT = 0`（0 = 未显式指定），dispatch 加
+  `when DM_WINDOW == 0 && DM_OUT == 0: DM_WINDOW = 1`；`--src` 的报错从
+  「需配 --window」改成「不能与 --out 同给」（默认开窗后，单独给 --src 是合法的）。
+- help / README 3.3·3.4 / 头注 @usage 同步；`make demo` 与各门都显式传参 ⇒ 零行为变化。
+
+**踩坑两条（都不是本轮引入，是既有地雷）**：
+- ① `DM_OUT_DEFAULT` 一加就编译崩：`<string>:2762: error: identifier expected`，
+  随后 **bscc 自己 segfault（rc=139）**。真因：它是 Windows 宏 ——
+  windef.h/wingdi.h `#define DM_OUT_DEFAULT DM_UPDATE`，全局名被预处理吃掉。
+  261 字节探针复现，并顺带证明同类地雷普遍：`char* ABC = ...` 撞 wingdi.h 的
+  `typedef struct _ABC {...} ABC;`（GDI 字距结构），tcc 报 `redefinition of 'ABC'`。
+  判据：`--emit-c` 的文本 gcc `-fsyntax-only` 干净通过、**同一文本**
+  `tcc/tcc.exe` 报错 ⇒ 排除 bscc 生成错；`-E` 预处理输出里 `DM_OUT_DEFAULT`
+  那一行整个消失（宏替换），`ABC` 则以 typedef 形式在案。
+- ② bscc 在 `tcc_compile_string` 失败后 **segfault**（v1/v3/p_g/p_i 四个探针一致
+  rc=139）：tcc 的真错误只留一行，然后编译器崩 —— 排查方向被带偏。记 **D-20**。
+
+**处置与验证**：
+- 不立第二个全局常量：缺省目录只在 selfplay 存证一处用到，`sp_save_png` 直接写
+  字面量（`when DM_OUT == 0: odir = "out/gui_demo" as Ptr`），语义与旧口径一致。
+- 双编译器 `bscc`/`bshost` 输出 md5 一致 `2b1c3aa2828fed7812dac9246d11e145`。
+- 无参数启动实测：t=2s 起标题 `ByteStream GUI Demo` 并长活（旧版是无头腿 5s 自退）。
+- `--out .temp/def_out --size 960x680` 仍出八页 PNG；`--help` 文案已同步。
+- 第 34 道门 PASS：42 项全过、九处墨迹过下界（win=[0 10 53 102 40 0 0]），
+  且 selfplay_*.png 仍落在 `out/gui_demo/`（新的字面量兜底生效）。

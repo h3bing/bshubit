@@ -348,3 +348,30 @@
   `line_px + pad_v` 则印一条显式告警，而不是静默裁空）；②把 `line_px`/`pad_v`
   的来源接到 `GuiStyle` 的读取处，让「为什么是 34」在代码里可读。
   ★不要只做 ①——告警会被下一屏刷屏盖住；②才是让魔数消失的那一步。
+
+## D-20 bscc 在 libtcc 编译失败后 segfault：真实错误被崩溃掩盖
+
+- 登记: 2026-11-25
+- 严重度: P2
+- 现状: 未消（bug.md §419 ①）
+- 现象: `tcc_compile_string` 返回负值后 bscc 不是干净报错而是 SIGSEGV（rc=139）。
+  四个探针一致：v1（全局名撞 Windows 宏）、v3、p_g、p_i。后果：tcc 那行真错误
+  （如 `<string>:151: error: identifier expected`）一闪而过，使用者先看到的是
+  「编译器崩了」—— 排查方向直接被带偏。
+- 消账: `compile_with_tcc` 失败路径改成「印出 tcc 错误 + `tcc_delete` + 返回 -1」，
+  并保证 main 的错误收尾不碰已失效资源；补一条回归用例：用必然被 tcc 拒绝的
+  输入（如全局名撞 Windows 宏）驱动 bscc，断言 **rc != 139 且 stderr 含 tcc 原文**。
+  ★不要顺手把 tcc 错误改写成友好提示 —— 原文要留住，要改的只是「别崩」。
+
+## D-21 BS 顶层名会撞 Windows 头的宏/typedef，症状离真因很远
+
+- 登记: 2026-11-25
+- 严重度: P3
+- 现状: 未消（bug.md §419 ①）
+- 现象: `windef.h`/`wingdi.h` 把 `DM_OUT_BUFFER` / `DM_OUT_DEFAULT` 定义成宏，
+  另有 GDI 的 `typedef struct _ABC {...} ABC;`。BS 顶层同名会分别得到
+  「宏替换后形状全变」与「redefinition」两种报错；而 `--emit-c` 出的文本在 gcc
+  下完全合法 —— 肉眼比对 C 代码永远看不出症结。
+- 消账: 给名字量具加一条腿（扩 `tests/name_uniq.sh` 或新闸）：把 winapi 头导出的
+  宏/typedef 收成一张表，扫 `.bs` 顶层 `fn`/`let`/`const` 名，撞名即**指名**报出，
+  而不是等 tcc 在别的行报错。★口径写清「Windows 后端特有」，别写成全平台避让。

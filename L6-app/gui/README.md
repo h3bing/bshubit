@@ -222,23 +222,25 @@ gui 八个文件里只命中 `LAY_GROW_*` 档位常量与注释。
 
 ### 3.3 示例件：`make demo`（`L6-app/gui/gui_demo_tabs.bs`）
 
-主窗口 tab 条 + 七页十五件控件的活样本，直出 PNG（`out/gui_demo/`，`out/` 已进 .gitignore，
+主窗口 tab 条 + 八页（含第 8 页「陈列」）的活样本：**默认开真窗口**；
+显式 `--out` 才直出 PNG（`out/gui_demo/`，`out/` 已进 .gitignore，
 产物可随时重跑）：
 
 ```
-make demo        # = 构建 bin/gui_demo_tabs + 渲染七页
+make demo        # = 构建 bin/gui_demo_tabs + 无头渲染八页
 # 或不经 make：
 bin/bshost L6-app/gui/gui_demo_tabs.bs -o bin/gui_demo_tabs
-bin/gui_demo_tabs --out out/gui_demo [--size 520x420]
+bin/gui_demo_tabs --out out/gui_demo [--size 960x680]
 ```
 
-七页：① 总览（label / progress / button / 带图标的 button）② 输入（input_line /
+八页：① 总览（label / progress / button / 带图标的 button）② 输入（input_line /
 input_multi / button）③ 选择（radio_group / check_group / collapse）④ 数据
 （list_rows 带行分隔线 / table_view 出列线 / image 走图标门牌）⑤ 全量（12 类控件
 **同屏两列**，验「都在一页上也摆得开」）⑥ 多例（同页两只输入 + 14 行可滚列表，
 验「多实例互不串」）⑦ **agent 拼表单（§300/§301）**：select / slider / switch /
 checkbox 四件输入件、divider 分节、按钮的禁用件与可用件同屏对比 —— 件间间距与
-字号挂钩（§十五.2），禁用洗淡同一条腿。
+字号挂钩（§十五.2），禁用洗淡同一条腿。⑧ **陈列**：20 种控件各一件、四列同屏（selfplay 第 38 项
+逐件 `sp_find` 计数 19/19）。
 
 ★页签栏**只有一份**：帧不是四只写死的字符串常量，而是 `dm_frame(i)` 现拼
 （页签表在 `DM_FRAME_FMT`，当前页那份加 accent 底色）。加一页只改三处：
@@ -251,15 +253,16 @@ checkbox 四件输入件、divider 分节、按钮的禁用件与可用件同屏
 吃余高；表格列对齐靠「每行一个 `dir:h` 容器 + 固定列宽 140/120/120 + 数值列 `align:end`」，
 不靠空格。列表高度取行高整倍数（半行露头比「看不到第 6 行」更像画坏了）。
 
-### 3.4 真窗口与自交互：`--window` / `--selfplay`
+### 3.4 真窗口与自交互：默认开窗 / `--selfplay`
 
-示例件不止能无头出图，它自己就是一个**完整的 Windows 程序**：
+示例件**默认就是**一个完整的 Windows 程序（空参数 / 双击即开窗）；
+无头出图收在显式 `--out` 后面（`make demo` 走的就是这条）：
 
 ```
-make demo                                  # 无头七页 → out/gui_demo/*.png
-bin/gui_demo_tabs --window                 # 真窗口（点得动、滚得动）
-bin/gui_demo_tabs --window --autoclose 1500   # 真窗口 + 1.5s 后自己退（冒烟用）
-bin/gui_demo_tabs --window --selfplay      # 真窗口 + 37 项自交互断言，退出码 = 失败项数
+bin/gui_demo_tabs                          # 默认：真窗口（点得动、滚得动、随窗变）
+bin/gui_demo_tabs --autoclose 1500         # 真窗口 + 1.5s 后自己退（冒烟用）
+bin/gui_demo_tabs --selfplay               # 真窗口 + 42 项自交互断言，退出码 = 失败项数
+bin/gui_demo_tabs --out out/gui_demo       # 显式无头：八页 PNG → out/gui_demo/*.png
 ```
 
 - `--selfplay` 不是「调函数假装点击」：它由 idle tick 驱动状态机，用
