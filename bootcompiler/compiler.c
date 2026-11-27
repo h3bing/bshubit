@@ -6500,7 +6500,33 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
      * ★远程版此处曾有 `tcc_set_runtime_path(s)` 一行 —— 仓库自带的 libtcc
      *   （tcc/libtcc/libtcc.h）**没有这个 API**（实测只有 tcc_set_lib_path），
      *   系统发行版 libtcc-dev 0.9.27 同样没有；带上它任何平台都编不过，故不保留。
-     *   本地版对应的 Windows 段（set_lib_path + 双保险 sysinclude）见 #ifdef _WIN32。 */
+     *   本地版对应的 Windows 段（set_lib_path + 双保险 sysinclude）见 #ifdef _WIN32。
+     *
+     * ★自建 tcc（LIBTCC_DIR / BSCC_TCC_LIB）的 libtcc.h：bscc_runtime.h 的 JIT 封装
+     *   （受 BSCC_NO_JIT 控制）要它，装在 <prefix>/include，不在任何默认搜索路径里 ——
+     *   不加这一条，用非标准前缀 tcc 构建任何 .bs 都会死在
+     *   `include file 'libtcc.h' not found`（与 Windows 段的 sysinclude 是同一件事）。 */
+    {
+        char inc[1280];
+        const char *env_dir = getenv("LIBTCC_DIR");
+        if (env_dir && env_dir[0]) {
+            int n = snprintf(inc, sizeof(inc), "%s/include", env_dir);
+            if (n > 0 && (size_t)n < sizeof(inc)) tcc_add_include_path(s, inc);
+        }
+        const char *env_lib = getenv("BSCC_TCC_LIB");
+        if (env_lib && env_lib[0]) {
+            const char *slash = strrchr(env_lib, '/');
+            if (slash && (slash - env_lib) > 0) {
+                int k = (int)(slash - env_lib);
+                if ((size_t)k + 11 < sizeof(inc)) {
+                    memcpy(inc, env_lib, (size_t)k);
+                    inc[k] = 0;
+                    strncat(inc, "/../include", sizeof(inc) - strlen(inc) - 1);
+                    tcc_add_include_path(s, inc);
+                }
+            }
+        }
+    }
 #endif
 
     /* 写文件用 EXE 模式，直接执行用 MEMORY 模式 */

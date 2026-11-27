@@ -103,6 +103,11 @@ else
   ifneq ($(LIBTCC_DIR),)
     TCC_CPPFLAGS := -I$(LIBTCC_DIR)/include
     TCC_LDFLAGS  := -L$(LIBTCC_DIR)/lib
+    # 导出给 recipe：bin/bscc 是**运行时**才用 libtcc 编译生成的 C，它要自己定位
+    # 自建 tcc 的 libtcc.h（compiler.c Linux 段的 include 路径）与 libtcc.a
+    # （find_libtcc_archive）。不导出的话 `make LIBTCC_DIR=...` 只设了 make 变量，
+    # 子进程看不到 —— 症状就是 `include file 'libtcc.h' not found`。
+    export LIBTCC_DIR
   else
     TCC_INC      ?= $(shell test -f /usr/include/tcc/libtcc.h && echo /usr/include/tcc)
     TCC_CPPFLAGS := $(if $(TCC_INC),-I$(TCC_INC))
