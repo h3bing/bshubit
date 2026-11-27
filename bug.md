@@ -38002,3 +38002,29 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
 - 文档同步：README §3.4（顺手修好被 §423 插断的那句「它由 idle tick 驱动状态机，用…」）、
   DEBT D-17（现状改已落地，并删掉重复登记的一行）。
 
+
+## §425 量与画同源的最后残余：光标与折叠预排也走链尺
+
+- 病：§315 把回退链物化成「排版视图字体」接进了绘制腿（`gui_glyph_text_inner`）与盒求解
+  （`gi_measure_wrap`），但还有三处**量宽现场**仍拿单帧字面量当尺：`gui_input_cursor_x`
+  （input_line/input_multi 光标）、`gui_dti_draw`（DTI 光标）、collapse 标题预排。主字体缺字时
+  单尺回 -251，这三处的兜底是「退回可绘区左沿」——**同一帧里墨在链尺位置、光标却停在
+  左沿**，错像素且静默（§315 自己立的规矩：各用一把尺会把 FIT 盒量窄、绘制按链画，裁切错位）。
+- 先量后做（考卷 = `tests/cases/gui_fit_measure.bs` 案 3）：主字体只盖 'A'、回退档只盖 'B'，
+  输入件正文 "BB"、光标在尾。读数当堂分出两把尺：单尺 `hub_text_measure` = **-251**；链尺
+  `gui_fontset_measure` = **16**（8+8）；旧 `gui_input_cursor_x` = **7** = ib_x（可绘区左沿），
+  chk 23 红、G_BAD=1、退出码 1。金标新增三行 `-251 / 16 / 7`。
+- 做法：单点条件 `gui_chain_view_font(text, size_px)`（挂链且链标称字号 == size_px ⇒ 物化 wrap
+  字体回它，否则回 0；条件与绘制腿的链分支逐字一致）——三处现场各自换尺；`gi_measure_wrap`
+  的内联分支改为复用同一助手（一条规则不许写三处）。修后同案：cx3 = **23** = ib_x + 16，
+  G_BAD=0，退出码 0；金标第三行改判 **23**。
+- 双编译器（§411）：改了被 import 的 L4 层 ⇒ 四个 GUI 交付件全部重建，bscc/bshost 双路 md5
+  逐一相同——bsagent `502b4af79e16395cf50d53ae846f4d58`、bsclientgui
+  `c4b4ffe6ab860855922869d52adc55da`、bsagentgui `ab94c176d60dcd9a623b5c644f779a4b`、
+  gui_demo_tabs `66119b1aa8f7c9a30d59a67863d77ef5`（bin/ 已装并 md5sum 复核）。
+- 复跑：`tests/run.sh gui_` 18/18、`image_cap` 1/1；`gui_selfplay_gate` PASS（43 项 + 对照臂 rc=1）、
+  `gui_hot_reload_gate` PASS、`debt_ledger` PASS、`doc_index_sync` PASS；`bor_gate` 直跑栽在
+  本机「PE 写 %TEMP% 被拒」那条已知环境根因（§405/§410），经聚合器 `.shim/mktemp` 重定向后
+  **PASS 7/7**（含 bsagent/bsclientgui 与 bin/ 逐字节一致）。
+- 文档同步：README 第 3 行状态行的「把回退链接进换行与盒求解」改判为「已由 §315 闭环、
+  §425 补齐最后三处量宽现场」；仍未落地：`GuiSurface` 之外的离屏面与 `present`。

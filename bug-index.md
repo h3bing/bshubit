@@ -384,3 +384,4 @@
 | [§422](#§422) | （2026-11-27）「想排却零行」有了读数：gui_text 双格计数（tall/short）+ selfplay 第 43 项；否定装配层事前公式预检（误报 21 处） |
 | [§423](#§423) | （2026-11-27）gui_selfplay_gate 对照臂：--expect-fail N 负档弄红第 43 项，门自证会红（D-17 部分消账） |
 | [§424](#§424) | （2026-11-27）负档接进 gatebite：gui_selfplay_gate 加 env 旋钮 GUI_SP_EXPECT_FAIL，登记表新增 gui-selfplay-negfail（三档全落位；D-17 消账②） |
+| [§425](#§425) | （2026-11-27）量与画同源的最后残余：光标×2 与 collapse 标题预排改走链尺（`gui_chain_view_font` 单点条件），案 3 红光标 7→23；§411 四交付件双编译器重建一致 |
