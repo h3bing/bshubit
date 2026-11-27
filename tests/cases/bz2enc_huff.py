@@ -1,5 +1,7 @@
 # bzip2 encoder with corrected IBWT + variable-length Huffman
 # Fixed: IBWT now does next_arr[origPtr] first indirection (matching BS decoder)
+import os as _os
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 import bz2
 
 def rle1(b):
@@ -224,7 +226,7 @@ def enc(data):
 if __name__ == '__main__':
     failed = 0
     for fn in ["text", "rand", "rep", "tiny", "empty"]:
-        path = "/root/bshubit/tests/data/lz4/%s.raw" % fn
+        path = _ROOT + "/tests/data/lz4/%s.raw" % fn
         try:
             raw = open(path, "rb").read()
         except FileNotFoundError:

@@ -1,3 +1,5 @@
+import os as _os
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 import bz2
 
 def bits_of(data):
@@ -7,7 +9,7 @@ def bits_of(data):
             bits.append((b >> j) & 1)
     return bits
 
-raw = open("/root/bshubit/tests/data/lz4/text.raw", "rb").read()
+raw = open(_ROOT + "/tests/data/lz4/text.raw", "rb").read()
 ref = bz2.compress(raw, 9)
 mine = open("/tmp/py_huff.bz2", "rb").read()
 

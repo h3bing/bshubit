@@ -83,19 +83,32 @@ ifeq ($(OS),Windows_NT)
 else
 
   # ---------------- Linux ----------------
-  CC      := gcc
+  # 引导编译器默认用 **tcc** 自举（与仓库内嵌的 libtcc 同源，整条构建链只需
+  # tcc + python，不再依赖 build-essential）。要换回 gcc：make CC=gcc 或 export CC=gcc。
+  # ★必须用 origin 判断：make 内置变量 CC 的默认值是 `cc`，直接写 `CC ?= tcc`
+  #   永远不会生效（`?=` 只在变量「未定义」时才赋值，而 CC 早已有默认值）。
+  ifeq ($(origin CC),default)
+  CC      := tcc
+  endif
   CFLAGS  := -O2
-  # libtcc 头文件位置随发行版而异：Debian/Ubuntu 装在 /usr/include，
-  # 部分 tcc 安装放在 /usr/include/tcc。只在后者存在时才补 -I。
-  # 注意：这里只给「路径」，不含 -I 前缀； recipes 用 $(if ...) 包一层。
-  # Debian/Ubuntu 的 libtcc-dev 把 libtcc.h 直接装在 /usr/include，此时本变量
-  # 为空。若 recipes 写死 -I$(TCC_INC)，空值会退化成裸 -I，gcc 把紧跟的
-  # `-o` 当成它的参数，于是输出文件名反而被 ld 当作输入文件：
-  #   /usr/bin/ld: cannot find bin/bscc: No such file or directory
-  TCC_INC  ?= $(shell test -f /usr/include/tcc/libtcc.h && echo /usr/include/tcc)
-  TCC_LIBS := -ltcc -ldl -lm -lz -lpthread
   STACK   :=
   NEED_DLL :=
+
+  # libtcc 头/库定位。**不写死任何主机绝对路径**：
+  #   LIBTCC_DIR=<prefix>  自建 tcc 装在非标准前缀（~/.local、/opt、conda、nix）时用它，
+  #                        约定布局 include/libtcc.h、lib/libtcc.a；
+  #   否则按发行版默认位置探测（Debian/Ubuntu 的 /usr/include/tcc）。
+  # recipes 里不再写死 -I$(TCC_INC)：空值会退化成裸 -I，tcc/gcc 把紧跟的 -o
+  # 当成它的参数，输出名反被当成输入文件。
+  ifneq ($(LIBTCC_DIR),)
+    TCC_CPPFLAGS := -I$(LIBTCC_DIR)/include
+    TCC_LDFLAGS  := -L$(LIBTCC_DIR)/lib
+  else
+    TCC_INC      ?= $(shell test -f /usr/include/tcc/libtcc.h && echo /usr/include/tcc)
+    TCC_CPPFLAGS := $(if $(TCC_INC),-I$(TCC_INC))
+    TCC_LDFLAGS  :=
+  endif
+  TCC_LIBS := -ltcc -ldl -lm -lz -lpthread
 
 endif
 
@@ -106,7 +119,7 @@ COMPILER_HDR := bootcompiler/compiler.h bootcompiler/bscc_runtime.h
 
 # 版本号：与 bootcompiler/compiler.h 的 BSCC_VERSION 保持一致
 # （plans/release_readiness.md S2.3 要求「单一真相」，这里不重复解析，只镜像）
-VER := 0.5.0
+VER := 0.1.0
 
 ifeq ($(OS),Windows_NT)
   PLATFORM := windows-x64
@@ -141,7 +154,7 @@ $(BSCC): $(BSCC_EXE)
 	@copy /Y $(subst /,\,$(BSCC_EXE)) $(subst /,\,$(BSCC)) >NUL
 else
 $(BSCC): $(COMPILER_SRC) $(COMPILER_HDR)
-	$(CC) $(CFLAGS) $(if $(TCC_INC),-I$(TCC_INC)) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
+	$(CC) $(CFLAGS) $(TCC_CPPFLAGS) $(STACK) $(TCC_LDFLAGS) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
 endif
 
 # ================================================================

@@ -84,9 +84,9 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 
 | 对象 | 版本 | 真相源 |
 |---|---|---|
-| 项目 / 编译器 | **0.5.0** | `bootcompiler/compiler.h` 的 `BSCC_VERSION` |
-| 语言规范 | **0.5.0** | `bootcompiler/lang_spec.md:3` |
-| 规范精简版 | 0.5.0（同版） | `bootcompiler/lang_spec.clean.md:3` |
+| 项目 / 编译器 | **0.1.0** | `bootcompiler/compiler.h` 的 `BSCC_VERSION` |
+| 语言规范 | **0.1.0** | `bootcompiler/lang_spec.md:3` |
+| 规范精简版 | 0.1.0（同版） | `bootcompiler/lang_spec.clean.md:3` |
 | 文档修订号 | 2.0（`hub.md`，**不是产品版本**） | `hub.md:3` |
 | TCC | 0.9.27（LGPL-2.1） | `tcc/THIRD_PARTY_LICENSES.md` |
 

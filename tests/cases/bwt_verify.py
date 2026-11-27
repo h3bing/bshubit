@@ -1,10 +1,12 @@
 # Verify BWT forward transform correctness
 # Strategy: decode reference bz2 → get raw → RLE1 → BWT forward
 # Compare origPtr and last column with reference stream decoded BWT info
+import os as _os
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 import bz2
 
-raw = open("/root/bshubit/tests/data/lz4/text.raw", "rb").read()
-ref_bz2 = open("/root/bshubit/tests/data/bzip2/text.bz2", "rb").read()
+raw = open(_ROOT + "/tests/data/lz4/text.raw", "rb").read()
+ref_bz2 = open(_ROOT + "/tests/data/bzip2/text.bz2", "rb").read()
 
 # RLE1: text has no runs >=4, so output == input
 rle_out = raw

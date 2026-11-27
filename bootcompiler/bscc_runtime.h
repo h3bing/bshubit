@@ -31,6 +31,14 @@
 #include <assert.h>
 #include <math.h>
 
+#ifdef __TINYC__
+/* ★[局部补丁·非上游] 自建 libtcc 静态归档不含 __dso_handle，TCC 在 EXE 模式
+ * 链接任何引用 tcc_* 的程序（bshost 自己就是）时报
+ *   tcc: error: undefined symbol '__dso_handle'
+ * 这里补一个定义兜底；gcc 侧由 crtbegin.o 提供，故只在 __TINYC__ 下生效。 */
+void *__dso_handle = 0;
+#endif
+
 
 #ifdef _WIN32
 #include <windows.h>
