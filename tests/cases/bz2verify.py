@@ -1,5 +1,7 @@
 # Verify each subsystem of bzip2 encoding independently
 # Decode reference bz2 → get raw → re-encode → compare intermediate results
+import os as _os
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 import bz2, struct
 
 
@@ -55,8 +57,8 @@ def mtf_rle2(last, seq):
 
 
 # Load test data
-raw = open("/root/bshubit/tests/data/lz4/text.raw", "rb").read()
-ref_bz2 = open("/root/bshubit/tests/data/bzip2/text.bz2", "rb").read()
+raw = open(_ROOT + "/tests/data/lz4/text.raw", "rb").read()
+ref_bz2 = open(_ROOT + "/tests/data/bzip2/text.bz2", "rb").read()
 
 print("=" * 60)
 print("Step 1: Verify RLE1 output size")

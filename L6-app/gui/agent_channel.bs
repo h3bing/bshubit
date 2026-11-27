@@ -1,0 +1,317 @@
+# ================================================================
+# @title: AgentChannel — bsclientgui ↔ bsagent 双向管道（子进程 spawn + 行帧）
+# @layer: L6-app/gui
+# @category: gui
+# @description: 拉起 bin/bsagent 子进程、接两条 pipe（to_child / to_parent），
+#   非阻塞写/行缓冲读：写端把 UI 事件 JSON-RPC 通知逐条 flush；读端在 idle 档按
+#   '\n' 切帧，每凑齐一帧交给上层派发（ui/show 换帧、progress/log 等通知）。
+#   退出时关闭管道、waitpid 收尸、不残留僵尸。设计约束与 host_serve_stdio
+#   同源：长帧倍增、坏半帧不派发、写端 fflush 保证子进程立即拿到。
+# @related: L6-app/gui/bsagent_client.bs, L6-app/agent/rpc_frame.bs,
+#           L6-app/agent/agent_host.bs, L4-domain/system/hub_process.bs
+# @usage: ch = agent_spawn("./bin/bsagent", args...);
+#         agent_send_line(ch, "{...}\n");
+#         agent_pump(ch) → 逐帧调 on_frame(ch, line, uctx);
+#         agent_close(ch)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_cell.bs"
+
+# ----------------------------------------------------------------
+# 视图：一条子进程管道
+# ----------------------------------------------------------------
+
+const AGCH_RLEN_CAP = 1024
+view AgentChannel:
+    pid:       I32 @ 0                           # 子进程 PID；0 = 未启动 / -1 = 启动失败
+    to_c_r:    I32 @ 4                           # 父端写端 = 子进程 stdin
+    to_c_w:    I32 @ 8                           # 父写 fd
+    to_p_r:    I32 @ 12                          # 父读 fd（裸 fd，非阻塞，直接 read 不用 FILE*）
+    to_p_w:    I32 @ 16                          # 子写端（父进程关闭）
+    in_f:      Ptr @ 24                          # fdopen(to_c_w, "w") 写
+    rbuf:      Ptr @ 32                          # 行组装缓冲（倍增）
+    rcap:      I32 @ 40
+    rlen:      I32 @ 44
+    err:       I32 @ 48
+    exit_code: I32 @ 52
+
+const AGCH_SIZE = 64
+
+# ----------------------------------------------------------------
+# 工具
+# ----------------------------------------------------------------
+
+fn agch_errln(msg: Ptr) -> Void:
+    hub_fprintf(hub_stderr(), "agent_channel: %s\n" as Ptr, msg)
+
+# 在 argv 缓冲区末尾追加一个 C 字符串指针；argv_buf 是 Ptr 数组的首地址，
+# 尾部以 NULL 哨兵结尾（execvp 约定）。argc 已加入口数（不含 argv[0]）。
+fn agch_argv_append(argv_buf: Ptr, slot: I32, s: Ptr) -> I32:
+    when argv_buf == 0 || s == 0:
+        return -1
+    let cell: Ptr = ptr_add(argv_buf, (slot * 8) as I32)
+    *(cell as *Ptr) = s
+    return slot + 1
+
+# ----------------------------------------------------------------
+# spawn：fork + pipe × 2 + dup2 + execvp
+#
+# 四条 fd 方向（这一段是唯一会写错的地方，写反一条子进程就卡死）：
+#   pipe(c) = [to_c_r, to_c_w]：父写 to_c_w → 子读 to_c_r，dup 到子 stdin(0)
+#   pipe(p) = [to_p_r, to_p_w]：子写 to_p_w → 父读 to_p_r，dup 到子 stdout(1)
+#   父进程在子进程起来后：close 两条读端/写端中**给孩子的那两个**（to_c_r / to_p_w），
+#     只保留 to_c_w（写）与 to_p_r（读）；不 close 这两个，EOF 永远不到。
+#   子进程 dup2 之后 close 全部四个原始 fd，只留 stdin/stdout/stderr。
+# ----------------------------------------------------------------
+
+fn agent_spawn(exe: Ptr, args_tail: Ptr, n_tail: I32) -> Ptr:
+    when exe == 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1, AGCH_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let v: AgentChannel
+    v.pid = -1
+    v.to_c_r = -1
+    v.to_c_w = -1
+    v.to_p_r = -1
+    v.to_p_w = -1
+    v.in_f = 0 as Ptr
+    v.rbuf = ptr_calloc(AGCH_RLEN_CAP as U64, 1)
+    v.rcap = AGCH_RLEN_CAP
+    v.rlen = 0
+    v.err = 0
+    v.exit_code = -1
+    when v.rbuf == 0:
+        ptr_free(p)
+        return 0 as Ptr
+    *(p as *AgentChannel) = v
+
+    # 两条 pipe
+    let cfd: Ptr = ptr_calloc(8 as U64, 1)
+    let pfd: Ptr = ptr_calloc(8 as U64, 1)
+    when cfd == 0 || pfd == 0:
+        agch_errln("分配 pipe fds 失败" as Ptr)
+        v.err = 1
+        *(p as *AgentChannel) = v
+        ptr_free(cfd); ptr_free(pfd)
+        return p
+    when hub_sys_pipe(cfd) != 0:
+        agch_errln("pipe(to_child) 创建失败" as Ptr)
+        v.err = 1
+        *(p as *AgentChannel) = v
+        ptr_free(cfd); ptr_free(pfd)
+        return p
+    when hub_sys_pipe(pfd) != 0:
+        agch_errln("pipe(to_parent) 创建失败" as Ptr)
+        v.err = 1
+        *(p as *AgentChannel) = v
+        hub_close_fd(*(cfd as *I32)); hub_close_fd(*(ptr_add(cfd, 4) as *I32))
+        ptr_free(cfd); ptr_free(pfd)
+        return p
+    v.to_c_r = *(cfd as *I32)
+    v.to_c_w = *(ptr_add(cfd, 4) as *I32)
+    v.to_p_r = *(pfd as *I32)
+    v.to_p_w = *(ptr_add(pfd, 4) as *I32)
+    ptr_free(cfd); ptr_free(pfd)
+
+    # 组装 argv：argv[0]=exe, argv[1..n_tail]=args_tail, argv[n_tail+1]=NULL
+    let max_args: I32 = n_tail + 2
+    let argv_buf: Ptr = ptr_calloc((max_args * 8) as U64, 1)
+    when argv_buf == 0:
+        agch_errln("argv 分配失败" as Ptr)
+        v.err = 1
+        *(p as *AgentChannel) = v
+        return p
+    let slot: I32 = 0
+    slot = agch_argv_append(argv_buf, slot, exe)
+    let k: I32 = 0
+    loop:
+        when k >= n_tail:
+            break
+        let argp: Ptr = ptr_add(args_tail, (k * 8) as I32)
+        slot = agch_argv_append(argv_buf, slot, *(argp as *Ptr))
+        k = k + 1
+    *(ptr_add(argv_buf, (slot * 8) as I32) as *Ptr) = 0 as Ptr   # NULL 哨兵
+
+    let pid: I32 = hub_fork()
+    when pid < 0:
+        agch_errln("fork 失败" as Ptr)
+        v.err = 1
+        *(p as *AgentChannel) = v
+        ptr_free(argv_buf)
+        return p
+    when pid == 0:
+        # ---- 子进程：重定向 stdin/stdout，关不需要的 fd，exec ----
+        hub_dup2(v.to_c_r, 0)
+        hub_dup2(v.to_p_w, 1)
+        hub_close_fd(v.to_c_r)
+        hub_close_fd(v.to_c_w)
+        hub_close_fd(v.to_p_r)
+        hub_close_fd(v.to_p_w)
+        hub_execvp(exe, argv_buf)
+        # execvp 只在失败时返回
+        hub_fprintf(hub_stderr(), "agent_channel: exec %s 失败\n" as Ptr, exe)
+        hub_exit(127)
+        return p   # 不可达
+    # ---- 父进程：关孩子用的那两端，读端置非阻塞直 read，写端 fdopen ----
+    ptr_free(argv_buf)
+    v.pid = pid
+    hub_close_fd(v.to_c_r); v.to_c_r = -1
+    hub_close_fd(v.to_p_w); v.to_p_w = -1
+    # 读端置非阻塞 + 直接 read 逐字节拼装（绕开 FILE* 用户态缓冲与 poll 的冲突）
+    hub_fd_set_nonblock(v.to_p_r, 1)
+    v.in_f  = hub_fdopen(v.to_c_w, "w" as Ptr)
+    when v.in_f == 0:
+        agch_errln("fdopen 写管道失败" as Ptr)
+        v.err = 1
+    *(p as *AgentChannel) = v
+    return p
+
+# ----------------------------------------------------------------
+# 发一行：写到子进程 stdin 并 flush（保证它立刻 poll 得到）。
+# 自动补 '\n'（调用方带不带换行都可以，RPC 帧以换行分帧）。
+# ----------------------------------------------------------------
+
+fn agent_send_line(ch: Ptr, line: Ptr) -> I32:
+    when ch == 0 || line == 0:
+        return -1
+    let v: AgentChannel = *(ch as *AgentChannel)
+    when v.err != 0 || v.in_f == 0:
+        return -1
+    hub_fprintf(v.in_f, "%s" as Ptr, line)
+    let L: I32 = hub_strlen(line)
+    when L == 0 || ptr_read_u8(ptr_add(line, L - 1)) != 10:
+        hub_fprintf(v.in_f, "\n" as Ptr)
+    hub_fflush(v.in_f)
+    return 0
+
+# ----------------------------------------------------------------
+# 泵：非阻塞读所有可用字节到 rbuf，按 '\n' 切帧，每帧回调 on_frame。
+# 回读到的完整帧数（= 派发回调的次数）；管道断了置 v.err。
+# 半行留在 rbuf 里等下次继续；EOF（子进程退出）不立即判死——
+# 让读端把最后一行（不带 '\n' 的尾帧）也派出去，再关。
+# ----------------------------------------------------------------
+
+fn agent_pump(ch: Ptr, on_frame: fn(Ptr, Ptr, Ptr) -> Void, uctx: Ptr) -> I32:
+    when ch == 0:
+        return 0
+    let v: AgentChannel = *(ch as *AgentChannel)
+    when v.err != 0 || v.to_p_r < 0:
+        return 0
+    let frames: I32 = 0
+    let one_byte: Ptr = ptr_calloc(2 as U64, 1)
+    when one_byte == 0:
+        return 0
+    loop:
+        when hub_pipe_ready(v.to_p_r) == 0:
+            break
+        let n: I32 = hub_fd_read(v.to_p_r, one_byte, 1)
+        when n <= 0:
+            break
+        let c: I32 = ptr_read_u8(one_byte) as I32
+        when c == 10:
+            when v.rlen > 0 && ptr_read_u8(ptr_add(v.rbuf, v.rlen - 1)) == 13:
+                ptr_write_u8(ptr_add(v.rbuf, v.rlen - 1), 0 as U8)
+            else:
+                ptr_write_u8(ptr_add(v.rbuf, v.rlen), 0 as U8)
+            when on_frame != 0:
+                on_frame(ch, v.rbuf, uctx)
+            frames = frames + 1
+            v.rlen = 0
+            continue
+        when v.rlen + 2 > v.rcap:
+            let big: I32 = v.rcap * 2
+            let nb: Ptr = ptr_calloc(big as U64, 1)
+            when nb == 0:
+                break
+            hub_memcpy(nb, v.rbuf, v.rlen as U64)
+            ptr_free(v.rbuf)
+            v.rbuf = nb
+            v.rcap = big
+        ptr_write_u8(ptr_add(v.rbuf, v.rlen), c as U8)
+        v.rlen = v.rlen + 1
+    ptr_free(one_byte)
+    *(ch as *AgentChannel) = v
+    return frames
+
+# 非破坏地检查子进程是否退出（WNOHANG）；退出了关管道、归一退出码。
+fn agent_check_dead(ch: Ptr) -> I32:
+    when ch == 0:
+        return 1
+    let v: AgentChannel = *(ch as *AgentChannel)
+    when v.pid <= 0:
+        v.err = 1
+        *(ch as *AgentChannel) = v
+        return 1
+    when v.err != 0:
+        return 1
+    let st_cell: Ptr = cell_new_i32(0)
+    let r: I32 = hub_waitpid(v.pid, st_cell, 1)   # WNOHANG = 1
+    let st: I32 = cell_get_i32(st_cell)
+    cell_free(st_cell)
+    when r == 0:
+        return 0
+    # 子进程已退出：归一退出码（POSIX wait status 低 7 位是信号，高位是退出码）
+    when r > 0:
+        let code: I32 = st >> 8
+        when (st & 127) != 0:
+            code = 128 + (st & 127)
+        v.exit_code = code
+    # flush 最后半行（如果有）—— 让最后一帧 ui/show 不丢
+    when v.rlen > 0 && v.to_p_r >= 0:
+        ptr_write_u8(ptr_add(v.rbuf, v.rlen), 0 as U8)
+        # 这半帧不派发——on_frame 调用方已不在；置 err 后由 agent_close 统一处理
+    v.err = 1
+    *(ch as *AgentChannel) = v
+    return 1
+
+# 管道 PID 读口（诊断/提示用）
+fn agent_pid(ch: Ptr) -> I32:
+    when ch == 0:
+        return -1
+    return (*(ch as *AgentChannel)).pid
+
+fn agent_exit_code(ch: Ptr) -> I32:
+    when ch == 0:
+        return -1
+    return (*(ch as *AgentChannel)).exit_code
+
+# ----------------------------------------------------------------
+# 关闭：发 SIGTERM 给子进程（如果还在）、等 1 秒、关 FILE*、放缓冲
+# 允许重复调用（第二次是空操作）。
+# ----------------------------------------------------------------
+
+fn agent_close(ch: Ptr) -> Void:
+    when ch == 0:
+        return
+    let v: AgentChannel = *(ch as *AgentChannel)
+    when v.pid > 0 && v.err == 0:
+        # 先发 SIGTERM，等一会；再不行靠下面的 close 把 SIGPIPE 递上去，
+        # 但 waitpid 仍能收尸。Windows 下 hub_kill 回 -1，跳过即可。
+        hub_kill(v.pid, 15)
+        let waited: I32 = 0
+        loop:
+            when waited >= 50:
+                break
+            when agent_check_dead(ch) != 0:
+                break
+            hub_sleep_ms(20)
+            waited = waited + 1
+        when v.err == 0:
+            hub_kill(v.pid, 9)
+            agent_check_dead(ch)
+            v = *(ch as *AgentChannel)
+    when v.in_f != 0:
+        hub_fclose(v.in_f); v.in_f = 0 as Ptr
+    when v.to_p_r >= 0:
+        hub_close_fd(v.to_p_r); v.to_p_r = -1
+    when v.rbuf != 0:
+        ptr_free(v.rbuf); v.rbuf = 0 as Ptr
+    *(ch as *AgentChannel) = v
+    return

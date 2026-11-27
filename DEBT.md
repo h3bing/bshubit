@@ -91,14 +91,14 @@
 - 登记: 2026-11-16
 - 严重度: P2
 - 现状: **已消（2026-11-19）**。三道已各自以 `--full`（无分片、整道一轮全语料）完整跑完且全绿：`codegen_cross` 728/728（约 17 分钟，§337 CODEGENSLOW 修复后）、`bshost_cross` 728 check + 242 运行（约 35 分钟，首跑抓获 ml_dense_sparse 真段错误，见 bug.md §338）、`compile_pipe_cross` 728/728（约 15 分钟）。
-- 记录: 实测读数已录入 `tests/all_gates.sh` 头部表与三道内部注释；上限按「3 × 实测最大值」推导（3600 秒，取 bx_full 35 分钟向上取整的裕度）。首次 --full 即证明其价值：抓到了 CROSS_SHARD 小分片永远遇不到的运行段 SIGSEGV。
+- 记录: 实测读数已录入 `tests/all_gates.sh` 头部表与三道内部注释；上限按「3 × 实测最大值」推导，现表为 **3060 / 6300 / 2700 秒**（codegen / bshost / pipe；旧写「3600 秒」是单次取整，与现行表不符，2026-11-26 同步）。首次 --full 即证明其价值：抓到了 CROSS_SHARD 小分片永远遇不到的运行段 SIGSEGV。
 - 消账: 复核命令 `bash tests/all_gates.sh --full`；读数已录入 `tests/all_gates.sh` 头部表。本条已清。
 
-## D-06 `bug.md` 单文件 2.0 MB / 21,828 行，新读者无法使用
+## D-06 `bug.md` 单文件 3.6 MB / 37,423 行，新读者无法使用（数字 2026-11-26 现算）
 
 - 登记: 2026-11-16
 - 严重度: P2
-- 现状: `bug.md` / `README.md` 的字节·行数·节数**一律现算**（`wc -c`/`wc -l`/`grep -c '^## §' bug.md`）—— 写死读数本身就在腐烂（本轮 §385 后 §号条目 184 节，索引 157 个唯一节号，见 `bug-index.md`）。内容质量不低，但**单文件 2 MB 的缺陷账本**既无法被新读者通读，也无法被 diff 审阅。信息密度高 ≠ 可读。
+- 现状: `bug.md` / `README.md` 的字节·行数·节数**一律现算**（`wc -c`/`wc -l`/`grep -c '^## §' bug.md`）—— 写死读数本身就在腐烂（2026-11-26 实测 `wc -c -l bug.md` = **3,647,192 字节 / 37,423 行**、`grep -c '^## §' bug.md` = **359** 个条目 / **212** 个唯一节号，`bug-index.md` 也是 212 个唯一节号；旧写「2.0 MB / 21,828 行 / 184 节 / 157 个唯一节号」是当时的读数，留作历史）。内容质量不低，但**单文件 2 MB 的缺陷账本**既无法被新读者通读，也无法被 diff 审阅。信息密度高 ≠ 可读。
 - 消账: 已有 `bug-index.md`（生成器 `tests/tools/bug_index_hyphen_gen.py`，由 `tests/doc_index_sync.sh` 判它与 `bug.md` 的 `^## §` 集合逐条一致；§385 前该索引无生成器且停在 §300，门禁必然真红，现已闭合）。**本条要等 `bug.md` 真正按主题或按季度拆成多文件 + 一个索引**才算消账；索引只是让「现在能用」，不是拆分本身。
 
 ## D-07 33 个跳过件长期无主
@@ -119,12 +119,14 @@
 
 ---
 
-## D-08 L4–L6 有 329 个「全仓零引用」的顶层函数，尚未分类处置
+## D-08 L4–L6 有 335 个「全仓零引用」的顶层函数，尚未分类处置
 
 - 登记: 2026-11-23
 - 严重度: P2
-- 现状: `tests/tools/l46_idle.py` 首量：L4–L6（含 `core.bs`）定义 4127 个顶层函数，
-  **零引用 329 个（8.0%）**。本轮只建了台账与基线（`tests/tools/l46_idle.baseline`，
+- 现状: `tests/tools/l46_idle.py` 首量：定义 4127 个、零引用 329 个（8.0%）；
+  2026-11-26 复跑 `python3 tests/tools/l46_idle.py --report` 现读 **定义 4433 个、
+  零引用 335 个、基线 335 个、新增 0**（标题数字随现数走，首量留在这一行当历史）。
+  本轮只建了台账与基线（`tests/tools/l46_idle.baseline`，
   基线外新增即红），**没有逐条判定它们该接线、该删、还是该保留** —— 与 l123 那
   17 个模块同一形状：数字有了，处置没有（§152：读数不是结论）。
 - 消账: 按 `bash tests/l46_consumers.sh --report` 的输出逐类处置（接线 / 删除 /
@@ -163,16 +165,16 @@
   并在该门头部注释写明实测来源与「scan/sema 提速后这个数应跟着降 —— 上限是实测的推论，不是常量」。
   判据：`bash tests/gatebite_gate.sh` 在 1500 秒内 `RESULT: PASS`（28/28 落位）。
 
-## D-10 `sema_cross` 1470 秒跑不完 778 份 —— 病因在 `bscc --check` 的超线性（bug.md §401）
+## D-10 `sema_cross` 1470 秒跑不完 778 份 —— 病因在 `bscc --check` 的超线性（bug.md §401）—— **已消 2026-11-23**
 
 - 登记: 2026-11-22
-- 严重度: P1
-  （★2026-11-23：定级理由原先写在 `严重度:` 后面成 `P1（…）`，而 `debt_ledger.sh` 的判据要求该字段**恰为** `P0|P1|P2|P3` ⇒ 账本红。理由改记在这里，字段只留级别。）
-- 现状: 1470s 上限里只跑到 400/778；单片插桩量出 **73 份 231.8s**（`bscc` 193.5s /
+- 严重度: P3
+  （★2026-11-23：定级理由原先写在 `严重度:` 后面成 `P1（…）`，而 `debt_ledger.sh` 的判据要求该字段**恰为** `P0|P1|P2|P3` ⇒ 账本红。理由改记在这里，字段只留级别。★2026-11-26 改为 P3 是因为本条已消，按「怎么消一条欠账」的口径降级；历史原因留在这里。）
+- 现状: **已消（2026-11-23）**。证据：D-12 的收口读数 `bash tests/sema_cross.sh` **files=788 pass=788 fail=0 / 707s**（`.temp/sema3.out`），已在 1470s 上限内整轮跑完；该门现为 `tests/all_gates.sh` 默认集的一道，2026-11-26 复核 GATES 清单仍含 `sema_cross.sh:语义交叉:1470`。以下是**旧读数，留档**：1470s 上限里只跑到 400/778；单片插桩量出 **73 份 231.8s**（`bscc` 193.5s /
   `bsema` 38.4s），**长尾**：`agent_ui_event.bs` 42.7s / `agent_loop_min.bs` 21.3s /
   `gui_frame.bs` 19.1s … 而纯循环 778 项只要 52ms ⇒ 慢的是 `bscc --check`。
   依赖单独看都「不慢」，合起来 ≈2 倍 —— 热点函数**未定位**（本机无 `gprof`/`perf`）。
-- 消账: ① 先给 `semantic_check` 加**每函数耗时自报**（`PROGRESS` 已有先例），
+- 消账: 已完成（见上）；原方案留档：① 先给 `semantic_check` 加**每函数耗时自报**（`PROGRESS` 已有先例），
   把热点从「猜」变成「读数」；② 定位后修掉超线性（`bscc` 是本仓 C 引导器，
   改它要重跑定点，代价高）；③ 修好之前**不要**用「并行分片」绕过 ——
   `CROSS_SHARD` 已有分片机制，缺的是并行调度，但那是把「跑不完」换成
@@ -207,7 +209,8 @@
 ## D-12 BS 侧语义器漏报**实参类型不匹配**与 **`&T` 非法** ⇒ 与 `bscc` 同构破（bug.md §406）—— **已消账 2026-11-23（bug.md §406）**
 
 - 登记: 2026-11-23
-- 严重度: P1
+- 严重度: P3
+  （原 P1，2026-11-26 按「已消即降 P3」的账本口径同步；理由另起一行，字段本身只留级别）
 - 现状: **已消**。`sema_cross` 本轮第一次跑完 788 份（此前 1470s 只到 300/782，见 D-10），
   实测 **pass=784 fail=4**，4 条同一个方向：`bscc` 报 E1002、`bsema` 回 0。
   ★根因**不是**「BS 侧没有检查」：通用实参比对是有的，缺的是**入口条件** ——
@@ -230,7 +233,12 @@
 
 - 登记: 2026-11-23
 - 严重度: P2
-- 现状: **未消**。`bshost_cross` 运行段跑到 `tests/cases/memory_store.bs`（150/254）
+- 现状: **部分（2026-11-26）**：组级杀已实现 —— `tests/lib/cross_timeouts.sh` 的
+  `cross_pg_timeout()` 用 `setsid` 起独立进程组、超时后对整组 TERM→KILL、退出码归一成
+  124；三道差分门（`bshost_cross` / `codegen_cross` / `compile_pipe_cross`）的所有
+  `timeout` 调用已换成它。合成夹具 `cross_pg_timeout 2 sh -c 'sleep 31 & wait'` 实测
+  **rc=124 / 2 秒收尾、孙进程无残留**（旧 `timeout` 只杀 sh、sleep 31 仍在）。
+  以下旧读数留档，整门 254 案尚未复跑，故本条**未消**：`bshost_cross` 运行段跑到 `tests/cases/memory_store.bs`（150/254）
   **20 分钟无推进**：`CASE_TIMEOUT=240`（单侧）× 2 = 480s 上限早已超过，
   而 `ps` 里 `bshost` 进程在**反复更换**（说明它在循环编译）⇒ **天花板杀不动这条链**。
   `bshost --run` 会 fork 出编译/运行**孙进程**（`.temp/bscc_run_*.exe` 实测在跑），
@@ -239,61 +247,72 @@
   **越界写不再让进程死** ⇒ 原本会崩的案现在可能**活着跑进死循环**。
   ⇒ ① 降低了「崩」这种显式失败，同时提高了「挂」这种隐性失败的概率。
 - 消账: 判据 = `bshost_cross` 运行段**跑完 254 案**且每条超时案都**真的停下来**
-  （读「该案耗时 ≤ 预算」而不是「常量写的是多少」）。
+  （读「该案耗时 ≤ 预算」而不是「常量写的是多少」）；复核命令
+  `bash tests/bshost_cross.sh`（完整跑需 `--full`，见 `tests/all_gates.sh --full`）。
   修法方向：**进程组级杀**（`setsid` + 杀组，或 Windows `taskkill /T`），
   或让被测案自己在预算内退出。★**不许**用「把 `CASE_TIMEOUT` 调大」交差（§298）——
   那只会让挂死更晚被看见；也**不许**把 `memory_store` 从语料里排掉（§297）。
 
 
-## D-14 `bs_agent.bs` 的 CKB 索引容量与真实仓库规模不匹配
+## D-14 `bs_agent.bs` 的 CKB 索引容量与真实仓库规模不匹配 —— **已消 2026-11-26**
 
 - 登记: 2026-11-22
-- 严重度: P2
-- 现状: `L6-app/agent/bs_agent.bs:219` 建索引时 `ckb_index_new(4096)`，而宿主扫的是
+- 严重度: P3
+  （原 P2，2026-11-26 已消后降级；理由另起一行，字段本身只留级别）
+- 现状: **已消（2026-11-26）**。`bs_agent.bs` 现用 `ckb_index_new(65536)`；判线落在
+  `tests/cases/ckb_index.bs` 的 `t7.repo_units`（现读 **15699** 单元）与
+  `t7.repo_gt4096`，金标 `tests/expected/ckb_index.out` 同步。`bash tests/run.sh ckb_index`
+  与 `bash tests/run.sh ckb_tools` 均 **PASS=1 FAIL=0**。以下为旧读数，留档：
+  `L6-app/agent/bs_agent.bs:219` 建索引时 `ckb_index_new(4096)`，而宿主扫的是
   全仓（`AG_CKB_SCAN`）。真实仓库约 1.5 万单元 ⇒ `count >= cap` 后**静默停在 4096**
   （bug.md §392 实测：全仓 31723 单元，真实树 15183）。扫描序靠前的是 `L1-base`…，
   于是模型查 L5/L6 的 API 会落空 —— **不是报错，是查不到**。
-- 消账: 把 `cap` 改成按真实规模给（或直接 `ckb_index_new(65536)`），然后
-  ① `run.sh =ckb_index` / `=ckb_tools` 复跑；② 在 `ckb_index` 金标里加一条
-  「宿主真实扫描的单元数 > 4096」的判线，让容量回退时会红。
+- 消账: 已完成：把 `cap` 改成按真实规模给（`ckb_index_new(65536)`），然后
+  ① `bash tests/run.sh ckb_index` / `bash tests/run.sh ckb_tools` 复跑（2026-11-26 双 PASS）；
+  ② 在 `ckb_index` 金标里加了 `t7.repo_units`（实测 15699）与 `t7.repo_gt4096` 判线，
+  容量回退到 4096 时读数和断言一起红。
 
 
-## D-15 本机跑不了 `subtitle_aref_gate`：外部独立裁判依赖 `pysrt` / `webvtt-py`，而本机 **pip 出网超时**
+## D-15 本机跑不了 `subtitle_aref_gate`：外部独立裁判依赖 `pysrt` / `webvtt-py`，而本机 **pip 出网超时** —— **已消 2026-11-26**
 
 - 登记: 2026-11-23
 - 严重度: P3
-- 现状: 未消
-- 消账: 在**有网**的机器上装依赖（见下）后本门转绿；本机 `all_gates.sh`
-  的汇总里它就是那「1 道红」，且已写明成因 —— 不算「静默红」
-- 现状：all_gates 32 道里**唯一**的红门就是它（2026-11-23 合并收口实测
-  **31 PASS + 1 FAIL**）。它判的是 `.srt` / `.vtt` / ASS 归一化与字幕块解析，
+- 现状: **已消（2026-11-26）**。判据与金标一字未改：门改为优先选**装了 pysrt/webvtt-py 的系统
+  python**（`SUB_REF_PY` 仍可覆盖），`tests/tools/ref_subtitle.py` 用 `sys.executable`
+  当裁判而不是写死的 `/tmp/vv/bin/python3`。`bash tests/subtitle_aref_gate.sh` 实跑
+  **PASS / RESULT: PASS**（15 夹具逐行对表）；现门禁集 **33 道**，这一道不再默认红。
+- 消账: 已完成：`bash tests/subtitle_aref_gate.sh` 绿即销；复核命令同上，可用
+  `SUB_REF_PY=/usr/bin/python3` 显式指定裁判。★全程没有改判据、没有删金标 ——
+  那正是「恒红的门等于没有门」的反面（把门改到不再检查），此条与 §107 同族。
+- 历史读数（留档）：2026-11-23 合并收口时 all_gates 32 道里**唯一**的红门就是它
+  （**31 PASS + 1 FAIL**）。它判的是 `.srt` / `.vtt` / ASS 归一化与字幕块解析，
   金标 `tests/expected/subtitle_aref.out` 共 7 行、由第三方库复核。
-- 成因（**不是实现问题**）：门内 `ref_subtitle.py` 用 `PY = $SUB_REF_PY`（默认
-  `/tmp/vv/bin/python3`）起子进程做复核，需要 `pysrt` 与 `webvtt`。本机装不上：
+- 成因（**不是实现问题**）：旧门内 `ref_subtitle.py` 用 `PY = $SUB_REF_PY`（默认
+  `/tmp/vv/bin/python3`）起子进程做复核，需要 `pysrt` 与 `webvtt`。当时本机装不上：
   用仓库自带解释器建 venv 后 `pip install pysrt webvtt-py` **10 分钟超时无果**
   （出网不可用）⇒ 子进程 `ModuleNotFoundError: No module named 'pysrt'`，
-  该异常被门 `2>&1` 并入实际输出 ⇒ `RESULT: FAIL`。
+  该异常被门 `2>&1` 并入实际输出 ⇒ `RESULT: FAIL`。系统 python 后来已装齐两包，
+  但写死的 venv 路径让「裁判在别的解释器里装好了」也照样 FileNotFoundError。
 - 负面对照（说明判据本身没坏）：同一份金标 7 行 `OK` 全在，
   `srt.ok n=2` / `srt.overlap-split n=3` / `srt.strip-cue n=3` 三条主口径逐条比对通过；
   红的只是**外部复核那一段**。
-- 修法：在**有网**的机器上 `python -m venv /tmp/vv && /tmp/vv/bin/pip install pysrt webvtt-py`
-  后本门即绿；本机可用 `SUB_REF_PY=<装了依赖的解释器>` 覆盖。
-  ★不要为了让它变绿去改判据或删金标 —— 那正是「恒红的门等于没有门」的反面：
-  **把门改到不再检查**。此条与 §107（本机缺 Ruby/Valgrind/cJSON 同源）同族。
 
-## D-16 GUI 外观剩「阴影/层次」一格：`GuiStyle` 没有投影槽位，硬上就是自绘回潮
+## D-16 GUI 外观「阴影/层次」一格：已用主题级投影消账（历史标题保留）
 
 - 登记: 2026-11-23
 - 严重度: P3
-- 现状: 未消
-- 消账: 先定口径再动结构 —— 若要卡片投影，给 `GuiStyle` 加阴影字段（偏移/模糊/色）
-  并**重建全部 .bs 交付件**（`bin/bshost_only_rebuild.sh` 逐件对表），
-  或在 `gui_face_paint` 增「下沉一层」的派生绘制腿；两条都比「每个控件各画一遍」诚实
+- 现状: **已消**（当前口径：主题级一格 + 唯一绘制腿 + 像素金标）
+- 消账: 走的是第二条路但不碰 `GuiStyle` —— 阴影作为 `GuiTheme.shadow`（主题文档顶层
+  整数 0..8，占 `GuiTheme` 原来的 `reserved` 空格），`gui_face_paint` 一处画两圈错位
+  圆角矩形；`GuiStyle` 44 字节、帧 `s` 词表、现存三篇主题与像素金标一字未动。
+  `webadmin.json` 用 `shadow:3` 落现代 Web 后台的卡片抬升感；`gui_theme_shadow`
+  门禁用盒外一点的实测 RGB 证伪（有档必暗、无档必纯白），不是目视判定
 - 现状：§416 把外观基线切到 `resource/themes/modern.json`（8/10/14 三档圆角、
   浅边 `#E4E8EE`、accent `#2E6BFF`），页面底色也从字面量收回主题基线 bg；
   ** hover/disabled 不算缺口**（`gui_state_tint` 一条统一规则覆盖）。
-  剩下的一格是「卡片浮起」的投影：`GuiStyle` 44 字节视图里**没有**阴影字段。
-- 为什么不当场做掉：阴影要同时回答三件事 —— ① 结构格（扩视图 = 每件交付件重建 +
+  当时剩下的一格是「卡片浮起」的投影：`GuiStyle` 44 字节视图里**没有**阴影字段；
+  现改由 `GuiTheme.shadow` 承载，样式视图仍无阴影格（这是刻意选择，不是遗漏）。
+- 当时为什么没立刻做（历史理由，三件事现已逐条回答）：阴影要同时回答三件事 —— ① 结构格（扩视图 = 每件交付件重建 +
   §117 的 `bor_gate` 对表）；② 绘制口径（一份几何多处上色，还是每控件一份？
   后者正是「一条规则写三处」）；③ 裁判（出图目视不算读数，得有金标）。
   三件都没答就动手，大概率产出「看起来有阴影、读数上无法证伪」的一格。
@@ -335,7 +354,19 @@
   ★同族校验：`tests/cases/gui_frame_tree.bs` 已有 8 个坏帧用例，先看它们
   是否覆盖了「括号不平衡」这一格；没有就先补用例再改码。
 
-## D-19 「文本件最小可绘高」是个没人守的魔数：`line_px + pad_v = 34`
+## D-19 「文本件最小可绘高」是个没人守的魔数：阈值随主题参数走（34/40/44 三易）
+
+- 登记: 2026-11-25
+- 严重度: P3
+- 现状: 未消（§417②、§418 二、§421 按钮三处）
+- 现象: 文本件盒高 < `pad_v×2 + line_px` 时**静默无字**——`gui_text_layout` 排不
+  出行就返回零行，不报错。§417② 是基线样式常量 34；§418 换主题后阈值走；
+  §421 合并带入 webadmin.json（font 16 / line 24 / button pad [18,10]）后阈值
+  变成 **44**，而三个按钮仍是 basis 40 ⇒ 排版零行。读数特征：sp_ink 数到的
+  「盒内异色像素」恰是圆角外露底色量级（48），不是字。
+- 消账: ①布局期对文本件给出「最小可绘高」断言/读数（`lay_spec_basis` 若小于
+  `pad_v×2 + line_px` 则印显式告警）；②把 `line_px`/`pad_v` 的来源接到 `GuiStyle`
+  读取处，让阈值随主题自动算出、可被探针读到。★不要只做 ①——告警会被刷屏盖住。
 
 - 登记: 2026-11-25
 - 严重度: P3
@@ -375,3 +406,33 @@
 - 消账: 给名字量具加一条腿（扩 `tests/name_uniq.sh` 或新闸）：把 winapi 头导出的
   宏/typedef 收成一张表，扫 `.bs` 顶层 `fn`/`let`/`const` 名，撞名即**指名**报出，
   而不是等 tcc 在别的行报错。★口径写清「Windows 后端特有」，别写成全平台避让。
+
+## D-22 `tests/tools/inject_*.py` 写盘无 `newline=''`：Windows 下换行被翻双倍
+
+- 登记: 2026-11-27
+- 严重度: P3
+- 现状: 未消（潜伏：inject_base_sync 当前 PASS，未触发）
+- 现象: `open(p,'w')` 默认 newline=None ⇒ Windows 文本模式把 body 里的 `
+`
+  写成 `
+`。同族已真炸两处并修复：`ref_subtitle.py` 夹具写入与 stdout
+  （bug.md §421）。inject_* 写的是注入用 .bs 源码，一旦某门开始做行尾敏感对照
+  就会假红或悄悄改变被注入文本。
+- 消账: 与 §421 的两处同样加 `newline=''`（写）/`reconfigure(newline='
+')`（stdout）；
+  顺手在 inject_* 的写盘点留一行注释指向 §421，防第四处再犯。
+
+## D-23 本机裸名 `bash` = WSL 转发器：人工/分离复跑的门禁读数不作数
+
+- 登记: 2026-11-27
+- 严重度: P3
+- 现状: 未消（§402 的工具侧已防住 subprocess，人工侧无防线）
+- 现象: PowerShell/cmd 的 PATH 里 `bash` 解析到 `C:\Windows\System32ash.exe`
+  （WSL 转发器）⇒ env 只剩 14 个变量、PATH 成 `/mnt/...`，凡经它的门禁必红
+  （bscc_ident / agent_llm_wired_stdio / inject_base_sync 三道基线一起假红，
+  读起来像「树被注入污染」，实际是没进树）。`inject_gate_bite.py` §402 已用
+  「从 Windows 形态 PATH 找 bash.exe 并排除 WSL」绕开，但那只是工具内部。
+- 消账: ①CI/说明里写明「本机跑门一律经 tests/all_gates.sh（它自己兜 TEMP/PATH）」；
+  ②给 Start-Process/计划任务类调用一个统一入口脚本（export TEMP/TMP + 绝对路径
+  Git Bash），别再让调用方各自拼环境；③gatebite 这类长门若要分离跑，用
+  `nohup ... &`（继承当次 Git Bash 环境），不用 PowerShell 起进程。

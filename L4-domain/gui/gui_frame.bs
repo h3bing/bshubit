@@ -187,6 +187,76 @@ fn a2ui_style_known(name: Ptr) -> I32:
 #      `kinds` 是可选段，没写就是「这件用基线」，与写错的 kind 名（装载时就拒）分得很开；
 #   ⑶ 没有主题、节点也没写 `s` → 一行不写（回 0）：与从前完全一致，帧可以不依赖主题先解析
 #      （门禁 `gui_frame_tree` 就是在没有主题的进程里跑帧的）。
+# 基线样式缓存（G55）：`sh == 0` 时 a2ui_style 的产物只由 (主题代际, 主题指针, kind) 决定。
+# 实测 20 件 200 帧，gui_theme_kind_style 那两趟 IR 遍历占 build 的 ~83%（438ms→75ms）。
+# 缓存只省这段 IR 遍历：GuiStyle 仍每节点独立 calloc + WIDGET_STYLE_OWNED，所有权口径不变，
+# 写错 `s` 的节点不进缓存（仍走原路），主题一换代际即失效。失败路径不写缓存、不改出参。
+# 键不能用 `kind` 指针：它指向每帧 IR arena，帧间地址必变（实测 4000 次全 miss）。
+# 键 = 主题代际 + 主题指针 + kind **原串逐字节**（不是哈希：碰撞会拿错基线、画错像素）。
+# 在册最长 kind 名 11 字节，留 16 字节槽（含结尾 NUL）；更长的名字不进缓存，走原路。
+view A2uiStyleCacheEntry:
+    gen:   U32 @ 0
+    klen:  U32 @ 4                                # 含结尾 NUL 的字节数，0 = 空槽
+    theme: Ptr @ 8
+    style: GuiStyle @ 32                          # kind 原串占 16..31；整条 76 字节，步长 80
+
+const A2UI_STYLE_CACHE_N: I32 = 32                # 在册 kind 20，32 格足够；满了轮转覆盖
+const A2UI_STYLE_CACHE_ESZ: I32 = 80
+const A2UI_STYLE_KIND_MAX: I32 = 16
+
+let G_A2UI_SC: Ptr = 0 as Ptr                      # -> [A2uiStyleCacheEntry; 32]，懒分配
+let G_A2UI_SC_POS: I32 = 0
+let G_A2UI_SC_HITS: I32 = 0
+let G_A2UI_SC_MISS: I32 = 0
+let G_A2UI_SC_ENABLED: I32 = 1
+
+fn a2ui_style_cache_init() -> Void:
+    when G_A2UI_SC == 0 as Ptr:
+        G_A2UI_SC = ptr_calloc((A2UI_STYLE_CACHE_N as U64) * (A2UI_STYLE_CACHE_ESZ as U64), 1 as U64)
+    return
+
+fn a2ui_style_cache_kind_eq(e: Ptr, kind: Ptr, n: I32) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return true
+        when ptr_read_u8(ptr_add(e, 16 + i)) != ptr_read_u8(ptr_add(kind, i)):
+            return false
+        i = i + 1
+    return false
+
+fn a2ui_style_cache_find(theme: Ptr, kind: Ptr, n: I32) -> Ptr:
+    when G_A2UI_SC_ENABLED == 0 || G_A2UI_SC == 0 as Ptr:
+        return 0 as Ptr
+    let gen: U32 = gui_theme_gen()
+    let i: I32 = 0
+    loop:
+        when i >= A2UI_STYLE_CACHE_N:
+            break
+        let e: Ptr = ptr_add(G_A2UI_SC, i * A2UI_STYLE_CACHE_ESZ)
+        when *(e as *U32) == gen:
+            when *(ptr_add(e, 4) as *U32) == n as U32:
+                when *(ptr_add(e, 8) as *Ptr) == theme:
+                    when a2ui_style_cache_kind_eq(e, kind, n) == true:
+                        G_A2UI_SC_HITS = G_A2UI_SC_HITS + 1
+                        return ptr_add(e, 32)
+        i = i + 1
+    G_A2UI_SC_MISS = G_A2UI_SC_MISS + 1
+    return 0 as Ptr
+
+fn a2ui_style_cache_put(theme: Ptr, kind: Ptr, n: I32, style: Ptr) -> Void:
+    when G_A2UI_SC_ENABLED == 0 || G_A2UI_SC == 0 as Ptr:
+        return
+    let e: Ptr = ptr_add(G_A2UI_SC, G_A2UI_SC_POS * A2UI_STYLE_CACHE_ESZ)
+    ptr_write_u32(e, gui_theme_gen())
+    ptr_write_u32(ptr_add(e, 4), n as U32)
+    ptr_write_ptr(ptr_add(e, 8), theme)
+    ptr_memset(ptr_add(e, 16), 0, A2UI_STYLE_KIND_MAX as U64)
+    ptr_memcpy(ptr_add(e, 16), kind, n as U64)
+    ptr_memcpy(ptr_add(e, 32), style, sizeof(GuiStyle) as U64)
+    G_A2UI_SC_POS = (G_A2UI_SC_POS + 1) % A2UI_STYLE_CACHE_N
+    return
+
 fn a2ui_style(a: Ptr, sh: U64, kind: Ptr, w: Ptr) -> I32:
     when sh != 0 as U64:
         when ir_kind(a, sh) != IR_KIND_MAP:
@@ -211,32 +281,66 @@ fn a2ui_style(a: Ptr, sh: U64, kind: Ptr, w: Ptr) -> I32:
     let sty: Ptr = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
     when sty == 0:
         return GUI_ERR_NOMEM
-    let krc: I32 = gui_theme_kind_style(cur, kind, sty)
+    a2ui_style_cache_init()
+    let hit: Ptr = 0 as Ptr
+    let kn: I32 = hub_strlen(kind) + 1
+    when sh == 0 as U64 && kn <= A2UI_STYLE_KIND_MAX:
+        hit = a2ui_style_cache_find(cur, kind, kn)
     let rc: I32 = GUI_ERR_OK
-    when krc != GUI_ERR_OK:
-        when krc != GUI_ERR_THEME:
+    when hit != 0 as Ptr:
+        # 命中：缓存里那 44 字节就是同一主题同一 kind 之下 gui_theme_kind_style
+        # 本该算出的结果；逐字节搬进新分配的 GuiStyle，后面归属/释放全走原路。
+        ptr_memcpy(sty, hit, sizeof(GuiStyle) as U64)
+    else:
+        let krc: I32 = gui_theme_kind_style(cur, kind, sty)
+        when krc != GUI_ERR_OK:
+            when krc != GUI_ERR_THEME:
+                ptr_free(sty)
+                return krc                       # 真坏（-201/…）照旧上抛，不压平
+            # 主题没写这一件：只有节点**自己写了 `s`** 才挂（基线 + 覆盖，与从前逐字节同义）；
+            # 节点没写 `s` 就一行不挂 —— 沿用调用方的帧样式。否则「kinds 没写」会把一篇
+            # 最小主题的基线强行盖到每个没写样式的节点上，帧作者的默认外观就没了（门禁
+            # gui_render_headless 的 chk 1411/1608/1613/1633/1709 就是这么红的）。
+            when sh == 0 as U64:
+                ptr_free(sty)
+                return GUI_ERR_OK
+            rc = gui_theme_base(cur, sty)
+        when rc == GUI_ERR_OK:
+            when sh != 0 as U64:
+                # 注意 arena 是**帧的**，不是主题的：`sh` 是这份帧模型里的 handle，
+                # 拿它去主题 arena 里查就是两个世界的手柄互相解引用（实测 -204）。
+                rc = gui_theme_overlay(a, sh, cur, sty)
+        when rc != GUI_ERR_OK:
             ptr_free(sty)
-            return krc                       # 真坏（-201/…）照旧上抛，不压平
-        # 主题没写这一件：只有节点**自己写了 `s`** 才挂（基线 + 覆盖，与从前逐字节同义）；
-        # 节点没写 `s` 就一行不挂 —— 沿用调用方的帧样式。否则「kinds 没写」会把一篇
-        # 最小主题的基线强行盖到每个没写样式的节点上，帧作者的默认外观就没了（门禁
-        # gui_render_headless 的 chk 1411/1608/1613/1633/1709 就是这么红的）。
+            return rc
         when sh == 0 as U64:
-            ptr_free(sty)
-            return GUI_ERR_OK
-        rc = gui_theme_base(cur, sty)
-    when rc == GUI_ERR_OK:
-        when sh != 0 as U64:
-            # 注意 arena 是**帧的**，不是主题的：`sh` 是这份帧模型里的 handle，
-            # 拿它去主题 arena 里查就是两个世界的手柄互相解引用（实测 -204）。
-            rc = gui_theme_overlay(a, sh, cur, sty)
-    when rc != GUI_ERR_OK:
-        ptr_free(sty)
-        return rc
+            when kn <= A2UI_STYLE_KIND_MAX:
+                a2ui_style_cache_put(cur, kind, kn, sty)
     rc = widget_set_style(w, sty, 1)
     when rc != GUI_ERR_OK:
         ptr_free(sty)
     return rc
+
+# G55 读数口：关/开缓存对表用，命中真涨、错帧不写缓存由逐字节金标钉住。
+fn a2ui_style_cache_hits() -> I32:
+    return G_A2UI_SC_HITS
+fn a2ui_style_cache_miss() -> I32:
+    return G_A2UI_SC_MISS
+fn a2ui_style_cache_reset() -> Void:
+    G_A2UI_SC_HITS = 0
+    G_A2UI_SC_MISS = 0
+    G_A2UI_SC_POS = 0
+    # 整表失效：主题代际外再给一条显式清口，勿让关/开两腿互相借缓存。
+    # 先放旧表再清指针（下帧 init 重建），不让 reset 自己漏一份。
+    when G_A2UI_SC != 0 as Ptr:
+        ptr_free(G_A2UI_SC)
+        G_A2UI_SC = 0 as Ptr
+    return
+fn a2ui_style_cache_set_enabled(v: I32) -> Void:
+    G_A2UI_SC_ENABLED = v
+    return
+fn a2ui_style_cache_enabled() -> I32:
+    return G_A2UI_SC_ENABLED
 
 fn a2ui_build(a: Ptr, h: U64, depth: I32, budget: Ptr) -> Ptr:
     when depth > A2UI_DEPTH_MAX:
@@ -871,6 +975,183 @@ fn a2ui_lay_walk(a: Ptr, h: U64, depth: I32, out: Ptr, idx: Ptr, cap: I32) -> I3
             i = i + 1
     return GUI_ERR_OK
 
+# 跨模型结构相等（增量树应用 §1 第 1 步）：纯函数，不建任何 Widget，不碰主题。
+# 两棵子树各自住在自己的 ir_model arena 里；直接用 hub_ir 的确定性序列化（map 键
+# 排序、不同插入序等价树逐字节相同，见 ir_serialize_eq 注释）产出字节串再逐字节比。
+# 任何一格不同（kind/tag/v/label/enabled/x/s/l/k/i…）→ false；多一键少一键 → false。
+# 旧树未变即可在 §1 档 A 里把整棵 old 子树移植，而**不必** a2ui_build 重建；
+# 误判 false 只退回重建（仍正确，只是省不了），误判 true 才会漏改——故宁可严。
+fn a2ui_subtree_equal(a1: Ptr, h1: U64, a2: Ptr, h2: U64) -> Bool:
+    let n1p: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    let n2p: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when n1p == 0 as Ptr || n2p == 0 as Ptr:
+        when n1p != 0 as Ptr:
+            ptr_free(n1p)
+        when n2p != 0 as Ptr:
+            ptr_free(n2p)
+        return false
+    let b1: Ptr = ir_serialize(a1, h1, n1p)
+    let b2: Ptr = ir_serialize(a2, h2, n2p)
+    let n1: U32 = ptr_read_u32(n1p)
+    let n2: U32 = ptr_read_u32(n2p)
+    ptr_free(n1p)
+    ptr_free(n2p)
+    let eq: Bool = true
+    when b1 == 0 as Ptr || b2 == 0 as Ptr:
+        eq = false
+    else when n1 != n2:
+        eq = false
+    else:
+        let i: U32 = 0
+        loop:
+            when i >= n1:
+                break
+            when *(ptr_add(b1, i as I32) as *U8) != *(ptr_add(b2, i as I32) as *U8):
+                eq = false
+                break
+            i = i + 1
+    when b1 != 0 as Ptr:
+        ptr_free(b1)
+    when b2 != 0 as Ptr:
+        ptr_free(b2)
+    return eq
+
+# 取出 model 里的 `tree` 子树句柄（0 = 没有）。model==0 → 0。
+fn a2ui_model_tree(m: Ptr) -> U64:
+    when m == 0 as Ptr:
+        return 0 as U64
+    let a: Ptr = ir_model_arena(m)
+    when a == 0 as Ptr:
+        return 0 as U64
+    let root: U64 = ir_model_root(m)
+    when root == 0 as U64:
+        return 0 as U64
+    return ir_map_find(a, root, "tree" as Ptr)
+
+# 取出 model 根的 `tpl` 文本（0 = 没有/不是文本）。model==0 → 0。
+fn a2ui_model_tpl(m: Ptr) -> Ptr:
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    when a == 0 as Ptr:
+        return 0 as Ptr
+    return a2ui_text_of(a, ir_model_root(m), "tpl" as Ptr)
+
+# G56 快否证：a2ui_subtree_equal 每帧把两棵树各序列化一遍（20 件实测 53ms/200帧），
+# 文本一变就白做。先走一遍**只用于提前否证**的轻量哈希：哈希不同 -> 两棵必不等，直接
+# 回 false；哈希相同 -> 仍走原逐字节序列化判等，判据一字不改。哈希只取 IR 的 kind/tag/
+# 子数/文本/整数并按 child 顺序混，等价树若插入序不同可能哈希不同 = 多建一次树（正确），
+# 绝不会把不等的两棵树判成相等（那一步永远由 ir_serialize 的逐字节比较说了算）。
+let G_A2UI_QH_ENABLED: I32 = 1
+let G_A2UI_QH_REJECT: I32 = 0
+let G_A2UI_QH_PASS: I32 = 0
+
+fn a2ui_qh_byte(acc: U32, b: U8) -> U32:
+    return (acc ^ (b as U32)) * (16777619 as U32)
+
+fn a2ui_qh_i32(acc: U32, v: I32) -> U32:
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            return acc
+        acc = a2ui_qh_byte(acc, (v >> (i * 8)) as U8)
+        i = i + 1
+    return acc
+
+fn a2ui_qh_i64(acc: U32, v: I64) -> U32:
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            return acc
+        acc = a2ui_qh_byte(acc, (v >> (i * 8)) as U8)
+        i = i + 1
+    return acc
+
+fn a2ui_qh_str(acc: U32, p: Ptr) -> U32:
+    when p == 0 as Ptr:
+        return acc
+    let n: I32 = hub_strlen(p)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return acc
+        acc = a2ui_qh_byte(acc, ptr_read_u8(ptr_add(p, i)))
+        i = i + 1
+    return acc
+
+fn a2ui_tree_qh_acc(a: Ptr, h: U64, depth: I32, seed: U32) -> U32:
+    let acc: U32 = seed
+    when a == 0 as Ptr || h == 0 as U64 || depth > 16:
+        return acc
+    let k: U8 = ir_kind(a, h)
+    acc = a2ui_qh_byte(acc, k)
+    acc = a2ui_qh_i32(acc, ir_tag(a, h) as I32)
+    acc = a2ui_qh_i32(acc, ir_child_count(a, h) as I32)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        return a2ui_qh_str(acc, ir_text_of(a, h))
+    when k == IR_KIND_INT || k == IR_KIND_BOOL:
+        return a2ui_qh_i64(acc, ir_int_of(a, h))
+    when k == IR_KIND_FLOAT:
+        # 浮点位模式不常用；跳过也安全（等价必同值，差异漏掉只是多走一趟序列化）。
+        return acc
+    when k == IR_KIND_NULL:
+        return acc
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return acc
+        let c: U64 = ir_child_at(a, h, i)
+        when k == IR_KIND_MAP && ir_kind(a, c) == IR_KIND_PAIR:
+            acc = a2ui_qh_str(acc, ir_text_of(a, ir_child_at(a, c, 0)))
+            acc = a2ui_tree_qh_acc(a, ir_child_at(a, c, 1), depth + 1, acc)
+        else:
+            acc = a2ui_tree_qh_acc(a, c, depth + 1, acc)
+        i = i + 1
+    return acc
+
+fn a2ui_tree_qh(a: Ptr, h: U64, depth: I32) -> U32:
+    return a2ui_tree_qh_acc(a, h, depth, 2166136261 as U32)
+
+# 跨模型比较两帧的 `tree` 子树是否结构相等（见 a2ui_subtree_equal）。
+fn a2ui_tree_equal_models(m1: Ptr, m2: Ptr) -> Bool:
+    when m1 == 0 as Ptr || m2 == 0 as Ptr:
+        return false
+    let h1: U64 = a2ui_model_tree(m1)
+    let h2: U64 = a2ui_model_tree(m2)
+    when h1 == 0 as U64 || h2 == 0 as U64:
+        return false
+    when G_A2UI_QH_ENABLED != 0:
+        let q1: U32 = a2ui_tree_qh(ir_model_arena(m1), h1, 0)
+        let q2: U32 = a2ui_tree_qh(ir_model_arena(m2), h2, 0)
+        when q1 != q2:
+            G_A2UI_QH_REJECT = G_A2UI_QH_REJECT + 1
+            return false
+        G_A2UI_QH_PASS = G_A2UI_QH_PASS + 1
+    return a2ui_subtree_equal(ir_model_arena(m1), h1, ir_model_arena(m2), h2)
+
+fn a2ui_tree_qh_rejects() -> I32:
+    return G_A2UI_QH_REJECT
+fn a2ui_tree_qh_passes() -> I32:
+    return G_A2UI_QH_PASS
+fn a2ui_tree_qh_reset() -> Void:
+    G_A2UI_QH_REJECT = 0
+    G_A2UI_QH_PASS = 0
+    return
+fn a2ui_tree_qh_set_enabled(v: I32) -> Void:
+    G_A2UI_QH_ENABLED = v
+    return
+fn a2ui_tree_qh_enabled() -> I32:
+    return G_A2UI_QH_ENABLED
+
+# 刚 gui_frame_head 完的「head 现场」读口（尚未交付、未 swap 成 G_A2UI_MODEL）。
+fn gui_frame_head_model() -> Ptr:
+    return G_A2UI_HEAD_MODEL
+fn gui_frame_head_tree() -> U64:
+    return G_A2UI_HEAD_TREE
+fn gui_frame_head_tpl() -> Ptr:
+    return G_A2UI_HEAD_TPL
+
 # 空跑：交付前判一遍 `l`（回 0 = 这一帧的 `l` 全部解得开）。不数行、不出表
 fn a2ui_lay_check(a: Ptr, tree: U64) -> I32:
     # `idx` 是 `a2ui_lay_walk` 的**累加游标**（`*(idx) >= cap` 且每节点自增），
@@ -881,8 +1162,9 @@ fn a2ui_lay_check(a: Ptr, tree: U64) -> I32:
     return rc
 
 # 出表：把一帧的 `l` 铺成 `gui_layout_solve` 读的那张前序表。回行数，负 = 一行都没写
-# out/cap 由调用方自备（与 `gui_frame_build` 同一口径：失败不消费出参 —— 这里靠两遍走做到：
-# 第一遍只判不写，判过了才第二遍写，所以回负数时 out 里还是调用方原来那几个字节）
+# out/cap 由调用方自备（与 `gui_frame_build` 同一口径：失败不消费出参 ——
+# 产表模式先写临时 `tmp`，判过了才 memcpy 到 `out`，失败 `out` 不动；
+# 原"第一遍只判 + 第二遍写"两遍少走一遍，回行数/错误码同）
 fn gui_frame_specs(f: Ptr, out: Ptr, cap: I32) -> I32:
     when f == 0 || cap <= 0:
         return GUI_ERR_ARG
@@ -898,19 +1180,24 @@ fn gui_frame_specs(f: Ptr, out: Ptr, cap: I32) -> I32:
     let tree: U64 = ir_map_find(a, root, "tree" as Ptr)
     when tree == 0 as U64 || ir_kind(a, tree) != IR_KIND_MAP:
         return GUI_ERR_FRAME
-    # 第一遍：只判不写，数出节点数。`idx` 是累加游标 → 堆 out 单元（§17.4-4）
     let idx_cell: Ptr = cell_new_i32(0)
-    let rc: I32 = a2ui_lay_walk(a, tree, 1, 0 as Ptr, idx_cell, cap)
+    when out == 0 as Ptr:
+        let rc0: I32 = a2ui_lay_walk(a, tree, 1, 0 as Ptr, idx_cell, cap)
+        let idx0: I32 = cell_get_i32(idx_cell)
+        cell_free(idx_cell)
+        when rc0 != GUI_ERR_OK:
+            return rc0
+        return idx0
+    let tmp: Ptr = ptr_calloc((cap as U64) * (LAY_SPEC_SIZE as U64), 1 as U64)
+    when tmp == 0 as Ptr:
+        cell_free(idx_cell)
+        return GUI_ERR_NOMEM
+    let rc: I32 = a2ui_lay_walk(a, tree, 1, tmp, idx_cell, cap)
     let idx: I32 = cell_get_i32(idx_cell)
     cell_free(idx_cell)
     when rc != GUI_ERR_OK:
+        ptr_free(tmp)
         return rc
-    when out == 0:
-        return idx
-    # 第二遍：真写表。`n2` 又一个游标（这次不读，写完即放）
-    let n2_cell: Ptr = cell_new_i32(0)
-    rc = a2ui_lay_walk(a, tree, 1, out, n2_cell, cap)
-    cell_free(n2_cell)
-    when rc != GUI_ERR_OK:
-        return rc
+    ptr_memcpy(out, tmp, (idx as U64) * (LAY_SPEC_SIZE as U64))
+    ptr_free(tmp)
     return idx

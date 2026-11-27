@@ -9,7 +9,7 @@
 
 ---
 
-## [Unreleased] — 0.5.0
+## [Unreleased] — 0.1.0
 
 **状态：尚未打 tag。** 发布就绪度以 `plans/release_readiness.md` 的
 Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」——

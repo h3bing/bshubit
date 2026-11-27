@@ -15,12 +15,12 @@
 #endif
 
 /* 版本号单一真相（见 plans/release_readiness.md S2.3）：
- * 全仓此前并存四套读数 —— compiler.h 的 0.1.0、bshost 的 v0.5、
- * lang_spec.md 的 0.5.0、lang_spec.clean.md 的 2.2、hub.md 的「语言 1.0」。
- * 统一到 **0.5.0**：以语言规范为准（它自带 0.1.0→0.5.0 的语义化变更记录），
- * 其余各处要么改成同值，要么明确标注为「文档修订号」而非产品版本。 */
-#define BSCC_VERSION "0.5.0"
-#define BSCC_LANG_VERSION "0.5.0"
+ * 编译器版本与语言规范版本统一为 **0.1.0** —— 首个公开版本。
+ * 改版本号时必须**同时**改：本文件、L4-domain/compiler/codegencore.bs
+ * （生成的 C 头部注释）、L6-app/compiler/bs_host.bs（--version）、
+ * Makefile（VER）、lang_spec.md / lang_spec.clean.md、DEPENDENCIES.md（其 §4）。 */
+#define BSCC_VERSION "0.1.0"
+#define BSCC_LANG_VERSION "0.1.0"
 
 #define MAX_TOKEN_LEN 4096
 /* 引导器的标识符上限：代码生成里符号名都是定长小缓冲（如 `char fnpt[512]`），
@@ -105,7 +105,7 @@ typedef enum {
     AST_TYPE_FN,
     /* v0.4.0: view 内显式 union 字段组: union @ N: (规范 §7.6) */
     AST_UNION_BLOCK,
-    /* v0.5.0: 静态表字面量 + countof (立项 static-table-literal) */
+    /* v0.1.0: 静态表字面量 + countof (立项 static-table-literal) */
     AST_TABLE_TYPE,         /* [ViewName; N] 或 [ViewName; _] */
     AST_TABLE_LITERAL       /* [ ViewName {..}, ViewName {..}, ... ] */
 } ASTNodeType;
@@ -172,8 +172,8 @@ typedef struct Symbol {
     int is_view;            /* is view type variable */
     int is_view_ptr;        /* is view pointer type (*ViewName) */
     int is_mut;             /* is mutable */
-    int is_table;           /* v0.5.0: 静态表全局 (countof 合法实参) */
-    int table_count;        /* v0.5.0: 表行数 */
+    int is_table;           /* v0.1.0: 静态表全局 (countof 合法实参) */
+    int table_count;        /* v0.1.0: 表行数 */
     int line, col;
     struct Symbol *next;
 } Symbol;

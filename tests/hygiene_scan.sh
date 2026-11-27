@@ -37,9 +37,16 @@ wn() { printf 'WARN %s\n' "$*"; warn=$((warn + 1)); }
 #      好样本与畸形样本）。它们不是「构建产物」，恰恰是被测数据的正样本/负样本。
 #   ② tests/pki_gen.py：X.509 门禁的取证脚本，里面是**固定的一次性测试私钥**
 #      字面量（用例要能离线复现，不能依赖运行时生成）。它不是真凭据。
+#   ③ tcc/ 下的三件 vendored 第三方 TCC 可执行件（tcc.exe / i386-win32-tcc.exe /
+#      libtcc.dll）：它们是**上游 TinyCC 0.9.27 的原样分发物**，不是本仓的构建
+#      产物——Windows 引导链依赖 libtcc.a（导入库）+ libtcc.dll，外部编译器
+#      用另两个 exe；许可证与来源见 tcc/THIRD_PARTY_LICENSES.md、
+#      plans/release_readiness.md S1.2（明确要求 vendored libtcc.dll 入库）。
+#      这里按**精确文件名**放行，不整目录放行，防止新的产物混进来。
 # 允许清单本身也被数出来（`豁免=N`），避免「悄悄放行」。
 # ----------------------------------------------------------------
 BIN_ALLOW_RE='^tests/data/'
+BIN_ALLOW_EXACT_RE='^tcc/(i386-win32-tcc\.exe|libtcc\.dll|tcc\.exe)$'
 CRED_ALLOW_RE='^tests/pki_gen\.py$'
 bin_ok=0; cred_ok=0
 
@@ -76,7 +83,7 @@ PY
 if [ -n "$bins" ]; then
     for b in $bins; do
         p=${b%%(*}
-        if printf '%s' "$p" | grep -qE "$BIN_ALLOW_RE"; then
+        if printf '%s' "$p" | grep -qE "$BIN_ALLOW_RE|$BIN_ALLOW_EXACT_RE"; then
             bin_ok=$((bin_ok + 1)); continue
         fi
         ng "入仓可执行件: $b —— 产物不入库（要么删，要么进 .gitignore 并用外部存储分发）"
@@ -84,7 +91,7 @@ if [ -n "$bins" ]; then
 else
     ok "入仓件里没有可执行二进制"
 fi
-[ "$bin_ok" -gt 0 ] && ok "可执行夹具豁免 $bin_ok 件（tests/data 解析器输入；非产物）"
+[ "$bin_ok" -gt 0 ] && ok "可执行件豁免 $bin_ok 件（tests/data 解析器夹具 + tcc/ vendored 第三方件；非本仓产物）"
 
 # ----------------------------------------------------------------
 # ② 凭据样式（只列文件，不打印内容）

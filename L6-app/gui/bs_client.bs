@@ -72,6 +72,10 @@ let CL_SRC: Ptr = 0 as Ptr
 let CL_FOLLOW: I32 = 0
 let CL_POLL_MS: I32 = 200
 const CL_SEEK_SET: I32 = 0       # 与 libc SEEK_SET 同值；seek 只用于「回到我已读到的那一格」
+# follow 的半行账：`-1` = 当前没有半行；否则是**该行第一个字节的文件偏移**。
+# 写端可能把一帧拆两次追加（第一次不带 \n）：那截前缀绝不能当整帧派发，
+# 也不能让 src_off 跨过它 —— 重开后必须 seek 回这里把整行重新读一遍。
+let CL_LINE_OFF: I64 = (0 as I64) - 1
 
 # ----------------------------------------------------------------
 # 工具
@@ -81,18 +85,23 @@ fn cl_errln(msg: Ptr) -> Void:
     hub_fprintf(hub_stderr(), "%s\n" as Ptr, msg)
 
 # 有界倍增的行读取：一行超 4095 字节断成两行是 JSON 的灾难（agent README §3.7 同口径）
-fn cl_read_line(f: Ptr) -> Ptr:
+# keep_partial != 0（follow 模式）时：EOF 上的半行**不返回**、不派发，记下它的行首
+# 偏移交给调用方回 seek；非 follow 仍保留「EOF 收尾最后一行」的旧语义。
+fn cl_read_line(f: Ptr, keep_partial: I32) -> Ptr:
     when f == 0:
         return 0 as Ptr
+    let start_off: I64 = hub_ftell(f)
     let cap: I32 = 1024
     let buf: Ptr = ptr_calloc(cap as U64, 1)
     when buf == 0:
         return 0 as Ptr
     let len: I32 = 0
     let any: I32 = 0
+    let eof: I32 = 0
     loop:
         let c: I32 = hub_getc(f)
         when c < 0:
+            eof = 1
             break
         any = 1
         when c == 10:
@@ -109,9 +118,21 @@ fn cl_read_line(f: Ptr) -> Ptr:
             cap = big
         ptr_write_u8(ptr_add(buf, len), c as U8)
         len = len + 1
-    ptr_write_u8(ptr_add(buf, len), 0 as U8)
+    # 空读（EOF 上没有任何字节）也要释放：长驻 follow 每 --poll 一次就会
+    # 空读一次，旧版在这里直接 return 0 漏掉 1024 字节/次（约 18MB/小时）。
     when any == 0:
+        ptr_free(buf)
+        when keep_partial != 0:
+            CL_LINE_OFF = (0 as I64) - 1
         return 0 as Ptr
+    when eof != 0 && keep_partial != 0:
+        # 半行：记住行首，丢弃这截前缀，等下一 poll 从同一格重读。
+        # 不设 CL_LINE_OFF = (0 as I64) - 1 —— 调用方靠它决定回 seek 的位置。
+        CL_LINE_OFF = start_off
+        ptr_free(buf)
+        return 0 as Ptr
+    CL_LINE_OFF = (0 as I64) - 1
+    ptr_write_u8(ptr_add(buf, len), 0 as U8)
     return buf
 
 # --size WxH
@@ -222,26 +243,33 @@ fn cl_ppmsave(path: Ptr, s: Ptr, w: I32, h: I32) -> I32:
     let img: HubImage = *(gui_surface_pixels(s) as *HubImage)
     let px: Ptr = img.pixels.data
     let stride: I32 = img.row_stride as I32
-    let row: Ptr = ptr_calloc((w as U64) * 3, 1)
-    when row == 0:
+    # 一次分配整幅 RGB、一次 fwrite 落盘。旧腿每行一处 fwrite、每格三对
+    # ptr_add(ptr_read_u8) 重算基址；逐帧 28.8 万格时这一条与清屏同量级。
+    # 容量用 I64 算：`HUB_IMAGE_MAX` 保证 w*h*4 不越 64 MiB，故 w*h*3 落得进 I32。
+    let total: I64 = (w as I64) * (h as I64) * 3 as I64
+    let dst_all: Ptr = ptr_calloc(total as U64, 1)
+    when dst_all == 0:
         hub_fclose(f)
         return -1
     let y: I32 = 0
     loop:
         when y >= h:
             break
+        let src: Ptr = ptr_add(px, y * stride)
+        let dst: Ptr = ptr_add(dst_all, y * w * 3)
         let x: I32 = 0
         loop:
             when x >= w:
                 break
-            let base: I32 = y * stride + x * 4
-            ptr_write_u8(ptr_add(row, x * 3), ptr_read_u8(ptr_add(px, base)))
-            ptr_write_u8(ptr_add(row, x * 3 + 1), ptr_read_u8(ptr_add(px, base + 1)))
-            ptr_write_u8(ptr_add(row, x * 3 + 2), ptr_read_u8(ptr_add(px, base + 2)))
+            *(dst as *U8) = *(src as *U8)
+            *(ptr_add(dst, 1) as *U8) = *(ptr_add(src, 1) as *U8)
+            *(ptr_add(dst, 2) as *U8) = *(ptr_add(src, 2) as *U8)
+            src = ptr_add(src, 4)
+            dst = ptr_add(dst, 3)
             x = x + 1
-        hub_fwrite(row, 1 as U64, (w * 3) as U64, f)
         y = y + 1
-    ptr_free(row)
+    hub_fwrite(dst_all, 1 as U64, total as U64, f)
+    ptr_free(dst_all)
     hub_fclose(f)
     return 0
 
@@ -363,6 +391,11 @@ fn main() -> I32:
             return 0
         i = i + 1
 
+    # `--follow` 的语义是「回 seek 到已读偏移再等新字节」，stdin 管道不可回 seek。
+    # 旧版静默接受 `--follow` 而没有 `--src`：读到 EOF 就退出，用户以为尾随生效了。
+    when CL_FOLLOW != 0 && CL_SRC == 0:
+        cl_errln("bsclientgui: --follow 需要 --src <帧文件>（stdin 不可回 seek）" as Ptr)
+        return 1
     when CL_TTF == 0:
         CL_TTF = "resource/LXGWWenKai-Regular.ttf" as Ptr
     when CL_ICONS == 0:
@@ -489,7 +522,7 @@ fn main() -> I32:
     let closed: I32 = 0
     let failed: I32 = 0
     loop:
-        let line: Ptr = cl_read_line(f)
+        let line: Ptr = cl_read_line(f, CL_FOLLOW)
         when line == 0:
             when CL_FOLLOW != 0 && CL_SRC != 0:
                 hub_sleep_ms(CL_POLL_MS as U32)
@@ -497,7 +530,14 @@ fn main() -> I32:
                 f = hub_fopen(CL_SRC, "r" as Ptr)
                 when f == 0:
                     break
-                when hub_fseek(f, src_off, CL_SEEK_SET) != 0:
+                # 半行存在时回到**行首**重读；否则回到上一完整行之后。
+                # 二者绝不能混：前者若按 src_off(=EOF) seek，那个未收尾的帧
+                # 会前半截当一帧、后半截再当一帧，rev+1 永远到不了。
+                let seek_to: I64 = src_off
+                when CL_LINE_OFF >= 0:
+                    seek_to = CL_LINE_OFF
+                    CL_LINE_OFF = (0 as I64) - 1
+                when hub_fseek(f, seek_to, CL_SEEK_SET) != 0:
                     break
                 continue
             break
@@ -508,7 +548,7 @@ fn main() -> I32:
             rc = cl_rpc_frame(win, line)
         else:
             rc = gui_win_apply(win, line)
-        when CL_FOLLOW != 0:
+        when CL_FOLLOW != 0 && CL_SRC != 0:
             src_off = hub_ftell(f)
         ptr_free(line)
         frames = frames + 1

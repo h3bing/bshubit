@@ -7,6 +7,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <sys/stat.h>
+/* parse_depth_limit() 用 getrlimit/RLIMIT_STACK/struct rlimit 按栈大小折算
+ * 递归上限；这些声明只在 <sys/resource.h> 里。不能依赖别的头文件顺带带入
+ * ——glibc 版本不同（如 2.34+）传递包含关系会变，导致编译期
+ * "storage size of 'rl' isn't known / RLIMIT_STACK undeclared"。显式包含。 */
+#include <sys/resource.h>
 #else
 /* ---- Windows 适配：把用到的 POSIX 名字逐条落到 Windows 对应物 ----
  * 上面那段 `#ifndef _WIN32` 把 unistd.h 一起排除了，而本文件在**平台无关**
@@ -64,6 +69,14 @@
 
 #include <libtcc.h>
 #include "compiler.h"
+
+#ifdef __TINYC__
+/* tcc 的 crt（crt1/crti）不提供 __dso_handle，而自建 libtcc 静态归档里的成员
+ * 引用了它 —— gcc 链接时由 crtbegin.o 提供，tcc 链接时缺失，报
+ *   tcc: error: undefined symbol '__dso_handle'
+ * 这里补一个定义兜底；只在 tcc（__TINYC__）下生效，gcc 下由 crt 提供，不重复定义。 */
+void *__dso_handle = 0;
+#endif
 
 #ifdef _WIN32
 /* Windows 的 C 库头对 strtok_r 的声明不一致：MinGW-w64 某些配置有，
@@ -770,19 +783,29 @@ static Token peek_token;
  * AST 节点的 source_file 指向池中稳定指针，避免引用被释放的临时路径
  * （如 merge_imports 中 free(full_path) 后造成的悬空指针）。
  * 生命周期 = 整个进程（AST arena 不做逐节点释放，池常驻）。 */
-#define MAX_SRC_FILES 256
-static const char *src_file_pool[MAX_SRC_FILES];
+/* 池按需求增长：旧版固定 256 且池满后直接 `return path`，而调用方
+ * merge_imports() 紧接着 free(full_path)（:2171）⇒ AST 节点的 source_file
+ * 变悬垂指针，语义阶段报诊断时 UAF（bug 2026-11-26）。
+ * 新口径：**绝不返回调用方指针**；池满就扩容，扩容/OOM 兜底用稳定字面量。 */
+static const char **src_file_pool = NULL;
 static int src_file_pool_count = 0;
+static int src_file_pool_cap = 0;
 static const char* intern_source_file(const char *path) {
     if (!path) return NULL;
     if (!path[0]) path = "<unknown>";
     for (int i = 0; i < src_file_pool_count; i++)
         if (strcmp(src_file_pool[i], path) == 0) return src_file_pool[i];
-    if (src_file_pool_count < MAX_SRC_FILES) {
-        const char *copy = strdup(path);
-        if (copy) return src_file_pool[src_file_pool_count++] = copy;
+    if (src_file_pool_count >= src_file_pool_cap) {
+        int cap = src_file_pool_cap > 0 ? src_file_pool_cap * 2 : 64;
+        const char **grown = (const char**)realloc(src_file_pool, (size_t)cap * sizeof(*grown));
+        if (!grown) return "<unknown>";
+        src_file_pool = grown;
+        src_file_pool_cap = cap;
     }
-    return path; /* 池满兜底：直接引用（调用方需保证路径存活） */
+    const char *copy = strdup(path);
+    if (!copy) return "<unknown>";
+    src_file_pool[src_file_pool_count++] = copy;
+    return copy;
 }
 
 static void parser_error(const char *fmt, ...) {
@@ -1025,7 +1048,7 @@ static ASTNode* parse_block(int base_indent);
 /* ---- 类型表达式解析 ---- */
 static ASTNode* parse_type_expr(void) {
     if (check_token(TOK_LBRACKET)) {
-        /* v0.5.0 静态表类型: [ViewName; N] 或 [ViewName; _]（_ = 行数由字面量推导） */
+        /* v0.1.0 静态表类型: [ViewName; N] 或 [ViewName; _]（_ = 行数由字面量推导） */
         next_token();
         if (!check_token(TOK_IDENT)) {
             parser_error("[E0004] 表类型需要视图元素类型. 改法: let T: [行视图名; 行数或 _] = [...]");
@@ -1282,7 +1305,7 @@ static ASTNode* parse_primary_inner(void) {
             break; 
         }
         case TOK_LBRACKET: {
-            /* v0.5.0 静态表字面量: [ ViewName {..}, ViewName {..}, ... ] */
+            /* v0.1.0 静态表字面量: [ ViewName {..}, ViewName {..}, ... ] */
             ASTNode *tbl = new_ast_node(AST_TABLE_LITERAL, current_token);
             next_token();
             while (check_token(TOK_NEWLINE)) next_token();
@@ -2701,7 +2724,7 @@ static void check_expr(ASTNode *n) {
             {
                 ASTNode *f = n->children[0];
                 if (f->type == AST_IDENT_EXPR && strcmp(f->token.lexeme, "countof") == 0) {
-                    /* v0.5.0 内建 countof: 编译期行数，实参必须是静态表全局名 */
+                    /* v0.1.0 内建 countof: 编译期行数，实参必须是静态表全局名 */
                     ASTNode *arg = n->child_count >= 2 ? n->children[1] : NULL;
                     Symbol *ts = (arg && arg->type == AST_IDENT_EXPR) ? find_sym(sem_scope, arg->token.lexeme) : NULL;
                     if (!ts || !ts->is_table) {
@@ -3238,7 +3261,7 @@ static void check_stmt(ASTNode *n) {
                         bscc_sem_error(sem_ctx, n->line, n->col, n->source_file,
                             "[E1035] 整数字面量超出目标类型 '%s' 的值域. 改法: 换用值域更大的类型或显式 as 转换", explicit_type);
                     }
-                    /* v0.5.0 静态表: 行数/元素类型一致性校验 + is_table 登记（countof 实参资格） */
+                    /* v0.1.0 静态表: 行数/元素类型一致性校验 + is_table 登记（countof 实参资格） */
                     if (table_type) {
                         const char *elem_t = (table_type->child_count >= 1) ? table_type->children[0]->token.lexeme : NULL;
                         int declared = (int)table_type->token.value.int_val;
@@ -3331,7 +3354,7 @@ static void check_stmt(ASTNode *n) {
                 /* 左值检查走 E1010 分型（字面量 / 调用结果 / 表达式各一档，见下方
                  * LITERAL / CALL 两档与 check_expr 里的运算/转换档）——与 BS 侧
                  * sm_check_stmt 同码同措辞（T-TOOL-CHECK：--check 必须挡住
-                 * 「代码生成才炸」的左值形状）。★合并注记：本地 v0.5.0 曾以
+                 * 「代码生成才炸」的左值形状）。★合并注记：本地 v0.1.0 曾以
                  * [E1033] 泛化一档实现同一检查，远程以 [E1010] 分型实现并已进
                  * semacore 与负例金标——两侧并存会对同一赋值语句报两条且互不同步，
                  * 故撤 E1033 档、统一走 E1010 分型。 */
@@ -3370,7 +3393,7 @@ static void check_stmt(ASTNode *n) {
                 if (n->children[0]->type == AST_CALL_EXPR)
                     bscc_sem_error(sem_ctx, n->line, n->col, n->source_file, "[E1010] 不能给函数调用结果赋值: 赋值目标须是变量 / 字段 / 下标 / 解引用");
                 /* 表达式档（合并补齐）：二元/一元运算、类型转换、取址等节点形作左端
-                 * 与 lit/call 同码同段位 —— 本地 v0.5.0 的 [E1033] 泛化档覆盖过它，
+                 * 与 lit/call 同码同段位 —— 本地 v0.1.0 的 [E1033] 泛化档覆盖过它，
                  * 撤泛化保分型时把它落回 E1010 分型（两侧同形，判据
                  * tests/errors/assign_lvalue_expr.bs）。 */
                 if (n->children[0]->type != AST_IDENT_EXPR
@@ -4653,7 +4676,8 @@ static int view_ret_target_ref = 1;       /* 1: 生成 &(target); 0: target 已�
 
 /* 预扫描函数调用参数，将返回 view 类型的函数调用/类型转换参数提升为独立语句。
  * 声明和初始化调用写入 pre_buf（不是 out_buf），由调用者在适当时机插入到输出中。 */
-#define MAX_CALL_ARGS 128
+/* 参数表的长度按 AST 现算（可变参函数没有实参上限）：旧版固定 128，
+ * ≥128 个实参时 child_count = 129，下面的初始化循环直接写越栈（bug 2026-11-26）。 */
 static void hoist_view_ret_call_args(ASTNode *n, int *hoisted_tmp, int *hoisted_as_ptr) {
     for (int i = 0; i < n->child_count; i++) { hoisted_tmp[i] = -1; hoisted_as_ptr[i] = 0; }
     for (int i = 1; i < n->child_count; i++) {
@@ -4718,6 +4742,21 @@ static void hoist_view_ret_call_args(ASTNode *n, int *hoisted_tmp, int *hoisted_
     }
 }
 
+/* 上面那两张表随调用现算长度，避免任何固定上限被实参个数越过。 */
+static void hoist_args_free(int *hoisted, int *has_ptr) { free(hoisted); free(has_ptr); }
+static int hoist_args_new(ASTNode *n, int **hoisted, int **has_ptr) {
+    size_t slots = (size_t)(n->child_count > 0 ? n->child_count : 1);
+    *hoisted = (int*)calloc(slots, sizeof(int));
+    *has_ptr = (int*)calloc(slots, sizeof(int));
+    if (!*hoisted || !*has_ptr) {
+        hoist_args_free(*hoisted, *has_ptr);
+        *hoisted = *has_ptr = NULL;
+        return -1;
+    }
+    hoist_view_ret_call_args(n, *hoisted, *has_ptr);
+    return 0;
+}
+
 /* 生成调用实参（不含函数名与外层括号）；可变参数按规范 §6.4.2 打包为槽数组：
    槽 0 = 额外实参个数，槽 1..n = 64 位槽值 */
 /* 可变参数函数注册表（前向声明遍历时登记，codegen 阶段查询） */
@@ -4766,7 +4805,7 @@ static int emit_call_args(ASTNode *n, int va_named, int *hoisted, int *has_ptr) 
 static int gen_call(ASTNode *n) {
     if (n->child_count < 1) return -1;
     ASTNode *func = n->children[0];
-    /* v0.5.0 内建 countof: 语义阶段已把行数折入 n->token.value.int_val */
+    /* v0.1.0 内建 countof: 语义阶段已把行数折入 n->token.value.int_val */
     if (func->type == AST_IDENT_EXPR && strcmp(func->token.lexeme, "countof") == 0) {
         out_format("%lld", n->token.value.int_val);
         return 0;
@@ -4808,8 +4847,8 @@ static int gen_call(ASTNode *n) {
         /* 如果有 view_ret_target（从 gen_let/gen_assign 传入），直接使用它 */
         if (saved_target) {
             /* 提升参数中的 view 返回调用为独立语句 */
-            int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-            hoist_view_ret_call_args(n, hoisted, has_ptr);
+            int *hoisted = NULL, *has_ptr = NULL;
+            if (hoist_args_new(n, &hoisted, &has_ptr) != 0) return -1;
             /* 生成函数调用 */
             gen_expr(func);
             out_append("(");
@@ -4822,13 +4861,14 @@ static int gen_call(ASTNode *n) {
             out_append(")");
             view_ret_target = saved_target;
             view_ret_target_ref = saved_ref;
+            hoist_args_free(hoisted, has_ptr);
             return 0;
         }
         /* 否则（内联调用），创建临时变量并用 GCC statement expression 包装 */
         int my_tmp = tmp_counter++;
         /* 提升参数中的 view 返回调用为独立语句（在 __cret 语句之前） */
-        int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-        hoist_view_ret_call_args(n, hoisted, has_ptr);
+        int *hoisted = NULL, *has_ptr = NULL;
+        if (hoist_args_new(n, &hoisted, &has_ptr) != 0) return -1;
         out_format("({ %s __cret_%d; ", ct, my_tmp);
         gen_expr(func);
         out_format("(&__cret_%d", my_tmp);
@@ -4839,17 +4879,19 @@ static int gen_call(ASTNode *n) {
         out_format("); __cret_%d; })", my_tmp);
         view_ret_target = saved_target;
         view_ret_target_ref = saved_ref;
+        hoist_args_free(hoisted, has_ptr);
         return 0;
     }
     /* 提升参数中的 view 返回调用为独立语句 */
-    int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-    hoist_view_ret_call_args(n, hoisted, has_ptr);
+    int *hoisted = NULL, *has_ptr = NULL;
+    if (hoist_args_new(n, &hoisted, &has_ptr) != 0) return -1;
     gen_expr(func);
     out_append("(");
     emit_call_args(n, va_named, hoisted, has_ptr);
     out_append(")");
     view_ret_target = saved_target;
     view_ret_target_ref = saved_ref;
+    hoist_args_free(hoisted, has_ptr);
     return 0;
 }
 static int gen_borrow(ASTNode *n) { if (n->child_count < 1) return -1; out_append("&"); gen_expr(n->child_count > 1 ? n->children[1] : n->children[0]); return 0; }
@@ -5082,7 +5124,7 @@ static int gen_let(ASTNode *n) {
     for (int i = 0; i < n->child_count; i++)
         if (n->children[i]->type == AST_IDENT_EXPR) { vn = n->children[i]->token.lexeme; name_idx = i; break; }
     if (!vn) return -1;
-    /* v0.5.0 静态表全局: T name[N] = { 复合字面量, … }; 变量使用处按 Ptr 自然衰减 */
+    /* v0.1.0 静态表全局: T name[N] = { 复合字面量, … }; 变量使用处按 Ptr 自然衰减 */
     {
         ASTNode *tt = NULL;
         for (int i = 0; i < n->child_count; i++)
@@ -5204,8 +5246,8 @@ static int gen_assign(ASTNode *n) {
         const char *saved_target = view_ret_target;
         int saved_ref = view_ret_target_ref;
         /* 提升参数中的 view 返回调用为独立语句 */
-        int hoisted[MAX_CALL_ARGS], has_ptr[MAX_CALL_ARGS];
-        hoist_view_ret_call_args(rhs, hoisted, has_ptr);
+        int *hoisted = NULL, *has_ptr = NULL;
+        if (hoist_args_new(rhs, &hoisted, &has_ptr) != 0) return -1;
         /* 生成函数名 */
         out_indent();
         ASTNode *func = rhs->children[0];
@@ -5231,6 +5273,7 @@ static int gen_assign(ASTNode *n) {
         pre_insert_at(stmt_start);
         view_ret_target = saved_target;
         view_ret_target_ref = saved_ref;
+        hoist_args_free(hoisted, has_ptr);
         return 0;
     }
     ASTNode *lhs = n->children[0];
@@ -5885,7 +5928,7 @@ static void reorder_program(ASTNode *prog) {
     ASTNode **tmp = malloc(prog->child_count * sizeof(ASTNode*));
     if (!tmp) return;
     int w = 0;
-    /* v0.5.0: 表字面量等顶层 let 的初始化式可在常量位置求值，
+    /* v0.1.0: 表字面量等顶层 let 的初始化式可在常量位置求值，
        故 extern/const/view 一律先于 let 登记（let 内部保持原序） */
     for (int i = 0; i < prog->child_count; i++) {
         ASTNode *n = prog->children[i];
@@ -6163,24 +6206,17 @@ int codegen_generate(CompilerContext *ctx, ASTNode *ast) {
     if (ctx->dump_ast) printf("=== 生成的C代码 ===\n%s\n", ctx->c_output);
     return 0;
 }
-/* 三个外部工具路径：Linux 沿用发行版绝对路径；Windows 上这些路径**根本不存在**，
-   默认值必须换成「PATH 上的裸命令名」+「仓库内自带的 libtcc」。
-   仓库自带：tcc/libtcc/libtcc.a（MinGW 静态库）、tcc/libtcc/libtcc.h。
-   四个都仍可被 BSCC_TCC / BSCC_GCC / BSCC_TCC_LIB 环境变量覆盖 —— 环境变量
-   优先于默认值，这一条两个平台一致。 */
+/* 三个外部工具路径：默认一律走 PATH 上的裸命令名（tcc / gcc），不写死任何
+   主机绝对路径 —— 非标准前缀安装（~/.local、/opt、conda、nix）下
+   /usr/bin/tcc 这类路径根本不存在。Windows 的 libtcc 用仓库自带那份。
+   全部可被 BSCC_TCC / BSCC_GCC / BSCC_TCC_LIB 环境变量覆盖，环境变量优先。 */
 #ifndef TCC_PATH
-#ifdef _WIN32
+/* 默认走 PATH 上的裸命令名（不再写死 /usr/bin/tcc）。BSCC_TCC 环境变量优先。 */
 #define TCC_PATH getenv("BSCC_TCC") ? getenv("BSCC_TCC") : "tcc"
-#else
-#define TCC_PATH getenv("BSCC_TCC") ? getenv("BSCC_TCC") : "/usr/bin/tcc"
-#endif
 #endif
 #ifndef GCC_PATH
-#ifdef _WIN32
+/* 同上：默认走 PATH，不再写死 /usr/bin/gcc。BSCC_GCC 环境变量优先。 */
 #define GCC_PATH getenv("BSCC_GCC") ? getenv("BSCC_GCC") : "gcc"
-#else
-#define GCC_PATH getenv("BSCC_GCC") ? getenv("BSCC_GCC") : "/usr/bin/gcc"
-#endif
 #endif
 /* ★TCC_LIB 默认值：Windows 侧仍在用（下方 gcc 后端命令与 EXE 归档供给两处引用；
  *   Linux 侧 EXE 模式已改由 find_libtcc_archive() 现搜，不再读这个宏 —— 写死
@@ -6190,7 +6226,9 @@ int codegen_generate(CompilerContext *ctx, ASTNode *ast) {
 #ifdef _WIN32
 #define TCC_LIB getenv("BSCC_TCC_LIB") ? getenv("BSCC_TCC_LIB") : "tcc/libtcc/libtcc.a"
 #else
-#define TCC_LIB getenv("BSCC_TCC_LIB") ? getenv("BSCC_TCC_LIB") : "/usr/lib/x86_64-linux-gnu/libtcc.a"
+/* Linux 不再写死某个发行版的多架构路径（/usr/lib/x86_64-linux-gnu 换一家即失效）；
+ * EXE 模式由 find_libtcc_archive() 现搜，这里默认空串，仅作 BSCC_TCC_LIB 覆盖入口。 */
+#define TCC_LIB getenv("BSCC_TCC_LIB") ? getenv("BSCC_TCC_LIB") : ""
 #endif
 #endif
 #ifndef TMP_DIR
@@ -6244,7 +6282,15 @@ static char* create_temp(const char *pre, const char *suf) {
     return strdup(t);
 }
 
-static int write_temp(const char *fn, const char *c) { FILE *f = fopen(fn, "wb"); if (!f) return -1; fputs(c, f); fclose(f); return 0; }
+static int write_temp(const char *fn, const char *c) {
+    FILE *f = fopen(fn, "wb");
+    if (!f) return -1;
+    /* fputs 进缓冲区成功不代表落盘；fclose 的 flush 失败必须一道报出来。
+     * 旧版两个返回值都吞掉，磁盘满时把截断的临时 C 交给外部编译器。 */
+    int bad = (fputs(c, f) == EOF);
+    if (fclose(f) != 0) bad = 1;
+    return bad ? -1 : 0;
+}
 static void remove_temp(const char *fn) { if (fn) unlink(fn); }
 
 
@@ -6292,18 +6338,20 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
     STARTUPINFOA si = {0}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {0};
     if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
-        if (err) { *err = strdup("CreateProcess失败"); if (!*err) *err = "CreateProcess失败"; }
+        /* OOM 时保持 NULL：调用方 free(NULL) 安全，打印走「未知原因」。
+         * 旧版把静态字面量塞进 *err 又在调用点 free(err) ⇒ 非法 free。 */
+        if (err) *err = strdup("CreateProcess失败");
         return -1;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD ec; GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     if (ec == 0) return 0;
-    if (err) { *err = strdup("编译失败"); if (!*err) *err = "编译失败"; }
+    if (err) *err = strdup("编译失败");
     return -1;
 #else
     pid_t pid = fork();
-    if (pid == -1) { if (err) { *err = strdup("fork失败"); if (!*err) *err = "fork失败"; } return -1; }
+    if (pid == -1) { if (err) *err = strdup("fork失败"); return -1; }
     if (pid == 0) {
         /* 同 Windows 分支：`-Icompiler` 名字错、且依赖 cwd，改为绝对路径 */
         char inc_dir[1280];
@@ -6320,8 +6368,8 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
         fprintf(stderr, "无法执行编译器\n"); exit(127);
     }
     int st; waitpid(pid, &st, 0);
-    if (WIFEXITED(st)) { int e = WEXITSTATUS(st); if (e == 0) return 0; if (err) { *err = strdup("编译失败"); if (!*err) *err = "编译失败"; } return -1; }
-    if (err) { *err = strdup("编译器异常终止"); if (!*err) *err = "编译器异常终止"; }
+    if (WIFEXITED(st)) { int e = WEXITSTATUS(st); if (e == 0) return 0; if (err) *err = strdup("编译失败"); return -1; }
+    if (err) *err = strdup("编译器异常终止");
     return -1;
 #endif
 }
@@ -6331,6 +6379,35 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
  * tcc 时，任何 BS 程序都死在 `include file 'stddef.h' not found`）。
  * 按常见安装位置探测一次；找不到就沿用 libtcc 的编译内置路径。 */
 static void tcc_set_runtime_path(TCCState *s) {
+    /* 环境变量优先：BSCC_TCC_RUNTIME 直接指定 tcc 运行时目录（含 include/），
+     * 其次由 BSCC_TCC_LIB 所在目录推 —— 自建 tcc 装在非标准前缀时不写死路径。
+     * 两者都没有才回落到下面这张发行版候选表。 */
+    const char *env_rt = getenv("BSCC_TCC_RUNTIME");
+    if (env_rt && env_rt[0] && access(env_rt, R_OK) == 0) {
+        char p0[512];
+        int n0 = snprintf(p0, sizeof(p0), "%s/include/stddef.h", env_rt);
+        if (n0 > 0 && (size_t)n0 < sizeof(p0) && access(p0, R_OK) == 0) {
+            tcc_set_lib_path(s, env_rt);
+            return;
+        }
+    }
+    const char *env_lib = getenv("BSCC_TCC_LIB");
+    if (env_lib && env_lib[0]) {
+        char rt[512];
+        const char *slash = strrchr(env_lib, '/');
+        if (slash && (size_t)(slash - env_lib) + 5 < sizeof(rt)) {
+            int k = (int)(slash - env_lib);
+            memcpy(rt, env_lib, (size_t)k);
+            rt[k] = 0;
+            strncat(rt, "/tcc", sizeof(rt) - strlen(rt) - 1);
+            char p1[512];
+            int n1 = snprintf(p1, sizeof(p1), "%s/include/stddef.h", rt);
+            if (n1 > 0 && (size_t)n1 < sizeof(p1) && access(p1, R_OK) == 0) {
+                tcc_set_lib_path(s, rt);
+                return;
+            }
+        }
+    }
     const char *cands[] = {
         "/usr/lib/tcc",
         "/usr/lib/x86_64-linux-gnu/tcc",
@@ -6355,6 +6432,18 @@ static void tcc_set_runtime_path(TCCState *s) {
  * Fedora /usr/lib64）。只用于「产物里可能调用 tcc_* API」的那一组符号；
  * 普通程序不需要它，所以找不到就跳过，而不是拿一个不存在的路径让链接失败。 */
 static const char *find_libtcc_archive(void) {
+    /* 先认显式环境变量 —— 自建 tcc 装在非标准前缀（如 ~/.local）时，下面那张
+     * 发行版路径表一条都命中不了，EXE 模式于是拿不到归档、任何引用 tcc_* 的程序
+     * 都链接失败。BSCC_TCC_LIB 直接给归档路径；LIBTCC_DIR 给安装前缀，按
+     * <prefix>/lib/libtcc.a 找。两者都没有才落回候选表。 */
+    static char env_buf[1024];
+    const char *env_lib = getenv("BSCC_TCC_LIB");
+    if (env_lib && env_lib[0] && access(env_lib, R_OK) == 0) return env_lib;
+    const char *env_dir = getenv("LIBTCC_DIR");
+    if (env_dir && env_dir[0]) {
+        int n = snprintf(env_buf, sizeof(env_buf), "%s/lib/libtcc.a", env_dir);
+        if (n > 0 && (size_t)n < sizeof(env_buf) && access(env_buf, R_OK) == 0) return env_buf;
+    }
     const char *cands[] = {
         "/usr/lib/x86_64-linux-gnu/libtcc.a",
         "/usr/lib/aarch64-linux-gnu/libtcc.a",
@@ -6411,7 +6500,33 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
      * ★远程版此处曾有 `tcc_set_runtime_path(s)` 一行 —— 仓库自带的 libtcc
      *   （tcc/libtcc/libtcc.h）**没有这个 API**（实测只有 tcc_set_lib_path），
      *   系统发行版 libtcc-dev 0.9.27 同样没有；带上它任何平台都编不过，故不保留。
-     *   本地版对应的 Windows 段（set_lib_path + 双保险 sysinclude）见 #ifdef _WIN32。 */
+     *   本地版对应的 Windows 段（set_lib_path + 双保险 sysinclude）见 #ifdef _WIN32。
+     *
+     * ★自建 tcc（LIBTCC_DIR / BSCC_TCC_LIB）的 libtcc.h：bscc_runtime.h 的 JIT 封装
+     *   （受 BSCC_NO_JIT 控制）要它，装在 <prefix>/include，不在任何默认搜索路径里 ——
+     *   不加这一条，用非标准前缀 tcc 构建任何 .bs 都会死在
+     *   `include file 'libtcc.h' not found`（与 Windows 段的 sysinclude 是同一件事）。 */
+    {
+        char inc[1280];
+        const char *env_dir = getenv("LIBTCC_DIR");
+        if (env_dir && env_dir[0]) {
+            int n = snprintf(inc, sizeof(inc), "%s/include", env_dir);
+            if (n > 0 && (size_t)n < sizeof(inc)) tcc_add_include_path(s, inc);
+        }
+        const char *env_lib = getenv("BSCC_TCC_LIB");
+        if (env_lib && env_lib[0]) {
+            const char *slash = strrchr(env_lib, '/');
+            if (slash && (slash - env_lib) > 0) {
+                int k = (int)(slash - env_lib);
+                if ((size_t)k + 11 < sizeof(inc)) {
+                    memcpy(inc, env_lib, (size_t)k);
+                    inc[k] = 0;
+                    strncat(inc, "/../include", sizeof(inc) - strlen(inc) - 1);
+                    tcc_add_include_path(s, inc);
+                }
+            }
+        }
+    }
 #endif
 
     /* 写文件用 EXE 模式，直接执行用 MEMORY 模式 */
@@ -6518,12 +6633,14 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
          * 上面所有 include/lib 路径都是用 bscc_bin_dir 拼的绝对路径，
          * 唯独这一条漏了。绝对路径（`/…` 或 `C:…`）原样放行。 */
         char tcc_lib_abs[1400];
-        int is_abs = (tcc_lib[0] == '/' || tcc_lib[0] == '\\'
+        /* find_libtcc_archive() 在 Linux 找不到归档时返回 NULL；注释承诺
+         * 「下方按空判跳过」，但这一行在空判之前就读了 tcc_lib[0] ⇒ SIGSEGV。 */
+        int is_abs = tcc_lib ? (tcc_lib[0] == '/' || tcc_lib[0] == '\\'
 #ifdef _WIN32
                       || (tcc_lib[0] && tcc_lib[1] == ':')
 #endif
-                      );
-        if (!is_abs && bscc_bin_dir[0]) {
+                      ) : 0;
+        if (!is_abs && tcc_lib && bscc_bin_dir[0]) {
             int an = snprintf(tcc_lib_abs, sizeof(tcc_lib_abs), "%s/%s", bscc_bin_dir, tcc_lib);
             if (an > 0 && (size_t)an < sizeof(tcc_lib_abs)) tcc_lib = tcc_lib_abs;
         }
@@ -6635,7 +6752,7 @@ static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char
             if (r != 0) {
                 bscc_error(ctx, 0, 0, "外部编译器失败: %s（可用 --cc 指定编译器，或去掉 --backend 使用内置 libtcc）",
                            err ? err : "未知原因");
-                free(err);
+                free(err);  /* err 只在 strdup 成功时非 NULL，见 exec_compiler */
             }
             return r;
         }
@@ -7020,7 +7137,9 @@ char* bscc_read_file(const char *filename) {
         }
 #endif
         fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-        if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
+        /* ftell 失败回 -1：不受下面的上限检查拦截，随后 fread(b,1,-1,f)
+         * 会把 -1 转成 SIZE_MAX 写爆 malloc(0) 的缓冲。 */
+        if (sz < 0 || sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
         char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
         size_t rd = fread(b, 1, sz, f); b[rd] = '\0'; fclose(f);
         char *p = bscc_sizeof_preprocess(b); free(b); return p;
@@ -7033,7 +7152,7 @@ char* bscc_read_file(const char *filename) {
         f = fopen(path, "r");
         if (f) {
             fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-            if (sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
+            if (sz < 0 || sz > MAX_SOURCE_SIZE) { fclose(f); return NULL; }
             char *b = malloc(sz + 1); if (!b) { fclose(f); return NULL; }
             size_t rd = fread(b, 1, sz, f); b[rd] = '\0'; fclose(f);
         char *p = bscc_sizeof_preprocess(b); free(b); return p;
@@ -7409,9 +7528,14 @@ int main(int argc, char *argv[]) {
                 remove_temp(tmp_run);
                 free(tmp_run);
             } else {
-                /* 无法创建临时文件，回退到内存模式 */
-                if (compile_c_to_exe(ctx, ctx->c_output, NULL, backend) == 0) result = 0;
-                else result = 1;
+                /* 旧版在这里回退到 TCC 内存模式，而本文件 :6228 明确记着该模式
+                 * 在 Windows 上 segfault —— 临时目录不可写时用户看到的是
+                 * 0xC0000005，看着像生成代码崩了。现在如实报「无法建临时文件」，
+                 * 不再把已知会崩的分支请回来。 */
+                /* 不套 E 码：E0015 在本仓已是「不可达代码 / 缺 main」的语义，
+                 * 借它报临时文件失败会误导诊断族门禁的按码检索。 */
+                bscc_error(ctx, 0, 0, "无法创建 --run 临时文件（检查临时目录权限/空间）；不回退到内存模式");
+                result = 1;
             }
         } else {
             if (compile_c_to_exe(ctx, ctx->c_output, out, backend) == 0) {

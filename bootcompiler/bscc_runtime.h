@@ -31,6 +31,14 @@
 #include <assert.h>
 #include <math.h>
 
+#ifdef __TINYC__
+/* ★[局部补丁·非上游] 自建 libtcc 静态归档不含 __dso_handle，TCC 在 EXE 模式
+ * 链接任何引用 tcc_* 的程序（bshost 自己就是）时报
+ *   tcc: error: undefined symbol '__dso_handle'
+ * 这里补一个定义兜底；gcc 侧由 crtbegin.o 提供，故只在 __TINYC__ 下生效。 */
+void *__dso_handle = 0;
+#endif
+
 
 #ifdef _WIN32
 #include <windows.h>
@@ -324,6 +332,14 @@ static void _bs_ag_note(char *p, unsigned long long n) {
     _bs_ag_ringn++;
 }
 static void _bs_hg_report(const char *kind, char *p, unsigned long long n, long long off, unsigned char v) {
+    /* ★默认静默（§385/§322 述）：探针的每条报告含**裸机器地址**（ptr=0x7f…，
+     * 每次运行都不同），run.sh 逐字节比 stdout，且它把 stderr 合进输出（2>&1），
+     * 未观察时的全量回归会被这些行污染成红 —— 「不静默」本身破坏了一条门禁
+     * 的契约（hub_path/vtt 那类案必须一如既往地绿）。观察时显式开
+     * BS_HEAPGUARD_PROBE，heapguard_gate 也在此口径上建有真正的判线（§297）。
+     * 命中计数仍然有效：收尾报告的 summary 同样由 arm 控制，不打印即判据缺失。 */
+    if (getenv("BS_HEAPGUARD_PROBE") == NULL)
+        return;
     /* ★2026-11-22：`free-non-heap` 这一支的**定性**信息。原报告只说「magic 不对」，
      * 可 magic 不对有两种完全不同的成因：① 真跨层 —— 指针是 **arena** 块的，
      * `ptr-16` 落在前一块的载荷里（读到 0 很正常）；② 头被覆写 —— 指针是真堆块的，
@@ -596,8 +612,11 @@ static inline void hub_heap_free(char *ptr) {
     raw = ptr - 16;
     m = *(unsigned long long *)(raw + 8);
     n = *(unsigned long long *)(raw + 0);
-    if (m == BS_HG_FREED) _bs_hg_report("double-free", ptr, n, -1, 0);
-    if (m != BS_HG_MAGIC) _bs_hg_report("free-non-heap(cross-tier/header-smashed)", ptr, n, -1, 0);
+    /* 坏头就**到此为止**：旧版报完仍按任意 n 读尾哨兵、并把 ptr-16 当 malloc
+     * 基址交给 free() —— 对 arena 指针或已释放块这是实打实的堆破坏。
+     * 探针默认静默，所以这里不能指望报告本身拦住任何事；提前 return 才是护栏。 */
+    if (m == BS_HG_FREED) { _bs_hg_report("double-free", ptr, n, -1, 0); return; }
+    if (m != BS_HG_MAGIC) { _bs_hg_report("free-non-heap(cross-tier/header-smashed)", ptr, n, -1, 0); return; }
     for (i = 0; i < 8; i++) {
         unsigned char v = (unsigned char)ptr[n + i];
         if (v != 0xC5) _bs_hg_report("oob-write", ptr, n, i, v);
@@ -1262,8 +1281,10 @@ static inline Bool hub_writefile(char *path, const string data) {
     if (!f) return false;
     unsigned long long len = strlen(data);
     unsigned long long wr = fwrite(data, 1, len, f);
-    fclose(f);
-    return wr == len;
+    /* fwrite 只说明进了 stdio 缓冲；ENOSPC 往往在 fclose 的 flush 才暴露。
+     * 旧版吞掉 fclose 的返回值，调用方拿到 true 却并没有落盘。 */
+    int flush_bad = (fclose(f) != 0);
+    return wr == len && !flush_bad;
 }
 
 /* 写入一行到文件 */
@@ -1463,6 +1484,11 @@ static inline I32        hub_bscc_write(FileHandle f, const Ptr buf, I32 n) {
 }
 
 
+
+/* 前向声明：hub_sys_close（下方）先调用、本文件的定义在 :2070 附近。
+ * GCC 下「先隐式声明、后出现 static inline 定义」是编译错误而不是警告，
+ * Windows GCC 后端（--backend gcc/cc）整条链因此编不出来（bug 2026-11-26）。 */
+static inline void hub_wsa_ensure(void);
 
 /* 常用系统调用封装 */
 static inline I32 hub_sys_open(char *path, int flags, int mode) {
@@ -3364,6 +3390,37 @@ static inline void hub_tcc_register_api(Ptr s) {
 
 
 /* ================================================================
+ * RGBA → BGRA 的唯一打包口径（跨平台、无 GDI 依赖、可在 headless 测）
+ * ================================================================
+ * 这一格从 hub_gdi_blit_rgba 里抽出来，不是「顺手重构」：窗口这条腿在
+ * Linux CI 上跑不了 GDI，若打包口径只住在 Win32 分支里，端到端门就只能
+ * 目视截图 —— 那不是判据。现在 Win32 的 blit 与 headless 驱动门调同一个
+ * 函数，同一条 R/B 交换 + alpha 压满的口径由逐字节断言钉住。
+ *
+ * src_stride 是源行距字节（hub_image 允许行对齐），不是写死的 w*4；
+ * out 必须放得下 w*h*4。返回 0 成功，-1 参数不合（坏 stride 必须出声）。 */
+static inline I32 hub_gdi_pack_bgra(Ptr rgba_data, I32 w, I32 h, I32 src_stride, Ptr out) {
+    if (!rgba_data || !out || w <= 0 || h <= 0) return -1;
+    I64 row = (I64)w * 4;
+    if (row <= 0 || row > 0x7fffffffLL) return -1;
+    if (src_stride < (I32)row) return -1;
+    const unsigned char *src = (const unsigned char *)rgba_data;
+    unsigned char *dst = (unsigned char *)out;
+    for (I32 y = 0; y < h; y++) {
+        const unsigned char *s = src + (I64)y * src_stride;
+        unsigned char *d = dst + (I64)y * row;
+        for (I32 x = 0; x < w; x++, s += 4, d += 4) {
+            d[0] = s[2];  /* B = src.R */
+            d[1] = s[1];  /* G */
+            d[2] = s[0];  /* R = src.B */
+            d[3] = 255;   /* alpha 压满：合成已在前序完成 */
+        }
+    }
+    return 0;
+}
+
+
+/* ================================================================
  * 函数指针调用辅助 — 支持多参数回调
  * ================================================================ */
 
@@ -3766,12 +3823,17 @@ static inline void hub_win_set_title(Ptr hwnd, char *title) {
  * 使用 StretchDIBits 实现高效整块复制。 */
 static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgb_data) {
     if (!hdc || !rgb_data || w <= 0 || h <= 0) return;
-    I32 pixel_count = w * h;
     U8 *src = (U8*)rgb_data;
+    /* 24bpp BI_RGB 的每行按 DWORD 对齐：`w=1` 时 GDI 每行读 4 字节，
+     * 而旧缓冲每行只有 3 字节 ⇒ SetDIBitsToDevice 越界读（h 行累计最多 3*(h-1)）。
+     * 行距现算并带整数溢出闸，缓冲按 stride*h 而不是 w*h*3 分配。 */
+    long long stride64 = ((long long)w * 3 + 3) / 4 * 4;
+    long long need64 = stride64 * h;
+    if (need64 <= 0 || need64 > 1073741824LL) return;
+    I32 need = (I32)need64;
     /* 预分配转换缓冲 (按需扩展，避免每帧 malloc/free) */
     static U8 *s_bgr_buf = NULL;
     static I32 s_bgr_cap = 0;
-    I32 need = pixel_count * 3;
     if (need > s_bgr_cap) {
         if (s_bgr_buf) free(s_bgr_buf);
         s_bgr_buf = (U8*)malloc((unsigned long long)need);
@@ -3779,10 +3841,16 @@ static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h,
         if (!s_bgr_buf) { s_bgr_cap = 0; return; }
     }
     U8 *tmp = s_bgr_buf;
-    for (I32 i = 0; i < pixel_count; i++) {
-        tmp[i * 3 + 0] = src[i * 3 + 2];  /* B = src.R */
-        tmp[i * 3 + 1] = src[i * 3 + 1];  /* G = src.G */
-        tmp[i * 3 + 2] = src[i * 3 + 0];  /* R = src.B */
+    for (I32 y = 0; y < h; y++) {
+        U8 *dst_row = tmp + (I32)((long long)y * stride64);
+        U8 *src_row = src + (I32)((long long)y * w * 3);
+        for (I32 x = 0; x < w; x++) {
+            dst_row[x * 3 + 0] = src_row[x * 3 + 2];  /* B = src.R */
+            dst_row[x * 3 + 1] = src_row[x * 3 + 1];  /* G = src.G */
+            dst_row[x * 3 + 2] = src_row[x * 3 + 0];  /* R = src.B */
+        }
+        /* 补齐字节清 0：DIB 读取整行，未写的 pad 字节不能是上一帧残留。 */
+        for (I32 k = w * 3; k < stride64; k++) dst_row[k] = 0;
     }
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
@@ -3809,14 +3877,19 @@ static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h,
  * 压法不是乘进 RGB（GDI 32bpp DIB 的 alpha 通道交给驱动时语义不定，classic GDI
  * 假定 alpha=255 才是「实色」）—— 而 GUI 表面的合成在 hub_image 一侧**早已完成**
  * （前序树形合成：父先铺底、子后叠上），到 blit 这一格不存在「还要再混一次窗底」的事；
- * 真把 alpha 当混合权重，半透明格会与屏幕底色相乘，等于每帧偷偷重合成一次。 */
-static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data) {
+ * 真把 alpha 当混合权重，半透明格会与屏幕底色相乘，等于每帧偷偷重合成一次。
+ *
+ * src_stride 由调用方给（后端快照是紧致的 w*4，但口径不该在这里偷偷假设）。
+ * 旧版把 mem_dc 的 BitBlt **源点**写成 dst_x/dst_y，dst 非零时整帧偏一段 ——
+ * 现在 DIB 永远落在 mem_dc 的 (0,0)，BitBlt 的源点也就是 (0,0)，只有目标点
+ * 跟 dst 走；这两点必须同源，否则「整体偏移」又回来了。 */
+static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data, I32 src_stride) {
     if (!hdc || !rgba_data || w <= 0 || h <= 0) return;
-    I32 pixel_count = w * h;
-    U8 *src = (U8*)rgba_data;
+    I64 need64 = (I64)w * (I64)h * 4;
+    if (need64 <= 0 || need64 > 0x7fffffffLL) return;
+    I32 need = (I32)need64;
     static U8 *s_bgra_buf = NULL;
     static I32 s_bgra_cap = 0;
-    I32 need = pixel_count * 4;
     if (need > s_bgra_cap) {
         if (s_bgra_buf) free(s_bgra_buf);
         s_bgra_buf = (U8*)malloc((unsigned long long)need);
@@ -3824,12 +3897,7 @@ static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h
         if (!s_bgra_buf) { s_bgra_cap = 0; return; }
     }
     U8 *tmp = s_bgra_buf;
-    for (I32 i = 0; i < pixel_count; i++) {
-        tmp[i * 4 + 0] = src[i * 4 + 2];  /* B = src.R */
-        tmp[i * 4 + 1] = src[i * 4 + 1];  /* G */
-        tmp[i * 4 + 2] = src[i * 4 + 0];  /* R = src.B */
-        tmp[i * 4 + 3] = 255;             /* alpha 压满：合成已在前序完成（见上注释） */
-    }
+    if (hub_gdi_pack_bgra(rgba_data, w, h, src_stride, tmp) != 0) return;
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -3843,18 +3911,18 @@ static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h
     HDC mem_dc = CreateCompatibleDC(win_dc);
     HBITMAP mem_bmp = CreateCompatibleBitmap(win_dc, w, h);
     HBITMAP old_bmp = (HBITMAP)SelectObject(mem_dc, mem_bmp);
-    SetDIBitsToDevice(mem_dc, dst_x, dst_y, w, h, 0, 0, 0, h, tmp, &bi, DIB_RGB_COLORS);
-    BitBlt(win_dc, dst_x, dst_y, w, h, mem_dc, dst_x, dst_y, SRCCOPY);
+    SetDIBitsToDevice(mem_dc, 0, 0, w, h, 0, 0, 0, h, tmp, &bi, DIB_RGB_COLORS);
+    BitBlt(win_dc, dst_x, dst_y, w, h, mem_dc, 0, 0, SRCCOPY);
     SelectObject(mem_dc, old_bmp);
     DeleteObject(mem_bmp);
     DeleteDC(mem_dc);
 }
 
 #else
-/* 非 Windows 平台 — 提供空实现避免链接错误 */
+/* 非 Windows 平台 — GDI 没有，但打包口径照旧在（驱动门要逐字节验它） */
 
-static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data) {
-    (void)hdc; (void)dst_x; (void)dst_y; (void)w; (void)h; (void)rgba_data;
+static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data, I32 src_stride) {
+    (void)hdc; (void)dst_x; (void)dst_y; (void)w; (void)h; (void)rgba_data; (void)src_stride;
 }
 static inline I32 hub_win_init(void) { return -1; }
 static inline Ptr hub_win_create(char *title, I32 w, I32 h) { (void)title; (void)w; (void)h; return NULL; }
@@ -3916,6 +3984,60 @@ static inline I32 hub_pipe_ready(I32 fd) {
     struct pollfd p;
     p.fd = fd; p.events = 0x1 /* POLLIN */; p.revents = 0;
     return (poll(&p, 1, 0) > 0) ? 1 : 0;
+#endif
+}
+
+/* close 一个裸 fd（FILE* 由 hub_fclose 管；pipe 两端是裸 int）。 */
+static inline I32 hub_close_fd(I32 fd) {
+#ifdef _WIN32
+    return (I32)_close(fd);
+#else
+    return (I32)close(fd);
+#endif
+}
+
+/* dup2 — 把 src 复制到 dst（子进程重定向 stdin/stdout 用）。 */
+static inline I32 hub_dup2(I32 src, I32 dst) {
+#ifdef _WIN32
+    (void)src; (void)dst; return -1;
+#else
+    return (I32)dup2(src, dst);
+#endif
+}
+
+/* fdopen — 把一个裸 fd 包成 FILE*（bs_clientgui 从 pipe fd 读帧复用 cl_read_line 那条腿）。 */
+static inline Ptr hub_fdopen(I32 fd, char *mode) {
+#ifdef _WIN32
+    (void)fd; (void)mode; return 0;
+#else
+    return (Ptr)fdopen(fd, mode ? mode : "r");
+#endif
+}
+
+/* setnonblock — fd 置非阻塞（事件循环里 poll 完再读，不能被 read 卡住）。 */
+static inline I32 hub_fd_set_nonblock(I32 fd, I32 on) {
+#ifdef _WIN32
+    (void)fd; (void)on; return -1;
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (on) flags |= O_NONBLOCK;
+    else    flags &= ~O_NONBLOCK;
+    return fcntl(fd, F_SETFL, flags);
+#endif
+}
+
+/* fd 直接 read — 绕开 stdio FILE* 的用户态缓冲（FILE* + poll 组合会出现
+ * 预读把数据拉进用户缓冲、poll 再看内核 fd 以为没数据的经典坑；
+ * 我们的管道读侧需要「poll 一次 → getc 一个字节 → 下次 poll 还有数据」
+ * 的逐字节语义，直接 read 最干净）。返回读到的字节数；<0 = EAGAIN/错。 */
+static inline I32 hub_fd_read(I32 fd, Ptr buf, I32 cap) {
+#ifdef _WIN32
+    (void)fd; (void)buf; (void)cap; return -1;
+#else
+    if (fd < 0 || !buf || cap <= 0) return -1;
+    ssize_t n = read(fd, buf, (size_t)cap);
+    return (I32)n;
 #endif
 }
 

@@ -20,3 +20,59 @@ CASE_TIMEOUT=${CASE_TIMEOUT:-240}
 #   ★600 的覆盖面目前只有「今天切到的两片 + 构建那一步」，「整份语料都在 600 秒内」**还没有读数**
 #   —— 它的证据形态就是账本 `T-TOOL-FULLRUN` 欠的那一次完整 `--full`。
 FRONT_TIMEOUT=${FRONT_TIMEOUT:-600}
+
+# ★D-13（2026-11-26）：`timeout` 只杀**直接子进程**。bshost --run 会 fork 出编译/运行
+# 孙进程（`.temp/bscc_run_*.exe` 实测），直接子进程被杀后孙进程仍在循环编译 ⇒ 天花板
+# 看起来有、实际拦不住，挂死案把整道门带走。这里给一个**进程组级**天花板：
+# 用 setsid 起独立组，超时后对**整组**先 TERM 再 KILL，并把退出码归一成 timeout 的 124
+# （各门都在按 124 解释「超时不是实现不一致」，口径不能分叉）。
+# 没有 setsid 的平台（原生 Windows/MSYS）退回 plain timeout —— 宁可保留旧行为也不谎称
+# 自己有组级护栏；调用方不需要改判据。
+cross_pg_timeout() {
+    local secs="$1"; shift
+    if ! command -v setsid >/dev/null 2>&1; then
+        timeout "$secs" "$@"
+        return $?
+    fi
+    setsid "$@" &
+    local pid=$!
+    # ★竞态：setsid 刚 fork 出来时还没调用 setsid(2)，此刻读 pgid 仍是**本门自己的组**
+    # —— 早期版本就是这样把 TERM 打进自己的组，而孙进程活得好好的。轮询直到
+    # 组号真的换了（或进程已退出）才取，绝不拿本门自己的 pgid 去 kill。
+    local pgid=""
+    local self_pgid
+    self_pgid=$(ps -o pgid= -p $$ 2>/dev/null | tr -d ' ')
+    local tries=0
+    while [ "$tries" -lt 50 ]; do
+        pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+        [ -n "$pgid" ] && { [ -z "$self_pgid" ] || [ "$pgid" != "$self_pgid" ]; } && break
+        sleep 0.02
+        tries=$((tries + 1))
+    done
+    [ -n "$pgid" ] || pgid=$pid
+    [ "$pgid" != "$self_pgid" ] || pgid=$pid
+    # ★看门狗用 coproc 的 `read -t` 计时，而不是 `( sleep $secs; ... ) &`：
+    #   后者在命令正常结束时得先收它的 sleep 再收子 shell，两者之间有竞态
+    #   （先 kill 子 shell 时 sleep 会变孤儿，跑到 $secs 到期才退）。`read -t`
+    #   是 bash 内建计时，不派生子进程；主命令一结束写一行让它自己退出。
+    coproc CPG_WD {
+        if read -t "$secs"; then
+            exit 0            # 主命令先完成 —— 无需动手
+        fi
+        kill -TERM -- "-$pgid" 2>/dev/null
+        sleep 1
+        kill -KILL -- "-$pgid" 2>/dev/null
+    }
+    local watchdog=$CPG_WD_PID
+    local wfd=${CPG_WD[1]}
+    local rc=0
+    wait "$pid"; rc=$?
+    printf '.\n' >&"$wfd" 2>/dev/null || true
+    wait "$watchdog" 2>/dev/null
+    exec {wfd}>&-
+    # TERM/KILL 送进整组后组长拿到的就是 143/137；统一读作 124（与 plain timeout 同语义）
+    if [ "$rc" -eq 143 ] || [ "$rc" -eq 137 ]; then
+        return 124
+    fi
+    return "$rc"
+}

@@ -37488,6 +37488,212 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
   `hygiene` PASS；`doc_index_sync` / `xref_ledger` / `debt_ledger` 见收尾读数。
 - 新增欠账 D-08：329 个零引用函数只建了台账，**尚未逐条处置**（接线/删除/登记）。
 
+
+## §349（2026-11-26）窗口一改尺寸就「内容整体偏移」：影子指针悬空 + 旧尺寸 PAINT，收口到四把尺同源
+- 现象（用户报）：拖真窗口边角改尺寸后，整张内容相对窗口偏移。入口确认是
+  **Win32 真窗口拖拽**，形态是**内容整体偏移**，不是通道错或局部残影。
+- 先证伪「布局/表面重建」：headless 探针「小窗 320×240 启动 → 注 `DEV_RESIZE`
+  440×340 → 重画」与「直接按 440×340 启动」逐像素同校验和
+  （`1338455724` 对 `1338455724`），五件盒坐标也逐格相同 ⇒ 病根不在
+  `ga_layout` / `gui_surface_create` / `hub_image.row_stride`（后者本就紧凑）。
+- 真病根在平台腿：`be_win32_present` 把表面像素**裸指针**存进
+  `BackendInst.pixels`；`gui_app_route` 的 `DEV_RESIZE` 却 `gui_surface_free`
+  掉旧表面再建新的。`WM_SIZE → WM_PAINT` 先于下一帧 present 到达，PAINT 用
+  **旧指针 + 旧 `px_w/px_h`** 去读已释放/被新表面复用的块，于是新缓冲按旧几何
+  上屏 —— 正是「整体偏移」。同一处还藏着第二格：`hub_gdi_blit_rgba` 的
+  `BitBlt` 把**源点**写成 `dst_x/dst_y`（目标非零必偏）。
+- 修法（三件同时立，不靠「多画一次碰运气」）：
+  ① `BackendInst` 加自有 RGBA 快照（`db/db_cap/db_w/db_h/db_valid`），
+  `be_win32_present` 按 `row_stride` 逐行拷入；`WM_SIZE` 当即将 `db_valid=0`；
+  PAINT 先按事件里的**当前客户区**铺主题底色，再只 blit 快照，尺寸只认
+  `db_w/db_h`，裸指针降级为诊断字段。
+  ② 打包口径抽成跨平台 `hub_gdi_pack_bgra(rgba,w,h,stride,out)`，Win32 blit
+  与 headless 驱动门**共用同一份** R/B 交换 + alpha 压满；`BitBlt` 源点改 (0,0)，
+  DIB 也固定落 memDC 的 (0,0)。
+  ③ 装配层 present 前后各跑一次 `gui_app_present_check`：表面尺寸/行距/容量、
+  后端影子尺寸/行距/快照所有权必须同源；失败拒绝上屏 + 打一条全口径诊断，
+  默认静默，`gui_app_diag_bad()` 单独记账。
+- 可证伪读数：`gui_interact_graded` G43 健康腿不误报；G44 坏尺寸回 -209 且
+  诊断逐字 `surf=300x220 stride=1200 cap=264000 arg=301x220/1200
+  backend=300x220/1200 db_valid=0 db_eq_src=0` 进金标；G45 真实表面过
+  `hub_gdi_pack_bgra` 逐字节同图且 `stride-1` 回 -1；G46 3×2 / 行距 16 的合成源
+  证明按 stride 逐行取（含填充字节不被读、alpha 0 压到 255）；
+  `gui_demo_tabs --window --selfplay` 第 11 项从「表面宽变了」升级为
+  **客户区 / 表面 / 影子 / 快照四尺同源**。7 张 demo PNG 与修复前逐字节相同；
+  `run.sh =gui_` 17/17、全量门禁见收尾。
+
+
+## §350（2026-11-26）提速前先量：SVG 现描只占绘制零头，「预烘 PPM 直接 blit」在本仓判据下不成立
+- 用户提法：把用到的 SVG / emoji 事先渲成 PPM，运行期直接 BitBlt 提帧率。
+  先不接招，按「新绘制口径必须可证伪」的纪律补分段计时再判。
+- 读数口（默认静默，`BS_GUI_TIMING` 才由 demo 加印，毫秒不进任何金标）：
+  `gui_app_ms_bake/layout` 在装配层；`gui_surface_ms_text/face` 在 `gui_surface.bs`；
+  `gui_svg_ms` 在 `gui_svg.bs`；`gui_fontset_ms_emoji` 在 `gui_fontset.bs`，各自带调用次数。
+  四处落墨都包成「inner + 计时 wrapper」，像素口径一字未改，失败也计入分母。
+- 200 帧 headless 探针（每帧 label + 一个 24×24 矢量图标，icon=40）：
+  `paint=871ms bake=52ms layout=15ms face=357ms/200次 text=65ms/200次 svg=3ms/200次`。
+  均摊：铺脸 1.79ms/帧（41%）、正文 0.33ms/帧（7.5%）、烘字 0.26ms/帧、
+  布局 0.08ms/帧、**SVG 现描 0.015ms/帧（0.3%）**。即使按 16 个图标线性放大，
+  SVG 也只有约 0.24ms/帧，远小于铺脸与其余整帧填充。
+- 判据侧的两条硬事实：① `pnm_decode` 把 P3/P6 解成 `HUB_IMG_FMT_RGB`（3 通道），
+  而 GUI 表面是 RGBA8，`hub_image_blit` 要求 format/channels/depth 完全一致 ⇒
+  PPM 不能当运行期 sprite 格式直接贴；② 逐个 sprite 走 GDI 会绕开前序 OVER 合成、
+  主题 `fg`、hover/disabled 与刚立的后端快照/resize 四尺同源，headless 金标也失去裁判对象。
+- 裁决：**不做 PPM 直贴**。若继续提速，次序是先静态层 + 脏矩形，再整段文字 sprite/mask
+  缓存；emoji 侧 keep 现有 cp→RGBA 解码缓存（`col_decodes` 记账），把逐像素落墨换成
+  sprite 只在实测占比成立时才立案。顺手修正 `gui_fontset.bs` 头注里「每问现解无缓存」
+  与 §八五 4 槽缓存不一致的当前态陈述。
+
+
+## §351（2026-11-26）静态铺脸层：先证同图，再谈命中
+- 承接 §350 的分段读数：铺脸 1.79ms/帧（41%）是绘制大头，SVG 只有 0.015ms/帧。
+  先做静态层，不碰 SVG/emoji，也不把「预烘 PPM 直接 blit」那种换格式换合成语义的
+  方案混进来。
+- 实现（`gui_surface.bs`）：把 `gui_face_paint_inner` 拆成投影现画 + 不透明脸/描边
+  本体；本体烘成相对坐标 RGBA sprite，16 槽直接映射，键为 (w,h,radius,border_w,
+  bg,border,face,format/channels/depth)。命中后走 `gface_blit_fast` 按行找连续
+  alpha!=0 段直接 memcpy；`hub_image_blit` 的逐像素取色/混色版本实测更慢，已弃用。
+- 两条硬边界：① 两层半透明投影**不进** sprite —— `hub_color_blend` 的整数取整让
+  「先合到透明面再贴底」≠「直接两层贴底」，这一层只能现画；② face/border 有半透明、
+  radius<0、尺寸 >512、pad>8、非 RGBA8 一律退回原绘制腿，退回计数单独记。
+- 200 帧 label+button 探针：禁缓存 `paint=1153ms face=578ms hit=0 miss=0 fb=400`；
+  开缓存 `paint=894ms face=350ms hit=200 miss=1 fb=200`。开缓存后仍有 200 次退回，
+  是透明 `pages` 底按规矩不入缓存，不是漏判；脸本体这一格约快 39%。
+- 门禁 G47：同一棵树换 rev 两次，先禁缓存取全量参照帧，再开缓存逐字节对表；
+  要求 `fb>0 && hit>0 && miss>0 && g_snap_eq==1`。只数命中不算数。
+  7 张 demo PNG 与缓存前逐字节相同；G43–G46 与 resize 四尺同源均未退化。
+- 下一步仍是静态层 + 脏矩形（让未变件的脸整块跳过），再做整段文字 mask 缓存；
+  本轮只把「同形状的脸别每帧重栅化」这一格收口。
+
+
+## §352（2026-11-26）透明脸空转：先复量，再跳过
+- 承接 §351：静态铺脸层落地后复量 200 帧（900×700，label + 2 buttons），
+  `paint=5880ms face=2488/600 text=179/600 bake=124 layout=14 present=0`，
+  `fc=400/1/200 ac=0/200` —— face 仍占绘制 42%，且 200 次退回全是透明 `pages` 底。
+- 病根：`pages` 的 `bg.a==0`，`gui_face_body_paint` 仍对整张 900×700 跑一遍圆角路径
+  栅格；`gfx_pix` 在 `c.pen.a==0` 时于写像素前返回，`gfx_stroke_path` 用
+  `hub_color_blend(src.a=0,dst)` 也逐字节回 dst。整段只是空转，不是「画了透明色」。
+- 实现（`gui_surface.bs`）：`gface_body_cached` 在算 can/find 之前判「脸全透明 &&
+  (无边 || 边也全透明)」，命中则 `GFACE_NOOP++` 直接返回；`gui_face_noop_set_enabled(0)`
+  可关掉，关掉后仍完整走原绘制腿。noop 与 hit/miss/fallback 分开记账，默认静默，
+  demo 的 `BS_GUI_TIMING` 行加印第四格。
+- 逐字节证据：G48 同 rev 换帧，先关 noop 取参照帧、再开 noop 对表，要求 `noop>0`
+  且两图完全相同；G47 与 G43–G46 未退化，`gui_render_headless` 原样过。
+- 复量（同一探针、同一帧集）：`paint=5880→3399ms`、`face=2488→24ms`、
+  `fc=400/1/0 noop=200`，text/bake/layout 与 SVG/emoji 未动。整帧绘制约快 42%。
+- 这一步没碰脏矩形：未变件仍逐帧重画，只是不再空转栅格。下一步再做脏矩形时，
+  这份 `face≈0.12ms/帧` 的底账要重新量，不能拿旧比例替新判据。
+
+
+## §353（2026-11-26）整面铺色：把逐像素循环换成倍增 memcpy
+- 承接 §352：透明空转跳过后复量 200 帧（900×700，label + 2 buttons），
+  `paint=3399ms face=24/600 text=174/600 bake=127 layout=19 present=0`，
+  分项相加仍差约 2800ms。单量 `hub_image_fill_color` 200 次 900×700 = 2870ms，
+  正好是缺口 —— GUI 每帧一次整面铺底色，14.35ms/帧。
+- 实现（`hub_image.bs`）：快腿先按格式落首像素，再以 `done→2*done` 的倍增
+  `ptr_memcpy` 铺满首行，最后按 `row_stride` 把首行 memcpy 到其余各行；只写 w 个
+  像素/行，步长尾区的哨兵字节不动。步长 < 行宽时各行重叠、覆盖次序与逐格腿不同，
+  保留旧逐格慢腿。所有「铺不铺」的前置闸门（空数据、depth、need<=len、格式与通道
+  同调）一字未改。
+- 逐字节证据：G49 在 `gui_interact_graded` 里造两张同形图，先灌 0x5a 哨兵，
+  b 用旧版逐格写法铺参照，a 走 `hub_image_fill_color`；六种格式/尺寸/颜色
+  （RGBA/RGB/GRAY/GRAYA，w=1/2/3/5/7/9，h=1/2/3/4/5）逐字节相同，尾区也相同。
+- 复量：单量 `2870→12ms/200帧`；同一 200 帧 GUI 探针
+  `paint=3399→485ms face=24 text=170 bake=111 layout=18`，G47/G48 与
+  G43–G46 未退化。相对未做任何优化的 5880ms 约 12×。
+- 到这一步，脏矩形已不是当前瓶颈：face≈0.12ms/帧、text≈0.85ms/帧、
+  fill≈0.06ms/帧。若要继续，应先量 Win32 `WM_PAINT → hub_gdi_blit_rgba → BitBlt`
+  那段 headless 看不见的搬运，而不是再猜区域级脏区。
+
+
+## §354（2026-11-26）保留式脏矩阵：签名差分 + scratch 重画 + 局部拷回
+- §353 后 headless 绘制已降到 2.4ms/帧；但 40 件帧实测全量重画 6.5ms、单件
+  0.18ms（36× 差），保留式脏矩阵仍是绕不过去的一层：零脏帧连 fill 都不该做。
+- 结论先行：现有 hover 补丁底图不能当脏矩阵底座（它是「无 hover 底图」，
+  不是「上一帧已呈现场」）；`Widget.surface_dirty` 全库只写不读；给 GuiSurface
+  再加一个 dirty 会变成两种「要不要重绘」的真相。故新增装配层签名表：
+  `GD_SIG`（上一帧）/ `GD_NEW`（本帧），512 槽，身份是 `node_id` 哈希，
+  比 kind / box / visible / enabled / focused / text / value / GuiStyle 内容，
+  另把 hover / pressed / focus 的 id 哈希纳入前置闸。
+- 增删节点：按 id 匹配，新树多出的件并新盒、旧树少掉的件并旧盒；只有「两边
+  共有的节点前后次序」变了才整帧退回（前序覆盖语义变了不能局部修）。输入件 /
+  video / DTI 的状态住在 `impl`，签名看不见，强制整帧；有 hover / pressed 时
+  全量那条腿本来就是「先画无 hover 底图、最后补一件」，语义不同于直接带状态
+  重画，也强制整帧。
+- 绘制层不接 clip 栈：只读调研确认文字吃显式 `cx0..cy1`，SVG / blit / scrim
+  自建 ctx，脸 sprite 快腿直接 memcpy，外层 `gfx_clip_push` 管不到它们。做法
+  改为在全尺寸 scratch 面上按前序 `gui_surface_paint_one` 重画「未被父选中的
+  受影响子树」（父选中 = 整棵子树都要重画，不重复下钻），再逐行只拷脏矩形回
+  真面。面外一个字节不碰，面内与全帧同序同源；hit / clean / full 分别记账。
+- 影子在最终像素定稿后、present 前取（`ga_repaint_full` 内部那张是无 hover
+  底图，恢复 hover 后还会补画，不能拿来当已呈现场）；resize / shutdown 清影子。
+- 逐字节证据：G50 关脏矩阵取两张全量参照（内容必须真不同），开脏矩阵按同序
+  重走并逐字节对表，再送同内容一帧验零脏跳过真涨；G51 专验节点增删，删掉
+  的件旧盒不进脏区就会留残影。G47/G48 期间显式关脏矩阵（那两道门量的是 face
+  层自己的命中/退回，零脏跳过会让它们一帧都不画），G43–G46 / G49 未退化。
+- 当前金标：`dirty_hit=7 dirty_clean=4 dirty_full=42 dirty_last=1208401`
+  （末次 120×88 / 1 件）。零脏帧跳过整条绘制；但 present 仍交整面 —— 省的是
+  bake/layout/paint，不省 Win32 搬运，那段仍须在有显示环境处单独量。
+
+
+## §355（2026-11-26）脏矩阵只落墨相交自件：别让容器盒拖整棵子树重画
+- §354 的脏矩形按「盒与脏区相交的顶层件」调 `gui_surface_paint_one`，而 paint_one
+  内部递归整棵子树。容器（`pages`）的盒横跨所有孩子，必然与任何脏区相交 →
+  改一件也把全树重画，dirty 层虽然记了 `dirty_last` 的「选中件数=1」，落墨却没省。
+  20 件交替改字探针实测 `paint=928ms text=338ms/4000次 wall=1604ms`，与全量重画差不了多少。
+- 修法：新增 `gui_surface_paint_self`（L4-domain/gui/gui_surface.bs）—— 与
+  `gui_paint_node` 的可见性 / 裁空 / draw / painted·skipped 记账逐字同源，但不下钻孩子；
+  裁空只记 clipped，孩子由调用方独立判。`ga_paint_dirty` 改为前序逐件拿自己的盒
+  （含 GD_PAD 外扩）与脏区求交，只画相交的那一件本身；draw 出错立刻上抛，
+  `ga_dirty_render` 借势退回整帧（旧腿忽略 paint_one 回码，局部失败会拷回半张图）。
+- 判据不能只看「像素同」：G52 在同一张 3 件树（间距 60px > 2×GD_PAD）上先关脏矩阵
+  量全量正文落墨次数（3），再开脏矩阵按同内容重走（1），要求落墨数真降且两帧逐字节
+  相同；只数 dirty_hit 或只比像素都抓不到「父盒相交 → 整棵递归」这种假命中。
+- 实测（20 件 / 200 帧交替改首件）：`paint=928→521ms`、`text=338→41ms`
+  （落墨 4000→617 次）、`face=136→28ms`、`wall=1604→1172ms`；bake=293→287ms、
+  layout=116→107ms 基本未动 —— 它们仍按全树走，是下一段先量再做的地方。
+
+
+## §356（2026-11-26）烘字跳过：别让全树逐码点重烘吃掉脏矩阵的收益
+- 自件重画把 paint 从 521ms 压下来后，20 件 / 200 帧探针里 `bake=298ms` 成了第二 hotspot。
+  `ga_bake_tree` 在每次 relayout 都按全树走，对每个文本件调 `gui_surface_bake_text`；
+  底层 `hub_font_render_cached` / `hub_font_bake_cover` 虽然让真正的 TTF→掩膜栅格化命中，
+  每个码点仍要走 UTF-8 解码 + cell 分配 + cmap 查表 + renderer hash + glyph intmap。
+- 修法：装配层加 512 槽 `GbBakeSlot`，键取 `(node_id hash, 正文源 hash, baker ptr,
+  fontset ptr)`。输入件的正文源读 `impl.buf`（与 §352 的签名口径同源），不是树文本；
+  baker/fontset 换过整表失效。字形图集「覆盖而非颜色」且同一 baker 下只增不减，
+  成功烘过就恒成功；烘失败的件 `ok=0`，下一帧照旧重试，失败位置与次数不被吞。
+  fontset 指针够用是因为它在 init 挂、shutdown 撤，中途不换（demo 与 graded 都是这条路径）。
+  缓存关 / 序号越界照旧逐码点烘，不拿缓存冒充覆盖；shutdown 释放整表。
+- 判据仍要双读数：G53 先关缓存拿两张全量参照，再开缓存同序重走并逐字节对表，
+  要求 `miss` 真降、`hit` 真涨；只比像素抓不到「烘字照旧逐码点重走」。
+- 实测（20 件 / 200 帧交替改首件）：`bake=298→15ms`、`wall=1172→856ms`，
+  `hits=3781 miss=219`；paint 与正文落墨次数未回退。layout≈93ms 仍按全树走，
+  是下一段先量再做的地方。
+
+
+## §357（2026-11-27）基线样式缓存：先量后做，`a2ui_style` 才是 `gui_frame_build` 的真大头
+- 增量树应用把 `gui_frame_specs` 产表两遍→一遍（第 0 步）之后，量测仍显示
+  `apply≈592ms` 不动。定点量 20 件 / 200 帧 headless：`gui_frame_build=438ms`，
+  把 `a2ui_style` 临时短路后 **=75ms** —— 每节点那两趟 `gui_theme_kind_style`
+  （`gui_theme_base` + `kinds` 覆盖各走一遍 IR）占 build 的 **83%**。
+  相比搬运 `Widget` 所有权（单父 + 共享 next + style/impl 单所有权 + node_id/text
+  借用模型，error-atomic 无法在本轮确证），这是**不动所有权就能拿到的真削减点**。
+- 修法：新增 32 槽 `A2uiStyleCacheEntry`，键 = **主题代际 + 主题指针 + kind 原串逐字节**
+  （不是哈希：碰撞会拿错基线画错像素；也不是 kind 指针：它指向每帧 IR arena，
+  实测 4000 次全 miss）。只在节点没写 `s` 时进缓存；写了 `s` 的节点仍走原路，
+  且 `s` 键名闭集校验一步不少。命中只省那两趟 IR 遍历：**GuiStyle 仍每节点独立
+  `ptr_calloc` + `WIDGET_STYLE_OWNED`**，归属/释放/失败出参口径一字未改。
+  主题 `set_current` 与 `free` 都自增代际，同一块主题内存重载也不会拿旧基线。
+- 读数陷阱：第一版用 kind 指针作键，`hits=0 miss=4000`；改内容哈希后
+  `build=71ms hits=3998`；再用原串逐字节取代哈希，`build=77ms hits=3998`
+  —— 省下的时间几乎全在 IR 遍历，比对 16 字节的代价可以忽略。
+- 判据（G55）：关缓存拿两张全量参照，开缓存同序重走并逐字节对表，要求
+  `style_hit` 真涨、关腿 `hits==0`；错帧不写缓存、主题换代即失效由代际键保证。
+- 实测（20 件 / 200 帧）：`build=438→77ms`（≈5.7×）。不动 `Widget` 所有权、
+  不动树结构、不动 G52/G53 落墨与烘字路径；A1（未变子树局部移植）仍按
+  「两阶段 + 原位回滚 + 双模型」要求留待能完整验证时做。
+
 ## §418 （2026-11-25）guidemo 扩到八页 960×680 + 真窗口热加载 + 随窗重排：修两条真缺陷（滚动裁剪缺失 / 静默无字再现），并把「控件盒随动」钉成读数
 
 **用户四点**：①窗口面积扩大、增加页面、每个控件都展示一下；②跑在真实窗口里；
@@ -37627,3 +37833,99 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
 - `--out .temp/def_out --size 960x680` 仍出八页 PNG；`--help` 文案已同步。
 - 第 34 道门 PASS：42 项全过、九处墨迹过下界（win=[0 10 53 102 40 0 0]），
   且 selfplay_*.png 仍落在 `out/gui_demo/`（新的字面量兜底生效）。
+
+## §420（2026-11-27）树判等快否证：先量后做，只否证不替判等
+- G55 把 build 压到 77ms/200帧后，端到端探针里 paint≈100ms、layout≈50ms 成了大头。
+  先排除一个假线索：探针里 dirty_full=200 是因为标签没写 l.basis，盒高为 0，
+  脏区判交退化成整帧；补上 basis=24,cross=200 后 dirty_hit=199 full=1，
+  G52 的脏区路径本身没坏。此探针不作为改动依据。
+- 定点量 gui_win_apply 的判等：a2ui_tree_equal_models 500 次 88ms，
+  临时把整树判等关掉端到端差约 53ms/200帧。改的是这段判等本身：
+  新增轻量 IR 哈希（kind/tag/child_count/文本/整数，按 child 顺序累积 FNV-1a，
+  映射键取 key 文本，深度 16 封顶），哈希不同直接回 false，哈希相同仍逐字节序列化比较。
+- 第一版递归里每层都把 seed 重置成 FNV offset basis，父节点累积值被覆盖，
+  哈希只反映最后一个叶子：a/A 两棵树哈希相等、快否证 0 次。用
+  a2ui_tree_qh_acc(seed) + 外壳 a2ui_tree_qh 修掉后，定点对照
+  eq500=88→59ms（三轮一致），20 件 200 帧探针 qh_reject=199 pass=0。
+  端到端 wall 在 274–337ms 的噪声里，不拿它当收益证据。
+- 正确性边界：哈希只做「不等」的充分条件；等价树若 map 插入序不同会哈希不同 ⇒
+  多建一次树（正确），浮点位跳过也只漏否证。绝不替掉 a2ui_subtree_equal。
+- 判据（G56）：关哈希走两帧全量参照，开哈希同序重走逐字节对表，要求关腿 reject==0、
+  开腿 reject>0；再喂两帧同内容树，要求 pass>0 且
+  gui_win_apply_unchanged_skipped 真涨 —— 后一条专门抓「等价树被误否导致 G54 快路消失」
+  这种像素相同、性能回退的假绿。
+- 金标同步（不是放宽判据）：`tests/expected/gui_interact_graded.out` 增 G56 行与
+  `qh_reject/qh_pass` 读数；`ckb_index` 的 `repo_units 15889→15906`
+  = 新判据 6 帧常量 + `gui_frame.bs` 11 个函数，逐项可复算。
+- 既有红（不记在 G56 账上）：`tests/codegen_cross.sh` 在本轮 835 份里有 3 份 `.c`
+  括号结合方式不一致（`gui_app.bs` / `gui_demo_tabs.bs` / `gui_interact_graded.bs`，
+  布尔链 `A||B||C||D` 的左侧分组）。把这三份换回 HEAD 原文照样红，gcc/tcc 两种
+  引导器重建也照样红 ⇒ 属推送基线既有，非 G56 引入。`all_gates` 33/33 与
+  `tests/run.sh` 289/0/29 全绿；commit 时明写这一格，不拿它冒充本轮通过。
+- 推送前 rebase 到 `5c569b6`（远端新增 bsAgentClient 链路/交叉签名门禁）：
+  `repo_units 15906→15945` = 远端 39 + 本轮 17，逐项复算过；远端 Makefile 新增
+  `bin/bsagentgui` 产物却漏进 .gitignore，本轮补一行，防入仓卫生门复发。
+- rebase 后 `all_gates` 第 34 道 `crypto_crosssign` 的远端头注引了账本里没有的
+  `T-CRYPTO-XSIGN`，`xref_ledger` 红并连带 `gatebite` 的基线档红（两道都是远端新增/
+  漏登记，非本轮引入）。按门禁要求**补立账本行**（`plans/gap_todo.bs` 80→81 项，
+  `tests/expected/gap_todo.out` 同步），不走 allowlist 放行 —— 那会把「引用了不存在
+  的缺口」读成「已记账」。
+- 账本行补完还带出注入基线快照：`tests/inject_base_sync.sh` 要求
+  `tests/data/gap_todo_inject_base.bs` 与被验对象逐字节同源，否则注入档会把已修的行
+  回滚、量具自身不承重。同步快照后 `pairs=150 diff=0`、`gatebite_gate` 28/28。
+- rebase 后 `codegen_cross` 变 837 份 4 红：原 3 份之外多出远端新件
+  `L6-app/gui/bsagent_client.bs`（本轮未改该文件，属远端基线）。四格都记在既有红账上，
+  不当作 G56 通过。
+
+## §421（2026-11-27）合并 origin/master（领先 26 提交）：六处冲突处置、exe 与源码脱节收口、三个 Windows 平台地雷修复
+
+- 分叉与冲突面：base=f781b9e；本地 3 提交（22d132f/2222bfc/c1e0fb6），远程 26。
+  冲突 6 处，全部解完不删一方判据：`tests/all_gates.sh`（双方门都进 GATES）、
+  `bug.md`/`bug-index.md`（双分支拼接；远程新增 §349–§357 与一节 §417 与本地撞号 ⇒
+  远程那节改 §420，引用仅其标题一处）、`gui_app.bs`（取 theirs 后补回本地三处：
+  GA_DRAW_FAIL 计数 / gui_app_draw_fails / repaint 失败详细报错）、
+  `gui_demo_tabs.bs`（默认开窗 dispatch 保留、DM_OUT=0、sp_save_png 兜底；
+  主题/树增量/svv 等取 theirs）、`gui_interact_graded.out`（取远程新金标，
+  实测唯一差 routed 47→46，金标同步为 46，graded 门 PASS）。
+- **按钮静默无字（D-19 的又一实例）**：合并后 selfplay 红 36/37/39「字面落墨」——
+  三个按钮（a_bt/m_bt/bt_a，均 dir:v 容器 basis:40）盒内异色像素恒 48 < 60。
+  48 恰是圆角外露底色量级 ⇒ 字零像素。根因不是渲染坏（页签/进度/输入框都有字），
+  是**主题换成 webadmin.json 后最小可绘高 = pad_v 10×2 + line_px 24 = 44 > 40**，
+  按钮排版得零行；modern 阈值 40 恰好相等，所以合并前 PASS、换主题即哑。
+  修：三处 basis 40→48（对两主题都留余量）；读数 bt 48→242/432/242。
+  探针第 35 项「绘制零负码」当时全绿——状态断言抓不到「盒在字没了」，
+  只有像素读数抓得到，这正是 sp_ink 注释里哑路②的第一次真现形。
+- **第 11 项重复**：合并把本地旧判据（WM_SIZE→表面重建+重画）与远程四尺同源判据
+  拼成两条同序号 check（总数 43）。序号是 identity，重复即门读数失真 ⇒
+  删本地旧行、保留四尺版（判据更强：多影子/快照/stride/db_valid），回 42 条。
+- **bin/bscc.exe 与源码脱节（固定点门只差 1 字节）**：[2] 步字节等价 cmp 仅 char 40
+  不同——头注 v0.5.0 vs v0.1.0。时间线：`c1c1cc8`「版本号统一 0.1.0」在本地链，
+  而 bin/bscc.exe 是未入库二进制、构建于 v0.5.0 时代；此前 deps_preflight 报红
+  被记成「本机无法重建」，本轮核对仓库 `tcc/`（libtcc/libtcc.a + libtcc.h + include/）
+  材料齐全 ⇒ 按 Makefile Windows recipe 从源码重建成功：
+  `gcc -O2 -Wl,--stack,8388608 -Itcc/libtcc -o bin/bscc.exe bootcompiler/compiler.c tcc/libtcc/libtcc.a -lz -lm`；
+  新 exe `--emit-c` 输出与 bshost2 **逐字节相同**（679779B）。已替换 bin/bscc{,.exe}，
+  旧件留档 `.tmp3/bscc_old_050.exe`；固定点门 ok=5。deps_preflight 默认档仍红是
+  路径布局口径（它找系统 include/libtcc.h，仓库布局是 tcc/libtcc/），不影响构建，
+  构建命令以 Makefile recipe 为准。
+- **crypto_crosssign（远程新增门）Windows 两处路径地雷**：①`-subj "/CN=..."`
+  被 MSYS 当 Unix 路径改写（实测报错原文 subject name is expected ... C:/Program Files/Git/CN=...）
+  ⇒ 按子串豁免 `MSYS2_ARG_CONV_EXCL`（仅 MINGW/MSYS/CYGWIN 下导出）；
+  ②`-extfile <(printf ...)` 交出的 `/proc/<pid>/fd/N` 对原生 openssl.exe 不可见
+  （BIO_new_file 打不开）⇒ 三个 extfile 一律落实文件。修后 14/14 锚一致、PASS。
+- **subtitle_aref Windows 两处文本模式坑**：夹具 `open(...,'w')` 无 `newline=''`
+  ⇒ body 里的 `
+` 写成 `
+`（crlf/crlfvtt 夹具失真：srt.crlf n=0、cue 空）；
+  裁判 stdout `newline=None` ⇒ GOT 全 CRLF、与 LF 金标逐行 diff 假红（内容全同、行尾不同）
+  ⇒ 加 `sys.stdout.reconfigure(newline='
+')`。另需 pysrt/webvtt-py（`pip --user` 装齐）。
+  修后 PASS。潜伏项：`tests/tools/inject_*.py` 同样 `open(p,'w')` 无 newline=''
+  （inject_base_sync 当前 PASS、未触发），先记账不扩大战场。
+- 全量回归（工具 10 分钟上限 ⇒ 慢门单跑/分离进程）：lexer/parser/sema 交叉、
+  固定点、failmodes、L123、runtime_sync、inject_base、utf8_out、name_uniq、
+  bscc_ident、no_line_continuation、diag_utf8/bytesync、compression、
+  agent_llm_wired_stdio、qr_png_ref、memory_wired、debt_ledger、doc_index_sync、
+  bor_gate、http2_frames、agent_reason_frame、agent_pure_text、subtitle_aref、errors、
+  parser_diag、view_layout、heapguard、crypto_crosssign、scan、selfplay、hot_reload、
+  xref_ledger 全 PASS；gatebite_gate 分离进程复跑中（结果见提交说明）。

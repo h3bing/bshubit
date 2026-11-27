@@ -83,14 +83,37 @@ ifeq ($(OS),Windows_NT)
 else
 
   # ---------------- Linux ----------------
-  CC      := gcc
+  # 引导编译器默认用 **tcc** 自举（与仓库内嵌的 libtcc 同源，整条构建链只需
+  # tcc + python，不再依赖 build-essential）。要换回 gcc：make CC=gcc 或 export CC=gcc。
+  # ★必须用 origin 判断：make 内置变量 CC 的默认值是 `cc`，直接写 `CC ?= tcc`
+  #   永远不会生效（`?=` 只在变量「未定义」时才赋值，而 CC 早已有默认值）。
+  ifeq ($(origin CC),default)
+  CC      := tcc
+  endif
   CFLAGS  := -O2
-  # libtcc 头文件位置随发行版而异：Debian/Ubuntu 装在 /usr/include，
-  # 部分 tcc 安装放在 /usr/include/tcc。两个都试，缺失的 -I 目录 gcc 会忽略。
-  TCC_INC  ?= $(shell test -f /usr/include/tcc/libtcc.h && echo -I/usr/include/tcc)
-  TCC_LIBS := -ltcc -ldl -lm -lz -lpthread
   STACK   :=
   NEED_DLL :=
+
+  # libtcc 头/库定位。**不写死任何主机绝对路径**：
+  #   LIBTCC_DIR=<prefix>  自建 tcc 装在非标准前缀（~/.local、/opt、conda、nix）时用它，
+  #                        约定布局 include/libtcc.h、lib/libtcc.a；
+  #   否则按发行版默认位置探测（Debian/Ubuntu 的 /usr/include/tcc）。
+  # recipes 里不再写死 -I$(TCC_INC)：空值会退化成裸 -I，tcc/gcc 把紧跟的 -o
+  # 当成它的参数，输出名反被当成输入文件。
+  ifneq ($(LIBTCC_DIR),)
+    TCC_CPPFLAGS := -I$(LIBTCC_DIR)/include
+    TCC_LDFLAGS  := -L$(LIBTCC_DIR)/lib
+    # 导出给 recipe：bin/bscc 是**运行时**才用 libtcc 编译生成的 C，它要自己定位
+    # 自建 tcc 的 libtcc.h（compiler.c Linux 段的 include 路径）与 libtcc.a
+    # （find_libtcc_archive）。不导出的话 `make LIBTCC_DIR=...` 只设了 make 变量，
+    # 子进程看不到 —— 症状就是 `include file 'libtcc.h' not found`。
+    export LIBTCC_DIR
+  else
+    TCC_INC      ?= $(shell test -f /usr/include/tcc/libtcc.h && echo /usr/include/tcc)
+    TCC_CPPFLAGS := $(if $(TCC_INC),-I$(TCC_INC))
+    TCC_LDFLAGS  :=
+  endif
+  TCC_LIBS := -ltcc -ldl -lm -lz -lpthread
 
 endif
 
@@ -101,7 +124,7 @@ COMPILER_HDR := bootcompiler/compiler.h bootcompiler/bscc_runtime.h
 
 # 版本号：与 bootcompiler/compiler.h 的 BSCC_VERSION 保持一致
 # （plans/release_readiness.md S2.3 要求「单一真相」，这里不重复解析，只镜像）
-VER := 0.5.0
+VER := 0.1.0
 
 ifeq ($(OS),Windows_NT)
   PLATFORM := windows-x64
@@ -126,7 +149,7 @@ deps:
 ifeq ($(OS),Windows_NT)
 $(BSCC_EXE): $(COMPILER_SRC) $(COMPILER_HDR)
 	@if not exist bin mkdir bin
-	$(CC) $(CFLAGS) -I$(TCC_INC) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
+	$(CC) $(CFLAGS) $(if $(TCC_INC),-I$(TCC_INC)) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
 ifdef NEED_DLL
 	@echo [make] libtcc.a 是导入库，随产物分发 libtcc.dll
 	@copy /Y tcc\libtcc.dll bin\libtcc.dll >NUL
@@ -136,7 +159,7 @@ $(BSCC): $(BSCC_EXE)
 	@copy /Y $(subst /,\,$(BSCC_EXE)) $(subst /,\,$(BSCC)) >NUL
 else
 $(BSCC): $(COMPILER_SRC) $(COMPILER_HDR)
-	$(CC) $(CFLAGS) -I$(TCC_INC) $(STACK) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
+	$(CC) $(CFLAGS) $(TCC_CPPFLAGS) $(STACK) $(TCC_LDFLAGS) -o $@ $(COMPILER_SRC) $(TCC_LIBS)
 endif
 
 # ================================================================
@@ -171,16 +194,18 @@ $(eval $(call BS_PROG_RULE,bin/bshost,L6-app/compiler/bs_host.bs))
 $(eval $(call BS_PROG_RULE,bin/bslsp,L6-app/compiler/bs_lsp.bs))
 $(eval $(call BS_PROG_RULE,bin/bsagent,L6-app/agent/bs_agent.bs))
 $(eval $(call BS_PROG_RULE,bin/bsclientgui,L6-app/gui/bs_client.bs))
+$(eval $(call BS_PROG_RULE,bin/bsagentgui,L6-app/gui/bsagent_client.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
-bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui
-	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui"
+bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui
+	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui / bsagentgui"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
 bshost: bin/bshost
 bslsp:  bin/bslsp
 bsagent: bin/bsagent
 bsclientgui: bin/bsclientgui
+bsagentgui: bin/bsagentgui
 
 # ---- 示例件（**不**进 bootstrap）：它们不是交付物，只是「怎么用」的活样本 ----
 # gui_demo_tabs：主窗口 tab 条 + 四页十二件控件，直出 PNG 到 out/gui_demo/。
@@ -205,7 +230,7 @@ ASAN_FLAGS = -O1 -g -fsanitize=address -fsanitize-address-use-after-scope -fno-o
 
 asan:
 	@mkdir -p bin
-	$(CC) $(ASAN_FLAGS) -I$(TCC_INC) -o bin/bscc-asan $(COMPILER_SRC) $(TCC_LIBS)
+	$(CC) $(ASAN_FLAGS) $(if $(TCC_INC),-I$(TCC_INC)) -o bin/bscc-asan $(COMPILER_SRC) $(TCC_LIBS)
 
 bshost: bin/bshost
 bslsp:  bin/bslsp
@@ -225,7 +250,7 @@ test: bin/bshost
 	bash tests/compiler_robustness.sh
 	BSCC=bin/bscc-asan bash tests/compiler_robustness.sh
 
-# `make gates`：跑一键门禁（12 道，tests/all_gates.sh）。
+# `make gates`：跑一键门禁（33 道，tests/all_gates.sh；道数以 GATES 数组现算为准）。
 gates: bin/bshost
 	bash tests/all_gates.sh
 
@@ -254,7 +279,7 @@ dist: bootstrap
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\gui_demo_tabs.exe bin\gui_demo_tabs 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\gui_demo_tabs.exe bin\gui_demo_tabs 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/gui_demo_tabs
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/gui_demo_tabs
 endif

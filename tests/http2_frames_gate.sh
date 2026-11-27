@@ -15,6 +15,7 @@ rc=$?
 if [ $rc -ne 0 ]; then
   echo "!! http2_frames 运行失败 rc=$rc"
   tail -5 "$TMP"
+  echo "RESULT: FAIL"
   exit 1
 fi
 
@@ -38,6 +39,7 @@ if ! grep -q '^ALL OK$' "$TMP"; then
 fi
 if [ $fails -ne 0 ]; then
   echo "http2_frames_gate: FAIL ($fails)"
+  echo "RESULT: FAIL"
   exit 1
 fi
 echo "http2_frames_gate: PASS ($(grep -c 'ok=1' "$TMP") 判线)"

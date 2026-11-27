@@ -1,3 +1,5 @@
+import os as _os
+_ROOT = _os.path.dirname(_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))
 import struct, bz2
 
 def rle1(b):
@@ -96,7 +98,7 @@ def enc(data):
         out.append(v)
     return bytes(out)
 
-raw=open("/root/bshubit/tests/data/lz4/text.raw","rb").read()
+raw=open(_ROOT + "/tests/data/lz4/text.raw","rb").read()
 z=enc(raw)
 open("/tmp/py_enc.bz2","wb").write(z)
 try:

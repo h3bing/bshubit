@@ -689,7 +689,7 @@ A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 
   "page":  "req",                       // 页标识，客户端原样带回
   "rev":   3,                           // 版本号；与当前不同才替换（同则忽略整帧）
   "tpl":   "requirement@2",             // 来源模板 id@version（诊断用，不参与渲染）
-  "theme": "light",                     // 点名本篇树按哪一基线画：缺席 = 不查；与当前主题不合（或没装载）→ -205，整帧不收
+  "theme": "modern",                    // 点名本篇树按哪一基线画：缺席 = 不查；写了就必须与 --theme 装入的那篇同名（默认 modern.json 的名字是 modern），不合 → -205 整帧不收
   "tree": {
     "t": "pages", "i": "root",          // t = 控件类型名（进 WidgetOps 表），i = 稳定节点 ID
     "s": { "fg": "text", "bg": "panel", "pad": [12, 8, 12, 8] },
@@ -819,7 +819,7 @@ A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 
 | `resource/fonts/*.ttf` | 字体本体（现有 `LXGWWenKai-Regular.ttf`，18 MB，**OFL 许可随附**） | 只读装载；`OFL.txt` 必须与字体同目录交付 |
 | `resource/icons.json`（**已建**，由 `tests/tools/icons_bake.bs` 烘出） | 图标库：`{"version":1,"atlas":"icons.png","icons":[{"icon":10,"id":"send","x":16,"y":0,"w":16,"h":16,"advance":16}]}` —— 每条目**两把号**：`icon` 是**门牌**（帧与主题里 `icon` 那一格引用的就是它），`id` 是给人和工具读的名字 | **JSON 文本，不硬编码进 C**（范式 §6.3「resource 目录下 JSON 格式的图标库，不要自绘」）；`icon` 与 `id` 各自全库唯一（撞门牌 = 帧里那个数同时指两块像素），键序即文件序（确定性契约）；未注册门牌 → `GUI_ERR_ICON`；`version` 只认 1；`atlas` 只准是**一个文件名**（带 `/` 直接 -204，「图集在哪」只有一种拼法） |
 | `resource/icons.png`（**已建**，8292 B，64×32 RGBA8） | 图集本体；八格图标：六个 16×16（`stop/send/up/pause/menu/caret`… 见 `G_ICON_TBL`）+ 一个 8×16（`ok`）+ 一个 16×8（`rule`） | 与 `icons.json` **同一次工具产出**（一张表同时产像素与文档，不存在「改了表没改图」）；运行期**只贴不画** —— 本层没有任何画一笔的腿；矩形越出图集 → -216（`hub_image_blit` 在边上静默裁剪，装载时不拦就看不出来） |
-| `resource/themes/<name>.json`（文档格式**已定**，文件**待建**） | 主题参数（下面那份 schema） | 档位名是 `s` 字段可引用的符号；**装载失败整篇不收，不许内置默认主题兜底**（兜底会掩盖主题文件缺失，画出「看起来对」的界面）；坏在哪一格就报那一格的码 |
+| `resource/themes/<name>.json`（**已建**：classic / light / modern / webadmin） | 主题参数（下面那份 schema） | 档位名是 `s` 字段可引用的符号；**装载失败整篇不收，不许内置默认主题兜底**（兜底会掩盖主题文件缺失，画出「看起来对」的界面）；坏在哪一格就报那一格的码 |
 | `config/gui.json` | 交付配置：后端选择（`x11`/`win32`/`headless`）、窗口尺寸、帧预算 ms、缩放 | 照 `bin/bshost.json` 的既有惯例：**密钥永不入配置文件**（agent 侧 `providers.json` 同规） |
 | `.gui/cache/glyph/`（可关） | 字形烘焙位图落盘缓存（可选，P3 再决定） | 默认**不落盘**：内存 256 槽 + 淘汰已够（§九），落盘会引入版本失效问题 |
 
@@ -845,6 +845,7 @@ A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 
   "opacity": 65535,            // 非负，≤ 65535；缺席 = 65535（全不透明是唯一的默认，不是 0）
   "rows": 3,                   // 多行控件给几行；其余控件不读这一格（≤ 65535）
   "icon": 10,                  // 图标门牌（`gui_icon` 那张库里的一条）；0 = 不指任何图标
+  "shadow": 3,                 // 主题级层次：0..8 像素，缺省 0；不是 GuiStyle 的键
   "tones": {                   // 档位表：名字 → 颜色串；≤ 64 档，同篇不许撞名
     "text": "#1E1E24", "muted": "#7A7A7A", "danger": "#D32F2F"
   },
@@ -857,6 +858,11 @@ A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 
   }
 }
 ```
+
+**`shadow` 是整篇文档的调子，不是样式的一格**：它落在 `GuiTheme` 的空格里，
+`gui_face_paint` 一处读 `gui_theme_shadow()` 画两圈错位圆角矩形；`GuiStyle` 的
+44 字节闭集和帧 `s` 的十五键词表都不为它开口。`modern` / `light` / `classic`
+不写这一格 ⇒ 0 ⇒ 绘制腿一行不走，像素与改造前逐字节相同。
 
 **`kinds`（每件控件的外观基线，§297）**：节点最终长什么样 =
 **该 kind 的主题基线**（`kinds` 里那一件）+ 本节点 `s` 覆盖。三条口径：
@@ -1115,7 +1121,7 @@ tests/cases/
 > 这一章是本仓 GUI 的**视觉单一真相**：颜色、间距、尺寸、符号四类令牌的定义与派生公式。
 > 引擎里不允许出现这一章之外的魔法数。
 
-### 15.0 默认主题 = `resource/themes/modern.json`（2026-11-23 §416）
+### 15.0 默认主题 = `resource/themes/modern.json`（2026-11-23 §416，历史基线）
 
 - **它是文件不是代码**：默认值就是 `bs_client.bs` 的一行常量
   `CL_THEME_DEF = "resource/themes/modern.json"`，换主题改这一行即可 ——
@@ -1129,6 +1135,152 @@ tests/cases/
 - **页面底色也走主题**：三处壳（`bs_client` 的 `CL_FRAME_STYLE`、`gui_app` 的
   `ga_page_color()`、demo 的 `fsty`）都以主题基线 `bg` 铺底 ——
   早先是字面量米白 `(247,246,243)`，改主题 `bg` 时**底色不动**，那是一格漏洞。
+
+**当前演示入口默认 `resource/themes/webadmin.json`**（`gui_demo_tabs.bs` 的
+`DM_THEME_DEF`，`--theme` 仍可覆盖）：现代 Web 后台配色 —— 靛蓝强调 `#4F46E5`、
+石板底 `#F5F7FA`、白卡 + `#E2E8F0` 细边、12px 圆角、`font_px` 16 / `line_px` 24。
+`font_px` 刻意与帧字面 16px 同尺，彩色字形链（CBDT/COLR 彩色腿）才服务
+默认字号的正文 —— 此前 15px 与字面 16px 错档，`❤` 在单字体腿上报 -251 整页不出图。
+
+**层次（D-16）现在是主题级的一格**：`GuiTheme.shadow`（文档顶层整数 0..8，缺省 0），
+不是 `GuiStyle` 的第十个键 —— 44 字节样式视图与帧 `s` 词表一个字没动。
+`gui_face_paint` 是唯一绘制腿：在有脸（`bg` alpha>0）的件下面画两圈错位的圆角矩形，
+脸随后盖住内部，只留右下两道浅边。`shadow=0` 时一行路径都不走，现存
+`modern/light/classic` 三篇与全部像素金标逐字节不变；`gui_theme_shadow` 是唯一读点，
+门禁 `gui_theme_shadow` 用盒外一点的实测 RGB 钉住「有档就有影、无档就是纯白底」。
+
+**卡顿治理的两个大头（可复测）**：① `gfx_clear` 经 `hub_image_fill_color` 按行直写，
+取代每像素两道函数调用的逐格慢腿；`cl_ppmsave` 一次转换整幅、一次落盘。两者字节同型，
+`bin/gui_demo_tabs --out <dir>` 原来能产出的六张 PNG 与改造前逐字节相同
+（第七张 `tab6_multi` 此前因 16px 字面与 15px 主题字号错档、彩色链不服务而报 -251，
+本轮一并修复）。80 帧 600×480、
+16 张卡片的实测从 4.65s 降到 2.87s（1×1 卡 3.81s→2.03s，面积缩小同样受益）。
+② 真窗口 `gui_app_repaint` 只在树换了 / 非 MOTION 事件 / 尺寸变了 / 拖动改盒时重烘重排；
+纯 hover 切换复用缓存布局，`gui_app_cache_hits()` / `gui_app_cache_miss()` 分开落账，
+窗口退出统计行印出两者，避免只报比例看不出分母。**「谁触发的重画」是一次性旗**：
+装配层外的调用方直接改 widget 状态再直调 `gui_app_repaint()`（modal 开合就是这一路）
+一律真重算，否则拿旧盒判命中会把「点卡片空白」判成「点遮罩」——
+`gui_interact_graded` 的 G22/G38 分别钉住这两条腿（G38 读命中增 / 重算不增）。
+
+**像素补丁：layout 缓存之后还有一层**（可复测）：真重算那一帧先把全局 hover 清零，
+画一整张「无 hover」底图存进 `GA_BASE`，再把当前 hover 补回去；后续纯 MOTION
+只 `memcpy` 底图 + 补画当前那一件，`gui_app_cache_patch()` / `gui_app_patch_fallback()`
+分开记账。补画会在盒外再叠一次投影，所以 `ga_patch_restore_outside` 逐行把盒外从底图
+贴回；只有「前序里目标之后没有实盒相交的件」才准走补丁，否则老实整帧重画 ——
+2px 间隙的密集按钮也能吃上补丁，但真重叠不退会让后画件被压在下面。
+`gui_interact_graded` 的 G39（单按钮）/ G40（2px 密集按钮）各自把补丁产物与
+绕开缓存的全量绘制**逐字节对表**，并要求补丁计数真涨；只数 hit 不算证据。
+两条收口腿也钉住了：`list_rows` / `table_view` / `select` 的行底是父沿 hover 子的
+parent 链画的（`gui_hover_row_of`），只补画子会漏色 —— 这类帧父链一命中就退回
+整帧（G41 逐字节同图 + 退回计数涨）；指针离开所有件则底图本来就是无 hover 那帧，
+直接贴回并计入 patch（G42）。真重算那一帧若 hover 正落在行子身上，也必须恢复
+hover 后再整帧画一遍，不能拿「清 hover 的底图 + 补子」当最终像素。
+同一棵树上 80 帧 16 按钮 hover 探针：绘制 **1422ms → 129ms**（82 帧均摊
+17ms → 1.6ms，`patch=80 full=0`）；底图多占一幅 RGBA（600×480 约 1.15 MB）。
+
+**「画」与「搬」分开量，别再把 blit 当替罪羊**：`gui_app_repaint` 现在分别累计
+`gui_app_ms_paint()` / `gui_app_ms_present()`，窗口退出行只在 `BS_GUI_TIMING`
+非空时加印「计时 帧=… 绘制=…ms 呈现=…ms」，默认一行都不多印（金标逐字节不受影响）。
+同一棵树上用 80 帧 hover 探针实测：像素补丁前 `frames=82 paint=1422ms
+present=0ms avg_paint=17ms avg_present=0ms hit=80 miss=2`，补丁后
+`frames=82 paint=129ms present=0ms avg_paint=1ms avg_present=0ms hit=80 miss=2
+patch=80 full=0` —— 绘制从约 17ms/帧降到约 1.6ms/帧；headless 的
+`present` 只记影子口径、本来就不搬像素；Win32 的 `be_win32_present` 现在要逐行拷一份
+后端自有快照再 `InvalidateRect`（旧版只存表面指针，resize 时会读到已释放的像素），
+真正的 `BitBlt` 在 `WM_PAINT` 里，所以这个 0ms **不是「窗口搬运免费」**，
+而是「提交动作免费；搬像素的那一段还没单独计时」。能说的是：整帧 CPU 生成仍是主要成本。
+
+**「画」再细分一层，别再猜是谁慢**（当前态）：`gui_app_ms_bake()` / `gui_app_ms_layout()`
+量烘字和布局；`gui_surface_ms_text()` / `gui_surface_ms_face()` 量正文整条落墨腿与
+七件共用的铺脸/描边；`gui_svg_ms()` / `gui_fontset_ms_emoji()` 量 SVG 现描与 CBDT
+彩腿落墨，各自附调用次数。全部默认静默，`BS_GUI_TIMING` 才由 demo 加印，毫秒数不进金标。
+200 帧 headless 探针（每帧一 label + 一 24×24 矢量图标）实测：
+`paint=871ms bake=52ms layout=15ms face=357ms/200次 text=65ms/200次 svg=3ms/200次`。
+按均摊看，铺脸约 1.79ms/帧、正文约 0.33ms/帧、烘字约 0.26ms/帧、布局约 0.08ms/帧，
+**SVG 现描只有约 0.015ms/帧**。因此「把 SVG/emoji 预烘成 PPM 再直接 BitBlt」在这份读数上
+不成立：PPM 解出来是 RGB（与 RGBA8 表面格式不合，`hub_image_blit` 会拒），而且现描
+本身只占绘制的零头；真正的大头是铺脸与其余整帧填充。后续提速先走静态层 + 脏矩形，
+再走整段文字 sprite/mask 缓存；每一步仍要逐像素金标与命中/退回读数。
+
+**静态铺脸层（当前态，`gui_interact_graded` G47）**：铺脸的一大头是每帧重新栅化圆角脸与
+描边，所以把**不透明**的脸/描边烘成相对坐标 RGBA sprite（16 槽直接映射，键含宽高、
+半径、边宽、底色、边色、脸色、格式），命中后按行拷贝连续的不透明段。两条硬约束：
+① 投影仍是两层半透明圆角现画 —— 先合到透明面再贴会因 `hub_color_blend` 的整数取整
+漂移，不拿「看着一样」冒充逐字节同图；② 脸/边任一非全不透明、半径负、尺寸超限、
+非 RGBA8 表面一律退回原绘制腿。命中/未中/退回分别记账，默认静默，`BS_GUI_TIMING`
+才由 demo 加印。200 帧 label+button 探针：禁缓存 `paint=1153ms face=578ms`，
+开缓存 `paint=894ms face=350ms`（`hit=200 miss=1 fallback=200`；退回的 200 次是透明
+`pages` 底，本来就不该入缓存）。G47 用同一棵树换 rev 两次，先禁缓存取参照帧，再开
+缓存逐字节对表，并要求退回/命中/未中三格计数都真发生。
+
+**透明脸空转跳过（当前态，`gui_interact_graded` G48）**：复量发现开缓存后 `face` 仍占
+绘制约 42%，而其中几乎全是透明 `pages` 脸：每帧对整张 900×700 面跑一遍圆角路径栅格，
+`pen.a==0` 的 `gfx_pix` 却在写像素前就返回，纯属空转。因此脸全透明且描边不存在（或
+也全透明）时直接跳过本体 —— `hub_color_blend(src.a=0,dst)` 逐字节回 dst，不碰任何像素；
+单独记 `noop`，关掉这一层仍走原绘制腿。G48 用同一棵树换 rev 两次逐字节对表并要求
+`noop>0`。200 帧 label + 2 buttons 探针：`paint=5880→3399ms`、`face=2488→24ms`
+（`noop=200`），文字/SVG/emoji 未动。随后由下面的保留式脏矩阵层接手零脏跳过。
+
+**整面铺色快腿（当前态，`gui_interact_graded` G49）**：再量发现剩余 paint 里约 14.35ms/帧
+是 `hub_image_fill_color` 的逐像素写 —— 900×700 每帧铺一次底色，200 帧单量就是 2870ms。
+现在先落一个像素，再倍增 `ptr_memcpy` 铺满首行、按行 `ptr_memcpy` 复制整面；步长小于
+行宽（各行重叠、覆盖次序不同）时仍走旧逐格腿。G49 用六种格式/尺寸/颜色加 0×5a 哨兵
+尾区，与旧逐格腿逐字节对表。单量 `2870→12ms/200帧`；同一 200 帧 GUI 探针
+`paint=3399→485ms`（相对未优化的 5880ms 约 12×）。
+
+**保留式脏矩阵（当前态，`gui_interact_graded` G50/G51/G52）**：不复用只写不读的
+`Widget.surface_dirty`，也不给 `GuiSurface` 加第二个 dirty 真相。装配层存两张
+512 槽的逐节点签名（上一帧已呈现的 + 本帧布局后的），身份取 `node_id` 的哈希，
+另比 kind / box / visible / enabled / focused / text / value / GuiStyle 内容；
+hover / pressed / focus 指针也折成 id 哈希一起签到。增删节点用 id 匹配各自把旧盒
+和新盒并进脏区，只剩「两边共有节点的前后次序」变了才整帧退回。输入件、video / DTI
+的正文在 `impl` 里签到看不见，一律强制整帧；resize / shutdown 清影子。
+绘制**不靠给各 draw 塞 clip**（文字吃显式裁盒、SVG/blit/scrim 自建 ctx、脸快腿直接
+memcpy，外层 ctx 管不到），改为在全尺寸 scratch 面上按前序重画受影响子树，再只把
+脏矩形逐行拷回真面：面外一个字节不碰，面内与全量重画同序同源。
+**只落墨相交自件（`gui_surface_paint_self`，G52）**：最初按「父盒相交就
+`paint_one` 递归整棵子树」选件，容器盒横跨全树 → 改一件照样把几十个没变的兄弟
+全画一遍（20 件帧正文落墨 20 次/帧）。改为前序逐件拿自己的盒（含 GD_PAD 外扩）
+与脏区求交，只画相交的那一件本身、孩子由遍历独立判；draw 出错即退回整帧。
+20 件交替改字探针：`paint=928→521ms`、`text=338→41ms`（落墨 4000→617 次），
+`wall=1604→1172ms`。
+**烘字跳过（`ga_bake_tree` + G53）**：relayout 帧仍按全树走，但每个文本件先查
+512 槽表；键取 `(node_id hash, 正文源 hash, baker ptr, fontset ptr)`，正文源对输入件
+读 `impl.buf`。字形图集是「覆盖而非颜色」且同一 baker 下只增不减，烘成功过就恒成功；
+烘失败的件不记成功，下帧照旧重试，失败位置与次数不被缓存吞掉。fontset 指针作失效键：
+装配层在 init 挂链、shutdown 撤链，中途不换。命中/未中分开记账。
+20 件交替改字探针 `bake=298→15ms`、`wall=1172→856ms`（`hits=3781 miss=219`），
+layout 仍按全树走，是下一段要量的。
+`hit/clean/full` 分开记账；G50 关/开脏矩阵逐字节对表 + 零脏跳过真涨，
+G51 验节点增删，G52 验三件间距 60px 时只落墨相交那一件且逐字节同全量
+（全量落墨 3 次、脏区 1 次），G53 关/开烘字缓存逐字节对表并要求 miss 真降、
+hit 真涨。分级金标当前读数
+`dirty_hit=8 dirty_clean=4 dirty_full=49 dirty_last=1206402 bake_hit=1 bake_miss=3`
+（末次 120×64 / 2 件）。
+
+**尺寸改变时的「内容整体偏移」：病根与四把尺**（当前态，`gui_interact_graded` G43–G46）：
+旧腿把表面像素**裸指针**存进 `BackendInst.pixels`，`DEV_RESIZE` 却又
+`gui_surface_free` 掉这张表面再建新的；`WM_SIZE → WM_PAINT` 先于下一帧 present 到达，
+PAINT 拿旧指针 + 旧 `px_w/px_h` 按旧几何去读新缓冲（或被复用的已释放块），
+于是拖边角时整张内容错位。修法不是「重画一次碰运气」，而是三件事同时立：
+① `be_win32_present` 按 `row_stride` 逐行拷进后端自有 `db`，`WM_SIZE` 当即将
+`db_valid=0`，PAINT 只按当前客户区铺主题底色 + blit 快照，尺寸只认 `db_w/db_h`；
+② `hub_gdi_blit_rgba` 多收一个源行距，R/B 交换 + alpha 压满抽成跨平台的
+`hub_gdi_pack_bgra`（Win32 blit 与 headless 驱动门共用同一份口径），并修掉
+`BitBlt` 源点误用目标点那一格；③ 装配层在 present 前后各跑一次
+`gui_app_present_check`（表面尺寸/行距/容量、后端影子尺寸/行距/快照所有权同源），
+失败才往 stderr 打一条全口径诊断并拒绝上屏，默认静默，`gui_app_diag_bad()` 记账。
+判据不靠目视：`gui_demo_tabs --window --selfplay` 的第 11 项现在要求
+**客户区 / 表面 / 影子 / 快照四把尺同时同源**；headless 侧 G43 钉健康腿不误报、
+G44 用坏尺寸验证诊断逐字出声、G45 把真实表面过 `hub_gdi_pack_bgra` 逐字节对表并
+拒绝坏 stride、G46 用 3×2 / 行距 16 字节的合成源证明「按 stride 逐行取」而不是
+假设 `w*4`。7 张 demo PNG 与修复前逐字节相同。
+
+**SVG / emoji 不是口号，有读数**：演示页签复用 28 个 `viewBox="0 0 24 24"` 的矢量门牌
+（`resource/icons.json` 的 vec 40–67），总览页新挂一枚 `icon:57`（home）矢量图；
+同一 900×700 出图前后逐像素比对，差异 bbox = `(222,202)-(542,247)`、8123 像素，
+证明「贴的是矢量腿」而不是只改了主题配色。彩色字形在 `font_px` 与帧字面同尺时
+才服务正文（B6 的 `❤` 此前因 15px/16px 错档整页 -251，现已 7/7 出图、出错 0）。
 
 ### 15.1 标准来源与选型裁决
 
@@ -1215,3 +1367,30 @@ select 与 input 同为字段件故同尺。
   其余字号回退单色）；COLR 矢量栅格化已落地、上屏管线接链（gui_fontset 矢量腿挂链）记账后续。
 
 > AI生成
+
+
+### 15.5 解帧侧基线样式缓存（G55，2026-11-27）
+
+- `a2ui_style` 对**没写 `s`** 的节点做 32 槽基线缓存，键 =
+  (主题代际, 主题指针, kind 原串逐字节)；主题 `set_current`/`free` 换代际即整表失效。
+  写 `s` 的节点仍走原路（`s` 键名闭集校验不跳过）。GuiStyle 仍每节点独立分配 +
+  `WIDGET_STYLE_OWNED`，归属/释放/失败出参口径不变。
+- 实测 20 件 / 200 帧：`gui_frame_build 438→77ms`（`a2ui_style` 占原 build 的 83%）。
+  G55 关/开缓存逐字节同图 + `style_hit` 真涨；读口
+  `a2ui_style_cache_hits/miss/reset/set_enabled/enabled`。
+- 这不等于增量树应用：未变子树的 Widget 移植（A1）仍未落地，见
+  `plans/gui-incremental-tree-apply.md`。
+
+### 15.6 树判等快否证（G56，2026-11-27）
+
+- `a2ui_tree_equal_models` 在 G54 快路与 G55 之后的负载里每帧把两棵树各序列化一遍；
+  换正文帧（20 件交替改首件）这段白花约 53ms/200帧。新增 **只用于提前否证** 的
+  IR 轻量哈希：哈希不同 ⇒ 两棵必不等，直接回 false；哈希相同 ⇒ 仍走原
+  `a2ui_subtree_equal` 逐字节判等，判据一字未改。哈希按 child 顺序混
+  kind/tag/子数/文本/整数；map 插入序不同可能白走一趟全量判等（正确、只是慢），
+  浮点跳过也只会漏否证，不会把不等的树判成相等。
+- 定点量测（500 次判等，重复三轮一致）：**88→59ms**。端到端 20 件 / 200 帧
+  wall 在噪声区间内（约 300ms），不夸大。读口
+  `a2ui_tree_qh_rejects/passes/reset/set_enabled/enabled`；
+  G56 关腿拿两张全量参照、开腿逐字节对表，要求换正文真否证、同内容仍 pass 且
+  G54 的整树跳过还在（只比像素抓不到等价树被误否的性能回退）。

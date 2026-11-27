@@ -44,8 +44,87 @@ let G_FAIL: I32 = 0
 let G_LAST_CLICK: Ptr = 0 as Ptr          # handler 抓到的最近点击件 id
 
 # ----------------------------------------------------------------
-# 工具：找件 / 事件注入 / 断言
+# 工具：找件 / 事件注入 / 断言 / 像素快照
 # ----------------------------------------------------------------
+
+# 像素补丁门要用外部裁判：绕过 gui_app 的缓存，直接对同一棵树做一次干净的全量
+# 绘制，逐字节比对「贴底图 + 补一件」的产物。快照按 HubImage 值搬进堆格，
+# 避开同文件返回结构体的 sret 雷区（§317 同类记账）。
+fn g_snap(dst: Ptr) -> I32:
+    let img: HubImage = *(gui_surface_pixels(gui_app_surface()) as *HubImage)
+    let copy: HubImage = hub_image_create(img.width, img.height, img.channels, img.depth, img.format)
+    when copy.pixels.data == 0 as Ptr:
+        return -1
+    ptr_memcpy(copy.pixels.data, img.pixels.data, copy.pixels.len as U64)
+    *(dst as *HubImage) = copy
+    return 0
+
+fn g_snap_eq(a: Ptr, b: Ptr) -> I32:
+    let ia: HubImage = *(a as *HubImage)
+    let ib: HubImage = *(b as *HubImage)
+    when ia.pixels.len != ib.pixels.len:
+        return 0
+    let i: U32 = 0 as U32
+    loop:
+        when i >= ia.pixels.len:
+            break
+        when ptr_read_u8(ptr_add(ia.pixels.data, i as I32)) != ptr_read_u8(ptr_add(ib.pixels.data, i as I32)):
+            return 0
+        i = i + 1 as U32
+    return 1
+
+# G49：整面铺色快腿的逐字节裁判。两图先灌 0x5a 哨兵，b 用旧版逐格写法铺参照，
+# a 走 hub_image_fill_color；连步长尾区有没有被快腿碰都逐字节比到。
+fn g_fill_eq(w: I32, h: I32, fmt: U8, ch: U8, c: HubColor) -> I32:
+    let a: HubImage = hub_image_create(w as U32, h as U32, ch, 8 as U8, fmt)
+    let b: HubImage = hub_image_create(w as U32, h as U32, ch, 8 as U8, fmt)
+    let ok: I32 = 1
+    when a.pixels.data == 0 as Ptr || b.pixels.data == 0 as Ptr:
+        ok = 0
+    else:
+        ptr_memset(a.pixels.data, 0x5a, a.pixels.len as U64)
+        ptr_memset(b.pixels.data, 0x5a, b.pixels.len as U64)
+        when hub_image_fill_color(a, c) != 0:
+            ok = 0
+        else:
+            let gray: U8 = hub_color_gray_value(c)
+            let y: I32 = 0
+            loop:
+                when y >= h:
+                    break
+                let p: Ptr = ptr_add(b.pixels.data, y * (b.row_stride as I32))
+                let x: I32 = 0
+                loop:
+                    when x >= w:
+                        break
+                    let q: Ptr = ptr_add(p, x * (ch as I32))
+                    when fmt == HUB_IMG_FMT_RGBA as U8:
+                        *(q as *U8) = c.r
+                        *(ptr_add(q, 1) as *U8) = c.g
+                        *(ptr_add(q, 2) as *U8) = c.b
+                        *(ptr_add(q, 3) as *U8) = c.a
+                    else when fmt == HUB_IMG_FMT_RGB as U8:
+                        *(q as *U8) = c.r
+                        *(ptr_add(q, 1) as *U8) = c.g
+                        *(ptr_add(q, 2) as *U8) = c.b
+                    else when fmt == HUB_IMG_FMT_GRAY as U8:
+                        *(q as *U8) = gray
+                    else:
+                        *(q as *U8) = gray
+                        *(ptr_add(q, 1) as *U8) = c.a
+                    x = x + 1
+                y = y + 1
+            let i: U32 = 0 as U32
+            loop:
+                when i >= a.pixels.len:
+                    break
+                when ptr_read_u8(ptr_add(a.pixels.data, i as I32)) != ptr_read_u8(ptr_add(b.pixels.data, i as I32)):
+                    ok = 0
+                    break
+                i = i + 1 as U32
+    hub_image_free(a)
+    hub_image_free(b)
+    return ok
 
 fn g_find(node: Ptr, id: Ptr) -> Ptr:
     when node == 0:
@@ -178,6 +257,101 @@ fn g_ok(n: I32, what: Ptr, cond: Bool) -> Void:
     hub_fprintf(hub_stdout(), "G%d ok=0 %s\n" as Ptr, n, what)
     return
 
+# 像素补丁门的唯一裁判：hover 到 id → 读补丁产物；绕过 gui_app 缓存，在同一棵树
+# 上直接 fill + paint 得参照图；两者逐字节相同且补丁计数真涨才算过。两种帧共用
+# 这一份判据，避免「一条规则写三处」在新增密集帧时走样。
+fn g_patch_gate(tag: I32, id: Ptr) -> Void:
+    let w: Ptr = g_find(gui_app_root(), id)
+    when w == 0:
+        g_ok(tag, "像素补丁与整帧重画逐字节相同", false)
+        return
+    let a: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let p0: I32 = gui_app_cache_patch()
+    g_ev(DEV_MOTION, g_cx(w), g_cy(w), 0, 0, 0)
+    ga_idle()
+    let p1: I32 = gui_app_cache_patch()
+    g_snap(a)
+    let st: GuiStyle
+    when gui_theme_base(gui_theme_current(), st as Ptr) != GUI_ERR_OK:
+        g_ok(tag, "像素补丁与整帧重画逐字节相同", false)
+    else:
+        when gui_surface_fill(gui_app_surface(), hub_color_unpack_rgba(st.bg)) != GUI_ERR_OK:
+            g_ok(tag, "像素补丁与整帧重画逐字节相同", false)
+        else:
+            when gui_surface_paint(gui_app_surface(), gui_app_root()) < 0:
+                g_ok(tag, "像素补丁与整帧重画逐字节相同", false)
+            else:
+                g_snap(b)
+                g_ok(tag, "像素补丁与整帧重画逐字节相同", p1 > p0 && g_snap_eq(a, b) == 1)
+    hub_image_free(*(a as *HubImage))
+    hub_image_free(*(b as *HubImage))
+    ptr_free(a)
+    ptr_free(b)
+    return
+
+# 指针离开所有件：底图就是「无 hover」那一帧，贴回即收；逐字节同图 + 补丁计数
+# 真涨才算数（否则「离开」这一下会静默退化成整帧重画，帧率门看不见）。
+fn g_patch_out_gate(tag: I32) -> Void:
+    let a: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let p0: I32 = gui_app_cache_patch()
+    g_ev(DEV_MOTION, 0, 239, 0, 0, 0)
+    ga_idle()
+    let p1: I32 = gui_app_cache_patch()
+    g_snap(a)
+    let st: GuiStyle
+    when gui_theme_base(gui_theme_current(), st as Ptr) != GUI_ERR_OK:
+        g_ok(tag, "离开所有件走底图贴回且逐字节同图", false)
+    else:
+        when gui_surface_fill(gui_app_surface(), hub_color_unpack_rgba(st.bg)) != GUI_ERR_OK:
+            g_ok(tag, "离开所有件走底图贴回且逐字节同图", false)
+        else:
+            when gui_surface_paint(gui_app_surface(), gui_app_root()) < 0:
+                g_ok(tag, "离开所有件走底图贴回且逐字节同图", false)
+            else:
+                g_snap(b)
+                g_ok(tag, "离开所有件走底图贴回且逐字节同图", p1 > p0 && g_snap_eq(a, b) == 1)
+    hub_image_free(*(a as *HubImage))
+    hub_image_free(*(b as *HubImage))
+    ptr_free(a)
+    ptr_free(b)
+    return
+
+# 行悬停的反向门：这类帧不许走补丁（父的行底依赖子的父链），必须整帧重画，
+# 逐字节同图 + 退回计数真涨 + 补丁计数不涨，三条同时成立才算收口。
+fn g_patch_fallback_gate(tag: I32, id: Ptr) -> Void:
+    let w: Ptr = g_find(gui_app_root(), id)
+    when w == 0:
+        g_ok(tag, "父链行悬停退回整帧且逐字节同图", false)
+        return
+    let a: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let p0: I32 = gui_app_cache_patch()
+    let f0: I32 = gui_app_patch_fallback()
+    g_ev(DEV_MOTION, g_cx(w), g_cy(w), 0, 0, 0)
+    ga_idle()
+    let p1: I32 = gui_app_cache_patch()
+    let f1: I32 = gui_app_patch_fallback()
+    g_snap(a)
+    let st: GuiStyle
+    when gui_theme_base(gui_theme_current(), st as Ptr) != GUI_ERR_OK:
+        g_ok(tag, "父链行悬停退回整帧且逐字节同图", false)
+    else:
+        when gui_surface_fill(gui_app_surface(), hub_color_unpack_rgba(st.bg)) != GUI_ERR_OK:
+            g_ok(tag, "父链行悬停退回整帧且逐字节同图", false)
+        else:
+            when gui_surface_paint(gui_app_surface(), gui_app_root()) < 0:
+                g_ok(tag, "父链行悬停退回整帧且逐字节同图", false)
+            else:
+                g_snap(b)
+                g_ok(tag, "父链行悬停退回整帧且逐字节同图", p1 == p0 && f1 > f0 && g_snap_eq(a, b) == 1)
+    hub_image_free(*(a as *HubImage))
+    hub_image_free(*(b as *HubImage))
+    ptr_free(a)
+    ptr_free(b)
+    return
+
 # handler：抓点击件名（G3 的断言对象）
 fn g_on_click(hit: Ptr, evkind: I32) -> I32:
     when evkind != DEV_UP:
@@ -222,6 +396,62 @@ const F_MDLN: Ptr = "{\"page\":\"g\",\"rev\":23,\"tree\":{\"t\":\"pages\",\"i\":
 const F_DTI: Ptr = "{\"page\":\"g\",\"rev\":24,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"datetime\",\"i\":\"dt\",\"v\":\"2026-11-20 10:30\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"bt\",\"v\":\"外部按钮\",\"l\":{\"grow\":\"fit\"},\"x\":{\"click\":\"bt\"}}]}]}" as Ptr
 # §311 video 交互帧：video（v = 播放态词，素材不进帧文档 —— 程序内 attach）+ button 对照。
 const F_VIDEO: Ptr = "{\"page\":\"g\",\"rev\":25,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"video\",\"i\":\"vd\",\"v\":\"paused\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"bt\",\"v\":\"外部按钮\",\"l\":{\"grow\":\"fit\"},\"x\":{\"click\":\"bt\"}}]}]}" as Ptr
+# G38 缓存门专用帧（rev 26）：不带 video/image，重画不会踩「无素材视频 -209」那格旧账。
+const F_CACHE: Ptr = "{\"page\":\"g\",\"rev\":26,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"hd\",\"v\":\"缓存读数\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"bt\",\"v\":\"悬停我\",\"l\":{\"grow\":\"fit\"},\"x\":{\"click\":\"bt\"}}]}]}" as Ptr
+# G40 密集按钮帧（rev 27）：按钮只隔 2px，验证「实盒不交叠就走补丁」而不是
+# 一看见邻件就整帧退化；投影溢出由盒外还原腿负责，不能拿间隙当弃权理由。
+const F_DENSE: Ptr = "{\"page\":\"g\",\"rev\":27,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"pages\",\"i\":\"row\",\"l\":{\"dir\":\"h\",\"gap\":2,\"basis\":40,\"cross\":300},\"k\":[{\"t\":\"button\",\"i\":\"d0\",\"v\":\"甲\",\"l\":{\"basis\":72,\"cross\":36},\"x\":{\"click\":\"d0\"}},{\"t\":\"button\",\"i\":\"d1\",\"v\":\"乙\",\"l\":{\"basis\":72,\"cross\":36},\"x\":{\"click\":\"d1\"}},{\"t\":\"button\",\"i\":\"d2\",\"v\":\"丙\",\"l\":{\"basis\":72,\"cross\":36},\"x\":{\"click\":\"d2\"}},{\"t\":\"button\",\"i\":\"d3\",\"v\":\"丁\",\"l\":{\"basis\":72,\"cross\":36},\"x\":{\"click\":\"d3\"}}]}]}}" as Ptr
+# G41 行悬停帧（rev 28）：list_rows 的横条来自「hover 子的父链」，不是子自己的脸。
+# 只补画子会漏掉父的行底 —— 这类帧必须老实整帧重画，逐字节同图才算收口。
+const F_PATCHROWS: Ptr = "{\"page\":\"g\",\"rev\":28,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"list_rows\",\"i\":\"lw\",\"l\":{\"basis\":100},\"s\":{\"rows\":4},\"k\":[{\"t\":\"label\",\"i\":\"q0\",\"v\":\"行甲\",\"l\":{\"basis\":28}},{\"t\":\"label\",\"i\":\"q1\",\"v\":\"行乙\",\"l\":{\"basis\":28}},{\"t\":\"label\",\"i\":\"q2\",\"v\":\"行丙\",\"l\":{\"basis\":28}},{\"t\":\"label\",\"i\":\"q3\",\"v\":\"行丁\",\"l\":{\"basis\":28}}]}]}}" as Ptr
+
+# G47 静态铺脸层：同一棵树换 rev 两次，先禁缓存取参照帧，再开缓存逐字节对表。
+const F_FACE_OFF: Ptr = "{\"page\":\"g\",\"rev\":40,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"f0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f0\"}},{\"t\":\"button\",\"i\":\"f1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f1\"}}]}}" as Ptr
+const F_FACE_ON: Ptr = "{\"page\":\"g\",\"rev\":41,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"f0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f0\"}},{\"t\":\"button\",\"i\":\"f1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f1\"}}]}}" as Ptr
+const F_NOOP_OFF: Ptr = "{\"page\":\"g\",\"rev\":42,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"f0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f0\"}},{\"t\":\"button\",\"i\":\"f1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f1\"}}]}}" as Ptr
+const F_NOOP_ON: Ptr = "{\"page\":\"g\",\"rev\":43,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"f0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f0\"}},{\"t\":\"button\",\"i\":\"f1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"f1\"}}]}}" as Ptr
+# G50 脏矩阵帧：rev 50/52 同内容，51/53/54 同内容，只有按钮正文一字之差。
+# 先关脏矩阵取两张全量参照，再开脏矩阵按同序再走一遍，最后多送一帧同内容
+# 验零脏跳过；三条读数（hit/clean/full）各自真涨才算数。
+const F_DIRTY_A0: Ptr = "{\"page\":\"g\",\"rev\":50,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"dh\",\"v\":\"脏矩阵\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"db\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"db\"}}]}}" as Ptr
+const F_DIRTY_B0: Ptr = "{\"page\":\"g\",\"rev\":51,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"dh\",\"v\":\"脏矩阵\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"db\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"db\"}}]}}" as Ptr
+const F_DIRTY_A1: Ptr = "{\"page\":\"g\",\"rev\":52,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"dh\",\"v\":\"脏矩阵\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"db\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"db\"}}]}}" as Ptr
+const F_DIRTY_B1: Ptr = "{\"page\":\"g\",\"rev\":53,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"dh\",\"v\":\"脏矩阵\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"db\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"db\"}}]}}" as Ptr
+const F_DIRTY_B2: Ptr = "{\"page\":\"g\",\"rev\":54,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"dh\",\"v\":\"脏矩阵\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"db\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"db\"}}]}}" as Ptr
+# G51：节点增删的脏区。旧签名有而新树没有的件，必须把它的旧盒也算进脏区，
+# 否则「删掉一件」会在原来的位置留下上一帧的残影。
+const F_DIRTY_M0: Ptr = "{\"page\":\"g\",\"rev\":55,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"mh\",\"v\":\"增删\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"m1\",\"v\":\"甲\",\"l\":{\"basis\":36,\"cross\":96},\"x\":{\"click\":\"m1\"}},{\"t\":\"button\",\"i\":\"m2\",\"v\":\"乙\",\"l\":{\"basis\":36,\"cross\":96},\"x\":{\"click\":\"m2\"}}]}}" as Ptr
+const F_DIRTY_M1: Ptr = "{\"page\":\"g\",\"rev\":56,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"mh\",\"v\":\"增删\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"m1\",\"v\":\"甲\",\"l\":{\"basis\":36,\"cross\":96},\"x\":{\"click\":\"m1\"}}]}}" as Ptr
+const F_DIRTY_M2: Ptr = "{\"page\":\"g\",\"rev\":57,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"mh\",\"v\":\"增删\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"m1\",\"v\":\"甲\",\"l\":{\"basis\":36,\"cross\":96},\"x\":{\"click\":\"m1\"}},{\"t\":\"button\",\"i\":\"m2\",\"v\":\"乙\",\"l\":{\"basis\":36,\"cross\":96},\"x\":{\"click\":\"m2\"}}]}}" as Ptr
+const F_DIRTY_M3: Ptr = "{\"page\":\"g\",\"rev\":58,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"mh\",\"v\":\"增删\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"m1\",\"v\":\"甲\",\"l\":{\"basis\":36,\"cross\":96},\"x\":{\"click\":\"m1\"}}]}}" as Ptr
+const F_DIRTY_M4: Ptr = "{\"page\":\"g\",\"rev\":59,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"mh\",\"v\":\"增删\",\"l\":{\"grow\":\"fit\"}},{\"t\":\"button\",\"i\":\"m1\",\"v\":\"甲\",\"l\":{\"basis\":36,\"cross\":96},\"x\":{\"click\":\"m1\"}}]}}" as Ptr
+# G52：三件间距大于 2×GD_PAD（48px），只改第一件。脏矩形必须只落墨第一件，
+# 没变的兄弟不能被「容器盒相交 → 整棵子树 paint_one」连带重画。
+const F_DIRTY_S0: Ptr = "{\"page\":\"g\",\"rev\":60,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":60},\"k\":[{\"t\":\"button\",\"i\":\"s0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s0\"}},{\"t\":\"button\",\"i\":\"s1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s1\"}},{\"t\":\"button\",\"i\":\"s2\",\"v\":\"丙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s2\"}}]}}" as Ptr
+const F_DIRTY_S1: Ptr = "{\"page\":\"g\",\"rev\":61,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":60},\"k\":[{\"t\":\"button\",\"i\":\"s0\",\"v\":\"丁\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s0\"}},{\"t\":\"button\",\"i\":\"s1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s1\"}},{\"t\":\"button\",\"i\":\"s2\",\"v\":\"丙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s2\"}}]}}" as Ptr
+const F_DIRTY_S2: Ptr = "{\"page\":\"g\",\"rev\":62,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":60},\"k\":[{\"t\":\"button\",\"i\":\"s0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s0\"}},{\"t\":\"button\",\"i\":\"s1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s1\"}},{\"t\":\"button\",\"i\":\"s2\",\"v\":\"丙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s2\"}}]}}" as Ptr
+const F_DIRTY_S3: Ptr = "{\"page\":\"g\",\"rev\":63,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":60},\"k\":[{\"t\":\"button\",\"i\":\"s0\",\"v\":\"丁\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s0\"}},{\"t\":\"button\",\"i\":\"s1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s1\"}},{\"t\":\"button\",\"i\":\"s2\",\"v\":\"丙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"s2\"}}]}}" as Ptr
+# G53 烘字跳过：rev 70/72 同内容、71/73 同内容，只改第一件正文。
+# G54 增量树应用 步 2a：rev 升但 `tree` 逐字段全等，同页同 tpl。rev 80→81 同树。
+const F_SC0: Ptr = "{\"page\":\"g\",\"rev\":90,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_SC1: Ptr = "{\"page\":\"g\",\"rev\":91,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"乙\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_SC2: Ptr = "{\"page\":\"g\",\"rev\":92,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_SC3: Ptr = "{\"page\":\"g\",\"rev\":93,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"乙\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_QH0: Ptr = "{\"page\":\"g\",\"rev\":100,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_QH1: Ptr = "{\"page\":\"g\",\"rev\":101,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"乙\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_QH2: Ptr = "{\"page\":\"g\",\"rev\":102,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_QH3: Ptr = "{\"page\":\"g\",\"rev\":103,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"乙\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_QHE0: Ptr = "{\"page\":\"g\",\"rev\":104,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_QHE1: Ptr = "{\"page\":\"g\",\"rev\":105,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_SAME0: Ptr = "{\"page\":\"g\",\"rev\":80,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_SAME1: Ptr = "{\"page\":\"g\",\"rev\":81,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+
+const F_SAME2: Ptr = "{\"page\":\"g\",\"rev\":82,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_SAME3: Ptr = "{\"page\":\"g\",\"rev\":83,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"label\",\"i\":\"sa\",\"v\":\"甲\"},{\"t\":\"button\",\"i\":\"sb\",\"v\":\"ok\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"sb\"}}]}}" as Ptr
+const F_BAKE_A0: Ptr = "{\"page\":\"g\",\"rev\":70,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"b0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b0\"}},{\"t\":\"button\",\"i\":\"b1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b1\"}}]}}" as Ptr
+const F_BAKE_B0: Ptr = "{\"page\":\"g\",\"rev\":71,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"b0\",\"v\":\"丁\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b0\"}},{\"t\":\"button\",\"i\":\"b1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b1\"}}]}}" as Ptr
+const F_BAKE_A1: Ptr = "{\"page\":\"g\",\"rev\":72,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"b0\",\"v\":\"甲\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b0\"}},{\"t\":\"button\",\"i\":\"b1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b1\"}}]}}" as Ptr
+const F_BAKE_B1: Ptr = "{\"page\":\"g\",\"rev\":73,\"tree\":{\"t\":\"pages\",\"i\":\"r\",\"l\":{\"dir\":\"v\",\"gap\":4},\"k\":[{\"t\":\"button\",\"i\":\"b0\",\"v\":\"丁\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b0\"}},{\"t\":\"button\",\"i\":\"b1\",\"v\":\"乙\",\"l\":{\"basis\":40,\"cross\":96},\"x\":{\"click\":\"b1\"}}]}}" as Ptr
 
 # ----------------------------------------------------------------
 # 主流程
@@ -895,8 +1125,434 @@ fn main() -> I32:
             hub_video_free(*(vq as *HubVideo))
             ptr_free(vq)
 
-    hub_fprintf(hub_stdout(), "graded fail=%d frames=%d presents=%d events=%d routed=%d\n" as Ptr,
-        G_FAIL, gui_app_frames(), gui_app_presents(), gui_app_events(), gui_app_routed())
+    # —— G38 重画缓存（卡顿治理的可证伪读数）：纯 hover 只换状态色，不重烘不重排；
+    #    直调重画（modal 开合那一路）必须真重算，否则拿旧盒判命中会点到遮罩。
+    #    两次 MOTION 一进一出，保证 hover 指针真的换了；ga_idle 是 NEEDS 的消费点。
+    when gui_app_show_frame(F_CACHE) != GUI_ERR_OK:
+        g_ok(38, "纯 hover 复用布局缓存（命中增、重算不增）", false)
+    else:
+        let wb38: Ptr = g_find(gui_app_root(), "bt" as Ptr)
+        when wb38 == 0:
+            g_ok(38, "纯 hover 复用布局缓存（命中增、重算不增）", false)
+        else:
+            let vb38: Widget = *(wb38 as *Widget)
+            # 先把上一阶段残留的 NEEDS 和某一处的 hover 归零，再取基线；
+            # 否则「第一次悬停」可能只是消费旧旗，那一帧本就该真重算。
+            g_ev(DEV_MOTION, 315, 235, 0, 0, 0)
+            ga_idle()
+            let h0: I32 = gui_app_cache_hits()
+            let m0: I32 = gui_app_cache_miss()
+            g_ev(DEV_MOTION, g_cx(wb38), g_cy(wb38), 0, 0, 0)
+            ga_idle()
+            g_ev(DEV_MOTION, 315, 235, 0, 0, 0)
+            ga_idle()
+            let h1: I32 = gui_app_cache_hits()
+            let m1: I32 = gui_app_cache_miss()
+            g_ok(38, "纯 hover 复用布局缓存（命中增、重算不增）", h1 > h0 && m1 == m0 && vb38.box_w > 0)
+
+    # —— G39/G40 像素补丁的外部裁判：同一把 g_patch_gate 验两种帧形状，
+    #    G39 是 G38 留下的单按钮帧（不重派同 rev，stale 会拒），G40 是 2px
+    #    间隙的密集按钮帧。两条都要求补丁计数真涨且逐字节同图，只数 hit 不算数。
+    g_patch_gate(39, "bt" as Ptr)
+    when gui_app_show_frame(F_DENSE) != GUI_ERR_OK:
+        g_ok(40, "像素补丁与整帧重画逐字节相同", false)
+    else:
+        g_patch_gate(40, "d1" as Ptr)
+    when gui_app_show_frame(F_PATCHROWS) != GUI_ERR_OK:
+        g_ok(41, "父链行悬停退回整帧且逐字节同图", false)
+    else:
+        g_patch_fallback_gate(41, "q1" as Ptr)
+    g_patch_out_gate(42)
+
+    # —— G43/G44 present 边界口径自检（「尺寸一变图像错位」的第一现场）——
+    # 健康腿必须静默不误报；坏尺寸必须当场回码 + 打出两侧全部口径。
+    # 诊断行本身也进金标 —— 不许只验健康腿就宣布「有诊断」。
+    let img43: HubImage = *(gui_surface_pixels(gui_app_surface()) as *HubImage)
+    let w43: I32 = gui_surface_width(gui_app_surface())
+    let h43: I32 = gui_surface_height(gui_app_surface())
+    let st43: I32 = img43.row_stride as I32
+    let inst43: Ptr = gui_app_backend_inst()
+    g_ok(43, "present 口径自检健康腿不误报",
+        gui_app_present_check(img43, w43, h43, st43, inst43) == GUI_ERR_OK && gui_app_diag_bad() == 0)
+    let bad44: I32 = gui_app_present_check(img43, w43 + 1, h43, st43, inst43)
+    hub_fprintf(hub_stdout(), "G44 diag=%d %s\n" as Ptr, bad44,
+        gui_app_present_diag_line("test" as Ptr, img43, w43 + 1, h43, st43, inst43))
+    g_ok(44, "坏尺寸被 present 自检抓住", bad44 == GUI_ERR_SURFACE)
+
+    # —— G45 驱动级端到端：表面 → present 影子 → hub_gdi_pack_bgra（与 Win32
+    # blit 同一份口径）逐字节对表；坏 stride 必须拒绝，不许靠「看着有图」放行。
+    let out45: Ptr = ptr_alloc((w43 * h43 * 4) as U64)
+    let rc45: I32 = hub_gdi_pack_bgra(img43.pixels.data, w43, h43, st43, out45)
+    let ok45: I32 = 1
+    when rc45 != 0:
+        ok45 = 0
+    let y45: I32 = 0
+    loop:
+        when y45 >= h43:
+            break
+        let rs45: Ptr = ptr_add(img43.pixels.data, y45 * st43)
+        let rd45: Ptr = ptr_add(out45, y45 * w43 * 4)
+        let x45: I32 = 0
+        loop:
+            when x45 >= w43:
+                break
+            let s45: Ptr = ptr_add(rs45, x45 * 4)
+            let d45: Ptr = ptr_add(rd45, x45 * 4)
+            when ptr_read_u8(d45) != ptr_read_u8(ptr_add(s45, 2)):
+                ok45 = 0
+            when ptr_read_u8(ptr_add(d45, 1)) != ptr_read_u8(ptr_add(s45, 1)):
+                ok45 = 0
+            when ptr_read_u8(ptr_add(d45, 2)) != ptr_read_u8(s45):
+                ok45 = 0
+            when ptr_read_u8(ptr_add(d45, 3)) != 255 as U8:
+                ok45 = 0
+            x45 = x45 + 1
+        y45 = y45 + 1
+    let badst45: I32 = hub_gdi_pack_bgra(img43.pixels.data, w43, h43, st43 - 1, out45)
+    g_ok(45, "驱动级 BGRA 逐字节同图且坏 stride 出声", ok45 == 1 && badst45 == -1)
+    ptr_free(out45)
+
+    # —— G46 有行距源：3x2，每行 16 字节（w*4+4 填充）且 alpha=0。
+    # 若实现偷写 stride=w*4，第二行必错位、alpha 也不会压到 255 —— 双向可证伪。
+    let sw46: I32 = 3
+    let sh46: I32 = 2
+    let ss46: I32 = 16
+    let src46: Ptr = ptr_calloc((ss46 * sh46) as U64, 1 as U64)
+    let out46: Ptr = ptr_alloc((sw46 * sh46 * 4) as U64)
+    let yy46: I32 = 0
+    loop:
+        when yy46 >= sh46:
+            break
+        let row46: Ptr = ptr_add(src46, yy46 * ss46)
+        let xx46: I32 = 0
+        loop:
+            when xx46 >= sw46:
+                break
+            let p46: Ptr = ptr_add(row46, xx46 * 4)
+            let v46: I32 = yy46 * sw46 + xx46 + 1
+            ptr_write_u8(p46, v46 as U8)
+            ptr_write_u8(ptr_add(p46, 1), 10 as U8)
+            ptr_write_u8(ptr_add(p46, 2), (v46 + 100) as U8)
+            ptr_write_u8(ptr_add(p46, 3), 0 as U8)
+            xx46 = xx46 + 1
+        ptr_write_u8(ptr_add(row46, sw46 * 4), 238 as U8)  # 填充格：不许被读进像素
+        yy46 = yy46 + 1
+    let rc46: I32 = hub_gdi_pack_bgra(src46, sw46, sh46, ss46, out46)
+    let ok46: I32 = 1
+    when rc46 != 0:
+        ok46 = 0
+    let i46: I32 = 0
+    loop:
+        when i46 >= sw46 * sh46:
+            break
+        let s46: Ptr = ptr_add(src46, (i46 / sw46) * ss46 + (i46 % sw46) * 4)
+        let d46: Ptr = ptr_add(out46, i46 * 4)
+        when ptr_read_u8(d46) != ptr_read_u8(ptr_add(s46, 2)):
+            ok46 = 0
+        when ptr_read_u8(ptr_add(d46, 1)) != 10 as U8:
+            ok46 = 0
+        when ptr_read_u8(ptr_add(d46, 2)) != ptr_read_u8(s46):
+            ok46 = 0
+        when ptr_read_u8(ptr_add(d46, 3)) != 255 as U8:
+            ok46 = 0
+        i46 = i46 + 1
+    g_ok(46, "有行距源按 stride 逐行打包", ok46 == 1)
+    ptr_free(out46)
+    ptr_free(src46)
+
+    # —— G47 静态铺脸层：同一棵树换 rev 两次，先禁缓存取全量参照帧，再开缓存
+    # 逐字节对表。只数命中不算数：必须退回计数真涨（禁缓存腿真走原绘制）+ 命中
+    # 与未中都真发生（新键烘过、同键复用过）+ 两帧像素完全一致。
+    let a47: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b47: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    # 这两道门量的是 face 层自己的命中/退回；零脏跳过会让它们一帧都不画，
+    # 所以在 G47/G48 期间关掉脏矩阵，G50 再单独开。
+    gui_app_dirty_set_enabled(0)
+    gui_face_cache_set_enabled(0)
+    gui_face_cache_reset()
+    let off47: I32 = gui_app_show_frame(F_FACE_OFF)
+    g_snap(a47)
+    let fb47: I32 = gui_face_cache_fallback()
+    gui_face_cache_set_enabled(1)
+    gui_face_cache_reset()
+    let on47: I32 = gui_app_show_frame(F_FACE_ON)
+    g_snap(b47)
+    let h47: I32 = gui_face_cache_hits()
+    let m47: I32 = gui_face_cache_miss()
+    g_ok(47, "静态铺脸层与全量重画逐字节相同",
+        off47 == GUI_ERR_OK && on47 == GUI_ERR_OK && fb47 > 0 && h47 > 0 && m47 > 0 && g_snap_eq(a47, b47) == 1)
+    hub_image_free(*(a47 as *HubImage))
+    hub_image_free(*(b47 as *HubImage))
+    ptr_free(a47)
+    ptr_free(b47)
+
+    # —— G48 透明脸空转跳过：同一棵树换 rev，先关跳过取全量参照帧，再开跳过对表。
+    # 只省时间不算数：跳过计数必须真涨，且关/开两帧逐字节相同。
+    let a48: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b48: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    gui_face_noop_set_enabled(0)
+    gui_face_cache_reset()
+    let off48: I32 = gui_app_show_frame(F_NOOP_OFF)
+    g_snap(a48)
+    gui_face_noop_set_enabled(1)
+    gui_face_cache_reset()
+    let on48: I32 = gui_app_show_frame(F_NOOP_ON)
+    g_snap(b48)
+    let np48: I32 = gui_face_noop_skips()
+    g_ok(48, "透明脸空转跳过与全量重画逐字节相同",
+        off48 == GUI_ERR_OK && on48 == GUI_ERR_OK && np48 > 0 && g_snap_eq(a48, b48) == 1)
+    hub_image_free(*(a48 as *HubImage))
+    hub_image_free(*(b48 as *HubImage))
+    ptr_free(a48)
+    ptr_free(b48)
+    gui_app_dirty_set_enabled(1)
+
+    # —— G49 整面铺色快腿：六种格式/尺寸/颜色，和旧逐格腿逐字节比同（含哨兵尾区）。
+    let ok49: I32 = 1
+    when g_fill_eq(1, 1, HUB_IMG_FMT_RGBA as U8, 4 as U8, hub_color_rgba(247 as U8, 249 as U8, 252 as U8, 255 as U8)) == 0:
+        ok49 = 0
+    when g_fill_eq(3, 2, HUB_IMG_FMT_RGBA as U8, 4 as U8, hub_color_rgba(1 as U8, 2 as U8, 3 as U8, 4 as U8)) == 0:
+        ok49 = 0
+    when g_fill_eq(7, 3, HUB_IMG_FMT_RGB as U8, 3 as U8, hub_color_rgba(9 as U8, 80 as U8, 170 as U8, 255 as U8)) == 0:
+        ok49 = 0
+    when g_fill_eq(5, 1, HUB_IMG_FMT_GRAY as U8, 1 as U8, hub_color_rgba(123 as U8, 123 as U8, 123 as U8, 200 as U8)) == 0:
+        ok49 = 0
+    when g_fill_eq(2, 4, HUB_IMG_FMT_GRAYA as U8, 2 as U8, hub_color_rgba(40 as U8, 50 as U8, 60 as U8, 100 as U8)) == 0:
+        ok49 = 0
+    when g_fill_eq(9, 5, HUB_IMG_FMT_RGBA as U8, 4 as U8, hub_color_rgba(255 as U8, 0 as U8, 128 as U8, 17 as U8)) == 0:
+        ok49 = 0
+    g_ok(49, "整面铺色快腿与逐格参照逐字节相同", ok49 == 1)
+
+    # —— G50 保留式脏矩阵：关掉脏矩阵拿两张全量参照（内容必须真不同），
+    # 开脏矩阵按同序重走并逐字节对表，再送一帧同内容验零脏跳过。
+    let a50: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b50: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let c50: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let d50: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let e50: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let f0_50: I32 = gui_app_dirty_fulls()
+    gui_app_dirty_set_enabled(0)
+    let s50a: I32 = gui_app_show_frame(F_DIRTY_A0)
+    g_snap(a50)
+    let s50b: I32 = gui_app_show_frame(F_DIRTY_B0)
+    g_snap(b50)
+    let f1_50: I32 = gui_app_dirty_fulls()
+    gui_app_dirty_set_enabled(1)
+    let h0_50: I32 = gui_app_dirty_hits()
+    let c0_50: I32 = gui_app_dirty_cleans()
+    let s50c: I32 = gui_app_show_frame(F_DIRTY_A1)
+    g_snap(c50)
+    let s50d: I32 = gui_app_show_frame(F_DIRTY_B1)
+    g_snap(d50)
+    let s50e: I32 = gui_app_show_frame(F_DIRTY_B2)
+    g_snap(e50)
+    let h1_50: I32 = gui_app_dirty_hits()
+    let c1_50: I32 = gui_app_dirty_cleans()
+    g_ok(50, "脏矩阵与全量重画逐字节相同且零脏可跳过", s50a == GUI_ERR_OK && s50b == GUI_ERR_OK && s50c == GUI_ERR_OK && s50d == GUI_ERR_OK && s50e == GUI_ERR_OK && f1_50 > f0_50 && h1_50 > h0_50 && c1_50 > c0_50 && g_snap_eq(a50, b50) == 0 && g_snap_eq(a50, c50) == 1 && g_snap_eq(b50, d50) == 1 && g_snap_eq(b50, e50) == 1)
+    hub_image_free(*(a50 as *HubImage))
+    hub_image_free(*(b50 as *HubImage))
+    hub_image_free(*(c50 as *HubImage))
+    hub_image_free(*(d50 as *HubImage))
+    hub_image_free(*(e50 as *HubImage))
+    ptr_free(a50)
+    ptr_free(b50)
+    ptr_free(c50)
+    ptr_free(d50)
+    ptr_free(e50)
+
+    # —— G51 节点增删：删掉的件旧盒必须进脏区，新增的件新盒也必须进。
+    let a51: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b51: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let c51: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let d51: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let e51: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let h0_51: I32 = gui_app_dirty_hits()
+    let c0_51: I32 = gui_app_dirty_cleans()
+    gui_app_dirty_set_enabled(0)
+    let s51a: I32 = gui_app_show_frame(F_DIRTY_M0)
+    g_snap(a51)
+    let s51b: I32 = gui_app_show_frame(F_DIRTY_M1)
+    g_snap(b51)
+    gui_app_dirty_set_enabled(1)
+    let s51c: I32 = gui_app_show_frame(F_DIRTY_M2)
+    g_snap(c51)
+    let s51d: I32 = gui_app_show_frame(F_DIRTY_M3)
+    g_snap(d51)
+    let s51e: I32 = gui_app_show_frame(F_DIRTY_M4)
+    g_snap(e51)
+    g_ok(51, "节点增删的脏区与全量重画逐字节相同", s51a == GUI_ERR_OK && s51b == GUI_ERR_OK && s51c == GUI_ERR_OK && s51d == GUI_ERR_OK && s51e == GUI_ERR_OK && gui_app_dirty_hits() > h0_51 && gui_app_dirty_cleans() > c0_51 && g_snap_eq(a51, b51) == 0 && g_snap_eq(a51, c51) == 1 && g_snap_eq(b51, d51) == 1 && g_snap_eq(b51, e51) == 1)
+    hub_image_free(*(a51 as *HubImage))
+    hub_image_free(*(b51 as *HubImage))
+    hub_image_free(*(c51 as *HubImage))
+    hub_image_free(*(d51 as *HubImage))
+    hub_image_free(*(e51 as *HubImage))
+    ptr_free(a51)
+    ptr_free(b51)
+    ptr_free(c51)
+    ptr_free(d51)
+    ptr_free(e51)
+
+    # —— G52 自件重画：三件间距 60px > 2×GD_PAD，只改第一件。关脏矩阵量全量
+    # 正文落墨次数；开脏矩阵按同内容再走一遍，落墨数必须真降（没变的兄弟不能
+    # 被「容器盒相交 → 整棵子树 paint_one」连带重画），且像素逐字节同。
+    let a52: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b52: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let c52: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let s52a: I32 = gui_app_show_frame(F_DIRTY_S0)
+    gui_app_dirty_set_enabled(0)
+    let s52b: I32 = gui_app_show_frame(F_DIRTY_S1)
+    g_snap(a52)
+    let t0_52: I32 = gui_surface_calls_text()
+    let s52c: I32 = gui_app_show_frame(F_DIRTY_S2)
+    let tf_52: I32 = gui_surface_calls_text() - t0_52
+    g_snap(b52)
+    gui_app_dirty_set_enabled(1)
+    let t1_52: I32 = gui_surface_calls_text()
+    let s52e: I32 = gui_app_show_frame(F_DIRTY_S3)
+    let td_52: I32 = gui_surface_calls_text() - t1_52
+    g_snap(c52)
+    g_ok(52, "脏区只落墨相交自件且逐字节同全量", s52a == GUI_ERR_OK && s52b == GUI_ERR_OK && s52c == GUI_ERR_OK && s52e == GUI_ERR_OK && tf_52 >= 3 && td_52 < tf_52 && g_snap_eq(a52, b52) == 0 && g_snap_eq(a52, c52) == 1)
+    hub_image_free(*(a52 as *HubImage))
+    hub_image_free(*(b52 as *HubImage))
+    hub_image_free(*(c52 as *HubImage))
+    ptr_free(a52)
+    ptr_free(b52)
+    ptr_free(c52)
+    gui_app_dirty_set_enabled(1)
+
+    # —— G53 烘字跳过：关缓存拿两张全量参照，开缓存按同序重走并逐字节对表。
+    # miss 必须真降、hit 必须真涨；只比像素抓不到「烘字照旧逐码点重走」。
+    let a53: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b53: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let c53: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let d53: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    gui_app_dirty_set_enabled(0)
+    gui_app_bake_set_enabled(0)
+    gui_app_bake_reset()
+    let m0_53: I32 = gui_app_bake_miss()
+    let s53a: I32 = gui_app_show_frame(F_BAKE_A0)
+    g_snap(a53)
+    let s53b: I32 = gui_app_show_frame(F_BAKE_B0)
+    g_snap(b53)
+    let m1_53: I32 = gui_app_bake_miss() - m0_53
+    gui_app_bake_set_enabled(1)
+    gui_app_bake_reset()
+    let h0_53: I32 = gui_app_bake_hits()
+    let m2_53: I32 = gui_app_bake_miss()
+    let s53c: I32 = gui_app_show_frame(F_BAKE_A1)
+    g_snap(c53)
+    let s53d: I32 = gui_app_show_frame(F_BAKE_B1)
+    g_snap(d53)
+    let m3_53: I32 = gui_app_bake_miss() - m2_53
+    let h1_53: I32 = gui_app_bake_hits() - h0_53
+    g_ok(53, "烘字跳过与全量逐字节相同且命中真涨", s53a == GUI_ERR_OK && s53b == GUI_ERR_OK && s53c == GUI_ERR_OK && s53d == GUI_ERR_OK && m1_53 >= 2 && m3_53 < m1_53 && h1_53 > 0 && g_snap_eq(a53, c53) == 1 && g_snap_eq(b53, d53) == 1 && g_snap_eq(a53, b53) == 0)
+    hub_image_free(*(a53 as *HubImage))
+    hub_image_free(*(b53 as *HubImage))
+    hub_image_free(*(c53 as *HubImage))
+    hub_image_free(*(d53 as *HubImage))
+    ptr_free(a53)
+    ptr_free(b53)
+    ptr_free(c53)
+    ptr_free(d53)
+    gui_app_bake_set_enabled(1)
+    gui_app_dirty_set_enabled(1)
+
+    # —— G54 增量树应用 步 2a：同内容整树快路。关快路拿全量参照，开快路同序重走并逐字节对表；
+    # `skipped` 必须真涨、全量腿不许涨。只比像素抓不到「apply 照旧每帧全量重建」。
+    let a54: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b54: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    gui_app_dirty_set_enabled(0)
+    gui_win_apply_set_unchanged_enabled(0)
+    let k0_54: I32 = gui_win_apply_unchanged_skipped()
+    let s54a: I32 = gui_app_show_frame(F_SAME0)
+    let s54b: I32 = gui_app_show_frame(F_SAME1)
+    g_snap(a54)
+    let kf_54: I32 = gui_win_apply_unchanged_skipped() - k0_54
+    gui_win_apply_set_unchanged_enabled(1)
+    let k1_54: I32 = gui_win_apply_unchanged_skipped()
+    let s54c: I32 = gui_app_show_frame(F_SAME2)
+    let s54d: I32 = gui_app_show_frame(F_SAME3)
+    g_snap(b54)
+    let ki_54: I32 = gui_win_apply_unchanged_skipped() - k1_54
+    g_ok(54, "同内容整树快路逐字节同全量且命中真涨", s54a == GUI_ERR_OK && s54b == GUI_ERR_OK && s54c == GUI_ERR_OK && s54d == GUI_ERR_OK && kf_54 == 0 && ki_54 > 0 && g_snap_eq(a54, b54) == 1)
+    hub_image_free(*(a54 as *HubImage))
+    hub_image_free(*(b54 as *HubImage))
+    ptr_free(a54)
+    ptr_free(b54)
+    gui_win_apply_set_unchanged_enabled(1)
+    gui_app_dirty_set_enabled(1)
+
+    # —— G55 基线样式缓存：关缓存走原路拿逐字节参照，开缓存同序重走。
+    # 只比像素抓不到「缓存命中但拿错基线」：命中真涨 + 逐字节同，两条同时成立才算过。
+    let a55: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b55: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    gui_app_dirty_set_enabled(0)
+    a2ui_style_cache_reset()
+    a2ui_style_cache_set_enabled(0)
+    let h0_55: I32 = a2ui_style_cache_hits()
+    let s55a: I32 = gui_app_show_frame(F_SC0)
+    let s55b: I32 = gui_app_show_frame(F_SC1)
+    g_snap(a55)
+    let hoff_55: I32 = a2ui_style_cache_hits() - h0_55
+    a2ui_style_cache_reset()
+    a2ui_style_cache_set_enabled(1)
+    let h1_55: I32 = a2ui_style_cache_hits()
+    let s55c: I32 = gui_app_show_frame(F_SC2)
+    let s55d: I32 = gui_app_show_frame(F_SC3)
+    g_snap(b55)
+    let hon_55: I32 = a2ui_style_cache_hits() - h1_55
+    g_ok(55, "基线样式缓存逐字节同全量且命中真涨", s55a == GUI_ERR_OK && s55b == GUI_ERR_OK && s55c == GUI_ERR_OK && s55d == GUI_ERR_OK && hoff_55 == 0 && hon_55 > 0 && g_snap_eq(a55, b55) == 1)
+    hub_image_free(*(a55 as *HubImage))
+    hub_image_free(*(b55 as *HubImage))
+    ptr_free(a55)
+    ptr_free(b55)
+    a2ui_style_cache_set_enabled(1)
+    gui_app_dirty_set_enabled(1)
+
+
+    # —— G56 树判等快否证：哈希只提前否掉「必不等」，相等仍走原逐字节序列化判等。
+    # 换正文帧必须真否证且关/开逐字节同图；同内容帧必须仍进 pass 腿并保留 G54 的整树跳过，
+    # 否则「哈希把等价树误否」会让快路悄悄消失（像素同但性能回退，光比像素抓不到）。
+    let a56: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    let b56: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+    gui_app_dirty_set_enabled(0)
+    a2ui_tree_qh_reset()
+    a2ui_tree_qh_set_enabled(0)
+    let q0_56: I32 = a2ui_tree_qh_rejects()
+    let s56a: I32 = gui_app_show_frame(F_QH0)
+    let s56b: I32 = gui_app_show_frame(F_QH1)
+    g_snap(a56)
+    let qoff_56: I32 = a2ui_tree_qh_rejects() - q0_56
+    a2ui_tree_qh_reset()
+    a2ui_tree_qh_set_enabled(1)
+    let q1_56: I32 = a2ui_tree_qh_rejects()
+    let s56c: I32 = gui_app_show_frame(F_QH2)
+    let s56d: I32 = gui_app_show_frame(F_QH3)
+    g_snap(b56)
+    let qon_56: I32 = a2ui_tree_qh_rejects() - q1_56
+    a2ui_tree_qh_reset()
+    let p0_56: I32 = a2ui_tree_qh_passes()
+    let k0_56: I32 = gui_win_apply_unchanged_skipped()
+    let s56e: I32 = gui_app_show_frame(F_QHE0)
+    let s56f: I32 = gui_app_show_frame(F_QHE1)
+    let pon_56: I32 = a2ui_tree_qh_passes() - p0_56
+    let kin_56: I32 = gui_win_apply_unchanged_skipped() - k0_56
+    let ok56: Bool = s56a == GUI_ERR_OK && s56b == GUI_ERR_OK && s56c == GUI_ERR_OK && s56d == GUI_ERR_OK && s56e == GUI_ERR_OK && s56f == GUI_ERR_OK && qoff_56 == 0 && qon_56 > 0 && pon_56 > 0 && kin_56 > 0 && g_snap_eq(a56, b56) == 1
+    g_ok(56, "树判等快否证逐字节同全量且换正文真否证同内容仍跳过", ok56)
+    hub_image_free(*(a56 as *HubImage))
+    hub_image_free(*(b56 as *HubImage))
+    ptr_free(a56)
+    ptr_free(b56)
+    a2ui_tree_qh_set_enabled(1)
+    gui_app_dirty_set_enabled(1)
+
+    hub_fprintf(hub_stdout(), "graded fail=%d frames=%d presents=%d events=%d routed=%d cache_hit=%d cache_miss=%d patch=%d patch_full=%d face_hit=%d face_miss=%d face_fallback=%d face_noop=%d dirty_hit=%d dirty_clean=%d dirty_full=%d dirty_last=%d bake_hit=%d bake_miss=%d style_hit=%d style_miss=%d qh_reject=%d qh_pass=%d\n" as Ptr,
+        G_FAIL, gui_app_frames(), gui_app_presents(), gui_app_events(), gui_app_routed(),
+        gui_app_cache_hits(), gui_app_cache_miss(), gui_app_cache_patch(), gui_app_patch_fallback(),
+        gui_face_cache_hits(), gui_face_cache_miss(), gui_face_cache_fallback(), gui_face_noop_skips(),
+        gui_app_dirty_hits(), gui_app_dirty_cleans(), gui_app_dirty_fulls(), gui_app_dirty_last(),
+        gui_app_bake_hits(), gui_app_bake_miss(), a2ui_style_cache_hits(), a2ui_style_cache_miss(),
+        a2ui_tree_qh_rejects(), a2ui_tree_qh_passes())
     gui_app_shutdown()
     when G_FAIL != 0:
         return 1
