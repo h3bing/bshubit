@@ -109,6 +109,21 @@ if ! diff -u "$EXPECTED" "$GOT" > /dev/null; then
     echo "RESULT: FAIL"
     exit 1
 fi
-echo "PASS: GUI 自交互 43 项全过（含第 43 项零行·tall 格）、退出码与失败计数绑定、真窗口计数非零、九处字面落墨均过下界"
+# ---- 对照臂（D-17）：故意弄红第 43 项，门必须判红 ----
+# 「门全绿」只证明现在没坏；断言若被写死成恒真，正常臂照样绿（§291 恒红的门
+# 等于没有门）。--expect-fail 43 把第 43 项的期望取反（收尾项，后续无 phase
+# 读数变形），于是退出码应为 1、stderr 应出现 `selfplay 43 ok=0`。
+timeout 150 "$EXE" --window --selfplay --size 960x680 --expect-fail 43 \
+    > "$D/neg.out" 2> "$D/neg.err"
+nrc=$?
+NEG_RED=$(grep -c '^selfplay 43 ok=0 ' "$D/neg.err" || true)
+if [ "$nrc" = "0" ] || [ "${NEG_RED:-0}" -eq 0 ]; then
+    echo "FAIL: 对照臂没红（rc=$nrc，第 43 项 ok=0 行数=${NEG_RED:-0}）——"
+    echo "      断言可能被写死成恒真，或 --expect-fail 没生效；门必须先能判红"
+    echo "RESULT: FAIL"
+    exit 1
+fi
+echo "对照臂: rc=$nrc，第 43 项已弄红（ok=0 × ${NEG_RED}）⇒ 断言有灵敏度"
+echo "PASS: GUI 自交互 43 项全过（含第 43 项零行·tall 格）、退出码与失败计数绑定、真窗口计数非零、九处字面落墨均过下界，且对照臂可弄红"
 echo "RESULT: PASS"
 exit 0
