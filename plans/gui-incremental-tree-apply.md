@@ -139,3 +139,22 @@ hover/focus 指向被移植/释放节点时不 UAF；`widget_tree_free` 计数�
 - **命中/退回读数**：新增 `apply_inc_reused` / `apply_inc_rebuilt` / `apply_ms`，命中/未中/退回分开记账；
 - **不放松判据、不删金标**；每步都要先有可证伪读数再改实现；
 - **内存**：alloc/free 配平，`widget_tree_free` 不漏、`ir_model_free` 不双释、不释放仍被借用模型。
+
+---
+
+## 执行进度
+
+- 第 0 步（消第 3 遍 `a2ui_lay_walk`）：未做（仍写在设计里）。
+- 第 1 步 `a2ui_subtree_equal`：**完成**（`458ca4d`，`tests/cases/gui_subtree_equal.bs`）。
+- **第 2a 步（本轮落地，比原档 A 更窄的安全子集）：同内容整树快路。**
+  `gui_win_apply` 在 `rev` 升高 + 同页 + `tpl` 不变 + 旧树在场 + `a2ui_tree_equal_models(old,new)`
+  （对 `tree` 子树调 `a2ui_subtree_equal`）全真时：**跳过 `gui_frame_build`、不 `widget_tree_free`、
+  不换 `G_A2UI_MODEL`、不释放 old_model**，仅断 `w.focus` + `widget_pointer_state_clear`、
+  `w.revision` 更新、`needs_draw=1`、`gui_frame_free_model(G_A2UI_HEAD_MODEL)` 释放新解出的重复模型、
+  `gui_frame_discard()`。旧 Widget 地址不变，`GA_FOCUSED` 等由 `gui_app_show_frame` 照旧清零。
+  **门禁 G54**（`gui_interact_graded`）：关快路拿全量参照 vs 开快路同序重走，**逐字节相同** +
+  `gui_win_apply_unchanged_skipped` 真涨 + 全量腿不涨；`gui_win_apply_set_unchanged_enabled` 可关。
+  **33 道门禁 + pre-push + 7 PNG 逐字节全绿。**
+- **原档 A（未变子树局部移植）/ 第 3 步 / 第 4 步仍待做**：本轮只做**整树**快路；
+  「树里只改一个叶子」仍走 `gui_frame_build` 全量重建——那才是 `apply≈592ms` 的真正削减点，
+  需要 `a2ui_build` 改造 + 双模型所有权（见 §3.1）。本轮实测**同内容 rev-bump 帧 `apply→≈0`**。
