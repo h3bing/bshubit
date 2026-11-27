@@ -23,8 +23,10 @@
 #   ① 退出码必须 == fail 计数（demo 用 hub_win_quit(SP_FAILS)，这条钉住两者绑定）；
 #   ② 独立计数器（帧/present/事件/路由）必须 >0 —— 断言恒真不会影响它们；
 #   ③ 墨迹下界 >60 像素（防「阈值贴在噪声上」的恒真；当前基线 198~896，余量充足）。
-# ★恒真防护的边界要说清：本门**没有**注入式对照臂（把某个断言弄坏看它红不红）——
-#   那属于 gatebite 的机制，这里如实标注为已知边界，不假装覆盖了它。
+# ★恒真防护（§423/§424）：门内对照臂跑第二遍 `--expect-fail 43`，断言 rc==1 且
+#   stderr 出现 `selfplay 43 ok=0` ⇒ 断言有灵敏度；同一负档另经 **env 旋钮**
+#   `GUI_SP_EXPECT_FAIL` 接进 gatebite 的「注入—落档—还原」登记表（设 43 ⇒ 正常臂
+#   自己变红 ⇒ 门必须 FAIL）。默认不设 = 与接线前逐字节同一条命令。
 set -u
 cd "$(dirname "$0")/.."
 
@@ -42,7 +44,13 @@ D=".temp/gui_self_gate"
 rm -rf "$D"; mkdir -p "$D"
 
 # timeout 是外天赋终：门禁自己绝不能挂死（§298 的天花板纪律）
-timeout 150 "$EXE" --window --selfplay --size 960x680 \
+# GUI_SP_EXPECT_FAIL（env 旋钮，§424）：透传给 demo 的 --expect-fail N，让**这一档**
+# 能把自己按红 —— gatebite 的负档注入走的就是它。默认不设 ⇒ 数组空 ⇒ 命令不变。
+NEG_ARGS=()
+if [ -n "${GUI_SP_EXPECT_FAIL:-}" ]; then
+    NEG_ARGS=(--expect-fail "$GUI_SP_EXPECT_FAIL")
+fi
+timeout 150 "$EXE" --window --selfplay --size 960x680 ${NEG_ARGS[@]+"${NEG_ARGS[@]}"} \
     > "$D/sp.out" 2> "$D/sp.err"
 rc=$?
 

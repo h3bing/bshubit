@@ -266,11 +266,14 @@ bin/gui_demo_tabs --out out/gui_demo       # 显式无头：八页 PNG → out/g
 ```
 
 - `--selfplay` 不是「调函数假装点击」：它由 idle tick 驱动状态机，用
-  门的**对照臂**：正常臂全绿后再跑一遍 `--selfplay --expect-fail 43`（把第 43 项
-  的期望取反，只翻期望不碰状态机），断言它 rc=1 且 `selfplay 43 ok=0` ——
-  证明「断言坏了自己会红」（D-17，§423）。
   `hub_win_post` 往**自己的窗口**投真 Win32 消息（点击 / 键入 / Tab / 滚轮 / resize），
   走 `WndProc → 事件桥 → gui_app_route` 全链路，所以它验的是真窗口那条腿。
+- 门的**对照臂**：正常臂全绿后再跑一遍 `--selfplay --expect-fail 43`（把第 43 项
+  的期望取反，只翻期望不碰状态机），断言它 rc=1 且 `selfplay 43 ok=0` ——
+  证明「断言坏了自己会红」（D-17，§423）。同一负档另经 **env 旋钮**
+  `GUI_SP_EXPECT_FAIL`（默认不设 ⇒ 正常臂命令逐字节不变）接进 gatebite 的
+  「注入—落档—还原」登记表：`gui-selfplay-negfail` 设 43 ⇒ 自交互 43 项掉到 42、
+  退出码 0→1 ⇒ 金标对表不符 ⇒ 门必须 FAIL（§424）。
 - 断言覆盖：页签切换、输入聚焦与键入、Home/Delete 编辑、Tab 焦点环（含回绕）、
   单选、折叠收展、列表滚轮（真消息 → 命中 → scroll>0）、**全量页 12 类同屏且各有盒**、
   **多例页两输入缓冲互不串**、窗口 resize 重排；滚动态与 resize 后各落一张 PNG 作证据。

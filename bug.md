@@ -37985,3 +37985,20 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   断言 rc==1 且 stderr 含 `selfplay 43 ok=0`；实测 rc=1、ok=0 × 1，门 PASS。
 - 双编译器：gui_demo_tabs 两路 md5 一致（256feb5a429949c3d643f3c6d43695d4）。
 - 剩余：把这一档接进 `gatebite` 的「注入—落档—还原」登记表（D-17 消账②），本轮未做。
+## §424 负档接进 gatebite：门多一个 env 旋钮，登记表多一条「注入—落档—还原」（D-17 消账②）
+
+- 病（D-17 剩余半）：§423 的对照臂证明「断言会红」，但它活在**门脚本里** ——
+  门之外没有任何东西证明「这一档的红能穿到聚合器那一圈、且这条注入可重跑」。
+  登记表（tests/tools/inject_gate_bite.py）此前 10 条没有一条落在 gui_selfplay_gate。
+- 做法：门加 **env 旋钮** `GUI_SP_EXPECT_FAIL`（默认不设 ⇒ `NEG_ARGS` 空数组 ⇒
+  正常臂那条命令与接线前逐字节相同）；登记表新增 `gui-selfplay-negfail`：
+  `env={"GUI_SP_EXPECT_FAIL": "43"}` ⇒ 自交互 ok_count 43→42、退出码 0→1 ⇒
+  金标对表不符 ⇒ 门必须 FAIL；还原 = 不传这个 env（不落盘、无残留可验）。
+  ★选 env 而不是 append/files：被测的是**运行参数**，改文件会连带碰源码语料；
+  也★不换假交付件：那条量的是另一半（判线缺席即红），与本条分家。
+- 读数（三档实测，--only=gui-selfplay-negfail）：基线 PASS/rc0/25.421s、
+  注入 FAIL/rc1/13.207s、还原 PASS/rc0/24.999s —— 三档全落位；
+  另单独跑一遍聚合器核实红因：`FAIL: 自交互读数与金标不一致` + `RESULT: FAIL`。
+- 文档同步：README §3.4（顺手修好被 §423 插断的那句「它由 idle tick 驱动状态机，用…」）、
+  DEBT D-17（现状改已落地，并删掉重复登记的一行）。
+
