@@ -55,11 +55,13 @@ bsAgent 需要文档解析、网络通讯、机器学习三块能力。按常规
 Debian / Ubuntu：
 
 ```bash
-sudo apt install build-essential libtcc-dev tcc zlib1g-dev
+sudo apt install libtcc-dev tcc zlib1g-dev
 ```
 
+- 引导编译器**默认用 `tcc` 编译**（整条构建链只需 tcc + python，不再依赖 gcc）；要换回 gcc：`make CC=gcc`，此时再装 `build-essential`。
 - `libtcc` **必须 0.9.27**（内嵌 C 后端，行为锚定此版本）；`tcc` 包提供 TCC 自带的 `<stddef.h>` 等系统头，缺一即构建失败。
 - 装了 `libtcc-dev` 却没装 `tcc`，构建时会报 `include file 'stddef.h' not found`。
+- 自建 tcc 装在**非标准前缀**（`~/.local`、`/opt`、conda、nix）时，用 `make LIBTCC_DIR=<prefix>`（约定 `include/libtcc.h`、`lib/libtcc.a`）。
 - Windows 用 MinGW-w64 + Git Bash；内嵌 TCC 运行时随仓库提供（`tcc/`），不必单独装。
 
 完整依赖与平台矩阵见 [`DEPENDENCIES.md`](DEPENDENCIES.md)。
@@ -67,7 +69,7 @@ sudo apt install build-essential libtcc-dev tcc zlib1g-dev
 ### 2. 构建
 
 ```bash
-make            # ① 编译 C 引导器 → bin/bscc（实测约 3 秒）
+make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出 bshost / bslsp / bsagent / bsclientgui（实测约 4.5 秒）
 ```
 
