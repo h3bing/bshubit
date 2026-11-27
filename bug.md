@@ -37604,3 +37604,26 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 实测（20 件 / 200 帧交替改首件）：`bake=298→15ms`、`wall=1172→856ms`，
   `hits=3781 miss=219`；paint 与正文落墨次数未回退。layout≈93ms 仍按全树走，
   是下一段先量再做的地方。
+
+
+## §357（2026-11-27）基线样式缓存：先量后做，`a2ui_style` 才是 `gui_frame_build` 的真大头
+- 增量树应用把 `gui_frame_specs` 产表两遍→一遍（第 0 步）之后，量测仍显示
+  `apply≈592ms` 不动。定点量 20 件 / 200 帧 headless：`gui_frame_build=438ms`，
+  把 `a2ui_style` 临时短路后 **=75ms** —— 每节点那两趟 `gui_theme_kind_style`
+  （`gui_theme_base` + `kinds` 覆盖各走一遍 IR）占 build 的 **83%**。
+  相比搬运 `Widget` 所有权（单父 + 共享 next + style/impl 单所有权 + node_id/text
+  借用模型，error-atomic 无法在本轮确证），这是**不动所有权就能拿到的真削减点**。
+- 修法：新增 32 槽 `A2uiStyleCacheEntry`，键 = **主题代际 + 主题指针 + kind 原串逐字节**
+  （不是哈希：碰撞会拿错基线画错像素；也不是 kind 指针：它指向每帧 IR arena，
+  实测 4000 次全 miss）。只在节点没写 `s` 时进缓存；写了 `s` 的节点仍走原路，
+  且 `s` 键名闭集校验一步不少。命中只省那两趟 IR 遍历：**GuiStyle 仍每节点独立
+  `ptr_calloc` + `WIDGET_STYLE_OWNED`**，归属/释放/失败出参口径一字未改。
+  主题 `set_current` 与 `free` 都自增代际，同一块主题内存重载也不会拿旧基线。
+- 读数陷阱：第一版用 kind 指针作键，`hits=0 miss=4000`；改内容哈希后
+  `build=71ms hits=3998`；再用原串逐字节取代哈希，`build=77ms hits=3998`
+  —— 省下的时间几乎全在 IR 遍历，比对 16 字节的代价可以忽略。
+- 判据（G55）：关缓存拿两张全量参照，开缓存同序重走并逐字节对表，要求
+  `style_hit` 真涨、关腿 `hits==0`；错帧不写缓存、主题换代即失效由代际键保证。
+- 实测（20 件 / 200 帧）：`build=438→77ms`（≈5.7×）。不动 `Widget` 所有权、
+  不动树结构、不动 G52/G53 落墨与烘字路径；A1（未变子树局部移植）仍按
+  「两阶段 + 原位回滚 + 双模型」要求留待能完整验证时做。

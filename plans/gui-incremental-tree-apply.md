@@ -151,6 +151,12 @@ hover/focus 指向被移植/释放节点时不 UAF；`widget_tree_free` 计数�
   含"先计数再产表"与 `cap` 不足/junk/fr-全零负路）；`gui_frame_build` 的 `a2ui_lay_check`
   **仍保留**（"`l` 判在建树之前"+ 错误顺序 pinned，不动）。**33 道 + pre-push + 7 PNG + ckb 全绿。**
   布局 `a2ui_lay_walk` 总遍数 3→2。
+- **旁路（G55，量后新增，不动所有权）：基线样式缓存。** 定点量测发现 `gui_frame_build`
+  的 83% 花在 `a2ui_style` 的 `gui_theme_kind_style` 两趟 IR 遍历（438ms→短路后 75ms），
+  与树搬运无关。新增 32 槽缓存，键 =(主题代际, 主题指针, kind 原串逐字节)，只在节点无 `s`
+  时命中；GuiStyle 仍每节点独立分配 + owned，失败/错误码/`s` 校验全走原路。
+  20 件 200 帧 `build=438→77ms`。G55 关/开逐字节对表 + `style_hit` 真涨；全量门禁绿。
+  **A1 仍未落地**：本条不替代 §3.3 档 A，只是把原本最大的 build 开销先拿掉。
 - 第 1 步 `a2ui_subtree_equal`：**完成**（`458ca4d`，`tests/cases/gui_subtree_equal.bs`）。
 - **第 2a 步（本轮落地，比原档 A 更窄的安全子集）：同内容整树快路。**
   `gui_win_apply` 在 `rev` 升高 + 同页 + `tpl` 不变 + 旧树在场 + `a2ui_tree_equal_models(old,new)`

@@ -1354,3 +1354,16 @@ select 与 input 同为字段件故同尺。
   其余字号回退单色）；COLR 矢量栅格化已落地、上屏管线接链（gui_fontset 矢量腿挂链）记账后续。
 
 > AI生成
+
+
+### 15.5 解帧侧基线样式缓存（G55，2026-11-27）
+
+- `a2ui_style` 对**没写 `s`** 的节点做 32 槽基线缓存，键 =
+  (主题代际, 主题指针, kind 原串逐字节)；主题 `set_current`/`free` 换代际即整表失效。
+  写 `s` 的节点仍走原路（`s` 键名闭集校验不跳过）。GuiStyle 仍每节点独立分配 +
+  `WIDGET_STYLE_OWNED`，归属/释放/失败出参口径不变。
+- 实测 20 件 / 200 帧：`gui_frame_build 438→77ms`（`a2ui_style` 占原 build 的 83%）。
+  G55 关/开缓存逐字节同图 + `style_hit` 真涨；读口
+  `a2ui_style_cache_hits/miss/reset/set_enabled/enabled`。
+- 这不等于增量树应用：未变子树的 Widget 移植（A1）仍未落地，见
+  `plans/gui-incremental-tree-apply.md`。
