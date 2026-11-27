@@ -311,7 +311,10 @@ bin/gui_demo_tabs --out out/gui_demo       # 显式无头：八页 PNG → out/g
   双格计数 `G_TEXT_ZERO_ROWS_TALL/SHORT`：tall = `box_h >= line_px` 却零行（纯排版层
   矛盾），short = 盒太矮/滚动出窗行；`gui_app` 转发两格，selfplay 第 43 项断言
   tall==0 并印 `selfplay zero-rows: tall=0 short=112`。short 格今天 112 是预期
-  （多行件按可视高截断），它只读不判。
+  （多行件按可视高截断），它只读不判。同日的 `sp_thresh(id)` 把**阈值本身**也读
+  出来：按钮 box_h=48 need=44(pad 10+10 line 24)、单行 box_h=38 need=40 ——
+  **38<40 却墨迹 1582**：这条读数同时是「事前公式预检必误报」的活证据
+  （input_line 的可绘区不是整盒减双 pad）；只读不判，件型算法差异决定它不能当判据。
 - 资源自定位：按 `<exe>/resource` → `<exe>/../resource` → 原相对路径找；
   **发布包 = exe + resource/ 目录**，拷到任意目录都能跑（已在仓库根与独立目录两处实测）。
 

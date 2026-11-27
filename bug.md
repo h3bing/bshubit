@@ -37965,3 +37965,11 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   short 只读不判）；DEBT D-19 删重复旧块（同一条规则写两处；debt_ledger 的 awk
   按 `^## ` 分节，重复块落在同一 body 内、只校验首块，读不出重复——重复块是净负债），
   现状改「部分落地」、消账改 ①已否 ②已落 ③未做（line_px/pad_v 来源接 GuiStyle 读取处）。
+- 消账③（同日）：demo 加 `sp_thresh(id)` 读数（**只读不判**）——印出当前主题解出的
+  `need = pad_t+pad_b+line_px` 三分量与实测 `box_h`。实测（webadmin）按钮 kind=8
+  box_h=48 need=44(pad 10+10 line 24) 余量 4；单行 kind=1 box_h=38 need=40(pad 8+8
+  line 24) —— **38<40 却墨迹 1582**：同一条读数就是「事前公式预检必误报」的活证据
+  （input_line 的可绘区不是整盒减双 pad），也划出 need 公式的适用边界（只对整盒排字
+  的件型成立）；多行 kind=2 box_h=60 need=40。三页九件读数留在 selfplay stderr，
+  门不抓它：它是给人看的量具，件型算法差异决定它不能当判据（能当判据的只有第 43 项
+  那种排版层自报）。

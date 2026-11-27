@@ -358,8 +358,8 @@
 
 - 登记: 2026-11-25
 - 严重度: P3
-- 现状: 部分落地（§422：绘制路径双格计数已加，selfplay 第 43 项断言 tall==0；
-  事前公式预检方案被否定——见下「现象」补记）
+- 现状: 基本落地（§422：双格计数 + 第 43 项断言 tall==0 + sp_thresh 阈值读数；
+  剩「事前公式预检」已否定不做——见下「现象」补记）
 - 现象: 文本件盒高 < `pad_v×2 + line_px` 时**静默无字**——`gui_text_layout` 排不
   出行就返回零行，不报错。§417② 是基线样式常量 34；§418 换主题后阈值走；
   §421 合并带入 webadmin.json（font 16 / line 24 / button pad [18,10]）后阈值
@@ -374,8 +374,11 @@
   全树遍历读到非当前页残留盒），不做；②（**已落**，§422）`gui_text_layout` 加双格
   计数 `G_TEXT_ZERO_ROWS_TALL/SHORT`（tall=`box_h>=line_px` 却零行=纯排版层矛盾；
   short=容器太矮/滚出窗行），`gui_app` 转发、selfplay 第 43 项断言 tall==0
-  （实测 tall=0 short=112）；③仍未做：把 `line_px`/`pad_v` 来源接到 `GuiStyle`
-  读取处，让「为什么阈值是这个数」在代码里可读（②的计数只报数，不解释来由）。
+  （实测 tall=0 short=112）；③（**已落**，§422 同日）demo 加 `sp_thresh(id)` 读数：印出当前主题解出的
+  `need=pad_t+pad_b+line_px` 三分量与实测 `box_h`。实测（webadmin）按钮
+  box_h=48 need=44 余量 4；单行 box_h=38 need=40 —— **38<40 却墨迹 1582**，
+  这条读数同时是「事前公式预检必误报」的活证据（input_line 可绘区不是整盒减
+  双 pad）。读数只读不判（件型算法差异决定它不能当判据），留在 selfplay stderr。
 
 ## D-20 bscc 在 libtcc 编译失败后 segfault：真实错误被崩溃掩盖
 
