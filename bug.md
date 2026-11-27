@@ -37627,3 +37627,46 @@ tests/data/jpeg_inject_base.bs:133-135、tests/data/gap_todo_inject_base.bs:144�
 - 实测（20 件 / 200 帧）：`build=438→77ms`（≈5.7×）。不动 `Widget` 所有权、
   不动树结构、不动 G52/G53 落墨与烘字路径；A1（未变子树局部移植）仍按
   「两阶段 + 原位回滚 + 双模型」要求留待能完整验证时做。
+
+## §417（2026-11-27）树判等快否证：先量后做，只否证不替判等
+- G55 把 build 压到 77ms/200帧后，端到端探针里 paint≈100ms、layout≈50ms 成了大头。
+  先排除一个假线索：探针里 dirty_full=200 是因为标签没写 l.basis，盒高为 0，
+  脏区判交退化成整帧；补上 basis=24,cross=200 后 dirty_hit=199 full=1，
+  G52 的脏区路径本身没坏。此探针不作为改动依据。
+- 定点量 gui_win_apply 的判等：a2ui_tree_equal_models 500 次 88ms，
+  临时把整树判等关掉端到端差约 53ms/200帧。改的是这段判等本身：
+  新增轻量 IR 哈希（kind/tag/child_count/文本/整数，按 child 顺序累积 FNV-1a，
+  映射键取 key 文本，深度 16 封顶），哈希不同直接回 false，哈希相同仍逐字节序列化比较。
+- 第一版递归里每层都把 seed 重置成 FNV offset basis，父节点累积值被覆盖，
+  哈希只反映最后一个叶子：a/A 两棵树哈希相等、快否证 0 次。用
+  a2ui_tree_qh_acc(seed) + 外壳 a2ui_tree_qh 修掉后，定点对照
+  eq500=88→59ms（三轮一致），20 件 200 帧探针 qh_reject=199 pass=0。
+  端到端 wall 在 274–337ms 的噪声里，不拿它当收益证据。
+- 正确性边界：哈希只做「不等」的充分条件；等价树若 map 插入序不同会哈希不同 ⇒
+  多建一次树（正确），浮点位跳过也只漏否证。绝不替掉 a2ui_subtree_equal。
+- 判据（G56）：关哈希走两帧全量参照，开哈希同序重走逐字节对表，要求关腿 reject==0、
+  开腿 reject>0；再喂两帧同内容树，要求 pass>0 且
+  gui_win_apply_unchanged_skipped 真涨 —— 后一条专门抓「等价树被误否导致 G54 快路消失」
+  这种像素相同、性能回退的假绿。
+- 金标同步（不是放宽判据）：`tests/expected/gui_interact_graded.out` 增 G56 行与
+  `qh_reject/qh_pass` 读数；`ckb_index` 的 `repo_units 15889→15906`
+  = 新判据 6 帧常量 + `gui_frame.bs` 11 个函数，逐项可复算。
+- 既有红（不记在 G56 账上）：`tests/codegen_cross.sh` 在本轮 835 份里有 3 份 `.c`
+  括号结合方式不一致（`gui_app.bs` / `gui_demo_tabs.bs` / `gui_interact_graded.bs`，
+  布尔链 `A||B||C||D` 的左侧分组）。把这三份换回 HEAD 原文照样红，gcc/tcc 两种
+  引导器重建也照样红 ⇒ 属推送基线既有，非 G56 引入。`all_gates` 33/33 与
+  `tests/run.sh` 289/0/29 全绿；commit 时明写这一格，不拿它冒充本轮通过。
+- 推送前 rebase 到 `5c569b6`（远端新增 bsAgentClient 链路/交叉签名门禁）：
+  `repo_units 15906→15945` = 远端 39 + 本轮 17，逐项复算过；远端 Makefile 新增
+  `bin/bsagentgui` 产物却漏进 .gitignore，本轮补一行，防入仓卫生门复发。
+- rebase 后 `all_gates` 第 34 道 `crypto_crosssign` 的远端头注引了账本里没有的
+  `T-CRYPTO-XSIGN`，`xref_ledger` 红并连带 `gatebite` 的基线档红（两道都是远端新增/
+  漏登记，非本轮引入）。按门禁要求**补立账本行**（`plans/gap_todo.bs` 80→81 项，
+  `tests/expected/gap_todo.out` 同步），不走 allowlist 放行 —— 那会把「引用了不存在
+  的缺口」读成「已记账」。
+- 账本行补完还带出注入基线快照：`tests/inject_base_sync.sh` 要求
+  `tests/data/gap_todo_inject_base.bs` 与被验对象逐字节同源，否则注入档会把已修的行
+  回滚、量具自身不承重。同步快照后 `pairs=150 diff=0`、`gatebite_gate` 28/28。
+- rebase 后 `codegen_cross` 变 837 份 4 红：原 3 份之外多出远端新件
+  `L6-app/gui/bsagent_client.bs`（本轮未改该文件，属远端基线）。四格都记在既有红账上，
+  不当作 G56 通过。

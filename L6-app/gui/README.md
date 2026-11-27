@@ -1367,3 +1367,17 @@ select 与 input 同为字段件故同尺。
   `a2ui_style_cache_hits/miss/reset/set_enabled/enabled`。
 - 这不等于增量树应用：未变子树的 Widget 移植（A1）仍未落地，见
   `plans/gui-incremental-tree-apply.md`。
+
+### 15.6 树判等快否证（G56，2026-11-27）
+
+- `a2ui_tree_equal_models` 在 G54 快路与 G55 之后的负载里每帧把两棵树各序列化一遍；
+  换正文帧（20 件交替改首件）这段白花约 53ms/200帧。新增 **只用于提前否证** 的
+  IR 轻量哈希：哈希不同 ⇒ 两棵必不等，直接回 false；哈希相同 ⇒ 仍走原
+  `a2ui_subtree_equal` 逐字节判等，判据一字未改。哈希按 child 顺序混
+  kind/tag/子数/文本/整数；map 插入序不同可能白走一趟全量判等（正确、只是慢），
+  浮点跳过也只会漏否证，不会把不等的树判成相等。
+- 定点量测（500 次判等，重复三轮一致）：**88→59ms**。端到端 20 件 / 200 帧
+  wall 在噪声区间内（约 300ms），不夸大。读口
+  `a2ui_tree_qh_rejects/passes/reset/set_enabled/enabled`；
+  G56 关腿拿两张全量参照、开腿逐字节对表，要求换正文真否证、同内容仍 pass 且
+  G54 的整树跳过还在（只比像素抓不到等价树被误否的性能回退）。

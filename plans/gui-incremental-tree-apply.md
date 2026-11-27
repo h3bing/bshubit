@@ -157,6 +157,10 @@ hover/focus 指向被移植/释放节点时不 UAF；`widget_tree_free` 计数�
   时命中；GuiStyle 仍每节点独立分配 + owned，失败/错误码/`s` 校验全走原路。
   20 件 200 帧 `build=438→77ms`。G55 关/开逐字节对表 + `style_hit` 真涨；全量门禁绿。
   **A1 仍未落地**：本条不替代 §3.3 档 A，只是把原本最大的 build 开销先拿掉。
+- **旁路（G56，量后新增）：树判等快否证。** 500 次 `a2ui_tree_equal_models`
+  定点 **88→59ms**。IR 轻量哈希只提前否掉「必不等」，相同仍走
+  `a2ui_subtree_equal` 逐字节判等；G56 关/开逐字节对表 + 换正文真否证 +
+  同内容仍 pass 且 G54 跳过还在。A1 仍未落地，本条不替代档 A。
 - 第 1 步 `a2ui_subtree_equal`：**完成**（`458ca4d`，`tests/cases/gui_subtree_equal.bs`）。
 - **第 2a 步（本轮落地，比原档 A 更窄的安全子集）：同内容整树快路。**
   `gui_win_apply` 在 `rev` 升高 + 同页 + `tpl` 不变 + 旧树在场 + `a2ui_tree_equal_models(old,new)`
