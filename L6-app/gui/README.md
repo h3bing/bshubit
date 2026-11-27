@@ -261,7 +261,7 @@ checkbox 四件输入件、divider 分节、按钮的禁用件与可用件同屏
 ```
 bin/gui_demo_tabs                          # 默认：真窗口（点得动、滚得动、随窗变）
 bin/gui_demo_tabs --autoclose 1500         # 真窗口 + 1.5s 后自己退（冒烟用）
-bin/gui_demo_tabs --selfplay               # 真窗口 + 42 项自交互断言，退出码 = 失败项数
+bin/gui_demo_tabs --selfplay               # 真窗口 + 43 项自交互断言，退出码 = 失败项数
 bin/gui_demo_tabs --out out/gui_demo       # 显式无头：八页 PNG → out/gui_demo/*.png
 ```
 
@@ -302,6 +302,16 @@ bin/gui_demo_tabs --out out/gui_demo       # 显式无头：八页 PNG → out/g
   tab5/tab6 的 basis 手写小于固有高：button 36<40 / input 34<38 / multi 54<60，
   可绘区容不下一行 ⇒ gui_text_layout 返回零行 ⇒ 不报错、只是没字）。现 basis
   全部按度量腿取值（含 row1 312、left gap 6），六处墨迹读数 198~896，阈值 60 留 3 倍余量。
+  §422 补 **43**：**零行·tall 格**——把「想排却零行」从状态变成读数。第 35/36/37
+  项是像素级探针，专治「画失败了/没落墨」，而这条哑路在它们全绿时依然存在：
+  `gui_text_layout` 对 `full>0`（想排行数>0）却 `line_count==0` 的调用**不报错**。
+  量具必须做在排版层而不是装配层：装配层遍历全树做「盒高 < pad_t+pad_b+line_px」
+  的事前公式预检试过、**否定**（误报 21 处——各件型可绘区算法不同，且全树遍历读到
+  非当前页的残留盒）；只有排版自己知道 full 与 line_count。于是 `gui_text.bs` 加
+  双格计数 `G_TEXT_ZERO_ROWS_TALL/SHORT`：tall = `box_h >= line_px` 却零行（纯排版层
+  矛盾），short = 盒太矮/滚动出窗行；`gui_app` 转发两格，selfplay 第 43 项断言
+  tall==0 并印 `selfplay zero-rows: tall=0 short=112`。short 格今天 112 是预期
+  （多行件按可视高截断），它只读不判。
 - 资源自定位：按 `<exe>/resource` → `<exe>/../resource` → 原相对路径找；
   **发布包 = exe + resource/ 目录**，拷到任意目录都能跑（已在仓库根与独立目录两处实测）。
 

@@ -5,7 +5,7 @@
 #
 # 被测的是**交付件本身**（bin/gui_demo_tabs.exe 在 Windows 真窗口下的 --selfplay），
 # 不是重述一遍它的逻辑 —— 「真消息进 Win32 队列、命中件收到、状态翻对」这三件事
-# 只有在真实窗口句柄上才算数。42 项断言覆盖：
+# 只有在真实窗口句柄上才算数。43 项断言覆盖：
 #   · 页签/单选/折叠/列表滚轮/全量页 12 类控件同屏（结构性）
 #   · 输入框聚焦键入 / Home 归位 / Delete / Tab 焦点环 / Enter 触发（键盘路径）
 #   · slider / switch / checkbox / datetime / video toggle（状态翻转）
@@ -109,6 +109,6 @@ if ! diff -u "$EXPECTED" "$GOT" > /dev/null; then
     echo "RESULT: FAIL"
     exit 1
 fi
-echo "PASS: GUI 自交互 42 项全过、退出码与失败计数绑定、真窗口计数非零、九处字面落墨均过下界"
+echo "PASS: GUI 自交互 43 项全过（含第 43 项零行·tall 格）、退出码与失败计数绑定、真窗口计数非零、九处字面落墨均过下界"
 echo "RESULT: PASS"
 exit 0

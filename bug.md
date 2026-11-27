@@ -37928,4 +37928,40 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   agent_llm_wired_stdio、qr_png_ref、memory_wired、debt_ledger、doc_index_sync、
   bor_gate、http2_frames、agent_reason_frame、agent_pure_text、subtitle_aref、errors、
   parser_diag、view_layout、heapguard、crypto_crosssign、scan、selfplay、hot_reload、
-  xref_ledger 全 PASS；gatebite_gate 分离进程复跑中（结果见提交说明）。
+  xref_ledger、gatebite_gate（28/28 档落位）全 PASS。★gatebite 本机复跑别用
+  PowerShell 起进程：裸名 bash 解析到 WSL 转发器、env 只剩 14 个变量 ⇒ 三道基线
+  一起假红（读起来像树被注入污染）；nohup & 继承 Git Bash 环境才是对的（D-23）。
+## §422 「想排却零行」有了读数：gui_text 双格计数 + selfplay 第 43 项（D-19 部分消账）
+
+- 病（承接 §417/§418/§421）：文本件「静默无字」有三条腿——①画失败（GA_DRAW_FAIL
+  计数，§417）、②没落墨（sp_ink 像素探针，§417）、③**想排却零行**（full>0 而
+  line_count==0，gui_text_layout 不报错）。前两条已有量具，第三条在状态断言全绿时
+  依然哑：页面看着干净、退出码 0，而某件型其实一个字都没排。
+- 否定的方案（先量后做）：装配层遍历全树做「盒高 < pad_t+pad_b+line_px 即违例」的
+  事前公式预检。编译通过后 selfplay 实测误报 21 处：a_lb 26<28、a_in 38<40、
+  dis 等 40<44、sp_top/t2/h3 26<28——小 label 实际有字（各件型可绘区算法不同：
+  label/progress/collapse 各有自己的取法），且全树遍历会读到**非当前页的残留盒**
+  （那些盒本就不该有字）。公式把「别的件型的盒算法」和「页外盒」都当成矛盾，读数
+  不可归因 ⇒ **完全回退**探针（sp_margin_* 两个全局 + 一处 walk + 一处 here + 八处
+  调用 + 第 43 项占位），回退后 grep 残留 0、diff 只剩 basis 48 一行。
+- 正解：量具做在 gui_text_layout 里面（L4 层）。模块级双格 `G_TEXT_ZERO_ROWS_TALL/
+  SHORT`，统计点在 line_count 收敛（min/max_lines、ellipsis 回退）之后、写回
+  `*GuiTextLayout` 之前——`when full > 0 && v.line_count == 0:` 下按
+  `v.box_h >= line_px` / `< line_px` 互斥计数。tall = 可绘区容得下一行却零行（纯排版
+  层矛盾）；short = 容器太矮/滚动出窗行。单格混算实测 112 次不可归因（分不清
+  「排版错了」与「盒就是矮」），故必须分格。
+- 接线：gui_app.bs import gui_text + 转发 `gui_app_text_zero_rows_tall/short()`；
+  gui_demo_tabs.sp_finish 加第 43 项 `zr_t == 0` 并印
+  `selfplay zero-rows: tall=0 short=112`。实测 tall=0、short=112（多行件按可视高
+  截断，预期；short 只读不判）。
+- §411：改了被 import 的 L4 层 ⇒ 重建所有 import 它的交付件（bshost/bslsp/bsagent/
+  bsclientgui/bsagentgui/gui_demo_tabs 六件），两编译器逐件 md5 全一致；受影响门
+  inject_base_sync/name_uniq/bscc_ident PASS。
+- 金标与文案：tests/expected/gui_selfplay.out 唯一差异 ok_count 42→43（exit_code=0、
+  zero_ok_count=0、win_* 不变）；gui_selfplay_gate.sh 头部与收尾文案 42→43。
+  selfplay 43 项 PASS、hot_reload PASS、run.sh =gui_interact_graded PASS=1 FAIL=0
+  （graded 金标 routed 46 无需同步）。
+- 文档同步：L6-app/gui/README.md 3.4 的 42→43 项 + 补 §422 段（双格口径、否定记录、
+  short 只读不判）；DEBT D-19 删重复旧块（同一条规则写两处；debt_ledger 的 awk
+  按 `^## ` 分节，重复块落在同一 body 内、只校验首块，读不出重复——重复块是净负债），
+  现状改「部分落地」、消账改 ①已否 ②已落 ③未做（line_px/pad_v 来源接 GuiStyle 读取处）。
