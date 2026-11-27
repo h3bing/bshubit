@@ -144,7 +144,13 @@ hover/focus 指向被移植/释放节点时不 UAF；`widget_tree_free` 计数�
 
 ## 执行进度
 
-- 第 0 步（消第 3 遍 `a2ui_lay_walk`）：未做（仍写在设计里）。
+- **第 0 步（消第 3 遍 `a2ui_lay_walk`）：完成。** `gui_frame_specs` 产表模式
+  `a2ui_lay_walk` **两遍→一遍**——写临时 `tmp`，成功才 `memcpy` 到 `out`；
+  失败 `tmp` 释放 + `out` 不动（保留"失败不消费出参"契约）；计数模式 `out==0` 原单遍不变。
+  已审全部 `gui_frame_specs` 调用方（`ga_layout`/demo/`bs_client`/`gui_frame_tree`/`gui_render_*`，
+  含"先计数再产表"与 `cap` 不足/junk/fr-全零负路）；`gui_frame_build` 的 `a2ui_lay_check`
+  **仍保留**（"`l` 判在建树之前"+ 错误顺序 pinned，不动）。**33 道 + pre-push + 7 PNG + ckb 全绿。**
+  布局 `a2ui_lay_walk` 总遍数 3→2。
 - 第 1 步 `a2ui_subtree_equal`：**完成**（`458ca4d`，`tests/cases/gui_subtree_equal.bs`）。
 - **第 2a 步（本轮落地，比原档 A 更窄的安全子集）：同内容整树快路。**
   `gui_win_apply` 在 `rev` 升高 + 同页 + `tpl` 不变 + 旧树在场 + `a2ui_tree_equal_models(old,new)`
