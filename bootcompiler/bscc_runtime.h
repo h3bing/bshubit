@@ -3987,6 +3987,60 @@ static inline I32 hub_pipe_ready(I32 fd) {
 #endif
 }
 
+/* close 一个裸 fd（FILE* 由 hub_fclose 管；pipe 两端是裸 int）。 */
+static inline I32 hub_close_fd(I32 fd) {
+#ifdef _WIN32
+    return (I32)_close(fd);
+#else
+    return (I32)close(fd);
+#endif
+}
+
+/* dup2 — 把 src 复制到 dst（子进程重定向 stdin/stdout 用）。 */
+static inline I32 hub_dup2(I32 src, I32 dst) {
+#ifdef _WIN32
+    (void)src; (void)dst; return -1;
+#else
+    return (I32)dup2(src, dst);
+#endif
+}
+
+/* fdopen — 把一个裸 fd 包成 FILE*（bs_clientgui 从 pipe fd 读帧复用 cl_read_line 那条腿）。 */
+static inline Ptr hub_fdopen(I32 fd, char *mode) {
+#ifdef _WIN32
+    (void)fd; (void)mode; return 0;
+#else
+    return (Ptr)fdopen(fd, mode ? mode : "r");
+#endif
+}
+
+/* setnonblock — fd 置非阻塞（事件循环里 poll 完再读，不能被 read 卡住）。 */
+static inline I32 hub_fd_set_nonblock(I32 fd, I32 on) {
+#ifdef _WIN32
+    (void)fd; (void)on; return -1;
+#else
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (on) flags |= O_NONBLOCK;
+    else    flags &= ~O_NONBLOCK;
+    return fcntl(fd, F_SETFL, flags);
+#endif
+}
+
+/* fd 直接 read — 绕开 stdio FILE* 的用户态缓冲（FILE* + poll 组合会出现
+ * 预读把数据拉进用户缓冲、poll 再看内核 fd 以为没数据的经典坑；
+ * 我们的管道读侧需要「poll 一次 → getc 一个字节 → 下次 poll 还有数据」
+ * 的逐字节语义，直接 read 最干净）。返回读到的字节数；<0 = EAGAIN/错。 */
+static inline I32 hub_fd_read(I32 fd, Ptr buf, I32 cap) {
+#ifdef _WIN32
+    (void)fd; (void)buf; (void)cap; return -1;
+#else
+    if (fd < 0 || !buf || cap <= 0) return -1;
+    ssize_t n = read(fd, buf, (size_t)cap);
+    return (I32)n;
+#endif
+}
+
 /* ================================================================
  * SIMD 加速像素操作 — CPU 软渲染热路径
  * ================================================================

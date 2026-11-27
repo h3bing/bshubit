@@ -1,0 +1,312 @@
+# ================================================================
+# @title: bsagent_client — bsAgentClient 真窗口入口
+# @layer: L6-app/gui
+# @category: gui
+# @description: 客户端 GUI 真窗口：拉起 bsagent 子进程（双管道 stdio 走 ACP），
+#   ① 启动后发 `initialize` → 等 capabilities → 发 `session/new`；
+#   ② 空闲钩子（gui_app_set_idle_tick）非阻塞泵子进程 stdout，每一行
+#      解 JSON-RPC：ui/show 反向请求取 params.tree 走 gui_app_show_frame，
+#      带 id 的回一行响应；其余方法如实忽略；
+#   ③ 窗口关闭 / 子进程退出时关管道 waitpid 收尸。
+#   事件回传在后续迭代接入（控件 on_event 回调链），本文件先把通信链路与
+#   事件循环打通——这是"通信链路 + 事件循环"的骨架层。
+# @related: L6-app/gui/agent_channel.bs, L6-app/gui/gui_app.bs,
+#           L6-app/gui/ui_event.bs, L6-app/agent/rpc_frame.bs
+# @usage: bin/bsagentgui [--agent ./bin/bsagent] [--ttf ...] [--size WxH]
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_cell.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L6-app/agent/rpc_frame.bs"
+import "L6-app/gui/gui_app.bs"
+import "L6-app/gui/gui_window.bs"
+import "L6-app/gui/ui_event.bs"
+import "L6-app/gui/agent_channel.bs"
+
+# ----------------------------------------------------------------
+# 进程级状态：客户端同一时刻只连一个 agent、只开一个窗
+# ----------------------------------------------------------------
+
+let AG_CH: Ptr = 0 as Ptr
+let AG_SESSION: Ptr = 0 as Ptr
+let AG_REQID: I32 = 1
+let AG_TITLE: Ptr = "bsAgentClient" as Ptr
+let AG_TTF: Ptr = 0 as Ptr
+let AG_ICONS: Ptr = 0 as Ptr
+let AG_THEME: Ptr = 0 as Ptr
+let AG_AGENT: Ptr = 0 as Ptr
+let AG_W: I32 = 720
+let AG_H: I32 = 520
+let AG_INITED: I32 = 0
+let AG_READY: I32 = 0
+let AG_DEAD_PRINTED: I32 = 0
+
+fn agc_errln(msg: Ptr) -> Void:
+    hub_fprintf(hub_stderr(), "bsagentgui: %s\n" as Ptr, msg)
+    return
+
+fn agc_request(method: Ptr, params_json: Ptr) -> I32:
+    when AG_CH == 0:
+        return -1
+    let id: I32 = AG_REQID
+    AG_REQID = AG_REQID + 1
+    let Q: I32 = 34
+    let f: Ptr = (*(AG_CH as *AgentChannel)).in_f
+    when f == 0:
+        return -1
+    hub_fprintf(f, "{%cjsonrpc%c:%c2.0%c,%cid%c:%d,%cmethod%c:%c%s%c" as Ptr,
+                Q, Q, Q, Q, Q, Q, id, Q, Q, Q, Q, method, Q)
+    when params_json != 0 && hub_strlen(params_json) > 0:
+        hub_fprintf(f, ",%cparams%c:%s" as Ptr, Q, Q, params_json)
+    hub_fprintf(f, "}\n" as Ptr)
+    hub_fflush(f)
+    return id
+
+fn agc_send_initialize() -> I32:
+    return agc_request("initialize" as Ptr,
+            "{\"name\":\"bsagentgui\",\"version\":\"0.1.0\"}" as Ptr)
+
+fn agc_send_session_new() -> I32:
+    return agc_request("session/new" as Ptr, "{\"title\":\"main\"}" as Ptr)
+
+# ----------------------------------------------------------------
+# 帧派发
+# ----------------------------------------------------------------
+
+fn agc_req_has_error(req: Ptr) -> I32:
+    when req == 0:
+        return 0
+    let a: Ptr = rpc_req_arena(req)
+    let root: U64 = rpc_req_root(req)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return 0
+    when ir_map_find(a, root, "error" as Ptr) != 0:
+        return 1
+    return 0
+
+fn agc_req_result(a: Ptr, req: Ptr) -> U64:
+    when a == 0 || req == 0:
+        return 0 as U64
+    let root: U64 = rpc_req_root(req)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return 0 as U64
+    return ir_map_find(a, root, "result" as Ptr)
+
+fn agc_on_init_resp(req: Ptr) -> Void:
+    when agc_req_has_error(req) != 0:
+        agc_errln("agent initialize 返回错误" as Ptr)
+        return
+    AG_INITED = 1
+    agc_send_session_new()
+    return
+
+fn agc_on_session_new_resp(req: Ptr) -> Void:
+    when agc_req_has_error(req) != 0:
+        agc_errln("session/new 返回错误" as Ptr)
+        return
+    let a: Ptr = rpc_req_arena(req)
+    let rh: U64 = agc_req_result(a, req)
+    when rh == 0:
+        agc_errln("session/new 缺 result" as Ptr)
+        return
+    let sid: Ptr = 0 as Ptr
+    when ir_kind(a, rh) == IR_KIND_TEXT:
+        sid = ir_text_of(a, rh)
+    else when ir_kind(a, rh) == IR_KIND_MAP:
+        let h: U64 = ir_map_find(a, rh, "id" as Ptr)
+        when h != 0 && ir_kind(a, h) == IR_KIND_TEXT:
+            sid = ir_text_of(a, h)
+    when sid == 0:
+        sid = "s1" as Ptr
+    AG_SESSION = hub_heap_dup(sid)
+    AG_READY = 1
+    hub_fprintf(hub_stderr(), "bsagentgui: 会话已建立 sid=%s\n" as Ptr, sid)
+    return
+
+fn agc_on_ui_show(req: Ptr) -> Void:
+    let a: Ptr = rpc_req_arena(req)
+    let prm: U64 = rpc_req_params(req)
+    let th: U64 = ir_map_find(a, prm, "tree" as Ptr)
+    when th == 0 || ir_kind(a, th) != IR_KIND_TEXT:
+        agc_errln("ui/show 缺 tree，丢弃" as Ptr)
+        when rpc_req_id_kind(req) != RPC_ID_NONE:
+            let o: Ptr = rpc_out_new(RPC_OUT_RESPONSE)
+            rpc_out_carry_id(o, req)
+            rpc_out_set_error(o, -32602, "missing params.tree" as Ptr, 0)
+            let line: Ptr = rpc_out_render(o)
+            when line != 0:
+                agent_send_line(AG_CH, line)
+                tool_heap_free(line)
+            rpc_out_free(o)
+        return
+    let pg: Ptr = "" as Ptr
+    let ph: U64 = ir_map_find(a, prm, "page" as Ptr)
+    when ph != 0 && ir_kind(a, ph) == IR_KIND_TEXT:
+        pg = ir_text_of(a, ph)
+    let rc: I32 = gui_app_show_frame(ir_text_of(a, th))
+    when rc != 0:
+        hub_fprintf(hub_stderr(), "bsagentgui: ui/show 应用失败 rc=%d\n" as Ptr, rc)
+    when rpc_req_id_kind(req) != RPC_ID_NONE:
+        let o: Ptr = rpc_out_new(RPC_OUT_RESPONSE)
+        rpc_out_carry_id(o, req)
+        let aa: Ptr = rpc_out_arena(o)
+        let r: U64 = ir_map(aa)
+        ir_append_child(aa, r, ir_pair(aa, "applied" as Ptr, ir_int(aa, rc as I64)))
+        ir_append_child(aa, r, ir_pair(aa, "page" as Ptr, ir_text(aa, pg)))
+        rpc_out_set_result(o, r)
+        let line: Ptr = rpc_out_render(o)
+        when line != 0:
+            agent_send_line(AG_CH, line)
+            tool_heap_free(line)
+        rpc_out_free(o)
+    return
+
+fn agc_on_frame(ch: Ptr, line: Ptr, uctx: Ptr) -> Void:
+    
+    when line == 0 || hub_strlen(line) == 0:
+        return
+    let req: Ptr = rpc_req_parse(line)
+    when req == 0 || rpc_req_code(req) != RPC_OK:
+        agc_errln("子进程帧解不开，丢弃" as Ptr)
+        when req != 0:
+            rpc_req_free(req)
+        return
+    let m: Ptr = rpc_req_method(req)
+    when m != 0:
+        when hub_str_eq(m, "ui/show" as Ptr):
+            agc_on_ui_show(req)
+        else:
+            hub_fprintf(hub_stderr(), "bsagentgui: 忽略通知 %s\n" as Ptr, m)
+    else:
+        when AG_INITED == 0:
+            agc_on_init_resp(req)
+        else when AG_READY == 0:
+            agc_on_session_new_resp(req)
+    rpc_req_free(req)
+    return
+
+# ----------------------------------------------------------------
+# 空闲钩子：每次消息循环 idle 档被调一次——泵子进程帧 + 检查子进程生死
+# ----------------------------------------------------------------
+
+fn agc_idle(tick: I32) -> Void:
+    
+    when AG_CH != 0:
+        agent_pump(AG_CH, agc_on_frame, 0 as Ptr)
+        when agent_check_dead(AG_CH) != 0 && AG_DEAD_PRINTED == 0:
+            AG_DEAD_PRINTED = 1
+            hub_fprintf(hub_stderr(), "bsagentgui: agent 已退出（code=%d），窗口 1 秒后关闭\n" as Ptr, agent_exit_code(AG_CH))
+            gui_app_autoclose(1000)
+    return
+
+# ----------------------------------------------------------------
+# 控件事件处理器骨架（事件回传在下一步接入 widget 回调）
+# ----------------------------------------------------------------
+
+fn agc_event_handler(ctx: Ptr, kind: I32) -> I32:
+    
+    return 0   # 不吞事件，让本地路由照常工作
+
+# ----------------------------------------------------------------
+# 入口
+# ----------------------------------------------------------------
+
+fn agc_usage() -> Void:
+    hub_println("用法: bsagentgui [--agent 路径] [--ttf 字体] [--icons 图集] [--theme 主题] [--size WxH]" as string)
+    hub_println("启动 bsagent 子进程并打开 GUI 窗口，通过 stdio 走 ACP JSON-RPC。" as string)
+    return
+
+fn main() -> I32:
+    let n: I32 = hub_argc()
+    let i: I32 = 1
+    AG_TTF = "resource/LXGWWenKai-Regular.ttf" as Ptr
+    AG_ICONS = "resource/icons.json" as Ptr
+    AG_THEME = "resource/themes/modern.json" as Ptr
+    AG_AGENT = "./bin/bsagent" as Ptr
+    loop:
+        when i >= n:
+            break
+        let arg: Ptr = hub_argv(i)
+        when hub_str_eq(arg, "--agent" as Ptr):
+            i = i + 1
+            when i >= n:
+                agc_errln("--agent 需要路径参数" as Ptr); return 1
+            AG_AGENT = hub_argv(i)
+        else when hub_str_eq(arg, "--ttf" as Ptr):
+            i = i + 1
+            when i >= n:
+                agc_errln("--ttf 需要路径" as Ptr); return 1
+            AG_TTF = hub_argv(i)
+        else when hub_str_eq(arg, "--icons" as Ptr):
+            i = i + 1
+            when i >= n:
+                agc_errln("--icons 需要路径" as Ptr); return 1
+            AG_ICONS = hub_argv(i)
+        else when hub_str_eq(arg, "--theme" as Ptr):
+            i = i + 1
+            when i >= n:
+                agc_errln("--theme 需要路径" as Ptr); return 1
+            AG_THEME = hub_argv(i)
+        else when hub_str_eq(arg, "--size" as Ptr):
+            i = i + 1
+            when i >= n:
+                agc_errln("--size 需要 WxH" as Ptr); return 1
+            let s: Ptr = hub_argv(i)
+            let k: I32 = 0
+            let w: I32 = 0
+            loop:
+                when k >= hub_strlen(s): break
+                let d: I32 = ptr_read_u8(ptr_add(s, k)) as I32
+                when d >= 48 && d <= 57: w = w * 10 + (d - 48)
+                else: break
+                k = k + 1
+            when k < hub_strlen(s) && ptr_read_u8(ptr_add(s, k)) == 120:
+                k = k + 1
+                let hh: I32 = 0
+                loop:
+                    when k >= hub_strlen(s): break
+                    let d: I32 = ptr_read_u8(ptr_add(s, k)) as I32
+                    when d >= 48 && d <= 57: hh = hh * 10 + (d - 48)
+                    else: break
+                    k = k + 1
+                when hh > 0:
+                    AG_W = w; AG_H = hh
+        else when hub_str_eq(arg, "--help" as Ptr) || hub_str_eq(arg, "-h" as Ptr):
+            agc_usage(); return 0
+        else:
+            hub_fprintf(hub_stderr(), "bsagentgui: 未知参数 %s\n" as Ptr, arg); return 1
+        i = i + 1
+
+    let rc: I32 = gui_app_init(AG_TTF, AG_ICONS, AG_THEME, "win32" as Ptr, AG_TITLE, AG_W, AG_H)
+    when rc != 0:
+        hub_fprintf(hub_stderr(), "bsagentgui: gui_app_init 失败 rc=%d\n" as Ptr, rc)
+        return 1
+    gui_app_set_handler(agc_event_handler)
+    gui_app_set_idle_tick(agc_idle)
+
+    # bsagent 默认即 stdio ACP，不传额外参数
+    AG_CH = agent_spawn(AG_AGENT, 0 as Ptr, 0)
+    when AG_CH == 0 || (*(AG_CH as *AgentChannel)).err != 0:
+        agc_errln("启动 bsagent 失败；检查 --agent 路径是否正确" as Ptr)
+        gui_app_shutdown()
+        return 1
+    hub_fprintf(hub_stderr(), "bsagentgui: 已拉起 bsagent pid=%d\n" as Ptr, agent_pid(AG_CH))
+
+    agc_send_initialize()
+
+    let erc: I32 = gui_app_run()
+    hub_fprintf(hub_stderr(), "bsagentgui: 退出 rc=%d\n" as Ptr, erc)
+
+    when AG_CH != 0:
+        agent_close(AG_CH)
+        hub_fprintf(hub_stderr(), "bsagentgui: agent 退出码=%d\n" as Ptr, agent_exit_code(AG_CH))
+    when AG_SESSION != 0:
+        hub_heap_free(AG_SESSION); AG_SESSION = 0 as Ptr
+    gui_app_shutdown()
+    return 0

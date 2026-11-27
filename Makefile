@@ -194,16 +194,18 @@ $(eval $(call BS_PROG_RULE,bin/bshost,L6-app/compiler/bs_host.bs))
 $(eval $(call BS_PROG_RULE,bin/bslsp,L6-app/compiler/bs_lsp.bs))
 $(eval $(call BS_PROG_RULE,bin/bsagent,L6-app/agent/bs_agent.bs))
 $(eval $(call BS_PROG_RULE,bin/bsclientgui,L6-app/gui/bs_client.bs))
+$(eval $(call BS_PROG_RULE,bin/bsagentgui,L6-app/gui/bsagent_client.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
-bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui
-	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui"
+bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui
+	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui / bsagentgui"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
 bshost: bin/bshost
 bslsp:  bin/bslsp
 bsagent: bin/bsagent
 bsclientgui: bin/bsclientgui
+bsagentgui: bin/bsagentgui
 
 # ---- 示例件（**不**进 bootstrap）：它们不是交付物，只是「怎么用」的活样本 ----
 # gui_demo_tabs：主窗口 tab 条 + 四页十二件控件，直出 PNG 到 out/gui_demo/。
@@ -277,7 +279,7 @@ dist: bootstrap
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\gui_demo_tabs.exe bin\gui_demo_tabs 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\gui_demo_tabs.exe bin\gui_demo_tabs 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/gui_demo_tabs
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/gui_demo_tabs
 endif
