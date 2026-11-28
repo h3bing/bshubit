@@ -30,6 +30,13 @@
 set -u
 cd "$(dirname "$0")/.."
 
+# Linux 无头机器上没有 DISPLAY，但门验的是「真窗口 + 真事件队列」，不能退回内存注入。
+# xvfb-run 起的是真 X 服务（真实窗口句柄/事件泵），只是显示不落到物理屏幕。
+# 有它就重 exec 一次；没有仍诚实红，不假装支持。
+if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
+    exec xvfb-run -a bash "$0" "$@"
+fi
+
 EXE="${GUI_DEMO:-bin/gui_demo_tabs.exe}"
 [ -x "$EXE" ] || EXE="${EXE%.exe}"
 if [ ! -x "$EXE" ]; then

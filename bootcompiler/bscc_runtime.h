@@ -1916,7 +1916,22 @@ static inline void hub_x11_blit_rgb(Ptr rgb_data, I32 w, I32 h) {
     }
 }
 
-/* 派发一个事件到 48 字节缓冲并调用 BS 回调 */
+/* 把 X11 后端自己的 BGRA 画布整帧推上屏（PAINT 回调填完画布之后调用）。
+ * 与 hub_x11_blit_rgb 同一条 XPutImage 路，只是源已经是 BGRA，不再做 R/B 交换。 */
+static inline void bs_x11_present_pix(void) {
+    if (!g_x11_dpy || !g_x11_win || !g_x11_gc || !g_x11_img || !g_x11_pix) return;
+    typedef int (*put_t)(char *, unsigned long, char *, char *, int, int, int, int, unsigned, unsigned);
+    typedef int (*flush_t)(char *);
+    put_t put = (put_t)dlsym(g_x11_lib, "XPutImage");
+    flush_t do_flush = (flush_t)dlsym(g_x11_lib, "XFlush");
+    if (put) put(g_x11_dpy, g_x11_win, g_x11_gc, g_x11_img, 0, 0, 0, 0,
+                 (unsigned)g_x11_w, (unsigned)g_x11_h);
+    if (do_flush) do_flush(g_x11_dpy);
+}
+
+/* 派发一个事件到 48 字节缓冲并调用 BS 回调。
+ * ★@32 是 PAINT 的 hdc：Windows 那边是真实 DC，X11 这边是同一张 BGRA 画布，
+ * 两条路径的 bev_on_win_event 都从 @32 取它填色 + 贴后端快照，口径不分家。 */
 static inline void hub_x11_dispatch(I32 type, I32 x, I32 y, I32 btn, I32 key, I32 w, I32 h) {
     if (!x11_evt_cb) return;
     unsigned char buf[48];
@@ -1928,6 +1943,7 @@ static inline void hub_x11_dispatch(I32 type, I32 x, I32 y, I32 btn, I32 key, I3
     *(I32 *)(buf + 16) = key;
     *(I32 *)(buf + 20) = w;
     *(I32 *)(buf + 24) = h;
+    *(Ptr *)(buf + 32) = (type == 1 || type == 7) ? (Ptr)g_x11_pix : NULL;
     ((void (*)(Ptr))x11_evt_cb)((Ptr)buf);
 }
 
@@ -1950,6 +1966,7 @@ static inline I32 hub_x11_poll_event(void) {
         I32 etype = *(I32 *)(ev + 0);
         if (etype == 12) {            /* Expose → PAINT */
             hub_x11_dispatch(1, 0, 0, 0, 0, g_x11_w, g_x11_h);
+            bs_x11_present_pix();
             return 1;
         }
         if (etype == 6) {             /* MotionNotify → MOUSE_MOVE */
@@ -2002,8 +2019,12 @@ static inline I32 hub_x11_poll_event(void) {
                              (unsigned)get_depth(g_x11_dpy), 2, 0,
                              (char *)g_x11_pix, (unsigned)nw, (unsigned)nh, 32, 0)
                     : NULL;
-                hub_x11_dispatch(7, 0, 0, 0, 0, nw, nh);
+                /* XConfigureNotify 的尺寸在事件的 w/h 格，而 bev_on_win_event 的
+                 * RESIZE 腿读 x/y 格（Windows 的 WM_SIZE 就是 x/y）—— 两格都填，
+                 * 否则客户区变了、表面/影子/快照仍拿旧尺寸，控件盒不会重排。 */
+                hub_x11_dispatch(7, nw, nh, 0, 0, nw, nh);
                 hub_x11_dispatch(1, 0, 0, 0, 0, nw, nh);
+                bs_x11_present_pix();
                 return 1;
             }
             continue;
@@ -3919,33 +3940,175 @@ static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h
 }
 
 #else
-/* 非 Windows 平台 — GDI 没有，但打包口径照旧在（驱动门要逐字节验它） */
+/* 非 Windows 平台 — 把 hub_win_* 落在已有的 X11 真窗口上（不是内存注入）。
+ * 为什么必须有这一层：此前非 Windows 的 hub_win_init 恒回 -1，于是 `gui_demo
+ * --window --selfplay` 在 Linux 永远装配失败，第 34 道门在本机连基线都不绿。
+ * 这里复用 gui_backend 已用的 X11 显示/画布/事件泵：窗口是真实 X 窗口，
+ * 自投递消息仍走同一条 x11_evt_cb → bev_on_win_event → gui_app_route 链。
+ * 没有 DISPLAY / libX11 时 hub_win_init 仍诚实失败，不假装开窗。 */
+#define BS_XWIN_QCAP 256
+static I32 bs_xwin_q[BS_XWIN_QCAP][4];
+static I32 bs_xwin_qh = 0, bs_xwin_qt = 0, bs_xwin_qn = 0;
+static I32 bs_xwin_quit_code = 0, bs_xwin_quit_set = 0;
 
-static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data, I32 src_stride) {
-    (void)hdc; (void)dst_x; (void)dst_y; (void)w; (void)h; (void)rgba_data; (void)src_stride;
+static inline I32 hub_win_init(void) { return hub_x11_init() == 0 ? 0 : -1; }
+
+static inline Ptr hub_win_create(char *title, I32 w, I32 h) {
+    return hub_x11_create_window(title, w, h);
 }
-static inline I32 hub_win_init(void) { return -1; }
-static inline Ptr hub_win_create(char *title, I32 w, I32 h) { (void)title; (void)w; (void)h; return NULL; }
-static inline void hub_win_show(Ptr hwnd) { (void)hwnd; }
-static inline void hub_win_invalidate(Ptr hwnd) { (void)hwnd; }
-static inline Ptr hub_win_get_dc(Ptr hwnd) { (void)hwnd; return NULL; }
+
+static inline void hub_win_show(Ptr hwnd) { (void)hwnd; }  /* create 已 MapWindow */
+
+/* 提交走 PAINT 回调：hdc@32 是 X11 的 BGRA 画布，回调填完当场 XPutImage。
+ * 不直贴表面，前后端仍只有一次 present。 */
+static inline void hub_win_invalidate(Ptr hwnd) {
+    if (!hwnd || !g_x11_dpy) return;
+    hub_x11_dispatch(1, 0, 0, 0, 0, g_x11_w, g_x11_h);
+    bs_x11_present_pix();
+}
+
+static inline Ptr hub_win_get_dc(Ptr hwnd) { (void)hwnd; return (Ptr)g_x11_pix; }
 static inline void hub_win_release_dc(Ptr hwnd, Ptr hdc) { (void)hwnd; (void)hdc; }
-static inline void hub_win_destroy(Ptr hwnd) { (void)hwnd; }
-static inline void hub_win_quit(I32 code) { (void)code; }
-static inline void hub_win_set_size(Ptr hwnd, I32 w, I32 h) { (void)hwnd; (void)w; (void)h; }
-static inline void hub_win_post(Ptr hwnd, I32 msg, I32 wp, I32 lp) { (void)hwnd; (void)msg; (void)wp; (void)lp; }
-static inline I32 hub_win_client_lparam(Ptr hwnd, I32 x, I32 y) { (void)hwnd; (void)x; (void)y; return 0; }
-static inline I32 hub_win_message_loop(Ptr idle_callback) { (void)idle_callback; return 0; }
-static inline void hub_win_set_event_callback(Ptr fn) { (void)fn; }
-static inline void hub_win_get_client_size(Ptr hwnd, I32 *w, I32 *h) { (void)hwnd; if (w) *w = 0; if (h) *h = 0; }
-static inline void hub_win_set_title(Ptr hwnd, char *title) { (void)hwnd; (void)title; }
-static inline void hub_gdi_set_pixel(Ptr hdc, I32 x, I32 y, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)r; (void)g; (void)b; }
-static inline void hub_gdi_fill_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; }
-static inline void hub_gdi_draw_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)w; (void)h; (void)r; (void)g; (void)b; }
-static inline void hub_gdi_draw_line(Ptr hdc, I32 x1, I32 y1, I32 x2, I32 y2, U8 r, U8 g, U8 b) { (void)hdc; (void)x1; (void)y1; (void)x2; (void)y2; (void)r; (void)g; (void)b; }
-static inline void hub_gdi_draw_text(Ptr hdc, I32 x, I32 y, char *text, U8 r, U8 g, U8 b) { (void)hdc; (void)x; (void)y; (void)text; (void)r; (void)g; (void)b; }
-static inline void hub_gdi_draw_text_bg(Ptr hdc, I32 x, I32 y, char *text, U8 fr, U8 fg, U8 fb, U8 br, U8 bg, U8 bb) { (void)hdc; (void)x; (void)y; (void)text; (void)fr; (void)fg; (void)fb; (void)br; (void)bg; (void)bb; }
-static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgb_data) { (void)hdc; (void)dst_x; (void)dst_y; (void)w; (void)h; (void)rgb_data; }
+
+static inline void hub_win_destroy(Ptr hwnd) {
+    if (!hwnd) return;
+    hub_x11_close();
+    bs_xwin_qh = 0; bs_xwin_qt = 0; bs_xwin_qn = 0;
+    bs_xwin_quit_code = 0; bs_xwin_quit_set = 0;
+}
+
+static inline void hub_win_quit(I32 code) { bs_xwin_quit_code = code; bs_xwin_quit_set = 1; }
+
+static inline void hub_win_set_size(Ptr hwnd, I32 w, I32 h) {
+    (void)hwnd;
+    hub_x11_resize(w, h);   /* ConfigureNotify → RESIZE + PAINT，事件桥照常入队 */
+}
+
+/* 自投递：Win32 消息号原样收进队列，泵里翻译成 X11 事件桥的 t/x/y/btn/key。
+ * PostMessage 与真实设备事件从此共用 x11_evt_cb，不是绕过事件路径改状态。 */
+static inline void hub_win_post(Ptr hwnd, I32 msg, I32 wp, I32 lp) {
+    (void)hwnd;
+    if (bs_xwin_qn >= BS_XWIN_QCAP) return;
+    bs_xwin_q[bs_xwin_qt][0] = msg;
+    bs_xwin_q[bs_xwin_qt][1] = wp;
+    bs_xwin_q[bs_xwin_qt][2] = lp;
+    bs_xwin_q[bs_xwin_qt][3] = 0;
+    bs_xwin_qt = (bs_xwin_qt + 1) % BS_XWIN_QCAP;
+    bs_xwin_qn = bs_xwin_qn + 1;
+}
+
+static inline void hub_win_set_event_callback(Ptr fn) { hub_x11_set_event_callback(fn); }
+
+static inline I32 hub_win_message_loop(Ptr idle_callback) {
+    while (!bs_xwin_quit_set && !g_x11_should_close && g_x11_dpy) {
+        I32 got = 0;
+        if (bs_xwin_qn > 0) {
+            I32 msg = bs_xwin_q[bs_xwin_qh][0];
+            I32 wp = bs_xwin_q[bs_xwin_qh][1];
+            I32 lp = bs_xwin_q[bs_xwin_qh][2];
+            I32 x = lp & 0xFFFF;
+            I32 y = (lp >> 16) & 0xFFFF;
+            bs_xwin_qh = (bs_xwin_qh + 1) % BS_XWIN_QCAP;
+            bs_xwin_qn = bs_xwin_qn - 1;
+            if (msg == 0x0200) {           /* WM_MOUSEMOVE：wp 是按键掩码 */
+                I32 btn = (wp & 1) ? 0 : ((wp & 2) ? 1 : ((wp & 4) ? 2 : 0));
+                hub_x11_dispatch(2, x, y, btn, wp, g_x11_w, g_x11_h);
+            } else if (msg == 0x0201) {    /* LBUTTONDOWN */
+                hub_x11_dispatch(3, x, y, 0, 0, g_x11_w, g_x11_h);
+            } else if (msg == 0x0202) {    /* LBUTTONUP */
+                hub_x11_dispatch(4, x, y, 0, 0, g_x11_w, g_x11_h);
+            } else if (msg == 0x020A) {    /* MOUSEWHEEL：wp 高位 = delta */
+                I32 delta = (I32)(short)(unsigned short)((wp >> 16) & 0xFFFF);
+                hub_x11_dispatch(10, x, y, 0, delta, g_x11_w, g_x11_h);
+            } else if (msg == 0x0100) {    /* KEYDOWN：btn@12 借作 Shift 位 */
+                hub_x11_dispatch(5, 0, 0, (wp == 16) ? 1 : 0, wp, g_x11_w, g_x11_h);
+            } else if (msg == 0x0102) {    /* CHAR */
+                hub_x11_dispatch(6, 0, 0, 0, wp, g_x11_w, g_x11_h);
+            } else if (msg == 0x000F) {    /* PAINT */
+                hub_win_invalidate((Ptr)g_x11_win);
+            } else if (msg == 0x0005) {    /* SIZE */
+                hub_x11_dispatch(7, wp & 0xFFFF, (wp >> 16) & 0xFFFF,
+                                 0, 0, g_x11_w, g_x11_h);
+            } else if (msg == 0x0010) {    /* CLOSE */
+                g_x11_should_close = 1;
+                hub_x11_dispatch(8, 0, 0, 0, 0, g_x11_w, g_x11_h);
+            }
+            got = 1;
+        }
+        if (hub_x11_poll_event()) got = 1;
+        if (!got && idle_callback) ((void (*)())idle_callback)();
+        hub_sleep_us(got ? 500 : 3000);
+    }
+    return bs_xwin_quit_code;
+}
+
+static inline void hub_win_get_client_size(Ptr hwnd, I32 *w, I32 *h) {
+    (void)hwnd;
+    if (w) *w = g_x11_w;
+    if (h) *h = g_x11_h;
+}
+static inline void hub_win_set_title(Ptr hwnd, char *title) {
+    (void)hwnd; (void)title;  /* create 时已 XStoreName；改名不在自交互路径上 */
+}
+static inline I32 hub_win_client_lparam(Ptr hwnd, I32 x, I32 y) {
+    (void)hwnd;
+    return ((y & 0xFFFF) << 16) | (x & 0xFFFF);
+}
+
+/* GDI 的「DC」在 X11 这边就是那张 BGRA 画布：BS 侧 bev_on_win_event 照旧
+ * fill_rect + blit_rgba，平台差异只落在写像素这几行，调用点一行不改。 */
+static inline void hub_gdi_set_pixel(Ptr hdc, I32 x, I32 y, U8 r, U8 g, U8 b) {
+    if (!hdc || x < 0 || y < 0 || x >= g_x11_w || y >= g_x11_h) return;
+    U8 *d = (U8 *)hdc + ((unsigned long long)y * (unsigned long long)g_x11_w + (unsigned long long)x) * 4u;
+    d[0] = b; d[1] = g; d[2] = r; d[3] = 255;
+}
+static inline void hub_gdi_fill_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) {
+    if (!hdc || w <= 0 || h <= 0) return;
+    I32 x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y;
+    I32 x1 = x + w < g_x11_w ? x + w : g_x11_w;
+    I32 y1 = y + h < g_x11_h ? y + h : g_x11_h;
+    for (I32 yy = y0; yy < y1; yy++)
+        for (I32 xx = x0; xx < x1; xx++)
+            hub_gdi_set_pixel(hdc, xx, yy, r, g, b);
+}
+static inline void hub_gdi_draw_rect(Ptr hdc, I32 x, I32 y, I32 w, I32 h, U8 r, U8 g, U8 b) {
+    if (!hdc || w <= 0 || h <= 0) return;
+    hub_gdi_fill_rect(hdc, x, y, w, 1, r, g, b);
+    hub_gdi_fill_rect(hdc, x, y + h - 1, w, 1, r, g, b);
+    hub_gdi_fill_rect(hdc, x, y, 1, h, r, g, b);
+    hub_gdi_fill_rect(hdc, x + w - 1, y, 1, h, r, g, b);
+}
+static inline void hub_gdi_draw_line(Ptr hdc, I32 x1, I32 y1, I32 x2, I32 y2, U8 r, U8 g, U8 b) {
+    (void)hdc; (void)x1; (void)y1; (void)x2; (void)y2; (void)r; (void)g; (void)b;
+}
+static inline void hub_gdi_draw_text(Ptr hdc, I32 x, I32 y, char *text, U8 r, U8 g, U8 b) {
+    (void)hdc; (void)x; (void)y; (void)text; (void)r; (void)g; (void)b;
+}
+static inline void hub_gdi_draw_text_bg(Ptr hdc, I32 x, I32 y, char *text, U8 fr, U8 fg, U8 fb, U8 br, U8 bg, U8 bb) {
+    (void)hdc; (void)x; (void)y; (void)text; (void)fr; (void)fg; (void)fb; (void)br; (void)bg; (void)bb;
+}
+/* RGBA → BGRA，源行距照旧不从 w*4 猜（hub_image 允许行对齐） */
+static inline void hub_gdi_blit_rgba(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgba_data, I32 src_stride) {
+    if (!hdc || !rgba_data || w <= 0 || h <= 0 || src_stride < w * 4) return;
+    for (I32 yy = 0; yy < h; yy++) {
+        I32 dy = dst_y + yy;
+        if (dy < 0 || dy >= g_x11_h) continue;
+        for (I32 xx = 0; xx < w; xx++) {
+            I32 dx = dst_x + xx;
+            if (dx < 0 || dx >= g_x11_w) continue;
+            U8 *s = (U8 *)rgba_data + (unsigned long long)yy * (unsigned long long)src_stride + (unsigned long long)xx * 4u;
+            hub_gdi_set_pixel(hdc, dx, dy, s[0], s[1], s[2]);
+        }
+    }
+}
+static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h, Ptr rgb_data) {
+    if (!hdc || !rgb_data || w <= 0 || h <= 0) return;
+    for (I32 yy = 0; yy < h; yy++)
+        for (I32 xx = 0; xx < w; xx++) {
+            U8 *s = (U8 *)rgb_data + ((unsigned long long)yy * (unsigned long long)w + (unsigned long long)xx) * 3u;
+            hub_gdi_set_pixel(hdc, dst_x + xx, dst_y + yy, s[0], s[1], s[2]);
+        }
+}
 
 #define XWIN_EVT_PAINT       1
 #define XWIN_EVT_MOUSE_MOVE  2

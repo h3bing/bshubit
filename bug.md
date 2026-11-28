@@ -38066,7 +38066,64 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   逐字节同图）、G60（紧凑单行真落墨）；计数行随新增帧同步。`tests/run.sh gui_` 18/18；
   同 `--size 900x700` 的 8 张 headless PNG 与 HEAD 原样基线比：5 张逐字节同图，
   tab5/tab6/tab8 的差异只在单行/多行输入框新增的字（本就是缺陷①的修复目标）。
-- 环境限制（本轮机器）：真窗口 `gui_selfplay_gate` 在 HEAD 原样副本上也报
-  `gui_app: 后端初始化失败`（无窗口后端），非本次改动引入；该门的 43 项在源码层已加固，
-  但本机只能以 headless 产物 + graded 门收口，不谎报真窗口全绿。
+- 环境限制与后续（本轮机器）：起初真窗口 `gui_selfplay_gate` 在 HEAD 原样副本上也报
+  `gui_app: 后端初始化失败` —— 非 Windows 的 `hub_win_*` 全是返回失败的桩。补上
+  X11 平台层后（见 §427），本机在 `xvfb-run -a` 下跑同一条真窗口门：43/43、
+  `fail=0`、画败 0、九处墨迹过下界，负档对照臂仍能弄红第 43 项。
 - 仍未落地：A1（未变子树局部移植）与 §417 的离屏面/`present`，均不因本轮四修而消账。
+
+
+## §427 第 34 道门在本机真跑起来：Linux 的 hub_win_* 落到 X11 真窗口
+
+- 病：`tests/all_gates.sh` 里 `gui_selfplay_gate` 在本机恒红，报
+  `gui_app: 后端初始化失败`（步 -11）。量过 HEAD 原样副本同症状 ⇒ 不是 §426 引入。
+  根因是 `bootcompiler/bscc_runtime.h` 的非 Windows 分支：`hub_win_init` 恒回 -1，
+  `hub_win_create/post/message_loop/get_client_size` 全是空桩；X11 客户端库在，
+  但 `hub_win_*` 这条供 `be_win32_*` 后端用的窗口 API 没有 Linux 落地。
+- 修（平台差异收在一处，BS 侧判据一行不改）：复用同文件已有的 X11 dlopen 画布与
+  事件泵：`hub_win_init/create` 走 `hub_x11_init/create_window`（真 X 窗口，
+  无 DISPLAY 时仍诚实失败）；`hub_win_post` 收 Win32 消息号入队，消息泵翻译成
+  `x11_evt_cb` 的 t/x/y/btn/key，与真实设备事件共用 `bev_on_win_event → gui_app_route`；
+  `hub_win_invalidate` 把 PAINT 的 hdc 指向 X11 的 BGRA 画布，回调填完当场
+  `XPutImage`。GDI 的 fill/blit 也落到同一张画布（RGBA→BGRA，源行距照旧不猜）。
+- 第二处根因（量出来才改）：X11 原生 `ConfigureNotify` 把新尺寸放在事件 w/h 格，
+  而 `bev_on_win_event` 的 RESIZE 腿读 x/y 格（Win32 的 WM_SIZE 就是 x/y）。
+  此前客户区已变 440×340，表面/影子/快照仍拿 960×680 ⇒ 第 11/41 项红、
+  tv_a 盒宽 231→231。改成两格都填后同一次 resize 四尺同源、盒随动。
+- 判据同步（不是放宽）：selfplay 第 19 项原写「select 展开盒随 fit 变高」，
+  与 §426 ③ 的覆盖层口径冲突；改成 open=1 + 选项可见 + 兄弟 y 不变，
+  第 20 项同步改成盒高恒定。其余 42 项与金标未动。
+- 读数：`xvfb-run -a bin/gui_demo_tabs --window --selfplay --size 960x680`
+  → `fail=0 frames=10 presents=48 events=81 routed=41 画败=0`；
+  `GUI_DEMO=bin/gui_demo_tabs xvfb-run -a bash tests/gui_selfplay_gate.sh`
+  → `ok=43 ok0=0 fail=0`，ink_all=`242 1976 1111`、ink_multi=`1006 967 432`、
+  ink_gallery=`242 467 1600`，负档 `rc=1` 且第 43 项弄红，门 PASS。
+  门禁自身在无 `DISPLAY` 且装了 `xvfb-run` 的机器上重 exec 到虚拟 X 服务；
+  没有 X 服务与 xvfb-run 时仍诚实红，不退回内存注入冒充真窗口。
+
+
+## §428 `codegen_cross` 四红收口：两条 when 续行解析器本来就不是同一形状
+
+- 病：`tests/codegen_cross.sh` 长期 `pass=833 fail=4 total=837`。4 个 FAIL 是
+  `bsagent_client.bs`、`gui_app.bs`、`gui_demo_tabs.bs`、`gui_interact_graded.bs`，
+  diff 只在连续 `&&`/`||` 的 C 括号结合：`((A||B)||(C||D))` vs `(((A||B)||C)||D)`。
+  此前当作「基线既有、不算本轮通过」，本轮把它真正修掉。
+- 量：门里两条路径是 `bin/bscc --emit-c`（C 引导编译器 `bootcompiler/compiler.c`）
+  vs `bin/bshost codegen.bs`（BS 复刻生成器 `L4-domain/compiler/codegencore.bs`），
+  **不是** gcc/tcc 后端差别。根因在 `bootcompiler/compiler.c:1712` `parse_when_cond()`：
+  续行右操作数调 `parse_expr()`（min precedence=0，吞掉整条物理行的同级 operator），
+  而 `L4-domain/compiler/parsercore.bs:1834` 调 `parse_binary(precedence(ot)+1)`
+  （只吃更高优先级，同级留给外层左折）。生成器两侧都只是 `(l op r)` 逐字发射，
+  所以 AST 形状差异被括号原样放大；日志每文件只印 8 行 diff，实际是
+  6/6/8/6 行（13 组），源位置只有 4 处（前 3 处经 import 重复出现在 3 个文件）。
+- 修（2 行）：C 侧两个续行右操作数改成 `parse_binary(precedence(op.type) + 1)`，
+  与 BS 侧同形；不动代码发射、不动判据、不动金标。最小样例
+  `when a==1||b==2` 换行 `||c==3||d==4` 的 AST 两侧现在都是外层 `(C||D)`
+  再左折 `(A||B)`；混合 `&&`/`||` 的跨行式也随优先级改成同一形状
+  （旧 C 层把整行吞进右子树，是真的优先级错误，不只是括号好看）。
+- 语义安全：改动只涉及同级 `&&`/`||` 链，短路与左到右求值顺序等价，真值表不变。
+  干净 HEAD 副本实测：修复前 4 文件 diff 行 6/6/8/6，修复后 4/4 文件 `diff=0`；
+  `bash tests/codegen_cross.sh` 全套 pass=815 fail=0（该副本语料 815 份）。
+  本树修复后 `bash tests/codegen_cross.sh` 实测 `pass=837 fail=0 total=837`、
+  `RESULT: PASS`；`tests/run.sh` 289 PASS / 0 FAIL、`ci.sh --fast` PASS、
+  pre-push PASS、真窗口 selfplay 43/43、headless 8 张 PNG 与改前逐字节同图。

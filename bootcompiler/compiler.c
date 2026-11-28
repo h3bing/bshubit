@@ -1721,7 +1721,10 @@ static ASTNode* parse_when_cond(void) {
         if (check_token(TOK_AND)) {
             Token op = current_token; next_token();
             while (check_token(TOK_NEWLINE)) next_token();
-            ASTNode *r = parse_expr();
+            /* 与 BS 侧 parsercore 的 parse_when_cond 同形：右操作数只吃更高
+             * 优先级，同级 &&/|| 留给外层 while 左折。parse_expr 会吞掉整条
+             * 续行，AST 变成按物理行分组，两条代码生成路径的 .c 就不一致。 */
+            ASTNode *r = parse_binary(precedence(op.type) + 1);
             if (!r) return left;
             ASTNode *b = new_ast_node(AST_BINARY_EXPR, op);
             add_child(b, left); add_child(b, r); left = b;
@@ -1730,7 +1733,7 @@ static ASTNode* parse_when_cond(void) {
         if (check_token(TOK_OR)) {
             Token op = current_token; next_token();
             while (check_token(TOK_NEWLINE)) next_token();
-            ASTNode *r = parse_expr();
+            ASTNode *r = parse_binary(precedence(op.type) + 1);
             if (!r) return left;
             ASTNode *b = new_ast_node(AST_BINARY_EXPR, op);
             add_child(b, left); add_child(b, r); left = b;
