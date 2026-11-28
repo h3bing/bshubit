@@ -38028,3 +38028,45 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   **PASS 7/7**（含 bsagent/bsclientgui 与 bin/ 逐字节一致）。
 - 文档同步：README 第 3 行状态行的「把回退链接进换行与盒求解」改判为「已由 §315 闭环、
   §425 补齐最后三处量宽现场」；仍未落地：`GuiSurface` 之外的离屏面与 `present`。
+
+
+## §426 用户报告的四个 GUI 行为缺陷：逐量逐修，补丁/缓存/全量仍逐字节同图
+
+- 病（用户原话）：①输入框进字不显示且光标位置变化；②光标移动时有些控件闪烁；
+  ③下拉展开把其它控件推开；④折叠展开没内容。四件都不是判据问题 —— 状态位大多是对的，
+  断在「状态 → 盒/可见/落墨」的投影上。基线是远端 `5ef5127`（§425 之后）。
+- ①量：`buf=[AB]`、`cur=2`，但 `IN-focused`/`IN-typed` 两幅 PNG **逐字节相同**（ink 562/562）。
+  `gui_text_layout` 的 `max_lines = box_h / line_px` 在 webadmin 档（`pad=8+8`、`line_px=24`、
+  `basis=38` ⇒ 内高 22）取整成 **0**，正文一行都排不出；光标 x 也随 0 行回退。修在
+  `gui_input_line_draw`：`line_px > 0` 时只把 `ib.h` 撑到一行，裁剪盒仍用 `v.box_*` 不越界。
+  修后 focused/typed 的 ink **576→676**，PNG 不同，drawfails=0。
+- ②量：hover 到有正文的 label，补丁图 vs 干净全量差 **482 像素**（bbox 2,43–108,53，
+  ΔR 均值 **-42.85**，样本 `(65,68,73)` vs `(120,122,126)`）；alpha 通道零差。根因是底图
+  本就是「无 hover 的完整成像」，透明脸 label 的文字再 `paint_one` 一次，
+  `hub_font_mix` 按覆盖度二次 alpha-over（一次 244→120，再混 120→65，实测 65）。
+  按钮因 `bg.a=255` 的不透明脸幂等，旧 G39/G40 只 hover 按钮所以瞎了这一格。
+  修：`ga_patch_idempotent` 只放行整盒不透明脸按钮；`ga_repaint_full` 与 hover-only 帧
+  共用 `ga_patch_safe` 同一把闸门。修后 label diff **0**，按钮补丁未退化。
+- ③量：选中前 `sel=(0,32,250,38)`、兄弟 y=78、尾件 y=110；展开后 `sel.h=116`、
+  兄弟 y=156、尾件 y=188 —— 整排被推下 78px。根因是 `gi_measure_select` 把选项行计进
+  固有高，选中项成了布局件。修：固有高恒为头带一行；展开只翻孩子 visible，
+  `gui_paint_children` 与脏矩形的 `ga_paint_dirty` 两轮都把展开 select 延后到同层最后
+  （否则选项被后画兄弟压住）；展开脸铺到最后一个选项下沿。有展开项时
+  `ga_patch_safe` 回 0 走整帧，补丁/全量逐字节同图。修后三态兄弟盒恒 y=48/80。
+- ④量：`v:0` / `v:1` / 不写 `v` 的 collapse 出生 `impl` **全是 1** —— 帧层只把整数 v 放
+  进 `Widget.value`，没写展开位；`gi_event_collapse` 只翻 impl 不翻孩子 visible，
+  固定盒高时 `GdSig` 又没有 impl，箭头翻转被零脏吞掉（整帧 0 像素差）。
+  修：帧层整数 v 写 `impl@0`（缺省仍 1），新增 `label` 文本键放标题；孩子出生可见跟
+  展开位；运行期 `gi_event_collapse` 把 impl 投影到孩子 visible；`GdSig.val` 装展开位
+  （`mark` 是脏区「已配对」标志，绝不能借）。修后 `v:0` 出生收起、孩子不可见、
+  `v:1` 出生展开，点标题开合孩子 visible 与墨同步；selfplay 第 42 项改成点标题带，
+  不再在收起态靠「孩子仍有盒」恒真。
+- 门禁（不改旧判据，只加分级）：`gui_interact_graded` 增 G57（透明脸 hover 退回整帧且
+  逐字节同图）、G58（整数 v 折叠开合 + 缓存对全量）、G59（下拉展开兄弟不动 + 覆盖层
+  逐字节同图）、G60（紧凑单行真落墨）；计数行随新增帧同步。`tests/run.sh gui_` 18/18；
+  同 `--size 900x700` 的 8 张 headless PNG 与 HEAD 原样基线比：5 张逐字节同图，
+  tab5/tab6/tab8 的差异只在单行/多行输入框新增的字（本就是缺陷①的修复目标）。
+- 环境限制（本轮机器）：真窗口 `gui_selfplay_gate` 在 HEAD 原样副本上也报
+  `gui_app: 后端初始化失败`（无窗口后端），非本次改动引入；该门的 43 项在源码层已加固，
+  但本机只能以 headless 产物 + graded 门收口，不谎报真窗口全绿。
+- 仍未落地：A1（未变子树局部移植）与 §417 的离屏面/`present`，均不因本轮四修而消账。

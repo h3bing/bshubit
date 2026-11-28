@@ -272,6 +272,12 @@ fn ga_sig_of(w: Ptr, out: Ptr) -> Void:
     s.w = v.box_w
     s.h = v.box_h
     s.mark = 0 as U8
+    # collapse 的展开位在 impl@0：固定 basis 时开合不改任何已有签名字段，
+    # 旧签名会把箭头翻转整帧吞掉。val 对 collapse 无载荷语义，借它装展开位
+    # （mark 是脏区匹配的「已配对」标志，绝不能拿来装状态）。只此一处装尺，
+    # 其它 kind 的 val 原样，缓存/补丁计数与旧帧逐字节不变。
+    when v.kind == WIDGET_COLLAPSE && v.impl != 0 as Ptr:
+        s.val = ptr_read_i32(v.impl) as I64
     *(out as *GdSig) = s
     return
 
@@ -501,14 +507,35 @@ fn ga_paint_dirty(s: Ptr, w: Ptr, n: Ptr) -> I32:
             return rc
         let c: I32 = ptr_read_i32(n)
         ptr_write_i32(n, c + 1)
+    # 与 gui_surface.bs 的 gui_paint_children 同一条覆盖层顺序：展开 select 延后到
+    # 同层最后，脏矩形补丁才不会把选项留在兄弟底下（缓存/补丁/整帧逐字节同图）。
+    let ov: Ptr = ptr_calloc(16 as U64, 8 as U64)
+    when ov == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    let no: I32 = 0
     let ch: Ptr = widget_first_child(w)
     loop:
         when ch == 0 as Ptr:
             break
-        let crc: I32 = ga_paint_dirty(s, ch, n)
-        when crc < 0:
-            return crc
+        when gui_select_is_open(ch) != 0 && no < 16:
+            ptr_write_ptr(ptr_add(ov, (no * 8) as I32), ch)
+            no = no + 1
+        else:
+            let crc: I32 = ga_paint_dirty(s, ch, n)
+            when crc < 0:
+                ptr_free(ov)
+                return crc
         ch = widget_next(ch)
+    let i: I32 = 0
+    loop:
+        when i >= no:
+            break
+        let crc: I32 = ga_paint_dirty(s, ptr_read_ptr(ptr_add(ov, (i * 8) as I32)), n)
+        when crc < 0:
+            ptr_free(ov)
+            return crc
+        i = i + 1
+    ptr_free(ov)
     return GUI_ERR_OK
 
 fn ga_dirty_render(root: Ptr) -> I32:
@@ -1032,10 +1059,45 @@ fn ga_patch_row_hover_ancestor(w: Ptr) -> I32:
         cur = (*(cur as *Widget)).parent
     return 0
 
+# 有展开下拉时整棵树的绘制序被覆盖层重排（gui_paint_children 两轮），
+# 而补丁只补一件：补兄弟会把选项压回去、补选项又会漏头带那一层底。
+# 宁可退回整帧 —— 选项开着本来就是低频态，正确性优先于省那一帧。
+fn ga_any_open_select(node: Ptr) -> I32:
+    when node == 0 as Ptr:
+        return 0
+    let v: Widget = *(node as *Widget)
+    when v.visible != 0 as U8 && gui_select_is_open(node) != 0:
+        return 1
+    when ga_any_open_select(v.first_child) != 0:
+        return 1
+    return ga_any_open_select(v.next)
+
+# 底图是一张「无 hover 的完整成像」，并不是一块空画布。对透明脸的件（label 等）
+# 再 paint_one 一次，文字会按 hub_font_mix 的覆盖度二次 alpha-over：量测 482 像素、
+# ΔR 均值 -42.85（一次混色 (244→120)，再混一次 120→65，实测 65），表现就是鼠标
+# 移动时文字忽然变深/闪烁。只有整盒不透明脸（bg.a=255，按钮那类）才幂等：旧墨被脸
+# 盖掉，文字只落一次 —— 现有 G39/G40 只 hover 按钮，正好瞎了这一格。
+fn ga_patch_idempotent(w: Ptr) -> I32:
+    when w == 0 as Ptr || widget_is(w) == 0:
+        return 0
+    when widget_kind(w) != WIDGET_BUTTON:
+        return 0
+    let sp: Ptr = gui_style_for(w)
+    when sp == 0 as Ptr:
+        return 0
+    let s: GuiStyle = *(sp as *GuiStyle)
+    when hub_color_unpack_rgba(s.bg).a != 255 as U8:
+        return 0
+    return 1
+
 fn ga_patch_safe(root: Ptr, target: Ptr) -> I32:
     when GA_BASE_VALID == 0 || target == 0 || widget_is(target) == 0:
         return 0
+    when ga_patch_idempotent(target) == 0:
+        return 0
     when ga_patch_row_hover_ancestor(target) != 0:
+        return 0
+    when ga_any_open_select(root) != 0:
         return 0
     let seen: Ptr = ptr_calloc(4, 1)
     when seen == 0:
@@ -1060,10 +1122,10 @@ fn ga_repaint_full(root: Ptr, hv: Ptr) -> I32:
         ga_base_snapshot()
     widget_hover_set(hv)
     when prc >= 0 && hv != 0 as Ptr:
-        # 行悬停的横条是父画的（沿 hover 子的 parent 链找），底图里没有这一条；
-        # 只补画子会漏色。这类帧把 hover 恢复后老实整帧再画一遍，底图仍留给
-        # 后续其它件的补丁用，但这一帧的像素不许走「底图 + 补一件」捷径。
-        when ga_patch_row_hover_ancestor(hv) != 0:
+        # 行悬停横条 / 透明脸件的文字 / 展开下拉的覆盖层，都不能拿「底图 + 补一件」
+        # 冒充全量：前者漏父的底色，后两者会把同一行文字或同一张脸叠两遍。
+        # 与 hover-only 帧共用 ga_patch_safe 这一道闸门，两条路径同一口径。
+        when ga_patch_safe(root, hv) == 0:
             gui_surface_fill(GA_SURFACE, ga_page_color())
             prc = gui_surface_paint(GA_SURFACE, root)
         else:
