@@ -722,9 +722,6 @@ static F64 hub_exp(F64 x)  { return exp(x); }
 static F64 hub_log(F64 x)  { return log(x); }
 static F64 hub_cos(F64 x)  { return cos(x); }
 static F64 hub_sin(F64 x)  { return sin(x); }
-static F64 hub_tan(F64 x)  { return tan(x); }
-static F64 hub_abs(F64 x)  { return fabs(x); }
-static F64 hub_iabs(I64 x) { return (F64)(x < 0 ? -x : x); }
 
 /* ================================================================
  * 随机数 (基础 — 无需 import 即可使用)
@@ -977,25 +974,8 @@ static inline string hub_format(char *fmt, ...) {
 /* 从字符串解析整数 — 返回解析的字符数，0 表示失败 */
 /* 填充的整数格式化 */
 
-/* ================================================================
- * 断言与错误处理
- * ================================================================ */
-
-static inline void hub_assert(Bool cond) {
-    if (!cond) {
-        fprintf(stderr, "Assertion failed\n");
-        abort();
-    }
-}
-
-static inline void hub_assert_msg(Bool cond, char *msg) {
-    if (!cond) {
-        fprintf(stderr, "Assertion failed: %s\n", msg ? msg : "(no message)");
-        abort();
-    }
-}
-
-
+/* 断言：编译期用 static_assert 关键字，运行期不可恢复终止用 trap() 关键字；
+ * 旧 hub_assert / hub_assert_msg 封装无调用点，已删（runtime 瘦身 PR2）。 */
 
 /* ================================================================
  * 系统操作
@@ -1121,36 +1101,12 @@ static inline void hub_ptr_write_i64(Ptr p, I64 v) { *(I64*)p = v; }
 static inline F32 hub_ptr_read_f32(Ptr p) { return *(F32*)p; }
 static inline void hub_ptr_write_f32(Ptr p, F32 v) { *(F32*)p = v; }
 static inline F64 hub_ptr_read_f64(Ptr p) { return *(F64*)p; }
-static inline void hub_ptr_write_f64(Ptr p, F64 v) { *(F64*)p = v; }
 U32 hub_bswap32(U32 v);
 
 
 static inline U16 hub_htons(U16 v) { return htons(v); }
 
 
-
-static inline I32 hub_popcount(U32 v) {
-    int c = 0;
-    while (v) { c += v & 1; v >>= 1; }
-    return c;
-}
-
-I32 hub_clz(U32 v);
-
-I32 hub_ctz(U32 v);
-
-static inline U32 hub_next_pow2(U32 v) {
-    v--;
-    v |= v >> 1; v |= v >> 2; v |= v >> 4; v |= v >> 8; v |= v >> 16;
-    return v + 1;
-}
-
-Bool hub_is_pow2(U32 v);
-
-static inline U8 hub_get_byte(Ptr p, U64 offset) {
-    if (!p) return 0;
-    return ((U8*)p)[offset];
-}
 
 static inline void hub_set_byte(Ptr p, U64 offset, U8 val) {
     if (p) ((U8*)p)[offset] = val;
@@ -1171,18 +1127,6 @@ static inline I64 hub_ptr_diff(Ptr a, Ptr b) {
     return (I64)((unsigned char*)a - (unsigned char*)b);
 }
 
-
-static inline U16 hub_get_u16_le(Ptr p) {
-    if (!p) return 0;
-    U8 *b = (U8*)p;
-    return (U16)b[0] | ((U16)b[1] << 8);
-}
-
-static inline U32 hub_get_u32_le(Ptr p) {
-    if (!p) return 0;
-    U8 *b = (U8*)p;
-    return (U32)b[0] | ((U32)b[1] << 8) | ((U32)b[2] << 16) | ((U32)b[3] << 24);
-}
 
 /* ================================================================
  * 文件 I/O
@@ -1471,18 +1415,8 @@ static inline string hub_bscc_str_sub(const string s, I32 start, I32 len) {
     return r;
 }
 
-/* 文件 I/O — xbscc_ 前缀避免与 POSIX open/close/read/write 冲突 */
-static inline FileHandle hub_bscc_open(char *path, char *mode) { return hub_fopen(path, mode); }
-static inline void       hub_bscc_close(FileHandle f) { hub_fclose(f); }
-static inline I32        hub_bscc_read(FileHandle f, Ptr buf, I32 n) {
-    if (!f || !buf || n <= 0) return 0;
-    return (I32)fread(buf, 1, (unsigned long long)n, f);
-}
-static inline I32        hub_bscc_write(FileHandle f, const Ptr buf, I32 n) {
-    if (!f || !buf || n <= 0) return 0;
-    return (I32)fwrite(buf, 1, (unsigned long long)n, f);
-}
-
+/* 旧 hub_bscc_* 文件 I/O 封装已删（runtime 瘦身 PR2）：
+ * BS 侧统一用 hub_fopen/hub_fclose/hub_fread/hub_fwrite，避免重复 ABI。 */
 
 
 /* 前向声明：hub_sys_close（下方）先调用、本文件的定义在 :2070 附近。
@@ -2759,20 +2693,6 @@ static inline I32 hub_fprintf(FileHandle f, char *fmt, ...) {
 /* ================================================================
  * BS 辅助函数 — 供 BS 生成的 C 代码使用
  * ================================================================ */
-
-/* Helper for BS-generated code: read a pointer from a raw buffer at given offset */
-static inline Ptr hub_ptr_read(Ptr buf, unsigned long long offset) {
-    Ptr result = NULL;
-    memcpy(&result, (const char*)buf + offset, sizeof(Ptr));
-    return result;
-}
-
-/* Helper for BS-generated code: read an I32 from a raw buffer at given offset */
-static inline I32 hub_i32_read(Ptr buf, unsigned long long offset) {
-    I32 result = 0;
-    memcpy(&result, (const char*)buf + offset, sizeof(I32));
-    return result;
-}
 
 /* Helper for BS-generated code: call a function pointer stored as Ptr */
 static inline void hub_ptr_call(Ptr fn) {
@@ -4671,58 +4591,6 @@ unsigned int hub_bswap32(unsigned int v) {
         return __bs_ret_54;
     }
 }
-
-int hub_clz(unsigned int v) {
-    if ((v == 0)) {
-                {
-            int __bs_ret_55 = 32;
-            return __bs_ret_55;
-        }
-    }
-    int n = 0;
-    unsigned int x = v;
-    for (;;) {
-        if (((x & 0x80000000) != 0)) {
-            break;
-        }
-        n = (n + 1);
-        x = (x << 1);
-    }
-        {
-        int __bs_ret_56 = n;
-        return __bs_ret_56;
-    }
-}
-
-int hub_ctz(unsigned int v) {
-    if ((v == 0)) {
-                {
-            int __bs_ret_57 = 32;
-            return __bs_ret_57;
-        }
-    }
-    int n = 0;
-    unsigned int x = v;
-    for (;;) {
-        if (((x & 1) != 0)) {
-            break;
-        }
-        n = (n + 1);
-        x = (x >> 1);
-    }
-        {
-        int __bs_ret_58 = n;
-        return __bs_ret_58;
-    }
-}
-
-bool hub_is_pow2(unsigned int v) {
-        {
-        bool __bs_ret_59 = ((v > 0) && ((v & (v - 1)) == 0));
-        return __bs_ret_59;
-    }
-}
-
 
 int _hex_val(int c) {
     if (((c >= 48) && (c <= 57))) {
