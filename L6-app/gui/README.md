@@ -1397,7 +1397,10 @@ select 与 input 同为字段件故同尺。
 - 实测 20 件 / 200 帧：`gui_frame_build 438→77ms`（`a2ui_style` 占原 build 的 83%）。
   G55 关/开缓存逐字节同图 + `style_hit` 真涨；读口
   `a2ui_style_cache_hits/miss/reset/set_enabled/enabled`。
-- 这不等于增量树应用：未变子树的 Widget 移植（A1）仍未落地，见
+- 这不等于增量树应用：未变子树的 Widget 移植（A1 档 A）已按第 2 步完整实现并
+  实测后**撤销**——G55 之后 build 降到 ≈25µs/节点，逐子树判等却要 ≈51µs/节点，
+  省下的重建抵不过判等开销；正确性（逐字节同图、复用真涨、重建真降）全过，
+  唯独 `apply` 真降不成立。过程与读数见 bug.md §429、
   `plans/gui-incremental-tree-apply.md`。
 
 ### 15.6 树判等快否证（G56，2026-11-27）
