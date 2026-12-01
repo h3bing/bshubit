@@ -1,0 +1,380 @@
+# ================================================================
+# @title: iCalendar / vCard 编解码器
+# @layer: codec/document
+# @category: codec
+# @description: iCalendar(.ics) 与 vCard(.vcf) ⇄ IR 双向转换：二者同属 RFC 5545 的「属性行」语法（NAME;PARAM=x:VALUE），共用行折叠还原、值转义还原与属性切分工具。解码把每个 BEGIN:V* 块落成 MAP{kind, props:SEQ[MAP{name,value}]}，字段顺序原样保序；编码按 props 反向逐行输出
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs, codec_registry.bs
+# @ai_keywords: hub, icalendar, ics, vcard, vcf, 日程, 通讯录, 编解码, ir
+# @usage: codec_register(ics_codec()) 或 codec_register(vcf_codec()) 后按名双向分派
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、游标
+# ----------------------------------------------------------------
+let CV_SRC: Ptr = 0 as Ptr
+let CV_POS: I32 = 0
+let CV_LEN: I32 = 0
+
+# 读一行原始字节（不含行尾），游标越过 CRLF / LF / CR
+fn cv_raw_line() -> Ptr:
+    let buf: Ptr = hub_calloc(2048, 1)
+    let w: I32 = 0
+    loop:
+        when CV_POS >= CV_LEN:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(CV_SRC, CV_POS)) as I32
+        when c == 10:
+            break
+        when c == 13:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        w = w + 1
+        CV_POS = CV_POS + 1
+    when CV_POS < CV_LEN && hub_ptr_read_u8(hub_ptr_add(CV_SRC, CV_POS)) == 13:
+        CV_POS = CV_POS + 1
+    when CV_POS < CV_LEN:
+        CV_POS = CV_POS + 1
+    return buf
+
+# 一行是否以空格或 TAB 开头（折叠续行标记）
+fn cv_is_fold(s: Ptr) -> Bool:
+    when hub_strlen(s) == 0:
+        return false
+    let c: U8 = hub_ptr_read_u8(s)
+    when c == 32 || c == 9:
+        return true
+    return false
+
+# 读一个逻辑行：遇到折叠续行就并上来（去掉续行的前导空白）
+# 算法：先读一行；再看下一行是否以空白开头，是则拼上（跳过首字节）后继续看
+fn cv_line() -> Ptr:
+    let cur: Ptr = cv_raw_line()
+    loop:
+        when CV_POS >= CV_LEN:
+            break
+        let save: I32 = CV_POS
+        let peek: Ptr = cv_raw_line()
+        when cv_is_fold(peek) == true:
+            let tail: Ptr = hub_strdup(hub_ptr_add(peek, 1))
+            let j1: Ptr = hub_text_cat2(cur, tail)
+            hub_free(cur)
+            hub_free(tail)
+            hub_free(peek)
+            cur = j1
+            continue
+        hub_free(peek)
+        CV_POS = save
+        break
+    return cur
+
+# ----------------------------------------------------------------
+# 二、转义还原（RFC 5545 §3.3.11）
+# ----------------------------------------------------------------
+# 反斜杠后接 n/N 还原为换行；接逗号/分号/反斜杠/空格则还原为该字符本身
+fn cv_unescape(s: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(s)
+    let out: HubSlice = slice_create(1, n + 8)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c == 92 && i + 1 < n:
+            let d: U8 = hub_ptr_read_u8(hub_ptr_add(s, i + 1))
+            when d == 110 || d == 78:
+                slice_wbyte(out, 10)
+                i = i + 2
+                continue
+            slice_wbyte(out, d as I32)
+            i = i + 2
+            continue
+        slice_wbyte(out, c as I32)
+        i = i + 1
+    slice_wbyte(out, 0)
+    let r: Ptr = hub_strdup(out.data)
+    slice_free(out)
+    return r
+
+# 编码侧转义：反斜杠先转、再转分号与逗号、换行写为两个字节的反斜杠 n
+fn cv_escape(out: HubSlice, s: Ptr) -> Void:
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c == 92:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 92)
+        else when c == 59:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 59)
+        else when c == 44:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 44)
+        else when c == 10:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 110)
+        else when c == 13:
+            i = i + 1
+            continue
+        else:
+            slice_wbyte(out, c as I32)
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 三、属性行切分：NAME;PARAM=x:VALUE
+#    只在第一个未被引号包裹的冒号处切；引号内的冒号属于参数值
+# ----------------------------------------------------------------
+fn cv_split_colon(s: Ptr) -> I32:
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    let q: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c == 34:
+            when q == 0:
+                q = 1
+            else:
+                q = 0
+        when c == 58 && q == 0:
+            return i
+        i = i + 1
+    return -1
+
+# 从 NAME;PARAM=x 里取 NAME（分号或冒号前）
+fn cv_name_of(s: Ptr, colon: I32) -> Ptr:
+    let n: I32 = colon
+    when n < 0:
+        n = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c == 59:
+            break
+        i = i + 1
+    let r: Ptr = hub_calloc((i + 1) as U64, 1)
+    when i > 0:
+        hub_memcpy(r, s, i as U64)
+    return r
+
+fn cv_value_of(s: Ptr, colon: I32) -> Ptr:
+    when colon < 0:
+        return hub_strdup("" as Ptr)
+    return hub_strdup(hub_ptr_add(s, colon + 1))
+
+# ----------------------------------------------------------------
+# 四、解码
+# ----------------------------------------------------------------
+fn cv_add_prop(a: Ptr, props: U64, name: Ptr, value: Ptr) -> Void:
+    let m: U64 = ir_map(a)
+    ir_append_child(a, m, ir_pair(a, "name" as Ptr, ir_text(a, name)))
+    ir_append_child(a, m, ir_pair(a, "value" as Ptr, ir_text(a, value)))
+    ir_append_child(a, props, m)
+    return
+
+# 通用解码：按 BEGIN:X 开块、END:X 收块，把中间每个属性行落进该块的 props
+# 算法：块内维护 props 序列；遇 END 则把该块 MAP 挂进 blocks，再按块类型分别归入 events/cards；
+#       非块内的顶层属性（如 VCALENDAR 的 VERSION）归入根 props
+fn cv_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 || n <= 0:
+        return 0 as Ptr
+    CV_SRC = data
+    CV_POS = 0
+    CV_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    let blocks: U64 = ir_seq(a)
+    ir_append_child(a, root, ir_pair(a, "blocks" as Ptr, blocks))
+    let rootprops: U64 = ir_seq(a)
+    ir_append_child(a, root, ir_pair(a, "props" as Ptr, rootprops))
+    # 块栈：ICS/VCF 允许嵌套（VCALENDAR 里放 VEVENT、VCARD 里放 AGENT），
+    # 上一版只认 depth==0 那层，于是 VEVENT 的属性被当成 VCALENDAR 的属性、
+    # VEVENT 这个块本身整个丢掉。这里改成两层数组当栈，逐层开闭。
+    let kind_st: Ptr = hub_calloc((32 * 8) as U64, 1)
+    let props_st: Ptr = hub_calloc((32 * 8) as U64, 1)
+    let blocks_st: Ptr = hub_calloc((32 * 8) as U64, 1)
+    let depth: I32 = 0
+    loop:
+        when CV_POS >= CV_LEN:
+            break
+        let line: Ptr = cv_line()
+        let ln: I32 = hub_strlen(line)
+        when ln == 0:
+            hub_free(line)
+            continue
+        let colon: I32 = cv_split_colon(line)
+        let nm: Ptr = cv_name_of(line, colon)
+        when hub_str_eq(nm, "BEGIN" as Ptr):
+            let vv: Ptr = cv_value_of(line, colon)
+            hub_free(nm)
+            hub_free(line)
+            when depth < 32:
+                ptr_write_ptr(hub_ptr_add(kind_st, depth * 8), hub_strdup(vv))
+                ptr_write_u64(hub_ptr_add(props_st, depth * 8), ir_seq(a))
+                ptr_write_u64(hub_ptr_add(blocks_st, depth * 8), ir_seq(a))
+                depth = depth + 1
+            hub_free(vv)
+            continue
+        when hub_str_eq(nm, "END" as Ptr):
+            let vv2: Ptr = cv_value_of(line, colon)
+            hub_free(nm)
+            hub_free(line)
+            hub_free(vv2)
+            when depth > 0:
+                depth = depth - 1
+                let mk: Ptr = ptr_read_ptr(hub_ptr_add(kind_st, depth * 8))
+                let mp: U64 = ptr_read_u64(hub_ptr_add(props_st, depth * 8))
+                let kb: U64 = ptr_read_u64(hub_ptr_add(blocks_st, depth * 8))
+                let blk: U64 = ir_map(a)
+                # ★ mk 交给 ir_text 之后**不再释放**：ir_text 按约定不复制、只持有指针
+                #   （见 hub_ir.bs「本模块不复制、不释放」）。上一版在这里 hub_free(mk)，
+                #   编码阶段再读 ir_text_of 拿到的就是已归还的地址。
+                ir_append_child(a, blk, ir_pair(a, "kind" as Ptr, ir_text(a, mk)))
+                ir_append_child(a, blk, ir_pair(a, "props" as Ptr, mp))
+                when (ir_child_count(a, kb) as I32) > 0:
+                    ir_append_child(a, blk, ir_pair(a, "blocks" as Ptr, kb))
+                # 挂到父块的子块序列下（depth>0）或根 blocks（depth==0）——
+                # 平铺进根会把 VEVENT 与 VCALENDAR 摆成兄弟，层级就丢了
+                when depth > 0:
+                    let pb: U64 = ptr_read_u64(hub_ptr_add(blocks_st, (depth - 1) * 8))
+                    ir_append_child(a, pb, blk)
+                else:
+                    ir_append_child(a, blocks, blk)
+            continue
+        let val: Ptr = cv_value_of(line, colon)
+        let un: Ptr = cv_unescape(val)
+        hub_free(val)
+        when depth > 0:
+            let cp: U64 = ptr_read_u64(hub_ptr_add(props_st, (depth - 1) * 8))
+            cv_add_prop(a, cp, nm, un)
+        else:
+            cv_add_prop(a, rootprops, nm, un)
+        hub_free(line)
+    # 未闭合的块按栈深逐个收口（宽容处理，不因缺 END 整份拒收）
+    loop:
+        when depth <= 0:
+            break
+        depth = depth - 1
+        let mk2: Ptr = ptr_read_ptr(hub_ptr_add(kind_st, depth * 8))
+        let mp2: U64 = ptr_read_u64(hub_ptr_add(props_st, depth * 8))
+        let kb2: U64 = ptr_read_u64(hub_ptr_add(blocks_st, depth * 8))
+        let blk2: U64 = ir_map(a)
+        ir_append_child(a, blk2, ir_pair(a, "kind" as Ptr, ir_text(a, mk2)))
+        ir_append_child(a, blk2, ir_pair(a, "props" as Ptr, mp2))
+        when (ir_child_count(a, kb2) as I32) > 0:
+            ir_append_child(a, blk2, ir_pair(a, "blocks" as Ptr, kb2))
+        when depth > 0:
+            let pb2: U64 = ptr_read_u64(hub_ptr_add(blocks_st, (depth - 1) * 8))
+            ir_append_child(a, pb2, blk2)
+        else:
+            ir_append_child(a, blocks, blk2)
+    hub_free(kind_st)
+    hub_free(props_st)
+    hub_free(blocks_st)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 五、编码
+# ----------------------------------------------------------------
+fn cv_puts(out: HubSlice, s: Ptr) -> Void:
+    let i: I32 = 0
+    let n: I32 = hub_strlen(s)
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(s, i)) as I32)
+        i = i + 1
+    return
+
+fn cv_nl(out: HubSlice) -> Void:
+    slice_wbyte(out, 13)
+    slice_wbyte(out, 10)
+    return
+
+fn cv_enc_props(out: HubSlice, a: Ptr, props: U64) -> Void:
+    let n: I32 = ir_child_count(a, props) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let m: U64 = ir_child_at(a, props, i)
+        let kn: U64 = ir_map_find(a, m, "name" as Ptr)
+        let kv: U64 = ir_map_find(a, m, "value" as Ptr)
+        when kn != 0 as U64 && kv != 0 as U64:
+            cv_puts(out, ir_text_of(a, kn))
+            slice_wbyte(out, 58)
+            cv_escape(out, ir_text_of(a, kv))
+            cv_nl(out)
+        i = i + 1
+    return
+
+# 递归输出块：BEGIN → 属性 → 子块 → END
+# 递归是因为 RFC 5545/6350 本身就是嵌套的（VCALENDAR 里放 VEVENT，VEVENT 里放 VALARM）
+fn cv_enc_blocks(out: HubSlice, a: Ptr, blks: U64) -> Void:
+    let bn: I32 = ir_child_count(a, blks) as I32
+    let i: I32 = 0
+    loop:
+        when i >= bn:
+            break
+        let blk: U64 = ir_child_at(a, blks, i)
+        let kk: U64 = ir_map_find(a, blk, "kind" as Ptr)
+        let pp: U64 = ir_map_find(a, blk, "props" as Ptr)
+        when kk != 0 as U64:
+            let kind: Ptr = ir_text_of(a, kk)
+            cv_puts(out, "BEGIN:" as Ptr)
+            cv_puts(out, kind)
+            cv_nl(out)
+            when pp != 0 as U64:
+                cv_enc_props(out, a, pp)
+            let kids: U64 = ir_map_find(a, blk, "blocks" as Ptr)
+            when kids != 0 as U64:
+                cv_enc_blocks(out, a, kids)
+            cv_puts(out, "END:" as Ptr)
+            cv_puts(out, kind)
+            cv_nl(out)
+        i = i + 1
+    return
+
+fn cv_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 512)
+    when hub == 0:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return out
+    # 顶层 props 先输出（VERSION 等）
+    let rp: U64 = ir_map_find(a, root, "props" as Ptr)
+    when rp != 0 as U64:
+        cv_enc_props(out, a, rp)
+    let blocks: U64 = ir_map_find(a, root, "blocks" as Ptr)
+    when blocks == 0 as U64:
+        return out
+    cv_enc_blocks(out, a, blocks)
+    return out
+
+# ----------------------------------------------------------------
+# 六、挂载入口
+# ----------------------------------------------------------------
+fn ics_codec() -> Codec:
+    return codec_create("ics", "ics", "ics", cv_decode, cv_encode)
+
+fn vcf_codec() -> Codec:
+    return codec_create("vcf", "vcf", "vcf", cv_decode, cv_encode)

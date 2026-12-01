@@ -1,0 +1,379 @@
+# ================================================================
+# @title: 文本与结构化数据文档格式族（txt / tsv / ndjson / env / properties）
+# @layer: codec/document
+# @category: codec
+# @description: 五种文本格式收敛到同一套行解析与 IR 写入骨架，统一返回 HubIrModel 信封。txt 落 DOC 段落；tsv 复用 CSV 方言层（分隔符 0x09）；ndjson 每行一个 JSON 值并入 SEQ；env/properties 落 MAP{key: TEXT}
+# @related: core.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs, L4-domain/codec/document/csv.bs, L4-domain/codec/document/json.bs
+# @ai_keywords: hub, txt, tsv, ndjson, jsonl, env, dotenv, properties, 文档, 编解码, ir
+# @usage: txt_decode(src, n) 返回 HubIrModel；doc_pipe_convert("json","ndjson",src,n,out)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/document/csv.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、共享行游标与文本工具
+# ----------------------------------------------------------------
+
+let TF_SRC: Ptr = 0 as Ptr
+let TF_POS: I32 = 0
+let TF_LEN: I32 = 0
+let TF_LINE_MAX: I32 = 8192
+
+fn tf_line_read(outp: Ptr) -> I32:
+    let buf: Ptr = hub_calloc((TF_LINE_MAX + 1) as U64, 1)
+    let w: I32 = 0
+    loop:
+        when TF_POS >= TF_LEN:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(TF_SRC, TF_POS))
+        when c == 10:
+            break
+        when w < TF_LINE_MAX:
+            hub_ptr_write_u8(hub_ptr_add(buf, w), c)
+            w = w + 1
+        TF_POS = TF_POS + 1
+    when TF_POS < TF_LEN && hub_ptr_read_u8(hub_ptr_add(TF_SRC, TF_POS)) == 13:
+        TF_POS = TF_POS + 1
+    when TF_POS < TF_LEN:
+        TF_POS = TF_POS + 1
+    *(outp as *Ptr) = buf
+    return w
+
+fn tf_trim(s: Ptr) -> Ptr:
+    when s == 0 as Ptr:
+        return "" as Ptr
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    let j: I32 = n
+    loop:
+        when i >= j:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c != 32 && c != 9 && c != 13:
+            break
+        i = i + 1
+    loop:
+        when j <= i:
+            break
+        let c2: U8 = hub_ptr_read_u8(hub_ptr_add(s, j - 1))
+        when c2 != 32 && c2 != 9 && c2 != 13:
+            break
+        j = j - 1
+    let out: Ptr = hub_calloc((j - i + 1) as U64, 1)
+    hub_memcpy(out, hub_ptr_add(s, i), (j - i) as U64)
+    return out
+
+fn tf_puts(out: HubSlice, s: Ptr):
+    when s == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(s, i)) as I32)
+        i = i + 1
+
+fn tf_doc_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    let h: U64 = ir_text(a, text)
+    ir_set_tag(a, h, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_append_child(a, root, h)
+
+fn tf_doc_decode_lines(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    TF_SRC = data
+    TF_POS = 0
+    TF_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_doc(a)
+    ir_set_root(a, root)
+    loop:
+        when TF_POS >= TF_LEN:
+            break
+        let sp: Ptr = hub_calloc(8, 1)
+        let len: I32 = tf_line_read(sp)
+        let line: Ptr = *(sp as *Ptr)
+        hub_free(sp)
+        let text: Ptr = tf_trim(line)
+        hub_free(line)
+        when hub_strlen(text) > 0:
+            tf_doc_block(a, root, DOC_BLOCK_PARA as U8, 0, text)
+        else:
+            hub_free(text)
+    return ir_model_create(a)
+
+fn tf_doc_encode(hub: Ptr, out: HubSlice) -> Void:
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return
+        tf_puts(out, ir_text_of(a, ir_child_at(a, root, i)))
+        slice_wbyte(out, 10)
+        i = i + 1
+
+# ----------------------------------------------------------------
+# 二、txt：纯文本 ↔ DOC（每行一段）
+# ----------------------------------------------------------------
+
+fn txt_decode(data: Ptr, n: I32) -> Ptr:
+    return tf_doc_decode_lines(data, n)
+
+fn txt_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0 as Ptr || *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    tf_doc_encode(hub, out)
+    return out
+
+# ----------------------------------------------------------------
+# 三、tsv：制表符分隔表 ↔ MAP{columns, rows}（复用 CSV 方言层）
+# ----------------------------------------------------------------
+
+fn tf_tsv_opts() -> Ptr:
+    let opt: Ptr = hub_calloc(20, 1)
+    ptr_write_i32(opt, 9)
+    ptr_write_i32(hub_ptr_add(opt, 4), 34)
+    ptr_write_i32(hub_ptr_add(opt, 8), 34)
+    ptr_write_i32(hub_ptr_add(opt, 12), 1)
+    ptr_write_i32(hub_ptr_add(opt, 16), 0)
+    return opt
+
+fn tsv_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    let opt: Ptr = tf_tsv_opts()
+    let model: Ptr = csv_decode_opts(opt, data, n)
+    hub_free(opt)
+    return model
+
+fn tsv_encode(hub: Ptr) -> HubSlice:
+    let opt: Ptr = tf_tsv_opts()
+    let out: HubSlice = csv_encode_opts(opt, hub)
+    hub_free(opt)
+    return out
+
+# ----------------------------------------------------------------
+# 四、IR 跨 arena 拷贝（ndjson 每行由 json_decode 独立建 arena）
+# ----------------------------------------------------------------
+
+fn tf_clone_ir(dst: Ptr, src: Ptr, h: U64) -> U64:
+    let k: U8 = ir_kind(src, h)
+    let t: U16 = ir_tag(src, h)
+    let nh: U64 = ir_new_tag(dst, k, t)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        ir_set_text(dst, nh, ir_text_of(src, h))
+        return nh
+    when k == IR_KIND_INT || k == IR_KIND_BOOL:
+        ir_set_int(dst, nh, ir_int_of(src, h))
+        return nh
+    when k == IR_KIND_FLOAT:
+        ir_set_float(dst, nh, ir_float_of(src, h))
+        return nh
+    let cnt: I32 = ir_child_count(src, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        ir_append_child(dst, nh, tf_clone_ir(dst, src, ir_child_at(src, h, i)))
+        i = i + 1
+    return nh
+
+# ----------------------------------------------------------------
+# 五、ndjson / jsonl：每行一个 JSON 值，根为 SEQ
+# ----------------------------------------------------------------
+
+fn tf_ndjson_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    TF_SRC = data
+    TF_POS = 0
+    TF_LEN = n
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_seq(a)
+    ir_set_root(a, root)
+    loop:
+        when TF_POS >= TF_LEN:
+            break
+        let sp: Ptr = hub_calloc(8, 1)
+        let len: I32 = tf_line_read(sp)
+        let line: Ptr = *(sp as *Ptr)
+        hub_free(sp)
+        let text: Ptr = tf_trim(line)
+        hub_free(line)
+        when hub_strlen(text) > 0:
+            let one: Ptr = json_decode(text, hub_strlen(text))
+            when one != 0 as Ptr:
+                let one_root: U64 = ir_model_root(one)
+                ir_append_child(a, root, tf_clone_ir(a, ir_model_arena(one), one_root))
+                ir_model_free(one)
+                ptr_free(one)
+        hub_free(text)
+    return ir_model_create(a)
+
+fn tf_ndjson_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 512)
+    when hub == 0 as Ptr || *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_SEQ:
+        return out
+    let m: Ptr = ir_model_create(a)
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        *(ptr_add(m, 40) as *U64) = ir_child_at(a, root, i)
+        let s: HubSlice = json_encode(m)
+        tf_puts(out, s.data)
+        slice_wbyte(out, 10)
+        ptr_free(s.data)
+        i = i + 1
+    *(ptr_add(m, 40) as *U64) = root
+    ptr_free(m)
+    return out
+
+fn ndjson_decode(data: Ptr, n: I32) -> Ptr:
+    return tf_ndjson_decode(data, n)
+
+fn ndjson_encode(hub: Ptr) -> HubSlice:
+    return tf_ndjson_encode(hub)
+
+fn jsonl_decode(data: Ptr, n: I32) -> Ptr:
+    return tf_ndjson_decode(data, n)
+
+fn jsonl_encode(hub: Ptr) -> HubSlice:
+    return tf_ndjson_encode(hub)
+
+# ----------------------------------------------------------------
+# 六、键值格式共用解码/编码（env 与 properties 只差分隔符与注释符）
+# ----------------------------------------------------------------
+
+fn tf_kv_decode(data: Ptr, n: I32, colon_ok: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    TF_SRC = data
+    TF_POS = 0
+    TF_LEN = n
+    let a: Ptr = ir_arena_create(32)
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    loop:
+        when TF_POS >= TF_LEN:
+            break
+        let sp: Ptr = hub_calloc(8, 1)
+        let len: I32 = tf_line_read(sp)
+        let line: Ptr = *(sp as *Ptr)
+        hub_free(sp)
+        let text: Ptr = tf_trim(line)
+        hub_free(line)
+        let first: U8 = hub_ptr_read_u8(text)
+        when hub_strlen(text) > 0 && first != 35 && first != 33 && first != 59:
+            let cut: I32 = -1
+            let i: I32 = 0
+            loop:
+                when i >= hub_strlen(text):
+                    break
+                let c: U8 = hub_ptr_read_u8(hub_ptr_add(text, i))
+                when c == 61:
+                    cut = i
+                    break
+                when colon_ok != 0 && (c == 58 || c == 32):
+                    cut = i
+                    break
+                i = i + 1
+            when cut > 0:
+                let key: Ptr = hub_calloc((cut + 1) as U64, 1)
+                hub_memcpy(key, text, cut as U64)
+                let key_trim: Ptr = tf_trim(key)
+                hub_free(key)
+                let vp: I32 = cut + 1
+                loop:
+                    when vp >= hub_strlen(text):
+                        break
+                    let vc: U8 = hub_ptr_read_u8(hub_ptr_add(text, vp))
+                    when vc != 32 && vc != 9 && vc != 58 && vc != 61:
+                        break
+                    vp = vp + 1
+                let val: Ptr = hub_calloc((hub_strlen(text) - vp + 1) as U64, 1)
+                hub_memcpy(val, hub_ptr_add(text, vp), (hub_strlen(text) - vp) as U64)
+                let val_trim: Ptr = tf_trim(val)
+                hub_free(val)
+                ir_append_child(a, root, ir_pair(a, key_trim, ir_text(a, val_trim)))
+        hub_free(text)
+    return ir_model_create(a)
+
+fn tf_kv_encode(hub: Ptr, out: HubSlice) -> Void:
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return
+        let pr: U64 = ir_child_at(a, root, i)
+        when ir_kind(a, pr) == IR_KIND_PAIR:
+            tf_puts(out, ir_text_of(a, ir_child_at(a, pr, 0)))
+            slice_wbyte(out, 61)
+            tf_puts(out, ir_text_of(a, ir_child_at(a, pr, 1)))
+            slice_wbyte(out, 10)
+        i = i + 1
+
+fn tf_kv_encode_wrap(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0 as Ptr || *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    tf_kv_encode(hub, out)
+    return out
+
+fn env_decode(data: Ptr, n: I32) -> Ptr:
+    return tf_kv_decode(data, n, 0)
+
+fn env_encode(hub: Ptr) -> HubSlice:
+    return tf_kv_encode_wrap(hub)
+
+fn properties_decode(data: Ptr, n: I32) -> Ptr:
+    return tf_kv_decode(data, n, 1)
+
+fn properties_encode(hub: Ptr) -> HubSlice:
+    return tf_kv_encode_wrap(hub)
+
+# ----------------------------------------------------------------
+# 挂载入口
+# ----------------------------------------------------------------
+
+fn txt_codec() -> Codec:
+    return codec_create("txt", "txt", "txt", txt_decode, txt_encode)
+
+fn tsv_codec() -> Codec:
+    return codec_create("tsv", "tsv", "tsv", tsv_decode, tsv_encode)
+
+fn ndjson_codec() -> Codec:
+    return codec_create("ndjson", "ndjson", "ndjson", ndjson_decode, ndjson_encode)
+
+fn jsonl_codec() -> Codec:
+    return codec_create("jsonl", "jsonl", "jsonl", jsonl_decode, jsonl_encode)
+
+fn env_codec() -> Codec:
+    return codec_create("env", "env", "env", env_decode, env_encode)
+
+fn properties_codec() -> Codec:
+    return codec_create("properties", "properties", "properties", properties_decode, properties_encode)

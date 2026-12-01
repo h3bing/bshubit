@@ -1,0 +1,313 @@
+# ================================================================
+# @title: RTF 编解码器（Rich Text Format）
+# @layer: codec/document
+# @category: codec
+# @description: RTF ⇄ IR 双向转换：以 \par 分段、还原 \\ \{ \} 转义、\'XX 十六进制字符与 \uNNNN 码点；编码把 DOC 块按 HEADING/PARA/CODE 输出最小合法 RTF
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs, codec_registry.bs
+# @ai_keywords: hub, rtf, richtext, 富文本, 编解码, 文档, ir
+# @usage: codec_register(rtf_codec()) 后 codec_decode("rtf", data, n) 返回 HubIrModel 信封；codec_encode("rtf", model) 返回 RTF 字节
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+fn rtf_add_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    let h: U64 = ir_text(a, text)
+    ir_set_tag(a, h, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_append_child(a, root, h)
+    return
+
+fn r_hexval(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when c >= 97 && c <= 102:
+        return c - 87
+    when c >= 65 && c <= 70:
+        return c - 55
+    return -1
+
+# 写入 UTF-8 码点
+fn r_put_cp(out: HubSlice, cp: I32) -> Void:
+    when cp < 0:
+        cp = 63
+    when cp < 128:
+        slice_wbyte(out, cp)
+        return
+    when cp < 2048:
+        slice_wbyte(out, 192 + cp / 64)
+        slice_wbyte(out, 128 + cp % 64)
+        return
+    when cp < 65536:
+        slice_wbyte(out, 224 + cp / 4096)
+        slice_wbyte(out, 128 + (cp / 64) % 64)
+        slice_wbyte(out, 128 + cp % 64)
+        return
+    slice_wbyte(out, 240 + cp / 262144)
+    slice_wbyte(out, 128 + (cp / 4096) % 64)
+    slice_wbyte(out, 128 + (cp / 64) % 64)
+    slice_wbyte(out, 128 + cp % 64)
+    return
+
+fn r_word_is(data: Ptr, ws: I32, we: I32, w: Ptr) -> Bool:
+    let wn: I32 = hub_strlen(w)
+    when we - ws != wn:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= wn:
+            break
+        let a: U8 = hub_ptr_read_u8(hub_ptr_add(data, ws + i))
+        let b: U8 = hub_ptr_read_u8(hub_ptr_add(w, i))
+        when a != b:
+            return false
+        i = i + 1
+    return true
+
+fn r_is_par(data: Ptr, ws: I32, we: I32) -> Bool:
+    when we - ws != 3:
+        return false
+    let c0: U8 = hub_ptr_read_u8(hub_ptr_add(data, ws))
+    let c1: U8 = hub_ptr_read_u8(hub_ptr_add(data, ws + 1))
+    let c2: U8 = hub_ptr_read_u8(hub_ptr_add(data, ws + 2))
+    when c0 == 112 && c1 == 97 && c2 == 114:
+        return true
+    return false
+
+fn rtf_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 || n <= 0:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_doc(a)
+    ir_set_root(a, root)
+    let rs: I32 = -1
+    let sp: I32 = 0
+    loop:
+        when sp + 4 >= n:
+            break
+        let b0: U8 = hub_ptr_read_u8(hub_ptr_add(data, sp))
+        let b1: U8 = hub_ptr_read_u8(hub_ptr_add(data, sp + 1))
+        let b2: U8 = hub_ptr_read_u8(hub_ptr_add(data, sp + 2))
+        let b3: U8 = hub_ptr_read_u8(hub_ptr_add(data, sp + 3))
+        let b4: U8 = hub_ptr_read_u8(hub_ptr_add(data, sp + 4))
+        when b0 == 123 && b1 == 92 && b2 == 114 && b3 == 116 && b4 == 102:
+            rs = sp
+            break
+        sp = sp + 1
+    when rs < 0:
+        let t: Ptr = hub_calloc((n + 1) as U64, 1)
+        hub_memcpy(t, data, n as U64)
+        rtf_add_block(a, root, DOC_BLOCK_PARA as U8, 0, t)
+        hub_free(t)
+        return ir_model_create(a)
+    let pbuf: HubSlice = slice_create(1, 256)
+    let has: I32 = 0
+    # 起始位置必须落在那个反斜杠上（rs+1），否则 rtf1 的数字 1 会被当成正文
+    # 混进第一个块 —— 上一版写 rs+5 漏掉了这一点，实测首块文本以 49 开头。
+    let pos: I32 = rs + 1
+    # 待定块类型：2=段落（默认），1=标题（见到 b 控制字），3=代码（见到 f1）
+    let pend_bt: I32 = 2
+    loop:
+        when pos >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(data, pos))
+        when c == 123:
+            pos = pos + 1
+            continue
+        when c == 125:
+            pos = pos + 1
+            continue
+        when c == 10 || c == 13:
+            pos = pos + 1
+            continue
+        when c == 92:
+            pos = pos + 1
+            when pos >= n:
+                break
+            let c2: U8 = hub_ptr_read_u8(hub_ptr_add(data, pos))
+            when c2 == 92:
+                slice_wbyte(pbuf, 92)
+                has = 1
+                pos = pos + 1
+                continue
+            when c2 == 123:
+                slice_wbyte(pbuf, 123)
+                has = 1
+                pos = pos + 1
+                continue
+            when c2 == 125:
+                slice_wbyte(pbuf, 125)
+                has = 1
+                pos = pos + 1
+                continue
+            when c2 == 39:
+                pos = pos + 1
+                when pos + 1 < n:
+                    let hv1: I32 = r_hexval(hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32)
+                    let hv2: I32 = r_hexval(hub_ptr_read_u8(hub_ptr_add(data, pos + 1)) as I32)
+                    when hv1 >= 0 && hv2 >= 0:
+                        slice_wbyte(pbuf, hv1 * 16 + hv2)
+                        has = 1
+                pos = pos + 2
+                continue
+            when c2 == 117:
+                pos = pos + 1
+                let neg: I32 = 0
+                when pos < n && hub_ptr_read_u8(hub_ptr_add(data, pos)) == 45:
+                    neg = 1
+                    pos = pos + 1
+                let cp: I32 = 0
+                loop:
+                    when pos >= n:
+                        break
+                    let dc: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+                    when dc < 48 || dc > 57:
+                        break
+                    cp = cp * 10 + (dc - 48)
+                    pos = pos + 1
+                when neg == 1:
+                    cp = cp + 65536
+                r_put_cp(pbuf, cp)
+                has = 1
+                when pos < n:
+                    let fc: U8 = hub_ptr_read_u8(hub_ptr_add(data, pos))
+                    when fc == 32:
+                        pos = pos + 1
+                    else when fc != 92 && fc != 123 && fc != 125:
+                        pos = pos + 1
+                continue
+            let ws: I32 = pos
+            loop:
+                when pos >= n:
+                    break
+                let wc: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+                when (wc >= 97 && wc <= 122) || (wc >= 65 && wc <= 90):
+                    pos = pos + 1
+                else:
+                    break
+            # 字符格式控制字决定块类型：b 归标题、f 归代码，其余按段落
+            when r_word_is(data, ws, pos, "b" as Ptr) == true:
+                pend_bt = 1
+            when r_word_is(data, ws, pos, "f" as Ptr) == true:
+                pend_bt = 3
+            when r_is_par(data, ws, pos) == true:
+                when has == 1:
+                    slice_wbyte(pbuf, 0)
+                    let tt: Ptr = hub_strdup(pbuf.data)
+                    rtf_add_block(a, root, pend_bt as U8, 0, tt)
+                    hub_free(tt)
+                    slice_clear(pbuf)
+                    has = 0
+                pend_bt = 2
+            when pos < n && hub_ptr_read_u8(hub_ptr_add(data, pos)) == 45:
+                pos = pos + 1
+            loop:
+                when pos >= n:
+                    break
+                let dc2: I32 = hub_ptr_read_u8(hub_ptr_add(data, pos)) as I32
+                when dc2 < 48 || dc2 > 57:
+                    break
+                pos = pos + 1
+            when pos < n && hub_ptr_read_u8(hub_ptr_add(data, pos)) == 32:
+                pos = pos + 1
+            continue
+        slice_wbyte(pbuf, c as I32)
+        has = 1
+        pos = pos + 1
+    when has == 1:
+        slice_wbyte(pbuf, 0)
+        let t2: Ptr = hub_strdup(pbuf.data)
+        rtf_add_block(a, root, pend_bt as U8, 0, t2)
+        hub_free(t2)
+    slice_free(pbuf)
+    return ir_model_create(a)
+
+fn r_p_esc(out: HubSlice, s: Ptr) -> Void:
+    let i: I32 = 0
+    let sn: I32 = hub_strlen(s)
+    loop:
+        when i >= sn:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c == 92:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 92)
+        else when c == 123:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 123)
+        else when c == 125:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 125)
+        else when c == 10:
+            slice_wbyte(out, 92)
+            slice_wbyte(out, 108)
+            slice_wbyte(out, 105)
+            slice_wbyte(out, 110)
+            slice_wbyte(out, 101)
+            slice_wbyte(out, 10)
+        else:
+            slice_wbyte(out, c as I32)
+        i = i + 1
+    return
+
+fn r_puts(out: HubSlice, s: Ptr) -> Void:
+    let i: I32 = 0
+    let sn: I32 = hub_strlen(s)
+    loop:
+        when i >= sn:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(s, i)) as I32)
+        i = i + 1
+    return
+
+fn r_par(out: HubSlice) -> Void:
+    slice_wbyte(out, 92)
+    slice_wbyte(out, 112)
+    slice_wbyte(out, 97)
+    slice_wbyte(out, 114)
+    slice_wbyte(out, 10)
+    return
+
+fn rtf_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 512)
+    when hub == 0:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return out
+    r_puts(out, "{\\rtf1\\ansi\\deff0" as Ptr)
+    slice_wbyte(out, 10)
+    let n: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        let tg: U16 = ir_tag(a, h)
+        let bt: I32 = (tg & 255) as I32
+        when bt == DOC_BLOCK_HEADING:
+            r_puts(out, "\\pard\\b " as Ptr)
+            r_p_esc(out, ir_text_of(a, h))
+            r_par(out)
+        else when bt == DOC_BLOCK_CODE:
+            r_puts(out, "\\pard\\f1 " as Ptr)
+            r_p_esc(out, ir_text_of(a, h))
+            r_par(out)
+        else:
+            r_puts(out, "\\pard " as Ptr)
+            r_p_esc(out, ir_text_of(a, h))
+            r_par(out)
+        i = i + 1
+    slice_wbyte(out, 125)
+    slice_wbyte(out, 10)
+    return out
+
+fn rtf_codec() -> Codec:
+    return codec_create("rtf", "rtf", "rtf", rtf_decode, rtf_encode)

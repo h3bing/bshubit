@@ -1,0 +1,1365 @@
+# ================================================================
+# @title: RenderDocPipe — 文档渲染管道（统一 IR → 无限画布位图）
+# @layer: main-flow/L5-pipe
+# @category: document
+# @description: 任意文档格式解码出的统一 IR 文档，按 JSON 渲染配置做块级排版
+#   （标题分级、段落折行、代码块底色、列表悬挂缩进、引用竖线、表格分列、分隔线），
+#   光栅化到「宽度固定可配、高度随内容增长」的无限画布位图上，再导出指定图片格式。
+#   排版与光栅化分两遍：第一遍只产出行表与总高，第二遍才落像素 —— 无限画布的
+#   「先知道多高、再建画布」这条约束决定了不能一边排一边画。
+# @related: core.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs,
+#   L4-domain/font/hub_font_render.bs, L4-domain/media/hub_image.bs,
+#   L4-domain/codec/image/png.bs, L4-domain/codec/document/json.bs
+# @usage: renderdoc_pipe_convert("markdown", src, n, cfg, cfg_n, out)；或
+#   renderdoc_pipe_export(model, cfg, cfg_n, out)，out 指向 56 字节 HubSlice 单元
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_cell.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_gfx.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L4-domain/media/hub_image_fx.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/image/jpeg.bs"
+import "L4-domain/codec/image/bmp.bs"
+import "L4-domain/codec/image/gif.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、错误码
+# ----------------------------------------------------------------
+const RDP_OK          = 0
+const RDP_ERR_ARG     = -1   # 空指针 / 参数非法
+const RDP_ERR_FONT    = -2   # 字体加载或渲染器创建失败
+const RDP_ERR_LINES   = -3   # 行表构建失败
+const RDP_ERR_FMT     = -4   # 输出格式不认识
+
+# ----------------------------------------------------------------
+# 二、渲染配置槽位（全部整数；字体路径是唯一的指针格）
+# 单位：字号/间距/边距为像素；行高为「字号百分比」（150 = 1.5 倍，无浮点）
+# ----------------------------------------------------------------
+const RDP_CFG_W      = 0    # 画布宽度（无限画布的「固定轴」）
+const RDP_CFG_MAXH   = 4    # 画布高度上限（保护，不是布局上限）
+const RDP_CFG_MARGIN = 8    # 页边距
+const RDP_CFG_BODY   = 12   # 正文字号
+const RDP_CFG_LH     = 16   # 正文行高百分比
+const RDP_CFG_H1     = 20   # 一级标题字号
+const RDP_CFG_H2     = 24   # 二级标题字号
+const RDP_CFG_H3     = 28   # 三级标题字号
+const RDP_CFG_CODE   = 32   # 代码块字号
+const RDP_CFG_CLH    = 36   # 代码块行高百分比
+const RDP_CFG_SB     = 40   # 标题上间距
+const RDP_CFG_SA     = 44   # 标题下间距
+const RDP_CFG_PS     = 48   # 段落间距
+const RDP_CFG_LI     = 52   # 列表缩进
+const RDP_CFG_QI     = 56   # 引用缩进
+const RDP_CFG_FG     = 60   # 前景色 0xRRGGBB
+const RDP_CFG_BG     = 64   # 背景色 0xRRGGBB
+const RDP_CFG_CBG    = 68   # 代码块底色 0xRRGGBB
+const RDP_CFG_QBC    = 72   # 引用竖线色 0xRRGGBB
+const RDP_CFG_FMT    = 76   # 输出格式：0=png 1=bmp
+const RDP_CFG_FONTP  = 80   # 字体路径（Ptr）
+const RDP_CFG_SIZE   = 88
+
+# 字体池槽位（每槽一个 HubFontRender，字号不同不能共用一个渲染器）
+const RDP_F_BODY = 0
+const RDP_F_H1   = 1
+const RDP_F_H2   = 2
+const RDP_F_H3   = 3
+const RDP_F_CODE = 4
+const RDP_F_N    = 5
+
+# ----------------------------------------------------------------
+# 三、行表：排版产出的**唯一中间产物**（元素 48 字节）
+# kind 0=文本（y 为基线，size 槽存字体池下标）1=矩形（y/y1 为上下沿）
+# ----------------------------------------------------------------
+const RDP_LINE_SIZE = 48
+const RDP_L_KIND  = 0     # I32
+const RDP_L_X     = 4     # I32
+const RDP_L_Y     = 8     # I32
+const RDP_L_X1    = 12    # I32（矩形右沿）
+const RDP_L_Y1    = 16    # I32（矩形下沿）
+const RDP_L_FONT  = 20    # I32（字体池下标）
+const RDP_L_COLOR = 24    # U32
+const RDP_L_TEXT  = 32    # Ptr
+const RDP_L_FROM  = 40    # I32
+const RDP_L_TO    = 44    # I32
+
+const RDP_KIND_TEXT = 0
+const RDP_KIND_RECT = 1
+const RDP_KIND_IMAGE = 2   # X/Y 为绘制左上角，X1/Y1 为绘制宽高，TEXT 槽存堆上的 HubImage
+const RDP_KIND_LINE = 3   # 线段：X/Y 起点，X1/Y1 终点，COLOR 为颜色
+
+# ----------------------------------------------------------------
+# 四、小工具
+# ----------------------------------------------------------------
+fn rdp_clamp(v: I32, lo: I32, hi: I32) -> I32:
+    when v < lo:
+        return lo
+    when v > hi:
+        return hi
+    return v
+
+# 十进制 + 0x 前缀的整数解析（配置里的字符串数值）
+fn rdp_atoi(t: Ptr) -> I32:
+    when t == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(t)
+    when n <= 0:
+        return 0
+    let i: I32 = 0
+    let neg: I32 = 0
+    let c0: I32 = hub_ptr_read_u8(t) as I32
+    when c0 == 45:
+        neg = 1
+        i = 1
+    let hex: I32 = 0
+    when i + 1 < n:
+        let h0: I32 = hub_ptr_read_u8(hub_ptr_add(t, i)) as I32
+        let h1: I32 = hub_ptr_read_u8(hub_ptr_add(t, i + 1)) as I32
+        when h0 == 48 && (h1 == 120 || h1 == 88):
+            hex = 1
+            i = i + 2
+    let v: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(t, i)) as I32
+        let d: I32 = 0
+        when hex == 1:
+            when c >= 48 && c <= 57:
+                d = c - 48
+            else when c >= 97 && c <= 102:
+                d = c - 87
+            else when c >= 65 && c <= 70:
+                d = c - 55
+            else:
+                break
+            v = v * 16 + d
+        else:
+            when c < 48 || c > 57:
+                break
+            v = v * 10 + (c - 48)
+        i = i + 1
+    when neg == 1:
+        return 0 - v
+    return v
+
+fn rdp_color(v: U32, a: I32) -> HubColor:
+    let r: U8 = ((v >> 16) & 255) as U8
+    let g: U8 = ((v >> 8) & 255) as U8
+    let b: U8 = (v & 255) as U8
+    return hub_color_rgba(r, g, b, a as U8)
+
+# ----------------------------------------------------------------
+# 五、配置：缺省 → JSON 覆盖（缺字段不报错，统一回缺省）
+# ----------------------------------------------------------------
+fn rdp_cfg_default(cfg: Ptr):
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_W), 800)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_MAXH), 20000)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_MARGIN), 32)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_BODY), 16)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_LH), 160)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_H1), 32)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_H2), 24)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_H3), 20)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_CODE), 14)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_CLH), 150)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_SB), 18)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_SA), 10)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_PS), 12)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_LI), 24)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_QI), 20)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_FG), 0x1F2328)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_BG), 0xFFFFFF)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_CBG), 0xF2F3F5)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_QBC), 0xC9CDD4)
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_FMT), 0)
+    ptr_write_ptr(ptr_add(cfg, RDP_CFG_FONTP), "resource/LXGWWenKai-Regular.ttf" as Ptr)
+    return
+
+# 从解码后的配置树取一个整数：先查 section.key，再查顶层 key，缺省回 dflt
+fn rdp_cfg_get(a: Ptr, root: U64, sec: Ptr, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = 0 as U64
+    when sec != 0 as Ptr:
+        let sh: U64 = ir_map_find(a, root, sec)
+        when sh != 0 as U64:
+            h = ir_map_find(a, sh, key)
+    when h == 0 as U64:
+        h = ir_map_find(a, root, key)
+    when h == 0 as U64:
+        return dflt
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_INT:
+        return ir_int_of(a, h) as I32
+    when k == IR_KIND_TEXT:
+        return rdp_atoi(ir_text_of(a, h))
+    return dflt
+
+fn rdp_cfg_load(cfg: Ptr, src: Ptr, n: I32):
+    rdp_cfg_default(cfg)
+    when src == 0 as Ptr || n <= 0:
+        return
+    let m: Ptr = json_decode(src, n)
+    when m == 0 as Ptr:
+        return
+    let a: Ptr = ir_model_arena(m)
+    let r: U64 = ir_model_root(m)
+    when ir_kind(a, r) != IR_KIND_MAP:
+        ir_model_free(m)
+        return
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_W), rdp_cfg_get(a, r, "canvas" as Ptr, "width" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_W))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_MAXH), rdp_cfg_get(a, r, "canvas" as Ptr, "max_height" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_MAXH))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_MARGIN), rdp_cfg_get(a, r, "page" as Ptr, "margin" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_BODY), rdp_cfg_get(a, r, "text" as Ptr, "size" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_BODY))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_LH), rdp_cfg_get(a, r, "text" as Ptr, "line_height" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_LH))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_H1), rdp_cfg_get(a, r, "heading" as Ptr, "h1" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_H1))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_H2), rdp_cfg_get(a, r, "heading" as Ptr, "h2" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_H2))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_H3), rdp_cfg_get(a, r, "heading" as Ptr, "h3" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_H3))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_CODE), rdp_cfg_get(a, r, "code" as Ptr, "size" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_CODE))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_CLH), rdp_cfg_get(a, r, "code" as Ptr, "line_height" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_CLH))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_SB), rdp_cfg_get(a, r, "heading" as Ptr, "space_before" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_SB))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_SA), rdp_cfg_get(a, r, "heading" as Ptr, "space_after" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_SA))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_PS), rdp_cfg_get(a, r, "text" as Ptr, "space_after" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_PS))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_LI), rdp_cfg_get(a, r, "list" as Ptr, "indent" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_LI))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_QI), rdp_cfg_get(a, r, "quote" as Ptr, "indent" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_QI))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_FG), rdp_cfg_get(a, r, "text" as Ptr, "color" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_FG))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_BG), rdp_cfg_get(a, r, "page" as Ptr, "bg" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_BG))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_CBG), rdp_cfg_get(a, r, "code" as Ptr, "bg" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_CBG))))
+    ptr_write_i32(ptr_add(cfg, RDP_CFG_QBC), rdp_cfg_get(a, r, "quote" as Ptr, "bar_color" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_QBC))))
+    # 输出格式：字符串 "png"/"bmp" 或整数
+    let fh: U64 = ir_map_find(a, r, "output" as Ptr)
+    when fh != 0 as U64:
+        let g: U64 = ir_map_find(a, fh, "format" as Ptr)
+        when g != 0 as U64:
+            let gk: U8 = ir_kind(a, g)
+            when gk == IR_KIND_TEXT:
+                let ft: Ptr = ir_text_of(a, g)
+                when hub_str_eq(ft, "bmp" as Ptr):
+                    ptr_write_i32(ptr_add(cfg, RDP_CFG_FMT), 1)
+                else when hub_str_eq(ft, "png" as Ptr):
+                    ptr_write_i32(ptr_add(cfg, RDP_CFG_FMT), 0)
+            when gk == IR_KIND_INT:
+                ptr_write_i32(ptr_add(cfg, RDP_CFG_FMT), ir_int_of(a, g) as I32)
+    # 字体路径
+    let th: U64 = ir_map_find(a, r, "text" as Ptr)
+    when th != 0 as U64:
+        let ph: U64 = ir_map_find(a, th, "font" as Ptr)
+        when ph != 0 as U64:
+            when ir_kind(a, ph) == IR_KIND_TEXT:
+                ptr_write_ptr(ptr_add(cfg, RDP_CFG_FONTP), ir_text_of(a, ph))
+    ir_model_free(m)
+    return
+
+# ----------------------------------------------------------------
+# 六、字体池：一个字号一个渲染器（缓存互不干扰）
+# ----------------------------------------------------------------
+fn rdp_pool_create(tp: Ptr, cfg: Ptr) -> Ptr:
+    let p: Ptr = ptr_calloc(RDP_F_N as U64, 8 as U64)
+    ptr_write_ptr(ptr_add(p, RDP_F_BODY * 8), hub_font_render_create(tp, ptr_read_i32(ptr_add(cfg, RDP_CFG_BODY))))
+    ptr_write_ptr(ptr_add(p, RDP_F_H1 * 8), hub_font_render_create(tp, ptr_read_i32(ptr_add(cfg, RDP_CFG_H1))))
+    ptr_write_ptr(ptr_add(p, RDP_F_H2 * 8), hub_font_render_create(tp, ptr_read_i32(ptr_add(cfg, RDP_CFG_H2))))
+    ptr_write_ptr(ptr_add(p, RDP_F_H3 * 8), hub_font_render_create(tp, ptr_read_i32(ptr_add(cfg, RDP_CFG_H3))))
+    ptr_write_ptr(ptr_add(p, RDP_F_CODE * 8), hub_font_render_create(tp, ptr_read_i32(ptr_add(cfg, RDP_CFG_CODE))))
+    return p
+
+fn rdp_pool_free(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= RDP_F_N:
+            break
+        hub_font_render_free(ptr_read_ptr(ptr_add(p, i * 8)))
+        i = i + 1
+    ptr_free(p)
+    return
+
+fn rdp_font(p: Ptr, idx: I32) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add(p, idx * 8))
+
+fn rdp_font_px(cfg: Ptr, idx: I32) -> I32:
+    when idx == RDP_F_H1:
+        return ptr_read_i32(ptr_add(cfg, RDP_CFG_H1))
+    when idx == RDP_F_H2:
+        return ptr_read_i32(ptr_add(cfg, RDP_CFG_H2))
+    when idx == RDP_F_H3:
+        return ptr_read_i32(ptr_add(cfg, RDP_CFG_H3))
+    when idx == RDP_F_CODE:
+        return ptr_read_i32(ptr_add(cfg, RDP_CFG_CODE))
+    return ptr_read_i32(ptr_add(cfg, RDP_CFG_BODY))
+
+# ----------------------------------------------------------------
+# 七、UTF-8 码点：测量与绘制（hub_font_render_text 按字节走，中文会碎，
+# 故这里统一走 tw_cp 解码 + 缓存字形直绘）
+# ----------------------------------------------------------------
+fn rdp_adv(r: Ptr, cp: I32) -> I32:
+    let cg: Ptr = hub_font_render_cached(r, cp)
+    when cg != 0:
+        let adv: I32 = hub_cached_glyph_adv(cg)
+        when adv > 0:
+            return adv
+    return hub_font_render_space(r)
+
+fn rdp_measure(r: Ptr, text: Ptr, from: I32, to: I32) -> I32:
+    when r == 0 as Ptr || text == 0 as Ptr:
+        return 0
+    let w: I32 = 0
+    let pos: I32 = from
+    loop:
+        when pos >= to:
+            break
+        let lc: Ptr = cell_new_i32(0)
+        let cp: I32 = tw_cp(text, pos, to, lc)
+        let cl: I32 = cell_get_i32(lc)
+        cell_free(lc)
+        when cp < 0 || cl <= 0:
+            break
+        w = w + rdp_adv(r, cp)
+        pos = pos + cl
+    return w
+
+fn rdp_draw(r: Ptr, img: HubImage, text: Ptr, from: I32, to: I32, x: I32, baseline: I32, fore: HubColor) -> I32:
+    when r == 0 as Ptr || text == 0 as Ptr:
+        return 0
+    let pen: I32 = x
+    let bw: I32 = img.width as I32
+    let bh: I32 = img.height as I32
+    let pos: I32 = from
+    loop:
+        when pos >= to:
+            break
+        let lc: Ptr = cell_new_i32(0)
+        let cp: I32 = tw_cp(text, pos, to, lc)
+        let cl: I32 = cell_get_i32(lc)
+        cell_free(lc)
+        when cp < 0 || cl <= 0:
+            break
+        let cg: Ptr = hub_font_render_cached(r, cp)
+        when cg != 0:
+            pen = pen + hub_font_draw_glyph(img, cg, pen, baseline, fore, bw, bh)
+        else:
+            pen = pen + hub_font_render_space(r)
+        pos = pos + cl
+    return pen - x
+
+# ----------------------------------------------------------------
+# 八、行表：唯一中间产物
+# ----------------------------------------------------------------
+fn rdp_lines_new() -> Ptr:
+    let p: Ptr = ptr_calloc(1, HUB_SLICE_SIZE as U64)
+    *(p as *HubSlice) = slice_create(RDP_LINE_SIZE as U8, 64)
+    return p
+
+# 释放行表：图像条目持有堆上的 HubImage，必须一并释放——否则每渲染一次泄漏一张图
+# （measure 与 export 各排一遍版，等于两次），大图会把进程内存吃光。
+fn rdp_lines_free(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    let s: HubSlice = *(p as *HubSlice)
+    let i: I32 = 0
+    loop:
+        when i >= (s.len as I32):
+            break
+        let e: Ptr = ptr_add(s.data, i * RDP_LINE_SIZE)
+        when ptr_read_i32(ptr_add(e, RDP_L_KIND)) == RDP_KIND_IMAGE:
+            let ip: Ptr = ptr_read_ptr(ptr_add(e, RDP_L_TEXT))
+            when ip != 0 as Ptr:
+                let im: HubImage = *(ip as *HubImage)
+                hub_image_free(im)
+                ptr_free(ip)
+        i = i + 1
+    slice_free(s)
+    ptr_free(p)
+    return
+
+fn rdp_lines_count(p: Ptr) -> I32:
+    when p == 0 as Ptr:
+        return 0
+    let s: HubSlice = *(p as *HubSlice)
+    return s.len as I32
+
+fn rdp_line_at(p: Ptr, i: I32) -> Ptr:
+    let s: HubSlice = *(p as *HubSlice)
+    return ptr_add(s.data, i * RDP_LINE_SIZE)
+
+fn rdp_lines_push(p: Ptr) -> Ptr:
+    let cell: Ptr = ptr_calloc(1, RDP_LINE_SIZE as U64)
+    let s: HubSlice = *(p as *HubSlice)
+    slice_push(s, cell)
+    *(p as *HubSlice) = s
+    ptr_free(cell)
+    return rdp_line_at(p, rdp_lines_count(p) - 1)
+
+# 图像条目：X/Y 是绘制左上角，X1/Y1 是绘制宽高，TEXT 槽存堆上的解码图单元
+fn rdp_push_image(p: Ptr, x: I32, y: I32, w: I32, h: I32, ip: Ptr):
+    let e: Ptr = rdp_lines_push(p)
+    ptr_write_i32(ptr_add(e, RDP_L_KIND), RDP_KIND_IMAGE)
+    ptr_write_i32(ptr_add(e, RDP_L_X), x)
+    ptr_write_i32(ptr_add(e, RDP_L_Y), y)
+    ptr_write_i32(ptr_add(e, RDP_L_X1), w)
+    ptr_write_i32(ptr_add(e, RDP_L_Y1), h)
+    ptr_write_ptr(ptr_add(e, RDP_L_TEXT), ip)
+    return
+
+fn rdp_push_text(p: Ptr, font: I32, x: I32, baseline: I32, color: U32, text: Ptr, from: I32, to: I32):
+    let e: Ptr = rdp_lines_push(p)
+    ptr_write_i32(ptr_add(e, RDP_L_KIND), RDP_KIND_TEXT)
+    ptr_write_i32(ptr_add(e, RDP_L_X), x)
+    ptr_write_i32(ptr_add(e, RDP_L_Y), baseline)
+    ptr_write_i32(ptr_add(e, RDP_L_FONT), font)
+    ptr_write_u32(ptr_add(e, RDP_L_COLOR), color)
+    ptr_write_ptr(ptr_add(e, RDP_L_TEXT), text)
+    ptr_write_i32(ptr_add(e, RDP_L_FROM), from)
+    ptr_write_i32(ptr_add(e, RDP_L_TO), to)
+    return
+
+fn rdp_push_rect(p: Ptr, x0: I32, y0: I32, x1: I32, y1: I32, color: U32):
+    let e: Ptr = rdp_lines_push(p)
+    ptr_write_i32(ptr_add(e, RDP_L_KIND), RDP_KIND_RECT)
+    ptr_write_i32(ptr_add(e, RDP_L_X), x0)
+    ptr_write_i32(ptr_add(e, RDP_L_Y), y0)
+    ptr_write_i32(ptr_add(e, RDP_L_X1), x1)
+    ptr_write_i32(ptr_add(e, RDP_L_Y1), y1)
+    ptr_write_u32(ptr_add(e, RDP_L_COLOR), color)
+    return
+fn rdp_push_line(p: Ptr, x0: I32, y0: I32, x1: I32, y1: I32, color: U32):
+    let e: Ptr = rdp_lines_push(p)
+    ptr_write_i32(ptr_add(e, RDP_L_KIND), RDP_KIND_LINE)
+    ptr_write_i32(ptr_add(e, RDP_L_X), x0)
+    ptr_write_i32(ptr_add(e, RDP_L_Y), y0)
+    ptr_write_i32(ptr_add(e, RDP_L_X1), x1)
+    ptr_write_i32(ptr_add(e, RDP_L_Y1), y1)
+    ptr_write_u32(ptr_add(e, RDP_L_COLOR), color)
+    return
+
+# ----------------------------------------------------------------
+# 九、折行：贪心 + 空格回溯；显式 \n 硬断行
+# 行区间同样落进一个「区间表」（元素 8 字节：start@0 end@4）
+# ----------------------------------------------------------------
+const RDP_RANGE_SIZE = 8
+
+fn rdp_ranges_new() -> Ptr:
+    let p: Ptr = ptr_calloc(1, HUB_SLICE_SIZE as U64)
+    *(p as *HubSlice) = slice_create(RDP_RANGE_SIZE as U8, 32)
+    return p
+
+fn rdp_ranges_free(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    let s: HubSlice = *(p as *HubSlice)
+    slice_free(s)
+    ptr_free(p)
+    return
+
+fn rdp_range_push(p: Ptr, s0: I32, e0: I32):
+    let cell: Ptr = ptr_calloc(1, RDP_RANGE_SIZE as U64)
+    ptr_write_i32(cell, s0)
+    ptr_write_i32(ptr_add(cell, 4), e0)
+    let s: HubSlice = *(p as *HubSlice)
+    slice_push(s, cell)
+    *(p as *HubSlice) = s
+    ptr_free(cell)
+    return
+
+fn rdp_range_count(p: Ptr) -> I32:
+    let s: HubSlice = *(p as *HubSlice)
+    return s.len as I32
+
+fn rdp_range_at(p: Ptr, i: I32, off: I32) -> I32:
+    let s: HubSlice = *(p as *HubSlice)
+    return ptr_read_i32(ptr_add(s.data, i * RDP_RANGE_SIZE + off))
+
+fn rdp_wrap(r: Ptr, text: Ptr, from: I32, to: I32, maxw: I32, outp: Ptr) -> I32:
+    let count: I32 = 0
+    let pos: I32 = from
+    loop:
+        when pos >= to:
+            break
+        let lstart: I32 = pos
+        let w: I32 = 0
+        let last_sp: I32 = 0 - 1
+        let cur: I32 = pos
+        let brk: I32 = 0 - 1
+        let hard: I32 = 0
+        loop:
+            when cur >= to:
+                break
+            let lc: Ptr = cell_new_i32(0)
+            let cp: I32 = tw_cp(text, cur, to, lc)
+            let cl: I32 = cell_get_i32(lc)
+            cell_free(lc)
+            when cp < 0 || cl <= 0:
+                cur = to
+                break
+            when cp == 10:
+                # 硬换行：本行到 \n 前结束
+                rdp_range_push(outp, lstart, cur)
+                count = count + 1
+                cur = cur + cl
+                hard = 1
+                break
+            let adv: I32 = rdp_adv(r, cp)
+            when (w + adv) > maxw && cur > lstart:
+                brk = cur
+                break
+            w = w + adv
+            when cp == 32:
+                last_sp = cur
+            cur = cur + cl
+        when hard == 1:
+            pos = cur
+            continue
+        when brk < 0:
+            # 一整行装得下（或已到尾部）
+            rdp_range_push(outp, lstart, cur)
+            count = count + 1
+            when cur <= lstart:
+                cur = lstart + 1
+            pos = cur
+            continue
+        # 超宽：优先断在最后一个空格之后
+        let cut: I32 = brk
+        when last_sp >= 0 && (last_sp + 1) > lstart:
+            cut = last_sp + 1
+        when cut <= lstart:
+            cut = brk
+        when cut <= lstart:
+            cut = lstart + 1
+        rdp_range_push(outp, lstart, cut)
+        count = count + 1
+        pos = cut
+    return count
+
+# ----------------------------------------------------------------
+# 十、块排版：每个函数吃 (a,h,text,cfg,linesp,y) 回新 y
+# ----------------------------------------------------------------
+fn rdp_line_px(cfg: Ptr, font: I32) -> I32:
+    let px: I32 = rdp_font_px(cfg, font)
+    let pct: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_LH))
+    when font == RDP_F_CODE:
+        pct = ptr_read_i32(ptr_add(cfg, RDP_CFG_CLH))
+    let v: I32 = px * pct / 100
+    when v < px:
+        v = px
+    return v
+
+# 把一段文本按内容宽折行并推入行表，返回消耗的高度
+fn rdp_flow_text(pool: Ptr, cfg: Ptr, linesp: Ptr, font: I32, x: I32, y: I32, maxw: I32, color: U32, text: Ptr, from: I32, to: I32) -> I32:
+    when from >= to:
+        return 0
+    let r: Ptr = rdp_font(pool, font)
+    let px: I32 = rdp_font_px(cfg, font)
+    let lp: I32 = rdp_line_px(cfg, font)
+    let ascent: I32 = px * 9 / 10
+    let rp: Ptr = rdp_ranges_new()
+    let cnt: I32 = rdp_wrap(r, text, from, to, maxw, rp)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let s0: I32 = rdp_range_at(rp, i, 0)
+        let e0: I32 = rdp_range_at(rp, i, 4)
+        let base: I32 = y + ascent + i * lp
+        rdp_push_text(linesp, font, x, base, color, text, s0, e0)
+        i = i + 1
+    rdp_ranges_free(rp)
+    return cnt * lp
+
+fn rdp_layout_heading(pool: Ptr, cfg: Ptr, linesp: Ptr, lv: I32, text: Ptr, y0: I32) -> I32:
+    let font: I32 = RDP_F_H1
+    when lv == 2:
+        font = RDP_F_H2
+    else when lv >= 3:
+        font = RDP_F_H3
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let sb: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_SB))
+    let sa: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_SA))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let content: I32 = w - margin * 2
+    let y: I32 = y0 + sb
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let used: I32 = rdp_flow_text(pool, cfg, linesp, font, margin, y, content, fg, text, 0, hub_strlen(text))
+    return y + used + sa
+
+fn rdp_layout_para(pool: Ptr, cfg: Ptr, linesp: Ptr, text: Ptr, y0: I32) -> I32:
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let ps: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_PS))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let content: I32 = w - margin * 2
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let used: I32 = rdp_flow_text(pool, cfg, linesp, RDP_F_BODY, margin, y0, content, fg, text, 0, hub_strlen(text))
+    return y0 + used + ps
+
+fn rdp_layout_code(pool: Ptr, cfg: Ptr, linesp: Ptr, text: Ptr, y0: I32) -> I32:
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let content: I32 = w - margin * 2
+    let px: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_CODE))
+    let lp: I32 = rdp_line_px(cfg, RDP_F_CODE)
+    let ascent: I32 = px * 9 / 10
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let bg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_CBG)) as U32
+    let pad: I32 = 8
+    # 先量行数（代码块不折行，按 \n 切）
+    let nl: I32 = 1
+    let n: I32 = hub_strlen(text)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(text, i)) as I32 == 10:
+            nl = nl + 1
+        i = i + 1
+    let boxh: I32 = nl * lp + pad * 2
+    rdp_push_rect(linesp, margin, y0, margin + content, y0 + boxh, bg)
+    let r: Ptr = rdp_font(pool, RDP_F_CODE)
+    let pos: I32 = 0
+    let line: I32 = 0
+    let start: I32 = 0
+    loop:
+        when pos > n:
+            break
+        let stop: I32 = 0
+        when pos < n:
+            when hub_ptr_read_u8(hub_ptr_add(text, pos)) as I32 == 10:
+                stop = 1
+        else:
+            stop = 1
+        when stop == 1:
+            let base: I32 = y0 + pad + ascent + line * lp
+            when pos > start:
+                rdp_push_text(linesp, RDP_F_CODE, margin + pad, base, fg, text, start, pos)
+            line = line + 1
+            start = pos + 1
+        pos = pos + 1
+    return y0 + boxh
+
+fn rdp_layout_list(pool: Ptr, cfg: Ptr, linesp: Ptr, text: Ptr, y0: I32) -> I32:
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let li: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_LI))
+    let ps: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_PS))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let px: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_BODY))
+    let lp: I32 = rdp_line_px(cfg, RDP_F_BODY)
+    let ascent: I32 = px * 9 / 10
+    let base: I32 = y0 + ascent
+    rdp_push_text(linesp, RDP_F_BODY, margin + 4, base, fg, "•" as Ptr, 0, 3)
+    let content: I32 = w - margin * 2 - li
+    let used: I32 = rdp_flow_text(pool, cfg, linesp, RDP_F_BODY, margin + li, y0, content, fg, text, 0, hub_strlen(text))
+    return y0 + used + ps
+
+fn rdp_layout_quote(pool: Ptr, cfg: Ptr, linesp: Ptr, text: Ptr, y0: I32) -> I32:
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let qi: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_QI))
+    let ps: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_PS))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let bc: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_QBC)) as U32
+    let content: I32 = w - margin * 2 - qi
+    let used: I32 = rdp_flow_text(pool, cfg, linesp, RDP_F_BODY, margin + qi, y0, content, fg, text, 0, hub_strlen(text))
+    let bar: I32 = y0 + 2
+    let bar1: I32 = y0 + used - 2
+    when bar1 <= bar:
+        bar1 = bar + 1
+    rdp_push_rect(linesp, margin, bar, margin + 3, bar1, bc)
+    return y0 + used + ps
+
+# 图片加载：按**魔数**选解码器而不是看扩展名（文档里的图文常改名或带查询串）。
+# 四个解码器进门都自校验魔数，故顺序试一遍不会误判；全失败回 0。
+# 返回的是解码器交回的堆单元：像素区归 hub_image_free，单元本身归 ptr_free，
+# 两者都由 rdp_lines_free 在行表销毁时成对释放。
+fn rdp_image_load(path: Ptr) -> Ptr:
+    when path == 0 as Ptr:
+        return 0 as Ptr
+    let ncell: Ptr = cell_new_i32(0)
+    let buf: Ptr = hub_file_read_all(path, 67108864, ncell)
+    let nb: I32 = cell_get_i32(ncell)
+    cell_free(ncell)
+    when buf == 0 as Ptr || nb <= 0:
+        return 0 as Ptr
+    let img: Ptr = png_decode(buf, nb)
+    when img == 0 as Ptr:
+        img = jpeg_decode(buf, nb)
+    when img == 0 as Ptr:
+        img = gif_decode(buf, nb)
+    when img == 0 as Ptr:
+        img = bmp_decode(buf, nb)
+    ptr_free(buf)
+    return img
+
+# 贴图：先双线性缩放到目标尺寸，再逐像素混合进画布。
+# 不走 hub_image_blit —— 那个要求源与目标同格式同通道，而文档里嵌的图可能是
+# RGBA 或灰度、画布是 RGB，直接贴会整幅失败；逐像素走 pixel_color/set_pixel_color
+# 则由这两个函数做通道适配。alpha=0 跳过，半透明走混合。
+fn rdp_blit_image(img: HubImage, ip: Ptr, dx: I32, dy: I32, dw: I32, dh: I32):
+    when ip == 0 as Ptr || dw <= 0 || dh <= 0:
+        return
+    let src: HubImage = *(ip as *HubImage)
+    let sc: HubImage = hub_image_scale_bilinear(src, dw, dh)
+    when sc.pixels.data == 0 as Ptr:
+        return
+    let bw: I32 = img.width as I32
+    let bh: I32 = img.height as I32
+    let y: I32 = 0
+    loop:
+        when y >= dh:
+            break
+        let ty: I32 = dy + y
+        let x: I32 = 0
+        loop:
+            when x >= dw:
+                break
+            let tx: I32 = dx + x
+            when tx >= 0 && ty >= 0 && tx < bw && ty < bh:
+                let c: HubColor = hub_image_pixel_color(sc, x as U32, y as U32)
+                when c.a == 255 as U8:
+                    hub_image_set_pixel_color(img, tx as U32, ty as U32, c)
+                else when c.a != 0 as U8:
+                    let d: HubColor = hub_image_pixel_color(img, tx as U32, ty as U32)
+                    hub_image_set_pixel_color(img, tx as U32, ty as U32, hub_color_blend(c, d))
+            x = x + 1
+        y = y + 1
+    hub_image_free(sc)
+    return
+
+# 图像块排版：块文本是 src 与 alt（制表符分隔）。
+# 逻辑宽超出可用宽度时按可用宽度等比缩小，小图保持原尺寸不放大（放大只会变糊），
+# 水平居中。图片加载失败时**不静默丢掉这个块**：画成一行【缺图】提示带 alt/src，
+# 因为一个悄悄消失的图比一行显眼的告警更难查。
+fn rdp_layout_image(pool: Ptr, cfg: Ptr, linesp: Ptr, text: Ptr, y0: I32) -> I32:
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let ps: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_PS))
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let content: I32 = w - margin * 2
+    let isrc: Ptr = hub_doc_image_src(text)
+    let ialt: Ptr = hub_doc_image_alt(text)
+    let y: I32 = y0
+    let ip: Ptr = rdp_image_load(isrc)
+    when ip != 0 as Ptr:
+        let src: HubImage = *(ip as *HubImage)
+        let sw: I32 = src.width as I32
+        let sh: I32 = src.height as I32
+        let dw: I32 = sw
+        let dh: I32 = sh
+        when dw > content && sw > 0:
+            dw = content
+            dh = sh * content / sw
+            when dh < 1:
+                dh = 1
+        let dx: I32 = margin + (content - dw) / 2
+        rdp_push_image(linesp, dx, y, dw, dh, ip)
+        y = y + dh + ps
+    else:
+        let note: Ptr = hub_text_cat2("【缺图】" as Ptr, isrc)
+        when ialt != 0 as Ptr:
+            let n2: Ptr = hub_text_cat2(note, " (" as Ptr)
+            let n3: Ptr = hub_text_cat2(n2, ialt)
+            let n4: Ptr = hub_text_cat2(n3, ")" as Ptr)
+            hub_free(note)
+            hub_free(n2)
+            hub_free(n3)
+            note = n4
+        when note != 0 as Ptr:
+            let used: I32 = rdp_flow_text(pool, cfg, linesp, RDP_F_BODY, margin, y, content, fg, note, 0, hub_strlen(note))
+            y = y + used
+            hub_free(note)
+        y = y + ps
+    when isrc != 0 as Ptr:
+        hub_free(isrc)
+    when ialt != 0 as Ptr:
+        hub_free(ialt)
+    return y
+
+fn rdp_layout_hr(pool: Ptr, cfg: Ptr, linesp: Ptr, y0: I32) -> I32:
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let ps: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_PS))
+    let y: I32 = y0 + ps
+    rdp_push_rect(linesp, margin, y, w - margin, y + 1, fg)
+    return y + 1 + ps
+
+# 表格：text 每行 "c1 | c2"，行间 \n；按等宽列逐格绘制
+fn rdp_find_ch(text: Ptr, from: I32, to: I32, ch: I32) -> I32:
+    let i: I32 = from
+    loop:
+        when i >= to:
+            return 0 - 1
+        when hub_ptr_read_u8(hub_ptr_add(text, i)) as I32 == ch:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn rdp_layout_table(pool: Ptr, cfg: Ptr, linesp: Ptr, text: Ptr, y0: I32) -> I32:
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let w: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let ps: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_PS))
+    let content: I32 = w - margin * 2
+    let n: I32 = hub_strlen(text)
+    # 列数 = 第一行里 | 的个数 + 1
+    let e1: I32 = rdp_find_ch(text, 0, n, 10)
+    when e1 < 0:
+        e1 = n
+    let cols: I32 = 1
+    let p: I32 = 0
+    loop:
+        when p >= e1:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(text, p)) as I32 == 124:
+            cols = cols + 1
+        p = p + 1
+    let colw: I32 = content / cols
+    let px: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_BODY))
+    let lp: I32 = rdp_line_px(cfg, RDP_F_BODY)
+    let ascent: I32 = px * 9 / 10
+    let y: I32 = y0
+    let pos: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let eol: I32 = rdp_find_ch(text, pos, n, 10)
+        when eol < 0:
+            eol = n
+        let c: I32 = 0
+        let s0: I32 = pos
+        loop:
+            when s0 > eol:
+                break
+            let bar: I32 = rdp_find_ch(text, s0, eol, 124)
+            let s1: I32 = eol
+            when bar >= 0:
+                s1 = bar
+            # 去首尾空格
+            let a0: I32 = s0
+            loop:
+                when a0 >= s1:
+                    break
+                when hub_ptr_read_u8(hub_ptr_add(text, a0)) as I32 != 32:
+                    break
+                a0 = a0 + 1
+            let a1: I32 = s1
+            loop:
+                when a1 <= a0:
+                    break
+                when hub_ptr_read_u8(hub_ptr_add(text, a1 - 1)) as I32 != 32:
+                    break
+                a1 = a1 - 1
+            when a1 > a0 && c < cols:
+                let cx: I32 = margin + c * colw
+                let base: I32 = y + ascent
+                rdp_push_text(linesp, RDP_F_BODY, cx, base, fg, text, a0, a1)
+            c = c + 1
+            when bar < 0:
+                s0 = eol + 1
+                break
+            s0 = bar + 1
+        # 行分隔线
+        let ly: I32 = y + lp
+        rdp_push_rect(linesp, margin, ly, margin + content, ly + 1, 0xDDDDDD as U32)
+        y = ly + 1 + 4
+        pos = eol + 1
+    return y + ps
+
+# ----------------------------------------------------------------
+# ----------------------------------------------------------------
+# 十一、Mermaid flowchart 布局（IR 树 → 节点框 + 边线 + 箭头）
+#   mermaid 解码产出 MAP/SEQ 树：#name ∈ {graph,flowchart,node,edge,subgraph}；
+#   节点按 id 去重（链式边会克隆同一节点，IR 是树不是图），
+#   拓扑松弛定层，层内等距排布；节点画外框与居中标签，
+#   边从源底边中点连到目标顶边中点并带 V 形箭头。
+# ----------------------------------------------------------------
+const RDP_MM_NODE_SIZE = 40
+const RDP_MM_EDGE_SIZE = 24
+const RDP_MM_MAX_NODE  = 128
+const RDP_MM_MAX_EDGE  = 256
+const RDP_MM_N_ID    = 0
+const RDP_MM_N_LABEL = 8
+const RDP_MM_N_SHAPE = 16
+const RDP_MM_N_LAYER = 20
+const RDP_MM_N_X     = 24
+const RDP_MM_N_Y     = 28
+const RDP_MM_N_W     = 32
+const RDP_MM_N_H     = 36
+const RDP_MM_E_FROM  = 0
+const RDP_MM_E_TO    = 8
+const RDP_MM_E_STYLE = 16
+fn rdp_mm_text(a: Ptr, h: U64, key: Ptr) -> Ptr:
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return "" as Ptr
+    return ir_text_of(a, v)
+fn rdp_mm_int(a: Ptr, h: U64, key: Ptr) -> I32:
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return -1
+    return ir_int_of(a, v) as I32
+fn rdp_mm_find(nodes: Ptr, cnt: I32, id: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return -1
+        let p: Ptr = ptr_read_ptr(ptr_add(nodes, i * RDP_MM_NODE_SIZE + RDP_MM_N_ID))
+        when p != 0 as Ptr && hub_str_eq(p, id):
+            return i
+        i = i + 1
+    return -1
+fn rdp_mm_add(nodes: Ptr, cnt: I32, id: Ptr, label: Ptr, shape: I32) -> I32:
+    when cnt >= RDP_MM_MAX_NODE:
+        return cnt
+    let b: Ptr = ptr_add(nodes, cnt * RDP_MM_NODE_SIZE)
+    ptr_write_ptr(ptr_add(b, RDP_MM_N_ID), id)
+    ptr_write_ptr(ptr_add(b, RDP_MM_N_LABEL), label)
+    ptr_write_i32(ptr_add(b, RDP_MM_N_SHAPE), shape)
+    ptr_write_i32(ptr_add(b, RDP_MM_N_LAYER), 0)
+    ptr_write_i32(ptr_add(b, RDP_MM_N_X), 0)
+    ptr_write_i32(ptr_add(b, RDP_MM_N_Y), 0)
+    ptr_write_i32(ptr_add(b, RDP_MM_N_W), 0)
+    ptr_write_i32(ptr_add(b, RDP_MM_N_H), 0)
+    return cnt + 1
+# 从 edge 的 from/to（内嵌 node MAP）提取节点并去重
+fn rdp_mm_take_node(a: Ptr, v: U64, nodes: Ptr, pn: Ptr) -> Void:
+    when v == 0 as U64:
+        return
+    when ir_kind(a, v) != IR_KIND_MAP:
+        return
+    let ncnt: I32 = ptr_read_i32(pn)
+    let nid: Ptr = rdp_mm_text(a, v, "id" as Ptr)
+    when hub_strlen(nid) == 0:
+        return
+    when rdp_mm_find(nodes, ncnt, nid) >= 0:
+        return
+    let lab: Ptr = rdp_mm_text(a, v, "label" as Ptr)
+    when hub_strlen(lab) == 0:
+        lab = nid
+    let shp: I32 = rdp_mm_int(a, v, "shape" as Ptr)
+    ncnt = rdp_mm_add(nodes, ncnt, nid, lab, shp)
+    ptr_write_i32(pn, ncnt)
+    return
+fn rdp_mm_scan(a: Ptr, body: U64, nodes: Ptr, edges: Ptr, pn: Ptr, pe: Ptr, depth: I32) -> Void:
+    when body == 0 as U64 || depth > 4:
+        return
+    let n: I32 = ir_child_count(a, body) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, body, i)
+        when ir_kind(a, pr) == IR_KIND_PAIR:
+            let v: U64 = ir_child_at(a, pr, 1)
+            let nm: Ptr = rdp_mm_text(a, v, "#name" as Ptr)
+            when hub_str_eq(nm, "edge" as Ptr):
+                let fh: U64 = ir_map_find(a, v, "from" as Ptr)
+                let th: U64 = ir_map_find(a, v, "to" as Ptr)
+                rdp_mm_take_node(a, fh, nodes, pn)
+                rdp_mm_take_node(a, th, nodes, pn)
+                let fid: Ptr = rdp_mm_text(a, fh, "id" as Ptr)
+                let tid: Ptr = rdp_mm_text(a, th, "id" as Ptr)
+                let ecnt: I32 = ptr_read_i32(pe)
+                when hub_strlen(fid) > 0 && hub_strlen(tid) > 0 && ecnt < RDP_MM_MAX_EDGE:
+                    let eb: Ptr = ptr_add(edges, ecnt * RDP_MM_EDGE_SIZE)
+                    ptr_write_ptr(ptr_add(eb, RDP_MM_E_FROM), fid)
+                    ptr_write_ptr(ptr_add(eb, RDP_MM_E_TO), tid)
+                    ptr_write_i32(ptr_add(eb, RDP_MM_E_STYLE), rdp_mm_int(a, v, "style" as Ptr))
+                    ptr_write_i32(pe, ecnt + 1)
+            else when hub_str_eq(nm, "node" as Ptr):
+                rdp_mm_take_node(a, v, nodes, pn)
+            else when hub_str_eq(nm, "subgraph" as Ptr):
+                let sb: U64 = ir_map_find(a, v, "body" as Ptr)
+                rdp_mm_scan(a, sb, nodes, edges, pn, pe, depth + 1)
+        i = i + 1
+    return
+fn rdp_mm_collect(a: Ptr, body: U64, nodes: Ptr, edges: Ptr, pn: Ptr, pe: Ptr) -> Void:
+    rdp_mm_scan(a, body, nodes, edges, pn, pe, 0)
+    return
+fn rdp_mm_layers(nodes: Ptr, ncnt: I32, edges: Ptr, ecnt: I32) -> I32:
+    let pass: I32 = 0
+    loop:
+        when pass >= 8:
+            break
+        let j: I32 = 0
+        loop:
+            when j >= ecnt:
+                break
+            let eb: Ptr = ptr_add(edges, j * RDP_MM_EDGE_SIZE)
+            let fi: I32 = rdp_mm_find(nodes, ncnt, ptr_read_ptr(ptr_add(eb, RDP_MM_E_FROM)))
+            let ti: I32 = rdp_mm_find(nodes, ncnt, ptr_read_ptr(ptr_add(eb, RDP_MM_E_TO)))
+            when fi >= 0 && ti >= 0 && fi != ti:
+                let fl: I32 = ptr_read_i32(ptr_add(nodes, fi * RDP_MM_NODE_SIZE + RDP_MM_N_LAYER))
+                let tl: I32 = ptr_read_i32(ptr_add(nodes, ti * RDP_MM_NODE_SIZE + RDP_MM_N_LAYER))
+                when tl <= fl && fl < 30:
+                    ptr_write_i32(ptr_add(nodes, ti * RDP_MM_NODE_SIZE + RDP_MM_N_LAYER), fl + 1)
+            j = j + 1
+        pass = pass + 1
+    let maxl: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= ncnt:
+            break
+        let l: I32 = ptr_read_i32(ptr_add(nodes, k * RDP_MM_NODE_SIZE + RDP_MM_N_LAYER))
+        when l > maxl:
+            maxl = l
+        k = k + 1
+    return maxl
+fn rdp_layout_mermaid(model: Ptr, cfg: Ptr, pool: Ptr, linesp: Ptr) -> I32:
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let fg: U32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_FG)) as U32
+    let cw: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_W))
+    let body: U64 = ir_map_find(a, root, "body" as Ptr)
+    when body == 0 as U64:
+        return margin * 2
+    let nodes: Ptr = ptr_calloc(RDP_MM_MAX_NODE as U64, RDP_MM_NODE_SIZE as U64)
+    let edges: Ptr = ptr_calloc(RDP_MM_MAX_EDGE as U64, RDP_MM_EDGE_SIZE as U64)
+    let pn: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    let pe: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    rdp_mm_collect(a, body, nodes, edges, pn, pe)
+    let ncnt: I32 = ptr_read_i32(pn)
+    let ecnt: I32 = ptr_read_i32(pe)
+    when ncnt == 0:
+        ptr_free(nodes)
+        ptr_free(edges)
+        ptr_free(pn)
+        ptr_free(pe)
+        return margin * 2
+    let maxl: I32 = rdp_mm_layers(nodes, ncnt, edges, ecnt)
+    let r: Ptr = rdp_font(pool, RDP_F_BODY)
+    let px: I32 = rdp_font_px(cfg, RDP_F_BODY)
+    let pad: I32 = 12
+    let nh: I32 = px + pad
+    let i: I32 = 0
+    loop:
+        when i >= ncnt:
+            break
+        let b: Ptr = ptr_add(nodes, i * RDP_MM_NODE_SIZE)
+        let lab: Ptr = ptr_read_ptr(ptr_add(b, RDP_MM_N_LABEL))
+        let tw: I32 = rdp_measure(r, lab, 0, hub_strlen(lab))
+        let nw: I32 = tw + pad * 2
+        when nw < 48:
+            nw = 48
+        ptr_write_i32(ptr_add(b, RDP_MM_N_W), nw)
+        ptr_write_i32(ptr_add(b, RDP_MM_N_H), nh)
+        i = i + 1
+    let hgap: I32 = 24
+    let vgap: I32 = 40
+    let L: I32 = 0
+    loop:
+        when L > maxl:
+            break
+        let cntl: I32 = 0
+        let totw: I32 = 0
+        let j: I32 = 0
+        loop:
+            when j >= ncnt:
+                break
+            let b: Ptr = ptr_add(nodes, j * RDP_MM_NODE_SIZE)
+            when ptr_read_i32(ptr_add(b, RDP_MM_N_LAYER)) == L:
+                cntl = cntl + 1
+                totw = totw + ptr_read_i32(ptr_add(b, RDP_MM_N_W))
+            j = j + 1
+        when cntl > 0:
+            let avail: I32 = cw - margin * 2
+            let gaps: I32 = (cntl - 1) * hgap
+            let x: I32 = margin
+            when totw + gaps < avail:
+                x = margin + (avail - totw - gaps) / 2
+            let lay_y: I32 = margin + L * (nh + vgap)
+            let k: I32 = 0
+            loop:
+                when k >= ncnt:
+                    break
+                let b: Ptr = ptr_add(nodes, k * RDP_MM_NODE_SIZE)
+                when ptr_read_i32(ptr_add(b, RDP_MM_N_LAYER)) == L:
+                    ptr_write_i32(ptr_add(b, RDP_MM_N_X), x)
+                    ptr_write_i32(ptr_add(b, RDP_MM_N_Y), lay_y)
+                    x = x + ptr_read_i32(ptr_add(b, RDP_MM_N_W)) + hgap
+                k = k + 1
+        L = L + 1
+    let e: I32 = 0
+    loop:
+        when e >= ecnt:
+            break
+        let eb: Ptr = ptr_add(edges, e * RDP_MM_EDGE_SIZE)
+        let fi: I32 = rdp_mm_find(nodes, ncnt, ptr_read_ptr(ptr_add(eb, RDP_MM_E_FROM)))
+        let ti: I32 = rdp_mm_find(nodes, ncnt, ptr_read_ptr(ptr_add(eb, RDP_MM_E_TO)))
+        when fi >= 0 && ti >= 0 && fi != ti:
+            let fb: Ptr = ptr_add(nodes, fi * RDP_MM_NODE_SIZE)
+            let tb: Ptr = ptr_add(nodes, ti * RDP_MM_NODE_SIZE)
+            let fx: I32 = ptr_read_i32(ptr_add(fb, RDP_MM_N_X))
+            let fy: I32 = ptr_read_i32(ptr_add(fb, RDP_MM_N_Y))
+            let fw: I32 = ptr_read_i32(ptr_add(fb, RDP_MM_N_W))
+            let txx: I32 = ptr_read_i32(ptr_add(tb, RDP_MM_N_X))
+            let tyy: I32 = ptr_read_i32(ptr_add(tb, RDP_MM_N_Y))
+            let tww: I32 = ptr_read_i32(ptr_add(tb, RDP_MM_N_W))
+            let x0: I32 = fx + fw / 2
+            let y0: I32 = fy + nh
+            let x1: I32 = txx + tww / 2
+            let y1: I32 = tyy
+            rdp_push_line(linesp, x0, y0, x1, y1, fg)
+            when y1 > y0:
+                rdp_push_line(linesp, x1 - 6, y1 - 10, x1, y1, fg)
+                rdp_push_line(linesp, x1 + 6, y1 - 10, x1, y1, fg)
+            else when y1 < y0:
+                rdp_push_line(linesp, x1 - 6, y1 + 10, x1, y1, fg)
+                rdp_push_line(linesp, x1 + 6, y1 + 10, x1, y1, fg)
+            else:
+                when x1 > x0:
+                    rdp_push_line(linesp, x1 - 10, y1 - 6, x1, y1, fg)
+                    rdp_push_line(linesp, x1 - 10, y1 + 6, x1, y1, fg)
+                else when x1 < x0:
+                    rdp_push_line(linesp, x1 + 10, y1 - 6, x1, y1, fg)
+                    rdp_push_line(linesp, x1 + 10, y1 + 6, x1, y1, fg)
+        e = e + 1
+    let i2: I32 = 0
+    loop:
+        when i2 >= ncnt:
+            break
+        let b: Ptr = ptr_add(nodes, i2 * RDP_MM_NODE_SIZE)
+        let nx: I32 = ptr_read_i32(ptr_add(b, RDP_MM_N_X))
+        let ny: I32 = ptr_read_i32(ptr_add(b, RDP_MM_N_Y))
+        let nw2: I32 = ptr_read_i32(ptr_add(b, RDP_MM_N_W))
+        let nh2: I32 = ptr_read_i32(ptr_add(b, RDP_MM_N_H))
+        let shp: I32 = ptr_read_i32(ptr_add(b, RDP_MM_N_SHAPE))
+        when shp == 3:
+            let cx: I32 = nx + nw2 / 2
+            let cy: I32 = ny + nh2 / 2
+            rdp_push_line(linesp, cx, ny, nx + nw2, cy, fg)
+            rdp_push_line(linesp, nx + nw2, cy, cx, ny + nh2, fg)
+            rdp_push_line(linesp, cx, ny + nh2, nx, cy, fg)
+            rdp_push_line(linesp, nx, cy, cx, ny, fg)
+        else:
+            rdp_push_line(linesp, nx, ny, nx + nw2, ny, fg)
+            rdp_push_line(linesp, nx + nw2, ny, nx + nw2, ny + nh2, fg)
+            rdp_push_line(linesp, nx + nw2, ny + nh2, nx, ny + nh2, fg)
+            rdp_push_line(linesp, nx, ny + nh2, nx, ny, fg)
+        let lab2: Ptr = ptr_read_ptr(ptr_add(b, RDP_MM_N_LABEL))
+        let lw: I32 = hub_strlen(lab2)
+        when lw > 0:
+            let tw3: I32 = rdp_measure(r, lab2, 0, lw)
+            let tx2: I32 = nx + (nw2 - tw3) / 2
+            let by: I32 = ny + (nh2 + px) / 2
+            rdp_push_text(linesp, RDP_F_BODY, tx2, by, fg, lab2, 0, lw)
+        i2 = i2 + 1
+    let total: I32 = margin + (maxl + 1) * (nh + vgap) + margin
+    ptr_free(nodes)
+    ptr_free(edges)
+    ptr_free(pn)
+    ptr_free(pe)
+    return total
+# 十一、整篇排版（两遍法的第一遍）
+# ----------------------------------------------------------------
+fn rdp_layout(model: Ptr, cfg: Ptr, pool: Ptr, linesp: Ptr) -> I32:
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    # mermaid 分派：根为 MAP 且 #name 属 graph/flowchart 时走流程图布局
+    when ir_kind(a, root) == IR_KIND_MAP:
+        let gname: U64 = ir_map_find(a, root, "#name" as Ptr)
+        when gname != 0 as U64:
+            let gn: Ptr = ir_text_of(a, gname)
+            when hub_str_eq(gn, "graph" as Ptr) || hub_str_eq(gn, "flowchart" as Ptr):
+                return rdp_layout_mermaid(model, cfg, pool, linesp)
+    let margin: I32 = ptr_read_i32(ptr_add(cfg, RDP_CFG_MARGIN))
+    let y: I32 = margin
+    let n: I32 = ir_child_count(a, root) as I32
+    # 文档标题（tag=255）先画成一级标题
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        let tg: U16 = ir_tag(a, h)
+        let bt: I32 = (tg & 255) as I32
+        let lv: I32 = (tg / DOC_IR_TAG_HLEVEL) as I32
+        let text: Ptr = ir_text_of(a, h)
+        when text == 0 as Ptr:
+            text = "" as Ptr
+        when bt == DOC_BLOCK_HEADING:
+            y = rdp_layout_heading(pool, cfg, linesp, lv, text, y)
+        else when bt == DOC_BLOCK_CODE:
+            y = rdp_layout_code(pool, cfg, linesp, text, y)
+        else when bt == DOC_BLOCK_LIST:
+            y = rdp_layout_list(pool, cfg, linesp, text, y)
+        else when bt == DOC_BLOCK_QUOTE:
+            y = rdp_layout_quote(pool, cfg, linesp, text, y)
+        else when bt == DOC_BLOCK_HR:
+            y = rdp_layout_hr(pool, cfg, linesp, y)
+        else when bt == DOC_BLOCK_TABLE:
+            y = rdp_layout_table(pool, cfg, linesp, text, y)
+        else when bt == DOC_BLOCK_IMAGE:
+            y = rdp_layout_image(pool, cfg, linesp, text, y)
+        else:
+            y = rdp_layout_para(pool, cfg, linesp, text, y)
+        i = i + 1
+    return y + margin
+
+# ----------------------------------------------------------------
+# 十二、光栅化（第二遍）
+# ----------------------------------------------------------------
+fn rdp_raster(linesp: Ptr, pool: Ptr, img: HubImage):
+    let ctx: HubCtx = hub_ctx_create()
+    let n: I32 = rdp_lines_count(linesp)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let e: Ptr = rdp_line_at(linesp, i)
+        let kind: I32 = ptr_read_i32(ptr_add(e, RDP_L_KIND))
+        let col: U32 = ptr_read_u32(ptr_add(e, RDP_L_COLOR))
+        when kind == RDP_KIND_RECT:
+            let x0: I32 = ptr_read_i32(ptr_add(e, RDP_L_X))
+            let y0: I32 = ptr_read_i32(ptr_add(e, RDP_L_Y))
+            let x1: I32 = ptr_read_i32(ptr_add(e, RDP_L_X1))
+            let y1: I32 = ptr_read_i32(ptr_add(e, RDP_L_Y1))
+            gfx_set_pen(ctx, rdp_color(col, 255))
+            gfx_fill_rect(img, ctx, x0, y0, x1 - 1, y1 - 1)
+        else when kind == RDP_KIND_LINE:
+            let lx0: I32 = ptr_read_i32(ptr_add(e, RDP_L_X))
+            let ly0: I32 = ptr_read_i32(ptr_add(e, RDP_L_Y))
+            let lx1: I32 = ptr_read_i32(ptr_add(e, RDP_L_X1))
+            let ly1: I32 = ptr_read_i32(ptr_add(e, RDP_L_Y1))
+            gfx_set_pen(ctx, rdp_color(col, 255))
+            gfx_set_width(ctx, 2)
+            gfx_line(img, ctx, lx0, ly0, lx1, ly1)
+            gfx_set_width(ctx, 1)
+        else when kind == RDP_KIND_IMAGE:
+            let ix: I32 = ptr_read_i32(ptr_add(e, RDP_L_X))
+            let iy: I32 = ptr_read_i32(ptr_add(e, RDP_L_Y))
+            let iw: I32 = ptr_read_i32(ptr_add(e, RDP_L_X1))
+            let ih: I32 = ptr_read_i32(ptr_add(e, RDP_L_Y1))
+            let ip: Ptr = ptr_read_ptr(ptr_add(e, RDP_L_TEXT))
+            rdp_blit_image(img, ip, ix, iy, iw, ih)
+        else:
+            let font: I32 = ptr_read_i32(ptr_add(e, RDP_L_FONT))
+            let r: Ptr = rdp_font(pool, font)
+            let x: I32 = ptr_read_i32(ptr_add(e, RDP_L_X))
+            let base: I32 = ptr_read_i32(ptr_add(e, RDP_L_Y))
+            let text: Ptr = ptr_read_ptr(ptr_add(e, RDP_L_TEXT))
+            let from: I32 = ptr_read_i32(ptr_add(e, RDP_L_FROM))
+            let to: I32 = ptr_read_i32(ptr_add(e, RDP_L_TO))
+            rdp_draw(r, img, text, from, to, x, base, rdp_color(col, 255))
+        i = i + 1
+    hub_ctx_free(ctx)
+    return
+
+# ----------------------------------------------------------------
+# 十三、对外入口
+# ----------------------------------------------------------------
+# model: 文档 IR（HubIrModel 指针）；cfg/cfg_n: 渲染配置 JSON（可为 0）；
+# outp: 指向 56 字节 HubSlice 单元，成功时写入图像字节（所有权移交调用方 slice_free）
+fn renderdoc_pipe_export(model: Ptr, cfg: Ptr, cfg_n: I32, outp: Ptr) -> I32:
+    when model == 0 as Ptr || outp == 0 as Ptr:
+        return RDP_ERR_ARG
+    let cf: Ptr = ptr_calloc(1, RDP_CFG_SIZE as U64)
+    rdp_cfg_load(cf, cfg, cfg_n)
+    # 配置合法化：宽度与上限必须有界
+    let w: I32 = rdp_clamp(ptr_read_i32(ptr_add(cf, RDP_CFG_W)), 64, 4096)
+    let maxh: I32 = rdp_clamp(ptr_read_i32(ptr_add(cf, RDP_CFG_MAXH)), 64, 20000)
+    ptr_write_i32(ptr_add(cf, RDP_CFG_W), w)
+    ptr_write_i32(ptr_add(cf, RDP_CFG_MAXH), maxh)
+    # 字体
+    let fp: Ptr = ptr_read_ptr(ptr_add(cf, RDP_CFG_FONTP))
+    let t: HubTtf = hub_ttf_load(fp)
+    when hub_ttf_ok(t) != 1:
+        ptr_free(cf)
+        return RDP_ERR_FONT
+    let pool: Ptr = rdp_pool_create(t as Ptr, cf)
+    let bad: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= RDP_F_N:
+            break
+        when rdp_font(pool, k) == 0 as Ptr:
+            bad = 1
+        k = k + 1
+    when bad == 1:
+        rdp_pool_free(pool)
+        hub_ttf_free(t)
+        ptr_free(cf)
+        return RDP_ERR_FONT
+    # 第一遍：排版
+    let linesp: Ptr = rdp_lines_new()
+    let total: I32 = rdp_layout(model, cf, pool, linesp)
+    when rdp_lines_count(linesp) == 0:
+        rdp_lines_free(linesp)
+        rdp_pool_free(pool)
+        hub_ttf_free(t)
+        ptr_free(cf)
+        return RDP_ERR_LINES
+    let h: I32 = total
+    when h > maxh:
+        h = maxh
+    when h < 1:
+        h = 1
+    # 第二遍：光栅化
+    let img: HubImage = hub_image_create(w as U32, h as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    let bg: U32 = ptr_read_i32(ptr_add(cf, RDP_CFG_BG)) as U32
+    hub_image_fill_color(img, rdp_color(bg, 255))
+    rdp_raster(linesp, pool, img)
+    # 导出
+    let fmt: I32 = ptr_read_i32(ptr_add(cf, RDP_CFG_FMT))
+    let out: HubSlice = png_encode(img)
+    when fmt == 1:
+        slice_free(out)
+        out = bmp_encode(img)
+    hub_image_free(img)
+    rdp_lines_free(linesp)
+    rdp_pool_free(pool)
+    hub_ttf_free(t)
+    ptr_free(cf)
+    when (out.len as I32) <= 0:
+        slice_free(out)
+        return RDP_ERR_LINES
+    *(outp as *HubSlice) = out
+    return RDP_OK
+
+# 一步到位：文档字节 → 解码 → 排版 → 光栅化 → 图片字节
+fn renderdoc_pipe_convert(fmt: Ptr, data: Ptr, n: I32, cfg: Ptr, cfg_n: I32, outp: Ptr) -> I32:
+    when fmt == 0 as Ptr || data == 0 as Ptr || outp == 0 as Ptr:
+        return RDP_ERR_ARG
+    let m: Ptr = codec_decode(fmt, data, n)
+    when m == 0 as Ptr:
+        return RDP_ERR_ARG
+    let rc: I32 = renderdoc_pipe_export(m, cfg, cfg_n, outp)
+    ir_model_free(m)
+    return rc
+
+# 带字号的单行测量（供调用方做自适应宽度预估）
+fn renderdoc_pipe_measure(model: Ptr, cfg: Ptr, cfg_n: I32) -> I32:
+    when model == 0 as Ptr:
+        return 0
+    let cf: Ptr = ptr_calloc(1, RDP_CFG_SIZE as U64)
+    rdp_cfg_load(cf, cfg, cfg_n)
+    let w: I32 = rdp_clamp(ptr_read_i32(ptr_add(cf, RDP_CFG_W)), 64, 4096)
+    let maxh: I32 = rdp_clamp(ptr_read_i32(ptr_add(cf, RDP_CFG_MAXH)), 64, 20000)
+    ptr_write_i32(ptr_add(cf, RDP_CFG_W), w)
+    ptr_write_i32(ptr_add(cf, RDP_CFG_MAXH), maxh)
+    let fp: Ptr = ptr_read_ptr(ptr_add(cf, RDP_CFG_FONTP))
+    let t: HubTtf = hub_ttf_load(fp)
+    when hub_ttf_ok(t) != 1:
+        ptr_free(cf)
+        return 0
+    let pool: Ptr = rdp_pool_create(t as Ptr, cf)
+    let linesp: Ptr = rdp_lines_new()
+    let total: I32 = rdp_layout(model, cf, pool, linesp)
+    rdp_lines_free(linesp)
+    rdp_pool_free(pool)
+    hub_ttf_free(t)
+    ptr_free(cf)
+    return total

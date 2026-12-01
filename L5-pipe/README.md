@@ -2,7 +2,7 @@
 
 > 层级：L5（管道层）
 > 职责：为上层提供统一的支柱管道，把「格式 × 协议 × 渲染目标 × 编译阶段」收敛为注册表分派的单一接口
-> 当前载体：三支柱 `doc_pipe.bs`（文档）、`net_pipe.bs`（连接）、`render_pipe.bs`（渲染）+ 工具链两根 `compile_pipe.bs`（编译）、`lsp_pipe.bs`（语言服务）
+> 当前载体：三支柱 `doc_pipe.bs`（文档）、`net_pipe.bs`（连接）、`render_pipe.bs`（渲染）+ 工具链两根 `compile_pipe.bs`（编译）、`lsp_pipe.bs`（语言服务）+ 文档出图 `renderdocpipe.bs`（2026-12-01 新增：文档 IR → 无限画布位图 → 图片字节）
 
 ---
 
@@ -32,9 +32,9 @@ L4 已经实现了各格式编解码、各网络协议、各文档渲染的具�
 
 ## 二、doc_pipe — 统一文档管道
 
-**十二种格式**（json/csv/ini/toml/yaml/xml/html/markdown/table_md/svg/latex/rst）的编解码器
+**二十八种格式**（json/csv/ini/toml/yaml/xml/html/markdown/table_md/svg/latex/rst/mermaid/txt/tsv/ndjson/jsonl/env/properties/commonmark/gfm/mdx/docx/xlsx/pptx/pdf/xhtml/mhtml）的编解码器
 全部原生收发 **HubIrModel 信封**（arena + root 句柄，`header.type = HUB_IR_MODEL`）。
-（2026-10-31 实测：`sed -n '/let G_DOC_OPS/,/^\]/p' L5-pipe/doc_pipe.bs | grep -c 'DocFormatOps {'` → **12**；本行此前写「九种」而 `svg`/`latex`/`rst` 三行自 2026-10-07/2026-10-11 起就在表里，属 §118「清单与实现对不上」。★2026-11-10 复测 → **13**：新增 `mermaid` 一行（文本 ⇄ IR，只到规范形文本为止）。）
+（历史读数：2026-10-31 实测 `sed -n '/let G_DOC_OPS/,/^\]/p' L5-pipe/doc_pipe.bs | grep -c 'DocFormatOps {'` → **12**；本行此前写「九种」而 `svg`/`latex`/`rst` 三行自 2026-10-07/2026-10-11 起就在表里，属 §118「清单与实现对不上」。★2026-11-10 复测 → **13**：新增 `mermaid` 一行（文本 ⇄ IR，只到规范形文本为止）。★2026-12-01 新增 15 行 → **28**：文本/数据 6 + Markdown 方言 3 + Office/PDF 4 + 网页 2；二进制容器走 ZIP/PDF 文本子集，版面与图像未还原。）
 
 | 函数 | 作用 |
 |------|------|

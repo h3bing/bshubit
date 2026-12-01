@@ -1,0 +1,324 @@
+# ================================================================
+# @title: PDF 文本文档编解码器（/pdf 文本子集）
+# @layer: codec/document
+# @category: codec
+# @description: PDF → IR：遍历流对象，支持裸流与 FlateDecode（hub_zlib_inflate），从 BT/ET 块的 (…) Tj 与 [ … ] TJ 提取文本并还原 PDF 字符串转义，每个文本片段落一个 DOC 段落；IR → PDF：产最小合法单页 PDF（Helvetica、xref 偏移、/Length 真值）。不做字形、版面、图像与表单还原
+# @related: core.bs, L1-base/hub_deflate.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs
+# @ai_keywords: hub, pdf, flate, inflate, xref, 文档, 编解码, ir
+# @usage: doc_pipe_convert("pdf","txt",pdf_bytes,n,out)；pdf_decode(pdf,n) -> HubIrModel
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_deflate.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、工具
+# ----------------------------------------------------------------
+
+fn pdf_find(s: Ptr, n: I32, from: I32, needle: Ptr) -> I32:
+    return ox_find_local(s, n, from, needle)
+
+fn ox_find_local(s: Ptr, n: I32, from: I32, needle: Ptr) -> I32:
+    when s == 0 as Ptr || needle == 0 as Ptr || from < 0:
+        return -1
+    let m: I32 = hub_strlen(needle)
+    when m <= 0:
+        return -1
+    let i: I32 = from
+    loop:
+        when i + m > n:
+            break
+        let j: I32 = 0
+        let ok: I32 = 1
+        loop:
+            when j >= m:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(s, i + j)) != hub_ptr_read_u8(hub_ptr_add(needle, j)):
+                ok = 0
+                break
+            j = j + 1
+        when ok == 1:
+            return i
+        i = i + 1
+    return -1
+
+fn pdf_puts(buf: Ptr, w: I32, s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return w
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w + i), hub_ptr_read_u8(hub_ptr_add(s, i)))
+        i = i + 1
+    return w + n
+
+fn pdf_uint(buf: Ptr, w: I32, v: I32) -> I32:
+    let s: Ptr = hub_text_cat_int("" as Ptr, v as I64)
+    let r: I32 = pdf_puts(buf, w, s)
+    hub_free(s)
+    return r
+
+fn pdf_pad10(buf: Ptr, w: I32, v: I32) -> I32:
+    let digits: Ptr = hub_text_cat_int("" as Ptr, v as I64)
+    let n: I32 = hub_strlen(digits)
+    let z: I32 = 0
+    loop:
+        when z >= 10 - n:
+            break
+        hub_ptr_write_u8(hub_ptr_add(buf, w + z), 48)
+        z = z + 1
+    hub_memcpy(hub_ptr_add(buf, w + z), digits, n as U64)
+    hub_free(digits)
+    return w + 10
+
+fn pdf_add_block(a: Ptr, root: U64, text: Ptr) -> Void:
+    let h: U64 = ir_text(a, text)
+    ir_set_tag(a, h, DOC_BLOCK_PARA as U16)
+    ir_append_child(a, root, h)
+
+fn pdf_unescape(s: Ptr, n: I32) -> Ptr:
+    let out: Ptr = hub_calloc((n + 1) as U64, 1)
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c != 92 || i + 1 >= n:
+            hub_ptr_write_u8(hub_ptr_add(out, w), c)
+            w = w + 1
+            i = i + 1
+            continue
+        let e: U8 = hub_ptr_read_u8(hub_ptr_add(s, i + 1))
+        when e == 110:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 10)
+            w = w + 1
+        else when e == 114:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 13)
+            w = w + 1
+        else when e == 116:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 9)
+            w = w + 1
+        else when e == 98:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 8)
+            w = w + 1
+        else when e == 102:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 12)
+            w = w + 1
+        else when e >= 48 && e <= 55:
+            let v: I32 = 0
+            let k: I32 = 0
+            loop:
+                when k >= 3 || i + 1 + k >= n:
+                    break
+                let d: U8 = hub_ptr_read_u8(hub_ptr_add(s, i + 1 + k))
+                when d < 48 || d > 55:
+                    break
+                v = v * 8 + (d - 48) as I32
+                k = k + 1
+            hub_ptr_write_u8(hub_ptr_add(out, w), v as U8)
+            w = w + 1
+            i = i + k
+        else:
+            hub_ptr_write_u8(hub_ptr_add(out, w), e)
+            w = w + 1
+        i = i + 2
+    return out
+
+fn pdf_stream_text(s: Ptr, n: I32, a: Ptr, root: U64) -> Void:
+    let pos: I32 = 0
+    loop:
+        let bt: I32 = pdf_find(s, n, pos, "BT" as Ptr)
+        when bt < 0:
+            break
+        let et: I32 = pdf_find(s, n, bt + 2, "ET" as Ptr)
+        when et < 0:
+            break
+        let i: I32 = bt + 2
+        loop:
+            when i >= et:
+                break
+            let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+            when c == 40:
+                let j: I32 = i + 1
+                let depth: I32 = 1
+                loop:
+                    when j >= et:
+                        break
+                    let x: U8 = hub_ptr_read_u8(hub_ptr_add(s, j))
+                    when x == 92 && j + 1 < et:
+                        j = j + 2
+                        continue
+                    when x == 40:
+                        depth = depth + 1
+                    else when x == 41:
+                        depth = depth - 1
+                        when depth == 0:
+                            break
+                    j = j + 1
+                when j <= et:
+                    let raw: Ptr = hub_calloc((j - i) as U64, 1)
+                    hub_memcpy(raw, hub_ptr_add(s, i + 1), (j - i - 1) as U64)
+                    let txt: Ptr = pdf_unescape(raw, j - i - 1)
+                    hub_free(raw)
+                    when hub_strlen(txt) > 0:
+                        pdf_add_block(a, root, txt)
+                    else:
+                        hub_free(txt)
+                i = j + 1
+                continue
+            i = i + 1
+        pos = et + 2
+    return
+
+fn pdf_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_doc(a)
+    ir_set_root(a, root)
+    let pos: I32 = 0
+    loop:
+        let st: I32 = pdf_find(data, n, pos, "stream" as Ptr)
+        when st < 0:
+            break
+        let ds: I32 = st + 6
+        when ds < n && hub_ptr_read_u8(hub_ptr_add(data, ds)) == 13:
+            ds = ds + 1
+        when ds < n && hub_ptr_read_u8(hub_ptr_add(data, ds)) == 10:
+            ds = ds + 1
+        let se: I32 = pdf_find(data, n, ds, "endstream" as Ptr)
+        when se < 0:
+            break
+        let slen: I32 = se - ds
+        loop:
+            when slen <= 0:
+                break
+            let lastc: U8 = hub_ptr_read_u8(hub_ptr_add(data, se - 1))
+            when lastc != 10 && lastc != 13:
+                break
+            se = se - 1
+            slen = slen - 1
+        when slen <= 0:
+            pos = se + 9
+            continue
+        let flate: I32 = 0
+        let look: I32 = st - 256
+        when look < 0:
+            look = 0
+        when pdf_find(data, st, look, "/FlateDecode" as Ptr) >= 0:
+            flate = 1
+        let out: Ptr = hub_calloc((slen * 8 + 4096) as U64, 1)
+        let outlen: I32 = slen
+        when flate == 1:
+            let got: I32 = hub_zlib_inflate(hub_ptr_add(data, ds), slen, out, slen * 8 + 4096)
+            when got < 0:
+                hub_free(out)
+                pos = se + 9
+                continue
+            outlen = got
+        else:
+            hub_memcpy(out, hub_ptr_add(data, ds), slen as U64)
+        pdf_stream_text(out, outlen, a, root)
+        hub_free(out)
+        pos = se + 9
+    return ir_model_create(a)
+
+fn pdf_escape(s: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(s)
+    let out: Ptr = hub_calloc((n * 2 + 1) as U64, 1)
+    let w: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i))
+        when c == 40 || c == 41 || c == 92:
+            hub_ptr_write_u8(hub_ptr_add(out, w), 92)
+            w = w + 1
+        hub_ptr_write_u8(hub_ptr_add(out, w), c)
+        w = w + 1
+        i = i + 1
+    return out
+
+fn pdf_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 4096)
+    when hub == 0 as Ptr || *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return out
+    let content: HubSlice = slice_create(1, 512)
+    let cw: I32 = 0
+    let prefix: Ptr = "BT\n/F1 12 Tf\n72 720 Td\n"
+    cw = pdf_puts(content.data, cw, prefix)
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let esc: Ptr = pdf_escape(ir_text_of(a, ir_child_at(a, root, i)))
+        cw = pdf_puts(content.data, cw, "(" as Ptr)
+        cw = pdf_puts(content.data, cw, esc)
+        hub_free(esc)
+        cw = pdf_puts(content.data, cw, ") Tj\n0 -16 Td\n" as Ptr)
+        i = i + 1
+    cw = pdf_puts(content.data, cw, "ET\n" as Ptr)
+    let content_len: I32 = cw
+    let body: Ptr = hub_calloc((content_len * 4 + 8192) as U64, 1)
+    let offs: Ptr = hub_calloc((6 * 4) as U64, 1)
+    let w: I32 = pdf_puts(body, 0, "%PDF-1.4\n" as Ptr)
+    ptr_write_i32(offs, w)
+    w = pdf_puts(body, w, "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n" as Ptr)
+    ptr_write_i32(hub_ptr_add(offs, 4), w)
+    w = pdf_puts(body, w, "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n" as Ptr)
+    ptr_write_i32(hub_ptr_add(offs, 8), w)
+    w = pdf_puts(body, w, "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n" as Ptr)
+    ptr_write_i32(hub_ptr_add(offs, 12), w)
+    w = pdf_puts(body, w, "4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n" as Ptr)
+    ptr_write_i32(hub_ptr_add(offs, 16), w)
+    w = pdf_puts(body, w, "5 0 obj\n<< /Length " as Ptr)
+    w = pdf_uint(body, w, content_len)
+    w = pdf_puts(body, w, " >>\nstream\n" as Ptr)
+    hub_memcpy(hub_ptr_add(body, w), content.data, content_len as U64)
+    w = w + content_len
+    w = pdf_puts(body, w, "endstream\nendobj\n" as Ptr)
+    let xref: I32 = w
+    w = pdf_puts(body, w, "xref\n0 6\n0000000000 65535 f \n" as Ptr)
+    let k: I32 = 1
+    loop:
+        when k > 5:
+            break
+        w = pdf_pad10(body, w, ptr_read_i32(hub_ptr_add(offs, (k - 1) * 4)))
+        w = pdf_puts(body, w, " 00000 n \n" as Ptr)
+        k = k + 1
+    w = pdf_puts(body, w, "trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n" as Ptr)
+    w = pdf_uint(body, w, xref)
+    w = pdf_puts(body, w, "\n%%EOF\n" as Ptr)
+    let k2: I32 = 0
+    loop:
+        when k2 >= w:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(body, k2)) as I32)
+        k2 = k2 + 1
+    ptr_free(content.data)
+    hub_free(body)
+    ptr_free(offs)
+    return out
+
+# ----------------------------------------------------------------
+# 挂载入口
+# ----------------------------------------------------------------
+
+fn pdf_codec() -> Codec:
+    return codec_create("pdf", "pdf", "pdf", pdf_decode, pdf_encode)
