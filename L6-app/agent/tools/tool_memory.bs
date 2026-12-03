@@ -1,0 +1,137 @@
+# ================================================================
+# @title: ToolMemory — 模型主动写记忆工具
+# @layer: L6-app/agent
+# @category: agent
+# @description: 让模型在对话中主动把「用户明确表达过的长期偏好 / 跨会话仍成立的事实 / 踩过的坑与修法」写进分级记忆库（pref / fact / bug 三类），下一轮起由 prompt_build 的偏好段渲染进链首 system 行。它是「撤销每轮自动沉淀」之后的补位：自动沉淀把每句任务指令都当偏好写，而这里写什么由模型判断。
+# @related: memory/store.bs, memory/wire.bs, tool_ctx.bs, tool_args.bs, tools/registry.bs
+# @ai_keywords: hub, tool, memory, 记忆, 偏好, 沉淀, remember, L6, agent
+# @usage: tool_registry_one("remember", desc, TOOL_SCHEMA_REMEMBER as Ptr, RISK_WRITE, APPROVE_OUTSIDE, tool_memory_call)
+# @complexity: medium
+# ================================================================
+#
+# 三条判断：
+#
+# 1) **不复用 mem_wire_note**。那条线是「会话开头自动沉淀」的接线，它对任何失败都返回 0
+#    （沉淀是加分项、通话是主线，为加分项让主线失败是本末倒置 —— 那个取舍在自动沉淀
+#    的语境里是对的）。但**工具**的语境不同：模型调了它、拿到 0，就会认为记住了；
+#    而真实情况可能是偏好表已满 64 条、key 含引号、val 过长。用户此后每次问
+#    「我不是说过吗」，两边都不知道那句从来没进过库。所以这里自己走
+#    mem_load → mem_note → mem_save，把 mem_note 的真实错误码原样报回给模型。
+#
+# 2) **val / fix 先压平再写**。mem_text_ok 拒收控制字符（值里出现换行就等于让一条记忆
+#    伪装成两条）。模型给的说明常常是多行的，直接写会整条被拒；mem_squeeze 把控制字节
+#    换成空格、中文原样保留 —— 拒绝变成一次无害的改写。
+#
+# 3) **key 显式校验并说清怎么改**。mem_key_ok 要求 1..127 字节可打印 ASCII、不含
+#    引号与反斜杠。模型很容易给中文 key，那种输入进到 store 只会得到一个 -121。
+#    在工具层先挡下来并告诉它「换一个短 ASCII 标识」，比让它自己猜要省一轮。
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/session.bs"
+import "L6-app/agent/memory/store.bs"
+# 三类记忆的取舍写在描述里而不是只写在注释里：模型读得到的位置只有一个。
+# pref 是「用户明确要求过的做法」，它会被渲染进每一次后续请求，所以只该记长期有效的；
+# fact 是「跨会话仍成立的环境事实」；bug 是「踩过的坑与修法」，库满时可淘汰最没用的。
+# kind 只认这三个短名：它们是参数值，写中文会让模型每次各写各的、匹配不上。
+fn tool_memory_kind(name: Ptr) -> I32:
+    when name == 0 as Ptr:
+        return 0
+    when hub_strcmp(name, "pref" as Ptr) == 0:
+        return MEM_PREF as I32
+    when hub_strcmp(name, "fact" as Ptr) == 0:
+        return MEM_FACT as I32
+    when hub_strcmp(name, "bug" as Ptr) == 0:
+        return MEM_BUG as I32
+    return 0
+# 入参：kind（pref|fact|bug）、key（短 ASCII 标识）、val（要记的内容）、fix（可选，bug 的修法）
+# 返回：ToolResult{ ok, code, data=一句人话, bytes }
+fn tool_memory_call(ctx: Ptr, args: Ptr) -> Ptr:
+    when ctx == 0 as Ptr || args == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_ARG, "remember: 上下文或参数缺失" as Ptr)
+    # 记忆的落盘根取**会话**的工作区（sess_ws），与 prompt_build 读偏好用的是同一个 root。
+    # 两边各取一个 root 的话，「写进去」与「读回来」就不是同一件事。
+    let sess: Ptr = tool_ctx_session(ctx)
+    when sess == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_ARG, "remember: 本轮没有会话，记忆无处落盘" as Ptr)
+    # 一个 8 字节槽，装 tool_args_str 回填的指针（它的 out 是「指针的指针」）。
+    let slot: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    when slot == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let rc: I32 = tool_args_str(args, "kind" as Ptr, slot)
+    when rc != TOOL_ERR_OK:
+        ptr_free(slot)
+        return tool_result_fail(TOOL_ERR_SCHEMA, "remember: 缺 kind，只认 pref / fact / bug" as Ptr)
+    let kname: Ptr = *(slot as *Ptr)
+    let kind: I32 = tool_memory_kind(kname)
+    when kind == 0:
+        ptr_free(slot)
+        return tool_result_fail(TOOL_ERR_SCHEMA, "remember: kind 只认 pref / fact / bug（pref=长期偏好，fact=跨会话事实，bug=踩过的坑）" as Ptr)
+    rc = tool_args_str(args, "key" as Ptr, slot)
+    when rc != TOOL_ERR_OK:
+        ptr_free(slot)
+        return tool_result_fail(TOOL_ERR_SCHEMA, "remember: 缺 key（短 ASCII 标识，如 ui.lang）" as Ptr)
+    let key: Ptr = *(slot as *Ptr)
+    # 先校验 key 再动手：用的是 mem_key_ok 那一份判据，提前在这里调，
+    # 目的不是重复实现，而是把「被拒」变成「告诉它怎么改」。
+    when mem_key_ok(key) == 0:
+        ptr_free(slot)
+        let km: Ptr = hub_format("remember: key 不合法（须 1..%d 字节可打印 ASCII，且不含双引号与反斜杠），收到：%s。请换成短标识，如 ui.lang / build.tool" as Ptr, MEM_KEY_MAX - 1, key) as Ptr
+        return tool_result_fail(TOOL_ERR_SCHEMA, km)
+    rc = tool_args_str(args, "val" as Ptr, slot)
+    when rc != TOOL_ERR_OK:
+        ptr_free(slot)
+        return tool_result_fail(TOOL_ERR_SCHEMA, "remember: 缺 val（要记下来的那句话）" as Ptr)
+    let raw_val: Ptr = *(slot as *Ptr)
+    # fix 是可选格：只有 bug 类才需要「怎么修」。取不到就保持 0（mem_note 接受空 fix）。
+    let raw_fix: Ptr = 0 as Ptr
+    let has_fix: I32 = tool_args_str(args, "fix" as Ptr, slot)
+    when has_fix == TOOL_ERR_OK:
+        raw_fix = *(slot as *Ptr)
+    ptr_free(slot)
+    # 压平成两段可接受文本。容量取 store 的上限，越界由 mem_squeeze 截断到 cap-1 ——
+    # 截断优于整条拒收：记下半句也强过什么都没记。
+    let vbuf: Ptr = tool_heap_zero(MEM_VAL_MAX)
+    when vbuf == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let vn: I32 = mem_squeeze(vbuf, raw_val, MEM_VAL_MAX)
+    when vn < 0:
+        tool_heap_free(vbuf)
+        return tool_result_fail(TOOL_ERR_SCHEMA, "remember: val 无法归一化（空或超长）" as Ptr)
+    let fbuf: Ptr = tool_heap_zero(MEM_FIX_MAX)
+    when fbuf == 0 as Ptr:
+        tool_heap_free(vbuf)
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let fptr: Ptr = 0 as Ptr
+    when raw_fix != 0 as Ptr:
+        let fn2: I32 = mem_squeeze(fbuf, raw_fix, MEM_FIX_MAX)
+        when fn2 < 0:
+            tool_heap_free(vbuf)
+            tool_heap_free(fbuf)
+            return tool_result_fail(TOOL_ERR_SCHEMA, "remember: fix 无法归一化（空或超长）" as Ptr)
+        fptr = fbuf
+    let root: Ptr = sess_ws(sess)
+    when root == 0 as Ptr:
+        tool_heap_free(vbuf)
+        tool_heap_free(fbuf)
+        return tool_result_fail(TOOL_ERR_ARG, "remember: 会话没有工作区根，记忆无处落盘" as Ptr)
+    let st: Ptr = mem_load(root)
+    when st == 0 as Ptr:
+        tool_heap_free(vbuf)
+        tool_heap_free(fbuf)
+        return tool_result_fail(TOOL_ERR_CALL, "remember: 记忆库读不出来（路径或权限问题）" as Ptr)
+    let nrc: I32 = mem_note(st, kind as U8, key, vbuf, fptr)
+    # 只有 note 成功才落盘：note 失败时盘上那份还是旧的，写回去等于用旧内容覆盖一次。
+    when nrc == 0:
+        mem_save(st, root, 0 as U8)
+    mem_free(st)
+    tool_heap_free(vbuf)
+    tool_heap_free(fbuf)
+    when nrc != 0:
+        # 错误码原样报出去，并给出最常见的原因：pref 表满 64 条 / fact 表满 256 条时
+        # store 直接拒收（静默淘汰一条偏好等于改掉用户说过的话，那是不许的）。
+        let em: Ptr = hub_format("remember: 写入被拒（%d）。pref/fact 表满（上限 64 / 256 条）时不会淘汰旧条目，需先清理；bug 表满会淘汰最没用的那条" as Ptr, nrc) as Ptr
+        return tool_result_fail(TOOL_ERR_CALL, em)
+    let okm: Ptr = hub_format("已记住（%s）：%s —— 下一轮起会随系统提示词一起生效" as Ptr, kname, key) as Ptr
+    return tool_result_text(okm)

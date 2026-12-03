@@ -28,6 +28,7 @@ import "L6-app/agent/llm/llm_provider.bs"
 import "L6-app/agent/llm/transport_http.bs"
 import "L6-app/agent/llm/transport_https.bs"
 import "L4-domain/system/hub_cli.bs"
+import "L4-domain/network/hub_ws_server.bs"
 
 # ----------------------------------------------------------------
 # 配置（命令行优先，其次 bsagent.json，最后内置默认）
@@ -43,6 +44,14 @@ let AG_PATH: Ptr = 0 as Ptr
 let AG_AUTH: Ptr = 0 as Ptr
 let AG_PORT: I32 = 443
 let AG_EP: Ptr = 0 as Ptr
+# 第二条投递介质：>0 = 在该端口起 WebSocket 端点，走 WS 而不是 stdio。
+# 0 = 不启用（默认），stdio 行为一个字节都不变。两条路径互斥，用一个开关选，
+# 不做「同时服务」—— host_serve_line 每帧调 hub_arena_reset()，那是**全局** arena，
+# 两个执行流并发进去必然互相踩，要并发得先把 arena 的归属改掉（下一轮的事）。
+let AG_LISTEN: I32 = 0
+# 当前 WS 连接（== 那一条下行通道的物理出口）。pump 要用它，所以只能是全局一格。
+# 单连接端点下这个指针的寿命就是「这一次连接」：accept 之后置上、断开之前清掉。
+let G_WS_CONN: Ptr = 0 as Ptr
 let AG_CKB_SCAN: Ptr = 0 as Ptr
 let AG_CC: Ptr = 0 as Ptr
 # 预算覆盖（<=0 = 用默认；经 host_set_budget 挂到宿主）
@@ -78,6 +87,21 @@ fn __bs_ag_port(v: Ptr) -> Void:
         else:
             break
         m = m + 1
+# --listen 的解析与 --port 同形（逐字节转十进制，遇到非数字就停）。
+# 不共用 __bs_ag_port 的写法是因为两者写的是不同全局格：共用就得传目标格地址，
+# 而 handler 的签名是 [CliFlag.handler]，只收一个 Ptr 实参。
+fn __bs_ag_listen(v: Ptr) -> Void:
+    AG_LISTEN = 0
+    let m: I32 = 0
+    loop:
+        when m >= hub_strlen(v):
+            break
+        let d: I32 = ptr_read_u8(ptr_add(v, m)) as I32
+        when d >= 48 && d <= 57:
+            AG_LISTEN = AG_LISTEN * 10 + (d - 48)
+        else:
+            break
+        m = m + 1
 fn __bs_ag_path(v: Ptr) -> Void:     AG_PATH = v
 fn __bs_ag_auth(v: Ptr) -> Void:     AG_AUTH = v
 let G_FLAG_CFG: Ptr = 0 as Ptr
@@ -86,7 +110,7 @@ fn __bs_ag_config(v: Ptr) -> Void:
 
 # 标志声明表：handler 写 0 as Ptr（常数，codegen 接受），运行时 __bs_ag_setup 填入。
 # codegen 不支持文件级静态数组里 fn 字段的 brace-init 与 as Ptr 函数转换。
-let G_BSAG_FLAGS: [CliFlag; 17] = [
+let G_BSAG_FLAGS: [CliFlag; 18] = [
     CliFlag { name: "--store"      as Ptr, shrt: "-s" as Ptr, has_value: 1, has_default: 0, description: "存储目录" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--account"    as Ptr, shrt: "-a" as Ptr, has_value: 1, has_default: 0, description: "账户名" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--ws"         as Ptr, shrt: "-w" as Ptr, has_value: 1, has_default: 0, description: "工作区根" as Ptr, handler: 0 as Ptr },
@@ -95,6 +119,7 @@ let G_BSAG_FLAGS: [CliFlag; 17] = [
     CliFlag { name: "--transport"  as Ptr, shrt: "-t" as Ptr, has_value: 1, has_default: 0, description: "http|https" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--host"       as Ptr, shrt: "-H" as Ptr, has_value: 1, has_default: 0, description: "LLM 端点主机" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--port"       as Ptr, shrt: "-p" as Ptr, has_value: 1, has_default: 0, description: "端点端口" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--listen"     as Ptr, shrt: "-L" as Ptr, has_value: 1, has_default: 0, description: "改为在该端口起 WebSocket 端点（不传=stdio）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--path"       as Ptr, shrt: "-P" as Ptr, has_value: 1, has_default: 0, description: "API 路径" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--auth"       as Ptr, shrt: "-A" as Ptr, has_value: 1, has_default: 0, description: "凭据(小心ps泄露)" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--cc"         as Ptr, shrt: "-C" as Ptr, has_value: 1, has_default: 0, description: "BS 编译器路径" as Ptr, handler: 0 as Ptr },
@@ -117,6 +142,11 @@ fn __bs_ag_setup() -> Void:
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_transport as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_host     as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_port     as Ptr; f = ptr_add(f, 40)
+    # ★--listen 的绑定必须紧跟 --port：上面那张表是**按声明顺序逐格绑**的，
+    #   两处顺序一旦不一致，中间每一条都错位一格 —— 而错位不报错，只表现为
+    #   「参数收到了但没生效」（实测：--listen 18765 被喂给了 __bs_ag_path，
+    #   AG_LISTEN 恒 0，进程照常走 stdio，日志里连一句异常都没有）。
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_listen   as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_path     as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_auth     as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_cc       as Ptr; f = ptr_add(f, 40)
@@ -141,6 +171,97 @@ fn ag_cfg_int(a: Ptr, root: U64, key: Ptr, dflt: I32) -> I32:
 
 fn ag_errln(msg: Ptr) -> Void:
     hub_fprintf(hub_stderr(), "%s\n" as Ptr, msg)
+# WS 版下发泵：把宿主推出来的一行按 text 帧写进当前连接。
+# 与 ag_pump 的分工只是出口不同（那条写 stdout，这条写 socket），约定一致：
+# 1 = 已发行 / 0 = 发不出去。没有连接就是 0 —— 不是错，是「这条通道还没接上」。
+fn ag_ws_pump(uctx: Ptr, line: Ptr) -> I32:
+    when line == 0 as Ptr:
+        return 0
+    let conn: Ptr = G_WS_CONN
+    when conn == 0 as Ptr:
+        return 0
+    let rc: I32 = hub_ws_server_send_text(conn, line)
+    when rc <= 0:
+        return 0
+    return 1
+# 单连接 WS 服务循环。
+# 为什么一次只服务一个连接：host_serve_line 每帧调 hub_arena_reset()，那是**全局**
+# arena（见 host_serve_stdio 里那段长注释）—— 两个连接并发进来会互相清掉对方
+# 正在用的 RpcReq/RpcOut。串行只服务一个，是这一轮能保证正确性的最大范围。
+# 真正的多连接要先把 arena 从「全局一格」改成「每连接一份」，那是另一件事。
+fn ag_serve_ws(h: Ptr, port: I32) -> I32:
+    let srv: I32 = hub_wsserver_new(port)
+    when srv < 0:
+        ag_errln("bsagent: 监听失败（端口被占用或权限不足）" as Ptr)
+        return -1
+    hub_fprintf(hub_stderr(), "bsagent: 已监听 ws://0.0.0.0:%d\n" as Ptr, port)
+    let n: I32 = 0
+    # accept 要**循环**，不能只叫一次。这条不是防御性写法，是必须的：
+    # hub_wsserver_new 给监听套接字设了 SO_RCVTIMEO=1 秒（见该函数注释 ——
+    # 它要的是「accept 阻塞超时返回、主循环能继续跑定时器」），于是任何一次
+    # hub_accept 只要那一秒内没人来就连 -1。单次 accept 的写法实测表现是
+    # 「已监听 ws://0.0.0.0:18765」紧接「accept 失败」然后进程退出 ——
+    # 客户端看到的永远是 connection refused，而日志里看不出是时序问题。
+    # 上限 600 次 ≈ 10 分钟：够跑完一次交互式会话，又不会在没人连时永远挂着。
+    let conn: Ptr = 0 as Ptr
+    let waits: I32 = 0
+    loop:
+        when conn != 0 as Ptr || waits >= 600:
+            break
+        conn = hub_wsserver_accept(srv)
+        waits = waits + 1
+    when conn == 0 as Ptr:
+        hub_wsserver_close(srv)
+        ag_errln("bsagent: accept 超时（10 分钟内没有客户端接入）" as Ptr)
+        return n
+    when hub_wsserver_handshake(conn) == false:
+        hub_wsserver_close_conn(conn)
+        hub_wsserver_close(srv)
+        ag_errln("bsagent: WebSocket 握手失败" as Ptr)
+        return n
+    G_WS_CONN = conn
+    hub_fprintf(hub_stderr(), "bsagent: 客户端已接入\n" as Ptr)
+    loop:
+        let fr: Ptr = hub_wsserver_read_frame(conn)
+        when fr == 0 as Ptr:
+            break
+        # 帧对象的布局照 view HubWsFrame：@33 opcode / @36 payload_len / @40 payload / @48 mask_key。
+        # 读指针而不用视图，理由与 host_show 里那句一样：这两条腿在 bscc 上取出来的类型不一致。
+        let op: U8 = ptr_read_u8(ptr_add(fr, 33 as I32))
+        let plen: I32 = ptr_read_i32(ptr_add(fr, 36 as I32))
+        let pay: Ptr = ptr_read_ptr(ptr_add(fr, 40 as I32))
+        let mk: Ptr = ptr_read_ptr(ptr_add(fr, 48 as I32))
+        when op == WS_OPCODE_CLOSE:
+            when pay != 0 as Ptr:
+                ptr_free(pay)
+            when mk != 0 as Ptr:
+                ptr_free(mk)
+            ptr_free(fr)
+            break
+        when op == WS_OPCODE_TEXT && plen > 0:
+            # payload 不带结尾 0（长度由帧头给），而 host_serve_line 收的是 C 串：
+            # 自己造一格 plen+1 并补 0。这一格走 Tier-1（ptr_*），与本帧同生共死。
+            let lb: Ptr = ptr_calloc((plen + 1) as U64, 1 as U64)
+            when lb != 0 as Ptr:
+                hub_memcpy(lb, pay, plen as U64)
+                let out: Ptr = host_serve_line(h, lb)
+                ptr_free(lb)
+                when out != 0 as Ptr:
+                    hub_ws_server_send_text(conn, out)
+                    tool_heap_free(out)
+                n = n + 1
+                # 与 host_serve_stdio 那一圈同一条：本帧的 RpcReq/RpcOut 留在 arena 里，
+                # 不复位就是只增不减。会话与宿主走 Tier-2，不受影响。
+                hub_arena_reset()
+        when pay != 0 as Ptr:
+            ptr_free(pay)
+        when mk != 0 as Ptr:
+            ptr_free(mk)
+        ptr_free(fr)
+    G_WS_CONN = 0 as Ptr
+    hub_wsserver_close_conn(conn)
+    hub_wsserver_close(srv)
+    return n
 
 # 读配置并生效：文件缺失/解析失败 = 保留命令行/内置默认（提示到 stderr, 不致命）
 fn ag_load_config(override: Ptr) -> Void:
@@ -242,6 +363,21 @@ fn ag_mount_ckb() -> I32:
 # 入口
 # ----------------------------------------------------------------
 
+# 下发泵：宿主要往客户端推一行（ui/show 新树、审批请求）时走这里。
+# 一行进一行出的 stdio 协议里，回话与推送共用同一个 stdout —— 客户端按 id 与 method
+# 分流（有 method 是请求，没有是响应），所以这里只管把行写出去并冲掉缓冲。
+# 回 1 = 已发行，回 0 = 发不出去（与 host_show 的约定一致）。
+# 在此之前 pump_fn 恒为 0：host_show 一律回 HOST_ERR_NOUI，服务端根本没有向
+# 客户端推帧的能力 —— 双向交互断的就是这一格。
+fn ag_pump(uctx: Ptr, line: Ptr) -> I32:
+    when line == 0 as Ptr:
+        return 0
+    let o: Ptr = hub_stdout()
+    when o == 0 as Ptr:
+        return 0
+    hub_writeline(o, hub_from_cstr(line))
+    hub_fflush(o)
+    return 1
 fn main() -> I32:
     G_FLAG_CFG = ptr_calloc(1 as U64, 8 as U64)
     __bs_ag_setup()
@@ -326,6 +462,11 @@ fn main() -> I32:
         ag_errln("bsagent: host_new 失败（store/account/ws 不合规）" as Ptr)
         return 1
 
+    # 挂下发泵：只挂 pump，不挂 ask —— 两者后果不同，不能顺手一起接。
+    # pump 是「宿主往对端推一行」，推不动只影响画面刷新；
+    # ask 是「问用户要不要放行」，没有真弹窗就挂上一个空壳等于自造同意。
+    # 所以 ask 保持 0：审批继续按「无通道即拒」处理，与装配这条泵之前的行为一致。
+    host_set_approval(h, ag_pump, 0 as Ptr, 0 as Ptr, 0 as Ptr)
     let tools: I32 = tool_registry_init()
     when tools <= 0:
         ag_errln("bsagent: 工具挂载异常, 继续服务" as Ptr)
@@ -371,6 +512,16 @@ fn main() -> I32:
                 host_set_budget(h, AG_B_TURNS, AG_B_COMPILES, AG_B_TOOLS, AG_B_TOKENS, AG_B_WALL_S)
                 hub_fprintf(hub_stderr(), "bsagent: LLM 接线 model=%s transport=%s\n" as Ptr, AG_MODEL, AG_TRANSPORT)
 
+    # 两条投递介质互斥：传了 --listen 就走 WS，否则原样走 stdio。
+    # 换泵必须在这里做（而不是在 ag_serve_ws 里）：pump 是宿主那一格，
+    # 谁后挂谁接管 —— 上面已经挂过 ag_pump，这里不覆盖就还在写 stdout。
+    when AG_LISTEN > 0:
+        host_set_approval(h, ag_ws_pump, 0 as Ptr, 0 as Ptr, 0 as Ptr)
+        let wsn: I32 = ag_serve_ws(h, AG_LISTEN)
+        hub_fprintf(hub_stderr(), "bsagent: WS 服务结束, 共服务 %d 行\n" as Ptr, wsn)
+        host_free(h)
+        ckb_default_reset()
+        return 0
     ag_errln("bsagent: 服务已启动（stdio ACP, 一行进一行出）" as Ptr)
     let served: I32 = host_serve_stdio(h)
     hub_fprintf(hub_stderr(), "bsagent: EOF, 共服务 %d 行; 结束\n" as Ptr, served)

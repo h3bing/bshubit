@@ -47,6 +47,8 @@ import "L6-app/agent/memory/wire.bs"
 import "L6-app/agent/orchestrator.bs"
 import "L6-app/agent/prompt_build.bs"
 import "L6-app/agent/ui_page.bs"
+import "L6-app/agent/ui_chat.bs"
+import "L6-app/agent/ui_stream.bs"
 
 # ----------------------------------------------------------------
 # 一、错误码家族 HOST_ERR_*（README §五：宿主族下一个空十位段）
@@ -88,6 +90,17 @@ view HostPerm:                                    # HUB_HOST_PERM = 1235，SIZE 
 # 而反向请求帧必须点名「是哪份会话在问」—— 从链头猜会问错人，多会话同进程是常事。
 const HOST_PERM_SIZE = 80
 
+view HostChan:                                    # HUB_HOST_CHANNEL = 1241，SIZE 64
+    header: HubHeader @ 0
+    sess: Ptr @ 32                                # 这份通道认哪份会话（会话 id 文本的 Tier-2 副本）
+    pump: fn(Ptr, Ptr) -> I32 @ 40                # (uctx, 一行) -> 1 已发行 / 0 发不出去
+    pump_uctx: Ptr @ 48
+    next: Ptr @ 56
+# sess 是**副本**而不是借用会话指针：会话关掉（session_free）之后，那条通道还可能被一次
+# 迟到的下发摸到；拿指针去比就成了拿一块已释放内存去比。会话 id 短且稳定，复制一份
+# 换掉一整类 use-after-free。
+const HOST_CHAN_SIZE = 64
+
 view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 216
     header: HubHeader @ 0
     store: Ptr @ 32                               # <store>/<account>/<id>.json 的 store
@@ -120,9 +133,19 @@ view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE
     b_max_tools: I32 @ 184
     b_max_tokens: I32 @ 188
     b_wall_s: I32 @ 192                           # 墙钟上限（秒）；<=0 = 用默认
-    reserved4: I32 @ 196
-    reserved5: I32 @ 200
-    reserved6: I32 @ 204
+    # 用户配置随 session/prompt 下发（客户端 profile.json 的那几个值）。
+    # 为什么放在宿主而不是每轮 ctx：它描述的是「这个人用哪个大脑」，
+    # 一轮之内不变，跨轮也不该变 —— 放进每轮 cfg 就等于允许每一轮各说各的。
+    # 原文类型是 reserved4（对齐保留），全仓除定义处无人引用，故直接收编；
+    # 偏移 196 与大小 224 都不动，序列化布局不受影响。
+    temperature_centi: I32 @ 196                  # 百分度（30 = 0.30）；0 = 客户端没给，按「不发送」处理
+    # 下行通道表（HostChan 链头）。原文两格 reserved5/reserved6（@200/@204，共 8 字节）
+    # 是本仓最后一处无人引用的对齐保留，按 reserved4 -> temperature_centi 的同一手法收编：
+    # 偏移 200 与总大小 224 都不动，序列化布局不受影响。
+    # 为什么需要它：pump_fn/pump_uctx 是**宿主一格**，谁后挂谁接管。第二个客户端连上后，
+    # 第一个客户端的 ui/show 会被静默推到第二个的 stdout 上 —— 界面串台，且没有任何错误码。
+    # 有了这张表，下发就按「这一页属于哪份会话」选出口，选不到就如实回 HOST_ERR_NOCHAN。
+    channels: Ptr @ 200                           # 0 = 没启用多通道，走 pump_fn 单槽（旧行为）
     cc: Ptr @ 208                                 # 编译器绝对路径（compile 工具用）；0 = 退回工作区内 ./bin/bscc
     last_reason: Ptr @ 216                        # §329：上一条 handler 失败的有界原因文本（宿主分配，256 上限）；0 = 无
 const AGENT_HOST_SIZE = 224
@@ -352,6 +375,14 @@ fn m_session_new(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when host_mount(h, s) == 0:
         session_free(s)
         return HOST_ERR_NOMEM
+    # 多通道：给这份会话登记一条下行出口。今天端点层（bs_agent）只有一条 stdout，
+    # 所以每条通道都指向宿主当前那一支泵；将来要按连接拆分时，只需在连接建立处
+    # 再调一次 host_chan_bind 覆盖本条（同会话重复绑定 = 换出口，不新增行），
+    # host_show 那一侧一个字都不用改。
+    # 没挂泵就不登记：留一张空表让 host_show 走单槽回落，
+    # 「压根没配通道」与「配了、但这份会话没有自己的出口」这两种现场才不会混成一个读数。
+    when (*(h as *AgentHost)).pump_fn != 0:
+        host_chan_bind(h, id, (*(h as *AgentHost)).pump_fn, (*(h as *AgentHost)).pump_uctx)
     let r: U64 = host_map(o)
     host_put_text(o, r, "session_id" as Ptr, id)
     host_put_int(o, r, "mounted" as Ptr, mounted)
@@ -380,6 +411,9 @@ fn m_session_close(h: Ptr, req: Ptr, o: Ptr) -> I32:
     let sv: I32 = sess_save(s, hv.store, 0 as U8)
     host_unmount(h, s)
     session_free(s)
+    # 会话关了，它那条通道也就没有下发对象了。摘掉之后表若摘空，
+    # host_show 自动回到单槽回落 —— 「关掉多通道」不需要单独的开关，清空表就是关掉。
+    host_chan_unbind(h, id)
     let r: U64 = host_map(o)
     host_put_text(o, r, "session_id" as Ptr, id)
     host_put_int(o, r, "rows" as Ptr, 0 as I64)
@@ -388,6 +422,54 @@ fn m_session_close(h: Ptr, req: Ptr, o: Ptr) -> I32:
         return sv
     return 0
 
+# ----------------------------------------------------------------
+# 七又二分之一：收下这一轮带下来的用户配置
+# ----------------------------------------------------------------
+# 客户端把 profile.json 里的温度/模型随每轮 session/prompt 下发，这里是唯一的接收点。
+# 为什么单独成函数：它把「从帧里读用户配置」与「灌进本轮 cfg」分开，前半段可以脱离
+# LLM 端点单独测（tests/probe/user_cfg_probe.bs）。这条路一旦读错键、或把内存默认值
+# 当成用户配置，表现是「模型行为莫名其妙变了」—— 从界面上完全看不出来，
+# 所以必须能被单独钉住。
+#
+# 只改「本轮确实带了」的格：某轮不带不该把用户之前设的温度抹成默认。
+# 温度是百分度整数（30 = 0.30），与 temperature_centi 同一口径，中间不做浮点换算 ——
+# 两侧各自舍入迟早差一格，而差一格在界面上看不出来。
+# 回值 = 本轮生效的温度；0 表示没配（llm 层把 0 解释为「不发送该字段」）。
+fn host_take_user_cfg(h: Ptr, req: Ptr) -> I32:
+    when host_is_host(h) == 0 || req == 0 as Ptr:
+        return 0
+    let v: AgentHost = *(h as *AgentHost)
+    # 栈上 `I64` 的地址在 §7.6a 之后已无拼法：`&tp` 已废止，`tp as Ptr` 又会给成值 0
+    # （§3.5.2 规则 4 禁止整数→指针，且 E1001 对 `I64` 不响 —— 编译零诊断、运行期往
+    # 空地址写）。按 §17.4-4 传堆 out 单元，读回即放，与 m_session_permission 同一写法。
+    let tp_cell: Ptr = ptr_calloc(8 as U64, 1 as U64)
+    when tp_cell == 0 as Ptr:
+        return 0
+    let tp_ok: I32 = host_param_int(req, "temp" as Ptr, tp_cell)
+    let tp: I64 = ptr_read_i64(tp_cell)
+    ptr_free(tp_cell)
+    when tp_ok != 0:
+        # 越界不采信：温度是本进程要拿去发请求的数，宁可当没给，
+        # 也不能把 100000 这种值原样送到端点上去换一个 400。
+        when tp >= 0 && tp <= 200:
+            v.temperature_centi = tp as I32
+    # 模型名换掉时要连 cfg 一起换，所以调用方必须在 orch_cfg_new **之前**调本函数。
+    # 空串当没给：客户端没填模型时传的是空，不该把已有的抹掉。
+    let pm: Ptr = host_param_text(req, "model" as Ptr)
+    when pm != 0 as Ptr && hub_strlen(pm) > 0:
+        when v.model == 0 as Ptr || hub_strcmp(v.model, pm) != 0:
+            v.model = tool_heap_dup_text(pm)
+    *(h as *AgentHost) = v
+    return v.temperature_centi
+# 读口：让「用户配置到底收下了没」能被单独钉住。
+# 没有它，这条路只能靠「跑一轮真实对话看模型行为变没变」来验证 ——
+# 那种验证既慢又不可判定：模型答得不一样可能是配置生效了，
+# 也可能只是它这次换了个说法。
+# 温度不需要单独的读口：host_take_user_cfg 的返回值就是它。
+fn host_user_model(h: Ptr) -> Ptr:
+    when host_is_host(h) == 0:
+        return 0 as Ptr
+    return (*(h as *AgentHost)).model
 fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     let id: Ptr = host_param_text(req, "id" as Ptr)
     let text: Ptr = host_param_text(req, "text" as Ptr)
@@ -429,11 +511,21 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when hv.out_cap > 0:
         tool_ctx_set_out_cap(ctx, hv.out_cap)
     session_clear_cancel(s)
-    # 写线（1.1）：用户的话在**进对话的同一刻**沉淀，而不是等某轮结束时再说 ——
-    # 后者会漏掉「说了但那轮没跑完」的输入，而那恰恰是最该被记住的一批。
-    # 记失败**不影响本轮**（返回的是 0 / 不改 rc）：沉淀是加分项，通话是主线，
-    # 为加分项让主线失败是本末倒置。
-    mem_wire_note_user(s, text)
+    # ★这里原先每轮调 mem_wire_note_user(s, text)，把用户的话自动沉淀成偏好。本轮撤掉。
+    #   理由不是「实现有 bug」，而是「归类从一开始就不对」：
+    #   1) 用户的每轮输入是**任务指令**，不是**偏好**。偏好表在提示词里的标题是
+    #      「你被明确要求过的偏好」，它会被渲染进**每一次**后续请求。于是「跑一轮」
+    #      「继续」这类一次性的话会永久留在链首越堆越多，而真正该长期生效的那句
+    #      （如「以后都用中文」）反而被埋在流水账里。
+    #   2) 它让提示词**不可复现**。记忆是盘上状态，自动写意味着同一份代码跑第二遍时
+    #      系统提示词字节数就和第一遍不同（实测：t29.row-is-render 2551 → 2602，
+    #      增量正好是那条被渲染的偏好）。拿字节数当金标的用例因此失去意义，
+    #      而「这轮为什么不一样」查起来极贵。
+    #   撤掉不等于不要记忆，而是把「什么时候记」交还给明确的时刻：mem_wire_note /
+    #   mem_wire_note_user 仍在 memory/wire.bs 里可用（写线的判据也修好了：rc >= 0），
+    #   但不再由每轮对话自动触发。要真正自动沉淀，得先回答「怎么分辨这条是偏好还是
+    #   任务」—— 那需要模型判断或一套规则，两者都还没有；在没有判据的地方自动写入，
+    #   写进去的只能是噪音。
     let pr: I32 = session_push(s, MSG_ROLE_USER, text, 0 as Ptr)
     when pr != 0:
         tool_ctx_free(ctx)
@@ -441,15 +533,36 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
         when pr == SESS_ERR_CLOSED:
             return HOST_ERR_CLOSED
         return pr
-    let cfg: Ptr = orch_cfg_new(ctx, session_log(s), hv.model, hv.transport, hv.endpoint, goal)
+    # 收下这一轮带下来的用户配置。**必须在 orch_cfg_new 之前**：
+    # cfg 里的 model 是从 hv.model 拷进去的，先改 hv.model 才能让本轮请求真的用上新模型。
+    # 只认「这一轮确实带了」的格：某轮不带不该把用户之前设的值抹成默认。
+    let ucfg: I32 = host_take_user_cfg(h, req)
+    let hv2: AgentHost = *(h as *AgentHost)
+    let cfg: Ptr = orch_cfg_new(ctx, session_log(s), hv2.model, hv2.transport, hv2.endpoint, goal)
     when cfg == 0:
         tool_ctx_free(ctx)
         tool_budget_free(budget)
         return HOST_ERR_NOMEM
+    # 温度灌进本轮 cfg。max_tokens 传 0 = 不覆盖（它就是 cfg 的初值，语义是「不发送该字段」）。
+    # 为什么用 >0 而不是 !=0 作判据：0 在两侧都是「没给」，而 host_take_user_cfg 只有在
+    # 客户端真的带了温度时才回正数 —— 拿 0 去设等于用「没给」盖掉 cfg 的初值。
+    when ucfg > 0:
+        orch_cfg_set_limits(cfg, 0, ucfg)
     # 没挂载构建器时把 0 交给缝：pb_fill 认得「uctx 不是构建器」就等于不动链（缝的两端
     # 都不许因为「还没接」而改变已有行为），所以这里不判 hv.prompt —— 少一个分支就少一处
     # 「接了但没生效」查不出来的地方
     orch_cfg_set_fill(cfg, pb_fill, hv.prompt)
+    # 进度帧：把编排层的计数接到页面栈上。这条线此前**生产侧零调用** ——
+    # agent_progress 与 ui_stream_new 写好了、门禁也有，但没有任何一处真的叫它们，
+    # 于是客户端在整个任务期间看不到「跑到第几轮、写了几次」。
+    # 游标按轮建、按轮收：节流的价值在轮内（一次任务常跑十几轮），跨轮重置反而正确 ——
+    # 新一轮的第一次进度本来就该发出去，不该被上一轮的时间窗挡住。
+    let prog: Ptr = 0 as Ptr
+    let pstream: Ptr = ui_stream_new(s, UI_STREAM_DEFAULT_INTERVAL_MS)
+    when pstream != 0 as Ptr:
+        prog = host_progress_uctx(h, pstream)
+        when prog != 0 as Ptr:
+            orch_set_progress(cfg, host_progress_push, prog)
     let st: I32 = orch_run(cfg)
     let turns: I32 = orch_turns(cfg)
     let calls: I32 = orch_calls(cfg)
@@ -465,6 +578,22 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when st < 0:
         host_set_reason(h, orch_err_msg(cfg))
     orch_cfg_free(cfg)
+    # 进度页按轮铸、按轮还。**先摘页、再还游标**：这个顺序不能反 —— 还了游标
+    # 再去问它自己那一格，读的是一块已归还的堆。
+    # 这一步是补上的：早先只还游标不摘页，跑一轮就在链上留一页无人认领的进度页，
+    # 栈深 UI_PAGE_STACK_MAX=16 被它们占着，真对话页反倒被 ui_page_trim 挤下去。
+    # 取页走 page 字段而不走 ui_stream_page：后者对 closed 页回 0，
+    # 而本轮被取消、页被 trim 挤下去正是最该回收的两种情形，漏掉就是泄漏。
+    when pstream != 0 as Ptr:
+        let psv: UiStream = *(pstream as *UiStream)
+        let psp: Ptr = psv.page
+        when psp != 0 as Ptr:
+            psv.page = 0 as Ptr
+            *(pstream as *UiStream) = psv
+            ui_page_drop(psp)
+        ui_stream_free(pstream)
+    when prog != 0 as Ptr:
+        ptr_free(prog)
     session_note_turn(s, (*(budget as *LoopBudget)).tokens_used)
     tool_ctx_free(ctx)
     tool_budget_free(budget)
@@ -509,6 +638,17 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     # 每一条 tool 结果）。跳过落盘就等于内存里一本书、盘上另一本，下一轮读内存那本、
     # 重启后读盘上那本，两本会讲出两个故事。轮次的错误码照样回给客户端 —— 那才是它
     # 该据此行动的事实；存不下是这件事之外的第二件事，不拿它顶掉前者。
+    # 轮末把结果推回界面，**但只在客户端要了界面时才推**。
+    # 这两件事必须分开：会话推进是主线（有没有界面都得跑完），下发界面是对
+    # 一个明确请求的应答（session/prompt 带 ui=1）。不设这道闸，任何一次后台
+    # prompt 都会往全局页栈里塞一页 —— 页栈是共享资源，被塞满时挤掉的是真正
+    # 在等用户答复的那一页。
+    # 构页失败就不下发：发半截树比不发更糟（客户端会整棵替换掉自己那棵）。
+    let uw: Ptr = host_param_text(req, "ui" as Ptr)
+    when uw != 0 as Ptr && hub_strcmp(uw, "1" as Ptr) == 0:
+        let cpg: Ptr = ui_chat_sync(s)
+        when cpg != 0 as Ptr:
+            host_show(h, cpg)
     let sv: I32 = sess_save(s, hv.store, 0 as U8)
     when st < 0:
         return st
@@ -590,6 +730,9 @@ fn m_ui_event(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when s == 0:
         return HOST_ERR_NOTFOUND
     let rc: I32 = ui_page_event(s, page, node, evt, val)
+    # 点击即刷新：事件已落账，把这一页的新树推回去
+    # （非 click/submit、或本会话还没有对话页时什么都不做，见 host_ui_event_refresh）
+    host_ui_event_refresh(h, s, evt, rc)
     let r: U64 = host_map(o)
     host_put_text(o, r, "session_id" as Ptr, sess)
     host_put_int(o, r, "code" as Ptr, rc as I64)
@@ -765,17 +908,232 @@ fn host_show(h: Ptr, p: Ptr) -> I32:
     when ui_page_is(p) == 0:
         return HOST_ERR_ARG
     let hv: AgentHost = *(h as *AgentHost)
+    # 选出口：先按「这一页属于哪份会话」在通道表里找。
+    # 命中就用这条会话自己的出口；未命中一律回落宿主单槽 ——
+    # 回落是默认，不是例外：会话还会从 host_mount 直接挂上来（不走 session/new），
+    # 那种情况下表里没有它，但下发本来一直走单槽并且走得通。
+    # 早先这里写成「表非空而未命中就回 -110」，等于让「表里有别的会话」变成
+    # 「这份会话从此发不出去」—— 一次能力增强反而收窄了默认路径（实测 t30 一组红 13 项）。
+    let ch: Ptr = host_chan_for(h, ui_page_session(p))
+    when ch != 0 as Ptr:
+        return host_show_via(p, (*(ch as *HostChan)).pump, (*(ch as *HostChan)).pump_uctx)
+    # 取值一律走指针解引用，不走视图副本（hv.pump_fn）：bscc 对这两种取法的
+    # 函数指针类型推断不一致 —— 副本上取出来是 fn（实测 E1002，改回副本写法立刻复现），
+    # 解引用上取出来才与形参对得上。全仓按严的一侧写（与 gui_widget.bs:485
+    # 「不写 0 as fn(...)」同一类教训）。
+    return host_show_via(p, (*(h as *AgentHost)).pump_fn, (*(h as *AgentHost)).pump_uctx)
+
+# 真正泵一帧。抽出这一段的理由不是复用，是**判点位置**：不管出口从哪来，
+# 「没 pump 就不装帧」「泵不进一帧就回 -109」这两条必须只有一处实现，
+# 否则路由分支和回落分支迟早会有一条漏判。
+fn host_show_via(p: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Ptr) -> I32:
     # 先判通道再装配：没有 pump 就调用等于把 0 当函数指针用，而「没通道」本来就该如实回一个码
-    when hv.pump_fn == 0:
+    when pump == 0:
         return HOST_ERR_NOUI
     let line: Ptr = host_show_frame(p)
     when line == 0:
         return HOST_ERR_NOMEM
-    let sent: I32 = hv.pump_fn(hv.pump_uctx, line)
+    let sent: I32 = pump(pump_uctx, line)
     tool_heap_free(line)
     when sent == 0:
         return HOST_ERR_NOUI
     return 0
+
+# ----------------------------------------------------------------
+# 九·四、通道表：按会话选出口
+# ----------------------------------------------------------------
+
+# 按会话指针找通道（下发时手上只有页，页上有会话）。
+fn host_chan_for(h: Ptr, sess: Ptr) -> Ptr:
+    when host_is_host(h) == 0:
+        return 0 as Ptr
+    return host_chan_for_id(h, session_id(sess))
+
+fn host_chan_for_id(h: Ptr, sid: Ptr) -> Ptr:
+    when host_is_host(h) == 0:
+        return 0 as Ptr
+    when sid == 0 as Ptr:
+        return 0 as Ptr
+    let cur: Ptr = (*(h as *AgentHost)).channels
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let v: HostChan = *(cur as *HostChan)
+        when v.sess != 0 as Ptr && hub_strcmp(v.sess, sid) == 0:
+            return cur
+        cur = v.next
+    return 0 as Ptr
+
+# 挂一条通道。同一份会话重复挂 = 换出口（客户端重连），不新增一行 —— 否则重连十次
+# 就留十条指向同一会话的死通道，下发时先命中的那条可能是早断掉的那个。
+fn host_chan_bind(h: Ptr, sess_id: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    when sess_id == 0 as Ptr || hub_strlen(sess_id) == 0:
+        return HOST_ERR_ARG
+    when pump == 0:
+        return HOST_ERR_ARG
+    let cur: Ptr = (*(h as *AgentHost)).channels
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let v: HostChan = *(cur as *HostChan)
+        when v.sess != 0 as Ptr && hub_strcmp(v.sess, sess_id) == 0:
+            v.pump = pump
+            v.pump_uctx = pump_uctx
+            *(cur as *HostChan) = v
+            return 0
+        cur = v.next
+    let p: Ptr = tool_heap_zero(HOST_CHAN_SIZE)
+    when p == 0 as Ptr:
+        return HOST_ERR_NOMEM
+    let dup: Ptr = tool_heap_dup_text(sess_id)
+    when dup == 0 as Ptr:
+        tool_heap_free(p)
+        return HOST_ERR_NOMEM
+    let nv: HostChan
+    nv.header = hub_header_create(HUB_HOST_CHANNEL, HOST_CHAN_SIZE as U32)
+    nv.sess = dup
+    nv.pump = pump
+    nv.pump_uctx = pump_uctx
+    nv.next = (*(h as *AgentHost)).channels
+    *(p as *HostChan) = nv
+    let hv: AgentHost = *(h as *AgentHost)
+    hv.channels = p
+    *(h as *AgentHost) = hv
+    return 0
+
+# 摘一条通道并释放。摘净之后 channels 归 0，host_show 自动回到单槽回落 ——
+# 「关掉多通道」不需要单独的开关，把表清空就是关掉。
+fn host_chan_unbind(h: Ptr, sess_id: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    when sess_id == 0 as Ptr:
+        return HOST_ERR_ARG
+    let prev: Ptr = 0 as Ptr
+    let cur: Ptr = (*(h as *AgentHost)).channels
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let v: HostChan = *(cur as *HostChan)
+        when v.sess != 0 as Ptr && hub_strcmp(v.sess, sess_id) == 0:
+            break
+        prev = cur
+        cur = v.next
+    when cur == 0 as Ptr:
+        return HOST_ERR_NOTFOUND
+    let v2: HostChan = *(cur as *HostChan)
+    when prev == 0 as Ptr:
+        let hv: AgentHost = *(h as *AgentHost)
+        hv.channels = v2.next
+        *(h as *AgentHost) = hv
+    else:
+        let pv: HostChan = *(prev as *HostChan)
+        pv.next = v2.next
+        *(prev as *HostChan) = pv
+    tool_heap_free(v2.sess)
+    # 与 host_free 同一手法：释放前清类型标记，旧指针不会被认成真通道
+    *(ptr_add(cur, 0) as *U16) = 0 as U16
+    tool_heap_free(cur)
+    return 0
+
+fn host_chan_free_all(h: Ptr):
+    when host_is_host(h) == 0:
+        return
+    let cur: Ptr = (*(h as *AgentHost)).channels
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let nxt: Ptr = (*(cur as *HostChan)).next
+        tool_heap_free((*(cur as *HostChan)).sess)
+        *(ptr_add(cur, 0) as *U16) = 0 as U16
+        tool_heap_free(cur)
+        cur = nxt
+    let hv: AgentHost = *(h as *AgentHost)
+    hv.channels = 0 as Ptr
+    *(h as *AgentHost) = hv
+    return
+
+# ----------------------------------------------------------------
+# 九·三、点击即刷新：事件落账之后，把这一页的新树推回去
+#
+# 缺口原状：`m_ui_event` 只把 `ui_page_event` 的返回码写进 result 就结束。
+# 而 `ui/event` 是**通知**，那一行 result 会被 `host_serve_line` 丢弃 ——
+# 于是客户端点完按钮，画面上什么都不会变，双向往返只剩「客户端说、服务端记」的半边。
+#
+# 三条判断：
+#
+# 1) **只对已有的对话页刷新，绝不铸新页**。页栈是 16 上限的共享资源（UI_PAGE_STACK_MAX），
+#    会话推进才是主线；凭空铸一页会把正在等用户答复的那页挤掉。没有页就什么都不做。
+# 2) **只对 click / submit 刷新**。input / change 是「正在打字」的中间态：这时候重下发整棵树，
+#    下发的 `chat.in` 里 v 是空串，用户刚敲的字会被自己的一次按键清掉。
+# 3) **刷新失败不改事件的裁决**。事件该落的账已经进了会话与 msg_log；
+#    推不出去只是「这一帧没送到」，不能因此让调用方以为这次点击被拒。
+# ----------------------------------------------------------------
+
+# 进度帧钩子的承载：要把 h 与 ui_stream 一起带进回调，而钩子只收一个 uctx。
+# 为什么不用 AgentHost 上的格子：224 字节已经一格不剩（channels 刚收编的是最后两格），
+# 而这两个指针的寿命恰好只覆盖一次 orch_run —— 借来的载体比长在宿主上更准。
+# 布局就是两个 Ptr：@0 = h，@8 = ui_stream。
+fn host_progress_uctx(h: Ptr, stream: Ptr) -> Ptr:
+    let p: Ptr = ptr_calloc(1 as U64, 16 as U64)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    *(ptr_add(p, 0) as *Ptr) = h
+    *(ptr_add(p, 8) as *Ptr) = stream
+    return p
+
+# 每轮末尾被编排层叫一次：把计数变成一帧、推给这份会话的出口。
+# 三条判断：
+# 1) **发不发由 agent_progress 判**，本函数不重复判：节流窗口、"那句话没变"、
+#    取消位三种情形它各有专属返回码（1/2/3），这里只认 rc==0 这一种「真发了一帧」。
+# 2) **树文本由调用方还**：agent_progress 在 out 里回的是 ui_page_tree 的 Tier-2 副本，
+#    而 host_show 自己会从页上取同一份树。这里不还，交给 orch_loop 那一侧还。
+#    早先这里自建 unit、自己把那棵树 free 掉，于是 orch_loop 里那段
+#    『取 out 再 hub_heap_free』读到恒为 0 —— 一段看着像保险、实则一次都没执行过的死代码。
+# 3) **推不出去不算错**：进度是加分项，与「事件该落的账必须落」不同；
+#    返回值原样交给编排层，它不看，也不该看。
+fn host_progress_push(uctx: Ptr, cfg: Ptr, out: Ptr) -> I32:
+    when uctx == 0 as Ptr || out == 0 as Ptr:
+        return UI_ERR_STREAM
+    let h: Ptr = *(ptr_add(uctx, 0) as *Ptr)
+    let stream: Ptr = *(ptr_add(uctx, 8) as *Ptr)
+    when host_is_host(h) == 0 || stream == 0 as Ptr:
+        return UI_ERR_STREAM
+    # 直接写调用方给的 out，不再自建 8 字节单元。
+    # 约定：out 单元归调用方（orch_loop 每次 ptr_calloc 一个再 ptr_free），
+    # out 里那棵树也归调用方释放 —— 谁配的谁收。两处各写一半的话，
+    # 必然有一处永远不生效，而它看起来完全正常。
+    # agent_progress 在入口就把 out 清成 0，所以失败路径不会留下半截指针，
+    # 这里也就不用再补一次清理。
+    let rc: I32 = agent_progress(stream, cfg, out)
+    when rc != UI_ERR_OK:
+        return rc
+    let page: Ptr = ui_stream_page(stream)
+    when page == 0 as Ptr:
+        return UI_ERR_FRAME
+    return host_show(h, page)
+
+fn host_ui_event_refresh(h: Ptr, s: Ptr, evt: Ptr, rc: I32) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    when s == 0 as Ptr:
+        return HOST_ERR_ARG
+    # 事件本身被丢（-261/-262/-263）就没有「刷新」可言：那一页并不认为这次点击成立
+    when rc != UI_ERR_OK:
+        return rc
+    when evt == 0 as Ptr:
+        return HOST_ERR_ARG
+    # 只有「用户按下了什么」才刷新；边打字边重画会把输入框里的字清空
+    when hub_strcmp(evt, "click" as Ptr) != 0 && hub_strcmp(evt, "submit" as Ptr) != 0:
+        return HOST_ERR_ARG
+    # 没有对话页 = 这轮没人要求下发界面，不铸页
+    when ui_chat_page_for(s) == 0 as Ptr:
+        return HOST_ERR_NOUI
+    let pg: Ptr = ui_chat_sync(s)
+    when pg == 0 as Ptr:
+        return HOST_ERR_NOMEM
+    return host_show(h, pg)
 
 # 计数器走视图读-改-写，不写死字节偏移：偏移和视图一旦不同步，遥测数出来是错的但不会崩，
 # 那种错最难查。字段名就在 AgentHost 里，编译器能替我对。
@@ -1256,6 +1614,8 @@ fn host_free(h: Ptr):
         let nxt: Ptr = (*(v.sessions as *Session)).next
         session_free(v.sessions)
         v.sessions = nxt
+    # 通道表随宿主释放：每个节点里那份 sess 文本是 Tier-2 副本，得还
+    host_chan_free_all(h)
     tool_heap_free(v.store)
     tool_heap_free(v.account)
     tool_heap_free(v.ws_root)

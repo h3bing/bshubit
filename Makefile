@@ -195,10 +195,17 @@ $(eval $(call BS_PROG_RULE,bin/bslsp,L6-app/compiler/bs_lsp.bs))
 $(eval $(call BS_PROG_RULE,bin/bsagent,L6-app/agent/bs_agent.bs))
 $(eval $(call BS_PROG_RULE,bin/bsclientgui,L6-app/gui/bs_client.bs))
 $(eval $(call BS_PROG_RULE,bin/bsagentgui,L6-app/gui/bsagent_client.bs))
+# bsclient：统一客户端交付件（2026-12-01）——一个二进制两种落点：
+#   缺省无头：按 --pages 目录加载 A2UI 帧 JSON（login/sessions/models/memory/chat），
+#             控件全部由 JSON 生成，逐页 apply→layout→paint→PNG；客户端不含业务布局代码。
+#   --window/--agent：gui_app 开真窗口，事件走 ui/event 回传 bsagent，下行 ui/show 换树。
+# 旧的 bsclientgui（bs_client.bs，stdin 帧渲染）与 bsagentgui（bsagent_client.bs，ACP 真窗口）
+# 职责在此合并；旧入口保留不动（既有门禁仍指向它们）。
+$(eval $(call BS_PROG_RULE,bin/bsclient,L6-app/gui/bsclient.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
-bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui
-	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui / bsagentgui"
+bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient
+	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
 bshost: bin/bshost
@@ -206,6 +213,7 @@ bslsp:  bin/bslsp
 bsagent: bin/bsagent
 bsclientgui: bin/bsclientgui
 bsagentgui: bin/bsagentgui
+bsclient: bin/bsclient
 
 # ---- 示例件（**不**进 bootstrap）：它们不是交付物，只是「怎么用」的活样本 ----
 # gui_demo_tabs：主窗口 tab 条 + 四页十二件控件，直出 PNG 到 out/gui_demo/。

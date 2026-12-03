@@ -1,0 +1,1619 @@
+# ================================================================
+# @title: bsclient — 统一客户端入口（JSON 页面驱动 + ACP 会话）
+# @layer: L6-app/gui
+# @category: gui
+# @description: 把此前拆成两个入口的客户端能力合成一个交付件：
+#   ① `--pages <目录>` 按固定次序加载 login/sessions/models/memory/chat 五个
+#      A2UI 帧 JSON（一行一帧），控件全部由这份 JSON 生成 —— 客户端不含业务布局代码；
+#   ② 无头落点（缺省）：装配 字体/图集/主题/三张表 后逐页 apply→layout→paint→PNG；
+#   ③ 真窗口落点（--window 或 --agent）：`gui_app` 组装层开窗，控件事件按
+#      `ui/event` 回传 bsagent，下行 `ui/show` 换树 —— 与业务代码零耦合。
+#      请求/响应/通知一律 `rpc_out_*` 装配、按 id 对号；反向审批另发
+#      `session/permission`；agent 的凭据走环境（BSAGENT_*），其余参数走 argv。
+# @related: L6-app/gui/bs_client.bs, L6-app/gui/bsagent_client.bs, L6-app/gui/gui_app.bs,
+#           L6-app/gui/gui_window.bs, L6-app/gui/ui_event.bs, L6-app/gui/agent_channel.bs,
+#           L6-app/agent/rpc_frame.bs, L6-app/agent/agent_host.bs
+# @ai_keywords: bsclient, 客户端, a2ui, json, 页面, 热加载, 无头, png, acp, jsonrpc, 合并, 审批
+# @usage: bin/bsclient --pages L6-app/gui/pages --out out/bsclient
+#         bin/bsclient --pages L6-app/gui/pages --window --agent ./bin/bsagent
+#         bin/bsclient --pages L6-app/gui/pages --agent ./bin/bsagent --session s1 --perm deny
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L1-base/hub_header.bs"
+import "L2-structure/hub_path.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L4-domain/gui/gui_frame.bs"
+import "L4-domain/gui/gui_layout.bs"
+import "L4-domain/gui/gui_theme.bs"
+import "L4-domain/gui/gui_surface.bs"
+import "L4-domain/gui/gui_icon.bs"
+import "L4-domain/gui/gui_interact.bs"
+import "L4-domain/codec/image/png.bs"
+import "L6-app/agent/rpc_frame.bs"
+import "L6-app/gui/gui_window.bs"
+import "L6-app/gui/gui_app.bs"
+import "L6-app/gui/agent_channel.bs"
+# ----------------------------------------------------------------
+# 一、常量与进程级状态
+# ----------------------------------------------------------------
+const BC_PAGE_N: I32 = 5
+const BC_FT_PX: I32 = 16
+const BC_FONT_W: U32 = 512
+const BC_FONT_H: U32 = 512
+const BC_THEME_DEF: Ptr = "resource/themes/webadmin.json" as Ptr
+const BC_TTF_DEF: Ptr = "resource/LXGWWenKai-Regular.ttf" as Ptr
+const BC_ICONS_DEF: Ptr = "resource/icons.json" as Ptr
+const BC_OUT_DEF: Ptr = "out/bsclient" as Ptr
+let BC_DIR: Ptr = "L6-app/gui/pages" as Ptr
+let BC_OUT: Ptr = 0 as Ptr
+let BC_TTF: Ptr = 0 as Ptr
+let BC_ICONS: Ptr = 0 as Ptr
+let BC_THEME_FILE: Ptr = 0 as Ptr
+let BC_W: I32 = 960
+let BC_H: I32 = 680
+let BC_WINDOW: I32 = 0
+let BC_AGENT: Ptr = 0 as Ptr
+let BC_TTFBOX: Ptr = 0 as Ptr
+let BC_REND: Ptr = 0 as Ptr
+let BC_FONT: Ptr = 0 as Ptr
+let BC_BAKER: Ptr = 0 as Ptr
+let BC_STORE: Ptr = 0 as Ptr
+let BC_THEME: Ptr = 0 as Ptr
+let BC_FSTY: Ptr = 0 as Ptr
+let BC_PG: Ptr = 0 as Ptr
+let BC_PG_N: I32 = 0
+let BC_CUR: I32 = 0
+let BC_CH: Ptr = 0 as Ptr
+let BC_SID: Ptr = 0 as Ptr
+let BC_INITED: I32 = 0
+let BC_READY: I32 = 0
+let BC_REQID: I32 = 1
+let BC_WATCH: I32 = 0
+let BC_POLL_MS: I32 = 200
+let BC_FP: I64 = 0
+let BC_PASSES: I32 = 0
+# 用户体系：--user <uid> 指定当前用户，数据根目录为 user/<uid>/。
+# uid 会被拼进路径，放行双点或斜杠就是路径穿越，故入口处校验一次。
+let BC_USER: Ptr = 0 as Ptr
+let BC_USER_DIR: Ptr = 0 as Ptr
+# 填充后的帧文本会整份重编码，肉眼看不到字段值；--dump 把每页帧首若干字节打到
+# stderr，用来核对「填进去的确实是这个用户的数据」而不只是「md5 变了」。
+let BC_DUMP: I32 = 0
+# ACP 侧状态：请求 id 要能对上号（不能靠「第一帧方法less就是 initialize」那种次序假设，
+# 一条晚到的错误响应就会把 init 状态踹歪）；下行 ui/show 的 page 回显也留一格。
+let BC_ID_INIT: I32 = 0
+let BC_ID_NEW: I32 = 0
+let BC_WAIT_INIT: I32 = 0
+let BC_TRIES: I32 = 0
+let BC_RETRY_AT: I64 = 0
+let BC_SESS_NAME: Ptr = 0 as Ptr
+# agent 侧配置（与 bsagent 的 CLI/env 同名；空 = 不传）
+let BC_AG_KEY: Ptr = 0 as Ptr
+let BC_AG_MODEL: Ptr = 0 as Ptr
+let BC_AG_ENDPOINT: Ptr = 0 as Ptr
+let BC_AG_AUTH: Ptr = 0 as Ptr
+let BC_AG_STORE: Ptr = 0 as Ptr
+let BC_AG_ACCOUNT: Ptr = 0 as Ptr
+let BC_AG_WS: Ptr = 0 as Ptr
+let BC_AG_TURNS: Ptr = 0 as Ptr
+let BC_AG_COMPILES: Ptr = 0 as Ptr
+let BC_AG_TOOLS: Ptr = 0 as Ptr
+let BC_AG_TOKENS: Ptr = 0 as Ptr
+let BC_AG_WALL: Ptr = 0 as Ptr
+# 当前树的页标识：服务端下发什么就回什么（不是本地文件名的翻译）。
+let BC_PAGE: Ptr = 0 as Ptr
+# 审批默认答复（allow|deny）；客户端没有人机弹窗时也要给出一个明确决定。
+let BC_PERM_DEC: Ptr = "allow" as Ptr
+const BC_AGENT_DEF: Ptr = "./bin/bsagent" as Ptr
+const BC_SESS_DEF: Ptr = "s1" as Ptr
+fn bc_errln(msg: Ptr) -> Void:
+    hub_fprintf(hub_stderr(), "bsclient: %s\n" as Ptr, msg)
+    return
+# ----------------------------------------------------------------
+# 二、页面加载：控件唯一的来源是这份 JSON
+# ----------------------------------------------------------------
+fn bc_page_name(i: I32) -> Ptr:
+    when i == 0:
+        return "login" as Ptr
+    when i == 1:
+        return "sessions" as Ptr
+    when i == 2:
+        return "models" as Ptr
+    when i == 3:
+        return "memory" as Ptr
+    when i == 4:
+        return "chat" as Ptr
+    return "?" as Ptr
+fn bc_trim_tail(s: Ptr) -> Ptr:
+    when s == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(s)
+    loop:
+        when n <= 0:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, n - 1)) as I32
+        when c == 10 || c == 13 || c == 32 || c == 9:
+            ptr_write_u8(ptr_add(s, n - 1), 0)
+            n = n - 1
+        else:
+            break
+    return s
+# uid 校验：只接受字母、数字、下划线、短横线，长度 1..32。
+# 这一道不是格式洁癖：uid 会被拼进 user/<uid>/ 这样的路径，放行双点或斜杠，
+# 一条 --user ../.. 就能把读写口引到仓外。
+fn bc_user_valid(uid: Ptr) -> I32:
+    when uid == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(uid)
+    when n <= 0 || n > 32:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(uid, i)) as I32
+        let ok: I32 = 0
+        when c >= 48 && c <= 57:
+            ok = 1
+        when c >= 65 && c <= 90:
+            ok = 1
+        when c >= 97 && c <= 122:
+            ok = 1
+        when c == 95 || c == 45:
+            ok = 1
+        when ok == 0:
+            return 0
+        i = i + 1
+    return 1
+# 用户目录准备：建 user/<uid>/ 与 sessions、memory、projects 三个子目录。
+# hub_path_mkdirs 是 mkdir -p 语义且幂等（末段已存在不算失败），重复跑不出声。
+# 只建骨架不写默认档案：profile.json 缺席由读取侧按内存默认值兜底，
+# 免得在一处拼一长串带引号的 JSON，拼错一条整份档案就成坏值。
+fn bc_user_prepare(uid: Ptr) -> I32:
+    when uid == 0 as Ptr:
+        return -1
+    let base: Ptr = hub_format("user/%s" as Ptr, uid) as Ptr
+    when base == 0 as Ptr:
+        return -1
+    BC_USER_DIR = base
+    when hub_path_mkdirs(base, 511 as U32) != 0:
+        return -1
+    let s1: Ptr = hub_format("%s/sessions" as Ptr, base) as Ptr
+    when s1 != 0 as Ptr:
+        hub_path_mkdirs(s1, 511 as U32)
+    let s2: Ptr = hub_format("%s/memory" as Ptr, base) as Ptr
+    when s2 != 0 as Ptr:
+        hub_path_mkdirs(s2, 511 as U32)
+    let s3: Ptr = hub_format("%s/projects" as Ptr, base) as Ptr
+    when s3 != 0 as Ptr:
+        hub_path_mkdirs(s3, 511 as U32)
+    return 0
+# ----------------------------------------------------------------
+# 用户数据 → 页面填充
+# ----------------------------------------------------------------
+# 页面帧就是 JSON（解帧等同于 json 解码），所以填充不需要第二套模板机制：
+# 解码成 IR 树 → 按控件 id 找到那一格 → 改它的 v → 编码回文本。
+# 控件身份由 i 值决定（不是键名），故先找带 i 等于 ident 的那张 map 再改它的 v。
+let BC_UP_ACCT: Ptr = 0 as Ptr
+let BC_UP_NAME: Ptr = 0 as Ptr
+let BC_UP_MODEL: Ptr = 0 as Ptr
+let BC_UP_EP: Ptr = 0 as Ptr
+let BC_UP_TEMP: I64 = 30
+let BC_UP_STREAM: I64 = 1
+# 档案是否真的读到过。默认值只是「屏幕上先有个数」，不是「用户配置成这样」，
+# 两者绝不能混着往 agent 发：没读档案就把 30 当温度送过去，等于凭空改了人家的推理参数，
+# 而且这种改动在界面上看不出任何异常。
+let BC_UP_READY: I32 = 0
+let BC_UP_REM: I64 = 0
+# 找 i 值等于 ident 的那张 map，返回其句柄；找不到回 0。
+# MAP 的子代是 PAIR（键、值），PAIR 也要往下走，否则永远只在顶层比对。
+fn bc_ir_find_w(a: Ptr, h: U64, ident: Ptr) -> U64:
+    when a == 0 || h == 0 as U64:
+        return 0 as U64
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        let ih: U64 = ir_map_find(a, h, "i" as Ptr)
+        when ih != 0 as U64 && ir_kind(a, ih) == IR_KIND_TEXT:
+            when hub_str_eq(ir_text_of(a, ih), ident) == true:
+                return h
+    when k == IR_KIND_MAP || k == IR_KIND_SEQ || k == IR_KIND_DOC || k == IR_KIND_PAIR:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let c: U64 = ir_child_at(a, h, i)
+            let r: U64 = bc_ir_find_w(a, c, ident)
+            when r != 0 as U64:
+                return r
+            i = i + 1
+    return 0 as U64
+# 改文本：控件不存在就静默跳过（页面版本不同不该让填充整体失败）。
+fn bc_set_txt(a: Ptr, root: U64, ident: Ptr, v: Ptr) -> Void:
+    when a == 0 || v == 0 as Ptr:
+        return
+    let w: U64 = bc_ir_find_w(a, root, ident)
+    when w == 0 as U64:
+        return
+    let vh: U64 = ir_map_find(a, w, "v" as Ptr)
+    when vh == 0 as U64:
+        return
+    ir_set_text(a, vh, v)
+    return
+# 改整数：slider、switch、select、checkbox 的状态只在整数形态下被控件读到，
+# 写成字符串会静默停在默认值（本轮修过的那个坑）。
+fn bc_set_num(a: Ptr, root: U64, ident: Ptr, v: I64) -> Void:
+    when a == 0:
+        return
+    let w: U64 = bc_ir_find_w(a, root, ident)
+    when w == 0 as U64:
+        return
+    let vh: U64 = ir_map_find(a, w, "v" as Ptr)
+    when vh == 0 as U64:
+        return
+    ir_set_int(a, vh, v)
+    return
+# HubSlice 是一段不带结尾零的字节，转成字符串要多拷一格留给结尾零。
+fn bc_slice_str(s: HubSlice) -> Ptr:
+    let n: I32 = slice_len(s)
+    when n <= 0:
+        return 0 as Ptr
+    let out: Ptr = ptr_calloc((n + 1) as U64, 1 as U64)
+    when out == 0 as Ptr:
+        return 0 as Ptr
+    ptr_memcpy(out, s.data, n as U64)
+    return out
+fn bc_read_json(path: Ptr) -> Ptr:
+    when path == 0 as Ptr:
+        return 0 as Ptr
+    let raw: Ptr = hub_readfile(path) as Ptr
+    when raw == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(raw)
+    when n <= 0:
+        return 0 as Ptr
+    return json_decode(raw, n)
+# 从数组中取第 i 项的指定字段。
+fn bc_arr_field(a: Ptr, root: U64, arr: Ptr, i: I32, field: Ptr) -> Ptr:
+    let ah: U64 = ir_map_find(a, root, arr)
+    when ah == 0 as U64:
+        return 0 as Ptr
+    when i < 0 || i >= ir_child_count(a, ah) as I32:
+        return 0 as Ptr
+    let it: U64 = ir_child_at(a, ah, i)
+    when ir_kind(a, it) != IR_KIND_MAP:
+        return 0 as Ptr
+    let fh: U64 = ir_map_find(a, it, field)
+    when fh == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, fh) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, fh)
+# 读档案：缺哪格就用内存默认值，不因为档案不全而整页空白。
+fn bc_user_profile() -> Void:
+    BC_UP_ACCT = BC_USER
+    BC_UP_NAME = BC_USER
+    let pth: Ptr = hub_format("%s/profile.json" as Ptr, BC_USER_DIR) as Ptr
+    let m: Ptr = bc_read_json(pth)
+    when m == 0 as Ptr:
+        return
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when a == 0 || ir_kind(a, root) != IR_KIND_MAP:
+        ir_model_free(m)
+        return
+    let th: U64 = ir_map_find(a, root, "account" as Ptr)
+    when th != 0 as U64 && ir_kind(a, th) == IR_KIND_TEXT:
+        BC_UP_ACCT = ir_text_of(a, th)
+    let dh: U64 = ir_map_find(a, root, "display_name" as Ptr)
+    when dh != 0 as U64 && ir_kind(a, dh) == IR_KIND_TEXT:
+        BC_UP_NAME = ir_text_of(a, dh)
+    let mh: U64 = ir_map_find(a, root, "model" as Ptr)
+    when mh != 0 as U64 && ir_kind(a, mh) == IR_KIND_MAP:
+        let nh: U64 = ir_map_find(a, mh, "name" as Ptr)
+        when nh != 0 as U64 && ir_kind(a, nh) == IR_KIND_TEXT:
+            BC_UP_MODEL = ir_text_of(a, nh)
+        let eh: U64 = ir_map_find(a, mh, "endpoint" as Ptr)
+        when eh != 0 as U64 && ir_kind(a, eh) == IR_KIND_TEXT:
+            BC_UP_EP = ir_text_of(a, eh)
+        let tp: U64 = ir_map_find(a, mh, "temperature" as Ptr)
+        when tp != 0 as U64 && ir_kind(a, tp) == IR_KIND_INT:
+            BC_UP_TEMP = ir_int_of(a, tp)
+        let sh: U64 = ir_map_find(a, mh, "stream" as Ptr)
+        when sh != 0 as U64 && ir_kind(a, sh) == IR_KIND_INT:
+            BC_UP_STREAM = ir_int_of(a, sh)
+    let oh: U64 = ir_map_find(a, root, "options" as Ptr)
+    when oh != 0 as U64 && ir_kind(a, oh) == IR_KIND_MAP:
+        let rh: U64 = ir_map_find(a, oh, "remember_credentials" as Ptr)
+        when rh != 0 as U64 && ir_kind(a, rh) == IR_KIND_INT:
+            BC_UP_REM = ir_int_of(a, rh)
+    # 走到这里才算「读到了档案」。只有一个档案字段都没缺、整份 JSON 也解析成功，
+    # 后面才允许把这些值当作**用户配置**发给 agent；否则发出去的就是内存默认值，
+    # 而那种改动在界面上看不出任何异常 —— 用户会以为自己的温度被保留了。
+    BC_UP_READY = 1
+    ir_model_free(m)
+    return
+fn bc_fill_login(a: Ptr, root: U64) -> Void:
+    bc_set_txt(a, root, "lg.acct" as Ptr, BC_UP_ACCT)
+    when BC_UP_MODEL != 0 as Ptr:
+        bc_set_txt(a, root, "lg.o0" as Ptr, BC_UP_MODEL)
+    when BC_UP_EP != 0 as Ptr:
+        bc_set_txt(a, root, "lg.ep" as Ptr, BC_UP_EP)
+    bc_set_num(a, root, "lg.remember" as Ptr, BC_UP_REM)
+    let st: Ptr = hub_format("用户 %s 已就绪 · 目录 %s" as Ptr, BC_UP_NAME, BC_USER_DIR) as Ptr
+    bc_set_txt(a, root, "lg.st" as Ptr, st)
+    return
+fn bc_fill_sessions(a: Ptr, root: U64) -> Void:
+    let t: Ptr = hub_format("会话 · %s" as Ptr, BC_UP_NAME) as Ptr
+    bc_set_txt(a, root, "ss.title" as Ptr, t)
+    let pth: Ptr = hub_format("%s/sessions/index.json" as Ptr, BC_USER_DIR) as Ptr
+    let m: Ptr = bc_read_json(pth)
+    when m == 0 as Ptr:
+        bc_set_txt(a, root, "ss.r0" as Ptr, "（该用户还没有会话）" as Ptr)
+        return
+    let sa: Ptr = ir_model_arena(m)
+    let sroot: U64 = ir_model_root(m)
+    let i: I32 = 0
+    loop:
+        when i >= 5:
+            break
+        let f: Ptr = bc_arr_field(sa, sroot, "sessions" as Ptr, i, "title" as Ptr)
+        when f == 0 as Ptr:
+            break
+        let id: Ptr = hub_format("ss.r%d" as Ptr, i) as Ptr
+        bc_set_txt(a, root, id, f)
+        i = i + 1
+    when i == 0:
+        bc_set_txt(a, root, "ss.r0" as Ptr, "（该用户还没有会话）" as Ptr)
+    ir_model_free(m)
+    return
+fn bc_fill_models(a: Ptr, root: U64) -> Void:
+    when BC_UP_MODEL != 0 as Ptr:
+        bc_set_txt(a, root, "md.name" as Ptr, BC_UP_MODEL)
+        bc_set_txt(a, root, "md.r0" as Ptr, BC_UP_MODEL)
+    when BC_UP_EP != 0 as Ptr:
+        bc_set_txt(a, root, "md.ep" as Ptr, BC_UP_EP)
+        let e2: Ptr = hub_format("端点 %s" as Ptr, BC_UP_EP) as Ptr
+        bc_set_txt(a, root, "md.r1" as Ptr, e2)
+    bc_set_num(a, root, "md.temp" as Ptr, BC_UP_TEMP)
+    bc_set_num(a, root, "md.stream" as Ptr, BC_UP_STREAM)
+    let t2: Ptr = hub_format("温度 %d · 流式 %d" as Ptr, BC_UP_TEMP as I32, BC_UP_STREAM as I32) as Ptr
+    bc_set_txt(a, root, "md.r2" as Ptr, t2)
+    return
+fn bc_fill_memory(a: Ptr, root: U64) -> Void:
+    let t: Ptr = hub_format("记忆 · %s" as Ptr, BC_UP_NAME) as Ptr
+    bc_set_txt(a, root, "mm.title" as Ptr, t)
+    let pth: Ptr = hub_format("%s/memory/notes.json" as Ptr, BC_USER_DIR) as Ptr
+    let m: Ptr = bc_read_json(pth)
+    when m == 0 as Ptr:
+        bc_set_txt(a, root, "mm.r0" as Ptr, "（该用户还没有记忆条目）" as Ptr)
+        return
+    let ma: Ptr = ir_model_arena(m)
+    let mroot: U64 = ir_model_root(m)
+    let i: I32 = 0
+    loop:
+        when i >= 6:
+            break
+        let f: Ptr = bc_arr_field(ma, mroot, "notes" as Ptr, i, "text" as Ptr)
+        when f == 0 as Ptr:
+            break
+        let id: Ptr = hub_format("mm.r%d" as Ptr, i) as Ptr
+        bc_set_txt(a, root, id, f)
+        i = i + 1
+    when i == 0:
+        bc_set_txt(a, root, "mm.r0" as Ptr, "（该用户还没有记忆条目）" as Ptr)
+    ir_model_free(m)
+    return
+fn bc_fill_chat(a: Ptr, root: U64) -> Void:
+    let t: Ptr = hub_format("对话 · %s" as Ptr, BC_UP_NAME) as Ptr
+    bc_set_txt(a, root, "ct.title" as Ptr, t)
+    let s2: Ptr = hub_format("会话记录在 %s/sessions" as Ptr, BC_USER_DIR) as Ptr
+    bc_set_txt(a, root, "ct.m0" as Ptr, s2)
+    return
+# 逐页解码 → 改写 → 编码回文本，返回成功改写的页数。
+fn bc_user_fill() -> I32:
+    when BC_USER == 0 as Ptr || BC_USER_DIR == 0 as Ptr:
+        return 0
+    when BC_PG == 0 as Ptr || BC_PG_N <= 0:
+        return 0
+    bc_user_profile()
+    let done: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= BC_PG_N:
+            break
+        let txt: Ptr = ptr_read_ptr(ptr_add(BC_PG, i * 8))
+        when txt != 0 as Ptr:
+            let n: I32 = hub_strlen(txt)
+            let m: Ptr = json_decode(txt, n)
+            when m != 0 as Ptr:
+                let a: Ptr = ir_model_arena(m)
+                let root: U64 = ir_model_root(m)
+                when a != 0 && ir_kind(a, root) == IR_KIND_MAP:
+                    when i == 0:
+                        bc_fill_login(a, root)
+                    else when i == 1:
+                        bc_fill_sessions(a, root)
+                    else when i == 2:
+                        bc_fill_models(a, root)
+                    else when i == 3:
+                        bc_fill_memory(a, root)
+                    else when i == 4:
+                        bc_fill_chat(a, root)
+                    let enc: HubSlice = json_encode(m)
+                    let out: Ptr = bc_slice_str(enc)
+                    when out != 0 as Ptr:
+                        ptr_write_ptr(ptr_add(BC_PG, i * 8), out)
+                        done = done + 1
+                ir_model_free(m)
+        i = i + 1
+    return done
+# 填充后的帧文本会整份重编码，字段值肉眼看不见。--dump 把每页帧的长度与开头
+# 一段字节打出来，用来核对「填进去的确实是这个用户的数据」而不只是「md5 变了」。
+# 只截前 240 字节：一页帧上万字节，全打出来没法看。
+fn bc_user_dump() -> Void:
+    when BC_PG == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= BC_PG_N:
+            break
+        let txt: Ptr = ptr_read_ptr(ptr_add(BC_PG, i * 8))
+        when txt != 0 as Ptr:
+            let n: I32 = hub_strlen(txt)
+            let take: I32 = n
+            when take > 8192:
+                take = 8192
+            let buf: Ptr = ptr_calloc((take + 1) as U64, 1 as U64)
+            when buf != 0 as Ptr:
+                ptr_memcpy(buf, txt, take as U64)
+                hub_fprintf(hub_stderr(), "dump[%s] len=%d %s\n" as Ptr, bc_page_name(i), n, buf)
+                ptr_free(buf)
+        i = i + 1
+    return
+fn bc_load_pages(dir: Ptr) -> I32:
+    when dir == 0:
+        return 0
+    BC_PG = ptr_calloc(BC_PAGE_N as U64, 8 as U64)
+    when BC_PG == 0:
+        return 0
+    let i: I32 = 0
+    let got: I32 = 0
+    loop:
+        when i >= BC_PAGE_N:
+            break
+        let path: Ptr = hub_format("%s/%s.json" as Ptr, dir, bc_page_name(i)) as Ptr
+        let raw: Ptr = hub_readfile(path) as Ptr
+        when raw != 0:
+            let txt: Ptr = bc_trim_tail(raw)
+            when hub_strlen(txt) > 0:
+                ptr_write_ptr(ptr_add(BC_PG, i * 8), txt)
+                got = got + 1
+        i = i + 1
+    BC_PG_N = BC_PAGE_N
+    return got
+fn bc_frame_at(i: I32) -> Ptr:
+    when BC_PG == 0 || i < 0 || i >= BC_PG_N:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add(BC_PG, i * 8))
+# ----------------------------------------------------------------
+# 三、无头落点的装配（与 gui_app 的十二步同源，落点换成 PNG）
+# ----------------------------------------------------------------
+fn bc_assemble() -> I32:
+    when BC_TTF == 0:
+        BC_TTF = BC_TTF_DEF
+    when BC_ICONS == 0:
+        BC_ICONS = BC_ICONS_DEF
+    when BC_THEME_FILE == 0:
+        BC_THEME_FILE = BC_THEME_DEF
+    let t: HubTtf = hub_ttf_load(BC_TTF)
+    when hub_ttf_ok(t) == 0:
+        bc_errln("字体装载失败" as Ptr)
+        return 1
+    BC_TTFBOX = ptr_calloc(1 as U64, sizeof(HubTtf) as U64)
+    when BC_TTFBOX == 0:
+        return 1
+    *(BC_TTFBOX as *HubTtf) = t
+    BC_REND = hub_font_render_create(BC_TTFBOX, BC_FT_PX)
+    when BC_REND == 0:
+        bc_errln("渲染器创建失败" as Ptr)
+        return 2
+    let atlas: HubImage = hub_image_create(BC_FONT_W, BC_FONT_H, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let hf: HubFont = hub_font_create(atlas, BC_FT_PX as U16, (BC_FT_PX + 6) as U16)
+    BC_FONT = ptr_calloc(1 as U64, HUB_FONT_SIZE as U64)
+    when BC_FONT == 0:
+        return 3
+    *(BC_FONT as *HubFont) = hf
+    BC_BAKER = ptr_calloc(1 as U64, HUB_GLYPH_BAKER_SIZE as U64)
+    when BC_BAKER == 0:
+        return 3
+    when hub_font_baker_create(BC_FONT, BC_REND, BC_BAKER) != 0:
+        bc_errln("烘焙器装配失败" as Ptr)
+        return 3
+    BC_STORE = ptr_calloc(1 as U64, sizeof(GuiIconStore) as U64)
+    when BC_STORE == 0:
+        return 4
+    when gui_icon_load(BC_ICONS, BC_STORE) != GUI_ERR_OK:
+        bc_errln("图集装载失败" as Ptr)
+        return 4
+    gui_icon_set_current(BC_STORE)
+    when widget_ops_load() != GUI_ERR_OK:
+        bc_errln("控件表装载失败" as Ptr)
+        return 5
+    when gui_surface_install_draws() != GUI_ERR_OK:
+        bc_errln("绘制表安装失败" as Ptr)
+        return 6
+    when gui_interact_install() != GUI_ERR_OK:
+        bc_errln("交互表安装失败" as Ptr)
+        return 7
+    BC_THEME = ptr_calloc(1 as U64, sizeof(GuiTheme) as U64)
+    when BC_THEME == 0:
+        return 8
+    let raw: Ptr = hub_readfile(BC_THEME_FILE) as Ptr
+    when raw == 0 || hub_strlen(raw) == 0:
+        bc_errln("主题文档读不出" as Ptr)
+        return 8
+    when gui_theme_parse(raw, BC_THEME) != GUI_ERR_OK:
+        bc_errln("主题解析失败" as Ptr)
+        return 8
+    when gui_theme_set_current(BC_THEME) != GUI_ERR_OK:
+        bc_errln("当前主题设置失败" as Ptr)
+        return 8
+    BC_FSTY = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+    when BC_FSTY == 0:
+        return 9
+    when gui_theme_base(BC_THEME, BC_FSTY) != GUI_ERR_OK:
+        bc_errln("主题基线铺开失败" as Ptr)
+        return 9
+    when gui_surface_set_frame(BC_FONT, BC_FSTY) != GUI_ERR_OK:
+        bc_errln("帧字体/样式安装失败" as Ptr)
+        return 10
+    when gui_surface_set_font_source(BC_TTFBOX) != GUI_ERR_OK:
+        bc_errln("字体源注册失败" as Ptr)
+        return 10
+    when gui_surface_set_baker(BC_BAKER) != GUI_ERR_OK:
+        bc_errln("懒烘 baker 注册失败" as Ptr)
+        return 10
+    return 0
+# ----------------------------------------------------------------
+# 四、无头落点：烘字 → 解盒 → 绘制 → PNG（次序是硬约束，见 §294）
+# ----------------------------------------------------------------
+fn bc_bake_tree(bk: Ptr, node: Ptr, bad: Ptr) -> Void:
+    when bk == 0 || node == 0:
+        return
+    let v: Widget = *(node as *Widget)
+    let txt: Ptr = v.text
+    when v.kind == WIDGET_INPUT_LINE || v.kind == WIDGET_INPUT_MULTI:
+        txt = gui_input_src(node)
+    when txt != 0:
+        let brc: I32 = hub_font_bake_text(bk, txt, hub_strlen(txt))
+        when brc != GUI_ERR_OK:
+            ptr_write_i32(bad, ptr_read_i32(bad) + 1)
+    bc_bake_tree(bk, widget_first_child(node), bad)
+    bc_bake_tree(bk, widget_next(node), bad)
+    return
+fn bc_layout(win: Ptr, w: I32, h: I32) -> Ptr:
+    when win == 0 || w <= 0 || h <= 0:
+        return 0 as Ptr
+    let m: Ptr = gui_frame_model()
+    when m == 0:
+        return 0 as Ptr
+    let fr: Ptr = ptr_calloc(1 as U64, sizeof(GuiFrame) as U64)
+    when fr == 0:
+        return 0 as Ptr
+    let fv: GuiFrame = *(fr as *GuiFrame)
+    fv.header = hub_header_create(HUB_GUI_FRAME, sizeof(GuiFrame) as U32)
+    fv.model = m
+    *(fr as *GuiFrame) = fv
+    let cap: I32 = A2UI_NODE_MAX
+    let sp: Ptr = ptr_calloc(cap as U64, LAY_SPEC_SIZE as U64)
+    let n: I32 = 0
+    when sp != 0:
+        n = gui_frame_specs(fr, sp, cap)
+    ptr_free(fr)
+    when n <= 0 || sp == 0:
+        when sp != 0:
+            ptr_free(sp)
+        return 0 as Ptr
+    let cell: Ptr = ptr_calloc(8, 1)
+    when cell == 0:
+        ptr_free(sp)
+        return 0 as Ptr
+    let lrc: I32 = gui_layout_solve(gui_win_root(win), sp, n, w, h, cell)
+    let lay: Ptr = ptr_read_ptr(cell)
+    ptr_free(cell)
+    ptr_free(sp)
+    when lrc != GUI_ERR_OK:
+        return 0 as Ptr
+    return lay
+fn bc_pngsave(path: Ptr, s: Ptr, w: I32, h: I32) -> I32:
+    let img: HubImage = hub_image_create(w as U32, h as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    let ps: HubSlice = img.pixels
+    when ps.data == 0:
+        return -1
+    let ssrc: HubImage = *(gui_surface_pixels(s) as *HubImage)
+    let src: Ptr = ssrc.pixels.data
+    let sstride: I32 = ssrc.row_stride as I32
+    let dstride: I32 = img.row_stride as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        ptr_memcpy(ptr_add(ps.data, y * dstride), ptr_add(src, y * sstride), (w * 4) as U64)
+        y = y + 1
+    let png: HubSlice = png_encode(img)
+    when slice_len(png) <= 0:
+        slice_free(png)
+        return -2
+    let f: Ptr = hub_fopen(path, "wb" as Ptr)
+    when f == 0:
+        slice_free(png)
+        return -3
+    hub_fwrite(png.data, 1 as U64, slice_len(png) as U64, f)
+    hub_fclose(f)
+    slice_free(png)
+    return 0
+fn bc_render(win: Ptr, out: Ptr) -> I32:
+    when gui_win_needs_draw(win) == 0:
+        return 0
+    gui_win_take_draw(win)
+    let bad: Ptr = ptr_calloc(4, 1)
+    when bad == 0:
+        return -1
+    ptr_write_i32(bad, 0)
+    bc_bake_tree(BC_BAKER, gui_win_root(win), bad)
+    let nb: I32 = ptr_read_i32(bad)
+    ptr_free(bad)
+    when nb != 0:
+        hub_fprintf(hub_stderr(), "bsclient: 字形烘焙失败 %d 处\n" as Ptr, nb)
+    let lay: Ptr = bc_layout(win, BC_W, BC_H)
+    when lay == 0:
+        hub_fprintf(hub_stderr(), "bsclient: 布局求解失败, 本帧不画\n" as Ptr)
+        return -1
+    let s: Ptr = gui_surface_create(BC_W, BC_H, 4, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when s == 0:
+        gui_layout_free(lay)
+        return -1
+    let base: GuiStyle = *(BC_FSTY as *GuiStyle)
+    gui_surface_fill(s, hub_color_unpack_rgba(base.bg))
+    let prc: I32 = gui_surface_paint(s, gui_win_root(win))
+    let rc: I32 = -1
+    when prc >= 0:
+        let pg: Ptr = gui_win_page(win)
+        when pg == 0:
+            pg = "?" as Ptr
+        let rev: U32 = gui_win_revision(win)
+        let path: Ptr = hub_format("%s/%s-r%u.png" as Ptr, out, pg, rev) as Ptr
+        rc = bc_pngsave(path, s, BC_W, BC_H)
+    else:
+        hub_fprintf(hub_stderr(), "bsclient: 绘制失败 rc=%d\n" as Ptr, prc)
+    gui_surface_free(s)
+    gui_layout_free(lay)
+    return rc
+fn bc_free_pages() -> Void:
+    when BC_PG == 0:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= BC_PG_N:
+            break
+        let p: Ptr = ptr_read_ptr(ptr_add(BC_PG, i * 8))
+        when p != 0:
+            hub_free(p)
+        i = i + 1
+    ptr_free(BC_PG)
+    BC_PG = 0 as Ptr
+    BC_PG_N = 0
+    return
+# 页面目录指纹：五份 JSON 的（长度×质数 + 字节和）。变了才重载重绘——
+# 与 gui_demo 的热加载同一口径，只是这里的「帧源」是一个目录而不是一个文件。
+fn bc_fingerprint() -> I64:
+    let sum: I64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= BC_PAGE_N:
+            break
+        let path: Ptr = hub_format("%s/%s.json" as Ptr, BC_DIR, bc_page_name(i)) as Ptr
+        let raw: Ptr = hub_readfile(path) as Ptr
+        when raw != 0:
+            let len: I32 = hub_strlen(raw)
+            sum = sum + (len as I64) * 1000003 as I64
+            let k: I32 = 0
+            loop:
+                when k >= len:
+                    break
+                sum = sum + ptr_read_u8(ptr_add(raw, k)) as I64
+                k = k + 1
+            hub_free(raw)
+        i = i + 1
+    return sum
+fn bc_parse_int(s: Ptr) -> I32:
+    when s == 0:
+        return 0
+    let n: I32 = hub_strlen(s)
+    let v: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c < 48 || c > 57:
+            break
+        v = v * 10 + (c - 48)
+        i = i + 1
+    return v
+# 渲染一趟：新建窗口 → 逐页 apply → 出图。热加载每检测到变更就重跑这一趟。
+fn bc_render_pass() -> I32:
+    # 零行计数器是「想排却零行」的判据（正文盒不够高就静默不画）：每趟渲染前复位、
+    # 渲染后报读数，本趟有没有字没落墨当场可见 —— 不靠逐页比 md5 才发现。
+    gui_text_zero_rows_reset()
+    let win: Ptr = gui_win_new()
+    when win == 0:
+        bc_errln("窗口创建失败" as Ptr)
+        return 1
+    let i: I32 = 0
+    let ok: I32 = 0
+    let bad: I32 = 0
+    loop:
+        when i >= BC_PG_N:
+            break
+        let f: Ptr = bc_frame_at(i)
+        when f != 0:
+            let rc: I32 = gui_win_apply(win, f)
+            when rc == GUI_ERR_OK:
+                BC_CUR = i
+                when bc_render(win, BC_OUT) == 0:
+                    ok = ok + 1
+                else:
+                    bad = bad + 1
+            else when rc == A2UI_ERR_REV_STALE:
+                hub_fprintf(hub_stderr(), "bsclient: 页 %d 帧过期, 跳过\n" as Ptr, i)
+            else:
+                hub_fprintf(hub_stderr(), "bsclient: 页 %d 被拒 rc=%d\n" as Ptr, i, rc)
+                bad = bad + 1
+        i = i + 1
+    hub_fprintf(hub_stderr(), "bsclient: 页=%d 渲染=%d 失败=%d 产物=%s\n" as Ptr, BC_PG_N, ok, bad, BC_OUT)
+    hub_fprintf(hub_stderr(), "bsclient: 想排却零行 tall=%d short=%d\n" as Ptr, gui_text_zero_rows_tall(), gui_text_zero_rows_short())
+    hub_fprintf(hub_stdout(), "{\"pages\":%d,\"rendered\":%d,\"failed\":%d}\n" as Ptr, BC_PG_N, ok, bad)
+    return 0
+# 无头落点：先出一趟图；给了 --watch 就盯目录指纹，变了重载重绘（热加载）。
+# 缺省只出一趟就退出——门禁与脚本要的是可收敛的进程，长驻必须显式要。
+fn bc_run_headless() -> I32:
+    hub_path_mkdirs(BC_OUT, 511 as U32)
+    let rc: I32 = bc_render_pass()
+    when BC_WATCH == 0:
+        return rc
+    BC_FP = bc_fingerprint()
+    BC_PASSES = 1
+    hub_fprintf(hub_stderr(), "bsclient: 热加载已启动（目录=%s poll=%dms）\n" as Ptr, BC_DIR, BC_POLL_MS)
+    loop:
+        hub_sleep_ms(BC_POLL_MS as U32)
+        let fp: I64 = bc_fingerprint()
+        when fp == BC_FP:
+            continue
+        BC_FP = fp
+        bc_free_pages()
+        let got: I32 = bc_load_pages(BC_DIR)
+        when got <= 0:
+            hub_fprintf(hub_stderr(), "bsclient: 重载失败，保留上一趟画面\n" as Ptr)
+            continue
+        BC_PASSES = BC_PASSES + 1
+        hub_fprintf(hub_stderr(), "bsclient: 页面变更，第 %d 趟重绘\n" as Ptr, BC_PASSES)
+        bc_render_pass()
+    return rc
+# ----------------------------------------------------------------
+# 五、ACP：与 bsagent 的 JSON-RPC 通道
+#
+# 三条硬口径（与 agent_host.bs / rpc_frame.bs 逐字对齐）：
+#   1) 请求体一律用 `rpc_out_*` 装配 —— prompt/事件值里出现引号、反斜杠、换行时，
+#      `hub_format` 的 %s 会把它们原样拼进 JSON（一条坏值毁掉整帧），setter 路径
+#      则由渲染器统一转义并在出口拒发裸换行。
+#   2) 响应按 **id** 对号，不按到达次序：一条晚到的错误响应不许把 init 状态踹歪。
+#   3) `session/request_permission` 是**反向请求**，客户端要另发一条
+#      `session/permission`（params.request = 反向帧的 id，decision = allow|deny）。
+#      回一条 methodless 响应不叫答复 —— 服务端会把它当成 `-32601`。
+# ----------------------------------------------------------------
+
+# 一条请求：method + 可选 params 装配体；返回发出的 id（0 = 没发出去）。
+fn bc_send_req(method: Ptr, prm: U64) -> I32:
+    when BC_CH == 0:
+        return 0
+    let id: I32 = BC_REQID
+    let o: Ptr = rpc_out_new(RPC_OUT_REQUEST)
+    when o == 0:
+        return 0
+    rpc_out_set_id_int(o, id as I64)
+    rpc_out_set_method(o, method)
+    when prm != 0:
+        rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    when line == 0:
+        bc_errln("请求装配失败, 未发送" as Ptr)
+        return 0
+    let rc: I32 = agent_send_line(BC_CH, line)
+    tool_heap_free(line)
+    when rc != 0:
+        return 0
+    BC_REQID = BC_REQID + 1
+    return id
+fn bc_send_initialize() -> I32:
+    BC_ID_INIT = bc_send_req("initialize" as Ptr, 0 as U64)
+    when BC_ID_INIT == 0:
+        BC_WAIT_INIT = 0
+        return 0
+    BC_WAIT_INIT = 1
+    return BC_ID_INIT
+fn bc_sess_name() -> Ptr:
+    when BC_SESS_NAME != 0:
+        return BC_SESS_NAME
+    return BC_SESS_DEF
+fn bc_send_session_new() -> I32:
+    let o: Ptr = rpc_out_new(RPC_OUT_REQUEST)
+    when o == 0:
+        return 0
+    let id: I32 = BC_REQID
+    rpc_out_set_id_int(o, id as I64)
+    rpc_out_set_method(o, "session/new" as Ptr)
+    let a: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a)
+    # 服务端 `m_session_new` 要求 params.id 过 sess_name_ok 白名单（[a-z0-9_-]{1,32}）；
+    # 不给就是 -101，给重复的已挂 id 是 -102（DUP）。
+    ir_append_child(a, prm, ir_pair(a, "id" as Ptr, ir_text(a, bc_sess_name())))
+    rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    when line == 0:
+        return 0
+    let rc: I32 = agent_send_line(BC_CH, line)
+    tool_heap_free(line)
+    when rc != 0:
+        return 0
+    BC_REQID = BC_REQID + 1
+    BC_ID_NEW = id
+    return id
+fn bc_send_prompt(text: Ptr) -> I32:
+    when BC_SID == 0 || text == 0:
+        return -1
+    let o: Ptr = rpc_out_new(RPC_OUT_REQUEST)
+    when o == 0:
+        return -1
+    let id: I32 = BC_REQID
+    rpc_out_set_id_int(o, id as I64)
+    rpc_out_set_method(o, "session/prompt" as Ptr)
+    let a: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a)
+    ir_append_child(a, prm, ir_pair(a, "id" as Ptr, ir_text(a, BC_SID)))
+    ir_append_child(a, prm, ir_pair(a, "text" as Ptr, ir_text(a, text)))
+    # ui=1 = 「这一轮我要界面」。服务端据此在轮末把会话收编成对话页并发 ui/show 回来；
+    # 不带它服务端就不下发（会话照跑完）—— 后台 prompt 不该往共享页栈里塞页。
+    # 两侧这一格必须成对：客户端不带 = 静默收不到帧，服务端无条件发 = 挤掉要人答的页。
+    ir_append_child(a, prm, ir_pair(a, "ui" as Ptr, ir_text(a, "1" as Ptr)))
+    # 用户配置随每一轮下发。**只在档案确实读到过时才带**：这三个值在内存里都有默认
+    # （温度 30、流式 1），没读档案就送过去，等于凭空改了人家的推理参数，而界面上
+    # 看不出任何异常 —— 用户会以为自己设的温度被保留了。
+    # 传的是百分度整数（30 = 0.30），与 agent 侧 temperature_centi 同一口径，
+    # 中间不做浮点换算，避免两侧各自舍入出不一致的数。
+    when BC_UP_READY != 0:
+        ir_append_child(a, prm, ir_pair(a, "temp" as Ptr, ir_int(a, BC_UP_TEMP)))
+        ir_append_child(a, prm, ir_pair(a, "stream" as Ptr, ir_int(a, BC_UP_STREAM)))
+        when BC_UP_MODEL != 0 as Ptr:
+            ir_append_child(a, prm, ir_pair(a, "model" as Ptr, ir_text(a, BC_UP_MODEL)))
+    rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    when line == 0:
+        bc_errln("prompt 装配失败（正文里可能有裸换行）" as Ptr)
+        return -1
+    let rc: I32 = agent_send_line(BC_CH, line)
+    tool_heap_free(line)
+    when rc != 0:
+        return -1
+    BC_REQID = BC_REQID + 1
+    return id
+fn bc_send_cancel() -> I32:
+    when BC_SID == 0:
+        return -1
+    let o: Ptr = rpc_out_new(RPC_OUT_REQUEST)
+    when o == 0:
+        return -1
+    let id: I32 = BC_REQID
+    rpc_out_set_id_int(o, id as I64)
+    rpc_out_set_method(o, "session/cancel" as Ptr)
+    let a: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a)
+    ir_append_child(a, prm, ir_pair(a, "id" as Ptr, ir_text(a, BC_SID)))
+    rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    when line == 0:
+        return -1
+    let rc: I32 = agent_send_line(BC_CH, line)
+    tool_heap_free(line)
+    when rc != 0:
+        return -1
+    BC_REQID = BC_REQID + 1
+    return id
+# `ui/event` 是通知（无 id、不回话），键名只认 gui/README §6.2：
+# session / page / i / e / v。`v` 为空时整键省略（与门禁参考帧同形）。
+fn bc_send_event(evt: Ptr, node: Ptr, val: Ptr) -> I32:
+    when BC_CH == 0:
+        return 0
+    let sid: Ptr = BC_SID
+    when sid == 0:
+        sid = "" as Ptr
+    let pg: Ptr = BC_PAGE
+    when pg == 0:
+        pg = "" as Ptr
+    let nd: Ptr = node
+    when nd == 0:
+        nd = "" as Ptr
+    let ev: Ptr = evt
+    when ev == 0:
+        ev = "" as Ptr
+    let o: Ptr = rpc_out_new(RPC_OUT_NOTIFY)
+    when o == 0:
+        return -1
+    rpc_out_set_method(o, "ui/event" as Ptr)
+    let a: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a)
+    ir_append_child(a, prm, ir_pair(a, "session" as Ptr, ir_text(a, sid)))
+    ir_append_child(a, prm, ir_pair(a, "page" as Ptr, ir_text(a, pg)))
+    ir_append_child(a, prm, ir_pair(a, "i" as Ptr, ir_text(a, nd)))
+    ir_append_child(a, prm, ir_pair(a, "e" as Ptr, ir_text(a, ev)))
+    when val != 0:
+        when hub_strlen(val) > 0:
+            ir_append_child(a, prm, ir_pair(a, "v" as Ptr, ir_text(a, val)))
+    rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    when line == 0:
+        return -1
+    let rc: I32 = agent_send_line(BC_CH, line)
+    tool_heap_free(line)
+    return rc
+# 答复一帧反向审批：不是回响应，是**另发一条请求** session/permission。
+# `request` 取反向帧的 id（host_perm_frame 的 id = 待答审批 seq）。
+# 决定只有一个产地：`BC_PERM_DEC`（由 --perm 定，缺省 allow）。不要再收一个
+# `allow` 入参 —— 它会变成第二个说了算的地方，而唯一调用点总是传 1，
+# 于是那条分支永远走不到，`--perm deny` 只能靠 BC_PERM_DEC 暗中生效。
+fn bc_answer_permission(req: Ptr) -> Void:
+    let kind: I32 = rpc_req_id_kind(req)
+    let seq: I64 = 0 as I64
+    when kind == RPC_ID_INT:
+        seq = rpc_req_id_int(req)
+    else when kind == RPC_ID_TEXT:
+        let t: Ptr = rpc_req_id_text(req)
+        seq = bc_parse_int(t) as I64
+    when seq == 0 as I64:
+        bc_errln("审批帧没有可用 id, 无法答复" as Ptr)
+        return
+    let o: Ptr = rpc_out_new(RPC_OUT_REQUEST)
+    when o == 0:
+        return
+    rpc_out_set_id_int(o, BC_REQID as I64)
+    rpc_out_set_method(o, "session/permission" as Ptr)
+    let a: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a)
+    let dec: Ptr = BC_PERM_DEC
+    ir_append_child(a, prm, ir_pair(a, "request" as Ptr, ir_int(a, seq)))
+    ir_append_child(a, prm, ir_pair(a, "decision" as Ptr, ir_text(a, dec)))
+    rpc_out_set_params(o, prm)
+    let line: Ptr = rpc_out_render(o)
+    rpc_out_free(o)
+    when line == 0:
+        return
+    let rc: I32 = agent_send_line(BC_CH, line)
+    tool_heap_free(line)
+    when rc == 0:
+        BC_REQID = BC_REQID + 1
+    hub_fprintf(hub_stderr(), "bsclient: 审批 seq=%d → %s\n" as Ptr, seq as I32, dec)
+    return
+# 回 ui/show 的确认：result {applied, page}。page 回显**帧里那一格**（不是本地文件名），
+# 由调用方从 params 取；树已换过，所以这里只写回执，不重画。
+fn bc_confirm_show(req: Ptr, rc: I32, page: Ptr) -> Void:
+    when BC_CH == 0:
+        return
+    when rpc_req_id_kind(req) == RPC_ID_NONE:
+        return
+    let o: Ptr = rpc_out_new(RPC_OUT_RESPONSE)
+    when o == 0:
+        return
+    rpc_out_carry_id(o, req)
+    let a: Ptr = rpc_out_arena(o)
+    let r: U64 = ir_map(a)
+    ir_append_child(a, r, ir_pair(a, "applied" as Ptr, ir_int(a, rc as I64)))
+    ir_append_child(a, r, ir_pair(a, "page" as Ptr, ir_text(a, rpc_or_empty(page))))
+    rpc_out_set_result(o, r)
+    let out: Ptr = rpc_out_render(o)
+    when out != 0:
+        agent_send_line(BC_CH, out)
+        tool_heap_free(out)
+    rpc_out_free(o)
+    return
+# params → 文本；缺键/类型不对回 0
+fn bc_param_text(req: Ptr, key: Ptr) -> Ptr:
+    let a: Ptr = rpc_req_arena(req)
+    let prm: U64 = rpc_req_params(req)
+    when a == 0 || prm == 0 as U64:
+        return 0 as Ptr
+    let h: U64 = ir_map_find(a, prm, key)
+    when h == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+fn bc_on_ui_show(req: Ptr) -> Void:
+    let a: Ptr = rpc_req_arena(req)
+    let prm: U64 = rpc_req_params(req)
+    let th: U64 = ir_map_find(a, prm, "tree" as Ptr)
+    when th == 0 || ir_kind(a, th) != IR_KIND_TEXT:
+        bc_errln("ui/show 缺 tree, 丢弃" as Ptr)
+        bc_confirm_show(req, GUI_ERR_ARG, "" as Ptr)
+        return
+    # 回显页 id 从帧里抄：`gui_win_page` 在 apply 之后也能读到同一格，
+    # 但确认帧要的是「服务端说这是哪一页」，两处同源仍需以帧为准。
+    let pg: Ptr = bc_param_text(req, "page" as Ptr)
+    let rc: I32 = gui_app_show_frame(ir_text_of(a, th))
+    when rc == GUI_ERR_OK:
+        # 只有整帧落地了才把 BC_PAGE 挪到新页：被拒/过期帧的树没换，
+        # 这时改 page 会让后续 ui/event 把旧节点标成新页。
+        when pg != 0:
+            when BC_PAGE != 0:
+                hub_heap_free(BC_PAGE)
+            BC_PAGE = hub_heap_dup(pg)
+    when rc != GUI_ERR_OK:
+        when rc != A2UI_ERR_REV_STALE:
+            hub_fprintf(hub_stderr(), "bsclient: ui/show 应用失败 rc=%d\n" as Ptr, rc)
+        when rc == A2UI_ERR_REV_STALE:
+            hub_fprintf(hub_stderr(), "bsclient: ui/show 过期帧, 忽略\n" as Ptr)
+    bc_confirm_show(req, rc, pg)
+    return
+fn bc_on_permission(req: Ptr) -> Void:
+    let sess: Ptr = bc_param_text(req, "session" as Ptr)
+    let dem: Ptr = bc_param_text(req, "demand" as Ptr)
+    when sess != 0:
+        when BC_SID == 0:
+            BC_SID = hub_heap_dup(sess)
+    when dem != 0:
+        hub_fprintf(hub_stderr(), "bsclient: 请求审批 %s\n" as Ptr, dem)
+    bc_answer_permission(req)
+    return
+# 通知/日志：`ui/log`、`ui/progress`、`ui/error` 都按 message 收（缺就按 stage 兜底）。
+fn bc_on_log(req: Ptr, tag: Ptr) -> Void:
+    let msg: Ptr = bc_param_text(req, "message" as Ptr)
+    when msg == 0:
+        msg = bc_param_text(req, "stage" as Ptr)
+    when msg == 0:
+        msg = bc_param_text(req, "error" as Ptr)
+    when msg != 0:
+        hub_fprintf(hub_stderr(), "bsagent[%s]: %s\n" as Ptr, tag, msg)
+    return
+# 响应：按 id 对号。只看「是不是我发出去的那一条」，不靠到达次序。
+# 入参是**已解码**的那一帧（a = arena，root = 根映射句柄）——
+# 响应没有 method，`rpc_req_parse` 会把它整条判成 -32600，不能拿它解下行。
+fn bc_on_response(a: Ptr, root: U64) -> Void:
+    let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+    let id: I64 = 0 as I64
+    when idh != 0 && ir_kind(a, idh) == IR_KIND_INT:
+        id = ir_int_of(a, idh)
+    else when idh != 0 && ir_kind(a, idh) == IR_KIND_TEXT:
+        id = bc_parse_int(ir_text_of(a, idh)) as I64
+    let eh: U64 = ir_map_find(a, root, "error" as Ptr)
+    let rh: U64 = ir_map_find(a, root, "result" as Ptr)
+    when BC_ID_INIT != 0 && id == BC_ID_INIT as I64:
+        when eh != 0 as U64:
+            let em: Ptr = 0 as Ptr
+            let emh: U64 = ir_map_find(a, eh, "message" as Ptr)
+            when emh != 0 && ir_kind(a, emh) == IR_KIND_TEXT:
+                em = ir_text_of(a, emh)
+            bc_errln("initialize 失败" as Ptr)
+            when em != 0:
+                hub_fprintf(hub_stderr(), "bsclient: %s\n" as Ptr, em)
+            BC_INITED = -1
+            BC_WAIT_INIT = 0
+            return
+        BC_INITED = 1
+        BC_WAIT_INIT = 0
+        bc_send_session_new()
+        return
+    when BC_ID_NEW != 0 && id == BC_ID_NEW as I64:
+        when eh != 0 as U64:
+            let dm: I64 = 0 as I64
+            let dmh: U64 = ir_map_find(a, eh, "data" as Ptr)
+            when dmh != 0 as U64:
+                let cdh: U64 = ir_map_find(a, dmh, "code" as Ptr)
+                when cdh != 0 && ir_kind(a, cdh) == IR_KIND_INT:
+                    dm = ir_int_of(a, cdh)
+            hub_fprintf(hub_stderr(), "bsclient: session/new 失败 code=%d\n" as Ptr, dm as I32)
+            BC_READY = -1
+            return
+        let sid: Ptr = 0 as Ptr
+        when rh != 0 as U64 && ir_kind(a, rh) == IR_KIND_MAP:
+            let h: U64 = ir_map_find(a, rh, "session_id" as Ptr)
+            when h != 0 && ir_kind(a, h) == IR_KIND_TEXT:
+                sid = ir_text_of(a, h)
+        when sid == 0:
+            sid = bc_sess_name()
+        when BC_SID != 0:
+            hub_heap_free(BC_SID)
+        BC_SID = hub_heap_dup(sid)
+        BC_READY = 1
+        hub_fprintf(hub_stderr(), "bsclient: 会话已建立 sid=%s\n" as Ptr, sid)
+        return
+    # 其它响应：prompt 的轮末结果与错误都只出声，不改状态。
+    when eh != 0 as U64:
+        let msg: Ptr = 0 as Ptr
+        let mh: U64 = ir_map_find(a, eh, "message" as Ptr)
+        when mh != 0 && ir_kind(a, mh) == IR_KIND_TEXT:
+            msg = ir_text_of(a, mh)
+        when msg != 0:
+            hub_fprintf(hub_stderr(), "bsclient: 请求 %d 失败: %s\n" as Ptr, id as I32, msg)
+    else when rh != 0 as U64:
+        when ir_kind(a, rh) == IR_KIND_MAP:
+            let sh: U64 = ir_map_find(a, rh, "status" as Ptr)
+            when sh != 0 && ir_kind(a, sh) == IR_KIND_INT:
+                let st: I64 = ir_int_of(a, sh)
+                when st != 0 as I64:
+                    hub_fprintf(hub_stderr(), "bsclient: 本轮 status=%d\n" as Ptr, st as I32)
+    return
+fn bc_acp_on_frame(ch: Ptr, line: Ptr, uctx: Ptr) -> Void:
+    when line == 0 || hub_strlen(line) == 0:
+        return
+    # 子进程发来的一行有两种：**请求/通知**（有 method，如 ui/show、审批）与
+    # **响应**（没有 method，id 对上我们发出去的那一条）。`rpc_req_parse` 只认前者，
+    # 拿它解响应会把每条响应判成 -32600 —— 所以这里先解码，再按 method 分流。
+    let n: I32 = hub_strlen(line)
+    let m: Ptr = json_decode(line, n)
+    when m == 0:
+        bc_errln("子进程帧不是 JSON, 丢弃" as Ptr)
+        return
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when a == 0 || ir_kind(a, root) != IR_KIND_MAP:
+        bc_errln("子进程帧不是 JSON 对象, 丢弃" as Ptr)
+        ir_model_free(m)
+        return
+    let mh: U64 = ir_map_find(a, root, "method" as Ptr)
+    when mh == 0 as U64:
+        bc_on_response(a, root)
+        ir_model_free(m)
+        return
+    # 有 method：交给只认请求的那条解析器（它还要校验 jsonrpc 版本 / id 三态 / params 形状）。
+    ir_model_free(m)
+    let req: Ptr = rpc_req_parse(line)
+    when req == 0 || rpc_req_code(req) != RPC_OK:
+        hub_fprintf(hub_stderr(), "bsclient: 子进程请求帧非法(%d), 丢弃: %s\n" as Ptr, rpc_req_code(req), line)
+        when req != 0:
+            rpc_req_free(req)
+        return
+    let mt: Ptr = rpc_req_method(req)
+    when mt == 0:
+        rpc_req_free(req)
+        return
+    when hub_str_eq(mt, "ui/show" as Ptr):
+        bc_on_ui_show(req)
+    else when hub_str_eq(mt, "session/request_permission" as Ptr):
+        bc_on_permission(req)
+    else when hub_str_eq(mt, "ui/log" as Ptr):
+        bc_on_log(req, "log" as Ptr)
+    else when hub_str_eq(mt, "ui/progress" as Ptr):
+        bc_on_log(req, "progress" as Ptr)
+    else when hub_str_eq(mt, "ui/error" as Ptr):
+        bc_on_log(req, "error" as Ptr)
+    else:
+        # 反向请求带了 id 却不认得：必须回一个错误（不回，服务端那一侧就会等/记悬空）。
+        when rpc_req_id_kind(req) != RPC_ID_NONE:
+            let o: Ptr = rpc_out_new(RPC_OUT_RESPONSE)
+            when o != 0:
+                rpc_out_carry_id(o, req)
+                rpc_out_set_error(o, RPC_NO_METHOD, "method not found" as Ptr, 0 as U64)
+                let out: Ptr = rpc_out_render(o)
+                when out != 0:
+                    agent_send_line(BC_CH, out)
+                    tool_heap_free(out)
+                rpc_out_free(o)
+    rpc_req_free(req)
+    return
+fn bc_idle(tick: I32) -> Void:
+    when BC_CH != 0:
+        agent_pump(BC_CH, bc_acp_on_frame, 0 as Ptr)
+        # initialize 一直没回来：给一次重试，然后才放弃（不能每帧都重发）。
+        when BC_WAIT_INIT != 0 && BC_INITED == 0:
+            let now: I64 = hub_time_millis()
+            when now >= BC_RETRY_AT:
+                BC_TRIES = BC_TRIES + 1
+                BC_RETRY_AT = now + 2000 as I64
+                when BC_TRIES > 3:
+                    bc_errln("initialize 无响应, 放弃等待" as Ptr)
+                    BC_INITED = -1
+                    BC_WAIT_INIT = 0
+                else:
+                    hub_fprintf(hub_stderr(), "bsclient: initialize 重试 %d\n" as Ptr, BC_TRIES)
+                    bc_send_initialize()
+    return
+# 把 agent 配置翻译成 argv 尾：凭据走环境变量（避免 /proc/<pid>/cmdline 泄露），
+# 其余走命令行。空串一律不传，让 bsagent 用它自己的默认。
+# 输出参数 n 是「尾参数个数」，tail 是一段连续的 Ptr 数组（agent_spawn 直接按此读）。
+fn bc_agent_argv(n: *I32) -> Ptr:
+    let cap: I32 = 32
+    let buf: Ptr = ptr_calloc(cap as U64, 8 as U64)
+    when buf == 0:
+        return 0 as Ptr
+    let i: I32 = 0
+    # 逐项：有值才追加。手写短列表，避免在 .bs 里造「数组的数组」这类形状。
+    when BC_AG_STORE != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--store" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_STORE)
+        i = i + 1
+    when BC_AG_ACCOUNT != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--account" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_ACCOUNT)
+        i = i + 1
+    when BC_AG_WS != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--ws" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_WS)
+        i = i + 1
+    when BC_AG_MODEL != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--model" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_MODEL)
+        i = i + 1
+    when BC_AG_TURNS != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--max-turns" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_TURNS)
+        i = i + 1
+    when BC_AG_COMPILES != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--max-compiles" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_COMPILES)
+        i = i + 1
+    when BC_AG_TOOLS != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--max-tools" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_TOOLS)
+        i = i + 1
+    when BC_AG_TOKENS != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--max-tokens" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_TOKENS)
+        i = i + 1
+    when BC_AG_WALL != 0:
+        ptr_write_ptr(ptr_add(buf, i * 8), "--max-wall" as Ptr)
+        i = i + 1
+        ptr_write_ptr(ptr_add(buf, i * 8), BC_AG_WALL)
+        i = i + 1
+    *n = i
+    return buf
+fn bc_start_agent() -> Void:
+    when BC_AGENT == 0:
+        return
+    # 凭据/端点走环境：bsagent 在 main 里先读 BSAGENT_*，命令行再覆盖。
+    when BC_AG_KEY != 0:
+        hub_setenv("BSAGENT_API_KEY" as Ptr, BC_AG_KEY)
+    when BC_AG_MODEL != 0:
+        hub_setenv("BSAGENT_MODEL" as Ptr, BC_AG_MODEL)
+    when BC_AG_ENDPOINT != 0:
+        hub_setenv("BSAGENT_ENDPOINT" as Ptr, BC_AG_ENDPOINT)
+    when BC_AG_AUTH != 0:
+        hub_setenv("BSAGENT_AUTH" as Ptr, BC_AG_AUTH)
+    let n: I32 = 0
+    let av: Ptr = bc_agent_argv(&n)
+    BC_CH = agent_spawn(BC_AGENT, av, n)
+    when av != 0:
+        ptr_free(av)
+    when BC_CH == 0:
+        bc_errln("bsagent 子进程拉起失败" as Ptr)
+        return
+    hub_fprintf(hub_stderr(), "bsclient: 已拉起 bsagent pid=%d\n" as Ptr, agent_pid(BC_CH))
+    BC_RETRY_AT = hub_time_millis() + 2000 as I64
+    BC_TRIES = 0
+    bc_send_initialize()
+    return
+fn bc_stop_agent() -> Void:
+    when BC_CH != 0:
+        agent_close(BC_CH)
+        BC_CH = 0 as Ptr
+    return
+# ----------------------------------------------------------------
+# 六、真窗口落点：事件只做两件事 —— 本地换页 / 回传 agent
+# ----------------------------------------------------------------
+fn bc_tab_index(id: Ptr) -> I32:
+    when id == 0:
+        return -1
+    when hub_strlen(id) != 4:
+        return -1
+    when hub_text_find(id, "tab" as Ptr) != 0:
+        return -1
+    let c: I32 = ptr_read_u8(ptr_add(id, 3)) as I32
+    when c < 48 || c > 57:
+        return -1
+    return c - 48
+fn bc_goto(i: I32) -> I32:
+    let f: Ptr = bc_frame_at(i)
+    when f == 0:
+        return 0
+    when gui_app_show_frame(f) == GUI_ERR_OK:
+        BC_CUR = i
+        # 本地换页把树换成了磁盘上的投影：服务端那一页的 page/节点 id 与这棵树无关，
+        # 留着 BC_PAGE 就会把本地节点冒充服务端页的出处。清掉 —— 之后的点击不再回传。
+        when BC_PAGE != 0:
+            hub_heap_free(BC_PAGE)
+            BC_PAGE = 0 as Ptr
+        return 1
+    return 0
+fn bc_find(node: Ptr, id: Ptr) -> Ptr:
+    when node == 0:
+        return 0 as Ptr
+    when hub_str_eq(widget_node_id(node), id) == true:
+        return node
+    let c: Ptr = widget_first_child(node)
+    loop:
+        when c == 0:
+            break
+        let r: Ptr = bc_find(c, id)
+        when r != 0:
+            return r
+        c = widget_next(c)
+    return 0 as Ptr
+fn bc_on_event(hit: Ptr, kind: I32) -> I32:
+    when kind != DEV_UP && kind != DEV_KEY:
+        return 0
+    let id: Ptr = widget_node_id(hit)
+    when id == 0:
+        return 0
+    let ti: I32 = bc_tab_index(id)
+    when ti >= 0:
+        # 五个页签是**本地投影**（JSON 页面目录），服务端并没有这些页：
+        # 切页只换客户端画面，不发 ui/event —— 服务端那侧的 ui_page_event
+        # 会因 page 不在本会话栈里判 STALE，白白涨 drops。
+        hub_fprintf(hub_stderr(), "bsclient: 本地切页 %d\n" as Ptr, ti)
+        return bc_goto(ti)
+    when hub_str_eq(id, "ct.send" as Ptr) == true:
+        let box: Ptr = bc_find(gui_app_root(), "ct.in" as Ptr)
+        let txt: Ptr = 0 as Ptr
+        when box != 0:
+            txt = gui_input_src(box)
+        when txt != 0 && hub_strlen(txt) > 0:
+            when BC_SID == 0:
+                bc_send_session_new()
+            let src: I32 = bc_send_prompt(txt)
+            hub_fprintf(hub_stderr(), "bsclient: 发送 prompt rc=%d\n" as Ptr, src)
+        return 0
+    when hub_str_eq(id, "ct.stop" as Ptr) == true:
+        let crc: I32 = bc_send_cancel()
+        hub_fprintf(hub_stderr(), "bsclient: 取消本轮 rc=%d\n" as Ptr, crc)
+        return 0
+    # 其余控件：只有「服务端下发过一页」时才有回传对象；否则纯本地画面，发出去也只会被丢。
+    when BC_PAGE != 0:
+        bc_send_event("click" as Ptr, id, 0 as Ptr)
+    hub_fprintf(hub_stderr(), "bsclient: 点击 %s\n" as Ptr, id)
+    return 0
+fn bc_run_window() -> I32:
+    when BC_TTF == 0:
+        BC_TTF = BC_TTF_DEF
+    when BC_ICONS == 0:
+        BC_ICONS = BC_ICONS_DEF
+    when BC_THEME_FILE == 0:
+        BC_THEME_FILE = BC_THEME_DEF
+    let rc: I32 = gui_app_init(BC_TTF, BC_ICONS, BC_THEME_FILE, "win32" as Ptr, "ByteStream Client" as Ptr, BC_W, BC_H)
+    when rc != 0:
+        hub_fprintf(hub_stderr(), "bsclient: 窗口装配失败（步 %d）\n" as Ptr, rc)
+        return 1
+    gui_app_set_handler(bc_on_event)
+    gui_app_set_idle_tick(bc_idle)
+    when gui_app_show_frame(bc_frame_at(0)) != GUI_ERR_OK:
+        bc_errln("首帧装配失败" as Ptr)
+        gui_app_shutdown()
+        return 1
+    bc_start_agent()
+    let erc: I32 = gui_app_run()
+    bc_stop_agent()
+    hub_fprintf(hub_stderr(), "bsclient: 窗口退出 rc=%d 帧=%d present=%d 事件=%d\n" as Ptr, erc, gui_app_frames(), gui_app_presents(), gui_app_events())
+    gui_app_shutdown()
+    return erc
+# ----------------------------------------------------------------
+# 七、入口
+# ----------------------------------------------------------------
+fn bc_parse_size(s: Ptr) -> Void:
+    when s == 0:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    let w: I32 = 0
+    let h: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c == 120:
+            i = i + 1
+            loop:
+                when i >= n:
+                    break
+                let c2: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+                when c2 < 48 || c2 > 57:
+                    break
+                h = h * 10 + (c2 - 48)
+                i = i + 1
+            break
+        when c >= 48 && c <= 57:
+            w = w * 10 + (c - 48)
+        i = i + 1
+    when w > 0:
+        BC_W = w
+    when h > 0:
+        BC_H = h
+    return
+fn main() -> I32:
+    let n: I32 = hub_argc()
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let arg: Ptr = hub_argv(i) as Ptr
+        when hub_str_eq(arg, "--dump" as Ptr):
+            BC_DUMP = 1
+        else when hub_str_eq(arg, "--user" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_USER = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--pages" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_DIR = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--out" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_OUT = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--ttf" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_TTF = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--icons" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_ICONS = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--theme" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_THEME_FILE = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--size" as Ptr):
+            i = i + 1
+            when i < n:
+                bc_parse_size(hub_argv(i) as Ptr)
+        else when hub_str_eq(arg, "--watch" as Ptr):
+            BC_WATCH = 1
+        else when hub_str_eq(arg, "--poll" as Ptr):
+            i = i + 1
+            when i < n:
+                let pv: I32 = bc_parse_int(hub_argv(i) as Ptr)
+                when pv > 0:
+                    BC_POLL_MS = pv
+        else when hub_str_eq(arg, "--window" as Ptr):
+            BC_WINDOW = 1
+        else when hub_str_eq(arg, "--agent" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AGENT = hub_argv(i) as Ptr
+            BC_WINDOW = 1
+        else when hub_str_eq(arg, "--session" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_SESS_NAME = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--perm" as Ptr):
+            i = i + 1
+            when i < n:
+                let pv: Ptr = hub_argv(i) as Ptr
+                when hub_str_eq(pv, "deny" as Ptr):
+                    BC_PERM_DEC = "deny" as Ptr
+                else:
+                    BC_PERM_DEC = "allow" as Ptr
+        else when hub_str_eq(arg, "--api-key" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_KEY = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--model" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_MODEL = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--endpoint" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_ENDPOINT = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--auth" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_AUTH = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--store" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_STORE = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--account" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_ACCOUNT = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--ws" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_WS = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--max-turns" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_TURNS = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--max-compiles" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_COMPILES = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--max-tools" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_TOOLS = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--max-tokens" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_TOKENS = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--max-wall" as Ptr):
+            i = i + 1
+            when i < n:
+                BC_AG_WALL = hub_argv(i) as Ptr
+        else when hub_str_eq(arg, "--help") || hub_str_eq(arg, "-h"):
+            hub_println("用法: bsclient [--user 用户名] [--pages 页面目录] [--out 输出目录] [--size WxH]" as string)
+            hub_println("     [--ttf 字体] [--icons 图集] [--theme 主题文档]" as string)
+            hub_println("     [--window] [--agent bsagent 路径] [--session 会话名] [--perm allow|deny]" as string)
+            hub_println("     [--api-key KEY] [--model 名] [--endpoint URL] [--auth 头] [--store 目录]" as string)
+            hub_println("     [--account 名] [--ws 目录] [--max-turns N] [--max-compiles N]" as string)
+            hub_println("     [--max-tools N] [--max-tokens N] [--max-wall N]" as string)
+            hub_println("缺省走无头落点：逐页 apply→layout→paint→PNG；--window/--agent 开真窗口并与 agent 走 JSON-RPC。" as string)
+            return 0
+        i = i + 1
+    # --window 没给 agent 路径：默认用同目录的 bsagent（bootstrap 的产物就在 ./bin/）。
+    when BC_WINDOW != 0 && BC_AGENT == 0:
+        BC_AGENT = BC_AGENT_DEF
+    when BC_OUT == 0:
+        BC_OUT = BC_OUT_DEF
+    # 用户目录先备好再读页：页面填充要用到 profile/sessions/memory，
+    # 缺哪些就按空态处理，不是错误。
+    when BC_USER != 0 as Ptr:
+        when bc_user_valid(BC_USER) == 0:
+            hub_fprintf(hub_stderr(), "bsclient: 用户名不合法（只允许字母、数字、下划线、短横线，1-32 字符）\n" as Ptr)
+            return 1
+        when bc_user_prepare(BC_USER) != 0:
+            hub_fprintf(hub_stderr(), "bsclient: 用户目录准备失败 user/%s\n" as Ptr, BC_USER)
+            return 1
+        hub_fprintf(hub_stderr(), "bsclient: 用户=%s 目录=%s\n" as Ptr, BC_USER, BC_USER_DIR)
+    let got: I32 = bc_load_pages(BC_DIR)
+    when got <= 0:
+        hub_fprintf(hub_stderr(), "bsclient: 页面目录 %s 下没有可用 JSON\n" as Ptr, BC_DIR)
+        return 1
+    hub_fprintf(hub_stderr(), "bsclient: 已加载 %d 个页面（%s）\n" as Ptr, got, BC_DIR)
+    # 页面加载完再填：填充是「解码帧 → 按控件 id 改字段 → 编码回文本」，
+    # 必须在帧文本已就位之后、装配与分派之前做，两种落点共用这一份。
+    when BC_USER != 0 as Ptr:
+        let filled: I32 = bc_user_fill()
+        hub_fprintf(hub_stderr(), "bsclient: 已填充 %d 页用户数据\n" as Ptr, filled)
+        when BC_DUMP != 0:
+            bc_user_dump()
+    when BC_WINDOW != 0:
+        return bc_run_window()
+    let arc: I32 = bc_assemble()
+    when arc != 0:
+        hub_fprintf(hub_stderr(), "bsclient: 装配失败 rc=%d\n" as Ptr, arc)
+        return 2
+    return bc_run_headless()

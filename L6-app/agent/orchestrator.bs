@@ -116,8 +116,15 @@ view OrchCfg:
     route_reads: I32 @ 172       # T13：累计只读调用数（read/grep 白名单）
     route_writes: I32 @ 176      # T13：累计非只读（变更/执行）调用数
     route_batches: I32 @ 180     # T13：累计只读批次数（连续只读算一批）
+    # 进度钩子：每轮末尾把本轮 cfg 交出去，由宿主决定要不要变成一帧推给客户端。
+    # 为什么不塞进 fill：fill 是**请求前**的注入钩子（改链首 system 行），而进度是
+    # **本轮跑完之后**的事实（turns/tool_calls/writes 已经是新值）。两件事的时机相反，
+    # 共用一个槽就是把「改输入」与「报进展」混成一件事。
+    # 槽位与上一格 route_batches 尾部相接，不加 padding；大小 184→200 见 ORCH_CFG_SIZE。
+    progress_fn: fn(Ptr, Ptr, Ptr) -> I32 @ 184   # (uctx, cfg, out) -> 0 已推一帧
+    progress_uctx: Ptr @ 192
 
-const ORCH_CFG_SIZE = 184
+const ORCH_CFG_SIZE = 200
 
 # ----------------------------------------------------------------
 # 一、配置载体
@@ -141,10 +148,22 @@ fn orch_cfg_new(ctx: Ptr, log: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr, g
         err_msg: 0 as Ptr, last_name: 0 as Ptr, last_key: 0 as Ptr, last_streak: 0, stall_warned: 0,
         turns_no_progress: 0, np_warned: 0, turn_progress: 0,
         fail_kinds: tool_heap_zero(ORCH_FAIL_KINDS * 4), fail_hinted: 0,
-        route_reads: 0, route_writes: 0, route_batches: 0
+        route_reads: 0, route_writes: 0, route_batches: 0,
+        progress_fn: 0, progress_uctx: 0 as Ptr
     }
     return p
 
+# 挂进度钩子。与 host_set_approval 同形：读视图 → 改 → 写回，
+# 因为 fn 槽位不能进 brace-init（§二 第 6 条），只有 0 例外。
+# uctx 是**借用**：谁挂的钩子谁负责它活过本 cfg。
+fn orch_set_progress(cfg: Ptr, progress: fn(Ptr, Ptr, Ptr) -> I32, uctx: Ptr):
+    when cfg == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    v.progress_fn = progress
+    v.progress_uctx = uctx
+    *(cfg as *OrchCfg) = v
+    return
 fn orch_cfg_free(cfg: Ptr):
     when cfg == 0:
         return
@@ -518,6 +537,22 @@ fn orch_loop(cfg: Ptr) -> I32:
                                  "提示：连续多轮未观察到实质进展（如成功写入/编译、计划项推进、grep/验证等成功探查）。请收敛探索范围，明确当前阻塞点，优先执行最小可验证步骤或给出阶段性结论。" as Ptr,
                                  0 as Ptr)
             *(cfg as *OrchCfg) = vr
+        # 本轮跑完，报一次进展。**放在计数更新之后、rc 判定之前**：
+        # ①在上面 = 报的是「请求前的计数」，那正是「进度条后退」的形状；
+        # ②在 rc 判定之后 = 收工那一轮的进展报不出去，客户端会停在最后一件工具上。
+        # 钩子自己会节流（agent_progress 的 min_interval_ms 与「那句话没变就不发」），
+        # 所以这里每轮无条件叫一次是对的 —— 判「该不该发」是钩子的职责，不是本层的。
+        let pv: OrchCfg = *(cfg as *OrchCfg)
+        when pv.progress_fn != 0:
+            let punit: Ptr = ptr_calloc(1 as U64, 8 as U64)
+            when punit != 0 as Ptr:
+                pv.progress_fn(pv.progress_uctx, cfg, punit)
+                # 钩子回的那份树文本归本层释放：它由 hub_heap_dup 造出（ui_stream 尾部），
+                # 而钩子的调用方拿到的只是「有没有发出去」，没有人会替它还。
+                let pframe: Ptr = *(punit as *Ptr)
+                when pframe != 0 as Ptr:
+                    hub_heap_free(pframe)
+                ptr_free(punit)
         # 收口与继续是两个不同的返回值：都回 0 的话这条 loop 永远出不去
         when rc == ORCH_DONE:
             return TOOL_ERR_OK

@@ -85,15 +85,29 @@ fn hub_wsserver_accept(server_sock: I32) -> Ptr:
     let client_sock: I32 = hub_accept(server_sock, null, null)
     when client_sock < 0: return null
     
-    let conn: Ptr = ptr_alloc(40 as U64)
+    # ★这里原先 ptr_alloc(40)，而下面按 view HubWsConn 往 @40(state)/@48(buf)/@60(buf_cap)
+    #   写字段 —— 最远的 buf_cap 落在第 60 字节，**越界 20 字节**，每 accept 一个连接
+    #   就把相邻堆踩一遍。它不立刻崩：踩坏的东西要等 close_conn 从 @48 取那个
+    #   buf 指针去 free 时才现形（实测进程退出码 139 = SIGSEGV）。
+    #   与 read_frame 那处同一个病根：**分配大小没跟 view 走**。
+    #   按 view HubWsConn 的真实跨度分配（user_data @64 占 8 字节 ⇒ 72）。
+    # ★conn 与它携带的 buf 必须走 **Tier-2 真堆**（hub_heap_alloc），不能走 ptr_alloc。
+    #   理由不是风格，是寿命：ptr_alloc 在 arena 模式下从段链分配
+    #   （`_bsa_alloc` → `_bsa_arena_alloc`），而 `hub_arena_reset` 会**整条段链 free 掉**。
+    #   任何「每帧 reset 一次 arena」的主循环（host_serve_stdio 与 WS 服务循环都是）
+    #   都会在第一帧就把这条连接连同它的 64 KiB 缓冲一起释放 —— 之后每次
+    #   read_frame(conn) 读的都是已释放内存。
+    #   实测症状极具误导性：握手成功、请求往返正常、连客户端断开那一刻才 SIGSEGV
+    #   （崩溃落在 close_conn 取 @48 那个已失效的 buf 指针去释放时）。
+    let conn: Ptr = hub_heap_alloc(72 as U64)
     when conn == null:
         hub_sys_close(client_sock)
         return null
-    ptr_memset(conn, 0, 40 as U64)
+    ptr_memset(conn, 0, 72 as U64)
     ptr_write_i32(ptr_add(conn, 32 as I32), client_sock)
     ptr_write_bool(ptr_add(conn, 36 as I32), true)
     ptr_write_i32(ptr_add(conn, 40 as I32), 0)  # handshake state
-    let buf: Ptr = ptr_alloc(65536 as U64)
+    let buf: Ptr = hub_heap_alloc(65536 as U64)
     ptr_write_ptr(ptr_add(conn, 48 as I32), buf)
     ptr_write_i32(ptr_add(conn, 60 as I32), 65536)
     return conn
@@ -238,7 +252,12 @@ fn hub_wsserver_read_frame(conn: Ptr) -> Ptr:
     ptr_free(hdr)
     
     # Create frame object
-    let frame: Ptr = ptr_alloc(24 as U64)
+    # ★这里原先 ptr_alloc(24)，而下面往 @36(actual_len)/@40(payload)/@48(mask_key) 写字段 ——
+    #   最远的 mask_key 落在第 48 字节，**越界 24 字节**，每读一帧都踩一次相邻堆。
+    #   按 view HubWsFrame 的真实跨度分配（mask_key @48 占 8 字节 ⇒ 56）。
+    #   越界写不报错、不崩溃，只在下一次别的分配取到那块内存时表现为「数据莫名变了」，
+    #   是最难查的一类。
+    let frame: Ptr = ptr_alloc(56 as U64)
     ptr_write_bool(frame, fin)
     ptr_write_u8(ptr_add(frame, 33 as I32), opcode)
     ptr_write_bool(ptr_add(frame, 34 as I32), masked)
@@ -324,9 +343,11 @@ fn hub_wsserver_close_conn(conn: Ptr) -> Void:
     when sock > 0:
         hub_wsserver_send_close(conn)
         hub_sys_close(sock)
+    # 与 accept 里的 hub_heap_alloc 配对：Tier-2 的块只能由 hub_heap_free 还，
+    # 拿 ptr_free 还它（arena 模式下那是空操作）等于每连接漏 64 KiB。
     let buf: Ptr = ptr_read_ptr(ptr_add(conn, 48 as I32))
-    when buf != null: ptr_free(buf)
-    ptr_free(conn)
+    when buf != null: hub_heap_free(buf)
+    hub_heap_free(conn)
     return
 
 # --------------------------------------------------------
