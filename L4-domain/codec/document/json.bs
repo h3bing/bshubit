@@ -256,6 +256,9 @@ fn json_parse_value(a: Ptr, parent: U64, key: Ptr):
     json_skip_ws()
     let c: I32 = json_cur()
     let v: U64 = 0 as U64
+    # 0 = 正文到此为止（截断）：什么都不挂，交给上层按缺键报错
+    when c == 0:
+        return
     when c == 34:
         let s: Ptr = json_parse_string()
         v = ir_text(a, s)
@@ -292,6 +295,11 @@ fn json_parse_value(a: Ptr, parent: U64, key: Ptr):
         let pr5: U64 = ir_pair(a, key, v)
         ir_append_child(a, parent, pr5)
         return
+    # 数字必须真的以数字（或负号）开头：`}` / `]` / `,` 落在值位是结构错，
+    # 不许被 json_parse_number 当 0 收下（那正是坏帧能解出「看着像文档」的树的原因）
+    when (c < 48 || c > 57) && c != 45:
+        json_syntax_fail()
+        return
     let n: I64 = json_parse_number()
     when JSON_IS_FLOAT == 1:
         v = ir_float(a, JSON_FVAL)
@@ -309,29 +317,48 @@ fn json_parse_object(a: Ptr, h: U64):
         JSON_POS = JSON_POS + 1
         return
     loop:
+        when JSON_SYNTAX != 0:
+            return
         when JSON_POS >= JSON_LEN:
             return
-        let before: I32 = JSON_POS
         json_skip_ws()
+        when json_cur() == 0:
+            return                                  # 截断：不判死
         let k: Ptr = json_parse_string()
         json_skip_ws()
-        when json_cur() == 58:
-            JSON_POS = JSON_POS + 1
+        when json_cur() != 58:
+            when json_cur() == 0:
+                return                              # 键写完了、值还没来：截断
+            json_syntax_fail()                      # 缺冒号
+            return
+        JSON_POS = JSON_POS + 1
         json_parse_value(a, h, k)
+        when JSON_SYNTAX != 0:
+            return
         json_skip_ws()
-        when json_cur() == 44:
+        let c2: I32 = json_cur()
+        when c2 == 44:
             JSON_POS = JSON_POS + 1
-        when json_cur() == 125:
+            json_skip_ws()
+            when json_cur() == 125:                  # 尾逗号：`{"a":1,}`
+                json_syntax_fail()
+                return
+            continue
+        when c2 == 125:
             JSON_POS = JSON_POS + 1
             return
-        when JSON_POS == before:
-            JSON_POS = JSON_POS + 1
+        when c2 == 0:
+            return                                  # 截断
+        json_syntax_fail()                          # 缺逗号 / 闭错了
+        return
 
 # 数组元素：直接挂到 SEQ 父节点（数组槽无键，不经 PAIR）
 fn json_parse_array_elem(a: Ptr, seq: U64):
     json_skip_ws()
     let c: I32 = json_cur()
     let v: U64 = 0 as U64
+    when c == 0:
+        return                                      # 截断
     when c == 34:
         let s: Ptr = json_parse_string()
         v = ir_text(a, s)
@@ -359,6 +386,9 @@ fn json_parse_array_elem(a: Ptr, seq: U64):
         json_parse_array(a, v)
         ir_append_child(a, seq, v)
         return
+    when (c < 48 || c > 57) && c != 45:
+        json_syntax_fail()
+        return
     let n: I64 = json_parse_number()
     when JSON_IS_FLOAT == 1:
         v = ir_float(a, JSON_FVAL)
@@ -373,24 +403,118 @@ fn json_parse_array(a: Ptr, seq: U64):
         JSON_POS = JSON_POS + 1
         return
     loop:
+        when JSON_SYNTAX != 0:
+            return
         when JSON_POS >= JSON_LEN:
             return
-        let before: I32 = JSON_POS
-        json_parse_array_elem(a, seq)
         json_skip_ws()
-        when json_cur() == 44:
+        when json_cur() == 0:
+            return                                  # 截断：不判死
+        json_parse_array_elem(a, seq)
+        when JSON_SYNTAX != 0:
+            return
+        json_skip_ws()
+        let c2: I32 = json_cur()
+        when c2 == 44:
             JSON_POS = JSON_POS + 1
-        when json_cur() == 93:
+            json_skip_ws()
+            when json_cur() == 93:                   # 尾逗号：`[1,]`
+                json_syntax_fail()
+                return
+            continue
+        when c2 == 93:
             JSON_POS = JSON_POS + 1
             return
-        when JSON_POS == before:
-            JSON_POS = JSON_POS + 1
+        when c2 == 0:
+            return                                  # 截断
+        json_syntax_fail()                          # 缺逗号 / 闭错了
+        return
 
 # ----------------------------------------------------------------
 # 五、解码入口：JSON → IR arena（根 = MAP）
 # ----------------------------------------------------------------
 
+# ----------------------------------------------------------------
+# 三之二、结构配对预检（DEBT D-18 的定向修法）
+#
+# 只判两种「整份文档必坏」的形状：
+#   ① 闭括号与最近一个未闭合的开括号**不配**（`[}` / `{]`）；
+#   ② 多余的闭括号（栈已空还来一个）。
+# **不判** EOF 处仍未闭合，也不判字符串未闭合：那是「文档被截断」，
+# 上层按缺键报错（帧层就是 `-211` 缺 tree），行为保持原样。
+# 理由：截断文档里已经解出的字段仍有意义；而括号错配会让之后的一切
+# 都被解到错误的层级上，解出来的树只是「看着像文档」。
+# `JSON_STRUCT_OFF` 记错配那一格的字节位置，供上层诊断。
+let JSON_STRUCT_OFF: I32 = 0
+
+# 语法错（缺冒号 / 缺逗号 / 值位出现闭括号…）与「截断」分开：
+# 截断仍交回半棵模型（上层按缺键报错），语法错当场判死。
+let JSON_SYNTAX: I32 = 0
+
+fn json_syntax_fail() -> Void:
+    JSON_SYNTAX = 1
+    JSON_STRUCT_OFF = JSON_POS
+    return
+
+fn json_error_offset() -> I32:
+    return JSON_STRUCT_OFF
+
+fn json_brackets_ok(data: Ptr, n: I32) -> I32:
+    when data == 0 || n <= 0:
+        return 0
+    let st: Ptr = hub_calloc(n as U64, 1 as U64)
+    when st == 0:
+        return 1                              # 分配失败不制造假判据，退回旧行为
+    let depth: I32 = 0
+    let in_str: I32 = 0
+    let esc: I32 = 0
+    let ok: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(data, i)) as I32
+        # 调用方给的 n 可以比正文长（存量用例就有传 15 而串是 13 的）：零字节即终点
+        when c == 0:
+            break
+        when in_str != 0:
+            when esc != 0:
+                esc = 0
+            else:
+                when c == 92:
+                    esc = 1
+                else:
+                    when c == 34:
+                        in_str = 0
+        else:
+            when c == 34:
+                in_str = 1
+            else:
+                when c == 123 || c == 91:
+                    hub_ptr_write_u8(hub_ptr_add(st, depth), c as U8)
+                    depth = depth + 1
+                else:
+                    when c == 125 || c == 93:
+                        when depth <= 0:
+                            ok = 0
+                        else:
+                            let op: I32 = hub_ptr_read_u8(hub_ptr_add(st, depth - 1)) as I32
+                            when (op == 123 && c == 125) || (op == 91 && c == 93):
+                                depth = depth - 1
+                            else:
+                                ok = 0
+        when ok == 0:
+            JSON_STRUCT_OFF = i
+            break
+        i = i + 1
+    hub_free(st)
+    return ok
+
 fn json_decode(data: Ptr, n: I32) -> Ptr:
+    JSON_STRUCT_OFF = 0
+    JSON_SYNTAX = 0
+    when json_brackets_ok(data, n) == 0:
+        return 0 as Ptr
     JSON_SRC = data
     JSON_POS = 0
     JSON_LEN = n
@@ -403,6 +527,16 @@ fn json_decode(data: Ptr, n: I32) -> Ptr:
     let root: U64 = ir_map(a)
     ir_set_root(a, root)
     json_parse_object(a, root)
+    json_skip_ws()
+    # 语法错判死；尾随垃圾（根之后还有非空白字节）同样判死。
+    # 截断不在此列：它在解析过程中已按「不判死」交回半棵模型。
+    when JSON_SYNTAX != 0:
+        ir_arena_free(a)
+        return 0 as Ptr
+    when json_cur() != 0:
+        JSON_STRUCT_OFF = JSON_POS
+        ir_arena_free(a)
+        return 0 as Ptr
     return ir_model_create(a)
 
 # ----------------------------------------------------------------

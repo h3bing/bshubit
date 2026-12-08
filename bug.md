@@ -4454,6 +4454,25 @@ return 1
 
 ---
 
+
+### 55.9 SVG 标记时代的重跑（2026-12-07）
+
+前提变了：标记从字形环/心改成 SVG 矢量（`gui_mark_svg` + `gui_icon_current` 分支，字形回退保留），
+旧锚点（ctx/border_w/round/radius/视口那组）随实现消失。`mutate_gui_group.py` 按当前实现重写：
+窗口尾改为 `gui_check_group_draw` 的末尾 return；25 个旧靶收敛/替换为 16 个当前判据
+（保留 G3/G4/G5/G9/G10/G11/G16/G17/G18/G19/G20/G21，新增 S1-S4）。
+
+预检：16/16 锚点在窗口内唯一。
+
+实跑（`python3 tests/mutate_gui_group.py`，`bin/bshost tests/cases/gui_render_headless.bs --run --quiet`）：
+
+- CAUGHT 15：G3(2格), G4(1), G16(7), G17(4), G5(3), G21(3), S1(5), S2(2), S3(1), S4(1), G18(1), G19(2), G9(1), G10(2), G11(1)
+- ABORT 1：G20（少 148 行 / rc=-6）—— 与 §55.6 同型：命中语言 `>> 64` 陷阱，跑不到断言，不算判住
+- MISSED 0，ANCHOR-BAD 0，还原校验 sha256 一致
+
+结论：SVG 标记路径上的选中谓词/接线/可见性/颜色/图标名/回退分支/尺寸同尺/守卫码/容量边界
+都被现有 `gui_render_headless` 格子钉住；G20 仍是“边界定义域”缺口，不冒充 CAUGHT。
+
 ## 五十六、图标这一轮：一张没有考卷的 L2 模块把语言自己那一格教了一遍，而一条判点在 A 处、消费者在 B 处
 
 本轮按上一轮留下的最后一件（`image`）往前推，走到一半发现要推的不是绘制而是**素材与产地**：
@@ -26164,11 +26183,14 @@ agent 族其余 5 案维持原 PASS；无新红。
     **文本模式**，Windows 上 `
 ` 在 `fread` 那一刻就折成 `
 `。
-  - BS 侧 `bs_lex_open` 走 `hub_readfile`（二进制），`` **原样保留**。
-  - 于是 `` 到得了 BS 的词法器，而 `skip_spaces()` 只跳 32 与 9
+  - BS 侧 `bs_lex_open` 走 `hub_readfile`（二进制），`
+` **原样保留**。
+  - 于是 `
+` 到得了 BS 的词法器，而 `skip_spaces()` 只跳 32 与 9
     （C 侧 `skip_spaces` 也只跳 `' '` 与 `'	'`）⇒ 报「意外的字符」。
   ★两侧的 `skip_spaces` 其实**一模一样** —— 差异根本不在词法层，
-    在**谁把 `` 吃掉**。
+    在**谁把 `
+` 吃掉**。
 - **为什么既有门一条都没看见**：
   ① 仓库源件全是 **LF**（`.gitattributes` / 提交习惯），语料 glob 只收仓内文件；
   ② `lexer_cross` / `parser_cross` / `sema_cross` 比的是「**同一份文本**喂两个前端」，
@@ -26182,8 +26204,10 @@ agent 族其余 5 案维持原 PASS；无新红。
 `；`bs_lex_open` 与
   `bs_lex_text` 两处装载都调用。
   ★口径与 MSVCRT 文本模式对齐：**只折 `
-`**，单独的 `` **保留**
-    （文本模式同样保留它）—— 否则会把「用 `` 当换行」的老文件改坏。
+`**，单独的 `
+` **保留**
+    （文本模式同样保留它）—— 否则会把「用 `
+` 当换行」的老文件改坏。
 - **验证（判据可重跑）**：
   ```
   python -c "open('.temp/crlf.bs','w',newline='
@@ -37914,8 +37938,11 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   ②`-extfile <(printf ...)` 交出的 `/proc/<pid>/fd/N` 对原生 openssl.exe 不可见
   （BIO_new_file 打不开）⇒ 三个 extfile 一律落实文件。修后 14/14 锚一致、PASS。
 - **subtitle_aref Windows 两处文本模式坑**：夹具 `open(...,'w')` 无 `newline=''`
-  ⇒ body 里的 `
-` 写成 `
+  ⇒ body 里的 `
+
+` 写成 `
+
+
 `（crlf/crlfvtt 夹具失真：srt.crlf n=0、cue 空）；
   裁判 stdout `newline=None` ⇒ GOT 全 CRLF、与 LF 金标逐行 diff 假红（内容全同、行尾不同）
   ⇒ 加 `sys.stdout.reconfigure(newline='
@@ -38161,3 +38188,32 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   日后若 IR 跨模型判等能稳定做到 <25µs/节点（例如把比较下沉到 L2 原始节点
   布局、或单遍哈希只在命中时做权威复核），可带新读数重开这一项。
 - 下一项：§417 离屏面 / `present`（G 案继续按先同图后命中的顺序推进）。
+
+## §430 输入件两处真缺陷：WM_CHAR 控制字符进正文；拖动位与 placeholder 指针重叠
+
+- 发现于 B10（选区/剪贴板）继续推进时的自查与探针。
+- 缺陷 1（既有实现）：Win32 的 `WM_CHAR` 对 Backspace(8)、Esc(27)、Ctrl+字母(1..26)、
+  DEL(127) 也会各发一条 CHAR 事件，而输入件只挡了 Tab 与 `<=0`。后果是按键的语义
+  处理完之后又往编辑缓冲里塞一个不可见字节（Ctrl+A 全选后紧跟 0x01）。
+  修法：CHAR 分支拒绝 `(cp < 32 && cp != 10) || cp == 127`；多行件的 LF 仍是正文。
+  证人：`tests/probe/input_sel_probe.bs` 的 `ctrl-char-reject` 与 `lf-multi-only`
+  （单行拒 LF、多行收 LF）。
+- 缺陷 2（本轮新代码里）：拖动标志先借了 `impl@28`，那是 placeholder 指针（@24，8 字节）
+  的高半格；鼠标拖动会把提示指针写坏。修法：输入件 `impl` 32→40 字节，`IM_DRAG=32`
+  单立一格。证人：探针拖动前放一个非零 placeholder，拖动 + UP 后原值不变
+  （`drag-up-keep`）。
+- 顺带补齐按词编辑：Ctrl+←/→ 词移动（带 Shift 扩选）、Ctrl+Backspace / Ctrl+Delete
+  删词；UTF-8 码点解码全部带长度上界。探针现 18 项全过。
+
+## §431 自交互第 27 项：旧二进制绿、重建后红 —— 顺序依赖 + Makefile 只盯主 .bs
+
+- 现象：`gui_selfplay_gate` 在 `bin/gui_demo_tabs` 重建之后红在第 27 项
+  （「单选键盘快选（← value 2→1）+ 点击聚焦组」，`ok_count 43→42`）；重建之前它是绿的。
+- 根因不是绘制，是**测试顺序**：第 8 项先点折叠件标题带，而 `collapse` 自 §302 起在焦点环里，
+  点它就把焦点从单选组拿走；第 27 项随后发 `VK_LEFT`，送给了折叠件，单选组的值当然不动。
+- 为什么一直没露：`Makefile` 的依赖只跟**主 `.bs`**，库源码改了不会触发交付件重建；
+  门禁跑的是旧二进制，所以「源码里的顺序依赖」在旧行为下仍然绿。
+  重建一次（`rm bin/gui_demo_tabs && make bin/gui_demo_tabs`）就把真相打出来了。
+- 修法：把「点选项 → 发 ← → 判 value/focus」挪到点折叠件**之前**（新相位 51），
+  断言一个字不放宽（仍是 `value == 1 && focused == rg`）。重建后 43/43。
+- 教训：改库之后要**强制重建交付件**再跑门禁；旧二进制上的绿不是绿。

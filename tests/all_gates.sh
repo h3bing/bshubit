@@ -49,6 +49,9 @@
 #   view_layout_gate.sh      视图布局/尺寸对表（2026-11-22 接线：同上，"第十五道"实际缺席） 〔上限 60 秒〕
 #   heapguard_gate.sh        HEAPGUARD 探针灵敏度与读数（2026-11-23 加，bug.md §404 / DEBT D-11 ②）：确定性越界写必须命中且程序跑完（钉住「不再故意 AV」），干净档必须 hits=0，另抽 hub_path/vtt 两案读当前命中数。★抽检档**布局敏感**，0 不等于「无越界写」（③未完成）〔上限 240 秒〕
 #   gui_hot_reload_gate.sh   GUI 热加载/动态展示（2026-11-23 加，bug.md §416）：真实子进程上验 `--src` 换帧源（单帧回放恰好 r1、EOF 即止）与 `--follow` 尾随追加（追加 rev+1 后必出 r2）；不带 --follow 时追加**不得**出 r2 —— ③是②的对照臂，缺了它「尾随」就是恒真 〔上限 120 秒〕
+#   bsclient_pages_gate.sh  bsclient 单页壳渲染回归（2026-12-07 加，自判无金标）：四套主题（webadmin/modern/classic/light）各跑一遍 pages 目录，汇总必须是 1 页全渲染、stderr 零行计数 tall=0 short=0、盘上一张非空 PNG；另带负臂（发送按钮文案换成 WenKai 没有的 ☑，必须 failed>0）证明门不是恒真 〔上限 120 秒〕
+#   gui_x11_key_gate.sh     真实 X11 按键 → VK 归一化/修饰位（2026-12-08 加）：XSendEvent 注入 11 种按键，事件表与金标逐行对表；不正不存在的窗口必须失败、比较器有灵敏度 〔上限 60 秒〕
+#   gui_x11_clip_gate.sh    跨进程系统剪贴板（2026-12-08 加）：owner/reader 两个真进程经 X11 CLIPBOARD 传文本；无主必须有界回空，比较器要有灵敏度 〔上限 60 秒〕
 #   gui_selfplay_gate.sh     GUI 控件自交互（2026-11-24 加，bug.md §417；2026-11-25 扩到 42 项）：Windows 真窗口下 bin/gui_demo_tabs --selfplay 的 42 项断言（页签/输入/焦点环/slider/switch/checkbox/datetime/video/滚动条拖拽/modal/resize/陈列页 19 件在场/折叠展开/resize 后控件盒随动）+ 第 35 项绘制零负码 + 第 36/37/39 项像素级墨迹（sp_ink 数盒内异色像素）；退出码必须 == fail 计数、四个独立计数器非零、九处墨迹过下界 60（实测 13.6 秒）〔上限 150 秒〕
 #   crypto_crosssign.sh      证书链「交叉签名止锚」（2026-11-27 加）：现场合成「链末=被老根签的根 R'、信任库=自签同名根 R」的链，钉住判据 4 第④形（同名同公钥止锚）通过，与同名异键 / 空信任库 / 错主机名三反例拒绝；并与 openssl verify 对账 〔上限 60 秒〕
 #
@@ -269,6 +272,9 @@ GATES=(
   "heapguard_gate.sh:HEAPGUARD 探针灵敏度与读数:240"
   "gui_hot_reload_gate.sh:GUI 热加载动态展示:120"
   "gui_selfplay_gate.sh:GUI 控件自交互:150"
+  "gui_x11_key_gate.sh:GUI 真实 X11 按键:60"
+  "gui_x11_clip_gate.sh:GUI 跨进程剪贴板:60"
+  "bsclient_pages_gate.sh:bsclient 单页壳渲染:120"
   "crypto_crosssign.sh:交叉签名链止锚:60"
 )
 # ★默认集的条数（§302）：**在这里**取，不是在 `--full` 追加之后 —— 下面那道逐道比对

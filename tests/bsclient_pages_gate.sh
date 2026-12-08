@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# ================================================================
+# 第 37 道门：bsclient 单页壳的渲染回归（自判红绿，无金标）
+#
+# 判据全部来自进程自己的读数（stdout 的 JSON 汇总 + stderr 的零行计数），
+# 不逐字节比 PNG：版式/主题微调是常态，硬编码像素读数会把正常改动误判成退化。
+# 正臂（四套主题各一遍 + 三档窗口尺寸）：
+#   ① 汇总必须是 {"pages":1,"rendered":1,"failed":0}  —— app.json 解得出、画得出；
+#   ② stderr 必须是 tall=0 short=0 —— 「想排却零行」两种病都为零（盒太矮 / 排版矛盾）；
+#   ③ 产物必须是一张非空 PNG —— 汇总说画了，盘上就要真有。
+#   尺寸那两档钉的是 `margin` 四边内缩之后的响应式：内容宽高都随窗口变，
+#   子件仍是 cross:0 撑满，不许因写死宽度在缩窗时被裁成失败。
+# 三条直判探针：
+#   margin_probe   两行规格表在 100×100 里求解，子盒必须恰为 `20 20 60 10`
+#                  —— 四边内缩真的进了盒代数，而不是只在页面上「看起来像有边距」；
+#   list_varh_probe 三行 20/40/20 在三档滚动下逐格对表 —— 窗口按真实行高判；
+#   input_sel_probe 选区/剪贴板/词编辑/控制字符 19 项全过；
+#   accordion_probe 三枚 collapse 一枚收起：收起段只占 20 行高、另两枚平分剩余，
+#                  全部展开时 66/67/67 —— 手风琴的空间重分配真的发生在布局里。
+# 负臂（证明门不是恒真）：把发送按钮的文案换成一枚 WenKai 没有的字形（☑，README/H 节
+# 探针在册），同一命令必须报 failed>0。若哪天字体补了这枚字形，负臂会先红，
+# 提醒改用它 —— 恒真的负臂等于没有负臂（§291/§423 同族）。
+# ================================================================
+set -u
+cd "$(dirname "$0")/.." || exit 1
+
+EXE="${GUI_CLIENT:-bin/bsclient}"
+[ -x "$EXE" ] || { echo "FAIL: 交付件缺席（$EXE）—— 先 make bin/bsclient"; echo "RESULT: FAIL"; exit 1; }
+
+D=".temp/bsclient_pages_gate"
+rm -rf "$D"
+mkdir -p "$D"
+fail=0
+
+summary() { # 从 stdout 里取最后一条 JSON 汇总
+    sed -n 's/.*\({"pages":[0-9]*,"rendered":[0-9]*,"failed":[0-9]*}\).*/\1/p' "$1" | tail -1
+}
+
+# run_pos <tag> <theme> <size>：一遍正臂
+run_pos() {
+    local tag=$1 th=$2 sz=$3
+    local out="$D/$tag.out" err="$D/$tag.err"
+    "$EXE" --pages L6-app/gui/pages --theme "resource/themes/$th.json" --size "$sz" --out "$D/$tag" >"$out" 2>"$err"
+    local rc=$?
+    local sum n
+    sum=$(summary "$out")
+    n=$(ls "$D/$tag"/*.png 2>/dev/null | wc -l)
+    echo "读数 [$tag/$sz]: rc=$rc sum=${sum:-<无>} png=$n"
+    [ "$rc" -eq 0 ] || { echo "FAIL [$tag]: 退出码 $rc"; fail=1; }
+    [ "$sum" = '{"pages":1,"rendered":1,"failed":0}' ] || { echo "FAIL [$tag]: 汇总不是单页全渲染"; fail=1; }
+    grep -q 'tall=0 short=0' "$err" || { echo "FAIL [$tag]: 零行计数不为零"; fail=1; }
+    [ "$n" -eq 1 ] || { echo "FAIL [$tag]: 产物不是一张 PNG（$n）"; fail=1; }
+}
+
+for th in webadmin modern classic light; do
+    run_pos "$th" "$th" 960x680
+done
+# 响应式：同一套页面在更小/更大的窗口里也必须单页全成（margin + cross:0 的判据）
+run_pos "small" webadmin 800x600
+run_pos "large" webadmin 1280x800
+
+# ---- margin 直判：布局真的把四边内缩算进盒里 ----
+BSHOST="${BSHOST:-bin/bshost}"
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/margin_probe.bs --run --quiet >"$D/margin.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/margin.out" | tail -1)
+        echo "读数 [margin]: $got"
+        [ "$got" = "20 20 60 10" ] || { echo "FAIL [margin]: 期望 20 20 60 10，实得 $got"; fail=1; }
+    else
+        echo "FAIL [margin]: 探针跑不起来"
+        tail -3 "$D/margin.out"
+        fail=1
+    fi
+else
+    echo "FAIL [margin]: 缺 bin/bshost（探针的裁判不在场）"
+    fail=1
+fi
+
+# ---- 可变行高列表窗口：三行 20/40/20，三档滚动逐格对表 ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/list_varh_probe.bs --run --quiet >"$D/varh.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/varh.out")
+        want=$(printf '%s\n' \
+            '0 0 100 20;0 20 100 40;0 60 100 20;' \
+            '0 0 100 0;0 0 100 40;0 40 100 20;' \
+            '0 0 100 0;0 0 100 0;0 35 100 20;')
+        [ "$got" = "$want" ] || { echo "FAIL [varh]: 窗口与真实行高不符"; echo "$got"; fail=1; }
+        echo "读数 [varh]: $(echo "$got" | tail -1)"
+    else
+        echo "FAIL [varh]: 探针跑不起来"
+        tail -3 "$D/varh.out"
+        fail=1
+    fi
+else
+    echo "FAIL [varh]: 缺 bin/bshost（探针的裁判不在场）"
+    fail=1
+fi
+
+# ---- 手风琴：收起的 collapse 只占标题行，其余段分走空间 ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/accordion_probe.bs --run --quiet >"$D/accord.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/accord.out")
+        want=$(printf '%s\n' \
+            '0 0 100 90;0 90 100 20;0 110 100 90;' \
+            '0 0 100 66;0 66 100 67;0 133 100 67;')
+        [ "$got" = "$want" ] || { echo "FAIL [accordion]: 收起段不缩或 FILL 分配错"; echo "$got"; fail=1; }
+        echo "读数 [accordion]: $(echo "$got" | head -1)"
+    else
+        echo "FAIL [accordion]: 探针跑不起来"
+        tail -3 "$D/accord.out"
+        fail=1
+    fi
+fi
+
+# ---- 输入件选区/剪贴板：探针自己断言并以 fail 计数作退出码 ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/input_sel_probe.bs --run --quiet >"$D/sel.out" 2>&1; then
+        echo "读数 [input]: $(tail -1 "$D/sel.out")"
+    else
+        echo "FAIL [input]: 选区/剪贴板探针红"
+        tail -5 "$D/sel.out"
+        fail=1
+    fi
+fi
+
+# ---- 负臂：缺字必须让这一页出声失败（不然上面那些只是「跑了」） ----
+NEG="$D/neg"
+mkdir -p "$NEG"
+cp L6-app/gui/pages/*.json "$NEG/"
+sed -i 's/发送/☑发送/' "$NEG/app.json"
+"$EXE" --pages "$NEG" --theme resource/themes/webadmin.json --out "$D/negout" >"$D/neg.out" 2>"$D/neg.err"
+sum=$(summary "$D/neg.out")
+echo "读数 [负臂]: sum=${sum:-<无>}"
+case "$sum" in
+    *'"failed":0'*) echo "FAIL [负臂]: 缺字页照样全渲染成功 —— 负臂恒真，门没有灵敏度"; fail=1 ;;
+    '') echo "FAIL [负臂]: 没有汇总行"; fail=1 ;;
+    *) : ;;
+esac
+
+if [ "$fail" -ne 0 ]; then
+    echo "RESULT: FAIL"
+    exit 1
+fi
+echo "PASS: 四主题 + 三尺寸单页全渲染、零行计数为零、缺字负臂可弄红"
+echo "RESULT: PASS"

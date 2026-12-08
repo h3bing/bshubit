@@ -3,7 +3,8 @@
 """`gui_surface.bs` 里「选择组」那一块（案 21 / 案 22：radio_group / check_group）的突变表。
 一条突变 = 把那一块里的某一处判据改掉，看门禁里到底有没有**一格 chk 因此报号**。
 报号 = 那条判据真的被测着；只有印出来的数值变了 = 那一格没证人；什么都不变 = 等价突变。
-三类都必须写进 bug.md，不许悄悄留着。跑完的账在 bug.md §55.8（24 CAUGHT + 1 ABORT）。
+三类都必须写进 bug.md，不许悄悄留着。
+历史账：bug.md §55.8（字形时代 24 CAUGHT + 1 ABORT）；§55.9（SVG 标记时代重写后 15 CAUGHT + 1 ABORT）。
 
 只改 L4 源码，每条突变跑完立刻按字节还原，还原前后各比一次 sha256，对不上就当场炸停 ——
 半套源码留在树里比一份红的门禁危险得多。门禁本身（tests/cases/*.bs）一个字都不动。
@@ -37,30 +38,37 @@ CASE = ROOT / "tests/cases/gui_render_headless.bs"
 WANT = (ROOT / "tests/expected/gui_render_headless.out").read_text()
 
 WIN_HEAD = "fn gui_group_sel_index("
-WIN_TAIL = "    return gui_group_marks_paint(dst, w, sty, gui_group_sel_bit)"
+# 窗口尾：check_group_draw 的最后一行（SVG 标记改造后，尾巴不再是 marks_paint 调用）
+WIN_TAIL = "    return GUI_ERR_OK"
 
 
 def window(lines):
-    """返回 (起, 止)（1-based，含头不含尾的下一行）—— 按函数名与收尾定位，不按行号。"""
+    """返回 (起, 止) —— 从 gui_group_sel_index 到 gui_check_group_draw 的末尾 return。"""
     head = next(i for i, l in enumerate(lines) if l.startswith(WIN_HEAD))
-    tail = next(i for i, l in enumerate(lines[head:], start=head) if l.rstrip("\n") == WIN_TAIL)
+    # 取 check_group_draw 函数体内最后一个 WIN_TAIL（该函数后紧跟下一个 fn gui_ 或文件尾）
+    in_check = False
+    tail = None
+    for i in range(head, len(lines)):
+        l = lines[i].rstrip("\n")
+        if l.startswith("fn gui_check_group_draw("):
+            in_check = True
+        if in_check and l == WIN_TAIL:
+            # 确认这是 check_group_draw 的末尾：下一行是空行+下一个 fn 或文件结束
+            j = i + 1
+            while j < len(lines) and lines[j].strip() == "":
+                j += 1
+            if j >= len(lines) or lines[j].startswith("fn ") or lines[j].startswith("# "):
+                tail = i
+                break
+    if tail is None:
+        raise RuntimeError("window tail not found")
     return head, tail + 1
 
 # (编号, 一句话, old, new)
+# 2026-12-07 重写：标记绘制已从“字形环/心”改成 SVG 矢量（带字形回退）。
+# 旧锚点（ctx/round/radius/border_w 环）随实现消失；下面只保留/新增对当前代码真实存在的判据。
 MUTS = [
-    # —— 配色 ——
-    ("G1", "环取 accent、心取 border（两色对调）",
-     """                gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
-                gfx_set_width(ctx, s.border_w as I32)""",
-     """                gfx_set_pen(ctx, hub_color_unpack_rgba(s.accent))
-                gfx_set_width(ctx, s.border_w as I32)"""),
-    ("G2", "心取 border（面上那一点墨换色，计数尺看不见）",
-     """                gfx_set_pen(ctx, hub_color_unpack_rgba(s.accent))
-                gfx_fill_path(img, ctx, q)""",
-     """                gfx_set_pen(ctx, hub_color_unpack_rgba(s.border))
-                gfx_fill_path(img, ctx, q)"""),
-
-    # —— 两条「哪一项算选中」的谓词 ——
+    # —— 选中谓词 / 接线 ——
     ("G3", "单选比较先窄化成 I32（2^32+1 假装等于 1）",
      """fn gui_group_sel_index(sel: I64, i: I32) -> I32:
     when sel != i as I64:""",
@@ -75,80 +83,55 @@ MUTS = [
      """    return gui_group_marks_paint(dst, w, sty, gui_group_sel_index)""",
      """    return gui_group_marks_paint(dst, w, sty, gui_group_sel_bit)"""),
     ("G17", "多选槽接到序号谓词（v=5 变成越界）",
-     """    return gui_group_marks_paint(dst, w, sty, gui_group_sel_bit)""",
-     """    return gui_group_marks_paint(dst, w, sty, gui_group_sel_index)"""),
+     """    let rc2: I32 = gui_group_marks_paint(dst, w, sty, gui_group_sel_bit)""",
+     """    let rc2: I32 = gui_group_marks_paint(dst, w, sty, gui_group_sel_index)"""),
 
-    # —— 序号跟谁 ——
+    # —— 序号 / 可见性 ——
     ("G5", "编号跟可见序走（隐藏一项，后面的全往前挪）",
      """        i = i + 1
         child = cv.next""",
      """        when cv.visible != 0:
             i = i + 1
         child = cv.next"""),
-    ("G21", "隐藏的子照画（visible 这一判没了）",
-     """        when cv.visible != 0:""",
-     """        when 1 != 0:"""),
+    ("G21", "隐藏的子照画标记（visible 这一判没了）",
+     """        when cv.visible != 0:
+            let on: I32 = sel(v.value, i)""",
+     """        when 1 != 0:
+            let on: I32 = sel(v.value, i)"""),
 
-    # —— 环的有无 / 粗细 ——
-    ("G6", "border_w == 0 也描环（『零环是合法主题』作废）",
-     """            when s.border_w != 0:""",
-     """            when 1 != 0:"""),
-    ("G7", "环只在 border_w > 254 时才画（这一格的产地读错了人）",
-     """            when s.border_w != 0:""",
-     """            when s.border_w > 254:"""),
-    ("G22", "环的粗细不取样式那一格，写常数 1",
-     """                gfx_set_width(ctx, s.border_w as I32)""",
-     """                gfx_set_width(ctx, 1)"""),
-
-    # —— 形状分岔 ——
-    ("G24", "round 恒 1（两件都是圆，尺⑺的两半塌一半）",
-     """    let round: I32 = 0
-    when v.kind == WIDGET_RADIO_GROUP:
-        round = 1""",
-     """    let round: I32 = 1"""),
-    ("G25", "round 恒 0（两件都是方）",
-     """    let round: I32 = 0
-    when v.kind == WIDGET_RADIO_GROUP:
-        round = 1""",
-     """    let round: I32 = 0"""),
-    ("G15", "心半径 = 环半径（点变成整枚标记实心）",
-     """    let ri: I32 = d / 4""",
-     """    let ri: I32 = r"""),
-
-    # —— 标记落在哪 ——
-    ("G13", "标记压在父盒左沿（位置不跟子盒）",
-     """            let cx: I32 = cv.box_x - r""",
-     """            let cx: I32 = v.box_x - r"""),
-    ("G14", "标记画进子盒里（右沿越过那条左边线）",
-     """            let cx: I32 = cv.box_x - r""",
-     """            let cx: I32 = cv.box_x + r"""),
-    ("G23", "垂直中心跟父盒不跟子盒（三枚标记叠成一行）",
-     """            let cy: I32 = cv.box_y + cv.box_h / 2""",
-     """            let cy: I32 = v.box_y + v.box_h / 2"""),
-    ("G12", "不设视口（出盒的那一列没人裁）",
-     """    gfx_set_viewport(img, ctx, v.box_x, v.box_y,
-        v.box_x + v.box_w - 1, v.box_y + v.box_h - 1)
-    let i: I32 = 0""",
-     """    let i: I32 = 0"""),
+    # —— SVG/颜色/状态 ——
+    ("S1", "选中态不换颜色（on_col 失效）",
+     """            when on != 0:
+                col = on_col""",
+     """            when on != 0:
+                col = off_col"""),
+    ("S2", "选中态不换图标名（永远画未选中图标）",
+     """                when on != 0:
+                    when v.kind == WIDGET_RADIO_GROUP || v.kind == WIDGET_SELECT:
+                        nm = "radio-checked" as Ptr
+                    else:
+                        nm = "checkbox-checked" as Ptr""",
+     """                when 0 != 0:
+                    when v.kind == WIDGET_RADIO_GROUP || v.kind == WIDGET_SELECT:
+                        nm = "radio-checked" as Ptr
+                    else:
+                        nm = "checkbox-checked" as Ptr"""),
+    ("S3", "强制走字形回退（SVG 分支被关掉）",
+     """    let use_svg: I32 = 0
+    when gui_icon_current() != 0 as Ptr:
+        use_svg = 1""",
+     """    let use_svg: I32 = 0
+    when 0 != 0:
+        use_svg = 1"""),
+    ("S4", "标记尺寸不再跟字号走（固定 line_px，破坏标记/让位同尺）",
+     """    let size: I32 = s.font_px as I32
+    when size <= 0:
+        size = s.line_px as I32""",
+     """    let size: I32 = s.line_px as I32
+    when size <= 0:
+        size = s.line_px as I32"""),
 
     # —— 守卫与码 ——
-    ("G8", "单选少一条 line_px 守卫（0 也照画）",
-     """    when s.line_px as I32 <= 0:
-        return GUI_ERR_STYLE
-    let ib: GuiInner
-    let rc: I32 = gui_inner_box(w, sty, &ib as Ptr)
-    when rc != GUI_ERR_OK:
-        return rc
-    let img: HubImage = *(dst as *HubImage)
-    gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
-    return gui_group_marks_paint(dst, w, sty, gui_group_sel_index)""",
-     """    let ib: GuiInner
-    let rc: I32 = gui_inner_box(w, sty, &ib as Ptr)
-    when rc != GUI_ERR_OK:
-        return rc
-    let img: HubImage = *(dst as *HubImage)
-    gui_face_paint(img, v.box_x, v.box_y, v.box_x + v.box_w, v.box_y + v.box_h, sty)
-    return gui_group_marks_paint(dst, w, sty, gui_group_sel_index)"""),
     ("G18", "单选没样式出的是 -209 而不是 -205（两把扳手抢同一格）",
      """    when (*(w as *Widget)).kind != WIDGET_RADIO_GROUP:
         return GUI_ERR_ARG
@@ -265,7 +248,7 @@ def run():
             print(f"{cid} ANCHOR-BAD count={n} :: {desc}")
             continue
         mutated = win.replace(old, new, 1)
-        SRC.write_bytes("".join(lines[:w0]) + mutated + "".join(lines[w1:]).encode('utf-8'))
+        SRC.write_bytes(("".join(lines[:w0]) + mutated + "".join(lines[w1:])).encode('utf-8'))
         try:
             p = subprocess.run([str(HOST), str(CASE), "--run", "--quiet"],
                                capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=300)

@@ -1884,7 +1884,12 @@ static inline void hub_x11_dispatch(I32 type, I32 x, I32 y, I32 btn, I32 key, I3
 /* 泵一个事件: 返回 1=已派发, 0=无事件/忽略
  * XEvent 字段偏移 (x86-64): type@0; 按键类 x@64 y@68 button/keycode@88;
  * Expose x@40 y@44 w@48 h@52; Configure w@56 h@60; ClientMsg msg@40 data@56 */
+/* 剪贴板在自己的 X 连接上泵事件（定义在文件尾部剪贴板一节）：
+ * 主事件循环每拍顺带服务一次 CLIPBOARD 的 SelectionRequest。 */
+static inline I32 hub_clip_pump(void);
+
 static inline I32 hub_x11_poll_event(void) {
+    hub_clip_pump();
     if (!g_x11_dpy) return 0;
     typedef int (*pend_t)(char *);
     pend_t pending = (pend_t)dlsym(g_x11_lib, "XPending");
@@ -1923,11 +1928,35 @@ static inline I32 hub_x11_poll_event(void) {
         }
         if (etype == 2) {             /* KeyPress → KEY_DOWN (+可打印 KEY_CHAR) */
             long ks = lookup_ks ? lookup_ks(ev, 0) : 0;
-            hub_x11_dispatch(5, *(I32 *)(ev + 64), *(I32 *)(ev + 68), 0,
-                              (I32)(ks & 0xFF), g_x11_w, g_x11_h);
-            if (ks >= 32 && ks < 127) {
-                hub_x11_dispatch(6, *(I32 *)(ev + 64), *(I32 *)(ev + 68), 0,
-                                  (I32)ks, g_x11_w, g_x11_h);
+            /* 修饰键位（与 Win32 那条同义）：bit0 Shift / bit1 Ctrl / bit2 Alt。
+               XKeyEvent 的 state 在 +80（与 +64 x、+68 y 同一份 ABI）。 */
+            I32 xst = *(I32 *)(ev + 80);
+            I32 mods = ((xst & 1) ? 1 : 0) | ((xst & 4) ? 2 : 0) | ((xst & 8) ? 4 : 0);
+            /* X11 keysym → VK 归一化：BS 侧按 VK 码判方向键/编辑键/快捷键；
+               直接截低 8 位会把 XK_Left(0xff51) 变成 'Q'。只映射已知键，其余
+               ASCII 保持原值；Ctrl+字母把控制字符抬回 'A'..'Z' 以便快捷键匹配。 */
+            I32 vk = (I32)(ks & 0xFF);
+            if (ks == 0xff08) vk = 8;        /* BackSpace */
+            else if (ks == 0xff09) vk = 9;   /* Tab */
+            else if (ks == 0xff0d) vk = 13;  /* Return */
+            else if (ks == 0xff1b) vk = 27;  /* Escape */
+            else if (ks == 0xff50) vk = 36;  /* Home */
+            else if (ks == 0xff51) vk = 37;  /* Left */
+            else if (ks == 0xff52) vk = 38;  /* Up */
+            else if (ks == 0xff53) vk = 39;  /* Right */
+            else if (ks == 0xff54) vk = 40;  /* Down */
+            else if (ks == 0xff55) vk = 33;  /* Page_Up */
+            else if (ks == 0xff56) vk = 34;  /* Page_Down */
+            else if (ks == 0xff57) vk = 35;  /* End */
+            else if (ks == 0xff63) vk = 45;  /* Insert */
+            else if (ks == 0xffff) vk = 46;  /* Delete */
+            else if ((mods & 2) != 0 && ks >= 1 && ks <= 26) vk = (I32)ks + 64; /* Ctrl+A..Z */
+            else if ((mods & 2) != 0 && ks >= 'a' && ks <= 'z') vk = (I32)ks - 32;
+            hub_x11_dispatch(5, *(I32 *)(ev + 64), *(I32 *)(ev + 68), mods,
+                              vk, g_x11_w, g_x11_h);
+            if ((mods & 2) == 0 && (mods & 4) == 0 && ks >= 32 && ks < 127) {
+                hub_x11_dispatch(6, *(I32 *)(ev + 64), *(I32 *)(ev + 68),
+                                  0, (I32)ks, g_x11_w, g_x11_h);
             }
             return 1;
         }
@@ -3537,7 +3566,10 @@ static LRESULT CALLBACK xwin_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                取实时状态（GetKeyState）而不是从 wp/lp 反推：lp 的 bit29 是
                Alt 上下文位，Shift 要从 GetKeyState 拿才是同一把尺。 */
             xwin_dispatch(XWIN_EVT_KEY_DOWN, 0, 0,
-                          ((GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0), (I32)wp, NULL, hwnd);
+                          (((GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0)
+                           | ((GetKeyState(VK_CONTROL) & 0x8000) ? 2 : 0)
+                           | ((GetKeyState(VK_MENU) & 0x8000) ? 4 : 0)),
+                          (I32)wp, NULL, hwnd);
             return 0;
         case WM_CHAR:
             xwin_dispatch(XWIN_EVT_KEY_CHAR, 0, 0, 0, (I32)wp, NULL, hwnd);
@@ -4174,6 +4206,132 @@ static inline I32 hub_fd_read(I32 fd, Ptr buf, I32 cap) {
  * 剪贴板封装 (Windows: OpenClipboard/GetClipboardData)
  * ================================================================ */
 
+/* 剪贴板的 X11 侧（非 Windows）：**独立的一条 X 连接 + 一个隐藏窗口**。
+ * 为什么不借主窗口：同步读取要等 SelectionNotify，与主事件队列共用一条连接
+ * 就会把鼠标/按键事件吞进等待循环里。
+ * 边界（写在这里，不假装跨平台）：
+ *   · 只传文本：UTF8_STRING，回退 STRING（Latin-1 语义，我们仍给 UTF-8 字节）；
+ *   · 不支持 INCR 增量属性（超大文本会被 X 的属性上限截断）；
+ *   · 无主时不阻塞：最多等 300ms，拿不到就回 0。 */
+static char *g_clip_dpy = NULL;
+static unsigned long g_clip_win = 0;
+static unsigned long g_clip_sel = 0, g_clip_prop = 0, g_clip_utf8 = 0, g_clip_targets = 0;
+static char *g_clip_text = NULL;
+static I32 g_clip_owned = 0;
+static I32 g_clip_got = 0;
+static unsigned long g_clip_notify_prop = 0;
+
+static void hub_clip_lazy(void) {
+    typedef char *(*od_t)(char *);
+    typedef char *(*scrn_t)(char *);
+    typedef unsigned long (*root_t)(char *);
+    typedef unsigned long (*csw_t)(char *, unsigned long, int, int, unsigned, unsigned, int, unsigned long, unsigned long);
+    typedef unsigned long (*atom_t)(char *, char *, int);
+    typedef int (*cd_t)(char *);
+    od_t od;
+    scrn_t scr;
+    root_t root;
+    csw_t csw;
+    atom_t atom;
+    cd_t cd;
+    char *dpy;
+    unsigned long r, win;
+    if (g_clip_dpy != NULL || g_x11_lib == NULL) return;
+    od = (od_t)dlsym(g_x11_lib, "XOpenDisplay");
+    scr = (scrn_t)dlsym(g_x11_lib, "XDefaultScreenOfDisplay");
+    root = (root_t)dlsym(g_x11_lib, "XRootWindowOfScreen");
+    csw = (csw_t)dlsym(g_x11_lib, "XCreateSimpleWindow");
+    atom = (atom_t)dlsym(g_x11_lib, "XInternAtom");
+    if (!od || !scr || !root || !csw || !atom) return;
+    dpy = od(NULL);
+    if (!dpy) return;
+    r = root(scr(dpy));
+    win = csw(dpy, r, 0, 0, 1, 1, 0, 0, 0);
+    if (!win) {
+        cd = (cd_t)dlsym(g_x11_lib, "XCloseDisplay");
+        if (cd) cd(dpy);
+        return;
+    }
+    g_clip_dpy = dpy;
+    g_clip_win = win;
+    g_clip_sel = atom(dpy, "CLIPBOARD", 0);
+    g_clip_prop = atom(dpy, "BS_CLIP", 0);
+    g_clip_utf8 = atom(dpy, "UTF8_STRING", 0);
+    g_clip_targets = atom(dpy, "TARGETS", 0);
+}
+
+/* 泵一次剪贴板连接：服务 SelectionRequest（我们是所有者）、收下 SelectionNotify。
+ * 回 1 = 处理过事件，0 = 没有。主循环每拍调它一次。 */
+static inline I32 hub_clip_pump(void) {
+    typedef int (*pend_t)(char *);
+    typedef void (*next_t)(char *, char *);
+    typedef int (*cp_t)(char *, unsigned long, unsigned long, unsigned long, int, int, char *, int);
+    typedef int (*se_t)(char *, unsigned long, int, long, char *);
+    typedef int (*flush_t)(char *);
+    pend_t pend;
+    next_t next;
+    I32 did = 0;
+    if (g_clip_dpy == NULL) return 0;
+    pend = (pend_t)dlsym(g_x11_lib, "XPending");
+    next = (next_t)dlsym(g_x11_lib, "XNextEvent");
+    if (!pend || !next) return 0;
+    while (pend(g_clip_dpy) > 0) {
+        unsigned char ev[192];
+        I32 et;
+        memset(ev, 0, sizeof ev);
+        next(g_clip_dpy, (char *)ev);
+        et = *(I32 *)(ev + 0);
+        if (et == 30) {                 /* SelectionRequest */
+            /* XSelectionRequestEvent：owner@32 requestor@40 selection@48
+               target@56 property@64 time@72（比 SelectionNotify 多一格 owner）。 */
+            unsigned long req = *(unsigned long *)(ev + 40);
+            unsigned long sel_in = *(unsigned long *)(ev + 48);
+            unsigned long target = *(unsigned long *)(ev + 56);
+            unsigned long prop = *(unsigned long *)(ev + 64);
+            unsigned long tstamp = *(unsigned long *)(ev + 72);
+            unsigned char ne[192];
+            I32 reply = 0;
+            cp_t cp = (cp_t)dlsym(g_x11_lib, "XChangeProperty");
+            se_t se = (se_t)dlsym(g_x11_lib, "XSendEvent");
+            flush_t fl = (flush_t)dlsym(g_x11_lib, "XFlush");
+            if (prop == 0) prop = target;
+            if (cp != NULL && req != 0) {
+                if (target == g_clip_targets) {
+                    unsigned long atoms[2];
+                    atoms[0] = g_clip_utf8;
+                    atoms[1] = 31;             /* XA_STRING */
+                    cp(g_clip_dpy, req, prop, g_clip_targets, 32, 0,
+                       (char *)atoms, 2);
+                    reply = 1;
+                } else if ((target == g_clip_utf8 || target == 31) && g_clip_text != NULL) {
+                    cp(g_clip_dpy, req, prop, target, 8, 0,
+                       g_clip_text, (int)strlen(g_clip_text));
+                    reply = 1;
+                }
+            }
+            if (se != NULL && req != 0) {
+                memset(ne, 0, sizeof ne);
+                *(I32 *)(ne + 0) = 31;              /* SelectionNotify */
+                *(char **)(ne + 24) = g_clip_dpy;
+                *(unsigned long *)(ne + 32) = req;
+                *(unsigned long *)(ne + 40) = sel_in;
+                *(unsigned long *)(ne + 48) = target;
+                *(unsigned long *)(ne + 56) = reply ? prop : 0;
+                *(unsigned long *)(ne + 64) = tstamp;
+                se(g_clip_dpy, req, 0, 0, (char *)ne);
+            }
+            if (fl != NULL) fl(g_clip_dpy);
+        } else if (et == 31) {          /* SelectionNotify */
+            g_clip_got = 1;
+            g_clip_notify_prop = *(unsigned long *)(ev + 56);
+        } else if (et == 29) {          /* SelectionClear：别人接管了 */
+            g_clip_owned = 0;
+        }
+        did = 1;
+    }
+    return did;
+}
+
 /* 读取系统剪贴板文本到调用方提供的缓冲区，返回实际写入长度(不含\0)。
  * 当 buf==null 或 cap<=0 时仅返回所需长度，不写入。
  * 失败或剪贴板非文本时返回 0。 */
@@ -4196,8 +4354,54 @@ static inline I32 hub_clip_get_text(char* buf, I32 cap) {
     CloseClipboard();
     return len;
 #else
-    (void)buf; (void)cap;
-    return 0;
+    typedef int (*cs_t)(char *, unsigned long, unsigned long, unsigned long, unsigned long, unsigned long);
+    typedef int (*gwp_t)(char *, unsigned long, unsigned long, long, long, int, unsigned long,
+                         unsigned long *, int *, unsigned long *, unsigned long *, unsigned char **);
+    typedef int (*xf_t)(char *, char *);
+    cs_t cs;
+    I32 waited = 0;
+    hub_clip_lazy();
+    if (g_clip_dpy == NULL) return 0;
+    if (g_clip_owned && g_clip_text != NULL) {
+        I32 len = (I32)strlen(g_clip_text);
+        if (buf != NULL && cap > 0) {
+            I32 n = len < cap - 1 ? len : cap - 1;
+            memcpy(buf, g_clip_text, (size_t)n);
+            buf[n] = '\0';
+            len = n;
+        }
+        return len;
+    }
+    cs = (cs_t)dlsym(g_x11_lib, "XConvertSelection");
+    if (!cs) return 0;
+    g_clip_got = 0;
+    g_clip_notify_prop = 0;
+    cs(g_clip_dpy, g_clip_sel, g_clip_utf8, g_clip_prop, g_clip_win, 0);
+    while (!g_clip_got && waited < 300) {
+        if (!hub_clip_pump()) hub_sleep_ms(1);
+        waited = waited + 1;
+    }
+    if (!g_clip_got || g_clip_notify_prop == 0) return 0;
+    {
+        gwp_t gwp = (gwp_t)dlsym(g_x11_lib, "XGetWindowProperty");
+        xf_t xf = (xf_t)dlsym(g_x11_lib, "XFree");
+        unsigned long type = 0, nitems = 0, after = 0;
+        int fmt = 0;
+        unsigned char *data = NULL;
+        I32 len = 0;
+        if (!gwp || !xf) return 0;
+        if (gwp(g_clip_dpy, g_clip_win, g_clip_notify_prop, 0, 0x1FFFFF, 1, 0,
+                &type, &fmt, &nitems, &after, &data) != 0 || data == NULL) return 0;
+        len = (I32)nitems;
+        if (buf != NULL && cap > 0) {
+            I32 n = len < cap - 1 ? len : cap - 1;
+            memcpy(buf, data, (size_t)n);
+            buf[n] = '\0';
+            len = n;
+        }
+        xf(g_clip_dpy, (char *)data);
+        return len;
+    }
 #endif
 }
 
@@ -4220,8 +4424,26 @@ static inline I32 hub_clip_set_text(char* text) {
     CloseClipboard();
     return 1;
 #else
-    (void)text;
-    return 0;
+    typedef int (*sso_t)(char *, unsigned long, unsigned long, unsigned long);
+    typedef unsigned long (*gso_t)(char *, unsigned long);
+    sso_t sso;
+    gso_t gso;
+    I32 n;
+    char *copy;
+    hub_clip_lazy();
+    if (g_clip_dpy == NULL) return 0;
+    sso = (sso_t)dlsym(g_x11_lib, "XSetSelectionOwner");
+    gso = (gso_t)dlsym(g_x11_lib, "XGetSelectionOwner");
+    if (!sso || !gso) return 0;
+    n = (I32)strlen(text);
+    copy = (char *)malloc((size_t)n + 1);
+    if (!copy) return 0;
+    memcpy(copy, text, (size_t)n + 1);
+    if (g_clip_text) free(g_clip_text);
+    g_clip_text = copy;
+    sso(g_clip_dpy, g_clip_sel, g_clip_win, 0);
+    g_clip_owned = (gso(g_clip_dpy, g_clip_sel) == g_clip_win) ? 1 : 0;
+    return g_clip_owned;
 #endif
 }
 

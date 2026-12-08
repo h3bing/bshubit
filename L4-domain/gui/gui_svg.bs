@@ -8,6 +8,8 @@
 #   把注册条目（顶层 `vec` 数组：门牌 → 名字）的片段解析成 **1/256 定点、已平坦化的
 #   节点段**（move/line/close，与 `HubGPath` 节点同形同尺），绘制时 `gui_svg_paint`
 #   **现描**进表面——颜色不是烘死的，是绘制那一格的 `fg`（与文字同一条上色口径）。
+#   小图标（临时面 ≤ GSVG_AA_MAX）走 **GSVG_AA× 超采样**再按块平均覆盖率混回，
+#   边缘不再是 1-bit 锯齿；超上限���回 1× 直描（两条腿共用同一个段循环）。
 #   与 `hub_font_render` 同构：矢量轮廓 → 引擎自己的光栅化 → 前景色上屏；差别只在
 #   字形懒烘成图集缓存、图标每帧现描（一格 24×24、每帧几个图标，量级与铺脸同级）。
 #   七条判断：
@@ -58,6 +60,8 @@ const SVG_NODE_MAX: I32 = 8192          # 单段节点上限（弧采样一条�
 const SVG_SEG_MAX: I32 = 64             # 单片段的段（元素）数上限
 const SVG_STEP: I32 = 32                # 弧采样步长：1/8 弧度（12px 半径的弦 sag < 0.1px）
 const SVG_SAMPLE_MAX: I32 = 64          # 一条弧的采样点上限（2π 全圆 51 点）
+const GSVG_AA: I32 = 4                  # 超采样倍数（4 → 每像素 16 个子样）
+const GSVG_AA_MAX: I32 = 512            # 临时面单边上限（512×512×4 = 1 MiB）；超过退回 1× 直描
 
 # 现描成本探针：累计毫秒 + 调用次数，默认静默、不进任何金标；BS_GUI_TIMING 才由
 # demo 读出来回答「每帧现描 SVG 到底占了绘制的几成」。次数是确定性的，毫秒不是。
@@ -1357,12 +1361,10 @@ fn gui_svg_parse_fragment(text: Ptr, dfl: SvgDefaults, out: Ptr) -> I32:
 # 十、绘制：一份几何 → 表面像素（色 = 调用方的 fg）
 # ----------------------------------------------------------------
 
-fn gui_svg_paint_inner(img: HubImage, g: Ptr, dx: I32, dy: I32, fore: HubColor) -> I32:
-    when g == 0:
-        return GUI_ERR_ARG
+# 一段几何画进 img：变换原点 (ox,oy)、缩放 sc（1/256 定点），视口显式给出。
+# 1× 直描与超采样临时面共用这一条腿 —— 两处各写一遍就会在描边宽度上漂。
+fn gui_svg_draw_segs(img: HubImage, g: Ptr, ox: I32, oy: I32, sc: I32, fore: HubColor, vx0: I32, vy0: I32, vx1: I32, vy1: I32) -> I32:
     let gm: SvgGeom = *(g as *SvgGeom)
-    when gm.w <= 0 || gm.h <= 0 || gm.segs == 0 as Ptr || gm.seg_n <= 0:
-        return GUI_ERR_SURFACE
     let total: I32 = 0
     let bad: I32 = 0
     let k: I32 = 0
@@ -1381,9 +1383,8 @@ fn gui_svg_paint_inner(img: HubImage, g: Ptr, dx: I32, dy: I32, fore: HubColor) 
             p.len = nl
             p.cap = nl
             let ctx: HubCtx = hub_ctx_create()
-            # 墨不出格：钉在图标矩形里（与图集 blit 同一张契约）
-            gfx_set_viewport(img, ctx, dx, dy, dx + gm.w - 1, dy + gm.h - 1)
-            gfx_set_transform(ctx, dx, dy, GSVG_ONE, GSVG_ONE)
+            gfx_set_viewport(img, ctx, vx0, vy0, vx1, vy1)
+            gfx_set_transform(ctx, ox, oy, sc, sc)
             gfx_set_cap_join(ctx, HUB_GFX_CAP_ROUND, HUB_GFX_JOIN_ROUND)
             gfx_set_fill_rule(ctx, HUB_GFX_FILL_NONZERO)
             gfx_set_pen(ctx, fore)
@@ -1394,10 +1395,13 @@ fn gui_svg_paint_inner(img: HubImage, g: Ptr, dx: I32, dy: I32, fore: HubColor) 
                 else:
                     total = total + rf
             when ss2 != 0:
-                let wd: I32 = (sww + 128) >> 8      # 设备像素（1:1 变换下 = 单位宽四舍五入）
-                when wd < 1:
-                    wd = 1
-                gfx_set_width(ctx, wd)
+                # 设备宽 = 单位宽 × 缩放，**不取整**：sww 与 sc 都是 1/256 定点，
+                # sww*sc 是 1/65536 像素 ⇒ 除以 256 得 1/256 像素，交给小数线宽口。
+                # 超采样时这一格的分辨率是 1/1024 目标像素，描边粗细不再跳整格。
+                let wfx: I32 = (sww * sc) / 256
+                when wfx < 256:
+                    wfx = 256
+                gfx_set_width_fx(ctx, wfx)
                 let rs: I32 = gfx_stroke_path(img, ctx, p)
                 when rs < 0:
                     bad = 1
@@ -1409,11 +1413,126 @@ fn gui_svg_paint_inner(img: HubImage, g: Ptr, dx: I32, dy: I32, fore: HubColor) 
         return GUI_ERR_SURFACE
     return total
 
+# 超采样合成：先按 GSVG_AA 倍画进一张 RGBA 临时面，再把每个 AA×AA 块的平均
+# 覆盖度混回目标。只在临时面不超上限时走这条腿，否则退回 1× 直描。
+# 返回「落过墨的目标像素数」（与 1× 腿的跨度计数不同义，见调用处注释）。
+fn gui_svg_paint_aa(img: HubImage, g: Ptr, dx: I32, dy: I32, sc: I32, tw: I32, th: I32, fore: HubColor, vx0: I32, vy0: I32, vx1: I32, vy1: I32) -> I32:
+    let aw: I32 = tw * GSVG_AA
+    let ah: I32 = th * GSVG_AA
+    let tmp: HubImage = hub_image_create(aw as U32, ah as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when tmp.width == 0:
+        return GUI_ERR_NOMEM
+    let tx0: I32 = (vx0 - dx) * GSVG_AA
+    let ty0: I32 = (vy0 - dy) * GSVG_AA
+    let tx1: I32 = (vx1 - dx + 1) * GSVG_AA - 1
+    let ty1: I32 = (vy1 - dy + 1) * GSVG_AA - 1
+    let rr: I32 = gui_svg_draw_segs(tmp, g, 0, 0, sc * GSVG_AA, fore, tx0, ty0, tx1, ty1)
+    when rr < 0:
+        hub_image_free(tmp)
+        return rr
+    let area: I32 = GSVG_AA * GSVG_AA
+    let fa: I32 = fore.a as I32
+    let ink: I32 = 0
+    let ty: I32 = 0
+    loop:
+        when ty >= th:
+            break
+        let gy: I32 = dy + ty
+        let tx: I32 = 0
+        loop:
+            when tx >= tw:
+                break
+            let gx: I32 = dx + tx
+            when gx >= vx0 && gx <= vx1 && gy >= vy0 && gy <= vy1:
+                let sum: I32 = 0
+                let sy: I32 = 0
+                loop:
+                    when sy >= GSVG_AA:
+                        break
+                    let sx: I32 = 0
+                    loop:
+                        when sx >= GSVG_AA:
+                            break
+                        let c: HubColor = hub_image_pixel_color(tmp,
+                            (tx * GSVG_AA + sx) as U32, (ty * GSVG_AA + sy) as U32)
+                        sum = sum + (c.a as I32)
+                        sx = sx + 1
+                    sy = sy + 1
+                when sum > 0 && fa > 0:
+                    # 每格已覆盖子样的 alpha 之和 = 覆盖子样数 × fore.a
+                    let cov: I32 = (sum * 255) / (area * fa)
+                    when cov > 255:
+                        cov = 255
+                    let col: HubColor = hub_color_scale_alpha(fore, cov as U8)
+                    let dst: HubColor = hub_image_pixel_color(img, gx as U32, gy as U32)
+                    hub_image_set_pixel_color(img, gx as U32, gy as U32, hub_color_blend(col, dst))
+                    ink = ink + 1
+            tx = tx + 1
+        ty = ty + 1
+    hub_image_free(tmp)
+    return ink
+
+fn gui_svg_paint_inner(img: HubImage, g: Ptr, dx: I32, dy: I32, size: I32, fore: HubColor, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
+    when g == 0:
+        return GUI_ERR_ARG
+    let gm: SvgGeom = *(g as *SvgGeom)
+    when gm.w <= 0 || gm.h <= 0 || gm.segs == 0 as Ptr || gm.seg_n <= 0:
+        return GUI_ERR_SURFACE
+    # 目标尺寸：0 或等于 viewBox 宽 = 1:1（旧口径逐字节不变）；否则按比例缩放。
+    # 变换与视口用同一把尺，墨仍不出目标矩形。
+    let sc: I32 = GSVG_ONE
+    let tw: I32 = gm.w
+    let th: I32 = gm.h
+    when size > 0 && size != gm.w:
+        sc = (size * GSVG_ONE) / gm.w
+        tw = size
+        th = (gm.h * sc) / GSVG_ONE
+        when th < 1:
+            th = 1
+    # 墨不出格：钉在图标矩形里（与图集 blit 同一张契约）；
+    # 有外部裁剪（标记列要留在父盒里）时取交集，空交集整枚不画。
+    let vx0: I32 = dx
+    let vy0: I32 = dy
+    let vx1: I32 = dx + tw - 1
+    let vy1: I32 = dy + th - 1
+    when cx0 <= cx1 && cy0 <= cy1:
+        when cx0 > vx0:
+            vx0 = cx0
+        when cy0 > vy0:
+            vy0 = cy0
+        when cx1 < vx1:
+            vx1 = cx1
+        when cy1 < vy1:
+            vy1 = cy1
+        when vx0 > vx1 || vy0 > vy1:
+            return 0
+    # 小图标走超采样（边缘不再是 1-bit 锯齿）；超出临时面上限就直描。
+    when tw * GSVG_AA <= GSVG_AA_MAX && th * GSVG_AA <= GSVG_AA_MAX:
+        return gui_svg_paint_aa(img, g, dx, dy, sc, tw, th, fore, vx0, vy0, vx1, vy1)
+    return gui_svg_draw_segs(img, g, dx, dy, sc, fore, vx0, vy0, vx1, vy1)
+
 # 唯一对外的落墨口：包一层计时，像素口径与 inner 一字不差（失败也计一次，
 # 让「画不出来」也出现在分母里，不能只统计成功帧）。
 fn gui_svg_paint(img: HubImage, g: Ptr, dx: I32, dy: I32, fore: HubColor) -> I32:
     let t0: I64 = hub_time_millis()
-    let r: I32 = gui_svg_paint_inner(img, g, dx, dy, fore)
+    let r: I32 = gui_svg_paint_inner(img, g, dx, dy, 0, fore, 1, 0, 0, 0)
+    GSVG_MS = GSVG_MS + (hub_time_millis() - t0)
+    GSVG_CALLS = GSVG_CALLS + 1
+    return r
+
+# 缩放到目标宽（正方 viewBox 时就是目标边长）：标记列、按钮图标这类要跟着字号走的
+# 场合用它；1:1 的旧调用点仍走 gui_svg_paint，像素逐字节不变。
+fn gui_svg_paint_size(img: HubImage, g: Ptr, dx: I32, dy: I32, size: I32, fore: HubColor) -> I32:
+    let t0: I64 = hub_time_millis()
+    let r: I32 = gui_svg_paint_inner(img, g, dx, dy, size, fore, 1, 0, 0, 0)
+    GSVG_MS = GSVG_MS + (hub_time_millis() - t0)
+    GSVG_CALLS = GSVG_CALLS + 1
+    return r
+
+# 缩放到目标宽并裁进给定矩形（标记列用：墨不许出父盒）。
+fn gui_svg_paint_size_clip(img: HubImage, g: Ptr, dx: I32, dy: I32, size: I32, fore: HubColor, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
+    let t0: I64 = hub_time_millis()
+    let r: I32 = gui_svg_paint_inner(img, g, dx, dy, size, fore, cx0, cy0, cx1, cy1)
     GSVG_MS = GSVG_MS + (hub_time_millis() - t0)
     GSVG_CALLS = GSVG_CALLS + 1
     return r
