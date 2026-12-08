@@ -253,6 +253,12 @@ checkbox 四件输入件、divider 分节、按钮的禁用件与可用件同屏
 两级边距由此成立。页签 6×78 + 5×4 = 488 铺满、未选中浅灰/选中主色；页体 `grow:fill`
 吃余高；表格列对齐靠「每行一个 `dir:h` 容器 + 固定列宽 140/120/120 + 数值列 `align:end`」，
 不靠空格。列表高度取行高整倍数（半行露头比「看不到第 6 行」更像画坏了）。
+★运行期覆盖（2026-12-08）：分隔条拖动**不改页面 JSON**，而是给 `gui_app` 一条
+`gui_app_basis_override(id, basis)` —— 每帧 `gui_frame_specs` 出表之后按**前序**
+把同名节点那一行的 `basis` 改掉，换树（`gui_app_show_frame`）即清。拖动事件由
+装配层把「按下链没消费的 MOTION」交给应用处理器（`gui_app_current_event()` 给出
+当前事件），所以分隔条就是一枚透明样式的 `button`，也能收到拖动；侧栏宽度落在
+`tests/probe/split_probe.bs` 的四行读数（200 → 拖到 260 → 抬起后 260 → 换帧 200）。
 
 ### 3.4 真窗口与自交互：默认开窗 / `--selfplay`
 
@@ -856,7 +862,7 @@ A2UI 是 agent ↔ GUI 之间**传递 UI 树**的协议（范式 §7.2）；ACP 
 | `resource/fonts/*.ttf` | 字体本体（现有 `LXGWWenKai-Regular.ttf`，18 MB，**OFL 许可随附**） | 只读装载；`OFL.txt` 必须与字体同目录交付 |
 | `resource/icons.json`（**已建**，由 `tests/tools/icons_bake.bs` 烘出） | 图标库：`{"version":1,"atlas":"icons.png","icons":[{"icon":10,"id":"send","x":16,"y":0,"w":16,"h":16,"advance":16}]}` —— 每条目**两把号**：`icon` 是**门牌**（帧与主题里 `icon` 那一格引用的就是它），`id` 是给人和工具读的名字 | **JSON 文本，不硬编码进 C**（范式 §6.3「resource 目录下 JSON 格式的图标库，不要自绘」）；`icon` 与 `id` 各自全库唯一（撞门牌 = 帧里那个数同时指两块像素），键序即文件序（确定性契约）；未注册门牌 → `GUI_ERR_ICON`；`version` 只认 1；`atlas` 只准是**一个文件名**（带 `/` 直接 -204，「图集在哪」只有一种拼法） |
 | `resource/icons.png`（**已建**，8292 B，64×32 RGBA8） | 图集本体；八格图标：六个 16×16（`stop/send/up/pause/menu/caret`… 见 `G_ICON_TBL`）+ 一个 8×16（`ok`）+ 一个 16×8（`rule`） | 与 `icons.json` **同一次工具产出**（一张表同时产像素与文档，不存在「改了表没改图」）；运行期**只贴不画** —— 本层没有任何画一笔的腿；矩形越出图集 → -216（`hub_image_blit` 在边上静默裁剪，装载时不拦就看不出来） |
-| `resource/themes/<name>.json`（**已建**：classic / light / modern / webadmin） | 主题参数（下面那份 schema） | 档位名是 `s` 字段可引用的符号；**装载失败整篇不收，不许内置默认主题兜底**（兜底会掩盖主题文件缺失，画出「看起来对」的界面）；坏在哪一格就报那一格的码 |
+| `resource/themes/<name>.json`（**已建**：classic / light / modern / webadmin） | 主题参数（下面那份 schema）。四套各有身份：webadmin = 冷灰蓝底 + 靛蓝主色 + 大圆角(12)；modern = 近白蓝底 + 亮蓝(9)；classic = 暖纸底 + 藏青 + 方角(4)；light = 纯白高对比 + 黑主色 + 直角(2) | 档位名是 `s` 字段可引用的符号；**装载失败整篇不收，不许内置默认主题兜底**（兜底会掩盖主题文件缺失，画出「看起来对」的界面）；坏在哪一格就报那一格的码 |
 | `config/gui.json` | 交付配置：后端选择（`x11`/`win32`/`headless`）、窗口尺寸、帧预算 ms、缩放 | 照 `bin/bshost.json` 的既有惯例：**密钥永不入配置文件**（agent 侧 `providers.json` 同规） |
 | `.gui/cache/glyph/`（可关） | 字形烘焙位图落盘缓存（可选，P3 再决定） | 默认**不落盘**：内存 256 槽 + 淘汰已够（§九），落盘会引入版本失效问题 |
 

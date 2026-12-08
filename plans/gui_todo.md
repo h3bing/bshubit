@@ -38,6 +38,10 @@
 - [x] **发送即清空输入框**：`gui_input_clear`（一步清缓冲/归零光标/撤选区），
       发送成功才清、失败保留原文。证据：`input_sel_probe` 的 `input-clear`（19/19）。
 - [x] **键盘也能互斥展开**：`gui_app` 的键盘激活回调扩到 `collapse`（Enter/Space）。
+- [x] **分隔条拖动改侧栏宽**：`gui_app_basis_override` 在规格表出表后按前序改
+      `basis`，换帧即清；装配层把未消费的 MOTION 交给应用处理器，分隔条是透明
+      `button`。证据：`tests/probe/split_probe.bs`（`w0=200 w1=260 w2=260 w3=200`，
+      接入 `bsclient_pages_gate.sh`）。
 - [x] **无控件阴影**：`webadmin` 主题 `shadow` 4 → 0（modern/light/classic 本就不写）。
 - [x] **SVG 超采样抗锯齿 + 小数线宽**：小图标 4× 超采样后按块平均覆盖率混回（`GSVG_AA=4`、
       `GSVG_AA_MAX=512`；超上限退回 1×）。两腿共用 `gui_svg_draw_segs`，描边宽度只有一份公式。
@@ -97,6 +101,13 @@
 - [x] **字形缓存 LRU**：256 槽表满淘汰最久未用（代码早已落地，README 三处过时说「无淘汰」已改正）。
 - [x] **脏矩形**：已在装配层落地（两张 512 槽逐节点签名、脏区并集、scratch 面重画后逐行拷回；G50–G52 逐字节对表）。README §3.1/§九 的「全库无」是过时断言，已改正。
 - [ ] **离屏面与 `present`**（A1）：除 `GuiSurface` 外的离屏合成。**已裁决暂不落地**（理由记入 `L6-app/gui/README.md` §十四 G11）：单共享面 + 各件自裁已满足；逐控件离屏会改变混合次序并重订全部像素金标，用户可见收益为零。真要分组透明/圆角裁剪时再单独立案。
+- [x] **控件底板去重（第 7 点方案的实测）**：容器脸改成透明（只留边框），控件仍只画前景/边框。
+      实测（xvfb 真窗口，两帧累计）：`face 135ms → 31ms`，`paint 256ms → 154ms`，
+      重排那一帧 `95ms → 42ms`。结论：背景归布局确实省掉大半脸绘制；但主成本随后落到
+      文字（42ms）与烘字（51ms，首帧一次性）。
+- [x] **启动计时与慢帧日志**：窗口路径启动打 `init/首帧/重排/agent` 四段毫秒 +
+      `text/face/svg` 分项；`BS_SLOW_MS=N` 打开逐慢帧日志（paint/present/bake/layout）。
+      本机读数：init=29ms 首帧=145ms 重排=42ms agent=1ms（agent 不是启动慢的主因）。
 - [x] **可变行高列表**：滚动窗口在同高时走原快速路径，行高不齐时按真实累计高判窗
       （整行入窗才显示）。证据：`tests/probe/list_varh_probe.bs` 三档滚动逐格对表，
       已接进 `bsclient_pages_gate.sh`。回收窗口在本架构不适用：子件由服务端树给定，本层做的是窗口化布局（窗外行落零盒）。

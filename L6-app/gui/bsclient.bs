@@ -80,6 +80,12 @@ let BC_SID: Ptr = 0 as Ptr
 let BC_INITED: I32 = 0
 let BC_READY: I32 = 0
 let BC_REQID: I32 = 1
+# 慢帧诊断（BS_SLOW_MS=N 打开）：-1 = 环境还没读，0 = 关。四个累计毫秒取差。
+let BC_SLOW_MS: I32 = 0 - 1
+let BC_T_PAINT: I64 = 0
+let BC_T_PRESENT: I64 = 0
+let BC_T_BAKE: I64 = 0
+let BC_T_LAYOUT: I64 = 0
 let BC_WATCH: I32 = 0
 let BC_POLL_MS: I32 = 200
 let BC_FP: I64 = 0
@@ -1238,6 +1244,39 @@ fn bc_acp_on_frame(ch: Ptr, line: Ptr, uctx: Ptr) -> Void:
                 rpc_out_free(o)
     rpc_req_free(req)
     return
+# 慢帧诊断：BS_SLOW_MS 毫秒为界，把一帧的四个累计计时取差打一行。
+# paint=画像素 / present=上屏 / bake=烘字 / layout=盒求解 —— 一行就分得清是渲染慢、
+# 上屏慢还是缓存没命中（bake 大 = 字形缓存没命中）。
+fn bc_slow_probe() -> Void:
+    when BC_SLOW_MS < 0:
+        BC_SLOW_MS = 0
+        let v: Ptr = hub_getenv("BS_SLOW_MS" as Ptr)
+        when v != 0:
+            BC_SLOW_MS = bc_parse_int(v)
+        BC_T_PAINT = gui_app_ms_paint()
+        BC_T_PRESENT = gui_app_ms_present()
+        BC_T_BAKE = gui_app_ms_bake()
+        BC_T_LAYOUT = gui_app_ms_layout()
+        return
+    when BC_SLOW_MS <= 0:
+        return
+    let p: I64 = gui_app_ms_paint()
+    let pr: I64 = gui_app_ms_present()
+    let bk: I64 = gui_app_ms_bake()
+    let ly: I64 = gui_app_ms_layout()
+    let dp: I64 = p - BC_T_PAINT
+    let dpr: I64 = pr - BC_T_PRESENT
+    let db: I64 = bk - BC_T_BAKE
+    let dl: I64 = ly - BC_T_LAYOUT
+    when dp + dpr + db + dl >= BC_SLOW_MS as I64:
+        hub_fprintf(hub_stderr(), "bsclient: 慢帧 paint=%dms present=%dms bake=%dms layout=%dms\n" as Ptr,
+            dp as I32, dpr as I32, db as I32, dl as I32)
+    BC_T_PAINT = p
+    BC_T_PRESENT = pr
+    BC_T_BAKE = bk
+    BC_T_LAYOUT = ly
+    return
+
 fn bc_idle(tick: I32) -> Void:
     when BC_CH != 0:
         agent_pump(BC_CH, bc_acp_on_frame, 0 as Ptr)
@@ -1254,6 +1293,7 @@ fn bc_idle(tick: I32) -> Void:
                 else:
                     hub_fprintf(hub_stderr(), "bsclient: initialize 重试 %d\n" as Ptr, BC_TRIES)
                     bc_send_initialize()
+    bc_slow_probe()
     return
 # 把 agent 配置翻译成 argv 尾：凭据走环境变量（避免 /proc/<pid>/cmdline 泄露），
 # 其余走命令行。空串一律不传，让 bsagent 用它自己的默认。
@@ -1492,6 +1532,22 @@ fn bc_on_event(hit: Ptr, kind: I32) -> I32:
     let id: Ptr = widget_node_id(hit)
     when id == 0:
         return 0
+    # 侧栏/工作区之间的分隔条：拖动改布局覆盖（按下链已经在分隔条上，
+    # 装配层只把「没被控件消费的 MOTION」交到这里）。
+    # 宽度 = 指针 x − 根 margin(8)，钳在 [200, 520]（工作区至少留出可读宽度）。
+    when hub_str_eq(id, "split" as Ptr) == true:
+        let evp: Ptr = gui_app_current_event()
+        when evp != 0:
+            let se: GuiEvent = *(evp as *GuiEvent)
+            when se.kind == DEV_MOTION:
+                let nw: I32 = se.x - 8
+                when nw < 200:
+                    nw = 200
+                when nw > 520:
+                    nw = 520
+                gui_app_basis_override("side" as Ptr, nw)
+                return 1
+        return 0
     when bc_accordion_sync(gui_app_root(), id) != 0:
         return 0
     let ti: I32 = bc_tab_index(id)
@@ -1531,20 +1587,32 @@ fn bc_run_window() -> I32:
         BC_ICONS = BC_ICONS_DEF
     when BC_THEME_FILE == 0:
         BC_THEME_FILE = BC_THEME_DEF
+    let t0: I64 = hub_time_millis()
     let rc: I32 = gui_app_init(BC_TTF, BC_ICONS, BC_THEME_FILE, "win32" as Ptr, "ByteStream Client" as Ptr, BC_W, BC_H)
     when rc != 0:
         hub_fprintf(hub_stderr(), "bsclient: 窗口装配失败（步 %d）\n" as Ptr, rc)
         return 1
+    let t1: I64 = hub_time_millis()
     gui_app_set_handler(bc_on_event)
     gui_app_set_idle_tick(bc_idle)
     when gui_app_show_frame(bc_frame_at(0)) != GUI_ERR_OK:
         bc_errln("首帧装配失败" as Ptr)
         gui_app_shutdown()
         return 1
+    let t2: I64 = hub_time_millis()
     # 开局六段全收，再重画一次让布局按「只展开一段」重解（show_frame 已画过一帧）。
     bc_accordion_init(gui_app_root())
     gui_app_repaint()
+    let t3: I64 = hub_time_millis()
     bc_start_agent()
+    let t4: I64 = hub_time_millis()
+    # 启动计时：四段各自花钱，别把「开窗口」与「等 agent」混成一个慢。
+    hub_fprintf(hub_stderr(), "bsclient: 启动计时 init=%dms 首帧=%dms 重排=%dms agent=%dms | paint=%dms present=%dms bake=%dms layout=%dms\n" as Ptr,
+        (t1 - t0) as I32, (t2 - t1) as I32, (t3 - t2) as I32, (t4 - t3) as I32,
+        gui_app_ms_paint() as I32, gui_app_ms_present() as I32,
+        gui_app_ms_bake() as I32, gui_app_ms_layout() as I32)
+    hub_fprintf(hub_stderr(), "bsclient: 绘制分项 text=%dms face=%dms svg=%dms\n" as Ptr,
+        gui_surface_ms_text() as I32, gui_surface_ms_face() as I32, gui_svg_ms() as I32)
     let erc: I32 = gui_app_run()
     bc_stop_agent()
     hub_fprintf(hub_stderr(), "bsclient: 窗口退出 rc=%d 帧=%d present=%d 事件=%d\n" as Ptr, erc, gui_app_frames(), gui_app_presents(), gui_app_events())

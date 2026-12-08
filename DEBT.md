@@ -305,7 +305,8 @@
 - 消账: 走的是第二条路但不碰 `GuiStyle` —— 阴影作为 `GuiTheme.shadow`（主题文档顶层
   整数 0..8，占 `GuiTheme` 原来的 `reserved` 空格），`gui_face_paint` 一处画两圈错位
   圆角矩形；`GuiStyle` 44 字节、帧 `s` 词表、现存三篇主题与像素金标一字未动。
-  `webadmin.json` 用 `shadow:3` 落现代 Web 后台的卡片抬升感；`gui_theme_shadow`
+  `webadmin.json` 当时用 `shadow:3` 落现代 Web 后台的卡片抬升感（2026-12-08 按用户
+  「暂时不要控件阴影」归 0；能力仍在，改回一个数即可）；`gui_theme_shadow`
   门禁用盒外一点的实测 RGB 证伪（有档必暗、无档必纯白），不是目视判定
 - 现状：§416 把外观基线切到 `resource/themes/modern.json`（8/10/14 三档圆角、
   浅边 `#E4E8EE`、accent `#2E6BFF`），页面底色也从字面量收回主题基线 bg；

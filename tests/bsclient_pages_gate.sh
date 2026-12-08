@@ -16,7 +16,9 @@
 #   list_varh_probe 三行 20/40/20 在三档滚动下逐格对表 —— 窗口按真实行高判；
 #   input_sel_probe 选区/剪贴板/词编辑/控制字符 19 项全过；
 #   accordion_probe 三枚 collapse 一枚收起：收起段只占 20 行高、另两枚平分剩余，
-#                  全部展开时 66/67/67 —— 手风琴的空间重分配真的发生在布局里。
+#                  全部展开时 66/67/67 —— 手风琴的空间重分配真的发生在布局里；
+#   split_probe    分隔条拖动 200→260，抬起后悬停不再改，换帧清回 200
+#                  —— 侧栏宽度是真的可拖，不是画了一条线。
 # 负臂（证明门不是恒真）：把发送按钮的文案换成一枚 WenKai 没有的字形（☑，README/H 节
 # 探针在册），同一命令必须报 failed>0。若哪天字体补了这枚字形，负臂会先红，
 # 提醒改用它 —— 恒真的负臂等于没有负臂（§291/§423 同族）。
@@ -108,6 +110,19 @@ if [ -x "$BSHOST" ]; then
     else
         echo "FAIL [accordion]: 探针跑不起来"
         tail -3 "$D/accord.out"
+        fail=1
+    fi
+fi
+
+# ---- 分隔条拖动：运行期布局覆盖（200 → 拖到 260 → 换帧清回 200） ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/split_probe.bs --run --quiet >"$D/split.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/split.out" | tail -1)
+        echo "读数 [split]: $got"
+        [ "$got" = "w0=200 w1=260 w2=260 w3=200 " ] || { echo "FAIL [split]: 拖动/清覆盖读数不符：$got"; fail=1; }
+    else
+        echo "FAIL [split]: 探针跑不起来"
+        tail -3 "$D/split.out"
         fail=1
     fi
 fi
