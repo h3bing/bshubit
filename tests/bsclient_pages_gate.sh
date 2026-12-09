@@ -11,14 +11,22 @@
 #   尺寸那两档钉的是 `margin` 四边内缩之后的响应式：内容宽高都随窗口变，
 #   子件仍是 cross:0 撑满，不许因写死宽度在缩窗时被裁成失败。
 # 三条直判探针：
-#   margin_probe   两行规格表在 100×100 里求解，子盒必须恰为 `20 20 60 10`
-#                  —— 四边内缩真的进了盒代数，而不是只在页面上「看起来像有边距」；
+#   margin_probe   两行规格表在 100×100 里求解：四边同值 → `20 20 60 10`，
+#                  四元 [5,6,7,8] → `5 6 88 10` —— 四边内缩真的进了盒代数；
 #   list_varh_probe 三行 20/40/20 在三档滚动下逐格对表 —— 窗口按真实行高判；
-#   input_sel_probe 选区/剪贴板/词编辑/控制字符 19 项全过；
+#   input_sel_probe 选区/剪贴板/词编辑/控制字符 33 项全过；
 #   accordion_probe 三枚 collapse 一枚收起：收起段只占 20 行高、另两枚平分剩余，
 #                  全部展开时 66/67/67 —— 手风琴的空间重分配真的发生在布局里；
+#   scroll_probe   通用滚动容器（WIDGET_SCROLL）三档滚动，窗口与 list_rows 同口径；
+#   pages_probe    pages 选页键：缺席 -1 全画、v=1 只画/只命中第二块、帧层默认 -1；
+#   lay_modes_probe grid/abs 盒读数 + 帧 l 键（dir/cols/gap/x/y）进规格表；
 #   split_probe    分隔条拖动 200→260，抬起后悬停不再改，换帧清回 200
-#                  —— 侧栏宽度是真的可拖，不是画了一条线。
+#                  —— 侧栏宽度是真的可拖，不是画了一条线；
+#   ime_probe      IME 预编辑/提交事件经真路由到焦点输入件（正文只在提交时变）；
+#   dirty_probe    输入件键入后 hits=+1 fulls=+0（旧行为 fulls=+1）
+#                  —— impl 里的正文/光标真的进了脏签名；
+#   clip_probe     完全出父盒的子树不画（out=0），父内照画（in=1600），
+#                  部分相交只留交集（part=800 = 20×40）。
 # 负臂（证明门不是恒真）：把发送按钮的文案换成一枚 WenKai 没有的字形（☑，README/H 节
 # 探针在册），同一命令必须报 failed>0。若哪天字体补了这枚字形，负臂会先红，
 # 提醒改用它 —— 恒真的负臂等于没有负臂（§291/§423 同族）。
@@ -65,9 +73,10 @@ run_pos "large" webadmin 1280x800
 BSHOST="${BSHOST:-bin/bshost}"
 if [ -x "$BSHOST" ]; then
     if "$BSHOST" tests/probe/margin_probe.bs --run --quiet >"$D/margin.out" 2>&1; then
-        got=$(tr -d '\r' <"$D/margin.out" | tail -1)
-        echo "读数 [margin]: $got"
-        [ "$got" = "20 20 60 10" ] || { echo "FAIL [margin]: 期望 20 20 60 10，实得 $got"; fail=1; }
+        got=$(tr -d '\r' <"$D/margin.out")
+        want=$(printf '%s\n' '20 20 60 10' '5 6 88 10')
+        echo "读数 [margin]: $(echo "$got" | tr '\n' ';')"
+        [ "$got" = "$want" ] || { echo "FAIL [margin]: 期望 20 20 60 10 / 5 6 88 10，实得 $got"; fail=1; }
     else
         echo "FAIL [margin]: 探针跑不起来"
         tail -3 "$D/margin.out"
@@ -98,6 +107,58 @@ else
     fail=1
 fi
 
+# ---- grid / abs 两种排法 + 帧里的 l 键 ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/lay_modes_probe.bs --run --quiet >"$D/laymodes.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/laymodes.out")
+        want=$(printf '%s\n' \
+            'grid=0 0 100 100;100 0 100 100;0 100 100 100;' \
+            'abs=10 20 50 30;100 50 200 200;' \
+            'pct=0 0 50 100;' \
+            'rtl=170 0 30 60;120 0 50 60;' \
+            'weight=0 0 50 60;50 0 100 60;150 0 50 60;' \
+            'minmax=0 0 200 60;0 60 200 100;0 160 80 100;' \
+            'frame2=5/9/3' \
+            'frame=2/2/4;3/7/9')
+        [ "$got" = "$want" ] || { echo "FAIL [laymodes]: grid/abs 盒或 l 键不符"; echo "$got"; fail=1; }
+        echo "读数 [laymodes]: $(echo "$got" | head -1)"
+    else
+        echo "FAIL [laymodes]: 探针跑不起来"
+        tail -3 "$D/laymodes.out"
+        fail=1
+    fi
+fi
+
+# ---- pages 选页键：v 整数只画/只命中第几个孩子，缺席 = -1 全画 ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/pages_probe.bs --run --quiet >"$D/pages.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/pages.out" | tail -1)
+        echo "读数 [pages]: $got"
+        [ "$got" = "all=1600/1600/1600 sel=0/1600/0 hit0=r hit1=b1 frame=-1/1/-1" ] || { echo "FAIL [pages]: 选页/命中/默认不符：$got"; fail=1; }
+    else
+        echo "FAIL [pages]: 探针跑不起来"
+        tail -3 "$D/pages.out"
+        fail=1
+    fi
+fi
+
+# ---- 通用滚动容器：与 list_rows 同一套窗口口径（行高不齐按真实累计高判窗） ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/scroll_probe.bs --run --quiet >"$D/scroll.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/scroll.out")
+        want=$(printf '%s\n' \
+            '0 0 100 20;0 20 100 40;0 60 100 20;' \
+            '0 0 100 0;0 0 100 40;0 40 100 20;' \
+            '0 0 100 0;0 0 100 0;0 35 100 20;')
+        [ "$got" = "$want" ] || { echo "FAIL [scroll]: 通用滚动容器窗口不符"; echo "$got"; fail=1; }
+        echo "读数 [scroll]: $(echo "$got" | tail -1)"
+    else
+        echo "FAIL [scroll]: 探针跑不起来"
+        tail -3 "$D/scroll.out"
+        fail=1
+    fi
+fi
+
 # ---- 手风琴：收起的 collapse 只占标题行，其余段分走空间 ----
 if [ -x "$BSHOST" ]; then
     if "$BSHOST" tests/probe/accordion_probe.bs --run --quiet >"$D/accord.out" 2>&1; then
@@ -110,6 +171,45 @@ if [ -x "$BSHOST" ]; then
     else
         echo "FAIL [accordion]: 探针跑不起来"
         tail -3 "$D/accord.out"
+        fail=1
+    fi
+fi
+
+# ---- 盒级剔除：完全出父盒的子树不画（覆盖层例外） ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/clip_probe.bs --run --quiet >"$D/clip.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/clip.out" | tail -1)
+        echo "读数 [clip]: $got"
+        [ "$got" = "in=1600 out=0 part=800" ] || { echo "FAIL [clip]: 剔除读数不符：$got"; fail=1; }
+    else
+        echo "FAIL [clip]: 探针跑不起来"
+        tail -3 "$D/clip.out"
+        fail=1
+    fi
+fi
+
+# ---- IME 事件走到焦点输入件（预编辑 / 提交） ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/ime_probe.bs --run --quiet >"$D/ime.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/ime.out" | tail -1)
+        echo "读数 [ime]: $got"
+        [ "$got" = "pre=2/1 clamp=2 buflen=3 after=6 pafter=0" ] || { echo "FAIL [ime]: 预编辑/提交读数不符：$got"; fail=1; }
+    else
+        echo "FAIL [ime]: 探针跑不起来"
+        tail -3 "$D/ime.out"
+        fail=1
+    fi
+fi
+
+# ---- 输入件键入走脏矩形（不是整帧） ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/dirty_probe.bs --run --quiet >"$D/dirty.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/dirty.out" | tail -1)
+        echo "读数 [dirty]: $got"
+        [ "$got" = "text=abcX hits=+1 fulls=+0" ] || { echo "FAIL [dirty]: 键入没走脏矩形：$got"; fail=1; }
+    else
+        echo "FAIL [dirty]: 探针跑不起来"
+        tail -3 "$D/dirty.out"
         fail=1
     fi
 fi

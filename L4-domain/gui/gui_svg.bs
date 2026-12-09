@@ -21,9 +21,10 @@
 #   代数式给出；步进角用 CORDIC 定点旋转求 sin/cos。所有移位与除法只作用在**非负
 #   操作数**上（`svg_shr`/`svg_div_sn` 两条幅值helper），两个编译器对有符号移位/除法
 #   的语义分歧在这一层没有落脚点。
-#   ⑶ **每帧现描，不烘第二份像素**。文档仍是唯一真相；解析出的节点段是**处理后的
+#   ⑶ **现描，不烘第二份文档**。文档仍是唯一真相；解析出的节点段是**处理后的
 #   形态**（同字形记录之于 TTF），归 store 拥有、随库 free。颜色跟 `fg` 走，一份
-#   几何画任何色。
+#   几何画任何色。缩放标记另有一层**像素瓦片缓存**（g×尺寸×颜色，槽数固定）：
+#   它只省重复落墨，几何一换（g 指针变）就不命中，不构成第二份真相。
 #   ⑷ **描画不越格**。paint 用 `gfx_set_viewport` 钉在图标矩形（viewBox 宽高）里——
 #   与图集 blit「墨不出格」同一张契约；线宽按设备像素给（变换 1:1，宽 = 单位宽）。
 #   ⑸ **失败不消费出参**。解析失败时本层自己申请的段数组与节点缓冲全部归还，
@@ -1530,9 +1531,127 @@ fn gui_svg_paint_size(img: HubImage, g: Ptr, dx: I32, dy: I32, size: I32, fore: 
     return r
 
 # 缩放到目标宽并裁进给定矩形（标记列用：墨不许出父盒）。
+# ----------------------------------------------------------------
+# 八b、缩放标记的像素缓存
+# ----------------------------------------------------------------
+# 裁决不变：几何文档仍是唯一真相，缓存的是**同一身份**（g 指针 = 库里的那份几何）、
+# 同一尺寸、同一颜色的落墨结果。换库/热重载会换 g → 自然不命中。槽满从头覆盖，
+# 最坏只是少一次命中，不会画错。像素与直描逐字节相同（门禁 gui_render_headless
+# 的标记读数就是判据）。
+const GSVG_TILE_N = 16
+let GSVG_TILE: Ptr = 0 as Ptr
+let GSVG_TILE_NEXT: I32 = 0
+
+# 一条槽 24 字节：g@0 / size@8 / col@12 / img@16（-> 堆上 HubImage）
+fn gsvg_tile_slot(i: I32) -> Ptr:
+    return ptr_add(GSVG_TILE, i * 24)
+
+fn gsvg_tile_find(g: Ptr, size: I32, col: I32) -> Ptr:
+    when GSVG_TILE == 0 as Ptr:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= GSVG_TILE_N:
+            break
+        let t: Ptr = gsvg_tile_slot(i)
+        when ptr_read_ptr(t) == g && ptr_read_i32(ptr_add(t, 8)) == size && ptr_read_i32(ptr_add(t, 12)) == col:
+            return ptr_read_ptr(ptr_add(t, 16))
+        i = i + 1
+    return 0 as Ptr
+
+fn gsvg_tile_put(g: Ptr, size: I32, col: I32, box: Ptr) -> Void:
+    when GSVG_TILE == 0 as Ptr:
+        GSVG_TILE = ptr_calloc(GSVG_TILE_N as U64, 24 as U64)
+    when GSVG_TILE == 0 as Ptr:
+        return
+    let i: I32 = GSVG_TILE_NEXT
+    GSVG_TILE_NEXT = (i + 1) % GSVG_TILE_N
+    let t: Ptr = gsvg_tile_slot(i)
+    let old: Ptr = ptr_read_ptr(ptr_add(t, 16))
+    when old != 0 as Ptr:
+        let oi: HubImage = *(old as *HubImage)
+        hub_image_free(oi)
+        ptr_free(old)
+    ptr_write_ptr(t, g)
+    ptr_write_i32(ptr_add(t, 8), size)
+    ptr_write_i32(ptr_add(t, 12), col)
+    ptr_write_ptr(ptr_add(t, 16), box)
+    return
+
+# 把一块 size×size 的 RGBA 瓦片按裁剪矩形贴进目标；回写入像素数。
+fn gsvg_tile_blit(dst: HubImage, tile: HubImage, dx: I32, dy: I32, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
+    let x0: I32 = dx
+    let y0: I32 = dy
+    let x1: I32 = dx + (tile.width as I32) - 1
+    let y1: I32 = dy + (tile.height as I32) - 1
+    when cx0 <= cx1 && cy0 <= cy1:
+        when cx0 > x0:
+            x0 = cx0
+        when cy0 > y0:
+            y0 = cy0
+        when cx1 < x1:
+            x1 = cx1
+        when cy1 < y1:
+            y1 = cy1
+    when x0 < 0:
+        x0 = 0
+    when y0 < 0:
+        y0 = 0
+    when x1 > (dst.width as I32) - 1:
+        x1 = (dst.width as I32) - 1
+    when y1 > (dst.height as I32) - 1:
+        y1 = (dst.height as I32) - 1
+    let n: I32 = 0
+    let y: I32 = y0
+    loop:
+        when y > y1:
+            break
+        let x: I32 = x0
+        loop:
+            when x > x1:
+                break
+            let sc: HubColor = hub_image_pixel_color(tile, (x - dx) as U32, (y - dy) as U32)
+            when sc.a != 0 as U8:
+                when sc.a == 255 as U8:
+                    hub_image_set_pixel_color(dst, x as U32, y as U32, sc)
+                else:
+                    let dc: HubColor = hub_image_pixel_color(dst, x as U32, y as U32)
+                    hub_image_set_pixel_color(dst, x as U32, y as U32, hub_color_blend(sc, dc))
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    return n
+
 fn gui_svg_paint_size_clip(img: HubImage, g: Ptr, dx: I32, dy: I32, size: I32, fore: HubColor, cx0: I32, cy0: I32, cx1: I32, cy1: I32) -> I32:
     let t0: I64 = hub_time_millis()
-    let r: I32 = gui_svg_paint_inner(img, g, dx, dy, size, fore, cx0, cy0, cx1, cy1)
+    let col: I32 = hub_color_pack_rgba(fore) as I32
+    when size <= 0:
+        # 0 = 1:1（按 viewBox 原尺寸）：瓦片边长不是 size，退回直描。
+        let rd: I32 = gui_svg_paint_inner(img, g, dx, dy, size, fore, cx0, cy0, cx1, cy1)
+        GSVG_MS = GSVG_MS + (hub_time_millis() - t0)
+        GSVG_CALLS = GSVG_CALLS + 1
+        return rd
+    let hit: Ptr = gsvg_tile_find(g, size, col)
+    let r: I32 = 0
+    when hit != 0 as Ptr:
+        r = gsvg_tile_blit(img, *(hit as *HubImage), dx, dy, cx0, cy0, cx1, cy1)
+    else:
+        let tile: HubImage = hub_image_create(size as U32, size as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+        when tile.width == 0:
+            GSVG_MS = GSVG_MS + (hub_time_millis() - t0)
+            GSVG_CALLS = GSVG_CALLS + 1
+            return GUI_ERR_NOMEM
+        let rr: I32 = gui_svg_paint_inner(tile, g, 0, 0, size, fore, 1, 0, 0, 0)
+        when rr < 0:
+            hub_image_free(tile)
+            GSVG_MS = GSVG_MS + (hub_time_millis() - t0)
+            GSVG_CALLS = GSVG_CALLS + 1
+            return rr
+        let box: Ptr = ptr_calloc(1 as U64, sizeof(HubImage) as U64)
+        when box != 0 as Ptr:
+            *(box as *HubImage) = tile
+            gsvg_tile_put(g, size, col, box)
+        r = gsvg_tile_blit(img, tile, dx, dy, cx0, cy0, cx1, cy1)
     GSVG_MS = GSVG_MS + (hub_time_millis() - t0)
     GSVG_CALLS = GSVG_CALLS + 1
     return r

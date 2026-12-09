@@ -46,6 +46,15 @@ const IM_CURSOR = 16
 const IM_ANCHOR = 20
 const IM_PLACE = 24
 const IM_DRAG = 32          # 本次按下是否拖动过（UP 据此保留/清除选区）
+const IM_PRE = 40           # IME 预编辑串（拥有；0 = 没有）
+const IM_PRELEN = 48
+const IM_PRECUR = 52        # 预编辑串里的光标（字节位）
+const IM_UNDO = 56          # 撤销栈顶（Owned 链：每条 = text@0 ptr / cursor@8 / anchor@12 / next@16）
+const IM_REDO = 64          # 重做栈顶
+const IM_UCNT = 72
+const IM_RCNT = 76
+const IM_CARRY = 80        # 按下落在选区内 = 正在拖动这段选区
+const GI_HIST_MAX = 32      # 每栈上限（超出丢最旧）
 const IM_GRAB_OFF = 8
 const IM_GRABBING = 12
 const IM_DOWNY = 16
@@ -78,6 +87,13 @@ fn im_anchor_set(w: Ptr, a: I32) -> Void:
         return
     ptr_write_i32(ptr_add((*(w as *Widget)).impl, IM_ANCHOR), a)
     return
+
+# 连击记账（双击选词、三击全选）：同一点且 400ms 内算连击。
+# 位置是设备坐标；换控件不重置（浏览器口径：连击跟指针走，不跟控件走）。
+let GI_CLICK_N: I32 = 0
+let GI_CLICK_MS: I64 = 0
+let GI_CLICK_X: I32 = 0
+let GI_CLICK_Y: I32 = 0
 
 # 当前选区写进两格（start@0, end@4）：1 = 有选区，0 = 没有（两格不动）。
 fn gi_sel_range(w: Ptr, out: Ptr) -> I32:
@@ -730,6 +746,204 @@ fn gui_input_clear(w: Ptr) -> I32:
     gi_input_delete_range(w, 0, im_len(w))
     return GUI_ERR_OK
 
+# ----------------------------------------------------------------
+# 四之零c、IME 预编辑（平台桥的落地口）
+# ----------------------------------------------------------------
+# 预编辑串是**拥有**的一份拷贝（平台事件给的缓冲随时会失效），不碰正文、不碰光标：
+# 绘制时画在光标处并加下划线，提交时才一次性插进缓冲。平台桥（Win32 IMM32 /
+# X11 XIM）只要把 composition 串喂进这几个口，剩下的编辑语义全在这里。
+fn gui_input_set_preedit(w: Ptr, text: Ptr, cur: I32) -> I32:
+    when w == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0 as Ptr:
+        return GUI_ERR_ARG
+    let old: Ptr = ptr_read_ptr(ptr_add(v.impl, IM_PRE))
+    when old != 0 as Ptr:
+        ptr_free(old)
+    ptr_write_ptr(ptr_add(v.impl, IM_PRE), 0 as Ptr)
+    ptr_write_i32(ptr_add(v.impl, IM_PRELEN), 0)
+    ptr_write_i32(ptr_add(v.impl, IM_PRECUR), 0)
+    when text == 0 as Ptr || hub_strlen(text) == 0:
+        return GUI_ERR_OK
+    let n: I32 = hub_strlen(text)
+    let b: Ptr = ptr_calloc((n + 1) as U64, 1 as U64)
+    when b == 0 as Ptr:
+        return GUI_ERR_NOMEM
+    ptr_memcpy(b, text, n as U64)
+    when cur < 0:
+        cur = 0
+    when cur > n:
+        cur = n
+    ptr_write_ptr(ptr_add(v.impl, IM_PRE), b)
+    ptr_write_i32(ptr_add(v.impl, IM_PRELEN), n)
+    ptr_write_i32(ptr_add(v.impl, IM_PRECUR), cur)
+    return GUI_ERR_OK
+
+fn gui_input_clear_preedit(w: Ptr) -> Void:
+    when w == 0:
+        return
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0 as Ptr:
+        return
+    let old: Ptr = ptr_read_ptr(ptr_add(v.impl, IM_PRE))
+    when old != 0 as Ptr:
+        ptr_free(old)
+    ptr_write_ptr(ptr_add(v.impl, IM_PRE), 0 as Ptr)
+    ptr_write_i32(ptr_add(v.impl, IM_PRELEN), 0)
+    ptr_write_i32(ptr_add(v.impl, IM_PRECUR), 0)
+    return
+
+# 提交：把预编辑串整段插到光标处（有选区则替换），然后清掉预编辑。
+fn gui_input_commit_preedit(w: Ptr) -> I32:
+    gi_hist_note(w)
+    when w == 0:
+        return GUI_ERR_ARG
+    let v: Widget = *(w as *Widget)
+    when v.impl == 0 as Ptr:
+        return GUI_ERR_ARG
+    let pre: Ptr = ptr_read_ptr(ptr_add(v.impl, IM_PRE))
+    let n: I32 = ptr_read_i32(ptr_add(v.impl, IM_PRELEN))
+    when pre == 0 as Ptr || n <= 0:
+        return 0
+    let rc: I32 = gi_input_insert_bytes(w, pre, n)
+    gui_input_clear_preedit(w)
+    return rc
+
+# ----------------------------------------------------------------
+# 四之零d、撤销 / 重做（Ctrl+Z / Ctrl+Y）
+# ----------------------------------------------------------------
+# 栈节点是自有的：正文一份拷贝 + 当时的光标/锚点。新编辑一律清空重做栈
+# （否则重做会把「撤销之后又改过」的旧状态贴回来）。
+fn gi_snap_new(w: Ptr) -> Ptr:
+    let e: Ptr = ptr_calloc(1 as U64, 24 as U64)
+    when e == 0 as Ptr:
+        return 0 as Ptr
+    let len: I32 = im_len(w)
+    let b: Ptr = ptr_calloc((len + 1) as U64, 1 as U64)
+    when b == 0 as Ptr:
+        ptr_free(e)
+        return 0 as Ptr
+    when len > 0:
+        ptr_memcpy(b, im_buf(w), len as U64)
+    ptr_write_ptr(e, b)
+    ptr_write_i32(ptr_add(e, 8), im_cursor(w))
+    ptr_write_i32(ptr_add(e, 12), im_anchor(w))
+    return e
+
+fn gi_snap_restore(w: Ptr, e: Ptr) -> Void:
+    let b: Ptr = ptr_read_ptr(e)
+    let len: I32 = hub_strlen(b)
+    let v: Widget = *(w as *Widget)
+    let cap: I32 = ptr_read_i32(ptr_add(v.impl, IM_CAP))
+    when len + 1 > cap:
+        let big: I32 = len + 32
+        let nb: Ptr = ptr_calloc(1 as U64, big as U64)
+        when nb == 0 as Ptr:
+            return
+        ptr_free(im_buf(w))
+        ptr_write_ptr(ptr_add(v.impl, IM_BUF), nb)
+        ptr_write_i32(ptr_add(v.impl, IM_CAP), big)
+    ptr_memcpy(im_buf(w), b, len as U64)
+    ptr_write_u8(ptr_add(im_buf(w), len), 0 as U8)
+    ptr_write_i32(ptr_add(v.impl, IM_LEN), len)
+    ptr_write_i32(ptr_add(v.impl, IM_CURSOR), ptr_read_i32(ptr_add(e, 8)))
+    ptr_write_i32(ptr_add(v.impl, IM_ANCHOR), ptr_read_i32(ptr_add(e, 12)))
+    return
+
+# which: 0 = 撤销栈，1 = 重做栈
+fn gi_hist_head(w: Ptr, which: I32) -> Ptr:
+    let v: Widget = *(w as *Widget)
+    when which == 0:
+        return ptr_read_ptr(ptr_add(v.impl, IM_UNDO))
+    return ptr_read_ptr(ptr_add(v.impl, IM_REDO))
+
+fn gi_hist_cnt(w: Ptr, which: I32) -> I32:
+    let v: Widget = *(w as *Widget)
+    when which == 0:
+        return ptr_read_i32(ptr_add(v.impl, IM_UCNT))
+    return ptr_read_i32(ptr_add(v.impl, IM_RCNT))
+
+fn gi_hist_cnt_set(w: Ptr, which: I32, n: I32) -> Void:
+    let v: Widget = *(w as *Widget)
+    when which == 0:
+        ptr_write_i32(ptr_add(v.impl, IM_UCNT), n)
+    else:
+        ptr_write_i32(ptr_add(v.impl, IM_RCNT), n)
+    return
+
+fn gi_hist_head_set(w: Ptr, which: I32, e: Ptr) -> Void:
+    let v: Widget = *(w as *Widget)
+    when which == 0:
+        ptr_write_ptr(ptr_add(v.impl, IM_UNDO), e)
+    else:
+        ptr_write_ptr(ptr_add(v.impl, IM_REDO), e)
+    return
+
+# 把一条现成的快照压进某一栈（每栈上限 GI_HIST_MAX，超出丢最旧）。
+fn gi_hist_push_e(w: Ptr, which: I32, e: Ptr) -> Void:
+    when e == 0 as Ptr:
+        return
+    let top: Ptr = gi_hist_head(w, which)
+    ptr_write_ptr(ptr_add(e, 16), top)
+    gi_hist_head_set(w, which, e)
+    gi_hist_cnt_set(w, which, gi_hist_cnt(w, which) + 1)
+
+# 把当前状态压进某一栈。
+fn gi_hist_push(w: Ptr, which: I32) -> Void:
+    gi_hist_push_e(w, which, gi_snap_new(w))
+
+# 弹出并恢复一条；1 = 恢复了，0 = 栈空。
+fn gi_hist_pop(w: Ptr, which: I32) -> I32:
+    let top: Ptr = gi_hist_head(w, which)
+    when top == 0 as Ptr:
+        return 0
+    gi_hist_head_set(w, which, ptr_read_ptr(ptr_add(top, 16)))
+    gi_hist_cnt_set(w, which, gi_hist_cnt(w, which) - 1)
+    gi_snap_restore(w, top)
+    ptr_free(ptr_read_ptr(top))
+    ptr_free(top)
+    return 1
+
+# 新编辑发生时：重做栈不再成立。
+fn gi_hist_drop_redo(w: Ptr) -> Void:
+    let e: Ptr = gi_hist_head(w, 1)
+    loop:
+        when e == 0 as Ptr:
+            break
+        let nx: Ptr = ptr_read_ptr(ptr_add(e, 16))
+        ptr_free(ptr_read_ptr(e))
+        ptr_free(e)
+        e = nx
+    gi_hist_head_set(w, 1, 0 as Ptr)
+    gi_hist_cnt_set(w, 1, 0)
+
+# 编辑前记一笔：撤销栈压当前态，重做栈作废。
+fn gi_hist_note(w: Ptr) -> Void:
+    gi_hist_drop_redo(w)
+    gi_hist_push(w, 0)
+
+# Ctrl+Z / Ctrl+Y 的落地口：先把**当前**态存进对侧栈，再弹回上一态。
+fn gi_hist_undo(w: Ptr) -> I32:
+    let e: Ptr = gi_snap_new(w)
+    when gi_hist_pop(w, 0) == 0:
+        when e != 0 as Ptr:                  # 栈空：不恢复，也别留垃圾
+            ptr_free(ptr_read_ptr(e))
+            ptr_free(e)
+        return 0
+    gi_hist_push_e(w, 1, e)
+    return 1
+
+fn gi_hist_redo(w: Ptr) -> I32:
+    let e: Ptr = gi_snap_new(w)
+    when gi_hist_pop(w, 1) == 0:
+        when e != 0 as Ptr:
+            ptr_free(ptr_read_ptr(e))
+            ptr_free(e)
+        return 0
+    gi_hist_push_e(w, 0, e)
+    return 1
+
 # 有选区就删掉：1 = 删了，0 = 本来没有
 fn gi_del_selection(w: Ptr) -> I32:
     let r: Ptr = ptr_calloc(1 as U64, 8 as U64)
@@ -764,6 +978,7 @@ fn gi_input_copy(w: Ptr) -> I32:
     return 1
 
 fn gi_input_cut(w: Ptr) -> I32:
+    gi_hist_note(w)
     let got: I32 = gi_input_copy(w)
     when got == 0:
         return 0
@@ -807,6 +1022,7 @@ fn gi_input_insert_bytes(w: Ptr, b: Ptr, n: I32) -> I32:
     return GUI_ERR_OK
 
 fn gi_input_paste(w: Ptr) -> I32:
+    gi_hist_note(w)
     gi_clip_sync()
     when G_CLIP == 0 as Ptr:
         return 0
@@ -968,6 +1184,81 @@ fn im_next_word(w: Ptr, from: I32) -> I32:
             pos = pos + im_cp_len_at(buf, pos, len)
     return pos
 
+# 把当前选区搬到 drop 处（drop 是原文本坐标）：删掉选区、再插到映射后的位置。
+fn gi_move_selection(w: Ptr, drop: I32) -> Void:
+    let rd: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    when rd == 0 as Ptr:
+        return
+    when gi_sel_range(w, rd) == 0:
+        ptr_free(rd)
+        return
+    let st: I32 = ptr_read_i32(rd)
+    let en: I32 = ptr_read_i32(ptr_add(rd, 4))
+    ptr_free(rd)
+    when drop >= st && drop <= en:
+        return                                  # 落回自己身上：什么都不做
+    gi_hist_note(w)                             # 整次搬移算一步撤销
+    let n: I32 = en - st
+    let src: Ptr = gui_input_src(w)
+    when src == 0 as Ptr || n <= 0:
+        return
+    let tmp: Ptr = ptr_calloc(n as U64, 1 as U64)
+    when tmp == 0 as Ptr:
+        return
+    ptr_memcpy(tmp, ptr_add(src, st), n as U64)
+    gi_input_delete_range(w, st, en)
+    let target: I32 = drop
+    when drop > en:
+        target = drop - n
+    let v: Widget = *(w as *Widget)
+    ptr_write_i32(ptr_add(v.impl, IM_CURSOR), target)
+    gi_input_insert_bytes(w, tmp, n)
+    ptr_free(tmp)
+    return
+
+# pos 所在词的字节区间（start@0, end@4）。词按 im_cp_word 分；空白/标点只选一个码点。
+# 点优先落在左边那个码点上（点在词尾时选中的是刚打的那个词）。
+fn gi_word_span(w: Ptr, pos: I32, out: Ptr) -> Void:
+    let buf: Ptr = im_buf(w)
+    let len: I32 = im_len(w)
+    let a: I32 = pos
+    let b: I32 = pos
+    when buf != 0 as Ptr && len > 0:
+        let at: I32 = pos
+        when at > len:
+            at = len
+        let cp: I32 = 0
+        when at > 0:
+            cp = im_cp_at(buf, im_cp_start(buf, at), len)
+        else when at < len:
+            cp = im_cp_at(buf, at, len)
+        when im_cp_word(cp) != 0:
+            a = at
+            loop:
+                when a <= 0:
+                    break
+                let st: I32 = im_cp_start(buf, a)
+                when im_cp_word(im_cp_at(buf, st, len)) == 0:
+                    break
+                a = st
+            b = at
+            loop:
+                when b >= len:
+                    break
+                when im_cp_word(im_cp_at(buf, b, len)) == 0:
+                    break
+                b = b + im_cp_len_at(buf, b, len)
+        else:
+            when at > 0:
+                a = im_cp_start(buf, at)
+                b = at
+            else:
+                a = at
+                b = at + im_cp_len_at(buf, at, len)
+    ptr_write_i32(out, a)
+    ptr_write_i32(ptr_add(out, 4), b)
+    return
+
 # Shift 与普通移动同一套选区规则：无 Shift 先把旧选区收到一端，有 Shift 才扩。
 fn gi_word_move(w: Ptr, dir: I32, shift: I32) -> Void:
     when shift == 0:
@@ -1052,19 +1343,92 @@ fn gi_event_input(w: Ptr, ev: Ptr) -> I32:
     when (*(w as *Widget)).enabled == 0 as U8:
         return 0
     let e: GuiEvent = *(ev as *GuiEvent)
+    when e.kind == DEV_DOWN:
+        # 按在选区内 = 开始拖动这段选区（不是重新定位光标）。
+        when gi_input_ensure(w) == GUI_ERR_OK:
+            let vd: Widget = *(w as *Widget)
+            let rd: Ptr = ptr_calloc(1 as U64, 8 as U64)
+            when rd != 0 as Ptr:
+                when gi_sel_range(w, rd) != 0:
+                    let st: I32 = ptr_read_i32(rd)
+                    let en: I32 = ptr_read_i32(ptr_add(rd, 4))
+                    let pos: I32 = gi_byte_at_x(w, e.x)
+                    when pos >= st && pos <= en:
+                        ptr_write_i32(ptr_add(vd.impl, IM_CARRY), 1)
+                        ptr_free(rd)
+                        return 1
+                ptr_free(rd)
+        return 0
+    when e.kind == DEV_PREEDIT:
+        # 平台 IME 桥的落地口：组合串只进预编辑缓冲，不碰正文。
+        return gui_input_set_preedit(w, e.text, e.x)
+    when e.kind == DEV_COMMIT:
+        # 提交串整段插到光标处（替换选区），预编辑随之清掉；算一步撤销。
+        when e.text == 0 as Ptr:
+            return 0
+        let cn: I32 = hub_strlen(e.text)
+        when cn <= 0:
+            return 0
+        when gi_input_ensure(w) != GUI_ERR_OK:
+            return GUI_ERR_NOMEM
+        gi_hist_note(w)
+        let crc: I32 = gi_input_insert_bytes(w, e.text, cn)
+        gui_input_clear_preedit(w)
+        return crc
     when e.kind == DEV_UP:
         when gi_input_ensure(w) == GUI_ERR_OK:
+            let vcr: Widget = *(w as *Widget)
+            let cr: I32 = ptr_read_i32(ptr_add(vcr.impl, IM_CARRY))
+            when cr != 0:
+                ptr_write_i32(ptr_add(vcr.impl, IM_CARRY), 0)
+                let drop: I32 = gi_byte_at_x(w, e.x)
+                when cr == 2:
+                    gi_move_selection(w, drop)
+                else:
+                    # 没拖动：这和普通点击同义 —— 光标落到点处、选区收起。
+                    ptr_write_i32(ptr_add(vcr.impl, IM_CURSOR), drop)
+                    ptr_write_i32(ptr_add(vcr.impl, IM_ANCHOR), 0 - 1)
+                return 1
             let pos: I32 = gi_byte_at_x(w, e.x)
-            ptr_write_i32(ptr_add((*(w as *Widget)).impl, IM_CURSOR), pos)
-            # 拖动过的这一次 UP 保留选区；普通点击清掉旧选区。
             let vv: Widget = *(w as *Widget)
             when ptr_read_i32(ptr_add(vv.impl, IM_DRAG)) != 0:
+                # 拖动过的这一次 UP 保留选区，也不算连击
                 ptr_write_i32(ptr_add(vv.impl, IM_DRAG), 0)
+                GI_CLICK_N = 0
             else:
-                ptr_write_i32(ptr_add(vv.impl, IM_ANCHOR), 0 - 1)
+                # 连击：同一点、400ms 内。双击选词、三击全选。
+                let now: I64 = hub_time_millis()
+                when now - GI_CLICK_MS <= 400 as I64
+                    && e.x >= GI_CLICK_X - 2 && e.x <= GI_CLICK_X + 2
+                    && e.y >= GI_CLICK_Y - 2 && e.y <= GI_CLICK_Y + 2:
+                    GI_CLICK_N = GI_CLICK_N + 1
+                else:
+                    GI_CLICK_N = 1
+                GI_CLICK_MS = now
+                GI_CLICK_X = e.x
+                GI_CLICK_Y = e.y
+                when GI_CLICK_N >= 3:
+                    im_anchor_set(w, 0)
+                    ptr_write_i32(ptr_add(vv.impl, IM_CURSOR), im_len(w))
+                else when GI_CLICK_N == 2:
+                    let r: Ptr = ptr_calloc(1 as U64, 8 as U64)
+                    when r != 0 as Ptr:
+                        gi_word_span(w, pos, r)
+                        im_anchor_set(w, ptr_read_i32(r))
+                        ptr_write_i32(ptr_add(vv.impl, IM_CURSOR), ptr_read_i32(ptr_add(r, 4)))
+                        ptr_free(r)
+                else:
+                    ptr_write_i32(ptr_add(vv.impl, IM_CURSOR), pos)
+                    ptr_write_i32(ptr_add(vv.impl, IM_ANCHOR), 0 - 1)
             return 1
         return 0
     when e.kind == DEV_MOTION:
+        # 携带选区时不改选区（落点由 UP 的坐标决定）。
+        when (*(w as *Widget)).impl != 0 as Ptr:
+            when ptr_read_i32(ptr_add((*(w as *Widget)).impl, IM_CARRY)) != 0:
+                # 动过 = 2：UP 时按拖动处理；没动过仍是 1 = 普通点击（收起选区）。
+                ptr_write_i32(ptr_add((*(w as *Widget)).impl, IM_CARRY), 2)
+                return 1
         # 按住拖动：锚点每次由按下位置现算（新的一次按下自然换锚），光标跟指针。
         # 1 = 吞掉，装配层据此要求重画。
         when e.pressed != 0 as U8:
@@ -1115,6 +1479,12 @@ fn gi_event_input(w: Ptr, ev: Ptr) -> I32:
             return gi_input_cut(w)
         when e.key == 86 || e.key == 118:       # Ctrl+V
             return gi_input_paste(w)
+        when e.key == 90 || e.key == 122:       # Ctrl+Z（+Shift = 重做）
+            when shift != 0:
+                return gi_hist_redo(w)
+            return gi_hist_undo(w)
+        when e.key == 89 || e.key == 121:       # Ctrl+Y 重做
+            return gi_hist_redo(w)
         when e.key == 37:                      # Ctrl+← 词首
             gi_word_move(w, 0 - 1, shift)
             return 1
@@ -1760,6 +2130,7 @@ fn gi_input_ensure(w: Ptr) -> I32:
     return GUI_ERR_OK
 
 fn gi_input_insert(w: Ptr, cp: I32) -> I32:
+    gi_hist_note(w)
     # 代理区不是码点：编进 UTF-8 会产出别人解不开的字节（与 \uD800 单独出现同病）
     when cp <= 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF):
         return GUI_ERR_ARG
@@ -1825,6 +2196,7 @@ fn gi_input_insert(w: Ptr, cp: I32) -> I32:
     return GUI_ERR_OK
 
 fn gi_input_backspace(w: Ptr) -> I32:
+    gi_hist_note(w)
     let len: I32 = im_len(w)
     let cur: I32 = im_cursor(w)
     when cur <= 0:
@@ -1851,6 +2223,7 @@ fn gi_input_backspace(w: Ptr) -> I32:
     return GUI_ERR_OK
 
 fn gi_input_delete(w: Ptr) -> I32:
+    gi_hist_note(w)
     let len: I32 = im_len(w)
     let cur: I32 = im_cursor(w)
     when cur >= len:
@@ -2007,6 +2380,18 @@ fn gi_free_input(w: Ptr) -> I32:
     let buf: Ptr = im_buf(w)
     when buf != 0:
         ptr_free(buf)
+    let pre: Ptr = ptr_read_ptr(ptr_add(v.impl, IM_PRE))
+    when pre != 0:
+        ptr_free(pre)
+    gi_hist_drop_redo(w)
+    let ue: Ptr = ptr_read_ptr(ptr_add(v.impl, IM_UNDO))
+    loop:
+        when ue == 0 as Ptr:
+            break
+        let un: Ptr = ptr_read_ptr(ptr_add(ue, 16))
+        ptr_free(ptr_read_ptr(ue))
+        ptr_free(ue)
+        ue = un
     ptr_free(v.impl)
     let nv: Widget = *(w as *Widget)
     nv.impl = 0 as Ptr
@@ -2080,6 +2465,9 @@ fn gui_interact_install() -> I32:
     rc = widget_set_measure(WIDGET_LIST_ROWS, gi_measure_children)
     when rc != GUI_ERR_OK:
         return rc
+    rc = widget_set_measure(WIDGET_SCROLL, gi_measure_children)
+    when rc != GUI_ERR_OK:
+        return rc
     rc = widget_set_measure(WIDGET_TABLE_VIEW, gi_measure_children)
     when rc != GUI_ERR_OK:
         return rc
@@ -2143,6 +2531,9 @@ fn gui_interact_install() -> I32:
     rc = widget_set_on_event(WIDGET_LIST_ROWS, gi_event_scroll)
     when rc != GUI_ERR_OK:
         return rc
+    rc = widget_set_on_event(WIDGET_SCROLL, gi_event_scroll)
+    when rc != GUI_ERR_OK:
+        return rc
     rc = widget_set_on_event(WIDGET_TABLE_VIEW, gi_event_scroll)
     when rc != GUI_ERR_OK:
         return rc
@@ -2174,6 +2565,9 @@ fn gui_interact_install() -> I32:
     when rc != GUI_ERR_OK:
         return rc
     rc = widget_set_free(WIDGET_LIST_ROWS, gi_free_plain)
+    when rc != GUI_ERR_OK:
+        return rc
+    rc = widget_set_free(WIDGET_SCROLL, gi_free_plain)
     when rc != GUI_ERR_OK:
         return rc
     rc = widget_set_free(WIDGET_TABLE_VIEW, gi_free_plain)

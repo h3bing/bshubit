@@ -36,7 +36,7 @@
 - [x] **背景归布局、控件只画前景的试验**：新页全部控件 `bg:"#00000000"`，
       底色由 `side`/`work` 容器给；`gui_face_paint` 本来就有「透明脸跳过」快腿。
 - [x] **发送即清空输入框**：`gui_input_clear`（一步清缓冲/归零光标/撤选区），
-      发送成功才清、失败保留原文。证据：`input_sel_probe` 的 `input-clear`（19/19）。
+      发送成功才清、失败保留原文。证据：`input_sel_probe` 的 `input-clear`（33/33）。
 - [x] **键盘也能互斥展开**：`gui_app` 的键盘激活回调扩到 `collapse`（Enter/Space）。
 - [x] **分隔条拖动改侧栏宽**：`gui_app_basis_override` 在规格表出表后按前序改
       `basis`，换帧即清；装配层把未消费的 MOTION 交给应用处理器，分隔条是透明
@@ -77,12 +77,12 @@
       已由第 38 道门 `gui_x11_key_gate.sh` 钉住（XSendEvent 注入 + 金标 12 行 + 两条负臂）。
       输入件 impl 从 32 字节扩到 40（drag@32 单立一格 —— 原先借用 @28，那是 placeholder
       指针的高半格，拖动会把提示指针写坏；探针补了「拖动后 placeholder 原值不变」）。
-      证据：`tests/probe/input_sel_probe.bs` 19/19（接入 `bsclient_pages_gate.sh`）。
+      证据：`tests/probe/input_sel_probe.bs` 33/33（接入 `bsclient_pages_gate.sh`）。
       跨进程系统剪贴板：Windows 与 X11 都是真实现（用户授权改 `bootcompiler/**`），
       第 39 道门 `gui_x11_clip_gate.sh` 用 owner/reader 两个真进程钉住；
       无 libX11 的平台仍是显式空操作（边界写在 `runtime.bs`）。
 - [x] **隐藏项键盘跳过**：radio/check 的 ↑↓/←→/Home/End 走 `gi_visible_next`，
-      只落在可见项上（无金标冲突；`tests/run.sh gui_` 19/19 仍绿）。
+      只落在可见项上（无金标冲突；`tests/run.sh gui_` 33/33 仍绿）。
 
 ## C. 渲染与性能
 
@@ -144,7 +144,7 @@
 ```
 tests/run.sh gui_    PASS=18 FAIL=0
 tests/run.sh json    PASS=6  FAIL=0（3 探针跳过）
-bsclient_pages_gate  PASS（input_sel 19/19 + margin / list_varh 探针 + 缺字负臂）
+bsclient_pages_gate  PASS（input_sel 33/33 + margin / list_varh 探针 + 缺字负臂）
 gui_x11_key_gate     PASS（Xvfb 真窗口 + XSendEvent 注入，12 行金标，7.7 秒）
 gui_x11_clip_gate    PASS（owner/reader 两个真进程跨进程读回，6.4 秒）
 doc_index_sync       PASS（bug-index 与 bug.md 逐条对齐）
