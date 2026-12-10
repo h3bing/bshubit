@@ -18,7 +18,7 @@
       datetime 日历弹层。
       - [x] progress 不确定态（`v<0`：中间 1/3 带、不画百分比；静态可复现）。
             证据：`gui_render_headless` 案 5 改判并更新金标。
-- [~] **4. 字体增强**（大，可拆，2026-12-10：COLR 落地步骤已写进 4a）
+- [~] **4. 字体增强**（大，可拆，2026-12-10：COLR 上屏已落；余 shaping/字重/BiDi）
       shaping/kerning（GSUB/GPOS）、COLR 矢量彩字上屏、字重/斜体、BiDi。
 - [~] **5. 布局余项**（中，2026-12-10：宽高比已落）
       - [x] 宽高比：`l.ratio`（×100，0 = 不限），主轴由交叉轴反推；规格行 32→40。
@@ -30,7 +30,11 @@
       现在整帧替换；OpenUI 式流式 UI 需要节点级补丁协议。
 - [ ] **8. 客户页面像素级金标**（小，但与本仓「版式微调是常态」的立场冲突，需重议）。
 
-### 4a. COLR 上屏落地步骤（读代码后的具体计划）
+### 4a. COLR 上屏落地步骤（读代码后的具体计划）—— 2026-12-10 已落地
+
+已接：彩腿第二来源（`FS_COLR_SLOT`）、三处调用点同判、绘制分支直调 `hub_colr_render`、
+无 strike ppem 也可 attach（矢量）。考卷：`hub_font_colr_render` 追加链式四格
+（attach / pick 档号与 advance / draw 像素 / detach）。以下为当时的计划原文。
 
 链尾彩腿现在只认 CBDT/CBLC（`fs_color_glyph` → `hub_color_glyph` → `FS_COLOR_SLOT`）。
 COLRv0 的分层栅格化已在字体层落地（`hub_colr_render`，门禁 `hub_font_colr_render`），接法：
