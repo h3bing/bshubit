@@ -21,6 +21,7 @@
 #   pages_probe    pages 选页键：缺席 -1 全画、v=1 只画/只命中第二块、帧层默认 -1；
 #   frame_fuzz     固定种子的 300 轮字节变异：不崩、回码闭集、成功必带根；
 #   lay_modes_probe grid/abs 盒读数 + 帧 l 键（dir/cols/gap/x/y）进规格表；
+#   table_probe    table_view 的表头带（v = 表头高）与列线读数；
 #   split_probe    分隔条拖动 200→260，抬起后悬停不再改，换帧清回 200
 #                  —— 侧栏宽度是真的可拖，不是画了一条线；
 #   ime_probe      IME 预编辑/提交事件经真路由到焦点输入件（正文只在提交时变）；
@@ -108,6 +109,19 @@ else
     fail=1
 fi
 
+# ---- table_view 表头带：v 整数 = 表头高，带内铺满、带外零、列线在 ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/table_probe.bs --run --quiet >"$D/table.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/table.out" | tail -1)
+        echo "读数 [table]: $got"
+        [ "$got" = "hdr=1 out=1 cl=1" ] || { echo "FAIL [table]: 表头/列线读数不符：$got"; fail=1; }
+    else
+        echo "FAIL [table]: 探针跑不起来"
+        tail -3 "$D/table.out"
+        fail=1
+    fi
+fi
+
 # ---- grid / abs 两种排法 + 帧里的 l 键 ----
 if [ -x "$BSHOST" ]; then
     if "$BSHOST" tests/probe/lay_modes_probe.bs --run --quiet >"$D/laymodes.out" 2>&1; then
@@ -120,6 +134,7 @@ if [ -x "$BSHOST" ]; then
             'weight=0 0 50 60;50 0 100 60;150 0 50 60;' \
             'minmax=0 0 200 60;0 60 200 100;0 160 80 100;' \
             'frame2=5/9/3' \
+            'ratio=0 0 100 50;' \
             'frame=2/2/4;3/7/9')
         [ "$got" = "$want" ] || { echo "FAIL [laymodes]: grid/abs 盒或 l 键不符"; echo "$got"; fail=1; }
         echo "读数 [laymodes]: $(echo "$got" | head -1)"

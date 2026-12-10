@@ -12,7 +12,7 @@
 
 1. `git clone` 后**没有未提交变更**、**没有本地产物依赖**
 2. 按 README 的 Quick Start 跑完 3 条命令即可得到可用的 `bin/bscc` 与 `bin/bshost`
-3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（2026-11-26 复核 **33 道**；清单逐道写在 `tests/all_gates.sh` 头部表，旧写 31 道是上一轮的读数），`bash tests/run.sh` **FAIL=0**
+3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（2026-12-10 复核 **39 道**；清单逐道写在 `tests/all_gates.sh` 头部表），`bash tests/run.sh` **FAIL=0**
 4. LICENSE 明确、TCC 的 LGPL 义务履行
 5. 版本号**单一真相**，有 CHANGELOG、有 tag
 6. CI 在每次推送时自动验证第 2、3 条
@@ -103,7 +103,7 @@
 
 **验收**：`all_gates` 15/15，`run.sh` FAIL=0。（★这是**阶段 4 当时的验收读数**，留在原处当历史；
 现行口径见顶部 DoD —— 门禁数以 `tests/all_gates.sh` 的 GATES 数组现算，2026-11-26 为
-**33 道**，`run.sh` 仍要求 FAIL=0。）
+**39 道**，`run.sh` 仍要求 FAIL=0。）
 
 ### 阶段 5：方法论闭环（S6–S9）
 按「接环」的边际收益排序：
@@ -140,7 +140,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 补 `_unimplemented/` 的 SSH X25519 | 1,179 行的密码学实现，不是发布阻断项；降级为「exec 外部 ssh」已可用，README 已自认 |
 | 补 `parquet` 行组 / `arrow` encode | 属功能扩展，不影响「统一内部表示」的载体成立 |
 | 补 `tensor` 算子 / `rsa` 私钥 | 同上 |
-| 真窗口后端（Win32/X11） | 970 行死码，**要么补要么删**；发布前先**删**更划算（S 后续单独决策） |
+| 真窗口后端（Win32/X11） | ✅ 已落地并进门禁：X11 真窗口（§427）、按键归一化与修饰位、X11 系统剪贴板（独立连接 + 隐藏窗口）、光标形状；第 34/38/39 道门禁覆盖 |
 | 把 245 个 `.sh` 门禁改写成 PowerShell | Windows 走 Git Bash 即可，重写会引入「两套门禁不一致」这个更坏的问题 |
 
 ---

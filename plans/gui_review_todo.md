@@ -41,12 +41,10 @@
       事件（`gi_event_scroll`）、measure/free 全接线；主题 kinds 不设基线。
       证据：`tests/probe/scroll_probe.bs` 三档窗口读数（同 list_rows），已接入页门禁；
       `gui_widget_shape` / `agent_gui_roundtrip` / `gui_render_headless` 金标按 21 件更新。
-- [~] **P2 形状抗锯齿**：4 子样垂直 × 水平解析分数的覆盖率缓冲已实现
-      （`gfx_raster_aa` / `gfx_emit_cov` / `gfx_pix_a`），由 `gfx_set_aa` 开关控制，
-      **默认关**。证据：`tests/probe/aa_probe.bs`（半像素偏移方框的边缘实测
-      63/127/127…/63，与面积手算一致）。
-      - [ ] 全量启用：先把「精确配色」像素判据重订一遍（gfx 2 案、theme 2 格、
-            headless 十余格），再把默认值翻成 1。
+- [x] **P2 形状抗锯齿**：4 子样垂直 × 水平解析分数的覆盖率缓冲（`gfx_raster_aa` /
+      `gfx_emit_cov` / `gfx_pix_a`），**默认开启**（`gfx_set_aa` 可关）。
+      证据：`aa_probe` 覆盖率手算一致；`gui_` 18/18（像素判据已按灰阶边缘重订）。
+      取舍：hover 单件补丁在 AA 下改为退回整帧（G39/G40 判「两图相同」）。
 - [ ] **P3 离屏面 + 整体 present**：已裁决不做（L6-app/gui/README §十四 G11）。
 
 ## 3. 布局

@@ -43,7 +43,8 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 
 ## 2. 测试依赖（按门禁分档）
 
-`make test`（= `bash tests/all_gates.sh`，15 道）**只需要 bash + 上面那套构建依赖**。
+`make test`（卫生扫描 / 工具数 / 零引用台账 + `scan.sh` + 全量金标 `run.sh` + 健壮性）
+**只需要 bash + 上面那套构建依赖**；`make gates` 才是 `tests/all_gates.sh`（39 道，道数以 GATES 数组现算）。
 
 下列依赖只在跑**特定门禁**时才需要，缺失时应**明确跳过**而不是静默假绿：
 
@@ -58,6 +59,8 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 | gzip 二进制 | 任意 | `gzip_roundtrip` A 段（unix 侧外部裁判） | **仅 unix 需要系统 gzip**；Windows 侧该案已改用 python3 stdlib gzip 当裁判（README §2.4b「python3 zlib」同族，bug.md §291） |
 | libjpeg-turbo | **3.2**，且需 `-DWITH_12BIT=1` 另编一份 | 12-bit / 算术 / 无损 JPEG 的**独立裁判** | 那些档位无法与外部裁判对拍 |
 | curl | 任意 | `bench.sh`、`agent_*_roundtrip.sh` | 基准/联机门禁跳过 |
+| **libX11**（`.so.6`） | 任意 | GUI 真窗口门禁（`gui_selfplay` / `gui_x11_key` / `gui_x11_clip` / `bsclient_pages` 的窗口路径）——运行期 `dlopen`，构建不需要 | 这些门禁无法开窗（无头出图仍可跑） |
+| xvfb-run / Xvfb | 任意 | 同上：没有 `DISPLAY` 时 GUI 门禁自己借 `xvfb-run -a` 起真 X 服务 | 同上（有真显示时可不用） |
 
 > ★**金标（`tests/expected/*.out`、`tests/data/*.ref`）已入库**，
 > 因此日常跑门禁**不需要** Pillow / protobuf / libjpeg-turbo ——
