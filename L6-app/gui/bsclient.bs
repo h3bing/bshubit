@@ -122,6 +122,9 @@ let BC_AG_WALL: Ptr = 0 as Ptr
 let BC_PAGE: Ptr = 0 as Ptr
 # 审批默认答复（allow|deny）；客户端没有人机弹窗时也要给出一个明确决定。
 let BC_PERM_DEC: Ptr = "allow" as Ptr
+let BC_PERM_ASK: I32 = 0          # --perm ask：审批走卡片（默认仍按 BC_PERM_DEC 自动答）
+let BC_PERM_SEQ: I64 = 0          # 待答审批的反向帧 id
+let BC_PERM_MSG: Ptr = 0 as Ptr   # 审批描述（堆上持有一份，标签借它）
 const BC_AGENT_DEF: Ptr = "./bin/bsagent" as Ptr
 const BC_SESS_DEF: Ptr = "s1" as Ptr
 fn bc_errln(msg: Ptr) -> Void:
@@ -1006,14 +1009,18 @@ fn bc_send_event(evt: Ptr, node: Ptr, val: Ptr) -> I32:
 # 决定只有一个产地：`BC_PERM_DEC`（由 --perm 定，缺省 allow）。不要再收一个
 # `allow` 入参 —— 它会变成第二个说了算的地方，而唯一调用点总是传 1，
 # 于是那条分支永远走不到，`--perm deny` 只能靠 BC_PERM_DEC 暗中生效。
-fn bc_answer_permission(req: Ptr) -> Void:
+# 反向帧的 id → seq（没有可用 id 回 0）。
+fn bc_perm_seq(req: Ptr) -> I64:
     let kind: I32 = rpc_req_id_kind(req)
     let seq: I64 = 0 as I64
     when kind == RPC_ID_INT:
         seq = rpc_req_id_int(req)
     else when kind == RPC_ID_TEXT:
-        let t: Ptr = rpc_req_id_text(req)
-        seq = bc_parse_int(t) as I64
+        seq = bc_parse_int(rpc_req_id_text(req)) as I64
+    return seq
+
+# 发回一个审批决定：不是回响应，是**另发一条请求** session/permission。
+fn bc_send_perm(seq: I64, dec: Ptr) -> Void:
     when seq == 0 as I64:
         bc_errln("审批帧没有可用 id, 无法答复" as Ptr)
         return
@@ -1022,11 +1029,10 @@ fn bc_answer_permission(req: Ptr) -> Void:
         return
     rpc_out_set_id_int(o, BC_REQID as I64)
     rpc_out_set_method(o, "session/permission" as Ptr)
-    let a: Ptr = rpc_out_arena(o)
-    let prm: U64 = ir_map(a)
-    let dec: Ptr = BC_PERM_DEC
-    ir_append_child(a, prm, ir_pair(a, "request" as Ptr, ir_int(a, seq)))
-    ir_append_child(a, prm, ir_pair(a, "decision" as Ptr, ir_text(a, dec)))
+    let a2: Ptr = rpc_out_arena(o)
+    let prm: U64 = ir_map(a2)
+    ir_append_child(a2, prm, ir_pair(a2, "request" as Ptr, ir_int(a2, seq)))
+    ir_append_child(a2, prm, ir_pair(a2, "decision" as Ptr, ir_text(a2, dec)))
     rpc_out_set_params(o, prm)
     let line: Ptr = rpc_out_render(o)
     rpc_out_free(o)
@@ -1037,6 +1043,11 @@ fn bc_answer_permission(req: Ptr) -> Void:
     when rc == 0:
         BC_REQID = BC_REQID + 1
     hub_fprintf(hub_stderr(), "bsclient: 审批 seq=%d → %s\n" as Ptr, seq as I32, dec)
+    return
+
+# 非交互模式：按 BC_PERM_DEC 直接答。
+fn bc_answer_permission(req: Ptr) -> Void:
+    bc_send_perm(bc_perm_seq(req), BC_PERM_DEC)
     return
 # 回 ui/show 的确认：result {applied, page}。page 回显**帧里那一格**（不是本地文件名），
 # 由调用方从 params 取；树已换过，所以这里只写回执，不重画。
@@ -1106,6 +1117,24 @@ fn bc_on_permission(req: Ptr) -> Void:
             BC_SID = hub_heap_dup(sess)
     when dem != 0:
         hub_fprintf(hub_stderr(), "bsclient: 请求审批 %s\n" as Ptr, dem)
+    when BC_PERM_ASK != 0:
+        # 交互：把描述填进审批卡并打开，决定由按钮给（Esc/遮罩关掉 = 拒绝，见 bc_idle）。
+        let seq: I64 = bc_perm_seq(req)
+        when seq != 0 as I64:
+            BC_PERM_SEQ = seq
+            when BC_PERM_MSG != 0 as Ptr:
+                hub_heap_free(BC_PERM_MSG)
+            when dem != 0:
+                BC_PERM_MSG = hub_heap_dup(dem)
+            else:
+                BC_PERM_MSG = hub_heap_dup("agent 请求授权" as Ptr)
+            let dl: Ptr = bc_find(gui_app_root(), "perm.detail" as Ptr)
+            when dl != 0:
+                widget_set_text(dl, BC_PERM_MSG)
+            let mw: Ptr = bc_find(gui_app_root(), "perm.modal" as Ptr)
+            when mw != 0:
+                gi_modal_set_open(mw, 1)
+            return
     bc_answer_permission(req)
     return
 # 通知/日志：`ui/log`、`ui/progress`、`ui/error` 都按 message 收（缺就按 stage 兜底）。
@@ -1278,6 +1307,15 @@ fn bc_slow_probe() -> Void:
     return
 
 fn bc_idle(tick: I32) -> Void:
+    # 审批卡被 Esc/遮罩关掉而没有按键：按拒绝答复，别让 agent 一直等。
+    when BC_PERM_SEQ != 0 as I64:
+        let mw: Ptr = bc_find(gui_app_root(), "perm.modal" as Ptr)
+        let open: I32 = 0
+        when mw != 0:
+            open = (*(mw as *Widget)).value as I32
+        when open == 0:
+            bc_send_perm(BC_PERM_SEQ, "deny" as Ptr)
+            BC_PERM_SEQ = 0 as I64
     when BC_CH != 0:
         agent_pump(BC_CH, bc_acp_on_frame, 0 as Ptr)
         # initialize 一直没回来：给一次重试，然后才放弃（不能每帧都重发）。
@@ -1550,6 +1588,34 @@ fn bc_on_event(hit: Ptr, kind: I32) -> I32:
         return 0
     when bc_accordion_sync(gui_app_root(), id) != 0:
         return 0
+    # 本地联动（纯投影，不回传 agent）：登录按钮切到「对话」，会话行回填输入框。
+    when hub_str_eq(id, "sb.acct.login" as Ptr) == true:
+        bc_section_set(gui_app_root(), 0, 0)
+        bc_section_set(gui_app_root(), 2, 1)
+        return 0
+    when hub_str_eq(id, "perm.allow" as Ptr) == true || hub_str_eq(id, "perm.deny" as Ptr) == true:
+        let dec: Ptr = "deny" as Ptr
+        when hub_str_eq(id, "perm.allow" as Ptr) == true:
+            dec = "allow" as Ptr
+        let mw: Ptr = bc_find(gui_app_root(), "perm.modal" as Ptr)
+        when mw != 0:
+            gi_modal_set_open(mw, 0)
+        bc_send_perm(BC_PERM_SEQ, dec)
+        BC_PERM_SEQ = 0 as I64
+        return 0
+    when hub_text_find(id, "ws.s" as Ptr) == 0:
+        # 欢迎面板的建议：点一条就填进输入框（与会话行同一条本地联动）。
+        let bn: Ptr = bc_find(gui_app_root(), id)
+        let inbox: Ptr = bc_find(gui_app_root(), "ct.in" as Ptr)
+        when bn != 0 && inbox != 0:
+            gui_input_set_text(inbox, (*(bn as *Widget)).text)
+        return 0
+    when hub_text_find(id, "sb.chat.r" as Ptr) == 0:
+        let rn: Ptr = bc_find(gui_app_root(), id)
+        let box: Ptr = bc_find(gui_app_root(), "ct.in" as Ptr)
+        when rn != 0 && box != 0:
+            gui_input_set_text(box, (*(rn as *Widget)).text)
+        return 0
     let ti: I32 = bc_tab_index(id)
     when ti >= 0:
         # 五个页签是**本地投影**（JSON 页面目录），服务端并没有这些页：
@@ -1713,6 +1779,8 @@ fn main() -> I32:
                 let pv: Ptr = hub_argv(i) as Ptr
                 when hub_str_eq(pv, "deny" as Ptr):
                     BC_PERM_DEC = "deny" as Ptr
+                else when hub_str_eq(pv, "ask" as Ptr):
+                    BC_PERM_ASK = 1 as I32
                 else:
                     BC_PERM_DEC = "allow" as Ptr
         else when hub_str_eq(arg, "--api-key" as Ptr):

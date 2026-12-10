@@ -14,11 +14,12 @@
 #   margin_probe   两行规格表在 100×100 里求解：四边同值 → `20 20 60 10`，
 #                  四元 [5,6,7,8] → `5 6 88 10` —— 四边内缩真的进了盒代数；
 #   list_varh_probe 三行 20/40/20 在三档滚动下逐格对表 —— 窗口按真实行高判；
-#   input_sel_probe 选区/剪贴板/词编辑/控制字符 33 项全过；
+#   input_sel_probe 选区/剪贴板/词编辑/控制字符 36 项全过；
 #   accordion_probe 三枚 collapse 一枚收起：收起段只占 20 行高、另两枚平分剩余，
 #                  全部展开时 66/67/67 —— 手风琴的空间重分配真的发生在布局里；
 #   scroll_probe   通用滚动容器（WIDGET_SCROLL）三档滚动，窗口与 list_rows 同口径；
 #   pages_probe    pages 选页键：缺席 -1 全画、v=1 只画/只命中第二块、帧层默认 -1；
+#   frame_fuzz     固定种子的 300 轮字节变异：不崩、回码闭集、成功必带根；
 #   lay_modes_probe grid/abs 盒读数 + 帧 l 键（dir/cols/gap/x/y）进规格表；
 #   split_probe    分隔条拖动 200→260，抬起后悬停不再改，换帧清回 200
 #                  —— 侧栏宽度是真的可拖，不是画了一条线；
@@ -129,6 +130,19 @@ if [ -x "$BSHOST" ]; then
     fi
 fi
 
+# ---- 帧解析模糊测试：不许崩、回码在闭集、成功必带根 ----
+if [ -x "$BSHOST" ]; then
+    if "$BSHOST" tests/probe/frame_fuzz_probe.bs --run --quiet >"$D/fuzz.out" 2>&1; then
+        got=$(tr -d '\r' <"$D/fuzz.out" | tail -1)
+        echo "读数 [fuzz]: $got"
+        [ "$got" = "fuzz runs=300 ok=37 neg=263 bad=0" ] || { echo "FAIL [fuzz]: 解析器行为漂移或出现坏回码：$got"; fail=1; }
+    else
+        echo "FAIL [fuzz]: 探针跑不起来（崩了就是证据）"
+        tail -3 "$D/fuzz.out"
+        fail=1
+    fi
+fi
+
 # ---- pages 选页键：v 整数只画/只命中第几个孩子，缺席 = -1 全画 ----
 if [ -x "$BSHOST" ]; then
     if "$BSHOST" tests/probe/pages_probe.bs --run --quiet >"$D/pages.out" 2>&1; then
@@ -219,7 +233,7 @@ if [ -x "$BSHOST" ]; then
     if "$BSHOST" tests/probe/split_probe.bs --run --quiet >"$D/split.out" 2>&1; then
         got=$(tr -d '\r' <"$D/split.out" | tail -1)
         echo "读数 [split]: $got"
-        [ "$got" = "w0=200 w1=260 w2=260 w3=200 " ] || { echo "FAIL [split]: 拖动/清覆盖读数不符：$got"; fail=1; }
+        [ "$got" = "w0=200 w1=260 w2=260 w3=200 hits=+1 missHits=+0 " ] || { echo "FAIL [split]: 拖动/清覆盖读数不符：$got"; fail=1; }
     else
         echo "FAIL [split]: 探针跑不起来"
         tail -3 "$D/split.out"

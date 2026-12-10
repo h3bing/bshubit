@@ -2024,6 +2024,27 @@ static inline I32 hub_x11_message_loop(Ptr idle_fn) {
     return 0;
 }
 
+#ifndef _WIN32
+/* 光标形状（X11）：按形状懒建游标，挂到主窗口上。形状号是 XC_* 常量。 */
+static inline void hub_cursor_set(I32 kind) {
+    unsigned shape = 68;                       /* XC_left_ptr */
+    if (kind == 1) shape = 152;                 /* XC_xterm */
+    else if (kind == 2) shape = 60;             /* XC_hand2 */
+    else if (kind == 3) shape = 108;            /* XC_sb_h_double_arrow */
+    else if (kind == 4) shape = 116;            /* XC_sb_v_double_arrow */
+    typedef char *(*cfc_t)(char *, unsigned);
+    typedef int (*dfc_t)(char *, unsigned long, unsigned long);
+    cfc_t cfc = (cfc_t)dlsym(g_x11_lib, "XCreateFontCursor");
+    dfc_t dfc = (dfc_t)dlsym(g_x11_lib, "XDefineCursor");
+    static unsigned long cache[5] = {0, 0, 0, 0, 0};
+    I32 slot = kind;
+    if (slot < 0 || slot > 4) slot = 0;
+    if (!cfc || !dfc || !g_x11_dpy || !g_x11_win) return;
+    if (!cache[slot]) cache[slot] = cfc(g_x11_dpy, shape);
+    if (cache[slot]) dfc(g_x11_dpy, g_x11_win, cache[slot]);
+}
+#endif
+
 static inline void hub_x11_resize(I32 w, I32 h) {
     if (!g_x11_dpy || !g_x11_win) return;
     typedef int (*rsz_t)(char *, unsigned long, unsigned, unsigned);
@@ -3627,6 +3648,16 @@ static inline Ptr hub_win_create(char *title, I32 w, I32 h) {
 }
 
 /* 显示窗口 */
+/* 光标形状：0 箭头 / 1 I 形 / 2 手形 / 3 水平拖拽 / 4 垂直拖拽 */
+static inline void hub_cursor_set(I32 kind) {
+    LPCSTR id = MAKEINTRESOURCEA(32512);       /* IDC_ARROW */
+    if (kind == 1) id = MAKEINTRESOURCEA(32513);   /* IDC_IBEAM */
+    else if (kind == 2) id = MAKEINTRESOURCEA(32649); /* IDC_HAND */
+    else if (kind == 3) id = MAKEINTRESOURCEA(32644); /* IDC_SIZEWE */
+    else if (kind == 4) id = MAKEINTRESOURCEA(32645); /* IDC_SIZENS */
+    SetCursor(LoadCursorA(NULL, id));
+}
+
 static inline void hub_win_show(Ptr hwnd) {
     if (!hwnd) return;
     ShowWindow((HWND)hwnd, SW_SHOWNORMAL);

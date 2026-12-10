@@ -38,6 +38,14 @@ const GFX_MAX_SEGS  = 2048
 const GFX_MAX_SPANS = 512
 const GFX_STACK_MAX = 16
 
+# 通用形状 AA 的开关：默认关（旧的二值栅格），开了才走 4 子样覆盖率。
+# 为什么默认关：全量启用要重订一批「精确配色」像素判据（见 plans/gfx_aa_design.md）。
+let G_GFX_AA: I32 = 0
+
+fn gfx_set_aa(v: I32) -> Void:
+    G_GFX_AA = v
+    return
+
 # ----------------------------------------------------------------
 # 二、上下文布局
 # 视口矩形是**设备像素闭区间** [vp_x0..vp_x1]×[vp_y0..vp_y1]；变换是
@@ -93,6 +101,7 @@ view GfxSink:
     xbuf: Ptr @ 232      # 求交暂存 (x, dir) 对
     spbuf: Ptr @ 240     # 跨度暂存 (xs, xe) 对
     maxsp: I32 @ 248
+    cov:   Ptr @ 252     # AA 覆盖率行缓冲（I16×宽；空 = 走旧的二值路径）
 
 const GFX_SINK_SIZE = 256
 
@@ -423,7 +432,8 @@ fn gfx_emit_span(s: GfxSink, y: I32, xs: I32, xe: I32):
         x2 = x2 + 1
 
 # 一行求交 → 跨度表（已按裁剪框夹取），返回跨度数
-fn gfx_row_spans(s: GfxSink, segs: Ptr, ns: I32, yc: I32, mode: I32, rule: I32) -> I32:
+# fx != 0：跨度保持 1/256 定点（AA 要水平分数）；fx == 0：照旧取整成像素区间。
+fn gfx_row_spans(s: GfxSink, segs: Ptr, ns: I32, yc: I32, mode: I32, rule: I32, fx: I32) -> I32:
     let nc: I32 = 0
     let i: I32 = 0
     loop:
@@ -495,11 +505,19 @@ fn gfx_row_spans(s: GfxSink, segs: Ptr, ns: I32, yc: I32, mode: I32, rule: I32) 
         when pair == 1:
             when nsp < s.maxsp:
                 let edge: Ptr = ptr_add(s.spbuf, nsp * 8)
-                gfx_span_to_px(openx, xk, edge)
-                when *(edge as *I32) < s.bx0:
-                    *(edge as *I32) = s.bx0
-                when *(ptr_add(edge, 4) as *I32) > s.bx1 + 1:
-                    *(ptr_add(edge, 4) as *I32) = s.bx1 + 1
+                let cl_lo: I32 = s.bx0
+                let cl_hi: I32 = s.bx1 + 1
+                when fx != 0:
+                    *(edge as *I32) = openx
+                    *(ptr_add(edge, 4) as *I32) = xk
+                    cl_lo = s.bx0 << GFX_SHIFT
+                    cl_hi = (s.bx1 + 1) << GFX_SHIFT
+                else:
+                    gfx_span_to_px(openx, xk, edge)
+                when *(edge as *I32) < cl_lo:
+                    *(edge as *I32) = cl_lo
+                when *(ptr_add(edge, 4) as *I32) > cl_hi:
+                    *(ptr_add(edge, 4) as *I32) = cl_hi
                 when *(ptr_add(edge, 4) as *I32) > *(edge as *I32):
                     nsp = nsp + 1
             pair = 0
@@ -516,7 +534,7 @@ fn gfx_raster(s: GfxSink, segs: Ptr, ns: I32, mode: I32, rule: I32, bb: Ptr) -> 
     loop:
         when y > yhi:
             break
-        let nsp: I32 = gfx_row_spans(s, segs, ns, (y << GFX_SHIFT) + GFX_HALF, mode, rule)
+        let nsp: I32 = gfx_row_spans(s, segs, ns, (y << GFX_SHIFT) + GFX_HALF, mode, rule, 0)
         let i: I32 = 0
         loop:
             when i >= nsp:
@@ -524,6 +542,118 @@ fn gfx_raster(s: GfxSink, segs: Ptr, ns: I32, mode: I32, rule: I32, bb: Ptr) -> 
             let sp: Ptr = ptr_add(s.spbuf, i * 8)
             gfx_emit_span(s, y, *(sp as *I32), *(ptr_add(sp, 4) as *I32))
             i = i + 1
+        y = y + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 六b、AA 栅格：4 条垂直子扫描线 × 水平解析分数
+# 覆盖率 cov 以 1/256 计（满格 256），行缓冲 I16；
+# 掩码腿写覆盖率而不是 0/1，描边收尾按覆盖率混色。
+# ----------------------------------------------------------------
+fn gfx_cov_add(cov: Ptr, x0: I32, xa: I32, xb: I32) -> Void:
+    let pa: I32 = xa >> GFX_SHIFT
+    let pb: I32 = xb >> GFX_SHIFT
+    when pa == pb:
+        let v0: I32 = *(ptr_add(cov, (pa - x0) * 2) as *I16) as I32
+        *(ptr_add(cov, (pa - x0) * 2) as *I16) = (v0 + ((xb - xa) >> 2)) as I16
+        return
+    let fa: I32 = GFX_ONE - (xa & (GFX_ONE - 1))
+    let v1: I32 = *(ptr_add(cov, (pa - x0) * 2) as *I16) as I32
+    *(ptr_add(cov, (pa - x0) * 2) as *I16) = (v1 + (fa >> 2)) as I16
+    let x: I32 = pa + 1
+    loop:
+        when x >= pb:
+            break
+        let v2: I32 = *(ptr_add(cov, (x - x0) * 2) as *I16) as I32
+        *(ptr_add(cov, (x - x0) * 2) as *I16) = (v2 + 64) as I16
+        x = x + 1
+    let fb: I32 = xb & (GFX_ONE - 1)
+    when fb != 0:
+        let v3: I32 = *(ptr_add(cov, (pb - x0) * 2) as *I16) as I32
+        *(ptr_add(cov, (pb - x0) * 2) as *I16) = (v3 + (fb >> 2)) as I16
+    return
+
+# 带显式覆盖率的落点（gfx_pix 的 AA 版）：越界/出视口/零覆盖丢弃
+fn gfx_pix_a(img: HubImage, c: HubCtx, x: I32, y: I32, cov: I32) -> I32:
+    when x < 0 || y < 0:
+        return -1
+    when x >= (img.width as I32) || y >= (img.height as I32):
+        return -1
+    when c.vp_on == 1:
+        when x < c.vp_x0 || x > c.vp_x1 || y < c.vp_y0 || y > c.vp_y1:
+            return -1
+    when c.pen.a == 0 as U8 || cov <= 0:
+        return -1
+    let ux: U32 = x as U32
+    let uy: U32 = y as U32
+    when hub_image_pixel(img, ux, uy) == null:
+        return -1
+    let a: I32 = ((c.pen.a as I32) * cov) / GFX_ONE
+    when a <= 0:
+        return -1
+    when a >= 255:
+        hub_image_set_pixel_color(img, ux, uy, c.pen)
+        return 0
+    let pc: HubColor = c.pen
+    pc.a = a as U8
+    let dst: HubColor = hub_image_pixel_color(img, ux, uy)
+    hub_image_set_pixel_color(img, ux, uy, hub_color_blend(pc, dst))
+    return 0
+
+# 一行覆盖率落墨：掩码腿写覆盖率（与旧值取大），颜色腿逐格混合
+fn gfx_emit_cov(s: GfxSink, y: I32, x0: I32, w: I32) -> Void:
+    when s.mask != null:
+        let row: Ptr = ptr_add(s.mask, (y - s.my0) * s.mw)
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let cv: I32 = *(ptr_add(s.cov, x * 2) as *I16) as I32
+            when cv > 0:
+                let m: Ptr = ptr_add(row, (x0 + x) - s.mx0)
+                when (*(m as *U8) as I32) < cv:
+                    *(m as *U8) = cv as U8
+            x = x + 1
+        return
+    let x: I32 = 0
+    loop:
+        when x >= w:
+            break
+        let cv: I32 = *(ptr_add(s.cov, x * 2) as *I16) as I32
+        when cv > 0:
+            gfx_pix_a(s.img, s.ctx, x0 + x, y, cv)
+        x = x + 1
+    return
+
+fn gfx_raster_aa(s: GfxSink, segs: Ptr, ns: I32, mode: I32, rule: I32, bb: Ptr) -> I32:
+    when ns == 0 || s.cov == null:
+        return gfx_raster(s, segs, ns, mode, rule, bb)
+    let ylo: I32 = (gfx_box_px_lo(s, bb, 4))
+    let yhi: I32 = (gfx_box_px_hi(s, bb, 12))
+    let x0: I32 = s.bx0
+    let w: I32 = s.bx1 - s.bx0 + 1
+    when w <= 0:
+        return -1
+    let y: I32 = ylo
+    loop:
+        when y > yhi:
+            break
+        ptr_memset(s.cov, 0, (w * 2) as U64)
+        let k: I32 = 0
+        loop:
+            when k >= 4:
+                break
+            let yc: I32 = (y << GFX_SHIFT) + 32 + k * 64
+            let nsp: I32 = gfx_row_spans(s, segs, ns, yc, mode, rule, 1)
+            let i: I32 = 0
+            loop:
+                when i >= nsp:
+                    break
+                let sp: Ptr = ptr_add(s.spbuf, i * 8)
+                gfx_cov_add(s.cov, x0, *(sp as *I32), *(ptr_add(sp, 4) as *I32))
+                i = i + 1
+            k = k + 1
+        gfx_emit_cov(s, y, x0, w)
         y = y + 1
     return 0
 
@@ -656,7 +786,12 @@ fn gfx_fill_tri(img: HubImage, c: HubCtx, x0: I32, y0: I32, x1: I32, y1: I32, x2
         s.xbuf = xbuf
         s.spbuf = spbuf
         s.maxsp = GFX_MAX_SPANS
-        r = gfx_raster(s, segs, ns, 0, c.fill_rule, bb)
+        s.mask = null
+        # AA 覆盖率行缓冲（I16/像素）；分配失败就退回旧的二值栅格。
+        s.cov = null
+        when G_GFX_AA != 0:
+            s.cov = gfx_scratch(s.bx1 - s.bx0 + 1, 2)
+        r = gfx_raster_aa(s, segs, ns, 0, c.fill_rule, bb)
     ptr_free(eb)
     ptr_free(segs)
     ptr_free(bb)
@@ -701,7 +836,12 @@ fn gfx_fill_path(img: HubImage, c: HubCtx, p: HubGPath) -> I32:
         s.xbuf = xbuf
         s.spbuf = spbuf
         s.maxsp = GFX_MAX_SPANS
-        r = gfx_raster(s, segs, ns, 0, c.fill_rule, bb)
+        s.mask = null
+        # AA 覆盖率行缓冲（I16/像素）；分配失败就退回旧的二值栅格。
+        s.cov = null
+        when G_GFX_AA != 0:
+            s.cov = gfx_scratch(s.bx1 - s.bx0 + 1, 2)
+        r = gfx_raster_aa(s, segs, ns, 0, c.fill_rule, bb)
     ptr_free(eb)
     ptr_free(segs)
     ptr_free(bb)
