@@ -132,6 +132,10 @@
 - 消账: 按 `bash tests/l46_consumers.sh --report` 的输出逐类处置（接线 / 删除 /
   登记理由），每处置一批就把对应行从基线摘除并在本条更新剩余数；剩余归零时本条
   按 DEBT.md 的口径改为「已消」。
+- 2026-12-10 复核：基线已重新同步到 **328 项**（摘除 14 条已不再零引用的旧登记；
+  `gui_app_basis_clear` 改为由换树路径调用，单点清覆盖位；`gui_svg_paint_size`
+  登记为对外便利包装并写明理由）。`bash tests/l46_consumers.sh` ⇒
+  `零引用=328 基线=328 新增=0 已消=0 / RESULT: PASS`。**逐条分类仍未做**，本条不销。
 
 ---
 
@@ -205,6 +209,20 @@
 - 消账: ①② 判据 `bash tests/all_gates.sh --gate=heapguard_gate.sh` ⇒ PASS=4 FAIL=0（负对照已实测）；
   ③ 判据 = 确定性探针下 `bash tests/run.sh` 全量 FAIL=0、逐案命中数 0，且每处越界写有源码级归因。
   ★③ 未完成前，抽检档的绿**不构成**内存安全证据（这一句已写进门头注）。
+- 2026-12-11 进展：③ 的 **Tier-2 侧确定性档已落地**（`BS_HEAPGUARD_GUARD=1`）—— 每块单独
+  `mmap`、末页 `PROT_NONE`、载荷贴着 guard 收尾（16B 对齐余量在 free 时逐字节验）；越过余量
+  即当场 SIGSEGV，不再取决于布局。门禁 `heapguard_gate.sh` 新增 D 档：越界写必须
+  `rc=139`、干净程序必须 `hits=0`，实测 `PASS=6 FAIL=0`。四个历史命中案
+  （vtt / orc / tls13_keys / render_media）在 guard 档下 `hits=0` —— 它们记的是 **arena 侧**
+  尾哨兵被覆写，Tier-2 guard 不覆盖那一侧。**arena 侧的确定性仍欠**（按块分 guard 页
+  等于每块一页，代价大），③ 继续挂着。
+  ★2026-12-11 用 guard 档扫 agent/memory/session 27 案：其余 25 案 rc=0、hits=0；
+  `agent_host` 与 `agent_multi` 在 guard 下 SIGSEGV，**逐案归因结果是「案体故意的释放后读取」**，
+  不是生产 UAF：`agent_host.bs:704` 连调两次 `host_free(h2)`、`agent_multi.bs:355` 在
+  `host_free(hB)` 之后调 `host_is_host(hB)`（现场 gdb：`cmp $0x4d2` = `HUB_AGENT_HOST`，
+  指针落在已解除映射的 guard 页里）。这类探针依赖「释放后内存仍可读」这条 UB；
+  guard 档把它变成必崩。**要真正安全，调用方该在释放后把指针置 0**，而不是读旧头判类型。
+  25 案干净 ⇒ Tier-2 侧这批案子没有抓到别的越界写。
 
 ## D-12 BS 侧语义器漏报**实参类型不匹配**与 **`&T` 非法** ⇒ 与 `bscc` 同构破（bug.md §406）—— **已消账 2026-11-23（bug.md §406）**
 
@@ -393,7 +411,7 @@
 
 - 登记: 2026-11-25
 - 严重度: P2
-- 现状: 未消（bug.md §419 ①）
+- 现状: 部分消（2026-12-10）：Linux 上七个探针（全局名撞 C 宏/声明：`__TINYC__` / `stdin` / `NULL` / `EOF` / `errno` / `stdout` 等）实测 **rc=1**、tcc 原文在 stderr、**无 139**；回归已进 `tests/compiler_robustness.sh` 第 7 条（判「退出码不是信号 + tcc 原文还在」）。原 Windows 触发路径（windef/wingdi 宏）本机无 Windows，**未复验** ⇒ 仍挂账。
 - 现象: `tcc_compile_string` 返回负值后 bscc 不是干净报错而是 SIGSEGV（rc=139）。
   四个探针一致：v1（全局名撞 Windows 宏）、v3、p_g、p_i。后果：tcc 那行真错误
   （如 `<string>:151: error: identifier expected`）一闪而过，使用者先看到的是
@@ -403,11 +421,11 @@
   输入（如全局名撞 Windows 宏）驱动 bscc，断言 **rc != 139 且 stderr 含 tcc 原文**。
   ★不要顺手把 tcc 错误改写成友好提示 —— 原文要留住，要改的只是「别崩」。
 
-## D-21 BS 顶层名会撞 Windows 头的宏/typedef，症状离真因很远
+## D-21 BS 顶层名会撞 Windows 头的宏/typedef，症状离真因很远（已消 2026-12-10）
 
 - 登记: 2026-11-25
 - 严重度: P3
-- 现状: 未消（bug.md §419 ①）
+- 现状: 已消（2026-12-10）：判据接进 `tests/name_uniq.sh` 第二腿 —— 从 `tcc/include/winapi/*.h` 收宏与 typedef（跨行 typedef 按花括号深度收，struct tag 与成员名不算），扫生产源（core + L1..L6）顶层 `fn`/`let`/`const` 名。实测 `macros=10508 typedefs=1993 bs_top_names=9315 collisions=0`；负对照 `ABC` / `DM_OUT_DEFAULT` 均能抽出（抽不出即判「量具坏了」）；注入 `let ABC` 后当场 `collisions=1` / `RESULT: FAIL`，删除后恢复 PASS。
 - 现象: `windef.h`/`wingdi.h` 把 `DM_OUT_BUFFER` / `DM_OUT_DEFAULT` 定义成宏，
   另有 GDI 的 `typedef struct _ABC {...} ABC;`。BS 顶层同名会分别得到
   「宏替换后形状全变」与「redefinition」两种报错；而 `--emit-c` 出的文本在 gcc
@@ -416,11 +434,11 @@
   宏/typedef 收成一张表，扫 `.bs` 顶层 `fn`/`let`/`const` 名，撞名即**指名**报出，
   而不是等 tcc 在别的行报错。★口径写清「Windows 后端特有」，别写成全平台避让。
 
-## D-22 `tests/tools/inject_*.py` 写盘无 `newline=''`：Windows 下换行被翻双倍
+## D-22 `tests/tools/inject_*.py` 写盘无 `newline=''`：Windows 下换行被翻双倍（已消 2026-12-10）
 
 - 登记: 2026-11-27
 - 严重度: P3
-- 现状: 未消（潜伏：inject_base_sync 当前 PASS，未触发）
+- 现状: 已消（2026-12-10）：`tests/tools/inject_*.py` 里全部 68 处写模式 `open(...)` 补上 `newline=''`（29 个文件，每个文件首个写盘点留一行 §421 注释）；`python3 -m py_compile tests/tools/inject_*.py` 全过；`bash tests/inject_base_sync.sh` ⇒ `pairs=150 diff=0`；`python3 tests/tools/inject_gap_todo.py` ⇒ 55/55 注入落位、还原后基线绿。
 - 现象: `open(p,'w')` 默认 newline=None ⇒ Windows 文本模式把 body 里的 `
 `
   写成 `
@@ -446,3 +464,11 @@
   ②给 Start-Process/计划任务类调用一个统一入口脚本（export TEMP/TMP + 绝对路径
   Git Bash），别再让调用方各自拼环境；③gatebite 这类长门若要分离跑，用
   `nohup ... &`（继承当次 Git Bash 环境），不用 PowerShell 起进程。
+
+## D-24 `font_render` 金标在 HEAD 上红：3 格 AA 覆盖率不符（P=49 F=3）（已消 2026-12-10）
+
+- 登记: 2026-12-10
+- 严重度: P3
+- 现状: 已消（2026-12-10）。根因是**二次抗锯齿**：`G_GFX_AA` 自 2026-12-10 起默认 1，而字体光栅化本来就以 aa× 超采样分辨率画掩膜、再 box 降采样，掩膜必须是**二值覆盖**（`hub_font_render.bs` 头注原话）。修法：`hub_font_render_bake` 在 `gfx_fill_path` 前后 `gfx_set_aa(0)` / 恢复旧值。实测 `bash tests/run.sh font_render` ⇒ **PASS=1 FAIL=0**（修前 `P=49 F=3`，三格 67/40/223 vs 期望 112/64/191）；同一修复让 `font_bake` / `av_sync` / `gui_render_headless` / `gui_render_theme` 回到单次 AA，四份金标按 `bin/bscc --run --quiet` 实测重 bless，`bash tests/run.sh font` **9/9**、`av_sync` **1/1**、`gui_` **18/18**。
+- 消账: 已完成：`bash tests/run.sh font_render` ⇒ PASS=1 FAIL=0；连带金标复核 `bash tests/run.sh font` / `av_sync` / `gui_`。
+- 历史读数（留档）：在 HEAD 的独立 worktree 里复跑同一案，读数与工作区相同 ⇒ 不是本地改动引入；几何注释推的 7/16、4/16、12/16 仍然成立，是 AA 覆盖率对不上。

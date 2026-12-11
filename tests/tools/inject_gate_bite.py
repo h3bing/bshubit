@@ -198,7 +198,8 @@ class Bite:
                 raise RuntimeError("临时夹具已经存在，不覆盖: %s" % rel)
             os.makedirs(os.path.dirname(p), exist_ok=True)
             self._orig[rel] = None
-            with open(p, "w", encoding="utf-8") as f:
+            # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+            with open(p, "w", encoding="utf-8", newline="") as f:
                 f.write(text)
 
     def undo(self):
@@ -380,10 +381,10 @@ def main():
 
     os.makedirs(SCRATCH, exist_ok=True)
     hang = os.path.join(SCRATCH, "hang.sh")
-    with open(hang, "w", encoding="utf-8") as f:
+    with open(hang, "w", encoding="utf-8", newline="") as f:
         f.write("#!/bin/sh\nexec sleep 3600\n")
     os.chmod(hang, 0o755)
-    open(os.path.join(SCRATCH, "no_such_bsagent"), "w").close()
+    open(os.path.join(SCRATCH, "no_such_bsagent"), "w", newline="").close()
     os.remove(os.path.join(SCRATCH, "no_such_bsagent"))   # 要的就是「不存在」
 
     print("=== 量具的量具：%d 条注入 / %d 道门（跑法走 all_gates.sh --gate=，判据不抄第二份）===" %
@@ -516,7 +517,7 @@ def _acquire_singleton():
             except OSError:
                 die("锁 %s 在，但既读不出 pid、也删不掉 ⇒ 不猜，拒绝开跑。" % LOCK_PATH)
             continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write("%d\n" % os.getpid())
         return LOCK_PATH
 

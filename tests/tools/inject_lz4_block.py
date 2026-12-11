@@ -168,9 +168,10 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur.count(old)))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
+            # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
             st, red = run_gate()
-            open(SRC, 'w', encoding='utf-8').write(cur)
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
             if 'crash' in expect:
                 if st == 'crash':
                     ok += 1
@@ -205,7 +206,7 @@ def main():
                 print('  [承重] %-30s 红 %d 条' % (name, len(hit)))
             load += 1
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
     print('\n注入 %d 条：承重 %d，不承重 %d，未命中 %d；声明式（过度确定）%d' %
           (load, ok, bad, nomatch, declared))
     if ok + bad + declared + nomatch != len(INJECTIONS):

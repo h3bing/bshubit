@@ -258,8 +258,8 @@ test: bin/bshost
 	bash tests/compiler_robustness.sh
 	BSCC=bin/bscc-asan bash tests/compiler_robustness.sh
 
-# `make gates`：跑一键门禁（33 道，tests/all_gates.sh；道数以 GATES 数组现算为准）。
-gates: bin/bshost
+# `make gates`：跑一键门禁（tests/all_gates.sh；道数以 GATES 数组现算为准，不在这里写死）。
+gates: bin/bshost bin/bslsp
 	bash tests/all_gates.sh
 
 # CI 入口。与 test/gates 的区别：它**红就停**（后面的门禁在编译器已坏时读数无意义），

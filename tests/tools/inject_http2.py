@@ -63,11 +63,12 @@ def main():
             print('[模式未命中] %-24s 出现 %d 次' % (name, base.count(old)))
             fails += 1
             continue
-        open(SRC, 'w', encoding='utf-8').write(base.replace(old, new))
+        # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+        open(SRC, 'w', encoding='utf-8', newline='').write(base.replace(old, new))
         try:
             reds, out = run_case(name)
         finally:
-            open(SRC, 'w', encoding='utf-8').write(base)
+            open(SRC, 'w', encoding='utf-8', newline='').write(base)
         exp = set(expect)
         if reds == exp:
             print('[承重] %-24s 期望格红 %d 条（总红 %d）' % (name, len(exp), len(reds)))

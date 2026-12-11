@@ -30,6 +30,8 @@ import "L4-domain/crypto/hub_sha2.bs"
 import "L4-domain/crypto/hub_rsa.bs"
 import "L4-domain/crypto/hub_x509.bs"
 import "L4-domain/crypto/hub_rsapss.bs"
+import "L4-domain/crypto/hub_asn1.bs"
+import "L4-domain/crypto/hub_p256.bs"
 
 const CV_ERR_ARG   = -901
 const CV_ERR_HEAD  = -902
@@ -40,6 +42,7 @@ const CV_ERR_AUTH  = -905
 const CV_CTX_SERVER: Ptr = "TLS 1.3, server CertificateVerify" as Ptr
 const CV_CTX_SERVER_LEN: I32 = 33
 const CV_SIGALG_PSS256: I32 = 0x0804
+const CV_SIGALG_ECDSA256: I32 = 0x0403   # ecdsa_secp256r1_sha256
 
 # —— Certificate 消息解析：取第一条证书 DER（server 侧 context 必空）——
 # 返回 der 长度（>0）；<0 错误。out_der 拷出 DER；ncerts 存 entry 数（可 0 指针）
@@ -91,6 +94,50 @@ fn hub_tls13_cert_parse(msg: Ptr, mlen: I32, out_der: Ptr, dcap: I32, ncerts: Pt
         ptr_write_i32(ncerts, n)
     return clen
 
+# —— 第 idx 张证书的 DER（idx 从 0 起；server 侧 context 必空）——
+# 与上面 hub_t13_cert_parse 同一个走法，只是不取第一张就停：真实端点的
+# Certificate 常带「叶子 + 中间 CA」，只把叶子加进链会让验证失败。
+# 返回该张 DER 长度（>0）；<0 错误；idx 越界回 CV_ERR_CERT。
+fn hub_tls13_cert_entry(msg: Ptr, mlen: I32, idx: I32, out_der: Ptr, dcap: I32) -> I32:
+    when msg == null || out_der == null || mlen < 4 || idx < 0:
+        return CV_ERR_ARG
+    when ptr_read_u8(msg) as I32 != 11:
+        return CV_ERR_HEAD
+    let blen: I32 = (ptr_read_u8(ptr_add(msg, 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(msg, 2)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, 3)) as I32)
+    when 4 + blen != mlen:
+        return CV_ERR_HEAD
+    let p: I32 = 4
+    let ctxlen: I32 = ptr_read_u8(ptr_add(msg, p)) as I32
+    when ctxlen != 0:
+        return CV_ERR_ARG
+    p = p + 1
+    when p + 3 > mlen:
+        return CV_ERR_HEAD
+    let lsz: I32 = (ptr_read_u8(ptr_add(msg, p)) as I32) * 65536 + (ptr_read_u8(ptr_add(msg, p + 1)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, p + 2)) as I32)
+    p = p + 3
+    when p + lsz != mlen:
+        return CV_ERR_HEAD
+    let k: I32 = 0
+    loop:
+        when k >= idx:
+            break
+        when p + 3 > mlen:
+            return CV_ERR_CERT
+        let skip: I32 = (ptr_read_u8(ptr_add(msg, p)) as I32) * 65536 + (ptr_read_u8(ptr_add(msg, p + 1)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, p + 2)) as I32)
+        p = p + 3 + skip
+        when p + 2 > mlen:
+            return CV_ERR_CERT
+        p = p + (ptr_read_u8(ptr_add(msg, p)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, p + 1)) as I32) + 2
+        k = k + 1
+    when p + 3 > mlen:
+        return CV_ERR_CERT
+    let clen: I32 = (ptr_read_u8(ptr_add(msg, p)) as I32) * 65536 + (ptr_read_u8(ptr_add(msg, p + 1)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, p + 2)) as I32)
+    p = p + 3
+    when clen <= 0 || p + clen > mlen || clen > dcap:
+        return CV_ERR_CERT
+    ptr_memcpy(out_der, ptr_add(msg, p), clen as U64)
+    return clen
+
 # —— CertificateVerify 构造：type=15 || len(3B) || sigalg(2B) || siglen(2B) || sig ——
 # sig 由调用方给（TBS→mhash→签名在握手层/测试端做）；返回总长 / <0
 fn hub_tls13_cv_build(sig: Ptr, siglen: I32, out: Ptr, cap: I32) -> I32:
@@ -122,7 +169,7 @@ fn hub_tls13_cv_parse(msg: Ptr, mlen: I32, sig_ptr: Ptr) -> I32:
     when 4 + blen != mlen:
         return CV_ERR_HEAD
     let sa: I32 = (ptr_read_u8(ptr_add(msg, 4)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, 5)) as I32)
-    when sa != CV_SIGALG_PSS256:
+    when sa != CV_SIGALG_PSS256 && sa != CV_SIGALG_ECDSA256:
         return CV_ERR_SIGALG
     let sl: I32 = (ptr_read_u8(ptr_add(msg, 6)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, 7)) as I32)
     when sl <= 64 || sl > 1024 || 8 + sl != mlen:
@@ -163,3 +210,85 @@ fn hub_tls13_cv_verify_sig(der: Ptr, dlen: I32, mhash: Ptr, sig: Ptr, siglen: I3
     when rc != 0:
         return CV_ERR_AUTH
     return 0
+
+# —— CV 的签名算法（调用方据此分派 RSA-PSS / ECDSA）——
+fn hub_tls13_cv_scheme(msg: Ptr, mlen: I32) -> I32:
+    when msg == null || mlen < 8:
+        return CV_ERR_ARG
+    when ptr_read_u8(msg) as I32 != 15:
+        return CV_ERR_HEAD
+    let blen: I32 = (ptr_read_u8(ptr_add(msg, 1)) as I32) * 65536 + (ptr_read_u8(ptr_add(msg, 2)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, 3)) as I32)
+    when 4 + blen != mlen:
+        return CV_ERR_HEAD
+    return (ptr_read_u8(ptr_add(msg, 4)) as I32) * 256 + (ptr_read_u8(ptr_add(msg, 5)) as I32)
+
+# DER INTEGER（可带 1 字节 0x00 符号前缀）→ 32B BE
+fn cv_int32(buf: Ptr, t: Ptr, out: Ptr) -> I32:
+    let vp: Ptr = hub_asn1_ptr(buf, t)
+    let vl: I32 = hub_asn1_len(t)
+    when vl <= 0 || vl > 33:
+        return -1
+    let off: I32 = 0
+    when vl == 33:
+        when ptr_read_u8(vp) != 0:
+            return -1
+        off = 1
+    let n: I32 = vl - off
+    when n > 32:
+        return -1
+    ptr_memset(out, 0, 32)
+    ptr_memcpy(ptr_add(out, 32 - n), ptr_add(vp, off), n as U64)
+    return 0
+
+# ECDSA P-256 验签（CV 的 ecdsa_secp256r1_sha256）：证书 DER → Q，DER 签名 → (r,s)。
+# mhash = SHA256(TBS)（调用方算好）。返回 0 有效 / <0 无效。
+fn hub_tls13_cv_verify_sig_ec(der: Ptr, dlen: I32, mhash: Ptr, sig: Ptr, siglen: I32) -> I32:
+    when der == null || mhash == null || sig == null || siglen < 8:
+        return CV_ERR_ARG
+    let x: X509
+    when hub_x509_parse(der, dlen, x as Ptr) != 0:
+        return CV_ERR_CERT
+    let qx: Ptr = ptr_calloc(1, 32 as U64)
+    let qy: Ptr = ptr_calloc(1, 32 as U64)
+    let r32: Ptr = ptr_calloc(1, 32 as U64)
+    let s32: Ptr = ptr_calloc(1, 32 as U64)
+    when qx == 0 || qy == 0 || r32 == 0 || s32 == 0:
+        return CV_ERR_ARG
+    when hub_x509_pubkey_ec(x as Ptr, qx, qy) != 0:
+        return CV_ERR_CERT
+    let seq: Asn1Tlv
+    let ri: Asn1Tlv
+    let si: Asn1Tlv
+    let extra: Asn1Tlv
+    let rc: I32 = hub_asn1_read(sig, siglen, 0, seq as Ptr)
+    when rc == 0 && (hub_asn1_tag(seq as Ptr) != X509_TAG_SEQUENCE || hub_asn1_next(seq as Ptr) != siglen):
+        rc = CV_ERR_AUTH
+    when rc == 0:
+        rc = hub_asn1_child(sig, seq as Ptr, ri as Ptr)
+    when rc == 0 && hub_asn1_tag(ri as Ptr) != X509_TAG_INTEGER:
+        rc = CV_ERR_AUTH
+    when rc == 0:
+        rc = hub_asn1_sibling(sig, seq as Ptr, ri as Ptr, si as Ptr)
+    when rc == 0 && hub_asn1_tag(si as Ptr) != X509_TAG_INTEGER:
+        rc = CV_ERR_AUTH
+    # 恰好两个整数，不许有尾巴（同一串字节两个读法 = 可延展性）
+    when rc == 0 && hub_asn1_sibling(sig, seq as Ptr, si as Ptr, extra as Ptr) == 0:
+        rc = CV_ERR_AUTH
+    when rc == 0:
+        rc = cv_int32(sig, ri as Ptr, r32)
+    when rc == 0:
+        rc = cv_int32(sig, si as Ptr, s32)
+    when rc == 0:
+        let c: Ptr = hub_p256_ctx_new()
+        when c == 0:
+            rc = CV_ERR_ARG
+        else:
+            let v: I32 = hub_p256_ecdsa_verify(c, qx, qy, mhash, r32, s32)
+            hub_p256_ctx_free(c)
+            when v != 0:
+                rc = CV_ERR_AUTH
+    ptr_free(qx)
+    ptr_free(qy)
+    ptr_free(r32)
+    ptr_free(s32)
+    return rc

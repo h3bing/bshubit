@@ -6,11 +6,18 @@
 #   新写的 `hub_deflate_stored` 被 `hub_deflate.bs` 里一个零调用者的同名旧函数遮住，
 #   症状是「stored 档产出的字节与我刚写的那份不符」—— 本闸一跑就指名道姓。
 #   ⇒ 2026-10-31 起本闸进 `tests/all_gates.sh` 默认集（此前它只能手动跑，所以没人跑）。
+#
+# ★第二判据（D-21，2026-12-10）：**Windows 后端特有**的撞名 —— 生产源（core + L1..L6）
+#   顶层 `fn`/`let`/`const` 名撞 `tcc/include/winapi/*.h` 导出的宏或 typedef。
+#   宏会被预处理原地替换（`DM_OUT_DEFAULT` 展开成别的记号），typedef 会让定义变成
+#   redefinition；同一份代码在 Linux 上完全合法 ⇒ 这不是全平台避让。
+#   负对照：`ABC`（typedef）与 `DM_OUT_DEFAULT`（宏）必须还能从头文件里抽出来，
+#   抽不出来判「量具坏了」而不是「没有撞名」。
 # 用法: bash tests/name_uniq.sh        # 无违规退 0，有违规退 1 并逐条指名
 set -u
 cd "$(dirname "$0")/.." || exit 1
 python3 - <<'PY'
-import os, re, sys
+import glob, os, re, sys
 from collections import defaultdict
 
 # ---- 收 .bs 源（bin/build/.git 不算）----
@@ -93,6 +100,81 @@ if n_pairs:
         print('\n%s  (%d)' % (p, len(v)))
         for name, locs in v:
             print('   %s: %s' % (name, ', '.join('%s:%d' % (q, l) for q, l in locs)))
+
+# ---- 判据二（D-21）：Windows 后端特有 —— 顶层名撞 winapi 的宏/typedef ----
+# 口径：**只判 Windows 后端**。宏会被预处理原地替换（`DM_OUT_DEFAULT` 展开成
+# 别的记号），typedef 会让定义变成 redefinition；同一份代码在 Linux 上完全合法
+# ⇒ 这里判的是「Windows 后端会不会炸」，不是全平台避让。
+# ★只扫生产源（core + L1..L6），不扫 tests/：夹具会故意写坏名字。
+# ★负对照 `ABC` / `DM_OUT_DEFAULT` 是 bug.md §419 记下的两个真现场：
+#   它们必须还能从头文件里抽出来，否则是量具坏了而不是没有撞名。
+prod = tuple('%s/' % d for d in ('L1-base', 'L2-structure', 'L3-interaction',
+                                'L4-domain', 'L5-pipe', 'L6-app'))
+bs_names = defaultdict(list)
+for p, s in files.items():
+    if not (p == 'core.bs' or p.startswith(prod)):
+        continue
+    for m in re.finditer(r'^(?:fn|let|const)\s+([A-Za-z_][A-Za-z0-9_]*)', s, re.M):
+        bs_names[m.group(1)].append((p, s[:m.start()].count('\n') + 1))
+
+mac, td = set(), set()
+for h in sorted(glob.glob('tcc/include/winapi/*.h')):
+    txt = open(h, encoding='utf-8', errors='replace').read()
+    for m in re.finditer(r'^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)', txt, re.M):
+        mac.add(m.group(1))
+    # typedef 可以跨行且内部含分号（`typedef struct _ABC { … } ABC;`），
+    # 所以从 `typedef` 起按花括号深度找**那一层**的收尾分号；
+    # 名字取 `(*name)` 里的那个（函数指针）或最后一个标识符。
+    pos = 0
+    while True:
+        m = re.search(r'\btypedef\b', txt[pos:])
+        if not m:
+            break
+        j = pos + m.end()
+        k, depth = j, 0
+        while k < len(txt):
+            c = txt[k]
+            if c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+            elif c == ';' and depth == 0:
+                break
+            k += 1
+        # 花括号体里的是成员名/枚举值，不是普通标识符命名空间 ⇒ 整段丢掉。
+        tail, depth = [], 0
+        for c in txt[j:k]:
+            if c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+            elif depth == 0:
+                tail.append(c)
+        tail_s = ''.join(tail)
+        # `struct _ABC` 里的 tag 是另一个命名空间，不算撞名。
+        tail_s = re.sub(r'\b(?:struct|union|enum)\s+[A-Za-z_][A-Za-z0-9_]*', ' ', tail_s)
+        for name in re.findall(r'[A-Za-z_][A-Za-z0-9_]*', tail_s):
+            if name not in ('unsigned', 'signed', 'long', 'short', 'int', 'char',
+                            'void', 'float', 'double', 'const', 'volatile'):
+                td.add(name)
+        pos = k + 1
+
+win = []
+for name in sorted(bs_names):
+    if name in mac:
+        win.append((name, 'macro', bs_names[name]))
+    elif name in td:
+        win.append((name, 'typedef', bs_names[name]))
+neg = [k for k, table in (('ABC', td), ('DM_OUT_DEFAULT', mac)) if k not in table]
+print('winapi: macros=%d typedefs=%d | bs_top_names=%d | collisions=%d'
+      % (len(mac), len(td), len(bs_names), len(win)))
+for name, kind, locs in win:
+    print('  %s (%s): %s' % (name, kind, ', '.join('%s:%d' % q for q in locs)))
+if neg:
+    print('负对照失败：已知撞名 %s 没从头文件集里抽出来 ⇒ 量具坏了，不是没有撞名'
+          % ','.join(neg))
+
+if n_pairs or win or neg:
     print('RESULT: FAIL')
     sys.exit(1)
 print('RESULT: PASS')

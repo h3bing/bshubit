@@ -7,7 +7,9 @@
 #   文档缓冲表（uri→文本）存 Tier-2 真堆, 跨周期存活; 每请求 = 一个
 #   编译周期（JSON 解析/AST/诊断串全部 arena）, 应答发出后整体回收 →
 #   长驻零泄漏。实现 initialize/shutdown/exit + textDocument didOpen/
-#   didChange/didClose → publishDiagnostics（诊断文本 path:line:col 前缀
+#   didChange/didClose → publishDiagnostics；definition/completion/hover
+#   走同一文档缓冲的文本符号索引（2026-12-10，门禁 tests/bslsp_features.sh）
+#   （诊断文本 path:line:col 前缀
 #   解析为结构化 range, 解析失败退化为 1:1）。方法分派收敛唯一查找点。
 # @related: L5-pipe/compile_pipe.bs, L4-domain/codec/document/json.bs, L6-app/compiler/bs_lsp.bs
 # @ai_keywords: lsp, jsonrpc, stdio, 诊断, 文档缓冲, 长驻, 零泄漏, compilepipe
@@ -336,6 +338,508 @@ fn lp_doc_from_params(a: Ptr, params: U64, want_text: Bool) -> Ptr:
         return 0 as Ptr
     return lp_str(a, td, "uri" as Ptr)
 
+# ----------------------------------------------------------------
+# 七点五、文本符号索引（definition / completion）
+#   纯文本扫描：只认行首的顶层 `fn` / `let` / `const` 声明。
+#   位置按字节算 —— LSP 的 character 是 UTF-16 码元，BS 标识符是 ASCII，
+#   但同一行里非 ASCII 前缀之后的列号会偏；这一格如实记在能力边界里。
+# ----------------------------------------------------------------
+
+fn lp_is_ident(c: I32) -> Bool:
+    when c >= 48 && c <= 57:
+        return true
+    when c >= 65 && c <= 90:
+        return true
+    when c >= 97 && c <= 122:
+        return true
+    return c == 95
+
+fn lp_match_n(txt: Ptr, at: I32, lit: Ptr, m: I32) -> Bool:
+    when at < 0 || at + m > hub_strlen(txt):
+        return false
+    let j: I32 = 0
+    loop:
+        when j >= m:
+            break
+        when ptr_read_u8(ptr_add(txt, at + j)) != ptr_read_u8(ptr_add(lit, j)):
+            return false
+        j = j + 1
+    return true
+
+fn lp_match(txt: Ptr, at: I32, lit: Ptr) -> Bool:
+    return lp_match_n(txt, at, lit, hub_strlen(lit))
+
+# 行首关键字的长度（0 = 不是声明行；关键字后必须是空格，`fnord` 不算 `fn`）
+fn lp_decl_kw(txt: Ptr, i: I32) -> I32:
+    let n: I32 = hub_strlen(txt)
+    when lp_match(txt, i, "fn" as Ptr) && i + 2 < n && ptr_read_u8(ptr_add(txt, i + 2)) == 32:
+        return 2
+    when lp_match(txt, i, "let" as Ptr) && i + 3 < n && ptr_read_u8(ptr_add(txt, i + 3)) == 32:
+        return 3
+    when lp_match(txt, i, "const" as Ptr) && i + 5 < n && ptr_read_u8(ptr_add(txt, i + 5)) == 32:
+        return 5
+    return 0
+
+# 声明行里名字的起点（-1 = 这一行不是可索引的声明）
+fn lp_decl_name_at(txt: Ptr, i: I32) -> I32:
+    let kw: I32 = lp_decl_kw(txt, i)
+    when kw == 0:
+        return -1
+    let n: I32 = hub_strlen(txt)
+    let j: I32 = i + kw
+    loop:
+        when j >= n:
+            return -1
+        when ptr_read_u8(ptr_add(txt, j)) != 32:
+            break
+        j = j + 1
+    when lp_is_ident(ptr_read_u8(ptr_add(txt, j)) as I32) == false:
+        return -1
+    return j
+
+fn lp_name_end(txt: Ptr, j: I32) -> I32:
+    let n: I32 = hub_strlen(txt)
+    let i: I32 = j
+    loop:
+        when i >= n:
+            break
+        when lp_is_ident(ptr_read_u8(ptr_add(txt, i)) as I32) == false:
+            break
+        i = i + 1
+    return i
+
+fn lp_word_start(txt: Ptr, off: I32) -> I32:
+    let i: I32 = off
+    loop:
+        when i <= 0:
+            break
+        when lp_is_ident(ptr_read_u8(ptr_add(txt, i - 1)) as I32) == false:
+            break
+        i = i - 1
+    return i
+
+# 在文档里找顶层声明 `fn|let|const <name>`，返回名字起点（-1 = 没找到）
+fn lp_decl_of(txt: Ptr, name: Ptr, nl: I32) -> I32:
+    let n: I32 = hub_strlen(txt)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when i == 0 || ptr_read_u8(ptr_add(txt, i - 1)) == 10:
+            let j: I32 = lp_decl_name_at(txt, i)
+            when j >= 0 && lp_match_n(txt, j, name, nl):
+                when lp_name_end(txt, j) == j + nl:
+                    return j
+        i = i + 1
+    return -1
+
+fn lp_line_off(txt: Ptr, line: I32, ch: I32) -> I32:
+    let n: I32 = hub_strlen(txt)
+    let i: I32 = 0
+    let ln: I32 = 0
+    loop:
+        when i >= n || ln >= line:
+            break
+        when ptr_read_u8(ptr_add(txt, i)) == 10:
+            ln = ln + 1
+        i = i + 1
+    let off: I32 = i + ch
+    when off > n:
+        off = n
+    return off
+
+fn lp_line_of(txt: Ptr, off: I32) -> I32:
+    let i: I32 = 0
+    let ln: I32 = 0
+    loop:
+        when i >= off:
+            break
+        when ptr_read_u8(ptr_add(txt, i)) == 10:
+            ln = ln + 1
+        i = i + 1
+    return ln
+
+fn lp_col_of(txt: Ptr, off: I32) -> I32:
+    let i: I32 = off
+    loop:
+        when i <= 0:
+            break
+        when ptr_read_u8(ptr_add(txt, i - 1)) == 10:
+            break
+        i = i - 1
+    return off - i
+
+fn lp_line_start(txt: Ptr, off: I32) -> I32:
+    let i: I32 = off
+    loop:
+        when i <= 0:
+            break
+        when ptr_read_u8(ptr_add(txt, i - 1)) == 10:
+            break
+        i = i - 1
+    return i
+
+fn lp_line_end(txt: Ptr, off: I32) -> I32:
+    let n: I32 = hub_strlen(txt)
+    let i: I32 = off
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(txt, i)) == 10:
+            break
+        i = i + 1
+    return i
+
+fn lp_sub(txt: Ptr, off: I32, n: I32) -> Ptr:
+    let b: Ptr = ptr_calloc((n + 1) as U64, 1)
+    when b == 0:
+        return "" as Ptr
+    hub_memcpy(b, ptr_add(txt, off), n as U64)
+    return b
+
+fn lp_pos_int(a: Ptr, params: U64, key: Ptr) -> I32:
+    let pos: U64 = lp_map(a, params, "position" as Ptr)
+    when pos == 0:
+        return 0
+    let v: U64 = ir_map_find(a, pos, key)
+    when v == 0 || ir_kind(a, v) != IR_KIND_INT:
+        return 0
+    return ir_int_of(a, v) as I32
+
+fn lp_definition(a: Ptr, root: U64, params: U64) -> Void:
+    let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+    let uri: Ptr = lp_str(a, td, "uri" as Ptr)
+    let txt: Ptr = lp_doc_get(uri)
+    when txt == 0:
+        lp_res_null(a, root)
+        return
+    let off: I32 = lp_line_off(txt, lp_pos_int(a, params, "line" as Ptr), lp_pos_int(a, params, "character" as Ptr))
+    let ws: I32 = lp_word_start(txt, off)
+    let we: I32 = lp_name_end(txt, ws)
+    when we <= ws:
+        lp_res_null(a, root)
+        return
+    let dp: I32 = lp_decl_of(txt, ptr_add(txt, ws), we - ws)
+    when dp < 0:
+        # 跨文档：在同一进程已打开的其它文档里找（编辑器通常已打开被 import 的文件；
+        # 不去读磁盘，免掉路径解析与权限这一类第二真相）。
+        let k: I32 = 0
+        loop:
+            when k >= LP_N:
+                break
+            let otheru: Ptr = ptr_read_u64(ptr_add(LP_URI, k as I32 * 8)) as Ptr
+            when hub_str_eq(otheru, uri) == false:
+                let ot: Ptr = ptr_read_u64(ptr_add(LP_TXT, k as I32 * 8)) as Ptr
+                let od: I32 = lp_decl_of(ot, ptr_add(txt, ws), we - ws)
+                when od >= 0:
+                    let oln: I32 = lp_line_of(ot, od)
+                    let ocol: I32 = lp_col_of(ot, od)
+                    lp_res(a, root, hub_format("{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}" as Ptr, lp_jesc(otheru), oln, ocol, oln, ocol + (we - ws)))
+                    return
+            k = k + 1
+        lp_res_null(a, root)
+        return
+    let ln: I32 = lp_line_of(txt, dp)
+    let col: I32 = lp_col_of(txt, dp)
+    lp_res(a, root, hub_format("{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}" as Ptr, lp_jesc(uri), ln, col, ln, col + (we - ws)))
+
+fn lp_hover(a: Ptr, root: U64, params: U64) -> Void:
+    let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+    let uri: Ptr = lp_str(a, td, "uri" as Ptr)
+    let txt: Ptr = lp_doc_get(uri)
+    when txt == 0:
+        lp_res_null(a, root)
+        return
+    let off: I32 = lp_line_off(txt, lp_pos_int(a, params, "line" as Ptr), lp_pos_int(a, params, "character" as Ptr))
+    let ws: I32 = lp_word_start(txt, off)
+    let we: I32 = lp_name_end(txt, ws)
+    when we <= ws:
+        lp_res_null(a, root)
+        return
+    let dp: I32 = lp_decl_of(txt, ptr_add(txt, ws), we - ws)
+    when dp < 0:
+        lp_res_null(a, root)
+        return
+    let decl: Ptr = lp_sub(txt, lp_line_start(txt, dp), lp_line_end(txt, dp) - lp_line_start(txt, dp))
+    let ln: I32 = lp_line_of(txt, dp)
+    let col: I32 = lp_col_of(txt, dp)
+    lp_res(a, root, hub_format("{\"contents\":{\"kind\":\"markdown\",\"value\":\"`%s`\"},\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}" as Ptr, lp_jesc(decl), ln, col, ln, col + (we - ws)))
+
+fn lp_document_symbols(a: Ptr, root: U64, params: U64) -> Void:
+    let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+    let uri: Ptr = lp_str(a, td, "uri" as Ptr)
+    let txt: Ptr = lp_doc_get(uri)
+    let items: Ptr = "" as Ptr
+    let n: I32 = 0
+    when txt != 0:
+        let len: I32 = hub_strlen(txt)
+        let i: I32 = 0
+        loop:
+            when i >= len:
+                break
+            when i == 0 || ptr_read_u8(ptr_add(txt, i - 1)) == 10:
+                let j: I32 = lp_decl_name_at(txt, i)
+                when j >= 0:
+                    let e: I32 = lp_name_end(txt, j)
+                    let nm: Ptr = lp_sub(txt, j, e - j)
+                    let kind: I32 = 12
+                    when lp_match(txt, i, "let" as Ptr):
+                        kind = 13
+                    when lp_match(txt, i, "const" as Ptr):
+                        kind = 14
+                    let ln: I32 = lp_line_of(txt, j)
+                    let col: I32 = lp_col_of(txt, j)
+                    let one: Ptr = hub_format("{\"name\":\"%s\",\"kind\":%d,\"range\":{\"start\":{\"line\":%d,\"character\":0},\"end\":{\"line\":%d,\"character\":%d}},\"selectionRange\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}" as Ptr, lp_jesc(nm), kind, ln, ln, col + (e - j), ln, col, ln, col + (e - j))
+                    when n == 0:
+                        items = one
+                    else:
+                        items = hub_format("%s,%s" as Ptr, items, one)
+                    n = n + 1
+            i = i + 1
+    lp_res(a, root, hub_format("[%s]" as Ptr, items))
+
+# 从 i 起的标识符长度（0 = i 不是标识符起点）
+fn lp_ident_at(txt: Ptr, i: I32) -> I32:
+    let n: I32 = hub_strlen(txt)
+    let j: I32 = i
+    loop:
+        when j >= n:
+            break
+        when lp_is_ident(ptr_read_u8(ptr_add(txt, j)) as I32) == false:
+            break
+        j = j + 1
+    return j - i
+
+# 全文引用：在**所有已打开文档**里找与光标处同一个标识符的出现。
+# 纯文本口径（不做作用域/重名区分），结果封顶 512 条防大文档炸内存。
+fn lp_references(a: Ptr, root: U64, params: U64) -> Void:
+    let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+    let uri: Ptr = lp_str(a, td, "uri" as Ptr)
+    let txt: Ptr = lp_doc_get(uri)
+    when txt == 0:
+        lp_res(a, root, "[]" as Ptr)
+        return
+    let off: I32 = lp_line_off(txt, lp_pos_int(a, params, "line" as Ptr), lp_pos_int(a, params, "character" as Ptr))
+    let ws: I32 = lp_word_start(txt, off)
+    let we: I32 = lp_name_end(txt, ws)
+    when we <= ws:
+        lp_res(a, root, "[]" as Ptr)
+        return
+    let name: Ptr = ptr_add(txt, ws)
+    let nl: I32 = we - ws
+    let out: Ptr = "" as Ptr
+    let cnt: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= LP_N || cnt >= 512:
+            break
+        let du: Ptr = ptr_read_u64(ptr_add(LP_URI, k as I32 * 8)) as Ptr
+        let dt: Ptr = ptr_read_u64(ptr_add(LP_TXT, k as I32 * 8)) as Ptr
+        let dn: I32 = hub_strlen(dt)
+        let i: I32 = 0
+        loop:
+            when i >= dn || cnt >= 512:
+                break
+            let il: I32 = lp_ident_at(dt, i)
+            when il > 0:
+                when il == nl && lp_match_n(dt, i, name, nl):
+                    let ln: I32 = lp_line_of(dt, i)
+                    let co: I32 = lp_col_of(dt, i)
+                    let one: Ptr = hub_format("{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}" as Ptr, lp_jesc(du), ln, co, ln, co + nl)
+                    when cnt == 0:
+                        out = one
+                    else:
+                        out = hub_format("%s,%s" as Ptr, out, one)
+                    cnt = cnt + 1
+                i = i + il
+            else:
+                i = i + 1
+        k = k + 1
+    lp_res(a, root, hub_format("[%s]" as Ptr, out))
+
+# 子串包含（大小写不敏感；只用于 workspace/symbol 的 query 过滤）
+fn lp_contains_ci(hay: Ptr, needle: Ptr) -> Bool:
+    let hn: I32 = hub_strlen(hay)
+    let nn: I32 = hub_strlen(needle)
+    when nn == 0:
+        return true
+    when nn > hn:
+        return false
+    let i: I32 = 0
+    loop:
+        when i + nn > hn:
+            break
+        let j: I32 = 0
+        let same: I32 = 1
+        loop:
+            when j >= nn:
+                break
+            let ca: I32 = ptr_read_u8(ptr_add(hay, i + j)) as I32
+            let cb: I32 = ptr_read_u8(ptr_add(needle, j)) as I32
+            when ca >= 65 && ca <= 90:
+                ca = ca + 32
+            when cb >= 65 && cb <= 90:
+                cb = cb + 32
+            when ca != cb:
+                same = 0
+                j = nn
+            j = j + 1
+        when same == 1:
+            return true
+        i = i + 1
+    return false
+
+# 全工作区符号：所有已打开文档的顶层声明，query 做大小写不敏感子串过滤。
+fn lp_workspace_symbols(a: Ptr, root: U64, params: U64) -> Void:
+    let q: Ptr = lp_str(a, params, "query" as Ptr)
+    when q == 0:
+        q = "" as Ptr
+    let out: Ptr = "" as Ptr
+    let cnt: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= LP_N || cnt >= 512:
+            break
+        let du: Ptr = ptr_read_u64(ptr_add(LP_URI, k as I32 * 8)) as Ptr
+        let dt: Ptr = ptr_read_u64(ptr_add(LP_TXT, k as I32 * 8)) as Ptr
+        let dn: I32 = hub_strlen(dt)
+        let i: I32 = 0
+        loop:
+            when i >= dn || cnt >= 512:
+                break
+            when i == 0 || ptr_read_u8(ptr_add(dt, i - 1)) == 10:
+                let j: I32 = lp_decl_name_at(dt, i)
+                when j >= 0:
+                    let e: I32 = lp_name_end(dt, j)
+                    let nm: Ptr = lp_sub(dt, j, e - j)
+                    when lp_contains_ci(nm, q):
+                        let kind: I32 = 12
+                        when lp_match(dt, i, "let" as Ptr):
+                            kind = 13
+                        when lp_match(dt, i, "const" as Ptr):
+                            kind = 14
+                        let ln: I32 = lp_line_of(dt, j)
+                        let co: I32 = lp_col_of(dt, j)
+                        let one: Ptr = hub_format("{\"name\":\"%s\",\"kind\":%d,\"location\":{\"uri\":\"%s\",\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}}}}" as Ptr, lp_jesc(nm), kind, lp_jesc(du), ln, co, ln, co + (e - j))
+                        when cnt == 0:
+                            out = one
+                        else:
+                            out = hub_format("%s,%s" as Ptr, out, one)
+                        cnt = cnt + 1
+            i = i + 1
+        k = k + 1
+    lp_res(a, root, hub_format("[%s]" as Ptr, out))
+
+# 合法的 BS 标识符：首字符非数字，其余全是标识符字符
+fn lp_is_name(s: Ptr) -> Bool:
+    let n: I32 = hub_strlen(s)
+    when n == 0:
+        return false
+    when lp_is_ident(ptr_read_u8(s) as I32) == false:
+        return false
+    let c0: I32 = ptr_read_u8(s) as I32
+    when c0 >= 48 && c0 <= 57:
+        return false
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        when lp_is_ident(ptr_read_u8(ptr_add(s, i)) as I32) == false:
+            return false
+        i = i + 1
+    return true
+
+# 重命名：与 references 同一份扫描，但按文档聚合成分组 TextEdit（WorkspaceEdit.changes）。
+# 服务端只回编辑，不改任何缓冲（应用归客户端）。
+fn lp_rename(a: Ptr, root: U64, params: U64) -> Void:
+    let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+    let uri: Ptr = lp_str(a, td, "uri" as Ptr)
+    let txt: Ptr = lp_doc_get(uri)
+    let nn: Ptr = lp_str(a, params, "newName" as Ptr)
+    when nn == 0 || lp_is_name(nn) == false:
+        lp_err(a, root, -32602, "newName is not a valid identifier" as Ptr)
+        return
+    when txt == 0:
+        lp_res(a, root, "{\"changes\":{}}" as Ptr)
+        return
+    let off: I32 = lp_line_off(txt, lp_pos_int(a, params, "line" as Ptr), lp_pos_int(a, params, "character" as Ptr))
+    let ws: I32 = lp_word_start(txt, off)
+    let we: I32 = lp_name_end(txt, ws)
+    when we <= ws:
+        lp_res(a, root, "{\"changes\":{}}" as Ptr)
+        return
+    let name: Ptr = ptr_add(txt, ws)
+    let nl: I32 = we - ws
+    let changes: Ptr = "" as Ptr
+    let ndocs: I32 = 0
+    let cnt: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= LP_N || cnt >= 512:
+            break
+        let du: Ptr = ptr_read_u64(ptr_add(LP_URI, k as I32 * 8)) as Ptr
+        let dt: Ptr = ptr_read_u64(ptr_add(LP_TXT, k as I32 * 8)) as Ptr
+        let dn: I32 = hub_strlen(dt)
+        let edits: Ptr = "" as Ptr
+        let ne: I32 = 0
+        let i: I32 = 0
+        loop:
+            when i >= dn || cnt >= 512:
+                break
+            let il: I32 = lp_ident_at(dt, i)
+            when il > 0:
+                when il == nl && lp_match_n(dt, i, name, nl):
+                    let ln: I32 = lp_line_of(dt, i)
+                    let co: I32 = lp_col_of(dt, i)
+                    let one: Ptr = hub_format("{\"range\":{\"start\":{\"line\":%d,\"character\":%d},\"end\":{\"line\":%d,\"character\":%d}},\"newText\":\"%s\"}" as Ptr, ln, co, ln, co + nl, lp_jesc(nn))
+                    when ne == 0:
+                        edits = one
+                    else:
+                        edits = hub_format("%s,%s" as Ptr, edits, one)
+                    ne = ne + 1
+                    cnt = cnt + 1
+                i = i + il
+            else:
+                i = i + 1
+        when ne > 0:
+            let ent: Ptr = hub_format("\"%s\":[%s]" as Ptr, lp_jesc(du), edits)
+            when ndocs == 0:
+                changes = ent
+            else:
+                changes = hub_format("%s,%s" as Ptr, changes, ent)
+            ndocs = ndocs + 1
+        k = k + 1
+    lp_res(a, root, hub_format("{\"changes\":{%s}}" as Ptr, changes))
+
+fn lp_completion(a: Ptr, root: U64, params: U64) -> Void:
+    let td: U64 = lp_map(a, params, "textDocument" as Ptr)
+    let uri: Ptr = lp_str(a, td, "uri" as Ptr)
+    let txt: Ptr = lp_doc_get(uri)
+    when txt == 0:
+        lp_res(a, root, "{\"isIncomplete\":false,\"items\":[]}" as Ptr)
+        return
+    let n: I32 = hub_strlen(txt)
+    let items: Ptr = "" as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when i == 0 || ptr_read_u8(ptr_add(txt, i - 1)) == 10:
+            let j: I32 = lp_decl_name_at(txt, i)
+            when j >= 0:
+                let e: I32 = lp_name_end(txt, j)
+                let nm: Ptr = lp_sub(txt, j, e - j)
+                let kind: I32 = 3
+                when lp_match(txt, i, "let" as Ptr) || lp_match(txt, i, "const" as Ptr):
+                    kind = 6
+                let one: Ptr = hub_format("{\"label\":\"%s\",\"kind\":%d}" as Ptr, lp_jesc(nm), kind)
+                when hub_strlen(items) == 0:
+                    items = one
+                else:
+                    items = hub_format("%s,%s" as Ptr, items, one)
+        i = i + 1
+    lp_res(a, root, hub_format("{\"isIncomplete\":false,\"items\":[%s]}" as Ptr, items))
+
 fn lsp_handle(body: Ptr) -> Bool:
     let model: Ptr = json_decode(body, hub_strlen(body))
     when model == 0:
@@ -351,7 +855,7 @@ fn lsp_handle(body: Ptr) -> Bool:
             lp_err(a, root, -32600, "invalid request" as Ptr)
         return true
     when hub_str_eq(m, "initialize"):
-        lp_res(a, root, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":false,\"definitionProvider\":false,\"completionProvider\":false},\"serverInfo\":{\"name\":\"bslsp\",\"version\":\"0.5\"}}" as Ptr)
+        lp_res(a, root, "{\"capabilities\":{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{},\"documentSymbolProvider\":true,\"referencesProvider\":true,\"workspaceSymbolProvider\":true,\"renameProvider\":true},\"serverInfo\":{\"name\":\"bslsp\",\"version\":\"0.1.0\"}}" as Ptr)
     else when hub_str_eq(m, "shutdown"):
         LP_SHUTDOWN = true
         lp_res_null(a, root)
@@ -390,6 +894,20 @@ fn lsp_handle(body: Ptr) -> Bool:
         let uri3: Ptr = lp_str(a, td3, "uri" as Ptr)
         when uri3 != 0:
             lp_doc_del(uri3)
+    else when hub_str_eq(m, "textDocument/definition"):
+        lp_definition(a, root, params)
+    else when hub_str_eq(m, "textDocument/completion"):
+        lp_completion(a, root, params)
+    else when hub_str_eq(m, "textDocument/hover"):
+        lp_hover(a, root, params)
+    else when hub_str_eq(m, "textDocument/documentSymbol"):
+        lp_document_symbols(a, root, params)
+    else when hub_str_eq(m, "textDocument/references"):
+        lp_references(a, root, params)
+    else when hub_str_eq(m, "workspace/symbol"):
+        lp_workspace_symbols(a, root, params)
+    else when hub_str_eq(m, "textDocument/rename"):
+        lp_rename(a, root, params)
     else when isreq:
         lp_err(a, root, -32601, "method not found" as Ptr)
     return true

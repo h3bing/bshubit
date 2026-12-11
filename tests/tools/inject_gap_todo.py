@@ -186,8 +186,8 @@ INJECTS = [
     ),
     dict(
         name="gap-edit", kind="diff", expect_red={REN},
-        old='gap: "渲染管线只产文本（markdown/html/a2ui），无版式/排版引擎"',
-        new='gap: "渲染管线只产文本（markdown/html/a2ui）"',
+        old='gap: "渲染管线只产文本（markdown/html/a2ui），无版式/排版引擎',
+        new='gap: "渲染管线只产文本（markdown/html/a2ui），有版式/排版引擎',
         why="对照组：`gap` 是**原本就在网内**的字段。"
             "把它和上面四条并排，才能说清「补印」补的是哪四格、"
             "而不是含糊地声称「门禁变严了」。",
@@ -361,8 +361,8 @@ INJECTS = [
     ),
     dict(
         name="comp-lit-gap-edit", kind="diff", expect_red={"工具链/T-COMP-LIT6DIG"},
-        old='gap: "浮点字面量**不带 `f` 后缀**时被按 `%f`（六位小数）重新吐出',
-        new='gap: "浮点字面量**不带 `f` 后缀**时被按 `%f`（七位小数）重新吐出',
+        old='浮点字面量**不带 `f` 后缀**时被按 `%f`（六位小数）重新吐出',
+        new='浮点字面量**不带 `f` 后缀**时被按 `%f`（七位小数）重新吐出',
         why="把 T-COMP-LIT6DIG（本轮 §264 量出、§272 补进账本的编译器缺陷）的 `gap` 里那个**实测数字**"
             "改一位（六位→七位小数）⇒ 红集恰好 {工具链/T-COMP-LIT6DIG}。"
             "★这一条与 `want-edit` / `sub-style-want-edit` 同族但更硬：它改的是**读数**而不是措辞 —— "
@@ -767,7 +767,8 @@ def main():
             print("[注入坏] %-20s 命中 %d 次（须恰好 1 次）" % (inj["name"], n))
             bad.append(inj["name"])
             continue
-        open(TARGET, "w", encoding="utf-8").write(src.replace(inj["old"], inj["new"], 1))
+        # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+        open(TARGET, "w", encoding="utf-8", newline="").write(src.replace(inj["old"], inj["new"], 1))
         try:
             rc, out = run_gate()
         except subprocess.TimeoutExpired:

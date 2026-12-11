@@ -89,7 +89,8 @@ def main():
     if not os.path.exists(BASE):
         # 首跑：把当前（已修好的）版本立成基线，然后**如实打印**这件事。
         # 静默创建基线=双份真相的另一半（inject_base_sync.sh 会一直绿，因为它比的是同一份）。
-        with open(BASE, "w", encoding="utf-8") as f:
+        # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+        with open(BASE, "w", encoding="utf-8", newline="") as f:
             f.write(orig)
         print("★基线不存在，已用当前 TARGET 立基线：", BASE)
     base = read(BASE)
@@ -108,7 +109,7 @@ def main():
     for label, old, new in INJ:
         assert orig.count(old) == 1, (label, orig.count(old))
         try:
-            with open(SRC, "w", encoding="utf-8") as f:
+            with open(SRC, "w", encoding="utf-8", newline="") as f:
                 f.write(orig.replace(old, new))
             fails, gold_same, why = run_case()
             hit = (fails != "0") or (not gold_same)
@@ -116,7 +117,7 @@ def main():
             print("%-34s fails=%s 金标红=%s 首条因=%s"
                   % (label, fails, "否" if gold_same else "是", why))
         finally:
-            with open(SRC, "w", encoding="utf-8") as f:
+            with open(SRC, "w", encoding="utf-8", newline="") as f:
                 f.write(restore_src)
             ok = open(SRC, "rb").read() == restore_src.encode()
             print("    已还原（cmp 一致）：%s" % ("是" if ok else "★否"))

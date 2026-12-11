@@ -12,7 +12,7 @@ tests/cases/rst.bs 的判据确实**承重**（能红），而不是凑出来的
     文本，旧串找不到（模式未命中）或找到了也不是原意 —— 读数会变成「上一条的
     红集残留」，看起来像「红了但非期望」。
   · 注入基线在 tests/data/*_inject_base.bs —— 脚本中途被 kill 时脏源不会留在树上
-    （`finally` 里 `open(...,'w')` 先截断再抛异常那次，xml.bs 被清空过，见 bug.md §134）。
+    （`finally` 里 `open(...,'w', newline='')` 先截断再抛异常那次，xml.bs 被清空过，见 bug.md §134）。
 
 用法：python3 tests/tools/inject_latex_rst.py
 """
@@ -192,10 +192,10 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %s/%s 旧串出现 %d 次' % (fmt, name, cur.count(old)))
                 continue
-            open(src, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
+            open(src, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
             st, red = run_gate(gate)
             # **每条注入后立即还原**（见模块 docstring）
-            open(src, 'w', encoding='utf-8').write(cur)
+            open(src, 'w', encoding='utf-8', newline='').write(cur)
             if st in ('compile', 'kill'):
                 nomatch += 1
                 print('  [%s] %s/%s 打红 %d 条' % (st, fmt, name, len(red)))
@@ -213,7 +213,7 @@ def main():
             load += 1
     finally:
         for fmt, (src, base, _, _) in GATES.items():
-            open(src, 'w', encoding='utf-8').write(open(base, encoding='utf-8').read())
+            open(src, 'w', encoding='utf-8', newline='').write(open(base, encoding='utf-8').read())
 
     print('\n注入 %d 条：承重 %d，不承重 %d，模式未命中 %d' % (load, ok, bad, nomatch))
     return 0 if bad == 0 and nomatch == 0 else 1

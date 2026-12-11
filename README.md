@@ -112,7 +112,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 | 能力线 | 现状 | 代表实现 | 尚缺 |
 |---|---|---|---|
 | **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（28 支格式统一 `HubIrModel`） | XML、JSON、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML | 二进制文档仅覆盖文本 / 表格 / 块子集，版面与图像未还原 |
-| **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 部分密钥算法停在 `L4-domain/network/_unimplemented/` |
+| **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 密钥族已闭环（X25519 落地，`_unimplemented/` 已清空，2026-11-19）；服务端 TLS 仍缺 |
 | **机器学习** | 骨架已成 | 张量、张量算子、稀疏张量、模型、运行时、训练 | 面向真实任务的端到端训练 / 推理仍待补 |
 
 三者之上还覆盖了图像（PNG / JPEG / GIF / BMP / TIFF…）、音视频、压缩、可执行容器（ELF / PE / Mach-O）等格式——它们同样服务于「智能体要看懂、要产出各类材料」。
@@ -148,7 +148,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 ```bash
 make test   # 卫生扫描 + 静态扫描 + 金标回归 + 健壮性（含全量金标，长跑）
-make gates  # 一键门禁 39 道（bash tests/all_gates.sh；本机实测约 21.5 分钟）
+make gates  # 一键门禁 41 道（bash tests/all_gates.sh；本机实测约 21.5 分钟）
 make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 ```
 
@@ -165,7 +165,7 @@ make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 - **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合但未进 CI；macOS / Android 未验证。
 - **距最终交付的差距**：
   - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
-  - 智能体三线：文档解析已补 **PDF / DOCX / XLSX / PPTX** 文本子集，SSH 加密族未闭环，机器学习待接真实任务。
+  - 智能体三线：文档解析已补 **PDF / DOCX / XLSX / PPTX** 文本子集；SSH 加密族已闭环（X25519，2026-11-19）；机器学习待接真实任务。
 - **内部材料**：`bug.md`（3.5 MB 缺陷账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
 
 ---

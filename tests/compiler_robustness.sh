@@ -106,6 +106,21 @@ fi
 out=$(timeout 60 "$BSCC" L1-base/hub_ptr.bs --check --quiet 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then ok "正常文件通过"; else bad "正常文件通过" "rc=$rc $(printf '%s' "$out" | head -2 | tr '\n' '|')"; fi
 
+# ---- 7：libtcc 编译失败必须干净报错，不许崩（DEBT D-20 / bug.md §419）----
+# 输入故意撞 tcc 自己预定义的宏名：BS 前端合法，生成的 C 里 `let __TINYC__: I32 = 1`
+# 变成 `int 1 = 1;` ⇒ tcc 必拒。判据两件事：退出码不是信号、tcc 的原文还在。
+printf 'let __TINYC__: I32 = 1\nfn main() -> I32:\n    return __TINYC__\n' > "$TMP/tcc_fail.bs"
+out=$(timeout 60 "$BSCC" "$TMP/tcc_fail.bs" --run 2>&1); rc=$?
+if [ "$rc" -ge 128 ]; then
+    bad "libtcc 编译失败不崩" "被信号终止（rc=$rc）"
+elif [ "$rc" -eq 0 ]; then
+    bad "libtcc 编译失败不崩" "rc=0，但输入必被 tcc 拒绝"
+elif ! printf '%s' "$out" | grep -q 'error'; then
+    bad "libtcc 编译失败不崩" "rc=$rc，但没有 tcc 错误原文：$(printf '%s' "$out" | head -3 | tr '\n' '|')"
+else
+    ok "libtcc 编译失败不崩（rc=$rc，tcc 原文在）"
+fi
+
 echo "============================="
 echo "PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 if [ "$FAIL" -ne 0 ]; then echo "RESULT: FAIL"; exit 1; fi

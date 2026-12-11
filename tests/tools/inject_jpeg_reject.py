@@ -250,7 +250,8 @@ fn main() -> I32:
 def run_scratch(fname):
     """在当前（已打补丁的）jpeg.bs 上喂一张流；返回 (rc, 输出)。"""
     p = os.path.join('/tmp', 'rj_attr_%s.bs' % stem_of(fname))
-    open(p, 'w', encoding='utf-8').write(
+    # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+    open(p, 'w', encoding='utf-8', newline='').write(
         SCRATCH_TMPL.replace('@PATH@', os.path.join(D, fname)))
     try:
         r = subprocess.run(['stdbuf', '-oL', './bin/bshost', p, '--run'], cwd=ROOT,
@@ -333,13 +334,13 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-22s 出现 %d 次（期望 %d）' % (name, n, want_n))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, want_n))
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, want_n))
             st, rc, red_lines = run_gate()
             attr = None
             if st == 'red' and not red_lines and rc < 0 and crash:
                 # ★归因必须在**补丁还没还原**的时候跑（否则测的是干净源的行为）。
                 attr = attribute(crash)
-            open(SRC, 'w', encoding='utf-8').write(cur)
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
             if open(SRC, encoding='utf-8').read() != cur:
                 print('!! 还原失败：源与运行前不一致，立刻停手')
                 return 3
@@ -392,7 +393,7 @@ def main():
             else:
                 bad += 1
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
     if probe:
         return 0
     total = len(INJECTIONS) + len(FIXTURES)

@@ -104,9 +104,10 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-24s 出现 %d 次' % (name, cur.count(old)))
                 continue
-            open(SRC, 'w', encoding='utf-8').write(cur.replace(old, new, 1))
+            # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur.replace(old, new, 1))
             st, red = run_gate()
-            open(SRC, 'w', encoding='utf-8').write(cur)
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
             if st in ('compile', 'kill'):
                 nomatch += 1
                 print('  [%s] %-24s 红=%d' % (st, name, len(red)))
@@ -132,7 +133,7 @@ def main():
                 print('  [承重] %-24s 期望格红 %d 条（总红 %d）'
                       % (name, len(hit), len(red)))
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
     if probe:
         return 0
     print('\n注入 %d 条：承重 %d，不承重 %d，未命中 %d'

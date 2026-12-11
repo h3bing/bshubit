@@ -38,6 +38,8 @@
   阈值进常量，不新增 API。
 - 金标：`gui_render_headless` 的所有区域读数、`gui_svg` 的瓦片读数都会变
   （SVG 会二次 AA）。需要逐段核对后重订。
+  ★2026-12-10 已修：超采样那一遍显式关 gfx AA（`gui_svg_draw_segs` 的 `aa` 参数），
+  与字体掩膜同一条理由；`gui_svg` 读数 136→132、`gui_render_headless` 相应重 bless。
 
 ## 判据（先写考卷）
 

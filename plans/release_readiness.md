@@ -12,7 +12,7 @@
 
 1. `git clone` 后**没有未提交变更**、**没有本地产物依赖**
 2. 按 README 的 Quick Start 跑完 3 条命令即可得到可用的 `bin/bscc` 与 `bin/bshost`
-3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（2026-12-10 复核 **39 道**；清单逐道写在 `tests/all_gates.sh` 头部表），`bash tests/run.sh` **FAIL=0**
+3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（2026-12-11 复核 **41 道**；清单逐道写在 `tests/all_gates.sh` 头部表），`bash tests/run.sh` **FAIL=0**
 4. LICENSE 明确、TCC 的 LGPL 义务履行
 5. 版本号**单一真相**，有 CHANGELOG、有 tag
 6. CI 在每次推送时自动验证第 2、3 条
@@ -43,7 +43,7 @@
 | S7.2 | `@sizeof(...)` 偏移未实现（只认字面量）→ 实现或改规范附录 F.2 ✅ 2026-11-01 甲案（**实现**）。实测真相比计划记的更糟：裸 `sizeof(T)` 因词法预展开早已工作；**组合式**（`@ sizeof(Ptr)+4`）sema 归 0 而 codegen 折叠成真值 → 布局 12、账面 `offset_of` 0，**两侧一致零诊断的账实分离**（bug 级）。修法：两侧同构加偏移求值器（BS `sm_off_eval` / C `eval_view_offset`：字面量 + 一元负 + `+ - * / %` + `sizeof` + 跨视图 `offset_of`），求不出报新码 **[E1030]** 且坏字段不入账（消连带 E1020 噪声）。边界如实：`const` 标识符在偏移位、本视图前向引用仍 E1030（规范 §7.32 已注记）。验证：正向 `8 12 16 20`、除零 E1030、off5 复测 `offset_of==12`，两侧逐字节一致；金标回归 view_zero_init / agent_ui_tpl / agent_wire / agent_ui_show / agent_gui_roundtrip 全绿。**同日尾项**：`union @ N` 组基址同构接入求值器（E1030 union 变体）+ 组宽探针（`view_layout_probe.bs` 增 `VLUGroup`，门禁推算表同步）→ `view_layout_gate.py` PASS（5 view，含踩「失败值 0 ≠ -1」的两侧分叉并修复，见 bug.md §286） | P1 | 3 h | S7.1 |
 | S8.1 | `E0011` 发射形状 `(E0011)` → `[E0011]`（按 §18.2 契约会漏判）✅ 2026-11-01（两侧同改 + 门禁 `parser_diag_gate` 钉回归；该门 2026-11-22 才接入 GATES，见 §385） | P1 | 30 min | — |
 | S8.2 | 同名同类型 `fn` 静默覆盖 → 编译器报错（现在只在门禁查）✅ 2026-11-01（两侧同改；`name_uniq` 降为第二道闸，仍管「没被编到的文件」） | P1 | 2 h | — |
-| S9.1 | LSP 措辞：README 改「诊断回灌已落地，交互面待建」或补 completion/definition ✅ 2026-11-01 甲案（**按 D3 默认假设执行，如需变更请告知**：README §6.3 bslsp 行写明能力边界——诊断回灌已落地、悬停/跳转/补全待建，补齐留到 1.0 前） | P1 | 2 h / 3 d | 需决策 D3 |
+| S9.1 | LSP 措辞：README 改「诊断回灌已落地，交互面待建」或补 completion/definition ✅ 2026-11-01 甲案（**按 D3 默认假设执行，如需变更请告知**：README §6.3 bslsp 行写明能力边界——诊断回灌已落地、悬停/跳转/补全待建，补齐留到 1.0 前；★2026-12-10：definition / completion / hover 均已落地并由门禁 `bslsp_features.sh` 覆盖） | P1 | 2 h / 3 d | 需决策 D3 |
 | S10.1 | README 自相矛盾（L19「20 支」vs §十四「15 支」）✅ 2026-11-01（§十四 与 §结语两处都改为 20 支，并附复算命令） | P2 | 10 min | — |
 | S10.2 | 悬空引用 `bug.md §283` ✅ 2026-11-01 核销（`§283` 已落盘：bug.md:21188） | P2 | 15 min | — |
 | S10.3 | `L4-domain/README.md:189`「gui_icon 仍欠」→ 已落地 ✅ 2026-11-01（改为「图标已落地 / 后端仍欠」，并把 `gui/` 由七支改为八支） | P2 | 10 min | — |
@@ -103,7 +103,7 @@
 
 **验收**：`all_gates` 15/15，`run.sh` FAIL=0。（★这是**阶段 4 当时的验收读数**，留在原处当历史；
 现行口径见顶部 DoD —— 门禁数以 `tests/all_gates.sh` 的 GATES 数组现算，2026-11-26 为
-**39 道**，`run.sh` 仍要求 FAIL=0。）
+**41 道**，`run.sh` 仍要求 FAIL=0。）
 
 ### 阶段 5：方法论闭环（S6–S9）
 按「接环」的边际收益排序：

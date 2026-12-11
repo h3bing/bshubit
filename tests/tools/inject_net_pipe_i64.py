@@ -71,7 +71,8 @@ def main():
         if n != 1:
             print("[注入坏] %-27s 命中 %d 次（须恰好 1 次）" % (inj["name"], n))
             bad.append(inj["name"]); continue
-        open(TARGET, "w", encoding="utf-8").write(src.replace(inj["old"], inj["new"], 1))
+        # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+        open(TARGET, "w", encoding="utf-8", newline="").write(src.replace(inj["old"], inj["new"], 1))
         try:
             rc, out = run_gate()
         except subprocess.TimeoutExpired:

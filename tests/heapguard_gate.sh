@@ -100,6 +100,58 @@ for case in hub_path vtt; do
   fi
 done
 
+# ---- D. 确定性档：guard page（D-11③ 的前置，2026-12-11）----
+# A 档证明尾哨兵能抓到越界，但它仍取决于越界写落在哨兵上；这一档把 Tier-2 每块
+# 放到 guard page 之前，越过 16B 对齐余量即**当场 SIGSEGV**，不再取决于布局。
+if [ "${OS:-}" = "Windows_NT" ]; then
+  echo "skip guard 档: Windows 无 mmap（普通档仍由 A/B/C 判）"
+else
+  export BS_HEAPGUARD_GUARD=1
+  cat > "$W/guard.bs" <<'EOF'
+fn main() -> I32:
+    let p: Ptr = hub_heap_alloc(8)
+    hub_set_byte(p, 16, 65)     # 8B 载荷 → 16B 对齐尾；再越 8B 就踩 guard 页
+    hub_heap_free(p)
+    return 0
+EOF
+  timeout 120 "$BSCC" "$W/guard.bs" -o "$W/guard.exe" > "$W/guard.cc" 2>&1
+  if [ $? -ne 0 ]; then
+    echo "FAIL guard 档: 编译失败"; tail -5 "$W/guard.cc"; FAIL=$((FAIL+1)); FAILED+=("guard-编译")
+  else
+    # 外层再收一次 stderr：SIGSEGV 时 bash 自己会打一行 "Segmentation fault"，
+    # 那不是被测程序的读数；程序自己的 stderr 仍进 guard.err。
+    { timeout 60 "$W/guard.exe" > "$W/guard.out" 2> "$W/guard.err"; grc=$?; } 2>/dev/null
+    if [ "$grc" -eq 139 ]; then
+      echo "ok guard 档: 越界写当场 SIGSEGV（rc=139，确定性）"
+      PASS=$((PASS+1))
+    else
+      echo "FAIL guard 档: rc=$grc（期望 139）—— guard 页没生效或越界没踩到它"
+      sed -n '1,8p' "$W/guard.err"; FAIL=$((FAIL+1)); FAILED+=("guard")
+    fi
+  fi
+  cat > "$W/gclean.bs" <<'EOF'
+fn main() -> I32:
+    let s: string = "hello"
+    hub_print(s)
+    return 0
+EOF
+  timeout 120 "$BSCC" "$W/gclean.bs" -o "$W/gclean.exe" > "$W/gclean.cc" 2>&1
+  if [ $? -ne 0 ]; then
+    echo "FAIL guard 干净档: 编译失败"; FAIL=$((FAIL+1)); FAILED+=("guard-clean-编译")
+  else
+    timeout 60 "$W/gclean.exe" > "$W/gclean.out" 2> "$W/gclean.err"
+    ghits=$(sed -n 's/.*\[HEAPGUARD\] hits=\([0-9]*\).*/\1/p' "$W/gclean.err")
+    if [ "${ghits:-缺失}" = "0" ]; then
+      echo "ok guard 干净档: hits=0"
+      PASS=$((PASS+1))
+    else
+      echo "FAIL guard 干净档: hits=${ghits:-缺失}"
+      sed -n '1,8p' "$W/gclean.err"; FAIL=$((FAIL+1)); FAILED+=("guard-clean")
+    fi
+  fi
+  unset BS_HEAPGUARD_GUARD
+fi
+
 echo "============================="
 echo "PASS=$PASS FAIL=$FAIL"
 if [ ${#FAILED[@]} -gt 0 ]; then printf 'FAILED: %s\n' "${FAILED[@]}"; fi

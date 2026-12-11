@@ -315,6 +315,26 @@ static int _bscc_arena_segs = 0;                   /* 诊断: 段计数 */
  * ================================================================ */
 #define BS_HG_MAGIC 0xB5C0A11C0FFEE5EELL
 #define BS_HG_FREED 0xB5DEAD5EEDBEEF00LL
+#define BS_HG_GUARD_MAGIC 0xB5C0A11C6DADE5EELL
+
+/* ★D-11③ 确定性档（2026-12-11）：guard page。
+ * `BS_HEAPGUARD_GUARD=1` 时 Tier-2 每块单独 mmap，末页 PROT_NONE，载荷**贴着**
+ * guard 收尾（16B 对齐余量在 free 时逐字节验 0xC5）⇒ 越界写不再取决于「恰好落在
+ * 哪里」：对齐余量内由哨兵抓，越过余量即当场 SIGSEGV。
+ * 头 32B：[base][len][n][magic]，于是旧的 `ptr-16` / `ptr-8` 读法（n / magic）不变。
+ * Windows 没有 mmap ⇒ 该档不生效（回落普通档，读数如实）。 */
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS MAP_ANON
+#endif
+static int _bs_hg_guard_on(void) {
+#ifdef _WIN32
+    return 0;
+#else
+    static int v = -1;
+    if (v < 0) v = getenv("BS_HEAPGUARD_GUARD") != NULL;
+    return v;
+#endif
+}
 static unsigned long long _bs_hg_seq = 0;
 static unsigned long long _bs_hg_hits = 0;   /* ★D-11 ①：命中累计，收尾印出 */
 /* ★2026-11-22：**最近 16 次分配的环形记录**（地址/尺寸/序号）。
@@ -582,6 +602,31 @@ static inline void hub_arena_reset(void) {
  * （arena 指针进 hub_heap_free）与双重 free 由头 magic 拦下，越界写由尾哨兵拦下。 */
 static inline char *hub_heap_alloc(unsigned long long size) {
     unsigned long long n = size ? size : 1;
+#ifndef _WIN32
+    if (_bs_hg_guard_on()) {
+        unsigned long long rn = (n + 15u) & ~(unsigned long long)15u;
+        unsigned long long need = rn + 32u;
+        unsigned long long pages = (need + 4095u) / 4096u;
+        unsigned long long total = (pages + 1u) * 4096u;
+        char *base = (char*)mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) return NULL;
+        char *guard = base + pages * 4096u;
+        if (mprotect(guard, 4096u, PROT_NONE) != 0) {
+            munmap(base, (size_t)total);
+            return NULL;
+        }
+        char *p = guard - rn;
+        char *h = p - 32;
+        *(unsigned long long *)(h + 0) = (unsigned long long)(size_t)base;
+        *(unsigned long long *)(h + 8) = total;
+        *(unsigned long long *)(h + 16) = n;
+        *(unsigned long long *)(h + 24) = BS_HG_GUARD_MAGIC;
+        memset(p + n, 0xC5, (size_t)(rn - n));
+        _bs_hg_seq++;
+        return p;
+    }
+#endif
     char *raw = (char*)malloc((size_t)(n + 16 + 8));
     if (!raw) return NULL;
     char *p = raw + 16;
@@ -616,6 +661,20 @@ static inline void hub_heap_free(char *ptr) {
      * 基址交给 free() —— 对 arena 指针或已释放块这是实打实的堆破坏。
      * 探针默认静默，所以这里不能指望报告本身拦住任何事；提前 return 才是护栏。 */
     if (m == BS_HG_FREED) { _bs_hg_report("double-free", ptr, n, -1, 0); return; }
+#ifndef _WIN32
+    if (m == BS_HG_GUARD_MAGIC) {
+        char *h = ptr - 32;
+        char *gbase = (char*)(size_t)*(unsigned long long *)(h + 0);
+        unsigned long long gtotal = *(unsigned long long *)(h + 8);
+        unsigned long long rn = (n + 15u) & ~(unsigned long long)15u;
+        for (i = 0; i < (int)(rn - n); i++) {
+            unsigned char v = (unsigned char)ptr[n + i];
+            if (v != 0xC5) { _bs_hg_report("oob-write(guard)", ptr, n, i, v); break; }
+        }
+        munmap(gbase, (size_t)gtotal);
+        return;
+    }
+#endif
     if (m != BS_HG_MAGIC) { _bs_hg_report("free-non-heap(cross-tier/header-smashed)", ptr, n, -1, 0); return; }
     for (i = 0; i < 8; i++) {
         unsigned char v = (unsigned char)ptr[n + i];

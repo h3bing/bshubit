@@ -242,9 +242,10 @@ def main():
                 nomatch += 1
                 print('  [模式未命中] %-28s 出现 %d 次' % (name, cur[path].count(old)))
                 continue
-            open(path, 'w', encoding='utf-8').write(cur[path].replace(old, new, 1))
+            # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+            open(path, 'w', encoding='utf-8', newline='').write(cur[path].replace(old, new, 1))
             st, red = run_gate()
-            open(path, 'w', encoding='utf-8').write(cur[path])
+            open(path, 'w', encoding='utf-8', newline='').write(cur[path])
             if st == 'compile':
                 nomatch += 1
                 print('  [%s] %-28s 红=%d' % (st, name, len(red)))

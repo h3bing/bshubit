@@ -228,9 +228,10 @@ def main():
                 print('  [模式未命中] %-22s 出现 %d 次（期望 %d）' % (name, n, want_n))
                 continue
             patched = cur.replace(old, new, want_n)
-            open(SRC, 'w', encoding='utf-8').write(patched)
+            # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+            open(SRC, 'w', encoding='utf-8', newline='').write(patched)
             st, red = run_gate()
-            open(SRC, 'w', encoding='utf-8').write(cur)
+            open(SRC, 'w', encoding='utf-8', newline='').write(cur)
             if open(SRC, encoding='utf-8').read() != cur:
                 print('!! 还原失败：源与运行前不一致，立刻停手')
                 return 3
@@ -312,7 +313,7 @@ def main():
                 ok += 1
                 print('  [承重] %-22s 期望格红 %d 条（总红 %d）' % (name, len(hit), len(red)))
     finally:
-        open(SRC, 'w', encoding='utf-8').write(cur)
+        open(SRC, 'w', encoding='utf-8', newline='').write(cur)
     if probe:
         return 0
     total = len(INJECTIONS) + len(FIXTURES)

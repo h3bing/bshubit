@@ -18,8 +18,8 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 ### 交付物
 
 - `bin/bscc` —— C 引导编译器（`make` 产出）
-- `bin/bshost` / `bin/bslsp` / `bin/bsagent` / `bin/bsclientgui` —— 由 `bscc`
-  编译 BS 源码产出，**不入库**，必须经 `make bootstrap` 生成
+- `bin/bshost` / `bin/bslsp` / `bin/bsagent` / `bin/bsclientgui` / `bin/bsagentgui` /
+  `bin/bsclient` —— 由 `bscc` 编译 BS 源码产出，**不入库**，必须经 `make bootstrap` 生成
 
 ### 语言与编译器
 
@@ -48,16 +48,36 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 - 文档：XML（命名空间作用域 / CDATA / DOCTYPE 明拒）、CSV 方言、LaTeX、
   reStructuredText、protobuf（wire 层 + 描述符驱动解码）
 - 结构：JSON、FlatBuffers 只读层、Arrow IPC Stream、BSON
-- 网络：HTTP/TLS、SMTP/POP3/IMAP/FTP/MQTT/Redis、SSH 传输层结构面、SSE、JSON-RPC
-  （SSH 的 X25519 一族仍在 `_unimplemented/`，见 DoD 之外的「刻意不做的事」）
+- 网络：HTTP/TLS、SMTP/POP3/IMAP/FTP/MQTT/Redis、SSH（含 X25519，2026-11-17 落地，
+  `_unimplemented/` 已清空）、SSE、JSON-RPC
+
+
+### 2026-12-10 / 12-11 增补（实测）
+
+- **PNG / APNG 写侧接真压缩**：`png_encode` 与 `apng_encode` 改走 `png_zlib_best`
+  （`hub_zlib_encode` 三档取最小，失败退回直存）。同一张渲染样例 **16516 → 2198 字节
+  （-86.7%）**，Pillow 外部裁判照常读回；APNG 夹具同步重落（T-IMG-PNGZLIB 收口）
+- **AES-128**：`hub_aes` 的轮密钥编排参数化为通用 Nk/Nr，新增 `hub_aes128_new`；
+  FIPS 197 附录 B/C.1 与全零向量经 openssl 复核。`hub_gcm` 增加 128 位入口
+- **TLS 1.3 客户端**：`L4-domain/network/hub_tls13_con.bs`（`0x1301`，
+  RSA-PSS 与 ECDSA P-256 证书、多张证书的链、应用数据收发）；
+  `hub_tls_con` 支持 `BS_TLS13=1`（强制）与 `auto`（仅 ServerHello 阶段失败时重连回退）。
+  与 `openssl s_server -tls1_3` 端到端互通，新门禁 `tests/tls13_con_gate.sh` 7 臂
+- **ECDSA P-256**：`hub_p256_ecdsa_verify` + `hub_x509_pubkey_ec`
+- **HEAPGUARD 确定性档**：`BS_HEAPGUARD_GUARD=1` 时 Tier-2 每块带 guard page，
+  越界写当场 SIGSEGV（门禁新增 D 档）
+- **LSP 能力**：definition（含跨文档）/ completion / hover / documentSymbol /
+  references / workspace/symbol / rename；新门禁 `tests/bslsp_features.sh`（25 条判据）
+- **Windows 头撞名判据**：`tests/name_uniq.sh` 增扫 winapi 宏/typedef 与 BS 顶层名的交集
+- **摘除 `hub_cert.bs`**（被 `hub_x509` 取代、零引用）
 
 ### 测试与门禁
 
-- 一键门禁 **13 道**：`bash tests/all_gates.sh`（每道自判 `RESULT: PASS/FAIL`，
-  头部清单与 `GATES` 数组由脚本自带自检核对）
+- 一键门禁 **41 道**：`bash tests/all_gates.sh`（每道自判 `RESULT: PASS/FAIL`，
+  道数以 `GATES` 数组现算；头部清单与数组由脚本自带自检核对）
 - 全量回归 `bash tests/run.sh`：金标逐字节比对 + 收尾 `SCOPE=` 守恒行
   （`PASS + FAIL + SKIPPED` 必须等于发现总数）
-- 反向注入体系：35 支 `tests/tools/inject_*.py`。每支跑前强制
+- 反向注入体系：42 支 `tests/tools/inject_*.py`（另有 16 支 `tests/mutate_*.py`）。每支跑前强制
   「基线件 ≡ 被测源」逐字节相同，且基线必须全绿；每条注入登记
   「承重 / 声明缺口 / 崩溃」三档红集
 - **还原写回自检（2026-11-01）**：所有注入工具的还原写回都带**字节级**读回比对
@@ -65,14 +85,14 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
   事故类型）。`:finally` / `atexit` / 信号处理三条兜底路径上的 `_restore()` 一并覆盖
 - `tests/inject_restore_gate.py`（2026-11-01）：真跑四支代表性注入工具（各覆盖
   一种写回形态），并在**前后各审计一次**「源件 ≡ 基线」—— 事后那次不依赖工具自证
-- 注入基线同步：`tests/inject_base_sync.py`，2026-11-01 实测 **68 对 diff=0**
+- 注入基线同步：`tests/inject_base_sync.sh`，2026-12-11 实测 **150 对 diff=0**
 
 ### 构建与 CI
 
-- `make`（C 引导编译器）/ `make bootstrap`（四个 BS 交付物）/ `make test`
+- `make`（C 引导编译器）/ `make bootstrap`（六个 BS 交付物）/ `make test`
   （= 一键门禁）/ `make dist`（按版本号打包）
-- GitHub Actions：`build-and-smoke`（硬性）+ `gates`（`all_gates`，在看到一次
-  13/13 全绿的落盘日志之前保留 `continue-on-error`）
+- GitHub Actions：`build-and-smoke`（硬性）+ `gates`（`all_gates`，在 CI 上看到一次
+  整集全绿的落盘日志之前保留 `continue-on-error`）
 
 ### 许可
 

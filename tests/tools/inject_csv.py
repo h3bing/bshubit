@@ -72,7 +72,8 @@ def run_one(name, src, a, b):
     if a not in src:
         print('%-40s !! 模式未命中' % name)
         return 'miss'
-    open(SRC, 'w').write(src.replace(a, b, 1))
+    # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
+    open(SRC, 'w', newline='').write(src.replace(a, b, 1))
     try:
         r = subprocess.run(['./bin/bshost', 'tests/cases/csv_dialect.bs', '--run'],
                            capture_output=True, text=True, timeout=25, cwd=ROOT)
@@ -95,7 +96,7 @@ def main():
         if i % total != idx:
             continue
         tally[run_one(name, src, a, b)] += 1
-    open(SRC, 'w').write(src)
+    open(SRC, 'w', newline='').write(src)
     n = tally['red'] + tally['green'] + tally['hang'] + tally['miss']
     print('\n本批：承重 %d / %d（未变红 %d，超时 %d，未命中 %d）'
           % (tally['red'], n, tally['green'], tally['hang'], tally['miss']))
