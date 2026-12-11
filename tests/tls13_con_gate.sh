@@ -20,10 +20,14 @@ W=$(mktemp -d "${TMPDIR:-/tmp}/bshub_tls13.XXXXXX") || { echo "RESULT: FAIL"; ex
 SPID=0
 SPID2=0
 SPID3=0
+SPID4=0
+SPID5=0
 cleanup() {
     if [ "$SPID" != 0 ]; then kill "$SPID" 2>/dev/null; fi
     if [ "$SPID2" != 0 ]; then kill "$SPID2" 2>/dev/null; fi
     if [ "$SPID3" != 0 ]; then kill "$SPID3" 2>/dev/null; fi
+    if [ "$SPID4" != 0 ]; then kill "$SPID4" 2>/dev/null; fi
+    if [ "$SPID5" != 0 ]; then kill "$SPID5" 2>/dev/null; fi
     rm -rf "$W"
 }
 trap cleanup EXIT
@@ -43,6 +47,8 @@ if ! gen openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/ca.key" -out "$W/
 fi
 PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 PORT2=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+PORT5=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+PORT4=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 PORT3=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 openssl s_server -tls1_3 -accept "$PORT" -cert "$W/srv.pem" -key "$W/srv.key" -cert_chain "$W/int.pem" -www -quiet >"$W/s.log" 2>&1 &
 SPID=$!
@@ -51,7 +57,13 @@ SPID2=$!
 # 第三台：ECDSA(P-256) 证书，专钉 CV 的 ecdsa_secp256r1_sha256 腿
 openssl s_server -tls1_3 -accept "$PORT3" -cert "$W/ec.pem" -key "$W/ec.key" -www -quiet >"$W/s3.log" 2>&1 &
 SPID3=$!
-python3 - "$PORT" "$PORT2" "$PORT3" <<'PY'
+# 第四台：只支持 P-256 ⇒ 必然发 HelloRetryRequest（CH1 只报 x25519）
+openssl s_server -tls1_3 -accept "$PORT4" -cert "$W/srv.pem" -key "$W/srv.key" -cert_chain "$W/int.pem" -groups P-256 -www -quiet >"$W/s4.log" 2>&1 &
+SPID4=$!
+# 第五台：请求客户端证书（-verify 不强制）⇒ 客户端必须回空 Certificate 并继续
+openssl s_server -tls1_3 -accept "$PORT5" -cert "$W/srv.pem" -key "$W/srv.key" -cert_chain "$W/int.pem" -verify 1 -CAfile "$W/ca.pem" -www -quiet >"$W/s5.log" 2>&1 &
+SPID5=$!
+python3 - "$PORT" "$PORT2" "$PORT3" "$PORT4" "$PORT5" <<'PY'
 import socket, sys, time
 ports = [int(x) for x in sys.argv[1:]]
 for port in ports:
@@ -93,6 +105,8 @@ run "负路(错主机名)"           T13_CA="$W/ca.pem" T13_HOST="wrong.example"
 run "auto(1.3 服务端真谈 1.3)" BS_TLS13=auto T13_MAIN=1 T13_CA="$W/ca.pem" T13_PORT="$PORT"
 run "auto(1.2 服务端回退 1.2)" BS_TLS13=auto T13_MAIN=1 T13_CA="$W/ca.pem" T13_PORT="$PORT2"
 run "EC 证书(ECDSA CV)"      T13_CA="$W/ca.pem" T13_PORT="$PORT3"
+run "HRR(P-256 重试)"       T13_CA="$W/ca.pem" T13_PORT="$PORT4"
+run "客户端证书请求(空表)" T13_CA="$W/ca.pem" T13_PORT="$PORT5"
 
 echo "PASS=$PASS FAIL=$FAIL"
 if [ "$FAIL" -eq 0 ] && [ "$PASS" -gt 0 ]; then

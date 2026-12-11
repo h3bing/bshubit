@@ -33,6 +33,13 @@ src = ('fn alpha(x: I32) -> I32:\n'
 lib = os.path.join(tmp, 'lib.bs')
 luri = 'file://' + lib
 open(lib, 'w', newline='').write('fn gamma(x: I32) -> I32:\n    return x\n')
+lib2 = os.path.join(tmp, 'lib2.bs')
+l2uri = 'file://' + lib2
+open(lib2, 'w', newline='').write('fn omega(x: I32) -> I32:\n    return x\n')
+disk = os.path.join(tmp, 'disk.bs')
+duri = 'file://' + disk
+dsrc = 'import "lib2.bs"\nfn usedisk() -> I32:\n    return omega(1)\n'
+open(disk, 'w', newline='').write(dsrc)
 open(doc, 'w', newline='').write(src)
 empty = os.path.join(tmp, 'empty.bs')
 open(empty, 'w').close()
@@ -53,6 +60,8 @@ msgs = [
     {"jsonrpc": "2.0", "method": "textDocument/didOpen",
      "params": {"textDocument": {"uri": luri, "languageId": "bs", "version": 1,
                                  "text": "fn gamma(x: I32) -> I32:\n    return x\n"}}},
+    {"jsonrpc": "2.0", "method": "textDocument/didOpen",
+     "params": {"textDocument": {"uri": duri, "languageId": "bs", "version": 1, "text": dsrc}}},
     {"jsonrpc": "2.0", "id": 2, "method": "textDocument/definition",
      "params": {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 20}}},
     {"jsonrpc": "2.0", "id": 3, "method": "textDocument/definition",
@@ -88,6 +97,8 @@ msgs = [
     {"jsonrpc": "2.0", "id": 19, "method": "textDocument/rename",
      "params": {"textDocument": {"uri": uri}, "position": {"line": 9, "character": 13},
                 "newName": "1bad"}},
+    {"jsonrpc": "2.0", "id": 20, "method": "textDocument/definition",
+     "params": {"textDocument": {"uri": duri}, "position": {"line": 2, "character": 13}}},
     {"jsonrpc": "2.0", "id": 10, "method": "shutdown", "params": {}},
     {"jsonrpc": "2.0", "method": "exit"},
 ]
@@ -177,7 +188,11 @@ ok('rename.both_docs', set(ren.keys()) == {uri, luri}
    and any(e.get('range', {}).get('start') == {'line': 9, 'character': 11} for e in ren.get(uri, [])))
 ok('rename.bad_name', resps.get(19, {}).get('error', {}).get('code') == -32602)
 
-print('checks=25 fail=%d' % bad)
+dd = resps.get(20, {}).get('result')
+ok('definition.disk_import', isinstance(dd, dict) and dd.get('uri') == l2uri
+   and dd.get('range', {}).get('start') == {'line': 0, 'character': 3})
+
+print('checks=26 fail=%d' % bad)
 print('RESULT: PASS' if bad == 0 and p.returncode == 0 else 'RESULT: FAIL')
 sys.exit(0 if bad == 0 and p.returncode == 0 else 1)
 PY

@@ -38,6 +38,9 @@ import "L4-domain/crypto/tls13_certverify.bs"
 import "L4-domain/crypto/tls13_finished.bs"
 import "L4-domain/crypto/tls13_record.bs"
 import "L4-domain/network/hub_ssh_crypto.bs"
+import "L4-domain/crypto/hub_bn.bs"
+import "L4-domain/crypto/hub_p256.bs"
+import "L4-domain/crypto/tls13_hrr.bs"
 
 # ----------------------------------------------------------------
 # 一、错误分档
@@ -289,6 +292,34 @@ fn t13c_next_msg(st: Ptr) -> Ptr:
 # ----------------------------------------------------------------
 # 四、握手
 # ----------------------------------------------------------------
+# 从 HRR 里取 cookie 扩展（没有回 0）：cookie 扩展数据 = 2B 长度 + cookie。
+fn t13c_hrr_cookie(sh: Ptr, mlen: I32, out: Ptr, cap: I32) -> I32:
+    when sh == 0 || mlen < 4 + 2 + 32 + 1 + 2 + 2:
+        return 0
+    let sidlen: I32 = ptr_read_u8(ptr_add(sh, 38)) as I32
+    let off: I32 = 39 + sidlen + 2 + 1
+    when off >= mlen:
+        return 0
+    let complen: I32 = ptr_read_u8(ptr_add(sh, off)) as I32
+    off = off + 1 + complen
+    when off + 2 > mlen:
+        return 0
+    let end: I32 = off + 2 + ((ptr_read_u8(ptr_add(sh, off)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, off + 1)) as I32))
+    off = off + 2
+    loop:
+        when off + 4 > end:
+            break
+        let et: I32 = (ptr_read_u8(ptr_add(sh, off)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, off + 1)) as I32)
+        let el: I32 = (ptr_read_u8(ptr_add(sh, off + 2)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, off + 3)) as I32)
+        when off + 4 + el > end:
+            break
+        when et == TLS_EXT_COOKIE && el >= 2:
+            let cl: I32 = (ptr_read_u8(ptr_add(sh, off + 4)) as I32) * 256 + (ptr_read_u8(ptr_add(sh, off + 5)) as I32)
+            when cl > 0 && cl <= cap && off + 6 + cl <= mlen:
+                ptr_memcpy(out, ptr_add(sh, off + 6), cl as U64)
+                return cl
+        off = off + 4 + el
+    return 0
 fn t13c_handshake(st: Ptr) -> I32:
     let v: T13Conn = *(st as *T13Conn)
     let kp: Ptr = x25519_keypair()
@@ -307,18 +338,100 @@ fn t13c_handshake(st: Ptr) -> I32:
         return t13c_fail(st, T13C_ERR_IO)
     when hub_tls13_hs_update(v.hs, ch, chn) != 0:
         return t13c_fail(st, T13C_ERR_HS)
+    return t13c_flight(st, kp, rnd, ch, chn, 0)
 
+# 从 ServerHello 起的后半段（同连接协商时由 hub_tls13_adopt_from 直接调用）。
+# pre = 1 表示 rbuf 里已经躺着第一条 SH 记录（不再读 fd）。
+fn t13c_flight(st: Ptr, kp: Ptr, rnd: Ptr, ch: Ptr, chn: I32, pre0: I32) -> I32:
+    let pre: I32 = pre0
+    let v: T13Conn = *(st as *T13Conn)
     # ---- ServerHello ----
-    let rt: I32 = t13c_read_rec(st)
-    v = *(st as *T13Conn)
-    when rt != TLS_CT_HANDSHAKE:
-        return t13c_fail(st, T13C_ERR_SH)
-    let sh: Ptr = ptr_add(v.rbuf, 5)
-    let shn: I32 = v.rlen
-    let shinfo: Ptr = ptr_calloc(1, 128 as U64)
+    let sh: Ptr = 0 as Ptr
+    let shn: I32 = 0
+    let group: I32 = TLS_GROUP_X25519
+    let pctx: Ptr = 0 as Ptr
+    let pd: Ptr = 0 as Ptr
+    let got_sh: I32 = 0
+    loop:
+        when got_sh != 0:
+            break
+        let rt: I32 = 0
+        when pre != 0:
+            pre = 0
+            rt = TLS_CT_HANDSHAKE
+        else:
+            rt = t13c_read_rec(st)
+        when rt == TLS_CT_CCS:
+            continue
+        v = *(st as *T13Conn)
+        when rt != TLS_CT_HANDSHAKE:
+            return t13c_fail(st, T13C_ERR_SH)
+        sh = ptr_add(v.rbuf, 5)
+        shn = v.rlen
+        when hub_tls13_hrr_is_hrr(sh) != 0:
+            got_sh = 1
+            continue
+        # ---- HelloRetryRequest：换 P-256 share 重发 CH2，并重置 transcript ----
+        let grpcell: Ptr = ptr_calloc(1, 4 as U64)
+        when grpcell == 0:
+            return t13c_fail(st, T13C_ERR_MEM)
+        # 成功时返回选中的 group（正数），不是 0
+        let grc: I32 = hub_tls13_hrr_parse(sh, shn, grpcell)
+        when grc <= 0:
+            return t13c_fail(st, T13C_ERR_FLIGHT)
+        group = ptr_read_i32(grpcell)
+        when group != 0x0017:
+            return t13c_fail(st, T13C_ERR_FLIGHT)   # 一期只做 P-256 重试
+        let ckbuf: Ptr = ptr_calloc(1, 255 as U64)
+        when ckbuf == 0:
+            return t13c_fail(st, T13C_ERR_MEM)
+        let cklen: I32 = t13c_hrr_cookie(sh, shn, ckbuf, 255)
+        let mh: Ptr = ptr_calloc(1, 36 as U64)
+        when mh == 0 || hub_tls13_hrr_msg_hash(ch, chn, mh) != 36:
+            return t13c_fail(st, T13C_ERR_HS)
+        let hs2: Ptr = hub_tls13_hs_new()
+        when hs2 == 0:
+            return t13c_fail(st, T13C_ERR_MEM)
+        hub_tls13_hs_update(hs2, mh, 36)
+        hub_tls13_hs_update(hs2, sh, shn)
+        # P-256 临时密钥：随机标量 mod n
+        pctx = hub_p256_ctx_new()
+        when pctx == 0:
+            return t13c_fail(st, T13C_ERR_HS)
+        let pn: Ptr = ptr_read_ptr(ptr_add(pctx, 40))
+        let dr: Ptr = ptr_calloc(1, 32 as U64)
+        let dtmp: Ptr = hub_bn_new(32)
+        pd = hub_bn_new(32)
+        let q64: Ptr = ptr_calloc(1, 64 as U64)
+        let share: Ptr = ptr_calloc(1, 65 as U64)
+        when dr == 0 || dtmp == 0 || pd == 0 || q64 == 0 || share == 0:
+            return t13c_fail(st, T13C_ERR_MEM)
+        when hub_tls_rand(dr, 32) != 0:
+            return t13c_fail(st, T13C_ERR_IO)
+        hub_bn_from_be(dtmp, dr, 32)
+        hub_bn_mod(dtmp, pn, pd)
+        when hub_bn_is_zero(pd) == 1:
+            hub_bn_set_u32(pd, 1)
+        when hub_p256_keygen(pctx, pd, q64) != 0:
+            return t13c_fail(st, T13C_ERR_HS)
+        ptr_write_u8(share, 4 as U8)
+        ptr_memcpy(ptr_add(share, 1), q64, 64 as U64)
+        let ch2: Ptr = ptr_calloc(1, 1024 as U64)
+        when ch2 == 0:
+            return t13c_fail(st, T13C_ERR_MEM)
+        let ch2n: I32 = hub_tls13_build_ch_ex(v.host, hub_strlen(v.host), rnd, 0x0017, share, 65, ckbuf, cklen, 0, ch2, 1024)
+        when ch2n <= 0:
+            return t13c_fail(st, T13C_ERR_HS)
+        hub_tls13_hs_update(hs2, ch2, ch2n)
+        when t13c_send_plain(st, TLS_CT_HANDSHAKE, ch2, ch2n) != ch2n:
+            return t13c_fail(st, T13C_ERR_IO)
+        hub_tls13_hs_free(v.hs)
+        v.hs = hs2
+        *(st as *T13Conn) = v
+    let shinfo: Ptr = ptr_calloc(1, T13SH_SIZE as U64)
     when shinfo == 0:
         return t13c_fail(st, T13C_ERR_MEM)
-    let prc: I32 = hub_tls13_parse_sh(sh, shn, shinfo, 128)
+    let prc: I32 = hub_tls13_parse_sh(sh, shn, shinfo, T13SH_SIZE)
     when prc != 0:
         return t13c_fail(st, T13C_ERR_SH)
     let suite: I32 = ptr_read_i32(shinfo)
@@ -326,8 +439,17 @@ fn t13c_handshake(st: Ptr) -> I32:
         return t13c_fail(st, T13C_ERR_SH)
     when hub_tls13_hs_update(v.hs, sh, shn) != 0:
         return t13c_fail(st, T13C_ERR_HS)
-    let spub: Ptr = ptr_add(shinfo, T13SH_PUB)
-    let shared: Ptr = x25519_scalarmult(kp, spub)
+    let shared: Ptr = 0 as Ptr
+    when group == 0x0017:
+        shared = ptr_calloc(1, 32 as U64)
+        when shared == 0:
+            return t13c_fail(st, T13C_ERR_MEM)
+        let qx: Ptr = ptr_add(shinfo, T13SH_PUB65 + 1)
+        let qy: Ptr = ptr_add(shinfo, T13SH_PUB65 + 33)
+        when hub_p256_shared(pctx, pd, qx, qy, shared) != 0:
+            return t13c_fail(st, T13C_ERR_HS)
+    else:
+        shared = x25519_scalarmult(kp, ptr_add(shinfo, T13SH_PUB))
     when shared == 0:
         return t13c_fail(st, T13C_ERR_HS)
     let th: Ptr = ptr_calloc(1, 32 as U64)
@@ -362,6 +484,9 @@ fn t13c_handshake(st: Ptr) -> I32:
     let cert_der: Ptr = 0 as Ptr
     let cert_dlen: I32 = 0
     let seen: I32 = 0
+    let crq_seen: I32 = 0
+    let crq_len: I32 = 0
+    let crq_ctx: Ptr = 0 as Ptr
     loop:
         let m: Ptr = t13c_next_msg(st)
         when m == 0:
@@ -446,6 +571,24 @@ fn t13c_handshake(st: Ptr) -> I32:
             when hub_tls13_hs_update(v.hs, m, ml) != 0:
                 return t13c_fail(st, T13C_ERR_HS)
             seen = 3
+        when mt == 13:
+            # CertificateRequest：只记 context，客户端没有证书时回空 Certificate。
+            when seen != 1 || ml < 7:
+                return t13c_fail(st, T13C_ERR_FLIGHT)
+            crq_len = ptr_read_u8(ptr_add(m, 4)) as I32
+            when 4 + 1 + crq_len + 2 > ml:
+                return t13c_fail(st, T13C_ERR_FLIGHT)
+            let exl: I32 = (ptr_read_u8(ptr_add(m, 5 + crq_len)) as I32) * 256 + (ptr_read_u8(ptr_add(m, 6 + crq_len)) as I32)
+            when 4 + 1 + crq_len + 2 + exl != ml:
+                return t13c_fail(st, T13C_ERR_FLIGHT)
+            crq_ctx = ptr_calloc(1, (crq_len + 1) as U64)
+            when crq_ctx == 0:
+                return t13c_fail(st, T13C_ERR_MEM)
+            when crq_len > 0:
+                ptr_memcpy(crq_ctx, ptr_add(m, 5), crq_len as U64)
+            crq_seen = 1
+            when hub_tls13_hs_update(v.hs, m, ml) != 0:
+                return t13c_fail(st, T13C_ERR_HS)
         when mt == 20:
             when seen != 3:
                 return t13c_fail(st, T13C_ERR_FLIGHT)
@@ -458,30 +601,14 @@ fn t13c_handshake(st: Ptr) -> I32:
         when seen == 4:
             break
         # 其他消息（如 post-handshake）在握手期不接受
-        when mt != 8 && mt != 11 && mt != 15 && mt != 20:
+        when mt != 8 && mt != 11 && mt != 13 && mt != 15 && mt != 20:
             return t13c_fail(st, T13C_ERR_FLIGHT)
 
-    # ---- 客户端 Finished + ap traffic ----
+    # ---- 应用流量密钥（TH 只到服务端 Finished，不含客户端 Certificate）----
     v = *(st as *T13Conn)
     let th_ap: Ptr = ptr_calloc(1, 32 as U64)
     when th_ap == 0 || hub_tls13_hs_hash(v.hs, th_ap) != 0:
         return t13c_fail(st, T13C_ERR_HS)
-    let fin: Ptr = ptr_calloc(1, 32 as U64)
-    when fin == 0 || hub_tls13_finished_calc_th(v.chs, th_ap, fin, 32) != 0:
-        return t13c_fail(st, T13C_ERR_HS)
-    let finmsg: Ptr = ptr_calloc(1, 36 as U64)
-    when finmsg == 0:
-        return t13c_fail(st, T13C_ERR_MEM)
-    ptr_write_u8(finmsg, 20 as U8)
-    ptr_write_u8(ptr_add(finmsg, 1), 0 as U8)
-    ptr_write_u8(ptr_add(finmsg, 2), 0 as U8)
-    ptr_write_u8(ptr_add(finmsg, 3), 32 as U8)
-    ptr_memcpy(ptr_add(finmsg, 4), fin, 32 as U64)
-    when t13c_send_enc(st, v.ckey, 16, v.civ, v.cseq, TLS_CT_HANDSHAKE, finmsg, 36) != 36:
-        return t13c_fail(st, T13C_ERR_IO)
-    v = *(st as *T13Conn)
-    v.cseq = v.cseq + (1 as I64)
-    *(st as *T13Conn) = v
     let apout: Ptr = ptr_calloc(1, 64 as U64)
     when apout == 0 || hub_tls13_ap_traffic(v.master, th_ap, apout) != 0:
         return t13c_fail(st, T13C_ERR_HS)
@@ -495,7 +622,49 @@ fn t13c_handshake(st: Ptr) -> I32:
         return t13c_fail(st, T13C_ERR_HS)
     when hub_tls13_traffic_keys(apout, capk, capiv) != 0:
         return t13c_fail(st, T13C_ERR_HS)
+    # ---- 客户端 Certificate（空表；仅当服务端请求过）----
+    # RFC 8446 §4.4.2：没有合适证书就发空 certificate_list，且**不发** CertificateVerify。
+    when crq_seen != 0:
+        let cml: I32 = 4 + crq_len
+        let cm: Ptr = ptr_calloc(1, (4 + cml) as U64)
+        when cm == 0:
+            return t13c_fail(st, T13C_ERR_MEM)
+        ptr_write_u8(cm, 11 as U8)
+        ptr_write_u8(ptr_add(cm, 1), ((cml / 65536) & 255) as U8)
+        ptr_write_u8(ptr_add(cm, 2), ((cml / 256) & 255) as U8)
+        ptr_write_u8(ptr_add(cm, 3), (cml & 255) as U8)
+        ptr_write_u8(ptr_add(cm, 4), crq_len as U8)
+        when crq_len > 0:
+            ptr_memcpy(ptr_add(cm, 5), crq_ctx, crq_len as U64)
+        ptr_write_u8(ptr_add(cm, 5 + crq_len), 0 as U8)
+        ptr_write_u8(ptr_add(cm, 6 + crq_len), 0 as U8)
+        ptr_write_u8(ptr_add(cm, 7 + crq_len), 0 as U8)
+        when hub_tls13_hs_update(v.hs, cm, 4 + cml) != 0:
+            return t13c_fail(st, T13C_ERR_HS)
+        when t13c_send_enc(st, v.ckey, 16, v.civ, v.cseq, TLS_CT_HANDSHAKE, cm, 4 + cml) != 4 + cml:
+            return t13c_fail(st, T13C_ERR_IO)
+        v = *(st as *T13Conn)
+        v.cseq = v.cseq + (1 as I64)
+        *(st as *T13Conn) = v
+    # ---- 客户端 Finished（TH 含客户端的 Certificate，如果有）----
+    let th_cf: Ptr = ptr_calloc(1, 32 as U64)
+    when th_cf == 0 || hub_tls13_hs_hash(v.hs, th_cf) != 0:
+        return t13c_fail(st, T13C_ERR_HS)
+    let fin: Ptr = ptr_calloc(1, 32 as U64)
+    when fin == 0 || hub_tls13_finished_calc_th(v.chs, th_cf, fin, 32) != 0:
+        return t13c_fail(st, T13C_ERR_HS)
+    let finmsg: Ptr = ptr_calloc(1, 36 as U64)
+    when finmsg == 0:
+        return t13c_fail(st, T13C_ERR_MEM)
+    ptr_write_u8(finmsg, 20 as U8)
+    ptr_write_u8(ptr_add(finmsg, 1), 0 as U8)
+    ptr_write_u8(ptr_add(finmsg, 2), 0 as U8)
+    ptr_write_u8(ptr_add(finmsg, 3), 32 as U8)
+    ptr_memcpy(ptr_add(finmsg, 4), fin, 32 as U64)
+    when t13c_send_enc(st, v.ckey, 16, v.civ, v.cseq, TLS_CT_HANDSHAKE, finmsg, 36) != 36:
+        return t13c_fail(st, T13C_ERR_IO)
     v = *(st as *T13Conn)
+    v.cseq = v.cseq + (1 as I64)
     v.sapk = sapk
     v.sapiv = sapiv
     v.capk = capk
@@ -553,6 +722,37 @@ fn hub_tls13_adopt(fd: I32, host: Ptr, trust: Ptr) -> Ptr:
         t13c_close(st)
         return 0 as Ptr
     return st
+
+# 从「已发 CH + 已读 SH 记录」继续 1.3（同连接协商用）。
+# kp = x25519_keypair 的 64B（私钥‖公钥）、rnd = CH 里的 32B client random、
+# ch = 发出的 CH 握手消息、shrec = 完整的 SH 记录（5B 头 + 载荷）。
+# 失败时不关调用方的 fd（与 hub_tls13_adopt 同契约）。
+fn hub_tls13_adopt_from(fd: I32, host: Ptr, trust: Ptr, kp: Ptr, rnd: Ptr, ch: Ptr, chn: I32, shrec: Ptr, shn: I32) -> Ptr:
+    G_T13C_ERR = 0
+    when fd < 0 || host == 0 || trust == 0 || kp == 0 || rnd == 0 || ch == 0 || shrec == 0 || shn < 5:
+        G_T13C_ERR = T13C_ERR_ARG
+        return 0 as Ptr
+    when shn - 5 > T13C_RBUF_CAP:
+        G_T13C_ERR = T13C_ERR_ARG
+        return 0 as Ptr
+    let st: Ptr = t13c_new(fd, host, trust)
+    when st == 0:
+        G_T13C_ERR = T13C_ERR_MEM
+        return 0 as Ptr
+    let v: T13Conn = *(st as *T13Conn)
+    let rc0: I32 = hub_tls13_hs_update(v.hs, ch, chn)
+    when rc0 == 0:
+        ptr_memcpy(v.rbuf, shrec, shn as U64)
+        v.rlen = shn - 5
+        *(st as *T13Conn) = v
+        let rc: I32 = t13c_flight(st, kp, rnd, ch, chn, 1)
+        when rc == 0:
+            return st
+    (*(st as *T13Conn)).fd = -1
+    t13c_close(st)
+    when G_T13C_ERR == 0:
+        G_T13C_ERR = T13C_ERR_HS
+    return 0 as Ptr
 
 fn hub_tls13_open(addr: Ptr, host: Ptr, port: U16, timeout_ms: I32, trust: Ptr) -> Ptr:
     G_T13C_ERR = 0

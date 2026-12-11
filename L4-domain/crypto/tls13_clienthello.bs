@@ -35,18 +35,39 @@ fn hs13_w24(o: Ptr, off: I32, val: I32):
 
 # 返回总长（含 4 字节握手头）；rnd 32 字节、pub 32 字节 x25519 公钥
 fn hub_tls13_build_ch(host: Ptr, hostlen: I32, rnd: Ptr, pub: Ptr, out: Ptr, outcap: I32) -> I32:
+    return hub_tls13_build_ch_ex(host, hostlen, rnd, TLS_GROUP_X25519, pub, 32, 0 as Ptr, 0, 0, out, outcap)
+
+# 通用 CH 构造：group/publen 可换（HRR 的 CH2 要 P-256），cookie 非空时带 cookie 扩展。
+# CH1 与 CH2 共用这一份；`hub_tls13_build_ch` 是 group=x25519、无 cookie 的旧形状。
+fn hub_tls13_build_ch_ex(host: Ptr, hostlen: I32, rnd: Ptr, group: I32, pub: Ptr, publen: I32, cookie: Ptr, cookielen: I32, suite12: I32, out: Ptr, outcap: I32) -> I32:
     when host == 0 || hostlen <= 0 || hostlen > 254:
         return CR_ERR_ARG
-    when rnd == 0 || pub == 0 || out == 0:
+    when rnd == 0 || pub == 0 || out == 0 || publen <= 0 || publen > 255:
+        return CR_ERR_ARG
+    when cookie == 0 && cookielen != 0:
         return CR_ERR_ARG
     let sni_len: I32 = 9 + hostlen
     # supported_versions: type2+len2+listlen1+0304(2) = 7（CH 里列表长度是 1 字节）
-    # supported_groups: type2+len2+listlen2+group2 = 8（RFC 8446 §9.2 要求与 key_share 同在）
-    # key_share: type2+len2+csharelen2+group2+klen2+32 = 42
+    # supported_groups: type2+len2+listlen2+2*group2 = 10（RFC 8446 §9.2 要求与 key_share 同在；
+    # 列 x25519 + P-256，服务端才可能发 HRR 要求换组）
+    # key_share: type2+len2+csharelen2+group2+klen2+publen = 10+publen
     # sig_algos: type2+len2+listlen2+5*2 = 16
-    let ext_total: I32 = 7 + 8 + 42 + 16 + sni_len
-    # legacy_ver(2)+random(32)+sid_len(1)+suites_len(2)+suites(6)+comp_len(1)+comp(1)+ext_len(2)
-    let body: I32 = 2 + 32 + 1 + 2 + T13_SUITES_LEN + 1 + 1 + 2 + ext_total
+    # cookie: type2+len2+cookielen2+cookie = 6+cookielen（只在 CH2 有）
+    let cookie_len: I32 = 0
+    when cookielen > 0:
+        cookie_len = 6 + cookielen
+    let ks_len: I32 = 10 + publen
+    # 双版本时 supported_versions 多列一个 0303（否则 1.2-only 服务端判“只支持 1.3”而拒）
+    let sv_len: I32 = 7
+    when suite12 != 0:
+        sv_len = 9
+    let ext_total: I32 = sv_len + 10 + ks_len + 16 + sni_len + cookie_len
+    # suite12 非 0 时再多报一个 TLS 1.2 套件（同连接协商用：1.2-only 服务端才有得选）
+    let sl: I32 = T13_SUITES_LEN
+    when suite12 != 0:
+        sl = sl + 2
+    # legacy_ver(2)+random(32)+sid_len(1)+suites_len(2)+suites+comp_len(1)+comp(1)+ext_len(2)
+    let body: I32 = 2 + 32 + 1 + 2 + sl + 1 + 1 + 2 + ext_total
     let total: I32 = 4 + body
     when outcap < total:
         return CR_ERR_SIZE
@@ -55,14 +76,18 @@ fn hub_tls13_build_ch(host: Ptr, hostlen: I32, rnd: Ptr, pub: Ptr, out: Ptr, out
     hs13_w16(out, 4, T13_CH_LEGACY_VER)
     ptr_memcpy(ptr_add(out, 6), rnd, 32 as U64)
     ptr_write_u8(ptr_add(out, 38), (0) as U8)                       # session_id len 0
-    hs13_w16(out, 39, T13_SUITES_LEN)
+    hs13_w16(out, 39, sl)
     hs13_w16(out, 41, TLS_CS_AES128GCM_SHA256)
     hs13_w16(out, 43, TLS_CS_AES256GCM_SHA384)
     hs13_w16(out, 45, TLS_CS_CHACHA20_POLY1305)
-    ptr_write_u8(ptr_add(out, 47), (1) as U8)                       # compression
-    ptr_write_u8(ptr_add(out, 48), (0) as U8)
-    hs13_w16(out, 49, ext_total)
-    let off: I32 = 51
+    let q: I32 = 47
+    when suite12 != 0:
+        hs13_w16(out, 47, suite12)
+        q = 49
+    ptr_write_u8(ptr_add(out, q), (1) as U8)                        # compression
+    ptr_write_u8(ptr_add(out, q + 1), (0) as U8)
+    hs13_w16(out, q + 2, ext_total)
+    let off: I32 = q + 4
     # --- SNI ---
     hs13_w16(out, off, TLS_EXT_SNI)
     hs13_w16(out, off + 2, 5 + hostlen)
@@ -73,24 +98,32 @@ fn hub_tls13_build_ch(host: Ptr, hostlen: I32, rnd: Ptr, pub: Ptr, out: Ptr, out
     off = off + sni_len
     # --- supported_versions ---
     hs13_w16(out, off, TLS_EXT_VERSION)
-    hs13_w16(out, off + 2, 3)
-    ptr_write_u8(ptr_add(out, off + 4), 2 as U8)
-    hs13_w16(out, off + 5, 0x0304)
-    off = off + 7
+    when suite12 != 0:
+        hs13_w16(out, off + 2, 5)
+        ptr_write_u8(ptr_add(out, off + 4), 4 as U8)
+        hs13_w16(out, off + 5, 0x0304)
+        hs13_w16(out, off + 7, 0x0303)
+        off = off + 9
+    else:
+        hs13_w16(out, off + 2, 3)
+        ptr_write_u8(ptr_add(out, off + 4), 2 as U8)
+        hs13_w16(out, off + 5, 0x0304)
+        off = off + 7
     # --- supported_groups ---
     hs13_w16(out, off, TLS_EXT_GROUPS)
-    hs13_w16(out, off + 2, 4)
-    hs13_w16(out, off + 4, 2)
+    hs13_w16(out, off + 2, 6)
+    hs13_w16(out, off + 4, 4)
     hs13_w16(out, off + 6, TLS_GROUP_X25519)
-    off = off + 8
+    hs13_w16(out, off + 8, 0x0017)
+    off = off + 10
     # --- key_share: client_shares vector ---
     hs13_w16(out, off, TLS_EXT_KEY_SHARE)
-    hs13_w16(out, off + 2, 38)                     # ext len = 2(vector len) + 36(entry)
-    hs13_w16(out, off + 4, 36)                     # client_shares 向量长度 = group2+klen2+32
-    hs13_w16(out, off + 6, TLS_GROUP_X25519)
-    hs13_w16(out, off + 8, T13_KLEN)
-    ptr_memcpy(ptr_add(out, off + 10), pub, 32 as U64)
-    off = off + 42
+    hs13_w16(out, off + 2, 2 + 4 + publen)         # ext len = 2(vector len) + entry
+    hs13_w16(out, off + 4, 4 + publen)             # client_shares 向量长度 = group2+klen2+publen
+    hs13_w16(out, off + 6, group)
+    hs13_w16(out, off + 8, publen)
+    ptr_memcpy(ptr_add(out, off + 10), pub, publen as U64)
+    off = off + ks_len
     # --- signature_algorithms ---
     hs13_w16(out, off, TLS_EXT_SIG_ALGOS)
     hs13_w16(out, off + 2, 12)
@@ -100,4 +133,12 @@ fn hub_tls13_build_ch(host: Ptr, hostlen: I32, rnd: Ptr, pub: Ptr, out: Ptr, out
     hs13_w16(out, off + 10, TLS_SIG_RSA_PSS_256)
     hs13_w16(out, off + 12, TLS_SIG_RSA_PSS_384)
     hs13_w16(out, off + 14, TLS_SIG_ECDSA_SHA256)
+    off = off + 16
+    # --- cookie（只在 CH2；HRR 给了就必须原样回） ---
+    when cookielen > 0:
+        hs13_w16(out, off, TLS_EXT_COOKIE)
+        hs13_w16(out, off + 2, 2 + cookielen)
+        hs13_w16(out, off + 4, cookielen)
+        ptr_memcpy(ptr_add(out, off + 6), cookie, cookielen as U64)
+        off = off + 6 + cookielen
     return total

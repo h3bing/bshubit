@@ -128,7 +128,7 @@ L4 是面向具体应用场景的高层 Hub 层，直接可用。所有领域结
 
 ### 密码学专项（2026-09-22 立项）钉死的最小子集
 
-TLS **1.2** + `TLS_RSA_WITH_AES_256_GCM_SHA384`（0x009D，实测公网端点接受）+ `P_SHA384` PRF + ALPN `http/1.1` + 服务端 X.509 链验证（信任库 `/etc/ssl/certs`）。**这条通道**：默认 TLS 1.2；`BS_TLS13=1` 强制 TLS 1.3、`BS_TLS13=auto` 先试 1.3 再按需回退（`network/hub_tls13_con.bs`，0x1301，证书收 RSA-PSS 与 ECDSA P-256，门禁 `tls13_con_gate`）。**仍不做**：会话恢复、客户端证书、重协商（遇即失败）、ECDHE/ECDSA、压缩。
+TLS **1.2** + `TLS_RSA_WITH_AES_256_GCM_SHA384`（0x009D，实测公网端点接受）+ `P_SHA384` PRF + ALPN `http/1.1` + 服务端 X.509 链验证（信任库 `/etc/ssl/certs`）。**这条通道**：默认 auto（先试 TLS 1.3，服务端选 1.2 就在同一连接上回落）；`BS_TLS13=0` 强制 1.2、`=1` 强制 1.3（`network/hub_tls13_con.bs`，0x1301，证书收 RSA-PSS 与 ECDSA P-256，门禁 `tls13_con_gate`）。**仍不做**：会话恢复、客户端证书、重协商（遇即失败）、ECDHE/ECDSA、压缩。
 
 新增原语落位与纪律：摘要与 AEAD 侧（SHA-256/384、HMAC、PRF、AES-256、GHASH/GCM）**已按此落位** —— 用 `HubSha2Ctx` / `HubHmacCtx` / `HubAesCtx` / `HubGcmCtx` 这类**定长上下文视图**，不往 `HubHashResult.alg` 里塞 id 冒充 4 字节摘要，且全程显式上下文、不留全局游标（GCM 的计数器也不带游标：第几组密钥流由已喂字节数现推，见 `hub_gcm.bs` 判断 3、4）。仍未做的：ASN.1/X.509 解析与链验证（`hub_rsa_verify` 已是它缺的那块拼图）、记录层与告警、CSPRNG（`tls_handshake.bs` 现在是 LCG；`hub_rsa_encrypt` 的 PS 也等它 —— 本层不自带 RNG，丢弃 0x00 重采的非零字节循环归调用方写）。类型 id 续 `core.bs` 的 8xx 段并补 `hub_is_*` 与名字表。剩余每一原语仍走**向量门禁先行**（官方向量、先红后绿），再与本机 `openssl s_server -tls1_2` 对拍，最后才公网冒烟。记录层真起来时 `hub_smtp.bs` 必须同批改接线（它现在拿 `hub_tls_send/recv` 当明文用），`net_pipe` 里 `"tls"` 还**不是一个已注册协议行**。
 

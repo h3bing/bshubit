@@ -50,7 +50,9 @@
 - 途中修掉 CH 构造器三处真错（此前金标是自洽的错字节）：key_share 向量长度 38→36、
   缺 supported_groups、supported_versions 的列表长度应是 1 字节（并连带版本偏移）、
   signature_algorithms 扩展长度 8→10。
-- 仍未接进 `hub_tls_con`（阶段 2），也未支持 HRR / 客户端证书 / 非 RSA 证书。
+- 仍未接进 `hub_tls_con`（阶段 2）；HRR（P-256）、ECDSA(P-256) 证书、以及**服务端请求
+  客户端证书时回空 Certificate** 都已落地（门禁 9 臂）。真正的**客户端证书认证**仍未做
+  —— 它需要 RSA 私钥运算与 PKCS#8 解析，是另一项工程。
 
 ### 阶段 1（原始计划）
 - 新模块 `L4-domain/network/hub_tls13_con.bs`，内部状态用定长缓冲 + magic（照
@@ -72,8 +74,17 @@
   ServerHello 阶段就不认 1.3（`hub_tls13_last_err() == T13C_ERR_SH`）才关闭重连走 1.2。
   证书链 / CV / Finished 失败一律不回退（否则真 1.3 失败会被洗成降级成功）。
   代价：回退多一次 TCP 连接；且 auto 档本质允许降级（1.2 仍验证书，丢的是前向保密）。
-- **未做**：默认值翻转（仍默认 1.2），以及「同一连接上 1.3/1.2 协商」的零重连方案
-  （要把预读 ServerHello 交给 1.2 状态机）。
+- **同连接协商已收（2026-12-11），默认已翻 auto**：
+  `hub_hs_resume`（1.2 从已发 CH + 已读 SH 恢复）、`t13c_flight` / `hub_tls13_adopt_from`
+  （1.3 同理）、`hub_tls_adopt_auto`（发双版本 CH → 精确读一条 SH → 按版本分派）。
+  `BS_TLS13` 未设 = auto；`0` 仍可强制 1.2、`1` 强制 1.3。
+  判据：整套 TLS 在 auto 下 **27/27**；全量回归 **307 PASS / 0 FAIL**。
+  ★历史：两连接回退的 auto 曾被 `tls_net_con`（`-naccept 1`）打回，那正是改同连接的理由。
+- **HRR 已收（2026-12-11）**：`hub_tls13_build_ch_ex`（任意 group / share 长度 / cookie
+  回显），`supported_groups` 现列 x25519 + P-256（不列 P-256 服务端无法 HRR，只能放弃），
+  `hub_tls13_parse_sh` 接受 P-256 的 65B share（大 share 落 `T13SH_PUB65`，旧 `T13SH_PUB`
+  原样保留），驱动侧：HRR 识别 → 取 group/cookie → `MessageHash` 重置 transcript →
+  P-256 keypair → CH2 → SH2 → P-256 ECDH。门禁第 8 臂用 `openssl s_server -groups P-256`。
   ★ECDSA(P-256) 已于 2026-12-11 补上（`hub_x509_pubkey_ec` + `hub_p256_ecdsa_verify` +
   CV 分派，门禁带 EC 证书服务端臂）。翻转默认前仍欠：客户端证书能力对齐、
   以及 auto 档「CV 阶段失败不回退」这一条对不支持算法的端点会是硬失败的设计决策。
