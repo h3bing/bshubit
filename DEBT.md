@@ -132,6 +132,8 @@
 - 消账: 按 `bash tests/l46_consumers.sh --report` 的输出逐类处置（接线 / 删除 /
   登记理由），每处置一批就把对应行从基线摘除并在本条更新剩余数；剩余归零时本条
   按 DEBT.md 的口径改为「已消」。
+- 2026-12-12 决定（用户）：零引用函数**暂不处理**，以后可能还要用。分诊表
+  `plans/dead_code_triage.md` 只作盘点，不作删除依据；基线维持现状。
 - 2026-12-10 复核：基线已重新同步到 **328 项**（摘除 14 条已不再零引用的旧登记；
   `gui_app_basis_clear` 改为由换树路径调用，单点清覆盖位；`gui_svg_paint_size`
   登记为对外便利包装并写明理由）。`bash tests/l46_consumers.sh` ⇒
@@ -473,14 +475,18 @@
 - 消账: 已完成：`bash tests/run.sh font_render` ⇒ PASS=1 FAIL=0；连带金标复核 `bash tests/run.sh font` / `av_sync` / `gui_`。
 - 历史读数（留档）：在 HEAD 的独立 worktree 里复跑同一案，读数与工作区相同 ⇒ 不是本地改动引入；几何注释推的 7/16、4/16、12/16 仍然成立，是 AA 覆盖率对不上。
 
-## D-25 agent 的 LLM 通道 `transport_https` 绕过 `hub_tls_con`，TLS 1.3 默认不覆盖它
+## D-25 agent 的 LLM 通道 `transport_https` 绕过 `hub_tls_con`，TLS 1.3 默认不覆盖它（已消 2026-12-12）
 
 - 登记: 2026-12-11
-- 严重度: P1
-- 现状: 未消。`L6-app/agent/llm/transport_https.bs` 自己 import `tls_handshake.bs` / `tls_record.bs` 并维护 `hub_hs_*` 会话（22 处调用），而 `hub_tls_con` 才是本会话升到 TLS 1.3 默认的那条统一通道。后果：`BS_TLS13` 的默认 auto 只覆盖 `net_pipe` 等 `hub_tls_con` 用户，**智能体的主 LLM 通道仍是 TLS 1.2**。
+- 严重度: P3
+- 现状: 已消（2026-12-12）：`transport_https` 在**显式** `BS_TLS13` 时改用 `hub_tls_adopt` / `hub_tls_send_all` / `hub_tls_read`；`BS_TLS13=1 bash tests/agent_https_roundtrip.sh` **16/16 路径全绿**（默认档同样全绿，`run.sh tls` 27/27、`agent` 24/24）。最后一格 s12 的真因是「流断开」被当成优雅收尾：读失败要按 1.2 的 EOF 同处置走 `llm_wire_read_break`，而 alert 才是普通 break。以下为历史记录：`L6-app/agent/llm/transport_https.bs` 自己 import `tls_handshake.bs` / `tls_record.bs` 并维护 `hub_hs_*` 会话（22 处调用），而 `hub_tls_con` 才是本会话升到 TLS 1.3 默认的那条统一通道。后果：`BS_TLS13` 的默认 auto 只覆盖 `net_pipe` 等 `hub_tls_con` 用户，**智能体的主 LLM 通道仍是 TLS 1.2**。
 - 消账: 把 `LlmHttpsConn` 的 hs/ring 迁到 `hub_tls_adopt` / `hub_tls_send_all` / `hub_tls_read`（或给 `transport_https` 加同形状的版本分派），然后 `bash tests/agent_https_roundtrip.sh` 默认档全绿、且 `BS_TLS13=1 bash tests/agent_https_roundtrip.sh` 也全绿；失败分档从 `hub_hs_why` 映射到 `hub_tls_err` / `hub_tls13_last_err`，不许丢掉「超时/断开」与「记录层坏了」的区分。
 - 2026-12-11 首次尝试（已撤回）：加 `t13` 分支后默认档仍绿，但 `BS_TLS13=1` 跑同一门禁时 s1–s4 等大面积 `-162`（握手失败，证书链/验签未过）。没有当场定位，按「不带半成品安全路径」撤回。★2026-12-11 同日查到根因：ClientHello 报了 1301/1302/1303 而客户端只会 1301，Python 的 TLS 栈按自己的偏好选了 1302 ⇒ 当场拒。现在 CH 只报 1301（tls13_clienthello），用 Python ssl 写的同形 mock 已能互通（`pos ok n=21`）。重开迁移时先跑 `BS_TLS13=1 bash tests/agent_https_roundtrip.sh`。
   ★同日第二次尝试（迁移后、mock 放开 1.3）：16 条里 12 条一致，剩 4 条差异要逐条调 ——
   `s8` 大响应正文不符（`got_equals=0`，读环跨记录丢字节的嫌疑）、`s4` 链失败的原因文本没带上
   （1.2 有 `chain_said=1`，1.3 只有通用握手错误）、`s12` 错误分档 `-53 vs -54`、
   `s14` 握手截断的 `hs_break` 标志没置。迁移已再次撤回，默认路径全绿。
+  ★2026-12-12 第三次尝试（有进展）：修掉 `hub_tls13_send_all` 的分片上限（16384→16383，
+  记录明文还要放 1 字节 inner type）后 **15/16 一致**；s4/s14 靠失败原因分档补齐；
+  只剩 `s12`：`err=-54 headless=0 record_blamed=0` vs 期望 `-53 headless=1`，
+  且该 -54 **不带「记录层」字样** ⇒ 不是读环那条分支，需从 llm_wire/发送侧再查。

@@ -29,7 +29,7 @@ mint good "127.0.0.1" "IP:127.0.0.1,DNS:localhost"
 mint other "127.0.0.1" "IP:127.0.0.1,DNS:localhost"
 
 cat > "$MOCK" <<'PY'
-import json, socket, struct, sys, ssl, threading, time
+import json, os, socket, struct, sys, ssl, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 CALL = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
@@ -215,6 +215,8 @@ ctx.load_cert_chain(sys.argv[2], sys.argv[3])
 ctx.set_ciphers("AES256-GCM-SHA384")
 ctx.minimum_version = ssl.TLSVersion.TLSv1_2
 ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+if os.environ.get('BS_TLS13') not in (None, '', '0'):
+    ctx.maximum_version = ssl.TLSVersion.MAXIMUM_SUPPORTED
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
 srv.serve_forever()
 PY

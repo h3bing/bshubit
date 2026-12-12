@@ -46,6 +46,7 @@ import "L4-domain/crypto/hub_crerr.bs"
 import "L4-domain/crypto/hub_trust.bs"
 import "L4-domain/crypto/tls_record.bs"
 import "L4-domain/crypto/tls_handshake.bs"
+import "L4-domain/network/hub_tls_con.bs"
 import "L6-app/agent/tool_ctx.bs"
 import "L6-app/agent/llm/llm_transport.bs"
 import "L6-app/agent/llm/llm_wire.bs"
@@ -75,8 +76,9 @@ view LlmHttpsConn:
     hs:    Ptr @ 32
     trust: Ptr @ 40
     ring:  Ptr @ 48
+    t13:   Ptr @ 56        # 非 0 = 这条连接走 hub_tls_con（显式 BS_TLS13 时）
 
-const LLM_HTTPS_CONN_SIZE = 56
+const LLM_HTTPS_CONN_SIZE = 64
 
 # ----------------------------------------------------------------
 # 一、信任库：进程级单例，首次 open 时装一次，之后只读
@@ -252,7 +254,7 @@ fn llm_https_open(ep: Ptr) -> Ptr:
         hub_sys_close(fd)
         G_OPEN_ERR = LLM_ERR_ROW
         return 0 as Ptr
-    *(conn as *LlmHttpsConn) = LlmHttpsConn { fd: fd, port: e.port, host: tool_heap_dup_text(e.host), path: tool_heap_dup_text(e.path), auth: tool_heap_dup_text(e.auth), hs: h, trust: G_TRUST, ring: ring }
+    *(conn as *LlmHttpsConn) = LlmHttpsConn { fd: fd, port: e.port, host: tool_heap_dup_text(e.host), path: tool_heap_dup_text(e.path), auth: tool_heap_dup_text(e.auth), hs: h, trust: G_TRUST, ring: ring, t13: 0 as Ptr }
     return conn
 
 # open 阶段的最近判决：0 = 成了。只在同一条调用线上有效（open 一进门就清零）。
@@ -263,11 +265,15 @@ fn llm_https_close(conn: Ptr) -> I32:
     when conn == 0:
         return LLM_ERR_ROW
     let c: LlmHttpsConn = *(conn as *LlmHttpsConn)
+    when c.t13 != 0:
+        hub_tls_close(c.t13)
+        c.fd = -1
     when c.fd >= 0:
         hub_shutdown(c.fd, 2)
         hub_sys_close(c.fd)
-    hub_hs_free(c.hs)
-    hub_rec_free(c.ring)
+    when c.t13 == 0:
+        hub_hs_free(c.hs)
+        hub_rec_free(c.ring)
     tool_heap_free(c.host)
     tool_heap_free(c.path)
     tool_heap_free(c.auth)
@@ -295,7 +301,9 @@ fn llm_https_rec_fail(raw: HubSlice, n: I32, out: Ptr, why: Ptr) -> I32:
 # 「谁在往线上写字」的判断，不属于记录原语；而对 HTTP 来说这几条记录是同一条字节流，
 # 对面看不见边界。这一处与 http 行那个允许短写的分段发送是同一个职责的两型：
 # 一型防内核缓冲区，一型防记录上限。序号由 seal 每条往前推，这里不管、也不许再留一份。
-fn llm_https_send_all(hs: Ptr, fd: I32, data: Ptr, n: I32) -> I32:
+fn llm_https_send_all(hs: Ptr, fd: I32, t13: Ptr, data: Ptr, n: I32) -> I32:
+    when t13 != 0:
+        return hub_tls_send_all(t13, data, n)
     let off: I32 = 0
     loop:
         when off >= n:
@@ -308,6 +316,12 @@ fn llm_https_send_all(hs: Ptr, fd: I32, data: Ptr, n: I32) -> I32:
         off = off + piece
     return off
 
+fn llm_tls13_on() -> I32:
+    let e: Ptr = hub_getenv("BS_TLS13" as Ptr)
+    when e == 0 || hub_strlen(e) == 0 || ptr_read_u8(e) == 48:
+        return 0
+    return hub_tls13_mode()
+
 fn llm_https_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
     when conn == 0 || req == 0 || out == 0:
         return LLM_ERR_ROW
@@ -315,7 +329,21 @@ fn llm_https_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
     when c.fd < 0 || c.hs == 0 || c.ring == 0:
         return LLM_ERR_OPEN
     *(out as *Ptr) = 0 as Ptr
-    when hub_hs_state(c.hs) != HS_ST_DONE:
+    when c.t13 == 0 && llm_tls13_on() != 0:
+        let tc: Ptr = hub_tls_adopt(c.fd, c.host, c.port as U16, LLM_HTTPS_TIMEOUT_MS, c.trust)
+        when tc == 0:
+            let te: I32 = hub_tls13_last_err()
+            let why: Ptr = "TLS 握手失败" as Ptr
+            when te == T13C_ERR_CHAIN:
+                why = "TLS 握手中证书链不受信：信任锚里没有能止住的签发者" as Ptr
+            when te == T13C_ERR_IO:
+                why = "TLS 握手没走完：对面在握手阶段断开或超时" as Ptr
+            when te == T13C_ERR_REC:
+                why = "TLS 握手没走完：记录层读不到完整记录" as Ptr
+            return llm_wire_fail(LLM_HTTPS_ERR_HANDSHAKE, out, hub_format("%s（err=%d）" as Ptr, why, hub_tls_err()) as Ptr)
+        c.t13 = tc
+        *(conn as *LlmHttpsConn) = c
+    when c.t13 == 0 && hub_hs_state(c.hs) != HS_ST_DONE:
         let rc0: I32 = hub_hs_begin(c.hs, c.trust, ptr_time_now(), c.host, hub_strlen(c.host))
         when rc0 != 0:
             return llm_wire_fail(LLM_HTTPS_ERR_HANDSHAKE, out, llm_https_hs_diag(c.hs))
@@ -327,7 +355,7 @@ fn llm_https_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
     when wire == 0:
         return llm_wire_fail(LLM_ERR_EXCHANGE, out, "请求组装失败（报文头拼不出或缓冲不足）" as Ptr)
     let wlen: I32 = hub_bytes(wire)
-    let wrote: I32 = llm_https_send_all(c.hs, c.fd, wire, wlen)
+    let wrote: I32 = llm_https_send_all(c.hs, c.fd, c.t13, wire, wlen)
     tool_heap_free(wire)
     # 这句话只说**我们数得到的事**：送出多少、还差多少。以前它写的是「连接在发送阶段断开
     # （密封记录未写完整条）」，而那一体在请求超过一条记录时**一个字节都没上过线** ——
@@ -354,8 +382,23 @@ fn llm_https_read_reply(conn: Ptr, out: Ptr) -> I32:
             rc = llm_wire_fail(LLM_ERR_EXCHANGE, out, "上游响应超出本机累加器预算，已放弃" as Ptr)
             break
         let rtype: I32 = 0
-        let n: I32 = hub_hs_read(c.hs, c.ring, c.fd, slot, plain, LLM_HTTPS_PLAIN_MAX)
-        rtype = ptr_read_i32(slot)
+        let n: I32 = 0
+        when c.t13 != 0:
+            n = hub_tls_read(c.t13, plain, LLM_HTTPS_PLAIN_MAX)
+            rtype = TLS_CT_APPDATA
+            when n == CR_ERR_END:
+                when hub_tls13_last_err() == T13C_ERR_IO:
+                    rc = llm_wire_read_break(r, out)
+                break
+            when n < 0:
+                when hub_tls13_last_err() == T13C_ERR_REC:
+                    rc = llm_https_rec_fail(raw, n, out, hub_format("TLS 1.3 记录层失败（err=%d）" as Ptr, hub_tls_err()) as Ptr)
+                else:
+                    rc = llm_wire_read_break(r, out)
+                break
+        else:
+            n = hub_hs_read(c.hs, c.ring, c.fd, slot, plain, LLM_HTTPS_PLAIN_MAX)
+            rtype = ptr_read_i32(slot)
         when n == CR_ERR_END:
             break                                     # 收尾（close_notify 或断开）：够不够由 llm_wire 判
         when n < 0:
