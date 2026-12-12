@@ -77,7 +77,7 @@ INJECTIONS = [
      "            let dn: I32 = apng_u16be(cdata, 22)\n"
      "            let dd: I32 = apng_u16be(cdata, 20)",
      ['vp_2f_4x3.dly', 'vp_3f_2x2_plays2.dly', 'vp_1f_2x2.dly',
-      'vp_3f_8x8_rgba.dly', 'vp_2f_3x2_gray.dly', 'vp_2f_2x2_denden0.dly',
+      'vp_3f_8x8_rgba.dly', 'vp_2f_3x2_gray.dly', 'vp_2f_2x2_denden0.dly', 'vp_2f_4x3_pal.dly',
       'vp_2f_2x2_round.dly', 'vp_2f_5x4_pil.dly',
       'apng.rej.vp_rej_delayover',
       'vp_2f_4x3.rt.dly', 'vp_3f_2x2_plays2.rt.dly', 'vp_1f_2x2.rt.dly',
@@ -149,7 +149,7 @@ INJECTIONS = [
      "    v.loop_count = (apng_get(meta, APNG_M_PLAYS) + 1) as U32",
      ['vp_2f_4x3.loop', 'vp_3f_2x2_plays2.loop', 'vp_1f_2x2.loop',
       'vp_3f_8x8_rgba.loop', 'vp_2f_3x2_gray.loop', 'vp_2f_2x2_denden0.loop',
-      'vp_2f_2x2_round.loop', 'vp_2f_5x4_pil.loop', 'apng.enc.undecl.loop',
+      'vp_2f_2x2_round.loop', 'vp_2f_5x4_pil.loop', 'vp_2f_4x3_pal.loop', 'apng.enc.undecl.loop',
       'vp_2f_4x3.rt.loop', 'vp_3f_2x2_plays2.rt.loop', 'vp_1f_2x2.rt.loop',
       'vp_3f_8x8_rgba.rt.loop', 'vp_2f_3x2_gray.rt.loop',
       'vp_2f_5x4_pil.rt.loop', 'vp_2f_2x2_gray16.loop', 'vp_2f_4x3_rgb16.loop',
@@ -160,10 +160,10 @@ INJECTIONS = [
     #     8-bit 与 16-bit 各一条分支 —— 基线刷新后这条一度**未命中**，
     #     这正是 inject_base_sync 要防的「源码改了而注入没人管」。）
     ('emit_row_marker',
-     "            hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1) + 1),\n"
-     "                   (cw * bpp) as U64)",
-     "            hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1)),\n"
-     "                   (cw * bpp) as U64)",
+     "                hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1) + 1),\n"
+     "                       (cw * bpp) as U64)",
+     "                hub_memcpy(hub_ptr_add(base, y * (cw * bpp)), hub_ptr_add(raw, y * (cw * bpp + 1)),\n"
+     "                       (cw * bpp) as U64)",
      ['vp_2f_4x3.px', 'vp_3f_2x2_plays2.px', 'vp_1f_2x2.px',
       'vp_3f_8x8_rgba.px', 'vp_2f_3x2_gray.px', 'vp_2f_2x2_denden0.px',
       'vp_2f_2x2_round.px', 'vp_2f_5x4_pil.px',

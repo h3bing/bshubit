@@ -472,3 +472,15 @@
 - 现状: 已消（2026-12-10）。根因是**二次抗锯齿**：`G_GFX_AA` 自 2026-12-10 起默认 1，而字体光栅化本来就以 aa× 超采样分辨率画掩膜、再 box 降采样，掩膜必须是**二值覆盖**（`hub_font_render.bs` 头注原话）。修法：`hub_font_render_bake` 在 `gfx_fill_path` 前后 `gfx_set_aa(0)` / 恢复旧值。实测 `bash tests/run.sh font_render` ⇒ **PASS=1 FAIL=0**（修前 `P=49 F=3`，三格 67/40/223 vs 期望 112/64/191）；同一修复让 `font_bake` / `av_sync` / `gui_render_headless` / `gui_render_theme` 回到单次 AA，四份金标按 `bin/bscc --run --quiet` 实测重 bless，`bash tests/run.sh font` **9/9**、`av_sync` **1/1**、`gui_` **18/18**。
 - 消账: 已完成：`bash tests/run.sh font_render` ⇒ PASS=1 FAIL=0；连带金标复核 `bash tests/run.sh font` / `av_sync` / `gui_`。
 - 历史读数（留档）：在 HEAD 的独立 worktree 里复跑同一案，读数与工作区相同 ⇒ 不是本地改动引入；几何注释推的 7/16、4/16、12/16 仍然成立，是 AA 覆盖率对不上。
+
+## D-25 agent 的 LLM 通道 `transport_https` 绕过 `hub_tls_con`，TLS 1.3 默认不覆盖它
+
+- 登记: 2026-12-11
+- 严重度: P1
+- 现状: 未消。`L6-app/agent/llm/transport_https.bs` 自己 import `tls_handshake.bs` / `tls_record.bs` 并维护 `hub_hs_*` 会话（22 处调用），而 `hub_tls_con` 才是本会话升到 TLS 1.3 默认的那条统一通道。后果：`BS_TLS13` 的默认 auto 只覆盖 `net_pipe` 等 `hub_tls_con` 用户，**智能体的主 LLM 通道仍是 TLS 1.2**。
+- 消账: 把 `LlmHttpsConn` 的 hs/ring 迁到 `hub_tls_adopt` / `hub_tls_send_all` / `hub_tls_read`（或给 `transport_https` 加同形状的版本分派），然后 `bash tests/agent_https_roundtrip.sh` 默认档全绿、且 `BS_TLS13=1 bash tests/agent_https_roundtrip.sh` 也全绿；失败分档从 `hub_hs_why` 映射到 `hub_tls_err` / `hub_tls13_last_err`，不许丢掉「超时/断开」与「记录层坏了」的区分。
+- 2026-12-11 首次尝试（已撤回）：加 `t13` 分支后默认档仍绿，但 `BS_TLS13=1` 跑同一门禁时 s1–s4 等大面积 `-162`（握手失败，证书链/验签未过）。没有当场定位，按「不带半成品安全路径」撤回。★2026-12-11 同日查到根因：ClientHello 报了 1301/1302/1303 而客户端只会 1301，Python 的 TLS 栈按自己的偏好选了 1302 ⇒ 当场拒。现在 CH 只报 1301（tls13_clienthello），用 Python ssl 写的同形 mock 已能互通（`pos ok n=21`）。重开迁移时先跑 `BS_TLS13=1 bash tests/agent_https_roundtrip.sh`。
+  ★同日第二次尝试（迁移后、mock 放开 1.3）：16 条里 12 条一致，剩 4 条差异要逐条调 ——
+  `s8` 大响应正文不符（`got_equals=0`，读环跨记录丢字节的嫌疑）、`s4` 链失败的原因文本没带上
+  （1.2 有 `chain_said=1`，1.3 只有通用握手错误）、`s12` 错误分档 `-53 vs -54`、
+  `s14` 握手截断的 `hs_break` 标志没置。迁移已再次撤回，默认路径全绿。

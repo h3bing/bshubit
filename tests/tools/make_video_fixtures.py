@@ -337,7 +337,7 @@ def png_chunk(tag, body):
 
 def apng_build(w, h, frames, colortype=2, bitdepth=8, num_plays=0, interlace=0,
                bad_seq=False, bad_count=False, no_actl=False, fclvl=6, den_zero=None,
-               bad_fctl_seq=False):
+               bad_fctl_seq=False, plte=None, trns=None):
     """frames = [(像素字节, delay_num, delay_den, dispose, blend, x, y, fw, fh)]
     首帧 fcTL+IDAT、后续 fcTL+fdAT —— 规范里「基图即第一帧」的唯一形态。
 
@@ -351,6 +351,10 @@ def apng_build(w, h, frames, colortype=2, bitdepth=8, num_plays=0, interlace=0,
     if not no_actl:
         out += png_chunk(b'acTL', struct.pack('>II', len(frames) + (1 if bad_count else 0),
                                                num_plays))
+    if plte is not None:
+        out += png_chunk(b'PLTE', b''.join(bytes(c) for c in plte))
+    if trns is not None:
+        out += png_chunk(b'tRNS', bytes(trns))
 
     def fctl_for(i):
         nonlocal seq
@@ -407,10 +411,29 @@ def png_parse(data):
     return ihdr, actl, fctls, order
 
 
-def apng_fix(name, w, h, specs, mode='rgb', num_plays=0, bitdepth=8, **kw):
-    ch = {'gray': 1, 'rgb': 3, 'rgba': 4}[mode]
-    ct = {'gray': 0, 'rgb': 2, 'rgba': 6}[mode]
-    if bitdepth == 16:
+def pal_rgba(idx, w, h, pal, trns):
+    """与 rgba_of 同形：每像素一个 (r,g,b,a) 元组。"""
+    out = []
+    for v in idx:
+        r, g, b = pal[v]
+        a = trns[v] if (trns is not None and v < len(trns)) else 255
+        out.append((r, g, b, a))
+    return out
+
+
+def apng_fix(name, w, h, specs, mode='rgb', num_plays=0, bitdepth=8, pal=None, trns=None, **kw):
+    if mode == 'pal':
+        ch = 1                                  # 原始行宽 = 索引 1B
+        ct = 3
+        ir_ch = 4                               # IR 面按 RGBA 出
+        bufs = [bytes(idx_small(w, h, i, len(pal))) for i in range(len(specs))]
+    else:
+        ch = {'gray': 1, 'rgb': 3, 'rgba': 4}[mode]
+        ct = {'gray': 0, 'rgb': 2, 'rgba': 6}[mode]
+        ir_ch = ch
+    if mode == 'pal':
+        pass
+    elif bitdepth == 16:
         # 位深 16：样本是 2 字节**大端**；值 = hi*256 + lo，lo 由 (x,y,f) 钉死，
         # 使「高字节」与「低字节」都被构造表与 Pillow（只给高字节）共同钉住。
         bufs = [rgb16_bytes(w, h, i, mode) for i in range(len(specs))]
@@ -419,11 +442,12 @@ def apng_fix(name, w, h, specs, mode='rgb', num_plays=0, bitdepth=8, **kw):
     frames = [(bufs[i], s[0], s[1], s[2], s[3], 0, 0, w, h) for i, s in enumerate(specs)]
     FIX.append({'name': name, 'kind': 'png', 'bitdepth': bitdepth,
                 'data': apng_build(w, h, frames, colortype=ct, num_plays=num_plays,
-                                   bitdepth=bitdepth, **kw),
-                'exp': {'w': w, 'h': h, 'ch': ch, 'loop': num_plays, 'bitdepth': bitdepth,
+                                   bitdepth=bitdepth, plte=pal, trns=trns, **kw),
+                'exp': {'w': w, 'h': h, 'ch': ir_ch, 'loop': num_plays, 'bitdepth': bitdepth,
                         'frames': [{'delay_us': us_round(s[0], s[1]),
-                                    'px': (rgba16_of(bufs[i], w, h, ch) if bitdepth == 16
-                                           else rgba_of(bufs[i], w, h, ch))}
+                                    'px': (pal_rgba(bufs[i], w, h, pal, trns) if mode == 'pal'
+                                           else (rgba16_of(bufs[i], w, h, ch) if bitdepth == 16
+                                                 else rgba_of(bufs[i], w, h, ch)))}
                                    for i, s in enumerate(specs)]},
                 'raw': {'specs': specs, 'num_plays': num_plays}})
 
@@ -447,6 +471,7 @@ apng_fix('vp_3f_2x2_plays2', 2, 2, [(1, 1000, 0, 0), (1, 100, 1, 0), (2, 100, 0,
          mode='rgba', num_plays=2)
 apng_fix('vp_1f_2x2', 2, 2, [(1, 10, 0, 0)])
 apng_fix('vp_3f_8x8_rgba', 8, 8, [(1, 30, 0, 0), (1, 30, 1, 0), (1, 30, 0, 0)], mode='rgba')
+apng_fix('vp_2f_4x3_pal', 4, 3, [(1, 100, 0, 0), (3, 70, 1, 0)], mode='pal', pal=pal4(), trns=bytes([0, 85, 170, 255]))
 apng_fix('vp_2f_3x2_gray', 3, 2, [(1, 50, 0, 0), (1, 50, 1, 0)], mode='gray')
 # delay_den=0 ⇒ 规范按 100 处理，金标存的就是 10000 µs
 apng_fix('vp_2f_2x2_denden0', 2, 2, [(1, 100, 0, 0), (1, 0, 0, 0)], den_zero=1)
@@ -635,7 +660,9 @@ def check_png(f):
     w, h = exp['w'], exp['h']
     ihdr, actl, fctls, order = png_parse(data)
     assert (ihdr['w'], ihdr['h']) == (w, h), (name, '裸解析画布')
-    assert ihdr['colortype'] == {1: 0, 3: 2, 4: 6}[exp['ch']], (name, 'colortype', ihdr)
+    # ch=4 有两个合法来源：RGBA(6) 与调色板(3，解码后展开成 RGBA)
+    assert ihdr['colortype'] == {1: 0, 3: 2, 4: 6}[exp['ch']] or \
+        (exp['ch'] == 4 and ihdr['colortype'] == 3), (name, 'colortype', ihdr)
     assert ihdr['bitdepth'] == exp.get('bitdepth', 8), (name, '接受集里的位深', ihdr)
     bd = exp.get('bitdepth', 8)
     if bd == 16:
@@ -645,7 +672,9 @@ def check_png(f):
     assert actl and actl['num_frames'] == len(fctls) == len(exp['frames']), \
         (name, 'acTL/fcTL 数不符', actl, len(fctls))
     assert actl['num_plays'] == exp['loop'], (name, 'num_plays', actl)
-    assert order[1] == 'acTL' and order[2] == 'fcTL', (name, '块序', order)
+    # acTL 之后、首个 fcTL 之前允许 PLTE/tRNS（调色板动画）
+    rest = [x for x in order[2:] if x not in ('PLTE', 'tRNS')]
+    assert order[1] == 'acTL' and rest[0] == 'fcTL', (name, '块序', order)
     seq = 0
     for i, fc in enumerate(fctls):
         e = exp['frames'][i]

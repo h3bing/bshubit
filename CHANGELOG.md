@@ -57,12 +57,16 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 - **PNG / APNG 写侧接真压缩**：`png_encode` 与 `apng_encode` 改走 `png_zlib_best`
   （`hub_zlib_encode` 三档取最小，失败退回直存）。同一张渲染样例 **16516 → 2198 字节
   （-86.7%）**，Pillow 外部裁判照常读回；APNG 夹具同步重落（T-IMG-PNGZLIB 收口）
+- **APNG 调色板动画**（色型 3 + tRNS）：PLTE/tRNS 由块流捕获，索引展开成 RGBA 面；
+  夹具 `vp_2f_4x3_pal` 由 Pillow 写出、像素真值由构造表给出并经 Pillow 读回复核
 - **AES-128**：`hub_aes` 的轮密钥编排参数化为通用 Nk/Nr，新增 `hub_aes128_new`；
   FIPS 197 附录 B/C.1 与全零向量经 openssl 复核。`hub_gcm` 增加 128 位入口
 - **TLS 1.3 客户端**：`L4-domain/network/hub_tls13_con.bs`（`0x1301`，
-  RSA-PSS 与 ECDSA P-256 证书、多张证书的链、应用数据收发）；
-  `hub_tls_con` 支持 `BS_TLS13=1`（强制）与 `auto`（仅 ServerHello 阶段失败时重连回退）。
-  与 `openssl s_server -tls1_3` 端到端互通，新门禁 `tests/tls13_con_gate.sh` 7 臂
+  RSA-PSS 与 ECDSA P-256 证书、多张证书的链、HelloRetryRequest 的 P-256 重试、
+  服务端请求客户端证书时回空 Certificate、应用数据收发）；
+  `hub_tls_con` 默认 `BS_TLS13=auto`（同连接协商：发双版本 CH，服务端选 1.2 就交给
+  1.2 状态机，不重连），`BS_TLS13=0/1` 可强制版本。
+  与 `openssl s_server -tls1_3` / `-tls1_2` 端到端互通，新门禁 `tests/tls13_con_gate.sh` 9 臂
 - **ECDSA P-256**：`hub_p256_ecdsa_verify` + `hub_x509_pubkey_ec`
 - **HEAPGUARD 确定性档**：`BS_HEAPGUARD_GUARD=1` 时 Tier-2 每块带 guard page，
   越界写当场 SIGSEGV（门禁新增 D 档）
