@@ -2,7 +2,7 @@
 # @title: ODF 文档格式族（odt / ods / odp）
 # @layer: codec/document
 # @category: codec
-# @description: OpenDocument 三件套容器（mimetype + META-INF/manifest.xml + content.xml）经 ZIP 读条目后收敛到统一 IR：odt 落 DOC 块（text:h 带 outline-level、text:p 段落），ods 落与 xlsx 同形的 MAP{columns, rows}，odp 每页段落落 DOC 块、页间以 DOC_BLOCK_HR 标记；编码侧产最小合法 package（stored ZIP 条目）
+# @description: OpenDocument 三件套容器（mimetype + META-INF/manifest.xml + content.xml）经 ZIP 读条目后收敛到统一 IR：odt 落 DOC 块（text:h 带 outline-level、text:p 段落、text:span 行内样式按自动样式表解析成富块、draw:rect/ellipse/circle/line/polygon/path 落 DOC_BLOCK_FIGURE），ods 落与 xlsx 同形的 MAP{columns, rows}，odp 每页段落与图形落 DOC 块、页间以 DOC_BLOCK_HR 标记；编码侧产最小合法 package（stored ZIP 条目）
 # @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs, L4-domain/compression/hub_zip.bs, L4-domain/codec/document/ooxml_util.bs
 # @ai_keywords: hub, odt, ods, odp, odf, opendocument, zip, 文档, 编解码, ir
 # @usage: odt_decode(zip,n) 返回 HubIrModel；odt_encode(model) 返回 ZIP 字节
@@ -14,6 +14,7 @@ import "L1-base/hub_text.bs"
 import "L2-structure/hub_ir.bs"
 import "L2-structure/hub_slice.bs"
 import "L4-domain/document/hub_document.bs"
+import "L4-domain/document/doc_vector.bs"
 import "L4-domain/compression/hub_zip.bs"
 import "L4-domain/codec/document/ooxml_util.bs"
 import "L4-domain/codec/codec_registry.bs"
@@ -23,11 +24,13 @@ const ODF_MT_ODT: Ptr = "application/vnd.oasis.opendocument.text" as Ptr
 const ODF_MT_ODS: Ptr = "application/vnd.oasis.opendocument.spreadsheet" as Ptr
 const ODF_MT_ODP: Ptr = "application/vnd.oasis.opendocument.presentation" as Ptr
 
-const ODT_HEAD: Ptr = "<?xml version='1.0' encoding='UTF-8'?><office:document-content xmlns:office='urn:oasis:names:tc:opendocument:xmlns:office:1.0' xmlns:text='urn:oasis:names:tc:opendocument:xmlns:text:1.0' office:version='1.2'><office:body><office:text>" as Ptr
+const ODT_HEAD: Ptr = "<?xml version='1.0' encoding='UTF-8'?><office:document-content xmlns:office='urn:oasis:names:tc:opendocument:xmlns:office:1.0' xmlns:text='urn:oasis:names:tc:opendocument:xmlns:text:1.0' xmlns:style='urn:oasis:names:tc:opendocument:xmlns:style:1.0' xmlns:fo='urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0' xmlns:xlink='http://www.w3.org/1999/xlink' office:version='1.2'><office:automatic-styles>" as Ptr
+const ODT_HEAD_BODY: Ptr = "</office:automatic-styles><office:body><office:text>" as Ptr
 const ODT_TAIL: Ptr = "</office:text></office:body></office:document-content>" as Ptr
 const ODS_HEAD: Ptr = "<?xml version='1.0' encoding='UTF-8'?><office:document-content xmlns:office='urn:oasis:names:tc:opendocument:xmlns:office:1.0' xmlns:text='urn:oasis:names:tc:opendocument:xmlns:text:1.0' xmlns:table='urn:oasis:names:tc:opendocument:xmlns:table:1.0' office:version='1.2'><office:body><office:spreadsheet><table:table table:name='Sheet1'>" as Ptr
 const ODS_TAIL: Ptr = "</table:table></office:spreadsheet></office:body></office:document-content>" as Ptr
-const ODP_HEAD: Ptr = "<?xml version='1.0' encoding='UTF-8'?><office:document-content xmlns:office='urn:oasis:names:tc:opendocument:xmlns:office:1.0' xmlns:text='urn:oasis:names:tc:opendocument:xmlns:text:1.0' xmlns:draw='urn:oasis:names:tc:opendocument:xmlns:drawing:1.0' xmlns:presentation='urn:oasis:names:tc:opendocument:xmlns:presentation:1.0' office:version='1.2'><office:body><office:presentation>" as Ptr
+const ODP_HEAD: Ptr = "<?xml version='1.0' encoding='UTF-8'?><office:document-content xmlns:office='urn:oasis:names:tc:opendocument:xmlns:office:1.0' xmlns:text='urn:oasis:names:tc:opendocument:xmlns:text:1.0' xmlns:draw='urn:oasis:names:tc:opendocument:xmlns:drawing:1.0' xmlns:presentation='urn:oasis:names:tc:opendocument:xmlns:presentation:1.0' xmlns:style='urn:oasis:names:tc:opendocument:xmlns:style:1.0' xmlns:fo='urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0' office:version='1.2'><office:automatic-styles>" as Ptr
+const ODP_HEAD_BODY: Ptr = "</office:automatic-styles><office:body><office:presentation>" as Ptr
 const ODP_TAIL: Ptr = "</office:presentation></office:body></office:document-content>" as Ptr
 
 # ----------------------------------------------------------------
@@ -237,6 +240,597 @@ fn od_pack(mt: Ptr, docstr: Ptr, doclen: I32) -> HubSlice:
     return pkg
 
 # ----------------------------------------------------------------
+# 二之二、ODF draw:* 矢量形状 → DOC_BLOCK_FIGURE
+# 支持 draw:rect / ellipse / circle / line / polygon / path。
+# 长度为 ODF 长度（可带 cm/mm/in/pt/pc/px 单位，无单位按 pt）。
+# 坐标先换算成点，组变换只用于 svg:path 的 viewBox 缩放。
+# ----------------------------------------------------------------
+
+# 带边界判定的标签查找（`<draw:rect` 不命中 `<draw:rectangle`）
+fn od_find_tag(s: Ptr, from: I32, to: I32, tag: Ptr) -> I32:
+    let tl: I32 = hub_strlen(tag)
+    let t: I32 = ox_find(s, to, from, tag)
+    loop:
+        when t < 0:
+            return -1
+        when t + tl >= to:
+            return -1
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, t + tl))
+        when c == 62 || c == 32 || c == 47:
+            return t
+        t = ox_find(s, to, t + 1, tag)
+    return -1
+
+fn od_match_end(s: Ptr, from: I32, to: I32, open: Ptr, close: Ptr) -> I32:
+    let depth: I32 = 0
+    let i: I32 = from
+    loop:
+        let op: I32 = od_find_tag(s, i, to, open)
+        let cl: I32 = ox_find(s, to, i, close)
+        when cl < 0:
+            return -1
+        when op >= 0 && op < cl:
+            depth = depth + 1
+            i = op + hub_strlen(open)
+            continue
+        depth = depth - 1
+        when depth <= 0:
+            return cl
+        i = cl + hub_strlen(close)
+    return -1
+
+# ODF 长度单位 → 点
+fn od_unit_mul(u: Ptr) -> F64:
+    when u == 0 as Ptr:
+        return 1.0
+    when hub_str_eq(u, "cm" as Ptr):
+        return 28.3464567
+    when hub_str_eq(u, "mm" as Ptr):
+        return 2.83464567
+    when hub_str_eq(u, "in" as Ptr):
+        return 72.0
+    when hub_str_eq(u, "pt" as Ptr):
+        return 1.0
+    when hub_str_eq(u, "pc" as Ptr):
+        return 12.0
+    when hub_str_eq(u, "px" as Ptr):
+        return 0.75
+    when hub_str_eq(u, "em" as Ptr):
+        return 12.0
+    return 1.0
+
+# 长度串 → 点（数字前缀 + 单位；无单位按 pt）
+fn od_len(s: Ptr) -> F64:
+    when s == 0 as Ptr:
+        return 0.0
+    let n: I32 = hub_strlen(s)
+    let v: F64 = 0.0
+    let i: I32 = 0
+    let neg: I32 = 0
+    when n > 0 && hub_ptr_read_u8(s) as I32 == 45:
+        neg = 1
+        i = 1
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c < 48 || c > 57:
+            break
+        v = v * 10.0 + (c - 48) as F64
+        i = i + 1
+    when i < n && hub_ptr_read_u8(hub_ptr_add(s, i)) as I32 == 46:
+        i = i + 1
+        let frac: F64 = 0.1
+        loop:
+            when i >= n:
+                break
+            let c2: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+            when c2 < 48 || c2 > 57:
+                break
+            v = v + (c2 - 48) as F64 * frac
+            frac = frac / 10.0
+            i = i + 1
+    let mul: F64 = od_unit_mul(hub_ptr_add(s, i))
+    v = v * mul
+    when neg == 1:
+        v = 0.0 - v
+    return v
+
+# 形状属性：先试 a1，没有试 a2；返回分配串或 0
+fn od_shape_attr(xml: Ptr, from: I32, to: I32, a1: Ptr, a2: Ptr) -> Ptr:
+    let v: Ptr = od_attr(xml, from, to, a1)
+    when v == 0 as Ptr && a2 != 0 as Ptr:
+        v = od_attr(xml, from, to, a2)
+    return v
+
+# 长度属性 → 点（取完即放，避免把临时串漏进 IR 之外的堆）
+fn od_len_attr(xml: Ptr, from: I32, to: I32, a1: Ptr, a2: Ptr) -> F64:
+    let v: Ptr = od_shape_attr(xml, from, to, a1, a2)
+    when v == 0 as Ptr:
+        return 0.0
+    let r: F64 = od_len(v)
+    hub_free(v)
+    return r
+
+# 颜色属性：只认 #rrggbb；"none"/其他返回 0
+fn od_shape_color(xml: Ptr, from: I32, to: I32, a1: Ptr, a2: Ptr) -> Ptr:
+    let v: Ptr = od_shape_attr(xml, from, to, a1, a2)
+    when v == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(v)
+    when n == 7 && hub_ptr_read_u8(v) as I32 == 35:
+        return v
+    hub_free(v)
+    return 0 as Ptr
+
+fn od_pt(out: HubSlice, x: F64, y: F64) -> Void:
+    let xs: Ptr = dv_fmt(x)
+    ox_puts(out, xs)
+    hub_free(xs)
+    ox_puts(out, " " as Ptr)
+    let ys: Ptr = dv_fmt(y)
+    ox_puts(out, ys)
+    hub_free(ys)
+    ox_puts(out, " " as Ptr)
+
+fn od_rect_d(out: HubSlice, x: F64, y: F64, w: F64, h: F64) -> Void:
+    ox_puts(out, "M " as Ptr)
+    od_pt(out, x, y)
+    ox_puts(out, "L " as Ptr)
+    od_pt(out, x + w, y)
+    ox_puts(out, "L " as Ptr)
+    od_pt(out, x + w, y + h)
+    ox_puts(out, "L " as Ptr)
+    od_pt(out, x, y + h)
+    ox_puts(out, "Z " as Ptr)
+
+# 椭圆：四段三次贝塞尔
+fn od_ellipse_d(out: HubSlice, cx: F64, cy: F64, rx: F64, ry: F64) -> Void:
+    let kx: F64 = rx * 0.5522847498
+    let ky: F64 = ry * 0.5522847498
+    ox_puts(out, "M " as Ptr)
+    od_pt(out, cx + rx, cy)
+    ox_puts(out, "C " as Ptr)
+    od_pt(out, cx + rx, cy + ky)
+    od_pt(out, cx + kx, cy + ry)
+    od_pt(out, cx, cy + ry)
+    ox_puts(out, "C " as Ptr)
+    od_pt(out, cx - kx, cy + ry)
+    od_pt(out, cx - rx, cy + ky)
+    od_pt(out, cx - rx, cy)
+    ox_puts(out, "C " as Ptr)
+    od_pt(out, cx - rx, cy - ky)
+    od_pt(out, cx - kx, cy - ry)
+    od_pt(out, cx, cy - ry)
+    ox_puts(out, "C " as Ptr)
+    od_pt(out, cx + kx, cy - ry)
+    od_pt(out, cx + rx, cy - ky)
+    od_pt(out, cx + rx, cy)
+    ox_puts(out, "Z " as Ptr)
+
+fn od_fig_emit(a: Ptr, root: U64, d: HubSlice, fill: Ptr, stroke: Ptr, sw: F64, tf: Ptr) -> Void:
+    when slice_len(d) == 0:
+        slice_free(d)
+        when fill != 0 as Ptr:
+            hub_free(fill)
+        when stroke != 0 as Ptr:
+            hub_free(stroke)
+        when tf != 0 as Ptr:
+            ptr_free(tf)
+        return
+    let fig: U64 = dv_figure(a, root)
+    let g: U64 = 0 as U64
+    when tf != 0 as Ptr:
+        g = dv_group_tf(a, tf)
+        ptr_free(tf)
+    else:
+        g = dv_group(a)
+    dv_add(a, fig, g)
+    let ds: Ptr = ox_cstr(d)
+    let pn: U64 = dv_path(a, ds, fill, stroke, sw, 0)
+    dv_add(a, g, pn)
+
+# 单个形状；返回形状结束后的位置
+fn od_shape_one(xml: Ptr, xlen: I32, t: I32, a: Ptr, root: U64) -> I32:
+    let gt: I32 = ox_find(xml, xlen, t, ">" as Ptr)
+    when gt < 0:
+        return xlen
+    let fill: Ptr = od_shape_color(xml, t, gt, "draw:fill-color" as Ptr, "svg:fill" as Ptr)
+    let stroke: Ptr = od_shape_color(xml, t, gt, "svg:stroke-color" as Ptr, "draw:stroke-color" as Ptr)
+    let sws: Ptr = od_shape_attr(xml, t, gt, "svg:stroke-width" as Ptr, "draw:stroke-width" as Ptr)
+    let sw: F64 = 1.0
+    when sws != 0 as Ptr:
+        sw = od_len(sws)
+        hub_free(sws)
+    let d: HubSlice = slice_create(1, 64)
+    let selfclose: I32 = 0
+    when hub_ptr_read_u8(hub_ptr_add(xml, gt - 1)) as I32 == 47:
+        selfclose = 1
+    # 几何
+    when od_find_tag(xml, t, gt + 1, "<draw:rect" as Ptr) == t:
+        od_rect_d(d, od_len_attr(xml, t, gt, "svg:x" as Ptr, 0 as Ptr),
+                  od_len_attr(xml, t, gt, "svg:y" as Ptr, 0 as Ptr),
+                  od_len_attr(xml, t, gt, "svg:width" as Ptr, 0 as Ptr),
+                  od_len_attr(xml, t, gt, "svg:height" as Ptr, 0 as Ptr))
+    when od_find_tag(xml, t, gt + 1, "<draw:ellipse" as Ptr) == t:
+        let x: F64 = od_len_attr(xml, t, gt, "svg:x" as Ptr, 0 as Ptr)
+        let y: F64 = od_len_attr(xml, t, gt, "svg:y" as Ptr, 0 as Ptr)
+        let w: F64 = od_len_attr(xml, t, gt, "svg:width" as Ptr, 0 as Ptr)
+        let h: F64 = od_len_attr(xml, t, gt, "svg:height" as Ptr, 0 as Ptr)
+        let cx: F64 = od_len_attr(xml, t, gt, "svg:cx" as Ptr, 0 as Ptr)
+        let cy: F64 = od_len_attr(xml, t, gt, "svg:cy" as Ptr, 0 as Ptr)
+        let rx: F64 = od_len_attr(xml, t, gt, "svg:rx" as Ptr, 0 as Ptr)
+        let ry: F64 = od_len_attr(xml, t, gt, "svg:ry" as Ptr, 0 as Ptr)
+        when rx <= 0.0:
+            rx = w / 2.0
+        when ry <= 0.0:
+            ry = h / 2.0
+        when cx <= 0.0:
+            cx = x + rx
+        when cy <= 0.0:
+            cy = y + ry
+        od_ellipse_d(d, cx, cy, rx, ry)
+    when od_find_tag(xml, t, gt + 1, "<draw:circle" as Ptr) == t:
+        let cx2: F64 = od_len_attr(xml, t, gt, "svg:cx" as Ptr, 0 as Ptr)
+        let cy2: F64 = od_len_attr(xml, t, gt, "svg:cy" as Ptr, 0 as Ptr)
+        let rr: F64 = od_len_attr(xml, t, gt, "svg:r" as Ptr, 0 as Ptr)
+        od_ellipse_d(d, cx2, cy2, rr, rr)
+    when od_find_tag(xml, t, gt + 1, "<draw:line" as Ptr) == t:
+        let x1: F64 = od_len_attr(xml, t, gt, "svg:x1" as Ptr, 0 as Ptr)
+        let y1: F64 = od_len_attr(xml, t, gt, "svg:y1" as Ptr, 0 as Ptr)
+        let x2: F64 = od_len_attr(xml, t, gt, "svg:x2" as Ptr, 0 as Ptr)
+        let y2: F64 = od_len_attr(xml, t, gt, "svg:y2" as Ptr, 0 as Ptr)
+        ox_puts(d, "M " as Ptr)
+        od_pt(d, x1, y1)
+        ox_puts(d, "L " as Ptr)
+        od_pt(d, x2, y2)
+    when od_find_tag(xml, t, gt + 1, "<draw:polygon" as Ptr) == t:
+        let pts: Ptr = od_shape_attr(xml, t, gt, "draw:points" as Ptr, 0 as Ptr)
+        when pts != 0 as Ptr:
+            let cell: Ptr = ptr_calloc(8, 1)
+            let pos: I32 = 0
+            let first: I32 = 1
+            loop:
+                pos = dv_next_num(pts, pos, cell)
+                when pos < 0:
+                    break
+                let x3: F64 = *(cell as *F64)
+                pos = dv_next_num(pts, pos, cell)
+                when pos < 0:
+                    break
+                let y3: F64 = *(cell as *F64)
+                when first == 1:
+                    ox_puts(d, "M " as Ptr)
+                    first = 0
+                else:
+                    ox_puts(d, "L " as Ptr)
+                od_pt(d, x3, y3)
+            when first == 0:
+                ox_puts(d, "Z " as Ptr)
+            ptr_free(cell)
+            hub_free(pts)
+    when od_find_tag(xml, t, gt + 1, "<draw:path" as Ptr) == t:
+        let pd: Ptr = od_shape_attr(xml, t, gt, "svg:d" as Ptr, 0 as Ptr)
+        let vb: Ptr = od_shape_attr(xml, t, gt, "svg:viewBox" as Ptr, 0 as Ptr)
+        let pw: F64 = od_len_attr(xml, t, gt, "svg:width" as Ptr, 0 as Ptr)
+        let ph: F64 = od_len_attr(xml, t, gt, "svg:height" as Ptr, 0 as Ptr)
+        let tf: Ptr = 0 as Ptr
+        when pd != 0 as Ptr && vb != 0 as Ptr && pw > 0.0 && ph > 0.0:
+            let cellv: Ptr = ptr_calloc(8, 1)
+            let vp: I32 = 0
+            let vals: Ptr = ptr_calloc(4, 8)
+            let vi: I32 = 0
+            loop:
+                vp = dv_next_num(vb, vp, cellv)
+                when vp < 0 || vi >= 4:
+                    break
+                *(ptr_add(vals, vi * 8) as *F64) = *(cellv as *F64)
+                vi = vi + 1
+            ptr_free(cellv)
+            when vi >= 4:
+                let vw: F64 = *(ptr_add(vals, 16) as *F64)
+                let vh: F64 = *(ptr_add(vals, 24) as *F64)
+                when vw > 0.0 && vh > 0.0:
+                    let sx: F64 = pw / vw
+                    let sy: F64 = ph / vh
+                    tf = ptr_calloc(6, 8)
+                    *(tf as *F64) = sx
+                    *(ptr_add(tf, 24) as *F64) = sy
+                    *(ptr_add(tf, 32) as *F64) = 0.0 - *(vals as *F64) * sx
+                    *(ptr_add(tf, 40) as *F64) = 0.0 - *(ptr_add(vals, 8) as *F64) * sy
+            ptr_free(vals)
+        when pd != 0 as Ptr:
+            ox_puts(d, pd)
+            hub_free(pd)
+        when vb != 0 as Ptr:
+            hub_free(vb)
+        od_fig_emit(a, root, d, fill, stroke, sw, tf)
+        when selfclose == 1:
+            return gt + 1
+        return gt + 1
+    od_fig_emit(a, root, d, fill, stroke, sw, 0 as Ptr)
+    when selfclose == 1:
+        return gt + 1
+    return gt + 1
+
+# 区间里的所有 draw 形状
+fn od_figures(xml: Ptr, from: I32, to: I32, a: Ptr, root: U64) -> Void:
+    let pos: I32 = from
+    loop:
+        let best: I32 = -1
+        # 逐个标签找最近的一个
+        let cand: I32 = od_find_tag(xml, pos, to, "<draw:rect" as Ptr)
+        when cand >= 0 && (best < 0 || cand < best):
+            best = cand
+        cand = od_find_tag(xml, pos, to, "<draw:ellipse" as Ptr)
+        when cand >= 0 && (best < 0 || cand < best):
+            best = cand
+        cand = od_find_tag(xml, pos, to, "<draw:circle" as Ptr)
+        when cand >= 0 && (best < 0 || cand < best):
+            best = cand
+        cand = od_find_tag(xml, pos, to, "<draw:line" as Ptr)
+        when cand >= 0 && (best < 0 || cand < best):
+            best = cand
+        cand = od_find_tag(xml, pos, to, "<draw:polygon" as Ptr)
+        when cand >= 0 && (best < 0 || cand < best):
+            best = cand
+        cand = od_find_tag(xml, pos, to, "<draw:path" as Ptr)
+        when cand >= 0 && (best < 0 || cand < best):
+            best = cand
+        when best < 0:
+            return
+        let np: I32 = od_shape_one(xml, to, best, a, root)
+        when np <= pos:
+            return
+        pos = np
+
+# ----------------------------------------------------------------
+# 二之三、ODF 行内样式：office:automatic-styles 里的 text 家族样式
+# 记录 16 字节：[style:name Ptr @0, bits I32 @8]
+# ----------------------------------------------------------------
+
+fn od_style_bits_of(xml: Ptr, from: I32, to: I32) -> I32:
+    let bits: I32 = 0
+    let w: Ptr = od_attr(xml, from, to, "fo:font-weight" as Ptr)
+    when w != 0 as Ptr:
+        when hub_str_eq(w, "bold" as Ptr) || hub_str_eq(w, "600" as Ptr) || hub_str_eq(w, "700" as Ptr):
+            bits = bits | DOC_RUN_BOLD as I32
+        hub_free(w)
+    let it: Ptr = od_attr(xml, from, to, "fo:font-style" as Ptr)
+    when it != 0 as Ptr:
+        when hub_str_eq(it, "italic" as Ptr) || hub_str_eq(it, "oblique" as Ptr):
+            bits = bits | DOC_RUN_ITALIC as I32
+        hub_free(it)
+    let un: Ptr = od_attr(xml, from, to, "style:text-underline-style" as Ptr)
+    when un != 0 as Ptr:
+        when hub_str_eq(un, "none" as Ptr) == false:
+            bits = bits | DOC_RUN_UNDERLINE as I32
+        hub_free(un)
+    let sk: Ptr = od_attr(xml, from, to, "style:text-line-through-style" as Ptr)
+    when sk != 0 as Ptr:
+        when hub_str_eq(sk, "none" as Ptr) == false:
+            bits = bits | DOC_RUN_STRIKE as I32
+        hub_free(sk)
+    let ff: Ptr = od_attr(xml, from, to, "style:font-name" as Ptr)
+    when ff == 0 as Ptr:
+        ff = od_attr(xml, from, to, "fo:font-family" as Ptr)
+    when ff != 0 as Ptr:
+        when hub_text_find(ff, "mono" as Ptr) >= 0 || hub_text_find(ff, "Courier" as Ptr) >= 0 || hub_text_find(ff, "Consolas" as Ptr) >= 0:
+            bits = bits | DOC_RUN_CODE as I32
+        hub_free(ff)
+    let tp: Ptr = od_attr(xml, from, to, "style:text-position" as Ptr)
+    when tp != 0 as Ptr:
+        when hub_text_find(tp, "super" as Ptr) >= 0:
+            bits = bits | DOC_RUN_SUP as I32
+        when hub_text_find(tp, "sub" as Ptr) >= 0:
+            bits = bits | DOC_RUN_SUB as I32
+        hub_free(tp)
+    return bits
+
+fn od_text_styles(xml: Ptr, xlen: I32, cnt_out: Ptr) -> Ptr:
+    let arr: Ptr = hub_calloc(256 as U64, 16 as U64)
+    let cnt: I32 = 0
+    let pos: I32 = 0
+    loop:
+        when cnt >= 256:
+            break
+        let t: I32 = od_find_tag(xml, pos, xlen, "<style:style" as Ptr)
+        when t < 0:
+            break
+        let gt: I32 = ox_find(xml, xlen, t, ">" as Ptr)
+        when gt < 0:
+            break
+        let e: I32 = ox_find(xml, xlen, gt, "</style:style>" as Ptr)
+        when e < 0:
+            break
+        let fam: Ptr = od_attr(xml, t, gt, "style:family" as Ptr)
+        let is_text: I32 = 0
+        when fam != 0 as Ptr && hub_str_eq(fam, "text" as Ptr):
+            is_text = 1
+        when fam != 0 as Ptr:
+            hub_free(fam)
+        when is_text == 1:
+            let nm: Ptr = od_attr(xml, t, gt, "style:name" as Ptr)
+            when nm != 0 as Ptr:
+                ptr_write_ptr(ptr_add(arr, cnt * 16), nm)
+                ptr_write_i32(ptr_add(arr, cnt * 16 + 8), od_style_bits_of(xml, gt, e))
+                cnt = cnt + 1
+        pos = e + 14
+    *(cnt_out as *I32) = cnt
+    return arr
+
+fn od_styles_free(arr: Ptr, cnt: I32) -> Void:
+    when arr == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let nm: Ptr = ptr_read_ptr(ptr_add(arr, i * 16))
+        when nm != 0 as Ptr:
+            hub_free(nm)
+        i = i + 1
+    hub_free(arr)
+
+fn od_style_bits(arr: Ptr, cnt: I32, name: Ptr) -> I32:
+    when arr == 0 as Ptr || name == 0 as Ptr:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return 0
+        let nm: Ptr = ptr_read_ptr(ptr_add(arr, i * 16))
+        when nm != 0 as Ptr && hub_str_eq(nm, name):
+            return ptr_read_i32(ptr_add(arr, i * 16 + 8))
+        i = i + 1
+    return 0
+
+# 收一段 run：bits + 文本（文本所有权随记录走）
+fn od_run_push(runs: HubSlice, bits: I32, sbuf: HubSlice) -> Void:
+    when slice_len(sbuf) == 0:
+        return
+    let rec: Ptr = ptr_calloc(1, 16 as U64)
+    ptr_write_i32(rec, bits)
+    ptr_write_ptr(ptr_add(rec, 8), ox_cstr(sbuf))
+    slice_push(runs, rec)
+    ptr_free(rec)
+
+# 段落原文（实体已还原、仍含内联标签）→ run 序列 → 普通块或富块
+# 把当前 run 链发成一个块（普通或富块）并归还记录区
+fn od_emit_runs(runs: HubSlice, any_style: I32, a: Ptr, root: U64, btype: I32, level: I32) -> Void:
+    let rcnt: I32 = slice_len(runs)
+    when rcnt == 0:
+        slice_free(runs)
+        return
+    when any_style == 1:
+        let blk: U64 = ir_doc_tagged(a, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+        ir_append_child(a, root, blk)
+        let rj: I32 = 0
+        loop:
+            when rj >= rcnt:
+                break
+            let rec: Ptr = slice_get(runs, rj)
+            let bits: I32 = ptr_read_i32(rec)
+            let txt: Ptr = ptr_read_ptr(ptr_add(rec, 8))
+            let tn: U64 = ir_text(a, txt)
+            ir_set_tag(a, tn, bits as U16)
+            ir_append_child(a, blk, tn)
+            rj = rj + 1
+    else:
+        let all: HubSlice = slice_create(1, 128)
+        let rk: I32 = 0
+        loop:
+            when rk >= rcnt:
+                break
+            let rec2: Ptr = slice_get(runs, rk)
+            let txt2: Ptr = ptr_read_ptr(ptr_add(rec2, 8))
+            ox_puts(all, txt2)
+            hub_free(txt2)
+            rk = rk + 1
+        let flat: Ptr = ox_cstr(all)
+        od_add(a, root, btype as U8, level, flat)
+    slice_free(runs)
+
+fn od_runs_from_text(raw: Ptr, styles: Ptr, scnt: I32, a: Ptr, root: U64, btype: I32, level: I32) -> Void:
+    let n: I32 = hub_strlen(raw)
+    let runs: HubSlice = slice_create(16, 8)
+    let stack: HubSlice = slice_create(4, 8)
+    let sbuf: HubSlice = slice_create(1, 128)
+    let curbits: I32 = 0
+    let any_style: I32 = 0
+    let in_link: I32 = 0
+    let href: Ptr = 0 as Ptr
+    let linkbuf: HubSlice = slice_create(1, 64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(raw, i)) as I32
+        when c != 60:
+            when in_link == 1:
+                slice_wbyte(linkbuf, c)
+            else:
+                slice_wbyte(sbuf, c)
+            i = i + 1
+            continue
+        # 遇到标签：先收当前文本
+        od_run_push(runs, curbits, sbuf)
+        sbuf = slice_create(1, 128)
+        let gt: I32 = ox_find(raw, n, i, ">" as Ptr)
+        when gt < 0:
+            break
+        let closing: I32 = 0
+        when i + 1 < n && hub_ptr_read_u8(hub_ptr_add(raw, i + 1)) as I32 == 47:
+            closing = 1
+        let is_open: I32 = 0
+        when od_find_tag(raw, i, gt + 1, "<text:span" as Ptr) == i:
+            is_open = 1
+        let is_close: I32 = 0
+        when od_find_tag(raw, i, gt + 1, "</text:span" as Ptr) == i:
+            is_close = 1
+        let is_a_open: I32 = 0
+        when od_find_tag(raw, i, gt + 1, "<text:a" as Ptr) == i:
+            is_a_open = 1
+        let is_a_close: I32 = 0
+        when od_find_tag(raw, i, gt + 1, "</text:a" as Ptr) == i:
+            is_a_close = 1
+        when is_a_open == 1:
+            # 先把链接前的文字发掉，再收链接
+            od_run_push(runs, curbits, sbuf)
+            sbuf = slice_create(1, 128)
+            od_emit_runs(runs, any_style, a, root, btype, level)
+            runs = slice_create(16, 8)
+            any_style = 0
+            href = od_attr(raw, i, gt, "xlink:href" as Ptr)
+            in_link = 1
+            i = gt + 1
+            continue
+        when is_a_close == 1:
+            let lbl: Ptr = ox_cstr(linkbuf)
+            let lt: Ptr = 0 as Ptr
+            when href != 0 as Ptr:
+                lt = hub_doc_pair_text(href, lbl)
+                hub_free(lbl)
+            else:
+                lt = lbl
+            od_add(a, root, DOC_BLOCK_LINK as U8, 0, lt)
+            when href != 0 as Ptr:
+                hub_free(href)
+            href = 0 as Ptr
+            in_link = 0
+            linkbuf = slice_create(1, 64)
+            i = gt + 1
+            continue
+        when is_open == 1 || is_close == 1:
+            when is_open == 1:
+                let sn: Ptr = od_attr(raw, i, gt, "text:style-name" as Ptr)
+                let bits: I32 = od_style_bits(styles, scnt, sn)
+                let cell: Ptr = ptr_calloc(4, 1)
+                ptr_write_i32(cell, curbits)
+                slice_push(stack, cell)
+                ptr_free(cell)
+                curbits = curbits | bits
+                when bits != 0:
+                    any_style = 1
+                when sn != 0 as Ptr:
+                    hub_free(sn)
+            else:
+                when slice_len(stack) > 0:
+                    let cell2: Ptr = slice_get(stack, slice_len(stack) - 1)
+                    curbits = ptr_read_i32(cell2)
+                    slice_pop(stack, 0 as Ptr)
+        when od_find_tag(raw, i, gt + 1, "<text:s" as Ptr) == i:
+            slice_wbyte(sbuf, 32)
+        when od_find_tag(raw, i, gt + 1, "<text:tab" as Ptr) == i:
+            slice_wbyte(sbuf, 9)
+        when od_find_tag(raw, i, gt + 1, "<text:line-break" as Ptr) == i:
+            slice_wbyte(sbuf, 10)
+        i = gt + 1
+    od_run_push(runs, curbits, sbuf)
+    od_emit_runs(runs, any_style, a, root, btype, level)
+    slice_free(stack)
+
+# ----------------------------------------------------------------
 # 三、odt：text:h / text:p ⇄ DOC 块
 # ----------------------------------------------------------------
 fn odt_decode(data: Ptr, n: I32) -> Ptr:
@@ -251,9 +845,17 @@ fn odt_decode(data: Ptr, n: I32) -> Ptr:
     let a: Ptr = ir_arena_create(64)
     let root: U64 = ir_doc(a)
     ir_set_root(a, root)
+    let scntp: Ptr = ptr_calloc(4, 1)
+    let styles: Ptr = od_text_styles(xml, xlen, scntp)
+    let scnt: I32 = ptr_read_i32(scntp)
+    ptr_free(scntp)
     let st: Ptr = hub_calloc(16, 1)
     loop:
+        let pos0: I32 = ptr_read_i32(st)
         let text: Ptr = od_scan(xml, xlen, st)
+        let pos1: I32 = ptr_read_i32(st)
+        # 这一段区间里的矢量形状按出现序落图形块
+        od_figures(xml, pos0, pos1, a, root)
         when text == 0 as Ptr:
             break
         # 图像检测：段落文本内嵌 <draw:image...xlink:href="Pictures/..."
@@ -280,18 +882,348 @@ fn odt_decode(data: Ptr, n: I32) -> Ptr:
         let kind: I32 = ptr_read_i32(hub_ptr_add(st, 4))
         let level: I32 = ptr_read_i32(hub_ptr_add(st, 8))
         when hub_strlen(text) > 0 && kind == 1:
-            od_add(a, root, DOC_BLOCK_HEADING as U8, level, text)
-        when hub_strlen(text) > 0 && kind == 2:
-            od_add(a, root, DOC_BLOCK_PARA as U8, 0, text)
-        hub_free(text)
+            od_runs_from_text(text, styles, scnt, a, root, DOC_BLOCK_HEADING as I32, level)
+            hub_free(text)
+        else when hub_strlen(text) > 0 && kind == 2:
+            od_runs_from_text(text, styles, scnt, a, root, DOC_BLOCK_PARA as I32, 0)
+            hub_free(text)
+        else:
+            hub_free(text)
+    od_figures(xml, ptr_read_i32(st), xlen, a, root)
+    od_styles_free(styles, scnt)
     hub_free(st)
     hub_free(xml)
     return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 二之四、图形块的写侧：规范子树 → draw:frame + draw:path
+# 组变换烘进坐标；每条路径一条 draw:path，共用整块的包围盒。
+# 记录 40 字节：[segs Ptr @0, cnt I32 @8, fill Ptr @16, stroke Ptr @24,
+#               sw F64 @32]
+# ----------------------------------------------------------------
+
+fn od_num_pt(out: HubSlice, v: F64) -> Void:
+    let t: Ptr = dv_fmt(v)
+    ox_puts(out, t)
+    hub_free(t)
+    ox_puts(out, "pt" as Ptr)
+
+# 一条路径的段（应用矩阵后）到新切片
+fn od_fig_abs_segs(a: Ptr, h: U64, m: Ptr) -> HubSlice:
+    let d: Ptr = dv_text(a, h, "d" as Ptr)
+    let src: HubSlice = dv_segments(d)
+    let out: HubSlice = slice_create(DV_SEG_SIZE as U8, slice_len(src) + 1)
+    let cnt: I32 = slice_len(src)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let r: Ptr = slice_get(src, i)
+        let op: I32 = ptr_read_i32(r)
+        let rec: Ptr = ptr_calloc(1, DV_SEG_SIZE as U64)
+        ptr_write_i32(rec, op)
+        let k: I32 = 0
+        loop:
+            when k >= 3:
+                break
+            let xo: I32 = 8 + k * 16
+            let x: F64 = *(ptr_add(r, xo) as *F64)
+            let y: F64 = *(ptr_add(r, xo + 8) as *F64)
+            let tx: F64 = *(m as *F64) * x + *(ptr_add(m, 16) as *F64) * y + *(ptr_add(m, 32) as *F64)
+            let ty: F64 = *(ptr_add(m, 8) as *F64) * x + *(ptr_add(m, 24) as *F64) * y + *(ptr_add(m, 40) as *F64)
+            *(ptr_add(rec, xo) as *F64) = tx
+            *(ptr_add(rec, xo + 8) as *F64) = ty
+            k = k + 1
+        slice_push(out, rec)
+        ptr_free(rec)
+        i = i + 1
+    slice_free(src)
+    return out
+
+fn od_fig_walk(recs: HubSlice, a: Ptr, h: U64, parent: Ptr) -> Void:
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        let lv: Ptr = ptr_calloc(6, 8)
+        let m: Ptr = parent
+        let tmp: Ptr = 0 as Ptr
+        let tf: U64 = dv_get(a, h, "tf" as Ptr)
+        when tf != 0 as U64:
+            let ti: I32 = 0
+            loop:
+                when ti >= 6:
+                    break
+                *(ptr_add(lv, ti * 8) as *F64) = ir_float_of(a, ir_child_at(a, tf, ti))
+                ti = ti + 1
+            tmp = ptr_calloc(6, 8)
+            dv_mat_mul(tmp, parent, lv)
+            m = tmp
+        let t: Ptr = dv_text(a, h, "t" as Ptr)
+        when t != 0 as Ptr && hub_str_eq(t, "p" as Ptr):
+            let segs: HubSlice = od_fig_abs_segs(a, h, m)
+            when slice_len(segs) > 0:
+                let rec: Ptr = ptr_calloc(1, 40 as U64)
+                ptr_write_ptr(rec, segs.data)
+                ptr_write_i32(ptr_add(rec, 8), slice_len(segs))
+                ptr_write_ptr(ptr_add(rec, 16), dv_text(a, h, "fill" as Ptr))
+                ptr_write_ptr(ptr_add(rec, 24), dv_text(a, h, "stroke" as Ptr))
+                *(ptr_add(rec, 32) as *F64) = dv_float(a, h, "sw" as Ptr)
+                slice_push(recs, rec)
+                ptr_free(rec)
+        else:
+            let kids: U64 = dv_child_box(a, h)
+            when kids != 0 as U64:
+                let cnt: I32 = ir_child_count(a, kids) as I32
+                let i: I32 = 0
+                loop:
+                    when i >= cnt:
+                        break
+                    od_fig_walk(recs, a, ir_child_at(a, kids, i), m)
+                    i = i + 1
+        when tmp != 0 as Ptr:
+            ptr_free(tmp)
+        ptr_free(lv)
+    else when k == IR_KIND_DOC:
+        let cnt2: I32 = ir_child_count(a, h) as I32
+        let j: I32 = 0
+        loop:
+            when j >= cnt2:
+                break
+            od_fig_walk(recs, a, ir_child_at(a, h, j), parent)
+            j = j + 1
+
+fn odt_write_figure(out: HubSlice, a: Ptr, h: U64) -> Void:
+    let recs: HubSlice = slice_create(40, 8)
+    let m: Ptr = ptr_calloc(6, 8)
+    dv_mat_identity(m)
+    od_fig_walk(recs, a, h, m)
+    ptr_free(m)
+    let nr: I32 = slice_len(recs)
+    when nr == 0:
+        slice_free(recs)
+        return
+    # 包围盒
+    let minx: F64 = 0.0 as F64
+    let miny: F64 = 0.0 as F64
+    let maxx: F64 = 0.0 as F64
+    let maxy: F64 = 0.0 as F64
+    let has: I32 = 0
+    let ri: I32 = 0
+    loop:
+        when ri >= nr:
+            break
+        let rec: Ptr = slice_get(recs, ri)
+        let sdata: Ptr = ptr_read_ptr(rec)
+        let scnt: I32 = ptr_read_i32(ptr_add(rec, 8))
+        let si: I32 = 0
+        loop:
+            when si >= scnt:
+                break
+            let sr: Ptr = ptr_add(sdata, si * DV_SEG_SIZE)
+            when ptr_read_i32(sr) != DV_SEG_Z:
+                let k: I32 = 0
+                loop:
+                    when k >= 3:
+                        break
+                    let x: F64 = *(ptr_add(sr, 8 + k * 16) as *F64)
+                    let y: F64 = *(ptr_add(sr, 16 + k * 16) as *F64)
+                    when has == 0:
+                        minx = x
+                        maxx = x
+                        miny = y
+                        maxy = y
+                        has = 1
+                    else:
+                        when x < minx:
+                            minx = x
+                        when y < miny:
+                            miny = y
+                        when x > maxx:
+                            maxx = x
+                        when y > maxy:
+                            maxy = y
+                    k = k + 1
+            si = si + 1
+        ri = ri + 1
+    let w: F64 = maxx - minx
+    let hh: F64 = maxy - miny
+    when w < 0.01 as F64:
+        w = 0.01 as F64
+    when hh < 0.01 as F64:
+        hh = 0.01 as F64
+    ox_puts(out, "<draw:frame draw:name='fig' text:anchor-type='paragraph' svg:x='" as Ptr)
+    od_num_pt(out, minx)
+    ox_puts(out, "' svg:y='" as Ptr)
+    od_num_pt(out, miny)
+    ox_puts(out, "' svg:width='" as Ptr)
+    od_num_pt(out, w)
+    ox_puts(out, "' svg:height='" as Ptr)
+    od_num_pt(out, hh)
+    ox_puts(out, "'>" as Ptr)
+    ri = 0
+    loop:
+        when ri >= nr:
+            break
+        let rec2: Ptr = slice_get(recs, ri)
+        let sdata2: Ptr = ptr_read_ptr(rec2)
+        let scnt2: I32 = ptr_read_i32(ptr_add(rec2, 8))
+        let fillp: Ptr = ptr_read_ptr(ptr_add(rec2, 16))
+        let strokep: Ptr = ptr_read_ptr(ptr_add(rec2, 24))
+        let sw: F64 = *(ptr_add(rec2, 32) as *F64)
+        ox_puts(out, "<draw:path svg:viewBox='0 0 " as Ptr)
+        od_num_pt(out, w)
+        ox_puts(out, " " as Ptr)
+        od_num_pt(out, hh)
+        ox_puts(out, "' svg:d='" as Ptr)
+        let si2: I32 = 0
+        loop:
+            when si2 >= scnt2:
+                break
+            let sr2: Ptr = ptr_add(sdata2, si2 * DV_SEG_SIZE)
+            let op2: I32 = ptr_read_i32(sr2)
+            when op2 == DV_SEG_Z:
+                ox_puts(out, "Z " as Ptr)
+            when op2 == DV_SEG_M || op2 == DV_SEG_L:
+                when op2 == DV_SEG_M:
+                    ox_puts(out, "M " as Ptr)
+                else:
+                    ox_puts(out, "L " as Ptr)
+                let x2: F64 = *(ptr_add(sr2, 8) as *F64) - minx
+                let y2: F64 = *(ptr_add(sr2, 16) as *F64) - miny
+                let xs: Ptr = dv_fmt(x2)
+                ox_puts(out, xs)
+                hub_free(xs)
+                ox_puts(out, " " as Ptr)
+                let ys: Ptr = dv_fmt(y2)
+                ox_puts(out, ys)
+                hub_free(ys)
+                ox_puts(out, " " as Ptr)
+            when op2 == DV_SEG_C:
+                ox_puts(out, "C " as Ptr)
+                let k2: I32 = 0
+                loop:
+                    when k2 >= 3:
+                        break
+                    let x3: F64 = *(ptr_add(sr2, 8 + k2 * 16) as *F64) - minx
+                    let y3: F64 = *(ptr_add(sr2, 16 + k2 * 16) as *F64) - miny
+                    let xs2: Ptr = dv_fmt(x3)
+                    ox_puts(out, xs2)
+                    hub_free(xs2)
+                    ox_puts(out, " " as Ptr)
+                    let ys2: Ptr = dv_fmt(y3)
+                    ox_puts(out, ys2)
+                    hub_free(ys2)
+                    ox_puts(out, " " as Ptr)
+                    k2 = k2 + 1
+            si2 = si2 + 1
+        ox_puts(out, "'" as Ptr)
+        when fillp != 0 as Ptr && hub_str_eq(fillp, "none" as Ptr) == false:
+            ox_puts(out, " draw:fill-color='" as Ptr)
+            ox_puts(out, fillp)
+            ox_puts(out, "'" as Ptr)
+        else:
+            ox_puts(out, " draw:fill='none'" as Ptr)
+        when strokep != 0 as Ptr && hub_str_eq(strokep, "none" as Ptr) == false:
+            ox_puts(out, " svg:stroke-color='" as Ptr)
+            ox_puts(out, strokep)
+            ox_puts(out, "' svg:stroke-width='" as Ptr)
+            od_num_pt(out, sw)
+            ox_puts(out, "'" as Ptr)
+        ox_puts(out, "/>" as Ptr)
+        ri = ri + 1
+    ox_puts(out, "</draw:frame>" as Ptr)
+    # 段数据与记录都归还（颜色指针借用 IR，不动）
+    let rj: I32 = 0
+    loop:
+        when rj >= nr:
+            break
+        let rr: Ptr = slice_get(recs, rj)
+        let sd: Ptr = ptr_read_ptr(rr)
+        when sd != 0 as Ptr:
+            hub_free(sd)
+        rj = rj + 1
+    slice_free(recs)
+
+# 样式位 → <style:text-properties .../>
+fn od_style_props(out: HubSlice, mask: I32) -> Void:
+    ox_puts(out, "<style:text-properties" as Ptr)
+    when (mask & DOC_RUN_BOLD as I32) != 0:
+        ox_puts(out, " fo:font-weight='bold'" as Ptr)
+    when (mask & DOC_RUN_ITALIC as I32) != 0:
+        ox_puts(out, " fo:font-style='italic'" as Ptr)
+    when (mask & DOC_RUN_UNDERLINE as I32) != 0:
+        ox_puts(out, " style:text-underline-style='solid' style:text-underline-width='auto' style:text-underline-color='font-color'" as Ptr)
+    when (mask & DOC_RUN_STRIKE as I32) != 0:
+        ox_puts(out, " style:text-line-through-style='solid'" as Ptr)
+    when (mask & DOC_RUN_CODE as I32) != 0:
+        ox_puts(out, " style:font-name='Courier New' fo:font-family='monospace'" as Ptr)
+    when (mask & DOC_RUN_SUB as I32) != 0:
+        ox_puts(out, " style:text-position='sub 58%'" as Ptr)
+    when (mask & DOC_RUN_SUP as I32) != 0:
+        ox_puts(out, " style:text-position='super 58%'" as Ptr)
+    ox_puts(out, "/>" as Ptr)
+
+# 预扫：哪些样式组合真的出现（128 字节位图）
+fn odt_collect_masks(a: Ptr, root: U64, used: Ptr) -> Void:
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when ir_kind(a, h) == IR_KIND_DOC:
+            let rc: I32 = ir_child_count(a, h) as I32
+            let j: I32 = 0
+            loop:
+                when j >= rc:
+                    break
+                let mask: I32 = (ir_tag(a, ir_child_at(a, h, j)) & DOC_RUN_MASK) as I32
+                when mask != 0:
+                    hub_ptr_write_u8(hub_ptr_add(used, mask), 1)
+                j = j + 1
+        i = i + 1
+
+# 富块 run → text:span
+fn odt_write_runs(out: HubSlice, a: Ptr, h: U64) -> Void:
+    let rc: I32 = ir_child_count(a, h) as I32
+    let j: I32 = 0
+    loop:
+        when j >= rc:
+            break
+        let r: U64 = ir_child_at(a, h, j)
+        let mask: I32 = (ir_tag(a, r) & DOC_RUN_MASK) as I32
+        let txt: Ptr = ir_text_of(a, r)
+        when mask == 0:
+            od_puts_esc(out, txt)
+        else:
+            let nm: Ptr = hub_text_cat_int("BS" as Ptr, mask as I64)
+            ox_puts(out, "<text:span text:style-name='" as Ptr)
+            ox_puts(out, nm)
+            ox_puts(out, "'>" as Ptr)
+            od_puts_esc(out, txt)
+            ox_puts(out, "</text:span>" as Ptr)
+            hub_free(nm)
+        j = j + 1
 
 fn odt_xml(hub: Ptr, out: HubSlice) -> Void:
     let a: Ptr = ir_model_arena(hub)
     let root: U64 = ir_model_root(hub)
     ox_puts(out, ODT_HEAD)
+    # 只为真正用到的样式组合写定义
+    let used: Ptr = ptr_calloc(128 as U64, 1)
+    odt_collect_masks(a, root, used)
+    let mi: I32 = 1
+    loop:
+        when mi >= 128:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(used, mi)) != 0:
+            ox_puts(out, "<style:style style:name='BS" as Ptr)
+            ox_uint(out, mi)
+            ox_puts(out, "' style:family='text'>" as Ptr)
+            od_style_props(out, mi)
+            ox_puts(out, "</style:style>" as Ptr)
+        mi = mi + 1
+    ptr_free(used)
+    ox_puts(out, ODT_HEAD_BODY)
     let cnt: I32 = ir_child_count(a, root) as I32
     let i: I32 = 0
     loop:
@@ -299,13 +1231,43 @@ fn odt_xml(hub: Ptr, out: HubSlice) -> Void:
             break
         let h: U64 = ir_child_at(a, root, i)
         let bt: I32 = od_block_type(a, h)
-        when bt == DOC_BLOCK_HEADING:
+        when ir_kind(a, h) == IR_KIND_DOC:
+            when ((ir_tag(a, h) & 255) as I32) == DOC_BLOCK_FIGURE:
+                odt_write_figure(out, a, h)
+            else:
+                let lvl: I32 = od_block_level(a, h)
+                when bt == DOC_BLOCK_HEADING:
+                    ox_puts(out, "<text:h text:outline-level='" as Ptr)
+                    ox_uint(out, lvl)
+                    ox_puts(out, "'>" as Ptr)
+                    odt_write_runs(out, a, h)
+                    ox_puts(out, "</text:h>" as Ptr)
+                else:
+                    ox_puts(out, "<text:p>" as Ptr)
+                    odt_write_runs(out, a, h)
+                    ox_puts(out, "</text:p>" as Ptr)
+            i = i + 1
+            continue
+        when bt == DOC_BLOCK_LINK:
+            let href: Ptr = hub_doc_pair_first(ir_text_of(a, h))
+            let lbl: Ptr = hub_doc_pair_second(ir_text_of(a, h))
+            ox_puts(out, "<text:p><text:a xlink:href='" as Ptr)
+            od_puts_esc(out, href)
+            ox_puts(out, "'>" as Ptr)
+            when lbl != 0 as Ptr:
+                od_puts_esc(out, lbl)
+            ox_puts(out, "</text:a></text:p>" as Ptr)
+            when href != 0 as Ptr:
+                hub_free(href)
+            when lbl != 0 as Ptr:
+                hub_free(lbl)
+        when bt == DOC_BLOCK_HEADING && ir_kind(a, h) == IR_KIND_TEXT:
             ox_puts(out, "<text:h text:outline-level='" as Ptr)
             ox_uint(out, od_block_level(a, h))
             ox_puts(out, "'>" as Ptr)
             od_puts_esc(out, ir_text_of(a, h))
             ox_puts(out, "</text:h>" as Ptr)
-        when bt != DOC_BLOCK_HEADING:
+        when bt != DOC_BLOCK_HEADING && bt != DOC_BLOCK_LINK:
             ox_puts(out, "<text:p>" as Ptr)
             od_puts_esc(out, ir_text_of(a, h))
             ox_puts(out, "</text:p>" as Ptr)
@@ -465,6 +1427,10 @@ fn odp_decode(data: Ptr, n: I32) -> Ptr:
     let a: Ptr = ir_arena_create(64)
     let root: U64 = ir_doc(a)
     ir_set_root(a, root)
+    let scntp: Ptr = ptr_calloc(4, 1)
+    let styles: Ptr = od_text_styles(xml, xlen, scntp)
+    let scnt: I32 = ptr_read_i32(scntp)
+    ptr_free(scntp)
     let pos: I32 = 0
     let pno: I32 = 0
     loop:
@@ -483,14 +1449,19 @@ fn odp_decode(data: Ptr, n: I32) -> Ptr:
         let st: Ptr = hub_calloc(16, 1)
         ptr_write_i32(st, gt + 1)
         loop:
+            let pos0: I32 = ptr_read_i32(st)
             let text: Ptr = od_scan(xml, pe, st)
+            let pos1: I32 = ptr_read_i32(st)
+            od_figures(xml, pos0, pos1, a, root)
             when text == 0 as Ptr:
                 break
             when hub_strlen(text) > 0:
-                od_add(a, root, DOC_BLOCK_PARA as U8, 0, text)
+                od_runs_from_text(text, styles, scnt, a, root, DOC_BLOCK_PARA as I32, 0)
             hub_free(text)
+        od_figures(xml, ptr_read_i32(st), pe, a, root)
         hub_free(st)
         pos = pe + 12
+    od_styles_free(styles, scnt)
     hub_free(xml)
     return ir_model_create(a)
 
@@ -498,6 +1469,21 @@ fn odp_xml(hub: Ptr, out: HubSlice) -> Void:
     let a: Ptr = ir_model_arena(hub)
     let root: U64 = ir_model_root(hub)
     ox_puts(out, ODP_HEAD)
+    let used: Ptr = ptr_calloc(128 as U64, 1)
+    odt_collect_masks(a, root, used)
+    let mi: I32 = 1
+    loop:
+        when mi >= 128:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(used, mi)) != 0:
+            ox_puts(out, "<style:style style:name='BS" as Ptr)
+            ox_uint(out, mi)
+            ox_puts(out, "' style:family='text'>" as Ptr)
+            od_style_props(out, mi)
+            ox_puts(out, "</style:style>" as Ptr)
+        mi = mi + 1
+    ptr_free(used)
+    ox_puts(out, ODP_HEAD_BODY)
     let cnt: I32 = ir_child_count(a, root) as I32
     let i: I32 = 0
     let pno: I32 = 1
@@ -514,9 +1500,28 @@ fn odp_xml(hub: Ptr, out: HubSlice) -> Void:
             pno = pno + 1
             ox_uint(out, pno)
             ox_puts(out, "'>" as Ptr)
-        when bt != DOC_BLOCK_HR:
+        when bt == DOC_BLOCK_LINK:
+            let href2: Ptr = hub_doc_pair_first(ir_text_of(a, h))
+            let lbl2: Ptr = hub_doc_pair_second(ir_text_of(a, h))
+            ox_puts(out, "<text:p><text:a xlink:href='" as Ptr)
+            od_puts_esc(out, href2)
+            ox_puts(out, "'>" as Ptr)
+            when lbl2 != 0 as Ptr:
+                od_puts_esc(out, lbl2)
+            ox_puts(out, "</text:a></text:p>" as Ptr)
+            when href2 != 0 as Ptr:
+                hub_free(href2)
+            when lbl2 != 0 as Ptr:
+                hub_free(lbl2)
+        when bt != DOC_BLOCK_HR && bt != DOC_BLOCK_LINK:
             ox_puts(out, "<text:p>" as Ptr)
-            od_puts_esc(out, ir_text_of(a, h))
+            when ir_kind(a, h) == IR_KIND_DOC:
+                when bt == DOC_BLOCK_FIGURE:
+                    odt_write_figure(out, a, h)
+                else:
+                    odt_write_runs(out, a, h)
+            else:
+                od_puts_esc(out, ir_text_of(a, h))
             ox_puts(out, "</text:p>" as Ptr)
         i = i + 1
     ox_puts(out, "</draw:page>" as Ptr)

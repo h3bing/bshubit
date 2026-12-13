@@ -1,0 +1,873 @@
+# ================================================================
+# @title: DocLayout — 文档 IR 的无限画布排版
+# @layer: L4-domain/document
+# @category: document
+# @description: 把 DOC 根 IR 按指定宽度排成一张高度无限的画布：顺序走块链，逐块量高（文本按字符宽度折行、表格按行、图像/图形按固有宽高比缩放到画布宽），产出绝对坐标的盒表（DocBox）。盒表同时服务两件事：导出（doc_layout_to_svg 出可渲染的 SVG）与 GUI（按视口裁剪后只画可见盒）。
+# @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs, L4-domain/document/doc_vector.bs
+# @ai_keywords: hub, layout, 排版, 文档, 画布, canvas, doc view, ir, L4
+# @usage: l = doc_layout_build(a, root, 400, 12)；doc_layout_height(l)；doc_layout_to_svg(a, l)
+# @complexity: high
+# ================================================================
+#
+# 这里的「无限画布」是一条**竖直无限**、宽度固定的流：宽度由调用方给，
+# 高度由排版算出来。盒表是纯值（无句柄），GUI 只需按滚动偏移裁出可见区间。
+# 字符宽度是确定性估计（半角 = 字号/2，全角 = 字号），不依赖字体度量；
+# 需要精确度量时由 GUI 侧把 font_px 换成真实度量后重排（接口不变）。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/document/doc_vector.bs"
+
+# ----------------------------------------------------------------
+# 一、布局参数与盒记录
+# 盒记录 48 字节：
+#   btype @0 / level @4 / x @8 / y @12 / w @16 / h @20 /
+#   src @24（借用块文本或 0）/ lines @32 / size @36 / indent @40
+# ----------------------------------------------------------------
+
+const DL_BOX_SIZE = 64
+const DL_MARGIN = 8
+const DL_GAP = 4
+const DL_LINE = 1.45
+
+# 块类型沿用 DOC_BLOCK_*；额外两类盒：
+const DL_BOX_PAGE = 200     # 分页分隔
+const DL_BOX_RULE = 201     # 分隔线
+
+view DocLayout:
+    width:  I32 @0
+    height: I32 @4
+    boxes:  HubSlice @8
+
+const DOC_LAYOUT_SIZE = 64
+
+fn dl_new_box(l: HubSlice, btype: I32, level: I32, x: I32, y: I32, w: I32, hgt: I32, src: Ptr, lines: I32, size: I32, indent: I32, owned: I32, runs: U64, runcnt: I32) -> Void:
+    let rec: Ptr = ptr_calloc(1, DL_BOX_SIZE as U64)
+    ptr_write_i32(ptr_add(rec, 0), btype)
+    ptr_write_i32(ptr_add(rec, 4), level)
+    ptr_write_i32(ptr_add(rec, 8), x)
+    ptr_write_i32(ptr_add(rec, 12), y)
+    ptr_write_i32(ptr_add(rec, 16), w)
+    ptr_write_i32(ptr_add(rec, 20), hgt)
+    ptr_write_ptr(ptr_add(rec, 24), src)
+    ptr_write_i32(ptr_add(rec, 32), lines)
+    ptr_write_i32(ptr_add(rec, 36), size)
+    ptr_write_i32(ptr_add(rec, 40), indent)
+    ptr_write_i32(ptr_add(rec, 44), owned)
+    ptr_write_u64(ptr_add(rec, 48), runs)
+    ptr_write_i32(ptr_add(rec, 56), runcnt)
+    slice_push(l, rec)
+    ptr_free(rec)
+
+fn dl_field(box: Ptr, off: I32) -> I32:
+    return ptr_read_i32(ptr_add(box, off))
+
+# 单个 UTF-8 字符的估计宽度（按首字节）
+fn dl_char_w(c: I32, size: I32) -> I32:
+    when c < 128:
+        return size / 2
+    return size
+
+# 折行：返回行数；prefix 只影响首行/整体的可用宽度
+fn dl_wrap_lines(text: Ptr, avail: I32, size: I32, prefix: I32) -> I32:
+    when text == 0 as Ptr || avail <= 0:
+        return 1
+    let n: I32 = hub_strlen(text)
+    when n == 0:
+        return 1
+    let lines: I32 = 1
+    let cur: I32 = prefix
+    let last_space: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(text, i)) as I32
+        # 换行符强制断行
+        when c == 10:
+            lines = lines + 1
+            cur = 0
+            last_space = -1
+            i = i + 1
+            continue
+        let cw: I32 = dl_char_w(c, size)
+        when cur + cw > avail:
+            lines = lines + 1
+            when c == 32:
+                cur = 0
+            else when last_space > 0:
+                # 回到最后一个空格之后重排（近似：把已排长度设回剩余）
+                cur = 0
+            else:
+                cur = cw
+            last_space = -1
+            i = i + 1
+            continue
+        when c == 32:
+            last_space = i
+        cur = cur + cw
+        i = i + 1
+    return lines
+
+# 标题字号：级别越高越大
+fn dl_heading_size(base: I32, level: I32) -> I32:
+    when level <= 1:
+        return base * 2
+    when level == 2:
+        return base * 3 / 2
+    when level == 3:
+        return base * 5 / 4
+    when level == 4:
+        return base * 11 / 10
+    return base
+
+# 从 "image 12x34" 这类 alt 里取宽高（取不到回 0）
+fn dl_parse_dims(alt: Ptr, out: Ptr) -> I32:
+    ptr_write_i32(out, 0)
+    ptr_write_i32(ptr_add(out, 4), 0)
+    when alt == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(alt)
+    let i: I32 = 0
+    let vals: Ptr = ptr_calloc(2, 4)
+    let got: I32 = 0
+    loop:
+        when i >= n || got >= 2:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(alt, i)) as I32
+        when c >= 48 && c <= 57:
+            let v: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                let d: I32 = hub_ptr_read_u8(hub_ptr_add(alt, i)) as I32
+                when d < 48 || d > 57:
+                    break
+                v = v * 10 + (d - 48)
+                i = i + 1
+            ptr_write_i32(ptr_add(vals, got * 4), v)
+            got = got + 1
+        else:
+            i = i + 1
+    when got >= 2:
+        ptr_write_i32(out, ptr_read_i32(vals))
+        ptr_write_i32(ptr_add(out, 4), ptr_read_i32(ptr_add(vals, 4)))
+    ptr_free(vals)
+    return got
+
+# ----------------------------------------------------------------
+# 二、排版入口
+# ----------------------------------------------------------------
+
+fn doc_layout_build(a: Ptr, root: U64, width: I32, font_px: I32) -> Ptr:
+    let cell: Ptr = ptr_calloc(DOC_LAYOUT_SIZE as U64, 1)
+    let boxes: HubSlice = slice_create(DL_BOX_SIZE as U8, 32)
+    ptr_write_i32(cell, width)
+    ptr_write_i32(ptr_add(cell, 4), 0)
+    *(ptr_add(cell, 8) as *HubSlice) = boxes
+    when a == 0 as Ptr || root == 0 as U64:
+        return cell
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return cell
+    when font_px <= 0:
+        font_px = 12
+    let margin: I32 = DL_MARGIN
+    let avail: I32 = width - margin * 2
+    when avail < 16:
+        avail = 16
+        width = avail + margin * 2
+        ptr_write_i32(cell, width)
+    let y: I32 = margin
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        let bt: I32 = (ir_tag(a, h) & 255) as I32
+        let lvl: I32 = (ir_tag(a, h) / DOC_IR_TAG_HLEVEL) as I32
+        let is_doc: I32 = 0
+        when ir_kind(a, h) == IR_KIND_DOC:
+            is_doc = 1
+        # 文本源：普通块取 TEXT，富块/图形块聚合（图形块无文本）
+        let text: Ptr = 0 as Ptr
+        let runs_h: U64 = 0 as U64
+        let runcnt: I32 = 0
+        when is_doc == 0:
+            text = ir_text_of(a, h)
+        when is_doc == 1 && bt != DOC_BLOCK_FIGURE:
+            # 文本聚合给不能读 run 的消费者（GUI 帧）；run 句柄留给 SVG 导出
+            text = ir_text_flatten(a, h)
+            runs_h = h
+            runcnt = ir_child_count(a, h) as I32
+        when bt == DOC_BLOCK_META:
+            i = i + 1
+            continue
+        let x: I32 = margin
+        let w: I32 = avail
+        let indent: I32 = 0
+        let prefix: I32 = 0
+        let size: I32 = font_px
+        let lines: I32 = 1
+        let btype: I32 = bt
+        let bh: I32 = font_px + 4
+        when bt == DOC_BLOCK_PAGE:
+            btype = DL_BOX_PAGE
+            bh = 12
+        when bt == DOC_BLOCK_HR:
+            btype = DL_BOX_RULE
+            bh = 8
+        when bt == DOC_BLOCK_HEADING || bt == 255:
+            size = dl_heading_size(font_px, lvl)
+            lines = dl_wrap_lines(text, w, size, 0)
+            bh = lines * (size * 145 / 100) + 8
+        when bt == DOC_BLOCK_LIST || bt == DOC_BLOCK_OLIST:
+            indent = 8 + lvl * 14
+            prefix = font_px
+            x = x + indent
+            w = w - indent
+            lines = dl_wrap_lines(text, w, size, prefix)
+            bh = lines * (size * 145 / 100) + 2
+        when bt == DOC_BLOCK_QUOTE:
+            indent = 12
+            x = x + indent
+            w = w - indent
+            lines = dl_wrap_lines(text, w, size, 0)
+            bh = lines * (size * 145 / 100) + 2
+        when bt == DOC_BLOCK_CODE:
+            lines = dl_wrap_lines(text, w, size, 0)
+            bh = lines * (size * 145 / 100) + 6
+        when bt == DOC_BLOCK_TABLE:
+            let rows: I32 = 1
+            let n2: I32 = 0
+            when text != 0 as Ptr:
+                n2 = hub_strlen(text)
+                let j: I32 = 0
+                loop:
+                    when j >= n2:
+                        break
+                    when hub_ptr_read_u8(hub_ptr_add(text, j)) as I32 == 10:
+                        rows = rows + 1
+                    j = j + 1
+            lines = rows
+            bh = rows * (size * 145 / 100) + 6
+        when bt == DOC_BLOCK_IMAGE:
+            let dims: Ptr = ptr_calloc(8, 1)
+            let alt: Ptr = hub_doc_image_alt(text)
+            dl_parse_dims(alt, dims)
+            when alt != 0 as Ptr:
+                hub_free(alt)
+            let iw: I32 = ptr_read_i32(dims)
+            let ih: I32 = ptr_read_i32(ptr_add(dims, 4))
+            ptr_free(dims)
+            when iw > 0 && ih > 0:
+                bh = ih * w / iw
+                when bh > 4096:
+                    bh = 4096
+            else:
+                bh = 120
+            when bh < 24:
+                bh = 24
+        when bt == DOC_BLOCK_FIGURE:
+            let box: Ptr = ptr_calloc(5, 8)
+            let m: Ptr = ptr_calloc(6, 8)
+            dv_mat_identity(m)
+            dv_bounds(a, h, m, box)
+            ptr_free(m)
+            let has: I32 = ptr_read_i32(ptr_add(box, 32))
+            let fw: F64 = *(ptr_add(box, 16) as *F64) - *(box as *F64)
+            let fh: F64 = *(ptr_add(box, 24) as *F64) - *(ptr_add(box, 8) as *F64)
+            ptr_free(box)
+            when has == 1 && fw > 0.5 as F64 && fh > 0.5 as F64:
+                let sc: F64 = w as F64 / fw
+                bh = (fh * sc) as I32
+                when bh > 2048:
+                    bh = 2048
+            else:
+                bh = 120
+            when bh < 24:
+                bh = 24
+        when bt == DOC_BLOCK_EMBED:
+            lines = dl_wrap_lines(text, w, size, 0)
+            bh = lines * (size * 145 / 100) + 2
+        when bt == DOC_BLOCK_LINK || bt == DOC_BLOCK_HEADER || bt == DOC_BLOCK_FOOTER || bt == DOC_BLOCK_FOOTNOTE || bt == DOC_BLOCK_CAPTION:
+            lines = dl_wrap_lines(text, w, size, 0)
+            bh = lines * (size * 145 / 100) + 2
+        when bt == DOC_BLOCK_PARA:
+            lines = dl_wrap_lines(text, w, size, 0)
+            bh = lines * (size * 145 / 100) + 2
+        let owned: I32 = 0
+        when is_doc == 1 && bt != DOC_BLOCK_FIGURE:
+            owned = 1
+        dl_new_box(boxes, btype, lvl, x, y, w, bh, text, lines, size, indent, owned, runs_h, runcnt)
+        # 富块的文本是聚合出来的新串：排版表借用它，生命周期交给 IR 侧？
+        # 不：聚合串没人持有，直接挂在盒记录上，由 doc_layout_free 统一归还。
+        y = y + bh + DL_GAP
+        i = i + 1
+    ptr_write_i32(ptr_add(cell, 4), y + margin)
+    # 切片按值存进信封：push 改的是本地副本，收尾必须写回
+    *(ptr_add(cell, 8) as *HubSlice) = boxes
+    return cell
+
+fn doc_layout_width(l: Ptr) -> I32:
+    return ptr_read_i32(l)
+
+fn doc_layout_height(l: Ptr) -> I32:
+    return ptr_read_i32(ptr_add(l, 4))
+
+fn doc_layout_count(l: Ptr) -> I32:
+    let boxes: HubSlice = *(ptr_add(l, 8) as *HubSlice)
+    return slice_len(boxes)
+
+fn doc_layout_box(l: Ptr, i: I32) -> Ptr:
+    let boxes: HubSlice = *(ptr_add(l, 8) as *HubSlice)
+    return slice_get(boxes, i)
+
+# 释放：盒记录里由排版自己聚合出来的文本也要还
+fn doc_layout_free(l: Ptr) -> Void:
+    when l == 0 as Ptr:
+        return
+    let boxes: HubSlice = *(ptr_add(l, 8) as *HubSlice)
+    let cnt: I32 = slice_len(boxes)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let box: Ptr = slice_get(boxes, i)
+        let src: Ptr = ptr_read_ptr(ptr_add(box, 24))
+        when src != 0 as Ptr && ptr_read_i32(ptr_add(box, 44)) == 1:
+            hub_free(src)
+        i = i + 1
+    slice_free(boxes)
+    ptr_free(l)
+
+# ----------------------------------------------------------------
+# 三、导出：布局表 → SVG（无限画布的一张切片，高度 = 内容高）
+# ----------------------------------------------------------------
+
+fn dl_esc(out: HubSlice, s: Ptr) -> Void:
+    when s == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c == 38:
+            slice_wbyte(out, 38)
+            slice_wbyte(out, 97)
+            slice_wbyte(out, 109)
+            slice_wbyte(out, 112)
+            slice_wbyte(out, 59)
+        else when c == 60:
+            slice_wbyte(out, 38)
+            slice_wbyte(out, 108)
+            slice_wbyte(out, 116)
+            slice_wbyte(out, 59)
+        else when c == 62:
+            slice_wbyte(out, 38)
+            slice_wbyte(out, 103)
+            slice_wbyte(out, 116)
+            slice_wbyte(out, 59)
+        else:
+            slice_wbyte(out, c)
+        i = i + 1
+
+fn dl_num(out: HubSlice, v: I32) -> Void:
+    let s: Ptr = hub_text_cat_int("" as Ptr, v as I64)
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(s, i)) as I32)
+        i = i + 1
+    hub_free(s)
+
+# 逐行写 <text>（与 dl_wrap_lines 同一口径）
+fn dl_svg_text(out: HubSlice, text: Ptr, x: I32, y: I32, size: I32, avail: I32) -> Void:
+    when text == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(text)
+    let linebuf: HubSlice = slice_create(1, 128)
+    let cur: I32 = 0
+    let ly: I32 = y + size
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(text, i)) as I32
+        when c == 10:
+            dl_emit_line(out, linebuf, x, ly, size)
+            linebuf = slice_create(1, 128)
+            cur = 0
+            ly = ly + size * 145 / 100
+            i = i + 1
+            continue
+        let cw: I32 = dl_char_w(c, size)
+        when cur + cw > avail && slice_len(linebuf) > 0:
+            dl_emit_line(out, linebuf, x, ly, size)
+            linebuf = slice_create(1, 128)
+            cur = 0
+            ly = ly + size * 145 / 100
+        slice_wbyte(linebuf, c)
+        cur = cur + cw
+        i = i + 1
+    dl_emit_line(out, linebuf, x, ly, size)
+
+# 一行文本 → <text x y font-size>…</text>
+fn dl_emit_line(out: HubSlice, linebuf: HubSlice, x: I32, y: I32, size: I32) -> Void:
+    when slice_len(linebuf) == 0:
+        return
+    slice_wbyte(linebuf, 0)
+    let pre: Ptr = "<text x=\""
+    let pn: I32 = hub_strlen(pre)
+    let pi: I32 = 0
+    loop:
+        when pi >= pn:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(pre, pi)) as I32)
+        pi = pi + 1
+    dl_num(out, x)
+    let q1: Ptr = "\" y=\""
+    let q1n: I32 = hub_strlen(q1)
+    let q1i: I32 = 0
+    loop:
+        when q1i >= q1n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(q1, q1i)) as I32)
+        q1i = q1i + 1
+    dl_num(out, y)
+    let q2: Ptr = "\" font-size=\""
+    let q2n: I32 = hub_strlen(q2)
+    let q2i: I32 = 0
+    loop:
+        when q2i >= q2n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(q2, q2i)) as I32)
+        q2i = q2i + 1
+    dl_num(out, size)
+    let q3: Ptr = "\">"
+    let q3n: I32 = hub_strlen(q3)
+    let q3i: I32 = 0
+    loop:
+        when q3i >= q3n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(q3, q3i)) as I32)
+        q3i = q3i + 1
+    dl_esc(out, linebuf.data)
+    let q4: Ptr = "</text>\n"
+    let q4n: I32 = hub_strlen(q4)
+    let q4i: I32 = 0
+    loop:
+        when q4i >= q4n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(q4, q4i)) as I32)
+        q4i = q4i + 1
+
+# 折行后的各行文本：HubSlice 每项 8 字节存 Ptr；调用方逐项 hub_free。
+fn doc_layout_split(text: Ptr, avail: I32, size: I32) -> HubSlice:
+    let out: HubSlice = slice_create(8, 8)
+    when text == 0 as Ptr || avail <= 0:
+        return out
+    let n: I32 = hub_strlen(text)
+    let linebuf: HubSlice = slice_create(1, 128)
+    let cur: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i > n:
+            break
+        let c: I32 = 0
+        when i < n:
+            c = hub_ptr_read_u8(hub_ptr_add(text, i)) as I32
+        let cw: I32 = dl_char_w(c, size)
+        when i == n || c == 10 || cur + cw > avail:
+            when slice_len(linebuf) > 0:
+                let t: Ptr = ox_cstr_like(linebuf)
+                slice_push(out, t)
+            linebuf = slice_create(1, 128)
+            cur = 0
+            when i == n:
+                break
+            when c == 10:
+                i = i + 1
+                continue
+        when i == n:
+            break
+        slice_wbyte(linebuf, c)
+        cur = cur + cw
+        i = i + 1
+    return out
+
+# 切片转 NUL 结尾串（数据区交给返回指针，调用方负责释放）
+fn ox_cstr_like(s: HubSlice) -> Ptr:
+    slice_wbyte(s, 0)
+    return s.data
+
+fn dl_put(out: HubSlice, s: Ptr) -> Void:
+    when s == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(s, i)) as I32)
+        i = i + 1
+
+# tspan 的属性片段
+fn dl_span_attrs(out: HubSlice, st: I32) -> Void:
+    when (st & DOC_RUN_BOLD as I32) != 0:
+        dl_put(out, " font-weight=\"bold\"")
+    when (st & DOC_RUN_ITALIC as I32) != 0:
+        dl_put(out, " font-style=\"italic\"")
+    when (st & DOC_RUN_UNDERLINE as I32) != 0:
+        dl_put(out, " text-decoration=\"underline\"")
+    when (st & DOC_RUN_STRIKE as I32) != 0:
+        dl_put(out, " text-decoration=\"line-through\"")
+    when (st & DOC_RUN_CODE as I32) != 0:
+        dl_put(out, " font-family=\"monospace\"")
+    when (st & DOC_RUN_SUB as I32) != 0:
+        dl_put(out, " baseline-shift=\"sub\"")
+    when (st & DOC_RUN_SUP as I32) != 0:
+        dl_put(out, " baseline-shift=\"super\"")
+
+fn dl_text_open(out: HubSlice, x: I32, baseline: I32, size: I32) -> Void:
+    dl_put(out, "<text x=\"")
+    dl_num(out, x)
+    dl_put(out, "\" y=\"")
+    dl_num(out, baseline)
+    dl_put(out, "\" font-size=\"")
+    dl_num(out, size)
+    dl_put(out, "\">")
+
+# 富块：逐 run 输出，超宽即换行（与盒高同一折行口径的近似）
+fn dl_svg_rich(out: HubSlice, a: Ptr, runs_h: U64, x: I32, y0: I32, size: I32, avail: I32) -> Void:
+    let lh: I32 = size * 145 / 100
+    let ly: I32 = y0 + size
+    dl_text_open(out, x, ly, size)
+    let cur: I32 = 0
+    let open_style: I32 = 0 - 1
+    let has_content: I32 = 0
+    let cnt: I32 = ir_child_count(a, runs_h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let r: U64 = ir_child_at(a, runs_h, i)
+        let st: I32 = ir_tag(a, r) as I32
+        let tx: Ptr = ir_text_of(a, r)
+        let tn: I32 = hub_strlen(tx)
+        let j: I32 = 0
+        loop:
+            when j >= tn:
+                break
+            let c: I32 = hub_ptr_read_u8(hub_ptr_add(tx, j)) as I32
+            let cw: I32 = dl_char_w(c, size)
+            when cur + cw > avail && has_content == 1:
+                when open_style >= 0:
+                    dl_put(out, "</tspan>")
+                    open_style = 0 - 1
+                dl_put(out, "</text>\n")
+                ly = ly + lh
+                dl_text_open(out, x, ly, size)
+                cur = 0
+                has_content = 0
+            when open_style != st:
+                when open_style >= 0:
+                    dl_put(out, "</tspan>")
+                dl_put(out, "<tspan")
+                dl_span_attrs(out, st)
+                dl_put(out, ">")
+                open_style = st
+            # 只按 UTF-8 首字节记宽，续字节照写不记宽
+            when c < 128 || c >= 192:
+                cur = cur + cw
+            slice_wbyte(out, c)
+            has_content = 1
+            j = j + 1
+        i = i + 1
+    when open_style >= 0:
+        dl_put(out, "</tspan>")
+    dl_put(out, "</text>\n")
+
+fn doc_layout_to_svg(a: Ptr, l: Ptr) -> Ptr:
+    let out: HubSlice = slice_create(1, 1024)
+    let width: I32 = doc_layout_width(l)
+    let height: I32 = doc_layout_height(l)
+    let head: Ptr = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"" as Ptr
+    let hn: I32 = hub_strlen(head)
+    let hi: I32 = 0
+    loop:
+        when hi >= hn:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(head, hi)) as I32)
+        hi = hi + 1
+    dl_num(out, width)
+    let h2: Ptr = "\" height=\"" as Ptr
+    let h2n: I32 = hub_strlen(h2)
+    let h2i: I32 = 0
+    loop:
+        when h2i >= h2n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(h2, h2i)) as I32)
+        h2i = h2i + 1
+    dl_num(out, height)
+    let h3: Ptr = "\" viewBox=\"0 0 " as Ptr
+    let h3n: I32 = hub_strlen(h3)
+    let h3i: I32 = 0
+    loop:
+        when h3i >= h3n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(h3, h3i)) as I32)
+        h3i = h3i + 1
+    dl_num(out, width)
+    slice_wbyte(out, 32)
+    dl_num(out, height)
+    let h4: Ptr = "\"><rect width=\"" as Ptr
+    let h4n: I32 = hub_strlen(h4)
+    let h4i: I32 = 0
+    loop:
+        when h4i >= h4n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(h4, h4i)) as I32)
+        h4i = h4i + 1
+    dl_num(out, width)
+    let h5: Ptr = "\" height=\"" as Ptr
+    let h5n: I32 = hub_strlen(h5)
+    let h5i: I32 = 0
+    loop:
+        when h5i >= h5n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(h5, h5i)) as I32)
+        h5i = h5i + 1
+    dl_num(out, height)
+    let h6: Ptr = "\" fill=\"#ffffff\"/>" as Ptr
+    let h6n: I32 = hub_strlen(h6)
+    let h6i: I32 = 0
+    loop:
+        when h6i >= h6n:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(h6, h6i)) as I32)
+        h6i = h6i + 1
+    slice_wbyte(out, 10)
+    let cnt: I32 = doc_layout_count(l)
+    let bi: I32 = 0
+    loop:
+        when bi >= cnt:
+            break
+        let box: Ptr = doc_layout_box(l, bi)
+        let bt: I32 = dl_field(box, 0)
+        let lv: I32 = dl_field(box, 4)
+        let x: I32 = dl_field(box, 8)
+        let y: I32 = dl_field(box, 12)
+        let w: I32 = dl_field(box, 16)
+        let hgt: I32 = dl_field(box, 20)
+        let src: Ptr = ptr_read_ptr(ptr_add(box, 24))
+        let size: I32 = dl_field(box, 36)
+        let lines: I32 = dl_field(box, 32)
+        when bt == DL_BOX_RULE:
+            let rule: Ptr = "<line x1=\"" as Ptr
+            let rn: I32 = hub_strlen(rule)
+            let ri: I32 = 0
+            loop:
+                when ri >= rn:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(rule, ri)) as I32)
+                ri = ri + 1
+            dl_num(out, x)
+            let ry: Ptr = "\" y1=\"" as Ptr
+            let ryn: I32 = hub_strlen(ry)
+            let ryi: I32 = 0
+            loop:
+                when ryi >= ryn:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(ry, ryi)) as I32)
+                ryi = ryi + 1
+            dl_num(out, y)
+            let rx2: Ptr = "\" x2=\"" as Ptr
+            let rx2n: I32 = hub_strlen(rx2)
+            let rx2i: I32 = 0
+            loop:
+                when rx2i >= rx2n:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(rx2, rx2i)) as I32)
+                rx2i = rx2i + 1
+            dl_num(out, x + w)
+            let ry2: Ptr = "\" y2=\"" as Ptr
+            let ry2n: I32 = hub_strlen(ry2)
+            let ry2i: I32 = 0
+            loop:
+                when ry2i >= ry2n:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(ry2, ry2i)) as I32)
+                ry2i = ry2i + 1
+            dl_num(out, y)
+            let rend: Ptr = "\" stroke=\"#999999\"/>" as Ptr
+            let ren: I32 = hub_strlen(rend)
+            let rei: I32 = 0
+            loop:
+                when rei >= ren:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(rend, rei)) as I32)
+                rei = rei + 1
+            slice_wbyte(out, 10)
+        when bt == DL_BOX_PAGE:
+            let pg: Ptr = "<line x1=\"" as Ptr
+            let pgn: I32 = hub_strlen(pg)
+            let pgi: I32 = 0
+            loop:
+                when pgi >= pgn:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(pg, pgi)) as I32)
+                pgi = pgi + 1
+            dl_num(out, x)
+            let py: Ptr = "\" y1=\"" as Ptr
+            let pyn: I32 = hub_strlen(py)
+            let pyi: I32 = 0
+            loop:
+                when pyi >= pyn:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(py, pyi)) as I32)
+                pyi = pyi + 1
+            dl_num(out, y + 6)
+            let px2: Ptr = "\" x2=\"" as Ptr
+            let px2n: I32 = hub_strlen(px2)
+            let px2i: I32 = 0
+            loop:
+                when px2i >= px2n:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(px2, px2i)) as I32)
+                px2i = px2i + 1
+            dl_num(out, x + w)
+            let py2: Ptr = "\" y2=\"" as Ptr
+            let py2n: I32 = hub_strlen(py2)
+            let py2i: I32 = 0
+            loop:
+                when py2i >= py2n:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(py2, py2i)) as I32)
+                py2i = py2i + 1
+            dl_num(out, y + 6)
+            let pend: Ptr = "\" stroke=\"#cccccc\"/>" as Ptr
+            let pen: I32 = hub_strlen(pend)
+            let pei: I32 = 0
+            loop:
+                when pei >= pen:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(pend, pei)) as I32)
+                pei = pei + 1
+            slice_wbyte(out, 10)
+        when bt == DOC_BLOCK_IMAGE || bt == DOC_BLOCK_FIGURE || bt == DOC_BLOCK_TABLE:
+            let rect: Ptr = "<rect x=\"" as Ptr
+            let rcn: I32 = hub_strlen(rect)
+            let rci: I32 = 0
+            loop:
+                when rci >= rcn:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(rect, rci)) as I32)
+                rci = rci + 1
+            dl_num(out, x)
+            let ry3: Ptr = "\" y=\"" as Ptr
+            let ry3n: I32 = hub_strlen(ry3)
+            let ry3i: I32 = 0
+            loop:
+                when ry3i >= ry3n:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(ry3, ry3i)) as I32)
+                ry3i = ry3i + 1
+            dl_num(out, y)
+            let rw: Ptr = "\" width=\"" as Ptr
+            let rwn: I32 = hub_strlen(rw)
+            let rwi: I32 = 0
+            loop:
+                when rwi >= rwn:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(rw, rwi)) as I32)
+                rwi = rwi + 1
+            dl_num(out, w)
+            let rh: Ptr = "\" height=\"" as Ptr
+            let rhn: I32 = hub_strlen(rh)
+            let rhi: I32 = 0
+            loop:
+                when rhi >= rhn:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(rh, rhi)) as I32)
+                rhi = rhi + 1
+            dl_num(out, hgt)
+            let rend2: Ptr = "\" fill=\"#f2f2f2\" stroke=\"#bbbbbb\"/>" as Ptr
+            let rend2n: I32 = hub_strlen(rend2)
+            let rend2i: I32 = 0
+            loop:
+                when rend2i >= rend2n:
+                    break
+                slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(rend2, rend2i)) as I32)
+                rend2i = rend2i + 1
+            slice_wbyte(out, 10)
+        else:
+            # 列表项先画前缀
+            when bt == DOC_BLOCK_LIST || bt == DOC_BLOCK_OLIST:
+                let bx: I32 = x - 8
+                let bullet: Ptr = "•"
+                let bsz: I32 = size
+                dl_svg_text(out, bullet, bx, y, bsz, 32)
+            when bt == DOC_BLOCK_HEADING || bt == 255:
+                let hl: Ptr = "<rect x=\"" as Ptr
+                let hln: I32 = hub_strlen(hl)
+                let hli: I32 = 0
+                loop:
+                    when hli >= hln:
+                        break
+                    slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(hl, hli)) as I32)
+                    hli = hli + 1
+                dl_num(out, x)
+                let hy: Ptr = "\" y=\"" as Ptr
+                let hyn: I32 = hub_strlen(hy)
+                let hyi: I32 = 0
+                loop:
+                    when hyi >= hyn:
+                        break
+                    slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(hy, hyi)) as I32)
+                    hyi = hyi + 1
+                dl_num(out, y + hgt - 2)
+                let hw: Ptr = "\" width=\"" as Ptr
+                let hwn: I32 = hub_strlen(hw)
+                let hwi: I32 = 0
+                loop:
+                    when hwi >= hwn:
+                        break
+                    slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(hw, hwi)) as I32)
+                    hwi = hwi + 1
+                dl_num(out, w)
+                let hh: Ptr = "\" height=\"1\" fill=\"#555555\"/>" as Ptr
+                let hhn: I32 = hub_strlen(hh)
+                let hhi: I32 = 0
+                loop:
+                    when hhi >= hhn:
+                        break
+                    slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(hh, hhi)) as I32)
+                    hhi = hhi + 1
+                slice_wbyte(out, 10)
+            let runs_h2: U64 = ptr_read_u64(ptr_add(box, 48))
+            let runcnt2: I32 = ptr_read_i32(ptr_add(box, 56))
+            when runs_h2 != 0 as U64 && runcnt2 > 0:
+                dl_svg_rich(out, a, runs_h2, x, y, size, w)
+            else:
+                dl_svg_text(out, src, x, y, size, w)
+        bi = bi + 1
+    let close: Ptr = "</svg>"
+    let cn: I32 = hub_strlen(close)
+    let ci: I32 = 0
+    loop:
+        when ci >= cn:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(close, ci)) as I32)
+        ci = ci + 1
+    slice_wbyte(out, 0)
+    return out.data

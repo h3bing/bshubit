@@ -503,7 +503,8 @@ G_<族>_HEAD: Ptr                    # 单例链头，仅 __register/__unregiste
 （`tools/registry.bs` 把 DUP 当幂等成功，使 `tool_registry_init` 可重入）。
 
 **当前注册者**：`tools/registry.bs` → `tool_registry_init()` 一次挂载 read / write /
-edit / bash / compile / api_lookup / api_detail / plan **八行**（含 JSON schema 文本、`risk`、`approval`）。
+edit / bash / compile / api_lookup / api_detail / plan / mail_send / mail_read /
+notify / remember / doc **十三行**（含 JSON schema 文本、`risk`、`approval`）。
 它是**挂载点**，
 不再有第二份注册表。目录自描述经 `tool_registry_catalog(out_cap)` 输出。
 

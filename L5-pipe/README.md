@@ -32,7 +32,7 @@ L4 已经实现了各格式编解码、各网络协议、各文档渲染的具�
 
 ## 二、doc_pipe — 统一文档管道
 
-**二十八种格式**（json/csv/ini/toml/yaml/xml/html/markdown/table_md/svg/latex/rst/mermaid/txt/tsv/ndjson/jsonl/env/properties/commonmark/gfm/mdx/docx/xlsx/pptx/pdf/xhtml/mhtml）的编解码器
+**二十九种格式**（json/csv/ini/toml/yaml/xml/html/markdown/table_md/svg/latex/rst/mermaid/txt/tsv/ndjson/jsonl/env/properties/commonmark/gfm/mdx/docx/xlsx/pptx/pdf/xhtml/mhtml/docjson）的编解码器
 全部原生收发 **HubIrModel 信封**（arena + root 句柄，`header.type = HUB_IR_MODEL`）。
 （历史读数：2026-10-31 实测 `sed -n '/let G_DOC_OPS/,/^\]/p' L5-pipe/doc_pipe.bs | grep -c 'DocFormatOps {'` → **12**；本行此前写「九种」而 `svg`/`latex`/`rst` 三行自 2026-10-07/2026-10-11 起就在表里，属 §118「清单与实现对不上」。★2026-11-10 复测 → **13**：新增 `mermaid` 一行（文本 ⇄ IR，只到规范形文本为止）。★2026-12-01 新增 15 行 → **28**：文本/数据 6 + Markdown 方言 3 + Office/PDF 4 + 网页 2；二进制容器走 ZIP/PDF 文本子集，版面与图像未还原。）
 

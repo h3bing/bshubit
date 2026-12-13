@@ -2,7 +2,7 @@
 # @title: Office Open XML 文档格式族（docx / xlsx / pptx）
 # @layer: codec/document
 # @category: codec
-# @description: 三种 OOXML 容器经 ZIP 读条目后收敛到统一 IR：docx 落 DOC 块（Heading 级别、numPr 列表），xlsx 落 CSV 同形 MAP{columns, rows}，pptx 每页落 DOC 块；编码侧产最小合法 package（stored ZIP 条目）并由 hub_zip_encode 出字节
+# @description: 三种 OOXML 容器经 ZIP 读条目后收敛到统一 IR：docx 完整解析正文结构（styles.xml 标题级别、numbering.xml 列表级别与有序/无序、表格 gridSpan/vMerge、图像与 3D 资产提取、超链接、分页、页眉页脚、脚注尾注、docProps 元数据、DrawingML 形状与行内样式 run），xlsx 落 CSV 同形 MAP{columns, rows}，pptx 每页落 DOC 块（DrawingML 形状落图形块、行内样式落 run、主题色解析）；编码侧产合法 package（document/styles/numbering/footnotes/header/footer/core/app + stored ZIP 条目）并由 hub_zip_encode 出字节
 # @related: core.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs, L4-domain/compression/hub_zip.bs, L4-domain/codec/document/ooxml_util.bs
 # @ai_keywords: hub, docx, xlsx, pptx, ooxml, office, zip, 文档, 编解码, ir
 # @usage: doc_pipe_convert("docx","markdown",zip,n,out)；docx_decode(zip,n) -> HubIrModel
@@ -14,7 +14,9 @@ import "L1-base/hub_ptr.bs"
 import "L1-base/hub_text.bs"
 import "L2-structure/hub_ir.bs"
 import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_path.bs"
 import "L4-domain/document/hub_document.bs"
+import "L4-domain/document/doc_vector.bs"
 import "L4-domain/compression/hub_zip.bs"
 import "L4-domain/codec/document/ooxml_util.bs"
 import "L4-domain/codec/codec_registry.bs"
@@ -146,50 +148,86 @@ fn of_attr(src: Ptr, start: I32, end: I32, name: Ptr) -> Ptr:
         i = i + 1
     return 0 as Ptr
 # ----------------------------------------------------------------
-# 四、docx：word/document.xml ⇄ DOC 块
+# 四、docx：word/document.xml ⇄ DOC 块（2026-12 完整解析：正文 / 表格 /
+# 图像 / 超链接 / 页眉页脚 / 脚注尾注 / 分页 / 元数据）
+# 结构约定（与 hub_document.bs 的扩展块一致）：
+#   HEADING  level 在 tag 高位；LIST/OLIST  level = 列表嵌套级别；
+#   TABLE    text = 每行 "c1 | c2"；IMAGE text = "src\talt"；
+#   LINK     text = "href\tlabel"；META text = "key\tvalue"；
+#   FOOTNOTE text = "id\ttext"；HEADER/FOOTER/CAPTION 存正文。
 # ----------------------------------------------------------------
-# ----------------------------------------------------------------
-# 三、docx 图像提取：rels 映射 + ZIP 字节写盘
-# ----------------------------------------------------------------
-# 解析 word/_rels/document.xml.rels，返回 rId→Target 映射数组（arr[0]=rId1,arr[1]=tgt1,...大小写敏感），无 rels 返回 0
-fn of_docx_image_map(data: Ptr, n: I32) -> Ptr:
-    let cap: I32 = n * 4 + 65536
-    let xml: Ptr = hub_calloc(cap as U64, 1)
-    let rc: I32 = ox_read_entry(data, n, "word/_rels/document.xml.rels" as Ptr, xml, cap)
-    when rc < 0:
-        hub_free(xml)
-        return 0 as Ptr
-    let out: Ptr = hub_calloc(128, 8)
-    let cnt: I32 = 0
-    let pos: I32 = 0
+
+# 带边界判定的标签查找：`<w:tr` 不能命中 `<w:trPr`
+fn of_find_tag(s: Ptr, from: I32, to: I32, tag: Ptr) -> I32:
+    let tl: I32 = hub_strlen(tag)
+    let t: I32 = of_find_lim(s, from, to, tag)
     loop:
-        when cnt >= 16:
-            break
-        let t: I32 = of_find_lim(xml, pos, rc, "<Relationship" as Ptr)
         when t < 0:
-            break
-        let gt: I32 = ox_find(xml, rc, t, ">" as Ptr)
-        when gt < 0 || gt >= rc:
-            break
-        let id: Ptr = of_attr(xml, t, gt, "Id" as Ptr)
-        let target: Ptr = of_attr(xml, t, gt, "Target" as Ptr)
-        when id != 0 as Ptr && target != 0 as Ptr:
-            ptr_write_ptr(hub_ptr_add(out, cnt * 16), id)
-            ptr_write_ptr(hub_ptr_add(out, cnt * 16 + 8), target)
-            cnt = cnt + 1
-        pos = gt + 1
-    hub_free(xml)
-    when cnt == 0:
-        hub_free(out)
+            return -1
+        when t + tl >= to:
+            return -1
+        let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, t + tl))
+        when c == 62 || c == 32 || c == 47:
+            return t
+        t = of_find_lim(s, t + 1, to, tag)
+    return -1
+
+# 全空白（空格 / 制表 / 换行 / 回车）判定：分页段常只剩一个换行
+fn of_is_blank(s: Ptr) -> Bool:
+    when s == 0 as Ptr:
+        return true
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return true
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c != 32 && c != 9 && c != 10 && c != 13:
+            return false
+        i = i + 1
+    return true
+
+# 去首尾空白（空格 / 制表 / 换行 / 回车）
+fn of_trim(s: Ptr) -> Ptr:
+    when s == 0 as Ptr:
         return 0 as Ptr
-    return out
+    let n: I32 = hub_strlen(s)
+    let a: I32 = 0
+    let b: I32 = n
+    loop:
+        when a >= b:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, a)) as I32
+        when c != 32 && c != 9 && c != 10 && c != 13:
+            break
+        a = a + 1
+    loop:
+        when b <= a:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, b - 1)) as I32
+        when c != 32 && c != 9 && c != 10 && c != 13:
+            break
+        b = b - 1
+    let out: HubSlice = slice_create(1, b - a + 1)
+    let i: I32 = a
+    loop:
+        when i >= b:
+            break
+        slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(s, i)) as I32)
+        i = i + 1
+    let r: Ptr = ox_cstr(out)
+    # 所有权交给调用方：这里不再 slice_free（否则返回的 r 立刻悬垂）
+    return r
+
 # 从 ZIP 容器中按条目路径提取图像字节，写到磁盘 out_path；成功返回 out_path 副本、失败返回 0
 fn of_docx_extract_image(data: Ptr, n: I32, entry_path: Ptr, out_path: Ptr) -> Ptr:
-    let cap: I32 = n * 2 + 65536
-    let buf: Ptr = hub_calloc(cap as U64, 1)
-    let rn: I32 = ox_read_entry(data, n, entry_path, buf, cap)
-    when rn <= 0:
-        hub_free(buf)
+    let xn: Ptr = ptr_calloc(4, 1)
+    let buf: Ptr = of_read(data, n, entry_path, xn)
+    let rn: I32 = ptr_read_i32(xn)
+    ptr_free(xn)
+    when buf == 0 as Ptr || rn <= 0:
+        when buf != 0 as Ptr:
+            hub_free(buf)
         return 0 as Ptr
     let f: Ptr = hub_file_open(out_path, 1 as U8)
     when f == 0 as Ptr:
@@ -203,176 +241,2332 @@ fn of_docx_extract_image(data: Ptr, n: I32, entry_path: Ptr, out_path: Ptr) -> P
         return 0 as Ptr
     return hub_strdup(out_path)
 
-fn of_w_para_start(s: Ptr, n: I32, from: I32) -> I32:
+# 包内条目读取：按中央目录里的原始大小精确分配（不再用 n*4 猜容量）
+fn of_read(data: Ptr, n: I32, name: Ptr, outn: Ptr) -> Ptr:    let z: HubZip = hub_zip_parse(data, n)
+    when z.last_error != 0:
+        hub_zip_free(z)
+        return 0 as Ptr
+    let e: Ptr = hub_zip_find(z, name)
+    when e == 0 as Ptr:
+        hub_zip_free(z)
+        return 0 as Ptr
+    let sz: I32 = ptr_read_u64(hub_ptr_add(e, 40)) as I32
+    let buf: Ptr = hub_calloc(sz as U64 + 1, 1)
+    let rc: I32 = hub_zip_entry_data(z, e, buf, sz)
+    hub_zip_free(z)
+    when rc < 0:
+        hub_free(buf)
+        return 0 as Ptr
+    *(outn as *I32) = rc
+    return buf
+
+# 关系 Target → 包内条目路径：绝对路径去前导 '/'，相对路径挂 word/
+fn of_part_path(t: Ptr) -> Ptr:
+    when t == 0 as Ptr:
+        return 0 as Ptr
+    when hub_ptr_read_u8(t) as I32 == 47:
+        return hub_strdup(hub_ptr_add(t, 1))
+    return hub_text_cat2("word/" as Ptr, t)
+
+fn of_basename(p: Ptr) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(p)
+    let i: I32 = n
+    loop:
+        when i <= 0:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(p, i - 1)) as I32 == 47:
+            break
+        i = i - 1
+    return hub_ptr_add(p, i)
+
+fn of_ends_with(s: Ptr, suffix: Ptr) -> Bool:
+    when s == 0 as Ptr || suffix == 0 as Ptr:
+        return false
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(suffix)
+    when m <= 0 || m > n:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= m:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(s, n - m + i)) != hub_ptr_read_u8(hub_ptr_add(suffix, i)):
+            return false
+        i = i + 1
+    return true
+
+fn of_atoi(s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(s)
+    let v: I32 = 0
+    let i: I32 = 0
+    let neg: I32 = 0
+    when n > 0 && hub_ptr_read_u8(s) as I32 == 45:
+        neg = 1
+        i = 1
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c < 48 || c > 57:
+            break
+        v = v * 10 + (c - 48)
+        i = i + 1
+    when neg == 1:
+        return 0 - v
+    return v
+
+# 通用成对标签收尾：from 必须指向开标签；返回配平的闭标签位置，-1 = 未闭合
+fn of_match_end(xml: Ptr, from: I32, to: I32, open: Ptr, close: Ptr) -> I32:
+    let depth: I32 = 0
     let i: I32 = from
     loop:
-        when i + 4 >= n:
+        let op: I32 = of_find_tag(xml, i, to, open)
+        let cl: I32 = of_find_lim(xml, i, to, close)
+        when cl < 0:
             return -1
-        when hub_ptr_read_u8(hub_ptr_add(s, i)) == 60 && hub_ptr_read_u8(hub_ptr_add(s, i + 1)) == 119 && hub_ptr_read_u8(hub_ptr_add(s, i + 2)) == 58 && hub_ptr_read_u8(hub_ptr_add(s, i + 3)) == 112:
-            let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, i + 4))
-            when c == 62 || c == 32 || c == 47:
-                return i
-        i = i + 1
+        when op >= 0 && op < cl:
+            depth = depth + 1
+            i = op + hub_strlen(open)
+            continue
+        depth = depth - 1
+        when depth <= 0:
+            return cl
+        i = cl + hub_strlen(close)
     return -1
 
-fn of_w_para_text(s: Ptr, from: I32, to: I32) -> Ptr:
+# ----------------------------------------------------------------
+# 四之一、关系表：word/_rels/document.xml.rels
+# 记录 24 字节：id @0 / type @8 / target @16（三者都堆分配）
+# ----------------------------------------------------------------
+const OF_REL_SIZE = 24
+const OF_REL_CAP  = 256
+
+fn of_rels(data: Ptr, n: I32, cnt_out: Ptr) -> Ptr:
+    return of_rels_at(data, n, "word/_rels/document.xml.rels" as Ptr, cnt_out)
+
+fn of_rels_at(data: Ptr, n: I32, entry: Ptr, cnt_out: Ptr) -> Ptr:
+    let xn: Ptr = ptr_calloc(4, 1)
+    let xml: Ptr = of_read(data, n, entry, xn)
+    let xlen: I32 = ptr_read_i32(xn)
+    ptr_free(xn)
+    when xml == 0 as Ptr:
+        return 0 as Ptr
+    let arr: Ptr = hub_calloc(OF_REL_CAP as U64, OF_REL_SIZE as U64)
+    let cnt: I32 = 0
+    let pos: I32 = 0
+    loop:
+        when cnt >= OF_REL_CAP:
+            break
+        let t: I32 = of_find_lim(xml, pos, xlen, "<Relationship" as Ptr)
+        when t < 0:
+            break
+        let gt: I32 = ox_find(xml, xlen, t, ">" as Ptr)
+        when gt < 0 || gt >= xlen:
+            break
+        let id: Ptr = of_attr(xml, t, gt, "Id" as Ptr)
+        let ty: Ptr = of_attr(xml, t, gt, "Type" as Ptr)
+        let tg: Ptr = of_attr(xml, t, gt, "Target" as Ptr)
+        when id != 0 as Ptr && tg != 0 as Ptr:
+            ptr_write_ptr(hub_ptr_add(arr, cnt * OF_REL_SIZE), id)
+            ptr_write_ptr(hub_ptr_add(arr, cnt * OF_REL_SIZE + 8), ty)
+            ptr_write_ptr(hub_ptr_add(arr, cnt * OF_REL_SIZE + 16), tg)
+            cnt = cnt + 1
+        else:
+            when id != 0 as Ptr:
+                hub_free(id)
+            when ty != 0 as Ptr:
+                hub_free(ty)
+            when tg != 0 as Ptr:
+                hub_free(tg)
+        pos = gt + 1
+    hub_free(xml)
+    *(cnt_out as *I32) = cnt
+    return arr
+
+fn of_rels_free(arr: Ptr, cnt: I32) -> Void:
+    when arr == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let id: Ptr = ptr_read_ptr(hub_ptr_add(arr, i * OF_REL_SIZE))
+        let ty: Ptr = ptr_read_ptr(hub_ptr_add(arr, i * OF_REL_SIZE + 8))
+        let tg: Ptr = ptr_read_ptr(hub_ptr_add(arr, i * OF_REL_SIZE + 16))
+        when id != 0 as Ptr:
+            hub_free(id)
+        when ty != 0 as Ptr:
+            hub_free(ty)
+        when tg != 0 as Ptr:
+            hub_free(tg)
+        i = i + 1
+    hub_free(arr)
+
+# 按 id 找 target（借用指针，不复制）
+fn of_rel_target(arr: Ptr, cnt: I32, id: Ptr) -> Ptr:
+    when arr == 0 as Ptr || id == 0 as Ptr:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return 0 as Ptr
+        let rid: Ptr = ptr_read_ptr(hub_ptr_add(arr, i * OF_REL_SIZE))
+        when rid != 0 as Ptr && hub_str_eq(rid, id):
+            return ptr_read_ptr(hub_ptr_add(arr, i * OF_REL_SIZE + 16))
+        i = i + 1
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 四之二、样式表：word/styles.xml
+# 记录 24 字节：styleId @0 / name @8 / level @16（0=非标题，1-9=标题级别，
+# 100=文档标题）/ flags @20
+# ----------------------------------------------------------------
+const OF_STYLE_SIZE = 24
+const OF_STYLE_CAP  = 512
+const OF_STYLE_TITLE = 100
+
+# 从 "Heading 2" / "heading2" / "标题 2" 这类名字里取级别；无数字按 1
+fn of_name_level(s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(s)
+    let h: I32 = ox_find(s, n, 0, "Heading" as Ptr)
+    let skip: I32 = 7
+    when h < 0:
+        h = ox_find(s, n, 0, "heading" as Ptr)
+    when h < 0:
+        h = ox_find(s, n, 0, "标题" as Ptr)
+        skip = 6
+    when h < 0:
+        when ox_find(s, n, 0, "Title" as Ptr) >= 0:
+            return OF_STYLE_TITLE
+        when ox_find(s, n, 0, "title" as Ptr) >= 0:
+            return OF_STYLE_TITLE
+        return 0
+    let i: I32 = h + skip
+    loop:
+        when i >= n:
+            return 1
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c >= 49 && c <= 57:
+            return c - 48
+        when c != 32 && c != 45:
+            return 1
+        i = i + 1
+    return 1
+
+fn of_styles(data: Ptr, n: I32, cnt_out: Ptr) -> Ptr:
+    let xn: Ptr = ptr_calloc(4, 1)
+    let xml: Ptr = of_read(data, n, "word/styles.xml" as Ptr, xn)
+    let xlen: I32 = ptr_read_i32(xn)
+    ptr_free(xn)
+    when xml == 0 as Ptr:
+        return 0 as Ptr
+    let arr: Ptr = hub_calloc(OF_STYLE_CAP as U64, OF_STYLE_SIZE as U64)
+    let cnt: I32 = 0
+    let pos: I32 = 0
+    loop:
+        when cnt >= OF_STYLE_CAP:
+            break
+        let t: I32 = of_find_tag(xml, pos, xlen, "<w:style" as Ptr)
+        when t < 0:
+            break
+        let gt: I32 = ox_find(xml, xlen, t, ">" as Ptr)
+        when gt < 0:
+            break
+        let e: I32 = of_find_lim(xml, gt, xlen, "</w:style>" as Ptr)
+        when e < 0:
+            break
+        let sid: Ptr = of_attr(xml, t, gt, "w:styleId" as Ptr)
+        when sid != 0 as Ptr:
+            let nm: Ptr = 0 as Ptr
+            let np: I32 = of_find_lim(xml, gt, e, "<w:name" as Ptr)
+            when np >= 0:
+                let ngt: I32 = ox_find(xml, e, np, ">" as Ptr)
+                when ngt > 0:
+                    nm = of_attr(xml, np, ngt, "w:val" as Ptr)
+            let lvl: I32 = 0
+            let ol: I32 = of_find_lim(xml, gt, e, "<w:outlineLvl" as Ptr)
+            when ol >= 0:
+                let og: I32 = ox_find(xml, e, ol, ">" as Ptr)
+                when og > 0:
+                    let ov: Ptr = of_attr(xml, ol, og, "w:val" as Ptr)
+                    when ov != 0 as Ptr:
+                        let ovl: I32 = of_atoi(ov) + 1
+                        when ovl >= 1 && ovl <= 9:
+                            lvl = ovl
+                        hub_free(ov)
+            when lvl == 0:
+                lvl = of_name_level(sid)
+            when lvl == 0 && nm != 0 as Ptr:
+                lvl = of_name_level(nm)
+            ptr_write_ptr(hub_ptr_add(arr, cnt * OF_STYLE_SIZE), sid)
+            ptr_write_ptr(hub_ptr_add(arr, cnt * OF_STYLE_SIZE + 8), nm)
+            ptr_write_i32(hub_ptr_add(arr, cnt * OF_STYLE_SIZE + 16), lvl)
+            cnt = cnt + 1
+        pos = e + 9
+    hub_free(xml)
+    *(cnt_out as *I32) = cnt
+    return arr
+
+fn of_styles_free(arr: Ptr, cnt: I32) -> Void:
+    when arr == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let id: Ptr = ptr_read_ptr(hub_ptr_add(arr, i * OF_STYLE_SIZE))
+        let nm: Ptr = ptr_read_ptr(hub_ptr_add(arr, i * OF_STYLE_SIZE + 8))
+        when id != 0 as Ptr:
+            hub_free(id)
+        when nm != 0 as Ptr:
+            hub_free(nm)
+        i = i + 1
+    hub_free(arr)
+
+fn of_style_level(arr: Ptr, cnt: I32, id: Ptr) -> I32:
+    when arr == 0 as Ptr || id == 0 as Ptr:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return 0
+        let sid: Ptr = ptr_read_ptr(hub_ptr_add(arr, i * OF_STYLE_SIZE))
+        when sid != 0 as Ptr && hub_str_eq(sid, id):
+            return ptr_read_i32(hub_ptr_add(arr, i * OF_STYLE_SIZE + 16))
+        i = i + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 四之三、编号表：word/numbering.xml
+#   num_map[numId] = abstractNumId（4 字节/项，-1 = 未定义）
+#   lvl_fmt[(abstractNumId*9)+ilvl] = 1 有序 / 0 无序 / -1 未定义
+# ----------------------------------------------------------------
+const OF_NUM_MAX = 256
+const OF_ABS_MAX = 512
+
+fn of_numbering(data: Ptr, n: I32, num_map: Ptr, lvl_fmt: Ptr) -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= OF_NUM_MAX:
+            break
+        ptr_write_i32(hub_ptr_add(num_map, i * 4), -1)
+        i = i + 1
+    i = 0
+    loop:
+        when i >= OF_ABS_MAX * 9:
+            break
+        ptr_write_i32(hub_ptr_add(lvl_fmt, i * 4), -1)
+        i = i + 1
+    let xn: Ptr = ptr_calloc(4, 1)
+    let xml: Ptr = of_read(data, n, "word/numbering.xml" as Ptr, xn)
+    let xlen: I32 = ptr_read_i32(xn)
+    ptr_free(xn)
+    when xml == 0 as Ptr:
+        return
+    # 第一遍：abstractNum → 每级 numFmt
+    let pos: I32 = 0
+    loop:
+        let t: I32 = of_find_tag(xml, pos, xlen, "<w:abstractNum" as Ptr)
+        when t < 0:
+            break
+        let gt: I32 = ox_find(xml, xlen, t, ">" as Ptr)
+        when gt < 0:
+            break
+        let e: I32 = of_find_lim(xml, gt, xlen, "</w:abstractNum>" as Ptr)
+        when e < 0:
+            break
+        let aidp: Ptr = of_attr(xml, t, gt, "w:abstractNumId" as Ptr)
+        let aid: I32 = of_atoi(aidp)
+        when aidp != 0 as Ptr:
+            hub_free(aidp)
+        let lp: I32 = gt
+        loop:
+            let lt: I32 = of_find_tag(xml, lp, e, "<w:lvl" as Ptr)
+            when lt < 0:
+                break
+            let lgt: I32 = ox_find(xml, e, lt, ">" as Ptr)
+            when lgt < 0:
+                break
+            let le: I32 = of_find_lim(xml, lgt, e, "</w:lvl>" as Ptr)
+            when le < 0:
+                break
+            let ilp: Ptr = of_attr(xml, lt, lgt, "w:ilvl" as Ptr)
+            let ilv: I32 = of_atoi(ilp)
+            when ilp != 0 as Ptr:
+                hub_free(ilp)
+            let ord: I32 = 0
+            let nf: I32 = of_find_lim(xml, lgt, le, "<w:numFmt" as Ptr)
+            when nf >= 0:
+                let ngt: I32 = ox_find(xml, le, nf, ">" as Ptr)
+                when ngt > 0:
+                    let nv: Ptr = of_attr(xml, nf, ngt, "w:val" as Ptr)
+                    when nv != 0 as Ptr:
+                        when hub_str_eq(nv, "bullet") == false:
+                            ord = 1
+                        hub_free(nv)
+            when aid >= 0 && aid < OF_ABS_MAX && ilv >= 0 && ilv < 9:
+                ptr_write_i32(hub_ptr_add(lvl_fmt, (aid * 9 + ilv) * 4), ord)
+            lp = le + 7
+        pos = e + 16
+    # 第二遍：num → abstractNum
+    pos = 0
+    loop:
+        let t: I32 = of_find_tag(xml, pos, xlen, "<w:num" as Ptr)
+        when t < 0:
+            break
+        let gt: I32 = ox_find(xml, xlen, t, ">" as Ptr)
+        when gt < 0:
+            break
+        let e: I32 = of_find_lim(xml, gt, xlen, "</w:num>" as Ptr)
+        when e < 0:
+            break
+        let nidp: Ptr = of_attr(xml, t, gt, "w:numId" as Ptr)
+        let nid: I32 = of_atoi(nidp)
+        when nidp != 0 as Ptr:
+            hub_free(nidp)
+        let ab: I32 = of_find_lim(xml, gt, e, "<w:abstractNumId" as Ptr)
+        when ab >= 0 && nid >= 0 && nid < OF_NUM_MAX:
+            let agt: I32 = ox_find(xml, e, ab, ">" as Ptr)
+            when agt > 0:
+                let av: Ptr = of_attr(xml, ab, agt, "w:val" as Ptr)
+                when av != 0 as Ptr:
+                    ptr_write_i32(hub_ptr_add(num_map, nid * 4), of_atoi(av))
+                    hub_free(av)
+        pos = e + 8
+    hub_free(xml)
+
+# 列表项是否有序（0 无序 / 1 有序）；未知按无序
+fn of_num_level(num_map: Ptr, lvl_fmt: Ptr, numid: I32, ilvl: I32) -> I32:
+    when num_map == 0 as Ptr || lvl_fmt == 0 as Ptr:
+        return 0
+    when numid < 0 || numid >= OF_NUM_MAX:
+        return 0
+    let abs: I32 = ptr_read_i32(hub_ptr_add(num_map, numid * 4))
+    when abs < 0 || abs >= OF_ABS_MAX:
+        return 0
+    let l: I32 = ilvl
+    when l < 0:
+        l = 0
+    when l > 8:
+        l = 8
+    let f: I32 = ptr_read_i32(hub_ptr_add(lvl_fmt, (abs * 9 + l) * 4))
+    when f <= 0:
+        return 0
+    return f
+
+# ----------------------------------------------------------------
+# 四之四、元数据：docProps/core.xml + docProps/app.xml
+# ----------------------------------------------------------------
+fn of_meta_add(a: Ptr, root: U64, key: Ptr, val: Ptr) -> Void:
+    when val == 0 as Ptr || hub_strlen(val) == 0:
+        return
+    let t: Ptr = hub_doc_pair_text(key, val)
+    of_add(a, root, DOC_BLOCK_META as U8, 0, t)
+
+fn of_meta_tag(xml: Ptr, xlen: I32, a: Ptr, root: U64, tag: Ptr, key: Ptr) -> Void:
+    let v: Ptr = ox_tag_content(xml, xlen, 0, tag)
+    when v != 0 as Ptr && hub_strlen(v) > 0:
+        of_meta_add(a, root, key, v)
+    else:
+        when v != 0 as Ptr:
+            hub_free(v)
+
+fn of_metadata(data: Ptr, n: I32, a: Ptr, root: U64) -> Void:
+    let xn: Ptr = ptr_calloc(4, 1)
+    let xml: Ptr = of_read(data, n, "docProps/core.xml" as Ptr, xn)
+    let xlen: I32 = ptr_read_i32(xn)
+    when xml != 0 as Ptr:
+        of_meta_tag(xml, xlen, a, root, "<dc:title" as Ptr, "title" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<dc:creator" as Ptr, "author" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<dc:subject" as Ptr, "subject" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<dc:description" as Ptr, "description" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<cp:keywords" as Ptr, "keywords" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<cp:category" as Ptr, "category" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<cp:lastModifiedBy" as Ptr, "lastModifiedBy" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<dcterms:created" as Ptr, "created" as Ptr)
+        of_meta_tag(xml, xlen, a, root, "<dcterms:modified" as Ptr, "modified" as Ptr)
+        hub_free(xml)
+    let xml2: Ptr = of_read(data, n, "docProps/app.xml" as Ptr, xn)
+    let xlen2: I32 = ptr_read_i32(xn)
+    when xml2 != 0 as Ptr:
+        of_meta_tag(xml2, xlen2, a, root, "<Application" as Ptr, "application" as Ptr)
+        of_meta_tag(xml2, xlen2, a, root, "<Company" as Ptr, "company" as Ptr)
+        of_meta_tag(xml2, xlen2, a, root, "<AppVersion" as Ptr, "appVersion" as Ptr)
+        of_meta_tag(xml2, xlen2, a, root, "<Pages" as Ptr, "pages" as Ptr)
+        of_meta_tag(xml2, xlen2, a, root, "<Words" as Ptr, "words" as Ptr)
+        hub_free(xml2)
+    ptr_free(xn)
+
+# ----------------------------------------------------------------
+# 四之五、段落文本：w:t / w:tab / w:br / w:cr / w:noBreakHyphen /
+# w:footnoteReference / w:endnoteReference；mc:Fallback 整体跳过（防重复）
+# ----------------------------------------------------------------
+fn of_find_any(s: Ptr, from: I32, to: I32, a: Ptr, b: Ptr, c: Ptr, d: Ptr, e: Ptr, f: Ptr, g: Ptr, h: Ptr) -> I32:
+    let best: I32 = of_find_tag(s, from, to, a)
+    let q: I32 = of_find_tag(s, from, to, b)
+    when q >= 0 && (best < 0 || q < best):
+        best = q
+    q = of_find_tag(s, from, to, c)
+    when q >= 0 && (best < 0 || q < best):
+        best = q
+    q = of_find_tag(s, from, to, d)
+    when q >= 0 && (best < 0 || q < best):
+        best = q
+    q = of_find_tag(s, from, to, e)
+    when q >= 0 && (best < 0 || q < best):
+        best = q
+    q = of_find_tag(s, from, to, f)
+    when q >= 0 && (best < 0 || q < best):
+        best = q
+    q = of_find_tag(s, from, to, g)
+    when q >= 0 && (best < 0 || q < best):
+        best = q
+    q = of_find_tag(s, from, to, h)
+    when q >= 0 && (best < 0 || q < best):
+        best = q
+    return best
+
+fn of_w_text(xml: Ptr, from: I32, to: I32) -> Ptr:
     let out: HubSlice = slice_create(1, 128)
     let i: I32 = from
     loop:
         when i >= to:
             break
-        let t: I32 = of_find_lim(s, i, to, "<w:t" as Ptr)
-        let tab: I32 = of_find_lim(s, i, to, "<w:tab/>" as Ptr)
-        let br: I32 = of_find_lim(s, i, to, "<w:br/>" as Ptr)
-        let best: I32 = t
-        when tab >= 0 && (best < 0 || tab < best):
-            best = tab
-        when br >= 0 && (best < 0 || br < best):
-            best = br
+        let best: I32 = of_find_any(xml, i, to,
+            "<w:t" as Ptr, "<w:tab" as Ptr, "<w:br" as Ptr, "<w:cr" as Ptr,
+            "<w:noBreakHyphen" as Ptr, "<w:footnoteReference" as Ptr,
+            "<w:endnoteReference" as Ptr, "<mc:Fallback" as Ptr)
         when best < 0:
             break
-        when best == tab:
+        when of_find_tag(xml, best, to, "<mc:Fallback" as Ptr) == best:
+            let fe: I32 = of_find_lim(xml, best, to, "</mc:Fallback>" as Ptr)
+            when fe < 0:
+                break
+            i = fe + 13
+            continue
+        when of_find_tag(xml, best, to, "<w:tab" as Ptr) == best:
             slice_wbyte(out, 9)
-            i = best + 8
+            let tg: I32 = ox_find(xml, to, best, ">" as Ptr)
+            i = tg + 1
             continue
-        when best == br:
+        when of_find_tag(xml, best, to, "<w:br" as Ptr) == best:
+            let bg: I32 = ox_find(xml, to, best, ">" as Ptr)
+            # 分页也留一个换行：块级 PAGE 另行发出，但段内文字不能被粘成一行
             slice_wbyte(out, 10)
-            i = best + 7
+            i = bg + 1
             continue
-        let gt: I32 = ox_find(s, to, best, ">" as Ptr)
+        when of_find_tag(xml, best, to, "<w:cr" as Ptr) == best:
+            slice_wbyte(out, 10)
+            let cg: I32 = ox_find(xml, to, best, ">" as Ptr)
+            i = cg + 1
+            continue
+        when of_find_tag(xml, best, to, "<w:noBreakHyphen" as Ptr) == best:
+            slice_wbyte(out, 45)
+            let hg: I32 = ox_find(xml, to, best, ">" as Ptr)
+            i = hg + 1
+            continue
+        when of_find_tag(xml, best, to, "<w:footnoteReference" as Ptr) == best:
+            let fg: I32 = ox_find(xml, to, best, ">" as Ptr)
+            let fid: Ptr = of_attr(xml, best, fg, "w:id" as Ptr)
+            when fid != 0 as Ptr:
+                slice_wbyte(out, 91)
+                ox_puts(out, fid)
+                slice_wbyte(out, 93)
+                hub_free(fid)
+            i = fg + 1
+            continue
+        when of_find_tag(xml, best, to, "<w:endnoteReference" as Ptr) == best:
+            let eg: I32 = ox_find(xml, to, best, ">" as Ptr)
+            let eid: Ptr = of_attr(xml, best, eg, "w:id" as Ptr)
+            when eid != 0 as Ptr:
+                slice_wbyte(out, 91)
+                ox_puts(out, eid)
+                slice_wbyte(out, 93)
+                hub_free(eid)
+            i = eg + 1
+            continue
+        # <w:t ...>text</w:t>
+        let gt: I32 = ox_find(xml, to, best, ">" as Ptr)
         when gt < 0 || gt >= to:
             break
-        let end: I32 = of_find_lim(s, gt + 1, to, "</w:t>" as Ptr)
+        let end: I32 = of_find_lim(xml, gt + 1, to, "</w:t>" as Ptr)
         when end < 0:
-            break
-        ox_puts(out, ox_unescape(hub_ptr_add(s, gt + 1), end - gt - 1))
+            # 自闭合 <w:t/>
+            i = gt + 1
+            continue
+        ox_puts(out, ox_unescape(hub_ptr_add(xml, gt + 1), end - gt - 1))
         i = end + 6
     return ox_cstr(out)
 
-fn of_w_heading(s: Ptr, from: I32, to: I32) -> I32:
-    let p: I32 = of_find_lim(s, from, to, "Heading" as Ptr)
-    when p < 0:
-        return 0
-    let c: U8 = hub_ptr_read_u8(hub_ptr_add(s, p + 7))
-    when c >= 49 && c <= 54:
-        return (c - 48) as I32
-    return 1
-
-fn docx_decode(data: Ptr, n: I32) -> Ptr:
-    when data == 0 as Ptr || n <= 0:
-        return 0 as Ptr
-    let cap: I32 = n * 4 + 65536
-    let xml: Ptr = hub_calloc(cap as U64, 1)
-    let xlen: I32 = ox_read_entry(data, n, "word/document.xml" as Ptr, xml, cap)
-    when xlen <= 0:
-        hub_free(xml)
-        return 0 as Ptr
-    let a: Ptr = ir_arena_create(64)
-    let root: U64 = ir_doc(a)
-    ir_set_root(a, root)
-    # 图像映射：rId → Target（词素如 media/image1.png）
-    let img_map: Ptr = of_docx_image_map(data, n)
-    let pos: I32 = 0
+# 单元格文本：多个 <w:p> 之间以一个空格连接
+fn of_cell_text(xml: Ptr, from: I32, to: I32) -> Ptr:
+    let out: HubSlice = slice_create(1, 64)
+    let pos: I32 = from
+    let first: I32 = 1
     loop:
-        let p: I32 = of_w_para_start(xml, xlen, pos)
+        let p: I32 = of_find_tag(xml, pos, to, "<w:p" as Ptr)
         when p < 0:
             break
-        let e: I32 = ox_find(xml, xlen, p, "</w:p>" as Ptr)
+        let e: I32 = of_match_end(xml, p, to, "<w:p" as Ptr, "</w:p>" as Ptr)
         when e < 0:
             break
-        # 图像检测：段落内有 <wp:inline> 或 <wp:anchor> → 提取 r:embed
-        let has_img: I32 = 0
+        let t: Ptr = of_w_text(xml, p, e)
+        when hub_strlen(t) > 0:
+            when first == 0:
+                ox_puts(out, " " as Ptr)
+            ox_puts(out, t)
+            first = 0
+        hub_free(t)
+        pos = e + 6
+    return ox_cstr(out)
+
+# ----------------------------------------------------------------
+# 四之六、表格：<w:tbl> → "c1 | c2\n..."（嵌套表按最外层收；gridSpan 补空列；
+# vMerge 延续格留空；单元格多段落以空格连）
+# ----------------------------------------------------------------
+fn of_table_text(xml: Ptr, xlen: I32, tp: I32) -> Ptr:
+    let tend: I32 = of_match_end(xml, tp, xlen, "<w:tbl" as Ptr, "</w:tbl>" as Ptr)
+    when tend < 0:
+        return 0 as Ptr
+    let rows: HubSlice = slice_create(1, 256)
+    let rpos: I32 = tp
+    loop:
+        let tr: I32 = of_find_tag(xml, rpos, tend, "<w:tr" as Ptr)
+        when tr < 0:
+            break
+        let tre: I32 = of_match_end(xml, tr, tend, "<w:tr" as Ptr, "</w:tr>" as Ptr)
+        when tre < 0:
+            break
+        let row: HubSlice = slice_create(1, 128)
+        let cpos: I32 = tr
+        let nc: I32 = 0
+        loop:
+            let tc: I32 = of_find_tag(xml, cpos, tre, "<w:tc" as Ptr)
+            when tc < 0:
+                break
+            let tce: I32 = of_match_end(xml, tc, tre, "<w:tc" as Ptr, "</w:tc>" as Ptr)
+            when tce < 0:
+                break
+            let span: I32 = 1
+            let gs: I32 = of_find_lim(xml, tc, tce, "<w:gridSpan" as Ptr)
+            when gs >= 0:
+                let ggt: I32 = ox_find(xml, tce, gs, ">" as Ptr)
+                let gv: Ptr = of_attr(xml, gs, ggt, "w:val" as Ptr)
+                when gv != 0 as Ptr:
+                    span = of_atoi(gv)
+                    hub_free(gv)
+                when span < 1:
+                    span = 1
+            let cont: I32 = 0
+            let vm: I32 = of_find_lim(xml, tc, tce, "<w:vMerge" as Ptr)
+            when vm >= 0:
+                let vgt: I32 = ox_find(xml, tce, vm, ">" as Ptr)
+                let vv: Ptr = of_attr(xml, vm, vgt, "w:val" as Ptr)
+                when vv == 0 as Ptr || hub_str_eq(vv, "continue"):
+                    cont = 1
+                when vv != 0 as Ptr:
+                    hub_free(vv)
+            let raw: Ptr = of_cell_text(xml, tc, tce)
+            let txt: Ptr = of_trim(raw)
+            hub_free(raw)
+            when nc > 0:
+                ox_puts(row, " | " as Ptr)
+            when cont == 0:
+                ox_puts(row, txt)
+            hub_free(txt)
+            nc = nc + 1
+            let k: I32 = 1
+            loop:
+                when k >= span:
+                    break
+                ox_puts(row, " | " as Ptr)
+                nc = nc + 1
+                k = k + 1
+            cpos = tce + 7
+        when nc > 0:
+            when slice_len(rows) > 0:
+                ox_puts(rows, "\n" as Ptr)
+            ox_puts(rows, row.data)
+        slice_free(row)
+        rpos = tre + 7
+    let rt: Ptr = ox_cstr(rows)
+    return rt
+
+# 写一个表格单元格（去首尾空白后转义）；cell 清空
+fn docx_w_cell(out: HubSlice, cell: HubSlice):
+    let ct: Ptr = ox_cstr(cell)
+    let tv: Ptr = of_trim(ct)
+    ox_puts(out, "<w:tc><w:p><w:r><w:t xml:space=\"preserve\">" as Ptr)
+    let ce: Ptr = ox_escape(tv)
+    ox_puts(out, ce)
+    hub_free(ce)
+    ox_puts(out, "</w:t></w:r></w:p></w:tc>" as Ptr)
+    hub_free(tv)
+    slice_clear(cell)
+
+# IR 表格文本 "c1 | c2\nc3 | c4" → <w:tbl>
+# 行内每个 '|' 分段（两端空白在单元格侧去掉），'\n' 收行；末尾不补空行
+fn docx_w_tbl(out: HubSlice, text: Ptr):
+    ox_puts(out, "<w:tbl>" as Ptr)
+    let n: I32 = hub_strlen(text)
+    let cell: HubSlice = slice_create(1, 64)
+    let row_open: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(text, i)) as I32
+        when c == 10 || c == 124:
+            when row_open == 0:
+                ox_puts(out, "<w:tr>" as Ptr)
+                row_open = 1
+            docx_w_cell(out, cell)
+            when c == 10:
+                ox_puts(out, "</w:tr>" as Ptr)
+                row_open = 0
+        else:
+            slice_wbyte(cell, c)
+        i = i + 1
+    # 收尾：最后一段非空才补一个单元格；行未闭合则闭合
+    when slice_len(cell) > 0:
+        when row_open == 0:
+            ox_puts(out, "<w:tr>" as Ptr)
+            row_open = 1
+        docx_w_cell(out, cell)
+    when row_open == 1:
+        ox_puts(out, "</w:tr>" as Ptr)
+    # 末尾换行 = 一个空行：补一个空行以保住「行间换行」的往返形状
+    when n > 0 && hub_ptr_read_u8(hub_ptr_add(text, n - 1)) as I32 == 10:
+        ox_puts(out, "<w:tr><w:tc><w:p><w:r><w:t xml:space=\"preserve\"></w:t></w:r></w:p></w:tc></w:tr>" as Ptr)
+    ox_puts(out, "</w:tbl>" as Ptr)
+    slice_free(cell)
+
+# 主题配色：解码期间由 of_theme_load 填入（单线程，用完即清）
+let G_THEME: Ptr = 0 as Ptr
+let G_THEME_LEN: I32 = 0
+
+fn of_theme_load(data: Ptr, n: I32, entry: Ptr) -> Void:
+    when G_THEME != 0 as Ptr:
+        hub_free(G_THEME)
+        G_THEME = 0 as Ptr
+        G_THEME_LEN = 0
+    let xn: Ptr = ptr_calloc(4, 1)
+    let xml: Ptr = of_read(data, n, entry, xn)
+    G_THEME_LEN = ptr_read_i32(xn)
+    ptr_free(xn)
+    G_THEME = xml
+
+fn of_theme_free() -> Void:
+    when G_THEME != 0 as Ptr:
+        hub_free(G_THEME)
+    G_THEME = 0 as Ptr
+    G_THEME_LEN = 0
+
+# 主题方案色（accent1/dk1/lt1/...）→ "#rrggbb"；解析不到返回 0
+fn of_scheme_color(scheme: Ptr) -> Ptr:
+    when G_THEME == 0 as Ptr || scheme == 0 as Ptr:
+        return 0 as Ptr
+    let tagbuf: Ptr = hub_text_cat2("<a:" as Ptr, scheme)
+    let tag: Ptr = hub_text_cat2(tagbuf, ">" as Ptr)
+    hub_free(tagbuf)
+    let t: I32 = of_find_lim(G_THEME, 0, G_THEME_LEN, tag)
+    hub_free(tag)
+    when t < 0:
+        return 0 as Ptr
+    let e: I32 = ox_find(G_THEME, G_THEME_LEN, t, "</a:" as Ptr)
+    when e < 0:
+        e = G_THEME_LEN
+    # srgbClr val=... 或 sysClr lastClr=...
+    let sp: I32 = of_find_lim(G_THEME, t, e, "<a:srgbClr" as Ptr)
+    when sp >= 0:
+        let gt: I32 = ox_find(G_THEME, e, sp, ">" as Ptr)
+        let v: Ptr = of_attr(G_THEME, sp, gt, "val" as Ptr)
+        when v != 0 as Ptr:
+            let r: Ptr = hub_text_cat2("#" as Ptr, v)
+            hub_free(v)
+            return r
+        return 0 as Ptr
+    let yp: I32 = of_find_lim(G_THEME, t, e, "<a:sysClr" as Ptr)
+    when yp >= 0:
+        let yg: I32 = ox_find(G_THEME, e, yp, ">" as Ptr)
+        let lv: Ptr = of_attr(G_THEME, yp, yg, "lastClr" as Ptr)
+        when lv != 0 as Ptr:
+            let r2: Ptr = hub_text_cat2("#" as Ptr, lv)
+            hub_free(lv)
+            return r2
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 四之六之二、DrawingML 形状 → DOC_BLOCK_FIGURE
+# 单位统一为点：EMU / 12700。支持 prstGeom（rect/roundRect/ellipse/
+# triangle/line/diamond，其余按矩形）与 custGeom（moveTo/lnTo/cubicBezTo/
+# quadBezTo/close），填充/描边取 srgbClr。图片 drawing（pic:pic）跳过。
+# ----------------------------------------------------------------
+
+fn of_emu_pt(v: I32) -> F64:
+    return v as F64 / 12700.0
+
+fn of_put_pt(out: HubSlice, x: F64, y: F64) -> Void:
+    let xs: Ptr = dv_fmt(x)
+    ox_puts(out, xs)
+    hub_free(xs)
+    ox_puts(out, " " as Ptr)
+    let ys: Ptr = dv_fmt(y)
+    ox_puts(out, ys)
+    hub_free(ys)
+    ox_puts(out, " " as Ptr)
+
+# 区间里第一个 srgbClr 的 "#rrggbb"；没有返回 0
+fn of_shape_color(xml: Ptr, from: I32, to: I32) -> Ptr:
+    let t: I32 = of_find_lim(xml, from, to, "<a:srgbClr" as Ptr)
+    when t >= 0:
+        let gt: I32 = ox_find(xml, to, t, ">" as Ptr)
+        when gt < 0:
+            return 0 as Ptr
+        let v: Ptr = of_attr(xml, t, gt, "val" as Ptr)
+        when v == 0 as Ptr:
+            return 0 as Ptr
+        let r: Ptr = hub_text_cat2("#" as Ptr, v)
+        hub_free(v)
+        return r
+    # 方案色：accent1/dk1/... 由主题表解析
+    let sc: I32 = of_find_lim(xml, from, to, "<a:schemeClr" as Ptr)
+    when sc >= 0:
+        let sg: I32 = ox_find(xml, to, sc, ">" as Ptr)
+        when sg > 0:
+            let sv: Ptr = of_attr(xml, sc, sg, "val" as Ptr)
+            let rr: Ptr = of_scheme_color(sv)
+            when sv != 0 as Ptr:
+                hub_free(sv)
+            return rr
+    return 0 as Ptr
+
+# 椭圆：四段三次贝塞尔（k = 0.5522847498）
+fn of_ellipse_path(out: HubSlice, w: F64, h: F64) -> Void:
+    let rx: F64 = w / 2.0
+    let ry: F64 = h / 2.0
+    let cx: F64 = rx
+    let cy: F64 = ry
+    let kx: F64 = rx * 0.5522847498
+    let ky: F64 = ry * 0.5522847498
+    ox_puts(out, "M " as Ptr)
+    of_put_pt(out, cx, 0.0)
+    ox_puts(out, "C " as Ptr)
+    of_put_pt(out, cx + kx, 0.0)
+    of_put_pt(out, w, cy - ky)
+    of_put_pt(out, w, cy)
+    ox_puts(out, "C " as Ptr)
+    of_put_pt(out, w, cy + ky)
+    of_put_pt(out, cx + kx, h)
+    of_put_pt(out, cx, h)
+    ox_puts(out, "C " as Ptr)
+    of_put_pt(out, cx - kx, h)
+    of_put_pt(out, 0.0, cy + ky)
+    of_put_pt(out, 0.0, cy)
+    ox_puts(out, "C " as Ptr)
+    of_put_pt(out, 0.0, cy - ky)
+    of_put_pt(out, cx - kx, 0.0)
+    of_put_pt(out, cx, 0.0)
+    ox_puts(out, "Z " as Ptr)
+
+# 预置形状 → 路径数据（形状盒 w×h 点）
+fn of_prst_path(out: HubSlice, prst: Ptr, w: F64, h: F64) -> Void:
+    when prst != 0 as Ptr && hub_str_eq(prst, "ellipse" as Ptr):
+        of_ellipse_path(out, w, h)
+        return
+    when prst != 0 as Ptr && hub_str_eq(prst, "triangle" as Ptr):
+        ox_puts(out, "M " as Ptr)
+        of_put_pt(out, 0.0, h)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, w / 2.0, 0.0)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, w, h)
+        ox_puts(out, "Z " as Ptr)
+        return
+    when prst != 0 as Ptr && hub_str_eq(prst, "line" as Ptr):
+        ox_puts(out, "M " as Ptr)
+        of_put_pt(out, 0.0, 0.0)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, w, h)
+        return
+    when prst != 0 as Ptr && hub_str_eq(prst, "diamond" as Ptr):
+        ox_puts(out, "M " as Ptr)
+        of_put_pt(out, w / 2.0, 0.0)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, w, h / 2.0)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, w / 2.0, h)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, 0.0, h / 2.0)
+        ox_puts(out, "Z " as Ptr)
+        return
+    when prst != 0 as Ptr && hub_str_eq(prst, "roundRect" as Ptr):
+        let r: F64 = w
+        when h < r:
+            r = h
+        r = r * 0.15
+        ox_puts(out, "M " as Ptr)
+        of_put_pt(out, r, 0.0)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, w - r, 0.0)
+        ox_puts(out, "Q " as Ptr)
+        of_put_pt(out, w, 0.0)
+        of_put_pt(out, w, r)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, w, h - r)
+        ox_puts(out, "Q " as Ptr)
+        of_put_pt(out, w, h)
+        of_put_pt(out, w - r, h)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, r, h)
+        ox_puts(out, "Q " as Ptr)
+        of_put_pt(out, 0.0, h)
+        of_put_pt(out, 0.0, h - r)
+        ox_puts(out, "L " as Ptr)
+        of_put_pt(out, 0.0, r)
+        ox_puts(out, "Q " as Ptr)
+        of_put_pt(out, 0.0, 0.0)
+        of_put_pt(out, r, 0.0)
+        ox_puts(out, "Z " as Ptr)
+        return
+    # rect 与未知预置形状：矩形
+    ox_puts(out, "M " as Ptr)
+    of_put_pt(out, 0.0, 0.0)
+    ox_puts(out, "L " as Ptr)
+    of_put_pt(out, w, 0.0)
+    ox_puts(out, "L " as Ptr)
+    of_put_pt(out, w, h)
+    ox_puts(out, "L " as Ptr)
+    of_put_pt(out, 0.0, h)
+    ox_puts(out, "Z " as Ptr)
+
+# custGeom 的路径命令 → 路径数据；sx/sy 把 path 空间换算到点
+fn of_custgeo_path(xml: Ptr, ps: I32, pe: I32, out: HubSlice, sx: F64, sy: F64) -> Void:
+    let pos: I32 = ps
+    loop:
+        let t: I32 = of_find_any(xml, pos, pe,
+            "<a:moveTo" as Ptr, "<a:lnTo" as Ptr, "<a:cubicBezTo" as Ptr,
+            "<a:quadBezTo" as Ptr, "<a:close" as Ptr, "<a:close" as Ptr,
+            "<a:close" as Ptr, "<a:close" as Ptr)
+        when t < 0:
+            break
+        when of_find_tag(xml, t, pe, "<a:close" as Ptr) == t:
+            ox_puts(out, "Z " as Ptr)
+            let cgt: I32 = ox_find(xml, pe, t, ">" as Ptr)
+            pos = cgt + 1
+            continue
+        let is_move: I32 = 0
+        when of_find_tag(xml, t, pe, "<a:moveTo" as Ptr) == t:
+            is_move = 1
+            ox_puts(out, "M " as Ptr)
+        else when of_find_tag(xml, t, pe, "<a:lnTo" as Ptr) == t:
+            ox_puts(out, "L " as Ptr)
+        else when of_find_tag(xml, t, pe, "<a:cubicBezTo" as Ptr) == t:
+            ox_puts(out, "C " as Ptr)
+        else:
+            ox_puts(out, "Q " as Ptr)
+        let gt: I32 = ox_find(xml, pe, t, ">" as Ptr)
+        let te: I32 = ox_find(xml, pe, gt, "</a:" as Ptr)
+        when te < 0:
+            break
+        let ppt: I32 = gt + 1
+        loop:
+            let pt: I32 = of_find_tag(xml, ppt, te, "<a:pt" as Ptr)
+            when pt < 0:
+                break
+            let pgt: I32 = ox_find(xml, te, pt, ">" as Ptr)
+            let xv: Ptr = of_attr(xml, pt, pgt, "x" as Ptr)
+            let yv: Ptr = of_attr(xml, pt, pgt, "y" as Ptr)
+            let xf: F64 = of_atoi(xv) as F64 * sx
+            let yf: F64 = of_atoi(yv) as F64 * sy
+            of_put_pt(out, xf, yf)
+            when xv != 0 as Ptr:
+                hub_free(xv)
+            when yv != 0 as Ptr:
+                hub_free(yv)
+            ppt = pgt + 1
+        pos = te + 5
+    return
+
+# 单个 <w:drawing> → 图形块
+fn of_shape_range(xml: Ptr, xlen: I32, ds: I32, de: I32, a: Ptr, root: U64, sppr_tag: Ptr) -> Void:
+    when of_find_lim(xml, ds, de, "<pic:pic" as Ptr) >= 0:
+        return
+    let prstp: I32 = of_find_tag(xml, ds, de, "<a:prstGeom" as Ptr)
+    let custp: I32 = of_find_tag(xml, ds, de, "<a:custGeom" as Ptr)
+    when prstp < 0 && custp < 0:
+        return
+    # 形状盒：a:xfrm 的 off/ext（EMU）
+    let offx: I32 = 0
+    let offy: I32 = 0
+    let extx: I32 = 0
+    let exty: I32 = 0
+    let xf: I32 = of_find_tag(xml, ds, de, "<a:xfrm" as Ptr)
+    when xf >= 0:
+        let xfe: I32 = of_find_lim(xml, xf, de, "</a:xfrm>" as Ptr)
+        when xfe < 0:
+            let xfg: I32 = ox_find(xml, de, xf, ">" as Ptr)
+            xfe = xfg
+        let op: I32 = of_find_tag(xml, xf, xfe, "<a:off" as Ptr)
+        when op >= 0:
+            let og: I32 = ox_find(xml, xfe, op, ">" as Ptr)
+            let oxv: Ptr = of_attr(xml, op, og, "x" as Ptr)
+            let oyv: Ptr = of_attr(xml, op, og, "y" as Ptr)
+            offx = of_atoi(oxv)
+            offy = of_atoi(oyv)
+            when oxv != 0 as Ptr:
+                hub_free(oxv)
+            when oyv != 0 as Ptr:
+                hub_free(oyv)
+        let ep: I32 = of_find_tag(xml, xf, xfe, "<a:ext" as Ptr)
+        when ep >= 0:
+            let eg: I32 = ox_find(xml, xfe, ep, ">" as Ptr)
+            let exv: Ptr = of_attr(xml, ep, eg, "cx" as Ptr)
+            let eyv: Ptr = of_attr(xml, ep, eg, "cy" as Ptr)
+            extx = of_atoi(exv)
+            exty = of_atoi(eyv)
+            when exv != 0 as Ptr:
+                hub_free(exv)
+            when eyv != 0 as Ptr:
+                hub_free(eyv)
+    let w: F64 = of_emu_pt(extx)
+    let hh: F64 = of_emu_pt(exty)
+    # 填充 / 描边：spPr 内、a:ln 之前是形状填充
+    let sp: I32 = of_find_tag(xml, ds, de, sppr_tag)
+    when sp < 0:
+        sp = ds
+    let lnp: I32 = of_find_tag(xml, sp, de, "<a:ln" as Ptr)
+    let fill_end: I32 = de
+    when lnp >= 0:
+        fill_end = lnp
+    let fillp: Ptr = of_shape_color(xml, sp, fill_end)
+    when of_find_lim(xml, sp, fill_end, "<a:noFill" as Ptr) >= 0:
+        when fillp != 0 as Ptr:
+            hub_free(fillp)
+        fillp = 0 as Ptr
+    let strokep: Ptr = 0 as Ptr
+    let sw: F64 = 0.0
+    when lnp >= 0:
+        let lng: I32 = ox_find(xml, de, lnp, ">" as Ptr)
+        let lne: I32 = of_find_lim(xml, lng, de, "</a:ln>" as Ptr)
+        when lne > 0:
+            strokep = of_shape_color(xml, lng, lne)
+        let lw: Ptr = of_attr(xml, lnp, lng, "w" as Ptr)
+        when lw != 0 as Ptr:
+            sw = of_emu_pt(of_atoi(lw))
+            hub_free(lw)
+    # 路径数据
+    let d: HubSlice = slice_create(1, 128)
+    when prstp >= 0:
+        let pgt: I32 = ox_find(xml, de, prstp, ">" as Ptr)
+        let pv: Ptr = of_attr(xml, prstp, pgt, "prst" as Ptr)
+        of_prst_path(d, pv, w, hh)
+        when pv != 0 as Ptr:
+            hub_free(pv)
+    else:
+        let pth: I32 = of_find_tag(xml, custp, de, "<a:path" as Ptr)
+        when pth >= 0:
+            let pg: I32 = ox_find(xml, de, pth, ">" as Ptr)
+            let pw: Ptr = of_attr(xml, pth, pg, "w" as Ptr)
+            let ph: Ptr = of_attr(xml, pth, pg, "h" as Ptr)
+            let pwi: I32 = of_atoi(pw)
+            let phi: I32 = of_atoi(ph)
+            let sx: F64 = 1.0
+            let sy: F64 = 1.0
+            when pwi > 0:
+                sx = extx as F64 / pwi as F64
+            when phi > 0:
+                sy = exty as F64 / phi as F64
+            let pte: I32 = of_match_end(xml, pth, de, "<a:path" as Ptr, "</a:path>" as Ptr)
+            when pte > 0:
+                of_custgeo_path(xml, pg + 1, pte, d, sx / 12700.0, sy / 12700.0)
+            when pw != 0 as Ptr:
+                hub_free(pw)
+            when ph != 0 as Ptr:
+                hub_free(ph)
+    when slice_len(d) == 0 || (fillp == 0 as Ptr && strokep == 0 as Ptr):
+        slice_free(d)
+        when fillp != 0 as Ptr:
+            hub_free(fillp)
+        when strokep != 0 as Ptr:
+            hub_free(strokep)
+        return
+    # 落 IR：组（平移 off）→ 路径
+    let fig: U64 = dv_figure(a, root)
+    let tf: Ptr = ptr_calloc(6, 8)
+    *(tf as *F64) = 1.0
+    *(ptr_add(tf, 24) as *F64) = 1.0
+    *(ptr_add(tf, 32) as *F64) = of_emu_pt(offx)
+    *(ptr_add(tf, 40) as *F64) = of_emu_pt(offy)
+    let g: U64 = dv_group_tf(a, tf)
+    dv_add(a, fig, g)
+    ptr_free(tf)
+    let pn: U64 = dv_path(a, ox_cstr(d), fillp, strokep, sw, 0)
+    dv_add(a, g, pn)
+    return
+
+# 段落里的所有 DrawingML 形状
+fn of_docx_shapes(xml: Ptr, xlen: I32, p: I32, e: I32, a: Ptr, root: U64) -> Void:
+    let pos: I32 = p
+    loop:
+        let dr: I32 = of_find_tag(xml, pos, e, "<w:drawing" as Ptr)
+        when dr < 0:
+            return
+        let dre: I32 = of_match_end(xml, dr, e, "<w:drawing" as Ptr, "</w:drawing>" as Ptr)
+        when dre < 0:
+            return
+        of_shape_range(xml, xlen, dr, dre, a, root, "<wps:spPr" as Ptr)
+        pos = dre + 11
+
+# ----------------------------------------------------------------
+# 四之六之三、嵌入资产：3D 模型等二进制件按扩展名识别，提取到临时目录并落
+# DOC_BLOCK_EMBED（text = "media-type\t路径"）。IR 只承载「有这件资产、在哪」，
+# 大块几何不进节点树（与 3D 先当资产处理的裁决一致）。
+# ----------------------------------------------------------------
+
+fn of_asset_media(t: Ptr) -> Ptr:
+    when t == 0 as Ptr:
+        return 0 as Ptr
+    when of_ends_with(t, ".glb" as Ptr):
+        return "model/glb" as Ptr
+    when of_ends_with(t, ".gltf" as Ptr):
+        return "model/gltf+json" as Ptr
+    when of_ends_with(t, ".obj" as Ptr):
+        return "model/obj" as Ptr
+    when of_ends_with(t, ".stl" as Ptr):
+        return "model/stl" as Ptr
+    when of_ends_with(t, ".3mf" as Ptr):
+        return "model/3mf" as Ptr
+    when of_ends_with(t, ".u3d" as Ptr):
+        return "model/u3d" as Ptr
+    when of_ends_with(t, ".prc" as Ptr):
+        return "model/prc" as Ptr
+    when of_ends_with(t, ".fbx" as Ptr):
+        return "model/fbx" as Ptr
+    return 0 as Ptr
+
+fn of_embed_assets(data: Ptr, n: I32, a: Ptr, root: U64, rels: Ptr, rcnt: I32) -> Void:
+    when rels == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= rcnt:
+            break
+        let tg: Ptr = ptr_read_ptr(hub_ptr_add(rels, i * OF_REL_SIZE + 16))
+        let mt: Ptr = of_asset_media(tg)
+        when mt != 0 as Ptr:
+            let entry: Ptr = of_part_path(tg)
+            let base: Ptr = of_basename(tg)
+            let wp: Ptr = hub_path_join(hub_path_tmpdir(), base)
+            let disc: Ptr = of_docx_extract_image(data, n, entry, wp)
+            when disc != 0 as Ptr:
+                let pt: Ptr = hub_doc_join3(mt, of_basename(tg), disc)
+                of_add(a, root, DOC_BLOCK_EMBED as U8, 0, pt)
+                hub_free(disc)
+            hub_free(wp)
+            hub_free(entry)
+        i = i + 1
+
+# ----------------------------------------------------------------
+# 四之六之四、行内样式：<w:r> 的 rPr → DOC_RUN_* 位
+# ----------------------------------------------------------------
+
+fn of_rpr_flag(xml: Ptr, from: I32, to: I32, tag: Ptr) -> I32:
+    let t: I32 = of_find_tag(xml, from, to, tag)
+    when t < 0:
+        return 0
+    let gt: I32 = ox_find(xml, to, t, ">" as Ptr)
+    when gt < 0:
+        return 0
+    when hub_ptr_read_u8(hub_ptr_add(xml, gt - 1)) as I32 == 47:
+        return 1
+    let v: Ptr = of_attr(xml, t, gt, "w:val" as Ptr)
+    let on: I32 = 1
+    when v != 0 as Ptr:
+        when hub_str_eq(v, "0" as Ptr) || hub_str_eq(v, "false" as Ptr) || hub_str_eq(v, "none" as Ptr):
+            on = 0
+        hub_free(v)
+    return on
+
+fn of_run_style(xml: Ptr, r: I32, re: I32) -> I32:
+    let st: I32 = 0
+    let rp: I32 = of_find_tag(xml, r, re, "<w:rPr" as Ptr)
+    when rp < 0:
+        return 0
+    let rpe: I32 = of_find_lim(xml, rp, re, "</w:rPr>" as Ptr)
+    when rpe < 0:
+        rpe = ox_find(xml, re, rp, ">" as Ptr)
+        when rpe < 0:
+            return 0
+    when of_rpr_flag(xml, rp, rpe, "<w:b" as Ptr) == 1:
+        st = st | DOC_RUN_BOLD as I32
+    when of_rpr_flag(xml, rp, rpe, "<w:i" as Ptr) == 1:
+        st = st | DOC_RUN_ITALIC as I32
+    when of_rpr_flag(xml, rp, rpe, "<w:u" as Ptr) == 1:
+        st = st | DOC_RUN_UNDERLINE as I32
+    when of_rpr_flag(xml, rp, rpe, "<w:strike" as Ptr) == 1:
+        st = st | DOC_RUN_STRIKE as I32
+    let va: I32 = of_find_lim(xml, rp, rpe, "<w:vertAlign" as Ptr)
+    when va >= 0:
+        let vgt: I32 = ox_find(xml, rpe, va, ">" as Ptr)
+        let vv: Ptr = of_attr(xml, va, vgt, "w:val" as Ptr)
+        when vv != 0 as Ptr:
+            when hub_str_eq(vv, "subscript" as Ptr):
+                st = st | DOC_RUN_SUB as I32
+            when hub_str_eq(vv, "superscript" as Ptr):
+                st = st | DOC_RUN_SUP as I32
+            hub_free(vv)
+    let rs: I32 = of_find_lim(xml, rp, rpe, "<w:rStyle" as Ptr)
+    when rs >= 0:
+        let rgt: I32 = ox_find(xml, rpe, rs, ">" as Ptr)
+        let rv: Ptr = of_attr(xml, rs, rgt, "w:val" as Ptr)
+        when rv != 0 as Ptr:
+            when hub_text_find(rv, "Code" as Ptr) >= 0 || hub_text_find(rv, "code" as Ptr) >= 0:
+                st = st | DOC_RUN_CODE as I32
+            hub_free(rv)
+    return st
+
+# 段落里是否至少有一个带样式的 run
+fn of_para_has_style(xml: Ptr, from: I32, to: I32) -> I32:
+    let pos: I32 = from
+    loop:
+        let r: I32 = of_find_tag(xml, pos, to, "<w:r" as Ptr)
+        when r < 0:
+            return 0
+        let re: I32 = of_match_end(xml, r, to, "<w:r" as Ptr, "</w:r>" as Ptr)
+        when re < 0:
+            return 0
+        when of_run_style(xml, r, re) != 0:
+            return 1
+        pos = re + 6
+    return 0
+
+# 富块：DOC（tag = 块类型 + 级别）子 = TEXT run（tag = DOC_RUN_*）
+fn of_emit_rich(xml: Ptr, from: I32, to: I32, a: Ptr, root: U64, btype: I32, level: I32, title: I32) -> Void:
+    let blk: U64 = 0 as U64
+    when title == 1:
+        blk = ir_doc_tagged(a, DOC_IR_TAG_TITLE)
+    else:
+        blk = ir_doc_tagged(a, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_append_child(a, root, blk)
+    let pos: I32 = from
+    loop:
+        let r: I32 = of_find_tag(xml, pos, to, "<w:r" as Ptr)
+        when r < 0:
+            break
+        let re: I32 = of_match_end(xml, r, to, "<w:r" as Ptr, "</w:r>" as Ptr)
+        when re < 0:
+            break
+        let style: I32 = of_run_style(xml, r, re)
+        let txt: Ptr = of_w_text(xml, r, re)
+        when hub_strlen(txt) > 0:
+            let tn: U64 = ir_text(a, txt)
+            ir_set_tag(a, tn, style as U16)
+            ir_append_child(a, blk, tn)
+        else:
+            hub_free(txt)
+        pos = re + 6
+
+# ----------------------------------------------------------------
+# 四之七、文档流：按出现序把段落/表格收进 IR
+# mode：0 正文 / 1 页眉 / 2 页脚
+# ----------------------------------------------------------------
+fn of_flow(xml: Ptr, xlen: I32, a: Ptr, root: U64, mode: I32, rels: Ptr, rcnt: I32, styles: Ptr, scnt: I32, num_map: Ptr, lvl_fmt: Ptr, data: Ptr, n: I32) -> Void:
+    let pos: I32 = 0
+    loop:
+        when pos >= xlen:
+            break
+        let tp: I32 = of_find_tag(xml, pos, xlen, "<w:tbl" as Ptr)
+        let pp: I32 = of_find_tag(xml, pos, xlen, "<w:p" as Ptr)
+        when tp >= 0 && (pp < 0 || tp < pp):
+            let tend: I32 = of_match_end(xml, tp, xlen, "<w:tbl" as Ptr, "</w:tbl>" as Ptr)
+            when tend < 0:
+                break
+            let tt: Ptr = of_table_text(xml, xlen, tp)
+            when tt != 0 as Ptr && hub_strlen(tt) > 0:
+                when mode == 0:
+                    of_add(a, root, DOC_BLOCK_TABLE as U8, 0, tt)
+                else when mode == 1:
+                    of_add(a, root, DOC_BLOCK_HEADER as U8, 0, tt)
+                else:
+                    of_add(a, root, DOC_BLOCK_FOOTER as U8, 0, tt)
+            else:
+                hub_free(tt)
+            pos = tend + 8
+            continue
+        when pp < 0:
+            break
+        let p: I32 = pp
+        let e: I32 = of_match_end(xml, p, xlen, "<w:p" as Ptr, "</w:p>" as Ptr)
+        when e < 0:
+            break
+        # 分页：pageBreakBefore / lastRenderedPageBreak / <w:br w:type="page">
+        let has_pb: I32 = 0
+        when of_find_lim(xml, p, e, "<w:pageBreakBefore" as Ptr) >= 0:
+            has_pb = 1
+        when of_find_lim(xml, p, e, "<w:lastRenderedPageBreak" as Ptr) >= 0:
+            has_pb = 1
+        let brp: I32 = p
+        loop:
+            let br: I32 = of_find_tag(xml, brp, e, "<w:br" as Ptr)
+            when br < 0:
+                break
+            let bgt: I32 = ox_find(xml, e, br, ">" as Ptr)
+            when bgt < 0:
+                break
+            let bty: Ptr = of_attr(xml, br, bgt, "w:type")
+            when bty != 0 as Ptr:
+                when hub_str_eq(bty, "page"):
+                    has_pb = 1
+                hub_free(bty)
+            brp = bgt + 1
+        when has_pb == 1 && mode == 0:
+            of_add(a, root, DOC_BLOCK_PAGE as U8, 0, "" as Ptr)
+        # 段落属性：style / outlineLvl / 列表
+        let level: I32 = 0
+        let is_title: I32 = 0
+        let pgt: I32 = ox_find(xml, e, p, ">" as Ptr)
+        when pgt > 0:
+            let sp: I32 = of_find_lim(xml, pgt, e, "<w:pStyle" as Ptr)
+            when sp >= 0:
+                let sgt: I32 = ox_find(xml, e, sp, ">" as Ptr)
+                when sgt > 0:
+                    let sid: Ptr = of_attr(xml, sp, sgt, "w:val" as Ptr)
+                    when sid != 0 as Ptr:
+                        let lv: I32 = of_style_level(styles, scnt, sid)
+                        when lv == OF_STYLE_TITLE:
+                            is_title = 1
+                            level = 1
+                        else when lv > 0:
+                            level = lv
+                        hub_free(sid)
+        let ol: I32 = of_find_lim(xml, pgt, e, "<w:outlineLvl" as Ptr)
+        when ol >= 0 && level == 0:
+            let ogt: I32 = ox_find(xml, e, ol, ">" as Ptr)
+            when ogt > 0:
+                let ov: Ptr = of_attr(xml, ol, ogt, "w:val" as Ptr)
+                when ov != 0 as Ptr:
+                    let ovl: I32 = of_atoi(ov) + 1
+                    when ovl >= 1 && ovl <= 9:
+                        level = ovl
+                    hub_free(ov)
+        let is_list: I32 = 0
+        let ordered: I32 = 0
+        let llevel: I32 = 0
+        let npr: I32 = of_find_lim(xml, p, e, "<w:numPr" as Ptr)
+        when npr >= 0:
+            let npre: I32 = of_find_lim(xml, npr, e, "</w:numPr>" as Ptr)
+            when npre > 0:
+                let il: I32 = of_find_lim(xml, npr, npre, "<w:ilvl" as Ptr)
+                when il >= 0:
+                    let igt: I32 = ox_find(xml, npre, il, ">" as Ptr)
+                    let iv: Ptr = of_attr(xml, il, igt, "w:val" as Ptr)
+                    llevel = of_atoi(iv)
+                    when iv != 0 as Ptr:
+                        hub_free(iv)
+                let nid: I32 = -1
+                let ni: I32 = of_find_lim(xml, npr, npre, "<w:numId" as Ptr)
+                when ni >= 0:
+                    let nigt: I32 = ox_find(xml, npre, ni, ">" as Ptr)
+                    let nv: Ptr = of_attr(xml, ni, nigt, "w:val" as Ptr)
+                    nid = of_atoi(nv)
+                    when nv != 0 as Ptr:
+                        hub_free(nv)
+                is_list = 1
+                ordered = of_num_level(num_map, lvl_fmt, nid, llevel)
+        # 超链接：拆成 前段 / 链接 / 后段 三块
+        let hp: I32 = of_find_tag(xml, p, e, "<w:hyperlink" as Ptr)
+        when hp >= 0 && mode == 0:
+            let hgt: I32 = ox_find(xml, e, hp, ">" as Ptr)
+            let he: I32 = of_find_lim(xml, hgt, e, "</w:hyperlink>" as Ptr)
+            when hgt > 0 && he > hgt:
+                let pret: Ptr = of_w_text(xml, p, hp)
+                when hub_strlen(pret) > 0:
+                    of_add(a, root, DOC_BLOCK_PARA as U8, 0, pret)
+                else:
+                    hub_free(pret)
+                let lbl: Ptr = of_w_text(xml, hgt + 1, he)
+                let rid: Ptr = of_attr(xml, hp, hgt, "r:id" as Ptr)
+                let tgt: Ptr = of_rel_target(rels, rcnt, rid)
+                let anchor: Ptr = 0 as Ptr
+                when tgt == 0 as Ptr:
+                    anchor = of_attr(xml, hp, hgt, "w:anchor" as Ptr)
+                    when anchor != 0 as Ptr:
+                        tgt = anchor
+                when hub_strlen(lbl) > 0:
+                    let lt: Ptr = 0 as Ptr
+                    when tgt != 0 as Ptr:
+                        lt = hub_doc_pair_text(tgt, lbl)
+                    else:
+                        lt = hub_strdup(lbl)
+                    of_add(a, root, DOC_BLOCK_LINK as U8, 0, lt)
+                else:
+                    hub_free(lbl)
+                when rid != 0 as Ptr:
+                    hub_free(rid)
+                when anchor != 0 as Ptr:
+                    hub_free(anchor)
+                let post: Ptr = of_w_text(xml, he + 14, e)
+                when hub_strlen(post) > 0:
+                    of_add(a, root, DOC_BLOCK_PARA as U8, 0, post)
+                else:
+                    hub_free(post)
+                pos = e + 6
+                continue
+        # 图像：段落内有 <wp:inline> / <wp:anchor> → 提取 r:embed
+        let img_done: I32 = 0
         let dpos: I32 = of_find_lim(xml, p, e, "<wp:inline" as Ptr)
         when dpos < 0:
             dpos = of_find_lim(xml, p, e, "<wp:anchor" as Ptr)
         when dpos >= 0:
-            let dgt: I32 = ox_find(xml, xlen, dpos, ">" as Ptr)
+            let dgt: I32 = ox_find(xml, e, dpos, ">" as Ptr)
             when dgt >= 0 && dgt < e:
-                let rId: Ptr = of_attr(xml, dpos, dgt, "r:embed" as Ptr)
-                when rId != 0 as Ptr:
-                    let tgt: Ptr = 0 as Ptr
-                    when img_map != 0 as Ptr:
-                        let mi: I32 = 0
-                        loop:
-                            when mi >= 16:
-                                break
-                            let mid: Ptr = ptr_read_ptr(hub_ptr_add(img_map, mi * 16))
-                            when mid != 0 as Ptr:
-                                when hub_str_eq(mid, rId):
-                                    tgt = ptr_read_ptr(hub_ptr_add(img_map, mi * 16 + 8))
-                                    break
-                            mi = mi + 1
-                    when tgt != 0 as Ptr:
-                        let entry: Ptr = hub_text_cat2("word/" as Ptr, tgt)
-                        let wp: Ptr = hub_text_cat2("/tmp/" as Ptr, tgt)
-                        let disc_src: Ptr = of_docx_extract_image(data, n, entry, wp)
+                # r:embed 在 <a:blip> 上，远在 <wp:inline> 开标签之后 ⇒ 按整段找
+                let rid2: Ptr = of_attr(xml, dpos, e, "r:embed" as Ptr)
+                when rid2 != 0 as Ptr:
+                    let tgt2: Ptr = of_rel_target(rels, rcnt, rid2)
+                    when tgt2 != 0 as Ptr:
+                        let entry: Ptr = of_part_path(tgt2)
+                        let base: Ptr = of_basename(tgt2)
+                        let wp: Ptr = hub_path_join(hub_path_tmpdir(), base)
+                        let src: Ptr = of_docx_extract_image(data, n, entry, wp)
+                        when src != 0 as Ptr:
+                            let it: Ptr = hub_doc_image_text(src, "" as Ptr)
+                            of_add(a, root, DOC_BLOCK_IMAGE as U8, 0, it)
+                            hub_free(src)
+                        hub_free(wp)
                         hub_free(entry)
-                        when disc_src != 0 as Ptr:
-                            let img_text: Ptr = hub_doc_image_text(disc_src, "" as Ptr)
-                            of_add(a, root, DOC_BLOCK_IMAGE as U8, 0, img_text)
-                            hub_free(img_text)
-                            hub_free(disc_src)
-                        else:
-                            hub_free(wp)
-                    hub_free(rId)
-                has_img = 1
-        when has_img == 1:
-            pos = e + 6
-            continue
-        let text: Ptr = of_w_para_text(xml, p, e)
-        let level: I32 = of_w_heading(xml, p, e)
-        let is_list: I32 = 0
-        when of_find_lim(xml, p, e, "<w:numPr" as Ptr) >= 0:
-            is_list = 1
-        when hub_strlen(text) > 0:
-            when level > 0 && is_list == 0:
-                of_add(a, root, DOC_BLOCK_HEADING as U8, level, text)
+                    hub_free(rid2)
+                img_done = 1
+        # DrawingML 形状（矢量图）
+        when mode == 0:
+            of_docx_shapes(xml, xlen, p, e, a, root)
+        # 正文文本
+        let text: Ptr = of_w_text(xml, p, e)
+        let rich: I32 = 0
+        when mode == 0:
+            rich = of_para_has_style(xml, p, e)
+        when rich == 1:
+            let rb: I32 = DOC_BLOCK_PARA
+            let rl: I32 = 0
+            let rt: I32 = 0
+            when is_title == 1:
+                rt = 1
             else when is_list == 1:
-                of_add(a, root, DOC_BLOCK_LIST as U8, 0, text)
+                when ordered == 1:
+                    rb = DOC_BLOCK_OLIST
+                else:
+                    rb = DOC_BLOCK_LIST
+                rl = llevel
+            else when level > 0:
+                rb = DOC_BLOCK_HEADING
+                rl = level
+            of_emit_rich(xml, p, e, a, root, rb, rl, rt)
+            hub_free(text)
+        else when hub_strlen(text) > 0 && has_pb == 1 && of_is_blank(text):
+            hub_free(text)
+        else when hub_strlen(text) > 0:
+            when mode == 1:
+                of_add(a, root, DOC_BLOCK_HEADER as U8, 0, text)
+            else when mode == 2:
+                of_add(a, root, DOC_BLOCK_FOOTER as U8, 0, text)
+            else when is_title == 1:
+                let th: U64 = ir_text(a, text)
+                ir_set_tag(a, th, DOC_IR_TAG_TITLE)
+                ir_append_child(a, root, th)
+            else when is_list == 1:
+                when ordered == 1:
+                    of_add(a, root, DOC_BLOCK_OLIST as U8, llevel, text)
+                else:
+                    of_add(a, root, DOC_BLOCK_LIST as U8, llevel, text)
+            else when level > 0:
+                of_add(a, root, DOC_BLOCK_HEADING as U8, level, text)
             else:
                 of_add(a, root, DOC_BLOCK_PARA as U8, 0, text)
         else:
             hub_free(text)
+        when img_done == 1 && mode == 0:
+            pos = e + 6
+            continue
         pos = e + 6
-    when img_map != 0 as Ptr:
-        hub_free(img_map)
+
+# ----------------------------------------------------------------
+# 四之八、脚注 / 尾注：word/footnotes.xml、word/endnotes.xml
+# ----------------------------------------------------------------
+fn of_notes(data: Ptr, n: I32, a: Ptr, root: U64, entry: Ptr, tag: Ptr, close: Ptr) -> Void:
+    let xn: Ptr = ptr_calloc(4, 1)
+    let xml: Ptr = of_read(data, n, entry, xn)
+    let xlen: I32 = ptr_read_i32(xn)
+    ptr_free(xn)
+    when xml == 0 as Ptr:
+        return
+    let pos: I32 = 0
+    loop:
+        let t: I32 = of_find_tag(xml, pos, xlen, tag)
+        when t < 0:
+            break
+        let gt: I32 = ox_find(xml, xlen, t, ">" as Ptr)
+        when gt < 0:
+            break
+        let e: I32 = of_find_lim(xml, gt, xlen, close)
+        when e < 0:
+            break
+        let id: Ptr = of_attr(xml, t, gt, "w:id" as Ptr)
+        let idv: I32 = of_atoi(id)
+        when idv > 0:
+            let txt: Ptr = of_cell_text(xml, gt + 1, e)
+            when hub_strlen(txt) > 0:
+                let pt: Ptr = hub_doc_pair_text(id, txt)
+                of_add(a, root, DOC_BLOCK_FOOTNOTE as U8, 0, pt)
+            else:
+                hub_free(txt)
+        when id != 0 as Ptr:
+            hub_free(id)
+        pos = e + hub_strlen(close)
     hub_free(xml)
+
+# 页眉 / 页脚：按关系类型找部件，逐个走 of_flow
+fn of_hdr_ftr(data: Ptr, n: I32, a: Ptr, root: U64, rels: Ptr, rcnt: I32, styles: Ptr, scnt: I32, num_map: Ptr, lvl_fmt: Ptr, want: I32) -> Void:
+    when rels == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= rcnt:
+            break
+        let ty: Ptr = ptr_read_ptr(hub_ptr_add(rels, i * OF_REL_SIZE + 8))
+        let tg: Ptr = ptr_read_ptr(hub_ptr_add(rels, i * OF_REL_SIZE + 16))
+        let mode: I32 = 0
+        when of_ends_with(ty, "/header" as Ptr):
+            mode = 1
+        when of_ends_with(ty, "/footer" as Ptr):
+            mode = 2
+        when mode != 0 && tg != 0 as Ptr && mode == want:
+            let entry: Ptr = of_part_path(tg)
+            let xn: Ptr = ptr_calloc(4, 1)
+            let xml: Ptr = of_read(data, n, entry, xn)
+            let xlen: I32 = ptr_read_i32(xn)
+            ptr_free(xn)
+            when xml != 0 as Ptr:
+                of_flow(xml, xlen, a, root, mode, rels, rcnt, styles, scnt, num_map, lvl_fmt, data, n)
+                hub_free(xml)
+            hub_free(entry)
+        i = i + 1
+
+# ----------------------------------------------------------------
+# 四之九、docx 解码入口
+# ----------------------------------------------------------------
+fn docx_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    let xn: Ptr = ptr_calloc(4, 1)
+    let xml: Ptr = of_read(data, n, "word/document.xml" as Ptr, xn)
+    let xlen: I32 = ptr_read_i32(xn)
+    ptr_free(xn)
+    when xml == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_doc(a)
+    ir_set_root(a, root)
+    of_theme_load(data, n, "word/theme/theme1.xml" as Ptr)
+    let rcntp: Ptr = ptr_calloc(4, 1)
+    let rels: Ptr = of_rels(data, n, rcntp)
+    let rcnt: I32 = ptr_read_i32(rcntp)
+    ptr_free(rcntp)
+    let scntp: Ptr = ptr_calloc(4, 1)
+    let styles: Ptr = of_styles(data, n, scntp)
+    let scnt: I32 = ptr_read_i32(scntp)
+    ptr_free(scntp)
+    let num_map: Ptr = ptr_calloc(OF_NUM_MAX as U64, 4)
+    let lvl_fmt: Ptr = ptr_calloc((OF_ABS_MAX * 9) as U64, 4)
+    of_numbering(data, n, num_map, lvl_fmt)
+    of_metadata(data, n, a, root)
+    of_embed_assets(data, n, a, root, rels, rcnt)
+    of_hdr_ftr(data, n, a, root, rels, rcnt, styles, scnt, num_map, lvl_fmt, 1)
+    of_flow(xml, xlen, a, root, 0, rels, rcnt, styles, scnt, num_map, lvl_fmt, data, n)
+    of_notes(data, n, a, root, "word/footnotes.xml" as Ptr, "<w:footnote" as Ptr, "</w:footnote>" as Ptr)
+    of_notes(data, n, a, root, "word/endnotes.xml" as Ptr, "<w:endnote" as Ptr, "</w:endnote>" as Ptr)
+    of_hdr_ftr(data, n, a, root, rels, rcnt, styles, scnt, num_map, lvl_fmt, 2)
+    of_styles_free(styles, scnt)
+    of_rels_free(rels, rcnt)
+    ptr_free(num_map)
+    ptr_free(lvl_fmt)
+    hub_free(xml)
+    of_theme_free()
     return ir_model_create(a)
-fn docx_w_p(out: HubSlice, text: Ptr, level: I32, is_list: I32):
+
+# ----------------------------------------------------------------
+# 四之十、DOCX 编码：IR → 最小合法 package（stored ZIP）
+# 覆盖：标题/段落/列表/表格/分页/链接/元数据/页眉页脚/脚注
+# ----------------------------------------------------------------
+fn docx_w_p(out: HubSlice, text: Ptr, level: I32, list_kind: I32, italic: I32):
     ox_puts(out, "<w:p><w:pPr>" as Ptr)
-    when level > 0:
+    when level > 0 && list_kind == 0:
         ox_puts(out, "<w:pStyle w:val=\"Heading" as Ptr)
         ox_uint(out, level)
         ox_puts(out, "\"/>" as Ptr)
-    when is_list == 1:
-        ox_puts(out, "<w:numPr><w:ilvl w:val=\"0\"/><w:numId w:val=\"1\"/></w:numPr>" as Ptr)
-    ox_puts(out, "</w:pPr><w:r><w:t xml:space=\"preserve\">" as Ptr)
+    when list_kind > 0:
+        ox_puts(out, "<w:numPr><w:ilvl w:val=\"" as Ptr)
+        ox_uint(out, level)
+        ox_puts(out, "\"/><w:numId w:val=\"" as Ptr)
+        when list_kind == 2:
+            ox_uint(out, 2)
+        else:
+            ox_uint(out, 1)
+        ox_puts(out, "\"/></w:numPr>" as Ptr)
+    ox_puts(out, "</w:pPr><w:r>" as Ptr)
+    when italic == 1:
+        ox_puts(out, "<w:rPr><w:i/></w:rPr>" as Ptr)
+    ox_puts(out, "<w:t xml:space=\"preserve\">" as Ptr)
     let esc: Ptr = ox_escape(text)
     ox_puts(out, esc)
     hub_free(esc)
     ox_puts(out, "</w:t></w:r></w:p>" as Ptr)
     return
 
-fn docx_xml(hub: Ptr, out: HubSlice) -> Void:
-    let a: Ptr = ir_model_arena(hub)
-    let root: U64 = ir_model_root(hub)
-    ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>" as Ptr)
+# 预扫：统计链接数与三类特殊块的存在性（flags：0 页眉 / 1 页脚 / 2 脚注 / 3 链接数）
+fn docx_scan(a: Ptr, root: U64, flags: Ptr) -> Void:
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    let links: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        let bt: I32 = of_block_type(a, h)
+        when bt == DOC_BLOCK_LINK:
+            links = links + 1
+        when bt == DOC_BLOCK_HEADER:
+            ptr_write_i32(hub_ptr_add(flags, 0), 1)
+        when bt == DOC_BLOCK_FOOTER:
+            ptr_write_i32(hub_ptr_add(flags, 4), 1)
+        when bt == DOC_BLOCK_FOOTNOTE:
+            ptr_write_i32(hub_ptr_add(flags, 8), 1)
+        i = i + 1
+    ptr_write_i32(hub_ptr_add(flags, 12), links)
+
+fn docx_hdr_text(a: Ptr, root: U64, btype: I32) -> Ptr:
+    let out: HubSlice = slice_create(1, 64)
     let cnt: I32 = ir_child_count(a, root) as I32
     let i: I32 = 0
     loop:
         when i >= cnt:
             break
         let h: U64 = ir_child_at(a, root, i)
-        let bt: I32 = of_block_type(a, h)
-        when bt == DOC_BLOCK_HEADING:
-            docx_w_p(out, ir_text_of(a, h), of_block_level(a, h), 0)
-        else when bt == DOC_BLOCK_LIST:
-            docx_w_p(out, ir_text_of(a, h), 0, 1)
-        else:
-            docx_w_p(out, ir_text_of(a, h), 0, 0)
+        when of_block_type(a, h) == btype:
+            when slice_len(out) > 0:
+                ox_puts(out, " " as Ptr)
+            ox_puts(out, ir_text_of(a, h))
         i = i + 1
-    ox_puts(out, "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:body></w:document>" as Ptr)
+    return ox_cstr(out)
+
+# ----------------------------------------------------------------
+# 四之十之二、图形块写回 DrawingML（custGeom；组变换烘进坐标）
+# ----------------------------------------------------------------
+
+fn of_emu_of(v: F64) -> I32:
+    return (v * 12700.0 + 0.5) as I32
+
+# "#rrggbb" → "rrggbb"（分配）；"none" 或非法返回 0
+fn of_hex6(color: Ptr) -> Ptr:
+    when color == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(color)
+    when n < 7 || hub_ptr_read_u8(color) as I32 != 35:
+        return 0 as Ptr
+    let out: Ptr = hub_calloc(7, 1)
+    hub_memcpy(out, hub_ptr_add(color, 1), 6 as U64)
+    return out
+
+fn of_put_emu_pt(out: HubSlice, x: F64, y: F64) -> Void:
+    ox_puts(out, "<a:pt x=\"" as Ptr)
+    ox_uint(out, of_emu_of(x))
+    ox_puts(out, "\" y=\"" as Ptr)
+    ox_uint(out, of_emu_of(y))
+    ox_puts(out, "\"/>" as Ptr)
+
+# 一条路径 → 一个 <wps:wsp>；m 为当前矩阵
+# 段序列 → DrawingML 路径命令（EMU；minx/miny 是形状原点，坐标先平移）
+fn of_dml_cmds(out: HubSlice, d: Ptr, m: Ptr, minx: F64, miny: F64) -> Void:
+    let ma: F64 = *(m as *F64)
+    let mb: F64 = *(ptr_add(m, 8) as *F64)
+    let mc: F64 = *(ptr_add(m, 16) as *F64)
+    let md: F64 = *(ptr_add(m, 24) as *F64)
+    let me: F64 = *(ptr_add(m, 32) as *F64)
+    let mf: F64 = *(ptr_add(m, 40) as *F64)
+    let segs: HubSlice = dv_segments(d)
+    let cnt: I32 = slice_len(segs)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let rec: Ptr = slice_get(segs, i)
+        let op: I32 = ptr_read_i32(rec)
+        when op == DV_SEG_Z:
+            ox_puts(out, "<a:close/>" as Ptr)
+        when op == DV_SEG_M || op == DV_SEG_L:
+            let x: F64 = *(ptr_add(rec, 8) as *F64)
+            let y: F64 = *(ptr_add(rec, 16) as *F64)
+            when op == DV_SEG_M:
+                ox_puts(out, "<a:moveTo>" as Ptr)
+            else:
+                ox_puts(out, "<a:lnTo>" as Ptr)
+            of_put_emu_pt(out, ma * x + mc * y + me - minx, mb * x + md * y + mf - miny)
+            when op == DV_SEG_M:
+                ox_puts(out, "</a:moveTo>" as Ptr)
+            else:
+                ox_puts(out, "</a:lnTo>" as Ptr)
+        when op == DV_SEG_C:
+            ox_puts(out, "<a:cubicBezTo>" as Ptr)
+            let k: I32 = 0
+            loop:
+                when k >= 3:
+                    break
+                let x: F64 = *(ptr_add(rec, 8 + k * 16) as *F64)
+                let y: F64 = *(ptr_add(rec, 16 + k * 16) as *F64)
+                of_put_emu_pt(out, ma * x + mc * y + me - minx, mb * x + md * y + mf - miny)
+                k = k + 1
+            ox_puts(out, "</a:cubicBezTo>" as Ptr)
+        i = i + 1
+    slice_free(segs)
+
+fn docx_fig_path(out: HubSlice, a: Ptr, hn: U64, m: Ptr) -> Void:
+    let d: Ptr = dv_text(a, hn, "d" as Ptr)
+    when d == 0 as Ptr:
+        return
+    let box: Ptr = ptr_calloc(5, 8)
+    dv_bounds(a, hn, m, box)
+    let has: I32 = ptr_read_i32(ptr_add(box, 32))
+    when has == 0:
+        ptr_free(box)
+        return
+    let minx: F64 = *(box as *F64)
+    let miny: F64 = *(ptr_add(box, 8) as *F64)
+    let maxx: F64 = *(ptr_add(box, 16) as *F64)
+    let maxy: F64 = *(ptr_add(box, 24) as *F64)
+    ptr_free(box)
+    let w: F64 = maxx - minx
+    let h: F64 = maxy - miny
+    when w < 0.01:
+        w = 0.01
+    when h < 0.01:
+        h = 0.01
+    let ma: F64 = *(m as *F64)
+    let mb: F64 = *(ptr_add(m, 8) as *F64)
+    let mc: F64 = *(ptr_add(m, 16) as *F64)
+    let md: F64 = *(ptr_add(m, 24) as *F64)
+    let me: F64 = *(ptr_add(m, 32) as *F64)
+    let mf: F64 = *(ptr_add(m, 40) as *F64)
+    ox_puts(out, "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"" as Ptr)
+    ox_uint(out, of_emu_of(w))
+    ox_puts(out, "\" cy=\"" as Ptr)
+    ox_uint(out, of_emu_of(h))
+    ox_puts(out, "\"/><wp:docPr id=\"1\" name=\"shape\"/><a:graphic><a:graphicData uri=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\"><wps:wsp><wps:spPr><a:xfrm><a:off x=\"" as Ptr)
+    ox_uint(out, of_emu_of(minx))
+    ox_puts(out, "\" y=\"" as Ptr)
+    ox_uint(out, of_emu_of(miny))
+    ox_puts(out, "\"/><a:ext cx=\"" as Ptr)
+    ox_uint(out, of_emu_of(w))
+    ox_puts(out, "\" cy=\"" as Ptr)
+    ox_uint(out, of_emu_of(h))
+    ox_puts(out, "\"/></a:xfrm><a:custGeom><a:pathLst><a:path w=\"" as Ptr)
+    ox_uint(out, of_emu_of(w))
+    ox_puts(out, "\" h=\"" as Ptr)
+    ox_uint(out, of_emu_of(h))
+    ox_puts(out, "\">" as Ptr)
+    of_dml_cmds(out, d, m, minx, miny)
+    ox_puts(out, "</a:path></a:pathLst></a:custGeom>" as Ptr)
+    let fill: Ptr = dv_text(a, hn, "fill" as Ptr)
+    let fh: Ptr = of_hex6(fill)
+    when fh != 0 as Ptr:
+        ox_puts(out, "<a:solidFill><a:srgbClr val=\"" as Ptr)
+        ox_puts(out, fh)
+        ox_puts(out, "\"/></a:solidFill>" as Ptr)
+        hub_free(fh)
+    let stroke: Ptr = dv_text(a, hn, "stroke" as Ptr)
+    let sh: Ptr = of_hex6(stroke)
+    when sh != 0 as Ptr:
+        ox_puts(out, "<a:ln w=\"" as Ptr)
+        let sw: F64 = dv_float(a, hn, "sw" as Ptr)
+        when sw <= 0.0:
+            sw = 1.0
+        ox_uint(out, of_emu_of(sw))
+        ox_puts(out, "\"><a:solidFill><a:srgbClr val=\"" as Ptr)
+        ox_puts(out, sh)
+        ox_puts(out, "\"/></a:solidFill></a:ln>" as Ptr)
+        hub_free(sh)
+    ox_puts(out, "</wps:spPr></wps:wsp></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>" as Ptr)
+
+fn docx_fig_walk(out: HubSlice, a: Ptr, h: U64, parent: Ptr) -> Void:
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        let lv: Ptr = ptr_calloc(6, 8)
+        let m: Ptr = parent
+        let tmp: Ptr = 0 as Ptr
+        let tf: U64 = dv_get(a, h, "tf" as Ptr)
+        when tf != 0 as U64:
+            let ti: I32 = 0
+            loop:
+                when ti >= 6:
+                    break
+                *(ptr_add(lv, ti * 8) as *F64) = ir_float_of(a, ir_child_at(a, tf, ti))
+                ti = ti + 1
+            tmp = ptr_calloc(6, 8)
+            dv_mat_mul(tmp, parent, lv)
+            m = tmp
+        let t: Ptr = dv_text(a, h, "t" as Ptr)
+        when t != 0 as Ptr && hub_str_eq(t, "p" as Ptr):
+            docx_fig_path(out, a, h, m)
+        else:
+            let kids: U64 = dv_child_box(a, h)
+            when kids != 0 as U64:
+                let cnt: I32 = ir_child_count(a, kids) as I32
+                let i: I32 = 0
+                loop:
+                    when i >= cnt:
+                        break
+                    docx_fig_walk(out, a, ir_child_at(a, kids, i), m)
+                    i = i + 1
+        when tmp != 0 as Ptr:
+            ptr_free(tmp)
+        ptr_free(lv)
+    else when k == IR_KIND_DOC:
+        let cnt2: I32 = ir_child_count(a, h) as I32
+        let j: I32 = 0
+        loop:
+            when j >= cnt2:
+                break
+            docx_fig_walk(out, a, ir_child_at(a, h, j), parent)
+            j = j + 1
+
+fn docx_encode_figure(out: HubSlice, a: Ptr, h: U64) -> Void:
+    let m: Ptr = ptr_calloc(6, 8)
+    dv_mat_identity(m)
+    docx_fig_walk(out, a, h, m)
+    ptr_free(m)
+
+# 富块 → <w:p> 多 run（rPr 按 DOC_RUN_* 位还原）
+fn docx_w_rich(out: HubSlice, a: Ptr, h: U64, bt: I32, level: I32):
+    ox_puts(out, "<w:p><w:pPr>" as Ptr)
+    when bt == DOC_BLOCK_HEADING && level > 0:
+        ox_puts(out, "<w:pStyle w:val=\"Heading" as Ptr)
+        ox_uint(out, level)
+        ox_puts(out, "\"/>" as Ptr)
+    when bt == DOC_BLOCK_LIST || bt == DOC_BLOCK_OLIST:
+        ox_puts(out, "<w:numPr><w:ilvl w:val=\"" as Ptr)
+        ox_uint(out, level)
+        ox_puts(out, "\"/><w:numId w:val=\"" as Ptr)
+        when bt == DOC_BLOCK_OLIST:
+            ox_uint(out, 2)
+        else:
+            ox_uint(out, 1)
+        ox_puts(out, "\"/></w:numPr>" as Ptr)
+    ox_puts(out, "</w:pPr>" as Ptr)
+    let cnt: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let r: U64 = ir_child_at(a, h, i)
+        let style: I32 = ir_tag(a, r) as I32
+        let txt: Ptr = ir_text_of(a, r)
+        ox_puts(out, "<w:r>" as Ptr)
+        when style != 0:
+            ox_puts(out, "<w:rPr>" as Ptr)
+            when (style & DOC_RUN_BOLD as I32) != 0:
+                ox_puts(out, "<w:b/>" as Ptr)
+            when (style & DOC_RUN_ITALIC as I32) != 0:
+                ox_puts(out, "<w:i/>" as Ptr)
+            when (style & DOC_RUN_UNDERLINE as I32) != 0:
+                ox_puts(out, "<w:u w:val=\"single\"/>" as Ptr)
+            when (style & DOC_RUN_STRIKE as I32) != 0:
+                ox_puts(out, "<w:strike/>" as Ptr)
+            when (style & DOC_RUN_CODE as I32) != 0:
+                ox_puts(out, "<w:rStyle w:val=\"Code\"/>" as Ptr)
+            when (style & DOC_RUN_SUB as I32) != 0:
+                ox_puts(out, "<w:vertAlign w:val=\"subscript\"/>" as Ptr)
+            when (style & DOC_RUN_SUP as I32) != 0:
+                ox_puts(out, "<w:vertAlign w:val=\"superscript\"/>" as Ptr)
+            ox_puts(out, "</w:rPr>" as Ptr)
+        ox_puts(out, "<w:t xml:space=\"preserve\">" as Ptr)
+        let esc: Ptr = ox_escape(txt)
+        ox_puts(out, esc)
+        hub_free(esc)
+        ox_puts(out, "</w:t></w:r>" as Ptr)
+        i = i + 1
+    ox_puts(out, "</w:p>" as Ptr)
+
+# 媒体扩展名（按源路径后缀；未知按 bin）
+fn docx_media_ext(src: Ptr) -> Ptr:
+    when src == 0 as Ptr:
+        return "bin" as Ptr
+    when of_ends_with(src, ".png" as Ptr):
+        return "png" as Ptr
+    when of_ends_with(src, ".jpg" as Ptr) || of_ends_with(src, ".jpeg" as Ptr):
+        return "jpg" as Ptr
+    when of_ends_with(src, ".gif" as Ptr):
+        return "gif" as Ptr
+    when of_ends_with(src, ".bmp" as Ptr):
+        return "bmp" as Ptr
+    when of_ends_with(src, ".webp" as Ptr):
+        return "webp" as Ptr
+    return "bin" as Ptr
+
+fn docx_media_ct(ext: Ptr) -> Ptr:
+    when hub_str_eq(ext, "png" as Ptr):
+        return "image/png" as Ptr
+    when hub_str_eq(ext, "jpg" as Ptr):
+        return "image/jpeg" as Ptr
+    when hub_str_eq(ext, "gif" as Ptr):
+        return "image/gif" as Ptr
+    when hub_str_eq(ext, "bmp" as Ptr):
+        return "image/bmp" as Ptr
+    when hub_str_eq(ext, "webp" as Ptr):
+        return "image/webp" as Ptr
+    return "application/octet-stream" as Ptr
+
+# 预读所有 IMAGE 块的源文件：记录 24 字节 [src Ptr @0, data Ptr @8, len I32 @16]
+# 读不到也留一条（data=0），保证下标与块顺序一一对应。
+fn docx_collect_media(a: Ptr, root: U64, media: HubSlice, max: I32) -> I32:
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let k: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt || k >= max:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when of_block_type(a, h) == DOC_BLOCK_IMAGE:
+            let src: Ptr = hub_doc_image_src(ir_text_of(a, h))
+            let data: Ptr = 0 as Ptr
+            let ln: I32 = 0
+            when src != 0 as Ptr:
+                let cell: Ptr = ptr_calloc(4, 1)
+                data = hub_file_read_all(src, 33554432, cell)
+                ln = ptr_read_i32(cell)
+                ptr_free(cell)
+            let rec: Ptr = ptr_calloc(1, 24 as U64)
+            ptr_write_ptr(rec, src)
+            ptr_write_ptr(ptr_add(rec, 8), data)
+            ptr_write_i32(ptr_add(rec, 16), ln)
+            slice_push(media, rec)
+            ptr_free(rec)
+            k = k + 1
+        i = i + 1
+    return k
+
+# IMAGE 块 → DrawingML 图片段落；源文件读不到时退回占位文本
+# 图像头 → [宽 @0, 高 @4]（像素）；PNG / GIF / JPEG。认不出留 0。
+fn of_img_dims(data: Ptr, len: I32, out: Ptr) -> Void:
+    ptr_write_i32(out, 0)
+    ptr_write_i32(ptr_add(out, 4), 0)
+    when data == 0 as Ptr || len < 10:
+        return
+    # PNG：89 50 4E 47，IHDR 宽高在 16/20 的大端
+    when hub_ptr_read_u8(data) as I32 == 137 && hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32 == 80:
+        when len >= 24:
+            let w: I32 = hub_ptr_read_u8(hub_ptr_add(data, 16)) as I32 * 16777216 + hub_ptr_read_u8(hub_ptr_add(data, 17)) as I32 * 65536 + hub_ptr_read_u8(hub_ptr_add(data, 18)) as I32 * 256 + hub_ptr_read_u8(hub_ptr_add(data, 19)) as I32
+            let h: I32 = hub_ptr_read_u8(hub_ptr_add(data, 20)) as I32 * 16777216 + hub_ptr_read_u8(hub_ptr_add(data, 21)) as I32 * 65536 + hub_ptr_read_u8(hub_ptr_add(data, 22)) as I32 * 256 + hub_ptr_read_u8(hub_ptr_add(data, 23)) as I32
+            ptr_write_i32(out, w)
+            ptr_write_i32(ptr_add(out, 4), h)
+        return
+    # GIF：GIF 头，宽高小端 16 位
+    when hub_ptr_read_u8(data) as I32 == 71 && hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32 == 73:
+        let w2: I32 = hub_ptr_read_u8(hub_ptr_add(data, 6)) as I32 + hub_ptr_read_u8(hub_ptr_add(data, 7)) as I32 * 256
+        let h2: I32 = hub_ptr_read_u8(hub_ptr_add(data, 8)) as I32 + hub_ptr_read_u8(hub_ptr_add(data, 9)) as I32 * 256
+        ptr_write_i32(out, w2)
+        ptr_write_i32(ptr_add(out, 4), h2)
+        return
+    # JPEG：SOI 后逐段走，SOF0/1/2 里有高宽
+    when hub_ptr_read_u8(data) as I32 == 255 && hub_ptr_read_u8(hub_ptr_add(data, 1)) as I32 == 216:
+        let i: I32 = 2
+        loop:
+            when i + 9 >= len:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(data, i)) as I32 != 255:
+                i = i + 1
+                continue
+            let mk: I32 = hub_ptr_read_u8(hub_ptr_add(data, i + 1)) as I32
+            when mk == 192 || mk == 193 || mk == 194 || mk == 195 || mk == 198 || mk == 199 || mk == 201 || mk == 202:
+                let hh: I32 = hub_ptr_read_u8(hub_ptr_add(data, i + 5)) as I32 * 256 + hub_ptr_read_u8(hub_ptr_add(data, i + 6)) as I32
+                let ww: I32 = hub_ptr_read_u8(hub_ptr_add(data, i + 7)) as I32 * 256 + hub_ptr_read_u8(hub_ptr_add(data, i + 8)) as I32
+                ptr_write_i32(out, ww)
+                ptr_write_i32(ptr_add(out, 4), hh)
+                return
+            let seg: I32 = hub_ptr_read_u8(hub_ptr_add(data, i + 2)) as I32 * 256 + hub_ptr_read_u8(hub_ptr_add(data, i + 3)) as I32
+            when seg < 2:
+                break
+            i = i + 2 + seg
     return
+
+fn docx_w_image(out: HubSlice, a: Ptr, h: U64, media: HubSlice, idx: I32) -> Void:
+    let txt: Ptr = ir_text_of(a, h)
+    let data: Ptr = 0 as Ptr
+    when idx < slice_len(media):
+        data = ptr_read_ptr(ptr_add(slice_get(media, idx), 8))
+    when data == 0 as Ptr:
+        let isrc: Ptr = hub_doc_image_src(txt)
+        ox_puts(out, "<w:p><w:r><w:t xml:space=\"preserve\">[image: " as Ptr)
+        let ie: Ptr = ox_escape(isrc)
+        ox_puts(out, ie)
+        hub_free(ie)
+        ox_puts(out, "]</w:t></w:r></w:p>" as Ptr)
+        hub_free(isrc)
+        return
+    # 尺寸从图像头取（96 dpi）；认不出就退回 1 英寸
+    let recd: Ptr = slice_get(media, idx)
+    let dlen: I32 = ptr_read_i32(ptr_add(recd, 16))
+    let dims: Ptr = ptr_calloc(8, 1)
+    of_img_dims(data, dlen, dims)
+    let px: I32 = ptr_read_i32(dims)
+    let py: I32 = ptr_read_i32(ptr_add(dims, 4))
+    ptr_free(dims)
+    let cx: I32 = px * 9525
+    let cy: I32 = py * 9525
+    when cx <= 0:
+        cx = 914400
+    when cy <= 0:
+        cy = 914400
+    ox_puts(out, "<w:p><w:r><w:drawing><wp:inline><wp:extent cx=\"" as Ptr)
+    ox_uint(out, cx)
+    ox_puts(out, "\" cy=\"" as Ptr)
+    ox_uint(out, cy)
+    ox_puts(out, "\"/><wp:docPr id=\"1\" name=\"img\"/><a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/picture\"><pic:pic><pic:nvPicPr><pic:cNvPr id=\"1\" name=\"img\"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed=\"rId" as Ptr)
+    ox_uint(out, 200 + idx)
+    ox_puts(out, "\"/></pic:blipFill><pic:spPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"" as Ptr)
+    ox_uint(out, cx)
+    ox_puts(out, "\" cy=\"" as Ptr)
+    ox_uint(out, cy)
+    ox_puts(out, "\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>" as Ptr)
+
+# 路径的后缀（不含点）；无后缀返回 "bin"。返回借用指针。
+fn of_ext_of(src: Ptr) -> Ptr:
+    when src == 0 as Ptr:
+        return "bin" as Ptr
+    let n: I32 = hub_strlen(src)
+    let i: I32 = n
+    loop:
+        when i <= 0:
+            return "bin" as Ptr
+        when hub_ptr_read_u8(hub_ptr_add(src, i - 1)) as I32 == 46:
+            break
+        i = i - 1
+    when i <= 0 || i >= n:
+        return "bin" as Ptr
+    return hub_ptr_add(src, i)
+
+# 预读所有 EMBED 块的源文件：记录 24 字节 [src Ptr @0, data Ptr @8, len I32 @16]
+fn docx_collect_embeds(a: Ptr, root: U64, embeds: HubSlice, max: I32) -> I32:
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let k: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt || k >= max:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when of_block_type(a, h) == DOC_BLOCK_EMBED:
+            # 三段（media-type\tname\tpath）；旧两段回退到第二段
+            let src: Ptr = hub_doc_field(ir_text_of(a, h), 2)
+            when src == 0 as Ptr:
+                src = hub_doc_pair_second(ir_text_of(a, h))
+            let data: Ptr = 0 as Ptr
+            let ln: I32 = 0
+            when src != 0 as Ptr:
+                let cell: Ptr = ptr_calloc(4, 1)
+                data = hub_file_read_all(src, 67108864, cell)
+                ln = ptr_read_i32(cell)
+                ptr_free(cell)
+            let rec: Ptr = ptr_calloc(1, 24 as U64)
+            ptr_write_ptr(rec, src)
+            ptr_write_ptr(ptr_add(rec, 8), data)
+            ptr_write_i32(ptr_add(rec, 16), ln)
+            slice_push(embeds, rec)
+            ptr_free(rec)
+            k = k + 1
+        i = i + 1
+    return k
+
+fn docx_embeds_free(embeds: HubSlice) -> Void:
+    let cnt: I32 = slice_len(embeds)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let rec: Ptr = slice_get(embeds, i)
+        let src: Ptr = ptr_read_ptr(rec)
+        let data: Ptr = ptr_read_ptr(ptr_add(rec, 8))
+        when src != 0 as Ptr:
+            hub_free(src)
+        when data != 0 as Ptr:
+            hub_free(data)
+        i = i + 1
+    slice_free(embeds)
+
+fn docx_doc_xml(hub: Ptr, links: I32, flags: Ptr, media: HubSlice, mcnt: I32, embeds: HubSlice, ecnt: I32) -> Ptr:
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    let out: HubSlice = slice_create(1, 1024)
+    ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" xmlns:wp=\"http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:wps=\"http://schemas.microsoft.com/office/word/2010/wordprocessingShape\" xmlns:pic=\"http://schemas.openxmlformats.org/drawingml/2006/picture\" xmlns:o=\"urn:schemas-microsoft-com:office:office\"><w:body>" as Ptr)
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    let link_no: I32 = 0
+    let img_no: I32 = 0
+    let emb_no: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        let bt: I32 = of_block_type(a, h)
+        let txt: Ptr = ir_text_of(a, h)
+        when ir_kind(a, h) == IR_KIND_DOC && bt != DOC_BLOCK_FIGURE:
+            docx_w_rich(out, a, h, bt, of_block_level(a, h))
+        else when bt == DOC_BLOCK_TABLE:
+            docx_w_tbl(out, txt)
+        else when bt == DOC_BLOCK_FIGURE:
+            docx_encode_figure(out, a, h)
+        else when bt == DOC_BLOCK_HEADING:
+            docx_w_p(out, txt, of_block_level(a, h), 0, 0)
+        else when bt == DOC_BLOCK_LIST:
+            docx_w_p(out, txt, of_block_level(a, h), 1, 0)
+        else when bt == DOC_BLOCK_OLIST:
+            docx_w_p(out, txt, of_block_level(a, h), 2, 0)
+        else when bt == DOC_BLOCK_CAPTION:
+            docx_w_p(out, txt, 0, 0, 1)
+        else when bt == DOC_BLOCK_PAGE:
+            ox_puts(out, "<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>" as Ptr)
+        else when bt == DOC_BLOCK_LINK:
+            let href: Ptr = hub_doc_pair_first(txt)
+            let lbl: Ptr = hub_doc_pair_second(txt)
+            ox_puts(out, "<w:p><w:hyperlink r:id=\"rId" as Ptr)
+            ox_uint(out, 100 + link_no)
+            ox_puts(out, "\"><w:r><w:t xml:space=\"preserve\">" as Ptr)
+            let shown: Ptr = href
+            when lbl != 0 as Ptr:
+                shown = lbl
+            let le: Ptr = ox_escape(shown)
+            ox_puts(out, le)
+            hub_free(le)
+            ox_puts(out, "</w:t></w:r></w:hyperlink></w:p>" as Ptr)
+            when href != 0 as Ptr:
+                hub_free(href)
+            when lbl != 0 as Ptr:
+                hub_free(lbl)
+            link_no = link_no + 1
+        else when bt == DOC_BLOCK_META || bt == DOC_BLOCK_HEADER || bt == DOC_BLOCK_FOOTER || bt == DOC_BLOCK_FOOTNOTE:
+            # 这些不进正文流：元数据进 docProps，页眉页脚/脚注进独立部件
+        else when bt == DOC_BLOCK_IMAGE:
+            docx_w_image(out, a, h, media, img_no)
+            img_no = img_no + 1
+        else when bt == DOC_BLOCK_EMBED:
+            when emb_no < ecnt && ptr_read_ptr(ptr_add(slice_get(embeds, emb_no), 8)) != 0 as Ptr:
+                ox_puts(out, "<w:p><w:r><w:object><o:OLEObject Type=\"Embed\" ProgID=\"Package\" r:id=\"rId" as Ptr)
+                ox_uint(out, 300 + emb_no)
+                ox_puts(out, "\"/></w:object></w:r></w:p>" as Ptr)
+            emb_no = emb_no + 1
+        else:
+            docx_w_p(out, txt, 0, 0, 0)
+        i = i + 1
+    ox_puts(out, "<w:sectPr>" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 0)) == 1:
+        ox_puts(out, "<w:headerReference w:type=\"default\" r:id=\"rId4\"/>" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 4)) == 1:
+        ox_puts(out, "<w:footerReference w:type=\"default\" r:id=\"rId5\"/>" as Ptr)
+    ox_puts(out, "<w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1440\" w:right=\"1440\" w:bottom=\"1440\" w:left=\"1440\"/></w:sectPr></w:body></w:document>" as Ptr)
+    return ox_cstr(out)
+
+fn docx_core_xml(hub: Ptr) -> Ptr:
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    let out: HubSlice = slice_create(1, 256)
+    ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><cp:coreProperties xmlns:cp=\"http://schemas.openxmlformats.org/package/2006/metadata/core-properties\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:dcterms=\"http://purl.org/dc/terms/\" xmlns:dcmitype=\"http://purl.org/dc/dcmitype/\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\">" as Ptr)
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when of_block_type(a, h) == DOC_BLOCK_META:
+            let k: Ptr = hub_doc_pair_first(ir_text_of(a, h))
+            let v: Ptr = hub_doc_pair_second(ir_text_of(a, h))
+            when k != 0 as Ptr && v != 0 as Ptr:
+                let ve: Ptr = ox_escape(v)
+                when hub_str_eq(k, "title" as Ptr):
+                    ox_puts(out, "<dc:title>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</dc:title>" as Ptr)
+                else when hub_str_eq(k, "author" as Ptr) || hub_str_eq(k, "creator" as Ptr):
+                    ox_puts(out, "<dc:creator>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</dc:creator>" as Ptr)
+                else when hub_str_eq(k, "subject" as Ptr):
+                    ox_puts(out, "<dc:subject>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</dc:subject>" as Ptr)
+                else when hub_str_eq(k, "description" as Ptr):
+                    ox_puts(out, "<dc:description>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</dc:description>" as Ptr)
+                else when hub_str_eq(k, "keywords" as Ptr):
+                    ox_puts(out, "<cp:keywords>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</cp:keywords>" as Ptr)
+                else when hub_str_eq(k, "category" as Ptr):
+                    ox_puts(out, "<cp:category>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</cp:category>" as Ptr)
+                else when hub_str_eq(k, "lastModifiedBy" as Ptr):
+                    ox_puts(out, "<cp:lastModifiedBy>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</cp:lastModifiedBy>" as Ptr)
+                else when hub_str_eq(k, "created" as Ptr):
+                    ox_puts(out, "<dcterms:created xsi:type=\"dcterms:W3CDTF\">" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</dcterms:created>" as Ptr)
+                else when hub_str_eq(k, "modified" as Ptr):
+                    ox_puts(out, "<dcterms:modified xsi:type=\"dcterms:W3CDTF\">" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</dcterms:modified>" as Ptr)
+                hub_free(ve)
+            when k != 0 as Ptr:
+                hub_free(k)
+            when v != 0 as Ptr:
+                hub_free(v)
+        i = i + 1
+    ox_puts(out, "</cp:coreProperties>" as Ptr)
+    return ox_cstr(out)
+
+fn docx_app_xml(hub: Ptr) -> Ptr:
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    let out: HubSlice = slice_create(1, 256)
+    ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/extended-properties\" xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\">" as Ptr)
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when of_block_type(a, h) == DOC_BLOCK_META:
+            let k: Ptr = hub_doc_pair_first(ir_text_of(a, h))
+            let v: Ptr = hub_doc_pair_second(ir_text_of(a, h))
+            when k != 0 as Ptr && v != 0 as Ptr:
+                let ve: Ptr = ox_escape(v)
+                when hub_str_eq(k, "company" as Ptr):
+                    ox_puts(out, "<Company>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</Company>" as Ptr)
+                else when hub_str_eq(k, "application" as Ptr):
+                    ox_puts(out, "<Application>" as Ptr)
+                    ox_puts(out, ve)
+                    ox_puts(out, "</Application>" as Ptr)
+                hub_free(ve)
+            when k != 0 as Ptr:
+                hub_free(k)
+            when v != 0 as Ptr:
+                hub_free(v)
+        i = i + 1
+    ox_puts(out, "</Properties>" as Ptr)
+    return ox_cstr(out)
+
+fn docx_styles_xml() -> Ptr:
+    return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:pPr><w:outlineLvl w:val=\"0\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading2\"><w:name w:val=\"heading 2\"/><w:pPr><w:outlineLvl w:val=\"1\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:pPr><w:outlineLvl w:val=\"2\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading4\"><w:name w:val=\"heading 4\"/><w:pPr><w:outlineLvl w:val=\"3\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading5\"><w:name w:val=\"heading 5\"/><w:pPr><w:outlineLvl w:val=\"4\"/></w:pPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading6\"><w:name w:val=\"heading 6\"/><w:pPr><w:outlineLvl w:val=\"5\"/></w:pPr></w:style><w:style w:type=\"character\" w:styleId=\"Code\"><w:name w:val=\"Code\"/></w:style></w:styles>" as Ptr
+
+fn docx_numbering_xml() -> Ptr:
+    let out: HubSlice = slice_create(1, 512)
+    ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:numbering xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" as Ptr)
+    let k: I32 = 0
+    loop:
+        when k >= 2:
+            break
+        ox_puts(out, "<w:abstractNum w:abstractNumId=\"" as Ptr)
+        ox_uint(out, k)
+        ox_puts(out, "\">" as Ptr)
+        let lv: I32 = 0
+        loop:
+            when lv >= 9:
+                break
+            ox_puts(out, "<w:lvl w:ilvl=\"" as Ptr)
+            ox_uint(out, lv)
+            ox_puts(out, "\"><w:start w:val=\"1\"/><w:numFmt w:val=\"" as Ptr)
+            when k == 0:
+                ox_puts(out, "bullet" as Ptr)
+            else:
+                ox_puts(out, "decimal" as Ptr)
+            ox_puts(out, "\"/><w:lvlText w:val=\"" as Ptr)
+            when k == 0:
+                ox_puts(out, "•" as Ptr)
+            else:
+                ox_puts(out, "%" as Ptr)
+                ox_uint(out, lv + 1)
+                ox_puts(out, "." as Ptr)
+            ox_puts(out, "\"/></w:lvl>" as Ptr)
+            lv = lv + 1
+        ox_puts(out, "</w:abstractNum>" as Ptr)
+        k = k + 1
+    ox_puts(out, "<w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num></w:numbering>" as Ptr)
+    return ox_cstr(out)
+
+fn docx_footnotes_xml(hub: Ptr) -> Ptr:
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    let out: HubSlice = slice_create(1, 256)
+    ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:footnotes xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:footnote w:id=\"-1\" w:type=\"separator\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:id=\"0\" w:type=\"continuationSeparator\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote>" as Ptr)
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when of_block_type(a, h) == DOC_BLOCK_FOOTNOTE:
+            let fid: Ptr = hub_doc_pair_first(ir_text_of(a, h))
+            let ftx: Ptr = hub_doc_pair_second(ir_text_of(a, h))
+            when fid != 0 as Ptr && ftx != 0 as Ptr:
+                ox_puts(out, "<w:footnote w:id=\"" as Ptr)
+                ox_puts(out, fid)
+                ox_puts(out, "\"><w:p><w:r><w:t xml:space=\"preserve\">" as Ptr)
+                let fe: Ptr = ox_escape(ftx)
+                ox_puts(out, fe)
+                hub_free(fe)
+                ox_puts(out, "</w:t></w:r></w:p></w:footnote>" as Ptr)
+            when fid != 0 as Ptr:
+                hub_free(fid)
+            when ftx != 0 as Ptr:
+                hub_free(ftx)
+        i = i + 1
+    ox_puts(out, "</w:footnotes>" as Ptr)
+    return ox_cstr(out)
+
+fn docx_hf_xml(hub: Ptr, btype: I32, is_header: I32) -> Ptr:
+    let out: HubSlice = slice_create(1, 128)
+    ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" as Ptr)
+    when is_header == 1:
+        ox_puts(out, "<w:hdr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" as Ptr)
+    else:
+        ox_puts(out, "<w:ftr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">" as Ptr)
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    let cnt: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when of_block_type(a, h) == btype:
+            ox_puts(out, "<w:p><w:r><w:t xml:space=\"preserve\">" as Ptr)
+            let te: Ptr = ox_escape(ir_text_of(a, h))
+            ox_puts(out, te)
+            hub_free(te)
+            ox_puts(out, "</w:t></w:r></w:p>" as Ptr)
+        i = i + 1
+    when is_header == 1:
+        ox_puts(out, "</w:hdr>" as Ptr)
+    else:
+        ox_puts(out, "</w:ftr>" as Ptr)
+    return ox_cstr(out)
 
 fn docx_encode(hub: Ptr) -> HubSlice:
     let out: HubSlice = slice_create(1, 4096)
@@ -381,26 +2575,180 @@ fn docx_encode(hub: Ptr) -> HubSlice:
     let a: Ptr = ir_model_arena(hub)
     when ir_kind(a, ir_model_root(hub)) != IR_KIND_DOC:
         return out
-    let doc: HubSlice = slice_create(1, 1024)
-    docx_xml(hub, doc)
-    let docstr: Ptr = ox_cstr(doc)
-    let ct: Ptr = ox_content_types("<Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>" as Ptr)
-    let rels: Ptr = ox_rels_root("word/document.xml" as Ptr)
-    let emptyrels: Ptr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>" as Ptr
-    let styles: Ptr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/></w:style></w:styles>" as Ptr
+    let flags: Ptr = ptr_calloc(4, 4)
+    docx_scan(a, ir_model_root(hub), flags)
+    let linkcnt: I32 = ptr_read_i32(hub_ptr_add(flags, 12))
+    let media: HubSlice = slice_create(24, 16)
+    let mcnt: I32 = docx_collect_media(a, ir_model_root(hub), media, 64)
+    let embeds: HubSlice = slice_create(24, 8)
+    let ecnt: I32 = docx_collect_embeds(a, ir_model_root(hub), embeds, 8)
+    let docstr: Ptr = docx_doc_xml(hub, linkcnt, flags, media, mcnt, embeds, ecnt)
+    let core: Ptr = docx_core_xml(hub)
+    let app: Ptr = docx_app_xml(hub)
+    let styles: Ptr = docx_styles_xml()
+    let numbering: Ptr = docx_numbering_xml()
+    let ct: HubSlice = slice_create(1, 512)
+    ox_puts(ct, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/><Override PartName=\"/word/numbering.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml\"/><Override PartName=\"/docProps/core.xml\" ContentType=\"application/vnd.openxmlformats-package.core-properties+xml\"/><Override PartName=\"/docProps/app.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.extended-properties+xml\"" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 8)) == 1:
+        ox_puts(ct, "<Override PartName=\"/word/footnotes.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml\"/>" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 0)) == 1:
+        ox_puts(ct, "<Override PartName=\"/word/header1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml\"/>" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 4)) == 1:
+        ox_puts(ct, "<Override PartName=\"/word/footer1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml\"/>" as Ptr)
+    ox_puts(ct, "<Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpg\" ContentType=\"image/jpeg\"/><Default Extension=\"gif\" ContentType=\"image/gif\"/><Default Extension=\"bmp\" ContentType=\"image/bmp\"/><Default Extension=\"webp\" ContentType=\"image/webp\"/><Default Extension=\"bin\" ContentType=\"application/octet-stream\"/></Types>" as Ptr)
+    let ctstr: Ptr = ox_cstr(ct)
+    let rels: HubSlice = slice_create(1, 256)
+    ox_puts(rels, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" as Ptr)
+    ox_puts(rels, "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering\" Target=\"numbering.xml\"/>" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 8)) == 1:
+        ox_puts(rels, "<Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes\" Target=\"footnotes.xml\"/>" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 0)) == 1:
+        ox_puts(rels, "<Relationship Id=\"rId4\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/header\" Target=\"header1.xml\"/>" as Ptr)
+    when ptr_read_i32(hub_ptr_add(flags, 4)) == 1:
+        ox_puts(rels, "<Relationship Id=\"rId5\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer\" Target=\"footer1.xml\"/>" as Ptr)
+    let li: I32 = 0
+    let lno: I32 = 0
+    let cnt: I32 = ir_child_count(a, ir_model_root(hub)) as I32
+    loop:
+        when li >= cnt:
+            break
+        let h: U64 = ir_child_at(a, ir_model_root(hub), li)
+        when of_block_type(a, h) == DOC_BLOCK_LINK:
+            let href: Ptr = hub_doc_pair_first(ir_text_of(a, h))
+            when href != 0 as Ptr:
+                ox_puts(rels, "<Relationship Id=\"rId" as Ptr)
+                ox_uint(rels, 100 + lno)
+                ox_puts(rels, "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink\" Target=\"" as Ptr)
+                let he: Ptr = ox_escape(href)
+                ox_puts(rels, he)
+                hub_free(he)
+                ox_puts(rels, "\" TargetMode=\"External\"/>" as Ptr)
+                hub_free(href)
+            lno = lno + 1
+        li = li + 1
+    # 图像关系：rId 200+k，与正文里 docx_w_image 的下标一致
+    let imi: I32 = 0
+    let imk: I32 = 0
+    let imcnt: I32 = ir_child_count(a, ir_model_root(hub)) as I32
+    loop:
+        when imi >= imcnt:
+            break
+        let imh: U64 = ir_child_at(a, ir_model_root(hub), imi)
+        when of_block_type(a, imh) == DOC_BLOCK_IMAGE:
+            when imk < mcnt && ptr_read_ptr(ptr_add(slice_get(media, imk), 8)) != 0 as Ptr:
+                let mext: Ptr = docx_media_ext(ptr_read_ptr(slice_get(media, imk)))
+                ox_puts(rels, "<Relationship Id=\"rId" as Ptr)
+                ox_uint(rels, 200 + imk)
+                ox_puts(rels, "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/image\" Target=\"media/bsimg" as Ptr)
+                ox_uint(rels, imk)
+                ox_puts(rels, "." as Ptr)
+                ox_puts(rels, mext)
+                ox_puts(rels, "\"/>" as Ptr)
+            imk = imk + 1
+        imi = imi + 1
+    # 嵌入资产关系：rId 300+k
+    let ei: I32 = 0
+    let ek: I32 = 0
+    let ecnt2: I32 = ir_child_count(a, ir_model_root(hub)) as I32
+    loop:
+        when ei >= ecnt2:
+            break
+        let eh: U64 = ir_child_at(a, ir_model_root(hub), ei)
+        when of_block_type(a, eh) == DOC_BLOCK_EMBED:
+            when ek < ecnt && ptr_read_ptr(ptr_add(slice_get(embeds, ek), 8)) != 0 as Ptr:
+                let esrc: Ptr = ptr_read_ptr(slice_get(embeds, ek))
+                let eext: Ptr = of_ext_of(esrc)
+                ox_puts(rels, "<Relationship Id=\"rId" as Ptr)
+                ox_uint(rels, 300 + ek)
+                ox_puts(rels, "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject\" Target=\"embeddings/bsembed" as Ptr)
+                ox_uint(rels, ek)
+                ox_puts(rels, "." as Ptr)
+                ox_puts(rels, eext)
+                ox_puts(rels, "\"/>" as Ptr)
+            ek = ek + 1
+        ei = ei + 1
+    ox_puts(rels, "</Relationships>" as Ptr)
+    let relstr: Ptr = ox_cstr(rels)
+    let rootrels: Ptr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties\" Target=\"docProps/core.xml\"/><Relationship Id=\"rId3\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties\" Target=\"docProps/app.xml\"/></Relationships>" as Ptr
     let z: HubZip = hub_zip_create(4096)
-    ox_add(z, "[Content_Types].xml" as Ptr, ct, hub_strlen(ct))
-    ox_add(z, "_rels/.rels" as Ptr, rels, hub_strlen(rels))
-    ox_add(z, "word/_rels/document.xml.rels" as Ptr, emptyrels, hub_strlen(emptyrels))
+    ox_add(z, "[Content_Types].xml" as Ptr, ctstr, hub_strlen(ctstr))
+    ox_add(z, "_rels/.rels" as Ptr, rootrels, hub_strlen(rootrels))
+    ox_add(z, "word/_rels/document.xml.rels" as Ptr, relstr, hub_strlen(relstr))
+    ox_add(z, "word/document.xml" as Ptr, docstr, hub_strlen(docstr))
     ox_add(z, "word/styles.xml" as Ptr, styles, hub_strlen(styles))
-    ox_add(z, "word/document.xml" as Ptr, docstr, slice_len(doc) - 1)
+    ox_add(z, "word/numbering.xml" as Ptr, numbering, hub_strlen(numbering))
+    ox_add(z, "docProps/core.xml" as Ptr, core, hub_strlen(core))
+    ox_add(z, "docProps/app.xml" as Ptr, app, hub_strlen(app))
+    when ptr_read_i32(hub_ptr_add(flags, 8)) == 1:
+        let fns: Ptr = docx_footnotes_xml(hub)
+        ox_add(z, "word/footnotes.xml" as Ptr, fns, hub_strlen(fns))
+    when ptr_read_i32(hub_ptr_add(flags, 0)) == 1:
+        let hdr: Ptr = docx_hf_xml(hub, DOC_BLOCK_HEADER as I32, 1)
+        ox_add(z, "word/header1.xml" as Ptr, hdr, hub_strlen(hdr))
+    when ptr_read_i32(hub_ptr_add(flags, 4)) == 1:
+        let ftr: Ptr = docx_hf_xml(hub, DOC_BLOCK_FOOTER as I32, 0)
+        ox_add(z, "word/footer1.xml" as Ptr, ftr, hub_strlen(ftr))
+    # 嵌入资产条目：word/embeddings/bsembed<k>.<ext>
+    let emk: I32 = 0
+    loop:
+        when emk >= ecnt:
+            break
+        let erec: Ptr = slice_get(embeds, emk)
+        let edata: Ptr = ptr_read_ptr(ptr_add(erec, 8))
+        when edata != 0 as Ptr:
+            let elen: I32 = ptr_read_i32(ptr_add(erec, 16))
+            let eext2: Ptr = of_ext_of(ptr_read_ptr(erec))
+            let en1: Ptr = hub_text_cat_int("word/embeddings/bsembed" as Ptr, emk as I64)
+            let en2: Ptr = hub_text_cat2(en1, "." as Ptr)
+            let en: Ptr = hub_text_cat2(en2, eext2)
+            hub_free(en1)
+            hub_free(en2)
+            ox_add(z, en, edata, elen)
+            hub_free(en)
+        emk = emk + 1
+    # 图像条目：word/media/bsimg<k>.<ext>
+    let mk: I32 = 0
+    loop:
+        when mk >= mcnt:
+            break
+        let mrec: Ptr = slice_get(media, mk)
+        let mdata: Ptr = ptr_read_ptr(ptr_add(mrec, 8))
+        when mdata != 0 as Ptr:
+            let mlen: I32 = ptr_read_i32(ptr_add(mrec, 16))
+            let mext2: Ptr = docx_media_ext(ptr_read_ptr(mrec))
+            let mn1: Ptr = hub_text_cat_int("word/media/bsimg" as Ptr, mk as I64)
+            let mn2: Ptr = hub_text_cat2(mn1, "." as Ptr)
+            let mn: Ptr = hub_text_cat2(mn2, mext2)
+            hub_free(mn1)
+            hub_free(mn2)
+            ox_add(z, mn, mdata, mlen)
+            hub_free(mn)
+        mk = mk + 1
     let pkg: HubSlice = ox_pack(z)
     hub_zip_free(z)
     hub_free(docstr)
-    hub_free(ct)
-    hub_free(rels)
+    hub_free(core)
+    hub_free(app)
+    hub_free(styles)
+    hub_free(numbering)
+    hub_free(ctstr)
+    hub_free(relstr)
+    ptr_free(flags)
+    let mf: I32 = 0
+    loop:
+        when mf >= mcnt:
+            break
+        let mr: Ptr = slice_get(media, mf)
+        let msrc: Ptr = ptr_read_ptr(mr)
+        let mdat: Ptr = ptr_read_ptr(ptr_add(mr, 8))
+        when msrc != 0 as Ptr:
+            hub_free(msrc)
+        when mdat != 0 as Ptr:
+            hub_free(mdat)
+        mf = mf + 1
+    slice_free(media)
+    docx_embeds_free(embeds)
     return pkg
-
 # ----------------------------------------------------------------
 # 五、xlsx：sharedStrings + sheet1.xml ⇄ MAP{columns, rows}
 # ----------------------------------------------------------------
@@ -468,17 +2816,143 @@ fn of_xlsx_cell(xml: Ptr, from: I32, to: I32, strings: Ptr, scnt: I32) -> Ptr:
         return iv
     return v
 
-fn xlsx_decode(data: Ptr, n: I32) -> Ptr:
-    when data == 0 as Ptr || n <= 0:
+# 相对路径归一化（处理 ".."）：base 以 '/' 结尾，target 可以是相对/绝对
+fn of_zip_resolve(base: Ptr, target: Ptr) -> Ptr:
+    when target == 0 as Ptr:
         return 0 as Ptr
+    let full: Ptr = 0 as Ptr
+    when hub_ptr_read_u8(target) as I32 == 47:
+        full = hub_strdup(hub_ptr_add(target, 1))
+    else:
+        full = hub_text_cat2(base, target)
+    # 逐段消除 ".."
+    let out: HubSlice = slice_create(1, 128)
+    let segstart: I32 = 0
+    let i: I32 = 0
+    let fn2: I32 = hub_strlen(full)
+    loop:
+        when i > fn2:
+            break
+        let c: I32 = 0
+        when i < fn2:
+            c = hub_ptr_read_u8(hub_ptr_add(full, i)) as I32
+        when i == fn2 || c == 47:
+            let sl: I32 = i - segstart
+            when sl == 2 && hub_ptr_read_u8(hub_ptr_add(full, segstart)) as I32 == 46 && hub_ptr_read_u8(hub_ptr_add(full, segstart + 1)) as I32 == 46:
+                # 弹掉上一段（先去掉自己的尾 '/'，再退到上一个 '/' 之后）
+                let ol: I32 = slice_len(out)
+                when ol > 0 && hub_ptr_read_u8(hub_ptr_add(out.data, ol - 1)) as I32 == 47:
+                    ol = ol - 1
+                loop:
+                    when ol <= 0:
+                        break
+                    when hub_ptr_read_u8(hub_ptr_add(out.data, ol - 1)) as I32 == 47:
+                        break
+                    ol = ol - 1
+                when ol > 0:
+                    out.len = ol as U32
+            else when sl > 0:
+                let j: I32 = 0
+                loop:
+                    when j >= sl:
+                        break
+                    slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(full, segstart + j)) as I32)
+                    j = j + 1
+                slice_wbyte(out, 47)
+            segstart = i + 1
+        i = i + 1
+    let r: Ptr = ox_cstr(out)
+    # 去掉尾 '/'
+    let rl: I32 = hub_strlen(r)
+    when rl > 0 && hub_ptr_read_u8(hub_ptr_add(r, rl - 1)) as I32 == 47:
+        hub_ptr_write_u8(hub_ptr_add(r, rl - 1), 0)
+    hub_free(full)
+    return r
+
+# 工作表 XML 的 rels 路径：xl/worksheets/sheetN.xml → xl/worksheets/_rels/sheetN.xml.rels
+fn of_sheet_rels_path(entry: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(entry)
+    let slash: I32 = n
+    loop:
+        when slash <= 0:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(entry, slash - 1)) as I32 == 47:
+            break
+        slash = slash - 1
+    let dir: Ptr = hub_calloc(slash as U64 + 1, 1)
+    hub_memcpy(dir, entry, slash as U64)
+    let base: Ptr = hub_ptr_add(entry, slash)
+    let a1: Ptr = hub_text_cat2(dir, "_rels/" as Ptr)
+    let a2: Ptr = hub_text_cat2(a1, base)
+    let a3: Ptr = hub_text_cat2(a2, ".rels" as Ptr)
+    hub_free(dir)
+    hub_free(a1)
+    hub_free(a2)
+    return a3
+
+# 工作表引用的 drawing → 图形块 SEQ（没有返回 0）
+fn of_xlsx_drawings(data: Ptr, n: I32, entry: Ptr, a: Ptr) -> U64:
+    let cap: I32 = n * 4 + 65536
+    let xml: Ptr = hub_calloc(cap as U64, 1)
+    let xlen: I32 = ox_read_entry(data, n, entry, xml, cap)
+    when xlen <= 0:
+        hub_free(xml)
+        return 0 as U64
+    let dp: I32 = of_find_lim(xml, 0, xlen, "<drawing" as Ptr)
+    when dp < 0:
+        hub_free(xml)
+        return 0 as U64
+    let gt: I32 = ox_find(xml, xlen, dp, ">" as Ptr)
+    let rid: Ptr = of_attr(xml, dp, gt, "r:id" as Ptr)
+    hub_free(xml)
+    when rid == 0 as Ptr:
+        return 0 as U64
+    let relpath: Ptr = of_sheet_rels_path(entry)
+    let rcntp: Ptr = ptr_calloc(4, 1)
+    let rels: Ptr = of_rels_at(data, n, relpath, rcntp)
+    let rcnt: I32 = ptr_read_i32(rcntp)
+    ptr_free(rcntp)
+    let tgt: Ptr = of_rel_target(rels, rcnt, rid)
+    hub_free(rid)
+    let dent: Ptr = 0 as Ptr
+    when tgt != 0 as Ptr:
+        dent = of_zip_resolve("xl/worksheets/" as Ptr, tgt)
+    when rels != 0 as Ptr:
+        of_rels_free(rels, rcnt)
+    hub_free(relpath)
+    when dent == 0 as Ptr:
+        return 0 as U64
+    let dxml: Ptr = hub_calloc(cap as U64, 1)
+    let dlen: I32 = ox_read_entry(data, n, dent, dxml, cap)
+    hub_free(dent)
+    when dlen <= 0:
+        hub_free(dxml)
+        return 0 as U64
+    let seq: U64 = ir_seq(a)
+    let pos: I32 = 0
+    loop:
+        let sp: I32 = of_find_tag(dxml, pos, dlen, "<xdr:sp" as Ptr)
+        when sp < 0:
+            break
+        let spe: I32 = of_match_end(dxml, sp, dlen, "<xdr:sp" as Ptr, "</xdr:sp>" as Ptr)
+        when spe < 0:
+            break
+        of_shape_range(dxml, dlen, sp, spe, a, seq, "<xdr:spPr" as Ptr)
+        pos = spe + 8
+    hub_free(dxml)
+    when ir_child_count(a, seq) == 0:
+        return 0 as U64
+    return seq
+
+fn of_xlsx_table(data: Ptr, n: I32, entry: Ptr, strings: Ptr, scnt: I32, a: Ptr) -> U64:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as U64
     let cap: I32 = n * 4 + 65536
     let sheet: Ptr = hub_calloc(cap as U64, 1)
-    let slen: I32 = ox_read_entry(data, n, "xl/worksheets/sheet1.xml" as Ptr, sheet, cap)
+    let slen: I32 = ox_read_entry(data, n, entry, sheet, cap)
     when slen <= 0:
         hub_free(sheet)
-        return 0 as Ptr
-    let strings: Ptr = hub_calloc((512 * 8) as U64, 1)
-    let scnt: I32 = of_xlsx_strings(data, n, strings, 512)
+        return 0 as U64
     let starts: Ptr = hub_calloc((1024 * 4) as U64, 1)
     let ends: Ptr = hub_calloc((1024 * 4) as U64, 1)
     let rcnt: I32 = 0
@@ -518,9 +2992,7 @@ fn xlsx_decode(data: Ptr, n: I32) -> Ptr:
         pos = e + 6
     when maxcol > 32:
         maxcol = 32
-    let a: Ptr = ir_arena_create(64)
     let root: U64 = ir_map(a)
-    ir_set_root(a, root)
     let cols: U64 = ir_seq(a)
     let ci: I32 = 0
     loop:
@@ -577,10 +3049,114 @@ fn xlsx_decode(data: Ptr, n: I32) -> Ptr:
         hub_free(scratch)
         ri = ri + 1
     ir_append_child(a, root, ir_pair(a, "rows" as Ptr, rows))
+    let drawings: U64 = of_xlsx_drawings(data, n, entry, a)
+    when drawings != 0 as U64:
+        ir_append_child(a, root, ir_pair(a, "drawings" as Ptr, drawings))
     hub_free(sheet)
-    hub_free(strings)
     hub_free(starts)
     hub_free(ends)
+    return root
+
+# workbook.xml 的 <sheet name= r:id=> 与 workbook rels → 记录 16 字节
+# [name Ptr @0, entry Ptr @8]（entry 为 xl/ 下的完整路径）
+fn of_xlsx_sheet_list(data: Ptr, n: I32, cnt_out: Ptr) -> Ptr:
+    let arr: Ptr = hub_calloc(64 as U64, 16 as U64)
+    let cnt: I32 = 0
+    let cap: I32 = n * 4 + 65536
+    let wb: Ptr = hub_calloc(cap as U64, 1)
+    let wblen: I32 = ox_read_entry(data, n, "xl/workbook.xml" as Ptr, wb, cap)
+    when wblen <= 0:
+        hub_free(wb)
+        *(cnt_out as *I32) = 0
+        return arr
+    let rcntp: Ptr = ptr_calloc(4, 1)
+    let rels: Ptr = of_rels_at(data, n, "xl/_rels/workbook.xml.rels" as Ptr, rcntp)
+    let rcnt: I32 = ptr_read_i32(rcntp)
+    ptr_free(rcntp)
+    let pos: I32 = 0
+    loop:
+        when cnt >= 64:
+            break
+        let t: I32 = of_find_lim(wb, pos, wblen, "<sheet " as Ptr)
+        when t < 0:
+            break
+        let gt: I32 = ox_find(wb, wblen, t, ">" as Ptr)
+        when gt < 0:
+            break
+        let nm: Ptr = of_attr(wb, t, gt, "name" as Ptr)
+        let rid: Ptr = of_attr(wb, t, gt, "r:id" as Ptr)
+        let tgt: Ptr = of_rel_target(rels, rcnt, rid)
+        when nm != 0 as Ptr && tgt != 0 as Ptr:
+            let ent: Ptr = 0 as Ptr
+            when hub_ptr_read_u8(tgt) as I32 == 47:
+                ent = hub_strdup(hub_ptr_add(tgt, 1))
+            else:
+                ent = hub_text_cat2("xl/" as Ptr, tgt)
+            ptr_write_ptr(ptr_add(arr, cnt * 16), nm)
+            ptr_write_ptr(ptr_add(arr, cnt * 16 + 8), ent)
+            cnt = cnt + 1
+        else:
+            when nm != 0 as Ptr:
+                hub_free(nm)
+        when rid != 0 as Ptr:
+            hub_free(rid)
+        pos = gt + 1
+    when rels != 0 as Ptr:
+        of_rels_free(rels, rcnt)
+    hub_free(wb)
+    *(cnt_out as *I32) = cnt
+    return arr
+
+fn of_xlsx_sheet_list_free(arr: Ptr, cnt: I32) -> Void:
+    when arr == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let nm: Ptr = ptr_read_ptr(ptr_add(arr, i * 16))
+        let ent: Ptr = ptr_read_ptr(ptr_add(arr, i * 16 + 8))
+        when nm != 0 as Ptr:
+            hub_free(nm)
+        when ent != 0 as Ptr:
+            hub_free(ent)
+        i = i + 1
+    hub_free(arr)
+
+fn xlsx_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    let strings: Ptr = hub_calloc((512 * 8) as U64, 1)
+    let scnt: I32 = of_xlsx_strings(data, n, strings, 512)
+    let a: Ptr = ir_arena_create(64)
+    let first: U64 = of_xlsx_table(data, n, "xl/worksheets/sheet1.xml" as Ptr, strings, scnt, a)
+    when first == 0 as U64:
+        hub_free(strings)
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, first)
+    # 多工作表：第一张留在根（columns/rows 兼容），其余挂 "sheets" SEQ
+    let lcntp: Ptr = ptr_calloc(4, 1)
+    let list: Ptr = of_xlsx_sheet_list(data, n, lcntp)
+    let lcnt: I32 = ptr_read_i32(lcntp)
+    ptr_free(lcntp)
+    when lcnt > 1:
+        let seq: U64 = ir_seq(a)
+        let k: I32 = 1
+        loop:
+            when k >= lcnt:
+                break
+            let nm: Ptr = ptr_read_ptr(ptr_add(list, k * 16))
+            let ent: Ptr = ptr_read_ptr(ptr_add(list, k * 16 + 8))
+            let sub: U64 = of_xlsx_table(data, n, ent, strings, scnt, a)
+            when sub != 0 as U64:
+                ir_append_child(a, sub, ir_pair(a, "name" as Ptr, ir_text(a, nm)))
+                ir_append_child(a, seq, sub)
+            k = k + 1
+        when ir_child_count(a, seq) > 0:
+            ir_append_child(a, first, ir_pair(a, "sheets" as Ptr, seq))
+    of_xlsx_sheet_list_free(list, lcnt)
+    hub_free(strings)
     return ir_model_create(a)
 
 fn of_xlsx_cell_xml(out: HubSlice, col: I32, row: I32, text: Ptr):
@@ -594,11 +3170,9 @@ fn of_xlsx_cell_xml(out: HubSlice, col: I32, row: I32, text: Ptr):
     ox_puts(out, "</t></is></c>" as Ptr)
     return
 
-fn of_xlsx_sheet(hub: Ptr, out: HubSlice) -> Void:
-    let a: Ptr = ir_model_arena(hub)
-    let root: U64 = ir_model_root(hub)
+fn of_xlsx_sheet_data(a: Ptr, sheetmap: U64, out: HubSlice) -> Void:
     ox_puts(out, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>" as Ptr)
-    let rows: U64 = ir_map_find(a, root, "rows" as Ptr)
+    let rows: U64 = ir_map_find(a, sheetmap, "rows" as Ptr)
     let rn: I32 = ir_child_count(a, rows) as I32
     let r: I32 = 0
     loop:
@@ -622,32 +3196,128 @@ fn of_xlsx_sheet(hub: Ptr, out: HubSlice) -> Void:
     ox_puts(out, "</sheetData></worksheet>" as Ptr)
     return
 
+fn of_xlsx_sheet(hub: Ptr, out: HubSlice) -> Void:
+    of_xlsx_sheet_data(ir_model_arena(hub), ir_model_root(hub), out)
+
 fn xlsx_encode(hub: Ptr) -> HubSlice:
     let out: HubSlice = slice_create(1, 4096)
     when hub == 0 as Ptr || *(hub as *U16) != HUB_IR_MODEL:
         return out
     let a: Ptr = ir_model_arena(hub)
-    when ir_kind(a, ir_model_root(hub)) != IR_KIND_MAP:
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_MAP:
         return out
-    when ir_map_find(a, ir_model_root(hub), "rows" as Ptr) == 0 as U64:
+    when ir_map_find(a, root, "rows" as Ptr) == 0 as U64:
         return out
+    # 额外工作表：根 "sheets" SEQ 的每一项
+    let sheetsH: U64 = ir_map_find(a, root, "sheets" as Ptr)
+    let nextra: I32 = 0
+    when sheetsH != 0 as U64 && ir_kind(a, sheetsH) == IR_KIND_SEQ:
+        nextra = ir_child_count(a, sheetsH) as I32
+    let nsheets: I32 = 1 + nextra
+    # 每张表的 XML 先铺好
+    let parts: HubSlice = slice_create(16, 8)
     let sheet: HubSlice = slice_create(1, 1024)
-    of_xlsx_sheet(hub, sheet)
-    let sheetstr: Ptr = ox_cstr(sheet)
-    let ct: Ptr = ox_content_types("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" as Ptr)
+    of_xlsx_sheet_data(a, root, sheet)
+    let cell0: Ptr = ptr_calloc(16, 1)
+    ptr_write_ptr(cell0, sheet.data)
+    ptr_write_i32(ptr_add(cell0, 8), slice_len(sheet))
+    slice_push(parts, cell0)
+    ptr_free(cell0)
+    let si: I32 = 0
+    loop:
+        when si >= nextra:
+            break
+        let sm: U64 = ir_child_at(a, sheetsH, si)
+        let shn: HubSlice = slice_create(1, 512)
+        of_xlsx_sheet_data(a, sm, shn)
+        let celln: Ptr = ptr_calloc(16, 1)
+        ptr_write_ptr(celln, shn.data)
+        ptr_write_i32(ptr_add(celln, 8), slice_len(shn))
+        slice_push(parts, celln)
+        ptr_free(celln)
+        si = si + 1
+    # [Content_Types].xml
+    let ct: HubSlice = slice_create(1, 512)
+    ox_puts(ct, "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>" as Ptr)
+    let sk: I32 = 0
+    loop:
+        when sk >= nsheets:
+            break
+        ox_puts(ct, "<Override PartName=\"/xl/worksheets/sheet" as Ptr)
+        ox_uint(ct, sk + 1)
+        ox_puts(ct, ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>" as Ptr)
+        sk = sk + 1
+    ox_puts(ct, "</Types>" as Ptr)
+    let ctstr: Ptr = ox_cstr(ct)
+    # workbook.xml
+    let wb: HubSlice = slice_create(1, 512)
+    ox_puts(wb, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets>" as Ptr)
+    let wk: I32 = 0
+    loop:
+        when wk >= nsheets:
+            break
+        ox_puts(wb, "<sheet name=\"" as Ptr)
+        let nm: Ptr = 0 as Ptr
+        when wk == 0:
+            nm = "Sheet1" as Ptr
+        else:
+            let sm2: U64 = ir_child_at(a, sheetsH, wk - 1)
+            let nmv: U64 = ir_map_find(a, sm2, "name" as Ptr)
+            when nmv != 0 as U64:
+                nm = ir_text_of(a, nmv)
+        let nme: Ptr = ox_escape(nm)
+        ox_puts(wb, nme)
+        hub_free(nme)
+        ox_puts(wb, "\" sheetId=\"" as Ptr)
+        ox_uint(wb, wk + 1)
+        ox_puts(wb, "\" r:id=\"rId" as Ptr)
+        ox_uint(wb, wk + 1)
+        ox_puts(wb, "\"/>" as Ptr)
+        wk = wk + 1
+    ox_puts(wb, "</sheets></workbook>" as Ptr)
+    let wbstr: Ptr = ox_cstr(wb)
+    # workbook rels
+    let wr: HubSlice = slice_create(1, 512)
+    ox_puts(wr, "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" as Ptr)
+    let rk: I32 = 0
+    loop:
+        when rk >= nsheets:
+            break
+        ox_puts(wr, "<Relationship Id=\"rId" as Ptr)
+        ox_uint(wr, rk + 1)
+        ox_puts(wr, "\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet" as Ptr)
+        ox_uint(wr, rk + 1)
+        ox_puts(wr, ".xml\"/>" as Ptr)
+        rk = rk + 1
+    ox_puts(wr, "</Relationships>" as Ptr)
+    let wrstr: Ptr = ox_cstr(wr)
     let rels: Ptr = ox_rels_root("xl/workbook.xml" as Ptr)
-    let wb: Ptr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>" as Ptr
-    let wbrels: Ptr = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>" as Ptr
     let z: HubZip = hub_zip_create(4096)
-    ox_add(z, "[Content_Types].xml" as Ptr, ct, hub_strlen(ct))
+    ox_add(z, "[Content_Types].xml" as Ptr, ctstr, hub_strlen(ctstr))
     ox_add(z, "_rels/.rels" as Ptr, rels, hub_strlen(rels))
-    ox_add(z, "xl/workbook.xml" as Ptr, wb, hub_strlen(wb))
-    ox_add(z, "xl/_rels/workbook.xml.rels" as Ptr, wbrels, hub_strlen(wbrels))
-    ox_add(z, "xl/worksheets/sheet1.xml" as Ptr, sheetstr, slice_len(sheet) - 1)
+    ox_add(z, "xl/workbook.xml" as Ptr, wbstr, hub_strlen(wbstr))
+    ox_add(z, "xl/_rels/workbook.xml.rels" as Ptr, wrstr, hub_strlen(wrstr))
+    let zk: I32 = 0
+    loop:
+        when zk >= nsheets:
+            break
+        let pr: Ptr = slice_get(parts, zk)
+        let pd: Ptr = ptr_read_ptr(pr)
+        let pl: I32 = ptr_read_i32(ptr_add(pr, 8))
+        let nmbuf: Ptr = hub_text_cat2("xl/worksheets/sheet" as Ptr, "" as Ptr)
+        let nmnum: Ptr = hub_text_cat_int(nmbuf, (zk + 1) as I64)
+        let nmxml: Ptr = hub_text_cat2(nmnum, ".xml" as Ptr)
+        ox_add(z, nmxml, pd, pl)
+        hub_free(nmbuf)
+        hub_free(nmnum)
+        hub_free(nmxml)
+        zk = zk + 1
     let pkg: HubSlice = ox_pack(z)
     hub_zip_free(z)
-    hub_free(sheetstr)
-    hub_free(ct)
+    hub_free(wbstr)
+    hub_free(wrstr)
+    hub_free(ctstr)
     hub_free(rels)
     return pkg
 
@@ -674,6 +3344,84 @@ fn of_p_text(s: Ptr, from: I32, to: I32) -> Ptr:
         i = e + 6
     return ox_cstr(out)
 
+# ----------------------------------------------------------------
+# 六之二、PPTX 行内样式：<a:r> 的 rPr 属性 → DOC_RUN_* 位
+# 属性名带前导空格传给 of_attr，避免 "b" 命中 baseline 之类的子串。
+# ----------------------------------------------------------------
+
+fn of_pptx_run_style(xml: Ptr, r: I32, re: I32) -> I32:
+    let rp: I32 = of_find_tag(xml, r, re, "<a:rPr" as Ptr)
+    when rp < 0:
+        return 0
+    let rpe: I32 = ox_find(xml, re, rp, ">" as Ptr)
+    when rpe < 0:
+        return 0
+    let st: I32 = 0
+    let b: Ptr = of_attr(xml, rp, rpe, " b" as Ptr)
+    when b != 0 as Ptr:
+        when hub_str_eq(b, "1" as Ptr) || hub_str_eq(b, "true" as Ptr):
+            st = st | DOC_RUN_BOLD as I32
+        hub_free(b)
+    let it: Ptr = of_attr(xml, rp, rpe, " i" as Ptr)
+    when it != 0 as Ptr:
+        when hub_str_eq(it, "1" as Ptr) || hub_str_eq(it, "true" as Ptr):
+            st = st | DOC_RUN_ITALIC as I32
+        hub_free(it)
+    let un: Ptr = of_attr(xml, rp, rpe, " u" as Ptr)
+    when un != 0 as Ptr:
+        when hub_str_eq(un, "none" as Ptr) == false:
+            st = st | DOC_RUN_UNDERLINE as I32
+        hub_free(un)
+    let sk: Ptr = of_attr(xml, rp, rpe, " strike" as Ptr)
+    when sk != 0 as Ptr:
+        when hub_str_eq(sk, "noStrike" as Ptr) == false:
+            st = st | DOC_RUN_STRIKE as I32
+        hub_free(sk)
+    let bl: Ptr = of_attr(xml, rp, rpe, " baseline" as Ptr)
+    when bl != 0 as Ptr:
+        let bv: I32 = of_atoi(bl)
+        when bv > 0:
+            st = st | DOC_RUN_SUP as I32
+        when bv < 0:
+            st = st | DOC_RUN_SUB as I32
+        hub_free(bl)
+    return st
+
+fn of_pptx_para_has_style(xml: Ptr, from: I32, to: I32) -> I32:
+    let pos: I32 = from
+    loop:
+        let r: I32 = of_find_tag(xml, pos, to, "<a:r" as Ptr)
+        when r < 0:
+            return 0
+        let re: I32 = of_match_end(xml, r, to, "<a:r" as Ptr, "</a:r>" as Ptr)
+        when re < 0:
+            return 0
+        when of_pptx_run_style(xml, r, re) != 0:
+            return 1
+        pos = re + 5
+    return 0
+
+fn of_pptx_rich(xml: Ptr, from: I32, to: I32, a: Ptr, root: U64, btype: I32, level: I32) -> Void:
+    let blk: U64 = ir_doc_tagged(a, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_append_child(a, root, blk)
+    let pos: I32 = from
+    loop:
+        let r: I32 = of_find_tag(xml, pos, to, "<a:r" as Ptr)
+        when r < 0:
+            break
+        let re: I32 = of_match_end(xml, r, to, "<a:r" as Ptr, "</a:r>" as Ptr)
+        when re < 0:
+            break
+        let style: I32 = of_pptx_run_style(xml, r, re)
+        let txt: Ptr = of_p_text(xml, r, re)
+        when hub_strlen(txt) > 0:
+            let tn: U64 = ir_text(a, txt)
+            ir_set_tag(a, tn, style as U16)
+            ir_append_child(a, blk, tn)
+        else:
+            hub_free(txt)
+        pos = re + 5
+
 fn pptx_decode(data: Ptr, n: I32) -> Ptr:
     when data == 0 as Ptr || n <= 0:
         return 0 as Ptr
@@ -684,6 +3432,7 @@ fn pptx_decode(data: Ptr, n: I32) -> Ptr:
     let a: Ptr = ir_arena_create(64)
     let root: U64 = ir_doc(a)
     ir_set_root(a, root)
+    of_theme_load(data, n, "ppt/theme/theme1.xml" as Ptr)
     let e: Ptr = z.entries
     let slide_no: I32 = 0
     loop:
@@ -695,6 +3444,17 @@ fn pptx_decode(data: Ptr, n: I32) -> Ptr:
             let cap: I32 = 1 << 20
             let buf: Ptr = hub_calloc(cap as U64, 1)
             let rc: I32 = hub_zip_entry_data(z, e, buf, cap)
+            # DrawingML 形状先落图形块（与文本互不影响）
+            let spos: I32 = 0
+            loop:
+                let sp2: I32 = of_find_tag(buf, spos, rc, "<p:sp" as Ptr)
+                when sp2 < 0:
+                    break
+                let spe: I32 = of_match_end(buf, sp2, rc, "<p:sp" as Ptr, "</p:sp>" as Ptr)
+                when spe < 0:
+                    break
+                of_shape_range(buf, rc, sp2, spe, a, root, "<p:spPr" as Ptr)
+                spos = spe + 7
             let first: I32 = 1
             let pos: I32 = 0
             loop:
@@ -709,22 +3469,170 @@ fn pptx_decode(data: Ptr, n: I32) -> Ptr:
                 let pe: I32 = of_find_lim(buf, gt + 1, rc, "</a:p>" as Ptr)
                 when pe < 0:
                     break
-                let text: Ptr = of_p_text(buf, gt + 1, pe)
-                when hub_strlen(text) > 0:
+                when of_pptx_para_has_style(buf, gt + 1, pe) == 1:
+                    # 有行内样式的段落落富块；首段仍是二级标题
                     when first == 1:
-                        of_add(a, root, DOC_BLOCK_HEADING as U8, 2, text)
+                        of_pptx_rich(buf, gt + 1, pe, a, root, DOC_BLOCK_HEADING as I32, 2)
                         first = 0
                     else:
-                        of_add(a, root, DOC_BLOCK_PARA as U8, 0, text)
+                        of_pptx_rich(buf, gt + 1, pe, a, root, DOC_BLOCK_PARA as I32, 0)
                 else:
-                    hub_free(text)
+                    let text: Ptr = of_p_text(buf, gt + 1, pe)
+                    when hub_strlen(text) > 0:
+                        when first == 1:
+                            of_add(a, root, DOC_BLOCK_HEADING as U8, 2, text)
+                            first = 0
+                        else:
+                            of_add(a, root, DOC_BLOCK_PARA as U8, 0, text)
+                    else:
+                        hub_free(text)
                 pos = pe + 6
             hub_free(buf)
         e = ptr_read_ptr(hub_ptr_add(e, 72))
     hub_zip_free(z)
+    of_theme_free()
     when slide_no == 0:
         return 0 as Ptr
     return ir_model_create(a)
+
+# 富块 → <a:r> 序列（rPr 属性按 DOC_RUN_* 位）
+fn of_pptx_write_runs(out: HubSlice, a: Ptr, h: U64) -> Void:
+    let cnt: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let r: U64 = ir_child_at(a, h, i)
+        let style: I32 = ir_tag(a, r) as I32
+        let txt: Ptr = ir_text_of(a, r)
+        ox_puts(out, "<a:r>" as Ptr)
+        when style != 0:
+            ox_puts(out, "<a:rPr" as Ptr)
+            when (style & DOC_RUN_BOLD as I32) != 0:
+                ox_puts(out, " b=\"1\"" as Ptr)
+            when (style & DOC_RUN_ITALIC as I32) != 0:
+                ox_puts(out, " i=\"1\"" as Ptr)
+            when (style & DOC_RUN_UNDERLINE as I32) != 0:
+                ox_puts(out, " u=\"sng\"" as Ptr)
+            when (style & DOC_RUN_STRIKE as I32) != 0:
+                ox_puts(out, " strike=\"sngStrike\"" as Ptr)
+            when (style & DOC_RUN_SUP as I32) != 0:
+                ox_puts(out, " baseline=\"30000\"" as Ptr)
+            when (style & DOC_RUN_SUB as I32) != 0:
+                ox_puts(out, " baseline=\"-25000\"" as Ptr)
+            ox_puts(out, "/>" as Ptr)
+        ox_puts(out, "<a:t>" as Ptr)
+        let esc: Ptr = ox_escape(txt)
+        ox_puts(out, esc)
+        hub_free(esc)
+        ox_puts(out, "</a:t></a:r>" as Ptr)
+        i = i + 1
+
+# 一条路径 → 一个 p:sp 形状
+fn of_pptx_fig_path(out: HubSlice, a: Ptr, hn: U64, m: Ptr) -> Void:
+    let d: Ptr = dv_text(a, hn, "d" as Ptr)
+    when d == 0 as Ptr:
+        return
+    let box: Ptr = ptr_calloc(5, 8)
+    dv_bounds(a, hn, m, box)
+    let has: I32 = ptr_read_i32(ptr_add(box, 32))
+    when has == 0:
+        ptr_free(box)
+        return
+    let minx: F64 = *(box as *F64)
+    let miny: F64 = *(ptr_add(box, 8) as *F64)
+    let maxx: F64 = *(ptr_add(box, 16) as *F64)
+    let maxy: F64 = *(ptr_add(box, 24) as *F64)
+    ptr_free(box)
+    let w: F64 = maxx - minx
+    let h: F64 = maxy - miny
+    when w < 0.01:
+        w = 0.01
+    when h < 0.01:
+        h = 0.01
+    ox_puts(out, "<p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"shape\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"" as Ptr)
+    ox_uint(out, of_emu_of(minx))
+    ox_puts(out, "\" y=\"" as Ptr)
+    ox_uint(out, of_emu_of(miny))
+    ox_puts(out, "\"/><a:ext cx=\"" as Ptr)
+    ox_uint(out, of_emu_of(w))
+    ox_puts(out, "\" cy=\"" as Ptr)
+    ox_uint(out, of_emu_of(h))
+    ox_puts(out, "\"/></a:xfrm><a:custGeom><a:pathLst><a:path w=\"" as Ptr)
+    ox_uint(out, of_emu_of(w))
+    ox_puts(out, "\" h=\"" as Ptr)
+    ox_uint(out, of_emu_of(h))
+    ox_puts(out, "\">" as Ptr)
+    of_dml_cmds(out, d, m, minx, miny)
+    ox_puts(out, "</a:path></a:pathLst></a:custGeom>" as Ptr)
+    let fill: Ptr = dv_text(a, hn, "fill" as Ptr)
+    let fh: Ptr = of_hex6(fill)
+    when fh != 0 as Ptr:
+        ox_puts(out, "<a:solidFill><a:srgbClr val=\"" as Ptr)
+        ox_puts(out, fh)
+        ox_puts(out, "\"/></a:solidFill>" as Ptr)
+        hub_free(fh)
+    let stroke: Ptr = dv_text(a, hn, "stroke" as Ptr)
+    let sh: Ptr = of_hex6(stroke)
+    when sh != 0 as Ptr:
+        ox_puts(out, "<a:ln w=\"" as Ptr)
+        let sw: F64 = dv_float(a, hn, "sw" as Ptr)
+        when sw <= 0.0:
+            sw = 1.0
+        ox_uint(out, of_emu_of(sw))
+        ox_puts(out, "\"><a:solidFill><a:srgbClr val=\"" as Ptr)
+        ox_puts(out, sh)
+        ox_puts(out, "\"/></a:solidFill></a:ln>" as Ptr)
+        hub_free(sh)
+    ox_puts(out, "</p:spPr><p:txBody><a:bodyPr/><a:lstStyle/><a:p/></p:txBody></p:sp>" as Ptr)
+
+fn of_pptx_fig_walk(out: HubSlice, a: Ptr, h: U64, parent: Ptr) -> Void:
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        let lv: Ptr = ptr_calloc(6, 8)
+        let m: Ptr = parent
+        let tmp: Ptr = 0 as Ptr
+        let tf: U64 = dv_get(a, h, "tf" as Ptr)
+        when tf != 0 as U64:
+            let ti: I32 = 0
+            loop:
+                when ti >= 6:
+                    break
+                *(ptr_add(lv, ti * 8) as *F64) = ir_float_of(a, ir_child_at(a, tf, ti))
+                ti = ti + 1
+            tmp = ptr_calloc(6, 8)
+            dv_mat_mul(tmp, parent, lv)
+            m = tmp
+        let t: Ptr = dv_text(a, h, "t" as Ptr)
+        when t != 0 as Ptr && hub_str_eq(t, "p" as Ptr):
+            of_pptx_fig_path(out, a, h, m)
+        else:
+            let kids: U64 = dv_child_box(a, h)
+            when kids != 0 as U64:
+                let cnt: I32 = ir_child_count(a, kids) as I32
+                let i: I32 = 0
+                loop:
+                    when i >= cnt:
+                        break
+                    of_pptx_fig_walk(out, a, ir_child_at(a, kids, i), m)
+                    i = i + 1
+        when tmp != 0 as Ptr:
+            ptr_free(tmp)
+        ptr_free(lv)
+    else when k == IR_KIND_DOC:
+        let cnt2: I32 = ir_child_count(a, h) as I32
+        let j: I32 = 0
+        loop:
+            when j >= cnt2:
+                break
+            of_pptx_fig_walk(out, a, ir_child_at(a, h, j), parent)
+            j = j + 1
+
+fn pptx_encode_figure(out: HubSlice, a: Ptr, h: U64) -> Void:
+    let m: Ptr = ptr_calloc(6, 8)
+    dv_mat_identity(m)
+    of_pptx_fig_walk(out, a, h, m)
+    ptr_free(m)
 
 fn of_pptx_slide(hub: Ptr, from: I32, to: I32, out: HubSlice) -> Void:
     let a: Ptr = ir_model_arena(hub)
@@ -735,11 +3643,20 @@ fn of_pptx_slide(hub: Ptr, from: I32, to: I32, out: HubSlice) -> Void:
         when i >= to:
             break
         let h: U64 = ir_child_at(a, root, i)
-        ox_puts(out, "<p:sp><p:txBody><a:bodyPr/><a:p><a:r><a:t>" as Ptr)
-        let esc: Ptr = ox_escape(ir_text_of(a, h))
-        ox_puts(out, esc)
-        hub_free(esc)
-        ox_puts(out, "</a:t></a:r></a:p></p:txBody></p:sp>" as Ptr)
+        when ir_kind(a, h) == IR_KIND_DOC && ((ir_tag(a, h) & 255) as I32) == DOC_BLOCK_FIGURE:
+            pptx_encode_figure(out, a, h)
+            i = i + 1
+            continue
+        ox_puts(out, "<p:sp><p:txBody><a:bodyPr/><a:p>" as Ptr)
+        when ir_kind(a, h) == IR_KIND_DOC:
+            of_pptx_write_runs(out, a, h)
+        else:
+            ox_puts(out, "<a:r><a:t>" as Ptr)
+            let esc: Ptr = ox_escape(ir_text_of(a, h))
+            ox_puts(out, esc)
+            hub_free(esc)
+            ox_puts(out, "</a:t></a:r>" as Ptr)
+        ox_puts(out, "</a:p></p:txBody></p:sp>" as Ptr)
         i = i + 1
     ox_puts(out, "</p:spTree></p:cSld></p:sld>" as Ptr)
     return
@@ -800,7 +3717,7 @@ fn pptx_encode(hub: Ptr) -> HubSlice:
         ox_uint(ct, k)
         ox_puts(ct, ".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.presentationml.slide+xml\"/>" as Ptr)
         k = k + 1
-    ox_puts(ct, "</Types>" as Ptr)
+    ox_puts(ct, "<Default Extension=\"png\" ContentType=\"image/png\"/><Default Extension=\"jpg\" ContentType=\"image/jpeg\"/><Default Extension=\"gif\" ContentType=\"image/gif\"/><Default Extension=\"bmp\" ContentType=\"image/bmp\"/><Default Extension=\"webp\" ContentType=\"image/webp\"/><Default Extension=\"bin\" ContentType=\"application/octet-stream\"/></Types>" as Ptr)
     let cts: Ptr = ox_cstr(ct)
     let rels: Ptr = ox_rels_root("ppt/presentation.xml" as Ptr)
     let pres: HubSlice = slice_create(1, 512)

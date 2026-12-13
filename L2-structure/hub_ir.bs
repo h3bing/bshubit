@@ -47,6 +47,9 @@ const IR_OP_SET_TAG:   U8 = 7   # 改域标签
 const IR_NODE_STATE_FREE: U8 = 0
 const IR_NODE_STATE_LIVE: U8 = 1
 
+# 撤销期间关掉记账（undo 的逆操作不应该再进日志）
+let G_IR_QUIET: I32 = 0
+
 # ----------------------------------------------------------------
 # 二、布局（显式固定偏移；同址字段全部包进 union——规范 §7.6）
 # ----------------------------------------------------------------
@@ -259,6 +262,38 @@ fn ir_len_of(a: Ptr, h: U64) -> U32:
         return 0 as U32
     return *(ptr_add(n, 48) as *U32)
 
+# 聚合子树里的全部文本：TEXT/RAW 取自身；DOC/SEQ 按链序拼接；
+# PAIR 只取第二个子（值），MAP 沿 PAIR 值拼接。返回堆串（调用方释放）。
+# 富块（DOC 的 run 子链）与普通块都能用；没有文本载荷的图形块返回空串。
+fn ir_text_flatten(a: Ptr, h: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 64)
+    ir_flatten_into(a, h, out)
+    slice_wbyte(out, 0)
+    return out.data
+
+fn ir_flatten_into(a: Ptr, h: U64, out: HubSlice) -> Void:
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        let p: Ptr = ir_text_of(a, h)
+        let n: I32 = ir_len_of(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n || p == 0 as Ptr:
+                break
+            slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(p, i)) as I32)
+            i = i + 1
+        return
+    when k == IR_KIND_PAIR:
+        ir_flatten_into(a, ir_child_at(a, h, 1), out)
+        return
+    let cnt: I32 = ir_child_count(a, h) as I32
+    let j: I32 = 0
+    loop:
+        when j >= cnt:
+            break
+        ir_flatten_into(a, ir_child_at(a, h, j), out)
+        j = j + 1
+
 fn ir_seq(a: Ptr) -> U64:
     return ir_new(a, IR_KIND_SEQ)
 
@@ -287,8 +322,11 @@ fn ir_free(a: Ptr, h: U64) -> I32:
         return -1
     when *(ptr_add(n, 56) as *U32) != 0:
         return -1
-    when *(ptr_add(n, 48) as *U32) != 0:
-        return -1
+    # len 只有容器 kind 是子数；TEXT/RAW 的 len 是载荷字节长，不是子链
+    let kk: U8 = *(ptr_add(n, 32) as *U8)
+    when kk == IR_KIND_SEQ || kk == IR_KIND_MAP || kk == IR_KIND_DOC || kk == IR_KIND_PAIR:
+        when *(ptr_add(n, 48) as *U32) != 0:
+            return -1
     *(ptr_add(n, 33) as *U8) = IR_NODE_STATE_FREE
     *(ptr_add(n, 40) as *U32) = *(ptr_add(a, 144) as *U32)
     *(ptr_add(a, 144) as *U32) = ir_h_idx(h)
@@ -337,10 +375,10 @@ fn ir_int_of(a: Ptr, h: U64) -> I64:
 
 fn ir_float_of(a: Ptr, h: U64) -> F64:
     when ir_kind(a, h) != IR_KIND_FLOAT:
-        return 0.0
+        return 0.0 as F64
     let n: Ptr = ir_get(a, h)
     when n == 0:
-        return 0.0
+        return 0.0 as F64
     return *(ptr_add(n, 40) as *F64)
 
 fn ir_bool_of(a: Ptr, h: U64) -> Bool:
@@ -356,12 +394,22 @@ fn ir_bool_of(a: Ptr, h: U64) -> Bool:
 # ----------------------------------------------------------------
 
 fn __ir_log(a: Ptr, op: U8, pidx: U32, cidx: U32, pos: I32) -> Void:
+    __ir_log_old(a, op, pidx, cidx, pos, 0 as Ptr, 0 as I64)
+
+# old_p / old_v 记逆操作需要的旧载荷（SET_TEXT 用 old_p，数值类用 old_v）
+fn __ir_log_old(a: Ptr, op: U8, pidx: U32, cidx: U32, pos: I32, old_p: Ptr, old_v: I64) -> Void:
+    when G_IR_QUIET == 1:
+        return
     let lg: HubSlice = *(ptr_add(a, 88) as *HubSlice)
     let e: IrEdit
     e.op = op
     e.parent = pidx
     e.child = cidx
     e.pos = pos
+    when op == IR_OP_SET_TEXT:
+        e.as_text = old_p
+    else:
+        e.as_int = old_v
     slice_push(lg, e as Ptr)
     *(ptr_add(a, 88) as *HubSlice) = lg
 
@@ -382,6 +430,10 @@ fn ir_append_child(a: Ptr, parent: U64, child: U64) -> I32:
     let pn: Ptr = ir_get(a, parent)
     let cn: Ptr = ir_get(a, child)
     when pn == 0 || cn == 0:
+        return -1
+    # 形状：只有这四种 kind 能当父（TEXT/RAW 的 as_first 是载荷指针，不是子链）
+    let pk: U8 = *(ptr_add(pn, 32) as *U8)
+    when pk != IR_KIND_SEQ && pk != IR_KIND_MAP && pk != IR_KIND_DOC && pk != IR_KIND_PAIR:
         return -1
     when *(ptr_add(cn, 56) as *U32) != 0:
         return -1
@@ -439,6 +491,9 @@ fn ir_insert_child(a: Ptr, parent: U64, child: U64, pos: I32) -> I32:
     let pn: Ptr = ir_get(a, parent)
     let cn: Ptr = ir_get(a, child)
     when pn == 0 || cn == 0:
+        return -1
+    let pk2: U8 = *(ptr_add(pn, 32) as *U8)
+    when pk2 != IR_KIND_SEQ && pk2 != IR_KIND_MAP && pk2 != IR_KIND_DOC && pk2 != IR_KIND_PAIR:
         return -1
     when *(ptr_add(cn, 56) as *U32) != 0:
         return -1
@@ -504,33 +559,37 @@ fn ir_set_text(a: Ptr, h: U64, s: Ptr) -> I32:
     let n: Ptr = ir_get(a, h)
     when n == 0 || ir_kind(a, h) != IR_KIND_TEXT:
         return -1
+    let old: Ptr = *(ptr_add(n, 40) as *Ptr)
     *(ptr_add(n, 40) as *Ptr) = s
     *(ptr_add(n, 48) as *U32) = hub_strlen(s) as U32
-    __ir_log(a, IR_OP_SET_TEXT, 0, ir_h_idx(h), hub_strlen(s) as I32)
+    __ir_log_old(a, IR_OP_SET_TEXT, 0, ir_h_idx(h), hub_strlen(s) as I32, old, 0 as I64)
     return 0
 
 fn ir_set_int(a: Ptr, h: U64, v: I64) -> I32:
     let n: Ptr = ir_get(a, h)
     when n == 0 || ir_kind(a, h) != IR_KIND_INT:
         return -1
+    let old: I64 = *(ptr_add(n, 40) as *I64)
     *(ptr_add(n, 40) as *I64) = v
-    __ir_log(a, IR_OP_SET_NUM, 0, ir_h_idx(h), 0)
+    __ir_log_old(a, IR_OP_SET_NUM, 0, ir_h_idx(h), 0, 0 as Ptr, old)
     return 0
 
 fn ir_set_float(a: Ptr, h: U64, v: F64) -> I32:
     let n: Ptr = ir_get(a, h)
     when n == 0 || ir_kind(a, h) != IR_KIND_FLOAT:
         return -1
+    let old: F64 = *(ptr_add(n, 40) as *F64)
     *(ptr_add(n, 40) as *F64) = v
-    __ir_log(a, IR_OP_SET_FLOAT, 0, ir_h_idx(h), 0)
+    __ir_log_old(a, IR_OP_SET_FLOAT, 0, ir_h_idx(h), 0, 0 as Ptr, old as I64)
     return 0
 
 fn ir_set_tag(a: Ptr, h: U64, tag: U16) -> I32:
     let n: Ptr = ir_get(a, h)
     when n == 0:
         return -1
+    let old: U16 = *(ptr_add(n, 34) as *U16)
     *(ptr_add(n, 34) as *U16) = tag
-    __ir_log(a, IR_OP_SET_TAG, 0, ir_h_idx(h), tag as I32)
+    __ir_log_old(a, IR_OP_SET_TAG, 0, ir_h_idx(h), tag as I32, 0 as Ptr, old as I64)
     return 0
 
 fn ir_set_root(a: Ptr, h: U64) -> Void:
@@ -566,8 +625,9 @@ view HubIrModel:
     header: HubHeader @ 0    # type = HUB_IR_MODEL
     arena:  Ptr @ 32         # 模型持有的 IR arena
     root:   U64 @ 40         # 根节点句柄（创建时从 arena 捕获）
+    format: Ptr @ 48         # 来源格式名（借用，不拥有；0 = 未标注）
 
-const HUB_IR_MODEL_SIZE = 48
+const HUB_IR_MODEL_SIZE = 56
 
 # 创建信封：接管 arena 当前根；返回堆单元指针
 fn ir_model_create(a: Ptr) -> Ptr:
@@ -576,6 +636,7 @@ fn ir_model_create(a: Ptr) -> Ptr:
     m.header = hub_header_create(HUB_IR_MODEL, HUB_IR_MODEL_SIZE as U32)
     m.arena = a
     m.root = ir_get_root(a)
+    m.format = 0 as Ptr
     *(cell as *HubIrModel) = m
     return cell
 
@@ -588,6 +649,17 @@ fn ir_model_root(m: Ptr) -> U64:
     when m == 0:
         return 0 as U64
     return *(ptr_add(m, 40) as *U64)
+
+# 来源格式名（借用，生命周期由调用方保证；未标注回 0）
+fn ir_model_format(m: Ptr) -> Ptr:
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    return *(ptr_add(m, 48) as *Ptr)
+
+fn ir_model_set_format(m: Ptr, name: Ptr) -> Void:
+    when m == 0 as Ptr:
+        return
+    *(ptr_add(m, 48) as *Ptr) = name
 
 # 释放模型：回收 arena（含节点仓与编辑日志）；信封单元本身由持有方释放
 fn ir_model_free(m: Ptr) -> Void:
@@ -655,18 +727,18 @@ fn __ir_pair_key(a: Ptr, pair_idx: U32) -> Ptr:
         return 0 as Ptr
     return *(ptr_add(kn, 40) as *Ptr)
 
-fn __ir_ser_children(a: Ptr, first: U32, w: Ptr) -> Void:
+fn __ir_ser_children(a: Ptr, first: U32, w: Ptr, depth: I32) -> Void:
     let k: U32 = first
     loop:
         when k == 0:
             break
-        __ir_ser_node(a, k, w)
+        __ir_ser_node(a, k, w, depth + 1)
         let kn: Ptr = __ir_at(a, k)
         when kn == 0:
             break
         k = *(ptr_add(kn, 52) as *U32)
 
-fn __ir_ser_map(a: Ptr, pn: Ptr, w: Ptr) -> Void:
+fn __ir_ser_map(a: Ptr, pn: Ptr, w: Ptr, depth: I32) -> Void:
     let cnt: U32 = *(ptr_add(pn, 48) as *U32)
     __wr_mem(w, ptr_add(pn, 48), 4)
     when cnt == 0:
@@ -705,11 +777,14 @@ fn __ir_ser_map(a: Ptr, pn: Ptr, w: Ptr) -> Void:
     loop:
         when i >= cnt:
             break
-        __ir_ser_node(a, *(ptr_add(arr, i as I32 * 4) as *U32), w)
+        __ir_ser_node(a, *(ptr_add(arr, i as I32 * 4) as *U32), w, depth + 1)
         i = i + 1
     ptr_free(arr)
 
-fn __ir_ser_node(a: Ptr, idx: U32, w: Ptr) -> Void:
+fn __ir_ser_node(a: Ptr, idx: U32, w: Ptr, depth: I32) -> Void:
+    # 深度护栏：坏树（环/极深链）不许把 JIT 栈打穿，超限即停止下探
+    when depth > 512:
+        return
     let n: Ptr = __ir_at(a, idx)
     when n == 0:
         return
@@ -729,16 +804,16 @@ fn __ir_ser_node(a: Ptr, idx: U32, w: Ptr) -> Void:
     when kind == IR_KIND_NULL:
         return
     when kind == IR_KIND_MAP:
-        __ir_ser_map(a, n, w)
+        __ir_ser_map(a, n, w, depth)
         return
     __wr_mem(w, ptr_add(n, 48), 4)
-    __ir_ser_children(a, *(ptr_add(n, 40) as *U32), w)
+    __ir_ser_children(a, *(ptr_add(n, 40) as *U32), w, depth)
 
 # 序列化整棵树；返回堆缓冲区（调用方 ptr_free），out_len 写入字节数
 fn ir_serialize(a: Ptr, root: U64, out_len: Ptr) -> Ptr:
     let w: Ptr = __wr_new()
     when root != 0 && ir_get(a, root) != 0:
-        __ir_ser_node(a, ir_h_idx(root), w)
+        __ir_ser_node(a, ir_h_idx(root), w, 0)
     let z: U32 = 0
     z = *(ptr_add(w, 8) as *U32)
     when out_len != 0:
@@ -772,3 +847,296 @@ fn ir_serialize_eq(a: Ptr, h1: U64, h2: U64) -> Bool:
     ptr_free(b1)
     ptr_free(b2)
     return eq
+
+# ----------------------------------------------------------------
+# 八之二、撤销：弹出最后一条编辑并静默施加其逆操作
+# 只撤一步、不提供重做；SET_* 的旧载荷在记账时已存进 IrEdit 的联合区。
+# ----------------------------------------------------------------
+
+fn __ir_handle_of(a: Ptr, idx: I32) -> U64:
+    let n: Ptr = __ir_at(a, idx as U32)
+    when n == 0 as Ptr:
+        return 0 as U64
+    return ir_mk_handle(idx as U32, ptr_read_i32(ptr_add(n, 36)) as U32)
+
+# 成功 0，无日志/句柄已失效 -1
+fn ir_undo(a: Ptr) -> I32:
+    when a == 0 as Ptr:
+        return -1
+    let lg: HubSlice = *(ptr_add(a, 88) as *HubSlice)
+    let cnt: I32 = slice_len(lg)
+    when cnt == 0:
+        return -1
+    let e: IrEdit = ir_edit_at(a, cnt - 1)
+    slice_pop(lg, 0 as Ptr)
+    *(ptr_add(a, 88) as *HubSlice) = lg
+    let par: U64 = __ir_handle_of(a, e.parent as I32)
+    let chi: U64 = __ir_handle_of(a, e.child as I32)
+    G_IR_QUIET = 1
+    let rc: I32 = 0
+    when e.op == IR_OP_APPEND || e.op == IR_OP_INSERT:
+        rc = ir_remove_child(a, par, chi)
+    when e.op == IR_OP_REMOVE:
+        rc = ir_insert_child(a, par, chi, e.pos)
+    when e.op == IR_OP_SET_TEXT:
+        rc = ir_set_text(a, chi, e.as_text)
+    when e.op == IR_OP_SET_NUM:
+        rc = ir_set_int(a, chi, e.as_int)
+    when e.op == IR_OP_SET_FLOAT:
+        rc = ir_set_float(a, chi, e.as_float)
+    when e.op == IR_OP_SET_TAG:
+        rc = ir_set_tag(a, chi, e.as_int as U16)
+    G_IR_QUIET = 0
+    return rc
+
+# ----------------------------------------------------------------
+# 九、反序列化：ir_serialize 的逆（同一字节格式）
+# ----------------------------------------------------------------
+
+fn ir_de_u8(data: Ptr, n: I32, pos: Ptr) -> I32:
+    let p: I32 = ptr_read_i32(pos)
+    when p < 0 || p >= n:
+        return -1
+    let v: I32 = hub_ptr_read_u8(hub_ptr_add(data, p)) as I32
+    ptr_write_i32(pos, p + 1)
+    return v
+
+fn ir_de_u16(data: Ptr, n: I32, pos: Ptr) -> I32:
+    let p: I32 = ptr_read_i32(pos)
+    when p < 0 || p + 2 > n:
+        return -1
+    let v: I32 = ptr_read_u16(hub_ptr_add(data, p)) as I32
+    ptr_write_i32(pos, p + 2)
+    return v
+
+fn ir_de_i32(data: Ptr, n: I32, pos: Ptr) -> I32:
+    let p: I32 = ptr_read_i32(pos)
+    when p < 0 || p + 4 > n:
+        return -1
+    let v: I32 = ptr_read_i32(hub_ptr_add(data, p))
+    ptr_write_i32(pos, p + 4)
+    return v
+
+fn ir_de_node(a: Ptr, data: Ptr, n: I32, pos: Ptr, depth: I32) -> U64:
+    when depth > 256:
+        return 0 as U64
+    let kind: I32 = ir_de_u8(data, n, pos)
+    when kind < 0 || kind > IR_KIND_PAIR as I32:
+        return 0 as U64
+    let tag: I32 = ir_de_u16(data, n, pos)
+    when tag < 0:
+        return 0 as U64
+    let h: U64 = ir_new_tag(a, kind as U8, tag as U16)
+    when h == 0 as U64:
+        return 0 as U64
+    let nd: Ptr = ir_get(a, h)
+    when kind == IR_KIND_TEXT as I32 || kind == IR_KIND_RAW as I32:
+        let l: I32 = ir_de_i32(data, n, pos)
+        when l < 0:
+            return 0 as U64
+        let p2: I32 = ptr_read_i32(pos)
+        when p2 < 0 || p2 + l > n:
+            return 0 as U64
+        let cp: Ptr = ptr_calloc(1, l as U64 + 1)
+        when l > 0:
+            ptr_memcpy(cp, ptr_add(data, p2), l as U64)
+        ptr_write_i32(pos, p2 + l)
+        *(ptr_add(nd, 40) as *Ptr) = cp
+        *(ptr_add(nd, 48) as *U32) = l as U32
+        return h
+    when kind == IR_KIND_INT as I32 || kind == IR_KIND_FLOAT as I32:
+        let p3: I32 = ptr_read_i32(pos)
+        when p3 < 0 || p3 + 8 > n:
+            return 0 as U64
+        ptr_memcpy(ptr_add(nd, 40), ptr_add(data, p3), 8 as U64)
+        ptr_write_i32(pos, p3 + 8)
+        return h
+    when kind == IR_KIND_BOOL as I32:
+        let b: I32 = ir_de_u8(data, n, pos)
+        when b < 0:
+            return 0 as U64
+        *(ptr_add(nd, 40) as *U8) = b as U8
+        return h
+    when kind == IR_KIND_NULL as I32:
+        return h
+    # SEQ / MAP / DOC / PAIR：子数 + 子链
+    let cnt: I32 = ir_de_i32(data, n, pos)
+    when cnt < 0:
+        return 0 as U64
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let c: U64 = ir_de_node(a, data, n, pos, depth + 1)
+        when c == 0 as U64:
+            return 0 as U64
+        ir_append_child(a, h, c)
+        i = i + 1
+    return h
+
+# 规范字节 → HubIrModel；失败回 0
+fn ir_deserialize(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let pos: Ptr = ptr_calloc(1, 4)
+    ptr_write_i32(pos, 0)
+    let root: U64 = ir_de_node(a, data, n, pos, 0)
+    ptr_free(pos)
+    when root == 0 as U64:
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, root)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 十、子树克隆（跨 arena）与后序释放
+# ----------------------------------------------------------------
+
+# 把 src 的 h 子树深拷进 dst；文本载荷复制一份（与现有 TEXT 所有权约定相同：
+# 载荷由持有方负责，克隆不建立新的所有权语义）。返回 dst 里的新句柄。
+fn ir_clone_subtree(dst: Ptr, src: Ptr, h: U64) -> U64:
+    when ir_get(src, h) == 0 as Ptr:
+        return 0 as U64
+    let k: U8 = ir_kind(src, h)
+    let nh: U64 = ir_new_tag(dst, k, ir_tag(src, h))
+    when nh == 0 as U64:
+        return 0 as U64
+    let sn: Ptr = ir_get(src, h)
+    let dn: Ptr = ir_get(dst, nh)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        let l: I32 = ir_len_of(src, h) as I32
+        let sp: Ptr = ir_text_of(src, h)
+        let cp: Ptr = ptr_calloc(1, l as U64 + 1)
+        when l > 0 && sp != 0 as Ptr:
+            ptr_memcpy(cp, sp, l as U64)
+        *(ptr_add(dn, 40) as *Ptr) = cp
+        *(ptr_add(dn, 48) as *U32) = l as U32
+    when k == IR_KIND_INT || k == IR_KIND_FLOAT:
+        ptr_memcpy(ptr_add(dn, 40), ptr_add(sn, 40), 8 as U64)
+    when k == IR_KIND_BOOL:
+        ptr_write_u8(ptr_add(dn, 40), ptr_read_u8(ptr_add(sn, 40)))
+    let cnt: I32 = ir_child_count(src, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let c: U64 = ir_clone_subtree(dst, src, ir_child_at(src, h, i))
+        when c == 0 as U64:
+            return 0 as U64
+        ir_append_child(dst, nh, c)
+        i = i + 1
+    return nh
+
+# 后序释放整棵子树（先从父链摘除），返回释放的节点数；h 无效回 -1。
+# 注意：TEXT 载荷按现行约定不归 IR 所有，这里不释放（A4 单独收）。
+fn ir_free_tree(a: Ptr, h: U64) -> I32:
+    when ir_get(a, h) == 0 as Ptr:
+        return -1
+    let par: U64 = ir_parent(a, h)
+    when par != 0 as U64:
+        ir_remove_child(a, par, h)
+    let total: I32 = 0
+    loop:
+        let c: U64 = ir_child_at(a, h, 0)
+        when c == 0 as U64:
+            break
+        let sub: I32 = ir_free_tree(a, c)
+        when sub < 0:
+            break
+        total = total + sub
+    when ir_free(a, h) == 0:
+        return total + 1
+    return total
+
+# ----------------------------------------------------------------
+# 十一、树校验：句柄/父子一致/子链计数/PAIR 形状/环
+# 返回错误数，首个错误码写 out（0=好，1=坏句柄，2=环，3=父指针不一致，
+# 4=子链计数不符，5=MAP 子代不是 PAIR 或键不是 TEXT，6=非法 kind，7=过深）
+# ----------------------------------------------------------------
+
+fn ir_val_node(a: Ptr, h: U64, seen: Ptr, expect_parent: I32, out: Ptr, depth: I32) -> I32:
+    when depth > 512:
+        ptr_write_i32(out, 7)
+        return 1
+    when ir_get(a, h) == 0 as Ptr:
+        ptr_write_i32(out, 1)
+        return 1
+    let idx: I32 = ir_h_idx(h) as I32
+    let ns: HubSlice = *(ptr_add(a, 32) as *HubSlice)
+    when idx < 0 || idx >= slice_len(ns):
+        ptr_write_i32(out, 1)
+        return 1
+    when hub_ptr_read_u8(hub_ptr_add(seen, idx)) != 0:
+        ptr_write_i32(out, 2)
+        return 1
+    hub_ptr_write_u8(hub_ptr_add(seen, idx), 1)
+    let n: Ptr = ir_get(a, h)
+    let errs: I32 = 0
+    when ptr_read_i32(ptr_add(n, 56)) != expect_parent:
+        ptr_write_i32(out, 3)
+        errs = errs + 1
+    let k: U8 = ptr_read_u8(ptr_add(n, 32))
+    when k > IR_KIND_PAIR:
+        ptr_write_i32(out, 6)
+        return errs + 1
+    # 只有这些 kind 的 len 是子数、as_first 是子链头；TEXT/RAW 的这两格是载荷
+    let want: I32 = 0
+    let cidx: I32 = 0
+    when k == IR_KIND_SEQ || k == IR_KIND_MAP || k == IR_KIND_DOC || k == IR_KIND_PAIR:
+        want = ptr_read_i32(ptr_add(n, 48)) as I32
+        cidx = ptr_read_i32(ptr_add(n, 40)) as I32
+    let cnt: I32 = 0
+    loop:
+        when cidx == 0 || cnt > want:
+            break
+        let cn: Ptr = __ir_at(a, cidx as U32)
+        when cn == 0:
+            ptr_write_i32(out, 4)
+            errs = errs + 1
+            break
+        let ch: U64 = ir_mk_handle(cidx as U32, ptr_read_i32(ptr_add(cn, 36)) as U32)
+        errs = errs + ir_val_node(a, ch, seen, idx, out, depth + 1)
+        when k == IR_KIND_MAP:
+            when ptr_read_u8(ptr_add(cn, 32)) != IR_KIND_PAIR:
+                ptr_write_i32(out, 5)
+                errs = errs + 1
+            else:
+                let kc: U64 = ir_child_at(a, ch, 0)
+                when kc == 0 as U64 || ir_kind(a, kc) != IR_KIND_TEXT:
+                    ptr_write_i32(out, 5)
+                    errs = errs + 1
+        cidx = ptr_read_i32(ptr_add(cn, 52))
+        cnt = cnt + 1
+    when cnt != want:
+        ptr_write_i32(out, 4)
+        errs = errs + 1
+    return errs
+
+fn ir_validate(a: Ptr, root: U64, out: Ptr) -> I32:
+    when out == 0 as Ptr:
+        return -1
+    ptr_write_i32(out, 0)
+    when a == 0 as Ptr || ir_get(a, root) == 0 as Ptr:
+        ptr_write_i32(out, 1)
+        return 1
+    let ns: HubSlice = *(ptr_add(a, 32) as *HubSlice)
+    let seen: Ptr = ptr_calloc(slice_len(ns) as U64, 1)
+    let errs: I32 = ir_val_node(a, root, seen, 0, out, 0)
+    ptr_free(seen)
+    return errs
+
+# 深拷贝整个模型（快照）：新 arena + 克隆根 + 同一格式名。
+# 快照与原件完全独立：改一棵不影响另一棵。
+fn ir_model_clone(m: Ptr) -> Ptr:
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_clone_subtree(a, ir_model_arena(m), ir_model_root(m))
+    when root == 0 as U64:
+        ir_arena_free(a)
+        return 0 as Ptr
+    ir_set_root(a, root)
+    let nm: Ptr = ir_model_create(a)
+    ir_model_set_format(nm, ir_model_format(m))
+    return nm

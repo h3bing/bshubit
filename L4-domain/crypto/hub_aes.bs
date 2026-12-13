@@ -2,7 +2,7 @@
 # @title: HubAes — AES-256 分块加密（前向单向）
 # @layer: L4-domain/crypto
 # @category: crypto
-# @description: FIPS 197 的 AES-256 单块加密：显式上下文承载轮密钥、S 盒由十六进制串装载、只有前向变换（GCM/CTR 用不到逆密码）。TLS 1.2 的 0x009D 套件与握手转录加密都落在这一层
+# @description: FIPS 197 的 AES 单块加解密（128/256 位密钥）：显式上下文承载轮密钥、S 盒由十六进制串装载；逆密码供 CBC 解密（PDF 标准安全处理器）。TLS 1.2 的 0x009D 套件与握手转录加密走前向。
 # @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, hub_gcm.bs
 # @ai_keywords: aes, aes256, block cipher, 分组密码, fips197, sbox, 轮密钥, crypto, L4
 # @usage: c = hub_aes256_new(key); hub_aes256_encrypt_block(c, in16, out16); hub_aes256_free(c)
@@ -15,9 +15,9 @@
 #    `let aes_round_keys` + `aes_key_len` 两个全局承载密钥，任何一次交叉调用
 #    （两条连接、两套密钥）都会串号，而且串号之后的输出仍然"看着像密文"。
 #    这里同一份模块可以被两处同时持有，密钥不共享。
-# 2) 只做前向。GCM/CTR 只需要 E(K, 计数器)，AES 解密在此用例里是纯粹的额外
-#    面积：InvSubBytes/InvShiftRows/InvMixColumns 三张表和一套逆向矩阵，全部
-#    没有门禁会走到。真要 CBC 解密时再加，届时它也带着自己的向量门禁。
+# 2) 前向与逆向都在：GCM/CTR 只需要 E(K, 计数器)，而 PDF 的 AESV2 是 CBC，
+#    必须 D(K, 块)。逆 S 盒由前向 S 盒现推（inv[sbox[i]] = i），逆列混合用
+#    通用 GF(2^8) 乘法；两向都由 FIPS 197 向量门禁钉住。
 # 3) S 盒同样走十六进制串（承接 hub_sha2 判断 1）。旧实现手抄 256 行
 #    `write_u8(sbox, i, 0x..)`，那 256 个立即数就是 256 次抄错机会；这里只有一
 #    串，装载路径逐段核对长度，且整张表被 FIPS 197 的 KAT 钉住。
@@ -167,6 +167,116 @@ fn hub_aes256_new(key: Ptr) -> Ptr:
 
 fn hub_aes128_new(key: Ptr) -> Ptr:
     return aes_new(key, 4, AES128_ROUNDS)
+
+# ----------------------------------------------------------------
+# 五、逆密码（CBC 解密用）
+# ----------------------------------------------------------------
+
+let AES_INV: Ptr = null
+
+# 逆 S 盒惰性装载：inv[sbox[i]] = i
+fn aes_inv_sbox() -> Ptr:
+    when AES_INV != null:
+        return AES_INV
+    let tab: Ptr = aes_tables()
+    when tab == 0:
+        return null
+    let inv: Ptr = ptr_calloc(256 as U64, 1)
+    let sb: Ptr = ptr_add(tab, AES_TAB_SBOX)
+    let i: I32 = 0
+    loop:
+        when i >= 256:
+            break
+        ptr_write_u8(ptr_add(inv, ptr_read_u8(ptr_add(sb, i)) as I32), i as U8)
+        i = i + 1
+    AES_INV = inv
+    return inv
+
+fn aes_inv_sub_bytes(st: Ptr) -> Void:
+    let inv: Ptr = aes_inv_sbox()
+    let i: I32 = 0
+    loop:
+        when i >= AES_BLOCK_BYTES:
+            break
+        let p: Ptr = ptr_add(st, i)
+        ptr_write_u8(p, ptr_read_u8(ptr_add(inv, ptr_read_u8(p) as I32)) as U8)
+        i = i + 1
+
+# 行 r 循环右移 r 位：new[4c+r] = old[4((c - r + 4) % 4) + r]
+fn aes_inv_shift_rows(st: Ptr, tmp: Ptr) -> Void:
+    let r: I32 = 0
+    loop:
+        when r >= 4:
+            break
+        let c: I32 = 0
+        loop:
+            when c >= 4:
+                break
+            ptr_write_u8(ptr_add(tmp, 4 * c + r), ptr_read_u8(ptr_add(st, 4 * ((c - r + 4) % 4) + r)) as U8)
+            c = c + 1
+        r = r + 1
+    ptr_memcpy(st, tmp, AES_BLOCK_BYTES as U64)
+
+# GF(2^8) 通用乘法（逆列混合要乘 9/11/13/14）
+fn aes_gmul(x: I32, y: I32) -> I32:
+    let a: I32 = x
+    let b: I32 = y
+    let p: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        when (b & 1) != 0:
+            p = p ^ a
+        let hi: I32 = a & 128
+        a = (a << 1) & 255
+        when hi != 0:
+            a = a ^ 27
+        b = b >> 1
+        i = i + 1
+    return p
+
+# 列乘 [14 11 13 9; 9 14 11 13; 13 9 14 11; 11 13 9 14]
+fn aes_inv_mix_columns(st: Ptr) -> Void:
+    let c: I32 = 0
+    loop:
+        when c >= 4:
+            break
+        let a0: I32 = ptr_read_u8(ptr_add(st, 4 * c + 0)) as I32
+        let a1: I32 = ptr_read_u8(ptr_add(st, 4 * c + 1)) as I32
+        let a2: I32 = ptr_read_u8(ptr_add(st, 4 * c + 2)) as I32
+        let a3: I32 = ptr_read_u8(ptr_add(st, 4 * c + 3)) as I32
+        ptr_write_u8(ptr_add(st, 4 * c + 0), (aes_gmul(a0, 14) ^ aes_gmul(a1, 11) ^ aes_gmul(a2, 13) ^ aes_gmul(a3, 9)) as U8)
+        ptr_write_u8(ptr_add(st, 4 * c + 1), (aes_gmul(a0, 9) ^ aes_gmul(a1, 14) ^ aes_gmul(a2, 11) ^ aes_gmul(a3, 13)) as U8)
+        ptr_write_u8(ptr_add(st, 4 * c + 2), (aes_gmul(a0, 13) ^ aes_gmul(a1, 9) ^ aes_gmul(a2, 14) ^ aes_gmul(a3, 11)) as U8)
+        ptr_write_u8(ptr_add(st, 4 * c + 3), (aes_gmul(a0, 11) ^ aes_gmul(a1, 13) ^ aes_gmul(a2, 9) ^ aes_gmul(a3, 14)) as U8)
+        c = c + 1
+
+# 单块解密：in/out 各 16 字节，允许 in == out
+fn hub_aes_decrypt_block(ctx: Ptr, input: Ptr, output: Ptr) -> I32:
+    when ctx == null || input == null || output == null:
+        return CR_ERR_ARG
+    let v: HubAesCtx = *(ctx as *HubAesCtx)
+    when v.rk == 0 || v.st == 0 || v.rounds == 0:
+        return CR_ERR_ARG
+    let st: Ptr = v.st
+    let tmp: Ptr = ptr_add(st, AES_BLOCK_BYTES)
+    ptr_memcpy(st, input, AES_BLOCK_BYTES as U64)
+    aes_add_round_key(st, v.rk, v.rounds as I32)
+    let rr: I32 = v.rounds as I32 - 1
+    loop:
+        when rr < 1:
+            break
+        aes_inv_shift_rows(st, tmp)
+        aes_inv_sub_bytes(st)
+        aes_add_round_key(st, v.rk, rr)
+        aes_inv_mix_columns(st)
+        rr = rr - 1
+    aes_inv_shift_rows(st, tmp)
+    aes_inv_sub_bytes(st)
+    aes_add_round_key(st, v.rk, 0)
+    ptr_memcpy(output, st, AES_BLOCK_BYTES as U64)
+    return 0
 
 fn hub_aes256_free(ctx: Ptr):
     when ctx == null:

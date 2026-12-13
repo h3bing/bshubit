@@ -111,7 +111,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 | 能力线 | 现状 | 代表实现 | 尚缺 |
 |---|---|---|---|
-| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（28 支格式统一 `HubIrModel`） | XML、JSON、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML | 二进制文档仅覆盖文本 / 表格 / 块子集，版面与图像未还原 |
+| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（28 支格式统一 `HubIrModel`） | XML、JSON、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式（粗斜体）尚未建模 |
 | **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 密钥族已闭环（X25519 落地，`_unimplemented/` 已清空，2026-11-19）；服务端 TLS 仍缺 |
 | **机器学习** | 骨架已成 | 张量、张量算子、稀疏张量、模型、运行时、训练 | 面向真实任务的端到端训练 / 推理仍待补 |
 
