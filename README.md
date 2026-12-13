@@ -115,7 +115,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 | **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 密钥族已闭环（X25519 落地，`_unimplemented/` 已清空，2026-11-19）；服务端 TLS 仍缺 |
 | **机器学习** | 骨架已成 | 张量、张量算子、稀疏张量、模型、运行时、训练 | 面向真实任务的端到端训练 / 推理仍待补 |
 
-三者之上还覆盖了图像（PNG / JPEG / GIF / BMP / TIFF…）、音视频、压缩、可执行容器（ELF / PE / Mach-O）等格式——它们同样服务于「智能体要看懂、要产出各类材料」。
+三者之上还覆盖了图像（PNG / JPEG / GIF / BMP / TIFF…）、音视频、3D 网格（OBJ / STL / GLB / glTF / PLY，含场景图、相机与线框/光栅渲染）、压缩、可执行容器（ELF / PE / Mach-O）等格式——它们同样服务于「智能体要看懂、要产出各类材料」。
 
 ---
 

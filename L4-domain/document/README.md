@@ -129,4 +129,6 @@ DOC_RUN_BOLD=1 ITALIC=2 UNDERLINE=4 STRIKE=8 CODE=16 SUB=32 SUP=64
 3. MAP 键、静态字面量（`"none"`、`""`、资源键）保持借用。
 迁移必须配一份 `--no-arena`（真实 malloc/free）的门禁，否则 arena 模式下 free 是空操作，误接管字面量在测试里看不出来。
 
+**进度**：arena 文本池 + `ir_text_take` + `ir_text_pool_count` 已落地；`docjson`、Office（docx/xlsx/pptx 的块文本与富 run）、PDF（块文本 + 图形属性）、ODF（富 run）、markdown/html/latex/rst/rtf/lightweight、JSON/XML/YAML/TOML/CSV/INI 已迁移。十份文档门禁以 `--no-arena`（真实 malloc/free）运行，迁移过程中据此修掉了 ZIP 条目名悬空、字面量被 free、工作表名/节点 id 悬空等四处真实内存错误。门禁：`ir_ownership` + 带 `.args` 的文档用例。
+
 **A8 MAP 索引**：`HubIrArena` 160 字节已满，`IrNode` 也没有放索引指针的位置；在现有布局下只能维持 `ir_map_find` 的线性扫描。要做必须先把 MAP 的子链换成「链 + 可选数组」或在 arena 外挂索引表，属于布局级改动，等有真实性能读数再立项。
