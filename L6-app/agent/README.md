@@ -1,13 +1,13 @@
 # L6-app/agent —— 编程智能体子系统
 
-> **状态**：P0～P7 已落地（§一～§十二），P8 界面投影 G1～G5 已落地（§十三，**G6 未落地**）
+> **状态**：P0～P7 已落地（§一～§十二），P8 界面投影 G1～G5 已落地（§十三，**G6 的像素腿未落地**）
 > **上游**：`README.md` 总纲 §六风格规范 / §八扩展指引；`hub.md` §7.3；`AI编程范式.md` §七（agent 是核心）
 > **对偶**：[`../gui/README.md`](../gui/README.md)（客户端侧形状权威）—— 接缝只在 §十三 A2UI 一处
 > **约束来源**：`bootcompiler/lang_spec.clean.md`（语言规范）、`bug.md`（已知能力边界）
 
 本目录把「四动词空骨架」升级为可长期在线的**编程智能体**。本文是形状的唯一权威来源：
 视图布局、注册表行、错误码家族、磁盘 schema、内存纪律。P1～P7 的函数体已按本文落地
-（各节标 **已落地** 者为现状，标 **待落地** 者为契约）；§十三 的 G1～G5 已落地，**G6 未落地**。
+（各节标 **已落地** 者为现状，标 **待落地** 者为契约）；§十三 的 G1～G5 已落地；G6 的端到端案 `agent_ui_page_roundtrip` 已在（解帧 → 事件回灌，不含像素），**「headless 客户端 → 像素」那一段未落地**。
 
 ---
 
@@ -432,7 +432,7 @@ B 账户的客户端前，于是 `host_new` 拒绝第二个，靠「要多宿主
 （挂错人是「问错了人」，不是「换个答案」）。正面证据见门禁 `agent_multi`。
 
 ```bs
-view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 176
+view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 224（2026-12-14 对齐代码；此前写 176）
     store / account / ws_root @ 32/40/48           # 建时即过白名单
     sessions @ 56      perms @ 64                  # 两条链，都住 Tier-2
     pump_fn @ 72  pump_uctx @ 80                   # (uctx, 一行) -> 1 已发行
@@ -442,6 +442,12 @@ view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE
     approve_ms @ 144   pump_budget @ 148
     ask_count @ 152    deny_count @ 156   out_cap @ 160   init_done @ 164
     prompt @ 168        # 系统提示构建器（P5 接线；0 = 没挂 → 链上不会出现 system 行）
+    b_max_turns @ 176  b_max_compiles @ 180  b_max_tools @ 184  b_max_tokens @ 188
+    b_wall_s @ 192      # 预算覆盖；<=0 = 用默认
+    temperature_centi @ 196                        # 百分度（30 = 0.30）；0 = 客户端没给，不发送
+    channels @ 200     # 下行通道表（HostChan 链头）；0 = 没启用多通道，走 pump_fn 单槽
+    cc @ 208           # 编译器绝对路径；0 = 退回工作区内 ./bin/bscc
+    last_reason @ 216  # 上一条 handler 失败的有界原因文本（宿主分配，256 上限）；0 = 无
 
 view HostPerm:                                    # HUB_HOST_PERM = 1235，SIZE 80
     seq @ 32      # 宿主发出的反向请求 id
@@ -454,6 +460,10 @@ view HostPerm:                                    # HUB_HOST_PERM = 1235，SIZE 
 等于在宿主生命周期之外多留一份密钥副本，而 `host_free` 之后没人保证抹干净。
 调用方须保证它们活过 `host_free`（端点表本来就是进程级的）。
 `HostPerm.sess` 同为借用 —— 反向帧必须点名「是哪份会话在问」，从链头猜会问错人。
+
+**活宿主登记表（2026-12-14）**：`host_new` 把宿主指针登记进 `HostLive` 链，`host_free` 摘除；
+`host_is_host` 先查表、**命中才读头部**。对已释放指针的校验因此不再解引用
+（HEAPGUARD guard 档由 SIGSEGV 变 rc=0；见 DEBT D-11）。
 
 **审批有四个拒出口，每个都进 `deny_count`**：ctx 不认得（不去读来历不明的头部）、
 没装 `ask_fn/pump_fn`、`approve_ms <= 0`（连帧都不发，别拿「不许等」的请求去打扰人）、
@@ -994,6 +1004,8 @@ Tier-2 没有计数接口，本仓库量不到泄漏。
 | **L0 常驻能力地图** | 每**目录**一行「目录 → 模块/fn/view/const 计数 → 首个动词」 | ≤1.5KB，永不超；装不下的域数出来（`(+N 域未列)`） | `ckb_capability_map` ✅ |
 | **L1 按需检索工具** | `api_lookup(query, top_k)` / `api_detail(module\|fn)` | 受 `out_cap` 约束，**以工具返回值进上下文** | `tools/api_lookup.bs` ✅ |
 | **L2 作用域预取** | 改哪个文件，就按 `import` 图注入它**直接**依赖模块的 fn 声明行 | 每文件 ≤2KB，装不下要说 `(+N 项未列)` | `ckb_scope_api` ✅ |
+| **L1 用法示例** | 整树扫描第二遍按「标识符 + `(`」给函数单元挂**第一条真实调用点**（`example`，≤200B）；模块单元仍用头注释 `@usage` | 渲染里签名下多一行 `用法: …` | `ckb_example_pass` ✅（2026-12-14；L4–L6 8,753 单元 1.5 秒） |
+| **用层标签** | 每条检索结果带 `[L1]…[L6]` / `[RT]` / `[TEST]` 标签；`api_lookup` 结果前另印一行用层提示（优先 Hub 抽象，L2+ 不直接调 `hub_ptr_*`/`hub_mem*`/`hub_alloc`） | 模型在同一决策点看到「选哪层」 | `ckb_layer_tag` ✅（2026-12-14） |
 | **L3 编译器兜底** | `--json-errors` 每条带「改法:」与建议签名，错误码触发定向再检索 | — | `tools/tool_compile.bs` |
 
 编译器是终审，前三层只需**大概率对**。
@@ -1021,7 +1033,7 @@ Tier-2 没有计数接口，本仓库量不到泄漏。
 故 `host_mount_prompt` 目前只被门禁调用过 —— 见 §3.6 与 bug.md §23。
 按目录而不是按模块聚合是刻意的：全库上百模块，一模块一行最省也 ~5KB，预算一破这条层就废了；
 而模型缺的那层知识本来就是「该去哪个前缀族找」，目录正是那一层。
-另外**索引装载是宿主职责**（P4 `agent_host`：`ckb_load_index` 或 `ckb_scan_paths` 后
+另外**索引装载是宿主职责**（★给了 `--ckb-scan` 就以源树为准：旧索引丢弃重扫 —— 库天天变，旧签名被当权威比没有索引更坏）（P4 `agent_host`：`ckb_load_index` 或 `ckb_scan_paths` 后
 `ckb_default_set`），未装载时两件工具都回 `-91` 并明说是宿主没做，而不是让模型反复重试查询。
 
 ---
@@ -1041,7 +1053,7 @@ L6-app/agent/
   tools/tool_common.bs   # take_path / take_reason / sh_quote / replace_all
   tools/{tool_read,tool_write,tool_edit,tool_bash}.bs
   tools/tool_compile.bs  # 子进程编译裁判：check / emit-c，content 走一次性副本（CMP_ERR_* -61..-65）
-  tools/registry.bs      # 挂载点：十一件（read/write/edit/bash/compile/api_lookup/api_detail/plan/mail_send/mail_read/notify）
+  tools/registry.bs      # 挂载点：十八件（read/write/edit/bash/compile/run/api_lookup/api_detail/plan/context/mcp/task/anim/mail_send/mail_read/notify/remember/doc）
   llm/llm_transport.bs   # 传输注册表 + LlmEndpoint（auth 永不入消息）
   llm/transport_http.bs  # http 行：自写读环（hub_http_send 的 8192 缓冲会截半条 JSON）
   llm/llm_wire.bs        # 报文层唯一一份：拼请求 / 定边界 / 三型收满判定（CL·chunked·EOF）/ 结算与诊断回灌
@@ -1308,7 +1320,7 @@ P1 不依赖此项。
   3) **Tier-2 泄漏没有测量面**：`orch_cfg_free` 少一句 free 不产生任何读数（`hub_heap` 只有
      alloc/dup/free，没有计数），所以突变表里**故意不列这一刀**，改由口径与归属规则看着（`§66.3`）。
 - **P3 知识底座**（§十）· **P4 常驻服务+账户+会话** · **P5 循环强化+画像** ·
-  **P6 技能/记忆分层** · **P7 加固与量化基准** · **P8 界面投影 A2UI**（§十三，G1～G5 已落地，**G6 未落地**）。
+  **P6 技能/记忆分层** · **P7 加固与量化基准** · **P8 界面投影 A2UI**（§十三，G1～G5 已落地，**G6 的像素腿未落地**）。
 
 每阶段验证：`bin/bshost --check` 全绿 → `tests/run.sh`（PASS 只增不减）→
 `tests/errors.sh` 10/10 → `tests/scan.sh` 基线不增长 → 相关 `*_cross.sh` 逐字节一致。
@@ -1319,7 +1331,7 @@ P1 不依赖此项。
 
 ---
 
-## 十三、A2UI：agent 侧的界面投影（G1～G5 **已落地**，G6 未落地）
+## 十三、A2UI：agent 侧的界面投影（G1～G5 **已落地**，G6 的像素腿未落地）
 
 > 本节是 `AI编程范式.md` §2.4 / §6.7 / §7.2 在 agent 侧的收口。
 > 客户端侧的对应契约（JSON Schema、控件闭集、事件路由、headless 门禁）在
@@ -1548,7 +1560,7 @@ G6 端到端（gui_render_headless × agent_ui_page_roundtrip）
 
 **G1/G2 可并行**，G3 起必须有 G1 的 Schema 定稿。每格落地时同步更新
 §一 段位表（1237～1240 的状态列，**G5 时四格均已置「已落地」**）与 §十一 清单。
-G2～G5 已全部落地。**G6 未落地**：`agent_ui_page_roundtrip`（服务端帧文本 → headless 客户端 → 像素）
-仍待建，`gui_render_headless` 属客户端侧（见 [`../gui/README.md`](../gui/README.md)）。
+G2～G5 已全部落地。**G6 分两半**：`agent_ui_page_roundtrip`（服务端帧文本 → 客户端解帧 → 事件回灌）**已落地**并有金标；
+「headless 客户端 → 像素」那一段仍未接成一条端到端案，`gui_render_headless` 属客户端侧（见 [`../gui/README.md`](../gui/README.md)）。
 已落地的是 `agent_gui_roundtrip`——它只到「解回同一棵 Widget 树」那一跳，不含像素，
 且它和 `agent_ui_stream` 一样为了躲开 `agent_verbs.bs` 的装载开销走 `ui_page_show` 这一层。

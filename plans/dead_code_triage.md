@@ -1,6 +1,6 @@
 # 零引用函数分诊（D-08 的第一步，2026-12-12）
 
-> 数据来源：`tests/tools/l46_idle.baseline`（324 条）+ 全仓 import 图。
+> 数据来源：`tests/tools/l46_idle.baseline`（324 条；★2026-12-14 复核已 350 条，下表仍是 2026-12-12 的分诊快照）+ 全仓 import 图。
 > 口径：模块**没有任何 import 者** ⇒ 整块死代码；否则逐个函数另行判定。
 > ★构建根不算死代码：`L6-app/gui/bsagent_client.bs` 是 `bin/bsagentgui` 的程序入口
 > （Makefile 的 BS_PROG_RULE 直接编译它），没有 import 者是正确形状，已从下表剔除。

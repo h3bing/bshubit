@@ -92,6 +92,20 @@ else
     echo "OK   坏输入返回 $r1, 同进程后续 jit 退出码 $r2"; pass=$((pass+1))
 fi
 
+echo "[4] 没有 main 的 --run：专属诊断，不是递归进宿主 CLI"
+# D-28：jsrc 里的 main(0,0) 曾解析到宿主自己的 main ⇒ 递归打印用法 rc=2。
+printf 'fn helper() -> I32:\n    return 1\n' > "$W/nomain.bs"
+o4=$(bin/bshost --root "$R" --run "$W/nomain.bs" 2>&1); r4=$?
+if [ "$r4" -eq 0 ]; then
+    echo "FAIL no-main 应当失败 (rc=0)"; fail=$((fail+1))
+elif printf '%s' "$o4" | grep -q '用法: bshost'; then
+    echo "FAIL no-main 递归进了宿主 CLI（打印用法）"; fail=$((fail+1))
+elif printf '%s' "$o4" | grep -q '缺少入口 fn main'; then
+    echo "OK   no-main 专属诊断: $(printf '%s' "$o4" | head -1)"; pass=$((pass+1))
+else
+    echo "FAIL no-main 诊断不可读: $(printf '%s' "$o4" | head -1)"; fail=$((fail+1))
+fi
+
 echo "============================="
 echo "失败路径门禁: pass=$pass fail=$fail"
 if [ "$fail" -eq 0 ]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; fi

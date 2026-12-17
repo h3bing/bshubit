@@ -1,0 +1,177 @@
+# ================================================================
+# @title: 轮内动态上下文压缩
+# @layer: tests
+# @category: test
+# @description: 钉住 D-29 ① 的压缩判据：预算未过半一行不动；过半后只压较早的 TOOL 行
+#   （保留最近 6 条全文、非 TOOL 行逐字节不变）；标记幂等，第二次调用零改动。
+# @related: L6-app/agent/orchestrator.bs, L6-app/agent/msg_log.bs, L6-app/agent/tool_ctx.bs, DEBT.md D-29
+# @ai_keywords: agent, 上下文压缩, token 预算, msg_log, D-29
+# @usage: bash tests/run.sh agent_compact
+# @complexity: small
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/orchestrator.bs"
+import "L6-app/agent/tools/tool_plan.bs"
+import "L6-app/agent/tools/tool_context.bs"
+
+const AC_UNITS: I32 = 38
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want:
+        ok = 1
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn ac_body(n: I32) -> Ptr:
+    let p: Ptr = ptr_calloc((n + 1) as U64, 1 as U64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_u8(ptr_add(p, i), 65 as U8)
+        i = i + 1
+    return p
+
+# 10 条 TOOL，每条 1000 字节，中间夹 system / user / assistant
+fn ac_log() -> Ptr:
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "sys" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, "ask" as Ptr, 0 as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= 10:
+            break
+        let b: Ptr = ac_body(1000)
+        msg_log_push(log, MSG_ROLE_TOOL, b, "call" as Ptr)
+        ptr_free(b)
+        when i == 4:
+            msg_log_push(log, MSG_ROLE_ASSISTANT, "done" as Ptr, 0 as Ptr)
+        i = i + 1
+    return log
+
+fn ac_tool_at(log: Ptr, nth: I32) -> Ptr:
+    let cur: Ptr = msg_log_head(log)
+    let seen: I32 = 0
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        when msg_record_role(cur) == MSG_ROLE_TOOL as I32:
+            when seen == nth:
+                return cur
+            seen = seen + 1
+        cur = msg_record_next(cur)
+    return 0 as Ptr
+
+fn ac_budget(tokens: I32, cap: I32) -> Ptr:
+    let b: Ptr = tool_budget_default()
+    let v: LoopBudget = *(b as *LoopBudget)
+    v.tokens_used = tokens
+    v.tokens_cap = cap
+    *(b as *LoopBudget) = v
+    return b
+
+fn main() -> I32:
+    let log: Ptr = ac_log()
+    let bud: Ptr = ac_budget(600, 1000)          # 60% ⇒ 触发
+    u("ac.compacted", orch_compact_log(log, bud), 4)   # 10 - 保留 6
+    let t0: Ptr = ac_tool_at(log, 0)
+    let c0: Ptr = msg_record_content(t0)
+    u("ac.first.short", yes(hub_strlen(c0) < 100), 1)
+    u("ac.first.mark", yes(hub_str_eq(c0, "[早前工具输出已压缩：原 1000 字节；需要时重新读取或检索]" as Ptr)), 1)
+    u("ac.keep5.len", hub_strlen(msg_record_content(ac_tool_at(log, 4))), 1000)
+    u("ac.keep9.len", hub_strlen(msg_record_content(ac_tool_at(log, 9))), 1000)
+    u("ac.user.intact", yes(hub_str_eq(msg_record_content(msg_log_head(log)), "sys" as Ptr)), 1)
+    u("ac.idempotent", orch_compact_log(log, bud), 0)
+    let log2: Ptr = ac_log()
+    let bud2: Ptr = ac_budget(100, 1000)         # 10% ⇒ 不动
+    u("ac.lowbudget", orch_compact_log(log2, bud2), 0)
+    # ---- 收敛守卫（D-29 ②）----
+    let bud3: Ptr = ac_budget(600, 1000)
+    let log3: Ptr = msg_log_new()
+    let ctx3: Ptr = tool_ctx_create("/tmp" as Ptr, 0 as Ptr, "t" as Ptr, bud3)
+    let cfg3: Ptr = orch_cfg_new(ctx3, log3, "m" as Ptr, "http" as Ptr, "e" as Ptr, GOAL_EDIT)
+    u("ac.force.on", orch_force_write(cfg3), 1)
+    u("ac.force.allow.write", orch_force_allowed("write" as Ptr, 0), 1)
+    u("ac.force.allow.plan", orch_force_allowed("plan" as Ptr, 0), 1)
+    u("ac.force.block.read", orch_force_allowed("read" as Ptr, 0), 0)
+    u("ac.force.block.bash", orch_force_allowed("bash" as Ptr, 0), 0)
+    u("ac.force.allow.read.open", orch_force_allowed("read" as Ptr, 1), 1)
+    u("ac.force.block.bash.open", orch_force_allowed("bash" as Ptr, 1), 0)
+    let v3: OrchCfg = *(cfg3 as *OrchCfg)
+    v3.writes = 1
+    *(cfg3 as *OrchCfg) = v3
+    u("ac.force.off.after.write", orch_force_write(cfg3), 0)
+    # 写了还没编译 ⇒ 守卫重新武装（D-31）
+    let v5: OrchCfg = *(cfg3 as *OrchCfg)
+    v5.open_writes = 1
+    *(cfg3 as *OrchCfg) = v5
+    u("ac.force.rearm", orch_force_write(cfg3), 1)
+    # ---- 可选 run 收尾（D-30）----
+    let v6: OrchCfg = *(cfg3 as *OrchCfg)
+    v6.open_writes = 0
+    v6.gate_used = 0
+    *(cfg3 as *OrchCfg) = v6
+    # 默认开：纯函数口径 + settter 控制，不依赖进程环境
+    u("ac.runreq.default", orch_require_run_of(0 as Ptr), 1)
+    u("ac.runreq.env0", orch_require_run_of("0" as Ptr), 0)
+    orch_set_require_run(0)
+    u("ac.runreq.off", orch_require_run(), 0)
+    u("ac.runreq.gate.ok", orch_closing_gate(cfg3, FIN_STOP), TOOL_ERR_OK)
+    orch_set_require_run(1)
+    u("ac.runreq.on", orch_require_run(), 1)
+    u("ac.runreq.gate.again", orch_closing_gate(cfg3, FIN_STOP), ORCH_AGAIN)
+    let bud4: Ptr = ac_budget(100, 1000)
+    let ctx4: Ptr = tool_ctx_create("/tmp" as Ptr, 0 as Ptr, "t" as Ptr, bud4)
+    let cfg4: Ptr = orch_cfg_new(ctx4, log3, "m" as Ptr, "http" as Ptr, "e" as Ptr, GOAL_EDIT)
+    u("ac.force.off.low", orch_force_write(cfg4), 0)
+    # ---- 计划重放（P0-3 的结构恢复）----
+    let pctx: Ptr = tool_ctx_create("/tmp" as Ptr, 0 as Ptr, "t" as Ptr, 0 as Ptr)
+    let nodes: Ptr = "n1|action|读现状||\nn2|produce|写文件||x.bs\nn3|verify|校验 n2|n2|bin/bscc --check x.bs" as Ptr
+    u("ac.plan.install", yes(tool_plan_install_text(pctx, nodes) == 0 as Ptr), 1)
+    u("ac.plan.count", tree_count(tool_ctx_plan(pctx)), 3)
+    let ptxt: Ptr = tool_plan_last_text()
+    u("ac.plan.text", yes(hub_str_eq(ptxt, nodes)), 1)
+    tree_plan_clear(pctx)
+    u("ac.plan.cleared", yes(tool_ctx_plan(pctx) == 0 as Ptr), 1)
+    u("ac.plan.replay", yes(tool_plan_install_text(pctx, ptxt) == 0 as Ptr), 1)
+    u("ac.plan.count2", tree_count(tool_ctx_plan(pctx)), 3)
+    # ---- context 工具的核心（工具行统计 / 主动丢弃）----
+    u("ac.ctx.rows", tc_tool_rows(log), 10)
+    let l2: Ptr = ac_log()
+    u("ac.ctx.drop", tc_drop(l2, 6), 4)   # 10 条里保留最近 6 条
+    u("ac.ctx.stats", yes(hub_strlen(tc_stats(log, bud)) > 0), 1)
+    # ---- 计划节点强制（D-31）：下一个可做是 produce 时只放行落盘/重报 ----
+    let qctx: Ptr = tool_ctx_create("/tmp" as Ptr, 0 as Ptr, "t" as Ptr, 0 as Ptr)
+    let qnodes: Ptr = "a1|action|读现状||\np1|produce|写文件||x.bs\nv1|verify|校验 p1|p1|bin/bscc --check x.bs" as Ptr
+    u("ac.pb.install", yes(tool_plan_install_text(qctx, qnodes) == 0 as Ptr), 1)
+    let qcfg: Ptr = orch_cfg_new(qctx, log3, "m" as Ptr, "http" as Ptr, "e" as Ptr, GOAL_EDIT)
+    u("ac.pb.action.read", orch_plan_blocks(qcfg, "read" as Ptr), 0)
+    let qp: Ptr = tool_ctx_plan(qctx)
+    tree_node_begin(qp, "a1" as Ptr)
+    tree_node_finish(qp, "a1" as Ptr, 1 as U8, 0 as Ptr)
+    u("ac.pb.produce.read", orch_plan_blocks(qcfg, "read" as Ptr), 1)
+    u("ac.pb.produce.write", orch_plan_blocks(qcfg, "write" as Ptr), 0)
+    u("ac.pb.produce.plan", orch_plan_blocks(qcfg, "plan" as Ptr), 0)
+    when units != AC_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, AC_UNITS) as Ptr)
+    u("ac.units", yes(units == AC_UNITS), 1)
+    hub_println(hub_format("== agent_compact 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0

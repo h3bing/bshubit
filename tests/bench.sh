@@ -11,7 +11,7 @@
 #
 # 用法: bash tests/bench.sh [--live]
 #   --live 需 BENCH_LLM_HOST / BENCH_LLM_MODEL（可选 BENCH_LLM_PORT / BENCH_LLM_PATH /
-#   BENCH_LLM_AUTH）。
+#   BENCH_LLM_AUTH；BENCH_CKB_ROOT 指定代码索引根，缺省当前目录）。
 #
 #   **改动（bug.md §80.1）**：原文是「没给就跳过这一档并说明原因，**不判失败**」。
 #   那一档是**唯一有真模型**的一档，也就是范式核心指标

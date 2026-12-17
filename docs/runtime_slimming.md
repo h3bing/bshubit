@@ -6,6 +6,8 @@
 
 本轮把默认 extern 面从 **277 个降到 209 个**（减少 68 个），并新增反向门禁防止新增未使用 extern。
 
+> ★**2026-12-14 复核**：`grep -c '^extern fn' bootcompiler/runtime.bs` 现读 **212**（比本文的 209 多 3，是后续轮次新增的；277 → 212 = 减少 **65**）。`runtime_unused_gate` 仍 PASS。
+
 ## 分层
 
 | 层 | 位置 | 用途 |

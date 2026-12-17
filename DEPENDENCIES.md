@@ -10,7 +10,7 @@
 
 | 依赖 | 版本 | 用途 | 缺失时的症状 |
 |---|---|---|---|
-| C 编译器 | GCC ≥ 9 / MinGW-w64 GCC ≥ 12 | 编译 `bootcompiler/compiler.c` | `make` 直接失败 |
+| C 编译器 | **tcc**（默认）/ GCC ≥ 9 / MinGW-w64 GCC ≥ 12 | 编译 `bootcompiler/compiler.c`（`make` 默认用 tcc；`make CC=gcc` 换回 GCC） | `make` 直接失败 |
 | GNU Make | 3.81+（Windows 用 `mingw32-make`） | 构建驱动 | — |
 | **libtcc** | **0.9.27**（行为锚定此版本） | 内嵌 C 后端（JIT / EXE 输出） | `fatal error: libtcc.h: No such file` |
 | zlib | 1.2.11+ | 压缩域与 `-lz` 链接 | `cannot find -lz` |
@@ -19,7 +19,8 @@
 ### Linux
 
 ```bash
-sudo apt install build-essential libtcc-dev zlib1g-dev
+sudo apt install tcc libtcc-dev zlib1g-dev   # 默认构建链（tcc）
+sudo apt install build-essential            # 仅当 make CC=gcc 时需要
 ```
 
 `Makefile` 默认 `TCC_INC=/usr/include/tcc`、`TCC_LIBS=-ltcc -ldl -lm -lz`。
@@ -44,7 +45,7 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 ## 2. 测试依赖（按门禁分档）
 
 `make test`（卫生扫描 / 工具数 / 零引用台账 + `scan.sh` + 全量金标 `run.sh` + 健壮性）
-**只需要 bash + 上面那套构建依赖**；`make gates` 才是 `tests/all_gates.sh`（39 道，道数以 GATES 数组现算）。
+**只需要 bash + 上面那套构建依赖**；`make gates` 才是 `tests/all_gates.sh`（41 道，道数以 GATES 数组现算；2026-12-14 复核）。
 
 下列依赖只在跑**特定门禁**时才需要，缺失时应**明确跳过**而不是静默假绿：
 

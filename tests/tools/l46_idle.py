@@ -47,7 +47,12 @@ DEF_RE = re.compile(r'^fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(')
 def all_bs_files():
     out = []
     for root, dirs, files in os.walk(REPO):
-        dirs[:] = [d for d in dirs if d != '.git']
+        # ★本地草稿/临时目录不算仓库源（2026-12-14）：`.scratch` / `.temp` / `tmp` 被
+        #   `.gitignore` 排除，却曾被算进**引用侧** ⇒ 一份草稿副本可以替一个真死函数
+        #   「作证它还活着」。实测排除后死函数 334 → 350（+16：各格式 `*_codec()` 注册入口
+        #   与 `gui_backend_init`，它们此前只被 `.scratch` 里的探针调用）；这 16 条按
+        #   「对外注册入口」登记进基线，与基线里既有的 17 条 `_codec` 同口径。
+        dirs[:] = [d for d in dirs if d not in ('.git', '.scratch', '.temp', 'tmp')]
         for f in files:
             if f.endswith('.bs'):
                 out.append(os.path.join(root, f))

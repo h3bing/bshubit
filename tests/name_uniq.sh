@@ -23,7 +23,12 @@ from collections import defaultdict
 # ---- 收 .bs 源（bin/build/.git 不算）----
 files = {}
 for dp, dn, fn in os.walk('.'):
-    dn[:] = [d for d in dn if d not in ('.git', 'bin', 'build')]
+    # ★本地草稿 / 临时目录不算仓库源（2026-12-14 实测）：`.scratch`（89 支）、`.temp`（34）、
+    #   `tmp`（11）都被 `.gitignore` 排除，却一直被本闸读进来。`.scratch/aesdec.bs` 是
+    #   `hub_aes` 的一份草稿副本，与库里的 `hub_aes_decrypt_block` 同名 ⇒ 本闸对一棵
+    #   **不属于仓库的树**报红。门禁只该判仓库里有的东西（与 `xref_ledger` 的
+    #   「已入库 ∪ 未入库但没被排除」同口径）；要判草稿，先把草稿入库。
+    dn[:] = [d for d in dn if d not in ('.git', 'bin', 'build', '.scratch', '.temp', 'tmp')]
     for f in fn:
         if f.endswith('.bs'):
             p = os.path.normpath(os.path.join(dp, f))

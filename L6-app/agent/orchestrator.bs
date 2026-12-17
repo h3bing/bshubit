@@ -47,6 +47,10 @@ import "L6-app/agent/session.bs"
 # 本函数返回值里原样透传：编排层的判定与上游的判定混在一起，比多两个码更糟
 const ORCH_ERR_ARG   = -71   # 配置残缺（缺 ctx / log / 模型 / 端点）
 const ORCH_ERR_GATE  = -72   # 收尾门两次提醒仍未收敛：改动没编译就宣布完成
+# 单轮输出上限：客户端没给就取这个默认。不设上限时 reasoning 型模型可以把一轮
+# 生成拖到一小时（2026-12-17 实测 session/prompt 一小时无进展帧、无审批帧）。
+# 这是延迟的刹车，不是能力限制：16k 对一轮工具调用足够。
+const ORCH_DEF_MAX_TOKENS = 16384
 const ORCH_ERR_TRUNC = -73   # 输出被 max_tokens 切断且没有工具调用，本轮推不动（残句与否都算，见 orch_ask）
 const ORCH_ERR_EMPTY = -74   # 既无内容也无工具调用（端点行为异常）
 const ORCH_ERR_ROW   = -75   # 载体分配失败
@@ -80,6 +84,49 @@ const ORCH_HEAD_MAX   = 120  # 回灌给模型的原文摘要上限（字节）
 const ORCH_LOG_BODY_MAX  = 6000
 const ORCH_LOG_BODY_HEAD = 4200
 const ORCH_LOG_BODY_TAIL = 1500
+const ORCH_KEEP_TOOL_FULL = 6     # 动态压缩：最近这么多条工具结果保留全文
+const ORCH_COMPACT_MIN    = 512   # 更早的工具结果小于它就不值得换成标记
+
+# 动态上下文压缩（D-29 ①）：只在 token 预算过半时动手。
+# 只压 TOOL 行：USER/SYSTEM/ASSISTANT 一行不动（assistant 的 tool_calls 必须与
+# tool 结果配对；一次性提示另账）。保留最近 ORCH_KEEP_TOOL_FULL 条全文，
+# 更早且超过 ORCH_COMPACT_MIN 字节的换成一行标记。幂等：标记本身很短。
+# 返回本次压缩的条数。
+fn orch_compact_log(log: Ptr, budget: Ptr) -> I32:
+    when log == 0 || budget == 0:
+        return 0
+    let lb: LoopBudget = *(budget as *LoopBudget)
+    when lb.tokens_cap <= 0 || lb.tokens_used * 2 < lb.tokens_cap:
+        return 0
+    let ntool: I32 = 0
+    let cur: Ptr = msg_log_head(log)
+    loop:
+        when cur == 0:
+            break
+        when msg_record_role(cur) == MSG_ROLE_TOOL as I32:
+            ntool = ntool + 1
+        cur = msg_record_next(cur)
+    when ntool <= ORCH_KEEP_TOOL_FULL:
+        return 0
+    let drop_before: I32 = ntool - ORCH_KEEP_TOOL_FULL
+    let seen: I32 = 0
+    let ncmp: I32 = 0
+    cur = msg_log_head(log)
+    loop:
+        when cur == 0:
+            break
+        when msg_record_role(cur) == MSG_ROLE_TOOL as I32:
+            seen = seen + 1
+            when seen <= drop_before:
+                let body: Ptr = msg_record_content(cur)
+                when body != 0:
+                    let bl: I32 = hub_strlen(body)
+                    when bl > ORCH_COMPACT_MIN:
+                        let mk: Ptr = hub_format("[早前工具输出已压缩：原 %d 字节；需要时重新读取或检索]" as Ptr, bl) as Ptr
+                        msg_record_set_content(cur, mk)
+                        ncmp = ncmp + 1
+        cur = msg_record_next(cur)
+    return ncmp
 
 # 一次外循环的注入面（载体视图，无头部；字段全显式偏移）
 view OrchCfg:
@@ -328,6 +375,8 @@ fn orch_cancelled(cfg: Ptr) -> I32:
 fn orch_run(cfg: Ptr) -> I32:
     when cfg == 0:
         return ORCH_ERR_ARG
+    ORCH_RAN_AFTER_WRITE = 0
+    ORCH_REQUIRE_RUN = orch_require_run_of(hub_getenv(ORCH_ENV_REQUIRE_RUN as Ptr))
     let chk: OrchCfg = *(cfg as *OrchCfg)
     when chk.ctx == 0 || chk.log == 0 || chk.model == 0 || chk.transport == 0 || chk.endpoint == 0:
         return ORCH_ERR_ARG
@@ -501,6 +550,8 @@ fn orch_loop(cfg: Ptr) -> I32:
                 msg_log_push(v.log, MSG_ROLE_USER,
                              "提示：本轮剩余可用回合不多。请停止重复探索，优先完成当前关键步骤并给出明确结论/结果；若无法全部完成，请说明已完成与待完成项。" as Ptr,
                              0 as Ptr)
+        # 动态压缩（D-29 ①）：预算过半才动手，只压较早的工具结果
+        orch_compact_log(v.log, cx.budget)
         let plan_left_before: I32 = -1
         let plan_pass_before: I32 = -1
         let tp: Ptr = tool_ctx_plan(v.ctx)
@@ -568,7 +619,10 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
     let req: Ptr = llm_request_new(v.model, v.transport, v.endpoint, v.log)
     when req == 0:
         return ORCH_ERR_ROW
-    llm_request_set_limits(req, v.max_tokens, v.temperature_centi, CHOICE_AUTO)
+    let mt: I32 = v.max_tokens
+    when mt <= 0:
+        mt = ORCH_DEF_MAX_TOKENS
+    llm_request_set_limits(req, mt, v.temperature_centi, CHOICE_AUTO)
     let resp: Ptr = llm_chat(req)
     llm_request_free(req)
     when resp == 0:
@@ -661,7 +715,7 @@ fn orch_closing_gate(cfg: Ptr, fin: U8) -> I32:
             return TOOL_ERR_OK
     let left: I32 = tree_plan_left(tool_ctx_plan(v.ctx))
     when v.gate_used >= ORCH_GATE_RETRY:
-        when v.open_writes > 0 || v.writes == 0 || left > 0:
+        when v.open_writes > 0 || v.writes == 0 || left > 0 || (orch_require_run() == 1 && ORCH_RAN_AFTER_WRITE == 0):
             # GATE 档累计：失败结构化落点
             orch_fail_add(cfg, ORCH_FAIL_GATE)
             return ORCH_ERR_GATE
@@ -685,6 +739,14 @@ fn orch_closing_gate(cfg: Ptr, fin: U8) -> I32:
         msg_log_push(v.log, MSG_ROLE_USER,
                      hub_format("收尾被拒：申报的任务树还有 %d 项没落地。写文件要用 write/edit 落在声明的那个 path 上，校验要用 bash 跑与声明一字不差的命令；做不完就用 plan 重报一份再收。" as Ptr,
                                 left) as Ptr, 0 as Ptr)
+        return ORCH_AGAIN
+    # D-30 的可选收尾（默认关）：编译过了但没成功 run 过，不许收口。
+    # 没有 main 的库文件由 run 回的「缺少入口 fn main」算确认（ORCH_RAN_AFTER_WRITE=2）。
+    when orch_require_run() == 1 && ORCH_RAN_AFTER_WRITE == 0:
+        v.gate_used = v.gate_used + 1
+        *(cfg as *OrchCfg) = v
+        msg_log_push(v.log, MSG_ROLE_USER,
+                     "收尾被拒：产物已编译，但还没有成功运行过。用 run 工具跑一次（退出码必须 0；没有 main 的库文件会回「缺少入口 fn main」，那也算确认过不可运行）。" as Ptr, 0 as Ptr)
         return ORCH_AGAIN
     return TOOL_ERR_OK
 
@@ -938,7 +1000,19 @@ fn orch_do_calls(cfg: Ptr, calls: Ptr) -> I32:
                     prev_name = 0 as Ptr
                     prev_key = 0 as Ptr
                     prev_count = 0
-            let r: Ptr = tool_guard_invoke(v.ctx, name, args)
+            let r: Ptr = 0 as Ptr
+            let fw: I32 = orch_force_write(cfg)
+            let ow: I32 = (*(cfg as *OrchCfg)).open_writes
+            when fw == 1 && orch_force_allowed(name, ow) == 0:
+                # 收敛守卫（D-29 ② / D-31）：拒绝继续只读，把「下一步必须落盘」交回模型
+                r = tool_result_fail(TOOL_ERR_CALL, "收敛守卫：token 预算已过半且还有未落盘/未编译的改动。先 write/edit 落一个最小可编译版本并 compile；不要再检索或读取无关文件。" as Ptr)
+            else when orch_plan_blocks(cfg, name) == 1:
+                let nx: Ptr = tree_next_ready(tool_ctx_plan(v.ctx))
+                r = tool_result_fail(TOOL_ERR_CALL,
+                    hub_format("计划节点强制：当前可做节点是 %s（produce %s）。先用 write/edit 落盘，或 plan 重报。" as Ptr,
+                               (*(nx as *TaskNode)).id, (*(nx as *TaskNode)).produced) as Ptr)
+            else:
+                r = tool_guard_invoke(v.ctx, name, args)
             # guard 判非 OK = 工具调用没有执行，计入 T14 TOOL 档
             when r != 0 && ((*(r as *ToolResult)).ok == 0):
                 orch_fail_add(cfg, ORCH_FAIL_TOOL)
@@ -1045,11 +1119,20 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
         msg_log_push(v.log, MSG_ROLE_TOOL, body_use, id)
     when compacted != 0:
         tool_heap_free(compacted)
+    when hub_str_eq(name, "run" as Ptr) == true:
+        when res.ok == 1:
+            ORCH_RAN_AFTER_WRITE = 1
+        else:
+            # 没有 main 的库文件也算「确认过不可运行」：
+            # bshost 走 D-28 的专属诊断；bscc（C 引导器）走链接器的 undefined symbol 'main'。
+            when orch_substr_contains(body, "缺少入口 fn main" as Ptr) == 1 || orch_substr_contains(body, "undefined symbol 'main'" as Ptr) == 1:
+                ORCH_RAN_AFTER_WRITE = 2
     when res.ok == 1:
         when hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true:
             v.writes = v.writes + 1
             v.open_writes = v.open_writes + 1
             v.turn_progress = 1
+            ORCH_RAN_AFTER_WRITE = 0
         else:
             when hub_str_eq(name, "compile" as Ptr) == true:
                 v.compiles_ok = v.compiles_ok + 1
@@ -1063,7 +1146,7 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
                     # 改动目标下，成功的定位与检索（read/api_lookup/api_detail/grep）
                     # 同样是实质推进：合法探索不应被误判为停滞而被过早催收敛；
                     # mail_send/mail_read/notify 为远端合并引入的审批型网络动作，成功执行也应计为进展。
-                    when orch_read_tool(name) == 1 || hub_str_eq(name, "grep" as Ptr) == true || hub_str_eq(name, "mail_send" as Ptr) == true || hub_str_eq(name, "mail_read" as Ptr) == true || hub_str_eq(name, "notify" as Ptr) == true:
+                    when orch_read_tool(name) == 1 || hub_str_eq(name, "grep" as Ptr) == true || hub_str_eq(name, "run" as Ptr) == true || hub_str_eq(name, "mail_send" as Ptr) == true || hub_str_eq(name, "mail_read" as Ptr) == true || hub_str_eq(name, "notify" as Ptr) == true:
                         v.turn_progress = 1
                     else:
                         # 成功退出的 bash（rc==0）通常是验证/检查/构建探查，计为进展
@@ -1101,6 +1184,86 @@ fn orch_read_tool(name: Ptr) -> I32:
     when hub_str_eq(name, "api_detail" as Ptr) == true:
         return 1
     return 0
+
+const ORCH_FORCE_WRITE_PCT = 50   # 预算用掉超过这个百分比且零写入 ⇒ 强制先落盘
+
+# 行为收尾（D-30）：本轮最后一次成功写入之后，是否已经成功 run 过。
+# 用模块级变量而不是扩 OrchCfg：单进程一轮一次，orch_run 入口复位。
+let ORCH_RAN_AFTER_WRITE: I32 = 0
+const ORCH_ENV_REQUIRE_RUN = "BS_ORCH_REQUIRE_RUN"
+# 收尾是否要求一次成功运行：默认**开**；BS_ORCH_REQUIRE_RUN=0 关闭（逃生门）。
+# 测试用 orch_set_require_run 直接控制，不依赖进程环境。
+let ORCH_REQUIRE_RUN: I32 = 1
+
+fn orch_require_run_of(e: Ptr) -> I32:
+    when e == 0 as Ptr || hub_strlen(e) <= 0:
+        return 1
+    when ptr_read_u8(e) == 48:      # '0'
+        return 0
+    return 1
+
+fn orch_require_run() -> I32:
+    return ORCH_REQUIRE_RUN
+
+fn orch_set_require_run(v: I32) -> Void:
+    ORCH_REQUIRE_RUN = v
+    return
+
+# 收敛守卫（D-29 ②）：改动目标、预算过半、还没有任何写入 ⇒ 只放行落盘/编译/计划。
+# 为什么要代码强制：实测模型在明确说「先写再编译」的情况下仍连续检索到预算耗尽；
+# 提示词层面的提醒（无进展/剩余回合）把成功检索也算作进展，因此从不触发。
+fn orch_force_write(cfg: Ptr) -> I32:
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    when v.goal == GOAL_READ || v.ctx == 0:
+        return 0
+    # 写过且已经编译过 ⇒ 本段解除；否则（零写入，或写了还没编译）在预算过半后施压。
+    # 三档 live A/B（D-31）说明这不能保证修复产出，但它至少不给纯探索开绿灯；
+    # 「零写入不强制」那一档实测把 200k 全花在 bash 上。
+    when v.writes > 0 && v.open_writes == 0:
+        return 0
+    let cx: ToolCtx = *(v.ctx as *ToolCtx)
+    when cx.budget == 0:
+        return 0
+    let lb: LoopBudget = *(cx.budget as *LoopBudget)
+    when lb.tokens_cap <= 0:
+        return 0
+    when lb.tokens_used * 100 < lb.tokens_cap * ORCH_FORCE_WRITE_PCT:
+        return 0
+    return 1
+
+# open = 有没有「写了还没编译」的改动。零写入阶段只放行落盘/编译/计划；
+# 已有待编译改动时额外放行 read（定点修复要看代码），但检索类与 bash 仍不放行。
+fn orch_force_allowed(name: Ptr, open: I32) -> I32:
+    when hub_str_eq(name, "write" as Ptr) == true:
+        return 1
+    when hub_str_eq(name, "edit" as Ptr) == true:
+        return 1
+    when hub_str_eq(name, "compile" as Ptr) == true:
+        return 1
+    when hub_str_eq(name, "plan" as Ptr) == true:
+        return 1
+    when open > 0 && hub_str_eq(name, "read" as Ptr) == true:
+        return 1
+    return 0
+
+# 计划节点强制（D-31 的另一半）：下一个可做节点是 produce 时，只放行
+# write/edit（落盘）与 plan（重报）。继续检索/读取会先把预算烧完。
+# 只读目标不受影响；没有计划时也不管（扁平档的合法轨迹）。
+fn orch_plan_blocks(cfg: Ptr, name: Ptr) -> I32:
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    when v.goal == GOAL_READ || v.ctx == 0:
+        return 0
+    let p: Ptr = tool_ctx_plan(v.ctx)
+    when p == 0 as Ptr:
+        return 0
+    let nx: Ptr = tree_next_ready(p)
+    when nx == 0 as Ptr:
+        return 0
+    when (*(nx as *TaskNode)).kind != TREE_KIND_PRODUCE:
+        return 0
+    when hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true || hub_str_eq(name, "plan" as Ptr) == true:
+        return 0
+    return 1
 
 # 失败落证据时带的那句话：工具正文的前 120 字节（`orch_head` 截的）。
 # 上限 120 而不是 TREE_ERRTEXT_MAX=512 —— 这条 err 会被 `tree_render` 整条排进提示词，

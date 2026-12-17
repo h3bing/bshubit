@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ================================================================
-# 第 39 道门：跨进程系统剪贴板（X11 CLIPBOARD，2026-12-08 加）
+# 门 `gui_x11_clip_gate.sh`：跨进程系统剪贴板（X11 CLIPBOARD，2026-12-08 加）
 #
 # 被测的是 bscc_runtime.h 剪贴板一节的 X11 侧：独立 X 连接 + 隐藏窗口，
 # 持有者服务 SelectionRequest，请求者同步等 SelectionNotify。

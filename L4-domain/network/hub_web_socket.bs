@@ -125,10 +125,26 @@ fn hub_ws_send_frame(ws: Ptr, opcode: U8, data: Ptr, n: I32) -> Bool:
         ptr_write_u8(ptr_add(frame, fi), (WS_MASK | n) as U8)
         fi = fi + 1
     else:
-        ptr_write_u8(ptr_add(frame, fi), (WS_MASK | 126) as U8)
-        fi = fi + 1
-        ptr_write_u16(ptr_add(frame, fi), n as U16)
-        fi = fi + 2
+        when n < 65536:
+            ptr_write_u8(ptr_add(frame, fi), (WS_MASK | 126) as U8)
+            fi = fi + 1
+            # ★长度字段是**网络序（大端）**：ptr_write_u16 写的是主机序，
+            #   200 会变成 0xC800（实测服务端读成 51200）。hub_htons 是字节交换，两个方向同用。
+            ptr_write_u16(ptr_add(frame, fi), hub_htons(n as U16))
+            fi = fi + 2
+        else:
+            ptr_write_u8(ptr_add(frame, fi), (WS_MASK | 127) as U8)
+            fi = fi + 1
+            # I32 非负 ⇒ 高 32 位恒 0，低 32 位按大端逐字节写
+            ptr_write_u8(ptr_add(frame, fi), 0 as U8)
+            ptr_write_u8(ptr_add(frame, fi + 1), 0 as U8)
+            ptr_write_u8(ptr_add(frame, fi + 2), 0 as U8)
+            ptr_write_u8(ptr_add(frame, fi + 3), 0 as U8)
+            ptr_write_u8(ptr_add(frame, fi + 4), (n >> 24) as U8)
+            ptr_write_u8(ptr_add(frame, fi + 5), (n >> 16) as U8)
+            ptr_write_u8(ptr_add(frame, fi + 6), (n >> 8) as U8)
+            ptr_write_u8(ptr_add(frame, fi + 7), n as U8)
+            fi = fi + 8
     # 掩码密钥
     let mk: U32 = *(ptr_add(ws, 56) as *U32)
     ptr_write_u32(ptr_add(frame, fi), mk)
@@ -145,7 +161,8 @@ fn hub_ws_send_frame(ws: Ptr, opcode: U8, data: Ptr, n: I32) -> Bool:
     fi = fi + n
     let sent: I32 = hub_send(fd, frame, fi as U64, 0)
     ptr_free(frame)
-    return sent > 0
+    # 整帧必须写完：部分写 = 帧边界错位，不能读成成功
+    return sent == fi
 # 发送文本帧
 fn hub_ws_send_text(ws: Ptr, msg: Ptr) -> Bool:
     return hub_ws_send_frame(ws, WS_TEXT, msg, hub_strlen(msg))
@@ -162,57 +179,91 @@ fn hub_ws_send_pong(ws: Ptr, data: Ptr) -> Bool:
 # 五、帧接收
 # ----------------------------------------------------------------
 # 读取并解析一个帧，返回帧类型；载荷写入 out 缓冲区（调用方提供）
+# 读一帧：返回**载荷长度**（>=0），失败 -1。载荷写进 out（最多 out_cap 字节；
+# 超出部分被截断，但整帧仍读空以保住流边界）。opcode 不回给调用方。
 fn hub_ws_recv(ws: Ptr, out: Ptr, out_cap: I32) -> I32:
     when ws == 0:
         return -1
     let fd: I32 = *(ptr_add(ws, 32) as *I32)
     when fd < 0:
         return -1
-    # 读取帧头 2 字节
+    # 读帧头 2 字节（net_recv_all：TCP 可能分段，一次 hub_recv 读不满）
     let hdr: Ptr = ptr_calloc(8, 1)
-    let hn: I32 = hub_recv(fd, hdr, 2 as U64, 0)
-    when hn < 2:
+    when net_recv_all(fd, hdr, 2) != 2:
         ptr_free(hdr)
         return -1
     let b0: U8 = ptr_read_u8(hdr)
     let b1: U8 = ptr_read_u8(ptr_add(hdr, 1))
-    let fin: U8 = (b0 >> 7) as U8
-    let opcode: U8 = (b0 & 15) as U8
     let masked: U8 = (b1 >> 7) as U8
     let len: I32 = (b1 & 127) as I32
     when len == 126:
         let eb: Ptr = ptr_calloc(2, 1)
-        hub_recv(fd, eb, 2 as U64, 0)
-        len = (ptr_read_u16(eb)) as I32
+        when net_recv_all(fd, eb, 2) != 2:
+            ptr_free(eb)
+            ptr_free(hdr)
+            return -1
+        len = hub_htons(ptr_read_u16(eb)) as I32
         ptr_free(eb)
     else:
         when len == 127:
             let eb8: Ptr = ptr_calloc(8, 1)
-            hub_recv(fd, eb8, 8 as U64, 0)
-            len = (ptr_read_u64(eb8)) as I32
+            when net_recv_all(fd, eb8, 8) != 8:
+                ptr_free(eb8)
+                ptr_free(hdr)
+                return -1
+            # ★大端：高 32 位非 0 = 超过 I32 能表示的长度，明拒（不截断）
+            let h0: I32 = ptr_read_u8(eb8) as I32
+            let h1: I32 = ptr_read_u8(ptr_add(eb8, 1)) as I32
+            let h2: I32 = ptr_read_u8(ptr_add(eb8, 2)) as I32
+            let h3: I32 = ptr_read_u8(ptr_add(eb8, 3)) as I32
+            when h0 != 0 || h1 != 0 || h2 != 0 || h3 != 0:
+                ptr_free(eb8)
+                ptr_free(hdr)
+                return -1
+            len = ((ptr_read_u8(ptr_add(eb8, 4)) as I32) << 24) | ((ptr_read_u8(ptr_add(eb8, 5)) as I32) << 16) | ((ptr_read_u8(ptr_add(eb8, 6)) as I32) << 8) | (ptr_read_u8(ptr_add(eb8, 7)) as I32)
             ptr_free(eb8)
+    when len < 0:
+        ptr_free(hdr)
+        return -1
     # 读取掩码
     let mask_buf: Ptr = ptr_calloc(4, 1)
     when masked != 0:
-        hub_recv(fd, mask_buf, 4 as U64, 0)
-    # 读取载荷
+        when net_recv_all(fd, mask_buf, 4) != 4:
+            ptr_free(mask_buf)
+            ptr_free(hdr)
+            return -1
+    # 读取载荷：**整帧读满**（即使调用方缓冲更小），否则下一条帧的边界就错位
     let payload: Ptr = ptr_calloc((len + 1) as U64, 1)
-    let got: I32 = hub_recv(fd, payload, len as U64, 0)
-    when got > 0 && masked != 0:
+    when payload == 0:
+        ptr_free(mask_buf)
+        ptr_free(hdr)
+        return -1
+    when len > 0:
+        when net_recv_all(fd, payload, len) != len:
+            ptr_free(payload)
+            ptr_free(mask_buf)
+            ptr_free(hdr)
+            return -1
+    when masked != 0:
         let i: I32 = 0
         loop:
-            when i >= got:
+            when i >= len:
                 break
             let mk: U8 = ptr_read_u8(ptr_add(mask_buf, i % 4))
             let ob: U8 = ptr_read_u8(ptr_add(payload, i))
             ptr_write_u8(ptr_add(payload, i), ob ^ mk)
             i = i + 1
-    when out != 0 && got > 0:
-        ptr_memcpy(out, payload, got as U64)
-    ptr_free(hdr)
-    ptr_free(mask_buf)
+    when out != 0 && out_cap > 0 && len > 0:
+        let cp: I32 = len
+        when cp > out_cap:
+            cp = out_cap
+        ptr_memcpy(out, payload, cp as U64)
     ptr_free(payload)
-    return (opcode as I32)
+    ptr_free(mask_buf)
+    ptr_free(hdr)
+    # 返回**载荷长度**（不是 opcode）：调用方要判「收到多少、有没有被 out_cap 截断」。
+    # opcode 目前不回给调用方；需要时另加出参，不拿返回值的语义凑。
+    return len
 # ----------------------------------------------------------------
 # 六、关闭
 # ----------------------------------------------------------------

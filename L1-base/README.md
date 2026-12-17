@@ -28,7 +28,7 @@ L1 是 ByteStream 项目的最底层，负责提供所有上层模块共用的�
 | HubInflate | `hub_deflate.bs` | 28 | DEFLATE **全集解压**：stored / 固定 Huffman / 动态 Huffman 三档全收（`hub_inflate`）+ zlib 容器入口（`hub_zlib_inflate`）+ `hub_adler32` + `hub_inflate_consumed`；其余多为内部件 |
 | HubDeflateEnc | `hub_deflate_enc.bs` | 38 | DEFLATE **编码侧**：LZ77 贪心匹配（窗口 32768 / 链长 32）+ **同一输入把 fixed / dynamic / stored 三档各真发一遍取最小**（`hub_deflate_best`，单档 `hub_deflate_fixed` / `hub_deflate_dynamic` / `hub_deflate_stored` 也对外）+ zlib 容器 `hub_zlib_encode` 与其容量上界 `hub_zlib_enc_cap` |
 
-**总计：14 个模块，226 个函数，4519 行代码**
+**总计：14 个模块，226 个函数，4544 行代码**（2026-12-14 实测 `wc -l L1-base/*.bs`）
 
 ★上表后五行（`hub_cell` / `hub_crc32` / `hub_lz4` / `hub_deflate` / `hub_deflate_enc`）是 2026-10-31 补登记：
 本 README 的模块清单曾长期停在 9 只（总计写作「9 个模块，139 个函数，1886 行」），而函数数恰好一直对得上

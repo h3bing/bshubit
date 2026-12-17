@@ -1,0 +1,344 @@
+# ================================================================
+# @title: HubTimeline — 动效视频脚本（JSON → 结构校验）
+# @layer: L4-domain/media
+# @category: media
+# @description: 给大模型读写的动效脚本格式：画布 + 素材（text/image/table/model）+ 每图层关键帧轨道。本模块只做结构校验与帧数计算；渲染与编码在后续模块
+# @related: core.bs, L2-structure/hub_ir.bs, hub_video.bs
+# @ai_keywords: hub, timeline, 动效, 视频, 关键帧, 脚本, 校验
+# @usage: m = json_decode(script, n); rc = timeline_check(m); 失败时 timeline_last_msg() 带字段路径
+# @complexity: medium
+# ================================================================
+#
+# 脚本形状（JSON，进统一 IR 后校验）：
+# {
+#   "canvas": {"w":I,"h":I,"fps":I,"duration_ms":I,"bg":"#RRGGBB" 可选},
+#   "assets": [{"id":"...","kind":"text|image|table|model","text"?: "...","src"?: "..."}],
+#   "tracks": [{"asset":"id","keys":[{"t":I,"x"?:I,"y"?:I,"w"?:I,"h"?:I,
+#                                    "opacity"?:I,"rot"?:I,"scale"?:I}, ...]}]
+# }
+# 为什么是 JSON：模型最擅长、可编辑、可 diff，而且 doc_pipe 本来就把 JSON 收进同一枚 IR。
+# 关键帧只写变化的属性；未写的属性沿用上一帧（hold）或线性插值（由渲染器定）。
+# 本模块不判断「素材文件在不在」：那是渲染器的职责（它才有工作区）。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+
+const TL_OK          = 0
+const TL_ERR_ARG     = -151   # 模型为空 / 不是 IR 信封 / 根不是 MAP
+const TL_ERR_CANVAS  = -152   # canvas 缺失或字段越界
+const TL_ERR_ASSET   = -153   # assets 形状坏 / id 重复 / kind 未知 / 缺 text|src
+const TL_ERR_TRACK   = -154   # tracks 形状坏 / 指向不存在的素材
+const TL_ERR_KEY     = -155   # 关键帧时间乱序或越界 / 属性值非法
+
+const TL_W_MIN = 16
+const TL_W_MAX = 4096
+const TL_H_MIN = 16
+const TL_H_MAX = 4096
+const TL_FPS_MIN = 1
+const TL_FPS_MAX = 120
+const TL_DUR_MAX = 3600000     # 1 小时
+const TL_ASSET_MAX = 64
+const TL_TRACK_MAX = 64
+const TL_KEYS_MAX = 256
+
+# 最近一次失败的消息（arena 串，调用方要在下一次 reset 前用掉）
+let TL_LAST: Ptr = 0 as Ptr
+
+fn timeline_last_msg() -> Ptr:
+    return TL_LAST
+
+fn tl_fail(code: I32, msg: Ptr) -> I32:
+    TL_LAST = hub_format("timeline: %s" as Ptr, msg) as Ptr
+    return code
+
+fn tl_int(a: Ptr, m: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = ir_map_find(a, m, key)
+    when h == 0 as U64:
+        return dflt
+    when ir_kind(a, h) != IR_KIND_INT:
+        return dflt
+    return ir_int_of(a, h) as I32
+
+fn tl_text(a: Ptr, m: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, m, key)
+    when h == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+fn tl_kind_in(a: Ptr, k: Ptr) -> I32:
+    when hub_str_eq(k, "text" as Ptr) == true:
+        return 1
+    when hub_str_eq(k, "image" as Ptr) == true:
+        return 1
+    when hub_str_eq(k, "table" as Ptr) == true:
+        return 1
+    when hub_str_eq(k, "model" as Ptr) == true:
+        return 1
+    return 0
+
+# 在已收下的前 n 个素材里找 id（O(n²)，n ≤ 64）
+fn tl_asset_seen(a: Ptr, seq: U64, n: I32, id: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 0
+        let m: U64 = ir_child_at(a, seq, i)
+        let mid: Ptr = tl_text(a, m, "id" as Ptr)
+        when mid != 0 as Ptr && hub_str_eq(mid, id) == true:
+            return 1
+        i = i + 1
+    return 0
+
+fn tl_asset_exists(a: Ptr, seq: U64, cnt: I32, id: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return 0
+        let m: U64 = ir_child_at(a, seq, i)
+        let mid: Ptr = tl_text(a, m, "id" as Ptr)
+        when mid != 0 as Ptr && hub_str_eq(mid, id) == true:
+            return 1
+        i = i + 1
+    return 0
+
+fn tl_check_canvas(a: Ptr, root: U64) -> I32:
+    let cv: U64 = ir_map_find(a, root, "canvas" as Ptr)
+    when cv == 0 as U64 || ir_kind(a, cv) != IR_KIND_MAP:
+        return tl_fail(TL_ERR_CANVAS, "缺少 canvas 对象" as Ptr)
+    let w: I32 = tl_int(a, cv, "w" as Ptr, 0)
+    when w < TL_W_MIN || w > TL_W_MAX:
+        return tl_fail(TL_ERR_CANVAS, hub_format("canvas.w=%d 越界（%d..%d）" as Ptr, w, TL_W_MIN, TL_W_MAX) as Ptr)
+    let h: I32 = tl_int(a, cv, "h" as Ptr, 0)
+    when h < TL_H_MIN || h > TL_H_MAX:
+        return tl_fail(TL_ERR_CANVAS, hub_format("canvas.h=%d 越界（%d..%d）" as Ptr, h, TL_H_MIN, TL_H_MAX) as Ptr)
+    let fps: I32 = tl_int(a, cv, "fps" as Ptr, 0)
+    when fps < TL_FPS_MIN || fps > TL_FPS_MAX:
+        return tl_fail(TL_ERR_CANVAS, hub_format("canvas.fps=%d 越界（%d..%d）" as Ptr, fps, TL_FPS_MIN, TL_FPS_MAX) as Ptr)
+    let du: I32 = tl_int(a, cv, "duration_ms" as Ptr, 0)
+    when du <= 0 || du > TL_DUR_MAX:
+        return tl_fail(TL_ERR_CANVAS, hub_format("canvas.duration_ms=%d 越界（1..%d）" as Ptr, du, TL_DUR_MAX) as Ptr)
+    return TL_OK
+
+fn tl_check_assets(a: Ptr, root: U64) -> I32:
+    let seq: U64 = ir_map_find(a, root, "assets" as Ptr)
+    when seq == 0 as U64 || ir_kind(a, seq) != IR_KIND_SEQ:
+        return tl_fail(TL_ERR_ASSET, "缺少 assets 数组" as Ptr)
+    let cnt: I32 = ir_child_count(a, seq) as I32
+    when cnt > TL_ASSET_MAX:
+        return tl_fail(TL_ERR_ASSET, hub_format("assets 超过上限 %d" as Ptr, TL_ASSET_MAX) as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return TL_OK
+        let m: U64 = ir_child_at(a, seq, i)
+        when ir_kind(a, m) != IR_KIND_MAP:
+            return tl_fail(TL_ERR_ASSET, hub_format("assets[%d] 不是对象" as Ptr, i) as Ptr)
+        let id: Ptr = tl_text(a, m, "id" as Ptr)
+        when id == 0 as Ptr || hub_strlen(id) == 0:
+            return tl_fail(TL_ERR_ASSET, hub_format("assets[%d] 缺 id" as Ptr, i) as Ptr)
+        when tl_asset_seen(a, seq, i, id) == 1:
+            return tl_fail(TL_ERR_ASSET, hub_format("assets[%d].id=%s 重复" as Ptr, i, id) as Ptr)
+        let kd: Ptr = tl_text(a, m, "kind" as Ptr)
+        when kd == 0 as Ptr || tl_kind_in(a, kd) == 0:
+            return tl_fail(TL_ERR_ASSET, hub_format("assets[%d].kind 不认识（text|image|table|model）" as Ptr, i) as Ptr)
+        when hub_str_eq(kd, "text" as Ptr) == true:
+            let tx: Ptr = tl_text(a, m, "text" as Ptr)
+            when tx == 0 as Ptr:
+                return tl_fail(TL_ERR_ASSET, hub_format("assets[%d] kind=text 缺 text" as Ptr, i) as Ptr)
+        else:
+            let sr: Ptr = tl_text(a, m, "src" as Ptr)
+            when sr == 0 as Ptr || hub_strlen(sr) == 0:
+                return tl_fail(TL_ERR_ASSET, hub_format("assets[%d] kind=%s 缺 src" as Ptr, i, kd) as Ptr)
+        i = i + 1
+    return TL_OK
+
+fn tl_check_keys(a: Ptr, km: U64, du: I32, ti: I32) -> I32:
+    let ks: U64 = ir_map_find(a, km, "keys" as Ptr)
+    when ks == 0 as U64 || ir_kind(a, ks) != IR_KIND_SEQ:
+        return tl_fail(TL_ERR_KEY, hub_format("tracks[%d].keys 不是数组" as Ptr, ti) as Ptr)
+    let kn: I32 = ir_child_count(a, ks) as I32
+    when kn <= 0 || kn > TL_KEYS_MAX:
+        return tl_fail(TL_ERR_KEY, hub_format("tracks[%d].keys 条数 %d 非法（1..%d）" as Ptr, ti, kn, TL_KEYS_MAX) as Ptr)
+    let last: I32 = -1
+    let j: I32 = 0
+    loop:
+        when j >= kn:
+            return TL_OK
+        let kk: U64 = ir_child_at(a, ks, j)
+        when ir_kind(a, kk) != IR_KIND_MAP:
+            return tl_fail(TL_ERR_KEY, hub_format("tracks[%d].keys[%d] 不是对象" as Ptr, ti, j) as Ptr)
+        let tt: I32 = tl_int(a, kk, "t" as Ptr, -1)
+        when tt < 0 || tt > du:
+            return tl_fail(TL_ERR_KEY, hub_format("tracks[%d].keys[%d].t=%d 越界（0..%d）" as Ptr, ti, j, tt, du) as Ptr)
+        when tt < last:
+            return tl_fail(TL_ERR_KEY, hub_format("tracks[%d].keys[%d].t=%d 早于上一帧 %d（必须升序）" as Ptr, ti, j, tt, last) as Ptr)
+        let op: I32 = tl_int(a, kk, "opacity" as Ptr, 255)
+        when op < 0 || op > 255:
+            return tl_fail(TL_ERR_KEY, hub_format("tracks[%d].keys[%d].opacity=%d 越界（0..255）" as Ptr, ti, j, op) as Ptr)
+        last = tt
+        j = j + 1
+    return TL_OK
+
+fn tl_check_tracks(a: Ptr, root: U64, aseq: U64, acnt: I32, du: I32) -> I32:
+    let seq: U64 = ir_map_find(a, root, "tracks" as Ptr)
+    when seq == 0 as U64:
+        return TL_OK                              # 没有轨道 = 静态画布，合法
+    when ir_kind(a, seq) != IR_KIND_SEQ:
+        return tl_fail(TL_ERR_TRACK, "tracks 不是数组" as Ptr)
+    let cnt: I32 = ir_child_count(a, seq) as I32
+    when cnt > TL_TRACK_MAX:
+        return tl_fail(TL_ERR_TRACK, hub_format("tracks 超过上限 %d" as Ptr, TL_TRACK_MAX) as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return TL_OK
+        let m: U64 = ir_child_at(a, seq, i)
+        when ir_kind(a, m) != IR_KIND_MAP:
+            return tl_fail(TL_ERR_TRACK, hub_format("tracks[%d] 不是对象" as Ptr, i) as Ptr)
+        let aid: Ptr = tl_text(a, m, "asset" as Ptr)
+        when aid == 0 as Ptr:
+            return tl_fail(TL_ERR_TRACK, hub_format("tracks[%d] 缺 asset" as Ptr, i) as Ptr)
+        when tl_asset_exists(a, aseq, acnt, aid) == 0:
+            return tl_fail(TL_ERR_TRACK, hub_format("tracks[%d].asset=%s 不在 assets 里" as Ptr, i, aid) as Ptr)
+        let krc: I32 = tl_check_keys(a, m, du, i)
+        when krc != TL_OK:
+            return krc
+        i = i + 1
+    return TL_OK
+
+# 入口：model 是 HubIrModel 信封。回 TL_OK 或首个错误码；消息见 timeline_last_msg()。
+fn timeline_check(model: Ptr) -> I32:
+    TL_LAST = 0 as Ptr
+    when model == 0 as Ptr:
+        return tl_fail(TL_ERR_ARG, "模型为空" as Ptr)
+    when *(model as *U16) != HUB_IR_MODEL:
+        return tl_fail(TL_ERR_ARG, "不是 HubIrModel 信封" as Ptr)
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when a == 0 as Ptr || root == 0 as U64:
+        return tl_fail(TL_ERR_ARG, "空 arena 或根" as Ptr)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return tl_fail(TL_ERR_ARG, "根必须是对象" as Ptr)
+    let crc: I32 = tl_check_canvas(a, root)
+    when crc != TL_OK:
+        return crc
+    let arc: I32 = tl_check_assets(a, root)
+    when arc != TL_OK:
+        return arc
+    let du: I32 = tl_int(a, ir_map_find(a, root, "canvas" as Ptr), "duration_ms" as Ptr, 0)
+    let aseq: U64 = ir_map_find(a, root, "assets" as Ptr)
+    let acnt: I32 = ir_child_count(a, aseq) as I32
+    return tl_check_tracks(a, root, aseq, acnt, du)
+
+# 总帧数（向下取整，至少 1）
+fn timeline_frames(model: Ptr) -> I32:
+    when model == 0 as Ptr || *(model as *U16) != HUB_IR_MODEL:
+        return 0
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when a == 0 as Ptr || root == 0 as U64:
+        return 0
+    let cv: U64 = ir_map_find(a, root, "canvas" as Ptr)
+    when cv == 0 as U64:
+        return 0
+    let fps: I32 = tl_int(a, cv, "fps" as Ptr, 0)
+    let du: I32 = tl_int(a, cv, "duration_ms" as Ptr, 0)
+    when fps <= 0 || du <= 0:
+        return 0
+    let f: I32 = du * fps / 1000
+    when f < 1:
+        f = 1
+    return f
+
+# ----------------------------------------------------------------
+# 十、属性采样（渲染器的数学核心）
+# ----------------------------------------------------------------
+# 语义：每个属性独立；
+#   前后都有该属性的关键帧 → 线性插值
+#   只有前 → 保持前值；只有后 → 取后值（属性从那一帧才开始存在，之前钳到首值）
+#   都没有 → 默认值（opacity/scale 有非零默认，其余 0）
+fn tl_default_of(prop: Ptr) -> I32:
+    when hub_str_eq(prop, "opacity" as Ptr) == true:
+        return 255
+    when hub_str_eq(prop, "scale" as Ptr) == true:
+        return 100
+    return 0
+
+fn timeline_track_count(model: Ptr) -> I32:
+    when model == 0 as Ptr || *(model as *U16) != HUB_IR_MODEL:
+        return 0
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when a == 0 as Ptr || root == 0 as U64:
+        return 0
+    let sq: U64 = ir_map_find(a, root, "tracks" as Ptr)
+    when sq == 0 as U64 || ir_kind(a, sq) != IR_KIND_SEQ:
+        return 0
+    return ir_child_count(a, sq) as I32
+
+# 第 i 条轨道指向的素材 id（只读，归模型所有）
+fn timeline_track_asset(model: Ptr, i: I32) -> Ptr:
+    when model == 0 as Ptr || *(model as *U16) != HUB_IR_MODEL:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    let sq: U64 = ir_map_find(a, root, "tracks" as Ptr)
+    when sq == 0 as U64 || ir_kind(a, sq) != IR_KIND_SEQ:
+        return 0 as Ptr
+    when i < 0 || i >= ir_child_count(a, sq) as I32:
+        return 0 as Ptr
+    return tl_text(a, ir_child_at(a, sq, i), "asset" as Ptr)
+
+# 第 i 条轨道在 t 毫秒时属性 prop 的取值
+fn timeline_prop_at(model: Ptr, i: I32, prop: Ptr, t: I32) -> I32:
+    when model == 0 as Ptr || *(model as *U16) != HUB_IR_MODEL:
+        return 0
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when a == 0 as Ptr || root == 0 as U64:
+        return 0
+    let sq: U64 = ir_map_find(a, root, "tracks" as Ptr)
+    when sq == 0 as U64 || ir_kind(a, sq) != IR_KIND_SEQ:
+        return tl_default_of(prop)
+    when i < 0 || i >= ir_child_count(a, sq) as I32:
+        return tl_default_of(prop)
+    let km: U64 = ir_child_at(a, sq, i)
+    let ks: U64 = ir_map_find(a, km, "keys" as Ptr)
+    when ks == 0 as U64 || ir_kind(a, ks) != IR_KIND_SEQ:
+        return tl_default_of(prop)
+    let kn: I32 = ir_child_count(a, ks) as I32
+    let pv: I32 = 0
+    let pt: I32 = 0
+    let hp: I32 = 0
+    let nv: I32 = 0
+    let nt: I32 = 0
+    let hn: I32 = 0
+    let j: I32 = 0
+    loop:
+        when j >= kn:
+            break
+        let kk: U64 = ir_child_at(a, ks, j)
+        let vh: U64 = ir_map_find(a, kk, prop)
+        when vh != 0 as U64 && ir_kind(a, vh) == IR_KIND_INT:
+            let kt: I32 = tl_int(a, kk, "t" as Ptr, 0)
+            let kv: I32 = ir_int_of(a, vh) as I32
+            when kt <= t:
+                pv = kv
+                pt = kt
+                hp = 1
+            else:
+                when hn == 0:
+                    nv = kv
+                    nt = kt
+                    hn = 1
+        j = j + 1
+    when hp == 1 && hn == 1 && nt > pt:
+        return pv + (nv - pv) * (t - pt) / (nt - pt)
+    when hp == 1:
+        return pv
+    when hn == 1:
+        return nv
+    return tl_default_of(prop)

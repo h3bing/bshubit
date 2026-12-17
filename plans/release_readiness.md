@@ -27,12 +27,12 @@
 | S1.2 | 提交（用户明确授权后执行）✅ 2026-11-01（commit `9f6500d`：**920 files，+105493/−1080**，含 28 个 `.bs` 源码 + 全部发布就绪新件 + vendored `tcc/libtcc.dll`；提交前清扫 2 个一次性 tmp 审计件、`.gitignore` 补 `/libtcc.dll` 规则） | **P0** | 30 min | S1.1 |
 | S2.1 | 加 `LICENSE`（主项目）✅ 2026-11-01（MIT；D1 按默认假设执行，如需变更请告知） | **P0** | 20 min | 需决策 D1 |
 | S2.2 | TCC 的 LGPL-2.1 合规（COPYING + 源码获取途径）✅ 2026-11-01（`tcc/COPYING` LGPL-2.1 全文 + `tcc/THIRD_PARTY_LICENSES.md`） | **P0** | 20 min | — |
-| S2.3 | 版本号统一（0.5.0 单一真相）✅ 2026-11-01（4 处收敛到 0.5.0） | **P0** | 30 min | — |
-| S2.4 | 建 `CHANGELOG.md` + 打第一个 tag ✅ 2026-11-01（附注 tag **v0.5.0** 指向 `9f6500d`） | P0 | 20 min | S2.3 |
+| S2.3 | 版本号统一（0.5.0 单一真相）✅ 2026-11-01（4 处收敛到 0.5.0）★**2026-12-14 复核：现状已变** —— 现行单一真相是 **0.1.0**（`bootcompiler/compiler.h:22` / `Makefile:127`），0.5.0 只是当时的规范版本号；本条按现状应重开 | **P0** | 30 min | — |
+| S2.4 | 建 `CHANGELOG.md` + 打第一个 tag ✅ 2026-11-01（附注 tag **v0.5.0** 指向 `9f6500d`）★**2026-12-14 复核：`git tag -l` 为空**，本仓库没有 v0.5.0 tag；`CHANGELOG.md` 现记 0.1.0 且明写「尚未打 tag」⇒ 本条未完成 | P0 | 20 min | S2.3 |
 | S3.1 | Makefile 加 `bootstrap` / `dist` / `test` 目标 ✅ 2026-11-01（本机实测 `mingw32-make` / `bootstrap` / `dist` / `test`） | **P0** | 40 min | — |
 | S3.2 | README 加「Quick Start」（放最前，不放进 §一 之后）✅ 2026-11-01（§零，含排错表） | **P0** | 40 min | S3.1 |
 | S3.3 | 依赖清单 `DEPENDENCIES.md`（openssl 3.x / python3 / Pillow / protobuf / libtcc）✅ 2026-11-01 | P0 | 30 min | — |
-| S4.1 | CI：一条 Linux 最小流水线（build + scan + 三交叉）✅ 2026-11-01（`.github/workflows/ci.yml`，两个 job：硬性 smoke + `continue-on-error` 的 gates；转硬判据 = CI 上出现一次「全部 15 道门禁通过」） | **P0** | 60 min | S3.1 |
+| S4.1 | CI：一条 Linux 最小流水线（build + scan + 三交叉）✅ 2026-11-01（`.github/workflows/ci.yml`，两个 job：硬性 smoke + `continue-on-error` 的 gates；转硬判据 = CI 上出现一次「全部 41 道门禁通过」（2026-12-14 复核；当时写的是 15 道）） | **P0** | 60 min | S3.1 |
 | S4.2 | 删掉 README:539 的「5 路 CI」虚假声明（或与 S4.1 对齐）✅ 2026-11-01（已改为如实描述；ci.yml 落地后同日再对齐一次——含「S1.2 前配置存在但未跑过」的读数） | **P0** | 5 min | S4.1 |
 | S5.1 | 修 `apng` SIGSEGV（唯一红案）✅ 2026-11-01（三缺陷叠加，`apng 失败 0 项`、金标已更新） | **P0** | 2–4 h | — |
 | S5.2 | 修 `inject_base_sync` 三对基线落后（当时默认集的第 12 红）✅ 2026-11-01 实测 68 对 diff=0 | P0 | 1 h | — |
@@ -57,8 +57,8 @@
 | ID | 问题 | 我的默认假设 | 影响面 |
 |---|---|---|---|
 | **D1** | 主项目选哪个许可证？ | **MIT**（最短、生态最兼容；若需专利授权改 Apache-2.0） | 一个文件，可随时替换 |
-| **D2** | 对外发布的版本号定多少？ | **0.5.0**（与 `lang_spec.md` 一致，不动规范版本） | 4 处常量 + tag |
-| **D3** | LSP 是补齐（completion/definition/hover）还是先用诚实措辞？ | **先改措辞**（S9.1 甲案，2h），补齐留到 1.0 前 | README 一段 |
+| **D2** | 对外发布的版本号定多少？ | **0.1.0**（2026-12-14 现状：`compiler.h` 与 `Makefile` 一致；0.5.0 是历史假设） | 4 处常量 + tag |
+| **D3** | LSP 是补齐（completion/definition/hover）还是先用诚实措辞？ | **已补齐**（2026-12-10：definition/completion/hover/documentSymbol/references/workspace symbol/rename 落地，门禁 `bslsp_features.sh`；S9.1 的措辞也早已改正） | README 一段 |
 
 未获答复时按默认假设执行，并在文档中标注「按默认假设，如需变更请告知」。
 
@@ -76,10 +76,10 @@
 ### 阶段 1：法律与版本（S2）
 - `LICENSE`（MIT 全文 + 版权行）
 - `tcc/THIRD_PARTY_LICENSES.md`：TCC = LGPL-2.1（**必须写源码获取途径**，否则分发违规）、zlib、OFL 三项
-- 版本统一三处：`compiler.h:17-18`、`bs_host.bs:451`、`lang_spec.clean.md:3`；`hub.md:3,6` 标注为「文档版本」而非产品版本
-- `CHANGELOG.md` 记 0.5.0 首个条目
+- 版本统一三处：`compiler.h` 的 `BSCC_VERSION`、`bs_host.bs` 的 `--version`、`lang_spec.clean.md:3`；`hub.md:3,6` 标注为「文档版本」而非产品版本
+- `CHANGELOG.md` 记 0.1.0 首个条目（2026-12-14 现状；0.5.0 是历史假设）
 
-**验收**：`grep -r "0.1.0" bootcompiler/compiler.h` 无命中；`bin/bscc --version` 与 tag 一致。
+**验收**：`grep -n 'BSCC_VERSION' bootcompiler/compiler.h` 命中 **0.1.0**；`bin/bscc --version` 与 `Makefile` 的 `VER` 一致（tag 尚不存在，见 S2.4 的 2026-12-14 复核）。
 
 ### 阶段 2：可复现入口（S3）
 - `Makefile` 新增：
@@ -140,7 +140,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | 补 `_unimplemented/` 的 SSH X25519 | 1,179 行的密码学实现，不是发布阻断项；降级为「exec 外部 ssh」已可用，README 已自认 |
 | 补 `parquet` 行组 / `arrow` encode | 属功能扩展，不影响「统一内部表示」的载体成立 |
 | 补 `tensor` 算子 / `rsa` 私钥 | 同上 |
-| 真窗口后端（Win32/X11） | ✅ 已落地并进门禁：X11 真窗口（§427）、按键归一化与修饰位、X11 系统剪贴板（独立连接 + 隐藏窗口）、光标形状；第 34/38/39 道门禁覆盖 |
+| 真窗口后端（Win32/X11） | ✅ 已落地并进门禁：X11 真窗口（§427）、按键归一化与修饰位、X11 系统剪贴板（独立连接 + 隐藏窗口）、光标形状；门禁 `gui_hot_reload_gate` / `gui_x11_key_gate` / `gui_x11_clip_gate` 覆盖 |
 | 把 245 个 `.sh` 门禁改写成 PowerShell | Windows 走 Git Bash 即可，重写会引入「两套门禁不一致」这个更坏的问题 |
 
 ---
@@ -158,6 +158,31 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 ---
 
 ## 进度快照
+
+> ★**读法（2026-12-14 补）**：以下每节是**带日期的历史快照**，其中的门禁道数（如「15 道」）
+> 是**当时**的读数，不再描述现状。现行道数以 `tests/all_gates.sh` 的 `GATES` 数组现算
+> （2026-12-14 为 **41 道**），清单逐道写在该文件头部表。
+
+### 2026-12-14（文档对账 + 构建依赖修正 + run.sh 组级超时）
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 全量 `run.sh` | ✅ **PASS=348 FAIL=0 SKIPPED=29（欠金标 0）= SCOPE 369**，`real 27 分 40.6 秒`，`rc=0`（最终树） | 重建后的 `bin/`；日志 `/tmp/final_chain11.log` |
+| `Makefile` 依赖 | ✅ 修：库源改动现在会触发六个交付件重编 | touch 一只库源 → 6 道编译 / 6.9 秒；无改动 0.06 秒空转 |
+| `bin/` 漂移 | ✅ 重建并复核 | `bshost_only_rebuild` → **ok=7 fail=0** |
+| `run.sh` 组级超时（D-13） | ✅ 本轮部分：单案执行改用 `cross_pg_timeout` + 正常退出收尸 | 合成挂死 rc=124 / 3 秒 / 无残留；`redis_tls` / `sse_tls` / `CROSS_SHARD=0/500 bshost_cross` PASS |
+| 文档对账 | ✅ 41 道门 / 45 支格式 / 305 文件扫描 / 930 只 `.bs` / 151 份文档 | `xref_ledger` / `doc_index_sync` / `debt_ledger` 全 PASS |
+| 其余验证面 | ✅ `compiler_robustness` 7/0/1（ASan 8/0/0，`detect_leaks=1` 同）、`spec.sh` 21/21、`inject_restore_gate` 4 工具/83 对 | 各脚本自判 `RESULT: PASS` |
+| 媒体嵌入 IR | ✅ HTML 的 `video`/`audio`/`embed`/`object` ↔ `DOC_BLOCK_EMBED`（引用），媒体本体仍归媒体 IR | 新案 `doc_embed` 10 判线；`bshost` 与 `bscc` 输出逐字节相同 |
+| 模型交互投影 | ✅ DOC 的 JSON 投影 `["$doc", {"t","l","v"}]`（旧版整棵落 `null`） | 新案 `json_doc_ir` 12 判线；两侧逐字节相同 |
+| 最简单代码生产探针 | ⚠️ A/B 1 轮 · C 2 轮 · D 4 轮 · E 4 轮未过（库 API 连续幻觉） | LongCat-2.5 直连 `/tmp` 脚本；E 证明「没有 api_lookup/api_detail 就修不动」；顺带发现 D-28 |
+| 真实 agent 探针 | ⚠️ 65k 与 200k 多次烧尽；**128k + 压缩/收敛守卫后完成**（15 轮 / 2 写 / 1 编译，`status=0`），但行为正确性另欠（D-30）；新索引复测 65k（9 轮/10 工具）与 128k（17 轮/26 工具）仍烧尽且产物不可运行 | 见 DEBT D-29/D-30；CKB 的 runtime extern 缺口已修并有 `ckb_index` 门禁 |
+| 长程任务探针 | ⚠️ 400k / 60 轮用尽（30 轮 / bash 35 / 3 写 / 4 编译 / 0 运行）；产物 `calc.bs` 实测可运行且自断言全过 | 产出能力成立；探索成本与收尾确认是瓶颈；顺带修掉 `--max-wall` 未生效 |
+| 默认集红项 | ✅ 清掉三处：`name_uniq`（草稿目录混入语料）、`l46_consumers`（基线落后 26 条）、`inject_base_sync`（6 份基线落后） | 各自复跑 PASS；`gatebite_gate` 复跑 **31/31 PASS（12 分 20 秒）**；详见 CHANGELOG 同日条 |
+| 全量 `all_gates` | ✅ **41/41 PASS**（最终树 **66 分 59.1 秒**，`rc_all=0`）。历史：36 分 32 秒那遍唯一红 `sema_cross` 是 OOM killer 杀掉 `bscc`（137），不是实现红；单跑 **1012/1012 PASS**，加 OOM 隔离档后转绿 | 道数以 GATES 数组现算 |
+| 宿主指针安全 | ✅ `host_is_host` 改活登记表（不再读已释放指针）；`agent_host` / `agent_multi` 的 HEAPGUARD guard 档由 SIGSEGV 变 **rc=0** | guard 档 agent 全族 25 件 **PASS=24 FAIL=0 SKIPPED=1**；`heapguard_gate` 6/6；见 DEBT D-11 |
+| net_pipe ws 行 | ✅ **D-26 收口**：connect 改用 `hub_ws_connect`，send/recv 真接线；同轮修帧层大端长度、`out_cap`、整帧读满、部分写判失败 | 新门禁 `net_ws_pipe` PASS；`run.sh net_pipe` 子集 **6/6**；`net_ws_realtime` 对本地回显 `1 1 15 1` |
+| net_pipe mqtt 行 | ✅ connect 消费 CONNACK，send/recv 接通（recv 渲染报文为文本） | 新门禁 `net_mqtt_pipe` PASS；`net_pipe_implicit_tls` 复跑 PASS |
 
 ### 2026-11-18（滚动指示条 + 行悬停：scroller 像网页列表，§303）
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # T-TOOL-GATEBIT ②收口：把「量具的量具」登记表结果**落金标 + 接成门**
-# （all_gates.sh 第 33 道）。跑 tests/tools/inject_gate_bite.py（每条三档：
+# （all_gates.sh 的一道；序号随 GATES 数组增长而变，别写死）。跑 tests/tools/inject_gate_bite.py（每条三档：
 # 基线绿 ⇒ 注入落期望档 ⇒ 还原回绿），抽**稳定判线**（条目名 期望->读到 落位）
 # 与金标 tests/expected/gate_bite.out 逐行对表。自报秒数与 rc 是读数，
 # 不进对表；工具 rc!=0（档不落位 / 还原比对失败）直接红。

@@ -1,0 +1,321 @@
+# ================================================================
+# @title: McpClient — MCP stdio 客户端（initialize / tools/list / tools/call）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 用 HubSubproc 起一个 MCP server，按「一行一条 JSON-RPC」完成握手、取工具清单、转发工具调用；半行缓冲与按 id 匹配响应都在这里
+# @related: L4-domain/system/hub_process.bs, L2-structure/hub_ir.bs, L4-domain/codec/document/json.bs
+# @ai_keywords: mcp, json-rpc, 子进程, tools, 外部工具
+# @usage: c = mcp_open("python3" as Ptr, argv); mcp_tools(c); mcp_call(c, "echo", "{\"text\":\"hi\"}"); mcp_close(c)
+# @complexity: medium
+# ================================================================
+#
+# 协议形状（MCP stdio，2024-11-05）：
+#   客户端 → initialize(id=1) → 服务端 result
+#   客户端 → notifications/initialized（通知，无 id）
+#   客户端 → tools/list(id=2) → result.tools
+#   客户端 → tools/call(id=N) → result.content[0].text | error.message
+# 传输是逐行 JSON（不是 Content-Length 帧）—— 与 ACP 不同，这里按 '\n' 切。
+# 风险：MCP 工具执行的是外部进程，注册进 agent 时必须按最严档审批，
+# 不采信服务器自报的只读提示（见 plans/mcp_integration.md §二）。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/system/hub_process.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+view McpClient:                                     # 载体视图，无头部，SIZE 48
+    sub:     Ptr @ 0      # -> HubSubproc
+    name:    Ptr @ 8
+    next_id: I32 @ 16
+    tools:   Ptr @ 24     # tools/list 的原文 JSON（本模块持有）
+    buf:     Ptr @ 32     # 半行缓冲
+    buf_len: I32 @ 40
+    err:     I32 @ 44
+
+const MCP_CLIENT_SIZE = 48
+const MCP_BUF_CAP = 262144
+const MCP_READ_TRIES = 1500        # × 20ms ≈ 30 秒
+const MCP_PROTO = "2024-11-05"
+
+fn mcp_is(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    return 1
+
+# 起进程并完成 initialize；失败回 0。
+fn mcp_open(exe: Ptr, argv: Ptr, name: Ptr) -> Ptr:
+    when exe == 0 || argv == 0:
+        return 0 as Ptr
+    let sub0: Ptr = subproc_spawn(exe, argv)
+    when sub0 == 0 as Ptr:
+        return 0 as Ptr
+    # HubSubproc 的壳是 subproc_spawn 用 ptr_calloc（arena）建的；客户端要跨轮持有，
+    # 必须把结构拷进 Tier-2，再丢掉 arena 壳（不能 subproc_free：那会关掉 fd）。
+    let sub: Ptr = tool_heap_zero(HUB_SUBPROC_SIZE)
+    when sub == 0 as Ptr:
+        subproc_free(sub0)
+        return 0 as Ptr
+    *(sub as *HubSubproc) = *(sub0 as *HubSubproc)
+    ptr_free(sub0)
+    let c: Ptr = tool_heap_zero(MCP_CLIENT_SIZE)
+    when c == 0:
+        subproc_free(sub)
+        return 0 as Ptr
+    let buf: Ptr = tool_heap_zero(MCP_BUF_CAP)
+    when buf == 0:
+        subproc_free(sub)
+        ptr_free(c)
+        return 0 as Ptr
+    let v: McpClient
+    v.sub = sub
+    v.name = name
+    v.next_id = 3
+    v.tools = 0 as Ptr
+    v.buf = buf
+    v.buf_len = 0
+    v.err = 0
+    *(c as *McpClient) = v
+    let req: Ptr = hub_format("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"%s\",\"capabilities\":{},\"clientInfo\":{\"name\":\"bshubit\",\"version\":\"0.1\"}}}\n" as Ptr, MCP_PROTO as Ptr) as Ptr
+    when subproc_send(sub, req) < 0:
+        mcp_close(c)
+        return 0 as Ptr
+    let ini: Ptr = mcp_wait_id(c, 1)
+    when ini == 0 as Ptr:
+        mcp_close(c)
+        return 0 as Ptr
+    ptr_free(ini)
+    when subproc_send(sub, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" as Ptr) < 0:
+        mcp_close(c)
+        return 0 as Ptr
+    when subproc_send(sub, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n" as Ptr) < 0:
+        mcp_close(c)
+        return 0 as Ptr
+    let tl: Ptr = mcp_wait_id(c, 2)
+    when tl == 0 as Ptr:
+        mcp_close(c)
+        return 0 as Ptr
+    let vv: McpClient = *(c as *McpClient)
+    vv.tools = tl
+    *(c as *McpClient) = vv
+    return c
+
+fn mcp_close(c: Ptr) -> Void:
+    when mcp_is(c) == 0:
+        return
+    let v: McpClient = *(c as *McpClient)
+    when v.sub != 0 as Ptr:
+        subproc_close(v.sub)
+        tool_heap_free(v.sub)
+    when v.tools != 0 as Ptr:
+        tool_heap_free(v.tools)
+    when v.buf != 0 as Ptr:
+        tool_heap_free(v.buf)
+    ptr_free(c)
+
+    return
+
+# tools/list 的原文 JSON（只读，本模块持有）
+fn mcp_tools(c: Ptr) -> Ptr:
+    when mcp_is(c) == 0:
+        return 0 as Ptr
+    return (*(c as *McpClient)).tools
+
+# 从半行缓冲里取一整行（不含换行），读不到回 0。调用方 ptr_free。
+fn mcp_read_line(c: Ptr) -> Ptr:
+    let v: McpClient = *(c as *McpClient)
+    let tries: I32 = 0
+    loop:
+        let nl: I32 = -1
+        let i: I32 = 0
+        loop:
+            when i >= v.buf_len:
+                break
+            when ptr_read_u8(ptr_add(v.buf, i)) as I32 == 10:
+                nl = i
+                break
+            i = i + 1
+        when nl >= 0:
+            let line: Ptr = tool_heap_zero(nl + 1)
+            when line == 0:
+                return 0 as Ptr
+            ptr_memcpy(line, v.buf, nl as U64)
+            let rest: I32 = v.buf_len - nl - 1
+            let k: I32 = 0
+            loop:
+                when k >= rest:
+                    break
+                ptr_write_u8(ptr_add(v.buf, k), ptr_read_u8(ptr_add(v.buf, nl + 1 + k)))
+                k = k + 1
+            v.buf_len = rest
+            *(c as *McpClient) = v
+            return line
+        when tries >= MCP_READ_TRIES:
+            return 0 as Ptr
+        let n: I32 = subproc_read(v.sub, ptr_add(v.buf, v.buf_len), MCP_BUF_CAP - v.buf_len)
+        when n > 0:
+            v.buf_len = v.buf_len + n
+            *(c as *McpClient) = v
+        else:
+            hub_sleep_ms(20 as U32)
+        tries = tries + 1
+    return 0 as Ptr
+
+# 等 id 对应的响应行；返回原文 JSON 行（调用方 ptr_free）。
+fn mcp_wait_id(c: Ptr, id: I32) -> Ptr:
+    let tries: I32 = 0
+    loop:
+        when tries >= MCP_READ_TRIES:
+            return 0 as Ptr
+        let line: Ptr = mcp_read_line(c)
+        when line == 0 as Ptr:
+            return 0 as Ptr
+        let m: Ptr = json_decode(line, hub_strlen(line))
+        when m != 0 as Ptr:
+            let a: Ptr = ir_model_arena(m)
+            let root: U64 = ir_model_root(m)
+            let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+            let hit: I32 = 0
+            when idh != 0 as U64 && ir_kind(a, idh) == IR_KIND_INT && ir_int_of(a, idh) as I32 == id:
+                hit = 1
+            ir_model_free(m)
+            ptr_free(m)
+            when hit == 1:
+                return line
+        tool_heap_free(line)
+        tries = tries + 1
+    return 0 as Ptr
+
+# 从一行响应里取可读结果：error.message 或 result.content[0].text。
+# 返回 tool_heap 串（调用方 free）；没有可读文本回 0。
+fn mcp_line_text(line: Ptr) -> Ptr:
+    when line == 0 as Ptr:
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let got: Ptr = 0 as Ptr
+    let errh: U64 = ir_map_find(a, root, "error" as Ptr)
+    when errh != 0 as U64:
+        let msgh: U64 = ir_map_find(a, errh, "message" as Ptr)
+        when msgh != 0 as U64:
+            let tp: Ptr = ir_text_of(a, msgh)
+            when tp == 0 as Ptr:
+                tp = "" as Ptr
+            got = tool_heap_dup_text(tp)
+    when got == 0 as Ptr:
+        let resh: U64 = ir_map_find(a, root, "result" as Ptr)
+        when resh != 0 as U64:
+            let conth: U64 = ir_map_find(a, resh, "content" as Ptr)
+            when conth != 0 as U64 && ir_child_count(a, conth) > 0:
+                let first: U64 = ir_child_at(a, conth, 0)
+                let txth: U64 = ir_map_find(a, first, "text" as Ptr)
+                when txth != 0 as U64:
+                    let tp2: Ptr = ir_text_of(a, txth)
+                    when tp2 == 0 as Ptr || hub_strlen(tp2) == 0:
+                        # 空文本：tool_heap_dup_text("") 按约定回 0，这里要的是「成功的空结果」
+                        got = tool_heap_zero(1)
+                    else:
+                        got = tool_heap_dup_text(tp2)
+    ir_model_free(m)
+    ptr_free(m)
+    return got
+
+# 调一个工具；args_json 必须是合法 JSON 对象原文。返回 tool_heap 文本（调用方 free）。
+fn mcp_call(c: Ptr, tool: Ptr, args_json: Ptr) -> Ptr:
+    when mcp_is(c) == 0 || tool == 0 as Ptr:
+        return 0 as Ptr
+    let ajs: Ptr = args_json
+    when ajs == 0 as Ptr:
+        ajs = "{}" as Ptr
+    let v: McpClient = *(c as *McpClient)
+    let id: I32 = v.next_id
+    v.next_id = id + 1
+    *(c as *McpClient) = v
+    let req: Ptr = hub_format("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\",\"params\":{\"name\":\"%s\",\"arguments\":%s}}\n" as Ptr, id, tool, ajs) as Ptr
+    when subproc_send(v.sub, req) < 0:
+        return 0 as Ptr
+    let line: Ptr = mcp_wait_id(c, id)
+    when line == 0 as Ptr:
+        return 0 as Ptr
+    let got: Ptr = mcp_line_text(line)
+    tool_heap_free(line)
+    return got
+
+# ----------------------------------------------------------------
+# 服务器登记表（进程级单例，与工具注册表同一种形状）
+# 网关工具只认这张表；生命周期归宿主，free_all 在退出时调。
+# ----------------------------------------------------------------
+view McpServer:
+    next:   Ptr @ 0
+    name:   Ptr @ 8
+    client: Ptr @ 16
+
+const MCP_SERVER_SIZE = 24
+let MCP_SERVERS: Ptr = 0 as Ptr
+
+fn mcp_registry_add(name: Ptr, client: Ptr) -> I32:
+    when name == 0 as Ptr || client == 0 as Ptr:
+        return -1
+    when mcp_registry_find(name) != 0 as Ptr:
+        return -1
+    let n: Ptr = tool_heap_zero(MCP_SERVER_SIZE)
+    when n == 0:
+        return -1
+    ptr_write_ptr(ptr_add(n, 0), MCP_SERVERS)
+    ptr_write_ptr(ptr_add(n, 8), tool_heap_dup_text(name))
+    ptr_write_ptr(ptr_add(n, 16), client)
+    MCP_SERVERS = n
+    return 0
+
+fn mcp_registry_head() -> Ptr:
+    return MCP_SERVERS
+
+fn mcp_registry_next(n: Ptr) -> Ptr:
+    return ptr_read_ptr(ptr_add(n, 0))
+
+fn mcp_registry_name(n: Ptr) -> Ptr:
+    return ptr_read_ptr(ptr_add(n, 8))
+
+fn mcp_registry_client(n: Ptr) -> Ptr:
+    return ptr_read_ptr(ptr_add(n, 16))
+
+fn mcp_registry_find(name: Ptr) -> Ptr:
+    when name == 0 as Ptr:
+        return 0 as Ptr
+    let cur: Ptr = MCP_SERVERS
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        when hub_str_eq(mcp_registry_name(cur), name) == true:
+            return mcp_registry_client(cur)
+        cur = mcp_registry_next(cur)
+    return 0 as Ptr
+
+fn mcp_registry_count() -> I32:
+    let n: I32 = 0
+    let cur: Ptr = MCP_SERVERS
+    loop:
+        when cur == 0:
+            break
+        n = n + 1
+        cur = mcp_registry_next(cur)
+    return n
+
+fn mcp_registry_free_all() -> Void:
+    let cur: Ptr = MCP_SERVERS
+    loop:
+        when cur == 0:
+            break
+        let nx: Ptr = mcp_registry_next(cur)
+
+        mcp_close(mcp_registry_client(cur))
+        tool_heap_free(mcp_registry_name(cur))
+        tool_heap_free(cur)
+
+        cur = nx
+    MCP_SERVERS = 0 as Ptr
+    return

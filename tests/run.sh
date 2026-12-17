@@ -80,6 +80,12 @@ RUN_TMP=$(mktemp "${TMPDIR:-/tmp}/bsrun_out.XXXXXX") || exit 1
 trap 'rm -f "$RUN_TMP"; exit 130' INT TERM
 trap 'rm -f "$RUN_TMP"' EXIT
 cd "$(dirname "$0")/.." || exit 1
+# ★进程组级超时（2026-12-14，D-13 的活体复现）：裸 `timeout` 只杀直接子进程，而
+#   `bshost --run` 会 fork 出编译/运行孙进程；实测见过一个 `bshost tests/cases/redis_tls.bs`
+#   被 PPID 1 收养后继续存活。helper 用 setsid 起独立组、超时对整组 TERM→KILL、退出码归一成 124
+#   （与 run.sh 原有的 124=超时 判据同语义）；无 setsid 的平台退回 plain timeout。
+#   合成挂死实测：`cross_pg_timeout 2 sh -c 'sleep 31 & wait'` → rc=124 / 3 秒 / 无残留。
+. tests/lib/cross_timeouts.sh
 # ★2026-11-23（bug.md §410）：TEMP/TMP 必须指向**工作区**，否则
 # `bscc_w_path`（`bootcompiler/bscc_runtime.h`）把 `/tmp/...` 映射成
 # `%TEMP%\...`，而本机安全策略只放行工作区写（§405）⇒ 每个写 /tmp 的案假红。
@@ -202,9 +208,9 @@ for src in tests/cases/*.bs tests/L1/*.bs tests/L2/*.bs tests/L3/*.bs plans/*.bs
   # bshost 退了、服务没退，这一行就**永久阻塞**（实测：run.sh 卡 21 分 57 秒、
   # 零子进程、输出 0 字节，管道写端被 17 个孤儿攥着）。
   # 写普通文件没有这个问题：文件长度确定，`cat` 读到自己看见的 EOF 就返回，
-  # 不关心还有谁开着它。真挂死仍由 CASE_TIMEOUT 兜住（直接子进程被杀的路径没变）。
+  # 不关心还有谁开着它。真挂死由 CASE_TIMEOUT + 组级杀兜住（`cross_pg_timeout`，2026-12-14）。
   out=$RUN_TMP
-  timeout "$CASE_TIMEOUT" "$BSCC" "$src" --run --quiet $extra >"$out" 2>&1
+  cross_pg_timeout "$CASE_TIMEOUT" "$BSCC" "$src" --run --quiet $extra >"$out" 2>&1
   ec=$?
   actual=$(cat "$out")
   if [ $ec -ne 0 ]; then
@@ -251,6 +257,7 @@ if [ ${#SKIPPED[@]} -gt 0 ]; then
     reason="其它"
     case "$s" in
       *驱动件*) reason="驱动件：要 env 喂输入，裸跑只回用法" ;;
+      *负例诊断件*) reason="负例诊断件：由 errors.sh 判" ;;
       *复现件*) reason="复现件：设计成固定 exit 42" ;;
       *to.wait*微秒*|*非确定：to.wait*) reason="非确定：印实测等待数（微秒）" ;;
       *非确定*) reason="非确定：印地址（ASLR）" ;;

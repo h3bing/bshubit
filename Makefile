@@ -1,7 +1,7 @@
 # ================================================================
 # ByteStream — 构建入口
 # 产物: bin/bscc (C版引导编译器) + 自举产物 bin/bshost / bin/bslsp /
-#       bin/bsagent / bin/bsclientgui
+#       bin/bsagent / bin/bsclientgui / bin/bsagentgui / bin/bsclient
 #
 # 平台：Linux（原开发环境）与 Windows / MinGW-w64。
 # Windows 上用 mingw32-make：   mingw32-make
@@ -9,8 +9,8 @@
 #
 #   make            # 引导编译器 bin/bscc + 自举产物（bin/bshost / bin/bslsp 等）
 #   make deps       # 依赖预检（libtcc 头/库/符号/tcc sysinclude，见 tests/deps_preflight.sh）
-#   make test       # 静态扫描 + 金标回归 + 引导器健壮性（本机实测约 11 分钟）
-#   make gates      # 全部门禁（约 13 分钟，见 tests/all_gates.sh）
+#   make test       # 静态扫描 + 金标回归 + 引导器健壮性（2026-12-14 实测：scan 约 4 分 + run 21 分 20 秒）
+#   make gates      # 全部门禁（41 道，道数以 all_gates.sh 的 GATES 数组现算；2026-12-14 最终树全量实测 41/41 PASS，66 分 59.1 秒）
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
 #   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
 #   make demo       # 示例件渲染（gui_demo_tabs → out/gui_demo/）
@@ -174,18 +174,25 @@ endif
 #   症状极具误导性：编译成功、文件落盘、执行即 0xC0000005。
 #   （同一条约束的完整记账见 compiler.c 里 --run 临时文件后缀那段注释。）
 #
-# ★依赖只挂主源（不是全树 *.bs）：库模块改动后需 touch 对应顶层源再 make，
-#   或 make -B 强制全重建 —— 这是既定工作流（见 plans/release_readiness.md）。
+# ★依赖挂**主源 + 全树库源**（2026-12-14 改）：此前只挂主源，库模块改动后
+#   make 认为产物是新的 ⇒ bin/ 与源码静默漂移，而默认门禁集里没有一道会红
+#   （实测 `tests/bshost_only_rebuild.sh` → ok=3 fail=4）。六个交付件整批重编
+#   实测约 6 秒，不值得为省这几秒留一个会骗人的时间戳。
+#   wildcard 在解析时展开：新增库文件后重新调用 make 即纳入。
 # ================================================================
+BS_LIB_SRCS := core.bs bootcompiler/runtime.bs \
+  $(wildcard L1-base/*.bs L2-structure/*.bs L3-interaction/*.bs \
+             L4-domain/*/*.bs L4-domain/*/*/*.bs \
+             L5-pipe/*.bs L6-app/*/*.bs L6-app/*/*/*.bs)
 ifeq ($(OS),Windows_NT)
 define BS_PROG_RULE
-$(1): $(2) $(BSCC)
+$(1): $(2) $(BSCC) $(BS_LIB_SRCS)
 	$(BSCC) "$(2)" -o "$(1).exe"
 	@copy /Y $(subst /,\,$(1).exe) $(subst /,\,$(1)) >NUL
 endef
 else
 define BS_PROG_RULE
-$(1): $(2) $(BSCC)
+$(1): $(2) $(BSCC) $(BS_LIB_SRCS)
 	$(BSCC) "$(2)" -o "$(1)"
 endef
 endif

@@ -1,0 +1,326 @@
+# ================================================================
+# @title: SubAgent — 进程外子智能体驱动器（ACP over stdio）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 用 HubSubproc 起一个子 bsagent，按 ACP JSON-RPC 完成 initialize / session-new / prompt，按 id 匹配响应、跳过通知；一行一条 JSON，半行缓冲。子会话隔离，但共享工作区由调用方决定
+# @related: L4-domain/system/hub_process.bs, L6-app/agent/agent_host.bs, L4-domain/codec/document/json.bs
+# @ai_keywords: subagent, 子智能体, acp, json-rpc, 子进程
+# @usage: sa = subagent_open("bin/bsagent" as Ptr, argv); subagent_init(sa); subagent_new(sa, "w1"); subagent_prompt(sa, "w1", "查一下 X", "read"); subagent_close(sa)
+# @complexity: medium
+# ================================================================
+#
+# 与 ../mcp/client.bs 的关系：形状同源（子进程 + 逐行 JSON-RPC），但协议不同：
+# MCP 是 initialize / tools/list / tools/call，这里是 ACP 的 initialize /
+# session/new / session/prompt。行的读取与缓冲是同一套做法，暂各留一份，
+# 等第三处出现时再抽公共层（两处时抽反而容易抽错）。
+# 只读档靠 goal=read + 任务文本约束（没有硬沙箱）；写类子任务要独立工作区。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/system/hub_process.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+view SubAgent:                                      # 载体视图，无头部，SIZE 32
+    sub:     Ptr @ 0
+    next_id: I32 @ 8
+    buf:     Ptr @ 16
+    buf_len: I32 @ 24
+    err:     I32 @ 28
+
+const SUBAGENT_SIZE = 32
+const SA_BUF_CAP = 1048576
+const SA_READ_TRIES = 90000        # × 20ms ≈ 30 分钟（长程子任务）
+
+fn subagent_open(exe: Ptr, argv: Ptr) -> Ptr:
+    when exe == 0 as Ptr || argv == 0 as Ptr:
+        return 0 as Ptr
+    let sub0: Ptr = subproc_spawn(exe, argv)
+    when sub0 == 0 as Ptr:
+        return 0 as Ptr
+    let sa: Ptr = tool_heap_zero(SUBAGENT_SIZE)
+    when sa == 0 as Ptr:
+        subproc_free(sub0)
+        return 0 as Ptr
+    let sub: Ptr = tool_heap_zero(HUB_SUBPROC_SIZE)
+    let buf: Ptr = tool_heap_zero(SA_BUF_CAP)
+    when sub == 0 as Ptr || buf == 0 as Ptr:
+        when sub != 0 as Ptr:
+            tool_heap_free(sub)
+        when buf != 0 as Ptr:
+            tool_heap_free(buf)
+        subproc_free(sub0)
+        tool_heap_free(sa)
+        return 0 as Ptr
+    *(sub as *HubSubproc) = *(sub0 as *HubSubproc)
+    ptr_free(sub0)
+    let v: SubAgent
+    v.sub = sub
+    v.next_id = 2
+    v.buf = buf
+    v.buf_len = 0
+    v.err = 0
+    *(sa as *SubAgent) = v
+    return sa
+
+fn subagent_close(sa: Ptr) -> Void:
+    when sa == 0 as Ptr:
+        return
+    let v: SubAgent = *(sa as *SubAgent)
+    when v.sub != 0 as Ptr:
+        subproc_close(v.sub)
+        tool_heap_free(v.sub)
+    when v.buf != 0 as Ptr:
+        tool_heap_free(v.buf)
+    tool_heap_free(sa)
+    return
+
+# 取一整行（不含换行）；读不到回 0。调用方 tool_heap_free。
+fn subagent_read_line(sa: Ptr) -> Ptr:
+    let v: SubAgent = *(sa as *SubAgent)
+    let tries: I32 = 0
+    loop:
+        let nl: I32 = -1
+        let i: I32 = 0
+        loop:
+            when i >= v.buf_len:
+                break
+            when ptr_read_u8(ptr_add(v.buf, i)) as I32 == 10:
+                nl = i
+                break
+            i = i + 1
+        when nl >= 0:
+            let line: Ptr = tool_heap_zero(nl + 1)
+            when line == 0 as Ptr:
+                return 0 as Ptr
+            ptr_memcpy(line, v.buf, nl as U64)
+            let rest: I32 = v.buf_len - nl - 1
+            let k: I32 = 0
+            loop:
+                when k >= rest:
+                    break
+                ptr_write_u8(ptr_add(v.buf, k), ptr_read_u8(ptr_add(v.buf, nl + 1 + k)))
+                k = k + 1
+            v.buf_len = rest
+            *(sa as *SubAgent) = v
+            return line
+        when tries >= SA_READ_TRIES:
+            return 0 as Ptr
+        let n: I32 = subproc_read(v.sub, ptr_add(v.buf, v.buf_len), SA_BUF_CAP - v.buf_len)
+        when n > 0:
+            v.buf_len = v.buf_len + n
+            *(sa as *SubAgent) = v
+        else:
+            hub_sleep_ms(20 as U32)
+        tries = tries + 1
+    return 0 as Ptr
+
+# 发一条请求并等 id 对应的响应（通知跳过）。params_json=0 表示不带 params。
+# 返回响应原文（调用方 tool_heap_free）；失败回 0。
+fn subagent_call(sa: Ptr, method: Ptr, params_json: Ptr) -> Ptr:
+    when sa == 0 as Ptr || method == 0 as Ptr:
+        return 0 as Ptr
+    let v: SubAgent = *(sa as *SubAgent)
+    let id: I32 = v.next_id
+    v.next_id = id + 1
+    *(sa as *SubAgent) = v
+    let req: Ptr = 0 as Ptr
+    when params_json == 0 as Ptr:
+        req = hub_format("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\"}\n" as Ptr, id, method) as Ptr
+    else:
+        req = hub_format("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":%s}\n" as Ptr, id, method, params_json) as Ptr
+    when subproc_send(v.sub, req) < 0:
+        return 0 as Ptr
+    let tries: I32 = 0
+    loop:
+        when tries >= SA_READ_TRIES:
+            return 0 as Ptr
+        let line: Ptr = subagent_read_line(sa)
+        when line == 0 as Ptr:
+            return 0 as Ptr
+        let m: Ptr = json_decode(line, hub_strlen(line))
+        when m != 0 as Ptr:
+            let a: Ptr = ir_model_arena(m)
+            let root: U64 = ir_model_root(m)
+            let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+            let hit: I32 = 0
+            when idh != 0 as U64 && ir_kind(a, idh) == IR_KIND_INT && ir_int_of(a, idh) as I32 == id:
+                hit = 1
+            ir_model_free(m)
+            ptr_free(m)
+            when hit == 1:
+                return line
+        tool_heap_free(line)
+        tries = tries + 1
+    return 0 as Ptr
+
+fn subagent_init(sa: Ptr) -> Ptr:
+    return subagent_call(sa, "initialize" as Ptr, 0 as Ptr)
+
+fn subagent_new(sa: Ptr, sid: Ptr) -> Ptr:
+    let s: HubSlice = slice_create(1, 128)
+    hm_sa_push(s, "{\"id\":")
+    json_write_quoted(s, sid)
+    hm_sa_push(s, "}")
+    let r: Ptr = subagent_call(sa, "session/new" as Ptr, sa_text(s))
+    return r
+
+# goal: "read" 或 "edit"
+fn subagent_prompt(sa: Ptr, sid: Ptr, text: Ptr, goal: Ptr) -> Ptr:
+    let s: HubSlice = slice_create(1, 1024)
+    hm_sa_push(s, "{\"id\":")
+    json_write_quoted(s, sid)
+    hm_sa_push(s, ",\"goal\":")
+    json_write_quoted(s, goal)
+    hm_sa_push(s, ",\"text\":")
+    json_write_quoted(s, text)
+    hm_sa_push(s, "}")
+    return subagent_call(sa, "session/prompt" as Ptr, sa_text(s))
+
+# 把字节追加进 slice 并回 NUL 结尾串（arena；只在本次调用内用）
+fn hm_sa_push(s: HubSlice, t: Ptr) -> Void:
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+fn sa_text(s: HubSlice) -> Ptr:
+    slice_wbyte(s, 0)
+    let v: HubSlice = s
+    return v.data
+
+# ----------------------------------------------------------------
+# 预算切分（父 → 子）
+# ----------------------------------------------------------------
+# 按父的**剩余**额度切 pct 给子，同时先记到父账上（保守：不退）。
+# 为什么不共享同一条预算：子会话的消耗若直接记在父上，子卡死会把父也拖死，
+# 也无法回答「这个子任务花了多少」。先扣父、再给子独立上限，是两边都可读的做法。
+fn subagent_cut_one(parent: Ptr, kind: U8, pct: I32) -> I32:
+    let v: LoopBudget = *(parent as *LoopBudget)
+    let cap: I32 = 0
+    let used: I32 = 0
+    when kind == BUDGET_TURN:
+        cap = v.max_turns
+        used = v.turns_used
+    when kind == BUDGET_COMPILE:
+        cap = v.max_compiles
+        used = v.compiles_used
+    when kind == BUDGET_TOOL:
+        cap = v.max_tool_calls
+        used = v.tool_calls_used
+    when kind == BUDGET_TOKEN:
+        cap = v.tokens_cap
+        used = v.tokens_used
+    let rem: I32 = cap - used
+    when rem <= 0:
+        return 0
+    let take: I32 = rem * pct / 100
+    when take < 1:
+        take = 1
+    budget_charge(parent, kind, take)
+    return take
+
+fn subagent_budget_cut(parent: Ptr, pct: I32) -> Ptr:
+    when parent == 0 as Ptr:
+        return 0 as Ptr
+    let p: I32 = pct
+    when p <= 0 || p > 100:
+        p = 25
+    let child: Ptr = tool_budget_default()
+    when child == 0 as Ptr:
+        return 0 as Ptr
+    let cv: LoopBudget = *(child as *LoopBudget)
+    cv.max_turns = subagent_cut_one(parent, BUDGET_TURN, p)
+    cv.max_compiles = subagent_cut_one(parent, BUDGET_COMPILE, p)
+    cv.max_tool_calls = subagent_cut_one(parent, BUDGET_TOOL, p)
+    cv.tokens_cap = subagent_cut_one(parent, BUDGET_TOKEN, p)
+    let pv: LoopBudget = *(parent as *LoopBudget)
+    let used_ms: I64 = hub_time_now() - pv.started_ms
+    let rem_ms: I64 = pv.wall_ms - used_ms
+    when rem_ms < 1000 as I64:
+        rem_ms = 1000 as I64
+    cv.wall_ms = rem_ms / 2 as I64
+    cv.started_ms = hub_time_now()
+    *(child as *LoopBudget) = cv
+    return child
+
+# ----------------------------------------------------------------
+# 子会话启动配置（宿主建、ToolCtx 借用）
+# ----------------------------------------------------------------
+# 只放两格：exe 与 argv。为什么不在工具里拼 bsagent 的参数：工具层不知道
+# 端点/模型/工作区这些宿主事实；反过来把「怎么起子进程」交给宿主，
+# 测试就能用 python3 + mock 服务器填同一格，不需要真 LLM。
+view SubCfg:                                        # 载体视图，无头部，SIZE 16
+    exe:  Ptr @ 0
+    argv: Ptr @ 8
+
+const SUBCFG_SIZE = 16
+
+fn subcfg_new(exe: Ptr, argv: Ptr) -> Ptr:
+    when exe == 0 as Ptr || argv == 0 as Ptr:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(SUBCFG_SIZE)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let v: SubCfg
+    v.exe = exe
+    v.argv = argv
+    *(p as *SubCfg) = v
+    return p
+
+fn subcfg_exe(p: Ptr) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    return (*(p as *SubCfg)).exe
+
+fn subcfg_argv(p: Ptr) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    return (*(p as *SubCfg)).argv
+
+fn subcfg_free(p: Ptr) -> Void:
+    when p == 0 as Ptr:
+        return
+    tool_heap_free(p)
+    return
+
+# 在 argv 末尾追加预算旗标（拷贝成新数组；原数组不动）。
+# 为什么由工具层追加而不是宿主提前写死：额度要等本轮父预算在跑的时候才知道。
+fn subagent_argv_budget(argv: Ptr, b: Ptr) -> Ptr:
+    when argv == 0 as Ptr || b == 0 as Ptr:
+        return argv
+    let n: I32 = 0
+    loop:
+        when *(ptr_add(argv, n * 8) as *Ptr) == 0 as Ptr:
+            break
+        n = n + 1
+    let out: Ptr = ptr_calloc((n + 11) as U64, 8 as U64)
+    when out == 0 as Ptr:
+        return argv
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(out, i * 8) as *Ptr) = *(ptr_add(argv, i * 8) as *Ptr)
+        i = i + 1
+    let v: LoopBudget = *(b as *LoopBudget)
+    let k: I32 = n
+    *(ptr_add(out, k * 8) as *Ptr) = "--max-turns" as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_turns) as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = "--max-compiles" as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_compiles) as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = "--max-tools" as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_tool_calls) as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = "--max-tokens" as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.tokens_cap) as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = "--max-wall" as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = hub_format("%d" as Ptr, (v.wall_ms / 1000 as I64) as I32) as Ptr; k = k + 1
+    *(ptr_add(out, k * 8) as *Ptr) = 0 as Ptr
+    return out

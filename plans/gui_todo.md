@@ -74,12 +74,12 @@
 - [x] **选区与剪贴板**：进程内全部落地 —— Ctrl+A/C/V/X、Shift+←/→/Home/End、
       Ctrl+←/→ 词移动、Ctrl+Backspace/Delete 删词、鼠标拖动选区、键入/退格/删除替换选区；
       `G_CLIP` 处处可用；控制字符 CHAR 不进正文；真实 X11 按键的 VK 归一化与修饰位
-      已由第 38 道门 `gui_x11_key_gate.sh` 钉住（XSendEvent 注入 + 金标 12 行 + 两条负臂）。
+      已由门 `gui_x11_key_gate.sh` 钉住（XSendEvent 注入 + 金标 12 行 + 两条负臂）。
       输入件 impl 从 32 字节扩到 40（drag@32 单立一格 —— 原先借用 @28，那是 placeholder
       指针的高半格，拖动会把提示指针写坏；探针补了「拖动后 placeholder 原值不变」）。
       证据：`tests/probe/input_sel_probe.bs` 36/36（接入 `bsclient_pages_gate.sh`）。
       跨进程系统剪贴板：Windows 与 X11 都是真实现（用户授权改 `bootcompiler/**`），
-      第 39 道门 `gui_x11_clip_gate.sh` 用 owner/reader 两个真进程钉住；
+      门 `gui_x11_clip_gate.sh` 用 owner/reader 两个真进程钉住；
       无 libX11 的平台仍是显式空操作（边界写在 `runtime.bs`）。
 - [x] **隐藏项键盘跳过**：radio/check 的 ↑↓/←→/Home/End 走 `gi_visible_next`，
       只落在可见项上（无金标冲突；`tests/run.sh gui_` 36/36 仍绿）。
@@ -114,9 +114,9 @@
 
 ## D. 文档与回归网
 
-- [x] **第 37 道门 `bsclient_pages_gate.sh`**：四主题 × 三尺寸 + 缺字负臂，自判无金标。
-- [x] **第 38 道门 `gui_x11_key_gate.sh`**
-- [x] **第 39 道门 `gui_x11_clip_gate.sh`**：跨进程系统剪贴板（X11 CLIPBOARD）。
+- [x] **门 `bsclient_pages_gate.sh`**：四主题 × 三尺寸 + 缺字负臂，自判无金标。
+- [x] **门 `gui_x11_key_gate.sh`**
+- [x] **门 `gui_x11_clip_gate.sh`**：跨进程系统剪贴板（X11 CLIPBOARD）。
       证据：`bash tests/all_gates.sh --gate=gui_x11_clip_gate.sh` → RESULT: PASS（6.4 秒 / 上限 60）；
       金标 `tests/expected/gui_x11_clip.out`；负臂两条（无主有界回空、比较器有灵敏度）。：真实 X11 按键 → VK 归一化/修饰位。
       证据：`bash tests/all_gates.sh --gate=gui_x11_key_gate.sh` → RESULT: PASS（7.7 秒 / 上限 60）；

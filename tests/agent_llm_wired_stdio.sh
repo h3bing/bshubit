@@ -61,7 +61,7 @@ M="$W/mock.py"
 
 # ---- 本地 mock：为每个请求记下 body 里的 model（可选：header 里的 Authorization），回一个合法的 chat.completion ----
 cat > "$M" <<'PYEOF'
-import json, socket, sys
+import json, os, socket, sys, time
 port_file, body_file = sys.argv[1], sys.argv[2]
 auth_file = sys.argv[3] if len(sys.argv) > 3 else None
 srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -99,6 +99,19 @@ while True:
     if auth_file:
         with open(auth_file, "a") as f:
             f.write(authhdr + "\n")
+    if os.environ.get("MOCK_DRIP") == "1":
+        # 慢滴流：头说 1MB，正文每 0.2 秒一个字节，永不结束。
+        # 单次 recv 超时(300s)永远等不到，只有「一次交换的总时限」能叫停。
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                  b"Content-Length: 1000000\r\n\r\n")
+        try:
+            while True:
+                c.sendall(b" ")
+                time.sleep(0.2)
+        except Exception:
+            pass
+        c.close()
+        continue
     payload = json.dumps(REPLY, ensure_ascii=False).encode()
     c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
               b"Content-Length: %d\r\nConnection: close\r\n\r\n" % len(payload) + payload)
@@ -286,6 +299,32 @@ if ! grep -q '/proc/<pid>/cmdline' "$W/help.out" || ! grep -q 'BSAGENT_AUTH' "$W
     fail=1
 fi
 [ "$fail" = "0" ] && echo "ok ⑥: --help ⇒ 退出码 0 且两行凭据警告都在"
+
+# ---------- ⑦ 慢滴流：一次交换的总时限必须收手（D-33）----------
+# BS_LLM_TOTAL_MS 把总时限缩到 3 秒，好让这条进得了 330 秒的门。
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"id":"w1"}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"id":"w1","goal":"read","text":"你好"}}' \
+  > "$W/req1"
+MOCK_DRIP=1 mock_start drip
+t0=$(date +%s)
+RC=0
+BS_LLM_TOTAL_MS=3000 timeout 120 "$BSAGENT" --store "$W/store.drip" --account a --ws "$W/ws" \
+    --model "$MODEL" --transport http --host 127.0.0.1 --port "$MOCK_PORT" \
+    --path /v1/chat/completions < "$W/req1" > "$W/drip.out" 2>/dev/null || RC=$?
+t1=$(date +%s)
+mock_stop
+if [ "$RC" != "0" ]; then
+    echo "FAIL ⑦: 慢滴流下进程退出码 $RC"; fail=1
+fi
+if ! grep -q "总时限" "$W/drip.out"; then
+    echo "FAIL ⑦: 没有总时限错误 ⇒ 读环还在无限等"; fail=1
+fi
+if [ $((t1 - t0)) -gt 60 ]; then
+    echo "FAIL ⑦: 用时 $((t1 - t0))s，总时限没生效"; fail=1
+fi
+[ "$fail" = "0" ] && echo "ok ⑦: 慢滴流在总时限后收手（$((t1 - t0))s）"
 
 if [ "$fail" = "0" ]; then
     echo "RESULT: PASS"

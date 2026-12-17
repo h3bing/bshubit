@@ -559,11 +559,14 @@ fn ckb_scan_source(idx: Ptr, path: Ptr, src: Ptr) -> I32:
                     when h_rel == 0:
                         h_rel = tool_heap_dup_text(ckb_hdr_val(v))
                 tool_heap_free(raw)
-        # --- 顶层 fn ---
-        when ckb_has_at(src, ls, le, "fn " as Ptr):
+        # --- 顶层 fn（含 extern fn：runtime.bs 的默认符号面是模型最常查的一组） ---
+        when ckb_has_at(src, ls, le, "fn " as Ptr) == true || ckb_has_at(src, ls, le, "extern fn " as Ptr) == true:
             let one: Ptr = ckb_dup_trim(src, ls, le)
             when one != 0:
-                let nm: Ptr = ckb_decl_name(one, "fn " as Ptr)
+                let off: I32 = 0
+                when ckb_has_at(one, 0, hub_strlen(one), "extern " as Ptr) == true:
+                    off = 7
+                let nm: Ptr = ckb_decl_name(ptr_add(one, off), "fn " as Ptr)
                 when nm != 0:
                     ckb_add_unit(idx, CKB_UNIT_FN, nm, path, one, 0 as Ptr, ln, sid)
                     tool_heap_free(nm)
@@ -767,6 +770,190 @@ fn ckb_same_dir(a: Ptr, b: Ptr) -> I32:
 # 一个目录：**两趟** readdir —— 头一趟只收文件，第二趟才进子目录。
 # 同目录的文件因此必然连续，L0 分组是一趟线性扫（目录之间的次序另在 §十一 排序）。
 # left 指向剩余文件额度（递归共享一个计数器），触顶即停。
+# ----------------------------------------------------------------
+# 五之二之前：整树扫描的第二遍 —— 给函数单元挂一条真实调用点
+# ----------------------------------------------------------------
+# 为什么要有：api_detail 原来只有声明行，模型查到签名仍要翻源码才敢下笔
+# （live 实测里这表现为反复 lookup / bash 探索）。第二遍在扫完整棵树之后跑：
+# 逐行找「标识符 + '('」，把它挂到同名函数单元的 example 上（只挂第一条）。
+# 不去读工作区之外的东西，也不改任何源文件。
+const CKB_EXAMPLE_MAX = 200
+# 路径链表：node[ next@0, path@8 ]，由 ckb_scan_dir 在扫到 .bs 时登记
+let CKB_SCAN_HEAD: Ptr = 0 as Ptr
+
+fn ckb_path_record(p: Ptr) -> Void:
+    let n: Ptr = tool_heap_zero(16)
+    when n == 0:
+        return
+    ptr_write_ptr(ptr_add(n, 0), CKB_SCAN_HEAD)
+    ptr_write_ptr(ptr_add(n, 8), tool_heap_dup_text(p))
+    CKB_SCAN_HEAD = n
+    return
+
+fn ckb_path_free_all() -> Void:
+    let cur: Ptr = CKB_SCAN_HEAD
+    loop:
+        when cur == 0:
+            break
+        let nx: Ptr = ptr_read_ptr(ptr_add(cur, 0))
+        tool_heap_free(ptr_read_ptr(ptr_add(cur, 8)))
+        tool_heap_free(cur)
+        cur = nx
+    CKB_SCAN_HEAD = 0 as Ptr
+    return
+
+fn ckb_ident_ch(c: I32) -> I32:
+    when c >= 65 && c <= 90:
+        return 1
+    when c >= 97 && c <= 122:
+        return 1
+    when c >= 48 && c <= 57:
+        return 1
+    when c == 95:
+        return 1
+    return 0
+
+# 从 from 起找下一个标识符写进 out（调用方给 cap），返回它之后的第一个下标；-2 = 没有
+fn ckb_src_ident(src: Ptr, from: I32, to: I32, out: Ptr, cap: I32) -> I32:
+    let i: I32 = from
+    loop:
+        when i >= to:
+            return -2
+        when ckb_ident_ch(ptr_read_u8(ptr_add(src, i)) as I32) == 1:
+            break
+        i = i + 1
+    let s: I32 = i
+    loop:
+        when i >= to:
+            break
+        when ckb_ident_ch(ptr_read_u8(ptr_add(src, i)) as I32) == 0:
+            break
+        i = i + 1
+    let w: I32 = i - s
+    when w > cap - 1:
+        w = cap - 1
+    let k: I32 = 0
+    loop:
+        when k >= w:
+            break
+        ptr_write_u8(ptr_add(out, k), ptr_read_u8(ptr_add(src, s + k)))
+        k = k + 1
+    ptr_write_u8(ptr_add(out, w), 0 as U8)
+    return i
+
+fn ckb_line_first_nonspace(src: Ptr, ls: I32, le: I32) -> I32:
+    let i: I32 = ls
+    loop:
+        when i >= le:
+            return i
+        let c: I32 = ptr_read_u8(ptr_add(src, i)) as I32
+        when c != 32 && c != 9:
+            return i
+        i = i + 1
+    return i
+
+# 若 name 有同名函数单元且这一行不是它的定义行，挂一条用法（已有则不动）。返回是否挂了。
+# 示例的风格优先级：1 = 不含裸指针/运行时原语，0 = 含。
+# 「用法」是给模型照着写的；挂一条 ptr_read_ptr(ptr_add(...)) 会反向教坏风格。
+fn ckb_example_rank(s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return 0
+    when ckb_contains_ci(s, "hub_ptr_") == 1:
+        return 0
+    when ckb_contains_ci(s, "ptr_add(") == 1:
+        return 0
+    when ckb_contains_ci(s, "ptr_read_") == 1:
+        return 0
+    when ckb_contains_ci(s, "ptr_write_") == 1:
+        return 0
+    when ckb_contains_ci(s, "hub_mem") == 1:
+        return 0
+    when ckb_contains_ci(s, "hub_alloc") == 1:
+        return 0
+    when ckb_contains_ci(s, "hub_free(") == 1:
+        return 0
+    return 1
+
+fn ckb_example_try(idx: Ptr, name: Ptr, path: Ptr, ln: I32, src: Ptr, ls: I32, le: I32) -> I32:
+    let u: Ptr = ckb_find_name(idx, CKB_UNIT_FN, name)
+    when u == 0:
+        return 0
+    when ckb_unit_line(u) == ln && hub_str_eq(ckb_unit_file(u), path) == true:
+        return 0
+    let v: CkbUnit = *(u as *CkbUnit)
+    let fs: I32 = ckb_line_first_nonspace(src, ls, le)
+    let mut_le: I32 = le
+    loop:
+        when mut_le <= fs:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(src, mut_le - 1)) as I32
+        when c != 32 && c != 9 && c != 13:
+            break
+        mut_le = mut_le - 1
+    let wlen: I32 = mut_le - fs
+    when wlen <= 0:
+        return 0
+    let cap: I32 = wlen
+    when cap > CKB_EXAMPLE_MAX:
+        cap = CKB_EXAMPLE_MAX
+    let buf: Ptr = ptr_calloc((cap + 1) as U64, 1)
+    when buf == 0:
+        return 0
+    ptr_memcpy(buf, ptr_add(src, fs), cap as U64)
+    let rank: I32 = ckb_example_rank(buf)
+    when v.example != 0:
+        when ckb_example_rank(v.example) >= rank:
+            ptr_free(buf)
+            return 0
+        tool_heap_free(v.example)
+    v.example = tool_heap_dup_text(buf)
+    ptr_free(buf)
+    *(u as *CkbUnit) = v
+    return 1
+
+fn ckb_example_pass(idx: Ptr) -> I32:
+    let touched: I32 = 0
+    let nmbuf: Ptr = ptr_calloc(1, 128 as U64)
+    when nmbuf == 0:
+        return 0
+    let cur: Ptr = CKB_SCAN_HEAD
+    loop:
+        when cur == 0:
+            break
+        let path: Ptr = ptr_read_ptr(ptr_add(cur, 8))
+        let src: Ptr = hub_readfile(hub_from_cstr(path))
+        when src != 0 as Ptr:
+            let n: I32 = hub_strlen(src)
+            let i: I32 = 0
+            let ln: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                let ls: I32 = i
+                loop:
+                    when i >= n:
+                        break
+                    when ptr_read_u8(ptr_add(src, i)) as I32 == 10:
+                        break
+                    i = i + 1
+                let le: I32 = i
+                when i < n:
+                    i = i + 1
+                ln = ln + 1
+                let fs: I32 = ckb_line_first_nonspace(src, ls, le)
+                when fs < le && ptr_read_u8(ptr_add(src, fs)) as I32 != 35:
+                    let k: I32 = fs
+                    loop:
+                        let nxt: I32 = ckb_src_ident(src, k, le, nmbuf, 128)
+                        when nxt < 0:
+                            break
+                        when nxt < le && ptr_read_u8(ptr_add(src, nxt)) as I32 == 40:
+                            touched = touched + ckb_example_try(idx, nmbuf, path, ln, src, ls, le)
+                        k = nxt
+        cur = ptr_read_ptr(ptr_add(cur, 0))
+    ptr_free(nmbuf)
+    return touched
+
 fn ckb_scan_dir(idx: Ptr, root: Ptr, depth: I32, left: Ptr) -> I32:
     when idx == 0 || root == 0 || left == 0:
         return 0
@@ -787,6 +974,7 @@ fn ckb_scan_dir(idx: Ptr, root: Ptr, depth: I32, left: Ptr) -> I32:
             when hub_dir_is_dir(ent) == 0:
                 let full: Ptr = hub_format("%s/%s" as Ptr, root, nm)
                 when ckb_path_is_bs(full) == 1:
+                    ckb_path_record(full)
                     got = got + ckb_scan_file(idx, full)
                     *(left as *I32) = *(left as *I32) - 1
     hub_closedir(dir)
@@ -815,7 +1003,12 @@ fn ckb_scan_tree(idx: Ptr, root: Ptr) -> I32:
     when box == 0:
         return TOOL_ERR_ROW
     *(box as *I32) = CKB_TREE_FILE_MAX
+    # 第二遍（挂用法）要重读这些文件：先清旧表，扫完再清一次
+    ckb_path_free_all()
     let got: I32 = ckb_scan_dir(idx, root, 1, box)
+    when got > 0:
+        ckb_example_pass(idx)
+    ckb_path_free_all()
     when got <= 0:
         return CKB_ERR_NOTFOUND
     return got
@@ -1087,6 +1280,48 @@ fn ckb_render_cap(out_cap: I32) -> I32:
         return CKB_RENDER_CAP
     return out_cap
 
+# 单元所属层级标签：给模型一个「这是 L1 原语还是 L4 能力」的直接读数。
+# 路径可能是相对的（L4-domain/…）也可能是绝对的（/root/bshubit/L4-domain/…），
+# 所以用包含而不是前缀；ckb_contains_ci 的 needle 必须小写。
+fn ckb_suffix(s: Ptr, suf: Ptr) -> Bool:
+    let ns: I32 = hub_strlen(s)
+    let nf: I32 = hub_strlen(suf)
+    when nf > ns:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        when ptr_read_u8(ptr_add(s, ns - nf + i)) != ptr_read_u8(ptr_add(suf, i)):
+            return false
+        i = i + 1
+    return true
+
+fn ckb_layer_tag(f: Ptr) -> Ptr:
+    when f == 0 as Ptr:
+        return "?" as Ptr
+    when ckb_contains_ci(f, "l1-base/") == 1:
+        return "L1" as Ptr
+    when ckb_contains_ci(f, "l2-structure/") == 1:
+        return "L2" as Ptr
+    when ckb_contains_ci(f, "l3-interaction/") == 1:
+        return "L3" as Ptr
+    when ckb_contains_ci(f, "l4-domain/") == 1:
+        return "L4" as Ptr
+    when ckb_contains_ci(f, "l5-pipe/") == 1:
+        return "L5" as Ptr
+    when ckb_contains_ci(f, "l6-app/") == 1:
+        return "L6" as Ptr
+    when ckb_contains_ci(f, "bootcompiler/") == 1:
+        return "RT" as Ptr
+    when ckb_contains_ci(f, "tests/") == 1:
+        return "TEST" as Ptr
+    when ckb_contains_ci(f, "plans/") == 1:
+        return "PLAN" as Ptr
+    when ckb_suffix(f, "core.bs" as Ptr) == true:
+        return "CORE" as Ptr
+    return "?" as Ptr
+
 fn ckb_render(pack: Ptr, out_cap: I32) -> Ptr:
     let cap: I32 = ckb_render_cap(out_cap)
     let buf: Ptr = tool_heap_zero(cap)
@@ -1099,12 +1334,18 @@ fn ckb_render(pack: Ptr, out_cap: I32) -> Ptr:
         when i >= n:
             break
         let u: Ptr = ckb_results_at(pack, i)
-        let line: string = hub_format("%s %s (%s:%d)\n  %s\n" as Ptr,
+        let line: string = hub_format("%s %s [%s] (%s:%d)\n  %s\n" as Ptr,
                                       ckb_kind_name(ckb_unit_kind(u) as U8),
                                       ckb_or_empty(ckb_unit_name(u)),
+                                      ckb_layer_tag(ckb_unit_file(u)),
                                       ckb_or_empty(ckb_unit_file(u)),
                                       ckb_unit_line(u),
                                       ckb_sig_one_line(u))
+        # 用法示例：函数取第二遍扫到的真实调用点，模块取头注释的 @usage。
+        # 模型查到签名之后最想知道的就是「怎么调」，这一行就是答案。
+        let ex: Ptr = ckb_unit_example(u)
+        when ex != 0 && hub_strlen(ex) > 0:
+            line = hub_format("%s  用法: %s\n" as Ptr, line, ex)
         let ln: I32 = hub_strlen(line as Ptr)
         when w + ln + 1 >= cap:
             # 一行都没装下时，宁可交回首行的截断前缀也不交回空串：
@@ -1188,6 +1429,15 @@ fn ckb_detail(idx: Ptr, name: Ptr, out_cap: I32) -> Ptr:
     when hn + bn + 1 < cap:
         ptr_memcpy(ptr_add(buf, hn), body, bn as U64)
         hn = hn + bn
+    # 用法示例（函数取真实调用点、模块取 @usage）：api_detail 是模型落笔前
+    # 最后一次确认的地方，只给签名等于把「怎么调」又留给它猜。
+    let ex: Ptr = ckb_unit_example(cur)
+    when ex != 0 as Ptr && hub_strlen(ex) > 0:
+        let use: Ptr = hub_format("\n用法: %s" as Ptr, ex) as Ptr
+        let un: I32 = hub_strlen(use)
+        when hn + un + 1 < cap:
+            ptr_memcpy(ptr_add(buf, hn), use, un as U64)
+            hn = hn + un
     ptr_write_u8(ptr_add(buf, hn), 0 as U8)
     return buf
 

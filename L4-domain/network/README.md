@@ -44,12 +44,12 @@
 | HTTP | net_tcp_http_realtime.bs | example.com | 200 响应/头部解析 |
 | HTTP2/HPACK | net_http2_realtime.bs | 本地验证 | 头压缩编解码/静态表 |
 | SSH | net_ssh_realtime.bs | 本地 sshd:22 | 版本协商 |
-| MQTT | net_mqtt_realtime.bs | broker.emqx.io:1883 | 连接/发布/订阅 |
+| MQTT | net_mqtt_realtime.bs | broker.emqx.io:1883（离线回显：`tests/tools/mqtt_echo_broker.py`） | 连接/发布/订阅 |
 | SMTP | net_smtp_realtime.bs | 本地 SMTP | EHLO/QUIT |
 | POP3 | net_pop3_realtime.bs | pop.163.com:110 | 登录/NOOP/STAT/QUIT |
 | IMAP | net_imap_realtime.bs | imap.163.com:143 | LOGIN/NOOP/LOGOUT |
 | FTP | net_ftp_realtime.bs | ftp.gnu.org:21 | 匿名登录/命令交互 |
-| WebSocket | net_ws_realtime.bs | 本地 ws:9001 | 握手/帧收发 |
+| WebSocket | net_ws_realtime.bs | 本地 ws:9001（`tests/tools/ws_echo_server.py 9001`） | 握手/帧收发 |
 | SSE | net_sse_realtime.bs | 本地 SSE:9002 | 事件解析 |
 | TLS | net_tls_realtime.bs | 本地 OpenSSL:8443 | 加密握手 |
 
@@ -133,3 +133,4 @@ cd /root/bshubit
 
 - 逻辑测试：`tests/cases/net_l4_comprehensive.bs`、`net_l4_ssh_hpack.bs`
 - 真实网络测试：`net_dns/tcp/http/ssh/mqtt/smtp/pop3/imap/ftp/ws/sse/tls/http2_realtime.bs`
+- 离线管道门禁：`net_ws_pipe.bs`、`net_mqtt_pipe.bs`（分别配 `ws_echo_server.py`、`mqtt_echo_broker.py`，无需外网）

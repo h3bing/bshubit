@@ -46,6 +46,8 @@ import "L6-app/agent/session.bs"
 import "L6-app/agent/memory/wire.bs"
 import "L6-app/agent/orchestrator.bs"
 import "L6-app/agent/prompt_build.bs"
+import "L6-app/agent/tools/tool_plan.bs"
+import "L6-app/agent/subagent.bs"
 import "L6-app/agent/ui_page.bs"
 import "L6-app/agent/ui_chat.bs"
 import "L6-app/agent/ui_stream.bs"
@@ -101,7 +103,7 @@ view HostChan:                                    # HUB_HOST_CHANNEL = 1241，SI
 # 换掉一整类 use-after-free。
 const HOST_CHAN_SIZE = 64
 
-view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 216
+view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 224
     header: HubHeader @ 0
     store: Ptr @ 32                               # <store>/<account>/<id>.json 的 store
     account: Ptr @ 40                             # 建宿主时就用白名单判过
@@ -150,8 +152,59 @@ view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE
     last_reason: Ptr @ 216                        # §329：上一条 handler 失败的有界原因文本（宿主分配，256 上限）；0 = 无
 const AGENT_HOST_SIZE = 224
 
+# 活宿主登记表（2026-12-14）：只存指针值，**在命中之前绝不读 h**。
+# 为什么要有：host_is_host 原先直接读 h 的头部，而 h 被 host_free 之后那块内存可能
+# 已被解除映射（HEAPGUARD guard 档实测 agent_host / agent_multi 当场 SIGSEGV）或被复用。
+# 登记表把「是不是活宿主」变成对自己这张表的比较；只有与表里某个指针**相等**时才解引用。
+# 节点走 tool_heap（与宿主同一条堆），host_new 登记、host_free 摘除。
+view HostLive:
+    next: Ptr @ 0
+    host: Ptr @ 8
+const HOST_LIVE_SIZE = 16
+let HOST_LIVE: Ptr = 0 as Ptr
+
+fn host_live_add(h: Ptr) -> I32:
+    let n: Ptr = tool_heap_zero(HOST_LIVE_SIZE)
+    when n == 0:
+        return -1
+    *(n as *HostLive) = HostLive { next: HOST_LIVE, host: h }
+    HOST_LIVE = n
+    return 0
+
+fn host_live_drop(h: Ptr):
+    let prev: Ptr = 0 as Ptr
+    let cur: Ptr = HOST_LIVE
+    loop:
+        when cur == 0:
+            return
+        let v: HostLive = *(cur as *HostLive)
+        when v.host == h:
+            when prev == 0:
+                HOST_LIVE = v.next
+            else:
+                let pv: HostLive = *(prev as *HostLive)
+                pv.next = v.next
+                *(prev as *HostLive) = pv
+            tool_heap_free(cur)
+            return
+        prev = cur
+        cur = v.next
+
+fn host_live_has(h: Ptr) -> I32:
+    let cur: Ptr = HOST_LIVE
+    loop:
+        when cur == 0:
+            break
+        when (*(cur as *HostLive)).host == h:
+            return 1
+        cur = (*(cur as *HostLive)).next
+    return 0
+
 fn host_is_host(h: Ptr) -> I32:
     when h == 0:
+        return 0
+    # 先查登记表：不在表里 ⇒ 直接 0，不碰 h（这可能是一个已释放的指针）
+    when host_live_has(h) == 0:
         return 0
     when (*(h as *AgentHost)).header.type != HUB_AGENT_HOST:
         return 0
@@ -470,6 +523,157 @@ fn host_user_model(h: Ptr) -> Ptr:
     when host_is_host(h) == 0:
         return 0 as Ptr
     return (*(h as *AgentHost)).model
+# ----------------------------------------------------------------
+# 计划文件（P0-3）：<store>/<account>/plan_<session>.txt
+# 只存计划申报原文；节点状态由本轮证据重判。
+# ----------------------------------------------------------------
+fn host_plan_path(store: Ptr, account: Ptr, id: Ptr) -> Ptr:
+    return hub_format("%s/%s/plan_%s.txt" as Ptr, store, account, id) as Ptr
+
+# 未完成就落档，返回 1；完成 / 没有计划就删文件，返回 0。
+# 档里是 {"nodes": <申报原文>, "state": [{id,st,at,vd,err?}, ...]}：
+# 只存原文的话，恢复出来的树所有节点都是 pending，已完成的工作要重做一遍。
+fn host_plan_save(ctx: Ptr, path: Ptr) -> I32:
+    let fp: Ptr = tool_ctx_plan(ctx)
+    when fp != 0 as Ptr && (tree_plan_passed(fp) != 1 || tree_plan_left(fp) != 0):
+        let txt: Ptr = tool_plan_last_text()
+        when txt != 0 as Ptr && hub_strlen(txt) > 0:
+            let a: Ptr = ir_arena_create(64)
+            when a != 0 as Ptr:
+                let root: U64 = ir_map(a)
+                ir_append_child(a, root, ir_pair(a, "nodes" as Ptr, ir_text(a, txt)))
+                let arr: U64 = ir_seq(a)
+                let pv: TaskPlan = *(fp as *TaskPlan)
+                let cur: Ptr = pv.nodes
+                loop:
+                    when cur == 0:
+                        break
+                    let nv: TaskNode = *(cur as *TaskNode)
+                    let bm: U64 = ir_map(a)
+                    ir_append_child(a, bm, ir_pair(a, "id" as Ptr, ir_text(a, nv.id)))
+                    ir_append_child(a, bm, ir_pair(a, "st" as Ptr, ir_int(a, nv.state as I64)))
+                    ir_append_child(a, bm, ir_pair(a, "at" as Ptr, ir_int(a, nv.attempts as I64)))
+                    ir_append_child(a, bm, ir_pair(a, "vd" as Ptr, ir_int(a, nv.verdict as I64)))
+                    when nv.err != 0 as Ptr:
+                        ir_append_child(a, bm, ir_pair(a, "err" as Ptr, ir_text(a, nv.err)))
+                    ir_append_child(a, arr, bm)
+                    cur = nv.next
+                ir_append_child(a, root, ir_pair(a, "state" as Ptr, arr))
+                ir_set_root(a, root)
+                let m: Ptr = ir_model_create(a)
+                when m != 0 as Ptr:
+                    let sl: HubSlice = json_encode(m)
+                    let nn: I32 = slice_len(sl)
+                    let sv: HubSlice = sl
+                    let buf: Ptr = ptr_calloc((nn + 1) as U64, 1 as U64)
+                    let ok: Bool = false
+                    when buf != 0:
+                        when nn > 0:
+                            ptr_memcpy(buf, sv.data, nn as U64)
+                        ok = hub_writefile(hub_from_cstr(path), hub_from_cstr(buf))
+                        ptr_free(buf)
+                    ir_model_free(m)
+                    ptr_free(m)
+                    when ok == true:
+                        return 1
+    hub_unlink(path)
+    return 0
+
+# 有存档就重放安装并恢复节点状态，返回 1；没有回 0；存档坏了回 -1（失败结果已释放）。
+# 兼容旧格式：不是 '{' 开头就当纯计划原文。
+fn host_plan_load(ctx: Ptr, path: Ptr) -> I32:
+    let saved: Ptr = hub_readfile(hub_from_cstr(path))
+    when saved == 0 as Ptr || hub_strlen(saved) <= 0:
+        return 0
+    when ptr_read_u8(saved) != 123:                 # 不是 '{'：旧格式
+        let r0: Ptr = tool_plan_install_text(ctx, saved)
+        when r0 != 0 as Ptr:
+            tool_result_free(r0)
+            return -1
+        return 1
+    let m: Ptr = json_decode(saved, hub_strlen(saved))
+    when m == 0 as Ptr:
+        return -1
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let nh: U64 = ir_map_find(a, root, "nodes" as Ptr)
+    let sth: U64 = ir_map_find(a, root, "state" as Ptr)
+    let rc: I32 = 1
+    when nh == 0 as U64:
+        rc = -1
+    else:
+        let r0: Ptr = tool_plan_install_text(ctx, ir_text_of(a, nh))
+        when r0 != 0 as Ptr:
+            tool_result_free(r0)
+            rc = -1
+    when rc == 1 && sth != 0 as U64 && ir_kind(a, sth) == IR_KIND_SEQ:
+        let pp: Ptr = tool_ctx_plan(ctx)
+        let cnt: I32 = ir_child_count(a, sth) as I32
+        let i: I32 = 0
+        loop:
+            when i >= cnt:
+                break
+            let bm: U64 = ir_child_at(a, sth, i)
+            let idh: U64 = ir_map_find(a, bm, "id" as Ptr)
+            when idh != 0 as U64:
+                let sth1: U64 = ir_map_find(a, bm, "st" as Ptr)
+                let ath: U64 = ir_map_find(a, bm, "at" as Ptr)
+                let vdh: U64 = ir_map_find(a, bm, "vd" as Ptr)
+                let erh: U64 = ir_map_find(a, bm, "err" as Ptr)
+                let stv: U8 = 0 as U8
+                let atv: I32 = 0
+                let vdv: U8 = 0 as U8
+                when sth1 != 0 as U64:
+                    stv = ir_int_of(a, sth1) as U8
+                when ath != 0 as U64:
+                    atv = ir_int_of(a, ath) as I32
+                when vdh != 0 as U64:
+                    vdv = ir_int_of(a, vdh) as U8
+                let ep: Ptr = 0 as Ptr
+                when erh != 0 as U64:
+                    ep = ir_text_of(a, erh)
+                tree_node_restore(pp, ir_text_of(a, idh), stv, atv, vdv, ep)
+            i = i + 1
+    ir_model_free(m)
+    ptr_free(m)
+    return rc
+
+# 子智能体的启动参数：只有宿主知道端点/模型/工作区。
+# 凭据**不进 argv**：子进程继承 BSAGENT_AUTH（见 plans/subagents.md）。
+fn host_build_subcfg(hv: AgentHost, s: Ptr) -> Ptr:
+    when hv.endpoint == 0 as Ptr || hv.model == 0 as Ptr || hv.transport == 0 as Ptr || hv.ws_root == 0 as Ptr || hv.store == 0 as Ptr || hv.account == 0 as Ptr:
+        return 0 as Ptr
+    let ep: LlmEndpoint = *(hv.endpoint as *LlmEndpoint)
+    let exe: Ptr = hub_format("%s/bsagent" as Ptr, hub_exe_dir()) as Ptr
+    let sub_acct: Ptr = hub_format("%s-sub" as Ptr, hv.account) as Ptr
+    let port: Ptr = hub_format("%d" as Ptr, ep.port) as Ptr
+    let av: Ptr = ptr_calloc(24, 8 as U64)
+    when av == 0 as Ptr:
+        return 0 as Ptr
+    let k: I32 = 0
+    *(ptr_add(av, k * 8) as *Ptr) = exe; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--store" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = hv.store; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--account" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = sub_acct; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--ws" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = hv.ws_root; k = k + 1
+    when hv.cc != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--cc" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = hv.cc; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--model" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = hv.model; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--transport" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = hv.transport; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--host" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = ep.host; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--port" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = port; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--path" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = ep.path; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = 0 as Ptr
+    return subcfg_new(exe, av)
+
 fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     let id: Ptr = host_param_text(req, "id" as Ptr)
     let text: Ptr = host_param_text(req, "text" as Ptr)
@@ -510,6 +714,14 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
         tool_ctx_set_cc(ctx, hv.cc)
     when hv.out_cap > 0:
         tool_ctx_set_out_cap(ctx, hv.out_cap)
+    # 断点续跑：上一轮没跑完的计划从 <store>/<account>/plan_<id>.txt 重放。
+    # 只恢复结构（节点状态由本轮证据重判）—— 会话历史里已有「做过什么」。
+    let plan_path: Ptr = host_plan_path(hv.store, hv.account, id)
+    host_plan_load(ctx, plan_path)
+    # 子智能体的启动参数（没有就表示本宿主不许起子会话）
+    let subcfg: Ptr = host_build_subcfg(hv, s)
+    when subcfg != 0 as Ptr:
+        tool_ctx_set_subcfg(ctx, subcfg)
     session_clear_cancel(s)
     # ★这里原先每轮调 mem_wire_note_user(s, text)，把用户的话自动沉淀成偏好。本轮撤掉。
     #   理由不是「实现有 bug」，而是「归类从一开始就不对」：
@@ -595,6 +807,9 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when prog != 0 as Ptr:
         ptr_free(prog)
     session_note_turn(s, (*(budget as *LoopBudget)).tokens_used)
+    # 计划持久化：没跑完就把申报原文留给下一轮；跑完（或没有计划）就清掉。
+    host_plan_save(ctx, plan_path)
+    subcfg_free(subcfg)
     tool_ctx_free(ctx)
     tool_budget_free(budget)
     let r: U64 = host_map(o)
@@ -1454,6 +1669,13 @@ fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
     v.out_cap = TOOL_CTX_OUT_CAP
     v.cc = 0 as Ptr
     *(p as *AgentHost) = v
+    when host_live_add(p) != 0:
+        # 登记不了 ⇒ 之后每个 host_is_host 都会把它当假的；只能就地清掉
+        tool_heap_free(v.store)
+        tool_heap_free(v.account)
+        tool_heap_free(v.ws_root)
+        tool_heap_free(p)
+        return 0 as Ptr
     when v.store == 0 || v.account == 0 || v.ws_root == 0:
         host_free(p)
         return 0 as Ptr
@@ -1630,5 +1852,6 @@ fn host_free(h: Ptr):
     # 0xC0000374 HEAP_CORRUPTION 的源头。清零后再 free，误用与二次释放都会被
     # host_is_host 的守卫挡住。
     *(ptr_add(h, 0) as *U16) = 0 as U16
+    host_live_drop(h)
     tool_heap_free(h)
     return

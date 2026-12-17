@@ -355,3 +355,130 @@ fn proc_capture_exit(raw: I32) -> I32:
     when sig != 0:
         return 128 + sig
     return (raw / 256) - ((raw / 65536) * 256)
+
+# ----------------------------------------------------------------
+# 九、双向 stdio 子进程（MCP / 插件 / 长驻外部工具）
+# ----------------------------------------------------------------
+# 形状取自 L6-app/gui/agent_channel.bs 的父子管道（那是 bsclientgui ↔ bsagent
+# 对端通信的既有实现）：两条 pipe + fork + 子进程 dup2 到 0/1 + execvp；
+# 父进程留下写端 FILE* 与读端 fd。读端置非阻塞，调用方用 subproc_read 循环拉。
+# stderr 不并进 stdout：MCP 这类协议把 stdout 当协议通道，日志必须留在 stderr。
+view HubSubproc:                                    # 载体视图，无头部，SIZE 24
+    pid:   I32 @ 0
+    in_f:  Ptr @ 8       # FILE*，写子进程 stdin
+    out_fd: I32 @ 16     # 读子进程 stdout（非阻塞）
+    err:   U8  @ 20
+
+const HUB_SUBPROC_SIZE = 24
+
+# argv 是调用方拼好的 NULL 结尾 char* 数组（8 字节一项）。
+fn subproc_spawn(exe: Ptr, argv: Ptr) -> Ptr:
+    when exe == 0 || argv == 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1, HUB_SUBPROC_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let cfd: Ptr = ptr_calloc(2, 4 as U64)
+    let pfd: Ptr = ptr_calloc(2, 4 as U64)
+    when cfd == 0 || pfd == 0:
+        when cfd != 0: ptr_free(cfd)
+        when pfd != 0: ptr_free(pfd)
+        ptr_free(p)
+        return 0 as Ptr
+    when hub_sys_pipe(cfd) != 0:
+        ptr_free(cfd); ptr_free(pfd); ptr_free(p)
+        return 0 as Ptr
+    when hub_sys_pipe(pfd) != 0:
+        hub_close_fd(*(cfd as *I32)); hub_close_fd(*(ptr_add(cfd, 4) as *I32))
+        ptr_free(cfd); ptr_free(pfd); ptr_free(p)
+        return 0 as Ptr
+    let c_r: I32 = *(cfd as *I32)
+    let c_w: I32 = *(ptr_add(cfd, 4) as *I32)
+    let p_r: I32 = *(pfd as *I32)
+    let p_w: I32 = *(ptr_add(pfd, 4) as *I32)
+    ptr_free(cfd)
+    ptr_free(pfd)
+    let pid: I32 = hub_fork()
+    when pid < 0:
+        hub_close_fd(c_r); hub_close_fd(c_w); hub_close_fd(p_r); hub_close_fd(p_w)
+        ptr_free(p)
+        return 0 as Ptr
+    when pid == 0:
+        # 自成会话/进程组：父侧超时时可以整组杀，不会连累父进程
+        hub_setsid()
+        hub_dup2(c_r, 0)
+        hub_dup2(p_w, 1)
+        hub_close_fd(c_r); hub_close_fd(c_w); hub_close_fd(p_r); hub_close_fd(p_w)
+        hub_execvp(exe, argv)
+        hub_exit(127)
+        return 0 as Ptr
+    hub_close_fd(c_r)
+    hub_close_fd(p_w)
+    hub_fd_set_nonblock(p_r, 1)
+    let f: Ptr = hub_fdopen(c_w, "w" as Ptr)
+    let v: HubSubproc
+    v.pid = pid
+    v.in_f = f
+    v.out_fd = p_r
+    v.err = 0 as U8
+    when f == 0:
+        v.err = 1 as U8
+    *(p as *HubSubproc) = v
+    return p
+
+fn subproc_send(p: Ptr, text: Ptr) -> I32:
+    when p == 0 || text == 0:
+        return -1
+    let v: HubSubproc = *(p as *HubSubproc)
+    when v.in_f == 0 || v.err != 0:
+        return -1
+    hub_fprintf(v.in_f, "%s" as Ptr, text)
+    hub_fflush(v.in_f)
+    return hub_strlen(text)
+
+fn subproc_read(p: Ptr, buf: Ptr, cap: I32) -> I32:
+    when p == 0 || buf == 0 || cap <= 0:
+        return -1
+    let v: HubSubproc = *(p as *HubSubproc)
+    when v.out_fd < 0:
+        return -1
+    return hub_fd_read(v.out_fd, buf, cap)
+
+# 关 stdin、关读端、回收子进程（等它退出）。返回 waitpid 的读数。
+fn subproc_close(p: Ptr) -> I32:
+    when p == 0:
+        return -1
+    let v: HubSubproc = *(p as *HubSubproc)
+    when v.in_f != 0:
+        hub_fclose(v.in_f)
+        v.in_f = 0 as Ptr
+    when v.out_fd >= 0:
+        hub_close_fd(v.out_fd)
+        v.out_fd = -1
+    *(p as *HubSubproc) = v
+    let st: Ptr = ptr_calloc(1, 4 as U64)
+    when st == 0:
+        return -1
+    # 有界回收：子进程若不理 stdin EOF，2 秒后杀**整个进程组**（spawn 时 setsid）
+    # 再收一次，绝不让一次工具调用把 agent 挂死。
+    let rc: I32 = 0
+    let tries: I32 = 0
+    loop:
+        rc = hub_waitpid(v.pid, st, 1)          # WNOHANG
+        when rc != 0:
+            break
+        when tries >= 100:
+            hub_kill(0 - v.pid, 9)
+            rc = hub_waitpid(v.pid, st, 0)
+            break
+        hub_sleep_ms(20 as U32)
+        tries = tries + 1
+    ptr_free(st)
+    return rc
+
+fn subproc_free(p: Ptr) -> Void:
+    when p == 0:
+        return
+    subproc_close(p)
+    ptr_free(p)
+    return

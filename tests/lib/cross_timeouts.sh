@@ -1,5 +1,7 @@
-# tests/lib/cross_timeouts.sh —— 全语料差分那三道门**共用**的两个天花板。
-# 被 `codegen_cross.sh` / `bshost_cross.sh` / `compile_pipe_cross.sh` source。
+# tests/lib/cross_timeouts.sh —— 全语料差分那三道门 + tests/run.sh**共用**的天花板与组级杀。
+# 被 `codegen_cross.sh` / `bshost_cross.sh` / `compile_pipe_cross.sh` 与 `tests/run.sh` source。
+# ★`tests/run.sh` 在 source 之前已把自己的 `CASE_TIMEOUT` 设成 400，所以下面那句 240 默认值
+#   不会落到它头上（改 run.sh 的预算仍只需改 run.sh 一处）。
 # ★放在 `tests/lib/` 而不是 `tests/` 下：`tests/*.sh` 这个计数在 README / ARCH_REVIEW 的
 #   历史读数里出现过（「`tests/*.sh` 仍 34 道」），多一个**不被当作门**的文件不该去动它。
 #
@@ -45,7 +47,10 @@ cross_pg_timeout() {
     local tries=0
     while [ "$tries" -lt 50 ]; do
         pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
-        [ -n "$pgid" ] && { [ -z "$self_pgid" ] || [ "$pgid" != "$self_pgid" ]; } && break
+        # ★进程已经退出时 `ps` 回空：立刻收手，不要再等满 50 次（2026-12-14 实测：
+        #   旧写法对一条瞬间结束的命令固定多花 1 秒，run.sh 三百多案就是几分钟）。
+        [ -n "$pgid" ] || break
+        [ -z "$self_pgid" ] || [ "$pgid" != "$self_pgid" ] && break
         sleep 0.02
         tries=$((tries + 1))
     done
@@ -67,6 +72,15 @@ cross_pg_timeout() {
     local wfd=${CPG_WD[1]}
     local rc=0
     wait "$pid"; rc=$?
+    # ★正常退出也要收尸（2026-12-14 实测）：`redis_tls` 案正常 PASS 之后，同组一个
+    #   `bshost` 孙进程被 PID 1 收养继续存活 —— 组级杀只在**超时**那条路上开枪。
+    #   组里还有人就先 TERM 再 KILL；没人时 `kill -0` 一次即返回，不拖慢正常路径。
+    if kill -0 -- "-$pgid" 2>/dev/null; then
+        kill -TERM -- "-$pgid" 2>/dev/null
+        local i=0
+        while kill -0 -- "-$pgid" 2>/dev/null && [ "$i" -lt 10 ]; do sleep 0.1; i=$((i + 1)); done
+        kill -KILL -- "-$pgid" 2>/dev/null
+    fi
     printf '.\n' >&"$wfd" 2>/dev/null || true
     wait "$watchdog" 2>/dev/null
     exec {wfd}>&-

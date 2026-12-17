@@ -13,10 +13,84 @@ import "core.bs"
 import "L1-base/hub_ptr.bs"
 import "L6-app/agent/tool_ctx.bs"
 import "L6-app/agent/tool_args.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/session.bs"
 import "L6-app/agent/tools/tool_common.bs"
 
 # 单文件读取硬上限：守卫还会按 out_cap 二次截断，这里是「不读爆内存」的第一道
 const TOOL_READ_MAX = 262144
+# 图片附件上限：data URL 会整段进上下文，256KB 的图约 340KB 文本，太大。
+# 64KB 原图 ≈ 87KB base64 ≈ 2 万多 token，是「看一眼渲染结果」的合理量级。
+const TOOL_IMG_MAX = 65536
+
+fn tr_push(s: HubSlice, t: Ptr) -> Void:
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+# 魔数判图片类型；不是图片回 0。
+fn tr_img_mime(d: Ptr, n: I32) -> Ptr:
+    when d == 0 as Ptr || n < 4:
+        return 0 as Ptr
+    let b0: I32 = hub_ptr_read_u8(hub_ptr_add(d, 0)) as I32
+    let b1: I32 = hub_ptr_read_u8(hub_ptr_add(d, 1)) as I32
+    let b2: I32 = hub_ptr_read_u8(hub_ptr_add(d, 2)) as I32
+    let b3: I32 = hub_ptr_read_u8(hub_ptr_add(d, 3)) as I32
+    when b0 == 137 && b1 == 80 && b2 == 78 && b3 == 71:
+        return "image/png" as Ptr
+    when b0 == 255 && b1 == 216 && b2 == 255:
+        return "image/jpeg" as Ptr
+    when b0 == 71 && b1 == 73 && b2 == 70 && b3 == 56:
+        return "image/gif" as Ptr
+    when b0 == 66 && b1 == 77:
+        return "image/bmp" as Ptr
+    when b0 == 82 && b1 == 73 && b2 == 70 && b3 == 70 && n >= 12:
+        when hub_ptr_read_u8(hub_ptr_add(d, 8)) as I32 == 87 && hub_ptr_read_u8(hub_ptr_add(d, 9)) as I32 == 69:
+            return "image/webp" as Ptr
+    return 0 as Ptr
+
+# 图片且有会话：把 data URL 作为 USER_RAW 内容数组推进日志，回一句话。
+# 回 0 = 不是图片 / 没有会话（调用方退回文本读取）。
+fn tr_attach(ctx: Ptr, abs: Ptr, body: Ptr, size: I32) -> Ptr:
+    let mime: Ptr = tr_img_mime(body, size)
+    when mime == 0 as Ptr:
+        return 0 as Ptr
+    when ctx == 0 as Ptr:
+        return 0 as Ptr
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    when cx.session == 0 as Ptr:
+        return 0 as Ptr
+    let log: Ptr = session_log(cx.session)
+    when log == 0 as Ptr:
+        return 0 as Ptr
+    when size > TOOL_IMG_MAX:
+        return tool_result_fail(TOOL_ERR_OUTPUT,
+            hub_format("read: 图片 %d 字节超附件上限 %d（data URL 会整段进上下文）；请缩小画布/尺寸后再读" as Ptr,
+                       size, TOOL_IMG_MAX) as Ptr)
+    let b64: Ptr = base64_encode(body, size)
+    when b64 == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_OUTPUT, "read: 图片 base64 编码失败" as Ptr)
+    let durl: Ptr = hub_format("data:%s;base64,%s" as Ptr, mime, b64) as Ptr
+    let s: HubSlice = slice_create(1, 256)
+    tr_push(s, "[{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(s, hub_format("附件：%s" as Ptr, abs) as Ptr)
+    tr_push(s, "},{\"type\":\"image_url\",\"image_url\":{\"url\":" as Ptr)
+    json_write_quoted(s, durl)
+    tr_push(s, "}}]" as Ptr)
+    slice_wbyte(s, 0)
+    let sv: HubSlice = s
+    msg_log_push(log, MSG_ROLE_USER_RAW, sv.data, 0 as Ptr)
+    return tool_result_text(hub_format("已把图片附到上下文：%s（%d 字节，%s）" as Ptr, abs, size, mime) as Ptr)
 
 # 入参：{ path: 必填 }
 # 返回：ToolResult{ ok, code, data=文件内容, bytes }
@@ -42,6 +116,13 @@ fn tool_read_call(ctx: Ptr, args: Ptr) -> Ptr:
         let m3: Ptr = hub_format("read: 读取失败 path=%s" as Ptr, abs) as Ptr
         tool_heap_free(abs)
         return tool_result_fail(TOOL_ERR_CALL, m3)
+    # 图片 + 有会话：回灌给模型看，而不是把二进制当文本交出去
+    let sz: I32 = size as I32
+    when tr_img_mime(body, sz) != 0 as Ptr:
+        let at: Ptr = tr_attach(ctx, abs, body, sz)
+        when at != 0 as Ptr:
+            tool_heap_free(abs)
+            return at
     let dup: Ptr = hub_heap_dup(body)
     let n: I32 = hub_strlen(dup)
     tool_heap_free(abs)

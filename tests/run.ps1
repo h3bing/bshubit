@@ -131,7 +131,8 @@ foreach ($src in $sources) {
     }
 
     # ---- 单案执行（★实现层差异的集中地，语义对齐 run.sh L187）----
-    # run.sh: timeout 400 bshost src --run --quiet $extra >out 2>&1
+    # run.sh: cross_pg_timeout 400 bshost src --run --quiet $extra >out 2>&1
+    # （2026-12-14 起 run.sh 改用进程组级杀，见 tests/lib/cross_timeouts.sh）
     # ① 合并重定向：cmd /c 内层 `>file 2>&1`（流交错语义与 bash 同）；
     # ② 超时兜底：GNU timeout 无 Windows 原生等价 —— Start-Process + WaitForExit(ms)
     #    + taskkill /T /F（杀**进程树**：活服务案的后代不孤儿化，对应 run.sh §161 的

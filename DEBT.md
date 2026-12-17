@@ -49,6 +49,10 @@
 - 登记: 2026-11-16
 - 严重度: P1
 - 现状: `tests/bench.sh` 三档里，进离线门禁的两档（mock / socket）**都没有真模型** —— mock 档是 `tests/cases/agent_bench.bs:83` 一段写死的 JSON，socket 档是 `BENCH_LLM_MODEL=scripted` 的剧本服务。唯一有真模型的 live 档需要 `BENCH_LLM_HOST` / `BENCH_LLM_MODEL`，缺了就跳过。于是「BS 语言为提高生成成功率服务」这句主张**目前不可证伪**。
+  ★**2026-12-14 首次真模型实测**（LongCat-2.5，api.longcat.chat，1M 上下文）：
+  `tier=write conv=1`（11 轮 / 12 工具 / 34,400 tok）· `tier=change conv=1`（18 轮 / 16 工具 / 59,932 tok）·
+  `tier=review conv=0`（4 轮 / 4 工具 / 9,580 tok，`plan=0 left=1`）⇒ **三档收敛了两档**，
+  读数因此没有落盘，本条**未消**；但它第一次有了真读数，不再是「从未量过」。
 - 消账: 跑一次 `BENCH_LLM_HOST=<端点> BENCH_LLM_MODEL=<模型名> bash tests/bench.sh --live`，读数落到 `tests/bench/last_live.txt` 后 `bash tests/bench_live_owed.sh` 转绿；届时把本条改为「已量，读数见该文件」。
 
 ## D-02 `bench_live_owed.sh` 装了但不在任何门禁集里
@@ -94,11 +98,11 @@
 - 记录: 实测读数已录入 `tests/all_gates.sh` 头部表与三道内部注释；上限按「3 × 实测最大值」推导，现表为 **3060 / 6300 / 2700 秒**（codegen / bshost / pipe；旧写「3600 秒」是单次取整，与现行表不符，2026-11-26 同步）。首次 --full 即证明其价值：抓到了 CROSS_SHARD 小分片永远遇不到的运行段 SIGSEGV。
 - 消账: 复核命令 `bash tests/all_gates.sh --full`；读数已录入 `tests/all_gates.sh` 头部表。本条已清。
 
-## D-06 `bug.md` 单文件 3.6 MB / 37,423 行，新读者无法使用（数字 2026-11-26 现算）
+## D-06 `bug.md` 单文件 3.7 MB / 38,219 行，新读者无法使用（数字 2026-12-14 现算）
 
 - 登记: 2026-11-16
 - 严重度: P2
-- 现状: `bug.md` / `README.md` 的字节·行数·节数**一律现算**（`wc -c`/`wc -l`/`grep -c '^## §' bug.md`）—— 写死读数本身就在腐烂（2026-11-26 实测 `wc -c -l bug.md` = **3,647,192 字节 / 37,423 行**、`grep -c '^## §' bug.md` = **359** 个条目 / **212** 个唯一节号，`bug-index.md` 也是 212 个唯一节号；旧写「2.0 MB / 21,828 行 / 184 节 / 157 个唯一节号」是当时的读数，留作历史）。内容质量不低，但**单文件 2 MB 的缺陷账本**既无法被新读者通读，也无法被 diff 审阅。信息密度高 ≠ 可读。
+- 现状: `bug.md` / `README.md` 的字节·行数·节数**一律现算**（`wc -c`/`wc -l`/`grep -c '^## §' bug.md`）—— 写死读数本身就在腐烂（2026-12-14 实测 `wc -c -l bug.md` = **3,687,615 字节 / 38,219 行**、`grep -c '^## §' bug.md` = **383** 个条目 / **227** 个唯一节号（`tests/doc_index_sync.sh` 同一读数），`bug-index.md` 也是 227 个唯一节号；2026-11-26 的读数是 3,647,192 字节 / 37,423 行 / 359 个条目 / 212 个唯一节号，更早旧写「2.0 MB / 21,828 行 / 184 节 / 157 个唯一节号」是当时的读数，留作历史）。内容质量不低，但**单文件数 MB 的缺陷账本**既无法被新读者通读，也无法被 diff 审阅。信息密度高 ≠ 可读。
 - 消账: 已有 `bug-index.md`（生成器 `tests/tools/bug_index_hyphen_gen.py`，由 `tests/doc_index_sync.sh` 判它与 `bug.md` 的 `^## §` 集合逐条一致；§385 前该索引无生成器且停在 §300，门禁必然真红，现已闭合）。**本条要等 `bug.md` 真正按主题或按季度拆成多文件 + 一个索引**才算消账；索引只是让「现在能用」，不是拆分本身。
 
 ## D-07 33 个跳过件长期无主
@@ -119,7 +123,7 @@
 
 ---
 
-## D-08 L4–L6 有 335 个「全仓零引用」的顶层函数，尚未分类处置
+## D-08 L4–L6 有 350 个「全仓零引用」的顶层函数，尚未分类处置
 
 - 登记: 2026-11-23
 - 严重度: P2
@@ -132,6 +136,11 @@
 - 消账: 按 `bash tests/l46_consumers.sh --report` 的输出逐类处置（接线 / 删除 /
   登记理由），每处置一批就把对应行从基线摘除并在本条更新剩余数；剩余归零时本条
   按 DEBT.md 的口径改为「已消」。
+- 2026-12-14 复跑：`定义=5642 零引用=350 基线=350 新增=0`，`bash tests/l46_consumers.sh`
+  ⇒ `RESULT: PASS`。本轮登记 26 条：10 条生产 API/辅助（ODF/DOCX/XLSX/OOXML、
+  折行、旋转矩阵、场景 setter）+ 16 条 `*_codec()` 注册入口与 `gui_backend_init`
+  （后 16 条此前只被 `.scratch` 里的探针调用而「假活」；引用侧现已排除
+  `.scratch/.temp/tmp`）。**逐条分类仍未做，本条不销。**
 - 2026-12-12 决定（用户）：零引用函数**暂不处理**，以后可能还要用。分诊表
   `plans/dead_code_triage.md` 只作盘点，不作删除依据；基线维持现状。
 - 2026-12-10 复核：基线已重新同步到 **328 项**（摘除 14 条已不再零引用的旧登记；
@@ -198,7 +207,7 @@
      不注册 atexit（宿主 `tcc_delete` 后处理器地址即悬垂），只在 `compile_pipe_close`
      显式 reset，挂 reset 里两条路径才都覆盖。armed 时**无条件**印（hits=0 也印）——
      不印就等于判据缺席（§297）。
-  ② 新门 `tests/heapguard_gate.sh`（已进 `all_gates.sh`，第 32 道）：
+  ② 新门 `tests/heapguard_gate.sh`（已进 `all_gates.sh`；序号以 GATES 数组现算，不写死）：
      灵敏度档（确定性越界写 `hub_heap_alloc(8)`+`hub_set_byte(p,8,…)` 必须命中
      **且程序跑完** rc=0）+ 干净档（hits=0）+ 抽检 hub_path/vtt。
      实测 **PASS=4 FAIL=0**（2.315s，聚合器单跑 RESULT: PASS）；
@@ -225,6 +234,12 @@
   指针落在已解除映射的 guard 页里）。这类探针依赖「释放后内存仍可读」这条 UB；
   guard 档把它变成必崩。**要真正安全，调用方该在释放后把指针置 0**，而不是读旧头判类型。
   25 案干净 ⇒ Tier-2 侧这批案子没有抓到别的越界写。
+  ★2026-12-14：上面那两个 guard 档 SIGSEGV 的案（`agent_host` / `agent_multi`）根因是
+  `host_is_host` 读已释放指针的头部。已在 `agent_host.bs` 加活宿主登记表（`host_new` 登记 /
+  `host_free` 摘除 / **命中前只比指针**），两案 guard 档复跑 **rc=0**（`agent_host` 失败 0 项、
+  `agent_multi` `P=85 F=0`）；另删掉 `agent_host.bs` 里一处 `host_free(h2)` 连调两次。
+  **guard 档 agent 全族扫尾**：25 件 `PASS=24 FAIL=0 SKIPPED=1`（6 分 11.8 秒，与普通档同读数）。
+  ③ 仍未消：arena 侧确定性探针与其余越界写。
 
 ## D-12 BS 侧语义器漏报**实参类型不匹配**与 **`&T` 非法** ⇒ 与 `bscc` 同构破（bug.md §406）—— **已消账 2026-11-23（bug.md §406）**
 
@@ -256,8 +271,12 @@
 - 现状: **部分（2026-11-26）**：组级杀已实现 —— `tests/lib/cross_timeouts.sh` 的
   `cross_pg_timeout()` 用 `setsid` 起独立进程组、超时后对整组 TERM→KILL、退出码归一成
   124；三道差分门（`bshost_cross` / `codegen_cross` / `compile_pipe_cross`）的所有
-  `timeout` 调用已换成它。合成夹具 `cross_pg_timeout 2 sh -c 'sleep 31 & wait'` 实测
-  **rc=124 / 2 秒收尾、孙进程无残留**（旧 `timeout` 只杀 sh、sleep 31 仍在）。
+  `timeout` 调用已换成它。**2026-12-14 进展**：`tests/run.sh` 的单案执行也换成它（此前仍用裸
+  `timeout`；实测见到 `bshost tests/cases/redis_tls.bs` 的孙进程被 PID 1 收养后继续存活）。
+  同轮修 helper 两处：① 正常退出后对同组残留做 TERM→KILL 收尸（超时路径之外也会留孤儿）；
+  ② 进程已退出时不再空等 50×20ms（快路径实测 1.3 秒 → **0.01 秒**）。
+  合成挂死 `cross_pg_timeout 2 sh -c 'sleep 31 & wait'` 实测 **rc=124 / 3 秒 / 无残留**；
+  `redis_tls`、`sse_tls` 与 `CROSS_SHARD=0/500 bshost_cross` 复跑 PASS（18.2 秒）。
   以下旧读数留档，整门 254 案尚未复跑，故本条**未消**：`bshost_cross` 运行段跑到 `tests/cases/memory_store.bs`（150/254）
   **20 分钟无推进**：`CASE_TIMEOUT=240`（单侧）× 2 = 480s 上限早已超过，
   而 `ps` 里 `bshost` 进程在**反复更换**（说明它在循环编译）⇒ **天花板杀不动这条链**。
@@ -300,7 +319,7 @@
 - 现状: **已消（2026-11-26）**。判据与金标一字未改：门改为优先选**装了 pysrt/webvtt-py 的系统
   python**（`SUB_REF_PY` 仍可覆盖），`tests/tools/ref_subtitle.py` 用 `sys.executable`
   当裁判而不是写死的 `/tmp/vv/bin/python3`。`bash tests/subtitle_aref_gate.sh` 实跑
-  **PASS / RESULT: PASS**（15 夹具逐行对表）；现门禁集 **33 道**，这一道不再默认红。
+  **PASS / RESULT: PASS**（15 夹具逐行对表）；当时门禁集 **33 道**（2026-12-14 已是 41 道），这一道不再默认红。
 - 消账: 已完成：`bash tests/subtitle_aref_gate.sh` 绿即销；复核命令同上，可用
   `SUB_REF_PY=/usr/bin/python3` 显式指定裁判。★全程没有改判据、没有删金标 ——
   那正是「恒红的门等于没有门」的反面（把门改到不再检查），此条与 §107 同族。
@@ -341,11 +360,11 @@
   （`GUI_SYM_*` 经 `hub_font_draw_cp`）已经把「少自绘」铺好路 ——
   阴影应当**复用同一条**「样式给参数、绘制腿只画一次」的纪律，而不是新开自绘。
 
-## D-17 第 34 道门（`gui_selfplay_gate`）缺**注入式对照臂**：四样替代不等于「证明断言会红」
+## D-17 `gui_selfplay_gate` 缺**注入式对照臂**：四样替代不等于「证明断言会红」（已消 2026-12-14）
 
 - 登记: 2026-11-24
 - 严重度: P3
-- 现状: 已落地（§423 负档开关 + 门内对照臂；§424 接进 gatebite 登记表）
+- 现状: 已消（2026-12-14 复核）：§423 负档开关 + 门内对照臂；§424 接进 gatebite 登记表。
 - 消账: ①（**已落**，§423）`--expect-fail N` 分离式参数 + `SP_EXPECT_FAIL`；
   `sp_check` 命中第 N 项只翻期望（不碰状态机），门跑第二遍 `--expect-fail 43`
   断言 rc==1 且 `selfplay 43 ok=0`（实测 rc=1、ok=0 ×1）；②（**已落**，§424）
@@ -354,7 +373,7 @@
   退出码 0→1 ⇒ 金标对表不符 ⇒ 聚合器必须读成 FAIL；三档实测
   基线 PASS / 注入 FAIL / 还原 PASS 全落位。
   ★不要走另一条路：把断言删到只剩恒真式来「求稳」——那是把门改到不再检查。
-- 现状：§417 的第 34 道门判的是真窗口 selfplay 的 37 项断言 + 画败计数 + 像素墨迹。
+- 历史记录（消账前）：§417 的门 `gui_selfplay_gate` 判的是真窗口 selfplay 的 37 项断言 + 画败计数 + 像素墨迹。
   它能证明「现在全绿」，**不能证明「断言坏了自己会红」** —— 恒真防护靠四样替代：
   退出码 == fail 计数、四个独立计数器非零、六处墨迹下界 60、金标逐行。
   这四样都是**读数层**的，不覆盖「某条 sp_check 的条件被写死成 true」。
@@ -490,3 +509,114 @@
   记录明文还要放 1 字节 inner type）后 **15/16 一致**；s4/s14 靠失败原因分档补齐；
   只剩 `s12`：`err=-54 headless=0 record_blamed=0` vs 期望 `-53 headless=1`，
   且该 -54 **不带「记录层」字样** ⇒ 不是读环那条分支，需从 llm_wire/发送侧再查。
+
+## D-26 net_pipe 的 ws 行把 16 字节 fd 持有者当 `HubWsConn` 用（越界读）（已消 2026-12-14）
+
+- 登记: 2026-12-14
+- 严重度: P3
+- 现状: 已消（2026-12-14）：ws 行的 connect 改用客户端 `hub_ws_connect`（TCP + Upgrade 一次完成），
+  handshake 改为校验，send/recv 接 `hub_ws_send_binary` / `hub_ws_recv`。同轮修了帧层三处：
+  `hub_ws_recv` 返回**载荷长度**（原返回 opcode）、遵守 `out_cap`、用 `net_recv_all` 读满整帧；
+  `hub_ws_send_frame` 的扩展长度改**大端**（200 原被对端读成 51200）、补 64 位长度档、部分写判失败。
+  门禁 `net_ws_pipe`（`tests/tools/ws_echo_server.py` 本地回显 + 126 扩展长度档）**PASS=1 FAIL=0**。
+  以下为历史记录：`net_ws_connect_impl` 只 `ptr_alloc(16)` 并把 sockfd 写在 @0，而
+  `net_ws_handshake_impl` 调的是**服务端** `hub_wsserver_handshake`，它按 `HubWsConn`
+  读 `sock @32` / `state @40` / `buf @48` … ⇒ 对 16 字节块越界读；语义上也是拿服务端
+  握手去等一个客户端根本不会收到的 HTTP 请求。`send` / `recv` 在 `NetProtocolOps`
+  表里是 0（不可用）。
+- 消账: 已完成：`bash tests/run.sh net_ws_pipe` 绿即销；复核 `bin/bshost tests/cases/net_ws_realtime.bs --run`
+  在本地回显服务下输出 `1 1 <n> 1`。
+
+## D-27 LLM 接口落后于已实测的模型能力：图像/视频输入、流式、JSON 模式、reasoning
+
+- 登记: 2026-12-14
+- 严重度: P1
+- 现状: LongCat-2.5（官方文档 + 本机实测）支持：**图像输入**（base64 或公网 URL；PNG/JPG/WebP/GIF，≤10MB/张、≤100 张）、**视频输入**（仅公网 URL，≤100MB/个、≤10 个、<3600 秒）、**SSE 流式**、`response_format`、1M 上下文 / 256K 输出、工具调用；`reasoning_content` 会返回且计入 token。bshubit 的 `LlmRequest` / `LlmResponse` 只有文本与 tool_calls：消息内容是纯文本、`stream` 恒 0、请求不设 `response_format`、`reasoning_content` 被丢弃。实测：本地生成的红色圆形 PNG 经 `image_url` data URL 传入，模型正确答「红色的圆形」；音频被端点明确拒绝（Unsupported audio）、base64 视频也不支持（视频只收 URL）⇒ 这两项不算缺口。图像输出不支持（`/v1/images/generations` 404，`modalities` 被忽略）。
+- 消账: 分四步，各自可判：① 消息内容段支持 `image_url`（`MsgLog` / `LlmRequest` / wire / transport 四处 + 金标）；② 打开 `stream` 并实现 SSE 增量读环；③ 请求可选 `response_format`；④ 解析并记账 `reasoning_content`。判据：对着 LongCat-2.5 跑一条带图请求、一条 stream 请求、一条 `json_object` 请求，读数落 `tests/bench/last_live.txt` 或新金标。
+
+## D-28 `bshost --run` 对没有 `main` 的程序回 CLI 用法（rc=2），而不是代码诊断
+
+- 登记: 2026-12-14
+- 严重度: P2
+- 现状: 由「最简单代码生产」探针撞出：模型某一轮只吐了空行，`bshost <空文件> --check` rc=0，`--run` 却打印整段用法并 rc=2。根因是 codegen 的 JIT 包装 `int bs_jit_entry(void){ int __rc = main(0, 0); … }`（`L4-domain/compiler/codegencore.bs`）在没有 BS `main` 时把符号解析到宿主自己的 `main`，递归进 bshost 的 CLI 解析 ⇒ 用法 + 2。`bscc` 同输入给的是 `tcc: error: undefined symbol 'main'` rc=1（诚实）。对模型来说这是最坏的反馈形状：它看到的是「你命令行用错了」，而不是「你的程序没有入口」。
+- 消账: 让「可执行程序必须有 main」在语言层成立（两侧 sema 同判 + 诊断带改法 + 交叉金标），或在 JIT 前显式判 main 存在并回专属诊断；判据 `bash tests/run.sh nomain`（新案：空程序与只有函数的程序都必须得到「缺少 fn main」而不是用法），并保持 `bscc` / `bshost` 诊断一致。
+
+## D-29 真实 agent 在简单任务上烧尽预算：无轮内上下文压缩、检索不收敛
+
+- 登记: 2026-12-14
+- 严重度: P1
+- 现状: 用 LongCat-2.5 真端点跑 `bin/bsagent`（任务：写 `work.bs` 读 `data.txt` 并打印字节数，`compile` 通过）：
+  - 65k 预算（有 CKB）：11 轮 / 20 工具 / **0 写 / 0 编译**，烧尽；
+  - 65k（无 CKB）：12 轮 / 12 工具 / 0 写 / 0 编译，烧尽；
+  - 65k（有 CKB + 明确「别读仓库、先写再编译」）：11 轮 / 16 工具 / 0 写，烧尽；
+  - 200k（有 CKB）：17 轮 / 29 工具 / 1 写 / 1 编译，仍烧尽。
+  共同形状：模型把大量轮次花在 `api_lookup` / `bash` / `read` 上（单次工具输出上限 4096 字节、日志正文 6000 字节压缩），而每轮都重发整段历史 ⇒ 累计 token 随轮数超线性增长；现有「无进展」提醒把成功的检索也算作进展，因此从不催收敛。
+  另：`tests/cases/agent_bench_live.bs` **不挂 CKB**（没有 `ckb_default_set`），所以 live 基准里的 `api_lookup` 恒回「索引未装载」—— 基准测的是**没有检索腿**的 agent，这一格要与下面的 ① 一起修。
+- 消账: 两条独立可判的改法（各自要门禁）：① **轮内上下文压缩**（保留最近 N 条工具结果全文，更早的压成一行摘要），判据 = 同一任务在 65k 内完成且不丢关键证据；② **检索收敛策略**（连续 N 次检索而零写入时注入「立即落最小版本」提示，或把成功检索从「实质进展」里拆出来），判据 = live 任务 turns 下降且 write 提前。复核命令：`tests/bench.sh --live` 与 `tests/bench_live_owed.sh`。
+- 2026-12-14 进展：① 的第一半已落 —— `orch_compact_log`（预算过半才触发、只压较早的 TOOL 行、保留最近 6 条全文、非 TOOL 行不动、幂等），门禁 `agent_compact` 通过，agent 族 **25 PASS / 0 FAIL / 1 SKIP**。65k live 复跑仍烧尽（**9 轮 / 21 工具 / 0 写 / 67,411 token**）⇒ 压缩是必要条件但不是充分条件，② 仍未做。
+  ★2026-12-14 import 根提示后复测（1M）：**完成且行为正确**（12 轮 / 14 调用 / 2 写 / 1 编译，`status=0`，产物 `bytes=24`），实际 103,333 token ⇒ 正确策略下 128k 档足够；65k 只差一点。
+  ★2026-12-14 收尾门 opt-in 复测（65k，`BS_ORCH_REQUIRE_RUN=1`）：9 轮 / 14 工具 / 0 写 / 0 编译 / 67,370 token 用尽 ⇒ 收尾门管不到「从未走到收尾」的轨迹，预算与探索效率才是主约束。
+  ★同日又落：② 的收敛守卫（预算过半 + 零写入时只放行 write/edit/compile/plan）与「write 自建父目录 + 路径围栏逐层上退」；128k 预算下同一任务**完成**（15 轮 / 16 调用 / 2 写 / 1 编译，`status=0`）。⇒ 默认 64k 对这类模型偏小；产物行为正确性另见 D-30。
+
+## D-30 「完成」只判编译，不判行为：agent 交付的 `work.bs` 编译通过但运行结果错
+
+- 登记: 2026-12-14
+- 严重度: P1
+- 现状: 128k live 任务（写 `work.bs` 读 `data.txt` 打印字节数，`compile` 通过）agent 回 `status=0`、`plan_left=0`、编译成功，但产物**没有 import**、用的是 `hub_file_size`，在仓库根运行输出 `bytes=-1`（文件不在那里）；在工作区目录运行则因 import 根不是仓库而整份编译失败。也就是说 finish gate 只认「compile 过了」，不认「程序行为对」。
+- 消账: 给 `compile` 工具加 `run` 阶段（或新 `run` 工具）并纳入收尾门：produce 类任务必须在**工作区**跑一次、断言输出；安全上按 RISK_EXEC + 审批。判据：同一 live 任务的产物在工作区 `--run` 输出 `bytes=24`，且 agent 的完成条件包含这一次运行。
+- 2026-12-14 进展：**路线 1 已落**（新 `run` 工具 · `RISK_EXEC` + 审批 · `agent_run` 门禁 9 判线 · 工具数 14）；前置 **D-28 已修**（无 `main` 的 `--run` 现在回「缺少入口 fn main」而不是宿主 CLI 用法，`bshost_failmodes` 第 4 节钉住）。**路线 2 未做**：把 `ran_after_write` 加进收尾门会让所有只写+编译的既有 agent 用例变红，需先定策略（默认强制 / 计划申报 run 节点才强制 / 客户端开关）并批量更新金标。
+
+## D-31 自修复实验：agent 在 200k 内找到失败断言却没有做出修复
+
+- 登记: 2026-12-14
+- 严重度: P1
+- 现状: 在隔离 worktree 里把 `hub_text_eq` 改成「长度相同即回 true」，`tests/run.sh hub_text` 变红（案 111）。真实 agent（200k token / 40 轮 / 120 工具）跑到 26 轮、22 次工具（bash 23 条计数含子调用、read 2、plan 2、write 3）、**0 次编译、0 次改 `L1-base/hub_text.bs`**，token 用尽；它在 bash 回显里已经看到失败 diff（`1110`）。其中两次 write 被工作区围栏拒绝，成功那次写的是 `probe.bs`。收敛守卫在第一次成功写之后即永久解除，此后不再施压。
+- 消账: ① 收敛守卫按「写后未编译」重新武装（`open_writes > 0` 且连续只读 N 次 ⇒ 拒绝只读、催 compile）；② 自修复策略显式化：先复现（跑门禁拿失败断言）→ 定位到函数 → `edit` → 复跑，而不是无限读源码；③ 判据：同一注入在 200k 内复绿、`tests/` 零改动、且 `git diff` 只落在被测实现文件上。
+- 2026-12-14 A/B：守卫再武装后重跑同一注入（200k）：**22 轮 / 18 工具 / 1 次编译 / 仍 0 改被测文件**；守卫在零写入阶段反复拦 `read`/`bash`，模型只跑了一次 `--check`（该 bug 是逻辑错，编译当然过）就耗尽。⇒ 再武装没有改善修复产出；下一步不是拧守卫，而是修复策略（复现→定位→edit→复跑）与「诊断期该不该允许读取」的取舍。
+- 2026-12-14 第三档 A/B：零写入不强制 ⇒ **23 轮 / 30 次工具（全 bash）/ 0 编译 / 0 改文件**。三档都没有产出修复；已恢复「预算过半即施压 + 写后再武装」的口径（agent 全族 26/0/1 复验），下一步收敛到**修复策略**而不是守卫参数。
+- 2026-12-14 1M 档：**修复成功**（509,937 token / 34 轮 / 40 调用 / 1 次 `edit`）：先把 `return true` 改回内容比较，`run.sh hub_text` 复绿、`tests/` 零改动、worktree diff 干净（修后与 HEAD 同文）。⇒ 200k 的失败是**预算先耗尽**，不是不能修；下一步是降低完成所需的 token（压缩 / 收敛），而不是怀疑能力。
+- 2026-12-14 第四档：修复阶段序进系统提示（复现→定位→最小 edit→复验）后重跑：**25 轮 / 18 工具 / 1 编译 / 仍 0 改文件**。⇒ 提示也不是杠杆；下一步要么把**精确失败点与最小函数直接交给模型**，要么在**计划节点层强制**，或换模型。
+
+## D-32 大闭包下 BS 编译器把浮点字面量判成 F32（C 引导器判 F64）⇒ bs_agent 扫描红（已消 2026-12-16）
+
+- 登记: 2026-12-16
+- 严重度: P1
+- 现状: `bin/bshost L6-app/agent/bs_agent.bs --check` 报 **66 条** F32/F64 不匹配（首条
+  `json.bs:26 JSON_FVAL: F64 = 0.0`），而**同一文件单独** `--check` 干净、`bin/bscc` 对
+  `bs_agent.bs` 也干净。两次运行逐字节相同、`BS_HEAPGUARD_GUARD=1` 下同读数且无越界命中
+  ⇒ 不是内存破坏，是**整程序语义分析在超大闭包下把浮点字面量类型判错**
+  （`sm_exprtype` 只在字面量末字符是 f/F 时回 F32，`0.0` 本应 F64）。
+  `tests/scan.sh` 默认用 `bin/bshost`，因此扫描门在 `bs_agent.bs` 上**恒红**。
+- 2026-12-16 二分：只含 `bs_agent` 的 13 条 import 的探针即可复现；两个半边各自干净；
+  闭包 **160 文件干净、165 文件触发** ⇒ 是**规模阈值**，不是某个模块。
+  已试并撤回：`SM_SYMCAP` 65536→262144、词素池初始容量 16384→4M、`SM_SCAP` 2048→65536
+  （五者都无效，含 `SM_ANNCAP` 262144→1048576 与词素池初始 64MB）。
+  哨兵排查（SC / SYM / BR / MV / FS / VT / VF / ANN / VIS 九张表，满即打印表名）：
+  **一条 D32-FULL 都没有** ⇒ 不是这几张定长表满。下一步方向是兄弟链/节点字段被写坏
+  （`nd_child` 走 ND_HD/ND_NS），或哈希/排序类算法的规模阈值；需要带符号的调试手段。
+- 已消（2026-12-16）：根因是 `sm_exprtype` 用 `hub_strlen(ptr_add(TP, ND_O))` 量浮点字面量长度。
+  `TP` 里的词素**首尾相接**，每个词素后写的 NUL 会被下一个词素覆盖 ⇒ `strlen` 只对池里
+  最后一个词素成立。闭包越大，池尾末字符越可能撞上 `f/F`，于是早先的字面量被误判 F32。
+  修法：改用节点自己的词素长度 `ND_X`（与 C 侧口径一致）。验证：最小探针 rc=0、
+  `bin/bshost L6-app/agent/bs_agent.bs --check` rc=0；回归由 `tests/scan.sh`（它默认用
+  bshost，本次正是它先红的）持续盯着。
+- 消账: 定位触发条件（闭包规模阈值或某个模块组合）并修 `sm_exprtype` 的输入来源
+  （`ND_O` 指向的词素 / 类型表）；判据 = `bin/bshost L6-app/agent/bs_agent.bs --check`
+  干净，且 `sema_cross` 增加一档**整程序编译**（它现在只逐文件比）。
+
+## D-33 LLM 交换没有总时限：持续滴流的响应可以无限挂起（已消 2026-12-17）
+
+- 登记: 2026-12-17
+- 严重度: P1
+- 现状: notify 端到端实验两次挂起（30 分钟 / 60 分钟），**零进展帧、零审批帧、webhook 没收到内容、会话档一行没落**。已排除：单轮输出上限（加默认 16384 后仍挂）、审批策略（开了 `--allow-tool notify`）、工具调用（没有 assistant 行）。现有超时是 `SO_RCVTIMEO` 级别的**每次 recv**（https 读 300 秒），只要服务端隔一会儿滴一点，读环就永远不超时；预算的墙钟只在轮顶与工具调用处检查，管不到阻塞中的读。
+- 已消（2026-12-17）：读环加**总截止**（`LLM_WIRE_TOTAL_MS` = 10 分钟；http / https 两条传输都接上，
+  每圈用纯函数 `llm_wire_deadline_hit` 判定；`agent_llm_min` 判据 `under=0 at=0 over=1`）。
+  慢滴流端到端判据已进门禁：`agent_llm_wired_stdio.sh` ⑦（`BS_LLM_TOTAL_MS=3000` + 每 0.2 秒一滴的 mock）实测 **3 秒收手**并报「总时限」，`RESULT: PASS`。
+- 消账: 给一次 LLM 交换加**总截止**（请求开始记时间，读环每圈比较；超时回专属错误并带已收字节数），或编排层在 `orch_ask` 外套 watchdog。判据 = 一个慢滴流 mock（每秒 1 字节）在约定总时限后被判超时，而不是一直等；同时 notify 端到端实验能拿到确定性读数。
+
+## D-34 门禁被上限杀掉时会留下注入未还原的脏树
+
+- 登记: 2026-12-17
+- 严重度: P2
+- 现状: 全量 `all_gates` 里 `gatebite_gate` 撞 1500 秒上限被 timeout 杀掉（rc=124）；它正在做的 `sema-missing-negfixture` 注入**没有还原**，`tests/errors/mutability.bs` 被删。下一次跑 gatebite 时基线 `sema_cross` 直接假红（「基线不绿」），真因只有 `git status` 看得出来。gatebite 正常退出时有还原核验，**被信号杀掉这条路径没有**。
+- 消账: 给 gatebite 的注入装信号处理（TERM/INT 时走 `finally` 还原），或 `all_gates` 对超时门用组级 TERM→KILL 并留宽限；再加一条「跑前跑后对注入目标做基线核对」。判据 = 人为 SIGTERM gatebite 后 `git status` 无残留、`sema_cross` 基线仍绿。

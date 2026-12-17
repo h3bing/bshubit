@@ -1,0 +1,341 @@
+# ================================================================
+# @title: HubMcpServerLib — 自研 MCP 服务端核心（模板）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 用 BS 实现 MCP stdio 服务端的协议核心：一行一条 JSON-RPC，initialize / tools/list / tools/call；内置两个 hub 原生工具（doc_convert 走统一 IR，hub_api 走 CKB 检索）。不直接用裸指针，全部经 hub 模块
+# @related: L4-domain/codec/document/json.bs, L5-pipe/doc_pipe.bs, L6-app/agent/ckb/index.bs, L2-structure/hub_slice.bs
+# @ai_keywords: mcp, server, 自研, 模板, json-rpc, doc_pipe, ckb
+# @usage: main 循环 hub_file_read_line(stdin) → hmcp_handle(line) → println；hmcp_init(root) 可选建索引
+# @complexity: medium
+# ================================================================
+#
+# 为什么这是一个「服务端」而不是又一个客户端：
+#   客户端是 agent 去用外部工具（../client.bs）；这一份是反过来 —— 把 hub 的能力
+#   按 MCP 暴露给别的 agent（Claude Code / Cursor / Codex 等）。
+# 两个工具都挑 hub 现成的能力，不新造轮子：
+#   doc_convert {from,to,content} → doc_pipe_convert（45 支格式同一枚 IR）
+#   hub_api     {query,top_k?}     → ckb_search + ckb_render（需要先 hmcp_init(root)）
+# 边界：只收 tools；resources / prompts 未实现；id 支持整数与字符串。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L5-pipe/doc_pipe.bs"
+import "L6-app/agent/ckb/index.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_gfx.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/codec/document/svg.bs"
+import "L4-domain/codec/image/png.bs"
+import "L5-pipe/renderdocpipe.bs"
+
+const HMCP_PROTO = "2024-11-05"
+const HMCP_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"hub-mcp\",\"version\":\"0.1\"}}"
+const HMCP_TOOLS_JSON = "{\"tools\":[{\"name\":\"formats\",\"description\":\"列出 doc_pipe 注册的格式名\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"doc_convert\",\"description\":\"文档格式转换；encoding=base64 时输入输出都是 base64（二进制格式用）\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"encoding\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\",\"content\"]}},{\"name\":\"render\",\"description\":\"文档渲染成 PNG（SVG 走矢量渲染器），返回 data URL\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"}},\"required\":[\"from\",\"content\"]}},{\"name\":\"hub_api\",\"description\":\"检索 hub 代码知识库：函数名/关键词 → 签名与用法\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"top_k\":{\"type\":\"integer\"}},\"required\":[\"query\"]}}]}"
+
+# 代码索引（进程级；0 = 未装载）。模板里由 hmcp_init 建，测试可以直接不建。
+let HMCP_INDEX: Ptr = 0 as Ptr
+
+fn hmcp_index() -> Ptr:
+    return HMCP_INDEX
+
+# 可选：扫一棵库树建索引；root=0 表示不建（hub_api 如实回「索引未装载」）
+fn hmcp_init(root: Ptr) -> I32:
+    when root == 0 as Ptr || hub_strlen(root) == 0:
+        return 0
+    let idx: Ptr = ckb_index_new(65536)
+    when idx == 0 as Ptr:
+        return -1
+    let got: I32 = ckb_scan_tree(idx, root)
+    when got <= 0:
+        ckb_index_free(idx)
+        return -1
+    HMCP_INDEX = idx
+    return got
+
+fn hmcp_free() -> Void:
+    when HMCP_INDEX != 0 as Ptr:
+        ckb_index_free(HMCP_INDEX)
+        HMCP_INDEX = 0 as Ptr
+    return
+
+# ----------------------------------------------------------------
+# 响应装配：一律先写进 HubSlice，最后补 NUL 交回
+# ----------------------------------------------------------------
+fn hmcp_push(s: HubSlice, t: Ptr) -> Void:
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+fn hmcp_finish(s: HubSlice) -> Ptr:
+    slice_wbyte(s, 0)
+    # 不能写 `(*(s as *HubSlice)).data`：codegen 缺 `->`（bug §12.1.1）。先拷进局部视图再读。
+    let v: HubSlice = s
+    return v.data
+
+# id 原样回显：整数或字符串（其它形状回 null）
+fn hmcp_push_id(s: HubSlice, a: Ptr, idh: U64) -> Void:
+    when idh == 0 as U64:
+        hmcp_push(s, "null" as Ptr)
+        return
+    let k: U8 = ir_kind(a, idh)
+    when k == IR_KIND_INT:
+        hmcp_push(s, hub_format("%lld" as Ptr, ir_int_of(a, idh)) as Ptr)
+        return
+    when k == IR_KIND_TEXT:
+        json_write_quoted(s, ir_text_of(a, idh))
+        return
+    hmcp_push(s, "null" as Ptr)
+    return
+
+fn hmcp_result(s: HubSlice, a: Ptr, idh: U64, result_json: Ptr) -> Ptr:
+    hmcp_push(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    hmcp_push_id(s, a, idh)
+    hmcp_push(s, ",\"result\":" as Ptr)
+    hmcp_push(s, result_json)
+    hmcp_push(s, "}" as Ptr)
+    return hmcp_finish(s)
+
+fn hmcp_err(s: HubSlice, a: Ptr, idh: U64, codev: I32, msg: Ptr) -> Ptr:
+    hmcp_push(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    hmcp_push_id(s, a, idh)
+    hmcp_push(s, hub_format(",\"error\":{\"code\":%d,\"message\":" as Ptr, codev) as Ptr)
+    json_write_quoted(s, msg)
+    hmcp_push(s, "}}" as Ptr)
+    return hmcp_finish(s)
+
+fn hmcp_tool_text(s: HubSlice, a: Ptr, idh: U64, text: Ptr, iserr: I32) -> Ptr:
+    hmcp_push(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    hmcp_push_id(s, a, idh)
+    hmcp_push(s, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(s, text)
+    hmcp_push(s, "}],\"isError\":" as Ptr)
+    when iserr != 0:
+        hmcp_push(s, "true" as Ptr)
+    else:
+        hmcp_push(s, "false" as Ptr)
+    hmcp_push(s, "}}" as Ptr)
+    return hmcp_finish(s)
+
+# ----------------------------------------------------------------
+# 工具实现
+# ----------------------------------------------------------------
+fn hmcp_doc_convert(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    when ah == 0 as U64:
+        return hmcp_tool_text(s, a, idh, "doc_convert: 缺少 arguments" as Ptr, 1)
+    let fh: U64 = ir_map_find(a, ah, "from" as Ptr)
+    let th: U64 = ir_map_find(a, ah, "to" as Ptr)
+    let ch: U64 = ir_map_find(a, ah, "content" as Ptr)
+    when fh == 0 as U64 || th == 0 as U64 || ch == 0 as U64:
+        return hmcp_tool_text(s, a, idh, "doc_convert: 需要 from / to / content" as Ptr, 1)
+    # encoding=base64：输入先解、输出再编（docx/pdf 这类二进制格式必须这样过 JSON）
+    let enc: U64 = ir_map_find(a, ah, "encoding" as Ptr)
+    let isb64: I32 = 0
+    when enc != 0 as U64 && ir_kind(a, enc) == IR_KIND_TEXT && hub_str_eq(ir_text_of(a, enc), "base64" as Ptr) == true:
+        isb64 = 1
+    let srcp: Ptr = ir_text_of(a, ch)
+    let srcn: I32 = ir_len_of(a, ch) as I32
+    when isb64 == 1:
+        let dec: HubSlice = base64_decode(srcp)
+        when dec.data == 0 as Ptr:
+            return hmcp_tool_text(s, a, idh, "doc_convert: content 不是合法 base64" as Ptr, 1)
+        srcp = dec.data
+        srcn = dec.len as I32
+    let cell: Ptr = ptr_calloc(1, 8 as U64)
+    let lcell: Ptr = ptr_calloc(1, 4 as U64)
+    when cell == 0 as Ptr || lcell == 0 as Ptr:
+        when cell != 0 as Ptr: ptr_free(cell)
+        when lcell != 0 as Ptr: ptr_free(lcell)
+        return hmcp_tool_text(s, a, idh, "doc_convert: 分配失败" as Ptr, 1)
+    let rc: I32 = doc_pipe_convert_n(ir_text_of(a, fh), ir_text_of(a, th), srcp, srcn, cell, lcell)
+    let op: Ptr = *(cell as *Ptr)
+    let olen: I32 = *(lcell as *I32)
+    ptr_free(cell)
+    ptr_free(lcell)
+    when rc != 0:
+        when op != 0 as Ptr:
+            ptr_free(op)
+        return hmcp_tool_text(s, a, idh, "doc_convert: 转换失败（检查格式名是否在 doc_pipe 注册表）" as Ptr, 1)
+    when isb64 == 1:
+        let b64: Ptr = base64_encode(op, olen)
+        when op != 0 as Ptr:
+            ptr_free(op)
+        when b64 == 0 as Ptr:
+            return hmcp_tool_text(s, a, idh, "doc_convert: base64 编码失败" as Ptr, 1)
+        return hmcp_tool_text(s, a, idh, b64, 0)
+    let r: Ptr = hmcp_tool_text(s, a, idh, op, 0)
+    when op != 0 as Ptr:
+        ptr_free(op)
+    return r
+
+fn hmcp_hub_api(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let idx: Ptr = hmcp_index()
+    when idx == 0 as Ptr:
+        return hmcp_tool_text(s, a, idh, "hub_api: 索引未装载（启动时设 HMCP_CKB_ROOT 或调 hmcp_init）" as Ptr, 1)
+    when ah == 0 as U64:
+        return hmcp_tool_text(s, a, idh, "hub_api: 缺少 arguments" as Ptr, 1)
+    let qh: U64 = ir_map_find(a, ah, "query" as Ptr)
+    when qh == 0 as U64:
+        return hmcp_tool_text(s, a, idh, "hub_api: 需要 query" as Ptr, 1)
+    let cell: Ptr = ptr_calloc(1, 8 as U64)
+    when cell == 0 as Ptr:
+        return hmcp_tool_text(s, a, idh, "hub_api: 分配失败" as Ptr, 1)
+    let n: I32 = ckb_search(idx, ir_text_of(a, qh), 8, cell)
+    let pack: Ptr = *(cell as *Ptr)
+    ptr_free(cell)
+    when n == 0:
+        when pack != 0 as Ptr:
+            ckb_results_free(pack)
+        return hmcp_tool_text(s, a, idh, "hub_api: 无命中；换更短的公共前缀" as Ptr, 1)
+    let body: Ptr = ckb_render(pack, 0)
+    ckb_results_free(pack)
+    let r: Ptr = hmcp_tool_text(s, a, idh, body, 0)
+    ckb_render_free(body)
+    return r
+
+fn hmcp_call(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return hmcp_err(s, a, idh, -32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    let ah: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return hmcp_err(s, a, idh, -32602, "missing tool name" as Ptr)
+    let nm: Ptr = ir_text_of(a, nh)
+    when hub_str_eq(nm, "formats" as Ptr) == true:
+        return hmcp_formats(s, a, idh)
+    when hub_str_eq(nm, "render" as Ptr) == true:
+        return hmcp_render(s, a, idh, ah)
+    when hub_str_eq(nm, "doc_convert" as Ptr) == true:
+        return hmcp_doc_convert(s, a, idh, ah)
+    when hub_str_eq(nm, "hub_api" as Ptr) == true:
+        return hmcp_hub_api(s, a, idh, ah)
+    return hmcp_err(s, a, idh, -32602, "unknown tool" as Ptr)
+
+# ----------------------------------------------------------------
+# 入口：一行请求 → 一行响应（通知回 0）
+# ----------------------------------------------------------------
+fn hmcp_handle(line: Ptr) -> Ptr:
+    let s: HubSlice = slice_create(1, 1024)
+    when line == 0 as Ptr || hub_strlen(line) == 0:
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        hmcp_push(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}" as Ptr)
+        return hmcp_finish(s)
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+    let mh: U64 = ir_map_find(a, root, "method" as Ptr)
+    let out: Ptr = 0 as Ptr
+    when mh != 0 as U64 && ir_kind(a, mh) == IR_KIND_TEXT:
+        let meth: Ptr = ir_text_of(a, mh)
+        when hub_str_eq(meth, "initialize" as Ptr) == true:
+            out = hmcp_result(s, a, idh, HMCP_INIT_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/list" as Ptr) == true:
+            out = hmcp_result(s, a, idh, HMCP_TOOLS_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/call" as Ptr) == true:
+            out = hmcp_call(s, a, idh, root)
+        else:
+            when idh != 0 as U64:
+                out = hmcp_err(s, a, idh, -32601, "method not found" as Ptr)
+    else:
+        out = hmcp_err(s, a, idh, -32600, "invalid request" as Ptr)
+    ir_model_free(m)
+    ptr_free(m)
+    return out
+
+# ----------------------------------------------------------------
+# 格式清单与渲染（格式转换中心的完整面）
+# ----------------------------------------------------------------
+fn hmcp_formats(s: HubSlice, a: Ptr, idh: U64) -> Ptr:
+    let n: I32 = doc_format_count()
+    let out: HubSlice = slice_create(1, 512)
+    hmcp_push(out, hub_format("count=%d\n" as Ptr, n) as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let nm: Ptr = doc_format_name(i)
+        when nm != 0 as Ptr:
+            hmcp_push(out, nm)
+            slice_wbyte(out, 32)
+        i = i + 1
+    slice_wbyte(out, 0)
+    let v: HubSlice = out
+    return hmcp_tool_text(s, a, idh, v.data, 0)
+
+fn hm_arg_int(a: Ptr, ah: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = ir_map_find(a, ah, key)
+    when h == 0 as U64:
+        return dflt
+    when ir_kind(a, h) != IR_KIND_INT:
+        return dflt
+    return ir_int_of(a, h) as I32
+
+fn hmcp_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    when ah == 0 as U64:
+        return hmcp_tool_text(s, a, idh, "render: 缺少 arguments" as Ptr, 1)
+    let fh: U64 = ir_map_find(a, ah, "from" as Ptr)
+    let ch: U64 = ir_map_find(a, ah, "content" as Ptr)
+    when fh == 0 as U64 || ch == 0 as U64:
+        return hmcp_tool_text(s, a, idh, "render: 需要 from / content" as Ptr, 1)
+    let w: I32 = hm_arg_int(a, ah, "w" as Ptr, 512)
+    let h: I32 = hm_arg_int(a, ah, "h" as Ptr, 512)
+    when w < 16:
+        w = 16
+    when h < 16:
+        h = 16
+    when w > 4096:
+        w = 4096
+    when h > 4096:
+        h = 4096
+    let ops: Ptr = doc_find_ops(ir_text_of(a, fh))
+    when ops == 0 as Ptr:
+        return hmcp_tool_text(s, a, idh, "render: from 不在文档注册表里" as Ptr, 1)
+    let model: Ptr = (*(ops as *DocFormatOps)).decode(ir_text_of(a, ch), ir_len_of(a, ch) as I32)
+    when model == 0 as Ptr:
+        return hmcp_tool_text(s, a, idh, "render: 解析失败（from 与 content 不符）" as Ptr, 1)
+    let pngsl: HubSlice = slice_create(1, 1)
+    when hub_str_eq(ir_text_of(a, fh), "svg" as Ptr) == true:
+        let img: HubImage = hub_image_create(w as U32, h as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+        hub_image_fill_color(img, hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 0 as U8))
+        let c: HubCtx = hub_ctx_create()
+        svg_render_ir(img, c, model)
+        hub_ctx_free(c)
+        pngsl = png_encode(img)
+        hub_image_free(img)
+    else:
+        let cf: Ptr = ptr_calloc(1, RDP_CFG_SIZE as U64)
+        rdp_cfg_default(cf)
+        ptr_write_i32(ptr_add(cf, RDP_CFG_W), w)
+        ptr_write_i32(ptr_add(cf, RDP_CFG_MAXH), h)
+        let fontp: Ptr = hub_format("%s/../resource/LXGWWenKai-Regular.ttf" as Ptr, hub_exe_dir()) as Ptr
+        ptr_write_ptr(ptr_add(cf, RDP_CFG_FONTP), fontp)
+        let cell: Ptr = ptr_calloc(1, HUB_SLICE_SIZE as U64)
+        when cell != 0 as Ptr:
+            let rc: I32 = renderdoc_pipe_export(model, cf, RDP_CFG_SIZE, cell)
+            when rc == RDP_OK:
+                pngsl = *(cell as *HubSlice)
+            ptr_free(cell)
+        ptr_free(cf)
+    ir_model_free(model)
+    ptr_free(model)
+    when pngsl.data == 0 as Ptr || pngsl.len as I32 <= 0:
+        return hmcp_tool_text(s, a, idh, "render: 光栅化失败" as Ptr, 1)
+    let b64: Ptr = base64_encode(pngsl.data, pngsl.len as I32)
+    slice_free(pngsl)
+    when b64 == 0 as Ptr:
+        return hmcp_tool_text(s, a, idh, "render: base64 编码失败" as Ptr, 1)
+    let durl: Ptr = hub_format("data:image/png;base64,%s" as Ptr, b64) as Ptr
+    return hmcp_tool_text(s, a, idh, durl, 0)

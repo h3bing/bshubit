@@ -1,0 +1,193 @@
+# L6-app/agent/mcp —— 外部 MCP 工具接入
+
+> 本目录是 agent 与外部 MCP（Model Context Protocol）服务器之间的全部代码：
+> `client.bs`（协议层 + 服务器登记表）。网关工具在 `../tools/tool_mcp.bs`，
+> 启动配置在 `../bs_agent.bs`（`--mcp`）。
+> 计划与安全取舍见 `plans/mcp_integration.md`。
+
+---
+
+## 一、形状
+
+```
+bsagent
+  └─ HubSubproc（L4 hub_process.bs：fork + pipe + dup2 + exec）
+       ⇅  一行一条 JSON-RPC（stdio）
+     MCP server（外部进程）
+       ├─ initialize           握手（协议 2024-11-05）
+       ├─ tools/list           工具清单
+       └─ tools/call           单次调用
+
+  McpServer 登记表（client.bs，进程级单例）
+       └─ 网关工具 `mcp`（第 16 件）：
+            action=list  → 服务器 + 工具清单原文
+            action=call  → server/tool/arguments 转发
+```
+
+- **传输**：逐行 JSON，半行留在缓冲里等下一段（不是 ACP 的 `Content-Length` 帧）。
+- **所有权**：客户端、读缓冲、`HubSubproc` 壳都在 Tier-2 真堆上 —— 它们要跨轮存活，
+  而 agent 每轮会 `hub_arena_reset`（这条踩过：放 arena 会在退出释放时段错误）。
+
+## 二、挂载
+
+生产入口是启动参数（命令字符串经 `/bin/sh -c`）：
+
+```bash
+bin/bsagent --store <存储> --account <账户> --ws <工作区> \
+    --config bsagent.json \
+    --mcp 'npx -y -p sculta-3d sculta-mcp'
+```
+
+- 服务器被登记为 `default`；网关工具用 `server: "default"` 调用它。
+- 也可在 BS 代码里直接挂（测试/嵌入就是这样）：
+
+```bs
+let argv: Ptr = ptr_calloc(3, 8 as U64)
+*(argv as *Ptr) = "python3" as Ptr
+*(hub_ptr_add(argv, 8) as *Ptr) = "tests/tools/mock_mcp_server.py" as Ptr
+*(hub_ptr_add(argv, 16) as *Ptr) = 0 as Ptr
+let c: Ptr = mcp_open("python3" as Ptr, argv, "mock" as Ptr)
+mcp_registry_add("mock" as Ptr, c)
+```
+
+## 三、管理
+
+| 关注点 | 做法 |
+|---|---|
+| 生命周期 | 随 agent 起（`--mcp`），退出 `mcp_registry_free_all()`（关 stdin、关读端、`waitpid` 回收） |
+| 登记表 | `mcp_registry_add/find/count/free_all`，同名不覆盖 |
+| 风险 | 网关整体 `RISK_EXEC + APPROVE_ALWAYS`（最严）。没有审批通道时一律拒；静默场景显式 `--allow-net` |
+| 凭据 | 只经环境变量/参数，不落盘、不进 `/proc/<pid>/cmdline`（`--auth` 的警告同款） |
+| 确定性 | MCP 依赖外部进程，不进默认门禁；协议层用本地 mock 测 |
+
+## 四、以 Sculta 为例
+
+[Sculta](https://github.com/wrong-nebula/sculta) 是面向 AI agent 的开源 3D 建模引擎
+（GPL-3.0，外部进程，不链接进本仓）。它的 MCP server 提供四件工具：
+
+| 工具 | 用途 |
+|---|---|
+| `eval` | 执行 Sculta-Pipe 脚本；`out=[...]` 按扩展名导出（`.png` 内联） |
+| `inspect` | 指定主题的几何事实（deform/curves/uv/normals/remesh/scene） |
+| `tx` | 事务：`checkpoint` / `rollback` / `undo` / `reset` |
+| `export` | 导出已构建场景（`path`/`paths`/`part`/`scene`/`size`/`view`） |
+
+服务器配置（任何 MCP 客户端的通用形状）：
+
+```json
+{ "mcpServers": { "sculta": { "command": "npx", "args": ["-y", "-p", "sculta-3d", "sculta-mcp"] } } }
+```
+
+一次真实会话（本机实测）：
+
+```
+initialize → {protocolVersion: 2024-11-05, serverInfo: {sculta-mcp, 0.4.7}, capabilities: {tools:{}}}
+tools/list → ['eval', 'inspect', 'tx', 'export']
+
+tools/call eval {
+  code: "flange = box(40,20,4) | cut(cyl(5,8)) | cut(cyl(2,8, at=(12,0,0)))",
+  out: ["/tmp/sculta_out/flange.glb", "/tmp/sculta_out/flange.stl", "/tmp/sculta_out/flange.obj"]
+}
+→ OK parts=1  V=140 F=284 WT=ok vol=2837.912 bbox 40×20×4
+→ exported flange.glb 9,340 B · flange.stl 14,284 B · flange.obj 7,630 B
+```
+
+---
+
+## 五、产物导入 hub
+
+**关键纪律**：3D 文件是二进制，必须用 `hub_file_read_all`（带长度）读，
+不要用 `hub_readfile` + `hub_strlen`（遇 NUL 就截断）。
+
+```bs
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_mesh.bs"
+import "L4-domain/codec/data/gltf.bs"
+import "L4-domain/codec/data/mesh_formats.bs"
+
+let np: Ptr = ptr_calloc(1, 4 as U64)
+let data: Ptr = hub_file_read_all("/tmp/sculta_out/flange.glb" as Ptr, 1048576 as I32, np)
+let n: I32 = ptr_read_i32(np)
+let mesh: Ptr = gltf_decode(data, n)          # -> HubMesh
+hub_println(hub_format("v=%d t=%d" as Ptr,
+            hub_mesh_vert_count(mesh), hub_mesh_tri_count(mesh)) as Ptr)
+```
+
+| Sculta 产物 | hub 解码器 | 实测 | 说明 |
+|---|---|---|---|
+| `.glb` / `.gltf` | `gltf_decode` | 284 三角形（源 F=284） | 走 `L4-domain/codec/data/gltf.bs`；GLB = 头 + JSON 块 + BIN 块 |
+| `.stl` | `stl_decode` | 284 三角形 / 852 顶点 | 三角形汤，顶点 = 3×三角形 |
+| `.obj` | `obj_decode` | 284 三角形 / 140 顶点 | 索引式，顶点 = 源 V |
+| `.svg` 工程图 | `doc_pipe` 的 `svg` 行 | 同文档管线 | 落 `HubIrModel` 的矢量节点 |
+| `.png` 预览 | `png_decode` | 同图像域 | 走媒体 IR，不进文档树 |
+
+- 解码结果是 **`HubMesh`**（媒体 IR，不是文档 IR）。要进文档就落
+  `DOC_BLOCK_EMBED`（`model/gltf-binary\tname\tpath`），需要像素时用
+  `gui_view3d` / `mesh_render_wire` 渲染。
+- 模型生成的 Sculta 脚本可能留下中间部件（导出的是多部件场景）：
+  `gltf_decode` 会把它们合成一颗 `HubMesh`（实测 664 顶点 / 672 三角形），
+  这是脚本语义问题，不是导入问题。
+
+---
+
+## 六、边界（如实）
+
+- **Windows**：`hub_execvp` 在该侧明确回 `-1`，MCP 子进程不可用；相关用例在 Windows 上跳过。
+- `--mcp` 目前只接一个服务器（命令行最后一个生效）；多服务器用 BS 侧 `mcp_registry_add`。
+- 风险策略只有最严一档；按服务器/工具放宽未做。
+- MCP 的 resources / prompts 两类能力未接，只收 tools。
+- 服务器命令是任意外部进程：只在受信环境/容器里挂，或确保有审批。
+
+## 七、怎么测
+
+```bash
+# 协议层（本地 mock 服务器）
+bash tests/run.sh mcp_client
+
+# 网关工具（list / call / 错误码 / 审批策略）
+bash tests/run.sh agent_mcp
+
+# 手工探任意 MCP server
+python3 tests/tools/mcp_stdio_probe.py --cmd 'npx -y -p sculta-3d sculta-mcp' \
+    --tool eval --arg 'code=part = box(1, 1, 1)'
+```
+
+---
+
+## 八、自研 MCP 服务端模板（hub-mcp）
+
+上面几节是「agent 用外面的 MCP」。这一节反过来：**用 BS 写一个 MCP 服务端**，
+把 hub 自己的能力暴露给别的 agent（Claude Code / Cursor / Codex 等）。
+
+| 文件 | 职责 |
+|---|---|
+| `server_lib.bs` | 协议核心（无 `main`）：`hmcp_handle(line) -> response`、工具分派、响应装配 |
+| `server_main.bs` | stdio 主循环：逐行读 → 处理 → 逐行写；`HMCP_CKB_ROOT` 可选建索引 |
+| `tests/cases/mcp_server.bs` | 金标门禁：8 条判线 + 自校验 |
+
+内置四个 hub 原生工具（格式转换中心）：
+
+- `formats {}` → 列出 `doc_pipe` 注册表里的全部格式名（`doc_format_count` / `doc_format_name`）；
+- `doc_convert {from,to,content,encoding?}` → `doc_pipe_convert_n`（同一枚 IR）；`encoding=base64`
+  时输入先解、输出再编 —— 二进制格式（docx/pdf）必须这样过 JSON；
+- `render {from,content,w?,h?}` → 文档渲染成 PNG（SVG 走 `svg_render_ir`，其余走
+  `renderdocpipe`），返回 `data:image/png;base64,…`；
+- `hub_api {query,top_k?}` → `ckb_search` + `ckb_render`（先 `hmcp_init(root)` 或设
+  `HMCP_CKB_ROOT`；没索引时如实回「索引未装载」）。
+
+跑起来：
+
+```bash
+bin/bshost L6-app/agent/mcp/server_main.bs --run < requests.jsonl
+# 或复用探针：
+python3 tests/tools/mcp_stdio_probe.py \
+    --cmd 'bin/bshost L6-app/agent/mcp/server_main.bs --run' \
+    --tool doc_convert --arg from=json --arg to=yaml --arg 'content={"a":1}'
+# 实测: INIT hub-mcp / TOOLS ['doc_convert','hub_api'] / CALL → "a: 1\n"
+```
+
+**风格**：只用 hub 现有模块与视图（`HubIrModel`、`HubSlice`、`doc_pipe`、`ckb`），
+字符串 `Ptr` 是语言的基本类型；不使用 `hub_ptr_*` 之类的运行时裸函数。
+唯一要绕的 codegen 限制是 `(p as *View).field`（bug §12.1.1）—— 先拷进局部视图再读。
+
+**边界**：只实现 tools；resources / prompts 未接；id 支持整数与字符串。

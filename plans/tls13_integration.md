@@ -45,7 +45,7 @@
 
 - `L4-domain/network/hub_tls13_con.bs`：CH → SH → x25519 → 密钥调度 → 解服务端飞行 →
   链验证 → CV 验签 → 服务端 Finished → 客户端 Finished → 应用数据收发。
-- 门禁 `tests/tls13_con_gate.sh`（第 41 道）：对 `openssl s_server -tls1_3` 正路握手 +
+- 门禁 `tests/tls13_con_gate.sh`：对 `openssl s_server -tls1_3` 正路握手 +
   应用数据，空信任锚 / 错主机名两负路必须回 -9。实测 PASS=3。
 - 途中修掉 CH 构造器三处真错（此前金标是自洽的错字节）：key_share 向量长度 38→36、
   缺 supported_groups、supported_versions 的列表长度应是 1 字节（并连带版本偏移）、

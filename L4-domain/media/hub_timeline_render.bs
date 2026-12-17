@@ -1,0 +1,340 @@
+# ================================================================
+# @title: HubTimelineRender — 动效脚本渲染（IR 时间轴 → HubVideo → APNG）
+# @layer: L4-domain/media
+# @category: media
+# @description: 把 timeline 脚本逐帧求值：画布底色 + 每个图层的属性（x/y/opacity）随时间插值，text 走字体链、image 走 png 解码与 blit，写进 HubVideo 帧序列；导出直接调 apng_encode
+# @related: hub_timeline.bs, hub_video.bs, hub_font_draw.bs, hub_image_fx.bs, apng.bs
+# @ai_keywords: hub, timeline, 渲染, 动画, APNG, 视频, 关键帧
+# @usage: v = timeline_render(model, root); sl = apng_encode(v)
+# @complexity: high
+# ================================================================
+#
+# 分工：hub_timeline 判脚本结构，本模块只做「脚本合法之后怎么画」。
+# 第一版支持的属性：x / y / opacity（关键帧插值）；素材：text、image。
+# table / model 与 w/h/rot/scale 留给下一版（它们要各自的绘制路径）。
+# 图片路径按 root 解析（工具传工作区根）；字体在仓库 resource/ 下。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_timeline.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image_fx.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_mesh.bs"
+import "L4-domain/media/hub_mesh_render.bs"
+import "L4-domain/media/hub_gfx.bs"
+import "L4-domain/codec/data/gltf.bs"
+import "L4-domain/codec/data/mesh_formats.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/font/hub_font_draw.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/system/hub_file.bs"
+
+const TR_PX = 20
+const TR_LH = 24
+const TR_FONT_PATH = "resource/LXGWWenKai-Regular.ttf"
+const TR_IMG_MAX = 8388608
+
+fn tr_font() -> Ptr:
+    let atlas: HubImage = hub_image_create(256 as U32, 256 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let f: HubFont = hub_font_create(atlas, TR_PX as U16, TR_LH as U16)
+    let fp: Ptr = ptr_calloc(1, HUB_FONT_SIZE as U64)
+    when fp == 0:
+        return 0 as Ptr
+    *(fp as *HubFont) = f
+    return fp
+
+fn tr_hexd(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when c >= 97 && c <= 102:
+        return c - 87
+    when c >= 65 && c <= 70:
+        return c - 55
+    return 0
+
+fn tr_hex2(s: Ptr, at: I32) -> I32:
+    return tr_hexd(ptr_read_u8(ptr_add(s, at)) as I32) * 16 + tr_hexd(ptr_read_u8(ptr_add(s, at + 1)) as I32)
+
+# "#RRGGBB" → HubColor；缺省/坏串 = 黑
+fn tr_bg_color(a: Ptr, cv: U64) -> HubColor:
+    let s: Ptr = tl_text(a, cv, "bg" as Ptr)
+    let r: I32 = 0
+    let g: I32 = 0
+    let b: I32 = 0
+    when s != 0 as Ptr && hub_strlen(s) >= 7:
+        r = tr_hex2(s, 1)
+        g = tr_hex2(s, 3)
+        b = tr_hex2(s, 5)
+    return hub_color_rgba(r as U8, g as U8, b as U8, 255 as U8)
+
+fn tr_asset_by_id(a: Ptr, seq: U64, id: Ptr) -> U64:
+    when seq == 0 as U64 || id == 0 as Ptr:
+        return 0 as U64
+    let n: I32 = ir_child_count(a, seq) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 0 as U64
+        let m: U64 = ir_child_at(a, seq, i)
+        let mid: Ptr = tl_text(a, m, "id" as Ptr)
+        when mid != 0 as Ptr && hub_str_eq(mid, id) == true:
+            return m
+        i = i + 1
+    return 0 as U64
+
+# 预烘所有 text 素材里的字符（少烘一个就是 -251）
+fn tr_bake_all(bk: Ptr, a: Ptr, aseq: U64, root: Ptr) -> Void:
+    when aseq == 0 as U64:
+        return
+    let n: I32 = ir_child_count(a, aseq) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return
+        let m: U64 = ir_child_at(a, aseq, i)
+        let kd: Ptr = tl_text(a, m, "kind" as Ptr)
+        when kd != 0 as Ptr && hub_str_eq(kd, "text" as Ptr) == true:
+            let tx: Ptr = tl_text(a, m, "text" as Ptr)
+            when tx != 0 as Ptr:
+                hub_font_bake_text(bk, tx, hub_strlen(tx))
+        when kd != 0 as Ptr && hub_str_eq(kd, "table" as Ptr) == true:
+            let tb: Ptr = hub_readfile(hub_from_cstr(hub_format("%s/%s" as Ptr, root, tl_text(a, m, "src" as Ptr)) as Ptr))
+            when tb != 0 as Ptr:
+                hub_font_bake_text(bk, tb, hub_strlen(tb))
+        i = i + 1
+    return
+
+# 表格 v1：按行文本绘制（列对齐留给下一版）。行高用字体行高。
+fn tr_draw_table(img: HubImage, fp: Ptr, root: Ptr, src: Ptr, x: I32, y: I32, fore: HubColor, cw: I32, ch: I32) -> Void:
+    when src == 0 as Ptr:
+        return
+    let path: Ptr = hub_format("%s/%s" as Ptr, root, src) as Ptr
+    let body: Ptr = hub_readfile(hub_from_cstr(path))
+    when body == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(body)
+    let i: I32 = 0
+    let ln: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ls: I32 = i
+        loop:
+            when i >= n:
+                break
+            when ptr_read_u8(ptr_add(body, i)) as I32 == 10:
+                break
+            i = i + 1
+        let le: I32 = i
+        when le > ls:
+            hub_font_draw_text(fp, img, ptr_add(body, ls), 0, le - ls, x, y + TR_PX + ln * TR_LH, fore, 0, 0, cw, ch)
+        ln = ln + 1
+        when i < n:
+            i = i + 1
+    return
+
+fn tr_ends(s: Ptr, suf: Ptr) -> Bool:
+    let ns: I32 = hub_strlen(s)
+    let nf: I32 = hub_strlen(suf)
+    when nf > ns:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        when ptr_read_u8(ptr_add(s, ns - nf + i)) != ptr_read_u8(ptr_add(suf, i)):
+            return false
+        i = i + 1
+    return true
+
+# 按扩展名选网格解码器；认不出回 0
+fn tr_mesh_of(src: Ptr, data: Ptr, n: I32) -> Ptr:
+    when tr_ends(src, ".glb" as Ptr) == true || tr_ends(src, ".gltf" as Ptr) == true:
+        return gltf_decode(data, n)
+    when tr_ends(src, ".obj" as Ptr) == true:
+        return obj_decode(data, n)
+    when tr_ends(src, ".stl" as Ptr) == true:
+        return stl_decode(data, n)
+    when tr_ends(src, ".ply" as Ptr) == true:
+        return ply_decode(data, n)
+    return 0 as Ptr
+
+# 3D 素材：在 w×h 子画布上画线框，再按 x/y 贴回主画布。
+# 直接画在主画布上会让 mesh_render_wire 把模型铺满整帧（它按包围盒缩放到整张图）。
+fn tr_draw_model(img: HubImage, root: Ptr, src: Ptr, x: I32, y: I32, ww: I32, hh: I32, rot: I32, pen: HubColor) -> Void:
+    when src == 0 as Ptr:
+        return
+    let path: Ptr = hub_format("%s/%s" as Ptr, root, src) as Ptr
+    let np: Ptr = ptr_calloc(1, 4 as U64)
+    when np == 0:
+        return
+    let data: Ptr = hub_file_read_all(path, TR_IMG_MAX, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr || n <= 0:
+        return
+    let m: Ptr = tr_mesh_of(src, data, n)
+    hub_free(data)
+    when m == 0 as Ptr:
+        return
+    let tw: I32 = ww
+    when tw <= 0:
+        tw = 128
+    let th: I32 = hh
+    when th <= 0:
+        th = 128
+    let sub: HubImage = hub_image_create(tw as U32, th as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when sub.pixels.data == 0 as Ptr:
+        hub_mesh_free(m)
+        return
+    hub_image_fill_color(sub, hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 0 as U8))
+    let c: HubCtx = hub_ctx_create()
+    gfx_set_pen(c, pen)
+    gfx_set_width(c, 1)
+    mesh_render_wire(sub, c, m)
+    hub_ctx_free(c)
+    let fin: HubImage = sub
+    let own: I32 = 0
+    when rot != 0:
+        fin = hub_image_rotate_nearest(sub, rot)
+        own = 1
+    when fin.pixels.data != 0 as Ptr:
+        hub_image_blit_copy(img, x, y, fin)
+    when own == 1:
+        hub_image_free(fin)
+    hub_image_free(sub)
+    hub_mesh_free(m)
+    return
+
+fn tr_draw_image(img: HubImage, root: Ptr, src: Ptr, x: I32, y: I32, ww: I32, hh: I32, rot: I32) -> Void:
+    when src == 0 as Ptr:
+        return
+    let path: Ptr = hub_format("%s/%s" as Ptr, root, src) as Ptr
+    let np: Ptr = ptr_calloc(1, 4 as U64)
+    when np == 0:
+        return
+    let data: Ptr = hub_file_read_all(path, TR_IMG_MAX, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr || n <= 0:
+        return
+    let sub: HubImage = png_decode(data, n)
+    when sub.pixels.data != 0 as Ptr:
+        # w/h 都给了才缩放；只给一个等于没说（保持原尺寸）
+        let base: HubImage = sub
+        let own: I32 = 0
+        when ww > 0 && hh > 0:
+            base = hub_image_scale_nearest(sub, ww, hh)
+            own = 1
+        let fin: HubImage = base
+        let own2: I32 = 0
+        when rot != 0 && base.pixels.data != 0 as Ptr:
+            fin = hub_image_rotate_nearest(base, rot)
+            own2 = 1
+        when fin.pixels.data != 0 as Ptr:
+            hub_image_blit_copy(img, x, y, fin)
+        when own2 == 1:
+            hub_image_free(fin)
+        when own == 1:
+            hub_image_free(base)
+        hub_image_free(sub)
+    hub_free(data)
+    return
+
+# 渲染整条时间轴；失败回 0。返回的 HubVideo 可直接 apng_encode。
+fn timeline_render(model: Ptr, root: Ptr) -> Ptr:
+    when timeline_check(model) != TL_OK:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(model)
+    let rt: U64 = ir_model_root(model)
+    when a == 0 as Ptr || rt == 0 as U64:
+        return 0 as Ptr
+    let cv: U64 = ir_map_find(a, rt, "canvas" as Ptr)
+    let w: I32 = tl_int(a, cv, "w" as Ptr, 0)
+    let h: I32 = tl_int(a, cv, "h" as Ptr, 0)
+    let fps: I32 = tl_int(a, cv, "fps" as Ptr, 0)
+    let n: I32 = timeline_frames(model)
+    when w <= 0 || h <= 0 || fps <= 0 || n <= 0:
+        return 0 as Ptr
+    let v: HubVideo = hub_video_create(w as U32, h as U32, n as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when hub_video_ok(v as Ptr) == false:
+        return 0 as Ptr
+    let t: HubTtf = hub_ttf_load(TR_FONT_PATH as Ptr)
+    when hub_ttf_ok(t) != 1:
+        hub_video_free(v)
+        return 0 as Ptr
+    let fp: Ptr = tr_font()
+    when fp == 0 as Ptr:
+        hub_ttf_free(t)
+        hub_video_free(v)
+        return 0 as Ptr
+    let rend: Ptr = hub_font_render_create(t as Ptr, TR_PX)
+    let bk: Ptr = ptr_calloc(1, HUB_GLYPH_BAKER_SIZE as U64)
+    when rend == 0 as Ptr || bk == 0 as Ptr:
+        when bk != 0 as Ptr:
+            ptr_free(bk)
+        hub_ttf_free(t)
+        hub_video_free(v)
+        return 0 as Ptr
+    when hub_font_baker_create(fp, rend, bk) != 0:
+        ptr_free(bk)
+        hub_ttf_free(t)
+        hub_video_free(v)
+        return 0 as Ptr
+    let aseq: U64 = ir_map_find(a, rt, "assets" as Ptr)
+    tr_bake_all(bk, a, aseq, root)
+    ptr_free(bk)
+    let bg: HubColor = tr_bg_color(a, cv)
+    let nt: I32 = timeline_track_count(model)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let img: HubImage = hub_video_frame(v, i as U32)
+        hub_image_fill_color(img, bg)
+        let tms: I32 = i * 1000 / fps
+        let ti: I32 = 0
+        loop:
+            when ti >= nt:
+                break
+            let aid: Ptr = timeline_track_asset(model, ti)
+            let am: U64 = tr_asset_by_id(a, aseq, aid)
+            when am != 0 as U64:
+                let kd: Ptr = tl_text(a, am, "kind" as Ptr)
+                let x: I32 = timeline_prop_at(model, ti, "x" as Ptr, tms)
+                let y: I32 = timeline_prop_at(model, ti, "y" as Ptr, tms)
+                let op: I32 = timeline_prop_at(model, ti, "opacity" as Ptr, tms)
+                let fore: HubColor = hub_color_rgba(255 as U8, 255 as U8, 255 as U8, op as U8)
+                when kd != 0 as Ptr && hub_str_eq(kd, "text" as Ptr) == true:
+                    let tx: Ptr = tl_text(a, am, "text" as Ptr)
+                    when tx != 0 as Ptr:
+                        hub_font_draw_text(fp, img, tx, 0, hub_strlen(tx), x, y + TR_PX, fore, 0, 0, w, h)
+                when kd != 0 as Ptr && hub_str_eq(kd, "model" as Ptr) == true:
+                    tr_draw_model(img, root, tl_text(a, am, "src" as Ptr), x, y,
+                                  timeline_prop_at(model, ti, "w" as Ptr, tms),
+                                  timeline_prop_at(model, ti, "h" as Ptr, tms),
+                                  timeline_prop_at(model, ti, "rot" as Ptr, tms), fore)
+                when kd != 0 as Ptr && hub_str_eq(kd, "table" as Ptr) == true:
+                    tr_draw_table(img, fp, root, tl_text(a, am, "src" as Ptr), x, y, fore, w, h)
+                when kd != 0 as Ptr && hub_str_eq(kd, "image" as Ptr) == true:
+                    tr_draw_image(img, root, tl_text(a, am, "src" as Ptr), x, y,
+                                  timeline_prop_at(model, ti, "w" as Ptr, tms),
+                                  timeline_prop_at(model, ti, "h" as Ptr, tms),
+                                  timeline_prop_at(model, ti, "rot" as Ptr, tms))
+            ti = ti + 1
+        i = i + 1
+    hub_font_render_free(rend)
+    hub_ttf_free(t)
+    # 不能 `return v as Ptr`：那是栈上视图的地址（E1016）。落进堆单元再交出去。
+    let out: Ptr = ptr_calloc(1, HUB_VIDEO_SIZE as U64)
+    when out == 0 as Ptr:
+        hub_video_free(v)
+        return 0 as Ptr
+    *(out as *HubVideo) = v
+    return out

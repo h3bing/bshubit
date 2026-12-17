@@ -121,10 +121,12 @@ check_one() {
 }
 
 running=0
+declare -A F_OF
 for f in $FILES; do
     _idx=$((_idx + 1)); _shard_take || continue
     [ -f "$f" ] || continue
     total=$((total + 1))
+    F_OF[$_idx]="$f"
     check_one "$_idx" "$f" &
     running=$((running + 1))
     if [ "$running" -ge "$JOBS" ]; then
@@ -136,6 +138,22 @@ for f in $FILES; do
     fi
 done
 wait
+
+# ★OOM 隔离档（2026-12-14，全量 all_gates 实测）：单份 `bscc --check` 的峰值 RSS 实测
+#   agent_budget **1,390,024 KB** / agent_ui_show **1,255,464 KB**（约 1.4 GB），而本机只有
+#   3.3 GB；JOBS=nproc=4 时最坏要 5.5 GB ⇒ 2026-12-14 的 41 道全量里 OOM killer 杀掉了
+#   bscc（`dmesg`：Killed process … (bscc) anon-rss:371324kB），该文件读成「退出码 137 vs 0」。
+#   同一道门单跑（并行度仍是 4）PASS 1012/1012 ⇒ 那是**掷硬币式假红**，不是实现分歧。
+#   处置：任何一侧 rc=137（SIGKILL）的结果，**在所有并发结束后串行重跑该文件一次**；
+#   重跑仍 137 才算红。重跑份数印出来，不静默。
+retried=0
+for idx in $(ls "$WORK" 2>/dev/null | grep '\.res$' | sed 's/\.res$//' | sort -n); do
+    grep -qE '\(退出码 ([0-9]+) vs 137\)|\(退出码 137 vs' "$WORK/$idx.res" || continue
+    echo "语义交叉: 第 $idx 份被 SIGKILL（137，大概率 OOM）⇒ 串行重跑 ${F_OF[$idx]}" >&2
+    check_one "$idx" "${F_OF[$idx]}"
+    retried=$((retried + 1))
+done
+[ "$retried" -gt 0 ] && echo "语义交叉: OOM 隔离重跑 $retried 份（重跑结果已覆盖原读数）" >&2
 
 # 聚合：按文件序号排序 ⇒ 失败行顺序与串行一致（并行不改变可读读数）。
 for res in $(ls "$WORK" 2>/dev/null | grep '\.res$' | sed 's/\.res$//' | sort -n); do

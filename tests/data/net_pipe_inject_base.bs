@@ -190,9 +190,9 @@ fn net_ops_load() -> Void:
     r = ptr_add(r, NET_PROTO_OPS_SIZE)
     *(r as *NetProtocolOps) = NetProtocolOps { protocol: "ftp" as Ptr, connect: net_ftp_connect_impl, auth: net_ftp_auth_impl, handshake: 0, send: net_ftp_send_impl, recv: net_ftp_recv_impl, close: net_ftp_close_impl, free_ctx: 0, transport: HUB_TRAN_TCP }
     r = ptr_add(r, NET_PROTO_OPS_SIZE)
-    *(r as *NetProtocolOps) = NetProtocolOps { protocol: "ws" as Ptr, connect: net_ws_connect_impl, auth: 0, handshake: net_ws_handshake_impl, send: 0, recv: 0, close: net_ws_close_impl, free_ctx: net_ws_free_ctx_impl, transport: HUB_TRAN_TCP }
+    *(r as *NetProtocolOps) = NetProtocolOps { protocol: "ws" as Ptr, connect: net_ws_connect_impl, auth: 0, handshake: net_ws_handshake_impl, send: net_ws_send_impl, recv: net_ws_recv_impl, close: net_ws_close_impl, free_ctx: net_ws_free_ctx_impl, transport: HUB_TRAN_TCP }
     r = ptr_add(r, NET_PROTO_OPS_SIZE)
-    *(r as *NetProtocolOps) = NetProtocolOps { protocol: "mqtt" as Ptr, connect: net_mqtt_connect_impl, auth: 0, handshake: 0, send: 0, recv: 0, close: net_mqtt_close_impl, free_ctx: 0, transport: HUB_TRAN_TCP }
+    *(r as *NetProtocolOps) = NetProtocolOps { protocol: "mqtt" as Ptr, connect: net_mqtt_connect_impl, auth: 0, handshake: 0, send: net_mqtt_send_impl, recv: net_mqtt_recv_impl, close: net_mqtt_close_impl, free_ctx: 0, transport: HUB_TRAN_TCP }
     r = ptr_add(r, NET_PROTO_OPS_SIZE)
     *(r as *NetProtocolOps) = NetProtocolOps { protocol: "redis" as Ptr, connect: net_redis_connect_impl, auth: 0, handshake: 0, send: net_redis_send_impl, recv: net_redis_recv_impl, close: net_redis_close_impl, free_ctx: 0, transport: HUB_TRAN_TCP }
     G_NET_OPS = t
@@ -953,15 +953,17 @@ fn net_ftp_close_impl(p: Ptr) -> Void:
         (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- WS ----
-# ctx 布局（ptr_alloc(16)）：sockfd@0(I32)；send/recv 未注册 = 专属错误码
+# ctx = `hub_ws_connect` 交回的 HubWebSocket 指针（TCP + HTTP Upgrade 一次完成）。
+# ★2026-12-14 前这里是 `ptr_alloc(16)` 只放 sockfd，而 handshake 调的是**服务端**
+#   `hub_wsserver_handshake`（按 HubWsConn 读 sock@32/state@40/buf@48）⇒ 越界读，
+#   语义也反了：客户端不会收到自己该发出去的 HTTP 请求。见 DEBT D-26。
+# connect 已消费握手，handshake 只做校验（与 pop3/imap/ftp 同口径）。
 fn net_ws_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
     let pipe: NetPipe = *(p as *NetPipe)
-    let sock: I32 = net_connect_tcp(host, port)
-    when sock < 0:
+    let ws: Ptr = hub_ws_connect(host, port as U16, "/" as Ptr)
+    when ws == 0:
         return NET_ERR_CONNECT
-    let conn: Ptr = ptr_alloc(16 as U64)
-    ptr_write_i32(conn, sock)
-    (*(p as *NetPipe)).ctx = conn
+    (*(p as *NetPipe)).ctx = ws
     (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
 
@@ -969,24 +971,49 @@ fn net_ws_handshake_impl(p: Ptr, data: Ptr) -> I32:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx == 0:
         return NET_ERR_HANDSHAKE
-    let conn: Ptr = pipe.ctx
-    when hub_wsserver_handshake(conn) == false:
-        return NET_ERR_HANDSHAKE
-    pipe.state = NET_PIPE_HANDSHAKE
+    (*(p as *NetPipe)).state = NET_PIPE_HANDSHAKE
     return NET_ERR_OK
+
+# 发送：二进制帧整段写出（frame 是 HubSlice）
+fn net_ws_send_impl(p: Ptr, frame: Ptr) -> I32:
+    let pipe: NetPipe = *(p as *NetPipe)
+    when pipe.ctx == 0 || frame == 0:
+        return NET_ERR_SEND
+    let s: HubSlice = *(frame as *HubSlice)
+    when s.len == 0:
+        return NET_ERR_OK
+    when hub_ws_send_binary(pipe.ctx, s.data, s.len as I32) == false:
+        return NET_ERR_SEND
+    return NET_ERR_OK
+
+# 接收：单帧上限 64 KiB。超了整帧已读空（流不错位）但交回 NET_ERR_RECV，
+# 不交半条消息冒充一条。
+fn net_ws_recv_impl(p: Ptr, out: Ptr) -> I32:
+    let pipe: NetPipe = *(p as *NetPipe)
+    when pipe.ctx == 0 || out == 0:
+        return NET_ERR_RECV
+    let cap: I32 = 65536
+    let buf: Ptr = ptr_calloc(cap as U64, 1)
+    when buf == 0:
+        return NET_ERR_RECV
+    let n: I32 = hub_ws_recv(pipe.ctx, buf, cap)
+    when n < 0 || n > cap:
+        ptr_free(buf)
+        return NET_ERR_RECV
+    *(out as *Ptr) = buf
+    return n
 
 fn net_ws_close_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
-    when pipe.ctx == 0:
-        return
-    let conn: Ptr = pipe.ctx
-    when hub_ptr_read_i32(conn) >= 0:
-        net_close(hub_ptr_read_i32(conn))
+    when pipe.ctx != 0:
+        hub_ws_close(pipe.ctx)
+        (*(p as *NetPipe)).ctx = 0 as Ptr
 
 fn net_ws_free_ctx_impl(p: Ptr) -> Void:
     let pipe: NetPipe = *(p as *NetPipe)
     when pipe.ctx != 0:
         ptr_free(pipe.ctx)
+        (*(p as *NetPipe)).ctx = 0 as Ptr
 
 # ---- MQTT ----
 fn net_mqtt_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
@@ -1006,6 +1033,11 @@ fn net_mqtt_connect_impl(p: Ptr, host: Ptr, port: I32) -> I32:
         c = hub_mqtt_connect(host, port, cid)
     when c == 0:
         return NET_ERR_CONNECT
+    # CONNECT 之后 broker 必回 CONNACK：它是 connect 的一部分，不能留给第一次 recv
+    # （否则调用方收到的第一条“数据”永远是 CONNACK 而不是自己等的东西）。
+    when hub_mqtt_recv_connack(c) != 0:
+        hub_mqtt_close(c)
+        return NET_ERR_CONNECT
     (*(p as *NetPipe)).ctx = c
     (*(p as *NetPipe)).state = NET_PIPE_CONNECTED
     return NET_ERR_OK
@@ -1015,6 +1047,72 @@ fn net_mqtt_close_impl(p: Ptr) -> Void:
     when pipe.ctx != 0:
         hub_mqtt_close(pipe.ctx)
         (*(p as *NetPipe)).ctx = 0 as Ptr
+
+fn net_mqtt_send_impl(p: Ptr, frame: Ptr) -> I32:
+    let pipe: NetPipe = *(p as *NetPipe)
+    when pipe.ctx == 0 || frame == 0:
+        return NET_ERR_SEND
+    let s: HubSlice = *(frame as *HubSlice)
+    when s.len == 0:
+        return NET_ERR_OK
+    when hub_mqtt_write(pipe.ctx, s.data, s.len as I32) == false:
+        return NET_ERR_SEND
+    return NET_ERR_OK
+
+# 接收一个 MQTT 报文并渲染成文本（交回的指针归调用方）：
+#   PUBLISH → payload 原文（topic 不交，要 topic 走 hub_mqtt 层）
+#   CONNACK → "CONNACK <rc>"；PUBACK → "PUBACK <pid>"；SUBACK → "SUBACK <pid> <granted>"；
+#   UNSUBACK → "UNSUBACK <pid>"；PINGRESP → "PINGRESP"；DISCONNECT → "DISCONNECT"；
+#   其余 → "MQTT <type> <rlen>"。返回文本长度。
+fn net_mqtt_recv_impl(p: Ptr, out: Ptr) -> I32:
+    let pipe: NetPipe = *(p as *NetPipe)
+    when pipe.ctx == 0 || out == 0:
+        return NET_ERR_RECV
+    let pkt: Ptr = hub_mqtt_read_packet(pipe.ctx)
+    when pkt == 0:
+        return NET_ERR_RECV
+    let ptype: I32 = ptr_read_i32(pkt)
+    let buf: Ptr = 0 as Ptr
+    let n: I32 = 0
+    when ptype == MQTT_PUBLISH:
+        let plen: I32 = ptr_read_i32(ptr_add(pkt, 40))
+        let pl: Ptr = ptr_read_ptr(ptr_add(pkt, 32))
+        buf = ptr_calloc((plen + 1) as U64, 1)
+        when buf != 0:
+            when plen > 0 && pl != 0:
+                ptr_memcpy(buf, pl, plen as U64)
+            n = plen
+    else:
+        let txt: Ptr = 0 as Ptr
+        when ptype == MQTT_CONNACK:
+            txt = hub_format("CONNACK %d" as Ptr, ptr_read_i32(ptr_add(pkt, 44)))
+        else:
+            when ptype == MQTT_PUBACK:
+                txt = hub_format("PUBACK %d" as Ptr, ptr_read_i32(ptr_add(pkt, 16)))
+            else:
+                when ptype == MQTT_SUBACK:
+                    txt = hub_format("SUBACK %d %d" as Ptr, ptr_read_i32(ptr_add(pkt, 16)), ptr_read_i32(ptr_add(pkt, 44)))
+                else:
+                    when ptype == MQTT_UNSUBACK:
+                        txt = hub_format("UNSUBACK %d" as Ptr, ptr_read_i32(ptr_add(pkt, 16)))
+                    else:
+                        when ptype == MQTT_PINGRESP:
+                            txt = hub_format("PINGRESP" as Ptr)
+                        else:
+                            when ptype == MQTT_DISCONNECT:
+                                txt = hub_format("DISCONNECT" as Ptr)
+                            else:
+                                txt = hub_format("MQTT %d %d" as Ptr, ptype, ptr_read_i32(ptr_add(pkt, 8)))
+        when txt != 0:
+            n = hub_strlen(txt)
+            buf = ptr_calloc((n + 1) as U64, 1)
+            when buf != 0:
+                ptr_memcpy(buf, txt, n as U64)
+    hub_mqtt_packet_free(pkt)
+    when buf == 0:
+        return NET_ERR_RECV
+    *(out as *Ptr) = buf
+    return n
 
 # ---- Redis ----
 # 装载时按 use_tls 分派明文 6379 / rediss 隐式 TLS：use_tls=1 而锚装不上即拒接

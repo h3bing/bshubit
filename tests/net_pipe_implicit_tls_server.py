@@ -55,11 +55,17 @@ def handle(conn, use_tls):
         g = greeting()
         if g:
             conn.sendall(g)
-        # 保持连接直到对端关闭：隐式 TLS 的握手/问候要与「明文口丢弃」区分开
+        # 保持连接直到对端关闭：隐式 TLS 的握手/问候要与「明文口丢弃」区分开。
+        # mqtt：net_pipe 的 connect 现在消费 CONNACK（那是 connect 的一部分），
+        # 所以这里要像一个真 broker 一样对 CONNECT 回 CONNACK。
+        sent_connack = False
         while True:
             d = conn.recv(4096)
             if not d:
                 break
+            if MODE == "mqtt" and not sent_connack and d[0] == 0x10:
+                sent_connack = True
+                conn.sendall(b"\x20\x02\x00\x00")
     except Exception:
         pass
     try:

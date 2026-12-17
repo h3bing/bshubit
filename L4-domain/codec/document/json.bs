@@ -12,6 +12,7 @@
 import "core.bs"
 import "L1-base/hub_header.bs"
 import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
 import "L4-domain/codec/codec_registry.bs"
 
 # ----------------------------------------------------------------
@@ -292,6 +293,7 @@ fn json_parse_value(a: Ptr, parent: U64, key: Ptr):
     when c == 91:
         v = ir_seq(a)
         json_parse_array(a, v)
+        v = json_lift_doc(a, v)
         let pr5: U64 = ir_pair_owned(a, key, v)
         ir_append_child(a, parent, pr5)
         return
@@ -384,6 +386,7 @@ fn json_parse_array_elem(a: Ptr, seq: U64):
     when c == 91:
         v = ir_seq(a)
         json_parse_array(a, v)
+        v = json_lift_doc(a, v)
         ir_append_child(a, seq, v)
         return
     when (c < 48 || c > 57) && c != 45:
@@ -430,9 +433,61 @@ fn json_parse_array(a: Ptr, seq: U64):
         json_syntax_fail()                          # 缺逗号 / 闭错了
         return
 
-# ----------------------------------------------------------------
-# 五、解码入口：JSON → IR arena（根 = MAP）
-# ----------------------------------------------------------------
+# 把 MAP 里值为 v 的那一格从它的 PAIR 上摘下来（v 的直接父是 PAIR，不是 MAP）。
+# 返回 v（没找到回 0）。ir_append_child 拒收已有父的节点，故必须先摘。
+fn json_map_take(a: Ptr, map: U64, v: U64) -> U64:
+    let n: U32 = ir_child_count(a, map)
+    let i: U32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, map, i as I32)
+        when ir_kind(a, pr) == IR_KIND_PAIR && ir_child_at(a, pr, 1) == v:
+            ir_remove_child(a, pr, v)
+            return v
+        i = i + 1
+    return 0 as U64
+
+
+# 模型面向的 DOC 投影：`["$doc", {"t":<块类型>,"l":<级别>,"v":<子或 null>}, …]`
+# 解析后把这种标记数组提升成 IR DOC（块 tag = t + l*256）。其余数组原样保留。
+# 为什么要有：DOC 在旧 json 编码里落到最后的 `null` 兜底 —— 一份 markdown/docx
+# 解出的文档树投影成 JSON 会整棵消失（见 ir 与 LLM 交互的适配性讨论）。
+fn json_lift_doc(a: Ptr, seq: U64) -> U64:
+    when ir_kind(a, seq) != IR_KIND_SEQ:
+        return seq
+    let n: U32 = ir_child_count(a, seq)
+    when n < 1:
+        return seq
+    let first: U64 = ir_child_at(a, seq, 0)
+    when ir_kind(a, first) != IR_KIND_TEXT || hub_str_eq(ir_text_of(a, first), "$doc" as Ptr) == false:
+        return seq
+    let doc: U64 = ir_doc(a)
+    let i: U32 = 1
+    loop:
+        when i >= n:
+            break
+        let blk: U64 = ir_child_at(a, seq, i as I32)
+        when ir_kind(a, blk) == IR_KIND_MAP:
+            let th: U64 = ir_map_find(a, blk, "t" as Ptr)
+            let lh: U64 = ir_map_find(a, blk, "l" as Ptr)
+            let vh: U64 = ir_map_find(a, blk, "v" as Ptr)
+            let bt: I32 = 0
+            let lv: I32 = 0
+            when th != 0:
+                bt = ir_int_of(a, th) as I32
+            when lh != 0:
+                lv = ir_int_of(a, lh) as I32
+            let bh: U64 = ir_doc_tagged(a, doc_ir_tag(bt, lv))
+            when vh != 0 && ir_kind(a, vh) != IR_KIND_NULL:
+                # 先摘再挂：v 的直接父是块 MAP 里的 PAIR
+                when json_map_take(a, blk, vh) != 0:
+                    ir_append_child(a, bh, vh)
+            ir_append_child(a, doc, bh)
+        i = i + 1
+    return doc
+
+
 
 # ----------------------------------------------------------------
 # 三之二、结构配对预检（DEBT D-18 的定向修法）
@@ -509,6 +564,10 @@ fn json_brackets_ok(data: Ptr, n: I32) -> I32:
         i = i + 1
     hub_free(st)
     return ok
+
+# ----------------------------------------------------------------
+# 五、解码入口：JSON → IR arena（根 = MAP）
+# ----------------------------------------------------------------
 
 fn json_decode(data: Ptr, n: I32) -> Ptr:
     JSON_STRUCT_OFF = 0
@@ -631,6 +690,36 @@ fn json_enc_node(out: HubSlice, a: Ptr, h: U64):
             json_write_bytes(out, "true")
         else:
             json_write_bytes(out, "false")
+        return
+    # DOC 投影（与解码侧 `json_lift_doc` 对称）：块类型/级别进 t/l，载荷进 v。
+    when k == IR_KIND_DOC:
+        slice_wbyte(out, 0x5B)
+        json_write_quoted(out, "$doc")
+        let dn: U32 = ir_child_count(a, h)
+        let di: U32 = 0
+        loop:
+            when di >= dn:
+                break
+            let blk: U64 = ir_child_at(a, h, di as I32)
+            slice_wbyte(out, 0x2C)
+            slice_wbyte(out, 0x7B)
+            json_write_quoted(out, "t")
+            slice_wbyte(out, 0x3A)
+            json_write_bytes(out, hub_string64(doc_ir_btype(ir_tag(a, blk)) as I64))
+            slice_wbyte(out, 0x2C)
+            json_write_quoted(out, "l")
+            slice_wbyte(out, 0x3A)
+            json_write_bytes(out, hub_string64(doc_ir_level(ir_tag(a, blk)) as I64))
+            slice_wbyte(out, 0x2C)
+            json_write_quoted(out, "v")
+            slice_wbyte(out, 0x3A)
+            when ir_child_count(a, blk) > 0:
+                json_enc_node(out, a, ir_child_at(a, blk, 0))
+            else:
+                json_write_bytes(out, "null")
+            slice_wbyte(out, 0x7D)
+            di = di + 1
+        slice_wbyte(out, 0x5D)
         return
     json_write_bytes(out, "null")
 

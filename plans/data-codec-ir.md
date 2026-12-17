@@ -2,6 +2,8 @@
 
 基线：六阶段计划（slim-wood-snipe.md）已完成 + hub.md 裁决回填；门禁 PASS=28 / 7:7 / files=94 clean=92 errors=48。
 
+> ★**时效（2026-12-14 补）**：上面的基线是本文写作时的读数，不再是现状 —— `bash tests/scan.sh` 现为 **305/305/0**，`G_DOC_OPS` 已 **45 支**，`L4-domain/codec/data/` 现有 **16 支 `.bs`**。下面「六支数据格式 / 九支文档 codec」的目标条款保留作历史契约，现行口径见根 `README.md` 与 `hub.md`。
+
 ## 目标
 
 把「迁移欠账」条款（hub.md 6.1：data 分支仍落 HubKV/HubTable 遗留视图）收口：

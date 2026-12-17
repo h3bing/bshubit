@@ -2,7 +2,7 @@
 
 > 层级：L6（应用层，最高层）
 > 职责：把「模型是主体、程序是模型的执行环境」这条范式判断落成三个可运行的子系统
-> 当前载体：`agent/`（智能体，**已落地**）· `compiler/`（编译器宿主 bshost / 语言服务 bslsp，**已落地**）· `gui/`（投影壳：窗口 + 无头客户端**已落地** `gui_window.bs` / `bs_client.bs`；app / 帧循环 / 事件队列待落地）
+> 当前载体：`agent/`（智能体，**已落地**）· `compiler/`（编译器宿主 bshost / 语言服务 bslsp，**已落地**）· `gui/`（投影壳：app / 窗口 / 无头客户端**已落地** `gui_app.bs` / `gui_window.bs` / `bs_client.bs`；真窗口后端在 `L4-domain/gui/gui_backend.bs`；`gui_eventq` / `gui_frame_loop` 未单独成模块（事件路由在 `gui_app_route` 与 `gui_interact.bs`，帧循环在 `gui_app_run`））
 
 ---
 
@@ -38,7 +38,7 @@ AI  范式    人 ──发起──▶ agent ──读写──▶ Hub ──�
 |--------|------|----------|----------|------|
 | 智能体 | `L6-app/agent/` | 1200 ～ 1240 | [`agent/README.md`](agent/README.md) | **已落地**（§十三 A2UI 投影契约**也已落地**：`agent_show` 在 `agent_verbs.bs:115`、`agent_progress` 在 `ui_stream.bs:184`，渲染管道目标 `"a2ui"` 在册于 `render_pipe.bs:484`；门禁 `agent_ui_show` / `agent_ui_stream` / `agent_ui_tpl` / `agent_ui_event` 四道。★此前本行写「未落地」，是 §118 那一族：契约、实现、门禁三件都在，只有清单没跟上，2026-10-31 改正） |
 | 编译器 | `L6-app/compiler/` | 1100 ～ 1130 | 各 `.bs` 文件头 + `README.md` §六 | **已落地**（bshost / bslsp） |
-| 界面壳 | `L6-app/gui/` | 1300 ～ 1320 | [`gui/README.md`](gui/README.md) | 无头客户端 `bs_client.bs` + 窗口形状 `gui_window.bs` 已落地；★**真窗口系统后端 / 事件循环**待落地（`core.bs` 的 13xx 只登记到 `HUB_GUI_EVENTQ=1303`） |
+| 界面壳 | `L6-app/gui/` | 1300 ～ 1320 | [`gui/README.md`](gui/README.md) | app / 窗口 / 无头客户端已落地（`gui_app.bs` / `gui_window.bs` / `bs_client.bs`，8 只 / 7,965 行）；真窗口后端（Win32 / X11）在 `L4-domain/gui/gui_backend.bs`；★`gui_eventq.bs` / `gui_frame_loop.bs` **未单独成模块**（事件路由在 `gui_app_route` 与 `gui_interact.bs`，帧循环在 `gui_app_run`；`core.bs` 已登记 `HUB_GUI_EVENTQ=1303`） |
 
 注意两处易混：
 
@@ -86,7 +86,7 @@ API 供给走检索式四层注入（裁决 A1：否决微调）：L0 能力地�
 
 本层只承诺三行职责（app 加载与派发 / mainwindow 建树与转发 / widget 全自绘）与一个模型：**单树替换**——客户端永远只持有一棵当前树，切页 = 整树替换，**没有路由、没有页面栈、没有导航器**（页面栈归服务端）。
 
-三张表沿用全库同一条注册表惯用法：`WidgetOps`（12 件控件闭集）· `TemplateOps`（模板选择 + 填充）· `BackendOps`（host_api 一层：开窗口 / 给表面 / 转事件 / 提交帧）。
+三张表沿用全库同一条注册表惯用法：`WidgetOps`（21 件控件闭集，2026-12-14 复核；`WIDGET_SCROLL = 21`）· `TemplateOps`（模板选择 + 填充）· `BackendOps`（host_api 一层：开窗口 / 给表面 / 转事件 / 提交帧）。
 
 **支点**：`"headless"` 是 `BackendOps` 的**正式一行**，不是测试分支——它让「帧文本 → 像素」能进逐字节门禁，从而「GUI 是投影」第一次可被机器判定（`gui/README.md` §十三）。
 

@@ -124,7 +124,7 @@ a2ui_subtree_equal(old_a, old_h, new_a, new_h) -> Bool
 - 新增可证伪读数 `apply_inc_reused` / `apply_inc_rebuilt` / `apply_ms`，要求**未变子树 reused 真涨、
   rebuilt 真降、apply 真降**；
 - `GdSig` 顺序不变、`dirty_full` 不因增量升高；
-- 33 道 `all_gates.sh` 全绿 + `codegen_cross.sh` + `ckb_index` repo_units 同步。
+- 41 道 `all_gates.sh` 全绿（2026-12-14 复核；当时 33） + `codegen_cross.sh` + `ckb_index` repo_units 同步。
 
 **第 3 步：错误路径与指针清零验证。** 坏帧不动 old 树、不释放 old_model；
 hover/focus 指向被移植/释放节点时不 UAF；`widget_tree_free` 计数与 alloc/free 配平。
@@ -149,7 +149,7 @@ hover/focus 指向被移植/释放节点时不 UAF；`widget_tree_free` 计数�
   失败 `tmp` 释放 + `out` 不动（保留"失败不消费出参"契约）；计数模式 `out==0` 原单遍不变。
   已审全部 `gui_frame_specs` 调用方（`ga_layout`/demo/`bs_client`/`gui_frame_tree`/`gui_render_*`，
   含"先计数再产表"与 `cap` 不足/junk/fr-全零负路）；`gui_frame_build` 的 `a2ui_lay_check`
-  **仍保留**（"`l` 判在建树之前"+ 错误顺序 pinned，不动）。**33 道 + pre-push + 7 PNG + ckb 全绿。**
+  **仍保留**（"`l` 判在建树之前"+ 错误顺序 pinned，不动）。**41 道 + pre-push + 7 PNG + ckb 全绿。**（2026-12-14 复核；当时 33）
   布局 `a2ui_lay_walk` 总遍数 3→2。
 - **旁路（G55，量后新增，不动所有权）：基线样式缓存。** 定点量测发现 `gui_frame_build`
   的 83% 花在 `a2ui_style` 的 `gui_theme_kind_style` 两趟 IR 遍历（438ms→短路后 75ms），
@@ -170,7 +170,7 @@ hover/focus 指向被移植/释放节点时不 UAF；`widget_tree_free` 计数�
   `gui_frame_discard()`。旧 Widget 地址不变，`GA_FOCUSED` 等由 `gui_app_show_frame` 照旧清零。
   **门禁 G54**（`gui_interact_graded`）：关快路拿全量参照 vs 开快路同序重走，**逐字节相同** +
   `gui_win_apply_unchanged_skipped` 真涨 + 全量腿不涨；`gui_win_apply_set_unchanged_enabled` 可关。
-  **33 道门禁 + pre-push + 7 PNG 逐字节全绿。**
+  **41 道门禁 + pre-push + 7 PNG 逐字节全绿。**（2026-12-14 复核；当时 33）
 - **原档 A（未变子树局部移植）/ 第 3 步 / 第 4 步仍待做**：本轮只做**整树**快路；
   「树里只改一个叶子」仍走 `gui_frame_build` 全量重建——那才是 `apply≈592ms` 的真正削减点，
   需要 `a2ui_build` 改造 + 双模型所有权（见 §3.1）。本轮实测**同内容 rev-bump 帧 `apply→≈0`**。

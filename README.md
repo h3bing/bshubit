@@ -22,8 +22,8 @@ bshubit 没有给现有语言挂一个 AI 插件，而是反过来问：如果�
 
 | 主体 | 产物 | 职责 | 代码规模（实测） |
 |---|---|---|---|
-| **bsAgentClient** | `bin/bsclientgui` | 无状态投影壳：只做「解树 → 算布局 → 画 → 回事件」四件事 | `L6-app/gui` 8 只 / 7,862 行 |
-| **bsAgent** | `bin/bsagent` | 体系核心：系统提示、会话、工具调用、记忆、任务树、审批、LLM 端点 | `L6-app/agent` 43 只 / 18,886 行 |
+| **bsAgentClient** | `bin/bsclientgui` | 无状态投影壳：只做「解树 → 算布局 → 画 → 回事件」四件事 | `L6-app/gui` 8 只 / 7,965 行 |
+| **bsAgent** | `bin/bsagent` | 体系核心：系统提示、会话、工具调用、记忆、任务树、审批、LLM 端点 | `L6-app/agent` 44 只 / 18,977 行 |
 
 三条不可协商的接缝：
 
@@ -70,7 +70,7 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
-make bootstrap  # ② 自举出 bshost / bslsp / bsagent / bsclientgui（实测约 4.5 秒）
+make bootstrap  # ② 自举出六个交付件：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
@@ -111,7 +111,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 | 能力线 | 现状 | 代表实现 | 尚缺 |
 |---|---|---|---|
-| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（28 支格式统一 `HubIrModel`） | XML、JSON、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式（粗斜体）尚未建模 |
+| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（45 支格式注册在 `L5-pipe/doc_pipe.bs:G_DOC_OPS`，统一 `HubIrModel`） | XML、JSON、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML、ODT/ODS/ODP、RTF、EPUB、man/roff、RSS/Atom、iCalendar/vCard、AsciiDoc、Org… | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式（粗斜体）尚未建模 |
 | **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 密钥族已闭环（X25519 落地，`_unimplemented/` 已清空，2026-11-19）；服务端 TLS 仍缺 |
 | **机器学习** | 骨架已成 | 张量、张量算子、稀疏张量、模型、运行时、训练 | 面向真实任务的端到端训练 / 推理仍待补 |
 
@@ -124,23 +124,23 @@ $ bin/bscc tests/errors/mutability.bs --check
 产品之下是三层地基，也是全仓代码量最大的部分：
 
 - **BS 语言**：为「生成成功率」而非「程序员体验」设计——语法唯一、特性最少、无隐式转换、无浮点。规范见 `bootcompiler/lang_spec.md`。
-- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（约 1.29 万行）+ BS 自举版——产物**逐字节一致**，这是「真自举」的判据，不是口号。
+- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（`compiler.c` 7,558 行 + `bscc_runtime.h` 4,939 行）+ BS 自举版（`L4-domain/compiler/` 10,512 行）——产物**逐字节一致**，这是「真自举」的判据，不是口号。
 - **hub 六层**：`L1-base` → `L6-app` 的支持库，统一 IR，格式即插件。
 
 ---
 
 ## 六、项目结构
 
-| 层 | 目录 | 职责 | 规模（2026-11-27 实测） |
+| 层 | 目录 | 职责 | 规模（2026-12-14 实测） |
 |---|---|---|---|
 | L1 基础 | `L1-base/` | cell / ptr / ref / slot / text / value | 14 只 · 4,544 行 |
-| L2 结构 | `L2-structure/` | array / map / tree / table / buffer + 统一 IR | 16 · 4,203 |
+| L2 结构 | `L2-structure/` | array / map / tree / table / buffer + 统一 IR | 16 · 4,615 |
 | L3 交互 | `L3-interaction/` | message / event / command / rpc / 状态机 / 调度 | 11 · 1,972 |
-| L4 领域 | `L4-domain/` | codec / network / crypto / media / font / gui / ai-ml … | 188 · 100,514 |
-| L5 管道 | `L5-pipe/` | compile / doc / lsp / net / render 五条管道 | 6 · 4,271 |
-| L6 应用 | `L6-app/` | **agent / compiler / gui** 三个子系统 | 53 · 27,358 |
+| L4 领域 | `L4-domain/` | codec / network / crypto / media / font / gui / ai-ml … | 204 · 116,706 |
+| L5 管道 | `L5-pipe/` | compile / doc / lsp / net / render 五条管道 | 6 · 4,867 |
+| L6 应用 | `L6-app/` | **agent / compiler / gui** 三个子系统 | 54 · 27,552 |
 
-六层共 **288 只 / 142,862 行**；加 `core.bs`、两套编译器与测试，全树 `.bs` 共 **921 只 / 283,308 行**（2026-12-10 实测，不含临时目录）。
+六层共 **305 只 / 160,256 行**；加 `core.bs`、两套编译器与测试，全树 `.bs` 共 **930 只 / 303,062 行**（2026-12-14 实测，`git ls-files '*.bs'` 口径，不含未入库的临时目录）。
 
 ---
 
@@ -148,13 +148,13 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 ```bash
 make test   # 卫生扫描 + 静态扫描 + 金标回归 + 健壮性（含全量金标，长跑）
-make gates  # 一键门禁 41 道（bash tests/all_gates.sh；本机实测约 21.5 分钟）
+make gates  # 一键门禁 41 道（bash tests/all_gates.sh；2026-12-14 最终树全量实测 41/41 PASS，66 分 59.1 秒）
 make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 ```
 
-- **金标回归**（`tests/run.sh`）：**311 个用例**（`tests/cases` 现有 311 支）逐字节比对，收尾用 `SCOPE=` 守恒行自检「跑过的 + 通过的 + 跳过的 = 发现的」。
+- **金标回归**（`tests/run.sh`）：**351 个用例**（`tests/cases/*.bs` 现有 351 支；另有 25 件 L1–L3 单元件与 1 份计划档，范围共 377 件）逐字节比对，收尾用 `SCOPE=` 守恒行自检「跑过的 + 通过的 + 跳过的 = 发现的」。★2026-12-14 最终全量实测：**PASS=348 FAIL=0 SKIPPED=29（欠金标 0）**，守恒行 `SCOPE=377 ✓`，`real 27 分 40.6 秒`（日志 `/tmp/final_chain11.log`，在重建后的 `bin/` 上取）。
 - **差分自举**：C 引导器与 BS 自复刻的产物**逐字节一致**——这是「我们真自举了」的判据。
-- **反向注入**：`tests/inject_*` 4 支 + `tests/mutate_*` 16 支脚本主动改坏实现，验证门禁**真能变红**（改不红 = 门没在管事）。
+- **反向注入**：`tests/tools/inject_*.py` 42 支 + `tests/mutate_*.py` 16 支脚本主动改坏实现，验证门禁**真能变红**（改不红 = 门没在管事）。
 - **外部裁判**：图像 / 字幕 / 压缩等域另用 `Pillow` / `pysrt` / 系统 `gzip` 等外部实现逐字节对表，防止「自己验自己」。
 
 ---
@@ -164,9 +164,9 @@ make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 - **版本 0.1.0，预发布**：语言与 API 仍会变，暂不建议用于生产。
 - **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合但未进 CI；macOS / Android 未验证。
 - **距最终交付的差距**：
-  - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
-  - 智能体三线：文档解析已补 **PDF / DOCX / XLSX / PPTX** 文本子集；SSH 加密族已闭环（X25519，2026-11-19）；机器学习待接真实任务。
-- **内部材料**：`bug.md`（3.5 MB 缺陷账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
+  - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；★事件队列 `gui_eventq.bs` 与帧循环 `gui_frame_loop.bs` 仍未落地（2026-12-14 复核）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
+  - 智能体三线：文档解析已注册 **45 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-14 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习待接真实任务。
+- **内部材料**：`bug.md`（3.7 MB / 38,219 行的缺陷账）、`DEBT.md`（25 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
 
 ---
 
@@ -182,6 +182,7 @@ make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 | 依赖与平台矩阵 | [`DEPENDENCIES.md`](DEPENDENCIES.md) |
 | 发布计划与验收标准 | [`plans/release_readiness.md`](plans/release_readiness.md) |
 | 缺口清单（可编译的 TODO 表） | `plans/gap_todo.bs` |
+| 已知欠账（有登记、消账路径与门禁） | [`DEBT.md`](DEBT.md) |
 | 已发现的缺陷与修法 | `bug.md` |
 
 ---

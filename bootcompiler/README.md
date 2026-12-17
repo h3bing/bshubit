@@ -2,7 +2,7 @@
 
 ## 地位声明（D-03 短期消账，2026-11-19）
 
-本目录的 C 编译器（`compiler.c`，约 1 万行）与 `.bs` 自举编译器（`bshost`，
+本目录的 C 编译器（`compiler.c`，2026-12-14 实测 7,558 行）与 `.bs` 自举编译器（`bshost`，
 `L4-domain/compiler/*.bs`）共享语言规范（见 `lang_spec.md`）、**不共享实现**。
 两者靠 `tests/` 的四道差分门耦合：`lexer_cross` / `parser_cross` /
 `sema_cross` / `diag_bytesync`。

@@ -19,7 +19,9 @@
 #   bshost_fixed_point.sh   自举定点：产物 C ≡ bscc 产物 C、重建件冒烟 〔上限 210 秒〕
 #   lexer_cross.sh          词法交叉：BS 与 bscc 两侧 token 流逐字节相同 〔上限 60 秒〕
 #   parser_cross.sh         语法交叉：IR 序列化确定性 〔上限 60 秒〕
-#   sema_cross.sh           语义交叉：诊断文本差分 〔上限 1470 秒〕
+#   sema_cross.sh           语义交叉：诊断文本差分 〔上限 3000 秒〕
+#     ★2026-12-17 重估：单跑实测 993 秒 PASS（旧上限按约 490 秒的旧样本 ×3 定）；
+#     样本有保鲜期，语料与机器都在变，按 3 × 993 ≈ 2979 取整 3000。
 #   bshost_failmodes.sh     失败路径：崩溃 vs 拒绝 〔上限 90 秒〕
 #   l123_consumers.sh       L1-L3 消费者：收敛计划逐条给结论 〔上限 60 秒〕
 #   runtime_sync.sh         运行时声明同步：runtime.bs 的每个 extern fn 都要有 C 定义 〔上限 60 秒〕
@@ -39,7 +41,7 @@
 #   debt_ledger.sh           欠账账本可信（2026-11-16 加，DEBT.md）：每条已知欠账都在账上、有登记日期、有可执行消账路径、编号连续无洞 〔上限 60 秒〕
 #   doc_index_sync.sh        文档索引同步（2026-11-16 加，DEBT.md D-06）：bug-index.md 的节号集合必须与 bug.md 的 `^## §` 集合逐条一致，且索引不许含行号 〔上限 60 秒〕
 #   bor_gate.sh              交付件重建按件名对表（账本 T-TOOL-BINTRACE）：跑 bshost_only_rebuild.sh，稳定判线 bor.<件名> 与金标逐行对表，漂移**精确红到件名**；判线缺席也红 〔上限 240 秒〕
-#   gatebite_gate.sh         量具的量具登记表对表（账本 T-TOOL-GATEBIT ②）：跑 inject_gate_bite.py（10 条注入，每条三档：基线绿/注入落期望档/还原回绿；金标 tests/expected/gate_bite.out 抽 **28 条稳定判线** —— 不是 10×3=30，个别档没有可抽的稳定判线），稳定判线与金标逐行对表；档不落位或还原比对失败即红 〔上限 1500 秒〕
+#   gatebite_gate.sh         量具的量具登记表对表（账本 T-TOOL-GATEBIT ②）：跑 inject_gate_bite.py（10 条注入，每条三档：基线绿/注入落期望档/还原回绿；金标 tests/expected/gate_bite.out 抽 **28 条稳定判线** —— 不是 10×3=30，个别档没有可抽的稳定判线），稳定判线与金标逐行对表；档不落位或还原比对失败即红 〔上限 5880 秒〕
 #      ★2026-11-22 由 600 改 1500（bug.md §403）：600 是**猜的**，且此前从未被触发 —— 那时 scan.sh 被 §393 的反引号
 #      挂在 vim 上、裸名 bash 又是 WSL（§402）⇒ 工具秒退或读到假读数，从来没有跑满过 28 档。两处修好之后它第一次
 #      真跑，实测 **998 秒**（.temp 里 detached 的同一遍，08:44:59→09:01:37）⇒ 600 就是 §298 那一族的**恒红**。
@@ -248,7 +250,7 @@ GATES=(
   "bshost_fixed_point.sh:自举定点:210"
   "lexer_cross.sh:词法交叉:60"
   "parser_cross.sh:语法交叉:60"
-  "sema_cross.sh:语义交叉:1470"
+  "sema_cross.sh:语义交叉:3000"
   "bshost_failmodes.sh:失败路径:90"
   "l123_consumers.sh:L1-L3 消费者:60"
   "runtime_sync.sh:运行时声明同步:60"
@@ -268,7 +270,7 @@ GATES=(
   "debt_ledger.sh:欠账账本可信:60"
   "doc_index_sync.sh:文档索引同步:60"
   "bor_gate.sh:交付件重建按件名对表:240"
-  "gatebite_gate.sh:量具的量具登记表对表:1500"
+  "gatebite_gate.sh:量具的量具登记表对表:5880"
   "http2_frames_gate.sh:HTTP/2 帧层分格真值:60"
   "agent_reason_frame.sh:失败帧带原因文本:240"
   "agent_pure_text.sh:纯文本交付收口:240"
