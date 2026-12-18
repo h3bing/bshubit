@@ -1,0 +1,277 @@
+# ================================================================
+# @title: JSON5 编解码器
+# @layer: codec/document
+# @category: codec
+# @shared: 与 json 共用 IR 与编码器
+# @description: JSON5 ⇄ IR：解码是「预处理成严格 JSON 再交 json 解码器」——
+#   收 // 与 /* */ 注释、单引号字符串、无引号键、0x 十六进制、正号、尾逗号；
+#   字符串里的注释样式与单引号原样保留（按引号/转义状态走）。
+#   编码回严格 JSON（json_encode）：JSON5 的注释、无引号键等写法在 IR 里
+#   没有落点，不假装保留。Infinity/NaN/多行串等未收构造交严格解析器明拒
+#   （返回空指针）。
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_ir.bs,
+#   L2-structure/hub_slice.bs, L4-domain/codec/document/json.bs,
+#   L4-domain/codec/codec_registry.bs
+# @ai_keywords: hub, json5, jsonc, 编解码, 配置, ir
+# @usage: json5_decode(src, n) -> HubIrModel；json5_encode(model) -> HubSlice
+# @support: 收：注释、单引号串、无引号键、0x 十六进制、正号、尾逗号（在严格 JSON
+#   之上）。产：严格 JSON。未建模：注释与键的原始写法不保留；Infinity/NaN、
+#   多行字符串、尾随小数点等未收构造按解析失败处理。
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、预处理器状态
+# ----------------------------------------------------------------
+
+const J5_STACK_MAX = 64
+const J5_QUOTE = 34
+const J5_SQUOTE = 39
+const J5_BACKSLASH = 92
+const J5_SLASH = 47
+const J5_LBRACE = 123
+const J5_RBRACE = 125
+const J5_LBRACK = 91
+const J5_RBRACK = 93
+const J5_COMMA = 44
+const J5_COLON = 58
+const J5_PLUS = 43
+const J5_SPACE = 32
+const J5_TAB = 9
+const J5_LF = 10
+const J5_CR = 13
+
+let J5_SRC: Ptr = 0 as Ptr
+let J5_LEN: I32 = 0
+let J5_OBJ: Ptr = 0 as Ptr
+let J5_DEPTH: I32 = 0
+let J5_EXPECT_KEY: I32 = 0
+
+fn j5_ch(i: I32) -> I32:
+    when i < 0 || i >= J5_LEN:
+        return -1
+    return ptr_read_u8(ptr_add(J5_SRC, i)) as I32
+
+fn j5_is_id0(c: I32) -> Bool:
+    when c >= 65 && c <= 90:
+        return true
+    when c >= 97 && c <= 122:
+        return true
+    return c == 95 || c == 36
+
+fn j5_is_id(c: I32) -> Bool:
+    when c >= 48 && c <= 57:
+        return true
+    return j5_is_id0(c)
+
+fn j5_hex(c: I32) -> I32:
+    when c >= 48 && c <= 57:
+        return c - 48
+    when c >= 97 && c <= 102:
+        return c - 87
+    when c >= 65 && c <= 70:
+        return c - 55
+    return -1
+
+# 跳过空白后的下一个非空白字节位置；文末回 n
+fn j5_skip_ws(i: I32) -> I32:
+    let p: I32 = i
+    loop:
+        when p >= J5_LEN:
+            return p
+        let c: I32 = j5_ch(p)
+        when c != J5_SPACE && c != J5_TAB && c != J5_LF && c != J5_CR:
+            return p
+        p = p + 1
+    return p
+
+# ----------------------------------------------------------------
+# 二、解码：JSON5 文本 → 严格 JSON → IR
+# ----------------------------------------------------------------
+
+fn json5_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    J5_SRC = data
+    J5_LEN = n
+    J5_OBJ = ptr_calloc(J5_STACK_MAX as U64, 1 as U64)
+    J5_DEPTH = 0
+    J5_EXPECT_KEY = 0
+    let out: HubSlice = slice_create(1, n + 16)
+    let i: I32 = 0
+    let instr: I32 = 0      # 0 = 普通, 1 = 双引号串, 2 = 单引号串
+    let esc: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = j5_ch(i)
+        # ---- 双引号串：原样 ----
+        when instr == 1:
+            slice_wbyte(out, c)
+            when esc == 1:
+                esc = 0
+            else when c == J5_BACKSLASH:
+                esc = 1
+            else when c == J5_QUOTE:
+                instr = 0
+            i = i + 1
+            continue
+        # ---- 单引号串：改写成双引号串 ----
+        when instr == 2:
+            when esc == 1:
+                when c == J5_SQUOTE:
+                    slice_wbyte(out, J5_SQUOTE)
+                else:
+                    slice_wbyte(out, J5_BACKSLASH)
+                    slice_wbyte(out, c)
+                esc = 0
+            else when c == J5_BACKSLASH:
+                esc = 1
+            else when c == J5_SQUOTE:
+                slice_wbyte(out, J5_QUOTE)
+                instr = 0
+            else when c == J5_QUOTE:
+                slice_wbyte(out, J5_BACKSLASH)
+                slice_wbyte(out, J5_QUOTE)
+            else:
+                slice_wbyte(out, c)
+            i = i + 1
+            continue
+        # ---- 注释 ----
+        when c == J5_SLASH && i + 1 < n:
+            let c2: I32 = j5_ch(i + 1)
+            when c2 == J5_SLASH:
+                i = i + 2
+                loop:
+                    when i >= n || j5_ch(i) == J5_LF:
+                        break
+                    i = i + 1
+                continue
+            when c2 == 42:
+                i = i + 2
+                loop:
+                    when i + 1 >= n:
+                        i = n
+                        break
+                    when j5_ch(i) == 42 && j5_ch(i + 1) == J5_SLASH:
+                        i = i + 2
+                        break
+                    i = i + 1
+                continue
+        # ---- 字符串起手 ----
+        when c == J5_QUOTE:
+            instr = 1
+            slice_wbyte(out, c)
+            i = i + 1
+            continue
+        when c == J5_SQUOTE:
+            instr = 2
+            slice_wbyte(out, J5_QUOTE)
+            i = i + 1
+            continue
+        # ---- 容器与结构符 ----
+        when c == J5_LBRACE:
+            when J5_DEPTH < J5_STACK_MAX:
+                ptr_write_u8(ptr_add(J5_OBJ, J5_DEPTH), 1 as U8)
+            J5_DEPTH = J5_DEPTH + 1
+            J5_EXPECT_KEY = 1
+            slice_wbyte(out, c)
+            i = i + 1
+            continue
+        when c == J5_LBRACK:
+            when J5_DEPTH < J5_STACK_MAX:
+                ptr_write_u8(ptr_add(J5_OBJ, J5_DEPTH), 0 as U8)
+            J5_DEPTH = J5_DEPTH + 1
+            J5_EXPECT_KEY = 0
+            slice_wbyte(out, c)
+            i = i + 1
+            continue
+        when c == J5_RBRACE || c == J5_RBRACK:
+            when J5_DEPTH > 0:
+                J5_DEPTH = J5_DEPTH - 1
+            J5_EXPECT_KEY = 0
+            slice_wbyte(out, c)
+            i = i + 1
+            continue
+        when c == J5_COMMA:
+            # 尾逗号：后面只有空白然后是 } / ] 时不写
+            let nx: I32 = j5_skip_ws(i + 1)
+            let drop: I32 = 0
+            when nx < n:
+                let cn: I32 = j5_ch(nx)
+                when cn == J5_RBRACE || cn == J5_RBRACK:
+                    drop = 1
+            when drop == 0:
+                slice_wbyte(out, c)
+            J5_EXPECT_KEY = 0
+            when drop == 0 && J5_DEPTH > 0:
+                when ptr_read_u8(ptr_add(J5_OBJ, J5_DEPTH - 1)) as I32 == 1:
+                    J5_EXPECT_KEY = 1
+            i = i + 1
+            continue
+        when c == J5_COLON:
+            J5_EXPECT_KEY = 0
+            slice_wbyte(out, c)
+            i = i + 1
+            continue
+        # ---- 无引号键 ----
+        when J5_EXPECT_KEY == 1 && j5_is_id0(c) == true:
+            slice_wbyte(out, J5_QUOTE)
+            loop:
+                when j5_is_id(j5_ch(i)) == false:
+                    break
+                slice_wbyte(out, j5_ch(i))
+                i = i + 1
+            slice_wbyte(out, J5_QUOTE)
+            J5_EXPECT_KEY = 0
+            continue
+        # ---- 0x 十六进制 ----
+        when c == 48 && (j5_ch(i + 1) == 120 || j5_ch(i + 1) == 88):
+            i = i + 2
+            let v: I32 = 0
+            loop:
+                let d: I32 = j5_hex(j5_ch(i))
+                when d < 0:
+                    break
+                v = v * 16 + d
+                i = i + 1
+            let t: Ptr = hub_format("%d" as Ptr, v) as Ptr
+            let tn: I32 = hub_strlen(t)
+            let k: I32 = 0
+            loop:
+                when k >= tn:
+                    break
+                slice_wbyte(out, ptr_read_u8(ptr_add(t, k)) as I32)
+                k = k + 1
+            hub_free(t)
+            continue
+        # ---- 正号 ----
+        when c == J5_PLUS:
+            i = i + 1
+            continue
+        slice_wbyte(out, c)
+        i = i + 1
+    slice_wbyte(out, 0)
+    let r: Ptr = json_decode(out.data, slice_len(out) - 1)
+    slice_free(out)
+    ptr_free(J5_OBJ)
+    J5_OBJ = 0 as Ptr
+    return r
+
+# 编码：JSON5 的宽松写法不进 IR，统一输出严格 JSON
+fn json5_encode(hub: Ptr) -> HubSlice:
+    return json_encode(hub)
+
+# ----------------------------------------------------------------
+# 三、挂载入口
+# ----------------------------------------------------------------
+
+fn json5_codec() -> Codec:
+    return codec_create("json5", "json5", "json5", json5_decode, json5_encode)

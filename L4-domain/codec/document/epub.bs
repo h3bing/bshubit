@@ -6,10 +6,17 @@
 # @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs, L4-domain/compression/hub_zip.bs, L4-domain/codec/document/ooxml_util.bs, codec_registry.bs
 # @ai_keywords: hub, epub, ebook, zip, xhtml, 编解码, 文档, ir
 # @usage: codec_register(epub_codec()) 后 codec_decode("epub", data, n) 返回 HubIrModel 信封；codec_encode("epub", model) 返回 EPUB 字节
+# @support: 收：ZIP 内 .xhtml/.html/.htm 章节（跳过 META-INF），剥标签、还原实体后
+#     h1 → 标题、p → 段落；产：DOC 块 → 单章 XHTML + mimetype/container.xml/
+#     content.opf/nav.xhtml 的最小合法 EPUB，IMAGE 块引用的文件按扩展名登记进
+#     OPF 清单与 ZIP（缺图退回 alt 文本）；一级标题切章，每章一个 XHTML，
+#     manifest/spine/nav 同步。未建模：解码不提取图像；行内样式、表格、CSS；
+#     编码不还原原书章节标题与元数据。
 # @complexity: high
 # ================================================================
 import "core.bs"
 import "L1-base/hub_ptr.bs"
+import "L1-base/hub_cell.bs"
 import "L1-base/hub_text.bs"
 import "L2-structure/hub_ir.bs"
 import "L2-structure/hub_slice.bs"
@@ -53,6 +60,77 @@ fn ep_starts(s: Ptr, pre: Ptr) -> Bool:
             return false
         i = i + 1
     return true
+
+# ----------------------------------------------------------------
+# 一之二、编码侧的图像清单（xhtml 生成时登记，opf/zip 打包时消费）
+# 记录 32B：name @0、data @8、len @16、mime @24。编码结束统一释放。
+# ----------------------------------------------------------------
+const EP_IMG_MAX = 32
+let EP_IMGS: Ptr = 0 as Ptr
+let EP_N: I32 = 0
+# 章节起始块下标（元素 4B I32）。编码前按一级标题切，opf/nav/zip 共用。
+const EP_CH_MAX = 64
+let EP_CH: Ptr = 0 as Ptr
+let EP_CHN: I32 = 0
+let EP_CHD: Ptr = 0 as Ptr
+
+# 扩展名（借用 src 的后缀；无点回 ".bin"）
+fn ep_ext(src: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(src)
+    let dot: I32 = 0 - 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when hub_ptr_read_u8(hub_ptr_add(src, i)) as I32 == 46:
+            dot = i
+        i = i + 1
+    when dot < 0 || dot + 1 >= n:
+        return ".bin" as Ptr
+    return hub_ptr_add(src, dot)
+
+fn ep_mime(ext: Ptr) -> Ptr:
+    when hub_str_eq(ext, ".png" as Ptr):
+        return "image/png" as Ptr
+    when hub_str_eq(ext, ".jpg" as Ptr) || hub_str_eq(ext, ".jpeg" as Ptr):
+        return "image/jpeg" as Ptr
+    when hub_str_eq(ext, ".gif" as Ptr):
+        return "image/gif" as Ptr
+    when hub_str_eq(ext, ".svg" as Ptr):
+        return "image/svg+xml" as Ptr
+    when hub_str_eq(ext, ".bmp" as Ptr):
+        return "image/bmp" as Ptr
+    when hub_str_eq(ext, ".tif" as Ptr) || hub_str_eq(ext, ".tiff" as Ptr):
+        return "image/tiff" as Ptr
+    when hub_str_eq(ext, ".webp" as Ptr):
+        return "image/webp" as Ptr
+    return "application/octet-stream" as Ptr
+
+# 读一件图登记进清单；成功回条目名（清单持有），失败回 0
+fn ep_img_add(src: Ptr) -> Ptr:
+    when EP_IMGS == 0 as Ptr || EP_N >= EP_IMG_MAX:
+        return 0 as Ptr
+    let ncell: Ptr = cell_new_i32(0)
+    let data: Ptr = hub_file_read_all(src, 67108864, ncell)
+    let len: I32 = cell_get_i32(ncell)
+    cell_free(ncell)
+    when data == 0 as Ptr || len <= 0:
+        when data != 0 as Ptr:
+            hub_free(data)
+        return 0 as Ptr
+    let ext: Ptr = ep_ext(src)
+    let idx: Ptr = hub_format("%d" as Ptr, EP_N) as Ptr
+    let nm1: Ptr = hub_text_cat2("img" as Ptr, idx)
+    let nm: Ptr = hub_text_cat2(nm1, ext)
+    hub_free(idx)
+    hub_free(nm1)
+    let rec: Ptr = ptr_add(EP_IMGS, EP_N * 32)
+    ptr_write_ptr(rec, nm)
+    ptr_write_ptr(ptr_add(rec, 8), data)
+    ptr_write_i32(ptr_add(rec, 16), len)
+    ptr_write_ptr(ptr_add(rec, 24), ep_mime(ext))
+    EP_N = EP_N + 1
+    return nm
 
 # 剥标签：60 与 62 之间整段丢弃，其余原样拷贝
 # 算法：单趟扫描，skip 标记当前是否处在标签内；遇到 60 进入、遇到 62 退出
@@ -294,7 +372,7 @@ fn epub_title(hub: Ptr) -> Ptr:
         i = i + 1
     return "Document" as Ptr
 
-fn epub_xhtml(hub: Ptr, out: HubSlice) -> Void:
+fn epub_xhtml(hub: Ptr, out: HubSlice, from: I32, to: I32) -> Void:
     let a: Ptr = ir_model_arena(hub)
     let root: U64 = ir_model_root(hub)
     ox_puts(out, "<?xml version='1.0' encoding='UTF-8'?><html xmlns='http://www.w3.org/1999/xhtml'><head><title>" as Ptr)
@@ -303,9 +381,9 @@ fn epub_xhtml(hub: Ptr, out: HubSlice) -> Void:
     hub_free(t)
     ox_puts(out, "</title></head><body>" as Ptr)
     let n: I32 = ir_child_count(a, root) as I32
-    let i: I32 = 0
+    let i: I32 = from
     loop:
-        when i >= n:
+        when i >= n || i >= to:
             break
         let h: U64 = ir_child_at(a, root, i)
         let bt: I32 = (ir_tag(a, h) & 255) as I32
@@ -325,6 +403,34 @@ fn epub_xhtml(hub: Ptr, out: HubSlice) -> Void:
                 ox_puts(out, "</p>" as Ptr)
                 hub_free(esc2)
                 hub_free(flat)
+            i = i + 1
+            continue
+        # 图像块：文件在就登记成 EPUB 资源并写 <img>，缺图退回 alt 文本（可见，不静默丢）
+        when bt == DOC_BLOCK_IMAGE:
+            let itext: Ptr = ir_text_of(a, h)
+            let isrc: Ptr = hub_doc_image_src(itext)
+            let ialt: Ptr = hub_doc_image_alt(itext)
+            let nm: Ptr = 0 as Ptr
+            when isrc != 0 as Ptr && hub_strlen(isrc) > 0:
+                nm = ep_img_add(isrc)
+            when nm != 0 as Ptr:
+                ox_puts(out, "<img src='" as Ptr)
+                ox_puts(out, nm)
+                ox_puts(out, "' alt='" as Ptr)
+                let ea: Ptr = ox_escape(ialt)
+                ox_puts(out, ea)
+                hub_free(ea)
+                ox_puts(out, "'/>" as Ptr)
+            else:
+                let ea2: Ptr = ox_escape(ialt)
+                ox_puts(out, "<p>" as Ptr)
+                ox_puts(out, ea2)
+                ox_puts(out, "</p>" as Ptr)
+                hub_free(ea2)
+            when isrc != 0 as Ptr:
+                hub_free(isrc)
+            when ialt != 0 as Ptr:
+                hub_free(ialt)
             i = i + 1
             continue
         let tag: Ptr = "p" as Ptr
@@ -349,7 +455,73 @@ fn epub_opf(hub: Ptr) -> Ptr:
     let t: Ptr = ox_escape(epub_title(hub))
     ox_puts(s, t)
     hub_free(t)
-    ox_puts(s, "</dc:title><dc:language>zh</dc:language></metadata><manifest><item id='nav' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/><item id='ch1' href='ch1.xhtml' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='ch1'/></spine></package>" as Ptr)
+    ox_puts(s, "</dc:title><dc:language>zh</dc:language></metadata><manifest><item id='nav' href='nav.xhtml' media-type='application/xhtml+xml' properties='nav'/>" as Ptr)
+    let ci: I32 = 0
+    loop:
+        when ci >= EP_CHN:
+            break
+        let idx: Ptr = hub_format("%d" as Ptr, ci + 1) as Ptr
+        let iid: Ptr = hub_text_cat2("ch" as Ptr, idx)
+        hub_free(idx)
+        ox_puts(s, "<item id='" as Ptr)
+        ox_puts(s, iid)
+        ox_puts(s, "' href='" as Ptr)
+        ox_puts(s, iid)
+        ox_puts(s, ".xhtml' media-type='application/xhtml+xml'/>" as Ptr)
+        hub_free(iid)
+        ci = ci + 1
+    let ii: I32 = 0
+    loop:
+        when ii >= EP_N:
+            break
+        let rec: Ptr = ptr_add(EP_IMGS, ii * 32)
+        let nm: Ptr = ptr_read_ptr(rec)
+        let mime: Ptr = ptr_read_ptr(ptr_add(rec, 24))
+        let idx: Ptr = hub_format("%d" as Ptr, ii) as Ptr
+        let iid: Ptr = hub_text_cat2("img" as Ptr, idx)
+        hub_free(idx)
+        ox_puts(s, "<item id='" as Ptr)
+        ox_puts(s, iid)
+        ox_puts(s, "' href='" as Ptr)
+        ox_puts(s, nm)
+        ox_puts(s, "' media-type='" as Ptr)
+        ox_puts(s, mime)
+        ox_puts(s, "'/>" as Ptr)
+        hub_free(iid)
+        ii = ii + 1
+    ox_puts(s, "</manifest><spine>" as Ptr)
+    let si: I32 = 0
+    loop:
+        when si >= EP_CHN:
+            break
+        let idx2: Ptr = hub_format("%d" as Ptr, si + 1) as Ptr
+        let iid2: Ptr = hub_text_cat2("ch" as Ptr, idx2)
+        hub_free(idx2)
+        ox_puts(s, "<itemref idref='" as Ptr)
+        ox_puts(s, iid2)
+        ox_puts(s, "'/>" as Ptr)
+        hub_free(iid2)
+        si = si + 1
+    ox_puts(s, "</spine></package>" as Ptr)
+    return ox_cstr(s)
+
+# 目录页：每章一条链接
+fn epub_nav() -> Ptr:
+    let s: HubSlice = slice_create(1, 512)
+    ox_puts(s, "<?xml version='1.0' encoding='UTF-8'?><html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>nav</title></head><body><nav epub:type='toc'><ol>" as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= EP_CHN:
+            break
+        let idx: Ptr = hub_format("%d" as Ptr, i + 1) as Ptr
+        ox_puts(s, "<li><a href='ch" as Ptr)
+        ox_puts(s, idx)
+        ox_puts(s, ".xhtml'>ch" as Ptr)
+        ox_puts(s, idx)
+        ox_puts(s, "</a></li>" as Ptr)
+        hub_free(idx)
+        i = i + 1
+    ox_puts(s, "</ol></nav></body></html>" as Ptr)
     return ox_cstr(s)
 
 fn epub_encode(hub: Ptr) -> HubSlice:
@@ -360,24 +532,101 @@ fn epub_encode(hub: Ptr) -> HubSlice:
     let a: Ptr = ir_model_arena(hub)
     when ir_kind(a, ir_model_root(hub)) != IR_KIND_DOC:
         return slice_create(1, 8)
-    let x: HubSlice = slice_create(1, 2048)
-    epub_xhtml(hub, x)
-    let xs: Ptr = ox_cstr(x)
-    let xl: I32 = slice_len(x) - 1
-    let opf: Ptr = epub_opf(hub)
-    let ct: Ptr = "<?xml version='1.0' encoding='UTF-8'?><container version='1.0' xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='OEBPS/content.opf' media-type='application/oebps-package+xml'/></rootfiles></container>" as Ptr
-    let nav: Ptr = "<?xml version='1.0' encoding='UTF-8'?><html xmlns='http://www.w3.org/1999/xhtml' xmlns:epub='http://www.idpf.org/2007/ops'><head><title>nav</title></head><body><nav epub:type='toc'><ol><li><a href='ch1.xhtml'>ch1</a></li></ol></nav></body></html>" as Ptr
+    # 章节切分：首块起，每个一级标题开新章（块 0 不切）
+    let bn: I32 = ir_child_count(a, ir_model_root(hub)) as I32
+    EP_CH = ptr_calloc(EP_CH_MAX as U64, 4 as U64)
+    ptr_write_i32(EP_CH, 0)
+    EP_CHN = 1
+    let bi: I32 = 0
+    loop:
+        when bi >= bn || EP_CHN >= EP_CH_MAX:
+            break
+        let bh: U64 = ir_child_at(a, ir_model_root(hub), bi)
+        let bb: I32 = (ir_tag(a, bh) & 255) as I32
+        let bl: I32 = (ir_tag(a, bh) / DOC_IR_TAG_HLEVEL) as I32
+        when bb == DOC_BLOCK_HEADING && bl <= 1 && bi > 0:
+            ptr_write_i32(ptr_add(EP_CH, EP_CHN * 4), bi)
+            EP_CHN = EP_CHN + 1
+        bi = bi + 1
+    # 图像清单：章节 XHTML 生成时登记，opf 与 zip 这里消费，收尾统一释放
+    EP_IMGS = ptr_calloc(EP_IMG_MAX as U64, 32 as U64)
+    EP_N = 0
+    # 章节产物 {name,data,len} 必须活到 ox_pack：ox_add 只借用内容指针
+    EP_CHD = ptr_calloc(EP_CH_MAX as U64, 24 as U64)
     let mt: Ptr = "application/epub+zip" as Ptr
     let z: HubZip = hub_zip_create(4096)
     ox_add(z, "mimetype" as Ptr, mt, hub_strlen(mt))
+    let ct: Ptr = "<?xml version='1.0' encoding='UTF-8'?><container version='1.0' xmlns='urn:oasis:names:tc:opendocument:xmlns:container'><rootfiles><rootfile full-path='OEBPS/content.opf' media-type='application/oebps-package+xml'/></rootfiles></container>" as Ptr
     ox_add(z, "META-INF/container.xml" as Ptr, ct, hub_strlen(ct))
+    # 逐章生成并写进 ZIP（章节生成会登记图像）
+    let ci: I32 = 0
+    loop:
+        when ci >= EP_CHN:
+            break
+        let st: I32 = ptr_read_i32(ptr_add(EP_CH, ci * 4))
+        let en: I32 = bn
+        when ci + 1 < EP_CHN:
+            en = ptr_read_i32(ptr_add(EP_CH, (ci + 1) * 4))
+        let x: HubSlice = slice_create(1, 2048)
+        epub_xhtml(hub, x, st, en)
+        let xs: Ptr = ox_cstr(x)
+        let xl: I32 = slice_len(x) - 1
+        let idx: Ptr = hub_format("%d" as Ptr, ci + 1) as Ptr
+        let fn1: Ptr = hub_text_cat2("OEBPS/ch" as Ptr, idx)
+        let fn2: Ptr = hub_text_cat2(fn1, ".xhtml" as Ptr)
+        ox_add(z, fn2, xs, xl)
+        let rec: Ptr = ptr_add(EP_CHD, ci * 24)
+        ptr_write_ptr(rec, fn2)
+        ptr_write_ptr(ptr_add(rec, 8), xs)
+        ptr_write_i32(ptr_add(rec, 16), xl)
+        hub_free(idx)
+        hub_free(fn1)
+        ci = ci + 1
+    # opf / nav（章节与图像清单此时已定）
+    let opf: Ptr = epub_opf(hub)
     ox_add(z, "OEBPS/content.opf" as Ptr, opf, hub_strlen(opf))
-    ox_add(z, "OEBPS/nav.xhtml" as Ptr, nav, hub_strlen(nav))
-    ox_add(z, "OEBPS/ch1.xhtml" as Ptr, xs, xl)
+    let navs: Ptr = epub_nav()
+    ox_add(z, "OEBPS/nav.xhtml" as Ptr, navs, hub_strlen(navs))
+    let ii: I32 = 0
+    loop:
+        when ii >= EP_N:
+            break
+        let rec: Ptr = ptr_add(EP_IMGS, ii * 32)
+        let nm: Ptr = ptr_read_ptr(rec)
+        let dt: Ptr = ptr_read_ptr(ptr_add(rec, 8))
+        let dl: I32 = ptr_read_i32(ptr_add(rec, 16))
+        let full: Ptr = hub_text_cat2("OEBPS/" as Ptr, nm)
+        ox_add(z, full, dt, dl)
+        hub_free(full)
+        ii = ii + 1
     let pkg: HubSlice = ox_pack(z)
     hub_zip_free(z)
-    hub_free(xs)
     hub_free(opf)
+    hub_free(navs)
+    # 章节产物收尾（ox_pack 之后才能放）
+    let cj: I32 = 0
+    loop:
+        when cj >= EP_CHN:
+            break
+        let rec3: Ptr = ptr_add(EP_CHD, cj * 24)
+        hub_free(ptr_read_ptr(rec3))
+        hub_free(ptr_read_ptr(ptr_add(rec3, 8)))
+        cj = cj + 1
+    ptr_free(EP_CHD)
+    EP_CHD = 0 as Ptr
+    # 清单收尾：名字与图像字节都是本函数读进来的
+    let jj: I32 = 0
+    loop:
+        when jj >= EP_N:
+            break
+        let rec2: Ptr = ptr_add(EP_IMGS, jj * 32)
+        hub_free(ptr_read_ptr(rec2))
+        hub_free(ptr_read_ptr(ptr_add(rec2, 8)))
+        jj = jj + 1
+    ptr_free(EP_IMGS)
+    EP_IMGS = 0 as Ptr
+    ptr_free(EP_CH)
+    EP_CH = 0 as Ptr
     return pkg
 
 # ----------------------------------------------------------------

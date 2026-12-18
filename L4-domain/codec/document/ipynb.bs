@@ -1,0 +1,248 @@
+# ================================================================
+# @title: Jupyter Notebook（.ipynb）编解码器
+# @layer: codec/document
+# @category: codec
+# @description: ipynb ⇄ IR DOC 双向转换。解码：JSON 的 cells 序列逐格处理，
+#   markdown 格交给 markdown 解码器（块级结构原样进 DOC），code 格落 CODE 块，
+#   outputs 里的 text / data.text/plain 也落 CODE（图形输出只记占位文本）；
+#   raw 及其它格落 PARA。编码：每个 DOC 块一格，CODE 成 code 格，其余块经
+#   markdown 编码器合成 markdown 格；产 nbformat 4.5 的最小合法 notebook JSON。
+#   根不是 DOC 或不是合法 notebook 时按退化规则回空（不崩）。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs, L2-structure/hub_ir.bs,
+#   L2-structure/hub_slice.bs, L4-domain/document/hub_document.bs,
+#   L4-domain/codec/document/json.bs, L4-domain/codec/document/markdown.bs,
+#   L4-domain/codec/codec_registry.bs
+# @ai_keywords: hub, ipynb, jupyter, notebook, 笔记本, 编解码, 文档, ir
+# @usage: ipynb_decode(src, n) -> HubIrModel；ipynb_encode(model) -> HubSlice
+# @support: 收：cells 里的 markdown / code / raw 格与 code 的 text 输出；
+#   产：DOC 块 → markdown 格 + code 格（nbformat 4.5）。
+#   未建模：图形/富 MIME 输出（只落占位文本）、执行计数与 metadata 语义、
+#   附件与 raw 格的原始 MIME；编码不还原原 notebook 的 metadata 与输出。
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/document/markdown.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、IR 小工
+# ----------------------------------------------------------------
+
+fn ip_set(a: Ptr, h: U64, key: Ptr, value: U64):
+    ir_append_child(a, h, ir_pair(a, key, value))
+
+fn ip_set_text(a: Ptr, h: U64, key: Ptr, s: Ptr):
+    ip_set(a, h, key, ir_text(a, s))
+
+fn ip_set_text_take(a: Ptr, h: U64, key: Ptr, s: Ptr):
+    ip_set(a, h, key, ir_text_take(a, s))
+
+fn ip_set_int(a: Ptr, h: U64, key: Ptr, v: I32):
+    ip_set(a, h, key, ir_int(a, v as I64))
+
+# 格内容：TEXT 原样；SEQ of TEXT 逐段拼接（Jupyter 的 source 常是行数组）
+fn ip_join(a: Ptr, h: U64) -> Ptr:
+    when h == 0 as U64:
+        return hub_text_cat2("" as Ptr, "" as Ptr)
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        return hub_text_cat2("" as Ptr, ir_text_of(a, h))
+    when k == IR_KIND_SEQ:
+        let out: HubSlice = slice_create(1, 128)
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let ch: U64 = ir_child_at(a, h, i)
+            when ir_kind(a, ch) == IR_KIND_TEXT:
+                let t: Ptr = ir_text_of(a, ch)
+                let tn: I32 = hub_strlen(t)
+                let j: I32 = 0
+                loop:
+                    when j >= tn:
+                        break
+                    slice_wbyte(out, hub_ptr_read_u8(hub_ptr_add(t, j)) as I32)
+                    j = j + 1
+            i = i + 1
+        slice_wbyte(out, 0)
+        return out.data
+    return hub_text_cat2("" as Ptr, "" as Ptr)
+
+fn ip_add_block(a: Ptr, doc: U64, bt: I32, s: Ptr):
+    let blk: U64 = ir_doc_tagged(a, doc_ir_tag(bt, 0))
+    ir_append_child(a, blk, ir_text_take(a, s))
+    ir_append_child(a, doc, blk)
+    return
+
+# 把另一个 arena 的 DOC 块逐个复制进本 arena（文本重新分配，不跨 arena 共享）
+fn ip_copy_blocks(sa: Ptr, da: Ptr, doc: U64, smodel: Ptr):
+    let sr: U64 = ir_model_root(smodel)
+    let n: I32 = ir_child_count(sa, sr) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let b: U64 = ir_child_at(sa, sr, i)
+        let nb: U64 = ir_doc_tagged(da, ir_tag(sa, b))
+        let t: Ptr = ir_text_flatten(sa, b)
+        ir_append_child(da, nb, ir_text_take(da, t))
+        ir_append_child(da, doc, nb)
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 二、解码：notebook JSON → DOC
+# ----------------------------------------------------------------
+
+fn ipynb_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    let jm: Ptr = json_decode(data, n)
+    when jm == 0 as Ptr:
+        return 0 as Ptr
+    let ja: Ptr = ir_model_arena(jm)
+    let jr: U64 = ir_model_root(jm)
+    when ir_kind(ja, jr) != IR_KIND_MAP:
+        ir_model_free(jm)
+        ptr_free(jm)
+        return 0 as Ptr
+    let cells: U64 = ir_map_find(ja, jr, "cells" as Ptr)
+    when cells == 0 as U64 || ir_kind(ja, cells) != IR_KIND_SEQ:
+        ir_model_free(jm)
+        ptr_free(jm)
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let doc: U64 = ir_doc(a)
+    ir_set_root(a, doc)
+    let cn: I32 = ir_child_count(ja, cells) as I32
+    let ci: I32 = 0
+    loop:
+        when ci >= cn:
+            break
+        let cell: U64 = ir_child_at(ja, cells, ci)
+        when ir_kind(ja, cell) == IR_KIND_MAP:
+            let cth: U64 = ir_map_find(ja, cell, "cell_type" as Ptr)
+            let ctype: Ptr = "" as Ptr
+            when cth != 0 as U64 && ir_kind(ja, cth) == IR_KIND_TEXT:
+                ctype = ir_text_of(ja, cth)
+            let src: Ptr = ip_join(ja, ir_map_find(ja, cell, "source" as Ptr))
+            when hub_str_eq(ctype, "code" as Ptr):
+                ip_add_block(a, doc, DOC_BLOCK_CODE, src)
+            else when hub_str_eq(ctype, "markdown" as Ptr):
+                let mm: Ptr = markdown_decode(src, hub_strlen(src))
+                when mm != 0 as Ptr:
+                    ip_copy_blocks(ir_model_arena(mm), a, doc, mm)
+                    ir_model_free(mm)
+                    ptr_free(mm)
+                hub_free(src)
+            else:
+                ip_add_block(a, doc, DOC_BLOCK_PARA, src)
+            # 输出：text 或 data.text/plain 落 CODE；其余类型只留占位
+            let outs: U64 = ir_map_find(ja, cell, "outputs" as Ptr)
+            when outs != 0 as U64 && ir_kind(ja, outs) == IR_KIND_SEQ:
+                let on: I32 = ir_child_count(ja, outs) as I32
+                let oi: I32 = 0
+                loop:
+                    when oi >= on:
+                        break
+                    let om: U64 = ir_child_at(ja, outs, oi)
+                    when ir_kind(ja, om) == IR_KIND_MAP:
+                        let ot: U64 = ir_map_find(ja, om, "text" as Ptr)
+                        when ot != 0 as U64:
+                            ip_add_block(a, doc, DOC_BLOCK_CODE, ip_join(ja, ot))
+                        else:
+                            let od: U64 = ir_map_find(ja, om, "data" as Ptr)
+                            when od != 0 as U64 && ir_kind(ja, od) == IR_KIND_MAP:
+                                let tp: U64 = ir_map_find(ja, od, "text/plain" as Ptr)
+                                when tp != 0 as U64:
+                                    ip_add_block(a, doc, DOC_BLOCK_CODE, ip_join(ja, tp))
+                    oi = oi + 1
+        ci = ci + 1
+    ir_model_free(jm)
+    ptr_free(jm)
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 三、编码：DOC → notebook JSON
+# ----------------------------------------------------------------
+
+# 单块 → 规范 Markdown 文本（堆串）：复制进临时 DOC，用 markdown 编码器，
+# 临时信封只释放单元、不释放 arena。
+fn ip_block_markdown(a: Ptr, root: U64, blk: U64) -> Ptr:
+    let tmpdoc: U64 = ir_doc(a)
+    let nb: U64 = ir_doc_tagged(a, ir_tag(a, blk))
+    let t: Ptr = ir_text_of(a, blk)
+    when t != 0 as Ptr:
+        ir_append_child(a, nb, ir_text_take(a, hub_text_cat2("" as Ptr, t)))
+    else when ir_kind(a, blk) == IR_KIND_DOC:
+        ir_append_child(a, nb, ir_text_take(a, ir_text_flatten(a, blk)))
+    ir_append_child(a, tmpdoc, nb)
+    ir_set_root(a, tmpdoc)
+    let tmp: Ptr = ir_model_create(a)
+    let md: HubSlice = markdown_encode(tmp)
+    ptr_free(tmp)
+    ir_set_root(a, root)
+    let r: Ptr = hub_text_cat2("" as Ptr, md.data)
+    ptr_free(md.data)
+    return r
+
+fn ipynb_encode(hub: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0 as Ptr:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return out
+    let nb: U64 = ir_map(a)
+    ip_set_int(a, nb, "nbformat", 4)
+    ip_set_int(a, nb, "nbformat_minor", 5)
+    let meta: U64 = ir_map(a)
+    ip_set(a, nb, "metadata", meta)
+    let cells: U64 = ir_seq(a)
+    ip_set(a, nb, "cells", cells)
+    let n: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let blk: U64 = ir_child_at(a, root, i)
+        let bt: I32 = (ir_tag(a, blk) & 255) as I32
+        let cm: U64 = ir_map(a)
+        let cmeta: U64 = ir_map(a)
+        ip_set(a, cm, "metadata", cmeta)
+        when bt == DOC_BLOCK_CODE:
+            ip_set_text(a, cm, "cell_type", "code" as Ptr)
+            let src: Ptr = ir_text_flatten(a, blk)
+            ip_set_text_take(a, cm, "source", src)
+            let outs: U64 = ir_seq(a)
+            ip_set(a, cm, "outputs", outs)
+            ip_set(a, cm, "execution_count", ir_null(a))
+        else:
+            ip_set_text(a, cm, "cell_type", "markdown" as Ptr)
+            ip_set_text_take(a, cm, "source", ip_block_markdown(a, root, blk))
+        ir_append_child(a, cells, cm)
+        i = i + 1
+    ir_set_root(a, nb)
+    let tmp: Ptr = ir_model_create(a)
+    out = json_encode(tmp)
+    ptr_free(tmp)
+    ir_set_root(a, root)
+    return out
+
+# ----------------------------------------------------------------
+# 四、挂载入口
+# ----------------------------------------------------------------
+
+fn ipynb_codec() -> Codec:
+    return codec_create("ipynb", "ipynb", "ipynb", ipynb_decode, ipynb_encode)

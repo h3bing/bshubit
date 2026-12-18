@@ -95,6 +95,11 @@ DOC_RUN_BOLD=1 ITALIC=2 UNDERLINE=4 STRIKE=8 CODE=16 SUB=32 SUP=64
 （`L6-app/agent/tools/tool_doc.bs`，入参 `{from,to,content}`），是模型产出文档的
 统一 API。
 
+编码是三级（2026-12-18）：① 原生编码；② 语义投影（`DocFormatOps.core` 声明目标
+接受的语义形状 `DOC_CORE_*`，`project_in` 把模型投影过去，实现在
+`doc_normalize.bs`）；③ 结构兜底（DOC → MAP → TABLE → SEQ）。`doc_last_route()`
+回读最后一趟走的是哪级，`doc_route_stage` / `doc_route_safety` 两支门禁钉住它。
+
 ## 排版与展示
 
 - `doc_layout_build(a, root, width, font_px)`：按宽度排版，盒表带 `x/y/w/h/lines/size`，
@@ -103,6 +108,9 @@ DOC_RUN_BOLD=1 ITALIC=2 UNDERLINE=4 STRIKE=8 CODE=16 SUB=32 SUP=64
 - `L4-domain/gui/gui_doc_view.bs`：把布局视口 `[y0,y1)` 转成 A2UI 帧 IR
   （`scroll` + `label`/`divider`），经 `render_pipe` 的 `a2ui` 目标交给 GUI。
   帧文本借自布局，布局须比帧活得久。
+- `L5-pipe/renderdocpipe.bs`：任意 `HubIrModel` 都能上无限画布出图 —— DOC 根走块级
+  专用排版（标题/段落/代码/列表/引用/表格/图像/图形），mermaid 根走流程图布局，
+  其余根（MAP/SEQ/TEXT/PAIR，如 JSON/CSV/XML/DXF）按缩进树逐层展开（2026-12-18）。
 
 ## 生产 / 消费
 
@@ -116,10 +124,12 @@ DOC_RUN_BOLD=1 ITALIC=2 UNDERLINE=4 STRIKE=8 CODE=16 SUB=32 SUP=64
 
 ## 已知边界（2026-12-13）
 
-- **XLSX**：根是第一张表的 `MAP{columns, rows}`（兼容旧形状），其余工作表挂 `sheets`，图形挂 `drawings`；图形的**写侧**尚未还原（解码保真，编码丢弃）。
+- **跨族路由（2026-12-18）**：48 支格式分属 `DOC` / `MAP` / `SEQ` 三种根；`DocFormatOps` 用 `core` 声明语义形状、`project_in` 做投影，`doc_pipe_convert` 走「原生 → 语义投影 → 结构兜底」三级，两个源 × 48 目标全部可达（`doc_route_safety`：`ok=48 exp=0`）。投影是结构摘要，语义保真仍有限，见 `plans/doc-ir-routing.md`。
+- **XLSX**：根是第一张表的 `MAP{columns, rows}`（兼容旧形状），其余工作表挂 `sheets`，图形挂 `drawings`；图形**写侧已还原**（2026-12-18：`xdr:sp` + `custGeom` 回写 drawing 部件，sheet 关系与内容类型一并生成；`doc_formats_xlsx_multi` 钉住 1 → 1）。
 - **PDF**：加密支持 RC4 / AES-128 / AES-256（R5/R6），用户/属主口令经 `pdf_set_password` 传入；XMP 元数据只在 `/Info` 缺键时补充；Type3 字体按 `/FontMatrix` 归一化。未做：表单 BBox 裁剪（渲染语义）、垂直书写模式。
 - **3D**：`DOC_BLOCK_EMBED` 只承载资产字节；网格几何（`HUB_MESH`）尚无实现，等真实消费方。
-- **行内样式**：DOCX / PPTX / ODT / ODP / PDF 可解码；DOCX / PPTX / ODT / ODP 可写回；其余格式聚合为纯文本。
+- **DXF**（2026-12-18）：ASCII 组码流按节/记录进 IR，重复组码保序；二进制 DXF、DWG、实体几何语义（图层/块引用/句柄解析、矢量渲染）与字符集转码暂不支持，编码为规范形（LF 行尾、恒以 0/EOF 收尾），逐条见 `L4-domain/codec/document/dxf.bs` 头注「暂不支持」。
+- **行内样式**：DOCX / PPTX / ODT / ODP / PDF 可解码；DOCX / PPTX / ODT / ODP 可写回；Markdown / HTML / LaTeX / reST 的解码与编码 2026-12-18 也已进 run（一层、不嵌套）；其余格式聚合为纯文本。
 
 ## IR 待办：A4 / A8 的设计口径（2026-12-13）
 

@@ -6,6 +6,10 @@
 # @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs, codec_registry.bs
 # @ai_keywords: hub, codec, html, 文档, 块级元素, ir
 # @usage: codec_register(html_codec()) 后 codec_decode("html", data, n) 返回 HubIrModel 信封
+# @support: 收：块级元素（标题/段落/代码/引用/列表/分隔线）→ DOC；行内
+#     <b>/<strong>/<i>/<em>/<code>/<u>/<s>/<sub>/<sup> 解成一层带 DOC_RUN_* 位的
+#     run（代码块不解析，未知标签原样留在正文）；产：DOC → HTML。
+#     未建模：CSS、脚本、其余行内标签与实体语义。
 # @complexity: medium
 # ================================================================
 import "core.bs"
@@ -594,11 +598,138 @@ fn html_embed_text(src: Ptr, tstart: I32, tend: I32) -> Ptr:
     hub_free(path)
     return t
 
+# ----------------------------------------------------------------
+# 行内标记（解码侧）：<b>/<strong>/<i>/<em>/<code>/<u>/<s>/<sub>/<sup>
+#   一层样式位（不建嵌套栈：开置位、闭清位），未知标签原样留在正文里。
+#   只有出现**可识别的行内标签**时才升级成富块，纯文本块行为不变。
+# ----------------------------------------------------------------
+
+fn html_inline_style(name: Ptr, nl: I32) -> I32:
+    when nl <= 0:
+        return 0
+    let c0: I32 = hub_ptr_read_u8(name) as I32
+    when nl == 1 && c0 == 98:                       # b
+        return DOC_RUN_BOLD as I32
+    when nl == 1 && c0 == 105:                      # i
+        return DOC_RUN_ITALIC as I32
+    when nl == 1 && c0 == 117:                      # u
+        return DOC_RUN_UNDERLINE as I32
+    when nl == 1 && c0 == 115:                      # s
+        return DOC_RUN_STRIKE as I32
+    when nl == 6 && c0 == 115:                      # strong
+        return DOC_RUN_BOLD as I32
+    when nl == 2 && c0 == 101:                      # em
+        return DOC_RUN_ITALIC as I32
+    when nl == 4 && c0 == 99:                       # code
+        return DOC_RUN_CODE as I32
+    when nl == 3 && c0 == 115:                      # sub
+        return DOC_RUN_SUB as I32
+    when nl == 3 && c0 == 117:                      # sup
+        return DOC_RUN_SUP as I32
+    return 0
+
+# 文本里有没有可识别的行内标签（决定是否升级成富块）
+fn html_inline_has(text: Ptr) -> Bool:
+    let n: I32 = hub_strlen(text)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return false
+        when hub_ptr_read_u8(hub_ptr_add(text, i)) as I32 == 60:
+            let j: I32 = i + 1
+            when j < n && hub_ptr_read_u8(hub_ptr_add(text, j)) as I32 == 47:
+                j = j + 1
+            let st: I32 = j
+            loop:
+                when j >= n:
+                    break
+                let c: I32 = hub_ptr_read_u8(hub_ptr_add(text, j)) as I32
+                when c == 62 || c == 32 || c == 9 || c == 10 || c == 13:
+                    break
+                j = j + 1
+            when html_inline_style(hub_ptr_add(text, st), j - st) != 0:
+                return true
+            i = j
+        else:
+            i = i + 1
+    return false
+
+# 冲刷当前段：非空则落成带 mask 的 run，并把工作缓冲换成一只新的。
+# 缓冲放在堆单元里（*HubSlice）而不是按 view 参数进出：view 参数的写回与
+# 返回值赋值在同一语句里语义含混，实测会复用旧缓冲（同一指针被 take 多次）。
+let H_IN_BUF: Ptr = 0 as Ptr
+
+fn html_flush(a: Ptr, blk: U64, mask: I32):
+    let cell: Ptr = H_IN_BUF
+    let buf: HubSlice = *(cell as *HubSlice)
+    when slice_len(buf) == 0:
+        return
+    slice_wbyte(buf, 0)
+    let th: U64 = ir_text_take(a, buf.data)
+    when mask != 0:
+        ir_set_tag(a, th, mask as U16)
+    ir_append_child(a, blk, th)
+    *(cell as *HubSlice) = slice_create(1, 64)
+    return
+
+fn html_inline_emit(a: Ptr, blk: U64, text: Ptr):
+    H_IN_BUF = ptr_calloc(1, HUB_SLICE_SIZE as U64)
+    *(H_IN_BUF as *HubSlice) = slice_create(1, 64)
+    let n: I32 = hub_strlen(text)
+    let mask: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(text, i)) as I32
+        when c == 60:
+            let j: I32 = i + 1
+            let closing: I32 = 0
+            when j < n && hub_ptr_read_u8(hub_ptr_add(text, j)) as I32 == 47:
+                closing = 1
+                j = j + 1
+            let st: I32 = j
+            loop:
+                when j >= n:
+                    break
+                let cj: I32 = hub_ptr_read_u8(hub_ptr_add(text, j)) as I32
+                when cj == 62 || cj == 32 || cj == 9 || cj == 10 || cj == 13:
+                    break
+                j = j + 1
+            let bit: I32 = html_inline_style(hub_ptr_add(text, st), j - st)
+            when bit != 0:
+                html_flush(a, blk, mask)
+                when closing == 1:
+                    mask = mask ^ bit
+                else:
+                    mask = mask | bit
+                i = j + 1
+                continue
+            slice_wbyte(*(H_IN_BUF as *HubSlice), c)
+            i = i + 1
+            continue
+        slice_wbyte(*(H_IN_BUF as *HubSlice), c)
+        i = i + 1
+    html_flush(a, blk, mask)
+    let fin: HubSlice = *(H_IN_BUF as *HubSlice)
+    slice_free(fin)
+    ptr_free(H_IN_BUF)
+    H_IN_BUF = 0 as Ptr
+    return
+
 # 块子节点：TEXT 载荷 + tag 低 8 位块种类、位 8-15 标题级别
 fn html_add_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    let tag: U16 = (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL)
+    # 有可识别行内标签：升级成富块（代码块不解析）
+    when text != 0 as Ptr && (btype as I32) != DOC_BLOCK_CODE && html_inline_has(text) == true:
+        let blk: U64 = ir_doc_tagged(a, tag)
+        html_inline_emit(a, blk, text)
+        hub_free(text)
+        ir_append_child(a, root, blk)
+        return
     # 文本所有权转给 arena（text=0 的 HR 块不登记）
     let h: U64 = ir_text_take(a, text)
-    ir_set_tag(a, h, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_set_tag(a, h, tag)
     ir_append_child(a, root, h)
 
 # 解码入口：HTML → HubIrModel(DOC)

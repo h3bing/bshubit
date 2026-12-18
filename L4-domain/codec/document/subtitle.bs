@@ -1,0 +1,286 @@
+# ================================================================
+# @title: 字幕文档格式（SRT / VTT）⇄ IR DOC
+# @layer: codec/document
+# @category: codec
+# @description: 把字幕当文档读：HubSubtitle（timed_text 的 IR）经 srt/vtt
+#   解码后摊平成 DOC 块，每条约一句 PARA，文本是
+#   "HH:MM:SS.mmm --> HH:MM:SS.mmm<TAB>台词"（多行台词原样保留）；
+#   另加一条 META "subtitle_format<TAB>srt|vtt"。编码反向：逐块取时间轴与
+#   台词，写回 SRT（带序号、逗号毫秒）或 VTT（WEBVTT 头、点毫秒）；
+#   没有时间轴前缀的块按每块 2 秒顺排（跨格式投影也能出可读字幕）。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs,
+#   L2-structure/hub_ir.bs, L2-structure/hub_slice.bs,
+#   L4-domain/document/hub_document.bs, L4-domain/media/hub_subtitle.bs,
+#   L4-domain/codec/video/srt.bs, L4-domain/codec/video/vtt.bs,
+#   L4-domain/codec/codec_registry.bs
+# @ai_keywords: hub, srt, vtt, subtitle, 字幕, 文档, 编解码, ir
+# @usage: srt_doc_decode(src, n) / vtt_doc_decode(src, n) -> HubIrModel；
+#   srt_doc_encode(model) / vtt_doc_encode(model) -> HubSlice
+# @support: 收：SRT / VTT 的 cue 时间轴与文本（含多行），格式名进 META。
+#   产：SRT（带序号、逗号毫秒）或 VTT（WEBVTT 头、点毫秒）。
+#   未建模：样式/定位标记、字幕轨的字体与排版；无时间轴的块用 2 秒顺排。
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/codec/video/srt.bs"
+import "L4-domain/codec/video/vtt.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、时间戳：微秒 ⇄ HH:MM:SS.mmm
+# ----------------------------------------------------------------
+
+fn sub_put2(out: HubSlice, v: I32):
+    slice_wbyte(out, 48 + v / 10)
+    slice_wbyte(out, 48 + v % 10)
+    return
+
+fn sub_put_ts(out: HubSlice, us: U64, comma: I32):
+    let tms: U64 = us / 1000
+    let h: I32 = (tms / 3600000) as I32
+    let m: I32 = ((tms / 60000) % 60) as I32
+    let s: I32 = ((tms / 1000) % 60) as I32
+    let ms: I32 = (tms % 1000) as I32
+    sub_put2(out, h)
+    slice_wbyte(out, 58)
+    sub_put2(out, m)
+    slice_wbyte(out, 58)
+    sub_put2(out, s)
+    when comma == 1:
+        slice_wbyte(out, 44)
+    else:
+        slice_wbyte(out, 46)
+    slice_wbyte(out, 48 + ms / 100)
+    sub_put2(out, ms % 100)
+    return
+
+fn sub_puts(out: HubSlice, s: Ptr):
+    when s == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 0 as U8:
+            break
+        slice_wbyte(out, c as I32)
+        i = i + 1
+    return
+
+fn sub_dig(s: Ptr, i: I32) -> I32:
+    let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+    when c < 48 || c > 57:
+        return -1
+    return c - 48
+
+fn sub_2d(s: Ptr, i: I32) -> I32:
+    let a: I32 = sub_dig(s, i)
+    let b: I32 = sub_dig(s, i + 1)
+    when a < 0 || b < 0:
+        return -1
+    return a * 10 + b
+
+fn sub_3d(s: Ptr, i: I32) -> I32:
+    let a: I32 = sub_dig(s, i)
+    let b: I32 = sub_dig(s, i + 1)
+    let c: I32 = sub_dig(s, i + 2)
+    when a < 0 || b < 0 || c < 0:
+        return -1
+    return a * 100 + b * 10 + c
+
+# 解析 "HH:MM:SS.mmm" 或 "HH:MM:SS,mmm"；失败回 -1
+fn sub_parse_ts(s: Ptr, from: I32) -> I64:
+    let h: I32 = sub_2d(s, from)
+    let m: I32 = sub_2d(s, from + 3)
+    let se: I32 = sub_2d(s, from + 6)
+    let sep: I32 = ptr_read_u8(ptr_add(s, from + 8)) as I32
+    let ms: I32 = sub_3d(s, from + 9)
+    when h < 0 || m < 0 || se < 0 || ms < 0:
+        return -1 as I64
+    when sep != 46 && sep != 44:
+        return -1 as I64
+    return (((h * 3600 + m * 60 + se) as I64) * 1000000) + ((ms as I64) * 1000)
+
+# ----------------------------------------------------------------
+# 二、解码：HubSubtitle → DOC
+# ----------------------------------------------------------------
+
+fn sub_to_doc(p: Ptr, fmtname: Ptr) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(64)
+    let root: U64 = ir_doc(a)
+    ir_set_root(a, root)
+    let mt: Ptr = hub_text_cat2("subtitle_format\t" as Ptr, fmtname)
+    let mh: U64 = ir_text_take(a, mt)
+    ir_set_tag(a, mh, DOC_BLOCK_META as U16)
+    ir_append_child(a, root, mh)
+    let cnt: I32 = hub_subtitle_count(p)
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let st: U64 = hub_subtitle_cue_start(p, i)
+        let en: U64 = hub_subtitle_cue_end(p, i)
+        let tl: I32 = hub_subtitle_cue_text_len(p, i)
+        let tb: Ptr = hub_calloc((tl + 1) as U64, 1)
+        hub_subtitle_cue_text(p, i, tb, tl + 1)
+        let buf: HubSlice = slice_create(1, 128)
+        sub_put_ts(buf, st, 0)
+        sub_puts(buf, " --> " as Ptr)
+        sub_put_ts(buf, en, 0)
+        slice_wbyte(buf, 9)
+        let k: I32 = 0
+        loop:
+            when k >= tl:
+                break
+            slice_wbyte(buf, hub_ptr_read_u8(hub_ptr_add(tb, k)) as I32)
+            k = k + 1
+        slice_wbyte(buf, 0)
+        hub_free(tb)
+        let th: U64 = ir_text_take(a, buf.data)
+        ir_set_tag(a, th, DOC_BLOCK_PARA as U16)
+        ir_append_child(a, root, th)
+        i = i + 1
+    hub_subtitle_free(p)
+    return ir_model_create(a)
+
+fn srt_doc_decode(data: Ptr, n: I32) -> Ptr:
+    return sub_to_doc(srt_decode(data, n), "srt" as Ptr)
+
+fn vtt_doc_decode(data: Ptr, n: I32) -> Ptr:
+    return sub_to_doc(vtt_decode(data, n), "vtt" as Ptr)
+
+# ----------------------------------------------------------------
+# 三、编码：DOC → SRT / VTT 文本
+# ----------------------------------------------------------------
+
+fn sub_find_byte(s: Ptr, ch: I32, from: I32, to: I32) -> I32:
+    let i: I32 = from
+    loop:
+        when i >= to:
+            return 0 - 1
+        when ptr_read_u8(ptr_add(s, i)) as I32 == ch:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn sub_enc_common(hub: Ptr, vtt: I32) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when hub == 0 as Ptr:
+        return out
+    when *(hub as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(hub)
+    let root: U64 = ir_model_root(hub)
+    when ir_kind(a, root) != IR_KIND_DOC:
+        return out
+    when vtt == 1:
+        sub_puts(out, "WEBVTT\n\n" as Ptr)
+    let n: I32 = ir_child_count(a, root) as I32
+    let idx: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let h: U64 = ir_child_at(a, root, i)
+        when (ir_tag(a, h) & 255) as I32 == DOC_BLOCK_META:
+            i = i + 1
+            continue
+        let text: Ptr = ir_text_of(a, h)
+        let owned: I32 = 0
+        when text == 0 as Ptr && ir_kind(a, h) == IR_KIND_DOC:
+            text = ir_text_flatten(a, h)
+            owned = 1
+        when text == 0 as Ptr:
+            text = "" as Ptr
+        let tn: I32 = hub_strlen(text)
+        let tab: I32 = sub_find_byte(text, 9, 0, tn)
+        let st: I64 = (0 - 1) as I64
+        let en: I64 = (0 - 1) as I64
+        let bs: I32 = 0
+        when tab > 0:
+            st = sub_parse_ts(text, 0)
+            let gt: I32 = sub_find_byte(text, 62, 0, tab)
+            when gt >= 0:
+                let ps: I32 = gt + 1
+                loop:
+                    when ps >= tab:
+                        break
+                    when ptr_read_u8(ptr_add(text, ps)) as I32 != 32:
+                        break
+                    ps = ps + 1
+                en = sub_parse_ts(text, ps)
+            bs = tab + 1
+        when st < 0 || en < 0 || en <= st:
+            st = ((idx - 1) * 2000000) as I64
+            en = st + 1800000
+            bs = 0
+        when vtt == 0:
+            let it: Ptr = hub_format("%d\n" as Ptr, idx) as Ptr
+            sub_puts(out, it)
+            hub_free(it)
+        let comma: I32 = 0
+        when vtt == 0:
+            comma = 1
+        sub_put_ts(out, st as U64, comma)
+        sub_puts(out, " --> " as Ptr)
+        sub_put_ts(out, en as U64, comma)
+        slice_wbyte(out, 10)
+        # 正文消毒：去掉首尾换行、连续空行折成一个换行（空行会提前结束 cue），
+        # 空正文写一个空格，保证产出一定是解码器能读回的文件。
+        let be: I32 = tn
+        loop:
+            when be <= bs:
+                break
+            let ce: I32 = ptr_read_u8(ptr_add(text, be - 1)) as I32
+            when ce != 10 && ce != 13:
+                break
+            be = be - 1
+        let k: I32 = bs
+        let last_nl: I32 = 0
+        let wrote: I32 = 0
+        loop:
+            when k >= be:
+                break
+            let cc: I32 = ptr_read_u8(ptr_add(text, k)) as I32
+            when cc == 10 || cc == 13:
+                when last_nl == 0 && wrote > 0:
+                    slice_wbyte(out, 10)
+                    last_nl = 1
+            else:
+                slice_wbyte(out, cc)
+                last_nl = 0
+                wrote = wrote + 1
+            k = k + 1
+        when wrote == 0:
+            slice_wbyte(out, 32)
+        slice_wbyte(out, 10)
+        slice_wbyte(out, 10)
+        when owned == 1:
+            hub_free(text)
+        idx = idx + 1
+        i = i + 1
+    return out
+
+fn srt_doc_encode(hub: Ptr) -> HubSlice:
+    return sub_enc_common(hub, 0)
+
+fn vtt_doc_encode(hub: Ptr) -> HubSlice:
+    return sub_enc_common(hub, 1)
+
+# ----------------------------------------------------------------
+# 四、挂载入口
+# ----------------------------------------------------------------
+
+fn srt_doc_codec() -> Codec:
+    return codec_create("srt", "srt", "srt", srt_doc_decode, srt_doc_encode)
+
+fn vtt_doc_codec() -> Codec:
+    return codec_create("vtt", "vtt", "vtt", vtt_doc_decode, vtt_doc_encode)

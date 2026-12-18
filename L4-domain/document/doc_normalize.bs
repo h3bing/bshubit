@@ -1,0 +1,629 @@
+# ================================================================
+# @title: DocNormalize — 文档 IR 的跨族归一化投影
+# @layer: L4-domain/document
+# @category: document
+# @description: 把任意根形状的 HubIrModel 投影成四种规范形状，供文档管道在
+#   直接编码失败时重试：DOC（文稿块）、MAP（键值对象）、TABLE（MAP{columns,rows}）、
+#   SEQ（记录序列）。投影只**新增节点**、不改原树；同一 arena 里建，模型释放时
+#   一并回收。
+#     · ir_to_doc：MAP/SEQ/表格 → DOC 块链（表格落 DOC_BLOCK_TABLE，键值落
+#       标题+段落，序列落列表项，标量落段落），深度与块数有上限。
+#     · ir_to_map：DOC → MAP{"blocks":SEQ[{type,level,text}]}；SEQ → MAP{"items"}；
+#       标量 → MAP{"text"}。
+#     · ir_to_table：DOC → 三列 {type,level,text}；MAP 表 → 原样；其余按
+#       index/value 或 key/value 两列。
+#     · ir_to_seq：DOC → 每块一个 MAP；表格 → 每行一个 MAP；MAP → key/value 对。
+#   这是**形状适配**不是语义重排：目标是「另一种格式至少能收到一份有内容的
+#   表示」，不承诺与源格式逐字段等值。
+# @related: core.bs, L1-base/hub_ptr.bs, L1-base/hub_text.bs,
+#   L2-structure/hub_slice.bs, L2-structure/hub_ir.bs,
+#   L4-domain/document/hub_document.bs, L5-pipe/doc_pipe.bs
+# @ai_keywords: hub, 文档, 归一化, 跨族, doc, map, table, seq, 路由
+# @usage: doc_from_ir / map_from_ir / table_from_ir / seq_from_ir 各自把任意根投影成规范形状；
+#   doc_project_{prose,tree,list,table,none} 是 DocFormatOps.project_in 的统一入口
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+
+# ----------------------------------------------------------------
+# 一、上限与小工
+# ----------------------------------------------------------------
+
+const DN_MAX_DEPTH = 12
+const DN_BLOCK_MAX = 2048
+let DN_COUNT: I32 = 0
+
+fn dn_set(a: Ptr, h: U64, key: Ptr, value: U64):
+    let p: U64 = ir_pair(a, key, value)
+    ir_append_child(a, h, p)
+
+fn dn_set_text(a: Ptr, h: U64, key: Ptr, s: Ptr):
+    dn_set(a, h, key, ir_text(a, s))
+
+fn dn_set_text_take(a: Ptr, h: U64, key: Ptr, s: Ptr):
+    dn_set(a, h, key, ir_text_take(a, s))
+
+fn dn_set_int(a: Ptr, h: U64, key: Ptr, v: I32):
+    dn_set(a, h, key, ir_int(a, v as I64))
+
+# 块类型名（给 MAP/SEQ 投影的可读标签；数字才是权威，名字只作显示）
+fn dn_block_name(bt: I32) -> Ptr:
+    when bt == 255:
+        return "title" as Ptr
+    when bt == DOC_BLOCK_HEADING:
+        return "heading" as Ptr
+    when bt == DOC_BLOCK_PARA:
+        return "para" as Ptr
+    when bt == DOC_BLOCK_CODE:
+        return "code" as Ptr
+    when bt == DOC_BLOCK_QUOTE:
+        return "quote" as Ptr
+    when bt == DOC_BLOCK_LIST:
+        return "list" as Ptr
+    when bt == DOC_BLOCK_HR:
+        return "hr" as Ptr
+    when bt == DOC_BLOCK_TABLE:
+        return "table" as Ptr
+    when bt == DOC_BLOCK_IMAGE:
+        return "image" as Ptr
+    when bt == DOC_BLOCK_META:
+        return "meta" as Ptr
+    when bt == DOC_BLOCK_PAGE:
+        return "page" as Ptr
+    when bt == DOC_BLOCK_LINK:
+        return "link" as Ptr
+    when bt == DOC_BLOCK_HEADER:
+        return "header" as Ptr
+    when bt == DOC_BLOCK_FOOTER:
+        return "footer" as Ptr
+    when bt == DOC_BLOCK_FOOTNOTE:
+        return "footnote" as Ptr
+    when bt == DOC_BLOCK_CAPTION:
+        return "caption" as Ptr
+    when bt == DOC_BLOCK_OLIST:
+        return "olist" as Ptr
+    when bt == DOC_BLOCK_FIGURE:
+        return "figure" as Ptr
+    when bt == DOC_BLOCK_EMBED:
+        return "embed" as Ptr
+    return "block" as Ptr
+
+# 任意标量 → 堆文本（调用方释放）；容器回空串
+fn dn_scalar_text(a: Ptr, h: U64) -> Ptr:
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        return hub_text_cat2("" as Ptr, ir_text_of(a, h))
+    when k == IR_KIND_INT:
+        return hub_format("%d" as Ptr, ir_int_of(a, h) as I32) as Ptr
+    when k == IR_KIND_BOOL:
+        when ir_int_of(a, h) != 0:
+            return hub_text_cat2("" as Ptr, "true" as Ptr)
+        return hub_text_cat2("" as Ptr, "false" as Ptr)
+    when k == IR_KIND_FLOAT:
+        return hub_text_cat_float("" as Ptr, ir_float_of(a, h))
+    return hub_text_cat2("" as Ptr, "(null)" as Ptr)
+
+# 块的正文：TEXT 直接取；富块（run 子链）聚合；其余标量转文本。恒回堆串
+fn dn_block_text(a: Ptr, h: U64) -> Ptr:
+    let t: Ptr = ir_text_of(a, h)
+    when t != 0 as Ptr:
+        return hub_text_cat2("" as Ptr, t)
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_DOC || k == IR_KIND_SEQ || k == IR_KIND_MAP:
+        return ir_text_flatten(a, h)
+    return dn_scalar_text(a, h)
+
+fn dn_put(out: HubSlice, s: Ptr):
+    when s == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 0 as U8:
+            break
+        slice_wbyte(out, c as I32)
+        i = i + 1
+
+# 表格模型判别：MAP 同时有 SEQ 的 columns 与 rows
+fn dn_is_table(a: Ptr, h: U64) -> Bool:
+    when ir_kind(a, h) != IR_KIND_MAP:
+        return false
+    let c: U64 = ir_map_find(a, h, "columns")
+    let r: U64 = ir_map_find(a, h, "rows")
+    when c == 0 as U64 || r == 0 as U64:
+        return false
+    when ir_kind(a, c) != IR_KIND_SEQ || ir_kind(a, r) != IR_KIND_SEQ:
+        return false
+    return true
+
+# 表格模型 → "c1 | c2\nr1 | r2" 文本（DOC_BLOCK_TABLE 的正文约定）
+fn dn_table_text(a: Ptr, h: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 128)
+    let cols: U64 = ir_map_find(a, h, "columns")
+    let cn: I32 = ir_child_count(a, cols) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cn:
+            break
+        when i > 0:
+            dn_put(out, " | " as Ptr)
+        dn_put(out, dn_scalar_text(a, ir_child_at(a, cols, i)))
+        i = i + 1
+    let rows: U64 = ir_map_find(a, h, "rows")
+    let rn: I32 = ir_child_count(a, rows) as I32
+    let r: I32 = 0
+    loop:
+        when r >= rn:
+            break
+        slice_wbyte(out, 10)
+        let row: U64 = ir_child_at(a, rows, r)
+        let rcn: I32 = ir_child_count(a, row) as I32
+        let c: I32 = 0
+        loop:
+            when c >= rcn:
+                break
+            when c > 0:
+                dn_put(out, " | " as Ptr)
+            dn_put(out, dn_scalar_text(a, ir_child_at(a, row, c)))
+            c = c + 1
+        r = r + 1
+    slice_wbyte(out, 0)
+    return out.data
+
+# ----------------------------------------------------------------
+# 二、→ DOC：任意 IR 投影成文稿块链
+# ----------------------------------------------------------------
+
+fn dn_add_block(a: Ptr, doc: U64, bt: I32, lv: I32, s: Ptr):
+    when DN_COUNT >= DN_BLOCK_MAX:
+        hub_free(s)
+        return
+    DN_COUNT = DN_COUNT + 1
+    let blk: U64 = ir_doc_tagged(a, doc_ir_tag(bt, lv))
+    ir_append_child(a, blk, ir_text_take(a, s))
+    ir_append_child(a, doc, blk)
+    return
+
+fn dn_lv(v: I32) -> I32:
+    when v < 1:
+        return 1
+    when v > 6:
+        return 6
+    return v
+
+fn dn_fill_doc(a: Ptr, doc: U64, h: U64, depth: I32, level: I32):
+    when DN_COUNT >= DN_BLOCK_MAX:
+        return
+    when ir_kind(a, h) == IR_KIND_MAP && dn_is_table(a, h) == true:
+        dn_add_block(a, doc, DOC_BLOCK_TABLE, 0, dn_table_text(a, h))
+        return
+    when depth > DN_MAX_DEPTH:
+        let t0: Ptr = dn_block_text(a, h)
+        when hub_strlen(t0) > 0:
+            dn_add_block(a, doc, DOC_BLOCK_PARA, 0, t0)
+        else:
+            hub_free(t0)
+        return
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n || DN_COUNT >= DN_BLOCK_MAX:
+                break
+            let pr: U64 = ir_child_at(a, h, i)
+            when ir_kind(a, pr) == IR_KIND_PAIR:
+                let kh: U64 = ir_child_at(a, pr, 0)
+                let vh: U64 = ir_child_at(a, pr, 1)
+                let key: Ptr = ir_text_of(a, kh)
+                when key == 0 as Ptr:
+                    key = "?" as Ptr
+                let vk: U8 = ir_kind(a, vh)
+                when vk == IR_KIND_MAP || vk == IR_KIND_SEQ || vk == IR_KIND_DOC:
+                    let hd: Ptr = hub_text_cat2(key, ":" as Ptr)
+                    dn_add_block(a, doc, DOC_BLOCK_HEADING, dn_lv(level + 1), hd)
+                    dn_fill_doc(a, doc, vh, depth + 1, level + 1)
+                else:
+                    let vt: Ptr = dn_scalar_text(a, vh)
+                    let l1: Ptr = hub_text_cat2(key, ": " as Ptr)
+                    let l2: Ptr = hub_text_cat2(l1, vt)
+                    hub_free(l1)
+                    hub_free(vt)
+                    dn_add_block(a, doc, DOC_BLOCK_PARA, 0, l2)
+            i = i + 1
+        return
+    when k == IR_KIND_SEQ || k == IR_KIND_DOC:
+        let n2: I32 = ir_child_count(a, h) as I32
+        let j: I32 = 0
+        loop:
+            when j >= n2 || DN_COUNT >= DN_BLOCK_MAX:
+                break
+            let ch: U64 = ir_child_at(a, h, j)
+            let ck: U8 = ir_kind(a, ch)
+            when ck == IR_KIND_MAP || ck == IR_KIND_SEQ || ck == IR_KIND_DOC:
+                dn_fill_doc(a, doc, ch, depth + 1, level)
+            else:
+                let ct: Ptr = dn_scalar_text(a, ch)
+                dn_add_block(a, doc, DOC_BLOCK_LIST, 0, ct)
+            j = j + 1
+        return
+    when k == IR_KIND_PAIR:
+        let pk: U64 = ir_child_at(a, h, 0)
+        let pv: U64 = ir_child_at(a, h, 1)
+        dn_fill_doc(a, doc, pk, depth, level)
+        dn_fill_doc(a, doc, pv, depth + 1, level)
+        return
+    let t: Ptr = dn_scalar_text(a, h)
+    dn_add_block(a, doc, DOC_BLOCK_PARA, 0, t)
+    return
+
+fn doc_from_ir(a: Ptr, root: U64) -> U64:
+    when ir_kind(a, root) == IR_KIND_DOC:
+        return root
+    DN_COUNT = 0
+    let doc: U64 = ir_doc(a)
+    dn_fill_doc(a, doc, root, 0, 1)
+    when ir_child_count(a, doc) == 0:
+        dn_add_block(a, doc, DOC_BLOCK_PARA, 0, hub_text_cat2("" as Ptr, "(empty)" as Ptr))
+    return doc
+
+# → MAP：任意 IR 投影成**扁平**键值对象（值全是 TEXT）。
+# 为什么不嵌 MAP/SEQ：目标是 yaml/toml/ini/xml/env/properties 这一族，它们对嵌套
+# 容器各有各的接受面（ini 根本不认、toml 只认表、yaml 的 SEQ 写侧还薄）——
+# 嵌进去的容器在某一支上会被静默丢成 "key:"。扁平投影每支都能逐键读回。
+# 写一条 key=text（key 堆串交给 arena）
+fn dn_map_set_key(a: Ptr, m: U64, key: Ptr, val: Ptr):
+    ir_append_child(a, m, ir_pair_owned(a, key, ir_text_take(a, val)))
+
+fn map_from_ir(a: Ptr, root: U64) -> U64:
+    when ir_kind(a, root) == IR_KIND_MAP:
+        return root
+    let m: U64 = ir_map(a)
+    let k: U8 = ir_kind(a, root)
+    when k == IR_KIND_DOC:
+        let n: I32 = ir_child_count(a, root) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let blk: U64 = ir_child_at(a, root, i)
+            let bt: I32 = doc_ir_btype(ir_tag(a, blk))
+            let lv: I32 = doc_ir_level(ir_tag(a, blk))
+            let p1: Ptr = hub_format("%d" as Ptr, i) as Ptr
+            let k1: Ptr = hub_text_cat2("block" as Ptr, p1)
+            hub_free(p1)
+            let k2: Ptr = hub_text_cat2(k1, ".type" as Ptr)
+            hub_free(k1)
+            dn_map_set_key(a, m, k2, hub_text_cat2("" as Ptr, dn_block_name(bt)))
+            let p2: Ptr = hub_format("%d" as Ptr, i) as Ptr
+            let k3: Ptr = hub_text_cat2("block" as Ptr, p2)
+            hub_free(p2)
+            let k4: Ptr = hub_text_cat2(k3, ".level" as Ptr)
+            hub_free(k3)
+            dn_map_set_key(a, m, k4, hub_format("%d" as Ptr, lv) as Ptr)
+            let p3: Ptr = hub_format("%d" as Ptr, i) as Ptr
+            let k5: Ptr = hub_text_cat2("block" as Ptr, p3)
+            hub_free(p3)
+            let k6: Ptr = hub_text_cat2(k5, ".text" as Ptr)
+            hub_free(k5)
+            dn_map_set_key(a, m, k6, dn_block_text(a, blk))
+            i = i + 1
+        return m
+    when k == IR_KIND_SEQ:
+        let n2: I32 = ir_child_count(a, root) as I32
+        let j: I32 = 0
+        loop:
+            when j >= n2:
+                break
+            let p4: Ptr = hub_format("%d" as Ptr, j) as Ptr
+            let k7: Ptr = hub_text_cat2("item" as Ptr, p4)
+            hub_free(p4)
+            dn_map_set_key(a, m, k7, dn_scalar_text(a, ir_child_at(a, root, j)))
+            j = j + 1
+        return m
+    when k == IR_KIND_TEXT || k == IR_KIND_RAW:
+        dn_set_text(a, m, "text", ir_text_of(a, root))
+        return m
+    dn_set_text_take(a, m, "text", dn_scalar_text(a, root))
+    return m
+
+# ----------------------------------------------------------------
+# 四、→ TABLE：任意 IR 投影成 {columns, rows}
+# ----------------------------------------------------------------
+
+fn dn_row_add_text(a: Ptr, row: U64, s: Ptr):
+    ir_append_child(a, row, ir_text_take(a, s))
+
+fn dn_row_add_borrow(a: Ptr, row: U64, s: Ptr):
+    ir_append_child(a, row, ir_text(a, s))
+
+# 一行 "c1 | c2" 按竖线切成单元格，追加到 row；首尾空格去掉
+fn dn_split_row(a: Ptr, row: U64, line: Ptr, from: I32, to: I32):
+    let s: I32 = from
+    loop:
+        let e: I32 = to
+        let i: I32 = s
+        loop:
+            when i >= to:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(line, i)) as I32 == 124:
+                e = i
+                break
+            i = i + 1
+        let a0: I32 = s
+        loop:
+            when a0 >= e:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(line, a0)) != 32 as U8:
+                break
+            a0 = a0 + 1
+        let a1: I32 = e
+        loop:
+            when a1 <= a0:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(line, a1 - 1)) != 32 as U8:
+                break
+            a1 = a1 - 1
+        let ln: I32 = a1 - a0
+        let cp: Ptr = hub_calloc((ln + 1) as U64, 1)
+        when ln > 0:
+            hub_memcpy(cp, hub_ptr_add(line, a0), ln as U64)
+        ir_append_child(a, row, ir_text_take(a, cp))
+        when e >= to:
+            return
+        s = e + 1
+    return
+
+# 表格块正文 "c1 | c2\nr1 | r2" → columns（首行）+ rows（其余行）
+fn dn_fill_table_text(a: Ptr, cols: U64, rows: U64, text: Ptr):
+    let n: I32 = hub_strlen(text)
+    let pos: I32 = 0
+    let li: I32 = 0
+    loop:
+        when pos > n:
+            break
+        let e: I32 = pos
+        loop:
+            when e >= n:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(text, e)) as I32 == 10:
+                break
+            e = e + 1
+        when e > pos:
+            when li == 0:
+                dn_split_row(a, cols, text, pos, e)
+            else:
+                let row: U64 = ir_seq(a)
+                dn_split_row(a, row, text, pos, e)
+                ir_append_child(a, rows, row)
+            li = li + 1
+        when e >= n:
+            break
+        pos = e + 1
+    return
+
+fn table_from_ir(a: Ptr, root: U64) -> U64:
+    when dn_is_table(a, root) == true:
+        return root
+    let cols: U64 = ir_seq(a)
+    let rows: U64 = ir_seq(a)
+    let m: U64 = ir_map(a)
+    let p1: U64 = ir_pair(a, "columns", cols)
+    ir_append_child(a, m, p1)
+    let p2: U64 = ir_pair(a, "rows", rows)
+    ir_append_child(a, m, p2)
+    let k: U8 = ir_kind(a, root)
+    when k == IR_KIND_DOC:
+        # 有真表格块就按表格投影（列/行语义不丢），否则逐块三列
+        let cn0: I32 = ir_child_count(a, root) as I32
+        let ti: I32 = 0 - 1
+        let ii: I32 = 0
+        loop:
+            when ii >= cn0:
+                break
+            let bk: U64 = ir_child_at(a, root, ii)
+            when (ir_tag(a, bk) & 255) as I32 == DOC_BLOCK_TABLE:
+                ti = ii
+                break
+            ii = ii + 1
+        when ti >= 0:
+            let tt: Ptr = ir_text_flatten(a, ir_child_at(a, root, ti))
+            dn_fill_table_text(a, cols, rows, tt)
+            hub_free(tt)
+            when ir_child_count(a, cols) > 0:
+                return m
+        ir_append_child(a, cols, ir_text(a, "type"))
+        ir_append_child(a, cols, ir_text(a, "level"))
+        ir_append_child(a, cols, ir_text(a, "text"))
+        let n: I32 = ir_child_count(a, root) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let blk: U64 = ir_child_at(a, root, i)
+            let bt: I32 = doc_ir_btype(ir_tag(a, blk))
+            let lv: I32 = doc_ir_level(ir_tag(a, blk))
+            let row: U64 = ir_seq(a)
+            dn_row_add_borrow(a, row, dn_block_name(bt))
+            dn_row_add_text(a, row, hub_format("%d" as Ptr, lv) as Ptr)
+            dn_row_add_text(a, row, dn_block_text(a, blk))
+            ir_append_child(a, rows, row)
+            i = i + 1
+        return m
+    when k == IR_KIND_MAP:
+        ir_append_child(a, cols, ir_text(a, "key"))
+        ir_append_child(a, cols, ir_text(a, "value"))
+        let n2: I32 = ir_child_count(a, root) as I32
+        let j: I32 = 0
+        loop:
+            when j >= n2:
+                break
+            let pr: U64 = ir_child_at(a, root, j)
+            when ir_kind(a, pr) == IR_KIND_PAIR:
+                let kh: U64 = ir_child_at(a, pr, 0)
+                let vh: U64 = ir_child_at(a, pr, 1)
+                let row2: U64 = ir_seq(a)
+                dn_row_add_borrow(a, row2, ir_text_of(a, kh))
+                dn_row_add_text(a, row2, dn_scalar_text(a, vh))
+                ir_append_child(a, rows, row2)
+            j = j + 1
+        return m
+    when k == IR_KIND_SEQ:
+        let first: U64 = ir_child_at(a, root, 0)
+        when ir_child_count(a, root) > 0 && ir_kind(a, first) == IR_KIND_MAP:
+            # SEQ-of-MAP（table_md 形状）：首行的键当列名，逐行按列名取值
+            let nk: I32 = ir_child_count(a, first) as I32
+            let q2: I32 = 0
+            loop:
+                when q2 >= nk:
+                    break
+                let kp: U64 = ir_child_at(a, first, q2)
+                ir_append_child(a, cols, ir_text(a, ir_text_of(a, ir_child_at(a, kp, 0))))
+                q2 = q2 + 1
+            let nr: I32 = ir_child_count(a, root) as I32
+            let rr: I32 = 0
+            loop:
+                when rr >= nr:
+                    break
+                let rm: U64 = ir_child_at(a, root, rr)
+                let row: U64 = ir_seq(a)
+                let cc: I32 = 0
+                loop:
+                    when cc >= nk:
+                        break
+                    let key: Ptr = ir_text_of(a, ir_child_at(a, ir_child_at(a, first, cc), 0))
+                    let cell: U64 = ir_map_find(a, rm, key)
+                    when cell == 0 as U64:
+                        dn_row_add_borrow(a, row, "" as Ptr)
+                    else:
+                        dn_row_add_text(a, row, dn_scalar_text(a, cell))
+                    cc = cc + 1
+                ir_append_child(a, rows, row)
+                rr = rr + 1
+            return m
+        ir_append_child(a, cols, ir_text(a, "index"))
+        ir_append_child(a, cols, ir_text(a, "value"))
+        let n3: I32 = ir_child_count(a, root) as I32
+        let q: I32 = 0
+        loop:
+            when q >= n3:
+                break
+            let row3: U64 = ir_seq(a)
+            dn_row_add_text(a, row3, hub_format("%d" as Ptr, q) as Ptr)
+            dn_row_add_text(a, row3, dn_scalar_text(a, ir_child_at(a, root, q)))
+            ir_append_child(a, rows, row3)
+            q = q + 1
+        return m
+    ir_append_child(a, cols, ir_text(a, "text"))
+    let row4: U64 = ir_seq(a)
+    dn_row_add_text(a, row4, dn_scalar_text(a, root))
+    ir_append_child(a, rows, row4)
+    return m
+
+# ----------------------------------------------------------------
+# 五、→ SEQ：任意 IR 投影成记录序列
+# ----------------------------------------------------------------
+
+fn seq_from_ir(a: Ptr, root: U64) -> U64:
+    when ir_kind(a, root) == IR_KIND_SEQ:
+        return root
+    let s: U64 = ir_seq(a)
+    let k: U8 = ir_kind(a, root)
+    when k == IR_KIND_DOC:
+        let n: I32 = ir_child_count(a, root) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let blk: U64 = ir_child_at(a, root, i)
+            let bm: U64 = ir_map(a)
+            dn_set_text(a, bm, "type", dn_block_name(doc_ir_btype(ir_tag(a, blk))))
+            dn_set_int(a, bm, "level", doc_ir_level(ir_tag(a, blk)))
+            dn_set_text_take(a, bm, "text", dn_block_text(a, blk))
+            ir_append_child(a, s, bm)
+            i = i + 1
+        return s
+    when k == IR_KIND_MAP && dn_is_table(a, root) == true:
+        let cols: U64 = ir_map_find(a, root, "columns")
+        let rows: U64 = ir_map_find(a, root, "rows")
+        let cn: I32 = ir_child_count(a, cols) as I32
+        let rn: I32 = ir_child_count(a, rows) as I32
+        let r: I32 = 0
+        loop:
+            when r >= rn:
+                break
+            let src: U64 = ir_child_at(a, rows, r)
+            let rm: U64 = ir_map(a)
+            let c: I32 = 0
+            loop:
+                when c >= cn:
+                    break
+                let key: Ptr = ir_text_of(a, ir_child_at(a, cols, c))
+                let cell: U64 = ir_child_at(a, src, c)
+                let ct: Ptr = dn_scalar_text(a, cell)
+                dn_set_text_take(a, rm, key, ct)
+                c = c + 1
+            ir_append_child(a, s, rm)
+            r = r + 1
+        return s
+    when k == IR_KIND_MAP:
+        let n2: I32 = ir_child_count(a, root) as I32
+        let j: I32 = 0
+        loop:
+            when j >= n2:
+                break
+            let pr: U64 = ir_child_at(a, root, j)
+            when ir_kind(a, pr) == IR_KIND_PAIR:
+                let kh: U64 = ir_child_at(a, pr, 0)
+                let vh: U64 = ir_child_at(a, pr, 1)
+                let rm2: U64 = ir_map(a)
+                dn_set_text(a, rm2, "key", ir_text_of(a, kh))
+                dn_set_text_take(a, rm2, "value", dn_scalar_text(a, vh))
+                ir_append_child(a, s, rm2)
+            j = j + 1
+        return s
+    let rm3: U64 = ir_map(a)
+    dn_set_text_take(a, rm3, "text", dn_scalar_text(a, root))
+    ir_append_child(a, s, rm3)
+    return s
+
+# ----------------------------------------------------------------
+# 六、语义投影入口（DocFormatOps.project_in）
+#   返回 0 = 源已经是目标形状、不必投影；否则返回同 arena 里的新根。
+#   通用四支按 core 形状互投；图形目标（svg/dxf）需要各自的专属壳，
+#   通用层不假装能产（见 plans/doc-ir-routing.md 的 P2）。
+# ----------------------------------------------------------------
+
+fn doc_project_prose(model: Ptr) -> U64:
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) == IR_KIND_DOC:
+        return 0 as U64
+    return doc_from_ir(a, root)
+
+fn doc_project_tree(model: Ptr) -> U64:
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) == IR_KIND_MAP:
+        return 0 as U64
+    return map_from_ir(a, root)
+
+fn doc_project_list(model: Ptr) -> U64:
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) == IR_KIND_SEQ:
+        return 0 as U64
+    return seq_from_ir(a, root)
+
+fn doc_project_table(model: Ptr) -> U64:
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when dn_is_table(a, root) == true:
+        return 0 as U64
+    return table_from_ir(a, root)

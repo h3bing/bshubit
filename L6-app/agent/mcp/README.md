@@ -170,8 +170,9 @@ python3 tests/tools/mcp_stdio_probe.py --cmd 'npx -y -p sculta-3d sculta-mcp' \
 - `formats {}` → 列出 `doc_pipe` 注册表里的全部格式名（`doc_format_count` / `doc_format_name`）；
 - `doc_convert {from,to,content,encoding?}` → `doc_pipe_convert_n`（同一枚 IR）；`encoding=base64`
   时输入先解、输出再编 —— 二进制格式（docx/pdf）必须这样过 JSON；
-- `render {from,content,w?,h?}` → 文档渲染成 PNG（SVG 走 `svg_render_ir`，其余走
-  `renderdocpipe`），返回 `data:image/png;base64,…`；
+- `render {from,content,w?,h?}` → 文档渲染成 PNG（SVG 走 `svg_render_ir`；DXF、表格、
+  图形、Mermaid 走 `renderdocpipe` 的语义排版；其余按文档排版），返回
+  `data:image/png;base64,…`；
 - `hub_api {query,top_k?}` → `ckb_search` + `ckb_render`（先 `hmcp_init(root)` 或设
   `HMCP_CKB_ROOT`；没索引时如实回「索引未装载」）。
 

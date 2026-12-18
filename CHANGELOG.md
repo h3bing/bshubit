@@ -312,6 +312,134 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
   `plans/release_readiness.md` 的 0.5.0 / `v0.5.0` tag 与现状不符（现行版本 **0.1.0**、`git tag -l` 为空）；
   LSP 的 hover/definition/completion 等已于 2026-12-10 落地；本轮把 `docs/总纲.md` 里残留的「待建」改正。
 
+### 2026-12-18 增补（实测）
+
+- **文档管道新增 DXF**（ASCII 组码流 ⇄ IR）：`L4-domain/codec/document/dxf.bs`
+  把两行一对的组码流按节/记录收敛为 `HubIrModel`（`section{name,items}` +
+  `item{#name,lead,pairs}` + `pair{code,value}`），HEADER 变量按组码 9 独立成记录，
+  重复组码（LWPOLYLINE 顶点 10/20、字典 3/350）按原序保留；编码按插入序写回、统一
+  LF 行尾并补 `0/EOF`，二进制 DXF 哨兵明拒。`G_DOC_OPS` 加一行 ⇒ **46 支格式**；
+  头注「暂不支持」逐条列出边界（二进制 DXF、DWG、实体语义、字符集转码、编码保真）；
+  新金标 `tests/cases/dxf_codec.bs` / `tests/expected/dxf_codec.out`，
+  `doc_pipe_coverage` 金标同步为 46 行体检。
+- **新增 JSON5 入口**（`json5_codec`）：预处理成严格 JSON 再交解析器 —— 收注释、
+  单引号串、无引号键、`0x` 十六进制、正号与尾逗号，字符串内的注释样式/单引号原样
+  保留；编码回严格 JSON。`G_DOC_OPS` 加一行 ⇒ **50 支格式**；未收构造
+  （Infinity/NaN、多行串）明拒回空指针。
+- **新增 ODG 图形文档**（`odf_formats`）：与 ODP 共用 `draw:page` 解码/编码，只把包的
+  mimetype 换成 `application/vnd.oasis.opendocument.graphics`；`G_DOC_OPS` 加一行
+  ⇒ **51 支格式**。`doc_hub_matrix`（`odg 2 9`）/ `doc_pipe_coverage` /
+  `doc_route_safety`（51/51）同步。
+- **新增平铺 ODG（FODG）**（`odf_formats`）：单文件 XML 形态，与 fodp 同族，
+  内容走 ODG。`G_DOC_OPS` 加一行 ⇒ **52 支格式**；`doc_hub_matrix`
+  （`fodg 2 9`）/ `doc_pipe_coverage` / `doc_route_safety`（52/52）同步。
+- **XLSX 图形写侧**（`doc_formats_xlsx_multi`）：`drawings` SEQ 经 `of_xdr_drawings`
+  写成 `xdr:sp` + `custGeom` 的 drawing 部件，同时生成工作表关系与内容类型；
+  实测解码 1 个图形 → 编码 → 再解码仍是 1。`--no-arena` 档另抓出一处条目名/内容
+  提前释放（zip 只借用指针），已改为活到 `ox_pack` 之后。
+- **新增 JSONC 入口**（`jsonc_codec`）：`jsonc_decode` 剥 `//`、`/* */` 注释与尾逗号
+  后交严格 JSON 解析器（按引号/转义状态走，字符串内的注释样式原样保留），
+  `G_DOC_OPS` 加 `jsonc` 一行（编码仍是严格 JSON）⇒ **47 支格式**；
+  新金标 `tests/cases/jsonc_codec.bs`，`doc_hub_matrix` / `doc_pipe_coverage` 同步。
+- **新增 EML 邮件格式**（`eml_roundtrip`）：`eml_decode` 先复用 MHTML 的多 part
+  走法（text/html 载荷），单 part 时按 Content-Type 选 html/txt、按
+  Content-Transfer-Encoding 还原（base64 / quoted-printable / 其余原样）；
+  `eml_encode` 产单 part 纯文本邮件（非 DOC 根退化为 IR 文本聚合）。
+  `G_DOC_OPS` 加一行 ⇒ **48 支格式**；新金标 `tests/cases/eml_roundtrip.bs`，
+  `doc_hub_matrix`（`eml 2 11`）/ `doc_pipe_coverage` 同步。
+- **新增 Jupyter notebook 格式**（`ipynb_roundtrip`）：解码把 markdown 格交
+  markdown 解码器（块级结构进 DOC）、code 格与 `text` / `data.text/plain` 输出落
+  CODE、raw 等落 PARA；编码按块回写 markdown/code 格（nbformat 4.5），图形/富
+  MIME 输出只留占位。`G_DOC_OPS` 加一行 ⇒ **49 支格式**；`doc_hub_matrix`
+  （`ipynb 2 11`）/ `doc_pipe_coverage` / `doc_route_safety`（49/49）同步。
+- **通用 IR 渲染兜底**（`L5-pipe/renderdocpipe.bs`）：非 DOC 根不再画空白画布 ——
+  MAP/SEQ/TEXT/PAIR 按缩进树逐层展开（MAP 的每个 PAIR 先画「键:」再下探值），
+  深度上限 20。于是 `G_DOC_OPS` 里每个格式的解码产物都能上无限画布；DOC 与
+  mermaid 仍走各自的专用布局。金标 `render_doc_pipe` 新增 MAP/SEQ/TEXT/真实 DXF
+  四种根形状与「记录越多越高」一格。
+- **JSON 编解码配对修复**：`json_encode` 把 DOC 根投影成 `["$doc",…]`，而 `json_decode`
+  原先只收对象根 ⇒ 自家编码产物解不回来（`doc_hub_matrix` 里 json 恒为 bad）。现在
+  根数组只在能提升成 DOC 时放行，其余数组仍拒；`doc_hub_matrix` 的 json 转 ok
+  （bad=1→0），并新增「非空编码必须可解码 + 三档之和 = 注册表行数」两条断言。
+- **文档 codec 头注补 `@support`**（28 支）：逐支写明清什么、产什么，以及已记名的
+  未收项（如 CSV 的 BOM/注释/列对齐、XML 的 xmlns 不重现、PDF 的表单裁剪与竖排、
+  XLSX 图形写侧）；没有逐条登记的边界明确指向 `tests/cases/<格式>.bs`，不替实现
+  发明拒档。
+- **跨族文档路由**（`L4-domain/document/doc_normalize.bs` + `doc_pipe`）：直接编码
+  失败后按 DOC → MAP → TABLE → SEQ 四种规范形状重试，打通
+  json→markdown、csv→markdown、markdown→yaml、markdown→csv、table_md→csv、
+  dxf→markdown、markdown→ndjson；目标要求专属 schema 时（svg/mermaid/dxf/feed/ics/vcf）
+  仍如实回 `DOC_ERR_EXPORT`。`doc_convert_matrix` 新增六条非空判据。
+- **语义核心声明**（`DocFormatOps.core` / `project_in`）：48 行各声明目标接受的语义
+  形状（PROSE/TREE/LIST/TABLE/GRAPHIC），转换变三级（原生 → 语义投影 → 结构兜底），
+  `doc_last_route()` 可观测。新门禁 `doc_route_stage`（十条投影路径）
+  与 `doc_route_safety`（两个源 × 48 目标的安全矩阵：现 `ok=48 exp=0 other=0`）。
+- **五支专属目标接通**：`dxf`（文档文本 → TEXT 实体）、`mermaid`（树 → flowchart 节点）、
+  `ics` / `vcf`（文档 → 最小 VEVENT/VCard）、`svg`（文档块 → `<text>` 元素树）。
+  归一化路由从 43/48 到 **48/48**（两个源各一遍）。
+- **YAML 的 SEQ 读写配对**：`yaml_encode` 此前遇到序列只写「键:」就换行，数组内容被
+  静默丢掉；现在 `a:\n  - 1\n  - 2` 正常写出。解码侧由单块映射解析重写为 MAP/SEQ
+  双块递归（`- 标量`、`-` + 子块、`- key: v` 续行），回退游标改为保存原值，
+  CRLF 下不再差一字节。`doc_convert_matrix` 新增 json→yaml→json 恒等与
+  序列套映射两条判据。
+- **DOC 渲染补全**（`L5-pipe/renderdocpipe.bs`）：富块的 run 链先聚合成纯文本再排版
+  （此前 `ir_text_of` 取不到 DOC 节点载荷，整块消失）；`FIGURE` 真正光栅化
+  （`dv_to_svg` → `svg_render` → 缩放贴图），`EMBED` 无正文时画可见占位。
+  `render_doc_pipe` 金标同步。
+- **run 样式进光栅化**（`L5-pipe/renderdocpipe.bs`）：富块的样式区间随文本一起进
+  行表（`RDP_L_STYLE`），粗体双描、斜体按行剪切位图、下划线/删除线画横线；
+  `render_doc_pipe` 用同一段文字的墨量差（解码 PNG 数暗像素）与像素签名钉住
+  「样式真的画出来了」，四档样式各有判据。
+- **EPUB 图像与多章写侧**（`epub_roundtrip`）：编码时 IMAGE 块引用的文件读进内存，
+  登记 OPF manifest 并作为 `OEBPS/imgN.ext` 打进 ZIP；一级标题切章，每章一个
+  XHTML，manifest/spine/nav 同步（单章输出与旧行为一致）。顺带修掉一处
+  use-after-free：`ox_add` 只借用内容指针，章节/opf/nav 必须活到 `ox_pack` 之后
+  —— 普通 arena 档看不出来，`--no-arena` 下解回 0 块，正是那道门禁的用途。
+- **内联图片**（`L5-pipe/renderdocpipe.bs`）：`DOC_BLOCK_IMAGE` 的 `data:` base64 URI
+  直接解码成图像上画布（HTML/MHTML 里常见的内嵌图），不再只认磁盘路径；
+  `render_doc_pipe` 用现编的 PNG 转 data URI 钉住整条链。
+- **DXF 矢量渲染**（`render_doc_pipe`）：`dxf_to_svg` 把 ENTITIES 里的
+  LINE/CIRCLE/ARC/POLYLINE/POINT/TEXT 写成 SVG（y 轴翻转、文本转义、固定 800×600
+  画布），画布对 `#name=dxf` 的根走这条语义路径并按比例缩放；不再是纯组码树。
+- **EMBED 图像资产上画布**（`render_doc_pipe`）：`EMBED` 的 `media-type` 是
+  `image/*` 且有路径时，按图像块加载并绘制（DOCX/PPTX/PDF 提取出的图片资产
+  直接可见）；其余媒体类型仍显示 `【嵌入】name (type)` 文本。
+- **排版 SVG 导出图形**（`doc_layout`）：排版盒的 runs 槽为图形块保存 IR 句柄，
+  `doc_layout_to_svg` 用 `dv_to_svg` 内嵌真实矢量（平移进盒位），不再画灰框。
+- **Markdown 行内样式进 IR**（`markdown_inline`）：解码侧把 `**bold**`、`*italic*`、
+  `` `code` ``、`~~strike~~` 切成带 `DOC_RUN_*` 样式位的 run（代码块/表格块不解析，
+  不成对标记保持纯 TEXT，嵌套标记整体落一个 run）；与既有 `md_run_open/close`
+  编码侧配对，再解码 run 数不变。
+- **HTML 行内样式进 IR**（`html_inline`）：`<b>/<strong>/<i>/<em>/<code>/<u>/<s>/
+  <sub>/<sup>` 解成一层带样式的 run，未知标签原样留在正文，代码块不解析；
+  与 `html_run_open/close` 编码侧配对（再解码 8 个 run 不变）。
+- **LaTeX 行内命令进 IR**（`latex_inline`）：`\textbf{}` / `\emph{}` / `\textit{}` /
+  `\texttt{}` / `\underline{}` 解成一层 run（花括号配对、嵌套花括号按深度收），
+  编码侧写回同一组命令；`latex` 原案的行内判据改为结构断言。
+- **reST 行内标记进 IR**：`r_add_block` 接 `rst_inline` tokenizer（docutils 规约），
+  `literal` / `strong` / `em` 落成带样式的 run，编码侧写回 ``` ``literal`` ``` /
+  `**strong**` / `*em*`；`rst` 原案的行内判据改为四条结构断言。
+- **表格语义投影**（`doc_normalize`）：目标为 TABLE 时，若源 DOC 里有
+  `DOC_BLOCK_TABLE`，按其正文 `c1 | c2` 还原 columns/rows，而不是把每个块压成
+  `type/level/text` 三列；`doc_convert_matrix` 新增 markdown 管道表 → CSV 精确判据。
+- **新增专属案** `yaml_codec` / `toml_codec` / `ods_roundtrip`：覆盖映射、嵌套、
+  序列套映射、标量类型、规范形往返与幂等、CRLF/行内注释归一、退化形状，以及
+  ODS/FODS 的表格模型双向回读；顺带修 `toml_encode` 在文档以节开头时多写的
+  前导空行。
+- **文档对账**：`pdf.bs` 头注与路由账原写「不做图像编码」，实树已有 IMAGE →
+  图像 XObject 写侧（JPEG 原样 / PPM 原始像素）且 `doc_formats_pdf_rich` 钉住
+  三张图写回再读；两处已改正。
+- **长行内存安全**（`markdown` / `latex` / `rst` / `toml` / `xml`）：五个读者原先用
+  512/1024/128 字节固定块 + 无界写入，超长行/键名/元素名是堆溢出写。现全部改成
+  动态 `HubSlice`；新增 `tests/cases/long_lines.bs`（5000 字节行/键/元素名各一判据）。
+  同一形状此前已在 `yaml` 修过（2000 字节长键判据）。
+
+- **新增字幕文档格式 SRT / VTT**（`subtitle_doc`）：`HubSubtitle` 的 cue 摊平成
+  DOC 块（`HH:MM:SS.mmm --> HH:MM:SS.mmm<TAB>台词`，格式名进 META），编码按块写回
+  SRT（序号 + 逗号毫秒）或 VTT（WEBVTT 头 + 点毫秒）；无时间轴的块按 2 秒顺排。
+  `G_DOC_OPS` 加两行 ⇒ **54 支格式**；`doc_hub_matrix`（`srt 2 11` / `vtt 2 11`，
+  `ok=33`）/ `doc_pipe_coverage` / `doc_route_safety`（54/54）同步。
+
 ### 测试与门禁
 
 - 一键门禁 **41 道**：`bash tests/all_gates.sh`（每道自判 `RESULT: PASS/FAIL`，

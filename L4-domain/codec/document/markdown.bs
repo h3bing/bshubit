@@ -6,6 +6,10 @@
 # @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs, codec_registry.bs
 # @ai_keywords: hub, markdown, 编解码, 文档, 块级元素, ir
 # @usage: codec_register(markdown_codec()) 后 codec_decode("markdown", data, n) 返回 HubIrModel 信封
+# @support: 收：标题/段落/代码块/引用/列表 → DOC 块链；行内 **bold** / *italic* /
+#     `code` / ~~strike~~ 解成一层带 DOC_RUN_* 位的 run（代码块/表格不解析，
+#     不成对标记保持纯 TEXT）；产：DOC → Markdown（富块按同一组标记反写）。
+#     未建模：其余行内构造（行内链接、HTML 实体等）；非块级构造按段落文本收。
 # @complexity: medium
 # ================================================================
 
@@ -25,9 +29,10 @@ let M_SRC: Ptr = 0 as Ptr
 let M_POS: I32 = 0
 let M_LEN: I32 = 0
 
-# 读取一行到堆串（不含换行），游标越过 CRLF/LF；返回行长
+# 读取一行到堆串（不含换行），游标越过 CRLF/LF；返回行长。
+# 缓冲按 HubSlice 动态增长：长行不写穿固定块。
 fn m_read_line(out_ptr: Ptr) -> I32:
-    let buf: Ptr = hub_calloc(1024, 1)
+    let out: HubSlice = slice_create(1, 128)
     let w: I32 = 0
     loop:
         when M_POS >= M_LEN:
@@ -35,14 +40,15 @@ fn m_read_line(out_ptr: Ptr) -> I32:
         let c: I32 = hub_ptr_read_u8(hub_ptr_add(M_SRC, M_POS)) as I32
         when c == 10:
             break
-        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        slice_wbyte(out, c)
         w = w + 1
         M_POS = M_POS + 1
     when M_POS < M_LEN && hub_ptr_read_u8(hub_ptr_add(M_SRC, M_POS)) == 13:
         M_POS = M_POS + 1
     when M_POS < M_LEN:
         M_POS = M_POS + 1
-    *(out_ptr as *Ptr) = buf
+    slice_wbyte(out, 0)
+    *(out_ptr as *Ptr) = out.data
     return w
 
 # 块子节点：TEXT 载荷 + tag 低 8 位块种类、位 8-15 标题级别
@@ -57,10 +63,109 @@ fn md_find_ch(text: Ptr, from: I32, to: I32, ch: I32) -> I32:
         i = i + 1
     return 0 - 1
 
+# ----------------------------------------------------------------
+# 行内标记（解码侧）：**bold** / *italic* / `code` / ~~strike~~
+# 只在块文本上做一层、不嵌套：一个标记内的文本整体带该样式位；编码侧
+# md_run_open/close 按同一组标记反写（见本文件后半）。
+# ----------------------------------------------------------------
+let M_IN_STYLE: U16 = 0
+let M_IN_MLEN: I32 = 0
+let M_IN_CLOSE: I32 = 0
+
+# 找 [from,to) 中最先出现的**有成对闭合**的标记；返回起点，-1 = 没有。
+# 命中时写 M_IN_STYLE（样式位）、M_IN_MLEN（标记长度）、M_IN_CLOSE（闭合起点）。
+fn m_inline_next(text: Ptr, from: I32, to: I32) -> I32:
+    let i: I32 = from
+    loop:
+        when i >= to:
+            return 0 - 1
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(text, i)) as I32
+        let style: U16 = 0
+        let ml: I32 = 0
+        when c == 42:
+            when i + 1 < to && hub_ptr_read_u8(hub_ptr_add(text, i + 1)) as I32 == 42:
+                style = DOC_RUN_BOLD
+                ml = 2
+            else:
+                style = DOC_RUN_ITALIC
+                ml = 1
+        else when c == 96:
+            style = DOC_RUN_CODE
+            ml = 1
+        else when c == 126:
+            when i + 1 < to && hub_ptr_read_u8(hub_ptr_add(text, i + 1)) as I32 == 126:
+                style = DOC_RUN_STRIKE
+                ml = 2
+        when style != 0:
+            # 找闭合标记（内容非空）
+            let j: I32 = i + ml
+            let close: I32 = 0 - 1
+            loop:
+                when j + ml > to:
+                    break
+                let eq: I32 = 1
+                let k: I32 = 0
+                loop:
+                    when k >= ml:
+                        break
+                    when hub_ptr_read_u8(hub_ptr_add(text, j + k)) != hub_ptr_read_u8(hub_ptr_add(text, i + k)):
+                        eq = 0
+                        break
+                    k = k + 1
+                when eq == 1 && j > i + ml:
+                    close = j
+                    break
+                j = j + 1
+            when close >= 0:
+                M_IN_STYLE = style
+                M_IN_MLEN = ml
+                M_IN_CLOSE = close
+                return i
+            i = i + ml
+            continue
+        i = i + 1
+    return 0 - 1
+
+# 把 text 的 [from,to) 复制成独立串，交给 arena，挂到 blk；style 非 0 时写 run tag
+fn m_add_run_range(a: Ptr, blk: U64, text: Ptr, from: I32, to: I32, style: U16):
+    when to <= from:
+        return
+    let ln: I32 = to - from
+    let s: Ptr = hub_calloc((ln + 1) as U64, 1)
+    hub_memcpy(s, hub_ptr_add(text, from), ln as U64)
+    let th: U64 = ir_text_take(a, s)
+    when style != 0:
+        ir_set_tag(a, th, style)
+    ir_append_child(a, blk, th)
+
+# 按标记切 run：纯文本段 style=0，标记内段带样式位
+fn m_inline_emit(a: Ptr, blk: U64, text: Ptr, n: I32):
+    let pos: I32 = 0
+    loop:
+        let st: I32 = m_inline_next(text, pos, n)
+        when st < 0:
+            m_add_run_range(a, blk, text, pos, n, 0 as U16)
+            return
+        m_add_run_range(a, blk, text, pos, st, 0 as U16)
+        let cs: I32 = st + M_IN_MLEN
+        let ce: I32 = M_IN_CLOSE
+        m_add_run_range(a, blk, text, cs, ce, M_IN_STYLE)
+        pos = ce + M_IN_MLEN
+
 fn m_add_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    let tag: U16 = (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL)
+    # 代码/表格块不解析行内标记；有可闭合标记才升级成富块（单 TEXT 形状保持原样）
+    when text != 0 as Ptr && (btype as I32) != DOC_BLOCK_CODE && (btype as I32) != DOC_BLOCK_TABLE:
+        let n: I32 = hub_strlen(text)
+        when m_inline_next(text, 0, n) >= 0:
+            let blk: U64 = ir_doc_tagged(a, tag)
+            m_inline_emit(a, blk, text, n)
+            hub_free(text)
+            ir_append_child(a, root, blk)
+            return
     # 文本所有权转给 arena（text=0 的 HR 块不登记）
     let h: U64 = ir_text_take(a, text)
-    ir_set_tag(a, h, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_set_tag(a, h, tag)
     ir_append_child(a, root, h)
 
 # ----------------------------------------------------------------

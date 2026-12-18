@@ -171,7 +171,7 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 | `Makefile` 依赖 | ✅ 修：库源改动现在会触发六个交付件重编 | touch 一只库源 → 6 道编译 / 6.9 秒；无改动 0.06 秒空转 |
 | `bin/` 漂移 | ✅ 重建并复核 | `bshost_only_rebuild` → **ok=7 fail=0** |
 | `run.sh` 组级超时（D-13） | ✅ 本轮部分：单案执行改用 `cross_pg_timeout` + 正常退出收尸 | 合成挂死 rc=124 / 3 秒 / 无残留；`redis_tls` / `sse_tls` / `CROSS_SHARD=0/500 bshost_cross` PASS |
-| 文档对账 | ✅ 41 道门 / 45 支格式 / 305 文件扫描 / 930 只 `.bs` / 151 份文档 | `xref_ledger` / `doc_index_sync` / `debt_ledger` 全 PASS |
+| 文档对账 | ✅ 41 道门 / 54 支格式 / 305 文件扫描 / 930 只 `.bs` / 151 份文档 | `xref_ledger` / `doc_index_sync` / `debt_ledger` 全 PASS |
 | 其余验证面 | ✅ `compiler_robustness` 7/0/1（ASan 8/0/0，`detect_leaks=1` 同）、`spec.sh` 21/21、`inject_restore_gate` 4 工具/83 对 | 各脚本自判 `RESULT: PASS` |
 | 媒体嵌入 IR | ✅ HTML 的 `video`/`audio`/`embed`/`object` ↔ `DOC_BLOCK_EMBED`（引用），媒体本体仍归媒体 IR | 新案 `doc_embed` 10 判线；`bshost` 与 `bscc` 输出逐字节相同 |
 | 模型交互投影 | ✅ DOC 的 JSON 投影 `["$doc", {"t","l","v"}]`（旧版整棵落 `null`） | 新案 `json_doc_ir` 12 判线；两侧逐字节相同 |

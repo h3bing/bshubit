@@ -2,7 +2,7 @@
 
 > 层级：L5（管道层）
 > 职责：为上层提供统一的支柱管道，把「格式 × 协议 × 渲染目标 × 编译阶段」收敛为注册表分派的单一接口
-> 当前载体：三支柱 `doc_pipe.bs`（文档）、`net_pipe.bs`（连接）、`render_pipe.bs`（渲染）+ 工具链两根 `compile_pipe.bs`（编译）、`lsp_pipe.bs`（语言服务）+ 文档出图 `renderdocpipe.bs`（2026-12-01 新增：文档 IR → 无限画布位图 → 图片字节）
+> 当前载体：三支柱 `doc_pipe.bs`（文档）、`net_pipe.bs`（连接）、`render_pipe.bs`（渲染）+ 工具链两根 `compile_pipe.bs`（编译）、`lsp_pipe.bs`（语言服务）+ 文档出图 `renderdocpipe.bs`（2026-12-01 新增：文档 IR → 无限画布位图 → 图片字节；DOC 根走块级排版，mermaid 根走流程图布局，其余任意 IR 根按缩进树展开，2026-12-18）
 
 ---
 
@@ -32,9 +32,9 @@ L4 已经实现了各格式编解码、各网络协议、各文档渲染的具�
 
 ## 二、doc_pipe — 统一文档管道
 
-**四十五种格式**（json/csv/ini/toml/yaml/xml/html/markdown/table_md/svg/latex/rst/mermaid/txt/tsv/ndjson/jsonl/env/properties/commonmark/gfm/mdx/docx/xlsx/pptx/pdf/docjson/xhtml/mhtml/roff/man/rss/atom/rtf/odt/ods/odp/fodt/fods/fodp/epub/asciidoc/org/ics/vcf）的编解码器
+**五十四种格式**（json/jsonc/json5/csv/ini/toml/yaml/xml/html/markdown/table_md/svg/dxf/latex/rst/mermaid/txt/tsv/ndjson/jsonl/env/properties/commonmark/gfm/mdx/docx/xlsx/pptx/pdf/docjson/ipynb/xhtml/mhtml/eml/roff/man/rss/atom/rtf/odt/ods/odp/odg/fodt/fods/fodp/fodg/epub/asciidoc/org/ics/vcf/srt/vtt）的编解码器
 全部原生收发 **HubIrModel 信封**（arena + root 句柄，`header.type = HUB_IR_MODEL`）。
-（★2026-12-14 实测 `grep -c 'DocFormatOps {' L5-pipe/doc_pipe.bs` = **45**，权威名单是该数组本身。历史读数：2026-10-31 实测 `sed -n '/let G_DOC_OPS/,/^\]/p' L5-pipe/doc_pipe.bs | grep -c 'DocFormatOps {'` → **12**；本行此前写「九种」而 `svg`/`latex`/`rst` 三行自 2026-10-07/2026-10-11 起就在表里，属 §118「清单与实现对不上」。★2026-11-10 复测 → **13**：新增 `mermaid` 一行（文本 ⇄ IR，只到规范形文本为止）。★2026-12-01 新增 15 行 → **28**：文本/数据 6 + Markdown 方言 3 + Office/PDF 4 + 网页 2；二进制容器走 ZIP/PDF 文本子集，版面与图像未还原。其后又接入 docjson / man / roff / RSS / Atom / RTF / ODT / ODS / ODP / FODT / FODS / FODP / EPUB / AsciiDoc / Org / iCalendar / vCard ⇒ **45**。）
+（★2026-12-14 实测 `grep -c 'DocFormatOps {' L5-pipe/doc_pipe.bs` = **45**，权威名单是该数组本身。历史读数：2026-10-31 实测 `sed -n '/let G_DOC_OPS/,/^\]/p' L5-pipe/doc_pipe.bs | grep -c 'DocFormatOps {'` → **12**；本行此前写「九种」而 `svg`/`latex`/`rst` 三行自 2026-10-07/2026-10-11 起就在表里，属 §118「清单与实现对不上」。★2026-11-10 复测 → **13**：新增 `mermaid` 一行（文本 ⇄ IR，只到规范形文本为止）。★2026-12-01 新增 15 行 → **28**：文本/数据 6 + Markdown 方言 3 + Office/PDF 4 + 网页 2；二进制容器走 ZIP/PDF 文本子集，版面与图像未还原。其后又接入 docjson / man / roff / RSS / Atom / RTF / ODT / ODS / ODP / FODT / FODS / FODP / EPUB / AsciiDoc / Org / iCalendar / vCard ⇒ **45**。★2026-12-18 接入 `dxf`（ASCII 组码流 ⇄ IR：节/记录/组码对，重复组码按原序保留）、`jsonc`（JSON + 注释 + 尾逗号，编码回严格 JSON）、`eml`（RFC 822 邮件，多 part 复用 MHTML 走法）、`ipynb`（Jupyter notebook，markdown/code 格 ⇄ DOC 块）、`json5`（JSON5 宽松语法，编码回严格 JSON）、`odg`（与 odp 共用 draw:page 模型）、`fodg`（平铺 ODG）与 `srt`/`vtt`（字幕当文档，cue 摊平成 DOC 块）⇒ **54**。）
 
 | 函数 | 作用 |
 |------|------|

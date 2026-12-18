@@ -1,0 +1,822 @@
+# ================================================================
+# @title: DXF（ASCII）编解码器
+# @layer: codec/document
+# @category: codec
+# @description: AutoCAD DXF 的 ASCII 组码流 ⇄ IR：两行一对（组码行 + 值行），
+#   记录在组码 0 处切分（HEADER 节另在组码 9 处切分，变量才有独立记录）；
+#   结构落 MAP/SEQ + 字符串键：
+#     root    MAP { "#name"="dxf", "sections"=SEQ[section],
+#                   "preamble"/"trailer"=SEQ[pair]（只在有悬挂对时出现） }
+#     section MAP { "#name"="section", "name"=TEXT, "items"=SEQ[item] }
+#     item    MAP { "#name"=记录名, "lead"=INT 起始组码, "pairs"=SEQ[pair] }
+#     pair    MAP { "code"=INT, "value"=TEXT }
+#   重复组码（LWPOLYLINE 逐顶点 10/20、字典 3/350、HEADER 同名变量）按原序原样保留，
+#   不并键、不丢对。编码按 IR 插入序逐对写回，统一 LF 行尾，收尾补 0/EOF。
+#
+#   ★配对契约：`encode(decode(x))` 对**规范 ASCII DXF** 逐字节恒等（测试 `dx.rt`）；
+#   `decode(encode(m))` 在规范形上幂等（测试 `dx.idem`）。两侧读写同一组结构键：
+#   root 的 `sections`/`preamble`/`trailer`、section 的 `name`/`items`、item 的
+#   `lead`/`#name`/`pairs`、pair 的 `code`/`value`。
+#
+#   支持范围（ASCII DXF）：
+#   · 任意节（HEADER/CLASSES/TABLES/BLOCKS/ENTITIES/OBJECTS 与未知节名）按原序收下；
+#   · 组码 0..1071；组码行允许前导/尾随空白；CRLF 与 LF 均可；开头 UTF-8 BOM 跳过；
+#   · 值行逐字节保留（不做实体语义解释，不按 $DWGCODEPAGE 转码）；
+#   · 节外悬挂对：首个 SECTION 之前落 preamble（如 999 注释），末节之后落 trailer。
+#
+#   ★暂不支持（明说，不静默吞；要做到时在这里删一条、在实现里补一条）：
+#   · **二进制 DXF**（"AutoCAD Binary DXF" 哨兵）：dxf_decode 直接回空指针；
+#   · **DWG** 及非 DXF 的 CAD 容器：不识别；
+#   · **实体语义层**：LINE/CIRCLE/ARC/LWPOLYLINE 等只作为组码对保留，不解析成
+#     几何图元、不建图层/块引用/句柄关系，也不进 DOC_BLOCK_FIGURE 渲染；
+#   · **字符集**：值按原始字节保存，不按 DXF 代码页转码（非 UTF-8 旧代码页可原样
+#     往返，语义由调用方自行解释）；
+#   · **组码语义校验**：不检查组码与实体类型/节类型的配对是否合法；
+#   · **编码保真**：不回写原文件的 CRLF/BOM/组码前导空白，不保留「无 EOF」原貌
+#     （编码恒以 0/EOF 收尾）；节与节之间的悬挂对会被挪到 trailer；首个 0/EOF
+#     之后的内容视为文件尾垃圾，不保留。
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs,
+#   L2-structure/hub_ir.bs, L4-domain/codec/codec_registry.bs, L5-pipe/doc_pipe.bs
+# @ai_keywords: hub, dxf, cad, autocad, 组码, 编解码, ir
+# @usage: dxf_decode(src, n) -> HubIrModel（畸形输入回空指针）；dxf_encode(model) -> HubSlice
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/document/hub_document.bs"
+import "L4-domain/document/doc_normalize.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、常量
+# ----------------------------------------------------------------
+
+const DXF_BIN_HEAD: Ptr = "AutoCAD Binary DXF"
+const DXF_BIN_LEN = 18
+const DXF_CODE_MAX = 1071      # DXF 组码上界（1071 = 扩展数据最长组码）
+const DXF_SP = 32
+const DXF_TAB = 9
+const DXF_LF = 10
+const DXF_CR = 13
+const DXF_DIGIT0 = 48
+
+# ----------------------------------------------------------------
+# 二、扫描与装配状态（BS 无嵌套函数，游标提到模块级，与 mermaid/rst 同手法）
+# ----------------------------------------------------------------
+
+let DX_SRC: Ptr = 0 as Ptr
+let DX_LEN: I32 = 0
+let DX_POS: I32 = 0
+let DX_LS: I32 = 0            # 当前行起点
+let DX_LL: I32 = 0            # 当前行长度（不含行尾 CR/LF）
+let DX_CODE: I32 = 0          # 最近读到的组码
+let DX_VAL: Ptr = 0 as Ptr    # 最近读到的值（堆串，所有权在读者）
+
+let DX_AR: Ptr = 0 as Ptr
+let DX_ROOT: U64 = 0 as U64
+let DX_SECS: U64 = 0 as U64
+let DX_SEC: U64 = 0 as U64
+let DX_ITEMS: U64 = 0 as U64
+let DX_ITEM: U64 = 0 as U64
+let DX_PAIRS: U64 = 0 as U64
+let DX_HEADER: I32 = 0
+let DX_IN_SEC: I32 = 0
+let DX_SEEN_SEC: I32 = 0
+
+# ----------------------------------------------------------------
+# 三、字节与行
+# ----------------------------------------------------------------
+
+# 源中第 i 字节；越界回 -1
+fn dx_ch(i: I32) -> I32:
+    when i < 0 || i >= DX_LEN:
+        return -1
+    return ptr_read_u8(ptr_add(DX_SRC, i)) as I32
+
+# 数据是否以二进制 DXF 哨兵开头（调用方保证 n >= DXF_BIN_LEN）
+fn dx_is_binary(data: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        let want: I32 = ptr_read_u8(ptr_add(DXF_BIN_HEAD, i)) as I32
+        when want == 0:
+            return true
+        when ptr_read_u8(ptr_add(data, i)) as I32 != want:
+            return false
+        i = i + 1
+    return false
+
+# 读下一行到 DX_LS/DX_LL：1 = 有行，0 = 文末
+fn dx_line() -> I32:
+    when DX_POS >= DX_LEN:
+        return 0
+    let s: I32 = DX_POS
+    let e: I32 = s
+    loop:
+        when e >= DX_LEN:
+            break
+        when dx_ch(e) == DXF_LF:
+            break
+        e = e + 1
+    let le: I32 = e
+    when le > s && dx_ch(le - 1) == DXF_CR:
+        le = le - 1
+    DX_LS = s
+    DX_LL = le - s
+    DX_POS = e + 1
+    return 1
+
+# 当前行拷贝成堆串（调用方或被接管方释放）
+fn dx_line_text() -> Ptr:
+    let s: Ptr = hub_calloc((DX_LL + 1) as U64, 1)
+    when DX_LL > 0:
+        hub_memcpy(s, ptr_add(DX_SRC, DX_LS), DX_LL as U64)
+    return s
+
+# 当前行解析成组码：跳过前导空白，只收十进制数字，尾随只许空白；
+# 空行 / 非数字 / 超上界回 -1
+fn dx_parse_code() -> I32:
+    let i: I32 = DX_LS
+    let e: I32 = DX_LS + DX_LL
+    loop:
+        when i >= e:
+            break
+        let c: I32 = dx_ch(i)
+        when c != DXF_SP && c != DXF_TAB:
+            break
+        i = i + 1
+    let v: I32 = 0
+    let digits: I32 = 0
+    loop:
+        when i >= e:
+            break
+        let c: I32 = dx_ch(i)
+        when c < DXF_DIGIT0 || c > DXF_DIGIT0 + 9:
+            break
+        v = v * 10 + (c - DXF_DIGIT0)
+        digits = digits + 1
+        i = i + 1
+    loop:
+        when i >= e:
+            break
+        let c: I32 = dx_ch(i)
+        when c != DXF_SP && c != DXF_TAB:
+            return -1
+        i = i + 1
+    when digits == 0:
+        return -1
+    when v > DXF_CODE_MAX:
+        return -1
+    return v
+
+# 读一对（组码行 + 值行）：1 = 成功（DX_CODE/DX_VAL），0 = 文末，-1 = 畸形
+fn dx_read_pair() -> I32:
+    when dx_line() == 0:
+        return 0
+    let code: I32 = dx_parse_code()
+    when code < 0:
+        return -1
+    when dx_line() == 0:
+        return -1
+    DX_CODE = code
+    DX_VAL = dx_line_text()
+    return 1
+
+# ----------------------------------------------------------------
+# 四、IR 装配小工（键值一律「建好再挂」，同 m_set / svgc_* 的写法）
+# ----------------------------------------------------------------
+
+fn dx_set(a: Ptr, h: U64, key: Ptr, value: U64):
+    let p: U64 = ir_pair(a, key, value)
+    ir_append_child(a, h, p)
+
+fn dx_set_text(a: Ptr, h: U64, key: Ptr, s: Ptr):
+    dx_set(a, h, key, ir_text(a, s))
+
+fn dx_set_text_take(a: Ptr, h: U64, key: Ptr, s: Ptr):
+    dx_set(a, h, key, ir_text_take(a, s))
+
+fn dx_set_int(a: Ptr, h: U64, key: Ptr, v: I32):
+    dx_set(a, h, key, ir_int(a, v as I64))
+
+# 一对 { code: INT, value: TEXT }；值所有权转给 arena
+fn dx_pair_map(a: Ptr, code: I32, val: Ptr) -> U64:
+    let pm: U64 = ir_map(a)
+    dx_set_int(a, pm, "code", code)
+    dx_set_text_take(a, pm, "value", val)
+    return pm
+
+# 节外悬挂的组码对：按首次出现惰性建 preamble/trailer 序列
+fn dx_loose_seq(key: Ptr) -> U64:
+    let h: U64 = ir_map_find(DX_AR, DX_ROOT, key)
+    when h != 0 as U64:
+        return h
+    let s: U64 = ir_seq(DX_AR)
+    let p: U64 = ir_pair(DX_AR, key, s)
+    ir_append_child(DX_AR, DX_ROOT, p)
+    return s
+
+fn dx_loose_add(key: Ptr, code: I32, val: Ptr):
+    let s: U64 = dx_loose_seq(key)
+    let pm: U64 = dx_pair_map(DX_AR, code, val)
+    ir_append_child(DX_AR, s, pm)
+
+# 开一节：name 所有权转给 arena
+fn dx_sec_new(name: Ptr):
+    let h: U64 = ir_map(DX_AR)
+    dx_set_text(DX_AR, h, "#name", "section")
+    dx_set_text_take(DX_AR, h, "name", name)
+    let its: U64 = ir_seq(DX_AR)
+    let p: U64 = ir_pair(DX_AR, "items", its)
+    ir_append_child(DX_AR, h, p)
+    ir_append_child(DX_AR, DX_SECS, h)
+    DX_SEC = h
+    DX_ITEMS = its
+    DX_ITEM = 0 as U64
+    DX_PAIRS = 0 as U64
+
+# 开一条记录：name 所有权转给 arena
+fn dx_item_new(lead: I32, name: Ptr):
+    let h: U64 = ir_map(DX_AR)
+    dx_set_text_take(DX_AR, h, "#name", name)
+    dx_set_int(DX_AR, h, "lead", lead)
+    let ps: U64 = ir_seq(DX_AR)
+    let p: U64 = ir_pair(DX_AR, "pairs", ps)
+    ir_append_child(DX_AR, h, p)
+    ir_append_child(DX_AR, DX_ITEMS, h)
+    DX_ITEM = h
+    DX_PAIRS = ps
+
+# 追加一对到当前记录；值所有权转给 arena
+fn dx_item_add(code: I32, val: Ptr):
+    let pm: U64 = dx_pair_map(DX_AR, code, val)
+    ir_append_child(DX_AR, DX_PAIRS, pm)
+
+# 一对的分派：节内按 0（HEADER 另加 9）切记录；节外进 preamble/trailer
+fn dx_dispatch(code: I32, val: Ptr):
+    when DX_IN_SEC == 1:
+        when code == 0 || (code == 9 && DX_HEADER == 1):
+            dx_item_new(code, val)
+        else when DX_ITEM == 0 as U64:
+            dx_item_new(code, val)
+        else:
+            dx_item_add(code, val)
+        return
+    when DX_SEEN_SEC == 0:
+        dx_loose_add("preamble", code, val)
+    else:
+        dx_loose_add("trailer", code, val)
+
+# ----------------------------------------------------------------
+# 五、解码：ASCII DXF 文本 → HubIrModel 信封
+# ----------------------------------------------------------------
+
+fn dxf_decode(data: Ptr, n: I32) -> Ptr:
+    when data == 0 as Ptr || n <= 0:
+        return 0 as Ptr
+    when n >= DXF_BIN_LEN && dx_is_binary(data) == true:
+        return 0 as Ptr
+    DX_SRC = data
+    DX_LEN = n
+    DX_POS = 0
+    # UTF-8 BOM 不属于组码内容：跳过（编码不回写 BOM，见头注「暂不支持」）
+    when n >= 3 && dx_ch(0) == 239 && dx_ch(1) == 187 && dx_ch(2) == 191:
+        DX_POS = 3
+    DX_AR = ir_arena_create(64)
+    let a: Ptr = DX_AR
+    DX_ROOT = ir_map(a)
+    ir_set_root(a, DX_ROOT)
+    dx_set_text(a, DX_ROOT, "#name", "dxf")
+    DX_SECS = ir_seq(a)
+    let ps: U64 = ir_pair(a, "sections", DX_SECS)
+    ir_append_child(a, DX_ROOT, ps)
+    DX_SEC = 0 as U64
+    DX_ITEMS = 0 as U64
+    DX_ITEM = 0 as U64
+    DX_PAIRS = 0 as U64
+    DX_HEADER = 0
+    DX_IN_SEC = 0
+    DX_SEEN_SEC = 0
+    DX_VAL = 0 as Ptr
+    let bad: I32 = 0
+    let rc: I32 = 0
+    loop:
+        rc = dx_read_pair()
+        when rc == 0:
+            break
+        when rc < 0:
+            bad = 1
+            break
+        when DX_CODE == 0 && hub_str_eq(DX_VAL, "SECTION"):
+            hub_free(DX_VAL)
+            DX_VAL = 0 as Ptr
+            rc = dx_read_pair()
+            when rc <= 0:
+                bad = 1
+                break
+            let named: I32 = 0
+            let sname: Ptr = 0 as Ptr
+            when DX_CODE == 2:
+                sname = DX_VAL
+                DX_VAL = 0 as Ptr
+                named = 1
+            when sname == 0 as Ptr:
+                sname = hub_calloc(1, 1)
+            DX_HEADER = 0
+            when hub_str_eq(sname, "HEADER"):
+                DX_HEADER = 1
+            dx_sec_new(sname)
+            DX_IN_SEC = 1
+            DX_SEEN_SEC = 1
+            when named == 0:
+                dx_dispatch(DX_CODE, DX_VAL)
+                DX_VAL = 0 as Ptr
+        else when DX_CODE == 0 && hub_str_eq(DX_VAL, "ENDSEC"):
+            hub_free(DX_VAL)
+            DX_VAL = 0 as Ptr
+            DX_IN_SEC = 0
+            DX_SEC = 0 as U64
+            DX_ITEMS = 0 as U64
+            DX_ITEM = 0 as U64
+            DX_PAIRS = 0 as U64
+            DX_HEADER = 0
+        else when DX_CODE == 0 && hub_str_eq(DX_VAL, "EOF"):
+            hub_free(DX_VAL)
+            DX_VAL = 0 as Ptr
+            break
+        else:
+            dx_dispatch(DX_CODE, DX_VAL)
+            DX_VAL = 0 as Ptr
+    when DX_VAL != 0 as Ptr:
+        hub_free(DX_VAL)
+        DX_VAL = 0 as Ptr
+    when bad != 0:
+        ir_arena_free(a)
+        DX_AR = 0 as Ptr
+        return 0 as Ptr
+    return ir_model_create(a)
+
+# ----------------------------------------------------------------
+# 六、编码：IR → ASCII DXF（插入序；LF 行尾；收尾 0/EOF）
+# ----------------------------------------------------------------
+
+fn dx_put(out: HubSlice, s: Ptr):
+    when s == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 0 as U8:
+            break
+        slice_wbyte(out, c as I32)
+        i = i + 1
+
+fn dx_put_line(out: HubSlice, s: Ptr):
+    dx_put(out, s)
+    slice_wbyte(out, DXF_LF)
+
+# 组码按十进制写一行（IR 里存 INT，不存原文，故 " 10" 与 "010" 都归一成 "10"）
+fn dx_put_code(out: HubSlice, v: I32):
+    when v < 0:
+        v = 0
+    let buf: Ptr = hub_calloc(16, 1)
+    let n: I32 = 0
+    when v == 0:
+        ptr_write_u8(buf, DXF_DIGIT0 as U8)
+        n = 1
+    else:
+        let tmp: Ptr = hub_calloc(16, 1)
+        let k: I32 = 0
+        loop:
+            when v <= 0:
+                break
+            ptr_write_u8(ptr_add(tmp, k), (DXF_DIGIT0 + v % 10) as U8)
+            v = v / 10
+            k = k + 1
+        loop:
+            when k <= 0:
+                break
+            k = k - 1
+            ptr_write_u8(ptr_add(buf, n), ptr_read_u8(ptr_add(tmp, k)))
+            n = n + 1
+        hub_free(tmp)
+    dx_put(out, buf)
+    hub_free(buf)
+    slice_wbyte(out, DXF_LF)
+
+fn dx_get_text(a: Ptr, h: U64, key: Ptr) -> Ptr:
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return "" as Ptr
+    return ir_text_of(a, v)
+
+fn dx_get_int(a: Ptr, h: U64, key: Ptr) -> I32:
+    let v: U64 = ir_map_find(a, h, key)
+    when v == 0 as U64:
+        return 0
+    return ir_int_of(a, v) as I32
+
+fn dx_enc_pairs(a: Ptr, seq: U64, out: HubSlice):
+    when seq == 0 as U64:
+        return
+    when ir_kind(a, seq) != IR_KIND_SEQ:
+        return
+    let n: I32 = ir_child_count(a, seq) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pm: U64 = ir_child_at(a, seq, i)
+        when ir_kind(a, pm) == IR_KIND_MAP:
+            dx_put_code(out, dx_get_int(a, pm, "code"))
+            dx_put_line(out, dx_get_text(a, pm, "value"))
+        i = i + 1
+
+fn dx_enc_items(a: Ptr, seq: U64, out: HubSlice):
+    when seq == 0 as U64:
+        return
+    when ir_kind(a, seq) != IR_KIND_SEQ:
+        return
+    let n: I32 = ir_child_count(a, seq) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let im: U64 = ir_child_at(a, seq, i)
+        when ir_kind(a, im) == IR_KIND_MAP:
+            dx_put_code(out, dx_get_int(a, im, "lead"))
+            dx_put_line(out, dx_get_text(a, im, "#name"))
+            dx_enc_pairs(a, ir_map_find(a, im, "pairs"), out)
+        i = i + 1
+
+fn dx_enc_sections(a: Ptr, seq: U64, out: HubSlice):
+    when seq == 0 as U64:
+        return
+    when ir_kind(a, seq) != IR_KIND_SEQ:
+        return
+    let n: I32 = ir_child_count(a, seq) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let sm: U64 = ir_child_at(a, seq, i)
+        when ir_kind(a, sm) == IR_KIND_MAP:
+            dx_put_code(out, 0)
+            dx_put_line(out, "SECTION")
+            dx_put_code(out, 2)
+            dx_put_line(out, dx_get_text(a, sm, "name"))
+            dx_enc_items(a, ir_map_find(a, sm, "items"), out)
+            dx_put_code(out, 0)
+            dx_put_line(out, "ENDSEC")
+        i = i + 1
+
+fn dxf_encode(model: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1, 256)
+    when model == 0 as Ptr:
+        return out
+    when *(model as *U16) != HUB_IR_MODEL:
+        return out
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return out
+    when hub_str_eq(dx_get_text(a, root, "#name"), "dxf") != true:
+        return out
+    dx_enc_pairs(a, ir_map_find(a, root, "preamble"), out)
+    dx_enc_sections(a, ir_map_find(a, root, "sections"), out)
+    dx_enc_pairs(a, ir_map_find(a, root, "trailer"), out)
+    dx_put_code(out, 0)
+    dx_put_line(out, "EOF")
+    return out
+
+# ----------------------------------------------------------------
+# 七、语义投影入口：任意 IR → DXF（TEXT 实体）
+#   这是「文档 → CAD」的最小语义桥：每个文本行落一个 TEXT 实体，图层 0、
+#   字高 10、纵向逐行排开。图形语义（线/圆/弧）不在这一层，见头注暂不支持。
+# ----------------------------------------------------------------
+
+let DX_PROJ_Y: I32 = 0
+
+# 写一对字面量组码（内部复制，调用方仍持有 lit）
+fn dxf_pair_lit(a: Ptr, ps: U64, code: I32, lit: Ptr):
+    let cp: Ptr = 0 as Ptr
+    when lit != 0 as Ptr:
+        cp = hub_text_cat2("" as Ptr, lit)
+    let pm: U64 = dx_pair_map(a, code, cp)
+    ir_append_child(a, ps, pm)
+
+# 一个文本行 → 一个 TEXT 实体（s 所有权转给 arena）
+fn dxf_emit_text(a: Ptr, items: U64, s: Ptr):
+    when s == 0 as Ptr:
+        return
+    let it: U64 = ir_map(a)
+    dx_set_text(a, it, "#name", "TEXT" as Ptr)
+    dx_set_int(a, it, "lead", 0)
+    let ps: U64 = ir_seq(a)
+    dx_set(a, it, "pairs", ps)
+    dxf_pair_lit(a, ps, 8, "0" as Ptr)
+    DX_PROJ_Y = DX_PROJ_Y + 20
+    dxf_pair_lit(a, ps, 10, "10" as Ptr)
+    let yt: Ptr = hub_format("%d" as Ptr, DX_PROJ_Y) as Ptr
+    dxf_pair_lit(a, ps, 20, yt)
+    hub_free(yt)
+    dxf_pair_lit(a, ps, 40, "10" as Ptr)
+    let pm: U64 = dx_pair_map(a, 1, s)
+    ir_append_child(a, ps, pm)
+    ir_append_child(a, items, it)
+    return
+
+fn dxf_proj_walk(a: Ptr, h: U64, items: U64, depth: I32):
+    when depth > 12:
+        return
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_MAP:
+        let n: I32 = ir_child_count(a, h) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let pr: U64 = ir_child_at(a, h, i)
+            when ir_kind(a, pr) == IR_KIND_PAIR:
+                let kh: U64 = ir_child_at(a, pr, 0)
+                let vh: U64 = ir_child_at(a, pr, 1)
+                let key: Ptr = ir_text_of(a, kh)
+                when key == 0 as Ptr:
+                    key = "?" as Ptr
+                let vk: U8 = ir_kind(a, vh)
+                when vk == IR_KIND_MAP || vk == IR_KIND_SEQ || vk == IR_KIND_DOC:
+                    let head: Ptr = hub_text_cat2(key, ":" as Ptr)
+                    dxf_emit_text(a, items, head)
+                    dxf_proj_walk(a, vh, items, depth + 1)
+                else:
+                    let vt: Ptr = dn_scalar_text(a, vh)
+                    let l1: Ptr = hub_text_cat2(key, ": " as Ptr)
+                    let l2: Ptr = hub_text_cat2(l1, vt)
+                    hub_free(l1)
+                    hub_free(vt)
+                    dxf_emit_text(a, items, l2)
+            i = i + 1
+        return
+    when k == IR_KIND_PAIR:
+        dxf_proj_walk(a, ir_child_at(a, h, 0), items, depth)
+        dxf_proj_walk(a, ir_child_at(a, h, 1), items, depth + 1)
+        return
+    when k == IR_KIND_SEQ || k == IR_KIND_DOC:
+        let n2: I32 = ir_child_count(a, h) as I32
+        let j: I32 = 0
+        loop:
+            when j >= n2:
+                break
+            let ch: U64 = ir_child_at(a, h, j)
+            let ck: U8 = ir_kind(a, ch)
+            when ck == IR_KIND_MAP || ck == IR_KIND_SEQ || ck == IR_KIND_DOC:
+                dxf_proj_walk(a, ch, items, depth + 1)
+            else:
+                let ct: Ptr = dn_scalar_text(a, ch)
+                let li: Ptr = hub_text_cat2("- " as Ptr, ct)
+                hub_free(ct)
+                dxf_emit_text(a, items, li)
+            j = j + 1
+        return
+    dxf_emit_text(a, items, dn_scalar_text(a, h))
+    return
+
+# 已经是 DXF 模型回 0（不投影）；否则在同 arena 建一份只含 TEXT 实体的 DXF。
+fn dxf_project_in(model: Ptr) -> U64:
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) == IR_KIND_MAP:
+        let nm: U64 = ir_map_find(a, root, "#name")
+        when nm != 0 as U64 && hub_str_eq(ir_text_of(a, nm), "dxf" as Ptr):
+            return 0 as U64
+    let r: U64 = ir_map(a)
+    dx_set_text(a, r, "#name", "dxf")
+    let secs: U64 = ir_seq(a)
+    dx_set(a, r, "sections", secs)
+    let sec: U64 = ir_map(a)
+    dx_set_text(a, sec, "#name", "section")
+    dx_set_text(a, sec, "name", "ENTITIES")
+    let items: U64 = ir_seq(a)
+    dx_set(a, sec, "items", items)
+    ir_append_child(a, secs, sec)
+    DX_PROJ_Y = 0
+    dxf_proj_walk(a, root, items, 0)
+    return r
+
+# ----------------------------------------------------------------
+# 八、矢量导出：DXF 几何实体 → SVG（画布 800×600，y 轴翻转）
+#   只画 ENTITIES 里的 LINE / CIRCLE / ARC（按圆）/ LWPOLYLINE / POLYLINE /
+#   POINT / TEXT；颜色、图层、线型不解释（统一黑线）。这是「能看见」的最小
+#   渲染，不是 CAD 语义还原（见头注暂不支持）。
+# ----------------------------------------------------------------
+const DXF_SVG_W = 800
+const DXF_SVG_H = 600
+
+fn dxf_raw_put(out: HubSlice, s: Ptr):
+    when s == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 0 as U8:
+            break
+        slice_wbyte(out, c as I32)
+        i = i + 1
+
+fn dxf_num_put(out: HubSlice, v: I32):
+    let t: Ptr = hub_format("%d" as Ptr, v) as Ptr
+    dxf_raw_put(out, t)
+    hub_free(t)
+
+# 坐标文本取整数值（小数部分截断），再翻转 y：DXF 向上，SVG 向下
+fn dxf_yflip(s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return DXF_SVG_H
+    let v: I32 = 0
+    let neg: I32 = 0
+    let i: I32 = 0
+    when ptr_read_u8(ptr_add(s, 0)) as I32 == 45:
+        neg = 1
+        i = 1
+    loop:
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c < 48 || c > 57:
+            break
+        v = v * 10 + (c - 48)
+        i = i + 1
+    when neg == 1:
+        v = 0 - v
+    return DXF_SVG_H - v
+
+# XML 文本转义（& < >）
+fn dxf_xml(out: HubSlice, s: Ptr):
+    when s == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 0 as U8:
+            break
+        when c == 38 as U8:
+            dxf_raw_put(out, "&amp;" as Ptr)
+        else when c == 60 as U8:
+            dxf_raw_put(out, "&lt;" as Ptr)
+        else when c == 62 as U8:
+            dxf_raw_put(out, "&gt;" as Ptr)
+        else:
+            slice_wbyte(out, c as I32)
+        i = i + 1
+
+# 实体里第一个指定组码的值（借用）
+fn dxf_ent_val(a: Ptr, item: U64, code: I32) -> Ptr:
+    let ps: U64 = ir_map_find(a, item, "pairs" as Ptr)
+    when ps == 0 as U64:
+        return 0 as Ptr
+    let n: I32 = ir_child_count(a, ps) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pm: U64 = ir_child_at(a, ps, i)
+        let ch: U64 = ir_map_find(a, pm, "code" as Ptr)
+        when ch != 0 as U64 && ir_int_of(a, ch) as I32 == code:
+            return ir_text_of(a, ir_map_find(a, pm, "value" as Ptr))
+        i = i + 1
+    return 0 as Ptr
+
+fn dxf_put_xy(out: HubSlice, x: Ptr, ys: Ptr):
+    dxf_raw_put(out, x)
+    slice_wbyte(out, 44)
+    dxf_num_put(out, dxf_yflip(ys))
+
+fn dxf_emit_entity(a: Ptr, out: HubSlice, item: U64):
+    let nmh: U64 = ir_map_find(a, item, "#name" as Ptr)
+    when nmh == 0 as U64:
+        return
+    let nm: Ptr = ir_text_of(a, nmh)
+    when hub_str_eq(nm, "LINE" as Ptr):
+        let x1: Ptr = dxf_ent_val(a, item, 10)
+        let y1: Ptr = dxf_ent_val(a, item, 20)
+        let x2: Ptr = dxf_ent_val(a, item, 11)
+        let y2: Ptr = dxf_ent_val(a, item, 21)
+        dxf_raw_put(out, "<line x1='" as Ptr)
+        dxf_raw_put(out, x1)
+        dxf_raw_put(out, "' y1='" as Ptr)
+        dxf_num_put(out, dxf_yflip(y1))
+        dxf_raw_put(out, "' x2='" as Ptr)
+        dxf_raw_put(out, x2)
+        dxf_raw_put(out, "' y2='" as Ptr)
+        dxf_num_put(out, dxf_yflip(y2))
+        dxf_raw_put(out, "' stroke='#000000' stroke-width='1'/>" as Ptr)
+        return
+    when hub_str_eq(nm, "CIRCLE" as Ptr) || hub_str_eq(nm, "ARC" as Ptr):
+        let cx: Ptr = dxf_ent_val(a, item, 10)
+        let cy: Ptr = dxf_ent_val(a, item, 20)
+        let rr: Ptr = dxf_ent_val(a, item, 40)
+        dxf_raw_put(out, "<circle cx='" as Ptr)
+        dxf_raw_put(out, cx)
+        dxf_raw_put(out, "' cy='" as Ptr)
+        dxf_num_put(out, dxf_yflip(cy))
+        dxf_raw_put(out, "' r='" as Ptr)
+        dxf_raw_put(out, rr)
+        dxf_raw_put(out, "' fill='none' stroke='#000000' stroke-width='1'/>" as Ptr)
+        return
+    when hub_str_eq(nm, "LWPOLYLINE" as Ptr) || hub_str_eq(nm, "POLYLINE" as Ptr):
+        let ps: U64 = ir_map_find(a, item, "pairs" as Ptr)
+        when ps == 0 as U64:
+            return
+        dxf_raw_put(out, "<polyline points='" as Ptr)
+        let px: Ptr = 0 as Ptr
+        let n: I32 = ir_child_count(a, ps) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let pm: U64 = ir_child_at(a, ps, i)
+            let ch: U64 = ir_map_find(a, pm, "code" as Ptr)
+            when ch != 0 as U64:
+                let cd: I32 = ir_int_of(a, ch) as I32
+                let vv: Ptr = ir_text_of(a, ir_map_find(a, pm, "value" as Ptr))
+                when cd == 10:
+                    px = vv
+                when cd == 20 && px != 0 as Ptr:
+                    dxf_put_xy(out, px, vv)
+                    slice_wbyte(out, 32)
+                    px = 0 as Ptr
+            i = i + 1
+        dxf_raw_put(out, "' fill='none' stroke='#000000' stroke-width='1'/>" as Ptr)
+        return
+    when hub_str_eq(nm, "POINT" as Ptr):
+        let cx2: Ptr = dxf_ent_val(a, item, 10)
+        let cy2: Ptr = dxf_ent_val(a, item, 20)
+        dxf_raw_put(out, "<circle cx='" as Ptr)
+        dxf_raw_put(out, cx2)
+        dxf_raw_put(out, "' cy='" as Ptr)
+        dxf_num_put(out, dxf_yflip(cy2))
+        dxf_raw_put(out, "' r='2' fill='#000000'/>" as Ptr)
+        return
+    when hub_str_eq(nm, "TEXT" as Ptr) || hub_str_eq(nm, "MTEXT" as Ptr):
+        let tx: Ptr = dxf_ent_val(a, item, 10)
+        let ty: Ptr = dxf_ent_val(a, item, 20)
+        let tv: Ptr = dxf_ent_val(a, item, 1)
+        dxf_raw_put(out, "<text x='" as Ptr)
+        dxf_raw_put(out, tx)
+        dxf_raw_put(out, "' y='" as Ptr)
+        dxf_num_put(out, dxf_yflip(ty))
+        dxf_raw_put(out, "' font-size='12' font-family='monospace' fill='#000000'>" as Ptr)
+        dxf_xml(out, tv)
+        dxf_raw_put(out, "</text>" as Ptr)
+        return
+    return
+
+# 模型 → SVG 文本（堆串）；根不是 DXF 模型回 0
+fn dxf_to_svg(model: Ptr) -> Ptr:
+    when model == 0 as Ptr:
+        return 0 as Ptr
+    when *(model as *U16) != HUB_IR_MODEL:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        return 0 as Ptr
+    let nm: U64 = ir_map_find(a, root, "#name" as Ptr)
+    when nm == 0 as U64 || hub_str_eq(ir_text_of(a, nm), "dxf" as Ptr) == false:
+        return 0 as Ptr
+    let out: HubSlice = slice_create(1, 1024)
+    dxf_raw_put(out, "<svg xmlns='http://www.w3.org/2000/svg' width='800' height='600'>" as Ptr)
+    let secs: U64 = ir_map_find(a, root, "sections" as Ptr)
+    when secs != 0 as U64 && ir_kind(a, secs) == IR_KIND_SEQ:
+        let sn: I32 = ir_child_count(a, secs) as I32
+        let si: I32 = 0
+        loop:
+            when si >= sn:
+                break
+            let sec: U64 = ir_child_at(a, secs, si)
+            when ir_kind(a, sec) == IR_KIND_MAP:
+                let nameh: U64 = ir_map_find(a, sec, "name" as Ptr)
+                let is_ent: I32 = 0
+                when nameh != 0 as U64 && hub_str_eq(ir_text_of(a, nameh), "ENTITIES" as Ptr):
+                    is_ent = 1
+                when is_ent == 1:
+                    let items: U64 = ir_map_find(a, sec, "items" as Ptr)
+                    when items != 0 as U64 && ir_kind(a, items) == IR_KIND_SEQ:
+                        let itn: I32 = ir_child_count(a, items) as I32
+                        let ii: I32 = 0
+                        loop:
+                            when ii >= itn:
+                                break
+                            dxf_emit_entity(a, out, ir_child_at(a, items, ii))
+                            ii = ii + 1
+            si = si + 1
+    dxf_raw_put(out, "</svg>" as Ptr)
+    slice_wbyte(out, 0)
+    return out.data
+
+# ----------------------------------------------------------------
+# 九、挂载入口
+# ----------------------------------------------------------------
+
+fn dxf_codec() -> Codec:
+    return codec_create("dxf", "dxf", "dxf", dxf_decode, dxf_encode)
