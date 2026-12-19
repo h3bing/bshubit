@@ -20,6 +20,7 @@
 # @usage: codec_register(latex_codec()) 后 codec_decode("latex", data, n) 返回 HubIrModel 信封
 # @support: 收：\section 族 → HEADING、itemize/enumerate → LIST、quote → QUOTE、
 #     verbatim → CODE、\title → 文档标题、其余非空行 → PARA；产：规范形 LaTeX。
+#     转义字符 `\& \_ \# \$ \{ \}` 解回真字符、编码再转义（`\%` 不收：注释行透传是既有语义）。
 #     未建模：行内命令只收一层（其余命令留在块文本）、导言区命令按 PARA 透传；
 #     空行/注释/缩进不保留（往返非逐字节，头注已记）。
 # @complexity: medium
@@ -186,26 +187,75 @@ fn l_add_run_range(a: Ptr, blk: U64, text: Ptr, from: I32, to: I32, style: I32):
         ir_set_tag(a, th, style as U16)
     ir_append_child(a, blk, th)
 
-fn l_inline_emit(a: Ptr, blk: U64, text: Ptr, n: I32):
-    let pos: I32 = 0
+# 递归切 run：命令内容里还可以有命令，外层样式按位或进内层。
+# 例：\textbf{a \emph{b} c} → [a , BOLD] [b, BOLD|ITALIC] [ c, BOLD]。
+fn l_inline_emit(a: Ptr, blk: U64, text: Ptr, from: I32, to: I32, base: I32, depth: I32):
+    when depth > 16:
+        l_add_run_range(a, blk, text, from, to, base)
+        return
+    let pos: I32 = from
     loop:
-        let st: I32 = l_inline_next(text, pos, n)
+        let st: I32 = l_inline_next(text, pos, to)
         when st < 0:
-            l_add_run_range(a, blk, text, pos, n, 0)
+            l_add_run_range(a, blk, text, pos, to, base)
             return
-        l_add_run_range(a, blk, text, pos, st, 0)
-        l_add_run_range(a, blk, text, L_IN_BRACE + 1, L_IN_CLOSE, L_IN_STYLE)
-        pos = L_IN_CLOSE + 1
+        l_add_run_range(a, blk, text, pos, st, base)
+        # 递归会覆盖全局标记位置：先存
+        let br: I32 = L_IN_BRACE
+        let cl: I32 = L_IN_CLOSE
+        let sty: I32 = L_IN_STYLE
+        l_inline_emit(a, blk, text, br + 1, cl, base | sty, depth + 1)
+        pos = cl + 1
 
 # 块子节点：TEXT 载荷 + tag 低 8 位块种类、位 8-15 标题级别
+# LaTeX 转义字符 → 真字符（只收 \& \% \_ \# \$ \{ \}；命令不动）
+fn l_unescape(s: Ptr) -> Ptr:
+    let out: HubSlice = slice_create(1, 64)
+    let i: I32 = 0
+    loop:
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c == 0:
+            break
+        when c == 92:
+            let e: I32 = hub_ptr_read_u8(hub_ptr_add(s, i + 1)) as I32
+            when e == 38 || e == 95 || e == 35 || e == 36 || e == 123 || e == 125:
+                slice_wbyte(out, e)
+                i = i + 2
+                continue
+        slice_wbyte(out, c)
+        i = i + 1
+    slice_wbyte(out, 0)
+    return out.data
+
+# 真字符 → LaTeX 转义（编码侧；花括号不在此列，避免破坏命令结构）
+fn l_escape(s: Ptr) -> Ptr:
+    when s == 0 as Ptr:
+        return hub_text_cat2("" as Ptr, "" as Ptr)
+    let out: HubSlice = slice_create(1, 64)
+    let i: I32 = 0
+    loop:
+        let c: I32 = hub_ptr_read_u8(hub_ptr_add(s, i)) as I32
+        when c == 0:
+            break
+        when c == 38 || c == 95 || c == 35 || c == 36:
+            slice_wbyte(out, 92)
+        slice_wbyte(out, c)
+        i = i + 1
+    slice_wbyte(out, 0)
+    return out.data
+
 fn l_add_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    when text != 0 as Ptr && (btype as I32) != DOC_BLOCK_CODE:
+        let un: Ptr = l_unescape(text)
+        hub_free(text)
+        text = un
     let tag: U16 = (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL)
     # 有可闭合的行内命令才升级成富块（verbatim/代码块不解析）
     when text != 0 as Ptr && (btype as I32) != DOC_BLOCK_CODE:
         let n: I32 = hub_strlen(text)
         when l_inline_next(text, 0, n) >= 0:
             let blk: U64 = ir_doc_tagged(a, tag)
-            l_inline_emit(a, blk, text, n)
+            l_inline_emit(a, blk, text, 0, n, 0, 0)
             hub_free(text)
             ir_append_child(a, root, blk)
             return
@@ -641,7 +691,9 @@ fn lt_enc_runs(a: Ptr, h: U64) -> Ptr:
             lt_puts(out, "\\emph{" as Ptr)
         when (style & DOC_RUN_UNDERLINE as I32) != 0:
             lt_puts(out, "\\underline{" as Ptr)
-        lt_puts(out, txt)
+        let txte: Ptr = l_escape(txt)
+        lt_puts(out, txte)
+        hub_free(txte)
         when (style & DOC_RUN_UNDERLINE as I32) != 0:
             lt_puts(out, "}" as Ptr)
         when (style & DOC_RUN_ITALIC as I32) != 0:
@@ -683,6 +735,18 @@ fn latex_encode(hub: Ptr) -> HubSlice:
             else:
                 text = lt_enc_runs(a, h)
                 owned = 1
+        # 特殊字符转义（代码块与图形 SVG 不转义）
+        let skip_esc: I32 = 0
+        when (tg & 255) as I32 == DOC_BLOCK_CODE:
+            skip_esc = 1
+        when ir_kind(a, h) == IR_KIND_DOC && (ir_tag(a, h) & 255) as I32 == DOC_BLOCK_FIGURE:
+            skip_esc = 1
+        when skip_esc == 0:
+            let esct: Ptr = l_escape(text)
+            when owned == 1:
+                hub_free(text)
+            text = esct
+            owned = 1
         when tg == DOC_IR_TAG_TITLE:
             lt_puts(out, "\\title{" as Ptr)
             lt_puts(out, text)
@@ -710,7 +774,9 @@ fn latex_encode(hub: Ptr) -> HubSlice:
                 when (tg2 & 255) as U8 != DOC_BLOCK_LIST:
                     break
                 lt_puts(out, "\\item " as Ptr)
-                lt_puts(out, ir_text_of(a, h2))
+                let li2: Ptr = l_escape(ir_text_of(a, h2))
+                lt_puts(out, li2)
+                hub_free(li2)
                 lt_nl(out)
                 i = i + 1
             when ord0 != 0:

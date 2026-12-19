@@ -7,9 +7,12 @@
 # @ai_keywords: hub, yaml, 编解码, 配置, 缩进, ir
 # @usage: codec_register(yaml_codec()) 后 codec_decode("yaml", data, n) 返回 HubIrModel 信封
 # @support: 收：两空格缩进的层级映射与序列（含 "- key: v" 续行、序列套映射）、
+#     块标量（| 保留换行 / > 折叠空格）、流式集合（[..] / {..} 递归）、
+#     引号标量（一律字符串，含 '' 与常用双引号转义）、
 #     标量类型推断、行内注释剔除；产：两空格缩进 YAML（MAP/SEQ 递归写出）。
-#     未建模：顶层序列（解码根恒为 MAP）、锚点/别名/多文档等未在 @description
-#     承诺的构造；边界由 tests/cases/ 的转换矩阵钉住。
+#     未建模：顶层序列（解码根恒为 MAP）；多文档只收第一份
+#     （--- / ... 已识别）；锚点 &name / 别名 *name 已收（别名克隆子树）。
+#     边界由 tests/cases/ 的转换矩阵钉住。
 # @complexity: high
 # ================================================================
 
@@ -161,6 +164,60 @@ let Y_LINE: Ptr = 0 as Ptr
 let Y_RAW: I32 = 0
 let Y_IND: I32 = 0
 let Y_PEEK_IND: I32 = 0
+# 锚点表：元素 16B {name @0, handle @8}；每次 yaml_decode 重置
+const Y_ANC_MAX = 64
+let Y_ANC: Ptr = 0 as Ptr
+let Y_ANCN: I32 = 0
+
+fn y_anc_reset():
+    Y_ANC = ptr_calloc(Y_ANC_MAX as U64, 16 as U64)
+    Y_ANCN = 0
+
+fn y_anc_free():
+    when Y_ANC == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= Y_ANCN:
+            break
+        hub_free(ptr_read_ptr(ptr_add(Y_ANC, i * 16)))
+        i = i + 1
+    ptr_free(Y_ANC)
+    Y_ANC = 0 as Ptr
+    Y_ANCN = 0
+
+fn y_anc_put(name: Ptr, h: U64):
+    when Y_ANC == 0 as Ptr || Y_ANCN >= Y_ANC_MAX:
+        hub_free(name)
+        return
+    let rec: Ptr = ptr_add(Y_ANC, Y_ANCN * 16)
+    ptr_write_ptr(rec, name)
+    ptr_write_u64(ptr_add(rec, 8), h)
+    Y_ANCN = Y_ANCN + 1
+
+fn y_anc_get(name: Ptr) -> U64:
+    when Y_ANC == 0 as Ptr:
+        return 0 as U64
+    let i: I32 = 0
+    loop:
+        when i >= Y_ANCN:
+            return 0 as U64
+        let rec: Ptr = ptr_add(Y_ANC, i * 16)
+        when hub_str_eq(ptr_read_ptr(rec), name) == true:
+            return ptr_read_u64(ptr_add(rec, 8))
+        i = i + 1
+    return 0 as U64
+
+# [s,e) 复制成堆串
+fn y_word(s: I32, e: I32) -> Ptr:
+    let ln: I32 = e - s
+    when ln < 0:
+        ln = 0
+    let t: Ptr = hub_calloc((ln + 1) as U64, 1)
+    when ln > 0:
+        hub_memcpy(t, hub_ptr_add(Y_LINE, s), ln as U64)
+    return t
+
 
 fn y_lch(pos: I32) -> I32:
     when pos < 0 || pos >= Y_RAW:
@@ -241,6 +298,84 @@ fn y_val_end(start: I32) -> I32:
     return ve
 
 # 标量区间 [start,end) → IR 节点（类型推断同原实现）
+# 流式集合 [..] / {..}：在值区间内递归解析，仍读同一 Y_LINE。
+# 只在顶层分隔符处切（嵌套括号与引号里的逗号/冒号不算）。
+fn y_flow_scan(fr: I32, limit: I32, stop: I32) -> I32:
+    let i: I32 = fr
+    let depth: I32 = 0
+    let q: I32 = 0
+    loop:
+        when i >= limit:
+            return limit
+        let c: I32 = y_lch(i)
+        when q != 0:
+            when c == q:
+                q = 0
+            else when c == 92:
+                i = i + 1
+        else:
+            when c == 34 || c == 39:
+                q = c
+            else when c == 91 || c == 123:
+                depth = depth + 1
+            else when c == 93 || c == 125:
+                depth = depth - 1
+            else when c == stop && depth == 0:
+                return i
+        i = i + 1
+    return limit
+
+fn y_flow_value(a: Ptr, from: I32, to: I32) -> U64:
+    let s: I32 = from
+    loop:
+        when s >= to:
+            break
+        when y_lch(s) != 32:
+            break
+        s = s + 1
+    let e: I32 = to
+    loop:
+        when e <= s:
+            break
+        when y_lch(e - 1) != 32:
+            break
+        e = e - 1
+    when e <= s:
+        return ir_null(a)
+    let c: I32 = y_lch(s)
+    when c == 91:
+        # [ ... ]
+        let seq: U64 = ir_seq(a)
+        let pos: I32 = s + 1
+        loop:
+            when pos >= e - 1:
+                break
+            let ce: I32 = y_flow_scan(pos, e - 1, 44)
+            ir_append_child(a, seq, y_flow_value(a, pos, ce))
+            pos = ce + 1
+        return seq
+    when c == 123:
+        # { k: v, ... }
+        let mp: U64 = ir_map(a)
+        let pos2: I32 = s + 1
+        loop:
+            when pos2 >= e - 1:
+                break
+            let ce2: I32 = y_flow_scan(pos2, e - 1, 44)
+            let co: I32 = y_flow_scan(pos2, ce2, 58)
+            when co >= ce2:
+                ir_append_child(a, mp, ir_pair(a, "?" as Ptr, y_flow_value(a, pos2, ce2)))
+            else:
+                let kh: U64 = y_flow_value(a, pos2, co)
+                let kt: Ptr = ir_text_flatten(a, kh)
+                when hub_strlen(kt) == 0:
+                    hub_free(kt)
+                    kt = hub_text_cat2("" as Ptr, "?" as Ptr)
+                ir_append_child(a, mp, ir_pair_owned(a, kt, y_flow_value(a, co + 1, ce2)))
+            pos2 = ce2 + 1
+        return mp
+    return y_scalar_node(a, s, e)
+
 fn y_scalar_node(a: Ptr, start: I32, end: I32) -> U64:
     let vs: I32 = start
     loop:
@@ -249,18 +384,65 @@ fn y_scalar_node(a: Ptr, start: I32, end: I32) -> U64:
         when y_lch(vs) != 32:
             break
         vs = vs + 1
-    let vlen: I32 = end - vs
+    let fc: I32 = y_lch(vs)
+    when fc == 91 || fc == 123:
+        return y_flow_value(a, vs, end)
+    let ve: I32 = end
+    let q: I32 = 0
+    when ve - vs >= 2:
+        let q0: I32 = y_lch(vs)
+        when (q0 == 34 || q0 == 39) && y_lch(ve - 1) == q0:
+            q = q0
+            vs = vs + 1
+            ve = ve - 1
+    let vlen: I32 = ve - vs
     when vlen <= 0:
         return ir_null(a)
-    let val: Ptr = hub_calloc((vlen + 1) as U64, 1)
-    hub_memcpy(val, hub_ptr_add(Y_LINE, vs), vlen as U64)
-    let vt: U8 = y_scalar_type(val, vlen)
+    let val: Ptr = hub_calloc((vlen * 2 + 1) as U64, 1)
+    let w: I32 = 0
+    let vi: I32 = vs
+    loop:
+        when vi >= ve:
+            break
+        let vc: I32 = y_lch(vi)
+        when q == 34 && vc == 92 && vi + 1 < ve:
+            # 双引号里的常用转义
+            let ec: I32 = y_lch(vi + 1)
+            let oc: I32 = ec
+            when ec == 110:
+                oc = 10
+            else when ec == 116:
+                oc = 9
+            else when ec == 114:
+                oc = 13
+            else when ec == 34:
+                oc = 34
+            else when ec == 92:
+                oc = 92
+            hub_ptr_write_u8(hub_ptr_add(val, w), oc as U8)
+            w = w + 1
+            vi = vi + 2
+            continue
+        when q == 39 && vc == 39 && vi + 1 < ve && y_lch(vi + 1) == 39:
+            # 单引号里的 '' 是字面 '
+            hub_ptr_write_u8(hub_ptr_add(val, w), 39 as U8)
+            w = w + 1
+            vi = vi + 2
+            continue
+        hub_ptr_write_u8(hub_ptr_add(val, w), vc as U8)
+        w = w + 1
+        vi = vi + 1
+    hub_ptr_write_u8(hub_ptr_add(val, w), 0 as U8)
+    when q != 0:
+        # 带引号的一律是字符串（"123" 不是整数）
+        return ir_text_take(a, val)
+    let vt: U8 = y_scalar_type(val, w)
     let vh: U64 = 0 as U64
     when vt == HUB_V_INT:
-        vh = ir_int(a, y_to_int(val, vlen))
+        vh = ir_int(a, y_to_int(val, w))
         hub_free(val)
     when vt == HUB_V_FLOAT:
-        vh = ir_float(a, y_to_float(val, vlen))
+        vh = ir_float(a, y_to_float(val, w))
         hub_free(val)
     when vt == HUB_V_BOOL:
         when hub_ptr_read_u8(val) == 116:
@@ -286,6 +468,56 @@ fn y_child_block(a: Ptr) -> U64:
         return cm
     return ir_null(a)
 
+# 块标量 | / >：吃掉缩进比当前键更深的后续行。
+# 简化口径（写进 @support 之外的行为）：去掉首行缩进后原样拼接；| 用换行、
+# > 用空格；空行被 y_next 跳过，chomping 指示符（|-、>+）不区分。
+fn y_block_scalar(a: Ptr, indent: I32, folded: I32) -> U64:
+    let out: HubSlice = slice_create(1, 128)
+    let base: I32 = 0 - 1
+    loop:
+        let save: I32 = Y_POS
+        when y_next() == 0:
+            break
+        when Y_IND <= indent:
+            Y_POS = save
+            hub_free(Y_LINE)
+            Y_LINE = 0 as Ptr
+            break
+        when base < 0:
+            base = Y_IND
+        let q: I32 = base
+        loop:
+            when q >= Y_RAW:
+                break
+            slice_wbyte(out, y_lch(q))
+            q = q + 1
+        when folded == 1:
+            slice_wbyte(out, 32)
+        else:
+            slice_wbyte(out, 10)
+        hub_free(Y_LINE)
+        Y_LINE = 0 as Ptr
+    when slice_len(out) > 0:
+        out.len = out.len - (1 as U32)
+    slice_wbyte(out, 0)
+    return ir_text_take(a, out.data)
+
+# 普通值：块标量 / 空值子块 / 标量
+fn y_value_at(a: Ptr, indent: I32, vs: I32, ve: I32) -> U64:
+    let vv: I32 = vs
+    loop:
+        when vv >= ve || y_lch(vv) != 32:
+            break
+        vv = vv + 1
+    when ve - vv == 1 && (y_lch(vv) == 124 || y_lch(vv) == 62):
+        let folded: I32 = 0
+        when y_lch(vv) == 62:
+            folded = 1
+        return y_block_scalar(a, indent, folded)
+    when ve <= vs:
+        return y_child_block(a)
+    return y_scalar_node(a, vs, ve)
+
 fn y_parse_map(a: Ptr, parent: U64, indent: I32):
     loop:
         let save: I32 = Y_POS
@@ -297,6 +529,22 @@ fn y_parse_map(a: Ptr, parent: U64, indent: I32):
             Y_LINE = 0 as Ptr
             return
         when Y_IND == indent && y_is_dash(Y_IND) == 1:
+            Y_POS = save
+            hub_free(Y_LINE)
+            Y_LINE = 0 as Ptr
+            return
+        # 文档标记：开头/空文档的 --- 跳过；第二份文档起只收第一份（回退）
+        when Y_IND == 0 && Y_RAW == 3 && y_lch(0) == 45 && y_lch(1) == 45 && y_lch(2) == 45:
+            when ir_child_count(a, parent) == 0:
+                hub_free(Y_LINE)
+                Y_LINE = 0 as Ptr
+                continue
+            Y_POS = save
+            hub_free(Y_LINE)
+            Y_LINE = 0 as Ptr
+            return
+        # ... 文档结束标记
+        when Y_IND == 0 && Y_RAW == 3 && y_lch(0) == 46 && y_lch(1) == 46 && y_lch(2) == 46:
             Y_POS = save
             hub_free(Y_LINE)
             Y_LINE = 0 as Ptr
@@ -316,11 +564,48 @@ fn y_parse_map(a: Ptr, parent: U64, indent: I32):
         let kb: Ptr = kbs.data
         let vs: I32 = Y_IND + kw + 1
         let ve: I32 = y_val_end(vs)
+        let vv: I32 = vs
+        loop:
+            when vv >= ve || y_lch(vv) != 32:
+                break
+            vv = vv + 1
         let vh: U64 = 0 as U64
-        when ve <= vs:
-            vh = y_child_block(a)
+        let anc: Ptr = 0 as Ptr
+        when vv < ve && y_lch(vv) == 38:
+            # &锚点：可跟同行值，也可跟下一段子块
+            let ne: I32 = vv + 1
+            loop:
+                when ne >= ve || y_lch(ne) == 32:
+                    break
+                ne = ne + 1
+            anc = y_word(vv + 1, ne)
+            let rest: I32 = ne
+            loop:
+                when rest >= ve || y_lch(rest) != 32:
+                    break
+                rest = rest + 1
+            when rest < ve:
+                vh = y_value_at(a, indent, rest, ve)
+            else:
+                vh = y_child_block(a)
+        else when vv < ve && y_lch(vv) == 42:
+            # *别名：克隆一份子树（IR 是树，不许同一节点两个父）
+            let ne2: I32 = vv + 1
+            loop:
+                when ne2 >= ve || y_lch(ne2) == 32:
+                    break
+                ne2 = ne2 + 1
+            let nm: Ptr = y_word(vv + 1, ne2)
+            let ah: U64 = y_anc_get(nm)
+            hub_free(nm)
+            when ah != 0 as U64:
+                vh = ir_clone_subtree(a, a, ah)
+            else:
+                vh = ir_null(a)
         else:
-            vh = y_scalar_node(a, vs, ve)
+            vh = y_value_at(a, indent, vs, ve)
+        when anc != 0 as Ptr:
+            y_anc_put(anc, vh)
         ir_append_child(a, parent, ir_pair_owned(a, kb, vh))
     return
 
@@ -387,7 +672,9 @@ fn yaml_decode(data: Ptr, n: I32) -> Ptr:
     let a: Ptr = ir_arena_create(64)
     let root: U64 = ir_map(a)
     ir_set_root(a, root)
+    y_anc_reset()
     y_parse_map(a, root, 0)
+    y_anc_free()
     return ir_model_create(a)
 
 # ----------------------------------------------------------------

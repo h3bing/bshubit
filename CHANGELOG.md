@@ -330,13 +330,17 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
   mimetype 换成 `application/vnd.oasis.opendocument.graphics`；`G_DOC_OPS` 加一行
   ⇒ **51 支格式**。`doc_hub_matrix`（`odg 2 9`）/ `doc_pipe_coverage` /
   `doc_route_safety`（51/51）同步。
+- **新增 XML plist**（`plist_codec`）：`plist` 行复用 xml 编解码（外部 DTD 的
+  DOCTYPE 已可跳过），元素树原样进 IR；二进制 plist（`bplist00`）如实拒。
+  `G_DOC_OPS` 加一行 ⇒ **55 支格式**；`doc_hub_matrix`（`plist 2 2`）/
+  `doc_pipe_coverage` / `doc_route_safety`（55/55）同步。
 - **新增平铺 ODG（FODG）**（`odf_formats`）：单文件 XML 形态，与 fodp 同族，
   内容走 ODG。`G_DOC_OPS` 加一行 ⇒ **52 支格式**；`doc_hub_matrix`
   （`fodg 2 9`）/ `doc_pipe_coverage` / `doc_route_safety`（52/52）同步。
 - **XLSX 图形写侧**（`doc_formats_xlsx_multi`）：`drawings` SEQ 经 `of_xdr_drawings`
   写成 `xdr:sp` + `custGeom` 的 drawing 部件，同时生成工作表关系与内容类型；
   实测解码 1 个图形 → 编码 → 再解码仍是 1。`--no-arena` 档另抓出一处条目名/内容
-  提前释放（zip 只借用指针），已改为活到 `ox_pack` 之后。
+  提前释放（zip 会借用条目名；内容当场复制），已改为活到 `ox_pack` 之后。
 - **新增 JSONC 入口**（`jsonc_codec`）：`jsonc_decode` 剥 `//`、`/* */` 注释与尾逗号
   后交严格 JSON 解析器（按引号/转义状态走，字符串内的注释样式原样保留），
   `G_DOC_OPS` 加 `jsonc` 一行（编码仍是严格 JSON）⇒ **47 支格式**；
@@ -416,6 +420,8 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 - **LaTeX 行内命令进 IR**（`latex_inline`）：`\textbf{}` / `\emph{}` / `\textit{}` /
   `\texttt{}` / `\underline{}` 解成一层 run（花括号配对、嵌套花括号按深度收），
   编码侧写回同一组命令；`latex` 原案的行内判据改为结构断言。
+- **LaTeX 转义字符**：`\& \_ \# \$ \{ \}` 解码还原、编码再转义（`\%` 故意不收，
+  注释行作为内容透传是既有语义）；`latex_inline` 增两格。
 - **reST 行内标记进 IR**：`r_add_block` 接 `rst_inline` tokenizer（docutils 规约），
   `literal` / `strong` / `em` 落成带样式的 run，编码侧写回 ``` ``literal`` ``` /
   `**strong**` / `*em*`；`rst` 原案的行内判据改为四条结构断言。
@@ -439,6 +445,75 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
   SRT（序号 + 逗号毫秒）或 VTT（WEBVTT 头 + 点毫秒）；无时间轴的块按 2 秒顺排。
   `G_DOC_OPS` 加两行 ⇒ **54 支格式**；`doc_hub_matrix`（`srt 2 11` / `vtt 2 11`，
   `ok=33`）/ `doc_pipe_coverage` / `doc_route_safety`（54/54）同步。
+
+- **真实文件语料工具**（`tests/tools/doc_real_files.sh` + `tests/probe/doc_file_probe.bs`）：
+  按扩展名扫描系统目录（或任意给定根），生成「格式<TAB>路径」清单并逐份调用
+  `doc_pipe` 解码器；不是门禁（语料随机器而变），但把「真实文件解不解得动」变成
+  可重跑的一步。本机默认根实测 **ok=32 fail=1**，唯一失败是带 DOCTYPE 的 XML。
+- **树视图类型着色**（`render_doc_pipe`）：通用 IR 树排版按节点类型上色（字符串
+  绿、数字蓝、布尔紫、空值灰，容器保持前景色）；`rdp.color.typed` 解码 PNG 数绿色
+  像素，钉住「颜色真的进了光栅化」。
+- **YAML 锚点/别名**：`&name` 登记子树、`*name` 克隆引用（IR 是树，不允许同一
+  节点两个父）；`yaml_codec` 增映射与标量两格。
+- **YAML 文档标记**：`---` / `...` 已识别；首个 `---` 跳过，第二份文档起只收
+  第一份（此前 `---` 会被当成键，把整篇吞进它的子块）。
+- **YAML 流式集合**（`yaml_codec`）：`[1, 2]` 解成 SEQ、`{x: 3, y: z}` 解成 MAP，
+  嵌套括号与引号内的逗号/冒号不误切；`on: [push, pull_request]` 这类真实写法
+  不再是一整段文本。
+- **YAML 引号标量**（`yaml_codec`）：`"…"` / `'…'` 去引号并按字符串落 IR（`"123"`
+  不再被猜成整数），双引号还原 `\n \t \r \" \\`，单引号 `''` 还原为 `'`。
+- **JSONC / JSON5 尾逗号前瞻跳过注释**：`, // 注\n}` 这种尾逗号此前被保留，严格解析
+  器当场拒；两个预处理器现在都跳过空白与注释再判。
+- **JSON5 更宽的无引号键与数字**：UTF-8 多字节键（中文）与 `.5` 前导小数点已收。
+  这些是 LongCat 生成的样本跑出来的真实缺口。
+- **YAML 块标量**（`yaml_codec`）：`key: |` / `key: >` 收后续更深缩进的行，
+  `|` 保留换行、`>` 折叠成空格；chomping 指示符与块内空行按简化口径处理。
+  真实 workflow YAML 不再把块内容误读成键。
+- **JSON 根放宽**（`json`）：按 RFC 8259 接受任意根值（对象/数组/字符串/数字/
+  布尔/null），`["$doc",…]` 仍提升成 DOC；真实系统里 5 份数组根 JSON 由拒转收。
+- **XML 预定义 `xml` 前缀**：`xml:lang` 等属性此前被当未声明前缀而整份拒收；现按规范
+  隐式绑定 `http://www.w3.org/XML/1998/namespace`。系统 300 份真实 XML 从 23/300
+  到 **300/300** 全解（`xml_ns` 增 `ns.xmlpre`）。
+- **XML DOCTYPE 两档**（`xml_ns`）：没有内部子集的 DOCTYPE（外部 DTD）跳过并继续解析，
+  带 `[ … ]` 内部子集的仍整份明拒（可能定义/递归展开实体）。真实语料里 xkb、D-Bus
+  introspection 等 XML 因此可读；`/usr /etc /opt /var/lib` 复跑 **ok=49 fail=0**。
+- **reST 嵌套样式**：带样式的段再交给 tokenizer 递归，外层样式按位或进内层
+  （`**a *b* c**` → BOLD / BOLD|ITALIC / BOLD）；`rst` 增 `rst.nest` 判据。
+- **LaTeX 嵌套样式**（`latex_inline`）：命令内容递归解析、外层样式按位或进内层
+  （`\textbf{a \emph{b} c}` 得三个 run，中间是 `BOLD|ITALIC`）。
+- **HTML 行内样式栈**（`html_inline`）：开/闭标签不再用 XOR 翻位，而是压栈/清栈再
+  重算掩码 —— `<b>x<b>y</b>z</b>w` 里 z 保持粗体、w 回到普通（XOR 版恰好相反）。
+- **HTML 实体还原**（`html_inline`）：解码时五个预定义实体与数值引用经
+  `ox_unescape` 还原（代码块除外），编码侧照旧转义；`hi.entity` 判据钉住
+  `&amp;` → `&` 的往返。
+- **Markdown 嵌套行内样式**（`markdown_inline`）：run 切分改为按区间递归，外层样式
+  按位或进内层 —— `**a *b* c**` 得三个 run（中间 `BOLD|ITALIC`），`***x***` 解成
+  一个组合 run。同轮修掉递归覆盖全局标记长度导致的尾字符残留。
+- **配对矩阵扩成四种子**（`doc_hub_matrix`）：除 DOC 块树外再试通用 MAP、表格、
+  记录序列，`ok=49 empty=5 bad=0`（此前 `ok=29 empty=21`）—— 只剩 5 支专属
+  schema 格式没有原生种子，配对结论不再只依赖 DOC 一条路。
+- **run 颜色**（`hub_document` + `renderdocpipe`）：样式 tag 的高位 8-11 位存 4 位
+  调色板档（0 = 文档前景色），新增 `doc_run_style/color/tag` 三个访问函数统一位段；
+  渲染器按档取 RGB。`render_doc_pipe` 用 docjson 的 `s=257`（粗体+红色）数红色像素。
+- **跨 arena 克隆的文本所有权**（`hub_ir`）：`ir_clone_subtree` 复制的文本此前只
+  写进节点、不登记目标 arena 的文本池，arena 释放时无人归还。新增
+  `ir_take_ownership`（`ir_text_take` 也改为复用它），克隆现在登记所有权；
+  `ir_gaps` 断言目标池计数 > 0，普通与 `--no-arena` 双档通过。
+- **全格式渲染矩阵**（`render_doc_matrix`）：四种种子（DOC / 通用 MAP / 表格 /
+  记录序列）逐支 encode→decode→`renderdoc_pipe_export`，**49 支出图、0 失败**，
+  只剩 5 支专属 schema 目标没有原生种子；守恒行 `ok + empty = 注册格式数`。
+- **ODS 写侧形状校验**（`odf_formats`）：非表格 MAP 不再产出「空电子表格」
+  （与 `xlsx_encode` 同口径回空切片）—— 渲染矩阵用它抓出：空表能解码却没有一行。
+- **元素树 facet**（`doc_normalize`）：TREE→PROSE 时 `#text` 直接成段、`#name`
+  不再作为正文键（XML/SVG 树转文稿更可读）；`doc_convert_matrix` 新增
+  xml→markdown 判据（含「不得出现 #name」）。
+- **元数据 facet 补齐**（`meta_facet`）：TREE→PROSE 时已知元数据键（title/author/
+  subject/keywords/creator/producer/date/description/language）落 `META` 块，不再
+  混进正文段落；Markdown 编码把 META 写成 `**key**: value`（不再丢弃）⇒ 元数据在
+  文稿目标上不消失。`doc_hub_matrix` 的 markdown/commonmark/gfm/mdx 各 +1 块。
+- **元数据 facet（半个方向）**（`doc_normalize`）：DOC→TREE 投影时 `META` 块除
+  `blockN.*` 外另出结构化 `meta.<key>` 字段；`doc_convert_matrix` 新增
+  docjson→yaml 判据。TREE→PROSE 方向未做（markdown 编码不承载 META）。
 
 ### 测试与门禁
 

@@ -8,11 +8,11 @@
 
 | 项 | 读数 | 复算 |
 |---|---|---|
-| 文档格式注册数 | **54 行** | `grep -c 'DocFormatOps {' L5-pipe/doc_pipe.bs` |
+| 文档格式注册数 | **55 行** | `grep -c 'DocFormatOps {' L5-pipe/doc_pipe.bs` |
 | 文档 codec 文件 | **32 支** | `ls L4-domain/codec/document/*.bs \| wc -l` |
-| DOC 种子可编码 → 可解码回读 | **33 支** | `doc_hub_matrix` 金标：`ok=33 empty=21 bad=0` |
-| DOC 种子不能编码 | **21 支** | 同上 `empty=21` |
-| 跨族转换 | **54/54 可达**（语义投影，2026-12-18） | `doc_route_safety`：json 源与 markdown 源各 `ok=54 exp=0 other=0`；五支专属壳 svg/dxf/mermaid/ics/vcf 已落地 |
+| 四种子可配对（DOC/MAP/表格/序列） | **50 支** | `doc_hub_matrix` 金标：`ok=50 empty=5 bad=0`（DOC 单种子时为 33） |
+| 四种子都编不出 | **5 支** | svg/dxf/mermaid/ics/vcf（专属 schema，经 doc_pipe 投影仍可达） |
+| 跨族转换 | **55/55 可达**（语义投影，2026-12-18） | `doc_route_safety`：json 源与 markdown 源各 `ok=55 exp=0 other=0`；五支专属壳 svg/dxf/mermaid/ics/vcf 已落地 |
 | 任意根 kind 出图 | **已通** | `render_doc_pipe`：MAP / SEQ / TEXT / DXF / DOC 五种根 |
 
 ### 真实文件审查（2026-12-18）
@@ -23,7 +23,17 @@
   - `/usr/share/X11/xkb/rules/evdev.xml` 带 `<!DOCTYPE … SYSTEM "xkb.dtd">` ⇒ XML 支按设计整份明拒；
   - `tests/data/pdf/rich_locked.pdf` 需要口令 ⇒ PDF 支无口令回 0。
 - 覆盖到的格式：markdown、rst、toml、yaml、ini、xml、json、csv、txt、pdf、docx、xlsx、pptx、odt、odp、html、svg（多数各 3 份）。
-- ★**一处真缺口**：三份 `/usr/share/doc/kbd/font-formats/*.html` 都解出 **0 个块**。它们是 1990 年代的 HTML 3.2 页面，标签是**大写**（`<HTML>`、`<P>`、`<H1>`），而 HTML 解码器按字节比较小写标签 ⇒ 一个块都匹配不上。HTML 标签大小写不敏感是规范行为，本支目前只认小写。其余真实 HTML 未测到。
+- ★**一处真缺口（已修，2026-12-18）**：三份 `/usr/share/doc/kbd/font-formats/*.html` 原先都解出 **0 个块** —— 它们是 1990 年代的 HTML 3.2 页面，标签是**大写**（`<HTML>`、`<P>`、`<H1>`），而解码器按字节比较小写标签。现在标签匹配走小写镜像、正文保留原大小写，三份分别解出 **2 / 3 / 11** 块（`html_inline` 另有 `hi.upper` 判据）。
+- 2026-12-18 用入库工具 `tests/tools/doc_real_files.sh` 在 `/usr /etc /opt /var/lib` 上复跑（`DOC_PROBE_N=4`）：**ok=48 fail=1**，唯一失败是另一份带 `<!DOCTYPE … SYSTEM …>` 的 XML（`jeepney/tests/secrets_introspect.xml`），仍属已记名边界；没有新的真实文件缺陷。
+- JSON 根放宽为任意值（RFC 8259）后，`/usr/share` 下 5 份**数组根**的真实 JSON（cmake 的 MSBuild FlagTables）由拒转收；
+- XML 的 DOCTYPE 策略 2026-12-18 收紧为两档后，`/usr /etc /opt /var/lib` 复跑 **ok=49 fail=0**（此前两份带外部 DTD 的 XML 均被整份拒收）。
+- 再扩到 `/root /snap /var /opt`（`DOC_PROBE_N=4`）：**ok=91 fail=3**，三条失败分别是 `.temp` 里自产的序号错 SRT、带 STYLE 块的 VTT（VTT 支已记名明拒 STYLE）、以及带口令的 PDF —— 没有新的外部文件缺陷。
+- 密度提到 `DOC_PROBE_N=12`：`/usr /etc /opt /var/lib` **ok=119 fail=0**；`/root /snap /var /opt` **ok=214 fail=11**，11 条全是自产字幕边界件（双 BOM、序号错、VTT 的 STYLE/META/REGION/XTIMESTAMP）与两份带口令 PDF，无外部文件的新缺陷。
+- 300 份系统 `.json` 逐份过严格 `json`：**270 解出、30 拒**。抽查被拒的都是 JSONC（tsconfig 一族，带尾逗号/注释）—— 同一个文件换 `jsonc` 行**立即解出**（实测 `has-symbols/tsconfig.json`，143 字节、3 个顶层键）。这是格式分派的预期行为，不是 json 的缺陷。
+- 79 份系统 YAML 全数解出（无空文档）。
+- 300 份系统 XML：初测 **23 ok / 277 fail**，根因是 `xml:lang` 的 `xml` 前缀被当未声明；补上规范预定义绑定后 **300/300 全解**（`xml_ns` 增 `ns.xmlpre` 判据）。
+- 网络不稳定时的替代：让模型自己按各格式规范手写样本（36 份：md/rst/adoc/org/tex/json/jsonc/json5/yaml/toml/xml/plist/csv/tsv/ini/env/properties/srt/vtt/mmd/dxf/svg/html/xhtml/txt/ndjson/jsonl/table_md/docjson/man/ipynb/mhtml/eml 等），36/36 全解。它不是独立实现，但也不是本仓编码器的产物。
+- LongCat 端点可用时（`api.longcat.chat/openai/v1`，模型 `LongCat-2.6-Flash-Preview`）另让它独立生成 30 份样本：初测 28/30，两处失败都是真缺口（尾逗号后跟注释；JSON5 的 Unicode 无引号键与 `.5`），修后 **30/30**。
 - 结论：解出的都是真实外部文件（含 112 KB 的系统 XML、57 KB 的 JSON、140 KB 的 PDF），没有出现「夹具友好、真实文件就崩」的形状；已知拒档与文档一致。下一步修 HTML 标签大小写不敏感，再扩样本。
 
 `doc_hub_matrix` 的种子是 11 块的 DOC 树；各格式回读后的块数（保真度读数）：
@@ -33,7 +43,7 @@ pptx/odt/odp/fodt/fodp/epub 9 · commonmark/gfm 8 · rst/pdf 7 · html/xhtml/mht
 
 ## 二、根形状：统一 IR 目前不是一个形状
 
-54 支格式实际落在三种根（内部还有各自的 schema）：
+55 支格式实际落在三种根（内部还有各自的 schema）：
 
 | 族 | 根 | 格式 |
 |---|---|---|
@@ -62,9 +72,9 @@ table_md→csv、dxf→markdown、markdown→ndjson（`doc_convert_matrix` 钉�
 
 仍缺：
 - **A1 语义保真**：投影保形状优先（如 markdown→yaml 是扁平的
-  `blockN.type/level/text` 键值）。**表格抽取已做**（2026-12-18）：DOC 里有
-  `DOC_BLOCK_TABLE` 时，投影到 TABLE 会还原真实列/行，而不是三列块表；
-  元数据映射仍未做。
+  `blockN.type/level/text` 键值）。**表格抽取与元数据映射已做**（2026-12-18）：DOC 里的
+  `DOC_BLOCK_TABLE` 投影到 TABLE 时还原真实列/行；已知元数据键在 TREE→PROSE 落 META，
+  markdown 编码把它们写成可见的粗体键值段。图形 facet 仍未做。
 - **A2/A3 已通（2026-12-18）**：48 支目标从 JSON 与 Markdown 两个源全部可达；
   `svg`/`dxf`/`mermaid`/`ics`/`vcf` 由各自 codec 的 `project_in` 建专属根。
 - **A4 表族互转已通**（table_md→csv 实测；csv/xlsx/ods/fods 经 TABLE 投影）。
@@ -97,7 +107,9 @@ table_md→csv、dxf→markdown、markdown→ndjson（`doc_convert_matrix` 钉�
 ## 四、渲染：能出像素，但语义还不全
 
 `renderdocpipe` 2026-12-18 新增通用树排版：DOC 根走块级布局，mermaid 走流程图，
-其余根按缩进树展开 ⇒ **任何格式的模型都能出图**。但：
+其余根按缩进树展开 ⇒ **任何格式的模型都能出图**。`render_doc_matrix` 进一步对**四种种子**（DOC / 通用 MAP / 表格 / 记录序列）
+逐格式 encode→decode→出图：**49 支出图、0 失败**；只剩 5 支专属 schema 目标
+（svg/dxf/mermaid/ics/vcf）没有原生种子，由根 kind 的通用性判据覆盖。但：
 
 ### 缺口 C（渲染，P1）
 
@@ -171,3 +183,39 @@ rst/svg/dxf/mermaid/docjson/ipynb/json5/roff/man/env/properties/ndjson/jsonl/eml
   「支持范围 / ★暂不支持」块。
 
 不在本文件声明的：上述缺口**都还没修**；已修的只有第七节。
+
+## 八、TODO（逐项改进；完成一项把 `[ ]` 改 `[x]` 并记读数）
+
+### P0 语义与真实文件
+
+- [x] HTML 标签大小写不敏感（2026-12-18 已修：匹配用小写镜像、正文保留原大小写；系统三份大写页面 0 → 2/3/11 块）
+- [~] facet 级语义核心：元数据 / 表格 / 图形按字段映射。**元数据与表格已通**（2026-12-18）：DOC→TREE 时 META 块另投影成 `meta.<key>`，TREE→PROSE 时已知元数据键落 META 且 markdown 不再丢弃它；表格块 ↔ columns/rows 双向；元素树里 `#text` 直接成段、`#name` 不进正文。**图形 facet 未做**
+- [x] 嵌套 run 样式（2026-12-18）：markdown 组合位、HTML 样式栈、LaTeX 递归、reST 递归，四支文本格式都能把外层样式并进内层（如 `BOLD|ITALIC`）。独立 run 树仍未做，但语义已可达
+- [~] 真实文件语料门禁：扫描器、探针与下载清单都已入库（`tests/tools/doc_real_files.sh`、`tests/tools/fetch_doc_samples.sh`、`tests/tools/doc_samples.tsv`、`tests/probe/doc_file_probe.bs`）；门禁化未做（外部 URL 可达性不该决定 CI 红绿）
+
+### P1 IR 与渲染
+
+- [x] `ir_validate`（2026-12-18 复核：`hub_ir.bs` 已有，`ir_gaps` 已钉「好树 0 错 / 坏树报错」；各格式根的专属 schema 仍未建）
+- [x] 跨 arena 复制（2026-12-18：`hub_ir.bs` 已有 `ir_clone_subtree`；ipynb 的 markdown 格复制改用它，保留 tag / 富 run / 嵌套结构）
+- [ ] MAP 键索引（A8）
+- [x] 截断可观测（2026-12-18：超过 max_height 时画布底部画红线；`measure` 仍回真实总高）；**分页**仍未做
+- [~] JSON / XML 的语义渲染：类型着色已做（2026-12-18：字符串绿/数字蓝/布尔紫/空值灰，`rdp.color.typed` 钉住）；折叠与交互式结构视图未做
+- [x] 上下标渲染（2026-12-18：sub/sup 只做基线位移 ±4px，像素签名判据钉住）
+- [x] run 颜色（2026-12-18：tag 的 8-11 位存 4 位调色板档，`hub_document` 的 `doc_run_style/color/tag` 统一位段；渲染器按档取 RGB，`rdp.run.color` 用 docjson 的 `s=257` 钉住）
+- [~] HTML / LaTeX 行内链接与实体：HTML 实体已还原（2026-12-18，复用 `ox_unescape`）；LaTeX 的 `\& \_ \# \$ \{ \}` 已双向转义（`\%` 不收：注释行作为内容透传是既有语义）；行内链接未做
+
+### P2 格式覆盖
+
+- [ ] WEBP / HEIC 图像
+- [ ] 旧 Office：.doc / .xls / .ppt
+- [ ] 电子书：MOBI / AZW3 / DJVU / CHM
+- [ ] MSG 与邮件附件
+- [ ] OCR（扫描件）
+- [ ] 媒体容器（mp4 / mkv / mp3 / flac）
+- [ ] 流式 / 分块解析
+
+### P3 编译器与工具链
+
+- [ ] §432：C 保留字作变量名时声明/引用不一致
+- [ ] 函数指针返回 view 的 codegen 限制
+- [ ] view 参数写回与返回值赋值的交互（缓冲复用）

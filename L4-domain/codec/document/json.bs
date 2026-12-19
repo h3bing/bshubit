@@ -2,15 +2,15 @@
 # @title: JSON 编解码器
 # @layer: codec/document
 # @category: codec
-# @description: JSON ↔ IR 双向转换：游标式递归下降解析（对象/数组/字符串/数字/布尔/null），解码落点为 IR arena（MAP 根），编码按子链插入序输出（确定性契约 §10.6），含转义与嵌套序列化；同文件另出 jsonc 解码入口（JSON + // 与 /* */ 注释 + 尾逗号，编码回严格 JSON）
+# @description: JSON ↔ IR 双向转换：游标式递归下降解析（对象/数组/字符串/数字/布尔/null），解码落点为 IR arena（任意 JSON 值可作根），编码按子链插入序输出（确定性契约 §10.6），含转义与嵌套序列化；同文件另出 jsonc 解码入口（JSON + // 与 /* */ 注释 + 尾逗号，编码回严格 JSON）
 # @related: core.bs, L1-base/hub_header.bs, L1-base/hub_ptr.bs, L2-structure/hub_ir.bs, L2-structure/hub_slice.bs, codec_registry.bs
 # @ai_keywords: hub, json, jsonc, 编解码, ir, 文档
 # @usage: json_decode(text, n) 返回 IR arena（根 = MAP）；json_encode(arena) 输出文本；jsonc_decode 收注释与尾逗号
-# @support: 收：任意 JSON 值（对象/数组/字符串/数字/布尔/null，含 \u 代理对）；
-#     根默认对象（MAP），另接受 ["$doc",…] DOC 投影并解成 DOC 根；jsonc 另收
+# @support: 收：任意 JSON 值（对象/数组/字符串/数字/布尔/null，含 \u 代理对），
+#     任意值都可作根（RFC 8259）；["$doc",…] 投影解成 DOC 根；jsonc 另收
 #     // 与 /* */ 注释和尾逗号（字符串内的注释样式原样保留）；产：任意 IR kind
-#     的严格 JSON（DOC 走 $doc 投影）。未收：普通数组/标量根仍拒（根契约 = MAP）；
-#     jsonc 的注释不保留（编码是严格 JSON）；截断交半棵模型不判死，语法错判死。
+#     的严格 JSON（DOC 走 $doc 投影）。未收：jsonc 的注释不保留（编码是严格 JSON）；
+#     截断交半棵模型不判死，语法错判死。
 # @complexity: high
 # ================================================================
 
@@ -573,7 +573,7 @@ fn json_brackets_ok(data: Ptr, n: I32) -> I32:
     return ok
 
 # ----------------------------------------------------------------
-# 五、解码入口：JSON → IR arena（根 = MAP；另接受 DOC 投影数组，见下）
+# 五、解码入口：JSON → IR arena（任意根值；["$doc",…] 提升成 DOC）
 # ----------------------------------------------------------------
 
 fn json_decode(data: Ptr, n: I32) -> Ptr:
@@ -588,20 +588,33 @@ fn json_decode(data: Ptr, n: I32) -> Ptr:
     JSON_FVAL = 0.0
     json_skip_ws()
     when json_cur() == 91:
-        # 根数组只放行 DOC 投影 ["$doc", …]（json_encode 对 DOC 根的产出，
-        # 两侧配对）：其余根数组维持原契约「根 = MAP」而拒绝。
+        # 根数组：任何 JSON 值都是合法文档（RFC 8259）。["$doc", …] 会被
+        # json_lift_doc 提升成 DOC 根（与 json_encode 的 DOC 投影配对），
+        # 其余数组保持 SEQ 根。
         let a0: Ptr = ir_arena_create(64)
         let seq0: U64 = ir_seq(a0)
         json_parse_array(a0, seq0)
         let lifted: U64 = json_lift_doc(a0, seq0)
         json_skip_ws()
-        when JSON_SYNTAX != 0 || json_cur() != 0 || ir_kind(a0, lifted) != IR_KIND_DOC:
+        when JSON_SYNTAX != 0 || json_cur() != 0:
             ir_arena_free(a0)
             return 0 as Ptr
         ir_set_root(a0, lifted)
         return ir_model_create(a0)
     when json_cur() != 123:
-        return 0 as Ptr
+        # 标量根（字符串/数字/布尔/null）：挂在临时 MAP 下解析再摘出来
+        let a1: Ptr = ir_arena_create(64)
+        let holder: U64 = ir_map(a1)
+        json_parse_value(a1, holder, hub_strdup("v" as Ptr))
+        json_skip_ws()
+        when JSON_SYNTAX != 0 || json_cur() != 0 || ir_child_count(a1, holder) == 0:
+            ir_arena_free(a1)
+            return 0 as Ptr
+        let pr: U64 = ir_child_at(a1, holder, 0)
+        let v: U64 = ir_child_at(a1, pr, 1)
+        ir_remove_child(a1, pr, v)
+        ir_set_root(a1, v)
+        return ir_model_create(a1)
     let a: Ptr = ir_arena_create(64)
     let root: U64 = ir_map(a)
     ir_set_root(a, root)
@@ -673,14 +686,36 @@ fn jsonc_decode(data: Ptr, n: I32) -> Ptr:
                 continue
         # 尾逗号：逗号后（跳过空白）紧跟 ] 或 } 则不写
         when c == 44:
+            # 尾逗号前瞻：跳过空白与注释（逗号后跟注释、再跟 } 也算尾逗号）
             let j: I32 = i + 1
             loop:
                 when j >= n:
                     break
                 let cj: I32 = hub_ptr_read_u8(hub_ptr_add(data, j)) as I32
-                when cj != 32 && cj != 9 && cj != 10 && cj != 13:
-                    break
-                j = j + 1
+                when cj == 32 || cj == 9 || cj == 10 || cj == 13:
+                    j = j + 1
+                    continue
+                when cj == 47 && j + 1 < n:
+                    let cj2: I32 = hub_ptr_read_u8(hub_ptr_add(data, j + 1)) as I32
+                    when cj2 == 47:
+                        j = j + 2
+                        loop:
+                            when j >= n || hub_ptr_read_u8(hub_ptr_add(data, j)) as I32 == 10:
+                                break
+                            j = j + 1
+                        continue
+                    when cj2 == 42:
+                        j = j + 2
+                        loop:
+                            when j + 1 >= n:
+                                j = n
+                                break
+                            when hub_ptr_read_u8(hub_ptr_add(data, j)) as I32 == 42 && hub_ptr_read_u8(hub_ptr_add(data, j + 1)) as I32 == 47:
+                                j = j + 2
+                                break
+                            j = j + 1
+                        continue
+                break
             when j < n:
                 let cj2: I32 = hub_ptr_read_u8(hub_ptr_add(data, j)) as I32
                 when cj2 == 93 || cj2 == 125:

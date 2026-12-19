@@ -111,7 +111,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 | 能力线 | 现状 | 代表实现 | 尚缺 |
 |---|---|---|---|
-| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（54 支格式注册在 `L5-pipe/doc_pipe.bs:G_DOC_OPS`，统一 `HubIrModel`） | XML、JSON、JSONC、JSON5、IPYNB、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、DXF、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML、EML、ODT/ODS/ODP/ODG、RTF、EPUB、man/roff、RSS/Atom、iCalendar/vCard、SRT/VTT、AsciiDoc、Org… | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式已建模（markdown/html/latex/rst/docx/pptx/odt/odp/pdf 可读写；渲染侧粗/斜/下划线/删除线，其余格式聚合纯文本） |
+| **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（55 支格式注册在 `L5-pipe/doc_pipe.bs:G_DOC_OPS`，统一 `HubIrModel`） | XML、PLIST、JSON、JSONC、JSON5、IPYNB、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、DXF、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML、EML、ODT/ODS/ODP/ODG、RTF、EPUB、man/roff、RSS/Atom、iCalendar/vCard、SRT/VTT、AsciiDoc、Org… | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式已建模（markdown/html/latex/rst/docx/pptx/odt/odp/pdf 可读写；渲染侧粗/斜/下划线/删除线，其余格式聚合纯文本） |
 | **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 密钥族已闭环（X25519 落地，`_unimplemented/` 已清空，2026-11-19）；服务端 TLS 仍缺 |
 | **机器学习** | 骨架已成 | 张量、张量算子、稀疏张量、模型、运行时、训练 | 面向真实任务的端到端训练 / 推理仍待补 |
 
@@ -165,7 +165,7 @@ make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 - **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合但未进 CI；macOS / Android 未验证。
 - **距最终交付的差距**：
   - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；★事件队列 `gui_eventq.bs` 与帧循环 `gui_frame_loop.bs` 仍未落地（2026-12-14 复核）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
-  - 智能体三线：文档解析已注册 **54 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-18 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习待接真实任务。
+  - 智能体三线：文档解析已注册 **55 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-18 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习待接真实任务。
 - **内部材料**：`bug.md`（3.7 MB / 38,219 行的缺陷账）、`DEBT.md`（25 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
 
 ---
