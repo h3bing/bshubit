@@ -10,7 +10,7 @@
 # 分层（与 tests/all_gates.sh 的分层理由一致：慢的别塞进每次提交）：
 #   --fast   构建 + 静态扫描 + 引导器健壮性        ≈ 1 分钟   ← 每次 push / PR
 #   --full   上面 + 金标回归（tests/run.sh）        ≈ 15 分钟  ← 合并到主干 / 定时
-#   --gates  上面 + 全部 41 道门禁（tests/all_gates.sh，道数以 GATES 数组现算）≈ 15 分钟 ← 发布前
+#   --gates  上面 + 全部门禁（tests/all_gates.sh，道数以 GATES 数组现算）≈ 15 分钟 ← 发布前
 #
 # 退出码：0 = 全绿，1 = 至少一道红。**任何一道红都当场退出**，不继续往下跑
 #   —— 后面的门禁在编译器已经坏掉时给出的读数没有意义，只会把日志刷长。
@@ -82,19 +82,35 @@ step "入仓卫生（tests/hygiene_scan.sh）" bash tests/hygiene_scan.sh
 python3 -c 'import lz4' 2>/dev/null || echo "   ⚠ python3 缺 lz4 —— lz4_bzip2_roundtrip 会红（apt: python3-lz4）"
 python3 -c 'import cryptography' 2>/dev/null || echo "   ⚠ python3 缺 cryptography —— tls_net_con 会红（apt: python3-cryptography）"
 
+# ---- 0.5 入口不漂移 -------------------------------------------------
+# ci.yml 里的 job 若各自重写一套命令，这份文件就白写了（它头注自己就是这么说的）。
+# 这道 0.2 秒的自检钉住「yml 真的调 ci.sh、ci.sh 不写死道数与产物清单」。
+step "CI 入口不漂移（tests/ci_entry_sync.sh）" bash tests/ci_entry_sync.sh
+
 # ---- 1. 干净构建 -------------------------------------------------
 # ★ 从零构建，不用增量：CI 要验的正是「干净 clone 能不能起来」。
 step "干净构建（make clean && make）" bash -c 'make clean >/dev/null 2>&1; make -s all'
 
-# 产物自检：五个二进制都得在（bshost_only_rebuild.sh 也把它们算交付物）
-for b in bscc bshost bslsp bsagent bsclientgui; do
-  if [ ! -x "bin/$b" ]; then
-    echo "!! 构建后 bin/$b 不存在或不可执行" >&2
+# 产物自检：**清单不写死**，直接读 Makefile 的 `bootstrap:` 依赖行。
+# 写死过一次「五个产物」（bscc bshost bslsp bsagent bsclientgui），而 bootstrap 实际
+# 交付六件 —— bsagentgui 与 bsclient **没人验**。bsclient 正是本轮修了 --user 填充
+# 缺陷的那个交付件：它要是没构建出来，CI 照样绿。清单从这里现算，加交付件不用改两处。
+want=$(sed -n 's/^bootstrap:[[:space:]]*//p' Makefile | tr ' ' '\n' | grep '^bin/' || true)
+if [ -z "$want" ]; then
+  echo "!! 从 Makefile 读不到 bootstrap 的交付物清单（格式变了？）—— 不猜、不给默认清单" >&2
+  echo "RESULT: FAIL"
+  exit 1
+fi
+n=0
+for b in $want; do
+  n=$((n + 1))
+  if [ ! -x "$b" ]; then
+    echo "!! 构建后 $b 不存在或不可执行" >&2
     echo "RESULT: FAIL"
     exit 1
   fi
 done
-echo "   ✔ 五个产物齐备: bscc bshost bslsp bsagent bsclientgui"
+echo "   ✔ $n 件产物齐备（清单取自 Makefile bootstrap）: $(echo "$want" | tr '\n' ' ')"
 
 # ---- 1.5 工具数断言单一来源（bug.md §348）------------------------
 # 「注册表加了工具、用例里的字面量没跟着改」是 §346 真实发生过的一类漂移

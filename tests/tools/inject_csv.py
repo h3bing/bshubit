@@ -33,8 +33,8 @@ INJS = [
      "            slice_wbyte(out, CSV_DELIM)",
      "            slice_wbyte(out, 0x2C)"),
     ("引号写死 34",
-     "    when csv_cur() == CSV_QUOTE:",
-     "    when csv_cur() == 34:"),
+     "    let w: I32 = 0\n    when csv_cur() == CSV_QUOTE:",
+     "    let w: I32 = 0\n    when csv_cur() == 34:"),
     ("引号字段内把换行当终止符",
      "            hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)\n            w = w + 1\n            CSV_POS = CSV_POS + 1\n        return buf",
      "            when c == 10 || c == 13:\n                break\n            hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)\n            w = w + 1\n            CSV_POS = CSV_POS + 1\n        return buf"),
@@ -73,10 +73,12 @@ def run_one(name, src, a, b):
         print('%-40s !! 模式未命中' % name)
         return 'miss'
     # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
-    open(SRC, 'w', newline='').write(src.replace(a, b, 1))
+    # 读写都显式 UTF-8：Windows 默认 open() 是 CP936，读 UTF-8 源/金标会 UnicodeDecodeError（2026-12-20 实测）
+    with open(SRC, 'w', encoding='utf-8', newline='') as fw:
+        fw.write(src.replace(a, b, 1))
     try:
         r = subprocess.run(['./bin/bshost', 'tests/cases/csv_dialect.bs', '--run'],
-                           capture_output=True, text=True, timeout=25, cwd=ROOT)
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=25, cwd=ROOT)
     except subprocess.TimeoutExpired:
         print('%-40s !! 超时（注入把解码器弄挂死了）' % name)
         return 'hang'
@@ -90,13 +92,14 @@ def run_one(name, src, a, b):
 def main():
     idx = int(sys.argv[1]) if len(sys.argv) > 1 else 0
     total = int(sys.argv[2]) if len(sys.argv) > 2 else 1
-    src = open(BASE).read()
+    src = open(BASE, encoding='utf-8').read()
     tally = {'red': 0, 'green': 0, 'hang': 0, 'miss': 0}
     for i, (name, a, b) in enumerate(INJS):
         if i % total != idx:
             continue
         tally[run_one(name, src, a, b)] += 1
-    open(SRC, 'w', newline='').write(src)
+    with open(SRC, 'w', encoding='utf-8', newline='') as fw:
+        fw.write(src)
     n = tally['red'] + tally['green'] + tally['hang'] + tally['miss']
     print('\n本批：承重 %d / %d（未变红 %d，超时 %d，未命中 %d）'
           % (tally['red'], n, tally['green'], tally['hang'], tally['miss']))

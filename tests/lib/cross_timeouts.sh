@@ -65,7 +65,9 @@ cross_pg_timeout() {
             exit 0            # 主命令先完成 —— 无需动手
         fi
         kill -TERM -- "-$pgid" 2>/dev/null
-        sleep 1
+        # ★TERM 后的宽限 1→3 秒（D-34，2026-12-20）：被组的门（如 gatebite 的注入器）
+        #   要靠信号处理里的 finally 把改过的文件写回并逐字节核对，1 秒不够它走完还原。
+        sleep 3
         kill -KILL -- "-$pgid" 2>/dev/null
     }
     local watchdog=$CPG_WD_PID

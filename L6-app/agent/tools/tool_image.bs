@@ -1,0 +1,176 @@
+# ================================================================
+# @title: ToolImage — 文生图工具（提示词 → 图片模型 → 落盘）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把一句提示词交给 OpenAI 兼容的 images/generations 端点，把返回的 b64_json 解成字节落到工作区 out；
+#   端点只回 url 时**如实回地址、不下载**（下载是另一条链路，不在这里假装支持）。
+#   端点配置全部来自环境变量（BSAGENT_IMAGE_HOST / _PORT / _PATH / _KEY / _MODEL / _TLS），
+#   缺哪一项就说缺哪一项；**密钥永不进任何返回文本**。
+# @related: tool_ctx.bs, tool_args.bs, tools/tool_common.bs, L6-app/agent/media/image_gen.bs,
+#   L6-app/agent/llm/llm_transport.bs, L6-app/agent/llm/transport_http.bs
+# @ai_keywords: hub, tool, image, generation, 文生图, 图片生成, b64_json, agent, L6
+# @usage: tool_guard_invoke(ctx, "image", args{prompt, out, size?, model?, n?})
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/tools/tool_common.bs"
+import "L6-app/agent/media/image_gen.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/llm/transport_http.bs"
+import "L6-app/agent/llm/transport_https.bs"
+
+fn __img_env(name: Ptr) -> Ptr:
+    let v: Ptr = hub_getenv(name) as Ptr
+    when v == 0 as Ptr || hub_strlen(v) == 0:
+        return 0 as Ptr
+    return v
+
+fn __img_env_int(name: Ptr, dflt: I32) -> I32:
+    let v: Ptr = __img_env(name)
+    when v == 0 as Ptr:
+        return dflt
+    let cell: Ptr = ptr_calloc(1, 8 as U64)
+    when cell == 0 as Ptr:
+        return dflt
+    let used: I32 = hub_text_parse_int(v, cell)
+    let out: I32 = dflt
+    when used > 0:
+        out = *(cell as *I32)
+    ptr_free(cell)
+    return out
+
+# 入参：{ prompt, out, size?, model?, n? }
+fn tool_image_call(ctx: Ptr, args: Ptr) -> Ptr:
+    when ctx == 0 as Ptr || args == 0:
+        return tool_result_fail(TOOL_ERR_ARG, 0 as Ptr)
+    let prompt: Ptr = tool_args_get(args, "prompt" as Ptr)
+    let op: Ptr = tool_args_get(args, "out" as Ptr)
+    when prompt == 0 as Ptr || hub_strlen(prompt) == 0:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "image: 缺少 prompt" as Ptr)
+    when op == 0 as Ptr || hub_strlen(op) == 0:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "image: 缺少 out 路径" as Ptr)
+    let host: Ptr = __img_env("BSAGENT_IMAGE_HOST" as Ptr)
+    when host == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "image: 未配 BSAGENT_IMAGE_HOST（文生图端点主机名）" as Ptr)
+    let model: Ptr = tool_args_get(args, "model" as Ptr)
+    when model == 0 as Ptr || hub_strlen(model) == 0:
+        model = __img_env("BSAGENT_IMAGE_MODEL" as Ptr)
+    when model == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "image: 未给 model（入参或 BSAGENT_IMAGE_MODEL）" as Ptr)
+    let tls: I32 = __img_env_int("BSAGENT_IMAGE_TLS" as Ptr, 1)
+    let port: I32 = __img_env_int("BSAGENT_IMAGE_PORT" as Ptr, 0)
+    when port <= 0:
+        when tls != 0:
+            port = 443
+        else:
+            port = 80
+    let path: Ptr = __img_env("BSAGENT_IMAGE_PATH" as Ptr)
+    when path == 0 as Ptr:
+        path = "/v1/images/generations" as Ptr
+    let key: Ptr = __img_env("BSAGENT_IMAGE_KEY" as Ptr)
+    let auth: Ptr = 0 as Ptr
+    when key != 0 as Ptr:
+        auth = hub_format("Bearer %s" as Ptr, key) as Ptr
+    let size: Ptr = tool_args_get(args, "size" as Ptr)
+    let ncell: Ptr = ptr_calloc(1, 4 as U64)
+    let n: I32 = 1
+    when ncell != 0 as Ptr:
+        when tool_args_int(args, "n" as Ptr, 1, ncell) == TOOL_ERR_OK:
+            n = *(ncell as *I32)
+        ptr_free(ncell)
+    let body: Ptr = img_req_serialize(model, prompt, size, n)
+    when body == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_ROW, "image: 请求体装配失败" as Ptr)
+
+    # 出参路径先解析：路径围栏不过，后面一个字都不发。
+    let unit: Ptr = ptr_calloc(1, 8 as U64)
+    when unit == 0 as Ptr:
+        ptr_free(body)
+        return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let prc: I32 = tool_path_resolve_into(cx.workspace, op, unit)
+    when prc != TOOL_ERR_OK:
+        ptr_free(unit)
+        ptr_free(body)
+        return tool_result_fail(prc, tool_take_reason(prc))
+    let abs: Ptr = *(unit as *Ptr)
+    ptr_free(unit)
+
+    # 两行传输都挂上（幂等），按 tls 选行
+    llm_transport_http_init()
+    llm_transport_https_init()
+    let tname: Ptr = "http" as Ptr
+    when tls != 0:
+        tname = "https" as Ptr
+    let row: Ptr = llm_transport_find_ops(tname)
+    when row == 0 as Ptr:
+        ptr_free(body)
+        return tool_result_fail(TOOL_ERR_CALL, hub_format("image: 传输 %s 未注册" as Ptr, tname) as Ptr)
+    let ep: Ptr = llm_endpoint_new(host, port, path, auth)
+    when ep == 0 as Ptr:
+        ptr_free(body)
+        return tool_result_fail(TOOL_ERR_ROW, "image: 端点创建失败" as Ptr)
+    let conn: Ptr = llm_transport_row_open(row, ep)
+    when conn == 0 as Ptr:
+        llm_endpoint_free(ep)
+        ptr_free(body)
+        return tool_result_fail(TOOL_ERR_CALL, "image: 连不上端点（主机/端口/TLS）" as Ptr)
+    let outcell: Ptr = ptr_calloc(1, 8 as U64)
+    let rc: I32 = llm_transport_row_exchange(row, conn, body, outcell)
+    llm_transport_row_close(row, conn)
+    llm_endpoint_free(ep)
+    ptr_free(body)
+    let resp: Ptr = 0 as Ptr
+    when outcell != 0 as Ptr:
+        resp = *(outcell as *Ptr)
+        ptr_free(outcell)
+    when rc != 0:
+        let why: Ptr = "收发失败" as Ptr
+        when resp != 0 as Ptr:
+            why = resp
+        let msg: Ptr = hub_format("image: 端点调用失败 rc=%d：%s" as Ptr, rc, why) as Ptr
+        when resp != 0 as Ptr:
+            tool_heap_free(resp)
+        return tool_result_fail(TOOL_ERR_CALL, msg)
+
+    let kc: Ptr = ptr_calloc(1, 4 as U64)
+    let tc: Ptr = ptr_calloc(1, 8 as U64)
+    img_resp_parse(resp, kc, tc)
+    when resp != 0 as Ptr:
+        tool_heap_free(resp)
+    let kind: I32 = *(kc as *I32)
+    let text: Ptr = *(tc as *Ptr)
+    ptr_free(kc)
+    ptr_free(tc)
+    when kind == IMG_KIND_URL:
+        let m: Ptr = hub_format("端点只回了地址（未下载）：%s" as Ptr, text) as Ptr
+        when text != 0 as Ptr:
+            tool_heap_free(text)
+        return tool_result_text(m)
+    when kind != IMG_KIND_B64:
+        let m2: Ptr = hub_format("image: %s" as Ptr, img_last_msg()) as Ptr
+        when text != 0 as Ptr:
+            tool_heap_free(text)
+        return tool_result_fail(TOOL_ERR_CALL, m2)
+    let sl: HubSlice = img_decode_b64(text)
+    when text != 0 as Ptr:
+        tool_heap_free(text)
+    when sl.data == 0 as Ptr || sl.len as I32 <= 0:
+        slice_free(sl)
+        return tool_result_fail(TOOL_ERR_OUTPUT, "image: b64_json 解码失败（不是合法 base64）" as Ptr)
+    let fh: Ptr = hub_fopen(hub_from_cstr(abs), "wb" as Ptr)
+    when fh == 0 as Ptr:
+        slice_free(sl)
+        return tool_result_fail(TOOL_ERR_CALL, hub_format("image: 打不开输出 %s" as Ptr, abs) as Ptr)
+    hub_fwrite(sl.data, 1 as U64, sl.len as U64, fh)
+    hub_fclose(fh)
+    let nb: I32 = sl.len as I32
+    slice_free(sl)
+    return tool_result_text(hub_format("已生成图片 %s（%d 字节）" as Ptr, abs, nb) as Ptr)

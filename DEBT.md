@@ -432,7 +432,13 @@
 
 - 登记: 2026-11-25
 - 严重度: P2
-- 现状: 部分消（2026-12-10）：Linux 上七个探针（全局名撞 C 宏/声明：`__TINYC__` / `stdin` / `NULL` / `EOF` / `errno` / `stdout` 等）实测 **rc=1**、tcc 原文在 stderr、**无 139**；回归已进 `tests/compiler_robustness.sh` 第 7 条（判「退出码不是信号 + tcc 原文还在」）。原 Windows 触发路径（windef/wingdi 宏）本机无 Windows，**未复验** ⇒ 仍挂账。
+- 现状: **已消（2026-12-20，本机 Windows 实测复现并修）**：
+  - 复现：本机 MSYS/MinGW gcc 13.1 构建 `bin/bscc.exe`，`tests/compiler_robustness.sh` 第 7 条（必然被 tcc 拒绝的坏档）修复前 **rc=139** —— Linux 上不崩、Windows 必崩，坐实了此前「Windows 触发路径未复验」的挂账。
+  - 定位：最小探针 + gdb 回溯定死在 `tcc/libtcc.dll` 内：`tcc_error → _setjmpex → RtlRaiseStatus`；即**libtcc 0.9.27 自己在编译报错路径上崩溃**，`tcc_compile_string`（内存串）与 `tcc_add_file`（文件）两种模式同崩，静态归档 `tcc/libtcc/libtcc.a` 同样崩 ⇒ 与 bscc 怎么收尾无关，进程内任何写法都拦不住。
+  - 为何不能 SEH 兜：MinGW GCC 13 不支持 `__try/__except`，无法在同一进程里捕住 DLL 内的异常 ⇒ 只能**子进程隔离**。
+  - 修法：`bootcompiler/compiler.c` 新增 `compile_via_tcc_child()` + 隐藏档 `--tcc-child-c <c文件> <out>`；Windows 下 `compile_c_to_exe` 一律改走子进程，父进程只读退出码 —— 崩溃码（≥128 或高位）额外印「libtcc 在编译失败路径上崩溃（已知缺陷 D-20）；上面 tcc 的原文才是真错误」，普通非零则印「libtcc 编译失败」。顺带把临时 C 从 `%TEMP%` 挪到**输出文件所在目录**（`create_temp_at()`），绕开本机杀软对**原生进程**写 `%TEMP%` 的 EACCES=13（§320）。
+  - 读数：坏档 `--run` 现在 **rc=1**、stderr 有 `<string>:8: error: identifier expected` 与崩溃码 `3221225477` 说明；好档 `-o`/`--run` 正常；`bash tests/compiler_robustness.sh` ⇒ **PASS=7 FAIL=0 SKIP=1**（含 TEMP 绕行 `.temp/rob.XXXXXX` + `cygpath -w`）。反向注入证判线承重：把隔离关掉重跑同一坏档，当场 **rc=139**。
+  - 2026-12-10 的 Linux 半消保留：`compile_with_tcc` 失败路径「印 tcc 错误 + `tcc_delete` + 返回 -1」仍在，Linux 上七个探针 rc=1、无 139。
 - 现象: `tcc_compile_string` 返回负值后 bscc 不是干净报错而是 SIGSEGV（rc=139）。
   四个探针一致：v1（全局名撞 Windows 宏）、v3、p_g、p_i。后果：tcc 那行真错误
   （如 `<string>:151: error: identifier expected`）一闪而过，使用者先看到的是
@@ -441,6 +447,9 @@
   并保证 main 的错误收尾不碰已失效资源；补一条回归用例：用必然被 tcc 拒绝的
   输入（如全局名撞 Windows 宏）驱动 bscc，断言 **rc != 139 且 stderr 含 tcc 原文**。
   ★不要顺手把 tcc 错误改写成友好提示 —— 原文要留住，要改的只是「别崩」。
+  ★2026-12-20 补记：进程内收尾在 Windows 上**不够**（libtcc 报错即崩），故实际落地的
+  消账是**子进程隔离**；回归第 7 条现判「rc 不是信号/0，且输出含 error」，并在
+  Windows 上要求父进程印出崩溃码说明。原文保留义务不变。
 
 ## D-21 BS 顶层名会撞 Windows 头的宏/typedef，症状离真因很远（已消 2026-12-10）
 
@@ -533,6 +542,8 @@
 - 严重度: P1
 - 现状: LongCat-2.5（官方文档 + 本机实测）支持：**图像输入**（base64 或公网 URL；PNG/JPG/WebP/GIF，≤10MB/张、≤100 张）、**视频输入**（仅公网 URL，≤100MB/个、≤10 个、<3600 秒）、**SSE 流式**、`response_format`、1M 上下文 / 256K 输出、工具调用；`reasoning_content` 会返回且计入 token。bshubit 的 `LlmRequest` / `LlmResponse` 只有文本与 tool_calls：消息内容是纯文本、`stream` 恒 0、请求不设 `response_format`、`reasoning_content` 被丢弃。实测：本地生成的红色圆形 PNG 经 `image_url` data URL 传入，模型正确答「红色的圆形」；音频被端点明确拒绝（Unsupported audio）、base64 视频也不支持（视频只收 URL）⇒ 这两项不算缺口。图像输出不支持（`/v1/images/generations` 404，`modalities` 被忽略）。
 - 消账: 分四步，各自可判：① 消息内容段支持 `image_url`（`MsgLog` / `LlmRequest` / wire / transport 四处 + 金标）；② 打开 `stream` 并实现 SSE 增量读环；③ 请求可选 `response_format`；④ 解析并记账 `reasoning_content`。判据：对着 LongCat-2.5 跑一条带图请求、一条 stream 请求、一条 `json_object` 请求，读数落 `tests/bench/last_live.txt` 或新金标。
+- 2026-12-20 进度（读码复核）：① 与 ④ **代码已落**（`LlmRequest`/MsgLog RAW 用户行按原样嵌入多模态 `content` 数组、`image_url` 原样透传；`llm_provider.bs` 解析并记账 `reasoning_content`，`agent_llm_min` t4b/响应解析有判线，Windows 全量通过）；③ 请求仍不设 `response_format`、② `stream` 仍恒 false 且传输只接定长响应 ⇒ 本条**未消**（余 ②③ 两格，需配 live 端点或剧本 mock 金标）。
+- 2026-12-20 第二轮（实测）：② 与 ③ **代码已落**。③ `LlmRequest` 新增 `fmt_raw`（RAW 对象文本，SIZE 80→88）与 `llm_request_set_response_format`，仅在调用方给了时才发 `'"response_format":{...}'`；② `stream` 不再恒 false（`llm_request_set_stream`），`llm_chat` 按 `req.stream` 分流到新的 `llm_resp_parse_sse`：逐 `data:` 帧解码，content 分片累加、tool_calls 按 `index` 归位（id/name 取首现、arguments 逐段拼接）、finish/usage 取末帧，**合成一条等价 chat.completion 后仍走同一个 `llm_resp_parse`**（读侧判决保持一处，不复制第二套语义）。门禁：`agent_llm_min` t7/t8（默认请求体逐字节不变 / `stream:true` / response_format 原样嵌入且不被再转义 / SSE 合成出 content+tool_calls+usage / 端点无视 stream 时回落定长解析）；联机 `tests/agent_http_roundtrip.sh` 新增 h9（mock 回 `text/event-stream`+chunked，读数 `h9 stream err=0 finish=1 content=[流式] tok=5`，门 9/9→10/10）。**边界（未做）**：EOF 型 SSE（无 Content-Length 且连接不断）仍会等满一次交换总时限才收手，故流式要求上游用 chunked 或发完即关；逐 token 推给界面需另立回调通道，本层没有，故不做半截。
 
 ## D-28 `bshost --run` 对没有 `main` 的程序回 CLI 用法（rc=2），而不是代码诊断
 
@@ -540,6 +551,7 @@
 - 严重度: P2
 - 现状: 由「最简单代码生产」探针撞出：模型某一轮只吐了空行，`bshost <空文件> --check` rc=0，`--run` 却打印整段用法并 rc=2。根因是 codegen 的 JIT 包装 `int bs_jit_entry(void){ int __rc = main(0, 0); … }`（`L4-domain/compiler/codegencore.bs`）在没有 BS `main` 时把符号解析到宿主自己的 `main`，递归进 bshost 的 CLI 解析 ⇒ 用法 + 2。`bscc` 同输入给的是 `tcc: error: undefined symbol 'main'` rc=1（诚实）。对模型来说这是最坏的反馈形状：它看到的是「你命令行用错了」，而不是「你的程序没有入口」。
 - 消账: 让「可执行程序必须有 main」在语言层成立（两侧 sema 同判 + 诊断带改法 + 交叉金标），或在 JIT 前显式判 main 存在并回专属诊断；判据 `bash tests/run.sh nomain`（新案：空程序与只有函数的程序都必须得到「缺少 fn main」而不是用法），并保持 `bscc` / `bshost` 诊断一致。
+- 2026-12-20 复核（实测）：**已消**。空程序与只含函数的程序在 `bin/bshost --run` 下均回 `bshost: 缺少入口 fn main：--run/--jit 只能执行可执行程序；库文件请用 --check`、rc=1（不再递归进宿主 CLI 打印用法）；`bin/bscc --run` 给 `tcc: error: undefined symbol 'main'`、rc=1（诚实失败而非用法）。门禁 `bash tests/bshost_failmodes.sh` ⇒ `pass=10 fail=0 / RESULT: PASS`（其第 4 节「没有 main 的 --run」钉住该读数）。
 
 ## D-29 真实 agent 在简单任务上烧尽预算：无轮内上下文压缩、检索不收敛
 
@@ -620,3 +632,46 @@
 - 严重度: P2
 - 现状: 全量 `all_gates` 里 `gatebite_gate` 撞 1500 秒上限被 timeout 杀掉（rc=124）；它正在做的 `sema-missing-negfixture` 注入**没有还原**，`tests/errors/mutability.bs` 被删。下一次跑 gatebite 时基线 `sema_cross` 直接假红（「基线不绿」），真因只有 `git status` 看得出来。gatebite 正常退出时有还原核验，**被信号杀掉这条路径没有**。
 - 消账: 给 gatebite 的注入装信号处理（TERM/INT 时走 `finally` 还原），或 `all_gates` 对超时门用组级 TERM→KILL 并留宽限；再加一条「跑前跑后对注入目标做基线核对」。判据 = 人为 SIGTERM gatebite 后 `git status` 无残留、`sema_cross` 基线仍绿。
+- 2026-12-20 进展（待 Linux 实跑收口）：两条都已落代码 —— ① `tests/tools/inject_gate_bite.py:main` 装 SIGTERM/SIGINT/SIGHUP 处理转 `SystemExit`，走 finally 逐条 undo（逐字节还原+核验）；② `tests/all_gates.sh` 在 `setsid` 可用时用 `tests/lib/cross_timeouts.sh:cross_pg_timeout` 组级杀，宽限 1→3 秒（给 finally 留还原时间）。本机 Windows Git Bash 无 `setsid`，退回 plain `timeout`；「人为 SIGTERM gatebite 后 `git status` 无残留」尚未在 Linux 实跑，故本条不销。
+
+## D-35 生成 C 的形参名撞 Windows 头宏（`near`/`far`）⇒ Windows 构建 bsagent 失败（已消 2026-12-20）
+
+- 登记: 2026-12-20
+- 严重度: P3
+- 现状: 已消（2026-12-20）。合并远程 17 提交后 `mingw32-make bootstrap` 在 `bin/bsagent` 失败：tcc 报 `<string>:136509: error: identifier expected`，bscc 随即以 0xC0000005 退出。根因：远程新入库的 `L4-domain/media/hub_mat4.bs:hub_m4_perspective` 形参叫 `near`/`far`，而 `tcc/include/winapi/windef.h:66-67` 把这两个词 `#define` 成空 ⇒ 生成的 `double near` 被预处理成 `double`。D-21 的 `name_uniq.sh` 第二判据只扫顶层名，抓不到形参；`tests/cases/scene3d.bs` 里的测试函数 `near` 同族，一并改 `near_f`。修法：形参改名 `nn`/`ff`、`hub_camera` 字段改 `znear`/`zfar`；`tests/name_uniq.sh` 第二判据扩到形参/局部 `let`/`const`/view 字段（宏分对象式/函数式，typedef 只取声明名，路径归一正斜杠，输出转 UTF-8），负对照加 `near`/`far`，注入实测 `collisions=2` / 还原 `0`。另补齐 `tests/deps_preflight.sh` Windows 分支与 Makefile 的 Git Bash 选型（短路径，见 D-23）。残留：仓内 `tcc/libtcc.dll` 0.9.27 在 `tcc_compile_string` 报错后于 DLL 内崩溃（非 bscc 代码路径），本轮以「门禁前置拦住非法 C 标识符」规避，未修 DLL。
+- 消账: `bash tests/deps_preflight.sh` ⇒ `RESULT: PASS`；`mingw32-make bootstrap` 六件全出；`bash tests/name_uniq.sh` ⇒ `collisions=0` / `RESULT: PASS`；`powershell -File tests/run.ps1 scene3d` ⇒ `PASS=1 FAIL=0`。
+
+## D-36 Windows 全量回归仍有 1 条外部依赖红，且平台门未进 CI
+
+- 登记: 2026-12-20
+- 严重度: P2
+- 现状: Windows 原生全量 `powershell -File tests/run.ps1 -TempRedirect` 实测 **PASS=351 FAIL=1 SKIPPED=44（SCOPE=396 ✓）**；唯一红 `lz4_bzip2_roundtrip` 是本机 python3 缺 `lz4` 包（与 `subtitle_aref_gate` 缺 `pysrt/webvtt-py` 同族，外部依赖而非实现红）。另本机 TEMP 被安全软件拦：不带 `-TempRedirect` 时写 `/tmp`（映射 `%TEMP%`）的案假红（docx 提取/图片/agent 工具等）。2026-12-20 已补 `.github/workflows/ci.yml` 的 `windows-smoke` job（首次上 CI，`continue-on-error: true`，需出现一次 GitHub 全绿日志才转硬性）与 `make test-win`；`sema_cross`/`scan`/`compression_gates` 等重型门与 X11 两道未在本机 Windows 实跑。
+- 消账: 在 Windows 装齐测试依赖（`python3 -m pip install lz4 pysrt webvtt-py`）后 `powershell -File tests/run.ps1 -TempRedirect` 收尾 `FAIL=0`；`windows-smoke` job 在 GitHub 上取到一次全绿日志后去掉 `continue-on-error`；X11 两道按平台显式 SKIP 而非留空。
+- 2026-12-20 复核（实测）：本机依赖已装齐。`powershell -File tests/run.ps1 =lz4_bzip2_roundtrip` ⇒ `PASS=1 FAIL=0`；`powershell -File tests/run.ps1 subtitle` ⇒ `PASS=2 FAIL=0`。⇒ 「唯一红是缺 lz4 包」这半边**已消**；`windows-smoke` 转硬性仍需 GitHub 上一次全绿日志，余下半边继续挂账。
+- 2026-12-20 续（X11 半边已落）：`tests/gui_x11_clip_gate.sh` / `gui_x11_key_gate.sh` 顶部加**平台边界**——非 Linux 且既无 `DISPLAY` 又无 `xvfb-run` 时印明原因 + `RESULT: SKIP` 并 exit 0，不再静默照跑（无 X 服务必然红在连接处，读起来像实现坏了）。本机实测：`uname=MINGW64_NT-10.0-19045` ⇒ 两道均 `RESULT: SKIP` rc=0；经聚合器 `bash tests/all_gates.sh --gate=gui_x11_clip_gate.sh --gate=gui_x11_key_gate.sh` 记成 SKIP 一档（「今天没看这一格」，不算绿也不算红），`2/2 道门禁失败`的口径即聚合器把 SKIP 计入 bad 的既有语义。Linux 侧行为一字未改（仍走 xvfb-run）。★残留：`windows-smoke` 转硬性仍需 GitHub 一次全绿日志。
+
+## D-37 GUI 真窗口路径缺自动门禁（bsclient 实测仅人工）
+
+- 登记: 2026-12-20
+- 严重度: P2
+- 现状: Linux 无头开发导致真窗口路径未被门禁覆盖；2026-12-20 在 Windows 真窗口手测 `bsclient` 一次抓出 5 个缺陷（`hub_spawn_io` Windows 管道缺失、空输入框隐形、`widget_hit_deep` 递归隐藏子树、`BS_ACCORDION_OPEN` 空串误开账户段、list_rows 行点击不消费）。均已修复并人工复验（见 CHANGELOG 2026-12-20 GUI 真窗口节）；已补回归案 `tests/cases/gui_bsclient_hit.bs`（6 判线：隐藏子树不入命中、`proc_env_get` 未设置回 NULL）；**真窗口点击自动门禁仍缺**（`gui_selfplay_gate` 覆盖 gui_demo_tabs 的脚本化自交互，不跑 bsclient 的真实鼠标/键盘与 agent 管道）；`gui_render_headless` 1622/1623 仍钉「无 placeholder 的空 input 不动现场」旧契约。
+- 消账: 加一条真窗口自动门禁：启动 `bin/bsclient --window --agent <mock>`，用 `SendMessage(WM_LBUTTONDOWN/UP + WM_CHAR)` 点测六段折叠/输入/页签/会话行回填/发送，断言 stderr 关键日志与像素快照；并在 Linux Xvfb 下补一路 `bsclient`（`xvfb-run -a`）对照。判据脚本 `tests/gui_real_click_gate.sh`（新）进 `tests/all_gates.sh`。
+- 2026-12-20 进展（**Windows 臂已落并实测 PASS；Linux/Xvfb 臂未落，本条不销**）：
+  - 产品侧量具 `BS_GUI_BOXES`（env 门控、默认静默）：开启后逐帧 dump `box <node_id> x y w h`；
+    两处输出补 `hub_fflush(hub_stderr())`——C 运行库 stderr 重定向到文件是块缓冲，
+    进程存活时日志不落盘（探测期「结构盒全缺席」的真因）。逐帧触发用 `gui_app_presents()`
+    计数变化（`gui_app_frames()` 实测恒 1，不可用）。
+  - `tests/tools/gui_win_drive.py`（ctypes user32）+ `tests/gui_real_click_gate.sh`
+    （已进 `all_gates.sh` GATES 数组与头部清单，上限 240 秒；道数 41→42）。
+    六条断言：①结构盒 ct.in/ct.send + 六折叠头；②逆序点开六段出子件盒（chat 锚放宽为宽>0）；
+    ③键入 `alice` 同盒 diffcrop>20；④建议「发送」出 `发送 prompt rc=`；⑤点会话行输入盒
+    diffcrop>20；⑥`WM_CLOSE` 收口。内置对照臂（塞残值盒必须判红）。
+  - 实测读数（本机 Windows）：`hwnd=16647136`、首份 dump **45 行**、
+    `ct.in=330 516 646 96 ct.send=880 652 96 40`、初始 dump 无收起子件残留、
+    六段折叠逐一出盒、对照臂判红、`alice diffcrop=193`、`发送 prompt rc=3`、
+    会话行回填 `diffcrop=754`、`窗口退出 rc=0 帧=1 present=21 事件=28` ⇒ `RESULT: PASS`。
+    回归 `bsclient_pages_gate` / `run.ps1 =gui_bsclient_hit` 均 PASS。
+  - **仍欠**：Linux Xvfb(xdotool) 对照臂未实现（CI 未装 xdotool、本机无 DISPLAY，无法验证），
+    非 Windows 上该门直接 FAIL 明说臂未落、不 SKIP；整图金标以「同盒前后裁剪 diffcrop」替代。
+
+> AI生成

@@ -60,6 +60,15 @@
 #   gui_x11_key_gate.sh     真实 X11 按键 → VK 归一化/修饰位（2026-12-08 加）：XSendEvent 注入 11 种按键，事件表与金标逐行对表；不正不存在的窗口必须失败、比较器有灵敏度 〔上限 60 秒〕
 #   gui_x11_clip_gate.sh    跨进程系统剪贴板（2026-12-08 加）：owner/reader 两个真进程经 X11 CLIPBOARD 传文本；无主必须有界回空，比较器要有灵敏度 〔上限 60 秒〕
 #   gui_selfplay_gate.sh     GUI 控件自交互（2026-11-24 加，bug.md §417；2026-11-25 扩到 42 项）：Windows 真窗口下 bin/gui_demo_tabs --selfplay 的 42 项断言（页签/输入/焦点环/slider/switch/checkbox/datetime/video/滚动条拖拽/modal/resize/陈列页 19 件在场/折叠展开/resize 后控件盒随动）+ 第 35 项绘制零负码 + 第 36/37/39 项像素级墨迹（sp_ink 数盒内异色像素）；退出码必须 == fail 计数、四个独立计数器非零、九处墨迹过下界 60（实测 13.6 秒）〔上限 150 秒〕
+#   gui_real_click_gate.sh  bsclient 真窗口外部消息门（2026-12-20 加，账本 D-37）〔上限 240 秒〕
+#     ★形态：进程外 python(ctypes) 用 SendMessage 发 WM_LBUTTONDOWN/UP/WM_CHAR，走与人手同一条
+#     WNDPROC→route；坐标不写死像素，由产品 `BS_GUI_BOXES=1` 量具按帧 dump 的
+#     `box <id> x y w h` 现查现点（折叠重排后仍点得中）。断言六段折叠、输入收字、
+#     建议+发送、会话行回填、WM_CLOSE 收口；内置对照臂（塞残值盒必须判红）。
+#     ★平台边界：Win32 臂；Linux/Xvfb（xdotool）臂未落，非 Windows 上诚实红。
+#   bsclient_user_fill_gate.sh bsclient --user 档案填充回归（2026-12-20 加）：--dump-full 取整帧 JSON 按控件 id 验 v 值 —— demo/default 两个真实用户各 5 个字段必须上屏，不足的行必须清空（不留页面示例文案），不带 --user 必须是页面原文案（对照臂），两用户帧必须不同且互不串味（灵敏度臂），未知用户必须照常渲染且不泄漏任何真实用户数据（负臂）；裁判 python3 不在场即红 〔上限 120 秒〕
+#   agent_image_roundtrip.sh 文生图联机往返（2026-12-20 加）：本地 mock（127.0.0.1）跑 images/generations —— 请求体形状（model/prompt/response_format=b64_json/缺省 size 与 n）、b64 分支落出真 PNG（魔数 + 69 字节）、url 分支如实回地址且不落盘、端点 error 原文带出、缺 prompt/out 当场 schema 错、密钥进得了线但进不了任何输出 〔上限 120 秒〕
+#   ci_entry_sync.sh       CI 入口不漂移（2026-12-20 加）：ci.yml 必须真有一条 run 行执行 tests/ci.sh（判据是 run 行不是字符串——只删调用、留注释时旧判据实测仍绿）、ci.sh 的产物清单必须取自 Makefile bootstrap 行（写死过「五个产物」，漏了 bsagentgui 与 bsclient）、ci.sh 不得写死门禁道数 〔上限 60 秒〕
 #   crypto_crosssign.sh      证书链「交叉签名止锚」（2026-11-27 加）：现场合成「链末=被老根签的根 R'、信任库=自签同名根 R」的链，钉住判据 4 第④形（同名同公钥止锚）通过，与同名异键 / 空信任库 / 错主机名三反例拒绝；并与 openssl verify 对账 〔上限 60 秒〕
 #   bslsp_features.sh        bslsp 能力（2026-12-10 加）：definition 使用点→声明点行列逐格、空白处必须 null；completion 顶层声明带 kind（fn=3 / let|const=6）、空文档必须空 items 〔上限 60 秒〕
 #   tls13_con_gate.sh        TLS 1.3 端到端（2026-12-11 加）：对 openssl s_server -tls1_3 真握手 + 应用数据；空信任锚 / 错主机名两负路必须 -9 〔上限 120 秒〕
@@ -113,6 +122,16 @@
 set -u
 
 cd "$(dirname "$0")/.." || exit 1
+
+# D-34（2026-12-20）：超时门要**组级杀** —— 旧写法 `timeout -k 10` 只把 TERM 送给
+# 直接子进程 bash；gatebite 里正在做注入的 python 孙进程收不到，注入原样留在树里
+# （实测 `sema-missing-negfixture` 把 tests/errors/mutability.bs 删了没还原）。
+# 共用 cross_timeouts.sh 的 cross_pg_timeout：setsid 起独立组，超时对整组 TERM→KILL。
+# 没有 setsid 的平台（原生 Windows/MSYS）它自己退回 plain timeout（不谎称有护栏）。
+if [ -f tests/lib/cross_timeouts.sh ]; then
+  # shellcheck disable=SC1091
+  . tests/lib/cross_timeouts.sh
+fi
 
 # ---- 本机环境垫片（.gitignore，见 .gitignore:105）--------------------------
 # `.shim/mktemp` 把脚本里写死的 `/tmp/` 模板重写到仓库 `.temp/`。为什么必须
@@ -281,9 +300,13 @@ GATES=(
   "heapguard_gate.sh:HEAPGUARD 探针灵敏度与读数:240"
   "gui_hot_reload_gate.sh:GUI 热加载动态展示:120"
   "gui_selfplay_gate.sh:GUI 控件自交互:150"
+  "gui_real_click_gate.sh:bsclient 真窗口点击门:240"
   "gui_x11_key_gate.sh:GUI 真实 X11 按键:60"
   "gui_x11_clip_gate.sh:GUI 跨进程剪贴板:60"
   "bsclient_pages_gate.sh:bsclient 单页壳渲染:120"
+  "bsclient_user_fill_gate.sh:bsclient --user 档案填充:120"
+  "agent_image_roundtrip.sh:文生图联机往返:120"
+  "ci_entry_sync.sh:CI 入口不漂移:60"
   "crypto_crosssign.sh:交叉签名链止锚:60"
   "bslsp_features.sh:LSP 能力:60"
   "tls13_con_gate.sh:TLS 1.3 端到端:120"
@@ -506,7 +529,11 @@ for entry in "${_run[@]}"; do
   # ★`timeout -k 10`：先 TERM、10 秒还不退再 KILL。★这里**只包外层**，
   #   不动那 15 道自己的脚本（§302 要的是「一处加天花板」，不是「十五处各拍一个数」）。
   if [ "$ceil" -gt 0 ]; then
-    out="$(timeout -k 10 "$ceil" bash "tests/$script" 2>&1)"
+    if command -v cross_pg_timeout >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+      out="$(cross_pg_timeout "$ceil" bash "tests/$script" 2>&1)"
+    else
+      out="$(timeout -k 10 "$ceil" bash "tests/$script" 2>&1)"
+    fi
   else
     out="$(bash "tests/$script" 2>&1)"
   fi

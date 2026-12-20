@@ -33,15 +33,23 @@ cleanup() {
 trap cleanup EXIT
 
 gen() { "$@" >/dev/null 2>&1; }
+# ★MSYS/Git Bash 会把 `-subj "/CN=..."` 当成 POSIX 路径改写成 `C:/Program Files/Git/CN=...`
+#   ⇒ openssl 报「subject name is not in that format」，证书一步都生成不出来
+#   （2026-12-20 Windows 实测）。多写一个前导 '/'（`//CN=...`）MSYS 会还原成 `/CN=...`；
+#   非 MSYS 平台保持单斜杠（Linux 上 `//CN=` 不是合法 subject）。
+SS="/"
+case "$(uname -s 2>/dev/null || echo unknown)" in
+    MINGW*|MSYS*|CYGWIN*) SS="//" ;;
+esac
 # 根 CA → 中间 CA → 叶子：服务端只发「叶子 + 中间」，信任锚只有根。
 # 这条形状专门钉「Certificate 消息里不止一张证书」那一格。
-if ! gen openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/ca.key" -out "$W/ca.pem" -subj "/CN=bshubit root CA" -days 2 \
-   || ! gen openssl req -newkey rsa:2048 -nodes -keyout "$W/int.key" -out "$W/int.csr" -subj "/CN=bshubit intermediate CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
+if ! gen openssl req -x509 -newkey rsa:2048 -nodes -keyout "$W/ca.key" -out "$W/ca.pem" -subj "${SS}CN=bshubit root CA" -days 2 \
+   || ! gen openssl req -newkey rsa:2048 -nodes -keyout "$W/int.key" -out "$W/int.csr" -subj "${SS}CN=bshubit intermediate CA" -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign" \
    || ! gen openssl x509 -req -in "$W/int.csr" -CA "$W/ca.pem" -CAkey "$W/ca.key" -CAcreateserial -out "$W/int.pem" -days 2 -sha256 -copy_extensions copy \
-   || ! gen openssl req -newkey rsa:2048 -nodes -keyout "$W/srv.key" -out "$W/srv.csr" -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" \
+   || ! gen openssl req -newkey rsa:2048 -nodes -keyout "$W/srv.key" -out "$W/srv.csr" -subj "${SS}CN=localhost" -addext "subjectAltName=DNS:localhost" \
    || ! gen openssl x509 -req -in "$W/srv.csr" -CA "$W/int.pem" -CAkey "$W/int.key" -CAcreateserial -out "$W/srv.pem" -days 2 -sha256 -copy_extensions copy \
    || ! gen openssl ecparam -name prime256v1 -genkey -noout -out "$W/ec.key" \
-   || ! gen openssl req -new -key "$W/ec.key" -out "$W/ec.csr" -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost" \
+   || ! gen openssl req -new -key "$W/ec.key" -out "$W/ec.csr" -subj "${SS}CN=localhost" -addext "subjectAltName=DNS:localhost" \
    || ! gen openssl x509 -req -in "$W/ec.csr" -CA "$W/ca.pem" -CAkey "$W/ca.key" -CAcreateserial -out "$W/ec.pem" -days 2 -sha256 -copy_extensions copy; then
     echo "!! 测试证书生成失败（openssl 版本？）"; echo "RESULT: FAIL"; exit 1
 fi

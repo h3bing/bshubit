@@ -6245,16 +6245,14 @@ typedef enum { BACKEND_TCC, BACKEND_GCC } BackendType;
  * ================================================================ */
 
 static char* create_temp(const char *pre, const char *suf);
+static char* create_temp_at(const char *dir, const char *pre, const char *suf);
 static int write_temp(const char *fn, const char *c);
 static void remove_temp(const char *fn);
 static int exec_compiler(const char *cf, const char *of, BackendType backend, const char *cc_path, char **err);
 
-static char* create_temp(const char *pre, const char *suf) {
-    char t[256];
+static char* create_temp_at(const char *dir, const char *pre, const char *suf) {
+    char t[1024];
 #ifdef _WIN32
-    char tmpdir[256] = "";
-    DWORD len = GetTempPathA(sizeof(tmpdir), tmpdir);
-    if (len == 0) snprintf(tmpdir, sizeof(tmpdir), ".");
     /* ★**XXXXXX 必须在模板末尾**：`_mktemp`/`_mktemp_s` 的契约是
        「把模板**结尾**的 6 个 X 换成唯一串」，X 后面不允许再有字符。
        原先写成 "%s_XXXXXX%s"（suf 跟在 X 之后，如 `_XXXXXX.exe`），
@@ -6266,8 +6264,8 @@ static char* create_temp(const char *pre, const char *suf) {
          「编译到临时文件再执行，避免 TCC 内存模式 segfault」，可回退分支
          恰恰又把它请了回来）→ 退出码 0xC0000005，看起来像生成代码崩了。
        正确做法：先在不带后缀的模板上取唯一名，再把后缀接到末尾。 */
-    char base[256];
-    snprintf(base, sizeof(base), "%s/%s_XXXXXX", tmpdir, pre);
+    char base[1024];
+    snprintf(base, sizeof(base), "%s/%s_XXXXXX", dir, pre);
     /* `_mktemp_s` 是 **MSVC 才有的安全版**（带缓冲区长度参数）；MinGW 只提供
        `_mktemp`。两者语义相同（就地把末尾 XXXXXX 替换成随机串、返回模板指针），
        所以按编译器分派 —— 只留 _mktemp_s 则 MinGW 下隐式声明（返回 int 当
@@ -6279,10 +6277,34 @@ static char* create_temp(const char *pre, const char *suf) {
 #endif
     snprintf(t, sizeof(t), "%s%s", base, suf);   /* 唯一名已定，再补后缀 */
 #else
-    snprintf(t, sizeof(t), "%s/%s_XXXXXX%s", TMP_DIR, pre, suf);
+    snprintf(t, sizeof(t), "%s/%s_XXXXXX%s", dir, pre, suf);
     int fd = mkstemps(t, strlen(suf)); if (fd == -1) return NULL; close(fd);
 #endif
     return strdup(t);
+}
+
+static char* create_temp(const char *pre, const char *suf) {
+#ifdef _WIN32
+    char tmpdir[256] = "";
+    DWORD len = GetTempPathA(sizeof(tmpdir), tmpdir);
+    if (len == 0) snprintf(tmpdir, sizeof(tmpdir), ".");
+    return create_temp_at(tmpdir, pre, suf);
+#else
+    return create_temp_at(TMP_DIR, pre, suf);
+#endif
+}
+
+/* 输出路径 → 所在目录（无分隔符则当前目录）。
+ * ★为什么需要它：Windows 上有些机器的安全软件会拦**原生进程**写 `%TEMP%`
+ * （实测 MinGW 程序 `fopen(%TEMP%/x)` 回 EACCES=13，§320）。EXE 模式的临时
+ * 文件因此一律落在**输出文件旁边**——那里必然可写（否则产物本就写不出），
+ * 且不依赖杀软对 %TEMP% 的心情。`bscc --run` 没有 -o 时 out 是「源文件名.out」，
+ * 目录即当前目录。 */
+static void bscc_out_dir(const char *path, char *buf, size_t n) {
+    snprintf(buf, n, "%s", path ? path : "");
+    char *slash = bscc_last_sep(buf);
+    if (slash) *slash = '\0';
+    else snprintf(buf, n, ".");
 }
 
 static int write_temp(const char *fn, const char *c) {
@@ -6738,6 +6760,88 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
     return 0;
 }
 
+#ifdef _WIN32
+/* ---- D-20：Windows 上把「调 libtcc」搬进子进程 ----
+ * 仓内 libtcc.dll / libtcc.a（0.9.27，2017-12-17）在 `tcc_compile_string`
+ * **报错时不是返回负值，而是在 DLL 内崩溃**。最小探针（只有 tcc_new /
+ * set_lib_path / set_output_type / compile_string 四步，C 串 `int 1 = 1;`）
+ * 打完 `<string>:1: error: identifier expected` 就 SIGSEGV；gdb 回溯落在
+ * `tcc_error → _setjmpex → RtlRaiseStatus`。静态归档同样崩（probe3）。
+ * 也就是说「编译失败」在 Windows 上没有干净返回路径，bscc 会连带 rc=139 死，
+ * tcc 的真错误被埋在崩溃下面（D-20 的原症状）。
+ *
+ * 修法：EXE 模式（--run 与 -o 都走它）不在本进程内调 libtcc，而是
+ *   ① 把生成的 C 落到临时 .c；
+ *   ② CreateProcess 起**自己**的隐藏档 `--tcc-child-c <cfile> <out>`；
+ *   ③ 等退出、取退出码。子进程崩了只是子进程：tcc 的错误原文经**继承的
+ *      stderr** 原样透出，父进程再补一句「libtcc 在报错路径上崩溃」并回 -1。
+ * 为什么不用 SEH 包：MinGW GCC 不支持 `__try/__except`（实测编译期就报
+ *   `expected ';' before '{'`），而 vectored/UnhandledException 回调只能观察、
+ *   不能恢复执行。
+ * 代价：一次进程创建 + 一份临时 C，换来「编译失败可诊断」。 */
+static int compile_via_tcc_child(const char *c_code, const char *output) {
+    /* 临时 C 放在**输出文件所在目录**：那里必然可写（否则产物本就写不出），
+     * 且不依赖 %TEMP% —— 本机杀软拦原生进程写 %TEMP%（§320），
+     * 用 %TEMP% 会让 `bscc x.bs -o out.exe` 这种本不需要临时文件的操作也失败。 */
+    char cdir[1280];
+    bscc_out_dir(output, cdir, sizeof(cdir));
+    char *cf = create_temp_at(cdir, "bscc_tccchild", ".c");
+    if (!cf) {
+        fprintf(stderr, "bscc: 无法创建 libtcc 子进程用的临时 C 文件（输出目录不可写: %s）\n", cdir);
+        return -1;
+    }
+    if (write_temp(cf, c_code) != 0) {
+        fprintf(stderr, "bscc: 临时 C 写入失败: %s\n", cf);
+        remove_temp(cf); free(cf); return -1;
+    }
+
+    /* ★bscc_bin_dir 是**项目根**（resolve_bin_dir 会把 bin/ 上移一级，见那里），
+     * 可执行件在 <root>/bin 下 —— 写成 `<root>/bscc.exe` 会 FILE_NOT_FOUND。 */
+    char self[1400];
+    snprintf(self, sizeof(self), "%s/bin/bscc.exe", bscc_bin_dir);
+    if (!bscc_file_exists(self)) snprintf(self, sizeof(self), "%s/bin/bscc", bscc_bin_dir);
+
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd), "\"%s\" --tcc-child-c \"%s\" \"%s\"",
+             self, cf, (output && output[0]) ? output : "");
+
+    /* 子进程要看得见父进程的 std 句柄，否则 tcc 的原文丢失，只剩崩溃。 */
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE h_err = GetStdHandle(STD_ERROR_HANDLE);
+    HANDLE hs[3] = { h_in, h_out, h_err };
+    for (int i = 0; i < 3; i++) {
+        if (hs[i] && hs[i] != INVALID_HANDLE_VALUE)
+            SetHandleInformation(hs[i], HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    }
+
+    STARTUPINFOA si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = h_in; si.hStdOutput = h_out; si.hStdError = h_err;
+    PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        fprintf(stderr, "bscc: 无法拉起 libtcc 子进程（GetLastError=%lu）\n", (unsigned long)GetLastError());
+        remove_temp(cf); free(cf);
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD ec = 1;
+    if (!GetExitCodeProcess(pi.hProcess, &ec)) ec = 1;
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    remove_temp(cf); free(cf);
+
+    if (ec == 0) return 0;
+    /* 崩溃码（0xC0000005 等）与普通非零要分开说：前者是 libtcc 的缺陷，
+     * 后者是它给出了正常判决。混成一句会让排查又跑偏（正是 D-20 要避免的）。 */
+    if (ec >= 0x80000000u || ec >= 128)
+        fprintf(stderr, "bscc: libtcc 在编译失败路径上崩溃（子进程退出码 %lu，已知缺陷 D-20）；上面 tcc 的原文才是真错误\n",
+                (unsigned long)ec);
+    else
+        fprintf(stderr, "bscc: libtcc 编译失败（子进程退出码 %lu）\n", (unsigned long)ec);
+    return -1;
+}
+#endif
+
 static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char *output, BackendType backend) {
     if (!c_code) { bscc_error(ctx, 0, 0, "无效的输入参数"); return -1; }
 
@@ -6746,7 +6850,14 @@ static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char
      * 现在 EXE 模式真的调外部编译器；MEMORY 模式（--run 的兜底路径）仍走
      * libtcc，因为「进程内执行」没有等价物。 */
     if (backend == BACKEND_GCC && output && output[0]) {
-        char *cf = create_temp("bscc_c", ".c");
+        /* 临时 C 落**输出目录**而非 %TEMP%：本机杀软拦原生进程写 %TEMP%（§320）时，
+         * 旧写法建不出临时文件 ⇒ 打印「退回内置 libtcc」——用户明明指定了
+         * `--backend gcc`，却被静默换成另一个编译器。放输出旁边就没这回事。
+         * （旧写法还会先印一句「警告: 无法创建临时文件，退回内置 libtcc」，
+         *  用户以为自己选的后端生效了——那句话本身就是假信息。） */
+        char cdir[1280];
+        bscc_out_dir(output, cdir, sizeof(cdir));
+        char *cf = create_temp_at(cdir, "bscc_c", ".c");
         if (cf && write_temp(cf, c_code) == 0) {
             char *err = NULL;
             int r = exec_compiler(cf, output, backend, ctx->cc_path, &err);
@@ -6763,6 +6874,13 @@ static int compile_c_to_exe(CompilerContext *ctx, const char *c_code, const char
         if (!ctx->quiet) fprintf(stderr, "警告: 无法创建临时文件，退回内置 libtcc\n");
     }
 
+#ifdef _WIN32
+    /* EXE 模式（--run / -o）在 Windows 上必须走子进程：libtcc 报错时在 DLL 内
+     * 崩溃，本进程直接调就跟着死（D-20，实测 rc=139）。见 compile_via_tcc_child。
+     * MEMORY 模式（无 output）在 CLI 上不可达 —— --run 一定给输出路径，
+     * 临时目录不可写时早已如实报错、不回退内存模式。 */
+    if (output && output[0]) return compile_via_tcc_child(c_code, output);
+#endif
     /* 默认路径：libtcc 进程内编译（写文件或直接执行），不产生缓存文件 */
     return compile_with_tcc(ctx, c_code, output);
 }
@@ -7225,6 +7343,26 @@ int main(int argc, char *argv[]) {
 #endif
     atexit(bscc_teardown_atexit); /* D-04 */
     resolve_bin_dir(argv[0]);
+#ifdef _WIN32
+    /* 隐藏档 `--tcc-child-c <cfile> <out>`：由 compile_via_tcc_child 拉起，
+     * 只调 libtcc 把 C 编成 out。它存在的唯一理由是「libtcc 报错就崩」——
+     * 崩溃被关在子进程里，父进程才拿得到退出码与 tcc 原文（D-20）。
+     * 这里必须**赶在**普通参数解析之前：否则 `--tcc-child-c` 会撞「未知开关」。 */
+    for (int i = 1; i + 2 < argc; i++) {   /* 需要 argv[i+1]、argv[i+2] 都在界内 */
+        if (strcmp(argv[i], "--tcc-child-c") != 0) continue;
+        const char *cf = argv[i + 1];
+        const char *co = argv[i + 2];
+        CompilerContext cctx;
+        memset(&cctx, 0, sizeof(cctx));
+        cctx.quiet = 1;              /* 子进程不印进度条，父进程已经印过 */
+        cctx.json_errors = 0;
+        char *src = bscc_read_file(cf);
+        if (!src) return 1;
+        int r = compile_with_tcc(&cctx, src, co);
+        free(src);
+        return r == 0 ? 0 : 1;
+    }
+#endif
     if (argc < 2) { print_usage(argv[0]); return 1; }
     if (strcmp(argv[1], "-v") == 0 || strcmp(argv[1], "--version") == 0) {
         printf("ByteStream Compiler v%s (Language v%s)\n", BSCC_VERSION, BSCC_LANG_VERSION);
@@ -7484,7 +7622,12 @@ int main(int argc, char *argv[]) {
              * 跑崩了」，实际是「生成的根本不是可执行文件」。
              * Linux 上 `.out` 无此问题（ELF 不看扩展名），所以照搬过来必炸。 */
 #ifdef _WIN32
-            char *tmp_run = create_temp("bscc_run", ".exe");
+            /* 临时可执行也落**输出目录**（= 当前目录，除非给了 -o）：本机杀软拦
+             * 原生进程写 %TEMP%（§320）时，create_temp 回 NULL ⇒ --run 直接报
+             * 「无法建临时文件」，而用户什么都没做错。 */
+            char rundir[1280];
+            bscc_out_dir(out, rundir, sizeof(rundir));
+            char *tmp_run = create_temp_at(rundir, "bscc_run", ".exe");
 #else
             char *tmp_run = create_temp("bscc_run", ".out");
 #endif

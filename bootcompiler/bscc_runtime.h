@@ -1044,6 +1044,9 @@ static inline void hub_exit(I32 code) {
     exit(code);
 }
 
+/* ★hub_getenv 契约：**未设置的变量返回空串（非 NULL）**，调用方判「有没有」
+ *   必须查 hub_strlen(...) > 0，不能只判指针 != 0（2026-12-20：bsclient 手风琴默认展开、
+ *   bsagent 空 Authorization 头、gui_demo 计时恒开三处都是这条口径踩坑）。 */
 static inline string hub_getenv(char *name) {
     if (!name) return hub_from_cstr("");
     char *val = getenv(name);
@@ -1211,7 +1214,12 @@ typedef Ptr FileHandle;
  * ================================================================ */
 #ifndef _WIN32
 static inline const char *bscc_w_path(const char *p) { return p; }
+static inline FILE *bscc_w_fopen(const char *path, const char *mode) {
+    return fopen(path, mode ? mode : "r");
+}
 #else
+/* /tmp → %TEMP%（Windows）窄路径映射；bscc_w_path 保留供 bscc_w_wpath 与
+ * 未升级成宽字符 API 的窄路径包装器共用。 */
 static inline const char *bscc_w_path(const char *p) {
     static char bufs[2][1024];
     static int rot = 0;
@@ -1227,12 +1235,48 @@ static inline const char *bscc_w_path(const char *p) {
     }
     return p;
 }
+/* ★UTF-8 路径 → UTF-16（2026-12-20 Windows 实测）：Windows 的窄字符文件 API（fopen/_stat/
+ *   _mkdir…）按**活动代码页（中文 Windows 为 CP936）**解释路径字节，而 BS 源码里的文件名
+ *   是 UTF-8 ⇒ 任何含中文的路径（如 PDF 夹具 `APP-UI-设计风格手册-46款-晴能.pdf`）在
+ *   Windows 上 fopen 直接失败（doc_formats_pdf_manual 12 格全 0）。`_wfopen` 等宽字符
+ *   API 收 UTF-16，先用 MultiByteToWideChar(CP_UTF8) 转再调；tcc 的 winapi 头没有声明它，
+ *   这里自备原型（与库里 GetProcAddress 取 wincrypt 同一条理由），kernel32.def 已导出。
+ *   4 槽轮转：rename(a,b) / stat+fopen 连用互不踩。转换失败回 NULL，调用方退回窄路径。 */
+extern int __stdcall MultiByteToWideChar(unsigned int CodePage, unsigned long dwFlags,
+                                         const char *lpMultiByteStr, int cbMultiByte,
+                                         wchar_t *lpWideCharStr, int cchWideChar);
+static inline const wchar_t *bscc_w_wpath(const char *p) {
+    static wchar_t wbufs[4][1024];
+    static int wrot = 0;
+    if (!p) return NULL;
+    const char *q = bscc_w_path(p);
+    int m = MultiByteToWideChar(65001u /*CP_UTF8*/, 0u, q, -1, wbufs[wrot], 1024);
+    if (m <= 0) return NULL;
+    const wchar_t *r = wbufs[wrot];
+    wrot = (wrot + 1) & 3;
+    return r;
+}
+static inline void bscc_w_lit(const char *s, wchar_t *buf, int cap) {
+    int i = 0;
+    if (!s) { buf[0] = 0; return; }
+    while (s[i] && i < cap - 1) { buf[i] = (wchar_t)(unsigned char)s[i]; i++; }
+    buf[i] = 0;
+}
+static inline FILE *bscc_w_fopen(const char *path, const char *mode) {
+    const wchar_t *wp = bscc_w_wpath(path);
+    if (wp) {
+        wchar_t wm[16];
+        bscc_w_lit(mode ? mode : "r", wm, 16);
+        return _wfopen(wp, wm);
+    }
+    return fopen(bscc_w_path(path), mode ? mode : "r");
+}
 #endif
 
 /* 打开文件 */
 static inline FileHandle hub_fopen(char *path, char *mode) {
     if (!path) return NULL;
-    return (Ptr)fopen(bscc_w_path(path), mode ? mode : "r");
+    return (Ptr)bscc_w_fopen(path, mode ? mode : "r");
 }
 
 /* 关闭文件 */
@@ -1259,12 +1303,19 @@ static inline string hub_readline(FileHandle f) {
 #define HUB_READFILE_MAX (64u * 1024u * 1024u)
 static inline string hub_readfile(char *path) {
     if (!path) return NULL;
+#ifdef _WIN32
+    /* Windows 走宽字符 fopen；目录在 Windows 上 fopen 本身就会失败，无需先 stat
+       （stat 走窄路径在中文文件名上同样打不开）。 */
+    FILE *f = bscc_w_fopen(path, "rb");
+    if (!f) return NULL;
+#else
     struct stat _hrst;
     if (stat(bscc_w_path(path), &_hrst) != 0) return NULL;
     if (!S_ISREG(_hrst.st_mode)) return NULL;
     if ((unsigned long long)_hrst.st_size > (unsigned long long)HUB_READFILE_MAX) return NULL;
     FILE *f = fopen(bscc_w_path(path), "rb");
     if (!f) return NULL;
+#endif
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
@@ -1280,7 +1331,7 @@ static inline string hub_readfile(char *path) {
 /* 写入文件 */
 static inline Bool hub_writefile(char *path, const string data) {
     if (!path || !data) return false;
-    FILE *f = fopen(bscc_w_path(path), "wb");
+    FILE *f = bscc_w_fopen(path, "wb");
     if (!f) return false;
     unsigned long long len = strlen(data);
     unsigned long long wr = fwrite(data, 1, len, f);
@@ -1319,6 +1370,8 @@ static inline U64 hub_fread(Ptr buf, U64 size, U64 count, FileHandle f) {
 static inline Bool hub_file_exists(char *path) {
     if (!path) return false;
 #ifdef _WIN32
+    const wchar_t *wp = bscc_w_wpath(path);
+    if (wp) return _waccess(wp, 0) == 0;
     return _access(bscc_w_path(path), 0) == 0;
 #else
     return access(path, F_OK) == 0;
@@ -1331,6 +1384,17 @@ static inline I64 hub_file_size(char *path) {
     if (!path) return -1;
 #ifdef _WIN32
     struct _stat st;
+    /* 宽路径：_wstat 在 tcc 的 sys/stat.h 里被宏改写成 _wstat64i32，而 msvcrt.def
+       只导出 _wstat ⇒ 链接失败（实测）。改用 _wfopen + 定位末尾求大小，语义等价。 */
+    { const wchar_t *wp = bscc_w_wpath(path);
+      if (wp) {
+          FILE *f = _wfopen(wp, L"rb");
+          if (!f) return -1;
+          if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+          long sz = ftell(f);
+          fclose(f);
+          return (I64)sz;
+      } }
     if (_stat(bscc_w_path(path), &st) != 0) return -1;
 #else
     struct stat st;
@@ -1349,6 +1413,9 @@ static inline I64 hub_ftell(FileHandle f) {
 /* 删除文件 */
 static inline I32 hub_file_remove(char *path) {
     if (!path) return -1;
+#ifdef _WIN32
+    { const wchar_t *wp = bscc_w_wpath(path); if (wp) return (I32)_wremove(wp); }
+#endif
     return (I32)remove(bscc_w_path(path));
 }
 
@@ -1358,6 +1425,8 @@ static inline I32 hub_chmod(char *path, U32 mode) {
     /* Windows 无 chmod；_chmod 只认 _S_IREAD/_S_IWRITE 两个位，传 Unix 的
        0644/0755 会被截断成「只读/可写」。这里按可写位折算，让 .bs 侧
        「让文件可写」的意图成立（只读文件是 Windows 上最常见的实际需求）。 */
+    { const wchar_t *wp = bscc_w_wpath(path);
+      if (wp) return (I32)_wchmod(wp, (mode & 0200) ? _S_IWRITE : _S_IREAD); }
     return (I32)_chmod(bscc_w_path(path), (mode & 0200) ? _S_IWRITE : _S_IREAD);
 #else
     return (I32)chmod(path, (mode_t)mode);
@@ -1375,6 +1444,7 @@ static inline I32 hub_chown(char *path, U32 uid, U32 gid) {
 static inline I32 hub_mkdir(char *path, U32 mode) {
 #ifdef _WIN32
     (void)mode;
+    { const wchar_t *wp = bscc_w_wpath(path); if (wp) return (I32)_wmkdir(wp); }
     return (I32)_mkdir(bscc_w_path(path));
 #else
     return (I32)mkdir(path, (mode_t)mode);
@@ -1382,6 +1452,7 @@ static inline I32 hub_mkdir(char *path, U32 mode) {
 }
 static inline I32 hub_rmdir(char *path) {
 #ifdef _WIN32
+    { const wchar_t *wp = bscc_w_wpath(path); if (wp) return (I32)_wrmdir(wp); }
     return (I32)_rmdir(bscc_w_path(path));
 #else
     return (I32)rmdir(path);
@@ -1553,6 +1624,131 @@ static inline I32 hub_fork(void) {
 #endif
 }
 
+/* ================================================================
+ * hub_spawn_io — 带两条管道的长驻子进程（bsclient ↔ bsagent、MCP 等共用）
+ * 2026-12-20 Windows 落地：此前 Windows 侧 hub_sys_pipe 恒 -1、hub_fork 恒 -1，
+ *   agent_channel 永远「pipe(to_child) 创建失败」，真窗口客户端连不上 agent。
+ *   fds_out 是 8 字节：fds[0] = 父写端 fd（子 stdin），fds[1] = 父读端 fd（子 stdout）。
+ *   Windows 用 CreatePipe + CreateProcessA（句柄可继承）+ _open_osfhandle 转 CRT fd；
+ *   POSIX 用 pipe + fork + dup2 + execvp。返回子进程 pid（>0），失败 -1。
+ * ================================================================ */
+#ifdef _WIN32
+#define HUB_SP_MAX 16
+static I32 hub_sp_pid[HUB_SP_MAX];
+static HANDLE hub_sp_handle[HUB_SP_MAX];
+static inline char *hub_win_append_arg(char *p, const char *s) {
+    int needq = (*s == 0);
+    const char *q;
+    for (q = s; *q; q++) {
+        if (*q == ' ' || *q == '\t' || *q == '"' || *q == '\n') { needq = 1; break; }
+    }
+    if (!needq) { while (*s) *p++ = *s++; return p; }
+    *p++ = '"';
+    int bs = 0;
+    while (*s) {
+        if (*s == '\\') { bs++; s++; continue; }
+        if (*s == '"') {
+            int k; for (k = 0; k < 2 * bs + 1; k++) *p++ = '\\';
+            *p++ = '"'; bs = 0; s++; continue;
+        }
+        { int k; for (k = 0; k < bs; k++) *p++ = '\\'; }
+        bs = 0;
+        *p++ = *s++;
+    }
+    { int k; for (k = 0; k < 2 * bs; k++) *p++ = '\\'; }
+    *p++ = '"';
+    return p;
+}
+static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
+    if (!exe || !argv || !fds_out || !argv[0]) return -1;
+    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    SECURITY_ATTRIBUTES sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    if (!CreatePipe(&in_r, &in_w, &sa, 0)) return -1;
+    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+        CloseHandle(in_r); CloseHandle(in_w); return -1;
+    }
+    SetHandleInformation(in_w, 0x1 /*HANDLE_FLAG_INHERIT*/, 0);
+    SetHandleInformation(out_r, 0x1, 0);
+    /* 模块路径：正斜杠转反斜杠；无扩展名补 .exe（CreateProcessA 带 lpApplicationName 时更稳） */
+    size_t el = strlen(exe);
+    char *exe_w = (char *)malloc(el + 8);
+    if (!exe_w) { CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); return -1; }
+    { size_t i; int dot = 0; for (i = 0; i < el; i++) { char c = exe[i]; exe_w[i] = (c == '/') ? '\\' : c; }
+      for (i = el; i > 0; i--) { if (exe_w[i-1] == '\\') break; if (exe_w[i-1] == '.') { dot = 1; break; } }
+      if (!dot) { exe_w[el++] = '.'; exe_w[el++] = 'e'; exe_w[el++] = 'x'; exe_w[el++] = 'e'; }
+      exe_w[el] = 0; }
+    size_t total = strlen(exe_w) * 2 + 16;
+    { int i; for (i = 1; argv[i]; i++) total += strlen(argv[i]) * 2 + 8; }
+    char *cmd = (char *)malloc(total);
+    if (!cmd) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); return -1; }
+    { char *p = hub_win_append_arg(cmd, exe_w);
+      int i; for (i = 1; argv[i]; i++) { *p++ = ' '; p = hub_win_append_arg(p, argv[i]); }
+      *p = 0; }
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    si.dwFlags = 0x100 /*STARTF_USESTDHANDLES*/;
+    si.hStdInput = in_r;
+    si.hStdOutput = out_w;
+    si.hStdError = GetStdHandle((DWORD)-12 /*STD_ERROR_HANDLE*/);
+    if (si.hStdError == NULL || si.hStdError == (HANDLE)(long long)-1) si.hStdError = out_w;
+    BOOL ok = CreateProcessA(exe_w, cmd, NULL, NULL, TRUE, 0x08000000u /*CREATE_NO_WINDOW*/, NULL, NULL, &si, &pi);
+    free(cmd);
+    if (!ok) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); return -1; }
+    free(exe_w);
+    CloseHandle(pi.hThread);
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    int fd_in_w = _open_osfhandle((intptr_t)in_w, _O_WRONLY | _O_BINARY);
+    int fd_out_r = _open_osfhandle((intptr_t)out_r, _O_RDONLY | _O_BINARY);
+    if (fd_in_w < 0 || fd_out_r < 0) {
+        if (fd_in_w >= 0) _close(fd_in_w); else CloseHandle(in_w);
+        if (fd_out_r >= 0) _close(fd_out_r); else CloseHandle(out_r);
+        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess);
+        return -1;
+    }
+    int slot = -1;
+    { int i; for (i = 0; i < HUB_SP_MAX; i++) if (hub_sp_handle[i] == NULL) { slot = i; break; } }
+    if (slot < 0) {
+        _close(fd_in_w); _close(fd_out_r);
+        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess);
+        return -1;
+    }
+    hub_sp_pid[slot] = (I32)pi.dwProcessId;
+    hub_sp_handle[slot] = pi.hProcess;
+    ((I32 *)fds_out)[0] = fd_in_w;
+    ((I32 *)fds_out)[1] = fd_out_r;
+    return (I32)pi.dwProcessId;
+}
+#else
+static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
+    if (!exe || !argv || !fds_out || !argv[0]) return -1;
+    int cpipe[2], ppipe[2];
+    if (pipe(cpipe) != 0) return -1;
+    if (pipe(ppipe) != 0) { close(cpipe[0]); close(cpipe[1]); return -1; }
+    pid_t pid = fork();
+    if (pid < 0) { close(cpipe[0]); close(cpipe[1]); close(ppipe[0]); close(ppipe[1]); return -1; }
+    if (pid == 0) {
+        dup2(cpipe[0], 0);
+        dup2(ppipe[1], 1);
+        close(cpipe[0]); close(cpipe[1]); close(ppipe[0]); close(ppipe[1]);
+        argv[0] = exe;
+        execvp(exe, argv);
+        _exit(127);
+    }
+    close(cpipe[0]);
+    close(ppipe[1]);
+    ((I32 *)fds_out)[0] = cpipe[1];
+    ((I32 *)fds_out)[1] = ppipe[0];
+    return (I32)pid;
+}
+#endif
+
 /* setsid — 创建新会话 (用于 daemonize) */
 static inline I32 hub_setsid(void) {
 #ifdef _WIN32
@@ -1575,7 +1771,24 @@ static inline I32 hub_execvp(char *file, char *const argv[]) {
 /* waitpid — 等待子进程状态改变 */
 static inline I32 hub_waitpid(I32 pid, int *status, int options) {
 #ifdef _WIN32
-    (void)pid; (void)status; (void)options; return -1;
+    if (pid <= 0) return -1;
+    int i;
+    for (i = 0; i < HUB_SP_MAX; i++) {
+        if (hub_sp_pid[i] == pid && hub_sp_handle[i] != NULL) {
+            DWORD w = WaitForSingleObject(hub_sp_handle[i], (options & 1) ? 0u : 0xFFFFFFFFu);
+            if (w == 0x102u /*WAIT_TIMEOUT*/) return 0;
+            if (w != 0) return -1;
+            DWORD code = 0;
+            GetExitCodeProcess(hub_sp_handle[i], &code);
+            if (status) *status = (int)(((code & 0xFFu) << 8) | (code & 0xFF00u));
+            CloseHandle(hub_sp_handle[i]);
+            hub_sp_handle[i] = NULL;
+            hub_sp_pid[i] = 0;
+            return pid;
+        }
+    }
+    (void)status; (void)options;
+    return -1;
 #else
     pid_t ret = waitpid((pid_t)pid, status, options);
     return (I32)ret;
@@ -1599,7 +1812,14 @@ static inline I32 hub_spawn_wait(char *file, char *const argv[], I32 options) {
 /* kill — 发送信号到进程 */
 static inline I32 hub_kill(I32 pid, int sig) {
 #ifdef _WIN32
-    (void)pid; (void)sig; return -1;
+    int i;
+    (void)sig;
+    for (i = 0; i < HUB_SP_MAX; i++) {
+        if (hub_sp_pid[i] == pid && hub_sp_handle[i] != NULL) {
+            return TerminateProcess(hub_sp_handle[i], 1) ? 0 : -1;
+        }
+    }
+    return -1;
 #else
     return (I32)kill((pid_t)pid, sig);
 #endif
@@ -2151,7 +2371,12 @@ static inline I32 hub_unlink(char *path) {
 static int hub_wsa_done = 0;
 static inline void hub_wsa_ensure(void) {
     if (!hub_wsa_done) {
+        /* ★GetModuleHandle 可能为 NULL：Windows 的 PE 延迟载入让 ws2_32 在第一个
+         *   socket 调用时才进进程（bshost/bslsp 自身不 import 它，bscc 只 import
+         *   msvcrt/kernel32/user32/libtcc）—— 实测在 JIT 程序里先调 gethostbyname 时
+         *   h=0，解析恒 -1（localhost fail）。显式 LoadLibraryA 一次兜底。 */
         HMODULE h = GetModuleHandleA("ws2_32.dll");
+        if (!h) h = LoadLibraryA("ws2_32.dll");
         if (h) {
             int (WINAPI *pStartup)(unsigned short, void *) =
                 (int (WINAPI *)(unsigned short, void *))GetProcAddress(h, "WSAStartup");
@@ -2691,6 +2916,17 @@ static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
  * 拷贝进 buf，否则返回 -1（主机名解析不可用）。
  * ★这是**能力降级**，不是静默失败：调用方拿到 -1 会走自己的错误分支，
  *   与 DNS 真的解析失败是同一条路径。用 MinGW gcc 编译则走上面完整实现。 */
+/* ★tcc 侧同名解析（2026-12-20 Windows 实测）：此前只认点分十进制 ⇒ `localhost` 解析失败
+ *   （hub_tls_open("localhost",…) 在 Windows 上恒 -2/ERR_TCP，TLS 1.3 主通道门禁 3 档红）。
+ *   仍走 GetProcAddress 取 ws2_32 的 gethostbyname —— tcc 内嵌头没有 winsock.h 声明，
+ *   但 ws2_32.dll 已在进程里（socket 符号就来自它）。hostent 布局按 Winsock 文档自备。 */
+struct bscc_hostent {
+    char *h_name;
+    char **h_aliases;
+    short h_addrtype;
+    short h_length;
+    char **h_addr_list;
+};
 static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
     if (!name || !buf || bufsize == 0) return -1;
     unsigned a, b, c, d; char tail;
@@ -2700,6 +2936,24 @@ static inline I32 hub_gethostbyname(char *name, char *buf, U64 bufsize) {
         if (n + 1 > (size_t)bufsize) return -1;
         memcpy(buf, name, n + 1);
         return 0;
+    }
+    hub_wsa_ensure();
+    {
+        HMODULE h = GetModuleHandleA("ws2_32.dll");
+        if (h) {
+            struct bscc_hostent *(WINAPI *pgh)(const char *) =
+                (struct bscc_hostent *(WINAPI *)(const char *))GetProcAddress(h, "gethostbyname");
+            if (pgh) {
+                struct bscc_hostent *he = pgh(name);
+                if (he && he->h_addr_list && he->h_addr_list[0]) {
+                    unsigned char *ip = (unsigned char *)he->h_addr_list[0];
+                    int n = snprintf(buf, (size_t)bufsize, "%u.%u.%u.%u",
+                                     (unsigned)ip[0], (unsigned)ip[1],
+                                     (unsigned)ip[2], (unsigned)ip[3]);
+                    if (n > 0 && (U64)n < bufsize) return 0;
+                }
+            }
+        }
     }
     return -1;
 }
@@ -2929,7 +3183,11 @@ static inline I32 hub_realpath(const char *path, char *buf, I32 cap) {
     if (!path || !buf) return HUB_REALPATH_ERR_ARG;
 #ifdef _WIN32
     if (cap < _MAX_PATH) return HUB_REALPATH_ERR_SMALL;
-    if (_fullpath(buf, path, cap) == NULL) return HUB_REALPATH_ERR_ARG;
+    /* ★走 bscc_w_path：POSIX `/tmp/...` 被其余 FS 包装器（fopen/mkdir/stat…）映射到
+     * %TEMP%，而 realpath 此前不映射 ⇒ 围栏拿 `/tmp/ws`（解析成 E:\\tmp\\ws）与真落盘目录
+     * （%TEMP%\\ws）比，判成 NOROOT/越界，`/tmp` 工作区的工具调用（agent_anim 等）全失败
+     * （2026-12-20 Windows 实测）。realpath 必须与写入侧同口径。 */
+    if (_fullpath(buf, bscc_w_path(path), cap) == NULL) return HUB_REALPATH_ERR_ARG;
 #else
     /* 缓冲不够时**单独报一个码**而不是混进 -1：某些平台（如把 PATH_MAX 配到
      * 8192 的构建）会让调用方按 4096 申请的缓冲永远不够，于是每一次路径判定都
@@ -3029,6 +3287,13 @@ static inline I32 hub_termios_set_baud(I32 fd, I32 baud_code) {
 void hub_term_restore(void);
 
 static inline I32 hub_rename(const char* old_path, const char* new_path) {
+#ifdef _WIN32
+    {
+        const wchar_t *wo = bscc_w_wpath(old_path);
+        const wchar_t *wn = bscc_w_wpath(new_path);
+        if (wo && wn) return (I32)_wrename(wo, wn);
+    }
+#endif
     return rename(bscc_w_path(old_path), bscc_w_path(new_path));
 }
 
@@ -4179,15 +4444,16 @@ static inline void hub_gdi_blit_rgb(Ptr hdc, I32 dst_x, I32 dst_y, I32 w, I32 h,
  * unix：poll 一次 0 超时。只支持 fd 0（stdin）。 */
 static inline I32 hub_pipe_ready(I32 fd) {
 #ifdef _WIN32
-    (void)fd;
-    HANDLE h = GetStdHandle((unsigned long)-10 /* STD_INPUT_HANDLE */);
-    if (!h) return 0;
+    /* 2026-12-20：按 fd 查句柄（_get_osfhandle），不再写死 STD_INPUT_HANDLE ——
+       agent_channel 的读端是 CreatePipe 出来的匿名管道 + _open_osfhandle 的 CRT fd。 */
+    HANDLE h = (fd == 0) ? GetStdHandle((DWORD)-10) : (HANDLE)_get_osfhandle(fd);
+    if (!h || h == (HANDLE)(long long)-1) return 0;
     DWORD avail = 0;
     if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return 0;
     return (I32)(avail > 0 ? 1 : 0);
 #else
     struct pollfd p;
-    p.fd = fd; p.events = 0x1 /* POLLIN */; p.revents = 0;
+    p.fd = fd; p.events = 0x1 /*POLLIN*/; p.revents = 0;
     return (poll(&p, 1, 0) > 0) ? 1 : 0;
 #endif
 }
@@ -4213,7 +4479,8 @@ static inline I32 hub_dup2(I32 src, I32 dst) {
 /* fdopen — 把一个裸 fd 包成 FILE*（bs_clientgui 从 pipe fd 读帧复用 cl_read_line 那条腿）。 */
 static inline Ptr hub_fdopen(I32 fd, char *mode) {
 #ifdef _WIN32
-    (void)fd; (void)mode; return 0;
+    if (fd < 0) return 0;
+    return (Ptr)_fdopen(fd, mode ? mode : "r");
 #else
     return (Ptr)fdopen(fd, mode ? mode : "r");
 #endif
@@ -4222,7 +4489,9 @@ static inline Ptr hub_fdopen(I32 fd, char *mode) {
 /* setnonblock — fd 置非阻塞（事件循环里 poll 完再读，不能被 read 卡住）。 */
 static inline I32 hub_fd_set_nonblock(I32 fd, I32 on) {
 #ifdef _WIN32
-    (void)fd; (void)on; return -1;
+    /* Windows 管道的「不阻塞」由调用方 hub_pipe_ready(PeekNamedPipe) 保证；
+       这里没有 fcntl/O_NONBLOCK 等价物，按成功返回（避免 agent_channel 失败）。 */
+    (void)fd; (void)on; return 0;
 #else
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -4238,7 +4507,8 @@ static inline I32 hub_fd_set_nonblock(I32 fd, I32 on) {
  * 的逐字节语义，直接 read 最干净）。返回读到的字节数；<0 = EAGAIN/错。 */
 static inline I32 hub_fd_read(I32 fd, Ptr buf, I32 cap) {
 #ifdef _WIN32
-    (void)fd; (void)buf; (void)cap; return -1;
+    if (fd < 0 || !buf || cap <= 0) return -1;
+    return (I32)_read(fd, buf, (unsigned int)cap);
 #else
     if (fd < 0 || !buf || cap <= 0) return -1;
     ssize_t n = read(fd, buf, (size_t)cap);

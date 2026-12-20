@@ -8,8 +8,9 @@
 #   即文档 TITLE）、
 #   无序列表（`* ` / `- ` / `+ `）与有序列表（`1. ` / `1) `）→ LIST
 #   （有序落在 level 位）、字面块（`::` 后接缩进段）→ CODE、指令（`.. name::`）
-#   → QUOTE、表格（simple ==== / grid +--+) → 列文本 PARA、其余非空行 → PARA。**行内标记（`**bold**` 等）不进 IR**，
-#   在块文本里原样保留。**未识别构造不丢**：作为 PARA 透传。
+#   → QUOTE、表格（simple ==== / grid +--+) → 列文本 PARA、其余非空行 → PARA。
+#   **行内标记收一层**（rst_inline tokenizer：``literal`` / **strong** / *em*）
+#   → 带 `DOC_RUN_*` 位的 run，其余行内构造在块文本里原样保留。**未识别构造不丢**：作为 PARA 透传。
 #   **往返不是逐字节一致**（有意记下）：编码侧按规范形重新发出
 #   （标题下划线取级别对应字符、列表符统一为 `* `、字面块统一 `::` + 4 空格缩进），
 #   原文的空行/缩进差异/注释一律不保留。门禁 `tests/cases/rst.bs` 用规范形夹具
@@ -24,6 +25,10 @@
 # @related: core.bs, L1-base/hub_header.bs, L2-structure/hub_ir.bs, L4-domain/document/hub_document.bs, codec_registry.bs
 # @ai_keywords: hub, rst, restructuredtext, 编解码, 文档, 块级元素, ir
 # @usage: codec_register(rst_codec()) 后 codec_decode("rst", data, n) 返回 HubIrModel 信封
+# @support: 收：标题/列表/代码块/引用/表格（simple 与 grid）→ DOC，其余非空行 → PARA；
+#     行内 ``literal`` / **strong** / *em* 解成一层带 DOC_RUN_* 位的 run。
+#     产：规范形 reST（富块按同一组标记反写）。未建模：其余行内构造留在块文本；
+#     空行/缩进差异/注释不保留。
 # @complexity: medium
 # ================================================================
 
@@ -33,6 +38,7 @@ import "L1-base/hub_text.bs"
 import "L2-structure/hub_ir.bs"
 import "L4-domain/document/hub_document.bs"
 import "L4-domain/document/doc_vector.bs"
+import "L4-domain/codec/document/rst_inline.bs"
 import "L4-domain/codec/codec_registry.bs"
 
 # ----------------------------------------------------------------
@@ -52,7 +58,7 @@ let R_PEND_IND: I32 = 0
 # 表格模式（simple/grid）：进表后数据行按单元格拼 PARA，框线/定界行丢弃
 let R_IN_TABLE: I32 = 0
 fn r_read_line(out_ptr: Ptr) -> I32:
-    let buf: Ptr = hub_calloc(1024, 1)
+    let out: HubSlice = slice_create(1, 128)
     let w: I32 = 0
     loop:
         when R_POS >= R_LEN:
@@ -60,24 +66,114 @@ fn r_read_line(out_ptr: Ptr) -> I32:
         let c: I32 = hub_ptr_read_u8(hub_ptr_add(R_SRC, R_POS)) as I32
         when c == 10:
             break
-        hub_ptr_write_u8(hub_ptr_add(buf, w), c as U8)
+        slice_wbyte(out, c)
         w = w + 1
         R_POS = R_POS + 1
     when R_POS < R_LEN && hub_ptr_read_u8(hub_ptr_add(R_SRC, R_POS)) == 13:
         R_POS = R_POS + 1
     when R_POS < R_LEN:
         R_POS = R_POS + 1
-    *(out_ptr as *Ptr) = buf
+    slice_wbyte(out, 0)
+    *(out_ptr as *Ptr) = out.data
     return w
 
+# 段流里非纯文本段数（类型 T=84 之外）
+fn r_inline_styled(buf: Ptr, ns: I32) -> I32:
+    let off: I32 = 0
+    let i: I32 = 0
+    let styled: I32 = 0
+    loop:
+        when i >= ns:
+            break
+        let t: I32 = hub_ptr_read_u8(hub_ptr_add(buf, off)) as I32
+        when t != 84:
+            styled = styled + 1
+        let j: I32 = off + 1
+        loop:
+            when hub_ptr_read_u8(hub_ptr_add(buf, j)) == 0 as U8:
+                break
+            j = j + 1
+        off = j + 1
+        i = i + 1
+    return styled
+
+# 段流 → run（T 纯文本 / E 斜体 / S 粗体 / L 字面）
+fn r_add_run(a: Ptr, blk: U64, buf: Ptr, s: I32, ln: I32, style: I32):
+    when ln <= 0:
+        return
+    let cp: Ptr = hub_calloc((ln + 1) as U64, 1)
+    hub_memcpy(cp, hub_ptr_add(buf, s), ln as U64)
+    let th: U64 = ir_text_take(a, cp)
+    when style != 0:
+        ir_set_tag(a, th, style as U16)
+    ir_append_child(a, blk, th)
+    return
+
+# 段流 → run；带样式的段再交给 tokenizer 递归，外层样式按位或进内层。
+# 例：**a *b* c** → [a, BOLD] [b, BOLD|ITALIC] [c, BOLD]。
+fn r_inline_emit(a: Ptr, blk: U64, buf: Ptr, ns: I32, base: I32, depth: I32):
+    let off: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= ns:
+            break
+        let t: I32 = hub_ptr_read_u8(hub_ptr_add(buf, off)) as I32
+        let s: I32 = off + 1
+        let j: I32 = s
+        loop:
+            when hub_ptr_read_u8(hub_ptr_add(buf, j)) == 0 as U8:
+                break
+            j = j + 1
+        let ln: I32 = j - s
+        when ln > 0:
+            let style: I32 = base
+            when t == 69:
+                style = style | DOC_RUN_ITALIC as I32
+            when t == 83:
+                style = style | DOC_RUN_BOLD as I32
+            when t == 76:
+                style = style | DOC_RUN_CODE as I32
+            when t != 84 && depth < 16:
+                let seg: Ptr = hub_calloc((ln + 1) as U64, 1)
+                hub_memcpy(seg, hub_ptr_add(buf, s), ln as U64)
+                let cap2: I32 = ln * 2 + 16
+                let buf2: Ptr = hub_calloc(cap2 as U64, 1)
+                let ns2: I32 = hub_rst_inline_parse(seg, ln, buf2, cap2)
+                when ns2 > 0:
+                    r_inline_emit(a, blk, buf2, ns2, style, depth + 1)
+                else:
+                    r_add_run(a, blk, buf, s, ln, style)
+                hub_free(buf2)
+                hub_free(seg)
+            else:
+                r_add_run(a, blk, buf, s, ln, style)
+        off = j + 1
+        i = i + 1
+    return
+
 fn r_add_block(a: Ptr, root: U64, btype: U8, level: I32, text: Ptr) -> Void:
+    let tag: U16 = (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL)
+    # 行内标记：交给 rst_inline tokenizer（docutils 规约），有非纯文本段才建富块。
+    # text 归调用方所有，这里只读、不释放。
+    when text != 0 as Ptr && (btype as I32) != DOC_BLOCK_CODE:
+        let tn: I32 = hub_strlen(text)
+        let cap: I32 = tn * 2 + 16
+        let buf: Ptr = hub_calloc(cap as U64, 1)
+        let ns: I32 = hub_rst_inline_parse(text, tn, buf, cap)
+        when ns > 0 && r_inline_styled(buf, ns) > 0:
+            let blk: U64 = ir_doc_tagged(a, tag)
+            r_inline_emit(a, blk, buf, ns, 0, 0)
+            hub_free(buf)
+            ir_append_child(a, root, blk)
+            return
+        hub_free(buf)
     # 文本所有权转给 arena：先复制一份（调用方的缓冲可能还被别处持有/释放）
     let h: U64 = 0
     when text == 0 as Ptr:
         h = ir_text(a, 0 as Ptr)
     else:
         h = ir_text_take(a, hub_strdup(text))
-    ir_set_tag(a, h, (btype as U16) + ((level as U16) * DOC_IR_TAG_HLEVEL))
+    ir_set_tag(a, h, tag)
     ir_append_child(a, root, h)
 
 fn r_flush(a: Ptr, root: U64, btype: U8, level: I32) -> Void:
@@ -259,7 +355,8 @@ fn r_table_row_text(line: Ptr, len: I32) -> Ptr:
     # work 缓冲，切分全部在 work 上做。
     let work: Ptr = hub_calloc((len + 1) as U64, 1)
     hub_memcpy(work, line, len as U64)
-    let out: Ptr = hub_calloc((len + 16) as U64, 1)
+    # 每格之间还要写 3 字节 " | "：输出最坏约 2×输入，按 len*3 留足
+    let out: Ptr = hub_calloc((len * 3 + 16) as U64, 1)
     let has_bar: I32 = 0
     let i0: I32 = 0
     loop:
@@ -457,6 +554,7 @@ fn rst_decode(data: Ptr, n: I32) -> Ptr:
             # 下划线太短：两行都按段落
             r_pend_para(a, root)
             r_add_block(a, root, DOC_BLOCK_PARA as U8, 0, line)
+            hub_free(line)
             continue
 
         # ---- 指令 `.. name::` ----
@@ -533,6 +631,7 @@ fn rst_decode(data: Ptr, n: I32) -> Ptr:
                 let lead: Ptr = hub_calloc((len - 1) as U64, 1)
                 hub_memcpy(lead, line, (len - 2) as U64)
                 r_add_block(a, root, DOC_BLOCK_PARA as U8, 0, lead)
+                hub_free(lead)
             in_code = 1
             code_ind = 0
             hub_free(line)
@@ -689,6 +788,35 @@ fn rs_enc_block(out: HubSlice, btype: U8, level: I32, text: Ptr):
         rs_puts(out, "----" as Ptr)
         rs_nl(out)
 
+# 富块 run 子链 → reST 行内标记（堆串，调用方释放）。
+# 只包解码侧认得的标记：``literal`` / **strong** / *emphasis*。
+fn rs_enc_runs(a: Ptr, h: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 128)
+    let n: I32 = ir_child_count(a, h) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ch: U64 = ir_child_at(a, h, i)
+        let style: I32 = ir_tag(a, ch) as I32
+        let txt: Ptr = ir_text_of(a, ch)
+        when (style & DOC_RUN_CODE as I32) != 0:
+            rs_puts(out, "``" as Ptr)
+        when (style & DOC_RUN_BOLD as I32) != 0:
+            rs_puts(out, "**" as Ptr)
+        when (style & DOC_RUN_ITALIC as I32) != 0:
+            rs_puts(out, "*" as Ptr)
+        rs_puts(out, txt)
+        when (style & DOC_RUN_ITALIC as I32) != 0:
+            rs_puts(out, "*" as Ptr)
+        when (style & DOC_RUN_BOLD as I32) != 0:
+            rs_puts(out, "**" as Ptr)
+        when (style & DOC_RUN_CODE as I32) != 0:
+            rs_puts(out, "``" as Ptr)
+        i = i + 1
+    slice_wbyte(out, 0)
+    return out.data
+
 fn rst_encode(hub: Ptr) -> HubSlice:
     let out: HubSlice = slice_create(1, 256)
     when hub == 0:
@@ -712,13 +840,16 @@ fn rst_encode(hub: Ptr) -> HubSlice:
         let h: U64 = ir_child_at(a, root, i)
         let tg: U16 = ir_tag(a, h)
         let text: Ptr = ir_text_of(a, h)
-        # 图形块降级成段落文本（SVG 源），不静默丢；富块聚合纯文本
+        let owned: I32 = 0
+        # 图形块降级成段落文本（SVG 源），不静默丢；富块写回行内标记
         when ir_kind(a, h) == IR_KIND_DOC:
             when (tg & 255) as I32 == DOC_BLOCK_FIGURE:
                 text = dv_to_svg(a, h)
                 tg = DOC_BLOCK_PARA as U16
+                owned = 1
             else:
-                text = ir_text_flatten(a, h)
+                text = rs_enc_runs(a, h)
+                owned = 1
         let is_list: I32 = 0
         when (tg & 255) as U8 == DOC_BLOCK_LIST:
             is_list = 1
@@ -730,6 +861,8 @@ fn rst_encode(hub: Ptr) -> HubSlice:
             rs_enc_heading(out, 1, text)
         else:
             rs_enc_block(out, (tg & 255) as U8, (tg / DOC_IR_TAG_HLEVEL) as I32, text)
+        when owned == 1:
+            hub_free(text)
         # 更新 prev_blank：PARA 与 HEADING 以空行结尾，其余以单换行结尾。
         # **TITLE 节点的 tag 是 255，`tg & 255` 也是 255**，不匹配 HEADING ——
         # 漏了它，标题与下一段之间会多出一个空行。

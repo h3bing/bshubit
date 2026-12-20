@@ -1,0 +1,179 @@
+# ================================================================
+# @title: ImageGen — 文生图通道的请求装配与响应解析（OpenAI 兼容 /v1/images/generations）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 文生图模型通道的**纯函数半边**：把 (model, prompt, size, n) 装配成 OpenAI 兼容的
+#   images/generations 请求体，并把响应体解析成三种可判的结局 —— ① data[0].b64_json（解成字节落盘）、
+#   ② data[0].url（只回地址，不下载）、③ 端点自己开口的 error.message（原文带上）。
+#   **不出网、不读环境、不碰工作区**：发送与落盘在 tools/tool_image.bs，本文件只管「报文对不对」。
+#   判据因此可以全离线跑（tests/cases/agent_image_gen.bs）。
+# @related: core.bs, L6-app/agent/tool_ctx.bs, L4-domain/codec/document/json.bs,
+#   L4-domain/codec/data/base64.bs, L6-app/agent/llm/llm_provider.bs
+# @ai_keywords: hub, image, generation, 文生图, 图片生成, b64_json, openai, agent, L6
+# @usage: body = img_req_serialize("gpt-image-1", "一只猫", "1024x1024", 1)；
+#   img_resp_parse(body, kind_cell, text_cell) 后读 kind_cell
+# @complexity: medium
+# ================================================================
+#
+# 纪律（与 llm_provider 同款，逐条可检）：
+#   1. 端点的 error.message **原文带上**，不替它概括 —— 概括会把处置方向抹掉；
+#   2. 密钥永不进任何返回文本（本文件根本不碰 auth，发送侧另管）；
+#   3. 「没有 data」「data 是 null」「data 不是数组」「data[0] 里既无 b64_json 也无 url」
+#      四条来路各说各的，不并成一句 —— 与 llm 的 __llm_no_completion 同族。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# ----------------------------------------------------------------
+# 一、结局三态（+ 0 = 认不出来）
+# ----------------------------------------------------------------
+const IMG_KIND_NONE: I32 = 0   # 报文不是 images 响应 / 形状不符（原因在 img_last_msg）
+const IMG_KIND_B64 : I32 = 1   # data[0].b64_json 在
+const IMG_KIND_URL : I32 = 2   # data[0].url 在（不下载）
+
+let IMG_LAST_MSG: Ptr = 0 as Ptr
+
+fn img_last_msg() -> Ptr:
+    when IMG_LAST_MSG == 0 as Ptr:
+        return "报文形状不符" as Ptr
+    return IMG_LAST_MSG
+
+# ----------------------------------------------------------------
+# 二、请求体装配（确定性：同入参 ⇒ 同字节）
+# ----------------------------------------------------------------
+fn __img_put_text(a: Ptr, m: U64, key: Ptr, val: Ptr):
+    let v: U64 = ir_text(a, val)
+    let pr: U64 = ir_pair(a, key, v)
+    ir_append_child(a, m, pr)
+    return
+
+fn __img_put_int(a: Ptr, m: U64, key: Ptr, val: I64):
+    let v: U64 = ir_int(a, val)
+    let pr: U64 = ir_pair(a, key, v)
+    ir_append_child(a, m, pr)
+    return
+
+# size 缺省 "1024x1024"；n <= 0 视为 1。
+# response_format 恒为 b64_json：本通道只做「拿到字节落盘」；url 形态由解析侧如实回报，
+# 不在这里假装支持（要 url 就得再实现下载，超出本层边界）。
+fn img_req_serialize(model: Ptr, prompt: Ptr, size: Ptr, n: I32) -> Ptr:
+    when model == 0 as Ptr || prompt == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_arena_create(32)
+    when a == 0:
+        return 0 as Ptr
+    let root: U64 = ir_map(a)
+    ir_set_root(a, root)
+    __img_put_text(a, root, "model" as Ptr, model)
+    __img_put_text(a, root, "prompt" as Ptr, prompt)
+    let nn: I32 = n
+    when nn <= 0:
+        nn = 1
+    __img_put_int(a, root, "n" as Ptr, nn as I64)
+    let sz: Ptr = size
+    when sz == 0 as Ptr || hub_strlen(sz) == 0:
+        sz = "1024x1024" as Ptr
+    __img_put_text(a, root, "size" as Ptr, sz)
+    __img_put_text(a, root, "response_format" as Ptr, "b64_json" as Ptr)
+    let m: Ptr = ir_model_create(a)
+    when m == 0:
+        return 0 as Ptr
+    let sl: HubSlice = json_encode(m)
+    let len: I32 = slice_len(sl)
+    let out: Ptr = tool_heap_zero(len + 1)
+    when out != 0 as Ptr && len > 0:
+        ptr_memcpy(out, sl.data, len as U64)
+    slice_free(sl)
+    ir_model_free(m)
+    return out
+
+# ----------------------------------------------------------------
+# 三、响应解析
+# ----------------------------------------------------------------
+fn __img_endpoint_says(a: Ptr, root: U64) -> Ptr:
+    let e: U64 = ir_map_find(a, root, "error" as Ptr)
+    when e == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, e) == IR_KIND_SEQ:
+        when ir_child_count(a, e) == 0:
+            return 0 as Ptr
+        e = ir_child_at(a, e, 0)
+    when ir_kind(a, e) != IR_KIND_MAP:
+        return 0 as Ptr
+    return ir_text_of(a, ir_map_find(a, e, "message" as Ptr))
+
+fn __img_no_data(a: Ptr, root: U64, data: U64) -> Ptr:
+    let why: Ptr = "data 是空数组：端点一张图都没给（这一发可以重试）" as Ptr
+    when data == 0 as U64:
+        why = "响应里没有 data 键：这不是一个 images 响应（该看请求路径与端点）" as Ptr
+    else:
+        when ir_kind(a, data) == IR_KIND_NULL:
+            why = "端点回了 200 而 data 是 null：这一发没有图（要么端点不收这个形状，要么瞬时没吐）" as Ptr
+        else:
+            when ir_kind(a, data) != IR_KIND_SEQ:
+                why = "data 不是数组：报文在途中被改写过（该看中间盒与端点版本）" as Ptr
+    let said: Ptr = __img_endpoint_says(a, root)
+    when said != 0 as Ptr:
+        return hub_format("%s；端点自己说的是：%s" as Ptr, why, said) as Ptr
+    return why
+
+# 解析 body 并把结局写进两个出参单元：kind 单元（I32）与 text 单元（Ptr，堆上）。
+# 返回 0 = 报文读得动（不论哪种结局），非 0 = 连单元都没给。
+fn img_resp_parse(body: Ptr, kind_cell: Ptr, text_cell: Ptr) -> I32:
+    when kind_cell == 0 as Ptr || text_cell == 0 as Ptr:
+        return -1
+    ptr_write_i32(kind_cell, IMG_KIND_NONE)
+    ptr_write_ptr(text_cell, 0 as Ptr)
+    IMG_LAST_MSG = 0 as Ptr
+    when body == 0 as Ptr || hub_strlen(body) == 0:
+        IMG_LAST_MSG = "上游响应为空" as Ptr
+        return 0
+    let m: Ptr = json_decode(body, hub_strlen(body))
+    when m == 0 as Ptr:
+        IMG_LAST_MSG = "上游响应不是合法 JSON 对象（多半是被截断或端点返回了 HTML）" as Ptr
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let data: U64 = ir_map_find(a, root, "data" as Ptr)
+    when data == 0 as U64 || ir_kind(a, data) != IR_KIND_SEQ || ir_child_count(a, data) == 0:
+        IMG_LAST_MSG = __img_no_data(a, root, data)
+        ir_model_free(m)
+        return 0
+    let first: U64 = ir_child_at(a, data, 0)
+    let b64: U64 = ir_map_find(a, first, "b64_json" as Ptr)
+    when b64 != 0 as U64 && ir_kind(a, b64) == IR_KIND_TEXT:
+        let s: Ptr = ir_text_of(a, b64)
+        when s != 0 as Ptr && hub_strlen(s) > 0:
+            let dup: Ptr = tool_heap_dup_text(s)
+            ir_model_free(m)
+            when dup == 0 as Ptr:
+                IMG_LAST_MSG = "b64_json 拷到堆上失败" as Ptr
+                return 0
+            ptr_write_i32(kind_cell, IMG_KIND_B64)
+            ptr_write_ptr(text_cell, dup)
+            return 0
+    let url: U64 = ir_map_find(a, first, "url" as Ptr)
+    when url != 0 as U64 && ir_kind(a, url) == IR_KIND_TEXT:
+        let u: Ptr = ir_text_of(a, url)
+        when u != 0 as Ptr && hub_strlen(u) > 0:
+            let dup2: Ptr = tool_heap_dup_text(u)
+            ir_model_free(m)
+            when dup2 == 0 as Ptr:
+                IMG_LAST_MSG = "url 拷到堆上失败" as Ptr
+                return 0
+            ptr_write_i32(kind_cell, IMG_KIND_URL)
+            ptr_write_ptr(text_cell, dup2)
+            return 0
+    IMG_LAST_MSG = "data[0] 里既没有 b64_json 也没有 url：端点给的字段名不是本通道认识的那两个" as Ptr
+    ir_model_free(m)
+    return 0
+
+# base64 文本 → 字节；失败回空切片（调用方必须判 data == 0）。
+fn img_decode_b64(b64: Ptr) -> HubSlice:
+    return base64_decode(b64)

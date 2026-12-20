@@ -219,7 +219,9 @@ def bs_mode(path, sum_path):
             "两侧都建不出 %d 组、与镜像分配不同 %d 组 —— 后三个数是记录不是判据"
             % (groups, worse, gap_max, both_fail, drift))
     try:
-        with open(sum_path, "w") as f:
+        # ★必须显式 UTF-8 + 原样换行：Windows 的默认文本编码是 CP936（GBK），写出来的
+        #   中文小结与 UTF-8 金标对不上（deflate_roundtrip 在 Windows 上整行乱码，2026-12-20）。
+        with open(sum_path, "w", encoding="utf-8", newline="") as f:
             f.write(line)          # ★不带结尾换行：案体那行是自己补换行的
     except Exception as e:
         print("! 小结写不出去 %s: %r" % (sum_path, e))

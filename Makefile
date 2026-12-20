@@ -10,7 +10,7 @@
 #   make            # 引导编译器 bin/bscc + 自举产物（bin/bshost / bin/bslsp 等）
 #   make deps       # 依赖预检（libtcc 头/库/符号/tcc sysinclude，见 tests/deps_preflight.sh）
 #   make test       # 静态扫描 + 金标回归 + 引导器健壮性（2026-12-14 实测：scan 约 4 分 + run 21 分 20 秒）
-#   make gates      # 全部门禁（41 道，道数以 all_gates.sh 的 GATES 数组现算；2026-12-14 最终树全量实测 41/41 PASS，66 分 59.1 秒）
+#   make gates      # 全部门禁（42 道，道数以 all_gates.sh 的 GATES 数组现算；2026-12-14 最终树 41 道实测 41/41 PASS，66 分 59.1 秒；2026-12-20 D-37 起 42 道）
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
 #   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
 #   make demo       # 示例件渲染（gui_demo_tabs → out/gui_demo/）
@@ -46,6 +46,27 @@ ifeq ($(OS),Windows_NT)
 
   # ---------------- Windows / MinGW-w64 ----------------
   CC      := gcc
+  # ★bash 选型（2026-12-20，DEBT D-23）：裸名 `bash` 在 PowerShell/cmd 的 PATH 里
+  #   先命中 C:\Windows\System32\bash.exe（WSL 转发器），env/PATH 全被改写成
+  #   /mnt/... ⇒ 任何经它跑的门禁假红。Windows 分支优先用 Git Bash 的绝对路径，
+  #   找不到才退回裸名（不假装它一定是对的）。
+  # ★路径怎么选（2026-12-20 三次实测后定稿）：
+  #   ① `BSH := "C:/Program Files/Git/bin/bash.exe"` —— mingw32-make 走 CreateProcess 时
+  #      把引号剥掉，路径在空格处截断（实测 `C:/Program tests/...`）⇒ 不行；
+  #   ② 把 Git/bin 前置进 PATH —— 该目录里有 sh.exe，mingw32-make 探测到 sh 就把
+  #      recipe 交给 sh 跑，而本 Makefile 的 Windows 配方是 cmd 语法（`if not exist` /
+  #      `copy /Y`），实测 `bin/bscc.exe` 构建立刻报 `/usr/bin/bash: syntax error` ⇒ 不行；
+  #   ③ 用 8.3 短路径 `C:/PROGRA~1/Git/bin/bash.exe`（无空格）—— cmd 可直接执行，
+  #      recipe 仍留在 cmd 里。短名被系统关掉时退回裸名 `bash`（不假装它一定对）。
+  GIT_BASH := $(wildcard C:/PROGRA~1/Git/bin/bash.exe)
+  ifeq ($(strip $(GIT_BASH)),)
+    GIT_BASH := $(wildcard C:/PROGRA~1/Git/usr/bin/bash.exe)
+  endif
+  ifeq ($(strip $(GIT_BASH)),)
+    BSH := bash
+  else
+    BSH := $(GIT_BASH)
+  endif
   CFLAGS  := -O2
   # 仓库自带 libtcc 的头与库都在这两处（不是 config 里写的 /usr/include/tcc）
   TCC_INC := tcc/libtcc
@@ -93,6 +114,7 @@ else
   CFLAGS  := -O2
   STACK   :=
   NEED_DLL :=
+  BSH     := bash
 
   # libtcc 头/库定位。**不写死任何主机绝对路径**：
   #   LIBTCC_DIR=<prefix>  自建 tcc 装在非标准前缀（~/.local、/opt、conda、nix）时用它，
@@ -131,14 +153,14 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
-.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win
 
 all: deps $(BSCC) bootstrap
 
 # 依赖预检：把「缺什么、装哪个包、API 代次对不对」在构建前说清（bug.md §348）。
 # 它判的正是本仓独有的那一层依赖（libtcc），失败形态与「实现写错」同形。
 deps:
-	@bash tests/deps_preflight.sh
+	@$(BSH) tests/deps_preflight.sh
 
 
 # ---- Windows：先链接成 .exe，再复制出**无后缀**的 bin/bscc ----
@@ -257,24 +279,33 @@ bsclientgui: bin/bsclientgui
 # 前面三道（卫生 / 工具数 / 零引用台账）合计 ~10 秒，判的是「改一处漏 K 处」
 # 的漂移类，放在金标之前先拦一道（§348）。
 test: bin/bshost
-	bash tests/hygiene_scan.sh
-	bash tests/tool_count_sync.sh
-	bash tests/l46_consumers.sh
-	bash tests/scan.sh
-	bash tests/run.sh
-	bash tests/compiler_robustness.sh
-	BSCC=bin/bscc-asan bash tests/compiler_robustness.sh
+	@$(BSH) tests/hygiene_scan.sh
+	@$(BSH) tests/tool_count_sync.sh
+	@$(BSH) tests/l46_consumers.sh
+	@$(BSH) tests/scan.sh
+	@$(BSH) tests/run.sh
+	@$(BSH) tests/compiler_robustness.sh
+ifeq ($(OS),Windows_NT)
+	@$(if $(wildcard bin/bscc-asan.exe),set "BSCC=bin/bscc-asan.exe" && $(BSH) tests/compiler_robustness.sh,echo [test] 跳过 ASan 档：缺 bin/bscc-asan.exe)
+else
+	BSCC=bin/bscc-asan $(BSH) tests/compiler_robustness.sh
+endif
+
+# Windows 原生全量回归入口（2026-12-20 加）：走 tests/run.ps1 + -TempRedirect
+# （本机 TEMP 被安全软件拦，/tmp 映射落不进 %TEMP% 时靠它把临时目录收进 .temp\）。
+test-win: bin/bshost
+	powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1 -TempRedirect
 
 # `make gates`：跑一键门禁（tests/all_gates.sh；道数以 GATES 数组现算为准，不在这里写死）。
 gates: bin/bshost bin/bslsp
-	bash tests/all_gates.sh
+	@$(BSH) tests/all_gates.sh
 
 # CI 入口。与 test/gates 的区别：它**红就停**（后面的门禁在编译器已坏时读数无意义），
 # 且把「跑什么」收在 tests/ci.sh 一处 —— .workflow/*.yml 只负责调它。
 # 默认快档（构建 + 扫描 + 健壮性，≈1 分钟）；CI_MODE=--full / --gates 切全量。
 # ★ 不挂 bin/bshost 依赖：ci.sh 自己先 `make clean && make`，再挂一次是白建一遍。
 ci:
-	bash tests/ci.sh $(CI_MODE)
+	@$(BSH) tests/ci.sh $(CI_MODE)
 
 # 本机兜底（CI 之外的那一层）：把最便宜的两道门禁挂到推送前。它拦不住所有回归，
 # 但能拦住「推上去的编译器连 5000 层括号都扛不住」这种。
@@ -294,7 +325,7 @@ dist: bootstrap
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\gui_demo_tabs.exe bin\gui_demo_tabs 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/gui_demo_tabs
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs
 endif

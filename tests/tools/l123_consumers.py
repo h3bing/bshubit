@@ -31,6 +31,13 @@ import datetime
 import os
 import sys
 
+# Windows 管道默认 GBK/CP936：台账里有 ★/⚠ 等非 GBK 字符，print 会 UnicodeEncodeError
+# 让工具 rc=1（门禁读成 FAIL，而台账实际是 PASS 的）。统一 UTF-8 输出。
+try:
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
 REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                    '..', '..'))
 

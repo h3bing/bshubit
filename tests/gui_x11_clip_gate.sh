@@ -14,6 +14,20 @@
 set -u
 cd "$(dirname "$0")/.."
 
+# 平台边界（D-36）：本门是 X11 专属。非 Linux 且既无 DISPLAY 也无 xvfb-run 时
+# **显式 SKIP** —— 不静默照跑（无 X 服务必然红在连接处，读起来像实现坏了），
+# 也不假装支持。聚合器把 SKIP 单记一档「今天没看这一格」，不算绿也不算红。
+case "$(uname -s 2>/dev/null || echo unknown)" in
+Linux) ;;
+*)
+    if [ -z "${DISPLAY:-}" ] && ! command -v xvfb-run >/dev/null 2>&1; then
+        echo "SKIP: gui_x11_clip_gate 需要 X11（DISPLAY 或 xvfb-run）；当前 uname=$(uname -s) 无 X 服务能力 ⇒ 显式跳过。"
+        echo "RESULT: SKIP"
+        exit 0
+    fi
+    ;;
+esac
+
 if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
     exec xvfb-run -a bash "$0" "$@"
 fi

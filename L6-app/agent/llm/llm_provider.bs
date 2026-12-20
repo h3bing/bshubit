@@ -60,10 +60,14 @@ view LlmRequest:
     messages:  Ptr @ 56                          # -> MsgLog
     max_tokens: I32 @ 64
     temperature_centi: I32 @ 68                  # 0 = 不发送该字段
-    stream: U8 @ 72                              # P1 恒 0：传输只接定长响应
+    stream: U8 @ 72                              # 1 = 请求 "stream":true，响应按 SSE 解析
     tool_choice: U8 @ 73
+    # response_format 的 RAW JSON 对象文本（如 {"type":"json_object"}）；空 = 不发送该字段。
+    # 走 RAW 而不是拆字段：上游的形状是对象，且可能带 schema 等扩展，拆开就要为本层
+    # 不认识的关键字写一套「猜」的逻辑 —— 与 parameters / tool_calls 回填同一条理由。
+    fmt_raw: Ptr @ 80
 
-const LLM_REQUEST_SIZE = 80
+const LLM_REQUEST_SIZE = 88
 
 view LlmResponse:
     header: HubHeader @ 0                        # type = HUB_LLM_RESPONSE
@@ -88,7 +92,7 @@ fn llm_request_new(model: Ptr, transport: Ptr, endpoint: Ptr, messages: Ptr) -> 
     let p: Ptr = tool_heap_zero(LLM_REQUEST_SIZE)
     when p == 0:
         return 0 as Ptr
-    *(p as *LlmRequest) = LlmRequest { header: hub_header_create(HUB_LLM_REQUEST, LLM_REQUEST_SIZE as U32), model: tool_heap_dup_text(model), transport: tool_heap_dup_text(transport), endpoint: endpoint, messages: messages, max_tokens: 0, temperature_centi: 0, stream: 0, tool_choice: CHOICE_AUTO }
+    *(p as *LlmRequest) = LlmRequest { header: hub_header_create(HUB_LLM_REQUEST, LLM_REQUEST_SIZE as U32), model: tool_heap_dup_text(model), transport: tool_heap_dup_text(transport), endpoint: endpoint, messages: messages, max_tokens: 0, temperature_centi: 0, stream: 0, tool_choice: CHOICE_AUTO, fmt_raw: 0 as Ptr }
     return p
 
 fn llm_request_set_limits(req: Ptr, max_tokens: I32, temperature_centi: I32, tool_choice: U8):
@@ -101,12 +105,36 @@ fn llm_request_set_limits(req: Ptr, max_tokens: I32, temperature_centi: I32, too
     *(req as *LlmRequest) = v
     return
 
+# 流式开关：只影响两处 —— 请求体的 stream 字段与响应走 SSE 解析（llm_chat 按这一格分流）。
+fn llm_request_set_stream(req: Ptr, on: Bool):
+    when req == 0:
+        return
+    let v: LlmRequest = *(req as *LlmRequest)
+    when on:
+        v.stream = 1 as U8
+    else:
+        v.stream = 0 as U8
+    *(req as *LlmRequest) = v
+    return
+
+# response_format：给一份 RAW 对象文本（调用方持有原文，此处复制）。
+# 传 0/空串 = 不设该字段（默认形状，既有请求体逐字节不变）。
+fn llm_request_set_response_format(req: Ptr, raw: Ptr):
+    when req == 0:
+        return
+    let v: LlmRequest = *(req as *LlmRequest)
+    tool_heap_free(v.fmt_raw)
+    v.fmt_raw = tool_heap_dup_text(raw)
+    *(req as *LlmRequest) = v
+    return
+
 fn llm_request_free(req: Ptr):
     when req == 0:
         return
     let v: LlmRequest = *(req as *LlmRequest)
     tool_heap_free(v.model)
     tool_heap_free(v.transport)
+    tool_heap_free(v.fmt_raw)
     tool_heap_free(req)
     return
 
@@ -204,7 +232,13 @@ fn llm_req_serialize(req: Ptr) -> Ptr:
     let tval: Ptr = __llm_temp_text(v.temperature_centi)
     when tval != 0:
         __llm_put_raw(a, root, "temperature" as Ptr, tval)
-    __llm_put_bool(a, root, "stream" as Ptr, false)
+    when v.stream != 0:
+        __llm_put_bool(a, root, "stream" as Ptr, true)
+    else:
+        __llm_put_bool(a, root, "stream" as Ptr, false)
+    # 只在调用方给了才发：默认请求体与「恒不设 response_format」时逐字节相同
+    when v.fmt_raw != 0 && hub_strlen(v.fmt_raw) > 0:
+        __llm_put_raw(a, root, "response_format" as Ptr, v.fmt_raw)
     let m: Ptr = ir_model_create(a)
     when m == 0:
         return 0 as Ptr
@@ -614,6 +648,243 @@ fn __llm_read_usage(a: Ptr, resp: Ptr, h: U64):
     *(resp as *LlmResponse) = v
     return
 
+# ----------------------------------------------------------------
+# 五bis、SSE 流式响应：逐 data: 帧把 delta 合成一条等价 chat.completion，再走同一条解析
+# ----------------------------------------------------------------
+# 为什么是「合成再解析」而不是另写一套读侧：content / tool_calls / usage / finish_reason
+# 的判决只能有一处（llm_resp_parse）。流式若另写一套，同一个字段在两条路上会有两套语义，
+# 而没有任何一张考卷能同时看见两路（bug.md §62「同一条规则写两处就是两个答案」）。
+#
+# 增量发生在**帧级**：读环每收一帧就解码一个 JSON、把 delta 累进槽位；终点仍是一次解析。
+# 真正逐 token 推给界面需要一条回调通道（本层没有），故不做半截。
+const LLM_SSE_DATA: Ptr = "data:" as Ptr
+const LLM_SSE_DONE: Ptr = "[DONE]" as Ptr
+const LLM_SSE_MAX_TOOLS = 64
+
+# 复制一段文本到 ptr_alloc 累加器家族（与 hub_text_cat2 同分配器，释放用 ptr_free）
+fn __llm_sse_dup(s: Ptr) -> Ptr:
+    when s == 0:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(s)
+    when n == 0:
+        return 0 as Ptr
+    let b: Ptr = ptr_calloc((n + 1) as U64, 1)
+    when b == 0:
+        return 0 as Ptr
+    ptr_memcpy(b, s, n as U64)
+    return b
+
+fn __llm_sse_cat(acc: Ptr, s: Ptr) -> Ptr:
+    when s == 0 || hub_strlen(s) == 0:
+        return acc
+    when acc == 0:
+        return __llm_sse_dup(s)
+    let n: Ptr = hub_text_cat2(acc, s)
+    ptr_free(acc)
+    return n
+
+# 一帧里的 tool_calls 片段按 index 归位：id/name 取首现，arguments 逐段拼接。
+# 片段到达顺序与 index 无关（上游按索引分片），故只能按 index 归位，不能按先后拼。
+fn __llm_sse_merge_calls(a: Ptr, seq: U64, ids: Ptr, names: Ptr, args: Ptr):
+    let cnt: I32 = ir_child_count(a, seq) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let item: U64 = ir_child_at(a, seq, i)
+        let idx: I64 = ir_int_of(a, ir_map_find(a, item, "index" as Ptr))
+        when idx < 0:
+            idx = 0 as I64
+        when idx >= LLM_SSE_MAX_TOOLS:
+            idx = (LLM_SSE_MAX_TOOLS - 1) as I64
+        let slot: I32 = idx as I32
+        let id: Ptr = ir_text_of(a, ir_map_find(a, item, "id" as Ptr))
+        when id != 0 && hub_strlen(id) > 0:
+            when *(ptr_add(ids, slot * 8) as *Ptr) == 0:
+                *(ptr_add(ids, slot * 8) as *Ptr) = __llm_sse_dup(id)
+        let fnh: U64 = ir_map_find(a, item, "function" as Ptr)
+        when fnh != 0 && ir_kind(a, fnh) == IR_KIND_MAP:
+            let nm: Ptr = ir_text_of(a, ir_map_find(a, fnh, "name" as Ptr))
+            when nm != 0 && hub_strlen(nm) > 0:
+                when *(ptr_add(names, slot * 8) as *Ptr) == 0:
+                    *(ptr_add(names, slot * 8) as *Ptr) = __llm_sse_dup(nm)
+            let ar: Ptr = ir_text_of(a, ir_map_find(a, fnh, "arguments" as Ptr))
+            when ar != 0 && hub_strlen(ar) > 0:
+                let old: Ptr = *(ptr_add(args, slot * 8) as *Ptr)
+                *(ptr_add(args, slot * 8) as *Ptr) = __llm_sse_cat(old, ar)
+        i = i + 1
+    return
+
+fn __llm_sse_has_slot(ids: Ptr, names: Ptr, args: Ptr, slot: I32) -> Bool:
+    when *(ptr_add(ids, slot * 8) as *Ptr) != 0:
+        return true
+    when *(ptr_add(names, slot * 8) as *Ptr) != 0:
+        return true
+    when *(ptr_add(args, slot * 8) as *Ptr) != 0:
+        return true
+    return false
+
+# 入口：body 里没有 "data:" 就是端点没理会 stream（仍回定长 JSON）—— 转交同一条解析。
+fn llm_resp_parse_sse(body: Ptr) -> Ptr:
+    when body == 0 || hub_strlen(body) == 0:
+        return llm_resp_parse(body)
+    when hub_text_find(body, LLM_SSE_DATA) < 0:
+        return llm_resp_parse(body)
+    let len: I32 = hub_strlen(body)
+    let content: Ptr = 0 as Ptr
+    let reasoning_n: I32 = 0
+    let finish: Ptr = 0 as Ptr
+    let pu: I32 = 0
+    let cu: I32 = 0
+    let ids: Ptr = ptr_calloc(LLM_SSE_MAX_TOOLS as U64, 8 as U64)
+    let names: Ptr = ptr_calloc(LLM_SSE_MAX_TOOLS as U64, 8 as U64)
+    let cargs: Ptr = ptr_calloc(LLM_SSE_MAX_TOOLS as U64, 8 as U64)
+    let pos: I32 = 0
+    loop:
+        when pos >= len:
+            break
+        when ids == 0 || names == 0 || cargs == 0:
+            break
+        let at: I32 = hub_text_find(ptr_add(body, pos), LLM_SSE_DATA)
+        when at < 0:
+            break
+        at = at + pos
+        let eol: I32 = -1
+        let i: I32 = at + 5
+        loop:
+            when i >= len:
+                break
+            when ptr_read_u8(ptr_add(body, i)) == 10:
+                eol = i
+                break
+            i = i + 1
+        when eol < 0:
+            eol = len
+        let p: I32 = at + 5
+        # SSE 规范允许 data: 之后恰一个空格
+        when p < eol && ptr_read_u8(ptr_add(body, p)) == 32:
+            p = p + 1
+        let plen: I32 = eol - p
+        # SSE 允许 CRLF 分隔：行尾那个 CR 不属于载荷，不剥就会让 "[DONE]" 判不准、
+        # 也让每一帧的 JSON 尾部多一个字节（json_decode 多半容忍，但判决不该依赖容忍）。
+        when plen > 0 && ptr_read_u8(ptr_add(body, p + plen - 1)) == 13:
+            plen = plen - 1
+        pos = eol + 1
+        when plen <= 0:
+            continue
+        let buf: Ptr = ptr_calloc((plen + 1) as U64, 1)
+        when buf == 0:
+            break
+        ptr_memcpy(buf, ptr_add(body, p), plen as U64)
+        when plen == 6 && hub_str_eq(buf, LLM_SSE_DONE) == true:
+            ptr_free(buf)
+            break
+        let m: Ptr = json_decode(buf, plen)
+        ptr_free(buf)
+        when m == 0:
+            continue
+        let a: Ptr = ir_model_arena(m)
+        let root: U64 = ir_model_root(m)
+        let choices: U64 = ir_map_find(a, root, "choices" as Ptr)
+        when choices != 0 && ir_kind(a, choices) == IR_KIND_SEQ && ir_child_count(a, choices) > 0:
+            let first: U64 = ir_child_at(a, choices, 0)
+            let delta: U64 = ir_map_find(a, first, "delta" as Ptr)
+            when delta == 0:
+                delta = ir_map_find(a, first, "message" as Ptr)
+            when delta != 0 && ir_kind(a, delta) == IR_KIND_MAP:
+                content = __llm_sse_cat(content, ir_text_of(a, ir_map_find(a, delta, "content" as Ptr)))
+                let r: Ptr = ir_text_of(a, ir_map_find(a, delta, "reasoning_content" as Ptr))
+                when r != 0:
+                    reasoning_n = reasoning_n + hub_strlen(r)
+                let tc: U64 = ir_map_find(a, delta, "tool_calls" as Ptr)
+                when tc != 0 && ir_kind(a, tc) == IR_KIND_SEQ:
+                    __llm_sse_merge_calls(a, tc, ids, names, cargs)
+            let fr: Ptr = ir_text_of(a, ir_map_find(a, first, "finish_reason" as Ptr))
+            when fr != 0 && hub_strlen(fr) > 0:
+                ptr_free(finish)
+                finish = __llm_sse_dup(fr)
+        let u: U64 = ir_map_find(a, root, "usage" as Ptr)
+        when u != 0 && ir_kind(a, u) == IR_KIND_MAP:
+            let x: I64 = ir_int_of(a, ir_map_find(a, u, "prompt_tokens" as Ptr))
+            when x > 0:
+                pu = x as I32
+            let y: I64 = ir_int_of(a, ir_map_find(a, u, "completion_tokens" as Ptr))
+            when y > 0:
+                cu = y as I32
+        ir_model_free(m)
+    # 合成一条等价 chat.completion：读侧判决仍只有 llm_resp_parse 一处。
+    # reasoning 长度必须**在**这次内部解析之后再落：llm_resp_parse 开头会把它清成 0，
+    # 提前写等于被自己的下游擦掉。
+    let a2: Ptr = ir_arena_create(64)
+    let root2: U64 = ir_map(a2)
+    ir_set_root(a2, root2)
+    let ch2: U64 = ir_seq(a2)
+    ir_append_child(a2, root2, ir_pair(a2, "choices" as Ptr, ch2))
+    let one2: U64 = ir_map(a2)
+    ir_append_child(a2, ch2, one2)
+    let msg2: U64 = ir_map(a2)
+    ir_append_child(a2, one2, ir_pair(a2, "message" as Ptr, msg2))
+    when content != 0 && hub_strlen(content) > 0:
+        __llm_put_text(a2, msg2, "content" as Ptr, content)
+    let k: I32 = 0
+    let any_tool: Bool = false
+    loop:
+        when k >= LLM_SSE_MAX_TOOLS:
+            break
+        when __llm_sse_has_slot(ids, names, cargs, k):
+            any_tool = true
+        k = k + 1
+    when any_tool:
+        let ts: U64 = ir_seq(a2)
+        ir_append_child(a2, msg2, ir_pair(a2, "tool_calls" as Ptr, ts))
+        k = 0
+        loop:
+            when k >= LLM_SSE_MAX_TOOLS:
+                break
+            when __llm_sse_has_slot(ids, names, cargs, k):
+                let it: U64 = ir_map(a2)
+                ir_append_child(a2, ts, it)
+                __llm_put_text(a2, it, "type" as Ptr, "function" as Ptr)
+                __llm_put_text(a2, it, "id" as Ptr, __llm_text_or_empty(*(ptr_add(ids, k * 8) as *Ptr)))
+                let fh: U64 = ir_map(a2)
+                ir_append_child(a2, it, ir_pair(a2, "function" as Ptr, fh))
+                __llm_put_text(a2, fh, "name" as Ptr, __llm_text_or_empty(*(ptr_add(names, k * 8) as *Ptr)))
+                __llm_put_text(a2, fh, "arguments" as Ptr, __llm_text_or_empty(*(ptr_add(cargs, k * 8) as *Ptr)))
+            k = k + 1
+    when finish != 0 && hub_strlen(finish) > 0:
+        __llm_put_text(a2, one2, "finish_reason" as Ptr, finish)
+    when pu > 0 || cu > 0:
+        let um: U64 = ir_map(a2)
+        ir_append_child(a2, root2, ir_pair(a2, "usage" as Ptr, um))
+        __llm_put_int(a2, um, "prompt_tokens" as Ptr, pu as I64)
+        __llm_put_int(a2, um, "completion_tokens" as Ptr, cu as I64)
+    let m2: Ptr = ir_model_create(a2)
+    let sl: HubSlice = json_encode(m2)
+    let n2: I32 = slice_len(sl)
+    let text: Ptr = ptr_calloc((n2 + 1) as U64, 1)
+    when text != 0 && n2 > 0:
+        ptr_memcpy(text, sl.data, n2 as U64)
+    slice_free(sl)
+    ir_model_free(m2)
+    let got: Ptr = llm_resp_parse(text)
+    LLM_LAST_REASONING_N = reasoning_n
+    ptr_free(text)
+    ptr_free(content)
+    ptr_free(finish)
+    when ids != 0:
+        k = 0
+        loop:
+            when k >= LLM_SSE_MAX_TOOLS:
+                break
+            ptr_free(*(ptr_add(ids, k * 8) as *Ptr))
+            ptr_free(*(ptr_add(names, k * 8) as *Ptr))
+            ptr_free(*(ptr_add(cargs, k * 8) as *Ptr))
+            k = k + 1
+        ptr_free(ids)
+        ptr_free(names)
+        ptr_free(cargs)
+    return got
+
 fn llm_response_set_err(resp: Ptr, code: I32, msg: Ptr):
     when resp == 0:
         return
@@ -780,7 +1051,11 @@ fn llm_chat(req: Ptr) -> Ptr:
         ptr_free(unit)
         when rc == 0:
             tool_heap_free(body)
-            let got: Ptr = llm_resp_parse(reply)
+            let got: Ptr = 0 as Ptr
+            when v.stream != 0:
+                got = llm_resp_parse_sse(reply)
+            else:
+                got = llm_resp_parse(reply)
             tool_heap_free(reply)
             when got == 0:
                 llm_response_set_err(resp, LLM_ERR_PARSE, "响应解析失败" as Ptr)

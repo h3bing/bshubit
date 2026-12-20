@@ -515,9 +515,254 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
   `blockN.*` 外另出结构化 `meta.<key>` 字段；`doc_convert_matrix` 新增
   docjson→yaml 判据。TREE→PROSE 方向未做（markdown 编码不承载 META）。
 
+### 2026-12-20 Windows 构建链修复与门禁加固（实测）
+
+合并 `origin/master`（`49877d2..b4185b0`，17 提交）后在本机（Win10 + MinGW-w64 + 仓内 tcc/）实测得到的修复项；
+本地未提交改动与远程重叠的按「远程为准」恢复，备份留在 `.temp/pre-merge-backup/`（不入库）。
+
+- **Windows 构建阻断：生成 C 的形参名撞 Windows 头宏**（D-35）：远程新入库的
+  `L4-domain/media/hub_mat4.bs:hub_m4_perspective` 形参叫 `near`/`far`，
+  `tcc/include/winapi/windef.h:66-67` 把这两个词 `#define` 成空 ⇒ 生成的 `double near`
+  被预处理成 `double`，tcc 报 `<string>:136509: error: identifier expected`，
+  `mingw32-make bootstrap` 停在 `bin/bsagent`。形参改名 `nn`/`ff`，view 字段
+  `hub_camera` 的 `near`/`far` 改 `znear`/`zfar`；`tests/cases/scene3d.bs` 的同名测试函数
+  `near` 改 `near_f`（`PASS=1`）。六件交付物重建成功。
+- **`tests/deps_preflight.sh` 补 Windows 分支**：认 `mingw32-make`（或 GNU make）/
+  `python3` 或 `python` / `nm` / `ar`，libtcc 走仓内 `tcc/libtcc/libtcc.h`、
+  `tcc/libtcc/libtcc.a`（导入库符号 `I __imp_tcc_new`）、`tcc/include/stddef.h`、
+  `tcc/lib/libtcc1-64.a`、`tcc/libtcc.dll`。修前 `mingw32-make` 默认目标 `all: deps …`
+  第一步就红（脚本只认 Linux 布局）。实测 `mingw32-make deps` ⇒ `ERROR=0 WARN=1` / `RESULT: PASS`。
+- **Makefile（Windows）选 Git Bash 而不是 WSL 转发器**（D-23）：`BSH` 优先用 8.3 短路径
+  `C:/PROGRA~1/Git/bin/bash.exe`（无空格，cmd 可直接执行；引号会被 mingw32-make 剥掉、
+  把 Git/bin 塞进 PATH 又会让 make 改用 sh 跑 cmd 语法配方 ⇒ 两次实测都失败后定稿）。
+  `make test` 的 ASan 档在缺 `bin/bscc-asan.exe` 时显式跳过；`clean` 补删 `bsclient`。
+- **`tests/name_uniq.sh` 第二判据扩面**：Windows 撞名从「顶层 `fn`/`let`/`const`」扩到
+  **形参、局部 `let`/`const`、view 字段**（生成 C 里它们同样进普通标识符命名空间）；
+  宏分对象式/函数式（`max`/`min` 不再误报）；typedef 只取被声明的名字并能处理
+  `typedef struct {…} A, *LPB` 与函数指针形参表；路径归一成正斜杠（修 Windows 原生
+  python 下前缀判据失明、`bs_top_names` 掉到 143）；Python 输出转 UTF-8（防 GBK 崩溃）。
+  改后实测 `bs_identifiers=16643 | collisions=0`；临时注入 `near`/`far` ⇒ `collisions=2`/
+  `RESULT: FAIL`，还原 ⇒ PASS。
+- **注入基线补齐**（`tests/inject_base_sync.sh` 由红转绿）：远程改了 `csv.bs`/`latex.bs`/
+  `rst.bs`/`xml.bs` 与 `tests/cases/latex.bs`/`rst.bs`/`xml_ns.bs` 而未同步 6+1 份
+  `tests/data/*_base.bs`；按「基线 = 被验对象逐字节副本」补齐 → `pairs=150 diff=0`。
+- **`tests/l123_consumers.py` 输出转 UTF-8**：Windows 管道默认 GBK，台账里的 `★`/`⚠`
+  触发 `UnicodeEncodeError` 把工具 rc 变成 1（门禁假红）；实测转码后 `RESULT: PASS`。
+- **D-34 进展（待 Linux 实跑验证）**：`all_gates.sh` 在 `setsid` 可用时改用
+  `cross_pg_timeout` 组级杀（TERM → 3 秒宽限 → KILL）；`inject_gate_bite.py` 安装
+  SIGTERM/SIGINT/SIGHUP 处理转 `SystemExit`，让 finally 逐条还原。Windows Git Bash
+  无 `setsid`，该路径仍退回 plain `timeout`。
+- **已知残留**：仓内 `tcc/libtcc.dll`（0.9.27）在 `tcc_compile_string` 报 C 错误后
+  在 DLL 内 0xC0000005 崩溃（不是 bscc 返回路径），本轮用「门禁拦住非法标识符」前置
+  规避，未修 DLL。
+
+### 2026-12-20 Windows 全量回归（第二轮，实测）
+
+`powershell -File tests/run.ps1 -TempRedirect`（Windows 原生驱动器，396 案）收尾
+**PASS=351 FAIL=1 SKIPPED=44（SCOPE=396 ✓）**；唯一 FAIL 是 `lz4_bzip2_roundtrip`
+（本机 `python3` 缺 `lz4` 包，外部依赖红）。逐项修复如下：
+
+- **LSP 跨文件定义在 Windows 恒 null**（`tests/bslsp_features.sh` 26 项红 1 项）：
+  `L5-pipe/lsp_pipe.bs` 的 `lp_dir_of` 只认 `/`，Windows `file://C:\...` 去前缀后目录解析
+  退回整条路径；同时 `lp_import_decl` 把含 `\` 的路径直接塞进 JSON 未转义（响应非法
+  JSON，客户端读不到）。改：分隔符认 `/` 与 `\`；URI 路径走 `lp_jesc`。`bslsp_features`
+  **26/26 PASS**。
+- **`/tmp` 工作区的工具调用全失败**（`agent_anim`/`agent_run`/`agent_sched`/
+  `agent_tree_prompt` 等）：`hub_realpath` 没走 `bscc_w_path`，`_fullpath("/tmp/ws")`
+  与真实落盘 `%TEMP%\ws` 不可比 ⇒ 围栏判 `NOROOT`/越界。改 `hub_realpath` 先经
+  `bscc_w_path`（与 fopen/mkdir 同口径）。同族修复：`agent_bench`/`agent_loop_min`/
+  `agent_host`/`agent_tools` 等全部转绿。
+- **UTF-8 中文路径打不开**（`doc_formats_pdf_manual` 12 格全 0）：Windows 窄字符 API
+  按活动代码页解释路径，BS 源码文件名是 UTF-8 ⇒ `_wfopen` 等宽字符 API + 
+  `MultiByteToWideChar(CP_UTF8)`（`bscc_runtime.h` 新增 `bscc_w_wpath/bscc_w_fopen`，
+  覆盖 fopen/readfile/writefile/exists/size/remove/chmod/mkdir/rmdir/rename）。实测
+  `doc_formats_pdf_manual` **12/12 PASS**。
+- **Windows DNS 解析降级 + ws2_32 懒载入**（`tls13_con_gate` 3 档红）：tcc 分支的
+  `hub_gethostbyname` 只认点分十进制，`localhost` 恒失败；且 `GetModuleHandleA` 在
+  `ws2_32` 尚未载入时回 0。改：`hub_wsa_ensure` 补 `LoadLibraryA("ws2_32.dll")`；
+  fallback 走 `GetProcAddress("gethostbyname")` 并格式化 IPv4 点分串。`tls13_con_gate`
+  **9/9 PASS**。
+- **注入题/门禁的 Windows 适配**：
+  - `tests/tools/hl_limit_check.py` 小结显式 UTF-8 写出（`deflate_roundtrip` 整行
+    乱码转绿）；
+  - `tests/cases/agent_tools.bs` 平台分支把 `true` 换成 `exit 0`（cmd 无 true），
+    `tests/expected/agent_tools.windows.out` 同步（工具数 18、t8 两行、Windows t9-bash）；
+  - `tests/cases/net_ws_pipe.bs` / `net_mqtt_pipe.bs`：Windows 无 fork（`hub_fork=-1`），
+    服务端改用 cmd `start /b` 起后台 python；此前分别崩溃/假红；
+  - `tests/tls13_con_gate.sh`：MSYS/Git Bash 把 `-subj "/CN=..."` 改写成
+    `C:/Program Files/Git/CN=...`，改为 MSYS 下 `//CN=...`（其他平台保持 `/CN=`）；
+  - `tests/cases/scene3d.bs` 测试函数 `near` → `near_f`（同 D-35）。
+- **`.gitattributes` 钉 `*.json eol=lf`**：`resource/icons.json` 等被 `core.autocrlf=true`
+  检出成 CRLF（45363→45364 字节），`gui_icon` 金标红；补规则并把已 CRLF 化的 16 份
+  跟踪 JSON 还原为 LF。
+- **自举编译器大闭包注解表溢出（C ≡ bscc 差分）**：`bshost` 重建 `bsagent` 失败
+  （`too few arguments`）且 `bor_gate` 红 `bor.bsagent`。根因：`semacore.bs` 的
+  `SM_ANNCAP=262144` 在 bsagent 闭包写满后**静默丢弃**后续类型标注，codegen 看不到
+  实参/返回是 view（`buffer_ensure(b,n)`、`b.header = hub_header_create(...)`、
+  `cli_parse((char*)(spec))`）。改：`SM_ANNCAP=1048576`；`codegencore.bs` 的调用实参/
+  调用返回/赋值 RHS/类型转换统一 `cg_tya`（标注缺失时回退 `sm_exprtype`）。实测
+  `bshost --emit-c` 与 `bscc --emit-c` 的 bsagent 产物 **0 字节差异**；`bor_gate`
+  **7/7 PASS**；`bshost_fixed_point` PASS。
+- **门禁（Windows 上已实跑通过）**：`name_uniq` `debt_ledger` `utf8_out` `runtime_sync`
+  `no_line_continuation` `errors` `parser_diag_gate` `view_layout_gate` `l123_consumers`
+  `runtime_unused_gate` `inject_base_sync` `lexer_cross` `parser_cross` `bshost_failmodes`
+  `diag_utf8` `diag_bytesync` `xref_ledger` `qr_png_ref` `memory_wired` `doc_index_sync`
+  `http2_frames_gate` `gui_hot_reload_gate` `bsclient_pages_gate` `heapguard_gate`
+  `crypto_crosssign` `tls13_con_gate` `bslsp_features` `bshost_fixed_point` `bscc_ident`
+  `agent_llm_wired_stdio` `agent_reason_frame` `agent_pure_text` `bor_gate`
+  `gui_selfplay_gate` `tool_count_sync` `hygiene_scan`；仅 `subtitle_aref_gate` 因缺
+  `pysrt/webvtt-py` 红、X11 两道与 `compression_gates` 等重型门未在本轮跑。
+- **环境边界**：本机 `TEMP=%TEMP%` 被安全软件拦——不传 `-TempRedirect` 时写 `/tmp`
+  （映射 %TEMP%）的案假红（docx 提取/图片/agent 工具等）；`run.ps1` 已有该开关。
+
+### 2026-12-20 缺口补齐（评价轮）
+
+- **T-DOC-05 CSV 余下四格落地**：`L4-domain/codec/document/csv.bs` 新增
+  `csv_decode_opts2(opt, data, n, flags)`（旧 `csv_decode` / `csv_decode_opts`
+  等值 flags=0，行为不变）：`CSV_FLAG_BOM=1` 剥 UTF-8 BOM、`COMMENT=2` 行首 `#`
+  整行注释（引号字段内不生效）、`BLANK=4` 跳过完全空行、`ALIGN=8` 短行补空到
+  columns 数（长行不截断）。门禁 `tests/cases/csv_dialect.bs` 75→97 判线全绿；
+  `inject_csv.py` 13/13 承重（修 `引号写死 34` 注入命中第一处 bound 分支而非
+  parse 分支的老问题）；`inject_csv.py` 读写改显式 UTF-8（Windows CP936 下
+  读 UTF-8 源直接 UnicodeDecodeError）；`tests/data/csv_inject_base.bs` 同步。
+  余下「按方言注册具名 codec」仍在 gap 表记名（未收）。
+- **Windows CI 入口补齐**：`.github/workflows/ci.yml` 新增 `windows-smoke`
+  job（MSYS2/MinGW-w64 + setup-python + python3 shim + `mingw32-make deps/bootstrap`
+  + `run.ps1 -TempRedirect`；首次上 CI 先 `continue-on-error: true`，等 GitHub 上
+  一次全绿日志再转硬性）；Makefile 新增 `test-win` 目标。
+- **文档对账**：README §八 改正平台状态（Windows 全量实测读数）、去掉
+  「gui_eventq/gui_frame_loop 未落地」与 §12.1 自相矛盾的说法（改为未单独成模块：
+  路由在 `gui_app_route/gui_interact`，帧循环在 `gui_app_run()`）、DEBT 条数 25→36；
+  `DEBT.md` D-27 补 2026-12-20 进度（① image_url / ④ reasoning_content 代码已落，
+  余 ② stream / ③ response_format）、D-36 补 CI job 进展。
+
+### 2026-12-20 LLM 通道 stream / response_format 落地（实测）
+
+DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，门禁与联机门双钉：
+
+- **请求侧**：`LlmRequest` 新增 `stream: U8 @72`（原恒 false）与 `fmt_raw: Ptr @80`
+  （RAW JSON 对象文本），`LLM_REQUEST_SIZE` 80→88；配套 `llm_request_set_stream`
+  与 `llm_request_set_response_format`（复制调用方原文，空 = 不设该字段）。
+  `llm_req_serialize` 仅在两格非默认时才多写字段 ⇒ **默认请求体逐字节不变**。
+  `response_format` 走 RAW 注入而非拆字段，与 `parameters`/`tool_calls` 回填同一手法，
+  原样嵌入、不被二次转义。
+- **响应侧**：新增 `llm_resp_parse_sse(body)`——逐 `data:` 帧解码（容忍一个前导空格、
+  CRLF/LF、`data: [DONE]` 收尾），`delta.content` 分片累加、`delta.reasoning_content`
+  累长、`delta.tool_calls` 按 `index` 归位（id/name 取首现、arguments 逐段拼接）、
+  finish/usage 取末帧，最后**合成一条等价 chat.completion 再交给既有 `llm_resp_parse`**，
+  读侧判决仍只有一处（不复制第二套语义）。无 `data:` 或空体自动回落定长解析。
+- **门禁**：`tests/cases/agent_llm_min.bs` 新增 t7/t8（默认形状不变 / `stream:true` /
+  `response_format` 原样嵌入且未被二次转义 / SSE 合成出 content+tool_calls+usage /
+  端点无视 stream 时回落定长解析）与 CRLF 行尾单测；`tests/agent_http_roundtrip.sh`
+  新增 h9（mock 回 `text/event-stream`+chunked）⇒ 实测 `PASS=1 FAIL=0` 与
+  `OK (10/10)`。**反向注入**：把 `llm_request_set_stream` 改成空实现，金标立刻转红
+  （t7 判线 mismatch）后回滚复绿——新判线确实在承重。
+- **边界（未做）**：EOF 型 SSE（无 Content-Length 且连接不断）会等满一次交换总时限才收手，
+  故流式要求上游用 chunked 或发完即关；逐 token 推给界面需另立回调通道，本层没有，不做半截。
+
+### 2026-12-20 GUI 真窗口实测（Windows · bsclient）
+
+在 Windows 桌面真窗口跑 `bin/bsclient.exe --window --size 1000x700`，用真实鼠标/键盘事件逐步
+点测（手风琴六段 / 输入框 / 主题 / 滑块 / 复选框 / 页签 / 会话行 / 发送），修复以下实测缺陷：
+
+- **`agent_channel` 在 Windows 无法拉起 bsagent**（真窗口顶栏永远「连接 agent 中…」）：
+  `hub_sys_pipe`/`hub_fork`/`hub_fdopen`/`hub_fd_read` 在 Windows 全为 `-1/0` 桩。新增
+  runtime `hub_spawn_io`（Windows：`CreatePipe` + 可继承句柄 `CreateProcessA` +
+  `_open_osfhandle` 转 CRT fd + PID→HANDLE 表；POSIX：`pipe+fork+dup2+execvp`），并补齐
+  `hub_waitpid`/`hub_kill`/`hub_pipe_ready`/`hub_fd_read`/`hub_fdopen`/`hub_fd_set_nonblock`
+  的 Windows 分支；`agent_channel.bs:agent_spawn` 统一走它。实测 `已拉起 bsagent pid=…`、
+  `会话已建立 sid=s1`、`发送 prompt rc=3`（无模型配置时 agent 回 method failed，客户端记账）
+  真窗口链路跑通。
+- **空输入框/多行输入框整件隐形**：`gui_input_line_draw` / `gui_input_multi_draw` 在树文本
+  缺席（`gui_input_src` 回 0）时直接 `return GUI_ERR_OK` —— 字段脸与 placeholder 都不画，
+  账号页「用户名/密码」、模型页「端点 URL」、聊天输入框全部不可见。改为空串继续走字段脸 +
+  占位提示（无 placeholder 的空件保持旧契约，`gui_render_headless` 1622/1623 不变）。
+- **点击被隐藏子树吞掉**：`gui_widget.bs:widget_hit_deep` 只靠叶子 hit 判 `visible`，却先
+  递归进不可见子树；折叠段隐藏的 `sb.acct.user` 等仍留在树里，真窗口点「模型」标题被吞成
+  `点击 sb.acct.user`。改为入口先判自身 `visible==0` 直接回 0。
+- **手风琴默认展开账户**：`hub_getenv` 未设置时回空串而非 NULL，`bc_accordion_init`
+  只判 `ov != 0`，空串经 `bc_parse_int` 得 0 → 默认展开第 0 段，违反「六段全收」契约。
+  改为 `ov != 0 && hub_strlen(ov) > 0`；无头/真窗口默认现在六段全收。
+- **会话行点击不回填输入框**：`gi_event_scroll` 对非滚动条的 DEV_UP 回 0，`gui_app_route`
+  不调应用处理器；列表行（label/table 格子）点击永远到不了 `bc_on_event`。改为列表消化
+  非滚动条抬手（返回 1，上层拿 hit 的 id）。真窗口实测「第二轮 · SVG 平滑」回填输入框；
+  `gui_interact_graded` 金标 routed 62→64 同步。
+- **实测复核（真窗口）**：六段全收 → 点设置展开/点高级切换文案/复选框勾选消失/滑块移动；
+  账户输入 `alice` 可键入、登录切到对话；会话行回填；发送清空输入框并收到 agent 失败回执
+  日志。`gui_selfplay_gate` / `bsclient_pages_gate` / `gui_hot_reload_gate` 复跑 PASS；
+  `run.ps1 gui_` 19 PASS（含 `gui_render_headless` 在按占位口径收窄后 PASS）。
+- **`hub_getenv` 空串口径审计（同族缺口补齐）**：runtime `hub_getenv` 未设置回**空串**而非
+  NULL，只判 `ptr != 0` 会把「未设置」当「已设置」——本轮修掉三处：`bs_agent.bs` 的
+  `BSAGENT_AUTH`（空串会经 `llm_wire_build` 发出空 `Authorization:` 头）、`gui_demo_tabs.bs`
+  的 `BS_GUI_TIMING`（分段计时探针默认恒开，违背「默认静默」）、`bsclient.bs` 的 `BS_SLOW_MS`
+  补 `hub_strlen>0` 守卫；`hub_process.bs:proc_env_get` 按契约把未设置/空值统一回 NULL；
+  `bscc_runtime.h` 的 `hub_getenv` 加口径注释。`gui_backend.bs` 删掉重复的 IME
+  `when t == 11 || t == 12` 死块。
+- **新增回归案 `tests/cases/gui_bsclient_hit.bs`**（6 判线）：钉住 `widget_hit_deep` 不进
+  不可见子树、`proc_env_get` 未设置回 NULL 两格（Windows `run.ps1 =gui_bsclient_hit` PASS）。
+
+### 2026-12-20 D-20 libtcc 报错即崩：Windows 实测复现 + 子进程隔离
+
+`bscc` 在 Windows 上编译失败时不是干净报错而是 SIGSEGV（rc=139），把 tcc 的真错误
+埋在崩溃后面。此前只在 Linux 验过（不崩），Windows 触发路径一直挂账未复验；本次
+本机 MSYS/MinGW gcc 13.1 构建后**当场复现**并修掉。
+
+- **证据**：`tests/compiler_robustness.sh` 第 7 条修复前 rc=139；最小探针 + gdb 回溯
+  定死在 `tcc/libtcc.dll` 内 `tcc_error → _setjmpex → RtlRaiseStatus` —— 是
+  **libtcc 0.9.27 自己在报错路径上崩**，内存串与文件两种调用同崩、静态归档同崩。
+  MinGW GCC 13 不支持 `__try/__except`，进程内拦不住 ⇒ 只能**子进程隔离**。
+- **修法**（`bootcompiler/compiler.c`）：新增 `compile_via_tcc_child()` 与隐藏档
+  `--tcc-child-c <c文件> <out>`；Windows 下 `compile_c_to_exe` 一律走子进程，
+  父进程只收退出码——崩溃码（≥128 / 高位）额外印「libtcc 在编译失败路径上崩溃
+  （已知缺陷 D-20）；上面 tcc 的原文才是真错误」。临时 C 另经新函数
+  `create_temp_at()` 落到**输出文件所在目录**，绕开本机杀软对原生进程写 `%TEMP%`
+  的 EACCES=13（§320）；门禁侧同步把 TEMP/TMP 指向仓库 `.temp/` 并用
+  `cygpath -w` 导出给原生子进程。
+- **读数**：坏档 `--run` 现在 **rc=1**，stderr 出 `<string>:8: error: identifier expected`
+  与崩溃码 `3221225477`；好档 `-o`/`--run` 正常。`bash tests/compiler_robustness.sh`
+  ⇒ **PASS=7 FAIL=0 SKIP=1**。反向注入证判线承重：关掉隔离重跑同一坏档，
+  当场 **rc=139**。`make bootstrap` 六件经子进程路径重建成功，
+  `gui_real_click_gate` / `bsclient_pages_gate` / `run.ps1 =gui_` 复绿。
+
+### 2026-12-20 D-37 bsclient 真窗口自动门禁（Windows 臂落地，实测）
+
+把上一节的「人工点测」变成可复跑的门禁。核心难点是**点击坐标不能写死像素**：手风琴切换
+即时置子件 `visible`、布局盒却要等下一遍 repaint 才更新，处理中的 dump 还是旧盒。
+
+- **产品侧量具（env 门控、默认静默）**：`L6-app/gui/bsclient.bs` 新增 `BS_GUI_BOXES`——
+  开启后每份「按帧 dump」打印 `box <node_id> x y w h`（`visible` 且非容器节点），
+  折叠段读 impl@0 的展开位决定子件是否计入；`bc_on_event` 顶部与 `bc_run_window` 首帧也各打一份。
+  两处输出都补 `hub_fflush(hub_stderr())`——C 运行库 stderr 重定向到文件是**块缓冲**，
+  进程存活时日志根本落不了盘（这是探测期「结构盒全缺席」的真因）。逐帧触发用
+  `gui_app_presents()` 计数变化（`gui_app_frames()` 实测恒 1，不能用）。
+- **驱动**：`tests/tools/gui_win_drive.py`（ctypes `user32`）——`find/info/origin/click/key/type/
+  diffcrop/shot`；click 发 `WM_LBUTTONDOWN(MK_LBUTTON)`+`UP`，type 逐字 `WM_CHAR`；
+  `diffcrop` 用 `GetWindowRect`+`ClientToScreen` 现算客户区原点在图像里的像素位再裁剪比对。
+- **门禁**：`tests/gui_real_click_gate.sh`（已进 `tests/all_gates.sh`，上限 240 秒）启动
+  `bin/bsclient --window --size 1000x700`，经真 WNDPROC→route 链断言六件事：
+  ①结构盒 ct.in/ct.send + 六个折叠头齐现；②逆序循环点开六段、各自子件盒出现
+  （chat 锚放宽为宽>0）；③点用户框键入 `alice` 前后同盒 `diffcrop` >20；④建议「发送」
+  出 `发送 prompt rc=`；⑤先展开 chat 再点会话行、输入盒 `diffcrop` >20；⑥`WM_CLOSE`
+  收口 `窗口退出 rc=0`。**内置对照臂**：往首份 dump 塞一个残值盒，同一判据必须判红。
+- **实测读数**（2026-12-20 本机 Windows）：`hwnd=16647136`、首份 dump **45 行**、
+  结构盒 `ct.in=330 516 646 96 ct.send=880 652 96 40`、初始 dump 无收起子件残留、
+  六段折叠逐一出盒（如 `sb.chat.r1=8 80 300 26`）、对照臂判红、`alice diffcrop=193`、
+  `bsclient: 发送 prompt rc=3`、会话行回填 `diffcrop=754`、
+  `窗口退出 rc=0 帧=1 present=21 事件=28` ⇒ `RESULT: PASS`。
+  回归：`bsclient_pages_gate`（四主题×三尺寸 + 负臂）与 `run.ps1 =gui_bsclient_hit`
+  均 PASS。
+- **平台边界（诚实挂账）**：本臂只覆盖 Win32。D-37 判据要求的 Linux Xvfb(xdotool) 对照
+  **未落**（CI 未装 xdotool、本机无 DISPLAY，无法验证）；非 Windows 上该门直接 FAIL
+  并明说「Linux/Xvfb 臂未落」，不 SKIP。像素快照以「同一控件盒前后裁剪 diffcrop」替代
+  整图金标（更抗主题/时序噪声）。
+
 ### 测试与门禁
 
-- 一键门禁 **41 道**：`bash tests/all_gates.sh`（每道自判 `RESULT: PASS/FAIL`，
+- **X11 两道按平台显式 SKIP**（2026-12-20，D-36 半边）：`gui_x11_clip_gate.sh` / `gui_x11_key_gate.sh`
+  顶部加平台边界——非 Linux 且既无 `DISPLAY` 又无 `xvfb-run` 时印明原因并回 `RESULT: SKIP`（exit 0），
+  不再静默照跑（无 X 服务必然红在连接处，读起来像实现坏了）。本机 `uname=MINGW64_NT-10.0-19045`
+  实测两道均 SKIP；Linux 侧行为一字未改。聚合器把 SKIP 单记一档「今天没看这一格」。
+- 一键门禁 **42 道**（2026-12-20 D-37 起，此前 41）：`bash tests/all_gates.sh`（每道自判 `RESULT: PASS/FAIL`，
   道数以 `GATES` 数组现算；头部清单与数组由脚本自带自检核对）
 - 全量回归 `bash tests/run.sh`：金标逐字节比对 + 收尾 `SCOPE=` 守恒行
   （`PASS + FAIL + SKIPPED` 必须等于发现总数）
@@ -543,3 +788,91 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 - 主项目：MIT（`LICENSE`）
 - 内嵌 TCC 运行时：LGPL-2.1（`tcc/COPYING` 全文与 `tcc/THIRD_PARTY_LICENSES.md`，
   其中写明**源码获取途径** —— 分发时这是义务，不是可选项）
+
+> AI生成
+
+### 2026-12-20 bsclient `--user` 档案填充修复 + 第 43/44 道门禁（实测）
+
+**缺陷**：`bin/bsclient --user <uid>` 时账户 / 模型 / 会话 / 记忆四块**完全不上屏**，
+面板上永远是页面自带的示例文案。根因在 `L6-app/gui/bsclient.bs` 的 `bc_user_fill`：
+它按**页下标**分派到 `lg.* / ss.* / md.* / mm.*` 这些只存在于 `pages/archive/*.json`
+的控件 id，而客户端实际只加载 `pages/app.json`（`page=app.main`，id 全是 `sb.*` / `work.*`）
+⇒ 填的节点一个都不存在，而日志照样印「已填充 1 页用户数据」（统计的是**重新编码写回的页数**，
+不是真正改动的节点数 —— 这个计数口径本身也是误导）。
+
+**修法**：
+- 新增 `bc_page_ident`（读帧根 map 的 `page` 文本）并按**页名**分派（`bc_fill_page`）；
+- 新增 `bc_put_txt`：`sb.acct.user` / `sb.model.ep` 这两个输入框在帧里**没有 `v` 键**，
+  用 `ir_text + ir_pair + ir_append_child` 补键后再写；
+- 顺带修**真假混排**：用户会话 / 记忆不足 4 / 2 条时，余下的行原本留着页面示例文案
+  （「第二轮 · SVG 平滑」），现在按实际条数**清空**；
+- `--dump` 增加不截断的 `--dump-full`（原版只打前 8192 字节，人看够用、机器判据没法解析），
+  且 dump 不再挂在「有没有 `--user`」下面 —— 不带 `--user` 的对照臂也要能读数。
+
+**新增门禁 `tests/bsclient_user_fill_gate.sh`（第 43 道）**：整帧 JSON 按控件 id 取 `v` 值。
+正臂 demo / default 各验 5 个字段；不足行必须为空；对照臂（不带 `--user`）必须是页面原文案；
+灵敏度臂两份帧必须不同且互不含对方模型名；负臂（未知用户）必须照常渲染且不泄漏任何真实用户数据。
+裁判 `python3` 不在场即红。实测 `RESULT: PASS`（7.0 秒），`bsclient_pages_gate` 复绿。
+
+**CI 入口漂移修复 + 第 44 道 `tests/ci_entry_sync.sh`**：
+- `.github/workflows/ci.yml` **此前从不调用 `tests/ci.sh`** —— ci.sh 头注写着「判定逻辑收在一处，
+  yml 只负责调它」，而三个 job 各自重写一套命令；ci.sh 里的依赖预检 / 入仓卫生 / 工具数 /
+  欠账账本 / 引导器健壮性在 CI 上从未跑过。现 `gates` job 改为 `bash tests/ci.sh --gates`
+  （该 job 本就 `continue-on-error`，不会把必须绿的 `build-and-smoke` 带红）；
+- ci.sh 的产物自检写死「五个二进制」，而 `make bootstrap` 交付**六件** —— `bsagentgui` 与
+  `bsclient`（正是本节修的那个交付件）没人验。现清单从 Makefile 的 `bootstrap:` 行**现算**；
+- ci.sh 头注写死「全部 42 道门禁」，加门后即成错句 —— 改为「道数以 GATES 数组现算」；
+- 新门禁三条判据均做过反向注入：只删 yml 的 run 行（留注释与 step 标题）时，第一版判据
+  （`grep tests/ci.sh`）**照样绿** —— 已收紧为「必须有一条 run 行真的执行 tests/ci.sh」。
+  实测 `RESULT: PASS`（0.35 秒）。
+
+一键门禁自此 **44 道**（`tests/all_gates.sh`，道数以 `GATES` 数组现算）。
+
+### 2026-12-20 — 文生图模型通道（`image` 工具）+ 动效 GIF 导出
+
+**新增 `image` 工具（第 19 件）**，补上此前「文生图只有 SVG/PNG 渲染、没有模型通道」那一格：
+
+- `L6-app/agent/media/image_gen.bs`（新增，纯函数半边）：`img_req_serialize`（`response_format`
+  恒 `b64_json`；缺省 `size=1024x1024`、`n=1`）、`img_resp_parse`（b64_json / url / 各种坏形状
+  各说各的，端点 `error.message` 原文带上）、`img_decode_b64`。
+- `L6-app/agent/tools/tool_image.bs`（新增）：端点配置全走环境变量
+  （`BSAGENT_IMAGE_HOST/_PORT/_PATH/_KEY/_MODEL/_TLS`），缺哪一项就说缺哪一项；
+  **密钥永不进任何返回文本或日志**；出参路径先过路径围栏再发请求；
+  b64 分支落盘回「路径 + 字节数」，**端点只回 url 时如实回地址、不下载**（不假装支持）。
+- 离线用例 `tests/cases/agent_image_gen.bs`（33 判线，覆盖转义、JSON 往返、11 种响应形状、
+  PNG 魔数、非法 base64）；端到端门禁 `tests/agent_image_roundtrip.sh`（**第 45 道**）：
+  本地 mock 往返，验请求体形状、b64 落出真 PNG（69 字节）、url 分支不落盘、端点 error 原文、
+  缺 prompt/out 当场 schema 错、密钥进得了线但进不了输出。实测 `RESULT: PASS`。
+- 工具数 18 → 19：`tests/cases/ckb_tools.bs` 与两份 `agent_tools` 金标同步，`tool_count_sync` 复绿。
+
+**`anim` 工具补 GIF 导出**：`out` 后缀定编码器（`.apng`/`.png` → APNG，`.gif` → GIF），
+**未知后缀当场拒绝**（不猜编码器）；`agent_anim` 判线 5 → 9（Pillow 核验 `gif frames=2`、`apng frames=2 RGBA`）。
+
+一键门禁自此 **45 道**（`tests/all_gates.sh`，道数以 `GATES` 数组现算）。
+**未验**：真实图片端点的 live 往返（需外部服务与密钥，仓内不落）。
+
+### 2026-12-20（补记）— 工具数漂移的第二课：量具要对它要抓的形状都看得见
+
+上面那一节把工具数 18 改 19 时，**五个用例的硬编码断言没有同步**（`agent_bench` /
+`agent_cancel` / `agent_plan` / `agent_sched` 的 `agent_tool_count() == 18`，以及
+`tc_tool_mail` 的 `chk(n == 18, 1)`），全量回归当场红 7 案。两件事一并修：
+
+- **系统提示词骨架 `PB_SKEL_2` 补宣告 `image`**（`prompt_tool_align` 抓的就是
+  「注册了但骨架没宣告 = 模型看不见这件工具」）；骨架变长 ⇒ `prompt_build` 里
+  `t3.bytes`（3200→3345）与 `t14.floor-pinned`（2912→3057）**连着原因一起改**，
+  两份金标同步。`agent_loop_min` 首行 `tools=18`→`19`。
+- **`tests/tool_count_sync.sh` 此前只认一种写法**（`tool_registry_init(), <数>`），
+  对 `agent_tool_count() == <数>` 与「变量接 init 返回值再比」**完全失明** ——
+  也就是说，§346 那一族漂移它只防住了三分之一。现三类写法都算断言点，
+  **任一类为零即判红**（不许靠另一类凑数读成绿）；反向注入逐类验过会红。
+  实测 `实际=19 断言点=6（init 1 + count 4 + 变量 1）不符=0`。
+
+教训与 §207 的 `[a-z_]` 漏数字同源：**量具的静默通过比量具的报错更危险**。
+
+**全量回归读数（2026-12-20 本轮）**：`tests/run.ps1 -TempRedirect`
+`SCOPE=398`（比上一轮 397 多 1 = 新增 `agent_image_gen`）、`SKIPPED=44`。
+两遍的差别如实记在这里：
+- 第一遍（工具数 18→19 刚改完）`PASS=347 FAIL=7` —— 工具数字面量 5 处 + `prompt_tool_align` + `tc_tool_mail`；
+- 第二遍（修完上面 7 案后）`PASS=353 FAIL=1` —— 只剩 `agent_host` 的 `t29.row-is-render`
+  （提示词字节数 3360→3505，随骨架变长）；该金标修完后**单案复跑 PASS**，
+  第三遍整集复跑（修完该金标之后）：**`PASS=354 FAIL=0 SKIPPED=44 SCOPE=398`**。

@@ -47,7 +47,8 @@
 - [~] reasoning_content 记账：解析并记录最近一次 reasoning 的**长度**（`llm_last_reasoning_len`，agent_llm_min 判据），正文仍不回灌；把它接进遥测/成本报表未做。
 - [~] 多模态输入 / 流式（D-27）：图像回灌闭环（`USER_RAW` wire + `read` 附图）、`doc` 渲染 PNG、
   文生视频 v1（`anim` 工具：时间轴脚本 → 四类素材 → APNG）已落地；视频 URL 输入、SSE 流式未做。
-- [~] 文生视频：v1 完成（`timeline` 25 判线）；剩 `rot/scale`、音轨、GIF/MP4 导出、素材缓存。
+- [~] 文生视频：v1 完成（`timeline` 25 判线）；**GIF 导出已落**（2026-12-20，`anim` 按 `out` 后缀选编码器，未知后缀当场拒绝，`agent_anim` 扩到 9 判线）；剩 `rot/scale`、音轨、**MP4/H.264 容器与编码器（仍缺）**、素材缓存。
+- [x] 文生图模型通道（2026-12-20）：`image` 工具（第 19 件）—— 提示词 → OpenAI 兼容 `images/generations` → `b64_json` 解码落盘；端点只回 url 时如实回地址、不下载。纯函数半边 `L6-app/agent/media/image_gen.bs` 有 33 条离线判线（`agent_image_gen`），端到端有第 45 道门 `tests/agent_image_roundtrip.sh`（本地 mock 往返 + 请求体形状 + 密钥不外泄）。**未验**：真实端点 live 往返（需外部服务与密钥，仓内不落）。
 - [x] MCP 工具来源：`HubSubproc`、客户端协议层、`mcp` 网关工具（第 16 件）+ 服务器登记表 + `bsagent --mcp` 启动配置、Sculta 实测全部完成；按服务器/工具的风险放宽未做（默认最严）。
 - [~] 子智能体：进程外驱动器 + 预算切分 + `task` 工具（第 17 件，`agent_task` 门禁）已落地；只读硬隔离、取消级联、并行分支未做。
 - [~] 评测：简单生成 n=3 → **3/3 成功**（102k/213k/320k token，方差约 3 倍）；其余档仍 n=1；`agent_bench_live` 仍应挂 CKB。

@@ -18,8 +18,24 @@ cd "$(dirname "$0")/.." || exit 1
 [ -x "$BSCC" ] || { echo "!! 被测件不存在: $BSCC"; echo "RESULT: FAIL"; exit 1; }
 ABS_BSCC="$PWD/$BSCC"
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/bshub_rob.XXXXXX") || { echo "!! 无法创建临时目录"; echo "RESULT: FAIL"; exit 1; }
+# ★§320 的环境绕行（与 tests/run.ps1 -TempRedirect 同一口径）：本机安全软件
+# （QQPCRTP）按进程哈希信誉拦**原生进程**写 %TEMP% —— 实测 MinGW 程序
+# `fopen(%TEMP%/x)` 回 EACCES=13，而 bash 自己的重定向照样能写。本文件第 7 条
+# 要跑 `bscc <坏 C> --run`，bscc 得往 %TEMP% 落临时 exe / 临时 C，不绕行就是
+# 「假红得莫名」（报的是权限，不是我们要钉的崩溃）。故整档把临时夹落在
+# **仓库内** `.temp/`（已 gitignore，run.ps1 的绕行也是这儿），再把它作为
+# TEMP/TMP/TMPDIR 导出给原生子进程 —— 必须转成 Windows 路径（cygpath），
+# 否则原生 CRT 拿到 `/tmp/...` 直接 fopen 失败。真崩溃照样红，这只是不让杀软替它红。
+REPO_ROOT="$PWD"
+mkdir -p "$REPO_ROOT/.temp"
+TMP=$(mktemp -d "$REPO_ROOT/.temp/rob.XXXXXX") || { echo "!! 无法创建临时目录"; echo "RESULT: FAIL"; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
+if command -v cygpath >/dev/null 2>&1; then
+    BSHUB_ROB_TMP=$(cygpath -w "$TMP")
+else
+    BSHUB_ROB_TMP="$TMP"
+fi
+export TEMP="$BSHUB_ROB_TMP" TMP="$BSHUB_ROB_TMP" TMPDIR="$BSHUB_ROB_TMP"
 
 PASS=0; FAIL=0; SKIP=0
 ok()   { PASS=$((PASS+1)); printf 'OK   %s\n' "$1"; }
@@ -119,6 +135,37 @@ elif ! printf '%s' "$out" | grep -q 'error'; then
     bad "libtcc 编译失败不崩" "rc=$rc，但没有 tcc 错误原文：$(printf '%s' "$out" | head -3 | tr '\n' '|')"
 else
     ok "libtcc 编译失败不崩（rc=$rc，tcc 原文在）"
+fi
+
+# ---- 8：TEMP 不可用时 --run / -o 仍须工作（§320 + D-20）----
+# 本机杀软拦**原生进程**写 %TEMP%（实测 EACCES=13）。bscc 的 EXE 模式此后一律把
+# 临时件落在**输出目录**（create_temp_at/bscc_out_dir），不再碰 %TEMP% ⇒ 把
+# TEMP/TMP 指向一个**根本不存在**的目录也必须照跑。旧写法这里会回
+# 「无法建临时文件」——用户什么都没做错却用不了 --run，且 --backend gcc 会被
+# 静默换成 libtcc。★Linux 侧 --run 仍走 TMP_DIR（编译期常量），本条主要钉 Windows。
+BADTMP="$REPO_ROOT/.temp/rob_no_such_tmp"
+rm -rf "$BADTMP"
+if command -v cygpath >/dev/null 2>&1; then BADTMPW=$(cygpath -w "$BADTMP"); else BADTMPW="$BADTMP"; fi
+printf 'fn main() -> I32:\n    return 0\n' > "$TMP/good.bs"
+
+out=$(cd "$TMP" && env TEMP="$BADTMPW" TMP="$BADTMPW" TMPDIR="$BADTMPW" \
+      timeout 60 "$ABS_BSCC" good.bs --run 2>&1); rc=$?
+if [ "$rc" -eq 0 ]; then
+    ok "TEMP 不可用仍 --run 成功"
+elif [ "$rc" -ge 128 ]; then
+    bad "TEMP 不可用仍 --run 成功" "被信号终止（rc=$rc）"
+else
+    bad "TEMP 不可用仍 --run 成功" "rc=$rc：$(printf '%s' "$out" | head -3 | tr '\n' '|')"
+fi
+
+out=$(cd "$TMP" && env TEMP="$BADTMPW" TMP="$BADTMPW" TMPDIR="$BADTMPW" \
+      timeout 60 "$ABS_BSCC" good.bs -o good.exe --quiet 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ -f "$TMP/good.exe" ]; then
+    ok "TEMP 不可用仍 -o 产出可执行"
+elif [ "$rc" -ge 128 ]; then
+    bad "TEMP 不可用仍 -o 产出可执行" "被信号终止（rc=$rc）"
+else
+    bad "TEMP 不可用仍 -o 产出可执行" "rc=$rc 或产物缺席：$(printf '%s' "$out" | head -3 | tr '\n' '|')"
 fi
 
 echo "============================="

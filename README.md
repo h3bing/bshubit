@@ -44,7 +44,7 @@ bsAgent 需要文档解析、网络通讯、机器学习三块能力。按常规
 - **可读即可调试**：模型生成的代码一旦出错，可顺着调用一路读到底层，而不是撞在 `.so` 边界上。
 - **统一内部表示**：一切数据收敛为一棵 IR 树，格式差异只留在最边缘的编解码器里——新增格式只写编解码器，不动核心。
 - **诊断带改法**：编译器不只说「哪里错」，还直接说「改成什么」。审查者是模型，模型比人更需要直接给改法。
-- **零隐式转换、显式偏移**：BS 语言去掉 `if / while / for`（只剩 `when` / `loop`）、结构体显式 `@偏移`、无浮点，每一条都在降低模型写错的概率。
+- **零隐式转换、显式偏移**：BS 语言去掉 `if / while / for`（只剩 `when` / `loop`）、结构体显式 `@偏移`、**数值零隐式转换**（整数 / 浮点 / 布尔之间一律显式 `as`，浮点→整数溢出按 UB 处理），每一条都在降低模型写错的概率。
 
 ---
 
@@ -123,8 +123,8 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 产品之下是三层地基，也是全仓代码量最大的部分：
 
-- **BS 语言**：为「生成成功率」而非「程序员体验」设计——语法唯一、特性最少、无隐式转换、无浮点。规范见 `bootcompiler/lang_spec.md`。
-- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（`compiler.c` 7,558 行 + `bscc_runtime.h` 4,939 行）+ BS 自举版（`L4-domain/compiler/` 10,512 行）——产物**逐字节一致**，这是「真自举」的判据，不是口号。
+- **BS 语言**：为「生成成功率」而非「程序员体验」设计——语法唯一、特性最少、无隐式转换。**有浮点**（`F32` / `F64`，IEEE 754，见 `bootcompiler/lang_spec.md:164-165,182`），但浮点与整数/布尔之间**必须显式 `as`**，且浮点→整数溢出是 UB —— 收窄的是「隐式」，不是「浮点本身」。规范见 `bootcompiler/lang_spec.md`。
+- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（`compiler.c` 7,701 行 + `bscc_runtime.h` 5,209 行，2026-12-20 现算）+ BS 自举版（`L4-domain/compiler/` 10,515 行）——产物**逐字节一致**，这是「真自举」的判据，不是口号。
 - **hub 六层**：`L1-base` → `L6-app` 的支持库，统一 IR，格式即插件。
 
 ---
@@ -148,8 +148,10 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 ```bash
 make test   # 卫生扫描 + 静态扫描 + 金标回归 + 健壮性（含全量金标，长跑）
-make gates  # 一键门禁 41 道（bash tests/all_gates.sh；2026-12-14 最终树全量实测 41/41 PASS，66 分 59.1 秒）
+make gates  # 一键门禁 42 道（bash tests/all_gates.sh，道数以 GATES 数组现算；2026-12-14 最终树 41 道实测 41/41 PASS，66 分 59.1 秒；2026-12-20 D-37 起 42 道）
 make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
+# Windows 原生驱动器（GitHub 的 windows job 同一条）：
+powershell -File tests\run.ps1 -TempRedirect
 ```
 
 - **金标回归**（`tests/run.sh`）：**351 个用例**（`tests/cases/*.bs` 现有 351 支；另有 25 件 L1–L3 单元件与 1 份计划档，范围共 377 件）逐字节比对，收尾用 `SCOPE=` 守恒行自检「跑过的 + 通过的 + 跳过的 = 发现的」。★2026-12-14 最终全量实测：**PASS=348 FAIL=0 SKIPPED=29（欠金标 0）**，守恒行 `SCOPE=377 ✓`，`real 27 分 40.6 秒`（日志 `/tmp/final_chain11.log`，在重建后的 `bin/` 上取）。
@@ -162,11 +164,11 @@ make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 ## 八、当前状态与边界
 
 - **版本 0.1.0，预发布**：语言与 API 仍会变，暂不建议用于生产。
-- **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合但未进 CI；macOS / Android 未验证。
+- **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合，2026-12-20 原生全量实测 `tests/run.ps1 -TempRedirect` **PASS=351 FAIL=1 SKIPPED=44（SCOPE=396，唯一红为缺 `lz4` 外部包）**，`mingw32-make` / `deps_preflight` / 门禁子集均已修通；macOS / Android 未验证。
 - **距最终交付的差距**：
-  - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；★事件队列 `gui_eventq.bs` 与帧循环 `gui_frame_loop.bs` 仍未落地（2026-12-14 复核）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
+  - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；事件队列/帧循环未单独成模块（路由在 `gui_app_route` / `gui_interact.bs`，帧循环在 `gui_app_run()`，见 `L6-app/gui/README.md` §12.1）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
   - 智能体三线：文档解析已注册 **55 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-18 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习待接真实任务。
-- **内部材料**：`bug.md`（3.7 MB / 38,219 行的缺陷账）、`DEBT.md`（25 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
+- **内部材料**：`bug.md`（3.7 MB / 38,219 行的缺陷账）、`DEBT.md`（36 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
 
 ---
 
@@ -191,3 +193,5 @@ make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 
 - 主项目：**MIT**（[`LICENSE`](LICENSE)）
 - 内嵌 TCC 运行时：**LGPL-2.1**（[`tcc/COPYING`](tcc/COPYING)，源码获取途径见 [`tcc/THIRD_PARTY_LICENSES.md`](tcc/THIRD_PARTY_LICENSES.md)）
+
+> AI生成

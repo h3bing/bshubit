@@ -65,6 +65,7 @@ import glob
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 
@@ -357,6 +358,20 @@ def judge(expect, tier, rc, killed):
 
 
 def main():
+    # ★D-34（2026-12-20）：被外层天花板（all_gates 的组级 TERM，或 timeout 的 TERM）杀掉时
+    #   默认动作是**立刻终止，finally 不跑** ⇒ 正在做的注入原样留在树里（实测把
+    #   tests/errors/mutability.bs 删了没还原，下一轮 gatebite 基线假红）。装信号处理把
+    #   TERM/INT/HUP 转成 SystemExit ⇒ 走到下面的 finally 逐条 undo（逐字节还原+核验）。
+    #   SIGKILL 无法捕获，所以外层要给 TERM 后的宽限（cross_timeouts.sh：TERM→3s→KILL）。
+    def _sig_exit(signum, _frame):
+        raise SystemExit(128 + signum)
+    for _nm in ("SIGTERM", "SIGINT", "SIGHUP"):
+        _sig = getattr(signal, _nm, None)
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _sig_exit)
+            except (ValueError, OSError):
+                pass
     argv = sys.argv[1:]
     if "--list" in argv:
         for b in BITES:

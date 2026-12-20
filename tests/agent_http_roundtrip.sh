@@ -41,6 +41,12 @@ class H(BaseHTTPRequestHandler):
         if "CHUNK" in json.dumps(req, ensure_ascii=False):
             self.reply_chunked(200, CHUNKED)
             return
+        # SSE 流式档：真端点对 stream=true 的回法是 text/event-stream + chunked。
+        # 这一档同时钉两件事：请求体确实带上了 stream:true，且读环把分帧后的
+        # data: 帧合成了一条等价补全（而不是把整个 SSE 正文当 JSON 解析）。
+        if "STREAMSSE" in json.dumps(req, ensure_ascii=False):
+            self.reply_sse(200)
+            return
         # 掐流两档与 TLS 门禁**同名同形状**（RSTNOW / RSTBODY）：同一个 socket 事件在两条
         # 传输行上必须给出同一个码同一句话，两门的 EXP 并排读就是那条口径的凭据（bug.md §71）。
         if "RSTNOW" in json.dumps(req, ensure_ascii=False):
@@ -99,6 +105,25 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b"0\r\nX-Mock-Trailer: 1\r\n\r\n")
         self.close_connection = True
 
+    def reply_sse(self, code):
+        # 每个事件单独成帧（真端点就是这样滴），末尾 data: [DONE] + 终止块。
+        self.send_response(code)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        frames = [
+            b'data: {"choices":[{"delta":{"content":"\xe6\xb5\x81"}}]}\r\n\r\n',
+            b'data: {"choices":[{"delta":{"content":"\xe5\xbc\x8f"}}]}\r\n\r\n',
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}],'
+            b'"usage":{"prompt_tokens":3,"completion_tokens":2}}\r\n\r\n',
+            b'data: [DONE]\r\n\r\n',
+        ]
+        for f in frames:
+            self.wfile.write(b"%x\r\n" % len(f) + f + b"\r\n")
+            self.wfile.flush()
+        self.wfile.write(b"0\r\n\r\n")
+        self.close_connection = True
+
     def log_message(self, *a):
         pass
 
@@ -127,6 +152,7 @@ h2 err=0 finish=1 content=[已完成] calls_null=1
 h3 err=-53 diag_has_status=1
 h4 err=-52
 h5 chunked err=0 finish=1 content=[分帧完成] calls_null=1
+h9 stream err=0 finish=1 content=[流式] tok=5
 h7 err=-53 headless=1 record_blamed=0
 h8 err=-54 broke=1 record_blamed=0
 h6 count=0
@@ -136,10 +162,10 @@ if [ $RC -ne 0 ]; then
     echo "FAIL 驱动退出码 $RC:"; cat "$GOT"; exit 1
 fi
 if diff -u "$EXP" "$GOT" > /dev/null; then
-    # 9 行 = h1 两行 + h2..h5 + h7 + h8 + h6。h7/h8 是掐流两档，与 https 门的
-    # s12/s13 逐条对齐 —— 「同一个 socket 事件在两条传输行上同一个码同一句话」
-    # 这句话的凭据就是这两门 EXP 并排读（bug.md §71）
-    echo "agent_http_roundtrip: OK (9/9)"
+    # 10 行 = h1 两行 + h2..h5 + h9（SSE 流式）+ h7 + h8 + h6。h7/h8 是掐流两档，
+    # 与 https 门的 s12/s13 逐条对齐 —— 「同一个 socket 事件在两条传输行上同一个码
+    # 同一句话」这句话的凭据就是这两门 EXP 并排读（bug.md §71）
+    echo "agent_http_roundtrip: OK (10/10)"
     exit 0
 fi
 echo "FAIL agent_http_roundtrip 输出不一致:"
