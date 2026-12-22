@@ -1,0 +1,2203 @@
+# ================================================================
+# @title: MP4 / MOV 编解码器（ISO BMFF ⇄ HubVideo）
+# @layer: codec/video
+# @category: codec
+# @description: MP4 / QuickTime MOV（ISO/IEC 14496-12 盒子结构）的**读写两侧**：
+#   `mp4_subtitle(data, n)` 是单轨入口：只取第一条文本字幕轨，视频/音频是什么编码都不管
+#   （H.264 的常见 MP4 也能取字幕）；`mp4_decode(data, n)` 把一份经典（非分片）MP4 整份材料化成 HubVideo
+#   （MJPEG 帧序列 + 逐帧时长 + PCM 音轨 + 文本字幕轨）；`mp4_encode(v)` 反向写出
+#   ftyp + mdat + moov（stbl 样本表、tx3g 字幕、sowt 音轨、elst 前导空编辑），
+#   表达不出来的形状交空切片明拒。ffmpeg 读得回我们写的文件（外部裁判）。
+#
+#   **盒子语法**：`size(4) type(4)`；size=1 时跟 8 字节 largesize，size=0 表示到父盒末尾。
+#   本层只认得到 `moov` 下的 `trak → mdia → minf → stbl` 那一条（样本表 stsd/stts/ctts/
+#   stsc/stsz/stco/co64）与 `edts/elst`（编辑列表）。`mdat` 只按大小跳过。
+#
+#   **时间轴**：样本的 DTS 由 stts 累加，PTS = DTS + ctts 偏移；媒体时基（mdhd timescale）
+#   到微秒的换算**只写一处**（`mp4_us`，I64，四舍五入）。逐帧延时 = 相邻 PTS 之差，
+#   末帧用该样本自己的 stts 时长。**编辑列表**只收「前导空编辑 + 一条正常编辑」这一形：
+#   前导空编辑的时长（按 mvhd 时基换算）是音轨起始时刻；正常编辑的 media_time 必须为 0
+#   （样本从媒体起点开始）否则明拒；视频的前导必须为 0（HubVideo 从 0 起播）。
+#
+#   **压缩走 hub 库的压缩模块**：`cmov`（压缩的 moov，QuickTime 的)由 `dcom` + `cmvd`
+#   两个盒子组成，`dcom = 'zlib'` 时用 `hub_zlib_inflate`（L1-base/hub_deflate.bs，
+#   hub_gzip / hub_zip 内部的同一支 inflate）解出整个 moov 盒子再按普通 moov 解析。
+#   其它 dcom 值明拒（没有对应的 hub 解压模块）。
+#
+#   **只收能全解的片子**：恰好一条视频轨且是 MJPEG（样本条目 `mjpg`，或 `mp4v` 且
+#   esds 的 objectTypeIndication = 0x6C）、最多一条音轨且是 PCM（`ipcm` / `sowt` /
+#   `twos`，8/16/24/32 位整数）、最多一条字幕轨且是 `tx3g`。其它处理器/编码/多条同
+#   类型轨**整份明拒**（HubVideo 没有「有一条轨我丢了」这个状态）。
+#
+#   **明拒**（回空指针，不拼半份）：ftyp 不是首个盒子、没有 moov、盒子越界或大小说谎、
+#   分片 MP4（moof/mvex）、cmov 的 dcom 不是 zlib 或解压失败、未知处理器、
+#   非 MJPEG 视频、非 PCM 音轨、stsd 条目数 != 1、编辑列表形状不收、
+#   stts/ctts/stsc/stsz/stco 缺失或自相矛盾（块数与样本数对不上）、样本越出文件、
+#   一帧都解不出来、帧尺寸/通道与 tkhd/首帧不符、帧数或像素面越 HUB 容量。
+#   **分片 MP4 已收**（2026-12-19）：moof/traf/tfhd/tfdt/trun 逐样本喂进同一个 mp4_take，
+#   trex 缺省值在 mvex 里；mfra 索引只用于随机访问，顺序解码不需要它。
+#   **MOV（QuickTime）同收**：同一套盒子语法，样本条目 `jpeg`（MJPEG）、`sowt`（PCM）、
+#   `text`（u16 长度 + 文本）都在接受集里。
+#   **未收**（诚实记名）：H.264/HEVC/AV1 视频、AAC/Opus/MP3 音频、
+#   WebVTT 字幕（wvtt）、章节/元数据轨、
+#   >2 GiB 的文件（位置算术是 I32，与 mkv.bs 同一档）。
+# @related: L4-domain/media/hub_video.bs, L4-domain/media/hub_audio.bs,
+#   L4-domain/media/hub_subtitle.bs, L4-domain/codec/image/jpeg.bs,
+#   L4-domain/codec/video/mkv.bs, L1-base/hub_deflate.bs, L4-domain/codec/codec_registry.bs
+# @usage: hub_video_free(mp4_decode(d, n) as HubVideo)；
+#   codec_register(mp4_codec()) 后 codec_decode("mp4", d, n)；bash tests/run.sh mp4
+# @ai_keywords: MP4, MOV, ISO BMFF, moov, trak, stbl, stsd, tx3g, ipcm, MJPEG, cmov, zlib,
+#   解复用, demux, 容器, HubVideo
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L1-base/hub_deflate.bs"
+import "L4-domain/codec/image/jpeg.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、盒子与处理器/条目 ID（大端四字符码）
+# ----------------------------------------------------------------
+const MP4_ID_FTYP: I32 = 0x66747970
+const MP4_ID_MOOV: I32 = 0x6D6F6F76
+const MP4_ID_MDAT: I32 = 0x6D646174
+const MP4_ID_MVHD: I32 = 0x6D766864
+const MP4_ID_TRAK: I32 = 0x7472616B
+const MP4_ID_TKHD: I32 = 0x746B6864
+const MP4_ID_EDTS: I32 = 0x65647473
+const MP4_ID_ELST: I32 = 0x656C7374
+const MP4_ID_MDIA: I32 = 0x6D646961
+const MP4_ID_MDHD: I32 = 0x6D646864
+const MP4_ID_HDLR: I32 = 0x68646C72
+const MP4_ID_MINF: I32 = 0x6D696E66
+const MP4_ID_STBL: I32 = 0x7374626C
+const MP4_ID_STSD: I32 = 0x73747364
+const MP4_ID_STTS: I32 = 0x73747473
+const MP4_ID_CTTS: I32 = 0x63747473
+const MP4_ID_STSC: I32 = 0x73747363
+const MP4_ID_STSZ: I32 = 0x7374737A
+const MP4_ID_STCO: I32 = 0x7374636F
+const MP4_ID_CO64: I32 = 0x636F3634
+const MP4_ID_CMOV: I32 = 0x636D6F76
+const MP4_ID_DCOM: I32 = 0x64636F6D
+const MP4_ID_CMVD: I32 = 0x636D7664
+const MP4_ID_ESDS: I32 = 0x65736473
+const MP4_ID_PCMC: I32 = 0x70636D43
+const MP4_ID_MOOF: I32 = 0x6D6F6F66
+const MP4_ID_TRAF: I32 = 0x74726166
+const MP4_ID_TFHD: I32 = 0x74666864
+const MP4_ID_TFDT: I32 = 0x74666474
+const MP4_ID_TRUN: I32 = 0x7472756E
+const MP4_ID_MVEX: I32 = 0x6D766578
+const MP4_ID_TREX: I32 = 0x74726578
+const MP4_ID_VMHD: I32 = 0x766D6864
+const MP4_ID_SMHD: I32 = 0x736D6864
+const MP4_ID_NMHD: I32 = 0x6E6D6864
+const MP4_ID_DINF: I32 = 0x64696E66
+const MP4_ID_DREF: I32 = 0x64726566
+const MP4_ID_URL: I32 = 0x75726C20
+const MP4_T_ISOM: I32 = 0x69736F6D
+const MP4_T_MP41: I32 = 0x6D703431
+
+const MP4_H_VIDE: I32 = 0x76696465     # 'vide'
+const MP4_H_SOUN: I32 = 0x736F756E     # 'soun'
+const MP4_H_SBTL: I32 = 0x7362746C     # 'sbtl'
+const MP4_H_TEXT: I32 = 0x74657874     # 'text'
+const MP4_H_SUBT: I32 = 0x73756274     # 'subt'
+
+const MP4_E_MP4V: I32 = 0x6D703476
+const MP4_E_MJPG: I32 = 0x6D6A7067
+const MP4_E_IPCM: I32 = 0x6970636D
+const MP4_E_SOWT: I32 = 0x736F7774
+const MP4_E_TWOS: I32 = 0x74776F73
+const MP4_E_TX3G: I32 = 0x74783367
+const MP4_E_JPEG: I32 = 0x6A706567     # QuickTime 的 MJPEG 视频条目
+const MP4_E_TEXT: I32 = 0x74657874     # QuickTime 文本字幕条目（样本 = u16 长度 + 文本）
+const MP4_E_ZLIB: I32 = 0x7A6C6962     # 'zlib'
+
+# MJPEG 的 objectTypeIndication（ISO/IEC 14496-1 表：0x6C = JPEG）
+const MP4_OTI_JPEG: I32 = 0x6C
+
+# ----------------------------------------------------------------
+# 二、解析上下文
+# ----------------------------------------------------------------
+const MP4_C_EID: I32 = 0        # I32 最近盒子 ID
+const MP4_C_ESZ: I32 = 4        # I32 最近盒子载荷大小
+const MP4_C_NTRACK: I32 = 8
+const MP4_C_VID: I32 = 12
+const MP4_C_AUD: I32 = 16
+const MP4_C_SUB: I32 = 20
+const MP4_C_FW: I32 = 24
+const MP4_C_FH: I32 = 28
+const MP4_C_CH: I32 = 32
+const MP4_C_FMT: I32 = 36
+const MP4_C_ELD: I32 = 40       # I32 elst 是否拿到
+const MP4_C_MOOV: I32 = 44
+const MP4_C_MOOE: I32 = 48
+const MP4_C_NFRAME: I32 = 52
+const MP4_C_ABYTES: I32 = 56
+const MP4_C_TEXT: I32 = 60
+const MP4_C_NCUE: I32 = 64
+const MP4_C_VI: I32 = 68
+const MP4_C_AI: I32 = 72
+const MP4_C_LASTAT: I32 = 76    # I32 末样本时长（µs）
+const MP4_C_OWNMETA: I32 = 80
+const MP4_C_MVTS: I32 = 84     # I32 mvhd 时基（编辑列表的时长按它换算）
+const MP4_C_KIND: I32 = 132    # I32 顶层是 moov(0) 还是 cmov(1)
+const MP4_C_FRAG: I32 = 136    # I32 有 mvex（分片 MP4）
+const MP4_C_RUNEND: I32 = 140  # I64 上一个 trun 结束的样本位置
+const MP4_C_VP: I32 = 88        # Ptr
+const MP4_C_AP: I32 = 96        # Ptr
+const MP4_C_META: I32 = 104     # Ptr 元数据缓冲（cmov 时解压产物）
+const MP4_C_TSA: I32 = 112      # Ptr 帧时刻表
+const MP4_C_SUBP: I32 = 120     # Ptr HubSubtitle 堆对象
+const MP4_C_SIZE: I32 = 152
+
+fn mp4_cget(ctx: Ptr, off: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(ctx, off))
+
+fn mp4_cset(ctx: Ptr, off: I32, v: I32):
+    ptr_write_i32(hub_ptr_add(ctx, off), v)
+    return
+
+fn mp4_cgetp(ctx: Ptr, off: I32) -> Ptr:
+    return ptr_read_ptr(hub_ptr_add(ctx, off))
+
+fn mp4_csetp(ctx: Ptr, off: I32, v: Ptr):
+    ptr_write_ptr(hub_ptr_add(ctx, off), v)
+    return
+
+fn mp4_ctx_init(ctx: Ptr):
+    mp4_cset(ctx, MP4_C_VID, -1)
+    mp4_cset(ctx, MP4_C_AUD, -1)
+    mp4_cset(ctx, MP4_C_SUB, -1)
+    return
+
+# 大端标量（ISO BMFF 的一切多字节字段都是大端）
+fn mp4_u16(data: Ptr, off: I32) -> I32:
+    return ((hub_ptr_read_u8(hub_ptr_add(data, off)) as I32) << 8) | (hub_ptr_read_u8(hub_ptr_add(data, off + 1)) as I32)
+
+fn mp4_u32(data: Ptr, off: I32) -> I32:
+    return ((hub_ptr_read_u8(hub_ptr_add(data, off)) as I32) << 24) | ((hub_ptr_read_u8(hub_ptr_add(data, off + 1)) as I32) << 16) | ((hub_ptr_read_u8(hub_ptr_add(data, off + 2)) as I32) << 8) | (hub_ptr_read_u8(hub_ptr_add(data, off + 3)) as I32)
+
+fn mp4_u64(data: Ptr, off: I32) -> I64:
+    let hi: I64 = mp4_u32(data, off) as I64
+    let lo: I64 = (mp4_u32(data, off + 4) as I64) & 4294967295 as I64
+    return (hi << 32) | lo
+
+fn mp4_i16le(p: Ptr) -> I32:
+    let u: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8)
+    when u >= 32768:
+        return u - 65536
+    return u
+
+fn mp4_i24le(p: Ptr) -> I32:
+    let u: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I32) << 16)
+    when u >= 8388608:
+        return u - 16777216
+    return u
+
+fn mp4_i32le(p: Ptr) -> I64:
+    let u: I64 = (ptr_read_u8(p) as I64) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I64) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I64) << 16) | ((ptr_read_u8(hub_ptr_add(p, 3)) as I64) << 24)
+    when u >= 2147483648 as I64:
+        return u - 4294967296 as I64
+    return u
+
+# ----------------------------------------------------------------
+# 三、轨道记录
+# ----------------------------------------------------------------
+view Mp4Track:
+    tid:      U32 @ 0
+    handler:  U32 @ 4
+    timescale: U32 @ 8
+    entry:    U32 @ 12
+    w:        U32 @ 16
+    h:        U32 @ 20
+    ach:      U32 @ 24
+    abits:    U32 @ 28
+    arate:    U32 @ 32
+    ale:      U32 @ 36     # 音频 1 = 小端
+    atag:     U32 @ 40     # 1 整数 / 3 浮点
+    objtype:  U32 @ 44     # esds objectTypeIndication
+    lead_us:  U32 @ 48     # elst 前导空编辑
+    edit_bad: U32 @ 52     # 编辑列表形状不收（media_time != 0 / rate != 1 / 多条正常编辑）
+    stts:     I32 @ 56
+    stts_n:   I32 @ 60
+    ctts:     I32 @ 64
+    ctts_n:   I32 @ 68
+    ctts_ver: I32 @ 72
+    stsc:     I32 @ 76
+    stsc_n:   I32 @ 80
+    stsz:     I32 @ 84
+    szconst:  U32 @ 88
+    szcount:  U32 @ 92
+    stco:     I32 @ 96
+    stco_n:   I32 @ 100
+    co64:     U32 @ 104
+    tdur:     U32 @ 108    # trex 缺省样本时长
+    tsize:    U32 @ 112    # trex 缺省样本大小
+
+const MP4_TRACK_SIZE = 120
+
+fn mp4_track_at(tracks: Ptr, i: I32) -> Ptr:
+    return hub_ptr_add(tracks, i * MP4_TRACK_SIZE)
+
+# ----------------------------------------------------------------
+# 四、盒子读法
+# ----------------------------------------------------------------
+# 读 pos 处的盒子头：ID / 载荷大小写 ctx，交回载荷起点；-1 = 越界或大小说谎。
+fn mp4_box(data: Ptr, n: I32, ctx: Ptr, pos: I32, end: I32) -> I32:
+    when pos + 8 > end || end > n:
+        return -1
+    let sz32: I32 = mp4_u32(data, pos)
+    let id: I32 = mp4_u32(data, pos + 4)
+    let hdr: I32 = 8
+    let size: I64 = sz32 as I64
+    when sz32 == 1:
+        when pos + 16 > end:
+            return -1
+        size = mp4_u64(data, pos + 8)
+        hdr = 16
+    when sz32 == 0:
+        size = (end - pos) as I64
+    when size < (hdr as I64):
+        return -1
+    when (pos as I64) + size > (end as I64):
+        return -1
+    when size > 2147483647 as I64:
+        return -1                     # 位置算术是 I32（>2 GiB 明拒，头注记名）
+    mp4_cset(ctx, MP4_C_EID, id)
+    mp4_cset(ctx, MP4_C_ESZ, (size as I32) - hdr)
+    return pos + hdr
+
+# 在 [start,end) 里找第一个 ID 为 want 的子盒，交回载荷起点（大小写 ctx ESZ）。
+fn mp4_find(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, want: I32) -> I32:
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return -1
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == want:
+            return payload
+        pos = payload + sz
+    return -1
+
+# ----------------------------------------------------------------
+# 五、头：ftyp 必须是首盒；moov 必须存在
+# ----------------------------------------------------------------
+fn mp4_head(data: Ptr, n: I32, ctx: Ptr) -> I32:
+    when data == null || n < 16:
+        return -1
+    let h: I32 = mp4_box(data, n, ctx, 0, n)
+    when h < 0:
+        return -1
+    when mp4_cget(ctx, MP4_C_EID) != MP4_ID_FTYP:
+        return -1
+    let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+    let moov: I32 = -1
+    let pos: I32 = h + sz
+    loop:
+        when pos >= n:
+            break
+        let payload: I32 = mp4_box(data, n, ctx, pos, n)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let bsz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_MOOV:
+            mp4_cset(ctx, MP4_C_MOOV, payload)
+            mp4_cset(ctx, MP4_C_MOOE, payload + bsz)
+            mp4_cset(ctx, MP4_C_KIND, 0)
+            moov = payload
+        when id == MP4_ID_CMOV:
+            mp4_cset(ctx, MP4_C_MOOV, payload)
+            mp4_cset(ctx, MP4_C_MOOE, payload + bsz)
+            mp4_cset(ctx, MP4_C_KIND, 1)
+            moov = payload
+        pos = payload + bsz
+    when moov < 0:
+        return -1
+    return 0
+
+# ----------------------------------------------------------------
+# 六、moov：mvhd 时基、trak、cmov 压缩
+# ----------------------------------------------------------------
+fn mp4_moov(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tracks: Ptr, tcap: I32) -> I32:
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return 0
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_MVHD:
+            let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, payload)) as I32
+            let off: I32 = payload + 12
+            when ver == 1:
+                off = payload + 20
+            mp4_cset(ctx, MP4_C_MVTS, mp4_u32(data, off))
+        when id == MP4_ID_TRAK:
+            let idx: I32 = mp4_cget(ctx, MP4_C_NTRACK)
+            when idx >= tcap:
+                return -1
+            let rc: I32 = mp4_trak(data, n, ctx, payload, payload + sz, tracks, idx)
+            when rc != 0:
+                return -1
+            mp4_cset(ctx, MP4_C_NTRACK, idx + 1)
+        when id == MP4_ID_MVEX:
+            let rc3: I32 = mp4_mvex(data, n, ctx, payload, payload + sz, tracks, tcap)
+            when rc3 != 0:
+                return -1
+        when id == MP4_ID_CMOV:
+            let rc2: I32 = mp4_cmov(data, n, ctx, payload, payload + sz, tracks, tcap)
+            when rc2 != 0:
+                return -1
+        pos = payload + sz
+    return 0
+
+# cmov：压缩的 moov。dcom 选解压器（只认 zlib），cmvd 是
+# `u32 原长 + 压缩字节`，解出来是**整个 moov 盒子**。
+# 解压产物挂在 ctx 的 META 上（样本表偏移都相对它），由 release 归还。
+fn mp4_cmov(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tracks: Ptr, tcap: I32) -> I32:
+    when mp4_cget(ctx, MP4_C_OWNMETA) != 0:
+        return -1                      # 嵌套 cmov：不猜
+    let dcom: I32 = mp4_find(data, n, ctx, start, end, MP4_ID_DCOM)
+    when dcom < 0 || mp4_cget(ctx, MP4_C_ESZ) < 4:
+        return -1
+    when mp4_u32(data, dcom) != MP4_E_ZLIB:
+        return -1                      # 没有对应的 hub 解压模块
+    let cmvd: I32 = mp4_find(data, n, ctx, start, end, MP4_ID_CMVD)
+    when cmvd < 0 || mp4_cget(ctx, MP4_C_ESZ) < 4:
+        return -1
+    let csz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+    let want: I32 = mp4_u32(data, cmvd)
+    when want <= 0:
+        return -1
+    let out: Ptr = hub_calloc((want + 1) as U64, 1)
+    when out == null:
+        return -1
+    let got: I32 = hub_zlib_inflate(hub_ptr_add(data, cmvd + 4), csz - 4, out, want)
+    when got != want:
+        hub_free(out)
+        return -1
+    mp4_csetp(ctx, MP4_C_META, out)
+    mp4_cset(ctx, MP4_C_OWNMETA, 1)
+    # 解出来的是整个 moov 盒子：先读它的头，再按普通 moov 解析
+    let idc: Ptr = hub_calloc(1, 8 as U64)
+    when idc == null:
+        return -1
+    let hd: I32 = mp4_box(out, want, ctx, 0, want)
+    let ok: I32 = 0
+    when hd >= 0 && mp4_cget(ctx, MP4_C_EID) == MP4_ID_MOOV:
+        ok = mp4_moov(out, want, ctx, hd, hd + mp4_cget(ctx, MP4_C_ESZ), tracks, tcap)
+    hub_free(idc)
+    return ok
+
+# ----------------------------------------------------------------
+# 七、trak：tkhd / elst / mdia
+# ----------------------------------------------------------------
+fn mp4_trak(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tracks: Ptr, idx: I32) -> I32:
+    let tp: Ptr = mp4_track_at(tracks, idx)
+    ptr_memset(tp, 0, MP4_TRACK_SIZE as U64)
+    (*(tp as *Mp4Track)).stts = -1
+    (*(tp as *Mp4Track)).ctts = -1
+    (*(tp as *Mp4Track)).stsc = -1
+    (*(tp as *Mp4Track)).stsz = -1
+    (*(tp as *Mp4Track)).stco = -1
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            break
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_TKHD:
+            let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, payload)) as I32
+            when ver == 1:
+                (*(tp as *Mp4Track)).tid = mp4_u32(data, payload + 20) as U32
+                (*(tp as *Mp4Track)).w = (mp4_u32(data, payload + 88) >> 16) as U32
+                (*(tp as *Mp4Track)).h = (mp4_u32(data, payload + 92) >> 16) as U32
+            else:
+                (*(tp as *Mp4Track)).tid = mp4_u32(data, payload + 12) as U32
+                (*(tp as *Mp4Track)).w = (mp4_u32(data, payload + 76) >> 16) as U32
+                (*(tp as *Mp4Track)).h = (mp4_u32(data, payload + 80) >> 16) as U32
+        when id == MP4_ID_EDTS:
+            let el: I32 = mp4_find(data, n, ctx, payload, payload + sz, MP4_ID_ELST)
+            when el >= 0:
+                let rc: I32 = mp4_elst(data, n, ctx, el, el + mp4_cget(ctx, MP4_C_ESZ), tp)
+                when rc != 0:
+                    return -1
+        when id == MP4_ID_MDIA:
+            let rc2: I32 = mp4_mdia(data, n, ctx, payload, payload + sz, tp)
+            when rc2 != 0:
+                return -1
+        pos = payload + sz
+    when (*(tp as *Mp4Track)).handler == 0 as U32:
+        return -1
+    when (*(tp as *Mp4Track)).timescale == 0 as U32:
+        return -1
+    return 0
+
+# 编辑列表：只收「若干前导空编辑 + 至多一条正常编辑且 media_time=0、rate=1」。
+# 空编辑的时长按 mvhd 时基换算成 µs 存进 lead_us；形状不收时 edit_bad=1（由 select 明拒）。
+fn mp4_elst(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    when end - start < 8:
+        return -1
+    let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, start)) as I32
+    let cnt: I32 = mp4_u32(data, start + 4)
+    when cnt < 0:
+        return -1
+    let step: I32 = 12
+    when ver == 1:
+        step = 20
+    when start + 8 + cnt * step > end:
+        return -1
+    let mvts: I64 = mp4_cget(ctx, MP4_C_MVTS) as I64
+    when mvts <= 0 as I64:
+        return -1
+    let lead: I64 = 0 as I64
+    let normal: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let p: I32 = start + 8 + i * step
+        let dur: I64 = 0 as I64
+        let mt: I64 = 0 as I64
+        let rate: I32 = 0
+        when ver == 1:
+            dur = mp4_u64(data, p)
+            mt = mp4_u64(data, p + 8)
+            rate = mp4_u32(data, p + 16)
+        else:
+            dur = (mp4_u32(data, p) as I64) & 4294967295 as I64
+            mt = mp4_u32(data, p + 4) as I64
+            rate = mp4_u32(data, p + 8)
+        when normal == 0 && mt == -1 as I64:
+            let us: I64 = (dur * 1000000 as I64 + mvts / 2 as I64) / mvts
+            when us < 0 as I64 || us > 4294967295 as I64:
+                return -1
+            lead = lead + us
+            when lead > 4294967295 as I64:
+                return -1
+        else:
+            when normal != 0 || mt != 0 as I64 || rate != 65536:
+                (*(tp as *Mp4Track)).edit_bad = 1 as U32
+            normal = normal + 1
+        i = i + 1
+    (*(tp as *Mp4Track)).lead_us = lead as U32
+    mp4_cset(ctx, MP4_C_ELD, 1)
+    return 0
+
+fn mp4_mdia(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return 0
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_MDHD:
+            let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, payload)) as I32
+            let off: I32 = payload + 12
+            when ver == 1:
+                off = payload + 20
+            (*(tp as *Mp4Track)).timescale = mp4_u32(data, off) as U32
+        when id == MP4_ID_HDLR:
+            when sz < 12:
+                return -1
+            (*(tp as *Mp4Track)).handler = mp4_u32(data, payload + 8) as U32
+        when id == MP4_ID_MINF:
+            let stbl: I32 = mp4_find(data, n, ctx, payload, payload + sz, MP4_ID_STBL)
+            when stbl < 0:
+                return -1
+            let rc: I32 = mp4_stbl(data, n, ctx, stbl, stbl + mp4_cget(ctx, MP4_C_ESZ), tp)
+            when rc != 0:
+                return -1
+        pos = payload + sz
+    return 0
+
+# ----------------------------------------------------------------
+# 八、stbl：样本表
+# ----------------------------------------------------------------
+fn mp4_stbl(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            break
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_STSD:
+            let rc: I32 = mp4_stsd(data, n, ctx, payload, payload + sz, tp)
+            when rc != 0:
+                return -1
+        when id == MP4_ID_STTS:
+            when sz < 8:
+                return -1
+            (*(tp as *Mp4Track)).stts = payload
+            (*(tp as *Mp4Track)).stts_n = mp4_u32(data, payload + 4)
+        when id == MP4_ID_CTTS:
+            when sz < 8:
+                return -1
+            (*(tp as *Mp4Track)).ctts = payload
+            (*(tp as *Mp4Track)).ctts_n = mp4_u32(data, payload + 4)
+            (*(tp as *Mp4Track)).ctts_ver = hub_ptr_read_u8(hub_ptr_add(data, payload)) as I32
+        when id == MP4_ID_STSC:
+            when sz < 8:
+                return -1
+            (*(tp as *Mp4Track)).stsc = payload
+            (*(tp as *Mp4Track)).stsc_n = mp4_u32(data, payload + 4)
+        when id == MP4_ID_STSZ:
+            when sz < 12:
+                return -1
+            (*(tp as *Mp4Track)).stsz = payload
+            (*(tp as *Mp4Track)).szconst = mp4_u32(data, payload + 4) as U32
+            (*(tp as *Mp4Track)).szcount = mp4_u32(data, payload + 8) as U32
+        when id == MP4_ID_STCO:
+            when sz < 8:
+                return -1
+            (*(tp as *Mp4Track)).stco = payload
+            (*(tp as *Mp4Track)).stco_n = mp4_u32(data, payload + 4)
+            (*(tp as *Mp4Track)).co64 = 0 as U32
+        when id == MP4_ID_CO64:
+            when sz < 8:
+                return -1
+            (*(tp as *Mp4Track)).stco = payload
+            (*(tp as *Mp4Track)).stco_n = mp4_u32(data, payload + 4)
+            (*(tp as *Mp4Track)).co64 = 1 as U32
+        pos = payload + sz
+    when (*(tp as *Mp4Track)).stts < 0 || (*(tp as *Mp4Track)).stsc < 0:
+        return -1
+    when (*(tp as *Mp4Track)).stsz < 0 || (*(tp as *Mp4Track)).stco < 0:
+        return -1
+    # 计数可以是 0：分片 MP4 的 moov 里样本表是空的，样本在 moof/trun 里
+    # （非分片文件若也是 0，走 stbl 的遍历会一帧都产不出来，由 alloc 明拒）。
+    return 0
+
+# stsd：恰好一条样本条目；按处理器分支收字段。
+fn mp4_stsd(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    when end - start < 16:
+        return -1
+    let cnt: I32 = mp4_u32(data, start + 4)
+    when cnt != 1:
+        return -1
+    let ep: I32 = start + 8
+    let esz: I32 = mp4_u32(data, ep)
+    let etyp: I32 = mp4_u32(data, ep + 4)
+    when esz < 8 || ep + esz > end:
+        return -1
+    let pl: I32 = ep + 8
+    let pe: I32 = ep + esz
+    (*(tp as *Mp4Track)).entry = etyp as U32
+    let h: I32 = (*(tp as *Mp4Track)).handler as I32
+    when h == MP4_H_VIDE:
+        when etyp == MP4_E_MJPG || etyp == MP4_E_JPEG:
+            return 0
+        when etyp == MP4_E_MP4V:
+            # VisualSampleEntry 定长 78 字节（8 头 + 70），esds 是它之后的一个子盒
+            let esds: I32 = mp4_find(data, n, ctx, pl + 78, pe, MP4_ID_ESDS)
+            when esds >= 0:
+                let esz2: I32 = mp4_cget(ctx, MP4_C_ESZ)
+                when esz2 >= 5:
+                    let oti: I32 = mp4_esds_obj(data, esds + 4, esds + esz2)
+                    when oti >= 0:
+                        (*(tp as *Mp4Track)).objtype = oti as U32
+            return 0
+        # 其它视频条目（avc1/hev1/av01…）只记录：能不能解是 select 的事，
+        # 而 mp4_subtitle 要从这些文件里取字幕轨，元数据解析不能先死在编码上。
+        return 0
+    when h == MP4_H_SOUN:
+        when pe - pl < 28:
+            return -1
+        (*(tp as *Mp4Track)).ach = mp4_u16(data, pl + 16) as U32
+        (*(tp as *Mp4Track)).abits = mp4_u16(data, pl + 18) as U32
+        (*(tp as *Mp4Track)).arate = (mp4_u32(data, pl + 24) >> 16) as U32
+        # atag=0 表示「不是本层认得的 PCM」（如 mp4a/AAC）：整份 decode 由 select 拒，
+        # 但 mp4_subtitle 仍可以穿过它。
+        (*(tp as *Mp4Track)).atag = 0 as U32
+        (*(tp as *Mp4Track)).ale = 1 as U32
+        when etyp == MP4_E_TWOS:
+            (*(tp as *Mp4Track)).atag = 1 as U32
+        when etyp == MP4_E_SOWT:
+            (*(tp as *Mp4Track)).atag = 1 as U32
+        when etyp == MP4_E_TWOS:
+            (*(tp as *Mp4Track)).ale = 0 as U32
+        when etyp == MP4_E_SOWT:
+            (*(tp as *Mp4Track)).ale = 1 as U32
+        when etyp == MP4_E_IPCM:
+            (*(tp as *Mp4Track)).atag = 1 as U32
+            # 音频样本条目定长 28 字节（8 头 + 8 经典字段 + 12 QuickTime 扩展），pcmC 在其后
+            let pcmc: I32 = mp4_find(data, n, ctx, pl + 28, pe, MP4_ID_PCMC)
+            when pcmc < 0 || mp4_cget(ctx, MP4_C_ESZ) < 6:
+                return -1
+            # pcmC 载荷 6 字节：version/flags(4) + format_flags(1) + PCM_sample_size(1)。
+            # ★ipcm 样本条目里那个 sampleSize 字段恒写 16，不可信；真正的位深在这里
+            #   （s16=0x10、s24=0x18、s32=0x20，外部写手实测三档）。format_flags 的
+            #   bit0 = 小端。
+            let flags: I32 = hub_ptr_read_u8(hub_ptr_add(data, pcmc + 4)) as I32
+            let pbits: I32 = hub_ptr_read_u8(hub_ptr_add(data, pcmc + 5)) as I32
+            when pbits > 0:
+                (*(tp as *Mp4Track)).abits = pbits as U32
+            when (flags & 1) != 0:
+                (*(tp as *Mp4Track)).ale = 1 as U32
+            else:
+                (*(tp as *Mp4Track)).ale = 0 as U32
+        return 0
+    when h == MP4_H_SBTL || h == MP4_H_TEXT || h == MP4_H_SUBT:
+        # tx3g 与 QuickTime text 的样本都是「u16 大端长度 + 文本」
+        when etyp != MP4_E_TX3G && etyp != MP4_E_TEXT:
+            return -1
+        return 0
+    return -1
+
+# esds 的描述符树：ES_Descriptor(0x03) 里嵌 DecoderConfigDescriptor(0x04)，
+# 后者的载荷首字节就是 objectTypeIndication。变长长度是 7 位一段。
+fn mp4_esds_obj(data: Ptr, pos: I32, end: I32) -> I32:
+    let p: I32 = pos
+    loop:
+        when p >= end:
+            return -1
+        let tag: I32 = hub_ptr_read_u8(hub_ptr_add(data, p)) as I32
+        p = p + 1
+        let len: I32 = 0
+        let guard: I32 = 0
+        loop:
+            when p >= end || guard > 4:
+                return -1
+            let bb: I32 = hub_ptr_read_u8(hub_ptr_add(data, p)) as I32
+            p = p + 1
+            len = (len << 7) | (bb & 127)
+            guard = guard + 1
+            when (bb & 128) == 0:
+                break
+        when p + len > end:
+            return -1
+        when tag == 4:
+            when len < 1:
+                return -1
+            return hub_ptr_read_u8(hub_ptr_add(data, p)) as I32
+        when tag == 3:
+            # ES_Descriptor：ES_ID(2) + flags(1) + 可选字段，然后嵌着下一层描述符
+            when len < 3:
+                return -1
+            let flags: I32 = hub_ptr_read_u8(hub_ptr_add(data, p + 2)) as I32
+            let q: I32 = p + 3
+            when (flags & 128) != 0:
+                q = q + 2
+            when (flags & 64) != 0:
+                when q >= p + len:
+                    return -1
+                q = q + 1 + (hub_ptr_read_u8(hub_ptr_add(data, q)) as I32)
+            when (flags & 32) != 0:
+                q = q + 2
+            when q > p + len:
+                return -1
+            let r: I32 = mp4_esds_obj(data, q, p + len)
+            when r >= 0:
+                return r
+        p = p + len
+    return -1
+
+# ----------------------------------------------------------------
+# 九、选轨与严格性
+# ----------------------------------------------------------------
+fn mp4_is_pcm(t: Mp4Track) -> Bool:
+    when t.atag != 1 as U32:
+        return false
+    when t.ach == 0 as U32 || t.ach > HUB_AUDIO_MAX_CH as U32:
+        return false
+    when t.arate == 0 as U32 || t.arate > 1000000 as U32:
+        return false
+    let b: I32 = t.abits as I32
+    # 只收夹具钉住的位深（16 / 24）；32-bit 与 8-bit 没有夹具，明拒。
+    return b == 16 || b == 24
+
+# 恰好一条 MJPEG 视频；最多一条 PCM 音轨；最多一条 tx3g 字幕；其它处理器一律拒。
+fn mp4_select(ctx: Ptr, tracks: Ptr) -> I32:
+    let ntr: I32 = mp4_cget(ctx, MP4_C_NTRACK)
+    let nv: I32 = 0
+    let na: I32 = 0
+    let ns: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            break
+        let t: Mp4Track = *(mp4_track_at(tracks, i) as *Mp4Track)
+        let h: I32 = t.handler as I32
+        when h == MP4_H_VIDE:
+            nv = nv + 1
+            when t.entry != MP4_E_MJPG as U32 && t.entry != MP4_E_MP4V as U32 && t.entry != MP4_E_JPEG as U32:
+                return -1
+            when t.entry == MP4_E_MP4V as U32 && t.objtype != MP4_OTI_JPEG as U32:
+                return -1
+            when t.w == 0 as U32 || t.h == 0 as U32:
+                return -1
+            when t.lead_us != 0 as U32 || t.edit_bad != 0 as U32:
+                return -1
+            mp4_cset(ctx, MP4_C_VID, i)
+        else when h == MP4_H_SOUN:
+            na = na + 1
+            when mp4_is_pcm(t) == false || t.edit_bad != 0 as U32:
+                return -1
+            mp4_cset(ctx, MP4_C_AUD, i)
+        else when h == MP4_H_SBTL || h == MP4_H_TEXT || h == MP4_H_SUBT:
+            ns = ns + 1
+            when (t.entry != MP4_E_TX3G as U32 && t.entry != MP4_E_TEXT as U32) || t.edit_bad != 0 as U32:
+                return -1
+            mp4_cset(ctx, MP4_C_SUB, i)
+        else:
+            return -1
+        i = i + 1
+    when nv != 1 || na > 1 || ns > 1:
+        return -1
+    return 0
+
+# tick → µs：媒体时基到 IR 的唯一换算（I64，四舍五入）。
+fn mp4_us(ticks: I64, ts: I64) -> I64:
+    when ticks < 0 as I64 || ts <= 0 as I64:
+        return -1 as I64
+    return (ticks * 1000000 as I64 + ts / 2 as I64) / ts
+
+# ----------------------------------------------------------------
+# 十、样本遍历：一条轨的 stbl 表 → 逐样本回调
+# ----------------------------------------------------------------
+# 块表给出「第几块、每块几个样本、样本多大」，块偏移给出样本在**原文件**里的位置；
+# 元数据表（stts/ctts/stsc/stsz/stco）在 META 缓冲里（cmov 时是解压产物）。
+fn mp4_walk(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, ti: I32, fill: Bool) -> I32:
+    let tp: Ptr = mp4_track_at(tracks, ti)
+    let t: Mp4Track = *(tp as *Mp4Track)
+    let meta: Ptr = mp4_cgetp(ctx, MP4_C_META)
+    when meta == null:
+        return -1
+    let ts: I32 = t.timescale as I32
+    when ts <= 0 || t.stts < 0 || t.stts_n <= 0:
+        return -1
+    let stts_i: I32 = 0
+    let tleft: I32 = mp4_u32(meta, t.stts + 8)
+    let tdelta: I32 = mp4_u32(meta, t.stts + 12)
+    # tdelta 可以合法为 0：字幕轨末尾的「清屏样本」时长就是 0（夹具里有一格）。
+    when tleft <= 0:
+        return -1
+    let ci: I32 = 0
+    let cleft: I32 = 0
+    let cdelta: I32 = 0
+    when t.ctts >= 0 && t.ctts_n > 0:
+        cleft = mp4_u32(meta, t.ctts + 8)
+        cdelta = mp4_u32(meta, t.ctts + 12)
+        when cleft <= 0:
+            return -1
+    let sc_i: I32 = 0
+    let chunk: I32 = 0
+    let si: I32 = 0
+    let dts: I64 = 0 as I64
+    loop:
+        when chunk >= t.stco_n:
+            break
+        # stsc 条目按 first_chunk 递增：推进到覆盖本块的那一条
+        loop:
+            when sc_i + 1 >= t.stsc_n:
+                break
+            let nxt: I32 = mp4_u32(meta, t.stsc + 8 + (sc_i + 1) * 12)
+            when nxt > chunk + 1:
+                break
+            sc_i = sc_i + 1
+        let spc: I32 = mp4_u32(meta, t.stsc + 8 + sc_i * 12 + 4)
+        when spc <= 0:
+            return -1
+        let off: I64 = 0 as I64
+        when t.co64 != 0 as U32:
+            off = mp4_u64(meta, t.stco + 8 + chunk * 8)
+        else:
+            off = (mp4_u32(meta, t.stco + 8 + chunk * 4) as I64) & 4294967295 as I64
+        let k: I32 = 0
+        loop:
+            when k >= spc || si >= (t.szcount as I32):
+                break
+            let ssz: I64 = 0 as I64
+            when t.szconst != 0 as U32:
+                ssz = t.szconst as I64
+            else:
+                ssz = (mp4_u32(meta, t.stsz + 12 + si * 4) as I64) & 4294967295 as I64
+            when ssz <= 0 as I64 || off + ssz > (n as I64):
+                return -1
+            let pts: I64 = dts + (cdelta as I64)
+            let rc: I32 = mp4_take(ctx, tracks, ti, data, off as I32, ssz as I32, pts, tdelta, fill)
+            when rc != 0:
+                return -1
+            off = off + ssz
+            si = si + 1
+            dts = dts + (tdelta as I64)
+            tleft = tleft - 1
+            when tleft == 0 && stts_i + 1 < t.stts_n:
+                stts_i = stts_i + 1
+                tleft = mp4_u32(meta, t.stts + 8 + stts_i * 8)
+                tdelta = mp4_u32(meta, t.stts + 12 + stts_i * 8)
+                when tleft <= 0:
+                    return -1
+            when t.ctts >= 0 && t.ctts_n > 0:
+                cleft = cleft - 1
+                when cleft == 0 && ci + 1 < t.ctts_n:
+                    ci = ci + 1
+                    cleft = mp4_u32(meta, t.ctts + 8 + ci * 8)
+                    cdelta = mp4_u32(meta, t.ctts + 12 + ci * 8)
+            k = k + 1
+        chunk = chunk + 1
+    return 0
+
+# 一个样本的分派。
+fn mp4_take(ctx: Ptr, tracks: Ptr, ti: I32, data: Ptr, off: I32, len: I32, pts: I64, dur: I32, fill: Bool) -> I32:
+    let t: Mp4Track = *(mp4_track_at(tracks, ti) as *Mp4Track)
+    let pts_us: I64 = mp4_us(pts, t.timescale as I64)
+    when pts_us < 0 as I64:
+        return -1
+    let h: I32 = t.handler as I32
+    when h == MP4_H_VIDE:
+        return mp4_take_video(ctx, t, data, off, len, pts_us, dur, fill)
+    when h == MP4_H_SOUN:
+        return mp4_take_audio(ctx, t, data, off, len, fill)
+    return mp4_take_sub(ctx, t, data, off, len, pts_us, dur, fill)
+
+fn mp4_take_video(ctx: Ptr, t: Mp4Track, data: Ptr, off: I32, len: I32, pts_us: I64, dur: I32, fill: Bool) -> I32:
+    when fill == false:
+        when mp4_cget(ctx, MP4_C_NFRAME) == 0:
+            let ip: Ptr = jpeg_decode(hub_ptr_add(data, off), len)
+            when ip == null:
+                return -1
+            let im: HubImage = *(ip as *HubImage)
+            let w: I32 = im.width as I32
+            let hh: I32 = im.height as I32
+            let ch: I32 = im.channels as I32
+            let depth: I32 = im.depth as I32
+            hub_image_free(im)
+            hub_free(ip)
+            when w != (t.w as I32) || hh != (t.h as I32):
+                return -1
+            when depth != 8 || (ch != 1 && ch != 3):
+                return -1
+            mp4_cset(ctx, MP4_C_FW, w)
+            mp4_cset(ctx, MP4_C_FH, hh)
+            mp4_cset(ctx, MP4_C_CH, ch)
+            when ch == 1:
+                mp4_cset(ctx, MP4_C_FMT, HUB_IMG_FMT_GRAY as I32)
+            else:
+                mp4_cset(ctx, MP4_C_FMT, HUB_IMG_FMT_RGB as I32)
+        mp4_cset(ctx, MP4_C_NFRAME, mp4_cget(ctx, MP4_C_NFRAME) + 1)
+        return 0
+    let idx: I32 = mp4_cget(ctx, MP4_C_VI)
+    let vp: Ptr = mp4_cgetp(ctx, MP4_C_VP)
+    when vp == null:
+        return -1
+    let v: HubVideo = *(vp as *HubVideo)
+    when idx >= (v.frame_count as I32):
+        return -1
+    let ip: Ptr = jpeg_decode(hub_ptr_add(data, off), len)
+    when ip == null:
+        return -1
+    let im: HubImage = *(ip as *HubImage)
+    let bad: Bool = im.width != v.width || im.height != v.height || im.channels != v.channels || im.depth != v.depth || im.row_stride != v.row_stride
+    when bad:
+        hub_image_free(im)
+        hub_free(ip)
+        return -1
+    let dst: Ptr = hub_video_frame_ptr(v, idx as U32)
+    when dst == null:
+        hub_image_free(im)
+        hub_free(ip)
+        return -1
+    let y: I32 = 0
+    loop:
+        when y >= (v.height as I32):
+            break
+        hub_memcpy(hub_ptr_add(dst, y * (v.row_stride as I32)),
+                   hub_ptr_add(im.pixels.data, y * (im.row_stride as I32)),
+                   v.row_stride as U64)
+        y = y + 1
+    hub_image_free(im)
+    hub_free(ip)
+    let tsa: Ptr = mp4_cgetp(ctx, MP4_C_TSA)
+    when tsa == null:
+        return -1
+    ptr_write_i64(hub_ptr_add(tsa, idx * 8), pts_us)
+    let dus: I64 = mp4_us(dur as I64, t.timescale as I64)
+    when dus < 0 as I64 || dus > 4294967295 as I64:
+        return -1
+    mp4_cset(ctx, MP4_C_LASTAT, dus as I32)
+    mp4_cset(ctx, MP4_C_VI, idx + 1)
+    return 0
+
+fn mp4_take_audio(ctx: Ptr, t: Mp4Track, data: Ptr, off: I32, len: I32, fill: Bool) -> I32:
+    let bps: I32 = (t.abits as I32) / 8
+    let ch: I32 = t.ach as I32
+    when bps <= 0 || ch <= 0 || len % (bps * ch) != 0:
+        return -1
+    # 一个样本可以装多帧（分片 MP4 的 trun 常把一段 PCM 打成一个样本），
+    # 所以只判「整帧对齐」，不判「恰好一帧」。
+    when fill == false:
+        mp4_cset(ctx, MP4_C_ABYTES, mp4_cget(ctx, MP4_C_ABYTES) + len)
+        return 0
+    let ap: Ptr = mp4_cgetp(ctx, MP4_C_AP)
+    when ap == null:
+        return -1
+    let a: HubAudio = *(ap as *HubAudio)
+    let ai: I32 = mp4_cget(ctx, MP4_C_AI)
+    let wrote: I32 = mp4_pcm_into(t, data, off, len, a.samples.data, ai)
+    when wrote < 0:
+        return -1
+    mp4_cset(ctx, MP4_C_AI, ai + wrote)
+    return 0
+
+# PCM → f32：整数档走 hub_audio 的唯一一把尺子；字节序由样本条目决定。
+fn mp4_pcm_into(t: Mp4Track, data: Ptr, off: I32, bytes: I32, dst: Ptr, doff: I32) -> I32:
+    let bits: I32 = t.abits as I32
+    let bps: I32 = bits / 8
+    let ch: I32 = t.ach as I32
+    when bps <= 0 || ch <= 0 || bytes % (bps * ch) != 0:
+        return -1
+    let le: Bool = t.ale != 0 as U32
+    let ns: I32 = bytes / bps
+    let i: I32 = 0
+    loop:
+        when i >= ns:
+            break
+        let p: Ptr = hub_ptr_add(data, off + i * bps)
+        let o: Ptr = hub_ptr_add(dst, doff + i * 4)
+        let fv: F32 = 0.0 as F32
+        when bits == 16:
+            let raw: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8)
+            when le == false:
+                raw = ((ptr_read_u8(p) as I32) << 8) | (ptr_read_u8(hub_ptr_add(p, 1)) as I32)
+            when raw >= 32768:
+                raw = raw - 65536
+            fv = hub_audio_d16(raw)
+        when bits == 24:
+            let raw: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I32) << 16)
+            when le == false:
+                raw = ((ptr_read_u8(p) as I32) << 16) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8) | (ptr_read_u8(hub_ptr_add(p, 2)) as I32)
+            when raw >= 8388608:
+                raw = raw - 16777216
+            fv = hub_audio_d24(raw)
+        when bits == 32:
+            let raw: I64 = (ptr_read_u8(p) as I64) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I64) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I64) << 16) | ((ptr_read_u8(hub_ptr_add(p, 3)) as I64) << 24)
+            when le == false:
+                raw = ((ptr_read_u8(p) as I64) << 24) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I64) << 16) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I64) << 8) | (ptr_read_u8(hub_ptr_add(p, 3)) as I64)
+            when raw >= 2147483648 as I64:
+                raw = raw - 4294967296 as I64
+            fv = hub_audio_d32(raw)
+        *(o as *F32) = fv
+        i = i + 1
+    return ns * 4
+
+fn mp4_take_sub(ctx: Ptr, t: Mp4Track, data: Ptr, off: I32, len: I32, pts_us: I64, dur: I32, fill: Bool) -> I32:
+    when len < 2:
+        return -1
+    let tlen: I32 = mp4_u16(data, off)
+    when tlen <= 0:
+        return 0                       # 空样本 = 清屏，不是 cue
+    when tlen > len - 2:
+        return -1
+    when fill == false:
+        mp4_cset(ctx, MP4_C_NCUE, mp4_cget(ctx, MP4_C_NCUE) + 1)
+        mp4_cset(ctx, MP4_C_TEXT, mp4_cget(ctx, MP4_C_TEXT) + tlen)
+        return 0
+    let dur_us: I64 = mp4_us(dur as I64, t.timescale as I64)
+    when dur_us <= 0 as I64:
+        return -1
+    let lead: I64 = t.lead_us as I64
+    let start: I64 = pts_us + lead
+    let end: I64 = start + dur_us
+    when start < 0 as I64 || end <= start:
+        return -1
+    let subp: Ptr = mp4_cgetp(ctx, MP4_C_SUBP)
+    when subp == null:
+        return -1
+    let rc: I32 = hub_subtitle_append(subp, start as U64, end as U64, hub_ptr_add(data, off + 2), tlen)
+    when rc < 0:
+        return -1
+    return 0
+
+# ----------------------------------------------------------------
+# 十一、产物与收尾
+# ----------------------------------------------------------------
+fn mp4_alloc(ctx: Ptr, tracks: Ptr) -> I32:
+    let nf: I32 = mp4_cget(ctx, MP4_C_NFRAME)
+    when nf <= 0:
+        return -1
+    let w: I32 = mp4_cget(ctx, MP4_C_FW)
+    let h: I32 = mp4_cget(ctx, MP4_C_FH)
+    let ch: I32 = mp4_cget(ctx, MP4_C_CH)
+    let fmt: I32 = mp4_cget(ctx, MP4_C_FMT)
+    when w <= 0 || h <= 0 || (ch != 1 && ch != 3):
+        return -1
+    let v: HubVideo = hub_video_create(w as U32, h as U32, nf as U32, ch as U8, 8 as U8, fmt as U8)
+    when hub_video_ok(v as Ptr) == false:
+        return -1
+    let vp: Ptr = hub_calloc(1, HUB_VIDEO_SIZE as U64)
+    when vp == null:
+        return -1
+    *(vp as *HubVideo) = v
+    mp4_csetp(ctx, MP4_C_VP, vp)
+    let tsa: Ptr = hub_calloc(nf as U64, 8 as U64)
+    when tsa == null:
+        return -1
+    mp4_csetp(ctx, MP4_C_TSA, tsa)
+    let ai: I32 = mp4_cget(ctx, MP4_C_AUD)
+    when ai >= 0:
+        let at: Mp4Track = *(mp4_track_at(tracks, ai) as *Mp4Track)
+        let bps: I32 = (at.abits as I32) / 8
+        let chn: I32 = at.ach as I32
+        let bytes: I32 = mp4_cget(ctx, MP4_C_ABYTES)
+        when bps <= 0 || chn <= 0 || bytes % (bps * chn) != 0:
+            return -1
+        let frames: I32 = bytes / (bps * chn)
+        let a: HubAudio = hub_audio_empty_layout(at.arate as I32, chn, frames, HUB_AUDIO_LAYOUT_UNDECLARED)
+        when frames > 0 && a.samples.data == null:
+            return -1
+        let ap: Ptr = hub_calloc(1, HUB_AUDIO_SIZE as U64)
+        when ap == null:
+            slice_free(a.samples)
+            return -1
+        *(ap as *HubAudio) = a
+        mp4_csetp(ctx, MP4_C_AP, ap)
+    let si: I32 = mp4_cget(ctx, MP4_C_SUB)
+    when si >= 0:
+        let subp: Ptr = hub_subtitle_new(HUB_SUB_FMT_UNDECLARED, mp4_cget(ctx, MP4_C_NCUE), mp4_cget(ctx, MP4_C_TEXT))
+        when subp == null:
+            return -1
+        mp4_csetp(ctx, MP4_C_SUBP, subp)
+    return 0
+
+fn mp4_finalize(ctx: Ptr, tracks: Ptr) -> I32:
+    let vp: Ptr = mp4_cgetp(ctx, MP4_C_VP)
+    let tsa: Ptr = mp4_cgetp(ctx, MP4_C_TSA)
+    when vp == null || tsa == null:
+        return -1
+    let v: HubVideo = *(vp as *HubVideo)
+    let nf: I32 = v.frame_count as I32
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let d: I64 = 0 as I64
+        when i + 1 < nf:
+            d = ptr_read_i64(hub_ptr_add(tsa, (i + 1) * 8)) - ptr_read_i64(hub_ptr_add(tsa, i * 8))
+        else:
+            d = mp4_cget(ctx, MP4_C_LASTAT) as I64
+        when d < 0 as I64 || d > 4294967295 as I64:
+            return -1
+        when hub_video_set_delay(v, i as U32, d as U32) != 0:
+            return -1
+        i = i + 1
+    let ap: Ptr = mp4_cgetp(ctx, MP4_C_AP)
+    when ap != null:
+        let ai: I32 = mp4_cget(ctx, MP4_C_AUD)
+        when ai < 0:
+            return -1
+        let at: Mp4Track = *(mp4_track_at(tracks, ai) as *Mp4Track)
+        let a: HubAudio = *(ap as *HubAudio)
+        when hub_video_attach_audio(vp, at.lead_us as U64, a) != 0:
+            return -1
+        slice_free(a.samples)
+        hub_free(ap)
+        mp4_csetp(ctx, MP4_C_AP, null)
+    let subp: Ptr = mp4_cgetp(ctx, MP4_C_SUBP)
+    when subp != null:
+        when hub_video_attach_subtitle(vp, *(subp as *HubSubtitle)) != 0:
+            return -1
+        hub_subtitle_free(subp)
+        mp4_csetp(ctx, MP4_C_SUBP, null)
+    return 0
+
+fn mp4_release(ctx: Ptr):
+    when ctx == null:
+        return
+    let vp: Ptr = mp4_cgetp(ctx, MP4_C_VP)
+    when vp != null:
+        hub_video_free(*(vp as *HubVideo))
+        hub_free(vp)
+    let ap: Ptr = mp4_cgetp(ctx, MP4_C_AP)
+    when ap != null:
+        let asl: HubSlice = (*(ap as *HubAudio)).samples
+        slice_free(asl)
+        hub_free(ap)
+    let subp: Ptr = mp4_cgetp(ctx, MP4_C_SUBP)
+    when subp != null:
+        hub_subtitle_free(subp)
+    let tsa: Ptr = mp4_cgetp(ctx, MP4_C_TSA)
+    when tsa != null:
+        hub_free(tsa)
+    when mp4_cget(ctx, MP4_C_OWNMETA) != 0:
+        let m: Ptr = mp4_cgetp(ctx, MP4_C_META)
+        when m != null:
+            hub_free(m)
+    hub_free(ctx)
+    return
+
+fn mp4_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n < 16:
+        return null
+    let ctx: Ptr = hub_calloc(1, MP4_C_SIZE as U64)
+    when ctx == null:
+        return null
+    mp4_ctx_init(ctx)
+    mp4_csetp(ctx, MP4_C_META, data)       # 默认元数据缓冲就是输入；cmov 时被换掉
+    let cap: I32 = 64
+    let tracks: Ptr = hub_calloc(cap as U64, MP4_TRACK_SIZE as U64)
+    let rc: I32 = 0
+    when tracks == null:
+        rc = -1
+    when rc == 0:
+        rc = mp4_head(data, n, ctx)
+    when rc == 0 && mp4_cget(ctx, MP4_C_KIND) == 0:
+        rc = mp4_moov(data, n, ctx, mp4_cget(ctx, MP4_C_MOOV), mp4_cget(ctx, MP4_C_MOOE), tracks, cap)
+    when rc == 0 && mp4_cget(ctx, MP4_C_KIND) == 1:
+        rc = mp4_cmov(data, n, ctx, mp4_cget(ctx, MP4_C_MOOV), mp4_cget(ctx, MP4_C_MOOE), tracks, cap)
+    when rc == 0:
+        rc = mp4_select(ctx, tracks)
+    let vi: I32 = mp4_cget(ctx, MP4_C_VID)
+    let ai: I32 = mp4_cget(ctx, MP4_C_AUD)
+    let si: I32 = mp4_cget(ctx, MP4_C_SUB)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) == 0:
+        rc = mp4_walk(data, n, ctx, tracks, vi, false)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) == 0 && ai >= 0:
+        rc = mp4_walk(data, n, ctx, tracks, ai, false)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) == 0 && si >= 0:
+        rc = mp4_walk(data, n, ctx, tracks, si, false)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) != 0:
+        rc = mp4_frag_walk(data, n, ctx, tracks, false)
+    when rc == 0:
+        rc = mp4_alloc(ctx, tracks)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) == 0:
+        rc = mp4_walk(data, n, ctx, tracks, vi, true)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) == 0 && ai >= 0:
+        rc = mp4_walk(data, n, ctx, tracks, ai, true)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) == 0 && si >= 0:
+        rc = mp4_walk(data, n, ctx, tracks, si, true)
+    when rc == 0 && mp4_cget(ctx, MP4_C_FRAG) != 0:
+        rc = mp4_frag_walk(data, n, ctx, tracks, true)
+    when rc == 0:
+        rc = mp4_finalize(ctx, tracks)
+    let vp: Ptr = null
+    when rc == 0:
+        vp = mp4_cgetp(ctx, MP4_C_VP)
+        mp4_csetp(ctx, MP4_C_VP, null)
+    mp4_release(ctx)
+    when tracks != null:
+        hub_free(tracks)
+    return vp
+
+# 单轨入口：kind 2 = 第一条字幕轨 → HubSubtitle；kind 1 = 第一条音轨 → HubAudio。
+# 与 mkv_subtitle / mkv_audio 同一契约：别的轨是什么编码都不管，它们只是不被遍历。
+# 音轨只收 PCM（AAC 等由 mp4_is_pcm 拒）；没有对应轨或编码不收就回 null。
+const MP4_SINGLE_AUDIO: I32 = 1
+const MP4_SINGLE_SUB: I32 = 2
+
+fn mp4_single(data: Ptr, n: I32, kind: I32) -> Ptr:
+    when data == null || n < 16:
+        return null
+    let ctx: Ptr = hub_calloc(1, MP4_C_SIZE as U64)
+    when ctx == null:
+        return null
+    mp4_ctx_init(ctx)
+    mp4_csetp(ctx, MP4_C_META, data)
+    let cap: I32 = 64
+    let tracks: Ptr = hub_calloc(cap as U64, MP4_TRACK_SIZE as U64)
+    let rc: I32 = 0
+    when tracks == null:
+        rc = -1
+    when rc == 0:
+        rc = mp4_head(data, n, ctx)
+    when rc == 0 && mp4_cget(ctx, MP4_C_KIND) == 0:
+        rc = mp4_moov(data, n, ctx, mp4_cget(ctx, MP4_C_MOOV), mp4_cget(ctx, MP4_C_MOOE), tracks, cap)
+    when rc == 0 && mp4_cget(ctx, MP4_C_KIND) == 1:
+        rc = mp4_cmov(data, n, ctx, mp4_cget(ctx, MP4_C_MOOV), mp4_cget(ctx, MP4_C_MOOE), tracks, cap)
+    let si: I32 = -1
+    when rc == 0:
+        when kind == MP4_SINGLE_SUB:
+            si = mp4_first_sub(ctx, tracks)
+        else:
+            si = mp4_first_audio(ctx, tracks)
+        when si < 0:
+            rc = -1
+    let at: Mp4Track
+    when rc == 0 && kind == MP4_SINGLE_AUDIO:
+        at = *(mp4_track_at(tracks, si) as *Mp4Track)
+        when mp4_is_pcm(at) == false:
+            rc = -1
+    when rc == 0:
+        rc = mp4_walk(data, n, ctx, tracks, si, false)
+    when rc == 0:
+        when kind == MP4_SINGLE_SUB:
+            let subp: Ptr = hub_subtitle_new(HUB_SUB_FMT_UNDECLARED, mp4_cget(ctx, MP4_C_NCUE), mp4_cget(ctx, MP4_C_TEXT))
+            when subp == null:
+                rc = -1
+            else:
+                mp4_csetp(ctx, MP4_C_SUBP, subp)
+        else:
+            let bps: I32 = (at.abits as I32) / 8
+            let chn: I32 = at.ach as I32
+            let bytes: I32 = mp4_cget(ctx, MP4_C_ABYTES)
+            when bps <= 0 || chn <= 0 || bytes % (bps * chn) != 0:
+                rc = -1
+            else:
+                let frames: I32 = bytes / (bps * chn)
+                let a: HubAudio = hub_audio_empty_layout(at.arate as I32, chn, frames, HUB_AUDIO_LAYOUT_UNDECLARED)
+                when frames > 0 && a.samples.data == null:
+                    rc = -1
+                else:
+                    let ap: Ptr = hub_calloc(1, HUB_AUDIO_SIZE as U64)
+                    when ap == null:
+                        slice_free(a.samples)
+                        rc = -1
+                    else:
+                        *(ap as *HubAudio) = a
+                        mp4_csetp(ctx, MP4_C_AP, ap)
+    when rc == 0:
+        rc = mp4_walk(data, n, ctx, tracks, si, true)
+    let out: Ptr = null
+    when rc == 0:
+        when kind == MP4_SINGLE_SUB:
+            out = mp4_cgetp(ctx, MP4_C_SUBP)
+            mp4_csetp(ctx, MP4_C_SUBP, null)
+        else:
+            out = mp4_cgetp(ctx, MP4_C_AP)
+            mp4_csetp(ctx, MP4_C_AP, null)
+    mp4_release(ctx)
+    when tracks != null:
+        hub_free(tracks)
+    return out
+
+fn mp4_subtitle(data: Ptr, n: I32) -> Ptr:
+    return mp4_single(data, n, MP4_SINGLE_SUB)
+
+fn mp4_audio(data: Ptr, n: I32) -> Ptr:
+    return mp4_single(data, n, MP4_SINGLE_AUDIO)
+
+# 第一条音轨的下标；没有回 -1。
+fn mp4_first_audio(ctx: Ptr, tracks: Ptr) -> I32:
+    let ntr: I32 = mp4_cget(ctx, MP4_C_NTRACK)
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            return -1
+        when (*(mp4_track_at(tracks, i) as *Mp4Track)).handler == MP4_H_SOUN as U32:
+            return i
+        i = i + 1
+    return -1
+
+# 第一条字幕类轨道（sbtl / text / subt）的下标；没有回 -1。
+fn mp4_first_sub(ctx: Ptr, tracks: Ptr) -> I32:
+    let ntr: I32 = mp4_cget(ctx, MP4_C_NTRACK)
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            return -1
+        let h: I32 = (*(mp4_track_at(tracks, i) as *Mp4Track)).handler as I32
+        when h == MP4_H_SBTL || h == MP4_H_TEXT || h == MP4_H_SUBT:
+            return i
+        i = i + 1
+    return -1
+
+# ----------------------------------------------------------------
+# 十二、写侧：HubVideo → MP4（经典布局 ftyp + mdat + moov）
+# ----------------------------------------------------------------
+# 与 AVI/MKV 写侧同一条口径：只写能表达的形状，其余空切片明拒。
+#   · 每条轨一个块（stsc 单条目、stco 单偏移），样本在 mdat 里按轨连续；
+#   · 视频 timescale = 1e6（µs）⇒ stts 的 delta 就是逐帧延时，无损；
+#   · 音轨 'sowt' 16-bit PCM（f32 经 hub_audio_q16），mdhd timescale = 采样率；
+#   · 字幕 'tx3g'，每条 cue 一个样本（u16 长度 + 文本），时长取 stts；
+#   · 每个盒子写完当场自检 `pos == 起点 + 8 + 声明大小`，错一处就地失败。
+# 外部裁判：ffmpeg 读得回（tests/tools/make_mp4_fixtures.py 生成夹具时验证）。
+fn mp4_w32be(p: Ptr, pos: I32, v: I32) -> I32:
+    ptr_write_u8(ptr_add(p, pos), ((v >> 24) & 255) as U8)
+    ptr_write_u8(ptr_add(p, pos + 1), ((v >> 16) & 255) as U8)
+    ptr_write_u8(ptr_add(p, pos + 2), ((v >> 8) & 255) as U8)
+    ptr_write_u8(ptr_add(p, pos + 3), (v & 255) as U8)
+    return pos + 4
+
+fn mp4_w16be(p: Ptr, pos: I32, v: I32) -> I32:
+    ptr_write_u8(ptr_add(p, pos), ((v >> 8) & 255) as U8)
+    ptr_write_u8(ptr_add(p, pos + 1), (v & 255) as U8)
+    return pos + 2
+
+fn mp4_w8(p: Ptr, pos: I32, v: I32) -> I32:
+    ptr_write_u8(ptr_add(p, pos), (v & 255) as U8)
+    return pos + 1
+
+# 盒子头：大小 = 载荷 + 8，类型紧随其后；交回载荷起点。
+fn mp4_whdr(p: Ptr, pos: I32, id: I32, payload: I32) -> I32:
+    let q: I32 = mp4_w32be(p, pos, payload + 8)
+    return mp4_w32be(p, q, id)
+
+# version + flags 四字节
+fn mp4_wfull(p: Ptr, pos: I32, ver: I32, flags: I32) -> I32:
+    let q: I32 = mp4_w8(p, pos, ver)
+    q = mp4_w8(p, q, (flags >> 16) & 255)
+    q = mp4_w8(p, q, (flags >> 8) & 255)
+    return mp4_w8(p, q, flags & 255)
+
+# 单位矩阵（mvhd / tkhd 共用）
+fn mp4_wmatrix(p: Ptr, pos: I32) -> I32:
+    let q: I32 = mp4_w32be(p, pos, 0x00010000)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0x00010000)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    return mp4_w32be(p, q, 0x40000000)
+
+fn mp4_wmvhd(p: Ptr, pos: I32, dur_ms: I32, next_id: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_MVHD, 100)
+    let start: I32 = q
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 0)                 # creation
+    q = mp4_w32be(p, q, 0)                 # modification
+    q = mp4_w32be(p, q, 1000)              # 电影时基
+    q = mp4_w32be(p, q, dur_ms)
+    q = mp4_w32be(p, q, 0x00010000)        # rate 1.0
+    q = mp4_w16be(p, q, 0x0100)            # volume 1.0
+    q = mp4_w16be(p, q, 0)                 # reserved
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_wmatrix(p, q)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, next_id)
+    when q != start + 100:
+        return -1
+    return q
+
+fn mp4_wtkhd(p: Ptr, pos: I32, tid: I32, dur_ms: I32, w: I32, h: I32, vol: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_TKHD, 84)
+    let start: I32 = q
+    q = mp4_wfull(p, q, 0, 3)              # enabled | in movie
+    q = mp4_w32be(p, q, 0)                 # creation
+    q = mp4_w32be(p, q, 0)                 # modification
+    q = mp4_w32be(p, q, tid)
+    q = mp4_w32be(p, q, 0)                 # reserved
+    q = mp4_w32be(p, q, dur_ms)
+    q = mp4_w32be(p, q, 0)                 # reserved
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w16be(p, q, 0)                 # layer
+    q = mp4_w16be(p, q, 0)                 # alternate group
+    q = mp4_w16be(p, q, vol)               # volume（音频 0x0100，其余 0）
+    q = mp4_w16be(p, q, 0)                 # reserved
+    q = mp4_wmatrix(p, q)
+    q = mp4_w32be(p, q, w << 16)
+    q = mp4_w32be(p, q, h << 16)
+    when q != start + 84:
+        return -1
+    return q
+
+fn mp4_wmdhd(p: Ptr, pos: I32, ts: I32, dur: I64, lang: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_MDHD, 24)
+    let start: I32 = q
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, ts)
+    when dur > 4294967295 as I64:
+        return -1
+    q = mp4_w32be(p, q, dur as I32)
+    q = mp4_w16be(p, q, lang)
+    q = mp4_w16be(p, q, 0)
+    when q != start + 24:
+        return -1
+    return q
+
+fn mp4_whdlr(p: Ptr, pos: I32, handler: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_HDLR, 28)
+    let start: I32 = q
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 0)                 # pre_defined
+    q = mp4_w32be(p, q, handler)
+    q = mp4_w32be(p, q, 0)                 # reserved ×3
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0x76000000)        # 名字 "v" + 结尾 0
+    when q != start + 28:
+        return -1
+    return q
+
+fn mp4_wdinf(p: Ptr, pos: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_DINF, 28)
+    q = mp4_whdr(p, q, MP4_ID_DREF, 20)
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 1)                 # 一条
+    q = mp4_whdr(p, q, MP4_ID_URL, 4)
+    q = mp4_wfull(p, q, 0, 1)              # 自包含
+    return q
+
+fn mp4_wvmhd(p: Ptr, pos: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_VMHD, 12)
+    q = mp4_wfull(p, q, 0, 1)
+    q = mp4_w16be(p, q, 0)                 # graphics mode
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 0)
+    return mp4_w16be(p, q, 0)
+
+fn mp4_wsmhd(p: Ptr, pos: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_SMHD, 8)
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w16be(p, q, 0)                 # balance
+    return mp4_w16be(p, q, 0)
+
+fn mp4_wnmhd(p: Ptr, pos: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_NMHD, 4)
+    return mp4_wfull(p, q, 0, 0)
+
+fn mp4_wstsd_video(p: Ptr, pos: I32, w: I32, h: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_STSD, 8 + 86)
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 1)
+    q = mp4_whdr(p, q, MP4_E_MJPG, 78)
+    # SampleEntry：6 保留 + 2 数据引用
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 1)
+    # pre_defined / reserved 16 字节
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w16be(p, q, w)
+    q = mp4_w16be(p, q, h)
+    q = mp4_w32be(p, q, 0x00480000)        # 72 dpi
+    q = mp4_w32be(p, q, 0x00480000)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w16be(p, q, 1)                 # frame count
+    q = mp4_w32be(p, q, 0)                 # compressor name（32 字节全 0）
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w16be(p, q, 24)                # depth
+    return mp4_w16be(p, q, 0xFFFF)         # pre_defined = -1
+
+fn mp4_wstsd_audio(p: Ptr, pos: I32, ch: I32, rate: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_STSD, 8 + 36)
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 1)
+    q = mp4_whdr(p, q, MP4_E_SOWT, 28)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 1)
+    q = mp4_w16be(p, q, 0)                 # version
+    q = mp4_w16be(p, q, 0)                 # revision
+    q = mp4_w32be(p, q, 0)                 # vendor
+    q = mp4_w16be(p, q, ch)
+    q = mp4_w16be(p, q, 16)                # sample size
+    q = mp4_w16be(p, q, 0)                 # compression id
+    q = mp4_w16be(p, q, 0)                 # packet size
+    return mp4_w32be(p, q, rate << 16)
+
+fn mp4_wstsd_sub(p: Ptr, pos: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_STSD, 8 + 46)
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 1)
+    q = mp4_whdr(p, q, MP4_E_TX3G, 38)
+    q = mp4_w32be(p, q, 0)
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 1)
+    q = mp4_w32be(p, q, 0)                 # display flags
+    q = mp4_w8(p, q, 1)                    # 水平居中
+    q = mp4_w8(p, q, 1)                    # 垂直居中
+    q = mp4_w32be(p, q, 0)                 # 背景色
+    q = mp4_w16be(p, q, 0)                 # BoxRecord
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 0)                 # StyleRecord
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w16be(p, q, 0)
+    q = mp4_w8(p, q, 0)
+    q = mp4_w8(p, q, 12)
+    return mp4_w32be(p, q, 0xFFFFFFFF)
+
+# stts 通用：entries 已按（count, delta）对写好
+fn mp4_wstts_hdr(p: Ptr, pos: I32, nent: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_STTS, 8 + nent * 8)
+    q = mp4_wfull(p, q, 0, 0)
+    return mp4_w32be(p, q, nent)
+
+fn mp4_wstsc_hdr(p: Ptr, pos: I32, nent: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_STSC, 8 + nent * 12)
+    q = mp4_wfull(p, q, 0, 0)
+    return mp4_w32be(p, q, nent)
+
+fn mp4_wstco_one(p: Ptr, pos: I32, off: I32) -> I32:
+    let q: I32 = mp4_whdr(p, pos, MP4_ID_STCO, 8 + 4)
+    q = mp4_wfull(p, q, 0, 0)
+    q = mp4_w32be(p, q, 1)
+    return mp4_w32be(p, q, off)
+
+# 一条完整 trak。kind：0 视频 / 1 音频 / 2 字幕。
+# 各类的样本表由调用方在 stbl 里写好，本函数只负责外壳与大小自检。
+fn mp4_encode(v_in: Ptr) -> HubSlice:
+    let empty: HubSlice = slice_create(1 as U8, 0)
+    when v_in == null:
+        return empty
+    when hub_video_ok(v_in) == false:
+        return empty
+    let v: HubVideo = *(v_in as *HubVideo)
+    let nf: I32 = v.frame_count as I32
+    when nf <= 0:
+        return empty
+    when v.channels != 1 as U8 && v.channels != 3 as U8:
+        return empty
+    let has_a: Bool = v.audio.len > 0 as U32
+    let ach: I32 = v.audio_channels as I32
+    let arate: I32 = v.audio_rate as I32
+    when has_a && (ach <= 0 || ach > HUB_AUDIO_MAX_CH || arate <= 0 || arate > 1000000):
+        return empty
+    let subp: Ptr = null
+    let has_s: Bool = v.subs.len > 0 as U32
+    when has_s:
+        subp = hub_calloc(1, HUB_SUBTITLE_SIZE as U64)
+        when subp == null:
+            return empty
+        *(subp as *HubSubtitle) = hub_video_subtitle(v)
+    # ---- 产物先备好：JPEG 帧、字幕样本大小 ----
+    let fsl: Ptr = hub_calloc(nf as U64, HUB_SLICE_SIZE as U64)
+    when fsl == null:
+        when subp != null:
+            hub_free(subp)
+        return empty
+    let old_ssm: I32 = j_enc_ssm
+    j_enc_ssm = 3
+    let ok: Bool = true
+    let vbytes: I64 = 0 as I64
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let img: HubImage = hub_video_frame(v, i as U32)
+        let sl: HubSlice = jpeg_encode(img)
+        when sl.len == 0:
+            ok = false
+        else:
+            *(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice) = sl
+            vbytes = vbytes + (sl.len as I64)
+        i = i + 1
+    j_enc_ssm = old_ssm
+    let nsub: I32 = 0
+    let sbytes: I32 = 0
+    # 字幕样本表：cue 与**空档样本**（u16 长度 0）交替，空档把 cue 之间的间隔保留在
+    # 连续时间轴上（MP4 的样本表没有「跳一段」的写法；源文件也是这么表达的）。
+    # 每条描述 16 字节：start I64 / dur I32 / cue 下标（-1 = 空档）。
+    let desc: Ptr = null
+    let nd: I32 = 0
+    when has_s && ok:
+        nsub = hub_subtitle_count(subp)
+        desc = hub_calloc(((nsub * 2 + 1) as U64), 16 as U64)
+        when desc == null:
+            ok = false
+        let prev_end: I64 = 0 as I64
+        i = 0
+        loop:
+            when i >= nsub:
+                break
+            let cs: I64 = hub_subtitle_cue_start(subp, i) as I64
+            let ce: I64 = hub_subtitle_cue_end(subp, i) as I64
+            when ce <= cs || cs < prev_end:
+                ok = false             # 交叠/倒序：单轨连续样本表达不了
+            when cs > prev_end:
+                ptr_write_i64(ptr_add(desc, nd * 16), prev_end)
+                ptr_write_i32(ptr_add(desc, nd * 16 + 8), (cs - prev_end) as I32)
+                ptr_write_i32(ptr_add(desc, nd * 16 + 12), -1)
+                nd = nd + 1
+            ptr_write_i64(ptr_add(desc, nd * 16), cs)
+            ptr_write_i32(ptr_add(desc, nd * 16 + 8), (ce - cs) as I32)
+            ptr_write_i32(ptr_add(desc, nd * 16 + 12), i)
+            nd = nd + 1
+            prev_end = ce
+            i = i + 1
+        i = 0
+        loop:
+            when i >= nd:
+                break
+            let ci: I32 = ptr_read_i32(ptr_add(desc, i * 16 + 12))
+            when ci >= 0:
+                let tl: I32 = hub_subtitle_cue_text_len(subp, ci)
+                when tl <= 0:
+                    ok = false
+                sbytes = sbytes + 2 + tl
+            else:
+                sbytes = sbytes + 2
+            i = i + 1
+    let aframes: I32 = 0
+    let abytes: I32 = 0
+    when has_a:
+        when (v.audio.len as I32) % (4 * ach) != 0:
+            ok = false
+        aframes = (v.audio.len as I32) / 4 / ach
+        abytes = aframes * ach * 2
+    when ok == false || vbytes > 2147483000 as I64:
+        mp4_free_frames(fsl, nf)
+        hub_free(fsl)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    # ---- 轨参数与时长 ----
+    let vdur: I64 = 0 as I64
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        vdur = vdur + (hub_video_delay(v, i as U32) as I64)
+        i = i + 1
+    let vdur_ms: I32 = ((vdur + 500 as I64) / 1000 as I64) as I32
+    let adur_ms: I32 = 0
+    when has_a:
+        adur_ms = (((v.audio_start_us as I64) + ((aframes as I64) * 1000000 as I64) / (arate as I64)) / 1000 as I64) as I32
+    let sdur: I64 = 0 as I64
+    let s_ms: I32 = 0
+    when has_s:
+        i = 0
+        loop:
+            when i >= nsub:
+                break
+            sdur = sdur + ((hub_subtitle_cue_end(subp, i) as I64) - (hub_subtitle_cue_start(subp, i) as I64))
+            i = i + 1
+        s_ms = ((sdur + 500 as I64) / 1000 as I64) as I32
+    let dur_ms: I32 = vdur_ms
+    when adur_ms > dur_ms:
+        dur_ms = adur_ms
+    when s_ms > dur_ms:
+        dur_ms = s_ms
+    # ---- 各盒大小 ----
+    let ftyp_sz: I32 = 28
+    let mdat_sz: I64 = 8 as I64 + vbytes + (abytes as I64) + (sbytes as I64)
+    let v_stsd: I32 = 16 + 86
+    let v_stts: I32 = 16 + nf * 8
+    let v_stsc: I32 = 28
+    let v_stsz: I32 = 20 + nf * 4
+    let v_stco: I32 = 20
+    let v_stbl: I32 = 8 + v_stsd + v_stts + v_stsc + v_stsz + v_stco
+    let a_stbl: I32 = 0
+    when has_a:
+        a_stbl = 8 + (16 + 36) + 24 + 28 + 20 + 20
+    let s_stbl: I32 = 0
+    when has_s:
+        s_stbl = 8 + (16 + 46) + (16 + nd * 8) + 28 + (20 + nd * 4) + 20
+    let v_minf: I32 = 8 + 20 + 36 + v_stbl
+    let v_mdia: I32 = 8 + 32 + 36 + v_minf
+    let v_trak: I32 = 8 + 92 + v_mdia
+    let a_minf: I32 = 8 + 16 + 36 + a_stbl
+    let a_mdia: I32 = 8 + 32 + 36 + a_minf
+    # 音轨起始时刻（HubVideo 的 audio_start_us）在 MP4 里只能由编辑列表表达：
+    # 一条前导空编辑（media_time=-1）+ 一条正常编辑。不写它，200 ms 的偏移就被
+    # **静默丢掉**（读侧会把音轨当成从 0 开始）。
+    let a_edts: I32 = 0
+    when has_a && v.audio_start_us > 0 as U64:
+        a_edts = 48
+    let a_trak: I32 = 8 + 92 + a_edts + a_mdia
+    let s_minf: I32 = 8 + 12 + 36 + s_stbl
+    let s_mdia: I32 = 8 + 32 + 36 + s_minf
+    let s_trak: I32 = 8 + 92 + s_mdia
+    let moov_sz: I32 = 8 + 108 + v_trak
+    when has_a:
+        moov_sz = moov_sz + a_trak
+    when has_s:
+        moov_sz = moov_sz + s_trak
+    let total: I64 = (ftyp_sz as I64) + mdat_sz + (moov_sz as I64)
+    when total > 2147483000 as I64:
+        mp4_free_frames(fsl, nf)
+        hub_free(fsl)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    let out: HubSlice = slice_create(1 as U8, total as I32)
+    when out.data == null:
+        mp4_free_frames(fsl, nf)
+        hub_free(fsl)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    let p: Ptr = out.data
+    # ---- ftyp ----
+    let pos: I32 = mp4_whdr(p, 0, MP4_ID_FTYP, 20)
+    pos = mp4_w32be(p, pos, MP4_T_ISOM)
+    pos = mp4_w32be(p, pos, 0x200)
+    pos = mp4_w32be(p, pos, MP4_T_ISOM)
+    pos = mp4_w32be(p, pos, MP4_T_MP41)
+    pos = mp4_w32be(p, pos, 0x69736F32)     # 'iso2'
+    # ---- mdat ----
+    let mdat_hdr: I32 = pos
+    pos = mp4_whdr(p, pos, MP4_ID_MDAT, (mdat_sz as I32) - 8)
+    let voff: I32 = pos
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        let sl: HubSlice = *(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice)
+        when sl.len > 0:
+            ptr_memcpy(ptr_add(p, pos), sl.data, sl.len as U64)
+            pos = pos + (sl.len as I32)
+        i = i + 1
+    let aoff: I32 = pos
+    when has_a:
+        let k: I32 = 0
+        let ns: I32 = aframes * ach
+        loop:
+            when k >= ns:
+                break
+            let fv: F32 = *(hub_ptr_add(v.audio.data, k * 4) as *F32)
+            let sv: I32 = hub_audio_q16(fv)
+            ptr_write_u8(ptr_add(p, pos), (sv & 255) as U8)
+            ptr_write_u8(ptr_add(p, pos + 1), ((sv >> 8) & 255) as U8)
+            pos = pos + 2
+            k = k + 1
+    let soff: I32 = pos
+    when has_s:
+        i = 0
+        loop:
+            when i >= nd:
+                break
+            let ci2: I32 = ptr_read_i32(ptr_add(desc, i * 16 + 12))
+            let tl: I32 = 0
+            when ci2 >= 0:
+                tl = hub_subtitle_cue_text_len(subp, ci2)
+            ptr_write_u8(ptr_add(p, pos), ((tl >> 8) & 255) as U8)
+            ptr_write_u8(ptr_add(p, pos + 1), (tl & 255) as U8)
+            pos = pos + 2
+            when ci2 < 0:
+                i = i + 1
+                continue
+            # cue_text 要求 out_cap >= 长度+1（它在末尾写 0），而样本区里没有那一格：
+            # 先取进临时缓冲，再逐字节搬进 mdat。
+            let tb: Ptr = hub_calloc(1, (tl + 1) as U64)
+            when tb == null:
+                slice_free(out)
+                mp4_free_frames(fsl, nf)
+                hub_free(fsl)
+                when subp != null:
+                    hub_free(subp)
+                return empty
+            let got: I32 = hub_subtitle_cue_text(subp, ci2, tb, tl + 1)
+            when got != tl:
+                hub_free(tb)
+                slice_free(out)
+                mp4_free_frames(fsl, nf)
+                hub_free(fsl)
+                when subp != null:
+                    hub_free(subp)
+                return empty
+            hub_memcpy(ptr_add(p, pos), tb, tl as U64)
+            hub_free(tb)
+            pos = pos + tl
+            i = i + 1
+    # ---- moov ----
+    let moov_pos: I32 = pos
+    pos = mp4_whdr(p, pos, MP4_ID_MOOV, moov_sz - 8)
+    pos = mp4_wmvhd(p, pos, dur_ms, 4)
+    # 视频 trak
+    let vtrak: I32 = pos
+    pos = mp4_whdr(p, pos, MP4_ID_TRAK, v_trak - 8)
+    pos = mp4_wtkhd(p, pos, 1, vdur_ms, v.width as I32, v.height as I32, 0)
+    pos = mp4_whdr(p, pos, MP4_ID_MDIA, v_mdia - 8)
+    pos = mp4_wmdhd(p, pos, 1000000, vdur, 0x55C4)
+    pos = mp4_whdlr(p, pos, MP4_H_VIDE)
+    pos = mp4_whdr(p, pos, MP4_ID_MINF, v_minf - 8)
+    pos = mp4_wvmhd(p, pos)
+    pos = mp4_wdinf(p, pos)
+    pos = mp4_whdr(p, pos, MP4_ID_STBL, v_stbl - 8)
+    pos = mp4_wstsd_video(p, pos, v.width as I32, v.height as I32)
+    pos = mp4_wstts_hdr(p, pos, nf)
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        pos = mp4_w32be(p, pos, 1)
+        pos = mp4_w32be(p, pos, hub_video_delay(v, i as U32) as I32)
+        i = i + 1
+    pos = mp4_wstsc_hdr(p, pos, 1)
+    pos = mp4_w32be(p, pos, 1)
+    pos = mp4_w32be(p, pos, nf)
+    pos = mp4_w32be(p, pos, 1)
+    pos = mp4_whdr(p, pos, MP4_ID_STSZ, 12 + nf * 4)
+    pos = mp4_wfull(p, pos, 0, 0)
+    pos = mp4_w32be(p, pos, 0)
+    pos = mp4_w32be(p, pos, nf)
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        pos = mp4_w32be(p, pos, (*(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice)).len as I32)
+        i = i + 1
+    pos = mp4_wstco_one(p, pos, voff)
+    when pos != vtrak + v_trak:
+        slice_free(out)
+        mp4_free_frames(fsl, nf)
+        hub_free(fsl)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    # 音频 trak
+    when has_a:
+        let atrak: I32 = pos
+        pos = mp4_whdr(p, pos, MP4_ID_TRAK, a_trak - 8)
+        pos = mp4_wtkhd(p, pos, 2, adur_ms, 0, 0, 0x0100)
+        when a_edts > 0:
+            pos = mp4_whdr(p, pos, MP4_ID_EDTS, 40)
+            pos = mp4_whdr(p, pos, MP4_ID_ELST, 32)
+            pos = mp4_wfull(p, pos, 0, 0)
+            pos = mp4_w32be(p, pos, 2)
+            let alead: I32 = ((v.audio_start_us as I64) / 1000 as I64) as I32
+            pos = mp4_w32be(p, pos, alead)          # 空编辑时长（电影时基 = ms）
+            pos = mp4_w32be(p, pos, -1)             # media_time = -1
+            pos = mp4_w32be(p, pos, 0x00010000)
+            pos = mp4_w32be(p, pos, adur_ms - alead)
+            pos = mp4_w32be(p, pos, 0)
+            pos = mp4_w32be(p, pos, 0x00010000)
+        pos = mp4_whdr(p, pos, MP4_ID_MDIA, a_mdia - 8)
+        pos = mp4_wmdhd(p, pos, arate, aframes as I64, 0x55C4)
+        pos = mp4_whdlr(p, pos, MP4_H_SOUN)
+        pos = mp4_whdr(p, pos, MP4_ID_MINF, a_minf - 8)
+        pos = mp4_wsmhd(p, pos)
+        pos = mp4_wdinf(p, pos)
+        pos = mp4_whdr(p, pos, MP4_ID_STBL, a_stbl - 8)
+        pos = mp4_wstsd_audio(p, pos, ach, arate)
+        pos = mp4_wstts_hdr(p, pos, 1)
+        pos = mp4_w32be(p, pos, aframes)
+        pos = mp4_w32be(p, pos, 1)
+        pos = mp4_wstsc_hdr(p, pos, 1)
+        pos = mp4_w32be(p, pos, 1)
+        pos = mp4_w32be(p, pos, aframes)
+        pos = mp4_w32be(p, pos, 1)
+        pos = mp4_whdr(p, pos, MP4_ID_STSZ, 12)
+        pos = mp4_wfull(p, pos, 0, 0)
+        pos = mp4_w32be(p, pos, ach * 2)
+        pos = mp4_w32be(p, pos, aframes)
+        pos = mp4_wstco_one(p, pos, aoff)
+        when pos != atrak + a_trak:
+            slice_free(out)
+            mp4_free_frames(fsl, nf)
+            hub_free(fsl)
+            when subp != null:
+                hub_free(subp)
+            return empty
+    # 字幕 trak
+    when has_s:
+        let strak: I32 = pos
+        pos = mp4_whdr(p, pos, MP4_ID_TRAK, s_trak - 8)
+        pos = mp4_wtkhd(p, pos, 3, s_ms, 0, 0, 0)
+        pos = mp4_whdr(p, pos, MP4_ID_MDIA, s_mdia - 8)
+        pos = mp4_wmdhd(p, pos, 1000000, sdur, 0x55C4)
+        pos = mp4_whdlr(p, pos, MP4_H_SBTL)
+        pos = mp4_whdr(p, pos, MP4_ID_MINF, s_minf - 8)
+        pos = mp4_wnmhd(p, pos)
+        pos = mp4_wdinf(p, pos)
+        pos = mp4_whdr(p, pos, MP4_ID_STBL, s_stbl - 8)
+        pos = mp4_wstsd_sub(p, pos)
+        pos = mp4_wstts_hdr(p, pos, nd)
+        i = 0
+        loop:
+            when i >= nd:
+                break
+            pos = mp4_w32be(p, pos, 1)
+            pos = mp4_w32be(p, pos, ptr_read_i32(ptr_add(desc, i * 16 + 8)))
+            i = i + 1
+        pos = mp4_wstsc_hdr(p, pos, 1)
+        pos = mp4_w32be(p, pos, 1)
+        pos = mp4_w32be(p, pos, nd)
+        pos = mp4_w32be(p, pos, 1)
+        pos = mp4_whdr(p, pos, MP4_ID_STSZ, 12 + nd * 4)
+        pos = mp4_wfull(p, pos, 0, 0)
+        pos = mp4_w32be(p, pos, 0)
+        pos = mp4_w32be(p, pos, nd)
+        i = 0
+        loop:
+            when i >= nd:
+                break
+            let ci3: I32 = ptr_read_i32(ptr_add(desc, i * 16 + 12))
+            let ssz: I32 = 2
+            when ci3 >= 0:
+                ssz = 2 + hub_subtitle_cue_text_len(subp, ci3)
+            pos = mp4_w32be(p, pos, ssz)
+            i = i + 1
+        pos = mp4_wstco_one(p, pos, soff)
+        when pos != strak + s_trak:
+            slice_free(out)
+            mp4_free_frames(fsl, nf)
+            hub_free(fsl)
+            when subp != null:
+                hub_free(subp)
+            return empty
+    mp4_free_frames(fsl, nf)
+    hub_free(fsl)
+    when subp != null:
+        hub_free(subp)
+    when desc != null:
+        hub_free(desc)
+    when pos != moov_pos + moov_sz || pos != total as I32:
+        slice_free(out)
+        return empty
+    out.len = total as U32
+    return out
+
+fn mp4_free_frames(fsl: Ptr, upto: I32):
+    let i: I32 = 0
+    loop:
+        when i >= upto:
+            break
+        let sl: HubSlice = *(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice)
+        slice_free(sl)
+        i = i + 1
+    return
+
+fn mp4_codec() -> Codec:
+    return codec_create("mp4" as Ptr, "mp4,mov,m4a,m4v" as Ptr, "mp4" as Ptr, mp4_decode, mp4_encode)
+
+# ----------------------------------------------------------------
+# 十四、分片 MP4（moof/traf/tfhd/tfdt/trun）
+# ----------------------------------------------------------------
+# 分片文件的 moov 只有轨道外壳（样本表计数为 0）+ mvex/trex 缺省值；
+# 真正的样本在随后的 moof/mdat 里逐段给出。走法与 stbl 那趟同一个 mp4_take：
+# 一条轨的每个样本同样落成「帧/样本/frame」。
+fn mp4_mvex(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tracks: Ptr, tcap: I32) -> I32:
+    mp4_cset(ctx, MP4_C_FRAG, 1)
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return 0
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_TREX:
+            when sz < 24:
+                return -1
+            let tid: I32 = mp4_u32(data, payload + 4)
+            let ddur: I32 = mp4_u32(data, payload + 12)
+            let dsz: I32 = mp4_u32(data, payload + 16)
+            let i: I32 = 0
+            let hit: I32 = 0
+            loop:
+                when i >= mp4_cget(ctx, MP4_C_NTRACK):
+                    break
+                let tp: Ptr = mp4_track_at(tracks, i)
+                when (*(tp as *Mp4Track)).tid == tid as U32:
+                    (*(tp as *Mp4Track)).tdur = ddur as U32
+                    (*(tp as *Mp4Track)).tsize = dsz as U32
+                    hit = 1
+                i = i + 1
+            when hit == 0:
+                return -1
+        pos = payload + sz
+    return 0
+
+# 顶层扫 moof，逐个 traf 喂样本；两趟（数 / 写）共用这段。
+fn mp4_frag_walk(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, fill: Bool) -> I32:
+    let pos: I32 = 0
+    loop:
+        when pos >= n:
+            return 0
+        let payload: I32 = mp4_box(data, n, ctx, pos, n)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_MOOF:
+            let rc: I32 = mp4_moof(data, n, ctx, tracks, pos, payload, payload + sz, fill)
+            when rc != 0:
+                return -1
+        pos = payload + sz
+    return 0
+
+fn mp4_moof(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, moof_start: I32, start: I32, end: I32, fill: Bool) -> I32:
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return 0
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_TRAF:
+            let rc: I32 = mp4_traf(data, n, ctx, tracks, moof_start, payload, payload + sz, fill)
+            when rc != 0:
+                return -1
+        pos = payload + sz
+    return 0
+
+# 一个 traf：tfhd 定轨与缺省，tfdt 定媒体时刻起点，trun 逐样本。
+# 支持 base-data-offset 或 default-base-is-moof（两者都没有时按 moof 起点，规范对
+# 首个 traf 正是如此）；样本偏移相对 base + data_offset 连续推进。
+fn mp4_traf(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, moof_start: I32, start: I32, end: I32, fill: Bool) -> I32:
+    let tid: I32 = 0
+    let base: I64 = moof_start as I64
+    let ddef: I32 = 0
+    let sdef: I32 = 0
+    let have_tfhd: I32 = 0
+    let bdts: I64 = 0 as I64
+    let have_tfdt: I32 = 0
+    let run_end: I64 = -1 as I64
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return 0
+        let payload: I32 = mp4_box(data, n, ctx, pos, end)
+        when payload < 0:
+            return -1
+        let id: I32 = mp4_cget(ctx, MP4_C_EID)
+        let sz: I32 = mp4_cget(ctx, MP4_C_ESZ)
+        when id == MP4_ID_TFHD:
+            when sz < 8:
+                return -1
+            let fl: I32 = mp4_u32(data, payload) & 16777215
+            tid = mp4_u32(data, payload + 4)
+            let r: I32 = payload + 8
+            when (fl & 1) != 0:
+                when r + 8 > payload + sz:
+                    return -1
+                base = mp4_u64(data, r)
+                r = r + 8
+            when (fl & 2) != 0:
+                r = r + 4
+            when (fl & 8) != 0:
+                ddef = mp4_u32(data, r)
+                r = r + 4
+            when (fl & 16) != 0:
+                sdef = mp4_u32(data, r)
+                r = r + 4
+            when (fl & 32) != 0:
+                r = r + 4
+            have_tfhd = 1
+        when id == MP4_ID_TFDT:
+            when sz < 8:
+                return -1
+            let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, payload)) as I32
+            when ver == 1:
+                bdts = mp4_u64(data, payload + 4)
+            else:
+                bdts = (mp4_u32(data, payload + 4) as I64) & 4294967295 as I64
+            have_tfdt = 1
+        when id == MP4_ID_TRUN:
+            when have_tfhd == 0:
+                return -1
+            let ti: I32 = mp4_find_tid(tracks, mp4_cget(ctx, MP4_C_NTRACK), tid)
+            when ti < 0:
+                return -1
+            let tp: Ptr = mp4_track_at(tracks, ti)
+            let trc: I32 = mp4_trun(data, n, ctx, tracks, ti, tp, payload, payload + sz, base, bdts, ddef, sdef, run_end, fill)
+            when trc < 0:
+                return -1
+            run_end = mp4_cget64i(ctx)
+        pos = payload + sz
+    return 0
+
+# trun 的逐样本字段；把下一个样本位置写到 ctx 的一格（I64）。
+fn mp4_trun(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, ti: I32, tp: Ptr, start: I32, end: I32, base: I64, bdts: I64, ddef: I32, sdef: I32, run_end: I64, fill: Bool) -> I32:
+    when end - start < 8:
+        return -1
+    let fl: I32 = mp4_u32(data, start) & 16777215
+    let ver: I32 = hub_ptr_read_u8(hub_ptr_add(data, start)) as I32
+    let cnt: I32 = mp4_u32(data, start + 4)
+    when cnt < 0:
+        return -1
+    let r: I32 = start + 8
+    let doff: I64 = 0 as I64
+    when (fl & 1) != 0:
+        when r + 4 > end:
+            return -1
+        doff = mp4_u32(data, r) as I64
+        r = r + 4
+    when (fl & 4) != 0:
+        when r + 4 > end:
+            return -1
+        r = r + 4
+    let sample_pos: I64 = base + doff
+    when run_end >= 0 as I64:
+        sample_pos = run_end
+    let dts: I64 = bdts
+    let t: Mp4Track = *(tp as *Mp4Track)
+    let k: I32 = 0
+    loop:
+        when k >= cnt:
+            break
+        let dur: I32 = ddef
+        let ssz: I32 = sdef
+        let cto: I64 = 0 as I64
+        when (fl & 256) != 0:
+            when r + 4 > end:
+                return -1
+            dur = mp4_u32(data, r)
+            r = r + 4
+        when (fl & 512) != 0:
+            when r + 4 > end:
+                return -1
+            ssz = mp4_u32(data, r)
+            r = r + 4
+        when (fl & 1024) != 0:
+            when r + 4 > end:
+                return -1
+            r = r + 4
+        when (fl & 2048) != 0:
+            when r + 4 > end:
+                return -1
+            cto = mp4_u32(data, r) as I64
+            when ver == 1:
+                let cv: I32 = mp4_u32(data, r)
+                cto = cv as I64          # 有符号（I32 补码）
+            r = r + 4
+        when dur == 0:
+            dur = t.tdur as I32
+        when ssz == 0:
+            ssz = t.tsize as I32
+        when dur <= 0 || ssz <= 0:
+            return -1
+        when sample_pos < 0 as I64 || sample_pos + (ssz as I64) > (n as I64):
+            return -1
+        let pts: I64 = dts + cto
+        let rc: I32 = mp4_take(ctx, tracks, ti, data, sample_pos as I32, ssz, pts, dur, fill)
+        when rc != 0:
+            return -1
+        sample_pos = sample_pos + (ssz as I64)
+        dts = dts + (dur as I64)
+        k = k + 1
+    ptr_write_i64(hub_ptr_add(ctx, MP4_C_RUNEND), sample_pos)
+    return 0
+
+fn mp4_cget64i(ctx: Ptr) -> I64:
+    return ptr_read_i64(hub_ptr_add(ctx, MP4_C_RUNEND))
+
+fn mp4_find_tid(tracks: Ptr, ntr: I32, tid: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            return -1
+        when (*(mp4_track_at(tracks, i) as *Mp4Track)).tid == tid as U32:
+            return i
+        i = i + 1
+    return -1

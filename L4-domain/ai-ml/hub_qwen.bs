@@ -1,0 +1,1176 @@
+# ================================================================
+# @title: HubQwen — Qwen2 前向（单 token、带 KV cache）
+# @layer: L4-domain/ai-ml
+# @category: media
+# @description: 把 hub_gguf（权重读取/反量化）与 hub_nn（原语）拼成一棵 Qwen2 层树：
+#   词嵌入按行取 → 每层 [RMSNorm → Q/K/V 投影 + 偏置 → RoPE → KV cache → GQA attention
+#   → O 投影] → [RMSNorm → SwiGLU MLP] → 末尾 RMSNorm → lm_head → logits。
+#   一次前向只算一个 token（pos 由调用方递增），KV cache 由调用方持有。
+#   结构参数由 qwen_cfg_from_gguf 从 GGUF 元数据读出（也可调用方手填 QwenCfg）。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/ai-ml/hub_gguf.bs, L4-domain/ai-ml/hub_nn.bs
+# @ai_keywords: Qwen2, Transformer, attention, GQA, KV cache, 前向, 推理, ai-ml
+# @usage: g = gguf_open(p); qwen_cfg_from_gguf(g, cfgp); c = qwen_cache_new(cfg, maxpos); qwen_forward(g, cfg, tok, pos, c, logits); nn_sample(logits, vocab, 0.7, 40, 0.9, rng)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/ai-ml/hub_gguf.bs"
+import "L4-domain/ai-ml/hub_nn.bs"
+import "L4-domain/ai-ml/hub_bpe.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/ai-ml/hub_jinja.bs"
+
+view QwenCfg:
+    n_layer:   I32 @ 0
+    hidden:    I32 @ 4
+    ffn:       I32 @ 8
+    n_head:    I32 @ 12
+    n_kv:      I32 @ 16
+    head_dim:  I32 @ 20
+    vocab:     I32 @ 24
+    eps:       F32 @ 28
+    rope_base: F32 @ 32
+
+const QWEN_CFG_SIZE = 36
+
+view QwenCache:
+    k:       Ptr @ 0   # n_layer * max_pos * n_kv * head_dim 个 F32
+    v:       Ptr @ 8
+    max_pos: I32 @ 16
+    n_layer: I32 @ 20
+
+const QWEN_CACHE_SIZE = 24
+
+fn qwen_cache_new(cfg: QwenCfg, max_pos: I32) -> Ptr:
+    when max_pos <= 0 || cfg.n_layer <= 0 || cfg.n_kv <= 0 || cfg.head_dim <= 0:
+        return 0 as Ptr
+    let c: Ptr = ptr_calloc(1 as U64, QWEN_CACHE_SIZE as U64)
+    when c == 0:
+        return 0 as Ptr
+    let per: I64 = max_pos as I64 * cfg.n_kv as I64 * cfg.head_dim as I64
+    let total: I64 = per * cfg.n_layer as I64
+    let kk: Ptr = ptr_calloc(1 as U64, (total * 4) as U64)
+    let vv: Ptr = ptr_calloc(1 as U64, (total * 4) as U64)
+    when kk == 0 || vv == 0:
+        when kk != 0:
+            ptr_free(kk)
+        when vv != 0:
+            ptr_free(vv)
+        ptr_free(c)
+        return 0 as Ptr
+    let cv: QwenCache = *(c as *QwenCache)
+    cv.k = kk
+    cv.v = vv
+    cv.max_pos = max_pos
+    cv.n_layer = cfg.n_layer
+    *(c as *QwenCache) = cv
+    return c
+
+fn qwen_cache_free(c: Ptr):
+    when c == 0:
+        return
+    let cv: QwenCache = *(c as *QwenCache)
+    when cv.k != 0:
+        ptr_free(cv.k)
+    when cv.v != 0:
+        ptr_free(cv.v)
+    ptr_free(c)
+
+# ----------------------------------------------------------------
+# 张量辅助
+# ----------------------------------------------------------------
+
+fn qw_tensor(g: Ptr, nm: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= gguf_tensor_count(g):
+            return -1
+        when hub_str_eq(gguf_tensor_name(g, i), nm):
+            return i
+        i = i + 1
+    return -1
+
+fn qw_elems(g: Ptr, ti: I32) -> I32:
+    let nd: I32 = gguf_tensor_ndims(g, ti)
+    let e: I32 = 1
+    when nd > 0:
+        e = e * (gguf_tensor_dim(g, ti, 0) as I32)
+    when nd > 1:
+        e = e * (gguf_tensor_dim(g, ti, 1) as I32)
+    when nd > 2:
+        e = e * (gguf_tensor_dim(g, ti, 2) as I32)
+    return e
+
+# y[rows] = W[rows, cols] · x[cols]
+# 每行做「反量化 + 点积」的融合循环（gguf_tensor_row_dot）：不物化权重行，
+# 也不物化整个矩阵。若该张量已在权重缓存里（gguf_tensor_cached_f32），
+# 直接对 F32 副本做点积。
+fn qw_matvec_ti(g: Ptr, ti: I32, rows: I32, cols: I32, x: Ptr, y: Ptr) -> I32:
+    when ti < 0 || x == 0 as Ptr || y == 0 as Ptr || rows <= 0 || cols <= 0:
+        return -1
+    let wp: Ptr = gguf_tensor_cached_f32(g, ti)
+    when wp != 0 as Ptr:
+        let r: I32 = 0
+        loop:
+            when r >= rows:
+                break
+            let wr: Ptr = ptr_add(wp, r * cols * 4)
+            let acc: F32 = 0.0 as F32
+            let k: I32 = 0
+            loop:
+                when k >= cols:
+                    break
+                acc = acc + (*(ptr_add(wr, k * 4) as *F32)) * (*(ptr_add(x, k * 4) as *F32))
+                k = k + 1
+            nn_set(y, r, acc)
+            r = r + 1
+        return rows
+    let cell: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when cell == 0:
+        return -1
+    let r2: I32 = 0
+    loop:
+        when r2 >= rows:
+            break
+        when gguf_tensor_row_dot(g, ti, r2, x, cols, cell) != cols:
+            ptr_free(cell)
+            return -1
+        nn_set(y, r2, *(cell as *F32))
+        r2 = r2 + 1
+    ptr_free(cell)
+    return rows
+
+fn qw_mv(g: Ptr, nm: Ptr, rows: I32, cols: I32, x: Ptr, y: Ptr) -> I32:
+    let ti: I32 = qw_tensor(g, nm)
+    when ti < 0:
+        return -1
+    let ne: I32 = qw_elems(g, ti)
+    when ne != rows * cols:
+        return -1
+    return qw_matvec_ti(g, ti, rows, cols, x, y)
+
+# y += bias（n 个）
+fn qw_add(g: Ptr, nm: Ptr, y: Ptr, n: I32) -> I32:
+    let ti: I32 = qw_tensor(g, nm)
+    when ti < 0:
+        return 0   # 没有偏置不是错误
+    let wp: Ptr = gguf_tensor_cached_f32(g, ti)
+    when wp != 0 as Ptr:
+        let ci: I32 = 0
+        loop:
+            when ci >= n:
+                break
+            nn_set(y, ci, nn_f32(y, ci) + nn_f32(wp, ci))
+            ci = ci + 1
+        return 0
+    let b: Ptr = ptr_calloc(n as U64, 4 as U64)
+    when b == 0:
+        return -1
+    let got: I32 = gguf_tensor_f32(g, ti, b, n)
+    when got != n:
+        ptr_free(b)
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        nn_set(y, i, nn_f32(y, i) + nn_f32(b, i))
+        i = i + 1
+    ptr_free(b)
+    return 0
+
+# v = v / sqrt(mean(v²)+eps) * W
+fn qw_norm(g: Ptr, nm: Ptr, v: Ptr, n: I32, eps: F32) -> I32:
+    let ti: I32 = qw_tensor(g, nm)
+    when ti < 0:
+        return -1
+    let wp: Ptr = gguf_tensor_cached_f32(g, ti)
+    when wp != 0 as Ptr:
+        nn_rmsnorm(v, wp, n, eps)
+        return 0
+    let w: Ptr = ptr_calloc(n as U64, 4 as U64)
+    when w == 0:
+        return -1
+    let got: I32 = gguf_tensor_f32(g, ti, w, n)
+    when got != n:
+        ptr_free(w)
+        return -1
+    nn_rmsnorm(v, w, n, eps)
+    ptr_free(w)
+    return 0
+
+fn qw_copy(dst: Ptr, src: Ptr, n: I32) -> Void:
+    ptr_memcpy(dst, src, (n * 4) as U64)
+
+# ----------------------------------------------------------------
+# 配置：从 GGUF 元数据读结构参数（调用方不再手填）
+# ----------------------------------------------------------------
+
+# 填 QwenCfg（out 指向一个 QwenCfg）。成功 0，缺键/非法 -1。
+# 键口径与 llama.cpp 的 Qwen2 元数据一致：qwen2.block_count / embedding_length /
+# feed_forward_length / attention.head_count(+_kv) / layer_norm_rms_epsilon /
+# rope.freq_base（缺省用 Qwen2 的 1e6）/ vocab_size（缺省用 tokenizer 词表长度）。
+fn qwen_cfg_from_gguf(g: Ptr, out: Ptr) -> I32:
+    when g == 0 || out == 0:
+        return -1
+    let cfg: QwenCfg = *(out as *QwenCfg)
+    cfg.n_layer = gguf_meta_i64(g, "qwen2.block_count" as Ptr) as I32
+    cfg.hidden = gguf_meta_i64(g, "qwen2.embedding_length" as Ptr) as I32
+    cfg.ffn = gguf_meta_i64(g, "qwen2.feed_forward_length" as Ptr) as I32
+    cfg.n_head = gguf_meta_i64(g, "qwen2.attention.head_count" as Ptr) as I32
+    cfg.n_kv = gguf_meta_i64(g, "qwen2.attention.head_count_kv" as Ptr) as I32
+    cfg.vocab = gguf_meta_i64(g, "qwen2.vocab_size" as Ptr) as I32
+    when cfg.vocab <= 0:
+        cfg.vocab = gguf_vocab_count(g)
+    cfg.eps = gguf_meta_f32(g, "qwen2.attention.layer_norm_rms_epsilon" as Ptr)
+    cfg.rope_base = gguf_meta_f32(g, "qwen2.rope.freq_base" as Ptr)
+    when cfg.rope_base <= 0.0 as F32:
+        cfg.rope_base = 1000000.0 as F32
+    cfg.head_dim = 0
+    when cfg.n_head > 0 && cfg.hidden % cfg.n_head == 0:
+        cfg.head_dim = cfg.hidden / cfg.n_head
+    let bad: Bool = cfg.n_layer <= 0 || cfg.hidden <= 0 || cfg.ffn <= 0 || cfg.n_head <= 0
+    bad = bad || cfg.n_kv <= 0 || cfg.n_head % cfg.n_kv != 0 || cfg.head_dim <= 0
+    bad = bad || cfg.vocab <= 0 || cfg.eps <= 0.0 as F32
+    when bad:
+        return -1
+    *(out as *QwenCfg) = cfg
+    return 0
+
+# ----------------------------------------------------------------
+# 单 token 前向
+# ----------------------------------------------------------------
+# 分工：qwen_forward 负责分配/归还；qw_layer 与 qw_head 只做计算，
+# 所有缓冲都由调用方持有（失败直接回 -1，不留下需要回收的中间态）。
+# 张量名拼进调用方的 128 字节缓冲（qw_name），每层不再分配十来个小字符串。
+
+# 十进制写入 buf（at 起），回新的写入位置；只处理 v ≥ 0。
+fn qw_int(buf: Ptr, at: I32, v: I32) -> I32:
+    let d: I32 = 1
+    let t: I32 = v
+    loop:
+        when t < 10:
+            break
+        t = t / 10
+        d = d + 1
+    let p: I32 = at + d - 1
+    t = v
+    loop:
+        ptr_write_u8(ptr_add(buf, p), (48 + t % 10) as U8)
+        t = t / 10
+        when t == 0:
+            break
+        p = p - 1
+    return at + d
+
+# "blk.<L>.<suffix>" 写进 buf 并回 buf（NUL 结尾；buf 至少 128 字节）。
+fn qw_name(buf: Ptr, L: I32, suffix: Ptr) -> Ptr:
+    ptr_write_u8(buf, 98 as U8)                 # b
+    ptr_write_u8(ptr_add(buf, 1), 108 as U8)    # l
+    ptr_write_u8(ptr_add(buf, 2), 107 as U8)    # k
+    ptr_write_u8(ptr_add(buf, 3), 46 as U8)     # .
+    let at: I32 = qw_int(buf, 4, L)
+    ptr_write_u8(ptr_add(buf, at), 46 as U8)    # .
+    at = at + 1
+    let sl: I32 = hub_strlen(suffix)
+    ptr_memcpy(ptr_add(buf, at), suffix, sl as U64)
+    ptr_write_u8(ptr_add(buf, at + sl), 0 as U8)
+    return buf
+
+# 一层：attention 残差 + MLP 残差。pos 是当前 token 的位置（KV 已由本层写入）。
+fn qw_layer(g: Ptr, cfg: QwenCfg, cache: Ptr, L: I32, pos: I32, nm: Ptr, x: Ptr, xn: Ptr, q: Ptr, k: Ptr, v: Ptr, att: Ptr, tmp: Ptr, gate: Ptr, up: Ptr, act: Ptr, scores: Ptr) -> I32:
+    let H: I32 = cfg.hidden
+    let HD: I32 = cfg.head_dim
+    let QD: I32 = cfg.n_head * HD
+    let KD: I32 = cfg.n_kv * HD
+    qw_copy(xn, x, H)
+    when qw_norm(g, qw_name(nm, L, "attn_norm.weight" as Ptr), xn, H, cfg.eps) < 0:
+        return -1
+    when qw_mv(g, qw_name(nm, L, "attn_q.weight" as Ptr), QD, H, xn, q) < 0:
+        return -1
+    when qw_mv(g, qw_name(nm, L, "attn_k.weight" as Ptr), KD, H, xn, k) < 0:
+        return -1
+    when qw_mv(g, qw_name(nm, L, "attn_v.weight" as Ptr), KD, H, xn, v) < 0:
+        return -1
+    when qw_add(g, qw_name(nm, L, "attn_q.bias" as Ptr), q, QD) < 0:
+        return -1
+    when qw_add(g, qw_name(nm, L, "attn_k.bias" as Ptr), k, KD) < 0:
+        return -1
+    when qw_add(g, qw_name(nm, L, "attn_v.bias" as Ptr), v, KD) < 0:
+        return -1
+    nn_rope(q, pos, cfg.n_head, HD, cfg.rope_base)
+    nn_rope(k, pos, cfg.n_kv, HD, cfg.rope_base)
+    # KV 落缓存：下标 ((L*max_pos + pos)*n_kv + h)*hd + i
+    let cv: QwenCache = *(cache as *QwenCache)
+    let slot: I32 = (L * cv.max_pos + pos) * cfg.n_kv * HD
+    ptr_memcpy(ptr_add(cv.k, slot * 4), k, (KD * 4) as U64)
+    ptr_memcpy(ptr_add(cv.v, slot * 4), v, (KD * 4) as U64)
+    # GQA attention
+    let rep: I32 = cfg.n_head / cfg.n_kv
+    let h: I32 = 0
+    loop:
+        when h >= cfg.n_head:
+            break
+        let kvh: I32 = h / rep
+        let t: I32 = 0
+        loop:
+            when t > pos:
+                break
+            let off: I32 = ((L * cv.max_pos + t) * cfg.n_kv + kvh) * HD
+            let sc: F32 = nn_dot(ptr_add(cv.k, off * 4), ptr_add(q, h * HD * 4), HD)
+            nn_set(scores, t, sc / (hub_sqrt(HD as F64) as F32))
+            t = t + 1
+        nn_softmax(scores, pos + 1)
+        let i: I32 = 0
+        loop:
+            when i >= HD:
+                break
+            let acc: F32 = 0.0 as F32
+            let t2: I32 = 0
+            loop:
+                when t2 > pos:
+                    break
+                let off2: I32 = ((L * cv.max_pos + t2) * cfg.n_kv + kvh) * HD
+                acc = acc + nn_f32(scores, t2) * nn_f32(ptr_add(cv.v, off2 * 4), i)
+                t2 = t2 + 1
+            nn_set(att, h * HD + i, acc)
+            i = i + 1
+        h = h + 1
+    when qw_mv(g, qw_name(nm, L, "attn_output.weight" as Ptr), H, H, att, tmp) < 0:
+        return -1
+    let i2: I32 = 0
+    loop:
+        when i2 >= H:
+            break
+        nn_set(x, i2, nn_f32(x, i2) + nn_f32(tmp, i2))
+        i2 = i2 + 1
+    # MLP
+    qw_copy(xn, x, H)
+    when qw_norm(g, qw_name(nm, L, "ffn_norm.weight" as Ptr), xn, H, cfg.eps) < 0:
+        return -1
+    when qw_mv(g, qw_name(nm, L, "ffn_gate.weight" as Ptr), cfg.ffn, H, xn, gate) < 0:
+        return -1
+    when qw_mv(g, qw_name(nm, L, "ffn_up.weight" as Ptr), cfg.ffn, H, xn, up) < 0:
+        return -1
+    let j: I32 = 0
+    loop:
+        when j >= cfg.ffn:
+            break
+        nn_set(act, j, nn_silu(nn_f32(gate, j)) * nn_f32(up, j))
+        j = j + 1
+    when qw_mv(g, qw_name(nm, L, "ffn_down.weight" as Ptr), H, cfg.ffn, act, tmp) < 0:
+        return -1
+    let i3: I32 = 0
+    loop:
+        when i3 >= H:
+            break
+        nn_set(x, i3, nn_f32(x, i3) + nn_f32(tmp, i3))
+        i3 = i3 + 1
+    return 0
+
+# 末尾 RMSNorm + lm_head（output.weight 缺省时与词嵌入共享，即 tied）。
+fn qw_head(g: Ptr, cfg: QwenCfg, emb: I32, x: Ptr, logits: Ptr) -> I32:
+    when qw_norm(g, "output_norm.weight" as Ptr, x, cfg.hidden, cfg.eps) < 0:
+        return -1
+    let oi: I32 = qw_tensor(g, "output.weight" as Ptr)
+    when oi < 0:
+        oi = emb
+    when qw_matvec_ti(g, oi, cfg.vocab, cfg.hidden, x, logits) < 0:
+        return -1
+    return 0
+
+fn qwen_forward(g: Ptr, cfg: QwenCfg, tok: I32, pos: I32, cache: Ptr, logits: Ptr) -> I32:
+    when g == 0 || cache == 0 || logits == 0 || pos < 0 || pos >= (*(cache as *QwenCache)).max_pos:
+        return -1
+    let H: I32 = cfg.hidden
+    let HD: I32 = cfg.head_dim
+    let QD: I32 = cfg.n_head * HD
+    let KD: I32 = cfg.n_kv * HD
+    let emb: I32 = qw_tensor(g, "token_embd.weight" as Ptr)
+    let x: Ptr = ptr_calloc(H as U64, 4 as U64)
+    when emb < 0 || x == 0:
+        when x != 0:
+            ptr_free(x)
+        return -1
+    when gguf_tensor_row_f32(g, emb, tok, x, H) != H:
+        ptr_free(x)
+        return -1
+    let xn: Ptr = ptr_calloc(H as U64, 4 as U64)
+    let q: Ptr = ptr_calloc(QD as U64, 4 as U64)
+    let k: Ptr = ptr_calloc(KD as U64, 4 as U64)
+    let v: Ptr = ptr_calloc(KD as U64, 4 as U64)
+    let att: Ptr = ptr_calloc(H as U64, 4 as U64)
+    let tmp: Ptr = ptr_calloc(H as U64, 4 as U64)
+    let gate: Ptr = ptr_calloc(cfg.ffn as U64, 4 as U64)
+    let up: Ptr = ptr_calloc(cfg.ffn as U64, 4 as U64)
+    let act: Ptr = ptr_calloc(cfg.ffn as U64, 4 as U64)
+    let scores: Ptr = ptr_calloc((*(cache as *QwenCache)).max_pos as U64, 4 as U64)
+    let nm: Ptr = ptr_calloc(128 as U64, 1 as U64)
+    let nomem: Bool = xn == 0 || q == 0 || k == 0 || v == 0 || att == 0 || tmp == 0
+    nomem = nomem || gate == 0 || up == 0 || act == 0 || scores == 0 || nm == 0
+    when nomem:
+        when xn != 0:
+            ptr_free(xn)
+        when q != 0:
+            ptr_free(q)
+        when k != 0:
+            ptr_free(k)
+        when v != 0:
+            ptr_free(v)
+        when att != 0:
+            ptr_free(att)
+        when tmp != 0:
+            ptr_free(tmp)
+        when gate != 0:
+            ptr_free(gate)
+        when up != 0:
+            ptr_free(up)
+        when act != 0:
+            ptr_free(act)
+        when scores != 0:
+            ptr_free(scores)
+        when nm != 0:
+            ptr_free(nm)
+        ptr_free(x)
+        return -1
+    let rc: I32 = 0
+    let L: I32 = 0
+    loop:
+        when L >= cfg.n_layer || rc != 0:
+            break
+        rc = qw_layer(g, cfg, cache, L, pos, nm, x, xn, q, k, v, att, tmp, gate, up, act, scores)
+        L = L + 1
+    when rc == 0:
+        rc = qw_head(g, cfg, emb, x, logits)
+    ptr_free(x); ptr_free(xn); ptr_free(q); ptr_free(k); ptr_free(v)
+    ptr_free(att); ptr_free(tmp); ptr_free(gate); ptr_free(up); ptr_free(act)
+    ptr_free(scores); ptr_free(nm)
+    return rc
+
+# 端到端生成：prompt 的每个 token 先建 KV cache，再采 n_new 个 token。
+# out 由调用方给（至少 nprompt + n_new 个 I32）；rng 只在非贪心时用到。
+# 成功回写入的 token 总数，失败 -1。eos<0 表示不早停。
+fn qwen_generate_ex(g: Ptr, cfg: QwenCfg, prompt: Ptr, nprompt: I32, n_new: I32, temp: F32, top_k: I32, top_p: F32, eos: I32, rng: Ptr, out: Ptr) -> I32:
+    when g == 0 || prompt == 0 || out == 0 || nprompt <= 0 || n_new < 0:
+        return -1
+    let total: I32 = nprompt + n_new
+    let cache: Ptr = qwen_cache_new(cfg, total)
+    when cache == 0:
+        return -1
+    let logits: Ptr = ptr_calloc(cfg.vocab as U64, 4 as U64)
+    when logits == 0:
+        qwen_cache_free(cache)
+        return -1
+    let pos: I32 = 0
+    loop:
+        when pos >= nprompt:
+            break
+        ptr_write_i32(ptr_add(out, pos * 4), ptr_read_i32(ptr_add(prompt, pos * 4)))
+        pos = pos + 1
+    # prompt 走批量 prefill：权重行对整段 prompt 只反量化一次
+    let rc: I32 = qwen_prefill(g, cfg, prompt, nprompt, 0, cache, logits)
+    loop:
+        when pos >= total || rc != 0:
+            break
+        let id: I32 = nn_sample(logits, cfg.vocab, temp, top_k, top_p, rng)
+        when id < 0:
+            rc = -1
+            break
+        ptr_write_i32(ptr_add(out, pos * 4), id)
+        pos = pos + 1
+        when id == eos:
+            break
+        rc = qwen_forward(g, cfg, id, pos - 1, cache, logits)
+    ptr_free(logits)
+    qwen_cache_free(cache)
+    when rc != 0:
+        return -1
+    return pos
+
+fn qwen_generate(g: Ptr, cfg: QwenCfg, prompt: Ptr, nprompt: I32, n_new: I32, temp: F32, top_k: I32, top_p: F32, rng: Ptr, out: Ptr) -> I32:
+    return qwen_generate_ex(g, cfg, prompt, nprompt, n_new, temp, top_k, top_p, -1, rng, out)
+
+# ----------------------------------------------------------------
+# 评测：教师在场的平均 NLL 与 top-1 命中
+# ----------------------------------------------------------------
+# ids[0..n-1]：用前 n-1 个 token 预测后一个（KV cache 内部建立）。
+# out 指向 F32[2]：[平均负对数似然（自然对数）, top-1 命中数]。
+# 成功 0；n<2、权重缺失或分配失败 -1。
+fn qwen_eval(g: Ptr, cfg: QwenCfg, ids: Ptr, n: I32, out: Ptr) -> I32:
+    when g == 0 || ids == 0 || out == 0 || n < 2:
+        return -1
+    let cache: Ptr = qwen_cache_new(cfg, n)
+    when cache == 0:
+        return -1
+    let logits: Ptr = ptr_calloc(cfg.vocab as U64, 4 as U64)
+    when logits == 0:
+        qwen_cache_free(cache)
+        return -1
+    let nll: F64 = 0.0
+    let hits: I32 = 0
+    let rc: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n - 1 || rc != 0:
+            break
+        rc = qwen_forward(g, cfg, ptr_read_i32(ptr_add(ids, i * 4)), i, cache, logits)
+        when rc == 0:
+            let want: I32 = ptr_read_i32(ptr_add(ids, (i + 1) * 4))
+            let am: I32 = qwen_argmax(logits, cfg.vocab)
+            when am == want:
+                hits = hits + 1
+            # log p(want) = logit[want] - max - log(Σ exp(logit-max))
+            let mx: F32 = nn_f32(logits, am)
+            let sum: F64 = 0.0
+            let j: I32 = 0
+            loop:
+                when j >= cfg.vocab:
+                    break
+                sum = sum + hub_exp((nn_f32(logits, j) - mx) as F64)
+                j = j + 1
+            let lp: F64 = ((nn_f32(logits, want) - mx) as F64) - hub_log(sum)
+            nll = nll - lp
+        i = i + 1
+    ptr_free(logits)
+    qwen_cache_free(cache)
+    when rc != 0:
+        return -1
+    *(out as *F32) = (nll / ((n - 1) as F64)) as F32
+    *(ptr_add(out, 4) as *F32) = hits as F32
+    return 0
+
+# ----------------------------------------------------------------
+# 会话：持有 KV cache 与当前位置，增量 prefill（多轮对话复用前缀）
+# ----------------------------------------------------------------
+
+view QwenSession:
+    g:       Ptr @ 0     # GgufCtx*（借用）
+    cache:   Ptr @ 8     # QwenCache*
+    logits:  Ptr @ 16
+    pos:     I32 @ 24    # 已处理 token 数（KV 前缀长度）
+    max_pos: I32 @ 28
+    cfg:     QwenCfg @ 32
+
+const QWEN_SESSION_SIZE = 72
+
+fn qwen_session_open(g: Ptr, max_pos: I32) -> Ptr:
+    when g == 0 || max_pos <= 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1 as U64, QWEN_SESSION_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    when qwen_cfg_from_gguf(g, ptr_add(p, 32)) != 0:
+        ptr_free(p)
+        return 0 as Ptr
+    let cfg: QwenCfg = *(ptr_add(p, 32) as *QwenCfg)
+    let cache: Ptr = qwen_cache_new(cfg, max_pos)
+    let logits: Ptr = ptr_calloc(cfg.vocab as U64, 4 as U64)
+    when cache == 0 || logits == 0:
+        when cache != 0:
+            qwen_cache_free(cache)
+        when logits != 0:
+            ptr_free(logits)
+        ptr_free(p)
+        return 0 as Ptr
+    let sv: QwenSession
+    sv.g = g
+    sv.cache = cache
+    sv.logits = logits
+    sv.pos = 0
+    sv.max_pos = max_pos
+    sv.cfg = cfg
+    *(p as *QwenSession) = sv
+    return p
+
+fn qwen_session_free(s: Ptr):
+    when s == 0:
+        return
+    let sv: QwenSession = *(s as *QwenSession)
+    when sv.cache != 0:
+        qwen_cache_free(sv.cache)
+    when sv.logits != 0:
+        ptr_free(sv.logits)
+    ptr_free(s)
+
+fn qwen_session_pos(s: Ptr) -> I32:
+    when s == 0:
+        return -1
+    return (*(s as *QwenSession)).pos
+
+fn qwen_session_logits(s: Ptr) -> Ptr:
+    when s == 0:
+        return 0 as Ptr
+    return (*(s as *QwenSession)).logits
+
+# 把 ids[0..n-1] 接到当前前缀后面（增量 prefill）。成功回新的 pos，失败 -1。
+fn qwen_session_feed_ids(s: Ptr, ids: Ptr, n: I32) -> I32:
+    when s == 0 || n < 0 || (n > 0 && ids == 0 as Ptr):
+        return -1
+    let sv: QwenSession = *(s as *QwenSession)
+    when sv.pos + n > sv.max_pos:
+        return -1
+    when n == 0:
+        return sv.pos
+    when qwen_prefill(sv.g, sv.cfg, ids, n, sv.pos, sv.cache, sv.logits) < 0:
+        return -1
+    sv.pos = sv.pos + n
+    *(s as *QwenSession) = sv
+    return sv.pos
+
+# 从当前 logits 采样 n_new 个 token 并逐个喂回。eos<0 不早停。
+# 成功回生成的个数（eos 计入），失败 -1。
+fn qwen_session_generate(s: Ptr, n_new: I32, temp: F32, top_k: I32, top_p: F32, eos: I32, rng: Ptr, out: Ptr) -> I32:
+    when s == 0 || n_new < 0 || (n_new > 0 && out == 0 as Ptr):
+        return -1
+    let sv: QwenSession = *(s as *QwenSession)
+    when sv.pos + n_new > sv.max_pos:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= n_new:
+            break
+        let id: I32 = nn_sample(sv.logits, sv.cfg.vocab, temp, top_k, top_p, rng)
+        when id < 0:
+            return -1
+        ptr_write_i32(ptr_add(out, i * 4), id)
+        when qwen_forward(sv.g, sv.cfg, id, sv.pos, sv.cache, sv.logits) < 0:
+            return -1
+        sv.pos = sv.pos + 1
+        i = i + 1
+        when id == eos:
+            break
+    *(s as *QwenSession) = sv
+    return i
+
+# 一轮对话（文本进、文本出）：ChatML → 特殊 token 编码 → 生成（遇 eos 停）→ 解码。
+# 返回写入 out 的文本字节数（eos 本身不解码），失败 -1。
+# rng 只在非贪心时用到；out 的容量 cap 含结尾 0。
+# 文本 prompt（已含特殊 token 标记）→ 编码 → 生成（eos 早停）→ 解码。
+# 返回写入 out 的字节数，失败 -1。
+fn qwen_generate_text(g: Ptr, cfg: QwenCfg, bpe: Ptr, ptext: Ptr, n_new: I32, temp: F32, top_k: I32, top_p: F32, eos: I32, rng: Ptr, out: Ptr, cap: I32, stats: Ptr) -> I32:
+    when g == 0 || bpe == 0 || ptext == 0 as Ptr || out == 0 as Ptr || cap <= 0 || n_new < 0:
+        return -1
+    let n0: I32 = hub_strlen(ptext)
+    when n0 <= 0:
+        return -1
+    let sl: HubSlice = slice_create(4 as U8, n0 * 2 + 32)
+    when bpe_encode_ex(bpe, ptext, sl as Ptr, 1) < 0:
+        slice_free(sl)
+        return -1
+    let n: I32 = sl.len as I32
+    let ids: Ptr = ptr_calloc((n + 1) as U64, 4 as U64)
+    let gen: Ptr = ptr_calloc((n + n_new + 1) as U64, 4 as U64)
+    when ids == 0 as Ptr || gen == 0 as Ptr || n <= 0:
+        when ids != 0 as Ptr:
+            ptr_free(ids)
+        when gen != 0 as Ptr:
+            ptr_free(gen)
+        slice_free(sl)
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_i32(ptr_add(ids, i * 4), ptr_read_i32(slice_get(sl, i)))
+        i = i + 1
+    let gn: I32 = qwen_generate_ex(g, cfg, ids, n, n_new, temp, top_k, top_p, eos, rng, gen)
+    when stats != 0 as Ptr && gn > 0:
+        ptr_write_i32(stats, n)               # prompt tokens
+        ptr_write_i32(ptr_add(stats, 4), gn - n)  # completion tokens
+    let dn: I32 = -1
+    when gn > 0:
+        let ng: I32 = gn - n
+        when ng > 0 && eos >= 0 && ptr_read_i32(ptr_add(gen, (gn - 1) * 4)) == eos:
+            ng = ng - 1
+        dn = bpe_decode(bpe, ptr_add(gen, n * 4), ng, out, cap)
+    ptr_free(ids)
+    ptr_free(gen)
+    slice_free(sl)
+    return dn
+
+# 一轮对话：ChatML 外壳 → qwen_generate_text。
+fn qwen_chat_generate(g: Ptr, cfg: QwenCfg, bpe: Ptr, system: Ptr, user: Ptr, n_new: I32, temp: F32, top_k: I32, top_p: F32, eos: I32, rng: Ptr, out: Ptr, cap: I32) -> I32:
+    when g == 0 || bpe == 0 || user == 0 as Ptr || out == 0 as Ptr || cap <= 0 || n_new < 0:
+        return -1
+    let slen: I32 = hub_strlen(user)
+    when system != 0 as Ptr:
+        slen = slen + hub_strlen(system)
+    let pcap: I32 = slen + 256
+    let pbuf: Ptr = ptr_calloc(pcap as U64, 1 as U64)
+    when pbuf == 0:
+        return -1
+    when qwen_chat_render(g, system, user, pbuf, pcap) < 0:
+        ptr_free(pbuf)
+        return -1
+    let dn: I32 = qwen_generate_text(g, cfg, bpe, pbuf, n_new, temp, top_k, top_p, eos, rng, out, cap, 0 as Ptr)
+    ptr_free(pbuf)
+    return dn
+
+# ----------------------------------------------------------------
+# 多轮对话：会话 + tokenizer，前缀跨轮复用
+# ----------------------------------------------------------------
+
+view HubChat:
+    sess: Ptr @ 0    # QwenSession*
+    bpe:  Ptr @ 8    # BpeCtx*（借用，调用方必须晚于 HubChat 释放）
+
+const HUB_CHAT_SIZE = 16
+
+fn qwen_chat_new(g: Ptr, bpe: Ptr, max_pos: I32) -> Ptr:
+    when g == 0 || bpe == 0 || max_pos <= 0:
+        return 0 as Ptr
+    let s: Ptr = qwen_session_open(g, max_pos)
+    when s == 0:
+        return 0 as Ptr
+    let p: Ptr = ptr_calloc(1 as U64, HUB_CHAT_SIZE as U64)
+    when p == 0:
+        qwen_session_free(s)
+        return 0 as Ptr
+    let cv: HubChat
+    cv.sess = s
+    cv.bpe = bpe
+    *(p as *HubChat) = cv
+    return p
+
+fn qwen_chat_free(c: Ptr):
+    when c == 0:
+        return
+    let cv: HubChat = *(c as *HubChat)
+    when cv.sess != 0:
+        qwen_session_free(cv.sess)
+    ptr_free(c)
+    return
+
+fn qwen_chat_pos(c: Ptr) -> I32:
+    when c == 0:
+        return -1
+    return qwen_session_pos((*(c as *HubChat)).sess)
+
+# 文本 → 特殊 token 编码 → 追加到会话前缀。回 pos，失败 -1。
+fn qw_chat_feed(c: Ptr, text: Ptr) -> I32:
+    let cv: HubChat = *(c as *HubChat)
+    let cap: I32 = hub_strlen(text) * 2 + 32
+    let sl: HubSlice = slice_create(4 as U8, cap)
+    when bpe_encode_ex(cv.bpe, text, sl as Ptr, 1) < 0:
+        slice_free(sl)
+        return -1
+    let n: I32 = sl.len as I32
+    let ids: Ptr = ptr_calloc((n + 1) as U64, 4 as U64)
+    when ids == 0:
+        slice_free(sl)
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_i32(ptr_add(ids, i * 4), ptr_read_i32(slice_get(sl, i)))
+        i = i + 1
+    let r: I32 = qwen_session_feed_ids(cv.sess, ids, n)
+    ptr_free(ids)
+    slice_free(sl)
+    return r
+
+# 追加一轮 user 提示（含 assistant 前缀），回 pos。
+fn qwen_chat_prompt(c: Ptr, user: Ptr) -> I32:
+    when c == 0 || user == 0 as Ptr:
+        return -1
+    let cap: I32 = hub_strlen(user) + 128
+    let buf: Ptr = ptr_calloc(cap as U64, 1 as U64)
+    when buf == 0:
+        return -1
+    let at: I32 = qw_cat(buf, 0, cap, "<|im_start|>user\n" as Ptr)
+    when at >= 0:
+        at = qw_cat(buf, at, cap, user)
+    when at >= 0:
+        at = qw_cat(buf, at, cap, "<|im_end|>\n<|im_start|>assistant\n" as Ptr)
+    let r: I32 = -1
+    when at >= 0:
+        r = qw_chat_feed(c, buf)
+    ptr_free(buf)
+    return r
+
+# 生成 n_new 个 token：解码写进 out，并把轮末标记喂回前缀。
+# 生成的 token 已经由 qwen_session_generate 写进 KV，不能再喂一遍。
+fn qwen_chat_reply(c: Ptr, n_new: I32, temp: F32, top_k: I32, top_p: F32, eos: I32, rng: Ptr, out: Ptr, cap: I32) -> I32:
+    when c == 0 || n_new < 0 || out == 0 as Ptr:
+        return -1
+    let cv: HubChat = *(c as *HubChat)
+    let gen: Ptr = ptr_calloc((n_new + 1) as U64, 4 as U64)
+    when gen == 0:
+        return -1
+    let gn: I32 = qwen_session_generate(cv.sess, n_new, temp, top_k, top_p, eos, rng, gen)
+    when gn < 0:
+        ptr_free(gen)
+        return -1
+    when gn == 0:
+        # 没有生成任何 token：仍然把轮末收好，保持前缀结构完整
+        qw_chat_feed(c, "<|im_end|>\n" as Ptr)
+        ptr_free(gen)
+        return 0
+    let last: I32 = ptr_read_i32(ptr_add(gen, (gn - 1) * 4))
+    let ng: I32 = gn
+    when eos >= 0 && last == eos:
+        ng = gn - 1
+    let dn: I32 = bpe_decode(cv.bpe, gen, ng, out, cap)
+    when eos < 0 || last != eos:
+        qw_chat_feed(c, "<|im_end|>" as Ptr)
+    qw_chat_feed(c, "\n" as Ptr)
+    ptr_free(gen)
+    return dn
+
+# 一问一答：prompt + reply。
+fn qwen_chat_say(c: Ptr, user: Ptr, n_new: I32, temp: F32, top_k: I32, top_p: F32, eos: I32, rng: Ptr, out: Ptr, cap: I32) -> I32:
+    when qwen_chat_prompt(c, user) < 0:
+        return -1
+    return qwen_chat_reply(c, n_new, temp, top_k, top_p, eos, rng, out, cap)
+
+# ----------------------------------------------------------------
+# 多 token 前向（prefill）：整批 token 一次算完
+# ----------------------------------------------------------------
+# 动机：单 token 前向每层都要把每个权重行反量化一遍；prefill 把 M 个 token 排成
+# 矩阵，权重行反量化一次、对 M 行复用（qw_mm）。attention 仍按 token 逐个做因果
+# 计算（O(nt²·heads·hd)，小模型上不是瓶颈），最后只输出**最后一个 token** 的 logits。
+
+# Y(M×rows) = X(M×cols) · W(rows×cols)ᵀ。成功 0，失败 -1。
+fn qw_mm_ti(g: Ptr, ti: I32, rows: I32, cols: I32, X: Ptr, M: I32, Y: Ptr) -> I32:
+    when ti < 0 || X == 0 as Ptr || Y == 0 as Ptr || rows <= 0 || cols <= 0 || M <= 0:
+        return -1
+    let wp: Ptr = gguf_tensor_cached_f32(g, ti)
+    let rbuf: Ptr = 0 as Ptr
+    when wp == 0 as Ptr:
+        rbuf = ptr_calloc(cols as U64, 4 as U64)
+        when rbuf == 0:
+            return -1
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        let wr: Ptr = rbuf
+        when wp != 0 as Ptr:
+            wr = ptr_add(wp, r * cols * 4)
+        else:
+            when gguf_tensor_row_f32(g, ti, r, rbuf, cols) != cols:
+                ptr_free(rbuf)
+                return -1
+        let m: I32 = 0
+        loop:
+            when m >= M:
+                break
+            let xr: Ptr = ptr_add(X, m * cols * 4)
+            let acc: F32 = 0.0 as F32
+            let k: I32 = 0
+            loop:
+                when k >= cols:
+                    break
+                acc = acc + (*(ptr_add(wr, k * 4) as *F32)) * (*(ptr_add(xr, k * 4) as *F32))
+                k = k + 1
+            nn_set(Y, m * rows + r, acc)
+            m = m + 1
+        r = r + 1
+    when rbuf != 0 as Ptr:
+        ptr_free(rbuf)
+    return 0
+
+fn qw_mm(g: Ptr, nm: Ptr, rows: I32, cols: I32, X: Ptr, M: I32, Y: Ptr) -> I32:
+    let ti: I32 = qw_tensor(g, nm)
+    when ti < 0:
+        return -1
+    when qw_elems(g, ti) != rows * cols:
+        return -1
+    return qw_mm_ti(g, ti, rows, cols, X, M, Y)
+
+# 残差加：X 的每一行 += T 的对应行（nt 行、每行 n 个 F32）。
+fn qw_rows_add(X: Ptr, T: Ptr, nt: I32, n: I32) -> Void:
+    let t: I32 = 0
+    loop:
+        when t >= nt:
+            break
+        let xr: Ptr = ptr_add(X, t * n * 4)
+        let tr: Ptr = ptr_add(T, t * n * 4)
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            *(ptr_add(xr, i * 4) as *F32) = *(ptr_add(xr, i * 4) as *F32) + *(ptr_add(tr, i * 4) as *F32)
+            i = i + 1
+        t = t + 1
+
+# 一层的 attention 部分：norm → QKV → 偏置 → RoPE → 写 KV → 因果 attention → O 投影 + 残差。
+fn qw_prefill_attn(g: Ptr, cfg: QwenCfg, cache: Ptr, L: I32, pos0: I32, nt: I32, nm: Ptr, x: Ptr, xn: Ptr, q: Ptr, k: Ptr, v: Ptr, att: Ptr, scores: Ptr) -> I32:
+    let H: I32 = cfg.hidden
+    let HD: I32 = cfg.head_dim
+    let QD: I32 = cfg.n_head * HD
+    let KD: I32 = cfg.n_kv * HD
+    let t: I32 = 0
+    loop:
+        when t >= nt:
+            break
+        qw_copy(ptr_add(xn, t * H * 4), ptr_add(x, t * H * 4), H)
+        when qw_norm(g, qw_name(nm, L, "attn_norm.weight" as Ptr), ptr_add(xn, t * H * 4), H, cfg.eps) < 0:
+            return -1
+        t = t + 1
+    when qw_mm(g, qw_name(nm, L, "attn_q.weight" as Ptr), QD, H, xn, nt, q) < 0:
+        return -1
+    when qw_mm(g, qw_name(nm, L, "attn_k.weight" as Ptr), KD, H, xn, nt, k) < 0:
+        return -1
+    when qw_mm(g, qw_name(nm, L, "attn_v.weight" as Ptr), KD, H, xn, nt, v) < 0:
+        return -1
+    t = 0
+    loop:
+        when t >= nt:
+            break
+        when qw_add(g, qw_name(nm, L, "attn_q.bias" as Ptr), ptr_add(q, t * QD * 4), QD) < 0:
+            return -1
+        when qw_add(g, qw_name(nm, L, "attn_k.bias" as Ptr), ptr_add(k, t * KD * 4), KD) < 0:
+            return -1
+        when qw_add(g, qw_name(nm, L, "attn_v.bias" as Ptr), ptr_add(v, t * KD * 4), KD) < 0:
+            return -1
+        t = t + 1
+    let cv: QwenCache = *(cache as *QwenCache)
+    t = 0
+    loop:
+        when t >= nt:
+            break
+        nn_rope(ptr_add(q, t * QD * 4), pos0 + t, cfg.n_head, HD, cfg.rope_base)
+        nn_rope(ptr_add(k, t * KD * 4), pos0 + t, cfg.n_kv, HD, cfg.rope_base)
+        let slot: I32 = (L * cv.max_pos + pos0 + t) * cfg.n_kv * HD
+        ptr_memcpy(ptr_add(cv.k, slot * 4), ptr_add(k, t * KD * 4), (KD * 4) as U64)
+        ptr_memcpy(ptr_add(cv.v, slot * 4), ptr_add(v, t * KD * 4), (KD * 4) as U64)
+        t = t + 1
+    let rep: I32 = cfg.n_head / cfg.n_kv
+    t = 0
+    loop:
+        when t >= nt:
+            break
+        let last: I32 = pos0 + t
+        let h: I32 = 0
+        loop:
+            when h >= cfg.n_head:
+                break
+            let kvh: I32 = h / rep
+            let tt: I32 = 0
+            loop:
+                when tt > last:
+                    break
+                let off: I32 = ((L * cv.max_pos + tt) * cfg.n_kv + kvh) * HD
+                let sc: F32 = nn_dot(ptr_add(cv.k, off * 4), ptr_add(q, (t * QD + h * HD) * 4), HD)
+                nn_set(scores, tt, sc / (hub_sqrt(HD as F64) as F32))
+                tt = tt + 1
+            nn_softmax(scores, last + 1)
+            let i: I32 = 0
+            loop:
+                when i >= HD:
+                    break
+                let acc: F32 = 0.0 as F32
+                let t2: I32 = 0
+                loop:
+                    when t2 > last:
+                        break
+                    let off2: I32 = ((L * cv.max_pos + t2) * cfg.n_kv + kvh) * HD
+                    acc = acc + nn_f32(scores, t2) * nn_f32(ptr_add(cv.v, off2 * 4), i)
+                    t2 = t2 + 1
+                nn_set(att, t * H + h * HD + i, acc)
+                i = i + 1
+            h = h + 1
+        t = t + 1
+    when qw_mm(g, qw_name(nm, L, "attn_output.weight" as Ptr), H, H, att, nt, xn) < 0:
+        return -1
+    qw_rows_add(x, xn, nt, H)
+    return 0
+
+# 一层的 MLP 部分：norm → gate/up → SiLU*up → down + 残差。
+fn qw_prefill_mlp(g: Ptr, cfg: QwenCfg, L: I32, nt: I32, nm: Ptr, x: Ptr, xn: Ptr, gate: Ptr, up: Ptr, act: Ptr) -> I32:
+    let H: I32 = cfg.hidden
+    let t: I32 = 0
+    loop:
+        when t >= nt:
+            break
+        qw_copy(ptr_add(xn, t * H * 4), ptr_add(x, t * H * 4), H)
+        when qw_norm(g, qw_name(nm, L, "ffn_norm.weight" as Ptr), ptr_add(xn, t * H * 4), H, cfg.eps) < 0:
+            return -1
+        t = t + 1
+    when qw_mm(g, qw_name(nm, L, "ffn_gate.weight" as Ptr), cfg.ffn, H, xn, nt, gate) < 0:
+        return -1
+    when qw_mm(g, qw_name(nm, L, "ffn_up.weight" as Ptr), cfg.ffn, H, xn, nt, up) < 0:
+        return -1
+    let n2: I32 = nt * cfg.ffn
+    let j: I32 = 0
+    loop:
+        when j >= n2:
+            break
+        nn_set(act, j, nn_silu(nn_f32(gate, j)) * nn_f32(up, j))
+        j = j + 1
+    when qw_mm(g, qw_name(nm, L, "ffn_down.weight" as Ptr), H, cfg.ffn, act, nt, xn) < 0:
+        return -1
+    qw_rows_add(x, xn, nt, H)
+    return 0
+
+# 处理 toks[0..nt-1]（位置 pos0..pos0+nt-1），只输出最后一个 token 的 logits。
+fn qwen_prefill(g: Ptr, cfg: QwenCfg, toks: Ptr, nt: I32, pos0: I32, cache: Ptr, logits: Ptr) -> I32:
+    when g == 0 || toks == 0 as Ptr || cache == 0 || logits == 0 as Ptr || nt <= 0 || pos0 < 0:
+        return -1
+    when pos0 + nt > (*(cache as *QwenCache)).max_pos:
+        return -1
+    let H: I32 = cfg.hidden
+    let HD: I32 = cfg.head_dim
+    let QD: I32 = cfg.n_head * HD
+    let KD: I32 = cfg.n_kv * HD
+    let emb: I32 = qw_tensor(g, "token_embd.weight" as Ptr)
+    when emb < 0:
+        return -1
+    let x: Ptr = ptr_calloc((nt * H) as U64, 4 as U64)
+    let xn: Ptr = ptr_calloc((nt * H) as U64, 4 as U64)
+    let q: Ptr = ptr_calloc((nt * QD) as U64, 4 as U64)
+    let k: Ptr = ptr_calloc((nt * KD) as U64, 4 as U64)
+    let v: Ptr = ptr_calloc((nt * KD) as U64, 4 as U64)
+    let att: Ptr = ptr_calloc((nt * H) as U64, 4 as U64)
+    let gate: Ptr = ptr_calloc((nt * cfg.ffn) as U64, 4 as U64)
+    let up: Ptr = ptr_calloc((nt * cfg.ffn) as U64, 4 as U64)
+    let act: Ptr = ptr_calloc((nt * cfg.ffn) as U64, 4 as U64)
+    let scores: Ptr = ptr_calloc((*(cache as *QwenCache)).max_pos as U64, 4 as U64)
+    let nm: Ptr = ptr_calloc(128 as U64, 1 as U64)
+    let nomem: Bool = x == 0 || xn == 0 || q == 0 || k == 0 || v == 0 || att == 0
+    nomem = nomem || gate == 0 || up == 0 || act == 0 || scores == 0 || nm == 0
+    when nomem:
+        when x != 0:
+            ptr_free(x)
+        when xn != 0:
+            ptr_free(xn)
+        when q != 0:
+            ptr_free(q)
+        when k != 0:
+            ptr_free(k)
+        when v != 0:
+            ptr_free(v)
+        when att != 0:
+            ptr_free(att)
+        when gate != 0:
+            ptr_free(gate)
+        when up != 0:
+            ptr_free(up)
+        when act != 0:
+            ptr_free(act)
+        when scores != 0:
+            ptr_free(scores)
+        when nm != 0:
+            ptr_free(nm)
+        return -1
+    let t: I32 = 0
+    loop:
+        when t >= nt:
+            break
+        when gguf_tensor_row_f32(g, emb, ptr_read_i32(ptr_add(toks, t * 4)), ptr_add(x, t * H * 4), H) != H:
+            ptr_free(x); ptr_free(xn); ptr_free(q); ptr_free(k); ptr_free(v)
+            ptr_free(att); ptr_free(gate); ptr_free(up); ptr_free(act)
+            ptr_free(scores); ptr_free(nm)
+            return -1
+        t = t + 1
+    let rc: I32 = 0
+    let L: I32 = 0
+    loop:
+        when L >= cfg.n_layer || rc != 0:
+            break
+        rc = qw_prefill_attn(g, cfg, cache, L, pos0, nt, nm, x, xn, q, k, v, att, scores)
+        when rc == 0:
+            rc = qw_prefill_mlp(g, cfg, L, nt, nm, x, xn, gate, up, act)
+        L = L + 1
+    when rc == 0:
+        qw_copy(xn, ptr_add(x, (nt - 1) * H * 4), H)
+        rc = qw_head(g, cfg, emb, xn, logits)
+    ptr_free(x); ptr_free(xn); ptr_free(q); ptr_free(k); ptr_free(v)
+    ptr_free(att); ptr_free(gate); ptr_free(up); ptr_free(act)
+    ptr_free(scores); ptr_free(nm)
+    return rc
+
+fn qwen_argmax(v: Ptr, n: I32) -> I32:
+    when v == 0 || n <= 0:
+        return -1
+    let best: I32 = 0
+    let bv: F32 = nn_f32(v, 0)
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let x: F32 = nn_f32(v, i)
+        when x > bv:
+            bv = x
+            best = i
+        i = i + 1
+    return best
+
+# ----------------------------------------------------------------
+# ChatML 提示词（Qwen 系 instruct 模型的对话外壳）
+# ----------------------------------------------------------------
+# 注意：这不是通用 Jinja 模板引擎。GGUF 里的 tokenizer.chat_template 是完整 Jinja
+# （含工具调用分支），这里只实现 Qwen2.5 非工具对话那条主路径：
+#   <|im_start|>system\n{sys}<|im_end|>\n
+#   <|im_start|>user\n{user}<|im_end|>\n
+#   <|im_start|>assistant\n
+# system 为空（0）时用模板里的默认系统提示。返回写入字节数，失败 -1。
+
+fn qw_cat(out: Ptr, at: I32, cap: I32, s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return at
+    let sl: I32 = hub_strlen(s)
+    when at + sl >= cap:
+        return -1
+    ptr_memcpy(ptr_add(out, at), s, sl as U64)
+    ptr_write_u8(ptr_add(out, at + sl), 0 as U8)
+    return at + sl
+
+# 优先用模型自带的 chat template（GGUF 的 tokenizer.chat_template）渲染一轮对话，
+# 没有模板时退回内置 ChatML。system 可为 0。成功回长度，失败 -1。
+fn qwen_chat_render(g: Ptr, system: Ptr, user: Ptr, out: Ptr, cap: I32) -> I32:
+    when g == 0 || user == 0 as Ptr || out == 0 as Ptr || cap <= 0:
+        return -1
+    let tpl: Ptr = gguf_meta_str(g, "tokenizer.chat_template" as Ptr)
+    when tpl == 0 as Ptr:
+        return qwen_chatml_prompt(system, user, out, cap)
+    let vcap: I32 = cap + 1024
+    let vj: Ptr = ptr_calloc(vcap as U64, 1 as U64)
+    when vj == 0 as Ptr:
+        return -1
+    # system 缺省时用模板里的默认系统提示：显式放进 messages，模板不必猜
+    let sysmsg: Ptr = system
+    when sysmsg == 0 as Ptr || hub_strlen(sysmsg) == 0:
+        sysmsg = "You are Qwen, created by Alibaba Cloud. You are a helpful assistant." as Ptr
+    let at: I32 = 0
+    ptr_write_u8(vj, 0 as U8)
+    at = qw_cat(vj, at, vcap, "{\"messages\":[" as Ptr)
+    when at >= 0:
+        at = qw_cat(vj, at, vcap, "{\"role\":\"system\",\"content\":\"" as Ptr)
+        when at >= 0:
+            at = json_escape_into(vj, at, vcap, sysmsg)
+        when at >= 0:
+            at = qw_cat(vj, at, vcap, "\"}," as Ptr)
+    when at >= 0:
+        at = qw_cat(vj, at, vcap, "{\"role\":\"user\",\"content\":\"" as Ptr)
+    when at >= 0:
+        at = json_escape_into(vj, at, vcap, user)
+    when at >= 0:
+        at = qw_cat(vj, at, vcap, "\"}],\"add_generation_prompt\":true}" as Ptr)
+    let rc: I32 = -1
+    when at >= 0:
+        rc = jinja_render(tpl, vj, out, cap)
+    ptr_free(vj)
+    return rc
+
+fn qwen_chatml_prompt(system: Ptr, user: Ptr, out: Ptr, cap: I32) -> I32:
+    when out == 0 || cap <= 0 || user == 0 as Ptr:
+        return -1
+    let at: I32 = 0
+    ptr_write_u8(out, 0 as U8)
+    at = qw_cat(out, at, cap, "<|im_start|>system\n" as Ptr)
+    when at >= 0:
+        when system != 0 as Ptr && hub_strlen(system) > 0:
+            at = qw_cat(out, at, cap, system)
+        else:
+            at = qw_cat(out, at, cap, "You are Qwen, created by Alibaba Cloud. You are a helpful assistant." as Ptr)
+    when at >= 0:
+        at = qw_cat(out, at, cap, "<|im_end|>\n<|im_start|>user\n" as Ptr)
+    when at >= 0:
+        at = qw_cat(out, at, cap, user)
+    when at >= 0:
+        at = qw_cat(out, at, cap, "<|im_end|>\n<|im_start|>assistant\n" as Ptr)
+    return at

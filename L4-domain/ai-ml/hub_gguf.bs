@@ -1,0 +1,1918 @@
+# ================================================================
+# @title: HubGguf — GGUF 模型文件读取器（只读元数据与张量表）
+# @layer: L4-domain/ai-ml
+# @category: media
+# @description: 读取 GGUF（llama.cpp 生态的模型容器）的头部、元数据键值表与张量信息表：
+#   magic/版本、KV 计数、张量计数、对齐、数据段起点，以及每个张量的名字/维度/类型/偏移/字节数。
+#   **只读结构、不加载权重**：张量数据仍在文件里，按 offset 取用是上层 loader 的事。
+#   元数据里的大数组（如 15 万条 tokenizer 词表）按长度**跳过**、不materialize；
+#   保留键名与**标量值**（整数原样、F32 按位型，最多 GGUF_KEYS_MAX 条）、
+#   **字符串值**（tokenizer.chat_template 等），以及 tokenizer 词表/merges/token_type
+#   与 general.alignment。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/system/hub_file.bs, tests/cases/gguf.bs
+# @ai_keywords: GGUF, llama.cpp, 模型文件, 元数据, 张量, qwen, 权重, L4, ai-ml
+# @usage: c = gguf_open(path); when c != 0: gguf_tensor_count(c) ...; gguf_free(c)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+
+# ----------------------------------------------------------------
+# 一、常量
+# ----------------------------------------------------------------
+
+# "GGUF" 按小端读成 U32：'G'=0x47 'G'=0x47 'U'=0x55 'F'=0x46。
+const GGUF_MAGIC: U32 = 0x46554747
+
+# GGUF 元数据值类型（规范）
+const GG_T_U8:    I32 = 0
+const GG_T_I8:    I32 = 1
+const GG_T_U16:   I32 = 2
+const GG_T_I16:   I32 = 3
+const GG_T_U32:   I32 = 4
+const GG_T_I32:   I32 = 5
+const GG_T_F32:   I32 = 6
+const GG_T_BOOL:  I32 = 7
+const GG_T_STR:   I32 = 8
+const GG_T_ARRAY: I32 = 9
+const GG_T_U64:   I32 = 10
+const GG_T_I64:   I32 = 11
+const GG_T_F64:   I32 = 12
+
+# ggml 张量类型（只列本仓认识的；其余照实报号）
+const GGML_F32:  I32 = 0
+const GGML_F16:  I32 = 1
+const GGML_Q4_0: I32 = 2
+const GGML_Q4_1: I32 = 3
+const GGML_Q5_0: I32 = 6
+const GGML_Q5_1: I32 = 7
+const GGML_Q8_0: I32 = 8
+const GGML_Q2_K: I32 = 10
+const GGML_Q3_K: I32 = 11
+const GGML_Q4_K: I32 = 12
+const GGML_Q5_K: I32 = 13
+const GGML_Q6_K: I32 = 14
+
+# 防御上限：真实模型 0.5B 是 291 个张量 / 24 条元数据，这里留两个数量级余量。
+const GGUF_MAX_TENSORS: I32 = 4096
+const GGUF_MAX_KV:      I32 = 4096
+const GGUF_KEYS_MAX:    I32 = 64
+const GGUF_MAX_DIMS:    I32 = 4
+const GGUF_MAX_STR:     I32 = 1048576
+
+# ----------------------------------------------------------------
+# 二、布局（显式偏移，确定性）
+# ----------------------------------------------------------------
+
+view GgufTensor:
+    name:   Ptr @ 0     # NUL 结尾的名字副本
+    ndims:  I32 @ 8
+    type:   I32 @ 12    # ggml 类型号
+    offset: I64 @ 16    # 相对数据段起点
+    d0:     I64 @ 24    # 规范里的 ne[0]（最内层）
+    d1:     I64 @ 32
+    d2:     I64 @ 40
+    d3:     I64 @ 48
+
+const GGUF_TENSOR_SIZE = 56
+
+view GgufCtx:
+    version:      I32 @ 0
+    align:        I32 @ 4
+    key_count:    I32 @ 8
+    tensor_count: I32 @ 12
+    data_offset:  I64 @ 16
+    keys:         Ptr @ 24   # Ptr[GGUF_KEYS_MAX]
+    tensors:      Ptr @ 32   # GgufTensor[tensor_count]
+    vocab:        Ptr @ 40   # Ptr[vocab_count]（tokenizer.ggml.tokens，没有则 0）
+    vocab_count:  I32 @ 48
+    merges:       Ptr @ 56   # Ptr[merges_count]（tokenizer.ggml.merges，没有则 0）
+    merges_count: I32 @ 64
+    data:         Ptr @ 72   # 整个文件缓冲（张量数据按 offset 从这里取）
+    data_len:     I32 @ 80
+    vals:         Ptr @ 88   # I64[key_count]：标量元数据的原始位型（字符串/数组为 0）
+    vtypes:       Ptr @ 96   # I32[key_count]：GG_T_* 类型（与 keys 同序）
+    token_types:  Ptr @ 104  # I32[token_type_count]：tokenizer.ggml.token_type（没有则 0）
+    token_type_count: I32 @ 112
+    strvals:      Ptr @ 120  # Ptr[key_count]：字符串元数据的副本（没有则 0，由 ctx 持有）
+    wdata:        Ptr @ 128  # Ptr[tensor_count]：反量化后的权重缓存（0=未缓存）
+    budget:       I64 @ 136  # 缓存预算（字节），0=关闭
+    used:         I64 @ 144  # 已用字节
+    entries:      I32 @ 152  # 已缓存张量数
+
+const GGUF_CTX_SIZE = 160
+
+# ---------------------------------------------------------------
+# 三、从内存缓冲按小端读原语（越界一律 -1，不越过输入）
+# ---------------------------------------------------------------
+# 整个文件一次读进内存再解析：与 hub_ebml / hub_elf 的口径相同（data + n + pos）。
+# GGUF 是顺序格式，解析完元数据后数据段可由张量表按 offset 定位。
+
+fn gg_u32(d: Ptr, n: I32, pos: Ptr) -> I64:
+    let p: I32 = ptr_read_i32(pos)
+    when p < 0 || p + 4 > n:
+        return -1 as I64
+    let b0: U32 = ptr_read_u8(ptr_add(d, p)) as U32
+    let b1: U32 = ptr_read_u8(ptr_add(d, p + 1)) as U32
+    let b2: U32 = ptr_read_u8(ptr_add(d, p + 2)) as U32
+    let b3: U32 = ptr_read_u8(ptr_add(d, p + 3)) as U32
+    let v: U32 = b0
+    v = v | (b1 << 8)
+    v = v | (b2 << 16)
+    v = v | (b3 << 24)
+    ptr_write_i32(pos, p + 4)
+    return v as I64
+
+fn gg_u64(d: Ptr, n: I32, pos: Ptr) -> I64:
+    let lo: I64 = gg_u32(d, n, pos)
+    when lo < 0:
+        return -1 as I64
+    let hi: I64 = gg_u32(d, n, pos)
+    when hi < 0:
+        return -1 as I64
+    # 不用 I64→U64 转换（转换矩阵未必允许）：hi * 2^32 + lo 在 I64 上按
+    # 两补码回绕，恰好就是 64 位结果的位型（本语言明确整数溢出是 wrap）。
+    return lo + hi * (4294967296 as I64)
+
+# 读一个 GGUF 字符串：u64 长度 + 字节；返回新分配的 NUL 结尾副本。
+fn gg_str(d: Ptr, n: I32, pos: Ptr) -> Ptr:
+    let len64: I64 = gg_u64(d, n, pos)
+    when len64 < 0 || len64 > GGUF_MAX_STR as I64:
+        return 0 as Ptr
+    let len: I32 = len64 as I32
+    let p: I32 = ptr_read_i32(pos)
+    when p < 0 || p + len > n:
+        return 0 as Ptr
+    let s: Ptr = ptr_calloc((len + 1) as U64, 1 as U64)
+    when s == 0:
+        return 0 as Ptr
+    ptr_memcpy(s, ptr_add(d, p), len as U64)
+    ptr_write_i32(pos, p + len)
+    return s
+
+# 读一个字符串数组并逐条存下来（词表 / merges 用）。失败回 0 并已回收半成品。
+fn gg_str_array(d: Ptr, n: I32, pos: Ptr, cnt: I64) -> Ptr:
+    when cnt < 0 || cnt > 1048576 as I64:
+        return 0 as Ptr
+    let arr: Ptr = ptr_calloc(cnt as U64, 8 as U64)
+    when arr == 0:
+        return 0 as Ptr
+    let i: I64 = 0
+    loop:
+        when i >= cnt:
+            break
+        let s: Ptr = gg_str(d, n, pos)
+        when s == 0:
+            let k: I64 = 0
+            loop:
+                when k >= i:
+                    break
+                ptr_free(ptr_read_ptr(ptr_add(arr, (k * 8) as I32)))
+                k = k + 1
+            ptr_free(arr)
+            return 0 as Ptr
+        ptr_write_ptr(ptr_add(arr, (i * 8) as I32), s)
+        i = i + 1
+    return arr
+
+fn gg_advance(pos: Ptr, n: I32, k: I64) -> I32:
+    let p: I64 = ptr_read_i32(pos) as I64
+    when k < 0 || p + k > n as I64:
+        return -1
+    ptr_write_i32(pos, (p + k) as I32)
+    return 0
+
+fn gg_scalar_size(t: I32) -> I32:
+    when t == GG_T_U8 || t == GG_T_I8 || t == GG_T_BOOL:
+        return 1
+    when t == GG_T_U16 || t == GG_T_I16:
+        return 2
+    when t == GG_T_U32 || t == GG_T_I32 || t == GG_T_F32:
+        return 4
+    when t == GG_T_U64 || t == GG_T_I64 || t == GG_T_F64:
+        return 8
+    return 0
+
+# 跳过一个值（标量/字符串/数组）。数组只支持标量元素或字符串元素（GGUF 规范也只有这两类）。
+fn gg_skip(d: Ptr, n: I32, pos: Ptr, t: I32, depth: I32) -> I32:
+    when depth > 2:
+        return -1
+    let sz: I32 = gg_scalar_size(t)
+    when sz > 0:
+        return gg_advance(pos, n, sz as I64)
+    when t == GG_T_STR:
+        let len: I64 = gg_u64(d, n, pos)
+        when len < 0:
+            return -1
+        return gg_advance(pos, n, len)
+    when t == GG_T_ARRAY:
+        let et64: I64 = gg_u32(d, n, pos)
+        let cnt: I64 = gg_u64(d, n, pos)
+        when et64 < 0 || cnt < 0:
+            return -1
+        let et: I32 = et64 as I32
+        let esz: I32 = gg_scalar_size(et)
+        when esz > 0:
+            return gg_advance(pos, n, cnt * (esz as I64))
+        let i: I64 = 0
+        loop:
+            when i >= cnt:
+                break
+            when gg_skip(d, n, pos, et, depth + 1) < 0:
+                return -1
+            i = i + 1
+        return 0
+    return -1
+
+# 读一个标量并按小端拼成 I64 位型（1/2/4/8 字节都走这一条）。
+# 越界时把 pos 置 -1（与 gg_u32 同口径）并回 0。
+fn gg_scalar(d: Ptr, n: I32, pos: Ptr, t: I32) -> I64:
+    let sz: I32 = gg_scalar_size(t)
+    when sz <= 0:
+        return 0 as I64
+    let p: I32 = ptr_read_i32(pos)
+    when p < 0 || p + sz > n:
+        ptr_write_i32(pos, -1)
+        return 0 as I64
+    let v: I64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= sz:
+            break
+        v = v | ((ptr_read_u8(ptr_add(d, p + i)) as I64) << (i * 8))
+        i = i + 1
+    ptr_write_i32(pos, p + sz)
+    return v
+
+# ----------------------------------------------------------------
+# 四、打开并扫描：头 + 元数据 + 张量表
+# ----------------------------------------------------------------
+# 成功返回 GgufCtx 指针，失败返回 0。文件内容读进内存、扫描完即释放；
+# 留下来的只有键名与张量表（都是小对象）。
+fn gguf_open(path: Ptr) -> Ptr:
+    when path == 0:
+        return 0 as Ptr
+    let sz: I64 = hub_file_size(path)
+    when sz <= 0 || sz > 2147483000 as I64:
+        return 0 as Ptr
+    let nc: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when nc == 0:
+        return 0 as Ptr
+    let d: Ptr = hub_file_read_all(path, sz as I32, nc)
+    when d == 0:
+        ptr_free(nc)
+        return 0 as Ptr
+    let n: I32 = ptr_read_i32(nc)
+    ptr_free(nc)
+    let pos: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when pos == 0:
+        ptr_free(d)
+        return 0 as Ptr
+    ptr_write_i32(pos, 0)
+    let magic: I64 = gg_u32(d, n, pos)
+    let ver: I64 = gg_u32(d, n, pos)
+    let nt: I64 = gg_u64(d, n, pos)
+    let nkv: I64 = gg_u64(d, n, pos)
+    let bad: Bool = magic != (GGUF_MAGIC as I64) || ver < 2 || ver > 3
+    bad = bad || nt < 0 || nt > GGUF_MAX_TENSORS as I64 || nkv < 0 || nkv > GGUF_MAX_KV as I64
+    when bad:
+        ptr_free(pos)
+        ptr_free(d)
+        return 0 as Ptr
+    let c: Ptr = ptr_calloc(1 as U64, GGUF_CTX_SIZE as U64)
+    when c == 0:
+        ptr_free(pos)
+        ptr_free(d)
+        return 0 as Ptr
+    let keys: Ptr = ptr_calloc(GGUF_KEYS_MAX as U64, 8 as U64)
+    let vals: Ptr = ptr_calloc(GGUF_KEYS_MAX as U64, 8 as U64)
+    let vtypes: Ptr = ptr_calloc(GGUF_KEYS_MAX as U64, 4 as U64)
+    let strvals: Ptr = ptr_calloc(GGUF_KEYS_MAX as U64, 8 as U64)
+    let tens: Ptr = ptr_calloc(nt as U64, GGUF_TENSOR_SIZE as U64)
+    when keys == 0 || vals == 0 || vtypes == 0 || strvals == 0 || tens == 0:
+        when keys != 0:
+            ptr_free(keys)
+        when vals != 0:
+            ptr_free(vals)
+        when vtypes != 0:
+            ptr_free(vtypes)
+        when strvals != 0:
+            ptr_free(strvals)
+        when tens != 0:
+            ptr_free(tens)
+        ptr_free(c)
+        ptr_free(pos)
+        ptr_free(d)
+        return 0 as Ptr
+    let v: GgufCtx = *(c as *GgufCtx)
+    v.version = ver as I32
+    v.align = 32
+    v.key_count = 0
+    v.tensor_count = nt as I32
+    v.keys = keys
+    v.vals = vals
+    v.vtypes = vtypes
+    v.strvals = strvals
+    v.tensors = tens
+    *(c as *GgufCtx) = v
+    # ---- 元数据 ----
+    let ki: I32 = 0
+    loop:
+        when ki as I64 >= nkv:
+            break
+        let key: Ptr = gg_str(d, n, pos)
+        when key == 0:
+            gguf_free(c)
+            ptr_free(pos)
+            ptr_free(d)
+            return 0 as Ptr
+        let t64: I64 = gg_u32(d, n, pos)
+        when t64 < 0:
+            ptr_free(key)
+            gguf_free(c)
+            ptr_free(pos)
+            ptr_free(d)
+            return 0 as Ptr
+        let t: I32 = t64 as I32
+        let vv: GgufCtx = *(c as *GgufCtx)
+        let handled: I32 = 0
+        let rawv: I64 = 0
+        let strv: Ptr = 0 as Ptr
+        when hub_str_eq(key, "general.alignment" as Ptr) == true && t == GG_T_U32:
+            let av: I64 = gg_u32(d, n, pos)
+            when av > 0 && av <= 1048576:
+                vv.align = av as I32
+            rawv = av
+            handled = 1
+        when hub_str_eq(key, "tokenizer.ggml.tokens" as Ptr) == true && t == GG_T_ARRAY:
+            let et: I64 = gg_u32(d, n, pos)
+            let cnt: I64 = gg_u64(d, n, pos)
+            let arr: Ptr = 0 as Ptr
+            when et == GG_T_STR as I64:
+                arr = gg_str_array(d, n, pos, cnt)
+            when arr == 0:
+                ptr_free(key)
+                gguf_free(c)
+                ptr_free(pos)
+                ptr_free(d)
+                return 0 as Ptr
+            vv.vocab = arr
+            vv.vocab_count = cnt as I32
+            handled = 1
+        when hub_str_eq(key, "tokenizer.ggml.merges" as Ptr) == true && t == GG_T_ARRAY:
+            let et2: I64 = gg_u32(d, n, pos)
+            let cnt2: I64 = gg_u64(d, n, pos)
+            let arr2: Ptr = 0 as Ptr
+            when et2 == GG_T_STR as I64:
+                arr2 = gg_str_array(d, n, pos, cnt2)
+            when arr2 == 0:
+                ptr_free(key)
+                gguf_free(c)
+                ptr_free(pos)
+                ptr_free(d)
+                return 0 as Ptr
+            vv.merges = arr2
+            vv.merges_count = cnt2 as I32
+            handled = 1
+        when hub_str_eq(key, "tokenizer.ggml.token_type" as Ptr) == true && t == GG_T_ARRAY:
+            let et3: I64 = gg_u32(d, n, pos)
+            let cnt3: I64 = gg_u64(d, n, pos)
+            when et3 != GG_T_I32 as I64 || cnt3 < 0 || cnt3 > 1048576 as I64:
+                ptr_free(key)
+                gguf_free(c)
+                ptr_free(pos)
+                ptr_free(d)
+                return 0 as Ptr
+            let tt: Ptr = ptr_calloc(cnt3 as U64, 4 as U64)
+            when tt == 0:
+                ptr_free(key)
+                gguf_free(c)
+                ptr_free(pos)
+                ptr_free(d)
+                return 0 as Ptr
+            let q: I64 = 0
+            let badtt: Bool = false
+            loop:
+                when q >= cnt3:
+                    break
+                let tv: I64 = gg_u32(d, n, pos)
+                when tv < 0:
+                    badtt = true
+                    break
+                ptr_write_i32(ptr_add(tt, (q * 4) as I32), tv as I32)
+                q = q + 1
+            when badtt:
+                ptr_free(tt)
+                ptr_free(key)
+                gguf_free(c)
+                ptr_free(pos)
+                ptr_free(d)
+                return 0 as Ptr
+            vv.token_types = tt
+            vv.token_type_count = cnt3 as I32
+            handled = 1
+        when handled == 0:
+            let sz: I32 = gg_scalar_size(t)
+            when sz > 0:
+                rawv = gg_scalar(d, n, pos, t)
+                when ptr_read_i32(pos) < 0:
+                    ptr_free(key)
+                    gguf_free(c)
+                    ptr_free(pos)
+                    ptr_free(d)
+                    return 0 as Ptr
+            else when t == GG_T_STR:
+                strv = gg_str(d, n, pos)
+                when strv == 0 as Ptr:
+                    # 过长/分配失败：按长度跳过，值不保留（键照记）
+                    when gg_skip(d, n, pos, t, 0) < 0:
+                        ptr_free(key)
+                        gguf_free(c)
+                        ptr_free(pos)
+                        ptr_free(d)
+                        return 0 as Ptr
+            else:
+                when gg_skip(d, n, pos, t, 0) < 0:
+                    ptr_free(key)
+                    gguf_free(c)
+                    ptr_free(pos)
+                    ptr_free(d)
+                    return 0 as Ptr
+        when vv.key_count < GGUF_KEYS_MAX:
+            ptr_write_ptr(ptr_add(keys, vv.key_count * 8), key)
+            ptr_write_i64(ptr_add(vals, vv.key_count * 8), rawv)
+            ptr_write_i32(ptr_add(vtypes, vv.key_count * 4), t)
+            ptr_write_ptr(ptr_add(strvals, vv.key_count * 8), strv)
+            vv.key_count = vv.key_count + 1
+        else:
+            when strv != 0 as Ptr:
+                ptr_free(strv)
+            ptr_free(key)
+        *(c as *GgufCtx) = vv
+        ki = ki + 1
+    # ---- 张量表 ----
+    let ti: I32 = 0
+    loop:
+        when ti >= nt as I32:
+            break
+        let nm: Ptr = gg_str(d, n, pos)
+        let nd64: I64 = gg_u32(d, n, pos)
+        when nm == 0 || nd64 < 0 || nd64 > GGUF_MAX_DIMS as I64:
+            when nm != 0:
+                ptr_free(nm)
+            gguf_free(c)
+            ptr_free(pos)
+            ptr_free(d)
+            return 0 as Ptr
+        let tf: GgufTensor = *(ptr_add(tens, ti * GGUF_TENSOR_SIZE) as *GgufTensor)
+        tf.name = nm
+        tf.ndims = nd64 as I32
+        let di: I32 = 0
+        loop:
+            when di >= tf.ndims:
+                break
+            let dv: I64 = gg_u64(d, n, pos)
+            when dv < 0:
+                gguf_free(c)
+                ptr_free(pos)
+                ptr_free(d)
+                return 0 as Ptr
+            when di == 0:
+                tf.d0 = dv
+            when di == 1:
+                tf.d1 = dv
+            when di == 2:
+                tf.d2 = dv
+            when di == 3:
+                tf.d3 = dv
+            di = di + 1
+        let ty: I64 = gg_u32(d, n, pos)
+        let of: I64 = gg_u64(d, n, pos)
+        when ty < 0 || of < 0:
+            gguf_free(c)
+            ptr_free(pos)
+            ptr_free(d)
+            return 0 as Ptr
+        tf.type = ty as I32
+        tf.offset = of
+        *(ptr_add(tens, ti * GGUF_TENSOR_SIZE) as *GgufTensor) = tf
+        ti = ti + 1
+    # ---- 数据段起点：张量表之后按 align 对齐 ----
+    let endpos: I32 = ptr_read_i32(pos)
+    let al: I32 = (*(c as *GgufCtx)).align
+    let doff: I64 = ((endpos as I64 + al as I64 - 1) / al as I64) * al as I64
+    let vv2: GgufCtx = *(c as *GgufCtx)
+    vv2.data_offset = doff
+    # 数据段要留给张量读取：整个文件缓冲挂在 ctx 上，由 gguf_free 归还。
+    vv2.data = d
+    vv2.data_len = n
+    *(c as *GgufCtx) = vv2
+    ptr_free(pos)
+    return c
+
+# ----------------------------------------------------------------
+# 五、读数与生命周期
+# ----------------------------------------------------------------
+
+fn gguf_version(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    return (*(c as *GgufCtx)).version
+
+fn gguf_align(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    return (*(c as *GgufCtx)).align
+
+fn gguf_key_count(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    return (*(c as *GgufCtx)).key_count
+
+fn gguf_key(c: Ptr, i: I32) -> Ptr:
+    when c == 0 || i < 0 || i >= (*(c as *GgufCtx)).key_count:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add((*(c as *GgufCtx)).keys, i * 8))
+
+# 元数据键的类型（GG_T_*）；没有该键回 -1。
+fn gguf_meta_type(c: Ptr, key: Ptr) -> I32:
+    when c == 0 || key == 0:
+        return -1
+    let v: GgufCtx = *(c as *GgufCtx)
+    let i: I32 = 0
+    loop:
+        when i >= v.key_count:
+            break
+        when hub_str_eq(ptr_read_ptr(ptr_add(v.keys, i * 8)), key):
+            return ptr_read_i32(ptr_add(v.vtypes, i * 4))
+        i = i + 1
+    return -1
+
+# 标量元数据的原始位型（小端拼进 I64）；字符串/数组/没有该键回 0。
+# 调用方按 gguf_meta_type 解释它（整数语义或 F32 位型，见 gguf_meta_f32）。
+fn gguf_meta_i64(c: Ptr, key: Ptr) -> I64:
+    when c == 0 || key == 0:
+        return 0 as I64
+    let v: GgufCtx = *(c as *GgufCtx)
+    let i: I32 = 0
+    loop:
+        when i >= v.key_count:
+            break
+        when hub_str_eq(ptr_read_ptr(ptr_add(v.keys, i * 8)), key):
+            return ptr_read_i64(ptr_add(v.vals, i * 8))
+        i = i + 1
+    return 0 as I64
+
+# F32 元数据：把存下来的 32 位位型按 IEEE 754 重解释（经内存，不做数值转换）。
+fn gg_bits_f32(bits: I32) -> F32:
+    let cell: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when cell == 0:
+        return 0.0 as F32
+    ptr_write_i32(cell, bits)
+    let v: F32 = *(cell as *F32)
+    ptr_free(cell)
+    return v
+
+fn gguf_meta_f32(c: Ptr, key: Ptr) -> F32:
+    return gg_bits_f32(gguf_meta_i64(c, key) as I32)
+
+# 字符串元数据（如 tokenizer.chat_template、general.name）：借给调用方，由 ctx 持有；
+# 没有该键/不是字符串/值没保留（过长）回 0。
+fn gguf_meta_str(c: Ptr, key: Ptr) -> Ptr:
+    when c == 0 || key == 0:
+        return 0 as Ptr
+    let v: GgufCtx = *(c as *GgufCtx)
+    let i: I32 = 0
+    loop:
+        when i >= v.key_count:
+            break
+        when hub_str_eq(ptr_read_ptr(ptr_add(v.keys, i * 8)), key):
+            when ptr_read_i32(ptr_add(v.vtypes, i * 4)) != GG_T_STR:
+                return 0 as Ptr
+            return ptr_read_ptr(ptr_add(v.strvals, i * 8))
+        i = i + 1
+    return 0 as Ptr
+
+# tokenizer 词表 / merges：没有对应元数据时计数为 0（不是错误）。
+fn gguf_vocab_count(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    return (*(c as *GgufCtx)).vocab_count
+
+fn gguf_vocab_token(c: Ptr, i: I32) -> Ptr:
+    when c == 0 || i < 0 || i >= (*(c as *GgufCtx)).vocab_count:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add((*(c as *GgufCtx)).vocab, i * 8))
+
+fn gguf_merges_count(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    return (*(c as *GgufCtx)).merges_count
+
+fn gguf_merge(c: Ptr, i: I32) -> Ptr:
+    when c == 0 || i < 0 || i >= (*(c as *GgufCtx)).merges_count:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add((*(c as *GgufCtx)).merges, i * 8))
+
+# token 类型（GGUF 规范：1=NORMAL 2=UNKNOWN 3=CONTROL 4=USER_DEFINED 5=UNUSED 6=BYTE）。
+# 没有 token_type 元数据或越界时按 NORMAL(1)，不猜成特殊 token。
+fn gguf_token_type(c: Ptr, i: I32) -> I32:
+    when c == 0:
+        return 1
+    let v: GgufCtx = *(c as *GgufCtx)
+    when v.token_types == 0 as Ptr || i < 0 || i >= v.token_type_count:
+        return 1
+    return ptr_read_i32(ptr_add(v.token_types, i * 4))
+
+fn gguf_tensor_count(c: Ptr) -> I32:
+    when c == 0:
+        return 0
+    return (*(c as *GgufCtx)).tensor_count
+
+fn gguf_data_offset(c: Ptr) -> I64:
+    when c == 0:
+        return -1 as I64
+    return (*(c as *GgufCtx)).data_offset
+
+fn gguf_tensor_ptr(c: Ptr, i: I32) -> Ptr:
+    when c == 0 || i < 0 || i >= (*(c as *GgufCtx)).tensor_count:
+        return 0 as Ptr
+    return ptr_add((*(c as *GgufCtx)).tensors, i * GGUF_TENSOR_SIZE)
+
+fn gguf_tensor_name(c: Ptr, i: I32) -> Ptr:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0:
+        return 0 as Ptr
+    return (*(p as *GgufTensor)).name
+
+fn gguf_tensor_ndims(c: Ptr, i: I32) -> I32:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0:
+        return 0
+    return (*(p as *GgufTensor)).ndims
+
+fn gguf_tensor_dim(c: Ptr, i: I32, d: I32) -> I64:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0:
+        return 0 as I64
+    let t: GgufTensor = *(p as *GgufTensor)
+    when d == 0:
+        return t.d0
+    when d == 1:
+        return t.d1
+    when d == 2:
+        return t.d2
+    when d == 3:
+        return t.d3
+    return 0 as I64
+
+fn gguf_tensor_type(c: Ptr, i: I32) -> I32:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0:
+        return -1
+    return (*(p as *GgufTensor)).type
+
+fn gguf_tensor_offset(c: Ptr, i: I32) -> I64:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0:
+        return -1 as I64
+    return (*(p as *GgufTensor)).offset
+
+# 元素总数（所有维度相乘）；非法张量回 -1。
+fn gguf_tensor_elems(c: Ptr, i: I32) -> I64:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0:
+        return -1 as I64
+    let t: GgufTensor = *(p as *GgufTensor)
+    let elems: I64 = t.d0
+    when t.ndims > 1:
+        elems = elems * t.d1
+    when t.ndims > 2:
+        elems = elems * t.d2
+    when t.ndims > 3:
+        elems = elems * t.d3
+    return elems
+
+fn gguf_tensor_nbytes(c: Ptr, i: I32) -> I64:
+    let elems: I64 = gguf_tensor_elems(c, i)
+    when elems <= 0:
+        return -1 as I64
+    let t: GgufTensor = *(gguf_tensor_ptr(c, i) as *GgufTensor)
+    when t.type == GGML_F32:
+        return elems * 4
+    when t.type == GGML_F16:
+        return elems * 2
+    when t.type == GGML_Q8_0:
+        when elems % 32 != 0:
+            return -1 as I64
+        return elems / 32 * 34
+    when t.type == GGML_Q4_0:
+        when elems % 32 != 0:
+            return -1 as I64
+        return elems / 32 * 18
+    when t.type == GGML_Q4_1:
+        when elems % 32 != 0:
+            return -1 as I64
+        return elems / 32 * 20
+    when t.type == GGML_Q5_0:
+        when elems % 32 != 0:
+            return -1 as I64
+        return elems / 32 * 22
+    when t.type == GGML_Q5_1:
+        when elems % 32 != 0:
+            return -1 as I64
+        return elems / 32 * 24
+    when t.type == GGML_Q2_K:
+        when elems % 256 != 0:
+            return -1 as I64
+        return elems / 256 * 84
+    when t.type == GGML_Q3_K:
+        when elems % 256 != 0:
+            return -1 as I64
+        return elems / 256 * 110
+    when t.type == GGML_Q4_K:
+        when elems % 256 != 0:
+            return -1 as I64
+        return elems / 256 * 144
+    when t.type == GGML_Q5_K:
+        when elems % 256 != 0:
+            return -1 as I64
+        return elems / 256 * 176
+    when t.type == GGML_Q6_K:
+        when elems % 256 != 0:
+            return -1 as I64
+        return elems / 256 * 210
+    return -1 as I64
+
+fn gguf_free(c: Ptr):
+    when c == 0:
+        return
+    gg_wcache_clear(c)
+    let v: GgufCtx = *(c as *GgufCtx)
+    let i: I32 = 0
+    loop:
+        when i >= v.key_count:
+            break
+        let k: Ptr = ptr_read_ptr(ptr_add(v.keys, i * 8))
+        when k != 0:
+            ptr_free(k)
+        i = i + 1
+    let j: I32 = 0
+    loop:
+        when j >= v.tensor_count:
+            break
+        let tf: GgufTensor = *(ptr_add(v.tensors, j * GGUF_TENSOR_SIZE) as *GgufTensor)
+        when tf.name != 0:
+            ptr_free(tf.name)
+        j = j + 1
+    ptr_free(v.keys)
+    ptr_free(v.vals)
+    ptr_free(v.vtypes)
+    let si: I32 = 0
+    loop:
+        when si >= v.key_count:
+            break
+        let sv: Ptr = ptr_read_ptr(ptr_add(v.strvals, si * 8))
+        when sv != 0:
+            ptr_free(sv)
+        si = si + 1
+    ptr_free(v.strvals)
+    ptr_free(v.tensors)
+    let a: I32 = 0
+    loop:
+        when a >= v.vocab_count:
+            break
+        ptr_free(ptr_read_ptr(ptr_add(v.vocab, a * 8)))
+        a = a + 1
+    when v.vocab != 0 as Ptr:
+        ptr_free(v.vocab)
+    let b: I32 = 0
+    loop:
+        when b >= v.merges_count:
+            break
+        ptr_free(ptr_read_ptr(ptr_add(v.merges, b * 8)))
+        b = b + 1
+    when v.merges != 0 as Ptr:
+        ptr_free(v.merges)
+    when v.token_types != 0 as Ptr:
+        ptr_free(v.token_types)
+    when v.data != 0 as Ptr:
+        ptr_free(v.data)
+    ptr_free(c)
+
+# ----------------------------------------------------------------
+# 七、张量数据访问与反量化（F32 / F16 / Q8_0）
+# ----------------------------------------------------------------
+
+fn gg_signed8(b: U8) -> I32:
+    let v: I32 = b as I32
+    when v >= 128:
+        return v - 256
+    return v
+
+# 小端 F16（两字节）→ F32。
+fn gg_f16_at(p: Ptr) -> F32:
+    let lo: I32 = ptr_read_u8(p) as I32
+    let hi: I32 = ptr_read_u8(ptr_add(p, 1)) as I32
+    return gg_f16_to_f32(lo | (hi << 8))
+
+# Q4_K/Q5_K 的 6-bit scale/min 对（j=0..7）：低 8 位是 scale，高 8 位是 min。
+fn gg_scale_min_k4(q: Ptr, j: I32) -> I32:
+    when j < 4:
+        let sc0: I32 = (ptr_read_u8(ptr_add(q, j)) as I32) & 63
+        let m0: I32 = (ptr_read_u8(ptr_add(q, j + 4)) as I32) & 63
+        return sc0 | (m0 << 8)
+    let sc: I32 = ((ptr_read_u8(ptr_add(q, j + 4)) as I32) & 15) | (((ptr_read_u8(ptr_add(q, j - 4)) as I32) >> 6) << 4)
+    let m: I32 = ((ptr_read_u8(ptr_add(q, j + 4)) as I32) >> 4) | (((ptr_read_u8(ptr_add(q, j)) as I32) >> 6) << 4)
+    return sc | (m << 8)
+
+# IEEE 754 半精度 → 单精度。不认识的位型按规范给 inf/nan，不静默当 0。
+fn gg_f16_to_f32(h: I32) -> F32:
+    let sign: I32 = (h >> 15) & 1
+    let exp: I32 = (h >> 10) & 31
+    let man: I32 = h & 1023
+    let s: F32 = 1.0 as F32
+    when sign != 0:
+        s = -1.0 as F32
+    when exp == 0:
+        when man == 0:
+            return 0.0 as F32
+        # 次正规数：man * 2^-24
+        return s * ((man as F32) / (16777216.0 as F32))
+    when exp == 31:
+        when man == 0:
+            return s * ((1.0 as F32) / (0.0 as F32))   # ±Inf（规范：浮点除零给 Inf）
+        return (0.0 as F32) / (0.0 as F32)              # NaN
+    let m: F32 = 1.0 as F32 + (man as F32) / (1024.0 as F32)
+    let e: I32 = exp - 15
+    let scale: F32 = 1.0 as F32
+    when e >= 0:
+        let k: I32 = 0
+        loop:
+            when k >= e:
+                break
+            scale = scale * (2.0 as F32)
+            k = k + 1
+    else:
+        let k2: I32 = 0
+        loop:
+            when k2 >= -e:
+                break
+            scale = scale / (2.0 as F32)
+            k2 = k2 + 1
+    return s * m * scale
+
+# 张量数据在文件缓冲里的起点；越界/未知类型回 0（不越过缓冲）。
+fn gguf_tensor_data(c: Ptr, i: I32) -> Ptr:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0:
+        return 0 as Ptr
+    let t: GgufTensor = *(p as *GgufTensor)
+    let nb: I64 = gguf_tensor_nbytes(c, i)
+    when nb <= 0:
+        return 0 as Ptr
+    let v: GgufCtx = *(c as *GgufCtx)
+    let off: I64 = v.data_offset + t.offset
+    when off < 0 || off + nb > v.data_len as I64:
+        return 0 as Ptr
+    return ptr_add(v.data, off as I32)
+
+# 把第 i 个张量反量化成 F32 写进 out（cap 是元素数）。回元素数，失败 -1。
+fn gguf_tensor_f32(c: Ptr, i: I32, out: Ptr, cap: I32) -> I32:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0 || out == 0:
+        return -1
+    let t: GgufTensor = *(p as *GgufTensor)
+    let elems: I64 = gguf_tensor_elems(c, i)
+    when elems <= 0 || elems > cap as I64:
+        return -1
+    let d: Ptr = gguf_tensor_data(c, i)
+    when d == 0:
+        return -1
+    let ne: I32 = elems as I32
+    return gg_deq_f32(d, ne, t.type, out)
+
+# ----------------------------------------------------------------
+# 八、权重缓存（可选）：反量化结果按张量缓存，预算内复用
+# ----------------------------------------------------------------
+# 只缓存非 F32 张量（F32 本来就是直读，缓存只是多占内存）。
+# 口径：首次整张访问时装进缓存，装不下就不装（不做淘汰，避免逐 token 抖动）。
+
+fn gg_wcache_clear(g: Ptr):
+    let v: GgufCtx = *(g as *GgufCtx)
+    when v.wdata == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= v.tensor_count:
+            break
+        let wp: Ptr = ptr_read_ptr(ptr_add(v.wdata, i * 8))
+        when wp != 0:
+            ptr_free(wp)
+        i = i + 1
+    ptr_free(v.wdata)
+    v.wdata = 0 as Ptr
+    v.budget = 0 as I64
+    v.used = 0 as I64
+    v.entries = 0
+    *(g as *GgufCtx) = v
+
+# 设定预算（字节）；bytes<=0 关闭并清空。成功 0，失败 -1。
+fn gguf_weight_cache_set(g: Ptr, bytes: I64) -> I32:
+    when g == 0:
+        return -1
+    gg_wcache_clear(g)
+    let v: GgufCtx = *(g as *GgufCtx)
+    when bytes > 0 && v.tensor_count > 0:
+        let arr: Ptr = ptr_calloc(v.tensor_count as U64, 8 as U64)
+        when arr == 0:
+            return -1
+        v.wdata = arr
+        v.budget = bytes
+        *(g as *GgufCtx) = v
+    return 0
+
+fn gguf_weight_cache_used(g: Ptr) -> I64:
+    when g == 0:
+        return 0 as I64
+    return (*(g as *GgufCtx)).used
+
+fn gguf_weight_cache_entries(g: Ptr) -> I32:
+    when g == 0:
+        return 0
+    return (*(g as *GgufCtx)).entries
+
+# 取第 i 个张量的缓存 F32；未缓存且预算装得下就装入。没开缓存/F32/装不下回 0。
+fn gguf_tensor_cached_f32(g: Ptr, i: I32) -> Ptr:
+    when g == 0:
+        return 0 as Ptr
+    let v: GgufCtx = *(g as *GgufCtx)
+    when v.wdata == 0 as Ptr || i < 0 || i >= v.tensor_count:
+        return 0 as Ptr
+    let hit: Ptr = ptr_read_ptr(ptr_add(v.wdata, i * 8))
+    when hit != 0 as Ptr:
+        return hit
+    when gguf_tensor_type(g, i) == GGML_F32:
+        return 0 as Ptr
+    let elems: I64 = gguf_tensor_elems(g, i)
+    when elems <= 0:
+        return 0 as Ptr
+    let bytes: I64 = elems * 4
+    when v.used + bytes > v.budget:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(elems as U64, 4 as U64)
+    when buf == 0:
+        return 0 as Ptr
+    when gguf_tensor_f32(g, i, buf, elems as I32) != elems as I32:
+        ptr_free(buf)
+        return 0 as Ptr
+    ptr_write_ptr(ptr_add(v.wdata, i * 8), buf)
+    v.used = v.used + bytes
+    v.entries = v.entries + 1
+    *(g as *GgufCtx) = v
+    return buf
+
+# ----------------------------------------------------------------
+# 九、GGUF 写入（builder → 一次落盘）
+# ----------------------------------------------------------------
+# 支持的元数据：U32 / F32 / 字符串 / 字符串数组。张量数据按调用方给的原始字节
+# 原样写入（反量化不是写侧的事）。字符串都是**借用**，写入前调用方必须保活。
+
+const GGUF_W_KEYS_MAX:    I32 = 256
+const GGUF_W_TENSORS_MAX: I32 = 256
+
+view GgufWkv:
+    key:   Ptr @ 0
+    sval:  Ptr @ 8      # 字符串值
+    arr:   Ptr @ 16     # 字符串数组（借用的 Ptr[n]）
+    val:   I64 @ 24     # 标量位型
+    typ:   I32 @ 32
+    count: I32 @ 36
+
+const GGUF_WKV_SIZE = 40
+
+view GgufWt:
+    name:   Ptr @ 0
+    data:   Ptr @ 8
+    nbytes: I32 @ 16
+    typ:    I32 @ 20
+    ndims:  I32 @ 24
+    d0:     I64 @ 32
+    d1:     I64 @ 40
+    d2:     I64 @ 48
+    d3:     I64 @ 56
+
+const GGUF_WT_SIZE = 64
+
+view GgufWriter:
+    align: I32 @ 0
+    nkv:   I32 @ 4
+    nt:    I32 @ 8
+    kvs:   Ptr @ 16
+    tens:  Ptr @ 24
+
+const GGUF_WRITER_SIZE = 32
+
+fn gguf_writer_new() -> Ptr:
+    let p: Ptr = ptr_calloc(1 as U64, GGUF_WRITER_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let kvs: Ptr = ptr_calloc(GGUF_W_KEYS_MAX as U64, GGUF_WKV_SIZE as U64)
+    let tens: Ptr = ptr_calloc(GGUF_W_TENSORS_MAX as U64, GGUF_WT_SIZE as U64)
+    when kvs == 0 || tens == 0:
+        when kvs != 0:
+            ptr_free(kvs)
+        when tens != 0:
+            ptr_free(tens)
+        ptr_free(p)
+        return 0 as Ptr
+    let gw: GgufWriter
+    gw.align = 32
+    gw.nkv = 0
+    gw.nt = 0
+    gw.kvs = kvs
+    gw.tens = tens
+    *(p as *GgufWriter) = gw
+    return p
+
+fn gguf_writer_free(w: Ptr):
+    when w == 0:
+        return
+    let gw: GgufWriter = *(w as *GgufWriter)
+    ptr_free(gw.kvs)
+    ptr_free(gw.tens)
+    ptr_free(w)
+
+fn gguf_writer_align(w: Ptr, a: I32) -> I32:
+    when w == 0 || a <= 0:
+        return -1
+    let gw: GgufWriter = *(w as *GgufWriter)
+    gw.align = a
+    *(w as *GgufWriter) = gw
+    return 0
+
+fn ggw_add(w: Ptr, key: Ptr, typ: I32, val: I64, sval: Ptr, arr: Ptr, count: I32) -> I32:
+    when w == 0 || key == 0 as Ptr:
+        return -1
+    let gw: GgufWriter = *(w as *GgufWriter)
+    when gw.nkv >= GGUF_W_KEYS_MAX:
+        return -1
+    let kv: GgufWkv
+    kv.key = key
+    kv.sval = sval
+    kv.arr = arr
+    kv.val = val
+    kv.typ = typ
+    kv.count = count
+    *(ptr_add(gw.kvs, gw.nkv * GGUF_WKV_SIZE) as *GgufWkv) = kv
+    gw.nkv = gw.nkv + 1
+    *(w as *GgufWriter) = gw
+    return 0
+
+fn gguf_writer_u32(w: Ptr, key: Ptr, v: I32) -> I32:
+    return ggw_add(w, key, GG_T_U32, v as I64, 0 as Ptr, 0 as Ptr, 0)
+
+# F32 按位型存（与读侧 gguf_meta_f32 互逆）。
+fn gg_f32_bits(v: F32) -> I32:
+    let cell: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when cell == 0:
+        return 0
+    *(cell as *F32) = v
+    let bits: I32 = ptr_read_i32(cell)
+    ptr_free(cell)
+    return bits
+
+fn gguf_writer_f32(w: Ptr, key: Ptr, v: F32) -> I32:
+    return ggw_add(w, key, GG_T_F32, gg_f32_bits(v) as I64, 0 as Ptr, 0 as Ptr, 0)
+
+fn gguf_writer_str(w: Ptr, key: Ptr, v: Ptr) -> I32:
+    return ggw_add(w, key, GG_T_STR, 0 as I64, v, 0 as Ptr, 0)
+
+fn gguf_writer_str_array(w: Ptr, key: Ptr, arr: Ptr, n: I32) -> I32:
+    return ggw_add(w, key, GG_T_ARRAY, 0 as I64, 0 as Ptr, arr, n)
+
+# I32 数组元数据（如 tokenizer.ggml.token_type）：规范形状是 ARRAY + 元素类型 I32。
+# arr 借用，写入前保活（存在 sval 字段，arr 为空用来区分字符串数组）。
+fn gguf_writer_i32_array(w: Ptr, key: Ptr, arr: Ptr, n: I32) -> I32:
+    return ggw_add(w, key, GG_T_ARRAY, 0 as I64, arr, 0 as Ptr, n)
+
+fn gguf_writer_tensor(w: Ptr, name: Ptr, dims: Ptr, ndims: I32, typ: I32, data: Ptr, nbytes: I32) -> I32:
+    when w == 0 || name == 0 as Ptr || dims == 0 as Ptr || data == 0 as Ptr:
+        return -1
+    when ndims <= 0 || ndims > 4 || nbytes <= 0:
+        return -1
+    let gw: GgufWriter = *(w as *GgufWriter)
+    when gw.nt >= GGUF_W_TENSORS_MAX:
+        return -1
+    let t: GgufWt
+    t.name = name
+    t.data = data
+    t.nbytes = nbytes
+    t.typ = typ
+    t.ndims = ndims
+    t.d0 = 0 as I64
+    t.d1 = 0 as I64
+    t.d2 = 0 as I64
+    t.d3 = 0 as I64
+    let di: I32 = 0
+    loop:
+        when di >= ndims:
+            break
+        let dv: I64 = (*(ptr_add(dims, di * 4) as *I32)) as I64
+        when di == 0:
+            t.d0 = dv
+        when di == 1:
+            t.d1 = dv
+        when di == 2:
+            t.d2 = dv
+        when di == 3:
+            t.d3 = dv
+        di = di + 1
+    *(ptr_add(gw.tens, gw.nt * GGUF_WT_SIZE) as *GgufWt) = t
+    gw.nt = gw.nt + 1
+    *(w as *GgufWriter) = gw
+    return 0
+
+# ---- 小端写原语（返回新位置） ----
+
+fn ggw_bytes(buf: Ptr, at: I32, src: Ptr, n: I32) -> I32:
+    when src != 0 as Ptr && n > 0:
+        ptr_memcpy(ptr_add(buf, at), src, n as U64)
+    return at + n
+
+fn ggw_u32(buf: Ptr, at: I32, v: I32) -> I32:
+    ptr_write_u8(ptr_add(buf, at), (v & 255) as U8)
+    ptr_write_u8(ptr_add(buf, at + 1), ((v >> 8) & 255) as U8)
+    ptr_write_u8(ptr_add(buf, at + 2), ((v >> 16) & 255) as U8)
+    ptr_write_u8(ptr_add(buf, at + 3), ((v >> 24) & 255) as U8)
+    return at + 4
+
+fn ggw_u64(buf: Ptr, at: I32, v: I64) -> I32:
+    let at2: I32 = ggw_u32(buf, at, v as I32)
+    return ggw_u32(buf, at2, (v >> 32) as I32)
+
+fn ggw_str(buf: Ptr, at: I32, s: Ptr) -> I32:
+    let n: I32 = hub_strlen(s)
+    let at2: I32 = ggw_u64(buf, at, n as I64)
+    return ggw_bytes(buf, at2, s, n)
+
+fn ggw_align_up(v: I64, a: I32) -> I64:
+    return ((v + a as I64 - 1) / a as I64) * a as I64
+
+fn ggw_kv_size(kv: GgufWkv) -> I64:
+    let n: I64 = 8 + (hub_strlen(kv.key) as I64) + 4
+    when kv.typ == GG_T_U32 || kv.typ == GG_T_F32:
+        n = n + 4
+    when kv.typ == GG_T_STR:
+        n = n + 8 + (hub_strlen(kv.sval) as I64)
+    when kv.typ == GG_T_ARRAY:
+        n = n + 4 + 8
+        when kv.arr != 0 as Ptr:
+            let j: I32 = 0
+            loop:
+                when j >= kv.count:
+                    break
+                n = n + 8 + (hub_strlen(ptr_read_ptr(ptr_add(kv.arr, j * 8))) as I64)
+                j = j + 1
+        else:
+            n = n + (kv.count as I64) * 4
+    return n
+
+fn ggw_tinfo_size(t: GgufWt) -> I64:
+    return 8 + (hub_strlen(t.name) as I64) + 4 + (t.ndims as I64) * 8 + 4 + 8
+
+# 把 builder 里的全部元数据与张量写成一个 GGUF v3 文件。成功 0，失败 -1。
+fn gguf_writer_write(w: Ptr, path: Ptr) -> I32:
+    when w == 0 || path == 0 as Ptr:
+        return -1
+    let gw: GgufWriter = *(w as *GgufWriter)
+    let al: I32 = gw.align
+    let kvb: I64 = 0
+    let i: I32 = 0
+    loop:
+        when i >= gw.nkv:
+            break
+        kvb = kvb + ggw_kv_size(*(ptr_add(gw.kvs, i * GGUF_WKV_SIZE) as *GgufWkv))
+        i = i + 1
+    let ib: I64 = 0
+    let dspan: I64 = 0
+    i = 0
+    loop:
+        when i >= gw.nt:
+            break
+        let t: GgufWt = *(ptr_add(gw.tens, i * GGUF_WT_SIZE) as *GgufWt)
+        ib = ib + ggw_tinfo_size(t)
+        dspan = ggw_align_up(dspan, al) + t.nbytes as I64
+        i = i + 1
+    let head: I64 = 24 + kvb + ib
+    let dstart: I64 = ggw_align_up(head, al)
+    let total: I64 = dstart + dspan
+    let buf: Ptr = ptr_calloc(total as U64, 1 as U64)
+    when buf == 0:
+        return -1
+    let at: I32 = 0
+    ptr_write_u8(ptr_add(buf, 0), 71 as U8)   # 'G'
+    ptr_write_u8(ptr_add(buf, 1), 71 as U8)   # 'G'
+    ptr_write_u8(ptr_add(buf, 2), 85 as U8)   # 'U'
+    ptr_write_u8(ptr_add(buf, 3), 70 as U8)   # 'F'
+    at = 4
+    at = ggw_u32(buf, at, 3)
+    at = ggw_u64(buf, at, gw.nt as I64)
+    at = ggw_u64(buf, at, gw.nkv as I64)
+    # 元数据
+    i = 0
+    loop:
+        when i >= gw.nkv:
+            break
+        let kv: GgufWkv = *(ptr_add(gw.kvs, i * GGUF_WKV_SIZE) as *GgufWkv)
+        at = ggw_str(buf, at, kv.key)
+        at = ggw_u32(buf, at, kv.typ)
+        when kv.typ == GG_T_U32 || kv.typ == GG_T_F32:
+            at = ggw_u32(buf, at, kv.val as I32)
+        when kv.typ == GG_T_STR:
+            at = ggw_str(buf, at, kv.sval)
+        when kv.typ == GG_T_ARRAY:
+            when kv.arr != 0 as Ptr:
+                at = ggw_u32(buf, at, GG_T_STR)
+                at = ggw_u64(buf, at, kv.count as I64)
+                let j: I32 = 0
+                loop:
+                    when j >= kv.count:
+                        break
+                    at = ggw_str(buf, at, ptr_read_ptr(ptr_add(kv.arr, j * 8)))
+                    j = j + 1
+            else:
+                at = ggw_u32(buf, at, GG_T_I32)
+                at = ggw_u64(buf, at, kv.count as I64)
+                let j2: I32 = 0
+                loop:
+                    when j2 >= kv.count:
+                        break
+                    at = ggw_u32(buf, at, ptr_read_i32(ptr_add(kv.sval, j2 * 4)))
+                    j2 = j2 + 1
+        i = i + 1
+    # 张量信息（offset 相对数据段）
+    let roff: I64 = 0
+    i = 0
+    loop:
+        when i >= gw.nt:
+            break
+        let t2: GgufWt = *(ptr_add(gw.tens, i * GGUF_WT_SIZE) as *GgufWt)
+        roff = ggw_align_up(roff, al)
+        at = ggw_str(buf, at, t2.name)
+        at = ggw_u32(buf, at, t2.ndims)
+        let di: I32 = 0
+        loop:
+            when di >= t2.ndims:
+                break
+            let dv: I64 = 0 as I64
+            when di == 0:
+                dv = t2.d0
+            when di == 1:
+                dv = t2.d1
+            when di == 2:
+                dv = t2.d2
+            when di == 3:
+                dv = t2.d3
+            at = ggw_u64(buf, at, dv)
+            di = di + 1
+        at = ggw_u32(buf, at, t2.typ)
+        at = ggw_u64(buf, at, roff)
+        roff = roff + t2.nbytes as I64
+        i = i + 1
+    # 数据段
+    let pos: I64 = dstart
+    i = 0
+    loop:
+        when i >= gw.nt:
+            break
+        let t3: GgufWt = *(ptr_add(gw.tens, i * GGUF_WT_SIZE) as *GgufWt)
+        pos = ggw_align_up(pos, al)
+        ptr_memcpy(ptr_add(buf, pos as I32), t3.data, t3.nbytes as U64)
+        pos = pos + t3.nbytes as I64
+        i = i + 1
+    # 落盘
+    let h: Ptr = hub_file_open(path, 1 as U8)
+    when h == 0 as Ptr:
+        ptr_free(buf)
+        return -1
+    let wr: I32 = hub_file_write_ex(h, buf, total as I32)
+    hub_file_close(h)
+    ptr_free(buf)
+    when wr != total as I32:
+        return -1
+    return 0
+
+# 把 src 上下文里可表达的部分原样导出成一个新 GGUF：
+#   全部标量/字符串元数据、tokenizer 词表/merges/token_type、全部张量（原始字节）。
+#   读侧本来就不保留的大数组会丢。成功 0，失败 -1。
+# rti >= 0 时第 rti 个张量改用调用方给的 rdata/rnbytes（类型必须与原张量一致）。
+fn gguf_export(src: Ptr, path: Ptr) -> I32:
+    return gguf_export_replace(src, path, -1, 0 as Ptr, 0)
+
+fn gguf_export_replace(src: Ptr, path: Ptr, rti: I32, rdata: Ptr, rnbytes: I32) -> I32:
+    when src == 0 || path == 0 as Ptr:
+        return -1
+    when rti >= 0 && (rdata == 0 as Ptr || rnbytes <= 0):
+        return -1
+    let w: Ptr = gguf_writer_new()
+    when w == 0:
+        return -1
+    gguf_writer_align(w, gguf_align(src))
+    let v: GgufCtx = *(src as *GgufCtx)
+    let i: I32 = 0
+    loop:
+        when i >= v.key_count:
+            break
+        let key: Ptr = ptr_read_ptr(ptr_add(v.keys, i * 8))
+        let ty: I32 = ptr_read_i32(ptr_add(v.vtypes, i * 4))
+        when ty == GG_T_U32:
+            gguf_writer_u32(w, key, ptr_read_i64(ptr_add(v.vals, i * 8)) as I32)
+        when ty == GG_T_F32:
+            gguf_writer_f32(w, key, gg_bits_f32(ptr_read_i64(ptr_add(v.vals, i * 8)) as I32))
+        when ty == GG_T_STR:
+            let sv: Ptr = ptr_read_ptr(ptr_add(v.strvals, i * 8))
+            when sv != 0 as Ptr:
+                gguf_writer_str(w, key, sv)
+        i = i + 1
+    when v.vocab_count > 0:
+        gguf_writer_str_array(w, "tokenizer.ggml.tokens" as Ptr, v.vocab, v.vocab_count)
+    when v.merges_count > 0:
+        gguf_writer_str_array(w, "tokenizer.ggml.merges" as Ptr, v.merges, v.merges_count)
+    when v.token_types != 0 as Ptr:
+        gguf_writer_i32_array(w, "tokenizer.ggml.token_type" as Ptr, v.token_types, v.token_type_count)
+    i = 0
+    loop:
+        when i >= v.tensor_count:
+            break
+        let nd: I32 = gguf_tensor_ndims(src, i)
+        let dims: Ptr = ptr_calloc(4 as U64, 4 as U64)
+        when dims == 0:
+            gguf_writer_free(w)
+            return -1
+        let di: I32 = 0
+        loop:
+            when di >= nd:
+                break
+            *(ptr_add(dims, di * 4) as *I32) = gguf_tensor_dim(src, i, di) as I32
+            di = di + 1
+        let dptr: Ptr = gguf_tensor_data(src, i)
+        let nb: I32 = gguf_tensor_nbytes(src, i) as I32
+        when i == rti:
+            dptr = rdata
+            nb = rnbytes
+        when gguf_writer_tensor(w, gguf_tensor_name(src, i), dims, nd, gguf_tensor_type(src, i), dptr, nb) != 0:
+            # 写不了的张量不许被静默丢掉：整次导出失败。
+            ptr_free(dims)
+            gguf_writer_free(w)
+            return -1
+        ptr_free(dims)
+        i = i + 1
+    let rc: I32 = gguf_writer_write(w, path)
+    gguf_writer_free(w)
+    return rc
+
+# 连续 ne 个元素的反量化（口径只有这一处：tensor_f32 与 row_f32 都调它）。
+fn gg_deq_f32(d: Ptr, ne: I32, ty: I32, out: Ptr) -> I32:
+    when ty == GGML_F32:
+        ptr_memcpy(out, d, (ne * 4) as U64)
+        return ne
+    when ty == GGML_F16:
+        let k: I32 = 0
+        loop:
+            when k >= ne:
+                break
+            let lo: I32 = ptr_read_u8(ptr_add(d, k * 2)) as I32
+            let hi: I32 = ptr_read_u8(ptr_add(d, k * 2 + 1)) as I32
+            *(ptr_add(out, k * 4) as *F32) = gg_f16_to_f32(lo | (hi << 8))
+            k = k + 1
+        return ne
+    when ty == GGML_Q8_0:
+        when ne % 32 != 0:
+            return -1
+        let nblk: I32 = ne / 32
+        let b: I32 = 0
+        loop:
+            when b >= nblk:
+                break
+            let base: Ptr = ptr_add(d, b * 34)
+            let lo2: I32 = ptr_read_u8(base) as I32
+            let hi2: I32 = ptr_read_u8(ptr_add(base, 1)) as I32
+            let scale: F32 = gg_f16_to_f32(lo2 | (hi2 << 8))
+            let j: I32 = 0
+            loop:
+                when j >= 32:
+                    break
+                let q: I32 = gg_signed8(ptr_read_u8(ptr_add(base, 2 + j)))
+                *(ptr_add(out, b * 128 + j * 4) as *F32) = scale * (q as F32)
+                j = j + 1
+            b = b + 1
+        return ne
+    when ty == GGML_Q4_0:
+        when ne % 32 != 0:
+            return -1
+        let nblk2: I32 = ne / 32
+        let b2: I32 = 0
+        loop:
+            when b2 >= nblk2:
+                break
+            let base2: Ptr = ptr_add(d, b2 * 18)
+            let lo3: I32 = ptr_read_u8(base2) as I32
+            let hi3: I32 = ptr_read_u8(ptr_add(base2, 1)) as I32
+            let scale2: F32 = gg_f16_to_f32(lo3 | (hi3 << 8))
+            let j2: I32 = 0
+            loop:
+                when j2 >= 16:
+                    break
+                let qb: I32 = ptr_read_u8(ptr_add(base2, 2 + j2)) as I32
+                *(ptr_add(out, (b2 * 32 + j2) * 4) as *F32) = scale2 * (((qb & 15) - 8) as F32)
+                *(ptr_add(out, (b2 * 32 + j2 + 16) * 4) as *F32) = scale2 * (((qb >> 4) - 8) as F32)
+                j2 = j2 + 1
+            b2 = b2 + 1
+        return ne
+    when ty == GGML_Q4_1:
+        when ne % 32 != 0:
+            return -1
+        let nb41: I32 = ne / 32
+        let b41: I32 = 0
+        loop:
+            when b41 >= nb41:
+                break
+            let base41: Ptr = ptr_add(d, b41 * 20)
+            let sc41: F32 = gg_f16_at(base41)
+            let mn41: F32 = gg_f16_at(ptr_add(base41, 2))
+            let j41: I32 = 0
+            loop:
+                when j41 >= 16:
+                    break
+                let qb41: I32 = ptr_read_u8(ptr_add(base41, 4 + j41)) as I32
+                *(ptr_add(out, (b41 * 32 + j41) * 4) as *F32) = sc41 * ((qb41 & 15) as F32) + mn41
+                *(ptr_add(out, (b41 * 32 + j41 + 16) * 4) as *F32) = sc41 * ((qb41 >> 4) as F32) + mn41
+                j41 = j41 + 1
+            b41 = b41 + 1
+        return ne
+    when ty == GGML_Q5_0 || ty == GGML_Q5_1:
+        let q51: Bool = ty == GGML_Q5_1
+        when ne % 32 != 0:
+            return -1
+        let ts50: I32 = 22
+        when q51:
+            ts50 = 24
+        let nb50: I32 = ne / 32
+        let b50: I32 = 0
+        loop:
+            when b50 >= nb50:
+                break
+            let base50: Ptr = ptr_add(d, b50 * ts50)
+            let sc50: F32 = gg_f16_at(base50)
+            let mn50: F32 = 0.0 as F32
+            let qhpos: I32 = 2
+            when q51:
+                mn50 = gg_f16_at(ptr_add(base50, 2))
+                qhpos = 4
+            let qh50: U32 = ptr_read_u32(ptr_add(base50, qhpos))
+            let qspos: I32 = qhpos + 4
+            let j50: I32 = 0
+            loop:
+                when j50 >= 16:
+                    break
+                let qb50: I32 = ptr_read_u8(ptr_add(base50, qspos + j50)) as I32
+                let h0: I32 = ((qh50 >> (j50 as U32)) & 1 as U32) as I32
+                let h1: I32 = ((qh50 >> ((j50 + 16) as U32)) & 1 as U32) as I32
+                let v0: I32 = (qb50 & 15) | (h0 << 4)
+                let v1: I32 = (qb50 >> 4) | (h1 << 4)
+                when q51 == false:
+                    v0 = v0 - 16
+                    v1 = v1 - 16
+                *(ptr_add(out, (b50 * 32 + j50) * 4) as *F32) = sc50 * (v0 as F32) + mn50
+                *(ptr_add(out, (b50 * 32 + j50 + 16) * 4) as *F32) = sc50 * (v1 as F32) + mn50
+                j50 = j50 + 1
+            b50 = b50 + 1
+        return ne
+    when ty == GGML_Q2_K:
+        when ne % 256 != 0:
+            return -1
+        let nb2k: I32 = ne / 256
+        let bi2: I32 = 0
+        loop:
+            when bi2 >= nb2k:
+                break
+            let base2: Ptr = ptr_add(d, bi2 * 84)
+            let d2: F32 = gg_f16_at(ptr_add(base2, 80))
+            let dm2: F32 = gg_f16_at(ptr_add(base2, 82))
+            let G2: I32 = 0
+            loop:
+                when G2 >= 16:
+                    break
+                let sc2: I32 = ptr_read_u8(ptr_add(base2, G2)) as I32
+                let dl2: F32 = d2 * ((sc2 & 15) as F32)
+                let ml2: F32 = dm2 * ((sc2 >> 4) as F32)
+                let c2: I32 = G2 / 8
+                let s2: I32 = (G2 % 8) / 2
+                let jh2: I32 = G2 % 2
+                let e2: I32 = 0
+                loop:
+                    when e2 >= 16:
+                        break
+                    let j2: I32 = jh2 * 16 + e2
+                    let qv2: I32 = ((ptr_read_u8(ptr_add(base2, 16 + c2 * 32 + j2)) as I32) >> (2 * s2)) & 3
+                    *(ptr_add(out, bi2 * 1024 + G2 * 64 + e2 * 4) as *F32) = dl2 * (qv2 as F32) - ml2
+                    e2 = e2 + 1
+                G2 = G2 + 1
+            bi2 = bi2 + 1
+        return ne
+    when ty == GGML_Q3_K:
+        when ne % 256 != 0:
+            return -1
+        let nb3k: I32 = ne / 256
+        let bi3: I32 = 0
+        loop:
+            when bi3 >= nb3k:
+                break
+            let base3: Ptr = ptr_add(d, bi3 * 110)
+            let hm3: Ptr = base3
+            let qs3: Ptr = ptr_add(base3, 32)
+            let sc3: Ptr = ptr_add(base3, 96)
+            let d3: F32 = gg_f16_at(ptr_add(base3, 108))
+            let G3: I32 = 0
+            loop:
+                when G3 >= 16:
+                    break
+                let ls3: I32 = ((ptr_read_u8(ptr_add(sc3, G3 % 8)) as I32) >> (4 * (G3 / 8))) & 15
+                let hs3: I32 = ((ptr_read_u8(ptr_add(sc3, 8 + G3 % 4)) as I32) >> (2 * (G3 / 4))) & 3
+                let dl3: F32 = d3 * (((ls3 | (hs3 << 4)) - 32) as F32)
+                let c3: I32 = G3 / 8
+                let ss3: I32 = (G3 % 8) / 2
+                let jh3: I32 = G3 % 2
+                let e3: I32 = 0
+                loop:
+                    when e3 >= 16:
+                        break
+                    let j3: I32 = jh3 * 16 + e3
+                    let ql3: I32 = ((ptr_read_u8(ptr_add(qs3, c3 * 32 + j3)) as I32) >> (2 * ss3)) & 3
+                    let qh3: I32 = (((ptr_read_u8(ptr_add(hm3, j3)) as I32) >> (G3 / 2)) & 1) ^ 1
+                    *(ptr_add(out, bi3 * 1024 + G3 * 64 + e3 * 4) as *F32) = dl3 * ((ql3 - (qh3 << 2)) as F32)
+                    e3 = e3 + 1
+                G3 = G3 + 1
+            bi3 = bi3 + 1
+        return ne
+    when ty == GGML_Q4_K:
+        when ne % 256 != 0:
+            return -1
+        let nbk: I32 = ne / 256
+        let bi: I32 = 0
+        loop:
+            when bi >= nbk:
+                break
+            let base: Ptr = ptr_add(d, bi * 144)
+            let dsc: F32 = gg_f16_at(base)
+            let dmin: F32 = gg_f16_at(ptr_add(base, 2))
+            let scales: Ptr = ptr_add(base, 4)
+            let qs: Ptr = ptr_add(base, 16)
+            let s: I32 = 0
+            loop:
+                when s >= 8:
+                    break
+                let sm: I32 = gg_scale_min_k4(scales, s)
+                let d1: F32 = dsc * ((sm & 255) as F32)
+                let m1: F32 = dmin * (((sm >> 8) & 255) as F32)
+                let j: I32 = 0
+                loop:
+                    when j >= 32:
+                        break
+                    let qb: I32 = ptr_read_u8(ptr_add(qs, (s / 2) * 32 + j)) as I32
+                    let q: I32 = (qb >> (4 * (s % 2))) & 15
+                    *(ptr_add(out, bi * 1024 + s * 128 + j * 4) as *F32) = d1 * (q as F32) - m1
+                    j = j + 1
+                s = s + 1
+            bi = bi + 1
+        return ne
+    when ty == GGML_Q5_K:
+        when ne % 256 != 0:
+            return -1
+        let nbk5: I32 = ne / 256
+        let bi5: I32 = 0
+        loop:
+            when bi5 >= nbk5:
+                break
+            let base5: Ptr = ptr_add(d, bi5 * 176)
+            let dsc5: F32 = gg_f16_at(base5)
+            let dmin5: F32 = gg_f16_at(ptr_add(base5, 2))
+            let scales5: Ptr = ptr_add(base5, 4)
+            let qh5: Ptr = ptr_add(base5, 16)
+            let qs5: Ptr = ptr_add(base5, 48)
+            let s5: I32 = 0
+            loop:
+                when s5 >= 8:
+                    break
+                let sm5: I32 = gg_scale_min_k4(scales5, s5)
+                let d15: F32 = dsc5 * ((sm5 & 255) as F32)
+                let m15: F32 = dmin5 * (((sm5 >> 8) & 255) as F32)
+                let j5: I32 = 0
+                loop:
+                    when j5 >= 32:
+                        break
+                    let ql5: I32 = ((ptr_read_u8(ptr_add(qs5, (s5 / 2) * 32 + j5)) as I32) >> (4 * (s5 % 2))) & 15
+                    let hb5: I32 = ((ptr_read_u8(ptr_add(qh5, j5)) as I32) >> s5) & 1
+                    let q5: I32 = ql5 | (hb5 << 4)
+                    *(ptr_add(out, bi5 * 1024 + s5 * 128 + j5 * 4) as *F32) = d15 * (q5 as F32) - m15
+                    j5 = j5 + 1
+                s5 = s5 + 1
+            bi5 = bi5 + 1
+        return ne
+    when ty == GGML_Q6_K:
+        when ne % 256 != 0:
+            return -1
+        let nbk6: I32 = ne / 256
+        let bi6: I32 = 0
+        loop:
+            when bi6 >= nbk6:
+                break
+            let base6: Ptr = ptr_add(d, bi6 * 210)
+            let ql6: Ptr = base6
+            let qh6: Ptr = ptr_add(base6, 128)
+            let sc6: Ptr = ptr_add(base6, 192)
+            let dsc6: F32 = gg_f16_at(ptr_add(base6, 208))
+            let s6: I32 = 0
+            loop:
+                when s6 >= 8:
+                    break
+                let j6: I32 = 0
+                loop:
+                    when j6 >= 32:
+                        break
+                    let nib: I32 = ((ptr_read_u8(ptr_add(ql6, (s6 / 4) * 64 + ((s6 % 4) % 2) * 32 + j6)) as I32) >> (4 * ((s6 % 4) / 2))) & 15
+                    let hb6: I32 = ((ptr_read_u8(ptr_add(qh6, (s6 / 4) * 32 + j6)) as I32) >> (2 * (s6 % 4))) & 3
+                    let q6: I32 = (nib | (hb6 << 4)) - 32
+                    let scl: I32 = gg_signed8(ptr_read_u8(ptr_add(sc6, s6 * 2 + j6 / 16)))
+                    *(ptr_add(out, bi6 * 1024 + s6 * 128 + j6 * 4) as *F32) = dsc6 * (scl as F32) * (q6 as F32)
+                    j6 = j6 + 1
+                s6 = s6 + 1
+            bi6 = bi6 + 1
+        return ne
+    return -1
+
+# 只反量化第 row 行（ne1 方向），不物化整张张量：词嵌入与 lm_head 都靠它。
+# 第 row 行在张量数据里的字节偏移；类型不认识/行越界/行内不对齐块大小回 -1。
+fn gg_row_offset(t: GgufTensor, row: I32, cols: I32) -> I32:
+    let nrows: I64 = 1
+    when t.ndims > 2:
+        return -1   # 只对 1D/2D 有意义：更高阶的「行」不连续，不许按行索引
+    when t.ndims > 1:
+        nrows = t.d1
+    when cols <= 0 || row < 0 || row as I64 >= nrows:
+        return -1
+    when t.type == GGML_F32:
+        return row * cols * 4
+    when t.type == GGML_F16:
+        return row * cols * 2
+    when t.type == GGML_Q8_0:
+        when cols % 32 != 0:
+            return -1
+        return row * (cols / 32) * 34
+    when t.type == GGML_Q4_0:
+        when cols % 32 != 0:
+            return -1
+        return row * (cols / 32) * 18
+    when t.type == GGML_Q4_1:
+        when cols % 32 != 0:
+            return -1
+        return row * (cols / 32) * 20
+    when t.type == GGML_Q5_0:
+        when cols % 32 != 0:
+            return -1
+        return row * (cols / 32) * 22
+    when t.type == GGML_Q5_1:
+        when cols % 32 != 0:
+            return -1
+        return row * (cols / 32) * 24
+    when t.type == GGML_Q2_K:
+        when cols % 256 != 0:
+            return -1
+        return row * (cols / 256) * 84
+    when t.type == GGML_Q3_K:
+        when cols % 256 != 0:
+            return -1
+        return row * (cols / 256) * 110
+    when t.type == GGML_Q4_K:
+        when cols % 256 != 0:
+            return -1
+        return row * (cols / 256) * 144
+    when t.type == GGML_Q5_K:
+        when cols % 256 != 0:
+            return -1
+        return row * (cols / 256) * 176
+    when t.type == GGML_Q6_K:
+        when cols % 256 != 0:
+            return -1
+        return row * (cols / 256) * 210
+    return -1
+
+fn gguf_tensor_row_f32(c: Ptr, i: I32, row: I32, out: Ptr, cap: I32) -> I32:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0 || out == 0:
+        return -1
+    let t: GgufTensor = *(p as *GgufTensor)
+    let cols: I32 = t.d0 as I32
+    when cols > cap:
+        return -1
+    let roff: I32 = gg_row_offset(t, row, cols)
+    when roff < 0:
+        return -1
+    let d: Ptr = gguf_tensor_data(c, i)
+    when d == 0:
+        return -1
+    return gg_deq_f32(ptr_add(d, roff), cols, t.type, out)
+
+# 一行与 x 的点积：反量化与乘加在同一次循环里，不落中间 F32 行（省一次写读）。
+# 成功回元素数（点积写进 out），失败 -1。
+fn gguf_tensor_row_dot(c: Ptr, i: I32, row: I32, x: Ptr, cap: I32, out: Ptr) -> I32:
+    let p: Ptr = gguf_tensor_ptr(c, i)
+    when p == 0 || x == 0 || out == 0:
+        return -1
+    let t: GgufTensor = *(p as *GgufTensor)
+    let cols: I32 = t.d0 as I32
+    let nrows: I64 = 1
+    when t.ndims > 1:
+        nrows = t.d1
+    when cols <= 0 || cols > cap || row < 0 || row as I64 >= nrows:
+        return -1
+    let d: Ptr = gguf_tensor_data(c, i)
+    when d == 0:
+        return -1
+    let acc: F32 = 0.0 as F32
+    when t.type == GGML_F32:
+        let base: Ptr = ptr_add(d, row * cols * 4)
+        let k: I32 = 0
+        loop:
+            when k >= cols:
+                break
+            acc = acc + (*(ptr_add(base, k * 4) as *F32)) * (*(ptr_add(x, k * 4) as *F32))
+            k = k + 1
+    when t.type == GGML_F16:
+        let base2: Ptr = ptr_add(d, row * cols * 2)
+        let k2: I32 = 0
+        loop:
+            when k2 >= cols:
+                break
+            let lo: I32 = ptr_read_u8(ptr_add(base2, k2 * 2)) as I32
+            let hi: I32 = ptr_read_u8(ptr_add(base2, k2 * 2 + 1)) as I32
+            acc = acc + gg_f16_to_f32(lo | (hi << 8)) * (*(ptr_add(x, k2 * 4) as *F32))
+            k2 = k2 + 1
+    when t.type == GGML_Q8_0:
+        when cols % 32 != 0:
+            return -1
+        let nb: I32 = cols / 32
+        let base3: Ptr = ptr_add(d, row * nb * 34)
+        let b: I32 = 0
+        loop:
+            when b >= nb:
+                break
+            let bp: Ptr = ptr_add(base3, b * 34)
+            let lo2: I32 = ptr_read_u8(bp) as I32
+            let hi2: I32 = ptr_read_u8(ptr_add(bp, 1)) as I32
+            let scale: F32 = gg_f16_to_f32(lo2 | (hi2 << 8))
+            let j: I32 = 0
+            loop:
+                when j >= 32:
+                    break
+                let q: I32 = gg_signed8(ptr_read_u8(ptr_add(bp, 2 + j)))
+                acc = acc + scale * (q as F32) * (*(ptr_add(x, b * 128 + j * 4) as *F32))
+                j = j + 1
+            b = b + 1
+    when t.type == GGML_Q4_0:
+        when cols % 32 != 0:
+            return -1
+        let nb2: I32 = cols / 32
+        let base4: Ptr = ptr_add(d, row * nb2 * 18)
+        let b2: I32 = 0
+        loop:
+            when b2 >= nb2:
+                break
+            let bp2: Ptr = ptr_add(base4, b2 * 18)
+            let lo3: I32 = ptr_read_u8(bp2) as I32
+            let hi3: I32 = ptr_read_u8(ptr_add(bp2, 1)) as I32
+            let scale2: F32 = gg_f16_to_f32(lo3 | (hi3 << 8))
+            let j2: I32 = 0
+            loop:
+                when j2 >= 16:
+                    break
+                let qb: I32 = ptr_read_u8(ptr_add(bp2, 2 + j2)) as I32
+                acc = acc + scale2 * (((qb & 15) - 8) as F32) * (*(ptr_add(x, b2 * 128 + j2 * 4) as *F32))
+                acc = acc + scale2 * (((qb >> 4) - 8) as F32) * (*(ptr_add(x, b2 * 128 + (j2 + 16) * 4) as *F32))
+                j2 = j2 + 1
+            b2 = b2 + 1
+    when t.type == GGML_Q4_K:
+        when cols % 256 != 0:
+            return -1
+        let nbk: I32 = cols / 256
+        let bi: I32 = 0
+        loop:
+            when bi >= nbk:
+                break
+            let bp: Ptr = ptr_add(d, (row * nbk + bi) * 144)
+            let dsc: F32 = gg_f16_at(bp)
+            let dmin: F32 = gg_f16_at(ptr_add(bp, 2))
+            let scales: Ptr = ptr_add(bp, 4)
+            let qs: Ptr = ptr_add(bp, 16)
+            let s: I32 = 0
+            loop:
+                when s >= 8:
+                    break
+                let sm: I32 = gg_scale_min_k4(scales, s)
+                let d1: F32 = dsc * ((sm & 255) as F32)
+                let m1: F32 = dmin * (((sm >> 8) & 255) as F32)
+                let j: I32 = 0
+                loop:
+                    when j >= 32:
+                        break
+                    let qb: I32 = ptr_read_u8(ptr_add(qs, (s / 2) * 32 + j)) as I32
+                    let qv: I32 = (qb >> (4 * (s % 2))) & 15
+                    acc = acc + (d1 * (qv as F32) - m1) * (*(ptr_add(x, (bi * 256 + s * 32 + j) * 4) as *F32))
+                    j = j + 1
+                s = s + 1
+            bi = bi + 1
+    when t.type == GGML_Q5_K:
+        when cols % 256 != 0:
+            return -1
+        let nbk5: I32 = cols / 256
+        let bi5: I32 = 0
+        loop:
+            when bi5 >= nbk5:
+                break
+            let bp5: Ptr = ptr_add(d, (row * nbk5 + bi5) * 176)
+            let dsc5: F32 = gg_f16_at(bp5)
+            let dmin5: F32 = gg_f16_at(ptr_add(bp5, 2))
+            let scales5: Ptr = ptr_add(bp5, 4)
+            let qh5: Ptr = ptr_add(bp5, 16)
+            let qs5: Ptr = ptr_add(bp5, 48)
+            let s5: I32 = 0
+            loop:
+                when s5 >= 8:
+                    break
+                let sm5: I32 = gg_scale_min_k4(scales5, s5)
+                let d15: F32 = dsc5 * ((sm5 & 255) as F32)
+                let m15: F32 = dmin5 * (((sm5 >> 8) & 255) as F32)
+                let j5: I32 = 0
+                loop:
+                    when j5 >= 32:
+                        break
+                    let ql5: I32 = ((ptr_read_u8(ptr_add(qs5, (s5 / 2) * 32 + j5)) as I32) >> (4 * (s5 % 2))) & 15
+                    let hb5: I32 = ((ptr_read_u8(ptr_add(qh5, j5)) as I32) >> s5) & 1
+                    let qv5: I32 = ql5 | (hb5 << 4)
+                    acc = acc + (d15 * (qv5 as F32) - m15) * (*(ptr_add(x, (bi5 * 256 + s5 * 32 + j5) * 4) as *F32))
+                    j5 = j5 + 1
+                s5 = s5 + 1
+            bi5 = bi5 + 1
+    when t.type == GGML_Q6_K:
+        when cols % 256 != 0:
+            return -1
+        let nbk6: I32 = cols / 256
+        let bi6: I32 = 0
+        loop:
+            when bi6 >= nbk6:
+                break
+            let bp6: Ptr = ptr_add(d, (row * nbk6 + bi6) * 210)
+            let ql6: Ptr = bp6
+            let qh6: Ptr = ptr_add(bp6, 128)
+            let sc6: Ptr = ptr_add(bp6, 192)
+            let dsc6: F32 = gg_f16_at(ptr_add(bp6, 208))
+            let s6: I32 = 0
+            loop:
+                when s6 >= 8:
+                    break
+                let j6: I32 = 0
+                loop:
+                    when j6 >= 32:
+                        break
+                    let nib: I32 = ((ptr_read_u8(ptr_add(ql6, (s6 / 4) * 64 + ((s6 % 4) % 2) * 32 + j6)) as I32) >> (4 * ((s6 % 4) / 2))) & 15
+                    let hb6: I32 = ((ptr_read_u8(ptr_add(qh6, (s6 / 4) * 32 + j6)) as I32) >> (2 * (s6 % 4))) & 3
+                    let q6: I32 = (nib | (hb6 << 4)) - 32
+                    let scl: I32 = gg_signed8(ptr_read_u8(ptr_add(sc6, s6 * 2 + j6 / 16)))
+                    acc = acc + dsc6 * (scl as F32) * (q6 as F32) * (*(ptr_add(x, (bi6 * 256 + s6 * 32 + j6) * 4) as *F32))
+                    j6 = j6 + 1
+                s6 = s6 + 1
+            bi6 = bi6 + 1
+    # 其余类型（K-quant 与传统量化）：先反量化这一行再点积
+    when t.type != GGML_F32 && t.type != GGML_F16 && t.type != GGML_Q8_0 && t.type != GGML_Q4_0 && t.type != GGML_Q4_K && t.type != GGML_Q5_K && t.type != GGML_Q6_K:
+        let roff: I32 = gg_row_offset(t, row, cols)
+        when roff < 0:
+            return -1
+        let tmp: Ptr = ptr_calloc(cols as U64, 4 as U64)
+        when tmp == 0:
+            return -1
+        let got: I32 = gg_deq_f32(ptr_add(d, roff), cols, t.type, tmp)
+        when got != cols:
+            ptr_free(tmp)
+            return -1
+        let k4: I32 = 0
+        loop:
+            when k4 >= cols:
+                break
+            acc = acc + (*(ptr_add(tmp, k4 * 4) as *F32)) * (*(ptr_add(x, k4 * 4) as *F32))
+            k4 = k4 + 1
+        ptr_free(tmp)
+    *(out as *F32) = acc
+    return cols

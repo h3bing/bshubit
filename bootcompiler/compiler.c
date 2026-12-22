@@ -6290,7 +6290,14 @@ static char* create_temp(const char *pre, const char *suf) {
     if (len == 0) snprintf(tmpdir, sizeof(tmpdir), ".");
     return create_temp_at(tmpdir, pre, suf);
 #else
-    return create_temp_at(TMP_DIR, pre, suf);
+    /* ★TMPDIR/TEMP 可以被设成一个**根本不存在**的目录（tests/compiler_robustness.sh
+       第 8 条就是这么钉的，见 §320 / D-20）。此时不能一路失败到「--run 用不了」：
+       -o 模式早已把临时件落在输出目录旁边，--run 也该有兜底。
+       顺序：调用方指定的 TMP_DIR → /tmp → 当前目录（必然可写，否则源码都读不到）。 */
+    char *t = create_temp_at(TMP_DIR, pre, suf);
+    if (!t) t = create_temp_at("/tmp", pre, suf);
+    if (!t) t = create_temp_at(".", pre, suf);
+    return t;
 #endif
 }
 

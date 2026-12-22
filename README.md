@@ -113,7 +113,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 |---|---|---|---|
 | **文档解析** | 文本 / 结构化 / 二进制文档均已覆盖（55 支格式注册在 `L5-pipe/doc_pipe.bs:G_DOC_OPS`，统一 `HubIrModel`） | XML、PLIST、JSON、JSONC、JSON5、IPYNB、YAML、TOML、CSV、Markdown、LaTeX、reST、Mermaid、SVG、DXF、HTML、INI、TXT、TSV、NDJSON、Env、Properties、CommonMark、GFM、MDX、DOCX、XLSX、PPTX、PDF、XHTML、MHTML、EML、ODT/ODS/ODP/ODG、RTF、EPUB、man/roff、RSS/Atom、iCalendar/vCard、SRT/VTT、AsciiDoc、Org… | PDF/DOCX 已按结构解析：标题/列表/表格/图像/链接/页眉页脚/脚注/元数据/分页；2D 矢量图形落 `DOC_BLOCK_FIGURE`（规范矢量子树 → SVG 光栅）；PDF 字体走 ToUnicode。行内样式已建模（markdown/html/latex/rst/docx/pptx/odt/odp/pdf 可读写；渲染侧粗/斜/下划线/删除线，其余格式聚合纯文本） |
 | **网络通讯** | 最厚的一块 | HTTP/1.1、HTTP/2、TLS、WebSocket、SSE、MQTT、Redis、SMTP/IMAP/POP3、FTP、DNS、SSH | SSH 密钥族已闭环（X25519 落地，`_unimplemented/` 已清空，2026-11-19）；服务端 TLS 仍缺 |
-| **机器学习** | 骨架已成 | 张量、张量算子、稀疏张量、模型、运行时、训练 | 面向真实任务的端到端训练 / 推理仍待补 |
+| **机器学习** | 推理闭环 + 训练引擎 | 张量/稀疏/算子（含卷积与池化）、GGUF 读写（全常见量化）、字节级 BPE、Qwen2 前向/prefill/会话/生成/评测/ChatML、数据管道、反向模式 autograd（多头注意力/RoPE/批 mask）、LoRA 与合并导出 | 无 GPU 与服务化；真实规模训练仍待补 |
 
 三者之上还覆盖了图像（PNG / JPEG / GIF / BMP / TIFF…）、音视频、3D 网格（OBJ / STL / GLB / glTF / PLY，含场景图、相机与线框/光栅渲染）、压缩、可执行容器（ELF / PE / Mach-O）等格式——它们同样服务于「智能体要看懂、要产出各类材料」。
 
@@ -159,6 +159,41 @@ powershell -File tests\run.ps1 -TempRedirect
 - **反向注入**：`tests/tools/inject_*.py` 42 支 + `tests/mutate_*.py` 16 支脚本主动改坏实现，验证门禁**真能变红**（改不红 = 门没在管事）。
 - **外部裁判**：图像 / 字幕 / 压缩等域另用 `Pillow` / `pysrt` / 系统 `gzip` 等外部实现逐字节对表，防止「自己验自己」。
 
+### 大模型代码生成评测（2026-12-21 试点）
+
+本仓的主张是「BS 面向大模型设计」。协议、假设与全部读数见 [`docs/llm_eval_protocol.md`](docs/llm_eval_protocol.md)，这里只放结论与优劣对比。
+
+**设置**：LongCat-2.6-Flash-Preview 直连；两批共 21 个自包含任务（算数、循环、字符串/指针、view、文件 IO、带优先级表达式解析）；「修复」= 把编译器诊断原文回给模型重试（≤2 轮，另有加码档注明）；区间为 Wilson 95%。
+
+| 臂（第 1 批 11 题） | n | 通过率 |
+|---|---|---|
+| BS 完整手册 + 修复 | 55 | **96%（88–99）** |
+| BS 最小提示 + 修复 | 55 | **82%（70–90）** |
+| Python + 修复 | 55 | **100%（93–100）** |
+| BS 完整手册，**单发** | 33 | **64%（47–78）** |
+
+| 臂（第 2 批 10 题） | n | 通过率 |
+|---|---|---|
+| BS 完整手册 + 修复 | 30 | **90%（74–97）** |
+| Python + 修复 | 30 | **100%（89–100）** |
+| BS 完整手册，单发 | 30 | **77%（59–88）** |
+
+**优势（有读数支持）**
+1. **修复闭环是最大单项收益**：单发 64% → 96%、77% → 90%，区间不重叠。
+2. **可执行诊断够用**：最难一题（表达式解析）加码到 5 轮修复后 **4/5**。
+3. **语法本身不是门槛**：另一个模型（Qwen3.8-Flash-Next）只给语法提示，纯算法题 3/3。
+4. **API 手册有明确边际收益**：82% → 96%。
+
+**劣势 / 风险（同样有读数）**
+1. **零样本仍低于 Python**（96 vs 100、90 vs 100）—— 符合「BS 是分布外」的预期，差距主要在修复轮数。
+2. **依赖修复轮**：轮数实测 0–5，成本方差大；单发读数显著更低。
+3. **API 可发现性是主要瓶颈**：同名不同型（如打印字节要显式转换）最常绊倒模型。
+4. **静默错误**（编译过、结果错）约 2%，比编译错更危险，已单列统计。
+5. **缩进敏感**：个别样本把代码拍平；同一提示复跑不复现（网关非确定）。
+6. **限制**：任务都是小型自包含程序，n 有限，同一任务内采样不独立；不能外推到大型工程。
+
+**结论**：证据支持「BS 语法对零样本模型友好、诊断闭环是主要价值来源、API 可检索性是关键变量」；**不支持**「零样本下 BS 优于 Python」。复杂任务的成败更多取决于 agent 的分解与修复预算。
+
 ---
 
 ## 八、当前状态与边界
@@ -167,7 +202,7 @@ powershell -File tests\run.ps1 -TempRedirect
 - **平台**：Linux x86-64 是主开发环境；Windows（MinGW-w64）构建链已闭合，2026-12-20 原生全量实测 `tests/run.ps1 -TempRedirect` **PASS=351 FAIL=1 SKIPPED=44（SCOPE=396，唯一红为缺 `lz4` 外部包）**，`mingw32-make` / `deps_preflight` / 门禁子集均已修通；macOS / Android 未验证。
 - **距最终交付的差距**：
   - 客户端 GUI：21 件控件、手风琴/选页/滚动/裁剪/光标形状/布局复用已落地；`GuiSurface` 之外的离屏面与 `present` 已裁决不做（`L6-app/gui/README.md` §十四 G11）；事件队列/帧循环未单独成模块（路由在 `gui_app_route` / `gui_interact.bs`，帧循环在 `gui_app_run()`，见 `L6-app/gui/README.md` §12.1）；中文 IME 的平台桥仍缺（UI 与事件链已就绪）。
-  - 智能体三线：文档解析已注册 **55 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-18 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习待接真实任务。
+  - 智能体三线：文档解析已注册 **55 支格式**（含 PDF / DOCX / XLSX / PPTX 文本子集，2026-12-18 实测 `G_DOC_OPS`）；SSH 加密族已闭环（X25519，2026-11-19）；机器学习已能在真实 GGUF 权重上推理（0.5B Qwen2 实测）并在图上训练/导出，真实规模任务仍待补。
 - **内部材料**：`bug.md`（3.7 MB / 38,219 行的缺陷账）、`DEBT.md`（36 条已知欠账）、`ARCH_REVIEW.md`（架构自审）、`plans/`（就绪计划与缺口表）是作者的过程记录，不是入门读物。
 
 ---
@@ -180,6 +215,7 @@ powershell -File tests\run.ps1 -TempRedirect
 | 完整体系总纲（六层、类型段位、裁决记录） | [`docs/总纲.md`](docs/总纲.md) |
 | 客户端形状权威 | `L6-app/gui/README.md` |
 | 智能体形状权威 | `L6-app/agent/README.md` |
+| SDF 几何内核（场景/模型/构造树/投影/网格/渲染/回退） | [`docs/hub_sdf.md`](docs/hub_sdf.md) |
 | 语言规范与惯用法 | `bootcompiler/lang_spec.md` |
 | 依赖与平台矩阵 | [`DEPENDENCIES.md`](DEPENDENCIES.md) |
 | 发布计划与验收标准 | [`plans/release_readiness.md`](plans/release_readiness.md) |

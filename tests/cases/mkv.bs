@@ -1,0 +1,617 @@
+# ================================================================
+# @title: Matroska / WebM 解复用门禁（EBML → HubVideo / HubSubtitle / HubAudio）
+# @layer: tests
+# @category: test
+# @description: `L4-domain/codec/video/mkv.bs` 的考卷。夹具由
+#   `tests/tools/make_mkv_fixtures.py` 用 **ffmpeg（外部写手）** 产出，金标 `.ref`
+#   （MREF）由该工具自带的**独立 EBML 解析器**从容器里取出、像素由 **Pillow** 解出
+#   —— 被测 BS 解码器不参与金标产地。
+#   分组：
+#     ① EBML 原语：vint 长度各档 + 非法、大端无符号/有符号整数、IEEE 浮点、
+#        定长字符串比较、**未知大小**（全 1 大小字段读成 -1）。
+#     ② 基档全解：MJPEG 视频 + PCM 音轨 + SRT 字幕。逐项对 MREF：画布/帧数/通道、
+#        逐帧延时、像素（容差 8，与 jpeg 门禁 TOL_BASE 同档）、音频样本
+#        （位型逐字节：s16/32768 在 f32 里是精确的）、字幕条数与每条 [start,end)+文本。
+#     ③ 等价压缩档：zlib 压缩帧 / bzip2 压缩字幕 / header stripping 三份**无损**
+#        变换，必须与 ② 对同一份 MREF 给出同一组读数（这就是压缩路径的判据）。
+#     ④ 单轨提取：`mkv_subtitle` / `mkv_audio` 在基档上与 ② 同值；
+#        VP8+Opus 与 H.264+AAC 两份常见编码：`mkv_decode` 明拒，`mkv_subtitle` 照取。
+#     ⑤ 拒档：坏魔数、截断、VP8 视频、纯音频、lzo1x、scope=2、块引用未登记的轨号
+#        ⇒ 三个入口各自的读数（decode 一律空；subtitle/audio 只在有对应轨时非空）。
+#     ⑥ 政策面：循环次数在 MKV 里没有字段 ⇒ 原样是 HUB_VIDEO_LOOP_UNDECLARED
+#        （不问不猜）。
+# @related: L4-domain/codec/video/mkv.bs, L2-structure/hub_ebml.bs,
+#   tests/tools/make_mkv_fixtures.py, L4-domain/media/hub_video.bs
+# @ai_keywords: Matroska, WebM, MKV, EBML, MJPEG, PCM, 字幕, 压缩, zlib, bzip2, 门禁
+# @usage: bash tests/run.sh mkv
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ebml.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/codec/video/mkv.bs"
+
+const TO_UNITS: I32 = 396
+# 与 jpeg 门禁的 TOL_BASE 同档：本仓 IDCT 是 Q12 定点、libjpeg 是 islow，
+# 数学等价、舍入不同。这个数不是照某个坏读数定的口子（见 jpeg.bs 头注）。
+const TOL_MKV: I32 = 8
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn slurp(path: Ptr, lenout: Ptr) -> Ptr:
+    let n: I32 = hub_file_size(path) as I32
+    when n <= 0:
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(1, (n + 1) as U64)
+    let f: Ptr = hub_fopen(path as Ptr, "rb" as Ptr)
+    when f == 0:
+        return 0 as Ptr
+    let got: I32 = hub_fread(buf, 1, n as U64, f) as I32
+    hub_fclose(f)
+    ptr_write_i32(lenout, got)
+    return buf
+
+# ----------------------------------------------------------------
+# MREF 读手（与 make_mkv_fixtures.py:build_ref 的写手一字对应）
+# 游标放在堆上（视图参数是拷贝语义），每次读推进 4/8/1 字节。
+# ----------------------------------------------------------------
+fn r32(b: Ptr, cur: Ptr) -> I32:
+    let o: I32 = ptr_read_i32(cur)
+    let v: I32 = (ptr_read_u8(hub_ptr_add(b, o)) as I32) | ((ptr_read_u8(hub_ptr_add(b, o + 1)) as I32) << 8) | ((ptr_read_u8(hub_ptr_add(b, o + 2)) as I32) << 16) | ((ptr_read_u8(hub_ptr_add(b, o + 3)) as I32) << 24)
+    ptr_write_i32(cur, o + 4)
+    return v
+
+fn r64(b: Ptr, cur: Ptr) -> I64:
+    let lo: I64 = (r32(b, cur) as I64) & 4294967295 as I64
+    let hi: I64 = r32(b, cur) as I64
+    return (hi << 32) | lo
+
+fn rb(b: Ptr, cur: Ptr) -> I32:
+    let o: I32 = ptr_read_i32(cur)
+    let v: I32 = ptr_read_u8(hub_ptr_add(b, o)) as I32
+    ptr_write_i32(cur, o + 1)
+    return v
+
+# 像素面：逐字节对 MREF，交回「超容差的字节数」；最大差写进 maxout。
+fn cmp_pixels(got: Ptr, ref: Ptr, cur: Ptr, count: I32, tol: I32, maxout: Ptr) -> I32:
+    let over: I32 = 0
+    let maxd: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= count:
+            break
+        let a: I32 = ptr_read_u8(hub_ptr_add(got, i)) as I32
+        let b: I32 = rb(ref, cur)
+        let d: I32 = a - b
+        when d < 0:
+            d = 0 - d
+        when d > maxd:
+            maxd = d
+        when d > tol:
+            over = over + 1
+        i = i + 1
+    ptr_write_i32(maxout, maxd)
+    return over
+
+# 音频样本：位型逐字节（f32 在 MREF 里就是 4 字节小端）。
+fn cmp_samples(got: Ptr, ref: Ptr, cur: Ptr, nsamples: I32) -> I32:
+    let diff: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nsamples:
+            break
+        let a: I32 = ptr_read_u32(hub_ptr_add(got, i * 4)) as I32
+        let b: I32 = r32(ref, cur)
+        when a != b:
+            diff = diff + 1
+        i = i + 1
+    return diff
+
+# 字幕表：每条比 start/end/文本长度/文本，交回失配数。
+fn cmp_subs(sub: Ptr, ref: Ptr, cur: Ptr, nsubs: I32) -> I32:
+    let bad: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nsubs:
+            break
+        let s: U64 = r64(ref, cur) as U64
+        let e: U64 = r64(ref, cur) as U64
+        let tl: I32 = r32(ref, cur)
+        when hub_subtitle_cue_start(sub, i) != s:
+            bad = bad + 1
+        when hub_subtitle_cue_end(sub, i) != e:
+            bad = bad + 1
+        when hub_subtitle_cue_text_len(sub, i) != tl:
+            bad = bad + 1
+        let t: Ptr = hub_calloc(1, (tl + 1) as U64)
+        let got: I32 = hub_subtitle_cue_text(sub, i, t, tl + 1)
+        when got != tl:
+            bad = bad + 1
+        let k: I32 = 0
+        loop:
+            when k >= tl:
+                break
+            when ptr_read_u8(hub_ptr_add(t, k)) != (rb(ref, cur) as U8):
+                bad = bad + 1
+            k = k + 1
+        hub_free(t)
+        i = i + 1
+    return bad
+
+# 视频/音频/字幕全解并与 MREF 逐项对表；tag 是读数前缀。
+fn check_full(path: Ptr, refpath: Ptr, tag: Ptr):
+    let lc: Ptr = hub_calloc(1, 4 as U64)
+    let buf: Ptr = slurp(path, lc)
+    let n: I32 = ptr_read_i32(lc)
+    let vp: Ptr = mkv_decode(buf, n)
+    u(hub_format("%s.ptr" as Ptr, tag) as Ptr, yes(vp != null), 1)
+    when vp == null:
+        hub_free(buf)
+        hub_free(lc)
+        return
+    let v: HubVideo = *(vp as *HubVideo)
+    let rl: Ptr = hub_calloc(1, 4 as U64)
+    let ref: Ptr = slurp(refpath, rl)
+    let cur: Ptr = hub_calloc(1, 4 as U64)
+    u(hub_format("%s.refmagic" as Ptr, tag) as Ptr, r32(ref, cur), 0x46564B4D)   # "MKVF" 小端
+    u(hub_format("%s.refver" as Ptr, tag) as Ptr, r32(ref, cur), 2)
+    let rw: I32 = r32(ref, cur)
+    let rh: I32 = r32(ref, cur)
+    let rnf: I32 = r32(ref, cur)
+    let rch: I32 = r32(ref, cur)
+    let rna: I32 = r32(ref, cur)
+    let rnach: I32 = r32(ref, cur)
+    let rnrate: I32 = r32(ref, cur)
+    let rns: I32 = r32(ref, cur)
+    let rastart: I64 = r64(ref, cur)
+    u(hub_format("%s.w" as Ptr, tag) as Ptr, v.width as I32, rw)
+    u(hub_format("%s.h" as Ptr, tag) as Ptr, v.height as I32, rh)
+    u(hub_format("%s.frames" as Ptr, tag) as Ptr, v.frame_count as I32, rnf)
+    u(hub_format("%s.ch" as Ptr, tag) as Ptr, v.channels as I32, rch)
+    let wantfmt: I32 = HUB_IMG_FMT_RGB as I32
+    when rch == 1:
+        wantfmt = HUB_IMG_FMT_GRAY as I32
+    u(hub_format("%s.fmt" as Ptr, tag) as Ptr, yes((v.format as I32) == wantfmt), 1)
+    u(hub_format("%s.depth" as Ptr, tag) as Ptr, v.depth as I32, 8)
+    # 循环三态：MKV 里根本没有这个字段 ⇒ 原样第三态，不猜 0/1
+    u(hub_format("%s.loop.undecl" as Ptr, tag) as Ptr, yes(v.loop_count == HUB_VIDEO_LOOP_UNDECLARED as U32), 1)
+    u(hub_format("%s.audio.start" as Ptr, tag) as Ptr, hub_video_audio_start_us(v) as I64 as I32, rastart as I32)
+    u(hub_format("%s.audio.rate" as Ptr, tag) as Ptr, hub_video_audio_rate(v) as I32, rnrate)
+    u(hub_format("%s.audio.ch" as Ptr, tag) as Ptr, hub_video_audio_channels(v) as I32, rnach)
+    u(hub_format("%s.audio.len" as Ptr, tag) as Ptr, v.audio.len as I32, rna * rnach * 4)
+    u(hub_format("%s.subs.count" as Ptr, tag) as Ptr, hub_video_sub_count(v), rns)
+    u(hub_format("%s.subs.fmt" as Ptr, tag) as Ptr, hub_video_sub_format(v), HUB_SUB_FMT_SRT)
+    let maxc: Ptr = hub_calloc(1, 4 as U64)
+    let pi: I32 = 0
+    loop:
+        when pi >= rnf:
+            break
+        let d: I32 = r32(ref, cur)
+        u(hub_format("%s.delay.%d" as Ptr, tag, pi) as Ptr, hub_video_delay(v, pi as U32) as I32, d)
+        let img: HubImage = hub_video_frame(v, pi as U32)
+        let over: I32 = cmp_pixels(img.pixels.data, ref, cur, rw * rh * rch, TOL_MKV, maxc)
+        u(hub_format("%s.px.%d.over" as Ptr, tag, pi) as Ptr, over, 0)
+        u(hub_format("%s.px.%d.max" as Ptr, tag, pi) as Ptr, yes(ptr_read_i32(maxc) <= TOL_MKV), 1)
+        pi = pi + 1
+    u(hub_format("%s.audio.diff" as Ptr, tag) as Ptr, cmp_samples(v.audio.data, ref, cur, rna * rnach), 0)
+    let subcell: Ptr = hub_calloc(1, HUB_SUBTITLE_SIZE as U64)
+    *(subcell as *HubSubtitle) = hub_video_subtitle(v)
+    u(hub_format("%s.subs.bad" as Ptr, tag) as Ptr, cmp_subs(subcell, ref, cur, rns), 0)
+    hub_free(subcell)
+    hub_free(maxc)
+    hub_free(cur)
+    hub_free(ref)
+    hub_free(rl)
+    hub_video_free(v)
+    hub_free(vp)
+    hub_free(buf)
+    hub_free(lc)
+
+# 只有字幕的 MREF（vp8/h264 那两份）：mkv_subtitle 与它逐条对表。
+fn check_subs(path: Ptr, refpath: Ptr, tag: Ptr):
+    let lc: Ptr = hub_calloc(1, 4 as U64)
+    let buf: Ptr = slurp(path, lc)
+    let n: I32 = ptr_read_i32(lc)
+    let rl: Ptr = hub_calloc(1, 4 as U64)
+    let ref: Ptr = slurp(refpath, rl)
+    let cur: Ptr = hub_calloc(1, 4 as U64)
+    r32(ref, cur)                # "MKVF"
+    r32(ref, cur)                # version
+    r32(ref, cur)                # w
+    r32(ref, cur)                # h
+    r32(ref, cur)                # nframes
+    r32(ref, cur)                # ch
+    r32(ref, cur)                # audio_frames
+    r32(ref, cur)                # audio_ch
+    r32(ref, cur)                # audio_rate
+    let rns: I32 = r32(ref, cur)  # nsubs
+    r32(ref, cur)                # audio_start（u64）
+    r32(ref, cur)
+    let sp: Ptr = mkv_subtitle(buf, n)
+    u(hub_format("%s.ptr" as Ptr, tag) as Ptr, yes(sp != null), 1)
+    when sp != null:
+        u(hub_format("%s.count" as Ptr, tag) as Ptr, hub_subtitle_count(sp), rns)
+        u(hub_format("%s.bad" as Ptr, tag) as Ptr, cmp_subs(sp, ref, cur, rns), 0)
+        hub_subtitle_free(sp)
+    hub_free(cur)
+    hub_free(ref)
+    hub_free(rl)
+    hub_free(buf)
+    hub_free(lc)
+
+# 拒档：decode 必须空；字幕/音频各自给期望（1 = 必须非空，0 = 必须空）。
+fn check_reject(path: Ptr, tag: Ptr, sub_want: I32, aud_want: I32):
+    let lc: Ptr = hub_calloc(1, 4 as U64)
+    let buf: Ptr = slurp(path, lc)
+    let n: I32 = ptr_read_i32(lc)
+    u(hub_format("%s.decode" as Ptr, tag) as Ptr, yes(mkv_decode(buf, n) == null), 1)
+    let sp: Ptr = mkv_subtitle(buf, n)
+    u(hub_format("%s.sub" as Ptr, tag) as Ptr, yes(sp != null), sub_want)
+    when sp != null:
+        hub_subtitle_free(sp)
+    let ap: Ptr = mkv_audio(buf, n)
+    u(hub_format("%s.aud" as Ptr, tag) as Ptr, yes(ap != null), aud_want)
+    when ap != null:
+        let asl: HubSlice = (*(ap as *HubAudio)).samples
+        slice_free(asl)
+        hub_free(ap)
+    hub_free(buf)
+    hub_free(lc)
+
+# ----------------------------------------------------------------
+# 写侧往返：encode → decode
+# ----------------------------------------------------------------
+# 结构 / 延时 / 音轨位型 / 字幕必须**精确**相等（音轨写 f32、字幕帧 zlib 无损）；
+# 像素经两代 JPEG，帧映射用「输出帧 j 必须最像输入帧 j」，maxdiff 上界 64。
+fn frame_mae(a: HubImage, b: HubImage) -> I32:
+    let n: I32 = a.pixels.len as I32
+    let sum: I64 = 0 as I64
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let x: I32 = ptr_read_u8(hub_ptr_add(a.pixels.data, i)) as I32
+        let y: I32 = ptr_read_u8(hub_ptr_add(b.pixels.data, i)) as I32
+        let d: I32 = x - y
+        when d < 0:
+            d = 0 - d
+        sum = sum + (d as I64)
+        i = i + 1
+    return (sum / (n as I64)) as I32
+
+fn frame_max(a: HubImage, b: HubImage) -> I32:
+    let n: I32 = a.pixels.len as I32
+    let mx: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let x: I32 = ptr_read_u8(hub_ptr_add(a.pixels.data, i)) as I32
+        let y: I32 = ptr_read_u8(hub_ptr_add(b.pixels.data, i)) as I32
+        let d: I32 = x - y
+        when d < 0:
+            d = 0 - d
+        when d > mx:
+            mx = d
+        i = i + 1
+    return mx
+
+fn cmp_bits(a: Ptr, b: Ptr, n: I32) -> I32:
+    let diff: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(hub_ptr_add(a, i)) != ptr_read_u8(hub_ptr_add(b, i)):
+            diff = diff + 1
+        i = i + 1
+    return diff
+
+fn cmp_cues(a: Ptr, b: Ptr, cnt: I32) -> I32:
+    let bad: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        when hub_subtitle_cue_start(a, i) != hub_subtitle_cue_start(b, i):
+            bad = bad + 1
+        when hub_subtitle_cue_end(a, i) != hub_subtitle_cue_end(b, i):
+            bad = bad + 1
+        let tl: I32 = hub_subtitle_cue_text_len(a, i)
+        when tl != hub_subtitle_cue_text_len(b, i):
+            bad = bad + 1
+        let ta: Ptr = hub_calloc(1, (tl + 1) as U64)
+        let tb: Ptr = hub_calloc(1, (tl + 1) as U64)
+        let ga: I32 = hub_subtitle_cue_text(a, i, ta, tl + 1)
+        let gb: I32 = hub_subtitle_cue_text(b, i, tb, tl + 1)
+        when ga != tl || gb != tl:
+            bad = bad + 1
+        when cmp_bits(ta, tb, tl) != 0:
+            bad = bad + 1
+        hub_free(ta)
+        hub_free(tb)
+        i = i + 1
+    return bad
+
+fn check_rt(path: Ptr, tag: Ptr):
+    let lc: Ptr = hub_calloc(1, 4 as U64)
+    let buf: Ptr = slurp(path, lc)
+    let n: I32 = ptr_read_i32(lc)
+    let vp: Ptr = mkv_decode(buf, n)
+    u(hub_format("%s.rt.dec" as Ptr, tag) as Ptr, yes(vp != null), 1)
+    when vp == null:
+        hub_free(buf)
+        hub_free(lc)
+        return
+    let enc: HubSlice = mkv_encode(vp)
+    u(hub_format("%s.rt.enc" as Ptr, tag) as Ptr, yes(enc.len > 0 as U32), 1)
+    let vp2: Ptr = mkv_decode(enc.data, enc.len as I32)
+    u(hub_format("%s.rt.dec2" as Ptr, tag) as Ptr, yes(vp2 != null), 1)
+    when vp2 != null:
+        let v1: HubVideo = *(vp as *HubVideo)
+        let v2: HubVideo = *(vp2 as *HubVideo)
+        u(hub_format("%s.rt.frames" as Ptr, tag) as Ptr, v2.frame_count as I32, v1.frame_count as I32)
+        u(hub_format("%s.rt.ch" as Ptr, tag) as Ptr, v2.channels as I32, v1.channels as I32)
+        u(hub_format("%s.rt.delay.0" as Ptr, tag) as Ptr, hub_video_delay(v2, 0 as U32) as I32, hub_video_delay(v1, 0 as U32) as I32)
+        u(hub_format("%s.rt.delay.1" as Ptr, tag) as Ptr, hub_video_delay(v2, 1 as U32) as I32, hub_video_delay(v1, 1 as U32) as I32)
+        u(hub_format("%s.rt.delay.2" as Ptr, tag) as Ptr, hub_video_delay(v2, 2 as U32) as I32, hub_video_delay(v1, 2 as U32) as I32)
+        u(hub_format("%s.rt.audlen" as Ptr, tag) as Ptr, v2.audio.len as I32, v1.audio.len as I32)
+        u(hub_format("%s.rt.audbits" as Ptr, tag) as Ptr, cmp_bits(v2.audio.data, v1.audio.data, v1.audio.len as I32), 0)
+        let nsub: I32 = hub_video_sub_count(v1)
+        u(hub_format("%s.rt.subcount" as Ptr, tag) as Ptr, hub_video_sub_count(v2), nsub)
+        let sc1: Ptr = hub_calloc(1, HUB_SUBTITLE_SIZE as U64)
+        let sc2: Ptr = hub_calloc(1, HUB_SUBTITLE_SIZE as U64)
+        *(sc1 as *HubSubtitle) = hub_video_subtitle(v1)
+        *(sc2 as *HubSubtitle) = hub_video_subtitle(v2)
+        u(hub_format("%s.rt.subbad" as Ptr, tag) as Ptr, cmp_cues(sc1, sc2, nsub), 0)
+        hub_free(sc1)
+        hub_free(sc2)
+        let j: I32 = 0
+        loop:
+            when j >= (v2.frame_count as I32):
+                break
+            let bj: HubImage = hub_video_frame(v2, j as U32)
+            let best: I32 = 0
+            let bestd: I32 = 2147483647
+            let i: I32 = 0
+            loop:
+                when i >= (v1.frame_count as I32):
+                    break
+                let ai: HubImage = hub_video_frame(v1, i as U32)
+                let m: I32 = frame_mae(ai, bj)
+                when m < bestd:
+                    bestd = m
+                    best = i
+                i = i + 1
+            u(hub_format("%s.rt.map.%d" as Ptr, tag, j) as Ptr, best, j)
+            let ai2: HubImage = hub_video_frame(v1, j as U32)
+            u(hub_format("%s.rt.max.%d" as Ptr, tag, j) as Ptr, yes(frame_max(ai2, bj) <= 64), 1)
+            j = j + 1
+        hub_video_free(v2)
+        hub_free(vp2)
+    slice_free(enc)
+    hub_video_free(*(vp as *HubVideo))
+    hub_free(vp)
+    hub_free(buf)
+    hub_free(lc)
+
+fn main() -> I32:
+    # ================= ① EBML 原语 =================
+    u("ebml.vint.1" as Ptr, ebml_vint_len(0x80), 1)
+    u("ebml.vint.2" as Ptr, ebml_vint_len(0x40), 2)
+    u("ebml.vint.3" as Ptr, ebml_vint_len(0x20), 3)
+    u("ebml.vint.4" as Ptr, ebml_vint_len(0x10), 4)
+    u("ebml.vint.8" as Ptr, ebml_vint_len(0x01), 8)
+    u("ebml.vint.0" as Ptr, ebml_vint_len(0), 0)
+    let b: Ptr = ptr_calloc(16, 1)
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0x1A as U8)
+    hub_ptr_write_u8(hub_ptr_add(b, 1), 0x45 as U8)
+    hub_ptr_write_u8(hub_ptr_add(b, 2), 0xDF as U8)
+    hub_ptr_write_u8(hub_ptr_add(b, 3), 0xA3 as U8)
+    u("ebml.id4" as Ptr, ebml_id(b, 16, 0), 0x1A45DFA3)
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0x7F as U8)       # 2 字节大小全 1 = 未知
+    hub_ptr_write_u8(hub_ptr_add(b, 1), 0xFF as U8)
+    let szc: Ptr = hub_calloc(1, 8 as U64)
+    u("ebml.size.unknown.len" as Ptr, ebml_size(b, 16, 0, szc), 2)
+    u("ebml.size.unknown", yes(ptr_read_i64(szc) < 0 as I64), 1)
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0x01 as U8)
+    hub_ptr_write_u8(hub_ptr_add(b, 1), 0x02 as U8)
+    u("ebml.uint" as Ptr, ebml_uint(b, 0, 2) as I32, 258)
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0xFF as U8)
+    u("ebml.int.neg1" as Ptr, ebml_int(b, 0, 1) as I32, -1)
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0x80 as U8)
+    u("ebml.int.min" as Ptr, ebml_int(b, 0, 1) as I32, -128)
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0x7F as U8)
+    u("ebml.int.max" as Ptr, ebml_int(b, 0, 1) as I32, 127)
+    # 1.0 的 IEEE754 大端
+    # 1.0 的单精度大端位型是 3F 80 00 00（别与 F64 的前四字节 3F F0 00 00 混淆）
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0x3F as U8)
+    hub_ptr_write_u8(hub_ptr_add(b, 1), 0x80 as U8)
+    hub_ptr_write_u8(hub_ptr_add(b, 2), 0x00 as U8)
+    hub_ptr_write_u8(hub_ptr_add(b, 3), 0x00 as U8)
+    u("ebml.float.1" as Ptr, yes(ebml_float(b, 0, 4) == 1.0 as F64), 1)
+    hub_ptr_write_u8(hub_ptr_add(b, 0), 0x41 as U8)       # "A"
+    hub_ptr_write_u8(hub_ptr_add(b, 1), 0x42 as U8)       # "B"
+    u("ebml.streq.hit" as Ptr, yes(ebml_streq(b, 0, 2, "AB" as Ptr)), 1)
+    u("ebml.streq.miss" as Ptr, yes(ebml_streq(b, 0, 2, "AC" as Ptr)), 0)
+    u("ebml.streq.len" as Ptr, yes(ebml_streq(b, 0, 2, "A" as Ptr)), 0)
+
+    # ================= ②③ 基档 + 三份无损压缩档 =================
+    let BR: Ptr = "./tests/data/video/mk_base.ref" as Ptr
+    check_full("./tests/data/video/mk_3f_mjpeg_pcm.mkv" as Ptr, BR, "mkv" as Ptr)
+    # 实时流写法：Segment/Cluster 大小未知（全 1 vint），走「按一级元素边界收」那条分支
+    check_full("./tests/data/video/mk_live.mkv" as Ptr, BR, "live" as Ptr)
+    check_full("./tests/data/video/mk_zlib_frames.mkv" as Ptr, BR, "zlib" as Ptr)
+    check_full("./tests/data/video/mk_bz2_subs.mkv" as Ptr, BR, "bz2" as Ptr)
+    check_full("./tests/data/video/mk_strip_frames.mkv" as Ptr, BR, "strip" as Ptr)
+    # lacing 只重排块，样本顺序不变 ⇒ 同一份金标
+    check_full("./tests/data/video/mk_laced_audio.mkv" as Ptr, BR, "laced" as Ptr)
+    # 灰度视频（ch=1）与其余 PCM 深度各带自己的金标
+    check_full("./tests/data/video/mk_gray.mkv" as Ptr,
+               "./tests/data/video/mk_gray.ref" as Ptr, "gray" as Ptr)
+    check_full("./tests/data/video/mk_audio_s24.mkv" as Ptr,
+               "./tests/data/video/mk_audio_s24.ref" as Ptr, "s24" as Ptr)
+    check_full("./tests/data/video/mk_audio_s32.mkv" as Ptr,
+               "./tests/data/video/mk_audio_s32.ref" as Ptr, "s32" as Ptr)
+    check_full("./tests/data/video/mk_audio_f32.mkv" as Ptr,
+               "./tests/data/video/mk_audio_f32.ref" as Ptr, "f32" as Ptr)
+
+    # ================= ④ 单轨提取 =================
+    let lc: Ptr = hub_calloc(1, 4 as U64)
+    let base: Ptr = slurp("./tests/data/video/mk_3f_mjpeg_pcm.mkv" as Ptr, lc)
+    let bn: I32 = ptr_read_i32(lc)
+    let sp: Ptr = mkv_subtitle(base, bn)
+    u("mkv.sub.ptr" as Ptr, yes(sp != null), 1)
+    when sp != null:
+        u("mkv.sub.n" as Ptr, hub_subtitle_count(sp), 3)
+        u("mkv.sub.fmt" as Ptr, hub_subtitle_format(sp), HUB_SUB_FMT_SRT)
+        u("mkv.sub.start0" as Ptr, hub_subtitle_cue_start(sp, 0) as I32, 0)
+        u("mkv.sub.end0" as Ptr, hub_subtitle_cue_end(sp, 0) as I32, 250000)
+        hub_subtitle_free(sp)
+    let ap: Ptr = mkv_audio(base, bn)
+    u("mkv.aud.ptr" as Ptr, yes(ap != null), 1)
+    when ap != null:
+        let a: HubAudio = *(ap as *HubAudio)
+        u("mkv.aud.frames" as Ptr, a.frame_count as I32, 4800)
+        u("mkv.aud.rate" as Ptr, a.sample_rate as I32, 8000)
+        u("mkv.aud.ch" as Ptr, a.channels as I32, 1)
+        u("mkv.aud.fmt.f32" as Ptr, a.format as I32, HUB_AUDIO_FMT_F32 as I32)
+        slice_free(a.samples)
+        hub_free(ap)
+    hub_free(base)
+    hub_free(lc)
+    # 常见编码：decode 明拒，subtitle 照取（与视频编码无关）
+    check_subs("./tests/data/video/mk_vp8_opus_srt.mkv" as Ptr,
+               "./tests/data/video/mk_vp8_opus_srt.ref" as Ptr, "vp8" as Ptr)
+    check_subs("./tests/data/video/mk_h264_aac_srt.mkv" as Ptr,
+               "./tests/data/video/mk_h264_aac_srt.ref" as Ptr, "h264" as Ptr)
+    let vl: Ptr = hub_calloc(1, 4 as U64)
+    let v8: Ptr = slurp("./tests/data/video/mk_vp8_opus_srt.mkv" as Ptr, vl)
+    let v8n: I32 = ptr_read_i32(vl)
+    u("vp8.decode.rej" as Ptr, yes(mkv_decode(v8, v8n) == null), 1)
+    u("vp8.audio.rej" as Ptr, yes(mkv_audio(v8, v8n) == null), 1)
+    hub_free(v8)
+    hub_free(vl)
+
+    # ================= ⑤ 拒档 =================
+    # (文件, 字幕期望, 音频期望)：三入口各自明说，不写「非空即可」的含糊判据。
+    check_reject("./tests/data/video/mk_rej_magic.mkv" as Ptr, "rejmagic" as Ptr, 0, 0)
+    check_reject("./tests/data/video/mk_rej_trunc.mkv" as Ptr, "rejtrunc" as Ptr, 0, 0)
+    check_reject("./tests/data/video/mk_rej_vp8.mkv" as Ptr, "rejvp8" as Ptr, 0, 1)
+    check_reject("./tests/data/video/mk_rej_lzo.mkv" as Ptr, "rejlzo" as Ptr, 0, 0)
+    check_reject("./tests/data/video/mk_rej_scope2.mkv" as Ptr, "rejscope" as Ptr, 0, 0)
+    check_reject("./tests/data/video/mk_rej_badtrack.mkv" as Ptr, "rejtrack" as Ptr, 0, 0)
+    check_reject("./tests/data/video/mk_rej_novideo.mkv" as Ptr, "rejnovid" as Ptr, 0, 1)
+
+    # ================= ⑥ 写侧往返 =================
+    check_rt("./tests/data/video/mk_3f_mjpeg_pcm.mkv" as Ptr, "mkv" as Ptr)
+    check_rt("./tests/data/video/mk_gray.mkv" as Ptr, "gray" as Ptr)
+    check_rt("./tests/data/video/mk_audio_s24.mkv" as Ptr, "s24" as Ptr)
+
+
+    # ================= 多条同类型轨 =================
+    # 整份 decode 明拒（HubVideo 没有「有一条轨我丢了」的状态）；单轨入口取第一条。
+    let ml: Ptr = hub_calloc(1, 4 as U64)
+    let mbuf: Ptr = slurp("./tests/data/video/mk_multi_tracks.mkv" as Ptr, ml)
+    let mn: I32 = ptr_read_i32(ml)
+    u("multi.decode" as Ptr, yes(mkv_decode(mbuf, mn) == null), 1)
+    let ma: Ptr = mkv_audio(mbuf, mn)
+    u("multi.audio" as Ptr, yes(ma != null), 1)
+    when ma != null:
+        u("multi.audio.frames" as Ptr, (*(ma as *HubAudio)).frame_count as I32, 4800)
+        let msl: HubSlice = (*(ma as *HubAudio)).samples
+        slice_free(msl)
+        hub_free(ma)
+    let ms: Ptr = mkv_subtitle(mbuf, mn)
+    u("multi.sub" as Ptr, yes(ms != null), 1)
+    when ms != null:
+        u("multi.sub.n" as Ptr, hub_subtitle_count(ms), 3)
+        let tb: Ptr = hub_calloc(1, 32 as U64)
+        hub_subtitle_cue_text(ms, 0, tb, 32)
+        u("multi.sub.t0" as Ptr, ptr_read_u8(tb) as I32, 102)   # 'f'irst cue
+        hub_free(tb)
+        hub_subtitle_free(ms)
+    hub_free(mbuf)
+    hub_free(ml)
+
+    # ================= ⑦ 写侧明拒 =================
+    # 表达不出来的形状交空切片，而不是写一份自家读手读不回的字节。
+    let ev: HubVideo = hub_video_create(4 as U32, 3 as U32, 1 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    u("enc.rej.rgba" as Ptr, yes(mkv_encode(ev as Ptr).len == 0 as U32), 1)
+    hub_video_free(ev)
+    let ev2: HubVideo = hub_video_create(4 as U32, 3 as U32, 1 as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    hub_video_set_delay(ev2, 0 as U32, 40000 as U32)
+    u("enc.ok.plain" as Ptr, yes(mkv_encode(ev2 as Ptr).len > 0 as U32), 1)
+    hub_video_free(ev2)
+    # 字幕文本带 `<`：UTF8 读手明拒 ⇒ 写手也不写
+    let sv: HubVideo = hub_video_create(4 as U32, 3 as U32, 1 as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    hub_video_set_delay(sv, 0 as U32, 40000 as U32)
+    let sub: Ptr = hub_subtitle_new(HUB_SUB_FMT_SRT, 1, 8)
+    hub_subtitle_append(sub, 0 as U64, 10000 as U64, "a<b" as Ptr, 3)
+    hub_video_attach_subtitle(sv as Ptr, *(sub as *HubSubtitle))
+    u("enc.rej.subtag" as Ptr, yes(mkv_encode(sv as Ptr).len == 0 as U32), 1)
+    hub_video_free(sv)
+    hub_subtitle_free(sub)
+    # VTT 文本带标签：清洗前后不同 ⇒ 不写（读回来会是另一段文本）
+    let sv2: HubVideo = hub_video_create(4 as U32, 3 as U32, 1 as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    hub_video_set_delay(sv2, 0 as U32, 40000 as U32)
+    let sub2: Ptr = hub_subtitle_new(HUB_SUB_FMT_VTT, 1, 16)
+    hub_subtitle_append(sub2, 0 as U64, 10000 as U64, "<i>x</i>" as Ptr, 8)
+    hub_video_attach_subtitle(sv2 as Ptr, *(sub2 as *HubSubtitle))
+    u("enc.rej.vtttag" as Ptr, yes(mkv_encode(sv2 as Ptr).len == 0 as U32), 1)
+    hub_video_free(sv2)
+    hub_subtitle_free(sub2)
+
+    # ================= 注册表入口（休眠发现层）=================
+    # 工厂行本身要有读数：名字 / 去重 / 按名分派 decode / encode 包一层堆单元。
+    let cf: Codec = mkv_codec()
+    u("reg.name" as Ptr, ptr_read_u8(cf.name) as I32, 109)
+    u("reg.rc" as Ptr, codec_register(cf), 0)
+    u("reg.dup" as Ptr, codec_register(mkv_codec()), -1)
+    let rl2: Ptr = hub_calloc(1, 4 as U64)
+    let rbuf: Ptr = slurp("./tests/data/video/mk_3f_mjpeg_pcm.mkv" as Ptr, rl2)
+    let rdec: Ptr = codec_decode("mkv" as Ptr, rbuf, ptr_read_i32(rl2))
+    u("reg.dec" as Ptr, yes(rdec != null), 1)
+    let renc: Ptr = codec_encode("mkv" as Ptr, rdec)
+    u("reg.enc" as Ptr, yes(renc != null), 1)
+    when renc != null:
+        let rsl: HubSlice = *(renc as *HubSlice)
+        u("reg.enc.len" as Ptr, yes(rsl.len > 0 as U32), 1)
+        slice_free(rsl)
+        hub_free(renc)
+    when rdec != null:
+        hub_video_free(*(rdec as *HubVideo))
+        hub_free(rdec)
+    hub_free(rbuf)
+    hub_free(rl2)
+
+    # ================= ⑦ 收尾 =================
+    hub_free(szc)
+    hub_free(b)
+    when units != TO_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, TO_UNITS) as Ptr)
+    u("mkv.units" as Ptr, yes(units == TO_UNITS), 1)
+    when fails != 0:
+        return 1
+    return 0

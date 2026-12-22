@@ -18,6 +18,7 @@ L2 是 ByteStream 项目的数据结构层，提供所有上层模块共用的�
 | HubSlice | `hub_slice.bs` | 32 | 540 | 动态切片：追加/插入/删除/排序/查找/去重/翻转/填充/堆排序 |
 | HubPath | `hub_path.bs` | 21 | 452 | 路径操作：解析/拼接/规范化/跨平台转换 |
 | **HubFlatbuf** | `hub_flatbuf.bs` | 23 | 256 | FlatBuffers 只读层：vtable / soffset / uoffset / vector，**struct 向量元素是内联的**（`fb_vector_struct`，不可再逐个解引用）；对照 flatbuffers 25.12.19 官方参考实现逐项验证（bug.md §148），门禁 `flatbuf` 60 格 |
+| **HubEbml** | `hub_ebml.bs` | 11 | 239 | EBML 只读原语：vint 长度、元素 ID（保 marker）/ 大小（去 marker，全 1 = 未知大小）、元素头、`[start,end)` 子元素扫描、大端整数/IEEE 浮点/定长字符串比较。**不含任何 Matroska 语义**（那在 L4 `codec/video/mkv.bs`）；门禁 `mkv` 299 格 |
 | HubMap | `hub_map.bs` | 20 | 323 | 哈希映射：开放寻址+线性探测，支持迭代器、批量键/值。**键是字符串指针**（哈希与比较都要解引用），整数不可当键传 |
 | HubIntMap | `hub_intmap.bs` | 18 | 282 | 整数键映射：I32 键 / I64 载荷，开放寻址 + 墓碑，载荷 0 由 `found` 出参与未命中区分 |
 | HubList | `hub_list.bs` | 23 | 290 | 双向链表：头尾插入/删除/遍历/查找/排序/翻转 |
@@ -31,7 +32,7 @@ L2 是 ByteStream 项目的数据结构层，提供所有上层模块共用的�
 | HubSet | `hub_set.bs` | 14 | 113 | 集合：基于 HubMap 的去重容器，支持交/并/差/子集运算 |
 | HubStack | `hub_stack.bs` | 8 | 68 | 栈：基于 HubSlice 的 LIFO 容器 |
 
-**总计：16 个模块，326 个函数（含模块内私有），4615 行代码**（2026-12-14 实测；上一读数 16 / 302 / 4091）
+**总计：17 个模块，338 个函数（含模块内私有），4862 行代码**（2026-12-19 实测；上一读数 16 / 326 / 4615，差额含本轮的 `hub_ebml.bs` 11 函数 / 239 行）
 
 > ★**2026-11-01 重算（本表此前 6 行的后两列已滞后，且 `hub_flatbuf.bs` 整支不在表里）**：
 > 复算命令是 `wc -l L2-structure/*.bs` 与逐文件 `grep -c '^fn '`，口径与 README 顶部

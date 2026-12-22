@@ -1,0 +1,328 @@
+# ================================================================
+# @title: HubVideoFx 门禁（空间裁切 / 时间裁剪）
+# @layer: tests
+# @category: test
+# @description: `L4-domain/media/hub_video_fx.bs` 的考卷。真值由构造给出（每帧一个
+#   常量色、每帧 100 ms、音频是斜坡、字幕两条已知 cue）：
+#   ① 裁切：画布/帧数/延时不变、像素取原图对应位置、产物与源**互不共享**堆缓冲
+#      （改产物不回头改源）、音轨与字幕整份带过来；w=0 与越界交回空视频。
+#   ② 裁剪：帧按交集保留、首末帧时长被截短、帧内容对应正确；整段原样；end 越片尾
+#      按片尾钳；完全在片外与空区间交回空视频。
+#   ③ 裁剪音轨：重叠区切片 + 起始时刻平移（两种：音轨从 0 起、音轨晚于片头）。
+#   ④ 裁剪字幕：cue 求交并平移，完全在外的丢弃。
+# @related: L4-domain/media/hub_video_fx.bs, L4-domain/media/hub_video.bs,
+#   L4-domain/media/hub_audio.bs, L4-domain/media/hub_subtitle.bs
+# @ai_keywords: HubVideo, 裁切, 裁剪, crop, trim, 音轨, 字幕, 门禁
+# @usage: bash tests/run.sh video_fx
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/media/hub_video_fx.bs"
+
+const TO_UNITS: I32 = 71
+
+let fails: I32 = 0
+let units: I32 = 0
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = yes(rc == want)
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+# 4×3 RGBA、4 帧 × 100 ms，第 i 帧是常量色 (i*10, 20, 30, 255)
+fn mk_v() -> HubVideo:
+    let v: HubVideo = hub_video_create(4 as U32, 3 as U32, 4 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            break
+        let img: HubImage = hub_video_frame(v, i as U32)
+        # 非常量色：R = i*10 + x*7 + y*3（位置错了读数就变）
+        let yy: I32 = 0
+        loop:
+            when yy >= 3:
+                break
+            let xx: I32 = 0
+            loop:
+                when xx >= 4:
+                    break
+                let o: I32 = yy * 16 + xx * 4
+                ptr_write_u8(hub_ptr_add(img.pixels.data, o), (i * 10 + xx * 7 + yy * 3) as U8)
+                ptr_write_u8(hub_ptr_add(img.pixels.data, o + 1), 20 as U8)
+                ptr_write_u8(hub_ptr_add(img.pixels.data, o + 2), 30 as U8)
+                ptr_write_u8(hub_ptr_add(img.pixels.data, o + 3), 255 as U8)
+                xx = xx + 1
+            yy = yy + 1
+        hub_video_set_delay(v, i as U32, 100000 as U32)
+        i = i + 1
+    return v
+
+# 第 i 帧第 (x,y) 格的 R 分量
+fn px_r(v: HubVideo, i: I32, x: I32, y: I32) -> I32:
+    let img: HubImage = hub_video_frame(v, i as U32)
+    let p: Ptr = hub_image_pixel(img, x as U32, y as U32)
+    when p == null:
+        return -1
+    return ptr_read_u8(p) as I32
+
+# 挂一条 8000 Hz 单声道音轨：start_us 起，4800 个样本，第 k 个 = k 的低 8 位
+fn attach_audio(vp: Ptr, start_us: U64) -> I32:
+    let a: HubAudio = hub_audio_empty_layout(8000, 1, 4800, 0 as U32)
+    when a.samples.data == null:
+        return -1
+    let k: I32 = 0
+    loop:
+        when k >= 4800:
+            break
+        ptr_write_u32(hub_ptr_add(a.samples.data, k * 4), ((k & 255) as U32) as U32)
+        k = k + 1
+    let rc: I32 = hub_video_attach_audio(vp, start_us, a)
+    slice_free(a.samples)
+    return rc
+
+# 挂两条字幕 cue：[120000,180000] 与 [250000,500000]
+fn attach_subs(vp: Ptr) -> I32:
+    let s: Ptr = hub_subtitle_new(HUB_SUB_FMT_SRT, 2, 8)
+    when s == null:
+        return -1
+    when hub_subtitle_append(s, 120000 as U64, 180000 as U64, "ab" as Ptr, 2) < 0:
+        hub_subtitle_free(s)
+        return -1
+    when hub_subtitle_append(s, 250000 as U64, 500000 as U64, "cd" as Ptr, 2) < 0:
+        hub_subtitle_free(s)
+        return -1
+    let rc: I32 = hub_video_attach_subtitle(vp, *(s as *HubSubtitle))
+    hub_subtitle_free(s)
+    return rc
+
+fn main() -> I32:
+    # ================= ① 空间裁切 =================
+    let v: HubVideo = mk_v()
+    let rc_a: I32 = attach_audio(v as Ptr, 0 as U64)
+    u("crop.attach.audio" as Ptr, rc_a, 0)
+    let rc_s: I32 = attach_subs(v as Ptr)
+    u("crop.attach.subs" as Ptr, rc_s, 0)
+    let cv: HubVideo = hub_video_crop(v, 1 as U32, 1 as U32, 2 as U32, 2 as U32)
+    u("crop.ptr" as Ptr, yes(cv.frame_count == 4 as U32), 1)
+    u("crop.w" as Ptr, cv.width as I32, 2)
+    u("crop.h" as Ptr, cv.height as I32, 2)
+    u("crop.frames" as Ptr, cv.frame_count as I32, 4)
+    u("crop.delay" as Ptr, hub_video_delay(cv, 2 as U32) as I32, 100000)
+    # 第 2 帧常量色 R = 20：(1,1) 取的就是源 (1,1)
+    u("crop.px" as Ptr, px_r(cv, 2, 0, 0), 30)
+    u("crop.px2" as Ptr, px_r(cv, 2, 1, 1), 40)
+    # 音轨/字幕整份带过来（与空间无关）
+    u("crop.audio" as Ptr, cv.audio.len as I32, 4800 * 4)
+    u("crop.subs" as Ptr, hub_video_sub_count(cv), 2)
+    # 产物独立：改产物的一帧，源不变
+    let cimg: HubImage = hub_video_frame(cv, 2 as U32)
+    hub_image_fill_color(cimg, hub_color_rgba(77 as U8, 0 as U8, 0 as U8, 255 as U8))
+    u("crop.alias" as Ptr, px_r(v, 2, 1, 1), 30)
+    # 越界 / 零尺寸
+    let bad1: HubVideo = hub_video_crop(v, 2 as U32, 0 as U32, 3 as U32, 1 as U32)
+    u("crop.rej.over" as Ptr, yes(bad1.frame_count == 0 as U32), 1)
+    let bad2: HubVideo = hub_video_crop(v, 0 as U32, 0 as U32, 0 as U32, 1 as U32)
+    u("crop.rej.zero" as Ptr, yes(bad2.frame_count == 0 as U32), 1)
+    hub_video_free(cv)
+
+    # ================= ② 时间裁剪（帧） =================
+    # 4 帧 [0,100)[100,200)[200,300)[300,400) 裁 [150,350) ⇒ 3 帧，50/100/50 ms
+    let tv: HubVideo = hub_video_trim(v, 150000 as U64, 350000 as U64)
+    u("trim.ptr" as Ptr, yes(tv.frame_count == 3 as U32), 1)
+    u("trim.d0" as Ptr, hub_video_delay(tv, 0 as U32) as I32, 50000)
+    u("trim.d1" as Ptr, hub_video_delay(tv, 1 as U32) as I32, 100000)
+    u("trim.d2" as Ptr, hub_video_delay(tv, 2 as U32) as I32, 50000)
+    u("trim.frame0" as Ptr, px_r(tv, 0, 0, 0), 10)     # 源第 1 帧
+    u("trim.frame2" as Ptr, px_r(tv, 2, 0, 0), 30)     # 源第 3 帧
+    # 整段原样
+    let tv2: HubVideo = hub_video_trim(v, 0 as U64, 400000 as U64)
+    u("trim.all" as Ptr, tv2.frame_count as I32, 4)
+    u("trim.all.d0" as Ptr, hub_video_delay(tv2, 0 as U32) as I32, 100000)
+    # end 越片尾 ⇒ 按片尾钳
+    let tv3: HubVideo = hub_video_trim(v, 200000 as U64, 999999999 as U64)
+    u("trim.clamp" as Ptr, tv3.frame_count as I32, 2)
+    u("trim.clamp.d1" as Ptr, hub_video_delay(tv3, 1 as U32) as I32, 100000)
+    # 完全在片外 / 空区间
+    let tv4: HubVideo = hub_video_trim(v, 500000 as U64, 600000 as U64)
+    u("trim.rej.past" as Ptr, yes(tv4.frame_count == 0 as U32), 1)
+    let tv5: HubVideo = hub_video_trim(v, 100 as U64, 100 as U64)
+    u("trim.rej.empty" as Ptr, yes(tv5.frame_count == 0 as U32), 1)
+    # 裁剪不改源
+    u("trim.nomut" as Ptr, hub_video_delay(v, 0 as U32) as I32, 100000)
+
+    # ================= ③ 裁剪音轨 =================
+    # 音轨从 0 起、4800 帧 @8000 Hz = 600 ms；裁 [100,300) ⇒ 从样本 800 起 1600 帧
+    let tv6: HubVideo = hub_video_trim(v, 100000 as U64, 300000 as U64)
+    u("trim.aud.len" as Ptr, tv6.audio.len as I32, 1600 * 4)
+    u("trim.aud.start" as Ptr, hub_video_audio_start_us(tv6) as I32, 0)
+    u("trim.aud.first" as Ptr, ptr_read_u32(tv6.audio.data) as I32, 800 & 255)
+    # 音轨晚于片头（200 ms）：裁 [100,400) ⇒ 新起始 100 ms，样本从头
+    let v2: HubVideo = mk_v()
+    let rca: I32 = attach_audio(v2 as Ptr, 200000 as U64)
+    u("trim2.attach" as Ptr, rca, 0)
+    let tv7: HubVideo = hub_video_trim(v2, 100000 as U64, 400000 as U64)
+    u("trim2.aud.start" as Ptr, hub_video_audio_start_us(tv7) as I32, 100000)
+    u("trim2.aud.first" as Ptr, ptr_read_u32(hub_ptr_add(tv7.audio.data, 4)) as I32, 1)
+
+    # ================= ④ 裁剪字幕 =================
+    # cue [120,180] 与 [250,500]；裁 [150,300) ⇒ [0,30] 与 [100,150]
+    let sv: HubVideo = mk_v()
+    let rcs: I32 = attach_subs(sv as Ptr)
+    u("trim3.attach" as Ptr, rcs, 0)
+    let tv8: HubVideo = hub_video_trim(sv, 150000 as U64, 300000 as U64)
+    u("trim3.subs" as Ptr, hub_video_sub_count(tv8), 2)
+    let sub8: HubSubtitle = hub_video_subtitle(tv8)
+    u("trim3.s0" as Ptr, hub_subtitle_cue_start(sub8 as Ptr, 0) as I32, 0)
+    u("trim3.e0" as Ptr, hub_subtitle_cue_end(sub8 as Ptr, 0) as I32, 30000)
+    u("trim3.s1" as Ptr, hub_subtitle_cue_start(sub8 as Ptr, 1) as I32, 100000)
+    u("trim3.e1" as Ptr, hub_subtitle_cue_end(sub8 as Ptr, 1) as I32, 150000)
+
+    # ================= ⑤ 缩放 =================
+    let z0: HubVideo = mk_v()
+    let zv: HubVideo = hub_video_scale(z0, 8 as U32, 6 as U32)
+    u("scale.ptr" as Ptr, yes(zv.frame_count == 4 as U32), 1)
+    u("scale.w" as Ptr, zv.width as I32, 8)
+    u("scale.h" as Ptr, zv.height as I32, 6)
+    u("scale.delay" as Ptr, hub_video_delay(zv, 1 as U32) as I32, 100000)
+    # 2× 放大：每个源像素成 2×2。帧 2 的 (0,0)=(1,1)=20、(2,0)=(1,0)=27、(7,5)=(3,2)=47
+    u("scale.px00" as Ptr, px_r(zv, 2, 0, 0), 20)
+    u("scale.px11" as Ptr, px_r(zv, 2, 1, 1), 20)
+    u("scale.px20" as Ptr, px_r(zv, 2, 2, 0), 27)
+    u("scale.px75" as Ptr, px_r(zv, 2, 7, 5), 47)
+    let zd: HubVideo = hub_video_scale(z0, 2 as U32, 1 as U32)
+    u("scale.down.px0" as Ptr, px_r(zd, 2, 0, 0), 20)
+    u("scale.down.px1" as Ptr, px_r(zd, 2, 1, 0), 34)
+    let zbad: HubVideo = hub_video_scale(z0, 0 as U32, 1 as U32)
+    u("scale.rej.zero" as Ptr, yes(zbad.frame_count == 0 as U32), 1)
+    hub_video_free(zv)
+    hub_video_free(zd)
+    hub_video_free(zbad)
+    hub_video_free(z0)
+
+    # ================= ⑥ 拼接 =================
+    let c1: HubVideo = mk_v()
+    let c2: HubVideo = mk_v()
+    let cv2: HubVideo = hub_video_concat(c1, c2)
+    u("cat.ptr" as Ptr, yes(cv2.frame_count == 8 as U32), 1)
+    u("cat.delay" as Ptr, hub_video_delay(cv2, 4 as U32) as I32, 100000)
+    u("cat.frame4", px_r(cv2, 4, 1, 0), 7)
+    let cw: HubVideo = hub_video_create(2 as U32, 2 as U32, 1 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    let cbad: HubVideo = hub_video_concat(c1, cw)
+    u("cat.rej.canvas" as Ptr, yes(cbad.frame_count == 0 as U32), 1)
+    # 音轨：a 的样本到 600 ms 结束，b 从 600 ms 起 ⇒ 首尾相接
+    let ca: HubVideo = mk_v()
+    attach_audio(ca as Ptr, 0 as U64)
+    let cb: HubVideo = mk_v()
+    attach_audio(cb as Ptr, 600000 as U64)
+    let cc: HubVideo = hub_video_concat(ca, cb)
+    u("cat.audio.ptr" as Ptr, yes(cc.frame_count == 8 as U32), 1)
+    u("cat.audio.len" as Ptr, cc.audio.len as I32, 4800 * 4 * 2)
+    u("cat.audio.start" as Ptr, hub_video_audio_start_us(cc) as I32, 0)
+    # 接不上（b 从 500 ms 起）⇒ 明拒
+    let cd: HubVideo = mk_v()
+    attach_audio(cd as Ptr, 500000 as U64)
+    let ce: HubVideo = hub_video_concat(ca, cd)
+    u("cat.audio.mismatch" as Ptr, yes(ce.frame_count == 0 as U32), 1)
+    # 字幕：b 的 cue 后移 a 的 400 ms
+    let cs1: HubVideo = mk_v()
+    attach_subs(cs1 as Ptr)
+    let cs2: HubVideo = mk_v()
+    attach_subs(cs2 as Ptr)
+    let cs: HubVideo = hub_video_concat(cs1, cs2)
+    u("cat.subs" as Ptr, hub_video_sub_count(cs), 4)
+    let csub: HubSubtitle = hub_video_subtitle(cs)
+    u("cat.subs.b0" as Ptr, hub_subtitle_cue_start(csub as Ptr, 2) as I32, 520000)
+
+    # ================= ⑦ 像素格式转换 =================
+    # 灰度 → RGB：三通道同值
+    let gconv: HubVideo = hub_video_create(2 as U32, 2 as U32, 1 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let gimg: HubImage = hub_video_frame(gconv, 0 as U32)
+    ptr_write_u8(gimg.pixels.data, 40 as U8)
+    hub_video_set_delay(gconv, 0 as U32, 10000 as U32)
+    let g2: HubVideo = hub_video_convert(gconv, 3 as U8, HUB_IMG_FMT_RGB as U8)
+    u("conv.g2r.ptr" as Ptr, yes(g2.frame_count == 1 as U32), 1)
+    u("conv.g2r.r" as Ptr, px_r(g2, 0, 0, 0), 40)
+    u("conv.g2r.g" as Ptr, ptr_read_u8(hub_ptr_add(hub_video_frame_ptr(g2, 0 as U32), 1)) as I32, 40)
+    u("conv.g2r.delay" as Ptr, hub_video_delay(g2, 0 as U32) as I32, 10000)
+    # RGB → RGBA：alpha 补 255
+    let rv: HubVideo = hub_video_create(2 as U32, 1 as U32, 1 as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    let rimg: HubImage = hub_video_frame(rv, 0 as U32)
+    ptr_write_u8(hub_ptr_add(rimg.pixels.data, 0), 200 as U8)
+    ptr_write_u8(hub_ptr_add(rimg.pixels.data, 1), 100 as U8)
+    ptr_write_u8(hub_ptr_add(rimg.pixels.data, 2), 50 as U8)
+    hub_video_set_delay(rv, 0 as U32, 10000 as U32)
+    let r2a: HubVideo = hub_video_convert(rv, 4 as U8, HUB_IMG_FMT_RGBA as U8)
+    u("conv.r2a.ptr" as Ptr, yes(r2a.frame_count == 1 as U32), 1)
+    u("conv.r2a.a" as Ptr, ptr_read_u8(hub_ptr_add(hub_video_frame_ptr(r2a, 0 as U32), 3)) as I32, 255)
+    # RGB → GRAY：BT.601 (77*200+150*100+29*50+128)>>8 = 124
+    let r2g: HubVideo = hub_video_convert(rv, 1 as U8, HUB_IMG_FMT_GRAY as U8)
+    u("conv.r2g.ptr" as Ptr, yes(r2g.frame_count == 1 as U32), 1)
+    u("conv.r2g.v" as Ptr, ptr_read_u8(hub_video_frame_ptr(r2g, 0 as U32)) as I32, 124)
+    # RGBA（不透明）→ RGB 收；alpha 一旦不是 255 就明拒（不静默丢 alpha）
+    let ov: HubVideo = mk_v()
+    let o2r: HubVideo = hub_video_convert(ov, 3 as U8, HUB_IMG_FMT_RGB as U8)
+    u("conv.o2r.ptr" as Ptr, yes(o2r.frame_count == 4 as U32), 1)
+    let oimg: HubImage = hub_video_frame(ov, 0 as U32)
+    ptr_write_u8(hub_ptr_add(oimg.pixels.data, 3), 100 as U8)
+    let ov2: HubVideo = hub_video_convert(ov, 3 as U8, HUB_IMG_FMT_RGB as U8)
+    u("conv.rej.alpha" as Ptr, yes(ov2.frame_count == 0 as U32), 1)
+    # 不支持的组合：RGB → PAL
+    let pv2: HubVideo = hub_video_convert(rv, 3 as U8, HUB_IMG_FMT_PAL as U8)
+    u("conv.rej.pair" as Ptr, yes(pv2.frame_count == 0 as U32), 1)
+
+    # ================= ⑧ 收尾 =================
+    hub_video_free(v)
+    hub_video_free(v2)
+    hub_video_free(sv)
+    hub_video_free(tv)
+    hub_video_free(tv2)
+    hub_video_free(tv3)
+    hub_video_free(tv4)
+    hub_video_free(tv5)
+    hub_video_free(tv6)
+    hub_video_free(tv7)
+    hub_video_free(tv8)
+    hub_video_free(c1)
+    hub_video_free(c2)
+    hub_video_free(cv2)
+    hub_video_free(cw)
+    hub_video_free(cbad)
+    hub_video_free(ca)
+    hub_video_free(cb)
+    hub_video_free(cc)
+    hub_video_free(cd)
+    hub_video_free(ce)
+    hub_video_free(cs1)
+    hub_video_free(cs2)
+    hub_video_free(cs)
+    hub_video_free(g2)
+    hub_video_free(r2a)
+    hub_video_free(r2g)
+    hub_video_free(o2r)
+    hub_video_free(ov2)
+    hub_video_free(pv2)
+    hub_video_free(gconv)
+    hub_video_free(rv)
+    hub_video_free(ov)
+    when units != TO_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d：删一行等于降覆盖" as Ptr, units, TO_UNITS) as Ptr)
+    u("video_fx.units" as Ptr, yes(units == TO_UNITS), 1)
+    when fails != 0:
+        return 1
+    return 0

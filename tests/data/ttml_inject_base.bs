@@ -1,0 +1,646 @@
+# ================================================================
+# @title: TTML / IMSC 字幕编解码器（Timed Text Markup Language ⇄ HubSubtitle）
+# @layer: codec/video
+# @category: codec
+# @description: W3C TTML（MP4 timed text / IMSC 的 XML 语法）⇄ HubSubtitle。
+#   **只收能落进 IR 的东西**：`<p>` 的 begin/end 与文本本体。
+#   · 扫描：在文档里找 `<p`（下一字节必须是空白或 `>`），属性在标签内按 `name="value"`
+#     解析；取 `begin`、`end`（缺 end 时用 `dur` 相加）。两者缺一即明拒。
+#   · 时间表达式两条都收：**时钟** `hh:mm:ss[.fff…]` 与**偏移** `1.5s` / `250ms` /
+#     `2m` / `1h`（小数按十进制精确换算，四舍五入到 µs）。`hh:mm:ss:ff`（帧计时）
+#     需要 frameRate、`t`（tick）需要 tickRate —— 这两档明拒，不猜。
+#   · 文本：`<span>` 等标签剥掉、`<br>`/`<br/>` → 换行；实体收 XML 五义
+#     （amp/lt/gt/quot/apos）与数字引用（`&#NN;` / `&#xHH;`，编成 UTF-8）；
+#     其它具名实体明拒（与 VTT 清洗器同一条口径：未知实体不猜）。
+#     **不做 xml:space 折叠**：文本按原字节保留（与 ElementTree 的 .text/.tail 同口径）。
+#   · 明拒：end <= begin、时间语法坏、`<p` 没有收尾、未知实体、非良构 UTF-8 / NUL / CR
+#     （IR 层判）、一条 cue 都没有。
+#   · **编码**写规范形：XML 声明 + `<tt xmlns=…><body><div>`，每条
+#     `<p begin end>text</p>`；`& < >` 转义、换行写成 `<br/>`；时间写成
+#     `HH:MM:SS.mmm`（毫秒四舍五入，µs 到 ms 的损失如实记名）。
+# @related: L4-domain/media/hub_subtitle.bs, L4-domain/codec/video/timed_text.bs,
+#   L4-domain/codec/video/ass.bs, L4-domain/codec/video/srt.bs,
+#   L4-domain/codec/video/vtt.bs, L4-domain/codec/codec_registry.bs
+# @usage: hub_subtitle_free(ttml_decode(data, n))；ttml_encode(p) 返回 TTML 字节切片；
+#   codec_register(ttml_codec()) 后 codec_decode("ttml", data, n)；bash tests/run.sh ttml
+# @ai_keywords: TTML, IMSC, timed text, 字幕, XML, 实体, 时钟时间, 偏移时间, 解码, 编码
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/codec/video/timed_text.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const TTML_OK: I32 = 0
+const TTML_E: I32 = -1
+
+# ---------------------------------------------------------------
+# 一、字节小工具
+# ---------------------------------------------------------------
+fn ttml_at(data: Ptr, i: I32) -> I32:
+    return ptr_read_u8(hub_ptr_add(data, i)) as I32
+
+# XML 的空白四档：空格、制表、CR、LF（属性之间可以换行，ffmpeg 的 <p 后面就是换行）
+fn ttml_space(c: I32) -> Bool:
+    return c == 32 || c == 9 || c == 10 || c == 13
+
+fn ttml_digit(c: I32) -> Bool:
+    return c >= 48 && c <= 57
+
+# [pos,end) 里找字面量（返回起点，-1 找不到）
+fn ttml_find(data: Ptr, pos: I32, end: I32, lit: Ptr) -> I32:
+    let l: I32 = hub_strlen(lit)
+    let i: I32 = pos
+    loop:
+        when i + l > end:
+            return -1
+        when tt_prefix(hub_ptr_add(data, i), l, lit):
+            return i
+        i = i + 1
+    return -1
+
+# 从 '<' 起找标签的 '>'（引号里的 '>' 不算）；-1 = 未收尾
+fn ttml_tag_end(data: Ptr, pos: I32, end: I32) -> I32:
+    let i: I32 = pos + 1
+    let quote: I32 = 0
+    loop:
+        when i >= end:
+            return -1
+        let c: I32 = ttml_at(data, i)
+        when quote != 0:
+            when c == quote:
+                quote = 0
+        else:
+            when c == 34 || c == 39:
+                quote = c
+            else when c == 62:
+                return i
+        i = i + 1
+    return -1
+
+# 标签 [ts,te] 内属性 name 的值区间写进 out（off/len 两格）；-1 = 没有。
+fn ttml_attr(data: Ptr, ts: I32, te: I32, name: Ptr, out: Ptr) -> I32:
+    let i: I32 = ts + 1
+    # 跳过标签名
+    loop:
+        when i >= te:
+            return -1
+        let c: I32 = ttml_at(data, i)
+        when ttml_space(c) || c == 62 || c == 47:
+            break
+        i = i + 1
+    loop:
+        when i >= te:
+            return -1
+        # 跳空白
+        loop:
+            when i >= te:
+                return -1
+            let c2: I32 = ttml_at(data, i)
+            when ttml_space(c2) == false:
+                break
+            i = i + 1
+        when ttml_at(data, i) == 62 || ttml_at(data, i) == 47:
+            return -1
+        # 属性名
+        let ns: I32 = i
+        loop:
+            when i >= te:
+                return -1
+            let c3: I32 = ttml_at(data, i)
+            when c3 == 61 || ttml_space(c3):
+                break
+            i = i + 1
+        let ne: I32 = i
+        # 跳过空白等 '='
+        loop:
+            when i >= te:
+                return -1
+            when ttml_at(data, i) == 61:
+                break
+            when ttml_space(ttml_at(data, i)) == false:
+                return -1
+            i = i + 1
+        i = i + 1
+        loop:
+            when i >= te:
+                return -1
+            when ttml_space(ttml_at(data, i)) == false:
+                break
+            i = i + 1
+        when i >= te:
+            return -1
+        let q: I32 = ttml_at(data, i)
+        let vs: I32 = 0
+        let ve: I32 = 0
+        when q == 34 || q == 39:
+            i = i + 1
+            vs = i
+            loop:
+                when i >= te:
+                    return -1
+                when ttml_at(data, i) == q:
+                    break
+                i = i + 1
+            ve = i
+            i = i + 1
+        else:
+            vs = i
+            loop:
+                when i >= te:
+                    break
+                let c4: I32 = ttml_at(data, i)
+                when ttml_space(c4) || c4 == 62:
+                    break
+                i = i + 1
+            ve = i
+        # 名字相等？
+        let nl: I32 = hub_strlen(name)
+        when ne - ns == nl:
+            let hit: I32 = 1
+            let k: I32 = 0
+            loop:
+                when k >= nl:
+                    break
+                when ttml_at(data, ns + k) != ttml_at(name, k):
+                    hit = 0
+                k = k + 1
+            when hit == 1:
+                ptr_write_i32(out, vs)
+                ptr_write_i32(hub_ptr_add(out, 4), ve - vs)
+                return 0
+    return -1
+
+# ---------------------------------------------------------------
+# 二、时间表达式：时钟 或 偏移
+# ---------------------------------------------------------------
+# 十进制小数（digits[.digits]）→ 乘 scale 再除以 10^fd，四舍五入。
+fn ttml_frac_us(intp: I64, fr: I64, fd: I32, scale: I64) -> I64:
+    let den: I64 = 1 as I64
+    let k: I32 = 0
+    loop:
+        when k >= fd:
+            break
+        den = den * 10 as I64
+        k = k + 1
+    let total: I64 = intp * den + fr
+    return (total * scale + den / 2 as I64) / den
+
+# 一个时钟分量（纯数字）→ I64；遇到非数字就停，交回新位置。
+fn ttml_num(data: Ptr, pos: I32, end: I32, val: Ptr) -> I32:
+    let v: I64 = 0 as I64
+    let i: I32 = pos
+    loop:
+        when i >= end:
+            break
+        let c: I32 = ttml_at(data, i)
+        when ttml_digit(c) == false:
+            break
+        v = v * 10 as I64 + (c - 48) as I64
+        i = i + 1
+    ptr_write_i64(val, v)
+    return i
+
+fn ttml_time(data: Ptr, off: I32, len: I32) -> I64:
+    when len <= 0:
+        return -1 as I64
+    let end: I32 = off + len
+    # 有 ':' ⇒ 时钟时间
+    let has_colon: Bool = false
+    let i: I32 = off
+    loop:
+        when i >= end:
+            break
+        when ttml_at(data, i) == 58:
+            has_colon = true
+        i = i + 1
+    let vc: Ptr = hub_calloc(1, 8 as U64)
+    when vc == null:
+        return -1 as I64
+    when has_colon:
+        # hh:mm:ss[.fff]；四段（帧计时）明拒
+        let h: I32 = ttml_num(data, off, end, vc)
+        when h >= end || ttml_at(data, h) != 58:
+            hub_free(vc)
+            return -1 as I64
+        let hh: I64 = ptr_read_i64(vc)
+        let m: I32 = ttml_num(data, h + 1, end, vc)
+        when m >= end || ttml_at(data, m) != 58:
+            hub_free(vc)
+            return -1 as I64
+        let mm: I64 = ptr_read_i64(vc)
+        let sp: I32 = ttml_num(data, m + 1, end, vc)
+        let ss: I64 = ptr_read_i64(vc)
+        when mm >= 60 as I64 || ss >= 60 as I64:
+            hub_free(vc)
+            return -1 as I64
+        let us: I64 = (hh * 3600 as I64 + mm * 60 as I64 + ss) * 1000000 as I64
+        when sp < end && ttml_at(data, sp) == 46:
+            let fp: I32 = sp + 1
+            let fv: I64 = 0 as I64
+            let fd: I32 = 0
+            let k: I32 = fp
+            loop:
+                when k >= end:
+                    break
+                let c: I32 = ttml_at(data, k)
+                when ttml_digit(c) == false:
+                    hub_free(vc)
+                    return -1 as I64
+                fv = fv * 10 as I64 + (c - 48) as I64
+                fd = fd + 1
+                k = k + 1
+            when fd == 0 || fd > 9:
+                hub_free(vc)
+                return -1 as I64
+            us = us + ttml_frac_us(0 as I64, fv, fd, 1000000)
+        else when sp != end:
+            hub_free(vc)
+            return -1 as I64
+        when sp < end && ttml_at(data, sp) == 58:
+            hub_free(vc)
+            return -1 as I64                 # hh:mm:ss:ff 帧计时：没有 frameRate，不猜
+        hub_free(vc)
+        return us
+    # 偏移时间：数字[.数字] + 单位
+    let ip: I32 = ttml_num(data, off, end, vc)
+    let iv: I64 = ptr_read_i64(vc)
+    let fv: I64 = 0 as I64
+    let fd: I32 = 0
+    let up: I32 = ip
+    when ip < end && ttml_at(data, ip) == 46:
+        let k: I32 = ip + 1
+        loop:
+            when k >= end:
+                break
+            let c: I32 = ttml_at(data, k)
+            when ttml_digit(c) == false:
+                break
+            fv = fv * 10 as I64 + (c - 48) as I64
+            fd = fd + 1
+            k = k + 1
+        up = k
+    let scale: I64 = 0 as I64
+    let ul: I32 = end - up
+    when ul == 1 && ttml_at(data, up) == 104:      # h
+        scale = 3600000000 as I64
+    when ul == 1 && ttml_at(data, up) == 109:      # m
+        scale = 60000000 as I64
+    when ul == 1 && ttml_at(data, up) == 115:      # s
+        scale = 1000000 as I64
+    when ul == 2 && ttml_at(data, up) == 109 && ttml_at(data, up + 1) == 115:   # ms
+        scale = 1000 as I64
+    hub_free(vc)
+    when scale == 0 as I64:
+        return -1 as I64                 # f/t 单位需要 frameRate/tickRate，不猜
+    return ttml_frac_us(iv, fv, fd, scale)
+
+# ---------------------------------------------------------------
+# 三、文本：标签剥掉、br 换行、实体解码
+# ---------------------------------------------------------------
+# 码点 → UTF-8 写进 out；交回字节数，-1 = 越界码点。
+fn ttml_utf8(cp: I32, out: Ptr) -> I32:
+    when cp < 0 || cp > 1114111:
+        return -1
+    when cp < 128:
+        ptr_write_u8(out, cp as U8)
+        return 1
+    when cp < 2048:
+        ptr_write_u8(out, (192 | (cp >> 6)) as U8)
+        ptr_write_u8(hub_ptr_add(out, 1), (128 | (cp & 63)) as U8)
+        return 2
+    when cp < 65536:
+        ptr_write_u8(out, (224 | (cp >> 12)) as U8)
+        ptr_write_u8(hub_ptr_add(out, 1), (128 | ((cp >> 6) & 63)) as U8)
+        ptr_write_u8(hub_ptr_add(out, 2), (128 | (cp & 63)) as U8)
+        return 3
+    ptr_write_u8(out, (240 | (cp >> 18)) as U8)
+    ptr_write_u8(hub_ptr_add(out, 1), (128 | ((cp >> 12) & 63)) as U8)
+    ptr_write_u8(hub_ptr_add(out, 2), (128 | ((cp >> 6) & 63)) as U8)
+    ptr_write_u8(hub_ptr_add(out, 3), (128 | (cp & 63)) as U8)
+    return 4
+
+# 实体 [amp, semicolon) → 写出字节数；-1 = 未知。
+fn ttml_entity(data: Ptr, ns: I32, ne: I32, out: Ptr) -> I32:
+    let l: I32 = ne - ns
+    when l == 3 && ttml_at(data, ns) == 97 && ttml_at(data, ns + 1) == 109 && ttml_at(data, ns + 2) == 112:
+        when out != null:
+            ptr_write_u8(out, 38 as U8)
+        return 1
+    when l == 2 && ttml_at(data, ns) == 108 && ttml_at(data, ns + 1) == 116:
+        when out != null:
+            ptr_write_u8(out, 60 as U8)
+        return 1
+    when l == 2 && ttml_at(data, ns) == 103 && ttml_at(data, ns + 1) == 116:
+        when out != null:
+            ptr_write_u8(out, 62 as U8)
+        return 1
+    when l == 4 && ttml_at(data, ns) == 113 && ttml_at(data, ns + 1) == 117 && ttml_at(data, ns + 2) == 111 && ttml_at(data, ns + 3) == 116:
+        when out != null:
+            ptr_write_u8(out, 34 as U8)
+        return 1
+    when l == 4 && ttml_at(data, ns) == 97 && ttml_at(data, ns + 1) == 112 && ttml_at(data, ns + 2) == 111 && ttml_at(data, ns + 3) == 115:
+        when out != null:
+            ptr_write_u8(out, 39 as U8)
+        return 1
+    # 数字引用 &#NN; / &#xHH;
+    when l >= 2 && ttml_at(data, ns) == 35:
+        let hex: Bool = ttml_at(data, ns + 1) == 120
+        let k: I32 = ns + 1
+        when hex:
+            k = k + 1
+        let cp: I32 = 0
+        let nd: I32 = 0
+        loop:
+            when k >= ne:
+                break
+            let c: I32 = ttml_at(data, k)
+            let d: I32 = -1
+            when ttml_digit(c):
+                d = c - 48
+            when hex && c >= 65 && c <= 70:
+                d = c - 55
+            when hex && c >= 97 && c <= 102:
+                d = c - 87
+            when d < 0:
+                return -1
+            when hex:
+                cp = cp * 16 + d
+            else:
+                cp = cp * 10 + d
+            nd = nd + 1
+            k = k + 1
+        when nd == 0:
+            return -1
+        when out == null:
+            let cell: Ptr = hub_calloc(1, 4 as U64)
+            when cell == null:
+                return -1
+            let w: I32 = ttml_utf8(cp, cell)
+            hub_free(cell)
+            return w
+        return ttml_utf8(cp, out)
+    return -1
+
+# 文本区间 [cs,ce) → out（null 只数）；交回字节数，-1 = 语法坏。
+fn ttml_text(data: Ptr, cs: I32, ce: I32, out: Ptr) -> I32:
+    let i: I32 = cs
+    let w: I32 = 0
+    loop:
+        when i >= ce:
+            break
+        let c: I32 = ttml_at(data, i)
+        when c == 60:
+            let te: I32 = ttml_tag_end(data, i, ce)
+            when te < 0:
+                return TTML_E
+            # <br> / <br/> → 换行
+            when i + 3 <= te && ttml_at(data, i + 1) == 98 && ttml_at(data, i + 2) == 114:
+                when out != null:
+                    ptr_write_u8(hub_ptr_add(out, w), 10 as U8)
+                w = w + 1
+            i = te + 1
+        else when c == 38:
+            let semi: I32 = i + 1
+            loop:
+                when semi >= ce || semi - i > 12:
+                    return TTML_E
+                when ttml_at(data, semi) == 59:
+                    break
+                semi = semi + 1
+            let add: I32 = ttml_entity(data, i + 1, semi, out_w(out, w))
+            when add < 0:
+                return TTML_E
+            w = w + add
+            i = semi + 1
+        else:
+            when out != null:
+                ptr_write_u8(hub_ptr_add(out, w), c as U8)
+            w = w + 1
+            i = i + 1
+    return w
+
+# 实体写出位置：out 非空时是 out+w，否则 null。
+fn out_w(out: Ptr, w: I32) -> Ptr:
+    when out == null:
+        return null
+    return hub_ptr_add(out, w)
+
+# ---------------------------------------------------------------
+# 四、两趟扫描
+# ---------------------------------------------------------------
+fn ttml_scan(data: Ptr, n: I32, caps: Ptr, p: Ptr) -> I32:
+    let pos: I32 = 0
+    let cues: I32 = 0
+    let tbytes: I32 = 0
+    let ac: Ptr = hub_calloc(1, 8 as U64)
+    when ac == null:
+        return TTML_E
+    loop:
+        let st: I32 = ttml_find(data, pos, n, "<p" as Ptr)
+        when st < 0:
+            break
+        let after: I32 = st + 2
+        let ok: Bool = after < n && (ttml_space(ttml_at(data, after)) || ttml_at(data, after) == 62 || ttml_at(data, after) == 47)
+        when ok == false:
+            pos = st + 2
+            continue
+        let te: I32 = ttml_tag_end(data, st, n)
+        when te < 0:
+            hub_free(ac)
+            return TTML_E
+        let bp: I32 = ttml_attr(data, st, te, "begin" as Ptr, ac)
+        let bo: I32 = ptr_read_i32(ac)
+        let bl: I32 = ptr_read_i32(hub_ptr_add(ac, 4))
+        let ep: I32 = ttml_attr(data, st, te, "end" as Ptr, ac)
+        let eo: I32 = ptr_read_i32(ac)
+        let el: I32 = ptr_read_i32(hub_ptr_add(ac, 4))
+        let dp: I32 = ttml_attr(data, st, te, "dur" as Ptr, ac)
+        let d_off: I32 = ptr_read_i32(ac)
+        let dl: I32 = ptr_read_i32(hub_ptr_add(ac, 4))
+        when bp != 0:
+            hub_free(ac)
+            return TTML_E
+        when ep != 0 && dp != 0:
+            hub_free(ac)
+            return TTML_E
+        let b_us: I64 = ttml_time(data, bo, bl)
+        let e_us: I64 = -1 as I64
+        when ep == 0:
+            e_us = ttml_time(data, eo, el)
+        when ep != 0 && dp == 0:
+            let d_us: I64 = ttml_time(data, d_off, dl)
+            when b_us >= 0 as I64 && d_us > 0 as I64:
+                e_us = b_us + d_us
+        when b_us < 0 as I64 || e_us <= b_us:
+            hub_free(ac)
+            return TTML_E
+        let cs: I32 = te + 1
+        let ce: I32 = ttml_find(data, cs, n, "</p>" as Ptr)
+        when ce < 0:
+            hub_free(ac)
+            return TTML_E
+        let tl: I32 = ttml_text(data, cs, ce, null)
+        when tl < 0:
+            hub_free(ac)
+            return TTML_E
+        when tl > 0:
+            when p == null:
+                cues = cues + 1
+                tbytes = tbytes + tl
+            else:
+                let tmp: Ptr = hub_calloc(1, (tl + 1) as U64)
+                when tmp == null:
+                    hub_free(ac)
+                    return TTML_E
+                let got: I32 = ttml_text(data, cs, ce, tmp)
+                when got != tl:
+                    hub_free(tmp)
+                    hub_free(ac)
+                    return TTML_E
+                let rc: I32 = hub_subtitle_append(p, b_us as U64, e_us as U64, tmp, tl)
+                hub_free(tmp)
+                when rc < 0:
+                    hub_free(ac)
+                    return TTML_E
+        pos = ce + 4
+    hub_free(ac)
+    when p == null:
+        ptr_write_i32(caps, cues)
+        ptr_write_i32(hub_ptr_add(caps, 4), tbytes)
+    return TTML_OK
+
+fn ttml_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n <= 0:
+        return null
+    let caps: Ptr = hub_calloc(1, 8 as U64)
+    when caps == null:
+        return null
+    let rc: I32 = ttml_scan(data, n, caps, null)
+    let nc: I32 = ptr_read_i32(caps)
+    let tb: I32 = ptr_read_i32(hub_ptr_add(caps, 4))
+    let p: Ptr = null
+    when rc == TTML_OK && nc > 0:
+        p = hub_subtitle_new(HUB_SUB_FMT_TTML, nc, tb)
+    when p != null:
+        when ttml_scan(data, n, caps, p) != TTML_OK:
+            hub_subtitle_free(p)
+            p = null
+    hub_free(caps)
+    return p
+
+# ---------------------------------------------------------------
+# 五、编码：规范形 TTML
+# ---------------------------------------------------------------
+# HH:MM:SS.mmm（毫秒四舍五入）；13 字节定宽。
+fn ttml_wtime(buf: Ptr, us: I64) -> I32:
+    let ms: I64 = (us + 500 as I64) / 1000 as I64
+    let h: I32 = (ms / 3600000 as I64) as I32
+    let m: I32 = ((ms / 60000 as I64) % 60 as I64) as I32
+    let s: I32 = ((ms / 1000 as I64) % 60 as I64) as I32
+    let f: I32 = (ms % 1000 as I64) as I32
+    let q: I32 = 0
+    q = ttml_w2(buf, q, h)
+    ptr_write_u8(ptr_add(buf, q), 58 as U8)
+    q = q + 1
+    q = ttml_w2(buf, q, m)
+    ptr_write_u8(ptr_add(buf, q), 58 as U8)
+    q = q + 1
+    q = ttml_w2(buf, q, s)
+    ptr_write_u8(ptr_add(buf, q), 46 as U8)
+    q = q + 1
+    ptr_write_u8(ptr_add(buf, q), (48 + (f / 100) % 10) as U8)
+    ptr_write_u8(ptr_add(buf, q + 1), (48 + (f / 10) % 10) as U8)
+    ptr_write_u8(ptr_add(buf, q + 2), (48 + f % 10) as U8)
+    return q + 3
+
+fn ttml_w2(buf: Ptr, pos: I32, v: I32) -> I32:
+    ptr_write_u8(ptr_add(buf, pos), (48 + (v / 10) % 10) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 1), (48 + v % 10) as U8)
+    return pos + 2
+
+fn ttml_encode(p: Ptr) -> HubSlice:
+    let empty: HubSlice = slice_create(1 as U8, 0)
+    when hub_subtitle_ok(p) == false:
+        return empty
+    when (*(p as *HubSubtitle)).format != HUB_SUB_FMT_TTML as U8 && (*(p as *HubSubtitle)).format != HUB_SUB_FMT_UNDECLARED as U8:
+        return empty
+    let cnt: I32 = hub_subtitle_count(p)
+    when cnt <= 0:
+        return empty
+    let head: Ptr = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<tt xmlns=\"http://www.w3.org/ns/ttml\">\n<body>\n<div>\n" as Ptr
+    let hlen: I32 = hub_strlen(head)
+    let cap: I64 = hlen as I64 + 64 as I64
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        # 每条：<p begin="…" end="…"> 文本（& 转义最多 ×6） </p>\n
+        cap = cap + 64 as I64 + (hub_subtitle_cue_text_len(p, i) as I64) * 6 as I64
+        i = i + 1
+    when cap > 2147483000 as I64:
+        return empty
+    let out: HubSlice = slice_create(1 as U8, cap as I32)
+    when out.data == null:
+        return empty
+    let b: Ptr = out.data
+    hub_memcpy(b, head, hlen as U64)
+    let pos: I32 = hlen
+    i = 0
+    loop:
+        when i >= cnt:
+            break
+        let st: U64 = hub_subtitle_cue_start(p, i)
+        let en: U64 = hub_subtitle_cue_end(p, i)
+        let tl: I32 = hub_subtitle_cue_text_len(p, i)
+        let txt: Ptr = hub_calloc(1, (tl + 1) as U64)
+        when txt == null:
+            slice_free(out)
+            return empty
+        when hub_subtitle_cue_text(p, i, txt, tl + 1) != tl:
+            hub_free(txt)
+            slice_free(out)
+            return empty
+        hub_memcpy(ptr_add(b, pos), "<p begin=\"" as Ptr, 10 as U64)
+        pos = pos + 10
+        pos = pos + ttml_wtime(ptr_add(b, pos), st as I64)
+        hub_memcpy(ptr_add(b, pos), "\" end=\"" as Ptr, 7 as U64)
+        pos = pos + 7
+        pos = pos + ttml_wtime(ptr_add(b, pos), en as I64)
+        hub_memcpy(ptr_add(b, pos), "\">" as Ptr, 2 as U64)
+        pos = pos + 2
+        let k: I32 = 0
+        loop:
+            when k >= tl:
+                break
+            let c: I32 = ptr_read_u8(ptr_add(txt, k)) as I32
+            when c == 38:
+                hub_memcpy(ptr_add(b, pos), "&amp;" as Ptr, 5 as U64)
+                pos = pos + 5
+            else when c == 60:
+                hub_memcpy(ptr_add(b, pos), "&lt;" as Ptr, 4 as U64)
+                pos = pos + 4
+            else when c == 62:
+                hub_memcpy(ptr_add(b, pos), "&gt;" as Ptr, 4 as U64)
+                pos = pos + 4
+            else when c == 10:
+                hub_memcpy(ptr_add(b, pos), "<br/>" as Ptr, 5 as U64)
+                pos = pos + 5
+            else:
+                ptr_write_u8(ptr_add(b, pos), c as U8)
+                pos = pos + 1
+            k = k + 1
+        hub_memcpy(ptr_add(b, pos), "</p>\n" as Ptr, 5 as U64)
+        pos = pos + 5
+        hub_free(txt)
+        i = i + 1
+    hub_memcpy(ptr_add(b, pos), "</div>\n</body>\n</tt>\n" as Ptr, 21 as U64)
+    pos = pos + 21
+    out.len = pos as U32
+    return out
+
+fn ttml_codec() -> Codec:
+    return codec_create("ttml" as Ptr, "ttml,dfxp,xml" as Ptr, "ttml" as Ptr, ttml_decode, ttml_encode)

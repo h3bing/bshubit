@@ -1,0 +1,150 @@
+# ================================================================
+# @title: qwen_real 探针 — 真 GGUF 模型上的配置 / tokenizer / 前向 / 生成
+# @layer: tests
+# @category: probe
+# @description: 不进 run.sh 的活体探针（需要外部模型文件，不在仓里）。
+#   用法: QWEN_GGUF=<model.gguf> [QWEN_GEN=<n>] bin/bshost tests/probe/qwen_real.bs --run
+#   打印：qwen_cfg_from_gguf 的结构参数、BPE 编解码往返、带 1GB 权重缓存的
+#   prefill 与逐步解码耗时、以及可选的 ChatML 对话生成结果。
+#   读数口径：时间是 ptr_time_now（秒级）。
+# @related: L4-domain/ai-ml/hub_qwen.bs, hub_gguf.bs, hub_bpe.bs, hub_nn.bs
+# @ai_keywords: Qwen2, 真模型, 探针, prefill, 生成, 权重缓存
+# @usage: QWEN_GGUF=/path/model.gguf QWEN_GEN=2 bin/bshost tests/probe/qwen_real.bs --run
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/ai-ml/hub_gguf.bs"
+import "L4-domain/ai-ml/hub_bpe.bs"
+import "L4-domain/ai-ml/hub_nn.bs"
+import "L4-domain/ai-ml/hub_qwen.bs"
+
+fn yes(x: Bool) -> I32:
+    when x:
+        return 1
+    return 0
+
+# HubSlice → 连续 I32 数组
+fn to_arr(sl: HubSlice) -> Ptr:
+    let n: I32 = sl.len as I32
+    let arr: Ptr = ptr_calloc(n as U64, 4 as U64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_i32(ptr_add(arr, i * 4), ptr_read_i32(slice_get(sl, i)))
+        i = i + 1
+    return arr
+
+fn main() -> I32:
+    let path: Ptr = proc_env_get("QWEN_GGUF" as Ptr)
+    when path == 0 as Ptr:
+        hub_println("usage: QWEN_GGUF=<model.gguf> [QWEN_GEN=<n>] bin/bshost tests/probe/qwen_real.bs --run" as Ptr)
+        return 2
+    let g: Ptr = gguf_open(path)
+    when g == 0:
+        hub_println("!! gguf_open 失败" as Ptr)
+        return 1
+    let cfgp: Ptr = ptr_calloc(1 as U64, QWEN_CFG_SIZE as U64)
+    when qwen_cfg_from_gguf(g, cfgp) != 0:
+        hub_println("!! qwen_cfg_from_gguf 失败" as Ptr)
+        gguf_free(g)
+        ptr_free(cfgp)
+        return 1
+    let cfg: QwenCfg = *(cfgp as *QwenCfg)
+    hub_println(hub_format("cfg layers=%d hidden=%d ffn=%d heads=%d/%d hd=%d vocab=%d eps1e6=%d rope=%d" as Ptr,
+        cfg.n_layer, cfg.hidden, cfg.ffn, cfg.n_head, cfg.n_kv, cfg.head_dim,
+        cfg.vocab, (cfg.eps * 1000000.0 as F32) as I32, cfg.rope_base as I32) as Ptr)
+    # ---- tokenizer ----
+    let b: Ptr = bpe_create(g)
+    let sl: HubSlice = slice_create(4 as U8, 256)
+    let txt: Ptr = "Hello, world! 你好" as Ptr
+    let erc: I32 = bpe_encode(b, txt, sl as Ptr)
+    let arr: Ptr = to_arr(sl)
+    let dec: Ptr = ptr_calloc(256 as U64, 1 as U64)
+    let dn: I32 = bpe_decode(b, arr, sl.len as I32, dec, 256)
+    hub_println(hub_format("tok rc=%d n=%d dec=%d eq=%d" as Ptr, erc, sl.len as I32, dn,
+        yes(hub_str_eq(dec, txt))) as Ptr)
+    # 特殊 token：<|im_start|> 解析成一个 token，不解析是多个
+    let sl2: HubSlice = slice_create(4 as U8, 32)
+    bpe_encode_ex(b, "<|im_start|>hi" as Ptr, sl2 as Ptr, 1)
+    let sl3: HubSlice = slice_create(4 as U8, 32)
+    bpe_encode(b, "<|im_start|>hi" as Ptr, sl3 as Ptr)
+    hub_println(hub_format("special n=%d plain_n=%d id0=%d" as Ptr, sl2.len as I32, sl3.len as I32,
+        ptr_read_i32(slice_get(sl2, 0))) as Ptr)
+    slice_free(sl2)
+    slice_free(sl3)
+    # ---- 权重缓存 + prefill ----
+    let wc: I32 = gguf_weight_cache_set(g, 1000000000 as I64)
+    let c1: Ptr = qwen_cache_new(cfg, 16)
+    let lg: Ptr = ptr_calloc(cfg.vocab as U64, 4 as U64)
+    let np: I32 = 4
+    let ids: Ptr = ptr_calloc(np as U64, 4 as U64)
+    let i: I32 = 0
+    loop:
+        when i >= np:
+            break
+        ptr_write_i32(ptr_add(ids, i * 4), ptr_read_i32(ptr_add(arr, i * 4)))
+        i = i + 1
+    let t0: I64 = ptr_time_now()
+    let prc: I32 = qwen_prefill(g, cfg, ids, np, 0, c1, lg)
+    let t1: I64 = ptr_time_now()
+    hub_println(hub_format("prefill rc=%d t=%d argmax=%d" as Ptr, prc, (t1 - t0) as I32,
+        qwen_argmax(lg, cfg.vocab)) as Ptr)
+    let t2: I64 = ptr_time_now()
+    let f0: I32 = qwen_forward(g, cfg, ptr_read_i32(ptr_add(arr, 0)), np, c1, lg)
+    let f1: I32 = qwen_forward(g, cfg, ptr_read_i32(ptr_add(arr, 4)), np + 1, c1, lg)
+    let t3: I64 = ptr_time_now()
+    hub_println(hub_format("decode2 rc=%d %d t=%d wcache=%d entries=%d used_mb=%d" as Ptr,
+        f0, f1, (t3 - t2) as I32, wc, gguf_weight_cache_entries(g),
+        (gguf_weight_cache_used(g) / 1048576 as I64) as I32) as Ptr)
+    # ---- 可选：ChatML 对话生成 ----
+    let gen_s: Ptr = proc_env_get("QWEN_GEN" as Ptr)
+    when gen_s != 0 as Ptr:
+        let n_new: I32 = 0
+        let gl: I32 = hub_strlen(gen_s)
+        let gi: I32 = 0
+        loop:
+            when gi >= gl:
+                break
+            let ch: I32 = ptr_read_u8(ptr_add(gen_s, gi)) as I32
+            when ch >= 48 && ch <= 57:
+                n_new = n_new * 10 + (ch - 48)
+            gi = gi + 1
+        let cb: Ptr = ptr_calloc(512 as U64, 1 as U64)
+        qwen_chatml_prompt(0 as Ptr, "Say hi in one word." as Ptr, cb, 512)
+        let csl: HubSlice = slice_create(4 as U8, 512)
+        bpe_encode_ex(b, cb, csl as Ptr, 1)
+        let cids: Ptr = to_arr(csl)
+        let ncid: I32 = csl.len as I32
+        let rout: Ptr = ptr_calloc((ncid + n_new) as U64, 4 as U64)
+        let rng: Ptr = nn_rng_new(42)
+        let t4: I64 = ptr_time_now()
+        let eos_id: I32 = gguf_meta_i64(g, "tokenizer.ggml.eos_token_id" as Ptr) as I32
+        let gn: I32 = qwen_generate_ex(g, cfg, cids, ncid, n_new, 0.2 as F32, 20, 0.9 as F32, eos_id, rng, rout)
+        let t5: I64 = ptr_time_now()
+        let text: Ptr = ptr_calloc(1024 as U64, 1 as U64)
+        let ng: I32 = gn - ncid
+        when ng > 0 && ptr_read_i32(ptr_add(rout, (gn - 1) * 4)) == eos_id:
+            ng = ng - 1   # 显示时去掉 eos 本身
+        let tn: I32 = bpe_decode(b, ptr_add(rout, ncid * 4), ng, text, 1024)
+        hub_println(hub_format("chat gen=%d text=%d t=%d" as Ptr, gn, tn, (t5 - t4) as I32) as Ptr)
+        hub_println(text)
+        nn_rng_free(rng)
+        ptr_free(text)
+        ptr_free(rout)
+        ptr_free(cids)
+        slice_free(csl)
+        ptr_free(cb)
+    qwen_cache_free(c1)
+    ptr_free(lg)
+    ptr_free(ids)
+    ptr_free(dec)
+    ptr_free(arr)
+    slice_free(sl)
+    bpe_free(b)
+    ptr_free(cfgp)
+    gguf_free(g)
+    return 0

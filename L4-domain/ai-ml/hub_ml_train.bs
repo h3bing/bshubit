@@ -17,12 +17,15 @@ import "L4-domain/ai-ml/hub_tensor.bs"
 import "L4-domain/ai-ml/hub_tensor_ops.bs"
 import "L4-domain/ai-ml/hub_sparse_tensor.bs"
 import "L4-domain/ai-ml/hub_ml_model.bs"
+import "L4-domain/ai-ml/hub_ml_safetensors.bs"
 
 extern fn hub_sqrt(x: F64) -> F64
+extern fn hub_cos(x: F64) -> F64
 
 # 优化器类型
 const HUB_OPT_SGD = 0
 const HUB_OPT_ADAM = 1
+const HUB_OPT_SGD_MOM = 2   # 动量 SGD（动量缓冲复用 m_state 槽）
 
 view HubOptimizer:
     header: HubHeader @ 0      # HUB_OPTIMIZER
@@ -53,6 +56,7 @@ view HubTrainCtx:
     log_every: I32 @ 48
     last_loss: F32 @ 52
     best_loss: F32 @ 56
+    no_improve: I32 @ 60        # 连续未改善的 epoch 数（早停用）
     model: Ptr @ 64            # HubMlModel 指针
     optimizer: HubOptimizer @ 72
 
@@ -83,6 +87,125 @@ fn hub_optimizer_create(kind: U8, lr: F32, n_params: I32) -> HubOptimizer:
         o.v_state = 0 as Ptr
     return o
 
+# ----------------------------------------------------------------
+# 优化器状态持久化（checkpoint）：超参 + step + 每槽 m/v
+# ----------------------------------------------------------------
+# 存成 safetensors：kind/step/nslots 是 I32 标量，lr/beta1/beta2/eps/wd 是 F32 标量，
+# 每个有状态的槽存 "m.<i>" / "v.<i>"。读回时张量被克隆出模型容器，容器随即释放。
+
+fn hub_optimizer_save(o: HubOptimizer, path: Ptr) -> I32:
+    when path == 0 as Ptr:
+        return -1
+    let fv: HubMlModel = hub_ml_model_create("optimizer" as Ptr, HUB_ML_MODEL_DENSE as U8)
+    let fp: Ptr = ptr_calloc(1 as U64, HUB_ML_MODEL_SIZE as U64)
+    when fp == 0 as Ptr:
+        return -1
+    *(fp as *HubMlModel) = fv
+    let rc: I32 = 0
+    let ki: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_I32 as U8)
+    ptr_write_i32(ki.data.data, o.kind as I32)
+    when hub_ml_model_add_dense_p(fp, "kind" as Ptr, ki) < 0:
+        rc = -1
+    let kstep: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_I32 as U8)
+    ptr_write_i32(kstep.data.data, o.step as I32)
+    when hub_ml_model_add_dense_p(fp, "step" as Ptr, kstep) < 0:
+        rc = -1
+    let kn: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_I32 as U8)
+    ptr_write_i32(kn.data.data, o.n_slots)
+    when hub_ml_model_add_dense_p(fp, "nslots" as Ptr, kn) < 0:
+        rc = -1
+    let vi: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(vi, 0, o.lr)
+    hub_ml_model_add_dense_p(fp, "lr" as Ptr, vi)
+    let vb1: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(vb1, 0, o.beta1)
+    hub_ml_model_add_dense_p(fp, "beta1" as Ptr, vb1)
+    let vb2: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(vb2, 0, o.beta2)
+    hub_ml_model_add_dense_p(fp, "beta2" as Ptr, vb2)
+    let vep: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(vep, 0, o.eps)
+    hub_ml_model_add_dense_p(fp, "eps" as Ptr, vep)
+    let vwd: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(vwd, 0, o.weight_decay)
+    hub_ml_model_add_dense_p(fp, "wd" as Ptr, vwd)
+    let i: I32 = 0
+    loop:
+        when i >= o.n_slots:
+            break
+        when o.m_state != 0:
+            let mp2: Ptr = *(ptr_add(o.m_state, i * 8) as *Ptr)
+            when mp2 != 0 as Ptr:
+                let nm: Ptr = hub_format("m.%d" as Ptr, i) as Ptr
+                hub_ml_model_add_dense_p(fp, nm, hub_tensor_clone(*(mp2 as *HubTensor)))
+                ptr_free(nm)
+        when o.v_state != 0:
+            let vp2: Ptr = *(ptr_add(o.v_state, i * 8) as *Ptr)
+            when vp2 != 0 as Ptr:
+                let nm2: Ptr = hub_format("v.%d" as Ptr, i) as Ptr
+                hub_ml_model_add_dense_p(fp, nm2, hub_tensor_clone(*(vp2 as *HubTensor)))
+                ptr_free(nm2)
+        i = i + 1
+    when rc == 0:
+        rc = hub_safetensors_save(fp, path)
+    hub_ml_model_free(fp)
+    return rc
+
+# 读 checkpoint；失败回一个 n_slots=0 的空优化器（调用方判）。
+fn hub_optimizer_load(path: Ptr) -> HubOptimizer:
+    let empty: HubOptimizer = hub_optimizer_create(HUB_OPT_SGD as U8, 0.0 as F32, 0)
+    when path == 0 as Ptr:
+        return empty
+    let mp: Ptr = hub_safetensors_load(path)
+    when mp == 0 as Ptr:
+        return empty
+    let ik: I32 = hub_ml_model_find(mp, "kind" as Ptr)
+    let ist: I32 = hub_ml_model_find(mp, "step" as Ptr)
+    let iN: I32 = hub_ml_model_find(mp, "nslots" as Ptr)
+    let ilr: I32 = hub_ml_model_find(mp, "lr" as Ptr)
+    when ik < 0 || iN < 0 || ilr < 0:
+        hub_ml_model_free(mp)
+        return empty
+    let kind: U8 = ptr_read_i32((*(hub_ml_model_get_dense_ptr(mp, ik) as *HubTensor)).data.data) as U8
+    let nslots: I32 = ptr_read_i32((*(hub_ml_model_get_dense_ptr(mp, iN) as *HubTensor)).data.data)
+    let lr: F32 = hub_tensor_get_flat_f32(*(hub_ml_model_get_dense_ptr(mp, ilr) as *HubTensor), 0)
+    let o: HubOptimizer = hub_optimizer_create(kind, lr, nslots)
+    when ist >= 0:
+        o.step = ptr_read_i32((*(hub_ml_model_get_dense_ptr(mp, ist) as *HubTensor)).data.data) as U32
+    let ib1: I32 = hub_ml_model_find(mp, "beta1" as Ptr)
+    when ib1 >= 0:
+        o.beta1 = hub_tensor_get_flat_f32(*(hub_ml_model_get_dense_ptr(mp, ib1) as *HubTensor), 0)
+    let ib2: I32 = hub_ml_model_find(mp, "beta2" as Ptr)
+    when ib2 >= 0:
+        o.beta2 = hub_tensor_get_flat_f32(*(hub_ml_model_get_dense_ptr(mp, ib2) as *HubTensor), 0)
+    let ie: I32 = hub_ml_model_find(mp, "eps" as Ptr)
+    when ie >= 0:
+        o.eps = hub_tensor_get_flat_f32(*(hub_ml_model_get_dense_ptr(mp, ie) as *HubTensor), 0)
+    let iw: I32 = hub_ml_model_find(mp, "wd" as Ptr)
+    when iw >= 0:
+        o.weight_decay = hub_tensor_get_flat_f32(*(hub_ml_model_get_dense_ptr(mp, iw) as *HubTensor), 0)
+    let i: I32 = 0
+    loop:
+        when i >= nslots:
+            break
+        let im: I32 = hub_ml_model_find(mp, hub_format("m.%d" as Ptr, i) as Ptr)
+        when im >= 0 && o.m_state != 0:
+            let t: HubTensor = *(hub_ml_model_get_dense_ptr(mp, im) as *HubTensor)
+            let cl: HubTensor = hub_tensor_clone(t)
+            let cp: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+            *(cp as *HubTensor) = cl
+            *(ptr_add(o.m_state, i * 8) as *Ptr) = cp
+        let iv: I32 = hub_ml_model_find(mp, hub_format("v.%d" as Ptr, i) as Ptr)
+        when iv >= 0 && o.v_state != 0:
+            let t2: HubTensor = *(hub_ml_model_get_dense_ptr(mp, iv) as *HubTensor)
+            let cl2: HubTensor = hub_tensor_clone(t2)
+            let cp2: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+            *(cp2 as *HubTensor) = cl2
+            *(ptr_add(o.v_state, i * 8) as *Ptr) = cp2
+        i = i + 1
+    hub_ml_model_free(mp)
+    return o
+
 fn hub_optimizer_free(o: HubOptimizer):
     # 释放 Adam 状态张量
     let i: I32 = 0
@@ -107,9 +230,9 @@ fn hub_optimizer_free(o: HubOptimizer):
     when o.v_state != 0:
         ptr_free(o.v_state)
 
-fn hub_optimizer_ensure_adam_slot(o: Ptr, idx: I32, like: HubTensor):
+fn hub_optimizer_ensure_slot(o: Ptr, idx: I32, like: HubTensor):
     let ov: HubOptimizer = *(o as *HubOptimizer)
-    when ov.kind != HUB_OPT_ADAM as U8:
+    when ov.kind != HUB_OPT_ADAM as U8 && ov.kind != HUB_OPT_SGD_MOM as U8:
         return
     when idx < 0 || idx >= ov.n_slots:
         return
@@ -153,7 +276,7 @@ fn hub_optimizer_adam_step(o: Ptr, param: HubTensor, grad: HubTensor, idx: I32):
     let ov: HubOptimizer = *(o as *HubOptimizer)
     when param.elems != grad.elems:
         return
-    hub_optimizer_ensure_adam_slot(o, idx, param)
+    hub_optimizer_ensure_slot(o, idx, param)
     ov = *(o as *HubOptimizer)
     let mp: Ptr = *(ptr_add(ov.m_state, idx * 8) as *Ptr)
     let vp: Ptr = *(ptr_add(ov.v_state, idx * 8) as *Ptr)
@@ -196,6 +319,37 @@ fn hub_optimizer_adam_step(o: Ptr, param: HubTensor, grad: HubTensor, idx: I32):
     *(vp as *HubTensor) = v
     *(o as *HubOptimizer) = ov
 
+# 动量 SGD：m = mom*m + g；param -= lr*m（可选 weight_decay）
+fn hub_optimizer_sgd_mom_step(o: Ptr, param: HubTensor, grad: HubTensor, idx: I32):
+    let ov: HubOptimizer = *(o as *HubOptimizer)
+    when param.elems != grad.elems:
+        return
+    hub_optimizer_ensure_slot(o, idx, param)
+    ov = *(o as *HubOptimizer)
+    let mp: Ptr = *(ptr_add(ov.m_state, idx * 8) as *Ptr)
+    when mp == 0 as Ptr:
+        return
+    let m: HubTensor = *(mp as *HubTensor)
+    let mom: F32 = 0.9 as F32
+    let lr: F32 = ov.lr
+    let wd: F32 = ov.weight_decay
+    let n: I32 = param.elems as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pp: Ptr = ptr_add(param.data.data, i * 4)
+        let pv: F32 = *(pp as *F32)
+        let gv: F32 = *(ptr_add(grad.data.data, i * 4) as *F32)
+        when wd != 0.0 as F32:
+            gv = gv + wd * pv
+        let mv: F32 = *(ptr_add(m.data.data, i * 4) as *F32) * mom + gv
+        *(ptr_add(m.data.data, i * 4) as *F32) = mv
+        *(pp as *F32) = pv - lr * mv
+        i = i + 1
+    *(mp as *HubTensor) = m
+    *(o as *HubOptimizer) = ov
+
 # 对模型中所有可训练稠密参数应用梯度（grads 数组与参数同序，长度 n）
 fn hub_optimizer_step_model(o: Ptr, model: Ptr, grads: Ptr, n: I32):
     let ov: HubOptimizer = *(o as *HubOptimizer)
@@ -212,6 +366,8 @@ fn hub_optimizer_step_model(o: Ptr, model: Ptr, grads: Ptr, n: I32):
                     let p: HubTensor = *(pp as *HubTensor)
                     when ov.kind == HUB_OPT_ADAM as U8:
                         hub_optimizer_adam_step(o, p, g, i)
+                    else when ov.kind == HUB_OPT_SGD_MOM as U8:
+                        hub_optimizer_sgd_mom_step(o, p, g, i)
                     else:
                         hub_optimizer_sgd_step(ov, p, g)
                     *(pp as *HubTensor) = p
@@ -238,6 +394,7 @@ fn hub_train_ctx_create(model: Ptr, opt_kind: U8, lr: F32) -> Ptr:
     c.log_every = 1
     c.last_loss = 0.0 as F32
     c.best_loss = 1000000000.0 as F32
+    c.no_improve = 0
     c.model = model
     c.optimizer = hub_optimizer_create(opt_kind, lr, n)
     *(p as *HubTrainCtx) = c
@@ -311,8 +468,18 @@ fn hub_train_record_epoch(ctx: Ptr, loss: F32):
     c.last_loss = loss
     when loss < c.best_loss:
         c.best_loss = loss
+        c.no_improve = 0
+    else:
+        c.no_improve = c.no_improve + 1
     c.epoch = c.epoch + 1
     *(ctx as *HubTrainCtx) = c
+
+# 早停：连续 patience 个 epoch 没有改善就回 true（patience ≤ 0 恒 false）。
+fn hub_train_should_stop(ctx: Ptr, patience: I32) -> Bool:
+    when ctx == 0 as Ptr || patience <= 0:
+        return false
+    let c: HubTrainCtx = *(ctx as *HubTrainCtx)
+    return c.no_improve >= patience
 
 # ----------------------------------------------------------------
 # 简单反向辅助（稠密 MLP 常用）
@@ -396,3 +563,253 @@ fn hub_grad_softmax_ce(pred: HubTensor, target: HubTensor, grad: HubTensor):
         let d: F32 = *(ptr_add(pred.data.data, i * 4) as *F32) - *(ptr_add(target.data.data, i * 4) as *F32)
         *(ptr_add(grad.data.data, i * 4) as *F32) = d * scale
         i = i + 1
+
+# ----------------------------------------------------------------
+# 训练器件：梯度裁剪与学习率调度
+# ----------------------------------------------------------------
+
+# 范数裁剪：||t||₂ > max_norm 时原地缩到 max_norm。返回**裁剪前**的范数。
+fn hub_grad_clip_norm(t: HubTensor, max_norm: F32) -> F32:
+    let n: I32 = t.elems as I32
+    let ss: F32 = 0.0 as F32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let v: F32 = *(ptr_add(t.data.data, i * 4) as *F32)
+        ss = ss + v * v
+        i = i + 1
+    let nrm: F32 = hub_sqrt(ss as F64) as F32
+    when max_norm > 0.0 as F32 && nrm > max_norm:
+        let sc: F32 = max_norm / nrm
+        i = 0
+        loop:
+            when i >= n:
+                break
+            let pp: Ptr = ptr_add(t.data.data, i * 4)
+            *(pp as *F32) = *(pp as *F32) * sc
+            i = i + 1
+    return nrm
+
+# 余弦退火：step ∈ [0,total]，从 base 平滑降到 mn。
+fn hub_lr_cosine(step: I32, total: I32, base: F32, mn: F32) -> F32:
+    when total <= 0:
+        return base
+    let s: I32 = step
+    when s < 0:
+        s = 0
+    when s > total:
+        s = total
+    let frac: F64 = (s as F64) / (total as F64)
+    let c: F64 = (1.0 + hub_cos(3.141592653589793 as F64 * frac)) * 0.5
+    return (mn as F64 + ((base as F64) - (mn as F64)) * c) as F32
+
+# 线性 warmup + 余弦退火。
+fn hub_lr_warmup_cosine(step: I32, warmup: I32, total: I32, base: F32, mn: F32) -> F32:
+    when warmup > 0 && step < warmup:
+        when step <= 0:
+            return 0.0 as F32
+        return base * ((step as F32) / (warmup as F32))
+    return hub_lr_cosine(step - warmup, total - warmup, base, mn)
+
+# ----------------------------------------------------------------
+# LoRA（低秩适配）：微调时只训练 A(r×in) 与 B(out×r)，基座 W 冻结
+# ----------------------------------------------------------------
+# 前向：y = x·Wᵀ + scale·(x·Aᵀ)·Bᵀ，scale = alpha/r。B 初始为 0 ⇒ 初始增量 0。
+# 反向：dA = scale·(dy·B)ᵀ·x，dB = scale·dyᵀ·(x·Aᵀ)；A/B 就是普通 HubTensor，
+# 直接用 hub_optimizer_sgd_step / hub_optimizer_adam_step 步进。
+
+const HUB_LORA_SIZE = 32
+
+view HubLora:
+    in_dim: I32 @ 0
+    out_dim: I32 @ 4
+    rank: I32 @ 8
+    alpha: F32 @ 12
+    a: Ptr @ 16    # HubTensor*（rank × in）
+    b: Ptr @ 24    # HubTensor*（out × rank）
+
+fn hub_lora_ready(l: HubLora) -> Bool:
+    return l.a != 0 as Ptr && l.b != 0 as Ptr
+
+# 用现成的 A(r×in)、B(out×r) 和 alpha 组一个 HubLora（接管这两个张量的数据）。
+fn hub_lora_wrap(a: HubTensor, b: HubTensor, alpha: F32) -> HubLora:
+    let l: HubLora
+    l.in_dim = hub_tensor_dim(a, 1)
+    l.out_dim = hub_tensor_dim(b, 0)
+    l.rank = hub_tensor_dim(a, 0)
+    l.alpha = alpha
+    l.a = 0 as Ptr
+    l.b = 0 as Ptr
+    when l.in_dim <= 0 || l.out_dim <= 0 || l.rank <= 0:
+        return l
+    let ap: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+    let bp: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+    when ap == 0 as Ptr || bp == 0 as Ptr:
+        when ap != 0 as Ptr:
+            ptr_free(ap)
+        when bp != 0 as Ptr:
+            ptr_free(bp)
+        return l
+    *(ap as *HubTensor) = a
+    *(bp as *HubTensor) = b
+    l.a = ap
+    l.b = bp
+    return l
+
+# A 用小而确定的初值（无随机源），B 全零。
+fn hub_lora_create(in_dim: I32, out_dim: I32, rank: I32, alpha: F32) -> HubLora:
+    let l: HubLora
+    l.in_dim = in_dim
+    l.out_dim = out_dim
+    l.rank = rank
+    l.alpha = alpha
+    l.a = 0 as Ptr
+    l.b = 0 as Ptr
+    when in_dim <= 0 || out_dim <= 0 || rank <= 0 || rank > in_dim || rank > out_dim:
+        return l
+    let at: HubTensor = hub_tensor_create_2d(rank, in_dim, HUB_TENSOR_F32 as U8)
+    let bt: HubTensor = hub_tensor_create_2d(out_dim, rank, HUB_TENSOR_F32 as U8)
+    let i: I32 = 0
+    loop:
+        when i >= at.elems as I32:
+            break
+        hub_tensor_set_flat_f32(at, i, (((i % 7) as F32) - 3.0 as F32) / 20.0 as F32)
+        i = i + 1
+    hub_tensor_zero(bt)
+    return hub_lora_wrap(at, bt, alpha)
+
+fn hub_lora_free(l: HubLora):
+    when l.a != 0 as Ptr:
+        let at: HubTensor = *(l.a as *HubTensor)
+        hub_tensor_free(at)
+        ptr_free(l.a)
+    when l.b != 0 as Ptr:
+        let bt: HubTensor = *(l.b as *HubTensor)
+        hub_tensor_free(bt)
+        ptr_free(l.b)
+
+# 把 LoRA 存成 safetensors（三个张量：a / b / alpha）。成功 0，失败 -1。
+fn hub_lora_save(l: HubLora, path: Ptr) -> I32:
+    when hub_lora_ready(l) == false || path == 0 as Ptr:
+        return -1
+    let mv: HubMlModel = hub_ml_model_create("lora" as Ptr, HUB_ML_MODEL_DENSE as U8)
+    let mp: Ptr = ptr_calloc(1 as U64, HUB_ML_MODEL_SIZE as U64)
+    when mp == 0 as Ptr:
+        return -1
+    *(mp as *HubMlModel) = mv
+    let rc: I32 = 0
+    # 克隆进模型：模型负责释放，LoRA 自己的张量不动
+    let ca: HubTensor = hub_tensor_clone(hub_lora_tensor_a(l))
+    when hub_ml_model_add_dense_p(mp, "a" as Ptr, ca) < 0:
+        hub_tensor_free(ca)
+        rc = -1
+    let cb: HubTensor = hub_tensor_clone(hub_lora_tensor_b(l))
+    when hub_ml_model_add_dense_p(mp, "b" as Ptr, cb) < 0:
+        hub_tensor_free(cb)
+        rc = -1
+    let ac: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(ac, 0, l.alpha)
+    when hub_ml_model_add_dense_p(mp, "alpha" as Ptr, ac) < 0:
+        hub_tensor_free(ac)
+        rc = -1
+    when rc == 0:
+        rc = hub_safetensors_save(mp, path)
+    hub_ml_model_free(mp)
+    return rc
+
+# 从 safetensors 读回 LoRA；失败回 a/b 皆空的结构（hub_lora_ready 判）。
+fn hub_lora_load(path: Ptr) -> HubLora:
+    let empty: HubLora
+    empty.in_dim = 0
+    empty.out_dim = 0
+    empty.rank = 0
+    empty.alpha = 0.0 as F32
+    empty.a = 0 as Ptr
+    empty.b = 0 as Ptr
+    when path == 0 as Ptr:
+        return empty
+    let mp: Ptr = hub_safetensors_load(path)
+    when mp == 0 as Ptr:
+        return empty
+    let ia: I32 = hub_ml_model_find(mp, "a" as Ptr)
+    let ib: I32 = hub_ml_model_find(mp, "b" as Ptr)
+    let ic: I32 = hub_ml_model_find(mp, "alpha" as Ptr)
+    let out: HubLora = empty
+    when ia >= 0 && ib >= 0 && ic >= 0:
+        let a: HubTensor = *(hub_ml_model_get_dense_ptr(mp, ia) as *HubTensor)
+        let b: HubTensor = *(hub_ml_model_get_dense_ptr(mp, ib) as *HubTensor)
+        let cm: HubTensor = *(hub_ml_model_get_dense_ptr(mp, ic) as *HubTensor)
+        out = hub_lora_wrap(hub_tensor_clone(a), hub_tensor_clone(b),
+            hub_tensor_get_flat_f32(cm, 0))
+    hub_ml_model_free(mp)
+    return out
+
+fn hub_lora_tensor_a(l: HubLora) -> HubTensor:
+    return *(l.a as *HubTensor)
+
+fn hub_lora_tensor_b(l: HubLora) -> HubTensor:
+    return *(l.b as *HubTensor)
+
+fn hub_lora_scale(l: HubLora, t: HubTensor):
+    let s: F32 = l.alpha / (l.rank as F32)
+    let i: I32 = 0
+    loop:
+        when i >= t.elems as I32:
+            break
+        hub_tensor_set_flat_f32(t, i, hub_tensor_get_flat_f32(t, i) * s)
+        i = i + 1
+
+# 低秩中间量 ax = x·Aᵀ（M×r）
+fn hub_lora_ax(l: HubLora, x: HubTensor) -> HubTensor:
+    let a: HubTensor = hub_lora_tensor_a(l)
+    let at: HubTensor = hub_tensor_transpose2d(a)
+    let ax: HubTensor = hub_tensor_matmul(x, at)
+    hub_tensor_free(at)
+    return ax
+
+# 增量 delta = scale·ax·Bᵀ（M×out）
+fn hub_lora_delta(l: HubLora, ax: HubTensor) -> HubTensor:
+    let b: HubTensor = hub_lora_tensor_b(l)
+    let bt: HubTensor = hub_tensor_transpose2d(b)
+    let dl: HubTensor = hub_tensor_matmul(ax, bt)
+    hub_tensor_free(bt)
+    hub_lora_scale(l, dl)
+    return dl
+
+# y = x·Wᵀ + delta
+fn hub_lora_forward(l: HubLora, x: HubTensor, w: HubTensor) -> HubTensor:
+    let wt: HubTensor = hub_tensor_transpose2d(w)
+    let y: HubTensor = hub_tensor_matmul(x, wt)
+    hub_tensor_free(wt)
+    when l.a != 0 as Ptr && l.b != 0 as Ptr:
+        let ax: HubTensor = hub_lora_ax(l, x)
+        let dl: HubTensor = hub_lora_delta(l, ax)
+        hub_tensor_free(ax)
+        let i: I32 = 0
+        loop:
+            when i >= y.elems as I32:
+                break
+            hub_tensor_set_flat_f32(y, i, hub_tensor_get_flat_f32(y, i) + hub_tensor_get_flat_f32(dl, i))
+            i = i + 1
+        hub_tensor_free(dl)
+    return y
+
+# dA = scale·(dy·B)ᵀ·x  (r×in)
+fn hub_lora_grad_a(l: HubLora, x: HubTensor, dy: HubTensor) -> HubTensor:
+    let b: HubTensor = hub_lora_tensor_b(l)
+    let tmp: HubTensor = hub_tensor_matmul(dy, b)
+    let ttmp: HubTensor = hub_tensor_transpose2d(tmp)
+    let da: HubTensor = hub_tensor_matmul(ttmp, x)
+    hub_tensor_free(tmp)
+    hub_tensor_free(ttmp)
+    hub_lora_scale(l, da)
+    return da
+
+# dB = scale·dyᵀ·ax  (out×r)
+fn hub_lora_grad_b(l: HubLora, ax: HubTensor, dy: HubTensor) -> HubTensor:
+    let dyt: HubTensor = hub_tensor_transpose2d(dy)
+    let db: HubTensor = hub_tensor_matmul(dyt, ax)
+    hub_tensor_free(dyt)
+    hub_lora_scale(l, db)
+    return db

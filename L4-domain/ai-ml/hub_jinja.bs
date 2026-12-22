@@ -1,0 +1,3313 @@
+# ================================================================
+# @title: HubJinja — Jinja 模板子集解释器
+# @layer: L4-domain/ai-ml
+# @category: ai-ml
+# @description: 解释 GGUF 里 tokenizer.chat_template 那种 Jinja 模板。支持的子集：
+#   {{ expr }} / {% if %}{% elif %}{% else %}{% endif %} / {% for x in y %}{% endfor %}
+#   （带 loop.first/last/index/index0）/ {% set x = expr %} / {# 注释 #} / 空白控制
+#   （{{- -}} {%- -%}）；表达式：字符串/整数/浮点/true/false/none、变量、.属性、[下标]、
+#   == != < > <= >=、and/or/not、+、括号、| tojson、is defined。
+#   **不是完整 Jinja**：不支持 include/extends/macro/call/自定义 filter/test、
+#   namespace、自动转义、操作符重载等。
+#   所有中间值都落在一个区域分配器（JReg）里，渲染结束一次性释放。
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_ir.bs
+# @ai_keywords: jinja, 模板, chat_template, 渲染, 子集, ai-ml
+# @usage: jinja_render(tpl, "{\"messages\":[...],\"add_generation_prompt\":true}", out, cap)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+
+# ----------------------------------------------------------------
+# 一、区域分配器：一次渲染里的所有值/字符串都从这里出，最后一次性释放
+# ----------------------------------------------------------------
+
+view JReg:
+    cur:  Ptr @ 0    # 当前段内的分配指针
+    end:  Ptr @ 8    # 当前段末尾
+    head: Ptr @ 16   # 段链：每段 [next: Ptr][payload...]
+    seg:  I32 @ 24   # 默认段大小
+
+const JREG_SIZE = 32
+const JREG_HDR = 16
+
+fn jreg_new(seg: I32) -> Ptr:
+    when seg <= 0:
+        seg = 65536
+    let r: Ptr = ptr_calloc(1 as U64, JREG_SIZE as U64)
+    when r == 0 as Ptr:
+        return 0 as Ptr
+    let rv: JReg
+    rv.cur = 0 as Ptr
+    rv.end = 0 as Ptr
+    rv.head = 0 as Ptr
+    rv.seg = seg
+    *(r as *JReg) = rv
+    return r
+
+fn jreg_free(r: Ptr):
+    when r == 0 as Ptr:
+        return
+    let rv: JReg = *(r as *JReg)
+    let p: Ptr = rv.head
+    loop:
+        when p == 0 as Ptr:
+            break
+        let nxt: Ptr = ptr_read_ptr(p)
+        ptr_free(p)
+        p = nxt
+    ptr_free(r)
+
+# 8 字节对齐分配（越界时新开一段）。
+fn jreg_alloc(r: Ptr, n: I32) -> Ptr:
+    let sz: I32 = (n + 7) / 8 * 8
+    let rv: JReg = *(r as *JReg)
+    when rv.cur == 0 as Ptr || (rv.cur as I64) + sz as I64 > rv.end as I64:
+        let segsz: I32 = rv.seg
+        when sz + JREG_HDR > segsz:
+            segsz = sz + JREG_HDR
+        let seg: Ptr = ptr_calloc(1 as U64, segsz as U64)
+        when seg == 0 as Ptr:
+            return 0 as Ptr
+        ptr_write_ptr(seg, rv.head)
+        rv.head = seg
+        rv.cur = ptr_add(seg, JREG_HDR)
+        rv.end = ptr_add(seg, segsz)
+        *(r as *JReg) = rv
+    let out: Ptr = rv.cur
+    rv.cur = ptr_add(rv.cur, sz)
+    *(r as *JReg) = rv
+    return out
+
+# 复制一个 NUL 结尾的字符串进区域。
+fn jreg_str(r: Ptr, s: Ptr) -> Ptr:
+    return jreg_strn(r, s, hub_strlen(s))
+
+fn jreg_strn(r: Ptr, s: Ptr, n: I32) -> Ptr:
+    let p: Ptr = jreg_alloc(r, n + 1)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    when n > 0:
+        ptr_memcpy(p, s, n as U64)
+    ptr_write_u8(ptr_add(p, n), 0 as U8)
+    return p
+
+# ----------------------------------------------------------------
+# 一点五、自定义 filter / test 的钩子
+# ----------------------------------------------------------------
+# 函数指针只能放在 view 字段里（与 hub_cli 同形）：注册表每项 16 字节
+# {名字 Ptr, 指向 JFilterHook 的 Ptr}，调用点经 view 间接调。
+
+view JFilterHook:
+    call: fn(Ptr, Ptr, Ptr) -> Ptr @ 0
+
+view JHooks:
+    filters:  Ptr @ 0     # JFilterHook 注册表
+    nfilters: I32 @ 8
+    tests:    Ptr @ 16
+    ntests:   I32 @ 24
+
+const JHOOKS_SIZE = 32
+# 渲染期间生效的钩子表（与 json.bs 的模块级状态同一用法；单线程）
+let JINJA_HOOKS: Ptr = 0 as Ptr
+
+# ----------------------------------------------------------------
+# 二、动态值
+# ----------------------------------------------------------------
+
+const JV_UNDEF = 0
+const JV_STR = 1
+const JV_INT = 2
+const JV_FLT = 3
+const JV_BOOL = 4
+const JV_LIST = 5
+const JV_MAP = 6
+const JV_NULL = 7
+const JV_MACRO = 8
+const JV_SAFESTR = 9
+const JV_LOOPFN = 10
+
+view JVal:
+    kind: I32 @ 0
+    n:    I64 @ 8    # INT 值 / BOOL / LIST·MAP 的元素数
+    f:    F64 @ 16   # FLT 值
+    s:    Ptr @ 24   # STR
+    lst:  Ptr @ 32   # LIST: Ptr[count]；MAP: Ptr[count*2]（键串, 值 JVal*）
+
+const JVAL_SIZE = 40
+
+fn jv_new(r: Ptr, kind: I32) -> Ptr:
+    let p: Ptr = jreg_alloc(r, JVAL_SIZE)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let v: JVal
+    v.kind = kind
+    v.n = 0 as I64
+    v.f = 0.0
+    v.s = 0 as Ptr
+    v.lst = 0 as Ptr
+    *(p as *JVal) = v
+    return p
+
+fn jv_undef(r: Ptr) -> Ptr:
+    return jv_new(r, JV_UNDEF)
+
+fn jv_str(r: Ptr, s: Ptr) -> Ptr:
+    let v: Ptr = jv_new(r, JV_STR)
+    when v != 0 as Ptr:
+        (*(v as *JVal)).s = jreg_str(r, s)
+    return v
+
+fn jv_strn(r: Ptr, s: Ptr, n: I32) -> Ptr:
+    let v: Ptr = jv_new(r, JV_STR)
+    when v != 0 as Ptr:
+        (*(v as *JVal)).s = jreg_strn(r, s, n)
+    return v
+
+fn jv_null(r: Ptr) -> Ptr:
+    return jv_new(r, JV_NULL)
+
+fn jv_int(r: Ptr, n: I64) -> Ptr:
+    let v: Ptr = jv_new(r, JV_INT)
+    when v != 0 as Ptr:
+        (*(v as *JVal)).n = n
+    return v
+
+fn jv_flt(r: Ptr, x: F64) -> Ptr:
+    let v: Ptr = jv_new(r, JV_FLT)
+    when v != 0 as Ptr:
+        (*(v as *JVal)).f = x
+    return v
+
+fn jv_bool(r: Ptr, b: Bool) -> Ptr:
+    let v: Ptr = jv_new(r, JV_BOOL)
+    when v != 0 as Ptr:
+        when b:
+            (*(v as *JVal)).n = 1 as I64
+        else:
+            (*(v as *JVal)).n = 0 as I64
+    return v
+
+fn jv_list(r: Ptr, cap: I32) -> Ptr:
+    let v: Ptr = jv_new(r, JV_LIST)
+    when v != 0 as Ptr && cap > 0:
+        (*(v as *JVal)).lst = jreg_alloc(r, cap * 8)
+    return v
+
+fn jv_list_push(r: Ptr, l: Ptr, item: Ptr) -> I32:
+    let lv: JVal = *(l as *JVal)
+    let cap: I32 = lv.n as I32   # 借用 n 当容量：偶数位存容量？不：另开一格太贵，改为倍增时重分配
+    # 简化：lst 按需倍增，容量记在列表尾部的隐藏槽里不可行；这里用 n 当已用数，
+    # 容量 = 上一次分配的字节数未知 ⇒ 每次 push 都重新分配 n+1 并拷贝（O(n²)，模板规模可接受）。
+    let nl: Ptr = jreg_alloc(r, (cap + 1) * 8)
+    when nl == 0 as Ptr:
+        return -1
+    when cap > 0:
+        ptr_memcpy(nl, lv.lst, (cap * 8) as U64)
+    ptr_write_ptr(ptr_add(nl, cap * 8), item)
+    lv.lst = nl
+    lv.n = (cap + 1) as I64
+    *(l as *JVal) = lv
+    return 0
+
+fn jv_map(r: Ptr, cap: I32) -> Ptr:
+    let v: Ptr = jv_new(r, JV_MAP)
+    when v != 0 as Ptr && cap > 0:
+        (*(v as *JVal)).lst = jreg_alloc(r, cap * 16)
+    return v
+
+fn jv_map_put(r: Ptr, m: Ptr, key: Ptr, val: Ptr) -> I32:
+    let mv: JVal = *(m as *JVal)
+    let cnt: I32 = mv.n as I32
+    # 同一个键覆盖
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        when hub_str_eq(ptr_read_ptr(ptr_add(mv.lst, i * 16)), key):
+            ptr_write_ptr(ptr_add(mv.lst, i * 16 + 8), val)
+            return 0
+        i = i + 1
+    let nl: Ptr = jreg_alloc(r, (cnt + 1) * 16)
+    when nl == 0 as Ptr:
+        return -1
+    when cnt > 0:
+        ptr_memcpy(nl, mv.lst, (cnt * 16) as U64)
+    ptr_write_ptr(ptr_add(nl, cnt * 16), key)
+    ptr_write_ptr(ptr_add(nl, cnt * 16 + 8), val)
+    mv.lst = nl
+    mv.n = (cnt + 1) as I64
+    *(m as *JVal) = mv
+    return 0
+
+fn jv_at(v: Ptr, i: I32) -> Ptr:
+    let vv: JVal = *(v as *JVal)
+    when i < 0 || i >= vv.n as I32:
+        return 0 as Ptr
+    return ptr_read_ptr(ptr_add(vv.lst, i * 8))
+
+fn jv_key(v: Ptr, i: I32) -> Ptr:
+    let vv: JVal = *(v as *JVal)
+    return ptr_read_ptr(ptr_add(vv.lst, i * 16))
+
+fn jv_val(v: Ptr, i: I32) -> Ptr:
+    let vv: JVal = *(v as *JVal)
+    return ptr_read_ptr(ptr_add(vv.lst, i * 16 + 8))
+
+# MAP 按键查找（返回 JVal*，没有回 0）
+fn jv_lookup(m: Ptr, key: Ptr) -> Ptr:
+    let mv: JVal = *(m as *JVal)
+    when mv.kind != JV_MAP:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= mv.n as I32:
+            return 0 as Ptr
+        when hub_str_eq(ptr_read_ptr(ptr_add(mv.lst, i * 16)), key):
+            return ptr_read_ptr(ptr_add(mv.lst, i * 16 + 8))
+        i = i + 1
+    return 0 as Ptr
+
+fn jv_truth(v: Ptr) -> Bool:
+    when v == 0 as Ptr:
+        return false
+    let vv: JVal = *(v as *JVal)
+    when vv.kind == JV_UNDEF || vv.kind == JV_NULL:
+        return false
+    when vv.kind == JV_STR:
+        return hub_strlen(vv.s) > 0
+    when vv.kind == JV_BOOL || vv.kind == JV_INT:
+        return vv.n != 0 as I64
+    when vv.kind == JV_FLT:
+        return vv.f != 0.0
+    when vv.kind == JV_LIST || vv.kind == JV_MAP:
+        return vv.n != 0 as I64
+    return true
+
+# ----------------------------------------------------------------
+# 三、JSON → JVal（模板变量用 JSON 传入，复用读侧口径）
+# ----------------------------------------------------------------
+
+fn jj_ws(s: Ptr, i: I32) -> I32:
+    let p: I32 = i
+    loop:
+        let ch: I32 = ptr_read_u8(ptr_add(s, p)) as I32
+        when ch != 32 && ch != 9 && ch != 10 && ch != 13:
+            break
+        p = p + 1
+    return p
+
+fn jj_hex(ch: I32) -> I32:
+    when ch >= 48 && ch <= 57:
+        return ch - 48
+    when ch >= 97 && ch <= 102:
+        return ch - 87
+    when ch >= 65 && ch <= 70:
+        return ch - 55
+    return -1
+
+# 读一个 JSON 字符串（pos 指向开引号），回 JVal*，位置前进。
+fn jj_string(r: Ptr, s: Ptr, pos: Ptr) -> Ptr:
+    let p: I32 = ptr_read_i32(pos) + 1
+    let buf: Ptr = jreg_alloc(r, hub_strlen(s) + 1)
+    let w: I32 = 0
+    loop:
+        let ch: I32 = ptr_read_u8(ptr_add(s, p)) as I32
+        when ch == 0 || ch == 34:
+            p = p + 1
+            break
+        when ch == 92:
+            let e: I32 = ptr_read_u8(ptr_add(s, p + 1)) as I32
+            let o: I32 = 0
+            when e == 110:
+                o = 10
+            when e == 116:
+                o = 9
+            when e == 114:
+                o = 13
+            when e == 98:
+                o = 8
+            when e == 102:
+                o = 12
+            when e == 117:
+                let h0: I32 = jj_hex(ptr_read_u8(ptr_add(s, p + 2)) as I32)
+                let h1: I32 = jj_hex(ptr_read_u8(ptr_add(s, p + 3)) as I32)
+                let h2: I32 = jj_hex(ptr_read_u8(ptr_add(s, p + 4)) as I32)
+                let h3: I32 = jj_hex(ptr_read_u8(ptr_add(s, p + 5)) as I32)
+                o = ((h0 * 16 + h1) * 256) + (h2 * 16 + h3)
+                p = p + 4
+            when e == 34:
+                o = 34
+            when e == 92:
+                o = 92
+            when e == 47:
+                o = 47
+            # 简化：\u 只落成码点的低 8 位以外一律按 UTF-8 编码
+            when o < 128:
+                ptr_write_u8(ptr_add(buf, w), o as U8)
+                w = w + 1
+            else:
+                ptr_write_u8(ptr_add(buf, w), (192 | (o >> 6)) as U8)
+                ptr_write_u8(ptr_add(buf, w + 1), (128 | (o & 63)) as U8)
+                w = w + 2
+            p = p + 2
+        else:
+            ptr_write_u8(ptr_add(buf, w), ch as U8)
+            w = w + 1
+            p = p + 1
+    ptr_write_u8(ptr_add(buf, w), 0 as U8)
+    ptr_write_i32(pos, p)
+    return jv_strn(r, buf, w)
+
+fn jj_value(r: Ptr, s: Ptr, pos: Ptr) -> Ptr:
+    let p: I32 = jj_ws(s, ptr_read_i32(pos))
+    ptr_write_i32(pos, p)
+    let ch: I32 = ptr_read_u8(ptr_add(s, p)) as I32
+    when ch == 34:
+        return jj_string(r, s, pos)
+    when ch == 123:                 # '{'
+        ptr_write_i32(pos, p + 1)
+        let m: Ptr = jv_map(r, 0)
+        loop:
+            let q: I32 = jj_ws(s, ptr_read_i32(pos))
+            ptr_write_i32(pos, q)
+            when ptr_read_u8(ptr_add(s, q)) as I32 != 34:
+                break
+            let k: Ptr = jj_string(r, s, pos)
+            let c: I32 = jj_ws(s, ptr_read_i32(pos))
+            when ptr_read_u8(ptr_add(s, c)) as I32 == 58:   # ':'
+                ptr_write_i32(pos, c + 1)
+            let v: Ptr = jj_value(r, s, pos)
+            jv_map_put(r, m, (*(k as *JVal)).s, v)
+            let c2: I32 = jj_ws(s, ptr_read_i32(pos))
+            ptr_write_i32(pos, c2)
+            when ptr_read_u8(ptr_add(s, c2)) as I32 == 44:  # ','
+                ptr_write_i32(pos, c2 + 1)
+        let c3: I32 = jj_ws(s, ptr_read_i32(pos))
+        when ptr_read_u8(ptr_add(s, c3)) as I32 == 125:     # '}'
+            ptr_write_i32(pos, c3 + 1)
+        return m
+    when ch == 91:                  # '['
+        ptr_write_i32(pos, p + 1)
+        let l: Ptr = jv_list(r, 0)
+        loop:
+            let q2: I32 = jj_ws(s, ptr_read_i32(pos))
+            ptr_write_i32(pos, q2)
+            when ptr_read_u8(ptr_add(s, q2)) as I32 == 93:  # ']'
+                ptr_write_i32(pos, q2 + 1)
+                break
+            let v2: Ptr = jj_value(r, s, pos)
+            jv_list_push(r, l, v2)
+            let c4: I32 = jj_ws(s, ptr_read_i32(pos))
+            ptr_write_i32(pos, c4)
+            when ptr_read_u8(ptr_add(s, c4)) as I32 == 44:  # ','
+                ptr_write_i32(pos, c4 + 1)
+        return l
+    when ch == 116:                 # true
+        ptr_write_i32(pos, p + 4)
+        return jv_bool(r, true)
+    when ch == 102:                 # false
+        ptr_write_i32(pos, p + 5)
+        return jv_bool(r, false)
+    when ch == 110:                 # null
+        ptr_write_i32(pos, p + 4)
+        return jv_null(r)
+    # 数字
+    let q3: I32 = p
+    let neg: Bool = false
+    when ptr_read_u8(ptr_add(s, q3)) as I32 == 45:          # '-'
+        neg = true
+        q3 = q3 + 1
+    let iv: I64 = 0 as I64
+    let isflt: Bool = false
+    let fv: F64 = 0.0
+    let frac: F64 = 0.1
+    loop:
+        let cc: I32 = ptr_read_u8(ptr_add(s, q3)) as I32
+        when cc >= 48 && cc <= 57:
+            when isflt:
+                fv = fv + ((cc - 48) as F64) * frac
+                frac = frac / 10.0
+            else:
+                iv = iv * 10 as I64 + ((cc - 48) as I64)
+            q3 = q3 + 1
+            continue
+        when cc == 46:                                     # '.'
+            isflt = true
+            fv = iv as F64
+            q3 = q3 + 1
+            continue
+        break
+    ptr_write_i32(pos, q3)
+    when isflt:
+        let out: F64 = fv
+        when neg:
+            out = 0.0 - out
+        return jv_flt(r, out)
+    let oi: I64 = iv
+    when neg:
+        oi = 0 as I64 - oi
+    return jv_int(r, oi)
+
+# ----------------------------------------------------------------
+# 四、模板切词：文本 / {{ 表达式 }} / {% 语句 %} / {# 注释 #}
+# ----------------------------------------------------------------
+
+const JT_TEXT = 0
+const JT_EXPR = 1
+const JT_STMT = 2
+
+view JTok:
+    kind: I32 @ 0
+    s:    Ptr @ 8
+    n:    I32 @ 16
+
+const JTOK_SIZE = 24
+
+view JToks:
+    arr: Ptr @ 0
+    n:   I32 @ 8
+
+const JTOKS_SIZE = 16
+
+fn jt_space(ch: I32) -> Bool:
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+
+# 找标签的收尾（c1='%' 时找 "%}"，否则找 "}}"），跳过字符串里的内容。
+fn jt_find_close(s: Ptr, from: I32, c1: I32) -> I32:
+    let i: I32 = from
+    let instr: I32 = 0
+    let esc: I32 = 0
+    loop:
+        let ch: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when ch == 0:
+            return -1
+        when instr == 1:
+            when esc == 1:
+                esc = 0
+            else when ch == 92:
+                esc = 1
+            else when ch == 34 || ch == 39:
+                instr = 0
+            i = i + 1
+            continue
+        when ch == 34 || ch == 39:
+            instr = 1
+        when ch == c1 && (ptr_read_u8(ptr_add(s, i + 1)) as I32) == 125:
+            return i
+        i = i + 1
+
+fn jt_put(r: Ptr, toks: Ptr, cntp: Ptr, kind: I32, s: Ptr, n: I32):
+    let cnt: I32 = ptr_read_i32(cntp)
+    let t: JTok
+    t.kind = kind
+    t.s = s
+    t.n = n
+    *(ptr_add(toks, cnt * JTOK_SIZE) as *JTok) = t
+    ptr_write_i32(cntp, cnt + 1)
+    return
+
+fn jt_scan(r: Ptr, tpl: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(tpl)
+    let cap: I32 = n / 2 + 8
+    let toks: Ptr = jreg_alloc(r, cap * JTOK_SIZE)
+    let cnt: Ptr = jreg_alloc(r, 4)
+    when toks == 0 as Ptr || cnt == 0 as Ptr:
+        return 0 as Ptr
+    ptr_write_i32(cnt, 0)
+    let i: I32 = 0
+    let text_start: I32 = 0
+    let strip_next: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(tpl, i)) as I32
+        when ch == 123:
+            let n1: I32 = ptr_read_u8(ptr_add(tpl, i + 1)) as I32
+            when n1 == 123 || n1 == 37 || n1 == 35:
+                let ts: I32 = text_start
+                let te: I32 = i
+                when strip_next == 1:
+                    loop:
+                        when ts >= te || jt_space(ptr_read_u8(ptr_add(tpl, ts)) as I32) == false:
+                            break
+                        ts = ts + 1
+                strip_next = 0
+                let trim_l: I32 = 0
+                when ptr_read_u8(ptr_add(tpl, i + 2)) as I32 == 45:
+                    trim_l = 1
+                when trim_l == 1:
+                    loop:
+                        when te <= ts || jt_space(ptr_read_u8(ptr_add(tpl, te - 1)) as I32) == false:
+                            break
+                        te = te - 1
+                when te > ts:
+                    jt_put(r, toks, cnt, JT_TEXT, ptr_add(tpl, ts), te - ts)
+                when n1 == 35:                     # 注释
+                    let cc: I32 = i + 2
+                    loop:
+                        when ptr_read_u8(ptr_add(tpl, cc)) == 0 as U8 || (ptr_read_u8(ptr_add(tpl, cc)) as I32 == 35 && (ptr_read_u8(ptr_add(tpl, cc + 1)) as I32 == 125)):
+                            break
+                        cc = cc + 1
+                    i = cc + 2
+                    text_start = i
+                    continue
+                let c1: I32 = 125
+                when n1 == 37:
+                    c1 = 37
+                let cl: I32 = jt_find_close(tpl, i + 2, c1)
+                when cl < 0:
+                    return 0 as Ptr
+                let trim_r: I32 = 0
+                when ptr_read_u8(ptr_add(tpl, cl - 1)) as I32 == 45:
+                    trim_r = 1
+                let es: I32 = i + 2
+                when trim_l == 1:
+                    es = es + 1
+                let ee: I32 = cl
+                when trim_r == 1:
+                    ee = ee - 1
+                let kind: I32 = JT_EXPR
+                when n1 == 37:
+                    kind = JT_STMT
+                # {% raw %}：内容原样，直到 {% endraw %}
+                let israw: Bool = false
+                when kind == JT_STMT:
+                    let qw0: I32 = es
+                    loop:
+                        when qw0 >= ee || jt_space(ptr_read_u8(ptr_add(tpl, qw0)) as I32) == false:
+                            break
+                        qw0 = qw0 + 1
+                    when qw0 + 3 <= ee:
+                        when hub_str_eq(ptr_add(tpl, qw0), "raw" as Ptr) || (ptr_read_u8(ptr_add(tpl, qw0)) as I32 == 114 && ptr_read_u8(ptr_add(tpl, qw0 + 1)) as I32 == 97 && ptr_read_u8(ptr_add(tpl, qw0 + 2)) as I32 == 119):
+                            israw = true
+                when israw:
+                    let cont_start: I32 = cl + 2
+                    let q2: I32 = cont_start
+                    let found: I32 = 0
+                    loop:
+                        when ptr_read_u8(ptr_add(tpl, q2)) == 0 as U8:
+                            return 0 as Ptr
+                        when ptr_read_u8(ptr_add(tpl, q2)) as I32 == 123 && ptr_read_u8(ptr_add(tpl, q2 + 1)) as I32 == 37:
+                            let q3: I32 = q2 + 2
+                            loop:
+                                when jt_space(ptr_read_u8(ptr_add(tpl, q3)) as I32) == false:
+                                    break
+                                q3 = q3 + 1
+                            when ptr_read_u8(ptr_add(tpl, q3)) as I32 == 45:
+                                q3 = q3 + 1
+                            when ptr_read_u8(ptr_add(tpl, q3)) as I32 == 101 && ptr_read_u8(ptr_add(tpl, q3 + 1)) as I32 == 110 && ptr_read_u8(ptr_add(tpl, q3 + 2)) as I32 == 100 && ptr_read_u8(ptr_add(tpl, q3 + 3)) as I32 == 114 && ptr_read_u8(ptr_add(tpl, q3 + 4)) as I32 == 97 && ptr_read_u8(ptr_add(tpl, q3 + 5)) as I32 == 119:
+                                when q2 > cont_start:
+                                    jt_put(r, toks, cnt, JT_TEXT, ptr_add(tpl, cont_start), q2 - cont_start)
+                                let q4: I32 = jt_find_close(tpl, q3, 37)
+                                when q4 < 0:
+                                    return 0 as Ptr
+                                i = q4 + 2
+                                text_start = i
+                                found = 1
+                                break
+                        q2 = q2 + 1
+                    when found == 1:
+                        continue
+                    return 0 as Ptr
+                jt_put(r, toks, cnt, kind, ptr_add(tpl, es), ee - es)
+                when trim_r == 1:
+                    strip_next = 1
+                i = cl + 2
+                text_start = i
+                continue
+        i = i + 1
+    when n > text_start:
+        let ts2: I32 = text_start
+        let te2: I32 = n
+        when strip_next == 1:
+            loop:
+                when ts2 >= te2 || jt_space(ptr_read_u8(ptr_add(tpl, ts2)) as I32) == false:
+                    break
+                ts2 = ts2 + 1
+        when te2 > ts2:
+            jt_put(r, toks, cnt, JT_TEXT, ptr_add(tpl, ts2), te2 - ts2)
+    let out: Ptr = jreg_alloc(r, JTOKS_SIZE)
+    let tv: JToks
+    tv.arr = toks
+    tv.n = ptr_read_i32(cnt)
+    *(out as *JToks) = tv
+    return out
+
+# 子串比较：tok 的第一个词是否就是 w
+fn jt_is(t: JTok, w: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        when i >= t.n:
+            break
+        when jt_space(ptr_read_u8(ptr_add(t.s, i)) as I32) == false:
+            break
+        i = i + 1
+    let wl: I32 = hub_strlen(w)
+    when i + wl > t.n:
+        return false
+    let k: I32 = 0
+    loop:
+        when k >= wl:
+            break
+        when ptr_read_u8(ptr_add(t.s, i + k)) != ptr_read_u8(ptr_add(w, k)):
+            return false
+        k = k + 1
+    when i + wl < t.n:
+        let nx: I32 = ptr_read_u8(ptr_add(t.s, i + wl)) as I32
+        when jt_space(nx) == false:
+            return false
+    return true
+
+# 去掉第一个词之后的剩余部分（原样子串）
+fn jt_rest(t: JTok) -> JTok:
+    let i: I32 = 0
+    loop:
+        when i >= t.n:
+            break
+        when jt_space(ptr_read_u8(ptr_add(t.s, i)) as I32) == false:
+            break
+        i = i + 1
+    loop:
+        when i >= t.n || jt_space(ptr_read_u8(ptr_add(t.s, i)) as I32):
+            break
+        i = i + 1
+    let o: JTok
+    o.kind = t.kind
+    o.s = ptr_add(t.s, i)
+    o.n = t.n - i
+    return o
+
+# ----------------------------------------------------------------
+# 五、表达式：词法 + 递归下降求值
+# ----------------------------------------------------------------
+
+const JE_END = 0
+const JE_ID = 1
+const JE_STR = 2
+const JE_NUM = 3
+const JE_OP = 4
+
+view JETok:
+    kind:  I32 @ 0
+    s:     Ptr @ 8
+    n:     I32 @ 16
+    iv:    I64 @ 24
+    fv:    F64 @ 32
+    isflt: I32 @ 40
+
+const JETOK_SIZE = 48
+
+fn je_push(r: Ptr, ts: Ptr, cntp: Ptr, kind: I32, s: Ptr, n: I32):
+    let cnt: I32 = ptr_read_i32(cntp)
+    let t: JETok
+    t.kind = kind
+    t.s = s
+    t.n = n
+    t.iv = 0 as I64
+    t.fv = 0.0
+    t.isflt = 0
+    *(ptr_add(ts, cnt * JETOK_SIZE) as *JETok) = t
+    ptr_write_i32(cntp, cnt + 1)
+
+fn je_tok(r: Ptr, t: JTok) -> Ptr:
+    let n: I32 = t.n
+    let cap: I32 = n / 2 + 8
+    let ts: Ptr = jreg_alloc(r, cap * JETOK_SIZE)
+    let cnt: Ptr = jreg_alloc(r, 4)
+    when ts == 0 as Ptr || cnt == 0 as Ptr:
+        return 0 as Ptr
+    ptr_write_i32(cnt, 0)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(t.s, i)) as I32
+        when jt_space(ch):
+            i = i + 1
+            continue
+        # 标识符
+        when (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95:
+            let a: I32 = i
+            loop:
+                when i >= n:
+                    break
+                let c2: I32 = ptr_read_u8(ptr_add(t.s, i)) as I32
+                when (c2 >= 65 && c2 <= 90) || (c2 >= 97 && c2 <= 122) || (c2 >= 48 && c2 <= 57) || c2 == 95:
+                    i = i + 1
+                    continue
+                break
+            je_push(r, ts, cnt, JE_ID, ptr_add(t.s, a), i - a)
+            continue
+        # 字符串
+        when ch == 34 || ch == 39:
+            let quote: I32 = ch
+            i = i + 1
+            let buf: Ptr = jreg_alloc(r, n + 1)
+            let w: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                let c3: I32 = ptr_read_u8(ptr_add(t.s, i)) as I32
+                when c3 == quote:
+                    i = i + 1
+                    break
+                when c3 == 92:
+                    i = i + 1
+                    let e3: I32 = ptr_read_u8(ptr_add(t.s, i)) as I32
+                    let o3: I32 = e3
+                    when e3 == 110:
+                        o3 = 10
+                    when e3 == 116:
+                        o3 = 9
+                    when e3 == 114:
+                        o3 = 13
+                    ptr_write_u8(ptr_add(buf, w), o3 as U8)
+                    w = w + 1
+                    i = i + 1
+                    continue
+                ptr_write_u8(ptr_add(buf, w), c3 as U8)
+                w = w + 1
+                i = i + 1
+            ptr_write_u8(ptr_add(buf, w), 0 as U8)
+            je_push(r, ts, cnt, JE_STR, buf, w)
+            continue
+        # 数字
+        when ch >= 48 && ch <= 57:
+            let a2: I32 = i
+            loop:
+                when i >= n:
+                    break
+                let c4: I32 = ptr_read_u8(ptr_add(t.s, i)) as I32
+                when (c4 >= 48 && c4 <= 57) || c4 == 46:
+                    i = i + 1
+                    continue
+                break
+            let slen: I32 = i - a2
+            let iv: I64 = 0 as I64
+            let fv: F64 = 0.0
+            let isf: I32 = 0
+            let frac: F64 = 0.1
+            let k2: I32 = 0
+            loop:
+                when k2 >= slen:
+                    break
+                let d2: I32 = ptr_read_u8(ptr_add(t.s, a2 + k2)) as I32
+                when d2 == 46:
+                    isf = 1
+                    fv = iv as F64
+                else when isf == 0:
+                    iv = iv * 10 as I64 + ((d2 - 48) as I64)
+                else:
+                    fv = fv + ((d2 - 48) as F64) * frac
+                    frac = frac / 10.0
+                k2 = k2 + 1
+            je_push(r, ts, cnt, JE_NUM, ptr_add(t.s, a2), slen)
+            let li: I32 = ptr_read_i32(cnt) - 1
+            let cell: Ptr = ptr_add(ts, li * JETOK_SIZE)
+            let tt: JETok = *(cell as *JETok)
+            tt.iv = iv
+            tt.fv = fv
+            tt.isflt = isf
+            *(cell as *JETok) = tt
+            continue
+        # 运算符（两字符优先）
+        let n1: I32 = 0
+        when i + 1 < n:
+            n1 = ptr_read_u8(ptr_add(t.s, i + 1)) as I32
+        let two: I32 = (ch * 256) + n1
+        when two == 61 * 256 + 61 || two == 33 * 256 + 61 || two == 60 * 256 + 61 || two == 62 * 256 + 61 || two == 47 * 256 + 47 || two == 42 * 256 + 42:
+            je_push(r, ts, cnt, JE_OP, ptr_add(t.s, i), 2)
+            i = i + 2
+        else:
+            je_push(r, ts, cnt, JE_OP, ptr_add(t.s, i), 1)
+            i = i + 1
+    return ts
+
+fn je_at(ts: Ptr, pos: I32) -> JETok:
+    return *(ptr_add(ts, pos * JETOK_SIZE) as *JETok)
+
+fn je_op_is(t: JETok, op: Ptr) -> Bool:
+    when t.kind != JE_OP:
+        return false
+    let ol: I32 = hub_strlen(op)
+    when t.n != ol:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= ol:
+            break
+        when ptr_read_u8(ptr_add(t.s, i)) != ptr_read_u8(ptr_add(op, i)):
+            return false
+        i = i + 1
+    return true
+
+fn je_id_is(t: JETok, w: Ptr) -> Bool:
+    when t.kind != JE_ID || t.n != hub_strlen(w):
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= t.n:
+            break
+        when ptr_read_u8(ptr_add(t.s, i)) != ptr_read_u8(ptr_add(w, i)):
+            return false
+        i = i + 1
+    return true
+
+# ----------------------------------------------------------------
+# 六、作用域
+# ----------------------------------------------------------------
+
+view JScope:
+    name: Ptr @ 0
+    val:  Ptr @ 8
+    next: Ptr @ 16
+
+const JSCOPE_SIZE = 24
+
+fn scope_push(r: Ptr, head: Ptr, name: Ptr, val: Ptr) -> Ptr:
+    let p: Ptr = jreg_alloc(r, JSCOPE_SIZE)
+    when p == 0 as Ptr:
+        return head
+    let sc: JScope
+    sc.name = name
+    sc.val = val
+    sc.next = head
+    *(p as *JScope) = sc
+    return p
+
+# 把当前作用域链快照成 map（外层先放、内层覆盖），给 {% call %} 的 caller 当闭包。
+fn scope_snapshot(r: Ptr, head: Ptr) -> Ptr:
+    let out: Ptr = jv_map(r, 0)
+    let n: I32 = 0
+    let p: Ptr = head
+    loop:
+        when p == 0 as Ptr:
+            break
+        n = n + 1
+        p = (*(p as *JScope)).next
+    when n == 0:
+        return out
+    let frames: Ptr = jreg_alloc(r, n * 8)
+    when frames == 0 as Ptr:
+        return out
+    p = head
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_ptr(ptr_add(frames, i * 8), p)
+        p = (*(p as *JScope)).next
+        i = i + 1
+    # 从最外层开始放，内层后放覆盖
+    let k: I32 = n - 1
+    loop:
+        when k < 0:
+            break
+        let fr: JScope = *(ptr_read_ptr(ptr_add(frames, k * 8)) as *JScope)
+        jv_map_put(r, out, fr.name, fr.val)
+        k = k - 1
+    return out
+
+fn scope_find(head: Ptr, name: Ptr) -> Ptr:
+    let p: Ptr = head
+    loop:
+        when p == 0 as Ptr:
+            return 0 as Ptr
+        let sc: JScope = *(p as *JScope)
+        when hub_str_eq(sc.name, name):
+            return sc.val
+        p = sc.next
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 七、输出缓冲
+# ----------------------------------------------------------------
+
+view JOut:
+    s:   Ptr @ 0
+    n:   I32 @ 8
+    cap: I32 @ 12
+
+const JOUT_SIZE = 16
+
+fn jo_put(jo: Ptr, src: Ptr, n: I32) -> I32:
+    let o: JOut = *(jo as *JOut)
+    when o.n + n >= o.cap:
+        return -1
+    when n > 0:
+        ptr_memcpy(ptr_add(o.s, o.n), src, n as U64)
+    o.n = o.n + n
+    ptr_write_u8(ptr_add(o.s, o.n), 0 as U8)
+    *(jo as *JOut) = o
+    return 0
+
+fn jo_putc(jo: Ptr, ch: I32) -> I32:
+    let tmp: Ptr = ptr_calloc(1 as U64, 1 as U64)
+    when tmp == 0 as Ptr:
+        return -1
+    ptr_write_u8(tmp, ch as U8)
+    let rc: I32 = jo_put(jo, tmp, 1)
+    ptr_free(tmp)
+    return rc
+
+
+# ----------------------------------------------------------------
+# 八、值运算
+# ----------------------------------------------------------------
+
+fn jv_num_f(v: Ptr) -> F64:
+    let vv: JVal = *(v as *JVal)
+    when vv.kind == JV_FLT:
+        return vv.f
+    return vv.n as F64
+
+fn jv_eq(a: Ptr, b: Ptr) -> Bool:
+    let an: Bool = a == 0 as Ptr
+    let bn: Bool = b == 0 as Ptr
+    when an || bn:
+        return an && bn
+    let av: JVal = *(a as *JVal)
+    let bv: JVal = *(b as *JVal)
+    when av.kind != bv.kind:
+        when (av.kind == JV_INT || av.kind == JV_FLT) && (bv.kind == JV_INT || bv.kind == JV_FLT):
+            return jv_num_f(a) == jv_num_f(b)
+        return false
+    when av.kind == JV_UNDEF || av.kind == JV_NULL:
+        return true
+    when av.kind == JV_STR:
+        return hub_str_eq(av.s, bv.s)
+    when av.kind == JV_INT || av.kind == JV_BOOL:
+        return av.n == bv.n
+    when av.kind == JV_FLT:
+        return av.f == bv.f
+    return a == b
+
+fn jv_lt(a: Ptr, b: Ptr) -> Bool:
+    when a == 0 as Ptr || b == 0 as Ptr:
+        return false
+    let av: JVal = *(a as *JVal)
+    let bv: JVal = *(b as *JVal)
+    when (av.kind == JV_INT || av.kind == JV_FLT) && (bv.kind == JV_INT || bv.kind == JV_FLT):
+        return jv_num_f(a) < jv_num_f(b)
+    when av.kind == JV_STR && bv.kind == JV_STR:
+        return hub_str_compare(av.s, bv.s) < 0
+    return false
+
+fn jv_defined(v: Ptr) -> Bool:
+    when v == 0 as Ptr:
+        return false
+    return (*(v as *JVal)).kind != JV_UNDEF
+
+fn jv_add(r: Ptr, a: Ptr, b: Ptr) -> Ptr:
+    when a == 0 as Ptr || b == 0 as Ptr:
+        return jv_undef(r)
+    let av: JVal = *(a as *JVal)
+    let bv: JVal = *(b as *JVal)
+    when av.kind == JV_STR && bv.kind == JV_STR:
+        let la: I32 = hub_strlen(av.s)
+        let lb: I32 = hub_strlen(bv.s)
+        let buf: Ptr = jreg_alloc(r, la + lb + 1)
+        when buf == 0 as Ptr:
+            return jv_undef(r)
+        ptr_memcpy(buf, av.s, la as U64)
+        ptr_memcpy(ptr_add(buf, la), bv.s, lb as U64)
+        ptr_write_u8(ptr_add(buf, la + lb), 0 as U8)
+        return jv_strn(r, buf, la + lb)
+    when (av.kind == JV_INT || av.kind == JV_FLT) && (bv.kind == JV_INT || bv.kind == JV_FLT):
+        when av.kind == JV_INT && bv.kind == JV_INT:
+            return jv_int(r, av.n + bv.n)
+        return jv_flt(r, jv_num_f(a) + jv_num_f(b))
+    return jv_undef(r)
+
+fn jv_attr(v: Ptr, key: Ptr) -> Ptr:
+    when v == 0 as Ptr:
+        return 0 as Ptr
+    let vv: JVal = *(v as *JVal)
+    when vv.kind == JV_MAP:
+        return jv_lookup(v, key)
+    return 0 as Ptr
+
+fn jv_index(r: Ptr, v: Ptr, idx: Ptr) -> Ptr:
+    when v == 0 as Ptr || idx == 0 as Ptr:
+        return 0 as Ptr
+    let vv: JVal = *(v as *JVal)
+    let iv: JVal = *(idx as *JVal)
+    when vv.kind == JV_MAP:
+        when iv.kind == JV_STR:
+            return jv_lookup(v, iv.s)
+        when iv.kind == JV_INT:
+            let buf: Ptr = jreg_alloc(r, 24)
+            when buf == 0 as Ptr:
+                return 0 as Ptr
+            let jo: Ptr = jreg_alloc(r, JOUT_SIZE)
+            let ov: JOut
+            ov.s = buf
+            ov.n = 0
+            ov.cap = 24
+            *(jo as *JOut) = ov
+            jv_emit_int(jo, iv.n)
+            return jv_lookup(v, buf)
+    when vv.kind == JV_LIST && iv.kind == JV_INT:
+        return jv_at(v, iv.n as I32)
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 九、值的文本化与 JSON 序列化
+# ----------------------------------------------------------------
+
+fn jv_emit_int(jo: Ptr, n: I64) -> Void:
+    when n == 0 as I64:
+        jo_putc(jo, 48)
+        return
+    let neg: Bool = n < 0 as I64
+    let m: I64 = n
+    when neg:
+        m = 0 as I64 - m
+    let buf: Ptr = ptr_calloc(24 as U64, 1 as U64)
+    when buf == 0 as Ptr:
+        return
+    let w: I32 = 0
+    loop:
+        when m == 0 as I64:
+            break
+        ptr_write_u8(ptr_add(buf, w), (48 + (m % 10 as I64) as I32) as U8)
+        m = m / 10 as I64
+        w = w + 1
+    when neg:
+        jo_putc(jo, 45)
+    let k: I32 = w - 1
+    loop:
+        when k < 0:
+            break
+        jo_putc(jo, ptr_read_u8(ptr_add(buf, k)) as I32)
+        k = k - 1
+    ptr_free(buf)
+
+fn jv_emit_flt(jo: Ptr, v: F64) -> Void:
+    let s: Ptr = hub_format("%f" as Ptr, v) as Ptr
+    let n: I32 = hub_strlen(s)
+    loop:
+        when n <= 1:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(s, n - 1)) as I32
+        when ch != 48:
+            break
+        n = n - 1
+    when n > 0 && ptr_read_u8(ptr_add(s, n - 1)) as I32 == 46:
+        n = n - 1
+    # Python 风格的浮点文本：至少保留一位小数（3.0 而不是 3）
+    jo_put(jo, s, n)
+    when n > 0 && hub_str_eq(ptr_add(s, n - 1), "." as Ptr) == false:
+        let last: I32 = ptr_read_u8(ptr_add(s, n - 1)) as I32
+        let dot: I32 = 0
+        let q: I32 = 0
+        loop:
+            when q >= n:
+                break
+            when ptr_read_u8(ptr_add(s, q)) as I32 == 46:
+                dot = 1
+            q = q + 1
+        when dot == 0:
+            jo_putc(jo, 46)
+            jo_putc(jo, 48)
+    ptr_free(s)
+
+fn jv_emit(v: Ptr, jo: Ptr) -> Void:
+    when v == 0 as Ptr:
+        return
+    let vv: JVal = *(v as *JVal)
+    when vv.kind == JV_UNDEF:
+        return
+    when vv.kind == JV_NULL:
+        jo_put(jo, "None" as Ptr, 4)
+    when vv.kind == JV_STR || vv.kind == JV_SAFESTR:
+        jo_put(jo, vv.s, hub_strlen(vv.s))
+    when vv.kind == JV_INT:
+        jv_emit_int(jo, vv.n)
+    when vv.kind == JV_FLT:
+        jv_emit_flt(jo, vv.f)
+    when vv.kind == JV_BOOL:
+        when vv.n != 0 as I64:
+            jo_put(jo, "True" as Ptr, 4)
+        else:
+            jo_put(jo, "False" as Ptr, 5)
+    when vv.kind == JV_LIST || vv.kind == JV_MAP:
+        jv_tojson(v, jo)
+
+# HTML 转义（autoescape 打开时）
+fn jv_emit_html(jo: Ptr, s: Ptr) -> Void:
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when ch == 38:
+            jo_put(jo, "&amp;" as Ptr, 5)
+        else when ch == 60:
+            jo_put(jo, "&lt;" as Ptr, 4)
+        else when ch == 62:
+            jo_put(jo, "&gt;" as Ptr, 4)
+        else when ch == 34:
+            jo_put(jo, "&quot;" as Ptr, 6)
+        else when ch == 39:
+            jo_put(jo, "&#39;" as Ptr, 5)
+        else:
+            jo_putc(jo, ch)
+        i = i + 1
+
+# autoescape 打开时的输出：安全串原样，其余先文本化再转义。
+fn jv_emit_auto(r: Ptr, v: Ptr, jo: Ptr) -> Void:
+    when v != 0 as Ptr && (*(v as *JVal)).kind == JV_SAFESTR:
+        let sv: JVal = *(v as *JVal)
+        jo_put(jo, sv.s, hub_strlen(sv.s))
+        return
+    jv_emit_html(jo, jv_tostr(r, v))
+
+fn jj_esc(jo: Ptr, s: Ptr):
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    let hex: Ptr = "0123456789abcdef" as Ptr
+    loop:
+        when i >= n:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when ch == 34:
+            jo_put(jo, "\\\"" as Ptr, 2)
+        else when ch == 92:
+            jo_put(jo, "\\\\" as Ptr, 2)
+        else when ch < 32:
+            jo_put(jo, "\\u00" as Ptr, 4)
+            jo_putc(jo, ptr_read_u8(ptr_add(hex, ch / 16)) as I32)
+            jo_putc(jo, ptr_read_u8(ptr_add(hex, ch % 16)) as I32)
+        else:
+            jo_putc(jo, ch)
+        i = i + 1
+
+fn jv_tojson(v: Ptr, jo: Ptr) -> Void:
+    when v == 0 as Ptr:
+        jo_put(jo, "null" as Ptr, 4)
+        return
+    let vv: JVal = *(v as *JVal)
+    when vv.kind == JV_UNDEF || vv.kind == JV_NULL:
+        jo_put(jo, "null" as Ptr, 4)
+    when vv.kind == JV_STR:
+        jo_putc(jo, 34)
+        jj_esc(jo, vv.s)
+        jo_putc(jo, 34)
+    when vv.kind == JV_INT:
+        jv_emit_int(jo, vv.n)
+    when vv.kind == JV_FLT:
+        jv_emit_flt(jo, vv.f)
+    when vv.kind == JV_BOOL:
+        when vv.n != 0 as I64:
+            jo_put(jo, "true" as Ptr, 4)
+        else:
+            jo_put(jo, "false" as Ptr, 5)
+    when vv.kind == JV_LIST:
+        jo_putc(jo, 91)
+        let i: I32 = 0
+        loop:
+            when i >= vv.n as I32:
+                break
+            when i > 0:
+                jo_putc(jo, 44)
+            jv_tojson(jv_at(v, i), jo)
+            i = i + 1
+        jo_putc(jo, 93)
+    when vv.kind == JV_MAP:
+        jo_putc(jo, 123)
+        let j: I32 = 0
+        loop:
+            when j >= vv.n as I32:
+                break
+            when j > 0:
+                jo_putc(jo, 44)
+            jo_putc(jo, 34)
+            jj_esc(jo, jv_key(v, j))
+            jo_putc(jo, 34)
+            jo_putc(jo, 58)
+            jv_tojson(jv_val(v, j), jo)
+            j = j + 1
+        jo_putc(jo, 125)
+
+# 把值转成 JSON 字符串值（区域里）
+fn jv_tojson_val(r: Ptr, v: Ptr) -> Ptr:
+    let cap: I32 = 65536
+    let buf: Ptr = jreg_alloc(r, cap)
+    when buf == 0 as Ptr:
+        return jv_undef(r)
+    let jo: Ptr = jreg_alloc(r, JOUT_SIZE)
+    let ov: JOut
+    ov.s = buf
+    ov.n = 0
+    ov.cap = cap
+    *(jo as *JOut) = ov
+    jv_tojson(v, jo)
+    return jv_strn(r, buf, (*(jo as *JOut)).n)
+
+# ----------------------------------------------------------------
+# 十、表达式求值（递归下降）
+# ----------------------------------------------------------------
+
+# 解析 '(' a, b, ... ')' 成 JV_LIST。
+fn je_args(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let args: Ptr = jv_list(r, 0)
+    let t: JETok = je_at(ts, ptr_read_i32(pos))
+    when je_op_is(t, "(") == false:
+        return args
+    ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+    loop:
+        let t2: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_op_is(t2, ")"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            break
+        let av: Ptr = je_or(r, head, ts, pos)
+        jv_list_push(r, args, av)
+        let t3: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_op_is(t3, ","):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            continue
+        when je_op_is(t3, ")"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            break
+        break
+    return args
+
+fn je_primary(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let t: JETok = je_at(ts, ptr_read_i32(pos))
+    when t.kind == JE_END:
+        return jv_undef(r)
+    ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+    when t.kind == JE_STR:
+        return jv_strn(r, t.s, t.n)
+    when t.kind == JE_NUM:
+        when t.isflt == 1:
+            return jv_flt(r, t.fv)
+        return jv_int(r, t.iv)
+    when t.kind == JE_ID:
+        when je_id_is(t, "true"):
+            return jv_bool(r, true)
+        when je_id_is(t, "false"):
+            return jv_bool(r, false)
+        when je_id_is(t, "none") || je_id_is(t, "null"):
+            return jv_undef(r)
+        when je_id_is(t, "range"):
+            let t2r: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t2r, "("):
+                let ar: Ptr = je_args(r, head, ts, pos)
+                let st: I64 = 0 as I64
+                let en: I64 = 0 as I64
+                let sp: I64 = 1 as I64
+                let na: I32 = (*(ar as *JVal)).n as I32
+                when na == 1:
+                    en = (*(jv_at(ar, 0) as *JVal)).n
+                when na >= 2:
+                    st = (*(jv_at(ar, 0) as *JVal)).n
+                    en = (*(jv_at(ar, 1) as *JVal)).n
+                when na >= 3:
+                    sp = (*(jv_at(ar, 2) as *JVal)).n
+                let lr: Ptr = jv_list(r, 0)
+                when sp > 0 as I64:
+                    let kk: I64 = st
+                    loop:
+                        when kk >= en:
+                            break
+                        jv_list_push(r, lr, jv_int(r, kk))
+                        kk = kk + sp
+                return lr
+        when je_id_is(t, "namespace") || je_id_is(t, "dict"):
+            let t2: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t2, "("):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                let m: Ptr = jv_map(r, 0)
+                loop:
+                    let t3: JETok = je_at(ts, ptr_read_i32(pos))
+                    when je_op_is(t3, ")"):
+                        ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                        break
+                    when t3.kind == JE_ID:
+                        let eq: JETok = je_at(ts, ptr_read_i32(pos) + 1)
+                        when je_op_is(eq, "="):
+                            ptr_write_i32(pos, ptr_read_i32(pos) + 2)
+                            jv_map_put(r, m, jreg_strn(r, t3.s, t3.n), je_or(r, head, ts, pos))
+                            let t4: JETok = je_at(ts, ptr_read_i32(pos))
+                            when je_op_is(t4, ","):
+                                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                            continue
+                    break
+                return m
+        let v: Ptr = scope_find(head, jreg_strn(r, t.s, t.n))
+        when v != 0 as Ptr:
+            return v
+        return jv_undef(r)
+    when je_op_is(t, "("):
+        let v2: Ptr = je_cond(r, head, ts, pos)
+        let t2: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_op_is(t2, ","):
+            # 元组 → 列表
+            let l2: Ptr = jv_list(r, 0)
+            jv_list_push(r, l2, v2)
+            loop:
+                let t3: JETok = je_at(ts, ptr_read_i32(pos))
+                when je_op_is(t3, ")"):
+                    ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                    break
+                when je_op_is(t3, ","):
+                    ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                    continue
+                jv_list_push(r, l2, je_cond(r, head, ts, pos))
+            return l2
+        when je_op_is(t2, ")"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+        return v2
+    when je_op_is(t, "["):
+        let l3: Ptr = jv_list(r, 0)
+        loop:
+            let t4: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t4, "]"):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                break
+            when je_op_is(t4, ","):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                continue
+            jv_list_push(r, l3, je_cond(r, head, ts, pos))
+        return l3
+    when je_op_is(t, "{"):
+        let m2: Ptr = jv_map(r, 0)
+        loop:
+            let t5: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t5, "}"):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                break
+            when je_op_is(t5, ","):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                continue
+            let kv: Ptr = je_cond(r, head, ts, pos)
+            let t6: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t6, ":"):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let vv: Ptr = je_cond(r, head, ts, pos)
+            jv_map_put(r, m2, jv_tostr(r, kv), vv)
+        return m2
+    return jv_undef(r)
+
+fn je_postfix(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_primary(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_op_is(t, "."):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let id: JETok = je_at(ts, ptr_read_i32(pos))
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let nm: Ptr = jreg_strn(r, id.s, id.n)
+            let t2: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t2, "("):
+                v = jv_method(r, v, nm, je_args(r, head, ts, pos))
+            else:
+                v = jv_attr(v, nm)
+            continue
+        when je_op_is(t, "("):
+            v = jv_call(r, v, je_args(r, head, ts, pos))
+            continue
+        when je_op_is(t, "["):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let t2: JETok = je_at(ts, ptr_read_i32(pos))
+            let start: Ptr = 0 as Ptr
+            when je_op_is(t2, ":") == false:
+                start = je_or(r, head, ts, pos)
+            let t3: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t3, ":"):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                let t4: JETok = je_at(ts, ptr_read_i32(pos))
+                let stop: Ptr = 0 as Ptr
+                when je_op_is(t4, "]") == false:
+                    stop = je_or(r, head, ts, pos)
+                v = jv_slice(r, v, start, stop)
+            else:
+                v = jv_index(r, v, start)
+            let t5: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t5, "]"):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            continue
+        break
+    return v
+
+fn je_unary(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let t: JETok = je_at(ts, ptr_read_i32(pos))
+    when je_op_is(t, "-"):
+        ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+        let v: Ptr = je_unary(r, head, ts, pos)
+        when v == 0 as Ptr:
+            return v
+        let vv: JVal = *(v as *JVal)
+        when vv.kind == JV_INT:
+            return jv_int(r, 0 as I64 - vv.n)
+        when vv.kind == JV_FLT:
+            return jv_flt(r, 0.0 - vv.f)
+        return jv_undef(r)
+    when je_op_is(t, "+"):
+        ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+        return je_unary(r, head, ts, pos)
+    return je_power(r, head, ts, pos)
+
+fn je_power(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_postfix(r, head, ts, pos)
+    let t: JETok = je_at(ts, ptr_read_i32(pos))
+    when je_op_is(t, "**"):
+        ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+        return jv_arith(r, 7, v, je_power(r, head, ts, pos))
+    return v
+
+fn je_filter(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_unary(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_op_is(t, "|"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let fid: JETok = je_at(ts, ptr_read_i32(pos))
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_filter_apply(r, v, jreg_strn(r, fid.s, fid.n), je_args(r, head, ts, pos))
+            continue
+        break
+    return v
+
+# 二元算术：整数保持整数（/ 除外），任一浮点则按浮点。
+fn jv_arith(r: Ptr, op: I32, a: Ptr, b: Ptr) -> Ptr:
+    when a == 0 as Ptr || b == 0 as Ptr:
+        return jv_undef(r)
+    let av: JVal = *(a as *JVal)
+    let bv: JVal = *(b as *JVal)
+    let aint: Bool = av.kind == JV_INT
+    let bint: Bool = bv.kind == JV_INT
+    when aint && bint && op != 4:
+        when op == 1:
+            return jv_int(r, av.n + bv.n)
+        when op == 2:
+            return jv_int(r, av.n - bv.n)
+        when op == 3:
+            return jv_int(r, av.n * bv.n)
+        when op == 5:
+            when bv.n == 0 as I64:
+                return jv_undef(r)
+            return jv_int(r, av.n / bv.n)
+        when op == 6:
+            when bv.n == 0 as I64:
+                return jv_undef(r)
+            return jv_int(r, av.n % bv.n)
+        when op == 7:
+            let e: I64 = bv.n
+            when e < 0 as I64:
+                return jv_undef(r)
+            let acc: I64 = 1 as I64
+            let k: I64 = 0 as I64
+            loop:
+                when k >= e:
+                    break
+                acc = acc * av.n
+                k = k + 1
+            return jv_int(r, acc)
+    when (aint || av.kind == JV_FLT) && (bint || bv.kind == JV_FLT):
+        let x: F64 = jv_num_f(a)
+        let y: F64 = jv_num_f(b)
+        when op == 1:
+            return jv_flt(r, x + y)
+        when op == 2:
+            return jv_flt(r, x - y)
+        when op == 3:
+            return jv_flt(r, x * y)
+        when op == 4:
+            when y == 0.0:
+                return jv_undef(r)
+            return jv_flt(r, x / y)
+        when op == 5:
+            when y == 0.0:
+                return jv_undef(r)
+            let q: F64 = x / y
+            let qf: F64 = (q as I64) as F64
+            when qf > q:
+                qf = qf - 1.0
+            return jv_flt(r, qf)
+        when op == 6:
+            when y == 0.0:
+                return jv_undef(r)
+            let q2: F64 = x / y
+            let qf2: F64 = (q2 as I64) as F64
+            when qf2 > q2:
+                qf2 = qf2 - 1.0
+            return jv_flt(r, x - qf2 * y)
+        when op == 7:
+            when x <= 0.0:
+                return jv_undef(r)
+            return jv_flt(r, hub_exp(hub_log(x) * y))
+    return jv_undef(r)
+
+# 运算符文本 → 编号
+fn je_arith_code(t: JETok) -> I32:
+    when je_op_is(t, "+"):
+        return 1
+    when je_op_is(t, "-"):
+        return 2
+    when je_op_is(t, "*"):
+        return 3
+    when je_op_is(t, "/"):
+        return 4
+    when je_op_is(t, "//"):
+        return 5
+    when je_op_is(t, "%"):
+        return 6
+    when je_op_is(t, "**"):
+        return 7
+    return 0
+
+fn je_muldiv(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_filter(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        let code: I32 = je_arith_code(t)
+        when code >= 3 && code <= 6:
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_arith(r, code, v, je_filter(r, head, ts, pos))
+            continue
+        break
+    return v
+
+fn je_addsub(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_muldiv(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        let code: I32 = je_arith_code(t)
+        when code == 1 || code == 2:
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let b: Ptr = je_muldiv(r, head, ts, pos)
+            when code == 1:
+                v = jv_add(r, v, b)
+            else:
+                v = jv_arith(r, 2, v, b)
+            continue
+        break
+    return v
+
+fn je_concat(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_addsub(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_op_is(t, "~"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let b: Ptr = je_addsub(r, head, ts, pos)
+            let sa: Ptr = jv_tostr(r, v)
+            let sb: Ptr = jv_tostr(r, b)
+            let la: I32 = hub_strlen(sa)
+            let lb: I32 = hub_strlen(sb)
+            let buf: Ptr = jreg_alloc(r, la + lb + 1)
+            when buf != 0 as Ptr:
+                ptr_memcpy(buf, sa, la as U64)
+                ptr_memcpy(ptr_add(buf, la), sb, lb as U64)
+                ptr_write_u8(ptr_add(buf, la + lb), 0 as U8)
+            v = jv_strn(r, buf, la + lb)
+            continue
+        break
+    return v
+
+fn je_cmp(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_concat(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_op_is(t, "=="):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_bool(r, jv_eq(v, je_concat(r, head, ts, pos)))
+            continue
+        when je_op_is(t, "!="):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_bool(r, jv_eq(v, je_concat(r, head, ts, pos)) == false)
+            continue
+        when je_op_is(t, "<"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_bool(r, jv_lt(v, je_concat(r, head, ts, pos)))
+            continue
+        when je_op_is(t, ">"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_bool(r, jv_lt(je_concat(r, head, ts, pos), v))
+            continue
+        when je_op_is(t, "<="):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_bool(r, jv_lt(je_concat(r, head, ts, pos), v) == false)
+            continue
+        when je_op_is(t, ">="):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_bool(r, jv_lt(v, je_concat(r, head, ts, pos)) == false)
+            continue
+        when je_id_is(t, "in"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            v = jv_bool(r, jv_in(v, je_concat(r, head, ts, pos)))
+            continue
+        when je_id_is(t, "not"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let tn: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_id_is(tn, "in"):
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+                v = jv_bool(r, jv_in(v, je_concat(r, head, ts, pos)) == false)
+                continue
+            break
+        when je_id_is(t, "is"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let neg: Bool = false
+            let t2: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_id_is(t2, "not"):
+                neg = true
+                ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let t3: JETok = je_at(ts, ptr_read_i32(pos))
+            let tname: Ptr = jreg_strn(r, t3.s, t3.n)
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            # 带参数的测试：divisibleby / in
+            let arg: Ptr = 0 as Ptr
+            let t4: JETok = je_at(ts, ptr_read_i32(pos))
+            when je_op_is(t4, "("):
+                arg = jv_at(je_args(r, head, ts, pos), 0)
+            else when hub_str_eq(tname, "divisibleby" as Ptr) || hub_str_eq(tname, "in" as Ptr):
+                arg = je_concat(r, head, ts, pos)
+            let dv: Bool = jv_test(r, tname, v, arg)
+            when neg:
+                dv = dv == false
+            v = jv_bool(r, dv)
+            continue
+        break
+    return v
+
+fn je_not(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let t: JETok = je_at(ts, ptr_read_i32(pos))
+    when je_id_is(t, "not"):
+        ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+        return jv_bool(r, jv_truth(je_not(r, head, ts, pos)) == false)
+    return je_cmp(r, head, ts, pos)
+
+fn je_and(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_not(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_id_is(t, "and"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let b: Ptr = je_not(r, head, ts, pos)
+            v = jv_bool(r, jv_truth(v) && jv_truth(b))
+            continue
+        break
+    return v
+
+fn je_or(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_and(r, head, ts, pos)
+    loop:
+        let t: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_id_is(t, "or"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            let b: Ptr = je_and(r, head, ts, pos)
+            v = jv_bool(r, jv_truth(v) || jv_truth(b))
+            continue
+        break
+    return v
+
+# 条件表达式 a if b else c（右结合，优先级最低）
+fn je_cond(r: Ptr, head: Ptr, ts: Ptr, pos: Ptr) -> Ptr:
+    let v: Ptr = je_or(r, head, ts, pos)
+    let t: JETok = je_at(ts, ptr_read_i32(pos))
+    when je_id_is(t, "if"):
+        ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+        let c: Ptr = je_or(r, head, ts, pos)
+        let o: Ptr = jv_undef(r)
+        let t2: JETok = je_at(ts, ptr_read_i32(pos))
+        when je_id_is(t2, "else"):
+            ptr_write_i32(pos, ptr_read_i32(pos) + 1)
+            o = je_cond(r, head, ts, pos)
+        when jv_truth(c):
+            return v
+        return o
+    return v
+
+fn je_eval(r: Ptr, head: Ptr, t: JTok) -> Ptr:
+    let ts: Ptr = je_tok(r, t)
+    when ts == 0 as Ptr:
+        return jv_undef(r)
+    let pos: Ptr = jreg_alloc(r, 4)
+    when pos == 0 as Ptr:
+        return jv_undef(r)
+    ptr_write_i32(pos, 0)
+    return je_cond(r, head, ts, pos)
+
+# ----------------------------------------------------------------
+# 十一、宏调用与渲染
+# ----------------------------------------------------------------
+
+# 调用宏：params 是 name→默认值的 map，宏体是 toks 的 [i0, i1)，
+# 两者都打包在宏值的 n 字段里（高 32 位 i0、低 32 位 i1）。
+fn jv_call(r: Ptr, fnv: Ptr, args: Ptr) -> Ptr:
+    return jv_call2(r, fnv, args, 0 as Ptr)
+
+# caller 非空时额外绑定 "caller"（{% call %} 的块）。
+fn jv_call2(r: Ptr, fnv: Ptr, args: Ptr, caller: Ptr) -> Ptr:
+    when fnv == 0 as Ptr:
+        return jv_undef(r)
+    let fv: JVal = *(fnv as *JVal)
+    when fv.kind == JV_LOOPFN:
+        # 递归 for 的 loop(seq)：先把闭包里的变量绑好，再对 seq 每个元素渲染一次 body
+        let meta: JVal = *(fv.lst as *JVal)
+        let h: Ptr = 0 as Ptr
+        let mc: I32 = meta.n as I32
+        let ii: I32 = 0
+        loop:
+            when ii >= mc:
+                break
+            let nm: Ptr = jv_key(fv.lst, ii)
+            when hub_str_eq(nm, "$var" as Ptr) == false:
+                h = scope_push(r, h, nm, jv_val(fv.lst, ii))
+            ii = ii + 1
+        let vv: Ptr = jv_lookup(fv.lst, "$var" as Ptr)
+        let vname: Ptr = (*(vv as *JVal)).s
+        let seq: Ptr = jv_at(args, 0)
+        let cnt: I32 = 0
+        when seq != 0 as Ptr:
+            cnt = (*(seq as *JVal)).n as I32
+        let cap: I32 = 65536
+        let buf: Ptr = jreg_alloc(r, cap)
+        let jo: Ptr = jreg_alloc(r, JOUT_SIZE)
+        when buf == 0 as Ptr || jo == 0 as Ptr:
+            return jv_undef(r)
+        let ov: JOut
+        ov.s = buf
+        ov.n = 0
+        ov.cap = cap
+        *(jo as *JOut) = ov
+        let kk: I32 = 0
+        loop:
+            when kk >= cnt:
+                break
+            let hk: Ptr = scope_push(r, h, vname, jv_at(seq, kk))
+            jr_render(r, hk, fv.s, (fv.n >> 32) as I32, fv.n as I32, jo)
+            kk = kk + 1
+        return jv_strn(r, buf, (*(jo as *JOut)).n)
+    when fv.kind != JV_MACRO:
+        return jv_undef(r)
+    let toks: Ptr = fv.s
+    let i0: I32 = (fv.n >> 32) as I32
+    let i1: I32 = fv.n as I32
+    let params: Ptr = fv.lst
+    let h: Ptr = 0 as Ptr
+    let pcnt: I32 = (*(params as *JVal)).n as I32
+    let i: I32 = 0
+    loop:
+        when i >= pcnt:
+            break
+        let nm: Ptr = jv_key(params, i)
+        let arg: Ptr = jv_at(args, i)
+        when arg == 0 as Ptr:
+            arg = jv_val(params, i)
+        h = scope_push(r, h, nm, arg)
+        i = i + 1
+    when caller != 0 as Ptr:
+        h = scope_push(r, h, "caller" as Ptr, caller)
+    let cap: I32 = 65536
+    let buf: Ptr = jreg_alloc(r, cap)
+    let jo: Ptr = jreg_alloc(r, JOUT_SIZE)
+    when buf == 0 as Ptr || jo == 0 as Ptr:
+        return jv_undef(r)
+    let ov: JOut
+    ov.s = buf
+    ov.n = 0
+    ov.cap = cap
+    *(jo as *JOut) = ov
+    jr_render(r, h, toks, i0, i1, jo)
+    return jv_strn(r, buf, (*(jo as *JOut)).n)
+
+fn jt_at(toks: Ptr, i: I32) -> JTok:
+    return *(ptr_add((*(toks as *JToks)).arr, i * JTOK_SIZE) as *JTok)
+
+# 在 token 文本里找独立的词 w，返回起始下标；没有回 -1。
+fn jt_find_word(t: JTok, w: Ptr) -> I32:
+    let wl: I32 = hub_strlen(w)
+    let i: I32 = 0
+    loop:
+        when i + wl > t.n:
+            return -1
+        let ok: Bool = true
+        let k: I32 = 0
+        loop:
+            when k >= wl:
+                break
+            when ptr_read_u8(ptr_add(t.s, i + k)) != ptr_read_u8(ptr_add(w, k)):
+                ok = false
+                break
+            k = k + 1
+        let before_ok: Bool = i == 0 || jt_space(ptr_read_u8(ptr_add(t.s, i - 1)) as I32)
+        let after_ok: Bool = i + wl >= t.n || jt_space(ptr_read_u8(ptr_add(t.s, i + wl)) as I32)
+        when ok && before_ok && after_ok:
+            return i
+        i = i + 1
+    return -1
+
+# 解析 i 处的 {% macro name(args) %}，返回宏值（失败 0）；
+# 名字写进 namep（Ptr 单元格），endmacro 下标写进 endp。
+fn jm_parse_macro(r: Ptr, head: Ptr, toks: Ptr, i: I32, i1: I32, namep: Ptr, endp: Ptr) -> Ptr:
+    let rest: JTok = jt_rest(jt_at(toks, i))
+                let p: I32 = 0
+        loop:
+            when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+                break
+            p = p + 1
+        let vs: I32 = p
+        loop:
+            when p >= rest.n:
+                break
+            let cc: I32 = ptr_read_u8(ptr_add(rest.s, p)) as I32
+            when jt_space(cc) || cc == 40:
+                break
+            p = p + 1
+        let mname: Ptr = jreg_strn(r, ptr_add(rest.s, vs), p - vs)
+        let params: Ptr = jv_map(r, 0)
+        loop:
+            when p >= rest.n || ptr_read_u8(ptr_add(rest.s, p)) as I32 == 40:
+                break
+            p = p + 1
+        when p < rest.n:
+            p = p + 1
+        loop:
+            loop:
+                when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+                    break
+                p = p + 1
+            when p >= rest.n:
+                break
+            let cc2: I32 = ptr_read_u8(ptr_add(rest.s, p)) as I32
+            when cc2 == 41:
+                break
+            when cc2 == 44:
+                p = p + 1
+                continue
+            let ns0: I32 = p
+            loop:
+                when p >= rest.n:
+                    break
+                let cc3: I32 = ptr_read_u8(ptr_add(rest.s, p)) as I32
+                when jt_space(cc3) || cc3 == 44 || cc3 == 61 || cc3 == 41:
+                    break
+                p = p + 1
+            let pname: Ptr = jreg_strn(r, ptr_add(rest.s, ns0), p - ns0)
+            loop:
+                when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+                    break
+                p = p + 1
+            let pdef: Ptr = jv_undef(r)
+            when p < rest.n && ptr_read_u8(ptr_add(rest.s, p)) as I32 == 61:
+                p = p + 1
+                let ds: I32 = p
+                loop:
+                    when p >= rest.n:
+                        break
+                    let cc4: I32 = ptr_read_u8(ptr_add(rest.s, p)) as I32
+                    when cc4 == 44 || cc4 == 41:
+                        break
+                    p = p + 1
+                let dt: JTok
+                dt.kind = JT_EXPR
+                dt.s = ptr_add(rest.s, ds)
+                dt.n = p - ds
+                pdef = je_eval(r, head, dt)
+            jv_map_put(r, params, pname, pdef)
+        let depth: I32 = 0
+        let j: I32 = i + 1
+        let mbody: I32 = -1
+        loop:
+            when j >= i1:
+                return 0 as Ptr
+            let tj: JTok = jt_at(toks, j)
+            when tj.kind == JT_STMT:
+                when jt_is(tj, "macro"):
+                    depth = depth + 1
+                when jt_is(tj, "endmacro"):
+                    when depth == 0:
+                        mbody = j
+                        break
+                    depth = depth - 1
+            j = j + 1
+        let mv: Ptr = jv_new(r, JV_MACRO)
+        when mv == 0 as Ptr:
+            return 0 as Ptr
+        let mvv: JVal = *(mv as *JVal)
+        mvv.s = toks
+        mvv.lst = params
+        mvv.n = (((i + 1) as I64) << 32) | (mbody as I64)
+        *(mv as *JVal) = mvv
+        ptr_write_ptr(namep, mname)
+        ptr_write_i32(endp, mbody)
+        return mv
+
+# 把一段模板里所有顶层宏收集成 name→宏值 的 map。
+fn jm_collect_macros(r: Ptr, head: Ptr, tpl: Ptr) -> Ptr:
+    let out: Ptr = jv_map(r, 0)
+    let toks: Ptr = jt_scan(r, tpl)
+    when toks == 0 as Ptr:
+        return out
+    let nt: I32 = (*(toks as *JToks)).n
+    let i: I32 = 0
+    loop:
+        when i >= nt:
+            break
+        let t: JTok = jt_at(toks, i)
+        when t.kind == JT_STMT && jt_is(t, "macro"):
+            let namep: Ptr = jreg_alloc(r, 8)
+            let endp: Ptr = jreg_alloc(r, 4)
+            when namep != 0 as Ptr && endp != 0 as Ptr:
+                let mv: Ptr = jm_parse_macro(r, head, toks, i, nt, namep, endp)
+                when mv != 0 as Ptr:
+                    jv_map_put(r, out, ptr_read_ptr(namep), mv)
+                    i = ptr_read_i32(endp)
+        i = i + 1
+    return out
+
+fn jr_do_if(r: Ptr, head: Ptr, toks: Ptr, i: I32, i1: I32, jo: Ptr) -> I32:
+    let cond_ok: Bool = jv_truth(je_eval(r, head, jt_rest(jt_at(toks, i))))
+    let rendered: I32 = 0
+    let body: I32 = i + 1
+    let depth: I32 = 0
+    let j: I32 = i + 1
+    loop:
+        when j >= i1:
+            return -1
+        let tj: JTok = jt_at(toks, j)
+        when tj.kind == JT_STMT:
+            when jt_is(tj, "if") || jt_is(tj, "for"):
+                depth = depth + 1
+            else when jt_is(tj, "endif"):
+                when depth == 0:
+                    when cond_ok && rendered == 0:
+                        when jr_render(r, head, toks, body, j, jo) < 0:
+                            return -1
+                    return j + 1
+                depth = depth - 1
+            else when jt_is(tj, "endfor"):
+                when depth == 0:
+                    return -1
+                depth = depth - 1
+            else when jt_is(tj, "elif") || jt_is(tj, "else"):
+                when depth == 0:
+                    when cond_ok && rendered == 0:
+                        jr_render(r, head, toks, body, j, jo)
+                        rendered = 1
+                    cond_ok = false
+                    when jt_is(tj, "elif"):
+                        cond_ok = jv_truth(je_eval(r, head, jt_rest(tj)))
+                    else:
+                        cond_ok = true
+                    body = j + 1
+        j = j + 1
+
+fn jr_do_for(r: Ptr, head: Ptr, toks: Ptr, i: I32, i1: I32, jo: Ptr) -> I32:
+    let rest: JTok = jt_rest(jt_at(toks, i))
+    let p: I32 = 0
+    loop:
+        when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+            break
+        p = p + 1
+    # 循环变量，可写成 "k, v"（元组解包）
+    let names: Ptr = jreg_alloc(r, 32)
+    let ncnt: I32 = 0
+    loop:
+        loop:
+            when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+                break
+            p = p + 1
+        let vs: I32 = p
+        loop:
+            when p >= rest.n:
+                break
+            let cc: I32 = ptr_read_u8(ptr_add(rest.s, p)) as I32
+            when jt_space(cc) || cc == 44:
+                break
+            p = p + 1
+        when ncnt < 4 && p > vs:
+            ptr_write_ptr(ptr_add(names, ncnt * 8), jreg_strn(r, ptr_add(rest.s, vs), p - vs))
+            ncnt = ncnt + 1
+        loop:
+            when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+                break
+            p = p + 1
+        when p < rest.n && ptr_read_u8(ptr_add(rest.s, p)) as I32 == 44:
+            p = p + 1
+            continue
+        break
+    loop:
+        when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+            break
+        p = p + 1
+    when p + 2 <= rest.n:
+        p = p + 2                     # "in"
+    let et: JTok
+    et.kind = JT_EXPR
+    et.s = ptr_add(rest.s, p)
+    et.n = rest.n - p
+    let it: Ptr = je_eval(r, head, et)
+    # 找配对的 endfor
+    let depth: I32 = 0
+    let j: I32 = i + 1
+    let body_end: I32 = -1
+    let else_pos: I32 = -1
+    loop:
+        when j >= i1:
+            return -1
+        let tj: JTok = jt_at(toks, j)
+        when tj.kind == JT_STMT:
+            when jt_is(tj, "for") || jt_is(tj, "if"):
+                depth = depth + 1
+            else when jt_is(tj, "endfor"):
+                when depth == 0:
+                    body_end = j
+                    break
+                depth = depth - 1
+            else when jt_is(tj, "endif"):
+                when depth > 0:
+                    depth = depth - 1
+            else when jt_is(tj, "else"):
+                when depth == 0:
+                    else_pos = j
+        j = j + 1
+    when jt_find_word(et, "recursive" as Ptr) >= 0:
+        # recursive：loop 变成可调用值，闭包 = 当前作用域 + 循环变量名
+        let lf: Ptr = jv_new(r, JV_LOOPFN)
+        when lf == 0 as Ptr:
+            return -1
+        let meta: Ptr = scope_snapshot(r, head)
+        jv_map_put(r, meta, "$var" as Ptr, jv_str(r, ptr_read_ptr(names)))
+        jv_map_put(r, meta, "loop" as Ptr, lf)
+        let lfv: JVal = *(lf as *JVal)
+        lfv.s = toks
+        lfv.lst = meta
+        lfv.n = (((i + 1) as I64) << 32) | (body_end as I64)
+        *(lf as *JVal) = lfv
+        let args0: Ptr = jv_list(r, 0)
+        jv_list_push(r, args0, it)
+        jv_emit(jv_call2(r, lf, args0, 0 as Ptr), jo)
+        return body_end + 1
+    when it == 0 as Ptr:
+        return body_end + 1
+    let iv: JVal = *(it as *JVal)
+    let cnt: I32 = iv.n as I32
+    let idx: I32 = 0
+    loop:
+        when idx >= cnt:
+            break
+        let item: Ptr = 0 as Ptr
+        when iv.kind == JV_MAP:
+            item = jv_key(it, idx)     # Jinja 遍历 map 得到键
+        else:
+            item = jv_at(it, idx)
+        let h1: Ptr = head
+        when ncnt <= 1:
+            when ncnt == 1:
+                h1 = scope_push(r, head, ptr_read_ptr(names), item)
+        else:
+            let i2: I32 = 0
+            loop:
+                when i2 >= ncnt:
+                    break
+                h1 = scope_push(r, h1, ptr_read_ptr(ptr_add(names, i2 * 8)), jv_at(item, i2))
+                i2 = i2 + 1
+        let lm: Ptr = jv_map(r, 0)
+        jv_map_put(r, lm, "first" as Ptr, jv_bool(r, idx == 0))
+        jv_map_put(r, lm, "last" as Ptr, jv_bool(r, idx == cnt - 1))
+        jv_map_put(r, lm, "index" as Ptr, jv_int(r, (idx + 1) as I64))
+        jv_map_put(r, lm, "index0" as Ptr, jv_int(r, idx as I64))
+        let h2: Ptr = scope_push(r, h1, "loop" as Ptr, lm)
+        when jr_render(r, h2, toks, i + 1, body_end, jo) < 0:
+            return -1
+        idx = idx + 1
+    when cnt == 0 && else_pos >= 0:
+        when jr_render(r, head, toks, else_pos + 1, body_end, jo) < 0:
+            return -1
+    return body_end + 1
+
+# 渲染 [i0, i1)；遇到本层的 else/elif/endif/endfor 就返回它的下标。
+fn jr_render(r: Ptr, head0: Ptr, toks: Ptr, i0: I32, i1: I32, jo: Ptr) -> I32:
+    let head: Ptr = head0
+    let i: I32 = i0
+    loop:
+        when i < 0:
+            return -1
+        when i >= i1:
+            return i1
+        let t: JTok = jt_at(toks, i)
+        when t.kind == JT_TEXT:
+            jo_put(jo, t.s, t.n)
+            i = i + 1
+            continue
+        when t.kind == JT_EXPR:
+            let ae: Ptr = scope_find(head, "$autoescape")
+            when ae != 0 as Ptr && jv_truth(ae):
+                jv_emit_auto(r, je_eval(r, head, t), jo)
+            else:
+                jv_emit(je_eval(r, head, t), jo)
+            i = i + 1
+            continue
+        # 语句
+        when jt_is(t, "if"):
+            i = jr_do_if(r, head, toks, i, i1, jo)
+            continue
+        when jt_is(t, "for"):
+            i = jr_do_for(r, head, toks, i, i1, jo)
+            continue
+
+        when jt_is(t, "macro"):
+            let namep: Ptr = jreg_alloc(r, 8)
+            let endp: Ptr = jreg_alloc(r, 4)
+            let mv2: Ptr = jm_parse_macro(r, head, toks, i, i1, namep, endp)
+            when mv2 == 0 as Ptr:
+                return -1
+            head = scope_push(r, head, ptr_read_ptr(namep), mv2)
+            i = ptr_read_i32(endp) + 1
+            continue
+        when jt_is(t, "with"):
+            let rest: JTok = jt_rest(t)
+            let depth: I32 = 0
+            let j: I32 = i + 1
+            let wend: I32 = -1
+            loop:
+                when j >= i1:
+                    return -1
+                let tj: JTok = jt_at(toks, j)
+                when tj.kind == JT_STMT:
+                    when jt_is(tj, "with"):
+                        depth = depth + 1
+                    when jt_is(tj, "endwith"):
+                        when depth == 0:
+                            wend = j
+                            break
+                        depth = depth - 1
+                j = j + 1
+            let h2: Ptr = head
+            let p: I32 = 0
+            loop:
+                loop:
+                    when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+                        break
+                    p = p + 1
+                when p >= rest.n:
+                    break
+                let ns0: I32 = p
+                loop:
+                    when p >= rest.n:
+                        break
+                    let cc: I32 = ptr_read_u8(ptr_add(rest.s, p)) as I32
+                    when jt_space(cc) || cc == 61:
+                        break
+                    p = p + 1
+                let nm: Ptr = jreg_strn(r, ptr_add(rest.s, ns0), p - ns0)
+                loop:
+                    when p >= rest.n || ptr_read_u8(ptr_add(rest.s, p)) as I32 == 61:
+                        break
+                    p = p + 1
+                when p < rest.n:
+                    p = p + 1
+                let es0: I32 = p
+                loop:
+                    when p >= rest.n || ptr_read_u8(ptr_add(rest.s, p)) as I32 == 44:
+                        break
+                    p = p + 1
+                let et: JTok
+                et.kind = JT_EXPR
+                et.s = ptr_add(rest.s, es0)
+                et.n = p - es0
+                h2 = scope_push(r, h2, nm, je_eval(r, head, et))
+                when p < rest.n:
+                    p = p + 1
+            jr_render(r, h2, toks, i + 1, wend, jo)
+            i = wend + 1
+            continue
+        when jt_is(t, "filter"):
+            let rest: JTok = jt_rest(t)
+            let depth: I32 = 0
+            let j: I32 = i + 1
+            let fend: I32 = -1
+            loop:
+                when j >= i1:
+                    return -1
+                let tj: JTok = jt_at(toks, j)
+                when tj.kind == JT_STMT:
+                    when jt_is(tj, "filter"):
+                        depth = depth + 1
+                    when jt_is(tj, "endfilter"):
+                        when depth == 0:
+                            fend = j
+                            break
+                        depth = depth - 1
+                j = j + 1
+            let cap2: I32 = 65536
+            let buf2: Ptr = jreg_alloc(r, cap2)
+            let jo2: Ptr = jreg_alloc(r, JOUT_SIZE)
+            when buf2 == 0 as Ptr || jo2 == 0 as Ptr:
+                return -1
+            let ov2: JOut
+            ov2.s = buf2
+            ov2.n = 0
+            ov2.cap = cap2
+            *(jo2 as *JOut) = ov2
+            jr_render(r, head, toks, i + 1, fend, jo2)
+            let fp: I32 = 0
+            loop:
+                when fp >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, fp)) as I32) == false:
+                    break
+                fp = fp + 1
+            let fs0: I32 = fp
+            loop:
+                when fp >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, fp)) as I32):
+                    break
+                fp = fp + 1
+            let fname: Ptr = jreg_strn(r, ptr_add(rest.s, fs0), fp - fs0)
+            let tv: Ptr = jv_strn(r, buf2, (*(jo2 as *JOut)).n)
+            jv_emit(jv_filter_apply(r, tv, fname, jv_list(r, 0)), jo)
+            i = fend + 1
+            continue
+        when jt_is(t, "do"):
+            je_eval(r, head, jt_rest(t))
+            i = i + 1
+            continue
+        when jt_is(t, "block"):
+            let nm: Ptr = jt_first_word(r, jt_rest(t))
+            let depth: I32 = 0
+            let j: I32 = i + 1
+            let bend: I32 = -1
+            loop:
+                when j >= i1:
+                    return -1
+                let tj: JTok = jt_at(toks, j)
+                when tj.kind == JT_STMT:
+                    when jt_is(tj, "block"):
+                        depth = depth + 1
+                    when jt_is(tj, "endblock"):
+                        when depth == 0:
+                            bend = j
+                            break
+                        depth = depth - 1
+                j = j + 1
+            let blocks: Ptr = scope_find(head, "$blocks")
+            let rendered: I32 = 0
+            when blocks != 0 as Ptr:
+                let ov: Ptr = jv_lookup(blocks, nm)
+                when ov != 0 as Ptr:
+                    let ovv: JVal = *(ov as *JVal)
+                    # 基模板这一段作为 super()
+                    let sm: Ptr = jv_new(r, JV_MACRO)
+                    let h3: Ptr = head
+                    when sm != 0 as Ptr:
+                        let smv: JVal = *(sm as *JVal)
+                        smv.s = toks
+                        smv.lst = jv_map(r, 0)
+                        smv.n = (((i + 1) as I64) << 32) | (bend as I64)
+                        *(sm as *JVal) = smv
+                        h3 = scope_push(r, head, "super" as Ptr, sm)
+                    when jr_render(r, h3, ovv.s, (ovv.n >> 32) as I32, ovv.n as I32, jo) < 0:
+                        return -1
+                    rendered = 1
+            when rendered == 0:
+                jr_render(r, head, toks, i + 1, bend, jo)
+            i = bend + 1
+            continue
+        when jt_is(t, "include"):
+            let iv2: Ptr = je_eval(r, head, jt_rest(t))
+            let nm2: Ptr = jv_tostr(r, iv2)
+            let loader: Ptr = scope_find(head, "$loader")
+            let hit: I32 = 0
+            when loader != 0 as Ptr:
+                let txt: Ptr = jv_lookup(loader, nm2)
+                when txt != 0 as Ptr:
+                    let tpl2: Ptr = (*(txt as *JVal)).s
+                    let toks2: Ptr = jt_scan(r, tpl2)
+                    when toks2 != 0 as Ptr:
+                        jr_render(r, head, toks2, 0, (*(toks2 as *JToks)).n, jo)
+                        hit = 1
+            when hit == 0:
+                return -1   # 模板找不到就整次失败，不静默留空
+            i = i + 1
+            continue
+        when jt_is(t, "extends"):
+            # 已在入口处理（单独出现时忽略）
+            i = i + 1
+            continue
+        when jt_is(t, "import") || jt_is(t, "from"):
+            let rest: JTok = jt_rest(t)
+            let is_imp: Bool = jt_is(t, "import")
+            let ip: I32 = rest.n
+            when is_imp:
+                ip = jt_find_word(rest, "as" as Ptr)     # import "x" as m
+            else:
+                ip = jt_find_word(rest, "import" as Ptr) # from "x" import a, b
+            when ip < 0:
+                return -1
+            let texpr: JTok
+            texpr.kind = JT_EXPR
+            texpr.s = rest.s
+            texpr.n = ip
+            let nm: Ptr = jv_tostr(r, je_eval(r, head, texpr))
+            let loader: Ptr = scope_find(head, "$loader")
+            let tt: Ptr = 0 as Ptr
+            when loader != 0 as Ptr:
+                let txt: Ptr = jv_lookup(loader, nm)
+                when txt != 0 as Ptr:
+                    tt = (*(txt as *JVal)).s
+            when tt == 0 as Ptr:
+                return -1
+            let macs: Ptr = jm_collect_macros(r, head, tt)
+            when is_imp:
+                let asp: I32 = ip
+                let q2: I32 = asp + 2
+                loop:
+                    when q2 >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, q2)) as I32) == false:
+                        break
+                    q2 = q2 + 1
+                let a0: I32 = q2
+                loop:
+                    when q2 >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, q2)) as I32):
+                        break
+                    q2 = q2 + 1
+                head = scope_push(r, head, jreg_strn(r, ptr_add(rest.s, a0), q2 - a0), macs)
+            else:
+                let q3: I32 = ip + 6
+                loop:
+                    loop:
+                        when q3 >= rest.n:
+                            break
+                        let ch: I32 = ptr_read_u8(ptr_add(rest.s, q3)) as I32
+                        when jt_space(ch) || ch == 44:
+                            q3 = q3 + 1
+                            continue
+                        break
+                    when q3 >= rest.n:
+                        break
+                    let a1: I32 = q3
+                    loop:
+                        when q3 >= rest.n:
+                            break
+                        let ch2: I32 = ptr_read_u8(ptr_add(rest.s, q3)) as I32
+                        when jt_space(ch2) || ch2 == 44:
+                            break
+                        q3 = q3 + 1
+                    let nmm: Ptr = jreg_strn(r, ptr_add(rest.s, a1), q3 - a1)
+                    let mvv2: Ptr = jv_lookup(macs, nmm)
+                    when mvv2 != 0 as Ptr:
+                        head = scope_push(r, head, nmm, mvv2)
+            i = i + 1
+            continue
+        when jt_is(t, "call"):
+            let rest: JTok = jt_rest(t)
+            let par: I32 = 0
+            loop:
+                when par >= rest.n || ptr_read_u8(ptr_add(rest.s, par)) as I32 == 40:
+                    break
+                par = par + 1
+            let name_t: JTok
+            name_t.kind = JT_EXPR
+            name_t.s = rest.s
+            name_t.n = par
+            let callee: Ptr = je_eval(r, head, name_t)
+            let arg_t: JTok
+            arg_t.kind = JT_EXPR
+            arg_t.s = ptr_add(rest.s, par)
+            arg_t.n = rest.n - par
+            let ats: Ptr = je_args(r, head, je_tok(r, arg_t), jreg_alloc(r, 4))
+            # 找 endcall
+            let depth: I32 = 0
+            let j: I32 = i + 1
+            let cend: I32 = -1
+            loop:
+                when j >= i1:
+                    return -1
+                let tj: JTok = jt_at(toks, j)
+                when tj.kind == JT_STMT:
+                    when jt_is(tj, "call"):
+                        depth = depth + 1
+                    when jt_is(tj, "endcall"):
+                        when depth == 0:
+                            cend = j
+                            break
+                        depth = depth - 1
+                j = j + 1
+            let caller: Ptr = jv_new(r, JV_MACRO)
+            when caller == 0 as Ptr:
+                return -1
+            let cv2: JVal = *(caller as *JVal)
+            cv2.s = toks
+            cv2.lst = scope_snapshot(r, head)
+            cv2.n = (((i + 1) as I64) << 32) | (cend as I64)
+            *(caller as *JVal) = cv2
+            jv_emit(jv_call2(r, callee, ats, caller), jo)
+            i = cend + 1
+            continue
+        when jt_is(t, "autoescape"):
+            let flag: Ptr = je_eval(r, head, jt_rest(t))
+            let depth: I32 = 0
+            let j: I32 = i + 1
+            let aend: I32 = -1
+            loop:
+                when j >= i1:
+                    return -1
+                let tj: JTok = jt_at(toks, j)
+                when tj.kind == JT_STMT:
+                    when jt_is(tj, "autoescape"):
+                        depth = depth + 1
+                    when jt_is(tj, "endautoescape"):
+                        when depth == 0:
+                            aend = j
+                            break
+                        depth = depth - 1
+                j = j + 1
+            let h2: Ptr = scope_push(r, head, "$autoescape" as Ptr, flag)
+            when jr_render(r, h2, toks, i + 1, aend, jo) < 0:
+                return -1
+            i = aend + 1
+            continue
+        when jt_is(t, "set"):
+            let rest: JTok = jt_rest(t)
+            let p: I32 = 0
+            loop:
+                when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) == false:
+                    break
+                p = p + 1
+            let vs: I32 = p
+            loop:
+                when p >= rest.n || jt_space(ptr_read_u8(ptr_add(rest.s, p)) as I32) || ptr_read_u8(ptr_add(rest.s, p)) as I32 == 61 || ptr_read_u8(ptr_add(rest.s, p)) as I32 == 46:
+                    break
+                p = p + 1
+            let name: Ptr = jreg_strn(r, ptr_add(rest.s, vs), p - vs)
+            # 可选的 .attr 路径（namespace 风格）
+            let attr: Ptr = 0 as Ptr
+            when p < rest.n && ptr_read_u8(ptr_add(rest.s, p)) as I32 == 46:
+                p = p + 1
+                let as0: I32 = p
+                loop:
+                    when p >= rest.n:
+                        break
+                    let cc2: I32 = ptr_read_u8(ptr_add(rest.s, p)) as I32
+                    when jt_space(cc2) || cc2 == 61:
+                        break
+                    p = p + 1
+                attr = jreg_strn(r, ptr_add(rest.s, as0), p - as0)
+            loop:
+                when p >= rest.n || ptr_read_u8(ptr_add(rest.s, p)) as I32 == 61:
+                    break
+                p = p + 1
+            when p < rest.n:
+                p = p + 1
+            let et: JTok
+            et.kind = JT_EXPR
+            et.s = ptr_add(rest.s, p)
+            et.n = rest.n - p
+            let nv: Ptr = je_eval(r, head, et)
+            when attr == 0 as Ptr:
+                head = scope_push(r, head, name, nv)
+            else:
+                let base: Ptr = scope_find(head, name)
+                when base != 0 as Ptr:
+                    jv_map_put(r, base, attr, nv)
+            i = i + 1
+            continue
+        when jt_is(t, "else") || jt_is(t, "elif") || jt_is(t, "endif") || jt_is(t, "endfor"):
+            return i
+        return -1
+
+# ----------------------------------------------------------------
+# 十二、入口
+# ----------------------------------------------------------------
+
+# 用 vars_json（一个 JSON 对象）当变量渲染模板 tpl，结果写进 out（cap 含结尾 0）。
+# 成功回写入的字节数，失败 -1。
+# 带自定义钩子的入口（hooks 可为 0）：单线程下用模块级状态传给求值器。
+fn jinja_render_full(tpl: Ptr, vars_json: Ptr, loader_json: Ptr, hooks: Ptr, out: Ptr, cap: I32) -> I32:
+    let saved: Ptr = JINJA_HOOKS
+    JINJA_HOOKS = hooks
+    let rc: I32 = jinja_render_ex(tpl, vars_json, loader_json, out, cap)
+    JINJA_HOOKS = saved
+    return rc
+
+fn jinja_render(tpl: Ptr, vars_json: Ptr, out: Ptr, cap: I32) -> I32:
+    return jinja_render_ex(tpl, vars_json, 0 as Ptr, out, cap)
+
+# loader_json：模板名 → 模板文本的 JSON 对象（include/extends 用）；0 表示没有。
+fn jinja_render_ex(tpl: Ptr, vars_json: Ptr, loader_json: Ptr, out: Ptr, cap: I32) -> I32:
+    when tpl == 0 as Ptr || out == 0 as Ptr || cap <= 0:
+        return -1
+    let r: Ptr = jreg_new(65536)
+    when r == 0 as Ptr:
+        return -1
+    ptr_write_u8(out, 0 as U8)
+    let toks: Ptr = jt_scan(r, tpl)
+    when toks == 0 as Ptr:
+        jreg_free(r)
+        return -1
+    let vars: Ptr = 0 as Ptr
+    when vars_json != 0 as Ptr:
+        let pos: Ptr = jreg_alloc(r, 4)
+        when pos != 0 as Ptr:
+            ptr_write_i32(pos, 0)
+            vars = jj_value(r, vars_json, pos)
+    let head: Ptr = 0 as Ptr
+    when vars != 0 as Ptr && (*(vars as *JVal)).kind == JV_MAP:
+        let m: JVal = *(vars as *JVal)
+        let k: I32 = 0
+        loop:
+            when k >= m.n as I32:
+                break
+            head = scope_push(r, head, jv_key(vars, k), jv_val(vars, k))
+            k = k + 1
+    when loader_json != 0 as Ptr:
+        let pos2: Ptr = jreg_alloc(r, 4)
+        when pos2 != 0 as Ptr:
+            ptr_write_i32(pos2, 0)
+            head = scope_push(r, head, "$loader" as Ptr, jj_value(r, loader_json, pos2))
+    # {% extends %}：收集本模板的 block，再渲染基模板
+    let nt: I32 = (*(toks as *JToks)).n
+    let ext: Ptr = 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= nt:
+            break
+        let t: JTok = jt_at(toks, i)
+        when t.kind == JT_STMT && jt_is(t, "extends"):
+            ext = jv_tostr(r, je_eval(r, head, jt_rest(t)))
+            break
+        i = i + 1
+    let main_toks: Ptr = toks
+    when ext != 0 as Ptr:
+        let blocks: Ptr = jv_map(r, 0)
+        i = 0
+        loop:
+            when i >= nt:
+                break
+            let t2: JTok = jt_at(toks, i)
+            when t2.kind == JT_STMT && jt_is(t2, "block"):
+                let nm: Ptr = jt_first_word(r, jt_rest(t2))
+                let depth: I32 = 0
+                let j: I32 = i + 1
+                let bend: I32 = -1
+                loop:
+                    when j >= nt:
+                        jreg_free(r)
+                        return -1
+                    let tj: JTok = jt_at(toks, j)
+                    when tj.kind == JT_STMT:
+                        when jt_is(tj, "block"):
+                            depth = depth + 1
+                        when jt_is(tj, "endblock"):
+                            when depth == 0:
+                                bend = j
+                                break
+                            depth = depth - 1
+                    j = j + 1
+                let mv: Ptr = jv_new(r, JV_MACRO)
+                when mv == 0 as Ptr:
+                    jreg_free(r)
+                    return -1
+                let mvv: JVal = *(mv as *JVal)
+                mvv.s = toks
+                mvv.lst = jv_map(r, 0)
+                mvv.n = (((i + 1) as I64) << 32) | (bend as I64)
+                *(mv as *JVal) = mvv
+                jv_map_put(r, blocks, nm, mv)
+                i = bend + 1
+                continue
+            i = i + 1
+        head = scope_push(r, head, "$blocks" as Ptr, blocks)
+        # 载入基模板
+        let loader: Ptr = scope_find(head, "$loader")
+        let base: Ptr = 0 as Ptr
+        when loader != 0 as Ptr:
+            let bt: Ptr = jv_lookup(loader, ext)
+            when bt != 0 as Ptr:
+                base = (*(bt as *JVal)).s
+        when base == 0 as Ptr:
+            jreg_free(r)
+            return -1
+        main_toks = jt_scan(r, base)
+        when main_toks == 0 as Ptr:
+            jreg_free(r)
+            return -1
+    let jo: Ptr = jreg_alloc(r, JOUT_SIZE)
+    let rc: I32 = -1
+    when jo != 0 as Ptr:
+        let ov: JOut
+        ov.s = out
+        ov.n = 0
+        ov.cap = cap
+        *(jo as *JOut) = ov
+        let e: I32 = jr_render(r, head, main_toks, 0, (*(main_toks as *JToks)).n, jo)
+        when e == (*(main_toks as *JToks)).n:
+            rc = (*(jo as *JOut)).n
+    jreg_free(r)
+    return rc
+
+# 把字符串按 JSON 转义写进 out（at 起，cap 含结尾 0），返回新位置。
+# 给外部拼变量 JSON 用（不用自己实现一份转义）。
+fn json_escape_into(out: Ptr, at: I32, cap: I32, s: Ptr) -> I32:
+    let jo: Ptr = ptr_calloc(1 as U64, JOUT_SIZE as U64)
+    when jo == 0 as Ptr:
+        return -1
+    let ov: JOut
+    ov.s = out
+    ov.n = at
+    ov.cap = cap
+    *(jo as *JOut) = ov
+    jj_esc(jo, s)
+    let n: I32 = (*(jo as *JOut)).n
+    ptr_free(jo)
+    return n
+
+# ----------------------------------------------------------------
+# 十三、扩展：方法调用、in、带参 filter
+# ----------------------------------------------------------------
+
+# 值 → 区域里的字符串（已 NUL 结尾）。
+fn jv_tostr(r: Ptr, v: Ptr) -> Ptr:
+    let cap: I32 = 65536
+    let buf: Ptr = jreg_alloc(r, cap)
+    when buf == 0 as Ptr:
+        return 0 as Ptr
+    let jo: Ptr = jreg_alloc(r, JOUT_SIZE)
+    when jo == 0 as Ptr:
+        return 0 as Ptr
+    let ov: JOut
+    ov.s = buf
+    ov.n = 0
+    ov.cap = cap
+    *(jo as *JOut) = ov
+    jv_emit(v, jo)
+    return buf
+
+# 取 token 文本里的第一个词（NUL 结尾，区域里）
+fn jt_first_word(r: Ptr, t: JTok) -> Ptr:
+    let p: I32 = 0
+    loop:
+        when p >= t.n || jt_space(ptr_read_u8(ptr_add(t.s, p)) as I32) == false:
+            break
+        p = p + 1
+    let a: I32 = p
+    loop:
+        when p >= t.n:
+            break
+        let cc: I32 = ptr_read_u8(ptr_add(t.s, p)) as I32
+        when jt_space(cc) || cc == 40 || cc == 44 || cc == 61:
+            break
+        p = p + 1
+    return jreg_strn(r, ptr_add(t.s, a), p - a)
+
+# is 测试（arg 只在 divisibleby/in 时非空）
+# 在注册表里找名字，返回 JFilterHook 的地址；没有回 0。
+fn jv_hook_find(reg: Ptr, cnt: I32, name: Ptr) -> Ptr:
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            return 0 as Ptr
+        when hub_str_eq(ptr_read_ptr(ptr_add(reg, i * 16)), name):
+            return ptr_read_ptr(ptr_add(reg, i * 16 + 8))
+        i = i + 1
+    return 0 as Ptr
+
+# 调自定义 filter（kind=0）或 test（kind=1）；没有注册回 undef。
+fn jv_custom(r: Ptr, kind: I32, name: Ptr, v: Ptr, arg: Ptr) -> Ptr:
+    when JINJA_HOOKS == 0 as Ptr:
+        return jv_undef(r)
+    let hv: JHooks = *(JINJA_HOOKS as *JHooks)
+    let reg: Ptr = hv.filters
+    let cnt: I32 = hv.nfilters
+    when kind == 1:
+        reg = hv.tests
+        cnt = hv.ntests
+    when reg == 0 as Ptr || cnt <= 0:
+        return jv_undef(r)
+    let cell: Ptr = jv_hook_find(reg, cnt, name)
+    when cell == 0 as Ptr:
+        return jv_undef(r)
+    return (*(cell as *JFilterHook)).call(r, v, arg)
+
+fn jv_test(r: Ptr, name: Ptr, v: Ptr, arg: Ptr) -> Bool:
+    when hub_str_eq(name, "defined"):
+        return jv_defined(v)
+    when hub_str_eq(name, "undefined"):
+        return jv_defined(v) == false
+    when hub_str_eq(name, "none"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_NULL
+    when hub_str_eq(name, "string"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_STR
+    when hub_str_eq(name, "number"):
+        return v != 0 as Ptr && ((*(v as *JVal)).kind == JV_INT || (*(v as *JVal)).kind == JV_FLT)
+    when hub_str_eq(name, "integer"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_INT
+    when hub_str_eq(name, "float"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_FLT
+    when hub_str_eq(name, "boolean"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_BOOL
+    when hub_str_eq(name, "mapping"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_MAP
+    when hub_str_eq(name, "sequence") || hub_str_eq(name, "iterable"):
+        when v == 0 as Ptr:
+            return false
+        let k: I32 = (*(v as *JVal)).kind
+        return k == JV_LIST || k == JV_STR || k == JV_MAP
+    when hub_str_eq(name, "even"):
+        return v != 0 as Ptr && (*(v as *JVal)).n % 2 as I64 == 0 as I64
+    when hub_str_eq(name, "odd"):
+        return v != 0 as Ptr && (*(v as *JVal)).n % 2 as I64 != 0 as I64
+    when hub_str_eq(name, "divisibleby"):
+        when v == 0 as Ptr || arg == 0 as Ptr:
+            return false
+        let d: I64 = (*(arg as *JVal)).n
+        when d == 0 as I64:
+            return false
+        return (*(v as *JVal)).n % d == 0 as I64
+    when hub_str_eq(name, "lower"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_STR
+    when hub_str_eq(name, "upper"):
+        return v != 0 as Ptr && (*(v as *JVal)).kind == JV_STR
+    when hub_str_eq(name, "eq"):
+        return jv_eq(v, arg)
+    when hub_str_eq(name, "ne"):
+        return jv_eq(v, arg) == false
+    when hub_str_eq(name, "lt"):
+        return jv_lt(v, arg)
+    when hub_str_eq(name, "gt"):
+        return jv_lt(arg, v)
+    when hub_str_eq(name, "le"):
+        return jv_lt(arg, v) == false
+    when hub_str_eq(name, "ge"):
+        return jv_lt(v, arg) == false
+    when hub_str_eq(name, "in"):
+        return jv_in(v, arg)
+    return jv_truth(jv_custom(r, 1, name, v, arg))
+
+fn jv_in(a: Ptr, b: Ptr) -> Bool:
+    when a == 0 as Ptr || b == 0 as Ptr:
+        return false
+    let bv: JVal = *(b as *JVal)
+    when bv.kind == JV_STR:
+        let av: JVal = *(a as *JVal)
+        when av.kind != JV_STR:
+            return false
+        let n: I32 = hub_strlen(bv.s)
+        let m: I32 = hub_strlen(av.s)
+        let i: I32 = 0
+        loop:
+            when i + m > n:
+                return false
+            let j: I32 = 0
+            let ok: Bool = true
+            loop:
+                when j >= m:
+                    break
+                when ptr_read_u8(ptr_add(bv.s, i + j)) != ptr_read_u8(ptr_add(av.s, j)):
+                    ok = false
+                    break
+                j = j + 1
+            when ok:
+                return true
+            i = i + 1
+    when bv.kind == JV_LIST:
+        let i2: I32 = 0
+        loop:
+            when i2 >= bv.n as I32:
+                return false
+            when jv_eq(jv_at(b, i2), a):
+                return true
+            i2 = i2 + 1
+    when bv.kind == JV_MAP:
+        let av2: JVal = *(a as *JVal)
+        when av2.kind == JV_STR:
+            return jv_lookup(b, av2.s) != 0 as Ptr
+    return false
+
+# 切片（字符串按字节、列表按元素；Jinja 的字符串切片按码点，这里是字节，已在文档注明）
+fn jv_slice(r: Ptr, v: Ptr, start: Ptr, stop: Ptr) -> Ptr:
+    when v == 0 as Ptr:
+        return 0 as Ptr
+    let vv: JVal = *(v as *JVal)
+    let n: I32 = vv.n as I32
+    when vv.kind == JV_STR:
+        n = hub_strlen(vv.s)
+    let a: I32 = 0
+    when start != 0 as Ptr && (*(start as *JVal)).kind == JV_INT:
+        a = (*(start as *JVal)).n as I32
+    let b: I32 = n
+    when stop != 0 as Ptr && (*(stop as *JVal)).kind == JV_INT:
+        b = (*(stop as *JVal)).n as I32
+    when a < 0:
+        a = 0
+    when b > n:
+        b = n
+    when b < a:
+        b = a
+    when vv.kind == JV_STR:
+        return jv_strn(r, ptr_add(vv.s, a), b - a)
+    when vv.kind == JV_LIST:
+        let l: Ptr = jv_list(r, 0)
+        let i: I32 = a
+        loop:
+            when i >= b:
+                break
+            jv_list_push(r, l, jv_at(v, i))
+            i = i + 1
+        return l
+    return jv_undef(r)
+
+fn jv_method(r: Ptr, recv: Ptr, name: Ptr, args: Ptr) -> Ptr:
+    when recv == 0 as Ptr:
+        return 0 as Ptr
+    let rv: JVal = *(recv as *JVal)
+    when rv.kind == JV_STR:
+        when hub_str_eq(name, "strip") || hub_str_eq(name, "lower") || hub_str_eq(name, "upper"):
+            return jv_filter_apply(r, recv, name, args)
+        when hub_str_eq(name, "startswith") || hub_str_eq(name, "endswith"):
+            let a0: Ptr = jv_at(args, 0)
+            when a0 == 0 as Ptr:
+                return jv_bool(r, false)
+            let s: Ptr = rv.s
+            let t: Ptr = jv_tostr(r, a0)
+            let ls: I32 = hub_strlen(s)
+            let lt: I32 = hub_strlen(t)
+            when lt > ls:
+                return jv_bool(r, false)
+            let off: I32 = 0
+            when hub_str_eq(name, "endswith"):
+                off = ls - lt
+            let i: I32 = 0
+            let ok: Bool = true
+            loop:
+                when i >= lt:
+                    break
+                when ptr_read_u8(ptr_add(s, off + i)) != ptr_read_u8(ptr_add(t, i)):
+                    ok = false
+                    break
+                i = i + 1
+            return jv_bool(r, ok)
+    when rv.kind == JV_MAP:
+        # 先看 map 里是不是一个可调用的宏（m.greet(1)）
+        let callee: Ptr = jv_lookup(recv, name)
+        when callee != 0 as Ptr && (*(callee as *JVal)).kind == JV_MACRO:
+            return jv_call(r, callee, args)
+        when hub_str_eq(name, "items"):
+            let l: Ptr = jv_list(r, 0)
+            let i: I32 = 0
+            loop:
+                when i >= rv.n as I32:
+                    break
+                let pair: Ptr = jv_list(r, 0)
+                jv_list_push(r, pair, jv_str(r, jv_key(recv, i)))
+                jv_list_push(r, pair, jv_val(recv, i))
+                jv_list_push(r, l, pair)
+                i = i + 1
+            return l
+        when hub_str_eq(name, "get"):
+            let k: Ptr = jv_at(args, 0)
+            let got: Ptr = jv_index(r, recv, k)
+            when got != 0 as Ptr:
+                return got
+            return jv_at(args, 1)
+    return 0 as Ptr
+
+fn jv_filter_apply(r: Ptr, v: Ptr, name: Ptr, args: Ptr) -> Ptr:
+    let argc: I32 = (*(args as *JVal)).n as I32
+    when hub_str_eq(name, "tojson"):
+        return jv_tojson_val(r, v)
+    when hub_str_eq(name, "length"):
+        when v == 0 as Ptr:
+            return jv_int(r, 0 as I64)
+        return jv_int(r, (*(v as *JVal)).n)
+    when hub_str_eq(name, "default"):
+        when jv_defined(v) == false:
+            return jv_at(args, 0)
+        return v
+    when hub_str_eq(name, "lower") || hub_str_eq(name, "upper") || hub_str_eq(name, "strip"):
+        let s: Ptr = jv_tostr(r, v)
+        when s == 0 as Ptr:
+            return jv_undef(r)
+        let n: I32 = hub_strlen(s)
+        let a: I32 = 0
+        let b: I32 = n
+        when hub_str_eq(name, "strip"):
+            loop:
+                when a >= b || jt_space(ptr_read_u8(ptr_add(s, a)) as I32) == false:
+                    break
+                a = a + 1
+            loop:
+                when b <= a || jt_space(ptr_read_u8(ptr_add(s, b - 1)) as I32) == false:
+                    break
+                b = b - 1
+        let buf: Ptr = jreg_alloc(r, b - a + 1)
+        when buf == 0 as Ptr:
+            return jv_undef(r)
+        let k: I32 = 0
+        loop:
+            when k >= b - a:
+                break
+            let ch: I32 = ptr_read_u8(ptr_add(s, a + k)) as I32
+            when hub_str_eq(name, "lower") && ch >= 65 && ch <= 90:
+                ch = ch + 32
+            when hub_str_eq(name, "upper") && ch >= 97 && ch <= 122:
+                ch = ch - 32
+            ptr_write_u8(ptr_add(buf, k), ch as U8)
+            k = k + 1
+        ptr_write_u8(ptr_add(buf, b - a), 0 as U8)
+        return jv_strn(r, buf, b - a)
+    when hub_str_eq(name, "replace"):
+        let src: Ptr = jv_tostr(r, v)
+        let a0: Ptr = jv_tostr(r, jv_at(args, 0))
+        let a1: Ptr = jv_tostr(r, jv_at(args, 1))
+        let cap3: I32 = 65536
+        let b3: Ptr = jreg_alloc(r, cap3)
+        let jo3: Ptr = jreg_alloc(r, JOUT_SIZE)
+        when b3 == 0 as Ptr || jo3 == 0 as Ptr:
+            return jv_undef(r)
+        let ov3: JOut
+        ov3.s = b3
+        ov3.n = 0
+        ov3.cap = cap3
+        *(jo3 as *JOut) = ov3
+        let ln: I32 = hub_strlen(src)
+        let l0: I32 = hub_strlen(a0)
+        let i3: I32 = 0
+        loop:
+            when i3 >= ln:
+                break
+            let hit: Bool = false
+            when l0 > 0 && i3 + l0 <= ln:
+                hit = true
+                let k3: I32 = 0
+                loop:
+                    when k3 >= l0:
+                        break
+                    when ptr_read_u8(ptr_add(src, i3 + k3)) != ptr_read_u8(ptr_add(a0, k3)):
+                        hit = false
+                        break
+                    k3 = k3 + 1
+            when hit:
+                jo_put(jo3, a1, hub_strlen(a1))
+                i3 = i3 + l0
+            else:
+                jo_putc(jo3, ptr_read_u8(ptr_add(src, i3)) as I32)
+                i3 = i3 + 1
+        return jv_strn(r, b3, (*(jo3 as *JOut)).n)
+    when hub_str_eq(name, "first"):
+        when v == 0 as Ptr:
+            return jv_undef(r)
+        let vf: JVal = *(v as *JVal)
+        when vf.kind == JV_LIST:
+            return jv_at(v, 0)
+        when vf.kind == JV_STR:
+            return jv_strn(r, vf.s, 1)
+        return jv_undef(r)
+    when hub_str_eq(name, "last"):
+        when v == 0 as Ptr:
+            return jv_undef(r)
+        let vl: JVal = *(v as *JVal)
+        when vl.kind == JV_LIST:
+            return jv_at(v, (vl.n as I32) - 1)
+        when vl.kind == JV_STR:
+            let ln2: I32 = hub_strlen(vl.s)
+            return jv_strn(r, ptr_add(vl.s, ln2 - 1), 1)
+        return jv_undef(r)
+    when hub_str_eq(name, "list"):
+        when v == 0 as Ptr:
+            return jv_list(r, 0)
+        let vli: JVal = *(v as *JVal)
+        when vli.kind == JV_LIST:
+            return v
+        when vli.kind == JV_MAP:
+            let l2: Ptr = jv_list(r, 0)
+            let i4: I32 = 0
+            loop:
+                when i4 >= vli.n as I32:
+                    break
+                jv_list_push(r, l2, jv_str(r, jv_key(v, i4)))
+                i4 = i4 + 1
+            return l2
+        return jv_list(r, 0)
+    when hub_str_eq(name, "abs"):
+        when v == 0 as Ptr:
+            return jv_undef(r)
+        let av: JVal = *(v as *JVal)
+        when av.kind == JV_INT:
+            when av.n < 0 as I64:
+                return jv_int(r, 0 as I64 - av.n)
+            return v
+        when av.kind == JV_FLT:
+            when av.f < 0.0:
+                return jv_flt(r, 0.0 - av.f)
+            return v
+        return v
+    when hub_str_eq(name, "round"):
+        when v == 0 as Ptr:
+            return jv_undef(r)
+        let digits: I32 = 0
+        when argc > 0:
+            digits = (*(jv_at(args, 0) as *JVal)).n as I32
+        let x: F64 = jv_num_f(v)
+        let mul: F64 = 1.0
+        let kk: I32 = 0
+        loop:
+            when kk >= digits:
+                break
+            mul = mul * 10.0
+            kk = kk + 1
+        let y: F64 = x * mul
+        let yi: I64 = y as I64
+        let fr: F64 = y - (yi as F64)
+        when fr >= 0.5:
+            yi = yi + 1 as I64
+        when fr <= -0.5:
+            yi = yi - 1 as I64
+        return jv_flt(r, (yi as F64) / mul)
+    when hub_str_eq(name, "int"):
+        when v == 0 as Ptr:
+            return jv_int(r, 0 as I64)
+        let iv2: JVal = *(v as *JVal)
+        when iv2.kind == JV_INT || iv2.kind == JV_BOOL:
+            return jv_int(r, iv2.n)
+        when iv2.kind == JV_FLT:
+            return jv_int(r, iv2.f as I64)
+        when iv2.kind == JV_STR:
+            let ss: Ptr = iv2.s
+            let j2: I32 = 0
+            let neg2: Bool = false
+            when ptr_read_u8(ss) as I32 == 45:
+                neg2 = true
+                j2 = 1
+            let acc2: I64 = 0 as I64
+            loop:
+                let cc5: I32 = ptr_read_u8(ptr_add(ss, j2)) as I32
+                when cc5 < 48 || cc5 > 57:
+                    break
+                acc2 = acc2 * 10 as I64 + ((cc5 - 48) as I64)
+                j2 = j2 + 1
+            when neg2:
+                acc2 = 0 as I64 - acc2
+            return jv_int(r, acc2)
+        return jv_int(r, 0 as I64)
+    when hub_str_eq(name, "float"):
+        when v == 0 as Ptr:
+            return jv_flt(r, 0.0)
+        return jv_flt(r, jv_num_f(v))
+    when hub_str_eq(name, "sum"):
+        when v == 0 as Ptr:
+            return jv_int(r, 0 as I64)
+        let sv: JVal = *(v as *JVal)
+        when sv.kind != JV_LIST:
+            return jv_undef(r)
+        let accs: Ptr = jv_int(r, 0 as I64)
+        let i5: I32 = 0
+        loop:
+            when i5 >= sv.n as I32:
+                break
+            accs = jv_arith(r, 1, accs, jv_at(v, i5))
+            i5 = i5 + 1
+        return accs
+    when hub_str_eq(name, "min") || hub_str_eq(name, "max"):
+        when v == 0 as Ptr:
+            return jv_undef(r)
+        let mv2: JVal = *(v as *JVal)
+        when mv2.kind != JV_LIST || mv2.n == 0 as I64:
+            return jv_undef(r)
+        let best: Ptr = jv_at(v, 0)
+        let i6: I32 = 1
+        loop:
+            when i6 >= mv2.n as I32:
+                break
+            let cand: Ptr = jv_at(v, i6)
+            when hub_str_eq(name, "min"):
+                when jv_lt(cand, best):
+                    best = cand
+            else:
+                when jv_lt(best, cand):
+                    best = cand
+            i6 = i6 + 1
+        return best
+    when hub_str_eq(name, "sort"):
+        when v == 0 as Ptr:
+            return jv_list(r, 0)
+        let lv2: JVal = *(v as *JVal)
+        when lv2.kind != JV_LIST:
+            return jv_undef(r)
+        let outl: Ptr = jv_list(r, 0)
+        let i7: I32 = 0
+        loop:
+            when i7 >= lv2.n as I32:
+                break
+            jv_list_push(r, outl, jv_at(v, i7))
+            i7 = i7 + 1
+        # 插入排序
+        let n7: I32 = (*(outl as *JVal)).n as I32
+        let a7: I32 = 1
+        loop:
+            when a7 >= n7:
+                break
+            let key: Ptr = jv_at(outl, a7)
+            let b7: I32 = a7 - 1
+            loop:
+                when b7 < 0:
+                    break
+                when jv_lt(key, jv_at(outl, b7)) == false:
+                    break
+                let pp7: Ptr = ptr_add((*(outl as *JVal)).lst, (b7 + 1) * 8)
+                ptr_write_ptr(pp7, jv_at(outl, b7))
+                b7 = b7 - 1
+            let pp8: Ptr = ptr_add((*(outl as *JVal)).lst, (b7 + 1) * 8)
+            ptr_write_ptr(pp8, key)
+            a7 = a7 + 1
+        return outl
+    when hub_str_eq(name, "reverse"):
+        when v == 0 as Ptr:
+            return jv_undef(r)
+        let rv2: JVal = *(v as *JVal)
+        when rv2.kind == JV_LIST:
+            let ol2: Ptr = jv_list(r, 0)
+            let i8: I32 = (rv2.n as I32) - 1
+            loop:
+                when i8 < 0:
+                    break
+                jv_list_push(r, ol2, jv_at(v, i8))
+                i8 = i8 - 1
+            return ol2
+        when rv2.kind == JV_STR:
+            let ln3: I32 = hub_strlen(rv2.s)
+            let bb: Ptr = jreg_alloc(r, ln3 + 1)
+            let i9: I32 = 0
+            loop:
+                when i9 >= ln3:
+                    break
+                ptr_write_u8(ptr_add(bb, i9), ptr_read_u8(ptr_add(rv2.s, ln3 - 1 - i9)))
+                i9 = i9 + 1
+            ptr_write_u8(ptr_add(bb, ln3), 0 as U8)
+            return jv_strn(r, bb, ln3)
+        return jv_undef(r)
+    when hub_str_eq(name, "safe"):
+        let sv: Ptr = jv_new(r, JV_SAFESTR)
+        when sv != 0 as Ptr:
+            (*(sv as *JVal)).s = jv_tostr(r, v)
+        return sv
+    when hub_str_eq(name, "escape") || hub_str_eq(name, "e"):
+        # 强制转义，并把结果标成安全（不再被 autoescape 二次转义）
+        let cap: I32 = 65536
+        let buf: Ptr = jreg_alloc(r, cap)
+        let jo: Ptr = jreg_alloc(r, JOUT_SIZE)
+        when buf == 0 as Ptr || jo == 0 as Ptr:
+            return jv_undef(r)
+        let ov: JOut
+        ov.s = buf
+        ov.n = 0
+        ov.cap = cap
+        *(jo as *JOut) = ov
+        jv_emit_html(jo, jv_tostr(r, v))
+        let sv2: Ptr = jv_new(r, JV_SAFESTR)
+        when sv2 != 0 as Ptr:
+            (*(sv2 as *JVal)).s = buf
+        return sv2
+    when hub_str_eq(name, "items"):
+        when v == 0 as Ptr:
+            return jv_list(r, 0)
+        let mv3: JVal = *(v as *JVal)
+        when mv3.kind != JV_MAP:
+            return jv_undef(r)
+        let lo: Ptr = jv_list(r, 0)
+        let i10: I32 = 0
+        loop:
+            when i10 >= mv3.n as I32:
+                break
+            let pr: Ptr = jv_list(r, 0)
+            jv_list_push(r, pr, jv_str(r, jv_key(v, i10)))
+            jv_list_push(r, pr, jv_val(v, i10))
+            jv_list_push(r, lo, pr)
+            i10 = i10 + 1
+        return lo
+    when hub_str_eq(name, "dictsort"):
+        let kvlist: Ptr = jv_filter_apply(r, v, "items" as Ptr, args)
+        return jv_filter_apply(r, kvlist, "sort" as Ptr, args)
+    when hub_str_eq(name, "attr"):
+        when v == 0 as Ptr || argc < 1:
+            return jv_undef(r)
+        let an2: Ptr = jv_tostr(r, jv_at(args, 0))
+        return jv_attr(v, an2)
+    when hub_str_eq(name, "unique"):
+        when v == 0 as Ptr:
+            return jv_list(r, 0)
+        let uv: JVal = *(v as *JVal)
+        when uv.kind != JV_LIST:
+            return jv_undef(r)
+        let uo: Ptr = jv_list(r, 0)
+        let i11: I32 = 0
+        loop:
+            when i11 >= uv.n as I32:
+                break
+            let cand2: Ptr = jv_at(v, i11)
+            let dup: Bool = false
+            let i12: I32 = 0
+            loop:
+                when i12 >= i11:
+                    break
+                when jv_eq(cand2, jv_at(v, i12)):
+                    dup = true
+                    break
+                i12 = i12 + 1
+            when dup == false:
+                jv_list_push(r, uo, cand2)
+            i11 = i11 + 1
+        return uo
+    when hub_str_eq(name, "capitalize") || hub_str_eq(name, "title"):
+        let src2: Ptr = jv_tostr(r, v)
+        when src2 == 0 as Ptr:
+            return jv_undef(r)
+        let ln4: I32 = hub_strlen(src2)
+        let b4: Ptr = jreg_alloc(r, ln4 + 1)
+        when b4 == 0 as Ptr:
+            return jv_undef(r)
+        let word0: Bool = true
+        let i13: I32 = 0
+        loop:
+            when i13 >= ln4:
+                break
+            let ch2: I32 = ptr_read_u8(ptr_add(src2, i13)) as I32
+            let up2: Bool = word0
+            when hub_str_eq(name, "capitalize"):
+                up2 = i13 == 0
+            let isw: Bool = !jt_space(ch2)
+            let o2: I32 = ch2
+            when up2 && ch2 >= 97 && ch2 <= 122:
+                o2 = ch2 - 32
+            when up2 == false && ch2 >= 65 && ch2 <= 90:
+                o2 = ch2 + 32
+            ptr_write_u8(ptr_add(b4, i13), o2 as U8)
+            word0 = isw == false
+            i13 = i13 + 1
+        ptr_write_u8(ptr_add(b4, ln4), 0 as U8)
+        return jv_strn(r, b4, ln4)
+    when hub_str_eq(name, "join"):
+        when v == 0 as Ptr:
+            return jv_str(r, "" as Ptr)
+        let vv: JVal = *(v as *JVal)
+        when vv.kind != JV_LIST:
+            return jv_undef(r)
+        let sep: Ptr = "" as Ptr
+        when argc > 0:
+            sep = jv_tostr(r, jv_at(args, 0))
+        let cap: I32 = 65536
+        let buf2: Ptr = jreg_alloc(r, cap)
+        let jo2: Ptr = jreg_alloc(r, JOUT_SIZE)
+        when buf2 == 0 as Ptr || jo2 == 0 as Ptr:
+            return jv_undef(r)
+        let ov2: JOut
+        ov2.s = buf2
+        ov2.n = 0
+        ov2.cap = cap
+        *(jo2 as *JOut) = ov2
+        let i: I32 = 0
+        loop:
+            when i >= vv.n as I32:
+                break
+            when i > 0:
+                jo_put(jo2, sep, hub_strlen(sep))
+            jv_emit(jv_at(v, i), jo2)
+            i = i + 1
+        return jv_strn(r, buf2, (*(jo2 as *JOut)).n)
+    return jv_custom(r, 0, name, v, jv_at(args, 0))

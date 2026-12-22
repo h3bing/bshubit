@@ -267,6 +267,10 @@ static inline void hub_println(char *msg) {
     else printf("\n");
 }
 
+static inline void hub_print_byte(unsigned char b) {
+    putchar((int)b);
+}
+
 static inline void hub_print_char(char c) {
     putchar(c);
 }

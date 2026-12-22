@@ -1,0 +1,239 @@
+# ================================================================
+# @title: ml_transformer 门禁 — 用 autograd 搭一个 Transformer 块并训练
+# @layer: tests
+# @category: test
+# @description: 在 hub_autograd 的图上搭一个完整的块：embedding → RMSNorm →
+#   Q/K/V（2 头，RoPE）→ 每头 [Q·Kᵀ → 因果 mask → softmax → ·V] → 拼接 → O → 残差 →
+#   RMSNorm → gate/ReLU/down → 残差 → lm_head → softmax-CE。三条判据：
+#   ① 整条链对 Wq[0] 的解析梯度与有限差分一致（一处错则全链红）；
+#   ② 用 SGD 训练 120 步，交叉熵必须明显下降；
+#   ③ 图能正常释放（节点数、梯度清零）。
+# @related: L4-domain/ai-ml/hub_autograd.bs, hub_tensor_ops.bs, hub_ml_train.bs
+# @ai_keywords: Transformer, attention, 因果 mask, autograd, 训练, 门禁
+# @usage: bash tests/run.sh ml_transformer
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_tensor_ops.bs"
+import "L4-domain/ai-ml/hub_ml_train.bs"
+import "L4-domain/ai-ml/hub_autograd.bs"
+
+fn qi(v: F32) -> I32:
+    when v >= 0.0 as F32:
+        return (v * 1000000.0 as F32 + 0.5 as F32) as I32
+    return (v * 1000000.0 as F32 - 0.5 as F32) as I32
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+let fails: I32 = 0
+
+fn u(tag: Ptr, ok: I32):
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok) as Ptr)
+    return
+
+fn fill(t: HubTensor, seed: I32, lo: F32, hi: F32) -> Void:
+    let n: I32 = t.elems as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let f: F32 = ((seed + i * 37) % 101) as F32 / (100.0 as F32)
+        hub_tensor_set_flat_f32(t, i, lo + f * (hi - lo))
+        i = i + 1
+    return
+
+# 叶节点顺序：0=table 1=ids 2=g1 3=Wq 4=Wk 5=Wv 6=Wo 7=g2 8=W1 9=W2 10=Wout 11=tgt
+fn blk_build(gp: Ptr, table: HubTensor, ids: HubTensor, g1: HubTensor, wq: HubTensor, wk: HubTensor, wv: HubTensor, wo: HubTensor, g2: HubTensor, w1: HubTensor, w2: HubTensor, wout: HubTensor, tgt: HubTensor, rot: HubTensor, seq_len: I32, wu: HubTensor) -> I32:
+    let n0: I32 = ag_leaf(gp, table)
+    let n1: I32 = ag_leaf(gp, ids)
+    let n2: I32 = ag_leaf(gp, g1)
+    let n3: I32 = ag_leaf(gp, wq)
+    let n4: I32 = ag_leaf(gp, wk)
+    let n5: I32 = ag_leaf(gp, wv)
+    let n6: I32 = ag_leaf(gp, wo)
+    let n7: I32 = ag_leaf(gp, g2)
+    let n8: I32 = ag_leaf(gp, w1)
+    let n9: I32 = ag_leaf(gp, w2)
+    let n10: I32 = ag_leaf(gp, wout)
+    let n11: I32 = ag_leaf(gp, tgt)
+    let n12: I32 = ag_leaf(gp, rot)
+    let n13: I32 = ag_leaf(gp, wu)
+    let x: I32 = ag_embedding(gp, n0, n1)
+    let xn: I32 = ag_rmsnorm(gp, x, n2)
+    let heads: I32 = 2
+    let hd: I32 = hub_tensor_dim(rot, 1) / 2 / heads
+    let q0: I32 = ag_matmul(gp, xn, n3)
+    let k0: I32 = ag_matmul(gp, xn, n4)
+    let q: I32 = ag_rope(gp, q0, n12, hd)
+    let k: I32 = ag_rope(gp, k0, n12, hd)
+    let v: I32 = ag_matmul(gp, xn, n5)
+    let at: I32 = -1
+    let h: I32 = 0
+    loop:
+        when h >= heads:
+            break
+        let qh: I32 = ag_slice(gp, q, h * hd, hd)
+        let kh: I32 = ag_slice(gp, k, h * hd, hd)
+        let vh: I32 = ag_slice(gp, v, h * hd, hd)
+        let kt: I32 = ag_transpose(gp, kh)
+        let sc: I32 = ag_matmul(gp, qh, kt)
+        let ms: I32 = ag_block_causal_mask(gp, sc, seq_len)
+        let sm: I32 = ag_softmax(gp, ms)
+        let ah: I32 = ag_matmul(gp, sm, vh)
+        when h == 0:
+            at = ah
+        else:
+            at = ag_concat(gp, at, ah)
+        h = h + 1
+    let o: I32 = ag_matmul(gp, at, n6)
+    let x2: I32 = ag_add(gp, x, o)
+    let xn2: I32 = ag_rmsnorm(gp, x2, n7)
+    let hg: I32 = ag_matmul(gp, xn2, n8)
+    let hu: I32 = ag_matmul(gp, xn2, n13)
+    let hs: I32 = ag_silu(gp, hg)
+    let hm: I32 = ag_mul(gp, hs, hu)
+    let h3: I32 = ag_matmul(gp, hm, n9)
+    let x3: I32 = ag_add(gp, x2, h3)
+    let lg: I32 = ag_matmul(gp, x3, n10)
+    return ag_softmax_ce(gp, lg, n11)
+
+fn main() -> I32:
+    # 块对角因果 mask：4×4、每条序列 2 → 允许 2*(2*3/2)=6，屏蔽 10
+    let mm: HubTensor = hub_tensor_create_2d(4, 4, HUB_TENSOR_F32 as U8)
+    let kk0: I32 = 0
+    loop:
+        when kk0 >= 16:
+            break
+        hub_tensor_set_flat_f32(mm, kk0, (kk0 + 1) as F32)
+        kk0 = kk0 + 1
+    let gpm: Ptr = ag_new(8)
+    let m0: I32 = ag_leaf(gpm, mm)
+    let m1: I32 = ag_block_causal_mask(gpm, m0, 2)
+    let mv: HubTensor = ag_value(gpm, m1)
+    let masked: I32 = 0
+    kk0 = 0
+    loop:
+        when kk0 >= 16:
+            break
+        when hub_tensor_get_flat_f32(mv, kk0) < -1000000.0 as F32:
+            masked = masked + 1
+        kk0 = kk0 + 1
+    hub_println(hub_format("bmask masked=%d m01=%d m10=%d" as Ptr, masked,
+        hub_tensor_get_flat_f32(mv, 1) as I32, hub_tensor_get_flat_f32(mv, 4) as I32) as Ptr)
+    ag_free(gpm)
+    hub_tensor_free(mm)
+    let V: I32 = 6
+    let H: I32 = 4
+    let TT: I32 = 3          # 每条序列的长度
+    let T: I32 = 6           # 批里一共 2 条序列
+    let FF: I32 = 6
+    let table: HubTensor = hub_tensor_create_2d(V, H, HUB_TENSOR_F32 as U8)
+    let ids: HubTensor = hub_tensor_create_2d(T, 1, HUB_TENSOR_F32 as U8)
+    let g1: HubTensor = hub_tensor_create_1d(H, HUB_TENSOR_F32 as U8)
+    let wq: HubTensor = hub_tensor_create_2d(H, H, HUB_TENSOR_F32 as U8)
+    let wk: HubTensor = hub_tensor_create_2d(H, H, HUB_TENSOR_F32 as U8)
+    let wv: HubTensor = hub_tensor_create_2d(H, H, HUB_TENSOR_F32 as U8)
+    let wo: HubTensor = hub_tensor_create_2d(H, H, HUB_TENSOR_F32 as U8)
+    let g2: HubTensor = hub_tensor_create_1d(H, HUB_TENSOR_F32 as U8)
+    let w1: HubTensor = hub_tensor_create_2d(H, FF, HUB_TENSOR_F32 as U8)
+    let w2: HubTensor = hub_tensor_create_2d(FF, H, HUB_TENSOR_F32 as U8)
+    let wout: HubTensor = hub_tensor_create_2d(H, V, HUB_TENSOR_F32 as U8)
+    let tgt: HubTensor = hub_tensor_create_2d(T, 1, HUB_TENSOR_F32 as U8)
+    let rot: HubTensor = hub_tensor_create_2d(T, 2 * H, HUB_TENSOR_F32 as U8)
+    let wu: HubTensor = hub_tensor_create_2d(H, FF, HUB_TENSOR_F32 as U8)
+    fill(table, 1, -0.3 as F32, 0.3 as F32)
+    fill(g1, 2, 0.8 as F32, 1.2 as F32)
+    fill(wq, 3, -0.4 as F32, 0.4 as F32)
+    fill(wk, 4, -0.4 as F32, 0.4 as F32)
+    fill(wv, 5, -0.4 as F32, 0.4 as F32)
+    fill(wo, 6, -0.4 as F32, 0.4 as F32)
+    fill(g2, 7, 0.8 as F32, 1.2 as F32)
+    fill(w1, 8, -0.4 as F32, 0.4 as F32)
+    fill(w2, 9, -0.4 as F32, 0.4 as F32)
+    fill(wout, 10, -0.4 as F32, 0.4 as F32)
+    fill(wu, 13, -0.4 as F32, 0.4 as F32)
+    nn_rope_table(0, TT, 2, H / 2, 10000.0 as F32, rot.data.data)
+    nn_rope_table(0, TT, 2, H / 2, 10000.0 as F32, ptr_add(rot.data.data, TT * 2 * H * 4))
+    let k: I32 = 0
+    loop:
+        when k >= T:
+            break
+        hub_tensor_set_flat_f32(ids, k, ((k + 1) % V) as F32)
+        hub_tensor_set_flat_f32(tgt, k, ((k + 2) % V) as F32)
+        k = k + 1
+    # ---- ① 全链有限差分：Wq[0]（叶下标 3） ----
+    let gp: Ptr = ag_new(64)
+    let ln: I32 = blk_build(gp, table, ids, g1, wq, wk, wv, wo, g2, w1, w2, wout, tgt, rot, TT, wu)
+    let brc: I32 = ag_backward(gp, ln)
+    let ana: F32 = hub_tensor_get_flat_f32(ag_grad(gp, 3), 0)
+    let l0: F32 = hub_tensor_get_flat_f32(ag_value(gp, ln), 0)
+    let nodes: I32 = ag_count(gp)
+    ag_free(gp)
+    let h: F32 = 0.001 as F32
+    let old: F32 = hub_tensor_get_flat_f32(wq, 0)
+    hub_tensor_set_flat_f32(wq, 0, old + h)
+    let gp2: Ptr = ag_new(64)
+    let ln2: I32 = blk_build(gp2, table, ids, g1, wq, wk, wv, wo, g2, w1, w2, wout, tgt, rot, TT, wu)
+    let l1: F32 = hub_tensor_get_flat_f32(ag_value(gp2, ln2), 0)
+    ag_free(gp2)
+    hub_tensor_set_flat_f32(wq, 0, old)
+    let num: F32 = (l1 - l0) / h
+    hub_println(hub_format("block nodes=%d backward=%d ana=%d num=%d" as Ptr,
+        nodes, brc, qi(ana), qi(num)) as Ptr)
+    let dd: F32 = ana - num
+    when dd < 0.0 as F32:
+        dd = -dd
+    u("block_fd", yes(dd < 0.002 as F32))
+    # ---- ② 训练 120 步 ----
+    let opt: HubOptimizer = hub_optimizer_create(HUB_OPT_SGD as U8, 0.05 as F32, 10)
+    let loss0: F32 = 0.0 as F32
+    let lossN: F32 = 0.0 as F32
+    let it: I32 = 0
+    loop:
+        when it >= 120:
+            break
+        let g3: Ptr = ag_new(64)
+        let l3: I32 = blk_build(g3, table, ids, g1, wq, wk, wv, wo, g2, w1, w2, wout, tgt, rot, TT, wu)
+        let lv: F32 = hub_tensor_get_flat_f32(ag_value(g3, l3), 0)
+        when it == 0:
+            loss0 = lv
+        lossN = lv
+        ag_backward(g3, l3)
+        hub_optimizer_sgd_step(opt, table, ag_grad(g3, 0))
+        hub_optimizer_sgd_step(opt, g1, ag_grad(g3, 2))
+        hub_optimizer_sgd_step(opt, wq, ag_grad(g3, 3))
+        hub_optimizer_sgd_step(opt, wk, ag_grad(g3, 4))
+        hub_optimizer_sgd_step(opt, wv, ag_grad(g3, 5))
+        hub_optimizer_sgd_step(opt, wo, ag_grad(g3, 6))
+        hub_optimizer_sgd_step(opt, g2, ag_grad(g3, 7))
+        hub_optimizer_sgd_step(opt, w1, ag_grad(g3, 8))
+        hub_optimizer_sgd_step(opt, w2, ag_grad(g3, 9))
+        hub_optimizer_sgd_step(opt, wout, ag_grad(g3, 10))
+        hub_optimizer_sgd_step(opt, wu, ag_grad(g3, 13))
+        ag_free(g3)
+        it = it + 1
+    hub_println(hub_format("block_train loss0=%d lossN=%d" as Ptr, qi(loss0), qi(lossN)) as Ptr)
+    u("block_loss_down", yes(lossN < loss0 * 0.5 as F32))
+    hub_tensor_free(table)
+    hub_tensor_free(ids)
+    hub_tensor_free(g1)
+    hub_tensor_free(wq)
+    hub_tensor_free(wk)
+    hub_tensor_free(wv)
+    hub_tensor_free(wo)
+    hub_tensor_free(g2)
+    hub_tensor_free(w1)
+    hub_tensor_free(w2)
+    hub_tensor_free(wout)
+    hub_tensor_free(tgt)
+    hub_tensor_free(rot)
+    hub_tensor_free(wu)
+    hub_println(hub_format("== transformer 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails

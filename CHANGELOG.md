@@ -44,10 +44,20 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
 - L1–L4 分层：base / structure / 领域 codec / 应用层
 - 图像：PNG（含 Adam7 解交织）、JPEG（基线 / 渐进 / 算术 / 无损 SOF0·1·2·3·9·10，
   8-bit 与 12-bit，CMYK/YCCK）、GIF、BMP、PNM、ICO、TIFF、APNG
-- 音视频：WAV、AIFF、AV 同步、GIF/APNG 动画、视频编码与 XIMG
+- 音视频：WAV、AIFF、AV 同步、GIF/APNG 动画、视频编辑原语（裁切/裁剪）、视频编码与 XIMG、动效导出 APNG/GIF/MKV/MP4/AVI（`timeline_export`，容器格式要求帧全不透明）、
+  容器编解码（2026-12-19）：Matroska/WebM（MJPEG + PCM + 文本字幕，读写两侧；
+  zlib/bzip2/header stripping 与写侧 zlib 都走 hub 压缩模块）、AVI（RIFF/MJPEG/PCM，
+  读写两侧，ffmpeg 可读可 seek）、MP4/MOV（ISO BMFF 样本表 + tx3g 字幕 +
+  cmov 压缩 moov；写侧未收）
+- 字幕：SRT、WebVTT、ASS/SSA（覆盖块与转义、画图模式明拒）、TTML/IMSC（实体、时钟与偏移时间；读写两侧）
 - 文档：XML（命名空间作用域 / CDATA / DOCTYPE 明拒）、CSV 方言、LaTeX、
   reStructuredText、protobuf（wire 层 + 描述符驱动解码）
 - 结构：JSON、FlatBuffers 只读层、Arrow IPC Stream、BSON
+- 机器学习（2026-12-21）：张量 / 稀疏（含 N 维 COO）/ 算子（卷积、池化、广播）、模型容器与 BML1、
+  GGUF 读写（常见量化全收）与权重缓存、safetensors 读写、ONNX 权重导入、字节级 BPE、
+  Qwen2 推理（前向 / prefill / 会话 / 生成 / 评测 / ChatML / 多轮）、HTTP 推理端点（JSON + SSE）、
+  Jinja 模板子集、数据管道与指标、SGD / 动量 / Adam（裁剪 / 调度 / 早停）、
+  LoRA（训练 / 持久化 / 合并导出）、反向模式自动微分（注意力 / RoPE / 批 mask / SwiGLU / 卷积 / 池化）
 - 网络：HTTP/TLS、SMTP/POP3/IMAP/FTP/MQTT/Redis、SSH（含 X25519，2026-11-17 落地，
   `_unimplemented/` 已清空）、SSE、JSON-RPC
 
@@ -876,3 +886,26 @@ DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，�
 - 第二遍（修完上面 7 案后）`PASS=353 FAIL=1` —— 只剩 `agent_host` 的 `t29.row-is-render`
   （提示词字节数 3360→3505，随骨架变长）；该金标修完后**单案复跑 PASS**，
   第三遍整集复跑（修完该金标之后）：**`PASS=354 FAIL=0 SKIPPED=44 SCOPE=398`**。
+
+### 2026-12-22 — hub_sdf 几何内核补全：新变换、文档与门禁（实测）
+
+`L4-domain/media/hub_sdf.bs` 原先只有一支提交、无门禁、无文档。本轮按「完整 SDF 内核」
+的九项要求收口：
+
+- **变换补两种**：`SDF_MIRROR`（任意平面镜像，等距、距值精确）与 `SDF_SCALE3`
+  （三轴独立缩放，距值按 `min(|s|)` 乘回成保守下界）。各配 `sdf_world_*` /
+  `sdf_world_model_*` 包装，可与平移/旋转/等比缩放任意嵌套组合成 n 层树。
+- **文档**：新增 `docs/hub_sdf.md`（数据模型、节点布局、API 分组、序列化格式、
+  回退语义、边界条件、完整示例），README「深入阅读」表加一行。
+- **门禁**：新增 `tests/cases/sdf.bs` → `tests/expected/sdf.out`，**102 条判据**
+  覆盖九项：场景/材质/模型/构造树、五种变换、正交/透视/BVH 投影、渲染、
+  转网格与 OBJ/STL 导出、序列化往返、复制/导入/压缩、checkpoint/undo/redo/rollback。
+  `bash tests/run.sh =sdf` 实测 `PASS=1 FAIL=0`；`--no-arena`（真实 malloc/free）同样全绿。
+- **顺带修掉的实缺陷**：
+  - `sdf_render` 在采样内层循环 `ptr_free(rd)`，下一像素继续写已释放内存（悬空写 + 重复释放）；
+  - `sdf_render_bvh` 每个样本分配 `rd` 却不释放；
+  - `sdf_material_remove` 删除后材质整体前移，但节点里的材质下标没有重映射；
+  - `sdf_world_prune` 后模型表里的根下标全部失效（现在保留所有模型树并重映射根）；
+  - 带节点身份的求值按 64 层 scratch 递归却允许 256 层深度（越界写）；现在每层 16 B、
+    按 `SDF_MAX_DEPTH + 1` 层分配；
+  - 负缩放的包围盒 min/max 未交换；组合节点遇到无效子节点时包围盒读数未定义。

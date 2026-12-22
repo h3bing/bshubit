@@ -1,0 +1,1309 @@
+# ================================================================
+# @title: HubAutograd — 反向模式自动微分（小算子集）
+# @layer: L4-domain/ai-ml
+# @category: ai-ml
+# @description: 一个真正的反向模式自动微分图：叶节点 + 前向算子（加/乘/矩阵乘/ReLU/
+#   MSE/softmax 交叉熵/RMSNorm/softmax/embedding/转置），反向按拓扑逆序传播并把梯度
+#   **累加**到输入节点。梯度张量由图持有，ag_zero_grads 清空后可跑下一轮。它补的是
+#   hub_ml_train 里「逐算子手写反向」的缺口：同一段算式只写前向，反向由算子自己的规则组合出来。
+#
+#   边界（诚实声明）：算子集小、张量是稠密 F32、无广播；这不是 PyTorch 级别的引擎。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/ai-ml/hub_tensor.bs, hub_tensor_ops.bs
+# @ai_keywords: autograd, 自动微分, 反向传播, 计算图, 梯度, 训练, L4, ai-ml
+# @usage: gp = ag_new(64); w = ag_leaf(gp, wt); p = ag_matmul(gp, x, w); l = ag_mse(gp, p, yt); ag_backward(gp, l); dw = ag_grad(gp, w)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_tensor_ops.bs"
+import "L4-domain/ai-ml/hub_nn.bs"
+
+extern fn hub_exp(x: F64) -> F64
+extern fn hub_log(x: F64) -> F64
+
+# RMSNorm 的 eps（与 Qwen 一致；需要别的值时用 ag_set_aux 覆写节点上的 aux）
+const AG_EPS: F32 = 0.000001 as F32
+
+# 算子编号
+const AG_LEAF:   I32 = 0
+const AG_ADD:    I32 = 1
+const AG_MUL:    I32 = 2
+const AG_MATMUL: I32 = 3
+const AG_RELU:   I32 = 4
+const AG_MSE:    I32 = 5
+const AG_SOFTMAX_CE: I32 = 6
+const AG_RMSNORM:   I32 = 7
+const AG_SOFTMAX:   I32 = 8
+const AG_EMBED:     I32 = 9
+const AG_TRANSPOSE: I32 = 10
+const AG_MASK:      I32 = 11
+const AG_ROPE:      I32 = 12
+const AG_SLICE:     I32 = 13
+const AG_CONCAT:    I32 = 14
+const AG_BMASK:     I32 = 15
+const AG_SILU:      I32 = 16
+const AG_CONV:      I32 = 17
+const AG_SCALE:     I32 = 18
+const AG_LAYERNORM: I32 = 19
+const AG_MAXPOOL:   I32 = 20
+const AG_DROPOUT:   I32 = 21
+const AG_SUM:       I32 = 22
+const AG_ADD_BC:    I32 = 23
+
+# 因果 mask 用的极小值（exp 后必然下溢成 0）
+const AG_MASK_NEG: F32 = -1000000000.0
+
+view AgNode:
+    op:    I32 @ 0
+    a:     I32 @ 4     # 输入节点下标（叶为 -1）
+    b:     I32 @ 8
+    owned: I32 @ 12    # 1 = val 张量归本图所有（非叶）
+    val:   Ptr @ 16    # HubTensor*
+    grad:  Ptr @ 24    # HubTensor*（惰性分配）
+    aux:   F32 @ 32    # 算子附加参数（如 RMSNorm 的 eps、卷积的 pad）
+    auxi:  I32 @ 36    # 算子附加整数参数（如卷积的 stride）
+
+const AG_NODE_SIZE = 40
+
+view AgGraph:
+    nodes: Ptr @ 0     # AgNode[cap]
+    n:     I32 @ 8
+    cap:   I32 @ 12
+
+const AG_GRAPH_SIZE = 16
+
+# ----------------------------------------------------------------
+# 一、图与节点
+# ----------------------------------------------------------------
+
+fn ag_new(cap: I32) -> Ptr:
+    when cap <= 0:
+        cap = 64
+    let p: Ptr = ptr_calloc(1 as U64, AG_GRAPH_SIZE as U64)
+    when p == 0:
+        return 0 as Ptr
+    let nodes: Ptr = ptr_calloc(cap as U64, AG_NODE_SIZE as U64)
+    when nodes == 0:
+        ptr_free(p)
+        return 0 as Ptr
+    let gr: AgGraph
+    gr.nodes = nodes
+    gr.n = 0
+    gr.cap = cap
+    *(p as *AgGraph) = gr
+    return p
+
+fn ag_node(gp: Ptr, i: I32) -> Ptr:
+    return ptr_add((*(gp as *AgGraph)).nodes, i * AG_NODE_SIZE)
+
+fn ag_count(gp: Ptr) -> I32:
+    when gp == 0:
+        return 0
+    return (*(gp as *AgGraph)).n
+
+fn ag_value(gp: Ptr, i: I32) -> HubTensor:
+    when gp == 0 || i < 0 || i >= ag_count(gp):
+        return hub_tensor_create_2d(0, 0, HUB_TENSOR_F32 as U8)
+    let nd: AgNode = *(ag_node(gp, i) as *AgNode)
+    return *(nd.val as *HubTensor)
+
+fn ag_grad(gp: Ptr, i: I32) -> HubTensor:
+    when gp == 0 || i < 0 || i >= ag_count(gp):
+        return hub_tensor_create_2d(0, 0, HUB_TENSOR_F32 as U8)
+    let nd: AgNode = *(ag_node(gp, i) as *AgNode)
+    when nd.grad == 0 as Ptr:
+        return hub_tensor_create_2d(0, 0, HUB_TENSOR_F32 as U8)
+    return *(nd.grad as *HubTensor)
+
+# 压入一个节点；val 放进新分配的槽位。owned=0 时 val 的数据仍归调用方。
+fn ag_push(gp: Ptr, op: I32, a: I32, b: I32, val: HubTensor, owned: I32) -> I32:
+    when gp == 0:
+        return -1
+    let gr: AgGraph = *(gp as *AgGraph)
+    when gr.n >= gr.cap:
+        return -1
+    let vp: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+    when vp == 0:
+        return -1
+    *(vp as *HubTensor) = val
+    let nd: AgNode
+    nd.op = op
+    nd.a = a
+    nd.b = b
+    nd.owned = owned
+    nd.val = vp
+    nd.grad = 0 as Ptr
+    nd.aux = 0.0 as F32
+    *(ag_node(gp, gr.n) as *AgNode) = nd
+    gr.n = gr.n + 1
+    *(gp as *AgGraph) = gr
+    return gr.n - 1
+
+fn ag_leaf(gp: Ptr, t: HubTensor) -> I32:
+    return ag_push(gp, AG_LEAF, -1, -1, t, 0)
+
+# ----------------------------------------------------------------
+# 二、前向算子
+# ----------------------------------------------------------------
+
+fn ag_add(gp: Ptr, a: I32, b: I32) -> I32:
+    when a < 0 || b < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let vb: HubTensor = ag_value(gp, b)
+    let out: HubTensor = hub_tensor_clone(va)
+    when hub_tensor_add(va, vb, out) != 0:
+        hub_tensor_free(out)
+        return -1
+    return ag_push(gp, AG_ADD, a, b, out, 1)
+
+fn ag_mul(gp: Ptr, a: I32, b: I32) -> I32:
+    when a < 0 || b < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let vb: HubTensor = ag_value(gp, b)
+    let out: HubTensor = hub_tensor_clone(va)
+    when hub_tensor_mul(va, vb, out) != 0:
+        hub_tensor_free(out)
+        return -1
+    return ag_push(gp, AG_MUL, a, b, out, 1)
+
+fn ag_matmul(gp: Ptr, a: I32, b: I32) -> I32:
+    when a < 0 || b < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let vb: HubTensor = ag_value(gp, b)
+    when hub_tensor_rank(va) != 2 || hub_tensor_rank(vb) != 2:
+        return -1
+    let out: HubTensor = hub_tensor_matmul(va, vb)
+    when out.elems == 0 as U32:
+        hub_tensor_free(out)
+        return -1
+    return ag_push(gp, AG_MATMUL, a, b, out, 1)
+
+fn ag_relu(gp: Ptr, a: I32) -> I32:
+    when a < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let out: HubTensor = hub_tensor_clone(va)
+    hub_tensor_relu_inplace(out)
+    return ag_push(gp, AG_RELU, a, -1, out, 1)
+
+# 标量 MSE 损失节点：pred 与 target 形状须一致。
+fn ag_mse(gp: Ptr, pred: I32, target: I32) -> I32:
+    when pred < 0 || target < 0:
+        return -1
+    let vp: HubTensor = ag_value(gp, pred)
+    let vt: HubTensor = ag_value(gp, target)
+    when vp.elems != vt.elems:
+        return -1
+    let out: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(out, 0, hub_tensor_mse_loss(vp, vt))
+    return ag_push(gp, AG_MSE, pred, target, out, 1)
+
+# 标量 softmax 交叉熵：logits(N×C) 批 + target(N×1) 的类别下标（F32 存整数）。
+# 前向 mean_i -log softmax(row_i)[cls_i]；反向 dlogits = (softmax - onehot) / N。
+fn ag_softmax_ce(gp: Ptr, logits: I32, target: I32) -> I32:
+    when logits < 0 || target < 0:
+        return -1
+    let vl: HubTensor = ag_value(gp, logits)
+    let vt: HubTensor = ag_value(gp, target)
+    let nn: I32 = hub_tensor_dim(vl, 0)
+    let cc: I32 = hub_tensor_dim(vl, 1)
+    when nn <= 0 || cc <= 0 || vt.elems != nn as U32:
+        return -1
+    let loss: F32 = 0.0 as F32
+    let i: I32 = 0
+    loop:
+        when i >= nn:
+            break
+        let mx: F32 = *(ptr_add(vl.data.data, i * cc * 4) as *F32)
+        let j: I32 = 1
+        loop:
+            when j >= cc:
+                break
+            let vv: F32 = *(ptr_add(vl.data.data, (i * cc + j) * 4) as *F32)
+            when vv > mx:
+                mx = vv
+            j = j + 1
+        let sum: F64 = 0.0
+        j = 0
+        loop:
+            when j >= cc:
+                break
+            sum = sum + hub_exp((*(ptr_add(vl.data.data, (i * cc + j) * 4) as *F32) - mx) as F64)
+            j = j + 1
+        let cls: I32 = *(ptr_add(vt.data.data, i * 4) as *F32) as I32
+        when cls < 0 || cls >= cc:
+            return -1
+        let lse: F64 = (mx as F64) + hub_log(sum)
+        loss = loss - ((*(ptr_add(vl.data.data, (i * cc + cls) * 4) as *F32) as F64) - lse) as F32
+        i = i + 1
+    loss = loss / (nn as F32)
+    let out: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(out, 0, loss)
+    return ag_push(gp, AG_SOFTMAX_CE, logits, target, out, 1)
+
+# 给节点的 aux 写一个 F32 参数（如 RMSNorm 的 eps）。
+fn ag_set_aux(gp: Ptr, i: I32, v: F32) -> Void:
+    when gp == 0 || i < 0 || i >= ag_count(gp):
+        return
+    let np: Ptr = ag_node(gp, i)
+    let nd: AgNode = *(np as *AgNode)
+    nd.aux = v
+    *(np as *AgNode) = nd
+
+# 给节点的 auxi 写一个整数参数（如卷积的 stride）。
+fn ag_set_auxi(gp: Ptr, i: I32, v: I32) -> Void:
+    when gp == 0 || i < 0 || i >= ag_count(gp):
+        return
+    let np: Ptr = ag_node(gp, i)
+    let nd: AgNode = *(np as *AgNode)
+    nd.auxi = v
+    *(np as *AgNode) = nd
+
+# 2D 行内 RMSNorm：y = x / sqrt(mean(x²)+eps) * w（w 长度 = 列数）。
+fn ag_rmsnorm(gp: Ptr, a: I32, w: I32) -> I32:
+    when a < 0 || w < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let vw: HubTensor = ag_value(gp, w)
+    when hub_tensor_rank(va) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(va, 0)
+    let cols: I32 = hub_tensor_dim(va, 1)
+    when cols <= 0 || vw.elems != cols as U32:
+        return -1
+    let out: HubTensor = hub_tensor_clone(va)
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        nn_rmsnorm(ptr_add(out.data.data, r * cols * 4), vw.data.data, cols, AG_EPS)
+        r = r + 1
+    let i: I32 = ag_push(gp, AG_RMSNORM, a, w, out, 1)
+    ag_set_aux(gp, i, AG_EPS)
+    return i
+
+# 2D 行内 softmax（沿最后一维）。
+fn ag_softmax(gp: Ptr, a: I32) -> I32:
+    when a < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    when hub_tensor_rank(va) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(va, 0)
+    let cols: I32 = hub_tensor_dim(va, 1)
+    let out: HubTensor = hub_tensor_clone(va)
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        nn_softmax(ptr_add(out.data.data, r * cols * 4), cols)
+        r = r + 1
+    return ag_push(gp, AG_SOFTMAX, a, -1, out, 1)
+
+# 行取：table(V×H) 按 ids(N×1，F32 存下标) 取行 → (N×H)。
+fn ag_embedding(gp: Ptr, table: I32, ids: I32) -> I32:
+    when table < 0 || ids < 0:
+        return -1
+    let vt: HubTensor = ag_value(gp, table)
+    let vi: HubTensor = ag_value(gp, ids)
+    when hub_tensor_rank(vt) != 2 || hub_tensor_rank(vi) != 2:
+        return -1
+    let vv: I32 = hub_tensor_dim(vt, 0)
+    let hh: I32 = hub_tensor_dim(vt, 1)
+    let nn: I32 = hub_tensor_dim(vi, 0)
+    when hub_tensor_dim(vi, 1) != 1:
+        return -1
+    let out: HubTensor = hub_tensor_create_2d(nn, hh, HUB_TENSOR_F32 as U8)
+    let r: I32 = 0
+    loop:
+        when r >= nn:
+            break
+        let id: I32 = *(ptr_add(vi.data.data, r * 4) as *F32) as I32
+        when id < 0 || id >= vv:
+            hub_tensor_free(out)
+            return -1
+        ptr_memcpy(ptr_add(out.data.data, r * hh * 4), ptr_add(vt.data.data, id * hh * 4), (hh * 4) as U64)
+        r = r + 1
+    out.data.len = out.elems
+    return ag_push(gp, AG_EMBED, table, ids, out, 1)
+
+# 2D 转置。
+fn ag_transpose(gp: Ptr, a: I32) -> I32:
+    when a < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    when hub_tensor_rank(va) != 2:
+        return -1
+    let out: HubTensor = hub_tensor_transpose2d(va)
+    return ag_push(gp, AG_TRANSPOSE, a, -1, out, 1)
+
+# 因果 mask：scores(T×T) 中 j > i 的位置压到 AG_MASK_NEG（softmax 后恒为 0）。
+fn ag_causal_mask(gp: Ptr, a: I32) -> I32:
+    when a < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    when hub_tensor_rank(va) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(va, 0)
+    let cols: I32 = hub_tensor_dim(va, 1)
+    let out: HubTensor = hub_tensor_clone(va)
+    let i: I32 = 0
+    loop:
+        when i >= rows:
+            break
+        let j: I32 = i + 1
+        loop:
+            when j >= cols:
+                break
+            *(ptr_add(out.data.data, (i * cols + j) * 4) as *F32) = AG_MASK_NEG
+            j = j + 1
+        i = i + 1
+    return ag_push(gp, AG_MASK, a, -1, out, 1)
+
+# RoPE：a(T×H) 按 table(T×2H：每行前 H 个 cos、后 H 个 sin) 旋转，hd 是每头宽度。
+# hd 记在节点的 aux 上，反向用同一张表做逆旋转。
+fn ag_rope(gp: Ptr, a: I32, table: I32, hd: I32) -> I32:
+    when a < 0 || table < 0 || hd <= 0 || hd % 2 != 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let vt: HubTensor = ag_value(gp, table)
+    when hub_tensor_rank(va) != 2 || hub_tensor_rank(vt) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(va, 0)
+    let H: I32 = hub_tensor_dim(va, 1)
+    when H % hd != 0 || hub_tensor_dim(vt, 0) != rows || hub_tensor_dim(vt, 1) != 2 * H:
+        return -1
+    let out: HubTensor = hub_tensor_clone(va)
+    let half: I32 = hd / 2
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        let h: I32 = 0
+        loop:
+            when h * hd >= H:
+                break
+            let i: I32 = 0
+            loop:
+                when i >= half:
+                    break
+                let o: I32 = r * H + h * hd + i
+                let c: F32 = *(ptr_add(vt.data.data, (r * 2 * H + h * hd + i) * 4) as *F32)
+                let s: F32 = *(ptr_add(vt.data.data, (r * 2 * H + H + h * hd + i) * 4) as *F32)
+                let xi: F32 = *(ptr_add(va.data.data, o * 4) as *F32)
+                let xj: F32 = *(ptr_add(va.data.data, (o + half) * 4) as *F32)
+                *(ptr_add(out.data.data, o * 4) as *F32) = xi * c - xj * s
+                *(ptr_add(out.data.data, (o + half) * 4) as *F32) = xj * c + xi * s
+                i = i + 1
+            h = h + 1
+        r = r + 1
+    let nd: I32 = ag_push(gp, AG_ROPE, a, table, out, 1)
+    ag_set_aux(gp, nd, hd as F32)
+    return nd
+
+# 列切片：x(T×C) → (T×len)，取 [start, start+len)。start 记在 b、len 记在 aux。
+fn ag_slice(gp: Ptr, a: I32, start: I32, len: I32) -> I32:
+    when a < 0 || start < 0 || len <= 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    when hub_tensor_rank(va) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(va, 0)
+    let cols: I32 = hub_tensor_dim(va, 1)
+    when start + len > cols:
+        return -1
+    let out: HubTensor = hub_tensor_create_2d(rows, len, HUB_TENSOR_F32 as U8)
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        let j: I32 = 0
+        loop:
+            when j >= len:
+                break
+            *(ptr_add(out.data.data, (r * len + j) * 4) as *F32) = *(ptr_add(va.data.data, (r * cols + start + j) * 4) as *F32)
+            j = j + 1
+        r = r + 1
+    out.data.len = out.elems
+    let nd: I32 = ag_push(gp, AG_SLICE, a, start, out, 1)
+    ag_set_aux(gp, nd, len as F32)
+    return nd
+
+# 列拼接：a(T×Ca) 与 b(T×Cb) → (T×(Ca+Cb))。
+fn ag_concat(gp: Ptr, a: I32, b: I32) -> I32:
+    when a < 0 || b < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let vb: HubTensor = ag_value(gp, b)
+    when hub_tensor_rank(va) != 2 || hub_tensor_rank(vb) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(va, 0)
+    let ca: I32 = hub_tensor_dim(va, 1)
+    let cb: I32 = hub_tensor_dim(vb, 1)
+    when hub_tensor_dim(vb, 0) != rows:
+        return -1
+    let out: HubTensor = hub_tensor_create_2d(rows, ca + cb, HUB_TENSOR_F32 as U8)
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        ptr_memcpy(ptr_add(out.data.data, r * (ca + cb) * 4), ptr_add(va.data.data, r * ca * 4), (ca * 4) as U64)
+        ptr_memcpy(ptr_add(out.data.data, (r * (ca + cb) + ca) * 4), ptr_add(vb.data.data, r * cb * 4), (cb * 4) as U64)
+        r = r + 1
+    out.data.len = out.elems
+    return ag_push(gp, AG_CONCAT, a, b, out, 1)
+
+# 批的块对角因果 mask：scores(R×R)，R = B·seq_len。只允许同序列且 j ≤ i。
+# 行序约定：[序列0 的全部 token][序列1 的全部 token]…；seq_len 记在 aux。
+fn ag_block_causal_mask(gp: Ptr, a: I32, seq_len: I32) -> I32:
+    when a < 0 || seq_len <= 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    when hub_tensor_rank(va) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(va, 0)
+    let cols: I32 = hub_tensor_dim(va, 1)
+    when rows != cols || rows % seq_len != 0:
+        return -1
+    let out: HubTensor = hub_tensor_clone(va)
+    let i: I32 = 0
+    loop:
+        when i >= rows:
+            break
+        let j: I32 = 0
+        loop:
+            when j >= cols:
+                break
+            when i / seq_len != j / seq_len || j % seq_len > i % seq_len:
+                *(ptr_add(out.data.data, (i * cols + j) * 4) as *F32) = AG_MASK_NEG
+            j = j + 1
+        i = i + 1
+    let nd: I32 = ag_push(gp, AG_BMASK, a, -1, out, 1)
+    ag_set_aux(gp, nd, seq_len as F32)
+    return nd
+
+# SiLU：y = x·sigmoid(x)，逐元素。
+fn ag_silu(gp: Ptr, a: I32) -> I32:
+    when a < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let out: HubTensor = hub_tensor_clone(va)
+    let n: I32 = out.elems as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let x: F32 = *(ptr_add(va.data.data, i * 4) as *F32)
+        let e: F32 = hub_exp(-(x as F64)) as F32
+        *(ptr_add(out.data.data, i * 4) as *F32) = x / (1.0 as F32 + e)
+        i = i + 1
+    return ag_push(gp, AG_SILU, a, -1, out, 1)
+
+# 2D 卷积（NHWC 单样本，无偏置）：x(H×W×Cin) * ker(KH×KW×Cin×Cout)。
+# stride 记在 auxi、pad 记在 aux；偏置由调用方另行相加。
+fn ag_conv2d(gp: Ptr, a: I32, ker: I32, stride: I32, pad: I32) -> I32:
+    when a < 0 || ker < 0 || stride <= 0 || pad < 0:
+        return -1
+    let vx: HubTensor = ag_value(gp, a)
+    let vk: HubTensor = ag_value(gp, ker)
+    when hub_tensor_rank(vx) != 3 || hub_tensor_rank(vk) != 4:
+        return -1
+    let noB: HubTensor = hub_tensor_create_2d(0, 0, HUB_TENSOR_F32 as U8)
+    let out: HubTensor = hub_tensor_conv2d(vx, vk, noB, stride, pad)
+    hub_tensor_free(noB)
+    when out.elems == 0 as U32:
+        hub_tensor_free(out)
+        return -1
+    let nd: I32 = ag_push(gp, AG_CONV, a, ker, out, 1)
+    ag_set_aux(gp, nd, pad as F32)
+    ag_set_auxi(gp, nd, stride)
+    return nd
+
+# 标量缩放：y = s·x（s 记在 aux）。
+fn ag_scale(gp: Ptr, a: I32, sc: F32) -> I32:
+    when a < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let out: HubTensor = hub_tensor_clone(va)
+    let n: I32 = out.elems as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(out.data.data, i * 4) as *F32) = (*(ptr_add(va.data.data, i * 4) as *F32)) * sc
+        i = i + 1
+    let nd: I32 = ag_push(gp, AG_SCALE, a, -1, out, 1)
+    ag_set_aux(gp, nd, sc)
+    return nd
+
+# 2D 行内 LayerNorm：y = (x-mean)/sqrt(var+eps)*w（w 长度 = 列数）。
+fn ag_layer_norm(gp: Ptr, a: I32, w: I32) -> I32:
+    when a < 0 || w < 0:
+        return -1
+    let vx: HubTensor = ag_value(gp, a)
+    let vw: HubTensor = ag_value(gp, w)
+    when hub_tensor_rank(vx) != 2:
+        return -1
+    let rows: I32 = hub_tensor_dim(vx, 0)
+    let cols: I32 = hub_tensor_dim(vx, 1)
+    when cols <= 0 || vw.elems != cols as U32:
+        return -1
+    let out: HubTensor = hub_tensor_clone(vx)
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        nn_layer_norm(ptr_add(out.data.data, r * cols * 4), vw.data.data, 0 as Ptr, cols, AG_EPS)
+        r = r + 1
+    let nd: I32 = ag_push(gp, AG_LAYERNORM, a, w, out, 1)
+    ag_set_aux(gp, nd, AG_EPS)
+    return nd
+
+# 2D 最大池化：x(H×W×C) → OH×OW×C；k 记在 auxi、stride 记在 aux。
+fn ag_maxpool2d(gp: Ptr, a: I32, k: I32, stride: I32) -> I32:
+    when a < 0 || k <= 0 || stride <= 0:
+        return -1
+    let vx: HubTensor = ag_value(gp, a)
+    when hub_tensor_rank(vx) != 3:
+        return -1
+    let out: HubTensor = hub_tensor_maxpool2d(vx, k, stride)
+    when out.elems == 0 as U32:
+        hub_tensor_free(out)
+        return -1
+    let nd: I32 = ag_push(gp, AG_MAXPOOL, a, -1, out, 1)
+    ag_set_aux(gp, nd, stride as F32)
+    ag_set_auxi(gp, nd, k)
+    return nd
+
+# 全元素求和 → 单元素张量。
+fn ag_sum(gp: Ptr, a: I32) -> I32:
+    when a < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let out: HubTensor = hub_tensor_create_1d(1, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(out, 0, hub_tensor_sum_f32(va))
+    return ag_push(gp, AG_SUM, a, -1, out, 1)
+
+# 广播加法：a(M×N) + b（标量 / 行 / 列 / 同形）。
+fn ag_add_bc(gp: Ptr, a: I32, b: I32) -> I32:
+    when a < 0 || b < 0:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let vb: HubTensor = ag_value(gp, b)
+    when hub_tensor_rank(va) != 2:
+        return -1
+    let out: HubTensor = hub_tensor_clone(va)
+    when hub_tensor_add_bc(va, vb, out) != 0:
+        hub_tensor_free(out)
+        return -1
+    return ag_push(gp, AG_ADD_BC, a, b, out, 1)
+
+# dropout（倒置缩放）：p 记在 aux、随机种子记在 auxi。
+# mask 由 xorshift32 按元素顺序确定性重放，所以反向不需要存 mask。
+fn ag_dropout(gp: Ptr, a: I32, p: F32, seed: I32) -> I32:
+    when a < 0 || p < 0.0 as F32 || p >= 1.0 as F32:
+        return -1
+    let va: HubTensor = ag_value(gp, a)
+    let out: HubTensor = hub_tensor_clone(va)
+    let n: I32 = out.elems as I32
+    let rng: Ptr = nn_rng_new(seed)
+    when rng == 0 as Ptr:
+        hub_tensor_free(out)
+        return -1
+    let keep: F32 = 1.0 as F32 - p
+    let inv: F32 = 1.0 as F32 / keep
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let m: F32 = 0.0 as F32
+        when nn_rand_f32(rng) < keep:
+            m = inv
+        *(ptr_add(out.data.data, i * 4) as *F32) = (*(ptr_add(va.data.data, i * 4) as *F32)) * m
+        i = i + 1
+    nn_rng_free(rng)
+    let nd: I32 = ag_push(gp, AG_DROPOUT, a, -1, out, 1)
+    ag_set_aux(gp, nd, p)
+    ag_set_auxi(gp, nd, seed)
+    return nd
+
+# ----------------------------------------------------------------
+# 三、反向
+# ----------------------------------------------------------------
+
+# 把 delta 累加进节点 i 的梯度（没有就先建一个零张量）。
+fn ag_acc(gp: Ptr, i: I32, delta: HubTensor) -> Void:
+    when i < 0:
+        return
+    let np: Ptr = ag_node(gp, i)
+    let nd: AgNode = *(np as *AgNode)
+    when nd.grad == 0 as Ptr:
+        let cell: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+        when cell == 0:
+            return
+        let gt: HubTensor = hub_tensor_clone(delta)
+        hub_tensor_zero(gt)
+        *(cell as *HubTensor) = gt
+        nd.grad = cell
+        *(np as *AgNode) = nd
+    let cur: HubTensor = *(nd.grad as *HubTensor)
+    hub_tensor_axpy(cur, 1.0 as F32, delta)
+    return
+
+fn ag_back_one(gp: Ptr, i: I32, nd: AgNode):
+    let gout: HubTensor = *(nd.grad as *HubTensor)
+    when nd.op == AG_ADD:
+        ag_acc(gp, nd.a, gout)
+        ag_acc(gp, nd.b, gout)
+    when nd.op == AG_MUL:
+        let va: HubTensor = ag_value(gp, nd.a)
+        let vb: HubTensor = ag_value(gp, nd.b)
+        let ga: HubTensor = hub_tensor_clone(gout)
+        let gb: HubTensor = hub_tensor_clone(gout)
+        hub_tensor_mul(gout, vb, ga)
+        hub_tensor_mul(gout, va, gb)
+        ag_acc(gp, nd.a, ga)
+        ag_acc(gp, nd.b, gb)
+        hub_tensor_free(ga)
+        hub_tensor_free(gb)
+    when nd.op == AG_MATMUL:
+        let va2: HubTensor = ag_value(gp, nd.a)
+        let vb2: HubTensor = ag_value(gp, nd.b)
+        let vbt: HubTensor = hub_tensor_transpose2d(vb2)
+        let ga2: HubTensor = hub_tensor_matmul(gout, vbt)
+        ag_acc(gp, nd.a, ga2)
+        let vat: HubTensor = hub_tensor_transpose2d(va2)
+        let gb2: HubTensor = hub_tensor_matmul(vat, gout)
+        ag_acc(gp, nd.b, gb2)
+        hub_tensor_free(vbt)
+        hub_tensor_free(ga2)
+        hub_tensor_free(vat)
+        hub_tensor_free(gb2)
+    when nd.op == AG_RELU:
+        let va3: HubTensor = ag_value(gp, nd.a)
+        let ga3: HubTensor = hub_tensor_clone(gout)
+        let n3: I32 = ga3.elems as I32
+        let k3: I32 = 0
+        loop:
+            when k3 >= n3:
+                break
+            when *(ptr_add(va3.data.data, k3 * 4) as *F32) <= 0.0 as F32:
+                *(ptr_add(ga3.data.data, k3 * 4) as *F32) = 0.0 as F32
+            k3 = k3 + 1
+        ag_acc(gp, nd.a, ga3)
+        hub_tensor_free(ga3)
+    when nd.op == AG_MSE:
+        let vp: HubTensor = ag_value(gp, nd.a)
+        let vt: HubTensor = ag_value(gp, nd.b)
+        let gp2: HubTensor = hub_tensor_clone(vp)
+        let n2: I32 = vp.elems as I32
+        when n2 > 0:
+            let sc: F32 = (2.0 as F32 / (n2 as F32)) * *(gout.data.data as *F32)
+            let k: I32 = 0
+            loop:
+                when k >= n2:
+                    break
+                let dv: F32 = *(ptr_add(vp.data.data, k * 4) as *F32) - *(ptr_add(vt.data.data, k * 4) as *F32)
+                *(ptr_add(gp2.data.data, k * 4) as *F32) = dv * sc
+                k = k + 1
+        ag_acc(gp, nd.a, gp2)
+        let gt2: HubTensor = hub_tensor_clone(gp2)
+        let ng2: I32 = gt2.elems as I32
+        let kg2: I32 = 0
+        loop:
+            when kg2 >= ng2:
+                break
+            *(ptr_add(gt2.data.data, kg2 * 4) as *F32) = 0.0 as F32 - (*(ptr_add(gp2.data.data, kg2 * 4) as *F32))
+            kg2 = kg2 + 1
+        ag_acc(gp, nd.b, gt2)
+        hub_tensor_free(gt2)
+        hub_tensor_free(gp2)
+    when nd.op == AG_SOFTMAX_CE:
+        let vl2: HubTensor = ag_value(gp, nd.a)
+        let vt2: HubTensor = ag_value(gp, nd.b)
+        let nn2: I32 = hub_tensor_dim(vl2, 0)
+        let cc2: I32 = hub_tensor_dim(vl2, 1)
+        let gl2: HubTensor = hub_tensor_clone(vl2)
+        let scale2: F32 = *(gout.data.data as *F32) / (nn2 as F32)
+        let i2: I32 = 0
+        loop:
+            when i2 >= nn2:
+                break
+            let mx2: F32 = *(ptr_add(vl2.data.data, i2 * cc2 * 4) as *F32)
+            let j2: I32 = 1
+            loop:
+                when j2 >= cc2:
+                    break
+                let vv2: F32 = *(ptr_add(vl2.data.data, (i2 * cc2 + j2) * 4) as *F32)
+                when vv2 > mx2:
+                    mx2 = vv2
+                j2 = j2 + 1
+            let sum2: F32 = 0.0 as F32
+            j2 = 0
+            loop:
+                when j2 >= cc2:
+                    break
+                sum2 = sum2 + hub_exp((*(ptr_add(vl2.data.data, (i2 * cc2 + j2) * 4) as *F32) - mx2) as F64) as F32
+                j2 = j2 + 1
+            let cls2: I32 = *(ptr_add(vt2.data.data, i2 * 4) as *F32) as I32
+            j2 = 0
+            loop:
+                when j2 >= cc2:
+                    break
+                let p2: F32 = (hub_exp((*(ptr_add(vl2.data.data, (i2 * cc2 + j2) * 4) as *F32) - mx2) as F64) as F32) / sum2
+                let one2: F32 = 0.0 as F32
+                when j2 == cls2:
+                    one2 = 1.0 as F32
+                *(ptr_add(gl2.data.data, (i2 * cc2 + j2) * 4) as *F32) = (p2 - one2) * scale2
+                j2 = j2 + 1
+            i2 = i2 + 1
+        ag_acc(gp, nd.a, gl2)
+        hub_tensor_free(gl2)
+    when nd.op == AG_RMSNORM:
+        let vx: HubTensor = ag_value(gp, nd.a)
+        let vw: HubTensor = ag_value(gp, nd.b)
+        let rows: I32 = hub_tensor_dim(vx, 0)
+        let cols: I32 = hub_tensor_dim(vx, 1)
+        let gx: HubTensor = hub_tensor_clone(vx)
+        let gw: HubTensor = hub_tensor_clone(vw)
+        hub_tensor_zero(gw)
+        let eps: F32 = nd.aux
+        let hf: F32 = cols as F32
+        let r: I32 = 0
+        loop:
+            when r >= rows:
+                break
+            let xrow: Ptr = ptr_add(vx.data.data, r * cols * 4)
+            let grow: Ptr = ptr_add(gout.data.data, r * cols * 4)
+            let ss: F32 = 0.0 as F32
+            let j: I32 = 0
+            loop:
+                when j >= cols:
+                    break
+                let xv: F32 = *(ptr_add(xrow, j * 4) as *F32)
+                ss = ss + xv * xv
+                j = j + 1
+            let rr: F32 = 1.0 as F32 / (hub_sqrt((ss / hf + eps) as F64) as F32)
+            let s: F32 = 0.0 as F32
+            j = 0
+            loop:
+                when j >= cols:
+                    break
+                s = s + (*(ptr_add(grow, j * 4) as *F32)) * (*(ptr_add(vw.data.data, j * 4) as *F32)) * (*(ptr_add(xrow, j * 4) as *F32))
+                j = j + 1
+            let coef: F32 = rr * rr * rr / hf
+            j = 0
+            loop:
+                when j >= cols:
+                    break
+                let xj: F32 = *(ptr_add(xrow, j * 4) as *F32)
+                let gyj: F32 = *(ptr_add(grow, j * 4) as *F32)
+                let wj: F32 = *(ptr_add(vw.data.data, j * 4) as *F32)
+                *(ptr_add(gx.data.data, (r * cols + j) * 4) as *F32) = rr * wj * gyj - coef * xj * s
+                *(ptr_add(gw.data.data, j * 4) as *F32) = *(ptr_add(gw.data.data, j * 4) as *F32) + gyj * xj * rr
+                j = j + 1
+            r = r + 1
+        ag_acc(gp, nd.a, gx)
+        ag_acc(gp, nd.b, gw)
+        hub_tensor_free(gx)
+        hub_tensor_free(gw)
+    when nd.op == AG_SOFTMAX:
+        let vy: HubTensor = *(nd.val as *HubTensor)
+        let rows: I32 = hub_tensor_dim(vy, 0)
+        let cols: I32 = hub_tensor_dim(vy, 1)
+        let gx: HubTensor = hub_tensor_clone(vy)
+        let r: I32 = 0
+        loop:
+            when r >= rows:
+                break
+            let yrow: Ptr = ptr_add(vy.data.data, r * cols * 4)
+            let grow: Ptr = ptr_add(gout.data.data, r * cols * 4)
+            let dt: F32 = 0.0 as F32
+            let j: I32 = 0
+            loop:
+                when j >= cols:
+                    break
+                dt = dt + (*(ptr_add(grow, j * 4) as *F32)) * (*(ptr_add(yrow, j * 4) as *F32))
+                j = j + 1
+            j = 0
+            loop:
+                when j >= cols:
+                    break
+                let yj: F32 = *(ptr_add(yrow, j * 4) as *F32)
+                *(ptr_add(gx.data.data, (r * cols + j) * 4) as *F32) = yj * ((*(ptr_add(grow, j * 4) as *F32)) - dt)
+                j = j + 1
+            r = r + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_EMBED:
+        let vt: HubTensor = ag_value(gp, nd.a)
+        let vi: HubTensor = ag_value(gp, nd.b)
+        let hh: I32 = hub_tensor_dim(vt, 1)
+        let nn: I32 = hub_tensor_dim(vi, 0)
+        let gt: HubTensor = hub_tensor_clone(vt)
+        hub_tensor_zero(gt)
+        let r: I32 = 0
+        loop:
+            when r >= nn:
+                break
+            let id: I32 = *(ptr_add(vi.data.data, r * 4) as *F32) as I32
+            let j: I32 = 0
+            loop:
+                when j >= hh:
+                    break
+                let pp: Ptr = ptr_add(gt.data.data, (id * hh + j) * 4)
+                *(pp as *F32) = *(pp as *F32) + *(ptr_add(gout.data.data, (r * hh + j) * 4) as *F32)
+                j = j + 1
+            r = r + 1
+        ag_acc(gp, nd.a, gt)
+        hub_tensor_free(gt)
+    when nd.op == AG_TRANSPOSE:
+        let gx: HubTensor = hub_tensor_transpose2d(gout)
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_MASK:
+        let gx: HubTensor = hub_tensor_clone(gout)
+        let rows: I32 = hub_tensor_dim(gx, 0)
+        let cols: I32 = hub_tensor_dim(gx, 1)
+        let i: I32 = 0
+        loop:
+            when i >= rows:
+                break
+            let j: I32 = i + 1
+            loop:
+                when j >= cols:
+                    break
+                *(ptr_add(gx.data.data, (i * cols + j) * 4) as *F32) = 0.0 as F32
+                j = j + 1
+            i = i + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_ROPE:
+        let va: HubTensor = ag_value(gp, nd.a)
+        let vt: HubTensor = ag_value(gp, nd.b)
+        let rows: I32 = hub_tensor_dim(va, 0)
+        let H: I32 = hub_tensor_dim(va, 1)
+        let hd: I32 = nd.aux as I32
+        let half: I32 = hd / 2
+        let gx: HubTensor = hub_tensor_clone(gout)
+        let r: I32 = 0
+        loop:
+            when r >= rows:
+                break
+            let h: I32 = 0
+            loop:
+                when h * hd >= H:
+                    break
+                let i: I32 = 0
+                loop:
+                    when i >= half:
+                        break
+                    let o: I32 = r * H + h * hd + i
+                    let c: F32 = *(ptr_add(vt.data.data, (r * 2 * H + h * hd + i) * 4) as *F32)
+                    let s: F32 = *(ptr_add(vt.data.data, (r * 2 * H + H + h * hd + i) * 4) as *F32)
+                    let gyi: F32 = *(ptr_add(gout.data.data, o * 4) as *F32)
+                    let gyj: F32 = *(ptr_add(gout.data.data, (o + half) * 4) as *F32)
+                    *(ptr_add(gx.data.data, o * 4) as *F32) = gyi * c + gyj * s
+                    *(ptr_add(gx.data.data, (o + half) * 4) as *F32) = -gyi * s + gyj * c
+                    i = i + 1
+                h = h + 1
+            r = r + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_SLICE:
+        let va: HubTensor = ag_value(gp, nd.a)
+        let rows: I32 = hub_tensor_dim(va, 0)
+        let cols: I32 = hub_tensor_dim(va, 1)
+        let start: I32 = nd.b
+        let len: I32 = nd.aux as I32
+        let gx: HubTensor = hub_tensor_clone(va)
+        hub_tensor_zero(gx)
+        let r: I32 = 0
+        loop:
+            when r >= rows:
+                break
+            let j: I32 = 0
+            loop:
+                when j >= len:
+                    break
+                *(ptr_add(gx.data.data, (r * cols + start + j) * 4) as *F32) = *(ptr_add(gout.data.data, (r * len + j) * 4) as *F32)
+                j = j + 1
+            r = r + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_CONCAT:
+        let va: HubTensor = ag_value(gp, nd.a)
+        let vb: HubTensor = ag_value(gp, nd.b)
+        let rows: I32 = hub_tensor_dim(va, 0)
+        let ca: I32 = hub_tensor_dim(va, 1)
+        let cb: I32 = hub_tensor_dim(vb, 1)
+        let ga: HubTensor = hub_tensor_create_2d(rows, ca, HUB_TENSOR_F32 as U8)
+        let gb: HubTensor = hub_tensor_create_2d(rows, cb, HUB_TENSOR_F32 as U8)
+        let r: I32 = 0
+        loop:
+            when r >= rows:
+                break
+            ptr_memcpy(ptr_add(ga.data.data, r * ca * 4), ptr_add(gout.data.data, r * (ca + cb) * 4), (ca * 4) as U64)
+            ptr_memcpy(ptr_add(gb.data.data, r * cb * 4), ptr_add(gout.data.data, (r * (ca + cb) + ca) * 4), (cb * 4) as U64)
+            r = r + 1
+        ga.data.len = ga.elems
+        gb.data.len = gb.elems
+        ag_acc(gp, nd.a, ga)
+        ag_acc(gp, nd.b, gb)
+        hub_tensor_free(ga)
+        hub_tensor_free(gb)
+    when nd.op == AG_BMASK:
+        let gx: HubTensor = hub_tensor_clone(gout)
+        let rows: I32 = hub_tensor_dim(gx, 0)
+        let cols: I32 = hub_tensor_dim(gx, 1)
+        let t: I32 = nd.aux as I32
+        let i: I32 = 0
+        loop:
+            when i >= rows:
+                break
+            let j: I32 = 0
+            loop:
+                when j >= cols:
+                    break
+                when i / t != j / t || j % t > i % t:
+                    *(ptr_add(gx.data.data, (i * cols + j) * 4) as *F32) = 0.0 as F32
+                j = j + 1
+            i = i + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_SILU:
+        let va: HubTensor = ag_value(gp, nd.a)
+        let gx: HubTensor = hub_tensor_clone(gout)
+        let n: I32 = gx.elems as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let x: F32 = *(ptr_add(va.data.data, i * 4) as *F32)
+            let e: F32 = hub_exp(-(x as F64)) as F32
+            let sg: F32 = 1.0 as F32 / (1.0 as F32 + e)
+            let gy: F32 = *(ptr_add(gout.data.data, i * 4) as *F32)
+            *(ptr_add(gx.data.data, i * 4) as *F32) = gy * sg * (1.0 as F32 + x * (1.0 as F32 - sg))
+            i = i + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_CONV:
+        let vx: HubTensor = ag_value(gp, nd.a)
+        let vk: HubTensor = ag_value(gp, nd.b)
+        let hh: I32 = hub_tensor_dim(vx, 0)
+        let ww: I32 = hub_tensor_dim(vx, 1)
+        let ci: I32 = hub_tensor_dim(vx, 2)
+        let kh: I32 = hub_tensor_dim(vk, 0)
+        let kw: I32 = hub_tensor_dim(vk, 1)
+        let co: I32 = hub_tensor_dim(vk, 3)
+        let oh: I32 = hub_tensor_dim(gout, 0)
+        let ow: I32 = hub_tensor_dim(gout, 1)
+        let stride: I32 = nd.auxi
+        let pad: I32 = nd.aux as I32
+        let gx: HubTensor = hub_tensor_clone(vx)
+        hub_tensor_zero(gx)
+        let gk: HubTensor = hub_tensor_clone(vk)
+        hub_tensor_zero(gk)
+        let ox: I32 = 0
+        loop:
+            when ox >= oh:
+                break
+            let oy: I32 = 0
+            loop:
+                when oy >= ow:
+                    break
+                let oc: I32 = 0
+                loop:
+                    when oc >= co:
+                        break
+                    let go: F32 = *(ptr_add(gout.data.data, ((ox * ow + oy) * co + oc) * 4) as *F32)
+                    let kx: I32 = 0
+                    loop:
+                        when kx >= kh:
+                            break
+                        let ky: I32 = 0
+                        loop:
+                            when ky >= kw:
+                                break
+                            let ix: I32 = ox * stride - pad + kx
+                            let iy: I32 = oy * stride - pad + ky
+                            when ix >= 0 && ix < hh && iy >= 0 && iy < ww:
+                                let ic: I32 = 0
+                                loop:
+                                    when ic >= ci:
+                                        break
+                                    let koff: I32 = (((kx * kw + ky) * ci + ic) * co + oc) * 4
+                                    let xoff: I32 = ((ix * ww + iy) * ci + ic) * 4
+                                    let xv: F32 = *(ptr_add(vx.data.data, xoff) as *F32)
+                                    let kv: F32 = *(ptr_add(vk.data.data, koff) as *F32)
+                                    *(ptr_add(gx.data.data, xoff) as *F32) = *(ptr_add(gx.data.data, xoff) as *F32) + go * kv
+                                    *(ptr_add(gk.data.data, koff) as *F32) = *(ptr_add(gk.data.data, koff) as *F32) + go * xv
+                                    ic = ic + 1
+                            ky = ky + 1
+                        kx = kx + 1
+                    oc = oc + 1
+                oy = oy + 1
+            ox = ox + 1
+        ag_acc(gp, nd.a, gx)
+        ag_acc(gp, nd.b, gk)
+        hub_tensor_free(gx)
+        hub_tensor_free(gk)
+    when nd.op == AG_SCALE:
+        let sc: F32 = nd.aux
+        let gx: HubTensor = hub_tensor_clone(gout)
+        let nsc: I32 = gx.elems as I32
+        let isc: I32 = 0
+        loop:
+            when isc >= nsc:
+                break
+            *(ptr_add(gx.data.data, isc * 4) as *F32) = (*(ptr_add(gout.data.data, isc * 4) as *F32)) * sc
+            isc = isc + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_LAYERNORM:
+        let vx: HubTensor = ag_value(gp, nd.a)
+        let vw: HubTensor = ag_value(gp, nd.b)
+        let rows: I32 = hub_tensor_dim(vx, 0)
+        let cols: I32 = hub_tensor_dim(vx, 1)
+        let eps: F32 = nd.aux
+        let gx: HubTensor = hub_tensor_clone(vx)
+        let gw: HubTensor = hub_tensor_clone(vw)
+        hub_tensor_zero(gw)
+        let hf: F32 = cols as F32
+        let r: I32 = 0
+        loop:
+            when r >= rows:
+                break
+            let xrow: Ptr = ptr_add(vx.data.data, r * cols * 4)
+            let grow: Ptr = ptr_add(gout.data.data, r * cols * 4)
+            let mean: F32 = 0.0 as F32
+            let j: I32 = 0
+            loop:
+                when j >= cols:
+                    break
+                mean = mean + *(ptr_add(xrow, j * 4) as *F32)
+                j = j + 1
+            mean = mean / hf
+            let var: F32 = 0.0 as F32
+            j = 0
+            loop:
+                when j >= cols:
+                    break
+                let dv: F32 = *(ptr_add(xrow, j * 4) as *F32) - mean
+                var = var + dv * dv
+                j = j + 1
+            var = var / hf
+            let st: F32 = hub_sqrt((var + eps) as F64) as F32
+            let mdz: F32 = 0.0 as F32
+            let mdz_z: F32 = 0.0 as F32
+            j = 0
+            loop:
+                when j >= cols:
+                    break
+                let z: F32 = (*(ptr_add(xrow, j * 4) as *F32) - mean) / st
+                let dz: F32 = (*(ptr_add(grow, j * 4) as *F32)) * (*(ptr_add(vw.data.data, j * 4) as *F32))
+                mdz = mdz + dz
+                mdz_z = mdz_z + dz * z
+                j = j + 1
+            mdz = mdz / hf
+            mdz_z = mdz_z / hf
+            j = 0
+            loop:
+                when j >= cols:
+                    break
+                let z2: F32 = (*(ptr_add(xrow, j * 4) as *F32) - mean) / st
+                let gyj: F32 = *(ptr_add(grow, j * 4) as *F32)
+                let dz2: F32 = gyj * (*(ptr_add(vw.data.data, j * 4) as *F32))
+                *(ptr_add(gx.data.data, (r * cols + j) * 4) as *F32) = (dz2 - mdz - z2 * mdz_z) / st
+                *(ptr_add(gw.data.data, j * 4) as *F32) = *(ptr_add(gw.data.data, j * 4) as *F32) + gyj * z2
+                j = j + 1
+            r = r + 1
+        ag_acc(gp, nd.a, gx)
+        ag_acc(gp, nd.b, gw)
+        hub_tensor_free(gx)
+        hub_tensor_free(gw)
+    when nd.op == AG_MAXPOOL:
+        let vx: HubTensor = ag_value(gp, nd.a)
+        let ww: I32 = hub_tensor_dim(vx, 1)
+        let cc: I32 = hub_tensor_dim(vx, 2)
+        let oh: I32 = hub_tensor_dim(gout, 0)
+        let ow: I32 = hub_tensor_dim(gout, 1)
+        let kk: I32 = nd.auxi
+        let stride: I32 = nd.aux as I32
+        let gx: HubTensor = hub_tensor_clone(vx)
+        hub_tensor_zero(gx)
+        let ox: I32 = 0
+        loop:
+            when ox >= oh:
+                break
+            let oy: I32 = 0
+            loop:
+                when oy >= ow:
+                    break
+                let c: I32 = 0
+                loop:
+                    when c >= cc:
+                        break
+                    let bx: I32 = 0
+                    let by: I32 = 0
+                    let bv: F32 = -1000000000.0 as F32
+                    let kx: I32 = 0
+                    loop:
+                        when kx >= kk:
+                            break
+                        let ky: I32 = 0
+                        loop:
+                            when ky >= kk:
+                                break
+                            let vv: F32 = *(ptr_add(vx.data.data, (((ox * stride + kx) * ww + oy * stride + ky) * cc + c) * 4) as *F32)
+                            when vv > bv:
+                                bv = vv
+                                bx = ox * stride + kx
+                                by = oy * stride + ky
+                            ky = ky + 1
+                        kx = kx + 1
+                    let go: F32 = *(ptr_add(gout.data.data, ((ox * ow + oy) * cc + c) * 4) as *F32)
+                    let pp: Ptr = ptr_add(gx.data.data, ((bx * ww + by) * cc + c) * 4)
+                    *(pp as *F32) = *(pp as *F32) + go
+                    c = c + 1
+                oy = oy + 1
+            ox = ox + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_SUM:
+        let va: HubTensor = ag_value(gp, nd.a)
+        let gv: F32 = *(gout.data.data as *F32)
+        let gx: HubTensor = hub_tensor_clone(va)
+        let n: I32 = gx.elems as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            *(ptr_add(gx.data.data, i * 4) as *F32) = gv
+            i = i + 1
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    when nd.op == AG_ADD_BC:
+        let va: HubTensor = ag_value(gp, nd.a)
+        let vb: HubTensor = ag_value(gp, nd.b)
+        let m: I32 = hub_tensor_dim(va, 0)
+        let n: I32 = hub_tensor_dim(va, 1)
+        let mode: I32 = hub_tensor_bc_mode(va, vb)
+        ag_acc(gp, nd.a, gout)
+        let gb: HubTensor = hub_tensor_clone(vb)
+        hub_tensor_zero(gb)
+        let r: I32 = 0
+        loop:
+            when r >= m:
+                break
+            let c: I32 = 0
+            loop:
+                when c >= n:
+                    break
+                let bi: I32 = 0
+                when mode == 1:
+                    bi = c
+                when mode == 2:
+                    bi = r
+                when mode == 3:
+                    bi = r * n + c
+                let gv: F32 = *(ptr_add(gout.data.data, (r * n + c) * 4) as *F32)
+                let pp: Ptr = ptr_add(gb.data.data, bi * 4)
+                *(pp as *F32) = *(pp as *F32) + gv
+                c = c + 1
+            r = r + 1
+        ag_acc(gp, nd.b, gb)
+        hub_tensor_free(gb)
+    when nd.op == AG_DROPOUT:
+        let p: F32 = nd.aux
+        let seed: I32 = nd.auxi
+        let keep: F32 = 1.0 as F32 - p
+        let inv: F32 = 1.0 as F32 / keep
+        let gx: HubTensor = hub_tensor_clone(gout)
+        let n: I32 = gx.elems as I32
+        let rng: Ptr = nn_rng_new(seed)
+        when rng != 0 as Ptr:
+            let i: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                let m: F32 = 0.0 as F32
+                when nn_rand_f32(rng) < keep:
+                    m = inv
+                *(ptr_add(gx.data.data, i * 4) as *F32) = (*(ptr_add(gout.data.data, i * 4) as *F32)) * m
+                i = i + 1
+            nn_rng_free(rng)
+        ag_acc(gp, nd.a, gx)
+        hub_tensor_free(gx)
+    return
+
+# 从 root（必须是单元素标量）反向传播；按节点下标逆序即拓扑逆序（前向只会引用更早的节点）。
+fn ag_backward(gp: Ptr, root: I32) -> I32:
+    when gp == 0 || root < 0 || root >= ag_count(gp):
+        return -1
+    let rv: HubTensor = ag_value(gp, root)
+    when rv.elems != 1 as U32:
+        return -1
+    let cell: Ptr = ptr_calloc(1 as U64, HUB_TENSOR_SIZE as U64)
+    when cell == 0:
+        return -1
+    let gt: HubTensor = hub_tensor_clone(rv)
+    hub_tensor_set_flat_f32(gt, 0, 1.0 as F32)
+    *(cell as *HubTensor) = gt
+    let rnp: Ptr = ag_node(gp, root)
+    let rnd: AgNode = *(rnp as *AgNode)
+    rnd.grad = cell
+    *(rnp as *AgNode) = rnd
+    let i: I32 = root
+    loop:
+        when i < 0:
+            break
+        let nd: AgNode = *(ag_node(gp, i) as *AgNode)
+        when nd.grad != 0 as Ptr:
+            ag_back_one(gp, i, nd)
+        i = i - 1
+    return 0
+
+# 清空所有梯度（释放梯度张量），图和叶值保留，可跑下一轮。
+fn ag_zero_grads(gp: Ptr) -> Void:
+    when gp == 0:
+        return
+    let n: I32 = ag_count(gp)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let np: Ptr = ag_node(gp, i)
+        let nd: AgNode = *(np as *AgNode)
+        when nd.grad != 0 as Ptr:
+            let gt: HubTensor = *(nd.grad as *HubTensor)
+            hub_tensor_free(gt)
+            ptr_free(nd.grad)
+            nd.grad = 0 as Ptr
+            *(np as *AgNode) = nd
+        i = i + 1
+
+fn ag_free(gp: Ptr) -> Void:
+    when gp == 0:
+        return
+    ag_zero_grads(gp)
+    let gr: AgGraph = *(gp as *AgGraph)
+    let i: I32 = 0
+    loop:
+        when i >= gr.n:
+            break
+        let nd: AgNode = *(ag_node(gp, i) as *AgNode)
+        when nd.val != 0 as Ptr:
+            when nd.owned == 1:
+                let vt: HubTensor = *(nd.val as *HubTensor)
+                hub_tensor_free(vt)
+            ptr_free(nd.val)
+        i = i + 1
+    ptr_free(gr.nodes)
+    ptr_free(gp)
+    return

@@ -1,0 +1,518 @@
+# ================================================================
+# @title: ASS / SSA 字幕编解码器（SubStation Alpha ⇄ HubSubtitle）
+# @layer: codec/video
+# @category: codec
+# @description: ASS（Advanced SubStation Alpha，v4+）与 SSA（v4）的字幕文本 ⇄ HubSubtitle。
+#   **只收能落进 IR 的东西**：cue 的 [start, end) 与文本本体。
+#   · 段：只看 `[Events]`；`[Script Info]` / `[V4+ Styles]`（或 `[V4 Styles]`）整段跳过
+#     —— 样式、颜色、定位在 IR 里没有槽位（T-SUB-STYLE 记名），不假装收下。
+#   · `Format:` 行决定字段序：按名字找 `Start` / `End` / `Text` 的下标；
+#     没有 Format 行时按 ASS/SSA 的传统序（Start=1、End=2、Text=9）。
+#   · 只收 `Dialogue:`；`Comment:` / `Picture:` / `Sound:` / `Movie:` / `Command:`
+#     是注释与非文本事件，整行跳过。
+#   · 时间戳 `H:MM:SS.cc`（厘秒，两位；时 1 位或多位），换算 `((h*3600+m*60+s)*100+cc)*10000`
+#     微秒；分/秒必须 < 60。
+#   · 文本清洗：`{...}` 覆盖块剥掉；块里的**画图模式** `\pN`（N>0）不是文本 ⇒ 整条明拒；
+#     块外 `\N`/`\n` → 换行、`\h` → 空格；其余字节原样。
+#     清洗后为空的 cue 跳过（它本来就什么都不显示），不是错误。
+#   · 明拒：end <= start、时间戳语法坏、覆盖块没有收尾 `}`、画图模式、
+#     非良构 UTF-8 / 含 NUL 或 CR（IR 层判）、一条 cue 都没有。
+#   · **编码**写规范形：`[Script Info]` + 一条默认 Style + `[Events]`，
+#     时间戳取整到厘秒（四舍五入）。文本里的 `{` `}` `\` 无法用 ASS 文本表达
+#     （读回会被当成覆盖块/转义）⇒ **明拒**；取整后 end <= start 也明拒。
+#     产物由自家解码器读回（门禁的往返段），并交给 ffmpeg 当外部裁判。
+# @related: L4-domain/media/hub_subtitle.bs, L4-domain/codec/video/timed_text.bs,
+#   L4-domain/codec/video/srt.bs, L4-domain/codec/video/vtt.bs,
+#   L4-domain/codec/codec_registry.bs
+# @usage: hub_subtitle_free(ass_decode(data, n))；ass_encode(p) 返回 ASS 字节切片；
+#   codec_register(ass_codec()) 后 codec_decode("ass", data, n)；bash tests/run.sh ass
+# @ai_keywords: ASS, SSA, SubStation Alpha, 字幕, 覆盖标签, 画图模式, 解码, 编码
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/codec/video/timed_text.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+const ASS_OK: I32 = 0
+const ASS_E: I32 = -1
+
+const ASS_F_START: I32 = 0
+const ASS_F_END: I32 = 1
+const ASS_F_TEXT: I32 = 2
+
+# ----------------------------------------------------------------
+# 一、字段切片：逗号分隔，Text 是最后一个字段（可以再含逗号）
+# ----------------------------------------------------------------
+# 取第 idx 个字段在 data 里的 (绝对偏移, 长度)，写进 out 的两个 I32 格。
+# idx 是 Text 时取到行尾（行里剩下的逗号都属于文本）。
+fn ass_field(data: Ptr, pos: I32, len: I32, idx: I32, last: Bool, out: Ptr) -> I32:
+    let i: I32 = 0
+    let start: I32 = 0
+    let f: I32 = 0
+    loop:
+        when i > len:
+            break
+        let at_end: Bool = i == len
+        let c: I32 = 0
+        when at_end == false:
+            c = ptr_read_u8(hub_ptr_add(data, pos + i)) as I32
+        when at_end || c == 44:
+            when f == idx:
+                ptr_write_i32(out, pos + start)
+                when last:
+                    ptr_write_i32(hub_ptr_add(out, 4), len - start)
+                else:
+                    ptr_write_i32(hub_ptr_add(out, 4), i - start)
+                return 0
+            f = f + 1
+            start = i + 1
+        i = i + 1
+    return -1
+
+# 字段名比较：两端空白不计（Format 行常写成 "Layer, Start, End"）。
+fn ass_name_eq(data: Ptr, off: I32, len: I32, lit: Ptr) -> Bool:
+    let a: I32 = 0
+    let b: I32 = len
+    loop:
+        when a >= b:
+            break
+        when (ptr_read_u8(hub_ptr_add(data, off + a)) as I32) == 32:
+            a = a + 1
+        else:
+            break
+    loop:
+        when b <= a:
+            break
+        when (ptr_read_u8(hub_ptr_add(data, off + b - 1)) as I32) == 32:
+            b = b - 1
+        else:
+            break
+    let ln: I32 = hub_strlen(lit)
+    when ln != b - a:
+        return false
+    let k: I32 = 0
+    loop:
+        when k >= ln:
+            return true
+        when ptr_read_u8(hub_ptr_add(data, off + a + k)) != ptr_read_u8(hub_ptr_add(lit, k)):
+            return false
+        k = k + 1
+    return false
+
+# ----------------------------------------------------------------
+# 二、时间戳：H:MM:SS.cc → µs
+# ----------------------------------------------------------------
+fn ass_digit(c: I32) -> Bool:
+    return c >= 48 && c <= 57
+
+fn ass_time(data: Ptr, off: I32, len: I32) -> I64:
+    let i: I32 = 0
+    let h: I64 = 0 as I64
+    let m: I64 = 0 as I64
+    let s: I64 = 0 as I64
+    let cs: I64 = 0 as I64
+    # 时：至少一位
+    let nd: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = ptr_read_u8(hub_ptr_add(data, off + i)) as I32
+        when ass_digit(c) == false:
+            break
+        h = h * 10 as I64 + (c - 48) as I64
+        nd = nd + 1
+        i = i + 1
+    when nd == 0 || i >= len:
+        return -1 as I64
+    when (ptr_read_u8(hub_ptr_add(data, off + i)) as I32) != 58:
+        return -1 as I64
+    i = i + 1
+    # 分：恰两位
+    when i + 2 > len:
+        return -1 as I64
+    when ass_digit(ptr_read_u8(hub_ptr_add(data, off + i)) as I32) == false:
+        return -1 as I64
+    when ass_digit(ptr_read_u8(hub_ptr_add(data, off + i + 1)) as I32) == false:
+        return -1 as I64
+    m = (ptr_read_u8(hub_ptr_add(data, off + i)) as I64 - 48 as I64) * 10 as I64 + (ptr_read_u8(hub_ptr_add(data, off + i + 1)) as I64 - 48 as I64)
+    i = i + 2
+    when i >= len || (ptr_read_u8(hub_ptr_add(data, off + i)) as I32) != 58:
+        return -1 as I64
+    i = i + 1
+    # 秒：恰两位
+    when i + 2 > len:
+        return -1 as I64
+    when ass_digit(ptr_read_u8(hub_ptr_add(data, off + i)) as I32) == false:
+        return -1 as I64
+    when ass_digit(ptr_read_u8(hub_ptr_add(data, off + i + 1)) as I32) == false:
+        return -1 as I64
+    s = (ptr_read_u8(hub_ptr_add(data, off + i)) as I64 - 48 as I64) * 10 as I64 + (ptr_read_u8(hub_ptr_add(data, off + i + 1)) as I64 - 48 as I64)
+    i = i + 2
+    when i >= len || (ptr_read_u8(hub_ptr_add(data, off + i)) as I32) != 46:
+        return -1 as I64
+    i = i + 1
+    # 厘秒：恰两位
+    when i + 2 > len:
+        return -1 as I64
+    when ass_digit(ptr_read_u8(hub_ptr_add(data, off + i)) as I32) == false:
+        return -1 as I64
+    when ass_digit(ptr_read_u8(hub_ptr_add(data, off + i + 1)) as I32) == false:
+        return -1 as I64
+    cs = (ptr_read_u8(hub_ptr_add(data, off + i)) as I64 - 48 as I64) * 10 as I64 + (ptr_read_u8(hub_ptr_add(data, off + i + 1)) as I64 - 48 as I64)
+    when i + 2 != len:
+        return -1 as I64
+    when m >= 60 as I64 || s >= 60 as I64:
+        return -1 as I64
+    return ((h * 3600 as I64 + m * 60 as I64 + s) * 100 as I64 + cs) * 10000 as I64
+
+# ----------------------------------------------------------------
+# 三、文本清洗
+# ----------------------------------------------------------------
+# 回清洗后的字节数（out=null 时只数）；-1 = 覆盖块未收尾 / 画图模式。
+fn ass_clean(data: Ptr, off: I32, len: I32, out: Ptr) -> I32:
+    let i: I32 = 0
+    let w: I32 = 0
+    loop:
+        when i >= len:
+            break
+        let c: I32 = ptr_read_u8(hub_ptr_add(data, off + i)) as I32
+        when c == 123:
+            let j: I32 = i + 1
+            loop:
+                when j >= len:
+                    return ASS_E
+                let d: I32 = ptr_read_u8(hub_ptr_add(data, off + j)) as I32
+                when d == 125:
+                    break
+                when d == 92 && j + 1 < len:
+                    when (ptr_read_u8(hub_ptr_add(data, off + j + 1)) as I32) == 112:
+                        # \pN：N>0 是画图模式（矢量命令，不是文本）
+                        let k: I32 = j + 2
+                        let pv: I32 = 0
+                        let has: I32 = 0
+                        loop:
+                            when k >= len:
+                                break
+                            let e: I32 = ptr_read_u8(hub_ptr_add(data, off + k)) as I32
+                            when e < 48 || e > 57:
+                                break
+                            pv = pv * 10 + (e - 48)
+                            has = 1
+                            k = k + 1
+                        when has == 1 && pv > 0:
+                            return ASS_E
+                j = j + 1
+            i = j + 1
+        else when c == 92 && i + 1 < len:
+            let d2: I32 = ptr_read_u8(hub_ptr_add(data, off + i + 1)) as I32
+            when d2 == 78 || d2 == 110:
+                when out != null:
+                    ptr_write_u8(hub_ptr_add(out, w), 10 as U8)
+                w = w + 1
+                i = i + 2
+            else when d2 == 104:
+                when out != null:
+                    ptr_write_u8(hub_ptr_add(out, w), 32 as U8)
+                w = w + 1
+                i = i + 2
+            else:
+                when out != null:
+                    ptr_write_u8(hub_ptr_add(out, w), c as U8)
+                w = w + 1
+                i = i + 1
+        else:
+            when out != null:
+                ptr_write_u8(hub_ptr_add(out, w), c as U8)
+            w = w + 1
+            i = i + 1
+    return w
+
+# ---------------------------------------------------------------
+# 四、两趟扫描
+# ----------------------------------------------------------------
+# 第一趟：只数 cue 与文本字节上界（每个 cue 一条 + 文本长度）。
+# 第二趟：清洗 + append。
+# 章节状态只有「在不在 [Events] 里」一位；Format 行的三个下标写进 fi 的三格。
+fn ass_scan(data: Ptr, n: I32, fi: Ptr, capsp: Ptr, p: Ptr) -> I32:
+    let base: I32 = tt_bom(data, n)
+    let pos: I32 = base
+    let lc: Ptr = hub_calloc(1, 8 as U64)
+    when lc == null:
+        return ASS_E
+    let in_events: I32 = 0
+    ptr_write_i32(fi + ASS_F_START * 4, 1)
+    ptr_write_i32(fi + ASS_F_END * 4, 2)
+    ptr_write_i32(fi + ASS_F_TEXT * 4, 9)
+    let cues: I32 = 0
+    let tbytes: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let nx: I32 = tt_line(data, n, pos, lc, hub_ptr_add(lc, 4))
+        when nx < 0:
+            hub_free(lc)
+            return ASS_E
+        let len: I32 = ptr_read_i32(lc)
+        # 段标题：[Events] 进，其它 [..] 出
+        when len > 0 && (ptr_read_u8(hub_ptr_add(data, pos)) as I32) == 91:
+            when tt_prefix(hub_ptr_add(data, pos), len, "[Events]" as Ptr):
+                in_events = 1
+            else:
+                in_events = 0
+        when in_events == 1:
+            when tt_prefix(hub_ptr_add(data, pos), len, "Format:" as Ptr):
+                let rc: I32 = ass_read_format(data, pos, len, fi)
+                when rc != 0:
+                    hub_free(lc)
+                    return ASS_E
+            when tt_prefix(hub_ptr_add(data, pos), len, "Dialogue:" as Ptr):
+                let rc2: I32 = ass_one(data, pos, len, fi, p, capsp)
+                when rc2 < 0:
+                    hub_free(lc)
+                    return ASS_E
+                when rc2 > 0:
+                    cues = cues + 1
+                    tbytes = tbytes + rc2
+        pos = nx
+    hub_free(lc)
+    when p == null:
+        ptr_write_i32(capsp, cues)
+        ptr_write_i32(hub_ptr_add(capsp, 4), tbytes)
+    return ASS_OK
+
+# Format: 行 → 三个下标。名字不认识就跳过（Effect 之类不关心）。
+fn ass_read_format(data: Ptr, pos: I32, len: I32, fi: Ptr) -> I32:
+    let off: I32 = 7                    # "Format:" 之后
+    let offc: Ptr = hub_calloc(1, 8 as U64)
+    when offc == null:
+        return ASS_E
+    let idx: I32 = 0
+    loop:
+        let rc: I32 = ass_field(data, pos + off, len - off, idx, false, offc)
+        when rc != 0:
+            break
+        let fo: I32 = ptr_read_i32(offc)
+        let fl: I32 = ptr_read_i32(hub_ptr_add(offc, 4))
+        when ass_name_eq(data, fo, fl, "Start" as Ptr):
+            ptr_write_i32(fi + ASS_F_START * 4, idx)
+        when ass_name_eq(data, fo, fl, "End" as Ptr):
+            ptr_write_i32(fi + ASS_F_END * 4, idx)
+        when ass_name_eq(data, fo, fl, "Text" as Ptr):
+            ptr_write_i32(fi + ASS_F_TEXT * 4, idx)
+        idx = idx + 1
+    hub_free(offc)
+    return ASS_OK
+
+# 一条 Dialogue：返回文本字节数（写进 p 时同时 append）；跳过回 0；错误回 -1。
+fn ass_one(data: Ptr, pos: I32, len: I32, fi: Ptr, p: Ptr, capsp: Ptr) -> I32:
+    let si: I32 = ptr_read_i32(fi + ASS_F_START * 4)
+    let ei: I32 = ptr_read_i32(fi + ASS_F_END * 4)
+    let ti: I32 = ptr_read_i32(fi + ASS_F_TEXT * 4)
+    # "Dialogue:" 的字段从第 0 个算起（前缀本身不是字段）；冒号后的一个空格
+    # 是行文习惯、不是字段内容（否则首字段是 " 0:00:00.00"，时间解析当场失败）。
+    let off: I32 = 9
+    when pos + off < pos + len:
+        when (ptr_read_u8(hub_ptr_add(data, pos + off)) as I32) == 32:
+            off = off + 1
+    let a: Ptr = hub_calloc(1, 16 as U64)
+    when a == null:
+        return ASS_E
+    let rc: I32 = ass_field(data, pos + off, len - off, si, false, a)
+    when rc != 0:
+        hub_free(a)
+        return ASS_E
+    let st: I64 = ass_time(data, ptr_read_i32(a), ptr_read_i32(hub_ptr_add(a, 4)))
+    let rc2: I32 = ass_field(data, pos + off, len - off, ei, false, a)
+    when rc2 != 0:
+        hub_free(a)
+        return ASS_E
+    let en: I64 = ass_time(data, ptr_read_i32(a), ptr_read_i32(hub_ptr_add(a, 4)))
+    let rc3: I32 = ass_field(data, pos + off, len - off, ti, true, a)
+    when rc3 != 0:
+        hub_free(a)
+        return ASS_E
+    let to: I32 = ptr_read_i32(a)
+    let tl: I32 = ptr_read_i32(hub_ptr_add(a, 4))
+    hub_free(a)
+    when st < 0 as I64 || en < 0 as I64 || en <= st:
+        return ASS_E
+    let cl: I32 = ass_clean(data, to, tl, null)
+    when cl < 0:
+        return ASS_E
+    when cl == 0:
+        return 0
+    when p == null:
+        return cl
+    let tmp: Ptr = hub_calloc(1, (cl + 1) as U64)
+    when tmp == null:
+        return ASS_E
+    let cw: I32 = ass_clean(data, to, tl, tmp)
+    when cw != cl:
+        hub_free(tmp)
+        return ASS_E
+    let rc4: I32 = hub_subtitle_append(p, st as U64, en as U64, tmp, cl)
+    hub_free(tmp)
+    when rc4 < 0:
+        return ASS_E
+    return cl
+
+fn ass_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n <= 0:
+        return null
+    let fi: Ptr = hub_calloc(1, 16 as U64)
+    let caps: Ptr = hub_calloc(1, 8 as U64)
+    when fi == null || caps == null:
+        when fi != null:
+            hub_free(fi)
+        when caps != null:
+            hub_free(caps)
+        return null
+    let rc: I32 = ass_scan(data, n, fi, caps, null)
+    let ncues: I32 = ptr_read_i32(caps)
+    let tbytes: I32 = ptr_read_i32(hub_ptr_add(caps, 4))
+    let p: Ptr = null
+    when rc == ASS_OK && ncues > 0:
+        p = hub_subtitle_new(HUB_SUB_FMT_ASS, ncues, tbytes)
+    when p != null:
+        let rc2: I32 = ass_scan(data, n, fi, caps, p)
+        when rc2 != ASS_OK:
+            hub_subtitle_free(p)
+            p = null
+    hub_free(fi)
+    hub_free(caps)
+    return p
+
+# ----------------------------------------------------------------
+# 五、编码：HubSubtitle → 规范 ASS
+# ----------------------------------------------------------------
+fn ass_w2(buf: Ptr, pos: I32, v: I32) -> I32:
+    ptr_write_u8(ptr_add(buf, pos), (48 + (v / 10) % 10) as U8)
+    ptr_write_u8(ptr_add(buf, pos + 1), (48 + v % 10) as U8)
+    return pos + 2
+
+# H:MM:SS.cc（厘秒四舍五入）；交回写出字节数。
+fn ass_wtime(buf: Ptr, us: I64) -> I32:
+    let cs: I64 = (us + 5000 as I64) / 10000 as I64
+    let h: I32 = (cs / 360000 as I64) as I32
+    let m: I32 = ((cs / 6000 as I64) % 60 as I64) as I32
+    let s: I32 = ((cs / 100 as I64) % 60 as I64) as I32
+    let c: I32 = (cs % 100 as I64) as I32
+    let pos: I32 = 0
+    when h >= 10:
+        pos = ass_w2(buf, pos, h)
+    else:
+        ptr_write_u8(buf, (48 + h % 10) as U8)
+        pos = 1
+    ptr_write_u8(ptr_add(buf, pos), 58 as U8)
+    pos = pos + 1
+    pos = ass_w2(buf, pos, m)
+    ptr_write_u8(ptr_add(buf, pos), 58 as U8)
+    pos = pos + 1
+    pos = ass_w2(buf, pos, s)
+    ptr_write_u8(ptr_add(buf, pos), 46 as U8)
+    pos = pos + 1
+    return ass_w2(buf, pos, c)
+
+fn ass_encode(p: Ptr) -> HubSlice:
+    let empty: HubSlice = slice_create(1 as U8, 0)
+    when hub_subtitle_ok(p) == false:
+        return empty
+    when (*(p as *HubSubtitle)).format != HUB_SUB_FMT_ASS as U8 && (*(p as *HubSubtitle)).format != HUB_SUB_FMT_UNDECLARED as U8:
+        return empty
+    let cnt: I32 = hub_subtitle_count(p)
+    when cnt <= 0:
+        return empty
+    # 上界：头 + 每条（时间戳 ≤ 13×2 + 字段 + 文本）
+    let head: Ptr = "[Script Info]\nScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\nPlayResX: 640\nPlayResY: 480\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n" as Ptr
+    let hlen: I32 = hub_strlen(head)
+    let cap: I64 = hlen as I64 + 64 as I64
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        cap = cap + (hub_subtitle_cue_text_len(p, i) as I64) + 96 as I64
+        i = i + 1
+    when cap > 2147483000 as I64:
+        return empty
+    let out: HubSlice = slice_create(1 as U8, cap as I32)
+    when out.data == null:
+        return empty
+    let b: Ptr = out.data
+    hub_memcpy(b, head, hlen as U64)
+    let pos: I32 = hlen
+    i = 0
+    loop:
+        when i >= cnt:
+            break
+        let st: U64 = hub_subtitle_cue_start(p, i)
+        let en: U64 = hub_subtitle_cue_end(p, i)
+        let tl: I32 = hub_subtitle_cue_text_len(p, i)
+        # 文本缓冲
+        let txt: Ptr = hub_calloc(1, (tl + 1) as U64)
+        when txt == null:
+            slice_free(out)
+            return empty
+        let got: I32 = hub_subtitle_cue_text(p, i, txt, tl + 1)
+        when got != tl:
+            hub_free(txt)
+            slice_free(out)
+            return empty
+        # `{` `}` `\` 在 ASS 文本里没有转义写法：写出去读回来会变样 ⇒ 明拒
+        let k: I32 = 0
+        loop:
+            when k >= tl:
+                break
+            let c: I32 = ptr_read_u8(ptr_add(txt, k)) as I32
+            when c == 123 || c == 125 || c == 92:
+                hub_free(txt)
+                slice_free(out)
+                return empty
+            k = k + 1
+        # 取整到厘秒之后必须仍有正时长，且写出的时间戳能读回同一格
+        let st_cs: I64 = ((st as I64) + 5000 as I64) / 10000 as I64
+        let en_cs: I64 = ((en as I64) + 5000 as I64) / 10000 as I64
+        when en_cs <= st_cs:
+            hub_free(txt)
+            slice_free(out)
+            return empty
+        let line: Ptr = "Dialogue: 0," as Ptr
+        let ll: I32 = hub_strlen(line)
+        hub_memcpy(ptr_add(b, pos), line, ll as U64)
+        pos = pos + ll
+        pos = pos + ass_wtime(ptr_add(b, pos), st as I64)
+        ptr_write_u8(ptr_add(b, pos), 44 as U8)
+        pos = pos + 1
+        pos = pos + ass_wtime(ptr_add(b, pos), en as I64)
+        ptr_write_u8(ptr_add(b, pos), 44 as U8)
+        pos = pos + 1
+        let mid: Ptr = "Default,,0,0,0,," as Ptr
+        let ml: I32 = hub_strlen(mid)
+        hub_memcpy(ptr_add(b, pos), mid, ml as U64)
+        pos = pos + ml
+        # 文本：换行写 \N
+        k = 0
+        loop:
+            when k >= tl:
+                break
+            let c: I32 = ptr_read_u8(ptr_add(txt, k)) as I32
+            when c == 10:
+                ptr_write_u8(ptr_add(b, pos), 92 as U8)
+                pos = pos + 1
+                ptr_write_u8(ptr_add(b, pos), 78 as U8)
+            else:
+                ptr_write_u8(ptr_add(b, pos), c as U8)
+            pos = pos + 1
+            k = k + 1
+        ptr_write_u8(ptr_add(b, pos), 10 as U8)
+        pos = pos + 1
+        hub_free(txt)
+        i = i + 1
+    out.len = pos as U32
+    return out
+
+fn ass_codec() -> Codec:
+    return codec_create("ass" as Ptr, "ass,ssa" as Ptr, "ass" as Ptr, ass_decode, ass_encode)

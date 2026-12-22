@@ -153,7 +153,7 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
-.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact
 
 all: deps $(BSCC) bootstrap
 
@@ -251,6 +251,19 @@ $(eval $(call BS_PROG_RULE,bin/gui_demo_tabs,L6-app/gui/gui_demo_tabs.bs))
 
 demo: bin/gui_demo_tabs
 	bin/gui_demo_tabs --out out/gui_demo
+
+# ---- 影响分析与日常快档（VER-07）----
+# impact：改了什么 → 该跑哪些测试案 / 门禁（tests/impact.sh）。
+#   不带参数取 git 工作区改动；只打印，不跑。加 --run 才逐案执行：
+#     bash tests/impact.sh --run
+# quick：改一行也要几十秒的那几道；**不是**全量回归的替代品。
+quick: bin/bshost
+	@$(BSH) tests/diff_fuzz.sh
+	@$(BSH) tests/trust_boundaries.sh
+	@echo "[quick] diff_fuzz + trust_boundaries 通过（全量仍用 make test / make gates）"
+
+impact:
+	@$(BSH) tests/impact.sh
 
 # ================================================================
 # 内存安全检查档：本轮审计里 4 个内存/健壮性缺陷（栈越界、use-after-scope、

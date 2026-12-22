@@ -31,8 +31,9 @@ view HubSparseTensor:
     indices_ptr: Ptr @ 48       # COO: nnz*2 个 I32 (r,c 对)；CSR: nnz 个列索引 I32
     indptr_ptr: Ptr @ 56        # CSR: (rows+1) 个 I32 行指针；COO: 0
     values_ptr: Ptr @ 64        # nnz 个值（4 字节/元素）
+    shape_ptr:  Ptr @ 72        # N 维 COO 的形状（I32[rank]）；2D 老布局为 0
 
-const HUB_SPARSE_TENSOR_SIZE = 72
+const HUB_SPARSE_TENSOR_SIZE = 80
 
 # ----------------------------------------------------------------
 # 生命周期
@@ -55,6 +56,7 @@ fn hub_sparse_coo_create(rows: I32, cols: I32, nnz: I32, dtype: U8) -> HubSparse
         s.indices_ptr = 0 as Ptr
         s.values_ptr = 0 as Ptr
     s.indptr_ptr = 0 as Ptr
+    s.shape_ptr = 0 as Ptr
     return s
 
 fn hub_sparse_csr_create(rows: I32, cols: I32, nnz: I32, dtype: U8) -> HubSparseTensor:
@@ -74,9 +76,12 @@ fn hub_sparse_csr_create(rows: I32, cols: I32, nnz: I32, dtype: U8) -> HubSparse
     else:
         s.indices_ptr = 0 as Ptr
         s.values_ptr = 0 as Ptr
+    s.shape_ptr = 0 as Ptr
     return s
 
 fn hub_sparse_free(s: HubSparseTensor):
+    when s.shape_ptr != 0:
+        ptr_free(s.shape_ptr)
     when s.indices_ptr != 0:
         ptr_free(s.indices_ptr)
     when s.indptr_ptr != 0:
@@ -158,6 +163,158 @@ fn hub_sparse_csr_row_ptr(s: HubSparseTensor, row: I32) -> I32:
     when row < 0 || row > s.rows as I32:
         return 0
     return *(ptr_add(s.indptr_ptr, row * 4) as *I32)
+
+# ----------------------------------------------------------------
+# N 维 COO
+# ----------------------------------------------------------------
+# 索引布局统一为 nnz×rank 个 I32：rank=2 时与老布局逐字节相同（k*8 + d*4）。
+
+# dims 是 I32[rank] 的形状数组（会被复制）。
+fn hub_sparse_coo_create_nd(dims: Ptr, rank: I32, nnz: I32, dtype: U8) -> HubSparseTensor:
+    when rank <= 0 || dims == 0 as Ptr || nnz < 0:
+        return hub_sparse_coo_create(0, 0, 0, dtype)
+    let s: HubSparseTensor = hub_sparse_coo_create(
+        *(dims as *I32), *(ptr_add(dims, (rank - 1) * 4) as *I32), nnz, dtype)
+    s.rank = rank as U8
+    s.shape_ptr = ptr_calloc(rank as U64, 4 as U64)
+    when s.shape_ptr == 0:
+        hub_sparse_free(s)
+        return hub_sparse_coo_create(0, 0, 0, dtype)
+    let i: I32 = 0
+    loop:
+        when i >= rank:
+            break
+        *(ptr_add(s.shape_ptr, i * 4) as *I32) = *(ptr_add(dims, i * 4) as *I32)
+        i = i + 1
+    when nnz > 0:
+        when s.indices_ptr != 0:
+            ptr_free(s.indices_ptr)
+        s.indices_ptr = ptr_calloc((nnz * rank) as U64, 4 as U64)
+    return s
+
+fn hub_sparse_rank(s: HubSparseTensor) -> I32:
+    return s.rank as I32
+
+# 第 d 维长度：N 维读 shape，2D 老布局读 rows/cols。
+fn hub_sparse_shape(s: HubSparseTensor, d: I32) -> I32:
+    when d < 0 || d >= s.rank as I32:
+        return -1
+    when s.shape_ptr != 0:
+        return *(ptr_add(s.shape_ptr, d * 4) as *I32)
+    when d == 0:
+        return s.rows as I32
+    return s.cols as I32
+
+# 第 k 个非零元素的第 d 个下标。
+fn hub_sparse_coo_index(s: HubSparseTensor, k: I32, d: I32) -> I32:
+    when s.format != HUB_SPARSE_COO as U8 || k < 0 || k >= s.nnz as I32 || d < 0 || d >= s.rank as I32:
+        return -1
+    return ptr_read_i32(ptr_add(s.indices_ptr, k * (s.rank as I32) * 4 + d * 4))
+
+# 写第 k 个元素的完整下标（idx 是 I32[rank]）与值。
+fn hub_sparse_coo_set_nd(s: HubSparseTensor, k: I32, idx: Ptr, v: F32) -> I32:
+    when s.format != HUB_SPARSE_COO as U8 || k < 0 || k >= s.nnz as I32 || idx == 0 as Ptr:
+        return -1
+    let rank: I32 = s.rank as I32
+    let d: I32 = 0
+    loop:
+        when d >= rank:
+            break
+        ptr_write_i32(ptr_add(s.indices_ptr, k * rank * 4 + d * 4), ptr_read_i32(ptr_add(idx, d * 4)))
+        d = d + 1
+    *(ptr_add(s.values_ptr, k * 4) as *F32) = v
+    return 0
+
+# N 维 COO → 稠密（行主序，按 shape 摊平）。
+fn hub_sparse_to_dense_nd(s: HubSparseTensor) -> HubTensor:
+    let rank: I32 = s.rank as I32
+    let dims: Ptr = ptr_calloc(rank as U64, 4 as U64)
+    when dims == 0 as Ptr:
+        return hub_tensor_create_2d(0, 0, s.dtype)
+    let d: I32 = 0
+    loop:
+        when d >= rank:
+            break
+        *(ptr_add(dims, d * 4) as *I32) = hub_sparse_shape(s, d)
+        d = d + 1
+    let t: HubTensor = hub_tensor_create(dims, rank, s.dtype)
+    ptr_free(dims)
+    hub_tensor_zero(t)
+    when s.format != HUB_SPARSE_COO as U8:
+        return t
+    let k: I32 = 0
+    loop:
+        when k >= s.nnz as I32:
+            break
+        let off: I32 = 0
+        let stride: I32 = 1
+        let d2: I32 = rank - 1
+        loop:
+            when d2 < 0:
+                break
+            let ix: I32 = hub_sparse_coo_index(s, k, d2)
+            when ix >= 0:
+                off = off + ix * stride
+            stride = stride * hub_sparse_shape(s, d2)
+            d2 = d2 - 1
+        when off >= 0 && off < t.elems as I32:
+            *(ptr_add(t.data.data, off * 4) as *F32) = *(ptr_add(s.values_ptr, k * 4) as *F32)
+        k = k + 1
+    t.data.len = t.elems
+    return t
+
+# 稠密 → N 维 COO（保留绝对值大于 eps 的元素）。
+fn hub_sparse_from_dense_nd(t: HubTensor, eps: F32) -> HubSparseTensor:
+    let rank: I32 = t.rank as I32
+    let dims: Ptr = ptr_calloc(rank as U64, 4 as U64)
+    when dims == 0 as Ptr:
+        return hub_sparse_coo_create(0, 0, 0, t.dtype)
+    let d: I32 = 0
+    loop:
+        when d >= rank:
+            break
+        *(ptr_add(dims, d * 4) as *I32) = hub_tensor_dim(t, d)
+        d = d + 1
+    let total: I32 = t.elems as I32
+    let nnz: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= total:
+            break
+        let v: F32 = *(ptr_add(t.data.data, i * 4) as *F32)
+        let av: F32 = v
+        when av < 0.0 as F32:
+            av = 0.0 as F32 - v
+        when av > eps:
+            nnz = nnz + 1
+        i = i + 1
+    let s: HubSparseTensor = hub_sparse_coo_create_nd(dims, rank, nnz, t.dtype)
+    let idx: Ptr = ptr_calloc(rank as U64, 4 as U64)
+    let k: I32 = 0
+    i = 0
+    loop:
+        when i >= total:
+            break
+        let v2: F32 = *(ptr_add(t.data.data, i * 4) as *F32)
+        let av2: F32 = v2
+        when av2 < 0.0 as F32:
+            av2 = 0.0 as F32 - v2
+        when av2 > eps && k < nnz:
+            let rem: I32 = i
+            let d3: I32 = rank - 1
+            loop:
+                when d3 < 0:
+                    break
+                let dm: I32 = hub_tensor_dim(t, d3)
+                ptr_write_i32(ptr_add(idx, d3 * 4), rem % dm)
+                rem = rem / dm
+                d3 = d3 - 1
+            hub_sparse_coo_set_nd(s, k, idx, v2)
+            k = k + 1
+        i = i + 1
+    ptr_free(idx)
+    ptr_free(dims)
+    return s
 
 # ----------------------------------------------------------------
 # 稠密互转
@@ -301,6 +458,73 @@ fn hub_sparse_coo_to_csr(coo: HubSparseTensor) -> HubSparseTensor:
         k2 = k2 + 1
     ptr_free(cursor)
     return csr
+
+# ----------------------------------------------------------------
+# CSR → COO 与转置
+# ----------------------------------------------------------------
+
+# 行指针展开成显式行号；值按 4 字节原样搬（I32/F32 都不改位型）。
+fn hub_sparse_csr_to_coo(s: HubSparseTensor) -> HubSparseTensor:
+    when s.format != HUB_SPARSE_CSR as U8:
+        return hub_sparse_coo_create(0, 0, 0, s.dtype)
+    let rows: I32 = s.rows as I32
+    let nnz: I32 = s.nnz as I32
+    let out: HubSparseTensor = hub_sparse_coo_create(rows, s.cols as I32, nnz, s.dtype)
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        let a: I32 = hub_sparse_csr_row_ptr(s, r)
+        let b: I32 = hub_sparse_csr_row_ptr(s, r + 1)
+        let k: I32 = a
+        loop:
+            when k >= b:
+                break
+            ptr_write_i32(ptr_add(out.indices_ptr, k * 8), r)
+            ptr_write_i32(ptr_add(out.indices_ptr, k * 8 + 4), ptr_read_i32(ptr_add(s.indices_ptr, k * 4)))
+            ptr_write_i32(ptr_add(out.values_ptr, k * 4), ptr_read_i32(ptr_add(s.values_ptr, k * 4)))
+            k = k + 1
+        r = r + 1
+    return out
+
+# COO 转置：行列互换（nnz 与值不变）。
+fn hub_sparse_transpose_coo(s: HubSparseTensor) -> HubSparseTensor:
+    when s.format != HUB_SPARSE_COO as U8:
+        return hub_sparse_coo_create(0, 0, 0, s.dtype)
+    let nnz: I32 = s.nnz as I32
+    let out: HubSparseTensor = hub_sparse_coo_create(s.cols as I32, s.rows as I32, nnz, s.dtype)
+    let k: I32 = 0
+    loop:
+        when k >= nnz:
+            break
+        ptr_write_i32(ptr_add(out.indices_ptr, k * 8), hub_sparse_coo_col(s, k))
+        ptr_write_i32(ptr_add(out.indices_ptr, k * 8 + 4), hub_sparse_coo_row(s, k))
+        ptr_write_i32(ptr_add(out.values_ptr, k * 4), ptr_read_i32(ptr_add(s.values_ptr, k * 4)))
+        k = k + 1
+    return out
+
+# 通用转置：COO 直接转；CSR 先转 COO（结果总是 COO）。
+fn hub_sparse_transpose(s: HubSparseTensor) -> HubSparseTensor:
+    when s.format == HUB_SPARSE_CSR as U8:
+        let coo: HubSparseTensor = hub_sparse_csr_to_coo(s)
+        let out: HubSparseTensor = hub_sparse_transpose_coo(coo)
+        hub_sparse_free(coo)
+        return out
+    return hub_sparse_transpose_coo(s)
+
+# 原地缩放（只支持 F32 值；I32 回 -1）。
+fn hub_sparse_scale(s: HubSparseTensor, f: F32) -> I32:
+    when s.dtype != HUB_TENSOR_F32 as U8:
+        return -1
+    let nnz: I32 = s.nnz as I32
+    let k: I32 = 0
+    loop:
+        when k >= nnz:
+            break
+        let p: Ptr = ptr_add(s.values_ptr, k * 4)
+        *(p as *F32) = *(p as *F32) * f
+        k = k + 1
+    return 0
 
 # 稀疏矩阵(CSR/COO, MxK) * 稠密矩阵(KxN, 行主序 HubTensor 2D) -> 稠密矩阵(MxN)
 fn hub_sparse_dense_matmul(sp: HubSparseTensor, dense: HubTensor) -> HubTensor:

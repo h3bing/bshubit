@@ -1,0 +1,502 @@
+# ================================================================
+# @title: HubVideoFx — 视频编辑原语（空间裁切 / 时间裁剪）
+# @layer: L4-domain/media
+# @category: media
+# @description: 在 `HubVideo` 上做两种**不引入新格式**的编辑操作，结果是**新的**
+#   HubVideo（输入不被修改，也不与输入共享任何堆缓冲）：
+#   · `hub_video_crop(v, x, y, w, h)`：空间裁切。只动像素面与画布尺寸；
+#     音轨与字幕轨是时间轴上的东西，按原样整份拷贝（attach 的唯一写入者路径）。
+#     越界（x+w > 宽、y+h > 高、w/h 为 0）交回空视频。
+#   · `hub_video_trim(v, start_us, end_us)`：时间裁剪。帧按与 [start,end) 的交集
+#     保留、首末帧的时长被交集截短（帧是一张静止画面，裁掉一半就显示一半时间）；
+#     音轨按重叠区切片并整体平移（新的起始时刻 = 重叠起点 − start）；
+#     字幕 cue 与区间求交、平移到新片头，完全落在区间外的丢弃。
+#     start >= 全片时长、end <= start、非法区间交回空视频；end 超出片长按片尾钳。
+#   **失败形状与成功形状同型**（`hub_video.bs` 那条约定）：交回的是一张能安全
+#   `hub_video_free` 的空视频，判成败问 `frame_count`。
+#   **换算只有一处**（µs ↔ 样本号）：`t × rate / 1e6` 全程 I64，四舍五入。
+# @related: core.bs, L4-domain/media/hub_video.bs, L4-domain/media/hub_audio.bs,
+#   L4-domain/media/hub_subtitle.bs, L2-structure/hub_slice.bs
+# @ai_keywords: hub, video, 视频, 裁切, 裁剪, crop, trim, 编辑, 音轨, 字幕, L4, media
+# @usage: nv = hub_video_crop(v, 1, 1, 2, 2)；nv = hub_video_trim(v, 150000, 350000)；
+#   bash tests/run.sh video_fx
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+
+# 空结果：与 hub_video_create 的失败形状同一型（字段自洽、可安全 free）。
+fn hub_vfx_empty() -> HubVideo:
+    return hub_video_create(0 as U32, 0 as U32, 0 as U32, 0 as U8, 0 as U8, 0 as U8)
+
+# 一帧整幅拷贝（dst 第 di 帧 ← src 第 si 帧）。返回 0 / -1。
+fn hub_vfx_copy_frame(dst: HubVideo, di: I32, src: HubVideo, si: I32) -> I32:
+    let sb: Ptr = hub_video_frame_ptr(src, si as U32)
+    let db: Ptr = hub_video_frame_ptr(dst, di as U32)
+    when sb == null || db == null:
+        return -1
+    let stride: I32 = src.row_stride as I32
+    let y: I32 = 0
+    loop:
+        when y >= (src.height as I32):
+            break
+        hub_memcpy(hub_ptr_add(db, y * stride), hub_ptr_add(sb, y * stride), stride as U64)
+        y = y + 1
+    return 0
+
+# 时刻换算：µs 的采样号（I64，四舍五入）。rate ≤ 0 回 -1。
+fn hub_vfx_sample_at(us: I64, rate: I64) -> I64:
+    when us < 0 as I64 || rate <= 0 as I64:
+        return -1 as I64
+    return (us * rate + 500000 as I64) / 1000000 as I64
+
+# ----------------------------------------------------------------
+# 一、空间裁切
+# ----------------------------------------------------------------
+fn hub_video_crop(v: HubVideo, x: U32, y: U32, w: U32, h: U32) -> HubVideo:
+    when v.frame_count == 0 as U32 || w == 0 as U32 || h == 0 as U32:
+        return hub_vfx_empty()
+    when (x as I64) + (w as I64) > (v.width as I64) || (y as I64) + (h as I64) > (v.height as I64):
+        return hub_vfx_empty()
+    let nf: I32 = v.frame_count as I32
+    let ch: I32 = v.channels as I32
+    let bpp: I32 = ch * ((v.depth as I32) / 8)
+    let nv: HubVideo = hub_video_create(w, h, v.frame_count, v.channels, v.depth, v.format)
+    when (nv.frame_count as I32) != nf:
+        return hub_vfx_empty()
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let sb: Ptr = hub_video_frame_ptr(v, i as U32)
+        let db: Ptr = hub_video_frame_ptr(nv, i as U32)
+        when sb == null || db == null:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        let yy: I32 = 0
+        loop:
+            when yy >= (h as I32):
+                break
+            hub_memcpy(hub_ptr_add(db, yy * (w as I32) * bpp),
+                       hub_ptr_add(sb, ((y as I32) + yy) * (v.row_stride as I32) + (x as I32) * bpp),
+                       ((w as I32) * bpp) as U64)
+            yy = yy + 1
+        hub_video_set_delay(nv, i as U32, hub_video_delay(v, i as U32))
+        i = i + 1
+    nv.loop_count = v.loop_count
+    when hub_vfx_carry_tracks(nv as Ptr, v) != 0:
+        hub_video_free(nv)
+        return hub_vfx_empty()
+    return nv
+
+# 音轨/字幕轨与空间操作无关：整份拷贝（attach 是唯一写入者）。
+# 交回 0 / -1；失败时调用方负责 free nv。
+# nvp 是**产物所在的那一格**（局部变量的地址）：写成按值收视图的形参再
+# `nv as Ptr`，写的落点取决于调用面（hub.md §2.4 / bug.md §268），不可靠。
+fn hub_vfx_carry_tracks(nvp: Ptr, v: HubVideo) -> I32:
+    when v.audio.len > 0 as U32:
+        let a: HubAudio = hub_video_audio(v)
+        when hub_video_attach_audio(nvp, v.audio_start_us, a) != 0:
+            return -1
+    when v.subs.len > 0 as U32:
+        let sub: HubSubtitle = hub_video_subtitle(v)
+        when hub_video_attach_subtitle(nvp, sub) != 0:
+            return -1
+    return 0
+
+# ----------------------------------------------------------------
+# 二、时间裁剪
+# ----------------------------------------------------------------
+fn hub_video_trim(v: HubVideo, start_us: U64, end_us: U64) -> HubVideo:
+    when v.frame_count == 0 as U32 || end_us <= start_us:
+        return hub_vfx_empty()
+    let start: I64 = start_us as I64
+    let end: I64 = end_us as I64
+    let nf: I32 = v.frame_count as I32
+    # 第一遍：数交集帧数
+    let acc: I64 = 0 as I64
+    let keep: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let d: I64 = hub_video_delay(v, i as U32) as I64
+        let fe: I64 = acc + d
+        when fe > start && acc < end:
+            keep = keep + 1
+        acc = fe
+        i = i + 1
+    when keep == 0:
+        return hub_vfx_empty()
+    let nv: HubVideo = hub_video_create(v.width, v.height, keep as U32, v.channels, v.depth, v.format)
+    when (nv.frame_count as I32) != keep:
+        return hub_vfx_empty()
+    # 第二遍：拷帧 + 交集时长
+    acc = 0 as I64
+    let oi: I32 = 0
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        let d2: I64 = hub_video_delay(v, i as U32) as I64
+        let fs: I64 = acc
+        let fe2: I64 = acc + d2
+        when fe2 > start && fs < end:
+            let a: I64 = fs
+            when start > a:
+                a = start
+            let b: I64 = fe2
+            when end < b:
+                b = end
+            when hub_vfx_copy_frame(nv, oi, v, i) != 0:
+                hub_video_free(nv)
+                return hub_vfx_empty()
+            hub_video_set_delay(nv, oi as U32, (b - a) as U32)
+            oi = oi + 1
+        acc = fe2
+        i = i + 1
+    nv.loop_count = v.loop_count
+    # 音轨：与 [start,end) 求交，切样本并平移起始时刻
+    when v.audio.len > 0 as U32:
+        let ach: I64 = v.audio_channels as I64
+        let arate: I64 = v.audio_rate as I64
+        when ach > 0 as I64 && arate > 0 as I64:
+            let astart: I64 = v.audio_start_us as I64
+            let aframes: I64 = (v.audio.len as I64) / 4 as I64 / ach
+            let aend: I64 = astart + (aframes * 1000000 as I64) / arate
+            let oa: I64 = astart
+            when start > oa:
+                oa = start
+            let ob: I64 = aend
+            when end < ob:
+                ob = end
+            when ob > oa:
+                let so: I64 = hub_vfx_sample_at(oa - astart, arate)
+                let eo: I64 = hub_vfx_sample_at(ob - astart, arate)
+                when eo > aframes:
+                    eo = aframes
+                when so >= 0 as I64 && eo > so:
+                    let cnt: I32 = (eo - so) as I32
+                    let a: HubAudio = hub_audio_empty_layout(v.audio_rate as I32, v.audio_channels as I32, cnt, v.audio_layout as U32)
+                    when a.samples.data != null:
+                        hub_memcpy(a.samples.data, hub_ptr_add(v.audio.data, (so as I32) * 4), ((cnt as I64) * ach * 4 as I64) as U64)
+                        when hub_video_attach_audio(nv as Ptr, (oa - start) as U64, a) != 0:
+                            slice_free(a.samples)
+                            hub_video_free(nv)
+                            return hub_vfx_empty()
+                        slice_free(a.samples)
+    # 字幕：cue 求交并平移
+    when v.subs.len > 0 as U32:
+        let sn: I32 = hub_video_sub_count(v)
+        let sub: HubSubtitle = hub_video_subtitle(v)
+        let ns: Ptr = hub_calloc(1, HUB_SUBTITLE_SIZE as U64)
+        when ns == null:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        *(ns as *HubSubtitle) = sub
+        let out: Ptr = hub_subtitle_new(sub.format as I32, sn, hub_subtitle_text_len(ns))
+        when out == null:
+            hub_free(ns)
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        let k: I32 = 0
+        let wrote: I32 = 0
+        loop:
+            when k >= sn:
+                break
+            let cs: I64 = hub_subtitle_cue_start(ns, k) as I64
+            let ce: I64 = hub_subtitle_cue_end(ns, k) as I64
+            let a2: I64 = cs
+            when start > a2:
+                a2 = start
+            let b2: I64 = ce
+            when end < b2:
+                b2 = end
+            when b2 > a2:
+                let tl: I32 = hub_subtitle_cue_text_len(ns, k)
+                let tb: Ptr = hub_calloc(1, (tl + 1) as U64)
+                when tb == null:
+                    hub_subtitle_free(out)
+                    hub_free(ns)
+                    hub_video_free(nv)
+                    return hub_vfx_empty()
+                when hub_subtitle_cue_text(ns, k, tb, tl + 1) == tl:
+                    when hub_subtitle_append(out, (a2 - start) as U64, (b2 - start) as U64, tb, tl) >= 0:
+                        wrote = wrote + 1
+                hub_free(tb)
+            k = k + 1
+        when wrote > 0:
+            when hub_video_attach_subtitle(nv as Ptr, *(out as *HubSubtitle)) != 0:
+                hub_subtitle_free(out)
+                hub_free(ns)
+                hub_video_free(nv)
+                return hub_vfx_empty()
+        hub_subtitle_free(out)
+        hub_free(ns)
+    return nv
+
+# ----------------------------------------------------------------
+# 三、最近邻缩放
+# ----------------------------------------------------------------
+# 宽高独立缩放（允许非等比）。取样点 sx = dx*sw/dw（I64 乘除，不绕回）。
+# 音轨/字幕与时间无关，整份带过来；帧数与延时不变。
+fn hub_video_scale(v: HubVideo, w: U32, h: U32) -> HubVideo:
+    when v.frame_count == 0 as U32 || w == 0 as U32 || h == 0 as U32:
+        return hub_vfx_empty()
+    let nf: I32 = v.frame_count as I32
+    let ch: I32 = v.channels as I32
+    let bpp: I32 = ch * ((v.depth as I32) / 8)
+    let sw: I32 = v.width as I32
+    let sh: I32 = v.height as I32
+    let dw: I32 = w as I32
+    let dh: I32 = h as I32
+    when bpp <= 0:
+        return hub_vfx_empty()
+    let nv: HubVideo = hub_video_create(w, h, v.frame_count, v.channels, v.depth, v.format)
+    when (nv.frame_count as I32) != nf:
+        return hub_vfx_empty()
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let sb: Ptr = hub_video_frame_ptr(v, i as U32)
+        let db: Ptr = hub_video_frame_ptr(nv, i as U32)
+        when sb == null || db == null:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        let dy: I32 = 0
+        loop:
+            when dy >= dh:
+                break
+            let sy: I32 = (((dy as I64) * (sh as I64)) / (dh as I64)) as I32
+            let dx: I32 = 0
+            loop:
+                when dx >= dw:
+                    break
+                let sx: I32 = (((dx as I64) * (sw as I64)) / (dw as I64)) as I32
+                hub_memcpy(hub_ptr_add(db, (dy * dw + dx) * bpp),
+                           hub_ptr_add(sb, (sy * sw + sx) * bpp), bpp as U64)
+                dx = dx + 1
+            dy = dy + 1
+        hub_video_set_delay(nv, i as U32, hub_video_delay(v, i as U32))
+        i = i + 1
+    nv.loop_count = v.loop_count
+    when hub_vfx_carry_tracks(nv as Ptr, v) != 0:
+        hub_video_free(nv)
+        return hub_vfx_empty()
+    return nv
+
+# ----------------------------------------------------------------
+# 四、拼接
+# ----------------------------------------------------------------
+# 两段首尾相接：帧与延时依次排开，b 的时间轴整体后移 a 的总时长。
+# 音轨策略（明写、不猜）：
+#   · 两边都没有 → 没有；
+#   · 只有一段有 → 那一段，b 的起始时刻 + a 的总时长；
+#   · 两段都有 → 要求 b 的起始时刻**恰好等于 a 音轨的结束时刻**（可首尾相接），
+#     否则交回空视频（中间的空档 HubVideo 表达不出来）。
+# 字幕：a 的全部 + b 的（整体后移 a 的总时长）。
+fn hub_video_concat(a: HubVideo, b: HubVideo) -> HubVideo:
+    when a.frame_count == 0 as U32 || b.frame_count == 0 as U32:
+        return hub_vfx_empty()
+    when a.width != b.width || a.height != b.height || a.channels != b.channels || a.depth != b.depth || a.format != b.format:
+        return hub_vfx_empty()
+    let na: I32 = a.frame_count as I32
+    let nb: I32 = b.frame_count as I32
+    let nv: HubVideo = hub_video_create(a.width, a.height, (na + nb) as U32, a.channels, a.depth, a.format)
+    when (nv.frame_count as I32) != na + nb:
+        return hub_vfx_empty()
+    let i: I32 = 0
+    loop:
+        when i >= na:
+            break
+        when hub_vfx_copy_frame(nv, i, a, i) != 0 || hub_video_set_delay(nv, i as U32, hub_video_delay(a, i as U32)) != 0:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        i = i + 1
+    i = 0
+    loop:
+        when i >= nb:
+            break
+        when hub_vfx_copy_frame(nv, na + i, b, i) != 0 || hub_video_set_delay(nv, (na + i) as U32, hub_video_delay(b, i as U32)) != 0:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        i = i + 1
+    nv.loop_count = a.loop_count
+    let atot: U64 = hub_video_duration_us(a)
+    # 音轨
+    when a.audio.len > 0 as U32 || b.audio.len > 0 as U32:
+        let ach: I32 = 0
+        let arate: I32 = 0
+        let astart: U64 = 0 as U64
+        let aframes: I32 = 0
+        let bframes: I32 = 0
+        when a.audio.len > 0 as U32:
+            ach = a.audio_channels as I32
+            arate = a.audio_rate as I32
+            astart = a.audio_start_us
+            aframes = (a.audio.len as I32) / 4 / ach
+        when b.audio.len > 0 as U32:
+            when (a.audio.len > 0 as U32) && (b.audio_channels as I32 != ach || b.audio_rate as I32 != arate):
+                hub_video_free(nv)
+                return hub_vfx_empty()
+            when a.audio.len == 0 as U32:
+                ach = b.audio_channels as I32
+                arate = b.audio_rate as I32
+                astart = atot + b.audio_start_us
+            else:
+                let aend: U64 = a.audio_start_us + ((aframes as U64) * 1000000 as U64) / (arate as U64)
+                when b.audio_start_us != aend:
+                    hub_video_free(nv)
+                    return hub_vfx_empty()
+            bframes = (b.audio.len as I32) / 4 / ach
+        let tot: I32 = aframes + bframes
+        let au: HubAudio = hub_audio_empty_layout(arate, ach, tot, 0 as U32)
+        when tot > 0 && au.samples.data == null:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        when aframes > 0:
+            hub_memcpy(au.samples.data, a.audio.data, (aframes * ach * 4) as U64)
+        when bframes > 0:
+            hub_memcpy(hub_ptr_add(au.samples.data, aframes * ach * 4), b.audio.data, (bframes * ach * 4) as U64)
+        when hub_video_attach_audio(nv as Ptr, astart, au) != 0:
+            slice_free(au.samples)
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        slice_free(au.samples)
+    # 字幕
+    when a.subs.len > 0 as U32 || b.subs.len > 0 as U32:
+        let nsa: I32 = hub_video_sub_count(a)
+        let nsb: I32 = hub_video_sub_count(b)
+        let sa: HubSubtitle = hub_video_subtitle(a)
+        let sb: HubSubtitle = hub_video_subtitle(b)
+        let tcap: I32 = hub_subtitle_text_len(sa as Ptr) + hub_subtitle_text_len(sb as Ptr)
+        let out: Ptr = hub_subtitle_new(HUB_SUB_FMT_UNDECLARED, nsa + nsb, tcap)
+        when out == null:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        let ok: Bool = true
+        let k: I32 = 0
+        loop:
+            when k >= nsa:
+                break
+            let tl: I32 = hub_subtitle_cue_text_len(sa as Ptr, k)
+            let tb: Ptr = hub_calloc(1, (tl + 1) as U64)
+            when tb == null || hub_subtitle_cue_text(sa as Ptr, k, tb, tl + 1) != tl:
+                ok = false
+            when ok && hub_subtitle_append(out, hub_subtitle_cue_start(sa as Ptr, k), hub_subtitle_cue_end(sa as Ptr, k), tb, tl) < 0:
+                ok = false
+            when tb != null:
+                hub_free(tb)
+            k = k + 1
+        k = 0
+        loop:
+            when k >= nsb:
+                break
+            let tl2: I32 = hub_subtitle_cue_text_len(sb as Ptr, k)
+            let tb2: Ptr = hub_calloc(1, (tl2 + 1) as U64)
+            when tb2 == null || hub_subtitle_cue_text(sb as Ptr, k, tb2, tl2 + 1) != tl2:
+                ok = false
+            when ok && hub_subtitle_append(out, hub_subtitle_cue_start(sb as Ptr, k) + atot, hub_subtitle_cue_end(sb as Ptr, k) + atot, tb2, tl2) < 0:
+                ok = false
+            when tb2 != null:
+                hub_free(tb2)
+            k = k + 1
+        when ok == false || hub_video_attach_subtitle(nv as Ptr, *(out as *HubSubtitle)) != 0:
+            hub_subtitle_free(out)
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        hub_subtitle_free(out)
+    return nv
+
+# ----------------------------------------------------------------
+# 五、像素格式转换
+# ----------------------------------------------------------------
+# 只做有定义的那几对：灰度 ⇄ RGB ⇄ RGBA（8-bit）。亮度用 BT.601 整数式
+#   y = (77r + 150g + 29b + 128) >> 8
+# **RGBA → 其它要求 alpha 全 255**：不替调用方丢 alpha（要合成先选背景色，
+# 那是产品决策）。不合法的目标格式、位深非 8、不可达的组合一律交回空视频。
+fn hub_vfx_luma(r: I32, g: I32, b: I32) -> I32:
+    return (77 * r + 150 * g + 29 * b + 128) >> 8
+
+fn hub_video_convert(v: HubVideo, want_ch: U8, want_fmt: U8) -> HubVideo:
+    when v.frame_count == 0 as U32 || v.depth != 8 as U8:
+        return hub_vfx_empty()
+    let sc: I32 = v.channels as I32
+    let wc: I32 = want_ch as I32
+    when sc != 1 && sc != 3 && sc != 4:
+        return hub_vfx_empty()
+    when wc != 1 && wc != 3 && wc != 4:
+        return hub_vfx_empty()
+    when wc == 4 && want_fmt != HUB_IMG_FMT_RGBA:
+        return hub_vfx_empty()
+    when wc == 3 && want_fmt != HUB_IMG_FMT_RGB:
+        return hub_vfx_empty()
+    when wc == 1 && want_fmt != HUB_IMG_FMT_GRAY:
+        return hub_vfx_empty()
+    let nf: I32 = v.frame_count as I32
+    let nv: HubVideo = hub_video_create(v.width, v.height, v.frame_count, want_ch, 8 as U8, want_fmt)
+    when (nv.frame_count as I32) != nf:
+        return hub_vfx_empty()
+    let w: I32 = v.width as I32
+    let h: I32 = v.height as I32
+    let np: I32 = w * h
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let sb: Ptr = hub_video_frame_ptr(v, i as U32)
+        let db: Ptr = hub_video_frame_ptr(nv, i as U32)
+        when sb == null || db == null:
+            hub_video_free(nv)
+            return hub_vfx_empty()
+        let k: I32 = 0
+        loop:
+            when k >= np:
+                break
+            let r: I32 = 0
+            let g: I32 = 0
+            let b: I32 = 0
+            let a: I32 = 255
+            when sc == 1:
+                let gy: I32 = ptr_read_u8(hub_ptr_add(sb, k)) as I32
+                r = gy
+                g = gy
+                b = gy
+            when sc == 3:
+                r = ptr_read_u8(hub_ptr_add(sb, k * 3)) as I32
+                g = ptr_read_u8(hub_ptr_add(sb, k * 3 + 1)) as I32
+                b = ptr_read_u8(hub_ptr_add(sb, k * 3 + 2)) as I32
+            when sc == 4:
+                r = ptr_read_u8(hub_ptr_add(sb, k * 4)) as I32
+                g = ptr_read_u8(hub_ptr_add(sb, k * 4 + 1)) as I32
+                b = ptr_read_u8(hub_ptr_add(sb, k * 4 + 2)) as I32
+                a = ptr_read_u8(hub_ptr_add(sb, k * 4 + 3)) as I32
+            when wc != 4 && a != 255:
+                hub_video_free(nv)
+                return hub_vfx_empty()
+            when wc == 4:
+                ptr_write_u8(hub_ptr_add(db, k * 4), r as U8)
+                ptr_write_u8(hub_ptr_add(db, k * 4 + 1), g as U8)
+                ptr_write_u8(hub_ptr_add(db, k * 4 + 2), b as U8)
+                ptr_write_u8(hub_ptr_add(db, k * 4 + 3), 255 as U8)
+            when wc == 3:
+                ptr_write_u8(hub_ptr_add(db, k * 3), r as U8)
+                ptr_write_u8(hub_ptr_add(db, k * 3 + 1), g as U8)
+                ptr_write_u8(hub_ptr_add(db, k * 3 + 2), b as U8)
+            when wc == 1:
+                ptr_write_u8(hub_ptr_add(db, k), hub_vfx_luma(r, g, b) as U8)
+            k = k + 1
+        hub_video_set_delay(nv, i as U32, hub_video_delay(v, i as U32))
+        i = i + 1
+    nv.loop_count = v.loop_count
+    when hub_vfx_carry_tracks(nv as Ptr, v) != 0:
+        hub_video_free(nv)
+        return hub_vfx_empty()
+    return nv

@@ -1,0 +1,233 @@
+# ================================================================
+# @title: ml_serve 门禁 — 本地模型 HTTP 端点（回环真套接字）
+# @layer: tests
+# @category: test
+# @description: 单线程回环：先监听，客户端 connect（内核 backlog 完成握手）再 accept，
+#   客户端发一个真实的 HTTP 请求，服务端处理并回 chat.completion JSON。
+#   ① 合法请求（n_new=0 ⇒ 内容为空，响应完全可打印）：状态行、头、JSON 体逐字节进金标；
+#   ② 非 POST /v1/chat/completions：必须回 400 而不是崩。
+# @related: L4-domain/ai-ml/hub_ml_serve.bs, net_common.bs, hub_qwen.bs
+# @ai_keywords: 服务化, HTTP, OpenAI 兼容, 端点, 门禁
+# @usage: bash tests/run.sh ml_serve
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/network/net_common.bs"
+import "L4-domain/ai-ml/hub_gguf.bs"
+import "L4-domain/ai-ml/hub_bpe.bs"
+import "L4-domain/ai-ml/hub_qwen.bs"
+import "L4-domain/ai-ml/hub_ml_serve.bs"
+
+const PORT: I32 = 18131
+
+fn yes(x: Bool) -> I32:
+    when x:
+        return 1
+    return 0
+
+# 读一个 HTTP 响应：印状态行、Content-Length 与响应体。
+fn read_resp(sock: I32) -> Void:
+    let line: Ptr = ptr_calloc(1024 as U64, 1 as U64)
+    let n: I32 = net_recv_line(sock, line, 1024)
+    hub_println(line)
+    let clen: I32 = 0
+    loop:
+        n = net_recv_line(sock, line, 1024)
+        when n <= 0:
+            break
+        when ml_starts(line, "Content-Length:" as Ptr):
+            clen = ml_parse_int(line, 15)
+    hub_println(hub_format("content-length=%d" as Ptr, clen) as Ptr)
+    when clen > 0:
+        let rb: Ptr = ptr_calloc((clen + 1) as U64, 1 as U64)
+        net_recv_all(sock, rb, clen)
+        hub_println(rb)
+        ptr_free(rb)
+    ptr_free(line)
+    return
+
+# 只读状态行 + 头 + 体，返回体长（体写进 out）。
+fn read_body(sock: I32, out: Ptr, cap: I32) -> I32:
+    let line: Ptr = ptr_calloc(1024 as U64, 1 as U64)
+    net_recv_line(sock, line, 1024)
+    let clen: I32 = 0
+    loop:
+        let n: I32 = net_recv_line(sock, line, 1024)
+        when n <= 0:
+            break
+        when ml_starts_ci(line, "Content-Length:" as Ptr):
+            clen = ml_parse_int(line, 15)
+    when clen > 0 && clen < cap:
+        net_recv_all(sock, out, clen)
+        ptr_write_u8(ptr_add(out, clen), 0 as U8)
+    ptr_free(line)
+    return clen
+
+fn main() -> I32:
+    let g: Ptr = gguf_open("tests/data/ai_ml/tiny_qwen.gguf" as Ptr)
+    when g == 0:
+        hub_println("!! gguf_open" as Ptr)
+        return 1
+    let cfgp: Ptr = ptr_calloc(1 as U64, QWEN_CFG_SIZE as U64)
+    qwen_cfg_from_gguf(g, cfgp)
+    let cfg: QwenCfg = *(cfgp as *QwenCfg)
+    let b: Ptr = bpe_create(g)
+    # 历史拼装：system + user → ChatML（末尾 assistant 前缀）
+    let jb: Ptr = "{\"messages\":[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}]}" as Ptr
+    let jn: I32 = hub_strlen(jb)
+    let jm: Ptr = json_decode(jb, jn)
+    let pb: Ptr = ptr_calloc(512 as U64, 1 as U64)
+    let pl: I32 = ml_build_chatml(ir_model_arena(jm), ir_model_root(jm), pb, 512)
+    hub_println(hub_format("history len=%d" as Ptr, pl) as Ptr)
+    hub_println(pb)
+    ptr_free(pb)
+    ir_model_free(jm)
+    # 生成参数解析：整数/浮点都接受，缺省回落
+    let pj: Ptr = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"max_tokens\":7,\"temperature\":0.5,\"top_k\":3,\"top_p\":0,\"seed\":99}" as Ptr
+    let pjn: I32 = hub_strlen(pj)
+    let pm: Ptr = json_decode(pj, pjn)
+    let pa: Ptr = ir_model_arena(pm)
+    let pr: U64 = ir_model_root(pm)
+    hub_println(hub_format("params mt=%d temp=%d tk=%d tp=%d seed=%d def=%d" as Ptr,
+        ml_req_i32(pa, pr, "max_tokens" as Ptr, 0),
+        (ml_req_f32(pa, pr, "temperature" as Ptr, 0.0 as F32) * 1000.0 as F32) as I32,
+        ml_req_i32(pa, pr, "top_k" as Ptr, 0),
+        (ml_req_f32(pa, pr, "top_p" as Ptr, 1.0 as F32) * 1000.0 as F32) as I32,
+        ml_req_i32(pa, pr, "seed" as Ptr, 0),
+        ml_req_i32(pa, pr, "nope" as Ptr, -5)) as Ptr)
+    ir_model_free(pm)
+    # UTF-8 前缀切分：完整序列才计入
+    let ub: Ptr = ptr_calloc(16 as U64, 1 as U64)
+    ptr_write_u8(ptr_add(ub, 0), 97 as U8)    # a
+    ptr_write_u8(ptr_add(ub, 1), 195 as U8)   # é 的前两个字节
+    ptr_write_u8(ptr_add(ub, 2), 169 as U8)
+    ptr_write_u8(ptr_add(ub, 3), 228 as U8)   # 中的前三个字节
+    ptr_write_u8(ptr_add(ub, 4), 184 as U8)
+    ptr_write_u8(ptr_add(ub, 5), 173 as U8)
+    ptr_write_u8(ptr_add(ub, 6), 195 as U8)   # 截断
+    hub_println(hub_format("utf8 %d %d %d %d %d" as Ptr,
+        ml_utf8_len(ub, 1), ml_utf8_len(ub, 3), ml_utf8_len(ub, 6),
+        ml_utf8_len(ub, 7), ml_utf8_len(ub, 0)) as Ptr)
+    ptr_write_u8(ptr_add(ub, 0), 195 as U8)   # 坏续字节 C3 28
+    ptr_write_u8(ptr_add(ub, 1), 40 as U8)
+    hub_println(hub_format("utf8_bad %d" as Ptr, ml_utf8_len(ub, 2)) as Ptr)
+    ptr_free(ub)
+    let srv: I32 = net_listen_tcp(PORT)
+    hub_println(hub_format("listen=%d" as Ptr, yes(srv >= 0)) as Ptr)
+    when srv < 0:
+        bpe_free(b)
+        gguf_free(g)
+        ptr_free(cfgp)
+        return 1
+    # ---- ① 合法请求 ----
+    let cli: I32 = net_connect_tcp("127.0.0.1", PORT)
+    let acc: I32 = net_accept_client(srv)
+    let body: Ptr = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0}" as Ptr
+    let blen: I32 = hub_strlen(body)
+    let head: Ptr = hub_format("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" as Ptr, blen) as Ptr
+    net_send_all(cli, head, hub_strlen(head))
+    net_send_all(cli, body, blen)
+    let rc: I32 = ml_serve_handle(acc, g, cfg, b, 8, 257)   # n_new=8 被请求里的 max_tokens=0 覆盖
+    hub_println(hub_format("handle=%d" as Ptr, rc) as Ptr)
+    net_close(acc)
+    read_resp(cli)
+    net_close(cli)
+    ptr_free(head)
+    # ---- ② 非 POST：必须回 400 ----
+    let cli2: I32 = net_connect_tcp("127.0.0.1", PORT)
+    let acc2: I32 = net_accept_client(srv)
+    let gh: Ptr = "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n" as Ptr
+    net_send_all(cli2, gh, hub_strlen(gh))
+    let rc2: I32 = ml_serve_handle(acc2, g, cfg, b, 0, 257)
+    hub_println(hub_format("handle_bad=%d" as Ptr, rc2) as Ptr)
+    net_close(acc2)
+    read_resp(cli2)
+    net_close(cli2)
+    # ---- ③ 流式（SSE）：stream=1，2 个 token ----
+    let cli3: I32 = net_connect_tcp("127.0.0.1", PORT)
+    let acc3: I32 = net_accept_client(srv)
+    let sbody: Ptr = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":1,\"max_tokens\":2}" as Ptr
+    let sblen: I32 = hub_strlen(sbody)
+    let shead: Ptr = hub_format("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" as Ptr, sblen) as Ptr
+    net_send_all(cli3, shead, hub_strlen(shead))
+    net_send_all(cli3, sbody, sblen)
+    let rc3: I32 = ml_serve_handle(acc3, g, cfg, b, 4, 257)
+    hub_println(hub_format("handle_stream=%d" as Ptr, rc3) as Ptr)
+    net_close(acc3)
+    let line3: Ptr = ptr_calloc(2048 as U64, 1 as U64)
+    net_recv_line(cli3, line3, 2048)
+    hub_println(line3)
+    loop:
+        let hn: I32 = net_recv_line(cli3, line3, 2048)
+        when hn <= 0:
+            break
+    let frames: I32 = 0
+    loop:
+        let dn3: I32 = net_recv_line(cli3, line3, 2048)
+        when dn3 < 0:
+            break
+        when dn3 > 0:
+            frames = frames + 1
+            hub_println(line3)
+            when ml_contains(line3, "[DONE]" as Ptr):
+                break
+    hub_println(hub_format("sse_frames=%d" as Ptr, frames) as Ptr)
+    ptr_free(line3)
+    net_close(cli3)
+    ptr_free(shead)
+    # ---- ④ 非 UTF-8 字节不许进非流式 JSON：同一 prompt/参数/种子先生成 1 个 token ----
+    let pbody: Ptr = "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n" as Ptr
+    let rng2: Ptr = nn_rng_new(42)
+    let oneb: Ptr = ptr_calloc(64 as U64, 1 as U64)
+    qwen_generate_text(g, cfg, b, pbody, 1, 0.2 as F32, 20, 0.9 as F32, 257, rng2, oneb, 64, 0 as Ptr)
+    nn_rng_free(rng2)
+    let obyte: I32 = ptr_read_u8(oneb) as I32
+    let cli4: I32 = net_connect_tcp("127.0.0.1", PORT)
+    let acc4: I32 = net_accept_client(srv)
+    let q4: Ptr = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"seed\":42}" as Ptr
+    let q4n: I32 = hub_strlen(q4)
+    let h4: Ptr = hub_format("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" as Ptr, q4n) as Ptr
+    net_send_all(cli4, h4, hub_strlen(h4))
+    net_send_all(cli4, q4, q4n)
+    ml_serve_handle(acc4, g, cfg, b, 0, 257)
+    net_close(acc4)
+    let rbody: Ptr = ptr_calloc(4096 as U64, 1 as U64)
+    let rbn: I32 = read_body(cli4, rbody, 4096)
+    net_close(cli4)
+    hub_println(hub_format("gen_byte=%d body_len=%d" as Ptr, obyte, rbn) as Ptr)
+    hub_println(rbody)
+    hub_println(hub_format("sanitized_ok=%d" as Ptr,
+        yes(obyte < 128 || ml_contains(rbody, "\"content\":\"\"" as Ptr))) as Ptr)
+    ptr_free(rbody)
+    ptr_free(h4)
+    # ---- ⑤ 响应体构造：半截多字节序列不许进 JSON ----
+    let br: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    ptr_write_u8(br, 65 as U8)               # 'A'
+    ptr_write_u8(ptr_add(br, 1), 195 as U8)  # é 的前半
+    let jb2: Ptr = ptr_calloc(1024 as U64, 1 as U64)
+    hub_println(hub_format("bad_utf8 len=%d" as Ptr, ml_build_chat_body(br, 0, 0, jb2, 1024)) as Ptr)
+    hub_println(jb2)
+    ptr_free(jb2)
+    ptr_free(br)
+    # ---- ⑥ stop：生成的 "E" 被 stop=\"E\" 截断 ----
+    let cli5: I32 = net_connect_tcp("127.0.0.1", PORT)
+    let acc5: I32 = net_accept_client(srv)
+    let b5: Ptr = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"seed\":42,\"stop\":\"E\"}" as Ptr
+    let b5n: I32 = hub_strlen(b5)
+    let h5: Ptr = hub_format("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" as Ptr, b5n) as Ptr
+    net_send_all(cli5, h5, hub_strlen(h5))
+    net_send_all(cli5, b5, b5n)
+    ml_serve_handle(acc5, g, cfg, b, 0, 257)
+    net_close(acc5)
+    let rb5: Ptr = ptr_calloc(4096 as U64, 1 as U64)
+    read_body(cli5, rb5, 4096)
+    hub_println(rb5)
+    ptr_free(rb5)
+    ptr_free(h5)
+    net_close(cli5)
+    net_close(srv)
+    bpe_free(b)
+    gguf_free(g)
+    ptr_free(cfgp)
+    return 0

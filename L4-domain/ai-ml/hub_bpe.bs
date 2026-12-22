@@ -1,0 +1,546 @@
+# ================================================================
+# @title: HubBpe — GPT-2 字节级 BPE 编解码器
+# @layer: L4-domain/ai-ml
+# @category: media
+# @description: 从 GGUF 的 tokenizer.ggml.tokens/merges 建词表与 merge 排名两张哈希表，
+#   对文本做与参考实现同形的预切分（字母/数字/标点/空白四类 + 可选前导空格），
+#   再做 BPE 合并，输出 token id 序列（HubSlice，元素 I32）；bpe_decode 反向还原文本。
+#   bpe_encode_ex 可选识别 tokenizer.ggml.token_type 标出的特殊 token
+#   （CONTROL / USER_DEFINED，最长匹配，段间照常走 BPE）。
+#
+#   输入面：**任意字节 0..255**（GPT-2 的字节→码点映射：可见字节原样，
+#   其余映射到 U+0100 起的码点，再按 UTF-8 进入合并表）。空格按 GPT-2 规则映射成 `Ġ`。
+#   预切分是简化版正则，与 tests/llm_eval/gguf_ref.py 的 BPE 同形，两者互为对照。
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_map.bs, L2-structure/hub_slice.bs, L4-domain/ai-ml/hub_gguf.bs
+# @ai_keywords: BPE, tokenizer, 分词, GPT-2, GGUF, 词表, merges, L4, ai-ml
+# @usage: g = gguf_open(p); t = bpe_create(g); s = slice_create(4, 64); bpe_encode(t, "abc", s as Ptr); bpe_encode_ex(t, "<|im_start|>hi", s as Ptr, 1); bpe_decode(t, ids, n, buf, cap); bpe_free(t); gguf_free(g)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_map.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/ai-ml/hub_gguf.bs"
+
+# ----------------------------------------------------------------
+# 一、布局
+# ----------------------------------------------------------------
+
+view BpeCtx:
+    vocab:  Ptr @ 0     # HubMap*：token 文本 → id+1（0 留给「不存在」）
+    merges: Ptr @ 8     # HubMap*：merge 文本 "a b" → rank+1
+    g:      Ptr @ 16    # GgufCtx*：**借用**，调用方必须晚于 BpeCtx 释放
+    specials:    Ptr @ 24  # Ptr[special_count]：特殊 token 文本（借用 gguf 词表，不复制）
+    special_ids: Ptr @ 32  # I32[special_count]
+    special_count: I32 @ 40
+
+const BPE_CTX_SIZE = 48
+
+const BPE_MAX_TOK_LEN = 65536
+
+# ----------------------------------------------------------------
+# 二、建表 / 释放
+# ----------------------------------------------------------------
+
+fn bpe_map_new(hint: I32) -> Ptr:
+    let cap: I32 = 16
+    loop:
+        when cap >= hint * 2:
+            break
+        cap = cap * 2
+    let mv: Ptr = ptr_calloc(1 as U64, HUB_MAP_SIZE as U64)
+    when mv == 0:
+        return 0 as Ptr
+    *(mv as *HubMap) = hub_map_create(cap)
+    return mv
+
+fn bpe_create(g: Ptr) -> Ptr:
+    when g == 0 || gguf_vocab_count(g) <= 0:
+        return 0 as Ptr
+    let c: Ptr = ptr_calloc(1 as U64, BPE_CTX_SIZE as U64)
+    when c == 0:
+        return 0 as Ptr
+    let vm: Ptr = bpe_map_new(gguf_vocab_count(g))
+    let mm: Ptr = bpe_map_new(gguf_merges_count(g) + 1)
+    when vm == 0 || mm == 0:
+        when vm != 0:
+            hub_map_free(vm)
+            ptr_free(vm)
+        when mm != 0:
+            hub_map_free(mm)
+            ptr_free(mm)
+        ptr_free(c)
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= gguf_vocab_count(g):
+            break
+        let tok: Ptr = gguf_vocab_token(g, i)
+        when tok != 0:
+            hub_map_set_int(vm, tok, (i + 1) as I64)
+        i = i + 1
+    let j: I32 = 0
+    loop:
+        when j >= gguf_merges_count(g):
+            break
+        let mg: Ptr = gguf_merge(g, j)
+        when mg != 0:
+            hub_map_set_int(mm, mg, (j + 1) as I64)
+        j = j + 1
+    let v: BpeCtx = *(c as *BpeCtx)
+    v.vocab = vm
+    v.merges = mm
+    v.g = g
+    # 特殊 token（CONTROL / USER_DEFINED）：文本与 id 平铺成两张表，匹配时线性扫。
+    let ns: I32 = 0
+    let q: I32 = 0
+    loop:
+        when q >= gguf_vocab_count(g):
+            break
+        let ty: I32 = gguf_token_type(g, q)
+        when (ty == 3 || ty == 4) && gguf_vocab_token(g, q) != 0 as Ptr:
+            when hub_strlen(gguf_vocab_token(g, q)) > 0:
+                ns = ns + 1
+        q = q + 1
+    when ns > 0:
+        let sp: Ptr = ptr_calloc(ns as U64, 8 as U64)
+        let si: Ptr = ptr_calloc(ns as U64, 4 as U64)
+        when sp == 0 || si == 0:
+            when sp != 0:
+                ptr_free(sp)
+            when si != 0:
+                ptr_free(si)
+            hub_map_free(vm)
+            ptr_free(vm)
+            hub_map_free(mm)
+            ptr_free(mm)
+            ptr_free(c)
+            return 0 as Ptr
+        let w: I32 = 0
+        q = 0
+        loop:
+            when q >= gguf_vocab_count(g):
+                break
+            let ty2: I32 = gguf_token_type(g, q)
+            let tx: Ptr = gguf_vocab_token(g, q)
+            when (ty2 == 3 || ty2 == 4) && tx != 0 as Ptr && hub_strlen(tx) > 0:
+                ptr_write_ptr(ptr_add(sp, w * 8), tx)
+                ptr_write_i32(ptr_add(si, w * 4), q)
+                w = w + 1
+            q = q + 1
+        v.specials = sp
+        v.special_ids = si
+        v.special_count = ns
+    *(c as *BpeCtx) = v
+    return c
+
+fn bpe_free(b: Ptr):
+    when b == 0:
+        return
+    let v: BpeCtx = *(b as *BpeCtx)
+    when v.vocab != 0:
+        hub_map_free(v.vocab)
+        ptr_free(v.vocab)
+    when v.merges != 0:
+        hub_map_free(v.merges)
+        ptr_free(v.merges)
+    when v.specials != 0:
+        ptr_free(v.specials)
+    when v.special_ids != 0:
+        ptr_free(v.special_ids)
+    ptr_free(b)
+
+# ----------------------------------------------------------------
+# 三、字符分类（与参考实现的简化正则同形）
+# ----------------------------------------------------------------
+
+fn bpe_alpha(ch: I32) -> Bool:
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+
+fn bpe_digit(ch: I32) -> Bool:
+    return ch >= 48 && ch <= 57
+
+fn bpe_space(ch: I32) -> Bool:
+    return ch == 32 || (ch >= 9 && ch <= 13)
+
+fn bpe_punct(ch: I32) -> Bool:
+    return bpe_space(ch) == false && bpe_alpha(ch) == false && bpe_digit(ch) == false
+
+# ----------------------------------------------------------------
+# 三点五、字节 ↔ 码点（GPT-2 映射）与 UTF-8 小工具
+# ----------------------------------------------------------------
+
+# 可见字节（33..126 / 161..172 / 174..255）映射到自身；
+# 其余 68 个字节按「缺失序列」升序映射到 256..323（与参考实现逐字节一致）。
+fn bpe_byte_cp(b: I32) -> I32:
+    when (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255):
+        return b
+    when b <= 32:
+        return 256 + b
+    when b <= 160:
+        return 256 + 33 + (b - 127)
+    return 256 + 67   # b == 173
+
+# 逆映射；不是映射面里的码点回 -1（调用方按原文照抄 UTF-8）。
+fn bpe_cp_byte(cp: I32) -> I32:
+    when (cp >= 33 && cp <= 126) || (cp >= 161 && cp <= 172) || (cp >= 174 && cp <= 255):
+        return cp
+    when cp >= 256 && cp <= 323:
+        let n: I32 = cp - 256
+        when n <= 32:
+            return n
+        when n <= 66:
+            return 127 + (n - 33)
+        when n == 67:
+            return 173
+    return -1
+
+# 把码点写成 UTF-8（本模块只用到 ≤ 0x143，但按 1/2/3 字节写全）。
+fn bpe_put_cp(dst: Ptr, at: I32, cp: I32) -> I32:
+    when cp < 128:
+        ptr_write_u8(ptr_add(dst, at), cp as U8)
+        return at + 1
+    when cp < 2048:
+        ptr_write_u8(ptr_add(dst, at), (192 | (cp >> 6)) as U8)
+        ptr_write_u8(ptr_add(dst, at + 1), (128 | (cp & 63)) as U8)
+        return at + 2
+    ptr_write_u8(ptr_add(dst, at), (224 | (cp >> 12)) as U8)
+    ptr_write_u8(ptr_add(dst, at + 1), (128 | ((cp >> 6) & 63)) as U8)
+    ptr_write_u8(ptr_add(dst, at + 2), (128 | (cp & 63)) as U8)
+    return at + 3
+
+fn bpe_seq_len(first: U8) -> I32:
+    let f: I32 = first as I32
+    when f < 128:
+        return 1
+    when f < 224:
+        return 2
+    when f < 240:
+        return 3
+    when f < 248:
+        return 4
+    return 1
+
+# 从 UTF-8 串的 p 处解出一个码点（sl 由 bpe_seq_len 给，调用方已判长度不越界）。
+fn bpe_get_cp(tok: Ptr, p: I32, sl: I32) -> I32:
+    let b0: I32 = ptr_read_u8(ptr_add(tok, p)) as I32
+    when sl == 1:
+        return b0
+    let b1: I32 = ptr_read_u8(ptr_add(tok, p + 1)) as I32
+    when sl == 2:
+        return ((b0 & 31) << 6) | (b1 & 63)
+    let b2: I32 = ptr_read_u8(ptr_add(tok, p + 2)) as I32
+    when sl == 3:
+        return ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63)
+    let b3: I32 = ptr_read_u8(ptr_add(tok, p + 3)) as I32
+    return ((b0 & 7) << 18) | ((b1 & 63) << 12) | ((b2 & 63) << 6) | (b3 & 63)
+
+# 往 out 追加一个字节；cap 含结尾 0。成功回新长度，放不下 -1。
+fn bpe_put(out: Ptr, written: I32, cap: I32, byte: I32) -> I32:
+    when written + 1 >= cap:
+        return -1
+    ptr_write_u8(ptr_add(out, written), byte as U8)
+    return written + 1
+
+# ----------------------------------------------------------------
+# 四、一对相邻符号的 merge 排名；没有这条 merge 回 -1
+# ----------------------------------------------------------------
+
+fn bpe_pair_rank(v: BpeCtx, mapb: Ptr, bounds: Ptr, si: I32, scratch: Ptr) -> I32:
+    let a0: I32 = ptr_read_i32(ptr_add(bounds, si * 4))
+    let a1: I32 = ptr_read_i32(ptr_add(bounds, (si + 1) * 4))
+    let b1: I32 = ptr_read_i32(ptr_add(bounds, (si + 2) * 4))
+    let la: I32 = a1 - a0
+    let lb: I32 = b1 - a1
+    ptr_memcpy(scratch, ptr_add(mapb, a0), la as U64)
+    ptr_write_u8(ptr_add(scratch, la), 32 as U8)
+    ptr_memcpy(ptr_add(scratch, la + 1), ptr_add(mapb, a1), lb as U64)
+    ptr_write_u8(ptr_add(scratch, la + 1 + lb), 0 as U8)
+    let r: I64 = hub_map_get(v.merges, scratch, 0 as Ptr)
+    when r <= 0:
+        return -1
+    return (r - 1) as I32
+
+# ----------------------------------------------------------------
+# 五、一片文本（预切分后的 piece）→ 追加 id 到 out
+# ----------------------------------------------------------------
+
+fn bpe_piece(v: BpeCtx, text: Ptr, start: I32, end: I32, out: Ptr) -> I32:
+    let plen: I32 = end - start
+    when plen <= 0 || plen > BPE_MAX_TOK_LEN:
+        return -1
+    let mapcap: I32 = plen * 2 + 8
+    let mapb: Ptr = ptr_calloc(mapcap as U64, 1 as U64)
+    let bounds: Ptr = ptr_calloc((mapcap + 2) as U64, 4 as U64)
+    let scratch: Ptr = ptr_calloc((mapcap + 8) as U64, 1 as U64)
+    let cell: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when mapb == 0 || bounds == 0 || scratch == 0 || cell == 0:
+        when mapb != 0:
+            ptr_free(mapb)
+        when bounds != 0:
+            ptr_free(bounds)
+        when scratch != 0:
+            ptr_free(scratch)
+        when cell != 0:
+            ptr_free(cell)
+        return -1
+    # 字节 → GPT-2 映射串（每个字节 1–2 个 UTF-8 字节）
+    let mp: I32 = 0
+    let k: I32 = 0
+    ptr_write_i32(bounds, 0)
+    let i: I32 = start
+    loop:
+        when i >= end:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(text, i)) as I32
+        mp = bpe_put_cp(mapb, mp, bpe_byte_cp(ch))
+        k = k + 1
+        ptr_write_i32(ptr_add(bounds, k * 4), mp)
+        i = i + 1
+    # BPE：反复合并 rank 最小的相邻对
+    loop:
+        let best: I32 = -1
+        let bestrank: I32 = 2147483647
+        let si: I32 = 0
+        loop:
+            when si + 2 > k:
+                break
+            let r: I32 = bpe_pair_rank(v, mapb, bounds, si, scratch)
+            when r >= 0 && r < bestrank:
+                bestrank = r
+                best = si
+            si = si + 1
+        when best < 0:
+            break
+        let q: I32 = best + 1
+        loop:
+            when q >= k:
+                break
+            ptr_write_i32(ptr_add(bounds, q * 4), ptr_read_i32(ptr_add(bounds, (q + 1) * 4)))
+            q = q + 1
+        k = k - 1
+    # 逐符号查 id
+    let si2: I32 = 0
+    loop:
+        when si2 >= k:
+            break
+        let s0: I32 = ptr_read_i32(ptr_add(bounds, si2 * 4))
+        let s1: I32 = ptr_read_i32(ptr_add(bounds, (si2 + 1) * 4))
+        let ln: I32 = s1 - s0
+        ptr_memcpy(scratch, ptr_add(mapb, s0), ln as U64)
+        ptr_write_u8(ptr_add(scratch, ln), 0 as U8)
+        let id: I64 = hub_map_get(v.vocab, scratch, 0 as Ptr)
+        when id <= 0:
+            ptr_free(mapb)
+            ptr_free(bounds)
+            ptr_free(scratch)
+            ptr_free(cell)
+            return -1
+        ptr_write_i32(cell, (id - 1) as I32)
+        let sl: HubSlice = *(out as *HubSlice)
+        let pr: I32 = slice_push(sl, cell)
+        *(out as *HubSlice) = sl
+        when pr < 0:
+            ptr_free(mapb)
+            ptr_free(bounds)
+            ptr_free(scratch)
+            ptr_free(cell)
+            return -1
+        si2 = si2 + 1
+    ptr_free(mapb)
+    ptr_free(bounds)
+    ptr_free(scratch)
+    ptr_free(cell)
+    return 0
+
+# ----------------------------------------------------------------
+# 六、入口：预切分 + 逐片编码
+# ----------------------------------------------------------------
+
+# 把 text[start, end) 按预切分规则切段并逐段编码（不含特殊 token 匹配）。
+fn bpe_encode_range(b: Ptr, text: Ptr, start: I32, end: I32, out: Ptr) -> I32:
+    when b == 0 || text == 0 || out == 0 || start < 0 || end < start:
+        return -1
+    let v: BpeCtx = *(b as *BpeCtx)
+    let n: I32 = end
+    let i: I32 = start
+    loop:
+        when i >= n:
+            break
+        let j: I32 = i
+        let ch: I32 = ptr_read_u8(ptr_add(text, i)) as I32
+        # ① " ?[A-Za-z]+"
+        when j + 1 < n && ch == 32 && bpe_alpha(ptr_read_u8(ptr_add(text, j + 1)) as I32):
+            j = j + 1
+        when bpe_alpha(ptr_read_u8(ptr_add(text, j)) as I32):
+            loop:
+                when j >= n || bpe_alpha(ptr_read_u8(ptr_add(text, j)) as I32) == false:
+                    break
+                j = j + 1
+            when bpe_piece(v, text, i, j, out) < 0:
+                return -1
+            i = j
+            continue
+        # ② " ?[0-9]+"
+        when j + 1 < n && ch == 32 && bpe_digit(ptr_read_u8(ptr_add(text, j + 1)) as I32):
+            j = j + 1
+        when bpe_digit(ptr_read_u8(ptr_add(text, j)) as I32):
+            loop:
+                when j >= n || bpe_digit(ptr_read_u8(ptr_add(text, j)) as I32) == false:
+                    break
+                j = j + 1
+            when bpe_piece(v, text, i, j, out) < 0:
+                return -1
+            i = j
+            continue
+        # ③ " ?[^\sA-Za-z0-9]+"
+        when j + 1 < n && ch == 32 && bpe_punct(ptr_read_u8(ptr_add(text, j + 1)) as I32):
+            j = j + 1
+        when bpe_punct(ptr_read_u8(ptr_add(text, j)) as I32):
+            loop:
+                when j >= n || bpe_punct(ptr_read_u8(ptr_add(text, j)) as I32) == false:
+                    break
+                j = j + 1
+            when bpe_piece(v, text, i, j, out) < 0:
+                return -1
+            i = j
+            continue
+        # ④ "\s+"
+        loop:
+            when j >= n || bpe_space(ptr_read_u8(ptr_add(text, j)) as I32) == false:
+                break
+            j = j + 1
+        when j == i:
+            j = i + 1
+        when bpe_piece(v, text, i, j, out) < 0:
+            return -1
+        i = j
+    return 0
+
+# 把 id 追加到 out（HubSlice，元素 I32）。
+fn bpe_push(out: Ptr, id: I32) -> I32:
+    let cell: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when cell == 0:
+        return -1
+    ptr_write_i32(cell, id)
+    let sl: HubSlice = *(out as *HubSlice)
+    let pr: I32 = slice_push(sl, cell)
+    *(out as *HubSlice) = sl
+    ptr_free(cell)
+    return pr
+
+# 在 text 的 i 处找最长的特殊 token；回 id（没有回 -1），长度写进 lenp。
+fn bpe_special_at(v: BpeCtx, text: Ptr, n: I32, i: I32, lenp: Ptr) -> I32:
+    let hit: I32 = -1
+    let hit_len: I32 = 0
+    let si: I32 = 0
+    loop:
+        when si >= v.special_count:
+            break
+        let sp: Ptr = ptr_read_ptr(ptr_add(v.specials, si * 8))
+        let sl: I32 = hub_strlen(sp)
+        when sl > hit_len && i + sl <= n:
+            let ok: Bool = true
+            let k: I32 = 0
+            loop:
+                when k >= sl:
+                    break
+                when ptr_read_u8(ptr_add(sp, k)) != ptr_read_u8(ptr_add(text, i + k)):
+                    ok = false
+                    break
+                k = k + 1
+            when ok:
+                hit = ptr_read_i32(ptr_add(v.special_ids, si * 4))
+                hit_len = sl
+        si = si + 1
+    ptr_write_i32(lenp, hit_len)
+    return hit
+
+# 编码：parse_special != 0 时先把文本按特殊 token 切开（最长匹配），
+# 段与段之间走普通 BPE。特殊 token 只在段边界匹配，所以普通预切分不会把它吃掉。
+fn bpe_encode_ex(b: Ptr, text: Ptr, out: Ptr, parse_special: I32) -> I32:
+    when b == 0 || text == 0 || out == 0:
+        return -1
+    let v: BpeCtx = *(b as *BpeCtx)
+    let n: I32 = hub_strlen(text)
+    when parse_special == 0 || v.special_count <= 0:
+        return bpe_encode_range(b, text, 0, n, out)
+    let lp: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when lp == 0:
+        return -1
+    let seg: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let id: I32 = bpe_special_at(v, text, n, i, lp)
+        when id >= 0:
+            when bpe_encode_range(b, text, seg, i, out) < 0:
+                ptr_free(lp)
+                return -1
+            when bpe_push(out, id) < 0:
+                ptr_free(lp)
+                return -1
+            i = i + ptr_read_i32(lp)
+            seg = i
+        else:
+            i = i + 1
+    ptr_free(lp)
+    return bpe_encode_range(b, text, seg, n, out)
+
+fn bpe_encode(b: Ptr, text: Ptr, out: Ptr) -> I32:
+    return bpe_encode_ex(b, text, out, 0)
+
+# ----------------------------------------------------------------
+# 七、解码：token id 序列 → 文本（写进调用方的 out，cap 含结尾 0）
+# ----------------------------------------------------------------
+# 每个 token 的文本按 GPT-2 逆映射还原成字节：映射面里的码点回原字节，
+# 其余码点（真正的多字节字符）原样照抄 UTF-8。成功回写入的字节数，失败 -1
+# （失败时 out 仍以 0 结尾，已写的前缀可读）。
+fn bpe_decode(b: Ptr, ids: Ptr, n: I32, out: Ptr, cap: I32) -> I32:
+    when b == 0 || ids == 0 || out == 0 || cap <= 0 || n < 0:
+        return -1
+    let v: BpeCtx = *(b as *BpeCtx)
+    let written: I32 = 0
+    let bad: Bool = false
+    let i: I32 = 0
+    loop:
+        when i >= n || bad || written < 0:
+            break
+        let id: I32 = ptr_read_i32(ptr_add(ids, i * 4))
+        when id < 0 || id >= gguf_vocab_count(v.g):
+            bad = true
+            break
+        let tok: Ptr = gguf_vocab_token(v.g, id)
+        when tok == 0:
+            bad = true
+            break
+        let tl: I32 = hub_strlen(tok)
+        let p: I32 = 0
+        loop:
+            when p >= tl || bad || written < 0:
+                break
+            let sl: I32 = bpe_seq_len(ptr_read_u8(ptr_add(tok, p)))
+            when p + sl > tl:
+                sl = 1
+            let cp: I32 = bpe_get_cp(tok, p, sl)
+            let byte: I32 = bpe_cp_byte(cp)
+            when byte >= 0:
+                written = bpe_put(out, written, cap, byte)
+            else:
+                let k: I32 = 0
+                loop:
+                    when k >= sl || written < 0:
+                        break
+                    written = bpe_put(out, written, cap, ptr_read_u8(ptr_add(tok, p + k)) as I32)
+                    k = k + 1
+            p = p + sl
+        i = i + 1
+    when written < 0:
+        bad = true
+        written = cap - 1
+    ptr_write_u8(ptr_add(out, written), 0 as U8)
+    when bad:
+        return -1
+    return written

@@ -1,0 +1,399 @@
+# ================================================================
+# @title: ml_qwen_train 门禁 — 在 autograd 图上跑真 Qwen 前向并训练 LoRA
+# @layer: tests
+# @category: test
+# @description: 从 tiny_qwen.gguf 读权重，在 hub_autograd 的图上逐层搭出与
+#   hub_qwen 相同的 Qwen2 前向（GQA 2:1、RoPE、QKV 偏置、SwiGLU、RMSNorm），
+#   然后：① 图上最后一个 token 的 logits 与 qwen_forward 逐步推理的对表；
+#   ② 只训练 rank-1 LoRA（A/B），交叉熵必须明显下降；
+#   ③ 基座权重一个都没有被改动。
+# @related: L4-domain/ai-ml/hub_autograd.bs, hub_qwen.bs, hub_gguf.bs, hub_nn.bs
+# @ai_keywords: Qwen2, LoRA, autograd, 训练, 门禁
+# @usage: bash tests/run.sh ml_qwen_train
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_tensor_ops.bs"
+import "L4-domain/ai-ml/hub_nn.bs"
+import "L4-domain/ai-ml/hub_ml_train.bs"
+import "L4-domain/ai-ml/hub_autograd.bs"
+import "L4-domain/ai-ml/hub_gguf.bs"
+import "L4-domain/ai-ml/hub_qwen.bs"
+
+# 权重数组下标：0 emb · 1 outnorm · 2 outw · 每层 12 个（基址 3+L*12）：
+#   +0 attn_norm +1 wq +2 wk +3 wv +4 wo +5 ffn_norm +6 wg +7 wu +8 wd
+#   +9 平铺的 bq(T×H) +10 bk(T×HD) +11 bv(T×HD)
+# 尾部：27 qtab(T×2H) · 28 ktab(T×2HD) · 29 half(T×T 的 0.5)
+const NW: I32 = 30
+
+fn qi(v: F32) -> I32:
+    when v >= 0.0 as F32:
+        return (v * 1000.0 as F32 + 0.5 as F32) as I32
+    return (v * 1000.0 as F32 - 0.5 as F32) as I32
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+let fails: I32 = 0
+
+fn u(tag: Ptr, ok: I32):
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok) as Ptr)
+    return
+
+fn mk1(n: I32) -> HubTensor:
+    return hub_tensor_create_1d(n, HUB_TENSOR_F32 as U8)
+
+fn mk2(r: I32, c: I32) -> HubTensor:
+    return hub_tensor_create_2d(r, c, HUB_TENSOR_F32 as U8)
+
+fn tfind(g: Ptr, nm: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= gguf_tensor_count(g):
+            return -1
+        when hub_str_eq(gguf_tensor_name(g, i), nm):
+            return i
+        i = i + 1
+    return -1
+
+# 从 GGUF 取第 ti 个张量到 t（形状由调用方给）。
+fn load_into(g: Ptr, ti: I32, t: HubTensor):
+    when ti < 0:
+        return
+    let got: I32 = gguf_tensor_f32(g, ti, t.data.data, t.elems as I32)
+    when got == t.elems as I32:
+        t.data.len = t.elems
+    return
+
+fn load1(g: Ptr, nm: Ptr, n: I32) -> HubTensor:
+    let t: HubTensor = mk1(n)
+    load_into(g, tfind(g, nm), t)
+    return t
+
+fn load2(g: Ptr, nm: Ptr, r: I32, c: I32) -> HubTensor:
+    let t: HubTensor = mk2(r, c)
+    load_into(g, tfind(g, nm), t)
+    return t
+
+fn wt(ws: Ptr, i: I32) -> HubTensor:
+    return *(ptr_add(ws, i * HUB_TENSOR_SIZE) as *HubTensor)
+
+fn set_wt(ws: Ptr, i: I32, t: HubTensor):
+    *(ptr_add(ws, i * HUB_TENSOR_SIZE) as *HubTensor) = t
+    return
+
+# v(1×c 或 c) 平铺成 rows×c
+fn tile_rows(v: HubTensor, rows: I32) -> HubTensor:
+    let c: I32 = v.elems as I32
+    let t: HubTensor = mk2(rows, c)
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        let j: I32 = 0
+        loop:
+            when j >= c:
+                break
+            hub_tensor_set_flat_f32(t, r * c + j, hub_tensor_get_flat_f32(v, j))
+            j = j + 1
+        r = r + 1
+    return t
+
+# 图上搭 Qwen2 前向；返回 logits(T×V) 节点。
+# 叶节点顺序固定：0..29 是权重数组，30=ids，31=tgt，32/33=wq 的 LoRA A/B，34/35=lm_head 的 A/B。
+fn qw_graph(gp: Ptr, ws: Ptr, ids: HubTensor, tgt: HubTensor, la: HubTensor, lb: HubTensor, la2: HubTensor, lb2: HubTensor, T: I32, H: I32, NL: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= NW:
+            break
+        ag_leaf(gp, wt(ws, i))
+        i = i + 1
+    let nids: I32 = ag_leaf(gp, ids)
+    ag_leaf(gp, tgt)
+    ag_leaf(gp, la)
+    ag_leaf(gp, lb)
+    ag_leaf(gp, la2)
+    ag_leaf(gp, lb2)
+    let hd: I32 = H / 2
+    let x: I32 = ag_embedding(gp, 0, nids)
+    let L: I32 = 0
+    loop:
+        when L >= NL:
+            break
+        let off: I32 = 3 + L * 12
+        let xn: I32 = ag_rmsnorm(gp, x, off)
+        let q0: I32 = ag_matmul(gp, xn, ag_transpose(gp, off + 1))
+        when L == 0:
+            let ax: I32 = ag_matmul(gp, xn, ag_transpose(gp, 32))
+            let dl: I32 = ag_matmul(gp, ax, ag_transpose(gp, 33))
+            q0 = ag_add(gp, q0, dl)
+        let q: I32 = ag_add(gp, q0, off + 9)
+        let k0: I32 = ag_matmul(gp, xn, ag_transpose(gp, off + 2))
+        let k: I32 = ag_add(gp, k0, off + 10)
+        let v0: I32 = ag_matmul(gp, xn, ag_transpose(gp, off + 3))
+        let v: I32 = ag_add(gp, v0, off + 11)
+        let qr: I32 = ag_rope(gp, q, 27, hd)
+        let kr: I32 = ag_rope(gp, k, 28, hd)
+        let att: I32 = -1
+        let h: I32 = 0
+        loop:
+            when h >= 2:
+                break
+            let qh: I32 = ag_slice(gp, qr, h * hd, hd)
+            let kt: I32 = ag_transpose(gp, kr)
+            let sc: I32 = ag_matmul(gp, qh, kt)
+            let sc2: I32 = ag_mul(gp, sc, 29)
+            let ms: I32 = ag_causal_mask(gp, sc2)
+            let sm: I32 = ag_softmax(gp, ms)
+            let ah: I32 = ag_matmul(gp, sm, v)
+            when h == 0:
+                att = ah
+            else:
+                att = ag_concat(gp, att, ah)
+            h = h + 1
+        let at: I32 = ag_matmul(gp, att, ag_transpose(gp, off + 4))
+        let x2: I32 = ag_add(gp, x, at)
+        let xn2: I32 = ag_rmsnorm(gp, x2, off + 5)
+        let hg: I32 = ag_matmul(gp, xn2, ag_transpose(gp, off + 6))
+        let hu: I32 = ag_matmul(gp, xn2, ag_transpose(gp, off + 7))
+        let hs: I32 = ag_silu(gp, hg)
+        let hm: I32 = ag_mul(gp, hs, hu)
+        let h3: I32 = ag_matmul(gp, hm, ag_transpose(gp, off + 8))
+        x = ag_add(gp, x2, h3)
+        L = L + 1
+    let fnorm: I32 = ag_rmsnorm(gp, x, 1)
+    let lg0: I32 = ag_matmul(gp, fnorm, ag_transpose(gp, 2))
+    let ax2: I32 = ag_matmul(gp, fnorm, ag_transpose(gp, 34))
+    let dl2: I32 = ag_matmul(gp, ax2, ag_transpose(gp, 35))
+    return ag_add(gp, lg0, dl2)
+
+fn main() -> I32:
+    let g: Ptr = gguf_open("tests/data/ai_ml/tiny_qwen.gguf" as Ptr)
+    when g == 0:
+        hub_println("!! gguf_open" as Ptr)
+        return 1
+    let cfgp: Ptr = ptr_calloc(1 as U64, QWEN_CFG_SIZE as U64)
+    qwen_cfg_from_gguf(g, cfgp)
+    let cfg: QwenCfg = *(cfgp as *QwenCfg)
+    let T: I32 = 3
+    let H: I32 = cfg.hidden
+    let NL: I32 = cfg.n_layer
+    let hd: I32 = cfg.head_dim
+    # ---- 权重数组 ----
+    let ws: Ptr = ptr_calloc(NW as U64, HUB_TENSOR_SIZE as U64)
+    set_wt(ws, 0, load2(g, "token_embd.weight" as Ptr, cfg.vocab, H))
+    set_wt(ws, 1, load1(g, "output_norm.weight" as Ptr, H))
+    set_wt(ws, 2, load2(g, "output.weight" as Ptr, cfg.vocab, H))
+    let L: I32 = 0
+    loop:
+        when L >= NL:
+            break
+        let off: I32 = 3 + L * 12
+        let pre: Ptr = hub_format("blk.%d." as Ptr, L) as Ptr
+        set_wt(ws, off, load1(g, hub_format("%sattn_norm.weight" as Ptr, pre) as Ptr, H))
+        set_wt(ws, off + 1, load2(g, hub_format("%sattn_q.weight" as Ptr, pre) as Ptr, H, H))
+        set_wt(ws, off + 2, load2(g, hub_format("%sattn_k.weight" as Ptr, pre) as Ptr, hd, H))
+        set_wt(ws, off + 3, load2(g, hub_format("%sattn_v.weight" as Ptr, pre) as Ptr, hd, H))
+        set_wt(ws, off + 4, load2(g, hub_format("%sattn_output.weight" as Ptr, pre) as Ptr, H, H))
+        set_wt(ws, off + 5, load1(g, hub_format("%sffn_norm.weight" as Ptr, pre) as Ptr, H))
+        set_wt(ws, off + 6, load2(g, hub_format("%sffn_gate.weight" as Ptr, pre) as Ptr, cfg.ffn, H))
+        set_wt(ws, off + 7, load2(g, hub_format("%sffn_up.weight" as Ptr, pre) as Ptr, cfg.ffn, H))
+        set_wt(ws, off + 8, load2(g, hub_format("%sffn_down.weight" as Ptr, pre) as Ptr, H, cfg.ffn))
+        let bq: HubTensor = load1(g, hub_format("%sattn_q.bias" as Ptr, pre) as Ptr, H)
+        let bk: HubTensor = load1(g, hub_format("%sattn_k.bias" as Ptr, pre) as Ptr, hd)
+        let bv: HubTensor = load1(g, hub_format("%sattn_v.bias" as Ptr, pre) as Ptr, hd)
+        set_wt(ws, off + 9, tile_rows(bq, T))
+        set_wt(ws, off + 10, tile_rows(bk, T))
+        set_wt(ws, off + 11, tile_rows(bv, T))
+        hub_tensor_free(bq)
+        hub_tensor_free(bk)
+        hub_tensor_free(bv)
+        ptr_free(pre)
+        L = L + 1
+    let qtab: HubTensor = mk2(T, 2 * H)
+    let ktab: HubTensor = mk2(T, 2 * hd)
+    nn_rope_table(0, T, 2, hd, cfg.rope_base, qtab.data.data)
+    nn_rope_table(0, T, 1, hd, cfg.rope_base, ktab.data.data)
+    let half: HubTensor = mk2(T, T)
+    let kk: I32 = 0
+    loop:
+        when kk >= T * T:
+            break
+        hub_tensor_set_flat_f32(half, kk, 0.5 as F32)
+        kk = kk + 1
+    set_wt(ws, 27, qtab)
+    set_wt(ws, 28, ktab)
+    set_wt(ws, 29, half)
+    # ---- ids / tgt ----
+    let ids: HubTensor = mk2(T, 1)
+    let tgt: HubTensor = mk2(T, 1)
+    kk = 0
+    loop:
+        when kk >= T:
+            break
+        hub_tensor_set_flat_f32(ids, kk, 3.0 as F32 + kk as F32)
+        hub_tensor_set_flat_f32(tgt, kk, 5.0 as F32)
+        kk = kk + 1
+    # ---- LoRA（rank 1）----
+    let la: HubTensor = mk2(1, H)
+    let lb: HubTensor = mk2(H, 1)
+    let la2: HubTensor = mk2(1, H)
+    let lb2: HubTensor = mk2(cfg.vocab, 1)
+    kk = 0
+    loop:
+        when kk >= H:
+            break
+        hub_tensor_set_flat_f32(la, kk, 0.1 as F32)
+        hub_tensor_set_flat_f32(lb, kk, 0.0 as F32)
+        hub_tensor_set_flat_f32(la2, kk, 0.1 as F32)
+        kk = kk + 1
+    kk = 0
+    loop:
+        when kk >= cfg.vocab:
+            break
+        hub_tensor_set_flat_f32(lb2, kk, 0.0 as F32)
+        kk = kk + 1
+    # ---- ① 图上前向 vs qwen_forward ----
+    let gp: Ptr = ag_new(256)
+    let lg: I32 = qw_graph(gp, ws, ids, tgt, la, lb, la2, lb2, T, H, NL)
+    when lg < 0:
+        hub_println(hub_format("!! 图建失败 nodes=%d" as Ptr, ag_count(gp)) as Ptr)
+        return 1
+    let lval: HubTensor = ag_value(gp, lg)          # T×V
+    let cache: Ptr = qwen_cache_new(cfg, T)
+    let lg2: Ptr = ptr_calloc(cfg.vocab as U64, 4 as U64)
+    kk = 0
+    loop:
+        when kk >= T:
+            break
+        qwen_forward(g, cfg, 3 + kk, kk, cache, lg2)
+        kk = kk + 1
+    let md: F32 = 0.0 as F32
+    kk = 0
+    loop:
+        when kk >= cfg.vocab:
+            break
+        let dd: F32 = hub_tensor_get_flat_f32(lval, (T - 1) * cfg.vocab + kk) - *(ptr_add(lg2, kk * 4) as *F32)
+        when dd < 0.0 as F32:
+            dd = -dd
+        when dd > md:
+            md = dd
+        kk = kk + 1
+    let am0: I32 = qwen_argmax(ptr_add(lval.data.data, (T - 1) * cfg.vocab * 4), cfg.vocab)
+    let am1: I32 = qwen_argmax(lg2, cfg.vocab)
+    hub_println(hub_format("graph argmax=%d infer argmax=%d maxdiff=%d" as Ptr, am0, am1, qi(md)) as Ptr)
+    u("graph_matches_infer", yes(am0 == am1 && md < 0.001 as F32))
+    ag_free(gp)
+    qwen_cache_free(cache)
+    ptr_free(lg2)
+    # ---- ② 训练 LoRA ----
+    let opt: HubOptimizer = hub_optimizer_create(HUB_OPT_SGD as U8, 2.0 as F32, 2)
+    let loss0: F32 = 0.0 as F32
+    let lossN: F32 = 0.0 as F32
+    let step: I32 = 0
+    loop:
+        when step >= 200:
+            break
+        let g3: Ptr = ag_new(256)
+        let l3: I32 = qw_graph(g3, ws, ids, tgt, la, lb, la2, lb2, T, H, NL)
+        let loss: I32 = ag_softmax_ce(g3, l3, 31)
+        let lv: F32 = hub_tensor_get_flat_f32(ag_value(g3, loss), 0)
+        when step == 0:
+            loss0 = lv
+        lossN = lv
+        ag_backward(g3, loss)
+        hub_optimizer_sgd_step(opt, la, ag_grad(g3, 32))
+        hub_optimizer_sgd_step(opt, lb, ag_grad(g3, 33))
+        hub_optimizer_sgd_step(opt, la2, ag_grad(g3, 34))
+        hub_optimizer_sgd_step(opt, lb2, ag_grad(g3, 35))
+        ag_free(g3)
+        step = step + 1
+    hub_println(hub_format("lora_train loss0=%d lossN=%d" as Ptr, qi(loss0), qi(lossN)) as Ptr)
+    u("lora_loss_down", yes(lossN < loss0 * 0.5 as F32))
+    # ---- ③ 基座权重未被改动 ----
+    let wq0: F32 = hub_tensor_get_flat_f32(wt(ws, 4), 0)
+    let wqref: HubTensor = load2(g, "blk.0.attn_q.weight" as Ptr, H, H)
+    let wq0_ref: F32 = hub_tensor_get_flat_f32(wqref, 0)
+    hub_println(hub_format("base wq0=%d ref=%d" as Ptr, qi(wq0), qi(wq0_ref)) as Ptr)
+    u("base_untouched", yes(wq0 == wq0_ref))
+    hub_tensor_free(wqref)
+    # ---- ④ 合并 LoRA 到 wq → 导出 GGUF → 用推理路径验证 ----
+    let ba: HubTensor = hub_tensor_matmul(lb, la)          # H×H
+    let wq_old: HubTensor = wt(ws, 4)
+    let merged: HubTensor = hub_tensor_clone(wq_old)
+    hub_tensor_add(wq_old, ba, merged)
+    let ti: I32 = tfind(g, "blk.0.attn_q.weight" as Ptr)
+    let mpath: Ptr = ".temp/qmerged.gguf" as Ptr
+    let merc: I32 = gguf_export_replace(g, mpath, ti, merged.data.data, H * H * 4)
+    let c3: Ptr = gguf_open(mpath)
+    let lg3: Ptr = ptr_calloc(cfg.vocab as U64, 4 as U64)
+    let cache3: Ptr = qwen_cache_new(cfg, T)
+    kk = 0
+    loop:
+        when kk >= T:
+            break
+        qwen_forward(c3, cfg, 3 + kk, kk, cache3, lg3)
+        kk = kk + 1
+    # 图上：合并后的 wq、两个 LoRA 都置零
+    let laz: HubTensor = mk2(1, H)
+    let laz2: HubTensor = mk2(1, H)
+    kk = 0
+    loop:
+        when kk >= H:
+            break
+        hub_tensor_set_flat_f32(laz, kk, 0.0 as F32)
+        hub_tensor_set_flat_f32(laz2, kk, 0.0 as F32)
+        kk = kk + 1
+    set_wt(ws, 4, merged)
+    let g4: Ptr = ag_new(256)
+    let l4: I32 = qw_graph(g4, ws, ids, tgt, laz, lb, laz2, lb2, T, H, NL)
+    let lv4: HubTensor = ag_value(g4, l4)
+    let md2: F32 = 0.0 as F32
+    kk = 0
+    loop:
+        when kk >= cfg.vocab:
+            break
+        let dd2: F32 = hub_tensor_get_flat_f32(lv4, (T - 1) * cfg.vocab + kk) - *(ptr_add(lg3, kk * 4) as *F32)
+        when dd2 < 0.0 as F32:
+            dd2 = -dd2
+        when dd2 > md2:
+            md2 = dd2
+        kk = kk + 1
+    let amg: I32 = qwen_argmax(ptr_add(lv4.data.data, (T - 1) * cfg.vocab * 4), cfg.vocab)
+    let ami: I32 = qwen_argmax(lg3, cfg.vocab)
+    hub_println(hub_format("merge export=%d open=%d argmax=%d/%d maxdiff=%d" as Ptr,
+        merc, (c3 != 0 as Ptr) as I32, amg, ami, qi(md2)) as Ptr)
+    u("merge_matches_infer", yes(amg == ami && md2 < 0.001 as F32))
+    set_wt(ws, 4, wq_old)
+    ag_free(g4)
+    qwen_cache_free(cache3)
+    ptr_free(lg3)
+    gguf_free(c3)
+    hub_file_delete(mpath)
+    hub_tensor_free(laz)
+    hub_tensor_free(laz2)
+    hub_tensor_free(ba)
+    hub_tensor_free(merged)
+    hub_tensor_free(ids)
+    hub_tensor_free(tgt)
+    hub_tensor_free(la)
+    hub_tensor_free(lb)
+    hub_tensor_free(la2)
+    hub_tensor_free(lb2)
+    let wi: I32 = 0
+    loop:
+        when wi >= NW:
+            break
+        hub_tensor_free(wt(ws, wi))
+        wi = wi + 1
+    ptr_free(ws)
+    ptr_free(cfgp)
+    gguf_free(g)
+    hub_println(hub_format("== qwen_train 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails

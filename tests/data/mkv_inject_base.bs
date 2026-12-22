@@ -1,0 +1,2138 @@
+# ================================================================
+# @title: Matroska / WebM 编解码器（EBML 容器 ⇄ HubVideo / HubSubtitle / HubAudio）
+# @layer: codec/video
+# @category: codec
+# @description: Matroska（.mkv）与 WebM（.webm）的**读侧**：EBML 容器 → 统一媒体 IR。
+#   三个入口，各只承诺一件能兑现的事：
+#     · `mkv_decode(data, n) -> Ptr`：整份材料化成 HubVideo —— 帧序列 + 逐帧时长 +
+#       音轨 + 字幕轨。**只收能全解的片子**：恰好一条视频轨且编码是 `V_MJPEG`
+#       （帧内 JPEG，像素由本仓 jpeg.bs 真解）、最多一条音轨且是 PCM（8/16/24/32
+#       整数小端或 32/64 浮点）、最多一条字幕轨且是 `S_TEXT/UTF8` / `S_TEXT/WEBVTT`。
+#       任何一条轨不满足 ⇒ 回空指针，**不交半份材料**（HubVideo 没有「有一条轨我丢了」
+#       这个状态，丢掉音轨后的对象看起来就是无声片 —— 那是静默的谎，见 §262 三态一族）。
+#     · `mkv_subtitle(data, n) -> Ptr`：取第一条文本字幕轨 → HubSubtitle。视频/音频
+#       是什么编码都不影响它（它们只被跳过）。
+#     · `mkv_audio(data, n) -> Ptr`：取第一条 PCM 音轨 → HubAudio（f32 交错）。
+#   像素格式与 IR 同一套：MJPEG 解出来是灰度(1)/RGB(3)，视频帧就是 HubImage 的格式表。
+#
+#   **压缩走 hub 库的压缩模块**（本文件不自己写解压器）：
+#     · `ContentCompAlgo = 0`（zlib）→ `hub_zlib_inflate`（L1-base/hub_deflate.bs，
+#       hub_gzip / hub_zip 内部的同一支 inflate）；
+#     · `ContentCompAlgo = 1`（bzlib）→ `hub_bzip2_decode`（L4-domain/compression/hub_bzip2.bs）；
+#     · `ContentCompAlgo = 3`（header stripping）→ 把 ContentCompSettings 前缀拼回每帧；
+#     · `ContentCompAlgo = 2`（lzo1x）**明拒**：hub 库没有 lzo 解压器，在这里现写一支
+#       就是第二份压缩实现（且没有门禁量它），不假装会。
+#   只收 `ContentEncodingScope = 1`（帧内容）。scope=2（CodecPrivate）在 v1 里没有消费者
+#   （本层不解 H.264/ASS 这类要私有头的东西），收了也没人读它 ⇒ 明拒而不是留一格死字段。
+#   多条 ContentEncoding（链式）同样明拒：链的顺序语义没有夹具能验。
+#
+#   **时间轴换算只写一处**（`mkv_us`）：Matroska 的时刻单位是「tick × TimestampScale 纳秒」，
+#   IR 用微秒。`us = round(tick × scale / 1000)` 全程 I64（TimestampScale 是 U32 纳秒，
+#   tick 可以很大）。逐帧延时 = 下一帧时刻 − 本帧时刻，末帧用 DefaultDuration（没有就 0，
+#   即「尽快」）；首帧的绝对时刻不进 IR（HubVideo 从 0 起播），只有相对间隔被保留。
+#
+#   **明拒**（回空指针，不拼半份）：EBML 魔数/文档类型不对、没有 Tracks、轨道类型不在
+#   {1 视频, 2 音频, 17 字幕}、视频轨不是恰好一条 / 不是 MJPEG、音轨/字幕轨多于一条、
+#   音轨不是 PCM、字幕轨不是文本、块引用了未登记的轨号、vint/块结构越界、
+#   BlockDuration 缺失的字幕块、lace 尺寸越界、时间戳非单调（延时为负）、
+#   一帧都解不出来、帧尺寸/通道与轨道声明不符、压缩流解不开或越 HUB 容量。
+#   **未收**（诚实记名）：帧间压缩（VP8/VP9/H.264/AV1 ⇒ 整份明拒）、Opus/Vorbis/AAC/MP3
+#   音轨（整份明拒）、ASS/SSA/位图字幕（整份明拒）、多条同类型轨道（整份明拒）、
+#   ContentEncoding 链、scope=2、lzo1x、未知大小的 Cluster 之后的元数据（实时流常见的
+#   写法：Segment/Cluster 未知大小时按一级元素边界收）。
+# @related: L2-structure/hub_ebml.bs, L4-domain/media/hub_video.bs, L4-domain/media/hub_audio.bs,
+#   L4-domain/media/hub_subtitle.bs, L4-domain/codec/video/timed_text.bs,
+#   L4-domain/codec/image/jpeg.bs, L4-domain/compression/hub_bzip2.bs,
+#   L1-base/hub_deflate.bs, L4-domain/codec/codec_registry.bs
+# @usage: hub_video_free(mkv_decode(d, n) as HubVideo)；hub_subtitle_free(mkv_subtitle(d, n))；
+#   mkv_audio(d, n) 返回堆 HubAudio（samples 由调用方 slice_free）；
+#   codec_register(mkv_codec()) 后 codec_decode("mkv", d, n)；bash tests/run.sh mkv
+# @ai_keywords: Matroska, WebM, MKV, EBML, 容器, 解复用, demux, MJPEG, PCM, 字幕, zlib, bzip2,
+#   header stripping, 压缩, HubVideo
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ebml.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L1-base/hub_deflate.bs"
+import "L1-base/hub_deflate_enc.bs"
+import "L4-domain/compression/hub_bzip2.bs"
+import "L4-domain/codec/image/jpeg.bs"
+import "L4-domain/codec/video/timed_text.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、元素 ID（EBML 的 ID 保留 marker 位，与 ebml_id 的读数同一口径）
+# ----------------------------------------------------------------
+const MKV_ID_EBML: I32 = 0x1A45DFA3
+const MKV_ID_DOCTYPE: I32 = 0x4282
+const MKV_ID_SEGMENT: I32 = 0x18538067
+const MKV_ID_SEEKHEAD: I32 = 0x114D9B74
+const MKV_ID_INFO: I32 = 0x1549A966
+const MKV_ID_TIMESTAMP_SCALE: I32 = 0x2AD7B1
+const MKV_ID_TRACKS: I32 = 0x1654AE6B
+const MKV_ID_TRACK_ENTRY: I32 = 0xAE
+const MKV_ID_TRACK_NUMBER: I32 = 0xD7
+const MKV_ID_TRACK_UID: I32 = 0x73C5
+const MKV_ID_FLAG_LACING: I32 = 0x9C
+const MKV_ID_TRACK_TYPE: I32 = 0x83
+const MKV_ID_CODEC_ID: I32 = 0x86
+const MKV_ID_DEFAULT_DURATION: I32 = 0x23E383
+const MKV_ID_VIDEO: I32 = 0xE0
+const MKV_ID_PIXEL_WIDTH: I32 = 0xB0
+const MKV_ID_PIXEL_HEIGHT: I32 = 0xBA
+const MKV_ID_AUDIO: I32 = 0xE1
+const MKV_ID_SAMPLING_FREQUENCY: I32 = 0xB5
+const MKV_ID_CHANNELS: I32 = 0x9F
+const MKV_ID_BIT_DEPTH: I32 = 0x6264
+const MKV_ID_CONTENT_ENCODINGS: I32 = 0x6D80
+const MKV_ID_CONTENT_ENCODING: I32 = 0x6240
+const MKV_ID_CONTENT_ENCODING_SCOPE: I32 = 0x5032
+const MKV_ID_CONTENT_ENCODING_TYPE: I32 = 0x5033
+const MKV_ID_CONTENT_COMPRESSION: I32 = 0x5034
+const MKV_ID_CONTENT_COMP_ALGO: I32 = 0x4254
+const MKV_ID_CONTENT_COMP_SETTINGS: I32 = 0x4255
+const MKV_ID_CLUSTER: I32 = 0x1F43B675
+const MKV_ID_CLUSTER_TIMESTAMP: I32 = 0xE7
+const MKV_ID_SIMPLE_BLOCK: I32 = 0xA3
+const MKV_ID_BLOCK_GROUP: I32 = 0xA0
+const MKV_ID_BLOCK: I32 = 0xA1
+const MKV_ID_BLOCK_DURATION: I32 = 0x9B
+const MKV_ID_CUES: I32 = 0x1C53BB6B
+const MKV_ID_TAGS: I32 = 0x1254C367
+const MKV_ID_CHAPTERS: I32 = 0x1043A770
+const MKV_ID_ATTACHMENTS: I32 = 0x1941A469
+
+# 轨道类型（Matroska 规范）
+const MKV_TYPE_VIDEO: I32 = 1
+const MKV_TYPE_AUDIO: I32 = 2
+const MKV_TYPE_SUBTITLE: I32 = 17
+
+# 轨道数上限：政策数。一条轨道的记录只有几十字节，真正的上限在 HubVideo 的容量门里；
+# 这里卡的是「一份文件声称十万条轨道」时第一趟之前的分配。
+const MKV_MAX_TRACKS: I32 = 256
+
+# ----------------------------------------------------------------
+# 二、解析上下文：一块按字节偏移布局的格子
+# ----------------------------------------------------------------
+# 视图参数是拷贝语义（hub.md:103），跨函数存活的解析状态只能落在堆上按 Ptr 传
+# （与 apng.bs 的 meta 表同一手法）。I32/I64/Ptr 各自放在自己对齐的偏移上。
+const MKV_C_SEGSTART: I32 = 4     # I32 Segment 载荷起点
+const MKV_C_SEGEND: I32 = 8       # I32 Segment 载荷终点（未知大小时 = 文件长）
+const MKV_C_SCALE: I32 = 12       # I32 TimestampScale（纳秒）
+const MKV_C_NTRACK: I32 = 16      # I32 轨道条数
+const MKV_C_EID: I32 = 20         # I32 最近一次子元素 ID
+const MKV_C_ESZ: I32 = 24         # I64 最近一次子元素大小（-1 = 未知）
+const MKV_C_SCR: I32 = 32         # 16 字节 scratch（ebml_element 的两个出参）
+const MKV_C_CLUSTER: I32 = 48     # I32 当前 Cluster 的 Timestamp（tick）
+const MKV_C_SEL: I32 = 52         # I32 本入口选中的轨道下标（-1 = 全部）
+const MKV_C_VI: I32 = 60          # I32 视频帧下标 / 第一趟的帧数
+const MKV_C_AI: I32 = 64          # I32 音轨已写字节数
+const MKV_C_VP: I32 = 72          # Ptr HubVideo 堆对象
+const MKV_C_SUBP: I32 = 80        # Ptr HubSubtitle 堆对象
+const MKV_C_AP: I32 = 88          # Ptr HubAudio 堆单元
+const MKV_C_TSA: I32 = 96         # Ptr 帧时刻表（I64 × 帧数）
+const MKV_C_PLEN: I32 = 104       # I32 本帧载荷长度（解压后）
+const MKV_C_POWN: I32 = 108       # I32 本帧载荷是否堆上（要 free）
+const MKV_C_ASTART: I32 = 112     # I64 音轨首块时刻（µs）
+const MKV_C_AFIRST: I32 = 120     # I32 是否已见第一块音轨
+const MKV_C_TRACKS: I32 = 128     # Ptr 轨道记录数组
+const MKV_C_FW: I32 = 136         # I32 画布宽（第一帧 JPEG 证过的）
+const MKV_C_FH: I32 = 140         # I32 画布高
+const MKV_C_CH: I32 = 144         # I32 通道数
+const MKV_C_FMT: I32 = 148        # I32 HUB_IMG_FMT_*
+const MKV_C_SIZE: I32 = 160
+
+fn mkv_cget(ctx: Ptr, off: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(ctx, off))
+
+fn mkv_cset(ctx: Ptr, off: I32, v: I32):
+    ptr_write_i32(hub_ptr_add(ctx, off), v)
+    return
+
+fn mkv_cget64(ctx: Ptr, off: I32) -> I64:
+    return ptr_read_i64(hub_ptr_add(ctx, off))
+
+fn mkv_cset64(ctx: Ptr, off: I32, v: I64):
+    ptr_write_i64(hub_ptr_add(ctx, off), v)
+    return
+
+fn mkv_cgetp(ctx: Ptr, off: I32) -> Ptr:
+    return ptr_read_ptr(hub_ptr_add(ctx, off))
+
+fn mkv_csetp(ctx: Ptr, off: I32, v: Ptr):
+    ptr_write_ptr(hub_ptr_add(ctx, off), v)
+    return
+
+# 初始值：TimestampScale 的规范缺省 1,000,000 ns；没选中任何轨；没挂任何产物。
+fn mkv_ctx_init(ctx: Ptr):
+    mkv_cset(ctx, MKV_C_SCALE, 1000000)
+    mkv_cset(ctx, MKV_C_SEL, -1)
+    mkv_cset(ctx, MKV_C_NTRACK, 0)
+    mkv_cset(ctx, MKV_C_FW, 0)
+    mkv_cset(ctx, MKV_C_FH, 0)
+    mkv_cset(ctx, MKV_C_CH, 0)
+    mkv_cset(ctx, MKV_C_FMT, 0)
+    mkv_cset64(ctx, MKV_C_ASTART, 0 as I64)
+    return
+
+# ----------------------------------------------------------------
+# 三、小端/大端字节读法（各格式自带自己的方言，不跨文件借）
+# ----------------------------------------------------------------
+fn mkv_u8(data: Ptr, off: I32) -> I32:
+    return hub_ptr_read_u8(hub_ptr_add(data, off)) as I32
+
+fn mkv_u16be(data: Ptr, off: I32) -> I32:
+    return (mkv_u8(data, off) << 8) | mkv_u8(data, off + 1)
+
+# 有符号 16 位大端（Block 的相对时刻是 int16）
+fn mkv_i16be(data: Ptr, off: I32) -> I32:
+    let u: I32 = mkv_u16be(data, off)
+    when u >= 32768:
+        return u - 65536
+    return u
+
+fn mkv_i16le(p: Ptr) -> I32:
+    let u: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8)
+    when u >= 32768:
+        return u - 65536
+    return u
+
+fn mkv_i24le(p: Ptr) -> I32:
+    let u: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I32) << 16)
+    when u >= 8388608:
+        return u - 16777216
+    return u
+
+fn mkv_i32le(p: Ptr) -> I32:
+    let u: I64 = (ptr_read_u8(p) as I64) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I64) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I64) << 16) | ((ptr_read_u8(hub_ptr_add(p, 3)) as I64) << 24)
+    when u >= 2147483648 as I64:
+        return (u - 4294967296 as I64) as I32
+    return u as I32
+
+# ----------------------------------------------------------------
+# 四、轨道记录：一块定长堆记录（不做成 Hub 视图 —— 它不对外，且没有头部段位）
+# ----------------------------------------------------------------
+view MkvTrack:
+    number:    U64 @ 0     # TrackNumber
+    ttype:     U32 @ 8     # TrackType
+    codec_off: U32 @ 12    # CodecID 在输入缓冲里的偏移
+    codec_len: U32 @ 16
+    vw:        U32 @ 20    # PixelWidth
+    vh:        U32 @ 24    # PixelHeight
+    arate:     U32 @ 28    # SamplingFrequency（四舍五入成整数 Hz）
+    ach:       U32 @ 32    # Channels
+    adepth:    U32 @ 36    # BitDepth（PCM 的容器位深）
+    defdur_us: U32 @ 40    # DefaultDuration 换成 µs（0 = 没说）
+    comp:      I32 @ 44    # ContentCompAlgo（-1 = 无压缩）
+    strip_off: I32 @ 48    # ContentCompSettings 偏移（-1 = 无）
+    strip_len: U32 @ 52
+    nframe:    U32 @ 56    # 第一趟：视频帧数 / 字幕 cue 数
+    nsample:   U32 @ 60    # 第一趟：音轨每声道帧数
+    nbytes:    U32 @ 64    # 第一趟：字幕文本字节上界
+
+const MKV_TRACK_SIZE = 72
+
+fn mkv_track_at(tracks: Ptr, i: I32) -> Ptr:
+    return hub_ptr_add(tracks, i * MKV_TRACK_SIZE)
+
+# 轨道数上限之外还有一道：下标必须落在数组里（调用方自己保证，这里只做定位）。
+
+# 按轨号找下标；找不到 -1。
+fn mkv_find_track(tracks: Ptr, ntr: I32, num: I64) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            return -1
+        when (*(mkv_track_at(tracks, i) as *MkvTrack)).number == num as U64:
+            return i
+        i = i + 1
+    return -1
+
+# 一级元素的 ID 集合：未知大小的 Cluster 靠它判「到这里为止」。
+fn mkv_is_level1(id: I32) -> Bool:
+    when id == MKV_ID_CLUSTER || id == MKV_ID_CUES || id == MKV_ID_TAGS:
+        return true
+    when id == MKV_ID_CHAPTERS || id == MKV_ID_ATTACHMENTS || id == MKV_ID_INFO:
+        return true
+    when id == MKV_ID_TRACKS || id == MKV_ID_SEEKHEAD || id == MKV_ID_SEGMENT:
+        return true
+    return false
+
+# 读 pos 处一个元素的头，把 ID / 大小写进 ctx 的 EID / ESZ，交回载荷起点。
+fn mkv_child(data: Ptr, n: I32, ctx: Ptr, pos: I32) -> I32:
+    let scr: Ptr = hub_ptr_add(ctx, MKV_C_SCR)
+    let payload: I32 = ebml_element(data, n, pos, scr, hub_ptr_add(scr, 8))
+    when payload < 0:
+        return -1
+    mkv_cset(ctx, MKV_C_EID, ptr_read_i32(scr))
+    mkv_cset64(ctx, MKV_C_ESZ, ptr_read_i64(hub_ptr_add(scr, 8)))
+    return payload
+
+# ----------------------------------------------------------------
+# 五、头：EBML 魔数 + DocType + Segment 边界
+# ----------------------------------------------------------------
+# DocType 只认 matroska / webm：同一条 EBML 语法的其它文档（如未来的某些元数据格式）
+# 不是视频容器，本层不冒充通用 EBML 解释器。
+fn mkv_head(data: Ptr, n: I32, ctx: Ptr) -> I32:
+    when data == null || n < 16:
+        return -1
+    when ebml_id(data, n, 0) != MKV_ID_EBML:
+        return -1
+    let scr: Ptr = hub_ptr_add(ctx, MKV_C_SCR)
+    let hsz: Ptr = hub_ptr_add(ctx, MKV_C_ESZ)
+    let hpay: I32 = ebml_element(data, n, 0, scr, hsz)
+    when hpay < 0:
+        return -1
+    let hend: I32 = ebml_next(hpay, ptr_read_i64(hsz), n)
+    when hend <= hpay:
+        return -1
+    let dsz: Ptr = hub_ptr_add(ctx, MKV_C_ESZ)
+    let dt: I32 = ebml_find(data, n, hpay, hend, MKV_ID_DOCTYPE, dsz, scr)
+    when dt < 0:
+        return -1
+    let dlen: I32 = ptr_read_i64(dsz) as I32
+    when dlen <= 0:
+        return -1
+    let ok: Bool = ebml_streq(data, dt, dlen, "matroska" as Ptr) || ebml_streq(data, dt, dlen, "webm" as Ptr)
+    when ok == false:
+        return -1
+    # Segment 紧跟在 EBML 头之后（中间只可能有 Void 一类可跳元素）
+    let pos: I32 = hend
+    loop:
+        when pos >= n:
+            return -1
+        let payload: I32 = ebml_element(data, n, pos, scr, hsz)
+        when payload < 0:
+            return -1
+        let id: I32 = ptr_read_i32(scr)
+        let sz: I64 = ptr_read_i64(hsz)
+        when id == MKV_ID_SEGMENT:
+            mkv_cset(ctx, MKV_C_SEGSTART, payload)
+            mkv_cset(ctx, MKV_C_SEGEND, ebml_next(payload, sz, n))
+            return 0
+        pos = ebml_next(payload, sz, n)
+    return -1
+
+# ----------------------------------------------------------------
+# 六、元数据：Info（TimestampScale）与 Tracks
+# ----------------------------------------------------------------
+fn mkv_info(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32) -> I32:
+    let scr: Ptr = hub_ptr_add(ctx, MKV_C_SCR)
+    let szc: Ptr = hub_ptr_add(ctx, MKV_C_ESZ)
+    let tso: I32 = ebml_find(data, n, start, end, MKV_ID_TIMESTAMP_SCALE, szc, scr)
+    when tso < 0:
+        return 0                     # 规范缺省 1,000,000 ns，已经写进 ctx
+    let sz: I32 = ptr_read_i64(szc) as I32
+    when sz <= 0 || sz > 8:
+        return -1
+    let v: I64 = ebml_uint(data, tso, sz)
+    when v <= 0 as I64 || v > 4294967295 as I64:
+        return -1
+    mkv_cset(ctx, MKV_C_SCALE, v as I32)
+    return 0
+
+# 先数 TrackEntry 再分配：轨道数组按**文件自述的条数**分配，不猜一个容量。
+fn mkv_tracks(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32) -> I32:
+    let cnt: I32 = 0
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            break
+        let payload: I32 = mkv_child(data, n, ctx, pos)
+        when payload < 0:
+            return -1
+        let id: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        when id == MKV_ID_TRACK_ENTRY:
+            cnt = cnt + 1
+        pos = ebml_next(payload, sz, end)
+    when cnt <= 0 || cnt > MKV_MAX_TRACKS:
+        return -1
+    let tracks: Ptr = hub_calloc(cnt as U64, MKV_TRACK_SIZE as U64)
+    when tracks == null:
+        return -1
+    mkv_csetp(ctx, MKV_C_TRACKS, tracks)
+    mkv_cset(ctx, MKV_C_NTRACK, cnt)
+    let i: I32 = 0
+    let p2: I32 = start
+    loop:
+        when p2 >= end:
+            break
+        let payload: I32 = mkv_child(data, n, ctx, p2)
+        when payload < 0:
+            return -1
+        let id: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        when id == MKV_ID_TRACK_ENTRY:
+            when i >= cnt:
+                return -1
+            let rc: I32 = mkv_track_entry(data, n, ctx, payload, ebml_next(payload, sz, end), mkv_track_at(tracks, i))
+            when rc != 0:
+                return -1
+            i = i + 1
+        p2 = ebml_next(payload, sz, end)
+    when i != cnt:
+        return -1
+    return 0
+
+fn mkv_track_entry(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    ptr_memset(tp, 0, MKV_TRACK_SIZE as U64)
+    (*(tp as *MkvTrack)).comp = -1
+    (*(tp as *MkvTrack)).strip_off = -1
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            break
+        let payload: I32 = mkv_child(data, n, ctx, pos)
+        when payload < 0:
+            return -1
+        let id: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        let pend: I32 = ebml_next(payload, sz, end)
+        when id == MKV_ID_TRACK_NUMBER:
+            when sz <= 0 || sz > 8:
+                return -1
+            let v: I64 = ebml_uint(data, payload, sz as I32)
+            when v <= 0 as I64:
+                return -1
+            (*(tp as *MkvTrack)).number = v as U64
+        when id == MKV_ID_TRACK_TYPE:
+            let tv: I32 = mkv_uint32(data, payload, sz)
+            when tv < 0:
+                return -1
+            (*(tp as *MkvTrack)).ttype = tv as U32
+        when id == MKV_ID_CODEC_ID:
+            when sz <= 0:
+                return -1
+            (*(tp as *MkvTrack)).codec_off = payload as U32
+            (*(tp as *MkvTrack)).codec_len = sz as U32
+        when id == MKV_ID_DEFAULT_DURATION:
+            let ns: I64 = ebml_uint(data, payload, sz as I32)
+            when ns < 0 as I64 || ns / 1000 as I64 > 4294967295 as I64:
+                return -1
+            (*(tp as *MkvTrack)).defdur_us = (ns / 1000 as I64) as U32
+        when id == MKV_ID_VIDEO:
+            let rv: I32 = mkv_video_info(data, n, ctx, payload, pend, tp)
+            when rv != 0:
+                return -1
+        when id == MKV_ID_AUDIO:
+            let ra: I32 = mkv_audio_info(data, n, ctx, payload, pend, tp)
+            when ra != 0:
+                return -1
+        when id == MKV_ID_CONTENT_ENCODINGS:
+            let rc: I32 = mkv_encodings(data, n, ctx, payload, pend, tp)
+            when rc != 0:
+                return -1
+        pos = pend
+    when (*(tp as *MkvTrack)).number == 0 as U64:
+        return -1
+    when (*(tp as *MkvTrack)).ttype > 255 as U32:
+        return -1
+    when (*(tp as *MkvTrack)).codec_len == 0:
+        return -1
+    return 0
+
+# 元素大小进 I32 之前先卡在 8 字节内：U32 字段最多 4 字节，越界的「大小」不是字段值是坏文件。
+fn mkv_uint32(data: Ptr, payload: I32, sz: I64) -> I32:
+    when sz <= 0 as I64 || sz > 4 as I64:
+        return -1
+    return ebml_uint(data, payload, sz as I32) as I32
+
+fn mkv_video_info(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    let scr: Ptr = hub_ptr_add(ctx, MKV_C_SCR)
+    let szc: Ptr = hub_ptr_add(ctx, MKV_C_ESZ)
+    let w: I32 = ebml_find(data, n, start, end, MKV_ID_PIXEL_WIDTH, szc, scr)
+    when w >= 0:
+        let v: I32 = mkv_uint32(data, w, ptr_read_i64(szc))
+        when v < 0:
+            return -1
+        (*(tp as *MkvTrack)).vw = v as U32
+    let h: I32 = ebml_find(data, n, start, end, MKV_ID_PIXEL_HEIGHT, szc, scr)
+    when h >= 0:
+        let v: I32 = mkv_uint32(data, h, ptr_read_i64(szc))
+        when v < 0:
+            return -1
+        (*(tp as *MkvTrack)).vh = v as U32
+    return 0
+
+fn mkv_audio_info(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    let scr: Ptr = hub_ptr_add(ctx, MKV_C_SCR)
+    let szc: Ptr = hub_ptr_add(ctx, MKV_C_ESZ)
+    let r: I32 = ebml_find(data, n, start, end, MKV_ID_SAMPLING_FREQUENCY, szc, scr)
+    when r >= 0:
+        let sz: I32 = ptr_read_i64(szc) as I32
+        let fr: F64 = ebml_float(data, r, sz)
+        when fr <= 0.0 as F64 || fr > 1000000000.0 as F64:
+            return -1
+        (*(tp as *MkvTrack)).arate = (fr + 0.5 as F64) as U32
+    let c: I32 = ebml_find(data, n, start, end, MKV_ID_CHANNELS, szc, scr)
+    when c >= 0:
+        let v: I32 = mkv_uint32(data, c, ptr_read_i64(szc))
+        when v < 0:
+            return -1
+        (*(tp as *MkvTrack)).ach = v as U32
+    let b: I32 = ebml_find(data, n, start, end, MKV_ID_BIT_DEPTH, szc, scr)
+    when b >= 0:
+        let v: I32 = mkv_uint32(data, b, ptr_read_i64(szc))
+        when v < 0:
+            return -1
+        (*(tp as *MkvTrack)).adepth = v as U32
+    return 0
+
+# ContentEncodings：v1 只收**一条** ContentEncoding、只收 scope=1（帧内容）、
+# 只收 type=0（压缩）。理由在头注；这里每一条拒都对应一个具体形状。
+fn mkv_encodings(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tp: Ptr) -> I32:
+    let cnt: I32 = 0
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            break
+        let payload: I32 = mkv_child(data, n, ctx, pos)
+        when payload < 0:
+            return -1
+        let id: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        when id == MKV_ID_CONTENT_ENCODING:
+            cnt = cnt + 1
+        pos = ebml_next(payload, sz, end)
+    when cnt == 0:
+        return 0
+    when cnt > 1:
+        return -1                     # 链式编码：顺序语义没有夹具能验
+    let scr: Ptr = hub_ptr_add(ctx, MKV_C_SCR)
+    let szc: Ptr = hub_ptr_add(ctx, MKV_C_ESZ)
+    let enc: I32 = ebml_find(data, n, start, end, MKV_ID_CONTENT_ENCODING, szc, scr)
+    when enc < 0:
+        return -1
+    let eend: I32 = ebml_next(enc, ptr_read_i64(szc), end)
+    let scope: I32 = 1                # 规范缺省
+    let typ: I32 = 0
+    let algo: I32 = 0
+    let soff: I32 = -1
+    let slen: I32 = 0
+    let p: I32 = enc
+    loop:
+        when p >= eend:
+            break
+        let payload2: I32 = mkv_child(data, n, ctx, p)
+        when payload2 < 0:
+            return -1
+        let id2: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz2: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        when id2 == MKV_ID_CONTENT_ENCODING_SCOPE:
+            scope = mkv_uint32(data, payload2, sz2)
+        when id2 == MKV_ID_CONTENT_ENCODING_TYPE:
+            typ = mkv_uint32(data, payload2, sz2)
+        when id2 == MKV_ID_CONTENT_COMPRESSION:
+            let cend: I32 = ebml_next(payload2, sz2, eend)
+            let ap: I32 = ebml_find(data, n, payload2, cend, MKV_ID_CONTENT_COMP_ALGO, szc, scr)
+            when ap < 0:
+                return -1
+            algo = mkv_uint32(data, ap, ptr_read_i64(szc))
+            let sp: I32 = ebml_find(data, n, payload2, cend, MKV_ID_CONTENT_COMP_SETTINGS, szc, scr)
+            when sp >= 0:
+                soff = sp
+                slen = ptr_read_i64(szc) as I32
+        p = ebml_next(payload2, sz2, eend)
+    when typ != 0:
+        return -1                     # 加密：本层没有密钥，也没有解密模块
+    when scope != 1:
+        return -1                     # scope=2 私有数据 / 3 下一层：没有消费者
+    when algo == 2:
+        return -1                     # lzo1x：hub 压缩库没有它
+    when algo != 0 && algo != 1 && algo != 3:
+        return -1
+    (*(tp as *MkvTrack)).comp = algo
+    (*(tp as *MkvTrack)).strip_off = soff
+    (*(tp as *MkvTrack)).strip_len = slen as U32
+    return 0
+
+# ----------------------------------------------------------------
+# 七、压缩：全部委托给 hub 库的压缩模块（本文件只有「选哪一支」和容量增长）
+# ----------------------------------------------------------------
+# 输出长度事先不知道（Matroska 不声明解压后大小），所以从 hint 起倍增，
+# 只在载荷层明确说「装不下」时增长；结构错/校验错一律当场放弃，不靠重试掩盖。
+fn mkv_inflate(algo: I32, src: Ptr, n: I32, hint: I32, lenout: Ptr) -> Ptr:
+    when n <= 0:
+        return null
+    let cap: I32 = hint
+    when cap < 1024:
+        cap = 1024
+    loop:
+        when cap > 67108864:
+            return null
+        let out: Ptr = hub_calloc(cap as U64, 1)
+        when out == null:
+            return null
+        let rc: I32 = 0
+        when algo == 0:
+            rc = hub_zlib_inflate(src, n, out, cap)
+        else:
+            rc = hub_bzip2_decode(src, n, out, cap)
+        when rc >= 0:
+            ptr_write_i32(lenout, rc)
+            return out
+        hub_free(out)
+        when algo == 0 && rc != INFLATE_ERR_CAP:
+            return null
+        when algo == 1 && rc != BZ2_ERR_CAP:
+            return null
+        cap = cap * 2
+    return null
+
+# 一帧的载荷：无压缩时**不拷贝**（直接指进输入）；压缩时交回堆缓冲并置 POWN。
+# PLEN 恒写「这一帧真实的字节数」，调用方只认它，不认块头自述的长度。
+fn mkv_payload(data: Ptr, tp: Ptr, off: I32, len: I32, ctx: Ptr) -> Ptr:
+    let t: MkvTrack = *(tp as *MkvTrack)
+    mkv_cset(ctx, MKV_C_POWN, 0)
+    mkv_cset(ctx, MKV_C_PLEN, len)
+    when t.comp < 0:
+        return hub_ptr_add(data, off)
+    when t.comp == 3:
+        let total: I32 = (t.strip_len as I32) + len
+        let out: Ptr = hub_calloc((total + 1) as U64, 1)
+        when out == null:
+            return null
+        when t.strip_len > 0:
+            hub_memcpy(out, hub_ptr_add(data, t.strip_off), t.strip_len as U64)
+        hub_memcpy(hub_ptr_add(out, t.strip_len as I32), hub_ptr_add(data, off), len as U64)
+        mkv_cset(ctx, MKV_C_POWN, 1)
+        mkv_cset(ctx, MKV_C_PLEN, total)
+        return out
+    let hint: I32 = len * 4
+    let out: Ptr = mkv_inflate(t.comp, hub_ptr_add(data, off), len, hint, hub_ptr_add(ctx, MKV_C_PLEN))
+    when out != null:
+        mkv_cset(ctx, MKV_C_POWN, 1)
+    return out
+
+# ----------------------------------------------------------------
+# 八、时间轴换算：tick × 纳秒 → 微秒（全仓只此一处）
+# ----------------------------------------------------------------
+# 四舍五入到最近微秒（+500 后整除）。全程 I64：TimestampScale 是 U32 纳秒，
+# tick 也可以是 U32 级，积可达 2^62，I32 在这里必然绕回。
+# 负数（块相对时刻为负且大于 cluster 时刻）没有诚实的读数，回 -1。
+fn mkv_us(ticks: I64, scale: I32) -> I64:
+    when ticks < 0 as I64 || scale <= 0:
+        return -1 as I64
+    let prod: I64 = ticks * (scale as I64)
+    return (prod + 500 as I64) / 1000 as I64
+
+# ----------------------------------------------------------------
+# 九、块：轨道号 vint + int16 相对时刻 + 标志 + 可选 lacing
+# ----------------------------------------------------------------
+# lacing 的尺寸头解析；sizes 是 256 × I32 的堆数组（一 lace 最多 256 帧）。
+# 回「lace 数据起点」，-1 = 结构非法。最后一条尺寸 = 剩余字节（Xiph/EBML 的尺寸头
+# 只写前 n-1 条）。
+fn mkv_lace_sizes(data: Ptr, end: I32, pos: I32, lc: I32, lacing: I32, sizes: Ptr) -> I32:
+    let p: I32 = pos
+    let i: I32 = 0
+    when lacing == 1:
+        loop:
+            when i >= lc - 1:
+                break
+            let s: I32 = 0
+            loop:
+                when p >= end:
+                    return -1
+                let b: I32 = mkv_u8(data, p)
+                p = p + 1
+                s = s + b
+                when b != 255:
+                    break
+            ptr_write_i32(hub_ptr_add(sizes, i * 4), s)
+            i = i + 1
+    when lacing == 2:
+        let total: I32 = end - p
+        when total <= 0 || total % lc != 0:
+            return -1
+        let each: I32 = total / lc
+        loop:
+            when i >= lc:
+                break
+            ptr_write_i32(hub_ptr_add(sizes, i * 4), each)
+            i = i + 1
+    when lacing == 3:
+        let cell: Ptr = hub_calloc(1, 8 as U64)
+        when cell == null:
+            return -1
+        let sl: I32 = ebml_size(data, end, p, cell)
+        when sl <= 0:
+            hub_free(cell)
+            return -1
+        let prev: I64 = ptr_read_i64(cell)
+        when prev < 0 as I64:
+            hub_free(cell)
+            return -1
+        ptr_write_i32(hub_ptr_add(sizes, 0), prev as I32)
+        p = p + sl
+        i = 1
+        loop:
+            when i >= lc - 1:
+                break
+            let sl2: I32 = ebml_size(data, end, p, cell)
+            when sl2 <= 0:
+                hub_free(cell)
+                return -1
+            let raw: I64 = ptr_read_i64(cell)
+            let bias: I64 = mkv_pow2(7 * sl2 - 1) - 1 as I64
+            let diff: I64 = raw - bias
+            prev = prev + diff
+            when prev < 0 as I64 || prev > 2147483647 as I64:
+                hub_free(cell)
+                return -1
+            ptr_write_i32(hub_ptr_add(sizes, i * 4), prev as I32)
+            p = p + sl2
+            i = i + 1
+        hub_free(cell)
+    # 最后一格：数据区剩余 − 前面各格之和
+    let used: I64 = 0 as I64
+    i = 0
+    loop:
+        when i >= lc - 1:
+            break
+        used = used + (ptr_read_i32(hub_ptr_add(sizes, i * 4)) as I64)
+        i = i + 1
+    let rest: I64 = ((end - p) as I64) - used
+    when rest < 0 as I64 || rest > 2147483647 as I64:
+        return -1
+    ptr_write_i32(hub_ptr_add(sizes, (lc - 1) * 4), rest as I32)
+    return p
+
+fn mkv_pow2(k: I32) -> I64:
+    let v: I64 = 1 as I64
+    let i: I32 = 0
+    loop:
+        when i >= k:
+            break
+        v = v * 2 as I64
+        i = i + 1
+    return v
+
+# 一条 Block/SimpleBlock。bdur 是 BlockGroup 的 BlockDuration（tick，0 = 没有）。
+fn mkv_handle_block(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, ntr: I32, off: I32, len: I32, bdur: I32, fill: Bool) -> I32:
+    when off < 0 || len < 4 || off + len > n:
+        return -1
+    let bend: I32 = off + len
+    let szc: Ptr = hub_ptr_add(ctx, MKV_C_ESZ)
+    let tl: I32 = ebml_size(data, bend, off, szc)
+    when tl <= 0 || tl + 3 > len:
+        return -1
+    let tn: I64 = ptr_read_i64(szc)
+    let ti: I32 = mkv_find_track(tracks, ntr, tn)
+    when ti < 0:
+        return -1
+    let sel: I32 = mkv_cget(ctx, MKV_C_SEL)
+    when sel >= 0 && sel != ti:
+        return 0                      # 不是本入口选中的轨：原样跳过
+    let tp: Ptr = mkv_track_at(tracks, ti)
+    let rel: I32 = mkv_i16be(data, off + tl)
+    let flags: I32 = mkv_u8(data, off + tl + 2)
+    let lacing: I32 = (flags >> 1) & 3
+    let pos: I32 = off + tl + 3
+    let t: MkvTrack = *(tp as *MkvTrack)
+    when t.ttype == MKV_TYPE_SUBTITLE as U32 && lacing != 0:
+        return -1                     # 字幕的 lacing 没有时刻语义
+    let lc: I32 = 1
+    let sizes: Ptr = null
+    when lacing != 0:
+        when pos >= bend:
+            return -1
+        lc = mkv_u8(data, pos) + 1
+        pos = pos + 1
+        when lc < 2 || lc > 256:
+            return -1
+        sizes = hub_calloc(256 as U64, 4 as U64)
+        when sizes == null:
+            return -1
+        let dp: I32 = mkv_lace_sizes(data, bend, pos, lc, lacing, sizes)
+        when dp < 0:
+            hub_free(sizes)
+            return -1
+        pos = dp
+    let ticks: I64 = (mkv_cget(ctx, MKV_C_CLUSTER) as I64) + (rel as I64)
+    let ts_us: I64 = mkv_us(ticks, mkv_cget(ctx, MKV_C_SCALE))
+    when ts_us < 0 as I64:
+        when sizes != null:
+            hub_free(sizes)
+        return -1
+    let dur_us: I64 = 0 as I64
+    when bdur > 0:
+        dur_us = mkv_us(bdur as I64, mkv_cget(ctx, MKV_C_SCALE))
+        when dur_us < 0 as I64:
+            when sizes != null:
+                hub_free(sizes)
+            return -1
+    when t.ttype == MKV_TYPE_SUBTITLE as U32 && dur_us <= 0 as I64:
+        when sizes != null:
+            hub_free(sizes)
+        return -1                     # 时长说不出来的字幕 cue 不成一条 [start,end)
+    let cum: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= lc:
+            break
+        let flen: I32 = bend - pos - cum
+        when lacing != 0:
+            flen = ptr_read_i32(hub_ptr_add(sizes, i * 4))
+        when flen < 0 || cum + flen > bend - pos:
+            when sizes != null:
+                hub_free(sizes)
+            return -1
+        let fts: I64 = ts_us + (i as I64) * (t.defdur_us as I64)
+        when i > 0 && t.defdur_us == 0 && t.ttype == MKV_TYPE_VIDEO as U32:
+            when sizes != null:
+                hub_free(sizes)
+            return -1                 # 无 DefaultDuration 时第 2 帧起没有时刻
+        let rc: I32 = mkv_handle_frame(data, n, ctx, tp, pos + cum, flen, fts, dur_us, fill)
+        when rc != 0:
+            when sizes != null:
+                hub_free(sizes)
+            return -1
+        cum = cum + flen
+        i = i + 1
+    when sizes != null:
+        hub_free(sizes)
+    return 0
+
+# 一帧的分派：先按轨道的 ContentEncoding 取真实载荷，再按轨道类型落到三个吃入口。
+fn mkv_handle_frame(data: Ptr, n: I32, ctx: Ptr, tp: Ptr, off: I32, len: I32, ts_us: I64, dur_us: I64, fill: Bool) -> I32:
+    when len < 0 || off < 0 || off + len > n:
+        return -1
+    let t: MkvTrack = *(tp as *MkvTrack)
+    # 第一趟的视频帧只需数数（第一帧例外：要解一张取证画布与通道）；
+    # 音轨/字幕第一趟要真实载荷来量样本数与文本长度。
+    when t.ttype == MKV_TYPE_VIDEO as U32 && fill == false && t.nframe > 0:
+        (*(tp as *MkvTrack)).nframe = t.nframe + 1 as U32
+        return 0
+    let src: Ptr = mkv_payload(data, tp, off, len, ctx)
+    when src == null:
+        return -1
+    let plen: I32 = mkv_cget(ctx, MKV_C_PLEN)
+    let own: I32 = mkv_cget(ctx, MKV_C_POWN)
+    let rc: I32 = 0
+    when t.ttype == MKV_TYPE_VIDEO as U32:
+        rc = mkv_take_video(ctx, tp, src, plen, ts_us, fill)
+    when t.ttype == MKV_TYPE_AUDIO as U32:
+        rc = mkv_take_audio(ctx, tp, src, plen, ts_us, fill)
+    when t.ttype == MKV_TYPE_SUBTITLE as U32:
+        rc = mkv_take_sub(ctx, tp, src, plen, ts_us, dur_us, fill)
+    when own == 1:
+        hub_free(src)
+    return rc
+
+# 视频：第一趟首帧解一张，记下画布/通道/格式并核对轨道声明；第二趟逐帧落进像素面。
+fn mkv_take_video(ctx: Ptr, tp: Ptr, src: Ptr, len: I32, ts_us: I64, fill: Bool) -> I32:
+    let t: MkvTrack = *(tp as *MkvTrack)
+    when fill == false:
+        when t.nframe == 0:
+            let ip: Ptr = jpeg_decode(src, len)
+            when ip == null:
+                return -1
+            let im: HubImage = *(ip as *HubImage)
+            let w: I32 = im.width as I32
+            let h: I32 = im.height as I32
+            let ch: I32 = im.channels as I32
+            let depth: I32 = im.depth as I32
+            hub_image_free(im)
+            hub_free(ip)
+            when w <= 0 || h <= 0:
+                return -1
+            when w != (t.vw as I32) || h != (t.vh as I32):
+                return -1             # 轨道声明与真实帧不符：不裁不补
+            when depth != 8 || (ch != 1 && ch != 3):
+                return -1
+            mkv_cset(ctx, MKV_C_FW, w)
+            mkv_cset(ctx, MKV_C_FH, h)
+            mkv_cset(ctx, MKV_C_CH, ch)
+            when ch == 1:
+                mkv_cset(ctx, MKV_C_FMT, HUB_IMG_FMT_GRAY as I32)
+            else:
+                mkv_cset(ctx, MKV_C_FMT, HUB_IMG_FMT_RGB as I32)
+        (*(tp as *MkvTrack)).nframe = t.nframe + 1 as U32
+        return 0
+    let idx: I32 = mkv_cget(ctx, MKV_C_VI)
+    let vp: Ptr = mkv_cgetp(ctx, MKV_C_VP)
+    when vp == null:
+        return -1
+    let v: HubVideo = *(vp as *HubVideo)
+    when idx >= (v.frame_count as I32):
+        return -1
+    let ip: Ptr = jpeg_decode(src, len)
+    when ip == null:
+        return -1
+    let im: HubImage = *(ip as *HubImage)
+    let okw: Bool = im.width == v.width && im.height == v.height && im.channels == v.channels
+    let okd: Bool = im.depth == v.depth && im.row_stride == v.row_stride
+    when okw == false || okd == false:
+        hub_image_free(im)
+        hub_free(ip)
+        return -1
+    let dst: Ptr = hub_video_frame_ptr(v, idx as U32)
+    when dst == null:
+        hub_image_free(im)
+        hub_free(ip)
+        return -1
+    let y: I32 = 0
+    loop:
+        when y >= (v.height as I32):
+            break
+        hub_memcpy(hub_ptr_add(dst, y * (v.row_stride as I32)),
+                   hub_ptr_add(im.pixels.data, y * (im.row_stride as I32)),
+                   v.row_stride as U64)
+        y = y + 1
+    hub_image_free(im)
+    hub_free(ip)
+    let tsa: Ptr = mkv_cgetp(ctx, MKV_C_TSA)
+    when tsa == null:
+        return -1
+    ptr_write_i64(hub_ptr_add(tsa, idx * 8), ts_us)
+    mkv_cset(ctx, MKV_C_VI, idx + 1)
+    return 0
+
+# 音频：第一趟只数每声道帧数；第二趟按容器位深换算成 f32 写进样本区。
+fn mkv_take_audio(ctx: Ptr, tp: Ptr, src: Ptr, len: I32, ts_us: I64, fill: Bool) -> I32:
+    let t: MkvTrack = *(tp as *MkvTrack)
+    let ch: I32 = t.ach as I32
+    let bps: I32 = (t.adepth as I32) / 8
+    when ch <= 0 || bps <= 0:
+        return -1
+    let fb: I32 = ch * bps
+    when fb <= 0 || len % fb != 0:
+        return -1
+    when fill == false:
+        (*(tp as *MkvTrack)).nsample = t.nsample + (len / fb) as U32
+        return 0
+    let ap: Ptr = mkv_cgetp(ctx, MKV_C_AP)
+    when ap == null:
+        return -1
+    when mkv_cget(ctx, MKV_C_AFIRST) == 0:
+        mkv_cset64(ctx, MKV_C_ASTART, ts_us)
+        mkv_cset(ctx, MKV_C_AFIRST, 1)
+    let a: HubAudio = *(ap as *HubAudio)
+    let ai: I32 = mkv_cget(ctx, MKV_C_AI)
+    let wrote: I32 = mkv_audio_into(tp, src, len, a.samples.data, ai)
+    when wrote < 0:
+        return -1
+    mkv_cset(ctx, MKV_C_AI, ai + wrote)
+    return 0
+
+# PCM 样本 → f32：整数档走 hub_audio 的**唯一一把尺子**（d8/d16/d24/d32），
+# 浮点档 32 位原样、64 位收窄。Matroska 的 PCM 是小端交错。
+fn mkv_audio_into(tp: Ptr, src: Ptr, bytes: I32, dst: Ptr, doff: I32) -> I32:
+    let t: MkvTrack = *(tp as *MkvTrack)
+    let ch: I32 = t.ach as I32
+    let bits: I32 = t.adepth as I32
+    let bps: I32 = bits / 8
+    when ch <= 0 || bps <= 0 || bytes % (ch * bps) != 0:
+        return -1
+    let isfloat: Bool = mkv_codec_is(t, HUB_MKV_AUDIO_FLOAT)
+    let ns: I32 = bytes / bps
+    let i: I32 = 0
+    loop:
+        when i >= ns:
+            break
+        let p: Ptr = hub_ptr_add(src, i * bps)
+        let o: Ptr = hub_ptr_add(dst, doff + i * 4)
+        let fv: F32 = 0.0 as F32
+        when isfloat:
+            when bits == 32:
+                fv = *(p as *F32)
+        else:
+            when bits == 16:
+                fv = hub_audio_d16(mkv_i16le(p))
+            when bits == 24:
+                fv = hub_audio_d24(mkv_i24le(p))
+            when bits == 32:
+                fv = hub_audio_d32(mkv_i32le(p) as I64)
+        *(o as *F32) = fv
+        i = i + 1
+    return ns * 4
+
+# 字幕：第一趟量净文本长度（VTT 要过清洗器，所以真跑一遍文法）；
+# 第二趟清洗后 append。
+fn mkv_take_sub(ctx: Ptr, tp: Ptr, src: Ptr, len: I32, ts_us: I64, dur_us: I64, fill: Bool) -> I32:
+    let t: MkvTrack = *(tp as *MkvTrack)
+    when fill == false:
+        let cl: I32 = mkv_sub_measure(t, src, len)
+        when cl < 0:
+            return -1
+        (*(tp as *MkvTrack)).nframe = t.nframe + 1 as U32
+        (*(tp as *MkvTrack)).nbytes = t.nbytes + (cl as U32) + 1 as U32
+        return 0
+    let subp: Ptr = mkv_cgetp(ctx, MKV_C_SUBP)
+    when subp == null:
+        return -1
+    let end: I64 = ts_us + dur_us
+    when end <= ts_us:
+        return -1
+    return mkv_sub_append(subp, t, src, len, ts_us, end)
+
+fn mkv_sub_measure(t: MkvTrack, src: Ptr, len: I32) -> I32:
+    when mkv_codec_is(t, HUB_MKV_SUB_UTF8):
+        when tt_plain(src, len, false) != TT_OK:
+            return -1
+        return len
+    let wcell: Ptr = hub_calloc(1, 4 as U64)
+    when wcell == null:
+        return -1
+    ptr_write_i32(wcell, -1)
+    let rc: I32 = tt_vtt_clean(src, len, null, wcell)
+    let w: I32 = ptr_read_i32(wcell)
+    hub_free(wcell)
+    when rc != 0:
+        return -1
+    return w
+
+fn mkv_sub_append(subp: Ptr, t: MkvTrack, src: Ptr, len: I32, start: I64, end: I64) -> I32:
+    when mkv_codec_is(t, HUB_MKV_SUB_UTF8):
+        when tt_plain(src, len, false) != TT_OK:
+            return -1
+        let rc: I32 = hub_subtitle_append(subp, start as U64, end as U64, src, len)
+        when rc < 0:
+            return -1
+        return 0
+    let out: Ptr = hub_calloc((len + 1) as U64, 1)
+    when out == null:
+        return -1
+    let wcell: Ptr = hub_calloc(1, 4 as U64)
+    when wcell == null:
+        hub_free(out)
+        return -1
+    ptr_write_i32(wcell, 0)
+    let rc2: I32 = tt_vtt_clean(src, len, out, wcell)
+    let w: I32 = ptr_read_i32(wcell)
+    hub_free(wcell)
+    when rc2 != 0:
+        hub_free(out)
+        return -1
+    let rc3: I32 = hub_subtitle_append(subp, start as U64, end as U64, out, w)
+    hub_free(out)
+    when rc3 < 0:
+        return -1
+    return 0
+
+# ----------------------------------------------------------------
+# 十、Cluster 遍历
+# ----------------------------------------------------------------
+# 回「下一个一级元素的起点」（已知大小时 = 载荷+大小；未知大小时 = 撞到的那个一级 ID）。
+fn mkv_cluster(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, ntr: I32, start: I32, size: I64, fill: Bool) -> I32:
+    let unknown: Bool = size < 0 as I64
+    let end: I32 = n
+    when unknown == false:
+        let e: I64 = (start as I64) + size
+        when e > (n as I64) || e < (start as I64):
+            return -1
+        end = e as I32
+    mkv_cset(ctx, MKV_C_CLUSTER, 0)
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return end
+        let id: I32 = ebml_id(data, n, pos)
+        when id < 0:
+            return -1
+        when unknown && mkv_is_level1(id):
+            return pos
+        let payload: I32 = mkv_child(data, n, ctx, pos)
+        when payload < 0:
+            return -1
+        let id2: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        let pend: I32 = ebml_next(payload, sz, end)
+        when id2 == MKV_ID_CLUSTER_TIMESTAMP:
+            let v: I64 = ebml_uint(data, payload, sz as I32)
+            when v < 0 as I64 || v > 2147483647 as I64:
+                return -1
+            mkv_cset(ctx, MKV_C_CLUSTER, v as I32)
+        when id2 == MKV_ID_SIMPLE_BLOCK:
+            let rc: I32 = mkv_handle_block(data, n, ctx, tracks, ntr, payload, pend - payload, 0, fill)
+            when rc != 0:
+                return -1
+        when id2 == MKV_ID_BLOCK_GROUP:
+            let rc2: I32 = mkv_block_group(data, n, ctx, tracks, ntr, payload, pend, fill)
+            when rc2 != 0:
+                return -1
+        pos = pend
+    return end
+
+fn mkv_block_group(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, ntr: I32, start: I32, end: I32, fill: Bool) -> I32:
+    let boff: I32 = -1
+    let blen: I32 = 0
+    let bdur: I32 = 0
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            break
+        let payload: I32 = mkv_child(data, n, ctx, pos)
+        when payload < 0:
+            return -1
+        let id: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        when id == MKV_ID_BLOCK:
+            boff = payload
+            blen = sz as I32
+        when id == MKV_ID_BLOCK_DURATION:
+            let v: I64 = ebml_uint(data, payload, sz as I32)
+            when v < 0 as I64 || v > 2147483647 as I64:
+                return -1
+            bdur = v as I32
+        pos = ebml_next(payload, sz, end)
+    when boff < 0:
+        return -1
+    return mkv_handle_block(data, n, ctx, tracks, ntr, boff, blen, bdur, fill)
+
+# 整份文件走一遍：只处理 Cluster，轨道信息在 mkv_meta 时已就位。
+fn mkv_walk(data: Ptr, n: I32, ctx: Ptr, fill: Bool) -> I32:
+    mkv_cset(ctx, MKV_C_VI, 0)
+    mkv_cset(ctx, MKV_C_AI, 0)
+    mkv_cset(ctx, MKV_C_AFIRST, 0)
+    let tracks: Ptr = mkv_cgetp(ctx, MKV_C_TRACKS)
+    let ntr: I32 = mkv_cget(ctx, MKV_C_NTRACK)
+    when tracks == null || ntr <= 0:
+        return -1
+    let pos: I32 = mkv_cget(ctx, MKV_C_SEGSTART)
+    let end: I32 = mkv_cget(ctx, MKV_C_SEGEND)
+    loop:
+        when pos >= end:
+            return 0
+        let id: I32 = ebml_id(data, n, pos)
+        when id < 0:
+            return -1
+        when id == MKV_ID_CLUSTER:
+            let payload: I32 = mkv_child(data, n, ctx, pos)
+            when payload < 0:
+                return -1
+            let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+            let stop: I32 = mkv_cluster(data, n, ctx, tracks, ntr, payload, sz, fill)
+            when stop < 0:
+                return -1
+            pos = stop
+        else:
+            let payload2: I32 = mkv_child(data, n, ctx, pos)
+            when payload2 < 0:
+                return -1
+            let sz2: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+            pos = ebml_next(payload2, sz2, end)
+    return 0
+
+# ----------------------------------------------------------------
+# 十一、元数据总入口
+# ----------------------------------------------------------------
+fn mkv_meta(data: Ptr, n: I32, ctx: Ptr) -> I32:
+    let rc: I32 = mkv_head(data, n, ctx)
+    when rc != 0:
+        return rc
+    let pos: I32 = mkv_cget(ctx, MKV_C_SEGSTART)
+    let end: I32 = mkv_cget(ctx, MKV_C_SEGEND)
+    let seen: I32 = 0
+    loop:
+        when pos >= end:
+            break
+        let payload: I32 = mkv_child(data, n, ctx, pos)
+        when payload < 0:
+            return -1
+        let id: I32 = mkv_cget(ctx, MKV_C_EID)
+        let sz: I64 = mkv_cget64(ctx, MKV_C_ESZ)
+        when id == MKV_ID_INFO:
+            let rc2: I32 = mkv_info(data, n, ctx, payload, ebml_next(payload, sz, end))
+            when rc2 != 0:
+                return -1
+        when id == MKV_ID_TRACKS:
+            when seen != 0:
+                return -1
+            seen = 1
+            let rc3: I32 = mkv_tracks(data, n, ctx, payload, ebml_next(payload, sz, end))
+            when rc3 != 0:
+                return -1
+        when id == MKV_ID_CLUSTER:
+            when sz < 0 as I64:
+                break                 # 未知大小的 Cluster：元数据不再往后找
+        pos = ebml_next(payload, sz, end)
+    when seen == 0:
+        return -1
+    return 0
+
+# ----------------------------------------------------------------
+# 十二、编码标识：字符串比较只留一处
+# ----------------------------------------------------------------
+# 各 codec 的标识都是定长小写/大写 ASCII，比较走 ebml_streq（长度先比，再逐字节）。
+const HUB_MKV_VIDEO_MJPEG: I32 = 0
+const HUB_MKV_AUDIO_INT: I32 = 1
+const HUB_MKV_AUDIO_FLOAT: I32 = 2
+const HUB_MKV_SUB_UTF8: I32 = 3
+const HUB_MKV_SUB_WEBVTT: I32 = 4
+
+fn mkv_codec_is(t: MkvTrack, kind: I32) -> Bool:
+    let off: I32 = t.codec_off as I32
+    let len: I32 = t.codec_len as I32
+    when kind == HUB_MKV_VIDEO_MJPEG:
+        return mkv_streq_at(off, len, "V_MJPEG" as Ptr)
+    when kind == HUB_MKV_AUDIO_INT:
+        return mkv_streq_at(off, len, "A_PCM/INT/LIT" as Ptr)
+    when kind == HUB_MKV_AUDIO_FLOAT:
+        return mkv_streq_at(off, len, "A_PCM/FLOAT/IEEE" as Ptr)
+    when kind == HUB_MKV_SUB_UTF8:
+        return mkv_streq_at(off, len, "S_TEXT/UTF8" as Ptr)
+    when kind == HUB_MKV_SUB_WEBVTT:
+        return mkv_streq_at(off, len, "S_TEXT/WEBVTT" as Ptr)
+    return false
+
+# ★codec 标识的比较需要输入缓冲，而 MkvTrack 只存偏移/长度（记录不持有缓冲）。
+#   缓冲由全局 MKV_DATA 穿过这一层：它只在一次解析期间被 mkv_meta 设一次，
+#   解析结束清空 —— 于是「轨道记录指向哪份输入」只有一个答案。
+let MKV_DATA: Ptr = null
+
+fn mkv_streq_at(off: I32, len: I32, lit: Ptr) -> Bool:
+    return ebml_streq(MKV_DATA, off, len, lit)
+
+# 视频/音频/字幕三族的「能解吗」判据（严格性归这里，轨道分派只问它）。
+fn mkv_is_pcm(t: MkvTrack) -> Bool:
+    when t.arate == 0 as U32 || t.ach == 0 as U32:
+        return false
+    when t.arate > 1000000 as U32 || t.ach > HUB_AUDIO_MAX_CH as U32:
+        return false
+    let d: I32 = t.adepth as I32
+    # 只收夹具钉住的位深：没有读数的分支不留在接受集里（8-bit 的符号约定
+    # 各家容器不同、64-bit 浮点没有夹具，两者都明拒并记名在头注）。
+    when mkv_codec_is(t, HUB_MKV_AUDIO_INT):
+        return d == 16 || d == 24 || d == 32
+    when mkv_codec_is(t, HUB_MKV_AUDIO_FLOAT):
+        return d == 32
+    return false
+
+fn mkv_is_text_sub(t: MkvTrack) -> Bool:
+    return mkv_codec_is(t, HUB_MKV_SUB_UTF8) || mkv_codec_is(t, HUB_MKV_SUB_WEBVTT)
+
+# ----------------------------------------------------------------
+# 十三、入口：整份材料化 / 单轨提取
+# ----------------------------------------------------------------
+# 清理：所有中间产物都挂在 ctx 上，成功时 VP 已被取走（置空），失败时一并归还。
+fn mkv_release(ctx: Ptr):
+    when ctx == null:
+        return
+    let vp: Ptr = mkv_cgetp(ctx, MKV_C_VP)
+    when vp != null:
+        hub_video_free(*(vp as *HubVideo))
+        hub_free(vp)
+    let subp: Ptr = mkv_cgetp(ctx, MKV_C_SUBP)
+    when subp != null:
+        hub_subtitle_free(subp)
+    let ap: Ptr = mkv_cgetp(ctx, MKV_C_AP)
+    when ap != null:
+        let asl: HubSlice = (*(ap as *HubAudio)).samples
+        slice_free(asl)
+        hub_free(ap)
+    let tsa: Ptr = mkv_cgetp(ctx, MKV_C_TSA)
+    when tsa != null:
+        hub_free(tsa)
+    let tracks: Ptr = mkv_cgetp(ctx, MKV_C_TRACKS)
+    when tracks != null:
+        hub_free(tracks)
+    hub_free(ctx)
+    return
+
+# 严格性：decode 只收「全部轨都能如实落进 HubVideo」的材料。
+fn mkv_check_decode(ctx: Ptr, tracks: Ptr) -> I32:
+    let ntr: I32 = mkv_cget(ctx, MKV_C_NTRACK)
+    let nv: I32 = 0
+    let na: I32 = 0
+    let ns: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            break
+        let t: MkvTrack = *(mkv_track_at(tracks, i) as *MkvTrack)
+        when t.ttype == MKV_TYPE_VIDEO as U32:
+            nv = nv + 1
+            when mkv_codec_is(t, HUB_MKV_VIDEO_MJPEG) == false:
+                return -1
+            when t.vw == 0 as U32 || t.vh == 0 as U32:
+                return -1
+        else when t.ttype == MKV_TYPE_AUDIO as U32:
+            na = na + 1
+            when mkv_is_pcm(t) == false:
+                return -1
+        else when t.ttype == MKV_TYPE_SUBTITLE as U32:
+            ns = ns + 1
+            when mkv_is_text_sub(t) == false:
+                return -1
+        else:
+            return -1
+        i = i + 1
+    when nv != 1 || na > 1 || ns > 1:
+        return -1
+    return 0
+
+# 第一趟之后建产物：视频按画布/帧数，音轨按样本帧数，字幕按 cue 数与文本上界。
+fn mkv_alloc_outputs(ctx: Ptr, tracks: Ptr) -> I32:
+    let ntr: I32 = mkv_cget(ctx, MKV_C_NTRACK)
+    let vi: I32 = -1
+    let ai: I32 = -1
+    let si: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            break
+        let t: MkvTrack = *(mkv_track_at(tracks, i) as *MkvTrack)
+        when t.ttype == MKV_TYPE_VIDEO as U32 && vi < 0:
+            vi = i
+        when t.ttype == MKV_TYPE_AUDIO as U32 && ai < 0:
+            ai = i
+        when t.ttype == MKV_TYPE_SUBTITLE as U32 && si < 0:
+            si = i
+        i = i + 1
+    when vi < 0:
+        return -1
+    let vt: MkvTrack = *(mkv_track_at(tracks, vi) as *MkvTrack)
+    let nf: I32 = vt.nframe as I32
+    when nf <= 0:
+        return -1
+    let w: I32 = mkv_cget(ctx, MKV_C_FW)
+    let h: I32 = mkv_cget(ctx, MKV_C_FH)
+    let ch: I32 = mkv_cget(ctx, MKV_C_CH)
+    let fmt: I32 = mkv_cget(ctx, MKV_C_FMT)
+    when w <= 0 || h <= 0 || (ch != 1 && ch != 3):
+        return -1
+    let v: HubVideo = hub_video_create(w as U32, h as U32, nf as U32, ch as U8, 8 as U8, fmt as U8)
+    when hub_video_ok(v as Ptr) == false:
+        return -1
+    let vp: Ptr = hub_calloc(1, HUB_VIDEO_SIZE as U64)
+    when vp == null:
+        return -1
+    *(vp as *HubVideo) = v
+    mkv_csetp(ctx, MKV_C_VP, vp)
+    let tsa: Ptr = hub_calloc(nf as U64, 8 as U64)
+    when tsa == null:
+        return -1
+    mkv_csetp(ctx, MKV_C_TSA, tsa)
+    # 音轨
+    when ai >= 0:
+        let at: MkvTrack = *(mkv_track_at(tracks, ai) as *MkvTrack)
+        let frames: I32 = at.nsample as I32
+        when frames < 0:
+            return -1
+        let a: HubAudio = hub_audio_empty_layout(at.arate as I32, at.ach as I32, frames, HUB_AUDIO_LAYOUT_UNDECLARED)
+        when frames > 0 && a.samples.data == null:
+            return -1
+        let ap: Ptr = hub_calloc(1, HUB_AUDIO_SIZE as U64)
+        when ap == null:
+            slice_free(a.samples)
+            return -1
+        *(ap as *HubAudio) = a
+        mkv_csetp(ctx, MKV_C_AP, ap)
+    # 字幕
+    when si >= 0:
+        let st: MkvTrack = *(mkv_track_at(tracks, si) as *MkvTrack)
+        let fmt2: I32 = HUB_SUB_FMT_UNDECLARED
+        when mkv_codec_is(st, HUB_MKV_SUB_UTF8):
+            fmt2 = HUB_SUB_FMT_SRT
+        when mkv_codec_is(st, HUB_MKV_SUB_WEBVTT):
+            fmt2 = HUB_SUB_FMT_VTT
+        let subp: Ptr = hub_subtitle_new(fmt2, st.nframe as I32, st.nbytes as I32)
+        when subp == null:
+            return -1
+        mkv_csetp(ctx, MKV_C_SUBP, subp)
+    return 0
+
+# 第二趟之后：延时表 + 把音轨/字幕挂到视频上（唯一写入者是 hub_video_attach_*）。
+fn mkv_finalize(ctx: Ptr) -> I32:
+    let vp: Ptr = mkv_cgetp(ctx, MKV_C_VP)
+    when vp == null:
+        return -1
+    let tsa: Ptr = mkv_cgetp(ctx, MKV_C_TSA)
+    when tsa == null:
+        return -1
+    let v: HubVideo = *(vp as *HubVideo)
+    let nf: I32 = v.frame_count as I32
+    let defdur: I32 = mkv_defdur_of(ctx)
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let d: I64 = 0 as I64
+        when i + 1 < nf:
+            d = ptr_read_i64(hub_ptr_add(tsa, (i + 1) * 8)) - ptr_read_i64(hub_ptr_add(tsa, i * 8))
+        else:
+            d = defdur as I64
+        when d < 0 as I64 || d > 4294967295 as I64:
+            return -1
+        let rc: I32 = hub_video_set_delay(v, i as U32, d as U32)
+        when rc != 0:
+            return -1
+        i = i + 1
+    # 音轨：attach 会整份拷贝，之后交还中间对象
+    let ap: Ptr = mkv_cgetp(ctx, MKV_C_AP)
+    when ap != null:
+        let a: HubAudio = *(ap as *HubAudio)
+        let start: U64 = mkv_cget64(ctx, MKV_C_ASTART) as U64
+        let rc2: I32 = hub_video_attach_audio(vp, start, a)
+        when rc2 != 0:
+            return -1
+        slice_free(a.samples)
+        hub_free(ap)
+        mkv_csetp(ctx, MKV_C_AP, null)
+    let subp: Ptr = mkv_cgetp(ctx, MKV_C_SUBP)
+    when subp != null:
+        let rc3: I32 = hub_video_attach_subtitle(vp, *(subp as *HubSubtitle))
+        when rc3 != 0:
+            return -1
+        hub_subtitle_free(subp)
+        mkv_csetp(ctx, MKV_C_SUBP, null)
+    return 0
+
+# 末帧延时用的 DefaultDuration：decode 只有一条视频轨，找到它取那一格。
+fn mkv_defdur_of(ctx: Ptr) -> I32:
+    let tracks: Ptr = mkv_cgetp(ctx, MKV_C_TRACKS)
+    let ntr: I32 = mkv_cget(ctx, MKV_C_NTRACK)
+    when tracks == null:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            return 0
+        let t: MkvTrack = *(mkv_track_at(tracks, i) as *MkvTrack)
+        when t.ttype == MKV_TYPE_VIDEO as U32:
+            return t.defdur_us as I32
+        i = i + 1
+    return 0
+
+fn mkv_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n <= 0:
+        return null
+    let ctx: Ptr = hub_calloc(1, MKV_C_SIZE as U64)
+    when ctx == null:
+        return null
+    mkv_ctx_init(ctx)
+    MKV_DATA = data
+    let rc: I32 = mkv_meta(data, n, ctx)
+    let tracks: Ptr = mkv_cgetp(ctx, MKV_C_TRACKS)
+    when rc == 0:
+        rc = mkv_check_decode(ctx, tracks)
+    when rc == 0:
+        rc = mkv_walk(data, n, ctx, false)
+    when rc == 0:
+        rc = mkv_alloc_outputs(ctx, tracks)
+    when rc == 0:
+        rc = mkv_walk(data, n, ctx, true)
+    when rc == 0:
+        rc = mkv_finalize(ctx)
+    let vp: Ptr = null
+    when rc == 0:
+        vp = mkv_cgetp(ctx, MKV_C_VP)
+        mkv_csetp(ctx, MKV_C_VP, null)
+    mkv_release(ctx)
+    MKV_DATA = null
+    return vp
+
+# 第一条字幕轨 → HubSubtitle。视频/音频轨完全不参与（不要求它们能解）。
+fn mkv_subtitle(data: Ptr, n: I32) -> Ptr:
+    when data == null || n <= 0:
+        return null
+    let ctx: Ptr = hub_calloc(1, MKV_C_SIZE as U64)
+    when ctx == null:
+        return null
+    mkv_ctx_init(ctx)
+    MKV_DATA = data
+    let rc: I32 = mkv_meta(data, n, ctx)
+    let tracks: Ptr = mkv_cgetp(ctx, MKV_C_TRACKS)
+    let si: I32 = -1
+    when rc == 0:
+        si = mkv_first_of(ctx, tracks, MKV_TYPE_SUBTITLE)
+        when si < 0:
+            rc = -1
+    when rc == 0:
+        mkv_cset(ctx, MKV_C_SEL, si)
+        rc = mkv_walk(data, n, ctx, false)
+    when rc == 0:
+        let st: MkvTrack = *(mkv_track_at(tracks, si) as *MkvTrack)
+        when mkv_is_text_sub(st) == false:
+            rc = -1
+    when rc == 0:
+        rc = mkv_alloc_sub(ctx, tracks, si)
+    when rc == 0:
+        rc = mkv_walk(data, n, ctx, true)
+    let subp: Ptr = null
+    when rc == 0:
+        subp = mkv_cgetp(ctx, MKV_C_SUBP)
+        mkv_csetp(ctx, MKV_C_SUBP, null)
+    mkv_release(ctx)
+    MKV_DATA = null
+    return subp
+
+# 第一条音轨 → HubAudio（堆单元；样本区由调用方 slice_free）。
+fn mkv_audio(data: Ptr, n: I32) -> Ptr:
+    when data == null || n <= 0:
+        return null
+    let ctx: Ptr = hub_calloc(1, MKV_C_SIZE as U64)
+    when ctx == null:
+        return null
+    mkv_ctx_init(ctx)
+    MKV_DATA = data
+    let rc: I32 = mkv_meta(data, n, ctx)
+    let tracks: Ptr = mkv_cgetp(ctx, MKV_C_TRACKS)
+    let ai: I32 = -1
+    when rc == 0:
+        ai = mkv_first_of(ctx, tracks, MKV_TYPE_AUDIO)
+        when ai < 0:
+            rc = -1
+    when rc == 0:
+        mkv_cset(ctx, MKV_C_SEL, ai)
+        rc = mkv_walk(data, n, ctx, false)
+    when rc == 0:
+        let at: MkvTrack = *(mkv_track_at(tracks, ai) as *MkvTrack)
+        when mkv_is_pcm(at) == false:
+            rc = -1
+    when rc == 0:
+        rc = mkv_alloc_audio(ctx, tracks, ai)
+    when rc == 0:
+        rc = mkv_walk(data, n, ctx, true)
+    let ap: Ptr = null
+    when rc == 0:
+        ap = mkv_cgetp(ctx, MKV_C_AP)
+        mkv_csetp(ctx, MKV_C_AP, null)
+    mkv_release(ctx)
+    MKV_DATA = null
+    return ap
+
+fn mkv_first_of(ctx: Ptr, tracks: Ptr, ttype: I32) -> I32:
+    let ntr: I32 = mkv_cget(ctx, MKV_C_NTRACK)
+    let i: I32 = 0
+    loop:
+        when i >= ntr:
+            return -1
+        when (*(mkv_track_at(tracks, i) as *MkvTrack)).ttype == ttype as U32:
+            return i
+        i = i + 1
+    return -1
+
+fn mkv_alloc_sub(ctx: Ptr, tracks: Ptr, si: I32) -> I32:
+    let st: MkvTrack = *(mkv_track_at(tracks, si) as *MkvTrack)
+    let fmt: I32 = HUB_SUB_FMT_UNDECLARED
+    when mkv_codec_is(st, HUB_MKV_SUB_UTF8):
+        fmt = HUB_SUB_FMT_SRT
+    when mkv_codec_is(st, HUB_MKV_SUB_WEBVTT):
+        fmt = HUB_SUB_FMT_VTT
+    when fmt == HUB_SUB_FMT_UNDECLARED:
+        return -1
+    let subp: Ptr = hub_subtitle_new(fmt, st.nframe as I32, st.nbytes as I32)
+    when subp == null:
+        return -1
+    mkv_csetp(ctx, MKV_C_SUBP, subp)
+    return 0
+
+fn mkv_alloc_audio(ctx: Ptr, tracks: Ptr, ai: I32) -> I32:
+    let at: MkvTrack = *(mkv_track_at(tracks, ai) as *MkvTrack)
+    let frames: I32 = at.nsample as I32
+    when frames < 0:
+        return -1
+    let a: HubAudio = hub_audio_empty_layout(at.arate as I32, at.ach as I32, frames, HUB_AUDIO_LAYOUT_UNDECLARED)
+    when frames > 0 && a.samples.data == null:
+        return -1
+    let ap: Ptr = hub_calloc(1, HUB_AUDIO_SIZE as U64)
+    when ap == null:
+        slice_free(a.samples)
+        return -1
+    *(ap as *HubAudio) = a
+    mkv_csetp(ctx, MKV_C_AP, ap)
+    return 0
+
+# ----------------------------------------------------------------
+# 十四、注册表入口（与其它 codec 同形；写侧未落地 ⇒ 空切片明拒）
+# ----------------------------------------------------------------
+# ----------------------------------------------------------------
+# 十四、写侧：HubVideo → Matroska
+# ----------------------------------------------------------------
+# 布局策略：**先算上界、再顺着写、最后把 len 收到实际长度**。EBML 的每个大小字段
+# 都要先知道载荷长度，两步法（先量再写）会把每条式子写两遍；这里改成「容量是上界，
+# 写完才知道真长」—— 上界由每块 ≤ 64 字节开销保证（cluster 头 + 时间戳 + 块头 +
+# BlockDuration 合起来最坏 43），末尾 `pos > cap` 是自检（不可达）。
+#   · TimestampScale = 1000（1 µs/tick）：逐帧延时是任意微秒，用毫秒刻度会静默取整；
+#     每块一个 Cluster（基 = 该块时刻、相对 0）避开 int16 相对时刻的 32 秒界。
+#   · 音轨写 A_PCM/FLOAT/IEEE 32 位：f32 原样，往返**逐位相等**（AVI 只有整数 PCM，
+#     所以那边只能量化到 s16）。
+#   · 字幕帧用 **hub 压缩模块**（`hub_zlib_encode`）压成 zlib，并在轨道上写
+#     ContentEncoding（algo 0, scope 1）—— 读侧的 `hub_zlib_inflate` 正是它的逆。
+#   · 能表达才写：无帧 / RGBA / 延迟越 U32 / 音轨参数不合法 / 字幕文本带 `<`
+#     （S_TEXT/UTF8 的读侧明拒）都交空切片。
+# 值编码成 vint 要几字节（与 ebml_vint_len 的判定同一条件，只是入参是值不是首字节）
+fn mkv_vint_len(v: I64) -> I32:
+    let l: I32 = 1
+    loop:
+        when l >= 8:
+            return 8
+        let lim: I64 = mkv_pow2(7 * l) - 1 as I64
+        when v < lim:
+            return l
+        l = l + 1
+    return 8
+
+fn mkv_wu_len(v: I64) -> I32:
+    when v <= 255 as I64:
+        return 1
+    when v <= 65535 as I64:
+        return 2
+    when v <= 16777215 as I64:
+        return 3
+    when v <= 4294967295 as I64:
+        return 4
+    return 8
+
+fn mkv_wid(p: Ptr, pos: I32, id: I32, nb: I32) -> I32:
+    let i: I32 = nb - 1
+    loop:
+        when i < 0:
+            break
+        ptr_write_u8(ptr_add(p, pos + (nb - 1 - i)), ((id >> (8 * i)) & 255) as U8)
+        i = i - 1
+    return pos + nb
+
+# 无符号整数字段（最少字节，0 写一字节 0x00）
+fn mkv_wu(p: Ptr, pos: I32, v: I64) -> I32:
+    let l: I32 = mkv_wu_len(v)
+    let i: I32 = l - 1
+    loop:
+        when i < 0:
+            break
+        ptr_write_u8(ptr_add(p, pos + i), ((v >> (8 * (l - 1 - i))) & 255 as I64) as U8)
+        i = i - 1
+    return pos + l
+
+# 元素大小 vint（去掉 marker 位，全 1 保留给「未知大小」）。
+# `mkv_wvint_n` 强制占 l 字节：留给「先占位、最后回填」的大小字段（值当初不知道），
+# 回填必须用**同一个 l**，否则会覆盖掉后面的载荷（这就是个会静默毁文件的坑）。
+fn mkv_wvint_n(p: Ptr, pos: I32, v: I64, l: I32) -> I32:
+    let x: I64 = v
+    let i: I32 = 0
+    loop:
+        when i >= l:
+            break
+        ptr_write_u8(ptr_add(p, pos + l - 1 - i), (x & 255 as I64) as U8)
+        x = x >> 8
+        i = i + 1
+    let mark: I32 = 128 >> (l - 1)
+    ptr_write_u8(ptr_add(p, pos), ((ptr_read_u8(ptr_add(p, pos)) as I32) | mark) as U8)
+    return pos + l
+
+fn mkv_wvint(p: Ptr, pos: I32, v: I64) -> I32:
+    return mkv_wvint_n(p, pos, v, mkv_vint_len(v))
+
+# 一个完整元素头：ID（定长）+ 大小 vint；交回载荷起点。
+fn mkv_wel(p: Ptr, pos: I32, id: I32, idlen: I32, payload: I64) -> I32:
+    let q: I32 = mkv_wid(p, pos, id, idlen)
+    return mkv_wvint(p, q, payload)
+
+fn mkv_wu_el(p: Ptr, pos: I32, id: I32, idlen: I32, v: I64) -> I32:
+    let l: I32 = mkv_wu_len(v)
+    let q: I32 = mkv_wel(p, pos, id, idlen, l as I64)
+    return mkv_wu(p, q, v)
+
+# 两段字节是否逐字节相同（返回 1/0；不借运行时的 hub_memcmp，L4 只走 hub_ptr 封装）
+fn mkv_memeq(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 1
+        when ptr_read_u8(hub_ptr_add(a, i)) != ptr_read_u8(hub_ptr_add(b, i)):
+            return 0
+        i = i + 1
+    return 0
+
+# 这条 cue 的文本写出去之后能不能被读手**原样**读回：
+# UTF8 过 tt_plain（它拒 `<`）；WEBVTT 过清洗器且清洗前后逐字节相同
+# （否则读回来的是另一段文本，往返不成立）。
+fn mkv_sub_text_ok(is_vtt: Bool, subp: Ptr, i: I32) -> Bool:
+    let tl: I32 = hub_subtitle_cue_text_len(subp, i)
+    when tl <= 0:
+        return false
+    let txt: Ptr = hub_calloc(1, (tl + 1) as U64)
+    when txt == null:
+        return false
+    let got: I32 = hub_subtitle_cue_text(subp, i, txt, tl + 1)
+    when got != tl:
+        hub_free(txt)
+        return false
+    let ok: Bool = false
+    when is_vtt == false:
+        ok = tt_plain(txt, tl, false) == TT_OK
+    else:
+        let clean: Ptr = hub_calloc(1, (tl + 1) as U64)
+        let wcell: Ptr = hub_calloc(1, 4 as U64)
+        when clean != null && wcell != null:
+            let rc: I32 = tt_vtt_clean(txt, tl, clean, wcell)
+            when rc == 0 && ptr_read_i32(wcell) == tl && mkv_memeq(clean, txt, tl) == 1:
+                ok = true
+        when clean != null:
+            hub_free(clean)
+        when wcell != null:
+            hub_free(wcell)
+    hub_free(txt)
+    return ok
+
+# 一帧字幕文本 → zlib（hub 压缩模块）；失败交回空切片。
+fn mkv_ztext(subp: Ptr, i: I32, textcap: Ptr) -> HubSlice:
+    let tl: I32 = hub_subtitle_cue_text_len(subp, i)
+    when tl <= 0:
+        return slice_create(1 as U8, 0)
+    let txt: Ptr = hub_calloc(1, (tl + 1) as U64)
+    when txt == null:
+        return slice_create(1 as U8, 0)
+    let got: I32 = hub_subtitle_cue_text(subp, i, txt, tl + 1)
+    when got != tl:
+        hub_free(txt)
+        return slice_create(1 as U8, 0)
+    let cap: I32 = hub_zlib_enc_cap(tl) + 6
+    let out: Ptr = hub_calloc(cap as U64, 1)
+    when out == null:
+        hub_free(txt)
+        return slice_create(1 as U8, 0)
+    let zl: I32 = hub_zlib_encode(txt, tl, out, cap)
+    hub_free(txt)
+    when zl <= 0:
+        hub_free(out)
+        return slice_create(1 as U8, 0)
+    let sl: HubSlice = slice_create(1 as U8, zl)
+    when sl.data == null:
+        hub_free(out)
+        return slice_create(1 as U8, 0)
+    hub_memcpy(sl.data, out, zl as U64)
+    sl.len = zl as U32
+    hub_free(out)
+    ptr_write_i32(textcap, zl)
+    return sl
+
+fn mkv_free_subs(ssl: Ptr, upto: I32):
+    let i: I32 = 0
+    loop:
+        when i >= upto:
+            break
+        let sl: HubSlice = *(hub_ptr_add(ssl, i * HUB_SLICE_SIZE) as *HubSlice)
+        slice_free(sl)
+        i = i + 1
+    return
+
+fn mkv_encode(v_in: Ptr) -> HubSlice:
+    let empty: HubSlice = slice_create(1 as U8, 0)
+    when v_in == null:
+        return empty
+    when hub_video_ok(v_in) == false:
+        return empty
+    let v: HubVideo = *(v_in as *HubVideo)
+    let nf: I32 = v.frame_count as I32
+    when nf <= 0:
+        return empty
+    when v.channels != 1 as U8 && v.channels != 3 as U8:
+        return empty
+    let has_a: Bool = v.audio.len > 0 as U32
+    let ach: I32 = v.audio_channels as I32
+    let arate: I32 = v.audio_rate as I32
+    when has_a && (ach <= 0 || ach > HUB_AUDIO_MAX_CH || arate <= 0 || arate > 1000000):
+        return empty
+    when has_a && v.audio_start_us > 4294967295 as U64:
+        return empty
+    let subp: Ptr = null
+    let has_s: Bool = false
+    when v.subs.len > 0 as U32:
+        has_s = true
+        subp = hub_calloc(1, HUB_SUBTITLE_SIZE as U64)
+        when subp == null:
+            return empty
+        *(subp as *HubSubtitle) = hub_video_subtitle(v)
+    # ---- 逐帧 JPEG ----
+    let fsl: Ptr = hub_calloc(nf as U64, HUB_SLICE_SIZE as U64)
+    when fsl == null:
+        when subp != null:
+            hub_free(subp)
+        return empty
+    let old_ssm: I32 = j_enc_ssm
+    j_enc_ssm = 3
+    let ok: Bool = true
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let img: HubImage = hub_video_frame(v, i as U32)
+        let sl: HubSlice = jpeg_encode(img)
+        when sl.len == 0:
+            ok = false
+        else:
+            *(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice) = sl
+        i = i + 1
+    j_enc_ssm = old_ssm
+    when ok == false:
+        mkv_free_subs(fsl, nf)
+        hub_free(fsl)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    # ---- 字幕帧（zlib 压缩）----
+    let nsub: I32 = 0
+    let ssl: Ptr = null
+    let textcap: Ptr = hub_calloc(1, 4 as U64)
+    when has_s && textcap != null:
+        nsub = hub_subtitle_count(subp)
+        ssl = hub_calloc((nsub + 1) as U64, HUB_SLICE_SIZE as U64)
+        when ssl != null:
+            let is_vtt: Bool = hub_video_sub_format(v) == HUB_SUB_FMT_VTT
+            i = 0
+            loop:
+                when i >= nsub:
+                    break
+                when mkv_sub_text_ok(is_vtt, subp, i) == false:
+                    ok = false
+                else:
+                    let z: HubSlice = mkv_ztext(subp, i, textcap)
+                    when z.len == 0:
+                        ok = false
+                    else:
+                        *(hub_ptr_add(ssl, i * HUB_SLICE_SIZE) as *HubSlice) = z
+                i = i + 1
+    when has_s && (ssl == null || ok == false):
+        mkv_free_subs(fsl, nf)
+        hub_free(fsl)
+        when ssl != null:
+            mkv_free_subs(ssl, nsub)
+            hub_free(ssl)
+        when textcap != null:
+            hub_free(textcap)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    # ---- 容量上界 ----
+    let na: I32 = 0
+    when has_a:
+        na = (((v.audio.len as I32) / 4 / ach) + 1023) / 1024
+    let cap: I64 = 1024 as I64
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        cap = cap + (*(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice)).len as I64 + 64 as I64
+        i = i + 1
+    when has_a:
+        cap = cap + (v.audio.len as I64) + (na as I64) * 64 as I64
+    when has_s:
+        i = 0
+        loop:
+            when i >= nsub:
+                break
+            cap = cap + (*(hub_ptr_add(ssl, i * HUB_SLICE_SIZE) as *HubSlice)).len as I64 + 64 as I64
+            i = i + 1
+    when cap > 2147483000 as I64:
+        mkv_free_subs(fsl, nf)
+        hub_free(fsl)
+        when ssl != null:
+            mkv_free_subs(ssl, nsub)
+            hub_free(ssl)
+        when textcap != null:
+            hub_free(textcap)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    let out: HubSlice = slice_create(1 as U8, cap as I32)
+    when out.data == null:
+        mkv_free_subs(fsl, nf)
+        hub_free(fsl)
+        when ssl != null:
+            mkv_free_subs(ssl, nsub)
+            hub_free(ssl)
+        when textcap != null:
+            hub_free(textcap)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    let p: Ptr = out.data
+    # ---- EBML 头 ----
+    let pos: I32 = 0
+    pos = mkv_wel(p, pos, MKV_ID_EBML, 4, 35 as I64)
+    pos = mkv_wu_el(p, pos, 0x4286, 2, 1 as I64)          # EBMLVersion
+    pos = mkv_wu_el(p, pos, 0x42F7, 2, 1 as I64)          # EBMLReadVersion
+    pos = mkv_wu_el(p, pos, 0x42F2, 2, 4 as I64)          # EBMLMaxIDLength
+    pos = mkv_wu_el(p, pos, 0x42F3, 2, 8 as I64)          # EBMLMaxSizeLength
+    pos = mkv_wel(p, pos, MKV_ID_DOCTYPE, 2, 8 as I64)
+    ptr_memcpy(ptr_add(p, pos), "matroska" as Ptr, 8 as U64)
+    pos = pos + 8
+    pos = mkv_wu_el(p, pos, 0x4287, 2, 2 as I64)          # DocTypeVersion
+    pos = mkv_wu_el(p, pos, 0x4285, 2, 2 as I64)          # DocTypeReadVersion
+    # ---- Segment（大小随后回填）----
+    let seg_hdr: I32 = pos
+    pos = mkv_wid(p, pos, MKV_ID_SEGMENT, 4)
+    let seg_size_pos: I32 = pos
+    pos = mkv_wvint_n(p, pos, 0 as I64, 8)                # 8 字节占位，最后按同宽回填
+    let seg_payload: I32 = pos
+    # ---- Info ----
+    pos = mkv_wel(p, pos, MKV_ID_INFO, 4, 37 as I64)
+    pos = mkv_wu_el(p, pos, MKV_ID_TIMESTAMP_SCALE, 3, 1000 as I64)
+    # Duration 是 tick 计数的浮点（本文件 scale=1000 ns ⇒ tick 就是 µs）：
+    # 先占 8 字节、最后回填（值要等所有块写完才知道）。
+    pos = mkv_wel(p, pos, 0x4489, 2, 8 as I64)
+    let dur_pos: I32 = pos
+    pos = pos + 8
+    pos = mkv_wel(p, pos, 0x4D80, 2, 7 as I64)             # MuxingApp
+    ptr_memcpy(ptr_add(p, pos), "bshubit" as Ptr, 7 as U64)
+    pos = pos + 7
+    pos = mkv_wel(p, pos, 0x5741, 2, 7 as I64)             # WritingApp
+    ptr_memcpy(ptr_add(p, pos), "bshubit" as Ptr, 7 as U64)
+    pos = pos + 7
+    # ---- Tracks ----
+    # 整条 TrackEntry 元素的大小 = ID(1) + 大小 vint(1) + 载荷。
+    # ★载荷逐字段算出来，不写死：DefaultDuration 的整数字段宽度随值变
+    #   （延时 0 是 1 字节、200 ms 是 4 字节），写死一个常数就会让声明的
+    #   TrackEntry 大小与实际内容差几个字节 —— 那是一个静默的坏容器。
+    let dur_ns: I64 = (hub_video_delay(v, (nf - 1) as U32) as I64) * 1000 as I64
+    let dd_len: I32 = mkv_wu_len(dur_ns)
+    let vpay: I32 = 3 + 4 + 3 + 3 + 9 + (3 + 1 + dd_len) + 8
+    let apay: I32 = 0
+    when has_a:
+        apay = 3 + 4 + 3 + 3 + 18 + 19
+    let scl: I32 = 11
+    when hub_video_sub_format(v) == HUB_SUB_FMT_VTT:
+        scl = 13
+    let spay: I32 = 0
+    when has_s:
+        spay = 3 + 4 + 3 + 3 + (2 + scl) + 21
+    let tracks_payload: I32 = (vpay + 2)
+    when has_a:
+        tracks_payload = tracks_payload + apay + 2
+    when has_s:
+        tracks_payload = tracks_payload + spay + 2
+    pos = mkv_wel(p, pos, MKV_ID_TRACKS, 4, tracks_payload as I64)
+    # 视频轨（1）
+    pos = mkv_wel(p, pos, MKV_ID_TRACK_ENTRY, 1, vpay as I64)
+    pos = mkv_wu_el(p, pos, MKV_ID_TRACK_NUMBER, 1, 1 as I64)
+    pos = mkv_wu_el(p, pos, MKV_ID_TRACK_UID, 2, 1 as I64)
+    pos = mkv_wu_el(p, pos, MKV_ID_TRACK_TYPE, 1, 1 as I64)
+    pos = mkv_wu_el(p, pos, MKV_ID_FLAG_LACING, 1, 0 as I64)
+    pos = mkv_wel(p, pos, MKV_ID_CODEC_ID, 1, 7 as I64)
+    ptr_memcpy(ptr_add(p, pos), "V_MJPEG" as Ptr, 7 as U64)
+    pos = pos + 7
+    pos = mkv_wu_el(p, pos, MKV_ID_DEFAULT_DURATION, 3, dur_ns)
+    pos = mkv_wel(p, pos, MKV_ID_VIDEO, 1, 6 as I64)
+    pos = mkv_wu_el(p, pos, MKV_ID_PIXEL_WIDTH, 1, v.width as I64)
+    pos = mkv_wu_el(p, pos, MKV_ID_PIXEL_HEIGHT, 1, v.height as I64)
+    # 音频轨（2）
+    when has_a:
+        pos = mkv_wel(p, pos, MKV_ID_TRACK_ENTRY, 1, apay as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_TRACK_NUMBER, 1, 2 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_TRACK_UID, 2, 2 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_TRACK_TYPE, 1, 2 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_FLAG_LACING, 1, 0 as I64)
+        pos = mkv_wel(p, pos, MKV_ID_CODEC_ID, 1, 16 as I64)
+        ptr_memcpy(ptr_add(p, pos), "A_PCM/FLOAT/IEEE" as Ptr, 16 as U64)
+        pos = pos + 16
+        pos = mkv_wel(p, pos, MKV_ID_AUDIO, 1, 17 as I64)
+        # SamplingFrequency 是 8 字节大端 IEEE754 浮点
+        pos = mkv_wel(p, pos, MKV_ID_SAMPLING_FREQUENCY, 1, 8 as I64)
+        let fcell: Ptr = hub_calloc(8, 1)
+        when fcell == null:
+            slice_free(out)
+            mkv_free_subs(fsl, nf)
+            hub_free(fsl)
+            when ssl != null:
+                mkv_free_subs(ssl, nsub)
+                hub_free(ssl)
+            when textcap != null:
+                hub_free(textcap)
+            when subp != null:
+                hub_free(subp)
+            return empty
+        *(fcell as *F64) = arate as F64
+        let fb: I32 = 0
+        loop:
+            when fb >= 8:
+                break
+            ptr_write_u8(ptr_add(p, pos + fb), ptr_read_u8(ptr_add(fcell, 7 - fb)))
+            fb = fb + 1
+        hub_free(fcell)
+        pos = pos + 8
+        pos = mkv_wu_el(p, pos, MKV_ID_CHANNELS, 1, ach as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_BIT_DEPTH, 2, 32 as I64)
+    # 字幕轨（3）+ ContentEncoding(zlib, scope 1)
+    when has_s:
+        pos = mkv_wel(p, pos, MKV_ID_TRACK_ENTRY, 1, spay as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_TRACK_NUMBER, 1, 3 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_TRACK_UID, 2, 3 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_TRACK_TYPE, 1, 17 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_FLAG_LACING, 1, 0 as I64)
+        let scodec: Ptr = "S_TEXT/UTF8" as Ptr
+        when hub_video_sub_format(v) == HUB_SUB_FMT_VTT:
+            scodec = "S_TEXT/WEBVTT" as Ptr
+        pos = mkv_wel(p, pos, MKV_ID_CODEC_ID, 1, scl as I64)
+        ptr_memcpy(ptr_add(p, pos), scodec, scl as U64)
+        pos = pos + scl
+        pos = mkv_wel(p, pos, MKV_ID_CONTENT_ENCODINGS, 2, 18 as I64)
+        pos = mkv_wel(p, pos, MKV_ID_CONTENT_ENCODING, 2, 15 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_CONTENT_ENCODING_SCOPE, 2, 1 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_CONTENT_ENCODING_TYPE, 2, 0 as I64)
+        pos = mkv_wel(p, pos, MKV_ID_CONTENT_COMPRESSION, 2, 4 as I64)
+        pos = mkv_wu_el(p, pos, MKV_ID_CONTENT_COMP_ALGO, 2, 0 as I64)
+    # ---- 块：按时刻归并三条已排序的流，每块一个 Cluster（基 = 块时刻、相对 0）----
+    let vts: I64 = 0 as I64
+    let maxend: I64 = 0 as I64
+    let iv: I32 = 0
+    let ia: I32 = 0
+    let isub: I32 = 0
+    let total_af: I32 = 0
+    when has_a:
+        total_af = (v.audio.len as I32) / 4 / ach
+    loop:
+        when iv >= nf && ia >= na && isub >= nsub:
+            break
+        # 三路取最小
+        let pick: I32 = 0
+        let tv: I64 = -1 as I64
+        let ta: I64 = -1 as I64
+        let tsub: I64 = -1 as I64
+        when iv < nf:
+            tv = vts
+        when ia < na:
+            ta = (v.audio_start_us as I64) + ((ia as I64) * 1024 as I64 * 1000000 as I64 + (arate as I64) / 2 as I64) / (arate as I64)
+        when isub < nsub:
+            tsub = hub_subtitle_cue_start(subp, isub) as I64
+        pick = 0
+        let best: I64 = -1 as I64
+        when tv >= 0 as I64:
+            best = tv
+            pick = 0
+        when ta >= 0 as I64:
+            when best < 0 as I64 || ta < best:
+                best = ta
+                pick = 1
+        when tsub >= 0 as I64:
+            when best < 0 as I64 || tsub < best:
+                best = tsub
+                pick = 2
+        when best < 0 as I64 || best > 4294967295 as I64:
+            slice_free(out)
+            mkv_free_subs(fsl, nf)
+            hub_free(fsl)
+            when ssl != null:
+                mkv_free_subs(ssl, nsub)
+                hub_free(ssl)
+            when textcap != null:
+                hub_free(textcap)
+            when subp != null:
+                hub_free(subp)
+            return empty
+        when pick == 0:
+            let sl: HubSlice = *(hub_ptr_add(fsl, iv * HUB_SLICE_SIZE) as *HubSlice)
+            pos = mkv_wcluster_simple(p, pos, best, 1, sl.data, sl.len as I32)
+            let dend: I64 = best + (hub_video_delay(v, iv as U32) as I64)
+            when dend > maxend:
+                maxend = dend
+            vts = vts + (hub_video_delay(v, iv as U32) as I64)
+            iv = iv + 1
+        when pick == 1:
+            let frames: I32 = 1024
+            when total_af - ia * 1024 < 1024:
+                frames = total_af - ia * 1024
+            let bytes: I32 = frames * ach * 4
+            let src: Ptr = hub_ptr_add(v.audio.data, ia * 1024 * ach * 4)
+            pos = mkv_wcluster_simple(p, pos, best, 2, src, bytes)
+            let aend: I64 = best + ((frames as I64) * 1000000 as I64) / (arate as I64)
+            when aend > maxend:
+                maxend = aend
+            ia = ia + 1
+        when pick == 2:
+            let sl: HubSlice = *(hub_ptr_add(ssl, isub * HUB_SLICE_SIZE) as *HubSlice)
+            let d: I64 = (hub_subtitle_cue_end(subp, isub) as I64) - (hub_subtitle_cue_start(subp, isub) as I64)
+            pos = mkv_wcluster_bg(p, pos, best, 3, sl.data, sl.len as I32, d)
+            let send: I64 = best + d
+            when send > maxend:
+                maxend = send
+            isub = isub + 1
+    # ---- 回填 Segment 大小与 Duration ----
+    let seg_payload_len: I64 = (pos - seg_payload) as I64
+    mkv_wvint_n(p, seg_size_pos, seg_payload_len, 8)
+    let dfc: Ptr = hub_calloc(8, 1)
+    when dfc != null:
+        *(dfc as *F64) = maxend as F64
+        let db: I32 = 0
+        loop:
+            when db >= 8:
+                break
+            ptr_write_u8(ptr_add(p, dur_pos + db), ptr_read_u8(ptr_add(dfc, 7 - db)))
+            db = db + 1
+        hub_free(dfc)
+    when pos > (cap as I32):
+        slice_free(out)
+        mkv_free_subs(fsl, nf)
+        hub_free(fsl)
+        when ssl != null:
+            mkv_free_subs(ssl, nsub)
+            hub_free(ssl)
+        when textcap != null:
+            hub_free(textcap)
+        when subp != null:
+            hub_free(subp)
+        return empty
+    out.len = pos as U32
+    mkv_free_subs(fsl, nf)
+    hub_free(fsl)
+    when ssl != null:
+        mkv_free_subs(ssl, nsub)
+        hub_free(ssl)
+    when textcap != null:
+        hub_free(textcap)
+    when subp != null:
+        hub_free(subp)
+    return out
+
+# 一个 SimpleBlock 的 Cluster（基 = 块时刻、相对 0）。交回新位置。
+fn mkv_wcluster_simple(p: Ptr, pos: I32, ts: I64, track: I32, src: Ptr, len: I32) -> I32:
+    let block: I64 = 4 as I64 + (len as I64)
+    let tslen: I32 = mkv_wu_len(ts)
+    let payload: I64 = (1 + 1 + tslen) as I64 + (1 as I64 + mkv_vint_len(block) as I64 + block)
+    let q: I32 = mkv_wel(p, pos, MKV_ID_CLUSTER, 4, payload)
+    q = mkv_wel(p, q, MKV_ID_CLUSTER_TIMESTAMP, 1, tslen as I64)
+    q = mkv_wu(p, q, ts)
+    q = mkv_wel(p, q, MKV_ID_SIMPLE_BLOCK, 1, block)
+    # 块头的轨道号是**带 marker 的 vint**，不是裸整数（轨号 1..3 ⇒ 单字节 0x80|n）
+    ptr_write_u8(ptr_add(p, q), (0x80 | track) as U8)
+    q = q + 1
+    q = mkv_w8be16(p, q, 0)
+    ptr_write_u8(ptr_add(p, q), 0x80 as U8)
+    q = q + 1
+    when len > 0:
+        ptr_memcpy(ptr_add(p, q), src, len as U64)
+    return q + len
+
+# 一个 BlockGroup 的 Cluster：Block（轨号 + 时刻 0 + 无关键帧位）+ BlockDuration。
+fn mkv_wcluster_bg(p: Ptr, pos: I32, ts: I64, track: I32, src: Ptr, len: I32, dur: I64) -> I32:
+    let block: I64 = 4 as I64 + (len as I64)
+    let blk_el: I64 = 1 as I64 + mkv_vint_len(block) as I64 + block
+    let dlen: I32 = mkv_wu_len(dur)
+    let dur_el: I64 = 1 as I64 + mkv_vint_len(dlen as I64) as I64 + (dlen as I64)
+    let bg: I64 = blk_el + dur_el
+    let tslen: I32 = mkv_wu_len(ts)
+    let payload: I64 = (1 + 1 + tslen) as I64 + (1 as I64 + mkv_vint_len(bg) as I64 + bg)
+    let q: I32 = mkv_wel(p, pos, MKV_ID_CLUSTER, 4, payload)
+    q = mkv_wel(p, q, MKV_ID_CLUSTER_TIMESTAMP, 1, tslen as I64)
+    q = mkv_wu(p, q, ts)
+    q = mkv_wel(p, q, MKV_ID_BLOCK_GROUP, 1, bg)
+    q = mkv_wel(p, q, MKV_ID_BLOCK, 1, block)
+    ptr_write_u8(ptr_add(p, q), (0x80 | track) as U8)
+    q = q + 1
+    q = mkv_w8be16(p, q, 0)
+    ptr_write_u8(ptr_add(p, q), 0 as U8)
+    q = q + 1
+    when len > 0:
+        ptr_memcpy(ptr_add(p, q), src, len as U64)
+    q = q + len
+    q = mkv_wel(p, q, MKV_ID_BLOCK_DURATION, 1, dlen as I64)
+    return mkv_wu(p, q, dur)
+
+# 大端 int16 的 0（块相对时刻）
+fn mkv_w8be16(p: Ptr, pos: I32, v: I32) -> I32:
+    ptr_write_u8(ptr_add(p, pos), ((v >> 8) & 255) as U8)
+    ptr_write_u8(ptr_add(p, pos + 1), (v & 255) as U8)
+    return pos + 2
+
+fn mkv_codec() -> Codec:
+    return codec_create("mkv" as Ptr, "mkv,webm" as Ptr, "mkv" as Ptr, mkv_decode, mkv_encode)

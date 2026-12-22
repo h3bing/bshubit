@@ -1,0 +1,1132 @@
+# ================================================================
+# @title: AVI 编解码器（RIFF/AVI ⇄ HubVideo）
+# @layer: codec/video
+# @category: codec
+# @description: AVI（Audio Video Interleaved，RIFF 容器）的**读写两侧**：`avi_decode(data, n)`
+#   把一份 AVI 整份材料化成 HubVideo（MJPEG 帧序列 + 逐帧时长 + PCM 音轨）。
+#   **只收能全解的片子**：恰好一条视频流且 fccHandler/biCompression 都是 `MJPG`、
+#   最多一条音轨且是 PCM（WAVEFORMATEX tag 1 整数 8/16/24/32 位或 tag 3 浮点 32/64 位）、
+#   不认识的流类型（`txts` 字幕、第二条视频/音轨……）**整份明拒** —— HubVideo 没有
+#   「有一条轨我丢了」这个状态，丢掉音轨后的对象看起来就是无声片（§262 三态一族）。
+#
+#   **RIFF 语法**：`RIFF <size> 'AVI '`，其下是块序列；`LIST <size> <type>` 是带类型的
+#   容器（`hdrl` 头、`movi` 数据、`rec ` 分组、`INFO` 元数据），每块按偶数字节对齐
+#   （奇数大小后面补一个填充字节）。流描述在 `hdrl` 的 `strl` 里：`strh` 说类型/编码/
+#   时基（scale/rate/start/length），`strf` 说视频的 BITMAPINFOHEADER 或音频的
+#   WAVEFORMATEX。帧数据在 `movi` 里按 `NNdc`（视频）/ `NNwb`（音频）交错存放，
+#   NN 是流号。
+#
+#   **时间轴**：AVI 没有逐帧时间戳，只有标称时基 —— 帧时长 = `scale/rate` 秒，
+#   全片同一值（末帧也一样）；这条换算是本文件唯一的时钟算术（I64，四舍五入）。
+#   音轨起始 = strh 的 `dwStart × scale / rate` 秒；视频的 `dwStart` 必须为 0
+#   （非 0 意味着首帧的绝对位置不在 0，而 HubVideo 从 0 起播，表达不出来）。
+#
+#   **写侧**（2026-12-19）：`avi_encode` 按精确布局写 RIFF/AVI（hdrl + movi + idx1，
+#   视频 MJPEG、音轨 16-bit PCM、按帧交错）。只有恒定帧率、无字幕、灰度/RGB 的
+#   HubVideo 写得出来，其余交空切片明拒。ffmpeg 读得回、能 seek、能解码（外部裁判）。
+#   **明拒**（回空指针，不拼半份）：RIFF/AVI 魔数不对、块越界或大小说谎、
+#   没有视频流、视频不是 MJPG、音轨不是 PCM 或位深不在册、多于一条视频/音轨、
+#   未知流类型、视频块不是 `NNdc`、一帧都解不出来、帧尺寸与 strf/首帧不符、
+#   帧数越 HUB_VIDEO_MAX_FRAMES / 像素面越 HUB_VIDEO_MAX。
+#   **OpenDML 已收**（2026-12-19）：`RIFF` 之后若跟 `RIFF ... AVIX` 段，逐段按顺序接着走
+#   （大文件把 movi 拆成多段，内容顺序不变；夹具是普通 AVI 拆成两段、由 ffmpeg 读回验证）。
+#   **未收**（诚实记名）：非 MJPEG 视频
+#   （H.264/MPEG-4/Cinepak/Indeo…）、非 PCM 音频（MP3/AAC/AC-3）、文本流、
+#   写侧（`avi_encode` 只回空切片）、多流交错之外的时间戳（AVI 本来就没有）。
+# @related: L4-domain/media/hub_video.bs, L4-domain/media/hub_audio.bs,
+#   L4-domain/codec/image/jpeg.bs, L4-domain/codec/video/mkv.bs,
+#   L4-domain/codec/codec_registry.bs
+# @usage: hub_video_free(avi_decode(d, n) as HubVideo)；
+#   codec_register(avi_codec()) 后 codec_decode("avi", d, n)；bash tests/run.sh avi
+# @ai_keywords: AVI, RIFF, MJPEG, PCM, 解复用, demux, 容器, HubVideo, 视频
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/codec/image/jpeg.bs"
+import "L4-domain/codec/codec_registry.bs"
+
+# ----------------------------------------------------------------
+# 一、块 ID（RIFF 一律小端四字符码，按读到的字节序拼成 I32）
+# ----------------------------------------------------------------
+const AVI_ID_RIFF: I32 = 0x46464952     # 'RIFF'
+const AVI_ID_AVI: I32 = 0x20495641      # 'AVI '
+const AVI_ID_LIST: I32 = 0x5453494C     # 'LIST'
+const AVI_ID_HDRL: I32 = 0x6C726468     # 'hdrl'
+const AVI_ID_STRL: I32 = 0x6C727473     # 'strl'
+const AVI_ID_STRH: I32 = 0x68727473     # 'strh'
+const AVI_ID_STRF: I32 = 0x66727473     # 'strf'
+const AVI_ID_AVIH: I32 = 0x68697661     # 'avih'
+const AVI_ID_MOVI: I32 = 0x69766F6D     # 'movi'
+const AVI_ID_REC: I32 = 0x20726563      # 'rec '
+const AVI_ID_JUNK: I32 = 0x4B4E554A     # 'JUNK'
+const AVI_ID_IDX1: I32 = 0x31786469     # 'idx1'
+const AVI_ID_AVIX: I32 = 0x58495641     # 'AVIX'（OpenDML 后续段）
+const AVI_ID_VIDS: I32 = 0x73646976     # 'vids'
+const AVI_ID_AUDS: I32 = 0x73647561     # 'auds'
+const AVI_ID_MJPG: I32 = 0x47504A4D     # 'MJPG'
+
+# 块种类（id 的第 2、3 字节，小端 u16）
+const AVI_K_DC: I32 = 0x6364           # 'dc' 压缩视频
+const AVI_K_DB: I32 = 0x6264           # 'db' 未压缩视频
+const AVI_K_WB: I32 = 0x6277           # 'wb' 音频
+const AVI_K_PC: I32 = 0x6370           # 'pc' 调色板变化
+
+# 流记录数上限：政策数（真实 AVI 极少超过 4 条）
+const AVI_MAX_STREAMS: I32 = 16
+
+# ----------------------------------------------------------------
+# 二、解析上下文（与 mkv.bs 同一手法：堆上按字节偏移布局）
+# ----------------------------------------------------------------
+const AVI_C_RIFFEND: I32 = 0     # I32 首个 RIFF 的终点
+const AVI_C_NSTR: I32 = 4        # I32 流条数
+const AVI_C_VID: I32 = 8         # I32 视频流下标（-1）
+const AVI_C_AUD: I32 = 12        # I32 音频流下标（-1）
+const AVI_C_NFRAME: I32 = 16     # I32 第一趟：视频块数
+const AVI_C_ABYTES: I32 = 20     # I32 第一趟：音频字节数
+const AVI_C_VI: I32 = 24         # I32 第二趟：视频帧下标
+const AVI_C_AI: I32 = 28         # I32 第二趟：音频已写字节
+const AVI_C_EID: I32 = 32        # I32 最近块 ID
+const AVI_C_ESZ: I32 = 36        # I32 最近块大小
+const AVI_C_FW: I32 = 40         # I32 首帧证实的宽
+const AVI_C_FH: I32 = 44         # I32 首帧证实的高
+const AVI_C_CH: I32 = 48         # I32 首帧证实的通道数
+const AVI_C_FMT: I32 = 52        # I32 HUB_IMG_FMT_*
+const AVI_C_VP: I32 = 56         # Ptr HubVideo 堆对象
+const AVI_C_AP: I32 = 64         # Ptr HubAudio 堆单元
+const AVI_C_SEL: I32 = 72        # I32 单轨入口选中的流下标（-1 = 全部）
+const AVI_C_SIZE: I32 = 80
+
+fn avi_cget(ctx: Ptr, off: I32) -> I32:
+    return ptr_read_i32(hub_ptr_add(ctx, off))
+
+fn avi_cset(ctx: Ptr, off: I32, v: I32):
+    ptr_write_i32(hub_ptr_add(ctx, off), v)
+    return
+
+fn avi_cgetp(ctx: Ptr, off: I32) -> Ptr:
+    return ptr_read_ptr(hub_ptr_add(ctx, off))
+
+fn avi_csetp(ctx: Ptr, off: I32, v: Ptr):
+    ptr_write_ptr(hub_ptr_add(ctx, off), v)
+    return
+
+fn avi_ctx_init(ctx: Ptr):
+    avi_cset(ctx, AVI_C_VID, -1)
+    avi_cset(ctx, AVI_C_AUD, -1)
+    avi_cset(ctx, AVI_C_SEL, -1)
+    return
+
+# 小端标量（RIFF 的一切多字节字段都是小端）
+fn avi_u16(data: Ptr, off: I32) -> I32:
+    return (hub_ptr_read_u8(hub_ptr_add(data, off)) as I32) | ((hub_ptr_read_u8(hub_ptr_add(data, off + 1)) as I32) << 8)
+
+fn avi_u32(data: Ptr, off: I32) -> I32:
+    return (hub_ptr_read_u8(hub_ptr_add(data, off)) as I32) | ((hub_ptr_read_u8(hub_ptr_add(data, off + 1)) as I32) << 8) | ((hub_ptr_read_u8(hub_ptr_add(data, off + 2)) as I32) << 16) | ((hub_ptr_read_u8(hub_ptr_add(data, off + 3)) as I32) << 24)
+
+fn avi_i16le(p: Ptr) -> I32:
+    let u: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8)
+    when u >= 32768:
+        return u - 65536
+    return u
+
+fn avi_i24le(p: Ptr) -> I32:
+    let u: I32 = (ptr_read_u8(p) as I32) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I32) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I32) << 16)
+    when u >= 8388608:
+        return u - 16777216
+    return u
+
+fn avi_i32le(p: Ptr) -> I64:
+    let u: I64 = (ptr_read_u8(p) as I64) | ((ptr_read_u8(hub_ptr_add(p, 1)) as I64) << 8) | ((ptr_read_u8(hub_ptr_add(p, 2)) as I64) << 16) | ((ptr_read_u8(hub_ptr_add(p, 3)) as I64) << 24)
+    when u >= 2147483648 as I64:
+        return u - 4294967296 as I64
+    return u
+
+# ----------------------------------------------------------------
+# 三、流记录
+# ----------------------------------------------------------------
+view AviStream:
+    stype:   U32 @ 0     # 0 未知 / 1 视频 / 2 音频
+    handler: U32 @ 4     # 视频 fccHandler
+    scale:   U32 @ 8
+    rate:    U32 @ 12
+    start:   U32 @ 16
+    length:  U32 @ 20
+    w:       U32 @ 24
+    h:       U32 @ 28
+    bits:    U32 @ 32     # 音频位深
+    achan:   U32 @ 36
+    arate:   U32 @ 40
+    atag:    U32 @ 44     # WAVEFORMATEX wFormatTag
+    comp:    U32 @ 48     # BITMAPINFOHEADER biCompression
+
+const AVI_STREAM_SIZE = 56
+
+fn avi_stream_at(tracks: Ptr, i: I32) -> Ptr:
+    return hub_ptr_add(tracks, i * AVI_STREAM_SIZE)
+
+# ----------------------------------------------------------------
+# 四、RIFF 块头：ID + 大小，交回载荷起点
+# ----------------------------------------------------------------
+# 块必须整个落在 [pos,end) 里：大小字段说谎（比父容器大）时回 -1，不按自述大小前进。
+fn avi_chunk(data: Ptr, n: I32, ctx: Ptr, pos: I32, end: I32) -> I32:
+    when pos + 8 > end || end > n:
+        return -1
+    let id: I32 = avi_u32(data, pos)
+    let sz: I32 = avi_u32(data, pos + 4)
+    when sz < 0:
+        return -1
+    let body: I32 = pos + 8
+    when (body as I64) + (sz as I64) > (end as I64):
+        return -1
+    avi_cset(ctx, AVI_C_EID, id)
+    avi_cset(ctx, AVI_C_ESZ, sz)
+    return body
+
+# 下一块：载荷 + 大小 + 奇数大小的填充字节
+fn avi_next(body: I32, sz: I32) -> I32:
+    return body + sz + (sz & 1)
+
+# ----------------------------------------------------------------
+# 五、头：RIFF/AVI + hdrl 里的流描述
+# ----------------------------------------------------------------
+fn avi_head(data: Ptr, n: I32, ctx: Ptr) -> I32:
+    when data == null || n < 12:
+        return -1
+    when avi_u32(data, 0) != AVI_ID_RIFF:
+        return -1
+    when avi_u32(data, 8) != AVI_ID_AVI:
+        return -1
+    let sz: I32 = avi_u32(data, 4)
+    when sz < 0:
+        return -1
+    let end: I64 = 8 as I64 + (sz as I64)
+    when end > (n as I64):
+        return -1
+    avi_cset(ctx, AVI_C_RIFFEND, end as I32)
+    return 0
+
+# 在 [start,end) 里逐块找 LIST hdrl；找到就交给 avi_hdrl
+fn avi_find_hdrl(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr) -> I32:
+    let pos: I32 = 12
+    let end: I32 = avi_cget(ctx, AVI_C_RIFFEND)
+    loop:
+        when pos >= end:
+            return -1
+        let body: I32 = avi_chunk(data, n, ctx, pos, end)
+        when body < 0:
+            return -1
+        let id: I32 = avi_cget(ctx, AVI_C_EID)
+        let sz: I32 = avi_cget(ctx, AVI_C_ESZ)
+        when id == AVI_ID_LIST && sz >= 4 && avi_u32(data, body) == AVI_ID_HDRL:
+            let rc: I32 = avi_hdrl(data, n, ctx, body + 4, body + sz, tracks)
+            when rc != 0:
+                return -1
+            return 0
+        pos = avi_next(body, sz)
+    return -1
+
+fn avi_hdrl(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tracks: Ptr) -> I32:
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return 0
+        let body: I32 = avi_chunk(data, n, ctx, pos, end)
+        when body < 0:
+            return -1
+        let id: I32 = avi_cget(ctx, AVI_C_EID)
+        let sz: I32 = avi_cget(ctx, AVI_C_ESZ)
+        when id == AVI_ID_LIST && sz >= 4 && avi_u32(data, body) == AVI_ID_STRL:
+            let idx: I32 = avi_cget(ctx, AVI_C_NSTR)
+            when idx >= AVI_MAX_STREAMS:
+                return -1
+            let rc: I32 = avi_strl(data, n, ctx, body + 4, body + sz, tracks, idx)
+            when rc != 0:
+                return -1
+            avi_cset(ctx, AVI_C_NSTR, idx + 1)
+        pos = avi_next(body, sz)
+    return 0
+
+# 一条 strl：strh 定类型与时基，strf 定编码参数。两者都必须恰好出现一次。
+fn avi_strl(data: Ptr, n: I32, ctx: Ptr, start: I32, end: I32, tracks: Ptr, idx: I32) -> I32:
+    let tp: Ptr = avi_stream_at(tracks, idx)
+    ptr_memset(tp, 0, AVI_STREAM_SIZE as U64)
+    let hs: I32 = 0
+    let fs: I32 = 0
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            break
+        let body: I32 = avi_chunk(data, n, ctx, pos, end)
+        when body < 0:
+            return -1
+        let id: I32 = avi_cget(ctx, AVI_C_EID)
+        let sz: I32 = avi_cget(ctx, AVI_C_ESZ)
+        when id == AVI_ID_STRH:
+            when sz < 56:
+                return -1
+            let typ: I32 = avi_u32(data, body)
+            (*(tp as *AviStream)).stype = 0 as U32
+            when typ == AVI_ID_VIDS:
+                (*(tp as *AviStream)).stype = 1 as U32
+            when typ == AVI_ID_AUDS:
+                (*(tp as *AviStream)).stype = 2 as U32
+            (*(tp as *AviStream)).handler = avi_u32(data, body + 4) as U32
+            (*(tp as *AviStream)).scale = avi_u32(data, body + 20) as U32
+            (*(tp as *AviStream)).rate = avi_u32(data, body + 24) as U32
+            (*(tp as *AviStream)).start = avi_u32(data, body + 28) as U32
+            (*(tp as *AviStream)).length = avi_u32(data, body + 32) as U32
+            hs = 1
+        when id == AVI_ID_STRF:
+            when sz < 16:
+                return -1
+            when avi_cget(ctx, AVI_C_EID) == AVI_ID_STRF && (*(tp as *AviStream)).stype == 1 as U32:
+                # BITMAPINFOHEADER：宽高是有符号 32 位，负高 = 自上而下
+                let bw: I32 = avi_u32(data, body + 4)
+                let bh: I32 = avi_u32(data, body + 8)
+                when bw <= 0 || bh == 0:
+                    return -1
+                when bh < 0:
+                    bh = 0 - bh
+                (*(tp as *AviStream)).w = bw as U32
+                (*(tp as *AviStream)).h = bh as U32
+                (*(tp as *AviStream)).comp = avi_u32(data, body + 16) as U32
+            when (*(tp as *AviStream)).stype == 2 as U32:
+                # WAVEFORMATEX：tag/ch/rate/bitcount
+                let tg: I32 = avi_u16(data, body)
+                (*(tp as *AviStream)).atag = tg as U32
+                (*(tp as *AviStream)).achan = avi_u16(data, body + 2) as U32
+                (*(tp as *AviStream)).arate = avi_u32(data, body + 4) as U32
+                (*(tp as *AviStream)).bits = avi_u16(data, body + 14) as U32
+                # WAVEFORMATEXTENSIBLE（0xFFFE）：真正的格式在 SubFormat GUID 的头两字节
+                # （1 = PCM、3 = IEEE float）。不解析它，24-bit 这类常见档会整份明拒。
+                when tg == 65534 && sz >= 40:
+                    (*(tp as *AviStream)).atag = avi_u16(data, body + 24) as U32
+            fs = 1
+        pos = avi_next(body, sz)
+    when hs == 0 || fs == 0:
+        return -1
+    return 0
+
+# ----------------------------------------------------------------
+# 六、选流与严格性
+# ----------------------------------------------------------------
+# 音轨能不能解：PCM 整数 8/16/24/32 或浮点 32/64，声道与采样率在册。
+fn avi_is_pcm(s: AviStream) -> Bool:
+    when s.achan == 0 as U32 || s.achan > HUB_AUDIO_MAX_CH as U32:
+        return false
+    when s.arate == 0 as U32 || s.arate > 1000000 as U32:
+        return false
+    let bits: I32 = s.bits as I32
+    # 只收夹具钉住的位深；8-bit 的 WAVE 口径是**无符号**（与 Matroska 的有符号相反），
+    # 没有夹具就不猜，明拒。
+    when s.atag == 1 as U32:
+        return bits == 16 || bits == 24
+    when s.atag == 3 as U32:
+        return bits == 32
+    return false
+
+# 恰好一条 MJPG 视频；最多一条 PCM 音轨；其它类型一律拒。
+fn avi_select(ctx: Ptr, tracks: Ptr) -> I32:
+    let nstr: I32 = avi_cget(ctx, AVI_C_NSTR)
+    let nv: I32 = 0
+    let na: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= nstr:
+            break
+        let s: AviStream = *(avi_stream_at(tracks, i) as *AviStream)
+        when s.stype == 1 as U32:
+            when nv > 0:
+                return -1
+            when s.handler != AVI_ID_MJPG as U32 || s.comp != AVI_ID_MJPG as U32:
+                return -1
+            when s.w == 0 as U32 || s.h == 0 as U32:
+                return -1
+            when s.start != 0 as U32:
+                return -1                 # 首帧不在 0：HubVideo 从 0 起播，表达不出来
+            when avi_frame_us(s) < 0:
+                return -1
+            avi_cset(ctx, AVI_C_VID, i)
+            nv = nv + 1
+        else when s.stype == 2 as U32:
+            when na > 0:
+                return -1
+            when avi_is_pcm(s) == false:
+                return -1
+            avi_cset(ctx, AVI_C_AUD, i)
+            na = na + 1
+        else:
+            return -1                     # 未知流类型：不静默丢
+        i = i + 1
+    when nv != 1:
+        return -1
+    return 0
+
+# 每帧时长（µs）：scale/rate 秒，四舍五入。I64 里算，越 U32 明拒。
+fn avi_frame_us(s: AviStream) -> I32:
+    let scale: I64 = s.scale as I64
+    let rate: I64 = s.rate as I64
+    when rate <= 0 as I64 || scale <= 0 as I64:
+        return -1
+    let us: I64 = ((1000000 as I64) * scale + rate / 2 as I64) / rate
+    when us <= 0 as I64 || us > 4294967295 as I64:
+        return -1
+    return us as I32
+
+# 音轨起始（µs）：dwStart × scale / rate 秒。start=0 是常见档。
+fn avi_audio_start_us(s: AviStream) -> I64:
+    when s.start == 0 as U32:
+        return 0 as I64
+    let num: I64 = (s.start as I64) * (s.scale as I64) * 1000000 as I64
+    let den: I64 = s.rate as I64
+    when den <= 0 as I64:
+        return -1 as I64
+    return (num + den / 2 as I64) / den
+
+# ----------------------------------------------------------------
+# 七、movi 遍历（可嵌套 LIST rec ）
+# ----------------------------------------------------------------
+# 第一趟只数；第二趟写产物。两种模式共用同一段块解析。
+fn avi_movi(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, start: I32, end: I32, fill: Bool) -> I32:
+    let pos: I32 = start
+    loop:
+        when pos >= end:
+            return 0
+        let body: I32 = avi_chunk(data, n, ctx, pos, end)
+        when body < 0:
+            return -1
+        let id: I32 = avi_cget(ctx, AVI_C_EID)
+        let sz: I32 = avi_cget(ctx, AVI_C_ESZ)
+        when id == AVI_ID_LIST && sz >= 4:
+            let typ: I32 = avi_u32(data, body)
+            when typ == AVI_ID_REC:
+                let rc: I32 = avi_movi(data, n, ctx, tracks, body + 4, body + sz, fill)
+                when rc != 0:
+                    return -1
+            # movi 里只认 rec 分组；其它 LIST 不是数据，按大小跳过
+        else when id == AVI_ID_JUNK:
+            # 跳过
+            let dummy: I32 = 0
+        else:
+            let rc2: I32 = avi_data_chunk(ctx, tracks, data, body, sz, id, fill)
+            when rc2 != 0:
+                return -1
+        pos = avi_next(body, sz)
+    return 0
+
+fn avi_data_chunk(ctx: Ptr, tracks: Ptr, data: Ptr, body: I32, sz: I32, id: I32, fill: Bool) -> I32:
+    # 流号 = 前两个 ASCII 数字；种类 = 后两个字节
+    let b0: I32 = id & 255
+    let b1: I32 = (id >> 8) & 255
+    when b0 < 48 || b0 > 57 || b1 < 48 || b1 > 57:
+        return -1
+    let no: I32 = (b0 - 48) * 10 + (b1 - 48)
+    let kind: I32 = (id >> 16) & 65535
+    let nstr: I32 = avi_cget(ctx, AVI_C_NSTR)
+    when no < 0 || no >= nstr:
+        return -1                         # 块引用了没登记的流
+    let s: AviStream = *(avi_stream_at(tracks, no) as *AviStream)
+    let sel: I32 = avi_cget(ctx, AVI_C_SEL)
+    when sel >= 0 && no != sel:
+        return 0                      # 单轨入口：别的流原样跳过
+    let vid: I32 = avi_cget(ctx, AVI_C_VID)
+    let aud: I32 = avi_cget(ctx, AVI_C_AUD)
+    when no == vid:
+        when kind != AVI_K_DC:
+            return -1                     # 未压缩/调色板块不等于 MJPG 帧
+        return avi_take_video(ctx, s, data, body, sz, fill)
+    when no == aud:
+        when kind != AVI_K_WB:
+            return -1
+        return avi_take_audio(ctx, s, data, body, sz, fill)
+    return -1                             # 不在选中集合里的流不该有数据块
+
+# ----------------------------------------------------------------
+# 八、取帧 / 取样本
+# ----------------------------------------------------------------
+fn avi_take_video(ctx: Ptr, s: AviStream, data: Ptr, off: I32, len: I32, fill: Bool) -> I32:
+    when fill == false:
+        when avi_cget(ctx, AVI_C_NFRAME) == 0:
+            # 首帧先解一张取证画布与通道
+            let ip: Ptr = jpeg_decode(hub_ptr_add(data, off), len)
+            when ip == null:
+                return -1
+            let im: HubImage = *(ip as *HubImage)
+            let w: I32 = im.width as I32
+            let h: I32 = im.height as I32
+            let ch: I32 = im.channels as I32
+            let depth: I32 = im.depth as I32
+            hub_image_free(im)
+            hub_free(ip)
+            when w != (s.w as I32) || h != (s.h as I32):
+                return -1
+            when depth != 8 || (ch != 1 && ch != 3):
+                return -1
+            avi_cset(ctx, AVI_C_FW, w)
+            avi_cset(ctx, AVI_C_FH, h)
+            avi_cset(ctx, AVI_C_CH, ch)
+            when ch == 1:
+                avi_cset(ctx, AVI_C_FMT, HUB_IMG_FMT_GRAY as I32)
+            else:
+                avi_cset(ctx, AVI_C_FMT, HUB_IMG_FMT_RGB as I32)
+        avi_cset(ctx, AVI_C_NFRAME, avi_cget(ctx, AVI_C_NFRAME) + 1)
+        return 0
+    let idx: I32 = avi_cget(ctx, AVI_C_VI)
+    let vp: Ptr = avi_cgetp(ctx, AVI_C_VP)
+    when vp == null:
+        return -1
+    let v: HubVideo = *(vp as *HubVideo)
+    when idx >= (v.frame_count as I32):
+        return -1
+    let ip: Ptr = jpeg_decode(hub_ptr_add(data, off), len)
+    when ip == null:
+        return -1
+    let im: HubImage = *(ip as *HubImage)
+    let bad: Bool = im.width != v.width || im.height != v.height || im.channels != v.channels || im.depth != v.depth || im.row_stride != v.row_stride
+    when bad:
+        hub_image_free(im)
+        hub_free(ip)
+        return -1
+    let dst: Ptr = hub_video_frame_ptr(v, idx as U32)
+    when dst == null:
+        hub_image_free(im)
+        hub_free(ip)
+        return -1
+    let y: I32 = 0
+    loop:
+        when y >= (v.height as I32):
+            break
+        hub_memcpy(hub_ptr_add(dst, y * (v.row_stride as I32)),
+                   hub_ptr_add(im.pixels.data, y * (im.row_stride as I32)),
+                   v.row_stride as U64)
+        y = y + 1
+    hub_image_free(im)
+    hub_free(ip)
+    avi_cset(ctx, AVI_C_VI, idx + 1)
+    return 0
+
+fn avi_take_audio(ctx: Ptr, s: AviStream, data: Ptr, off: I32, len: I32, fill: Bool) -> I32:
+    let bps: I32 = (s.bits as I32) / 8
+    let ch: I32 = s.achan as I32
+    when bps <= 0 || ch <= 0 || len % (bps * ch) != 0:
+        return -1
+    when fill == false:
+        avi_cset(ctx, AVI_C_ABYTES, avi_cget(ctx, AVI_C_ABYTES) + len)
+        return 0
+    let ap: Ptr = avi_cgetp(ctx, AVI_C_AP)
+    when ap == null:
+        return -1
+    let a: HubAudio = *(ap as *HubAudio)
+    let ai: I32 = avi_cget(ctx, AVI_C_AI)
+    let wrote: I32 = avi_pcm_into(s, data, off, len, a.samples.data, ai)
+    when wrote < 0:
+        return -1
+    avi_cset(ctx, AVI_C_AI, ai + wrote)
+    return 0
+
+# WAVEFORMATEX 的 PCM → f32：整数档走 hub_audio 的唯一一把尺子，浮点档原样/收窄。
+fn avi_pcm_into(s: AviStream, data: Ptr, off: I32, bytes: I32, dst: Ptr, doff: I32) -> I32:
+    let bits: I32 = s.bits as I32
+    let bps: I32 = bits / 8
+    let ch: I32 = s.achan as I32
+    when bps <= 0 || ch <= 0 || bytes % (bps * ch) != 0:
+        return -1
+    let ns: I32 = bytes / bps
+    let i: I32 = 0
+    loop:
+        when i >= ns:
+            break
+        let p: Ptr = hub_ptr_add(data, off + i * bps)
+        let o: Ptr = hub_ptr_add(dst, doff + i * 4)
+        let fv: F32 = 0.0 as F32
+        when s.atag == 3 as U32:
+            when bits == 32:
+                fv = *(p as *F32)
+            when bits == 64:
+                fv = (*(p as *F64)) as F32
+        else:
+            when bits == 16:
+                fv = hub_audio_d16(avi_i16le(p))
+            when bits == 24:
+                fv = hub_audio_d24(avi_i24le(p))
+            when bits == 32:
+                fv = hub_audio_d32(avi_i32le(p))
+        *(o as *F32) = fv
+        i = i + 1
+    return ns * 4
+
+# OpenDML：第一个 RIFF 之后可以跟若干 `RIFF 'AVIX'` 段，每段里又有自己的 movi。
+# 逐段顺序走，块按出现顺序喂给同一组流（帧/样本的顺序就是存储顺序）。
+fn avi_all_movi(data: Ptr, n: I32, ctx: Ptr, tracks: Ptr, fill: Bool) -> I32:
+    let seg: I32 = 0
+    loop:
+        when seg + 12 > n:
+            return 0
+        when avi_u32(data, seg) != AVI_ID_RIFF:
+            return -1
+        let typ: I32 = avi_u32(data, seg + 8)
+        when seg == 0:
+            when typ != AVI_ID_AVI:
+                return -1
+        else:
+            when typ != AVI_ID_AVIX:
+                return -1
+        let sz: I32 = avi_u32(data, seg + 4)
+        let rend: I64 = (seg as I64) + 8 as I64
+        when sz <= 0:
+            return -1
+        let stop: I64 = rend + (sz as I64)
+        when stop > (n as I64):
+            return -1
+        let pos: I32 = seg + 12
+        let end: I32 = stop as I32
+        loop:
+            when pos >= end:
+                break
+            let body: I32 = avi_chunk(data, n, ctx, pos, end)
+            when body < 0:
+                return -1
+            let id: I32 = avi_cget(ctx, AVI_C_EID)
+            let bsz: I32 = avi_cget(ctx, AVI_C_ESZ)
+            when id == AVI_ID_LIST && bsz >= 4 && avi_u32(data, body) == AVI_ID_MOVI:
+                let rc: I32 = avi_movi(data, n, ctx, tracks, body + 4, body + bsz, fill)
+                when rc != 0:
+                    return -1
+            pos = avi_next(body, bsz)
+        seg = end
+    return 0
+
+# 第一趟之后建产物：画布取首帧证实的尺寸，音轨按容器字节数换算成 f32 帧数。
+fn avi_alloc(ctx: Ptr, tracks: Ptr) -> I32:
+    let nf: I32 = avi_cget(ctx, AVI_C_NFRAME)
+    when nf <= 0:
+        return -1
+    let w: I32 = avi_cget(ctx, AVI_C_FW)
+    let h: I32 = avi_cget(ctx, AVI_C_FH)
+    let ch: I32 = avi_cget(ctx, AVI_C_CH)
+    let fmt: I32 = avi_cget(ctx, AVI_C_FMT)
+    when w <= 0 || h <= 0 || (ch != 1 && ch != 3):
+        return -1
+    let v: HubVideo = hub_video_create(w as U32, h as U32, nf as U32, ch as U8, 8 as U8, fmt as U8)
+    when hub_video_ok(v as Ptr) == false:
+        return -1
+    let vp: Ptr = hub_calloc(1, HUB_VIDEO_SIZE as U64)
+    when vp == null:
+        return -1
+    *(vp as *HubVideo) = v
+    avi_csetp(ctx, AVI_C_VP, vp)
+    return avi_alloc_audio(ctx, tracks)
+
+# 音轨产物：容器字节数 ÷ 每帧字节数 = 帧数，样本区按 f32 分配。
+fn avi_alloc_audio(ctx: Ptr, tracks: Ptr) -> I32:
+    let ai: I32 = avi_cget(ctx, AVI_C_AUD)
+    when ai < 0:
+        return 0
+    let s: AviStream = *(avi_stream_at(tracks, ai) as *AviStream)
+    let bps: I32 = (s.bits as I32) / 8
+    let bytes: I32 = avi_cget(ctx, AVI_C_ABYTES)
+    when bps <= 0 || bytes % (bps * (s.achan as I32)) != 0:
+        return -1
+    let frames: I32 = bytes / (bps * (s.achan as I32))
+    let a: HubAudio = hub_audio_empty_layout(s.arate as I32, s.achan as I32, frames, HUB_AUDIO_LAYOUT_UNDECLARED)
+    when frames > 0 && a.samples.data == null:
+        return -1
+    let ap: Ptr = hub_calloc(1, HUB_AUDIO_SIZE as U64)
+    when ap == null:
+        slice_free(a.samples)
+        return -1
+    *(ap as *HubAudio) = a
+    avi_csetp(ctx, AVI_C_AP, ap)
+    return 0
+
+# 第二趟之后：恒定时基写进延时表，音轨挂到视频上（唯一写入者是 attach_audio）。
+fn avi_finalize(ctx: Ptr, tracks: Ptr) -> I32:
+    let vp: Ptr = avi_cgetp(ctx, AVI_C_VP)
+    when vp == null:
+        return -1
+    let vi: I32 = avi_cget(ctx, AVI_C_VID)
+    when vi < 0:
+        return -1
+    let vs: AviStream = *(avi_stream_at(tracks, vi) as *AviStream)
+    let fus: I32 = avi_frame_us(vs)
+    when fus < 0:
+        return -1
+    let v: HubVideo = *(vp as *HubVideo)
+    let nf: I32 = v.frame_count as I32
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        when hub_video_set_delay(v, i as U32, fus as U32) != 0:
+            return -1
+        i = i + 1
+    let ap: Ptr = avi_cgetp(ctx, AVI_C_AP)
+    when ap != null:
+        let ai: I32 = avi_cget(ctx, AVI_C_AUD)
+        when ai < 0:
+            return -1
+        let s: AviStream = *(avi_stream_at(tracks, ai) as *AviStream)
+        let start: I64 = avi_audio_start_us(s)
+        when start < 0 as I64:
+            return -1
+        let a: HubAudio = *(ap as *HubAudio)
+        when hub_video_attach_audio(vp, start as U64, a) != 0:
+            return -1
+        slice_free(a.samples)
+        hub_free(ap)
+        avi_csetp(ctx, AVI_C_AP, null)
+    return 0
+
+# ----------------------------------------------------------------
+# 九、入口
+# ----------------------------------------------------------------
+fn avi_release(ctx: Ptr):
+    when ctx == null:
+        return
+    let vp: Ptr = avi_cgetp(ctx, AVI_C_VP)
+    when vp != null:
+        hub_video_free(*(vp as *HubVideo))
+        hub_free(vp)
+    let ap: Ptr = avi_cgetp(ctx, AVI_C_AP)
+    when ap != null:
+        let asl: HubSlice = (*(ap as *HubAudio)).samples
+        slice_free(asl)
+        hub_free(ap)
+    hub_free(ctx)
+    return
+
+fn avi_decode(data: Ptr, n: I32) -> Ptr:
+    when data == null || n < 12:
+        return null
+    let ctx: Ptr = hub_calloc(1, AVI_C_SIZE as U64)
+    when ctx == null:
+        return null
+    avi_ctx_init(ctx)
+    let tracks: Ptr = hub_calloc(AVI_MAX_STREAMS as U64, AVI_STREAM_SIZE as U64)
+    let rc: I32 = 0
+    when tracks == null:
+        rc = -1
+    when rc == 0:
+        rc = avi_head(data, n, ctx)
+    when rc == 0:
+        rc = avi_find_hdrl(data, n, ctx, tracks)
+    when rc == 0:
+        rc = avi_select(ctx, tracks)
+    when rc == 0:
+        rc = avi_all_movi(data, n, ctx, tracks, false)
+    when rc == 0:
+        rc = avi_alloc(ctx, tracks)
+    when rc == 0:
+        rc = avi_all_movi(data, n, ctx, tracks, true)
+    when rc == 0:
+        rc = avi_finalize(ctx, tracks)
+    let vp: Ptr = null
+    when rc == 0:
+        vp = avi_cgetp(ctx, AVI_C_VP)
+        avi_csetp(ctx, AVI_C_VP, null)
+    avi_release(ctx)
+    when tracks != null:
+        hub_free(tracks)
+    return vp
+
+# ----------------------------------------------------------------
+# 十、写侧：HubVideo → AVI（RIFF）
+# ----------------------------------------------------------------
+# 能表达出来的才写，表达不出来的**明拒**（空切片），不产自家读手读不回的字节：
+#   · AVI 只有恒定帧率：所有帧延时必须相等且非 0（比例写成 scale=延时µs / rate=1e6，
+#     读回逐 µs 精确）；
+#   · AVI 没有字幕轨：带字幕的视频明拒（不静默丢）；
+#   · JPEG 编码器只收灰度/RGB：RGBA 帧明拒。
+# 音轨写 16-bit PCM 小端（f32 → hub_audio_q16，唯一那把尺子），并按视频帧交错：
+# 第 i 帧后面跟它那一份音频，总量按剩余帧均分、对齐到 block align。
+fn avi_w8(p: Ptr, pos: I32, b: I32) -> I32:
+    ptr_write_u8(ptr_add(p, pos), b as U8)
+    return pos + 1
+
+fn avi_w16le(p: Ptr, pos: I32, v: I32) -> I32:
+    let q: I32 = avi_w8(p, pos, v & 255)
+    return avi_w8(p, q, (v >> 8) & 255)
+
+fn avi_w32le(p: Ptr, pos: I32, v: I32) -> I32:
+    let q: I32 = avi_w16le(p, pos, v & 65535)
+    return avi_w16le(p, q, (v >> 16) & 65535)
+
+# 一整个块：ID + 大小 + 载荷 + 奇偶填充；交回下一块位置。
+fn avi_wchunk(p: Ptr, pos: I32, tag: I32, src: Ptr, len: I32) -> I32:
+    let q: I32 = avi_w32le(p, pos, tag)
+    q = avi_w32le(p, q, len)
+    when len > 0:
+        ptr_memcpy(ptr_add(p, q), src, len as U64)
+    q = q + len
+    when (len & 1) != 0:
+        q = avi_w8(p, q, 0)
+    return q
+
+# 一帧 JPEG 编码失败的统一出口：把已编出来的那些数据区还掉。
+fn avi_free_encoded(fsl: Ptr, upto: I32):
+    let i: I32 = 0
+    loop:
+        when i >= upto:
+            break
+        let sl: HubSlice = *(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice)
+        slice_free(sl)
+        i = i + 1
+    return
+
+fn avi_encode(v_in: Ptr) -> HubSlice:
+    let empty: HubSlice = slice_create(1 as U8, 0)
+    when v_in == null:
+        return empty
+    when hub_video_ok(v_in) == false:
+        return empty
+    let v: HubVideo = *(v_in as *HubVideo)
+    when v.frame_count == 0 as U32 || v.width == 0 as U32 || v.height == 0 as U32:
+        return empty
+    when v.channels != 1 as U8 && v.channels != 3 as U8:
+        return empty
+    when v.subs.len != 0 as U32:
+        return empty
+    let nf: I32 = v.frame_count as I32
+    let d0: U32 = hub_video_delay(v, 0 as U32)
+    when d0 == 0 as U32:
+        return empty
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        when hub_video_delay(v, i as U32) != d0:
+            return empty
+        i = i + 1
+    let has_a: Bool = v.audio.len > 0 as U32
+    let ach: I32 = v.audio_channels as I32
+    let arate: I32 = v.audio_rate as I32
+    when has_a && (ach <= 0 || ach > HUB_AUDIO_MAX_CH || arate <= 0 || arate > 1000000):
+        return empty
+    # ---- 逐帧 JPEG 编码（先编完再算总长；失败就整份不写）----
+    let fsl: Ptr = hub_calloc(nf as U64, HUB_SLICE_SIZE as U64)
+    when fsl == null:
+        return empty
+    let vbytes: I64 = 0 as I64
+    let vmax: I32 = 0
+    let ok: Bool = true
+    # 4:4:4（j_enc_ssm=3）：AVI 的 MJPEG 帧就是最终像素，色度再抽一次样会把
+    # 饱和色边缘糊掉（8×6 的小帧上实测 maxdiff 50+）。用完恢复原值，不留全局副作用。
+    let old_ssm: I32 = j_enc_ssm
+    j_enc_ssm = 3
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        let img: HubImage = hub_video_frame(v, i as U32)
+        let sl: HubSlice = jpeg_encode(img)
+        when sl.len == 0:
+            ok = false
+        else:
+            *(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice) = sl
+            vbytes = vbytes + (sl.len as I64)
+            when (sl.len as I32) > vmax:
+                vmax = sl.len as I32
+        i = i + 1
+    j_enc_ssm = old_ssm
+    when ok == false:
+        avi_free_encoded(fsl, nf)
+        hub_free(fsl)
+        return empty
+    when vbytes > 2147483000 as I64:
+        avi_free_encoded(fsl, nf)
+        hub_free(fsl)
+        return empty
+    # ---- 音轨分块计划 ----
+    let alen: I32 = ach * 2
+    let ab: I32 = 0
+    when has_a:
+        ab = (v.audio.len as I32) / 2
+        when ab <= 0 || ab % alen != 0:
+            avi_free_encoded(fsl, nf)
+            hub_free(fsl)
+            return empty
+    let aper: I32 = 0
+    when has_a:
+        aper = ab / nf
+        aper = aper - (aper % alen)
+    # ---- 精确布局 ----
+    let vstrl: I32 = 8 + 4 + (8 + 56) + (8 + 40)
+    let astrl: I32 = 0
+    when has_a:
+        astrl = 8 + 4 + (8 + 56) + (8 + 16)
+    let nstreams: I32 = 1
+    when has_a:
+        nstreams = 2
+    let hdrl: I32 = 4 + (8 + 56) + vstrl + astrl
+    let movi: I32 = 4
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        let vl: I32 = (*(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice)).len as I32
+        movi = movi + 8 + vl + (vl & 1)
+        let asz: I32 = 0
+        when has_a:
+            when i < nf - 1:
+                asz = aper
+            else:
+                asz = ab - aper * (nf - 1)
+        when asz > 0:
+            movi = movi + 8 + asz + (asz & 1)
+        i = i + 1
+    let nidx: I32 = 0
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        nidx = nidx + 1
+        let asz2: I32 = 0
+        when has_a:
+            when i < nf - 1:
+                asz2 = aper
+            else:
+                asz2 = ab - aper * (nf - 1)
+        when asz2 > 0:
+            nidx = nidx + 1
+        i = i + 1
+    let total: I64 = 12 as I64 + (8 as I64 + hdrl as I64) + (8 as I64 + movi as I64) + (8 as I64 + (nidx as I64) * 16 as I64)
+    when total > 2147483647 as I64:
+        avi_free_encoded(fsl, nf)
+        hub_free(fsl)
+        return empty
+    let out: HubSlice = slice_create(1 as U8, total as I32)
+    when out.data == null:
+        avi_free_encoded(fsl, nf)
+        hub_free(fsl)
+        return empty
+    let p: Ptr = out.data
+    # ---- 文件头 + hdrl ----
+    let pos: I32 = avi_w32le(p, 0, AVI_ID_RIFF)
+    pos = avi_w32le(p, pos, (total as I32) - 8)
+    pos = avi_w32le(p, pos, AVI_ID_AVI)
+    pos = avi_w32le(p, pos, AVI_ID_LIST)
+    pos = avi_w32le(p, pos, hdrl)
+    pos = avi_w32le(p, pos, AVI_ID_HDRL)
+    # avih
+    pos = avi_w32le(p, pos, 0x68697661)          # 'avih'
+    pos = avi_w32le(p, pos, 56)
+    pos = avi_w32le(p, pos, d0 as I32)           # µs/帧
+    pos = avi_w32le(p, pos, 0)                   # 最大码率（不填）
+    pos = avi_w32le(p, pos, 0)                   # padding
+    pos = avi_w32le(p, pos, 0x10)                # AVIF_HASINDEX
+    pos = avi_w32le(p, pos, nf)
+    pos = avi_w32le(p, pos, 0)                   # initial frames
+    pos = avi_w32le(p, pos, nstreams)
+    pos = avi_w32le(p, pos, vmax)
+    pos = avi_w32le(p, pos, v.width as I32)
+    pos = avi_w32le(p, pos, v.height as I32)
+    pos = avi_w32le(p, pos, 0)
+    pos = avi_w32le(p, pos, 0)
+    pos = avi_w32le(p, pos, 0)
+    pos = avi_w32le(p, pos, 0)
+    # 视频 strl
+    pos = avi_w32le(p, pos, AVI_ID_LIST)
+    pos = avi_w32le(p, pos, vstrl - 8)
+    pos = avi_w32le(p, pos, AVI_ID_STRL)
+    pos = avi_w32le(p, pos, AVI_ID_STRH)
+    pos = avi_w32le(p, pos, 56)
+    pos = avi_w32le(p, pos, AVI_ID_VIDS)
+    pos = avi_w32le(p, pos, AVI_ID_MJPG)
+    pos = avi_w32le(p, pos, 0)                   # flags
+    pos = avi_w16le(p, pos, 0)                   # priority
+    pos = avi_w16le(p, pos, 0)                   # language
+    pos = avi_w32le(p, pos, 0)                   # initial frames
+    pos = avi_w32le(p, pos, d0 as I32)           # scale
+    pos = avi_w32le(p, pos, 1000000)             # rate
+    pos = avi_w32le(p, pos, 0)                   # start
+    pos = avi_w32le(p, pos, nf)                  # length
+    pos = avi_w32le(p, pos, vmax)                # suggested buffer
+    pos = avi_w32le(p, pos, -1)                  # quality
+    pos = avi_w32le(p, pos, 0)                   # sample size
+    pos = avi_w16le(p, pos, 0)                   # rcFrame
+    pos = avi_w16le(p, pos, 0)
+    pos = avi_w16le(p, pos, v.width as I32)
+    pos = avi_w16le(p, pos, v.height as I32)
+    # 视频 strf：BITMAPINFOHEADER
+    pos = avi_w32le(p, pos, AVI_ID_STRF)
+    pos = avi_w32le(p, pos, 40)
+    pos = avi_w32le(p, pos, 40)                  # biSize
+    pos = avi_w32le(p, pos, v.width as I32)
+    pos = avi_w32le(p, pos, v.height as I32)
+    pos = avi_w16le(p, pos, 1)                   # biPlanes
+    pos = avi_w16le(p, pos, (v.channels as I32) * 8)
+    pos = avi_w32le(p, pos, AVI_ID_MJPG)         # biCompression
+    pos = avi_w32le(p, pos, vmax)                # biSizeImage
+    pos = avi_w32le(p, pos, 0)
+    pos = avi_w32le(p, pos, 0)
+    pos = avi_w32le(p, pos, 0)
+    pos = avi_w32le(p, pos, 0)
+    # 音频 strl
+    when has_a:
+        pos = avi_w32le(p, pos, AVI_ID_LIST)
+        pos = avi_w32le(p, pos, astrl - 8)
+        pos = avi_w32le(p, pos, AVI_ID_STRL)
+        pos = avi_w32le(p, pos, AVI_ID_STRH)
+        pos = avi_w32le(p, pos, 56)
+        pos = avi_w32le(p, pos, AVI_ID_AUDS)
+        pos = avi_w32le(p, pos, 0)               # handler
+        pos = avi_w32le(p, pos, 0)               # flags
+        pos = avi_w16le(p, pos, 0)
+        pos = avi_w16le(p, pos, 0)
+        pos = avi_w32le(p, pos, 0)               # initial
+        pos = avi_w32le(p, pos, 1)               # scale
+        pos = avi_w32le(p, pos, arate)           # rate
+        pos = avi_w32le(p, pos, 0)               # start
+        pos = avi_w32le(p, pos, ab / alen)       # length（帧数）
+        pos = avi_w32le(p, pos, 1024)            # suggested
+        pos = avi_w32le(p, pos, -1)              # quality
+        pos = avi_w32le(p, pos, alen)            # sample size
+        pos = avi_w16le(p, pos, 0)
+        pos = avi_w16le(p, pos, 0)
+        pos = avi_w16le(p, pos, 0)
+        pos = avi_w16le(p, pos, 0)
+        pos = avi_w32le(p, pos, AVI_ID_STRF)
+        pos = avi_w32le(p, pos, 16)
+        pos = avi_w16le(p, pos, 1)               # WAVE_FORMAT_PCM
+        pos = avi_w16le(p, pos, ach)
+        pos = avi_w32le(p, pos, arate)
+        pos = avi_w32le(p, pos, arate * alen)    # 平均字节率
+        pos = avi_w16le(p, pos, alen)            # block align
+        pos = avi_w16le(p, pos, 16)              # bits
+    # ---- movi ----
+    pos = avi_w32le(p, pos, AVI_ID_LIST)
+    pos = avi_w32le(p, pos, movi)
+    let movi_data: I32 = pos + 4
+    pos = avi_w32le(p, pos, AVI_ID_MOVI)
+    let idx: Ptr = hub_calloc((nidx * 4) as U64, 4 as U64)   # tag/flags/off/size 四格
+    when idx == null:
+        slice_free(out)
+        avi_free_encoded(fsl, nf)
+        hub_free(fsl)
+        return empty
+    let ie: I32 = 0
+    let aoff: I32 = 0
+    i = 0
+    loop:
+        when i >= nf:
+            break
+        let sl: HubSlice = *(hub_ptr_add(fsl, i * HUB_SLICE_SIZE) as *HubSlice)
+        let vl: I32 = sl.len as I32
+        let cpos: I32 = pos
+        pos = avi_wchunk(p, pos, 0x63643030, sl.data, vl)   # '00dc'
+        ptr_write_i32(hub_ptr_add(idx, ie * 16), 0x63643030)
+        ptr_write_i32(hub_ptr_add(idx, ie * 16 + 4), 0x10)
+        ptr_write_i32(hub_ptr_add(idx, ie * 16 + 8), cpos - movi_data)
+        ptr_write_i32(hub_ptr_add(idx, ie * 16 + 12), vl)
+        ie = ie + 1
+        let asz: I32 = 0
+        when has_a:
+            when i < nf - 1:
+                asz = aper
+            else:
+                asz = ab - aper * (nf - 1)
+        when asz > 0:
+            let cpos2: I32 = pos
+            pos = avi_w32le(p, pos, 0x62773130)             # '01wb'
+            pos = avi_w32le(p, pos, asz)
+            let k: I32 = 0
+            loop:
+                when k >= asz / 2:
+                    break
+                let fv: F32 = *(hub_ptr_add(v.audio.data, (aoff + k) * 4) as *F32)
+                pos = avi_w16le(p, pos, hub_audio_q16(fv))
+                k = k + 1
+            aoff = aoff + asz / 2
+            when (asz & 1) != 0:
+                pos = avi_w8(p, pos, 0)
+            ptr_write_i32(hub_ptr_add(idx, ie * 16), 0x62773130)
+            ptr_write_i32(hub_ptr_add(idx, ie * 16 + 4), 0x10)
+            ptr_write_i32(hub_ptr_add(idx, ie * 16 + 8), cpos2 - movi_data)
+            ptr_write_i32(hub_ptr_add(idx, ie * 16 + 12), asz)
+            ie = ie + 1
+        i = i + 1
+    # ---- idx1 ----
+    pos = avi_w32le(p, pos, AVI_ID_IDX1)
+    pos = avi_w32le(p, pos, nidx * 16)
+    let k2: I32 = 0
+    loop:
+        when k2 >= nidx:
+            break
+        pos = avi_w32le(p, pos, ptr_read_i32(hub_ptr_add(idx, k2 * 16)))
+        pos = avi_w32le(p, pos, ptr_read_i32(hub_ptr_add(idx, k2 * 16 + 4)))
+        pos = avi_w32le(p, pos, ptr_read_i32(hub_ptr_add(idx, k2 * 16 + 8)))
+        pos = avi_w32le(p, pos, ptr_read_i32(hub_ptr_add(idx, k2 * 16 + 12)))
+        k2 = k2 + 1
+    hub_free(idx)
+    avi_free_encoded(fsl, nf)
+    hub_free(fsl)
+    when pos != total:
+        slice_free(out)
+        return empty             # 自检：布局算的和写出来的必须相等
+    out.len = total as U32
+    return out
+
+# 第一条音轨 → HubAudio（堆单元；样本区由调用方 slice_free）。
+# 与 mkv_audio / mp4_audio 同一契约：视频是什么编码都不管（只跳过非选中流的块）。
+fn avi_audio(data: Ptr, n: I32) -> Ptr:
+    when data == null || n < 12:
+        return null
+    let ctx: Ptr = hub_calloc(1, AVI_C_SIZE as U64)
+    when ctx == null:
+        return null
+    avi_ctx_init(ctx)
+    let tracks: Ptr = hub_calloc(AVI_MAX_STREAMS as U64, AVI_STREAM_SIZE as U64)
+    let rc: I32 = 0
+    when tracks == null:
+        rc = -1
+    when rc == 0:
+        rc = avi_head(data, n, ctx)
+    when rc == 0:
+        rc = avi_find_hdrl(data, n, ctx, tracks)
+    let ai: I32 = -1
+    when rc == 0:
+        ai = avi_first_audio(ctx, tracks)
+        when ai < 0:
+            rc = -1
+    when rc == 0:
+        let s: AviStream = *(avi_stream_at(tracks, ai) as *AviStream)
+        when avi_is_pcm(s) == false:
+            rc = -1
+        else:
+            avi_cset(ctx, AVI_C_SEL, ai)
+            avi_cset(ctx, AVI_C_AUD, ai)
+    when rc == 0:
+        rc = avi_all_movi(data, n, ctx, tracks, false)
+    when rc == 0:
+        rc = avi_alloc_audio(ctx, tracks)
+    when rc == 0:
+        rc = avi_all_movi(data, n, ctx, tracks, true)
+    let ap: Ptr = null
+    when rc == 0:
+        ap = avi_cgetp(ctx, AVI_C_AP)
+        avi_csetp(ctx, AVI_C_AP, null)
+    avi_release(ctx)
+    when tracks != null:
+        hub_free(tracks)
+    return ap
+
+# 第一条音轨的下标；没有回 -1。
+fn avi_first_audio(ctx: Ptr, tracks: Ptr) -> I32:
+    let nstr: I32 = avi_cget(ctx, AVI_C_NSTR)
+    let i: I32 = 0
+    loop:
+        when i >= nstr:
+            return -1
+        when (*(avi_stream_at(tracks, i) as *AviStream)).stype == 2 as U32:
+            return i
+        i = i + 1
+    return -1
+
+fn avi_codec() -> Codec:
+    return codec_create("avi" as Ptr, "avi" as Ptr, "avi" as Ptr, avi_decode, avi_encode)

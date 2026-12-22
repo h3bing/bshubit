@@ -1,0 +1,397 @@
+# ================================================================
+# @title: HubMlOnnx — ONNX 权重（initializer）导入
+# @layer: L4-domain/ai-ml
+# @category: ai-ml
+# @description: 用最小的 protobuf 线格式解析器读 ONNX ModelProto：
+#   ModelProto.graph(7) → GraphProto.initializer(5)* → TensorProto。
+#   每个 initializer 变成 HubMlModel 的命名稠密参数：
+#   FLOAT/FLOAT16/BFLOAT16/DOUBLE → F32，INT32/INT64/UINT8/INT8/BOOL → I32；
+#   其它值类型整次失败（不猜）。**只取权重**，不读计算图（没有 ONNX 运行时）。
+# @related: core.bs, L1-base/hub_ptr.bs, L4-domain/system/hub_file.bs, L4-domain/ai-ml/hub_ml_model.bs, hub_tensor.bs
+# @ai_keywords: ONNX, 权重导入, protobuf, 模型互通, initializer, ai-ml
+# @usage: mp = hub_onnx_load(path); hub_ml_model_param_count(mp) …; hub_ml_model_free(mp)
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_ml_model.bs"
+import "L4-domain/ai-ml/hub_gguf.bs"
+
+# ----------------------------------------------------------------
+# 一、protobuf 线格式原语（带边界）
+# ----------------------------------------------------------------
+
+fn pb_varint(d: Ptr, pos: Ptr, end: I32) -> I64:
+    let v: I64 = 0
+    let shift: I32 = 0
+    loop:
+        let p: I32 = ptr_read_i32(pos)
+        when p >= end || shift > 63:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(d, p)) as I32
+        ptr_write_i32(pos, p + 1)
+        v = v | (((b & 127) as I64) << shift)
+        when (b & 128) == 0:
+            break
+        shift = shift + 7
+    return v
+
+# 跳过一个字段（wt 是线类型：0 varint / 1 64 位 / 2 长度定界 / 5 32 位）。
+fn pb_skip(d: Ptr, pos: Ptr, end: I32, wt: I32) -> I32:
+    when wt == 0:
+        pb_varint(d, pos, end)
+        return 0
+    when wt == 1:
+        ptr_write_i32(pos, ptr_read_i32(pos) + 8)
+        return 0
+    when wt == 5:
+        ptr_write_i32(pos, ptr_read_i32(pos) + 4)
+        return 0
+    when wt == 2:
+        let n: I64 = pb_varint(d, pos, end)
+        when n < 0 as I64:
+            return -1
+        ptr_write_i32(pos, ptr_read_i32(pos) + n as I32)
+        return 0
+    return -1
+
+# 把 src 的 n 字节追加进 *bufp（长度 *lenp、容量 *capp，容量不足时翻倍）。
+fn pb_append(bufp: Ptr, lenp: Ptr, capp: Ptr, src: Ptr, n: I32) -> I32:
+    let used: I32 = ptr_read_i32(lenp)
+    let cap: I32 = ptr_read_i32(capp)
+    let need: I32 = used + n
+    when need > cap:
+        let nc: I32 = cap
+        when nc <= 0:
+            nc = 16
+        loop:
+            when nc >= need:
+                break
+            nc = nc * 2
+        let nb: Ptr = ptr_calloc(nc as U64, 1 as U64)
+        when nb == 0 as Ptr:
+            return -1
+        let old: Ptr = *(bufp as *Ptr)
+        when old != 0 as Ptr:
+            when used > 0:
+                ptr_memcpy(nb, old, used as U64)
+            ptr_free(old)
+        *(bufp as *Ptr) = nb
+        ptr_write_i32(capp, nc)
+    ptr_memcpy(ptr_add(*(bufp as *Ptr), used), src, n as U64)
+    ptr_write_i32(lenp, need)
+    return 0
+
+# ----------------------------------------------------------------
+# 二、TensorProto → 稠密参数
+# ----------------------------------------------------------------
+# ONNX TensorProto 字段：1 dims, 2 data_type, 4 float_data, 5 int32_data,
+# 7 int64_data, 8 name, 9 raw_data。其余跳过。
+
+fn onnx_read_tensor(d: Ptr, start: I32, end: I32, mp: Ptr) -> I32:
+    let name: Ptr = 0 as Ptr
+    let dtype: I32 = 0
+    let dimsb: Ptr = ptr_calloc(8 as U64, 4 as U64)
+    when dimsb == 0 as Ptr:
+        return -1
+    let ndims: I32 = 0
+    let rawp: Ptr = 0 as Ptr
+    let rawlen: I32 = 0
+    let fp: Ptr = 0 as Ptr
+    let flen: I32 = 0
+    let ibufp: Ptr = ptr_calloc(8 as U64, 1 as U64)
+    let ilenp: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    let icapp: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    let lbufp: Ptr = ptr_calloc(8 as U64, 1 as U64)
+    let llenp: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    let lcapp: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    let posc: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when posc == 0 as Ptr:
+        ptr_free(dimsb)
+        return -1
+    ptr_write_i32(posc, start)
+    loop:
+        when ptr_read_i32(posc) >= end:
+            break
+        let key: I64 = pb_varint(d, posc, end)
+        let fnum: I32 = (key >> 3) as I32
+        let wt: I32 = (key & 7 as I64) as I32
+        let handled: Bool = false
+        when fnum == 1 && (wt == 2 || wt == 0):
+            handled = true
+            when wt == 2:
+                let n: I64 = pb_varint(d, posc, end)
+                let sub: Ptr = ptr_calloc(4 as U64, 1 as U64)
+                ptr_write_i32(sub, ptr_read_i32(posc))
+                let subend: I32 = ptr_read_i32(posc) + n as I32
+                loop:
+                    when ptr_read_i32(sub) >= subend || ndims >= 8:
+                        break
+                    *(ptr_add(dimsb, ndims * 4) as *I32) = pb_varint(d, sub, subend) as I32
+                    ndims = ndims + 1
+                ptr_write_i32(posc, subend)
+                ptr_free(sub)
+            else when wt == 0:
+                when ndims < 8:
+                    *(ptr_add(dimsb, ndims * 4) as *I32) = pb_varint(d, posc, end) as I32
+                    ndims = ndims + 1
+        when fnum == 2 && wt == 0:
+            handled = true
+            dtype = pb_varint(d, posc, end) as I32
+        when fnum == 4 && wt == 2:
+            handled = true
+            let n2: I64 = pb_varint(d, posc, end)
+            fp = ptr_add(d, ptr_read_i32(posc))
+            flen = n2 as I32
+            ptr_write_i32(posc, ptr_read_i32(posc) + n2 as I32)
+        when fnum == 5 && (wt == 2 || wt == 0):
+            handled = true
+            when wt == 2:
+                # packed：里面是变长 varint，逐个解码成固定的 I32 槽
+                let n3: I64 = pb_varint(d, posc, end)
+                let sub5: Ptr = ptr_calloc(4 as U64, 1 as U64)
+                ptr_write_i32(sub5, ptr_read_i32(posc))
+                let e5: I32 = ptr_read_i32(posc) + n3 as I32
+                loop:
+                    when ptr_read_i32(sub5) >= e5:
+                        break
+                    let v5: I64 = pb_varint(d, sub5, e5)
+                    let tmp5: Ptr = ptr_calloc(4 as U64, 1 as U64)
+                    ptr_write_i32(tmp5, v5 as I32)
+                    pb_append(ibufp, ilenp, icapp, tmp5, 4)
+                    ptr_free(tmp5)
+                ptr_write_i32(posc, e5)
+                ptr_free(sub5)
+            else:
+                let vv3: I64 = pb_varint(d, posc, end)
+                let tmp3: Ptr = ptr_calloc(4 as U64, 1 as U64)
+                ptr_write_i32(tmp3, vv3 as I32)
+                pb_append(ibufp, ilenp, icapp, tmp3, 4)
+                ptr_free(tmp3)
+        when fnum == 7 && (wt == 2 || wt == 0):
+            handled = true
+            when wt == 2:
+                let n4: I64 = pb_varint(d, posc, end)
+                let sub7: Ptr = ptr_calloc(4 as U64, 1 as U64)
+                ptr_write_i32(sub7, ptr_read_i32(posc))
+                let e7: I32 = ptr_read_i32(posc) + n4 as I32
+                loop:
+                    when ptr_read_i32(sub7) >= e7:
+                        break
+                    let v7: I64 = pb_varint(d, sub7, e7)
+                    let tmp7: Ptr = ptr_calloc(8 as U64, 1 as U64)
+                    ptr_write_i32(tmp7, v7 as I32)
+                    ptr_write_i32(ptr_add(tmp7, 4), (v7 >> 32) as I32)
+                    pb_append(lbufp, llenp, lcapp, tmp7, 8)
+                    ptr_free(tmp7)
+                ptr_write_i32(posc, e7)
+                ptr_free(sub7)
+            else:
+                let vv4: I64 = pb_varint(d, posc, end)
+                let tmp4: Ptr = ptr_calloc(8 as U64, 1 as U64)
+                ptr_write_i32(tmp4, vv4 as I32)
+                ptr_write_i32(ptr_add(tmp4, 4), (vv4 >> 32) as I32)
+                pb_append(lbufp, llenp, lcapp, tmp4, 8)
+                ptr_free(tmp4)
+        when fnum == 8 && wt == 2:
+            handled = true
+            let n5: I64 = pb_varint(d, posc, end)
+            # protobuf 字符串不带 NUL：拷一份带结尾的
+            name = ptr_calloc((n5 + 1 as I64) as U64, 1 as U64)
+            when name != 0 as Ptr:
+                ptr_memcpy(name, ptr_add(d, ptr_read_i32(posc)), n5 as U64)
+            ptr_write_i32(posc, ptr_read_i32(posc) + n5 as I32)
+        when fnum == 9 && wt == 2:
+            handled = true
+            let n6: I64 = pb_varint(d, posc, end)
+            rawp = ptr_add(d, ptr_read_i32(posc))
+            rawlen = n6 as I32
+            ptr_write_i32(posc, ptr_read_i32(posc) + n6 as I32)
+        when handled == false:
+            when pb_skip(d, posc, end, wt) < 0:
+                ptr_free(posc)
+                ptr_free(dimsb)
+                return -1
+    ptr_free(posc)
+    when name == 0 as Ptr || ndims <= 0:
+        ptr_free(dimsb)
+        return -1
+    let is_float: Bool = dtype == 1 || dtype == 10 || dtype == 16 || dtype == 11
+    let dty: U8 = HUB_TENSOR_I32 as U8
+    when is_float:
+        dty = HUB_TENSOR_F32 as U8
+    let t: HubTensor = hub_tensor_create(dimsb, ndims, dty)
+    ptr_free(dimsb)
+    let ne: I32 = t.elems as I32
+    when ne <= 0:
+        hub_tensor_free(t)
+        return -1
+    let ok: Bool = false
+    when dtype == 1:                       # FLOAT
+        when rawlen >= ne * 4:
+            ptr_memcpy(t.data.data, rawp, (ne * 4) as U64)
+            ok = true
+        else when flen >= ne * 4:
+            ptr_memcpy(t.data.data, fp, (ne * 4) as U64)
+            ok = true
+    when dtype == 10:                      # FLOAT16
+        when rawlen >= ne * 2:
+            let k: I32 = 0
+            loop:
+                when k >= ne:
+                    break
+                let lo: I32 = ptr_read_u8(ptr_add(rawp, k * 2)) as I32
+                let hi: I32 = ptr_read_u8(ptr_add(rawp, k * 2 + 1)) as I32
+                *(ptr_add(t.data.data, k * 4) as *F32) = gg_f16_to_f32(lo | (hi << 8))
+                k = k + 1
+            ok = true
+        else when ptr_read_i32(ilenp) >= ne * 4:
+            let k2: I32 = 0
+            loop:
+                when k2 >= ne:
+                    break
+                let hv: I32 = ptr_read_i32(ptr_add(*(ibufp as *Ptr), k2 * 4)) & 65535
+                *(ptr_add(t.data.data, k2 * 4) as *F32) = gg_f16_to_f32(hv)
+                k2 = k2 + 1
+            ok = true
+    when dtype == 16:                      # BFLOAT16（raw）
+        when rawlen >= ne * 2:
+            let k: I32 = 0
+            loop:
+                when k >= ne:
+                    break
+                let lo: I32 = ptr_read_u8(ptr_add(rawp, k * 2)) as I32
+                let hi: I32 = ptr_read_u8(ptr_add(rawp, k * 2 + 1)) as I32
+                ptr_write_i32(ptr_add(t.data.data, k * 4), (lo | (hi << 8)) << 16)
+                k = k + 1
+            ok = true
+    when dtype == 11:                      # DOUBLE
+        when rawlen >= ne * 8:
+            let k: I32 = 0
+            loop:
+                when k >= ne:
+                    break
+                *(ptr_add(t.data.data, k * 4) as *F32) = (*(ptr_add(rawp, k * 8) as *F64)) as F32
+                k = k + 1
+            ok = true
+    when dtype == 6:                       # INT32
+        when rawlen >= ne * 4:
+            ptr_memcpy(t.data.data, rawp, (ne * 4) as U64)
+            ok = true
+        else when ptr_read_i32(ilenp) >= ne * 4:
+            ptr_memcpy(t.data.data, *(ibufp as *Ptr), (ne * 4) as U64)
+            ok = true
+    when dtype == 7:                       # INT64 → 截断成 I32
+        when rawlen >= ne * 8:
+            let k: I32 = 0
+            loop:
+                when k >= ne:
+                    break
+                ptr_write_i32(ptr_add(t.data.data, k * 4), ptr_read_i32(ptr_add(rawp, k * 8)))
+                k = k + 1
+            ok = true
+        else when ptr_read_i32(llenp) >= ne * 8:
+            let k2: I32 = 0
+            loop:
+                when k2 >= ne:
+                    break
+                ptr_write_i32(ptr_add(t.data.data, k2 * 4), ptr_read_i32(ptr_add(*(lbufp as *Ptr), k2 * 8)))
+                k2 = k2 + 1
+            ok = true
+    when dtype == 2 || dtype == 3 || dtype == 9:   # UINT8 / INT8 / BOOL
+        when rawlen >= ne:
+            let k: I32 = 0
+            loop:
+                when k >= ne:
+                    break
+                let bv: I32 = ptr_read_u8(ptr_add(rawp, k)) as I32
+                when dtype == 3 && bv >= 128:
+                    bv = bv - 256
+                when dtype == 9 && bv != 0:
+                    bv = 1
+                ptr_write_i32(ptr_add(t.data.data, k * 4), bv)
+                k = k + 1
+            ok = true
+    when ok == false:
+        hub_tensor_free(t)
+        return -1
+    t.data.len = t.elems
+    hub_ml_model_add_dense_p(mp, name, t)
+    ptr_free(name)
+    return 0
+
+# 读 ONNX 的全部 initializer 成 HubMlModel；失败回 0。
+fn hub_onnx_load(path: Ptr) -> Ptr:
+    when path == 0 as Ptr:
+        return 0 as Ptr
+    let sz: I64 = hub_file_size(path)
+    when sz <= 0 as I64:
+        return 0 as Ptr
+    let nc: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when nc == 0 as Ptr:
+        return 0 as Ptr
+    let d: Ptr = hub_file_read_all(path, sz as I32, nc)
+    let n: I32 = ptr_read_i32(nc)
+    ptr_free(nc)
+    when d == 0 as Ptr:
+        return 0 as Ptr
+    # ModelProto：找 graph(7)
+    let pos: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    ptr_write_i32(pos, 0)
+    let gstart: I32 = -1
+    let glen: I32 = 0
+    loop:
+        when ptr_read_i32(pos) >= n:
+            break
+        let key: I64 = pb_varint(d, pos, n)
+        let fnum: I32 = (key >> 3) as I32
+        let wt: I32 = (key & 7 as I64) as I32
+        when fnum == 7 && wt == 2:
+            let ln: I64 = pb_varint(d, pos, n)
+            gstart = ptr_read_i32(pos)
+            glen = ln as I32
+            ptr_write_i32(pos, ptr_read_i32(pos) + ln as I32)
+        else:
+            when pb_skip(d, pos, n, wt) < 0:
+                ptr_free(pos)
+                ptr_free(d)
+                return 0 as Ptr
+    let mv: HubMlModel = hub_ml_model_create("onnx" as Ptr, HUB_ML_MODEL_DENSE as U8)
+    let mp: Ptr = ptr_calloc(1 as U64, HUB_ML_MODEL_SIZE as U64)
+    when mp == 0 as Ptr:
+        ptr_free(pos)
+        ptr_free(d)
+        return 0 as Ptr
+    *(mp as *HubMlModel) = mv
+    let rc: I32 = 0
+    when gstart < 0 || gstart + glen > n:
+        rc = -1
+    when rc == 0:
+        let gend: I32 = gstart + glen
+        ptr_write_i32(pos, gstart)
+        loop:
+            when ptr_read_i32(pos) >= gend:
+                break
+            let key2: I64 = pb_varint(d, pos, gend)
+            let fnum2: I32 = (key2 >> 3) as I32
+            let wt2: I32 = (key2 & 7 as I64) as I32
+            when fnum2 == 5 && wt2 == 2:
+                let ln2: I64 = pb_varint(d, pos, gend)
+                let tstart: I32 = ptr_read_i32(pos)
+                ptr_write_i32(pos, tstart + ln2 as I32)
+                when onnx_read_tensor(d, tstart, tstart + ln2 as I32, mp) < 0:
+                    rc = -1
+                    break
+            else:
+                when pb_skip(d, pos, gend, wt2) < 0:
+                    rc = -1
+                    break
+    ptr_free(pos)
+    ptr_free(d)
+    when rc != 0:
+        hub_ml_model_free(mp)
+        return 0 as Ptr
+    return mp

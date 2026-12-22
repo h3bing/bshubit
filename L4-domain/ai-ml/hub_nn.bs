@@ -1,0 +1,393 @@
+# ================================================================
+# @title: HubNn — 神经网络前向原语
+# @layer: L4-domain/ai-ml
+# @category: media
+# @description: Transformer 前向需要的最小算子集（全部 F32 内存布局、行主序）：
+#   点积、向量-矩阵乘、RMSNorm、RoPE（rotate-half）、SiLU、原地 softmax，
+#   以及 xorshift32 随机数、top-k/top-p 采样、重复惩罚、min-p（nn_sample 等）。
+#   它们是纯数学，不含模型结构；结构（Qwen2 的层序）留给上层。
+#   数值以 tests/cases/nn.bs 的确定读数钉住，并与 Python 参考逐项对表。
+# @related: core.bs, L1-base/hub_ptr.bs
+# @ai_keywords: ML, 前向, RMSNorm, RoPE, SiLU, softmax, 矩阵乘, ai-ml, L4
+# @usage: nn_matvec(w, rows, cols, x, y)；nn_rmsnorm(x, w, n, eps)；nn_rope(x, pos, heads, hd, base)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+fn nn_f32(p: Ptr, i: I32) -> F32:
+    return *(ptr_add(p, i * 4) as *F32)
+
+fn nn_set(p: Ptr, i: I32, v: F32):
+    *(ptr_add(p, i * 4) as *F32) = v
+
+# 点积（n 个 F32）。热循环直接读内存，不逐元素调 nn_f32（实测后者慢一截）。
+fn nn_dot(a: Ptr, b: Ptr, n: I32) -> F32:
+    let s: F32 = 0.0 as F32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        s = s + (*(ptr_add(a, i * 4) as *F32)) * (*(ptr_add(b, i * 4) as *F32))
+        i = i + 1
+    return s
+
+# y[rows] = W[rows, cols] · x[cols]；W 行主序。回 rows，参数非法回 -1。
+fn nn_matvec(w: Ptr, rows: I32, cols: I32, x: Ptr, y: Ptr) -> I32:
+    when w == 0 || x == 0 || y == 0 || rows <= 0 || cols <= 0:
+        return -1
+    let r: I32 = 0
+    loop:
+        when r >= rows:
+            break
+        nn_set(y, r, nn_dot(ptr_add(w, r * cols * 4), x, cols))
+        r = r + 1
+    return rows
+
+# RMSNorm 原地：x[i] = x[i] / sqrt(mean(x²)+eps) * w[i]
+fn nn_rmsnorm(x: Ptr, w: Ptr, n: I32, eps: F32) -> Void:
+    when x == 0 || w == 0 || n <= 0:
+        return
+    let ss: F32 = 0.0 as F32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let v: F32 = nn_f32(x, i)
+        ss = ss + v * v
+        i = i + 1
+    let mean: F32 = ss / (n as F32)
+    let scale: F32 = 1.0 as F32 / (hub_sqrt((mean + eps) as F64) as F32)
+    i = 0
+    loop:
+        when i >= n:
+            break
+        nn_set(x, i, nn_f32(x, i) * scale * nn_f32(w, i))
+        i = i + 1
+    return
+
+# RoPE（rotate-half，llama 式）：对 heads 个头、每头 head_dim 个 F32 原地旋转。
+# 第 i 对（i, i+half）的频率是 base^(-2i/head_dim)，角度 = pos * 频率。
+fn nn_rope(x: Ptr, pos: I32, heads: I32, head_dim: I32, base: F32) -> Void:
+    when x == 0 || heads <= 0 || head_dim <= 0 || head_dim % 2 != 0:
+        return
+    let half: I32 = head_dim / 2
+    let h: I32 = 0
+    loop:
+        when h >= heads:
+            break
+        let i: I32 = 0
+        loop:
+            when i >= half:
+                break
+            let inv: F64 = hub_exp((-2.0 * i as F64 / head_dim as F64) * hub_log(base as F64))
+            let ang: F64 = pos as F64 * inv
+            let cs: F32 = hub_cos(ang) as F32
+            let sn: F32 = hub_sin(ang) as F32
+            let o: I32 = h * head_dim
+            let a: F32 = nn_f32(x, o + i)
+            let b: F32 = nn_f32(x, o + i + half)
+            nn_set(x, o + i, a * cs - b * sn)
+            nn_set(x, o + i + half, b * cs + a * sn)
+            i = i + 1
+        h = h + 1
+    return
+
+# RoPE 的 cos/sin 表：out 是 ntok×(2H)（每行前 H 个 cos、后 H 个 sin）。
+# 同一对的 (i, i+half) 用同一个值（rotate-half 语义），与 nn_rope 的角度公式相同。
+fn nn_rope_table(pos0: I32, ntok: I32, heads: I32, hd: I32, base: F32, out: Ptr) -> Void:
+    when out == 0 || ntok <= 0 || heads <= 0 || hd <= 0 || hd % 2 != 0:
+        return
+    let H: I32 = heads * hd
+    let half: I32 = hd / 2
+    let t: I32 = 0
+    loop:
+        when t >= ntok:
+            break
+        let h: I32 = 0
+        loop:
+            when h >= heads:
+                break
+            let i: I32 = 0
+            loop:
+                when i >= half:
+                    break
+                let inv: F64 = hub_exp((-2.0 * i as F64 / hd as F64) * hub_log(base as F64))
+                let ang: F64 = (pos0 + t) as F64 * inv
+                let cv: F32 = hub_cos(ang) as F32
+                let sv: F32 = hub_sin(ang) as F32
+                let o: I32 = t * 2 * H + h * hd
+                *(ptr_add(out, (o + i) * 4) as *F32) = cv
+                *(ptr_add(out, (o + i + half) * 4) as *F32) = cv
+                *(ptr_add(out, (o + H + i) * 4) as *F32) = sv
+                *(ptr_add(out, (o + H + i + half) * 4) as *F32) = sv
+                i = i + 1
+            h = h + 1
+        t = t + 1
+    return
+
+# SiLU(x) = x / (1 + e^-x)
+fn nn_silu(x: F32) -> F32:
+    let e: F32 = hub_exp(-(x as F64)) as F32
+    return x / (1.0 as F32 + e)
+
+# GELU（tanh 近似）：0.5x(1+tanh(√(2/π)(x+0.044715x³)))
+# tanh 由 exp 展开：tanh(t) = 1 - 2/(e^{2t}+1)
+fn nn_gelu(x: F32) -> F32:
+    let x3: F32 = x * x * x
+    let inner: F64 = 0.7978845608028654 * ((x as F64) + 0.044715 * (x3 as F64))
+    let e: F64 = hub_exp(2.0 * inner)
+    let th: F64 = 1.0 - 2.0 / (e + 1.0)
+    return (0.5 * (x as F64) * (1.0 + th)) as F32
+
+# 原地 LayerNorm：x = (x-mean)/sqrt(var+eps) * w + b（b 传 0 表示无偏置）
+fn nn_layer_norm(x: Ptr, w: Ptr, b: Ptr, n: I32, eps: F32) -> Void:
+    when x == 0 || w == 0 || n <= 0:
+        return
+    let mean: F32 = 0.0 as F32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        mean = mean + *(ptr_add(x, i * 4) as *F32)
+        i = i + 1
+    mean = mean / (n as F32)
+    let var: F32 = 0.0 as F32
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let d: F32 = *(ptr_add(x, i * 4) as *F32) - mean
+        var = var + d * d
+        i = i + 1
+    var = var / (n as F32)
+    let scale: F32 = 1.0 as F32 / (hub_sqrt((var + eps) as F64) as F32)
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let v: F32 = (*(ptr_add(x, i * 4) as *F32) - mean) * scale * (*(ptr_add(w, i * 4) as *F32))
+        when b != 0 as Ptr:
+            *(ptr_add(x, i * 4) as *F32) = v + *(ptr_add(b, i * 4) as *F32)
+        else:
+            *(ptr_add(x, i * 4) as *F32) = v
+        i = i + 1
+    return
+
+# 原地 softmax（数值稳定：先减最大值）
+fn nn_softmax(x: Ptr, n: I32) -> Void:
+    when x == 0 || n <= 0:
+        return
+    let mx: F32 = *(x as *F32)
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let v: F32 = *(ptr_add(x, i * 4) as *F32)
+        when v > mx:
+            mx = v
+        i = i + 1
+    let sum: F32 = 0.0 as F32
+    i = 0
+    loop:
+        when i >= n:
+            break
+        let e: F32 = hub_exp((*(ptr_add(x, i * 4) as *F32) - mx) as F64) as F32
+        *(ptr_add(x, i * 4) as *F32) = e
+        sum = sum + e
+        i = i + 1
+    i = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(x, i * 4) as *F32) = *(ptr_add(x, i * 4) as *F32) / sum
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 随机数与采样
+# ----------------------------------------------------------------
+
+# xorshift32 的状态（4 字节 U32），调用方持有；种子 0 换成非零常量（全零状态不动）。
+fn nn_rng_new(seed: I32) -> Ptr:
+    let p: Ptr = ptr_calloc(4 as U64, 1 as U64)
+    when p == 0:
+        return 0 as Ptr
+    let s: I32 = seed
+    when s == 0:
+        s = 2463534242 as I32
+    ptr_write_i32(p, s)
+    return p
+
+fn nn_rng_free(r: Ptr):
+    when r != 0:
+        ptr_free(r)
+
+fn nn_rand_u32(r: Ptr) -> U32:
+    when r == 0:
+        return 0 as U32
+    let x: U32 = ptr_read_u32(r)
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    ptr_write_u32(r, x)
+    return x
+
+# [0,1)：取高 24 位（F32 尾数宽），不落进 1.0。
+fn nn_rand_f32(r: Ptr) -> F32:
+    let u: U32 = nn_rand_u32(r)
+    return ((u >> 8) as F32) / (16777216.0 as F32)
+
+# 从 logits[n] 采样：temp<=0 走贪心；top_k<=0/≥n 不截断；top_p∈(0,1) 走核采样。
+# rng 是 nn_rng_new 的状态（贪心时不消耗随机数）。成功回 token 下标，参数非法 -1。
+fn nn_sample(logits: Ptr, n: I32, temp: F32, top_k: I32, top_p: F32, rng: Ptr) -> I32:
+    when logits == 0 || n <= 0:
+        return -1
+    when temp <= 0.0 as F32 || rng == 0:
+        let best: I32 = 0
+        let bv: F32 = nn_f32(logits, 0)
+        let t: I32 = 1
+        loop:
+            when t >= n:
+                break
+            when nn_f32(logits, t) > bv:
+                bv = nn_f32(logits, t)
+                best = t
+            t = t + 1
+        return best
+    let k: I32 = top_k
+    when k <= 0 || k > n:
+        k = n
+    let idx: Ptr = ptr_calloc(k as U64, 4 as U64)
+    let val: Ptr = ptr_calloc(k as U64, 4 as U64)
+    when idx == 0 || val == 0:
+        when idx != 0:
+            ptr_free(idx)
+        when val != 0:
+            ptr_free(val)
+        return -1
+    # 降序维护前 k 名（k 小；n 很大时是 O(n·k) 的插入选择）
+    let cnt: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let v: F32 = nn_f32(logits, i)
+        when cnt < k || v > nn_f32(val, cnt - 1):
+            let j: I32 = cnt
+            when j > k - 1:
+                j = k - 1
+            loop:
+                when j <= 0:
+                    break
+                when nn_f32(val, j - 1) >= v:
+                    break
+                nn_set(val, j, nn_f32(val, j - 1))
+                ptr_write_i32(ptr_add(idx, j * 4), ptr_read_i32(ptr_add(idx, (j - 1) * 4)))
+                j = j - 1
+            nn_set(val, j, v)
+            ptr_write_i32(ptr_add(idx, j * 4), i)
+            when cnt < k:
+                cnt = cnt + 1
+        i = i + 1
+    # 权重 exp((v-max)/temp) 覆盖写回 val，并求和
+    let mx: F32 = nn_f32(val, 0)
+    let sum: F32 = 0.0 as F32
+    let j2: I32 = 0
+    loop:
+        when j2 >= cnt:
+            break
+        let e: F32 = hub_exp(((nn_f32(val, j2) - mx) / temp) as F64) as F32
+        nn_set(val, j2, e)
+        sum = sum + e
+        j2 = j2 + 1
+    # 核采样截断：累计概率达到 top_p 为止（至少留 1 个）
+    let keep: I32 = cnt
+    when top_p > 0.0 as F32 && top_p < 1.0 as F32:
+        let target: F32 = top_p * sum
+        let acc: F32 = 0.0 as F32
+        keep = 0
+        loop:
+            when keep >= cnt:
+                break
+            acc = acc + nn_f32(val, keep)
+            keep = keep + 1
+            when acc >= target:
+                break
+        when keep < 1:
+            keep = 1
+    let sum2: F32 = 0.0 as F32
+    let j3: I32 = 0
+    loop:
+        when j3 >= keep:
+            break
+        sum2 = sum2 + nn_f32(val, j3)
+        j3 = j3 + 1
+    let r: F32 = nn_rand_f32(rng) * sum2
+    let pick: I32 = keep - 1
+    let acc2: F32 = 0.0 as F32
+    let j4: I32 = 0
+    loop:
+        when j4 >= keep:
+            break
+        acc2 = acc2 + nn_f32(val, j4)
+        when r < acc2:
+            pick = j4
+            break
+        j4 = j4 + 1
+    let id: I32 = ptr_read_i32(ptr_add(idx, pick * 4))
+    ptr_free(idx)
+    ptr_free(val)
+    return id
+
+# 重复惩罚（原地改 logits）：最近出现过的 token，正值除以 penalty、负值乘以 penalty。
+# 同一 id 在窗口里重复出现只罚一次。penalty<=0 或 n_recent<=0 时不动。
+fn nn_apply_rep_penalty(logits: Ptr, n: I32, recent: Ptr, n_recent: I32, penalty: F32):
+    when logits == 0 || recent == 0 || n <= 0 || n_recent <= 0 || penalty <= 0.0 as F32:
+        return
+    let p: I32 = 0
+    loop:
+        when p >= n_recent:
+            break
+        let id: I32 = ptr_read_i32(ptr_add(recent, p * 4))
+        let seen: Bool = false
+        let q: I32 = 0
+        loop:
+            when q >= p:
+                break
+            when ptr_read_i32(ptr_add(recent, q * 4)) == id:
+                seen = true
+                break
+            q = q + 1
+        when seen == false && id >= 0 && id < n:
+            let v: F32 = *(ptr_add(logits, id * 4) as *F32)
+            when v > 0.0 as F32:
+                *(ptr_add(logits, id * 4) as *F32) = v / penalty
+            else:
+                *(ptr_add(logits, id * 4) as *F32) = v * penalty
+        p = p + 1
+
+# min-p（原地改 logits）：概率低于 max_prob*min_p 的 token 压到极低。
+# 等价于 logit 阈值 max_logit + ln(min_p)。min_p∉(0,1) 时不动。
+fn nn_apply_min_p(logits: Ptr, n: I32, min_p: F32):
+    when logits == 0 || n <= 0 || min_p <= 0.0 as F32 || min_p >= 1.0 as F32:
+        return
+    let mx: F32 = *(logits as *F32)
+    let i: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let v: F32 = *(ptr_add(logits, i * 4) as *F32)
+        when v > mx:
+            mx = v
+        i = i + 1
+    let thr: F32 = mx + (hub_log(min_p as F64) as F32)
+    let low: F32 = mx - 1000000000.0 as F32
+    i = 0
+    loop:
+        when i >= n:
+            break
+        when *(ptr_add(logits, i * 4) as *F32) < thr:
+            *(ptr_add(logits, i * 4) as *F32) = low
+        i = i + 1

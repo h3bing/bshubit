@@ -19,6 +19,9 @@
 #   bshost_fixed_point.sh   自举定点：产物 C ≡ bscc 产物 C、重建件冒烟 〔上限 210 秒〕
 #   lexer_cross.sh          词法交叉：BS 与 bscc 两侧 token 流逐字节相同 〔上限 60 秒〕
 #   parser_cross.sh         语法交叉：IR 序列化确定性 〔上限 60 秒〕
+#   diff_fuzz.sh            差分随机测试（2026-12-21 加，计划 VER-02）：固定种子生成合法 BS 子集程序，bscc / bshost 两侧比编译 rc、运行 stdout 与 rc，再比 bshost 的 JIT 与原生两条执行路径；开跑前先做灵敏度自检（一对必然不同的程序必须被抓到，否则本门自己判红） 〔上限 60 秒〕
+#   gguf_fuzz.sh            GGUF 变异模糊（2026-12-21 加）：合法 GGUF 随机破坏（截断/翻字节/超大计数/清零/全 0xFF）后逐个打开，接受或拒绝都行但**绝不崩**；含灵敏度自检（原样必须接受、坏 magic 必须拒） 〔上限 120 秒〕
+#   normalize_selftest.sh   规范化器自检（2026-12-21 加）：编译前规范化会改模型输出，改错一次就可能把对的改坏；自检案的期望值是手写的 〔上限 60 秒〕
 #   sema_cross.sh           语义交叉：诊断文本差分 〔上限 3000 秒〕
 #     ★2026-12-17 重估：单跑实测 993 秒 PASS（旧上限按约 490 秒的旧样本 ×3 定）；
 #     样本有保鲜期，语料与机器都在变，按 3 × 993 ≈ 2979 取整 3000。
@@ -26,6 +29,7 @@
 #   l123_consumers.sh       L1-L3 消费者：收敛计划逐条给结论 〔上限 60 秒〕
 #   runtime_sync.sh         运行时声明同步：runtime.bs 的每个 extern fn 都要有 C 定义 〔上限 60 秒〕
 #   runtime_unused_gate.sh  运行时反向门禁：未登记的新增 unused extern 判红、基线漂移判红 〔上限 60 秒〕
+#   trust_boundaries.sh     信任边界表读数同步（2026-12-21 加，VER-04）：docs/trust_boundaries.md 的 extern 清点必须与 runtime.bs 现算值一致，否则文档在「看起来仍然是对的」状态下腐烂 〔上限 60 秒〕
 #   inject_base_sync.sh     注入基线同步：tests/data/*_inject_base.bs ≡ 被验对象 〔上限 60 秒〕
 #   utf8_out.sh             金标输出编码：每份 tests/expected/*.out 必须能按 UTF-8 解码 〔上限 60 秒〕
 #   compression_gates.sh    压缩族金标五道（deflate/gzip/zip/lz4+bzip2/bzip2 闭环，约 2 分） 〔上限 390 秒〕
@@ -269,11 +273,15 @@ GATES=(
   "bshost_fixed_point.sh:自举定点:210"
   "lexer_cross.sh:词法交叉:60"
   "parser_cross.sh:语法交叉:60"
+  "diff_fuzz.sh:差分随机测试:60"
+  "gguf_fuzz.sh:GGUF 变异模糊:120"
+  "normalize_selftest.sh:规范化器自检:60"
   "sema_cross.sh:语义交叉:3000"
   "bshost_failmodes.sh:失败路径:90"
   "l123_consumers.sh:L1-L3 消费者:60"
   "runtime_sync.sh:运行时声明同步:60"
   "runtime_unused_gate.sh:运行时反向门禁:60"
+  "trust_boundaries.sh:信任边界表同步:60"
   "inject_base_sync.sh:注入基线同步:60"
   "utf8_out.sh:金标输出编码:60"
   "compression_gates.sh:压缩族门禁:390"

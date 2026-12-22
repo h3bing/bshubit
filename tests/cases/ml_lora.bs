@@ -1,0 +1,250 @@
+# ================================================================
+# @title: ml_lora 门禁 — LoRA 微调收敛到已知低秩答案
+# @layer: tests
+# @category: test
+# @description: 基座 W 冻结，只用 LoRA（A/B 两个小矩阵）去拟合一个已知的 rank-1
+#   增量 Δ = u·vᵀ：目标 y = x·(W+Δ)ᵀ。判据不是「损失下降」而是**答案**：
+#   训练后低秩增量必须回到 Δ 附近，样本外预测必须与闭式值一致。
+#   同时覆盖 hub_lora_forward / ax / delta / grad_a / grad_b 与 SGD 步进。
+# @related: L4-domain/ai-ml/hub_ml_train.bs, hub_tensor.bs, hub_tensor_ops.bs
+# @ai_keywords: LoRA, 微调, 低秩适配, SGD, 收敛, 门禁
+# @usage: bash tests/run.sh ml_lora
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/ai-ml/hub_tensor.bs"
+import "L4-domain/ai-ml/hub_tensor_ops.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/ai-ml/hub_ml_train.bs"
+
+fn qi(v: F32) -> I32:
+    when v >= 0.0 as F32:
+        return (v * 1000.0 as F32 + 0.5 as F32) as I32
+    return (v * 1000.0 as F32 - 0.5 as F32) as I32
+
+fn yes(b: Bool) -> I32:
+    when b:
+        return 1
+    return 0
+
+let fails: I32 = 0
+
+fn u(tag: Ptr, ok: I32):
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok) as Ptr)
+    return
+
+fn main() -> I32:
+    # 基座 W(2×3)、rank-1 增量 Δ = u·vᵀ（u=[0.2,-0.3], v=[0.1,0.5,-0.2]）
+    let w: HubTensor = hub_tensor_create_2d(2, 3, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(w, 0, 0.5 as F32)
+    hub_tensor_set_flat_f32(w, 1, -0.2 as F32)
+    hub_tensor_set_flat_f32(w, 2, 0.1 as F32)
+    hub_tensor_set_flat_f32(w, 3, 0.3 as F32)
+    hub_tensor_set_flat_f32(w, 4, 0.4 as F32)
+    hub_tensor_set_flat_f32(w, 5, -0.1 as F32)
+    let wt: HubTensor = hub_tensor_create_2d(2, 3, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(wt, 0, 0.52 as F32)
+    hub_tensor_set_flat_f32(wt, 1, -0.1 as F32)
+    hub_tensor_set_flat_f32(wt, 2, 0.06 as F32)
+    hub_tensor_set_flat_f32(wt, 3, 0.27 as F32)
+    hub_tensor_set_flat_f32(wt, 4, 0.25 as F32)
+    hub_tensor_set_flat_f32(wt, 5, -0.04 as F32)
+    # 样本 x(4×3)
+    let x: HubTensor = hub_tensor_create_2d(4, 3, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(x, 0, 1.0 as F32)
+    hub_tensor_set_flat_f32(x, 1, 2.0 as F32)
+    hub_tensor_set_flat_f32(x, 2, 3.0 as F32)
+    hub_tensor_set_flat_f32(x, 3, 0.5 as F32)
+    hub_tensor_set_flat_f32(x, 4, -1.0 as F32)
+    hub_tensor_set_flat_f32(x, 5, 2.0 as F32)
+    hub_tensor_set_flat_f32(x, 6, 2.0 as F32)
+    hub_tensor_set_flat_f32(x, 7, 0.0 as F32)
+    hub_tensor_set_flat_f32(x, 8, 1.0 as F32)
+    hub_tensor_set_flat_f32(x, 9, -1.0 as F32)
+    hub_tensor_set_flat_f32(x, 10, 1.0 as F32)
+    hub_tensor_set_flat_f32(x, 11, 0.5 as F32)
+    # 目标 y = x·Wtᵀ
+    let wtt: HubTensor = hub_tensor_transpose2d(wt)
+    let y: HubTensor = hub_tensor_matmul(x, wtt)
+    hub_tensor_free(wtt)
+    # LoRA：rank 1，alpha 1 ⇒ scale 1
+    let l: HubLora = hub_lora_create(3, 2, 1, 1.0 as F32)
+    u("lora_ready", yes(hub_lora_ready(l)))
+    let bad: HubLora = hub_lora_create(3, 2, 9, 1.0 as F32)
+    u("lora_bad_rank", yes(hub_lora_ready(bad) == false))
+    let opt: HubOptimizer = hub_optimizer_create(HUB_OPT_SGD as U8, 0.05 as F32, 2)
+    let loss0: F32 = 0.0 as F32
+    let lossN: F32 = 0.0 as F32
+    let step: I32 = 0
+    loop:
+        when step >= 400:
+            break
+        let ax: HubTensor = hub_lora_ax(l, x)
+        let dl: HubTensor = hub_lora_delta(l, ax)
+        let wt2: HubTensor = hub_tensor_transpose2d(w)
+        let pred: HubTensor = hub_tensor_matmul(x, wt2)
+        hub_tensor_free(wt2)
+        let i: I32 = 0
+        loop:
+            when i >= pred.elems as I32:
+                break
+            hub_tensor_set_flat_f32(pred, i, hub_tensor_get_flat_f32(pred, i) + hub_tensor_get_flat_f32(dl, i))
+            i = i + 1
+        let loss: F32 = hub_tensor_mse_loss(pred, y)
+        when step == 0:
+            loss0 = loss
+        lossN = loss
+        when step == 100:
+            hub_println(hub_format("loss100=%d" as Ptr, qi(loss)) as Ptr)
+        when step == 200:
+            hub_println(hub_format("loss200=%d" as Ptr, qi(loss)) as Ptr)
+        let dpred: HubTensor = hub_tensor_create_2d(4, 2, HUB_TENSOR_F32 as U8)
+        hub_grad_mse(pred, y, dpred)
+        let da: HubTensor = hub_lora_grad_a(l, x, dpred)
+        let db: HubTensor = hub_lora_grad_b(l, ax, dpred)
+        hub_optimizer_sgd_step(opt, hub_lora_tensor_a(l), da)
+        hub_optimizer_sgd_step(opt, hub_lora_tensor_b(l), db)
+        hub_tensor_free(ax)
+        hub_tensor_free(dl)
+        hub_tensor_free(pred)
+        hub_tensor_free(dpred)
+        hub_tensor_free(da)
+        hub_tensor_free(db)
+        step = step + 1
+    hub_println(hub_format("loss0=%d lossN=%d" as Ptr, qi(loss0), qi(lossN)) as Ptr)
+    # 有限差分：手写梯度 vs 数值梯度（训练前各扰一格）
+    let ax0: HubTensor = hub_lora_ax(l, x)
+    let p0: HubTensor = hub_lora_forward(l, x, w)
+    let l0: F32 = hub_tensor_mse_loss(p0, y)
+    let dp0: HubTensor = hub_tensor_create_2d(4, 2, HUB_TENSOR_F32 as U8)
+    hub_grad_mse(p0, y, dp0)
+    let ga: HubTensor = hub_lora_grad_a(l, x, dp0)
+    let gb: HubTensor = hub_lora_grad_b(l, ax0, dp0)
+    let h: F32 = 0.001 as F32
+    let av: HubTensor = hub_lora_tensor_a(l)
+    let bv: HubTensor = hub_lora_tensor_b(l)
+    let a0: F32 = hub_tensor_get_flat_f32(av, 0)
+    hub_tensor_set_flat_f32(av, 0, a0 + h)
+    let p1: HubTensor = hub_lora_forward(l, x, w)
+    let l1: F32 = hub_tensor_mse_loss(p1, y)
+    hub_tensor_set_flat_f32(av, 0, a0)
+    let b0: F32 = hub_tensor_get_flat_f32(bv, 0)
+    hub_tensor_set_flat_f32(bv, 0, b0 + h)
+    let p2: HubTensor = hub_lora_forward(l, x, w)
+    let l2: F32 = hub_tensor_mse_loss(p2, y)
+    hub_tensor_set_flat_f32(bv, 0, b0)
+    let fd_a: F32 = (l1 - l0) / h
+    let fd_b: F32 = (l2 - l0) / h
+    let an_a: F32 = hub_tensor_get_flat_f32(ga, 0)
+    let an_b: F32 = hub_tensor_get_flat_f32(gb, 0)
+    hub_println(hub_format("fd_a ana=%d num=%d" as Ptr, qi(an_a), qi(fd_a)) as Ptr)
+    hub_println(hub_format("fd_b ana=%d num=%d" as Ptr, qi(an_b), qi(fd_b)) as Ptr)
+    u("fd_a_ok", yes((an_a - fd_a) * (an_a - fd_a) < 0.0001 as F32))
+    u("fd_b_ok", yes((an_b - fd_b) * (an_b - fd_b) < 0.0001 as F32))
+    hub_tensor_free(ax0)
+    hub_tensor_free(p0)
+    hub_tensor_free(dp0)
+    hub_tensor_free(ga)
+    hub_tensor_free(gb)
+    hub_tensor_free(p1)
+    hub_tensor_free(p2)
+    u("loss_down", yes(lossN < loss0))
+    u("loss_small", yes(lossN < 0.001 as F32))
+    # 有效权重 Weff = W + B·A 必须回到 Wt
+    let a: HubTensor = hub_lora_tensor_a(l)
+    let b: HubTensor = hub_lora_tensor_b(l)
+    let ba: HubTensor = hub_tensor_matmul(b, a)
+    let weff: HubTensor = hub_tensor_create_2d(2, 3, HUB_TENSOR_F32 as U8)
+    let j: I32 = 0
+    loop:
+        when j >= 6:
+            break
+        hub_tensor_set_flat_f32(weff, j, hub_tensor_get_flat_f32(w, j) + hub_tensor_get_flat_f32(ba, j))
+        j = j + 1
+    let maxd: F32 = 0.0 as F32
+    j = 0
+    loop:
+        when j >= 6:
+            break
+        let d: F32 = hub_tensor_get_flat_f32(weff, j) - hub_tensor_get_flat_f32(wt, j)
+        let ad: F32 = d
+        when ad < 0.0 as F32:
+            ad = -ad
+        when ad > maxd:
+            maxd = ad
+        j = j + 1
+    hub_println(hub_format("weff_maxdiff=%d" as Ptr, qi(maxd)) as Ptr)
+    u("weff_near", yes(maxd < 0.05 as F32))
+    # 样本外：用 hub_lora_forward 对一条新样本预测，与闭式 x·Wtᵀ 比
+    let xh: HubTensor = hub_tensor_create_2d(1, 3, HUB_TENSOR_F32 as U8)
+    hub_tensor_set_flat_f32(xh, 0, 0.3 as F32)
+    hub_tensor_set_flat_f32(xh, 1, -0.7 as F32)
+    hub_tensor_set_flat_f32(xh, 2, 1.1 as F32)
+    let ph: HubTensor = hub_lora_forward(l, xh, w)
+    let wt3: HubTensor = hub_tensor_transpose2d(wt)
+    let yh: HubTensor = hub_tensor_matmul(xh, wt3)
+    hub_tensor_free(wt3)
+    let d0: F32 = hub_tensor_get_flat_f32(ph, 0) - hub_tensor_get_flat_f32(yh, 0)
+    let d1: F32 = hub_tensor_get_flat_f32(ph, 1) - hub_tensor_get_flat_f32(yh, 1)
+    hub_println(hub_format("holdout got=%d %d want=%d %d" as Ptr,
+        qi(hub_tensor_get_flat_f32(ph, 0)), qi(hub_tensor_get_flat_f32(ph, 1)),
+        qi(hub_tensor_get_flat_f32(yh, 0)), qi(hub_tensor_get_flat_f32(yh, 1))) as Ptr)
+    u("holdout_near", yes(d0 * d0 + d1 * d1 < 0.01 as F32))
+    # ---- 持久化：保存 → 加载 → 参数与预测一致 ----
+    let lpath: Ptr = ".temp/lora.safetensors" as Ptr
+    hub_println(hub_format("lora_save=%d" as Ptr, hub_lora_save(l, lpath)) as Ptr)
+    let l2b: HubLora = hub_lora_load(lpath)
+    hub_println(hub_format("lora_load ready=%d in=%d out=%d rank=%d alpha=%d" as Ptr,
+        yes(hub_lora_ready(l2b)), l2b.in_dim, l2b.out_dim, l2b.rank,
+        (l2b.alpha * 1000.0 as F32) as I32) as Ptr)
+    let pa: HubTensor = hub_lora_tensor_a(l)
+    let pb: HubTensor = hub_lora_tensor_b(l)
+    let qa: HubTensor = hub_lora_tensor_a(l2b)
+    let qb: HubTensor = hub_lora_tensor_b(l2b)
+    let mda: F32 = 0.0 as F32
+    let mdb: F32 = 0.0 as F32
+    let n: I32 = 0
+    loop:
+        when n >= pa.elems as I32:
+            break
+        let da: F32 = hub_tensor_get_flat_f32(pa, n) - hub_tensor_get_flat_f32(qa, n)
+        when da < 0.0 as F32:
+            da = -da
+        when da > mda:
+            mda = da
+        n = n + 1
+    n = 0
+    loop:
+        when n >= pb.elems as I32:
+            break
+        let db: F32 = hub_tensor_get_flat_f32(pb, n) - hub_tensor_get_flat_f32(qb, n)
+        when db < 0.0 as F32:
+            db = -db
+        when db > mdb:
+            mdb = db
+        n = n + 1
+    let ph1: HubTensor = hub_lora_forward(l, xh, w)
+    let ph2: HubTensor = hub_lora_forward(l2b, xh, w)
+    let pd0: F32 = hub_tensor_get_flat_f32(ph1, 0) - hub_tensor_get_flat_f32(ph2, 0)
+    let pd1: F32 = hub_tensor_get_flat_f32(ph1, 1) - hub_tensor_get_flat_f32(ph2, 1)
+    hub_println(hub_format("lora_persist da=%d db=%d fwd=%d" as Ptr,
+        qi(mda), qi(mdb), qi(pd0 * pd0 + pd1 * pd1)) as Ptr)
+    hub_tensor_free(ph1)
+    hub_tensor_free(ph2)
+    hub_lora_free(l2b)
+    hub_file_delete(lpath)
+    hub_tensor_free(ba)
+    hub_tensor_free(weff)
+    hub_tensor_free(ph)
+    hub_tensor_free(yh)
+    hub_tensor_free(xh)
+    hub_lora_free(l)
+    hub_tensor_free(w)
+    hub_tensor_free(wt)
+    hub_tensor_free(x)
+    hub_tensor_free(y)
+    hub_println(hub_format("== lora 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    return fails

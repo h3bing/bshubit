@@ -1,0 +1,586 @@
+# ================================================================
+# @title: HubMlServe — 本地模型的 HTTP 端点（最小 OpenAI 兼容层）
+# @layer: L4-domain/ai-ml
+# @category: ai-ml
+# @description: 单线程、非流式的 HTTP/1.1 处理：读一个请求（请求行/头/Content-Length 体），
+#   只接受 `POST /v1/chat/completions`；用 JSON→IR 把 messages 历史拼成 ChatML，
+#   读可选的 max_tokens，经 qwen_generate_text 生成，回 chat.completion 形状的 JSON。
+#   **不是**完整 OpenAI 兼容层：没有 TLS、并发、流式、tools。
+# @related: core.bs, L4-domain/network/net_common.bs, L4-domain/codec/document/json.bs, L2-structure/hub_ir.bs, L4-domain/ai-ml/hub_qwen.bs
+# @ai_keywords: 服务化, HTTP, OpenAI 兼容, chat, 推理端点, server, L4, ai-ml
+# @usage: srv = net_listen_tcp(port); loop { cl = net_accept_client(srv); ml_serve_handle(cl, g, cfg, bpe, n_new, eos); net_close(cl) }
+# @complexity: high
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/network/net_common.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/ai-ml/hub_gguf.bs"
+import "L4-domain/ai-ml/hub_bpe.bs"
+import "L4-domain/ai-ml/hub_nn.bs"
+import "L4-domain/ai-ml/hub_qwen.bs"
+
+# ----------------------------------------------------------------
+# 一、字节小工具
+# ----------------------------------------------------------------
+
+# 十进制追加（v ≥ 0）。
+fn ml_int(dst: Ptr, at: I32, cap: I32, v: I32) -> I32:
+    let d: I32 = 1
+    let t: I32 = v
+    loop:
+        when t < 10:
+            break
+        t = t / 10
+        d = d + 1
+    when at + d >= cap:
+        return -1
+    let p: I32 = at + d - 1
+    t = v
+    loop:
+        ptr_write_u8(ptr_add(dst, p), (48 + t % 10) as U8)
+        t = t / 10
+        when t == 0:
+            break
+        p = p - 1
+    return at + d
+
+fn ml_starts(s: Ptr, prefix: Ptr) -> Bool:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(prefix)
+    when m <= 0 || n < m:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= m:
+            break
+        when ptr_read_u8(ptr_add(s, i)) != ptr_read_u8(ptr_add(prefix, i)):
+            return false
+        i = i + 1
+    return true
+
+fn ml_starts_ci(s: Ptr, prefix: Ptr) -> Bool:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(prefix)
+    when m <= 0 || n < m:
+        return false
+    let i: I32 = 0
+    loop:
+        when i >= m:
+            break
+        let a: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        let b: I32 = ptr_read_u8(ptr_add(prefix, i)) as I32
+        when a >= 65 && a <= 90:
+            a = a + 32
+        when b >= 65 && b <= 90:
+            b = b + 32
+        when a != b:
+            return false
+        i = i + 1
+    return true
+
+# 子串位置；没有回 -1。
+fn ml_find(s: Ptr, needle: Ptr) -> I32:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(needle)
+    when m <= 0 || n < m:
+        return -1
+    let i: I32 = 0
+    loop:
+        when i + m > n:
+            return -1
+        let j: I32 = 0
+        let ok: Bool = true
+        loop:
+            when j >= m:
+                break
+            when ptr_read_u8(ptr_add(s, i + j)) != ptr_read_u8(ptr_add(needle, j)):
+                ok = false
+                break
+            j = j + 1
+        when ok:
+            return i
+        i = i + 1
+    return -1
+
+fn ml_contains(s: Ptr, needle: Ptr) -> Bool:
+    let n: I32 = hub_strlen(s)
+    let m: I32 = hub_strlen(needle)
+    when m <= 0 || n < m:
+        return false
+    let i: I32 = 0
+    loop:
+        when i + m > n:
+            return false
+        let j: I32 = 0
+        let ok: Bool = true
+        loop:
+            when j >= m:
+                break
+            when ptr_read_u8(ptr_add(s, i + j)) != ptr_read_u8(ptr_add(needle, j)):
+                ok = false
+                break
+            j = j + 1
+        when ok:
+            return true
+        i = i + 1
+    return false
+
+# 十进制正整数（跳过数字前的空白/冒号）；没有数字回 0。
+fn ml_parse_int(s: Ptr, start: I32) -> I32:
+    let v: I32 = 0
+    let i: I32 = start
+    loop:
+        when ptr_read_u8(ptr_add(s, i)) == 0 as U8:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when ch >= 48 && ch <= 57:
+            break
+        i = i + 1
+    loop:
+        when ptr_read_u8(ptr_add(s, i)) == 0 as U8:
+            break
+        let ch2: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when ch2 < 48 || ch2 > 57:
+            break
+        v = v * 10 + (ch2 - 48)
+        i = i + 1
+    return v
+
+# 最长合法 UTF-8 前缀长度：只有完整序列才计入，截断的多字节序列留在后面。
+fn ml_utf8_len(s: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return i
+        let b: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when b < 128:
+            i = i + 1
+            continue
+        let need: I32 = 0
+        when b >= 194 && b <= 223:
+            need = 2
+        when b >= 224 && b <= 239:
+            need = 3
+        when b >= 240 && b <= 244:
+            need = 4
+        when need == 0:
+            return i
+        when i + need > n:
+            return i
+        let k: I32 = 1
+        let ok: Bool = true
+        loop:
+            when k >= need:
+                break
+            let cb: I32 = ptr_read_u8(ptr_add(s, i + k)) as I32
+            when cb < 128 || cb > 191:
+                ok = false
+                break
+            k = k + 1
+        when ok == false:
+            return i
+        i = i + need
+
+# ----------------------------------------------------------------
+# 二、HTTP 请求读取
+# ----------------------------------------------------------------
+# 成功回请求体长度（body 已写入）；路径/方法不对回 -2；其它失败 -1。
+
+fn ml_http_read(sock: I32, body: Ptr, cap: I32) -> I32:
+    let line: Ptr = ptr_calloc(1024 as U64, 1 as U64)
+    when line == 0:
+        return -1
+    let n: I32 = net_recv_line(sock, line, 1024)
+    when n <= 0:
+        ptr_free(line)
+        return -1
+    let good: Bool = ml_starts(line, "POST " as Ptr) && ml_contains(line, "/v1/chat/completions" as Ptr)
+    let clen: I32 = 0
+    loop:
+        n = net_recv_line(sock, line, 1024)
+        when n <= 0:
+            break
+        when ml_starts_ci(line, "Content-Length:" as Ptr):
+            clen = ml_parse_int(line, 15)
+    ptr_free(line)
+    when good == false:
+        return -2
+    when clen <= 0 || clen > cap:
+        return -1
+    when net_recv_all(sock, body, clen) != clen:
+        return -1
+    return clen
+
+# ----------------------------------------------------------------
+# 三、把 messages 历史拼成 ChatML
+# ----------------------------------------------------------------
+
+# 每条消息拼成 <|im_start|>{role}\n{content}<|im_end|>\n，末尾补 assistant 前缀。
+# role 缺省 user、content 缺省空串。返回长度；没有 messages 或缓冲不够回 -1。
+fn ml_build_chatml(arena: Ptr, root: U64, buf: Ptr, cap: I32) -> I32:
+    let msgs: U64 = ir_map_find(arena, root, "messages" as Ptr)
+    when msgs == 0 as U64:
+        return -1
+    let cnt: I32 = ir_child_count(arena, msgs) as I32
+    when cnt <= 0:
+        return -1
+    let at: I32 = 0
+    ptr_write_u8(buf, 0 as U8)
+    let i: I32 = 0
+    loop:
+        when i >= cnt || at < 0:
+            break
+        let msg: U64 = ir_child_at(arena, msgs, i)
+        let rh: U64 = ir_map_find(arena, msg, "role" as Ptr)
+        let ch: U64 = ir_map_find(arena, msg, "content" as Ptr)
+        let rt: Ptr = "user" as Ptr
+        when rh != 0 as U64:
+            let r0: Ptr = ir_text_of(arena, rh)
+            when r0 != 0 as Ptr:
+                rt = r0
+        let ct: Ptr = "" as Ptr
+        when ch != 0 as U64:
+            let c0: Ptr = ir_text_of(arena, ch)
+            when c0 != 0 as Ptr:
+                ct = c0
+        at = qw_cat(buf, at, cap, "<|im_start|>" as Ptr)
+        when at >= 0:
+            at = qw_cat(buf, at, cap, rt)
+        when at >= 0:
+            at = qw_cat(buf, at, cap, "\n" as Ptr)
+        when at >= 0:
+            at = qw_cat(buf, at, cap, ct)
+        when at >= 0:
+            at = qw_cat(buf, at, cap, "<|im_end|>\n" as Ptr)
+        i = i + 1
+    when at < 0:
+        return -1
+    return qw_cat(buf, at, cap, "<|im_start|>assistant\n" as Ptr)
+
+# 请求里的数值参数：JSON 的整数/浮点都接受，缺省或类型不对用 def。
+fn ml_req_i32(arena: Ptr, root: U64, key: Ptr, def: I32) -> I32:
+    let h: U64 = ir_map_find(arena, root, key)
+    when h == 0 as U64:
+        return def
+    when ir_kind(arena, h) == IR_KIND_INT:
+        return ir_int_of(arena, h) as I32
+    when ir_kind(arena, h) == IR_KIND_FLOAT:
+        return ir_float_of(arena, h) as I32
+    return def
+
+fn ml_req_f32(arena: Ptr, root: U64, key: Ptr, def: F32) -> F32:
+    let h: U64 = ir_map_find(arena, root, key)
+    when h == 0 as U64:
+        return def
+    when ir_kind(arena, h) == IR_KIND_INT:
+        return ((ir_int_of(arena, h) as I32) as F32)
+    when ir_kind(arena, h) == IR_KIND_FLOAT:
+        return ir_float_of(arena, h) as F32
+    return def
+
+# ----------------------------------------------------------------
+# 四、JSON 字符串转义（写进 dst 的 at 起，cap 含结尾 0）
+# ----------------------------------------------------------------
+
+fn ml_json_escape(dst: Ptr, at: I32, cap: I32, s: Ptr) -> I32:
+    return ml_json_escape_n(dst, at, cap, s, hub_strlen(s))
+
+# 把 s[0..n) 转义进 dst（不要求 NUL 结尾）。
+fn ml_json_escape_n(dst: Ptr, at: I32, cap: I32, s: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    let hex: Ptr = "0123456789abcdef" as Ptr
+    loop:
+        when i >= n || at < 0:
+            break
+        let ch: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when ch == 34:
+            at = qw_cat(dst, at, cap, "\\\"" as Ptr)
+        else when ch == 92:
+            at = qw_cat(dst, at, cap, "\\\\" as Ptr)
+        else when ch < 32:
+            let esc: Ptr = ptr_calloc(7 as U64, 1 as U64)
+            when esc != 0 as Ptr:
+                ptr_write_u8(esc, 92 as U8)
+                ptr_write_u8(ptr_add(esc, 1), 117 as U8)
+                ptr_write_u8(ptr_add(esc, 2), 48 as U8)
+                ptr_write_u8(ptr_add(esc, 3), 48 as U8)
+                ptr_write_u8(ptr_add(esc, 4), ptr_read_u8(ptr_add(hex, ch / 16)))
+                ptr_write_u8(ptr_add(esc, 5), ptr_read_u8(ptr_add(hex, ch % 16)))
+                at = qw_cat(dst, at, cap, esc)
+                ptr_free(esc)
+        else:
+            when at + 1 >= cap:
+                return -1
+            ptr_write_u8(ptr_add(dst, at), ch as U8)
+            ptr_write_u8(ptr_add(dst, at + 1), 0 as U8)
+            at = at + 1
+        i = i + 1
+    return at
+
+# ----------------------------------------------------------------
+# 五、一个连接 = 一个请求
+# ----------------------------------------------------------------
+
+fn ml_send_text(sock: I32, code: I32, payload: Ptr) -> I32:
+    let body: Ptr = ptr_calloc(8192 as U64, 1 as U64)
+    when body == 0 as Ptr:
+        return -1
+    let at: I32 = 0
+    when code == 400:
+        at = qw_cat(body, at, 8192, "{\"error\":{\"message\":\"" as Ptr)
+    when at >= 0:
+        at = ml_json_escape(body, at, 8192, payload)
+    when at >= 0:
+        at = qw_cat(body, at, 8192, "\"}}" as Ptr)
+    when at < 0:
+        ptr_free(body)
+        return -1
+    let status: Ptr = "HTTP/1.1 200 OK" as Ptr
+    when code != 200:
+        status = "HTTP/1.1 400 Bad Request" as Ptr
+    let head: Ptr = hub_format("%s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" as Ptr, status, at) as Ptr
+    net_send_all(sock, head, hub_strlen(head))
+    net_send_all(sock, body, at)
+    ptr_free(head)
+    ptr_free(body)
+    return 0
+
+# 一个 SSE 增量帧：data: {"choices":[{"index":0,"delta":{"content":"…"}}]}\n\n
+fn ml_send_delta(sock: I32, s: Ptr, n: I32) -> I32:
+    let buf: Ptr = ptr_calloc(1024 as U64, 1 as U64)
+    when buf == 0 as Ptr:
+        return -1
+    let at: I32 = qw_cat(buf, 0, 1024, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"" as Ptr)
+    when at >= 0:
+        at = ml_json_escape_n(buf, at, 1024, s, n)
+    when at >= 0:
+        at = qw_cat(buf, at, 1024, "\"}}]}\n\n" as Ptr)
+    when at < 0:
+        ptr_free(buf)
+        return -1
+    net_send_all(sock, buf, at)
+    ptr_free(buf)
+    return 0
+
+# 流式回答：逐 token 生成，把新解出的合法 UTF-8 文本作为 delta 发出，
+# 末尾 finish 帧 + [DONE]。成功 0，失败 -1。
+fn ml_serve_stream(sock: I32, g: Ptr, cfg: QwenCfg, bpe: Ptr, pbuf: Ptr, mt: I32, temp: F32, tk: I32, tp: F32, eos: I32, seed: I32) -> I32:
+    let n0: I32 = hub_strlen(pbuf)
+    let sl: HubSlice = slice_create(4 as U8, n0 * 2 + 32)
+    when bpe_encode_ex(bpe, pbuf, sl as Ptr, 1) < 0:
+        slice_free(sl)
+        return -1
+    let n: I32 = sl.len as I32
+    let ids: Ptr = ptr_calloc((n + 1) as U64, 4 as U64)
+    when ids == 0 as Ptr || n <= 0:
+        when ids != 0 as Ptr:
+            ptr_free(ids)
+        slice_free(sl)
+        return -1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        ptr_write_i32(ptr_add(ids, i * 4), ptr_read_i32(slice_get(sl, i)))
+        i = i + 1
+    slice_free(sl)
+    let sess: Ptr = qwen_session_open(g, n + mt + 8)
+    when sess == 0:
+        ptr_free(ids)
+        return -1
+    when qwen_session_feed_ids(sess, ids, n) < 0:
+        qwen_session_free(sess)
+        ptr_free(ids)
+        return -1
+    ptr_free(ids)
+    let head: Ptr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" as Ptr
+    net_send_all(sock, head, hub_strlen(head))
+    let pend: Ptr = ptr_calloc(64 as U64, 1 as U64)
+    let seg: Ptr = ptr_calloc(64 as U64, 1 as U64)
+    let tok1: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    let rng: Ptr = nn_rng_new(seed)
+    let plen: I32 = 0
+    let step: I32 = 0
+    loop:
+        when step >= mt || pend == 0 as Ptr || seg == 0 as Ptr || tok1 == 0 as Ptr:
+            break
+        let gn: I32 = qwen_session_generate(sess, 1, temp, tk, tp, eos, rng, tok1)
+        when gn <= 0:
+            break
+        let id: I32 = ptr_read_i32(tok1)
+        let sn: I32 = bpe_decode(bpe, tok1, 1, seg, 64)
+        when sn > 0 && plen + sn <= 64:
+            ptr_memcpy(ptr_add(pend, plen), seg, sn as U64)
+            plen = plen + sn
+        let ready: I32 = ml_utf8_len(pend, plen)
+        when ready > 0:
+            ml_send_delta(sock, pend, ready)
+            let rest: I32 = plen - ready
+            let k: I32 = 0
+            loop:
+                when k >= rest:
+                    break
+                ptr_write_u8(ptr_add(pend, k), ptr_read_u8(ptr_add(pend, ready + k)))
+                k = k + 1
+            plen = rest
+        step = step + 1
+        when id == eos:
+            break
+    # 收尾：残留若已是合法 UTF-8 就发出去（不完整的序列丢弃）
+    let rem: I32 = ml_utf8_len(pend, plen)
+    when rem > 0:
+        ml_send_delta(sock, pend, rem)
+    let fin: Ptr = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n" as Ptr
+    net_send_all(sock, fin, hub_strlen(fin))
+    nn_rng_free(rng)
+    when pend != 0 as Ptr:
+        ptr_free(pend)
+    when seg != 0 as Ptr:
+        ptr_free(seg)
+    when tok1 != 0 as Ptr:
+        ptr_free(tok1)
+    qwen_session_free(sess)
+    return 0
+
+# chat.completion 响应体：回复文本只取合法 UTF-8 前缀（半截多字节序列不进 JSON）。
+# 返回体长，失败 -1。
+fn ml_build_chat_body(reply: Ptr, ptok: I32, ctok: I32, out: Ptr, cap: I32) -> I32:
+    let rat: I32 = qw_cat(out, 0, cap, "{\"id\":\"bs-local\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" as Ptr)
+    when rat >= 0:
+        rat = ml_json_escape_n(out, rat, cap, reply, ml_utf8_len(reply, hub_strlen(reply)))
+    when rat >= 0:
+        rat = qw_cat(out, rat, cap, "\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" as Ptr)
+    when rat >= 0:
+        rat = ml_int(out, rat, cap, ptok)
+    when rat >= 0:
+        rat = qw_cat(out, rat, cap, ",\"completion_tokens\":" as Ptr)
+    when rat >= 0:
+        rat = ml_int(out, rat, cap, ctok)
+    when rat >= 0:
+        rat = qw_cat(out, rat, cap, ",\"total_tokens\":" as Ptr)
+    when rat >= 0:
+        rat = ml_int(out, rat, cap, ptok + ctok)
+    when rat >= 0:
+        rat = qw_cat(out, rat, cap, "}}" as Ptr)
+    return rat
+
+# 处理一个已 accept 的连接：读请求 → 生成 → 回 chat.completion。
+# 成功 0，失败 -1（连接由调用方关闭）。
+fn ml_serve_handle(sock: I32, g: Ptr, cfg: QwenCfg, bpe: Ptr, n_new: I32, eos: I32) -> I32:
+    when sock < 0 || g == 0 || bpe == 0:
+        return -1
+    let body: Ptr = ptr_calloc(65536 as U64, 1 as U64)
+    when body == 0 as Ptr:
+        return -1
+    let bl: I32 = ml_http_read(sock, body, 65536)
+    when bl == -2:
+        ml_send_text(sock, 400, "not POST /v1/chat/completions" as Ptr)
+        ptr_free(body)
+        return -1
+    when bl <= 0:
+        ptr_free(body)
+        return -1
+    let m: Ptr = json_decode(body, bl)
+    when m == 0 as Ptr:
+        ml_send_text(sock, 400, "invalid json" as Ptr)
+        ptr_free(body)
+        return -1
+    let arena: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let pbuf: Ptr = ptr_calloc(16384 as U64, 1 as U64)
+    let plen: I32 = -1
+    when pbuf != 0 as Ptr:
+        plen = ml_build_chatml(arena, root, pbuf, 16384)
+    # 可选的生成参数（缺省：调用方的 n_new / 0.2 / 20 / 0.9 / 种子 42）
+    let mt: I32 = ml_req_i32(arena, root, "max_tokens" as Ptr, n_new)
+    let temp: F32 = ml_req_f32(arena, root, "temperature" as Ptr, 0.2 as F32)
+    let tk: I32 = ml_req_i32(arena, root, "top_k" as Ptr, 20)
+    let tp: F32 = ml_req_f32(arena, root, "top_p" as Ptr, 0.9 as F32)
+    let seed: I32 = ml_req_i32(arena, root, "seed" as Ptr, 42)
+    let stream: I32 = ml_req_i32(arena, root, "stream" as Ptr, 0)
+    # stop 字符串在 IR 释放前拷出来
+    let stop_h: U64 = ir_map_find(arena, root, "stop" as Ptr)
+    let stop: Ptr = 0 as Ptr
+    when stop_h != 0 as U64:
+        let stxt: Ptr = ir_text_of(arena, stop_h)
+        when stxt != 0 as Ptr:
+            stop = ptr_calloc((hub_strlen(stxt) + 1) as U64, 1 as U64)
+            when stop != 0 as Ptr:
+                ptr_memcpy(stop, stxt, hub_strlen(stxt) as U64)
+    ir_model_free(m)
+    when plen <= 0 || pbuf == 0 as Ptr:
+        ml_send_text(sock, 400, "missing messages" as Ptr)
+        when pbuf != 0 as Ptr:
+            ptr_free(pbuf)
+        ptr_free(body)
+        return -1
+    when mt < 0:
+        mt = 0
+    when mt > 64:
+        mt = 64
+    when stream != 0:
+        let rc3: I32 = ml_serve_stream(sock, g, cfg, bpe, pbuf, mt, temp, tk, tp, eos, seed)
+        ptr_free(pbuf)
+        ptr_free(body)
+        return rc3
+    let ststats: Ptr = ptr_calloc(2 as U64, 4 as U64)
+    let reply: Ptr = ptr_calloc(4096 as U64, 1 as U64)
+    let rng: Ptr = nn_rng_new(seed)
+    let dn: I32 = -1
+    when reply != 0 as Ptr:
+        dn = qwen_generate_text(g, cfg, bpe, pbuf, mt, temp, tk, tp, eos, rng, reply, 4096, ststats)
+    nn_rng_free(rng)
+    when dn < 0:
+        ml_send_text(sock, 400, "generation failed" as Ptr)
+        ptr_free(reply)
+        ptr_free(pbuf)
+        ptr_free(body)
+        return -1
+    when stop != 0 as Ptr:
+        let sp: I32 = ml_find(reply, stop)
+        when sp >= 0:
+            ptr_write_u8(ptr_add(reply, sp), 0 as U8)
+    let ptok: I32 = 0
+    let ctok: I32 = 0
+    when ststats != 0 as Ptr:
+        ptok = ptr_read_i32(ststats)
+        ctok = ptr_read_i32(ptr_add(ststats, 4))
+    let resp: Ptr = ptr_calloc(8192 as U64, 1 as U64)
+    let rat: I32 = -1
+    when resp != 0 as Ptr:
+        rat = ml_build_chat_body(reply, ptok, ctok, resp, 8192)
+    let h: Ptr = 0 as Ptr
+    when rat >= 0:
+        h = hub_format("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" as Ptr, rat) as Ptr
+        net_send_all(sock, h, hub_strlen(h))
+        net_send_all(sock, resp, rat)
+    when h != 0 as Ptr:
+        ptr_free(h)
+    when resp != 0 as Ptr:
+        ptr_free(resp)
+    ptr_free(reply)
+    when stop != 0 as Ptr:
+        ptr_free(stop)
+    when ststats != 0 as Ptr:
+        ptr_free(ststats)
+    ptr_free(pbuf)
+    ptr_free(body)
+    when rat < 0:
+        return -1
+    return 0
+
+# 阻塞服务循环（永不返回，除非监听失败）。
+fn ml_serve_run(port: I32, g: Ptr, cfg: QwenCfg, bpe: Ptr, n_new: I32, eos: I32) -> I32:
+    let srv: I32 = net_listen_tcp(port)
+    when srv < 0:
+        return -1
+    loop:
+        let cl: I32 = net_accept_client(srv)
+        when cl >= 0:
+            ml_serve_handle(cl, g, cfg, bpe, n_new, eos)
+            net_close(cl)
+    net_close(srv)
+    return 0
