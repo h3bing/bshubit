@@ -897,7 +897,7 @@ DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，�
   `sdf_world_model_*` 包装，可与平移/旋转/等比缩放任意嵌套组合成 n 层树。
 - **文档**：新增 `docs/hub_sdf.md`（数据模型、节点布局、API 分组、序列化格式、
   回退语义、边界条件、完整示例），README「深入阅读」表加一行。
-- **门禁**：新增 `tests/cases/sdf.bs` → `tests/expected/sdf.out`，**102 条判据**
+- **门禁**：新增 `tests/cases/sdf.bs` → `tests/expected/sdf.out`，**102 条判据**（第二轮扩到 464 条）
   覆盖九项：场景/材质/模型/构造树、五种变换、正交/透视/BVH 投影、渲染、
   转网格与 OBJ/STL 导出、序列化往返、复制/导入/压缩、checkpoint/undo/redo/rollback。
   `bash tests/run.sh =sdf` 实测 `PASS=1 FAIL=0`；`--no-arena`（真实 malloc/free）同样全绿。
@@ -909,3 +909,222 @@ DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，�
   - 带节点身份的求值按 64 层 scratch 递归却允许 256 层深度（越界写）；现在每层 16 B、
     按 `SDF_MAX_DEPTH + 1` 层分配；
   - 负缩放的包围盒 min/max 未交换；组合节点遇到无效子节点时包围盒读数未定义。
+
+### 2026-12-22（第二轮）— hub_sdf 向工业级推进 M1–M4（实测）
+
+- **M1 地基**：BVH 遍历改为零堆分配（`HubSdfRange` 按值返回，删除每节点 `ptr_calloc`）；
+  相机基向量逐像素复用（`sdf_camera_ray_basis`）；图元构造参数防护（负半径、零缩放、
+  盒圆角大于半长、零椭球轴一律拒绝）；新增**随机树属性测试**：非 NaN、1-Lipschitz、
+  包围盒必须包住内部点、序列化往返。
+- **M2 表达力**：新增 `SDF_SMOOTH_SUBTRACT` / `SDF_SMOOTH_INTERSECT` / `SDF_XOR` /
+  `SDF_OFFSET` / `SDF_SHELL` / `SDF_REPEAT` / `SDF_EXTRUDE` / `SDF_REVOLVE` 与
+  2D 图元 `SDF_CIRCLE2` / `SDF_BOX2`；2D 轮廓可挤出成柱体、绕 Y 轴转成旋转体。
+- **M3 网格化**：`sdf_to_mesh` 改为 8³ 分块窄带（块中心距离 > 半对角即整块跳过，
+  远处块只花一次求值），`res` 上限 64 → 256；新增 `sdf_mesh_check`（顶点/三角形/
+  退化三角形/边界边/非流形边）；每三角形法线的堆分配改为按值向量；焊接哈希改 I64。
+- **M4 场景工程**：模型表项 12 → 64 字节，新增模型名字（`sdf_world_model_name` /
+  `sdf_world_set_model_name`）；blob 升到 v2，读侧仍接受 v1 并在读入时迁移；
+  新增射线拾取 `sdf_world_pick` 与最近点 `sdf_world_closest`；`begin/commit/rollback`
+  支持嵌套（深度存在 `reserved4`，随快照回退）。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 102 → **464**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`；`bin/bscc --no-arena` 与 `bin/bscc-asan --no-arena` 全绿；
+  `bash tests/scan.sh L4-domain` `files=229 clean=229 total_errors=0`。
+
+### 2026-12-22（第三轮）— hub_sdf：对偶网格化 + 性能基准（实测）
+
+- **新出口 `sdf_to_mesh_dual`**（surface nets / 对偶轮廓）：每个表面单元一个顶点
+  （12 条边交点均值再投影到表面），每条符号变化边一个四边形；单元→顶点用开放寻址哈希，
+  输出天然共享索引、水密。同一 `res` 下三角形约为 marching tetrahedra 的 1/3。
+- **BVH 包围盒 F32 外扩**：模型/节点 BVH 的 AABB 写入 F32 前按 1e-5 相对量外扩，
+  避免舍入把盒子收得比表面还紧。门禁新增 BVH 与直接追踪的逐射线一致性判据。
+- **性能基准（非门禁）**：`tests/bench/sdf_bench.bs` + `tests/sdf_bench.sh`，
+  固定工作量计时。本机一次读数（不作为判据）：`eval_1M` 517 ms、`trace_40k` 467 ms、
+  `trace_bvh_40k` 235 ms、`mesh_mtet_128` 7088 ms / 544180 三角形、
+  `mesh_dual_128` 2997 ms / 163048 三角形。步数给足时 BVH 与直接追踪命中数一致。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **475**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`；`bin/bscc-asan --no-arena` 全绿；`bash tests/scan.sh L4-domain`
+  `files=229 clean=229 total_errors=0`。
+
+### 2026-12-22（第四轮）— hub_sdf：仿射矩阵、网格材质与 PLY（实测）
+
+- **`SDF_MATRIX` 一般仿射变换**：节点存 3×4 逆矩阵（12 个 F64 槽），求值时把点变到子空间，
+  距离乘保守因子 `1/||A⁻¹||_F`（因子存 `reserved` U16）；支持剪切、镜像、任意朝向。
+  奇异矩阵在构造时拒绝。配套 `sdf_world_matrix`。
+- **网格材质属性**：`sdf_mesh_colorize` 按最近图元的材质给 HubMesh 顶点写 RGBA；
+  **PLY 导出**：`sdf_mesh_to_ply`（顶点位置 + 可选颜色）与场景级 `sdf_to_ply`。
+- **修掉一个真缺陷**：`__sdf_rot_bounds`（以及镜像/矩阵包围盒）取 8 个角点时把包围盒
+  分量索引读错了（x 读到 miny、y 读到 maxx、z 读到 maxy/maxz），旋转后的 AABB 一直是错的；
+  现有门禁只查过对称图形，没暴露。现已按 `minx/miny/minz/maxx/maxy/maxz` 正确取点，
+  并加了「盒 (1,2,3) 绕 Z 转 90° → x∈[-2,2] y∈[-1,1] z∈[-3,3]」的逐分量判据。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **499**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`；ASan/无 arena 全绿；`bash tests/scan.sh L4-domain`
+  `files=229 clean=229 total_errors=0`。
+
+### 2026-12-22（第五轮）— hub_sdf：坏树防护与 BVH 拾取（实测）
+
+- **深度上限落到求值/包围盒**：`sdf_eval` / `sdf_bounds` 拆出内部带 `depth` 的
+  `__sdf_eval_d` / `__sdf_bounds_d`（公共签名不变），超过 `SDF_MAX_DEPTH` 时分别返回
+  `SDF_FAR` / -1，不再可能把栈打爆。
+- **成环防护**：`sdf_tree_set_children` 检查目标子树，成环返回 -2 且不写入；
+  `sdf_world_load` 对根与每个模型根跑一遍树校验，带环/越界子引用的 blob 整份拒绝。
+- **BVH 拾取**：新增 `sdf_world_pick_bvh`（模型 BVH 加速，out = t/模型/场景节点）。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **509**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`；ASan/无 arena 全绿；`bash tests/scan.sh L4-domain`
+  `files=229 clean=229 total_errors=0`。
+
+### 2026-12-22（第六轮）— hub_sdf：GLB 导出（实测）
+
+- **GLB（glTF 2.0 二进制）导出**：`sdf_mesh_to_glb` 写 `POSITION`（F32 VEC3，带 min/max）、
+  `COLOR_0`（U8 VEC4 normalized）与 U32 索引；JSON 块按 glTF 规范用空格补齐、BIN 块零补齐，
+  原子替换落盘。场景级入口 `sdf_to_glb` 先焊接+上色再导出。
+- **往返验证**：门禁用仓自己的 `gltf_decode` 读回导出的 GLB，逐项比对顶点数与三角形数
+  必须与源网格相等（不是「大于 0」）。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **516**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第七轮）— hub_sdf：材质覆盖与三个新图元（实测）
+
+- **子树材质覆盖** `SDF_MATERIAL`：几何完全透传，带节点身份的求值把命中身份换成覆盖节点，
+  着色/网格上色因此统一取覆盖材质；配套 `sdf_material_override`、
+  `sdf_world_material_override`、`sdf_world_model_set_material` / `sdf_world_model_material`。
+- **新图元**：圆台 `SDF_CONE`（底/顶半径 + 半高）、六棱柱 `SDF_HEX_PRISM`（边心距 + 半高）、
+  链环 `SDF_LINK`（直线段半长 + 主半径 + 管半径），各配求值/包围盒/打印/世界包装，
+  并加入随机树属性测试的图元池。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **527**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第八轮）— hub_sdf：实例化、2D 图元、法线属性（实测）
+
+- **模型实例化** `sdf_world_model_instance`：新模型条目与源模型共享同一棵子树（不复制节点），
+  之后两个模型可各自套变换；配套判据验证「节点数不变、根相同、变换后根分离」。
+- **三个 2D 图元**：线段 `SDF_SEG2`、正多边形 `SDF_NGON2`、圆环 `SDF_RING2`，
+  都可配合 `SDF_EXTRUDE` / `SDF_REVOLVE` 变成 3D；已加入随机树属性测试的图元池。
+- **法线属性导出**：`sdf_mesh_to_ply` 与 `sdf_mesh_to_glb` 接受逐顶点法线切片，
+  PLY 写 `nx/ny/nz`、GLB 写 `NORMAL` accessor；场景级 `sdf_to_ply` / `sdf_to_glb` 自动计算。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **544**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第九轮）— hub_sdf：旋转节点 sin/cos 预计算（实测）
+
+- `SDF_ROTATE` 构造时把逆旋转的六个 sin/cos 存进节点的空闲 F64 槽
+  （`p0..p3` / `k` / `104`），求值只做乘加，不再每步调三角函数。
+  旧 blob 的缓存全 0，求值时自动回退到按角度现算，**blob 格式不变**。
+- **基准读数**（同一场景、含一个旋转节点，本机一次读数）：
+  `eval_1M` 772→668 ms、`trace_40k` 618→555 ms、`trace_bvh_40k` 377→352 ms。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **544**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十轮）— hub_sdf：材质高光与 SVG 矢量输出（实测）
+
+- **材质参与着色**：`__sdf_shade` 接收视线方向；`rough` 决定高光指数（8..128），
+  `metal` 决定 F0（0.04..1.0）与高光染色；六处渲染/投影调用同步传入单位视线。
+  门禁新增「同场景只改粗糙度，渲染结果必须逐像素不同」的判据。
+- **SVG 矢量轮廓**：`sdf_project_svg`（正交）与 `sdf_project_persp_svg`（透视）先把剪影
+  渲进掩码，再用 marching squares 输出路径（含鞍点消歧），原子写盘。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **554**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十一轮）— hub_sdf：剖切面渲染/投影（实测）
+
+- **`SDF_CLIP` 剖切节点**：`max(child, n·x - d)`，保留平面一侧；求值时几何与平面求交，
+  截面自动被封成平面（着色取最近图元的材质）。配套 `sdf_clip` / `sdf_world_clip`。
+- **剖切渲染/投影**：`sdf_render_section`、`sdf_render_bvh_section`、
+  `sdf_project_section`、`sdf_project_persp_section` 临时换根、完成后还原。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **562**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十二轮）— hub_sdf：模型层级与层（实测）
+
+- **模型表升级**：64 字节项内 `name` 缩到 40 字节，新增 `parent@52`、`layer@56`。
+  新增 `sdf_world_add_group`（空组）、`sdf_world_model_parent` / `set_model_parent`
+  （成环返回 -2）、`sdf_world_model_layer` / `set_model_layer`、
+  `sdf_world_model_effective_visible`（祖先隐藏则后代隐藏）。
+- **构建与包围盒**：`sdf_world_build` / `model_bounds` 改用有效可见性；模型签名含 parent。
+- **删除模型**：`sdf_world_remove_model` 同步重映射父引用（被删的子变根、后续前移）。
+- **格式迁移**：blob 升到 v3；读侧接受 v1/v2/v3。v2 项迁移为 `parent=-1 / layer=0`，
+  v1 仍按 12 字节项展开。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **582**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十三轮）— hub_sdf：历史随场景持久化（实测）
+
+- **blob v4**：在模型表之后追加 `hd/rd` 与全部撤销/重做快照（每个快照 = 计数 + 224B 状态 +
+  三张表）。`sdf_world_save` / `sdf_world_load` 完整往返历史；v1/v2/v3 仍可读（无历史段）。
+- **快照校验**：`undo`/`redo` 恢复前校验快照的根、模型根与构造树，坏快照被丢弃并返回 -1。
+- **模型表 v4 读取修正**：v4 与 v3 共用 64 字节模型项，读入分支改为 `ver >= 3`。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **593**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十四轮）— hub_sdf：软阴影与质量属性（实测）
+
+- **软阴影**：`__sdf_shadow` 从硬 0/1 改成沿光线累积最小可见度（半影），步长自适应。
+- **质量属性**：`sdf_mesh_mass` 由封闭网格算 `[体积, 质心, 表面积]`；`sdf_world_mass`
+  对偶网格化后调用。单位球 `res=32` 实测体积落在 (3.8, 4.5)、质心≈原点、表面积落在
+  (11, 14)（理论 4π/3、0、4π）。
+- **场景包围盒**：`sdf_world_bounds` 取所有有效可见模型包围盒的并集（1 有界 / 0 空或无界）。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **600**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十五轮）— hub_sdf：blob 模糊门禁（实测）
+
+- 新增 `tests/cases/sdf_fuzz.bs`：造一个带历史栈的合法 v4 blob，做固定种子的
+  确定性变异（1–8 处翻字节、四分之一概率截断）200 次 + 50 份纯随机输入，
+  逐个 `sdf_world_load`；接受或拒绝都行，**不得崩溃**。被接受的世界再跑
+  `model_count` / `world_bounds` / `world_validate` 后释放。
+- 读数（金标）：`ok accepts=130 rejects=120`。
+- `bash tests/run.sh =sdf_fuzz` `PASS=1 FAIL=0`；`bin/bscc-asan --no-arena` 跑同一件
+  无 Sanitizer 报告。
+
+### 2026-12-22（第十六轮）— hub_sdf：HubGPath 描边成 SDF（实测）
+
+- 新增 `sdf_world_add_path2`：遍历 `HubGPath` 的 MOVE/LINE/CLOSE 节点（8.8 固定点，
+  /256 后乘 scale），每段生成 `SDF_SEG2` 胶囊并做并集；配合挤出/旋转体即可把矢量路径
+  变成 3D。空路径返回 -1。
+- 判据：闭合三角形路径在边上的点为 -半宽、边外沿为 0；挤出后 z=半高处仍为 0。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **604**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十七轮）— hub_sdf：金属环境反射与三棱柱（实测）
+
+- **金属环境反射**：`__sdf_shade` 由视线关于法线反射后采样环境天光
+  （地平线灰 → 天顶蓝 + 太阳光斑），按 `metal` 与 Fresnel 混合；非金属路径不变。
+  门禁新增「同场景只改金属度，渲染结果必须逐像素不同」的判据。
+- **新图元** `SDF_TRI_PRISM` 三棱柱（沿 Y，三角形参数 + 半高），配求值/包围盒/打印/
+  世界包装；判据取三条棱上的零点。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **609**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十八轮）— hub_sdf：自动取景与更多交换格式（实测）
+
+- **自动取景** `sdf_world_focus`：按场景包围盒与相机当前朝向/视场角，只改位置与注视点。
+- **自动投影范围** `sdf_project_auto`：由包围盒对角长推出正交视野半径。
+- **模型查找**：`sdf_world_model_find_tag` / `sdf_world_model_find_name`。
+- **ASCII STL**：`sdf_to_stl_ascii`（顶点 + 面法线）；抽出 `__sdf_buffer_to_file`
+  统一原子写盘。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **621**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
+
+### 2026-12-22（第十九轮）— hub_sdf：节点透明度与 alpha 合成（实测）
+
+- **节点不透明度**：存在节点的 `flags` 字节里，编码为 `1 - flags/255`，所以旧 blob
+  （flags=0）自动保持不透明，**格式不变**。API：`sdf_set_node_alpha` / `sdf_node_alpha` /
+  `sdf_world_set_alpha`。
+- **alpha 合成**：`__sdf_ray_color` 沿射线做前向合成（预乘 RGB + 剩余透射率，最多 6 层，
+  命中后推进到物体外再继续）。接入 `sdf_render` 与 `sdf_project` / `sdf_project_persp`
+  的着色模式；BVH 渲染路径仍按不透明处理。
+- **顺带修掉 4 字节堆越界**：`__sdf_trace` 内部的 `tmp` 以及 `sdf_render` / `sdf_project_persp`
+  的 `ro` 只分配了 2 个 F64，但命中节点写在偏移 16（需要 3 个）。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **629**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。透明度判据：前球不透明→像素偏绿；alpha=0→偏红；alpha=0.5→两色都有。
+
+### 2026-12-22（第二十轮）— hub_sdf：自适应八叉树对偶轮廓（实测）
+
+- 新增 `sdf_to_mesh_dc(w, maxdepth)`（maxdepth 4..10）：
+  - 八叉树节点 48B（level/signs/children/vertex），按「与线性场的偏差 < 2% 单元尺寸」提前收叶；
+  - 每条符号变化边由最小的相邻单元认领，用点定位找边周围 4 个叶子，去重后输出对偶多边形；
+  - 顶点仍用边交点均值 + 投影到表面。
+- **读数**（球+盒+环平滑并再旋转，depth 6）：v=6279 t=12554，边界边 0、退化 0、非流形边 0；
+  depth 7：v=20360；depth 5：v=1712。与均匀对偶网格相比同精度下顶点更少。
+- 已知边界：极少数配置下可能出现非流形边（水密性仍保持），导出前用 `sdf_mesh_check` 查。
+- **门禁读数**：`tests/cases/sdf.bs` 判据 **636**，`bash tests/run.sh =sdf`
+  `PASS=1 FAIL=0`。
