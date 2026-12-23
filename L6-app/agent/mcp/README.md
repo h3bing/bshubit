@@ -192,3 +192,24 @@ python3 tests/tools/mcp_stdio_probe.py \
 唯一要绕的 codegen 限制是 `(p as *View).field`（bug §12.1.1）—— 先拷进局部视图再读。
 
 **边界**：只实现 tools；resources / prompts 未接；id 支持整数与字符串。
+
+---
+
+## 九、sdfmcp：SDF 几何内核的 MCP
+
+`server_lib.bs` 之外，本目录还有一套面向大模型建模的 MCP：
+
+| 文件 | 职责 |
+|---|---|
+| `sdfmcp.bs` | stdio 入口：逐行读 → `sdfmcp_handle` → 逐行写 |
+| `sdfmcp_lib.bs` | 协议 + 七个工具（help / build / inspect / tx / export / render / dxf）+ SDF 会话 |
+| `../../../docs/sdfmcp.md` | 交互设计、操作目录、回执格式、三层回退与边界 |
+| `../../../tests/cases/sdfmcp.bs` | 金标门禁（69 条判线） |
+
+大模型写一张扁平 JSON 操作表，`hub_sdf` 负责求值；`build` 整批原子，
+失败零改动，成功可 `tx undo`，旧 id 在 undo 之后明确报 `stale_ref`。
+
+```bash
+bin/bshost L6-app/agent/mcp/sdfmcp.bs --run < requests.jsonl
+bash tests/run.sh =sdfmcp
+```

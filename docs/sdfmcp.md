@@ -1,0 +1,267 @@
+# sdfmcp — 给大模型用的 SDF 几何内核 MCP
+
+> 仓库：<https://gitee.com/h3bing/bshubit>
+> 落点：`L6-app/agent/mcp/sdfmcp.bs`（stdio 入口）+ `sdfmcp_lib.bs`（协议与全部工具）
+> 内核：`L4-domain/media/hub_sdf.bs`（节点树、求值、投影/渲染、网格化、导出、历史）
+> 门禁：`tests/cases/sdfmcp.bs` → `tests/expected/sdfmcp.out`（`bash tests/run.sh =sdfmcp`，69 条判线）
+> 参考：sculta 的 `eval / inspect / tx / export` 四件套（本仓 `L6-app/agent/mcp/README.md` §四）
+
+一句话：**大模型负责建模决策，sdfmcp 只做几何内核**。模型写一张扁平的 JSON 操作表，
+内核把它变成 SDF 树、求值、出图、出网格，并把读数原样交回去；一批操作要么全成、要么全退。
+
+---
+
+## 一、怎么跑
+
+```bash
+# 直接起服务（stdio，一行一条 JSON-RPC）
+bin/bshost L6-app/agent/mcp/sdfmcp.bs --run
+
+# 用请求文件喂一遍
+bin/bshost L6-app/agent/mcp/sdfmcp.bs --run < requests.jsonl
+
+# 任意 MCP 客户端里挂（命令 + 参数）
+# { "mcpServers": { "sdfmcp": { "command": "bin/bshost",
+#     "args": ["L6-app/agent/mcp/sdfmcp.bs", "--run"] } } }
+```
+
+协议：MCP `2024-11-05`，提供 tools / resources / prompts，一行一条 JSON-RPC，
+`id` 支持整数与字符串，通知不回包。`initialize` 的 `instructions` 里带了最短用法。
+
+---
+
+## 二、交互设计：为什么是「操作表 + 回执」
+
+大模型最容易写对的是**扁平列表 + 字符串引用**，不是嵌套括号或带状态的命令序列：
+
+```json
+{"ops": [
+  {"op": "sphere", "id": "ball", "r": 1},
+  {"op": "box", "id": "cube", "h": [0.6, 0.6, 0.6], "round": 0.1},
+  {"op": "union", "id": "body", "a": "ball", "b": "cube"},
+  {"op": "translate", "id": "moved", "a": "body", "v": [2, 0.5, 0]},
+  {"op": "material_add", "id": "red", "color": [0.9, 0.2, 0.2]},
+  {"op": "material", "id": "shown", "a": "moved", "mat": "red"},
+  {"op": "model", "root": "shown", "name": "part"}
+]}
+```
+
+规则：
+
+- 每个操作一个对象，`op` 是名字；节点操作可以写 `id`，后面的操作按 id 引用。
+- 不写 id 也有自动名 **`n<节点下标>`**（回执里逐条列出）。
+- `a` / `b` / `root` 同时收 **id 字符串**或**节点下标**；`mat` 收材质 id 或下标。
+- id **写一次就不能重定义**（要重来就 `tx undo` 或 `build mode=replace`）。
+- 2D 图元（`circle2` / `box2` / `segment2` / `ngon2` / `ring2`）无限长于 Z，
+  用 `extrude` / `revolve` 变 3D。
+
+---
+
+## 三、七个工具
+
+| 工具 | 作用 | 关键参数 |
+|---|---|---|
+| `help` | 手册：流程、全部操作与字段、约定、示例 | `topic=all\|workflow\|ops\|schema\|example`、`op=<名字>` |
+| `build` | **整批应用**操作表；回执带版本、made id、计数、包围盒 | `ops`（必填）、`mode=append\|replace`、`dry_run`、`verbose` |
+| `inspect` | 只读反馈 | `what=summary\|tree\|bounds\|models\|materials\|node\|distance\|closest\|ray\|validate\|history\|stats` |
+| `tx` | 时间旅行与持久化 | `action=status\|checkpoint\|undo\|redo\|rollback\|clear\|reset\|compact\|save\|load`、`path` |
+| `export` | 网格化 + 写文件 + 质量读数 | `path`、`format`、`res`、`mesh=weld\|tet\|dual\|dc`、`depth`、`normals`、`color`、`uv`、`check`、`mass` |
+| `render` | 一帧 PNG / 多视图 / 环绕动图（MCP image content + 文件） | `w`、`h`（32..2048）、`mode=shaded\|silhouette\|depth\|section\|views\|orbit`、`quality=preview\|standard\|high\|ultra`、`env=studio\|outdoor\|night\|white`、`camera={eye,target,fov}`、`clip={n,d}`、`zoom`、`bvh`、`path`；`views` 另有 `views=[...]`、`views_mode`、`invert`、`extent`；`orbit` 另有 `frames`、`fps`、`start_deg`、`sweep`、`direction`、`pingpong`、`easing`、`elevation(_end)`、`zoom(_end)` |
+| `dxf` | 投影线条 → DXF（CAD） | `path`、`mode=silhouette\|section`、`views`、`res`、`steps`、`extent`、`margin`、`plane={n,d}` |
+
+`inspect` 的细节：
+
+- `tree`：`sdf_tree_print` 的 S 表达式 + `sdf_tree_validate` 的可达数/深度/孤儿数。
+- `distance`：给 `point`，返回距离、内外、可选法线；`model` 可只测某个模型。
+- `ray`：给 `from` + `dir`，返回命中、t、模型、节点、交点。
+- `closest`：梯度下降最近点，返回表面点、**到查询点的欧氏距离**与表面处的 SDF 值。
+- `node`：给 `id`，返回下标、元数、材质、alpha 与子树表达式。
+- `validate`：`sdf_world_validate` 的 rc 和对象/值，附 rc 含义。
+- `bounds id=<id>`：只量子树，用来定位「是谁飘在外面」；不给 id 就量整个世界与每个模型。
+
+---
+
+## 四、操作目录（44 个）
+
+**图元**（可选公共字段：`c=[x,y,z]`、`mat`、`id`、`alpha`）：
+
+```
+sphere{r}                    box{h=[hx,hy,hz], round?}
+torus{R, r}                  capsule{a=[x,y,z], b=[x,y,z], r}
+plane{n?, d?}                cylinder{r, h}
+ellipsoid{r=[rx,ry,rz]}       circle2{r}
+box2{h=[hx,hy], round?}      cone{r1, r2, h}
+hex_prism{r, h}              link{le, r1, r2}
+segment2{a=[x,y], b=[x,y], r} ngon2{r, sides?, rot?}
+ring2{outer, inner}          tri_prism{r, h}
+```
+
+**布尔**：`union{a,b}`、`smooth_union{a,b,k?}`、`subtract{a,b}`、`intersect{a,b}`、
+`smooth_subtract{a,b,k?}`、`smooth_intersect{a,b,k?}`、`xor{a,b}`。
+
+**变换**：`translate{a,v}`、`rotate{a,deg,pivot?}` 或 `{a,rad,pivot?}`、`scale{a,s,pivot?}`、`scale3{a,s=[sx,sy,sz],pivot?}`、
+`mirror{a,n,d?}`、`matrix{a,m=[12 个数，行主序 3×4]}`、`offset{a,r}`、`shell{a,t}`、
+`repeat{a,p}`、`extrude{a,h}`、`revolve{a}`。
+
+**曲线**（采样成点列后展开为平滑胶囊链，只有最终并集登记 id）：
+`polyline{points,r,closed?,k?}`（≤256 点）、`bezier{p0,p1,p2,p3?,r,segments?}`（无 `p3` 是二次，有是三次）、
+`helix{radius,r,pitch?,turns?,segments?}`（绕 Y）。
+
+**属性**：`material{a,mat}`、`clip{a,n,d?}`、`alpha{a,alpha}`。
+
+**场景**：`model{root,name?,tag?,visible?,parent?,layer?}`、
+`model{model,root?,...属性}`（改根/属性）、`delete_model{model}`、
+`model_duplicate{model,name?}`、`model_instance{model,name?}`（共享子树）、
+`material_add{color?,rough?,metal?,emissive?,id?}`、
+`env{bg?,ambient?,sun?,sun_intensity?}`。
+
+约定：Y 朝上；长度单位任意但全模型统一；`box h`、`cylinder/cone/hex h` 等是**半长/半高**；
+`rotate` 的 `deg` 用角度（`rad` 用弧度，二选一，`deg` 优先）；平面与 `repeat` 让场景无界。
+
+---
+
+## 五、闭环反馈：每次调用都有读数
+
+`build` 成功回执（数字全部来自内核）：
+
+```json
+{"ok":true,"version":2,"committed":true,"mode":"append","applied":4,
+ "outcome":{"nodes":2,"materials":2,"models":1,"root":1,"bounds":[[-1,-1,-1],[1,1,1]]},
+ "state":{"nodes":2,"models":1,"undo":1,"redo":0},
+ "made":[["ball","node",0],["red","material",1],["shown","node",1],["part","model",0]],
+ "hint":"next: inspect what=tree|bounds|distance, render for a PNG, export for mesh numbers"}
+```
+
+`build` 回执里还可能有 `warnings`（不致命但值得看一眼）：例如 `rotate` 没给 `pivot`、
+`alpha` 加在组合节点上；`unreachable` 不为 0 时 `unreachable_ids` 会点名。
+
+`export` 回执（网格质量是调参的硬读数）：
+
+```json
+{"ok":true,"path":"/tmp/x.ply","format":"ply","mesh":"dual","res":12,"bytes":192586,
+ "verts":608,"tris":1212,
+ "check":{"degenerate":0,"boundary":0,"nonmanifold":0},
+ "shells":1,
+ "mass":{"volume":4.14203,"area":12.4937,"centroid":[...]},
+ "bounds":[[-2.5,-0.5,-2.5],[2.5,0.5,2.5]]}
+```
+
+怎么用这张网：
+
+- `boundary > 0` ⇒ 网格不水密：`weld`/`dual` 比 `tet` 好；`tet` 是三角形汤，边界边=边数。
+- `nonmanifold > 0` ⇒ 层级过渡或多片表面：换 `res` 或简化布尔。
+- `volume` 与包围盒对不上 ⇒ 朝向/自交有问题，先 `inspect what=validate`。
+- `shells > 1` ⇒ 网格是闭合的，但由多个互不相连的壳组成（看起来就是「有空隙」）：
+  需要一整块实体就用 `union` / `smooth_union` 把部件接起来。`notes` 会把这类读数翻译成一句话。
+- `mesh` 字段是**实际写文件用的**网格：`obj`/`stl` 写出器固定 `weld`，要别的模式请用 `ply`/`glb`。
+- `render` 给图，`inspect distance/ray` 给点线读数，`export mass` 给积分读数：三种反馈互补。
+- `render` 的返回是 MCP `image` content；多模态客户端（如 LongCat）可以把这张图作为下一条
+  消息回灌给模型，形成「建 → 看 → 改」的视觉闭环。这一步在客户端，不在 sdfmcp。
+- `render mode=views` 把 **front / top / side / iso** 四个正交视图拼进一张图（2×2；
+  `views=[...]` 可换、`views_mode=silhouette|depth|shaded`）。`invert` 缺省按画法走：
+  剪影反成白底黑形，`depth/shaded` 保持原色。`shaded` 会为**每个视图单独打一盏来自观察者一侧的灯**
+  （渲染前后快照/恢复场景环境），否则背面视图全黑。
+- `render mode=orbit`：相机轨迹动画，逐帧渲进 `HubVideo`，再编码成 **APNG 动图**，同时把第一帧当封面
+  以 image content 返回。参数：
+  - `frames` 2..240、`fps` 1..60（帧数越多越顺；整圈时末帧与首帧无缝相接）；
+  - `start_deg` 起始方位、`sweep` 有符号扫角（默认 360）、`direction=ccw|cw` 定方向；
+  - `pingpong` 往返、`easing=smooth` 缓入缓出；
+  - `elevation` → `elevation_end`（仰角插值，可做螺旋）、`zoom` → `zoom_end`（距离插值，可做推拉）。
+  `path` 必须是 .png/.apng。GIF/MP4 未接。
+- `quality` 只填空：显式给了 `steps`/`samples` 就不覆盖；`env` 在渲染前后快照并恢复场景环境，
+  `views` 模式自带走视图打光、忽略 `env`。
+- `dxf` 是给 CAD 的矢量出口：`silhouette` 沿每个视图做正交投影，逐像素自己 trace，
+  同时拿到**命中掩码、命中节点、精确深度** —— 外轮廓走行进方块，内部线取
+  「相邻像素命中节点不同或深度跳变」；`section` 在给定平面上采样距离场并取零等值线。
+  线段先按端点串成链、做三轮邻点平滑，再写成 R12 图元（长链 `POLYLINE/VERTEX`，两点链 `LINE`），
+  所以不再是像素台阶；坐标是 `%.6f` 的浮点，不是整数。每个视图一层（`FRONT/TOP/SIDE/ISO`，剖切为 `SECTION`），
+  文件里带 LAYER 表定义和 `$EXTMIN/$EXTMAX` 视图范围，CAD 打开即可用。
+  本仓的 DXF 解码器可原样读回。
+- 长会话里 `build` 加 `verbose=false` 可省掉全量 `made` 列表：自动 id 本来就是 `n<下标>`，
+  显式 id 是模型自己写的。
+
+---
+
+## 六、出错回退：三层
+
+1. **整批原子**：`append` 模式先在 `sdf_world_duplicate` 出来的影子世界里应用全部操作；
+   `replace` 模式在一只全新世界里应用。任何一条失败就释放那份临时世界，原世界一个字节都没动，
+   `version` 不变。回执点名 `op`（第几条）、`op_name`、`code`、`field`、`message` 和 `hint`。
+2. **显式历史**：`append` 成功时 `sdf_world_checkpoint`（在旧世界上打点）再把历史栈搬进新世界；
+   `tx action=undo|redo|rollback` 走 `sdf_world_undo/redo`。`tx action=checkpoint` 可手动加还原点，
+   `tx action=clear` 清空历史，`tx action=reset` 换全新场景，`replace` 会重置历史。
+3. **id 不被历史骗**：每个 id 存创建时节点的指纹（FNV-1a）。undo 之后旧 id 要么越界、
+   要么指向被复用的下标，查询时都会明确回 `stale_ref`（提示 `tx redo` 或换新 id），
+   而不是悄悄指到另一个形状上。失效的 id **可以重新定义**（新条目遮蔽旧条目），
+   不必因为 undo 过就换名字。
+
+`tx save` 会把会话 id 表写到 `<path>.ids` 旁挂文件，`tx load` 时只恢复在加载后的世界里
+仍然有效的条目（指纹对得上）；`tx compact` 压缩不可达节点，**节点 id 全部作废**
+（下标被重排），材质 id 仍有效，历史同时清空。
+
+`dry_run` 走完整条应用与度量，然后还原：回执里 `committed=false`，`made` 里的 id **不是活的**。
+
+---
+
+## 七、边界与上限
+
+- 一行请求上限 1 MiB；一批最多 **512** 个操作；会话符号表 **8192** 个 id。
+- `res ∈ [4,256]`；`dc` 用 `depth ∈ [4,10]`，且默认不算质量属性（层级过渡处朝向可能不一致）。
+- `render` 尺寸 32..2048（HD 很慢），`steps` 8..512，`samples` 1..4；`orbit` 2..240 帧、1..60 fps。
+- `save/load` 是整个 SDF 世界的 blob（含撤销/重做历史），`load` 之后旧 id 全部作废。
+- 一个进程 = 一个场景（要并行就起多个进程）；世界、符号表和 arena 常驻，大网格/大图会在回执里占一行的大 JSON。
+- 渲染成本 ∝ 宽×高×steps：迭代用 `w=320,h=240,steps=64`，定稿再上 640+；导出成本 ∝ `res³` 的表面单元，
+  调形用 `res=16..32`，交付再上 64+。实测本机 560×700、steps=144 的一帧约一分钟。
+- 每次成功 `build` 会复制一份世界再做还原点，超大场景要留意内存；`tx action=clear` 只清历史，不清场景。
+- `build` 回执的 `outcome.unreachable` 是「从可见场景根到不了的节点数」，`unreachable_ids` 点名最多 8 个
+  对应的 id：建了图元却忘了并进树时一眼就能看见。它**不是错误**（改模型根之后旧分支本来就会变孤儿），
+  但值得看一眼。
+- `alpha` 只对**被射线命中的叶子节点**可靠地参与合成；实测加在组合节点（union/subtract）上渲染无变化。
+  要半透明，把 `alpha` 加在叶子图元上。
+- 无界场景（平面/重复）没有包围盒，`bounds` 如实回 `null`；自动取景会退化，
+  这时给显式 `camera`。
+
+---
+
+## 八、怎么测
+
+```bash
+bash tests/run.sh =sdfmcp       # 69 条判线：协议、回退、stale、dry-run、save/load、全操作表、导出、渲染
+bash tests/run.sh =sdfmcp_fuzz  # 3 个种子 × 60 个畸形操作表 + 13 条畸形协议行：总有响应、不崩溃
+bash tests/scan.sh             # 全库静态扫描（新文件也在其中）
+bin/bshost L6-app/agent/mcp/sdfmcp.bs --check
+```
+
+## 九、作为独立产品交付
+
+```bash
+make mcp                     # → bin/sdfmcp
+make install                 # → /usr/local/bin/sdfmcp；可 PREFIX=/opt DESTDIR=/tmp/pkg
+bin/sdfmcp --version         # sdfmcp 0.1.0 (https://gitee.com/h3bing/bshubit)
+bin/sdfmcp --help
+```
+
+命令行只有 `--version` / `--help`；运行期开关走环境变量：
+
+| 变量 | 作用 |
+|---|---|
+| `SDFMCP_LOG=1` | 每个请求往 **stderr** 打一行 `method/tool/毫秒`（stdout 只留协议） |
+| `SDFMCP_AUTOSAVE=<path>` | 每次提交后把世界与 id 旁挂表写盘（默认关） |
+
+协议能力：**tools / resources / prompts**。
+
+- resources：`sdfmcp://help`、`sdfmcp://scene/summary`、`sdfmcp://scene/tree`（`resources/list` + `resources/read`）。
+- prompts：`model_part{idea}`（`prompts/list` + `prompts/get`）。
+- 请求带 `params._meta.progressToken` 时，`build` 每 16 条操作、`export`/`render` 的关键阶段会发
+  `notifications/progress`。
+
+**边界**：渲染与网格化是同步内核调用，单线程下收不到取消通知，`notifications/cancelled`
+中断不了已经在跑的长任务；只能在两次调用之间取消。要真正可取消，需要线程或非阻塞传输层。
+
+常驻部署建议用**真堆**构建（每个请求的分配会真正归还，而不是留在 arena 里）：
+
+```bash
+bin/bshost L6-app/agent/mcp/sdfmcp.bs --no-arena -o bin/sdfmcp
+```
+
+实测 `--no-arena` 下 69 条判线与 180 个坏输入同样通过。

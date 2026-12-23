@@ -71,9 +71,18 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出六个交付件：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp（同 make sdfmcp）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
+
+`bin/sdfmcp` 是 SDF 几何内核的 MCP 服务端（stdio，一行一条 JSON-RPC），可以独立交付给任意 MCP 客户端：
+
+```json
+{ "mcpServers": { "sdfmcp": { "command": "<repo>/bin/sdfmcp" } } }
+```
+
+工具目录、操作表与交互设计见 [`docs/sdfmcp.md`](docs/sdfmcp.md)。
 
 ### 3. 起一次智能体
 

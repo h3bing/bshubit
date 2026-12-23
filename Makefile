@@ -2,6 +2,7 @@
 # ByteStream — 构建入口
 # 产物: bin/bscc (C版引导编译器) + 自举产物 bin/bshost / bin/bslsp /
 #       bin/bsagent / bin/bsclientgui / bin/bsagentgui / bin/bsclient
+#       + MCP 交付件 bin/sdfmcp（make mcp）
 #
 # 平台：Linux（原开发环境）与 Windows / MinGW-w64。
 # Windows 上用 mingw32-make：   mingw32-make
@@ -14,6 +15,7 @@
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
 #   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
 #   make demo       # 示例件渲染（gui_demo_tabs → out/gui_demo/）
+#   make mcp        # MCP 交付件 bin/sdfmcp（SDF 几何内核 MCP，stdio；也可 make sdfmcp）
 #   make dist       # 产物打 tar.gz（dist/）
 #   make clean
 #
@@ -153,7 +155,7 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
-.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp install
 
 all: deps $(BSCC) bootstrap
 
@@ -231,12 +233,19 @@ $(eval $(call BS_PROG_RULE,bin/bsagentgui,L6-app/gui/bsagent_client.bs))
 # 旧的 bsclientgui（bs_client.bs，stdin 帧渲染）与 bsagentgui（bsagent_client.bs，ACP 真窗口）
 # 职责在此合并；旧入口保留不动（既有门禁仍指向它们）。
 $(eval $(call BS_PROG_RULE,bin/bsclient,L6-app/gui/bsclient.bs))
+# MCP 服务端交付件（独立产品，不并进 bootstrap）：把 hub_sdf 暴露给任意 MCP 客户端。
+#   make mcp / make sdfmcp  → bin/sdfmcp
+#   bin/sdfmcp              → stdio，一行一条 JSON-RPC（initialize / tools/list / tools/call）
+# 协议与工具在 L6-app/agent/mcp/sdfmcp_lib.bs；交互设计见 docs/sdfmcp.md。
+$(eval $(call BS_PROG_RULE,bin/sdfmcp,L6-app/agent/mcp/sdfmcp.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
 bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient
 	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
+mcp: bin/sdfmcp
+sdfmcp: bin/sdfmcp
 bshost: bin/bshost
 bslsp:  bin/bslsp
 bsagent: bin/bsagent
@@ -330,15 +339,22 @@ hooks:
 
 # `make dist`：把产物打成可分发压缩包。
 # 只打 bin/ —— Windows 的 libtcc.dll 已在 make 阶段复制进去（见 NEED_DLL）。
-dist: bootstrap
+dist: bootstrap bin/sdfmcp
 	@mkdir -p dist
 	tar -czf dist/bshubit-$(VER)-$(PLATFORM).tar.gz bin/
 	@echo "[dist] dist/bshubit-$(VER)-$(PLATFORM).tar.gz"
 
+# 安装 MCP 交付件：make install [PREFIX=/usr/local] [DESTDIR=...]
+PREFIX ?= /usr/local
+install: bin/sdfmcp
+	@mkdir -p $(DESTDIR)$(PREFIX)/bin
+	install -m 755 bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/sdfmcp
+	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp"
+
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp
 endif
