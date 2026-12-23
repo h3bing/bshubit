@@ -1128,3 +1128,110 @@ DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，�
 - 已知边界：极少数配置下可能出现非流形边（水密性仍保持），导出前用 `sdf_mesh_check` 查。
 - **门禁读数**：`tests/cases/sdf.bs` 判据 **636**，`bash tests/run.sh =sdf`
   `PASS=1 FAIL=0`。
+
+### 2026-12-23 — imagemcp：以 SVG 为基础的分层图像 MCP（实测）
+
+- **新交付件 `bin/imagemcp`**（`make imagemcp`，或 `make mcp` 两件 MCP 一起造）：
+  与 sdfmcp 同形的 stdio MCP 服务端（协议 `2024-11-05`，tools / resources / prompts）。
+- **内核 `L4-domain/media/hub_imagedoc.bs`**（1427 行）：分层 SVG 文档。
+  - 图层栈：每层有名字、可见性、不透明度、z 序；元素有种类（rect/circle/ellipse/line/
+    polyline/polygon/path）、样式（fill/stroke/width/opacity）、仿射（平移/旋转/缩放）。
+  - id 符号表：图层自动 `L<下标>`、元素自动 `e<下标>`，用户 id 写一次；槽位只追加、
+    从不复用，删除只清 alive 标志。
+  - 渲染：逐层生成 SVG 片段喂给既有 `svg_render`，再用 `hub_layer_blend_onto` 做 OVER
+    合成（整层不透明度在合成时乘）。导出：文档级 SVG 文本，或 PNG。
+  - 历史：整份快照（图层表 + 元素表 + 符号表 + 画布），撤销/重做两栈，上限 64；
+    保存/加载是自描述二进制 blob（画布 + 三表 + 字节池）。
+- **服务端 `L6-app/agent/mcp/imagemcp_lib.bs`**（2115 行）：六个工具
+  `help / build / inspect / tx / export / render`；build 收扁平 JSON 操作表（15 个操作），
+  每批原子（失败整批回退，版本不动），成功即还原点；inspect 给摘要、图层表、元素表、
+  元素详情、墨迹包围盒、SVG 文本、历史、逐层统计；render 回 MCP image content。
+- **门禁**：`tests/cases/imagemcp.bs` 判据 **48**，`bash tests/run.sh =imagemcp`
+  `PASS=1 FAIL=0`；`--no-arena` 下同样全过。`tests/cases/imagemcp_fuzz.bs`：3 个种子 ×
+  60 个畸形操作表 + 13 条畸形协议行，`fuzz.responded=180`、`fuzz.protocol=13`、
+  `bash tests/run.sh =imagemcp_fuzz` `PASS=1 FAIL=0`（实测 3.2 秒）。另用 31 条手工
+  畸形请求（坏 JSON、错类型、越界引用、坏颜色/点列/路径、写不出的路径）实测：
+  每条都有合法 JSON 回包、进程不崩。
+- **文档**：`docs/imagemcp.md`（操作目录、闭环反馈、三层回退、边界上限）。
+
+### 2026-12-23（第二轮）— imagemcp：仿射矩阵、SVG 导入与像素/树反馈（实测）
+
+- **元素变换升级为完整仿射**：固定 `T·R·S` 五槽 → 一个 SVG 矩阵 `[a,b,c,d,e,f]`
+  （元素 176→184 字节，blob 版本随布局走）。`at/rot/scale` 仍按 `T·R·S` 叠加，
+  `matrix` 直接替换；导入的 SVG 保留完整仿射（含 skew）。
+- **新增 `import` 操作**：走既有 svg 编解码的 IR，样式继承、transform 组合、
+  百分比长度都按 SVG 语义；顶层 `<g>` 各成一层（`id`/`data-name` 一起带回来），
+  文本/渐变/滤镜等不支持的子树跳过并在 warnings 里报数。
+- **新增 `duplicate` / `move` 操作**；`inspect` 增 `what=tree`（一行式文档树）与
+  `what=pixel`（渲染后采样单像素）。
+- **SVG 往返**：导出再导入，图层名、元素 id、画布背景都还原（背景矩形带 `data-bg` 标记）。
+- **门禁读数**：`tests/cases/imagemcp.bs` 判据 48 → **62**，`bash tests/run.sh =imagemcp`
+  `PASS=1 FAIL=0`；`imagemcp_fuzz` 不变（`fuzz.responded=180`、`fuzz.protocol=13`）。
+
+### 2026-12-23（第三轮）— imagemcp：图层混合模式、模糊/亮度与渐变图层（实测）
+
+- **图层混合模式**：normal / multiply / screen / overlay / add / subtract / darken /
+  lighten / difference，合成走 W3C 公式的整数版（`imd_composite`），整层不透明度
+  在合成时乘。
+- **图层特效**：`blur`（0..64，两轮盒式模糊 ≈ 平滑核，前缀和实现）与
+  `brightness`（-255..255），在拍平之后、合成之前作用。
+- **渐变图层**：线性/径向渐变直接铺在图层上（元素画在渐变之上），
+  `gradient/gradient_to/gradient_angle/gradient_radial/gradient_at/gradient_r`；
+  配合混合模式可做光晕、渐暗蒙版、天空底色。
+- **颜色**：补上 `#rrggbbaa` / `#rgba` 八/四位十六进制（带 alpha）。
+- **导出**：渐变图层落成 48 条色带（线性）或 32 同心圆 + 底色（径向），
+  任意 SVG 渲染器里与内核结果同形。
+- **顺带修掉 svg.bs 的两个真缺口**：① `fill-opacity` / `stroke-opacity` 此前被
+  静默忽略（`fill="#000" fill-opacity="0"` 画出来是实心黑），现按 SVG 1.1 §11.4
+  乘在画笔 alpha 上；② 导出数字不再用 `%.6g`（`6.12e-17` 这种指数写法 svg 的
+  数字扫描器不认，整段属性变语法错），改为定点小数再去尾零。
+- **门禁读数**：`tests/cases/imagemcp.bs` 判据 62 → **70**，`PASS=1 FAIL=0`；
+  `imagemcp_fuzz` `PASS=1 FAIL=0`（读数不变）；受 svg.bs 影响的
+  `svg_codec` / `svg_render_flow` / `doc_vector` / `render_doc_pipe` / `render_media` 全绿。
+
+### 2026-12-23（第四轮）— imagemcp：位图元素与文档粘贴（实测）
+
+- **位图元素**（`IMGD_IMAGE`）：PNG 字节进字节池，渲染时解码、按目标框缩放、贴进图层；
+  层内混合矢量与位图时按元素顺序分段渲染（矢量段合并光栅化、位图在它自己的 z 位贴入），
+  图层特效照常叠加。导出 SVG 写成 `<image href="data:image/png;base64,...">`。
+- **`image` 操作**：`path=<png 文件>` 或 `base64=<png 数据>`，`x/y/w/h/at/opacity` 定框。
+- **`paste` 操作**：任意文档格式经 L5 文档渲染管道（`renderdoc_pipe_convert`）排版成位图再
+  作为元素贴入：`format` 缺省按扩展名，`width` 控排版宽度，`font`/`IMAGEMCP_FONT` 指定字体，
+  `bg` 控页底色。
+- **修掉一个真陷阱**：`codec_register(X_codec())` 把注册表链头指到临时值的栈帧，函数返回后
+  就是野指针（paste 实测段错误）——改为先拷进堆单元再注册。
+- **门禁读数**：`tests/cases/imagemcp.bs` 判据 70 → **76**，`PASS=1 FAIL=0`；
+  `imagemcp_fuzz` 读数不变、`PASS=1`。
+
+### 2026-12-23（第五轮）— imagemcp：元素渐变与文本元素（实测）
+
+- **元素级渐变填充**：`fill` 起点色 + `fill2` 终点色，`fill_angle` / `fill_radial` /
+  `fill_at` / `fill_r` 控几何。渲染是「蒙版 → 渐变 → 乘蒙版贴回」，保持层内 z 序，
+  描边仍用自身颜色；导出 SVG 出 `<defs>` 真渐变 + `url(#g<元素下标>)`。
+- **文本元素**（`IMGD_TEXT`）：TTF 字形直接画进图层（字体缓存按字号复用渲染器），
+  `text{layer, text, x, y, size, fill}`；导出 SVG 写成 `<text>`。
+- **门禁读数**：`tests/cases/imagemcp.bs` 判据 76 → **83**，`PASS=1 FAIL=0`；
+  `imagemcp_fuzz` `PASS=1`（读数不变）。
+
+### 2026-12-23（第六轮）— imagemcp：图层名字别名 + 24 轮 LongCat 实测
+
+- `layer_add{name:"water"}` 的 `name` 在没有 `id` 时也登记成 id 别名（空闲才登记，
+  重名不报错）：实测 LongCat 两轮都在拿名字当 id 引用、白跑回退，这一格补上。
+- **LongCat 实测**（LongCat-2.6-Flash-Preview，24 轮，640×480 城堡夜景）：
+  13 个图层、101 个元素，版本 11；过程中用了图层渐变、screen/multiply 混合、blur、
+  文本与位图，遇到并自行修复了缺字段、stale id、越界 z 位等 4 次回执错误。
+- **门禁读数**：`tests/cases/imagemcp.bs` 判据 84 → **85**，`PASS=1 FAIL=0`。
+
+### 2026-12-23（第七轮）— imagemcp：文档重整 + 字体路径 use-after-free（实测）
+
+- `docs/imagemcp.md` 按最终能力面重写（22 个操作、10 种 inspect、特效/文本/位图/粘贴、
+  hub 数据 → 图片的那张表、三层回退、交付与客户端挂载），作为独立 MCP 的说明书。
+- **修掉 renderdocpipe 的一处 use-after-free**：`rdp_cfg_load` 把字体路径指针直接
+  存进配置结构，紧接着就释放 JSON 模型 —— arena 下那块内存侥幸还在，真堆
+  （`--no-arena`）下 `im.paste` 当场报 missing font。改为抄进进程级缓冲（一次分配）。
+- **实测**：`bash tests/run.sh =imagemcp` `PASS=1`（87 条判线）；
+  `bin/bshost tests/cases/imagemcp.bs --run --no-arena` 连跑 3 次全过；
+  `imagemcp_fuzz`、`render_doc_pipe`、`scan.sh L5-pipe` 全绿。
+- 记一笔（与本次改动无关的既有问题）：`render_doc_pipe` 在 `--no-arena` 下会间歇性
+  报 1–2 条签名不一致（不同轮次命中的判据不同，stash 掉本轮改动后同样复现），
+  疑似字体光栅化里读未初始化内存，arena 的清零把它盖住了。

@@ -71,7 +71,7 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出六个交付件：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp（同 make sdfmcp）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp（同 make sdfmcp / make imagemcp）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
@@ -83,6 +83,14 @@ make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp（同 make sdfmcp）
 ```
 
 工具目录、操作表与交互设计见 [`docs/sdfmcp.md`](docs/sdfmcp.md)。
+
+`bin/imagemcp` 是同一协议下的图像侧 MCP：以 SVG 为底的分层图像文档（图层 + 矢量元素进，SVG / PNG 出）：
+
+```json
+{ "mcpServers": { "imagemcp": { "command": "<repo>/bin/imagemcp" } } }
+```
+
+操作表、工具目录与闭环反馈见 [`docs/imagemcp.md`](docs/imagemcp.md)。
 
 ### 3. 起一次智能体
 

@@ -1,0 +1,3311 @@
+# ================================================================
+# @title: HubImageDoc — 分层 SVG 图像文档
+# @layer: L4-domain/media
+# @category: media
+# @description: 以 SVG 为渲染底座的分层图像文档：图层栈（可见/不透明度/顺序）持有矢量元素
+#   （rect/circle/ellipse/line/polyline/polygon/path，带填充/描边/不透明度/仿射变换），
+#   文档可整体导出为 SVG 文本，也可逐层光栅化后用 hub_layer 的 OVER 合成成位图。
+#   元素与图层都带符号表 id（指纹不参与判定：槽位只追加、从不复用），历史用整份快照做
+#   checkpoint/undo/redo，保存/加载是自描述的二进制 blob。
+# @related: core.bs, L1-base/hub_ptr.bs, L2-structure/hub_slice.bs,
+#   L4-domain/media/hub_image.bs, L4-domain/media/hub_layer.bs,
+#   L4-domain/media/hub_gfx.bs, L4-domain/codec/document/svg.bs,
+#   L4-domain/system/hub_file.bs, L6-app/agent/mcp/imagemcp_lib.bs
+# @ai_keywords: hub, imagemcp, svg, 图层, 分层, 图像, 矢量, 渲染, 历史, L4, media
+# @usage: w = imd_doc_new()；imd_layer_add(w, name)；imd_elem_new(w, IMGD_RECT, li)；…
+#   最后 imd_render(w, img) 出位图或 imd_export_svg(w) 出 SVG 文本
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_layer.bs"
+import "L4-domain/media/hub_gfx.bs"
+import "L4-domain/media/hub_image_fx.bs"
+import "L4-domain/codec/document/svg.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L1-base/hub_cell.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+
+# ----------------------------------------------------------------
+# 一、常量与布局
+# 文档对象是裸 Ptr：整数头在前，六个 HubSlice 依次排开（每个 56 字节）。
+# 图层与元素都存在「只追加」的切片里：删除只清 alive 标志，槽位永不复用，
+# 因此 id → 下标在时间旅行里不会悄悄指到另一个形状上。
+# ----------------------------------------------------------------
+const IMGD_DOC_SIZE = 368
+
+const IMGD_CANVAS_W = 0
+const IMGD_CANVAS_H = 4
+const IMGD_BG = 8          # 背景色（打包 RGBA）
+const IMGD_VERSION = 12
+const IMGD_LAYERS = 32     # HubSlice：图层表
+const IMGD_ELEMS = 88      # HubSlice：元素表
+const IMGD_SYM = 144       # HubSlice：符号表（id → 种类+下标）
+const IMGD_DATA = 200      # HubSlice：字节池（path d / 点列文本）
+const IMGD_HIST = 256      # HubSlice：撤销栈（8 字节快照指针）
+const IMGD_REDO = 312      # HubSlice：重做栈
+
+const IMGD_LAYER_SIZE = 152
+const IMGL_ALIVE = 0
+const IMGL_VISIBLE = 4
+const IMGL_ORDER = 8
+const IMGL_SYM = 12
+const IMGL_OPACITY = 16
+const IMGL_NAME = 24       # 内联 NUL 结尾名字，最多 63 字节
+const IMGL_BLUR = 88
+const IMGL_BLEND = 96
+const IMGL_BRIGHT = 100
+const IMGL_GRAD_KIND = 104
+const IMGL_GRAD_A = 108
+const IMGL_GRAD_B = 112
+const IMGL_GRAD_ANGLE = 120
+const IMGL_GRAD_CX = 128
+const IMGL_GRAD_CY = 136
+const IMGL_GRAD_R = 144
+const IMGD_LAYER_NAME_MAX = 64
+
+const IMGD_GRAD_NONE = 0
+const IMGD_GRAD_LINEAR = 1
+const IMGD_GRAD_RADIAL = 2
+
+# 图层混合模式（合成阶段用）
+const IMGD_BLEND_NORMAL = 0
+const IMGD_BLEND_MULTIPLY = 1
+const IMGD_BLEND_SCREEN = 2
+const IMGD_BLEND_OVERLAY = 3
+const IMGD_BLEND_ADD = 4
+const IMGD_BLEND_SUBTRACT = 5
+const IMGD_BLEND_DARKEN = 6
+const IMGD_BLEND_LIGHTEN = 7
+const IMGD_BLEND_DIFFERENCE = 8
+const IMGD_BLEND_MODES = 9
+
+const IMGD_ELEM_SIZE = 224
+const IMGE_KIND = 0
+const IMGE_LAYER = 4
+const IMGE_ALIVE = 8
+const IMGE_SYM = 12
+const IMGE_G = 16          # 8 个几何数字 g0..g7（每个 8 字节）
+const IMGE_RX = 80
+const IMGE_RY = 88
+const IMGE_WIDTH = 96
+const IMGE_OPACITY = 104
+const IMGE_FILL = 112
+const IMGE_STROKE = 116
+const IMGE_DATA_OFF = 120
+const IMGE_DATA_LEN = 124
+const IMGE_NPTS = 128
+const IMGE_FLAGS = 132
+# 仿射（SVG matrix 语义）：[a b c d e f]，点映射为 (a*x + c*y + e, b*x + d*y + f)
+const IMGE_MA = 136
+const IMGE_MB = 144
+const IMGE_MC = 152
+const IMGE_MD = 160
+const IMGE_ME = 168
+const IMGE_MF = 176
+const IMGE_GRAD_KIND = 184
+const IMGE_GRAD_COLOR = 188
+const IMGE_GRAD_ANGLE = 192
+const IMGE_GRAD_CX = 200
+const IMGE_GRAD_CY = 208
+const IMGE_GRAD_R = 216
+
+const IMGD_SYM_ENTRY = 80
+const IMGD_SYM_NAME = 0
+const IMGD_SYM_KIND = 64
+const IMGD_SYM_VAL = 68
+const IMGD_SYM_NAME_MAX = 64
+
+const IMGD_MAX_LAYERS = 64
+const IMGD_MAX_ELEMS = 8192
+const IMGD_MAX_SYM = 8192
+const IMGD_MAX_DIM = 4096
+const IMGD_MIN_DIM = 16
+const IMGD_HISTORY_MAX = 64
+
+# 符号种类
+const IMGD_K_LAYER = 1
+const IMGD_K_ELEM = 2
+
+# 元素种类
+const IMGD_RECT = 1
+const IMGD_CIRCLE = 2
+const IMGD_ELLIPSE = 3
+const IMGD_LINE = 4
+const IMGD_POLYLINE = 5
+const IMGD_POLYGON = 6
+const IMGD_PATH = 7
+const IMGD_IMAGE = 8      # 位图元素：g0..g3 = x,y,w,h；字节池里是整份 PNG
+const IMGD_TEXT = 9       # 文本元素：g0=x, g1=基线 y, g2=字号；字节池里是 UTF-8；fill = 颜色
+
+# 元素标志位
+const IMGD_F_FILL = 1
+const IMGD_F_STROKE = 2
+
+# 快照头（字节偏移）
+const IMGD_SNAP_MAGIC = 0
+const IMGD_SNAP_VER = 4
+const IMGD_SNAP_DOCVER = 8
+const IMGD_SNAP_CW = 12
+const IMGD_SNAP_CH = 16
+const IMGD_SNAP_BG = 20
+const IMGD_SNAP_NL = 24
+const IMGD_SNAP_NE = 28
+const IMGD_SNAP_NS = 32
+const IMGD_SNAP_DLEN = 36
+const IMGD_SNAP_HEAD = 40
+const IMGD_SNAP_TAG = 1213415503   # "IMG1"
+
+# 保存 blob 头
+const IMGD_BLOB_MAGIC = 1213415504  # "IMG2"
+const IMGD_BLOB_VERSION = 2
+const IMGD_BLOB_HEAD = 40
+const IMGD_LIMIT_SYM = 8192
+
+# ----------------------------------------------------------------
+# 二、视图
+# ----------------------------------------------------------------
+view HubImageDoc:
+    canvas_w: I32 @ 0
+    canvas_h: I32 @ 4
+    bg:       U32 @ 8
+    version:  I32 @ 12
+    layers:   HubSlice @ 32
+    elems:    HubSlice @ 88
+    sym:      HubSlice @ 144
+    data:     HubSlice @ 200
+    hist:     HubSlice @ 256
+    redo:     HubSlice @ 312
+
+view HubImageLayer:
+    alive:   I32 @ 0
+    visible: I32 @ 4
+    order:   I32 @ 8
+    sym:     I32 @ 12
+    opacity: F64 @ 16
+
+view HubImageElem:
+    kind:     I32 @ 0
+    layer:    I32 @ 4
+    alive:    I32 @ 8
+    sym:      I32 @ 12
+    g0: F64 @ 16
+    g1: F64 @ 24
+    g2: F64 @ 32
+    g3: F64 @ 40
+    g4: F64 @ 48
+    g5: F64 @ 56
+    g6: F64 @ 64
+    g7: F64 @ 72
+    rx: F64 @ 80
+    ry: F64 @ 88
+    width: F64 @ 96
+    opacity: F64 @ 104
+    fill: U32 @ 112
+    stroke: U32 @ 116
+    data_off: I32 @ 120
+    data_len: I32 @ 124
+    npts: I32 @ 128
+    flags: I32 @ 132
+    ma: F64 @ 136
+    mb: F64 @ 144
+    mc: F64 @ 152
+    md: F64 @ 160
+    me: F64 @ 168
+    mf: F64 @ 176
+    grad_kind: I32 @ 184
+    grad_color: U32 @ 188
+    grad_angle: F64 @ 192
+    grad_cx: F64 @ 200
+    grad_cy: F64 @ 208
+    grad_r: F64 @ 216
+
+# ----------------------------------------------------------------
+# 三、小工具：颜色打包 / 定点读写 / 字符串
+# ----------------------------------------------------------------
+fn imd_clamp_i(v: I32, lo: I32, hi: I32) -> I32:
+    when v < lo:
+        return lo
+    when v > hi:
+        return hi
+    return v
+
+fn imd_clamp_f(v: F64, lo: F64, hi: F64) -> F64:
+    when v < lo:
+        return lo
+    when v > hi:
+        return hi
+    return v
+
+# 颜色统一打包成 U32：r<<24 | g<<16 | b<<8 | a
+fn imd_color_pack(r: U8, g: U8, b: U8, a: U8) -> U32:
+    return ((r as U32) << 24) | ((g as U32) << 16) | ((b as U32) << 8) | (a as U32)
+
+fn imd_color_r(c: U32) -> U8:
+    return ((c >> 24) & 255 as U32) as U8
+
+fn imd_color_g(c: U32) -> U8:
+    return ((c >> 16) & 255 as U32) as U8
+
+fn imd_color_b(c: U32) -> U8:
+    return ((c >> 8) & 255 as U32) as U8
+
+fn imd_color_a(c: U32) -> U8:
+    return (c & 255 as U32) as U8
+
+fn imd_color_f(c: U32) -> HubColor:
+    return hub_color_rgba(imd_color_r(c), imd_color_g(c), imd_color_b(c), imd_color_a(c))
+
+# 内联 NUL 结尾字符串：写（截断到 cap-1）/ 读长度
+fn imd_put_cstr(p: Ptr, cap: I32, s: Ptr) -> I32:
+    let n: I32 = 0
+    loop:
+        when n >= cap - 1:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, n))
+        when c == 0 as U8:
+            break
+        ptr_write_u8(ptr_add(p, n), c)
+        n = n + 1
+    let q: I32 = n
+    loop:
+        when q >= cap:
+            break
+        ptr_write_u8(ptr_add(p, q), 0 as U8)
+        q = q + 1
+    return n
+
+fn imd_cstr_eq(p: Ptr, s: Ptr) -> Bool:
+    let i: I32 = 0
+    loop:
+        let a: U8 = ptr_read_u8(ptr_add(p, i))
+        let b: U8 = ptr_read_u8(ptr_add(s, i))
+        when a != b:
+            return false
+        when a == 0 as U8:
+            return true
+        i = i + 1
+    return true
+
+# ----------------------------------------------------------------
+# 四、文档生命周期与顶层访问器
+# ----------------------------------------------------------------
+fn imd_doc_new() -> Ptr:
+    let w: Ptr = ptr_calloc(1, IMGD_DOC_SIZE as U64)
+    let ls: HubSlice = slice_create(IMGD_LAYER_SIZE as U8, 8)
+    *(ptr_add(w, IMGD_LAYERS) as *HubSlice) = ls
+    let es: HubSlice = slice_create(IMGD_ELEM_SIZE as U8, 32)
+    *(ptr_add(w, IMGD_ELEMS) as *HubSlice) = es
+    let ss: HubSlice = slice_create(IMGD_SYM_ENTRY as U8, 32)
+    *(ptr_add(w, IMGD_SYM) as *HubSlice) = ss
+    let ds: HubSlice = slice_create(1 as U8, 256)
+    *(ptr_add(w, IMGD_DATA) as *HubSlice) = ds
+    let hs: HubSlice = slice_create(8 as U8, 8)
+    *(ptr_add(w, IMGD_HIST) as *HubSlice) = hs
+    let rs: HubSlice = slice_create(8 as U8, 8)
+    *(ptr_add(w, IMGD_REDO) as *HubSlice) = rs
+    (w as HubImageDoc).canvas_w = 512
+    (w as HubImageDoc).canvas_h = 512
+    (w as HubImageDoc).bg = imd_color_pack(255 as U8, 255 as U8, 255 as U8, 255 as U8)
+    (w as HubImageDoc).version = 1
+    return w
+
+fn imd_doc_free(w: Ptr) -> Void:
+    when w == 0 as Ptr:
+        return
+    slice_free(*(ptr_add(w, IMGD_LAYERS) as *HubSlice))
+    slice_free(*(ptr_add(w, IMGD_ELEMS) as *HubSlice))
+    slice_free(*(ptr_add(w, IMGD_SYM) as *HubSlice))
+    slice_free(*(ptr_add(w, IMGD_DATA) as *HubSlice))
+    let hs: HubSlice = *(ptr_add(w, IMGD_HIST) as *HubSlice)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(hs):
+            break
+        ptr_free(*(slice_get(hs, i) as *Ptr))
+        i = i + 1
+    slice_free(hs)
+    let rs: HubSlice = *(ptr_add(w, IMGD_REDO) as *HubSlice)
+    i = 0
+    loop:
+        when i >= slice_len(rs):
+            break
+        ptr_free(*(slice_get(rs, i) as *Ptr))
+        i = i + 1
+    slice_free(rs)
+    ptr_free(w)
+    return
+
+fn imd_layers(w: Ptr) -> HubSlice:
+    return *(ptr_add(w, IMGD_LAYERS) as *HubSlice)
+
+fn imd_elems(w: Ptr) -> HubSlice:
+    return *(ptr_add(w, IMGD_ELEMS) as *HubSlice)
+
+fn imd_syms(w: Ptr) -> HubSlice:
+    return *(ptr_add(w, IMGD_SYM) as *HubSlice)
+
+fn imd_data(w: Ptr) -> HubSlice:
+    return *(ptr_add(w, IMGD_DATA) as *HubSlice)
+
+fn imd_set_layers(w: Ptr, s: HubSlice) -> Void:
+    *(ptr_add(w, IMGD_LAYERS) as *HubSlice) = s
+    return
+
+fn imd_set_elems(w: Ptr, s: HubSlice) -> Void:
+    *(ptr_add(w, IMGD_ELEMS) as *HubSlice) = s
+    return
+
+fn imd_set_syms(w: Ptr, s: HubSlice) -> Void:
+    *(ptr_add(w, IMGD_SYM) as *HubSlice) = s
+    return
+
+fn imd_set_data(w: Ptr, s: HubSlice) -> Void:
+    *(ptr_add(w, IMGD_DATA) as *HubSlice) = s
+    return
+
+fn imd_canvas_w(w: Ptr) -> I32:
+    return (w as HubImageDoc).canvas_w
+
+fn imd_canvas_h(w: Ptr) -> I32:
+    return (w as HubImageDoc).canvas_h
+
+fn imd_bg(w: Ptr) -> U32:
+    return (w as HubImageDoc).bg
+
+fn imd_version(w: Ptr) -> I32:
+    return (w as HubImageDoc).version
+
+fn imd_set_version(w: Ptr, v: I32) -> Void:
+    (w as HubImageDoc).version = v
+    return
+
+fn imd_set_canvas(w: Ptr, cw: I32, ch: I32) -> I32:
+    when cw < IMGD_MIN_DIM || ch < IMGD_MIN_DIM || cw > IMGD_MAX_DIM || ch > IMGD_MAX_DIM:
+        return 0 - 1
+    (w as HubImageDoc).canvas_w = cw
+    (w as HubImageDoc).canvas_h = ch
+    return 0
+
+fn imd_set_bg(w: Ptr, c: U32) -> Void:
+    (w as HubImageDoc).bg = c
+    return
+
+# ----------------------------------------------------------------
+# 五、字节池：path d 与点列这类变长文本都放这里。
+# 池只追加、不回收：快照只需要记录长度，旧偏移永远有效。
+# ----------------------------------------------------------------
+fn imd_data_put(w: Ptr, s: Ptr, n: I32) -> I32:
+    when n <= 0:
+        return slice_len(imd_data(w))
+    let d: HubSlice = imd_data(w)
+    let need: I32 = (d.len as I32) + n
+    when need > d.cap as I32:
+        let ncap: I32 = d.cap as I32
+        loop:
+            when ncap >= need:
+                break
+            when ncap == 0:
+                ncap = 256
+            else:
+                ncap = ncap * 2
+        let nd: Ptr = ptr_calloc(ncap as U64, 1)
+        ptr_memcpy(nd, d.data, d.len as U64)
+        ptr_free(d.data)
+        d.data = nd
+        d.cap = ncap as U32
+    let off: I32 = d.len as I32
+    ptr_memcpy(ptr_add(d.data, off), s, n as U64)
+    d.len = (off + n) as U32
+    imd_set_data(w, d)
+    return off
+
+fn imd_data_put_str(w: Ptr, s: Ptr) -> I32:
+    return imd_data_put(w, s, hub_strlen(s))
+
+fn imd_data_ptr(w: Ptr, off: I32) -> Ptr:
+    when off < 0:
+        return 0 as Ptr
+    let d: HubSlice = imd_data(w)
+    when off >= slice_len(d):
+        return 0 as Ptr
+    return ptr_add(d.data, off)
+
+fn imd_data_len(w: Ptr) -> I32:
+    return slice_len(imd_data(w))
+
+# ----------------------------------------------------------------
+# 六、符号表：id → (种类, 下标)
+# 同名的旧条目只有在目标已死时才允许重定义（undo 之后重来）。
+# ----------------------------------------------------------------
+fn imd_sym_name(w: Ptr, si: I32) -> Ptr:
+    let ss: HubSlice = imd_syms(w)
+    when si < 0 || si >= slice_len(ss):
+        return 0 as Ptr
+    return ptr_add(slice_get(ss, si), IMGD_SYM_NAME)
+
+fn imd_sym_kind(w: Ptr, si: I32) -> I32:
+    let ss: HubSlice = imd_syms(w)
+    when si < 0 || si >= slice_len(ss):
+        return 0
+    return ptr_read_i32(ptr_add(slice_get(ss, si), IMGD_SYM_KIND))
+
+fn imd_sym_val(w: Ptr, si: I32) -> I32:
+    let ss: HubSlice = imd_syms(w)
+    when si < 0 || si >= slice_len(ss):
+        return 0 - 1
+    return ptr_read_i32(ptr_add(slice_get(ss, si), IMGD_SYM_VAL))
+
+fn imd_layer_alive(w: Ptr, i: I32) -> Bool:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return false
+    return ptr_read_i32(slice_get(ls, i)) != 0
+
+fn imd_elem_alive(w: Ptr, i: I32) -> Bool:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return false
+    return ptr_read_i32(ptr_add(slice_get(es, i), IMGE_ALIVE)) != 0
+
+fn imd_sym_target_alive(w: Ptr, kind: I32, val: I32) -> Bool:
+    when kind == IMGD_K_LAYER:
+        return imd_layer_alive(w, val)
+    when kind == IMGD_K_ELEM:
+        return imd_elem_alive(w, val)
+    return false
+
+fn imd_sym_find(w: Ptr, name: Ptr) -> I32:
+    let ss: HubSlice = imd_syms(w)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(ss):
+            break
+        when imd_cstr_eq(ptr_add(slice_get(ss, i), IMGD_SYM_NAME), name):
+            return i
+        i = i + 1
+    return 0 - 1
+
+# 登记 id：成功 0，重名（目标仍活）或表满 -1
+fn imd_sym_put(w: Ptr, name: Ptr, kind: I32, val: I32) -> I32:
+    when name == 0 as Ptr || hub_strlen(name) == 0:
+        return 0 - 1
+    when hub_strlen(name) >= IMGD_SYM_NAME_MAX:
+        return 0 - 1
+    let si: I32 = imd_sym_find(w, name)
+    when si >= 0:
+        let ok: I32 = imd_sym_kind(w, si)
+        let ov: I32 = imd_sym_val(w, si)
+        when imd_sym_target_alive(w, ok, ov):
+            return 0 - 1
+        let ss0: HubSlice = imd_syms(w)
+        ptr_write_i32(ptr_add(slice_get(ss0, si), IMGD_SYM_KIND), kind)
+        ptr_write_i32(ptr_add(slice_get(ss0, si), IMGD_SYM_VAL), val)
+        return 0
+    let ss: HubSlice = imd_syms(w)
+    when slice_len(ss) >= IMGD_MAX_SYM:
+        return 0 - 1
+    let ent: Ptr = ptr_calloc(1, IMGD_SYM_ENTRY as U64)
+    imd_put_cstr(ent, IMGD_SYM_NAME_MAX, name)
+    ptr_write_i32(ptr_add(ent, IMGD_SYM_KIND), kind)
+    ptr_write_i32(ptr_add(ent, IMGD_SYM_VAL), val)
+    slice_push(ss, ent)
+    ptr_free(ent)
+    imd_set_syms(w, ss)
+    return 0
+
+# id → 目标下标（目标必须仍活）；找不到或已失效回 -1
+fn imd_sym_resolve(w: Ptr, name: Ptr, kind: I32) -> I32:
+    let si: I32 = imd_sym_find(w, name)
+    when si < 0:
+        return 0 - 1
+    when imd_sym_kind(w, si) != kind:
+        return 0 - 1
+    let v: I32 = imd_sym_val(w, si)
+    when !imd_sym_target_alive(w, kind, v):
+        return 0 - 1
+    return v
+
+fn imd_sym_count(w: Ptr) -> I32:
+    return slice_len(imd_syms(w))
+
+# ----------------------------------------------------------------
+# 七、图层
+# ----------------------------------------------------------------
+fn imd_layer_count(w: Ptr) -> I32:
+    return slice_len(imd_layers(w))
+
+fn imd_layer_alive_count(w: Ptr) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(ls):
+            break
+        when ptr_read_i32(slice_get(ls, i)) != 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+fn imd_layer_name(w: Ptr, i: I32) -> Ptr:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 as Ptr
+    return ptr_add(slice_get(ls, i), IMGL_NAME)
+
+fn imd_layer_set_name(w: Ptr, i: I32, name: Ptr) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 - 1
+    return imd_put_cstr(ptr_add(slice_get(ls, i), IMGL_NAME), IMGD_LAYER_NAME_MAX, name)
+
+fn imd_layer_opacity(w: Ptr, i: I32) -> F64:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 1.0
+    return *(ptr_add(slice_get(ls, i), IMGL_OPACITY) as *F64)
+
+fn imd_layer_set_opacity(w: Ptr, i: I32, v: F64) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 - 1
+    *(ptr_add(slice_get(ls, i), IMGL_OPACITY) as *F64) = imd_clamp_f(v, 0.0, 1.0)
+    return 0
+
+fn imd_layer_visible(w: Ptr, i: I32) -> Bool:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return false
+    return ptr_read_i32(ptr_add(slice_get(ls, i), IMGL_VISIBLE)) != 0
+
+fn imd_layer_set_visible(w: Ptr, i: I32, v: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 - 1
+    ptr_write_i32(ptr_add(slice_get(ls, i), IMGL_VISIBLE), v)
+    return 0
+
+fn imd_layer_blend(w: Ptr, i: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0
+    return ptr_read_i32(ptr_add(slice_get(ls, i), IMGL_BLEND))
+
+fn imd_layer_set_blend(w: Ptr, i: I32, v: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls) || v < 0 || v >= IMGD_BLEND_MODES:
+        return 0 - 1
+    ptr_write_i32(ptr_add(slice_get(ls, i), IMGL_BLEND), v)
+    return 0
+
+fn imd_layer_blur(w: Ptr, i: I32) -> F64:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0.0
+    return *(ptr_add(slice_get(ls, i), IMGL_BLUR) as *F64)
+
+fn imd_layer_set_blur(w: Ptr, i: I32, v: F64) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 - 1
+    *(ptr_add(slice_get(ls, i), IMGL_BLUR) as *F64) = imd_clamp_f(v, 0.0, 64.0)
+    return 0
+
+fn imd_layer_brightness(w: Ptr, i: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0
+    return ptr_read_i32(ptr_add(slice_get(ls, i), IMGL_BRIGHT))
+
+fn imd_layer_set_brightness(w: Ptr, i: I32, v: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 - 1
+    ptr_write_i32(ptr_add(slice_get(ls, i), IMGL_BRIGHT), imd_clamp_i(v, 0 - 255, 255))
+    return 0
+
+fn imd_layer_grad_kind(w: Ptr, i: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0
+    return ptr_read_i32(ptr_add(slice_get(ls, i), IMGL_GRAD_KIND))
+
+# kind：0 关掉渐变，1 线性，2 径向；颜色与参数只在开启时写入
+fn imd_layer_set_gradient(w: Ptr, i: I32, kind: I32, ca: U32, cb: U32, angle: F64, cx: F64, cy: F64, rad: F64) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 - 1
+    let ep: Ptr = slice_get(ls, i)
+    ptr_write_i32(ptr_add(ep, IMGL_GRAD_KIND), kind)
+    ptr_write_u32(ptr_add(ep, IMGL_GRAD_A), ca)
+    ptr_write_u32(ptr_add(ep, IMGL_GRAD_B), cb)
+    *(ptr_add(ep, IMGL_GRAD_ANGLE) as *F64) = angle
+    *(ptr_add(ep, IMGL_GRAD_CX) as *F64) = cx
+    *(ptr_add(ep, IMGL_GRAD_CY) as *F64) = cy
+    *(ptr_add(ep, IMGL_GRAD_R) as *F64) = rad
+    return 0
+
+fn imd_layer_grad_a(w: Ptr, i: I32) -> U32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 as U32
+    return ptr_read_u32(ptr_add(slice_get(ls, i), IMGL_GRAD_A))
+
+fn imd_layer_grad_b(w: Ptr, i: I32) -> U32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 as U32
+    return ptr_read_u32(ptr_add(slice_get(ls, i), IMGL_GRAD_B))
+
+fn imd_layer_grad_angle(w: Ptr, i: I32) -> F64:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0.0
+    return *(ptr_add(slice_get(ls, i), IMGL_GRAD_ANGLE) as *F64)
+
+fn imd_layer_grad_cx(w: Ptr, i: I32) -> F64:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0.0
+    return *(ptr_add(slice_get(ls, i), IMGL_GRAD_CX) as *F64)
+
+fn imd_layer_grad_cy(w: Ptr, i: I32) -> F64:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0.0
+    return *(ptr_add(slice_get(ls, i), IMGL_GRAD_CY) as *F64)
+
+fn imd_layer_grad_r(w: Ptr, i: I32) -> F64:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0.0
+    return *(ptr_add(slice_get(ls, i), IMGL_GRAD_R) as *F64)
+
+fn imd_layer_order(w: Ptr, i: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when i < 0 || i >= slice_len(ls):
+        return 0 - 1
+    return ptr_read_i32(ptr_add(slice_get(ls, i), IMGL_ORDER))
+
+# 追加一个图层（放在最上层）；返回下标，失败 -1
+fn imd_layer_add(w: Ptr, name: Ptr) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    when slice_len(ls) >= IMGD_MAX_LAYERS:
+        return 0 - 1
+    let idx: I32 = slice_len(ls)
+    let ent: Ptr = ptr_calloc(1, IMGD_LAYER_SIZE as U64)
+    ptr_write_i32(ptr_add(ent, IMGL_ALIVE), 1)
+    ptr_write_i32(ptr_add(ent, IMGL_VISIBLE), 1)
+    ptr_write_i32(ptr_add(ent, IMGL_ORDER), imd_layer_alive_count(w))
+    ptr_write_i32(ptr_add(ent, IMGL_SYM), 0 - 1)
+    *(ptr_add(ent, IMGL_OPACITY) as *F64) = 1.0
+    *(ptr_add(ent, IMGL_BLUR) as *F64) = 0.0
+    ptr_write_i32(ptr_add(ent, IMGL_BLEND), IMGD_BLEND_NORMAL)
+    ptr_write_i32(ptr_add(ent, IMGL_BRIGHT), 0)
+    when name != 0 as Ptr:
+        imd_put_cstr(ptr_add(ent, IMGL_NAME), IMGD_LAYER_NAME_MAX, name)
+    else:
+        imd_put_cstr(ptr_add(ent, IMGL_NAME), IMGD_LAYER_NAME_MAX, hub_format("layer %d" as Ptr, idx) as Ptr)
+    slice_push(ls, ent)
+    ptr_free(ent)
+    imd_set_layers(w, ls)
+    let aname: Ptr = hub_format("L%d" as Ptr, idx) as Ptr
+    imd_sym_put(w, aname, IMGD_K_LAYER, idx)
+    return idx
+
+# 删除图层：图层与它名下的元素一起标记为死（快照可整体恢复）
+fn imd_layer_delete(w: Ptr, i: I32) -> I32:
+    when !imd_layer_alive(w, i):
+        return 0 - 1
+    let ls: HubSlice = imd_layers(w)
+    ptr_write_i32(slice_get(ls, i), 0)
+    let es: HubSlice = imd_elems(w)
+    let k: I32 = 0
+    loop:
+        when k >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, k)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == i:
+            ptr_write_i32(ptr_add(ep, IMGE_ALIVE), 0)
+        k = k + 1
+    imd_layer_normalize(w)
+    return 0
+
+fn imd_layer_clear(w: Ptr, i: I32) -> I32:
+    when !imd_layer_alive(w, i):
+        return 0 - 1
+    let es: HubSlice = imd_elems(w)
+    let k: I32 = 0
+    loop:
+        when k >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, k)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == i:
+            ptr_write_i32(ptr_add(ep, IMGE_ALIVE), 0)
+        k = k + 1
+    return 0
+
+# 把存活图层的 order 压成 0..n-1（按现有 order 稳定排序）
+fn imd_layer_normalize(w: Ptr) -> Void:
+    let ls: HubSlice = imd_layers(w)
+    let n: I32 = slice_len(ls)
+    let rank: I32 = 0
+    loop:
+        when rank >= n:
+            break
+        # 找 order 最小且 >= rank 的存活层里最小者：直接按 rank 位置找
+        let best: I32 = 0 - 1
+        let besto: I32 = 0
+        let k: I32 = 0
+        loop:
+            when k >= n:
+                break
+            when ptr_read_i32(slice_get(ls, k)) != 0 && ptr_read_i32(ptr_add(slice_get(ls, k), IMGL_ORDER)) >= rank:
+                let o: I32 = ptr_read_i32(ptr_add(slice_get(ls, k), IMGL_ORDER))
+                when best < 0 || o < besto:
+                    best = k
+                    besto = o
+            k = k + 1
+        when best < 0:
+            break
+        ptr_write_i32(ptr_add(slice_get(ls, best), IMGL_ORDER), rank)
+        rank = rank + 1
+    return
+
+# 把图层挪到目标层位（0 = 最底）
+fn imd_layer_move(w: Ptr, i: I32, to: I32) -> I32:
+    when !imd_layer_alive(w, i):
+        return 0 - 1
+    let n: I32 = imd_layer_alive_count(w)
+    when to < 0 || to >= n:
+        return 0 - 1
+    let ls: HubSlice = imd_layers(w)
+    let from: I32 = ptr_read_i32(ptr_add(slice_get(ls, i), IMGL_ORDER))
+    when from == to:
+        return 0
+    let k: I32 = 0
+    loop:
+        when k >= slice_len(ls):
+            break
+        when k != i && ptr_read_i32(slice_get(ls, k)) != 0:
+            let o: I32 = ptr_read_i32(ptr_add(slice_get(ls, k), IMGL_ORDER))
+            when from < to && o > from && o <= to:
+                ptr_write_i32(ptr_add(slice_get(ls, k), IMGL_ORDER), o - 1)
+            when from > to && o >= to && o < from:
+                ptr_write_i32(ptr_add(slice_get(ls, k), IMGL_ORDER), o + 1)
+        k = k + 1
+    ptr_write_i32(ptr_add(slice_get(ls, i), IMGL_ORDER), to)
+    return 0
+
+# 按 z 序（0 = 最底）找图层下标；找不到 -1
+fn imd_layer_at_order(w: Ptr, k: I32) -> I32:
+    let ls: HubSlice = imd_layers(w)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(ls):
+            break
+        when ptr_read_i32(slice_get(ls, i)) != 0 && ptr_read_i32(ptr_add(slice_get(ls, i), IMGL_ORDER)) == k:
+            return i
+        i = i + 1
+    return 0 - 1
+
+# ----------------------------------------------------------------
+# 八、元素
+# ----------------------------------------------------------------
+fn imd_elem_count(w: Ptr) -> I32:
+    return slice_len(imd_elems(w))
+
+fn imd_elem_alive_count(w: Ptr) -> I32:
+    let es: HubSlice = imd_elems(w)
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        when ptr_read_i32(ptr_add(slice_get(es, i), IMGE_ALIVE)) != 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+fn imd_elem_kind(w: Ptr, i: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0
+    return ptr_read_i32(slice_get(es, i))
+
+fn imd_elem_layer(w: Ptr, i: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0 - 1
+    return ptr_read_i32(ptr_add(slice_get(es, i), IMGE_LAYER))
+
+# 新元素：追加槽位并登记自动 id e<下标>；返回下标，失败 -1
+fn imd_elem_new(w: Ptr, kind: I32, layer: I32) -> I32:
+    when !imd_layer_alive(w, layer):
+        return 0 - 1
+    let es: HubSlice = imd_elems(w)
+    when slice_len(es) >= IMGD_MAX_ELEMS:
+        return 0 - 1
+    let idx: I32 = slice_len(es)
+    let ep: Ptr = ptr_calloc(1, IMGD_ELEM_SIZE as U64)
+    ptr_write_i32(ptr_add(ep, IMGE_KIND), kind)
+    ptr_write_i32(ptr_add(ep, IMGE_LAYER), layer)
+    ptr_write_i32(ptr_add(ep, IMGE_ALIVE), 1)
+    ptr_write_i32(ptr_add(ep, IMGE_SYM), 0 - 1)
+    *(ptr_add(ep, IMGE_WIDTH) as *F64) = 1.0
+    *(ptr_add(ep, IMGE_OPACITY) as *F64) = 1.0
+    ptr_write_u32(ptr_add(ep, IMGE_FILL), imd_color_pack(0 as U8, 0 as U8, 0 as U8, 255 as U8))
+    *(ptr_add(ep, IMGE_GRAD_ANGLE) as *F64) = 90.0
+    ptr_write_u32(ptr_add(ep, IMGE_STROKE), imd_color_pack(0 as U8, 0 as U8, 0 as U8, 0 as U8))
+    ptr_write_i32(ptr_add(ep, IMGE_FLAGS), IMGD_F_FILL)
+    *(ptr_add(ep, IMGE_MA) as *F64) = 1.0
+    *(ptr_add(ep, IMGE_MD) as *F64) = 1.0
+    slice_push(es, ep)
+    ptr_free(ep)
+    imd_set_elems(w, es)
+    let aname: Ptr = hub_format("e%d" as Ptr, idx) as Ptr
+    imd_sym_put(w, aname, IMGD_K_ELEM, idx)
+    return idx
+
+fn imd_elem_get_f64(w: Ptr, i: I32, slot: I32) -> F64:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0.0
+    return *(ptr_add(slice_get(es, i), slot) as *F64)
+
+fn imd_elem_set_f64(w: Ptr, i: I32, slot: I32, v: F64) -> I32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0 - 1
+    *(ptr_add(slice_get(es, i), slot) as *F64) = v
+    return 0
+
+fn imd_elem_get_i32(w: Ptr, i: I32, slot: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0
+    return ptr_read_i32(ptr_add(slice_get(es, i), slot))
+
+fn imd_elem_set_i32(w: Ptr, i: I32, slot: I32, v: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0 - 1
+    ptr_write_i32(ptr_add(slice_get(es, i), slot), v)
+    return 0
+
+fn imd_elem_get_u32(w: Ptr, i: I32, slot: I32) -> U32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0 as U32
+    return ptr_read_u32(ptr_add(slice_get(es, i), slot))
+
+fn imd_elem_set_u32(w: Ptr, i: I32, slot: I32, v: U32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0 - 1
+    ptr_write_u32(ptr_add(slice_get(es, i), slot), v)
+    return 0
+
+fn imd_elem_set_fill(w: Ptr, i: I32, c: U32) -> I32:
+    return imd_elem_set_u32(w, i, IMGE_FILL, c)
+
+fn imd_elem_set_stroke(w: Ptr, i: I32, c: U32) -> I32:
+    return imd_elem_set_u32(w, i, IMGE_STROKE, c)
+
+# 标志位开关（第 bit 位，按 1 起算的掩码值）
+fn imd_elem_set_flag(w: Ptr, i: I32, mask: I32, on: I32) -> I32:
+    when !imd_elem_alive(w, i):
+        return 0 - 1
+    let f: I32 = imd_elem_get_i32(w, i, IMGE_FLAGS)
+    when on != 0:
+        f = f | mask
+    else:
+        f = f & (0 - 1 - mask)
+    return imd_elem_set_i32(w, i, IMGE_FLAGS, f)
+
+fn imd_elem_has_flag(w: Ptr, i: I32, mask: I32) -> Bool:
+    return (imd_elem_get_i32(w, i, IMGE_FLAGS) & mask) != 0
+
+fn imd_elem_grad_kind(w: Ptr, i: I32) -> I32:
+    return imd_elem_get_i32(w, i, IMGE_GRAD_KIND)
+
+fn imd_elem_matrix_identity(w: Ptr, i: I32) -> Bool:
+    when imd_elem_get_f64(w, i, IMGE_MA) != 1.0:
+        return false
+    when imd_elem_get_f64(w, i, IMGE_MB) != 0.0 || imd_elem_get_f64(w, i, IMGE_MC) != 0.0:
+        return false
+    when imd_elem_get_f64(w, i, IMGE_MD) != 1.0:
+        return false
+    when imd_elem_get_f64(w, i, IMGE_ME) != 0.0 || imd_elem_get_f64(w, i, IMGE_MF) != 0.0:
+        return false
+    return true
+
+fn imd_elem_set_matrix(w: Ptr, i: I32, a: F64, b: F64, c: F64, d: F64, e: F64, f: F64) -> I32:
+    when imd_elem_set_f64(w, i, IMGE_MA, a) != 0:
+        return 0 - 1
+    imd_elem_set_f64(w, i, IMGE_MB, b)
+    imd_elem_set_f64(w, i, IMGE_MC, c)
+    imd_elem_set_f64(w, i, IMGE_MD, d)
+    imd_elem_set_f64(w, i, IMGE_ME, e)
+    imd_elem_set_f64(w, i, IMGE_MF, f)
+    return 0
+
+# 在现有变换之前再叠一层：M' = A · M（A 先作用，M 后作用，与 SVG transform 列表同序）
+fn imd_elem_compose(w: Ptr, i: I32, a: F64, b: F64, c: F64, d: F64, e: F64, f: F64) -> I32:
+    let a2: F64 = imd_elem_get_f64(w, i, IMGE_MA)
+    let b2: F64 = imd_elem_get_f64(w, i, IMGE_MB)
+    let c2: F64 = imd_elem_get_f64(w, i, IMGE_MC)
+    let d2: F64 = imd_elem_get_f64(w, i, IMGE_MD)
+    let e2: F64 = imd_elem_get_f64(w, i, IMGE_ME)
+    let f2: F64 = imd_elem_get_f64(w, i, IMGE_MF)
+    return imd_elem_set_matrix(w, i,
+        a * a2 + c * b2,
+        b * a2 + d * b2,
+        a * c2 + c * d2,
+        b * c2 + d * d2,
+        a * e2 + c * f2 + e,
+        b * e2 + d * f2 + f)
+
+fn imd_elem_delete(w: Ptr, i: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    when i < 0 || i >= slice_len(es):
+        return 0 - 1
+    ptr_write_i32(ptr_add(slice_get(es, i), IMGE_ALIVE), 0)
+    return 0
+
+# 复制一个元素到（可选的另一个）图层：新槽位、新自动 id；返回新下标
+fn imd_elem_clone(w: Ptr, src: I32, layer: I32) -> I32:
+    when !imd_elem_alive(w, src) || !imd_layer_alive(w, layer):
+        return 0 - 1
+    let es: HubSlice = imd_elems(w)
+    when slice_len(es) >= IMGD_MAX_ELEMS:
+        return 0 - 1
+    let idx: I32 = slice_len(es)
+    let ep: Ptr = ptr_calloc(1, IMGD_ELEM_SIZE as U64)
+    ptr_memcpy(ep, slice_get(es, src), IMGD_ELEM_SIZE as U64)
+    ptr_write_i32(ptr_add(ep, IMGE_ALIVE), 1)
+    ptr_write_i32(ptr_add(ep, IMGE_LAYER), layer)
+    slice_push(es, ep)
+    ptr_free(ep)
+    imd_set_elems(w, es)
+    imd_sym_put(w, hub_format("e%d" as Ptr, idx) as Ptr, IMGD_K_ELEM, idx)
+    return idx
+
+fn imd_elem_count_in_layer(w: Ptr, li: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, i)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == li:
+            n = n + 1
+        i = i + 1
+    return n
+
+# 图层内第 ord 个存活元素（按下标升序）；找不到 -1
+fn imd_elem_at_in_layer(w: Ptr, li: I32, ord: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, i)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == li:
+            when n == ord:
+                return i
+            n = n + 1
+        i = i + 1
+    return 0 - 1
+
+# ----------------------------------------------------------------
+# 九、SVG 文本输出：元素 → 标签，图层 → <g>，文档 → <svg>
+# 这是「以 SVG 为基础」的那条主轴：渲染与导出走同一份文本。
+# ----------------------------------------------------------------
+fn imd_sput(out: HubSlice, t: Ptr) -> Void:
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(out, ptr_read_u8(ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+# XML 文本转义（属性值里至少挡住 & < > " 四个）
+fn imd_sput_xml(out: HubSlice, t: Ptr, n: I32) -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, i))
+        when c == 38 as U8:
+            imd_sput(out, "&amp;" as Ptr)
+        else when c == 60 as U8:
+            imd_sput(out, "&lt;" as Ptr)
+        else when c == 62 as U8:
+            imd_sput(out, "&gt;" as Ptr)
+        else when c == 34 as U8:
+            imd_sput(out, "&quot;" as Ptr)
+        else:
+            slice_wbyte(out, c as I32)
+        i = i + 1
+    return
+
+# 纯十进制格式化：SVG 的数字扫描器不认指数写法，%.6g 的 "6.12e-17" 会让整段
+# 属性变成语法错。这里固定 %.6f 再去掉尾随 0（画布坐标 ≤4096，六位小数足够）。
+fn imd_fmt_f(v: F64) -> Ptr:
+    let t: Ptr = hub_format("%.6f" as Ptr, v) as Ptr
+    let n: I32 = hub_strlen(t)
+    loop:
+        when n <= 1:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(t, n - 1))
+        when c != 48 as U8:
+            break
+        n = n - 1
+    when n > 0:
+        when ptr_read_u8(ptr_add(t, n - 1)) == 46 as U8:
+            n = n - 1
+    when n == 0:
+        ptr_write_u8(t, 48 as U8)
+        n = 1
+    # "-0" 归一成 "0"
+    when n == 2 && ptr_read_u8(t) == 45 as U8 && ptr_read_u8(ptr_add(t, 1)) == 48 as U8:
+        ptr_write_u8(t, 48 as U8)
+        n = 1
+    ptr_write_u8(ptr_add(t, n), 0 as U8)
+    return t
+
+fn imd_snum(out: HubSlice, name: Ptr, v: F64) -> Void:
+    imd_sput(out, hub_format(" %s=\"%s\"" as Ptr, name, imd_fmt_f(v)) as Ptr)
+    return
+
+fn imd_sint(out: HubSlice, name: Ptr, v: I32) -> Void:
+    imd_sput(out, hub_format(" %s=\"%d\"" as Ptr, name, v) as Ptr)
+    return
+
+fn imd_color_attr(out: HubSlice, name: Ptr, c: U32) -> Void:
+    let r: U8 = imd_color_r(c)
+    let g: U8 = imd_color_g(c)
+    let b: U8 = imd_color_b(c)
+    let a: U8 = imd_color_a(c)
+    imd_sput(out, hub_format(" %s=\"#%02x%02x%02x\"" as Ptr, name, r, g, b) as Ptr)
+    when a < 255 as U8:
+        imd_sput(out, hub_format(" %s-opacity=\"%s\"" as Ptr, name, imd_fmt_f((a as F64) / 255.0 as F64)) as Ptr)
+    return
+
+# 元素变换属性（非单位阵才写）
+fn imd_elem_tf_svg(w: Ptr, ei: I32, out: HubSlice) -> Void:
+    when !imd_elem_matrix_identity(w, ei):
+        imd_sput(out, " transform=\"matrix(" as Ptr)
+        imd_sput(out, hub_format("%s %s %s %s %s %s)" as Ptr,
+            imd_fmt_f(imd_elem_get_f64(w, ei, IMGE_MA)), imd_fmt_f(imd_elem_get_f64(w, ei, IMGE_MB)),
+            imd_fmt_f(imd_elem_get_f64(w, ei, IMGE_MC)), imd_fmt_f(imd_elem_get_f64(w, ei, IMGE_MD)),
+            imd_fmt_f(imd_elem_get_f64(w, ei, IMGE_ME)), imd_fmt_f(imd_elem_get_f64(w, ei, IMGE_MF))) as Ptr)
+        imd_sput(out, "\"" as Ptr)
+    return
+
+# 样式：mode 0 = 正常（id + 填充/描边/不透明度/变换），
+#       1 = 蒙版（白填充、无描边、无 id），2 = 只描边（渐变元素的描边单独画）。
+fn imd_elem_paint_svg(w: Ptr, ei: I32, out: HubSlice, mode: I32) -> Void:
+    let k: I32 = imd_elem_kind(w, ei)
+    when k == IMGD_IMAGE:
+        when mode == 0:
+            let pid0: Ptr = imd_elem_primary_id(w, ei)
+            when pid0 != 0 as Ptr:
+                imd_sput(out, " id=\"" as Ptr)
+                imd_sput_xml(out, pid0, hub_strlen(pid0))
+                imd_sput(out, "\"" as Ptr)
+            let opi: F64 = imd_elem_get_f64(w, ei, IMGE_OPACITY)
+            when opi < 1.0:
+                imd_snum(out, "opacity" as Ptr, opi)
+        imd_elem_tf_svg(w, ei, out)
+        return
+    when mode == 0:
+        let pid: Ptr = imd_elem_primary_id(w, ei)
+        when pid != 0 as Ptr:
+            imd_sput(out, " id=\"" as Ptr)
+            imd_sput_xml(out, pid, hub_strlen(pid))
+            imd_sput(out, "\"" as Ptr)
+    when mode == 1:
+        imd_sput(out, " fill=\"#ffffff\"" as Ptr)
+    else:
+        when mode != 2 && imd_elem_has_flag(w, ei, IMGD_F_FILL):
+            when imd_elem_grad_kind(w, ei) != 0:
+                imd_sput(out, hub_format(" fill=\"url(#g%d)\"" as Ptr, ei) as Ptr)
+            else:
+                imd_color_attr(out, "fill" as Ptr, imd_elem_get_u32(w, ei, IMGE_FILL))
+        else:
+            imd_sput(out, " fill=\"none\"" as Ptr)
+        when mode != 1 && imd_elem_has_flag(w, ei, IMGD_F_STROKE):
+            imd_color_attr(out, "stroke" as Ptr, imd_elem_get_u32(w, ei, IMGE_STROKE))
+            imd_snum(out, "stroke-width" as Ptr, imd_elem_get_f64(w, ei, IMGE_WIDTH))
+    when mode == 0 || mode == 2:
+        let op: F64 = imd_elem_get_f64(w, ei, IMGE_OPACITY)
+        when op < 1.0:
+            imd_snum(out, "opacity" as Ptr, op)
+    imd_elem_tf_svg(w, ei, out)
+    return
+
+# 打开标签 + 几何字段（不含样式、不闭合）
+fn imd_elem_geom_svg(w: Ptr, ei: I32, out: HubSlice) -> Void:
+    let k: I32 = imd_elem_kind(w, ei)
+    when k == IMGD_RECT:
+        imd_sput(out, "<rect" as Ptr)
+        imd_snum(out, "x" as Ptr, imd_elem_get_f64(w, ei, IMGE_G))
+        imd_snum(out, "y" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 8))
+        imd_snum(out, "width" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 16))
+        imd_snum(out, "height" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 24))
+        let rx: F64 = imd_elem_get_f64(w, ei, IMGE_RX)
+        let ry: F64 = imd_elem_get_f64(w, ei, IMGE_RY)
+        when rx > 0.0:
+            imd_snum(out, "rx" as Ptr, rx)
+        when ry > 0.0:
+            imd_snum(out, "ry" as Ptr, ry)
+    else when k == IMGD_CIRCLE:
+        imd_sput(out, "<circle" as Ptr)
+        imd_snum(out, "cx" as Ptr, imd_elem_get_f64(w, ei, IMGE_G))
+        imd_snum(out, "cy" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 8))
+        imd_snum(out, "r" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 16))
+    else when k == IMGD_ELLIPSE:
+        imd_sput(out, "<ellipse" as Ptr)
+        imd_snum(out, "cx" as Ptr, imd_elem_get_f64(w, ei, IMGE_G))
+        imd_snum(out, "cy" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 8))
+        imd_snum(out, "rx" as Ptr, imd_elem_get_f64(w, ei, IMGE_RX))
+        imd_snum(out, "ry" as Ptr, imd_elem_get_f64(w, ei, IMGE_RY))
+    else when k == IMGD_LINE:
+        imd_sput(out, "<line" as Ptr)
+        imd_snum(out, "x1" as Ptr, imd_elem_get_f64(w, ei, IMGE_G))
+        imd_snum(out, "y1" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 8))
+        imd_snum(out, "x2" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 16))
+        imd_snum(out, "y2" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 24))
+    else when k == IMGD_POLYLINE || k == IMGD_POLYGON:
+        when k == IMGD_POLYLINE:
+            imd_sput(out, "<polyline" as Ptr)
+        else:
+            imd_sput(out, "<polygon" as Ptr)
+        imd_sput(out, " points=\"" as Ptr)
+        let dp: Ptr = imd_data_ptr(w, imd_elem_get_i32(w, ei, IMGE_DATA_OFF))
+        let dl: I32 = imd_elem_get_i32(w, ei, IMGE_DATA_LEN)
+        when dp != 0 as Ptr:
+            imd_sput_xml(out, dp, dl)
+        imd_sput(out, "\"" as Ptr)
+    else when k == IMGD_IMAGE:
+        imd_sput(out, "<image" as Ptr)
+        imd_snum(out, "x" as Ptr, imd_elem_get_f64(w, ei, IMGE_G))
+        imd_snum(out, "y" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 8))
+        imd_snum(out, "width" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 16))
+        imd_snum(out, "height" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 24))
+        imd_sput(out, " href=\"data:image/png;base64," as Ptr)
+        let ip: Ptr = imd_data_ptr(w, imd_elem_get_i32(w, ei, IMGE_DATA_OFF))
+        let il: I32 = imd_elem_get_i32(w, ei, IMGE_DATA_LEN)
+        when ip != 0 as Ptr && il > 0:
+            let b64: Ptr = base64_encode(ip, il)
+            when b64 != 0 as Ptr:
+                imd_sput(out, b64)
+                hub_free(b64)
+        imd_sput(out, "\"" as Ptr)
+    else when k == IMGD_TEXT:
+        imd_sput(out, "<text" as Ptr)
+        imd_snum(out, "x" as Ptr, imd_elem_get_f64(w, ei, IMGE_G))
+        imd_snum(out, "y" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 8))
+        imd_snum(out, "font-size" as Ptr, imd_elem_get_f64(w, ei, IMGE_G + 16))
+    else when k == IMGD_PATH:
+        imd_sput(out, "<path d=\"" as Ptr)
+        let dp2: Ptr = imd_data_ptr(w, imd_elem_get_i32(w, ei, IMGE_DATA_OFF))
+        let dl2: I32 = imd_elem_get_i32(w, ei, IMGE_DATA_LEN)
+        when dp2 != 0 as Ptr:
+            imd_sput_xml(out, dp2, dl2)
+        imd_sput(out, "\"" as Ptr)
+    else:
+        return
+    return
+
+fn imd_elem_svg(w: Ptr, ei: I32, out: HubSlice) -> Void:
+    imd_elem_geom_svg(w, ei, out)
+    imd_elem_paint_svg(w, ei, out, 0)
+    # 文本的内容必须在开标签之后：<text ...>内容</text>，其余元素自闭合
+    when imd_elem_kind(w, ei) == IMGD_TEXT:
+        imd_sput(out, ">" as Ptr)
+        let tp2: Ptr = imd_data_ptr(w, imd_elem_get_i32(w, ei, IMGE_DATA_OFF))
+        let tl2: I32 = imd_elem_get_i32(w, ei, IMGE_DATA_LEN)
+        when tp2 != 0 as Ptr:
+            imd_sput_xml(out, tp2, tl2)
+        imd_sput(out, "</text>" as Ptr)
+    else:
+        imd_sput(out, "/>" as Ptr)
+    return
+
+# 主 id：优先用户起的名字（不是自动名 L<下标>/e<下标>），否则 0。
+# 导出 SVG 时写进 id 属性，导入回来时再登记，形成 id 的往返。
+fn imd_primary_id(w: Ptr, kind: I32, val: I32, autoname: Ptr) -> Ptr:
+    let ss: HubSlice = imd_syms(w)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(ss):
+            break
+        let ep: Ptr = slice_get(ss, i)
+        when ptr_read_i32(ptr_add(ep, IMGD_SYM_KIND)) == kind && ptr_read_i32(ptr_add(ep, IMGD_SYM_VAL)) == val:
+            let nm: Ptr = ptr_add(ep, IMGD_SYM_NAME)
+            when imd_cstr_eq(nm, autoname) != true:
+                return nm
+        i = i + 1
+    return 0 as Ptr
+
+fn imd_layer_primary_id(w: Ptr, li: I32) -> Ptr:
+    return imd_primary_id(w, IMGD_K_LAYER, li, hub_format("L%d" as Ptr, li) as Ptr)
+
+fn imd_elem_primary_id(w: Ptr, ei: I32) -> Ptr:
+    return imd_primary_id(w, IMGD_K_ELEM, ei, hub_format("e%d" as Ptr, ei) as Ptr)
+
+# 单个图层的 SVG 片段（渲染入口用；layer_opacity 交给合成阶段）
+fn imd_layer_svg(w: Ptr, li: I32) -> HubSlice:
+    let out: HubSlice = slice_create(1 as U8, 512)
+    imd_sput(out, hub_format("<svg width=\"%d\" height=\"%d\">" as Ptr, imd_canvas_w(w), imd_canvas_h(w)) as Ptr)
+    let es: HubSlice = imd_elems(w)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, i)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == li:
+            imd_elem_svg(w, i, out)
+        i = i + 1
+    imd_sput(out, "</svg>" as Ptr)
+    return out
+
+# 渐变图层导出成条带/圆环：SVG 编解码本身不支持渐变，条带在任何渲染器里
+# 都与内核的逐像素结果同形（线性 48 条、径向 32 环 + 底色）。
+fn imd_grad_svg(w: Ptr, li: I32, out: HubSlice) -> Void:
+    let gk: I32 = imd_layer_grad_kind(w, li)
+    when gk == IMGD_GRAD_NONE:
+        return
+    let cw: F64 = imd_canvas_w(w) as F64
+    let ch: F64 = imd_canvas_h(w) as F64
+    let ca: U32 = imd_layer_grad_a(w, li)
+    let cb: U32 = imd_layer_grad_b(w, li)
+    let cx: F64 = imd_layer_grad_cx(w, li)
+    let cy: F64 = imd_layer_grad_cy(w, li)
+    when gk == IMGD_GRAD_RADIAL:
+        let rr: F64 = imd_layer_grad_r(w, li)
+        when rr <= 0.0:
+            return
+        imd_sput(out, "<rect x=\"0\" y=\"0\"" as Ptr)
+        imd_snum(out, "width" as Ptr, cw)
+        imd_snum(out, "height" as Ptr, ch)
+        imd_color_attr(out, "fill" as Ptr, cb)
+        imd_sput(out, "/>\n" as Ptr)
+        let n: I32 = 32
+        let k: I32 = n
+        loop:
+            when k < 1:
+                break
+            let t: F64 = k as F64 / n as F64
+            let col: U32 = imd_color_lerp(ca, cb, t)
+            imd_sput(out, "<circle" as Ptr)
+            imd_snum(out, "cx" as Ptr, cx)
+            imd_snum(out, "cy" as Ptr, cy)
+            imd_snum(out, "r" as Ptr, rr * t)
+            imd_color_attr(out, "fill" as Ptr, col)
+            imd_sput(out, "/>\n" as Ptr)
+            k = k - 1
+        return
+    let angle: F64 = imd_layer_grad_angle(w, li)
+    let th: F64 = angle * 3.141592653589793 as F64 / 180.0 as F64
+    let dx: F64 = hub_cos(th)
+    let dy: F64 = hub_sin(th)
+    let span: F64 = imd_abs_f(cw * dx) + imd_abs_f(ch * dy)
+    let diag: F64 = hub_sqrt(cw * cw + ch * ch)
+    when span <= 0.0:
+        return
+    let n: I32 = 48
+    let strip: F64 = span / n as F64
+    imd_sput(out, "<g transform=\"" as Ptr)
+    imd_sput(out, hub_format("translate(%s,%s) rotate(%s)" as Ptr, imd_fmt_f(cx), imd_fmt_f(cy), imd_fmt_f(angle)) as Ptr)
+    imd_sput(out, "\">\n" as Ptr)
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        let t: F64 = (k as F64 + 0.5 as F64) / n as F64
+        let col: U32 = imd_color_lerp(ca, cb, t)
+        imd_sput(out, "<rect" as Ptr)
+        imd_snum(out, "x" as Ptr, 0.0 - span / 2.0 as F64 + k as F64 * strip)
+        imd_snum(out, "y" as Ptr, 0.0 - diag / 2.0 as F64)
+        imd_snum(out, "width" as Ptr, strip + 0.5 as F64)
+        imd_snum(out, "height" as Ptr, diag)
+        imd_color_attr(out, "fill" as Ptr, col)
+        imd_sput(out, "/>\n" as Ptr)
+        k = k + 1
+    imd_sput(out, "</g>\n" as Ptr)
+    return
+
+fn imd_stop_svg(out: HubSlice, offset: F64, c: U32) -> Void:
+    imd_sput(out, "<stop" as Ptr)
+    imd_snum(out, "offset" as Ptr, offset)
+    imd_sput(out, " stop-color=\"" as Ptr)
+    imd_sput(out, hub_format("#%02x%02x%02x" as Ptr, imd_color_r(c), imd_color_g(c), imd_color_b(c)) as Ptr)
+    imd_sput(out, "\"" as Ptr)
+    when imd_color_a(c) < 255 as U8:
+        imd_snum(out, "stop-opacity" as Ptr, (imd_color_a(c) as F64) / 255.0 as F64)
+    imd_sput(out, "/>\n" as Ptr)
+    return
+
+# 元素渐变的 <defs>：id 固定为 g<元素下标>，与元素上的 url(#g<i>) 对应
+fn imd_grad_defs_svg(w: Ptr, out: HubSlice) -> Void:
+    let es: HubSlice = imd_elems(w)
+    let any: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, i)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_GRAD_KIND)) != 0:
+            when any == 0:
+                imd_sput(out, "<defs>\n" as Ptr)
+                any = 1
+            let gk: I32 = ptr_read_i32(ptr_add(ep, IMGE_GRAD_KIND))
+            let ca: U32 = ptr_read_u32(ptr_add(ep, IMGE_FILL))
+            let cb: U32 = ptr_read_u32(ptr_add(ep, IMGE_GRAD_COLOR))
+            let angle: F64 = *(ptr_add(ep, IMGE_GRAD_ANGLE) as *F64)
+            let gcx: F64 = *(ptr_add(ep, IMGE_GRAD_CX) as *F64)
+            let gcy: F64 = *(ptr_add(ep, IMGE_GRAD_CY) as *F64)
+            let gr: F64 = *(ptr_add(ep, IMGE_GRAD_R) as *F64)
+            when gk == IMGD_GRAD_RADIAL:
+                imd_sput(out, hub_format("<radialGradient id=\"g%d\" gradientUnits=\"userSpaceOnUse\" cx=\"%s\" cy=\"%s\" r=\"%s\">\n" as Ptr,
+                    i, imd_fmt_f(gcx), imd_fmt_f(gcy), imd_fmt_f(gr)) as Ptr)
+            else:
+                let ax: Ptr = ptr_calloc(4, 8)
+                imd_grad_axis_pts(w, angle, gcx, gcy, ax)
+                imd_sput(out, hub_format("<linearGradient id=\"g%d\" gradientUnits=\"userSpaceOnUse\" x1=\"%s\" y1=\"%s\" x2=\"%s\" y2=\"%s\">\n" as Ptr,
+                    i, imd_fmt_f(*(ax as *F64)), imd_fmt_f(*(ptr_add(ax, 8) as *F64)),
+                    imd_fmt_f(*(ptr_add(ax, 16) as *F64)), imd_fmt_f(*(ptr_add(ax, 24) as *F64))) as Ptr)
+                ptr_free(ax)
+            imd_stop_svg(out, 0.0, ca)
+            imd_stop_svg(out, 1.0, cb)
+            when gk == IMGD_GRAD_RADIAL:
+                imd_sput(out, "</radialGradient>\n" as Ptr)
+            else:
+                imd_sput(out, "</linearGradient>\n" as Ptr)
+        i = i + 1
+    when any != 0:
+        imd_sput(out, "</defs>\n" as Ptr)
+    return
+
+# 整份文档的 SVG 文本（导出格式；图层按 z 序，带 id 与不透明度）
+fn imd_export_svg(w: Ptr) -> HubSlice:
+    let out: HubSlice = slice_create(1 as U8, 1024)
+    imd_sput(out, hub_format("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">\n" as Ptr,
+        imd_canvas_w(w), imd_canvas_h(w), imd_canvas_w(w), imd_canvas_h(w)) as Ptr)
+    imd_grad_defs_svg(w, out)
+    let bg: U32 = imd_bg(w)
+    when imd_color_a(bg) > 0 as U8:
+        imd_sput(out, "<rect x=\"0\" y=\"0\" data-bg=\"1\"" as Ptr)
+        imd_snum(out, "width" as Ptr, imd_canvas_w(w) as F64)
+        imd_snum(out, "height" as Ptr, imd_canvas_h(w) as F64)
+        imd_color_attr(out, "fill" as Ptr, bg)
+        imd_sput(out, "/>\n" as Ptr)
+    let n: I32 = imd_layer_alive_count(w)
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        let li: I32 = imd_layer_at_order(w, k)
+        when li >= 0:
+            let lpid: Ptr = imd_layer_primary_id(w, li)
+            let lname: Ptr = imd_layer_name(w, li)
+            imd_sput(out, "<g id=\"" as Ptr)
+            when lpid != 0 as Ptr:
+                imd_sput_xml(out, lpid, hub_strlen(lpid))
+            else:
+                imd_sput_xml(out, lname, hub_strlen(lname))
+            imd_sput(out, "\"" as Ptr)
+            imd_sput(out, " data-name=\"" as Ptr)
+            imd_sput_xml(out, lname, hub_strlen(lname))
+            imd_sput(out, "\"" as Ptr)
+            imd_snum(out, "opacity" as Ptr, imd_layer_opacity(w, li))
+            when !imd_layer_visible(w, li):
+                imd_sput(out, " display=\"none\"" as Ptr)
+            imd_sput(out, ">\n" as Ptr)
+            imd_grad_svg(w, li, out)
+            let es: HubSlice = imd_elems(w)
+            let i: I32 = 0
+            loop:
+                when i >= slice_len(es):
+                    break
+                let ep: Ptr = slice_get(es, i)
+                when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == li:
+                    imd_elem_svg(w, i, out)
+                    imd_sput(out, "\n" as Ptr)
+                i = i + 1
+            imd_sput(out, "</g>\n" as Ptr)
+        k = k + 1
+    imd_sput(out, "</svg>\n" as Ptr)
+    return out
+
+# ----------------------------------------------------------------
+# 十、光栅化：逐层渲染再用 hub_layer 的 OVER 合成（整层不透明度在合成时乘）。
+# ----------------------------------------------------------------
+# 可分离混合函数：B(dst, src)，通道 0..255
+fn imd_blend_ch(d: I32, sv: I32, mode: I32) -> I32:
+    when mode == IMGD_BLEND_MULTIPLY:
+        return d * sv / 255
+    when mode == IMGD_BLEND_SCREEN:
+        return 255 - (255 - d) * (255 - sv) / 255
+    when mode == IMGD_BLEND_OVERLAY:
+        when d < 128:
+            return 2 * d * sv / 255
+        return 255 - 2 * (255 - d) * (255 - sv) / 255
+    when mode == IMGD_BLEND_ADD:
+        return imd_clamp_i(d + sv, 0, 255)
+    when mode == IMGD_BLEND_SUBTRACT:
+        return imd_clamp_i(d - sv, 0, 255)
+    when mode == IMGD_BLEND_DARKEN:
+        when d < sv:
+            return d
+        return sv
+    when mode == IMGD_BLEND_LIGHTEN:
+        when d > sv:
+            return d
+        return sv
+    when mode == IMGD_BLEND_DIFFERENCE:
+        when d > sv:
+            return d - sv
+        return sv - d
+    return sv
+
+# 把一层按 alpha + 混合模式合成到画布上（W3C 合成公式的整数版）
+fn imd_composite(canvas: HubImage, src: HubImage, opacity: F64, mode: I32) -> Void:
+    let op: I32 = (imd_clamp_f(opacity, 0.0, 1.0) * 255.0 as F64 + 0.5 as F64) as I32
+    when op <= 0:
+        return
+    let w: I32 = canvas.width as I32
+    let h: I32 = canvas.height as I32
+    let sw: I32 = src.width as I32
+    let sh: I32 = src.height as I32
+    when sw < w:
+        w = sw
+    when sh < h:
+        h = sh
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let c: HubColor = hub_image_pixel_color(src, x as U32, y as U32)
+            let sa: I32 = (c.a as I32) * op / 255
+            when sa == 0:
+                x = x + 1
+                continue
+            let dst: HubColor = hub_image_pixel_color(canvas, x as U32, y as U32)
+            let da: I32 = dst.a as I32
+            let oa_num: I32 = sa * 255 + da * 255 - sa * da
+            when oa_num == 0:
+                x = x + 1
+                continue
+            let orr: I32 = (sa * (255 - da) * (c.r as I32) + sa * da * imd_blend_ch(dst.r as I32, c.r as I32, mode) + (255 - sa) * da * (dst.r as I32)) / oa_num
+            let ogg: I32 = (sa * (255 - da) * (c.g as I32) + sa * da * imd_blend_ch(dst.g as I32, c.g as I32, mode) + (255 - sa) * da * (dst.g as I32)) / oa_num
+            let obb: I32 = (sa * (255 - da) * (c.b as I32) + sa * da * imd_blend_ch(dst.b as I32, c.b as I32, mode) + (255 - sa) * da * (dst.b as I32)) / oa_num
+            let oa: I32 = (oa_num + 127) / 255
+            hub_image_set_pixel_color(canvas, x as U32, y as U32,
+                hub_color_rgba(imd_clamp_i(orr, 0, 255) as U8, imd_clamp_i(ogg, 0, 255) as U8, imd_clamp_i(obb, 0, 255) as U8, imd_clamp_i(oa, 0, 255) as U8))
+            x = x + 1
+        y = y + 1
+    return
+
+# 一维盒式模糊（前缀和）：horiz=1 横扫，0 纵扫
+fn imd_box_pass(src: Ptr, dst: Ptr, w: I32, h: I32, r: I32, horiz: I32) -> Void:
+    let ln: I32 = w
+    when horiz == 0:
+        ln = h
+    let nlines: I32 = h
+    when horiz == 0:
+        nlines = w
+    let step: I32 = 4
+    when horiz == 0:
+        step = w * 4
+    let pre: Ptr = ptr_calloc(((ln + 1) * 4) as U64, 4)
+    let li: I32 = 0
+    loop:
+        when li >= nlines:
+            break
+        let base: I32 = li * w * 4
+        when horiz == 0:
+            base = li * 4
+        let c: I32 = 0
+        loop:
+            when c >= 4:
+                break
+            let k: I32 = 0
+            loop:
+                when k >= ln:
+                    break
+                let acc: I32 = ptr_read_i32(ptr_add(pre, (c * (ln + 1) + k) * 4)) + (ptr_read_u8(ptr_add(src, base + k * step + c)) as I32)
+                ptr_write_i32(ptr_add(pre, (c * (ln + 1) + k + 1) * 4), acc)
+                k = k + 1
+            c = c + 1
+        let k2: I32 = 0
+        loop:
+            when k2 >= ln:
+                break
+            let lo: I32 = k2 - r
+            let hi: I32 = k2 + r + 1
+            let lo2: I32 = lo
+            when lo2 < 0:
+                lo2 = 0
+            let hi2: I32 = hi
+            when hi2 > ln:
+                hi2 = ln
+            let cnt: I32 = hi2 - lo2
+            let c2: I32 = 0
+            loop:
+                when c2 >= 4:
+                    break
+                let v: I32 = (ptr_read_i32(ptr_add(pre, (c2 * (ln + 1) + hi2) * 4)) - ptr_read_i32(ptr_add(pre, (c2 * (ln + 1) + lo2) * 4))) / cnt
+                ptr_write_u8(ptr_add(dst, base + k2 * step + c2), imd_clamp_i(v, 0, 255) as U8)
+                c2 = c2 + 1
+            k2 = k2 + 1
+        li = li + 1
+    ptr_free(pre)
+    return
+
+# 两轮（横+纵）盒式模糊 ≈ 平滑核；只对 RGBA8 的像素区操作
+fn imd_blur(img: HubImage, r: I32) -> Void:
+    when r <= 0:
+        return
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    when w <= 0 || h <= 0:
+        return
+    let a: Ptr = img.pixels.data
+    when a == 0 as Ptr:
+        return
+    let b: Ptr = ptr_calloc((w * h * 4) as U64, 1)
+    let round: I32 = 0
+    loop:
+        when round >= 2:
+            break
+        imd_box_pass(a, b, w, h, r, 1)
+        imd_box_pass(b, a, w, h, r, 0)
+        round = round + 1
+    ptr_free(b)
+    return
+
+# 颜色按 t∈[0,1] 插值（含 alpha）
+fn imd_color_lerp(a: U32, b: U32, t: F64) -> U32:
+    let tt: F64 = imd_clamp_f(t, 0.0, 1.0)
+    let r: F64 = imd_color_r(a) as F64 + (imd_color_r(b) as F64 - imd_color_r(a) as F64) * tt
+    let g: F64 = imd_color_g(a) as F64 + (imd_color_g(b) as F64 - imd_color_g(a) as F64) * tt
+    let bl: F64 = imd_color_b(a) as F64 + (imd_color_b(b) as F64 - imd_color_b(a) as F64) * tt
+    let al: F64 = imd_color_a(a) as F64 + (imd_color_a(b) as F64 - imd_color_a(a) as F64) * tt
+    return imd_color_pack((r + 0.5 as F64) as U8, (g + 0.5 as F64) as U8, (bl + 0.5 as F64) as U8, (al + 0.5 as F64) as U8)
+
+fn imd_abs_f(v: F64) -> F64:
+    when v < 0.0:
+        return 0.0 - v
+    return v
+
+# 渐变铺满一张图：线性按投影，径向按到圆心的距离；t 越界按端点夹住
+fn imd_fill_gradient(img: HubImage, kind: I32, ca: U32, cb: U32, angle: F64, cx: F64, cy: F64, rad: F64) -> Void:
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    when w <= 0 || h <= 0:
+        return
+    let th: F64 = angle * 3.141592653589793 as F64 / 180.0 as F64
+    let dx: F64 = hub_cos(th)
+    let dy: F64 = hub_sin(th)
+    let span: F64 = imd_abs_f(w as F64 * dx) + imd_abs_f(h as F64 * dy)
+    when span <= 0.0:
+        return
+    let x0: F64 = cx - dx * span / 2.0 as F64
+    let y0: F64 = cy - dy * span / 2.0 as F64
+    let rr: F64 = rad
+    when kind == IMGD_GRAD_RADIAL && rr <= 0.0:
+        rr = 1.0
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let t: F64 = 0.0
+            when kind == IMGD_GRAD_RADIAL:
+                let ddx: F64 = x as F64 - cx
+                let ddy: F64 = y as F64 - cy
+                t = hub_sqrt(ddx * ddx + ddy * ddy) / rr
+            else:
+                t = ((x as F64 - x0) * dx + (y as F64 - y0) * dy) / span
+            let c: U32 = imd_color_lerp(ca, cb, t)
+            hub_image_set_pixel_color(img, x as U32, y as U32,
+                hub_color_rgba(imd_color_r(c), imd_color_g(c), imd_color_b(c), imd_color_a(c)))
+            x = x + 1
+        y = y + 1
+    return
+
+# ----------------------------------------------------------------
+# 字体缓存：文本元素用。一个进程一份字体 + 每个字号一个渲染器（字形缓存在渲染器里）。
+# 字体路径由宿主（MCP）设置；没有字体时文本元素静默跳过（回执里的 ink 会说实话）。
+# ----------------------------------------------------------------
+let IMGD_FONT_PATH: Ptr = 0 as Ptr
+let IMGD_TTF_CELL: Ptr = 0 as Ptr
+let IMGD_FONT_CACHE: Ptr = 0 as Ptr
+
+view ImdFontSlot:
+    size: I32 @ 0
+    rend: Ptr @ 8
+    next: Ptr @ 16
+
+fn imd_set_font_path(p: Ptr) -> Void:
+    IMGD_FONT_PATH = p
+    return
+
+fn imd_font_ttf() -> Ptr:
+    when IMGD_TTF_CELL != 0 as Ptr:
+        return IMGD_TTF_CELL
+    when IMGD_FONT_PATH == 0 as Ptr || hub_strlen(IMGD_FONT_PATH) == 0:
+        return 0 as Ptr
+    let t: HubTtf = hub_ttf_load(IMGD_FONT_PATH)
+    when hub_ttf_ok(t) != 1:
+        return 0 as Ptr
+    let cell: Ptr = ptr_calloc(1, HUB_TTF_SIZE as U64)
+    *(cell as *HubTtf) = t
+    IMGD_TTF_CELL = cell
+    return cell
+
+fn imd_font_render(size: I32) -> Ptr:
+    let sz: I32 = imd_clamp_i(size, 4, 512)
+    let cur: Ptr = IMGD_FONT_CACHE
+    loop:
+        when cur == 0 as Ptr:
+            break
+        when (cur as ImdFontSlot).size == sz:
+            return (cur as ImdFontSlot).rend
+        cur = (cur as ImdFontSlot).next
+    let tc: Ptr = imd_font_ttf()
+    when tc == 0 as Ptr:
+        return 0 as Ptr
+    let r: Ptr = hub_font_render_create(tc, sz)
+    when r == 0 as Ptr:
+        return 0 as Ptr
+    let slot: Ptr = ptr_calloc(1, 24 as U64)
+    (slot as ImdFontSlot).size = sz
+    (slot as ImdFontSlot).rend = r
+    (slot as ImdFontSlot).next = IMGD_FONT_CACHE
+    IMGD_FONT_CACHE = slot
+    return r
+
+fn imd_font_cache_free() -> Void:
+    let cur: Ptr = IMGD_FONT_CACHE
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let nx: Ptr = (cur as ImdFontSlot).next
+        hub_font_render_free((cur as ImdFontSlot).rend)
+        ptr_free(cur)
+        cur = nx
+    IMGD_FONT_CACHE = 0 as Ptr
+    when IMGD_TTF_CELL != 0 as Ptr:
+        hub_ttf_free(*(IMGD_TTF_CELL as *HubTtf))
+        ptr_free(IMGD_TTF_CELL)
+        IMGD_TTF_CELL = 0 as Ptr
+    return
+
+# 文本元素：在 (x, 基线) 逐码点画字形，颜色取 fill
+fn imd_text_draw(w: Ptr, ei: I32, img: HubImage) -> Void:
+    let size: I32 = imd_elem_get_f64(w, ei, IMGE_G + 16) as I32
+    let r: Ptr = imd_font_render(size)
+    when r == 0 as Ptr:
+        return
+    let x: I32 = imd_elem_get_f64(w, ei, IMGE_G) as I32
+    let baseline: I32 = imd_elem_get_f64(w, ei, IMGE_G + 8) as I32
+    let fc: U32 = imd_elem_get_u32(w, ei, IMGE_FILL)
+    let fore: HubColor = imd_color_f(fc)
+    let op: F64 = imd_elem_get_f64(w, ei, IMGE_OPACITY)
+    when op < 1.0:
+        fore.a = (imd_clamp_f((fore.a as F64) * op, 0.0, 255.0)) as U8
+    let tp: Ptr = imd_data_ptr(w, imd_elem_get_i32(w, ei, IMGE_DATA_OFF))
+    let tl: I32 = imd_elem_get_i32(w, ei, IMGE_DATA_LEN)
+    when tp == 0 as Ptr || tl <= 0:
+        return
+    let bw: I32 = img.width as I32
+    let bh: I32 = img.height as I32
+    let pen: I32 = x
+    let pos: I32 = 0
+    let cell: Ptr = ptr_calloc(1, 4)
+    loop:
+        when pos >= tl:
+            break
+        let cp: I32 = tw_cp(tp, pos, tl, cell)
+        let cl: I32 = ptr_read_i32(cell)
+        when cp < 0 || cl <= 0:
+            break
+        let cg: Ptr = hub_font_render_cached(r, cp)
+        when cg != 0 as Ptr:
+            pen = pen + hub_font_draw_glyph(img, cg, pen, baseline, fore, bw, bh)
+        else:
+            pen = pen + hub_font_render_space(r)
+        pos = pos + cl
+    ptr_free(cell)
+    return
+
+# 长度限定的文本追加（片段不是 NUL 结尾时用）
+fn imd_sput_n(out: HubSlice, p: Ptr, n: I32) -> Void:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(out, ptr_read_u8(ptr_add(p, i)) as I32)
+        i = i + 1
+    return
+
+fn imd_layer_image_count(w: Ptr, li: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, i)
+        let k: I32 = ptr_read_i32(ep)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == li && (k == IMGD_IMAGE || k == IMGD_TEXT):
+            n = n + 1
+        i = i + 1
+    return n
+
+# 位图逐像素混合到目标（源可以是任意通道/格式，目标越界裁剪）
+fn imd_layer_grad_count(w: Ptr, li: I32) -> I32:
+    let es: HubSlice = imd_elems(w)
+    let n: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        let ep: Ptr = slice_get(es, i)
+        when ptr_read_i32(ptr_add(ep, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep, IMGE_LAYER)) == li && ptr_read_i32(ptr_add(ep, IMGE_GRAD_KIND)) != 0:
+            n = n + 1
+        i = i + 1
+    return n
+
+fn imd_blit_img(dst: HubImage, dx: I32, dy: I32, src: HubImage, opacity: F64) -> Void:
+    let sw: I32 = src.width as I32
+    let sh: I32 = src.height as I32
+    let dw: I32 = dst.width as I32
+    let dh: I32 = dst.height as I32
+    let op: I32 = (imd_clamp_f(opacity, 0.0, 1.0) * 255.0 as F64 + 0.5 as F64) as I32
+    when op <= 0:
+        return
+    let y: I32 = 0
+    loop:
+        when y >= sh:
+            break
+        let oy: I32 = dy + y
+        let x: I32 = 0
+        loop:
+            when x >= sw:
+                break
+            let ox: I32 = dx + x
+            when ox >= 0 && oy >= 0 && ox < dw && oy < dh:
+                let c: HubColor = hub_image_pixel_color(src, x as U32, y as U32)
+                when c.a != 0 as U8:
+                    when op < 255:
+                        c.a = ((c.a as I32) * op / 255) as U8
+                    when c.a != 0 as U8:
+                        hub_image_set_pixel_color(dst, ox as U32, oy as U32,
+                            hub_color_blend(c, hub_image_pixel_color(dst, ox as U32, oy as U32)))
+            x = x + 1
+        y = y + 1
+    return
+
+# 位图元素：字节池里的 PNG 解码 → 缩放到框 → 贴进图层图
+fn imd_blit_image_elem(w: Ptr, ei: I32, dst: HubImage) -> Void:
+    let off: I32 = imd_elem_get_i32(w, ei, IMGE_DATA_OFF)
+    let dl: I32 = imd_elem_get_i32(w, ei, IMGE_DATA_LEN)
+    let dp: Ptr = imd_data_ptr(w, off)
+    when dp == 0 as Ptr || dl <= 0:
+        return
+    let cell: Ptr = png_decode(dp, dl)
+    when cell == 0 as Ptr:
+        return
+    let src: HubImage = *(cell as *HubImage)
+    let bx: I32 = imd_elem_get_f64(w, ei, IMGE_G) as I32
+    let by: I32 = imd_elem_get_f64(w, ei, IMGE_G + 8) as I32
+    let bw: I32 = imd_elem_get_f64(w, ei, IMGE_G + 16) as I32
+    let bh: I32 = imd_elem_get_f64(w, ei, IMGE_G + 24) as I32
+    let op: F64 = imd_elem_get_f64(w, ei, IMGE_OPACITY)
+    let use: HubImage = src
+    let scaled: I32 = 0
+    when bw > 0 && bh > 0 && (bw != src.width as I32 || bh != src.height as I32):
+        use = hub_image_scale_bilinear(src, bw, bh)
+        scaled = 1
+    imd_blit_img(dst, bx, by, use, op)
+    when scaled != 0:
+        hub_image_free(use)
+    hub_image_free(src)
+    ptr_free(cell)
+    return
+
+# 把累积的矢量片段渲染进图层图（不清屏：与已有内容按顺序叠加）
+fn imd_flush_segment(w: Ptr, seg: HubSlice, img: HubImage, ctx: HubCtx) -> Void:
+    when slice_len(seg) == 0:
+        return
+    let full: HubSlice = slice_create(1, 256)
+    imd_sput(full, hub_format("<svg width=\"%d\" height=\"%d\">" as Ptr, imd_canvas_w(w), imd_canvas_h(w)) as Ptr)
+    imd_sput_n(full, seg.data, slice_len(seg))
+    imd_sput(full, "</svg>" as Ptr)
+    svg_render(img, ctx, full.data, slice_len(full))
+    slice_free(full)
+    # 注意：`let sc: HubSlice = seg` 是整块拷贝，清的是副本；直接清 seg（view 形参）
+    slice_clear(seg)
+    return
+
+# 线性渐变的轴线端点（画布空间，跨度刚好盖住整张画布）
+fn imd_grad_axis_pts(w: Ptr, angle: F64, cx: F64, cy: F64, out: Ptr) -> Void:
+    let cw: F64 = imd_canvas_w(w) as F64
+    let ch: F64 = imd_canvas_h(w) as F64
+    let th: F64 = angle * 3.141592653589793 as F64 / 180.0 as F64
+    let dx: F64 = hub_cos(th)
+    let dy: F64 = hub_sin(th)
+    let span: F64 = imd_abs_f(cw * dx) + imd_abs_f(ch * dy)
+    *(out as *F64) = cx - dx * span / 2.0 as F64
+    *(ptr_add(out, 8) as *F64) = cy - dy * span / 2.0 as F64
+    *(ptr_add(out, 16) as *F64) = cx + dx * span / 2.0 as F64
+    *(ptr_add(out, 24) as *F64) = cy + dy * span / 2.0 as F64
+    return
+
+# 渐变元素：① 形状渲成白蒙版 ② 画渐变 ③ 按蒙版 alpha 贴进图层 ④ 描边单独补
+fn imd_draw_gradient_elem(w: Ptr, ei: I32, limg: HubImage, ctx: HubCtx) -> Void:
+    let cw: I32 = imd_canvas_w(w)
+    let ch: I32 = imd_canvas_h(w)
+    let mask: HubImage = hub_image_create(cw as U32, ch as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when mask.width == 0 as U32:
+        return
+    let ms: HubSlice = slice_create(1 as U8, 256)
+    imd_sput(ms, hub_format("<svg width=\"%d\" height=\"%d\">" as Ptr, cw, ch) as Ptr)
+    imd_elem_geom_svg(w, ei, ms)
+    imd_elem_paint_svg(w, ei, ms, 1)
+    imd_sput(ms, "/></svg>" as Ptr)
+    svg_render(mask, ctx, ms.data, slice_len(ms))
+    slice_free(ms)
+    let grad: HubImage = hub_image_create(cw as U32, ch as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when grad.width == 0 as U32:
+        hub_image_free(mask)
+        return
+    let gk: I32 = imd_elem_grad_kind(w, ei)
+    let ca: U32 = imd_elem_get_u32(w, ei, IMGE_FILL)
+    let cb: U32 = imd_elem_get_u32(w, ei, IMGE_GRAD_COLOR)
+    let angle: F64 = imd_elem_get_f64(w, ei, IMGE_GRAD_ANGLE)
+    let gcx: F64 = imd_elem_get_f64(w, ei, IMGE_GRAD_CX)
+    let gcy: F64 = imd_elem_get_f64(w, ei, IMGE_GRAD_CY)
+    let gr: F64 = imd_elem_get_f64(w, ei, IMGE_GRAD_R)
+    imd_fill_gradient(grad, gk, ca, cb, angle, gcx, gcy, gr)
+    let op: F64 = imd_elem_get_f64(w, ei, IMGE_OPACITY)
+    let opi: I32 = (imd_clamp_f(op, 0.0, 1.0) * 255.0 as F64 + 0.5 as F64) as I32
+    let y: I32 = 0
+    loop:
+        when y >= ch:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= cw:
+                break
+            let mc: HubColor = hub_image_pixel_color(mask, x as U32, y as U32)
+            when mc.a != 0 as U8:
+                let gc: HubColor = hub_image_pixel_color(grad, x as U32, y as U32)
+                let aa: I32 = (mc.a as I32) * opi / 255
+                when aa != 0:
+                    gc.a = aa as U8
+                    hub_image_set_pixel_color(limg, x as U32, y as U32,
+                        hub_color_blend(gc, hub_image_pixel_color(limg, x as U32, y as U32)))
+            x = x + 1
+        y = y + 1
+    hub_image_free(grad)
+    hub_image_free(mask)
+    # 描边：渐变只作用于填充，边框仍用元素自己的描边色
+    when imd_elem_has_flag(w, ei, IMGD_F_STROKE):
+        let ss: HubSlice = slice_create(1 as U8, 256)
+        imd_sput(ss, hub_format("<svg width=\"%d\" height=\"%d\">" as Ptr, cw, ch) as Ptr)
+        imd_elem_geom_svg(w, ei, ss)
+        imd_elem_paint_svg(w, ei, ss, 2)
+        imd_sput(ss, "/></svg>" as Ptr)
+        svg_render(limg, ctx, ss.data, slice_len(ss))
+        slice_free(ss)
+    return
+
+fn imd_render_layer(w: Ptr, li: I32, canvas: HubImage) -> I32:
+    when !imd_layer_alive(w, li) || !imd_layer_visible(w, li):
+        return 0
+    let op: F64 = imd_layer_opacity(w, li)
+    when op <= 0.0:
+        return 0
+    let cw: I32 = imd_canvas_w(w)
+    let ch: I32 = imd_canvas_h(w)
+    let limg: HubImage = hub_image_create(cw as U32, ch as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when limg.width == 0 as U32:
+        return 0 - 1
+    let gk: I32 = imd_layer_grad_kind(w, li)
+    when gk != IMGD_GRAD_NONE:
+        imd_fill_gradient(limg, gk, imd_layer_grad_a(w, li), imd_layer_grad_b(w, li),
+            imd_layer_grad_angle(w, li), imd_layer_grad_cx(w, li), imd_layer_grad_cy(w, li), imd_layer_grad_r(w, li))
+    when imd_layer_image_count(w, li) > 0 || imd_layer_grad_count(w, li) > 0:
+        # 层里混有位图：按元素顺序分段渲染，位图在它自己的 z 位上贴进来
+        let ctx2: HubCtx = hub_ctx_create()
+        let seg: HubSlice = slice_create(1 as U8, 512)
+        let es2: HubSlice = imd_elems(w)
+        let i2: I32 = 0
+        loop:
+            when i2 >= slice_len(es2):
+                break
+            let ep2: Ptr = slice_get(es2, i2)
+            when ptr_read_i32(ptr_add(ep2, IMGE_ALIVE)) != 0 && ptr_read_i32(ptr_add(ep2, IMGE_LAYER)) == li:
+                when ptr_read_i32(ep2) == IMGD_IMAGE:
+                    imd_flush_segment(w, seg, limg, ctx2)
+                    imd_blit_image_elem(w, i2, limg)
+                else when ptr_read_i32(ep2) == IMGD_TEXT:
+                    imd_flush_segment(w, seg, limg, ctx2)
+                    imd_text_draw(w, i2, limg)
+                else when imd_elem_grad_kind(w, i2) != 0:
+                    imd_flush_segment(w, seg, limg, ctx2)
+                    imd_draw_gradient_elem(w, i2, limg, ctx2)
+                else:
+                    imd_elem_svg(w, i2, seg)
+            i2 = i2 + 1
+        imd_flush_segment(w, seg, limg, ctx2)
+        slice_free(seg)
+        hub_ctx_free(ctx2)
+    else when imd_elem_count_in_layer(w, li) > 0:
+        let ctx: HubCtx = hub_ctx_create()
+        let svg: HubSlice = imd_layer_svg(w, li)
+        let rc: I32 = svg_render(limg, ctx, svg.data, slice_len(svg))
+        slice_free(svg)
+        hub_ctx_free(ctx)
+        when rc == 0 - 1:
+            hub_image_free(limg)
+            return 0 - 1
+    # 图层特效：先模糊、再亮度，最后按混合模式合成
+    let bl: F64 = imd_layer_blur(w, li)
+    when bl > 0.5:
+        imd_blur(limg, bl as I32)
+    let br: I32 = imd_layer_brightness(w, li)
+    when br != 0:
+        hub_image_brightness(limg, br)
+    imd_composite(canvas, limg, op, imd_layer_blend(w, li))
+    hub_image_free(limg)
+    return 0
+
+fn imd_render(w: Ptr, canvas: HubImage) -> I32:
+    when canvas.width as I32 != imd_canvas_w(w) || canvas.height as I32 != imd_canvas_h(w):
+        return 0 - 1
+    hub_image_fill_color(canvas, imd_color_f(imd_bg(w)))
+    let n: I32 = imd_layer_alive_count(w)
+    let k: I32 = 0
+    loop:
+        when k >= n:
+            break
+        let li: I32 = imd_layer_at_order(w, k)
+        when li >= 0:
+            let rc: I32 = imd_render_layer(w, li, canvas)
+            when rc != 0:
+                return rc
+        k = k + 1
+    return 0
+
+# ----------------------------------------------------------------
+# 十一、墨迹读数：包围盒与像素计数（渲染结果的真实反馈）
+# ----------------------------------------------------------------
+fn imd_ink_bbox(img: HubImage, out: Ptr) -> I32:
+    let x0: I32 = 0 - 1
+    let y0: I32 = 0 - 1
+    let x1: I32 = 0
+    let y1: I32 = 0
+    let n: I32 = 0
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x as U32, y as U32)
+            when c.a != 0 as U8:
+                when x0 < 0 || x < x0:
+                    x0 = x
+                when y0 < 0 || y < y0:
+                    y0 = y
+                when x > x1:
+                    x1 = x
+                when y > y1:
+                    y1 = y
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    when n == 0:
+        return 0
+    ptr_write_i32(out, x0)
+    ptr_write_i32(ptr_add(out, 4), y0)
+    ptr_write_i32(ptr_add(out, 8), x1)
+    ptr_write_i32(ptr_add(out, 12), y1)
+    ptr_write_i32(ptr_add(out, 16), n)
+    return 1
+
+fn imd_ink_count(img: HubImage) -> I32:
+    let n: I32 = 0
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let c: HubColor = hub_image_pixel_color(img, x as U32, y as U32)
+            when c.a != 0 as U8:
+                n = n + 1
+            x = x + 1
+        y = y + 1
+    return n
+
+# ----------------------------------------------------------------
+# 十二、历史：整份快照（图层表 + 元素表 + 符号表 + 画布），撤销/重做各一栈。
+# 快照只存表内容，不存字节池：池只追加，旧偏移在旧快照里永远有效。
+# ----------------------------------------------------------------
+fn imd_snap_new(w: Ptr) -> Ptr:
+    let nl: I32 = slice_len(imd_layers(w))
+    let ne: I32 = slice_len(imd_elems(w))
+    let ns: I32 = slice_len(imd_syms(w))
+    let size: I32 = IMGD_SNAP_HEAD + nl * IMGD_LAYER_SIZE + ne * IMGD_ELEM_SIZE + ns * IMGD_SYM_ENTRY
+    let p: Ptr = ptr_calloc(size as U64, 1)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    ptr_write_u32(p, IMGD_SNAP_TAG as U32)
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_VER), 1)
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_DOCVER), imd_version(w))
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_CW), imd_canvas_w(w))
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_CH), imd_canvas_h(w))
+    ptr_write_u32(ptr_add(p, IMGD_SNAP_BG), imd_bg(w))
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_NL), nl)
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_NE), ne)
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_NS), ns)
+    ptr_write_i32(ptr_add(p, IMGD_SNAP_DLEN), imd_data_len(w))
+    let off: I32 = IMGD_SNAP_HEAD
+    let ls: HubSlice = imd_layers(w)
+    ptr_memcpy(ptr_add(p, off), ls.data, (nl * IMGD_LAYER_SIZE) as U64)
+    off = off + nl * IMGD_LAYER_SIZE
+    let es: HubSlice = imd_elems(w)
+    ptr_memcpy(ptr_add(p, off), es.data, (ne * IMGD_ELEM_SIZE) as U64)
+    off = off + ne * IMGD_ELEM_SIZE
+    let ss: HubSlice = imd_syms(w)
+    ptr_memcpy(ptr_add(p, off), ss.data, (ns * IMGD_SYM_ENTRY) as U64)
+    return p
+
+fn imd_snap_free(p: Ptr) -> Void:
+    when p != 0 as Ptr:
+        ptr_free(p)
+    return
+
+fn imd_restore(w: Ptr, p: Ptr) -> I32:
+    when p == 0 as Ptr:
+        return 0 - 1
+    when ptr_read_u32(p) != IMGD_SNAP_TAG as U32:
+        return 0 - 1
+    let nl: I32 = ptr_read_i32(ptr_add(p, IMGD_SNAP_NL))
+    let ne: I32 = ptr_read_i32(ptr_add(p, IMGD_SNAP_NE))
+    let ns: I32 = ptr_read_i32(ptr_add(p, IMGD_SNAP_NS))
+    when nl < 0 || ne < 0 || ns < 0 || nl > IMGD_MAX_LAYERS || ne > IMGD_MAX_ELEMS || ns > IMGD_MAX_SYM:
+        return 0 - 1
+    let ls: HubSlice = imd_layers(w)
+    let es: HubSlice = imd_elems(w)
+    let ss: HubSlice = imd_syms(w)
+    when slice_capacity(ls) < nl || slice_capacity(es) < ne || slice_capacity(ss) < ns:
+        return 0 - 1
+    let off: I32 = IMGD_SNAP_HEAD
+    ptr_memcpy(ls.data, ptr_add(p, off), (nl * IMGD_LAYER_SIZE) as U64)
+    off = off + nl * IMGD_LAYER_SIZE
+    ptr_memcpy(es.data, ptr_add(p, off), (ne * IMGD_ELEM_SIZE) as U64)
+    off = off + ne * IMGD_ELEM_SIZE
+    ptr_memcpy(ss.data, ptr_add(p, off), (ns * IMGD_SYM_ENTRY) as U64)
+    *(ptr_add(w, IMGD_LAYERS + 40) as *U32) = nl as U32
+    *(ptr_add(w, IMGD_ELEMS + 40) as *U32) = ne as U32
+    *(ptr_add(w, IMGD_SYM + 40) as *U32) = ns as U32
+    (w as HubImageDoc).canvas_w = ptr_read_i32(ptr_add(p, IMGD_SNAP_CW))
+    (w as HubImageDoc).canvas_h = ptr_read_i32(ptr_add(p, IMGD_SNAP_CH))
+    (w as HubImageDoc).bg = ptr_read_u32(ptr_add(p, IMGD_SNAP_BG))
+    (w as HubImageDoc).version = ptr_read_i32(ptr_add(p, IMGD_SNAP_DOCVER))
+    return 0
+
+fn imd_stack(w: Ptr, which: I32) -> HubSlice:
+    when which == 0:
+        return *(ptr_add(w, IMGD_HIST) as *HubSlice)
+    return *(ptr_add(w, IMGD_REDO) as *HubSlice)
+
+fn imd_stack_put(w: Ptr, which: I32, s: HubSlice) -> Void:
+    when which == 0:
+        *(ptr_add(w, IMGD_HIST) as *HubSlice) = s
+    else:
+        *(ptr_add(w, IMGD_REDO) as *HubSlice) = s
+    return
+
+fn imd_stack_clear(w: Ptr, which: I32) -> Void:
+    let hs: HubSlice = imd_stack(w, which)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(hs):
+            break
+        imd_snap_free(*(slice_get(hs, i) as *Ptr))
+        i = i + 1
+    slice_clear(hs)
+    imd_stack_put(w, which, hs)
+    return
+
+fn imd_stack_push(w: Ptr, which: I32, snap: Ptr) -> Void:
+    let hs: HubSlice = imd_stack(w, which)
+    when slice_len(hs) >= IMGD_HISTORY_MAX:
+        imd_snap_free(*(slice_get(hs, 0) as *Ptr))
+        slice_remove(hs, 0)
+    let holder: Ptr = ptr_calloc(1, 8)
+    ptr_write_ptr(holder, snap)
+    slice_push(hs, holder)
+    ptr_free(holder)
+    imd_stack_put(w, which, hs)
+    return
+
+fn imd_stack_pop(w: Ptr, which: I32) -> Ptr:
+    let hs: HubSlice = imd_stack(w, which)
+    when slice_len(hs) <= 0:
+        return 0 as Ptr
+    let tmp: Ptr = ptr_calloc(1, 8)
+    slice_pop(hs, tmp)
+    let snap: Ptr = ptr_read_ptr(tmp)
+    ptr_free(tmp)
+    imd_stack_put(w, which, hs)
+    return snap
+
+fn imd_history_depth(w: Ptr) -> I32:
+    return slice_len(imd_stack(w, 0))
+
+fn imd_redo_depth(w: Ptr) -> I32:
+    return slice_len(imd_stack(w, 1))
+
+# 打还原点：当前状态入撤销栈，重做栈作废
+fn imd_checkpoint(w: Ptr) -> I32:
+    let snap: Ptr = imd_snap_new(w)
+    when snap == 0 as Ptr:
+        return 0 - 1
+    imd_stack_clear(w, 1)
+    imd_stack_push(w, 0, snap)
+    return 0
+
+# 撤销：弹出最近还原点恢复，当前状态进重做栈
+fn imd_undo(w: Ptr) -> I32:
+    let snap: Ptr = imd_stack_pop(w, 0)
+    when snap == 0 as Ptr:
+        return 0
+    let cur: Ptr = imd_snap_new(w)
+    let rc: I32 = imd_restore(w, snap)
+    imd_snap_free(snap)
+    when cur != 0 as Ptr:
+        imd_stack_push(w, 1, cur)
+    return 1
+
+fn imd_redo(w: Ptr) -> I32:
+    let snap: Ptr = imd_stack_pop(w, 1)
+    when snap == 0 as Ptr:
+        return 0
+    let cur: Ptr = imd_snap_new(w)
+    let rc: I32 = imd_restore(w, snap)
+    imd_snap_free(snap)
+    when cur != 0 as Ptr:
+        imd_stack_push(w, 0, cur)
+    return 1
+
+# 回滚：恢复到最近还原点但不弹出它（当前状态仍进重做栈）
+fn imd_rollback(w: Ptr) -> I32:
+    let hs: HubSlice = imd_stack(w, 0)
+    when slice_len(hs) <= 0:
+        return 0
+    let snap: Ptr = *(slice_get(hs, slice_len(hs) - 1) as *Ptr)
+    let cur: Ptr = imd_snap_new(w)
+    let rc: I32 = imd_restore(w, snap)
+    when cur != 0 as Ptr:
+        imd_stack_push(w, 1, cur)
+    return 1
+
+fn imd_clear_history(w: Ptr) -> Void:
+    imd_stack_clear(w, 0)
+    imd_stack_clear(w, 1)
+    return
+
+# 整份文档归零（保留对象本身）：空场景、默认画布、历史清空
+fn imd_reset(w: Ptr) -> Void:
+    imd_clear_history(w)
+    let ls: HubSlice = imd_layers(w)
+    slice_clear(ls)
+    imd_set_layers(w, ls)
+    let es: HubSlice = imd_elems(w)
+    slice_clear(es)
+    imd_set_elems(w, es)
+    let ss: HubSlice = imd_syms(w)
+    slice_clear(ss)
+    imd_set_syms(w, ss)
+    let ds: HubSlice = imd_data(w)
+    slice_clear(ds)
+    imd_set_data(w, ds)
+    (w as HubImageDoc).canvas_w = 512
+    (w as HubImageDoc).canvas_h = 512
+    (w as HubImageDoc).bg = imd_color_pack(255 as U8, 255 as U8, 255 as U8, 255 as U8)
+    (w as HubImageDoc).version = 1
+    return
+
+# ----------------------------------------------------------------
+# 十三、保存/加载：自描述二进制 blob（画布 + 三张表 + 字节池）。
+# 历史不进 blob：加载之后从干净的历史开始（与 sdfmcp 的 load 语义一致）。
+# ----------------------------------------------------------------
+fn imd_save_size(w: Ptr) -> I32:
+    return IMGD_BLOB_HEAD + slice_len(imd_layers(w)) * IMGD_LAYER_SIZE + slice_len(imd_elems(w)) * IMGD_ELEM_SIZE + slice_len(imd_syms(w)) * IMGD_SYM_ENTRY + imd_data_len(w)
+
+fn imd_save_file(w: Ptr, path: Ptr) -> I32:
+    when w == 0 as Ptr || path == 0 as Ptr:
+        return 0 - 1
+    let total: I32 = imd_save_size(w)
+    let b: Ptr = ptr_calloc(total as U64, 1)
+    when b == 0 as Ptr:
+        return 0 - 1
+    ptr_write_u32(b, IMGD_BLOB_MAGIC as U32)
+    ptr_write_u32(ptr_add(b, 4), IMGD_BLOB_VERSION as U32)
+    ptr_write_i32(ptr_add(b, 8), imd_canvas_w(w))
+    ptr_write_i32(ptr_add(b, 12), imd_canvas_h(w))
+    ptr_write_u32(ptr_add(b, 16), imd_bg(w))
+    ptr_write_i32(ptr_add(b, 20), imd_version(w))
+    let nl: I32 = slice_len(imd_layers(w))
+    let ne: I32 = slice_len(imd_elems(w))
+    let ns: I32 = slice_len(imd_syms(w))
+    let dl: I32 = imd_data_len(w)
+    ptr_write_i32(ptr_add(b, 24), nl)
+    ptr_write_i32(ptr_add(b, 28), ne)
+    ptr_write_i32(ptr_add(b, 32), ns)
+    ptr_write_i32(ptr_add(b, 36), dl)
+    let off: I32 = IMGD_BLOB_HEAD
+    let ls: HubSlice = imd_layers(w)
+    ptr_memcpy(ptr_add(b, off), ls.data, (nl * IMGD_LAYER_SIZE) as U64)
+    off = off + nl * IMGD_LAYER_SIZE
+    let es: HubSlice = imd_elems(w)
+    ptr_memcpy(ptr_add(b, off), es.data, (ne * IMGD_ELEM_SIZE) as U64)
+    off = off + ne * IMGD_ELEM_SIZE
+    let ss: HubSlice = imd_syms(w)
+    ptr_memcpy(ptr_add(b, off), ss.data, (ns * IMGD_SYM_ENTRY) as U64)
+    off = off + ns * IMGD_SYM_ENTRY
+    let ds: HubSlice = imd_data(w)
+    ptr_memcpy(ptr_add(b, off), ds.data, dl as U64)
+    let f: Ptr = hub_file_open(path, 1 as U8)
+    when f == 0 as Ptr:
+        ptr_free(b)
+        return 0 - 1
+    let wr: I32 = hub_file_write_ex(f, b, total)
+    hub_file_close(f)
+    ptr_free(b)
+    when wr != total:
+        return 0 - 1
+    return 0
+
+fn imd_load_file(w: Ptr, path: Ptr) -> I32:
+    when w == 0 as Ptr || path == 0 as Ptr:
+        return 0 - 1
+    let np: Ptr = ptr_calloc(1, 4)
+    let buf: Ptr = hub_file_read_all(path, 33554432, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when buf == 0 as Ptr || n < IMGD_BLOB_HEAD:
+        ptr_free(buf)
+        return 0 - 1
+    when ptr_read_u32(buf) != IMGD_BLOB_MAGIC as U32 || ptr_read_u32(ptr_add(buf, 4)) != IMGD_BLOB_VERSION as U32:
+        ptr_free(buf)
+        return 0 - 1
+    let cw: I32 = ptr_read_i32(ptr_add(buf, 8))
+    let ch: I32 = ptr_read_i32(ptr_add(buf, 12))
+    let bg: U32 = ptr_read_u32(ptr_add(buf, 16))
+    let ver: I32 = ptr_read_i32(ptr_add(buf, 20))
+    let nl: I32 = ptr_read_i32(ptr_add(buf, 24))
+    let ne: I32 = ptr_read_i32(ptr_add(buf, 28))
+    let ns: I32 = ptr_read_i32(ptr_add(buf, 32))
+    let dl: I32 = ptr_read_i32(ptr_add(buf, 36))
+    when cw < IMGD_MIN_DIM || ch < IMGD_MIN_DIM || cw > IMGD_MAX_DIM || ch > IMGD_MAX_DIM:
+        ptr_free(buf)
+        return 0 - 1
+    when nl < 0 || ne < 0 || ns < 0 || dl < 0 || nl > IMGD_MAX_LAYERS || ne > IMGD_MAX_ELEMS || ns > IMGD_LIMIT_SYM:
+        ptr_free(buf)
+        return 0 - 1
+    let need: I32 = IMGD_BLOB_HEAD + nl * IMGD_LAYER_SIZE + ne * IMGD_ELEM_SIZE + ns * IMGD_SYM_ENTRY + dl
+    when need > n:
+        ptr_free(buf)
+        return 0 - 1
+    imd_clear_history(w)
+    let ls: HubSlice = imd_layers(w)
+    slice_clear(ls)
+    let es: HubSlice = imd_elems(w)
+    slice_clear(es)
+    let ss: HubSlice = imd_syms(w)
+    slice_clear(ss)
+    let ds: HubSlice = imd_data(w)
+    slice_clear(ds)
+    let off: I32 = IMGD_BLOB_HEAD
+    let i: I32 = 0
+    loop:
+        when i >= nl:
+            break
+        slice_push(ls, ptr_add(buf, off + i * IMGD_LAYER_SIZE))
+        i = i + 1
+    off = off + nl * IMGD_LAYER_SIZE
+    i = 0
+    loop:
+        when i >= ne:
+            break
+        slice_push(es, ptr_add(buf, off + i * IMGD_ELEM_SIZE))
+        i = i + 1
+    off = off + ne * IMGD_ELEM_SIZE
+    i = 0
+    loop:
+        when i >= ns:
+            break
+        slice_push(ss, ptr_add(buf, off + i * IMGD_SYM_ENTRY))
+        i = i + 1
+    off = off + ns * IMGD_SYM_ENTRY
+    i = 0
+    loop:
+        when i >= dl:
+            break
+        slice_wbyte(ds, ptr_read_u8(ptr_add(buf, off + i)) as I32)
+        i = i + 1
+    imd_set_layers(w, ls)
+    imd_set_elems(w, es)
+    imd_set_syms(w, ss)
+    imd_set_data(w, ds)
+    (w as HubImageDoc).canvas_w = cw
+    (w as HubImageDoc).canvas_h = ch
+    (w as HubImageDoc).bg = bg
+    (w as HubImageDoc).version = ver
+    ptr_free(buf)
+    return 0
+
+# ----------------------------------------------------------------
+# 十四、SVG 导入：把任意 SVG 文本解析成图层 + 元素
+# 走既有 svg 编解码的 IR（元素 = MAP{#name + 属性(带 ATTR 标签) + 子元素}），
+# 逐元素继承样式（fill/stroke/width/opacity…）、组合仿射（g 变换逐层相乘），
+# 顶层 <g> 各成一层。不认识的元素（text/image/use/渐变…）跳过并计数。
+# ----------------------------------------------------------------
+
+# 单值出参用 view 包一层：view 形参按引用传递，写进去调用方就能看见（无需 malloc）
+view ImdNum:
+    v: F64 @ 0
+
+view ImdPos:
+    i: I32 @ 0
+
+view ImdAffine:
+    a: F64 @ 0
+    b: F64 @ 8
+    c: F64 @ 16
+    d: F64 @ 24
+    e: F64 @ 32
+    f: F64 @ 40
+
+# 导入期的样式环境（继承后的计算值）
+view ImdStyleEnv:
+    fill: U32 @ 0
+    has_fill: I32 @ 4
+    stroke: U32 @ 8
+    has_stroke: I32 @ 12
+    width: F64 @ 16
+    fill_op: F64 @ 24
+    stroke_op: F64 @ 32
+    opacity: F64 @ 40
+    visible: I32 @ 48
+
+const IMGD_ENV_SIZE = 56
+
+# 读一个数（跳过空白/逗号）。成功推进 pos 并写 out，失败 -1。
+fn imd_next_num(s: Ptr, n: I32, pos: ImdPos, out: ImdNum) -> I32:
+    let i: I32 = pos.i
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 32 as U8 || c == 44 as U8 || c == 9 as U8 || c == 10 as U8 || c == 13 as U8:
+            i = i + 1
+            continue
+        break
+    when i >= n:
+        return 0 - 1
+    let sign: F64 = 1.0
+    let c0: U8 = ptr_read_u8(ptr_add(s, i))
+    when c0 == 45 as U8:
+        sign = 0.0 - 1.0
+        i = i + 1
+    else when c0 == 43 as U8:
+        i = i + 1
+    let v: F64 = 0.0
+    let got: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c < 48 as U8 || c > 57 as U8:
+            break
+        v = v * 10.0 as F64 + (c - 48 as U8) as F64
+        got = 1
+        i = i + 1
+    when i < n && ptr_read_u8(ptr_add(s, i)) == 46 as U8:
+        i = i + 1
+        let fr: F64 = 0.1 as F64
+        loop:
+            when i >= n:
+                break
+            let c2: U8 = ptr_read_u8(ptr_add(s, i))
+            when c2 < 48 as U8 || c2 > 57 as U8:
+                break
+            v = v + (c2 - 48 as U8) as F64 * fr
+            fr = fr / 10.0 as F64
+            got = 1
+            i = i + 1
+    when got == 0:
+        return 0 - 1
+    when i < n:
+        let ce: U8 = ptr_read_u8(ptr_add(s, i))
+        when ce == 101 as U8 || ce == 69 as U8:
+            let save: I32 = i
+            i = i + 1
+            let esign: F64 = 1.0
+            when i < n && ptr_read_u8(ptr_add(s, i)) == 45 as U8:
+                esign = 0.0 - 1.0
+                i = i + 1
+            else when i < n && ptr_read_u8(ptr_add(s, i)) == 43 as U8:
+                i = i + 1
+            let ev: F64 = 0.0
+            let eg: I32 = 0
+            loop:
+                when i >= n:
+                    break
+                let cd: U8 = ptr_read_u8(ptr_add(s, i))
+                when cd < 48 as U8 || cd > 57 as U8:
+                    break
+                ev = ev * 10.0 as F64 + (cd - 48 as U8) as F64
+                eg = 1
+                i = i + 1
+            when eg == 0:
+                i = save
+            else:
+                v = v * hub_exp(esign * ev * 2.302585092994046 as F64)
+    pos.i = i
+    out.v = sign * v
+    return 0
+
+# 长度：数字 + 可选 '%'（百分比按 ref 换算；px/pt 等后缀只取数字）
+fn imd_len_of(s: Ptr, ref: F64, dflt: F64) -> F64:
+    when s == 0 as Ptr:
+        return dflt
+    let n: I32 = hub_strlen(s)
+    let pos: ImdPos
+    pos.i = 0
+    let out: ImdNum
+    out.v = dflt
+    when imd_next_num(s, n, pos, out) != 0:
+        return dflt
+    let v: F64 = out.v
+    when pos.i < n && ptr_read_u8(ptr_add(s, pos.i)) == 37 as U8:
+        v = v * ref / 100.0 as F64
+    return v
+
+# 元素上的属性值（文本）；不存在或不是属性回 0
+fn imd_attr(a: Ptr, mh: U64, name: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, mh, name)
+    when h == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    when ir_tag(a, h) != SVG_TAG_ATTR:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+fn imd_attr_len(a: Ptr, mh: U64, name: Ptr, ref: F64, dflt: F64) -> F64:
+    return imd_len_of(imd_attr(a, mh, name), ref, dflt)
+
+fn imd_attr_num(a: Ptr, mh: U64, name: Ptr, dflt: F64) -> F64:
+    return imd_len_of(imd_attr(a, mh, name), 1.0 as F64, dflt)
+
+# ----------------------------------------------------------------
+# 仿射：m 表示点映射 (a*x + c*y + e, b*x + d*y + f)
+# ----------------------------------------------------------------
+fn imd_affine_identity(m: ImdAffine) -> Void:
+    m.a = 1.0
+    m.b = 0.0
+    m.c = 0.0
+    m.d = 1.0
+    m.e = 0.0
+    m.f = 0.0
+    return
+
+# m = m · x（x 先作用，m 后作用）
+fn imd_affine_mul(m: ImdAffine, x: ImdAffine) -> Void:
+    let a1: F64 = m.a
+    let b1: F64 = m.b
+    let c1: F64 = m.c
+    let d1: F64 = m.d
+    let e1: F64 = m.e
+    let f1: F64 = m.f
+    let a2: F64 = x.a
+    let b2: F64 = x.b
+    let c2: F64 = x.c
+    let d2: F64 = x.d
+    let e2: F64 = x.e
+    let f2: F64 = x.f
+    m.a = a1 * a2 + c1 * b2
+    m.b = b1 * a2 + d1 * b2
+    m.c = a1 * c2 + c1 * d2
+    m.d = b1 * c2 + d1 * d2
+    m.e = a1 * e2 + c1 * f2 + e1
+    m.f = b1 * e2 + d1 * f2 + f1
+    return
+
+fn imd_affine_copy(dst: ImdAffine, src: ImdAffine) -> Void:
+    dst.a = src.a
+    dst.b = src.b
+    dst.c = src.c
+    dst.d = src.d
+    dst.e = src.e
+    dst.f = src.f
+    return
+
+fn imd_affine_is_identity(m: ImdAffine) -> Bool:
+    when m.a != 1.0 || m.b != 0.0 || m.c != 0.0 || m.d != 1.0 || m.e != 0.0 || m.f != 0.0:
+        return false
+    return true
+
+# 名字与 "(" 之间的比对（name 是 s 里 [st, en) 的一段）
+fn imd_name_is(s: Ptr, st: I32, en: I32, lit: Ptr) -> I32:
+    let ln: I32 = en - st
+    let i: I32 = 0
+    loop:
+        when i >= ln:
+            break
+        when ptr_read_u8(ptr_add(s, st + i)) != ptr_read_u8(ptr_add(lit, i)):
+            return 0
+        i = i + 1
+    when ptr_read_u8(ptr_add(lit, ln)) != 0 as U8:
+        return 0
+    return 1
+
+# 解析 transform="translate(...) rotate(...) …"：逐个变换乘进 m
+fn imd_affine_parse(s: Ptr, n: I32, m: ImdAffine) -> I32:
+    let pos: I32 = 0
+    loop:
+        # 跳过空白/逗号
+        loop:
+            when pos >= n:
+                break
+            let c: U8 = ptr_read_u8(ptr_add(s, pos))
+            when c == 32 as U8 || c == 44 as U8 || c == 9 as U8 || c == 10 as U8 || c == 13 as U8:
+                pos = pos + 1
+                continue
+            break
+        when pos >= n:
+            break
+        let st: I32 = pos
+        loop:
+            when pos >= n:
+                break
+            let c2: U8 = ptr_read_u8(ptr_add(s, pos))
+            when c2 == 40 as U8:
+                break
+            pos = pos + 1
+        when pos >= n:
+            return 0 - 1
+        let name_end: I32 = pos
+        pos = pos + 1
+        # 读参数直到 ')'
+        let nums: Ptr = ptr_calloc(6, 8)
+        let cnt: I32 = 0
+        loop:
+            when pos >= n:
+                break
+            let c3: U8 = ptr_read_u8(ptr_add(s, pos))
+            when c3 == 41 as U8:
+                pos = pos + 1
+                break
+            let pcell: ImdPos
+            pcell.i = pos
+            let ncell: ImdNum
+            ncell.v = 0.0
+            when imd_next_num(s, n, pcell, ncell) != 0:
+                break
+            pos = pcell.i
+            when cnt < 6:
+                *(ptr_add(nums, cnt * 8) as *F64) = ncell.v
+            cnt = cnt + 1
+        let t: ImdAffine
+        imd_affine_identity(t)
+        when imd_name_is(s, st, name_end, "translate" as Ptr) == 1:
+            t.e = *(nums as *F64)
+            when cnt >= 2:
+                t.f = *(ptr_add(nums, 8) as *F64)
+        else when imd_name_is(s, st, name_end, "scale" as Ptr) == 1:
+            t.a = *(nums as *F64)
+            t.d = t.a
+            when cnt >= 2:
+                t.d = *(ptr_add(nums, 8) as *F64)
+        else when imd_name_is(s, st, name_end, "rotate" as Ptr) == 1:
+            let deg: F64 = *(nums as *F64)
+            let rad: F64 = deg * 3.141592653589793 as F64 / 180.0 as F64
+            let cs: F64 = hub_cos(rad)
+            let sn: F64 = hub_sin(rad)
+            t.a = cs
+            t.b = sn
+            t.c = 0.0 - sn
+            t.d = cs
+            when cnt >= 3:
+                let cx: F64 = *(ptr_add(nums, 8) as *F64)
+                let cy: F64 = *(ptr_add(nums, 16) as *F64)
+                t.e = cx - cs * cx + sn * cy
+                t.f = cy - sn * cx - cs * cy
+        else when imd_name_is(s, st, name_end, "matrix" as Ptr) == 1:
+            when cnt >= 6:
+                t.a = *(nums as *F64)
+                t.b = *(ptr_add(nums, 8) as *F64)
+                t.c = *(ptr_add(nums, 16) as *F64)
+                t.d = *(ptr_add(nums, 24) as *F64)
+                t.e = *(ptr_add(nums, 32) as *F64)
+                t.f = *(ptr_add(nums, 40) as *F64)
+        else when imd_name_is(s, st, name_end, "skewX" as Ptr) == 1:
+            let radx: F64 = *(nums as *F64) * 3.141592653589793 as F64 / 180.0 as F64
+            t.c = hub_sin(radx) / hub_cos(radx)
+        else when imd_name_is(s, st, name_end, "skewY" as Ptr) == 1:
+            let rady: F64 = *(nums as *F64) * 3.141592653589793 as F64 / 180.0 as F64
+            t.b = hub_sin(rady) / hub_cos(rady)
+        else:
+            ptr_free(nums)
+            return 0 - 1
+        imd_affine_mul(m, t)
+        ptr_free(nums)
+    return 0
+
+# ----------------------------------------------------------------
+# 样式环境：默认值 / 拷贝 / 单个属性 / 属性表 / style 字符串
+# ----------------------------------------------------------------
+fn imd_env_default(env: ImdStyleEnv) -> Void:
+    env.fill = imd_color_pack(0 as U8, 0 as U8, 0 as U8, 255 as U8)
+    env.has_fill = 1
+    env.stroke = imd_color_pack(0 as U8, 0 as U8, 0 as U8, 0 as U8)
+    env.has_stroke = 0
+    env.width = 1.0
+    env.fill_op = 1.0
+    env.stroke_op = 1.0
+    env.opacity = 1.0
+    env.visible = 1
+    return
+
+fn imd_env_copy(dst: ImdStyleEnv, src: ImdStyleEnv) -> Void:
+    dst.fill = src.fill
+    dst.has_fill = src.has_fill
+    dst.stroke = src.stroke
+    dst.has_stroke = src.has_stroke
+    dst.width = src.width
+    dst.fill_op = src.fill_op
+    dst.stroke_op = src.stroke_op
+    dst.opacity = src.opacity
+    dst.visible = src.visible
+    return
+
+fn imd_clamp01(v: F64) -> F64:
+    when v < 0.0:
+        return 0.0
+    when v > 1.0:
+        return 1.0
+    return v
+
+# 名字 [st,en) 与字面量比对（名字不是 NUL 结尾时用）
+fn imd_span_is(s: Ptr, st: I32, en: I32, lit: Ptr) -> Bool:
+    return imd_name_is(s, st, en, lit) == 1
+
+# 处理一个样式属性：name 是 [nst, nen)，val 是 NUL 结尾字符串
+fn imd_env_prop(env: ImdStyleEnv, nm: Ptr, nst: I32, nen: I32, val: Ptr, vw: F64, vh: F64, diag: F64) -> Void:
+    when val == 0 as Ptr:
+        return
+    let vl: I32 = hub_strlen(val)
+    when vl == 0:
+        return
+    when imd_span_is(nm, nst, nen, "fill" as Ptr):
+        let c: HubColor = hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 255 as U8)
+        when svg_parse_color(val, vl, c) == 0:
+            env.fill = imd_color_pack(c.r, c.g, c.b, c.a)
+            when c.a == 0 as U8:
+                env.has_fill = 0
+            else:
+                env.has_fill = 1
+        return
+    when imd_span_is(nm, nst, nen, "stroke" as Ptr):
+        let c2: HubColor = hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 255 as U8)
+        when svg_parse_color(val, vl, c2) == 0:
+            env.stroke = imd_color_pack(c2.r, c2.g, c2.b, c2.a)
+            when c2.a == 0 as U8:
+                env.has_stroke = 0
+            else:
+                env.has_stroke = 1
+        return
+    when imd_span_is(nm, nst, nen, "stroke-width" as Ptr):
+        env.width = imd_len_of(val, diag, 1.0)
+        return
+    when imd_span_is(nm, nst, nen, "fill-opacity" as Ptr):
+        env.fill_op = imd_clamp01(imd_len_of(val, 1.0 as F64, 1.0))
+        return
+    when imd_span_is(nm, nst, nen, "stroke-opacity" as Ptr):
+        env.stroke_op = imd_clamp01(imd_len_of(val, 1.0 as F64, 1.0))
+        return
+    when imd_span_is(nm, nst, nen, "opacity" as Ptr):
+        env.opacity = env.opacity * imd_clamp01(imd_len_of(val, 1.0 as F64, 1.0))
+        return
+    when imd_span_is(nm, nst, nen, "display" as Ptr):
+        when hub_str_eq(val, "none" as Ptr) == true:
+            env.visible = 0
+        return
+    when imd_span_is(nm, nst, nen, "visibility" as Ptr):
+        when hub_str_eq(val, "hidden" as Ptr) == true || hub_str_eq(val, "collapse" as Ptr) == true:
+            env.visible = 0
+        return
+    return
+
+# 元素自身的表现属性（CSS style 属性最后应用，优先级更高）
+fn imd_env_apply(a: Ptr, mh: U64, env: ImdStyleEnv, vw: F64, vh: F64, diag: F64) -> Void:
+    let names: Ptr = "fill stroke stroke-width fill-opacity stroke-opacity opacity display visibility" as Ptr
+    # 逐个点名，避免解析属性表
+    let h1: Ptr = imd_attr(a, mh, "fill" as Ptr)
+    when h1 != 0 as Ptr:
+        imd_env_prop(env, "fill" as Ptr, 0, 4, h1, vw, vh, diag)
+    let h2: Ptr = imd_attr(a, mh, "stroke" as Ptr)
+    when h2 != 0 as Ptr:
+        imd_env_prop(env, "stroke" as Ptr, 0, 6, h2, vw, vh, diag)
+    let h3: Ptr = imd_attr(a, mh, "stroke-width" as Ptr)
+    when h3 != 0 as Ptr:
+        imd_env_prop(env, "stroke-width" as Ptr, 0, 12, h3, vw, vh, diag)
+    let h4: Ptr = imd_attr(a, mh, "fill-opacity" as Ptr)
+    when h4 != 0 as Ptr:
+        imd_env_prop(env, "fill-opacity" as Ptr, 0, 12, h4, vw, vh, diag)
+    let h5: Ptr = imd_attr(a, mh, "stroke-opacity" as Ptr)
+    when h5 != 0 as Ptr:
+        imd_env_prop(env, "stroke-opacity" as Ptr, 0, 14, h5, vw, vh, diag)
+    let h6: Ptr = imd_attr(a, mh, "opacity" as Ptr)
+    when h6 != 0 as Ptr:
+        imd_env_prop(env, "opacity" as Ptr, 0, 7, h6, vw, vh, diag)
+    let h7: Ptr = imd_attr(a, mh, "display" as Ptr)
+    when h7 != 0 as Ptr:
+        imd_env_prop(env, "display" as Ptr, 0, 7, h7, vw, vh, diag)
+    let h8: Ptr = imd_attr(a, mh, "visibility" as Ptr)
+    when h8 != 0 as Ptr:
+        imd_env_prop(env, "visibility" as Ptr, 0, 10, h8, vw, vh, diag)
+    imd_env_style_attr(a, mh, env, vw, vh, diag)
+    return
+
+# style="fill:#f00; stroke:none; stroke-width:2"
+fn imd_env_style_attr(a: Ptr, mh: U64, env: ImdStyleEnv, vw: F64, vh: F64, diag: F64) -> Void:
+    let s: Ptr = imd_attr(a, mh, "style" as Ptr)
+    when s == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(s)
+    let nb: Ptr = ptr_calloc(1, 64)
+    let vb: Ptr = ptr_calloc(1, 512)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        # 跳空白与分号
+        loop:
+            when i >= n:
+                break
+            let c: U8 = ptr_read_u8(ptr_add(s, i))
+            when c == 59 as U8 || c == 32 as U8 || c == 9 as U8 || c == 10 as U8 || c == 13 as U8:
+                i = i + 1
+                continue
+            break
+        when i >= n:
+            break
+        let nst: I32 = i
+        loop:
+            when i >= n:
+                break
+            let c2: U8 = ptr_read_u8(ptr_add(s, i))
+            when c2 == 58 as U8 || c2 == 59 as U8:
+                break
+            i = i + 1
+        let nen: I32 = i
+        when i < n && ptr_read_u8(ptr_add(s, i)) == 58 as U8:
+            i = i + 1
+            loop:
+                when i >= n:
+                    break
+                let c3: U8 = ptr_read_u8(ptr_add(s, i))
+                when c3 == 32 as U8 || c3 == 9 as U8:
+                    i = i + 1
+                    continue
+                break
+            let vst: I32 = i
+            loop:
+                when i >= n:
+                    break
+                let c4: U8 = ptr_read_u8(ptr_add(s, i))
+                when c4 == 59 as U8:
+                    break
+                i = i + 1
+            let ven: I32 = i
+            # 去尾部空白
+            loop:
+                when ven <= vst:
+                    break
+                let c5: U8 = ptr_read_u8(ptr_add(s, ven - 1))
+                when c5 == 32 as U8 || c5 == 9 as U8:
+                    ven = ven - 1
+                    continue
+                break
+            let k: I32 = 0
+            loop:
+                when k >= nen - nst || k >= 63:
+                    break
+                ptr_write_u8(ptr_add(nb, k), ptr_read_u8(ptr_add(s, nst + k)))
+                k = k + 1
+            ptr_write_u8(ptr_add(nb, k), 0 as U8)
+            k = 0
+            loop:
+                when k >= ven - vst || k >= 511:
+                    break
+                ptr_write_u8(ptr_add(vb, k), ptr_read_u8(ptr_add(s, vst + k)))
+                k = k + 1
+            ptr_write_u8(ptr_add(vb, k), 0 as U8)
+            imd_env_prop(env, nb, 0, hub_strlen(nb), vb, vw, vh, diag)
+        # 跳到下一个分号
+        loop:
+            when i >= n:
+                break
+            when ptr_read_u8(ptr_add(s, i)) == 59 as U8:
+                i = i + 1
+                break
+            i = i + 1
+    ptr_free(nb)
+    ptr_free(vb)
+    return
+
+# ----------------------------------------------------------------
+# 元素生成：几何按种类从属性读，样式来自继承环境，变换落成矩阵
+# ----------------------------------------------------------------
+fn imd_color_with_alpha(c: U32, mul: F64) -> U32:
+    let al: F64 = imd_color_a(c) as F64 * imd_clamp01(mul)
+    let ai: I32 = (al + 0.5 as F64) as I32
+    return imd_color_pack(imd_color_r(c), imd_color_g(c), imd_color_b(c), imd_clamp_i(ai, 0, 255) as U8)
+
+fn imd_import_style(w: Ptr, ei: I32, env: ImdStyleEnv) -> Void:
+    imd_elem_set_fill(w, ei, imd_color_with_alpha(env.fill, env.fill_op))
+    imd_elem_set_flag(w, ei, IMGD_F_FILL, env.has_fill)
+    imd_elem_set_stroke(w, ei, imd_color_with_alpha(env.stroke, env.stroke_op))
+    imd_elem_set_flag(w, ei, IMGD_F_STROKE, env.has_stroke)
+    imd_elem_set_f64(w, ei, IMGE_WIDTH, env.width)
+    imd_elem_set_f64(w, ei, IMGE_OPACITY, env.opacity)
+    return
+
+# points="10,10 20,20 …" → 字节池 + 点数
+fn imd_import_points(w: Ptr, s: Ptr, ei: I32) -> I32:
+    let n: I32 = hub_strlen(s)
+    let pos: ImdPos
+    pos.i = 0
+    let xs: ImdNum
+    xs.v = 0.0
+    let ys: ImdNum
+    ys.v = 0.0
+    let txt: HubSlice = slice_create(1, 64)
+    let cnt: I32 = 0
+    loop:
+        when imd_next_num(s, n, pos, xs) != 0:
+            break
+        when imd_next_num(s, n, pos, ys) != 0:
+            break
+        imd_sput(txt, hub_format("%s %s " as Ptr, imd_fmt_f(xs.v), imd_fmt_f(ys.v)) as Ptr)
+        cnt = cnt + 1
+    let off: I32 = imd_data_put(w, txt.data, slice_len(txt))
+    let dl: I32 = slice_len(txt)
+    slice_free(txt)
+    imd_elem_set_i32(w, ei, IMGE_DATA_OFF, off)
+    imd_elem_set_i32(w, ei, IMGE_DATA_LEN, dl)
+    imd_elem_set_i32(w, ei, IMGE_NPTS, cnt)
+    when cnt < 2:
+        return 0 - 1
+    return 0
+
+fn imd_import_shape(w: Ptr, a: Ptr, mh: U64, kind: I32, layer: I32, env: ImdStyleEnv, tf: ImdAffine, vw: F64, vh: F64, diag: F64) -> I32:
+    let ei: I32 = imd_elem_new(w, kind, layer)
+    when ei < 0:
+        return 0 - 1
+    when kind == IMGD_RECT:
+        imd_elem_set_f64(w, ei, IMGE_G, imd_attr_len(a, mh, "x" as Ptr, vw, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 8, imd_attr_len(a, mh, "y" as Ptr, vh, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 16, imd_attr_len(a, mh, "width" as Ptr, vw, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 24, imd_attr_len(a, mh, "height" as Ptr, vh, 0.0))
+        let rxa: Ptr = imd_attr(a, mh, "rx" as Ptr)
+        let rya: Ptr = imd_attr(a, mh, "ry" as Ptr)
+        let rxv: F64 = imd_len_of(rxa, vw, 0.0)
+        let ryv: F64 = imd_len_of(rya, vh, rxv)
+        when rxa != 0 as Ptr && rya == 0 as Ptr:
+            ryv = rxv
+        when rya != 0 as Ptr && rxa == 0 as Ptr:
+            rxv = ryv
+        imd_elem_set_f64(w, ei, IMGE_RX, rxv)
+        imd_elem_set_f64(w, ei, IMGE_RY, ryv)
+    else when kind == IMGD_CIRCLE:
+        imd_elem_set_f64(w, ei, IMGE_G, imd_attr_len(a, mh, "cx" as Ptr, vw, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 8, imd_attr_len(a, mh, "cy" as Ptr, vh, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 16, imd_attr_len(a, mh, "r" as Ptr, diag, 0.0))
+    else when kind == IMGD_ELLIPSE:
+        imd_elem_set_f64(w, ei, IMGE_G, imd_attr_len(a, mh, "cx" as Ptr, vw, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 8, imd_attr_len(a, mh, "cy" as Ptr, vh, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_RX, imd_attr_len(a, mh, "rx" as Ptr, diag, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_RY, imd_attr_len(a, mh, "ry" as Ptr, diag, 0.0))
+    else when kind == IMGD_LINE:
+        imd_elem_set_f64(w, ei, IMGE_G, imd_attr_len(a, mh, "x1" as Ptr, vw, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 8, imd_attr_len(a, mh, "y1" as Ptr, vh, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 16, imd_attr_len(a, mh, "x2" as Ptr, vw, 0.0))
+        imd_elem_set_f64(w, ei, IMGE_G + 24, imd_attr_len(a, mh, "y2" as Ptr, vh, 0.0))
+    else when kind == IMGD_POLYLINE || kind == IMGD_POLYGON:
+        let pts: Ptr = imd_attr(a, mh, "points" as Ptr)
+        when pts == 0 as Ptr || imd_import_points(w, pts, ei) != 0:
+            return 0 - 1
+    else when kind == IMGD_PATH:
+        let d: Ptr = imd_attr(a, mh, "d" as Ptr)
+        when d == 0 as Ptr || hub_strlen(d) == 0:
+            return 0 - 1
+        let off: I32 = imd_data_put(w, d, hub_strlen(d))
+        imd_elem_set_i32(w, ei, IMGE_DATA_OFF, off)
+        imd_elem_set_i32(w, ei, IMGE_DATA_LEN, hub_strlen(d))
+    else:
+        return 0 - 1
+    imd_elem_set_matrix(w, ei, tf.a, tf.b, tf.c, tf.d, tf.e, tf.f)
+    imd_import_style(w, ei, env)
+    let ida: Ptr = imd_attr(a, mh, "id" as Ptr)
+    when ida != 0 as Ptr && hub_strlen(ida) > 0:
+        imd_sym_put(w, ida, IMGD_K_ELEM, ei)
+    return 0
+
+# 不直接渲染的容器/资源类元素：整棵跳过
+fn imd_name_skip(name: Ptr) -> Bool:
+    when hub_str_eq(name, "defs" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "style" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "title" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "desc" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "metadata" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "script" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "clipPath" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "mask" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "pattern" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "marker" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "symbol" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "linearGradient" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "radialGradient" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "filter" as Ptr) == true:
+        return true
+    return false
+
+fn imd_shape_kind(name: Ptr) -> I32:
+    when hub_str_eq(name, "rect" as Ptr) == true:
+        return IMGD_RECT
+    when hub_str_eq(name, "circle" as Ptr) == true:
+        return IMGD_CIRCLE
+    when hub_str_eq(name, "ellipse" as Ptr) == true:
+        return IMGD_ELLIPSE
+    when hub_str_eq(name, "line" as Ptr) == true:
+        return IMGD_LINE
+    when hub_str_eq(name, "polyline" as Ptr) == true:
+        return IMGD_POLYLINE
+    when hub_str_eq(name, "polygon" as Ptr) == true:
+        return IMGD_POLYGON
+    when hub_str_eq(name, "path" as Ptr) == true:
+        return IMGD_PATH
+    return 0
+
+fn imd_elem_name(a: Ptr, mh: U64) -> Ptr:
+    let h: U64 = ir_map_find(a, mh, "#name" as Ptr)
+    when h == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+# 一个元素节点：容器递归、图元生成、其余跳过并计数
+fn imd_import_node(w: Ptr, a: Ptr, mh: U64, layer: I32, penv: ImdStyleEnv, ptf: ImdAffine, vw: F64, vh: F64, diag: F64, cnt: Ptr) -> I32:
+    let name: Ptr = imd_elem_name(a, mh)
+    when name == 0 as Ptr:
+        return 0
+    when imd_name_skip(name):
+        return 0
+    let env: ImdStyleEnv
+    imd_env_copy(env, penv)
+    imd_env_apply(a, mh, env, vw, vh, diag)
+    let tf: ImdAffine
+    imd_affine_copy(tf, ptf)
+    let tfs: Ptr = imd_attr(a, mh, "transform" as Ptr)
+    when tfs != 0 as Ptr:
+        imd_affine_parse(tfs, hub_strlen(tfs), tf)
+    when hub_str_eq(name, "g" as Ptr) == true || hub_str_eq(name, "svg" as Ptr) == true:
+        return imd_import_children(w, a, mh, layer, env, tf, vw, vh, diag, cnt)
+    let kind: I32 = imd_shape_kind(name)
+    when kind == 0:
+        ptr_write_i32(ptr_add(cnt, 4), ptr_read_i32(ptr_add(cnt, 4)) + 1)
+        return 0
+    when env.visible == 0:
+        ptr_write_i32(ptr_add(cnt, 4), ptr_read_i32(ptr_add(cnt, 4)) + 1)
+        return 0
+    when imd_import_shape(w, a, mh, kind, layer, env, tf, vw, vh, diag) != 0:
+        return 0 - 1
+    ptr_write_i32(cnt, ptr_read_i32(cnt) + 1)
+    return 0
+
+# 去重集合：同名的兄弟在 IR 里会被并成 SEQ，而合并过程可能让同一个元素
+# 出现在多个 pair 的值里（旧 pair 不删）。按句柄去重，保证每个元素只导入一次。
+fn imd_seen_add(seen: HubSlice, h: U64) -> I32:
+    let n: I32 = slice_len(seen)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when *(slice_get(seen, i) as *U64) == h:
+            return 0
+        i = i + 1
+    let cell: Ptr = ptr_calloc(1, 8)
+    ptr_write_u64(cell, h)
+    slice_push(seen, cell)
+    ptr_free(cell)
+    return 1
+
+fn imd_import_children(w: Ptr, a: Ptr, mh: U64, layer: I32, env: ImdStyleEnv, tf: ImdAffine, vw: F64, vh: F64, diag: F64, cnt: Ptr) -> I32:
+    let nc: I32 = ir_child_count(a, mh) as I32
+    let seen: HubSlice = slice_create(8 as U8, 8)
+    let i: I32 = 0
+    loop:
+        when i >= nc:
+            break
+        let pair: U64 = ir_child_at(a, mh, i)
+        i = i + 1
+        when ir_kind(a, pair) != IR_KIND_PAIR:
+            continue
+        let key: U64 = ir_child_at(a, pair, 0)
+        let val: U64 = ir_child_at(a, pair, 1)
+        when ir_kind(a, key) == IR_KIND_TEXT && hub_str_eq(ir_text_of(a, key), "#name" as Ptr) == true:
+            continue
+        when ir_tag(a, val) == SVG_TAG_ATTR:
+            continue
+        when ir_kind(a, val) == IR_KIND_MAP:
+            when imd_seen_add(seen, val) != 0:
+                when imd_import_node(w, a, val, layer, env, tf, vw, vh, diag, cnt) != 0:
+                    slice_free(seen)
+                    return 0 - 1
+        else when ir_kind(a, val) == IR_KIND_SEQ:
+            let sn: I32 = ir_child_count(a, val) as I32
+            let j: I32 = 0
+            loop:
+                when j >= sn:
+                    break
+                let c: U64 = ir_child_at(a, val, j)
+                when imd_seen_add(seen, c) != 0:
+                    when imd_import_node(w, a, c, layer, env, tf, vw, vh, diag, cnt) != 0:
+                        slice_free(seen)
+                        return 0 - 1
+                j = j + 1
+    slice_free(seen)
+    return 0
+
+# 导入入口：target >= 0 全部进该层；否则顶层 <g> 各成一层，散元素进一个默认层。
+# resize != 0 时采纳 SVG 的 width/height（或 viewBox）作画布。
+# out：4 个 I32 = [新建图层数, 元素数, 跳过数, 视图框高度占位]
+fn imd_import_svg(w: Ptr, data: Ptr, n: I32, target: I32, name: Ptr, resize: I32, out: Ptr) -> I32:
+    when data == 0 as Ptr || n <= 0:
+        return 0 - 1
+    let model: Ptr = svg_decode(data, n)
+    when model == 0 as Ptr:
+        return 0 - 1
+    let a: Ptr = ir_model_arena(model)
+    let root: U64 = ir_model_root(model)
+    # 视口：width/height/viewBox
+    let vw: F64 = imd_canvas_w(w) as F64
+    let vh: F64 = imd_canvas_h(w) as F64
+    let vbx: F64 = 0.0
+    let vby: F64 = 0.0
+    let vbw: F64 = 0.0
+    let vbh: F64 = 0.0
+    let vbs: Ptr = imd_attr(a, root, "viewBox" as Ptr)
+    when vbs != 0 as Ptr:
+        let vn: I32 = hub_strlen(vbs)
+        let vp: ImdPos
+        vp.i = 0
+        let c1: ImdNum
+        let c2: ImdNum
+        let c3: ImdNum
+        let c4: ImdNum
+        when imd_next_num(vbs, vn, vp, c1) == 0 && imd_next_num(vbs, vn, vp, c2) == 0 && imd_next_num(vbs, vn, vp, c3) == 0 && imd_next_num(vbs, vn, vp, c4) == 0:
+            vbx = c1.v
+            vby = c2.v
+            vbw = c3.v
+            vbh = c4.v
+    when resize != 0:
+        let wa: Ptr = imd_attr(a, root, "width" as Ptr)
+        let ha: Ptr = imd_attr(a, root, "height" as Ptr)
+        let nw: F64 = imd_len_of(wa, 0.0 as F64, 0.0)
+        let nh: F64 = imd_len_of(ha, 0.0 as F64, 0.0)
+        let tw: I32 = nw as I32
+        let th: I32 = nh as I32
+        when tw <= 0 && vbw > 0.0:
+            tw = vbw as I32
+        when th <= 0 && vbh > 0.0:
+            th = vbh as I32
+        when tw >= 16 && th >= 16:
+            imd_set_canvas(w, imd_clamp_i(tw, 16, IMGD_MAX_DIM), imd_clamp_i(th, 16, IMGD_MAX_DIM))
+        vw = imd_canvas_w(w) as F64
+        vh = imd_canvas_h(w) as F64
+    # 根变换：viewBox → 画布
+    let tf: ImdAffine
+    imd_affine_identity(tf)
+    when vbw > 0.0 && vbh > 0.0:
+        let sx: F64 = vw / vbw
+        let sy: F64 = vh / vbh
+        tf.a = sx
+        tf.d = sy
+        tf.e = 0.0 - vbx * sx
+        tf.f = 0.0 - vby * sy
+    let rtf: Ptr = imd_attr(a, root, "transform" as Ptr)
+    when rtf != 0 as Ptr:
+        imd_affine_parse(rtf, hub_strlen(rtf), tf)
+    let diag: F64 = hub_sqrt(vw * vw + vh * vh) / hub_sqrt(2.0 as F64)
+    let env: ImdStyleEnv
+    imd_env_default(env)
+    imd_env_apply(a, root, env, vw, vh, diag)
+    let cnt: Ptr = ptr_calloc(2, 4)
+    let seen: HubSlice = slice_create(8 as U8, 8)
+    let nl: I32 = 0
+    let dflt: I32 = target
+    let nc: I32 = ir_child_count(a, root) as I32
+    let i: I32 = 0
+    loop:
+        when i >= nc:
+            break
+        let pair: U64 = ir_child_at(a, root, i)
+        i = i + 1
+        when ir_kind(a, pair) != IR_KIND_PAIR:
+            continue
+        let key: U64 = ir_child_at(a, pair, 0)
+        let val: U64 = ir_child_at(a, pair, 1)
+        when ir_kind(a, key) == IR_KIND_TEXT && hub_str_eq(ir_text_of(a, key), "#name" as Ptr) == true:
+            continue
+        when ir_tag(a, val) == SVG_TAG_ATTR:
+            continue
+        let isseq: I32 = 0
+        let jn: I32 = 1
+        when ir_kind(a, val) == IR_KIND_SEQ:
+            isseq = 1
+            jn = ir_child_count(a, val) as I32
+        let j: I32 = 0
+        loop:
+            when j >= jn:
+                break
+            let c: U64 = val
+            when isseq != 0:
+                c = ir_child_at(a, val, j)
+            j = j + 1
+            when ir_kind(a, c) != IR_KIND_MAP:
+                continue
+            when imd_seen_add(seen, c) == 0:
+                continue
+            let cname: Ptr = imd_elem_name(a, c)
+            when cname == 0 as Ptr:
+                continue
+            when imd_name_skip(cname):
+                continue
+            # 导出时打了 data-bg 标记的背景矩形：还原成画布背景，不算元素
+            when imd_attr(a, c, "data-bg" as Ptr) != 0 as Ptr && hub_str_eq(cname, "rect" as Ptr) == true:
+                let bcol: HubColor = hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 255 as U8)
+                let fv: Ptr = imd_attr(a, c, "fill" as Ptr)
+                when fv != 0 as Ptr && svg_parse_color(fv, hub_strlen(fv), bcol) == 0:
+                    imd_set_bg(w, imd_color_pack(bcol.r, bcol.g, bcol.b, bcol.a))
+                continue
+            let li: I32 = 0
+            when target < 0 && hub_str_eq(cname, "g" as Ptr) == true:
+                let gid: Ptr = imd_attr(a, c, "id" as Ptr)
+                let gname: Ptr = imd_attr(a, c, "data-name" as Ptr)
+                let lname: Ptr = gname
+                when lname == 0 as Ptr || hub_strlen(lname) == 0:
+                    lname = gid
+                when lname == 0 as Ptr || hub_strlen(lname) == 0:
+                    lname = hub_format("group %d" as Ptr, i) as Ptr
+                li = imd_layer_add(w, lname)
+                when li < 0:
+                    slice_free(seen)
+                    ptr_free(cnt)
+                    ir_model_free(model)
+                    return 0 - 1
+                when gid != 0 as Ptr && hub_strlen(gid) > 0:
+                    imd_sym_put(w, gid, IMGD_K_LAYER, li)
+                nl = nl + 1
+            else:
+                # 只有真会产出内容的节点才值得为它开层（text/image 之类只记跳过）
+                let kk: I32 = imd_shape_kind(cname)
+                when dflt < 0 && kk == 0 && hub_str_eq(cname, "svg" as Ptr) != true:
+                    imd_import_node(w, a, c, 0, env, tf, vw, vh, diag, cnt)
+                    continue
+                when dflt < 0:
+                    let lname2: Ptr = name
+                    when lname2 == 0 as Ptr || hub_strlen(lname2) == 0:
+                        lname2 = "import" as Ptr
+                    dflt = imd_layer_add(w, lname2)
+                    when dflt < 0:
+                        slice_free(seen)
+                        ptr_free(cnt)
+                        ir_model_free(model)
+                        return 0 - 1
+                    nl = nl + 1
+                li = dflt
+            when imd_import_node(w, a, c, li, env, tf, vw, vh, diag, cnt) != 0:
+                slice_free(seen)
+                ptr_free(cnt)
+                ir_model_free(model)
+                return 0 - 1
+    slice_free(seen)
+    ptr_write_i32(out, nl)
+    ptr_write_i32(ptr_add(out, 4), ptr_read_i32(cnt))
+    ptr_write_i32(ptr_add(out, 8), ptr_read_i32(ptr_add(cnt, 4)))
+    ptr_write_i32(ptr_add(out, 12), 0)
+    ptr_free(cnt)
+    ir_model_free(model)
+    return 0

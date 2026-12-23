@@ -1,0 +1,3115 @@
+# ================================================================
+# @title: ImageMcpLib — 分层 SVG 图像文档的 MCP 服务端
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 hub_imagedoc 的分层 SVG 文档按 MCP 工具暴露给大模型：help / build（JSON 操作表，整批原子）/ inspect（摘要、图层、元素、包围盒、SVG 文本、统计）/ tx（checkpoint、undo、redo、save、load）/ export（SVG 或 PNG 落盘 + 读数）/ render（PNG 预览，MCP image content）。大模型负责构图决策，本文件只做文档内核与反馈。
+# @related: L4-domain/media/hub_imagedoc.bs, docs/imagemcp.md, L6-app/agent/mcp/imagemcp.bs
+# @ai_keywords: mcp, imagemcp, svg, 图层, 分层, 图像, 大模型, 回退, 反馈, json
+# @usage: import 本文件后 im_m_init() → im_mcp_handle(一行 JSON-RPC) → im_m_free()
+# @complexity: high
+# ================================================================
+#
+# 设计（与 sdfmcp 同形：eval / inspect / tx / export 四件套 + render）：
+#   1. 大模型构图，内核出图：build 收一张扁平操作表，每层一个对象，
+#      "id" 命名图层或元素，后面的操作按 id 引用前面的结果。
+#   2. 闭环反馈：每次调用都回执（版本、创建了哪些 id、图层/元素计数、墨迹包围盒）；
+#      inspect 给图层表/元素表/包围盒/SVG；render 给 PNG；export 给文件与读数。
+#   3. 出错回退：一批操作要么全成、要么全退（先做整份快照，失败就还原）；
+#      成功的批次本身就是一个还原点，tx 另有显式 checkpoint / undo / redo。
+# ----------------------------------------------------------------
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/media/hub_imagedoc.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_image_fx.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L4-domain/codec/image/png.bs"
+import "L5-pipe/doc_pipe.bs"
+import "L5-pipe/renderdocpipe.bs"
+
+# ----------------------------------------------------------------
+# 一、常量与会话状态
+# ----------------------------------------------------------------
+const IMGM_PROTO = "2024-11-05"
+const IMAGEMCP_VERSION = "0.1.0"
+const IMGM_MAX_OPS = 512
+const IMGM_MAX_POINTS = 256
+const IMGM_RENDER_MAX = 4096
+
+# 错误码（回执里的 code 字段由 im_m_code_name 翻译）
+const IMGM_E_ARGS = 1
+const IMGM_E_OP = 2
+const IMGM_E_MISS = 3
+const IMGM_E_TYPE = 4
+const IMGM_E_REF = 5
+const IMGM_E_STALE = 6
+const IMGM_E_KERNEL = 7
+const IMGM_E_LIMIT = 8
+const IMGM_E_STATE = 9
+const IMGM_E_EXPORT = 10
+const IMGM_E_DUP = 11
+
+let IMGM_W: Ptr = 0 as Ptr
+let IMGM_E_CODE: I32 = 0
+let IMGM_E_FIELD: Ptr = 0 as Ptr
+let IMGM_E_MSG: Ptr = 0 as Ptr
+let IMGM_RKIND: I32 = 0
+let IMGM_RVAL: I32 = 0 - 1
+let IMGM_RID: Ptr = 0 as Ptr
+let IMGM_OP_I: I32 = 0 - 1
+let IMGM_OP_NAME: Ptr = 0 as Ptr
+let IMGM_WARN: HubSlice
+let IMGM_LOG: I32 = 0
+let IMGM_AUTOSAVE: Ptr = 0 as Ptr
+let IMGM_LOG_TOOL: Ptr = 0 as Ptr
+let IMGM_PROG_A: Ptr = 0 as Ptr
+let IMGM_PROG_H: U64 = 0 as U64
+let IMGM_PROG_ON: I32 = 0
+let IMGM_HELP_FILTER: Ptr = 0 as Ptr
+let IMGM_MADE_N: I32 = 0
+let IMGM_FONT: Ptr = 0 as Ptr
+
+# ----------------------------------------------------------------
+# 二、错误通道（BS 没有多返回值：错误细节放进程级全局，回执一次取走）
+# ----------------------------------------------------------------
+fn im_m_clear_err() -> Void:
+    IMGM_E_CODE = 0
+    IMGM_E_FIELD = 0 as Ptr
+    IMGM_E_MSG = 0 as Ptr
+    return
+
+fn im_m_bad() -> Bool:
+    return IMGM_E_CODE != 0
+
+fn im_m_note_field(key: Ptr) -> Void:
+    when IMGM_E_FIELD == 0 as Ptr:
+        IMGM_E_FIELD = key
+    return
+
+fn im_m_fail(code: I32, field: Ptr, msg: Ptr) -> I32:
+    when IMGM_E_CODE == 0:
+        IMGM_E_CODE = code
+        IMGM_E_FIELD = field
+        IMGM_E_MSG = msg
+    return 0 - 1
+
+fn im_m_code_name(c: I32) -> Ptr:
+    when c == IMGM_E_ARGS:
+        return "bad_args" as Ptr
+    when c == IMGM_E_OP:
+        return "unknown_op" as Ptr
+    when c == IMGM_E_MISS:
+        return "missing_field" as Ptr
+    when c == IMGM_E_TYPE:
+        return "bad_type" as Ptr
+    when c == IMGM_E_REF:
+        return "bad_ref" as Ptr
+    when c == IMGM_E_STALE:
+        return "stale_ref" as Ptr
+    when c == IMGM_E_KERNEL:
+        return "kernel" as Ptr
+    when c == IMGM_E_LIMIT:
+        return "limit" as Ptr
+    when c == IMGM_E_STATE:
+        return "state" as Ptr
+    when c == IMGM_E_EXPORT:
+        return "export" as Ptr
+    when c == IMGM_E_DUP:
+        return "duplicate_id" as Ptr
+    return "unknown" as Ptr
+
+fn im_m_code_hint(c: I32) -> Ptr:
+    when c == IMGM_E_ARGS:
+        return "check the argument names against help topic=ops" as Ptr
+    when c == IMGM_E_OP:
+        return "call help topic=ops for the op catalog" as Ptr
+    when c == IMGM_E_MISS:
+        return "the op needs this field; see help" as Ptr
+    when c == IMGM_E_TYPE:
+        return "field type mismatch (number/string/array/bool)" as Ptr
+    when c == IMGM_E_REF:
+        return "a ref takes an id string or an index; inspect what=layers|elements lists them" as Ptr
+    when c == IMGM_E_STALE:
+        return "the id was undone or replaced: tx redo or use a fresh id" as Ptr
+    when c == IMGM_E_KERNEL:
+        return "the document kernel rejected the op (check ranges and canvas size)" as Ptr
+    when c == IMGM_E_LIMIT:
+        return "hit a session limit (ops, layers, elements or ids)" as Ptr
+    when c == IMGM_E_STATE:
+        return "wrong state for this action; inspect what=summary shows it" as Ptr
+    when c == IMGM_E_EXPORT:
+        return "check the path and that the parent directory exists" as Ptr
+    when c == IMGM_E_DUP:
+        return "ids are write-once while the target is alive; delete it or pick a new id" as Ptr
+    return "fix the named op and resend the batch" as Ptr
+
+# ----------------------------------------------------------------
+# 二（续）、警告通道：不致命但值得看一眼的事，随 build 回执一起回
+# ----------------------------------------------------------------
+fn im_m_warn_reset() -> Void:
+    slice_clear(IMGM_WARN)
+    return
+
+fn im_m_warn(msg: Ptr) -> Void:
+    when slice_len(IMGM_WARN) >= 16:
+        return
+    let holder: Ptr = ptr_calloc(1, 8)
+    ptr_write_ptr(holder, msg)
+    slice_push(IMGM_WARN, holder)
+    ptr_free(holder)
+    return
+
+fn im_m_warnings_json(out: HubSlice) -> Void:
+    when slice_len(IMGM_WARN) == 0:
+        return
+    im_m_push(out, ",\"warnings\":[" as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= slice_len(IMGM_WARN):
+            break
+        when i > 0:
+            im_m_push(out, "," as Ptr)
+        json_write_quoted(out, *(slice_get(IMGM_WARN, i) as *Ptr))
+        i = i + 1
+    im_m_push(out, "]" as Ptr)
+    return
+
+# ----------------------------------------------------------------
+# 三、JSON 读取助手（IR arena 上的类型化取值；错误写进全局通道）
+# ----------------------------------------------------------------
+fn im_m_field(a: Ptr, mh: U64, key: Ptr) -> U64:
+    when mh == 0 as U64:
+        return 0 as U64
+    return ir_map_find(a, mh, key)
+
+fn im_m_is_num(a: Ptr, h: U64) -> Bool:
+    let k: U8 = ir_kind(a, h)
+    return k == IR_KIND_INT || k == IR_KIND_FLOAT
+
+fn im_m_num_of(a: Ptr, h: U64) -> F64:
+    when ir_kind(a, h) == IR_KIND_INT:
+        return ir_int_of(a, h) as F64
+    return ir_float_of(a, h)
+
+fn im_m_req_num(a: Ptr, mh: U64, key: Ptr) -> F64:
+    let h: U64 = im_m_field(a, mh, key)
+    when h == 0 as U64:
+        im_m_fail(IMGM_E_MISS, key, "missing required number" as Ptr)
+        return 0.0
+    when !im_m_is_num(a, h):
+        im_m_fail(IMGM_E_TYPE, key, "expected a number" as Ptr)
+        return 0.0
+    return im_m_num_of(a, h)
+
+fn im_m_opt_num(a: Ptr, mh: U64, key: Ptr, dflt: F64) -> F64:
+    let h: U64 = im_m_field(a, mh, key)
+    when h == 0 as U64:
+        return dflt
+    when !im_m_is_num(a, h):
+        im_m_fail(IMGM_E_TYPE, key, "expected a number" as Ptr)
+        return dflt
+    return im_m_num_of(a, h)
+
+fn im_m_opt_int(a: Ptr, mh: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = im_m_field(a, mh, key)
+    when h == 0 as U64:
+        return dflt
+    when ir_kind(a, h) != IR_KIND_INT:
+        im_m_fail(IMGM_E_TYPE, key, "expected an integer" as Ptr)
+        return dflt
+    return ir_int_of(a, h) as I32
+
+fn im_m_opt_bool(a: Ptr, mh: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = im_m_field(a, mh, key)
+    when h == 0 as U64:
+        return dflt
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_BOOL:
+        when ir_bool_of(a, h):
+            return 1
+        return 0
+    when k == IR_KIND_INT:
+        when ir_int_of(a, h) != 0 as I64:
+            return 1
+        return 0
+    im_m_fail(IMGM_E_TYPE, key, "expected a boolean" as Ptr)
+    return dflt
+
+fn im_m_opt_text(a: Ptr, mh: U64, key: Ptr) -> Ptr:
+    let h: U64 = im_m_field(a, mh, key)
+    when h == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        im_m_fail(IMGM_E_TYPE, key, "expected a string" as Ptr)
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+fn im_m_vec_at(a: Ptr, h: U64, key: Ptr, need: I32, out: Ptr) -> I32:
+    when ir_kind(a, h) != IR_KIND_SEQ:
+        im_m_fail(IMGM_E_TYPE, key, "expected an array of numbers" as Ptr)
+        return 0 - 1
+    let n: I32 = ir_child_count(a, h) as I32
+    when n < need:
+        im_m_fail(IMGM_E_TYPE, key, hub_format("expected at least %d numbers" as Ptr, need) as Ptr)
+        return 0 - 1
+    let i: I32 = 0
+    loop:
+        when i >= need:
+            break
+        let ch: U64 = ir_child_at(a, h, i)
+        when !im_m_is_num(a, ch):
+            im_m_fail(IMGM_E_TYPE, key, "array element is not a number" as Ptr)
+            return 0 - 1
+        *(ptr_add(out, i * 8) as *F64) = im_m_num_of(a, ch)
+        i = i + 1
+    return n
+
+# 可选二元向量：缺省填 d0/d1；返回 1 出现、0 缺省、-1 错误
+fn im_m_opt_vec2(a: Ptr, mh: U64, key: Ptr, out: Ptr, d0: F64, d1: F64) -> I32:
+    *(out as *F64) = d0
+    *(ptr_add(out, 8) as *F64) = d1
+    let h: U64 = im_m_field(a, mh, key)
+    when h == 0 as U64:
+        return 0
+    let n: I32 = im_m_vec_at(a, h, key, 2, out)
+    when n < 0:
+        return 0 - 1
+    return 1
+
+# ----------------------------------------------------------------
+# 四、颜色：字符串走 SVG 的那套词表（#rgb / #rrggbb / 命名色 / none），
+# 数组 [r,g,b(,a)] 按「有任何一个分量 > 1 就是 0..255，否则 0..1」归一。
+# ----------------------------------------------------------------
+fn im_m_hexd(c: U8) -> I32:
+    when c >= 48 as U8 && c <= 57 as U8:
+        return (c - 48 as U8) as I32
+    when c >= 97 as U8 && c <= 102 as U8:
+        return (c - 87 as U8) as I32
+    when c >= 65 as U8 && c <= 70 as U8:
+        return (c - 55 as U8) as I32
+    return 0 - 1
+
+# 从 p 起读 n 个十六进制位（n 必须是偶数），回打包好的 RGBA
+fn im_m_hex32(p: Ptr, n: I32) -> U32:
+    let r: I32 = 0
+    let g: I32 = 0
+    let b: I32 = 0
+    let al: I32 = 255
+    let i: I32 = 0
+    loop:
+        when i >= n / 2:
+            break
+        let hi: I32 = im_m_hexd(ptr_read_u8(ptr_add(p, i * 2)))
+        let lo: I32 = im_m_hexd(ptr_read_u8(ptr_add(p, i * 2 + 1)))
+        let v: I32 = hi * 16 + lo
+        when i == 0:
+            r = v
+        when i == 1:
+            g = v
+        when i == 2:
+            b = v
+        when i == 3:
+            al = v
+        i = i + 1
+    return imd_color_pack(r as U8, g as U8, b as U8, al as U8)
+
+fn im_m_color_num(v: F64, scale: F64) -> U8:
+    let x: F64 = v * 255.0 as F64 / scale
+    when x < 0.0:
+        x = 0.0
+    when x > 255.0:
+        x = 255.0
+    return (x + 0.5 as F64) as U8
+
+fn im_m_color(a: Ptr, h: U64, key: Ptr) -> U32:
+    when h == 0 as U64:
+        im_m_fail(IMGM_E_MISS, key, "missing color" as Ptr)
+        return 0 as U32
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT:
+        let s: Ptr = ir_text_of(a, h)
+        let ln: I32 = hub_strlen(s)
+        # #rrggbbaa / #rgba 带 alpha 的十六进制，svg 的解析器只认 3/6 位，这里补上
+        when ln == 9 && ptr_read_u8(s) == 35 as U8:
+            let v: U32 = im_m_hex32(ptr_add(s, 1), 8)
+            return v
+        when ln == 5 && ptr_read_u8(s) == 35 as U8:
+            let r4: I32 = im_m_hexd(ptr_read_u8(ptr_add(s, 1)))
+            let g4: I32 = im_m_hexd(ptr_read_u8(ptr_add(s, 2)))
+            let b4: I32 = im_m_hexd(ptr_read_u8(ptr_add(s, 3)))
+            let a4: I32 = im_m_hexd(ptr_read_u8(ptr_add(s, 4)))
+            when r4 >= 0 && g4 >= 0 && b4 >= 0 && a4 >= 0:
+                return imd_color_pack((r4 * 17) as U8, (g4 * 17) as U8, (b4 * 17) as U8, (a4 * 17) as U8)
+        let c: HubColor = hub_color_rgba(0 as U8, 0 as U8, 0 as U8, 255 as U8)
+        when svg_parse_color(s, ln, c) != 0:
+            im_m_fail(IMGM_E_TYPE, key, "bad color string (use #rrggbb, #rrggbbaa, a named color or none)" as Ptr)
+            return 0 as U32
+        return imd_color_pack(c.r, c.g, c.b, c.a)
+    when k == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, h) as I32
+        when n < 3:
+            im_m_fail(IMGM_E_TYPE, key, "color array needs [r,g,b] or [r,g,b,a]" as Ptr)
+            return 0 as U32
+        let vals: Ptr = ptr_calloc(4, 8)
+        *(vals as *F64) = 0.0
+        *(ptr_add(vals, 8) as *F64) = 0.0
+        *(ptr_add(vals, 16) as *F64) = 0.0
+        *(ptr_add(vals, 24) as *F64) = 255.0
+        let m: I32 = im_m_vec_at(a, h, key, 3, vals)
+        when m < 0:
+            ptr_free(vals)
+            return 0 as U32
+        when n >= 4:
+            let ch: U64 = ir_child_at(a, h, 3)
+            when im_m_is_num(a, ch):
+                *(ptr_add(vals, 24) as *F64) = im_m_num_of(a, ch)
+        let mx: F64 = *(vals as *F64)
+        when *(ptr_add(vals, 8) as *F64) > mx:
+            mx = *(ptr_add(vals, 8) as *F64)
+        when *(ptr_add(vals, 16) as *F64) > mx:
+            mx = *(ptr_add(vals, 16) as *F64)
+        # 只有真的给了第 4 个分量，alpha 才参与「0..1 还是 0..255」的判定
+        when n >= 4 && *(ptr_add(vals, 24) as *F64) > mx:
+            mx = *(ptr_add(vals, 24) as *F64)
+        let scale: F64 = 1.0
+        when mx > 1.0:
+            scale = 255.0
+        let out: U32 = imd_color_pack(
+            im_m_color_num(*(vals as *F64), scale),
+            im_m_color_num(*(ptr_add(vals, 8) as *F64), scale),
+            im_m_color_num(*(ptr_add(vals, 16) as *F64), scale),
+            im_m_color_num(*(ptr_add(vals, 24) as *F64), scale))
+        ptr_free(vals)
+        return out
+    im_m_fail(IMGM_E_TYPE, key, "expected a color string or [r,g,b(,a)] array" as Ptr)
+    return 0 as U32
+
+# ----------------------------------------------------------------
+# 五、引用解析：id 字符串或下标
+# ----------------------------------------------------------------
+fn im_m_layer_ref(a: Ptr, mh: U64) -> I32:
+    let h: U64 = im_m_field(a, mh, "layer" as Ptr)
+    when h == 0 as U64:
+        im_m_fail(IMGM_E_MISS, "layer", "missing layer reference (id string or layer index)" as Ptr)
+        return 0 - 1
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT:
+        let idx: I32 = imd_sym_resolve(IMGM_W, ir_text_of(a, h), IMGD_K_LAYER)
+        when idx < 0:
+            im_m_fail(IMGM_E_REF, "layer", hub_format("unknown or stale layer id '%s'" as Ptr, ir_text_of(a, h)) as Ptr)
+        return idx
+    when k == IR_KIND_INT:
+        let idx2: I32 = ir_int_of(a, h) as I32
+        when !imd_layer_alive(IMGM_W, idx2):
+            im_m_fail(IMGM_E_REF, "layer", "layer index out of range or deleted" as Ptr)
+            return 0 - 1
+        return idx2
+    im_m_fail(IMGM_E_TYPE, "layer", "expected an id string or a layer index" as Ptr)
+    return 0 - 1
+
+fn im_m_elem_ref(a: Ptr, mh: U64, key: Ptr) -> I32:
+    let h: U64 = im_m_field(a, mh, key)
+    when h == 0 as U64:
+        im_m_fail(IMGM_E_MISS, key, "missing element reference (id string or element index)" as Ptr)
+        return 0 - 1
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT:
+        let idx: I32 = imd_sym_resolve(IMGM_W, ir_text_of(a, h), IMGD_K_ELEM)
+        when idx < 0:
+            im_m_fail(IMGM_E_REF, key, hub_format("unknown or stale element id '%s'" as Ptr, ir_text_of(a, h)) as Ptr)
+        return idx
+    when k == IR_KIND_INT:
+        let idx2: I32 = ir_int_of(a, h) as I32
+        when !imd_elem_alive(IMGM_W, idx2):
+            im_m_fail(IMGM_E_REF, key, "element index out of range or deleted" as Ptr)
+            return 0 - 1
+        return idx2
+    im_m_fail(IMGM_E_TYPE, key, "expected an id string or an element index" as Ptr)
+    return 0 - 1
+
+# ----------------------------------------------------------------
+# 六、公共样式字段：fill / stroke / width / opacity / at / rot / scale
+# ----------------------------------------------------------------
+fn im_m_style_apply(a: Ptr, mh: U64, ei: I32) -> I32:
+    let fh: U64 = im_m_field(a, mh, "fill" as Ptr)
+    when fh != 0 as U64:
+        let fc: U32 = im_m_color(a, fh, "fill" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        imd_elem_set_fill(IMGM_W, ei, fc)
+        imd_elem_set_flag(IMGM_W, ei, IMGD_F_FILL, 1)
+    let sh: U64 = im_m_field(a, mh, "stroke" as Ptr)
+    when sh != 0 as U64:
+        let sc: U32 = im_m_color(a, sh, "stroke" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        imd_elem_set_stroke(IMGM_W, ei, sc)
+        imd_elem_set_flag(IMGM_W, ei, IMGD_F_STROKE, 1)
+    let wh: U64 = im_m_field(a, mh, "width" as Ptr)
+    when wh != 0 as U64:
+        let wv: F64 = im_m_opt_num(a, mh, "width" as Ptr, 1.0)
+        when im_m_bad():
+            return 0 - 1
+        when wv < 0.0:
+            im_m_fail(IMGM_E_ARGS, "width", "stroke width must be >= 0" as Ptr)
+            return 0 - 1
+        imd_elem_set_f64(IMGM_W, ei, IMGE_WIDTH, wv)
+    let oh: U64 = im_m_field(a, mh, "opacity" as Ptr)
+    when oh != 0 as U64:
+        let ov: F64 = im_m_opt_num(a, mh, "opacity" as Ptr, 1.0)
+        when im_m_bad():
+            return 0 - 1
+        imd_elem_set_f64(IMGM_W, ei, IMGE_OPACITY, im_m_clamp_f(ov, 0.0, 1.0))
+    # 变换：at/rot/scale 依次叠一层 T·R·S（在现有变换之前），matrix 直接替换。
+    let ph: U64 = im_m_field(a, mh, "at" as Ptr)
+    let rh: U64 = im_m_field(a, mh, "rot" as Ptr)
+    let sch: U64 = im_m_field(a, mh, "scale" as Ptr)
+    when ph != 0 as U64 || rh != 0 as U64 || sch != 0 as U64:
+        let v: Ptr = ptr_calloc(2, 8)
+        *(v as *F64) = 0.0
+        *(ptr_add(v, 8) as *F64) = 0.0
+        when ph != 0 as U64:
+            when im_m_opt_vec2(a, mh, "at" as Ptr, v, 0.0, 0.0) < 0:
+                ptr_free(v)
+                return 0 - 1
+        let tx: F64 = *(v as *F64)
+        let ty: F64 = *(ptr_add(v, 8) as *F64)
+        *(v as *F64) = 1.0
+        *(ptr_add(v, 8) as *F64) = 1.0
+        when sch != 0 as U64:
+            when im_m_opt_vec2(a, mh, "scale" as Ptr, v, 1.0, 1.0) < 0:
+                ptr_free(v)
+                return 0 - 1
+        let sx: F64 = *(v as *F64)
+        let sy: F64 = *(ptr_add(v, 8) as *F64)
+        ptr_free(v)
+        let rv: F64 = 0.0
+        when rh != 0 as U64:
+            rv = im_m_opt_num(a, mh, "rot" as Ptr, 0.0)
+            when im_m_bad():
+                return 0 - 1
+        let rad: F64 = rv * 3.141592653589793 as F64 / 180.0 as F64
+        let cs: F64 = hub_cos(rad)
+        let sn: F64 = hub_sin(rad)
+        # T·R·S = [cs*sx, sn*sx, -sn*sy, cs*sy, tx, ty]
+        imd_elem_compose(IMGM_W, ei, cs * sx, sn * sx, 0.0 - sn * sy, cs * sy, tx, ty)
+    let mmh: U64 = im_m_field(a, mh, "matrix" as Ptr)
+    when mmh != 0 as U64:
+        let mv: Ptr = ptr_calloc(6, 8)
+        when im_m_vec_at(a, mmh, "matrix" as Ptr, 6, mv) < 0:
+            ptr_free(mv)
+            return 0 - 1
+        imd_elem_set_matrix(IMGM_W, ei,
+            *(mv as *F64), *(ptr_add(mv, 8) as *F64), *(ptr_add(mv, 16) as *F64),
+            *(ptr_add(mv, 24) as *F64), *(ptr_add(mv, 32) as *F64), *(ptr_add(mv, 40) as *F64))
+        ptr_free(mv)
+    im_m_style_gradient(a, mh, ei)
+    return 0
+
+# 元素渐变：fill 是起点色，fill2 是终点色；角度/中心/半径可单独调
+fn im_m_style_gradient(a: Ptr, mh: U64, ei: I32) -> Void:
+    let f2h: U64 = im_m_field(a, mh, "fill2" as Ptr)
+    let faa: U64 = im_m_field(a, mh, "fill_angle" as Ptr)
+    let frh: U64 = im_m_field(a, mh, "fill_radial" as Ptr)
+    let fath: U64 = im_m_field(a, mh, "fill_at" as Ptr)
+    let frrh: U64 = im_m_field(a, mh, "fill_r" as Ptr)
+    when f2h == 0 as U64 && faa == 0 as U64 && frh == 0 as U64 && fath == 0 as U64 && frrh == 0 as U64:
+        return
+    let kind: I32 = imd_elem_get_i32(IMGM_W, ei, IMGE_GRAD_KIND)
+    let c2: U32 = imd_elem_get_u32(IMGM_W, ei, IMGE_GRAD_COLOR)
+    let ang: F64 = imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_ANGLE)
+    let gx: F64 = imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_CX)
+    let gy: F64 = imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_CY)
+    let gr: F64 = imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_R)
+    when kind == IMGD_GRAD_NONE:
+        kind = IMGD_GRAD_LINEAR
+        c2 = imd_elem_get_u32(IMGM_W, ei, IMGE_FILL)
+        ang = 90.0
+        gx = imd_canvas_w(IMGM_W) as F64 / 2.0 as F64
+        gy = imd_canvas_h(IMGM_W) as F64 / 2.0 as F64
+        gr = hub_sqrt((imd_canvas_w(IMGM_W) as F64 / 2.0 as F64) * (imd_canvas_w(IMGM_W) as F64 / 2.0 as F64) + (imd_canvas_h(IMGM_W) as F64 / 2.0 as F64) * (imd_canvas_h(IMGM_W) as F64 / 2.0 as F64))
+    when frh != 0 as U64:
+        let rv: I32 = im_m_opt_bool(a, mh, "fill_radial" as Ptr, 1)
+        when im_m_bad():
+            return
+        when rv != 0:
+            kind = IMGD_GRAD_RADIAL
+        else:
+            kind = IMGD_GRAD_LINEAR
+    when f2h != 0 as U64:
+        let cc: U32 = im_m_color(a, f2h, "fill2" as Ptr)
+        when im_m_bad():
+            return
+        let is_none: I32 = 0
+        when ir_kind(a, f2h) == IR_KIND_TEXT && imd_color_a(cc) == 0 as U8 && hub_strlen(ir_text_of(a, f2h)) == 4:
+            is_none = 1
+        when is_none != 0:
+            kind = IMGD_GRAD_NONE
+        else:
+            c2 = cc
+    when faa != 0 as U64:
+        ang = im_m_opt_num(a, mh, "fill_angle" as Ptr, 90.0)
+        when im_m_bad():
+            return
+    when fath != 0 as U64:
+        let v: Ptr = ptr_calloc(2, 8)
+        when im_m_opt_vec2(a, mh, "fill_at" as Ptr, v, 0.0, 0.0) < 0:
+            ptr_free(v)
+            return
+        gx = *(v as *F64)
+        gy = *(ptr_add(v, 8) as *F64)
+        ptr_free(v)
+    when frrh != 0 as U64:
+        gr = im_m_opt_num(a, mh, "fill_r" as Ptr, 0.0)
+        when im_m_bad():
+            return
+    imd_elem_set_i32(IMGM_W, ei, IMGE_GRAD_KIND, kind)
+    imd_elem_set_u32(IMGM_W, ei, IMGE_GRAD_COLOR, c2)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_GRAD_ANGLE, ang)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_GRAD_CX, gx)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_GRAD_CY, gy)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_GRAD_R, gr)
+    return
+
+fn im_m_clamp_f(v: F64, lo: F64, hi: F64) -> F64:
+    when v < lo:
+        return lo
+    when v > hi:
+        return hi
+    return v
+
+# ----------------------------------------------------------------
+# 七、响应装配：JSON 一律先写进 HubSlice，最后补 NUL 交回
+# ----------------------------------------------------------------
+fn im_m_push(s: HubSlice, t: Ptr) -> Void:
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, ptr_read_u8(ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+# 按长度拷贝（源不是 NUL 结尾的 C 串时用这个，别用 im_m_push）
+fn im_m_push_n(s: HubSlice, p: Ptr, n: I32) -> Void:
+    when p == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, ptr_read_u8(ptr_add(p, i)) as I32)
+        i = i + 1
+    return
+
+fn im_m_finish(s: HubSlice) -> Ptr:
+    slice_wbyte(s, 0)
+    let v: HubSlice = s
+    return v.data
+
+fn im_m_push_i32(s: HubSlice, v: I32) -> Void:
+    im_m_push(s, hub_format("%d" as Ptr, v) as Ptr)
+    return
+
+fn im_m_push_f64(s: HubSlice, v: F64) -> Void:
+    im_m_push(s, hub_format("%.6g" as Ptr, v) as Ptr)
+    return
+
+fn im_m_push_id(s: HubSlice, a: Ptr, idh: U64) -> Void:
+    when idh == 0 as U64:
+        im_m_push(s, "null" as Ptr)
+        return
+    let k: U8 = ir_kind(a, idh)
+    when k == IR_KIND_INT:
+        im_m_push(s, hub_format("%lld" as Ptr, ir_int_of(a, idh)) as Ptr)
+        return
+    when k == IR_KIND_TEXT:
+        json_write_quoted(s, ir_text_of(a, idh))
+        return
+    im_m_push(s, "null" as Ptr)
+    return
+
+# MCP 进度通知：请求带 params._meta.progressToken 时才发
+fn im_m_progress(cur: I32, total: I32, msg: Ptr) -> Void:
+    when IMGM_PROG_ON == 0:
+        return
+    let s: HubSlice = slice_create(1, 256)
+    im_m_push(s, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":" as Ptr)
+    im_m_push_id(s, IMGM_PROG_A, IMGM_PROG_H)
+    im_m_push(s, ",\"progress\":" as Ptr)
+    im_m_push_i32(s, cur)
+    im_m_push(s, ",\"total\":" as Ptr)
+    im_m_push_i32(s, total)
+    when msg != 0 as Ptr:
+        im_m_push(s, ",\"message\":" as Ptr)
+        json_write_quoted(s, msg)
+    im_m_push(s, "}}\n" as Ptr)
+    slice_wbyte(s, 0)
+    let v: HubSlice = s
+    hub_print(v.data)
+    hub_fflush(hub_stdout())
+    slice_free(s)
+    return
+
+fn im_m_result(s: HubSlice, a: Ptr, idh: U64, result_json: Ptr) -> Ptr:
+    im_m_push(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    im_m_push_id(s, a, idh)
+    im_m_push(s, ",\"result\":" as Ptr)
+    im_m_push(s, result_json)
+    im_m_push(s, "}" as Ptr)
+    return im_m_finish(s)
+
+fn im_m_err(s: HubSlice, a: Ptr, idh: U64, codev: I32, msg: Ptr) -> Ptr:
+    im_m_push(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    im_m_push_id(s, a, idh)
+    im_m_push(s, hub_format(",\"error\":{\"code\":%d,\"message\":" as Ptr, codev) as Ptr)
+    json_write_quoted(s, msg)
+    im_m_push(s, "}}" as Ptr)
+    return im_m_finish(s)
+
+fn im_m_tool_text(s: HubSlice, a: Ptr, idh: U64, text: Ptr, iserr: I32) -> Ptr:
+    im_m_push(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    im_m_push_id(s, a, idh)
+    im_m_push(s, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(s, text)
+    im_m_push(s, "}],\"isError\":" as Ptr)
+    when iserr != 0:
+        im_m_push(s, "true" as Ptr)
+    else:
+        im_m_push(s, "false" as Ptr)
+    im_m_push(s, "}}" as Ptr)
+    return im_m_finish(s)
+
+# 带 PNG 的工具结果：text 给元数据，image 给多模态大模型真看
+fn im_m_tool_image(s: HubSlice, a: Ptr, idh: U64, text: Ptr, b64: Ptr) -> Ptr:
+    im_m_push(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    im_m_push_id(s, a, idh)
+    im_m_push(s, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(s, text)
+    im_m_push(s, "},{\"type\":\"image\",\"data\":\"" as Ptr)
+    im_m_push(s, b64)
+    im_m_push(s, "\",\"mimeType\":\"image/png\"}],\"isError\":false}}" as Ptr)
+    return im_m_finish(s)
+
+fn im_m_state_json(out: HubSlice) -> Void:
+    im_m_push(out, "\"state\":{\"layers\":" as Ptr)
+    im_m_push_i32(out, imd_layer_alive_count(IMGM_W))
+    im_m_push(out, ",\"elements\":" as Ptr)
+    im_m_push_i32(out, imd_elem_alive_count(IMGM_W))
+    im_m_push(out, ",\"undo\":" as Ptr)
+    im_m_push_i32(out, imd_history_depth(IMGM_W))
+    im_m_push(out, ",\"redo\":" as Ptr)
+    im_m_push_i32(out, imd_redo_depth(IMGM_W))
+    im_m_push(out, "}" as Ptr)
+    return
+
+# 写一个完整的 "ink" 字段（有墨给 box+pixels，没墨给 null）
+fn im_m_ink_field_img(out: HubSlice, img: HubImage) -> I32:
+    let bb: Ptr = ptr_calloc(5, 4)
+    let got: I32 = imd_ink_bbox(img, bb)
+    when got == 1:
+        im_m_push(out, hub_format("\"ink\":{\"box\":[[%d,%d],[%d,%d]],\"pixels\":%d}" as Ptr,
+            ptr_read_i32(bb), ptr_read_i32(ptr_add(bb, 4)),
+            ptr_read_i32(ptr_add(bb, 8)), ptr_read_i32(ptr_add(bb, 12)),
+            ptr_read_i32(ptr_add(bb, 16))) as Ptr)
+    else:
+        im_m_push(out, "\"ink\":null" as Ptr)
+    ptr_free(bb)
+    return got
+
+# 渲染整份文档再取墨迹；返回 1 = 有墨，0 = 空，-1 = 失败
+fn im_m_ink_field(out: HubSlice) -> I32:
+    let cw: I32 = imd_canvas_w(IMGM_W)
+    let ch: I32 = imd_canvas_h(IMGM_W)
+    let img: HubImage = hub_image_create(cw as U32, ch as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when img.width == 0 as U32:
+        im_m_push(out, "\"ink\":null" as Ptr)
+        return 0 - 1
+    let rc: I32 = imd_render(IMGM_W, img)
+    when rc != 0:
+        hub_image_free(img)
+        im_m_warn("document did not rasterize: a path d or points value may be malformed" as Ptr)
+        im_m_push(out, "\"ink\":null" as Ptr)
+        return 0 - 1
+    let got: I32 = im_m_ink_field_img(out, img)
+    hub_image_free(img)
+    return got
+
+# 渲染文档并缩放成指定尺寸（render / export png 共用）
+fn im_m_render_doc(out_w: I32, out_h: I32) -> HubImage:
+    let cw: I32 = imd_canvas_w(IMGM_W)
+    let ch: I32 = imd_canvas_h(IMGM_W)
+    let base: HubImage = hub_image_create(cw as U32, ch as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when base.width == 0 as U32:
+        return base
+    let rc: I32 = imd_render(IMGM_W, base)
+    when rc != 0:
+        hub_image_free(base)
+        return hub_image_create(0 as U32, 0 as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when out_w == cw && out_h == ch:
+        return base
+    let scaled: HubImage = hub_image_scale_bilinear(base, out_w, out_h)
+    hub_image_free(base)
+    return scaled
+
+# ----------------------------------------------------------------
+# 八、操作实现：文档 / 图层 / 图元 / 样式 / 删除
+# 每个 handler 返回 0 成功、-1 失败；失败细节在错误通道里。
+# 结果通道（kind/value/id）负责往 made 列表里记一条。
+# ----------------------------------------------------------------
+fn im_m_op_canvas(a: Ptr, mh: U64) -> I32:
+    let cw: I32 = im_m_opt_int(a, mh, "w" as Ptr, imd_canvas_w(IMGM_W))
+    let ch: I32 = im_m_opt_int(a, mh, "h" as Ptr, imd_canvas_h(IMGM_W))
+    when im_m_bad():
+        return 0 - 1
+    when imd_set_canvas(IMGM_W, cw, ch) != 0:
+        im_m_fail(IMGM_E_ARGS, "w", "canvas must be 16..4096 on both sides" as Ptr)
+        return 0 - 1
+    let bh: U64 = im_m_field(a, mh, "bg" as Ptr)
+    when bh != 0 as U64:
+        let bc: U32 = im_m_color(a, bh, "bg" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        imd_set_bg(IMGM_W, bc)
+    return 0
+
+fn im_m_layer_commit(a: Ptr, mh: U64, li: I32) -> I32:
+    IMGM_RKIND = 1
+    IMGM_RVAL = li
+    IMGM_RID = hub_format("L%d" as Ptr, li) as Ptr
+    let idh: U64 = im_m_field(a, mh, "id" as Ptr)
+    when idh != 0 as U64:
+        when ir_kind(a, idh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "id", "expected a string" as Ptr)
+            return 0 - 1
+        let nm: Ptr = ir_text_of(a, idh)
+        let same: I32 = 0
+        let ex: I32 = imd_sym_find(IMGM_W, nm)
+        when ex >= 0 && imd_sym_kind(IMGM_W, ex) == IMGD_K_LAYER && imd_sym_val(IMGM_W, ex) == li:
+            same = 1
+        when same == 0:
+            when imd_sym_put(IMGM_W, nm, IMGD_K_LAYER, li) != 0:
+                im_m_fail(IMGM_E_DUP, "id", hub_format("id '%s' is already in use" as Ptr, nm) as Ptr)
+                return 0 - 1
+        IMGM_RID = nm
+    else:
+        # 没给 id 时，名字顺手也登记成 id 别名（空闲才登记，重名不报错）：
+        # 模型习惯 layer_add{name:"water"} 之后用 "water" 引用，不该白跑一轮。
+        let nh: U64 = im_m_field(a, mh, "name" as Ptr)
+        when nh != 0 as U64 && ir_kind(a, nh) == IR_KIND_TEXT:
+            imd_sym_put(IMGM_W, ir_text_of(a, nh), IMGD_K_LAYER, li)
+    return 0
+
+fn im_m_blend_mode(name: Ptr) -> I32:
+    when hub_str_eq(name, "normal" as Ptr) == true:
+        return IMGD_BLEND_NORMAL
+    when hub_str_eq(name, "multiply" as Ptr) == true:
+        return IMGD_BLEND_MULTIPLY
+    when hub_str_eq(name, "screen" as Ptr) == true:
+        return IMGD_BLEND_SCREEN
+    when hub_str_eq(name, "overlay" as Ptr) == true:
+        return IMGD_BLEND_OVERLAY
+    when hub_str_eq(name, "add" as Ptr) == true:
+        return IMGD_BLEND_ADD
+    when hub_str_eq(name, "subtract" as Ptr) == true:
+        return IMGD_BLEND_SUBTRACT
+    when hub_str_eq(name, "darken" as Ptr) == true:
+        return IMGD_BLEND_DARKEN
+    when hub_str_eq(name, "lighten" as Ptr) == true:
+        return IMGD_BLEND_LIGHTEN
+    when hub_str_eq(name, "difference" as Ptr) == true:
+        return IMGD_BLEND_DIFFERENCE
+    return 0 - 1
+
+fn im_m_blend_name(mode: I32) -> Ptr:
+    when mode == IMGD_BLEND_MULTIPLY:
+        return "multiply" as Ptr
+    when mode == IMGD_BLEND_SCREEN:
+        return "screen" as Ptr
+    when mode == IMGD_BLEND_OVERLAY:
+        return "overlay" as Ptr
+    when mode == IMGD_BLEND_ADD:
+        return "add" as Ptr
+    when mode == IMGD_BLEND_SUBTRACT:
+        return "subtract" as Ptr
+    when mode == IMGD_BLEND_DARKEN:
+        return "darken" as Ptr
+    when mode == IMGD_BLEND_LIGHTEN:
+        return "lighten" as Ptr
+    when mode == IMGD_BLEND_DIFFERENCE:
+        return "difference" as Ptr
+    return "normal" as Ptr
+
+# 图层特效字段：blend / blur / brightness（给了才改）
+fn im_m_layer_style(a: Ptr, mh: U64, li: I32) -> I32:
+    let bh: U64 = im_m_field(a, mh, "blend" as Ptr)
+    when bh != 0 as U64:
+        when ir_kind(a, bh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "blend", "expected a blend mode string" as Ptr)
+            return 0 - 1
+        let md: I32 = im_m_blend_mode(ir_text_of(a, bh))
+        when md < 0:
+            im_m_fail(IMGM_E_ARGS, "blend", "blend must be normal|multiply|screen|overlay|add|subtract|darken|lighten|difference" as Ptr)
+            return 0 - 1
+        imd_layer_set_blend(IMGM_W, li, md)
+    let blh: U64 = im_m_field(a, mh, "blur" as Ptr)
+    when blh != 0 as U64:
+        let bv: F64 = im_m_opt_num(a, mh, "blur" as Ptr, 0.0)
+        when im_m_bad():
+            return 0 - 1
+        imd_layer_set_blur(IMGM_W, li, bv)
+    let brh: U64 = im_m_field(a, mh, "brightness" as Ptr)
+    when brh != 0 as U64:
+        let brv: I32 = im_m_opt_int(a, mh, "brightness" as Ptr, 0)
+        when im_m_bad():
+            return 0 - 1
+        imd_layer_set_brightness(IMGM_W, li, brv)
+    # 图层渐变：颜色、角度、中心、半径；gradient:"none" 关掉
+    let gh: U64 = im_m_field(a, mh, "gradient" as Ptr)
+    let gth: U64 = im_m_field(a, mh, "gradient_to" as Ptr)
+    let gah: U64 = im_m_field(a, mh, "gradient_at" as Ptr)
+    let grh: U64 = im_m_field(a, mh, "gradient_r" as Ptr)
+    let gangh: U64 = im_m_field(a, mh, "gradient_angle" as Ptr)
+    let gradh: U64 = im_m_field(a, mh, "gradient_radial" as Ptr)
+    when gh != 0 as U64 || gth != 0 as U64 || gah != 0 as U64 || grh != 0 as U64 || gangh != 0 as U64 || gradh != 0 as U64:
+        let kind: I32 = imd_layer_grad_kind(IMGM_W, li)
+        let ca: U32 = imd_layer_grad_a(IMGM_W, li)
+        let cb: U32 = imd_layer_grad_b(IMGM_W, li)
+        let ang: F64 = imd_layer_grad_angle(IMGM_W, li)
+        let gcx: F64 = imd_layer_grad_cx(IMGM_W, li)
+        let gcy: F64 = imd_layer_grad_cy(IMGM_W, li)
+        let gr: F64 = imd_layer_grad_r(IMGM_W, li)
+        when kind == IMGD_GRAD_NONE:
+            kind = IMGD_GRAD_LINEAR
+            ca = imd_color_pack(0 as U8, 0 as U8, 0 as U8, 255 as U8)
+            cb = imd_color_pack(0 as U8, 0 as U8, 0 as U8, 0 as U8)
+            ang = 90.0
+            gcx = imd_canvas_w(IMGM_W) as F64 / 2.0 as F64
+            gcy = imd_canvas_h(IMGM_W) as F64 / 2.0 as F64
+            gr = hub_sqrt((imd_canvas_w(IMGM_W) as F64 / 2.0 as F64) * (imd_canvas_w(IMGM_W) as F64 / 2.0 as F64) + (imd_canvas_h(IMGM_W) as F64 / 2.0 as F64) * (imd_canvas_h(IMGM_W) as F64 / 2.0 as F64))
+        when gradh != 0 as U64:
+            let rv: I32 = im_m_opt_bool(a, mh, "gradient_radial" as Ptr, 1)
+            when im_m_bad():
+                return 0 - 1
+            when rv != 0:
+                kind = IMGD_GRAD_RADIAL
+            else:
+                kind = IMGD_GRAD_LINEAR
+        when gth != 0 as U64:
+            cb = im_m_color(a, gth, "gradient_to" as Ptr)
+            when im_m_bad():
+                return 0 - 1
+        when gh != 0 as U64:
+            let cc: U32 = im_m_color(a, gh, "gradient" as Ptr)
+            when im_m_bad():
+                return 0 - 1
+            let is_none: I32 = 0
+            when ir_kind(a, gh) == IR_KIND_TEXT && imd_color_a(cc) == 0 as U8 && hub_strlen(ir_text_of(a, gh)) == 4:
+                is_none = 1
+            when is_none != 0:
+                kind = IMGD_GRAD_NONE
+            else:
+                ca = cc
+        when gangh != 0 as U64:
+            ang = im_m_opt_num(a, mh, "gradient_angle" as Ptr, 90.0)
+            when im_m_bad():
+                return 0 - 1
+        when gah != 0 as U64:
+            let v: Ptr = ptr_calloc(2, 8)
+            when im_m_opt_vec2(a, mh, "gradient_at" as Ptr, v, 0.0, 0.0) < 0:
+                ptr_free(v)
+                return 0 - 1
+            gcx = *(v as *F64)
+            gcy = *(ptr_add(v, 8) as *F64)
+            ptr_free(v)
+        when grh != 0 as U64:
+            gr = im_m_opt_num(a, mh, "gradient_r" as Ptr, 0.0)
+            when im_m_bad():
+                return 0 - 1
+        imd_layer_set_gradient(IMGM_W, li, kind, ca, cb, ang, gcx, gcy, gr)
+        when kind != IMGD_GRAD_NONE && imd_elem_count_in_layer(IMGM_W, li) > 0:
+            im_m_warn("layer gradient covers the whole canvas, not just the layer's shapes: use element gradients (fill2) to fill a shape" as Ptr)
+    return 0
+
+fn im_m_op_layer_add(a: Ptr, mh: U64) -> I32:
+    let nh: U64 = im_m_field(a, mh, "name" as Ptr)
+    let name: Ptr = 0 as Ptr
+    when nh != 0 as U64:
+        when ir_kind(a, nh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "name", "expected a string" as Ptr)
+            return 0 - 1
+        name = ir_text_of(a, nh)
+    let li: I32 = imd_layer_add(IMGM_W, name)
+    when li < 0:
+        im_m_fail(IMGM_E_LIMIT, "op", "too many layers" as Ptr)
+        return 0 - 1
+    let oh: U64 = im_m_field(a, mh, "opacity" as Ptr)
+    when oh != 0 as U64:
+        let ov: F64 = im_m_opt_num(a, mh, "opacity" as Ptr, 1.0)
+        when im_m_bad():
+            return 0 - 1
+        imd_layer_set_opacity(IMGM_W, li, ov)
+    let vh: U64 = im_m_field(a, mh, "visible" as Ptr)
+    when vh != 0 as U64:
+        let vv: I32 = im_m_opt_bool(a, mh, "visible" as Ptr, 1)
+        when im_m_bad():
+            return 0 - 1
+        imd_layer_set_visible(IMGM_W, li, vv)
+    let ath: U64 = im_m_field(a, mh, "at" as Ptr)
+    when ath != 0 as U64:
+        let at: I32 = im_m_opt_int(a, mh, "at" as Ptr, 0)
+        when im_m_bad():
+            return 0 - 1
+        let rc: I32 = imd_layer_move(IMGM_W, li, at)
+        when rc != 0:
+            im_m_fail(IMGM_E_ARGS, "at", "layer position out of range" as Ptr)
+            return 0 - 1
+    when im_m_layer_style(a, mh, li) != 0:
+        return 0 - 1
+    return im_m_layer_commit(a, mh, li)
+
+fn im_m_op_layer_set(a: Ptr, mh: U64) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    let nh: U64 = im_m_field(a, mh, "name" as Ptr)
+    when nh != 0 as U64:
+        when ir_kind(a, nh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "name", "expected a string" as Ptr)
+            return 0 - 1
+        imd_layer_set_name(IMGM_W, li, ir_text_of(a, nh))
+    let oh: U64 = im_m_field(a, mh, "opacity" as Ptr)
+    when oh != 0 as U64:
+        let ov: F64 = im_m_opt_num(a, mh, "opacity" as Ptr, 1.0)
+        when im_m_bad():
+            return 0 - 1
+        imd_layer_set_opacity(IMGM_W, li, ov)
+    let vh: U64 = im_m_field(a, mh, "visible" as Ptr)
+    when vh != 0 as U64:
+        let vv: I32 = im_m_opt_bool(a, mh, "visible" as Ptr, 1)
+        when im_m_bad():
+            return 0 - 1
+        imd_layer_set_visible(IMGM_W, li, vv)
+    when im_m_layer_style(a, mh, li) != 0:
+        return 0 - 1
+    return im_m_layer_commit(a, mh, li)
+
+fn im_m_op_layer_del(a: Ptr, mh: U64) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    when imd_layer_delete(IMGM_W, li) != 0:
+        im_m_fail(IMGM_E_KERNEL, "layer", "layer could not be deleted" as Ptr)
+        return 0 - 1
+    IMGM_RKIND = 1
+    IMGM_RVAL = li
+    IMGM_RID = hub_format("L%d" as Ptr, li) as Ptr
+    return 0
+
+fn im_m_op_layer_move(a: Ptr, mh: U64) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    let to: I32 = im_m_opt_int(a, mh, "to" as Ptr, 0 - 1)
+    when im_m_bad():
+        return 0 - 1
+    when imd_layer_move(IMGM_W, li, to) != 0:
+        im_m_fail(IMGM_E_ARGS, "to", hub_format("to must be a z position 0..%d" as Ptr, imd_layer_alive_count(IMGM_W) - 1) as Ptr)
+        return 0 - 1
+    return im_m_layer_commit(a, mh, li)
+
+fn im_m_op_layer_clear(a: Ptr, mh: U64) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    when imd_layer_clear(IMGM_W, li) != 0:
+        im_m_fail(IMGM_E_KERNEL, "layer", "layer could not be cleared" as Ptr)
+        return 0 - 1
+    return im_m_layer_commit(a, mh, li)
+
+# 点列：接受 [[x,y],...] 或扁平 [x0,y0,x1,y1,...]，写进字节池
+fn im_m_points(a: Ptr, mh: U64, ei: I32) -> I32:
+    let ph: U64 = im_m_field(a, mh, "points" as Ptr)
+    when ph == 0 as U64:
+        im_m_fail(IMGM_E_MISS, "points", "missing points" as Ptr)
+        return 0 - 1
+    when ir_kind(a, ph) != IR_KIND_SEQ:
+        im_m_fail(IMGM_E_TYPE, "points", "expected an array of points" as Ptr)
+        return 0 - 1
+    let n: I32 = ir_child_count(a, ph) as I32
+    when n < 2:
+        im_m_fail(IMGM_E_ARGS, "points", "need at least two points" as Ptr)
+        return 0 - 1
+    let txt: HubSlice = slice_create(1, 128)
+    let c0: U64 = ir_child_at(a, ph, 0)
+    let npts: I32 = 0
+    when ir_kind(a, c0) == IR_KIND_SEQ:
+        npts = n
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let ch: U64 = ir_child_at(a, ph, i)
+            let v: Ptr = ptr_calloc(2, 8)
+            when im_m_vec_at(a, ch, "points" as Ptr, 2, v) < 0:
+                ptr_free(v)
+                slice_free(txt)
+                return 0 - 1
+            im_m_push(txt, hub_format("%.6g %.6g " as Ptr, *(v as *F64), *(ptr_add(v, 8) as *F64)) as Ptr)
+            ptr_free(v)
+            i = i + 1
+    else:
+        when n % 2 != 0:
+            im_m_fail(IMGM_E_ARGS, "points", "flat point list needs an even number of numbers" as Ptr)
+            slice_free(txt)
+            return 0 - 1
+        npts = n / 2
+        let j: I32 = 0
+        loop:
+            when j >= npts:
+                break
+            let xh: U64 = ir_child_at(a, ph, j * 2)
+            let yh: U64 = ir_child_at(a, ph, j * 2 + 1)
+            when !im_m_is_num(a, xh) || !im_m_is_num(a, yh):
+                im_m_fail(IMGM_E_TYPE, "points", "flat point list must contain numbers" as Ptr)
+                slice_free(txt)
+                return 0 - 1
+            im_m_push(txt, hub_format("%.6g %.6g " as Ptr, im_m_num_of(a, xh), im_m_num_of(a, yh)) as Ptr)
+            j = j + 1
+    when npts > IMGM_MAX_POINTS:
+        im_m_fail(IMGM_E_LIMIT, "points", hub_format("too many points (max %d)" as Ptr, IMGM_MAX_POINTS) as Ptr)
+        slice_free(txt)
+        return 0 - 1
+    let off: I32 = imd_data_put(IMGM_W, txt.data, slice_len(txt))
+    let dl: I32 = slice_len(txt)
+    slice_free(txt)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_OFF, off)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_LEN, dl)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_NPTS, npts)
+    return 0
+
+# 廉价的路径语法体检：只收「命令字母 + 数字字符」且至少一个命令。
+# 不做完整解析（svg.bs 才是权威），只拦一眼就是垃圾的 d，免得它进文档后整层渲不出来。
+fn im_m_path_syntax_ok(s: Ptr, n: I32) -> I32:
+    let cmds: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(s, i))
+        when c == 77 as U8 || c == 109 as U8 || c == 76 as U8 || c == 108 as U8 || c == 72 as U8 || c == 104 as U8 || c == 86 as U8 || c == 118 as U8 || c == 67 as U8 || c == 99 as U8 || c == 83 as U8 || c == 115 as U8 || c == 81 as U8 || c == 113 as U8 || c == 84 as U8 || c == 116 as U8 || c == 65 as U8 || c == 97 as U8 || c == 90 as U8 || c == 122 as U8:
+            cmds = cmds + 1
+        else when c == 32 as U8 || c == 9 as U8 || c == 10 as U8 || c == 13 as U8 || c == 44 as U8 || c == 46 as U8 || c == 45 as U8 || c == 43 as U8 || c == 101 as U8 || c == 69 as U8 || (c >= 48 as U8 && c <= 57 as U8):
+            cmds = cmds
+        else:
+            return 0
+        i = i + 1
+    return cmds
+
+fn im_m_path_data(a: Ptr, mh: U64, ei: I32) -> I32:
+    let dh: U64 = im_m_field(a, mh, "d" as Ptr)
+    when dh == 0 as U64:
+        im_m_fail(IMGM_E_MISS, "d", "missing path data string" as Ptr)
+        return 0 - 1
+    when ir_kind(a, dh) != IR_KIND_TEXT:
+        im_m_fail(IMGM_E_TYPE, "d", "expected an SVG path string" as Ptr)
+        return 0 - 1
+    let s: Ptr = ir_text_of(a, dh)
+    let n: I32 = hub_strlen(s)
+    when n == 0:
+        im_m_fail(IMGM_E_ARGS, "d", "empty path" as Ptr)
+        return 0 - 1
+    when im_m_path_syntax_ok(s, n) == 0:
+        im_m_fail(IMGM_E_ARGS, "d", "d is not a valid SVG path (commands M L H V C S Q T A Z, numbers, commas)" as Ptr)
+        return 0 - 1
+    let off: I32 = imd_data_put(IMGM_W, s, n)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_OFF, off)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_LEN, n)
+    return 0
+
+fn im_m_elem_commit(a: Ptr, mh: U64, ei: I32) -> I32:
+    IMGM_RKIND = 2
+    IMGM_RVAL = ei
+    IMGM_RID = hub_format("e%d" as Ptr, ei) as Ptr
+    let idh: U64 = im_m_field(a, mh, "id" as Ptr)
+    when idh != 0 as U64:
+        when ir_kind(a, idh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "id", "expected a string" as Ptr)
+            return 0 - 1
+        let nm: Ptr = ir_text_of(a, idh)
+        let same: I32 = 0
+        let ex: I32 = imd_sym_find(IMGM_W, nm)
+        when ex >= 0 && imd_sym_kind(IMGM_W, ex) == IMGD_K_ELEM && imd_sym_val(IMGM_W, ex) == ei:
+            same = 1
+        when same == 0:
+            when imd_sym_put(IMGM_W, nm, IMGD_K_ELEM, ei) != 0:
+                im_m_fail(IMGM_E_DUP, "id", hub_format("id '%s' is already in use" as Ptr, nm) as Ptr)
+                return 0 - 1
+        IMGM_RID = nm
+    return 0
+
+# 图元公共流程：新建元素 → 几何 → 样式 → 登记 id
+fn im_m_shape(a: Ptr, mh: U64, kind: I32) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    let ei: I32 = imd_elem_new(IMGM_W, kind, li)
+    when ei < 0:
+        im_m_fail(IMGM_E_KERNEL, "op", "element could not be created (element limit?)" as Ptr)
+        return 0 - 1
+    when kind == IMGD_RECT:
+        let x: F64 = im_m_req_num(a, mh, "x" as Ptr)
+        let y: F64 = im_m_req_num(a, mh, "y" as Ptr)
+        let ww: F64 = im_m_req_num(a, mh, "w" as Ptr)
+        let hh: F64 = im_m_req_num(a, mh, "h" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        when ww < 0.0 || hh < 0.0:
+            im_m_fail(IMGM_E_ARGS, "w", "rect w/h must be >= 0" as Ptr)
+            return 0 - 1
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G, x)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, y)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, ww)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 24, hh)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_RX, im_m_opt_num(a, mh, "rx" as Ptr, 0.0))
+        imd_elem_set_f64(IMGM_W, ei, IMGE_RY, im_m_opt_num(a, mh, "ry" as Ptr, 0.0))
+        when im_m_bad():
+            return 0 - 1
+    else when kind == IMGD_CIRCLE:
+        let cx: F64 = im_m_req_num(a, mh, "cx" as Ptr)
+        let cy: F64 = im_m_req_num(a, mh, "cy" as Ptr)
+        let r: F64 = im_m_req_num(a, mh, "r" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        when r < 0.0:
+            im_m_fail(IMGM_E_ARGS, "r", "circle r must be >= 0" as Ptr)
+            return 0 - 1
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G, cx)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, cy)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, r)
+    else when kind == IMGD_ELLIPSE:
+        let cx2: F64 = im_m_req_num(a, mh, "cx" as Ptr)
+        let cy2: F64 = im_m_req_num(a, mh, "cy" as Ptr)
+        let rx: F64 = im_m_req_num(a, mh, "rx" as Ptr)
+        let ry: F64 = im_m_req_num(a, mh, "ry" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G, cx2)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, cy2)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_RX, rx)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_RY, ry)
+    else when kind == IMGD_LINE:
+        let x1: F64 = im_m_req_num(a, mh, "x1" as Ptr)
+        let y1: F64 = im_m_req_num(a, mh, "y1" as Ptr)
+        let x2: F64 = im_m_req_num(a, mh, "x2" as Ptr)
+        let y2: F64 = im_m_req_num(a, mh, "y2" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G, x1)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, y1)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, x2)
+        imd_elem_set_f64(IMGM_W, ei, IMGE_G + 24, y2)
+        # 线没有填充：没给 stroke 就默认黑描边，否则这条线什么也画不出来
+        imd_elem_set_flag(IMGM_W, ei, IMGD_F_FILL, 0)
+        when im_m_field(a, mh, "stroke" as Ptr) == 0 as U64:
+            imd_elem_set_stroke(IMGM_W, ei, imd_color_pack(0 as U8, 0 as U8, 0 as U8, 255 as U8))
+            imd_elem_set_flag(IMGM_W, ei, IMGD_F_STROKE, 1)
+    else when kind == IMGD_POLYLINE || kind == IMGD_POLYGON:
+        when im_m_points(a, mh, ei) != 0:
+            return 0 - 1
+        when kind == IMGD_POLYLINE:
+            imd_elem_set_flag(IMGM_W, ei, IMGD_F_FILL, 0)
+            when im_m_field(a, mh, "stroke" as Ptr) == 0 as U64:
+                imd_elem_set_stroke(IMGM_W, ei, imd_color_pack(0 as U8, 0 as U8, 0 as U8, 255 as U8))
+                imd_elem_set_flag(IMGM_W, ei, IMGD_F_STROKE, 1)
+    else when kind == IMGD_PATH:
+        when im_m_path_data(a, mh, ei) != 0:
+            return 0 - 1
+    else:
+        im_m_fail(IMGM_E_OP, "op", "unknown element kind" as Ptr)
+        return 0 - 1
+    when im_m_style_apply(a, mh, ei) != 0:
+        return 0 - 1
+    return im_m_elem_commit(a, mh, ei)
+
+# 通用原地更新：给了哪个字段就改哪个（几何按元素种类解释），样式字段同 style。
+# 元素种类不变；要换种类就 delete + 重画（同一批里是原子的）。
+fn im_m_op_update(a: Ptr, mh: U64) -> I32:
+    let ei: I32 = im_m_elem_ref(a, mh, "id" as Ptr)
+    when ei < 0:
+        return 0 - 1
+    let k: I32 = imd_elem_kind(IMGM_W, ei)
+    when im_m_field(a, mh, "x" as Ptr) != 0 as U64:
+        let v: F64 = im_m_opt_num(a, mh, "x" as Ptr, 0.0)
+        when k == IMGD_RECT:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G, v)
+        else when k == IMGD_IMAGE || k == IMGD_TEXT:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G, v)
+    when im_m_field(a, mh, "y" as Ptr) != 0 as U64:
+        let v2: F64 = im_m_opt_num(a, mh, "y" as Ptr, 0.0)
+        when k == IMGD_RECT || k == IMGD_IMAGE || k == IMGD_TEXT:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, v2)
+    when im_m_field(a, mh, "w" as Ptr) != 0 as U64:
+        let v3: F64 = im_m_opt_num(a, mh, "w" as Ptr, 0.0)
+        when k == IMGD_RECT || k == IMGD_IMAGE:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, v3)
+    when im_m_field(a, mh, "h" as Ptr) != 0 as U64:
+        let v4: F64 = im_m_opt_num(a, mh, "h" as Ptr, 0.0)
+        when k == IMGD_RECT || k == IMGD_IMAGE:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G + 24, v4)
+    when im_m_field(a, mh, "cx" as Ptr) != 0 as U64:
+        let v5: F64 = im_m_opt_num(a, mh, "cx" as Ptr, 0.0)
+        when k == IMGD_CIRCLE || k == IMGD_ELLIPSE:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G, v5)
+    when im_m_field(a, mh, "cy" as Ptr) != 0 as U64:
+        let v6: F64 = im_m_opt_num(a, mh, "cy" as Ptr, 0.0)
+        when k == IMGD_CIRCLE || k == IMGD_ELLIPSE:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, v6)
+    when im_m_field(a, mh, "r" as Ptr) != 0 as U64:
+        let v7: F64 = im_m_opt_num(a, mh, "r" as Ptr, 0.0)
+        when k == IMGD_CIRCLE:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, v7)
+    when im_m_field(a, mh, "rx" as Ptr) != 0 as U64:
+        let v8: F64 = im_m_opt_num(a, mh, "rx" as Ptr, 0.0)
+        when k == IMGD_RECT:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_RX, v8)
+        else when k == IMGD_ELLIPSE:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_RX, v8)
+    when im_m_field(a, mh, "ry" as Ptr) != 0 as U64:
+        let v9: F64 = im_m_opt_num(a, mh, "ry" as Ptr, 0.0)
+        when k == IMGD_RECT:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_RY, v9)
+        else when k == IMGD_ELLIPSE:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_RY, v9)
+    when im_m_field(a, mh, "size" as Ptr) != 0 as U64:
+        let v10: F64 = im_m_opt_num(a, mh, "size" as Ptr, 24.0)
+        when k == IMGD_TEXT:
+            imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, v10)
+    when im_m_field(a, mh, "text" as Ptr) != 0 as U64:
+        let th: U64 = im_m_field(a, mh, "text" as Ptr)
+        when k == IMGD_TEXT && ir_kind(a, th) == IR_KIND_TEXT:
+            let tp: Ptr = ir_text_of(a, th)
+            let tl: I32 = hub_strlen(tp)
+            let off: I32 = imd_data_put(IMGM_W, tp, tl)
+            imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_OFF, off)
+            imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_LEN, tl)
+    when im_m_field(a, mh, "d" as Ptr) != 0 as U64:
+        when k == IMGD_PATH:
+            when im_m_path_data(a, mh, ei) != 0:
+                return 0 - 1
+    when im_m_field(a, mh, "points" as Ptr) != 0 as U64:
+        when k == IMGD_POLYLINE || k == IMGD_POLYGON:
+            when im_m_points(a, mh, ei) != 0:
+                return 0 - 1
+    when im_m_bad():
+        return 0 - 1
+    when im_m_style_apply(a, mh, ei) != 0:
+        return 0 - 1
+    return im_m_elem_commit(a, mh, ei)
+
+fn im_m_op_style(a: Ptr, mh: U64) -> I32:
+    let ei: I32 = im_m_elem_ref(a, mh, "id" as Ptr)
+    when ei < 0:
+        return 0 - 1
+    when im_m_style_apply(a, mh, ei) != 0:
+        return 0 - 1
+    return im_m_elem_commit(a, mh, ei)
+
+fn im_m_op_delete(a: Ptr, mh: U64) -> I32:
+    let ei: I32 = im_m_elem_ref(a, mh, "id" as Ptr)
+    when ei < 0:
+        return 0 - 1
+    imd_elem_delete(IMGM_W, ei)
+    IMGM_RKIND = 2
+    IMGM_RVAL = ei
+    IMGM_RID = hub_format("e%d" as Ptr, ei) as Ptr
+    return 0
+
+# 导入 SVG：data=<文本> 或 path=<文件>；layer 给了就并进该层，否则顶层 <g> 各成一层
+fn im_m_op_import(a: Ptr, mh: U64) -> I32:
+    let datah: U64 = im_m_field(a, mh, "data" as Ptr)
+    let pathh: U64 = im_m_field(a, mh, "path" as Ptr)
+    when datah == 0 as U64 && pathh == 0 as U64:
+        im_m_fail(IMGM_E_MISS, "data", "give data=<svg text> or path=<file>" as Ptr)
+        return 0 - 1
+    let target: I32 = 0 - 1
+    let lh: U64 = im_m_field(a, mh, "layer" as Ptr)
+    when lh != 0 as U64:
+        target = im_m_layer_ref(a, mh)
+        when target < 0:
+            return 0 - 1
+    let name: Ptr = im_m_opt_text(a, mh, "name" as Ptr)
+    when im_m_bad():
+        return 0 - 1
+    let empty: I32 = 0
+    when imd_layer_alive_count(IMGM_W) == 0 && imd_elem_alive_count(IMGM_W) == 0:
+        empty = 1
+    let resize: I32 = im_m_opt_bool(a, mh, "resize" as Ptr, empty)
+    when im_m_bad():
+        return 0 - 1
+    let data: Ptr = 0 as Ptr
+    let dn: I32 = 0
+    let from_file: I32 = 0
+    when datah != 0 as U64:
+        when ir_kind(a, datah) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "data", "expected SVG text" as Ptr)
+            return 0 - 1
+        data = ir_text_of(a, datah)
+        dn = hub_strlen(data)
+    else:
+        when ir_kind(a, pathh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "path", "expected a file path" as Ptr)
+            return 0 - 1
+        let path: Ptr = ir_text_of(a, pathh)
+        let np: Ptr = ptr_calloc(1, 4)
+        data = hub_file_read_all(path, 33554432, np)
+        dn = ptr_read_i32(np)
+        ptr_free(np)
+        from_file = 1
+        when data == 0 as Ptr:
+            im_m_fail(IMGM_E_ARGS, "path", "could not read the SVG file" as Ptr)
+            return 0 - 1
+        when name == 0 as Ptr:
+            name = path
+    let l0: I32 = imd_layer_count(IMGM_W)
+    let out: Ptr = ptr_calloc(4, 4)
+    let rc: I32 = imd_import_svg(IMGM_W, data, dn, target, name, resize, out)
+    when from_file != 0:
+        ptr_free(data)
+    when rc != 0:
+        ptr_free(out)
+        im_m_fail(IMGM_E_ARGS, "data", "not a parseable SVG" as Ptr)
+        return 0 - 1
+    let nl: I32 = ptr_read_i32(out)
+    let ne: I32 = ptr_read_i32(ptr_add(out, 4))
+    let nsk: I32 = ptr_read_i32(ptr_add(out, 8))
+    ptr_free(out)
+    when nsk > 0:
+        im_m_warn(hub_format("import skipped %d unsupported element(s)" as Ptr, nsk) as Ptr)
+    when ne == 0 && nl == 0:
+        im_m_warn("import made nothing: empty SVG or only unsupported elements" as Ptr)
+    when nl > 0:
+        IMGM_RKIND = 1
+        IMGM_RVAL = l0
+        IMGM_RID = hub_format("L%d" as Ptr, l0) as Ptr
+    else when target >= 0:
+        IMGM_RKIND = 1
+        IMGM_RVAL = target
+        IMGM_RID = hub_format("L%d" as Ptr, target) as Ptr
+    return 0
+
+fn im_m_op_duplicate(a: Ptr, mh: U64) -> I32:
+    let ei: I32 = im_m_elem_ref(a, mh, "id" as Ptr)
+    when ei < 0:
+        return 0 - 1
+    let li: I32 = imd_elem_layer(IMGM_W, ei)
+    let lh: U64 = im_m_field(a, mh, "layer" as Ptr)
+    when lh != 0 as U64:
+        li = im_m_layer_ref(a, mh)
+        when li < 0:
+            return 0 - 1
+    let ni: I32 = imd_elem_clone(IMGM_W, ei, li)
+    when ni < 0:
+        im_m_fail(IMGM_E_KERNEL, "id", "could not duplicate the element (element limit?)" as Ptr)
+        return 0 - 1
+    # 可选的偏移与变换：复制出来的元素再叠一层
+    let at: U64 = im_m_field(a, mh, "at" as Ptr)
+    let rot: U64 = im_m_field(a, mh, "rot" as Ptr)
+    let sc: U64 = im_m_field(a, mh, "scale" as Ptr)
+    when at != 0 as U64 || rot != 0 as U64 || sc != 0 as U64:
+        let v: Ptr = ptr_calloc(2, 8)
+        *(v as *F64) = 0.0
+        *(ptr_add(v, 8) as *F64) = 0.0
+        when at != 0 as U64:
+            when im_m_opt_vec2(a, mh, "at" as Ptr, v, 0.0, 0.0) < 0:
+                ptr_free(v)
+                return 0 - 1
+        let tx: F64 = *(v as *F64)
+        let ty: F64 = *(ptr_add(v, 8) as *F64)
+        let rv: F64 = im_m_opt_num(a, mh, "rot" as Ptr, 0.0)
+        *(v as *F64) = 1.0
+        *(ptr_add(v, 8) as *F64) = 1.0
+        when sc != 0 as U64:
+            when im_m_opt_vec2(a, mh, "scale" as Ptr, v, 1.0, 1.0) < 0:
+                ptr_free(v)
+                return 0 - 1
+        let sx: F64 = *(v as *F64)
+        let sy: F64 = *(ptr_add(v, 8) as *F64)
+        ptr_free(v)
+        let rad: F64 = rv * 3.141592653589793 as F64 / 180.0 as F64
+        let cs: F64 = hub_cos(rad)
+        let sn: F64 = hub_sin(rad)
+        imd_elem_compose(IMGM_W, ni, cs * sx, sn * sx, 0.0 - sn * sy, cs * sy, tx, ty)
+    # 新 id 走 as 字段（id 是源元素的引用，不能拿来命名副本）
+    IMGM_RKIND = 2
+    IMGM_RVAL = ni
+    IMGM_RID = hub_format("e%d" as Ptr, ni) as Ptr
+    let ash: U64 = im_m_field(a, mh, "as" as Ptr)
+    when ash != 0 as U64:
+        when ir_kind(a, ash) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "as", "expected a string" as Ptr)
+            return 0 - 1
+        let nm: Ptr = ir_text_of(a, ash)
+        let ex: I32 = imd_sym_find(IMGM_W, nm)
+        let same: I32 = 0
+        when ex >= 0 && imd_sym_kind(IMGM_W, ex) == IMGD_K_ELEM && imd_sym_val(IMGM_W, ex) == ni:
+            same = 1
+        when same == 0:
+            when imd_sym_put(IMGM_W, nm, IMGD_K_ELEM, ni) != 0:
+                im_m_fail(IMGM_E_DUP, "as", hub_format("id '%s' is already in use" as Ptr, nm) as Ptr)
+                return 0 - 1
+        IMGM_RID = nm
+    return 0
+
+fn im_m_op_move(a: Ptr, mh: U64) -> I32:
+    let ei: I32 = im_m_elem_ref(a, mh, "id" as Ptr)
+    when ei < 0:
+        return 0 - 1
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    imd_elem_set_i32(IMGM_W, ei, IMGE_LAYER, li)
+    return im_m_elem_commit(a, mh, ei)
+
+# 校验 bytes 是能解开的 PNG，然后作为位图元素放进图层；返回元素下标
+fn im_m_put_png_elem(a: Ptr, mh: U64, layer: I32, png: Ptr, png_n: I32) -> I32:
+    when png == 0 as Ptr || png_n <= 0:
+        im_m_fail(IMGM_E_ARGS, "path", "empty image data" as Ptr)
+        return 0 - 1
+    let cell: Ptr = png_decode(png, png_n)
+    when cell == 0 as Ptr:
+        im_m_fail(IMGM_E_TYPE, "path", "not a decodable PNG" as Ptr)
+        return 0 - 1
+    let iw: I32 = (*(cell as *HubImage)).width as I32
+    let ih: I32 = (*(cell as *HubImage)).height as I32
+    hub_image_free(*(cell as *HubImage))
+    ptr_free(cell)
+    let off: I32 = imd_data_put(IMGM_W, png, png_n)
+    let ei: I32 = imd_elem_new(IMGM_W, IMGD_IMAGE, layer)
+    when ei < 0:
+        im_m_fail(IMGM_E_KERNEL, "op", "element could not be created (element limit?)" as Ptr)
+        return 0 - 1
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_OFF, off)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_LEN, png_n)
+    # 目标框：x/y/w/h；w/h 缺省用图片原始尺寸，at=[x,y] 也可给位置
+    let x: F64 = im_m_opt_num(a, mh, "x" as Ptr, 0.0)
+    let y: F64 = im_m_opt_num(a, mh, "y" as Ptr, 0.0)
+    let bw: F64 = im_m_opt_num(a, mh, "w" as Ptr, iw as F64)
+    let bh: F64 = im_m_opt_num(a, mh, "h" as Ptr, ih as F64)
+    when im_m_bad():
+        return 0 - 1
+    let ath: U64 = im_m_field(a, mh, "at" as Ptr)
+    when ath != 0 as U64:
+        let v: Ptr = ptr_calloc(2, 8)
+        when im_m_opt_vec2(a, mh, "at" as Ptr, v, 0.0, 0.0) < 0:
+            ptr_free(v)
+            return 0 - 1
+        x = *(v as *F64)
+        y = *(ptr_add(v, 8) as *F64)
+        ptr_free(v)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_G, x)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, y)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, bw)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_G + 24, bh)
+    let oh: U64 = im_m_field(a, mh, "opacity" as Ptr)
+    when oh != 0 as U64:
+        let ov: F64 = im_m_opt_num(a, mh, "opacity" as Ptr, 1.0)
+        when im_m_bad():
+            return 0 - 1
+        imd_elem_set_f64(IMGM_W, ei, IMGE_OPACITY, im_m_clamp_f(ov, 0.0, 1.0))
+    return im_m_elem_commit(a, mh, ei)
+
+# 位图元素：path=<png 文件> 或 base64=<png 数据>
+fn im_m_op_image(a: Ptr, mh: U64) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    let pathh: U64 = im_m_field(a, mh, "path" as Ptr)
+    when pathh != 0 as U64:
+        when ir_kind(a, pathh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "path", "expected a file path" as Ptr)
+            return 0 - 1
+        let path: Ptr = ir_text_of(a, pathh)
+        let np: Ptr = ptr_calloc(1, 4)
+        let buf: Ptr = hub_file_read_all(path, 67108864, np)
+        let bn: I32 = ptr_read_i32(np)
+        ptr_free(np)
+        when buf == 0 as Ptr:
+            im_m_fail(IMGM_E_ARGS, "path", "could not read the image file" as Ptr)
+            return 0 - 1
+        let rc: I32 = im_m_put_png_elem(a, mh, li, buf, bn)
+        ptr_free(buf)
+        return rc
+    let b64h: U64 = im_m_field(a, mh, "base64" as Ptr)
+    when b64h != 0 as U64:
+        when ir_kind(a, b64h) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "base64", "expected a base64 string" as Ptr)
+            return 0 - 1
+        let dec: HubSlice = base64_decode(ir_text_of(a, b64h))
+        when dec.data == 0 as Ptr:
+            im_m_fail(IMGM_E_ARGS, "base64", "invalid base64" as Ptr)
+            return 0 - 1
+        let rc2: I32 = im_m_put_png_elem(a, mh, li, dec.data, slice_len(dec))
+        slice_free(dec)
+        return rc2
+    im_m_fail(IMGM_E_MISS, "path", "give path=<png file> or base64=<png data>" as Ptr)
+    return 0 - 1
+
+fn im_m_ext_format(path: Ptr) -> Ptr:
+    let e: Ptr = im_m_ext(path)
+    when hub_str_eq(e, ".md" as Ptr) == true || hub_str_eq(e, ".markdown" as Ptr) == true:
+        return "markdown" as Ptr
+    when hub_str_eq(e, ".htm" as Ptr) == true || hub_str_eq(e, ".html" as Ptr) == true:
+        return "html" as Ptr
+    when hub_str_eq(e, ".rst" as Ptr) == true:
+        return "rst" as Ptr
+    when hub_str_eq(e, ".yml" as Ptr) == true:
+        return "yaml" as Ptr
+    when hub_str_eq(e, ".tex" as Ptr) == true:
+        return "latex" as Ptr
+    when hub_str_eq(e, ".txt" as Ptr) == true:
+        return "markdown" as Ptr
+    when hub_str_eq(e, ".svg" as Ptr) == true:
+        return "svg" as Ptr
+    when hub_str_eq(e, ".dxf" as Ptr) == true:
+        return "dxf" as Ptr
+    when hub_str_eq(e, ".json" as Ptr) == true:
+        return "json" as Ptr
+    when hub_str_eq(e, ".csv" as Ptr) == true:
+        return "csv" as Ptr
+    when hub_str_eq(e, ".toml" as Ptr) == true:
+        return "toml" as Ptr
+    when hub_str_eq(e, ".ini" as Ptr) == true:
+        return "ini" as Ptr
+    when hub_str_eq(e, ".xml" as Ptr) == true:
+        return "xml" as Ptr
+    when hub_str_eq(e, ".mmd" as Ptr) == true:
+        return "mermaid" as Ptr
+    when hub_str_eq(e, ".json5" as Ptr) == true:
+        return "json5" as Ptr
+    when hub_str_eq(e, ".jsonc" as Ptr) == true:
+        return "jsonc" as Ptr
+    # 兜底：去掉点当格式名（含 .yaml .json 这类本来同名的）
+    when hub_strlen(e) > 1:
+        return ptr_add(e, 1)
+    return "markdown" as Ptr
+
+# 编解码器是显式注册的（注册表是全局链表，重复注册回 -1 无害）。
+# 注册表存的是 Codec 的地址，而 `X_codec()` 是临时值：直接 codec_register(X_codec())
+# 会把链头指到调用者的栈帧，函数一返回就是野指针（实测 paste 当场段错误）。
+# 所以先拷进堆单元，再用指向堆的 view 注册。
+fn im_m_reg_codec(c: Codec) -> Void:
+    let cell: Ptr = ptr_calloc(1, HUB_CODEC_SIZE as U64)
+    ptr_memcpy(cell, c as Ptr, HUB_CODEC_SIZE as U64)
+    codec_register(cell as Codec)
+    return
+
+# paste 要把文档解码成统一 IR，这里按格式名把常用的那批挂上。
+fn im_m_ensure_codec(fmt: Ptr) -> Void:
+    when codec_find(fmt) != 0:
+        return
+    let _r: I32 = 0
+    when hub_str_eq(fmt, "markdown" as Ptr) == true || hub_str_eq(fmt, "txt" as Ptr) == true:
+        im_m_reg_codec(markdown_codec())
+    when hub_str_eq(fmt, "commonmark" as Ptr) == true:
+        im_m_reg_codec(commonmark_codec())
+    when hub_str_eq(fmt, "gfm" as Ptr) == true:
+        im_m_reg_codec(gfm_codec())
+    when hub_str_eq(fmt, "html" as Ptr) == true || hub_str_eq(fmt, "xhtml" as Ptr) == true:
+        im_m_reg_codec(html_codec())
+    when hub_str_eq(fmt, "json" as Ptr) == true:
+        im_m_reg_codec(json_codec())
+    when hub_str_eq(fmt, "json5" as Ptr) == true:
+        im_m_reg_codec(json5_codec())
+    when hub_str_eq(fmt, "csv" as Ptr) == true:
+        im_m_reg_codec(csv_codec())
+    when hub_str_eq(fmt, "tsv" as Ptr) == true:
+        im_m_reg_codec(tsv_codec())
+    when hub_str_eq(fmt, "ini" as Ptr) == true:
+        im_m_reg_codec(ini_codec())
+    when hub_str_eq(fmt, "toml" as Ptr) == true:
+        im_m_reg_codec(toml_codec())
+    when hub_str_eq(fmt, "yaml" as Ptr) == true:
+        im_m_reg_codec(yaml_codec())
+    when hub_str_eq(fmt, "xml" as Ptr) == true:
+        im_m_reg_codec(xml_codec())
+    when hub_str_eq(fmt, "rst" as Ptr) == true:
+        im_m_reg_codec(rst_codec())
+    when hub_str_eq(fmt, "latex" as Ptr) == true:
+        im_m_reg_codec(latex_codec())
+    when hub_str_eq(fmt, "org" as Ptr) == true:
+        im_m_reg_codec(org_codec())
+    when hub_str_eq(fmt, "asciidoc" as Ptr) == true:
+        im_m_reg_codec(asciidoc_codec())
+    when hub_str_eq(fmt, "table_md" as Ptr) == true:
+        im_m_reg_codec(table_md_codec())
+    when hub_str_eq(fmt, "mermaid" as Ptr) == true:
+        im_m_reg_codec(mermaid_codec())
+    when hub_str_eq(fmt, "svg" as Ptr) == true:
+        im_m_reg_codec(svg_codec())
+    when hub_str_eq(fmt, "dxf" as Ptr) == true:
+        im_m_reg_codec(dxf_codec())
+    return
+
+# 把一份文档渲染成位图并贴进图层：path=<文档文件>，format 缺省按扩展名。
+# 走 L5 的文档渲染管道（排版在无限画布上，宽度可配），字体默认用仓里的资源。
+fn im_m_op_paste(a: Ptr, mh: U64) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    let pathh: U64 = im_m_field(a, mh, "path" as Ptr)
+    when pathh == 0 as U64 || ir_kind(a, pathh) != IR_KIND_TEXT:
+        im_m_fail(IMGM_E_MISS, "path", "paste needs path=<document file>" as Ptr)
+        return 0 - 1
+    let path: Ptr = ir_text_of(a, pathh)
+    let fmt: Ptr = im_m_opt_text(a, mh, "format" as Ptr)
+    when im_m_bad():
+        return 0 - 1
+    when fmt == 0 as Ptr:
+        fmt = im_m_ext_format(path)
+    im_m_ensure_codec(fmt)
+    let width: I32 = im_m_opt_int(a, mh, "width" as Ptr, imd_canvas_w(IMGM_W))
+    let maxh: I32 = im_m_opt_int(a, mh, "max_height" as Ptr, 20000)
+    let font: Ptr = im_m_opt_text(a, mh, "font" as Ptr)
+    when im_m_bad():
+        return 0 - 1
+    when font == 0 as Ptr || hub_strlen(font) == 0:
+        font = IMGM_FONT
+    let np: Ptr = ptr_calloc(1, 4)
+    let data: Ptr = hub_file_read_all(path, 67108864, np)
+    let dn: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr:
+        im_m_fail(IMGM_E_ARGS, "path", "could not read the document file" as Ptr)
+        return 0 - 1
+    # 渲染配置 JSON：宽度、字体、高度上限
+    let cfg: HubSlice = slice_create(1 as U8, 256)
+    im_m_push(cfg, hub_format("{\"canvas\":{\"width\":%d,\"max_height\":%d},\"text\":{\"font\":" as Ptr, imd_clamp_i(width, 64, 4096), imd_clamp_i(maxh, 64, 20000)) as Ptr)
+    json_write_quoted(cfg, font)
+    let bgh: U64 = im_m_field(a, mh, "bg" as Ptr)
+    when bgh != 0 as U64:
+        let bc: U32 = im_m_color(a, bgh, "bg" as Ptr)
+        when im_m_bad():
+            return 0 - 1
+        # 文档页底色是 0xRRGGBB（无 alpha）
+        im_m_push(cfg, hub_format(",\"page\":{\"bg\":%d}" as Ptr, ((imd_color_r(bc) as I32) << 16) | ((imd_color_g(bc) as I32) << 8) | imd_color_b(bc) as I32) as Ptr)
+    im_m_push(cfg, "}" as Ptr)
+    let cell: Ptr = ptr_calloc(1, 56)
+    let rc: I32 = renderdoc_pipe_convert(fmt, data, dn, cfg.data, slice_len(cfg), cell)
+    slice_free(cfg)
+    ptr_free(data)
+    when rc != 0:
+        ptr_free(cell)
+        im_m_fail(IMGM_E_ARGS, "path", hub_format("could not render the document as '%s' (unsupported format, bad file or missing font)" as Ptr, fmt) as Ptr)
+        return 0 - 1
+    let png: HubSlice = *(cell as *HubSlice)
+    let rc2: I32 = im_m_put_png_elem(a, mh, li, png.data, slice_len(png))
+    slice_free(png)
+    ptr_free(cell)
+    return rc2
+
+# 文本元素：text=<内容>，x/y 是基线起点，size 字号；颜色走 fill
+fn im_m_op_text(a: Ptr, mh: U64) -> I32:
+    let li: I32 = im_m_layer_ref(a, mh)
+    when li < 0:
+        return 0 - 1
+    let th: U64 = im_m_field(a, mh, "text" as Ptr)
+    when th == 0 as U64 || ir_kind(a, th) != IR_KIND_TEXT:
+        im_m_fail(IMGM_E_MISS, "text", "text needs text=<string>" as Ptr)
+        return 0 - 1
+    let tp: Ptr = ir_text_of(a, th)
+    let tl: I32 = hub_strlen(tp)
+    when tl == 0:
+        im_m_fail(IMGM_E_ARGS, "text", "empty text" as Ptr)
+        return 0 - 1
+    let ei: I32 = imd_elem_new(IMGM_W, IMGD_TEXT, li)
+    when ei < 0:
+        im_m_fail(IMGM_E_KERNEL, "op", "element could not be created (element limit?)" as Ptr)
+        return 0 - 1
+    let off: I32 = imd_data_put(IMGM_W, tp, tl)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_OFF, off)
+    imd_elem_set_i32(IMGM_W, ei, IMGE_DATA_LEN, tl)
+    let x: F64 = im_m_opt_num(a, mh, "x" as Ptr, 0.0)
+    let y: F64 = im_m_opt_num(a, mh, "y" as Ptr, 0.0)
+    let size: F64 = im_m_opt_num(a, mh, "size" as Ptr, 24.0)
+    when im_m_bad():
+        return 0 - 1
+    let ath: U64 = im_m_field(a, mh, "at" as Ptr)
+    when ath != 0 as U64:
+        let v: Ptr = ptr_calloc(2, 8)
+        when im_m_opt_vec2(a, mh, "at" as Ptr, v, 0.0, 0.0) < 0:
+            ptr_free(v)
+            return 0 - 1
+        x = *(v as *F64)
+        y = *(ptr_add(v, 8) as *F64)
+        ptr_free(v)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_G, x)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_G + 8, y)
+    imd_elem_set_f64(IMGM_W, ei, IMGE_G + 16, size)
+    let fh2: U64 = im_m_field(a, mh, "fill" as Ptr)
+    when fh2 == 0 as U64:
+        imd_elem_set_fill(IMGM_W, ei, imd_color_pack(0 as U8, 0 as U8, 0 as U8, 255 as U8))
+    when im_m_style_apply(a, mh, ei) != 0:
+        return 0 - 1
+    return im_m_elem_commit(a, mh, ei)
+
+fn im_m_dispatch(a: Ptr, mh: U64, name: Ptr) -> I32:
+    when hub_str_eq(name, "canvas" as Ptr) == true:
+        return im_m_op_canvas(a, mh)
+    when hub_str_eq(name, "layer_add" as Ptr) == true:
+        return im_m_op_layer_add(a, mh)
+    when hub_str_eq(name, "layer_set" as Ptr) == true:
+        return im_m_op_layer_set(a, mh)
+    when hub_str_eq(name, "layer_del" as Ptr) == true:
+        return im_m_op_layer_del(a, mh)
+    when hub_str_eq(name, "layer_move" as Ptr) == true:
+        return im_m_op_layer_move(a, mh)
+    when hub_str_eq(name, "layer_clear" as Ptr) == true:
+        return im_m_op_layer_clear(a, mh)
+    when hub_str_eq(name, "rect" as Ptr) == true:
+        return im_m_shape(a, mh, IMGD_RECT)
+    when hub_str_eq(name, "circle" as Ptr) == true:
+        return im_m_shape(a, mh, IMGD_CIRCLE)
+    when hub_str_eq(name, "ellipse" as Ptr) == true:
+        return im_m_shape(a, mh, IMGD_ELLIPSE)
+    when hub_str_eq(name, "line" as Ptr) == true:
+        return im_m_shape(a, mh, IMGD_LINE)
+    when hub_str_eq(name, "polyline" as Ptr) == true:
+        return im_m_shape(a, mh, IMGD_POLYLINE)
+    when hub_str_eq(name, "polygon" as Ptr) == true:
+        return im_m_shape(a, mh, IMGD_POLYGON)
+    when hub_str_eq(name, "path" as Ptr) == true:
+        return im_m_shape(a, mh, IMGD_PATH)
+    when hub_str_eq(name, "style" as Ptr) == true:
+        return im_m_op_style(a, mh)
+    when hub_str_eq(name, "update" as Ptr) == true:
+        return im_m_op_update(a, mh)
+    when hub_str_eq(name, "delete" as Ptr) == true:
+        return im_m_op_delete(a, mh)
+    when hub_str_eq(name, "import" as Ptr) == true:
+        return im_m_op_import(a, mh)
+    when hub_str_eq(name, "duplicate" as Ptr) == true:
+        return im_m_op_duplicate(a, mh)
+    when hub_str_eq(name, "move" as Ptr) == true:
+        return im_m_op_move(a, mh)
+    when hub_str_eq(name, "image" as Ptr) == true:
+        return im_m_op_image(a, mh)
+    when hub_str_eq(name, "paste" as Ptr) == true:
+        return im_m_op_paste(a, mh)
+    when hub_str_eq(name, "text" as Ptr) == true:
+        return im_m_op_text(a, mh)
+    return im_m_fail(IMGM_E_OP, "op", hub_format("unknown op '%s'" as Ptr, name) as Ptr)
+
+# ----------------------------------------------------------------
+# 九、made 列表与单个操作的应用
+# ----------------------------------------------------------------
+fn im_m_made_push(made: HubSlice, id: Ptr, kind: I32, val: I32) -> Void:
+    IMGM_MADE_N = IMGM_MADE_N + 1
+    when slice_len(made) > 0:
+        slice_wbyte(made, 44)   # ','
+    im_m_push(made, "[" as Ptr)
+    json_write_quoted(made, id)
+    let kn: Ptr = "layer" as Ptr
+    when kind == 2:
+        kn = "elem" as Ptr
+    im_m_push(made, hub_format(",\"%s\",%d]" as Ptr, kn, val) as Ptr)
+    return
+
+fn im_m_apply_one(a: Ptr, mh: U64, i: I32, made: HubSlice) -> I32:
+    im_m_clear_err()
+    IMGM_RKIND = 0
+    IMGM_RVAL = 0 - 1
+    IMGM_RID = 0 as Ptr
+    IMGM_OP_I = i
+    IMGM_OP_NAME = "?" as Ptr
+    let oh: U64 = im_m_field(a, mh, "op" as Ptr)
+    when oh == 0 as U64 || ir_kind(a, oh) != IR_KIND_TEXT:
+        im_m_fail(IMGM_E_ARGS, "op", "each op needs a string field 'op'" as Ptr)
+        return 0 - 1
+    let name: Ptr = ir_text_of(a, oh)
+    IMGM_OP_NAME = name
+    when im_m_dispatch(a, mh, name) != 0:
+        return 0 - 1
+    when IMGM_RKIND != 0:
+        im_m_made_push(made, IMGM_RID, IMGM_RKIND, IMGM_RVAL)
+    return 0
+
+# ----------------------------------------------------------------
+# 十、工具 build：一批操作原子应用，回执可读
+# ----------------------------------------------------------------
+fn im_m_receipt_err(s: HubSlice, a: Ptr, idh: U64, mode: Ptr, with_op: I32) -> Ptr:
+    let t: HubSlice = slice_create(1, 512)
+    im_m_push(t, "{\"ok\":false,\"version\":" as Ptr)
+    im_m_push_i32(t, imd_version(IMGM_W))
+    im_m_push(t, ",\"committed\":false,\"mode\":" as Ptr)
+    json_write_quoted(t, mode)
+    im_m_push(t, ",\"error\":{" as Ptr)
+    when with_op != 0:
+        im_m_push(t, "\"op\":" as Ptr)
+        im_m_push_i32(t, IMGM_OP_I)
+        im_m_push(t, ",\"op_name\":" as Ptr)
+        json_write_quoted(t, IMGM_OP_NAME)
+        im_m_push(t, "," as Ptr)
+    im_m_push(t, "\"code\":" as Ptr)
+    json_write_quoted(t, im_m_code_name(IMGM_E_CODE))
+    when IMGM_E_FIELD != 0 as Ptr:
+        im_m_push(t, ",\"field\":" as Ptr)
+        json_write_quoted(t, IMGM_E_FIELD)
+    im_m_push(t, ",\"message\":" as Ptr)
+    when IMGM_E_MSG != 0 as Ptr:
+        json_write_quoted(t, IMGM_E_MSG)
+    else:
+        json_write_quoted(t, "unknown error" as Ptr)
+    im_m_push(t, ",\"hint\":" as Ptr)
+    json_write_quoted(t, im_m_code_hint(IMGM_E_CODE))
+    im_m_push(t, "}}" as Ptr)
+    slice_wbyte(t, 0)
+    let r: Ptr = im_m_tool_text(s, a, idh, t.data, 1)
+    slice_free(t)
+    return r
+
+# 成功回执：必须在 dry_run 还原之前调用（读数取自应用后的状态）
+fn im_m_receipt_ok(s: HubSlice, a: Ptr, idh: U64, mode: Ptr, applied: I32, made: HubSlice, measure: I32, verbose: I32, committed: I32) -> Ptr:
+    let t: HubSlice = slice_create(1, 1024)
+    im_m_push(t, "{\"ok\":true,\"version\":" as Ptr)
+    im_m_push_i32(t, imd_version(IMGM_W))
+    im_m_push(t, ",\"committed\":" as Ptr)
+    when committed != 0:
+        im_m_push(t, "true" as Ptr)
+    else:
+        im_m_push(t, "false" as Ptr)
+    im_m_push(t, ",\"mode\":" as Ptr)
+    json_write_quoted(t, mode)
+    im_m_push(t, ",\"applied\":" as Ptr)
+    im_m_push_i32(t, applied)
+    im_m_push(t, ",\"outcome\":{\"canvas\":[" as Ptr)
+    im_m_push_i32(t, imd_canvas_w(IMGM_W))
+    im_m_push(t, "," as Ptr)
+    im_m_push_i32(t, imd_canvas_h(IMGM_W))
+    im_m_push(t, "],\"layers\":" as Ptr)
+    im_m_push_i32(t, imd_layer_alive_count(IMGM_W))
+    im_m_push(t, ",\"elements\":" as Ptr)
+    im_m_push_i32(t, imd_elem_alive_count(IMGM_W))
+    im_m_push(t, ",\"symbols\":" as Ptr)
+    im_m_push_i32(t, imd_sym_count(IMGM_W))
+    im_m_push(t, "," as Ptr)
+    when measure != 0:
+        im_m_ink_field(t)
+    else:
+        im_m_push(t, "\"ink\":null" as Ptr)
+    im_m_push(t, "}," as Ptr)
+    im_m_state_json(t)
+    when verbose != 0:
+        im_m_push(t, ",\"made\":[" as Ptr)
+        let mv: HubSlice = made
+        im_m_push_n(t, mv.data, slice_len(mv))
+        im_m_push(t, "]" as Ptr)
+    else:
+        im_m_push(t, ",\"made_count\":" as Ptr)
+        im_m_push_i32(t, IMGM_MADE_N)
+    im_m_warnings_json(t)
+    im_m_push(t, ",\"hint\":\"next: inspect what=summary|layers|bounds, render for a PNG, export for SVG/PNG files\"}" as Ptr)
+    slice_wbyte(t, 0)
+    let r: Ptr = im_m_tool_text(s, a, idh, t.data, 0)
+    slice_free(t)
+    return r
+
+# 提交后体检：隐藏的图层与缺字体的文本都很容易「建了但看不见」，这里点名。
+fn im_m_post_check() -> Void:
+    let n: I32 = imd_layer_count(IMGM_W)
+    let hid: I32 = 0
+    let names: HubSlice = slice_create(1 as U8, 128)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when imd_layer_alive(IMGM_W, i) && !imd_layer_visible(IMGM_W, i):
+            hid = hid + 1
+            when hid <= 3:
+                when hid > 1:
+                    im_m_push(names, ", " as Ptr)
+                im_m_push(names, imd_layer_name(IMGM_W, i))
+        i = i + 1
+    when hid > 0:
+        slice_wbyte(names, 0)
+        im_m_warn(hub_format("%d layer(s) are hidden (visible:false): %s - they will not show up in render", hid, names.data) as Ptr)
+    slice_free(names)
+    # 文本元素但没有字体文件：字形画不出来，图里会什么都没有
+    let es: HubSlice = imd_elems(IMGM_W)
+    let has_text: I32 = 0
+    i = 0
+    loop:
+        when i >= slice_len(es):
+            break
+        when ptr_read_i32(ptr_add(slice_get(es, i), IMGE_ALIVE)) != 0 && ptr_read_i32(slice_get(es, i)) == IMGD_TEXT:
+            has_text = 1
+        i = i + 1
+    when has_text != 0 && hub_file_exists(IMGM_FONT) != true:
+        im_m_warn(hub_format("text elements exist but the font is missing: %s", IMGM_FONT) as Ptr)
+    return
+
+fn im_m_tool_build(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    im_m_clear_err()
+    im_m_warn_reset()
+    let mode: Ptr = "append" as Ptr
+    let mh: U64 = im_m_field(a, ah, "mode" as Ptr)
+    when mh != 0 as U64:
+        when ir_kind(a, mh) != IR_KIND_TEXT:
+            im_m_fail(IMGM_E_TYPE, "mode", "expected append or replace" as Ptr)
+            return im_m_receipt_err(s, a, idh, mode, 0)
+        mode = ir_text_of(a, mh)
+    let replace: I32 = 0
+    when hub_str_eq(mode, "replace" as Ptr) == true:
+        replace = 1
+    else when hub_str_eq(mode, "append" as Ptr) == true:
+        replace = 0
+    else:
+        im_m_fail(IMGM_E_ARGS, "mode", "mode must be append or replace" as Ptr)
+        return im_m_receipt_err(s, a, idh, mode, 0)
+    let opsh: U64 = im_m_field(a, ah, "ops" as Ptr)
+    when opsh == 0 as U64 || ir_kind(a, opsh) != IR_KIND_SEQ:
+        im_m_fail(IMGM_E_ARGS, "ops", "ops must be an array of op objects" as Ptr)
+        return im_m_receipt_err(s, a, idh, mode, 0)
+    let total: I32 = ir_child_count(a, opsh) as I32
+    when total > IMGM_MAX_OPS:
+        im_m_fail(IMGM_E_LIMIT, "ops", hub_format("too many ops in one batch (max %d)" as Ptr, IMGM_MAX_OPS) as Ptr)
+        return im_m_receipt_err(s, a, idh, mode, 0)
+    let dry: I32 = im_m_opt_bool(a, ah, "dry_run" as Ptr, 0)
+    let verbose: I32 = im_m_opt_bool(a, ah, "verbose" as Ptr, 1)
+    let mdef: I32 = 0
+    when (imd_canvas_w(IMGM_W) as I64) * (imd_canvas_h(IMGM_W) as I64) <= 1048576 as I64:
+        mdef = 1
+    let measure: I32 = im_m_opt_bool(a, ah, "measure" as Ptr, mdef)
+    when im_m_bad():
+        return im_m_receipt_err(s, a, idh, mode, 0)
+    let pre: Ptr = imd_snap_new(IMGM_W)
+    when pre == 0 as Ptr:
+        im_m_fail(IMGM_E_STATE, "ops", "could not snapshot the document" as Ptr)
+        return im_m_receipt_err(s, a, idh, mode, 0)
+    when replace != 0:
+        imd_reset(IMGM_W)
+    let made: HubSlice = slice_create(1, 64)
+    IMGM_MADE_N = 0
+    let ok: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= total:
+            break
+        let oh: U64 = ir_child_at(a, opsh, i)
+        when ir_kind(a, oh) != IR_KIND_MAP:
+            IMGM_OP_I = i
+            IMGM_OP_NAME = "?" as Ptr
+            im_m_fail(IMGM_E_TYPE, "ops", "each op must be an object" as Ptr)
+            ok = 0
+            break
+        when im_m_apply_one(a, oh, i, made) != 0:
+            ok = 0
+            break
+        when i % 16 == 15:
+            im_m_progress(i + 1, total, "applying ops" as Ptr)
+        i = i + 1
+    when ok == 0:
+        imd_restore(IMGM_W, pre)
+        imd_snap_free(pre)
+        slice_free(made)
+        return im_m_receipt_err(s, a, idh, mode, 1)
+    when dry == 0:
+        imd_stack_clear(IMGM_W, 1)
+        imd_stack_push(IMGM_W, 0, pre)
+        imd_set_version(IMGM_W, imd_version(IMGM_W) + 1)
+        when IMGM_AUTOSAVE != 0 as Ptr:
+            imd_save_file(IMGM_W, IMGM_AUTOSAVE)
+    im_m_post_check()
+    let r: Ptr = im_m_receipt_ok(s, a, idh, mode, total, made, measure, verbose, 1 - dry)
+    slice_free(made)
+    when dry != 0:
+        imd_restore(IMGM_W, pre)
+        imd_snap_free(pre)
+    return r
+
+# ----------------------------------------------------------------
+# 十一、工具 inspect：只读反馈（摘要/图层/元素/包围盒/SVG/历史/统计）
+# ----------------------------------------------------------------
+fn im_m_kind_name(k: I32) -> Ptr:
+    when k == IMGD_RECT:
+        return "rect" as Ptr
+    when k == IMGD_CIRCLE:
+        return "circle" as Ptr
+    when k == IMGD_ELLIPSE:
+        return "ellipse" as Ptr
+    when k == IMGD_LINE:
+        return "line" as Ptr
+    when k == IMGD_POLYLINE:
+        return "polyline" as Ptr
+    when k == IMGD_POLYGON:
+        return "polygon" as Ptr
+    when k == IMGD_PATH:
+        return "path" as Ptr
+    when k == IMGD_IMAGE:
+        return "image" as Ptr
+    when k == IMGD_TEXT:
+        return "text" as Ptr
+    return "?" as Ptr
+
+fn im_m_color_str(c: U32) -> Ptr:
+    when imd_color_a(c) == 0 as U8:
+        return "none" as Ptr
+    when imd_color_a(c) == 255 as U8:
+        return hub_format("#%02x%02x%02x" as Ptr, imd_color_r(c), imd_color_g(c), imd_color_b(c)) as Ptr
+    return hub_format("#%02x%02x%02x%02x" as Ptr, imd_color_r(c), imd_color_g(c), imd_color_b(c), imd_color_a(c)) as Ptr
+
+fn im_m_color_json(out: HubSlice, c: U32) -> Void:
+    json_write_quoted(out, im_m_color_str(c))
+
+# 收集某个目标身上的全部 id：["L0","sky"]
+fn im_m_ids_json(out: HubSlice, kind: I32, val: I32) -> Void:
+    im_m_push(out, "[" as Ptr)
+    let ns: I32 = imd_sym_count(IMGM_W)
+    let first: I32 = 1
+    let si: I32 = 0
+    loop:
+        when si >= ns:
+            break
+        when imd_sym_kind(IMGM_W, si) == kind && imd_sym_val(IMGM_W, si) == val:
+            when first == 0:
+                im_m_push(out, "," as Ptr)
+            json_write_quoted(out, imd_sym_name(IMGM_W, si))
+            first = 0
+        si = si + 1
+    im_m_push(out, "]" as Ptr)
+    return
+
+fn im_m_ins_summary(out: HubSlice) -> I32:
+    im_m_push(out, "{\"ok\":true,\"what\":\"summary\",\"version\":" as Ptr)
+    im_m_push_i32(out, imd_version(IMGM_W))
+    im_m_push(out, ",\"canvas\":[" as Ptr)
+    im_m_push_i32(out, imd_canvas_w(IMGM_W))
+    im_m_push(out, "," as Ptr)
+    im_m_push_i32(out, imd_canvas_h(IMGM_W))
+    im_m_push(out, "],\"bg\":" as Ptr)
+    im_m_color_json(out, imd_bg(IMGM_W))
+    im_m_push(out, ",\"layers\":" as Ptr)
+    im_m_push_i32(out, imd_layer_alive_count(IMGM_W))
+    im_m_push(out, ",\"elements\":" as Ptr)
+    im_m_push_i32(out, imd_elem_alive_count(IMGM_W))
+    im_m_push(out, ",\"symbols\":" as Ptr)
+    im_m_push_i32(out, imd_sym_count(IMGM_W))
+    im_m_push(out, ",\"data_bytes\":" as Ptr)
+    im_m_push_i32(out, imd_data_len(IMGM_W))
+    im_m_push(out, ",\"undo\":" as Ptr)
+    im_m_push_i32(out, imd_history_depth(IMGM_W))
+    im_m_push(out, ",\"redo\":" as Ptr)
+    im_m_push_i32(out, imd_redo_depth(IMGM_W))
+    im_m_push(out, "}" as Ptr)
+    return 0
+
+fn im_m_ins_layers(out: HubSlice) -> I32:
+    im_m_push(out, "{\"ok\":true,\"what\":\"layers\",\"layers\":[" as Ptr)
+    let n: I32 = imd_layer_count(IMGM_W)
+    let first: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when imd_layer_alive(IMGM_W, i):
+            when first == 0:
+                im_m_push(out, "," as Ptr)
+            first = 0
+            im_m_push(out, "{\"i\":" as Ptr)
+            im_m_push_i32(out, i)
+            im_m_push(out, ",\"name\":" as Ptr)
+            json_write_quoted(out, imd_layer_name(IMGM_W, i))
+            im_m_push(out, ",\"ids\":" as Ptr)
+            im_m_ids_json(out, IMGD_K_LAYER, i)
+            im_m_push(out, ",\"visible\":" as Ptr)
+            when imd_layer_visible(IMGM_W, i):
+                im_m_push(out, "true" as Ptr)
+            else:
+                im_m_push(out, "false" as Ptr)
+            im_m_push(out, ",\"opacity\":" as Ptr)
+            im_m_push_f64(out, imd_layer_opacity(IMGM_W, i))
+            im_m_push(out, ",\"order\":" as Ptr)
+            im_m_push_i32(out, imd_layer_order(IMGM_W, i))
+            im_m_push(out, ",\"blend\":" as Ptr)
+            json_write_quoted(out, im_m_blend_name(imd_layer_blend(IMGM_W, i)))
+            im_m_push(out, ",\"blur\":" as Ptr)
+            im_m_push_f64(out, imd_layer_blur(IMGM_W, i))
+            im_m_push(out, ",\"brightness\":" as Ptr)
+            im_m_push_i32(out, imd_layer_brightness(IMGM_W, i))
+            im_m_push(out, ",\"gradient\":" as Ptr)
+            let gk: I32 = imd_layer_grad_kind(IMGM_W, i)
+            when gk == IMGD_GRAD_NONE:
+                im_m_push(out, "null" as Ptr)
+            else:
+                im_m_push(out, "{\"kind\":" as Ptr)
+                when gk == IMGD_GRAD_RADIAL:
+                    im_m_push(out, "\"radial\"" as Ptr)
+                else:
+                    im_m_push(out, "\"linear\"" as Ptr)
+                im_m_push(out, ",\"from\":" as Ptr)
+                im_m_color_json(out, imd_layer_grad_a(IMGM_W, i))
+                im_m_push(out, ",\"to\":" as Ptr)
+                im_m_color_json(out, imd_layer_grad_b(IMGM_W, i))
+                im_m_push(out, ",\"angle\":" as Ptr)
+                im_m_push_f64(out, imd_layer_grad_angle(IMGM_W, i))
+                im_m_push(out, ",\"at\":[" as Ptr)
+                im_m_push_f64(out, imd_layer_grad_cx(IMGM_W, i))
+                im_m_push(out, "," as Ptr)
+                im_m_push_f64(out, imd_layer_grad_cy(IMGM_W, i))
+                im_m_push(out, "],\"r\":" as Ptr)
+                im_m_push_f64(out, imd_layer_grad_r(IMGM_W, i))
+                im_m_push(out, "}" as Ptr)
+            im_m_push(out, ",\"elements\":" as Ptr)
+            im_m_push_i32(out, imd_elem_count_in_layer(IMGM_W, i))
+            im_m_push(out, "}" as Ptr)
+        i = i + 1
+    im_m_push(out, "]}" as Ptr)
+    return 0
+
+fn im_m_ins_elements(out: HubSlice) -> I32:
+    im_m_push(out, "{\"ok\":true,\"what\":\"elements\",\"elements\":[" as Ptr)
+    let n: I32 = imd_elem_count(IMGM_W)
+    let first: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when imd_elem_alive(IMGM_W, i):
+            when first == 0:
+                im_m_push(out, "," as Ptr)
+            first = 0
+            im_m_push(out, "{\"i\":" as Ptr)
+            im_m_push_i32(out, i)
+            im_m_push(out, ",\"kind\":" as Ptr)
+            json_write_quoted(out, im_m_kind_name(imd_elem_kind(IMGM_W, i)))
+            im_m_push(out, ",\"layer\":" as Ptr)
+            im_m_push_i32(out, imd_elem_layer(IMGM_W, i))
+            im_m_push(out, ",\"ids\":" as Ptr)
+            im_m_ids_json(out, IMGD_K_ELEM, i)
+            im_m_push(out, "}" as Ptr)
+        i = i + 1
+    im_m_push(out, "]}" as Ptr)
+    return 0
+
+fn im_m_elem_geom_json(out: HubSlice, ei: I32) -> Void:
+    let k: I32 = imd_elem_kind(IMGM_W, ei)
+    when k == IMGD_RECT:
+        im_m_push(out, "\"x\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G))
+        im_m_push(out, ",\"y\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 8))
+        im_m_push(out, ",\"w\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 16))
+        im_m_push(out, ",\"h\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 24))
+        im_m_push(out, ",\"rx\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_RX))
+        im_m_push(out, ",\"ry\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_RY))
+    else when k == IMGD_CIRCLE:
+        im_m_push(out, "\"cx\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G))
+        im_m_push(out, ",\"cy\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 8))
+        im_m_push(out, ",\"r\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 16))
+    else when k == IMGD_ELLIPSE:
+        im_m_push(out, "\"cx\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G))
+        im_m_push(out, ",\"cy\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 8))
+        im_m_push(out, ",\"rx\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_RX))
+        im_m_push(out, ",\"ry\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_RY))
+    else when k == IMGD_LINE:
+        im_m_push(out, "\"x1\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G))
+        im_m_push(out, ",\"y1\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 8))
+        im_m_push(out, ",\"x2\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 16))
+        im_m_push(out, ",\"y2\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 24))
+    else when k == IMGD_POLYLINE || k == IMGD_POLYGON:
+        im_m_push(out, "\"n\":" as Ptr)
+        im_m_push_i32(out, imd_elem_get_i32(IMGM_W, ei, IMGE_NPTS))
+        im_m_push(out, ",\"points\":" as Ptr)
+        im_m_data_json(out, ei)
+    else when k == IMGD_PATH:
+        im_m_push(out, "\"d\":" as Ptr)
+        im_m_data_json(out, ei)
+    else when k == IMGD_TEXT:
+        im_m_push(out, "\"x\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G))
+        im_m_push(out, ",\"y\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 8))
+        im_m_push(out, ",\"size\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 16))
+        im_m_push(out, ",\"text\":" as Ptr)
+        im_m_data_json(out, ei)
+    else when k == IMGD_IMAGE:
+        im_m_push(out, "\"x\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G))
+        im_m_push(out, ",\"y\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 8))
+        im_m_push(out, ",\"w\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 16))
+        im_m_push(out, ",\"h\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_G + 24))
+        im_m_push(out, ",\"png_bytes\":" as Ptr)
+        im_m_push_i32(out, imd_elem_get_i32(IMGM_W, ei, IMGE_DATA_LEN))
+    else:
+        im_m_push(out, "\"kind\":\"?\"" as Ptr)
+    return
+
+# 字节池里的一段文本 → JSON 字符串（复制出来补 NUL 再转义）
+fn im_m_data_json(out: HubSlice, ei: I32) -> Void:
+    let off: I32 = imd_elem_get_i32(IMGM_W, ei, IMGE_DATA_OFF)
+    let dl: I32 = imd_elem_get_i32(IMGM_W, ei, IMGE_DATA_LEN)
+    let dp: Ptr = imd_data_ptr(IMGM_W, off)
+    when dp == 0 as Ptr || dl <= 0:
+        json_write_quoted(out, "" as Ptr)
+        return
+    let buf: Ptr = ptr_calloc(1, (dl + 1) as U64)
+    ptr_memcpy(buf, dp, dl as U64)
+    ptr_write_u8(ptr_add(buf, dl), 0 as U8)
+    json_write_quoted(out, buf)
+    ptr_free(buf)
+    return
+
+fn im_m_elem_style_json(out: HubSlice, ei: I32) -> Void:
+    im_m_push(out, "\"fill\":" as Ptr)
+    when imd_elem_has_flag(IMGM_W, ei, IMGD_F_FILL):
+        im_m_color_json(out, imd_elem_get_u32(IMGM_W, ei, IMGE_FILL))
+    else:
+        im_m_push(out, "\"none\"" as Ptr)
+    im_m_push(out, ",\"stroke\":" as Ptr)
+    when imd_elem_has_flag(IMGM_W, ei, IMGD_F_STROKE):
+        im_m_color_json(out, imd_elem_get_u32(IMGM_W, ei, IMGE_STROKE))
+    else:
+        im_m_push(out, "\"none\"" as Ptr)
+    im_m_push(out, ",\"width\":" as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_WIDTH))
+    im_m_push(out, ",\"opacity\":" as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_OPACITY))
+    when imd_elem_get_i32(IMGM_W, ei, IMGE_GRAD_KIND) != 0:
+        im_m_push(out, ",\"fill2\":" as Ptr)
+        im_m_color_json(out, imd_elem_get_u32(IMGM_W, ei, IMGE_GRAD_COLOR))
+        im_m_push(out, ",\"fill_angle\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_ANGLE))
+        im_m_push(out, ",\"fill_at\":[" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_CX))
+        im_m_push(out, "," as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_CY))
+        im_m_push(out, "],\"fill_r\":" as Ptr)
+        im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_GRAD_R))
+    im_m_push(out, ",\"matrix\":[" as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_MA))
+    im_m_push(out, "," as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_MB))
+    im_m_push(out, "," as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_MC))
+    im_m_push(out, "," as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_MD))
+    im_m_push(out, "," as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_ME))
+    im_m_push(out, "," as Ptr)
+    im_m_push_f64(out, imd_elem_get_f64(IMGM_W, ei, IMGE_MF))
+    im_m_push(out, "]" as Ptr)
+    return
+
+fn im_m_ins_element(out: HubSlice, a: Ptr, ah: U64) -> I32:
+    let ei: I32 = im_m_elem_ref(a, ah, "id" as Ptr)
+    when ei < 0:
+        im_m_push(out, "{\"ok\":false,\"what\":\"element\",\"error\":{\"code\":" as Ptr)
+        json_write_quoted(out, im_m_code_name(IMGM_E_CODE))
+        im_m_push(out, ",\"message\":" as Ptr)
+        json_write_quoted(out, IMGM_E_MSG)
+        im_m_push(out, "}}" as Ptr)
+        return 0 - 1
+    im_m_push(out, "{\"ok\":true,\"what\":\"element\",\"element\":{\"i\":" as Ptr)
+    im_m_push_i32(out, ei)
+    im_m_push(out, ",\"kind\":" as Ptr)
+    json_write_quoted(out, im_m_kind_name(imd_elem_kind(IMGM_W, ei)))
+    im_m_push(out, ",\"layer\":" as Ptr)
+    im_m_push_i32(out, imd_elem_layer(IMGM_W, ei))
+    im_m_push(out, ",\"ids\":" as Ptr)
+    im_m_ids_json(out, IMGD_K_ELEM, ei)
+    im_m_push(out, ",\"geometry\":{" as Ptr)
+    im_m_elem_geom_json(out, ei)
+    im_m_push(out, "},\"style\":{" as Ptr)
+    im_m_elem_style_json(out, ei)
+    im_m_push(out, "}}}" as Ptr)
+    return 0
+
+fn im_m_ins_bounds(out: HubSlice) -> I32:
+    let cw: I32 = imd_canvas_w(IMGM_W)
+    let ch: I32 = imd_canvas_h(IMGM_W)
+    let img: HubImage = hub_image_create(cw as U32, ch as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when img.width == 0 as U32:
+        im_m_push(out, "{\"ok\":false,\"what\":\"bounds\",\"error\":{\"code\":\"kernel\",\"message\":\"canvas too large to render\"}}" as Ptr)
+        return 0 - 1
+    let rc: I32 = imd_render(IMGM_W, img)
+    when rc != 0:
+        hub_image_free(img)
+        im_m_push(out, "{\"ok\":false,\"what\":\"bounds\",\"error\":{\"code\":\"kernel\",\"message\":\"could not render the document (a path d or points value may be malformed)\"}}" as Ptr)
+        return 0 - 1
+    im_m_push(out, "{\"ok\":true,\"what\":\"bounds\",\"canvas\":[" as Ptr)
+    im_m_push_i32(out, cw)
+    im_m_push(out, "," as Ptr)
+    im_m_push_i32(out, ch)
+    im_m_push(out, "]," as Ptr)
+    let got: I32 = im_m_ink_field_img(out, img)
+    im_m_push(out, "}" as Ptr)
+    hub_image_free(img)
+    return got
+
+fn im_m_ins_svg(out: HubSlice) -> I32:
+    let svg: HubSlice = imd_export_svg(IMGM_W)
+    im_m_push(out, "{\"ok\":true,\"what\":\"svg\",\"bytes\":" as Ptr)
+    im_m_push_i32(out, slice_len(svg))
+    im_m_push(out, ",\"svg\":" as Ptr)
+    slice_wbyte(svg, 0)
+    json_write_quoted(out, svg.data)
+    im_m_push(out, "}" as Ptr)
+    slice_free(svg)
+    return 0
+
+fn im_m_ins_history(out: HubSlice) -> I32:
+    im_m_push(out, "{\"ok\":true,\"what\":\"history\",\"version\":" as Ptr)
+    im_m_push_i32(out, imd_version(IMGM_W))
+    im_m_push(out, ",\"undo\":" as Ptr)
+    im_m_push_i32(out, imd_history_depth(IMGM_W))
+    im_m_push(out, ",\"redo\":" as Ptr)
+    im_m_push_i32(out, imd_redo_depth(IMGM_W))
+    im_m_push(out, "}" as Ptr)
+    return 0
+
+fn im_m_ins_stats(out: HubSlice) -> I32:
+    let cw: I32 = imd_canvas_w(IMGM_W)
+    let ch: I32 = imd_canvas_h(IMGM_W)
+    im_m_push(out, "{\"ok\":true,\"what\":\"stats\",\"layers\":[" as Ptr)
+    let n: I32 = imd_layer_count(IMGM_W)
+    let first: I32 = 1
+    let total: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when imd_layer_alive(IMGM_W, i):
+            let img: HubImage = hub_image_create(cw as U32, ch as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+            let ink: I32 = 0
+            when img.width != 0 as U32:
+                imd_render_layer(IMGM_W, i, img)
+                ink = imd_ink_count(img)
+            hub_image_free(img)
+            when first == 0:
+                im_m_push(out, "," as Ptr)
+            first = 0
+            im_m_push(out, "{\"i\":" as Ptr)
+            im_m_push_i32(out, i)
+            im_m_push(out, ",\"ink\":" as Ptr)
+            im_m_push_i32(out, ink)
+            im_m_push(out, "}" as Ptr)
+            total = total + ink
+        i = i + 1
+    im_m_push(out, "],\"ink\":" as Ptr)
+    im_m_push_i32(out, total)
+    im_m_push(out, "}" as Ptr)
+    return 0
+
+# 文档树的一行式文本：画布 → 每个图层 → 每个元素
+fn im_m_tree_text(out: HubSlice) -> Void:
+    im_m_push(out, hub_format("canvas %dx%d bg %s\n" as Ptr,
+        imd_canvas_w(IMGM_W), imd_canvas_h(IMGM_W), im_m_color_str(imd_bg(IMGM_W))) as Ptr)
+    im_m_push(out, hub_format("layers %d elements %d (undo %d redo %d)\n" as Ptr,
+        imd_layer_alive_count(IMGM_W), imd_elem_alive_count(IMGM_W),
+        imd_history_depth(IMGM_W), imd_redo_depth(IMGM_W)) as Ptr)
+    let n: I32 = imd_layer_count(IMGM_W)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when imd_layer_alive(IMGM_W, i):
+            im_m_push(out, hub_format("L%d \"%s\" order=%d opacity=%.3g visible=%d\n" as Ptr,
+                i, imd_layer_name(IMGM_W, i), imd_layer_order(IMGM_W, i),
+                imd_layer_opacity(IMGM_W, i), imd_layer_visible(IMGM_W, i)) as Ptr)
+            let m: I32 = imd_elem_count(IMGM_W)
+            let k: I32 = 0
+            loop:
+                when k >= m:
+                    break
+                when imd_elem_alive(IMGM_W, k) && imd_elem_layer(IMGM_W, k) == i:
+                    im_m_push(out, hub_format("  e%d %s fill=%s stroke=%s\n" as Ptr,
+                        k, im_m_kind_name(imd_elem_kind(IMGM_W, k)),
+                        im_m_color_str(imd_elem_get_u32(IMGM_W, k, IMGE_FILL)),
+                        im_m_color_str(imd_elem_get_u32(IMGM_W, k, IMGE_STROKE))) as Ptr)
+                k = k + 1
+        i = i + 1
+    return
+
+fn im_m_ins_tree(out: HubSlice) -> I32:
+    let t: HubSlice = slice_create(1, 512)
+    im_m_tree_text(t)
+    im_m_push(out, "{\"ok\":true,\"what\":\"tree\",\"tree\":" as Ptr)
+    slice_wbyte(t, 0)
+    json_write_quoted(out, t.data)
+    im_m_push(out, "}" as Ptr)
+    slice_free(t)
+    return 0
+
+# 取一个像素：渲染整份文档后采样 (x,y) 的 RGBA
+fn im_m_ins_pixel(out: HubSlice, a: Ptr, ah: U64) -> I32:
+    let x: I32 = im_m_opt_int(a, ah, "x" as Ptr, 0)
+    let y: I32 = im_m_opt_int(a, ah, "y" as Ptr, 0)
+    when im_m_bad() || x < 0 || y < 0 || x >= imd_canvas_w(IMGM_W) || y >= imd_canvas_h(IMGM_W):
+        im_m_push(out, "{\"ok\":false,\"what\":\"pixel\",\"error\":{\"code\":\"bad_args\",\"message\":\"x/y must be inside the canvas\"}}" as Ptr)
+        return 0 - 1
+    let img: HubImage = im_m_render_doc(imd_canvas_w(IMGM_W), imd_canvas_h(IMGM_W))
+    when img.width == 0 as U32:
+        im_m_push(out, "{\"ok\":false,\"what\":\"pixel\",\"error\":{\"code\":\"kernel\",\"message\":\"could not render the document\"}}" as Ptr)
+        return 0 - 1
+    let c: HubColor = hub_image_pixel_color(img, x as U32, y as U32)
+    hub_image_free(img)
+    im_m_push(out, hub_format("{\"ok\":true,\"what\":\"pixel\",\"x\":%d,\"y\":%d,\"rgba\":[%d,%d,%d,%d],\"hex\":" as Ptr,
+        x, y, c.r, c.g, c.b, c.a) as Ptr)
+    json_write_quoted(out, im_m_color_str(imd_color_pack(c.r, c.g, c.b, c.a)))
+    im_m_push(out, "}" as Ptr)
+    return 0
+
+fn im_m_tool_inspect(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    im_m_clear_err()
+    let what: Ptr = "summary" as Ptr
+    let wh: U64 = im_m_field(a, ah, "what" as Ptr)
+    when wh != 0 as U64:
+        when ir_kind(a, wh) != IR_KIND_TEXT:
+            return im_m_tool_text(s, a, idh, "{\"ok\":false,\"error\":{\"code\":\"bad_type\",\"message\":\"what must be a string\"}}" as Ptr, 1)
+        what = ir_text_of(a, wh)
+    let out: HubSlice = slice_create(1, 1024)
+    let rc: I32 = 0
+    when hub_str_eq(what, "summary" as Ptr) == true:
+        rc = im_m_ins_summary(out)
+    else when hub_str_eq(what, "layers" as Ptr) == true:
+        rc = im_m_ins_layers(out)
+    else when hub_str_eq(what, "elements" as Ptr) == true:
+        rc = im_m_ins_elements(out)
+    else when hub_str_eq(what, "element" as Ptr) == true:
+        rc = im_m_ins_element(out, a, ah)
+    else when hub_str_eq(what, "bounds" as Ptr) == true:
+        rc = im_m_ins_bounds(out)
+    else when hub_str_eq(what, "svg" as Ptr) == true:
+        rc = im_m_ins_svg(out)
+    else when hub_str_eq(what, "history" as Ptr) == true:
+        rc = im_m_ins_history(out)
+    else when hub_str_eq(what, "stats" as Ptr) == true:
+        rc = im_m_ins_stats(out)
+    else when hub_str_eq(what, "tree" as Ptr) == true:
+        rc = im_m_ins_tree(out)
+    else when hub_str_eq(what, "pixel" as Ptr) == true:
+        rc = im_m_ins_pixel(out, a, ah)
+    else:
+        im_m_push(out, "{\"ok\":false,\"error\":{\"code\":\"bad_args\",\"message\":\"what must be summary|layers|elements|element|bounds|svg|history|stats|tree|pixel\"}}" as Ptr)
+        rc = 0 - 1
+    slice_wbyte(out, 0)
+    let iserr: I32 = 0
+    when rc < 0:
+        iserr = 1
+    let r: Ptr = im_m_tool_text(s, a, idh, out.data, iserr)
+    slice_free(out)
+    return r
+
+# ----------------------------------------------------------------
+# 十二、工具 tx：时间旅行与持久化
+# ----------------------------------------------------------------
+fn im_m_tx_state(out: HubSlice) -> Void:
+    im_m_push(out, hub_format(",\"version\":%d,\"undo\":%d,\"redo\":%d,\"layers\":%d,\"elements\":%d" as Ptr,
+        imd_version(IMGM_W), imd_history_depth(IMGM_W), imd_redo_depth(IMGM_W),
+        imd_layer_alive_count(IMGM_W), imd_elem_alive_count(IMGM_W)) as Ptr)
+    return
+
+fn im_m_tx_fail(out: HubSlice, action: Ptr, msg: Ptr) -> Void:
+    im_m_push(out, "{\"ok\":false,\"action\":" as Ptr)
+    json_write_quoted(out, action)
+    im_m_push(out, ",\"error\":" as Ptr)
+    json_write_quoted(out, msg)
+    im_m_push(out, "}" as Ptr)
+    return
+
+fn im_m_tool_tx(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    im_m_clear_err()
+    let action: Ptr = "status" as Ptr
+    let h: U64 = im_m_field(a, ah, "action" as Ptr)
+    when h != 0 as U64:
+        when ir_kind(a, h) != IR_KIND_TEXT:
+            return im_m_tool_text(s, a, idh, "{\"ok\":false,\"error\":{\"code\":\"bad_type\",\"message\":\"action must be a string\"}}" as Ptr, 1)
+        action = ir_text_of(a, h)
+    let out: HubSlice = slice_create(1, 512)
+    when hub_str_eq(action, "status" as Ptr) == true:
+        im_m_push(out, "{\"ok\":true,\"action\":\"status\"" as Ptr)
+        im_m_tx_state(out)
+        im_m_push(out, "}" as Ptr)
+    else when hub_str_eq(action, "checkpoint" as Ptr) == true:
+        when imd_checkpoint(IMGM_W) != 0:
+            im_m_tx_fail(out, action, "could not snapshot the document" as Ptr)
+        else:
+            im_m_push(out, "{\"ok\":true,\"action\":\"checkpoint\"" as Ptr)
+            im_m_tx_state(out)
+            im_m_push(out, "}" as Ptr)
+    else when hub_str_eq(action, "undo" as Ptr) == true:
+        let n: I32 = imd_undo(IMGM_W)
+        im_m_push(out, "{\"ok\":true,\"action\":\"undo\",\"undone\":" as Ptr)
+        when n == 1:
+            im_m_push(out, "true" as Ptr)
+        else:
+            im_m_push(out, "false" as Ptr)
+            im_m_warn("nothing to undo" as Ptr)
+        im_m_tx_state(out)
+        im_m_warnings_json(out)
+        im_m_push(out, "}" as Ptr)
+    else when hub_str_eq(action, "redo" as Ptr) == true:
+        let n2: I32 = imd_redo(IMGM_W)
+        im_m_push(out, "{\"ok\":true,\"action\":\"redo\",\"redone\":" as Ptr)
+        when n2 == 1:
+            im_m_push(out, "true" as Ptr)
+        else:
+            im_m_push(out, "false" as Ptr)
+            im_m_warn("nothing to redo" as Ptr)
+        im_m_tx_state(out)
+        im_m_warnings_json(out)
+        im_m_push(out, "}" as Ptr)
+    else when hub_str_eq(action, "rollback" as Ptr) == true:
+        let n3: I32 = imd_rollback(IMGM_W)
+        im_m_push(out, "{\"ok\":true,\"action\":\"rollback\",\"rolled_back\":" as Ptr)
+        when n3 == 1:
+            im_m_push(out, "true" as Ptr)
+        else:
+            im_m_push(out, "false" as Ptr)
+            im_m_warn("no checkpoint to roll back to" as Ptr)
+        im_m_tx_state(out)
+        im_m_warnings_json(out)
+        im_m_push(out, "}" as Ptr)
+    else when hub_str_eq(action, "clear" as Ptr) == true:
+        imd_clear_history(IMGM_W)
+        im_m_push(out, "{\"ok\":true,\"action\":\"clear\"" as Ptr)
+        im_m_tx_state(out)
+        im_m_push(out, "}" as Ptr)
+    else when hub_str_eq(action, "reset" as Ptr) == true:
+        imd_reset(IMGM_W)
+        im_m_push(out, "{\"ok\":true,\"action\":\"reset\"" as Ptr)
+        im_m_tx_state(out)
+        im_m_push(out, "}" as Ptr)
+    else when hub_str_eq(action, "save" as Ptr) == true || hub_str_eq(action, "load" as Ptr) == true:
+        let path: Ptr = im_m_opt_text(a, ah, "path" as Ptr)
+        when path == 0 as Ptr || hub_strlen(path) == 0:
+            im_m_tx_fail(out, action, "path is required" as Ptr)
+        else when hub_str_eq(action, "save" as Ptr) == true:
+            when imd_save_file(IMGM_W, path) != 0:
+                im_m_tx_fail(out, action, "could not write the document file" as Ptr)
+            else:
+                im_m_push(out, "{\"ok\":true,\"action\":\"save\",\"path\":" as Ptr)
+                json_write_quoted(out, path)
+                im_m_push(out, ",\"bytes\":" as Ptr)
+                im_m_push_i32(out, imd_save_size(IMGM_W))
+                im_m_tx_state(out)
+                im_m_push(out, "}" as Ptr)
+        else:
+            when imd_load_file(IMGM_W, path) != 0:
+                im_m_tx_fail(out, action, "could not read the document file (missing or corrupt)" as Ptr)
+            else:
+                im_m_push(out, "{\"ok\":true,\"action\":\"load\",\"path\":" as Ptr)
+                json_write_quoted(out, path)
+                im_m_tx_state(out)
+                im_m_push(out, ",\"hint\":\"old ids are gone; inspect what=layers|elements lists the loaded ones\"}" as Ptr)
+    else:
+        im_m_tx_fail(out, action, "action must be status|checkpoint|undo|redo|rollback|clear|reset|save|load" as Ptr)
+        slice_wbyte(out, 0)
+        let r0: Ptr = im_m_tool_text(s, a, idh, out.data, 1)
+        slice_free(out)
+        return r0
+    slice_wbyte(out, 0)
+    let r: Ptr = im_m_tool_text(s, a, idh, out.data, 0)
+    slice_free(out)
+    return r
+
+# ----------------------------------------------------------------
+# 十三、工具 export：写 SVG 或 PNG 文件，回执带读数
+# ----------------------------------------------------------------
+fn im_m_write_bytes(path: Ptr, data: Ptr, n: I32) -> I32:
+    let f: Ptr = hub_fopen(path, "wb" as Ptr)
+    when f == 0 as Ptr:
+        return 0 - 1
+    let wrote: U64 = hub_fwrite(data, 1 as U64, n as U64, f)
+    hub_fclose(f)
+    when wrote as I32 != n:
+        return 0 - 1
+    return 0
+
+fn im_m_ext(path: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(path)
+    let i: I32 = n - 1
+    loop:
+        when i < 0:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(path, i))
+        when c == 46 as U8:
+            return ptr_add(path, i)
+        when c == 47 as U8 || c == 92 as U8:
+            break
+        i = i - 1
+    return path
+
+fn im_m_export_fail(out: HubSlice, path: Ptr, msg: Ptr) -> Void:
+    im_m_push(out, "{\"ok\":false,\"path\":" as Ptr)
+    json_write_quoted(out, path)
+    im_m_push(out, ",\"error\":" as Ptr)
+    json_write_quoted(out, msg)
+    im_m_push(out, "}" as Ptr)
+    return
+
+fn im_m_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    im_m_clear_err()
+    let path: Ptr = im_m_opt_text(a, ah, "path" as Ptr)
+    when path == 0 as Ptr || hub_strlen(path) == 0:
+        return im_m_tool_text(s, a, idh, "{\"ok\":false,\"error\":{\"code\":\"bad_args\",\"message\":\"path is required\"}}" as Ptr, 1)
+    let fmt: Ptr = im_m_opt_text(a, ah, "format" as Ptr)
+    when fmt == 0 as Ptr:
+        let e: Ptr = im_m_ext(path)
+        when hub_str_eq(e, ".png" as Ptr) == true:
+            fmt = "png" as Ptr
+        else:
+            fmt = "svg" as Ptr
+    let out: HubSlice = slice_create(1, 512)
+    when hub_str_eq(fmt, "svg" as Ptr) == true:
+        let svg: HubSlice = imd_export_svg(IMGM_W)
+        let n: I32 = slice_len(svg)
+        when im_m_write_bytes(path, svg.data, n) != 0:
+            im_m_export_fail(out, path, "could not write the file" as Ptr)
+        else:
+            im_m_push(out, "{\"ok\":true,\"path\":" as Ptr)
+            json_write_quoted(out, path)
+            im_m_push(out, ",\"format\":\"svg\",\"bytes\":" as Ptr)
+            im_m_push_i32(out, n)
+            im_m_push(out, ",\"canvas\":[" as Ptr)
+            im_m_push_i32(out, imd_canvas_w(IMGM_W))
+            im_m_push(out, "," as Ptr)
+            im_m_push_i32(out, imd_canvas_h(IMGM_W))
+            im_m_push(out, "],\"layers\":" as Ptr)
+            im_m_push_i32(out, imd_layer_alive_count(IMGM_W))
+            im_m_push(out, ",\"elements\":" as Ptr)
+            im_m_push_i32(out, imd_elem_alive_count(IMGM_W))
+            im_m_push(out, "}" as Ptr)
+        slice_free(svg)
+    else when hub_str_eq(fmt, "png" as Ptr) == true:
+        let ow: I32 = im_m_opt_int(a, ah, "w" as Ptr, imd_canvas_w(IMGM_W))
+        let oh: I32 = im_m_opt_int(a, ah, "h" as Ptr, imd_canvas_h(IMGM_W))
+        when im_m_bad() || ow < 1 || oh < 1 || ow > IMGM_RENDER_MAX || oh > IMGM_RENDER_MAX:
+            im_m_export_fail(out, path, "w/h must be 1..4096" as Ptr)
+        else:
+            let img: HubImage = im_m_render_doc(ow, oh)
+            when img.width == 0 as U32:
+                im_m_export_fail(out, path, "could not render the document (a path d or points value may be malformed); inspect what=svg" as Ptr)
+            else:
+                im_m_push(out, "{\"ok\":true,\"path\":" as Ptr)
+                json_write_quoted(out, path)
+                im_m_push(out, ",\"format\":\"png\",\"w\":" as Ptr)
+                im_m_push_i32(out, ow)
+                im_m_push(out, ",\"h\":" as Ptr)
+                im_m_push_i32(out, oh)
+                im_m_push(out, "," as Ptr)
+                im_m_ink_field_img(out, img)
+                let png: HubSlice = png_encode(img)
+                let pn: I32 = slice_len(png)
+                im_m_push(out, ",\"bytes\":" as Ptr)
+                im_m_push_i32(out, pn)
+                when im_m_write_bytes(path, png.data, pn) != 0:
+                    im_m_push(out, ",\"written\":false" as Ptr)
+                else:
+                    im_m_push(out, ",\"written\":true" as Ptr)
+                im_m_push(out, "}" as Ptr)
+                slice_free(png)
+                hub_image_free(img)
+    else:
+        im_m_export_fail(out, path, "format must be svg or png" as Ptr)
+    slice_wbyte(out, 0)
+    let r: Ptr = im_m_tool_text(s, a, idh, out.data, 0)
+    slice_free(out)
+    return r
+
+# ----------------------------------------------------------------
+# 十四、工具 render：出 PNG，作为 MCP image content 返回
+# ----------------------------------------------------------------
+fn im_m_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    im_m_clear_err()
+    let ow: I32 = im_m_opt_int(a, ah, "w" as Ptr, imd_canvas_w(IMGM_W))
+    let oh: I32 = im_m_opt_int(a, ah, "h" as Ptr, imd_canvas_h(IMGM_W))
+    let path: Ptr = im_m_opt_text(a, ah, "path" as Ptr)
+    when im_m_bad() || ow < 1 || oh < 1 || ow > IMGM_RENDER_MAX || oh > IMGM_RENDER_MAX:
+        return im_m_tool_text(s, a, idh, "{\"ok\":false,\"error\":{\"code\":\"bad_args\",\"message\":\"w/h must be 1..4096\"}}" as Ptr, 1)
+    let img: HubImage = im_m_render_doc(ow, oh)
+    when img.width == 0 as U32:
+        return im_m_tool_text(s, a, idh, "{\"ok\":false,\"error\":{\"code\":\"kernel\",\"message\":\"could not render the document (a path d or points value may be malformed); inspect what=svg\"}}" as Ptr, 1)
+    let png: HubSlice = png_encode(img)
+    let pn: I32 = slice_len(png)
+    let b64: Ptr = base64_encode(png.data, pn)
+    let txt: HubSlice = slice_create(1, 256)
+    im_m_push(txt, "{\"ok\":true,\"w\":" as Ptr)
+    im_m_push_i32(txt, ow)
+    im_m_push(txt, ",\"h\":" as Ptr)
+    im_m_push_i32(txt, oh)
+    im_m_push(txt, "," as Ptr)
+    im_m_ink_field_img(txt, img)
+    im_m_push(txt, ",\"bytes\":" as Ptr)
+    im_m_push_i32(txt, pn)
+    when path != 0 as Ptr && hub_strlen(path) > 0:
+        im_m_push(txt, ",\"path\":" as Ptr)
+        json_write_quoted(txt, path)
+        im_m_push(txt, ",\"written\":" as Ptr)
+        when im_m_write_bytes(path, png.data, pn) == 0:
+            im_m_push(txt, "true" as Ptr)
+        else:
+            im_m_push(txt, "false" as Ptr)
+    im_m_push(txt, "}" as Ptr)
+    slice_wbyte(txt, 0)
+    let r: Ptr = im_m_tool_image(s, a, idh, txt.data, b64)
+    slice_free(txt)
+    slice_free(png)
+    when b64 != 0 as Ptr:
+        hub_free(b64)
+    hub_image_free(img)
+    return r
+
+# ----------------------------------------------------------------
+# 十五、工具 help：给大模型看的手册（op=<名字> 只留一行）
+# ----------------------------------------------------------------
+fn im_m_help_line(out: HubSlice, t: Ptr) -> Void:
+    im_m_push(out, t)
+    slice_wbyte(out, 10)
+    return
+
+fn im_m_help_op(out: HubSlice, name: Ptr, detail: Ptr) -> Void:
+    when IMGM_HELP_FILTER != 0 as Ptr && hub_str_eq(IMGM_HELP_FILTER, name) != true:
+        return
+    im_m_push(out, "  " as Ptr)
+    im_m_push(out, name)
+    im_m_push(out, " " as Ptr)
+    im_m_help_line(out, detail)
+    return
+
+fn im_m_help_ops(out: HubSlice) -> Void:
+    im_m_help_line(out, "Document:" as Ptr)
+    im_m_help_op(out, "canvas" as Ptr, "{w?, h?, bg?}  canvas size 16..4096 and background color" as Ptr)
+    im_m_help_op(out, "import" as Ptr, "{path?|data?, layer?, name?, resize?}  parse an SVG: top-level <g> each become a layer; layer= merges into one" as Ptr)
+    im_m_help_line(out, "Layers (layer = id string or index; optional: id, name, opacity=0..1, visible):" as Ptr)
+    im_m_help_op(out, "layer_add" as Ptr, "{name?, opacity?, visible?, at?, blend?, blur?, brightness?, gradient?}  new layer on top" as Ptr)
+    im_m_help_op(out, "layer_set" as Ptr, "{layer, name?, opacity?, visible?, blend?, blur?, brightness?, gradient?}" as Ptr)
+    im_m_help_op(out, "layer_del" as Ptr, "{layer}  deletes the layer and its elements" as Ptr)
+    im_m_help_op(out, "layer_move" as Ptr, "{layer, to}  to = z position, 0 = bottom" as Ptr)
+    im_m_help_op(out, "layer_clear" as Ptr, "{layer}  delete every element in the layer" as Ptr)
+    im_m_help_line(out, "Shapes (common optional: id, fill, stroke, width, opacity=0..1, at=[dx,dy], rot=deg, scale=[sx,sy]," as Ptr)
+    im_m_help_line(out, "        matrix=[a,b,c,d,e,f], fill2, fill_angle=deg, fill_radial, fill_at=[x,y], fill_r):" as Ptr)
+    im_m_help_line(out, "  Element gradient: fill = start color, fill2 = end color. fill2:\"none\" CLEARS it; use" as Ptr)
+    im_m_help_line(out, "  #rrggbb00 (transparent) for a fade-out. fill_angle: 0=left->right, 90=top->bottom." as Ptr)
+    im_m_help_op(out, "rect" as Ptr, "{layer, x, y, w, h, rx?, ry?}" as Ptr)
+    im_m_help_op(out, "circle" as Ptr, "{layer, cx, cy, r}" as Ptr)
+    im_m_help_op(out, "ellipse" as Ptr, "{layer, cx, cy, rx, ry}" as Ptr)
+    im_m_help_op(out, "line" as Ptr, "{layer, x1, y1, x2, y2}  default stroke black width 1" as Ptr)
+    im_m_help_op(out, "polyline" as Ptr, "{layer, points}  points=[[x,y],...] or [x0,y0,...], max 256" as Ptr)
+    im_m_help_op(out, "polygon" as Ptr, "{layer, points}  same point forms, closed" as Ptr)
+    im_m_help_op(out, "path" as Ptr, "{layer, d}  SVG path data (M/L/H/V/C/Q/S/T/A/Z ...)" as Ptr)
+    im_m_help_op(out, "image" as Ptr, "{layer, path?|base64?, x?, y?, w?, h?, opacity?}  embed a PNG (any hub-rendered image)" as Ptr)
+    im_m_help_op(out, "paste" as Ptr, "{layer, path, format?, width?, max_height?, font?}  render a document (md/html/json/...) to a bitmap and embed it" as Ptr)
+    im_m_help_op(out, "text" as Ptr, "{layer, text, x?, y?, size?, fill?, id?, opacity?}  real text (y is the baseline)" as Ptr)
+    im_m_help_line(out, "Edit:" as Ptr)
+    im_m_help_op(out, "style" as Ptr, "{id, fill?, stroke?, width?, opacity?, at?, rot?, scale?, matrix?}" as Ptr)
+    im_m_help_op(out, "delete" as Ptr, "{id}  delete an element (its index is not reused)" as Ptr)
+    im_m_help_op(out, "duplicate" as Ptr, "{id, layer?, as?, at?, rot?, scale?}  copy an element into a new slot; as = new id" as Ptr)
+    im_m_help_op(out, "move" as Ptr, "{id, layer}  move an element to another layer" as Ptr)
+    im_m_help_op(out, "update" as Ptr, "{id, x?, y?, w?, h?, cx?, cy?, r?, rx?, ry?, size?, text?, d?, points?, + style fields}  edit in place" as Ptr)
+    return
+
+fn im_m_help_rules(out: HubSlice) -> Void:
+    im_m_help_line(out, "Conventions:" as Ptr)
+    im_m_help_line(out, "  Colors: \"#rrggbb\", \"#rgb\", named (red, blue, ...), none, or [r,g,b(,a)]" as Ptr)
+    im_m_help_line(out, "  (array components are 0..1 when every value is <= 1, else 0..255)." as Ptr)
+    im_m_help_line(out, "  layer refs take an id string or a layer index; id refs on style/delete the same." as Ptr)
+    im_m_help_line(out, "  Every layer gets the automatic id L<layerIndex>; every element gets e<elementIndex>." as Ptr)
+    im_m_help_line(out, "  User ids are write-once while their target is alive; a deleted id can be reused." as Ptr)
+    im_m_help_line(out, "  build is all-or-nothing: one bad op rolls the whole batch back; version does not move." as Ptr)
+    im_m_help_line(out, "  Every successful build is an undo point (tx undo). Undo/redo restores ids with the state." as Ptr)
+    im_m_help_line(out, "  Shapes are drawn in op order inside a layer; layers stack by z order (0 = bottom)." as Ptr)
+    im_m_help_line(out, "  Layer effects: blend=normal|multiply|screen|overlay|add|subtract|darken|lighten|difference," as Ptr)
+    im_m_help_line(out, "  blur=<radius 0..64>, brightness=<-255..255>; they apply to the flattened layer before compositing." as Ptr)
+    im_m_help_line(out, "  Layer gradient: gradient=<color>, gradient_to=<color> (default transparent), gradient_angle=deg (default 90),  " as Ptr)
+    im_m_help_line(out, "  gradient_radial=true, gradient_at=[x,y] (default center), gradient_r=<radius> (default to corner), gradient:\"none\" clears." as Ptr)
+    im_m_help_line(out, "  Element transforms are one SVG matrix [a,b,c,d,e,f]: at/rot/scale compose T·R·S onto it," as Ptr)
+    im_m_help_line(out, "  matrix=[a,b,c,d,e,f] replaces it. Imported SVG keeps its full affine (incl. skew)." as Ptr)
+    im_m_help_line(out, "  render returns a PNG image content item; export writes SVG or PNG to disk." as Ptr)
+    return
+
+fn im_m_help_workflow(out: HubSlice) -> Void:
+    im_m_help_line(out, "Workflow (the intended loop):" as Ptr)
+    im_m_help_line(out, "  1 help -> 2 build a small op batch -> 3 inspect what=summary|layers|bounds + render" as Ptr)
+    im_m_help_line(out, "  4 adjust: send more ops, tx undo, or build mode=replace -> 5 export format=svg|png path=..." as Ptr)
+    im_m_help_line(out, "  Keep batches small enough to reason about; the receipt names every created id." as Ptr)
+    im_m_help_line(out, "  inspect what=elements lists ids; what=element id=<id> gives geometry and style." as Ptr)
+    im_m_help_line(out, "  inspect what=svg dumps the document as SVG text; what=stats counts ink per layer." as Ptr)
+    return
+
+fn im_m_help_example(out: HubSlice) -> Void:
+    im_m_help_line(out, "Example build arguments:" as Ptr)
+    im_m_help_line(out, "  {\"ops\":[" as Ptr)
+    im_m_help_line(out, "    {\"op\":\"canvas\",\"w\":640,\"h\":360,\"bg\":\"#101820\"}," as Ptr)
+    im_m_help_line(out, "    {\"op\":\"layer_add\",\"id\":\"sky\",\"name\":\"sky\"}," as Ptr)
+    im_m_help_line(out, "    {\"op\":\"rect\",\"layer\":\"sky\",\"x\":0,\"y\":0,\"w\":640,\"h\":360,\"fill\":\"#1d3557\"}," as Ptr)
+    im_m_help_line(out, "    {\"op\":\"circle\",\"layer\":\"sky\",\"id\":\"sun\",\"cx\":480,\"cy\":90,\"r\":48,\"fill\":\"#ffd166\"}," as Ptr)
+    im_m_help_line(out, "    {\"op\":\"layer_add\",\"id\":\"fg\"}," as Ptr)
+    im_m_help_line(out, "    {\"op\":\"path\",\"layer\":\"fg\",\"d\":\"M0,360 L320,180 L640,360 Z\",\"fill\":\"#2a9d8f\"}" as Ptr)
+    im_m_help_line(out, "  ]}" as Ptr)
+    return
+
+fn im_m_help_make(topic0: Ptr, filt: Ptr) -> HubSlice:
+    let topic: Ptr = topic0
+    when topic == 0 as Ptr:
+        topic = "all" as Ptr
+    when filt != 0 as Ptr:
+        topic = "ops" as Ptr
+    IMGM_HELP_FILTER = filt
+    let out: HubSlice = slice_create(1, 2048)
+    im_m_help_line(out, "imagemcp 0.1.0 - layered SVG image document for LLM drawing (hub_imagedoc)" as Ptr)
+    im_m_help_line(out, "Project: https://gitee.com/h3bing/bshubit" as Ptr)
+    im_m_help_line(out, "Tools: help, build, inspect, tx, export, render. The model decides, the kernel draws." as Ptr)
+    im_m_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "quick" as Ptr) == true:
+        im_m_help_line(out, "QUICK: build -> inspect/render -> fix -> export; every call returns a receipt." as Ptr)
+        im_m_help_line(out, "  op object: {\"op\":\"<name>\", ...fields, \"id\":\"<name>\", \"layer\":<id|index>}" as Ptr)
+        im_m_help_line(out, "  start with canvas + layer_add, then shapes; refs by id are the easy path." as Ptr)
+        im_m_help_line(out, "  build is atomic: on error nothing changed; fix the named op and resend the batch." as Ptr)
+        im_m_help_line(out, "  check: inspect what=summary|layers|bounds; see: render; files: export." as Ptr)
+        im_m_help_line(out, "  more: help topic=ops | schema | example | workflow" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "workflow" as Ptr) == true:
+        im_m_help_workflow(out)
+        im_m_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "ops" as Ptr) == true:
+        im_m_help_ops(out)
+        im_m_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "schema" as Ptr) == true:
+        im_m_help_rules(out)
+        im_m_help_line(out, "" as Ptr)
+    when hub_str_eq(topic, "all" as Ptr) == true || hub_str_eq(topic, "example" as Ptr) == true:
+        im_m_help_example(out)
+    IMGM_HELP_FILTER = 0 as Ptr
+    slice_wbyte(out, 0)
+    return out
+
+fn im_m_tool_help(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    im_m_clear_err()
+    let topic: Ptr = im_m_opt_text(a, ah, "topic" as Ptr)
+    let filt: Ptr = im_m_opt_text(a, ah, "op" as Ptr)
+    when im_m_bad():
+        return im_m_tool_text(s, a, idh, "help: bad arguments" as Ptr, 1)
+    let hs: HubSlice = im_m_help_make(topic, filt)
+    let hv: HubSlice = hs
+    let r: Ptr = im_m_tool_text(s, a, idh, hv.data, 0)
+    slice_free(hs)
+    return r
+
+# ----------------------------------------------------------------
+# 十六、MCP resources / prompts：把文档状态与手册当资源读
+# ----------------------------------------------------------------
+const IMGM_RES_LIST = "{\"resources\":[{\"uri\":\"imagemcp://help\",\"name\":\"imagemcp manual\",\"mimeType\":\"text/plain\"},{\"uri\":\"imagemcp://doc/summary\",\"name\":\"document summary\",\"mimeType\":\"application/json\"},{\"uri\":\"imagemcp://doc/svg\",\"name\":\"document SVG\",\"mimeType\":\"image/svg+xml\"}]}"
+const IMGM_PROMPTS_LIST = "{\"prompts\":[{\"name\":\"make_image\",\"description\":\"Draw an image with imagemcp\",\"arguments\":[{\"name\":\"idea\",\"description\":\"what to draw\",\"required\":true}]}]}"
+
+fn im_m_read_resource(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return im_m_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let uh: U64 = ir_map_find(a, ph, "uri" as Ptr)
+    when uh == 0 as U64 || ir_kind(a, uh) != IR_KIND_TEXT:
+        return im_m_err(s, a, idh, 0 - 32602, "missing uri" as Ptr)
+    let uri: Ptr = ir_text_of(a, uh)
+    let mime: Ptr = "text/plain" as Ptr
+    let tmp: HubSlice = slice_create(1, 512)
+    when hub_str_eq(uri, "imagemcp://help" as Ptr) == true:
+        let hs: HubSlice = im_m_help_make(0 as Ptr, 0 as Ptr)
+        let hv: HubSlice = hs
+        im_m_push(tmp, hv.data)
+        slice_free(hs)
+    else when hub_str_eq(uri, "imagemcp://doc/summary" as Ptr) == true:
+        im_m_ins_summary(tmp)
+        mime = "application/json" as Ptr
+    else when hub_str_eq(uri, "imagemcp://doc/svg" as Ptr) == true:
+        let sv: HubSlice = imd_export_svg(IMGM_W)
+        im_m_push_n(tmp, sv.data, slice_len(sv))
+        slice_free(sv)
+        mime = "image/svg+xml" as Ptr
+    else:
+        slice_free(tmp)
+        return im_m_err(s, a, idh, 0 - 32602, "unknown resource uri" as Ptr)
+    slice_wbyte(tmp, 0)
+    let resp: HubSlice = slice_create(1, 1024)
+    im_m_push(resp, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    im_m_push_id(resp, a, idh)
+    im_m_push(resp, ",\"result\":{\"contents\":[{\"uri\":" as Ptr)
+    json_write_quoted(resp, uri)
+    im_m_push(resp, ",\"mimeType\":" as Ptr)
+    json_write_quoted(resp, mime)
+    im_m_push(resp, ",\"text\":" as Ptr)
+    let tv: HubSlice = tmp
+    json_write_quoted(resp, tv.data)
+    im_m_push(resp, "}]}}" as Ptr)
+    slice_free(tmp)
+    return im_m_finish(resp)
+
+fn im_m_get_prompt(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return im_m_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return im_m_err(s, a, idh, 0 - 32602, "missing prompt name" as Ptr)
+    let nm: Ptr = ir_text_of(a, nh)
+    when hub_str_eq(nm, "make_image" as Ptr) != true:
+        return im_m_err(s, a, idh, 0 - 32602, "unknown prompt" as Ptr)
+    let idea: Ptr = "an image" as Ptr
+    let argh: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when argh != 0 as U64:
+        let ih: U64 = ir_map_find(a, argh, "idea" as Ptr)
+        when ih != 0 as U64 && ir_kind(a, ih) == IR_KIND_TEXT:
+            idea = ir_text_of(a, ih)
+    let text: Ptr = hub_format("Draw %s with imagemcp. Call help once, then send a build op list (canvas, layer_add, shapes); verify with inspect what=layers and render, and export when done. Keep batches atomic and fix warnings or stale ids." as Ptr, idea) as Ptr
+    let resp: HubSlice = slice_create(1, 512)
+    im_m_push(resp, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    im_m_push_id(resp, a, idh)
+    im_m_push(resp, ",\"result\":{\"description\":\"draw an image with imagemcp\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(resp, text)
+    im_m_push(resp, "}}]}}" as Ptr)
+    return im_m_finish(resp)
+
+# ----------------------------------------------------------------
+# 十七、MCP 协议：initialize / tools list / tools call
+# ----------------------------------------------------------------
+const IMGM_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"imagemcp\",\"version\":\"0.1.0\",\"websiteUrl\":\"https://gitee.com/h3bing/bshubit\"},\"instructions\":\"imagemcp (https://gitee.com/h3bing/bshubit) is a layered SVG image document for LLM drawing. Call help first. Then send build with a flat JSON op list: canvas, layer_add, shapes (rect/circle/ellipse/line/polyline/polygon/path) with fill/stroke/width/opacity/at/rot/scale, style, delete, duplicate, move and import (pull an SVG file in). Every response is a receipt with created ids and counts. Use inspect (what=layers/elements/element/bounds/svg) and render (PNG) to see the result, and export to write SVG or PNG files. Failed batches roll back atomically; successful builds are undoable with tx.\"}"
+
+const IMGM_TOOLS_JSON = "{\"tools\":[{\"name\":\"help\",\"description\":\"Start here. The imagemcp manual: workflow, full op catalog with field names, conventions and a worked example. topic=all|quick|workflow|ops|schema|example; op=<op name> narrows the catalog to one op.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"op\":{\"type\":\"string\"}}}},{\"name\":\"build\",\"description\":\"Apply a batch of drawing ops atomically. Ops are a flat JSON list; each op may set id, and later ops refer to earlier results by id (or index). Layers hold ordered shapes; shapes take fill/stroke/width/opacity/at/rot/scale. On any error the whole batch rolls back and the receipt names the failing op, field, code and hint; version does not move. On success the receipt lists made ids, layer/element counts and the ink box. mode=append (default) or replace (fresh document). dry_run validates+measures without committing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"flat list of op objects; see help\"},\"mode\":{\"type\":\"string\",\"description\":\"append (default) or replace\"},\"dry_run\":{\"type\":\"boolean\"},\"verbose\":{\"type\":\"boolean\",\"description\":\"include the full made list (default true)\"},\"measure\":{\"type\":\"boolean\",\"description\":\"render to report the ink box (default on for canvases up to 1M pixels)\"}},\"required\":[\"ops\"]}},{\"name\":\"inspect\",\"description\":\"Read-only feedback about the document. what=summary (default)|layers|elements|element|bounds|svg|history|stats|tree|pixel. element needs id (id string or element index); pixel needs x/y; bounds/stats/pixel render, so they cost canvas pixels. Use it after every build and after undo to see the restored state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"what\":{\"type\":\"string\"},\"id\":{\"type\":\"string\",\"description\":\"element id (or integer index)\"},\"x\":{\"type\":\"integer\"},\"y\":{\"type\":\"integer\"}}}},{\"name\":\"tx\",\"description\":\"Time travel and persistence: action=status|checkpoint|undo|redo|rollback|clear|reset|save|load. Every successful build is already an undo point. rollback returns to the newest checkpoint without dropping it. save/load take path and persist the whole document as a binary blob; load drops old ids.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}},{\"name\":\"export\",\"description\":\"Write the document to a file and return the receipt: format=svg (the layered SVG text) or png (rasterized, w/h optional). The receipt carries bytes, canvas, layer/element counts and the ink box. This is the delivery step: render for a look, export for the file.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"}},\"required\":[\"path\"]}},{\"name\":\"render\",\"description\":\"Render the document to PNG and return it as MCP image content (plus metadata text: size, bytes, ink box). w/h default to the canvas size (1..4096). Optional path also saves the PNG. Use it to see the drawing; use inspect for numbers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"path\":{\"type\":\"string\"}}}}]}"
+
+fn im_m_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return im_m_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    let ah: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return im_m_err(s, a, idh, 0 - 32602, "missing tool name" as Ptr)
+    let metah: U64 = ir_map_find(a, ph, "_meta" as Ptr)
+    when metah != 0 as U64:
+        let pt: U64 = ir_map_find(a, metah, "progressToken" as Ptr)
+        when pt != 0 as U64 && (ir_kind(a, pt) == IR_KIND_INT || ir_kind(a, pt) == IR_KIND_TEXT):
+            IMGM_PROG_A = a
+            IMGM_PROG_H = pt
+            IMGM_PROG_ON = 1
+    let nm: Ptr = ir_text_of(a, nh)
+    IMGM_LOG_TOOL = nm
+    when hub_str_eq(nm, "help" as Ptr) == true:
+        return im_m_tool_help(s, a, idh, ah)
+    when hub_str_eq(nm, "build" as Ptr) == true:
+        return im_m_tool_build(s, a, idh, ah)
+    when hub_str_eq(nm, "inspect" as Ptr) == true:
+        return im_m_tool_inspect(s, a, idh, ah)
+    when hub_str_eq(nm, "tx" as Ptr) == true:
+        return im_m_tool_tx(s, a, idh, ah)
+    when hub_str_eq(nm, "export" as Ptr) == true:
+        return im_m_tool_export(s, a, idh, ah)
+    when hub_str_eq(nm, "render" as Ptr) == true:
+        return im_m_tool_render(s, a, idh, ah)
+    return im_m_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+
+# 一行请求 → 一行响应；通知回 0
+fn im_mcp_handle(line: Ptr) -> Ptr:
+    let t0: I64 = hub_time_now()
+    IMGM_LOG_TOOL = 0 as Ptr
+    IMGM_PROG_ON = 0
+    let s: HubSlice = slice_create(1, 1024)
+    when line == 0 as Ptr || hub_strlen(line) == 0:
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        im_m_push(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}" as Ptr)
+        return im_m_finish(s)
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+    let mh: U64 = ir_map_find(a, root, "method" as Ptr)
+    let out: Ptr = 0 as Ptr
+    when mh != 0 as U64 && ir_kind(a, mh) == IR_KIND_TEXT:
+        let meth: Ptr = ir_text_of(a, mh)
+        when hub_str_eq(meth, "initialize" as Ptr) == true:
+            out = im_m_result(s, a, idh, IMGM_INIT_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/list" as Ptr) == true:
+            out = im_m_result(s, a, idh, IMGM_TOOLS_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/call" as Ptr) == true:
+            out = im_m_call_tool(s, a, idh, root)
+        else when hub_str_eq(meth, "ping" as Ptr) == true:
+            out = im_m_result(s, a, idh, "{}" as Ptr)
+        else when hub_str_eq(meth, "resources/list" as Ptr) == true:
+            out = im_m_result(s, a, idh, IMGM_RES_LIST as Ptr)
+        else when hub_str_eq(meth, "resources/read" as Ptr) == true:
+            out = im_m_read_resource(s, a, idh, root)
+        else when hub_str_eq(meth, "prompts/list" as Ptr) == true:
+            out = im_m_result(s, a, idh, IMGM_PROMPTS_LIST as Ptr)
+        else when hub_str_eq(meth, "prompts/get" as Ptr) == true:
+            out = im_m_get_prompt(s, a, idh, root)
+        else:
+            when idh != 0 as U64:
+                out = im_m_err(s, a, idh, 0 - 32601, "method not found" as Ptr)
+    else:
+        out = im_m_err(s, a, idh, 0 - 32600, "invalid request" as Ptr)
+    when IMGM_LOG != 0:
+        let meth2: Ptr = "-" as Ptr
+        when mh != 0 as U64 && ir_kind(a, mh) == IR_KIND_TEXT:
+            meth2 = ir_text_of(a, mh)
+        let tool2: Ptr = IMGM_LOG_TOOL
+        when tool2 == 0 as Ptr:
+            tool2 = "-" as Ptr
+        hub_fprintf(hub_stderr(), "imagemcp method=%s tool=%s ms=%lld\n" as Ptr, meth2, tool2, hub_time_now() - t0)
+        hub_fflush(hub_stderr())
+    ir_model_free(m)
+    ptr_free(m)
+    return out
+
+# ----------------------------------------------------------------
+# 十八、会话生命周期
+# ----------------------------------------------------------------
+fn im_m_init() -> I32:
+    IMGM_W = imd_doc_new()
+    IMGM_WARN = slice_create(8 as U8, 16)
+    IMGM_MADE_N = 0
+    im_m_clear_err()
+    im_m_warn_reset()
+    let lv: Ptr = hub_getenv("IMAGEMCP_LOG" as Ptr)
+    when lv != 0 as Ptr && hub_strlen(lv) > 0 && hub_str_eq(lv, "0" as Ptr) != true:
+        IMGM_LOG = 1
+    IMGM_AUTOSAVE = hub_getenv("IMAGEMCP_AUTOSAVE" as Ptr)
+    IMGM_FONT = hub_getenv("IMAGEMCP_FONT" as Ptr)
+    when IMGM_FONT == 0 as Ptr || hub_strlen(IMGM_FONT) == 0:
+        IMGM_FONT = "resource/LXGWWenKai-Regular.ttf" as Ptr
+    imd_set_font_path(IMGM_FONT)
+    return 0
+
+fn im_m_free() -> Void:
+    when IMGM_W != 0 as Ptr:
+        imd_doc_free(IMGM_W)
+    IMGM_W = 0 as Ptr
+    imd_font_cache_free()
+    let ww: HubSlice = IMGM_WARN
+    slice_free(ww)
+    return

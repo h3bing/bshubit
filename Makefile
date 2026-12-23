@@ -155,7 +155,7 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
-.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp install
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp imagemcp install
 
 all: deps $(BSCC) bootstrap
 
@@ -238,14 +238,19 @@ $(eval $(call BS_PROG_RULE,bin/bsclient,L6-app/gui/bsclient.bs))
 #   bin/sdfmcp              → stdio，一行一条 JSON-RPC（initialize / tools/list / tools/call）
 # 协议与工具在 L6-app/agent/mcp/sdfmcp_lib.bs；交互设计见 docs/sdfmcp.md。
 $(eval $(call BS_PROG_RULE,bin/sdfmcp,L6-app/agent/mcp/sdfmcp.bs))
+# MCP 交付件（图像侧）：分层 SVG 图像文档暴露给任意 MCP 客户端。
+#   make imagemcp（或 make mcp，两件 MCP 一起）→ bin/imagemcp
+# 协议与工具在 L6-app/agent/mcp/imagemcp_lib.bs；交互设计见 docs/imagemcp.md。
+$(eval $(call BS_PROG_RULE,bin/imagemcp,L6-app/agent/mcp/imagemcp.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
 bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient
 	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
-mcp: bin/sdfmcp
+mcp: bin/sdfmcp bin/imagemcp
 sdfmcp: bin/sdfmcp
+imagemcp: bin/imagemcp
 bshost: bin/bshost
 bslsp:  bin/bslsp
 bsagent: bin/bsagent
@@ -346,15 +351,16 @@ dist: bootstrap bin/sdfmcp
 
 # 安装 MCP 交付件：make install [PREFIX=/usr/local] [DESTDIR=...]
 PREFIX ?= /usr/local
-install: bin/sdfmcp
+install: bin/sdfmcp bin/imagemcp
 	@mkdir -p $(DESTDIR)$(PREFIX)/bin
 	install -m 755 bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/sdfmcp
-	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp"
+	install -m 755 bin/imagemcp $(DESTDIR)$(PREFIX)/bin/imagemcp
+	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/imagemcp"
 
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp bin\imagemcp.exe bin\imagemcp 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp bin/imagemcp
 endif
