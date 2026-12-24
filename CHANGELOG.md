@@ -1235,3 +1235,31 @@ DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，�
 - 记一笔（与本次改动无关的既有问题）：`render_doc_pipe` 在 `--no-arena` 下会间歇性
   报 1–2 条签名不一致（不同轮次命中的判据不同，stash 掉本轮改动后同样复现），
   疑似字体光栅化里读未初始化内存，arena 的清零把它盖住了。
+
+### 2026-12-23 — audiomcp：音频创作内核 MCP（实测）
+
+- **新交付件 `bin/audiomcp`**（`make audiomcp`，或 `make mcp` 三件 MCP 一起造）：
+  与 sdfmcp / imagemcp 同形的 stdio MCP 服务端（协议 `2024-11-05`，
+  tools / resources / prompts）。
+- **服务端 `L6-app/agent/mcp/audiomcp_lib.bs`**：六个工具
+  `help / build / inspect / tx / export / render`；build 收扁平 JSON 操作表，
+  一批要么全成要么全退（失败零改动，成功即撤销点，undo 之后旧 id 明确报 stale）。
+  - 52 个操作：源（tone / noise / silence / load WAV），片段编辑（trim / pad /
+    reverse / repeat / gain / normalize / fade / pan / speed / pitch 变声），
+    音效（echo / reverb / chorus / flanger / tremolo / vibrato / distortion /
+    bitcrush / lowpass / highpass / bandpass / notch / lowshelf / highshelf /
+    peak / eq / compressor / limiter / gate），变声族（ringmod / phaser /
+    autowah / vocoder），立体声与动态（autopan / width / swap / mono / duck），
+    创意（stutter / tape / envelope / loop / offset），时间轴
+    （concat / mix / timeline / crossfade / master）。
+  - **闭环反馈**：大模型听不见声音 ⇒ 回执给时长/峰值/RMS/削波/静音比，
+    `inspect` 给统计、FFT 频谱峰、静音区间与校验；`render` 把 STFT 画成
+    频谱图 / 波形图 / 两者 / 频谱曲线，以 MCP image content 返回；
+    `export` 写 WAV / AIFF（8/16/24/32-bit）或裸 f32 并回电平读数。
+  - 内部总线立体声 48 kHz；`load` 做采样率换算与 BS.775 下混；
+    会话上限 120 秒/片段、2048 片段、256 MiB 样本；`tx save/load` 持久化整个会话。
+- **门禁** `tests/cases/audiomcp.bs`（102 条判线）与 `audiomcp_fuzz`
+  （180 个畸形操作表 + 13 条畸形协议行，固定种子）；
+  `bash tests/run.sh =audiomcp` / `=audiomcp_fuzz` 全绿。
+- 说明书 `docs/audiomcp.md`（含「为什么频谱图是给大模型的声音」那一节）；
+  `make install` 也装 `bin/audiomcp`。

@@ -1,0 +1,920 @@
+# ================================================================
+# @title: VideoMcpTools — videomcp 的七个工具
+# @layer: L6-app/agent
+# @category: agent
+# @description: help / script / assets / render / export / inspect / tx 的实现：校验并装载剧本、探测素材、单帧 PNG 回看、分段出片（含烧录字幕 + 软字幕轨 + 多音轨混音切片）、只读核对与撤销重做。
+# @related: L6-app/agent/mcp/videomcp_core.bs, L6-app/agent/mcp/videomcp_plan.bs, L6-app/agent/mcp/videomcp_render.bs
+# @ai_keywords: mcp, video, 工具, 导出, 渲染, 字幕, 混音
+# @usage: 由 videomcp_lib.bs 的工具分发调用
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/media/hub_subtitle.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/codec/video/mp4.bs"
+import "L4-domain/codec/video/mkv.bs"
+import "L4-domain/codec/video/avi.bs"
+import "L4-domain/codec/video/apng.bs"
+import "L4-domain/codec/video/anim_gif.bs"
+import "L4-domain/system/hub_file.bs"
+import "L6-app/agent/mcp/videomcp_core.bs"
+import "L6-app/agent/mcp/videomcp_plan.bs"
+import "L6-app/agent/mcp/videomcp_render.bs"
+
+# ----------------------------------------------------------------
+# 一、小工具
+# ----------------------------------------------------------------
+fn vmt_end_json(s: HubSlice, ok: I32, err: Ptr) -> Ptr:
+    let _a: I32 = slice_wbyte(s, 0)
+    return s.data
+
+fn vmt_begin(s: HubSlice, ok: I32) -> Void:
+    when ok != 0:
+        vmp_ps(s, "{\"ok\":true" as Ptr)
+    else:
+        vmp_ps(s, "{\"ok\":false" as Ptr)
+    return
+
+fn vmt_err_json(s: HubSlice, msg: Ptr) -> Void:
+    vmp_ps(s, ",\"error\":" as Ptr)
+    json_write_quoted(s, msg)
+    return
+
+fn vmt_need_plan(s: HubSlice, a: Ptr, idh: U64) -> Ptr:
+    let t: HubSlice = slice_create(1, 256)
+    vmt_begin(t, 0)
+    vmt_err_json(t, "no script loaded: call script first" as Ptr)
+    vmp_ps(t, "}" as Ptr)
+    let _z: I32 = slice_wbyte(t, 0)
+    let r: Ptr = vmp_tool_text(s, a, idh, t.data, 1)
+    slice_free(t)
+    return r
+
+# ----------------------------------------------------------------
+# 二、help
+# ----------------------------------------------------------------
+fn vmt_tool_help(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 4096)
+    vmp_ps(out, "videomcp 0.1.0 - the LLM writes the script, this server executes it.\n\n" as Ptr)
+    vmp_ps(out, "workflow: help -> assets probe -> script (dry_run first) -> render t=.. (look at the PNG) -> export -> inspect check\n\n" as Ptr)
+    vmp_ps(out, "Time is integer milliseconds on one absolute timeline. scene.dur must equal the sum of its shots' dur.\n\n" as Ptr)
+    vmp_ps(out, "script = {\n  canvas:{w:16..3840,h:16..2160,fps:1..60,bg:\"#RRGGBB\"},\n  assets:[{id,path}],\n  scenes:[{id,dur,transition:{type:cut|fade|slide,dur},shots:[{asset,dur,motion,crop}]}],\n  captions:[{t0,t1,text,pos:[x,y],size,color,stroke,align,max_width}],\n  audio:[{src,start,gain,fade_in,fade_out,loop}],\n  output:{format:mp4|mkv|apng|gif|png,quality:preview|standard|high}\n}\n\n" as Ptr)
+    vmp_ps(out, "motion = {type:static|pan|zoom|rotate|kenburns, from:{scale,x,y,rot}, to:{...}, easing:linear|smooth|ease_in|ease_out}\n  scale>1 pushes in; x/y is the normalized point of the source placed at frame centre (0..1).\n\n" as Ptr)
+    vmp_ps(out, "crop = {fit:cover|contain|stretch, anchor:center|top|bottom|left|right, safe:0..0.3}\n  cover fills the frame and crops the overflow - that is how material that does not fit is handled;\n  contain shows everything and leaves canvas.bg bars; stretch distorts. The chosen crop box is echoed by inspect shots.\n\n" as Ptr)
+    vmp_ps(out, "tools:\n  script  {script|path, dry_run}      validate + load the whole script (undoable)\n  assets  {action:list|probe, path}   probe one file: kind, w, h, frames, duration_ms\n  render  {t|frame, w, h, path}       render ONE frame to PNG (image content back)\n  export  {path, format, range:[t0,t1]} encode a segment; writes the file and returns numbers\n  inspect {what:timeline|shots|captions|audio|check}\n  tx      {action:status|undo|redo|reset|save|load, path}\n\n" as Ptr)
+    vmp_ps(out, "limits: canvas 3840x2160, fps 1..60, total <= 600000 ms, captions <= 2000, audio tracks <= 8,\n  one export fits HUB_VIDEO_MAX (256 MiB of pixels) - export long pieces in ranges and join them.\n" as Ptr)
+    let _z: I32 = slice_wbyte(out, 0)
+    let r: Ptr = vmp_tool_text(s, a, idh, out.data, 0)
+    slice_free(out)
+    return r
+
+# ----------------------------------------------------------------
+# 三、script
+# ----------------------------------------------------------------
+fn vmt_tool_script(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let dry: I32 = vmp_bool(a, ah, "dry_run" as Ptr, 0)
+    let np: Ptr = 0 as Ptr
+    let njs: Ptr = 0 as Ptr
+    let sh: U64 = vmp_field(a, ah, "script" as Ptr)
+    let ph: Ptr = vmp_text(a, ah, "path" as Ptr)
+    when sh != 0 as U64 && ir_kind(a, sh) == IR_KIND_MAP:
+        np = vm_plan_parse_sub(a, sh)
+        when np != 0 as Ptr:
+            njs = vmp_snapshot(a, sh)
+    else when ph != 0 as Ptr && hub_strlen(ph) > 0:
+        let cap: Ptr = ptr_calloc(1, 8 as U64)
+        let data: Ptr = hub_file_read_all(ph, 4194304, cap)
+        let n: I32 = ptr_read_i32(cap)
+        ptr_free(cap)
+        when data != 0 as Ptr && n > 0:
+            let m: Ptr = json_decode(data, n)
+            when m != 0 as Ptr:
+                np = vm_plan_parse(m)
+                when np != 0 as Ptr:
+                    njs = vmp_snapshot(ir_model_arena(m), ir_model_root(m))
+                ir_model_free(m)
+                ptr_free(m)
+            ptr_free(data)
+    else:
+        let t0: HubSlice = slice_create(1, 256)
+        vmt_begin(t0, 0)
+        vmt_err_json(t0, "script (object) or path is required" as Ptr)
+        vmp_ps(t0, "}" as Ptr)
+        let _z0: I32 = slice_wbyte(t0, 0)
+        let r0: Ptr = vmp_tool_text(s, a, idh, t0.data, 1)
+        slice_free(t0)
+        return r0
+    when np == 0 as Ptr:
+        let t1: HubSlice = slice_create(1, 512)
+        vmt_begin(t1, 0)
+        let e: Ptr = vm_plan_err()
+        when e == 0 as Ptr:
+            e = "could not read/parse the script" as Ptr
+        vmt_err_json(t1, e)
+        vmp_ps(t1, "}" as Ptr)
+        let _z1: I32 = slice_wbyte(t1, 0)
+        let r1: Ptr = vmp_tool_text(s, a, idh, t1.data, 1)
+        slice_free(t1)
+        return r1
+    when dry != 0:
+        let t2: HubSlice = slice_create(1, 512)
+        vmt_begin(t2, 1)
+        vmp_ps(t2, ",\"dry_run\":true,\"plan\":" as Ptr)
+        vmp_plan_json(t2, np)
+        vmp_ps(t2, "}" as Ptr)
+        let _z2: I32 = slice_wbyte(t2, 0)
+        let r2: Ptr = vmp_tool_text(s, a, idh, t2.data, 0)
+        slice_free(t2)
+        vm_plan_free(np)
+        when njs != 0 as Ptr:
+            ptr_free(njs)
+        return r2
+    when VMP_CUR != 0 as Ptr:
+        vmp_push(VMP_UNDO, VMP_UC, VMP_CUR, VMP_JSON)
+        VMP_CUR = 0 as Ptr
+        VMP_JSON = 0 as Ptr
+    vmp_clear(VMP_REDO, VMP_RC)
+    VMP_CUR = np
+    VMP_JSON = njs
+    VMP_VER = VMP_VER + 1
+    let t3: HubSlice = slice_create(1, 512)
+    vmt_begin(t3, 1)
+    vmp_ps(t3, ",\"plan\":" as Ptr)
+    vmp_state_json(t3)
+    vmp_ps(t3, "}" as Ptr)
+    let _z3: I32 = slice_wbyte(t3, 0)
+    let r3: Ptr = vmp_tool_text(s, a, idh, t3.data, 0)
+    slice_free(t3)
+    return r3
+
+# ----------------------------------------------------------------
+# 四、assets
+# ----------------------------------------------------------------
+fn vmt_kind_name(k: I32) -> Ptr:
+    when k == 0:
+        return "image" as Ptr
+    when k == 1:
+        return "video" as Ptr
+    when k == 2:
+        return "audio" as Ptr
+    return "unknown" as Ptr
+
+fn vmt_probe_json(out: HubSlice, path: Ptr) -> Void:
+    let av: VmrAsset = vmr_asset_probe(path)
+    vmp_ps(out, "{\"path\":" as Ptr)
+    json_write_quoted(out, path)
+    vmp_ps(out, ",\"kind\":" as Ptr)
+    json_write_quoted(out, vmt_kind_name(av.kind))
+    vmp_ps(out, ",\"w\":" as Ptr)
+    vmp_pi(out, av.w)
+    vmp_ps(out, ",\"h\":" as Ptr)
+    vmp_pi(out, av.h)
+    vmp_ps(out, ",\"frames\":" as Ptr)
+    vmp_pi(out, av.frames)
+    vmp_ps(out, ",\"duration_ms\":" as Ptr)
+    vmp_pi(out, av.ms)
+    vmp_ps(out, ",\"sample_rate\":" as Ptr)
+    vmp_pi(out, av.sr)
+    vmp_ps(out, ",\"channels\":" as Ptr)
+    vmp_pi(out, av.chs)
+    vmp_ps(out, ",\"exists\":" as Ptr)
+    when hub_file_exists(path) == true:
+        vmp_ps(out, "true" as Ptr)
+    else:
+        vmp_ps(out, "false" as Ptr)
+    when av.kind < 0:
+        vmp_ps(out, ",\"error\":" as Ptr)
+        json_write_quoted(out, vm_render_err())
+    vmp_ps(out, "}" as Ptr)
+    vm_asset_free(av)
+    return
+
+fn vmt_tool_assets(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let act: Ptr = vmp_text(a, ah, "action" as Ptr)
+    let out: HubSlice = slice_create(1, 512)
+    let path: Ptr = vmp_text(a, ah, "path" as Ptr)
+    when act != 0 as Ptr && hub_str_eq(act, "probe" as Ptr) == true:
+        when path == 0 as Ptr || hub_strlen(path) == 0:
+            vmt_begin(out, 0)
+            vmt_err_json(out, "path is required for action=probe" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+            let _z0: I32 = slice_wbyte(out, 0)
+            let r0: Ptr = vmp_tool_text(s, a, idh, out.data, 1)
+            slice_free(out)
+            return r0
+        vmt_begin(out, 1)
+        vmp_ps(out, ",\"probe\":" as Ptr)
+        vmt_probe_json(out, path)
+        vmp_ps(out, "}" as Ptr)
+        let _z1: I32 = slice_wbyte(out, 0)
+        let r1: Ptr = vmp_tool_text(s, a, idh, out.data, 0)
+        slice_free(out)
+        return r1
+    when VMP_CUR == 0 as Ptr:
+        slice_free(out)
+        return vmt_need_plan(s, a, idh)
+    let pl: VmPlan = vm_plan_canvas(VMP_CUR)
+    vmt_begin(out, 1)
+    vmp_ps(out, ",\"assets\":[" as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= pl.nasset:
+            break
+        let ae: VmAsset = *(ptr_add(pl.assets, i * VM_ASSET_SIZE) as *VmAsset)
+        when i > 0:
+            vmp_ps(out, "," as Ptr)
+        when ae.id != 0 as Ptr && ae.path != 0 as Ptr:
+            vmp_ps(out, "{\"id\":" as Ptr)
+            json_write_quoted(out, ae.id)
+            vmp_ps(out, ",\"path\":" as Ptr)
+            json_write_quoted(out, ae.path)
+            vmp_ps(out, ",\"exists\":" as Ptr)
+            when hub_file_exists(ae.path) == true:
+                vmp_ps(out, "true" as Ptr)
+            else:
+                vmp_ps(out, "false" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+        i = i + 1
+    vmp_ps(out, "]}" as Ptr)
+    let _z2: I32 = slice_wbyte(out, 0)
+    let r2: Ptr = vmp_tool_text(s, a, idh, out.data, 0)
+    slice_free(out)
+    return r2
+
+# ----------------------------------------------------------------
+# 五、render：单帧 PNG 回看
+# ----------------------------------------------------------------
+fn vmt_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    when VMP_CUR == 0 as Ptr:
+        return vmt_need_plan(s, a, idh)
+    let pl: VmPlan = vm_plan_canvas(VMP_CUR)
+    let t: I32 = vmp_int(a, ah, "t" as Ptr, 0 - 1)
+    let fq: I32 = vmp_int(a, ah, "frame" as Ptr, 0 - 1)
+    let fr: I32 = 0
+    when fq >= 0:
+        fr = fq
+    else when t >= 0:
+        fr = (t * pl.fps) / 1000
+    when fr < 0:
+        fr = 0
+    when fr >= pl.frames:
+        fr = pl.frames - 1
+    let c: Ptr = vm_cache_new()
+    let nc: I32 = vm_cache_fill(c, 0, VMP_CUR)
+    vmr_font_init()
+    let img: HubImage = vmr_render_frame(VMP_CUR, fr, c, nc, 1)
+    vmr_font_done()
+    when img.pixels.data == 0 as Ptr:
+        vm_cache_free(c, nc)
+        let t0: HubSlice = slice_create(1, 256)
+        vmt_begin(t0, 0)
+        vmt_err_json(t0, "could not render that frame" as Ptr)
+        vmp_ps(t0, "}" as Ptr)
+        let _z0: I32 = slice_wbyte(t0, 0)
+        let r0: Ptr = vmp_tool_text(s, a, idh, t0.data, 1)
+        slice_free(t0)
+        return r0
+    let png: HubSlice = png_encode(img)
+    let pn: I32 = slice_len(png)
+    let b64: Ptr = base64_encode(png.data, pn)
+    let path: Ptr = vmp_text(a, ah, "path" as Ptr)
+    let txt: HubSlice = slice_create(1, 256)
+    vmt_begin(txt, 1)
+    vmp_ps(txt, ",\"frame\":" as Ptr)
+    vmp_pi(txt, fr)
+    vmp_ps(txt, ",\"t_ms\":" as Ptr)
+    vmp_pi(txt, (fr * 1000) / pl.fps)
+    vmp_ps(txt, ",\"w\":" as Ptr)
+    vmp_pi(txt, img.width as I32)
+    vmp_ps(txt, ",\"h\":" as Ptr)
+    vmp_pi(txt, img.height as I32)
+    vmp_ps(txt, ",\"bytes\":" as Ptr)
+    vmp_pi(txt, pn)
+    when path != 0 as Ptr && hub_strlen(path) > 0:
+        vmp_ps(txt, ",\"path\":" as Ptr)
+        json_write_quoted(txt, path)
+        vmp_ps(txt, ",\"written\":" as Ptr)
+        when vmp_write_bytes(path, png.data, pn) == 0:
+            vmp_ps(txt, "true" as Ptr)
+        else:
+            vmp_ps(txt, "false" as Ptr)
+    vmp_ps(txt, "}" as Ptr)
+    let _z1: I32 = slice_wbyte(txt, 0)
+    let r: Ptr = vmp_tool_image(s, a, idh, txt.data, b64)
+    slice_free(txt)
+    slice_free(png)
+    hub_image_free(img)
+    vm_cache_free(c, nc)
+    when b64 != 0 as Ptr:
+        hub_free(b64)
+    return r
+
+# ----------------------------------------------------------------
+# 六、export
+# ----------------------------------------------------------------
+fn vmt_fmt_kind(f: I32) -> I32:
+    when f == VM_O_APNG || f == VM_O_GIF:
+        return 4
+    return 3
+
+fn vmt_blit_rgba(dst: Ptr, img: HubImage, want: I32, stride: I32) -> Void:
+    let w: I32 = img.width as I32
+    let h: I32 = img.height as I32
+    let bpp: I32 = want
+    let y: I32 = 0
+    loop:
+        when y >= h:
+            break
+        let sp: Ptr = ptr_add(img.pixels.data, y * (img.row_stride as I32))
+        let dp: Ptr = ptr_add(dst, y * stride)
+        let x: I32 = 0
+        loop:
+            when x >= w:
+                break
+            let q: Ptr = ptr_add(sp, x * 4)
+            let r: U8 = ptr_read_u8(q)
+            let g: U8 = ptr_read_u8(ptr_add(q, 1))
+            let b: U8 = ptr_read_u8(ptr_add(q, 2))
+            let o: Ptr = ptr_add(dp, x * bpp)
+            ptr_write_u8(o, r)
+            ptr_write_u8(ptr_add(o, 1), g)
+            ptr_write_u8(ptr_add(o, 2), b)
+            when want == 4:
+                ptr_write_u8(ptr_add(o, 3), 255 as U8)
+            x = x + 1
+        y = y + 1
+    return
+
+fn vmt_audio_seg(cell: Ptr, t0_ms: I32, seg_ms: I32) -> Ptr:
+    when cell == 0 as Ptr:
+        return 0 as Ptr
+    let ha: HubAudio = *(cell as *HubAudio)
+    let sr: I32 = ha.sample_rate as I32
+    let ch: I32 = ha.channels as I32
+    when sr <= 0 || ch <= 0 || ha.samples.data == 0 as Ptr:
+        return 0 as Ptr
+    let total: I32 = ha.frame_count as I32
+    let off: I32 = (t0_ms * sr) / 1000
+    when off < 0:
+        off = 0
+    when off >= total:
+        return 0 as Ptr
+    let need: I32 = (seg_ms * sr) / 1000
+    let avail: I32 = total - off
+    when need > avail:
+        need = avail
+    when need <= 0:
+        return 0 as Ptr
+    let bytes: I32 = need * ch * 4
+    let src: Ptr = ptr_add(ha.samples.data, off * ch * 4)
+    let na: HubAudio = hub_audio_from_buffer(src, bytes, sr, ch, need)
+    when na.samples.data == 0 as Ptr:
+        return 0 as Ptr
+    let nc: Ptr = ptr_calloc(1, HUB_AUDIO_SIZE as U64)
+    when nc == 0 as Ptr:
+        slice_free(na.samples)
+        return 0 as Ptr
+    *(nc as *HubAudio) = na
+    return nc
+
+fn vmt_subs_seg(p: Ptr, t0_ms: I32) -> Ptr:
+    let pl: VmPlan = vm_plan_canvas(p)
+    when pl.ncap <= 0:
+        return 0 as Ptr
+    let tbytes: I32 = 0
+    let i: I32 = 0
+    loop:
+        when i >= pl.ncap:
+            break
+        let c: VmCap = vm_plan_cap(p, i)
+        when c.text != 0 as Ptr:
+            tbytes = tbytes + hub_strlen(c.text)
+        i = i + 1
+    let sp: Ptr = hub_subtitle_new(HUB_SUB_FMT_SRT, pl.ncap + 1, tbytes + 16)
+    when sp == 0 as Ptr:
+        return 0 as Ptr
+    i = 0
+    loop:
+        when i >= pl.ncap:
+            break
+        let c: VmCap = vm_plan_cap(p, i)
+        when c.text != 0 as Ptr && c.t1 > t0_ms:
+            let st: I32 = c.t0 - t0_ms
+            when st < 0:
+                st = 0
+            let en: I32 = c.t1 - t0_ms
+            let _rc: I32 = hub_subtitle_append(sp, (st as U64) * 1000 as U64, (en as U64) * 1000 as U64, c.text, hub_strlen(c.text))
+        i = i + 1
+    return sp
+
+fn vmt_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    when VMP_CUR == 0 as Ptr:
+        return vmt_need_plan(s, a, idh)
+    let path: Ptr = vmp_text(a, ah, "path" as Ptr)
+    let pl: VmPlan = vm_plan_canvas(VMP_CUR)
+    when path == 0 as Ptr || hub_strlen(path) == 0:
+        let tb: HubSlice = slice_create(1, 256)
+        vmt_begin(tb, 0)
+        vmt_err_json(tb, "path is required" as Ptr)
+        vmp_ps(tb, "}" as Ptr)
+        let _zb: I32 = slice_wbyte(tb, 0)
+        let rb: Ptr = vmp_tool_text(s, a, idh, tb.data, 1)
+        slice_free(tb)
+        return rb
+    let fmt: I32 = pl.fmt
+    let fh: U64 = vmp_field(a, ah, "format" as Ptr)
+    when fh != 0 as U64 && ir_kind(a, fh) == IR_KIND_TEXT:
+        let fs: Ptr = ir_text_of(a, fh)
+        when hub_str_eq(fs, "mp4" as Ptr) == true:
+            fmt = VM_O_MP4
+        else when hub_str_eq(fs, "mkv" as Ptr) == true:
+            fmt = VM_O_MKV
+        else when hub_str_eq(fs, "apng" as Ptr) == true:
+            fmt = VM_O_APNG
+        else when hub_str_eq(fs, "gif" as Ptr) == true:
+            fmt = VM_O_GIF
+        else when hub_str_eq(fs, "png" as Ptr) == true:
+            fmt = VM_O_PNG
+    let t0: I32 = 0
+    let t1: I32 = pl.total_ms
+    let rh: U64 = vmp_field(a, ah, "range" as Ptr)
+    when rh != 0 as U64 && ir_kind(a, rh) == IR_KIND_SEQ && ir_child_count(a, rh) >= 2 as U32:
+        let h0: U64 = ir_child_at(a, rh, 0)
+        let h1: U64 = ir_child_at(a, rh, 1)
+        when ir_kind(a, h0) == IR_KIND_INT || ir_kind(a, h0) == IR_KIND_FLOAT:
+            when ir_kind(a, h1) == IR_KIND_INT || ir_kind(a, h1) == IR_KIND_FLOAT:
+                t0 = vmp_int(a, ah, "range" as Ptr, 0)
+                let dummy: U64 = 0 as U64
+                t0 = ir_int_of(a, h0) as I32
+                t1 = ir_int_of(a, h1) as I32
+    when t0 < 0:
+        t0 = 0
+    when t1 > pl.total_ms:
+        t1 = pl.total_ms
+    when t1 <= t0:
+        let te: HubSlice = slice_create(1, 256)
+        vmt_begin(te, 0)
+        vmt_err_json(te, "empty range" as Ptr)
+        vmp_ps(te, "}" as Ptr)
+        let _ze: I32 = slice_wbyte(te, 0)
+        let re: Ptr = vmp_tool_text(s, a, idh, te.data, 1)
+        slice_free(te)
+        return re
+    let seg_ms: I32 = t1 - t0
+    let f0: I32 = (t0 * pl.fps) / 1000
+    let nf: I32 = (seg_ms * pl.fps) / 1000
+    when nf < 1:
+        nf = 1
+    let ch: I32 = vmt_fmt_kind(fmt)
+    let per: I64 = (pl.w as I64) * (pl.h as I64) * (ch as I64)
+    let maxf: I64 = (HUB_VIDEO_MAX as I64) / per
+    when (nf as I64) > maxf:
+        let tm: HubSlice = slice_create(1, 320)
+        vmt_begin(tm, 0)
+        vmt_err_json(tm, hub_format("too many frames for one take: %d > %d, export in ranges and join" as Ptr, nf, maxf as I32) as Ptr)
+        vmp_ps(tm, "}" as Ptr)
+        let _zm: I32 = slice_wbyte(tm, 0)
+        let rm: Ptr = vmp_tool_text(s, a, idh, tm.data, 1)
+        slice_free(tm)
+        return rm
+    let c: Ptr = vm_cache_new()
+    let nc: I32 = vm_cache_fill(c, 0, VMP_CUR)
+    nc = vm_cache_fill_audio(c, nc, VMP_CUR)
+    let want_fmt: U8 = HUB_IMG_FMT_RGB as U8
+    when ch == 4:
+        want_fmt = HUB_IMG_FMT_RGBA as U8
+    let v: HubVideo = hub_video_create(pl.w as U32, pl.h as U32, nf as U32, ch as U8, 8 as U8, want_fmt)
+    when hub_video_ok(v as Ptr) == false:
+        vm_cache_free(c, nc)
+        let tv: HubSlice = slice_create(1, 256)
+        vmt_begin(tv, 0)
+        vmt_err_json(tv, "could not allocate the video buffer for this range" as Ptr)
+        vmp_ps(tv, "}" as Ptr)
+        let _zv: I32 = slice_wbyte(tv, 0)
+        let rv: Ptr = vmp_tool_text(s, a, idh, tv.data, 1)
+        slice_free(tv)
+        return rv
+    vmr_font_init()
+    let us: I32 = (1000000 + pl.fps / 2) / pl.fps
+    let stride: I32 = pl.w * ch
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let img: HubImage = vmr_render_frame(VMP_CUR, f0 + i, c, nc, 1)
+        when img.pixels.data != 0 as Ptr:
+            let dst: Ptr = hub_video_frame_ptr(v, i as U32)
+            when dst != 0 as Ptr:
+                vmt_blit_rgba(dst, img, ch, stride)
+            hub_image_free(img)
+        let _d: I32 = hub_video_set_delay(v, i as U32, us as U32)
+        i = i + 1
+    vmr_font_done()
+    # 音轨：整条混好再切这一段
+    let ainfo: I32 = 0
+    let asr: I32 = 0
+    let ach: I32 = 0
+    let afr: I32 = 0
+    let mixp: Ptr = vmr_mix_audio(VMP_CUR, c, nc)
+    when mixp != 0 as Ptr:
+        let seg: Ptr = vmt_audio_seg(mixp, t0, seg_ms)
+        when seg != 0 as Ptr:
+            let sa: HubAudio = *(seg as *HubAudio)
+            asr = sa.sample_rate as I32
+            ach = sa.channels as I32
+            afr = sa.frame_count as I32
+            let rc2: I32 = hub_video_attach_audio(v as Ptr, 0 as U64, sa)
+            when rc2 == 0:
+                ainfo = 1
+            slice_free(sa.samples)
+            ptr_free(seg)
+        let ha: HubAudio = *(mixp as *HubAudio)
+        when ha.samples.data != 0 as Ptr:
+            slice_free(ha.samples)
+        ptr_free(mixp)
+    # 软字幕轨（烧录的那份在帧里）
+    let nsub: I32 = 0
+    let subsp: Ptr = vmt_subs_seg(VMP_CUR, t0)
+    when subsp != 0 as Ptr:
+        let hs: HubSubtitle = *(subsp as *HubSubtitle)
+        nsub = hub_subtitle_count(subsp)
+        let _rs: I32 = hub_video_attach_subtitle(v as Ptr, hs)
+        hub_subtitle_free(subsp)
+    let sl: HubSlice = slice_create(1, 1024)
+    when fmt == VM_O_MP4:
+        sl = mp4_encode(v as Ptr)
+    else when fmt == VM_O_MKV:
+        sl = mkv_encode(v as Ptr)
+    else when fmt == VM_O_APNG:
+        sl = apng_encode(v)
+    else when fmt == VM_O_GIF:
+        sl = agif_encode(v)
+    else:
+        sl = slice_create(1, 0)
+    let nbytes: I32 = slice_len(sl)
+    let okw: I32 = 0 as I32
+    when nbytes > 0:
+        okw = vmp_write_bytes(path, sl.data, nbytes)
+    let out: HubSlice = slice_create(1, 512)
+    vmt_begin(out, 1)
+    vmp_ps(out, ",\"path\":" as Ptr)
+    json_write_quoted(out, path)
+    vmp_ps(out, ",\"format\":" as Ptr)
+    json_write_quoted(out, vm_format_name(fmt))
+    vmp_ps(out, ",\"bytes\":" as Ptr)
+    vmp_pi(out, nbytes)
+    vmp_ps(out, ",\"written\":" as Ptr)
+    when okw == 0 && nbytes > 0:
+        vmp_ps(out, "true" as Ptr)
+    else:
+        vmp_ps(out, "false" as Ptr)
+    vmp_ps(out, ",\"frames\":" as Ptr)
+    vmp_pi(out, nf)
+    vmp_ps(out, ",\"fps\":" as Ptr)
+    vmp_pi(out, pl.fps)
+    vmp_ps(out, ",\"duration_ms\":" as Ptr)
+    vmp_pi(out, (nf * 1000) / pl.fps)
+    vmp_ps(out, ",\"range_ms\":[" as Ptr)
+    vmp_pi(out, t0)
+    vmp_ps(out, "," as Ptr)
+    vmp_pi(out, t0 + (nf * 1000) / pl.fps)
+    vmp_ps(out, "],\"audio\":{\"mixed\":" as Ptr)
+    when ainfo != 0:
+        vmp_ps(out, "true,\"sample_rate\":" as Ptr)
+    else:
+        vmp_ps(out, "false,\"sample_rate\":" as Ptr)
+    vmp_pi(out, asr)
+    vmp_ps(out, ",\"channels\":" as Ptr)
+    vmp_pi(out, ach)
+    vmp_ps(out, ",\"frames\":" as Ptr)
+    vmp_pi(out, afr)
+    vmp_ps(out, "},\"subtitles\":" as Ptr)
+    vmp_pi(out, nsub)
+    when nbytes <= 0:
+        vmp_ps(out, ",\"error\":" as Ptr)
+        json_write_quoted(out, "encoder returned no bytes (alpha not opaque or unsupported channel count)" as Ptr)
+    vmp_ps(out, "}" as Ptr)
+    let _z: I32 = slice_wbyte(out, 0)
+    let r: Ptr = vmp_tool_text(s, a, idh, out.data, 0)
+    slice_free(out)
+    slice_free(sl)
+    hub_video_free(v)
+    vm_cache_free(c, nc)
+    return r
+
+# ----------------------------------------------------------------
+# 七、inspect
+# ----------------------------------------------------------------
+fn vmt_tool_inspect(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    when VMP_CUR == 0 as Ptr:
+        return vmt_need_plan(s, a, idh)
+    let what: Ptr = vmp_text(a, ah, "what" as Ptr)
+    let pl: VmPlan = vm_plan_canvas(VMP_CUR)
+    let out: HubSlice = slice_create(1, 1024)
+    vmt_begin(out, 1)
+    when what == 0 as Ptr || hub_str_eq(what, "timeline" as Ptr) == true:
+        vmp_ps(out, ",\"what\":\"timeline\",\"plan\":" as Ptr)
+        vmp_state_json(out)
+        vmp_ps(out, ",\"scenes_summary\":{\"shots\":" as Ptr)
+        vmp_pi(out, pl.nshot)
+        vmp_ps(out, "}" as Ptr)
+    else when hub_str_eq(what, "shots" as Ptr) == true:
+        vmp_ps(out, ",\"what\":\"shots\",\"shots\":[" as Ptr)
+        let i: I32 = 0
+        loop:
+            when i >= pl.nshot:
+                break
+            let sh: VmShot = vm_plan_shot(VMP_CUR, i)
+            when i > 0:
+                vmp_ps(out, "," as Ptr)
+            vmp_ps(out, "{\"i\":" as Ptr)
+            vmp_pi(out, i)
+            vmp_ps(out, ",\"asset\":" as Ptr)
+            when sh.asset != 0 as Ptr:
+                json_write_quoted(out, sh.asset)
+            else:
+                vmp_ps(out, "null" as Ptr)
+            vmp_ps(out, ",\"start_ms\":" as Ptr)
+            vmp_pi(out, sh.start_ms)
+            vmp_ps(out, ",\"dur_ms\":" as Ptr)
+            vmp_pi(out, sh.dur_ms)
+            vmp_ps(out, ",\"motion\":" as Ptr)
+            json_write_quoted(out, vm_motion_name(sh.mtype))
+            vmp_ps(out, ",\"from\":{\"scale\":" as Ptr)
+            vmp_pf(out, sh.fs)
+            vmp_ps(out, ",\"x\":" as Ptr)
+            vmp_pf(out, sh.fx)
+            vmp_ps(out, ",\"y\":" as Ptr)
+            vmp_pf(out, sh.fy)
+            vmp_ps(out, ",\"rot\":" as Ptr)
+            vmp_pf(out, sh.fr)
+            vmp_ps(out, "},\"to\":{\"scale\":" as Ptr)
+            vmp_pf(out, sh.ts)
+            vmp_ps(out, ",\"x\":" as Ptr)
+            vmp_pf(out, sh.tx)
+            vmp_ps(out, ",\"y\":" as Ptr)
+            vmp_pf(out, sh.ty)
+            vmp_ps(out, ",\"rot\":" as Ptr)
+            vmp_pf(out, sh.tr)
+            vmp_ps(out, "},\"fit\":" as Ptr)
+            json_write_quoted(out, vm_fit_name(sh.fit))
+            vmp_ps(out, ",\"anchor\":" as Ptr)
+            vmp_pi(out, sh.anchor)
+            vmp_ps(out, ",\"safe\":" as Ptr)
+            vmp_pf(out, sh.safe)
+            vmp_ps(out, ",\"transition\":" as Ptr)
+            vmp_pi(out, sh.trtype)
+            vmp_ps(out, ",\"transition_ms\":" as Ptr)
+            vmp_pi(out, sh.trms)
+            vmp_ps(out, "}" as Ptr)
+            i = i + 1
+        vmp_ps(out, "]" as Ptr)
+    else when hub_str_eq(what, "captions" as Ptr) == true:
+        vmp_ps(out, ",\"what\":\"captions\",\"captions\":[" as Ptr)
+        let i: I32 = 0
+        loop:
+            when i >= pl.ncap:
+                break
+            let cc: VmCap = vm_plan_cap(VMP_CUR, i)
+            when i > 0:
+                vmp_ps(out, "," as Ptr)
+            vmp_ps(out, "{\"t0\":" as Ptr)
+            vmp_pi(out, cc.t0)
+            vmp_ps(out, ",\"t1\":" as Ptr)
+            vmp_pi(out, cc.t1)
+            vmp_ps(out, ",\"size\":" as Ptr)
+            vmp_pi(out, cc.size)
+            vmp_ps(out, ",\"pos\":[" as Ptr)
+            vmp_pf(out, cc.x)
+            vmp_ps(out, "," as Ptr)
+            vmp_pf(out, cc.y)
+            vmp_ps(out, "]" as Ptr)
+            vmp_ps(out, ",\"align\":" as Ptr)
+            when cc.align == VM_AL_LEFT:
+                json_write_quoted(out, "left" as Ptr)
+            else when cc.align == VM_AL_RIGHT:
+                json_write_quoted(out, "right" as Ptr)
+            else:
+                json_write_quoted(out, "center" as Ptr)
+            vmp_ps(out, ",\"max_width\":" as Ptr)
+            vmp_pf(out, cc.max_w)
+            vmp_ps(out, ",\"color\":" as Ptr)
+            json_write_quoted(out, hub_format("#%06x" as Ptr, cc.color) as Ptr)
+            vmp_ps(out, ",\"text\":" as Ptr)
+            when cc.text != 0 as Ptr:
+                json_write_quoted(out, cc.text)
+            else:
+                vmp_ps(out, "null" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+            i = i + 1
+        vmp_ps(out, "]" as Ptr)
+    else when hub_str_eq(what, "audio" as Ptr) == true:
+        vmp_ps(out, ",\"what\":\"audio\",\"tracks\":[" as Ptr)
+        let i: I32 = 0
+        loop:
+            when i >= pl.naud:
+                break
+            let au: VmAud = vm_plan_aud(VMP_CUR, i)
+            when i > 0:
+                vmp_ps(out, "," as Ptr)
+            vmp_ps(out, "{\"src\":" as Ptr)
+            when au.src != 0 as Ptr:
+                json_write_quoted(out, au.src)
+            else:
+                vmp_ps(out, "null" as Ptr)
+            vmp_ps(out, ",\"start_ms\":" as Ptr)
+            vmp_pi(out, au.start)
+            vmp_ps(out, ",\"gain\":" as Ptr)
+            vmp_pf(out, au.gain)
+            vmp_ps(out, ",\"fade_in\":" as Ptr)
+            vmp_pi(out, au.fade_in)
+            vmp_ps(out, ",\"fade_out\":" as Ptr)
+            vmp_pi(out, au.fade_out)
+            vmp_ps(out, ",\"loop\":" as Ptr)
+            when au.looping != 0:
+                vmp_ps(out, "true" as Ptr)
+            else:
+                vmp_ps(out, "false" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+            i = i + 1
+        vmp_ps(out, "]" as Ptr)
+    else when hub_str_eq(what, "check" as Ptr) == true:
+        vmp_ps(out, ",\"what\":\"check\",\"checks\":[" as Ptr)
+        let nbad: I32 = 0
+        let i: I32 = 0
+        loop:
+            when i >= pl.nasset:
+                break
+            let ae: VmAsset = *(ptr_add(pl.assets, i * VM_ASSET_SIZE) as *VmAsset)
+            when ae.path != 0 as Ptr:
+                when i > 0:
+                    vmp_ps(out, "," as Ptr)
+                let okf: I32 = 0
+                when hub_file_exists(ae.path) == true:
+                    okf = 1
+                when okf == 0:
+                    nbad = nbad + 1
+                vmp_ps(out, "{\"asset\":" as Ptr)
+                json_write_quoted(out, ae.path)
+                vmp_ps(out, ",\"exists\":" as Ptr)
+                when okf != 0:
+                    vmp_ps(out, "true}" as Ptr)
+                else:
+                    vmp_ps(out, "false}" as Ptr)
+            i = i + 1
+        i = 0
+        loop:
+            when i >= pl.ncap:
+                break
+            let cc: VmCap = vm_plan_cap(VMP_CUR, i)
+            when cc.t1 > pl.total_ms:
+                nbad = nbad + 1
+            i = i + 1
+        vmp_ps(out, "],\"frames\":" as Ptr)
+        vmp_pi(out, pl.frames)
+        vmp_ps(out, ",\"problems\":" as Ptr)
+        vmp_pi(out, nbad)
+    else:
+        vmt_err_json(out, "unknown what (timeline|shots|captions|audio|check)" as Ptr)
+    vmp_ps(out, "}" as Ptr)
+    let _z: I32 = slice_wbyte(out, 0)
+    let r: Ptr = vmp_tool_text(s, a, idh, out.data, 0)
+    slice_free(out)
+    return r
+
+# ----------------------------------------------------------------
+# 八、tx
+# ----------------------------------------------------------------
+fn vmt_swap_in(e: Ptr) -> Void:
+    when VMP_CUR != 0 as Ptr:
+        vm_plan_free(VMP_CUR)
+    when VMP_JSON != 0 as Ptr:
+        ptr_free(VMP_JSON)
+    VMP_CUR = vmp_entry_plan(e)
+    VMP_JSON = vmp_entry_json(e)
+    ptr_free(e)
+    return
+
+fn vmt_tool_tx(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let act: Ptr = vmp_text(a, ah, "action" as Ptr)
+    let out: HubSlice = slice_create(1, 512)
+    let path: Ptr = vmp_text(a, ah, "path" as Ptr)
+    when act != 0 as Ptr && hub_str_eq(act, "undo" as Ptr) == true:
+        let e: Ptr = vmp_pop(VMP_UNDO, VMP_UC)
+        when e == 0 as Ptr:
+            vmt_begin(out, 0)
+            vmt_err_json(out, "nothing to undo" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+        else:
+            vmp_push(VMP_REDO, VMP_RC, VMP_CUR, VMP_JSON)
+            VMP_CUR = 0 as Ptr
+            VMP_JSON = 0 as Ptr
+            vmt_swap_in(e)
+            VMP_VER = VMP_VER + 1
+            vmt_begin(out, 1)
+            vmp_ps(out, ",\"plan\":" as Ptr)
+            vmp_state_json(out)
+            vmp_ps(out, "}" as Ptr)
+    else when act != 0 as Ptr && hub_str_eq(act, "redo" as Ptr) == true:
+        let e2: Ptr = vmp_pop(VMP_REDO, VMP_RC)
+        when e2 == 0 as Ptr:
+            vmt_begin(out, 0)
+            vmt_err_json(out, "nothing to redo" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+        else:
+            vmp_push(VMP_UNDO, VMP_UC, VMP_CUR, VMP_JSON)
+            VMP_CUR = 0 as Ptr
+            VMP_JSON = 0 as Ptr
+            vmt_swap_in(e2)
+            VMP_VER = VMP_VER + 1
+            vmt_begin(out, 1)
+            vmp_ps(out, ",\"plan\":" as Ptr)
+            vmp_state_json(out)
+            vmp_ps(out, "}" as Ptr)
+    else when act != 0 as Ptr && hub_str_eq(act, "reset" as Ptr) == true:
+        when VMP_CUR != 0 as Ptr:
+            vmp_push(VMP_UNDO, VMP_UC, VMP_CUR, VMP_JSON)
+            VMP_CUR = 0 as Ptr
+            VMP_JSON = 0 as Ptr
+        vmp_clear(VMP_REDO, VMP_RC)
+        vmt_begin(out, 1)
+        vmp_ps(out, ",\"plan\":" as Ptr)
+        vmp_state_json(out)
+        vmp_ps(out, "}" as Ptr)
+    else when act != 0 as Ptr && hub_str_eq(act, "save" as Ptr) == true:
+        when VMP_JSON == 0 as Ptr || path == 0 as Ptr:
+            vmt_begin(out, 0)
+            vmt_err_json(out, "save needs a loaded script and path" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+        else:
+            let n: I32 = hub_strlen(VMP_JSON)
+            let rc: I32 = vmp_write_bytes(path, VMP_JSON, n)
+            vmt_begin(out, 1)
+            vmp_ps(out, ",\"path\":" as Ptr)
+            json_write_quoted(out, path)
+            vmp_ps(out, ",\"bytes\":" as Ptr)
+            vmp_pi(out, n)
+            vmp_ps(out, ",\"written\":" as Ptr)
+            when rc == 0:
+                vmp_ps(out, "true}" as Ptr)
+            else:
+                vmp_ps(out, "false}" as Ptr)
+    else when act != 0 as Ptr && hub_str_eq(act, "load" as Ptr) == true:
+        when path == 0 as Ptr || hub_strlen(path) == 0:
+            vmt_begin(out, 0)
+            vmt_err_json(out, "load needs path" as Ptr)
+            vmp_ps(out, "}" as Ptr)
+        else:
+            let cap: Ptr = ptr_calloc(1, 8 as U64)
+            let data: Ptr = hub_file_read_all(path, 4194304, cap)
+            let n2: I32 = ptr_read_i32(cap)
+            ptr_free(cap)
+            let np: Ptr = 0 as Ptr
+            let njs: Ptr = 0 as Ptr
+            when data != 0 as Ptr && n2 > 0:
+                let m: Ptr = json_decode(data, n2)
+                when m != 0 as Ptr:
+                    np = vm_plan_parse(m)
+                    when np != 0 as Ptr:
+                        njs = vmp_snapshot(ir_model_arena(m), ir_model_root(m))
+                    ir_model_free(m)
+                    ptr_free(m)
+                ptr_free(data)
+            when np == 0 as Ptr:
+                vmt_begin(out, 0)
+                let e3: Ptr = vm_plan_err()
+                when e3 == 0 as Ptr:
+                    e3 = "could not read/parse that file" as Ptr
+                vmt_err_json(out, e3)
+                vmp_ps(out, "}" as Ptr)
+            else:
+                when VMP_CUR != 0 as Ptr:
+                    vmp_push(VMP_UNDO, VMP_UC, VMP_CUR, VMP_JSON)
+                    VMP_CUR = 0 as Ptr
+                    VMP_JSON = 0 as Ptr
+                vmp_clear(VMP_REDO, VMP_RC)
+                VMP_CUR = np
+                VMP_JSON = njs
+                VMP_VER = VMP_VER + 1
+                vmt_begin(out, 1)
+                vmp_ps(out, ",\"plan\":" as Ptr)
+                vmp_state_json(out)
+                vmp_ps(out, "}" as Ptr)
+    else:
+        vmt_begin(out, 1)
+        vmp_ps(out, ",\"status\":" as Ptr)
+        vmp_state_json(out)
+        vmp_ps(out, "}" as Ptr)
+    let _z: I32 = slice_wbyte(out, 0)
+    let r: Ptr = vmp_tool_text(s, a, idh, out.data, 0)
+    slice_free(out)
+    return r

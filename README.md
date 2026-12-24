@@ -71,7 +71,7 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出六个交付件：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp（同 make sdfmcp / make imagemcp）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp（同 make sdfmcp / make imagemcp / make audiomcp）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
@@ -91,6 +91,15 @@ make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp（同 mak
 ```
 
 操作表、工具目录与闭环反馈见 [`docs/imagemcp.md`](docs/imagemcp.md)。
+
+`bin/audiomcp` 是音频侧 MCP：按时间轴拼接、混音、变声与音效，回执给数字读数，
+`render` 回频谱图/波形图 PNG（模型听不见声音，但看得见图），`export` 落 WAV：
+
+```json
+{ "mcpServers": { "audiomcp": { "command": "<repo>/bin/audiomcp" } } }
+```
+
+操作表、工具目录与反馈闭环见 [`docs/audiomcp.md`](docs/audiomcp.md)。
 
 ### 3. 起一次智能体
 

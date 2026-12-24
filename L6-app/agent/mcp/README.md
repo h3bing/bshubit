@@ -213,3 +213,31 @@ python3 tests/tools/mcp_stdio_probe.py \
 bin/bshost L6-app/agent/mcp/sdfmcp.bs --run < requests.jsonl
 bash tests/run.sh =sdfmcp
 ```
+
+---
+
+## 十、audiomcp：音频创作内核的 MCP
+
+同一套协议骨架，内核换成音频：
+
+| 文件 | 职责 |
+|---|---|
+| `audiomcp.bs` | stdio 入口：逐行读 → `aumcp_handle` → 逐行写 |
+| `audiomcp_lib.bs` | 协议 + 六个工具（help / build / inspect / tx / export / render）+ 整个 DSP 会话 |
+| `../../../docs/audiomcp.md` | 交互设计、操作目录、反馈闭环（频谱图/读数）、回退与边界 |
+| `../../../tests/cases/audiomcp.bs` | 金标门禁（102 条判线） |
+| `../../../tests/cases/audiomcp_fuzz.bs` | 坏输入门禁（180 个畸形操作表 + 13 条畸形协议行） |
+
+大模型写一张扁平 JSON 操作表（52 个操作）：源（tone/noise/silence/load）、编辑
+（trim/pad/reverse/repeat/gain/normalize/fade/pan/speed/pitch）、音效（回声/混响/
+合唱/镶边/颤音/失真/比特压碎/滤波/EQ/压缩/限幅/噪声门）、变声族（环形调制/移相/
+自动哇音/声码器）、立体声与动态（自动声像/宽度/交换/单声道/侧链闪避）、创意
+（结巴/磁带/包络/循环/偏移）、时间轴（concat/mix/timeline/crossfade/master）。
+**模型听不见声音**：回执给数字读数，`render` 回频谱图/波形图 PNG（MCP image
+content），`export` 落 WAV/AIFF。
+
+```bash
+bin/bshost L6-app/agent/mcp/audiomcp.bs --run < requests.jsonl
+bash tests/run.sh =audiomcp
+make audiomcp        # → bin/audiomcp
+```

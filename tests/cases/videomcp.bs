@@ -1,0 +1,251 @@
+# ================================================================
+# @title: videomcp 门禁 — 视频制作 MCP 服务端全链
+# @layer: tests
+# @category: test
+# @description: 钉住 videomcp_lib 的交互契约：协议握手 / 工具清单 / help；assets probe 的真读数（尺寸只在这里）；
+#   script 的全有或全无（场景 dur 对不上、max_width 越界都不得改动已装载剧本）；dry_run 不动状态；
+#   render 的单帧 PNG 内容项；export 的帧数/时长/混音/软字幕四条读数，并反向 probe 自己的产物；
+#   inspect 的 shots（cover 裁切框与运镜起止）、captions（归一化 pos 与 max_width、色值）、audio；
+#   tx 的 save / load / undo / redo / reset
+# @related: L6-app/agent/mcp/videomcp_lib.bs, L6-app/agent/mcp/videomcp.bs, L6-app/agent/mcp/videomcp_tools.bs, L4-domain/media/hub_video.bs
+# @ai_keywords: mcp, video, 剧本, 分帧渲染, 音轨, 字幕, 大模型, 闭环
+# @usage: bash tests/run.sh =videomcp
+# @complexity: medium
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/audio/wav.bs"
+import "L6-app/agent/mcp/videomcp_lib.bs"
+const VMG_DIR: Ptr = "/tmp/opencode/videomcp_gate"
+const VMG_PNG1: Ptr = "/tmp/opencode/videomcp_gate/a.png"
+const VMG_PNG2: Ptr = "/tmp/opencode/videomcp_gate/b.png"
+const VMG_WAV1: Ptr = "/tmp/opencode/videomcp_gate/v.wav"
+const VMG_WAV2: Ptr = "/tmp/opencode/videomcp_gate/m.wav"
+const VMG_MP4: Ptr = "/tmp/opencode/videomcp_gate/out.mp4"
+const VMG_TX: Ptr = "/tmp/opencode/videomcp_gate/tx.json"
+const VMG_UNITS: I32 = 37
+let fails: I32 = 0
+let units: I32 = 0
+fn u(tag: Ptr, ok: Bool) -> Void:
+    units = units + 1
+    let v: I32 = 0
+    when ok:
+        v = 1
+    when v == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, v) as Ptr)
+    return
+fn has(hay: Ptr, needle: Ptr) -> Bool:
+    when hay == 0 as Ptr || needle == 0 as Ptr:
+        return false
+    let nh: I32 = hub_strlen(hay)
+    let nn: I32 = hub_strlen(needle)
+    when nn > nh:
+        return false
+    let i: I32 = 0
+    loop:
+        when i + nn > nh:
+            break
+        let j: I32 = 0
+        let m: I32 = 1
+        loop:
+            when j >= nn:
+                break
+            when hub_ptr_read_u8(hub_ptr_add(hay, i + j)) != hub_ptr_read_u8(hub_ptr_add(needle, j)):
+                m = 0
+                break
+            j = j + 1
+        when m == 1:
+            return true
+        i = i + 1
+    return false
+# MCP 回包 → 第一个 text content 的内容（工具自己的 JSON 文本）。
+# 测试里不释放解码模型：短生命周期，arena 兜底。
+fn tt(resp: Ptr) -> Ptr:
+    when resp == 0 as Ptr:
+        return 0 as Ptr
+    let m: Ptr = json_decode(resp, hub_strlen(resp))
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let rh: U64 = ir_map_find(a, root, "result" as Ptr)
+    when rh == 0 as U64:
+        return 0 as Ptr
+    let ch: U64 = ir_map_find(a, rh, "content" as Ptr)
+    when ch == 0 as U64:
+        return 0 as Ptr
+    let c0: U64 = ir_child_at(a, ch, 0)
+    let th: U64 = ir_map_find(a, c0, "text" as Ptr)
+    when th == 0 as U64:
+        return 0 as Ptr
+    return ir_text_of(a, th)
+fn call(id: I32, tool: Ptr, args: Ptr) -> Ptr:
+    let req: Ptr = hub_format("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"tools/call\",\"params\":{\"name\":\"%s\",\"arguments\":%s}}" as Ptr, id, tool, args) as Ptr
+    return vmpcp_handle(req)
+fn wrb(path: Ptr, data: Ptr, n: I32) -> I32:
+    let f: Ptr = hub_fopen(path, "wb" as Ptr)
+    when f == 0 as Ptr:
+        return 0
+    let w: U64 = hub_fwrite(data, 1 as U64, n as U64, f)
+    hub_fclose(f)
+    return w as I32
+# 造一张真 PNG：像素直接写，编码器出字节，落盘
+fn mkpng(path: Ptr, w: I32, h: I32) -> I32:
+    let img: HubImage = hub_image_create(w as U32, h as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
+    when img.width == 0 as U32:
+        return 0
+    let n: I32 = w * h * 3
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        hub_ptr_write_u8(hub_ptr_add(img.pixels.data, i), ((i * 7) % 251) as U8)
+        i = i + 1
+    let s: HubSlice = png_encode(img)
+    let rc: I32 = 0
+    when (s.len as I32) > 0:
+        rc = wrb(path, s.data, s.len as I32)
+    slice_free(s)
+    hub_image_free(img)
+    return rc
+# 造一条真 WAV：斜坡样本 → 编码器出字节 → 落盘
+fn mkwav(path: Ptr, sr: I32, ch: I32, frames: I32) -> I32:
+    let a: HubAudio = hub_audio_empty(sr, ch, frames)
+    when a.samples.data == 0 as Ptr:
+        return 0
+    let n: I32 = frames * ch
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let v: F32 = ((i % 50) as F32) / (100.0 as F32)
+        hub_ptr_write_f32(hub_ptr_add(a.samples.data, i * 4), v)
+        i = i + 1
+    let s: HubSlice = wav_encode(a)
+    let rc: I32 = 0
+    when (s.len as I32) > 0:
+        rc = wrb(path, s.data, s.len as I32)
+    slice_free(s)
+    slice_free(a.samples)
+    return rc
+# 完整剧本：2 场景 2 镜头、2 条字幕（一上一下、色值可辨）、2 条音轨
+fn script_full() -> Ptr:
+    return hub_format("{\"canvas\":{\"w\":64,\"h\":48,\"fps\":10,\"bg\":\"#101018\"},\"assets\":[{\"id\":\"a1\",\"path\":\"%s\"},{\"id\":\"a2\",\"path\":\"%s\"}],\"scenes\":[{\"id\":\"s1\",\"dur\":600,\"transition\":{\"type\":\"fade\",\"dur\":100},\"shots\":[{\"asset\":\"a1\",\"dur\":600,\"motion\":{\"type\":\"kenburns\",\"from\":{\"scale\":1.0,\"x\":0.5,\"y\":0.5,\"rot\":0},\"to\":{\"scale\":1.5,\"x\":0.5,\"y\":0.5,\"rot\":0},\"easing\":\"smooth\"},\"crop\":{\"fit\":\"cover\",\"anchor\":\"center\",\"safe\":0.05}}]},{\"id\":\"s2\",\"dur\":400,\"transition\":{\"type\":\"cut\",\"dur\":0},\"shots\":[{\"asset\":\"a2\",\"dur\":400,\"motion\":{\"type\":\"pan\",\"from\":{\"scale\":1.2,\"x\":0.3,\"y\":0.5,\"rot\":0},\"to\":{\"scale\":1.2,\"x\":0.7,\"y\":0.5,\"rot\":0},\"easing\":\"linear\"},\"crop\":{\"fit\":\"cover\",\"anchor\":\"top\",\"safe\":0.0}}]}],\"captions\":[{\"t0\":0,\"t1\":600,\"text\":\"one\",\"pos\":[0.5,0.88],\"size\":16,\"color\":\"#FFFFFF\",\"stroke\":\"#000000\",\"align\":\"center\",\"max_width\":0.86},{\"t0\":600,\"t1\":1000,\"text\":\"two\",\"pos\":[0.5,0.2],\"size\":16,\"color\":\"#FFE873\",\"stroke\":\"#000000\",\"align\":\"center\",\"max_width\":0.86}],\"audio\":[{\"src\":\"%s\",\"start\":0,\"gain\":1.0,\"fade_in\":50,\"fade_out\":50,\"loop\":false},{\"src\":\"%s\",\"start\":200,\"gain\":0.5,\"fade_in\":50,\"fade_out\":50,\"loop\":false}],\"output\":{\"format\":\"mp4\",\"quality\":\"standard\"}}" as Ptr, VMG_PNG1, VMG_PNG2, VMG_WAV1, VMG_WAV2) as Ptr
+# 短剧本：一个 200 ms 场景，用来验证 undo / load 换状态
+fn script_small() -> Ptr:
+    return hub_format("{\"canvas\":{\"w\":32,\"h\":24,\"fps\":10,\"bg\":\"#000000\"},\"assets\":[{\"id\":\"a1\",\"path\":\"%s\"}],\"scenes\":[{\"id\":\"t1\",\"dur\":200,\"shots\":[{\"asset\":\"a1\",\"dur\":200}]}],\"output\":{\"format\":\"mp4\",\"quality\":\"preview\"}}" as Ptr, VMG_PNG1) as Ptr
+fn wrap(k: Ptr, js: Ptr) -> Ptr:
+    return hub_format("{\"%s\":%s}" as Ptr, k, js) as Ptr
+fn probe_args(path: Ptr) -> Ptr:
+    return hub_format("{\"action\":\"probe\",\"path\":\"%s\"}" as Ptr, path) as Ptr
+fn main() -> I32:
+    # hub_mkdir 是单层 mkdir：父层必须先存在，否则在干净机器上落不了盘
+    hub_mkdir("/tmp/opencode" as Ptr, 493)
+    hub_mkdir(VMG_DIR, 493)
+    let okp: I32 = mkpng(VMG_PNG1, 64, 48) + mkpng(VMG_PNG2, 40, 30)
+    let okw: I32 = mkwav(VMG_WAV1, 8000, 1, 8000) + mkwav(VMG_WAV2, 8000, 2, 4000)
+    vmp_init()
+    # ── 协议与手册 ──
+    let r0: Ptr = vmpcp_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}" as Ptr)
+    u("vm.init", has(r0, "videomcp" as Ptr) && has(r0, "protocolVersion" as Ptr) && has(r0, "2024-11-05" as Ptr))
+    let rl: Ptr = vmpcp_handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}" as Ptr)
+    u("vm.tools", has(rl, "help" as Ptr) && has(rl, "script" as Ptr) && has(rl, "assets" as Ptr) && has(rl, "render" as Ptr) && has(rl, "export" as Ptr) && has(rl, "inspect" as Ptr) && has(rl, "tx" as Ptr))
+    let rp: Ptr = vmpcp_handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}" as Ptr)
+    u("vm.ping", has(rp, "\"result\"" as Ptr))
+    let rr: Ptr = vmpcp_handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}" as Ptr)
+    u("vm.resources", has(rr, "resources" as Ptr))
+    let rpp: Ptr = vmpcp_handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"prompts/list\"}" as Ptr)
+    u("vm.prompts", has(rpp, "prompts" as Ptr))
+    let rj: Ptr = vmpcp_handle("not json" as Ptr)
+    u("vm.badjson", has(rj, "-32700" as Ptr))
+    let rt: Ptr = call(6, "nope" as Ptr, "{}" as Ptr)
+    u("vm.badtool", has(rt, "-32602" as Ptr))
+    let rh: Ptr = call(7, "help" as Ptr, "{}" as Ptr)
+    u("vm.help", has(tt(rh), "canvas" as Ptr) && has(tt(rh), "export" as Ptr) && has(tt(rh), "crop" as Ptr))
+    # ── 未装载剧本时，渲染必须拒绝 ──
+    let rn: Ptr = call(8, "render" as Ptr, "{\"t\":100}" as Ptr)
+    u("vm.need", has(tt(rn), "no script loaded" as Ptr))
+    # ── 素材探测：真实尺寸只在这里 ──
+    let pa: Ptr = call(9, "assets" as Ptr, probe_args(VMG_PNG1))
+    u("vm.probe.png", okp != 0 && has(tt(pa), "\"kind\":\"image\"" as Ptr) && has(tt(pa), "\"w\":64" as Ptr) && has(tt(pa), "\"h\":48" as Ptr) && has(tt(pa), "\"exists\":true" as Ptr))
+    let pb: Ptr = call(10, "assets" as Ptr, probe_args(VMG_WAV1))
+    u("vm.probe.wav", okw != 0 && has(tt(pb), "\"kind\":\"audio\"" as Ptr) && has(tt(pb), "\"sample_rate\":8000" as Ptr) && has(tt(pb), "\"channels\":1" as Ptr))
+    let pc: Ptr = call(11, "assets" as Ptr, probe_args("/tmp/opencode/videomcp_gate/none.png" as Ptr))
+    u("vm.probe.missing", has(tt(pc), "\"exists\":false" as Ptr))
+    # ── 其余 hub 图像解码器：bmp/tiff/pnm/ico 与 png/jpeg/gif 走同一条图片路径 ──
+    let pbmp: Ptr = call(31, "assets" as Ptr, probe_args("tests/data/bmp/bmp_24bit_3x2.bmp" as Ptr))
+    u("vm.probe.bmp", has(tt(pbmp), "\"kind\":\"image\"" as Ptr) && has(tt(pbmp), "\"w\":3" as Ptr) && has(tt(pbmp), "\"h\":2" as Ptr))
+    let ptif: Ptr = call(32, "assets" as Ptr, probe_args("tests/data/tiff/gray_raw.tif" as Ptr))
+    u("vm.probe.tiff", has(tt(ptif), "\"kind\":\"image\"" as Ptr) && has(tt(ptif), "\"w\":8" as Ptr) && has(tt(ptif), "\"h\":5" as Ptr))
+    let ppnm: Ptr = call(33, "assets" as Ptr, probe_args("tests/data/pnm/ascii_p2_3x2.pgm" as Ptr))
+    u("vm.probe.pnm", has(tt(ppnm), "\"kind\":\"image\"" as Ptr) && has(tt(ppnm), "\"w\":3" as Ptr) && has(tt(ppnm), "\"h\":2" as Ptr))
+    let pico: Ptr = call(34, "assets" as Ptr, probe_args("tests/data/ico/ico_32_2x2.ico" as Ptr))
+    u("vm.probe.ico", has(tt(pico), "\"kind\":\"image\"" as Ptr) && has(tt(pico), "\"w\":2" as Ptr) && has(tt(pico), "\"h\":2" as Ptr))
+    # ── 文档格式：解码成 IR → 排版光栅化 → 回到图片，与图片同一条渲染路径 ──
+    let pmd: Ptr = call(35, "assets" as Ptr, probe_args("tests/data/document/code.md" as Ptr))
+    u("vm.probe.doc", has(tt(pmd), "\"kind\":\"image\"" as Ptr) && has(tt(pmd), "\"w\":1024" as Ptr) && has(tt(pmd), "\"frames\":1" as Ptr))
+    # ── 动图：多帧 GIF 必须走视频路径，否则运镜只能作用在同一帧上 ──
+    let pgif: Ptr = call(36, "assets" as Ptr, probe_args("tests/data/video/xg_4f_64x64.gif" as Ptr))
+    u("vm.probe.anim", has(tt(pgif), "\"kind\":\"video\"" as Ptr) && has(tt(pgif), "\"frames\":4" as Ptr))
+    # ── dry_run：只回报计划，不动状态 ──
+    let dr2: Ptr = call(12, "script" as Ptr, hub_format("{\"dry_run\":true,\"script\":%s}" as Ptr, script_full()) as Ptr)
+    u("vm.script.dry", has(tt(dr2), "\"dry_run\":true" as Ptr) && has(tt(dr2), "\"total_ms\":1000" as Ptr) && has(tt(dr2), "\"frames\":10" as Ptr))
+    let st0: Ptr = call(13, "tx" as Ptr, "{\"action\":\"status\"}" as Ptr)
+    u("vm.dry.state", has(tt(st0), "\"loaded\":false" as Ptr))
+    # ── 全有或全无：场景 dur 对不上、max_width 越界都不得留下半个剧本 ──
+    let bd: Ptr = call(14, "script" as Ptr, wrap("script" as Ptr, hub_format("{\"canvas\":{\"w\":32,\"h\":24,\"fps\":10},\"assets\":[{\"id\":\"a1\",\"path\":\"%s\"}],\"scenes\":[{\"dur\":500,\"shots\":[{\"asset\":\"a1\",\"dur\":300}]}]}" as Ptr, VMG_PNG1) as Ptr))
+    u("vm.script.dur", has(tt(bd), "\"ok\":false" as Ptr) && has(tt(bd), "dur" as Ptr))
+    let bw: Ptr = call(15, "script" as Ptr, wrap("script" as Ptr, hub_format("{\"canvas\":{\"w\":32,\"h\":24,\"fps\":10},\"assets\":[{\"id\":\"a1\",\"path\":\"%s\"}],\"scenes\":[{\"dur\":200,\"shots\":[{\"asset\":\"a1\",\"dur\":200}]}],\"captions\":[{\"t0\":0,\"t1\":100,\"text\":\"x\",\"max_width\":560}]}" as Ptr, VMG_PNG1) as Ptr))
+    u("vm.script.maxw", has(tt(bw), "\"ok\":false" as Ptr) && has(tt(bw), "max_width" as Ptr))
+    let st1: Ptr = call(16, "tx" as Ptr, "{\"action\":\"status\"}" as Ptr)
+    u("vm.bad.state", has(tt(st1), "\"loaded\":false" as Ptr))
+    # ── 正式装载 ──
+    let ld: Ptr = call(17, "script" as Ptr, wrap("script" as Ptr, script_full()))
+    u("vm.script.load", has(tt(ld), "\"ok\":true" as Ptr) && has(tt(ld), "\"total_ms\":1000" as Ptr) && has(tt(ld), "\"shots\":2" as Ptr) && has(tt(ld), "\"audio_tracks\":2" as Ptr))
+    let ck: Ptr = call(18, "inspect" as Ptr, "{\"what\":\"check\"}" as Ptr)
+    u("vm.check", has(tt(ck), "\"problems\":0" as Ptr) && has(tt(ck), "\"frames\":10" as Ptr) && has(tt(ck), "\"exists\":true" as Ptr))
+    # ── inspect shots：cover 裁切框与运镜起止原样回显 ──
+    let sh: Ptr = call(19, "inspect" as Ptr, "{\"what\":\"shots\"}" as Ptr)
+    u("vm.shots", has(tt(sh), "\"fit\":\"cover\"" as Ptr) && has(tt(sh), "\"safe\":0.050" as Ptr) && has(tt(sh), "kenburns" as Ptr) && has(tt(sh), "\"to\":{\"scale\":1.200" as Ptr))
+    # ── inspect captions：pos 是归一化、max_width 是比例、色值可读 ──
+    let cp: Ptr = call(20, "inspect" as Ptr, "{\"what\":\"captions\"}" as Ptr)
+    u("vm.captions", has(tt(cp), "\"pos\":[0.500,0.200]" as Ptr) && has(tt(cp), "\"max_width\":0.860" as Ptr) && has(tt(cp), "ffe873" as Ptr) && has(tt(cp), "\"align\":\"center\"" as Ptr))
+    let au: Ptr = call(21, "inspect" as Ptr, "{\"what\":\"audio\"}" as Ptr)
+    u("vm.audio", has(tt(au), "\"start_ms\":200" as Ptr) && has(tt(au), "\"gain\":0.500" as Ptr))
+    # ── render：单帧 PNG 作为 image content 回给大模型（视觉闭环）──
+    let rf: Ptr = call(22, "render" as Ptr, "{\"t\":300}" as Ptr)
+    u("vm.render", has(rf, "\"mimeType\":\"image/png\"" as Ptr) && has(tt(rf), "\"frame\":3" as Ptr) && has(tt(rf), "\"w\":64" as Ptr))
+    # ── export：帧数 / 时长 / 混音 / 软字幕四条读数 ──
+    let ex: Ptr = call(23, "export" as Ptr, hub_format("{\"path\":\"%s\",\"format\":\"mp4\"}" as Ptr, VMG_MP4) as Ptr)
+    u("vm.export", has(tt(ex), "\"written\":true" as Ptr) && has(tt(ex), "\"frames\":10" as Ptr) && has(tt(ex), "\"duration_ms\":1000" as Ptr) && has(tt(ex), "\"subtitles\":2" as Ptr) && has(tt(ex), "\"mixed\":true" as Ptr) && has(tt(ex), "\"sample_rate\":8000" as Ptr))
+    # 反过来解自己的产物：容器写坏了这一格才会红
+    let ep: Ptr = call(24, "assets" as Ptr, probe_args(VMG_MP4))
+    u("vm.export.probe", has(tt(ep), "\"kind\":\"video\"" as Ptr) && has(tt(ep), "\"frames\":10" as Ptr) && has(tt(ep), "\"w\":64" as Ptr))
+    # ── tx：save / 换剧本 / load 回来 / undo / redo / reset ──
+    let sv: Ptr = call(25, "tx" as Ptr, hub_format("{\"action\":\"save\",\"path\":\"%s\"}" as Ptr, VMG_TX) as Ptr)
+    u("vm.tx.save", has(tt(sv), "\"written\":true" as Ptr))
+    let sm: Ptr = call(26, "script" as Ptr, wrap("script" as Ptr, script_small()))
+    u("vm.script.v2", has(tt(sm), "\"ok\":true" as Ptr) && has(tt(sm), "\"total_ms\":200" as Ptr) && has(tt(sm), "\"canvas\":{\"w\":32" as Ptr))
+    let lo: Ptr = call(27, "tx" as Ptr, hub_format("{\"action\":\"load\",\"path\":\"%s\"}" as Ptr, VMG_TX) as Ptr)
+    u("vm.tx.load", has(tt(lo), "\"loaded\":true" as Ptr) && has(tt(lo), "\"canvas\":{\"w\":64" as Ptr) && has(tt(lo), "\"total_ms\":1000" as Ptr))
+    let ud: Ptr = call(28, "tx" as Ptr, "{\"action\":\"undo\"}" as Ptr)
+    u("vm.tx.undo", has(tt(ud), "\"ok\":true" as Ptr) && has(tt(ud), "\"canvas\":{\"w\":32" as Ptr))
+    let rd: Ptr = call(29, "tx" as Ptr, "{\"action\":\"redo\"}" as Ptr)
+    u("vm.tx.redo", has(tt(rd), "\"ok\":true" as Ptr) && has(tt(rd), "\"canvas\":{\"w\":64" as Ptr))
+    let rs: Ptr = call(30, "tx" as Ptr, "{\"action\":\"reset\"}" as Ptr)
+    u("vm.tx.reset", has(tt(rs), "\"ok\":true" as Ptr) && has(tt(rs), "\"loaded\":false" as Ptr))
+    when units != VMG_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, VMG_UNITS) as Ptr)
+    u("vm.units", units == VMG_UNITS)
+    hub_println(hub_format("== videomcp 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    vmp_free()
+    when fails != 0:
+        return 1
+    return 0

@@ -1,0 +1,1132 @@
+# ================================================================
+# @title: VideoMcpRender — 剧本 → 帧 → 片
+# @layer: L6-app/agent
+# @category: agent
+# @description: 吃 vm_plan_parse 出的定长计划表：解码并缓存素材、按镜头求值运镜（推近/横移/旋转）与裁切（cover/contain/stretch + 锚点 + 安全边）、场景转场交叉淡化、字幕烧录、多音轨铺满混音限幅，最后逐帧写进 HubVideo 交给 MP4/MKV/APNG/GIF 编码器。
+# @related: L6-app/agent/mcp/videomcp_plan.bs, L4-domain/media/hub_video.bs, L4-domain/media/hub_image_fx.bs
+# @ai_keywords: mcp, video, 渲染, 运镜, 裁切, 字幕, 混音, 转场
+# @usage: v = vm_render(plan, first_frame, nframes); 失败 v == 0 且 vm_render_err() 有原因
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/media/hub_image_fx.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_video.bs"
+import "L4-domain/media/hub_video_fx.bs"
+import "L4-domain/media/hub_audio.bs"
+import "L4-domain/system/hub_file.bs"
+import "L4-domain/codec/image/png.bs"
+import "L4-domain/codec/image/jpeg.bs"
+import "L4-domain/codec/image/gif.bs"
+import "L4-domain/codec/image/bmp.bs"
+import "L4-domain/codec/image/ico.bs"
+import "L4-domain/codec/image/tiff.bs"
+import "L4-domain/codec/image/pnm.bs"
+import "L4-domain/codec/video/anim_gif.bs"
+import "L4-domain/codec/video/mp4.bs"
+import "L4-domain/codec/video/mkv.bs"
+import "L4-domain/codec/video/avi.bs"
+import "L4-domain/codec/video/apng.bs"
+import "L4-domain/codec/audio/wav.bs"
+import "L4-domain/codec/audio/aiff.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/font/hub_font_draw.bs"
+import "L4-domain/font/hub_text_wrap.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/codec_registry.bs"
+import "L4-domain/codec/document/markdown.bs"
+import "L4-domain/codec/document/html.bs"
+import "L4-domain/codec/document/svg.bs"
+import "L4-domain/codec/document/dxf.bs"
+import "L4-domain/codec/document/json.bs"
+import "L5-pipe/renderdocpipe.bs"
+import "L6-app/agent/mcp/videomcp_plan.bs"
+
+const VMR_PI = 3.141592653589793
+const VMR_ASSET_MAX = 64
+const VMR_IMG_MAX = 33554432
+const VMR_AUD_MAX = 33554432
+
+# ----------------------------------------------------------------
+# 一、缓存条目
+# ----------------------------------------------------------------
+view VmrAsset:
+    kind: I32 @ 0        # 0 图片 / 1 视频 / 2 音频 / -1 失败
+    img: Ptr @ 8         # HubImage 单元
+    vid: Ptr @ 16        # HubVideo 单元
+    aud: Ptr @ 24        # HubAudio 单元
+    w: I32 @ 32
+    h: I32 @ 40
+    frames: I32 @ 44
+    dur_us: I64 @ 48
+    ms: I32 @ 56         # 音轨毫秒时长
+    sr: I32 @ 60
+    chs: I32 @ 64
+    path: Ptr @ 72
+const VMR_ASSET_SIZE = 80
+
+let VMR_E: Ptr = 0 as Ptr
+let VMR_TTF: Ptr = 0 as Ptr
+let VMR_FN: I32 = 0
+let VMR_FSZ: Ptr = 0 as Ptr
+let VMR_FFP: Ptr = 0 as Ptr
+let VMR_FRD: Ptr = 0 as Ptr
+let VMR_FBK: Ptr = 0 as Ptr
+
+fn vm_render_err() -> Ptr:
+    when VMR_E == 0 as Ptr:
+        return "no error" as Ptr
+    return VMR_E
+
+fn vmr_fail(msg: Ptr) -> I32:
+    VMR_E = msg
+    return 0
+
+fn vmr_failf(fmt: Ptr, v: I32) -> I32:
+    VMR_E = hub_format(fmt, v) as Ptr
+    return 0
+
+# ----------------------------------------------------------------
+# 二、路径与扩展名
+# ----------------------------------------------------------------
+fn vmr_ext(path: Ptr) -> Ptr:
+    let n: I32 = hub_strlen(path)
+    let i: I32 = n - 1
+    loop:
+        when i < 0:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(path, i))
+        when c == 46 as U8:            # '.'
+            return ptr_add(path, i + 1)
+        when c == 47 as U8:            # '/'
+            break
+        i = i - 1
+    return ptr_add(path, n)
+
+fn vmr_ext_is(path: Ptr, a: Ptr, b: Ptr) -> I32:
+    let e: Ptr = vmr_ext(path)
+    when hub_str_eq(e, a) == true:
+        return 1
+    when b != 0 as Ptr && hub_str_eq(e, b) == true:
+        return 1
+    return 0
+
+fn vmr_is_image(path: Ptr) -> I32:
+    when vmr_ext_is(path, "png" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "jpg" as Ptr, "jpeg" as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "gif" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "bmp" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "ico" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "tif" as Ptr, "tiff" as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "pnm" as Ptr, "ppm" as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "pgm" as Ptr, "pbm" as Ptr) == 1:
+        return 1
+    return 0
+
+fn vmr_is_audio(path: Ptr) -> I32:
+    when vmr_ext_is(path, "wav" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "aif" as Ptr, "aiff" as Ptr) == 1:
+        return 1
+    return 0
+
+# ----------------------------------------------------------------
+# 三、素材解码
+# ----------------------------------------------------------------
+fn vmr_load_image(path: Ptr) -> Ptr:
+    let np: Ptr = ptr_calloc(1, 8)
+    when np == 0 as Ptr:
+        return 0 as Ptr
+    let data: Ptr = hub_file_read_all(path, VMR_IMG_MAX, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr || n <= 0:
+        VMR_E = hub_format("读取素材失败：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    let p: Ptr = png_decode(data, n)
+    when p == 0 as Ptr:
+        p = jpeg_decode(data, n)
+    when p == 0 as Ptr:
+        p = gif_decode(data, n)
+    when p == 0 as Ptr:
+        p = bmp_decode(data, n)
+    when p == 0 as Ptr:
+        p = ico_decode(data, n)
+    when p == 0 as Ptr:
+        p = tiff_decode(data, n)
+    when p == 0 as Ptr:
+        p = pnm_decode(data, n)
+    ptr_free(data)
+    when p == 0 as Ptr:
+        VMR_E = hub_format("素材不是可解码的图片：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    return p
+
+fn vmr_load_video(path: Ptr) -> Ptr:
+    let np: Ptr = ptr_calloc(1, 8)
+    when np == 0 as Ptr:
+        return 0 as Ptr
+    let data: Ptr = hub_file_read_all(path, VMR_IMG_MAX, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr || n <= 0:
+        VMR_E = hub_format("读取素材失败：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    let p: Ptr = 0 as Ptr
+    when vmr_ext_is(path, "mp4" as Ptr, "m4v" as Ptr) == 1:
+        p = mp4_decode(data, n)
+    when p == 0 as Ptr && vmr_ext_is(path, "mkv" as Ptr, "webm" as Ptr) == 1:
+        p = mkv_decode(data, n)
+    when p == 0 as Ptr && vmr_ext_is(path, "avi" as Ptr, 0 as Ptr) == 1:
+        p = avi_decode(data, n)
+    when p == 0 as Ptr && vmr_ext_is(path, "apng" as Ptr, 0 as Ptr) == 1:
+        p = apng_decode(data, n)
+    when p == 0 as Ptr:
+        p = mp4_decode(data, n)
+    when p == 0 as Ptr:
+        p = mkv_decode(data, n)
+    when p == 0 as Ptr:
+        p = apng_decode(data, n)
+    when p == 0 as Ptr:
+        p = agif_decode(data, n)
+    ptr_free(data)
+    when p == 0 as Ptr:
+        VMR_E = hub_format("素材不是可解码的视频：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    return p
+
+fn vmr_load_audio(path: Ptr) -> Ptr:
+    let np: Ptr = ptr_calloc(1, 8)
+    when np == 0 as Ptr:
+        return 0 as Ptr
+    let data: Ptr = hub_file_read_all(path, VMR_AUD_MAX, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr || n <= 0:
+        VMR_E = hub_format("读取音轨失败：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    let p: Ptr = wav_decode(data, n)
+    when p == 0 as Ptr:
+        p = aiff_decode(data, n)
+    ptr_free(data)
+    when p == 0 as Ptr:
+        VMR_E = hub_format("音轨不是可解码的 WAV/AIFF：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    return p
+
+# ----------------------------------------------------------------
+# 三之二、文档素材：任何能解码成 IR 的文档格式都走同一条渲染路径
+# ----------------------------------------------------------------
+# 口径：videomcp 只认 IR。图片/视频/音频有专用解码器，直接出 HubImage/HubVideo/HubAudio；
+#   而 md/html/svg/dxf/json/txt 这类文档格式，先经 codec 解码成 IR 模型，再由 L5 的
+#   renderdoc 管道按版式排版并光栅化成位图，最后转回 HubImage —— 与图片走的是同一条
+#   渲染路径，因此运镜、裁切、字幕叠加这些能力对文档素材天然适用。
+fn vmr_puts(s: HubSlice, t: Ptr) -> Void:
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let _r: I32 = slice_wbyte(s, ptr_read_u8(ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+fn vmr_is_doc(path: Ptr) -> I32:
+    when vmr_ext_is(path, "md" as Ptr, "markdown" as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "html" as Ptr, "htm" as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "svg" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "dxf" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "json" as Ptr, 0 as Ptr) == 1:
+        return 1
+    when vmr_ext_is(path, "txt" as Ptr, 0 as Ptr) == 1:
+        return 1
+    return 0
+# 扩展名 → 注册表里的格式名（codec_decode 按格式名精确匹配声明表）
+fn vmr_doc_fmt(ext: Ptr) -> Ptr:
+    when hub_str_eq(ext, "md" as Ptr) == true:
+        return "markdown" as Ptr
+    when hub_str_eq(ext, "markdown" as Ptr) == true:
+        return "markdown" as Ptr
+    when hub_str_eq(ext, "txt" as Ptr) == true:
+        return "markdown" as Ptr
+    when hub_str_eq(ext, "htm" as Ptr) == true:
+        return "html" as Ptr
+    when hub_str_eq(ext, "html" as Ptr) == true:
+        return "html" as Ptr
+    when hub_str_eq(ext, "svg" as Ptr) == true:
+        return "svg" as Ptr
+    when hub_str_eq(ext, "dxf" as Ptr) == true:
+        return "dxf" as Ptr
+    when hub_str_eq(ext, "json" as Ptr) == true:
+        return "json" as Ptr
+    return 0 as Ptr
+# 注册表存的是 Codec 的地址，而 X_codec() 是临时值：必须拷进堆单元再注册，
+#   否则链头指向调用者栈帧，函数一返回就是野指针。
+fn vmr_reg_codec(c: Codec) -> Void:
+    when c.name == 0 as Ptr:
+        return
+    when codec_find(c.name) != 0 as Ptr:
+        return
+    let cell: Ptr = ptr_calloc(1, HUB_CODEC_SIZE as U64)
+    when cell == 0 as Ptr:
+        return
+    ptr_memcpy(cell, c as Ptr, HUB_CODEC_SIZE as U64)
+    let _rc: I32 = codec_register(cell as Codec)
+    return
+fn vmr_doc_reg(f: Ptr) -> Void:
+    when hub_str_eq(f, "markdown" as Ptr) == true:
+        vmr_reg_codec(markdown_codec())
+    when hub_str_eq(f, "html" as Ptr) == true:
+        vmr_reg_codec(html_codec())
+    when hub_str_eq(f, "svg" as Ptr) == true:
+        vmr_reg_codec(svg_codec())
+    when hub_str_eq(f, "dxf" as Ptr) == true:
+        vmr_reg_codec(dxf_codec())
+    when hub_str_eq(f, "json" as Ptr) == true:
+        vmr_reg_codec(json_codec())
+    return
+fn vmr_load_doc(path: Ptr) -> Ptr:
+    let fmt: Ptr = vmr_doc_fmt(vmr_ext(path))
+    when fmt == 0 as Ptr:
+        return 0 as Ptr
+    vmr_doc_reg(fmt)
+    let np: Ptr = ptr_calloc(1, 8)
+    when np == 0 as Ptr:
+        return 0 as Ptr
+    let data: Ptr = hub_file_read_all(path, VMR_IMG_MAX, np)
+    let n: I32 = ptr_read_i32(np)
+    ptr_free(np)
+    when data == 0 as Ptr || n <= 0:
+        VMR_E = hub_format("读取文档素材失败：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    let font: Ptr = hub_getenv("VIDEOMCP_FONT" as Ptr)
+    when font == 0 as Ptr || hub_strlen(font) == 0:
+        font = "resource/LXGWWenKai-Regular.ttf" as Ptr
+    let cfg: HubSlice = slice_create(1 as U8, 256)
+    vmr_puts(cfg, "{\"canvas\":{\"width\":1024,\"max_height\":20000},\"text\":{\"font\":" as Ptr)
+    json_write_quoted(cfg, font)
+    vmr_puts(cfg, "}}" as Ptr)
+    let cell: Ptr = ptr_calloc(1, 56)
+    let rc: I32 = renderdoc_pipe_convert(fmt, data, n, cfg.data, slice_len(cfg), cell)
+    slice_free(cfg)
+    ptr_free(data)
+    when rc != 0:
+        ptr_free(cell)
+        VMR_E = hub_format("文档素材无法排版成图（%s）：%s" as Ptr, fmt, path) as Ptr
+        return 0 as Ptr
+    let png: HubSlice = *(cell as *HubSlice)
+    let ip: Ptr = 0 as Ptr
+    when slice_len(png) > 0:
+        ip = png_decode(png.data, slice_len(png))
+    slice_free(png)
+    ptr_free(cell)
+    when ip == 0 as Ptr:
+        VMR_E = hub_format("文档渲染产物不是可解码的图片：%s" as Ptr, path) as Ptr
+        return 0 as Ptr
+    return ip
+fn vmr_asset_probe(path: Ptr) -> VmrAsset:
+    let a: VmrAsset
+    a.kind = 0 - 1
+    a.img = 0 as Ptr
+    a.vid = 0 as Ptr
+    a.aud = 0 as Ptr
+    a.w = 0
+    a.h = 0
+    a.frames = 0
+    a.dur_us = 0 as I64
+    a.ms = 0
+    a.sr = 0
+    a.chs = 0
+    a.path = path
+    when vmr_is_audio(path) == 1:
+        let ap: Ptr = vmr_load_audio(path)
+        when ap == 0 as Ptr:
+            return a
+        let ha: HubAudio = *(ap as *HubAudio)
+        a.kind = 2
+        a.aud = ap
+        a.sr = ha.sample_rate as I32
+        a.chs = ha.channels as I32
+        a.frames = ha.frame_count as I32
+        when a.sr > 0:
+            a.ms = (a.frames * 1000) / a.sr
+        return a
+    # GIF 有两种语义：单帧静态图与多帧动图。动图必须先走视频路径，
+    #   否则运镜只能作用在同一帧上，时间轴形同虚设。
+    when vmr_ext_is(path, "gif" as Ptr, 0 as Ptr) == 1:
+        let gp: Ptr = vmr_load_video(path)
+        when gp != 0 as Ptr:
+            let gv: HubVideo = *(gp as *HubVideo)
+            when gv.frame_count > 1 as U32:
+                a.kind = 1
+                a.vid = gp
+                a.w = gv.width as I32
+                a.h = gv.height as I32
+                a.frames = gv.frame_count as I32
+                a.dur_us = hub_video_duration_us(gv) as I64
+                return a
+            hub_video_free(gv)
+            ptr_free(gp)
+    when vmr_is_image(path) == 1:
+        let ip: Ptr = vmr_load_image(path)
+        when ip == 0 as Ptr:
+            return a
+        let hi: HubImage = *(ip as *HubImage)
+        a.kind = 0
+        a.img = ip
+        a.w = hi.width as I32
+        a.h = hi.height as I32
+        a.frames = 1
+        return a
+    when vmr_is_doc(path) == 1:
+        let dp: Ptr = vmr_load_doc(path)
+        when dp != 0 as Ptr:
+            let hd: HubImage = *(dp as *HubImage)
+            a.kind = 0
+            a.img = dp
+            a.w = hd.width as I32
+            a.h = hd.height as I32
+            a.frames = 1
+            return a
+    let vp: Ptr = vmr_load_video(path)
+    when vp != 0 as Ptr:
+        let hv: HubVideo = *(vp as *HubVideo)
+        a.kind = 1
+        a.vid = vp
+        a.w = hv.width as I32
+        a.h = hv.height as I32
+        a.frames = hv.frame_count as I32
+        a.dur_us = hub_video_duration_us(hv) as I64
+        return a
+    # 兜底：当成图片再试一次（扩展名不规范的素材）
+    let ip2: Ptr = vmr_load_image(path)
+    when ip2 != 0 as Ptr:
+        let hi2: HubImage = *(ip2 as *HubImage)
+        a.kind = 0
+        a.img = ip2
+        a.w = hi2.width as I32
+        a.h = hi2.height as I32
+        a.frames = 1
+    return a
+
+# ----------------------------------------------------------------
+# 四、缓存（同一条路径只解码一次）
+# ----------------------------------------------------------------
+fn vmr_cache_find(c: Ptr, n: I32, path: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 0 - 1
+        let e: VmrAsset = *(ptr_add(c, i * VMR_ASSET_SIZE) as *VmrAsset)
+        when e.path != 0 as Ptr && hub_str_eq(e.path, path) == true:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn vmr_cache_get(c: Ptr, n: I32, path: Ptr) -> VmrAsset:
+    let i: I32 = vmr_cache_find(c, n, path)
+    when i < 0:
+        let a: VmrAsset
+        a.kind = 0 - 1
+        a.path = path
+        return a
+    return *(ptr_add(c, i * VMR_ASSET_SIZE) as *VmrAsset)
+
+# ----------------------------------------------------------------
+# 五、缓动
+# ----------------------------------------------------------------
+fn vmr_ease(kind: I32, p: F64) -> F64:
+    let x: F64 = p
+    when x < 0.0 as F64:
+        x = 0.0 as F64
+    when x > 1.0 as F64:
+        x = 1.0 as F64
+    when kind == VM_E_LINEAR:
+        return x
+    when kind == VM_E_IN:
+        return x * x
+    when kind == VM_E_OUT:
+        return 1.0 as F64 - (1.0 as F64 - x) * (1.0 as F64 - x)
+    # smooth = smoothstep
+    return x * x * (3.0 as F64 - 2.0 as F64 * x)
+
+# ----------------------------------------------------------------
+# 六、取帧素材
+# ----------------------------------------------------------------
+fn vmr_material(a: VmrAsset, t_local_ms: I32, repeat: I32) -> HubImage:
+    when a.kind == 0 && a.img != 0 as Ptr:
+        return *(a.img as *HubImage)
+    when a.kind == 1 && a.vid != 0 as Ptr:
+        let hv: HubVideo = *(a.vid as *HubVideo)
+        let nf: I32 = hv.frame_count as I32
+        when nf <= 0:
+            return hub_image_empty(4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+        let mut_us: I64 = (t_local_ms as I64) * 1000 as I64
+        let total_us: I64 = a.dur_us
+        when total_us > 0 as I64 && mut_us >= total_us:
+            when repeat != 0:
+                mut_us = mut_us - (mut_us / total_us) * total_us
+            else:
+                mut_us = total_us - 1000 as I64
+        when mut_us < 0 as I64:
+            mut_us = 0 as I64
+        let fi: U32 = hub_video_frame_at_us(hv, mut_us as U64)
+        return hub_video_frame(hv, fi)
+    return hub_image_empty(4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+
+# ----------------------------------------------------------------
+# 七、逐像素采样（运镜 + 裁切）
+# ----------------------------------------------------------------
+fn vmr_sample(src: HubImage, dst: HubImage, dx0: I32, dy0: I32, dw: I32, dh: I32, cx: F64, cy: F64, ww: F64, wh: F64, rot: F64, smooth: I32) -> Void:
+    when dw <= 0 || dh <= 0:
+        return
+    when ww <= 0.0 as F64 || wh <= 0.0 as F64:
+        return
+    when src.pixels.data == 0 as Ptr:
+        return
+    let sw: I32 = src.width as I32
+    let sh: I32 = src.height as I32
+    when sw <= 0 || sh <= 0:
+        return
+    let rad: F64 = rot * VMR_PI / 180.0 as F64
+    let cr: F64 = hub_cos(rad)
+    let sr: F64 = hub_sin(rad)
+    let j: I32 = 0
+    loop:
+        when j >= dh:
+            break
+        let v: F64 = (((j as F64) + 0.5 as F64) / (dh as F64) - 0.5 as F64) * wh
+        let i: I32 = 0
+        loop:
+            when i >= dw:
+                break
+            let u: F64 = (((i as F64) + 0.5 as F64) / (dw as F64) - 0.5 as F64) * ww
+            let rx: F64 = u * cr - v * sr
+            let ry: F64 = u * sr + v * cr
+            let sx: F64 = cx + rx
+            let sy: F64 = cy + ry
+            when sx >= 0.0 as F64 && sy >= 0.0 as F64 && sx < (sw as F64) && sy < (sh as F64):
+                let c: HubColor = hub_image_pixel_color(src, sx as U32, sy as U32)
+                when smooth != 0:
+                    let x0: I32 = sx as I32
+                    let y0: I32 = sy as I32
+                    let x1: I32 = x0 + 1
+                    let y1: I32 = y0 + 1
+                    when x1 >= sw:
+                        x1 = sw - 1
+                    when y1 >= sh:
+                        y1 = sh - 1
+                    let fx: I32 = ((sx - (x0 as F64)) * 256.0 as F64) as I32
+                    let fy: I32 = ((sy - (y0 as F64)) * 256.0 as F64) as I32
+                    let ta: HubColor = hub_image_lerp(hub_image_pixel_color(src, x0 as U32, y0 as U32), hub_image_pixel_color(src, x1 as U32, y0 as U32), fx)
+                    let ba: HubColor = hub_image_lerp(hub_image_pixel_color(src, x0 as U32, y1 as U32), hub_image_pixel_color(src, x1 as U32, y1 as U32), fx)
+                    c = hub_image_lerp(ta, ba, fy)
+                # 合成到不透明画布：目标 alpha 恒 255（MP4/MKV 只收全不透明帧）
+                let ux: U32 = (dx0 + i) as U32
+                let uy: U32 = (dy0 + j) as U32
+                let da: HubColor = hub_image_pixel_color(dst, ux, uy)
+                let al: I32 = c.a as I32
+                let nr: I32 = ((da.r as I32) * (255 - al) + (c.r as I32) * al) / 255
+                let ng: I32 = ((da.g as I32) * (255 - al) + (c.g as I32) * al) / 255
+                let nb: I32 = ((da.b as I32) * (255 - al) + (c.b as I32) * al) / 255
+                let oc: HubColor = hub_color_rgba(nr as U8, ng as U8, nb as U8, 255 as U8)
+                let _w: I32 = hub_image_set_pixel_color(dst, ux, uy, oc)
+            i = i + 1
+        j = j + 1
+    return
+
+# ----------------------------------------------------------------
+# 八、画一个镜头（覆盖整个画布区域）
+# ----------------------------------------------------------------
+fn vmr_draw_shot(dst: HubImage, s: VmShot, a: VmrAsset, t_local: I32, smooth: I32) -> Void:
+    let dur: I32 = s.dur_ms
+    when dur < 1:
+        dur = 1
+    let p: F64 = (t_local as F64) / (dur as F64)
+    let e: F64 = vmr_ease(s.easing, p)
+    let sc: F64 = s.fs + (s.ts - s.fs) * e
+    let px: F64 = s.fx + (s.tx - s.fx) * e
+    let py: F64 = s.fy + (s.ty - s.fy) * e
+    let ro: F64 = s.fr + (s.tr - s.fr) * e
+    when sc < 0.05 as F64:
+        sc = 0.05 as F64
+    let src: HubImage = vmr_material(a, t_local, 1)
+    when src.pixels.data == 0 as Ptr:
+        return
+    let sw: I32 = src.width as I32
+    let sh: I32 = src.height as I32
+    when sw <= 0 || sh <= 0:
+        return
+    let cw: I32 = dst.width as I32
+    let ch: I32 = dst.height as I32
+    let mn: I32 = cw
+    when ch < mn:
+        mn = ch
+    let inset: I32 = (s.safe * (mn as F64)) as I32
+    when inset < 0:
+        inset = 0
+    when inset * 2 >= mn:
+        inset = 0
+    let dx0: I32 = inset
+    let dy0: I32 = inset
+    let dw: I32 = cw - inset * 2
+    let dh: I32 = ch - inset * 2
+    when dw <= 0 || dh <= 0:
+        return
+    let asrc: F64 = (sw as F64) / (sh as F64)
+    let adst: F64 = (dw as F64) / (dh as F64)
+    let bx: I32 = dx0
+    let by: I32 = dy0
+    let bw: I32 = dw
+    let bh: I32 = dh
+    let ww0: F64 = sw as F64
+    let wh0: F64 = sh as F64
+    when s.fit == VM_FIT_CONTAIN:
+        # 完整显示：目的地按素材比例内缩，边留 canvas.bg
+        let hh: I32 = (dw as F64 / asrc) as I32
+        when hh <= dh:
+            bh = hh
+            by = dy0 + (dh - hh) / 2
+        else:
+            let wwv: I32 = (dh as F64 * asrc) as I32
+            bw = wwv
+            bx = dx0 + (dw - wwv) / 2
+    else when s.fit == VM_FIT_STRETCH:
+        ww0 = sw as F64
+        wh0 = sh as F64
+    else:
+        # cover：窗口撑满目的地比例，多出来的部分裁掉
+        when asrc > adst:
+            wh0 = sh as F64
+            ww0 = (sh as F64) * adst
+        else:
+            ww0 = sw as F64
+            wh0 = (sw as F64) / adst
+    # 缩放：sc > 1 推近 => 窗口变小
+    let ww: F64 = ww0 / sc
+    let wh: F64 = wh0 / sc
+    let halfw: F64 = ww / 2.0 as F64
+    let halfh: F64 = wh / 2.0 as F64
+    let cx: F64 = px * (sw as F64)
+    let cy: F64 = py * (sh as F64)
+    let fx: F64 = cx
+    let fy: F64 = cy
+    when ww >= (sw as F64):
+        fx = (sw as F64) / 2.0 as F64
+    else when fx < halfw:
+        fx = halfw
+    else when fx > (sw as F64) - halfw:
+        fx = (sw as F64) - halfw
+    when wh >= (sh as F64):
+        fy = (sh as F64) / 2.0 as F64
+    else when fy < halfh:
+        fy = halfh
+    else when fy > (sh as F64) - halfh:
+        fy = (sh as F64) - halfh
+    # 锚点：在未被缩放吃满的方向上，把窗口贴到指定边
+    when s.fit == VM_FIT_COVER:
+        when s.anchor == VM_A_TOP && wh < (sh as F64):
+            fy = halfh
+        else when s.anchor == VM_A_BOTTOM && wh < (sh as F64):
+            fy = (sh as F64) - halfh
+        else when s.anchor == VM_A_LEFT && ww < (sw as F64):
+            fx = halfw
+        else when s.anchor == VM_A_RIGHT && ww < (sw as F64):
+            fx = (sw as F64) - halfw
+    vmr_sample(src, dst, bx, by, bw, bh, fx, fy, ww, wh, ro, smooth)
+    return
+
+# ----------------------------------------------------------------
+# 九、字体（按字号缓存，最多 6 档）
+# ----------------------------------------------------------------
+fn vmr_font_init() -> Void:
+    when VMR_FSZ != 0 as Ptr:
+        return
+    let path: Ptr = hub_getenv("VIDEOMCP_FONT" as Ptr)
+    when path == 0 as Ptr || hub_strlen(path) == 0:
+        path = "resource/LXGWWenKai-Regular.ttf" as Ptr
+    when hub_file_exists(path) == false:
+        return
+    let t: HubTtf = hub_ttf_load(path)
+    when hub_ttf_ok(t) != 1:
+        return
+    let cell: Ptr = ptr_calloc(1, 8)
+    when cell == 0 as Ptr:
+        hub_ttf_free(t)
+        return
+    *(cell as *HubTtf) = t
+    VMR_TTF = cell
+    VMR_FSZ = ptr_calloc(6, 4)
+    VMR_FFP = ptr_calloc(6, 8)
+    VMR_FRD = ptr_calloc(6, 8)
+    VMR_FBK = ptr_calloc(6, 8)
+    VMR_FN = 0
+    return
+
+fn vmr_font_get(size: I32) -> Ptr:
+    when VMR_TTF == 0 as Ptr || VMR_FSZ == 0 as Ptr:
+        return 0 as Ptr
+    let i: I32 = 0
+    loop:
+        when i >= VMR_FN:
+            break
+        let sz: I32 = ptr_read_i32(ptr_add(VMR_FSZ, i * 4))
+        when sz == size:
+            return ptr_read_ptr(ptr_add(VMR_FFP, i * 8))
+        i = i + 1
+    when VMR_FN >= 6:
+        return ptr_read_ptr(ptr_add(VMR_FFP, 0))
+    # 新建一档字号
+    let rend: Ptr = hub_font_render_create(VMR_TTF, size)
+    when rend == 0 as Ptr:
+        return 0 as Ptr
+    let atlas: HubImage = hub_image_create(512 as U32, 512 as U32, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    let f: HubFont = hub_font_create(atlas, size as U16, (size + size / 3) as U16)
+    let fp: Ptr = ptr_calloc(1, HUB_FONT_SIZE as U64)
+    let bk: Ptr = ptr_calloc(1, HUB_GLYPH_BAKER_SIZE as U64)
+    when fp == 0 as Ptr || bk == 0 as Ptr:
+        hub_font_render_free(rend)
+        return 0 as Ptr
+    *(fp as *HubFont) = f
+    let rc: I32 = hub_font_baker_create(fp, rend, bk)
+    when rc != 0:
+        hub_font_render_free(rend)
+        return 0 as Ptr
+    ptr_write_i32(ptr_add(VMR_FSZ, VMR_FN * 4), size)
+    ptr_write_ptr(ptr_add(VMR_FFP, VMR_FN * 8), fp)
+    ptr_write_ptr(ptr_add(VMR_FRD, VMR_FN * 8), rend)
+    ptr_write_ptr(ptr_add(VMR_FBK, VMR_FN * 8), bk)
+    VMR_FN = VMR_FN + 1
+    return fp
+
+fn vmr_font_done() -> Void:
+    when VMR_TTF == 0 as Ptr:
+        return
+    when VMR_FRD != 0 as Ptr && VMR_FBK != 0 as Ptr:
+        let i: I32 = 0
+        loop:
+            when i >= VMR_FN:
+                break
+            let rd: Ptr = ptr_read_ptr(ptr_add(VMR_FRD, i * 8))
+            let bk: Ptr = ptr_read_ptr(ptr_add(VMR_FBK, i * 8))
+            when bk != 0 as Ptr:
+                ptr_free(bk)
+            when rd != 0 as Ptr:
+                hub_font_render_free(rd)
+            i = i + 1
+    let t: HubTtf = *(VMR_TTF as *HubTtf)
+    hub_ttf_free(t)
+    ptr_free(VMR_TTF)
+    VMR_TTF = 0 as Ptr
+    when VMR_FSZ != 0 as Ptr:
+        ptr_free(VMR_FSZ)
+        VMR_FSZ = 0 as Ptr
+    when VMR_FFP != 0 as Ptr:
+        ptr_free(VMR_FFP)
+        VMR_FFP = 0 as Ptr
+    when VMR_FRD != 0 as Ptr:
+        ptr_free(VMR_FRD)
+        VMR_FRD = 0 as Ptr
+    when VMR_FBK != 0 as Ptr:
+        ptr_free(VMR_FBK)
+        VMR_FBK = 0 as Ptr
+    VMR_FN = 0
+    return
+
+# ----------------------------------------------------------------
+# 十、字幕烧录
+# ----------------------------------------------------------------
+fn vmr_text_w(fp: Ptr, text: Ptr, from: I32, to: I32) -> I32:
+    when fp == 0 as Ptr || to <= from:
+        return 0
+    let hf: HubFont = *(fp as *HubFont)
+    let c1: Ptr = ptr_calloc(1, 4)
+    let c2: Ptr = ptr_calloc(1, 4)
+    when c1 == 0 as Ptr || c2 == 0 as Ptr:
+        return 0
+    let w: I32 = tw_measure(hf, text, from, to, c1, c2)
+    ptr_free(c1)
+    ptr_free(c2)
+    return w
+
+fn vmr_draw_captions(img: HubImage, p: Ptr, t_ms: I32) -> Void:
+    when VMR_TTF == 0 as Ptr:
+        return
+    let pl: VmPlan = *(p as *VmPlan)
+    let cw: I32 = img.width as I32
+    let ch: I32 = img.height as I32
+    let i: I32 = 0
+    loop:
+        when i >= pl.ncap:
+            break
+        let c: VmCap = vm_plan_cap(p, i)
+        when t_ms >= c.t0 && t_ms <= c.t1:
+            let fp: Ptr = vmr_font_get(c.size)
+            when fp != 0 as Ptr:
+                let bk: Ptr = 0 as Ptr
+                let j: I32 = 0
+                loop:
+                    when j >= VMR_FN:
+                        break
+                    when ptr_read_i32(ptr_add(VMR_FSZ, j * 4)) == c.size:
+                        bk = ptr_read_ptr(ptr_add(VMR_FBK, j * 8))
+                    j = j + 1
+                let tx: Ptr = c.text
+                let n: I32 = hub_strlen(tx)
+                when bk != 0 as Ptr && n > 0:
+                    let _b: I32 = hub_font_bake_text(bk, tx, n)
+                    let maxw: I32 = (c.max_w * (cw as F64)) as I32
+                    let tw: I32 = vmr_text_w(fp, tx, 0, n)
+                    let x0: I32 = (c.x * (cw as F64)) as I32
+                    let y0: I32 = (c.y * (ch as F64)) as I32
+                    let lh: I32 = c.size + c.size / 3
+                    let cx0: I32 = x0 - maxw / 2
+                    let cy0: I32 = y0 - lh
+                    let cx1: I32 = cx0 + maxw
+                    let cy1: I32 = y0 + lh
+                    let ax: I32 = x0 - tw / 2
+                    when c.align == VM_AL_LEFT:
+                        ax = cx0
+                    else when c.align == VM_AL_RIGHT:
+                        ax = cx1 - tw
+                    # 描边：四向偏移画黑，再画本色
+                    let sc: HubColor = hub_color_rgba(((c.stroke >> 16) & 255) as U8, ((c.stroke >> 8) & 255) as U8, (c.stroke & 255) as U8, 255 as U8)
+                    let fc: HubColor = hub_color_rgba(((c.color >> 16) & 255) as U8, ((c.color >> 8) & 255) as U8, (c.color & 255) as U8, 255 as U8)
+                    let d: I32 = 1
+                    let _r1: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax - d, y0, sc, cx0, cy0, cx1, cy1)
+                    let _r2: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax + d, y0, sc, cx0, cy0, cx1, cy1)
+                    let _r3: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax, y0 - d, sc, cx0, cy0, cx1, cy1)
+                    let _r4: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax, y0 + d, sc, cx0, cy0, cx1, cy1)
+                    let _r5: I32 = hub_font_draw_text(fp, img, tx, 0, n, ax, y0, fc, cx0, cy0, cx1, cy1)
+        i = i + 1
+    return
+
+# ----------------------------------------------------------------
+# 十一、镜头定位
+# ----------------------------------------------------------------
+fn vmr_shot_index(p: Ptr, t_ms: I32) -> I32:
+    let pl: VmPlan = *(p as *VmPlan)
+    let i: I32 = 0
+    loop:
+        when i >= pl.nshot:
+            return pl.nshot - 1
+        let s: VmShot = vm_plan_shot(p, i)
+        when t_ms < s.start_ms + s.dur_ms:
+            return i
+        i = i + 1
+    return pl.nshot - 1
+
+fn vmr_pick_asset(c: Ptr, n: I32, path: Ptr) -> VmrAsset:
+    let a: VmrAsset = vmr_cache_get(c, n, path)
+    return a
+
+# ----------------------------------------------------------------
+# 十二、渲染一帧
+# ----------------------------------------------------------------
+fn vmr_render_frame(p: Ptr, frame: I32, c: Ptr, nc: I32, smooth: I32) -> HubImage:
+    let pl: VmPlan = *(p as *VmPlan)
+    let img: HubImage = hub_image_create(pl.w as U32, pl.h as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when img.pixels.data == 0 as Ptr:
+        return img
+    let bg: HubColor = hub_color_rgba(((pl.bg >> 16) & 255) as U8, ((pl.bg >> 8) & 255) as U8, (pl.bg & 255) as U8, 255 as U8)
+    let _f: I32 = hub_image_fill_color(img, bg)
+    when pl.nshot <= 0:
+        return img
+    let t_ms: I32 = (frame * 1000) / pl.fps
+    let si: I32 = vmr_shot_index(p, t_ms)
+    when si < 0:
+        return img
+    let s: VmShot = vm_plan_shot(p, si)
+    let a: VmrAsset = vmr_pick_asset(c, nc, s.asset)
+    let tl: I32 = t_ms - s.start_ms
+    when tl < 0:
+        tl = 0
+    when a.kind >= 0:
+        vmr_draw_shot(img, s, a, tl, smooth)
+    # 淡入淡出转场：本镜头末段与下一镜头首帧交叉
+    when s.trtype == VM_T_FADE && s.trms > 0 && si + 1 < pl.nshot:
+        let left: I32 = s.dur_ms - tl
+        when left >= 0 && left < s.trms:
+            let ns: VmShot = vm_plan_shot(p, si + 1)
+            let na: VmrAsset = vmr_pick_asset(c, nc, ns.asset)
+            when na.kind >= 0:
+                let overlay: HubImage = hub_image_create(pl.w as U32, pl.h as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+                when overlay.pixels.data != 0 as Ptr:
+                    let _g: I32 = hub_image_fill_color(overlay, bg)
+                    vmr_draw_shot(overlay, ns, na, 0, smooth)
+                    let fa: I32 = ((s.trms - left) * 255) / s.trms
+                    let k: I32 = 0
+                    let pixt: I32 = pl.w * pl.h
+                    loop:
+                        when k >= pixt:
+                            break
+                        let x: U32 = (k % pl.w) as U32
+                        let y: U32 = (k / pl.w) as U32
+                        let ca: HubColor = hub_image_pixel_color(img, x, y)
+                        let cb: HubColor = hub_image_pixel_color(overlay, x, y)
+                        let cc: HubColor = hub_image_lerp(ca, cb, fa)
+                        cc.a = 255 as U8
+                        let _s2: I32 = hub_image_set_pixel_color(img, x, y, cc)
+                        k = k + 1
+                    hub_image_free(overlay)
+    when pl.ncap > 0:
+        vmr_draw_captions(img, p, t_ms)
+    return img
+
+# ----------------------------------------------------------------
+# 十三、多音轨混音
+# ----------------------------------------------------------------
+fn vmr_mix_audio(p: Ptr, c: Ptr, nc: I32) -> Ptr:
+    let pl: VmPlan = *(p as *VmPlan)
+    when pl.naud <= 0:
+        return 0 as Ptr
+    # 先摸出采样率与声道数：主采样率取第一条成功的轨
+    let sr: I32 = 0
+    let chs: I32 = 1
+    let i: I32 = 0
+    loop:
+        when i >= pl.naud:
+            break
+        let au: VmAud = vm_plan_aud(p, i)
+        when au.src != 0 as Ptr:
+            let a: VmrAsset = vmr_cache_get(c, nc, au.src)
+            when a.kind == 2 && a.sr > 0:
+                when sr == 0:
+                    sr = a.sr
+                when a.chs > chs:
+                    chs = a.chs
+        i = i + 1
+    when sr <= 0:
+        return 0 as Ptr
+    when chs > 2:
+        chs = 2
+    when chs < 1:
+        chs = 1
+    let frames: I32 = (pl.total_ms * sr) / 1000
+    when frames <= 0:
+        return 0 as Ptr
+    let need: I64 = (frames as I64) * (chs as I64) * 4 as I64
+    when need > (HUB_VIDEO_AUDIO_MAX as I64):
+        VMR_E = "混音缓冲超过 64MiB：缩短片长或降低采样率" as Ptr
+        return 0 as Ptr
+    let buf: Ptr = ptr_calloc(need as U64, 1 as U64)
+    when buf == 0 as Ptr:
+        VMR_E = "混音缓冲分配失败" as Ptr
+        return 0 as Ptr
+    let t: I32 = 0
+    loop:
+        when t >= pl.naud:
+            break
+        let au: VmAud = vm_plan_aud(p, t)
+        when au.src != 0 as Ptr:
+            let a: VmrAsset = vmr_cache_get(c, nc, au.src)
+            when a.kind == 2 && a.aud != 0 as Ptr && a.sr > 0:
+                let ha: HubAudio = *(a.aud as *HubAudio)
+                let sp: Ptr = ha.samples.data
+                let sn: I32 = ha.frame_count as I32
+                let sc: I32 = ha.channels as I32
+                when sp != 0 as Ptr && sn > 0 && sc > 0:
+                    let rate: F64 = (a.sr as F64) / (sr as F64)
+                    let fi: I32 = (au.fade_in * sr) / 1000
+                    let fo: I32 = (au.fade_out * sr) / 1000
+                    let f: I32 = 0
+                    loop:
+                        when f >= frames:
+                            break
+                        let out_ms: I32 = (f * 1000) / sr
+                        let rel: I32 = out_ms - au.start
+                        when rel >= 0:
+                            let si: I32 = (rel as F64 / rate) as I32
+                            when si >= 0 && (si < sn || au.looping != 0):
+                                when au.looping != 0 && sn > 0:
+                                    si = si - (si / sn) * sn
+                                let g: F64 = au.gain
+                                when fi > 0 && f < fi:
+                                    g = g * ((f as F64) / (fi as F64))
+                                let rem: I32 = frames - f
+                                when fo > 0 && rem < fo:
+                                    g = g * ((rem as F64) / (fo as F64))
+                                let k: I32 = 0
+                                loop:
+                                    when k >= chs:
+                                        break
+                                    let sk: I32 = k
+                                    when sk >= sc:
+                                        sk = sc - 1
+                                    let v: F32 = hub_ptr_read_f32(ptr_add(sp, (si * sc + sk) * 4))
+                                    let off: I32 = (f * chs + k) * 4
+                                    let old: F32 = hub_ptr_read_f32(ptr_add(buf, off))
+                                    hub_ptr_write_f32(ptr_add(buf, off), (old as F64 + (v as F64) * g) as F32)
+                                    k = k + 1
+                        f = f + 1
+        t = t + 1
+    # 限幅
+    let n2: I64 = (frames as I64) * (chs as I64)
+    let q: I64 = 0
+    loop:
+        when q >= n2:
+            break
+        let v2: F32 = hub_ptr_read_f32(ptr_add(buf, (q as I32) * 4))
+        let d2: F64 = v2 as F64
+        when d2 > 1.0 as F64:
+            hub_ptr_write_f32(ptr_add(buf, (q as I32) * 4), 1.0 as F32)
+        when d2 < (0.0 as F64 - 1.0 as F64):
+            hub_ptr_write_f32(ptr_add(buf, (q as I32) * 4), (0.0 as F32 - 1.0 as F32))
+        q = q + 1
+    let ha2: HubAudio = hub_audio_from_buffer(buf, need as I32, sr, chs, frames)
+    ptr_free(buf)
+    when ha2.samples.data == 0 as Ptr:
+        VMR_E = "混音回灌失败" as Ptr
+        return 0 as Ptr
+    let cell: Ptr = ptr_calloc(1, HUB_AUDIO_SIZE as U64)
+    when cell == 0 as Ptr:
+        return 0 as Ptr
+    *(cell as *HubAudio) = ha2
+    return cell
+
+# ----------------------------------------------------------------
+# 十四、渲染一段（f0 起 nf 帧）→ HubVideo 单元
+# ----------------------------------------------------------------
+fn vm_render(p: Ptr, f0: I32, nf: I32, c: Ptr, nc: I32, quality: I32) -> Ptr:
+    VMR_E = 0 as Ptr
+    let pl: VmPlan = *(p as *VmPlan)
+    when nf <= 0:
+        vmr_fail("没有要渲的帧" as Ptr)
+        return 0 as Ptr
+    let per: I64 = (pl.w as I64) * (pl.h as I64) * 4 as I64
+    let cap: I64 = HUB_VIDEO_MAX as I64
+    let maxf: I64 = cap / per
+    when (nf as I64) > maxf:
+        VMR_E = hub_format("这一档画布单次最多渲 %d 帧（内存上限），请缩短 range 或降低分辨率" as Ptr, maxf as I32) as Ptr
+        return 0 as Ptr
+    when f0 < 0:
+        f0 = 0
+    let v: HubVideo = hub_video_create(pl.w as U32, pl.h as U32, nf as U32, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when hub_video_ok(v as Ptr) == false:
+        vmr_fail("视频对象创建失败（画布或帧数越界）" as Ptr)
+        return 0 as Ptr
+    vmr_font_init()
+    let us: I32 = (1000000 + pl.fps / 2) / pl.fps
+    let i: I32 = 0
+    loop:
+        when i >= nf:
+            break
+        let img: HubImage = vmr_render_frame(p, f0 + i, c, nc, quality)
+        when img.pixels.data == 0 as Ptr:
+            hub_video_free(v)
+            when VMR_E == 0 as Ptr:
+                vmr_failf("第 %d 帧渲染失败" as Ptr, f0 + i)
+            return 0 as Ptr
+        let dst: HubImage = hub_video_frame(v, i as U32)
+        let _bc: I32 = hub_image_blit_copy(dst, 0, 0, img)
+        hub_image_free(img)
+        let _d: I32 = hub_video_set_delay(v, i as U32, us as U32)
+        i = i + 1
+    vmr_font_done()
+    let cell: Ptr = ptr_calloc(1, HUB_VIDEO_SIZE as U64)
+    when cell == 0 as Ptr:
+        hub_video_free(v)
+        vmr_fail("视频单元分配失败" as Ptr)
+        return 0 as Ptr
+    *(cell as *HubVideo) = v
+    return cell
+
+# ----------------------------------------------------------------
+# 十五、缓存表生命周期
+# ----------------------------------------------------------------
+fn vm_cache_new() -> Ptr:
+    return ptr_calloc(VMR_ASSET_MAX as U64, VMR_ASSET_SIZE as U64)
+
+fn vm_cache_fill(c: Ptr, n: I32, p: Ptr) -> I32:
+    when c == 0 as Ptr:
+        return 0
+    let pl: VmPlan = *(p as *VmPlan)
+    let i: I32 = 0
+    let k: I32 = 0
+    loop:
+        when i >= pl.nshot || k >= VMR_ASSET_MAX:
+            break
+        let s: VmShot = vm_plan_shot(p, i)
+        when s.asset != 0 as Ptr && vmr_cache_find(c, k, s.asset) < 0:
+            let a: VmrAsset = vmr_asset_probe(s.asset)
+            *(ptr_add(c, k * VMR_ASSET_SIZE) as *VmrAsset) = a
+            k = k + 1
+        i = i + 1
+    return k
+
+fn vm_cache_fill_audio(c: Ptr, n: I32, p: Ptr) -> I32:
+    when c == 0 as Ptr:
+        return n
+    let pl: VmPlan = *(p as *VmPlan)
+    let i: I32 = 0
+    let k: I32 = n
+    loop:
+        when i >= pl.naud || k >= VMR_ASSET_MAX:
+            break
+        let au: VmAud = vm_plan_aud(p, i)
+        when au.src != 0 as Ptr && vmr_cache_find(c, k, au.src) < 0:
+            let a: VmrAsset = vmr_asset_probe(au.src)
+            *(ptr_add(c, k * VMR_ASSET_SIZE) as *VmrAsset) = a
+            k = k + 1
+        i = i + 1
+    return k
+
+# 释放单条探针结果（探针自己持有解码产物）
+fn vm_asset_free(a: VmrAsset) -> Void:
+    when a.img != 0 as Ptr:
+        let hi: HubImage = *(a.img as *HubImage)
+        hub_image_free(hi)
+        ptr_free(a.img)
+    when a.vid != 0 as Ptr:
+        let hv: HubVideo = *(a.vid as *HubVideo)
+        hub_video_free(hv)
+        ptr_free(a.vid)
+    when a.aud != 0 as Ptr:
+        let ha: HubAudio = *(a.aud as *HubAudio)
+        when ha.samples.data != 0 as Ptr:
+            slice_free(ha.samples)
+        ptr_free(a.aud)
+    return
+
+fn vm_cache_free(c: Ptr, n: I32) -> Void:
+    when c == 0 as Ptr:
+        return
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let a: VmrAsset = *(ptr_add(c, i * VMR_ASSET_SIZE) as *VmrAsset)
+        when a.img != 0 as Ptr:
+            let hi: HubImage = *(a.img as *HubImage)
+            hub_image_free(hi)
+            ptr_free(a.img)
+        when a.vid != 0 as Ptr:
+            let hv: HubVideo = *(a.vid as *HubVideo)
+            hub_video_free(hv)
+            ptr_free(a.vid)
+        when a.aud != 0 as Ptr:
+            let ha: HubAudio = *(a.aud as *HubAudio)
+            when ha.samples.data != 0 as Ptr:
+                slice_free(ha.samples)
+            ptr_free(a.aud)
+        i = i + 1
+    ptr_free(c)
+    return
