@@ -1263,3 +1263,115 @@ DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，�
   `bash tests/run.sh =audiomcp` / `=audiomcp_fuzz` 全绿。
 - 说明书 `docs/audiomcp.md`（含「为什么频谱图是给大模型的声音」那一节）；
   `make install` 也装 `bin/audiomcp`。
+
+### 2026-12-24 — 全面复查：文档渲染 UAF 修复、MCP 空行泄漏与 videomcp 文档补齐（实测）
+
+- **修掉 `L5-pipe/renderdocpipe.bs` 的一处真 use-after-free（跨两遍渲染）**：
+  排版（第一遍）把富块摊平串、`link`/`meta`/`footnote`/`caption`/`page`/`header`/
+  `footer`/`olist` 的展示串、表格文本与通用树的标量/键值行**按指针存进行条目**，
+  却在同一遍里就 `hub_free` 掉；光栅化（第二遍）再读已是悬空指针。arena 下分配器
+  不真还内存所以侥幸，`--no-arena` 下被后续排版复用后表现为**文字缺色/缺字**——
+  实测 `tests/cases/render_doc_pipe.bs` 的 `rdp.run.color` / `rdp.color.typed`
+  在无 arena 下**间歇红**（同一输入 5 次里 2 次红）。修法：新增 `RDP_OWNED`
+  登记这些缓冲，随 `rdp_lines_free()` 统一释放（与行表同生命周期）。
+  修后 `bin/bshost tests/cases/render_doc_pipe.bs --run --no-arena` **连跑 15 次全绿**。
+- **MCP 服务端空行/EOF 路径的切片泄漏**：`sdfmcp` / `imagemcp` / `audiomcp` /
+  `videomcp` / `server_lib` 的 `handle(line)` 在 `line==0 || 空行` 时直接
+  `return 0`，漏掉刚 `slice_create(1,1024)` 的输出切片（audiomcp 本就已释放，
+  其余四份补齐）。长驻 MCP 进程下每次空行都漏 1 KiB。
+- **模型信封单元的成批泄漏**：`ir_model_free(m)` 只还 IR arena，不还
+  `ir_model_create` 的 56 字节信封。全仓 101 处只调前者、不 `ptr_free`；已在
+  这些函数补齐（`doc_free_ir` 是注册表回调、由 `doc_pipe_close` 负责还单元，
+  保持原样以免双 free）。arena 模式下无感，`--no-arena` 下每次解析漏 56 字节。
+- **agent / bsclient 的「借 arena 文本、先放模型再用」UAF**：
+  `prompt_build.pb_arg_path` 在 `pb_norm` 之前就释放模型（`raw` 借自 arena），
+  已把释放移到使用后；`pb_row_paths` 的 `wrapped` 泄漏一并补上。
+  `bsclient.bc_user_profile` 把档案字段指针存进全局后释放模型，已复制到
+  进程级堆；`bc_set_txt`/`bc_put_txt` 改为把文本复制进目标 arena 并登记所有权
+  （`ir_set_text` 只存指针，原实现会把另一模型 arena 的串塞进帧里）。
+- **`text_formats.tf_clone_ir` 跨 arena 克隆不复制文本**：`ir_set_text` 直接存
+  `src` 的借用串，`src` 释放后 `dst` 悬空；改为抄进 `dst` 并 `ir_take_ownership`。
+  `doc_vector.dv_set_text_take` 在已有节点分支补上 `ir_take_ownership`。
+- **videomcp 交付件文档补齐**：`README.md` 的 `make mcp` 与 MCP 清单补上
+  `bin/videomcp`（此前只有 `docs/videomcp.md` 与 Makefile 提到它）。
+- **门禁道数口径同步**：`README.md` / `Makefile` 的「42 道」改为按
+  `tests/all_gates.sh` 的 `GATES` 数组现算的 **49 道**（该数组与头部清单
+  自检一致）。
+- **两处陈旧的量具读数**：`docs/trust_boundaries.md` 的 extern 清点
+  （214→215、print 4→5）与反向注入基线 `hub_audio_inject_base.bs` /
+  `gap_todo_inject_base.bs` 均落后于被验对象；已用仓库自带工具/目标文件同步，
+  `trust_boundaries.sh`、`inject_base_sync.sh` 转绿。
+- 回归：`tests/cases/render_doc_pipe.bs`（含 `--no-arena`，连跑 15 次）/
+  `render_media` / `doc_vector` / `render_doc_image` / `render_doc_matrix` /
+  `videomcp`、四个 MCP 金标与三个 fuzz 案全绿；`scan.sh` 354 件零错；
+  `errors.sh` / `parser_diag_gate.sh` / `bshost_failmodes.sh` /
+  `compiler_robustness.sh` / `name_uniq.sh` / `l46_consumers.sh` /
+  `trust_boundaries.sh` / `inject_base_sync.sh` 全绿。
+
+### 2026-12-24 — sdfmcp 发布前复查：网格翻面（真 bug，含 DC 根号混用）
+
+- **修掉 `sdf_to_mesh_dc` 的「八叉树根号当 SDF 根号」**：`__sdf_dc_emit` 原来只有
+  一个 `root` 形参，既当八叉树根（`__sdf_dc_locate`）又当 SDF 根（`__sdf_dc_poly`
+  求梯度）。两者不是同一编号空间 —— 传给梯度的是八叉树节点号，`sdf_eval` 越界回
+  `SDF_FAR`，梯度恒 `(0,0,0)`，`dot=0` 使 `flip` 恒 false，多边形只能按环序
+  随机朝内。实测球体 DC 网格 **50% 三角形翻面、有符号体积≈0**。新增 `sroot`
+  形参并贯穿递归；修后 DC 体积与普通/对偶网格一致（球 4.181 / 4.177 / 4.173）。
+- **修掉 `union`/`subtract` 尖角处的少量翻面（对偶/DC/四面体三处）**：原定向用
+  「三角形法线 · 单点梯度」，而 `min(d1,d2)` 在尖角处梯度是单侧的，跨棱三角形
+  会被判反（实测约 0.1%，更复杂的模型可达 ~1%）。改为 `__sdf_add_tri_oriented`
+  —— 沿几何法线两侧各走 `1e-3`，比较两侧 SDF 值，外面（SDF 更大）必须在法线
+  正方向；`__sdf_emit_tri`（四面体路径）同改。三个生成器在所有测试场景上
+  翻面数 **0**。
+- **回归门禁**：`tests/cases/sdf.bs` 新增 `sdf_flip_count()`（逐面问 SDF 值），
+  对 weld / dual / dc 三种网格各判一次，并把 DC 的深度档也纳入；金标同步
+  （只多三行 `1`，无 `0`）。`bash tests/run.sh =sdf` / `=sdfmcp` /
+  `=sdf_fuzz` / `=sdfmcp_fuzz` 全绿。
+- **产品口径**：DC 的朝向已一致，`sdfmcp` 的 `export` 不再对 `mesh=dc` 默认关
+  `mass`；`docs/sdfmcp.md` 的「层级过渡处朝向可能不一致」改为「逐面按 SDF 值定向，
+  所有模式默认可算质量属性」。
+
+### 2026-12-24 — sdfmcp 发布前审计（功能 / 产物 / 健壮性）
+
+**功能完备性**：7 个工具（help/build/inspect/tx/export/render/dxf）、46 个建模
+操作、12 种 inspect、10 种 tx、6 种 render、2 种 dxf 与文档逐项对齐；帮助目录里
+每个 op 都有实现（脚本比对 `help ops` 与 `apply_one` 分支，差集为空）。
+
+**产物合规性**：
+- `make mcp` 的四个 MCP 交付件改为 `--no-arena` 构建（见下）；`make dist` 现在把
+  四个 MCP 都打进去（此前只保证 `bin/sdfmcp`）；`make install` 四个都装。
+- `tests/ci.sh` 干净构建后现在会 `make mcp` 并逐个验 `-x`：此前 CI 只建六个 CLI，
+  MCP 的编译回归要等人工打包才发现。
+- `docs/sdfmcp.md` 的「怎么跑」改为以交付件 `bin/sdfmcp` 为主（此前只写
+  `bshost --run` 开发态），补 `make sdfmcp` / `make install` / 客户端配置，
+  并记下长驻进程为什么必须 `--no-arena`。
+
+**代码健壮性**：
+- **长驻进程内存泄漏（发布阻断级）**：MCP 交付件原先用 arena 构建，`hub_free`
+  是 no-op；`hub_file_read_line` 每行还按 1 MiB 起分配。实测 3000 条
+  `tools/list` 让 `bin/sdfmcp` 涨到 **2.48 GB**。修法：MCP 交付件 `--no-arena`、
+  初始行缓冲 64 KiB、`hub_file_read_line` 扩容时释放旧缓冲。同负载实测 **3.9 MB**。
+- **`.ids` 计数溢出**：`tx load` 把文件里的 `count` 当 I32 再 `cnt*80`，恶意/损坏
+  档可溢出成小正数后越界读。改为 U32 读、I64 算跨度、上限 2×表容量；新增金标
+  断言「世界照载、坏 id 表安全丢弃（`ids_restored:0`）」。
+- **JSON-RPC 通知**：没有 `id` 键的消息现在可以有副作用（`tools/call`）但**不回包**
+  （此前会回一个 `id:null`）。`id:null` 仍按显式请求回包。
+- **写盘原子性**：`.ids` 与 `render`/`dxf` 的 PNG/DXF 改为「临时文件 + rename」，
+  写一半被中断不留半截文件；`export` 本就原子。
+- **泄漏收尾**：`sdfm_get_prompt` 的 `hub_format`、`tx save/load` 的 `.ids` 路径、
+  `export` 缺省路径在 `--no-arena` 下的泄漏已补 `hub_free`。
+- **OOM 兜底**：`sdfm_session_reset`/`sdfm_init` 检查分配失败，`main` 回非零退出，
+  不再把 0 传给 `sdf_world_mats`/`sdfm_sym_find` 解引用。
+- **JSON 数字解析（影响全仓）**：`json_parse_number` 的小数分支提前 `return`，
+  指数段既没被消费也没参与数值 —— `3.0e-16` 被当语法错，`1e-6` 被读成 `1`。
+  改为完整解析符号/整数/小数/指数并应用指数；指数封顶 400（覆盖 F64 范围，
+  又避免 `1e999999` 的十万次循环）。这是 `sdfmcp` 坐标/缩放读错、以及所有
+  JSON 消费者共用的根因。
+- **渲染加速与质感（sdfmcp 大图）**：`render bvh=true` 改用节点级 root BVH
+  （平坦化 union 树），并把 BVH 叶命中的**真实节点**写回材质解析；新增
+  `fast=true` 跳过软阴影/AO。实测 240×240×24 从 80s 降到 36s，1000×1250 封面
+  可在十几分钟内出图。`__sdf_material_deep` 兜住「命中变换/布尔包装节点」的材质。
+  着色器新增**冷色边缘光（rim）**、太阳反向**补光**、随法线 Y 渐变的**天光**，
+  暗部不再死黑、剪影更立体；后期可再叠 bloom/调色/暗角。
+- 回归：`tests/cases/sdfmcp.bs` 71 判线（新增坏 `.ids`）、`sdfmcp_fuzz` 13 条协议
+  行（改为分别断言「通知不回包」与「请求回包」）、`sdf`/`sdf_fuzz` 全绿；
+  `scan.sh` 静态扫描通过。

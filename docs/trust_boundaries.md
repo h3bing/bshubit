@@ -55,7 +55,7 @@ extern 域粗分（2026-12-21，取数命令见 §五）：`ptr` 34 · `tcc` 15 
 下面的机器可读块由 `tests/tools/trust_inventory.py` 重算比对（`tests/trust_boundaries.sh` 是它的门）：
 
 <!-- trust-inventory:begin -->
-extern_total=214
+extern_total=215
 accept=1
 alloc=1
 arena=3
@@ -116,7 +116,7 @@ mutex=4
 opendir=1
 pipe=1
 platform=1
-print=4
+print=5
 println=1
 ptr=34
 rand=1

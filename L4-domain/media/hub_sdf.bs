@@ -1656,6 +1656,37 @@ fn sdf_node_material(ns: HubSlice, idx: I32) -> I32:
         return 0 - 1
     return ptr_read_i32(ptr_add(slice_get(ns, idx), 12))
 
+# 快速着色：跳过软阴影与 AO（每像素少 12 次全树求值）。
+# 长驻 MCP / 大图预览用；默认关，保持原画质。
+let SDF_FAST_SHADE: I32 = 0
+
+fn sdf_set_fast_shade(v: I32) -> Void:
+    SDF_FAST_SHADE = v
+    return
+
+# 深层材质：BVH 叶可能是变换/布尔包装节点（材质字段为 0），
+# 真正带材质的是子树里的图元。沿 a/b 下探找到第一个非默认材质。
+fn __sdf_material_deep(ns: HubSlice, idx: I32) -> I32:
+    when idx < 0 || idx >= slice_len(ns):
+        return 0 - 1
+    let m: I32 = sdf_node_material(ns, idx)
+    when m > 0:
+        return m
+    let kind: I32 = ptr_read_u8(slice_get(ns, idx)) as I32
+    when kind < SDF_UNION || kind > SDF_MATERIAL:
+        return m
+    let ca: I32 = __sdf_child_a(ns, idx)
+    when ca >= 0:
+        let ma: I32 = __sdf_material_deep(ns, ca)
+        when ma > 0:
+            return ma
+    let cb: I32 = __sdf_child_b(ns, idx)
+    when cb >= 0:
+        let mb: I32 = __sdf_material_deep(ns, cb)
+        when mb > 0:
+            return mb
+    return m
+
 # 节点不透明度：flags 字节编码为 1 - flags/255（0 = 默认不透明，旧 blob 自动保持不透明）
 fn sdf_set_node_alpha(ns: HubSlice, idx: I32, a: F64) -> I32:
     when idx < 0 || idx >= slice_len(ns):
@@ -3220,7 +3251,7 @@ fn __sdf_sky(x: F64, y: F64, z: F64, sx: F64, sy: F64, sz: F64) -> HubSdfVec3:
 
 fn __sdf_shade(w: Ptr, x: F64, y: F64, z: F64, nx: F64, ny: F64, nz: F64, node: I32, vx: F64, vy: F64, vz: F64, out: Ptr) -> Void:
     let ns: HubSlice = sdf_world_nodes(w)
-    let mat: I32 = sdf_node_material(ns, node)
+    let mat: I32 = __sdf_material_deep(ns, node)
     let ar: F64 = sdf_material_albedo_r(w, mat)
     let ag: F64 = sdf_material_albedo_g(w, mat)
     let ab: F64 = sdf_material_albedo_b(w, mat)
@@ -3239,11 +3270,19 @@ fn __sdf_shade(w: Ptr, x: F64, y: F64, z: F64, nx: F64, ny: F64, nz: F64, node: 
     sz = sz / sl
     let diff: F64 = __sdf_max(nx * sx + ny * sy + nz * sz, SDF_ZERO)
     let root: I32 = sdf_world_root(w)
-    let sh: F64 = __sdf_shadow(ns, root, x + nx * (0.002 as F64), y + ny * (0.002 as F64), z + nz * (0.002 as F64), sx, sy, sz, 8.0 as F64)
-    let ao: F64 = __sdf_ao(ns, root, x, y, z, nx, ny, nz)
+    let sh: F64 = SDF_ONE
+    let ao: F64 = SDF_ONE
+    when SDF_FAST_SHADE == 0:
+        sh = __sdf_shadow(ns, root, x + nx * (0.002 as F64), y + ny * (0.002 as F64), z + nz * (0.002 as F64), sx, sy, sz, 8.0 as F64)
+        ao = __sdf_ao(ns, root, x, y, z, nx, ny, nz)
     let amb: F64 = __sdf_f32(w, 128) as F64
     let sun_i: F64 = __sdf_f32(w, 144) as F64
-    let lit: F64 = amb * ao + diff * sh * sun_i
+    # 天光随法线 Y 渐变：朝上更亮、朝下更暗（比恒定环境光更有体积感）
+    let sky_t: F64 = __sdf_clamp(ny * (0.5 as F64) + (0.5 as F64), SDF_ZERO, SDF_ONE)
+    let sky_amb: F64 = amb * ((0.60 as F64) + (0.40 as F64) * sky_t)
+    # 补光：从太阳反方向来，冷色，避免暗部死黑
+    let fill: F64 = __sdf_max(nx * (0.0 as F64 - sx) + ny * (0.35 as F64) + nz * (0.0 as F64 - sz), SDF_ZERO) * ((0.16 as F64) * sun_i)
+    let lit: F64 = sky_amb * ao + diff * sh * sun_i + fill * ao
     # 高光：rough 决定指数，metal 决定 F0 与颜色
     let rough: F64 = sdf_material_rough(w, mat)
     let metal: F64 = sdf_material_metal(w, mat)
@@ -3266,9 +3305,11 @@ fn __sdf_shade(w: Ptr, x: F64, y: F64, z: F64, nx: F64, ny: F64, nz: F64, node: 
     let sky: HubSdfVec3 = __sdf_sky(rvx, rvy, rvz, sx, sy, sz)
     let fres: F64 = 0.04 as F64 + 0.96 as F64 * __sdf_pow(SDF_ONE - ndv, 5)
     let refl: F64 = metal * (0.25 as F64 + 0.75 as F64 * fres)
-    __sdf_set(out, 0, __sdf_clamp(ar * lit + ar * em + spec * (tint + metal * ar) + sky.x * refl, SDF_ZERO, SDF_ONE))
-    __sdf_set(out, 8, __sdf_clamp(ag * lit + ag * em + spec * (tint + metal * ag) + sky.y * refl, SDF_ZERO, SDF_ONE))
-    __sdf_set(out, 16, __sdf_clamp(ab * lit + ab * em + spec * (tint + metal * ab) + sky.z * refl, SDF_ZERO, SDF_ONE))
+    # 边缘光（rim）：视线与法线夹角越大越亮，冷色 —— 让剪影从暗背景里浮起来
+    let rim: F64 = __sdf_pow((1.0 as F64) - ndv, 3) * (0.55 as F64)
+    __sdf_set(out, 0, __sdf_clamp(ar * lit + ar * em + spec * (tint + metal * ar) + sky.x * refl + rim * (0.16 as F64), SDF_ZERO, SDF_ONE))
+    __sdf_set(out, 8, __sdf_clamp(ag * lit + ag * em + spec * (tint + metal * ag) + sky.y * refl + rim * (0.38 as F64), SDF_ZERO, SDF_ONE))
+    __sdf_set(out, 16, __sdf_clamp(ab * lit + ab * em + spec * (tint + metal * ab) + sky.z * refl + rim * (0.80 as F64), SDF_ZERO, SDF_ONE))
 
 fn __sdf_to_u8(v: F64) -> U8:
     let x: F64 = __sdf_clamp(v, SDF_ZERO, SDF_ONE)
@@ -4166,11 +4207,12 @@ fn __sdf_interp(out: Ptr, corner: Ptr, vals: Ptr, ia: I32, ib: I32) -> Void:
         k = k + 1
 
 fn __sdf_emit_tri(m: Ptr, ns: HubSlice, root: I32, p1: Ptr, p2: Ptr, p3: Ptr) -> Void:
-    # 用 SDF 梯度定外法线；三角形法线与梯度反向则交换后两个点
+    # 用 SDF 值定外法线：沿几何法线两侧各走一小步，外面（SDF 更大）应在法线
+    # 正方向。比「法线 × 梯度」稳 —— union/subtract 的尖角处梯度是单侧的，
+    # 单点采样会把跨棱三角形判反（实测少量翻面）。
     let cx: F64 = (__sdf_f64(p1, 0) + __sdf_f64(p2, 0) + __sdf_f64(p3, 0)) / (3.0 as F64)
     let cy: F64 = (__sdf_f64(p1, 8) + __sdf_f64(p2, 8) + __sdf_f64(p3, 8)) / (3.0 as F64)
     let cz: F64 = (__sdf_f64(p1, 16) + __sdf_f64(p2, 16) + __sdf_f64(p3, 16)) / (3.0 as F64)
-    let nrm: HubSdfVec3 = __sdf_normal_vec(ns, root, cx, cy, cz)
     let e1x: F64 = __sdf_f64(p2, 0) - __sdf_f64(p1, 0)
     let e1y: F64 = __sdf_f64(p2, 8) - __sdf_f64(p1, 8)
     let e1z: F64 = __sdf_f64(p2, 16) - __sdf_f64(p1, 16)
@@ -4180,15 +4222,68 @@ fn __sdf_emit_tri(m: Ptr, ns: HubSlice, root: I32, p1: Ptr, p2: Ptr, p3: Ptr) ->
     let nx: F64 = e1y * e2z - e1z * e2y
     let ny: F64 = e1z * e2x - e1x * e2z
     let nz: F64 = e1x * e2y - e1y * e2x
-    let dot: F64 = nx * nrm.x + ny * nrm.y + nz * nrm.z
+    let nl: F64 = __sdf_len3(nx, ny, nz)
     let q2: Ptr = p2
-    when dot < SDF_ZERO:
-        q2 = p3
-        p3 = p2
+    when nl > SDF_ZERO:
+        let ux: F64 = nx / nl
+        let uy: F64 = ny / nl
+        let uz: F64 = nz / nl
+        let ee: F64 = 0.001 as F64
+        let dp: F64 = sdf_eval(ns, root, cx + ux * ee, cy + uy * ee, cz + uz * ee)
+        let dm: F64 = sdf_eval(ns, root, cx - ux * ee, cy - uy * ee, cz - uz * ee)
+        when dp < dm:
+            q2 = p3
+            p3 = p2
     let i0: I32 = hub_mesh_add_vertex(m, __sdf_f64(p1, 0) as F32, __sdf_f64(p1, 8) as F32, __sdf_f64(p1, 16) as F32)
     let i1: I32 = hub_mesh_add_vertex(m, __sdf_f64(q2, 0) as F32, __sdf_f64(q2, 8) as F32, __sdf_f64(q2, 16) as F32)
     let i2: I32 = hub_mesh_add_vertex(m, __sdf_f64(p3, 0) as F32, __sdf_f64(p3, 8) as F32, __sdf_f64(p3, 16) as F32)
     hub_mesh_add_tri(m, i0, i1, i2)
+
+# 按「三个顶点的梯度平均」定向一个三角形：qb 是 F64 顶点坐标池，o0/o1/o2 是
+# 三个顶点在池里的字节偏移；i0/i1/i2 是网格顶点下标。几何法线与平均梯度反向
+# 就交换后两个顶点。逐三角形定向比按整个多边形定向稳：跨尖角的多边形可能
+# 非平面，整块翻转后某个扇形三角形仍可能朝内（实测对偶/DC 网格 ~0.1% 翻面）。
+fn __sdf_add_tri_oriented(m: Ptr, ns: HubSlice, root: I32, qb: Ptr, o0: I32, o1: I32, o2: I32, i0: I32, i1: I32, i2: I32) -> Void:
+    let ax: F64 = __sdf_f64(qb, o0)
+    let ay: F64 = __sdf_f64(qb, o0 + 8)
+    let az: F64 = __sdf_f64(qb, o0 + 16)
+    let bx: F64 = __sdf_f64(qb, o1)
+    let by: F64 = __sdf_f64(qb, o1 + 8)
+    let bz: F64 = __sdf_f64(qb, o1 + 16)
+    let cx: F64 = __sdf_f64(qb, o2)
+    let cy: F64 = __sdf_f64(qb, o2 + 8)
+    let cz: F64 = __sdf_f64(qb, o2 + 16)
+    let e1x: F64 = bx - ax
+    let e1y: F64 = by - ay
+    let e1z: F64 = bz - az
+    let e2x: F64 = cx - ax
+    let e2y: F64 = cy - ay
+    let e2z: F64 = cz - az
+    let crx: F64 = e1y * e2z - e1z * e2y
+    let cry: F64 = e1z * e2x - e1x * e2z
+    let crz: F64 = e1x * e2y - e1y * e2x
+    let area2: F64 = crx * crx + cry * cry + crz * crz
+    let q1: I32 = i1
+    let q2: I32 = i2
+    when area2 > SDF_ZERO:
+        # 用 SDF 值判朝向：沿几何法线两侧各走一小步，外面（SDF 更大）应在
+        # 法线正方向。比「梯度点积」稳：union/subtract 的尖角处梯度是单侧的，
+        # 单点梯度或顶点平均都可能把跨棱三角形的朝向判反（实测 ~0.1% 翻面）。
+        let inv: F64 = 1.0 as F64 / __sdf_len3(crx, cry, crz)
+        let ux: F64 = crx * inv
+        let uy: F64 = cry * inv
+        let uz: F64 = crz * inv
+        let mx: F64 = (ax + bx + cx) / (3.0 as F64)
+        let my: F64 = (ay + by + cy) / (3.0 as F64)
+        let mz: F64 = (az + bz + cz) / (3.0 as F64)
+        let ee: F64 = 0.001 as F64
+        let dp: F64 = sdf_eval(ns, root, mx + ux * ee, my + uy * ee, mz + uz * ee)
+        let dm: F64 = sdf_eval(ns, root, mx - ux * ee, my - uy * ee, mz - uz * ee)
+        when dp < dm:
+            q1 = i2
+            q2 = i1
+    hub_mesh_add_tri(m, i0, q1, q2)
+    return
 
 fn __sdf_tet1(m: Ptr, ns: HubSlice, root: I32, corner: Ptr, vals: Ptr, inside: I32, o1: I32, o2: I32, o3: I32, pts: Ptr) -> Void:
     __sdf_interp(pts, corner, vals, inside, o1)
@@ -4546,29 +4641,17 @@ fn __sdf_dual_quad(m: Ptr, ns: HubSlice, root: I32, ia: I32, ib: I32, ic: I32, i
     let dx: F64 = __sdf_f64(qb, 72)
     let dy: F64 = __sdf_f64(qb, 80)
     let dz: F64 = __sdf_f64(qb, 88)
-    # 四边形法线 = (C-A) × (D-B)
-    let nx: F64 = (cy - ay) * (dz - bz) - (cz - az) * (dy - by)
-    let ny: F64 = (cz - az) * (dx - bx) - (cx - ax) * (dz - bz)
-    let nz: F64 = (cx - ax) * (dy - by) - (cy - ay) * (dx - bx)
-    let n: HubSdfVec3 = __sdf_normal_vec(ns, root,
-        (ax + bx + cx + dx) * (0.25 as F64),
-        (ay + by + cy + dy) * (0.25 as F64),
-        (az + bz + cz + dz) * (0.25 as F64))
-    let dot: F64 = nx * n.x + ny * n.y + nz * n.z
-    let b2: I32 = ib
-    let d2: I32 = id
-    when dot < SDF_ZERO:
-        b2 = id
-        d2 = ib
-    # 对角长度：|A-C|² 与 |B-D|²
+    # 对角长度：|A-C|² 与 |B-D|²。朝向交给 __sdf_add_tri_oriented 逐面判定 ——
+    # 这里不再用整块四边形的法线/梯度：跨尖角的四边形非平面，整块翻转后某个
+    # 扇形三角形仍可能朝内（实测对偶网格 ~0.1% 翻面）。
     let ac: F64 = (cx - ax) * (cx - ax) + (cy - ay) * (cy - ay) + (cz - az) * (cz - az)
     let bd: F64 = (dx - bx) * (dx - bx) + (dy - by) * (dy - by) + (dz - bz) * (dz - bz)
     when ac <= bd:
-        hub_mesh_add_tri(m, ia, b2, ic)
-        hub_mesh_add_tri(m, ia, ic, d2)
+        __sdf_add_tri_oriented(m, ns, root, qb, 0, 24, 48, ia, ib, ic)
+        __sdf_add_tri_oriented(m, ns, root, qb, 0, 48, 72, ia, ic, id)
     else:
-        hub_mesh_add_tri(m, ia, b2, d2)
-        hub_mesh_add_tri(m, b2, ic, d2)
+        __sdf_add_tri_oriented(m, ns, root, qb, 0, 24, 72, ia, ib, id)
+        __sdf_add_tri_oriented(m, ns, root, qb, 24, 48, 72, ib, ic, id)
 
 # 对偶网格化：res 为每轴格数（4..256）；返回共享索引的 HubMesh，失败 0
 fn sdf_to_mesh_dual(w: Ptr, res: I32) -> Ptr:
@@ -6905,7 +6988,9 @@ fn sdf_render_bvh(w: Ptr, cam: Ptr, img: HubImage, steps: I32, samples: I32) -> 
         s = 1
     when s > 4:
         s = 4
-    let bvh: HubSlice = sdf_bvh_build(w)
+    # 节点级 BVH（平坦化 union 树）而不是只按模型分桶：复杂构造树的
+    # 每次步进不再遍历整棵树，高分辨率渲染从小时级降到分钟级。
+    let bvh: HubSlice = sdf_bvh_build_root(w)
     let ho: Ptr = ptr_calloc(5, 8)
     let sh: Ptr = ptr_calloc(3, 8)
     let basis: Ptr = ptr_calloc(9, 8)    # 相机基向量（逐像素复用）
@@ -6936,7 +7021,7 @@ fn sdf_render_bvh(w: Ptr, cam: Ptr, img: HubImage, steps: I32, samples: I32) -> 
                     let v: F64 = 1.0 as F64 - ((y as F64) + ((syi as F64) + 0.5 as F64) / (s as F64)) / (height as F64) * 2.0 as F64
                     let rd: Ptr = ptr_calloc(3, 8)
                     sdf_camera_ray_basis(cam, u, v, basis, rd)
-                    let hit: I32 = sdf_world_trace_bvh_ex(w, bvh, __sdf_f64(cam, 0), __sdf_f64(cam, 8), __sdf_f64(cam, 16),
+                    let hit: I32 = sdf_world_trace_root_bvh(w, bvh, __sdf_f64(cam, 0), __sdf_f64(cam, 8), __sdf_f64(cam, 16),
                                                           __sdf_f64(rd, 0), __sdf_f64(rd, 8), __sdf_f64(rd, 16), 200.0 as F64, steps, ho)
                     when hit == 1:
                         let t: F64 = __sdf_f64(ho, 0)
@@ -7070,7 +7155,9 @@ fn __sdf_bvh_walk_nodes(w: Ptr, bvh: HubSlice, node: I32, ox: F64, oy: F64, oz: 
             when t < bt:
                 __sdf_set(best, 0, t)
                 ptr_write_i32(ptr_add(best, 8), 0 - 1)
-                ptr_write_i32(ptr_add(best, 32), right)
+                # 记录**真正命中的节点**（leafout+16），不是 BVH 叶（可能是
+                # 整个变换/布尔子树）。否则材质会被解析成子树的第一个材质。
+                ptr_write_i32(ptr_add(best, 32), ptr_read_i32(ptr_add(leafout, 16)))
         return
     let lr: HubSdfRange = __sdf_bvh_box_hit(slice_get(bvh, left), ox, oy, oz, dx, dy, dz, __sdf_f64(best, 0))
     let rr: HubSdfRange = __sdf_bvh_box_hit(slice_get(bvh, right), ox, oy, oz, dx, dy, dz, __sdf_f64(best, 0))
@@ -7962,28 +8049,8 @@ fn __sdf_dc_poly(m: Ptr, ns: HubSlice, root: I32, uniqv: Ptr, cnt: I32, ex: F64,
         __sdf_set(qb, k * 24 + 8, *(ptr_add(vp, 4) as *F32) as F64)
         __sdf_set(qb, k * 24 + 16, *(ptr_add(vp, 8) as *F32) as F64)
         k = k + 1
-    # 环法线：相邻边叉积求和
-    let nx: F64 = SDF_ZERO
-    let ny: F64 = SDF_ZERO
-    let nz: F64 = SDF_ZERO
-    k = 0
-    loop:
-        when k >= cnt:
-            break
-        let k2: I32 = (k + 1) % cnt
-        let e1x: F64 = __sdf_f64(qb, k2 * 24) - __sdf_f64(qb, k * 24)
-        let e1y: F64 = __sdf_f64(qb, k2 * 24 + 8) - __sdf_f64(qb, k * 24 + 8)
-        let e1z: F64 = __sdf_f64(qb, k2 * 24 + 16) - __sdf_f64(qb, k * 24 + 16)
-        let e2x: F64 = __sdf_f64(qb, ((k2 + 1) % cnt) * 24) - __sdf_f64(qb, k2 * 24)
-        let e2y: F64 = __sdf_f64(qb, ((k2 + 1) % cnt) * 24 + 8) - __sdf_f64(qb, k2 * 24 + 8)
-        let e2z: F64 = __sdf_f64(qb, ((k2 + 1) % cnt) * 24 + 16) - __sdf_f64(qb, k2 * 24 + 16)
-        nx = nx + (e1y * e2z - e1z * e2y)
-        ny = ny + (e1z * e2x - e1x * e2z)
-        nz = nz + (e1x * e2y - e1y * e2x)
-        k = k + 1
-    let gr: HubSdfVec3 = __sdf_normal_vec(ns, root, ex, ey, ez)
-    let dot: F64 = nx * gr.x + ny * gr.y + nz * gr.z
-    let flip: Bool = dot < SDF_ZERO
+    # 朝向由 __sdf_add_tri_oriented 逐三角形判定（沿几何法线两侧问 SDF 值），
+    # 这里不再用单点梯度：DC 的多边形可能跨层级 / 尖角，单点采样会指错一侧。
     # 扇形三角化
     let t: I32 = 1
     loop:
@@ -7993,14 +8060,15 @@ fn __sdf_dc_poly(m: Ptr, ns: HubSlice, root: I32, uniqv: Ptr, cnt: I32, ex: F64,
         let v1: I32 = ptr_read_i32(ptr_add(uniqv, t * 4))
         let v2: I32 = ptr_read_i32(ptr_add(uniqv, (t + 1) * 4))
         when v0 != v1 && v1 != v2 && v0 != v2:
-            when flip:
-                hub_mesh_add_tri(m, v0, v2, v1)
-            else:
-                hub_mesh_add_tri(m, v0, v1, v2)
+            __sdf_add_tri_oriented(m, ns, root, qb, 0, t * 24, (t + 1) * 24, v0, v1, v2)
         t = t + 1
 
 # 遍历叶子并处理 12 条边
-fn __sdf_dc_emit(ns: HubSlice, root: I32, nodes: HubSlice, ni: I32, x0: F64, y0: F64, z0: F64, size: F64, rx0: F64, ry0: F64, rz0: F64, rsize: F64, m: Ptr, tab: Ptr, cap: I32, qb: Ptr, vp: Ptr, vv: Ptr, uniqv: Ptr, key: Ptr) -> Void:
+# root = 八叉树根节点下标（__sdf_dc_locate 用）；sroot = SDF 根下标（梯度用）。
+# 两者不是同一个编号空间：此前把 root 同时当两者用，梯度取到八叉树节点号，
+# 越界回 SDF_FAR ⇒ 梯度恒零 ⇒ flip 判定失效，约一半多边形按环序随机翻面
+# （实测球体 DC 网格 50% 三角形法线与梯度反向、有符号体积≈0）。
+fn __sdf_dc_emit(ns: HubSlice, root: I32, sroot: I32, nodes: HubSlice, ni: I32, x0: F64, y0: F64, z0: F64, size: F64, rx0: F64, ry0: F64, rz0: F64, rsize: F64, m: Ptr, tab: Ptr, cap: I32, qb: Ptr, vp: Ptr, vv: Ptr, uniqv: Ptr, key: Ptr) -> Void:
     when ni < 0:
         return
     when __sdf_dc_nodeget(nodes, ni, 40) < 0:
@@ -8012,7 +8080,7 @@ fn __sdf_dc_emit(ns: HubSlice, root: I32, nodes: HubSlice, ni: I32, x0: F64, y0:
             let ox: I32 = q & 1
             let oy: I32 = (q >> 1) & 1
             let oz: I32 = (q >> 2) & 1
-            __sdf_dc_emit(ns, root, nodes, __sdf_dc_nodeget(nodes, ni, 8 + q * 4), x0 + hs * (ox as F64), y0 + hs * (oy as F64), z0 + hs * (oz as F64), hs, rx0, ry0, rz0, rsize, m, tab, cap, qb, vp, vv, uniqv, key)
+            __sdf_dc_emit(ns, root, sroot, nodes, __sdf_dc_nodeget(nodes, ni, 8 + q * 4), x0 + hs * (ox as F64), y0 + hs * (oy as F64), z0 + hs * (oz as F64), hs, rx0, ry0, rz0, rsize, m, tab, cap, qb, vp, vv, uniqv, key)
             q = q + 1
         return
     let myvert: I32 = __sdf_dc_nodeget(nodes, ni, 40)
@@ -8109,7 +8177,7 @@ fn __sdf_dc_emit(ns: HubSlice, root: I32, nodes: HubSlice, ni: I32, x0: F64, y0:
                         ptr_write_i32(ptr_add(key, kk * 4), kv)
                         kk = kk + 1
                     when __sdf_dc_dedup(tab, cap, key):
-                        __sdf_dc_poly(m, ns, root, uniqv, uc, mx, my, mz, qb, vp)
+                        __sdf_dc_poly(m, ns, sroot, uniqv, uc, mx, my, mz, qb, vp)
         e = e + 1
 
 # 自适应网格化：maxdepth 4..10；返回 HubMesh，失败 0
@@ -8171,7 +8239,7 @@ fn sdf_to_mesh_dc(w: Ptr, maxdepth: I32) -> Ptr:
     let vv: Ptr = ptr_calloc(4, 4)
     let uniqv: Ptr = ptr_calloc(4, 4)
     let key: Ptr = ptr_calloc(4, 4)
-    __sdf_dc_emit(ns, root, nodes, root, x0, y0, z0, side, x0, y0, z0, side, m, tab, cap, qb, vp, vv, uniqv, key)
+    __sdf_dc_emit(ns, root, root_sdf, nodes, root, x0, y0, z0, side, x0, y0, z0, side, m, tab, cap, qb, vp, vv, uniqv, key)
     slice_free(nodes)
     ptr_free(nodesp)
     ptr_free(corner)

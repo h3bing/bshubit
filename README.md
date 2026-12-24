@@ -71,7 +71,7 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出六个交付件：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp（同 make sdfmcp / make imagemcp / make audiomcp）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp（同 make sdfmcp / make imagemcp / make audiomcp / make videomcp）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
@@ -100,6 +100,16 @@ make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/aud
 ```
 
 操作表、工具目录与反馈闭环见 [`docs/audiomcp.md`](docs/audiomcp.md)。
+
+`bin/videomcp` 是视频侧 MCP：大模型写剧本（canvas / scenes / shots / captions / audio），
+服务端分帧渲染、裁切运镜、字幕烧录、多音轨混音与编码出片，并把读数回执给大模型；
+`render` 回单帧 PNG（视觉闭环），`export` 落 MP4 / MKV / APNG / GIF：
+
+```json
+{ "mcpServers": { "videomcp": { "command": "<repo>/bin/videomcp" } } }
+```
+
+剧本格式、工具目录与反馈闭环见 [`docs/videomcp.md`](docs/videomcp.md)。
 
 ### 3. 起一次智能体
 
@@ -174,7 +184,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 ```bash
 make test   # 卫生扫描 + 静态扫描 + 金标回归 + 健壮性（含全量金标，长跑）
-make gates  # 一键门禁 42 道（bash tests/all_gates.sh，道数以 GATES 数组现算；2026-12-14 最终树 41 道实测 41/41 PASS，66 分 59.1 秒；2026-12-20 D-37 起 42 道）
+make gates  # 一键门禁 49 道（bash tests/all_gates.sh，道数以 GATES 数组现算；历史读数：2026-12-14 41 道 66 分 59.1 秒、2026-12-20 D-37 起 42 道；2026-12-24 现算 49 道）
 make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 # Windows 原生驱动器（GitHub 的 windows job 同一条）：
 powershell -File tests\run.ps1 -TempRedirect

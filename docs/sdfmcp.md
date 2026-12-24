@@ -3,7 +3,7 @@
 > 仓库：<https://gitee.com/h3bing/bshubit>
 > 落点：`L6-app/agent/mcp/sdfmcp.bs`（stdio 入口）+ `sdfmcp_lib.bs`（协议与全部工具）
 > 内核：`L4-domain/media/hub_sdf.bs`（节点树、求值、投影/渲染、网格化、导出、历史）
-> 门禁：`tests/cases/sdfmcp.bs` → `tests/expected/sdfmcp.out`（`bash tests/run.sh =sdfmcp`，69 条判线）
+> 门禁：`tests/cases/sdfmcp.bs` → `tests/expected/sdfmcp.out`（`bash tests/run.sh =sdfmcp`，71 条判线）+ `tests/cases/sdfmcp_fuzz.bs`（畸形操作表 / 协议行）
 > 参考：sculta 的 `eval / inspect / tx / export` 四件套（本仓 `L6-app/agent/mcp/README.md` §四）
 
 一句话：**大模型负责建模决策，sdfmcp 只做几何内核**。模型写一张扁平的 JSON 操作表，
@@ -14,19 +14,35 @@
 ## 一、怎么跑
 
 ```bash
-# 直接起服务（stdio，一行一条 JSON-RPC）
-bin/bshost L6-app/agent/mcp/sdfmcp.bs --run
+# ① 构建交付件（独立产品；make mcp 一次建四个 MCP）
+make sdfmcp            # → bin/sdfmcp
 
-# 用请求文件喂一遍
-bin/bshost L6-app/agent/mcp/sdfmcp.bs --run < requests.jsonl
+# ② 直接起服务（stdio，一行一条 JSON-RPC）
+bin/sdfmcp
 
-# 任意 MCP 客户端里挂（命令 + 参数）
-# { "mcpServers": { "sdfmcp": { "command": "bin/bshost",
-#     "args": ["L6-app/agent/mcp/sdfmcp.bs", "--run"] } } }
+# ③ 用请求文件喂一遍
+bin/sdfmcp < requests.jsonl
+
+# ④ 任意 MCP 客户端里挂（命令 + 参数）
+# { "mcpServers": { "sdfmcp": { "command": "<repo>/bin/sdfmcp" } } }
+
+# ⑤ 装到 PATH（PREFIX/DESTDIR 可覆盖）
+make install           # → $(PREFIX)/bin/sdfmcp（连同另外三个 MCP）
 ```
 
+开发期也可以不建二进制，直接用解释器跑同一份源码：
+
+```bash
+bin/bshost L6-app/agent/mcp/sdfmcp.bs --run
+```
+
+`bin/sdfmcp` 用 `--no-arena` 构建：它是**长驻进程**，arena 模式下 `hub_free` 是
+no-op，逐行请求的缓冲会永久堆积（实测 3000 条 `tools/list` 从 4.9 MB 涨到 2.48 GB；
+`--no-arena` 下同负载 3.9 MB）。环境变量：`SDFMCP_LOG=1` 把每条请求的方法/工具/耗时
+打到 stderr；`SDFMCP_AUTOSAVE=<path>` 在每次提交后把世界与 id 表写盘。
+
 协议：MCP `2024-11-05`，提供 tools / resources / prompts，一行一条 JSON-RPC，
-`id` 支持整数与字符串，通知不回包。`initialize` 的 `instructions` 里带了最短用法。
+`id` 支持整数与字符串，通知（没有 `id` 键）不回包。`initialize` 的 `instructions` 里带了最短用法。
 
 ---
 
@@ -66,7 +82,7 @@ bin/bshost L6-app/agent/mcp/sdfmcp.bs --run < requests.jsonl
 | `inspect` | 只读反馈 | `what=summary\|tree\|bounds\|models\|materials\|node\|distance\|closest\|ray\|validate\|history\|stats` |
 | `tx` | 时间旅行与持久化 | `action=status\|checkpoint\|undo\|redo\|rollback\|clear\|reset\|compact\|save\|load`、`path` |
 | `export` | 网格化 + 写文件 + 质量读数 | `path`、`format`、`res`、`mesh=weld\|tet\|dual\|dc`、`depth`、`normals`、`color`、`uv`、`check`、`mass` |
-| `render` | 一帧 PNG / 多视图 / 环绕动图（MCP image content + 文件） | `w`、`h`（32..2048）、`mode=shaded\|silhouette\|depth\|section\|views\|orbit`、`quality=preview\|standard\|high\|ultra`、`env=studio\|outdoor\|night\|white`、`camera={eye,target,fov}`、`clip={n,d}`、`zoom`、`bvh`、`path`；`views` 另有 `views=[...]`、`views_mode`、`invert`、`extent`；`orbit` 另有 `frames`、`fps`、`start_deg`、`sweep`、`direction`、`pingpong`、`easing`、`elevation(_end)`、`zoom(_end)` |
+| `render` | 一帧 PNG / 多视图 / 环绕动图（MCP image content + 文件） | `w`、`h`（32..2048）、`mode=shaded\|silhouette\|depth\|section\|views\|orbit`、`quality=preview\|standard\|high\|ultra`、`env=studio\|outdoor\|night\|white`、`camera={eye,target,fov}`、`clip={n,d}`、`zoom`、`bvh`、`fast`（跳过软阴影/AO，预览用）、`path`；`views` 另有 `views=[...]`、`views_mode`、`invert`、`extent`；`orbit` 另有 `frames`、`fps`、`start_deg`、`sweep`、`direction`、`pingpong`、`easing`、`elevation(_end)`、`zoom(_end)` |
 | `dxf` | 投影线条 → DXF（CAD） | `path`、`mode=silhouette\|section`、`views`、`res`、`steps`、`extent`、`margin`、`plane={n,d}` |
 
 `inspect` 的细节：
@@ -206,7 +222,7 @@ ring2{outer, inner}          tri_prism{r, h}
 ## 七、边界与上限
 
 - 一行请求上限 1 MiB；一批最多 **512** 个操作；会话符号表 **8192** 个 id。
-- `res ∈ [4,256]`；`dc` 用 `depth ∈ [4,10]`，且默认不算质量属性（层级过渡处朝向可能不一致）。
+- `res ∈ [4,256]`；`dc` 用 `depth ∈ [4,10]`。网格逐面按 SDF 值定向（`union`/`subtract` 的尖角、DC 的层级过渡处都按「沿法线两侧的 SDF 大小」判定），因此所有模式默认都算质量属性；`mass=false` 可显式关掉。
 - `render` 尺寸 32..2048（HD 很慢），`steps` 8..512，`samples` 1..4；`orbit` 2..240 帧、1..60 fps。
 - `save/load` 是整个 SDF 世界的 blob（含撤销/重做历史），`load` 之后旧 id 全部作废。
 - 一个进程 = 一个场景（要并行就起多个进程）；世界、符号表和 arena 常驻，大网格/大图会在回执里占一行的大 JSON。
@@ -226,8 +242,8 @@ ring2{outer, inner}          tri_prism{r, h}
 ## 八、怎么测
 
 ```bash
-bash tests/run.sh =sdfmcp       # 69 条判线：协议、回退、stale、dry-run、save/load、全操作表、导出、渲染
-bash tests/run.sh =sdfmcp_fuzz  # 3 个种子 × 60 个畸形操作表 + 13 条畸形协议行：总有响应、不崩溃
+bash tests/run.sh =sdfmcp       # 71 条判线：协议、回退、stale、dry-run、save/load、坏 .ids、全操作表、导出、渲染
+bash tests/run.sh =sdfmcp_fuzz  # 3 个种子 × 60 个畸形操作表 + 13 条畸形协议行：请求必有响应、通知不回包、不崩溃
 bash tests/scan.sh             # 全库静态扫描（新文件也在其中）
 bin/bshost L6-app/agent/mcp/sdfmcp.bs --check
 ```
@@ -258,10 +274,12 @@ bin/sdfmcp --help
 **边界**：渲染与网格化是同步内核调用，单线程下收不到取消通知，`notifications/cancelled`
 中断不了已经在跑的长任务；只能在两次调用之间取消。要真正可取消，需要线程或非阻塞传输层。
 
-常驻部署建议用**真堆**构建（每个请求的分配会真正归还，而不是留在 arena 里）：
+**`make mcp` / `make sdfmcp` 已用 `--no-arena`（真堆）构建交付件**：长驻进程必须让
+每个请求的分配真正归还，而不是留在 arena 里。实测 3000 条 `tools/list`：arena 构建
+2.48 GB，`--no-arena` 构建 3.9 MB。开发期手动重造同一条命令：
 
 ```bash
 bin/bshost L6-app/agent/mcp/sdfmcp.bs --no-arena -o bin/sdfmcp
 ```
 
-实测 `--no-arena` 下 69 条判线与 180 个坏输入同样通过。
+实测 `--no-arena` 下 71 条判线与 180 个坏输入同样通过。

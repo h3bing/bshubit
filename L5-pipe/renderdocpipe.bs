@@ -227,6 +227,7 @@ fn rdp_cfg_load(cfg: Ptr, src: Ptr, n: I32):
     let r: U64 = ir_model_root(m)
     when ir_kind(a, r) != IR_KIND_MAP:
         ir_model_free(m)
+        ptr_free(m)
         return
     ptr_write_i32(ptr_add(cfg, RDP_CFG_W), rdp_cfg_get(a, r, "canvas" as Ptr, "width" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_W))))
     ptr_write_i32(ptr_add(cfg, RDP_CFG_MAXH), rdp_cfg_get(a, r, "canvas" as Ptr, "max_height" as Ptr, ptr_read_i32(ptr_add(cfg, RDP_CFG_MAXH))))
@@ -278,6 +279,7 @@ fn rdp_cfg_load(cfg: Ptr, src: Ptr, n: I32):
                     ptr_write_u8(ptr_add(RDP_FONT_STORE, ln), 0 as U8)
                     ptr_write_ptr(ptr_add(cfg, RDP_CFG_FONTP), RDP_FONT_STORE)
     ir_model_free(m)
+    ptr_free(m)
     return
 
 # ----------------------------------------------------------------
@@ -431,6 +433,48 @@ fn rdp_lines_new() -> Ptr:
     *(p as *HubSlice) = slice_create(RDP_LINE_SIZE as U8, 64)
     return p
 
+# 排版期产生的文本缓冲（富块摊平串、link/meta/footnote/caption 等展示串）在
+# 光栅化时仍被行表按指针引用：行条目只存 Ptr，不持有内容。此前在排版循环里
+# 就 hub_free(text)/hub_free(disp)，光栅化再读就是 use-after-free —— arena 下
+# 分配器不真还内存所以侥幸，`--no-arena` 下内存被后续排版复用后文字会缺色/缺字
+# （实测 render_doc_pipe 的 run 颜色判据间歇红）。改为登记到 RDP_OWNED，
+# 与行表同生命周期，rdp_lines_free 时统一还。
+let RDP_OWNED: Ptr = 0 as Ptr
+
+fn rdp_owned_push(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    when RDP_OWNED == 0 as Ptr:
+        RDP_OWNED = ptr_calloc(1, HUB_SLICE_SIZE as U64)
+        when RDP_OWNED == 0 as Ptr:
+            return
+        *(RDP_OWNED as *HubSlice) = slice_create(8 as U8, 8)
+    let cell: Ptr = ptr_calloc(1, 8 as U64)
+    when cell == 0 as Ptr:
+        return
+    ptr_write_ptr(cell, p)
+    let s: HubSlice = *(RDP_OWNED as *HubSlice)
+    slice_push(s, cell)
+    *(RDP_OWNED as *HubSlice) = s
+    ptr_free(cell)
+    return
+
+fn rdp_owned_free():
+    when RDP_OWNED == 0 as Ptr:
+        return
+    let s: HubSlice = *(RDP_OWNED as *HubSlice)
+    let n: I32 = slice_len(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        hub_free(ptr_read_ptr(slice_get(s, i)))
+        i = i + 1
+    slice_free(s)
+    ptr_free(RDP_OWNED)
+    RDP_OWNED = 0 as Ptr
+    return
+
 # 释放行表：图像条目持有堆上的 HubImage，必须一并释放——否则每渲染一次泄漏一张图
 # （measure 与 export 各排一遍版，等于两次），大图会把进程内存吃光。
 fn rdp_lines_free(p: Ptr):
@@ -451,6 +495,7 @@ fn rdp_lines_free(p: Ptr):
         i = i + 1
     slice_free(s)
     ptr_free(p)
+    rdp_owned_free()
     return
 
 fn rdp_lines_count(p: Ptr) -> I32:
@@ -974,7 +1019,7 @@ fn rdp_layout_image(pool: Ptr, cfg: Ptr, linesp: Ptr, text: Ptr, y0: I32) -> I32
         when note != 0 as Ptr:
             let used: I32 = rdp_flow_text(pool, cfg, linesp, RDP_F_BODY, margin, y, content, fg, note, 0, hub_strlen(note))
             y = y + used
-            hub_free(note)
+            rdp_owned_push(note)
         y = y + ps
     when isrc != 0 as Ptr:
         hub_free(isrc)
@@ -1584,7 +1629,7 @@ fn rdp_gen_scalar(pool: Ptr, cfg: Ptr, linesp: Ptr, a: Ptr, h: U64, depth: I32, 
         hub_free(t)
         t = hub_text_cat_float("" as Ptr, ir_float_of(a, h))
     let used: I32 = rdp_gen_line(pool, cfg, linesp, depth, y0, t)
-    hub_free(t)
+    rdp_owned_push(t)
     return used
 
 # 标量 → 堆文本（调用方释放）：给「键: 值」同行和内联序列项拼行用
@@ -1612,7 +1657,7 @@ fn rdp_gen_node(pool: Ptr, cfg: Ptr, linesp: Ptr, a: Ptr, h: U64, depth: I32, y0
         when dn_is_table(a, h) == true:
             let tt: Ptr = dn_table_text(a, h)
             let used_t: I32 = rdp_layout_table(pool, cfg, linesp, tt, y0)
-            hub_free(tt)
+            rdp_owned_push(tt)
             return used_t - y0
         let y: I32 = y0
         let n: I32 = ir_child_count(a, h) as I32
@@ -1631,7 +1676,7 @@ fn rdp_gen_node(pool: Ptr, cfg: Ptr, linesp: Ptr, a: Ptr, h: U64, depth: I32, y0
                 when vk == IR_KIND_MAP || vk == IR_KIND_SEQ || vk == IR_KIND_DOC:
                     let head: Ptr = hub_text_cat2(key, ":" as Ptr)
                     y = y + rdp_gen_line(pool, cfg, linesp, depth, y, head)
-                    hub_free(head)
+                    rdp_owned_push(head)
                     y = y + rdp_gen_node(pool, cfg, linesp, a, vh, depth + 1, y)
                 else:
                     let vt: Ptr = rdp_gen_scalar_copy(a, vh)
@@ -1640,7 +1685,7 @@ fn rdp_gen_node(pool: Ptr, cfg: Ptr, linesp: Ptr, a: Ptr, h: U64, depth: I32, y0
                     hub_free(l1)
                     hub_free(vt)
                     y = y + rdp_gen_line_c(pool, cfg, linesp, depth, y, l2, rdp_type_color(a, vh))
-                    hub_free(l2)
+                    rdp_owned_push(l2)
             i = i + 1
         return y - y0
     when k == IR_KIND_PAIR:
@@ -1652,7 +1697,7 @@ fn rdp_gen_node(pool: Ptr, cfg: Ptr, linesp: Ptr, a: Ptr, h: U64, depth: I32, y0
             let st: Ptr = rdp_gen_seq_table_text(a, h)
             when st != 0 as Ptr:
                 let used_s: I32 = rdp_layout_table(pool, cfg, linesp, st, y0)
-                hub_free(st)
+                rdp_owned_push(st)
                 return used_s - y0
         let ys: I32 = y0
         let n2: I32 = ir_child_count(a, h) as I32
@@ -1669,7 +1714,7 @@ fn rdp_gen_node(pool: Ptr, cfg: Ptr, linesp: Ptr, a: Ptr, h: U64, depth: I32, y0
                 let sl: Ptr = hub_text_cat2("- " as Ptr, st2)
                 hub_free(st2)
                 ys = ys + rdp_gen_line(pool, cfg, linesp, depth + 1, ys, sl)
-                hub_free(sl)
+                rdp_owned_push(sl)
             j = j + 1
         return ys - y0
     return rdp_gen_scalar(pool, cfg, linesp, a, h, depth, y0)
@@ -1943,8 +1988,9 @@ fn rdp_layout(model: Ptr, cfg: Ptr, pool: Ptr, linesp: Ptr) -> I32:
             y = rdp_layout_figure(cfg, linesp, a, h, y)
         else:
             y = rdp_layout_para(pool, cfg, linesp, shown, y)
+        # disp 与富块 text 都被行条目按指针引用，必须活到光栅化之后
         when disp != 0 as Ptr:
-            hub_free(disp)
+            rdp_owned_push(disp)
         when emb != 0 as Ptr:
             hub_free(emb)
         when RDP_SEGS != 0 as Ptr:
@@ -1953,7 +1999,7 @@ fn rdp_layout(model: Ptr, cfg: Ptr, pool: Ptr, linesp: Ptr) -> I32:
             ptr_free(RDP_SEGS)
             RDP_SEGS = 0 as Ptr
         when owned == 1:
-            hub_free(text)
+            rdp_owned_push(text)
         i = i + 1
     return y + margin
 
@@ -2106,6 +2152,7 @@ fn renderdoc_pipe_convert(fmt: Ptr, data: Ptr, n: I32, cfg: Ptr, cfg_n: I32, out
         return RDP_ERR_ARG
     let rc: I32 = renderdoc_pipe_export(m, cfg, cfg_n, outp)
     ir_model_free(m)
+    ptr_free(m)
     return rc
 
 # 带字号的单行测量（供调用方做自适应宽度预估）

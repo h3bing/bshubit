@@ -112,6 +112,22 @@ for b in $want; do
 done
 echo "   ✔ $n 件产物齐备（清单取自 Makefile bootstrap）: $(echo "$want" | tr '\n' ' ')"
 
+# gui_selfplay_gate 的被测件不在 bootstrap 里（它在 demo 段）：不建它，--gates 档
+# 会在「交付件缺席」上假红。干净构建后补建一次（约 1 秒）。
+step "补建 gui_demo_tabs（gui_selfplay_gate 的被测件）" make -s bin/gui_demo_tabs
+
+# 四个 MCP 服务端也是发布件（`make install`/`make dist` 都带它们），而 bootstrap
+# 只建六个 CLI。干净构建后不建一次，`make mcp` 的编译回归要等人工打包才发现。
+step "构建 MCP 交付件（make mcp）" make -s mcp
+for b in bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp; do
+  if [ ! -x "$b" ]; then
+    echo "!! 构建后 $b 不存在或不可执行" >&2
+    echo "RESULT: FAIL"
+    exit 1
+  fi
+done
+echo "   ✔ 4 件 MCP 交付件齐备: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp"
+
 # ---- 1.5 工具数断言单一来源（bug.md §348）------------------------
 # 「注册表加了工具、用例里的字面量没跟着改」是 §346 真实发生过的一类漂移
 # （ckb_tools 期望 8、实得 11，直到全量回归才红）。这道门 0.3 秒，直接问

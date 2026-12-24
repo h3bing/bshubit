@@ -11,7 +11,7 @@
 #   make            # 引导编译器 bin/bscc + 自举产物（bin/bshost / bin/bslsp 等）
 #   make deps       # 依赖预检（libtcc 头/库/符号/tcc sysinclude，见 tests/deps_preflight.sh）
 #   make test       # 静态扫描 + 金标回归 + 引导器健壮性（2026-12-14 实测：scan 约 4 分 + run 21 分 20 秒）
-#   make gates      # 全部门禁（42 道，道数以 all_gates.sh 的 GATES 数组现算；2026-12-14 最终树 41 道实测 41/41 PASS，66 分 59.1 秒；2026-12-20 D-37 起 42 道）
+#   make gates      # 全部门禁（49 道，道数以 all_gates.sh 的 GATES 数组现算；历史读数：2026-12-14 41 道 66 分 59.1 秒、2026-12-20 D-37 起 42 道）
 #   make ci         # CI 入口（默认快档 ≈1 分钟；CI_MODE=--full/--gates 切全量，见 tests/ci.sh）
 #   make hooks      # 启用 .githooks/pre-push（推送前自动跑 scan + 健壮性）
 #   make demo       # 示例件渲染（gui_demo_tabs → out/gui_demo/）
@@ -214,10 +214,23 @@ $(1): $(2) $(BSCC) $(BS_LIB_SRCS)
 	$(BSCC) "$(2)" -o "$(1).exe"
 	@copy /Y $(subst /,\,$(1).exe) $(subst /,\,$(1)) >NUL
 endef
+# MCP 服务端是**长驻进程**：arena 模式下 hub_free 是 no-op，每行请求的行缓冲
+# （hub_file_read_line 初容量）与响应缓冲都进 bump arena、永不归还。实测
+# 3000 条 tools/list 让 bin/sdfmcp 涨到 2.48 GB；同一份源码 --no-arena 只 4.9 MB。
+# 所以 MCP 交付件单独用 --no-arena 构建（短命的 CLI 交付件仍用 arena）。
+define BS_MCP_RULE
+$(1): $(2) $(BSCC) $(BS_LIB_SRCS)
+	$(BSCC) "$(2)" -o "$(1).exe" --no-arena
+	@copy /Y $(subst /,\,$(1).exe) $(subst /,\,$(1)) >NUL
+endef
 else
 define BS_PROG_RULE
 $(1): $(2) $(BSCC) $(BS_LIB_SRCS)
 	$(BSCC) "$(2)" -o "$(1)"
+endef
+define BS_MCP_RULE
+$(1): $(2) $(BSCC) $(BS_LIB_SRCS)
+	$(BSCC) "$(2)" -o "$(1)" --no-arena
 endef
 endif
 
@@ -237,20 +250,20 @@ $(eval $(call BS_PROG_RULE,bin/bsclient,L6-app/gui/bsclient.bs))
 #   make mcp / make sdfmcp  → bin/sdfmcp
 #   bin/sdfmcp              → stdio，一行一条 JSON-RPC（initialize / tools/list / tools/call）
 # 协议与工具在 L6-app/agent/mcp/sdfmcp_lib.bs；交互设计见 docs/sdfmcp.md。
-$(eval $(call BS_PROG_RULE,bin/sdfmcp,L6-app/agent/mcp/sdfmcp.bs))
+$(eval $(call BS_MCP_RULE,bin/sdfmcp,L6-app/agent/mcp/sdfmcp.bs))
 # MCP 交付件（图像侧）：分层 SVG 图像文档暴露给任意 MCP 客户端。
 #   make imagemcp（或 make mcp，两件 MCP 一起）→ bin/imagemcp
 # 协议与工具在 L6-app/agent/mcp/imagemcp_lib.bs；交互设计见 docs/imagemcp.md。
-$(eval $(call BS_PROG_RULE,bin/imagemcp,L6-app/agent/mcp/imagemcp.bs))
+$(eval $(call BS_MCP_RULE,bin/imagemcp,L6-app/agent/mcp/imagemcp.bs))
 # MCP 交付件（音频侧）：按时间轴拼接/混音/变声/音效，回频谱图与读数。
 #   make audiomcp（或 make mcp）→ bin/audiomcp
 # 协议与工具在 L6-app/agent/mcp/audiomcp_lib.bs；交互设计见 docs/audiomcp.md。
-$(eval $(call BS_PROG_RULE,bin/audiomcp,L6-app/agent/mcp/audiomcp.bs))
+$(eval $(call BS_MCP_RULE,bin/audiomcp,L6-app/agent/mcp/audiomcp.bs))
 # MCP 交付件（视频侧）：大模型写剧本（canvas/scenes/shots/captions/audio），服务端分帧渲染、
 #   裁切运镜、字幕烧录、多音轨混音、编码出片，并把读数回执给大模型。
 #   make videomcp（或 make mcp）→ bin/videomcp
 #   协议与工具在 L6-app/agent/mcp/videomcp_lib.bs；剧本格式见 docs/videomcp.md。
-$(eval $(call BS_PROG_RULE,bin/videomcp,L6-app/agent/mcp/videomcp.bs))
+$(eval $(call BS_MCP_RULE,bin/videomcp,L6-app/agent/mcp/videomcp.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
 bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient
@@ -335,7 +348,10 @@ test-win: bin/bshost
 	powershell -NoProfile -ExecutionPolicy Bypass -File tests\run.ps1 -TempRedirect
 
 # `make gates`：跑一键门禁（tests/all_gates.sh；道数以 GATES 数组现算为准，不在这里写死）。
-gates: bin/bshost bin/bslsp
+# bin/gui_demo_tabs 是 gui_selfplay_gate 的被测交付件（`make bootstrap` 不含它，
+# 它在 demo 段）—— 不把它挂进来，干净树上 `make gates` 会红在「交付件缺席」，
+# 而不是门想判的那件事。
+gates: bin/bshost bin/bslsp bin/gui_demo_tabs
 	@$(BSH) tests/all_gates.sh
 
 # CI 入口。与 test/gates 的区别：它**红就停**（后面的门禁在编译器已坏时读数无意义），
@@ -355,7 +371,9 @@ hooks:
 
 # `make dist`：把产物打成可分发压缩包。
 # 只打 bin/ —— Windows 的 libtcc.dll 已在 make 阶段复制进去（见 NEED_DLL）。
-dist: bootstrap bin/sdfmcp
+# dist 要打的是**全部**交付件：四个 MCP 服务端也是独立产品，不能只带 sdfmcp
+# 而让 tarball 里的其余三件是上一次构建的残留（或根本没建）。
+dist: bootstrap bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp
 	@mkdir -p dist
 	tar -czf dist/bshubit-$(VER)-$(PLATFORM).tar.gz bin/
 	@echo "[dist] dist/bshubit-$(VER)-$(PLATFORM).tar.gz"
