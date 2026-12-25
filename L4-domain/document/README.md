@@ -128,7 +128,7 @@ DOC_RUN_BOLD=1 ITALIC=2 UNDERLINE=4 STRIKE=8 CODE=16 SUB=32 SUP=64
 - **XLSX**：根是第一张表的 `MAP{columns, rows}`（兼容旧形状），其余工作表挂 `sheets`，图形挂 `drawings`；图形**写侧已还原**（2026-12-18：`xdr:sp` + `custGeom` 回写 drawing 部件，sheet 关系与内容类型一并生成；`doc_formats_xlsx_multi` 钉住 1 → 1）。
 - **PDF**：加密支持 RC4 / AES-128 / AES-256（R5/R6），用户/属主口令经 `pdf_set_password` 传入；XMP 元数据只在 `/Info` 缺键时补充；Type3 字体按 `/FontMatrix` 归一化。未做：表单 BBox 裁剪（渲染语义）、垂直书写模式。
 - **3D**：`DOC_BLOCK_EMBED` 只承载资产字节；网格几何（`HUB_MESH`）尚无实现，等真实消费方。
-- **DXF**（2026-12-18）：ASCII 组码流按节/记录进 IR，重复组码保序；二进制 DXF、DWG、实体几何语义（图层/块引用/句柄解析、矢量渲染）与字符集转码暂不支持，编码为规范形（LF 行尾、恒以 0/EOF 收尾），逐条见 `L4-domain/codec/document/dxf.bs` 头注「暂不支持」。
+- **DXF**（2026-12-26）：ASCII 组码流与 **AutoCAD Binary DXF**（22 字节哨兵 + 类型化组码值流，含 255 扩展组码与二进制块）解出同一套 `section/item/pair` IR，重复组码保序；`dxf_to_svg` 做**实体语义渲染**（XY 投影、两遍法映射 800×600）：LINE/CIRCLE/ARC/ELLIPSE/LWPOLYLINE·bulge/POLYLINE+VERTEX（含 16 三维网格与 64 多面网格）/POINT/SOLID/TRACE/3DFACE/TEXT/ATTRIB/MTEXT/SPLINE/INSERT/MINSERT 块展开/HATCH（实体填充 evenodd 多环孔洞，含线/弧/椭圆弧/样条边边界）/DIMENSION（匿名块展开 + 无块退化）/LEADER（折线+箭头）/XLINE/RAY（视口裁剪）/MESH（面表边线）。样式读 TABLES 的 LAYER（ACI/420 真彩色/6 线型/370 线宽）与 LTYPE（自定义 49 虚线），实体级 62/420/6/370 覆盖，块内 0 层与 BYBLOCK/BYLAYER 继承外层样式，文本支持对齐/旋转/多行与 CP1252→UTF-8。边界：DWG 不识别；忽略 210 挤出与 Z（XY 投影）；HATCH 图案填充仅边界轮廓不生成图案线；样条（SPLINE/引线/HATCH 样条边）按拟合/控制点折线近似；3DSOLID/IMAGE 等不绘制；非等比块引用的圆弧退化为采样折线；非 CP1252 代码页不转码；编码恒为规范 ASCII（LF、补 0/EOF）；表上限与嵌套深度见 `dxf.bs` 头注「暂不支持」。
 - **行内样式**：DOCX / PPTX / ODT / ODP / PDF 可解码；DOCX / PPTX / ODT / ODP 可写回；Markdown / HTML / LaTeX / reST 的解码与编码 2026-12-18 也已进 run（一层、不嵌套）；其余格式聚合为纯文本。
 
 ## IR 待办：A4 / A8 的设计口径（2026-12-13）

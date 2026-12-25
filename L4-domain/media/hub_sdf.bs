@@ -105,6 +105,9 @@ const SDF_MATRIX = 37
 const SDF_MATERIAL = 38
 const SDF_CLIP = 39
 const SDF_MAX_DEPTH = 256
+# 求值 scratch：深度 0..256 各占一个 16B 槽，最后一槽给 __sdf_trace 作临时读数，
+# 让追踪热路径全程零堆分配。
+const SDF_SCRATCH_SLOTS = SDF_MAX_DEPTH + 3
 
 const SDF_FAR: F64 = 1000000000.0 as F64
 const SDF_EPS: F64 = 0.0005 as F64
@@ -915,6 +918,10 @@ fn __sdf_eval_d(sc: HubSlice, idx: I32, x: F64, y: F64, z: F64, depth: I32) -> F
         return __sdf_max(qy - __sdf_f64(p, SDF_P1), e)
     when kind == SDF_UNION:
         let da: F64 = __sdf_eval_d(sc, ptr_read_i32(ptr_add(p, SDF_A)), x, y, z, depth + 1)
+        # A 已落到内部（da<=0）⇒ min(da,db)<=0，零集与命中状态已定，
+        # 直接短路 B，避免对深并/差树（阵列、齿轮）重复求值整棵子树。
+        when da <= SDF_ZERO:
+            return da
         let db: F64 = __sdf_eval_d(sc, ptr_read_i32(ptr_add(p, SDF_B)), x, y, z, depth + 1)
         return __sdf_min(da, db)
     when kind == SDF_SMOOTH_UNION:
@@ -2591,7 +2598,7 @@ fn sdf_world_pick(w: Ptr, ox: F64, oy: F64, oz: F64, dx: F64, dy: F64, dz: F64, 
     when w == 0 as Ptr || out == 0 as Ptr:
         return 0
     let ns: HubSlice = sdf_world_nodes(w)
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    let scratch: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
     let tmp: Ptr = ptr_calloc(3, 8)
     let bt: F64 = tmax
     let bm: I32 = 0 - 1
@@ -3077,6 +3084,11 @@ fn __sdf_eval_node(sc: HubSlice, idx: I32, x: F64, y: F64, z: F64, depth: I32, s
         let slot: Ptr = ptr_add(scratch, depth * 16)
         let da: F64 = __sdf_eval_node(sc, ptr_read_i32(ptr_add(p, SDF_A)), x, y, z, depth + 1, scratch, slot)
         let na: I32 = ptr_read_i32(ptr_add(slot, 8))
+        # 与 __sdf_eval_d 同理：A 已进入内部即命中，短路 B 并保留 A 的节点身份。
+        when kind == SDF_UNION && da <= SDF_ZERO:
+            __sdf_set(out, 0, da)
+            ptr_write_i32(ptr_add(out, 8), na)
+            return da
         let db: F64 = __sdf_eval_node(sc, ptr_read_i32(ptr_add(p, SDF_B)), x, y, z, depth + 1, scratch, slot)
         let nb: I32 = ptr_read_i32(ptr_add(slot, 8))
         let d: F64 = SDF_FAR
@@ -3167,7 +3179,8 @@ fn __sdf_trace(sc: HubSlice, idx: I32, ox: F64, oy: F64, oz: F64, dx: F64, dy: F
     let t: F64 = SDF_ZERO
     let i: I32 = 0
     let hit: I32 = 0
-    let tmp: Ptr = ptr_calloc(3, 8)
+    # 复用 scratch 的尾槽：追踪热路径（每像素/每块）不再做 malloc/free。
+    let tmp: Ptr = ptr_add(scratch, (SDF_MAX_DEPTH + 1) * 16)
     loop:
         when i >= steps:
             break
@@ -3182,11 +3195,45 @@ fn __sdf_trace(sc: HubSlice, idx: I32, ox: F64, oy: F64, oz: F64, dx: F64, dy: F
     __sdf_set(out, 0, t)
     ptr_write_i32(ptr_add(out, 8), i)
     ptr_write_i32(ptr_add(out, 16), ptr_read_i32(ptr_add(tmp, 8)))
-    ptr_free(tmp)
+    return hit
+
+# 节点 BVH 的 subtract 叶追踪：max(A, -B)，零集 ⊆ A 的零集（故叶盒用 A 的保守界）。
+# 供 __sdf_bvh_walk_nodes 使用；tail scratch 槽 257/258 分别承接 A/B 读数。
+fn __sdf_trace_sub(sc: HubSlice, idx: I32, sub: I32, ox: F64, oy: F64, oz: F64, dx: F64, dy: F64, dz: F64, tmax: F64, steps: I32, scratch: Ptr, out: Ptr) -> I32:
+    let dl: F64 = __sdf_len3(dx, dy, dz)
+    when dl == SDF_ZERO:
+        return 0
+    let ux: F64 = dx / dl
+    let uy: F64 = dy / dl
+    let uz: F64 = dz / dl
+    let sa: Ptr = ptr_add(scratch, (SDF_MAX_DEPTH + 1) * 16)
+    let sb: Ptr = ptr_add(scratch, (SDF_MAX_DEPTH + 2) * 16)
+    let t: F64 = SDF_ZERO
+    let i: I32 = 0
+    let hit: I32 = 0
+    loop:
+        when i >= steps:
+            break
+        let px: F64 = ox + ux * t
+        let py: F64 = oy + uy * t
+        let pz: F64 = oz + uz * t
+        let da: F64 = __sdf_eval_node(sc, idx, px, py, pz, 0, scratch, sa)
+        let db: F64 = __sdf_eval_node(sc, sub, px, py, pz, 0, scratch, sb)
+        let d: F64 = __sdf_max(da, SDF_ZERO - db)
+        when d < SDF_EPS:
+            hit = 1
+            break
+        t = t + d
+        when t > tmax:
+            break
+        i = i + 1
+    __sdf_set(out, 0, t)
+    ptr_write_i32(ptr_add(out, 8), i)
+    ptr_write_i32(ptr_add(out, 16), ptr_read_i32(ptr_add(sa, 8)))
     return hit
 
 fn sdf_trace(sc: HubSlice, idx: I32, ox: F64, oy: F64, oz: F64, dx: F64, dy: F64, dz: F64, tmax: F64, steps: I32, out: Ptr) -> I32:
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    let scratch: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
     let rc: I32 = __sdf_trace(sc, idx, ox, oy, oz, dx, dy, dz, tmax, steps, scratch, out)
     ptr_free(scratch)
     return rc
@@ -3389,7 +3436,7 @@ fn sdf_render(w: Ptr, cam: Ptr, img: HubImage, steps: I32, samples: I32) -> I32:
         s = 1
     when s > 4:
         s = 4
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    let scratch: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
     let ro: Ptr = ptr_calloc(3, 8)       # trace out: t/steps/node
     let rd: Ptr = ptr_calloc(3, 8)       # ray dir
     let basis: Ptr = ptr_calloc(9, 8)    # 相机基向量（逐像素复用）
@@ -4140,7 +4187,7 @@ fn sdf_project(w: Ptr, dx: F64, dy: F64, dz: F64, ux: F64, uy: F64, uz: F64, wid
     let by0: F64 = cy - fy * back
     let bz0: F64 = cz - fz * back
     let asp: F64 = (width as F64) / (height as F64)
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    let scratch: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
     let ro: Ptr = ptr_calloc(3, 8)
     let sh: Ptr = ptr_calloc(3, 8)
     let nrm2: Ptr = ptr_calloc(3, 8)
@@ -4518,37 +4565,69 @@ fn __sdf_cell_hash(key: I32) -> I32:
     let h: I64 = (key as I64) * 2654435761 as I64
     return (h & 2147483647 as I64) as I32
 
-fn __sdf_cell_put(tab: Ptr, cap: I32, key: I32, vert: I32) -> Void:
-    let slot: I32 = __sdf_cell_hash(key) & (cap - 1)
-    let guard: I32 = 0
+# cell→顶点开放寻址表（表头 @0 tab, @8 cap, @12 used）。装填到 70% 自动翻倍，
+# 避免薄壁/多孔等表面单元数是 res² 数倍的网格把旧固定容量表写满后静默丢 cell
+# （丢 cell 会让相邻 cell 的对偶四边形取不到顶点，网格开裂成大量碎壳）。
+fn __sdf_cell_tab_init(tp: Ptr, cap0: I32) -> Void:
+    *(tp as *Ptr) = ptr_calloc(cap0 as U64, 8)
+    ptr_write_i32(ptr_add(tp, 8), cap0)
+    ptr_write_i32(ptr_add(tp, 12), 0)
+
+fn __sdf_cell_tab_grow(tp: Ptr) -> Void:
+    let oldt: Ptr = *(tp as *Ptr)
+    let cap: I32 = ptr_read_i32(ptr_add(tp, 8))
+    let ncap: I32 = cap * 2
+    let nt: Ptr = ptr_calloc(ncap as U64, 8)
+    let s: I32 = 0
     loop:
-        when guard >= cap:
-            return
+        when s >= cap:
+            break
+        let k: I32 = ptr_read_i32(ptr_add(oldt, s * 8))
+        when k != 0:
+            let v: I32 = ptr_read_i32(ptr_add(oldt, s * 8 + 4))
+            let slot: I32 = __sdf_cell_hash(k) & (ncap - 1)
+            loop:
+                when ptr_read_i32(ptr_add(nt, slot * 8)) == 0:
+                    ptr_write_i32(ptr_add(nt, slot * 8), k)
+                    ptr_write_i32(ptr_add(nt, slot * 8 + 4), v)
+                    break
+                slot = (slot + 1) & (ncap - 1)
+        s = s + 1
+    ptr_free(oldt)
+    *(tp as *Ptr) = nt
+    ptr_write_i32(ptr_add(tp, 8), ncap)
+
+fn __sdf_cell_put(tp: Ptr, key: I32, vert: I32) -> Void:
+    let used: I32 = ptr_read_i32(ptr_add(tp, 12))
+    let cap: I32 = ptr_read_i32(ptr_add(tp, 8))
+    when (used + 1) * 10 > cap * 7:
+        __sdf_cell_tab_grow(tp)
+    let tab: Ptr = *(tp as *Ptr)
+    let cap2: I32 = ptr_read_i32(ptr_add(tp, 8))
+    let slot: I32 = __sdf_cell_hash(key) & (cap2 - 1)
+    loop:
         let k: I32 = ptr_read_i32(ptr_add(tab, slot * 8))
         when k == 0:
             ptr_write_i32(ptr_add(tab, slot * 8), key)
             ptr_write_i32(ptr_add(tab, slot * 8 + 4), vert)
+            ptr_write_i32(ptr_add(tp, 12), used + 1)
             return
         when k == key:
             ptr_write_i32(ptr_add(tab, slot * 8 + 4), vert)
             return
-        slot = (slot + 1) & (cap - 1)
-        guard = guard + 1
+        slot = (slot + 1) & (cap2 - 1)
 
-fn __sdf_cell_get(tab: Ptr, cap: I32, key: I32) -> I32:
+fn __sdf_cell_get(tp: Ptr, key: I32) -> I32:
+    let tab: Ptr = *(tp as *Ptr)
+    let cap: I32 = ptr_read_i32(ptr_add(tp, 8))
     let slot: I32 = __sdf_cell_hash(key) & (cap - 1)
-    let guard: I32 = 0
     loop:
-        when guard >= cap:
-            return 0 - 1
         let k: I32 = ptr_read_i32(ptr_add(tab, slot * 8))
         when k == 0:
             return 0 - 1
         when k == key:
             return ptr_read_i32(ptr_add(tab, slot * 8 + 4))
         slot = (slot + 1) & (cap - 1)
-        guard = guard + 1
-    return 0 - 1
 
 # 把一条符号变化边与表面的交点累加进 acc（x@0 y@8 z@16，计数 I32@24）
 fn __sdf_acc_edge(acc: Ptr, corner: Ptr, cv: Ptr, a: I32, b: I32) -> Void:
@@ -4692,13 +4771,13 @@ fn sdf_to_mesh_dual(w: Ptr, res: I32) -> Ptr:
     let B: I32 = 8
     let bn: I32 = B + 1
     let bvals: Ptr = ptr_calloc((bn * bn * bn) as U64, 8)
-    let cap0: I32 = res * res * 8
     let cap: I32 = 16
     loop:
-        when cap >= cap0:
+        when cap >= res * res * 8:
             break
         cap = cap * 2
-    let tab: Ptr = ptr_calloc(cap as U64, 8)
+    let tp: Ptr = ptr_calloc(1, 24)
+    __sdf_cell_tab_init(tp, cap)
     let bz: I32 = 0
     loop:
         when bz >= res:
@@ -4796,23 +4875,23 @@ fn sdf_to_mesh_dual(w: Ptr, res: I32) -> Ptr:
                                 let ck: I32 = bz + cz
                                 let vidx: I32 = __sdf_dual_vertex(m, ns, root, corner, cv, acc)
                                 when vidx >= 0:
-                                    __sdf_cell_put(tab, cap, __sdf_cell_key(ci, cj, ck), vidx)
+                                    __sdf_cell_put(tp, __sdf_cell_key(ci, cj, ck), vidx)
                                     when (__sdf_f64(cv, 0) < SDF_ZERO) != (__sdf_f64(cv, 8) < SDF_ZERO):
-                                        let ex_b: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci, cj - 1, ck))
-                                        let ex_c: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci, cj - 1, ck - 1))
-                                        let ex_d: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci, cj, ck - 1))
+                                        let ex_b: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci, cj - 1, ck))
+                                        let ex_c: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci, cj - 1, ck - 1))
+                                        let ex_d: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci, cj, ck - 1))
                                         __sdf_dual_quad(m, ns, root, vidx, ex_b, ex_c, ex_d, qb, vp,
                                             x0 + cellx * ((ci as F64) + 0.5 as F64), y0 + celly * (cj as F64), z0 + cellz * (ck as F64))
                                     when (__sdf_f64(cv, 0) < SDF_ZERO) != (__sdf_f64(cv, 16) < SDF_ZERO):
-                                        let ey_b: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci - 1, cj, ck))
-                                        let ey_c: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci - 1, cj, ck - 1))
-                                        let ey_d: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci, cj, ck - 1))
+                                        let ey_b: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci - 1, cj, ck))
+                                        let ey_c: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci - 1, cj, ck - 1))
+                                        let ey_d: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci, cj, ck - 1))
                                         __sdf_dual_quad(m, ns, root, vidx, ey_b, ey_c, ey_d, qb, vp,
                                             x0 + cellx * (ci as F64), y0 + celly * ((cj as F64) + 0.5 as F64), z0 + cellz * (ck as F64))
                                     when (__sdf_f64(cv, 0) < SDF_ZERO) != (__sdf_f64(cv, 32) < SDF_ZERO):
-                                        let ez_b: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci - 1, cj, ck))
-                                        let ez_c: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci - 1, cj - 1, ck))
-                                        let ez_d: I32 = __sdf_cell_get(tab, cap, __sdf_cell_key(ci, cj - 1, ck))
+                                        let ez_b: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci - 1, cj, ck))
+                                        let ez_c: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci - 1, cj - 1, ck))
+                                        let ez_d: I32 = __sdf_cell_get(tp, __sdf_cell_key(ci, cj - 1, ck))
                                         __sdf_dual_quad(m, ns, root, vidx, ez_b, ez_c, ez_d, qb, vp,
                                             x0 + cellx * (ci as F64), y0 + celly * (cj as F64), z0 + cellz * ((ck as F64) + 0.5 as F64))
                             cx = cx + 1
@@ -4827,7 +4906,8 @@ fn sdf_to_mesh_dual(w: Ptr, res: I32) -> Ptr:
     ptr_free(acc)
     ptr_free(qb)
     ptr_free(vp)
-    ptr_free(tab)
+    ptr_free(*(tp as *Ptr))
+    ptr_free(tp)
     return m
 
 # ================================================================
@@ -5397,7 +5477,7 @@ fn sdf_mesh_colorize(w: Ptr, m: Ptr) -> I32:
     let ns: HubSlice = sdf_world_nodes(w)
     let nv: I32 = hub_mesh_vert_count(m)
     let vp: Ptr = ptr_calloc(3, 4)
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    let scratch: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
     let o: Ptr = ptr_calloc(2, 8)
     let cnt: I32 = 0
     let i: I32 = 0
@@ -5650,7 +5730,7 @@ fn sdf_project_persp(w: Ptr, cam: Ptr, img: HubImage, mode: I32, steps: I32) -> 
     let asp: F64 = __sdf_f64(cam, 80)
     when asp <= 0.0 as F64:
         asp = (width as F64) / (height as F64)
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    let scratch: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
     let ro: Ptr = ptr_calloc(3, 8)
     let sh: Ptr = ptr_calloc(3, 8)
     let nrm2: Ptr = ptr_calloc(3, 8)
@@ -5738,15 +5818,11 @@ fn sdf_mesh_normals(w: Ptr, mesh: Ptr) -> HubSlice:
     return out
 
 # 二进制 STL：80B 头 + u32 三角形数 + 每三角形 50B（法线 3F32 + 三顶点 3×3F32 + u16 属性）
-fn sdf_to_stl_binary(w: Ptr, res: I32, path: Ptr) -> I32:
-    when w == 0 as Ptr || path == 0 as Ptr || res < 4 || res > 64:
-        return 0 - 1
-    let m: Ptr = sdf_to_mesh_weld(w, res)
-    when m == 0 as Ptr:
+fn sdf_mesh_to_stl_binary(m: Ptr, path: Ptr) -> I32:
+    when m == 0 as Ptr || path == 0 as Ptr:
         return 0 - 1
     let tc: I32 = hub_mesh_tri_count(m)
     when tc <= 0:
-        hub_mesh_free(m)
         return 0 - 1
     let total: I32 = 84 + tc * 50
     let buf: Ptr = ptr_calloc(total as U64, 1)
@@ -5817,7 +5893,6 @@ fn sdf_to_stl_binary(w: Ptr, res: I32, path: Ptr) -> I32:
         ptr_free(bp)
         ptr_free(cp)
         ptr_free(tmp)
-        hub_mesh_free(m)
         return 0 - 1
     let wr: I32 = hub_file_write_ex(f, buf, total)
     hub_file_close(f)
@@ -5826,7 +5901,6 @@ fn sdf_to_stl_binary(w: Ptr, res: I32, path: Ptr) -> I32:
     ptr_free(ap)
     ptr_free(bp)
     ptr_free(cp)
-    hub_mesh_free(m)
     when wr != total:
         hub_file_delete(tmp)
         ptr_free(tmp)
@@ -5838,6 +5912,17 @@ fn sdf_to_stl_binary(w: Ptr, res: I32, path: Ptr) -> I32:
         return 0 - 1
     ptr_free(tmp)
     return 0
+
+# 兼容入口：从世界直接网格化（weld）后写出。
+fn sdf_to_stl_binary(w: Ptr, res: I32, path: Ptr) -> I32:
+    when w == 0 as Ptr || path == 0 as Ptr || res < 4 || res > 256:
+        return 0 - 1
+    let m: Ptr = sdf_to_mesh_weld(w, res)
+    when m == 0 as Ptr:
+        return 0 - 1
+    let rc: I32 = sdf_mesh_to_stl_binary(m, path)
+    hub_mesh_free(m)
+    return rc
 
 # ================================================================
 # 二十、工业级：OBJ 文本导出（位置 + 法线 + 三角形）
@@ -6349,23 +6434,18 @@ fn sdf_to_glb(w: Ptr, res: I32, path: Ptr) -> I32:
     hub_mesh_free(m)
     return rc
 
-fn __sdf_obj_write(w: Ptr, res: I32, path: Ptr, with_uv: Bool, uv_mode: I32, axis: I32) -> I32:
-    when w == 0 as Ptr || path == 0 as Ptr || res < 4 || res > 64:
-        return 0 - 1
-    let m: Ptr = sdf_to_mesh_weld(w, res)
-    when m == 0 as Ptr:
+fn sdf_mesh_to_obj(w: Ptr, m: Ptr, path: Ptr, with_uv: Bool, uv_mode: I32, axis: I32) -> I32:
+    when w == 0 as Ptr || m == 0 as Ptr || path == 0 as Ptr:
         return 0 - 1
     let nv: I32 = hub_mesh_vert_count(m)
     let nt: I32 = hub_mesh_tri_count(m)
     when nv <= 0 || nt <= 0:
-        hub_mesh_free(m)
         return 0 - 1
     let nm: HubSlice = sdf_mesh_normals(w, m)
     let uv: HubSlice = slice_create(8 as U8, 0)
     when with_uv:
         when axis < 0 || axis > 2 || uv_mode < 0 || uv_mode > 2:
             slice_free(nm)
-            hub_mesh_free(m)
             return 0 - 1
         uv = sdf_mesh_uv_ex(m, uv_mode, axis)
     let b: HubBuffer = buffer_create(4096)
@@ -6463,13 +6543,11 @@ fn __sdf_obj_write(w: Ptr, res: I32, path: Ptr, with_uv: Bool, uv_mode: I32, axi
     let f: Ptr = hub_file_open(tmp, 1 as U8)
     when f == 0 as Ptr:
         buffer_free(b)
-        hub_mesh_free(m)
         ptr_free(tmp)
         return 0 - 1
     let wr: I32 = hub_file_write_ex(f, b.data, total)
     hub_file_close(f)
     buffer_free(b)
-    hub_mesh_free(m)
     when wr != total:
         hub_file_delete(tmp)
         ptr_free(tmp)
@@ -6482,6 +6560,17 @@ fn __sdf_obj_write(w: Ptr, res: I32, path: Ptr, with_uv: Bool, uv_mode: I32, axi
     ptr_free(tmp)
     return 0
 
+
+# 兼容入口：从世界直接网格化（weld）后写出。
+fn __sdf_obj_write(w: Ptr, res: I32, path: Ptr, with_uv: Bool, uv_mode: I32, axis: I32) -> I32:
+    when w == 0 as Ptr || path == 0 as Ptr || res < 4 || res > 256:
+        return 0 - 1
+    let m: Ptr = sdf_to_mesh_weld(w, res)
+    when m == 0 as Ptr:
+        return 0 - 1
+    let rc: I32 = sdf_mesh_to_obj(w, m, path, with_uv, uv_mode, axis)
+    hub_mesh_free(m)
+    return rc
 
 # ================================================================
 # 二十一、模型/场景组合：单模型深拷贝 + 跨场景导入
@@ -6661,8 +6750,8 @@ view HubSdfRange:
     tf: F64 @ 8     # 离开距离
     hit: I32 @ 16   # 1 = 相交
 
-fn __sdf_bvh_push(nodes: Ptr, minx: F32, miny: F32, minz: F32, maxx: F32, maxy: F32, maxz: F32, left: I32, right: I32) -> I32:
-    let n: Ptr = ptr_calloc(1, 32)
+fn __sdf_bvh_push(nodes: Ptr, minx: F32, miny: F32, minz: F32, maxx: F32, maxy: F32, maxz: F32, left: I32, right: I32, sub: I32) -> I32:
+    let n: Ptr = ptr_calloc(1, 40)
     *(n as *F32) = minx
     *(ptr_add(n, 4) as *F32) = miny
     *(ptr_add(n, 8) as *F32) = minz
@@ -6671,6 +6760,7 @@ fn __sdf_bvh_push(nodes: Ptr, minx: F32, miny: F32, minz: F32, maxx: F32, maxy: 
     *(ptr_add(n, 20) as *F32) = maxz
     ptr_write_i32(ptr_add(n, 24), left)
     ptr_write_i32(ptr_add(n, 28), right)
+    ptr_write_i32(ptr_add(n, 32), sub)
     let rc: I32 = slice_push(*(nodes as *HubSlice), n)
     ptr_free(n)
     when rc <= 0:
@@ -6683,7 +6773,7 @@ fn __sdf_bvh_centroid(bnds: Ptr, idx: I32, axis: I32) -> F64:
     let hi: F64 = *(ptr_add(bnds, off + 12 + axis * 4) as *F32) as F64
     return (lo + hi) * (0.5 as F64)
 
-fn __sdf_bvh_build_node(bnds: Ptr, mids: Ptr, ord: Ptr, lo: I32, hi: I32, nodes: Ptr, depth: I32) -> I32:
+fn __sdf_bvh_build_node(bnds: Ptr, mids: Ptr, subs: Ptr, ord: Ptr, lo: I32, hi: I32, nodes: Ptr, depth: I32) -> I32:
     when depth > 64 || lo >= hi:
         return 0 - 1
     let minx: F32 = *(ptr_add(bnds, ptr_read_i32(ptr_add(ord, lo * 4)) * 24) as *F32)
@@ -6718,7 +6808,10 @@ fn __sdf_bvh_build_node(bnds: Ptr, mids: Ptr, ord: Ptr, lo: I32, hi: I32, nodes:
         i = i + 1
     when hi - lo == 1:
         let mi: I32 = ptr_read_i32(ptr_add(ord, lo * 4))
-        return __sdf_bvh_push(nodes, minx, miny, minz, maxx, maxy, maxz, 0 - 1, ptr_read_i32(ptr_add(mids, mi * 4)))
+        let lv: I32 = 0 - 1
+        when subs != 0 as Ptr:
+            lv = ptr_read_i32(ptr_add(subs, mi * 4))
+        return __sdf_bvh_push(nodes, minx, miny, minz, maxx, maxy, maxz, 0 - 1, ptr_read_i32(ptr_add(mids, mi * 4)), lv)
     let sx: F64 = (maxx - minx) as F64
     let sy: F64 = (maxy - miny) as F64
     let sz: F64 = (maxz - minz) as F64
@@ -6748,13 +6841,13 @@ fn __sdf_bvh_build_node(bnds: Ptr, mids: Ptr, ord: Ptr, lo: I32, hi: I32, nodes:
         ptr_write_i32(ptr_add(ord, (j + 1) * 4), key)
         i = i + 1
     let mid: I32 = (lo + hi) / 2
-    let l: I32 = __sdf_bvh_build_node(bnds, mids, ord, lo, mid, nodes, depth + 1)
+    let l: I32 = __sdf_bvh_build_node(bnds, mids, subs, ord, lo, mid, nodes, depth + 1)
     when l < 0:
         return l
-    let r: I32 = __sdf_bvh_build_node(bnds, mids, ord, mid, hi, nodes, depth + 1)
+    let r: I32 = __sdf_bvh_build_node(bnds, mids, subs, ord, mid, hi, nodes, depth + 1)
     when r < 0:
         return r
-    return __sdf_bvh_push(nodes, minx, miny, minz, maxx, maxy, maxz, l, r)
+    return __sdf_bvh_push(nodes, minx, miny, minz, maxx, maxy, maxz, l, r, 0 - 1)
 
 # 把 F64 包围盒写进 F32 表：向外扩一点，抵消 F32 舍入造成的「盒子比表面还紧」
 fn __sdf_put_bounds_f32(dst: Ptr, off: I32, bb: Ptr) -> Void:
@@ -6806,7 +6899,7 @@ fn sdf_bvh_build(w: Ptr) -> HubSlice:
         return empty
     let nsp: Ptr = ptr_calloc(1, 56)
     *(nsp as *HubSlice) = slice_create(32 as U8, cnt * 2)
-    let root: I32 = __sdf_bvh_build_node(bnds, mids, ord, 0, cnt, nsp, 0)
+    let root: I32 = __sdf_bvh_build_node(bnds, mids, 0 as Ptr, ord, 0, cnt, nsp, 0)
     let out: HubSlice = *(nsp as *HubSlice)
     ptr_free(nsp)
     ptr_free(bnds)
@@ -6930,7 +7023,7 @@ fn __sdf_world_trace_bvh(w: Ptr, bvh: HubSlice, ox: F64, oy: F64, oz: F64, dx: F
         when root < 0:
             return 0
         let ns: HubSlice = sdf_world_nodes(w)
-        let scratch0: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+        let scratch0: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
         let tmp0: Ptr = ptr_calloc(3, 8)
         let hit0: I32 = __sdf_trace(ns, root, ox, oy, oz, dx, dy, dz, tmax, steps, scratch0, tmp0)
         __sdf_set(out, 0, __sdf_f64(tmp0, 0))
@@ -6949,7 +7042,7 @@ fn __sdf_world_trace_bvh(w: Ptr, bvh: HubSlice, ox: F64, oy: F64, oz: F64, dx: F
     ptr_write_i32(ptr_add(best, 24), 0)
     ptr_write_i32(ptr_add(best, 32), 0 - 1)
     let leafout: Ptr = ptr_calloc(3, 8)
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    let scratch: Ptr = ptr_calloc(SDF_SCRATCH_SLOTS as U64, 16)
     __sdf_bvh_walk(w, bvh, n - 1, ox, oy, oz, dx, dy, dz, steps, best, leafout, scratch, 0)
     let node: I32 = ptr_read_i32(ptr_add(best, 8))
     let hit: I32 = 0
@@ -6993,7 +7086,11 @@ fn sdf_render_bvh(w: Ptr, cam: Ptr, img: HubImage, steps: I32, samples: I32) -> 
     let bvh: HubSlice = sdf_bvh_build_root(w)
     let ho: Ptr = ptr_calloc(5, 8)
     let sh: Ptr = ptr_calloc(3, 8)
+    let rd: Ptr = ptr_calloc(3, 8)
+    let nrm: Ptr = ptr_calloc(3, 8)
+    let state: Ptr = ptr_calloc(1, SDF_BVH_STATE_BYTES as U64)
     let basis: Ptr = ptr_calloc(9, 8)    # 相机基向量（逐像素复用）
+    let aux: Ptr = ptr_calloc(5, 8)      # 阴影 BVH 临时命中读数（逐像素复用）
     __sdf_cam_basis(cam, basis)
     let br: U8 = __sdf_to_u8(__sdf_f32(w, 116) as F64)
     let bg: U8 = __sdf_to_u8(__sdf_f32(w, 120) as F64)
@@ -7019,22 +7116,22 @@ fn sdf_render_bvh(w: Ptr, cam: Ptr, img: HubImage, steps: I32, samples: I32) -> 
                         break
                     let u: F64 = ((x as F64) + ((sxi as F64) + 0.5 as F64) / (s as F64)) / (width as F64) * 2.0 as F64 - 1.0 as F64
                     let v: F64 = 1.0 as F64 - ((y as F64) + ((syi as F64) + 0.5 as F64) / (s as F64)) / (height as F64) * 2.0 as F64
-                    let rd: Ptr = ptr_calloc(3, 8)
                     sdf_camera_ray_basis(cam, u, v, basis, rd)
-                    let hit: I32 = sdf_world_trace_root_bvh(w, bvh, __sdf_f64(cam, 0), __sdf_f64(cam, 8), __sdf_f64(cam, 16),
-                                                          __sdf_f64(rd, 0), __sdf_f64(rd, 8), __sdf_f64(rd, 16), 200.0 as F64, steps, ho)
+                    let hit: I32 = __sdf_world_trace_root_bvh_r(w, bvh, __sdf_f64(cam, 0), __sdf_f64(cam, 8), __sdf_f64(cam, 16),
+                                                          __sdf_f64(rd, 0), __sdf_f64(rd, 8), __sdf_f64(rd, 16), 200.0 as F64, steps, ho, state)
                     when hit == 1:
                         let t: F64 = __sdf_f64(ho, 0)
                         let px: F64 = __sdf_f64(cam, 0) + __sdf_f64(rd, 0) * t
                         let py: F64 = __sdf_f64(cam, 8) + __sdf_f64(rd, 8) * t
                         let pz: F64 = __sdf_f64(cam, 16) + __sdf_f64(rd, 16) * t
-                        let nrm: Ptr = ptr_calloc(3, 8)
-                        sdf_normal(ns, root, px, py, pz, nrm)
+                        let leaf_root: I32 = ptr_read_i32(ptr_add(ho, 36))
+                        when leaf_root < 0:
+                            leaf_root = root
+                        sdf_normal(ns, leaf_root, px, py, pz, nrm)
                         let hit_node: I32 = ptr_read_i32(ptr_add(ho, 32))
                         when hit_node < 0:
                             hit_node = root
-                        __sdf_shade(w, px, py, pz, __sdf_f64(nrm, 0), __sdf_f64(nrm, 8), __sdf_f64(nrm, 16), hit_node, 0.0 - __sdf_f64(rd, 0), 0.0 - __sdf_f64(rd, 8), 0.0 - __sdf_f64(rd, 16), sh)
-                        ptr_free(nrm)
+                        __sdf_shade_bvh(w, bvh, ns, root, px, py, pz, __sdf_f64(nrm, 0), __sdf_f64(nrm, 8), __sdf_f64(nrm, 16), hit_node, 0.0 - __sdf_f64(rd, 0), 0.0 - __sdf_f64(rd, 8), 0.0 - __sdf_f64(rd, 16), state, aux, sh)
                         ar = ar + __sdf_f64(sh, 0)
                         ag = ag + __sdf_f64(sh, 8)
                         ab = ab + __sdf_f64(sh, 16)
@@ -7042,7 +7139,6 @@ fn sdf_render_bvh(w: Ptr, cam: Ptr, img: HubImage, steps: I32, samples: I32) -> 
                         ar = ar + (br as F64) / (255.0 as F64)
                         ag = ag + (bg as F64) / (255.0 as F64)
                         ab = ab + (bb as F64) / (255.0 as F64)
-                    ptr_free(rd)
                     sxi = sxi + 1
                 syi = syi + 1
             let nn: F64 = (s * s) as F64
@@ -7053,26 +7149,39 @@ fn sdf_render_bvh(w: Ptr, cam: Ptr, img: HubImage, steps: I32, samples: I32) -> 
     slice_free(bvh)
     ptr_free(ho)
     ptr_free(sh)
+    ptr_free(rd)
+    ptr_free(nrm)
+    ptr_free(state)
+    ptr_free(aux)
     ptr_free(basis)
     return 0
 
 # ================================================================
-# 二十三、节点级 BVH：对 union 树做平坦化叶节点加速
-# 仅平坦化 SDF_UNION；平滑并/差/交/变换整体作为一个叶子
-# 叶子 right = 场景节点下标；节点 BVH 与模型 BVH 分开
+# 二十三、节点级 BVH：对 union / subtract 树做平坦化叶节点加速
+# 展开 SDF_UNION 与顶层 SDF_SUBTRACT 的 A 子树（subtract(union(A_i),B)
+# 等价于 union_i(subtract(A_i,B))）；平滑并/差/交/变换整体作为叶子。
+# 叶子 right=场景节点下标，sub>=0 时按 max(A,-B) 追踪；叶盒用 A 的
+# 保守包围盒（零集 ⊆ A 的零集），节点 BVH 与模型 BVH 分开。
 # ================================================================
 
-fn __sdf_bvh_flatten(ns: HubSlice, idx: I32, lp: Ptr, depth: I32) -> I32:
+fn __sdf_bvh_flatten(ns: HubSlice, idx: I32, lp: Ptr, sub: I32, depth: I32) -> I32:
     when depth > SDF_MAX_DEPTH || idx < 0 || idx >= slice_len(ns):
         return 0 - 1
     let kind: I32 = ptr_read_u8(slice_get(ns, idx)) as I32
     when kind == SDF_UNION:
-        let ca: I32 = __sdf_bvh_flatten(ns, __sdf_child_a(ns, idx), lp, depth + 1)
+        let ca: I32 = __sdf_bvh_flatten(ns, __sdf_child_a(ns, idx), lp, sub, depth + 1)
         when ca < 0:
             return ca
-        return __sdf_bvh_flatten(ns, __sdf_child_b(ns, idx), lp, depth + 1)
-    let tmp: Ptr = ptr_calloc(1, 4)
+        return __sdf_bvh_flatten(ns, __sdf_child_b(ns, idx), lp, sub, depth + 1)
+    when kind == SDF_SUBTRACT && sub < 0:
+        return __sdf_bvh_flatten(ns, __sdf_child_a(ns, idx), lp, __sdf_child_b(ns, idx), depth + 1)
+    let eff: I32 = sub
+    when kind == SDF_SUBTRACT:
+        # subtract(subtract(X,B1),B2) 无法吸收为一个减数，整节点作叶
+        eff = 0 - 1
+    let tmp: Ptr = ptr_calloc(1, 8)
     ptr_write_i32(tmp, idx)
+    ptr_write_i32(ptr_add(tmp, 4), eff)
     let rc: I32 = slice_push(*(lp as *HubSlice), tmp)
     ptr_free(tmp)
     when rc <= 0:
@@ -7080,7 +7189,7 @@ fn __sdf_bvh_flatten(ns: HubSlice, idx: I32, lp: Ptr, depth: I32) -> I32:
     return 0
 
 fn sdf_bvh_build_root(w: Ptr) -> HubSlice:
-    let empty: HubSlice = slice_create(32 as U8, 0)
+    let empty: HubSlice = slice_create(40 as U8, 0)
     when w == 0 as Ptr:
         return empty
     let root: I32 = sdf_world_root(w)
@@ -7088,8 +7197,8 @@ fn sdf_bvh_build_root(w: Ptr) -> HubSlice:
         return empty
     let ns: HubSlice = sdf_world_nodes(w)
     let lp: Ptr = ptr_calloc(1, 56)
-    *(lp as *HubSlice) = slice_create(4 as U8, 16)
-    let frc: I32 = __sdf_bvh_flatten(ns, root, lp, 0)
+    *(lp as *HubSlice) = slice_create(8 as U8, 16)
+    let frc: I32 = __sdf_bvh_flatten(ns, root, lp, 0 - 1, 0)
     let leaves: HubSlice = *(lp as *HubSlice)
     ptr_free(lp)
     when frc < 0:
@@ -7101,12 +7210,14 @@ fn sdf_bvh_build_root(w: Ptr) -> HubSlice:
         return empty
     let bnds: Ptr = ptr_calloc(k as U64, 24)
     let mids: Ptr = ptr_calloc(k as U64, 4)
+    let subs: Ptr = ptr_calloc(k as U64, 4)
     let ord: Ptr = ptr_calloc(k as U64, 4)
     let i: I32 = 0
     loop:
         when i >= k:
             break
-        let ni: I32 = ptr_read_i32(slice_get(leaves, i))
+        let le: Ptr = slice_get(leaves, i)
+        let ni: I32 = ptr_read_i32(le)
         let bb: Ptr = ptr_calloc(6, 8)
         let rc: I32 = sdf_bounds(ns, ni, bb)
         when rc != 1:
@@ -7114,21 +7225,24 @@ fn sdf_bvh_build_root(w: Ptr) -> HubSlice:
             slice_free(leaves)
             ptr_free(bnds)
             ptr_free(mids)
+            ptr_free(subs)
             ptr_free(ord)
             return empty
         __sdf_put_bounds_f32(bnds, i * 24, bb)
         ptr_write_i32(ptr_add(mids, i * 4), ni)
+        ptr_write_i32(ptr_add(subs, i * 4), ptr_read_i32(ptr_add(le, 4)))
         ptr_write_i32(ptr_add(ord, i * 4), i)
         ptr_free(bb)
         i = i + 1
     slice_free(leaves)
     let nsp: Ptr = ptr_calloc(1, 56)
-    *(nsp as *HubSlice) = slice_create(32 as U8, k * 2)
-    let br: I32 = __sdf_bvh_build_node(bnds, mids, ord, 0, k, nsp, 0)
+    *(nsp as *HubSlice) = slice_create(40 as U8, k * 2)
+    let br: I32 = __sdf_bvh_build_node(bnds, mids, subs, ord, 0, k, nsp, 0)
     let out: HubSlice = *(nsp as *HubSlice)
     ptr_free(nsp)
     ptr_free(bnds)
     ptr_free(mids)
+    ptr_free(subs)
     ptr_free(ord)
     when br < 0:
         slice_free(out)
@@ -7148,7 +7262,12 @@ fn __sdf_bvh_walk_nodes(w: Ptr, bvh: HubSlice, node: I32, ox: F64, oy: F64, oz: 
     when left < 0:
         ptr_write_i32(ptr_add(best, 16), ptr_read_i32(ptr_add(best, 16)) + 1)
         let ns: HubSlice = sdf_world_nodes(w)
-        let hit: I32 = __sdf_trace(ns, right, ox, oy, oz, dx, dy, dz, bt, steps, scratch, leafout)
+        let sub: I32 = ptr_read_i32(ptr_add(np, 32))
+        let hit: I32 = 0
+        when sub >= 0:
+            hit = __sdf_trace_sub(ns, right, sub, ox, oy, oz, dx, dy, dz, bt, steps, scratch, leafout)
+        else:
+            hit = __sdf_trace(ns, right, ox, oy, oz, dx, dy, dz, bt, steps, scratch, leafout)
         ptr_write_i32(ptr_add(best, 24), ptr_read_i32(ptr_add(best, 24)) + ptr_read_i32(ptr_add(leafout, 8)))
         when hit == 1:
             let t: F64 = __sdf_f64(leafout, 0)
@@ -7158,6 +7277,9 @@ fn __sdf_bvh_walk_nodes(w: Ptr, bvh: HubSlice, node: I32, ox: F64, oy: F64, oz: 
                 # 记录**真正命中的节点**（leafout+16），不是 BVH 叶（可能是
                 # 整个变换/布尔子树）。否则材质会被解析成子树的第一个材质。
                 ptr_write_i32(ptr_add(best, 32), ptr_read_i32(ptr_add(leafout, 16)))
+                # best+36 记 BVH 叶根（变换/布尔子树根节点）：局部法线在
+                # 这棵小子树上做中心差分，不再对整棵场景树求 6 次值。
+                ptr_write_i32(ptr_add(best, 36), right)
         return
     let lr: HubSdfRange = __sdf_bvh_box_hit(slice_get(bvh, left), ox, oy, oz, dx, dy, dz, __sdf_f64(best, 0))
     let rr: HubSdfRange = __sdf_bvh_box_hit(slice_get(bvh, right), ox, oy, oz, dx, dy, dz, __sdf_f64(best, 0))
@@ -7176,35 +7298,36 @@ fn __sdf_bvh_walk_nodes(w: Ptr, bvh: HubSlice, node: I32, ox: F64, oy: F64, oz: 
         when rr.hit == 1:
             __sdf_bvh_walk_nodes(w, bvh, right, ox, oy, oz, dx, dy, dz, steps, best, leafout, scratch, depth + 1)
 
-# 节点 BVH 追踪：out 40B（t/steps/model=-1/leaves/scene_node）
-fn sdf_world_trace_root_bvh(w: Ptr, bvh: HubSlice, ox: F64, oy: F64, oz: F64, dx: F64, dy: F64, dz: F64, tmax: F64, steps: I32, out: Ptr) -> I32:
+# 节点 BVH 追踪状态：@0 best[40]，@40 leafout[24]，@64 scratch[SDF_SCRATCH_SLOTS*16]。
+# 渲染循环可在像素外分配一次并反复传入，彻底消除逐射线 3 次 malloc/free。
+const SDF_BVH_STATE_BYTES = 64 + SDF_SCRATCH_SLOTS * 16
+
+fn __sdf_world_trace_root_bvh_r(w: Ptr, bvh: HubSlice, ox: F64, oy: F64, oz: F64, dx: F64, dy: F64, dz: F64, tmax: F64, steps: I32, out: Ptr, state: Ptr) -> I32:
     when w == 0 as Ptr || out == 0 as Ptr:
         return 0
+    let best: Ptr = state
+    let leafout: Ptr = ptr_add(state, 40)
+    let scratch: Ptr = ptr_add(state, 64)
     let n: I32 = slice_len(bvh)
     when n <= 0:
         let root: I32 = sdf_world_root(w)
         when root < 0:
             return 0
         let ns: HubSlice = sdf_world_nodes(w)
-        let scratch0: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
-        let tmp0: Ptr = ptr_calloc(3, 8)
-        let hit0: I32 = __sdf_trace(ns, root, ox, oy, oz, dx, dy, dz, tmax, steps, scratch0, tmp0)
-        __sdf_set(out, 0, __sdf_f64(tmp0, 0))
-        ptr_write_i32(ptr_add(out, 8), ptr_read_i32(ptr_add(tmp0, 8)))
+        let hit0: I32 = __sdf_trace(ns, root, ox, oy, oz, dx, dy, dz, tmax, steps, scratch, leafout)
+        __sdf_set(out, 0, __sdf_f64(leafout, 0))
+        ptr_write_i32(ptr_add(out, 8), ptr_read_i32(ptr_add(leafout, 8)))
         ptr_write_i32(ptr_add(out, 16), 0 - 1)
         ptr_write_i32(ptr_add(out, 24), 0)
         ptr_write_i32(ptr_add(out, 32), root)
-        ptr_free(tmp0)
-        ptr_free(scratch0)
+        ptr_write_i32(ptr_add(out, 36), root)
         return hit0
-    let best: Ptr = ptr_calloc(5, 8)
     __sdf_set(best, 0, tmax)
     ptr_write_i32(ptr_add(best, 8), 0 - 1)
     ptr_write_i32(ptr_add(best, 16), 0)
     ptr_write_i32(ptr_add(best, 24), 0)
     ptr_write_i32(ptr_add(best, 32), 0 - 1)
-    let leafout: Ptr = ptr_calloc(3, 8)
-    let scratch: Ptr = ptr_calloc((SDF_MAX_DEPTH + 1) as U64, 16)
+    ptr_write_i32(ptr_add(best, 36), 0 - 1)
     __sdf_bvh_walk_nodes(w, bvh, n - 1, ox, oy, oz, dx, dy, dz, steps, best, leafout, scratch, 0)
     let node: I32 = ptr_read_i32(ptr_add(best, 32))
     let hit: I32 = 0
@@ -7215,10 +7338,214 @@ fn sdf_world_trace_root_bvh(w: Ptr, bvh: HubSlice, ox: F64, oy: F64, oz: F64, dx
     ptr_write_i32(ptr_add(out, 16), 0 - 1)
     ptr_write_i32(ptr_add(out, 24), ptr_read_i32(ptr_add(best, 16)))
     ptr_write_i32(ptr_add(out, 32), node)
-    ptr_free(best)
-    ptr_free(leafout)
-    ptr_free(scratch)
+    ptr_write_i32(ptr_add(out, 36), ptr_read_i32(ptr_add(best, 36)))
     return hit
+
+# 节点 BVH 追踪：out 40B（t/steps/model=-1/leaves/scene_node）
+fn sdf_world_trace_root_bvh(w: Ptr, bvh: HubSlice, ox: F64, oy: F64, oz: F64, dx: F64, dy: F64, dz: F64, tmax: F64, steps: I32, out: Ptr) -> I32:
+    let state: Ptr = ptr_calloc(1, SDF_BVH_STATE_BYTES as U64)
+    let rc: I32 = __sdf_world_trace_root_bvh_r(w, bvh, ox, oy, oz, dx, dy, dz, tmax, steps, out, state)
+    ptr_free(state)
+    return rc
+
+# ----------------------------------------------------------------
+# BVH 加速着色：复杂构造树（数百叶）时阴影/AO/法线不再对整棵树反复求值。
+#   · 法线：在命中的 BVH 叶子树（变换后的单个/少量图元）上做中心差分
+#   · 阴影：4 条绕太阳方向的偏移射线走 BVH 求交（半影由像素采样累积）
+#   · AO：沿法线 4 个高度的「最近叶距离」查询（BVH 盒距下界剪枝）
+# ----------------------------------------------------------------
+
+fn __sdf_bvh_box_dist(np: Ptr, x: F64, y: F64, z: F64) -> F64:
+    let mnx: F64 = *(np as *F32) as F64
+    let mny: F64 = *(ptr_add(np, 4) as *F32) as F64
+    let mnz: F64 = *(ptr_add(np, 8) as *F32) as F64
+    let mxx: F64 = *(ptr_add(np, 12) as *F32) as F64
+    let mxy: F64 = *(ptr_add(np, 16) as *F32) as F64
+    let mxz: F64 = *(ptr_add(np, 20) as *F32) as F64
+    let dx: F64 = SDF_ZERO
+    when x < mnx:
+        dx = mnx - x
+    when x > mxx:
+        dx = x - mxx
+    let dy: F64 = SDF_ZERO
+    when y < mny:
+        dy = mny - y
+    when y > mxy:
+        dy = y - mxy
+    let dz: F64 = SDF_ZERO
+    when z < mnz:
+        dz = mnz - z
+    when z > mxz:
+        dz = z - mxz
+    return hub_sqrt(dx * dx + dy * dy + dz * dz)
+
+# 只剪「正下界」：best<=0（点在体内）时不剪，否则 0>=负数 会误杀更深的叶。
+fn __sdf_bvh_need(bd: F64, best: F64) -> I32:
+    when best > SDF_ZERO && bd >= best:
+        return 1
+    return 0
+
+fn __sdf_bvh_dist(ns: HubSlice, bvh: HubSlice, node: I32, x: F64, y: F64, z: F64, best: Ptr, scratch: Ptr, depth: I32) -> Void:
+    when depth > 64 || node < 0 || node >= slice_len(bvh):
+        return
+    let np: Ptr = slice_get(bvh, node)
+    when __sdf_bvh_need(__sdf_bvh_box_dist(np, x, y, z), *(best as *F64)) == 1:
+        return
+    let left: I32 = ptr_read_i32(ptr_add(np, 24))
+    let right: I32 = ptr_read_i32(ptr_add(np, 28))
+    when left < 0:
+        let tmp: Ptr = ptr_add(scratch, (SDF_MAX_DEPTH + 1) * 16)
+        let sub: I32 = ptr_read_i32(ptr_add(np, 32))
+        let d: F64 = SDF_FAR
+        when sub >= 0:
+            let da: F64 = __sdf_eval_node(ns, right, x, y, z, 0, scratch, tmp)
+            let db: F64 = __sdf_eval_node(ns, sub, x, y, z, 0, scratch, ptr_add(tmp, 16))
+            d = __sdf_max(da, SDF_ZERO - db)
+        else:
+            d = __sdf_eval_node(ns, right, x, y, z, 0, scratch, tmp)
+        when d < *(best as *F64):
+            *(best as *F64) = d
+        return
+    let bd_l: F64 = __sdf_bvh_box_dist(slice_get(bvh, left), x, y, z)
+    let bd_r: F64 = __sdf_bvh_box_dist(slice_get(bvh, right), x, y, z)
+    when bd_l <= bd_r:
+        __sdf_bvh_dist(ns, bvh, left, x, y, z, best, scratch, depth + 1)
+        when __sdf_bvh_need(bd_r, *(best as *F64)) == 0:
+            __sdf_bvh_dist(ns, bvh, right, x, y, z, best, scratch, depth + 1)
+    else:
+        __sdf_bvh_dist(ns, bvh, right, x, y, z, best, scratch, depth + 1)
+        when __sdf_bvh_need(bd_l, *(best as *F64)) == 0:
+            __sdf_bvh_dist(ns, bvh, left, x, y, z, best, scratch, depth + 1)
+    return
+
+fn __sdf_ao_bvh(w: Ptr, bvh: HubSlice, ns: HubSlice, x: F64, y: F64, z: F64, nx: F64, ny: F64, nz: F64, state: Ptr) -> F64:
+    let n: I32 = slice_len(bvh)
+    when n <= 0:
+        return SDF_ONE
+    let scratch: Ptr = ptr_add(state, 64)
+    let bestv: Ptr = state
+    let occ: F64 = SDF_ZERO
+    let h: F64 = 0.03 as F64
+    let i: I32 = 0
+    loop:
+        when i >= 4:
+            break
+        *(bestv as *F64) = SDF_FAR
+        __sdf_bvh_dist(ns, bvh, n - 1, x + nx * h, y + ny * h, z + nz * h, bestv, scratch, 0)
+        let d: F64 = *(bestv as *F64)
+        let gap: F64 = h - d
+        when gap > SDF_ZERO:
+            occ = occ + gap
+        h = h * (2.0 as F64)
+        i = i + 1
+    return __sdf_clamp(SDF_ONE - occ * (1.4 as F64), 0.15 as F64, SDF_ONE)
+
+fn __sdf_shadow_bvh(w: Ptr, bvh: HubSlice, ox: F64, oy: F64, oz: F64, nx: F64, ny: F64, nz: F64, lx: F64, ly: F64, lz: F64, maxd: F64, state: Ptr, aux: Ptr) -> F64:
+    let n: I32 = slice_len(bvh)
+    when n <= 0:
+        return SDF_ONE
+    # 太阳方向的正交基 u/v（避免和 up 平行）
+    let ux: F64 = SDF_ZERO
+    let uy: F64 = SDF_ZERO
+    let uz: F64 = SDF_ZERO
+    when __sdf_abs(ly) < 0.9 as F64:
+        ux = 0.0 as F64 - lz
+        uy = SDF_ZERO
+        uz = lx
+    else:
+        ux = 1.0 as F64
+        uy = SDF_ZERO
+        uz = SDF_ZERO
+    let ul: F64 = __sdf_len3(ux, uy, uz)
+    ux = ux / ul
+    uy = uy / ul
+    uz = uz / ul
+    let vx: F64 = ly * uz - lz * uy
+    let vy: F64 = lz * ux - lx * uz
+    let vz: F64 = lx * uy - ly * ux
+    let ax: F64 = ox + nx * (0.003 as F64)
+    let ay: F64 = oy + ny * (0.003 as F64)
+    let az: F64 = oz + nz * (0.003 as F64)
+    let r: F64 = 0.085 as F64
+    let hits: I32 = 0
+    let k: I32 = 0
+    loop:
+        when k >= 4:
+            break
+        let tu: F64 = SDF_ZERO
+        let tv: F64 = SDF_ZERO
+        when k == 0:
+            tu = r
+        when k == 1:
+            tv = r
+        when k == 2:
+            tu = 0.0 as F64 - r
+        when k == 3:
+            tv = 0.0 as F64 - r
+        let dx: F64 = lx + ux * tu + vx * tv
+        let dy: F64 = ly + uy * tu + vy * tv
+        let dz: F64 = lz + uz * tu + vz * tv
+        let dl: F64 = __sdf_len3(dx, dy, dz)
+        let rc: I32 = __sdf_world_trace_root_bvh_r(w, bvh, ax, ay, az, dx / dl, dy / dl, dz / dl, maxd, 48, aux, state)
+        when rc == 1:
+            hits = hits + 1
+        k = k + 1
+    return SDF_ONE - (hits as F64) * 0.25 as F64
+
+fn __sdf_shade_bvh(w: Ptr, bvh: HubSlice, ns: HubSlice, root: I32, x: F64, y: F64, z: F64, nx: F64, ny: F64, nz: F64, node: I32, vx: F64, vy: F64, vz: F64, state: Ptr, aux: Ptr, out: Ptr) -> Void:
+    let mat: I32 = __sdf_material_deep(ns, node)
+    let ar: F64 = sdf_material_albedo_r(w, mat)
+    let ag: F64 = sdf_material_albedo_g(w, mat)
+    let ab: F64 = sdf_material_albedo_b(w, mat)
+    let em: F64 = sdf_material_emissive(w, mat)
+    let sx: F64 = __sdf_f32(w, 132) as F64
+    let sy: F64 = __sdf_f32(w, 136) as F64
+    let sz: F64 = __sdf_f32(w, 140) as F64
+    let sl: F64 = __sdf_len3(sx, sy, sz)
+    when sl == SDF_ZERO:
+        sx = 0.0 as F64
+        sy = 1.0 as F64
+        sz = 0.0 as F64
+        sl = 1.0 as F64
+    sx = sx / sl
+    sy = sy / sl
+    sz = sz / sl
+    let diff: F64 = __sdf_max(nx * sx + ny * sy + nz * sz, SDF_ZERO)
+    let sh: F64 = SDF_ONE
+    let ao: F64 = SDF_ONE
+    when SDF_FAST_SHADE == 0:
+        sh = __sdf_shadow_bvh(w, bvh, x, y, z, nx, ny, nz, sx, sy, sz, 6.0 as F64, state, aux)
+        ao = __sdf_ao_bvh(w, bvh, ns, x, y, z, nx, ny, nz, state)
+    let amb: F64 = __sdf_f32(w, 128) as F64
+    let sun_i: F64 = __sdf_f32(w, 144) as F64
+    let sky_t: F64 = __sdf_clamp(ny * (0.5 as F64) + (0.5 as F64), SDF_ZERO, SDF_ONE)
+    let sky_amb: F64 = amb * ((0.60 as F64) + (0.40 as F64) * sky_t)
+    let fill: F64 = __sdf_max(nx * (0.0 as F64 - sx) + ny * (0.35 as F64) + nz * (0.0 as F64 - sz), SDF_ZERO) * ((0.16 as F64) * sun_i)
+    let lit: F64 = sky_amb * ao + diff * sh * sun_i + fill * ao
+    let rough: F64 = sdf_material_rough(w, mat)
+    let metal: F64 = sdf_material_metal(w, mat)
+    let hx: F64 = sx + vx
+    let hy: F64 = sy + vy
+    let hz: F64 = sz + vz
+    let hl: F64 = __sdf_len3(hx, hy, hz)
+    let spec: F64 = SDF_ZERO
+    when hl > SDF_ZERO:
+        let ndh: F64 = __sdf_max((nx * hx + ny * hy + nz * hz) / hl, SDF_ZERO)
+        let shin: I32 = (8.0 as F64 + (SDF_ONE - rough) * 120.0 as F64) as I32
+        let f0: F64 = 0.04 as F64 + 0.96 as F64 * metal
+        spec = f0 * __sdf_pow(ndh, shin) * sh * sun_i
+    let tint: F64 = SDF_ONE - metal
+    let ndv: F64 = __sdf_max(nx * vx + ny * vy + nz * vz, SDF_ZERO)
+    let rvx: F64 = vx - (2.0 as F64) * ndv * nx
+    let rvy: F64 = vy - (2.0 as F64) * ndv * ny
+    let rvz: F64 = vz - (2.0 as F64) * ndv * nz
+    let sky: HubSdfVec3 = __sdf_sky(rvx, rvy, rvz, sx, sy, sz)
+    let fres: F64 = 0.04 as F64 + 0.96 as F64 * __sdf_pow(SDF_ONE - ndv, 5)
+    let refl: F64 = metal * (0.25 as F64 + 0.75 as F64 * fres)
+    let rim: F64 = __sdf_pow((1.0 as F64) - ndv, 3) * (0.55 as F64)
+    __sdf_set(out, 0, __sdf_clamp(ar * lit + ar * em + spec * (tint + metal * ar) + sky.x * refl + rim * (0.16 as F64), SDF_ZERO, SDF_ONE))
+    __sdf_set(out, 8, __sdf_clamp(ag * lit + ag * em + spec * (tint + metal * ag) + sky.y * refl + rim * (0.38 as F64), SDF_ZERO, SDF_ONE))
+    __sdf_set(out, 16, __sdf_clamp(ab * lit + ab * em + spec * (tint + metal * ab) + sky.z * refl + rim * (0.80 as F64), SDF_ZERO, SDF_ONE))
 
 # ================================================================
 # 二十四、BVH 正交投影：node-level root BVH 接入 sdf_project
@@ -7275,6 +7602,9 @@ fn sdf_project_bvh(w: Ptr, dx: F64, dy: F64, dz: F64, ux: F64, uy: F64, uz: F64,
     let bvh: HubSlice = sdf_bvh_build_root(w)
     let ho: Ptr = ptr_calloc(5, 8)
     let sh: Ptr = ptr_calloc(3, 8)
+    let nrm: Ptr = ptr_calloc(3, 8)
+    let state: Ptr = ptr_calloc(1, SDF_BVH_STATE_BYTES as U64)
+    let aux: Ptr = ptr_calloc(5, 8)
     let y: I32 = 0
     loop:
         when y >= height:
@@ -7288,7 +7618,7 @@ fn sdf_project_bvh(w: Ptr, dx: F64, dy: F64, dz: F64, ux: F64, uy: F64, uz: F64,
             let ox: F64 = bx0 + rnx * u * extent * asp + ux2 * v * extent
             let oy: F64 = by0 + rny * u * extent * asp + uy2 * v * extent
             let oz: F64 = bz0 + rnz * u * extent * asp + uz2 * v * extent
-            let hit: I32 = sdf_world_trace_root_bvh(w, bvh, ox, oy, oz, fx, fy, fz, 400.0 as F64, steps, ho)
+            let hit: I32 = __sdf_world_trace_root_bvh_r(w, bvh, ox, oy, oz, fx, fy, fz, 400.0 as F64, steps, ho, state)
             let cr: U8 = 0 as U8
             let cg: U8 = 0 as U8
             let cb: U8 = 0 as U8
@@ -7308,13 +7638,14 @@ fn sdf_project_bvh(w: Ptr, dx: F64, dy: F64, dz: F64, ux: F64, uy: F64, uz: F64,
                     let px: F64 = ox + fx * t2
                     let py: F64 = oy + fy * t2
                     let pz: F64 = oz + fz * t2
-                    let nrm: Ptr = ptr_calloc(3, 8)
-                    sdf_normal(ns, root, px, py, pz, nrm)
+                    let leaf_root: I32 = ptr_read_i32(ptr_add(ho, 36))
+                    when leaf_root < 0:
+                        leaf_root = root
+                    sdf_normal(ns, leaf_root, px, py, pz, nrm)
                     let hnode: I32 = ptr_read_i32(ptr_add(ho, 32))
                     when hnode < 0:
                         hnode = root
-                    __sdf_shade(w, px, py, pz, __sdf_f64(nrm, 0), __sdf_f64(nrm, 8), __sdf_f64(nrm, 16), hnode, 0.0 - fx, 0.0 - fy, 0.0 - fz, sh)
-                    ptr_free(nrm)
+                    __sdf_shade_bvh(w, bvh, ns, root, px, py, pz, __sdf_f64(nrm, 0), __sdf_f64(nrm, 8), __sdf_f64(nrm, 16), hnode, 0.0 - fx, 0.0 - fy, 0.0 - fz, state, aux, sh)
                     cr = __sdf_to_u8(__sdf_f64(sh, 0))
                     cg = __sdf_to_u8(__sdf_f64(sh, 8))
                     cb = __sdf_to_u8(__sdf_f64(sh, 16))
@@ -7325,6 +7656,9 @@ fn sdf_project_bvh(w: Ptr, dx: F64, dy: F64, dz: F64, ux: F64, uy: F64, uz: F64,
     slice_free(bvh)
     ptr_free(ho)
     ptr_free(sh)
+    ptr_free(nrm)
+    ptr_free(state)
+    ptr_free(aux)
     return 0
 
 # ================================================================
@@ -7377,6 +7711,9 @@ fn sdf_project_persp_bvh(w: Ptr, cam: Ptr, img: HubImage, mode: I32, steps: I32)
     let bvh: HubSlice = sdf_bvh_build_root(w)
     let ho: Ptr = ptr_calloc(5, 8)
     let sh: Ptr = ptr_calloc(3, 8)
+    let nrm: Ptr = ptr_calloc(3, 8)
+    let state: Ptr = ptr_calloc(1, SDF_BVH_STATE_BYTES as U64)
+    let aux: Ptr = ptr_calloc(5, 8)
     let y: I32 = 0
     loop:
         when y >= height:
@@ -7394,7 +7731,7 @@ fn sdf_project_persp_bvh(w: Ptr, cam: Ptr, img: HubImage, mode: I32, steps: I32)
             dx = dx / dl
             dy = dy / dl
             dz = dz / dl
-            let hit: I32 = sdf_world_trace_root_bvh(w, bvh, cx, cy, cz, dx, dy, dz, 400.0 as F64, steps, ho)
+            let hit: I32 = __sdf_world_trace_root_bvh_r(w, bvh, cx, cy, cz, dx, dy, dz, 400.0 as F64, steps, ho, state)
             let cr: U8 = 0 as U8
             let cg: U8 = 0 as U8
             let cb: U8 = 0 as U8
@@ -7414,13 +7751,14 @@ fn sdf_project_persp_bvh(w: Ptr, cam: Ptr, img: HubImage, mode: I32, steps: I32)
                     let px: F64 = cx + dx * t2
                     let py: F64 = cy + dy * t2
                     let pz: F64 = cz + dz * t2
-                    let nrm: Ptr = ptr_calloc(3, 8)
-                    sdf_normal(ns, root, px, py, pz, nrm)
+                    let leaf_root: I32 = ptr_read_i32(ptr_add(ho, 36))
+                    when leaf_root < 0:
+                        leaf_root = root
+                    sdf_normal(ns, leaf_root, px, py, pz, nrm)
                     let hnode: I32 = ptr_read_i32(ptr_add(ho, 32))
                     when hnode < 0:
                         hnode = root
-                    __sdf_shade(w, px, py, pz, __sdf_f64(nrm, 0), __sdf_f64(nrm, 8), __sdf_f64(nrm, 16), hnode, 0.0 - dx, 0.0 - dy, 0.0 - dz, sh)
-                    ptr_free(nrm)
+                    __sdf_shade_bvh(w, bvh, ns, root, px, py, pz, __sdf_f64(nrm, 0), __sdf_f64(nrm, 8), __sdf_f64(nrm, 16), hnode, 0.0 - dx, 0.0 - dy, 0.0 - dz, state, aux, sh)
                     cr = __sdf_to_u8(__sdf_f64(sh, 0))
                     cg = __sdf_to_u8(__sdf_f64(sh, 8))
                     cb = __sdf_to_u8(__sdf_f64(sh, 16))
@@ -7431,6 +7769,9 @@ fn sdf_project_persp_bvh(w: Ptr, cam: Ptr, img: HubImage, mode: I32, steps: I32)
     slice_free(bvh)
     ptr_free(ho)
     ptr_free(sh)
+    ptr_free(nrm)
+    ptr_free(state)
+    ptr_free(aux)
     return 0
 
 # ================================================================
@@ -7745,11 +8086,8 @@ fn sdf_world_model_find_name(w: Ptr, name: Ptr) -> I32:
     return 0 - 1
 
 # ASCII STL（顶点 + 面法线）
-fn sdf_to_stl_ascii(w: Ptr, res: I32, path: Ptr) -> I32:
-    when w == 0 as Ptr || path == 0 as Ptr || res < 4 || res > 256:
-        return 0 - 1
-    let m: Ptr = sdf_to_mesh_weld(w, res)
-    when m == 0 as Ptr:
+fn sdf_mesh_to_stl_ascii(m: Ptr, path: Ptr) -> I32:
+    when m == 0 as Ptr || path == 0 as Ptr:
         return 0 - 1
     let nt: I32 = hub_mesh_tri_count(m)
     let b: HubBuffer = buffer_create(8192)
@@ -7823,6 +8161,16 @@ fn sdf_to_stl_ascii(w: Ptr, res: I32, path: Ptr) -> I32:
     ptr_free(ap)
     ptr_free(bp)
     ptr_free(cp)
+    return rc
+
+# 兼容入口：从世界直接网格化（weld）后写出。
+fn sdf_to_stl_ascii(w: Ptr, res: I32, path: Ptr) -> I32:
+    when w == 0 as Ptr || path == 0 as Ptr || res < 4 || res > 256:
+        return 0 - 1
+    let m: Ptr = sdf_to_mesh_weld(w, res)
+    when m == 0 as Ptr:
+        return 0 - 1
+    let rc: I32 = sdf_mesh_to_stl_ascii(m, path)
     hub_mesh_free(m)
     return rc
 # ================================================================

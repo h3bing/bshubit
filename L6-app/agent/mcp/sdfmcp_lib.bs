@@ -46,7 +46,13 @@ const SDFM_MAT_BYTES = 24
 const SDFM_SYM_ENTRY = 80       # name[64] + kind@64 + value@68 + fp@72
 const SDFM_SYM_CAP = 8192
 const SDFM_MAX_OPS = 512
+const SDFM_MAX_ARRAY = 2048       # 单个 array / *_all 最多生成的实例或引用数
+const SDFM_RED_UNION = 1
+const SDFM_RED_INTERSECT = 2
+const SDFM_RED_SMOOTH_UNION = 3
+const SDFM_RED_SUBTRACT = 4
 const SDFM_PI = 3.141592653589793
+const SDFM_MAX_VARS = 128
 
 # 错误码（回执里的 code 字段由 sdfm_code_name 翻译）
 const SDFM_E_ARGS = 1
@@ -86,6 +92,14 @@ let SDFM_LOG_TOOL: Ptr = 0 as Ptr
 let SDFM_PROG_A: Ptr = 0 as Ptr
 let SDFM_PROG_H: U64 = 0 as U64
 let SDFM_PROG_ON: I32 = 0
+let SDFM_VN: Ptr = 0 as Ptr         # 128 × Ptr：let 变量名（指向当前请求 IR 文本）
+let SDFM_VV: Ptr = 0 as Ptr         # 128 × F64：let 变量值
+let SDFM_NV: I32 = 0
+let SDFM_EXPR_S: Ptr = 0 as Ptr
+let SDFM_EXPR_I: I32 = 0
+let SDFM_EXPR_N: I32 = 0
+let SDFM_EXPR_ERR: I32 = 0
+let SDFM_EXPR_KEY: Ptr = "value" as Ptr
 
 # ----------------------------------------------------------------
 # 二、错误通道（BS 没有多返回值：错误细节放进程级全局，回执一次取走）
@@ -555,6 +569,246 @@ fn sdfm_mat_lookup(name: Ptr) -> I32:
 # 四、JSON 读取助手（IR arena 上的类型化取值；错误写进全局通道）
 # ----------------------------------------------------------------
 
+# ----------------------------------------------------------------
+# 参数化变量与数值表达式：$NAME / $R*2+1 / sin($A) / pi
+# 只在单次 build 批次内存活，批次结束（含失败回退）即释放。
+# ----------------------------------------------------------------
+
+fn sdfm_vars_reset() -> Void:
+    sdfm_vars_free()
+    SDFM_VN = ptr_calloc(SDFM_MAX_VARS as U64, 8 as U64)
+    SDFM_VV = ptr_calloc(SDFM_MAX_VARS as U64, 8 as U64)
+    SDFM_NV = 0
+    return
+
+fn sdfm_vars_free() -> Void:
+    when SDFM_VN != 0 as Ptr:
+        ptr_free(SDFM_VN)
+        SDFM_VN = 0 as Ptr
+    when SDFM_VV != 0 as Ptr:
+        ptr_free(SDFM_VV)
+        SDFM_VV = 0 as Ptr
+    SDFM_NV = 0
+    return
+
+fn sdfm_var_find(name: Ptr) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= SDFM_NV:
+            break
+        let nm: Ptr = *(ptr_add(SDFM_VN, i * 8) as *Ptr)
+        when hub_str_eq(nm, name) == true:
+            return i
+        i = i + 1
+    return 0 - 1
+
+fn sdfm_var_put(name: Ptr, v: F64) -> I32:
+    when SDFM_VN == 0 as Ptr:
+        sdfm_vars_reset()
+    let i: I32 = sdfm_var_find(name)
+    when i < 0:
+        when SDFM_NV >= SDFM_MAX_VARS:
+            sdfm_fail(SDFM_E_LIMIT, "id", "too many let variables (max 128)" as Ptr)
+            return 0 - 1
+        i = SDFM_NV
+        *(ptr_add(SDFM_VN, i * 8) as *Ptr) = name
+        SDFM_NV = SDFM_NV + 1
+    *(ptr_add(SDFM_VV, i * 8) as *F64) = v
+    return 0
+
+fn sdfm_ex_ch() -> I32:
+    when SDFM_EXPR_I >= SDFM_EXPR_N:
+        return 0
+    return ptr_read_u8(ptr_add(SDFM_EXPR_S, SDFM_EXPR_I)) as I32
+
+fn sdfm_ex_ws() -> Void:
+    loop:
+        let c: I32 = sdfm_ex_ch()
+        when !(c == 32 || c == 9):
+            break
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+    return
+
+fn sdfm_ex_ident(out: Ptr, cap: I32) -> Void:
+    let n: I32 = 0
+    loop:
+        when n >= cap - 1:
+            break
+        let c: I32 = sdfm_ex_ch()
+        when !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95):
+            break
+        ptr_write_u8(ptr_add(out, n), c as U8)
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        n = n + 1
+    ptr_write_u8(ptr_add(out, n), 0 as U8)
+    return
+
+fn sdfm_ex_number() -> F64:
+    let v: F64 = 0.0
+    let dig: I32 = 0
+    loop:
+        let c: I32 = sdfm_ex_ch()
+        when c < 48 || c > 57:
+            break
+        v = v * 10.0 + (c - 48) as F64
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        dig = dig + 1
+    when sdfm_ex_ch() == 46:
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        let frac: F64 = 0.1
+        loop:
+            let c2: I32 = sdfm_ex_ch()
+            when c2 < 48 || c2 > 57:
+                break
+            v = v + (c2 - 48) as F64 * frac
+            frac = frac * 0.1
+            SDFM_EXPR_I = SDFM_EXPR_I + 1
+            dig = dig + 1
+    when dig == 0:
+        SDFM_EXPR_ERR = 1
+        return 0.0
+    let ec: I32 = sdfm_ex_ch()
+    when ec == 101 || ec == 69:
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        let esign: I32 = 1
+        let sc: I32 = sdfm_ex_ch()
+        when sc == 45:
+            esign = 0 - 1
+            SDFM_EXPR_I = SDFM_EXPR_I + 1
+        else when sc == 43:
+            SDFM_EXPR_I = SDFM_EXPR_I + 1
+        let ev: I32 = 0
+        loop:
+            let dc: I32 = sdfm_ex_ch()
+            when dc < 48 || dc > 57:
+                break
+            ev = ev * 10 + (dc - 48)
+            SDFM_EXPR_I = SDFM_EXPR_I + 1
+        let k: I32 = 0
+        loop:
+            when k >= ev:
+                break
+            when esign > 0:
+                v = v * 10.0
+            else:
+                v = v * 0.1
+            k = k + 1
+    return v
+
+fn sdfm_ex_atom() -> F64:
+    sdfm_ex_ws()
+    let c: I32 = sdfm_ex_ch()
+    when c == 43:
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        return sdfm_ex_atom()
+    when c == 45:
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        return 0.0 - sdfm_ex_atom()
+    when c == 40:
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        let v: F64 = sdfm_ex_expr(1)
+        sdfm_ex_ws()
+        when sdfm_ex_ch() != 41:
+            SDFM_EXPR_ERR = 1
+        else:
+            SDFM_EXPR_I = SDFM_EXPR_I + 1
+        return v
+    when c == 36:
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        let nm: HubSlice = slice_create(1, 64)
+        sdfm_ex_ident(nm.data, 64)
+        let iv: I32 = sdfm_var_find(nm.data)
+        let res: F64 = 0.0
+        when iv < 0:
+            SDFM_EXPR_ERR = 1
+        else:
+            res = *(ptr_add(SDFM_VV, iv * 8) as *F64)
+        slice_free(nm)
+        return res
+    when (c >= 48 && c <= 57) || c == 46:
+        return sdfm_ex_number()
+    when (c >= 65 && c <= 90) || (c >= 97 && c <= 122):
+        let id: HubSlice = slice_create(1, 32)
+        sdfm_ex_ident(id.data, 32)
+        let name: Ptr = id.data
+        sdfm_ex_ws()
+        let res2: F64 = 0.0
+        when sdfm_ex_ch() == 40:
+            # 单参数函数：sin/cos/sqrt/abs/deg/rad
+            SDFM_EXPR_I = SDFM_EXPR_I + 1
+            let arg: F64 = sdfm_ex_expr(1)
+            sdfm_ex_ws()
+            when sdfm_ex_ch() != 41:
+                SDFM_EXPR_ERR = 1
+            else:
+                SDFM_EXPR_I = SDFM_EXPR_I + 1
+            when hub_str_eq(name, "sin" as Ptr) == true:
+                res2 = hub_sin(arg)
+            else when hub_str_eq(name, "cos" as Ptr) == true:
+                res2 = hub_cos(arg)
+            else when hub_str_eq(name, "sqrt" as Ptr) == true:
+                res2 = hub_sqrt(arg)
+            else when hub_str_eq(name, "abs" as Ptr) == true:
+                res2 = arg
+                when res2 < 0.0:
+                    res2 = 0.0 - res2
+            else when hub_str_eq(name, "deg" as Ptr) == true:
+                res2 = arg * 180.0 / SDFM_PI
+            else when hub_str_eq(name, "rad" as Ptr) == true:
+                res2 = arg * SDFM_PI / 180.0
+            else:
+                SDFM_EXPR_ERR = 1
+        else when hub_str_eq(name, "pi" as Ptr) == true:
+            res2 = SDFM_PI
+        else when hub_str_eq(name, "e" as Ptr) == true:
+            res2 = 2.718281828459045
+        else:
+            SDFM_EXPR_ERR = 1
+        slice_free(id)
+        return res2
+    SDFM_EXPR_ERR = 1
+    return 0.0
+
+fn sdfm_ex_expr(minp: I32) -> F64:
+    let lhs: F64 = sdfm_ex_atom()
+    loop:
+        sdfm_ex_ws()
+        let c: I32 = sdfm_ex_ch()
+        let prec: I32 = 0
+        when c == 43 || c == 45:
+            prec = 1
+        when c == 42 || c == 47:
+            prec = 2
+        when prec == 0 || prec < minp:
+            break
+        SDFM_EXPR_I = SDFM_EXPR_I + 1
+        let rhs: F64 = sdfm_ex_expr(prec + 1)
+        when c == 43:
+            lhs = lhs + rhs
+        else when c == 45:
+            lhs = lhs - rhs
+        else when c == 42:
+            lhs = lhs * rhs
+        else:
+            when rhs == 0.0:
+                SDFM_EXPR_ERR = 1
+            else:
+                lhs = lhs / rhs
+    return lhs
+
+fn sdfm_expr_eval(s: Ptr) -> F64:
+    SDFM_EXPR_S = s
+    SDFM_EXPR_I = 0
+    SDFM_EXPR_N = hub_strlen(s)
+    SDFM_EXPR_ERR = 0
+    let v: F64 = sdfm_ex_expr(1)
+    sdfm_ex_ws()
+    when SDFM_EXPR_ERR == 0 && SDFM_EXPR_I < SDFM_EXPR_N:
+        SDFM_EXPR_ERR = 1
+    when SDFM_EXPR_ERR != 0:
+        sdfm_fail(SDFM_E_ARGS, SDFM_EXPR_KEY, hub_format("bad numeric expression '%s'" as Ptr, s) as Ptr)
+    return v
+
 fn sdfm_field(a: Ptr, mh: U64, key: Ptr) -> U64:
     when mh == 0 as U64:
         return 0 as U64
@@ -562,14 +816,21 @@ fn sdfm_field(a: Ptr, mh: U64, key: Ptr) -> U64:
 
 fn sdfm_is_num(a: Ptr, h: U64) -> Bool:
     let k: U8 = ir_kind(a, h)
-    return k == IR_KIND_INT || k == IR_KIND_FLOAT
+    when k == IR_KIND_INT || k == IR_KIND_FLOAT:
+        return true
+    when k == IR_KIND_TEXT:
+        return hub_strlen(ir_text_of(a, h)) > 0
+    return false
 
 fn sdfm_num_of(a: Ptr, h: U64) -> F64:
     when ir_kind(a, h) == IR_KIND_INT:
         return ir_int_of(a, h) as F64
+    when ir_kind(a, h) == IR_KIND_TEXT:
+        return sdfm_expr_eval(ir_text_of(a, h))
     return ir_float_of(a, h)
 
 fn sdfm_req_num(a: Ptr, mh: U64, key: Ptr) -> F64:
+    SDFM_EXPR_KEY = key
     let h: U64 = sdfm_field(a, mh, key)
     when h == 0 as U64:
         sdfm_fail(SDFM_E_MISS, key, "missing required number" as Ptr)
@@ -580,6 +841,7 @@ fn sdfm_req_num(a: Ptr, mh: U64, key: Ptr) -> F64:
     return sdfm_num_of(a, h)
 
 fn sdfm_opt_num(a: Ptr, mh: U64, key: Ptr, dflt: F64) -> F64:
+    SDFM_EXPR_KEY = key
     let h: U64 = sdfm_field(a, mh, key)
     when h == 0 as U64:
         return dflt
@@ -589,13 +851,16 @@ fn sdfm_opt_num(a: Ptr, mh: U64, key: Ptr, dflt: F64) -> F64:
     return sdfm_num_of(a, h)
 
 fn sdfm_opt_int(a: Ptr, mh: U64, key: Ptr, dflt: I32) -> I32:
+    SDFM_EXPR_KEY = key
     let h: U64 = sdfm_field(a, mh, key)
     when h == 0 as U64:
         return dflt
-    when ir_kind(a, h) != IR_KIND_INT:
-        sdfm_fail(SDFM_E_TYPE, key, "expected an integer" as Ptr)
-        return dflt
-    return ir_int_of(a, h) as I32
+    when ir_kind(a, h) == IR_KIND_INT:
+        return ir_int_of(a, h) as I32
+    when sdfm_is_num(a, h):
+        return sdfm_expr_eval(ir_text_of(a, h)) as I32
+    sdfm_fail(SDFM_E_TYPE, key, "expected an integer" as Ptr)
+    return dflt
 
 fn sdfm_opt_bool(a: Ptr, mh: U64, key: Ptr, dflt: I32) -> I32:
     let h: U64 = sdfm_field(a, mh, key)
@@ -623,6 +888,7 @@ fn sdfm_opt_text(a: Ptr, mh: U64, key: Ptr) -> Ptr:
     return ir_text_of(a, h)
 
 fn sdfm_vec_at(a: Ptr, h: U64, key: Ptr, need: I32, out: Ptr) -> I32:
+    SDFM_EXPR_KEY = key
     when ir_kind(a, h) != IR_KIND_SEQ:
         sdfm_fail(SDFM_E_TYPE, key, "expected an array of numbers" as Ptr)
         return 0 - 1
@@ -1834,12 +2100,454 @@ fn sdfm_node_commit(a: Ptr, mh: U64, idx: I32) -> I32:
 # 十二、单个操作分派 + 整批应用
 # ----------------------------------------------------------------
 
+# ----------------------------------------------------------------
+# 十二·五、参数化宏操作：有限阵列与平衡布尔归约
+#
+# 大模型写扁平操作表时，20 齿齿轮 / 64 孔阵列若逐条展开成串行布尔链，
+# 会同时撞上 token 膨胀、512 op 上限与深层布尔的数值不稳定。
+# 这一层把 4 个宏 op 展开成现有内核节点：
+#   array{a,count,step|mode=radial...,combine,id?}
+#   union_all{a[],b[]?,id?} / intersect_all{...} / subtract_all{a,b[],id?}
+# 布尔归约走平衡二叉树（深度 O(log N) 而非 O(N)），数学上与串行等价，
+# 且不引入新的节点类型，事务/指纹/undo/回退全部沿用原机制。
+# ----------------------------------------------------------------
+
+fn sdfm_macro_commit(made: HubSlice, idx: I32, id: Ptr) -> I32:
+    when idx < 0:
+        sdfm_kernel_guard()
+        return 0 - 1
+    when id != 0 as Ptr:
+        when sdfm_node_def(id, idx) < 0:
+            return 0 - 1
+    let aname: Ptr = hub_format("n%d" as Ptr, idx) as Ptr
+    let nn: I32 = sdfm_auto_def(SDFM_SYM, SDFM_NSYM, aname, SDFM_K_NODE, idx, sdfm_node_fp(idx))
+    when nn < 0:
+        return 0 - 1
+    SDFM_NSYM = nn
+    let shown: Ptr = aname
+    when id != 0 as Ptr:
+        shown = id
+    sdfm_made_push(made, shown, SDFM_K_NODE, idx)
+    return idx
+
+# 解析节点引用数组（也接受单个 id / 下标作为 1 项），写入 I32 数组 out。
+fn sdfm_ref_list(a: Ptr, mh: U64, key: Ptr, out: Ptr, maxn: I32) -> I32:
+    let h: U64 = sdfm_field(a, mh, key)
+    when h == 0 as U64:
+        sdfm_fail(SDFM_E_MISS, key, "missing node reference list" as Ptr)
+        return 0 - 1
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, h) as I32
+        when n < 1:
+            sdfm_fail(SDFM_E_ARGS, key, "reference list must not be empty" as Ptr)
+            return 0 - 1
+        when n > maxn:
+            sdfm_fail(SDFM_E_LIMIT, key, hub_format("too many references (max %d)" as Ptr, maxn) as Ptr)
+            return 0 - 1
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let ch: U64 = ir_child_at(a, h, i)
+            let ck: U8 = ir_kind(a, ch)
+            let idx: I32 = 0 - 1
+            when ck == IR_KIND_TEXT:
+                idx = sdfm_node_lookup(ir_text_of(a, ch))
+                when idx < 0:
+                    sdfm_note_field(key)
+                    sdfm_fail(SDFM_E_REF, key, hub_format("unknown node id '%s'" as Ptr, ir_text_of(a, ch)) as Ptr)
+                    return 0 - 1
+            else when ck == IR_KIND_INT:
+                idx = ir_int_of(a, ch) as I32
+                let ns: HubSlice = sdf_world_nodes(SDFM_W)
+                when idx < 0 || idx >= slice_len(ns):
+                    sdfm_fail(SDFM_E_REF, key, "node index out of range" as Ptr)
+                    return 0 - 1
+            else:
+                sdfm_fail(SDFM_E_TYPE, key, "expected an id string or a node index" as Ptr)
+                return 0 - 1
+            ptr_write_i32(ptr_add(out, i * 4), idx)
+            i = i + 1
+        return n
+    let one: I32 = 0 - 1
+    when k == IR_KIND_TEXT:
+        one = sdfm_node_lookup(ir_text_of(a, h))
+        when one < 0:
+            sdfm_note_field(key)
+            sdfm_fail(SDFM_E_REF, key, hub_format("unknown node id '%s'" as Ptr, ir_text_of(a, h)) as Ptr)
+            return 0 - 1
+    else when k == IR_KIND_INT:
+        one = ir_int_of(a, h) as I32
+        let ns2: HubSlice = sdf_world_nodes(SDFM_W)
+        when one < 0 || one >= slice_len(ns2):
+            sdfm_fail(SDFM_E_REF, key, "node index out of range" as Ptr)
+            return 0 - 1
+    else:
+        sdfm_fail(SDFM_E_TYPE, key, "expected an id string, a node index, or an array of them" as Ptr)
+        return 0 - 1
+    ptr_write_i32(out, one)
+    return 1
+
+# 平衡树归约：nodes 是长度 n 的 I32 节点下标数组；每轮两两合并，奇数余项带入下一轮。
+fn sdfm_reduce(made: HubSlice, nodes: Ptr, n: I32, kind: I32, k: F64) -> I32:
+    let cur: Ptr = nodes
+    let buf: Ptr = ptr_calloc(n as U64, 4)
+    let cnt: I32 = n
+    loop:
+        when cnt <= 1:
+            break
+        let outn: I32 = 0
+        let i: I32 = 0
+        loop:
+            when i >= cnt:
+                break
+            when i + 1 < cnt:
+                let x: I32 = ptr_read_i32(ptr_add(cur, i * 4))
+                let y: I32 = ptr_read_i32(ptr_add(cur, (i + 1) * 4))
+                let z: I32 = 0 - 1
+                when kind == SDFM_RED_UNION:
+                    z = sdf_world_union(SDFM_W, x, y)
+                else when kind == SDFM_RED_INTERSECT:
+                    z = sdf_world_intersect(SDFM_W, x, y)
+                else:
+                    z = sdf_world_smooth_union(SDFM_W, x, y, k)
+                when sdfm_macro_commit(made, z, 0 as Ptr) < 0:
+                    when buf != nodes:
+                        ptr_free(buf)
+                    when cur != nodes:
+                        ptr_free(cur)
+                    return 0 - 1
+                ptr_write_i32(ptr_add(buf, outn * 4), z)
+                outn = outn + 1
+                i = i + 2
+            else:
+                ptr_write_i32(ptr_add(buf, outn * 4), ptr_read_i32(ptr_add(cur, i * 4)))
+                outn = outn + 1
+                i = i + 1
+        let tmp: Ptr = cur
+        cur = buf
+        buf = tmp
+        cnt = outn
+    let root: I32 = ptr_read_i32(cur)
+    # 奇数轮交换后 buf 可能就是调用者的 nodes；只释放自己分配的那块。
+    when buf != nodes:
+        ptr_free(buf)
+    when cur != nodes:
+        ptr_free(cur)
+    return root
+
+fn sdfm_op_array(a: Ptr, mh: U64, made: HubSlice) -> I32:
+    let na: I32 = sdfm_req_ref(a, mh, "a" as Ptr)
+    when sdfm_bad():
+        return 0 - 1
+    let id: Ptr = sdfm_opt_text(a, mh, "id" as Ptr)
+    let mode: Ptr = sdfm_opt_text(a, mh, "mode" as Ptr)
+    when mode == 0 as Ptr:
+        mode = "linear" as Ptr
+    let combine: Ptr = sdfm_opt_text(a, mh, "combine" as Ptr)
+    when combine == 0 as Ptr:
+        combine = "union" as Ptr
+    when sdfm_bad():
+        return 0 - 1
+    let cmode: I32 = 0
+    when hub_str_eq(combine, "none" as Ptr) == true:
+        cmode = 0
+    else when hub_str_eq(combine, "union" as Ptr) == true:
+        cmode = SDFM_RED_UNION
+    else when hub_str_eq(combine, "smooth_union" as Ptr) == true:
+        cmode = SDFM_RED_SMOOTH_UNION
+    else when hub_str_eq(combine, "intersect" as Ptr) == true:
+        cmode = SDFM_RED_INTERSECT
+    else when hub_str_eq(combine, "subtract" as Ptr) == true:
+        cmode = SDFM_RED_SUBTRACT
+    else:
+        sdfm_fail(SDFM_E_ARGS, "combine", "combine must be union|smooth_union|intersect|subtract|none" as Ptr)
+        return 0 - 1
+    let k: F64 = sdfm_opt_num(a, mh, "k" as Ptr, 0.1)
+    when sdfm_bad():
+        return 0 - 1
+
+    # count: 整数 N，或最多 3 元 [nx,ny,nz]
+    let ch: U64 = sdfm_field(a, mh, "count" as Ptr)
+    when ch == 0 as U64:
+        sdfm_fail(SDFM_E_MISS, "count", "array needs count (integer or [nx,ny,nz])" as Ptr)
+        return 0 - 1
+    let cnts: Ptr = ptr_calloc(3, 4)
+    ptr_write_i32(cnts, 1)
+    ptr_write_i32(ptr_add(cnts, 4), 1)
+    ptr_write_i32(ptr_add(cnts, 8), 1)
+    SDFM_EXPR_KEY = "count" as Ptr
+    when sdfm_is_num(a, ch):
+        ptr_write_i32(cnts, sdfm_num_of(a, ch) as I32)
+        when sdfm_bad():
+            ptr_free(cnts)
+            return 0 - 1
+    else when ir_kind(a, ch) == IR_KIND_SEQ:
+        let cn: I32 = ir_child_count(a, ch) as I32
+        when cn < 1 || cn > 3:
+            sdfm_fail(SDFM_E_ARGS, "count", "count array must have 1..3 integers" as Ptr)
+            ptr_free(cnts)
+            return 0 - 1
+        let j: I32 = 0
+        loop:
+            when j >= cn:
+                break
+            let cj: U64 = ir_child_at(a, ch, j)
+            when !sdfm_is_num(a, cj):
+                sdfm_fail(SDFM_E_TYPE, "count", "count elements must be integers" as Ptr)
+                ptr_free(cnts)
+                return 0 - 1
+            ptr_write_i32(ptr_add(cnts, j * 4), sdfm_num_of(a, cj) as I32)
+            when sdfm_bad():
+                ptr_free(cnts)
+                return 0 - 1
+            j = j + 1
+    else:
+        sdfm_fail(SDFM_E_TYPE, "count", "expected an integer or [nx,ny,nz]" as Ptr)
+        ptr_free(cnts)
+        return 0 - 1
+    let nx: I32 = ptr_read_i32(cnts)
+    let ny: I32 = ptr_read_i32(ptr_add(cnts, 4))
+    let nz: I32 = ptr_read_i32(ptr_add(cnts, 8))
+    when nx < 1 || ny < 1 || nz < 1:
+        sdfm_fail(SDFM_E_ARGS, "count", "array counts must be >= 1" as Ptr)
+        ptr_free(cnts)
+        return 0 - 1
+    # 用 I64 求积，避免 nx*ny*nz 在 I32 下溢出后绕过上限检查
+    let total64: I64 = nx as I64 * ny as I64 * nz as I64
+    when total64 > SDFM_MAX_ARRAY as I64 || total64 < 1 as I64:
+        sdfm_fail(SDFM_E_LIMIT, "count", hub_format("array would create %lld instances (max %d)" as Ptr, total64, SDFM_MAX_ARRAY) as Ptr)
+        ptr_free(cnts)
+        return 0 - 1
+    let total: I32 = total64 as I32
+    let radial: I32 = 0
+    when hub_str_eq(mode, "radial" as Ptr) == true:
+        radial = 1
+    else when hub_str_eq(mode, "linear" as Ptr) != true:
+        sdfm_fail(SDFM_E_ARGS, "mode", "array mode must be linear|radial" as Ptr)
+        ptr_free(cnts)
+        return 0 - 1
+    when radial == 1 && (ny != 1 || nz != 1):
+        sdfm_fail(SDFM_E_ARGS, "count", "radial array takes a single integer count" as Ptr)
+        ptr_free(cnts)
+        return 0 - 1
+
+    let nodes: Ptr = ptr_calloc(total as U64, 4)
+    let v: Ptr = ptr_calloc(3, 8)
+    let has_step: I32 = 0
+    let has_start: I32 = 0
+    let step: Ptr = ptr_calloc(3, 8)
+    let start: Ptr = ptr_calloc(3, 8)
+    let center: Ptr = ptr_calloc(3, 8)
+    let radius: F64 = 0.0
+    let start_deg: F64 = 0.0
+    let sweep: F64 = 360.0
+    let ax: F64 = 0.0
+    let ay: F64 = 1.0
+    let az: F64 = 0.0
+    when radial == 0:
+        has_step = sdfm_opt_vec(a, mh, "step" as Ptr, step, 3, 1.0, 0.0, 0.0)
+        has_start = sdfm_opt_vec(a, mh, "start" as Ptr, start, 3, 0.0, 0.0, 0.0)
+        when total > 1 && has_step == 0 && (ny != 1 || nz != 1):
+            sdfm_fail(SDFM_E_MISS, "step", "grid array needs step=[dx,dy,dz]" as Ptr)
+    else:
+        sdfm_opt_vec(a, mh, "center" as Ptr, center, 3, 0.0, 0.0, 0.0)
+        radius = sdfm_opt_num(a, mh, "radius" as Ptr, 0.0)
+        start_deg = sdfm_opt_num(a, mh, "start_deg" as Ptr, 0.0)
+        sweep = sdfm_opt_num(a, mh, "sweep" as Ptr, 360.0)
+        let axis: Ptr = sdfm_opt_text(a, mh, "axis" as Ptr)
+        when axis != 0 as Ptr:
+            when hub_str_eq(axis, "x" as Ptr) == true:
+                ax = 1.0
+                ay = 0.0
+            else when hub_str_eq(axis, "z" as Ptr) == true:
+                ay = 0.0
+                az = 1.0
+            else when hub_str_eq(axis, "y" as Ptr) != true:
+                sdfm_fail(SDFM_E_ARGS, "axis", "axis must be x|y|z" as Ptr)
+    when sdfm_bad():
+        ptr_free(cnts)
+        ptr_free(nodes)
+        ptr_free(v)
+        ptr_free(step)
+        ptr_free(start)
+        ptr_free(center)
+        return 0 - 1
+
+    let idx: I32 = 0
+    let ix: I32 = 0
+    loop:
+        when ix >= nx:
+            break
+        let iy: I32 = 0
+        loop:
+            when iy >= ny:
+                break
+            let iz: I32 = 0
+            loop:
+                when iz >= nz:
+                    break
+                let inst: I32 = 0 - 1
+                let inst_id: Ptr = 0 as Ptr
+                when cmode == 0 && id != 0 as Ptr:
+                    inst_id = hub_format("%s_%d" as Ptr, id, idx) as Ptr
+                when radial == 0:
+                    let dx: F64 = *(start as *F64) + ix as F64 * *(step as *F64)
+                    let dy: F64 = *(ptr_add(start, 8) as *F64) + iy as F64 * *(ptr_add(step, 8) as *F64)
+                    let dz: F64 = *(ptr_add(start, 16) as *F64) + iz as F64 * *(ptr_add(step, 16) as *F64)
+                    inst = sdf_world_translate(SDFM_W, na, dx, dy, dz)
+                    when sdfm_macro_commit(made, inst, inst_id) < 0:
+                        inst = 0 - 1
+                else:
+                    let deg: F64 = start_deg + idx as F64 * sweep / total as F64
+                    let rr: F64 = deg * SDFM_PI / 180.0
+                    let t0: I32 = na
+                    when radius != 0.0:
+                        t0 = sdf_world_translate(SDFM_W, na, radius, 0.0, 0.0)
+                        when sdfm_macro_commit(made, t0, 0 as Ptr) < 0:
+                            t0 = 0 - 1
+                    when t0 >= 0:
+                        let r0: I32 = sdf_world_rotate(SDFM_W, t0, ax * rr, ay * rr, az * rr)
+                        when sdfm_macro_commit(made, r0, 0 as Ptr) < 0:
+                            r0 = 0 - 1
+                        when r0 >= 0:
+                            inst = sdf_world_translate(SDFM_W, r0, *(center as *F64), *(ptr_add(center, 8) as *F64), *(ptr_add(center, 16) as *F64))
+                            when sdfm_macro_commit(made, inst, inst_id) < 0:
+                                inst = 0 - 1
+                when inst < 0:
+                    sdfm_kernel_guard()
+                    ptr_free(cnts)
+                    ptr_free(nodes)
+                    ptr_free(v)
+                    ptr_free(step)
+                    ptr_free(start)
+                    ptr_free(center)
+                    return 0 - 1
+                ptr_write_i32(ptr_add(nodes, idx * 4), inst)
+                idx = idx + 1
+                iz = iz + 1
+            iy = iy + 1
+        ix = ix + 1
+    ptr_free(cnts)
+    ptr_free(v)
+    ptr_free(step)
+    ptr_free(start)
+    ptr_free(center)
+    when cmode != 0:
+        let red: I32 = cmode
+        when red == SDFM_RED_SUBTRACT:
+            red = SDFM_RED_UNION
+        let acc: I32 = sdfm_reduce(made, nodes, total, red, k)
+        when acc < 0:
+            ptr_free(nodes)
+            return 0 - 1
+        let root: I32 = acc
+        when cmode == SDFM_RED_SUBTRACT:
+            let target: I32 = sdfm_req_ref(a, mh, "target" as Ptr)
+            when sdfm_bad():
+                ptr_free(nodes)
+                return 0 - 1
+            root = sdf_world_subtract(SDFM_W, target, acc)
+        when sdfm_macro_commit(made, root, id) < 0:
+            ptr_free(nodes)
+            return 0 - 1
+    ptr_free(nodes)
+    SDFM_RKIND = 0
+    return 0
+
+fn sdfm_op_reduce(a: Ptr, mh: U64, name: Ptr, made: HubSlice) -> I32:
+    let id: Ptr = sdfm_opt_text(a, mh, "id" as Ptr)
+    when sdfm_bad():
+        return 0 - 1
+    let nodes: Ptr = ptr_calloc(SDFM_MAX_ARRAY as U64, 4)
+    let root: I32 = 0 - 1
+    when hub_str_eq(name, "subtract_all" as Ptr) == true:
+        let base: I32 = sdfm_req_ref(a, mh, "a" as Ptr)
+        when sdfm_bad():
+            ptr_free(nodes)
+            return 0 - 1
+        let bn: I32 = sdfm_ref_list(a, mh, "b" as Ptr, nodes, SDFM_MAX_ARRAY)
+        when bn < 0:
+            ptr_free(nodes)
+            return 0 - 1
+        # a - (b0 ∪ b1 ∪ ...) ≡ ((a - b0) - b1) ...，但深度降为 O(log N)
+        let bu: I32 = sdfm_reduce(made, nodes, bn, SDFM_RED_UNION, 0.0)
+        when bu < 0:
+            ptr_free(nodes)
+            return 0 - 1
+        root = sdf_world_subtract(SDFM_W, base, bu)
+    else:
+        let an: I32 = sdfm_ref_list(a, mh, "a" as Ptr, nodes, SDFM_MAX_ARRAY)
+        when an < 0:
+            ptr_free(nodes)
+            return 0 - 1
+        let bn2: I32 = 0
+        let bh: U64 = sdfm_field(a, mh, "b" as Ptr)
+        when bh != 0 as U64:
+            bn2 = sdfm_ref_list(a, mh, "b" as Ptr, ptr_add(nodes, an * 4), SDFM_MAX_ARRAY - an)
+            when bn2 < 0:
+                ptr_free(nodes)
+                return 0 - 1
+        let kind: I32 = SDFM_RED_UNION
+        when hub_str_eq(name, "intersect_all" as Ptr) == true:
+            kind = SDFM_RED_INTERSECT
+        root = sdfm_reduce(made, nodes, an + bn2, kind, 0.0)
+    ptr_free(nodes)
+    when sdfm_macro_commit(made, root, id) < 0:
+        return 0 - 1
+    SDFM_RKIND = 0
+    return 0
+
+fn sdfm_is_macro(name: Ptr) -> Bool:
+    when hub_str_eq(name, "array" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "union_all" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "intersect_all" as Ptr) == true:
+        return true
+    when hub_str_eq(name, "subtract_all" as Ptr) == true:
+        return true
+    return false
+
 fn sdfm_kernel_guard() -> Void:
     when !sdfm_bad():
         sdfm_fail(SDFM_E_KERNEL, "op", "geometry kernel rejected the op (check sizes, ranges and the tree)" as Ptr)
     return
 
-fn sdfm_apply_one(a: Ptr, mh: U64, i: I32) -> I32:
+# 参数化变量：{"op":"let","id":"R","v":3} 或 {"op":"let","name":"R","v":"$R*2"}
+# let 不产生几何节点，不占 made 回执；作用域为当前批次。
+fn sdfm_op_let(a: Ptr, mh: U64) -> I32:
+    let nh: U64 = sdfm_field(a, mh, "id" as Ptr)
+    when nh == 0 as U64:
+        nh = sdfm_field(a, mh, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        sdfm_fail(SDFM_E_ARGS, "id", "let needs a string id or name" as Ptr)
+        return 0 - 1
+    let name: Ptr = ir_text_of(a, nh)
+    let nlen: I32 = hub_strlen(name)
+    when nlen < 1 || nlen >= 64:
+        sdfm_fail(SDFM_E_ARGS, "id", "let variable name must be 1..63 chars" as Ptr)
+        return 0 - 1
+    let c0: I32 = ptr_read_u8(name) as I32
+    when !((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) || c0 == 95):
+        sdfm_fail(SDFM_E_ARGS, "id", "let variable name must start with a letter or _" as Ptr)
+        return 0 - 1
+    let k: I32 = 1
+    loop:
+        when k >= nlen:
+            break
+        let ck: I32 = ptr_read_u8(ptr_add(name, k)) as I32
+        when !((ck >= 65 && ck <= 90) || (ck >= 97 && ck <= 122) || (ck >= 48 && ck <= 57) || ck == 95):
+            sdfm_fail(SDFM_E_ARGS, "id", "let variable name allows only letters, digits and _" as Ptr)
+            return 0 - 1
+        k = k + 1
+    let v: F64 = sdfm_req_num(a, mh, "v" as Ptr)
+    when sdfm_bad():
+        return 0 - 1
+    return sdfm_var_put(name, v)
+
+fn sdfm_apply_one(a: Ptr, mh: U64, i: I32, made: HubSlice) -> I32:
     sdfm_clear_err()
     SDFM_RKIND = 0
     SDFM_RVAL = 0 - 1
@@ -1852,6 +2560,12 @@ fn sdfm_apply_one(a: Ptr, mh: U64, i: I32) -> I32:
         return 0 - 1
     let name: Ptr = ir_text_of(a, oh)
     SDFM_OP_NAME = name
+    when hub_str_eq(name, "let" as Ptr) == true:
+        return sdfm_op_let(a, mh)
+    when sdfm_is_macro(name):
+        when hub_str_eq(name, "array" as Ptr) == true:
+            return sdfm_op_array(a, mh, made)
+        return sdfm_op_reduce(a, mh, name, made)
     when sdfm_op_is_prim(name):
         let idx: I32 = sdfm_op_prim(a, mh, name)
         when idx < 0:
@@ -1925,6 +2639,7 @@ fn sdfm_batch_apply(a: Ptr, opsh: U64, made: HubSlice) -> I32:
     when n > SDFM_MAX_OPS:
         sdfm_fail(SDFM_E_LIMIT, "ops", "too many ops in one batch (max 512); split the batch" as Ptr)
         return 0 - 1
+    sdfm_vars_reset()
     let i: I32 = 0
     loop:
         when i >= n:
@@ -1935,14 +2650,16 @@ fn sdfm_batch_apply(a: Ptr, opsh: U64, made: HubSlice) -> I32:
             SDFM_OP_NAME = "?" as Ptr
             sdfm_fail(SDFM_E_ARGS, "ops", "each op must be a JSON object" as Ptr)
             return 0 - 1
-        let rc: I32 = sdfm_apply_one(a, oh, i)
+        let rc: I32 = sdfm_apply_one(a, oh, i, made)
         when rc != 0:
+            sdfm_vars_free()
             return 0 - 1
         when SDFM_RKIND != 0:
             sdfm_made_push(made, SDFM_RID, SDFM_RKIND, SDFM_RVAL)
         i = i + 1
         when i % 16 == 0:
             sdfm_progress(i, n, "applying ops" as Ptr)
+    sdfm_vars_free()
     sdfm_progress(n, n, "ops applied" as Ptr)
     return 0
 
@@ -2965,6 +3682,17 @@ fn sdfm_mesh_shells(m: Ptr) -> I32:
     ptr_free(tp)
     return cnt
 
+# 网格质量评分（越小越好）：水密 > 无退化 > 单壳 > 面数。
+# q 布局：degenerate@8, boundary@12, nonmanifold@16（见 sdf_mesh_check）。
+fn sdfm_mesh_score(q: Ptr, shells: I32, tris: I32) -> I64:
+    let bound: I64 = ptr_read_i32(ptr_add(q, 12)) as I64
+    let nonm: I64 = ptr_read_i32(ptr_add(q, 16)) as I64
+    let degen: I64 = ptr_read_i32(ptr_add(q, 8)) as I64
+    let ds: I32 = shells - 1
+    when ds < 0:
+        ds = 0 - ds
+    return bound * 1000000000 as I64 + nonm * 10000000 as I64 + degen * 100000 as I64 + ds as I64 * 1000 as I64 + tris as I64 / 1000
+
 fn sdfm_note_push(notes: HubSlice, t: Ptr) -> Void:
     let n: I32 = slice_len(notes)
     when n > 0:
@@ -3015,7 +3743,29 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         # 可移植缺省：写当前工作目录，不写死 /tmp（Windows 上没有这个目录）。
         path = hub_format("sdfmcp_out.%s" as Ptr, fmt) as Ptr
         owned_path = 1
-    let res: I32 = sdfm_opt_int(a, ah, "res" as Ptr, 32)
+    let res_auto: I32 = 0
+    let resh: U64 = sdfm_field(a, ah, "res" as Ptr)
+    when resh != 0 as U64 && ir_kind(a, resh) == IR_KIND_TEXT && hub_str_eq(ir_text_of(a, resh), "auto" as Ptr) == true:
+        res_auto = 1
+    let res: I32 = 32
+    when res_auto == 0:
+        res = sdfm_opt_int(a, ah, "res" as Ptr, 32)
+    else:
+        # 按模型包围盒对角线估算起始采样密度，随后按质量读数自动升一档
+        let rbb: Ptr = ptr_calloc(6, 8)
+        let rbrc: I32 = sdf_world_bounds(SDFM_W, rbb)
+        when rbrc >= 0:
+            let rex: F64 = *(ptr_add(rbb, 24) as *F64) - *(rbb as *F64)
+            let rey: F64 = *(ptr_add(rbb, 32) as *F64) - *(ptr_add(rbb, 8) as *F64)
+            let rez: F64 = *(ptr_add(rbb, 40) as *F64) - *(ptr_add(rbb, 16) as *F64)
+            let rdiag: F64 = hub_sqrt(rex * rex + rey * rey + rez * rez)
+            # 从保守起点开始：水密单壳即停，不达标才在下面自动升档
+            res = (rdiag * 0.4) as I32
+        ptr_free(rbb)
+        when res < 24:
+            res = 24
+        when res > 64:
+            res = 64
     when res < 4:
         res = 4
     when res > 256:
@@ -3033,9 +3783,9 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
     let mode: Ptr = "weld" as Ptr
     when meshh != 0 as Ptr:
         mode = meshh
-    when !(hub_str_eq(mode, "weld" as Ptr) || hub_str_eq(mode, "tet" as Ptr) || hub_str_eq(mode, "dual" as Ptr) || hub_str_eq(mode, "dc" as Ptr)):
+    when !(hub_str_eq(mode, "auto" as Ptr) || hub_str_eq(mode, "weld" as Ptr) || hub_str_eq(mode, "tet" as Ptr) || hub_str_eq(mode, "dual" as Ptr) || hub_str_eq(mode, "dc" as Ptr)):
         let e1: HubSlice = slice_create(1, 128)
-        sdfm_fail(SDFM_E_ARGS, "mesh", "mesh must be weld|tet|dual|dc" as Ptr)
+        sdfm_fail(SDFM_E_ARGS, "mesh", "mesh must be auto|weld|tet|dual|dc" as Ptr)
         sdfm_export_fail(e1, path)
         slice_wbyte(e1, 0)
         let ev1: HubSlice = e1
@@ -3076,6 +3826,46 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
             hub_free(path)
         return r
 
+    # 矢量轮廓：直接投影 SDF，无需网格化
+    when hub_str_eq(fmt, "svg" as Ptr) == true:
+        let bb: Ptr = ptr_calloc(6, 8)
+        let brc: I32 = sdf_world_bounds(SDFM_W, bb)
+        when brc < 0:
+            ptr_free(bb)
+            sdfm_fail(SDFM_E_EXPORT, "path", "cannot project empty scene" as Ptr)
+            sdfm_export_fail(out, path)
+            iserr = 1
+        else:
+            let ex: F64 = *(ptr_add(bb, 24) as *F64) - *(bb as *F64)
+            let ey: F64 = *(ptr_add(bb, 32) as *F64) - *(ptr_add(bb, 8) as *F64)
+            let ez: F64 = *(ptr_add(bb, 40) as *F64) - *(ptr_add(bb, 16) as *F64)
+            let extent: F64 = hub_sqrt(ex * ex + ey * ey + ez * ez) * 1.25
+            when extent < 1.0:
+                extent = 1.0
+            let sw: I32 = res * 4
+            when sw < 64:
+                sw = 64
+            when sw > 512:
+                sw = 512
+            let wrc: I32 = sdf_project_svg(SDFM_W, 0.0, 0.0 - 0.70710678, 0.0 - 0.70710678, 0.0, 1.0, 0.0, sw, sw, extent, path, 64)
+            when wrc != 0:
+                sdfm_fail(SDFM_E_EXPORT, "path", "SVG writer failed" as Ptr)
+                sdfm_export_fail(out, path)
+                iserr = 1
+            else:
+                sdfm_push(out, "{\"ok\":true,\"path\":" as Ptr)
+                json_write_quoted(out, path)
+                sdfm_push(out, hub_format(",\"format\":\"svg\",\"bytes\":%lld,\"width\":%d,\"height\":%d}" as Ptr,
+                    hub_file_size(path), sw, sw) as Ptr)
+        ptr_free(bb)
+        slice_wbyte(out, 0)
+        let vs: HubSlice = out
+        let rs: Ptr = sdfm_tool_text(s, a, idh, vs.data, iserr)
+        slice_free(out)
+        when owned_path == 1:
+            hub_free(path)
+        return rs
+
     let root: I32 = sdfm_ensure_root()
     when root < 0:
         sdfm_export_fail(out, path)
@@ -3087,13 +3877,91 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
             hub_free(path)
         return r2
 
-    let stats_mode: Ptr = mode
-    let wnote: I32 = 0
-    when hub_str_eq(fmt, "obj" as Ptr) || hub_str_eq(fmt, "stl" as Ptr) || hub_str_eq(fmt, "stl_ascii" as Ptr):
-        when hub_str_eq(mode, "weld" as Ptr) != true:
-            wnote = 1
-        stats_mode = "weld" as Ptr
-    let m: Ptr = sdfm_build_mesh(res, stats_mode, depth)
+    let m: Ptr = 0 as Ptr
+    let q: Ptr = 0 as Ptr
+    let shells: I32 = 0
+    let tried: HubSlice = slice_create(1, 256)
+
+    # mesh=auto：在 weld / dual 之间按水密性、壳数、面数择优，避免模型盲试参数。
+    # res=auto（res_auto）时先按包围盒取起始密度；若 check 显示有边界/非流形/多壳，
+    # 自动升一档重跑一次，回执给出每档 tried 读数与 res_mode。
+    let pass: I32 = 0
+    loop:
+        slice_free(tried)
+        tried = slice_create(1, 256)
+        when hub_str_eq(mode, "auto" as Ptr) == true:
+            let best: I64 = 0 as I64
+            let first: I32 = 1
+            let cand: I32 = 0
+            let done: I32 = 0
+            loop:
+                when cand >= 2 || done != 0:
+                    break
+                # 先试 dual（面数通常少 70% 且网格更平滑）；若它已水密无退化单壳，
+                # 直接采用并跳过 weld —— auto 不再固定付两次网格化的代价。
+                let cm: Ptr = "dual" as Ptr
+                when cand == 1:
+                    cm = "weld" as Ptr
+                let cmesh: Ptr = sdfm_build_mesh(res, cm, depth)
+                when cmesh != 0 as Ptr:
+                    let cq: Ptr = ptr_calloc(5, 4)
+                    sdf_mesh_check(cmesh, cq)
+                    let cshells: I32 = sdfm_mesh_shells(cmesh)
+                    let ctris: I32 = hub_mesh_tri_count(cmesh)
+                    # 先取走读数：落选分支会释放 cq，tried 回执不能读已释放内存
+                    let cd: I32 = ptr_read_i32(ptr_add(cq, 8))
+                    let cb: I32 = ptr_read_i32(ptr_add(cq, 12))
+                    let cn: I32 = ptr_read_i32(ptr_add(cq, 16))
+                    let sc: I64 = sdfm_mesh_score(cq, cshells, ctris)
+                    when first != 0 || sc < best:
+                        when m != 0 as Ptr:
+                            hub_mesh_free(m)
+                        when q != 0 as Ptr:
+                            ptr_free(q)
+                        m = cmesh
+                        q = cq
+                        mode = cm
+                        shells = cshells
+                        best = sc
+                        first = 0
+                        # dual 已完美：它已按评分胜出，无需再跑 weld
+                        when cd == 0 && cb == 0 && cn == 0 && cshells <= 1:
+                            done = 1
+                    else:
+                        hub_mesh_free(cmesh)
+                        ptr_free(cq)
+                    when cand > 0:
+                        sdfm_push(tried, "," as Ptr)
+                    sdfm_push(tried, hub_format("{\"res\":%d,\"mesh\":\"%s\",\"boundary\":%d,\"nonmanifold\":%d,\"shells\":%d,\"tris\":%d}" as Ptr,
+                        res, cm, cb, cn, cshells, ctris) as Ptr)
+                cand = cand + 1
+            slice_wbyte(tried, 0)
+        else:
+            m = sdfm_build_mesh(res, mode, depth)
+            when m != 0 as Ptr:
+                shells = sdfm_mesh_shells(m)
+                when do_check != 0:
+                    q = ptr_calloc(5, 4)
+                    sdf_mesh_check(m, q)
+        when m == 0 as Ptr:
+            break
+        when res_auto != 0 && do_check != 0 && pass == 0 && res < 96:
+            let bad: I32 = 0
+            when ptr_read_i32(ptr_add(q, 8)) != 0 || ptr_read_i32(ptr_add(q, 12)) != 0 || ptr_read_i32(ptr_add(q, 16)) != 0 || shells > 1:
+                bad = 1
+            when bad == 1:
+                hub_mesh_free(m)
+                m = 0 as Ptr
+                ptr_free(q)
+                q = 0 as Ptr
+                shells = 0
+                res = res * 3 / 2
+                when res > 96:
+                    res = 96
+                pass = pass + 1
+                continue
+        break
+
     when m == 0 as Ptr:
         sdfm_fail(SDFM_E_EXPORT, "res", "meshing failed; try a lower res or inspect what=validate" as Ptr)
         sdfm_export_fail(out, path)
@@ -3101,15 +3969,14 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         let v3: HubSlice = out
         let r3: Ptr = sdfm_tool_text(s, a, idh, v3.data, 1)
         slice_free(out)
+        when q != 0 as Ptr:
+            ptr_free(q)
+        slice_free(tried)
         when owned_path == 1:
             hub_free(path)
         return r3
 
     sdfm_progress(1, 3, "mesh built" as Ptr)
-    let q: Ptr = 0 as Ptr
-    when do_check != 0:
-        q = ptr_calloc(5, 4)
-        sdf_mesh_check(m, q)
     let mp: Ptr = 0 as Ptr
     when do_mass != 0:
         mp = ptr_calloc(5, 8)
@@ -3123,20 +3990,20 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
     let wrc: I32 = 0 - 1
     when hub_str_eq(fmt, "obj" as Ptr) == true:
         when uv > 0:
-            wrc = sdf_to_obj_uv_ex(SDFM_W, res, path, uv, uv_axis)
+            wrc = sdf_mesh_to_obj(SDFM_W, m, path, true as Bool, uv, uv_axis)
         else:
-            wrc = sdf_to_obj(SDFM_W, res, path)
+            wrc = sdf_mesh_to_obj(SDFM_W, m, path, false as Bool, 0, 0)
     else when hub_str_eq(fmt, "stl" as Ptr) == true:
-        wrc = sdf_to_stl_binary(SDFM_W, res, path)
+        wrc = sdf_mesh_to_stl_binary(m, path)
     else when hub_str_eq(fmt, "stl_ascii" as Ptr) == true:
-        wrc = sdf_to_stl_ascii(SDFM_W, res, path)
+        wrc = sdf_mesh_to_stl_ascii(m, path)
     else when hub_str_eq(fmt, "ply" as Ptr) == true:
         wrc = sdf_mesh_to_ply(m, path, want_col != 0, nrm)
     else when hub_str_eq(fmt, "glb" as Ptr) == true:
         sdf_mesh_colorize(SDFM_W, m)
         wrc = sdf_mesh_to_glb(m, path, nrm)
     else:
-        sdfm_fail(SDFM_E_ARGS, "format", "unknown format; use obj|stl|stl_ascii|ply|glb|hubsdf" as Ptr)
+        sdfm_fail(SDFM_E_ARGS, "format", "unknown format; use obj|stl|stl_ascii|ply|glb|svg|hubsdf" as Ptr)
 
     sdfm_progress(2, 3, "file written" as Ptr)
     when wrc != 0:
@@ -3150,19 +4017,24 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         sdfm_push(out, ",\"format\":" as Ptr)
         json_write_quoted(out, fmt)
         sdfm_push(out, ",\"mesh\":" as Ptr)
-        json_write_quoted(out, stats_mode)
+        json_write_quoted(out, mode)
         when hub_str_eq(mode, "dc" as Ptr) == true:
             sdfm_push(out, hub_format(",\"depth\":%d" as Ptr, depth) as Ptr)
         else:
             sdfm_push(out, hub_format(",\"res\":%d" as Ptr, res) as Ptr)
+            when res_auto != 0:
+                sdfm_push(out, ",\"res_mode\":\"auto\"" as Ptr)
         sdfm_push(out, hub_format(",\"bytes\":%lld,\"verts\":%d,\"tris\":%d" as Ptr,
             hub_file_size(path), hub_mesh_vert_count(m), hub_mesh_tri_count(m)) as Ptr)
         when q != 0 as Ptr:
             sdfm_push(out, hub_format(",\"check\":{\"degenerate\":%d,\"boundary\":%d,\"nonmanifold\":%d}" as Ptr,
                 ptr_read_i32(ptr_add(q, 8)), ptr_read_i32(ptr_add(q, 12)), ptr_read_i32(ptr_add(q, 16))) as Ptr)
-        let shells: I32 = sdfm_mesh_shells(m)
         sdfm_push(out, ",\"shells\":" as Ptr)
         sdfm_push_i32(out, shells)
+        when slice_len(tried) > 0:
+            sdfm_push(out, ",\"tried\":[" as Ptr)
+            sdfm_push(out, tried.data)
+            sdfm_push(out, "]" as Ptr)
         let notes: HubSlice = slice_create(1, 128)
         when q != 0 as Ptr:
             when ptr_read_i32(ptr_add(q, 16)) > 0:
@@ -3171,8 +4043,6 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
                 sdfm_note_push(notes, "open mesh (boundary edges); mesh=weld or dual is usually watertight" as Ptr)
         when shells > 1:
             sdfm_note_push(notes, hub_format("%d separate closed shells; connect parts with union/smooth_union if you need one solid" as Ptr, shells))
-        when wnote != 0:
-            sdfm_note_push(notes, "obj/stl writers always use weld; use ply/glb to export mesh=<mode>" as Ptr)
         when slice_len(notes) > 0:
             slice_wbyte(notes, 0)
             let nv2: HubSlice = notes
@@ -3194,6 +4064,7 @@ fn sdfm_tool_export(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         ptr_free(mp)
     when nrm.data != 0 as Ptr:
         slice_free(nrm)
+    slice_free(tried)
     hub_mesh_free(m)
     slice_wbyte(out, 0)
     let v: HubSlice = out
@@ -3435,7 +4306,7 @@ fn sdfm_views_image(a: Ptr, ah: U64, iw: I32, ih: I32, steps: I32) -> HubImage:
             sdfm_env_light(d, up, *(envb as *F32), *(ptr_add(envb, 4) as *F32), *(ptr_add(envb, 8) as *F32))
             envdirty = 1
         let cell: HubImage = hub_image_create(cw as U32, ch as U32, 3 as U8, 8 as U8, HUB_IMG_FMT_RGB as U8)
-        let prc: I32 = sdf_project(SDFM_W, *(d as *F64), *(ptr_add(d, 8) as *F64), *(ptr_add(d, 16) as *F64),
+        let prc: I32 = sdf_project_bvh(SDFM_W, *(d as *F64), *(ptr_add(d, 8) as *F64), *(ptr_add(d, 16) as *F64),
             *(up as *F64), *(ptr_add(up, 8) as *F64), *(ptr_add(up, 16) as *F64),
             cw, ch, extent, cell, pmod, steps)
         when prc == 0:
@@ -3608,7 +4479,7 @@ fn sdfm_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
         steps = 8
     when steps > 512:
         steps = 512
-    let bvh: I32 = sdfm_opt_bool(a, ah, "bvh" as Ptr, 0)
+    let bvh: I32 = sdfm_opt_bool(a, ah, "bvh" as Ptr, 1)
     let samples: I32 = sdfm_opt_int(a, ah, "samples" as Ptr, 1)
     let fast: I32 = sdfm_opt_bool(a, ah, "fast" as Ptr, 0)
     let quality: Ptr = sdfm_opt_text(a, ah, "quality" as Ptr)
@@ -3765,7 +4636,13 @@ fn sdfm_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
     json_write_quoted(meta, mode)
     sdfm_push(meta, ",\"fit\":" as Ptr)
     json_write_quoted(meta, fits)
-    sdfm_push(meta, hub_format(",\"zoom\":%.6g,\"w\":%d,\"h\":%d,\"png_bytes\":%d,\"saved\":" as Ptr, zoom, iw, ih, pn) as Ptr)
+    sdfm_push(meta, hub_format(",\"zoom\":%.6g,\"w\":%d,\"h\":%d,\"png_bytes\":%d" as Ptr, zoom, iw, ih, pn) as Ptr)
+    # 回执如实标注实际追踪路径：默认 BVH，bvh=false 才是直接追踪
+    when bvh != 0:
+        sdfm_push(meta, ",\"bvh\":true" as Ptr)
+    else:
+        sdfm_push(meta, ",\"bvh\":false" as Ptr)
+    sdfm_push(meta, ",\"saved\":" as Ptr)
     when saved == 0:
         json_write_quoted(meta, path)
     else:
@@ -4652,6 +5529,13 @@ fn sdfm_help_ops(out: HubSlice) -> Void:
     sdfm_help_op(out, "material" as Ptr, "{a, mat}  wrap subtree with a material override" as Ptr)
     sdfm_help_op(out, "clip" as Ptr, "{a, n=[x,y,z], d?}  keep n.x <= d" as Ptr)
     sdfm_help_op(out, "alpha" as Ptr, "{a, alpha=0..1}  set it on leaf nodes; a group node is ignored by the renderer" as Ptr)
+    sdfm_help_line(out, "Parameters:" as Ptr)
+    sdfm_help_op(out, "let" as Ptr, "{id|name,v}  batch-scoped named scalar; numeric fields accept $NAME or expressions: $R*2, ($R+$H)/2, pi, sin($A), sqrt, abs, deg, rad" as Ptr)
+    sdfm_help_line(out, "Parameterized macros (expand into kernel nodes with balanced boolean trees, O(log N) depth):" as Ptr)
+    sdfm_help_op(out, "array" as Ptr, "{a,count=N|[nx,ny,nz],step?,start?,mode=linear|radial,combine=union|smooth_union|intersect|subtract|none,target?,center?,axis=x|y|z,radius?,start_deg?,sweep?,k?,id?}  finite array; subtract computes target - union(instances); combine=none names instances id_0.." as Ptr)
+    sdfm_help_op(out, "union_all" as Ptr, "{a=[id,...],b?=[id,...],id?}  balanced union of references" as Ptr)
+    sdfm_help_op(out, "intersect_all" as Ptr, "{a=[id,...],b?=[id,...],id?}  balanced intersection of references" as Ptr)
+    sdfm_help_op(out, "subtract_all" as Ptr, "{a,b=[id,...],id?}  a minus the balanced union of b" as Ptr)
     sdfm_help_line(out, "Scene:" as Ptr)
     sdfm_help_op(out, "model" as Ptr, "{root, name?, tag?, visible?, parent?, layer?}  add; {model, root?, ...attrs}  update" as Ptr)
     sdfm_help_op(out, "delete_model" as Ptr, "{model}  name or index" as Ptr)
@@ -4666,11 +5550,14 @@ fn sdfm_help_rules(out: HubSlice) -> Void:
     sdfm_help_line(out, "  Y is up; units are arbitrary (keep one unit for the whole model)." as Ptr)
     sdfm_help_line(out, "  box h, cylinder/cone/hex h, segment radii etc. are HALF sizes, like the SDF kernel." as Ptr)
     sdfm_help_line(out, "  a/b/root fields take an id string or a node index. mat takes a material id or index." as Ptr)
+    sdfm_help_line(out, "  rotate deg/rad take [x,y,z] vectors (Euler X then Y then Z); without pivot they rotate about the world origin." as Ptr)
     sdfm_help_line(out, "  Every node op may set id (write-once) and gets an automatic id n<nodeIndex>." as Ptr)
     sdfm_help_line(out, "  build is all-or-nothing: one bad op rolls the whole batch back; version does not move." as Ptr)
+    sdfm_help_line(out, "  Numeric fields (including vector elements and array count) accept $NAME or expressions; let variables live only for one build batch." as Ptr)
     sdfm_help_line(out, "  Every successful build is an undo point (tx undo). After undo, ids from the undone state" as Ptr)
     sdfm_help_line(out, "  are reported as stale_ref instead of pointing at reused node indices." as Ptr)
-    sdfm_help_line(out, "  A plane or repeat makes the scene unbounded (bounds=null); export res is 4..256." as Ptr)
+    sdfm_help_line(out, "  A plane or repeat makes the scene unbounded (bounds=null); export res is 4..256, or res=auto to start from the bounds and bump once if the mesh check is not clean." as Ptr)
+    sdfm_help_line(out, "  array / *_all are macros: they expand into kernel nodes (max 2048 instances per op) using balanced boolean trees, so patterns need no long id chains." as Ptr)
     return
 
 fn sdfm_help_workflow(out: HubSlice) -> Void:
@@ -4679,10 +5566,10 @@ fn sdfm_help_workflow(out: HubSlice) -> Void:
     sdfm_help_line(out, "  4 adjust: send more ops, or tx undo, or build mode=replace -> 5 export for mesh numbers" as Ptr)
     sdfm_help_line(out, "  Keep batches small enough to reason about; the receipt names every created id." as Ptr)
     sdfm_help_line(out, "  inspect accepts model=<name|index>; ray needs from+dir; node needs id." as Ptr)
-    sdfm_help_line(out, "  export format=obj|stl|stl_ascii|ply|glb|hubsdf, mesh=weld|tet|dual|dc." as Ptr)
-    sdfm_help_line(out, "  render mode=shaded|silhouette|depth|section returns a PNG image content item." as Ptr)
+    sdfm_help_line(out, "  export format=obj|stl|stl_ascii|ply|glb|hubsdf, mesh=weld|tet|dual|dc|auto (auto keeps dual when it is clean, else falls back to weld with tried numbers)." as Ptr)
+    sdfm_help_line(out, "  render mode=shaded|silhouette|depth|section returns a PNG image content item; BVH tracing is on by default (bvh=false forces the direct tracer)." as Ptr)
     sdfm_help_line(out, "  render mode=views returns one sheet: front/top/side/iso (views=[...], views_mode=, invert=)." as Ptr)
-    sdfm_help_line(out, "  dxf tool writes projected silhouette or section contours as DXF LINE entities for CAD." as Ptr)
+    sdfm_help_line(out, "  dxf tool writes projected silhouette or section contours as R12 LINE / POLYLINE entities for CAD." as Ptr)
     return
 
 fn sdfm_help_example(out: HubSlice) -> Void:
@@ -4696,6 +5583,10 @@ fn sdfm_help_example(out: HubSlice) -> Void:
     sdfm_help_line(out, "    {\"op\":\"material\",\"id\":\"shown\",\"a\":\"moved\",\"mat\":\"red\"}," as Ptr)
     sdfm_help_line(out, "    {\"op\":\"model\",\"root\":\"shown\",\"name\":\"part\"}" as Ptr)
     sdfm_help_line(out, "  ]}" as Ptr)
+    sdfm_help_line(out, "  parameterized 8-hole flange: {\"op\":\"let\",\"id\":\"R\",\"v\":30}, {\"op\":\"let\",\"id\":\"D\",\"v\":\"$R*0.76\"}," as Ptr)
+    sdfm_help_line(out, "    {\"op\":\"cylinder\",\"id\":\"disc\",\"r\":\"$R\",\"h\":6}, {\"op\":\"cylinder\",\"id\":\"bolt\",\"r\":3,\"h\":8,\"c\":[\"$D\",0,0]}," as Ptr)
+    sdfm_help_line(out, "    {\"op\":\"cylinder\",\"id\":\"bolt\",\"r\":3,\"h\":8,\"c\":[23,0,0]}," as Ptr)
+    sdfm_help_line(out, "    {\"op\":\"array\",\"a\":\"bolt\",\"count\":8,\"mode\":\"radial\",\"combine\":\"subtract\",\"target\":\"disc\",\"id\":\"flange\"}" as Ptr)
     return
 
 fn sdfm_help_make(topic0: Ptr, filt: Ptr) -> HubSlice:
@@ -4838,7 +5729,7 @@ fn sdfm_get_prompt(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
 
 const SDFM_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"sdfmcp\",\"version\":\"0.1.0\",\"websiteUrl\":\"https://gitee.com/h3bing/bshubit\"},\"instructions\":\"sdfmcp (https://gitee.com/h3bing/bshubit) is an SDF geometry kernel for LLM modeling. Call help first. Then send build with a flat JSON op list; every response is a receipt with created ids, counts and bounds. Use inspect (tree/bounds/distance/ray) and render (PNG) to see the result, and export for mesh quality numbers. Failed batches roll back atomically; successful builds are undoable with tx.\"}"
 
-const SDFM_TOOLS_JSON = "{\"tools\":[{\"name\":\"help\",\"description\":\"Start here. The sdfmcp manual: workflow, full op catalog with field names, conventions and a worked example. topic=all|quick|workflow|ops|schema|example; op=<op name> narrows the catalog to one op.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"op\":{\"type\":\"string\"}}}},{\"name\":\"build\",\"description\":\"Apply a batch of modeling ops atomically. Ops are a flat JSON list; each op may set id, and later ops refer to earlier results by id (or node index). On any error the whole batch rolls back and the receipt names the failing op, field, code and hint; version does not move. On success the receipt lists made ids, node/model/material counts and bounds. mode=append (default) or replace (fresh scene). dry_run validates+measures without committing.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"flat list of op objects; see help\"},\"mode\":{\"type\":\"string\",\"description\":\"append (default) or replace\"},\"dry_run\":{\"type\":\"boolean\"},\"verbose\":{\"type\":\"boolean\",\"description\":\"include the full made list (default true)\"}},\"required\":[\"ops\"]}},{\"name\":\"inspect\",\"description\":\"Read-only feedback about the scene. what=summary (default)|tree|bounds|models|materials|node|distance|closest|ray|validate|history|stats. tree/bounds accept model=<name|index>; node needs id; distance/closest need point=[x,y,z]; ray needs from+dir (tmax/steps optional); distance can return normal. Use it after every build and after undo to see the restored state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"what\":{\"type\":\"string\"},\"model\":{\"type\":\"string\",\"description\":\"model name (or integer index)\"},\"id\":{\"type\":\"string\"},\"point\":{\"type\":\"array\"},\"from\":{\"type\":\"array\"},\"dir\":{\"type\":\"array\"},\"tmax\":{\"type\":\"number\"},\"steps\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"normal\":{\"type\":\"boolean\"}}}},{\"name\":\"tx\",\"description\":\"Time travel and persistence: action=status|checkpoint|undo|redo|rollback|clear|reset|compact|save|load. Every successful build is already an undo point. After undo/redo, ids from the other state are reported stale instead of pointing at reused nodes. save/load take path and persist the whole SDF world (history included).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}},{\"name\":\"export\",\"description\":\"Mesh the scene and write a file, returning the quality receipt: verts/tris, degenerate/boundary/non-manifold edges, volume/area/centroid, bounds and bytes. format=obj|stl|stl_ascii|ply|glb|hubsdf; mesh=weld|tet|dual|dc; res=4..256 (dc uses depth 4..10). This is the numeric closed loop: read the receipt, then adjust. hubsdf saves the editable world instead of a mesh.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"res\":{\"type\":\"integer\"},\"mesh\":{\"type\":\"string\"},\"depth\":{\"type\":\"integer\"},\"normals\":{\"type\":\"boolean\"},\"color\":{\"type\":\"boolean\"},\"uv\":{\"type\":\"integer\",\"description\":\"OBJ only: 0 none, 1 spherical, 2 cylindrical\"},\"uv_axis\":{\"type\":\"integer\",\"description\":\"OBJ only\"},\"check\":{\"type\":\"boolean\"},\"mass\":{\"type\":\"boolean\"}}}},{\"name\":\"render\",\"description\":\"Render a PNG preview and return it as MCP image content (plus metadata text). mode=shaded|silhouette|depth|section|views|orbit. views = a sheet of front/top/side/iso (views=[...], views_mode=silhouette|depth|shaded, invert, extent). orbit = camera animation around the model, written as an animated PNG (frames, fps, start_deg, sweep, direction=ccw|cw, pingpong, easing=smooth, elevation/elevation_end, zoom/zoom_end, path). w/h=32..2048 (HD is slow). quality=preview|standard|high|ultra fills steps/samples; env=studio|outdoor|night|white temporarily relights the render. Optional camera={eye:[..],target:[..],fov}, clip={n:[..],d} for section, zoom, bvh, and path to also save the PNG. Use it to see the shape; use export for exact numbers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"camera\":{\"type\":\"object\"},\"clip\":{\"type\":\"object\"},\"zoom\":{\"type\":\"number\",\"description\":\"tighten auto framing: 0.3..2, default 1\"},\"bvh\":{\"type\":\"boolean\",\"description\":\"use the BVH-accelerated render paths\"},\"fast\":{\"type\":\"boolean\",\"description\":\"skip soft shadows/AO for a faster preview (default false)\"}},\"quality\":{\"type\":\"string\",\"description\":\"preview|standard|high|ultra\"},\"env\":{\"type\":\"string\",\"description\":\"studio|outdoor|night|white|none\"},\"frames\":{\"type\":\"integer\",\"description\":\"orbit: frames (2..240)\"},\"fps\":{\"type\":\"integer\",\"description\":\"orbit: frames per second\"},\"start_deg\":{\"type\":\"number\",\"description\":\"orbit: starting azimuth\"},\"sweep\":{\"type\":\"number\",\"description\":\"orbit: degrees to sweep (default 360)\"},\"direction\":{\"type\":\"string\",\"description\":\"orbit: ccw|cw\"},\"pingpong\":{\"type\":\"boolean\",\"description\":\"orbit: go there and back\"},\"easing\":{\"type\":\"string\",\"description\":\"orbit: linear|smooth\"},\"elevation\":{\"type\":\"number\",\"description\":\"orbit: camera elevation in degrees\"},\"elevation_end\":{\"type\":\"number\",\"description\":\"orbit: ending elevation\"},\"zoom_end\":{\"type\":\"number\",\"description\":\"orbit: ending distance factor\"},\"steps\":{\"type\":\"integer\"},\"samples\":{\"type\":\"integer\"}}}},{\"name\":\"dxf\",\"description\":\"Export projected line drawings as DXF (R12 LINE/POLYLINE entities, chained and smoothed) for CAD. mode=silhouette (default) projects along each view (front/top/side/iso, laid out in a grid, one layer per view) and contours the silhouette; mode=section samples a plane cut (plane={n,d}) and contours the zero level. res is the sampling grid per view (32..256); extent=0 auto-fits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"views\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"res\":{\"type\":\"integer\"},\"steps\":{\"type\":\"integer\"},\"extent\":{\"type\":\"number\"},\"margin\":{\"type\":\"number\"},\"plane\":{\"type\":\"object\"}}}}]}"
+const SDFM_TOOLS_JSON = "{\"tools\":[{\"name\":\"help\",\"description\":\"Start here. The sdfmcp manual: workflow, full op catalog with field names, conventions and a worked example. topic=all|quick|workflow|ops|schema|example; op=<op name> narrows the catalog to one op.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"topic\":{\"type\":\"string\"},\"op\":{\"type\":\"string\"}}}},{\"name\":\"build\",\"description\":\"Apply a batch of modeling ops atomically. Ops are a flat JSON list; each op may set id, and later ops refer to earlier results by id (or node index). On any error the whole batch rolls back and the receipt names the failing op, field, code and hint; version does not move. On success the receipt lists made ids, node/model/material counts and bounds. mode=append (default) or replace (fresh scene). dry_run validates+measures without committing. Use array / union_all / subtract_all for finite patterns and balanced boolean trees. Use let{id,v} for named parameters; numeric fields accept $NAME and expressions (+ - * /, parentheses, pi, sin/cos/sqrt/abs/deg/rad).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ops\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"description\":\"flat list of op objects; see help\"},\"mode\":{\"type\":\"string\",\"description\":\"append (default) or replace\"},\"dry_run\":{\"type\":\"boolean\"},\"verbose\":{\"type\":\"boolean\",\"description\":\"include the full made list (default true)\"}},\"required\":[\"ops\"]}},{\"name\":\"inspect\",\"description\":\"Read-only feedback about the scene. what=summary (default)|tree|bounds|models|materials|node|distance|closest|ray|validate|history|stats. tree/bounds accept model=<name|index>; node needs id; distance/closest need point=[x,y,z]; ray needs from+dir (tmax/steps optional); distance can return normal. Use it after every build and after undo to see the restored state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"what\":{\"type\":\"string\"},\"model\":{\"type\":\"string\",\"description\":\"model name (or integer index)\"},\"id\":{\"type\":\"string\"},\"point\":{\"type\":\"array\"},\"from\":{\"type\":\"array\"},\"dir\":{\"type\":\"array\"},\"tmax\":{\"type\":\"number\"},\"steps\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"},\"normal\":{\"type\":\"boolean\"}}}},{\"name\":\"tx\",\"description\":\"Time travel and persistence: action=status|checkpoint|undo|redo|rollback|clear|reset|compact|save|load. Every successful build is already an undo point. After undo/redo, ids from the other state are reported stale instead of pointing at reused nodes. save/load take path and persist the whole SDF world (history included).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}},{\"name\":\"export\",\"description\":\"Mesh the scene and write a file, returning the quality receipt: verts/tris, degenerate/boundary/non-manifold edges, volume/area/centroid, bounds and bytes. format=obj|stl|stl_ascii|ply|glb|svg|hubsdf; mesh=auto|weld|tet|dual|dc (auto tries dual first and keeps it when watertight, single-shell and non-degenerate; otherwise falls back to weld and reports tried); res=4..256 or res=auto (starts from a bounds-derived density and bumps one step if the check shows open edges, non-manifold edges or multiple shells; dc uses depth 4..10). This is the numeric closed loop: read the receipt, then adjust. hubsdf saves the editable world instead of a mesh.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"format\":{\"type\":\"string\"},\"res\":{\"type\":[\"integer\",\"string\"],\"description\":\"4..256 or auto\"},\"mesh\":{\"type\":\"string\"},\"depth\":{\"type\":\"integer\"},\"normals\":{\"type\":\"boolean\"},\"color\":{\"type\":\"boolean\"},\"uv\":{\"type\":\"integer\",\"description\":\"OBJ only: 0 none, 1 spherical, 2 cylindrical\"},\"uv_axis\":{\"type\":\"integer\",\"description\":\"OBJ only\"},\"check\":{\"type\":\"boolean\"},\"mass\":{\"type\":\"boolean\"}}}},{\"name\":\"render\",\"description\":\"Render a PNG preview and return it as MCP image content (plus metadata text). mode=shaded|silhouette|depth|section|views|orbit. views = a sheet of front/top/side/iso (views=[...], views_mode=silhouette|depth|shaded, invert, extent). orbit = camera animation around the model, written as an animated PNG (frames, fps, start_deg, sweep, direction=ccw|cw, pingpong, easing=smooth, elevation/elevation_end, zoom/zoom_end, path). w/h=32..2048 (HD is slow). quality=preview|standard|high|ultra fills steps/samples; env=studio|outdoor|night|white temporarily relights the render. Optional camera={eye:[..],target:[..],fov}, clip={n:[..],d} for section, zoom, bvh, and path to also save the PNG. Use it to see the shape; use export for exact numbers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"mode\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"camera\":{\"type\":\"object\"},\"clip\":{\"type\":\"object\"},\"zoom\":{\"type\":\"number\",\"description\":\"tighten auto framing: 0.3..2, default 1\"},\"bvh\":{\"type\":\"boolean\",\"description\":\"use the BVH-accelerated render paths (default true; set false for the direct tracer)\"},\"fast\":{\"type\":\"boolean\",\"description\":\"skip soft shadows/AO for a faster preview (default false)\"},\"quality\":{\"type\":\"string\",\"description\":\"preview|standard|high|ultra\"},\"env\":{\"type\":\"string\",\"description\":\"studio|outdoor|night|white|none\"},\"frames\":{\"type\":\"integer\",\"description\":\"orbit: frames (2..240)\"},\"fps\":{\"type\":\"integer\",\"description\":\"orbit: frames per second\"},\"start_deg\":{\"type\":\"number\",\"description\":\"orbit: starting azimuth\"},\"sweep\":{\"type\":\"number\",\"description\":\"orbit: degrees to sweep (default 360)\"},\"direction\":{\"type\":\"string\",\"description\":\"orbit: ccw|cw\"},\"pingpong\":{\"type\":\"boolean\",\"description\":\"orbit: go there and back\"},\"easing\":{\"type\":\"string\",\"description\":\"orbit: linear|smooth\"},\"elevation\":{\"type\":\"number\",\"description\":\"orbit: camera elevation in degrees\"},\"elevation_end\":{\"type\":\"number\",\"description\":\"orbit: ending elevation\"},\"zoom_end\":{\"type\":\"number\",\"description\":\"orbit: ending distance factor\"},\"steps\":{\"type\":\"integer\"},\"samples\":{\"type\":\"integer\"}}}},{\"name\":\"dxf\",\"description\":\"Export projected line drawings as DXF (R12 LINE/POLYLINE entities, chained and smoothed) for CAD. mode=silhouette (default) projects along each view (front/top/side/iso, laid out in a grid, one layer per view) and contours the silhouette; mode=section samples a plane cut (plane={n,d}) and contours the zero level. res is the sampling grid per view (32..256); extent=0 auto-fits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"},\"views\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"res\":{\"type\":\"integer\"},\"steps\":{\"type\":\"integer\"},\"extent\":{\"type\":\"number\"},\"margin\":{\"type\":\"number\"},\"plane\":{\"type\":\"object\"}}}}]}"
 
 fn sdfm_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
     let ph: U64 = ir_map_find(a, root, "params" as Ptr)

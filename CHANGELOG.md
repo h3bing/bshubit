@@ -1375,3 +1375,62 @@ DEBT D-27 余下两格（② `stream` / ③ `response_format`）代码落地，�
 - 回归：`tests/cases/sdfmcp.bs` 71 判线（新增坏 `.ids`）、`sdfmcp_fuzz` 13 条协议
   行（改为分别断言「通知不回包」与「请求回包」）、`sdf`/`sdf_fuzz` 全绿；
   `scan.sh` 静态扫描通过。
+
+### 2026-12-25 — DXF 模块补齐：二进制解码 + 实体语义矢量渲染（实测）
+
+- **二进制 DXF 解码**（`L4-domain/codec/document/dxf.bs`）：原实现只比对 18 字节前缀并直接回 0；
+  现按完整 22 字节哨兵（`AutoCAD Binary DXF` + CR LF SUB NUL）识别，哨兵后逐个读「1 字节组码
+  + 按组码区间类型化的值」：0..9 / 100..109 / 300..309 / 320..369 / 390..399 / 410..419 /
+  430..439 / 470..481 / 999 / 1000..1009 字符串，10..59 / 110..149 / 210..239 / 460..469 /
+  1010..1059 double，60..79 / 170..179 / 270..289 / 370..389 / 400..409 / 1060..1070 i16，
+  90..99 / 420..429 / 440..459 / 1071 i32，160..169 i64，290..299 bool，310..319 二进制块
+  （1 字节长度 + 字节 → 小写十六进制文本）；组码首字节 255 时再读 2 字节小端扩展组码。
+  解出后落同一套组码对 IR（double 用 `%.15g` 转十进制文本），编码仍输出规范 ASCII；
+  截断/畸形值流回空指针。
+- **实体语义渲染重写**（`dxf_to_svg`）：两遍法（先量世界包围盒，再按 800×600 留边等比映射、
+  y 轴翻转、带 `viewBox`）。支持 LINE / CIRCLE / ARC / ELLIPSE / LWPOLYLINE（42 bulge 圆弧）/
+  POLYLINE+VERTEX（bulge，多面网格位 16/64 跳过）/ POINT / SOLID / TRACE / 3DFACE / TEXT /
+  ATTRIB / MTEXT（去格式码、多行 1.45 行距）/ SPLINE（拟合点优先）/ INSERT / MINSERT
+  （块基点、比例、旋转、行列阵列、8 层矩阵栈；均匀相似变换下圆/弧输出真圆弧，非均匀退化采样）；
+  读 TABLES/LAYER（名称/62 ACI 色/6 线型/370 线宽，图层关闭 62<0 跳过）与实体级 62/420 真彩色/
+  6/370 覆盖，输出 `stroke`/`fill`/`stroke-width`/`stroke-dasharray`/`data-layer`；TEXT 对齐
+  72/73（用 11/21 锚点）与旋转 50；`$DWGCODEPAGE` 含 1252 时文本 CP1252→UTF-8 并转义
+  XML 特殊字符。
+- **测试**：`tests/cases/dxf_codec.bs` 判线 26 → 42（新增 `dx.rejBinTrunc`、`dx.bin.*` 6 条
+  二进制解码/转义/往返、`dx.svg.*` 9 条计数/样式/颜色/图层关闭/文本/MTEXT/几何/CP1252/退化），
+  金标 `tests/expected/dxf_codec.out` 同步。回归：`dxf_codec`、`render_doc_pipe`、
+  `render_doc_matrix`、`doc_convert_matrix`、`doc_route_stage`、`doc_hub_matrix`、
+  `doc_pipe_coverage`、`doc_route_safety`、`doc_binary_fuzz`、`sdfmcp` 全部 PASS；
+  `tests/scan.sh` → `files=354 clean=354 total_errors=0`。
+- **文档**：`dxf.bs` 头注改为「ASCII / 二进制编解码与实体语义渲染」并补 `@support`；
+  `L4-domain/document/README.md` 已知边界、`docs/sdfmcp.md` 与 `plans/doc-ir-routing.md` 同步。
+
+### 2026-12-26 — DXF 模块继续补齐：HATCH/DIMENSION/LEADER/XLINE·RAY/网格/MESH + 线型表与块样式继承（实测）
+
+- **HATCH**（`dxf_emit_hatch`）：实体填充（70&1 或图案名 SOLID）按 `fill-rule='evenodd'`
+  合成多环孔洞（外环+内孔）；解析 92 边界路径——多段线边界（72 有凸度/93 顶点数/10·20·42，
+  bulge 经 `dxf_pk_bulge` 采样）与边边界（93 边数 + 72 类型：1 线 / 2 圆弧 / 3 椭圆弧 /
+  4 样条按控制/拟合点折线近似）；量框/发射双态汇集器 `dxf_pk_*` 统一处理多子路径。
+  非 SOLID 图案填充画边界轮廓（`fill='none'`），不生成图案线。
+- **DIMENSION**：按 2 号匿名块展开（块内容按 WCS，叠加 12/22 平移）；无块时退化画
+  13/23→14/24 尺寸线与 11/21 处文字（1 覆盖或 42 实测值 `%.3f`，字高取 `$DIMTXT`）。
+- **LEADER / XLINE / RAY**：LEADER 依序取 10/20 顶点画折线，71 开启时在首顶点按 `$DIMASZ`
+  画实心三角箭头；XLINE/RAY 不入包围盒，发射态将基点与方向按当前矩阵/映射变换后
+  裁剪到 800×600 视口（RAY 仅 t≥0）。
+- **3D 网格与 MESH**：POLYLINE 70&16 三维多边形网格按 71(M)×72(N) 画行列网格线（闭合位
+  1/32 生效）；70&64 多面网格区分坐标顶点（70&64）与面记录（70&128），71..74 为 1 基索引，
+  负索引隐去该顶点起始边；MESH 实体解析 92 顶点 + 93 面表（90 计数与索引，0 基）画面边线。
+- **LTYPE / 图层真彩色 / 块样式继承**：读 TABLES/LTYPE 的 49 虚线段（最多 12 段）→
+  `stroke-dasharray`（0 点按 0.6px、随 DX_SC 缩放），不在表内回退内建名称前缀；LAYER
+  记录扩为 32 字节并读 420 真彩色（实体 62 覆盖优先于层真彩色）；新增块样式继承栈
+  `DX_BSTK`：块内 0 层继承外层图层属性，62=0(BYBLOCK) 继承外层颜色，6=BYBLOCK 继承
+  线型，370=-2 继承线宽。
+- **测试**：`tests/cases/dxf_codec.bs` 判线 42 → 53（新增 `dx.n.*` 11 条：解码、图元计数、
+  HATCH evenodd/bulge 采样、图案边界、LTYPE 自定义与回退虚线、图层 420、DIMENSION 块继承/退化、
+  LEADER 箭头、XLINE/RAY 视口裁剪、网格/多面网格/MESH 子路径计数、块 BYBLOCK/0 层继承），
+  金标 `tests/expected/dxf_codec.out` 同步。回归：`dxf_codec`、`render_doc_pipe`、
+  `render_doc_matrix`、`doc_convert_matrix`、`doc_route_stage`、`doc_hub_matrix`、
+  `doc_pipe_coverage`、`doc_route_safety`、`doc_binary_fuzz`、`sdfmcp`、`sdfmcp_fuzz`、
+  `scan.sh`、`name_uniq.sh`、`doc_index_sync.sh` 全部 PASS。
+- **文档**：`dxf.bs` 头注更新支持范围与剩余边界（OCS/挤出忽略、图案线不生成、样条折线近似、
+  表上限等）；`L4-domain/document/README.md`、`docs/sdfmcp.md`、`plans/doc-ir-routing.md` 同步。

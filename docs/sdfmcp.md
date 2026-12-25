@@ -3,7 +3,7 @@
 > 仓库：<https://gitee.com/h3bing/bshubit>
 > 落点：`L6-app/agent/mcp/sdfmcp.bs`（stdio 入口）+ `sdfmcp_lib.bs`（协议与全部工具）
 > 内核：`L4-domain/media/hub_sdf.bs`（节点树、求值、投影/渲染、网格化、导出、历史）
-> 门禁：`tests/cases/sdfmcp.bs` → `tests/expected/sdfmcp.out`（`bash tests/run.sh =sdfmcp`，71 条判线）+ `tests/cases/sdfmcp_fuzz.bs`（畸形操作表 / 协议行）
+> 门禁：`tests/cases/sdfmcp.bs` → `tests/expected/sdfmcp.out`（`bash tests/run.sh =sdfmcp`，93 条判线）+ `tests/cases/sdfmcp_fuzz.bs`（畸形操作表 / 协议行）
 > 参考：sculta 的 `eval / inspect / tx / export` 四件套（本仓 `L6-app/agent/mcp/README.md` §四）
 
 一句话：**大模型负责建模决策，sdfmcp 只做几何内核**。模型写一张扁平的 JSON 操作表，
@@ -81,7 +81,7 @@ no-op，逐行请求的缓冲会永久堆积（实测 3000 条 `tools/list` 从 
 | `build` | **整批应用**操作表；回执带版本、made id、计数、包围盒 | `ops`（必填）、`mode=append\|replace`、`dry_run`、`verbose` |
 | `inspect` | 只读反馈 | `what=summary\|tree\|bounds\|models\|materials\|node\|distance\|closest\|ray\|validate\|history\|stats` |
 | `tx` | 时间旅行与持久化 | `action=status\|checkpoint\|undo\|redo\|rollback\|clear\|reset\|compact\|save\|load`、`path` |
-| `export` | 网格化 + 写文件 + 质量读数 | `path`、`format`、`res`、`mesh=weld\|tet\|dual\|dc`、`depth`、`normals`、`color`、`uv`、`check`、`mass` |
+| `export` | 网格化 + 写文件 + 质量读数 | `path`、`format=obj\|stl\|stl_ascii\|ply\|glb\|svg\|hubsdf`、`res=4..256\|auto`、`mesh=auto\|weld\|tet\|dual\|dc`、`depth`、`normals`、`color`、`uv`、`check`、`mass` |
 | `render` | 一帧 PNG / 多视图 / 环绕动图（MCP image content + 文件） | `w`、`h`（32..2048）、`mode=shaded\|silhouette\|depth\|section\|views\|orbit`、`quality=preview\|standard\|high\|ultra`、`env=studio\|outdoor\|night\|white`、`camera={eye,target,fov}`、`clip={n,d}`、`zoom`、`bvh`、`fast`（跳过软阴影/AO，预览用）、`path`；`views` 另有 `views=[...]`、`views_mode`、`invert`、`extent`；`orbit` 另有 `frames`、`fps`、`start_deg`、`sweep`、`direction`、`pingpong`、`easing`、`elevation(_end)`、`zoom(_end)` |
 | `dxf` | 投影线条 → DXF（CAD） | `path`、`mode=silhouette\|section`、`views`、`res`、`steps`、`extent`、`margin`、`plane={n,d}` |
 
@@ -97,7 +97,7 @@ no-op，逐行请求的缓冲会永久堆积（实测 3000 条 `tools/list` 从 
 
 ---
 
-## 四、操作目录（44 个）
+## 四、操作目录（51 个）
 
 **图元**（可选公共字段：`c=[x,y,z]`、`mat`、`id`、`alpha`）：
 
@@ -115,7 +115,7 @@ ring2{outer, inner}          tri_prism{r, h}
 **布尔**：`union{a,b}`、`smooth_union{a,b,k?}`、`subtract{a,b}`、`intersect{a,b}`、
 `smooth_subtract{a,b,k?}`、`smooth_intersect{a,b,k?}`、`xor{a,b}`。
 
-**变换**：`translate{a,v}`、`rotate{a,deg,pivot?}` 或 `{a,rad,pivot?}`、`scale{a,s,pivot?}`、`scale3{a,s=[sx,sy,sz],pivot?}`、
+**变换**：`translate{a,v}`、`rotate{a,deg=[x,y,z],pivot?}` 或 `{a,rad=[x,y,z],pivot?}`、`scale{a,s,pivot?}`、`scale3{a,s=[sx,sy,sz],pivot?}`、
 `mirror{a,n,d?}`、`matrix{a,m=[12 个数，行主序 3×4]}`、`offset{a,r}`、`shell{a,t}`、
 `repeat{a,p}`、`extrude{a,h}`、`revolve{a}`。
 
@@ -131,10 +131,45 @@ ring2{outer, inner}          tri_prism{r, h}
 `material_add{color?,rough?,metal?,emissive?,id?}`、
 `env{bg?,ambient?,sun?,sun_intensity?}`。
 
+**参数化变量与数值表达式**：
+
+- `let{id|name,v}`：定义批次级命名标量（`v` 本身也可引用已有变量或用表达式）；不产生几何节点，同名可覆盖。
+- 所有数值字段（含向量元素、`array` 的 `count`/`step`/`start`）都可写成字符串表达式：`"$R"`、`"$R*2+1"`、`"($R+$H)/2"`、`"sqrt(16)+1"`；支持 `+ - * /`、括号、一元负号、常量 `pi` / `e` 与单参数函数 `sin` / `cos` / `sqrt` / `abs` / `deg` / `rad`。
+- 变量只在单次 `build` 批次内存活，失败回退时一并丢弃；除零、未定义变量、非法表达式均在 `error.field` 点名字段。
+
+**参数化宏**（展开为内核节点，布尔归约走 O(log N) 平衡树，不新增节点类型）：
+
+- `array{a,count=N|[nx,ny,nz],step?,start?,mode=linear|radial,combine=union|smooth_union|intersect|subtract|none,target?,center?,axis=x|y|z,radius?,start_deg?,sweep?,k?,id?}`：
+  `linear` 按 `step` 做一维或三维有限网格；`radial` 绕 `axis` 在 `count` 个等分角度上复制（`radius` 是相对 `center` 的径向偏移，`sweep` 默认 360°）。
+  `combine=subtract` 时要求 `target`，计算 `target - union(instances)`；`combine=none` 且给了 `id` 时把实例命名为 `id_0..id_{N-1}`。
+- `union_all{a=[...],b?=[...],id?}` / `intersect_all{a=[...],b?=[...],id?}`：平衡并 / 交，深度 O(log N)。
+- `subtract_all{a,b=[...],id?}`：`a` 减去 `b` 的平衡并集，与串行 `subtract` 等价但深度从 O(N) 降为 O(log N)。
+
+把尺寸收敛到 `let` 后，改一处 `R` 即可联动盘径、孔位分布与孔数：
+`{"op":"let","id":"R","v":30}`、`{"op":"let","id":"D","v":"$R*0.76"}`、
+`{"op":"cylinder","id":"disc","r":"$R","h":6}`、
+`{"op":"cylinder","id":"bolt","r":3,"h":8,"c":["$D",0,0]}`、
+`{"op":"array","a":"bolt","count":8,"mode":"radial","combine":"subtract","target":"disc"}`。
+
+一个 8 孔法兰盘（固定分布半径）只需 3 条建模操作（中心孔 + 8 螺栓孔一次成型）：
+`{"op":"cylinder","id":"disc","r":30,"h":6}`、
+`{"op":"cylinder","id":"bolt","r":3,"h":8,"c":[23,0,0]}`、
+`{"op":"array","a":"bolt","count":8,"mode":"radial","combine":"subtract","target":"disc","id":"flange"}`。
+
 约定：Y 朝上；长度单位任意但全模型统一；`box h`、`cylinder/cone/hex h` 等是**半长/半高**；
-`rotate` 的 `deg` 用角度（`rad` 用弧度，二选一，`deg` 优先）；平面与 `repeat` 让场景无界。
+`rotate` 的 `deg` / `rad` 都是**三轴分量的数组 `[x,y,z]`**（`deg` 用角度、`rad` 用弧度，二选一，`deg` 优先），
+按 X→Y→Z 欧拉角旋转，不给 `pivot` 时绕**世界原点**（`help` 会回 warning）；平面与 `repeat` 让场景无界。
 
 ---
+
+> `export` 的 `mesh=auto` 先试 `dual`：水密、无退化三角形、单壳时直接采用并跳过 `weld`；
+> 否则再试 `weld` 并按「水密 → 无退化 → 单壳 → 面数少」比较两者，回执的 `tried` 逐条给出
+> 实际候选的 `res`/`mesh`/`boundary`/`nonmanifold`/`shells`/`tris` 读数。
+> `res=auto`（字符串）先从包围盒对角线估一个保守起点（`clamp(diag*0.4, 24, 64)`），
+> 若 `check` 显示开放边、非流形边或多壳则自动升一档（×1.5，上限 96）重跑一次，回执带
+> `"res_mode":"auto"` 与升档后的候选读数。
+> `format=svg` 直接投影 SDF 输出矢量轮廓，不经过网格化；所有格式共用同一份已构建网格，`check`/`mass`/`bounds` 与写出文件严格一致，`res` 上限统一为 256。
+> `render` 的回执元数据如实标注实际追踪路径（`"bvh":true|false`），默认走节点级 BVH。
 
 ## 五、闭环反馈：每次调用都有读数
 
@@ -192,7 +227,7 @@ ring2{outer, inner}          tri_prism{r, h}
   线段先按端点串成链、做三轮邻点平滑，再写成 R12 图元（长链 `POLYLINE/VERTEX`，两点链 `LINE`），
   所以不再是像素台阶；坐标是 `%.6f` 的浮点，不是整数。每个视图一层（`FRONT/TOP/SIDE/ISO`，剖切为 `SECTION`），
   文件里带 LAYER 表定义和 `$EXTMIN/$EXTMAX` 视图范围，CAD 打开即可用。
-  本仓的 DXF 解码器可原样读回。
+  本仓的 DXF 解码器可原样读回（ASCII 与二进制 DXF 均可），并可经 `dxf_to_svg` 按图层/颜色/线型/线宽渲染成 SVG（支持 LTYPE 自定义虚线与块内 BYBLOCK 继承）。
 - 长会话里 `build` 加 `verbose=false` 可省掉全量 `made` 列表：自动 id 本来就是 `n<下标>`，
   显式 id 是模型自己写的。
 
@@ -221,13 +256,21 @@ ring2{outer, inner}          tri_prism{r, h}
 
 ## 七、边界与上限
 
-- 一行请求上限 1 MiB；一批最多 **512** 个操作；会话符号表 **8192** 个 id。
-- `res ∈ [4,256]`；`dc` 用 `depth ∈ [4,10]`。网格逐面按 SDF 值定向（`union`/`subtract` 的尖角、DC 的层级过渡处都按「沿法线两侧的 SDF 大小」判定），因此所有模式默认都算质量属性；`mass=false` 可显式关掉。
-- `render` 尺寸 32..2048（HD 很慢），`steps` 8..512，`samples` 1..4；`orbit` 2..240 帧、1..60 fps。
+- 一行请求上限 1 MiB；一批最多 **512** 个操作（宏 op 按 1 条计，展开后单条最多 **2048** 个实例/引用）；`let` 变量单批最多 **128** 个；会话符号表 **8192** 个 id。
+- `res ∈ [4,256]`（或 `res="auto"`，见上）；`dc` 用 `depth ∈ [4,10]`。`render` 的 BVH 路径默认开启（`bvh=false` 可切回直接追踪做对照）。网格逐面按 SDF 值定向（`union`/`subtract` 的尖角、DC 的层级过渡处都按「沿法线两侧的 SDF 大小」判定），因此所有模式默认都算质量属性；`mass=false` 可显式关掉。
+- `render` 尺寸 32..2048，`steps` 8..512，`samples` 1..4；`orbit` 2..240 帧、1..60 fps。
 - `save/load` 是整个 SDF 世界的 blob（含撤销/重做历史），`load` 之后旧 id 全部作废。
 - 一个进程 = 一个场景（要并行就起多个进程）；世界、符号表和 arena 常驻，大网格/大图会在回执里占一行的大 JSON。
 - 渲染成本 ∝ 宽×高×steps：迭代用 `w=320,h=240,steps=64`，定稿再上 640+；导出成本 ∝ `res³` 的表面单元，
   调形用 `res=16..32`，交付再上 64+。实测本机 560×700、steps=144 的一帧约一分钟。
+  节点级 BVH 已覆盖 `union` 与顶层 `subtract` 树（`subtract(union(A_i),B)` 等价展开为 `union_i(subtract(A_i,B))`），
+  追踪热路径零堆分配、`union` 左子树命中即短路右子树；96×96 剪影在 20 齿齿轮上 739→21 ms、
+  64 球阵列 1534→25 ms、64 孔通孔板 1203→365 ms（同机读数）。
+  **着色阶段同样走 BVH**：法线只在命中的叶子子树上做中心差分，软阴影用 4 条绕太阳方向的
+  偏移射线做 BVH 求交，AO 沿法线 4 个高度做「最近叶距离」查询（盒距下界剪枝）；`views`
+  的着色投影也接入了 `sdf_project_bvh`。实测 446 操作 / 331 部件 / 975 节点 / 11 材质的
+  机器人场景：560×720、steps=32 预览 259 s → 8 s（约 32×），1400×1750、steps=96 主视觉 78 s，
+  1400×1400 四视图（steps=80）约 15 s。
 - 每次成功 `build` 会复制一份世界再做还原点，超大场景要留意内存；`tx action=clear` 只清历史，不清场景。
 - `build` 回执的 `outcome.unreachable` 是「从可见场景根到不了的节点数」，`unreachable_ids` 点名最多 8 个
   对应的 id：建了图元却忘了并进树时一眼就能看见。它**不是错误**（改模型根之后旧分支本来就会变孤儿），
@@ -242,7 +285,7 @@ ring2{outer, inner}          tri_prism{r, h}
 ## 八、怎么测
 
 ```bash
-bash tests/run.sh =sdfmcp       # 71 条判线：协议、回退、stale、dry-run、save/load、坏 .ids、全操作表、导出、渲染
+bash tests/run.sh =sdfmcp       # 93 条判线：协议、回退、stale、dry-run、save/load、坏 .ids、全操作表、导出、渲染
 bash tests/run.sh =sdfmcp_fuzz  # 3 个种子 × 60 个畸形操作表 + 13 条畸形协议行：请求必有响应、通知不回包、不崩溃
 bash tests/scan.sh             # 全库静态扫描（新文件也在其中）
 bin/bshost L6-app/agent/mcp/sdfmcp.bs --check
@@ -282,4 +325,4 @@ bin/sdfmcp --help
 bin/bshost L6-app/agent/mcp/sdfmcp.bs --no-arena -o bin/sdfmcp
 ```
 
-实测 `--no-arena` 下 71 条判线与 180 个坏输入同样通过。
+实测 `--no-arena` 下 93 条判线与 180 个坏输入同样通过。

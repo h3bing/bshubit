@@ -121,8 +121,9 @@ table_md→csv、dxf→markdown、markdown→ndjson（`doc_convert_matrix` 钉�
   斜体按行剪切、下划线与删除线画横线（`render_doc_pipe` 用墨量差与像素签名钉住）。
 - **C3 非 DOC 根现在按语义分档（2026-12-18 部分收口）**：`{columns,rows}` 与
   SEQ-of-MAP 画真表格（CSV/XLSX/ODS/NDJSON/table_md），`SVG` 根按 width/height
-  纵横比直接光栅化（`svg_render_ir`），`DXF` 根把 LINE/CIRCLE/ARC/POLYLINE/TEXT
-  实体转 SVG 后光栅化，`FIGURE` 真光栅化，`EMBED` 的 `image/*` 资产按图像块绘制；
+  纵横比直接光栅化（`svg_render_ir`），`DXF` 根把实体语义（LINE/CIRCLE/ARC/ELLIPSE/
+  LWPOLYLINE/SPLINE/TEXT/MTEXT/SOLID/3DFACE/INSERT/HATCH/DIMENSION/LEADER/XLINE/RAY/
+  网格/MESH 等，含图层色/线型/线宽、LTYPE 自定义虚线与块内样式继承）转 SVG 后光栅化，`FIGURE` 真光栅化，`EMBED` 的 `image/*` 资产按图像块绘制；
   其余（JSON/XML）仍按缩进树展开
   （标量同行显示 `key: value`、序列项带 `- ` 前缀）。
 - **C4 画布上限**：高度上限 20000 px（配置 `max_height`），超长文档截断；无分页。
