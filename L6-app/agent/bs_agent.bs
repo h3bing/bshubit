@@ -22,6 +22,11 @@ import "L1-base/hub_text.bs"
 import "L2-structure/hub_ir.bs"
 import "L4-domain/codec/document/json.bs"
 import "L6-app/agent/agent_host.bs"
+import "L6-app/agent/agent_tool.bs"
+import "L6-app/agent/subagent.bs"
+import "L6-app/agent/skill.bs"
+import "L6-app/agent/mcp/broker.bs"
+import "L6-app/agent/acp_agent.bs"
 import "L6-app/agent/ckb/index.bs"
 import "L6-app/agent/tools/registry.bs"
 import "L6-app/agent/llm/llm_provider.bs"
@@ -53,8 +58,28 @@ let AG_LISTEN: I32 = 0
 # 单连接端点下这个指针的寿命就是「这一次连接」：accept 之后置上、断开之前清掉。
 let G_WS_CONN: Ptr = 0 as Ptr
 let AG_CKB_SCAN: Ptr = 0 as Ptr
+let AG_CKB_INDEX: Ptr = 0 as Ptr
+let AG_USER_ROOT: Ptr = 0 as Ptr
+let AG_PROJECT: Ptr = 0 as Ptr
+let AG_ACP: I32 = 0
 let AG_CC: Ptr = 0 as Ptr
-let AG_MCP_CMD: Ptr = 0 as Ptr
+
+# MCP 启动项：--mcp name=command 可重复；bsagent.json 的 mcpServers 也汇到这里。
+view McpLaunch:
+    next:       Ptr @ 0
+    name:       Ptr @ 8
+    command:    Ptr @ 16
+    timeout_ms: I32 @ 24
+    stateful:   U8  @ 28
+    reserved:   U8  @ 29
+    reserved2:  U8  @ 30
+    reserved3:  U8  @ 31
+const MCP_LAUNCH_SIZE = 32
+let AG_MCP_LAUNCH: Ptr = 0 as Ptr
+let AG_MCP_TAIL: Ptr = 0 as Ptr
+# 子代理档案：--profile read-only|code-worker|...；--worker 是标记位。
+let AG_PROFILE: Ptr = 0 as Ptr
+let AG_WORKER: I32 = 0
 # 预算覆盖（<=0 = 用默认；经 host_set_budget 挂到宿主）
 let AG_B_TURNS: I32 = 0
 let AG_B_COMPILES: I32 = 0
@@ -67,6 +92,10 @@ fn __bs_ag_store(v: Ptr) -> Void:        AG_STORE = v
 fn __bs_ag_account(v: Ptr) -> Void:       AG_ACCOUNT = v
 fn __bs_ag_ws(v: Ptr) -> Void:            AG_WS = v
 fn __bs_ag_ckb_scan(v: Ptr) -> Void:      AG_CKB_SCAN = v
+fn __bs_ag_ckb_index(v: Ptr) -> Void:     AG_CKB_INDEX = v
+fn __bs_ag_user_root(v: Ptr) -> Void:     AG_USER_ROOT = v
+fn __bs_ag_project(v: Ptr) -> Void:       AG_PROJECT = v
+fn __bs_ag_acp(v: Ptr) -> Void:           AG_ACP = 1
 fn __bs_ag_cc(v: Ptr) -> Void:            AG_CC = v
 fn __bs_ag_turns(v: Ptr) -> Void:     AG_B_TURNS = cli_parse_int(v, AG_B_TURNS)
 fn __bs_ag_compiles(v: Ptr) -> Void:  AG_B_COMPILES = cli_parse_int(v, AG_B_COMPILES)
@@ -79,7 +108,66 @@ fn __bs_ag_wall(v: Ptr) -> Void:      AG_B_WALL_S = cli_parse_int(v, AG_B_WALL_S
 # 读数依据（2026-12-14 live，LongCat-2.5）：简单生成 103k、多文件 358k、
 # 复杂单文件约 400k、定点自修复 509k ⇒ 只有 quick 一档不够用。
 fn __bs_ag_allow_net(v: Ptr) -> Void: tool_guard_set_allow_always(1)
-fn __bs_ag_mcp(v: Ptr) -> Void: AG_MCP_CMD = v
+fn ag_mcp_add(name: Ptr, command: Ptr, timeout_ms: I32, stateful: U8):
+    when name == 0 as Ptr || command == 0 as Ptr:
+        return
+    when hub_strlen(name) == 0 || hub_strlen(command) == 0:
+        return
+    let p: Ptr = hub_heap_alloc(MCP_LAUNCH_SIZE as U64)
+    when p == 0 as Ptr:
+        return
+    let v: McpLaunch
+    v.next = 0 as Ptr
+    v.name = hub_heap_dup(name)
+    v.command = hub_heap_dup(command)
+    v.timeout_ms = timeout_ms
+    v.stateful = stateful
+    v.reserved = 0 as U8
+    v.reserved2 = 0 as U8
+    v.reserved3 = 0 as U8
+    *(p as *McpLaunch) = v
+    when v.name == 0 as Ptr || v.command == 0 as Ptr:
+        hub_heap_free(v.name)
+        hub_heap_free(v.command)
+        hub_heap_free(p)
+        return
+    # 尾插，保持 CLI/JSON 的声明顺序
+    when AG_MCP_TAIL == 0 as Ptr:
+        AG_MCP_LAUNCH = p
+    else:
+        let t: McpLaunch = *(AG_MCP_TAIL as *McpLaunch)
+        t.next = p
+        *(AG_MCP_TAIL as *McpLaunch) = t
+    AG_MCP_TAIL = p
+    return
+
+# --mcp name=command；没有 '=' 时名字取 default。
+fn __bs_ag_agent_profile(v: Ptr) -> Void:
+    when v == 0 as Ptr:
+        return
+    AG_PROFILE = hub_heap_dup(v)
+    return
+
+fn __bs_ag_worker(v: Ptr) -> Void:
+    AG_WORKER = 1
+    when AG_PROFILE == 0 as Ptr:
+        AG_PROFILE = hub_heap_dup("read-only" as Ptr)
+    return
+
+fn __bs_ag_mcp(v: Ptr) -> Void:
+    when v == 0 as Ptr:
+        return
+    let eq: I32 = hub_text_find(v, "=" as Ptr)
+    when eq < 0:
+        ag_mcp_add("default" as Ptr, v, 30000, 0 as U8)
+        return
+    let n: Ptr = ptr_calloc((eq + 1) as U64, 1 as U64)
+    when n == 0 as Ptr:
+        return
+    ptr_memcpy(n, v, eq as U64)
+    ag_mcp_add(n, ptr_add(v, eq + 1), 30000, 0 as U8)
+    ptr_free(n)
+    return
 # --allow-tool a,b：逗号分隔逐段登记进守卫的精确放行名单
 fn __bs_ag_allow_tool(v: Ptr) -> Void:
     when v == 0 as Ptr:
@@ -167,7 +255,7 @@ fn __bs_ag_config(v: Ptr) -> Void:
 
 # 标志声明表：handler 写 0 as Ptr（常数，codegen 接受），运行时 __bs_ag_setup 填入。
 # codegen 不支持文件级静态数组里 fn 字段的 brace-init 与 as Ptr 函数转换。
-let G_BSAG_FLAGS: [CliFlag; 22] = [
+let G_BSAG_FLAGS: [CliFlag; 28] = [
     CliFlag { name: "--store"      as Ptr, shrt: "-s" as Ptr, has_value: 1, has_default: 0, description: "存储目录" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--account"    as Ptr, shrt: "-a" as Ptr, has_value: 1, has_default: 0, description: "账户名" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--ws"         as Ptr, shrt: "-w" as Ptr, has_value: 1, has_default: 0, description: "工作区根" as Ptr, handler: 0 as Ptr },
@@ -181,6 +269,7 @@ let G_BSAG_FLAGS: [CliFlag; 22] = [
     CliFlag { name: "--auth"       as Ptr, shrt: "-A" as Ptr, has_value: 1, has_default: 0, description: "凭据(小心ps泄露)" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--cc"         as Ptr, shrt: "-C" as Ptr, has_value: 1, has_default: 0, description: "BS 编译器路径" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--ckb-scan"   as Ptr, shrt: "-k" as Ptr, has_value: 1, has_default: 0, description: "扫描仓库建代码索引（给了就重扫，丢弃旧索引）" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--ckb-index"  as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "直接装载一份既有索引（子代理复用父索引，不重扫）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--max-turns"    as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "最大轮次" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--max-compiles" as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "最大编译次数" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--max-tools"    as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "最大工具调用" as Ptr, handler: 0 as Ptr },
@@ -188,8 +277,13 @@ let G_BSAG_FLAGS: [CliFlag; 22] = [
     CliFlag { name: "--max-wall"     as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "最大墙钟秒数" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--profile"      as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "预算档位 quick|standard|long（后出现的 --max-* 覆盖它）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--allow-net"    as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "静默放行出网类工具（APPROVE_ALWAYS 一档）" as Ptr, handler: 0 as Ptr },
-    CliFlag { name: "--mcp"          as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "启动一个 MCP 服务器（命令字符串，经 /bin/sh -c）" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--mcp"          as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "启动一个 MCP 服务器（name=command，可重复；经 /bin/sh -c）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--allow-tool"   as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "按工具名放行 APPROVE_ALWAYS 一档（逗号分隔，如 mcp,notify）" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--agent-profile" as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "子代理档案：read-only（缺省）| code-worker | image-worker | doc-worker | research-worker" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--worker"       as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "worker 模式标记（缺省 read-only 档案；不挂 UI/记忆）" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--user-root"    as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "用户根（缺省 user）；与 --project 一起把 ws/store 落到 <root>/<account>/projects/<p>" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--project"      as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "项目名（缺省 default），与 --user-root 配套" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--acp"          as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "改说 ACP 线格式（一行一帧 {\"t\",\"c\",\"a\",\"b\"}），替代 JSON-RPC" as Ptr, handler: 0 as Ptr },
 ]
 
 # 运行时逐项填入 handler：指针自增模式，增删 flag 无需重算偏移量。
@@ -212,6 +306,7 @@ fn __bs_ag_setup() -> Void:
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_auth     as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_cc       as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_ckb_scan as Ptr; f = ptr_add(f, 40)
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_ckb_index as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_turns    as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_compiles as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_tools    as Ptr; f = ptr_add(f, 40)
@@ -221,6 +316,11 @@ fn __bs_ag_setup() -> Void:
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_allow_net as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_mcp      as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_allow_tool as Ptr; f = ptr_add(f, 40)
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_agent_profile as Ptr; f = ptr_add(f, 40)
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_worker as Ptr; f = ptr_add(f, 40)
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_user_root as Ptr; f = ptr_add(f, 40)
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_project as Ptr; f = ptr_add(f, 40)
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_acp as Ptr; f = ptr_add(f, 40)
 
 fn ag_cfg_str(a: Ptr, root: U64, key: Ptr) -> Ptr:
     let h: U64 = ir_map_find(a, root, key)
@@ -254,7 +354,35 @@ fn ag_ws_pump(uctx: Ptr, line: Ptr) -> I32:
 # arena（见 host_serve_stdio 里那段长注释）—— 两个连接并发进来会互相清掉对方
 # 正在用的 RpcReq/RpcOut。串行只服务一个，是这一轮能保证正确性的最大范围。
 # 真正的多连接要先把 arena 从「全局一格」改成「每连接一份」，那是另一件事。
+# ACP 线格式服务：一行一帧（`acp_wire.bs`），语义仍由宿主承担（会话/预算/审批/收尾门）。
+# 为什么不在 host 里再加一个「协议开关」：宿主只认 JSON-RPC，ACP 是外层翻译；
+# 两套协议因此永远看到同一份行为（`acp_agent.bs` 就是那层翻译）。
+fn ag_serve_acp(h: Ptr) -> I32:
+    hub_fprintf(hub_stderr(), "bsagent: ACP 模式（一行一帧 {\"t\",\"c\",\"a\",\"b\"}）\n" as Ptr)
+    let n: I32 = 0
+    loop:
+        let line: Ptr = host_read_line(hub_stdin())
+        when line == 0 as Ptr:
+            break
+        let out: Ptr = acp_agent_serve_line(h, line)
+        when out != 0 as Ptr:
+            hub_writeline(hub_stdout(), hub_from_cstr(out))
+            hub_fflush(hub_stdout())
+            tool_heap_free(out)
+        tool_heap_free(line)
+        n = n + 1
+        hub_arena_reset()
+    hub_fprintf(hub_stderr(), "bsagent: EOF, 共服务 %d 行; 结束\n" as Ptr, n)
+    return n
+
 fn ag_serve_ws(h: Ptr, port: I32) -> I32:
+    # 控制面：与 stdio 那条腿同一条缝（host_poll_control）。
+    # 之前只有 host_serve_stdio 设过 control_fn，于是 WS 下 orch_cfg 永远拿不到控制面，
+    # 取消/审批在 WS 模式形同虚设（D-42 的「WS 审批按无通道即拒」）。
+    let hv0: AgentHost = *(h as *AgentHost)
+    hv0.control_fn = host_poll_control
+    hv0.control_uctx = h
+    *(h as *AgentHost) = hv0
     let srv: I32 = hub_wsserver_new(port)
     when srv < 0:
         ag_errln("bsagent: 监听失败（端口被占用或权限不足）" as Ptr)
@@ -286,43 +414,26 @@ fn ag_serve_ws(h: Ptr, port: I32) -> I32:
         return n
     G_WS_CONN = conn
     hub_fprintf(hub_stderr(), "bsagent: 客户端已接入\n" as Ptr)
+    # 控制面读线程（D-42）：把**所有**帧推进 ctrl 队列。主循环从 pend/ctrl 取帧派发；
+    # orch_run 期间 `host_poll_control` 取取消/审批，其余暂存 pend —— 与 stdio 同构。
+    let cr: I32 = host_ctrl_start_ws(h, conn)
+    when cr != 0:
+        ag_errln("bsagent: WS 控制面读线程起不来（取消/审批将不可用）" as Ptr)
     loop:
-        let fr: Ptr = hub_wsserver_read_frame(conn)
-        when fr == 0 as Ptr:
+        let line: Ptr = host_pend_pop(h)
+        when line == 0 as Ptr:
+            line = host_ctrl_pop(h)
+        when line == 0:
             break
-        # 帧对象的布局照 view HubWsFrame：@33 opcode / @36 payload_len / @40 payload / @48 mask_key。
-        # 读指针而不用视图，理由与 host_show 里那句一样：这两条腿在 bscc 上取出来的类型不一致。
-        let op: U8 = ptr_read_u8(ptr_add(fr, 33 as I32))
-        let plen: I32 = ptr_read_i32(ptr_add(fr, 36 as I32))
-        let pay: Ptr = ptr_read_ptr(ptr_add(fr, 40 as I32))
-        let mk: Ptr = ptr_read_ptr(ptr_add(fr, 48 as I32))
-        when op == WS_OPCODE_CLOSE:
-            when pay != 0 as Ptr:
-                ptr_free(pay)
-            when mk != 0 as Ptr:
-                ptr_free(mk)
-            ptr_free(fr)
-            break
-        when op == WS_OPCODE_TEXT && plen > 0:
-            # payload 不带结尾 0（长度由帧头给），而 host_serve_line 收的是 C 串：
-            # 自己造一格 plen+1 并补 0。这一格走 Tier-1（ptr_*），与本帧同生共死。
-            let lb: Ptr = ptr_calloc((plen + 1) as U64, 1 as U64)
-            when lb != 0 as Ptr:
-                hub_memcpy(lb, pay, plen as U64)
-                let out: Ptr = host_serve_line(h, lb)
-                ptr_free(lb)
-                when out != 0 as Ptr:
-                    hub_ws_server_send_text(conn, out)
-                    tool_heap_free(out)
-                n = n + 1
-                # 与 host_serve_stdio 那一圈同一条：本帧的 RpcReq/RpcOut 留在 arena 里，
-                # 不复位就是只增不减。会话与宿主走 Tier-2，不受影响。
-                hub_arena_reset()
-        when pay != 0 as Ptr:
-            ptr_free(pay)
-        when mk != 0 as Ptr:
-            ptr_free(mk)
-        ptr_free(fr)
+        let out: Ptr = host_serve_line(h, line)
+        tool_heap_free(line)
+        when out != 0 as Ptr:
+            hub_ws_server_send_text(conn, out)
+            tool_heap_free(out)
+        n = n + 1
+        hub_arena_reset()
+    when cr == 0:
+        host_ctrl_free(h)
     G_WS_CONN = 0 as Ptr
     hub_wsserver_close_conn(conn)
     hub_wsserver_close(srv)
@@ -373,6 +484,30 @@ fn ag_load_config(override: Ptr) -> Void:
     s = ag_cfg_str(a, rt, "ca_bundle")
     when s != 0:
         llm_https_set_ca_bundle(s)
+    # mcpServers: { name: "command" | { command, timeout_ms?, stateful? } }
+    let mh: U64 = ir_map_find(a, rt, "mcpServers" as Ptr)
+    when mh != 0 as U64 && ir_kind(a, mh) == IR_KIND_MAP:
+        let n: I32 = ir_child_count(a, mh) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let pr: U64 = ir_child_at(a, mh, i)
+            when ir_kind(a, pr) == IR_KIND_PAIR:
+                let key: Ptr = ir_text_of(a, ir_child_at(a, pr, 0))
+                let val: U64 = ir_child_at(a, pr, 1)
+                when key != 0 as Ptr:
+                    when ir_kind(a, val) == IR_KIND_TEXT:
+                        ag_mcp_add(key, ir_text_of(a, val), 30000, 0 as U8)
+                    else:
+                        when ir_kind(a, val) == IR_KIND_MAP:
+                            let cmdh: U64 = ir_map_find(a, val, "command" as Ptr)
+                            when cmdh != 0 as U64:
+                                let cmd: Ptr = ir_text_of(a, cmdh)
+                                let to: I32 = ag_cfg_int(a, val, "timeout_ms" as Ptr, 30000)
+                                let st: I32 = ag_cfg_int(a, val, "stateful" as Ptr, 0)
+                                ag_mcp_add(key, cmd, to, st as U8)
+            i = i + 1
     return
 
 # ----------------------------------------------------------------
@@ -385,6 +520,14 @@ fn ag_load_config(override: Ptr) -> Void:
 # 装载失败**不判失败**：索引是检索加速，缺了只是慢；把一个能跑的 agent 变成
 # 起不来的 agent 是更坏的结果。失败时把路径与原因印到 stderr —— 不静默。
 fn ag_mount_ckb() -> I32:
+    # --ckb-index 优先：子代理复用父进程已经建好的索引，不重扫全仓（重扫是分钟级）。
+    when AG_CKB_INDEX != 0 as Ptr && hub_strlen(AG_CKB_INDEX) > 0:
+        let hi: Ptr = ckb_load_index(AG_CKB_INDEX)
+        when hi != 0 as Ptr:
+            ckb_default_set(hi)
+            hub_fprintf(hub_stderr(), "bsagent: 代码索引已挂 %s（%d 单元，--ckb-index）\n" as Ptr, AG_CKB_INDEX, ckb_index_count(hi))
+            return ckb_index_count(hi)
+        hub_fprintf(hub_stderr(), "bsagent: --ckb-index 读不出 %s，按 --ckb-scan/默认路径继续\n" as Ptr, AG_CKB_INDEX)
     let path: Ptr = hub_format("%s/%s/ckb_index.json" as Ptr, AG_STORE, AG_ACCOUNT) as Ptr
     let idx: Ptr = ckb_load_index(path)
     # ★显式给了 --ckb-scan ⇒ 以源树为准：盘上的索引可能落后于库（hub 天天在变），
@@ -449,6 +592,26 @@ fn ag_pump(uctx: Ptr, line: Ptr) -> I32:
     hub_writeline(o, hub_from_cstr(line))
     hub_fflush(o)
     return 1
+
+# 审批等待：host_approve 每转一圈叫一次 ask_fn。这里只负责把控制面队列里的
+# 取消/审批帧读进来；读到一帧就回 1，没读到就睡 20ms 回 0。
+# 真正判 allow/deny 的是 host_approve 自己对 HostPerm.answered 的检查。
+fn ag_ask(uctx: Ptr, p: Ptr) -> I32:
+    when uctx == 0 as Ptr:
+        return 0
+    # 一次 ask_fn 内多转几圈：读线程可能刚把 permission 帧推进队列，
+    # 只 poll 一次就回 0 会让 host_approve 的 pump_budget 先耗尽，
+    # 于是 perm 被 drop，稍后到的 allow 只能拿到 -105。
+    let i: I32 = 0
+    loop:
+        when i >= 5:
+            break
+        let rc: I32 = host_poll_control(uctx, 0 as Ptr)
+        when rc > 0:
+            return 1
+        hub_sleep_ms(20 as U32)
+        i = i + 1
+    return 0
 fn main() -> I32:
     G_FLAG_CFG = ptr_calloc(1 as U64, 8 as U64)
     __bs_ag_setup()
@@ -507,7 +670,7 @@ fn main() -> I32:
     spec.cmd_count = 0
     # 帮助尾注：`cli_usage` 原样打印这一格。两行凭据警告是 T-TOOL-AGENT-AUTHARG
     # 的 ① —— `--auth` 会进 /proc/<pid>/cmdline，必须在与 `--config` 并列之前说清。
-    spec.footer = "用法: bsagent [--store 存储目录] [--account 账户名] [--ws 工作区根] [--config bsagent.json]\n      [--model 模型名] [--transport http|https] [--host 端点] [--port 端口] [--path 路径] [--auth 凭据]\n      [--cc BS 编译器路径] [--ckb-scan 仓库根] [--profile quick|standard|long] [--allow-tool a,b]  盘上没有索引时现扫一棵库树建一份（api_lookup/api_detail 靠它）\nstdin/stdout 运行 ACP JSON-RPC 智能体（initialize/session/new/prompt/cancel/permission/close/ui-event）；\nLLM 接线也可走配置: {\"model\":\"...\",\"transport\":\"http|https\",\"host\":\"...\",\"port\":443,\"path\":\"/v1/chat/completions\",\"auth\":\"Bearer ...\"}\n★注意：`--auth 凭据` 会把凭据带进 /proc/<pid>/cmdline，同机任何进程用 ps 即可读到；\n      更安全的做法：`--config`（JSON 配置，auth 字段）或环境变量 `BSAGENT_AUTH=<凭据>`。" as Ptr
+    spec.footer = "用法: bsagent [--store 存储目录] [--account 账户名] [--ws 工作区根] [--user-root 用户根 --project 项目] [--acp] [--config bsagent.json]\n      [--model 模型名] [--transport http|https] [--host 端点] [--port 端口] [--path 路径] [--auth 凭据]\n      [--cc BS 编译器路径] [--ckb-scan 仓库根] [--profile quick|standard|long] [--allow-tool a,b]  盘上没有索引时现扫一棵库树建一份（api_lookup/api_detail 靠它）；--ckb-index 直接复用一份既有索引\nstdin/stdout 运行 ACP JSON-RPC 智能体（initialize/session/new/prompt/cancel/permission/close/ui-event）；\nLLM 接线也可走配置: {\"model\":\"...\",\"transport\":\"http|https\",\"host\":\"...\",\"port\":443,\"path\":\"/v1/chat/completions\",\"auth\":\"Bearer ...\"}\n★注意：`--auth 凭据` 会把凭据带进 /proc/<pid>/cmdline，同机任何进程用 ps 即可读到；\n      更安全的做法：`--config`（JSON 配置，auth 字段）或环境变量 `BSAGENT_AUTH=<凭据>`。" as Ptr
     let rc: I32 = cli_parse(spec as Ptr)
     when rc != 0:
         # hub_cli 的 0 = 继续；-2 = 已打印 --help（正常退出）；-1 = 解析错。
@@ -516,12 +679,27 @@ fn main() -> I32:
         return 1
     let cfg: Ptr = *(G_FLAG_CFG as *Ptr)
     ag_load_config(cfg)
-    when AG_STORE == 0:
-        AG_STORE = "/tmp/bsh_agent/store" as Ptr
     when AG_ACCOUNT == 0:
         AG_ACCOUNT = "alice" as Ptr
+    # 用户根 + 项目（2026-12-26）：与 `bin/bs` 用同一套布局。
+    # 只在不给 --ws 时生效 —— 给了 --ws 就是显式指定，不能被间接推导覆盖。
+    when AG_WS == 0:
+        when AG_USER_ROOT != 0 as Ptr && hub_strlen(AG_USER_ROOT) > 0:
+            let prj: Ptr = AG_PROJECT
+            when prj == 0 as Ptr || hub_strlen(prj) == 0:
+                prj = "default" as Ptr
+            AG_WS = hub_format("%s/%s/projects/%s" as Ptr, AG_USER_ROOT, AG_ACCOUNT, prj) as Ptr
+            when AG_STORE == 0:
+                AG_STORE = hub_format("%s/%s/store" as Ptr, AG_USER_ROOT, AG_ACCOUNT) as Ptr
+    when AG_STORE == 0:
+        AG_STORE = "/tmp/bsh_agent/store" as Ptr
     when AG_WS == 0:
         AG_WS = hub_format("/tmp/bsh_agent/ws/%s" as Ptr, AG_ACCOUNT) as Ptr
+    # 技能热加载：<ws>/.agent/skills/*.md；没有目录就只用内置 skill。
+    let skdir: Ptr = hub_format("%s/.agent/skills" as Ptr, AG_WS)
+    let skn: I32 = skill_load_dir(skdir)
+    when skn > 0:
+        hub_fprintf(hub_stderr(), "bsagent: 已装载 %d 个技能（%s）\n" as Ptr, skn, skdir)
 
     # 凭据优先级：命令行 --auth > 配置文件 auth 字段 > 环境变量 BSAGENT_AUTH。
     # env 通道让凭据**不必**出现在 /proc/<pid>/cmdline（T-TOOL-AGENT-AUTHARG）。
@@ -541,10 +719,23 @@ fn main() -> I32:
     # pump 是「宿主往对端推一行」，推不动只影响画面刷新；
     # ask 是「问用户要不要放行」，没有真弹窗就挂上一个空壳等于自造同意。
     # 所以 ask 保持 0：审批继续按「无通道即拒」处理，与装配这条泵之前的行为一致。
-    host_set_approval(h, ag_pump, 0 as Ptr, 0 as Ptr, 0 as Ptr)
+    host_set_approval(h, ag_pump, 0 as Ptr, ag_ask, h)
     let tools: I32 = tool_registry_init()
     when tools <= 0:
         ag_errln("bsagent: 工具挂载异常, 继续服务" as Ptr)
+    # 子代理档案：按白名单裁剪工具注册表。read-only 档从此不能 write/edit/bash。
+    when AG_PROFILE != 0 as Ptr:
+        let prof: Ptr = subagent_profile_by_name(AG_PROFILE)
+        let cur: Ptr = agent_tool_head()
+        loop:
+            when cur == 0 as Ptr:
+                break
+            when agent_tool_row_enabled(cur) != TOOL_OFF:
+                when subagent_profile_allows_tool(prof, agent_tool_row_name(cur)) == 0:
+                    agent_tool_set_enabled(agent_tool_row_name(cur), TOOL_OFF)
+            cur = agent_tool_row_next(cur)
+        subagent_profile_free(prof)
+        ag_errln(hub_format("bsagent: profile=%s（工具白名单已裁剪）\n" as Ptr, AG_PROFILE))
 
     # 代码知识库：先装载、再挂提示构建器。
     # 顺序是硬的——`host_mount_prompt` 收下的是**那一刻**的索引指针，而
@@ -558,8 +749,22 @@ fn main() -> I32:
     host_mount_prompt(h, ckb_default_get())
     # 编译器路径（--cc）随宿主下发到每轮工具上下文；host_set_cc 内部拷贝到真堆，
     # 传 arena 指针安全（本帧 hub_arena_reset 之后不影响宿主那一格）。
+    #
+    # ★没给 --cc 时不再留 0：`ToolCtx.cc == 0` 会让 compile 退回**工作区相对**的
+    # `./bin/bscc`，而工作区是账户目录（如 user/demo/projects），那里没有 bin/。
+    # 真模型实测（LongCat-2.6）因此白白烧掉 4～8 轮：先 compile 127，再去工作区找 bin/、
+    # 建软链，甚至怀疑自己写错了语法。bsagent 与 bscc 同目录发布，缺省取
+    # `<exe_dir>/bscc`，存在才用 —— 不存在就保持 0，让 compile 说它原本那句话。
+    # 用户根（D-50）：`session/new` 的 project 参数据此落 `<root>/<acct>/projects/<p>`。
+    when AG_USER_ROOT != 0:
+        host_set_user_root(h, AG_USER_ROOT)
     when AG_CC != 0:
         host_set_cc(h, AG_CC)
+    else:
+        let exe_cc: Ptr = hub_format("%s/bscc" as Ptr, hub_exe_dir()) as Ptr
+        when exe_cc != 0 as Ptr:
+            when hub_file_exists(exe_cc) != 0:
+                host_set_cc(h, exe_cc)
 
     # 两行传输都挂上（幂等）；接不接看配置点没点名
     llm_transport_http_init()
@@ -590,33 +795,58 @@ fn main() -> I32:
     # 两条投递介质互斥：传了 --listen 就走 WS，否则原样走 stdio。
     # 换泵必须在这里做（而不是在 ag_serve_ws 里）：pump 是宿主那一格，
     # 谁后挂谁接管 —— 上面已经挂过 ag_pump，这里不覆盖就还在写 stdout。
-    # MCP 服务器（--mcp "<command>"）：子进程随 agent 起、随 agent 灭。
-    # 命令经 /bin/sh -c 解析；Windows 侧 execvp 未实现，如实提示。
-    when AG_MCP_CMD != 0:
+    # MCP 服务器（--mcp name=command / bsagent.json 的 mcpServers）：
+    # 子进程随 agent 起、随 agent 灭；命令经 /bin/sh -c 解析。
+    # Windows 侧 execvp 未实现，如实提示。
+    when AG_MCP_LAUNCH != 0 as Ptr:
         when hub_strcmp(hub_platform(), "windows" as Ptr) == 0:
             ag_errln("bsagent: --mcp 需要可用的 execvp，Windows 侧未实现" as Ptr)
         else:
-            let argv: Ptr = ptr_calloc(4, 8 as U64)
-            *(argv as *Ptr) = "/bin/sh" as Ptr
-            *(ptr_add(argv, 8) as *Ptr) = "-c" as Ptr
-            *(ptr_add(argv, 16) as *Ptr) = AG_MCP_CMD
-            *(ptr_add(argv, 24) as *Ptr) = 0 as Ptr
-            let mc: Ptr = mcp_open("/bin/sh" as Ptr, argv, "default" as Ptr)
-            when mc != 0 as Ptr:
-                when mcp_registry_add("default" as Ptr, mc) == 0:
-                    hub_fprintf(hub_stderr(), "bsagent: MCP 服务器已登记 default（%d 个服务器）\n" as Ptr, mcp_registry_count())
+            let br: Ptr = host_mcp_broker(h)
+            let cur: Ptr = AG_MCP_LAUNCH
+            loop:
+                when cur == 0 as Ptr:
+                    break
+                let lv: McpLaunch = *(cur as *McpLaunch)
+                when br != 0 as Ptr:
+                    when broker_start(br, lv.name, lv.command, lv.timeout_ms, lv.stateful) == 0:
+                        let nt: I32 = broker_register_tools(br, lv.name)
+                        hub_fprintf(hub_stderr(), "bsagent: MCP 服务器已登记 %s（%d 个服务器，%d 个工具）\n" as Ptr, lv.name, broker_count(br), nt)
+                    else:
+                        ag_errln(hub_format("bsagent: MCP 服务器启动失败：%s\n" as Ptr, lv.name))
                 else:
-                    mcp_close(mc)
-            else:
-                ag_errln("bsagent: MCP 服务器启动失败（--mcp）" as Ptr)
-            ptr_free(argv)
+                    # 兼容旧路径：宿主没有 broker 时仍登记到进程级表
+                    let argv: Ptr = ptr_calloc(4, 8 as U64)
+                    *(argv as *Ptr) = "/bin/sh" as Ptr
+                    *(ptr_add(argv, 8) as *Ptr) = "-c" as Ptr
+                    *(ptr_add(argv, 16) as *Ptr) = lv.command
+                    *(ptr_add(argv, 24) as *Ptr) = 0 as Ptr
+                    let mc: Ptr = mcp_open("/bin/sh" as Ptr, argv, lv.name)
+                    ptr_free(argv)
+                    when mc != 0 as Ptr:
+                        when mcp_registry_add(lv.name, mc) == 0:
+                            hub_fprintf(hub_stderr(), "bsagent: MCP 服务器已登记 %s（%d 个服务器）\n" as Ptr, lv.name, mcp_registry_count())
+                        else:
+                            mcp_close(mc)
+                    else:
+                        ag_errln(hub_format("bsagent: MCP 服务器启动失败：%s\n" as Ptr, lv.name))
+                cur = lv.next
     when AG_LISTEN > 0:
-        host_set_approval(h, ag_ws_pump, 0 as Ptr, 0 as Ptr, 0 as Ptr)
+        host_set_approval(h, ag_ws_pump, 0 as Ptr, ag_ask, h)
         let wsn: I32 = ag_serve_ws(h, AG_LISTEN)
         hub_fprintf(hub_stderr(), "bsagent: WS 服务结束, 共服务 %d 行\n" as Ptr, wsn)
         host_free(h)
         mcp_registry_free_all()
         ckb_default_reset()
+        skill_free_all()
+        return 0
+    hub_fprintf(hub_stderr(), "bsagent: 工作区=%s 存储=%s\n" as Ptr, AG_WS, AG_STORE)
+    when AG_ACP != 0:
+        let an: I32 = ag_serve_acp(h)
+        host_free(h)
+        mcp_registry_free_all()
+        ckb_default_reset()
+        skill_free_all()
         return 0
     ag_errln("bsagent: 服务已启动（stdio ACP, 一行进一行出）" as Ptr)
     let served: I32 = host_serve_stdio(h)
@@ -628,4 +858,5 @@ fn main() -> I32:
     # 内嵌调用**（测试/将来当库用）留的单点释放口，`ckb_default_reset` 内部
     # free 完还会把那一格清零，两次调用不重复释放。
     ckb_default_reset()
+    skill_free_all()
     return 0

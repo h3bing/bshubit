@@ -1,0 +1,1078 @@
+# ================================================================
+# @title: bs — Agent 命令行门面
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把「起一个 bsagent、开一轮会话、把答案打出来」收成一条命令：ask / sessions / show / project / config / serve。复用 subagent.bs 的 ACP 客户端（initialize / session-new / prompt）与 session.bs 的落盘格式，不新写协议。退出码固定，便于进脚本与 CI
+# @related: L6-app/agent/subagent.bs, L6-app/agent/session.bs, L6-app/agent/bs_agent.bs
+# @ai_keywords: cli, 门面, agent, ask, session, project, config
+# @usage: bin/bs ask "解释这段代码"；bin/bs sessions；bin/bs project init demo；bin/bs config get model
+# @complexity: medium
+# ================================================================
+#
+# 为什么单开一个交付件而不是往 bsagent 里加模式：bsagent 是**服务端**（stdio/WS 一行进
+# 一行出），它的 argv 是端点与存储参数；把 ask/sessions/config 塞进去会让「服务」与
+# 「客户端」共用一套参数，两边都变复杂。`bs` 只做三件事：读用户配置、拼服务端 argv、
+# 把 ACP 的一轮结果翻译成人可读的输出与退出码。
+#
+# 退出码（写进 --help，脚本依赖它）：
+#   0 成功（模型 status=0）
+#   2 用法错（缺参数 / 未知子命令 / 参数值非法）
+#   3 失败（模型 status!=0，或工具链失败）
+#   4 取消（session 被取消）
+#   5 连不上（起不了子进程 / 传输层失败 / 没拿到响应）
+#   6 会话或项目不存在
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/system/hub_process.bs"
+import "L6-app/agent/subagent.bs"
+
+# ----------------------------------------------------------------
+# 一、常量与小工具
+# ----------------------------------------------------------------
+
+const BS_EXIT_OK       = 0
+const BS_EXIT_USAGE    = 2
+const BS_EXIT_FAIL     = 3
+const BS_EXIT_CANCEL   = 4
+const BS_EXIT_CONN     = 5
+const BS_EXIT_NOTFOUND = 6
+
+
+let G_FAILS: I32 = 0
+let G_STREAMED: I32 = 0
+
+fn bs_on_delta(uctx: Ptr, chunk: Ptr):
+    when chunk == 0 as Ptr:
+        return
+    when hub_strlen(chunk) <= 0:
+        return
+    G_STREAMED = G_STREAMED + 1
+    hub_print(chunk)
+    hub_fflush(hub_stdout())
+    return
+
+fn bs_say(t: Ptr):
+    when t == 0 as Ptr:
+        return
+    hub_println(t)
+    return
+
+fn bs_err(t: Ptr):
+    when t == 0 as Ptr:
+        return
+    hub_fprintf(hub_stderr(), "%s\n" as Ptr, t)
+    return
+
+fn bs_arg_eq(a: Ptr, b: Ptr) -> Bool:
+    when a == 0 as Ptr || b == 0 as Ptr:
+        return false
+    return hub_str_eq(a, b)
+
+fn bs_starts(a: Ptr, pre: Ptr) -> Bool:
+    when a == 0 as Ptr || pre == 0 as Ptr:
+        return false
+    let n: I32 = hub_strlen(pre)
+    when hub_strlen(a) < n:
+        return false
+    return yes_bytes(a, pre, n) != 0
+
+fn yes_bytes(a: Ptr, b: Ptr, n: I32) -> I32:
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            return 1
+        when ptr_read_u8(ptr_add(a, i)) != ptr_read_u8(ptr_add(b, i)):
+            return 0
+        i = i + 1
+    return 1
+
+fn bs_has_suffix(a: Ptr, suf: Ptr) -> Bool:
+    when a == 0 as Ptr || suf == 0 as Ptr:
+        return false
+    let n: I32 = hub_strlen(a)
+    let m: I32 = hub_strlen(suf)
+    when m == 0 || n < m:
+        return false
+    return yes_bytes(ptr_add(a, n - m), suf, m) == 1
+
+# ----------------------------------------------------------------
+# 二、参数（手写的子命令解析；hub_cli 只适合「一个命令一组旗标」）
+# ----------------------------------------------------------------
+
+view BsOpt:
+    cmd:      Ptr @ 0
+    text:     Ptr @ 8
+    session:  Ptr @ 16
+    project:  Ptr @ 24
+    account:  Ptr @ 32
+    user_root: Ptr @ 40
+    model:    Ptr @ 48
+    transport: Ptr @ 56
+    host:     Ptr @ 64
+    port:     Ptr @ 72
+    path:     Ptr @ 80
+    goal:     Ptr @ 88
+    name:     Ptr @ 96
+    key:      Ptr @ 104
+    value:    Ptr @ 112
+    listen:   Ptr @ 120
+    as_json:  U8  @ 128
+    raw:      U8  @ 129
+    max_turns: I32 @ 132
+    timeout_ms: I32 @ 136
+    sub:      Ptr @ 140
+    stream:   U8  @ 148
+    # 与 bsagent 对齐的透传项（2026-12-26）：CLI 不再只做「ask 一句话」，
+    # 代码索引 / MCP / 审批放行 / 预算档 / 子代理档案都从同一条命令下去。
+    ckb_scan:      Ptr @ 152
+    ckb_index:     Ptr @ 160
+    allow_tool:    Ptr @ 168
+    budget_profile: Ptr @ 176
+    cc:            Ptr @ 184
+    config:        Ptr @ 192
+    auth:          Ptr @ 200
+    agent_profile: Ptr @ 208
+    mcp_head:      Ptr @ 216
+    mcp_tail:      Ptr @ 224
+    store:         Ptr @ 232
+    ws:            Ptr @ 240
+    max_compiles:  I32 @ 248
+    max_tools:     I32 @ 252
+    max_tokens:    I32 @ 256
+    max_wall:      I32 @ 260
+    allow_net:     U8  @ 264
+    worker:        U8  @ 265
+    print_args:    U8  @ 266
+    acp:           U8  @ 267
+
+const BS_OPT_SIZE = 272
+
+# `--mcp name=command` 可重复；用链表保住顺序与原文（命令里可能有空格/引号）。
+view BsMcp:
+    cmd:  Ptr @ 0
+    next: Ptr @ 8
+
+const BS_MCP_SIZE = 16
+
+fn bs_opt_default() -> Ptr:
+    let p: Ptr = hub_heap_alloc(BS_OPT_SIZE as U64)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    ptr_memset(p, 0, BS_OPT_SIZE as U64)
+    let v: BsOpt
+    v.cmd = 0 as Ptr
+    v.text = 0 as Ptr
+    v.session = 0 as Ptr
+    v.project = 0 as Ptr
+    v.account = 0 as Ptr
+    v.user_root = 0 as Ptr
+    v.model = 0 as Ptr
+    v.transport = 0 as Ptr
+    v.host = 0 as Ptr
+    v.port = 0 as Ptr
+    v.path = 0 as Ptr
+    v.goal = 0 as Ptr
+    v.name = 0 as Ptr
+    v.key = 0 as Ptr
+    v.value = 0 as Ptr
+    v.listen = 0 as Ptr
+    v.as_json = 0 as U8
+    v.raw = 0 as U8
+    v.max_turns = 0
+    v.timeout_ms = 0
+    v.sub = 0 as Ptr
+    v.stream = 0 as U8
+    v.ckb_scan = 0 as Ptr
+    v.ckb_index = 0 as Ptr
+    v.allow_tool = 0 as Ptr
+    v.budget_profile = 0 as Ptr
+    v.cc = 0 as Ptr
+    v.config = 0 as Ptr
+    v.auth = 0 as Ptr
+    v.agent_profile = 0 as Ptr
+    v.mcp_head = 0 as Ptr
+    v.mcp_tail = 0 as Ptr
+    v.store = 0 as Ptr
+    v.ws = 0 as Ptr
+    v.max_compiles = 0
+    v.max_tools = 0
+    v.max_tokens = 0
+    v.max_wall = 0
+    v.allow_net = 0 as U8
+    v.worker = 0 as U8
+    v.print_args = 0 as U8
+    v.acp = 0 as U8
+    *(p as *BsOpt) = v
+    return p
+
+# 十进制选项值：hub_text_parse_int 的第二个形参是**出参指针**，不是默认值。
+# 直接写 `hub_text_parse_int(s, 0)` 会恒回 0（--max-turns/--timeout 一直静默失效）。
+fn bs_num(s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return 0
+    let cell: Ptr = ptr_calloc(1, 4 as U64)
+    when cell == 0 as Ptr:
+        return 0
+    hub_text_parse_int(s, cell)
+    let n: I32 = *(cell as *I32)
+    ptr_free(cell)
+    return n
+
+fn bs_opt_set(p: Ptr, key: Ptr, val: Ptr):
+    when p == 0 as Ptr:
+        return
+    let v: BsOpt = *(p as *BsOpt)
+    when bs_arg_eq(key, "--session" as Ptr) == true:
+        v.session = val
+    else when bs_arg_eq(key, "--project" as Ptr) == true:
+        v.project = val
+    else when bs_arg_eq(key, "--account" as Ptr) == true:
+        v.account = val
+    else when bs_arg_eq(key, "--user-root" as Ptr) == true:
+        v.user_root = val
+    else when bs_arg_eq(key, "--model" as Ptr) == true:
+        v.model = val
+    else when bs_arg_eq(key, "--transport" as Ptr) == true:
+        v.transport = val
+    else when bs_arg_eq(key, "--host" as Ptr) == true:
+        v.host = val
+    else when bs_arg_eq(key, "--port" as Ptr) == true:
+        v.port = val
+    else when bs_arg_eq(key, "--path" as Ptr) == true:
+        v.path = val
+    else when bs_arg_eq(key, "--goal" as Ptr) == true:
+        v.goal = val
+    else when bs_arg_eq(key, "--name" as Ptr) == true:
+        v.name = val
+    else when bs_arg_eq(key, "--key" as Ptr) == true:
+        v.key = val
+    else when bs_arg_eq(key, "--value" as Ptr) == true:
+        v.value = val
+    else when bs_arg_eq(key, "--listen" as Ptr) == true:
+        v.listen = val
+    else when bs_arg_eq(key, "--max-turns" as Ptr) == true:
+        v.max_turns = bs_num(val)
+    else when bs_arg_eq(key, "--timeout" as Ptr) == true:
+        v.timeout_ms = bs_num(val)
+    # ---- 与 bsagent 对齐的透传项 ----
+    else when bs_arg_eq(key, "--ckb-scan" as Ptr) == true:
+        v.ckb_scan = val
+    else when bs_arg_eq(key, "--ckb-index" as Ptr) == true:
+        v.ckb_index = val
+    else when bs_arg_eq(key, "--allow-tool" as Ptr) == true:
+        v.allow_tool = val
+    else when bs_arg_eq(key, "--profile" as Ptr) == true:
+        v.budget_profile = val
+    else when bs_arg_eq(key, "--cc" as Ptr) == true:
+        v.cc = val
+    else when bs_arg_eq(key, "--config" as Ptr) == true:
+        v.config = val
+    else when bs_arg_eq(key, "--auth" as Ptr) == true:
+        v.auth = val
+    else when bs_arg_eq(key, "--agent-profile" as Ptr) == true:
+        v.agent_profile = val
+    else when bs_arg_eq(key, "--store" as Ptr) == true:
+        v.store = val
+    else when bs_arg_eq(key, "--ws" as Ptr) == true:
+        v.ws = val
+    else when bs_arg_eq(key, "--max-compiles" as Ptr) == true:
+        v.max_compiles = bs_num(val)
+    else when bs_arg_eq(key, "--max-tools" as Ptr) == true:
+        v.max_tools = bs_num(val)
+    else when bs_arg_eq(key, "--max-tokens" as Ptr) == true:
+        v.max_tokens = bs_num(val)
+    else when bs_arg_eq(key, "--max-wall" as Ptr) == true:
+        v.max_wall = bs_num(val)
+    else when bs_arg_eq(key, "--mcp" as Ptr) == true:
+        let m: Ptr = hub_heap_alloc(BS_MCP_SIZE as U64)
+        when m != 0 as Ptr:
+            let mv: BsMcp = *(m as *BsMcp)
+            mv.cmd = hub_heap_dup(val)
+            mv.next = 0 as Ptr
+            *(m as *BsMcp) = mv
+            when v.mcp_tail == 0 as Ptr:
+                v.mcp_head = m
+            else:
+                let t: BsMcp = *(v.mcp_tail as *BsMcp)
+                t.next = m
+                *(v.mcp_tail as *BsMcp) = t
+            v.mcp_tail = m
+    *(p as *BsOpt) = v
+    return
+
+fn bs_parse_args() -> Ptr:
+    let o: Ptr = bs_opt_default()
+    when o == 0 as Ptr:
+        return 0 as Ptr
+    let argc: I32 = hub_argc()
+    let i: I32 = 1
+    let v: BsOpt = *(o as *BsOpt)
+    when argc <= 1:
+        return o
+    v.cmd = hub_argv(1)
+    *(o as *BsOpt) = v
+    i = 2
+    loop:
+        when i >= argc:
+            break
+        let a: Ptr = hub_argv(i)
+        when a == 0 as Ptr:
+            break
+        when bs_arg_eq(a, "--json" as Ptr) == true:
+            v.as_json = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_arg_eq(a, "--stream" as Ptr) == true:
+            v.stream = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_arg_eq(a, "--raw" as Ptr) == true:
+            v.raw = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_arg_eq(a, "--allow-net" as Ptr) == true:
+            v.allow_net = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_arg_eq(a, "--worker" as Ptr) == true:
+            v.worker = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_arg_eq(a, "--print-agent-args" as Ptr) == true:
+            v.print_args = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_arg_eq(a, "--acp" as Ptr) == true:
+            v.acp = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_starts(a, "--" as Ptr) == true:
+            when i + 1 < argc:
+                bs_opt_set(o, a, hub_argv(i + 1))
+                # bs_opt_set 改的是堆上的结构；本地 v 是旧副本，必须读回，
+                # 否则函数末尾的 `*(o as *BsOpt) = v` 会把旗标全写回默认值
+                v = *(o as *BsOpt)
+                i = i + 2
+            else:
+                i = i + 1
+            continue
+        # 第一个非旗标：ask 的正文 / project 的名字 / config 的键 / show 的 id
+        when bs_arg_eq(v.cmd, "ask" as Ptr) == true:
+            when v.text == 0 as Ptr:
+                v.text = a
+            else:
+                v.text = hub_format("%s %s" as Ptr, v.text, a)
+            *(o as *BsOpt) = v
+        else when bs_arg_eq(v.cmd, "show" as Ptr) == true:
+            when v.session == 0 as Ptr:
+                v.session = a
+            *(o as *BsOpt) = v
+        else when bs_arg_eq(v.cmd, "project" as Ptr) == true:
+            when v.sub == 0 as Ptr:
+                v.sub = a
+            else when v.name == 0 as Ptr:
+                v.name = a
+            *(o as *BsOpt) = v
+        else when bs_arg_eq(v.cmd, "config" as Ptr) == true:
+            when v.sub == 0 as Ptr:
+                v.sub = a
+            else when v.key == 0 as Ptr:
+                v.key = a
+            else when v.value == 0 as Ptr:
+                v.value = a
+            *(o as *BsOpt) = v
+        i = i + 1
+    *(o as *BsOpt) = v
+    return o
+
+# ----------------------------------------------------------------
+# 三、用户目录 / profile / 项目 / 会话
+# ----------------------------------------------------------------
+
+fn bs_user_root(o: Ptr) -> Ptr:
+    let v: BsOpt = *(o as *BsOpt)
+    when v.user_root != 0 as Ptr:
+        return v.user_root
+    let e: Ptr = hub_getenv("BS_USER_ROOT") as Ptr
+    when e != 0 as Ptr && hub_strlen(e) > 0:
+        return e
+    return "user" as Ptr
+
+fn bs_account(o: Ptr) -> Ptr:
+    let v: BsOpt = *(o as *BsOpt)
+    when v.account != 0 as Ptr:
+        return v.account
+    let e: Ptr = hub_getenv("BS_ACCOUNT") as Ptr
+    when e != 0 as Ptr && hub_strlen(e) > 0:
+        return e
+    return "default" as Ptr
+
+fn bs_project(o: Ptr) -> Ptr:
+    let v: BsOpt = *(o as *BsOpt)
+    when v.project != 0 as Ptr:
+        return v.project
+    return "default" as Ptr
+
+fn bs_home(o: Ptr) -> Ptr:
+    return hub_format("%s/%s" as Ptr, bs_user_root(o), bs_account(o)) as Ptr
+
+fn bs_store(o: Ptr) -> Ptr:
+    # 显式 --store 优先（高级用法/测试）；缺省仍走 user/<acct>/store 布局
+    let v: BsOpt = *(o as *BsOpt)
+    when v.store != 0 as Ptr:
+        return v.store
+    return hub_format("%s/store" as Ptr, bs_home(o)) as Ptr
+
+fn bs_ws(o: Ptr) -> Ptr:
+    let v: BsOpt = *(o as *BsOpt)
+    when v.ws != 0 as Ptr:
+        return v.ws
+    return hub_format("%s/projects/%s" as Ptr, bs_home(o), bs_project(o)) as Ptr
+
+fn bs_profile_path(o: Ptr) -> Ptr:
+    return hub_format("%s/profile.json" as Ptr, bs_home(o)) as Ptr
+
+fn bs_mkpath(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    hub_mkdir(p, 493)
+    return
+
+# 递归建目录：hub_mkdir 只建最后一层，父目录不在就静默失败
+fn bs_mkpath_all(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(p)
+    let buf: Ptr = hub_heap_alloc((n + 1) as U64)
+    when buf == 0 as Ptr:
+        return
+    ptr_memset(buf, 0, (n + 1) as U64)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: U8 = ptr_read_u8(ptr_add(p, i))
+        ptr_write_u8(ptr_add(buf, i), c)
+        when c as I32 == 47:
+            ptr_write_u8(ptr_add(buf, i), 0 as U8)
+            hub_mkdir(buf, 493)
+            ptr_write_u8(ptr_add(buf, i), 47 as U8)
+        i = i + 1
+    hub_mkdir(p, 493)
+    hub_heap_free(buf)
+    return
+
+# 从 profile.json 读一个字符串字段（缺省回 0）
+fn bs_profile_get(o: Ptr, key: Ptr) -> Ptr:
+    let raw: Ptr = hub_readfile(bs_profile_path(o))
+    when raw == 0 as Ptr:
+        return 0 as Ptr
+    let m: Ptr = json_decode(raw, hub_strlen(raw))
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let h: U64 = ir_map_find(a, root, "model" as Ptr)
+    let got: Ptr = 0 as Ptr
+    when h != 0 as U64 && ir_kind(a, h) == IR_KIND_MAP:
+        let kh: U64 = ir_map_find(a, h, key)
+        when kh != 0 as U64 && ir_kind(a, kh) == IR_KIND_TEXT:
+            got = tool_heap_dup_text(ir_text_of(a, kh))
+    ir_model_free(m)
+    ptr_free(m)
+    return got
+
+# 会话档路径（与 session.bs 同构：<store>/<account>/<id>.json）
+fn bs_session_path(o: Ptr, id: Ptr) -> Ptr:
+    return hub_format("%s/%s/%s.json" as Ptr, bs_store(o), bs_account(o), id) as Ptr
+
+fn bs_session_exists(o: Ptr, id: Ptr) -> Bool:
+    return hub_file_exists(bs_session_path(o, id)) != 0
+
+# ----------------------------------------------------------------
+# 四、配置（profile.json 的 canonical 形状）
+# ----------------------------------------------------------------
+
+fn bs_push(s: HubSlice, t: Ptr):
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+fn bs_profile_write(o: Ptr, model: Ptr, endpoint: Ptr, temperature: I32):
+    let home: Ptr = bs_home(o)
+    bs_mkpath_all(home)
+    let p: Ptr = hub_format("%s/profile.json" as Ptr, home) as Ptr
+    let s: HubSlice = slice_create(1, 512)
+    let acc: Ptr = bs_account(o)
+    let prj: Ptr = bs_project(o)
+    bs_push(s, "{\"uid\":" as Ptr);        json_write_quoted(s, acc)
+    bs_push(s, ",\"display_name\":" as Ptr); json_write_quoted(s, acc)
+    bs_push(s, ",\"account\":" as Ptr);     json_write_quoted(s, acc)
+    bs_push(s, ",\"workspace\":" as Ptr);   json_write_quoted(s, prj)
+    bs_push(s, ",\"model\":{\"name\":" as Ptr); json_write_quoted(s, model)
+    bs_push(s, ",\"endpoint\":" as Ptr); json_write_quoted(s, endpoint)
+    bs_push(s, ",\"temperature\":" as Ptr)
+    bs_push(s, hub_format("%d" as Ptr, temperature))
+    bs_push(s, ",\"stream\":0},\"theme\":\"resource/themes/webadmin.json\",\"options\":{\"remember_credentials\":1,\"max_turns\":4,\"max_tokens\":2048}}\n" as Ptr)
+    slice_wbyte(s, 0)
+    let out: HubSlice = s
+    hub_writefile(p, out.data)
+    return
+
+# ----------------------------------------------------------------
+# 五、ask：起服务端、跑一轮、翻译结果
+# ----------------------------------------------------------------
+
+fn bs_agent_exe() -> Ptr:
+    return hub_format("%s/bsagent" as Ptr, hub_exe_dir()) as Ptr
+
+fn bs_cc_exe() -> Ptr:
+    return hub_format("%s/bscc" as Ptr, hub_exe_dir()) as Ptr
+
+fn bs_build_argv(o: Ptr) -> Ptr:
+    let v: BsOpt = *(o as *BsOpt)
+    # 基础 ~20 + 透传 ~16 + 可重复 --mcp（每条 2 格）；按链表长度算，不写死上限。
+    let nm: I32 = 0
+    let mm: Ptr = v.mcp_head
+    loop:
+        when mm == 0 as Ptr:
+            break
+        let mv0: BsMcp = *(mm as *BsMcp)
+        nm = nm + 1
+        mm = mv0.next
+    let av: Ptr = ptr_calloc((64 + nm * 2) as U64, 8 as U64)
+    when av == 0 as Ptr:
+        return 0 as Ptr
+    let k: I32 = 0
+    *(ptr_add(av, k * 8) as *Ptr) = bs_agent_exe(); k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--store" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = bs_store(o); k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--account" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = bs_account(o); k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = "--ws" as Ptr; k = k + 1
+    *(ptr_add(av, k * 8) as *Ptr) = bs_ws(o); k = k + 1
+    when v.cc != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--cc" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.cc; k = k + 1
+    else:
+        let cc: Ptr = bs_cc_exe()
+        when hub_file_exists(cc) != 0:
+            *(ptr_add(av, k * 8) as *Ptr) = "--cc" as Ptr; k = k + 1
+            *(ptr_add(av, k * 8) as *Ptr) = cc; k = k + 1
+    # 端点：命令行 > profile > 环境
+    let model: Ptr = v.model
+    when model == 0 as Ptr:
+        model = bs_profile_get(o, "name" as Ptr)
+    when model == 0 as Ptr:
+        model = hub_getenv("BS_MODEL") as Ptr
+    let ep: Ptr = bs_profile_get(o, "endpoint" as Ptr)
+    let host: Ptr = v.host
+    let port: Ptr = v.port
+    let path: Ptr = v.path
+    let transport: Ptr = v.transport
+    when transport == 0 as Ptr:
+        transport = "https" as Ptr
+    when host == 0 as Ptr && ep != 0 as Ptr:
+        # 从 endpoint 里抠 host/port/path 太重：这里只要求用户给 --host，或 profile 写全
+        host = "api.longcat.chat" as Ptr
+    when host != 0 as Ptr && model != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--model" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = model; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = "--transport" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = transport; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = "--host" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = host; k = k + 1
+        when port != 0 as Ptr:
+            *(ptr_add(av, k * 8) as *Ptr) = "--port" as Ptr; k = k + 1
+            *(ptr_add(av, k * 8) as *Ptr) = port; k = k + 1
+        when path != 0 as Ptr:
+            *(ptr_add(av, k * 8) as *Ptr) = "--path" as Ptr; k = k + 1
+            *(ptr_add(av, k * 8) as *Ptr) = path; k = k + 1
+    when v.max_turns > 0:
+        *(ptr_add(av, k * 8) as *Ptr) = "--max-turns" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_turns); k = k + 1
+    # ---- 与 bsagent 对齐的透传项（CLI 不再丢这些能力）----
+    when v.ckb_scan != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--ckb-scan" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.ckb_scan; k = k + 1
+    when v.ckb_index != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--ckb-index" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.ckb_index; k = k + 1
+    when v.max_compiles > 0:
+        *(ptr_add(av, k * 8) as *Ptr) = "--max-compiles" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_compiles); k = k + 1
+    when v.max_tools > 0:
+        *(ptr_add(av, k * 8) as *Ptr) = "--max-tools" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_tools); k = k + 1
+    when v.max_tokens > 0:
+        *(ptr_add(av, k * 8) as *Ptr) = "--max-tokens" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_tokens); k = k + 1
+    when v.max_wall > 0:
+        *(ptr_add(av, k * 8) as *Ptr) = "--max-wall" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = hub_format("%d" as Ptr, v.max_wall); k = k + 1
+    when v.budget_profile != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--profile" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.budget_profile; k = k + 1
+    when v.allow_tool != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--allow-tool" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.allow_tool; k = k + 1
+    when v.allow_net != 0:
+        *(ptr_add(av, k * 8) as *Ptr) = "--allow-net" as Ptr; k = k + 1
+    when v.agent_profile != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--agent-profile" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.agent_profile; k = k + 1
+    when v.worker != 0:
+        *(ptr_add(av, k * 8) as *Ptr) = "--worker" as Ptr; k = k + 1
+    when v.config != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--config" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.config; k = k + 1
+    when v.auth != 0 as Ptr:
+        *(ptr_add(av, k * 8) as *Ptr) = "--auth" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = v.auth; k = k + 1
+    # --acp 只对 serve 有意义：ask 走 JSON-RPC，切线格式会直接对不上。
+    when v.acp != 0 && bs_arg_eq(v.cmd, "serve" as Ptr) == true:
+        *(ptr_add(av, k * 8) as *Ptr) = "--acp" as Ptr; k = k + 1
+    let m: Ptr = v.mcp_head
+    loop:
+        when m == 0 as Ptr:
+            break
+        let mv: BsMcp = *(m as *BsMcp)
+        *(ptr_add(av, k * 8) as *Ptr) = "--mcp" as Ptr; k = k + 1
+        *(ptr_add(av, k * 8) as *Ptr) = mv.cmd; k = k + 1
+        m = mv.next
+    *(ptr_add(av, k * 8) as *Ptr) = 0 as Ptr
+    return av
+
+# 错误帧（没有 result、只有 error）的码与话。2026-12-26：LongCat live 实测
+# 额度耗尽回的是 `{"error":{"code":-32000,"data":{"code":-21,...}}}`，原先
+# 被当成「连不上」rc=5；现在按 error.data.code 说话并回 3（-76 回 4 取消）。
+fn bs_frame_err_report(r: Ptr) -> I32:
+    when r == 0:
+        return 0
+    let m: Ptr = json_decode(r, hub_strlen(r))
+    when m == 0:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let eh: U64 = ir_map_find(a, root, "error" as Ptr)
+    let code: I32 = 0
+    let msg: Ptr = 0 as Ptr
+    when eh != 0 as U64 && ir_kind(a, eh) == IR_KIND_MAP:
+        let dh: U64 = ir_map_find(a, eh, "data" as Ptr)
+        when dh != 0 as U64 && ir_kind(a, dh) == IR_KIND_MAP:
+            let ch: U64 = ir_map_find(a, dh, "code" as Ptr)
+            when ch != 0 as U64 && ir_kind(a, ch) == IR_KIND_INT:
+                code = ir_int_of(a, ch) as I32
+            msg = ir_text_of(a, ir_map_find(a, dh, "message" as Ptr))
+        when code == 0:
+            let ch2: U64 = ir_map_find(a, eh, "code" as Ptr)
+            when ch2 != 0 as U64 && ir_kind(a, ch2) == IR_KIND_INT:
+                code = ir_int_of(a, ch2) as I32
+        when msg == 0 as Ptr:
+            msg = ir_text_of(a, ir_map_find(a, eh, "message" as Ptr))
+    when msg != 0 as Ptr && hub_strlen(msg) > 0:
+        bs_err(hub_format("bs ask: 本轮失败（code=%d）：%s" as Ptr, code, msg) as Ptr)
+    else:
+        bs_err(hub_format("bs ask: 服务端回了错误帧（code=%d）" as Ptr, code) as Ptr)
+    ir_model_free(m)
+    ptr_free(m)
+    return code
+
+fn bs_cmd_ask(o: Ptr) -> I32:
+    let v: BsOpt = *(o as *BsOpt)
+    when v.text == 0 as Ptr || hub_strlen(v.text) == 0:
+        bs_err("bs ask: 缺正文（bs ask \"...\"）" as Ptr)
+        return BS_EXIT_USAGE
+    when bs_profile_get(o, "name" as Ptr) == 0 as Ptr && v.model == 0 as Ptr:
+        let em: Ptr = hub_getenv("BS_MODEL") as Ptr
+        when em == 0 as Ptr || hub_strlen(em) == 0:
+            bs_err("bs ask: 缺模型 —— 先 `bs config set model <名>`，或给 --model，或设 BS_MODEL" as Ptr)
+            return BS_EXIT_USAGE
+    bs_mkpath_all(bs_store(o))
+    bs_mkpath_all(bs_ws(o))
+    let argv: Ptr = bs_build_argv(o)
+    when argv == 0 as Ptr:
+        bs_err("bs ask: 分配失败" as Ptr)
+        return BS_EXIT_FAIL
+    let sa: Ptr = subagent_open(bs_agent_exe(), argv)
+    when sa == 0 as Ptr:
+        bs_err("bs ask: 起不了 bsagent（检查 bin/bsagent 是否存在）" as Ptr)
+        return BS_EXIT_CONN
+    let sid: Ptr = v.session
+    when sid == 0 as Ptr:
+        sid = "s1" as Ptr
+    let r1: Ptr = subagent_init(sa)
+    when r1 == 0 as Ptr:
+        bs_err("bs ask: initialize 失败" as Ptr)
+        subagent_close(sa)
+        return BS_EXIT_CONN
+    tool_heap_free(r1)
+    let r2: Ptr = subagent_new(sa, sid)
+    when r2 == 0 as Ptr:
+        bs_err("bs ask: session/new 失败" as Ptr)
+        subagent_close(sa)
+        return BS_EXIT_CONN
+    tool_heap_free(r2)
+    let goal: Ptr = v.goal
+    when goal == 0 as Ptr:
+        goal = "edit" as Ptr
+    let timeout: I32 = v.timeout_ms
+    when timeout > 0:
+        subagent_set_deadline(sa, timeout)
+    when v.stream != 0:
+        subagent_set_stream(sa, 1 as U8)
+        subagent_set_delta(sa, bs_on_delta, 0 as Ptr)
+    let r3: Ptr = subagent_prompt(sa, sid, v.text, goal)
+    let rc: I32 = subagent_err(sa)
+    subagent_close(sa)
+    when r3 == 0 as Ptr:
+        bs_err(hub_format("bs ask: 没拿到响应（err=%d，检查 --host/--transport/--model）" as Ptr, rc) as Ptr)
+        return BS_EXIT_CONN
+    let st: I32 = subagent_result_status(r3)
+    let text: Ptr = subagent_result_text(r3)
+    when text == 0 as Ptr && st == 0:
+        # 错误帧（没有 result.text）：不能当成功，否则调用方拿到空答案 + rc=0。
+        # 也不再一律算「连不上」：额度/参数类是**本轮失败**（3），取消是 4。
+        let ec: I32 = bs_frame_err_report(r3)
+        tool_heap_free(r3)
+        when ec == -76:
+            return BS_EXIT_CANCEL
+        return BS_EXIT_FAIL
+    when v.as_json != 0:
+        hub_print(hub_format("{\"status\":%d,\"turns\":%d,\"calls\":%d,\"text\":" as Ptr,
+                             st, subagent_result_turns(r3), subagent_result_calls(r3)) as Ptr)
+        let s: HubSlice = slice_create(1, 256)
+        json_write_quoted(s, text)
+        hub_print(sa_text_pub(s) as Ptr)
+        hub_print("}\n" as Ptr)
+    else:
+        when v.stream != 0 && G_STREAMED > 0:
+            hub_print("\n" as Ptr)
+            hub_fflush(hub_stdout())
+        else:
+            when text != 0 as Ptr:
+                hub_print(hub_format("%s\n" as Ptr, text) as Ptr)
+    tool_heap_free(text)
+    tool_heap_free(r3)
+    when st == 0:
+        return BS_EXIT_OK
+    when st == 1:
+        return BS_EXIT_CANCEL
+    return BS_EXIT_FAIL
+
+# sa_text 在 subagent.bs 里是私有的；这里补一个同形的（slice 以 0 结尾）
+fn sa_text_pub(s: HubSlice) -> Ptr:
+    slice_wbyte(s, 0)
+    let v: HubSlice = s
+    return v.data
+
+# ----------------------------------------------------------------
+# 六、sessions / show / project / config / serve
+# ----------------------------------------------------------------
+
+fn bs_cmd_sessions(o: Ptr) -> I32:
+    let v: BsOpt = *(o as *BsOpt)
+    let dir: Ptr = hub_format("%s/%s" as Ptr, bs_store(o), bs_account(o)) as Ptr
+    let d: Ptr = hub_opendir(hub_from_cstr(dir))
+    when d == 0 as Ptr:
+        when v.as_json != 0:
+            hub_print("[]\n" as Ptr)
+        else:
+            bs_say("(没有会话；先跑 bs ask)" as Ptr)
+        return BS_EXIT_OK
+    let n: I32 = 0
+    loop:
+        let ent: Ptr = hub_readdir(d)
+        when ent == 0 as Ptr:
+            break
+        when hub_dir_is_dir(ent) == 0:
+            let nm: Ptr = hub_dir_name(ent)
+            when bs_has_suffix(nm, ".json" as Ptr) == true:
+                let full: Ptr = hub_format("%s/%s" as Ptr, dir, nm)
+                let raw: Ptr = hub_readfile(full)
+                let m: Ptr = json_decode(raw, hub_strlen(raw))
+                let id: Ptr = nm
+                let turns: I32 = 0
+                let last: Ptr = 0 as Ptr
+                when m != 0 as Ptr:
+                    let a: Ptr = ir_model_arena(m)
+                    let root: U64 = ir_model_root(m)
+                    let ih: U64 = ir_map_find(a, root, "id" as Ptr)
+                    when ih != 0 as U64 && ir_kind(a, ih) == IR_KIND_TEXT:
+                        id = ir_text_of(a, ih)
+                    let th: U64 = ir_map_find(a, root, "turn" as Ptr)
+                    when th != 0 as U64 && ir_kind(a, th) == IR_KIND_INT:
+                        turns = ir_int_of(a, th) as I32
+                    let rh: U64 = ir_map_find(a, root, "rows" as Ptr)
+                    when rh != 0 as U64 && ir_kind(a, rh) == IR_KIND_SEQ:
+                        last = hub_format("%d 行" as Ptr, ir_child_count(a, rh) as I32)
+                    ir_model_free(m)
+                    ptr_free(m)
+                when v.as_json != 0:
+                    hub_print(hub_format("{\"id\":\"%s\",\"turns\":%d}\n" as Ptr, id, turns) as Ptr)
+                else:
+                    let shown: Ptr = last
+                    when shown == 0 as Ptr:
+                        shown = "" as Ptr
+                    hub_print(hub_format("%-28s turns=%-4d %s\n" as Ptr, id, turns, shown) as Ptr)
+                n = n + 1
+    hub_closedir(d)
+    when v.as_json == 0 && n == 0:
+        bs_say("(没有会话)" as Ptr)
+    return BS_EXIT_OK
+
+fn bs_cmd_show(o: Ptr) -> I32:
+    let v: BsOpt = *(o as *BsOpt)
+    when v.session == 0 as Ptr:
+        bs_err("bs show: 缺会话 id" as Ptr)
+        return BS_EXIT_USAGE
+    when bs_session_exists(o, v.session) == false:
+        bs_err(hub_format("bs show: 会话不存在 %s" as Ptr, v.session) as Ptr)
+        return BS_EXIT_NOTFOUND
+    let raw: Ptr = hub_readfile(bs_session_path(o, v.session))
+    when v.raw != 0 && raw != 0 as Ptr:
+        hub_print(raw)
+        return BS_EXIT_OK
+    let m: Ptr = json_decode(raw, hub_strlen(raw))
+    when m == 0 as Ptr:
+        bs_err("bs show: 会话档不是合法 JSON" as Ptr)
+        return BS_EXIT_FAIL
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let rows: U64 = ir_map_find(a, root, "rows" as Ptr)
+    let cnt: I32 = 0
+    when rows != 0 as U64 && ir_kind(a, rows) == IR_KIND_SEQ:
+        cnt = ir_child_count(a, rows) as I32
+    let i: I32 = 0
+    loop:
+        when i >= cnt:
+            break
+        let r: U64 = ir_child_at(a, rows, i)
+        when ir_kind(a, r) == IR_KIND_MAP:
+            let rh: U64 = ir_map_find(a, r, "role" as Ptr)
+            let ch: U64 = ir_map_find(a, r, "content" as Ptr)
+            let role: Ptr = "?" as Ptr
+            let body: Ptr = "" as Ptr
+            when rh != 0 as U64:
+                when ir_kind(a, rh) == IR_KIND_INT:
+                    let rv: I32 = ir_int_of(a, rh) as I32
+                    when rv == 1:
+                        role = "system" as Ptr
+                    else when rv == 2:
+                        role = "user" as Ptr
+                    else when rv == 3:
+                        role = "assistant" as Ptr
+                    else when rv == 4:
+                        role = "tool" as Ptr
+                else when ir_kind(a, rh) == IR_KIND_TEXT:
+                    role = ir_text_of(a, rh)
+            when ch != 0 as U64 && ir_kind(a, ch) == IR_KIND_TEXT:
+                body = ir_text_of(a, ch)
+            when v.as_json != 0:
+                let s: HubSlice = slice_create(1, 512)
+                hub_print(hub_format("{\"role\":\"%s\",\"content\":\"" as Ptr, role) as Ptr)
+                let q: HubSlice = slice_create(1, 512)
+                json_write_quoted(q, body)
+                hub_print(sa_text_pub(q) as Ptr)
+                hub_print("\"}\n" as Ptr)
+            else:
+                hub_print(hub_format("[%s] %s\n" as Ptr, role, body) as Ptr)
+        i = i + 1
+    ir_model_free(m)
+    ptr_free(m)
+    return BS_EXIT_OK
+
+fn bs_cmd_project(o: Ptr) -> I32:
+    let v: BsOpt = *(o as *BsOpt)
+    let projects: Ptr = hub_format("%s/projects" as Ptr, bs_home(o)) as Ptr
+    when v.sub != 0 as Ptr && bs_arg_eq(v.sub, "init" as Ptr) == true:
+        when v.name == 0 as Ptr:
+            bs_err("bs project init: 缺项目名" as Ptr)
+            return BS_EXIT_USAGE
+        let p: Ptr = hub_format("%s/%s" as Ptr, projects, v.name)
+        bs_mkpath_all(projects)
+        bs_mkpath_all(p)
+        bs_mkpath_all(hub_format("%s/.agent/tmp" as Ptr, p) as Ptr)
+        bs_say(hub_format("项目已就绪：%s" as Ptr, p) as Ptr)
+        return BS_EXIT_OK
+    when v.sub != 0 as Ptr && bs_arg_eq(v.sub, "ls" as Ptr) == false:
+        bs_err("bs project: 只认 init <名字> / ls" as Ptr)
+        return BS_EXIT_USAGE
+    let d: Ptr = hub_opendir(hub_from_cstr(projects))
+    when d == 0 as Ptr:
+        bs_say("(没有项目；bs project init <名字>)" as Ptr)
+        return BS_EXIT_OK
+    loop:
+        let ent: Ptr = hub_readdir(d)
+        when ent == 0 as Ptr:
+            break
+        when hub_dir_is_dir(ent) != 0:
+            let nm: Ptr = hub_dir_name(ent)
+            when hub_strcmp(nm, "." as Ptr) != 0 && hub_strcmp(nm, ".." as Ptr) != 0:
+                bs_say(nm)
+    hub_closedir(d)
+    return BS_EXIT_OK
+
+fn bs_cmd_config(o: Ptr) -> I32:
+    let v: BsOpt = *(o as *BsOpt)
+    when v.key == 0 as Ptr:
+        bs_err("bs config: 缺 key（get/set model|temperature）" as Ptr)
+        return BS_EXIT_USAGE
+    when bs_arg_eq(v.cmd, "config" as Ptr) == true && v.sub != 0 as Ptr && bs_arg_eq(v.sub, "set" as Ptr) == true && v.value != 0 as Ptr:
+        # set
+        when bs_arg_eq(v.key, "model" as Ptr) == true:
+            let ep: Ptr = bs_profile_get(o, "endpoint" as Ptr)
+            when ep == 0 as Ptr:
+                ep = "https://api.longcat.chat/openai/v1/chat/completions" as Ptr
+            bs_profile_write(o, v.value, ep, 60)
+            bs_say(hub_format("model = %s" as Ptr, v.value) as Ptr)
+            return BS_EXIT_OK
+        when bs_arg_eq(v.key, "temperature" as Ptr) == true:
+            let m: Ptr = bs_profile_get(o, "name" as Ptr)
+            when m == 0 as Ptr:
+                m = "LongCat-2.6-Flash-Preview" as Ptr
+            let ep2: Ptr = bs_profile_get(o, "endpoint" as Ptr)
+            when ep2 == 0 as Ptr:
+                ep2 = "https://api.longcat.chat/openai/v1/chat/completions" as Ptr
+            let tv: I32 = bs_num(v.value)
+            bs_profile_write(o, m, ep2, tv)
+            bs_say(hub_format("temperature = %d" as Ptr, tv) as Ptr)
+            return BS_EXIT_OK
+        bs_err("bs config set: 只支持 model / temperature" as Ptr)
+        return BS_EXIT_USAGE
+    # get
+    let got: Ptr = 0 as Ptr
+    when bs_arg_eq(v.key, "model" as Ptr) == true:
+        got = bs_profile_get(o, "name" as Ptr)
+    else when bs_arg_eq(v.key, "endpoint" as Ptr) == true:
+        got = bs_profile_get(o, "endpoint" as Ptr)
+    else when bs_arg_eq(v.key, "temperature" as Ptr) == true:
+        let raw: Ptr = hub_readfile(bs_profile_path(o))
+        when raw != 0 as Ptr:
+            let m2: Ptr = json_decode(raw, hub_strlen(raw))
+            when m2 != 0 as Ptr:
+                let a2: Ptr = ir_model_arena(m2)
+                let root2: U64 = ir_model_root(m2)
+                let h2: U64 = ir_map_find(a2, root2, "model" as Ptr)
+                when h2 != 0 as U64 && ir_kind(a2, h2) == IR_KIND_MAP:
+                    let th: U64 = ir_map_find(a2, h2, "temperature" as Ptr)
+                    when th != 0 as U64 && ir_kind(a2, th) == IR_KIND_INT:
+                        got = hub_format("%d" as Ptr, ir_int_of(a2, th) as I32)
+                ir_model_free(m2)
+                ptr_free(m2)
+    else when bs_arg_eq(v.key, "account" as Ptr) == true:
+        got = bs_account(o)
+    when got == 0 as Ptr:
+        return BS_EXIT_NOTFOUND
+    bs_say(got)
+    return BS_EXIT_OK
+
+fn bs_cmd_serve(o: Ptr) -> I32:
+    let argv: Ptr = bs_build_argv(o)
+    when argv == 0 as Ptr:
+        return BS_EXIT_FAIL
+    let v: BsOpt = *(o as *BsOpt)
+    when v.listen != 0 as Ptr:
+        # 追加 --listen
+        let n: I32 = 0
+        loop:
+            when *(ptr_add(argv, n * 8) as *Ptr) == 0 as Ptr:
+                break
+            n = n + 1
+        let av2: Ptr = ptr_calloc((n + 3) as U64, 8 as U64)
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            *(ptr_add(av2, i * 8) as *Ptr) = *(ptr_add(argv, i * 8) as *Ptr)
+            i = i + 1
+        *(ptr_add(av2, n * 8) as *Ptr) = "--listen" as Ptr
+        *(ptr_add(av2, (n + 1) * 8) as *Ptr) = v.listen
+        *(ptr_add(av2, (n + 2) * 8) as *Ptr) = 0 as Ptr
+        argv = av2
+    bs_mkpath_all(bs_store(o))
+    bs_mkpath_all(bs_ws(o))
+    let rc: I32 = hub_execvp(bs_agent_exe(), argv)
+    bs_err(hub_format("bs serve: 起不了 bsagent（rc=%d）" as Ptr, rc) as Ptr)
+    return BS_EXIT_CONN
+
+# ----------------------------------------------------------------
+# 七、入口
+# ----------------------------------------------------------------
+
+fn bs_usage() -> Void:
+    hub_print("用法: bs <命令> [参数]\n" as Ptr)
+    hub_print("  bs ask \"<正文>\" [--session ID] [--json] [--stream] [--goal read|edit|generate]\n" as Ptr)
+    hub_print("  bs sessions [--json]                列会话\n" as Ptr)
+    hub_print("  bs show <ID> [--json] [--raw]       看会话\n" as Ptr)
+    hub_print("  bs project [init] <名字> | ls       项目目录（user/<acct>/projects/<名>）\n" as Ptr)
+    hub_print("  bs config get|set model|temperature 用户配置（profile.json）\n" as Ptr)
+    hub_print("  bs serve [--listen PORT] [--acp]    起 bsagent（默认 stdio；--acp 切 ACP 线格式）\n" as Ptr)
+    hub_print("公共参数: --account A --project P --user-root DIR --model M\n" as Ptr)
+    hub_print("          --transport http|https --host H --port P --path PATH --max-turns N\n" as Ptr)
+    hub_print("与 bsagent 对齐: --ckb-scan DIR --ckb-index FILE --mcp name=cmd（可重复）\n" as Ptr)
+    hub_print("          --allow-tool a,b --allow-net --profile quick|standard|long\n" as Ptr)
+    hub_print("          --max-compiles N --max-tools N --max-tokens N --max-wall S\n" as Ptr)
+    hub_print("          --agent-profile NAME --worker --cc PATH --config FILE --auth TOKEN\n" as Ptr)
+    hub_print("          --store DIR --ws DIR（覆盖默认 user/<acct> 布局）\n" as Ptr)
+    hub_print("退出码: 0 成功 / 2 用法 / 3 失败 / 4 取消 / 5 连不上 / 6 不存在\n" as Ptr)
+    return
+
+fn main() -> I32:
+    let o: Ptr = bs_parse_args()
+    when o == 0 as Ptr:
+        return BS_EXIT_FAIL
+    let v: BsOpt = *(o as *BsOpt)
+    when v.cmd == 0 as Ptr:
+        bs_usage()
+        return BS_EXIT_USAGE
+    # 诊断口：把将要交给 bsagent 的 argv 逐行打出来，不启动子进程。
+    # 用途：支持/排障时确认「CLI 收下的能力真的透传了」；门禁 cli_gate 也用它
+    # 钉住 CLI 与 agent 的参数对齐（比逐个跑行为断言便宜且不会误判）。
+    when v.print_args != 0:
+        let av: Ptr = bs_build_argv(o)
+        when av == 0 as Ptr:
+            return BS_EXIT_FAIL
+        let i: I32 = 0
+        loop:
+            let a: Ptr = *(ptr_add(av, i * 8) as *Ptr)
+            when a == 0 as Ptr:
+                break
+            hub_print(hub_format("%s\n" as Ptr, a) as Ptr)
+            i = i + 1
+        return BS_EXIT_OK
+    when bs_arg_eq(v.cmd, "ask" as Ptr) == true:
+        return bs_cmd_ask(o)
+    when bs_arg_eq(v.cmd, "sessions" as Ptr) == true:
+        return bs_cmd_sessions(o)
+    when bs_arg_eq(v.cmd, "show" as Ptr) == true:
+        return bs_cmd_show(o)
+    when bs_arg_eq(v.cmd, "project" as Ptr) == true:
+        return bs_cmd_project(o)
+    when bs_arg_eq(v.cmd, "config" as Ptr) == true:
+        return bs_cmd_config(o)
+    when bs_arg_eq(v.cmd, "serve" as Ptr) == true:
+        return bs_cmd_serve(o)
+    when bs_arg_eq(v.cmd, "--help" as Ptr) == true || bs_arg_eq(v.cmd, "-h" as Ptr) == true:
+        bs_usage()
+        return BS_EXIT_OK
+    bs_err(hub_format("bs: 未知命令 %s（--help 看用法）" as Ptr, v.cmd) as Ptr)
+    return BS_EXIT_USAGE

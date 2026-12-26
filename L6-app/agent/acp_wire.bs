@@ -1,0 +1,144 @@
+# ================================================================
+# @title: AcpWire — ACP 的**线格式**（一行一帧，可跨进程）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 ACP 的 7 种子类型编成一行 JSON（`{"t":…,"a":…,"c":…,"b":"…"}`）并解回；`acp.bs` 是进程内 HubMessage 分派，本模块给它补上「能过管道/套接字」的那一半。帧里 body 是 UTF-8 文本（JSON 字符串），由调用方决定内容
+# @related: L6-app/agent/acp.bs, L6-app/agent/acp_peer.bs, L4-domain/codec/document/json.bs, L4-domain/system/hub_linebuf.bs
+# @ai_keywords: acp, wire, frame, json, agent, 通讯协议
+# @usage: line = acp_wire_encode(ACP_REQUEST, "peer", 1, "{\"task\":\"x\"}"); f = acp_wire_decode(line)
+# @complexity: low
+# ================================================================
+#
+# 为什么需要这一层（2026-12-25）：`acp.bs` 自己写明「缺的是第二条投递介质」——
+# 它只有进程内的 `HubMessage` 分派，没有序列化，所以跨进程的 agent↔agent 通信
+# 一直只能走 `subagent.bs` 那套 JSON-RPC 方言。本模块把 ACP 的语义编成**一行一帧**，
+# 于是任何行通道（stdio / pipe / TCP / WS）都能承载 ACP。
+#
+# 与 `rpc_frame.bs` 的分工：那是 JSON-RPC（请求/响应/通知，按 id 配对），
+# ACP 关心的是会话生命周期（CONNECT/ACK/REQUEST/RESPONSE/EVENT/CANCEL/DISCONNECT）。
+# 两者不互相替代：宿主对客户端用 JSON-RPC，agent 对 agent 用 ACP。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/acp.bs"
+
+view AcpFrame:
+    t:      U8 @ 0     # ACP_* 常量
+    corr:   I32 @ 4    # correlation_id（EVENT/CANCEL 用；其余可 0）
+    agent:  Ptr @ 8    # 目标/来源 agent 名（Tier-2，可空）
+    body:   Ptr @ 16   # 业务载荷文本（Tier-2，可空）
+
+const ACP_FRAME_SIZE = 24
+
+fn acp_wire_push(s: HubSlice, t: Ptr):
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+fn acp_wire_text(s: HubSlice) -> Ptr:
+    slice_wbyte(s, 0)
+    let v: HubSlice = s
+    return v.data
+
+# 编一帧（不含换行；调用方负责加 '\n' 并写出去）
+fn acp_wire_encode(t: U8, agent: Ptr, corr: I32, body: Ptr) -> Ptr:
+    let s: HubSlice = slice_create(1, 256)
+    acp_wire_push(s, "{\"t\":" as Ptr)
+    acp_wire_push(s, hub_format("%d" as Ptr, t as I32))
+    acp_wire_push(s, ",\"c\":" as Ptr)
+    acp_wire_push(s, hub_format("%d" as Ptr, corr))
+    acp_wire_push(s, ",\"a\":" as Ptr)
+    when agent != 0 as Ptr:
+        json_write_quoted(s, agent)
+    else:
+        acp_wire_push(s, "\"\"" as Ptr)
+    acp_wire_push(s, ",\"b\":" as Ptr)
+    when body != 0 as Ptr:
+        json_write_quoted(s, body)
+    else:
+        acp_wire_push(s, "\"\"" as Ptr)
+    acp_wire_push(s, "}" as Ptr)
+    return acp_wire_text(s)
+
+fn acp_frame_free(f: Ptr):
+    when f == 0 as Ptr:
+        return
+    let v: AcpFrame = *(f as *AcpFrame)
+    tool_heap_free(v.agent)
+    tool_heap_free(v.body)
+    tool_heap_free(f)
+    return
+
+# 解一帧；坏行 / 缺 t 回 0。调用方 acp_frame_free。
+fn acp_wire_decode(line: Ptr) -> Ptr:
+    when line == 0 as Ptr:
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let th: U64 = ir_map_find(a, root, "t" as Ptr)
+    when th == 0 as U64 || ir_kind(a, th) != IR_KIND_INT:
+        ir_model_free(m)
+        ptr_free(m)
+        return 0 as Ptr
+    let tv: I32 = ir_int_of(a, th) as I32
+    when tv <= 0 || tv > 7:
+        ir_model_free(m)
+        ptr_free(m)
+        return 0 as Ptr
+    let f: Ptr = tool_heap_zero(ACP_FRAME_SIZE)
+    when f == 0 as Ptr:
+        ir_model_free(m)
+        ptr_free(m)
+        return 0 as Ptr
+    let v: AcpFrame
+    v.t = tv as U8
+    v.corr = 0
+    let ch: U64 = ir_map_find(a, root, "c" as Ptr)
+    when ch != 0 as U64 && ir_kind(a, ch) == IR_KIND_INT:
+        v.corr = ir_int_of(a, ch) as I32
+    v.agent = 0 as Ptr
+    let ah: U64 = ir_map_find(a, root, "a" as Ptr)
+    when ah != 0 as U64 && ir_kind(a, ah) == IR_KIND_TEXT:
+        v.agent = tool_heap_dup_text(ir_text_of(a, ah))
+    v.body = 0 as Ptr
+    let bh: U64 = ir_map_find(a, root, "b" as Ptr)
+    when bh != 0 as U64 && ir_kind(a, bh) == IR_KIND_TEXT:
+        v.body = tool_heap_dup_text(ir_text_of(a, bh))
+    *(f as *AcpFrame) = v
+    ir_model_free(m)
+    ptr_free(m)
+    return f
+
+fn acp_frame_type(f: Ptr) -> U8:
+    when f == 0 as Ptr:
+        return 0 as U8
+    return (*(f as *AcpFrame)).t
+
+fn acp_frame_corr(f: Ptr) -> I32:
+    when f == 0 as Ptr:
+        return 0
+    return (*(f as *AcpFrame)).corr
+
+fn acp_frame_agent(f: Ptr) -> Ptr:
+    when f == 0 as Ptr:
+        return 0 as Ptr
+    return (*(f as *AcpFrame)).agent
+
+fn acp_frame_body(f: Ptr) -> Ptr:
+    when f == 0 as Ptr:
+        return 0 as Ptr
+    return (*(f as *AcpFrame)).body

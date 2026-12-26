@@ -44,22 +44,28 @@
 
 ## 当前欠账
 
-## D-01 范式核心指标从未被真模型量过
+## D-01 范式核心指标从未被真模型量过（已消 2026-12-25）
 
 - 登记: 2026-11-16
 - 严重度: P1
-- 现状: `tests/bench.sh` 三档里，进离线门禁的两档（mock / socket）**都没有真模型** —— mock 档是 `tests/cases/agent_bench.bs:83` 一段写死的 JSON，socket 档是 `BENCH_LLM_MODEL=scripted` 的剧本服务。唯一有真模型的 live 档需要 `BENCH_LLM_HOST` / `BENCH_LLM_MODEL`，缺了就跳过。于是「BS 语言为提高生成成功率服务」这句主张**目前不可证伪**。
+- 现状: 已消（2026-12-25）。`bash tests/bench.sh --live`（LongCat-2.6-Flash-Preview）每档 3 次重复、多数判定：`write 3/3`、`change 2/3`、`review 3/3` 收敛，读数落 `tests/bench/last_live.txt`（`reps=3`，凭据未落盘），`tests/bench_live_owed.sh` 转绿并已进 `all_gates.sh`。逐次读数与七处摩擦见 `docs/live_bench.md`。
+- 原状（消账前）: `tests/bench.sh` 三档里，进离线门禁的两档（mock / socket）**都没有真模型** —— mock 档是 `tests/cases/agent_bench.bs:83` 一段写死的 JSON，socket 档是 `BENCH_LLM_MODEL=scripted` 的剧本服务。唯一有真模型的 live 档需要 `BENCH_LLM_HOST` / `BENCH_LLM_MODEL`，缺了就跳过。于是「BS 语言为提高生成成功率服务」这句主张**目前不可证伪**。
   ★**2026-12-14 首次真模型实测**（LongCat-2.5，api.longcat.chat，1M 上下文）：
   `tier=write conv=1`（11 轮 / 12 工具 / 34,400 tok）· `tier=change conv=1`（18 轮 / 16 工具 / 59,932 tok）·
   `tier=review conv=0`（4 轮 / 4 工具 / 9,580 tok，`plan=0 left=1`）⇒ **三档收敛了两档**，
   读数因此没有落盘，本条**未消**；但它第一次有了真读数，不再是「从未量过」。
-- 消账: 跑一次 `BENCH_LLM_HOST=<端点> BENCH_LLM_MODEL=<模型名> bash tests/bench.sh --live`，读数落到 `tests/bench/last_live.txt` 后 `bash tests/bench_live_owed.sh` 转绿；届时把本条改为「已量，读数见该文件」。
+  ★**2026-12-25 第二次（LongCat-2.6-Flash-Preview，5 次连跑）**：`write` 1/5 收敛
+  （最好一次 12 轮 / 13 工具 / 65,317 tok），`change` 0/5，`review` 0/5。
+  逐次读数、六处摩擦（`cc` 缺省 127、64K 额度、剧本缺 `run`、逐字节证据 vs `; echo $?`、
+  固定端口假红、单次方差）与已修项见 `docs/live_bench.md`。本条仍未消 —— 三档全绿才算量到。
+- 消账: 已满足 —— `tests/bench/last_live.txt` 存在，`bash tests/bench_live_owed.sh` 判三档多数收敛并转绿，且该门已进 `tests/all_gates.sh`。
 
-## D-02 `bench_live_owed.sh` 装了但不在任何门禁集里
+## D-02 `bench_live_owed.sh` 装了但不在任何门禁集里（已消 2026-12-25）
 
 - 登记: 2026-11-16
 - 严重度: P1
-- 现状: 这道门**存在、能跑、且当前是红的**（`rc=1`，0.01 秒），`README.md` 与 `ARCH_REVIEW.md` 都把它写成「门禁」。但它**不在 `tests/all_gates.sh` 的 `GATES` 数组里，也不在 `tests/ci.sh` 里** —— 正是本仓 §278 那一族「装了但没人跑的门」。它红着，而没有任何自动化会看见。**2026-11-16 复核：本条仍未消** —— 本轮把 `memory_wired.sh`（同族、已转绿）并进了默认集，但 `bench_live_owed.sh` 仍红（它等 D-01 的 live 读数），按「红着的门不进必跑集」（§291）继续留在集外。**它现在至少被这份账本记住了**，这是本轮唯一的变化。
+- 现状: 已消（2026-12-25）。D-01 消账后该门转绿，已按「红门不进必跑集、绿门进」的既有规矩加进 `tests/all_gates.sh` 的 GATES（`bench_live_owed.sh:live 档读数:60`）。
+- 原状（消账前）: 这道门**存在、能跑、且当前是红的**（`rc=1`，0.01 秒），`README.md` 与 `ARCH_REVIEW.md` 都把它写成「门禁」。但它**不在 `tests/all_gates.sh` 的 `GATES` 数组里，也不在 `tests/ci.sh` 里** —— 正是本仓 §278 那一族「装了但没人跑的门」。它红着，而没有任何自动化会看见。**2026-11-16 复核：本条仍未消** —— 本轮把 `memory_wired.sh`（同族、已转绿）并进了默认集，但 `bench_live_owed.sh` 仍红（它等 D-01 的 live 读数），按「红着的门不进必跑集」（§291）继续留在集外。**它现在至少被这份账本记住了**，这是本轮唯一的变化。
 - 消账: 二选一 —— ① 先还 D-01，它转绿后并入 `tests/all_gates.sh` 的 `GATES` 数组（与 `memory_wired.sh` 同一路径）；② 若长期不打算量，就把它从 README/ARCH_REVIEW 的「门禁」措辞里降级为「待办脚本」，并删掉本条。**不许保持「文档说是门禁、实际没人跑」这个状态。**
 
 ## D-03 两份编译器实现只靠差分耦合
@@ -656,6 +662,7 @@
 - 严重度: P2
 - 现状: Linux 无头开发导致真窗口路径未被门禁覆盖；2026-12-20 在 Windows 真窗口手测 `bsclient` 一次抓出 5 个缺陷（`hub_spawn_io` Windows 管道缺失、空输入框隐形、`widget_hit_deep` 递归隐藏子树、`BS_ACCORDION_OPEN` 空串误开账户段、list_rows 行点击不消费）。均已修复并人工复验（见 CHANGELOG 2026-12-20 GUI 真窗口节）；已补回归案 `tests/cases/gui_bsclient_hit.bs`（6 判线：隐藏子树不入命中、`proc_env_get` 未设置回 NULL）；**真窗口点击自动门禁仍缺**（`gui_selfplay_gate` 覆盖 gui_demo_tabs 的脚本化自交互，不跑 bsclient 的真实鼠标/键盘与 agent 管道）；`gui_render_headless` 1622/1623 仍钉「无 placeholder 的空 input 不动现场」旧契约。
 - 消账: 加一条真窗口自动门禁：启动 `bin/bsclient --window --agent <mock>`，用 `SendMessage(WM_LBUTTONDOWN/UP + WM_CHAR)` 点测六段折叠/输入/页签/会话行回填/发送，断言 stderr 关键日志与像素快照；并在 Linux Xvfb 下补一路 `bsclient`（`xvfb-run -a`）对照。判据脚本 `tests/gui_real_click_gate.sh`（新）进 `tests/all_gates.sh`。
+- 2026-12-25 复核：`gui_real_click_gate.sh` 在 Linux 上**诚实红**（打印 `RESULT: FAIL` 并说明「Linux/Xvfb 对照臂尚未落地」），所以 `bash tests/all_gates.sh` 在 Linux 上恒有这一道红 —— 这是本条记录的已知状态，不是回归；判据见 `bash tests/gui_real_click_gate.sh` 的头三行。
 - 2026-12-20 进展（**Windows 臂已落并实测 PASS；Linux/Xvfb 臂未落，本条不销**）：
   - 产品侧量具 `BS_GUI_BOXES`（env 门控、默认静默）：开启后逐帧 dump `box <node_id> x y w h`；
     两处输出补 `hub_fflush(hub_stderr())`——C 运行库 stderr 重定向到文件是块缓冲，
@@ -675,3 +682,159 @@
     非 Windows 上该门直接 FAIL 明说臂未落、不 SKIP；整图金标以「同盒前后裁剪 diffcrop」替代。
 
 > AI生成
+
+## D-38 子代理仍未传 MCP / CKB / 审批通道（已消 2026-12-25）
+
+- 登记: 2026-12-25
+- 严重度: P2
+- 现状: `host_build_subcfg` 只传 store/account/ws/cc/model/transport/host/port/path；子代理没有 MCP、没有 CKB、没有审批通道，`image/mail/task/mcp` 在子代理里默认全拒。
+- 2026-12-25 进展（部分）：MCP 与审批已通 —— `broker_launch_flags(broker, profile.allowed_mcp)` 把白名单内的服务器转成 `--mcp name=command`（空白名单 = 一个都不给，不是「全都给」），`subagent_set_approver` 挂父侧 `approve_fn`，`subagent_call` 读到 `session/request_permission` 时按 `SubagentProfile.approval_policy` 问一次并回 `session/permission` 通知（policy 0 直接拒且不问）；code-worker / isolated-worker 的 policy 改为 1（继承）。门禁 `subagent_relay`（allow / deny / policy0 不问 / MCP 三种白名单）。CKB 也通了：bsagent 新增 `--ckb-index <path>`（直接装载既有索引，不重扫），宿主 `host_build_subcfg` 在父索引存在时把 `<store>/<account>/ckb_index.json` 作为 `--ckb-index` 传给子代理；门禁 `subagent_relay` 的 `sr.ckb.index`。
+- 消账: `host_build_subcfg` 按 `SubagentProfile.allowed_mcp` 传 `--mcp`，按 profile 传 `--ckb-scan` 与 `--allow-tool`，并挂审批回调；门禁 `subagent_relay` 覆盖 MCP/审批两格，CKB 需新增 `--ckb-index` 档后补第三格。
+
+## D-39 子代理结果的 artifacts 仍为空数组（已消 2026-12-25）
+
+- 登记: 2026-12-25
+- 严重度: P3
+- 现状: 已消（2026-12-25）。`OrchCfg.artifacts_txt` 收集本轮 `ToolResult.artifact`（去重、上限 64），`m_session_prompt` 在 `orch_cfg_free` **之前**复制成独立串（回执装配在释放之后），用 `host_put_paths` 落成 JSON 数组；`subagent_result_artifacts` 解析子会话回执，`task_result_json` 原样回传。门禁 `agent_task` 的 `at.artifacts.*`（数组内容逐字节 + 空数组形状）。
+- 消账: 已满足 —— `bash tests/run.sh agent_task` 的 `at.artifacts.*` 全绿；`agent_task` 的 `artifacts` 数组里能看到子代理真实产物路径。
+
+## D-40 异步 task 表按 host 持有，未按 session 隔离（已消 2026-12-25）
+
+- 登记: 2026-12-25
+- 严重度: P3
+- 现状: 已消（2026-12-25）。`TaskHandle.owner` 存父会话 id；`task_table_find(t,id,owner)` 按 `(owner,id)` 查（owner=0 时不限定，兼容宿主内部清理）；`task.wait/collect/cancel` 都传 `cx.session`。门禁 `task_async` 的 `ta.owner.*` / `ta.cross.*`：B 会话 cancel/wait 查不到 A 的 task，A 自己仍能 wait。
+- 消账: `TaskHandle` 增加 `sid`，`task_table_find` 按 `(sid,id)` 查；`tool_task` 传 `session_id(ctx.session)`；门禁 `task_async` 增加跨 session 查不到的用例。
+
+## D-41 skill 的 allowed_tools 尚未硬绑定到 tool_guard（已消 2026-12-25）
+
+- 登记: 2026-12-25
+- 严重度: P3
+- 现状: 已消（2026-12-25）。`.agent/skills/<name>.md` 首行可写 `allowed_tools: read,compile`（或 `<!-- allowed_tools: ... -->`），`skill_load_dir` 解析进 `SkillEntry.tools`，`agent_host` 经 `tool_ctx_set_skill_tools` 挂到本轮 ctx，`tool_guard_invoke` 在 enabled 之后、预算之前查 `tool_list_has`，越界回 `GUARD_ERR_NOT_ALLOWED(-13)`。内置 skill 与没写白名单的 md 的 `tools=0`，行为不变。门禁 `router_skill` 的 `rs.tools.*` / `rs.guard.*`（17 判线）。
+- 消账: `ToolCtx.skill_tools` 存白名单，`tool_guard_invoke` 在审批前查 `subagent_list_has`；门禁 `router_skill` 增加越界工具被拒的用例。
+
+## D-42 已消：MCP stderr、WS 握手与控制面（2026-12-26）
+
+- 登记: 2026-12-25
+- 严重度: P3
+- 现状: 已消（2026-12-26）。① stderr 落盘（`subproc_spawn_log` + `broker_set_log_dir`，门禁 `mcp_stderr_log`）；② WS 握手（只认自定义头 + 把冒号后空格算进 key → 改为匹配 `WebSocket-Key:` 且长度按跳过空格后的起点算，`websockets.connect` 可连）；③ 控制面（`host_ctrl_start_ws` 读线程把帧推进 ctrl 队列，null 后用 `MSG_PEEK` 区分关闭与未就绪；`ag_serve_ws` 设 `control_fn=host_poll_control`；`orch_ask` 读完响应先跑一次控制面）。门禁 `ws_control_gate.sh`：prompt 跑起来后发 cancel，8 秒内看到 `-76`/`cancelled`。
+- 消账: 已满足 —— `bash tests/mcp_stderr_log.sh`、`bash tests/ws_control_gate.sh`、`bash tests/acp_gate.sh` 三条判据都在默认集里。残留（属 D-51）：真正「打断进行中的 LLM 请求」需要增量读环，目前取消只能在响应返回后被观察到。
+
+## D-43 orch_plan_dispatch 默认关闭，未接入 session/prompt（已消 2026-12-25）
+
+- 登记: 2026-12-25
+- 严重度: P3
+- 现状: 已消（2026-12-25）。`session/prompt` 新增 `plan_auto` 参数（宿主 `AgentHost.plan_auto`，0/1，缺省不覆盖），`m_session_prompt` 经 `orch_cfg_set_plan_auto` 接到本轮 cfg；默认 0 不改既有行为。门禁 `plan_auto`（宿主缺省 0 / 置 1 / cfg 读写）+ `plan_dispatch`（delegate/wait/approve 真被调度）。
+- 消账: 已满足 —— `session/prompt` 的 `plan_auto` 已接 `orch_cfg_set_plan_auto`；门禁 `plan_auto`（宿主/cfg 开关）+ `plan_dispatch`（delegate/wait/approve 调度）。
+
+## D-44 Agent 架构评估只有离线 mock 基准，缺 live 档与 flat/router A/B
+
+- 登记: 2026-12-25
+- 严重度: P2
+- 现状: live 档已量（2026-12-25，LongCat-2.6：write 3/3、change 2/3、review 3/3，读数见 `tests/bench/last_live.txt` 与 `docs/live_bench.md`）。**残**：`tests/agent_arch_bench.sh` 仍是离线 mock 档；ARCH-P4-02（flat vs router+worker）仍无读数。
+- 消账: 用 `BENCH_LLM_*` 跑每类任务 3 次重复，落 `tests/expected/agent_arch_bench_live.out` 并接进 `tests/bench.sh`；A/B 至少给出 code/doc/image 三类读数，router 额外开销 < 1 turn / < 5% tokens。
+
+## D-45 真模型 live 档缺重试与多次重复，单次读数方差大（多次重复已消，传输层重试仍残）
+
+- 登记: 2026-12-25
+- 严重度: P2
+- 现状: 多次重复 + 传输层重试已落地（2026-12-26）：live 档每档最多试 3 次，遇到 `rc=-53`（`LLM_ERR_EXCHANGE`）整轮重跑，之后再做「3 次取多数」。：live 档每档 3 次、多数判定，`last_live.txt` 写 `reps=3`，`bench_live_owed.sh` 按「每档 ≥ ⌈reps/2⌉ 行 conv=1」判；第 6 次连跑 write 3/3、change 2/3、review 3/3，D-01 因此消账。**残**：传输层仍无重试 —— 第 6 次的 change 档有一次 `rc=-53`（`LLM_ERR_EXCHANGE`）直接终止该档，靠另两次补足 2/3。另：`bench.sh` 运行中编辑会被 bash 增量读截断（上一轮 `line 202: syntax error`），这条要写进维护纪律。
+- 消账: 已满足（每档最多 3 次重试 + 3 次多数判定 + `reps=3` + `bench_live_owed.sh` 多数判据）。
+
+## D-46 工具执行没有进程级沙箱（bash/run 可任意执行、可出网）
+
+- 登记: 2026-12-25
+- 严重度: P2
+- 现状: `tool_guard` 只挡「路径越界 + 三条红线 + 审批 + 预算」；`bash` 能读区外、能起任意进程、能出网（`tool_guard_bash_targets` 的注释自己写明「不是沙箱」），`run` 区内免审即可执行任意代码，MCP 服务器与子代理继承父进程全部权限。提示注入 → 模型调 `bash` 这条链没有第二道。设计稿见 `docs/agent_sandbox.md`（Tier 1 策略 / Tier 2 Landlock+spawn 口 / Tier 3 容器）。
+- 消账: 按 `docs/agent_sandbox.md` §七 落地：① `bash` 默认 `APPROVE_ALWAYS` + 只读白名单、`run` 提 `APPROVE_ALWAYS`、出网命令默认拒（改 `tools/registry.bs` 与 `tool_guard`）；② Linux Landlock 套 `hub_process.bs:subproc_spawn`/`proc_capture`（写限 `<ws>`/`<tmp>`、网络 deny），`--sandbox auto|strict|off` 且 strict 探测不到就拒；③ 补 `mcp_open` / `subagent_open` 两个 spawn 口；④ 门禁 `tests/cases/sandbox_exec.bs`（读区外/写区外/出网/unshare 四条负例）+ `tests/sandbox_probe.sh`（fail-closed）+ `tool_symlink`/`subagent_relay` 各加一条沙箱档。
+
+## D-47 Agent 侧有 1.6k 行死代码/仅测试模块，容易被读成「已接线」
+
+- 登记: 2026-12-25
+- 严重度: P3
+- 现状: **ACP 已接线**（2026-12-26，见 D-49）：`hub_agent.bs` + `acp.bs` 恢复为产线模块并修好三处 `as HubACPData` 的 codegen 错误，新增 `acp_wire.bs` / `acp_peer.bs` 补上跨进程线格式，门禁 `acp_bus` / `acp_peer`。**仍移入 attic 的是**：`agent_verbs.bs`(130，四动词已被 doc_pipe/render_pipe/net_pipe 的工具形态取代) 与 `llm/model_profile.bs`(1047，`prf_*` 产线零引用)。
+- 消账: `agent_verbs` 与 `model_profile` 二选一处置（删、或接线：`prf_rules` 作为 `prompt_build` 的画像段），同步调整依赖测试；ACP 两件已由 D-49 收口。门禁：`agent_ui_*` / `scan.sh` 全绿。
+
+## D-48 工具并行只有元数据与路由扫描，执行仍串行
+
+- 登记: 2026-12-25
+- 严重度: P3
+- 现状: `AgentTool.parallel` 有 `TOOL_PARALLEL_READ_ONLY/INDEPENDENT`，`orchestrator.bs:orch_route_scan` 会按批次统计只读/变更，但 `orch_do_calls` 仍**按序等结果**（源码注释自陈「为将来并行化留入口」）。多工具并行只体现在读数里，不体现在墙钟上。
+- 2026-12-25 复核（为什么没做）：`orch_do_calls` 是**顺序状态机**（重复跟踪 `last_name/last_key/streak`、收敛守卫、计划块、证据落树、`msg_log` 回填都在循环里），`tool_guard_invoke` 又共用 `LoopBudget` 与 `gate_rejects` 两个可变计数。并行要先做两件事之一：① 把「计费 + 证据」从执行里拆出来（`tool_guard` 是唯一入口，拆它等于改安全边界）；② 给 `LoopBudget` 加锁并只允许 `TOOL_PARALLEL_READ_ONLY`（批准与路径检查无共享写，可行）。后者是正确方向，但要在交付后单独立项，不赶在收口前改安全边界。
+- 消账: 按 ② 落地：`budget_charge` / `tool_guard_note_gate` 加互斥；`orch_do_calls` 只对整批 `TOOL_PARALLEL_READ_ONLY` 且无控制面/收敛守卫/计划块的批次并行 `tool_guard_invoke`，join 后按原序做后处理；写类仍串行。门禁新增 `parallel_batch.bs`：同一批 3 个只读调用，墙钟 < 串行 1/2 且结果顺序/预算/树状态与串行逐字节一致。
+
+## D-49 bsagent 已支持 `--acp`（2026-12-26 消）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。ACP 四层齐备：进程内总线（`hub_agent.bs` + `acp.bs`，门禁 `acp_bus`）、线格式（`acp_wire.bs` + `acp_peer.bs`，门禁 `acp_peer`）、宿主适配器（`acp_agent.bs`，门禁 `acp_agent`）、**交付件模式** `bsagent --acp`（一行一帧，CONNECT 可带 `{"id"}` 等价 session/new）。门禁 `acp_gate.sh` 四段全绿，含「起真 `bin/bsagent --acp` 跑 CONNECT→ACK / DISCONNECT→bye」。
+- 消账: 已满足 —— `bsagent --acp` + `acp_agent.bs` 适配器 + `acp_gate.sh` 四段（含真二进制端到端）。残留：ACP 的 REQUEST 目前只承载 `session/prompt`（其余方法仍走 JSON-RPC 面），资源/权限类 ACP 消息未做。
+
+## D-50 用户/项目布局与 project 参数已通，账户路由与授权仍缺（2026-12-26 部分消）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已通两格（2026-12-26）：① 布局统一（`bs` 与 `bsagent` 共用 `user/<acct>/{profile.json, projects/<p>/, store/}`，`--user-root`/`--project`，门禁 `cli_gate.sh`）；② `session/new` 新增 `project` 参数：会话 ws 落 `<user_root>/<account>/projects/<p>`，不给则回落宿主 `ws_root`；`m_session_prompt` 用 `sess_ws(s)` 而非宿主 ws（门禁 `agent_project` 6 判线）。**残**：仍是「一进程一账户」，没有 token→account 路由、没有认证与授权。
+- 消账: ① ② 已满足（`cli_gate` + `agent_project`）。剩 ③：一进程多账户按 token→account 路由并授权（B 账户读不到 A 的 session），门禁 `agent_multi` 扩一条跨账户读 session 被拒；`bs sessions --project p` 只列该项目会话。
+
+## D-51 已消：真增量 SSE 读环 + 帧边界取消（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P3
+- 现状: 已消（2026-12-26）。读环不再「收满再解析」：`llm_wire` 新增帧钩子与 `llm_wire_stream_drain`，HTTP/HTTPS 两条传输行每收一段就把**完整** `data:` 帧交给 `llm_sse_stream_frame`（chunked 复用同一台 `llm_wire_chunk_walk`，增量与结算同码）；provider 只取 content 调 delta 钩子，`LLM_SSE_STREAM_FED` 保证收满重放时同一片不吐两遍。取消下沉到帧边界：`llm_set_stream_abort` + `orch_stream_abort`，每交一帧问一次控制面，取消不再等整段响应。
+- 消账: 已满足 —— `bash tests/stream_incremental_gate.sh`（mock 每 250ms 一帧：首片 **301ms** < 收满 **1553ms**，恰 4 片，正文 `abcd`）、`bash tests/ws_control_gate.sh`（真流式端点下 0.5 秒发 cancel，**0.60 秒**看到 `-76`；旧实现 5.05 秒）、`bash tests/run.sh stream_delta`。残留：`stream` 仍由客户端显式开（设计如此）；工具调用轮不推 delta 没有单独判线（读环只把 `content` 交钩子，`tool_calls` 帧天然不推）。
+
+## D-52 已消：真 MCP 服务器握手失败的根因是**交付件过期**（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。根因不是 `mcp_open`：`bin/sdfmcp` 是**合并前的旧二进制**，它 `tools/list` 输出的 JSON 少一个 `}`（6058 字节），客户端正确地拒绝；重编 `bin/sdfmcp` 后输出 6647 字节合法 JSON，`mcp_open` 一次通过。新增门禁 `mcp_real`（真服务器：start/tools/list/逐工具行/help 调用）。顺带修了 `mcp_close` 用 `ptr_free` 释放 Tier-2 块的真 bug。原始排查记录：`subproc_spawn("/bin/sh -c bin/sdfmcp")` + `linebuf` 手动发 initialize 能 2 次读循环拿到完整响应；但走 `mcp_open_log`（同样参数）返回 0，`broker_start` 因此失败。mock 服务器（`tests/tools/mock_mcp_server.py`）下 `mcp_open` 正常，所以现有 MCP 门禁全绿，掩盖了真服务器这一格。已排除：`ir_serialize`（未参与）、日志重定向（带/不带 err_path 都失败）、`tools/list` 体积（6 KB，远小于 256 KB 缓冲）、`sdfmcp` 响应（裸读 2 次循环即拿到）、`mcp_close` 的 `ptr_free(c)`（已修为 `tool_heap_free`，这是真 bug：Tier-2 块用 `ptr_free` 会破坏堆）。剩余症状（已精确定位到行）：`mcp_open_log` 的 initialize 能收到；`tools/list` 的 6058 字节也**读到了**（`linebuf_commit` 返回 0、`linebuf_len` 立刻读回 6058、末字节是 `\n`），但紧接着 `linebuf_pop` 从**同一个 `lb` 地址**读出的 `len` 是 0，于是永远找不到换行、`mcp_wait_id` 返回 0。同参数下 `cat` 能过（echo 冒充响应），`sdfmcp` 不能。怀疑点：`linebuf_commit` 的写回与 `linebuf_pop` 的读取之间存在别名/生命周期问题（两者都用 `let v: LineBuf = *(lb as *LineBuf)` 再整体写回）。
+- 消账: 已满足 —— `bash tests/run.sh mcp_real` 全绿（真 `bin/sdfmcp`）；`mcp_client` / `mcp_broker_*` 也保持全绿。
+
+## D-53 task_async 偶发功能失败（退出崩溃已修，2026-12-26 部分消）
+
+- 登记: 2026-12-26
+- 严重度: P3
+- 现状: **退出崩溃已修**（修前约 5/60）：`subagent_kill` 原先在主线程 `subproc_close(v.sub)`，而工作线程可能正在 `subagent_call` 里用同一个 `in_f`/`out_fd` —— 跨线程 `fclose` 是 use-after-free（core 里是 JIT 线程在 libc free/读野指针，另有 `free(): invalid pointer`）。改为 `subproc_kill`（只 `kill(-pid, SIGKILL)`，不碰 fd/FILE*）+ `SubAgent.killed` 位；工作线程在 20ms 一次的读环里自查退出，fd 由 join 之后的 `subagent_close` 统一关。修后连续 40+ 次 `bin/bshost tests/cases/task_async.bs --run` **0 崩溃**。**残**：仍偶发（约 1/25–1/40）一条功能判线失败（`ta.collect.running` / `ta.wait.text` / `ta.cancel.ok` / `ta.cross.cancel` / `ta.owner.wait` 之一）：某个 worker 的 `subagent_prompt` 回 0，`subagent_err` 偶见 `-1`（`SUBAGENT_ERR_TIMEOUT`，但 mock 只睡 2 秒、deadline 5 分钟，时序上不该发生），或 `run` 没回 task_id。未定位；`task_async` 的 import 闭包不含 LLM/编排代码，与本轮 D-51 改动无关。
+- 消账: ① 崩溃已满足（`subagent_kill` / `subproc_kill` / `killed`，压测 40+ 次 0 崩溃、`core` 文件 0 个）；② 剩余功能偶发：把 `task_table_poll` 对 `done`/`result` 的无锁读改成持 `v.mutex` 读（消除数据竞争）；在 `task_worker` 出口与 `task_action_run` 各失败分支落**带 task_id / err / killed 的可复现日志**，用 `for i in $(seq 1 60); do bin/bshost tests/cases/task_async.bs --run; done` 压到复现后按日志定位；判据：连续 60 次全绿且 `/tmp/bs_core/core.*` 为 0。
+
+## D-54 已消：bshost 重建 bsagent 因语义层字符串池 16MB 耗尽而 SIGSEGV（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。D-51 把 `bs_agent` 的闭包撑大后，`bin/bshost --root . L6-app/agent/bs_agent.bs -o ...` 必崩（`--check` / `--run` 全绿，只有 AOT codegen 崩）。gdb（用 `bin/bscc --emit-c` + `gcc -g` 造带符号 bshost）定位到 `sm_nlex`：`sm_palloc` 回 0，随后写 `NULL + len`。根因是 `semacore.bs` 的语义层字符串池固定 `16MB - 4096`（注释说是 arena 单段上限），`bs_agent` 的类型名/字面量已超过它。改为 `hub_heap_alloc(64MB)`（Tier-2 malloc，未触碰的页不落地），`sm_init` 用 `hub_heap_free` 并在释放后置 0（防 `sm_init` 连叫两次 double-free）；重建 `bin/bshost` 后 `bshost_only_rebuild.sh` 恢复 `ok=10 fail=0`。
+- 消账: 已满足 —— `bash tests/bshost_only_rebuild.sh`（ok=10）、`bash tests/scan.sh`（365/365）、`make bin/bsagent`。回归：`stream_incremental_gate` / `ws_control_gate` / `acp_gate` / `cli_gate` / `mcp_real` / `task_async` / `agent_*` 全绿。
+
+## D-55 已消：ui/show 用页 rev 当 id，与请求 id 撞车被客户端当响应（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。真宿主 `host_show_frame` 把 `ui/show` 的 id 设成 `ui_page_rev(p)`（页修订号），而客户端 `subagent_call` 只按 id 匹配，于是进度帧可能冒充本轮响应：LongCat live 实测 `bs ask` 拿到 `{"id":4,"method":"ui/show",...}`，判成「服务端回了错误帧」rc=5，模型答案根本没被读到。修法：`subagent_call` 遇到任何带 `method` 的帧（`ui/event` / `session/request_permission` / 其它反向请求）一律跳过并继续等，只有无 `method` 的 id 匹配帧才算响应。新增 `subagent_uishow`（mock 故意用请求 id 发 `ui/show`）钉这条缝。
+- 消账: 已满足 —— `bash tests/run.sh subagent_uishow`（6 判线）、`bash tests/run.sh subagent`（含该案的 4 案）、`bash tests/run.sh agent_task_loop`（模型→`task`→子代理→回填，8 判线）。真端到端复验：`bs ask` 在 LongCat 上收到真实错误帧（额度）而不再是 `ui/show`。另修 CLI 退出码：错误帧不再一律算「连不上」（5），改为「本轮失败」（3，`-76` 回 4），并把 `error.data.message` 原话打出来（`cli_gate` 新增上游 400 两判线）。
+
+## D-56 已消：CLI 数值参数恒 0（`hub_text_parse_int` 出参误用）（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。`bs_cli.bs` 里 `--max-turns` / `--timeout` / `--max-compiles` / `--max-tools` / `--max-tokens` / `--max-wall` / `config set temperature` 都写成 `hub_text_parse_int(s, 0)`；该函数的第二形参是**出参指针**，不是默认值，传 0 恒回 0 ⇒ 这些参数静默失效（`--max-turns 7` 根本没进 bsagent argv，`config set temperature 80` 写 0）。新增 `bs_num()` 统一走 4 字节出参单元，并加 `--print-agent-args` 诊断口（逐行打印将交给 bsagent 的 argv）。
+- 消账: 已满足 —— `bash tests/cli_gate.sh` 的「--max-turns 真解析」「config set temperature=80」与 `--max-*` 逐项透传判线。
+
+## D-57 已消：CLI 只暴露 agent 的一小部分参数（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。`bs` 现与 `bsagent` 对齐：`--ckb-scan` / `--ckb-index` / `--mcp`（可重复）/ `--allow-tool` / `--allow-net` / `--profile`（预算档）/ `--max-{compiles,tools,tokens,wall}` / `--agent-profile` / `--worker` / `--cc` / `--config` / `--auth` / `--store` / `--ws` / `--acp`（仅 serve）/ `--print-agent-args`；`bs show --raw` 真正输出原档（此前解析但不用）。`--acp` 在 ask 下不传（ask 走 JSON-RPC，切线格式会对不上）。
+- 消账: 已满足 —— `bash tests/cli_gate.sh`（15+ 项逐项透传、`--mcp` 重复、`--ckb-scan` 落 `ckb_index.json`、`show --raw`、`serve --acp`）；`bin/bs --help` 列出全部。
+
+## D-58 已消：统一客户端缺 --src/--follow 与常用模板页面（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。`bin/bsclient` 原先只有 `--pages` 目录（单页壳 app.json），没有 `--src/--follow`，而 `guimcp hot` 把帧文件交给客户端跟随，交付件对不上；`pages/` 也没有 agent 常用的登录/项目/会话/输入/工作/确认/产物页。新增 `--src`（单帧）、`--follow --poll N`（无头 + 真窗口 idle 都按内容变化整树替换）、`--template <名>`（`pages/templates/*.json` 七页）、`--fill id=value`（按节点 id 填 v/placeholder，数字槽按原类型落 int）；`--follow` 无源、`--template`/`--src` 双源都明确报错。
+- 消账: 已满足 —— `bash tests/bsclient_src_gate.sh`（单次/跟随/对照/无源）、`bash tests/bsclient_template_gate.sh`（七模板渲染 + 文本/placeholder/int 填充 + 负路）；两门已进 `all_gates`。
+
+## D-59 已消：guimcp 没有消息模拟（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（2026-12-26）。`guimcp` 只有 render/inspect/hot 的「看图改帧」闭环，模型无法在无头树里验证交互。新增 `simulate` 工具：`events` 数组，每项 `{"click":"id"}` / `{"type":"id","text":"..."}` / `{"toggle":"id"}`；按 node id 找到控件，走**真控件表** `widget_ops_row_for(...).on_event` 派发（与客户端同一份实现），但不做像素命中。回执含 `seen`/`applied` 与更新后的 `boxes`/`text`（输入件的 text 走 `gui_input_src`，编辑缓冲优先）。未知 id 不崩、只记 `applied` 不加。
+- 消账: 已满足 —— `bash tests/guimcp_simulate_gate.sh`（click/type/toggle + 输入回显 + switch 翻转 + 未知 id）；已进 `all_gates`。

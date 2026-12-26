@@ -1933,7 +1933,10 @@ static I32 hub_thread_create(ThreadHandle th, Ptr func, Ptr arg) {
     return (I32)pthread_create((pthread_t*)th, NULL, (thread_fn)func, arg);
 }
 static I32 hub_thread_join(ThreadHandle th, char **retval) {
-    return (I32)pthread_join((pthread_t)(uintptr_t)th, (void**)retval);
+    /* th 是 8 字节句柄格子的地址（thread_start 用 ptr_alloc(8) 分配，
+       hub_thread_create 把 pthread_t 写进 *th）。以前这里把格子地址本身
+       当 pthread_t 传，join 一个野 ID ⇒ SIGSEGV。*/
+    return (I32)pthread_join(*(pthread_t*)th, (void**)retval);
 }
 static MutexHandle hub_mutex_new(void) {
     pthread_mutex_t *m = (pthread_mutex_t*)malloc(sizeof(pthread_mutex_t));
@@ -4477,6 +4480,16 @@ static inline I32 hub_dup2(I32 src, I32 dst) {
     (void)src; (void)dst; return -1;
 #else
     return (I32)dup2(src, dst);
+#endif
+}
+
+/* fileno — 取 FILE* 的裸 fd（子进程把 stderr 重定向到日志文件时用）。 */
+static inline I32 hub_fileno(FileHandle f) {
+    if (!f) return -1;
+#ifdef _WIN32
+    return (I32)_fileno((FILE*)f);
+#else
+    return (I32)fileno((FILE*)f);
 #endif
 }
 

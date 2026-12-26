@@ -22,7 +22,7 @@
 #   diff_fuzz.sh            差分随机测试（2026-12-21 加，计划 VER-02）：固定种子生成合法 BS 子集程序，bscc / bshost 两侧比编译 rc、运行 stdout 与 rc，再比 bshost 的 JIT 与原生两条执行路径；开跑前先做灵敏度自检（一对必然不同的程序必须被抓到，否则本门自己判红） 〔上限 60 秒〕
 #   gguf_fuzz.sh            GGUF 变异模糊（2026-12-21 加）：合法 GGUF 随机破坏（截断/翻字节/超大计数/清零/全 0xFF）后逐个打开，接受或拒绝都行但**绝不崩**；含灵敏度自检（原样必须接受、坏 magic 必须拒） 〔上限 120 秒〕
 #   normalize_selftest.sh   规范化器自检（2026-12-21 加）：编译前规范化会改模型输出，改错一次就可能把对的改坏；自检案的期望值是手写的 〔上限 60 秒〕
-#   sema_cross.sh           语义交叉：诊断文本差分 〔上限 3000 秒〕
+#   sema_cross.sh           语义交叉：诊断文本差分 〔上限 5400 秒〕
 #     ★2026-12-17 重估：单跑实测 993 秒 PASS（旧上限按约 490 秒的旧样本 ×3 定）；
 #     样本有保鲜期，语料与机器都在变，按 3 × 993 ≈ 2979 取整 3000。
 #   bshost_failmodes.sh     失败路径：崩溃 vs 拒绝 〔上限 90 秒〕
@@ -36,6 +36,17 @@
 #   name_uniq.sh            顶层函数重名（2026-10-31 加，bug.md §282）：同闭包内两个同名声明，遮蔽的那一对 〔上限 60 秒〕
 #   bscc_ident.sh           引导器标识符上限（2026-11-02 加，bug.md §286）：>127 字节必须报错，不许静默截断成同一个符号 〔上限 60 秒〕
 #   agent_llm_wired_stdio.sh 已接端点的 prompt 腿（2026-11-03 加，bug.md §289）：本地 mock 记请求体里的 model，钉住 argv 接线在 arena 复位后不发歪、不段错误 〔上限 330 秒〕
+#   agent_control_plane.sh 控制面端到端（2026-12-25 加）：真 bin/bsagent + 本地 mock LLM；prompt 跑 bash sleep 时发 session/cancel 必须回 -76；mcp 审批发 session/request_permission，客户端 allow 后工具执行、status=0 〔上限 120 秒〕
+#   mcp_config.sh          MCP 多服务器配置（2026-12-25 加）：bsagent.json 的 mcpServers 起两个 mock 服务器，stderr 必须出现两个名字与“2 个服务器” 〔上限 120 秒〕
+#   mcp_security.sh        MCP 安全基线（2026-12-25 加）：逐工具 allowlist/isError/image、session 隔离、多服务器配置、控制面 〔上限 300 秒〕
+#   bsclient_template_gate.sh  客户端页面库 + 模板槽填充（2026-12-26 加）：7 个模板可渲染、--fill 文本/placeholder/int、负路 〔上限 180 秒〕
+#   guimcp_simulate_gate.sh  guimcp 消息模拟（2026-12-26 加）：click/type/toggle 按 node id 注入并回状态、未知 id 不崩 〔上限 120 秒〕
+#   bsclient_src_gate.sh  统一客户端热加载（2026-12-26 加）：bsclient --src/--follow 单次/跟随/对照/无源 〔上限 120 秒〕
+#   ws_control_gate.sh     WS 控制面（2026-12-26 加）：--listen + 真流式端点，prompt 跑起来后 0.5 秒发 session/cancel，必须在 3 秒内看到取消（-76 或 cancelled:true） 〔上限 180 秒〕
+#   stream_incremental_gate.sh  真增量流式（2026-12-26 加）：mock 每 250ms 一帧，首片必须早于收满（判据 first_ms < total_ms - 250 且 < 900） 〔上限 120 秒〕
+#   cli_gate.sh            bs CLI 门面（2026-12-26 加）：project init / config set-get、mock 端点 ask、sessions/show、流式、错误帧 rc=3、四类退出码 〔上限 180 秒〕
+#   acp_gate.sh            ACP 总线与线格式（2026-12-26 加）：进程内 acp_bus（注册两个 agent → ACK 发现 → REQUEST→RESPONSE → EVENT 分发 render）+ 跨进程 acp_peer（CONNECT→ACK、REQUEST→EVENT+RESPONSE、坏行不崩） 〔上限 180 秒〕
+#   bench_live_owed.sh     live 档读数门禁（2026-12-25 由红转绿后进门禁集）：判 last_live.txt 在不在、三档是否多数收敛 〔上限 60 秒〕
 #   no_line_continuation.sh 全树跨行续行（2026-11-03 加，bug.md §291）：它此前**一直红着**——红的却是自己的夹具目录，修完才第一次能绿 〔上限 60 秒〕
 #   diag_utf8.sh            诊断输出编码（2026-11-03 加，bug.md §294）：编译器自己的诊断必须能按 UTF-8 严格解码 〔上限 60 秒〕
 #   diag_bytesync.sh        诊断顺序两侧同步（2026-11-03 立案时**红 3 档、留在集外**，§294；★2026-11-04 收口后接入，§295）：同一份坏输入，`bscc` 与 `bshost` 的 stderr 逐字节相同 〔上限 60 秒〕
@@ -276,7 +287,12 @@ GATES=(
   "diff_fuzz.sh:差分随机测试:60"
   "gguf_fuzz.sh:GGUF 变异模糊:120"
   "normalize_selftest.sh:规范化器自检:60"
-  "sema_cross.sh:语义交叉:3000"
+  # 3000 → 5400（2026-12-25）：语料从 774 份涨到 1200 份（+55%），而 3000 秒的上限是
+  # 按 774 份、512 秒样本 ×3 算的。实测：1200 份扫完时正好撞 3003 秒被外面杀掉，
+  # 而它还在串行重跑一个被 OOM（SIGKILL 137）掐掉的 bscc 子进程 —— 不是实现红，
+  # 是预算按旧语料定的。按同一口径重算：512 × (1200/774) × 3 ≈ 2375 秒，
+  # 再留 OOM 串行重跑的余量，取 5400（仍远低于 5880 的 gatebite）。
+  "sema_cross.sh:语义交叉:5400"
   "bshost_failmodes.sh:失败路径:90"
   "l123_consumers.sh:L1-L3 消费者:60"
   "runtime_sync.sh:运行时声明同步:60"
@@ -288,6 +304,17 @@ GATES=(
   "name_uniq.sh:顶层函数重名:60"
   "bscc_ident.sh:引导器标识符上限:60"
   "agent_llm_wired_stdio.sh:已接端点的 prompt 腿:330"
+  "agent_control_plane.sh:控制面取消与审批:120"
+  "mcp_config.sh:MCP 多服务器配置:120"
+  "mcp_security.sh:MCP 安全基线:300"
+  "cli_gate.sh:bs CLI 门面:180"
+  "bsclient_src_gate.sh:客户端热加载:120"
+  "bsclient_template_gate.sh:客户端模板库:180"
+  "guimcp_simulate_gate.sh:guimcp 消息模拟:120"
+  "ws_control_gate.sh:WS 控制面:180"
+  "stream_incremental_gate.sh:真增量流式:120"
+  "acp_gate.sh:ACP 总线与线格式:180"
+  "bench_live_owed.sh:live 档读数:60"
   "no_line_continuation.sh:全树跨行续行:60"
   "diag_utf8.sh:诊断输出编码:60"
   "diag_bytesync.sh:诊断顺序两侧同步:60"

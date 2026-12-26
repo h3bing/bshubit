@@ -89,7 +89,7 @@ Hub 库文件位于项目根目录，按层组织：
     │   └── codec/              # 编解码子域：codec_registry + document / data / image / audio / video
     ├── L5-pipe/                # 管道层：doc_pipe / render_pipe / net_pipe（三支柱门面）+ compile_pipe / lsp_pipe + renderdocpipe
     ├── L6-app/                 # 应用层（README.md = 层索引：谁是主体、唯一接缝、扩展动作）
-    │   ├── agent/              # 智能体：hub_agent / agent_tool / acp / agent_verbs + 工具层与围栏 + llm/ + 编排
+    │   ├── agent/              # 智能体：agent_tool + 工具层与围栏 + llm/ + 编排（历史设计 hub_agent/acp/agent_verbs 已移 attic/）
     │   ├── compiler/           # 编译器宿主：bs_host（bshost）/ bs_lsp（bslsp）
     │   └── gui/                # 投影壳：app / 窗口 / 无头客户端已落地（gui_app.bs / gui_window.bs / bs_client.bs）；帧循环与事件队列未单独成模块（分别在 `gui_app_run` 与 `gui_app_route`/`gui_interact` 内）
     ├── Makefile
@@ -208,6 +208,8 @@ L3 把结构层数据组织为可通信、可调度的交互语义单元。
 
 L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该领域的 Hub 定义与编解码辅助。
 
+> 2026-12-25 新增 `L4-domain/system/hub_linebuf.bs`：子进程「半行缓冲」的唯一实现（`linebuf_new/append/pop/free`）。子代理（`subagent.bs`）与 MCP 客户端（`mcp/client.bs`）此前各写一份，边界各错各的；现都改为调用它。策略（超时、按 id 匹配、反向审批）仍留在两个调用方 —— 两者的策略本就不同。
+
 | 领域 | 目录 | 类型段位 |
 |------|------|----------|
 | 媒体 | `media/` | 100 ～ 131（**2026-10-12 起真能力已接生产路径**：L5 `render_pipe` 的 media 目标接上 `hub_render`，IR(SVG)→`svg_render_ir`→**P3 ASCII PPM 文本**，见 T-REN-01） |
@@ -274,14 +276,18 @@ L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是�
 
 **目录**：`L6-app/agent/`
 
-- `hub_agent.bs`：HubAgent 定义与注册表；生命周期回调（on_start / on_message / on_stop）为视图内类型化 `fn` 字段（§6.6.1 回调只住视图）。
 - `agent_tool.bs`：AgentTool，工具的 Hub 化封装（类型段位 1200 ～ 1220：HUB_AGENT / HUB_TOOL / HUB_ACP）；`call_fn` 同为类型化 fn 字段。
-- `acp.bs`：ACP 协议（Agent 与 GUI 之间）。ACP_CONNECT=1 ～ ACP_DISCONNECT=7，payload 统一为 HubACPData；渲染解耦经 AcpRenderHandler，GUI 渲染不下沉到 Agent 内部。
-- `agent_verbs.bs`：智能体四动词（IR 优先），见「三支柱与 IR」一章。
+- `hub_agent.bs` + `acp.bs`：**ACP（Agent 通信协议）的两半**（2026-12-25 接线并修好编译）。`hub_agent.bs` 是 Agent 注册表与生命周期（`on_start`/`on_message`/`on_stop` 为类型化 `fn` 字段）；`acp.bs` 是**进程内**的 7 型消息分派（CONNECT/ACK/REQUEST/RESPONSE/EVENT/CANCEL/DISCONNECT）与 GUI 渲染回调挂载点。门禁 `acp_bus`（注册两个 agent → ACK 发现 → REQUEST 回 RESPONSE → EVENT 分发 render）。
+- `acp_wire.bs` + `acp_peer.bs`：ACP 的**线格式**（一行一帧 `{"t","c","a","b"}`）与跨进程对端（`subproc` + `hub_linebuf`）。于是 ACP 能过 stdio/pipe/TCP/WS。门禁 `acp_peer`（与 mock 对端跑完 CONNECT→ACK、REQUEST→EVENT+RESPONSE）。
+- `agent_verbs.bs` 已移入 `attic/agent/`（2026-12-25）：它的四个动词（read/edit/render/send）已被 doc_pipe / render_pipe / net_pipe 的工具形态取代；`agent_show` 并入 `ui_page.bs`。
 - `tool_ctx.bs` / `tool_path.bs` / `tool_guard.bs` / `tool_args.bs`：工具层的上下文与预算、工作区围栏、**唯一调用路径**（红线 / 审批 / 预算 / 截断都在这一条路上）、入参载体。
-- `tools/registry.bs` + `tools/tool_{read,write,edit,bash,compile}.bs`：五件工具的挂载点。`compile` 是内循环的裁判——子进程跑 `bin/bscc`，`--json-errors` 的诊断原文回灌给模型。
+- `tools/registry.bs` + `tools/tool_*.bs`：19 件内置工具的挂载点（read/write/edit/bash/compile/run/api_lookup/api_detail/plan/mail_send/mail_read/notify/doc/anim/image/task/mcp/context/remember）。`compile` 是内循环的裁判——子进程跑 `bin/bscc`，`--json-errors` 的诊断原文回灌给模型。
 - `msg_log.bs`：消息链；assistant 的 `tool_calls` 以 RAW 逐字节回填，多轮回填不丢函数调用序列。
-- `orchestrator.bs`：外循环（请求 → `tool_guard` 执行 → 回填 → 再请求）与**收尾门**——改动类目标「写过却没编译通过」不放行，两次提醒即判负；只读类目标不受此门约束。
+- `orchestrator.bs`：外循环（请求 → `tool_guard` 执行 → 回填 → 再请求）与**收尾门**——改动类目标「写过却没编译通过」不放行，两次提醒即判负；只读类目标不受此门约束；`orch_plan_dispatch` 可自动执行 delegate/wait/approve 节点（默认关闭）。
+- `mcp/client.bs` / `mcp/broker.bs`：MCP stdio 客户端与 per-host 服务器链；多服务器、逐工具 `mcp.<server>.<tool>` 注册、超时/健康/重启、有状态服务器按 session 隔离。
+- `catalog.bs` / `router.bs` / `skill.bs`：动态工具目录、任务类型 → skill、`.agent/skills/*.md` 热加载。
+- `subagent.bs` / `tools/tool_task.bs`：子代理 profile、能力白名单、异步 task（run/wait/collect/cancel）、工作区副本/合并。
+- `verifier.bs`：任务合同验证器（artifact/code/command/媒体最小检查）。
 - `README.md`：编程智能体子系统的**形状权威**——1221～1231 视图布局、工具/transport 两张注册表契约、错误码家族、`tool_guard` 红线（含禁止改 `tests/expected/**` 与 `bootcompiler/**`）、`.agent/**` 磁盘 schema、Arena/Tier-2 内存纪律、四层 API 注入与自举台阶；§十三另定 **A2UI 界面投影**（1237～1240、`agent_show` / `agent_progress` 两动词、`ui_validate_tree` 六判、事件回流），与 `L6-app/gui/README.md` 合成同一帧契约。
 - `llm/llm_transport.bs`：`LlmTransportOps` 传输注册表（HUB_LLM_TRANSPORT=1231），`open` 收 `LlmEndpoint` 视图；`http`/`https`/`relay` 各占一行，**主线与 TLS 风险解耦的接缝**。回调一律返回 `Ptr` 或标量，不返回视图（§3.4）。
 
@@ -344,9 +350,9 @@ L4 编解码器、L5 三条管道与 L6 智能体共同构成体系的**三支�
 - MAP 序列化按键字典序；IR 子链保序；编辑日志 append-only 可回放（`ir_edit_count / ir_edit_at`）。
 - 相同输入树 + 相同注册表状态 ⇒ 相同输出字节（门控用例即以此断言）。
 
-### IR 优先的智能体四动词
+### IR 优先的智能体四动词（历史设计，2026-12-25 起见 `attic/agent/agent_verbs.bs`）
 
-`L6-app/agent/agent_verbs.bs` 把 Agent 的全部对外行为收敛为四个动词，每个动词恰接一根支柱：
+产线不再用这一层：`read` 走 `doc` 工具 → `doc_pipe`，`render` 走 `doc`/`image` 工具 → `render_pipe`，`send` 走 `mail_*`/`notify` 工具 → `net_pipe`，`show` 由 `ui_page.bs:agent_show` 承担。下表保留原设计供对照：
 
 | 动词 | 走向 | 实现 |
 |------|------|------|
@@ -458,7 +464,7 @@ let len: I32 = lo + hi * 256
 - 编解码器的逐格式映射细节：见 `L4-domain/codec/` 各子目录；
 - 编译器三段表示与 Pass 挂载细节：见 `L6-app/compiler/`（宿主已落地，Pass 挂载为规划中）；
 - 三个子系统谁是主体、唯一接缝与扩展动作：见 `L6-app/README.md`；
-- ACP 消息逐条语义：见 `L6-app/agent/acp.bs`。
+- ACP 消息逐条语义：见 `attic/agent/acp.bs`（历史设计；产线协议为 `rpc_frame.bs` 的 JSON-RPC）。
 --- 二进制类型段位（1400 段）——已在 core.bs 的 1400 号段注册
 
 | 常量 | 编号 | 对象 | 结构关联 |

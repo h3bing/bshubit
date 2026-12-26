@@ -84,7 +84,7 @@ files=0
 # ★脚手架/草稿目录同样排除（2026-11-22）：`tmp/`（1115 份，含一份完整的旧检出
 #   `tmp/head_wt/`）、`.temp/`、`out/` —— 旧检出的副本里是**旧版源码**，
 #   扫它等于给「历史版本」判违规。
-mapfile -t NLC_FILES < <(find . -name '*.bs' -not -path './.git/*' -not -path './tests/data/*' \
+mapfile -t NLC_FILES < <(find . -name '*.bs' -not -path './attic/*' -not -path './.git/*' -not -path './tests/data/*' \
     -not -path './tmp/*' -not -path './.temp/*' -not -path './out/*' | sort)
 files=${#NLC_FILES[@]}
 NLC_OUT="$(mktemp)"

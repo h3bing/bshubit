@@ -1,0 +1,161 @@
+# ================================================================
+# @title: subagent_relay 门禁 — 子代理反向审批中继与 MCP 能力传递（D-38）
+# @layer: tests
+# @category: test
+# @description: 子代理发 session/request_permission 时父侧按 profile 的 approval_policy 问一次并回 session/permission；policy=0 直接拒且不问；broker_launch_flags 只把白名单内的服务器转成 --mcp name=command（空白名单 = 一个都不给）
+# @related: L6-app/agent/subagent.bs, L6-app/agent/tools/tool_task.bs, L6-app/agent/mcp/broker.bs, tests/tools/mock_acp_server.py
+# @ai_keywords: subagent, approval, relay, mcp, capability, agent
+# @usage: bash tests/run.sh subagent_relay
+# @complexity: small
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/subagent.bs"
+import "L6-app/agent/tools/tool_task.bs"
+import "L6-app/agent/mcp/broker.bs"
+import "L6-app/agent/agent_host.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+
+const SR_UNITS: I32 = 10
+
+let fails: I32 = 0
+let units: I32 = 0
+let G_ASK_N: I32 = 0
+let G_ALLOW: I32 = 1
+let G_SC: Ptr = 0 as Ptr
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want:
+        ok = 1
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn sr_has(hay: Ptr, needle: Ptr) -> Bool:
+    when hay == 0 as Ptr || needle == 0 as Ptr:
+        return false
+    return hub_text_find(hay, needle) >= 0
+
+# 父侧审批回调：记录被问了几次，按 G_ALLOW 放行/拒
+fn sr_approve(uctx: Ptr, ctx: Ptr, what: Ptr) -> I32:
+    G_ASK_N = G_ASK_N + 1
+    when G_ALLOW == 1:
+        return 0
+    return -12
+
+fn sr_ctx(allow: I32) -> Ptr:
+    let ctx: Ptr = tool_ctx_create("/tmp" as Ptr, "s1" as Ptr, "t" as Ptr, 0 as Ptr)
+    tool_ctx_set_subcfg(ctx, G_SC)
+    G_ALLOW = allow
+    tool_ctx_set_approver(ctx, sr_approve, 0 as Ptr)
+    return ctx
+
+fn av_has_pair(av: Ptr, flag: Ptr) -> Bool:
+    when av == 0 as Ptr:
+        return false
+    let i: I32 = 0
+    loop:
+        let p: Ptr = *(hub_ptr_add(av, i * 8) as *Ptr)
+        when p == 0 as Ptr:
+            return false
+        when hub_str_eq(p, flag) == true:
+            return true
+        i = i + 1
+    return false
+
+fn sr_args(task: Ptr, prof: Ptr) -> Ptr:
+    let a: Ptr = tool_args_new()
+    tool_args_add(a, "task" as Ptr, task)
+    tool_args_add(a, "goal" as Ptr, "read" as Ptr)
+    tool_args_add(a, "profile" as Ptr, prof)
+    return a
+
+fn main() -> I32:
+    when hub_strcmp(hub_platform(), "windows" as Ptr) == 0:
+        hub_println("SKIP: subagent_relay 的 Windows 分支未实现/未验证" as Ptr)
+        return 0
+    let argv: Ptr = ptr_calloc(3, 8 as U64)
+    *(argv as *Ptr) = "python3" as Ptr
+    *(hub_ptr_add(argv, 8) as *Ptr) = "tests/tools/mock_acp_server.py" as Ptr
+    *(hub_ptr_add(argv, 16) as *Ptr) = 0 as Ptr
+    G_SC = subcfg_new("python3" as Ptr, argv)
+    # ① 继承档：子代理要审批 → 父侧问一次 → allow
+    G_ASK_N = 0
+    let c1: Ptr = sr_ctx(1)
+    let a1: Ptr = sr_args("approve" as Ptr, "code-worker" as Ptr)
+    let r1: Ptr = tool_task_call(c1, a1)
+    u("sr.allow.text", yes(sr_has((*(r1 as *ToolResult)).data, "decision=allow" as Ptr)), 1)
+    u("sr.allow.asks", G_ASK_N, 1)
+    tool_result_free(r1)
+    tool_args_free(a1)
+    # ② 继承档但父侧拒 → deny，仍然只问一次
+    G_ASK_N = 0
+    let c2: Ptr = sr_ctx(0)
+    let a2: Ptr = sr_args("approve" as Ptr, "code-worker" as Ptr)
+    let r2: Ptr = tool_task_call(c2, a2)
+    u("sr.deny.text", yes(sr_has((*(r2 as *ToolResult)).data, "decision=deny" as Ptr)), 1)
+    u("sr.deny.asks", G_ASK_N, 1)
+    tool_result_free(r2)
+    tool_args_free(a2)
+    # ③ policy=0（read-only）→ 不问、直接拒
+    G_ASK_N = 0
+    let c3: Ptr = sr_ctx(1)
+    let a3: Ptr = sr_args("approve" as Ptr, "read-only" as Ptr)
+    let r3: Ptr = tool_task_call(c3, a3)
+    u("sr.policy0.text", yes(sr_has((*(r3 as *ToolResult)).data, "decision=deny" as Ptr)), 1)
+    u("sr.policy0.asks", G_ASK_N, 0)
+    tool_result_free(r3)
+    tool_args_free(a3)
+    # ④ MCP 能力传递：白名单内给、白名单外不给、空白名单一个都不给
+    let b: Ptr = broker_new()
+    let fake: Ptr = tool_heap_zero(16)
+    broker_add_ex(b, "imagemcp" as Ptr, fake, "python3 tests/tools/mock_mcp_server.py" as Ptr, 30000, 0 as U8)
+    broker_add_ex(b, "other" as Ptr, fake, "python3 other.py" as Ptr, 30000, 0 as U8)
+    let f1: Ptr = broker_launch_flags(b, "imagemcp" as Ptr)
+    u("sr.mcp.one", yes(f1 != 0 as Ptr && hub_str_eq(*(f1 as *Ptr), "--mcp" as Ptr) && hub_str_eq(*(hub_ptr_add(f1, 8) as *Ptr), "imagemcp=python3 tests/tools/mock_mcp_server.py" as Ptr) && *(hub_ptr_add(f1, 16) as *Ptr) == 0 as Ptr), 1)
+    let f2: Ptr = broker_launch_flags(b, "imagemcp,other" as Ptr)
+    u("sr.mcp.two", yes(f2 != 0 as Ptr && *(hub_ptr_add(f2, 0) as *Ptr) != 0 as Ptr && *(hub_ptr_add(f2, 8) as *Ptr) != 0 as Ptr && *(hub_ptr_add(f2, 16) as *Ptr) != 0 as Ptr && *(hub_ptr_add(f2, 24) as *Ptr) != 0 as Ptr && *(hub_ptr_add(f2, 32) as *Ptr) == 0 as Ptr), 1)
+    let f3: Ptr = broker_launch_flags(b, 0 as Ptr)
+    u("sr.mcp.none", yes(f3 == 0 as Ptr), 1)
+    # D-38 的 CKB 格：父索引存在时，宿主给子代理传 --ckb-index（复用，不重扫）
+    let idx_path: Ptr = "/tmp/bsh_subagent_relay/ckb_index.json" as Ptr
+    hub_mkdir("/tmp/bsh_subagent_relay" as Ptr, 493)
+    hub_writefile(idx_path, "{}" as Ptr)
+    hub_mkdir("/tmp/bsh_subagent_relay/acct" as Ptr, 493)
+    hub_writefile("/tmp/bsh_subagent_relay/acct/ckb_index.json" as Ptr, "{}" as Ptr)
+    let hv: Ptr = host_new("/tmp/bsh_subagent_relay" as Ptr, "acct" as Ptr, "/tmp/bsh_subagent_relay" as Ptr)
+    let ep: Ptr = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+    host_set_llm(hv, "m" as Ptr, "http" as Ptr, ep)
+    let sc2: Ptr = host_build_subcfg(*(hv as *AgentHost), 0 as Ptr)
+    let av2: Ptr = subcfg_argv(sc2)
+    u("sr.ckb.index", yes(av_has_pair(av2, "--ckb-index" as Ptr)), 1)
+    host_free(hv)
+    subcfg_free(sc2)
+    llm_endpoint_free(ep)
+    broker_launch_free(f1)
+    broker_launch_free(f2)
+    # broker_free 会对 entry.client 调 mcp_close；这里的 fake 只是非空占位，
+    # 不是真 McpClient（真起服务器要 shell 与端口）。故不释放 b，试件进程随即退出。
+    subcfg_free(G_SC)
+    tool_ctx_free(c1)
+    tool_ctx_free(c2)
+    tool_ctx_free(c3)
+    ptr_free(argv)
+    when units != SR_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, SR_UNITS) as Ptr)
+    hub_println(hub_format("== subagent_relay 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0

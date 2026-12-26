@@ -40,6 +40,8 @@ import "L4-domain/codec/document/json.bs"
 import "L6-app/agent/tool_ctx.bs"
 import "L6-app/agent/msg_log.bs"
 import "L6-app/agent/task_tree.bs"
+import "L6-app/agent/catalog.bs"
+import "L6-app/agent/skill.bs"
 import "L6-app/agent/ckb/index.bs"
 import "L6-app/agent/memory/store.bs"
 
@@ -64,6 +66,11 @@ const PB_FOCUS_MAX = 3     # 一轮最多预取几个文件（超出的份额见
 # 标题走 arena，不占这两份，但占 total_cap（总闸在后面）。
 const PB_TREE_CAP = 1024
 const PB_TREE_RENDER = 640
+# 任务树的证据口径（模型侧契约）。逐字节比对是设计（判断 8），所以必须让模型知道：
+# 真模型实测会自然地写成 `cmd; echo exit=$?`，于是 verify 节点永远不落地、收尾门
+# 反复提醒。把这条写进系统提示，比把证据判据放宽成「前缀匹配」更诚实。
+fn pb_evidence_rule() -> Ptr:
+    return "申报了计划时：write/edit 的 path 与 bash 的 command 会被**逐字节**比对；用 bash 跑校验时命令必须与 plan 里声明的那条完全相同（不要追加 `; echo $?`、管道、重定向或额外参数），否则该节点不算落地。\n" as Ptr
 const PB_TREE_READY = 320
 
 # 反推点名文件的窗口：只看链尾这么多行。预取要的是「正在改的东西」，
@@ -80,7 +87,9 @@ const PB_NUL: U8 = 0
 # 红线不进这里 —— 能被违反的规则一律固化在 tool_guard 里（README §八），
 # 这一段只负责让模型**不去撞**那些墙，撞了也不会有第二次机会。
 const PB_SKEL_1 = "你是 bshubit 仓库里的编程智能体。这里的语言是 BS（本仓库自举编译器的输入），一切改动以编译器判定为准。\n"
-const PB_SKEL_2 = "可用工具：read / write / edit / bash / compile / run / doc / api_lookup / api_detail / plan / context / mcp / task / anim / image / remember / mail_send / mail_read / notify。越界、危险或被策略挡下的动作会被直接拒，被拒不等于可以换条路绕过去；命令与路径都应围绕当前工作区展开，import/路径问题先核对真实文件与模块前缀再改。mail_send/mail_read/notify/image 涉及出网与凭据，需审批且仅按参数执行，不要猜测、记录或泄露凭据；image 要先有 BSAGENT_IMAGE_HOST 等环境变量，没有就如实说缺配置，不要改用别的工具假装生成过图片。\n"
+const PB_SKEL_2 = "可用工具见下方目录；越界、危险或被策略挡下的动作会被直接拒，被拒不等于可以换条路绕过去；命令与路径都应围绕当前工作区展开，import/路径问题先核对真实文件与模块前缀再改。mail_send/mail_read/notify/image 涉及出网与凭据，需审批且仅按参数执行，不要猜测、记录或泄露凭据；image 要先有 BSAGENT_IMAGE_HOST 等环境变量，没有就如实说缺配置，不要改用别的工具假装生成过图片。\n"
+# 动态目录的预算：只写组标题 + 工具名，完整 schema 由 llm_provider 的 tools 数组发送。
+const PB_CATALOG_MIN = 1536
 const PB_SKEL_3 = "不确定的 API、类型或用法一律先查再写：api_lookup(关键词) 出候选，api_detail(精确名) 出声明与用法；找文件/符号优先用定向检索与读取，避免盲猜签名或路径。写码一律先选层：优先复用 Hub 既有类型与模块 API；裸指针与 hub_* 运行时函数只在 L1 或 FFI 边界使用，L2 及以上禁止直接调 hub_ptr_*/hub_mem*/hub_alloc。\n"
 const PB_SKEL_4 = "下面的能力地图按目录给出规模，只回答「该去哪个前缀族找」；它不是完整清单，更不是签名，且可能少列。\n"
 const PB_SKEL_5 = "改动类任务：改过的文件要逐个 compile 通过、必要时做针对性验证后再结束；只读/分析类任务：交付清晰结论与依据，不必为了形式而修改文件。修 bug 时按四段推进：① 复现（跑失败的门禁或编译，记下最小失败点）② 定位（从失败点找到最小函数，只读这条链上的文件）③ 修补（一次最小 edit，不改测试/金标/bootcompiler）④ 复验（复跑同一道门）。定位完成后立即修补，不要继续通读无关源码。\n"
@@ -107,6 +116,7 @@ fn pb_skel_floor() -> I32:
     n = n + hub_strlen(PB_SKEL_7 as Ptr)
     n = n + hub_strlen(PB_SKEL_8 as Ptr)
     n = n + hub_strlen(PB_SKEL_9 as Ptr)
+    # 动态目录不并入骨架下限：它是“有预算就注入”的地图，预算紧时由 sink 丢弃并说话。
     return n
 
 # ----------------------------------------------------------------
@@ -587,6 +597,10 @@ fn pb_focus(pb: Ptr, log: Ptr, slots: Ptr, drop: Ptr) -> I32:
 fn pb_skel(s: Ptr):
     pb_sink_text(s, PB_SKEL_1 as Ptr)
     pb_sink_text(s, PB_SKEL_2 as Ptr)
+    # 动态目录：注册表里有什么就列什么；MCP 工具按 mcp.<server>.<tool> 出现。
+    let cat: Ptr = tool_registry_catalog_grouped(PB_CATALOG_MIN)
+    when cat != 0 as Ptr:
+        pb_sink_text(s, cat)
     pb_sink_text(s, PB_SKEL_3 as Ptr)
     pb_sink_text(s, PB_SKEL_4 as Ptr)
     pb_sink_text(s, PB_SKEL_5 as Ptr)
@@ -829,15 +843,27 @@ fn pb_render(pb: Ptr, log: Ptr, ctx: Ptr) -> Ptr:
     when s == 0:
         return 0 as Ptr
     pb_skel(s)
+    # 任务 skill：router 选出的任务模式提示，紧跟骨架，先于地图/预取。
+    when ctx != 0:
+        let sk: Ptr = tool_ctx_skill(ctx)
+        when sk != 0 as Ptr:
+            let sp: Ptr = skill_prompt(sk)
+            when sp != 0 as Ptr:
+                pb_sink_text(s, sp)
     let who: Ptr = hub_format("\n本会话：账户=%s 工作区=%s\n" as Ptr, v.account, v.root)
     pb_sink_text(s, who as Ptr)
     when ctx != 0:
         let g: I32 = tool_ctx_goal(ctx)
         when g == TREE_GOAL_READ:
             pb_sink_text(s, "本轮目标：只读/分析。优先阅读、检索与推理，给出可执行结论与证据；遇到不确定的 API/签名或参考实现位置时，优先用 api_lookup/api_detail 与定向 read 定位，但结构化探索失败时不得机械重复同一条检索，优先换用相邻词/目录试探；除非用户明确要求，不修改代码。\n" as Ptr)
+            pb_sink_text(s, pb_evidence_rule())
         else:
-            when g == TREE_GOAL_CHANGE:
-                pb_sink_text(s, "本轮目标：改动/实现。需要时可使用 plan 组织步骤；完成修改后对受影响文件做 compile/验证，确保结论有证据支撑。\n" as Ptr)
+            when g == TREE_GOAL_GENERATE:
+                pb_sink_text(s, "本轮目标：生成工件（图片/视频/文档/音频/3D）。用对应的生成工具产出文件，并用 verify.artifact/verify.command 或工具回执确认工件存在、可解码；不必为了形式去 write/edit 一个文本文件或跑 compile。\n" as Ptr)
+            else:
+                when g == TREE_GOAL_CHANGE:
+                    pb_sink_text(s, "本轮目标：改动/实现。需要时可使用 plan 组织步骤；完成修改后对受影响文件做 compile/验证，确保结论有证据支撑。\n" as Ptr)
+                    pb_sink_text(s, pb_evidence_rule())
     let slots: Ptr = ptr_calloc(PB_FOCUS_RAW as U64, 8 as U64)
     let dropped: I32 = 0
     let kept: I32 = 0

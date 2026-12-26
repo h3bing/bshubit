@@ -290,6 +290,23 @@ fn tool_guard_trim(ctx: Ptr, res: Ptr) -> Ptr:
     when v.data == 0 || v.bytes <= cx.out_cap:
         return res
     let keep: I32 = cx.out_cap
+    # 截断必须落在 UTF-8 字符边界上：直接按字节切会把一个多字节字符切成两半，
+    # 结果是**非法 UTF-8** —— 下游（会话落盘、JSON 编码、终端）各自表现为乱码或
+    # 解码失败。实测：`bs ask` 跑一轮后 `<store>/<account>/<sid>.json` 出现
+    # `0xe5` 后面直接接 `.`，json_decode 直接失败。
+    # 规则：从 keep 往前退，直到 data[keep] 不是续字节（10xxxxxx）为止；最多退 3。
+    let kb: I32 = keep
+    loop:
+        when kb <= 0:
+            break
+        when kb >= v.bytes:
+            break
+        let b: I32 = ptr_read_u8(ptr_add(v.data, kb)) as I32
+        when (b & 0xC0) != 0x80:
+            break
+        kb = kb - 1
+    when kb > 0:
+        keep = kb
     let buf: Ptr = tool_heap_zero(keep + 1)
     when buf == 0:
         return res
@@ -320,6 +337,15 @@ fn tool_guard_invoke(ctx: Ptr, name: Ptr, args: Ptr) -> Ptr:
     when v.enabled != TOOL_ON:
         return tool_result_fail(GUARD_ERR_DISABLED, hub_format("工具 %s 已停用" as Ptr, name) as Ptr)
     let cx: ToolCtx = *(ctx as *ToolCtx)
+    # skill 的 allowed_tools 白名单（P3-06 / D-41）：只影响提示词不算边界。
+    # 判据是「本轮选中的 skill 明写了白名单」—— 内置 skill 与没写白名单的
+    # .agent/skills/*.md 的 tools 是 0，行为与加这条之前逐字节一致。
+    # 放在 enabled 之后、预算之前：白名单外的工具不该白花一次预算额度。
+    when cx.skill_tools != 0 as Ptr:
+        when tool_list_has(cx.skill_tools, name) == 0:
+            tool_guard_note_gate(ctx)
+            return tool_result_fail(GUARD_ERR_NOT_ALLOWED,
+                hub_format("当前 skill 的 allowed_tools 不允许工具 %s" as Ptr, name) as Ptr)
     when cx.budget != 0:
         let wrc: I32 = budget_charge(cx.budget, BUDGET_WALL, 0)
         when wrc != TOOL_ERR_OK:
@@ -351,28 +377,33 @@ fn tool_guard_invoke(ctx: Ptr, name: Ptr, args: Ptr) -> Ptr:
         # 软链这一关：上面那条是**字符串**判定，看不见「区内一个软链指向区外」。
         # 在此之前实测坐实过一次完整逃逸（区内 `link -> /tmp/bsh_out`，写
         # `link/pwned.txt` 返回 ok=1、文件真落在区外），所以补这一次文件系统判定。
-        when v.risk != RISK_READ:
-            let rrc: I32 = tool_path_real_ok(cx.workspace, abs)
-            when rrc != 0:
-                tool_heap_free(abs)
-                tool_guard_note_gate(ctx)
-                # 码用 PATH_* 而不是新造一个 TOOL_ERR_*：本仓库里路径类失败一律透出
-                # tool_path 自己的那组码（见上面 prc 那一支），模型与门禁都按
-                # 「PATH_* 就是路径问题」在读，另起一个 TOOL_ERR_ 会把同一个意思劈成两族。
-                when rrc == PATH_ERR_NOPARENT:
-                    # 单独说这一句：真实原因是「父目录不存在」，不是「软链越界」。
-                    # 笼统报成后者会把人引去查软链，而真正要做的是先建目录
-                    # （write 工具不建父目录，这一点在 tool_write 里有注释可查）。
+        #
+        # ★2026-12-25：这一关原先只对**非 READ** 做，于是 `read` 能顺着区内软链
+        #   读走区外文件（实测：`link -> /tmp/.../secret.txt`，`read link` 回
+        #   ok=1 + 原文）。`read` 的契约是「读工作区里的文件」，不是「读任意路径」，
+        #   所以读也必须过这一关。风险级不同不影响这条边界。
+        let rrc: I32 = tool_path_real_ok(cx.workspace, abs)
+        when rrc != 0:
+            tool_heap_free(abs)
+            tool_guard_note_gate(ctx)
+            # 码用 PATH_* 而不是新造一个 TOOL_ERR_*：本仓库里路径类失败一律透出
+            # tool_path 自己的那组码（见上面 prc 那一支），模型与门禁都按
+            # 「PATH_* 就是路径问题」在读，另起一个 TOOL_ERR_ 会把同一个意思劈成两族。
+            when rrc == PATH_ERR_NOPARENT:
+                # 单独说这一句：真实原因是「父目录不存在」，不是「软链越界」。
+                # 笼统报成后者会把人引去查软链，而真正要做的是先建目录
+                # （write 工具不建父目录，这一点在 tool_write 里有注释可查）。
+                when v.risk != RISK_READ:
                     return tool_result_fail(rrc,
                         "父目录不存在，写入无法进行（write 不建父目录，请先创建目录）" as Ptr)
-                when rrc == PATH_ERR_NOROOT:
-                    # 工作区根自己就不在文件系统上：此时**任何**路径都谈不上「越界」，
-                    # 把名字印出来是为了让宿主一侧一眼看到 --ws 指错了地方。
-                    return tool_result_fail(rrc,
-                        hub_format("工作区目录不存在，无法判定边界：%s（请先创建，或改用已存在的 --ws）" as Ptr,
-                            cx.workspace) as Ptr)
+            when rrc == PATH_ERR_NOROOT:
+                # 工作区根自己就不在文件系统上：此时**任何**路径都谈不上「越界」，
+                # 把名字印出来是为了让宿主一侧一眼看到 --ws 指错了地方。
                 return tool_result_fail(rrc,
-                    "该路径经符号链接后落在工作区之外，禁止访问区外文件" as Ptr)
+                    hub_format("工作区目录不存在，无法判定边界：%s（请先创建，或改用已存在的 --ws）" as Ptr,
+                        cx.workspace) as Ptr)
+            return tool_result_fail(rrc,
+                "该路径经符号链接后落在工作区之外，禁止访问区外文件" as Ptr)
     # `bash` 没有 `path` 参数，所以上面那一整段对它不生效 —— 红线与审批都被绕过。
     # 这里补上 `bash` 那一格：从命令文本里抽出重定向的**写目标**（> / >> 右侧那一串），
     # 按绝对路径解析后过**同一条**红线。

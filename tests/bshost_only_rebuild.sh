@@ -39,13 +39,33 @@ rebuild() {  # 交付物名 源文件
     fi
 }
 
+# MCP 长驻件用 --no-arena 构建（与 Makefile 的 BS_MCP_RULE 同一条）；比对必须同参。
+rebuild_noarena() {
+    local name="$1" src="$2"
+    if ! bin/bshost --root "$R" "$src" -o "$W/$name" --no-arena >/dev/null 2>&1; then
+        echo "FAIL $name: bshost 重建失败"; bad=$((bad+1)); echo "bor.$name fail"; return
+    fi
+    if [ ! -f "bin/$name" ]; then
+        echo "FAIL $name: bin/$name 不存在（先 make）"; bad=$((bad+1)); echo "bor.$name fail"; return
+    fi
+    if cmp -s "$W/$name" "bin/$name"; then
+        echo "OK   $name ← $src （--no-arena，与 bin/ 交付件逐字节一致）"; ok=$((ok+1)); echo "bor.$name ok"
+    else
+        echo "FAIL $name: 与 bin/ 交付件不一致"; bad=$((bad+1)); echo "bor.$name fail"
+    fi
+}
+
 echo "[1] bshost 自身可复现构建"
 rebuild bshost L6-app/compiler/bs_host.bs
 echo "[2] bslsp 可复现构建"
 rebuild bslsp L6-app/compiler/bs_lsp.bs
 echo "[2b] bsagent / bsclientgui 可复现构建（§117 补齐，兑现头部的「全部交付物」）"
 rebuild bsagent     L6-app/agent/bs_agent.bs
+rebuild bs          L6-app/agent/bs_cli.bs
 rebuild bsclientgui L6-app/gui/bs_client.bs
+rebuild bsclient    L6-app/gui/bsclient.bs
+echo "[2c] MCP 交付件（--no-arena）"
+rebuild_noarena guimcp L6-app/agent/mcp/guimcp.bs
 
 echo "[3] 二级自举: bshost 重建 bshost, 再重建一次 → 定点稳定"
 "$W/bshost" --root "$R" L6-app/compiler/bs_host.bs -o "$W/bshost.b" >/dev/null 2>&1

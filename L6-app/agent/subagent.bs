@@ -20,18 +20,137 @@ import "L1-base/hub_ptr.bs"
 import "L2-structure/hub_slice.bs"
 import "L4-domain/codec/document/json.bs"
 import "L4-domain/system/hub_process.bs"
+import "L4-domain/system/hub_linebuf.bs"
+import "L4-domain/system/hub_thread.bs"
 import "L6-app/agent/tool_ctx.bs"
 
-view SubAgent:                                      # 载体视图，无头部，SIZE 32
-    sub:     Ptr @ 0
-    next_id: I32 @ 8
-    buf:     Ptr @ 16
-    buf_len: I32 @ 24
-    err:     I32 @ 28
+view SubAgent:                                      # 载体视图，无头部，SIZE 96
+    sub:        Ptr @ 0
+    next_id:    I32 @ 8
+    lb:         Ptr @ 16     # 半行缓冲（hub_linebuf 的唯一实现）
+    err:        I32 @ 28
+    deadline_ms: I64 @ 32          # 0 = 不限；>0 = 绝对墙钟截止
+    # 反向审批中继（D-38）：子代理要审批时，父侧替它问一次。
+    # policy 0 = 一律拒（不问）；1 = 继承（父已 --allow-tool 放行，这里只是兜底）；
+    # 2 = 每次都问。cb/uctx/ctx 三者都是**借用**，必须活过本次 subagent_prompt。
+    approve_fn:  fn(Ptr, Ptr, Ptr) -> I32 @ 40
+    approve_uctx: Ptr @ 48
+    approve_ctx:  Ptr @ 56
+    approve_policy: U8 @ 64
+    reserved_a: U8 @ 65
+    reserved_b: U8 @ 66
+    reserved_c: U8 @ 67
+    approve_asks:  I32 @ 68
+    approve_denies: I32 @ 72
+    # 流式增量钩子（D-51）：子代理把服务端的 ui/event(text.delta) 转给调用方。
+    # 借用语义同 approve_*：cb/uctx 必须活过本次 subagent_prompt。
+    delta_fn:    fn(Ptr, Ptr) -> Void @ 80
+    delta_uctx:  Ptr @ 88
+    stream:      U8 @ 96       # 1 = 请求里带 stream:true（要服务端推 ui/event 增量）
+    killed:      U8 @ 97       # 1 = 异步 task 已被取消；读环在帧边界上自查并退出
+    reserved_e:  U8 @ 98
+    reserved_f:  U8 @ 99
 
-const SUBAGENT_SIZE = 32
+const SUBAGENT_SIZE = 104
 const SA_BUF_CAP = 1048576
 const SA_READ_TRIES = 90000        # × 20ms ≈ 30 分钟（长程子任务）
+const SUBAGENT_ERR_TIMEOUT = -1
+const SUBAGENT_ERR_READ = -2
+
+# 子代理档案（P3-01）：能力白名单、工作区策略、记忆/审批策略、深度上限。
+# 父代理只传 profile 名；子进程按名装载，工具注册表按白名单裁剪。
+view SubagentProfile:
+    name:            Ptr @ 0
+    allowed_tools:   Ptr @ 8       # 逗号分隔；"*" = 全部
+    allowed_mcp:     Ptr @ 16      # 逗号分隔 server/tool；"*" = 全部
+    workspace_policy: U8 @ 24      # 0 read-only / 1 shared
+    memory_policy:   U8 @ 25       # 0 none / 1 read / 2 append
+    approval_policy: U8 @ 26       # 0 deny / 1 inherit / 2 ask
+    max_depth:       I32 @ 28
+    objective:       Ptr @ 32
+const SUBAGENT_PROFILE_SIZE = 40
+
+fn subagent_profile_new(name: Ptr, tools: Ptr, mcp: Ptr, ws: U8, mem: U8, app: U8, depth: I32, objective: Ptr) -> Ptr:
+    let p: Ptr = tool_heap_zero(SUBAGENT_PROFILE_SIZE)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let v: SubagentProfile
+    v.name = tool_heap_dup_text(name)
+    v.allowed_tools = tool_heap_dup_text(tools)
+    v.allowed_mcp = tool_heap_dup_text(mcp)
+    v.workspace_policy = ws
+    v.memory_policy = mem
+    v.approval_policy = app
+    v.max_depth = depth
+    v.objective = tool_heap_dup_text(objective)
+    *(p as *SubagentProfile) = v
+    when v.name == 0 as Ptr || v.allowed_tools == 0 as Ptr:
+        subagent_profile_free(p)
+        return 0 as Ptr
+    return p
+
+fn subagent_profile_free(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    let v: SubagentProfile = *(p as *SubagentProfile)
+    tool_heap_free(v.name)
+    tool_heap_free(v.allowed_tools)
+    tool_heap_free(v.allowed_mcp)
+    tool_heap_free(v.objective)
+    tool_heap_free(p)
+    return
+
+# 逗号分隔列表里是否命中 name；"*" 命中一切。
+fn subagent_list_has(list: Ptr, name: Ptr) -> I32:
+    return tool_list_has(list, name)
+
+fn subagent_profile_allows_tool(p: Ptr, name: Ptr) -> I32:
+    when p == 0 as Ptr:
+        return 0
+    return subagent_list_has((*(p as *SubagentProfile)).allowed_tools, name)
+
+fn subagent_profile_allows_mcp(p: Ptr, server_tool: Ptr) -> I32:
+    when p == 0 as Ptr:
+        return 0
+    return subagent_list_has((*(p as *SubagentProfile)).allowed_mcp, server_tool)
+
+fn subagent_profile_workspace(p: Ptr) -> U8:
+    when p == 0 as Ptr:
+        return 0 as U8
+    return (*(p as *SubagentProfile)).workspace_policy
+
+fn subagent_profile_approval(p: Ptr) -> U8:
+    when p == 0 as Ptr:
+        return 0 as U8
+    return (*(p as *SubagentProfile)).approval_policy
+
+fn subagent_profile_allowed_mcp(p: Ptr) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    return (*(p as *SubagentProfile)).allowed_mcp
+
+fn subagent_profile_max_depth(p: Ptr) -> I32:
+    when p == 0 as Ptr:
+        return 1
+    return (*(p as *SubagentProfile)).max_depth
+
+# 内置档案。默认 read-only：只读/检索，不能 write/edit/bash。
+fn subagent_profile_by_name(name: Ptr) -> Ptr:
+    when name == 0 as Ptr:
+        return subagent_profile_new("read-only" as Ptr, "read,api_lookup,api_detail" as Ptr, "" as Ptr, 0 as U8, 0 as U8, 0 as U8, 1, "只读调查" as Ptr)
+    when hub_str_eq(name, "read-only" as Ptr) == true || hub_str_eq(name, "default-read" as Ptr) == true:
+        return subagent_profile_new("read-only" as Ptr, "read,api_lookup,api_detail" as Ptr, "" as Ptr, 0 as U8, 0 as U8, 0 as U8, 1, "只读调查" as Ptr)
+    when hub_str_eq(name, "code-worker" as Ptr) == true:
+        return subagent_profile_new("code-worker" as Ptr, "read,write,edit,bash,compile,run,api_lookup,api_detail" as Ptr, "" as Ptr, 1 as U8, 0 as U8, 1 as U8, 2, "代码实现" as Ptr)
+    when hub_str_eq(name, "image-worker" as Ptr) == true:
+        return subagent_profile_new("image-worker" as Ptr, "read,write,image,doc" as Ptr, "imagemcp" as Ptr, 1 as U8, 0 as U8, 0 as U8, 2, "图片生成" as Ptr)
+    when hub_str_eq(name, "doc-worker" as Ptr) == true:
+        return subagent_profile_new("doc-worker" as Ptr, "read,write,doc" as Ptr, "" as Ptr, 1 as U8, 0 as U8, 0 as U8, 2, "文档生成" as Ptr)
+    when hub_str_eq(name, "research-worker" as Ptr) == true:
+        return subagent_profile_new("research-worker" as Ptr, "read,api_lookup,api_detail" as Ptr, "" as Ptr, 0 as U8, 0 as U8, 0 as U8, 2, "研究调查" as Ptr)
+    when hub_str_eq(name, "isolated-worker" as Ptr) == true:
+        return subagent_profile_new("isolated-worker" as Ptr, "read,write,edit,bash,compile,run,api_lookup,api_detail" as Ptr, "" as Ptr, 2 as U8, 0 as U8, 1 as U8, 2, "隔离工作区实现" as Ptr)
+    return subagent_profile_new("read-only" as Ptr, "read,api_lookup,api_detail" as Ptr, "" as Ptr, 0 as U8, 0 as U8, 0 as U8, 1, "只读调查" as Ptr)
 
 fn subagent_open(exe: Ptr, argv: Ptr) -> Ptr:
     when exe == 0 as Ptr || argv == 0 as Ptr:
@@ -44,12 +163,12 @@ fn subagent_open(exe: Ptr, argv: Ptr) -> Ptr:
         subproc_free(sub0)
         return 0 as Ptr
     let sub: Ptr = tool_heap_zero(HUB_SUBPROC_SIZE)
-    let buf: Ptr = tool_heap_zero(SA_BUF_CAP)
-    when sub == 0 as Ptr || buf == 0 as Ptr:
+    let lb: Ptr = linebuf_new(SA_BUF_CAP)
+    when sub == 0 as Ptr || lb == 0 as Ptr:
         when sub != 0 as Ptr:
             tool_heap_free(sub)
-        when buf != 0 as Ptr:
-            tool_heap_free(buf)
+        when lb != 0 as Ptr:
+            linebuf_free(lb)
         subproc_free(sub0)
         tool_heap_free(sa)
         return 0 as Ptr
@@ -58,11 +177,99 @@ fn subagent_open(exe: Ptr, argv: Ptr) -> Ptr:
     let v: SubAgent
     v.sub = sub
     v.next_id = 2
-    v.buf = buf
-    v.buf_len = 0
+    v.lb = lb
     v.err = 0
+    v.deadline_ms = 0 as I64
+    v.approve_fn = 0
+    v.approve_uctx = 0 as Ptr
+    v.approve_ctx = 0 as Ptr
+    v.approve_policy = 0 as U8
+    v.reserved_a = 0 as U8
+    v.reserved_b = 0 as U8
+    v.reserved_c = 0 as U8
+    v.approve_asks = 0
+    v.approve_denies = 0
+    v.delta_fn = 0
+    v.delta_uctx = 0 as Ptr
+    v.stream = 0 as U8
+    v.killed = 0 as U8
+    v.reserved_e = 0 as U8
+    v.reserved_f = 0 as U8
     *(sa as *SubAgent) = v
     return sa
+
+# 挂反向审批中继。policy 取 SubagentProfile.approval_policy（0 拒 / 1 继承 / 2 每次问）。
+fn subagent_set_approver(sa: Ptr, cb: fn(Ptr, Ptr, Ptr) -> I32, uctx: Ptr, ctx: Ptr, policy: U8):
+    when sa == 0 as Ptr:
+        return
+    let v: SubAgent = *(sa as *SubAgent)
+    v.approve_fn = cb
+    v.approve_uctx = uctx
+    v.approve_ctx = ctx
+    v.approve_policy = policy
+    *(sa as *SubAgent) = v
+    return
+
+fn subagent_set_stream(sa: Ptr, on: U8):
+    when sa == 0 as Ptr:
+        return
+    let v: SubAgent = *(sa as *SubAgent)
+    v.stream = on
+    *(sa as *SubAgent) = v
+    return
+
+fn subagent_set_delta(sa: Ptr, cb: fn(Ptr, Ptr) -> Void, uctx: Ptr):
+    when sa == 0 as Ptr:
+        return
+    let v: SubAgent = *(sa as *SubAgent)
+    v.delta_fn = cb
+    v.delta_uctx = uctx
+    *(sa as *SubAgent) = v
+    return
+
+fn subagent_approval_asks(sa: Ptr) -> I32:
+    when sa == 0 as Ptr:
+        return 0
+    return (*(sa as *SubAgent)).approve_asks
+
+fn subagent_approval_denies(sa: Ptr) -> I32:
+    when sa == 0 as Ptr:
+        return 0
+    return (*(sa as *SubAgent)).approve_denies
+
+# 合并两段 NULL 结尾的 argv，回新数组（调用方 ptr_free）。extra 为 0/空则原样回 argv。
+fn subagent_argv_merge(argv: Ptr, extra: Ptr) -> Ptr:
+    when argv == 0 as Ptr:
+        return extra
+    when extra == 0 as Ptr:
+        return argv
+    let n: I32 = 0
+    loop:
+        when *(ptr_add(argv, n * 8) as *Ptr) == 0 as Ptr:
+            break
+        n = n + 1
+    let m: I32 = 0
+    loop:
+        when *(ptr_add(extra, m * 8) as *Ptr) == 0 as Ptr:
+            break
+        m = m + 1
+    let out: Ptr = ptr_calloc((n + m + 1) as U64, 8 as U64)
+    when out == 0 as Ptr:
+        return argv
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(out, i * 8) as *Ptr) = *(ptr_add(argv, i * 8) as *Ptr)
+        i = i + 1
+    let j: I32 = 0
+    loop:
+        when j >= m:
+            break
+        *(ptr_add(out, (n + j) * 8) as *Ptr) = *(ptr_add(extra, j * 8) as *Ptr)
+        j = j + 1
+    *(ptr_add(out, (n + m) * 8) as *Ptr) = 0 as Ptr
+    return out
 
 fn subagent_close(sa: Ptr) -> Void:
     when sa == 0 as Ptr:
@@ -71,60 +278,124 @@ fn subagent_close(sa: Ptr) -> Void:
     when v.sub != 0 as Ptr:
         subproc_close(v.sub)
         tool_heap_free(v.sub)
-    when v.buf != 0 as Ptr:
-        tool_heap_free(v.buf)
+    when v.lb != 0 as Ptr:
+        linebuf_free(v.lb)
     tool_heap_free(sa)
     return
+
+# 只杀子进程，不释放 SubAgent 壳、也**不碰 fd/FILE***：给异步 task 的取消用。
+# ★为什么不能像以前那样 `subproc_close(v.sub)`：取消是从主线程调的，而工作线程可能
+# 正在 subagent_call 里写同一个 `in_f`、或正读同一个 `out_fd` —— 跨线程 fclose
+# 是 use-after-free（实测偶发 `free(): invalid pointer` / SIGSEGV，约 1/10 复现）。
+# 改成：置 `killed` 位 + 杀子进程组；工作线程在 20ms 一次的读环里看到 `killed`
+# 就自己退出（EOF 也会让它退出）。fd 由 join 之后的 task_table_free 统一关。
+fn subagent_kill(sa: Ptr):
+    when sa == 0 as Ptr:
+        return
+    let v: SubAgent = *(sa as *SubAgent)
+    v.killed = 1 as U8
+    *(sa as *SubAgent) = v
+    when v.sub != 0 as Ptr:
+        subproc_kill(v.sub)
+    return
+
+# 设置绝对墙钟截止（毫秒）；<=0 表示不限。子任务超时后 subagent_read_line
+# 会置 SUBAGENT_ERR_TIMEOUT 并返回 0，调用方据此关进程、回失败。
+fn subagent_set_deadline(sa: Ptr, timeout_ms: I32):
+    when sa == 0 as Ptr || timeout_ms <= 0:
+        return
+    let v: SubAgent = *(sa as *SubAgent)
+    v.deadline_ms = hub_time_millis() + timeout_ms as I64
+    *(sa as *SubAgent) = v
+    return
+
+fn subagent_err(sa: Ptr) -> I32:
+    when sa == 0 as Ptr:
+        return 0
+    return (*(sa as *SubAgent)).err
 
 # 取一整行（不含换行）；读不到回 0。调用方 tool_heap_free。
 fn subagent_read_line(sa: Ptr) -> Ptr:
     let v: SubAgent = *(sa as *SubAgent)
     let tries: I32 = 0
     loop:
-        let nl: I32 = -1
-        let i: I32 = 0
-        loop:
-            when i >= v.buf_len:
-                break
-            when ptr_read_u8(ptr_add(v.buf, i)) as I32 == 10:
-                nl = i
-                break
-            i = i + 1
-        when nl >= 0:
-            let line: Ptr = tool_heap_zero(nl + 1)
-            when line == 0 as Ptr:
-                return 0 as Ptr
-            ptr_memcpy(line, v.buf, nl as U64)
-            let rest: I32 = v.buf_len - nl - 1
-            let k: I32 = 0
-            loop:
-                when k >= rest:
-                    break
-                ptr_write_u8(ptr_add(v.buf, k), ptr_read_u8(ptr_add(v.buf, nl + 1 + k)))
-                k = k + 1
-            v.buf_len = rest
-            *(sa as *SubAgent) = v
+        # 每次循环重读堆上的 sub：subagent_kill 可能在本函数阻塞期间把堆上的
+        # sub 置 0；本地副本 v.sub 还是旧指针，只查本地会一直转到 30 分钟。
+        let cur: SubAgent = *(sa as *SubAgent)
+        when cur.sub == 0 as Ptr:
+            let w0: SubAgent = *(sa as *SubAgent)
+            w0.err = SUBAGENT_ERR_READ
+            *(sa as *SubAgent) = w0
+            return 0 as Ptr
+        # 取消位（D-40 收口）：主线程 `subagent_kill` 只置这一位并杀子进程，
+        # 绝不跨线程关 fd —— 读环在这里看到就退出。写回必须**重新读一份**，
+        # 否则会把刚置的 `killed` 用入口那份旧副本盖掉。
+        when cur.killed != 0:
+            let wk: SubAgent = *(sa as *SubAgent)
+            wk.err = SUBAGENT_ERR_READ
+            *(sa as *SubAgent) = wk
+            return 0 as Ptr
+        when v.deadline_ms > 0 as I64 && hub_time_millis() > v.deadline_ms:
+            let wd: SubAgent = *(sa as *SubAgent)
+            wd.err = SUBAGENT_ERR_TIMEOUT
+            *(sa as *SubAgent) = wd
+            return 0 as Ptr
+        let line: Ptr = linebuf_pop(v.lb)
+        when line != 0 as Ptr:
             return line
         when tries >= SA_READ_TRIES:
+            let wt: SubAgent = *(sa as *SubAgent)
+            wt.err = SUBAGENT_ERR_READ
+            *(sa as *SubAgent) = wt
             return 0 as Ptr
-        let n: I32 = subproc_read(v.sub, ptr_add(v.buf, v.buf_len), SA_BUF_CAP - v.buf_len)
+        let n: I32 = subproc_read(v.sub, linebuf_write_ptr(v.lb), linebuf_room(v.lb))
         when n > 0:
-            v.buf_len = v.buf_len + n
-            *(sa as *SubAgent) = v
+            linebuf_commit(v.lb, n)
         else:
             hub_sleep_ms(20 as U32)
         tries = tries + 1
     return 0 as Ptr
+
+# 反向审批：子代理在等父侧答复时发 `session/request_permission`。
+# 回一条**通知** `session/permission`（子侧 m_session_permission 会答掉那一条待答的号）。
+fn subagent_ask(sa: Ptr, demand: Ptr) -> I32:
+    when sa == 0 as Ptr:
+        return 0
+    let v: SubAgent = *(sa as *SubAgent)
+    when v.approve_policy == 0 as U8 || v.approve_fn == 0:
+        let d0: SubAgent = *(sa as *SubAgent)
+        d0.approve_denies = d0.approve_denies + 1
+        *(sa as *SubAgent) = d0
+        return 0
+    let a0: SubAgent = *(sa as *SubAgent)
+    a0.approve_asks = a0.approve_asks + 1
+    *(sa as *SubAgent) = a0
+    # 经**局部视图**的字段调用（tool_guard 的 cx.approve_fn 同一写法）：
+    # 从指针解引用上直接调 fn 字段会跳到垃圾地址（实测 0xffffff00）
+    let vv: SubAgent = *(sa as *SubAgent)
+    let rc: I32 = vv.approve_fn(vv.approve_uctx, vv.approve_ctx, demand)
+    when rc == 0:
+        return 1
+    let d1: SubAgent = *(sa as *SubAgent)
+    d1.approve_denies = d1.approve_denies + 1
+    *(sa as *SubAgent) = d1
+    return 0
 
 # 发一条请求并等 id 对应的响应（通知跳过）。params_json=0 表示不带 params。
 # 返回响应原文（调用方 tool_heap_free）；失败回 0。
 fn subagent_call(sa: Ptr, method: Ptr, params_json: Ptr) -> Ptr:
     when sa == 0 as Ptr || method == 0 as Ptr:
         return 0 as Ptr
+    let cur0: SubAgent = *(sa as *SubAgent)
+    when cur0.killed != 0:
+        return 0 as Ptr
     let v: SubAgent = *(sa as *SubAgent)
     let id: I32 = v.next_id
-    v.next_id = id + 1
-    *(sa as *SubAgent) = v
+    # 写回重新读一份：`subagent_kill` 可能在两行之间置了 `killed`，
+    # 用入口那份旧副本写回会把取消位盖掉。
+    let v1: SubAgent = *(sa as *SubAgent)
+    v1.next_id = id + 1
+    *(sa as *SubAgent) = v1
     let req: Ptr = 0 as Ptr
     when params_json == 0 as Ptr:
         req = hub_format("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\"}\n" as Ptr, id, method) as Ptr
@@ -143,9 +414,61 @@ fn subagent_call(sa: Ptr, method: Ptr, params_json: Ptr) -> Ptr:
         when m != 0 as Ptr:
             let a: Ptr = ir_model_arena(m)
             let root: U64 = ir_model_root(m)
-            let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+            # 反向请求：子代理要审批（或要 UI），不是本轮的响应
+            let mh: U64 = ir_map_find(a, root, "method" as Ptr)
+            when mh != 0 as U64 && ir_kind(a, mh) == IR_KIND_TEXT:
+                when hub_strcmp(ir_text_of(a, mh), "ui/event" as Ptr) == 0:
+                    # 流式增量（D-51）：服务端把文本分片作为 ui/event 推过来，
+                    # 这里转给调用方挂的钩子，然后**继续等**真正那一条响应。
+                    let dh: U64 = ir_map_find(a, root, "params" as Ptr)
+                    when dh != 0 as U64 && ir_kind(a, dh) == IR_KIND_MAP:
+                        let th: U64 = ir_map_find(a, dh, "text" as Ptr)
+                        when th != 0 as U64 && ir_kind(a, th) == IR_KIND_TEXT:
+                            let sv: SubAgent = *(sa as *SubAgent)
+                            when sv.delta_fn != 0:
+                                sv.delta_fn(sv.delta_uctx, ir_text_of(a, th))
+                    ir_model_free(m)
+                    ptr_free(m)
+                    tool_heap_free(line)
+                    tries = tries + 1
+                    continue
+                when hub_strcmp(ir_text_of(a, mh), "session/request_permission" as Ptr) == 0:
+                    let rid: I32 = -1
+                    let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+                    when idh != 0 as U64 && ir_kind(a, idh) == IR_KIND_INT:
+                        rid = ir_int_of(a, idh) as I32
+                    let demand: Ptr = "工具调用" as Ptr
+                    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+                    when ph != 0 as U64 && ir_kind(a, ph) == IR_KIND_MAP:
+                        let dh: U64 = ir_map_find(a, ph, "demand" as Ptr)
+                        when dh != 0 as U64 && ir_kind(a, dh) == IR_KIND_TEXT:
+                            demand = ir_text_of(a, dh)
+                    let allow: I32 = subagent_ask(sa, demand)
+                    ir_model_free(m)
+                    ptr_free(m)
+                    when rid >= 0:
+                        let dec: Ptr = "deny" as Ptr
+                        when allow == 1:
+                            dec = "allow" as Ptr
+                        let rep: Ptr = hub_format("{\"jsonrpc\":\"2.0\",\"method\":\"session/permission\",\"params\":{\"request\":%d,\"decision\":\"%s\"}}\n" as Ptr, rid, dec) as Ptr
+                        let cur: SubAgent = *(sa as *SubAgent)
+                        when cur.sub != 0 as Ptr:
+                            subproc_send(cur.sub, rep)
+                    tool_heap_free(line)
+                    tries = tries + 1
+                    continue
+                # 其它反向请求（`ui/show` 等）：客户端不挂起、不回执，但**绝不能**
+                # 把它当本轮的响应 —— 这类帧带自己的 id（`ui/show` 用页 rev），
+                # 会与请求 id 撞车；误当响应就会拿到一页界面树而不是模型答案
+                # （实测 `bs ask` 把 `ui/show` 当错误帧退出，rc=5）。
+                ir_model_free(m)
+                ptr_free(m)
+                tool_heap_free(line)
+                tries = tries + 1
+                continue
+            let idh2: U64 = ir_map_find(a, root, "id" as Ptr)
             let hit: I32 = 0
-            when idh != 0 as U64 && ir_kind(a, idh) == IR_KIND_INT && ir_int_of(a, idh) as I32 == id:
+            when idh2 != 0 as U64 && ir_kind(a, idh2) == IR_KIND_INT && ir_int_of(a, idh2) as I32 == id:
                 hit = 1
             ir_model_free(m)
             ptr_free(m)
@@ -175,8 +498,130 @@ fn subagent_prompt(sa: Ptr, sid: Ptr, text: Ptr, goal: Ptr) -> Ptr:
     json_write_quoted(s, goal)
     hm_sa_push(s, ",\"text\":")
     json_write_quoted(s, text)
+    let sv: SubAgent = *(sa as *SubAgent)
+    when sv.stream != 0:
+        hm_sa_push(s, ",\"stream\":1")
     hm_sa_push(s, "}")
     return subagent_call(sa, "session/prompt" as Ptr, sa_text(s))
+
+# 从一行 ACP 响应里取 result.status（没有/不是整数回 0）。
+# 子会话的 status 是编排层的返回值：0 成功，负码失败；父代理据此决定成功/失败。
+fn subagent_result_status(line: Ptr) -> I32:
+    when line == 0 as Ptr:
+        return 0
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let resh: U64 = ir_map_find(a, root, "result" as Ptr)
+    let st: I32 = 0
+    when resh != 0 as U64:
+        let sth: U64 = ir_map_find(a, resh, "status" as Ptr)
+        when sth != 0 as U64 && ir_kind(a, sth) == IR_KIND_INT:
+            st = ir_int_of(a, sth) as I32
+    ir_model_free(m)
+    ptr_free(m)
+    return st
+
+fn subagent_result_turns(line: Ptr) -> I32:
+    when line == 0 as Ptr:
+        return 0
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let resh: U64 = ir_map_find(a, root, "result" as Ptr)
+    let n: I32 = 0
+    when resh != 0 as U64:
+        let th: U64 = ir_map_find(a, resh, "turns" as Ptr)
+        when th != 0 as U64 && ir_kind(a, th) == IR_KIND_INT:
+            n = ir_int_of(a, th) as I32
+    ir_model_free(m)
+    ptr_free(m)
+    return n
+
+fn subagent_result_calls(line: Ptr) -> I32:
+    when line == 0 as Ptr:
+        return 0
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let resh: U64 = ir_map_find(a, root, "result" as Ptr)
+    let n: I32 = 0
+    when resh != 0 as U64:
+        let ch: U64 = ir_map_find(a, resh, "calls" as Ptr)
+        when ch != 0 as U64 && ir_kind(a, ch) == IR_KIND_INT:
+            n = ir_int_of(a, ch) as I32
+    ir_model_free(m)
+    ptr_free(m)
+    return n
+
+# 从一行 ACP 响应里取 result.text（调用方 tool_heap_free）；没有回 0。
+# 这是 task 工具拿回子任务答案的唯一通道：以前它直接把整条响应行当文本，
+# 父模型看到的是 {"jsonrpc":...,"result":{...}} 而不是子代理说的话。
+# 子会话回执里的 artifacts → JSON 数组文本（arena 串，调用方不必放）。
+# 没有 / 形状不对 → "[]"：父代理拿到的数组形状永远稳定。
+fn subagent_result_artifacts(line: Ptr) -> Ptr:
+    let s: HubSlice = slice_create(1, 256)
+    when line == 0 as Ptr:
+        hm_sa_push(s, "[]" as Ptr)
+        return sa_text(s)
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        hm_sa_push(s, "[]" as Ptr)
+        return sa_text(s)
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let resh: U64 = ir_map_find(a, root, "result" as Ptr)
+    let arrh: U64 = 0 as U64
+    when resh != 0 as U64:
+        arrh = ir_map_find(a, resh, "artifacts" as Ptr)
+    let n: I32 = 0
+    when arrh != 0 as U64 && ir_kind(a, arrh) == IR_KIND_SEQ:
+        n = ir_child_count(a, arrh) as I32
+    hm_sa_push(s, "[" as Ptr)
+    let i: I32 = 0
+    let first: I32 = 1
+    loop:
+        when i >= n:
+            break
+        let ch: U64 = ir_child_at(a, arrh, i)
+        when ir_kind(a, ch) == IR_KIND_TEXT:
+            let t: Ptr = ir_text_of(a, ch)
+            when t != 0 as Ptr && hub_strlen(t) > 0:
+                when first == 0:
+                    hm_sa_push(s, "," as Ptr)
+                first = 0
+                json_write_quoted(s, t)
+        i = i + 1
+    hm_sa_push(s, "]" as Ptr)
+    ir_model_free(m)
+    ptr_free(m)
+    return sa_text(s)
+
+fn subagent_result_text(line: Ptr) -> Ptr:
+    when line == 0 as Ptr:
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let resh: U64 = ir_map_find(a, root, "result" as Ptr)
+    let got: Ptr = 0 as Ptr
+    when resh != 0 as U64:
+        let txth: U64 = ir_map_find(a, resh, "text" as Ptr)
+        when txth != 0 as U64:
+            let tp: Ptr = ir_text_of(a, txth)
+            when tp != 0 as Ptr:
+                got = tool_heap_dup_text(tp)
+    ir_model_free(m)
+    ptr_free(m)
+    return got
 
 # 把字节追加进 slice 并回 NUL 结尾串（arena；只在本次调用内用）
 fn hm_sa_push(s: HubSlice, t: Ptr) -> Void:
@@ -251,19 +696,370 @@ fn subagent_budget_cut(parent: Ptr, pct: I32) -> Ptr:
     *(child as *LoopBudget) = cv
     return child
 
+# 工作区副本：把 src 树拷到 dst（跳过 .agent/.git，深度上限 32）。
+fn subagent_ws_copy(src: Ptr, dst: Ptr, depth: I32) -> I32:
+    when src == 0 as Ptr || dst == 0 as Ptr || depth > 32:
+        return 0
+    let d: Ptr = hub_opendir(hub_from_cstr(src))
+    when d == 0 as Ptr:
+        return 0
+    let n: I32 = 0
+    loop:
+        let ent: Ptr = hub_readdir(d)
+        when ent == 0 as Ptr:
+            break
+        let nm: Ptr = hub_dir_name(ent)
+        when hub_str_eq(nm, "." as Ptr) == true || hub_str_eq(nm, ".." as Ptr) == true || hub_str_eq(nm, ".agent" as Ptr) == true || hub_str_eq(nm, ".git" as Ptr) == true:
+            continue
+        let sfull: Ptr = hub_format("%s/%s" as Ptr, src, nm)
+        let dfull: Ptr = hub_format("%s/%s" as Ptr, dst, nm)
+        when hub_dir_is_dir(ent) != 0:
+            hub_mkdir(dfull, 493 as U32)
+            n = n + subagent_ws_copy(sfull, dfull, depth + 1)
+        else:
+            let data: Ptr = hub_readfile(sfull)
+            when data != 0 as Ptr:
+                hub_writefile(dfull, data)
+                n = n + 1
+    hub_closedir(d)
+    return n
+
+fn subagent_ws_isolate(ws: Ptr, tag: Ptr) -> Ptr:
+    when ws == 0 as Ptr || tag == 0 as Ptr:
+        return 0 as Ptr
+    let a1: Ptr = hub_format("%s/.agent" as Ptr, ws)
+    let a2: Ptr = hub_format("%s/.agent/worktrees" as Ptr, ws)
+    hub_mkdir(a1, 493 as U32)
+    hub_mkdir(a2, 493 as U32)
+    let iso: Ptr = hub_format("%s/%s" as Ptr, a2, tag)
+    hub_mkdir(iso, 493 as U32)
+    subagent_ws_copy(ws, iso, 0)
+    return iso
+
+fn subagent_ws_merge(iso: Ptr, ws: Ptr) -> I32:
+    return subagent_ws_copy(iso, ws, 0)
+
+fn subagent_argv_ws(argv: Ptr, ws: Ptr) -> Ptr:
+    when argv == 0 as Ptr || ws == 0 as Ptr:
+        return argv
+    let n: I32 = 0
+    loop:
+        when *(ptr_add(argv, n * 8) as *Ptr) == 0 as Ptr:
+            break
+        n = n + 1
+    let out: Ptr = ptr_calloc((n + 3) as U64, 8 as U64)
+    when out == 0 as Ptr:
+        return argv
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(out, i * 8) as *Ptr) = *(ptr_add(argv, i * 8) as *Ptr)
+        i = i + 1
+    *(ptr_add(out, n * 8) as *Ptr) = "--ws" as Ptr
+    *(ptr_add(out, (n + 1) * 8) as *Ptr) = ws
+    *(ptr_add(out, (n + 2) * 8) as *Ptr) = 0 as Ptr
+    return out
+
+# 共享工作区的全局锁：.agent/locks/workspace.lock。
+# 用 fopen "wx" 原子创建；拿不到就等，超时回 0。
+fn subagent_lock_acquire(ws: Ptr, timeout_ms: I32) -> Ptr:
+    when ws == 0 as Ptr:
+        return 0 as Ptr
+    let d1: Ptr = hub_format("%s/.agent" as Ptr, ws)
+    let d2: Ptr = hub_format("%s/.agent/locks" as Ptr, ws)
+    hub_mkdir(d1, 493 as U32)
+    hub_mkdir(d2, 493 as U32)
+    let lock: Ptr = hub_format("%s/workspace.lock" as Ptr, d2)
+    let deadline: I64 = hub_time_millis() + timeout_ms as I64
+    loop:
+        let f: Ptr = hub_fopen(lock, "wx" as Ptr)
+        when f != 0 as Ptr:
+            hub_fclose(f)
+            return lock
+        when hub_time_millis() > deadline:
+            return 0 as Ptr
+        hub_sleep_ms(20 as U32)
+    return 0 as Ptr
+
+fn subagent_lock_release(lock: Ptr):
+    when lock == 0 as Ptr:
+        return
+    hub_unlink(lock)
+    return
+
+# ----------------------------------------------------------------
+# 异步 task（P3-03）：工作线程跑 subagent_prompt，父代理 run/wait/collect/cancel
+# ----------------------------------------------------------------
+
+view TaskHandle:
+    next:     Ptr @ 0
+    id:       I32 @ 8
+    state:    U8  @ 12      # 0 running / 1 done / 2 cancelled
+    reserved: U8  @ 13
+    reserved2: U8 @ 14
+    reserved3: U8 @ 15
+    sa:       Ptr @ 16
+    thread:   Ptr @ 24
+    mutex:    Ptr @ 32
+    cond:     Ptr @ 40
+    done:     U8  @ 48
+    reserved4: U8 @ 49
+    reserved5: U8 @ 50
+    reserved6: U8 @ 51
+    result:   Ptr @ 56
+    sid:      Ptr @ 64
+    text:     Ptr @ 72
+    goal:     Ptr @ 80
+    lock:     Ptr @ 88
+    lock_done: U8 @ 96
+    reserved7: U8 @ 97
+    reserved8: U8 @ 98
+    reserved9: U8 @ 99
+    iso:      Ptr @ 104
+    parent:   Ptr @ 112
+    merged:   U8 @ 120
+    reserved10: U8 @ 121
+    reserved11: U8 @ 122
+    reserved12: U8 @ 123
+    owner:    Ptr @ 128     # 父会话 id（task 表按 (owner,id) 查；0 = 不限定，兼容旧调用）
+const TASK_HANDLE_SIZE = 136
+
+view TaskTable:
+    head: Ptr @ 0
+    seq:  I32 @ 8
+const TASK_TABLE_SIZE = 16
+
+fn task_table_new() -> Ptr:
+    return tool_heap_zero(TASK_TABLE_SIZE)
+
+fn task_worker(uctx: Ptr) -> Ptr:
+    let h: Ptr = uctx
+    let v: TaskHandle = *(h as *TaskHandle)
+    let r: Ptr = subagent_prompt(v.sa, v.sid, v.text, v.goal)
+    when v.lock != 0 as Ptr:
+        subagent_lock_release(v.lock)
+        v.lock = 0 as Ptr
+        v.lock_done = 1 as U8
+    mutex_lock(v.mutex)
+    let v2: TaskHandle = *(h as *TaskHandle)
+    v2.result = r
+    v2.done = 1 as U8
+    v2.state = 1 as U8
+    v2.lock = 0 as Ptr
+    v2.lock_done = 1 as U8
+    *(h as *TaskHandle) = v2
+    cond_broadcast(v2.cond)
+    mutex_unlock(v2.mutex)
+    return 0 as Ptr
+
+fn task_table_run(t: Ptr, sa: Ptr, sid: Ptr, text: Ptr, goal: Ptr, lock: Ptr, iso: Ptr, parent: Ptr, owner: Ptr) -> I32:
+    when t == 0 as Ptr || sa == 0 as Ptr:
+        return -1
+    let h: Ptr = tool_heap_zero(TASK_HANDLE_SIZE)
+    when h == 0 as Ptr:
+        return -1
+    let v: TaskHandle
+    v.next = 0 as Ptr
+    v.id = 0
+    v.state = 0 as U8
+    v.reserved = 0 as U8
+    v.reserved2 = 0 as U8
+    v.reserved3 = 0 as U8
+    v.sa = sa
+    v.thread = 0 as Ptr
+    v.mutex = mutex_new()
+    v.cond = cond_new()
+    v.done = 0 as U8
+    v.reserved4 = 0 as U8
+    v.reserved5 = 0 as U8
+    v.reserved6 = 0 as U8
+    v.result = 0 as Ptr
+    v.sid = tool_heap_dup_text(sid)
+    v.text = tool_heap_dup_text(text)
+    v.goal = tool_heap_dup_text(goal)
+    v.lock = lock
+    v.lock_done = 0 as U8
+    v.iso = iso
+    v.parent = parent
+    v.merged = 0 as U8
+    v.owner = tool_heap_dup_text(owner)
+    *(h as *TaskHandle) = v
+    when v.mutex == 0 as Ptr || v.cond == 0 as Ptr || v.sid == 0 as Ptr || v.text == 0 as Ptr || v.goal == 0 as Ptr:
+        when v.mutex != 0 as Ptr:
+            mutex_free(v.mutex)
+        when v.cond != 0 as Ptr:
+            cond_free(v.cond)
+        tool_heap_free(v.sid)
+        tool_heap_free(v.text)
+        tool_heap_free(v.goal)
+        subagent_lock_release(lock)
+        tool_heap_free(h)
+        return -1
+    let tt: TaskTable = *(t as *TaskTable)
+    tt.seq = tt.seq + 1
+    let id: I32 = tt.seq
+    let th: Ptr = thread_start(task_worker as Ptr, h)
+    when th == 0 as Ptr:
+        mutex_free(v.mutex)
+        cond_free(v.cond)
+        tool_heap_free(v.sid)
+        tool_heap_free(v.text)
+        tool_heap_free(v.goal)
+        subagent_lock_release(lock)
+        tool_heap_free(h)
+        return -1
+    let hv: TaskHandle = *(h as *TaskHandle)
+    hv.id = id
+    hv.thread = th
+    hv.next = tt.head
+    *(h as *TaskHandle) = hv
+    tt.head = h
+    *(t as *TaskTable) = tt
+    return id
+
+# 按 (owner,id) 查：owner 为 0 = 不限定（旧调用/宿主内部清理），否则必须同会话。
+# 为什么必须带 owner：TaskTable 是**宿主级**的，同一宿主多会话共用一张表；
+# 只按 id 查，B 会话只要猜到 A 的 task_id 就能 wait/collect/cancel 别人的任务。
+fn task_table_find(t: Ptr, id: I32, owner: Ptr) -> Ptr:
+    when t == 0 as Ptr:
+        return 0 as Ptr
+    let cur: Ptr = (*(t as *TaskTable)).head
+    loop:
+        when cur == 0 as Ptr:
+            return 0 as Ptr
+        let v: TaskHandle = *(cur as *TaskHandle)
+        when v.id == id:
+            let hit: I32 = 0
+            when owner == 0 as Ptr || v.owner == 0 as Ptr:
+                hit = 1
+            else:
+                when hub_str_eq(v.owner, owner) == true:
+                    hit = 1
+            when hit == 1:
+                return cur
+        cur = v.next
+    return 0 as Ptr
+
+fn task_table_wait(t: Ptr, id: I32, timeout_ms: I32, owner: Ptr) -> Ptr:
+    let h: Ptr = task_table_find(t, id, owner)
+    when h == 0 as Ptr:
+        return 0 as Ptr
+    let v: TaskHandle = *(h as *TaskHandle)
+    let deadline: I64 = 0 as I64
+    when timeout_ms > 0:
+        deadline = hub_time_millis() + timeout_ms as I64
+    mutex_lock(v.mutex)
+    loop:
+        let v2: TaskHandle = *(h as *TaskHandle)
+        when v2.done != 0:
+            break
+        when deadline > 0 as I64 && hub_time_millis() > deadline:
+            mutex_unlock(v2.mutex)
+            return 0 as Ptr
+        cond_wait(v2.cond, v2.mutex)
+    let v3: TaskHandle = *(h as *TaskHandle)
+    let r: Ptr = v3.result
+    mutex_unlock(v3.mutex)
+    when v3.iso != 0 as Ptr && v3.merged == 0:
+        subagent_ws_merge(v3.iso, v3.parent)
+        let v4: TaskHandle = *(h as *TaskHandle)
+        v4.merged = 1 as U8
+        *(h as *TaskHandle) = v4
+    return r
+
+fn task_table_poll(t: Ptr, id: I32, owner: Ptr) -> Ptr:
+    let h: Ptr = task_table_find(t, id, owner)
+    when h == 0 as Ptr:
+        return 0 as Ptr
+    let v: TaskHandle = *(h as *TaskHandle)
+    when v.done == 0:
+        return 0 as Ptr
+    when v.iso != 0 as Ptr && v.merged == 0:
+        subagent_ws_merge(v.iso, v.parent)
+        let v2: TaskHandle = *(h as *TaskHandle)
+        v2.merged = 1 as U8
+        *(h as *TaskHandle) = v2
+    return v.result
+
+fn task_table_state(t: Ptr, id: I32, owner: Ptr) -> I32:
+    let h: Ptr = task_table_find(t, id, owner)
+    when h == 0 as Ptr:
+        return -1
+    return (*(h as *TaskHandle)).state as I32
+
+fn task_table_cancel(t: Ptr, id: I32, owner: Ptr) -> I32:
+    let h: Ptr = task_table_find(t, id, owner)
+    when h == 0 as Ptr:
+        return -1
+    let v: TaskHandle = *(h as *TaskHandle)
+    subagent_kill(v.sa)
+    let deadline: I64 = hub_time_millis() + 2000 as I64
+    mutex_lock(v.mutex)
+    loop:
+        let v2: TaskHandle = *(h as *TaskHandle)
+        when v2.done != 0:
+            break
+        when hub_time_millis() > deadline:
+            break
+        cond_wait(v2.cond, v2.mutex)
+    let v3: TaskHandle = *(h as *TaskHandle)
+    v3.state = 2 as U8
+    *(h as *TaskHandle) = v3
+    mutex_unlock(v3.mutex)
+    return 0
+
+fn task_table_free(t: Ptr):
+    when t == 0 as Ptr:
+        return
+    let cur: Ptr = (*(t as *TaskTable)).head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let v: TaskHandle = *(cur as *TaskHandle)
+        when v.thread != 0 as Ptr:
+            thread_join(v.thread)
+        when v.sa != 0 as Ptr:
+            subagent_close(v.sa)
+        when v.lock != 0 as Ptr:
+            subagent_lock_release(v.lock)
+        when v.iso != 0 as Ptr && v.merged == 0 && v.state == 1 as U8:
+            subagent_ws_merge(v.iso, v.parent)
+        tool_heap_free(v.iso)
+        tool_heap_free(v.parent)
+        when v.result != 0 as Ptr:
+            tool_heap_free(v.result)
+        when v.sid != 0 as Ptr:
+            tool_heap_free(v.sid)
+        when v.text != 0 as Ptr:
+            tool_heap_free(v.text)
+        when v.goal != 0 as Ptr:
+            tool_heap_free(v.goal)
+        when v.owner != 0 as Ptr:
+            tool_heap_free(v.owner)
+        when v.mutex != 0 as Ptr:
+            mutex_free(v.mutex)
+        when v.cond != 0 as Ptr:
+            cond_free(v.cond)
+        tool_heap_free(cur)
+        cur = v.next
+    tool_heap_free(t)
+    return
+
 # ----------------------------------------------------------------
 # 子会话启动配置（宿主建、ToolCtx 借用）
 # ----------------------------------------------------------------
 # 只放两格：exe 与 argv。为什么不在工具里拼 bsagent 的参数：工具层不知道
 # 端点/模型/工作区这些宿主事实；反过来把「怎么起子进程」交给宿主，
 # 测试就能用 python3 + mock 服务器填同一格，不需要真 LLM。
-view SubCfg:                                        # 载体视图，无头部，SIZE 16
-    exe:  Ptr @ 0
-    argv: Ptr @ 8
+view SubCfg:                                        # 载体视图，无头部，SIZE 24
+    exe:     Ptr @ 0
+    argv:    Ptr @ 8
+    profile: Ptr @ 16      # profile 名（Tier-2）；0 = 默认 read-only
 
-const SUBCFG_SIZE = 16
+const SUBCFG_SIZE = 24
 
-fn subcfg_new(exe: Ptr, argv: Ptr) -> Ptr:
+fn subcfg_new_ex(exe: Ptr, argv: Ptr, profile: Ptr) -> Ptr:
     when exe == 0 as Ptr || argv == 0 as Ptr:
         return 0 as Ptr
     let p: Ptr = tool_heap_zero(SUBCFG_SIZE)
@@ -272,8 +1068,12 @@ fn subcfg_new(exe: Ptr, argv: Ptr) -> Ptr:
     let v: SubCfg
     v.exe = exe
     v.argv = argv
+    v.profile = tool_heap_dup_text(profile)
     *(p as *SubCfg) = v
     return p
+
+fn subcfg_new(exe: Ptr, argv: Ptr) -> Ptr:
+    return subcfg_new_ex(exe, argv, "read-only" as Ptr)
 
 fn subcfg_exe(p: Ptr) -> Ptr:
     when p == 0 as Ptr:
@@ -285,9 +1085,16 @@ fn subcfg_argv(p: Ptr) -> Ptr:
         return 0 as Ptr
     return (*(p as *SubCfg)).argv
 
+fn subcfg_profile(p: Ptr) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    return (*(p as *SubCfg)).profile
+
 fn subcfg_free(p: Ptr) -> Void:
     when p == 0 as Ptr:
         return
+    let v: SubCfg = *(p as *SubCfg)
+    tool_heap_free(v.profile)
     tool_heap_free(p)
     return
 
@@ -323,4 +1130,27 @@ fn subagent_argv_budget(argv: Ptr, b: Ptr) -> Ptr:
     *(ptr_add(out, k * 8) as *Ptr) = "--max-wall" as Ptr; k = k + 1
     *(ptr_add(out, k * 8) as *Ptr) = hub_format("%d" as Ptr, (v.wall_ms / 1000 as I64) as I32) as Ptr; k = k + 1
     *(ptr_add(out, k * 8) as *Ptr) = 0 as Ptr
+    return out
+
+# 在 argv 末尾追加 --profile <name>（拷贝成新数组；原数组不动）。
+fn subagent_argv_profile(argv: Ptr, profile: Ptr) -> Ptr:
+    when argv == 0 as Ptr || profile == 0 as Ptr:
+        return argv
+    let n: I32 = 0
+    loop:
+        when *(ptr_add(argv, n * 8) as *Ptr) == 0 as Ptr:
+            break
+        n = n + 1
+    let out: Ptr = ptr_calloc((n + 3) as U64, 8 as U64)
+    when out == 0 as Ptr:
+        return argv
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        *(ptr_add(out, i * 8) as *Ptr) = *(ptr_add(argv, i * 8) as *Ptr)
+        i = i + 1
+    *(ptr_add(out, n * 8) as *Ptr) = "--agent-profile" as Ptr
+    *(ptr_add(out, (n + 1) * 8) as *Ptr) = profile
+    *(ptr_add(out, (n + 2) * 8) as *Ptr) = 0 as Ptr
     return out

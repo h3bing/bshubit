@@ -1,0 +1,1760 @@
+# ================================================================
+# @title: GuiMcpLib — guimcp 的协议层、A2UI 渲染管线与工具
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 GUI 系统（A2UI 帧 → 布局 → 绘制 → PNG）暴露成 MCP：大模型写一帧 JSON，服务端渲染成图片回给它，模型看图改帧。工具：help / render / validate / inspect / themes / icons / save / hot。热加载落点是 save/hot 写出的帧文件，GUI 客户端用 --src/--follow 跟随。
+# @related: L4-domain/gui/gui_frame.bs, L4-domain/gui/gui_layout.bs, L4-domain/gui/gui_surface.bs, L4-domain/gui/gui_theme.bs, L6-app/gui/bsclient.bs, docs/guimcp.md
+# @ai_keywords: mcp, gui, a2ui, render, png, 热加载, 视觉闭环
+# @usage: guimcp_init(root, theme, font, icons, w, h) → guimcp_handle(一行 JSON-RPC) → guimcp_free()
+# @complexity: high
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_slice.bs"
+import "L2-structure/hub_ir.bs"
+import "L4-domain/codec/document/json.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L4-domain/media/hub_color.bs"
+import "L4-domain/media/hub_image.bs"
+import "L4-domain/font/hub_truetype.bs"
+import "L4-domain/font/hub_font_render.bs"
+import "L4-domain/font/hub_font.bs"
+import "L4-domain/font/hub_font_bake.bs"
+import "L4-domain/gui/gui_widget.bs"
+import "L4-domain/gui/gui_frame.bs"
+import "L4-domain/gui/gui_text.bs"
+import "L4-domain/gui/gui_layout.bs"
+import "L4-domain/gui/gui_surface.bs"
+import "L4-domain/gui/gui_interact.bs"
+import "L4-domain/gui/gui_theme.bs"
+import "L4-domain/gui/gui_icon.bs"
+import "L4-domain/codec/image/png.bs"
+
+# ----------------------------------------------------------------
+# 一、常量与进程状态
+# ----------------------------------------------------------------
+const GM_PROTO = "2024-11-05"
+const GM_FT_PX: I32 = 16
+const GM_FONT_W: U32 = 512
+const GM_FONT_H: U32 = 512
+const GM_DEF_W: I32 = 960
+const GM_DEF_H: I32 = 680
+const GM_MAX_W: I32 = 4096
+const GM_MAX_H: I32 = 4096
+
+let GM_INIT: I32 = 0
+let GM_ROOT_DIR: Ptr = 0 as Ptr
+let GM_THEME_NAME: Ptr = 0 as Ptr
+let GM_TTF: HubTtf
+let GM_TTFBOX: Ptr = 0 as Ptr
+let GM_REND: Ptr = 0 as Ptr
+let GM_FONT: Ptr = 0 as Ptr
+let GM_BAKER: Ptr = 0 as Ptr
+let GM_STORE: Ptr = 0 as Ptr
+let GM_THEME: Ptr = 0 as Ptr
+let GM_FSTY: Ptr = 0 as Ptr
+let GM_W: I32 = GM_DEF_W
+let GM_H: I32 = GM_DEF_H
+let GM_LOG: I32 = 0
+
+# 当前帧（一次 render/inspect 一份；下一次准备前释放）
+let GM_ROOT: Ptr = 0 as Ptr
+let GM_FRAME: Ptr = 0 as Ptr
+
+# 渲染结果载体：PNG 切片 + 文本回执 + 错误码/偏移
+view GmResult:
+    png: HubSlice @ 0
+    meta: Ptr @ 56
+    err: I32 @ 64
+    off: I32 @ 68
+
+# 准备阶段：解帧 + 布局完成，尚未绘制
+view GmPrepared:
+    frame: Ptr @ 0
+    layout: Ptr @ 8
+    theme: Ptr @ 16
+    err: I32 @ 24
+    off: I32 @ 28
+
+# 绘制阶段：表面 + 遥测
+view GmPainted:
+    surface: Ptr @ 0
+    err: I32 @ 8
+    painted: I32 @ 12
+    skipped: I32 @ 16
+    clipped: I32 @ 20
+    frames: I32 @ 24
+    zero_tall: I32 @ 28
+    zero_short: I32 @ 32
+
+# ----------------------------------------------------------------
+# 二、JSON-RPC 响应封装（与 videomcp_core 同一条口径）
+# ----------------------------------------------------------------
+fn gm_ps(s: HubSlice, t: Ptr) -> Void:
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let _r: I32 = slice_wbyte(s, ptr_read_u8(ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+fn gm_pi(s: HubSlice, v: I32) -> Void:
+    gm_ps(s, hub_format("%d" as Ptr, v) as Ptr)
+    return
+
+fn gm_pid(s: HubSlice, a: Ptr, idh: U64) -> Void:
+    when idh == 0 as U64:
+        gm_ps(s, "null" as Ptr)
+        return
+    let k: U8 = ir_kind(a, idh)
+    when k == IR_KIND_INT:
+        gm_ps(s, hub_format("%lld" as Ptr, ir_int_of(a, idh)) as Ptr)
+        return
+    when k == IR_KIND_TEXT:
+        json_write_quoted(s, ir_text_of(a, idh))
+        return
+    gm_ps(s, "null" as Ptr)
+    return
+
+fn gm_finish(s: HubSlice) -> Ptr:
+    let _z: I32 = slice_wbyte(s, 0)
+    let v: HubSlice = s
+    return v.data
+
+fn gm_result(s: HubSlice, a: Ptr, idh: U64, rj: Ptr) -> Ptr:
+    gm_ps(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    gm_pid(s, a, idh)
+    gm_ps(s, ",\"result\":" as Ptr)
+    gm_ps(s, rj)
+    gm_ps(s, "}" as Ptr)
+    return gm_finish(s)
+
+fn gm_err(s: HubSlice, a: Ptr, idh: U64, codev: I32, msg: Ptr) -> Ptr:
+    gm_ps(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    gm_pid(s, a, idh)
+    gm_ps(s, hub_format(",\"error\":{\"code\":%d,\"message\":" as Ptr, codev) as Ptr)
+    json_write_quoted(s, msg)
+    gm_ps(s, "}}" as Ptr)
+    return gm_finish(s)
+
+fn gm_tool_text(s: HubSlice, a: Ptr, idh: U64, text: Ptr, iserr: I32) -> Ptr:
+    gm_ps(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    gm_pid(s, a, idh)
+    gm_ps(s, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(s, text)
+    gm_ps(s, "}],\"isError\":" as Ptr)
+    when iserr != 0:
+        gm_ps(s, "true" as Ptr)
+    else:
+        gm_ps(s, "false" as Ptr)
+    gm_ps(s, "}}" as Ptr)
+    return gm_finish(s)
+
+fn gm_tool_image(s: HubSlice, a: Ptr, idh: U64, text: Ptr, b64: Ptr) -> Ptr:
+    gm_ps(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    gm_pid(s, a, idh)
+    gm_ps(s, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(s, text)
+    gm_ps(s, "},{\"type\":\"image\",\"data\":\"" as Ptr)
+    gm_ps(s, b64)
+    gm_ps(s, "\",\"mimeType\":\"image/png\"}],\"isError\":false}}" as Ptr)
+    return gm_finish(s)
+
+# ----------------------------------------------------------------
+# 三、参数取值
+# ----------------------------------------------------------------
+fn gm_field(a: Ptr, ah: U64, key: Ptr) -> U64:
+    when ah == 0 as U64:
+        return 0 as U64
+    return ir_map_find(a, ah, key)
+
+fn gm_opt_int(a: Ptr, ah: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = gm_field(a, ah, key)
+    when h == 0 as U64:
+        return dflt
+    when ir_kind(a, h) != IR_KIND_INT:
+        return dflt
+    return ir_int_of(a, h) as I32
+
+fn gm_opt_bool(a: Ptr, ah: U64, key: Ptr, dflt: I32) -> I32:
+    let h: U64 = gm_field(a, ah, key)
+    when h == 0 as U64:
+        return dflt
+    when ir_kind(a, h) != IR_KIND_BOOL:
+        return dflt
+    return (ir_int_of(a, h) != 0) as I32
+
+fn gm_opt_text(a: Ptr, ah: U64, key: Ptr) -> Ptr:
+    let h: U64 = gm_field(a, ah, key)
+    when h == 0 as U64:
+        return 0 as Ptr
+    when ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+# ----------------------------------------------------------------
+# 四、资源定位
+# ----------------------------------------------------------------
+fn gm_root_dir() -> Ptr:
+    let env: Ptr = hub_getenv("GUIMCP_ROOT" as Ptr)
+    when env != 0 as Ptr && hub_strlen(env) > 0:
+        return hub_format("%s" as Ptr, env) as Ptr
+    let exe: Ptr = hub_exe_dir()
+    when exe != 0 as Ptr && hub_strlen(exe) > 0:
+        return hub_format("%s/.." as Ptr, exe) as Ptr
+    return hub_format("." as Ptr) as Ptr
+
+fn gm_has_slash(s: Ptr) -> I32:
+    when s == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(s, i)) as I32
+        when c == 47 || c == 92:
+            return 1
+        i = i + 1
+    return 0
+
+fn gm_theme_path(name: Ptr) -> Ptr:
+    when name == 0 as Ptr || hub_strlen(name) == 0:
+        name = "webadmin" as Ptr
+    when gm_has_slash(name) != 0:
+        return hub_format("%s" as Ptr, name) as Ptr
+    let n: I32 = hub_strlen(name)
+    when n > 5:
+        let tail: Ptr = ptr_add(name, n - 5)
+        when hub_str_eq(tail, ".json" as Ptr) == true:
+            return hub_format("%s" as Ptr, name) as Ptr
+    return hub_format("%s/resource/themes/%s.json" as Ptr, GM_ROOT_DIR, name) as Ptr
+
+fn gm_res_path(rel: Ptr) -> Ptr:
+    when rel == 0 as Ptr || hub_strlen(rel) == 0:
+        return 0 as Ptr
+    when gm_has_slash(rel) != 0:
+        return hub_format("%s" as Ptr, rel) as Ptr
+    return hub_format("%s/%s" as Ptr, GM_ROOT_DIR, rel) as Ptr
+
+# ----------------------------------------------------------------
+# 五、初始化 / 收尾
+# ----------------------------------------------------------------
+fn guimcp_init(root: Ptr, theme: Ptr, font: Ptr, icons: Ptr, w: I32, h: I32) -> I32:
+    when GM_INIT != 0:
+        return 0
+    GM_ROOT_DIR = gm_root_dir()
+    when root != 0 as Ptr && hub_strlen(root) > 0:
+        when GM_ROOT_DIR != 0 as Ptr:
+            ptr_free(GM_ROOT_DIR)
+        GM_ROOT_DIR = hub_format("%s" as Ptr, root) as Ptr
+    GM_W = w
+    when GM_W < 64:
+        GM_W = GM_DEF_W
+    when GM_W > GM_MAX_W:
+        GM_W = GM_MAX_W
+    GM_H = h
+    when GM_H < 64:
+        GM_H = GM_DEF_H
+    when GM_H > GM_MAX_H:
+        GM_H = GM_MAX_H
+    let lv: Ptr = hub_getenv("GUIMCP_LOG" as Ptr)
+    when lv != 0 as Ptr && hub_strlen(lv) > 0:
+        when hub_str_eq(lv, "0" as Ptr) != true:
+            GM_LOG = 1
+    # 字体
+    let fp: Ptr = font
+    when fp == 0 as Ptr || hub_strlen(fp) == 0:
+        fp = hub_format("%s/resource/LXGWWenKai-Regular.ttf" as Ptr, GM_ROOT_DIR) as Ptr
+    GM_TTF = hub_ttf_load(fp)
+    when hub_ttf_ok(GM_TTF) == 0:
+        return 1
+    GM_TTFBOX = ptr_calloc(1 as U64, sizeof(HubTtf) as U64)
+    when GM_TTFBOX == 0 as Ptr:
+        return 1
+    *(GM_TTFBOX as *HubTtf) = GM_TTF
+    GM_REND = hub_font_render_create(GM_TTFBOX, GM_FT_PX)
+    when GM_REND == 0 as Ptr:
+        return 2
+    let atlas: HubImage = hub_image_create(GM_FONT_W, GM_FONT_H, 1 as U8, 8 as U8, HUB_IMG_FMT_GRAY as U8)
+    when atlas.pixels.data == 0 as Ptr:
+        return 2
+    let hf: HubFont = hub_font_create(atlas, GM_FT_PX as U16, (GM_FT_PX + 6) as U16)
+    GM_FONT = ptr_calloc(1 as U64, HUB_FONT_SIZE as U64)
+    when GM_FONT == 0 as Ptr:
+        return 3
+    *(GM_FONT as *HubFont) = hf
+    GM_BAKER = ptr_calloc(1 as U64, HUB_GLYPH_BAKER_SIZE as U64)
+    when GM_BAKER == 0 as Ptr:
+        return 3
+    when hub_font_baker_create(GM_FONT, GM_REND, GM_BAKER) != 0:
+        return 3
+    # 图标库
+    let ip: Ptr = icons
+    when ip == 0 as Ptr || hub_strlen(ip) == 0:
+        ip = hub_format("%s/resource/icons.json" as Ptr, GM_ROOT_DIR) as Ptr
+    GM_STORE = ptr_calloc(1 as U64, sizeof(GuiIconStore) as U64)
+    when GM_STORE == 0 as Ptr:
+        return 4
+    when gui_icon_load(ip, GM_STORE) != GUI_ERR_OK:
+        return 4
+    gui_icon_set_current(GM_STORE)
+    # 控件表 / 绘制表 / 交互表
+    when widget_ops_load() != GUI_ERR_OK:
+        return 5
+    when gui_surface_install_draws() != GUI_ERR_OK:
+        return 6
+    when gui_interact_install() != GUI_ERR_OK:
+        return 7
+    # 主题
+    GM_FSTY = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+    when GM_FSTY == 0 as Ptr:
+        return 8
+    let trc: I32 = gm_theme_load(theme)
+    when trc != 0:
+        return 8
+    when gui_surface_set_font_source(GM_TTFBOX) != GUI_ERR_OK:
+        return 9
+    when gui_surface_set_baker(GM_BAKER) != GUI_ERR_OK:
+        return 9
+    GM_INIT = 1
+    return 0
+
+fn guimcp_free() -> Void:
+    when GM_ROOT != 0 as Ptr:
+        widget_tree_free(GM_ROOT)
+        GM_ROOT = 0 as Ptr
+    gui_frame_release_model()
+    when GM_FRAME != 0 as Ptr:
+        ptr_free(GM_FRAME)
+        GM_FRAME = 0 as Ptr
+    when GM_THEME != 0 as Ptr:
+        gui_theme_free(GM_THEME)
+        ptr_free(GM_THEME)
+        GM_THEME = 0 as Ptr
+    when GM_STORE != 0 as Ptr:
+        gui_icon_free(GM_STORE)
+        ptr_free(GM_STORE)
+        GM_STORE = 0 as Ptr
+    when GM_FONT != 0 as Ptr:
+        hub_font_free(*(GM_FONT as *HubFont))
+        ptr_free(GM_FONT)
+        GM_FONT = 0 as Ptr
+    when GM_BAKER != 0 as Ptr:
+        ptr_free(GM_BAKER)
+        GM_BAKER = 0 as Ptr
+    when GM_REND != 0 as Ptr:
+        hub_font_render_free(GM_REND)
+        GM_REND = 0 as Ptr
+    when GM_TTFBOX != 0 as Ptr:
+        hub_ttf_free(*(GM_TTFBOX as *HubTtf))
+        ptr_free(GM_TTFBOX)
+        GM_TTFBOX = 0 as Ptr
+    when GM_FSTY != 0 as Ptr:
+        ptr_free(GM_FSTY)
+        GM_FSTY = 0 as Ptr
+    when GM_ROOT_DIR != 0 as Ptr:
+        ptr_free(GM_ROOT_DIR)
+        GM_ROOT_DIR = 0 as Ptr
+    when GM_THEME_NAME != 0 as Ptr:
+        ptr_free(GM_THEME_NAME)
+        GM_THEME_NAME = 0 as Ptr
+    GM_INIT = 0
+    return
+
+# ----------------------------------------------------------------
+# 六、主题
+# ----------------------------------------------------------------
+fn gm_theme_load(name: Ptr) -> I32:
+    let use: Ptr = name
+    when use == 0 as Ptr || hub_strlen(use) == 0:
+        use = "webadmin" as Ptr
+    when GM_THEME != 0 as Ptr && GM_THEME_NAME != 0 as Ptr:
+        when hub_str_eq(GM_THEME_NAME, use) == true:
+            return 0
+    let path: Ptr = gm_theme_path(use)
+    let raw: Ptr = hub_readfile(path) as Ptr
+    ptr_free(path)
+    when raw == 0 as Ptr || hub_strlen(raw) == 0:
+        when raw != 0 as Ptr:
+            ptr_free(raw)
+        return -1
+    let th: Ptr = ptr_calloc(1 as U64, sizeof(GuiTheme) as U64)
+    when th == 0 as Ptr:
+        ptr_free(raw)
+        return -2
+    let rc: I32 = gui_theme_parse(raw, th)
+    ptr_free(raw)
+    when rc != 0:
+        ptr_free(th)
+        return rc
+    let old: Ptr = GM_THEME
+    GM_THEME = th
+    when GM_THEME_NAME != 0 as Ptr:
+        ptr_free(GM_THEME_NAME)
+    GM_THEME_NAME = hub_format("%s" as Ptr, use) as Ptr
+    gui_theme_set_current(th)
+    when old != 0 as Ptr:
+        gui_theme_free(old)
+        ptr_free(old)
+    gui_theme_base(th, GM_FSTY)
+    gui_surface_set_frame(GM_FONT, GM_FSTY)
+    return 0
+
+# ----------------------------------------------------------------
+# 七、帧文本：对象 / JSON 串 / 文件路径
+# ----------------------------------------------------------------
+fn gm_looks_json(t: Ptr) -> I32:
+    when t == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(t, i)) as I32
+        when c == 32 || c == 9 || c == 10 || c == 13:
+            i = i + 1
+        else:
+            when c == 123 || c == 91:
+                return 1
+            return 0
+    return 0
+
+# 返回堆上文本（调用方 ptr_free）；out_owned 恒为 1。失败回 0。
+fn gm_frame_text(a: Ptr, ah: U64, key: Ptr) -> Ptr:
+    let h: U64 = gm_field(a, ah, key)
+    when h == 0 as U64:
+        return 0 as Ptr
+    let k: U8 = ir_kind(a, h)
+    when k == IR_KIND_TEXT:
+        let t: Ptr = ir_text_of(a, h)
+        when gm_looks_json(t) != 0:
+            return hub_format("%s" as Ptr, t) as Ptr
+        let raw: Ptr = hub_readfile(t) as Ptr
+        return raw
+    when k == IR_KIND_MAP || k == IR_KIND_SEQ:
+        let s: HubSlice = slice_create(1, 1024)
+        json_enc_node(s, a, h)
+        let _z: I32 = slice_wbyte(s, 0)
+        let v: HubSlice = s
+        return v.data
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 八、准备：解帧 + 布局
+# ----------------------------------------------------------------
+fn gm_prepared_new() -> Ptr:
+    let p: Ptr = ptr_calloc(1 as U64, 32 as U64)
+    return p
+
+fn gm_prepared_free(p: Ptr) -> Void:
+    when p == 0 as Ptr:
+        return
+    let fr: Ptr = ptr_read_ptr(p)
+    let lay: Ptr = ptr_read_ptr(ptr_add(p, 8))
+    when fr != 0 as Ptr:
+        let root: Ptr = (*(fr as *GuiFrame)).root
+        when root != 0 as Ptr:
+            widget_tree_free(root)
+        gui_frame_release_model()
+        ptr_free(fr)
+        # 全局现场必须跟着清：GM_ROOT/GM_FRAME 借的是这一帧的内存，留着就是悬空指针，
+        # 下一次 prepare 或进程收尾会再 free 一次（实测 double free / abort）。
+        when GM_FRAME == fr:
+            GM_FRAME = 0 as Ptr
+        when GM_ROOT == root:
+            GM_ROOT = 0 as Ptr
+    when lay != 0 as Ptr:
+        gui_layout_free(lay)
+    ptr_free(p)
+    return
+
+fn gm_prepare(frame_text: Ptr, theme: Ptr, w: I32, h: I32) -> Ptr:
+    let p: Ptr = gm_prepared_new()
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    when frame_text == 0 as Ptr:
+        ptr_write_i32(ptr_add(p, 24), -201)
+        return p
+    let trc: I32 = gm_theme_load(theme)
+    when trc != 0:
+        ptr_write_i32(ptr_add(p, 24), trc)
+        return p
+    # 旧帧先走：树借模型的文本，先放树再放模型
+    when GM_ROOT != 0 as Ptr:
+        widget_tree_free(GM_ROOT)
+        GM_ROOT = 0 as Ptr
+    gui_frame_release_model()
+    when GM_FRAME != 0 as Ptr:
+        ptr_free(GM_FRAME)
+        GM_FRAME = 0 as Ptr
+    let fr: Ptr = ptr_calloc(1 as U64, sizeof(GuiFrame) as U64)
+    when fr == 0 as Ptr:
+        ptr_write_i32(ptr_add(p, 24), -1)
+        return p
+    let rc: I32 = gui_frame_parse(frame_text, fr)
+    when rc != 0:
+        ptr_write_i32(ptr_add(p, 24), rc)
+        ptr_write_i32(ptr_add(p, 28), gui_frame_err_offset())
+        ptr_free(fr)
+        return p
+    let root: Ptr = (*(fr as *GuiFrame)).root
+    when root == 0 as Ptr:
+        ptr_write_i32(ptr_add(p, 24), -204)
+        ptr_free(fr)
+        return p
+    let cap: I32 = A2UI_NODE_MAX
+    let sp: Ptr = ptr_calloc(cap as U64, LAY_SPEC_SIZE as U64)
+    when sp == 0 as Ptr:
+        ptr_write_i32(ptr_add(p, 24), -1)
+        ptr_free(fr)
+        return p
+    let n: I32 = gui_frame_specs(fr, sp, cap)
+    when n <= 0:
+        ptr_free(sp)
+        ptr_write_i32(ptr_add(p, 24), -207)
+        ptr_free(fr)
+        return p
+    let cell: Ptr = ptr_calloc(8 as U64, 1 as U64)
+    when cell == 0 as Ptr:
+        ptr_free(sp)
+        ptr_write_i32(ptr_add(p, 24), -1)
+        ptr_free(fr)
+        return p
+    let lrc: I32 = gui_layout_solve(root, sp, n, w, h, cell)
+    let lay: Ptr = ptr_read_ptr(cell)
+    ptr_free(cell)
+    ptr_free(sp)
+    when lrc != GUI_ERR_OK:
+        ptr_write_i32(ptr_add(p, 24), lrc)
+        ptr_free(fr)
+        return p
+    ptr_write_ptr(p, fr)
+    ptr_write_ptr(ptr_add(p, 8), lay)
+    ptr_write_ptr(ptr_add(p, 16), GM_THEME)
+    ptr_write_i32(ptr_add(p, 24), 0)
+    GM_ROOT = root
+    GM_FRAME = fr
+    return p
+
+# ----------------------------------------------------------------
+# 九、绘制
+# ----------------------------------------------------------------
+fn gm_paint(p: Ptr, w: I32, h: I32) -> Ptr:
+    let out: Ptr = ptr_calloc(1 as U64, 40 as U64)
+    when out == 0 as Ptr:
+        return 0 as Ptr
+    let fr: Ptr = ptr_read_ptr(p)
+    when fr == 0 as Ptr:
+        ptr_write_i32(ptr_add(out, 8), -201)
+        return out
+    let s: Ptr = gui_surface_create(w, h, 4 as U8, 8 as U8, HUB_IMG_FMT_RGBA as U8)
+    when s == 0 as Ptr:
+        ptr_write_i32(ptr_add(out, 8), -1)
+        return out
+    let base: GuiStyle = *(GM_FSTY as *GuiStyle)
+    gui_surface_fill(s, hub_color_unpack_rgba(base.bg))
+    gui_text_zero_rows_reset()
+    let rc: I32 = gui_surface_paint(s, (*(fr as *GuiFrame)).root)
+    ptr_write_ptr(out, s)
+    ptr_write_i32(ptr_add(out, 8), rc)
+    ptr_write_i32(ptr_add(out, 12), gui_surface_painted(s))
+    ptr_write_i32(ptr_add(out, 16), gui_surface_skipped(s))
+    ptr_write_i32(ptr_add(out, 20), gui_surface_clipped(s))
+    ptr_write_i32(ptr_add(out, 24), gui_surface_frames(s))
+    ptr_write_i32(ptr_add(out, 28), gui_text_zero_rows_tall())
+    ptr_write_i32(ptr_add(out, 32), gui_text_zero_rows_short())
+    return out
+
+fn gm_painted_free(p: Ptr) -> Void:
+    when p == 0 as Ptr:
+        return
+    let s: Ptr = ptr_read_ptr(p)
+    when s != 0 as Ptr:
+        gui_surface_free(s)
+    ptr_free(p)
+    return
+
+# ----------------------------------------------------------------
+# 十、盒子 / 文本遍历（inspect 与回执共用）
+# ----------------------------------------------------------------
+fn gm_kind_name(w: Ptr) -> Ptr:
+    let ops: Ptr = widget_ops_row_for(w)
+    when ops == 0 as Ptr:
+        return "?" as Ptr
+    return (*(ops as *WidgetOps)).name
+
+fn gm_is_input(w: Ptr) -> I32:
+    let nm: Ptr = gm_kind_name(w)
+    when hub_str_eq(nm, "input_line" as Ptr) == true:
+        return 1
+    when hub_str_eq(nm, "input_multi" as Ptr) == true:
+        return 1
+    return 0
+
+fn gm_text_src(w: Ptr) -> Ptr:
+    when gm_is_input(w) != 0:
+        return gui_input_src(w)
+    return (*(w as *Widget)).text
+
+fn gm_box_one(out: HubSlice, w: Ptr) -> Void:
+    let v: Widget = *(w as *Widget)
+    gm_ps(out, "{\"id\":" as Ptr)
+    when v.node_id != 0 as Ptr:
+        json_write_quoted(out, v.node_id)
+    else:
+        gm_ps(out, "null" as Ptr)
+    gm_ps(out, ",\"kind\":" as Ptr)
+    json_write_quoted(out, gm_kind_name(w))
+    gm_ps(out, hub_format(",\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"visible\":%d,\"enabled\":%d,\"value\":%lld" as Ptr,
+        v.box_x, v.box_y, v.box_w, v.box_h, v.visible as I32, v.enabled as I32, v.value) as Ptr)
+    let txt: Ptr = gm_text_src(w)
+    when txt != 0 as Ptr:
+        gm_ps(out, ",\"text\":" as Ptr)
+        json_write_quoted(out, txt)
+    gm_ps(out, "}" as Ptr)
+    return
+
+fn gm_box_walk(out: HubSlice, w: Ptr, first: Ptr) -> Void:
+    when w == 0 as Ptr:
+        return
+    when ptr_read_i32(first) == 0:
+        let _c: I32 = slice_wbyte(out, 0x2C)
+    ptr_write_i32(first, 0)
+    gm_box_one(out, w)
+    let c: Ptr = widget_first_child(w)
+    loop:
+        when c == 0 as Ptr:
+            break
+        gm_box_walk(out, c, first)
+        c = widget_next(c)
+    return
+
+fn gm_box_array(out: HubSlice, root: Ptr) -> Void:
+    let _o: I32 = slice_wbyte(out, 0x5B)
+    let first: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when first != 0 as Ptr:
+        ptr_write_i32(first, 1)
+        gm_box_walk(out, root, first)
+        ptr_free(first)
+    let _c: I32 = slice_wbyte(out, 0x5D)
+    return
+
+fn gm_text_one(out: HubSlice, w: Ptr) -> Void:
+    let v: Widget = *(w as *Widget)
+    let txt: Ptr = gm_text_src(w)
+    when txt == 0 as Ptr:
+        return
+    gm_ps(out, "{\"id\":" as Ptr)
+    when v.node_id != 0 as Ptr:
+        json_write_quoted(out, v.node_id)
+    else:
+        gm_ps(out, "null" as Ptr)
+    gm_ps(out, ",\"text\":" as Ptr)
+    json_write_quoted(out, txt)
+    gm_ps(out, "}" as Ptr)
+    return
+
+fn gm_text_walk(out: HubSlice, w: Ptr, first: Ptr) -> Void:
+    when w == 0 as Ptr:
+        return
+    let v: Widget = *(w as *Widget)
+    when gm_text_src(w) != 0 as Ptr:
+        when ptr_read_i32(first) == 0:
+            let _c: I32 = slice_wbyte(out, 0x2C)
+        ptr_write_i32(first, 0)
+        gm_text_one(out, w)
+    let c: Ptr = widget_first_child(w)
+    loop:
+        when c == 0 as Ptr:
+            break
+        gm_text_walk(out, c, first)
+        c = widget_next(c)
+    return
+
+fn gm_text_array(out: HubSlice, root: Ptr) -> Void:
+    let _o: I32 = slice_wbyte(out, 0x5B)
+    let first: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when first != 0 as Ptr:
+        ptr_write_i32(first, 1)
+        gm_text_walk(out, root, first)
+        ptr_free(first)
+    let _c: I32 = slice_wbyte(out, 0x5D)
+    return
+
+fn gm_depth(w: Ptr) -> I32:
+    when w == 0 as Ptr:
+        return 0
+    let d: I32 = 0
+    let c: Ptr = widget_first_child(w)
+    loop:
+        when c == 0 as Ptr:
+            break
+        let cd: I32 = gm_depth(c) + 1
+        when cd > d:
+            d = cd
+        c = widget_next(c)
+    return d
+
+# ----------------------------------------------------------------
+# 十一、渲染结果
+# ----------------------------------------------------------------
+fn gm_result_new() -> Ptr:
+    let r: Ptr = ptr_calloc(1 as U64, 72 as U64)
+    return r
+
+fn gm_result_free(r: Ptr) -> Void:
+    when r == 0 as Ptr:
+        return
+    let png: HubSlice = *(r as *HubSlice)
+    when png.data != 0 as Ptr:
+        slice_free(png)
+    let meta: Ptr = ptr_read_ptr(ptr_add(r, 56))
+    when meta != 0 as Ptr:
+        ptr_free(meta)
+    ptr_free(r)
+    return
+
+fn gm_save_bytes(path: Ptr, data: Ptr, n: I32) -> I32:
+    let f: Ptr = hub_fopen(path, "wb" as Ptr)
+    when f == 0 as Ptr:
+        return -1
+    hub_fwrite(data, 1 as U64, n as U64, f)
+    hub_fclose(f)
+    return 0
+
+fn gm_render_result(p: Ptr, w: I32, h: I32, out_path: Ptr, boxes: I32, text: I32) -> Ptr:
+    let r: Ptr = gm_result_new()
+    when r == 0 as Ptr:
+        return 0 as Ptr
+    let painted: Ptr = gm_paint(p, w, h)
+    when painted == 0 as Ptr:
+        ptr_write_i32(ptr_add(r, 64), -1)
+        return r
+    let rc: I32 = ptr_read_i32(ptr_add(painted, 8))
+    when rc < 0:
+        ptr_write_i32(ptr_add(r, 64), rc)
+        gm_painted_free(painted)
+        return r
+    let s: Ptr = ptr_read_ptr(painted)
+    let img: HubImage = *(gui_surface_pixels(s) as *HubImage)
+    let png: HubSlice = png_encode(img)
+    when png.data == 0 as Ptr || png.len as I32 <= 0:
+        slice_free(png)
+        ptr_write_i32(ptr_add(r, 64), -2)
+        gm_painted_free(painted)
+        return r
+    let saved: Ptr = "null" as Ptr
+    when out_path != 0 as Ptr:
+        let src: I32 = gm_save_bytes(out_path, png.data, png.len as I32)
+        when src == 0:
+            saved = hub_format("\"%s\"" as Ptr, out_path) as Ptr
+        else:
+            saved = "\"write_failed\"" as Ptr
+    let fr: Ptr = ptr_read_ptr(p)
+    let fv: GuiFrame = *(fr as *GuiFrame)
+    let meta: HubSlice = slice_create(1, 512)
+    gm_ps(meta, "{\"ok\":true,\"w\":" as Ptr)
+    gm_pi(meta, w)
+    gm_ps(meta, ",\"h\":" as Ptr)
+    gm_pi(meta, h)
+    gm_ps(meta, ",\"png_bytes\":" as Ptr)
+    gm_pi(meta, png.len as I32)
+    gm_ps(meta, ",\"page\":" as Ptr)
+    when fv.page != 0 as Ptr:
+        json_write_quoted(meta, fv.page)
+    else:
+        gm_ps(meta, "null" as Ptr)
+    gm_ps(meta, ",\"rev\":" as Ptr)
+    gm_ps(meta, hub_format("%u" as Ptr, fv.rev) as Ptr)
+    gm_ps(meta, ",\"nodes\":" as Ptr)
+    gm_pi(meta, fv.nodes)
+    gm_ps(meta, ",\"painted\":" as Ptr)
+    gm_pi(meta, ptr_read_i32(ptr_add(painted, 12)))
+    gm_ps(meta, ",\"skipped\":" as Ptr)
+    gm_pi(meta, ptr_read_i32(ptr_add(painted, 16)))
+    gm_ps(meta, ",\"clipped\":" as Ptr)
+    gm_pi(meta, ptr_read_i32(ptr_add(painted, 20)))
+    gm_ps(meta, ",\"frames\":" as Ptr)
+    gm_pi(meta, ptr_read_i32(ptr_add(painted, 24)))
+    gm_ps(meta, ",\"zero_rows\":{\"tall\":" as Ptr)
+    gm_pi(meta, ptr_read_i32(ptr_add(painted, 28)))
+    gm_ps(meta, ",\"short\":" as Ptr)
+    gm_pi(meta, ptr_read_i32(ptr_add(painted, 32)))
+    gm_ps(meta, "},\"saved\":" as Ptr)
+    gm_ps(meta, saved)
+    when boxes != 0:
+        gm_ps(meta, ",\"boxes\":" as Ptr)
+        gm_box_array(meta, fv.root)
+    when text != 0:
+        gm_ps(meta, ",\"text\":" as Ptr)
+        gm_text_array(meta, fv.root)
+    gm_ps(meta, "}" as Ptr)
+    let _z: I32 = slice_wbyte(meta, 0)
+    let mv: HubSlice = meta
+    *(r as *HubSlice) = png
+    ptr_write_ptr(ptr_add(r, 56), mv.data)
+    ptr_write_i32(ptr_add(r, 64), 0)
+    gm_painted_free(painted)
+    return r
+
+# ----------------------------------------------------------------
+# 十二、validate / inspect
+# ----------------------------------------------------------------
+# 预检：在 gui_frame_parse 之前把最常见的形状错误说清楚。
+# gui_frame 的错误码只有 -204/-207/-226，模型看到「rc=-204」不知道改哪一格；
+# 这里逐节点点名 l/s 的键与值，回一句「node card: l.valign 不是布局键，valign 属于 s」。
+fn gm_precheck_err(out: HubSlice, nid: Ptr, where: Ptr, key: Ptr, got: Ptr, hint: Ptr) -> I32:
+    gm_ps(out, "{\"ok\":false,\"node\":" as Ptr)
+    when nid != 0 as Ptr:
+        json_write_quoted(out, nid)
+    else:
+        gm_ps(out, "null" as Ptr)
+    gm_ps(out, ",\"where\":" as Ptr)
+    json_write_quoted(out, where)
+    gm_ps(out, ",\"key\":" as Ptr)
+    json_write_quoted(out, key)
+    gm_ps(out, ",\"got\":" as Ptr)
+    when got != 0 as Ptr:
+        json_write_quoted(out, got)
+    else:
+        gm_ps(out, "null" as Ptr)
+    gm_ps(out, ",\"hint\":" as Ptr)
+    json_write_quoted(out, hint)
+    gm_ps(out, "}" as Ptr)
+    return 1
+
+fn gm_precheck_kind(a: Ptr, h: U64, want: I32) -> I32:
+    when h == 0 as U64:
+        return 0
+    when ir_kind(a, h) != want:
+        return 1
+    return 0
+
+fn gm_precheck_l(a: Ptr, lh: U64, nid: Ptr, out: HubSlice) -> I32:
+    when lh == 0 as U64:
+        return 0
+    when ir_kind(a, lh) != IR_KIND_MAP:
+        return gm_precheck_err(out, nid, "l" as Ptr, "" as Ptr, "not an object" as Ptr, "l must be an object" as Ptr)
+    let n: I32 = ir_child_count(a, lh) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, lh, i)
+        let kh: U64 = ir_child_at(a, pr, 0)
+        let vh: U64 = ir_child_at(a, pr, 1)
+        let key: Ptr = ir_text_of(a, kh)
+        when hub_str_eq(key, "dir" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_TEXT as I32) != 0:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, "not a string" as Ptr, "dir: \"v\"|\"h\"|\"rtl\"" as Ptr)
+            let dv: Ptr = ir_text_of(a, vh)
+            when hub_str_eq(dv, "v" as Ptr) != true && hub_str_eq(dv, "h" as Ptr) != true && hub_str_eq(dv, "rtl" as Ptr) != true:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, dv, "dir: \"v\"|\"h\"|\"rtl\"" as Ptr)
+        else when hub_str_eq(key, "align" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_TEXT as I32) != 0:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, "not a string" as Ptr, "align: \"start\"|\"center\"|\"end\"" as Ptr)
+            let av: Ptr = ir_text_of(a, vh)
+            when hub_str_eq(av, "start" as Ptr) != true && hub_str_eq(av, "center" as Ptr) != true && hub_str_eq(av, "end" as Ptr) != true:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, av, "align: \"start\"|\"center\"|\"end\"" as Ptr)
+        else when hub_str_eq(key, "grow" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_TEXT as I32) != 0:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, "not a string" as Ptr, "grow: \"fix\"|\"fit\"|\"fill\" (never an integer)" as Ptr)
+            let gv: Ptr = ir_text_of(a, vh)
+            when hub_str_eq(gv, "fix" as Ptr) != true && hub_str_eq(gv, "fit" as Ptr) != true && hub_str_eq(gv, "fill" as Ptr) != true:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, gv, "grow: \"fix\"|\"fit\"|\"fill\"" as Ptr)
+        else when hub_str_eq(key, "gap" as Ptr) == true || hub_str_eq(key, "basis" as Ptr) == true || hub_str_eq(key, "cross" as Ptr) == true || hub_str_eq(key, "cols" as Ptr) == true || hub_str_eq(key, "x" as Ptr) == true || hub_str_eq(key, "y" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_INT as I32) != 0:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, "not an integer" as Ptr, "basis/cross/gap/cols/x/y are integers; cross:0 = fill" as Ptr)
+        else when hub_str_eq(key, "margin" as Ptr) == true:
+            when ir_kind(a, vh) == IR_KIND_INT:
+                # ok
+            else when ir_kind(a, vh) == IR_KIND_SEQ:
+                when ir_child_count(a, vh) != 4 as U32:
+                    return gm_precheck_err(out, nid, "l" as Ptr, key, "array length != 4" as Ptr, "margin: int or [l,t,r,b]" as Ptr)
+            else:
+                return gm_precheck_err(out, nid, "l" as Ptr, key, "not int/array" as Ptr, "margin: int or [l,t,r,b]" as Ptr)
+        else:
+            return gm_precheck_err(out, nid, "l" as Ptr, key, "unknown layout key" as Ptr, "l keys: dir,align,grow,gap,basis,cross,margin,cols,x,y (valign belongs in s)" as Ptr)
+        i = i + 1
+    return 0
+
+fn gm_precheck_s(a: Ptr, sh: U64, nid: Ptr, out: HubSlice) -> I32:
+    when sh == 0 as U64:
+        return 0
+    when ir_kind(a, sh) != IR_KIND_MAP:
+        return gm_precheck_err(out, nid, "s" as Ptr, "" as Ptr, "not an object" as Ptr, "s must be an object" as Ptr)
+    let n: I32 = ir_child_count(a, sh) as I32
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let pr: U64 = ir_child_at(a, sh, i)
+        let kh: U64 = ir_child_at(a, pr, 0)
+        let vh: U64 = ir_child_at(a, pr, 1)
+        let key: Ptr = ir_text_of(a, kh)
+        let known: I32 = 0
+        let j: I32 = 0
+        let kn: I32 = gui_theme_style_key_n()
+        loop:
+            when j >= kn:
+                break
+            when hub_str_eq(gui_theme_style_key_at(j), key) == true:
+                known = 1
+                break
+            j = j + 1
+        when known == 0:
+            return gm_precheck_err(out, nid, "s" as Ptr, key, "unknown style key" as Ptr, "call themes for the valid style keys" as Ptr)
+        when hub_str_eq(key, "align" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_TEXT as I32) != 0:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, "not a string" as Ptr, "align: \"start\"|\"center\"|\"end\"" as Ptr)
+            let sav: Ptr = ir_text_of(a, vh)
+            when hub_str_eq(sav, "start" as Ptr) != true && hub_str_eq(sav, "center" as Ptr) != true && hub_str_eq(sav, "end" as Ptr) != true:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, sav, "align: \"start\"|\"center\"|\"end\"" as Ptr)
+        else when hub_str_eq(key, "valign" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_TEXT as I32) != 0:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, "not a string" as Ptr, "valign: \"top\"|\"middle\"|\"bottom\" (never \"center\")" as Ptr)
+            let svv: Ptr = ir_text_of(a, vh)
+            when hub_str_eq(svv, "top" as Ptr) != true && hub_str_eq(svv, "middle" as Ptr) != true && hub_str_eq(svv, "bottom" as Ptr) != true:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, svv, "valign: \"top\"|\"middle\"|\"bottom\" (never \"center\")" as Ptr)
+        else when hub_str_eq(key, "overflow" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_TEXT as I32) != 0:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, "not a string" as Ptr, "overflow: \"clip\"|\"ellipsis\"" as Ptr)
+            let ov: Ptr = ir_text_of(a, vh)
+            when hub_str_eq(ov, "clip" as Ptr) != true && hub_str_eq(ov, "ellipsis" as Ptr) != true:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, ov, "overflow: \"clip\"|\"ellipsis\"" as Ptr)
+        else when hub_str_eq(key, "pad" as Ptr) == true:
+            when ir_kind(a, vh) != IR_KIND_SEQ || ir_child_count(a, vh) != 4 as U32:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, "not [l,t,r,b]" as Ptr, "pad: [l,t,r,b] four integers" as Ptr)
+        else when hub_str_eq(key, "bg" as Ptr) == true || hub_str_eq(key, "fg" as Ptr) == true || hub_str_eq(key, "border" as Ptr) == true || hub_str_eq(key, "accent" as Ptr) == true:
+            when gm_precheck_kind(a, vh, IR_KIND_TEXT as I32) != 0:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, "not a string" as Ptr, "color: \"#RRGGBB\"|\"#RRGGBBAA\"|tone name" as Ptr)
+        else:
+            when gm_precheck_kind(a, vh, IR_KIND_INT as I32) != 0:
+                return gm_precheck_err(out, nid, "s" as Ptr, key, "not an integer" as Ptr, "border_w/radius/font_px/line_px/rows/icon are integers" as Ptr)
+        i = i + 1
+    return 0
+
+fn gm_precheck_node(a: Ptr, node: U64, out: HubSlice) -> I32:
+    when node == 0 as U64:
+        return 0
+    when ir_kind(a, node) != IR_KIND_MAP:
+        return gm_precheck_err(out, 0 as Ptr, "node" as Ptr, "" as Ptr, "not an object" as Ptr, "each node must be an object" as Ptr)
+    let th: U64 = ir_map_find(a, node, "t" as Ptr)
+    when th == 0 as U64 || ir_kind(a, th) != IR_KIND_TEXT:
+        return gm_precheck_err(out, 0 as Ptr, "node" as Ptr, "t" as Ptr, "missing/not a string" as Ptr, "t is the widget kind" as Ptr)
+    let kind: Ptr = ir_text_of(a, th)
+    when widget_find_ops_by_name(kind) == 0 as Ptr:
+        return gm_precheck_err(out, 0 as Ptr, "node" as Ptr, "t" as Ptr, kind, "unknown kind; call help for the kind list" as Ptr)
+    let ih: U64 = ir_map_find(a, node, "i" as Ptr)
+    let nid: Ptr = 0 as Ptr
+    when ih != 0 as U64 && ir_kind(a, ih) == IR_KIND_TEXT:
+        nid = ir_text_of(a, ih)
+    let lh: U64 = ir_map_find(a, node, "l" as Ptr)
+    let rc: I32 = gm_precheck_l(a, lh, nid, out)
+    when rc != 0:
+        return rc
+    let sh: U64 = ir_map_find(a, node, "s" as Ptr)
+    rc = gm_precheck_s(a, sh, nid, out)
+    when rc != 0:
+        return rc
+    let vh: U64 = ir_map_find(a, node, "v" as Ptr)
+    when vh != 0 as U64:
+        when ir_kind(a, vh) != IR_KIND_TEXT && ir_kind(a, vh) != IR_KIND_INT:
+            return gm_precheck_err(out, nid, "node" as Ptr, "v" as Ptr, "not text/int" as Ptr, "v is text for label/button, int for progress/select/..." as Ptr)
+    let kh: U64 = ir_map_find(a, node, "k" as Ptr)
+    when kh != 0 as U64:
+        when ir_kind(a, kh) != IR_KIND_SEQ:
+            return gm_precheck_err(out, nid, "node" as Ptr, "k" as Ptr, "not an array" as Ptr, "k is an array of child nodes" as Ptr)
+        let cn: I32 = ir_child_count(a, kh) as I32
+        let ci: I32 = 0
+        loop:
+            when ci >= cn:
+                break
+            rc = gm_precheck_node(a, ir_child_at(a, kh, ci), out)
+            when rc != 0:
+                return rc
+            ci = ci + 1
+    return 0
+
+fn gm_precheck_json(frame_text: Ptr) -> Ptr:
+    let out: HubSlice = slice_create(1, 512)
+    when frame_text == 0 as Ptr:
+        gm_ps(out, "{\"ok\":false,\"node\":null,\"where\":\"frame\",\"key\":\"\",\"got\":\"missing\",\"hint\":\"frame is required\"}" as Ptr)
+        let _z: I32 = slice_wbyte(out, 0)
+        let v: HubSlice = out
+        return v.data
+    let m: Ptr = json_decode(frame_text, hub_strlen(frame_text))
+    when m == 0 as Ptr:
+        gm_ps(out, "{\"ok\":false,\"node\":null,\"where\":\"frame\",\"key\":\"\",\"got\":\"bad json\",\"hint\":\"the frame is not valid JSON\"}" as Ptr)
+        let _z2: I32 = slice_wbyte(out, 0)
+        let v2: HubSlice = out
+        return v2.data
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let tr: U64 = ir_map_find(a, root, "tree" as Ptr)
+    when tr == 0 as U64:
+        gm_ps(out, "{\"ok\":false,\"node\":null,\"where\":\"frame\",\"key\":\"tree\",\"got\":\"missing\",\"hint\":\"frame needs a tree\"}" as Ptr)
+    else:
+        let rc: I32 = gm_precheck_node(a, tr, out)
+        when rc == 0:
+            gm_ps(out, "{\"ok\":true}" as Ptr)
+    ir_model_free(m)
+    ptr_free(m)
+    let _z3: I32 = slice_wbyte(out, 0)
+    let v3: HubSlice = out
+    return v3.data
+
+fn gm_precheck_failed(js: Ptr) -> I32:
+    when js == 0 as Ptr:
+        return 1
+    return (hub_text_find(js, "\"ok\":false" as Ptr) >= 0) as I32
+
+fn gm_validate_json(frame_text: Ptr) -> Ptr:
+    let out: HubSlice = slice_create(1, 512)
+    when frame_text == 0 as Ptr:
+        gm_ps(out, "{\"ok\":false,\"error\":-201,\"message\":\"missing frame\"}" as Ptr)
+        let _z: I32 = slice_wbyte(out, 0)
+        let v: HubSlice = out
+        return v.data
+    let fr: Ptr = ptr_calloc(1 as U64, sizeof(GuiFrame) as U64)
+    when fr == 0 as Ptr:
+        gm_ps(out, "{\"ok\":false,\"error\":-1}" as Ptr)
+        let _z2: I32 = slice_wbyte(out, 0)
+        let v2: HubSlice = out
+        return v2.data
+    let rc: I32 = gui_frame_parse(frame_text, fr)
+    when rc != 0:
+        gm_ps(out, "{\"ok\":false,\"error\":" as Ptr)
+        gm_pi(out, rc)
+        gm_ps(out, ",\"offset\":" as Ptr)
+        gm_pi(out, gui_frame_err_offset())
+        gm_ps(out, "}" as Ptr)
+        ptr_free(fr)
+        let _z3: I32 = slice_wbyte(out, 0)
+        let v3: HubSlice = out
+        return v3.data
+    let fv: GuiFrame = *(fr as *GuiFrame)
+    gm_ps(out, "{\"ok\":true,\"nodes\":" as Ptr)
+    gm_pi(out, fv.nodes)
+    gm_ps(out, ",\"depth\":" as Ptr)
+    gm_pi(out, gm_depth(fv.root))
+    gm_ps(out, ",\"page\":" as Ptr)
+    when fv.page != 0 as Ptr:
+        json_write_quoted(out, fv.page)
+    else:
+        gm_ps(out, "null" as Ptr)
+    gm_ps(out, ",\"rev\":" as Ptr)
+    gm_ps(out, hub_format("%u" as Ptr, fv.rev) as Ptr)
+    gm_ps(out, ",\"tpl\":" as Ptr)
+    when fv.tpl != 0 as Ptr:
+        json_write_quoted(out, fv.tpl)
+    else:
+        gm_ps(out, "null" as Ptr)
+    gm_ps(out, "}" as Ptr)
+    widget_tree_free(fv.root)
+    gui_frame_release_model()
+    ptr_free(fr)
+    let _z4: I32 = slice_wbyte(out, 0)
+    let v4: HubSlice = out
+    return v4.data
+
+fn gm_inspect_json(p: Ptr, w: I32, h: I32) -> Ptr:
+    let out: HubSlice = slice_create(1, 1024)
+    let painted: Ptr = gm_paint(p, w, h)
+    when painted == 0 as Ptr:
+        gm_ps(out, "{\"ok\":false,\"error\":-1}" as Ptr)
+        let _z: I32 = slice_wbyte(out, 0)
+        let v: HubSlice = out
+        return v.data
+    let fr: Ptr = ptr_read_ptr(p)
+    let fv: GuiFrame = *(fr as *GuiFrame)
+    gm_ps(out, "{\"ok\":true,\"w\":" as Ptr)
+    gm_pi(out, w)
+    gm_ps(out, ",\"h\":" as Ptr)
+    gm_pi(out, h)
+    gm_ps(out, ",\"nodes\":" as Ptr)
+    gm_pi(out, fv.nodes)
+    gm_ps(out, ",\"painted\":" as Ptr)
+    gm_pi(out, ptr_read_i32(ptr_add(painted, 12)))
+    gm_ps(out, ",\"skipped\":" as Ptr)
+    gm_pi(out, ptr_read_i32(ptr_add(painted, 16)))
+    gm_ps(out, ",\"clipped\":" as Ptr)
+    gm_pi(out, ptr_read_i32(ptr_add(painted, 20)))
+    gm_ps(out, ",\"frames\":" as Ptr)
+    gm_pi(out, ptr_read_i32(ptr_add(painted, 24)))
+    gm_ps(out, ",\"zero_rows\":{\"tall\":" as Ptr)
+    gm_pi(out, ptr_read_i32(ptr_add(painted, 28)))
+    gm_ps(out, ",\"short\":" as Ptr)
+    gm_pi(out, ptr_read_i32(ptr_add(painted, 32)))
+    gm_ps(out, "},\"boxes\":" as Ptr)
+    gm_box_array(out, fv.root)
+    gm_ps(out, "}" as Ptr)
+    gm_painted_free(painted)
+    let _z2: I32 = slice_wbyte(out, 0)
+    let v2: HubSlice = out
+    return v2.data
+
+# ----------------------------------------------------------------
+# 十三、themes / icons
+# ----------------------------------------------------------------
+fn gm_theme_name_at(i: I32) -> Ptr:
+    when i == 0:
+        return "webadmin" as Ptr
+    when i == 1:
+        return "modern" as Ptr
+    when i == 2:
+        return "classic" as Ptr
+    return "light" as Ptr
+
+fn gm_kind_name_at(i: I32) -> Ptr:
+    when i == 0:
+        return "button" as Ptr
+    when i == 1:
+        return "input_line" as Ptr
+    when i == 2:
+        return "input_multi" as Ptr
+    when i == 3:
+        return "progress" as Ptr
+    when i == 4:
+        return "list_rows" as Ptr
+    when i == 5:
+        return "table_view" as Ptr
+    when i == 6:
+        return "collapse" as Ptr
+    when i == 7:
+        return "radio_group" as Ptr
+    when i == 8:
+        return "check_group" as Ptr
+    when i == 9:
+        return "select" as Ptr
+    when i == 10:
+        return "slider" as Ptr
+    when i == 11:
+        return "switch" as Ptr
+    when i == 12:
+        return "checkbox" as Ptr
+    when i == 13:
+        return "divider" as Ptr
+    when i == 14:
+        return "image" as Ptr
+    when i == 15:
+        return "modal" as Ptr
+    return "scroll" as Ptr
+
+fn gm_tool_themes(s: HubSlice, a: Ptr, idh: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 2048)
+    gm_ps(out, "{\"themes\":[" as Ptr)
+    let i: I32 = 0
+    let first: I32 = 1
+    loop:
+        when i >= 4:
+            break
+        let path: Ptr = gm_theme_path(gm_theme_name_at(i))
+        let raw: Ptr = hub_readfile(path) as Ptr
+        ptr_free(path)
+        when raw != 0 as Ptr && hub_strlen(raw) > 0:
+            let th: Ptr = ptr_calloc(1 as U64, sizeof(GuiTheme) as U64)
+            when th != 0 as Ptr:
+                let rc: I32 = gui_theme_parse(raw, th)
+                when rc == 0:
+                    let sty: Ptr = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+                    when sty != 0 as Ptr:
+                        when gui_theme_base(th, sty) == GUI_ERR_OK:
+                            let sv: GuiStyle = *(sty as *GuiStyle)
+                            when first == 0:
+                                let _c: I32 = slice_wbyte(out, 0x2C)
+                            first = 0
+                            gm_ps(out, "{\"name\":" as Ptr)
+                            json_write_quoted(out, gm_theme_name_at(i))
+                            let cf: HubColor = hub_color_unpack_rgba(sv.fg)
+                            let cb: HubColor = hub_color_unpack_rgba(sv.bg)
+                            let ca: HubColor = hub_color_unpack_rgba(sv.accent)
+                            let cd: HubColor = hub_color_unpack_rgba(sv.border)
+                            gm_ps(out, ",\"fg\":" as Ptr)
+                            gm_ps(out, hub_format("\"#%02x%02x%02x%02x\"" as Ptr, cf.r as I32, cf.g as I32, cf.b as I32, cf.a as I32) as Ptr)
+                            gm_ps(out, ",\"bg\":" as Ptr)
+                            gm_ps(out, hub_format("\"#%02x%02x%02x%02x\"" as Ptr, cb.r as I32, cb.g as I32, cb.b as I32, cb.a as I32) as Ptr)
+                            gm_ps(out, ",\"accent\":" as Ptr)
+                            gm_ps(out, hub_format("\"#%02x%02x%02x%02x\"" as Ptr, ca.r as I32, ca.g as I32, ca.b as I32, ca.a as I32) as Ptr)
+                            gm_ps(out, ",\"border\":" as Ptr)
+                            gm_ps(out, hub_format("\"#%02x%02x%02x%02x\"" as Ptr, cd.r as I32, cd.g as I32, cd.b as I32, cd.a as I32) as Ptr)
+                            gm_ps(out, ",\"radius\":" as Ptr)
+                            gm_pi(out, sv.radius)
+                            gm_ps(out, ",\"font_px\":" as Ptr)
+                            gm_pi(out, sv.font_px as I32)
+                            gm_ps(out, ",\"line_px\":" as Ptr)
+                            gm_pi(out, sv.line_px as I32)
+                            gm_ps(out, ",\"kinds\":{" as Ptr)
+                            let ki: I32 = 0
+                            let kfirst: I32 = 1
+                            loop:
+                                when ki >= 17:
+                                    break
+                                let kn: Ptr = gm_kind_name_at(ki)
+                                let ksty: Ptr = ptr_calloc(1 as U64, sizeof(GuiStyle) as U64)
+                                when ksty != 0 as Ptr:
+                                    when gui_theme_kind_style(th, kn, ksty) == GUI_ERR_OK:
+                                        let ks: GuiStyle = *(ksty as *GuiStyle)
+                                        when kfirst == 0:
+                                            let _kc: I32 = slice_wbyte(out, 0x2C)
+                                        kfirst = 0
+                                        json_write_quoted(out, kn)
+                                        gm_ps(out, ":{\"bg\":" as Ptr)
+                                        let kc: HubColor = hub_color_unpack_rgba(ks.bg)
+                                        gm_ps(out, hub_format("\"#%02x%02x%02x%02x\"" as Ptr, kc.r as I32, kc.g as I32, kc.b as I32, kc.a as I32) as Ptr)
+                                        gm_ps(out, ",\"fg\":" as Ptr)
+                                        let kf: HubColor = hub_color_unpack_rgba(ks.fg)
+                                        gm_ps(out, hub_format("\"#%02x%02x%02x%02x\"" as Ptr, kf.r as I32, kf.g as I32, kf.b as I32, kf.a as I32) as Ptr)
+                                        gm_ps(out, ",\"border\":" as Ptr)
+                                        let kb: HubColor = hub_color_unpack_rgba(ks.border)
+                                        gm_ps(out, hub_format("\"#%02x%02x%02x%02x\"" as Ptr, kb.r as I32, kb.g as I32, kb.b as I32, kb.a as I32) as Ptr)
+                                        gm_ps(out, ",\"border_w\":" as Ptr)
+                                        gm_pi(out, ks.border_w as I32)
+                                        gm_ps(out, ",\"radius\":" as Ptr)
+                                        gm_pi(out, ks.radius)
+                                        gm_ps(out, ",\"pad\":[" as Ptr)
+                                        gm_pi(out, ks.pad_l as I32)
+                                        gm_ps(out, "," as Ptr)
+                                        gm_pi(out, ks.pad_t as I32)
+                                        gm_ps(out, "," as Ptr)
+                                        gm_pi(out, ks.pad_r as I32)
+                                        gm_ps(out, "," as Ptr)
+                                        gm_pi(out, ks.pad_b as I32)
+                                        gm_ps(out, "],\"font_px\":" as Ptr)
+                                        gm_pi(out, ks.font_px as I32)
+                                        gm_ps(out, ",\"line_px\":" as Ptr)
+                                        gm_pi(out, ks.line_px as I32)
+                                        gm_ps(out, ",\"rows\":" as Ptr)
+                                        gm_pi(out, ks.rows as I32)
+                                        gm_ps(out, "}" as Ptr)
+                                    ptr_free(ksty)
+                                ki = ki + 1
+                            gm_ps(out, "}}" as Ptr)
+                        ptr_free(sty)
+                gui_theme_free(th)
+            ptr_free(th)
+        when raw != 0 as Ptr:
+            ptr_free(raw)
+        i = i + 1
+    gm_ps(out, "]}" as Ptr)
+    let _z: I32 = slice_wbyte(out, 0)
+    let v: HubSlice = out
+    return gm_tool_text(s, a, idh, v.data, 0)
+
+fn gm_tool_icons(s: HubSlice, a: Ptr, idh: U64) -> Ptr:
+    let out: HubSlice = slice_create(1, 4096)
+    gm_ps(out, "{\"icons\":[" as Ptr)
+    let st: Ptr = GM_STORE
+    let first: I32 = 1
+    when st != 0 as Ptr:
+        let sv: GuiIconStore = *(st as *GuiIconStore)
+        let ar: Ptr = sv.a
+        let n: I32 = ir_child_count(ar, sv.icons) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            let e: U64 = ir_child_at(ar, sv.icons, i)
+            let ch: U64 = ir_map_find(ar, e, "icon" as Ptr)
+            when ch != 0 as U64 && ir_kind(ar, ch) == IR_KIND_INT:
+                let code: I32 = ir_int_of(ar, ch) as I32
+                let r: GuiIconRect
+                when gui_icon_rect_code(st, code, r as Ptr) == GUI_ERR_OK:
+                    when first == 0:
+                        let _c: I32 = slice_wbyte(out, 0x2C)
+                    first = 0
+                    gm_ps(out, "{\"code\":" as Ptr)
+                    gm_pi(out, code)
+                    gm_ps(out, ",\"id\":" as Ptr)
+                    when r.id != 0 as Ptr:
+                        json_write_quoted(out, r.id)
+                    else:
+                        gm_ps(out, "null" as Ptr)
+                    gm_ps(out, ",\"w\":" as Ptr)
+                    gm_pi(out, r.w)
+                    gm_ps(out, ",\"h\":" as Ptr)
+                    gm_pi(out, r.h)
+                    gm_ps(out, ",\"src\":" as Ptr)
+                    gm_pi(out, r.src)
+                    gm_ps(out, "}" as Ptr)
+            i = i + 1
+        let vn: I32 = sv.vec_n
+        let j: I32 = 0
+        loop:
+            when j >= vn:
+                break
+            let e2: U64 = ir_child_at(ar, sv.vec, j)
+            let ch2: U64 = ir_map_find(ar, e2, "icon" as Ptr)
+            when ch2 != 0 as U64 && ir_kind(ar, ch2) == IR_KIND_INT:
+                let code2: I32 = ir_int_of(ar, ch2) as I32
+                let r2: GuiIconRect
+                when gui_icon_rect_code(st, code2, r2 as Ptr) == GUI_ERR_OK:
+                    when first == 0:
+                        let _c2: I32 = slice_wbyte(out, 0x2C)
+                    first = 0
+                    gm_ps(out, "{\"code\":" as Ptr)
+                    gm_pi(out, code2)
+                    gm_ps(out, ",\"id\":" as Ptr)
+                    when r2.id != 0 as Ptr:
+                        json_write_quoted(out, r2.id)
+                    else:
+                        gm_ps(out, "null" as Ptr)
+                    gm_ps(out, ",\"w\":" as Ptr)
+                    gm_pi(out, r2.w)
+                    gm_ps(out, ",\"h\":" as Ptr)
+                    gm_pi(out, r2.h)
+                    gm_ps(out, ",\"src\":" as Ptr)
+                    gm_pi(out, r2.src)
+                    gm_ps(out, "}" as Ptr)
+            j = j + 1
+    gm_ps(out, "]}" as Ptr)
+    let _z: I32 = slice_wbyte(out, 0)
+    let v: HubSlice = out
+    return gm_tool_text(s, a, idh, v.data, 0)
+
+# ----------------------------------------------------------------
+# 十四、save / hot
+# ----------------------------------------------------------------
+# ----------------------------------------------------------------
+# 十三、消息模拟：按节点 id 派发语义事件，回状态
+# ----------------------------------------------------------------
+# 与真客户端的差别**只有一处**：不做像素命中，直接对调用方点名的节点派发。
+# 为什么可以：模型给的是 node id，不是坐标；命中/冒泡是设备事件的事。派发仍走
+# 真控件表（widget_ops_row_for(...).on_event），所以按钮/开关/折叠/输入的行为
+# 与客户端同一份实现，不是另写一套。
+fn gm_find_id(w: Ptr, id: Ptr) -> Ptr:
+    when w == 0 as Ptr || id == 0 as Ptr:
+        return 0 as Ptr
+    let v: Widget = *(w as *Widget)
+    when v.node_id != 0 as Ptr && hub_str_eq(v.node_id, id) == true:
+        return w
+    let c: Ptr = widget_first_child(w)
+    loop:
+        when c == 0 as Ptr:
+            return 0 as Ptr
+        let hit: Ptr = gm_find_id(c, id)
+        when hit != 0 as Ptr:
+            return hit
+        c = widget_next(c)
+    return 0 as Ptr
+
+fn gm_dispatch_up(w: Ptr, id: Ptr) -> I32:
+    when w == 0 as Ptr:
+        return 0
+    let ops: Ptr = widget_ops_row_for(w)
+    when ops == 0 as Ptr:
+        return 0
+    let ev: Ptr = ptr_calloc(1 as U64, sizeof(GuiEvent) as U64)
+    when ev == 0 as Ptr:
+        return 0
+    let v: Widget = *(w as *Widget)
+    let e: GuiEvent = *(ev as *GuiEvent)
+    e.kind = DEV_UP
+    e.node_id = id
+    e.x = v.box_x + v.box_w / 2
+    e.y = v.box_y + v.box_h / 2
+    *(ev as *GuiEvent) = e
+    let ov: WidgetOps = *(ops as *WidgetOps)
+    let rc: I32 = ov.on_event(w, ev)
+    ptr_free(ev)
+    when rc > 0:
+        return 1
+    return 0
+
+fn gm_sim_apply(root: Ptr, evh: U64, a: Ptr) -> I32:
+    when root == 0 as Ptr || evh == 0 as U64 || ir_kind(a, evh) != IR_KIND_MAP:
+        return 0
+    let ch: U64 = ir_map_find(a, evh, "click" as Ptr)
+    when ch != 0 as U64 && ir_kind(a, ch) == IR_KIND_TEXT:
+        let id: Ptr = ir_text_of(a, ch)
+        return gm_dispatch_up(gm_find_id(root, id), id)
+    let th: U64 = ir_map_find(a, evh, "type" as Ptr)
+    when th != 0 as U64 && ir_kind(a, th) == IR_KIND_TEXT:
+        let id2: Ptr = ir_text_of(a, th)
+        let w: Ptr = gm_find_id(root, id2)
+        when w == 0 as Ptr:
+            return 0
+        let tx: U64 = ir_map_find(a, evh, "text" as Ptr)
+        let text: Ptr = 0 as Ptr
+        when tx != 0 as U64 && ir_kind(a, tx) == IR_KIND_TEXT:
+            text = ir_text_of(a, tx)
+        let rc: I32 = gui_input_set_text(w, text)
+        when rc == GUI_ERR_OK:
+            return 1
+        return 0
+    let gh: U64 = ir_map_find(a, evh, "toggle" as Ptr)
+    when gh != 0 as U64 && ir_kind(a, gh) == IR_KIND_TEXT:
+        let id3: Ptr = ir_text_of(a, gh)
+        return gm_dispatch_up(gm_find_id(root, id3), id3)
+    return 0
+
+fn gm_tool_simulate(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let frame_text: Ptr = gm_frame_text(a, ah, "frame" as Ptr)
+    when frame_text == 0 as Ptr:
+        return gm_err(s, a, idh, -201, "simulate: frame 缺失或读不出" as Ptr)
+    let theme: Ptr = gm_opt_text(a, ah, "theme" as Ptr)
+    when theme == 0 as Ptr:
+        theme = "webadmin" as Ptr
+    let w: I32 = gm_opt_int(a, ah, "w" as Ptr, GM_DEF_W)
+    let h: I32 = gm_opt_int(a, ah, "h" as Ptr, GM_DEF_H)
+    let out_path: Ptr = gm_opt_text(a, ah, "out" as Ptr)
+    let boxes: I32 = gm_opt_bool(a, ah, "boxes" as Ptr, 1)
+    let text: I32 = gm_opt_bool(a, ah, "text" as Ptr, 1)
+    let p: Ptr = gm_prepare(frame_text, theme, w, h)
+    when p == 0 as Ptr:
+        return gm_err(s, a, idh, -1, "simulate: 装配失败" as Ptr)
+    let prc: I32 = ptr_read_i32(ptr_add(p, 24))
+    when prc != 0:
+        let off: I32 = ptr_read_i32(ptr_add(p, 28))
+        gm_prepared_free(p)
+        return gm_err(s, a, idh, prc, hub_format("simulate: 帧被拒 rc=%d off=%d" as Ptr, prc, off) as Ptr)
+    let events: U64 = ir_map_find(a, ah, "events" as Ptr)
+    let applied: I32 = 0
+    let seen: I32 = 0
+    when events != 0 as U64 && ir_kind(a, events) == IR_KIND_SEQ:
+        let n: I32 = ir_child_count(a, events) as I32
+        let i: I32 = 0
+        loop:
+            when i >= n:
+                break
+            seen = seen + 1
+            applied = applied + gm_sim_apply(GM_ROOT, ir_child_at(a, events, i), a)
+            i = i + 1
+    let r: Ptr = gm_render_result(p, w, h, out_path, boxes, text)
+    let meta: Ptr = ptr_read_ptr(ptr_add(r, 56))
+    let wrapper: HubSlice = slice_create(1, 512)
+    gm_ps(wrapper, "{\"ok\":true,\"seen\":" as Ptr)
+    gm_pi(wrapper, seen)
+    gm_ps(wrapper, ",\"applied\":" as Ptr)
+    gm_pi(wrapper, applied)
+    gm_ps(wrapper, ",\"receipt\":" as Ptr)
+    when meta != 0 as Ptr:
+        gm_ps(wrapper, meta)
+    else:
+        gm_ps(wrapper, "null" as Ptr)
+    gm_ps(wrapper, "}" as Ptr)
+    let _z: I32 = slice_wbyte(wrapper, 0)
+    let wv: HubSlice = wrapper
+    let resp: Ptr = gm_tool_text(s, a, idh, wv.data, 0)
+    slice_free(wrapper)
+    gm_result_free(r)
+    gm_prepared_free(p)
+    return resp
+
+fn gm_tool_save(s: HubSlice, a: Ptr, idh: U64, ah: U64, hot: I32) -> Ptr:
+    let ft: Ptr = gm_frame_text(a, ah, "frame" as Ptr)
+    when ft == 0 as Ptr:
+        return gm_tool_text(s, a, idh, "save: 需要 frame（对象 / JSON 串 / 文件路径）" as Ptr, 1)
+    let path: Ptr = gm_opt_text(a, ah, "path" as Ptr)
+    when path == 0 as Ptr:
+        path = "guimcp-frame.json" as Ptr
+    let n: I32 = hub_strlen(ft)
+    let src: I32 = gm_save_bytes(path, ft, n)
+    ptr_free(ft)
+    when src != 0:
+        return gm_tool_text(s, a, idh, "save: 写文件失败" as Ptr, 1)
+    let out: HubSlice = slice_create(1, 512)
+    gm_ps(out, "{\"ok\":true,\"path\":" as Ptr)
+    json_write_quoted(out, path)
+    gm_ps(out, ",\"bytes\":" as Ptr)
+    gm_pi(out, n)
+    when hot != 0:
+        gm_ps(out, ",\"follow\":\"bin/gui_demo_tabs --src " as Ptr)
+        gm_ps(out, path)
+        gm_ps(out, " --follow\",\"client\":\"bin/bsclient --src " as Ptr)
+        gm_ps(out, path)
+        gm_ps(out, " --follow\",\"legacy\":\"bin/bsclientgui --src " as Ptr)
+        gm_ps(out, path)
+        gm_ps(out, " --follow\"" as Ptr)
+    gm_ps(out, "}" as Ptr)
+    let _z: I32 = slice_wbyte(out, 0)
+    let v: HubSlice = out
+    return gm_tool_text(s, a, idh, v.data, 0)
+
+# ----------------------------------------------------------------
+# 十五、工具表与帮助
+# ----------------------------------------------------------------
+const GM_INIT_JSON = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}},\"serverInfo\":{\"name\":\"guimcp\",\"version\":\"0.1.0\",\"websiteUrl\":\"https://gitee.com/h3bing/bshubit\"},\"instructions\":\"guimcp is an A2UI GUI renderer for LLMs. You write the GUI layout as one JSON frame; this server renders it to a PNG and returns the image plus a layout receipt. Call help first. Then render, look at the image, and revise the frame. Use save/hot to hand the frame to the GUI client for live preview.\"}"
+
+const GM_TOOLS_JSON = "{\"tools\":[{\"name\":\"help\",\"description\":\"Start here. The guimcp manual: workflow, frame/node schema, every kind, layout and style keys, tones, icon codes, a worked example and how to read the render receipt.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"render\",\"description\":\"Render one A2UI frame to PNG and return it as MCP image content plus a JSON receipt (page, rev, nodes, painted, skipped, clipped, zero_rows, optional boxes). frame may be an object, a JSON string, or a path to a .json file. w/h default 960x680. theme defaults to webadmin. out optionally saves the PNG. This is the visual closed loop: render, look, revise.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frame\":{\"type\":\"object\",\"description\":\"A2UI frame object, JSON string, or path\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"theme\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},\"boxes\":{\"type\":\"boolean\"},\"text\":{\"type\":\"boolean\"}},\"required\":[\"frame\"]}},{\"name\":\"validate\",\"description\":\"Parse a frame and report ok/error/offset, node count, depth, page, rev and template. Use it before render when the frame is large or generated from a template.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frame\":{\"type\":\"object\",\"description\":\"A2UI frame object, JSON string, or path\"}},\"required\":[\"frame\"]}},{\"name\":\"inspect\",\"description\":\"Render and return the layout receipt without the PNG: every node's id/kind/x/y/w/h/visible/enabled/value/text, plus painted/skipped/clipped/frames and zero_rows. Use it to debug a layout that looks wrong.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frame\":{\"type\":\"object\",\"description\":\"A2UI frame object, JSON string, or path\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"theme\":{\"type\":\"string\"}},\"required\":[\"frame\"]}},{\"name\":\"themes\",\"description\":\"List the available themes with their baseline colors, radius, font_px and line_px. Pass a theme name to render/inspect to switch.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"icons\",\"description\":\"List the icon codes available to s.icon and image nodes: code, id, w, h, src (0=atlas bitmap, 1=vector SVG).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"save\",\"description\":\"Write a frame to a JSON file for the GUI client to load. Returns the path and byte count.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frame\":{\"type\":\"object\",\"description\":\"A2UI frame object, JSON string, or path\"},\"path\":{\"type\":\"string\",\"description\":\"output .json path (default guimcp-frame.json)\"}},\"required\":[\"frame\"]}},{\"name\":\"simulate\",\"description\":\"Apply semantic events to a frame and return the resulting node state. events is an array; each item is {\"click\":\"node_id\"}, {\"type\":\"node_id\",\"text\":\"...\"} or {\"toggle\":\"node_id\"}. Dispatch uses the real widget ops table (the same code the client runs) but targets the named node instead of pixel hit-testing. Returns seen/applied plus the render receipt with updated value/text.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frame\":{\"type\":\"object\",\"description\":\"A2UI frame object, JSON string, or path\"},\"events\":{\"type\":\"array\",\"description\":\"semantic event list\"},\"w\":{\"type\":\"integer\"},\"h\":{\"type\":\"integer\"},\"theme\":{\"type\":\"string\"},\"out\":{\"type\":\"string\"},\"boxes\":{\"type\":\"boolean\"},\"text\":{\"type\":\"boolean\"}},\"required\":[\"frame\",\"events\"]}},{\"name\":\"hot\",\"description\":\"Write a frame to a JSON file and return the exact --src/--follow commands for the GUI client (bsclient or gui_demo_tabs). The client re-renders on every rev bump.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"frame\":{\"type\":\"object\",\"description\":\"A2UI frame object, JSON string, or path\"},\"path\":{\"type\":\"string\",\"description\":\"output .json path (default guimcp-frame.json)\"}},\"required\":[\"frame\"]}}]}"
+
+const GM_HELP = "guimcp — A2UI GUI renderer MCP (stdio, one JSON-RPC per line)\n\nWORKFLOW\n1. Call help once.\n2. Optional: themes / icons to see palettes and icon codes.\n3. Call render with a frame object. You get a PNG image plus a JSON receipt.\n4. Look at the image. If something is wrong, revise the frame and render again.\n5. Call simulate with events ({\"click\":\"id\"}, {\"type\":\"id\",\"text\":\"...\"}, {\"toggle\":\"id\"}) to exercise the UI and read the resulting values.\n6. Call save or hot to write the frame to a file. The GUI client can follow it:\n   bin/gui_demo_tabs --src <file> --follow\n   bin/bsclient --src <file> --follow\n   bin/bsclientgui --src <file> --follow\n\nFRAME\n{\"page\":\"demo.main\",\"rev\":1,\"tpl\":\"app@1\",\"tree\":{...}}\n\nNODE\n{\"t\":\"pages\",\"i\":\"root\",\"v\":\"text or int\",\"l\":{...},\"s\":{...},\"k\":[...],\"x\":{\"click\":\"id\"},\"label\":\"...\",\"placeholder\":\"...\",\"enabled\":0}\n\nKINDS\npages, label, button, input_line, input_multi, progress, list_rows, table_view,\ncollapse, radio_group, check_group, select, slider, switch, checkbox, divider,\nimage, modal, datetime, video, view3d.\n\nLAYOUT (l)\ndir: \"v\"|\"h\"|\"rtl\" (default v); align: start|center|end; grow: fix|fit|fill (default fix);\ngap, basis, cross, cols, x, y: integer; margin: integer or [l,t,r,b].\nNegative basis/cross = percent of the parent content axis; cross:0 = fill.\n\nSTYLE (s)\nbg, fg, border: \"#RRGGBB\" | \"#RRGGBBAA\" | tone name; border_w, radius, font_px, line_px, rows, icon: integer;\npad: [l,t,r,b]; align/valign: start|center|end / top|middle|bottom; overflow: clip|ellipsis; accent: color.\n\nTONES (webadmin)\ntext #0F172A, muted #64748B, danger #E11D48, danger_soft #FFF1F2, accent #4F46E5,\naccent_soft #EEF2FF, success #16A34A, warning #D97706, border #E2E8F0, surface #FFFFFF,\nsurface_soft #F8FAFC.\n\nICONS\nimage nodes use s.icon = code. Call icons to list codes. Vector icons (src=1) are drawn\nin the style fg color; bitmap icons are blitted.\n\nEXAMPLE\n{\"page\":\"demo.main\",\"rev\":1,\"tpl\":\"app@1\",\"tree\":{\"t\":\"pages\",\"i\":\"root\",\"l\":{\"dir\":\"v\",\"gap\":12,\"grow\":\"fill\",\"cross\":0,\"margin\":24},\"k\":[{\"t\":\"label\",\"i\":\"h\",\"v\":\"Hello guimcp\",\"l\":{\"basis\":32},\"s\":{\"font_px\":22}},{\"t\":\"input_line\",\"i\":\"in\",\"placeholder\":\"Type here\",\"l\":{\"basis\":44,\"cross\":0}},{\"t\":\"pages\",\"i\":\"row\",\"l\":{\"dir\":\"h\",\"gap\":8,\"basis\":44,\"cross\":0},\"k\":[{\"t\":\"button\",\"i\":\"b1\",\"v\":\"Cancel\",\"l\":{\"basis\":110},\"s\":{\"bg\":\"surface_soft\",\"fg\":\"text\",\"border\":\"border\",\"border_w\":1,\"radius\":10}},{\"t\":\"button\",\"i\":\"b2\",\"v\":\"Confirm\",\"l\":{\"basis\":110}}]}]}}\n\nPRECHECK\nrender/validate/inspect run a precheck before parsing. Unknown layout/style keys and bad\nvalues come back as {\"ok\":false,\"node\":\"id\",\"where\":\"l\"|\"s\",\"key\":\"...\",\"got\":\"...\",\"hint\":\"...\"}.\nFix the named node/key and render again.\n\nRENDER RECEIPT\n{\"ok\":true,\"w\":960,\"h\":680,\"png_bytes\":12345,\"page\":\"demo.main\",\"rev\":1,\"nodes\":8,\n\"painted\":8,\"skipped\":0,\"clipped\":0,\"frames\":1,\"zero_rows\":{\"tall\":0,\"short\":0},\n\"saved\":null,\"boxes\":[{\"id\":\"root\",\"kind\":\"pages\",\"x\":0,\"y\":0,\"w\":960,\"h\":680,\"visible\":1,\"enabled\":1,\"value\":0}, ...]}\n\nzero_rows.tall > 0: a text box was tall enough for one line but layout produced zero lines.\nUsually line_px > box_h - pad; increase basis or lower line_px.\nzero_rows.short > 0: the box was shorter than line_px (collapsed container or scrolled-out row).\n\nHOT RELOAD\nsave/hot writes the frame to a file. Run the GUI client with --src <file> --follow and bump\nrev on every edit; the client re-renders on the new rev. Without --follow it reads one frame and stops.\n"
+
+# ----------------------------------------------------------------
+# 十六、工具分发
+# ----------------------------------------------------------------
+fn gm_tool_render(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let ft: Ptr = gm_frame_text(a, ah, "frame" as Ptr)
+    when ft == 0 as Ptr:
+        return gm_tool_text(s, a, idh, "render: 需要 frame（对象 / JSON 串 / 文件路径）" as Ptr, 1)
+    let pre: Ptr = gm_precheck_json(ft)
+    when gm_precheck_failed(pre) != 0:
+        ptr_free(ft)
+        let rp: Ptr = gm_tool_text(s, a, idh, pre, 1)
+        ptr_free(pre)
+        return rp
+    ptr_free(pre)
+    let w: I32 = gm_opt_int(a, ah, "w" as Ptr, GM_W)
+    let h: I32 = gm_opt_int(a, ah, "h" as Ptr, GM_H)
+    when w < 64:
+        w = 64
+    when w > GM_MAX_W:
+        w = GM_MAX_W
+    when h < 64:
+        h = 64
+    when h > GM_MAX_H:
+        h = GM_MAX_H
+    let theme: Ptr = gm_opt_text(a, ah, "theme" as Ptr)
+    let out: Ptr = gm_opt_text(a, ah, "out" as Ptr)
+    let boxes: I32 = gm_opt_bool(a, ah, "boxes" as Ptr, 1)
+    let text: I32 = gm_opt_bool(a, ah, "text" as Ptr, 0)
+    let p: Ptr = gm_prepare(ft, theme, w, h)
+    ptr_free(ft)
+    when p == 0 as Ptr:
+        return gm_tool_text(s, a, idh, "render: 准备失败" as Ptr, 1)
+    let perr: I32 = ptr_read_i32(ptr_add(p, 24))
+    when perr != 0:
+        let poff: I32 = ptr_read_i32(ptr_add(p, 28))
+        let msg: Ptr = hub_format("render: 帧解析/布局失败 rc=%d off=%d" as Ptr, perr, poff) as Ptr
+        gm_prepared_free(p)
+        let r0: Ptr = gm_tool_text(s, a, idh, msg, 1)
+        ptr_free(msg)
+        return r0
+    let r: Ptr = gm_render_result(p, w, h, out, boxes, text)
+    gm_prepared_free(p)
+    when r == 0 as Ptr:
+        return gm_tool_text(s, a, idh, "render: 分配失败" as Ptr, 1)
+    let rerr: I32 = ptr_read_i32(ptr_add(r, 64))
+    when rerr != 0:
+        let msg2: Ptr = hub_format("render: 绘制/编码失败 rc=%d" as Ptr, rerr) as Ptr
+        gm_result_free(r)
+        let r1: Ptr = gm_tool_text(s, a, idh, msg2, 1)
+        ptr_free(msg2)
+        return r1
+    let png: HubSlice = *(r as *HubSlice)
+    let b64: Ptr = base64_encode(png.data, png.len as I32)
+    when b64 == 0 as Ptr:
+        gm_result_free(r)
+        return gm_tool_text(s, a, idh, "render: base64 编码失败" as Ptr, 1)
+    let meta: Ptr = ptr_read_ptr(ptr_add(r, 56))
+    let resp: Ptr = gm_tool_image(s, a, idh, meta, b64)
+    ptr_free(b64)
+    gm_result_free(r)
+    return resp
+
+fn gm_tool_validate(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let ft: Ptr = gm_frame_text(a, ah, "frame" as Ptr)
+    when ft == 0 as Ptr:
+        return gm_tool_text(s, a, idh, "validate: 需要 frame（对象 / JSON 串 / 文件路径）" as Ptr, 1)
+    let pre: Ptr = gm_precheck_json(ft)
+    when gm_precheck_failed(pre) != 0:
+        ptr_free(ft)
+        let rp: Ptr = gm_tool_text(s, a, idh, pre, 1)
+        ptr_free(pre)
+        return rp
+    ptr_free(pre)
+    let js: Ptr = gm_validate_json(ft)
+    ptr_free(ft)
+    let r: Ptr = gm_tool_text(s, a, idh, js, 0)
+    ptr_free(js)
+    return r
+
+fn gm_tool_inspect(s: HubSlice, a: Ptr, idh: U64, ah: U64) -> Ptr:
+    let ft: Ptr = gm_frame_text(a, ah, "frame" as Ptr)
+    when ft == 0 as Ptr:
+        return gm_tool_text(s, a, idh, "inspect: 需要 frame（对象 / JSON 串 / 文件路径）" as Ptr, 1)
+    let pre: Ptr = gm_precheck_json(ft)
+    when gm_precheck_failed(pre) != 0:
+        ptr_free(ft)
+        let rp: Ptr = gm_tool_text(s, a, idh, pre, 1)
+        ptr_free(pre)
+        return rp
+    ptr_free(pre)
+    let w: I32 = gm_opt_int(a, ah, "w" as Ptr, GM_W)
+    let h: I32 = gm_opt_int(a, ah, "h" as Ptr, GM_H)
+    when w < 64:
+        w = 64
+    when w > GM_MAX_W:
+        w = GM_MAX_W
+    when h < 64:
+        h = 64
+    when h > GM_MAX_H:
+        h = GM_MAX_H
+    let theme: Ptr = gm_opt_text(a, ah, "theme" as Ptr)
+    let p: Ptr = gm_prepare(ft, theme, w, h)
+    ptr_free(ft)
+    when p == 0 as Ptr:
+        return gm_tool_text(s, a, idh, "inspect: 准备失败" as Ptr, 1)
+    let perr: I32 = ptr_read_i32(ptr_add(p, 24))
+    when perr != 0:
+        let poff: I32 = ptr_read_i32(ptr_add(p, 28))
+        let msg: Ptr = hub_format("inspect: 帧解析/布局失败 rc=%d off=%d" as Ptr, perr, poff) as Ptr
+        gm_prepared_free(p)
+        let r0: Ptr = gm_tool_text(s, a, idh, msg, 1)
+        ptr_free(msg)
+        return r0
+    let js: Ptr = gm_inspect_json(p, w, h)
+    gm_prepared_free(p)
+    let r: Ptr = gm_tool_text(s, a, idh, js, 0)
+    ptr_free(js)
+    return r
+
+fn gm_call_tool(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return gm_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    let ah: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return gm_err(s, a, idh, 0 - 32602, "missing tool name" as Ptr)
+    let nm: Ptr = ir_text_of(a, nh)
+    when hub_str_eq(nm, "help" as Ptr) == true:
+        return gm_tool_text(s, a, idh, GM_HELP as Ptr, 0)
+    when hub_str_eq(nm, "render" as Ptr) == true:
+        return gm_tool_render(s, a, idh, ah)
+    when hub_str_eq(nm, "validate" as Ptr) == true:
+        return gm_tool_validate(s, a, idh, ah)
+    when hub_str_eq(nm, "inspect" as Ptr) == true:
+        return gm_tool_inspect(s, a, idh, ah)
+    when hub_str_eq(nm, "themes" as Ptr) == true:
+        return gm_tool_themes(s, a, idh)
+    when hub_str_eq(nm, "icons" as Ptr) == true:
+        return gm_tool_icons(s, a, idh)
+    when hub_str_eq(nm, "simulate" as Ptr) == true:
+        return gm_tool_simulate(s, a, idh, ah)
+    when hub_str_eq(nm, "save" as Ptr) == true:
+        return gm_tool_save(s, a, idh, ah, 0)
+    when hub_str_eq(nm, "hot" as Ptr) == true:
+        return gm_tool_save(s, a, idh, ah, 1)
+    return gm_err(s, a, idh, 0 - 32602, "unknown tool" as Ptr)
+
+# ----------------------------------------------------------------
+# 十七、resources / prompts
+# ----------------------------------------------------------------
+const GM_RES_LIST = "{\"resources\":[{\"uri\":\"guimcp://help\",\"name\":\"guimcp manual\",\"mimeType\":\"text/plain\"},{\"uri\":\"guimcp://themes\",\"name\":\"theme catalog\",\"mimeType\":\"application/json\"},{\"uri\":\"guimcp://icons\",\"name\":\"icon catalog\",\"mimeType\":\"application/json\"},{\"uri\":\"guimcp://schema\",\"name\":\"A2UI frame schema\",\"mimeType\":\"text/plain\"}]}"
+const GM_PROMPTS_LIST = "{\"prompts\":[{\"name\":\"design\",\"description\":\"Design a GUI with guimcp: write a frame, render it, look, revise.\",\"arguments\":[{\"name\":\"goal\",\"description\":\"what the UI is for\",\"required\":true}]}]}"
+
+fn gm_read_resource(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return gm_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let uh: U64 = ir_map_find(a, ph, "uri" as Ptr)
+    when uh == 0 as U64 || ir_kind(a, uh) != IR_KIND_TEXT:
+        return gm_err(s, a, idh, 0 - 32602, "missing uri" as Ptr)
+    let uri: Ptr = ir_text_of(a, uh)
+    let body: Ptr = 0 as Ptr
+    let mime: Ptr = "text/plain" as Ptr
+    when hub_str_eq(uri, "guimcp://help" as Ptr) == true:
+        body = GM_HELP as Ptr
+    else when hub_str_eq(uri, "guimcp://themes" as Ptr) == true:
+        body = "{\"themes\":[\"webadmin\",\"modern\",\"classic\",\"light\"]}" as Ptr
+        mime = "application/json" as Ptr
+    else when hub_str_eq(uri, "guimcp://icons" as Ptr) == true:
+        body = "{\"icons\":\"call the icons tool for the live catalog\"}" as Ptr
+        mime = "application/json" as Ptr
+    else when hub_str_eq(uri, "guimcp://schema" as Ptr) == true:
+        body = "{\"page\":\"string\",\"rev\":\"integer\",\"tpl\":\"string\",\"tree\":\"node\"}\nnode={\"t\":\"kind\",\"i\":\"id\",\"v\":\"text|int\",\"l\":{...},\"s\":{...},\"k\":[...]}\n" as Ptr
+    else:
+        return gm_err(s, a, idh, 0 - 32602, "unknown resource" as Ptr)
+    gm_ps(s, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    gm_pid(s, a, idh)
+    gm_ps(s, ",\"result\":{\"contents\":[{\"uri\":" as Ptr)
+    json_write_quoted(s, uri)
+    gm_ps(s, ",\"mimeType\":" as Ptr)
+    json_write_quoted(s, mime)
+    gm_ps(s, ",\"text\":" as Ptr)
+    json_write_quoted(s, body)
+    gm_ps(s, "}]}}" as Ptr)
+    return gm_finish(s)
+
+fn gm_get_prompt(s: HubSlice, a: Ptr, idh: U64, root: U64) -> Ptr:
+    let ph: U64 = ir_map_find(a, root, "params" as Ptr)
+    when ph == 0 as U64:
+        return gm_err(s, a, idh, 0 - 32602, "missing params" as Ptr)
+    let nh: U64 = ir_map_find(a, ph, "name" as Ptr)
+    when nh == 0 as U64 || ir_kind(a, nh) != IR_KIND_TEXT:
+        return gm_err(s, a, idh, 0 - 32602, "missing prompt name" as Ptr)
+    let nm: Ptr = ir_text_of(a, nh)
+    when hub_str_eq(nm, "design" as Ptr) != true:
+        return gm_err(s, a, idh, 0 - 32602, "unknown prompt" as Ptr)
+    let goal: Ptr = "a GUI" as Ptr
+    let argh: U64 = ir_map_find(a, ph, "arguments" as Ptr)
+    when argh != 0 as U64:
+        let gh: U64 = ir_map_find(a, argh, "goal" as Ptr)
+        when gh != 0 as U64 && ir_kind(a, gh) == IR_KIND_TEXT:
+            goal = ir_text_of(a, gh)
+    let text: Ptr = hub_format("Design %s with guimcp. Call help once, then themes/icons if needed. Write one A2UI frame as JSON, call render, look at the returned PNG and the receipt (boxes, zero_rows), then revise the frame and render again. When it looks right, call hot to hand the frame to the GUI client." as Ptr, goal) as Ptr
+    let resp: HubSlice = slice_create(1, 512)
+    gm_ps(resp, "{\"jsonrpc\":\"2.0\",\"id\":" as Ptr)
+    gm_pid(resp, a, idh)
+    gm_ps(resp, ",\"result\":{\"description\":\"design a GUI with guimcp\",\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":" as Ptr)
+    json_write_quoted(resp, text)
+    gm_ps(resp, "}}]}}" as Ptr)
+    ptr_free(text)
+    return gm_finish(resp)
+
+# ----------------------------------------------------------------
+# 十八、入口：一行请求 → 一行响应（通知回 0）
+# ----------------------------------------------------------------
+fn guimcp_handle(line: Ptr) -> Ptr:
+    let t0: I64 = hub_time_now()
+    let s: HubSlice = slice_create(1, 1024)
+    when line == 0 as Ptr || hub_strlen(line) == 0:
+        slice_free(s)
+        return 0 as Ptr
+    let m: Ptr = json_decode(line, hub_strlen(line))
+    when m == 0 as Ptr:
+        gm_ps(s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}" as Ptr)
+        return gm_finish(s)
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let idh: U64 = ir_map_find(a, root, "id" as Ptr)
+    let mh: U64 = ir_map_find(a, root, "method" as Ptr)
+    let notify: I32 = 0
+    when idh == 0 as U64:
+        notify = 1
+    let out: Ptr = 0 as Ptr
+    let meth: Ptr = 0 as Ptr
+    when mh != 0 as U64 && ir_kind(a, mh) == IR_KIND_TEXT:
+        meth = ir_text_of(a, mh)
+        when hub_str_eq(meth, "initialize" as Ptr) == true:
+            out = gm_result(s, a, idh, GM_INIT_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/list" as Ptr) == true:
+            out = gm_result(s, a, idh, GM_TOOLS_JSON as Ptr)
+        else when hub_str_eq(meth, "tools/call" as Ptr) == true:
+            out = gm_call_tool(s, a, idh, root)
+        else when hub_str_eq(meth, "ping" as Ptr) == true:
+            out = gm_result(s, a, idh, "{}" as Ptr)
+        else when hub_str_eq(meth, "resources/list" as Ptr) == true:
+            out = gm_result(s, a, idh, GM_RES_LIST as Ptr)
+        else when hub_str_eq(meth, "resources/read" as Ptr) == true:
+            out = gm_read_resource(s, a, idh, root)
+        else when hub_str_eq(meth, "prompts/list" as Ptr) == true:
+            out = gm_result(s, a, idh, GM_PROMPTS_LIST as Ptr)
+        else when hub_str_eq(meth, "prompts/get" as Ptr) == true:
+            out = gm_get_prompt(s, a, idh, root)
+        else:
+            when idh != 0 as U64:
+                out = gm_err(s, a, idh, 0 - 32601, "method not found" as Ptr)
+    else:
+        out = gm_err(s, a, idh, 0 - 32600, "invalid request" as Ptr)
+    when notify != 0:
+        when out != 0 as Ptr:
+            ptr_free(out)
+        out = 0 as Ptr
+    when GM_LOG != 0:
+        let m2: Ptr = "-" as Ptr
+        when meth != 0 as Ptr:
+            m2 = meth
+        hub_fprintf(hub_stderr(), "guimcp method=%s ms=%lld\n" as Ptr, m2, hub_time_now() - t0)
+        hub_fflush(hub_stderr())
+    ir_model_free(m)
+    ptr_free(m)
+    return out

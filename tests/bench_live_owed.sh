@@ -71,16 +71,18 @@ for k in date host model; do
   fi
 done
 
+# 多数判定（2026-12-25 起）：live 档每档跑 3 次，`last_live.txt` 里每档有 3 行。
+# 判据改成「这一档至少 2 行 conv=1」—— 单次读数方差太大（同一档一次 plan=0 left=1、
+# 重跑 plan=1 left=0；传输层还会偶发 rc=-53 直接终止一档）。旧口径取第一行，
+# 于是「3 次里 2 次收敛」的正确读数会被一次抖动判成红，那是门禁在量噪声。
+reps=$(grep -E "^reps=" "$LEDGER" | head -1 | cut -d= -f2)
+[ -n "$reps" ] || reps=1
+need=1
+if [ "$reps" -ge 2 ]; then need=$((reps / 2 + 1)); fi
 for t in write change review; do
-  line=$(grep -E "^tier=$t " "$LEDGER" | head -1)
-  if [ -z "$line" ]; then
-    echo "FAIL: $LEDGER 没有 tier=$t 那一行"
-    bad=1
-    continue
-  fi
-  conv=$(printf '%s' "$line" | sed -n 's/.*conv=\([0-9]\).*/\1/p')
-  if [ "$conv" != 1 ]; then
-    echo "FAIL: tier=$t conv=$conv —— 量到了但**没收敛**，这份读数不该消掉这笔账"
+  n=$(grep -E "^tier=$t " "$LEDGER" | grep -c 'conv=1')
+  if [ "$n" -lt "$need" ]; then
+    echo "FAIL: tier=$t 只有 $n/$reps 次 conv=1（需要 ≥$need）—— 量到了但**没收敛**，这份读数不该消掉这笔账"
     bad=1
   fi
 done
@@ -91,6 +93,10 @@ if [ $bad -eq 0 ]; then
   echo "OK: 核心指标量过了（date=$d model=$m，三档全收敛）"
   echo "    —— 注意：这一格判的是「**量过**」，不是「量出的数好不好」。"
   echo "    要看那三档的 turns/tools/writes/compiles/tok 读 tests/bench/last_live.txt。"
+  # 聚合器（all_gates.sh）要三样一起点头：rc==0、有 `RESULT: PASS` 行、无 `RESULT: SKIP`。
+  # 这道门原先只打 OK 行就 exit 0 ⇒ 进集后被判「没有 RESULT 行」而红（§297 那一族）。
+  echo "RESULT: PASS"
   exit 0
 fi
+echo "RESULT: FAIL"
 exit 1

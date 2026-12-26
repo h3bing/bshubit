@@ -1,5 +1,10 @@
 # MCP 工具来源接入（计划）
 
+> ★2026-12-25：网关工具 `mcp` 已降为兼容入口；正式形状是 `mcp/broker.bs` 的
+> per-host 多服务器 + 逐工具 `mcp.<server>.<tool>` 注册（schema/risk/approval、
+> 超时/健康/重启、有状态服务器按 session 隔离）。本文保留历史设计，新增实现以
+> `L6-app/agent/README.md` §十四 与 `plans/agent_arch_todo.md` 为准。
+>
 > 背景：agent 的工具是编译期注册进 `G_TOOL_HEAD` 的（现 15 件）。MCP 让外部工具
 > 进程按同一入口挂进来，不改 BS 源码、不重编交付件。
 > 相关约束：`tool_guard` 是唯一入口；`ToolCtx` 的围栏/审批口径；JSON-RPC 与 stdio

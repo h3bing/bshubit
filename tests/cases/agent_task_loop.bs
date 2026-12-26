@@ -1,0 +1,144 @@
+# ================================================================
+# @title: agent_task_loop 门禁 — 模型经 orchestrator 真正调一次 task
+# @layer: tests
+# @category: test
+# @description: 剧本模型第一轮发 task 工具调用，宿主经 orch_do_calls → tool_guard → 子代理（mock ACP）执行，把 `42` 作为 tool 行回填给第二轮；断言轮次收敛、tool 行里真有 42、预算与遥测同册
+# @related: L6-app/agent/orchestrator.bs, L6-app/agent/tools/tool_task.bs, tests/tools/mock_acp_server.py
+# @ai_keywords: task, subagent, orchestrator, tool_call, 回填, agent
+# @usage: bash tests/run.sh agent_task_loop
+# @complexity: small
+# ================================================================
+#
+# `agent_task` 是**直接**调工具（跳过模型那张嘴）；本例补的是「模型真的会发 task
+# 调用、编排层真的会执行并把结果回填」这一整条缝 —— 之前只有 mock ACP 的直接调用，
+# 没有一条门禁从 `orch_do_calls` 走进去过。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_guard.bs"
+import "L6-app/agent/tools/registry.bs"
+import "L6-app/agent/msg_log.bs"
+import "L6-app/agent/subagent.bs"
+import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/orchestrator.bs"
+
+const TL_UNITS: I32 = 8
+const GWS = "/tmp/bsh_agent_task_loop"
+
+let fails: I32 = 0
+let units: I32 = 0
+let G_SAW_42: I32 = 0
+let G_CALLS: I32 = 0
+let G_EP: Ptr = 0 as Ptr
+
+fn u(tag: Ptr, rc: I32, want: I32):
+    units = units + 1
+    let ok: I32 = 0
+    when rc == want:
+        ok = 1
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s rc=%d want=%d ok=%d" as Ptr, tag, rc, want, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn tl_open(conn: Ptr) -> Ptr:
+    return conn
+
+fn tl_close(conn: Ptr) -> I32:
+    return 0
+
+fn tl_call(id: Ptr, name: Ptr, args: Ptr) -> Ptr:
+    return hub_format("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}]},\"finish_reason\":\"tool_calls\"}]}" as Ptr, id, name, args) as Ptr
+
+fn tl_stop(text: Ptr) -> Ptr:
+    return hub_format("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"stop\"}]}" as Ptr, text) as Ptr
+
+fn tl_exchange(conn: Ptr, req: Ptr, out: Ptr) -> I32:
+    when conn == 0 || req == 0 || out == 0:
+        return LLM_ERR_ROW
+    let n: I32 = hub_text_count_sub(req, "\"role\":\"tool\"" as Ptr)
+    G_CALLS = G_CALLS + 1
+    let body: Ptr = 0 as Ptr
+    when n == 0:
+        # 第一轮：让模型发 task 调用。参数是两层 JSON 里的字符串，引号要转义。
+        body = tl_call("t1" as Ptr, "task" as Ptr, "{\\\"task\\\":\\\"查 hub_text 用法\\\",\\\"goal\\\":\\\"read\\\"}" as Ptr)
+    else:
+        # 回填进来的 tool 行必须带子代理的 42
+        when hub_text_find(req, "42" as Ptr) >= 0:
+            G_SAW_42 = 1
+        body = tl_stop("任务完成。" as Ptr)
+    *(out as *Ptr) = tool_heap_dup_text(body)
+    when *(out as *Ptr) == 0:
+        return LLM_ERR_EXCHANGE
+    return 0
+
+fn tl_count(log: Ptr, needle: Ptr) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = msg_log_head(log)
+    loop:
+        when cur == 0:
+            return n
+        let v: MsgRecord = *(cur as *MsgRecord)
+        when v.content != 0:
+            when hub_text_find(v.content, needle) >= 0:
+                n = n + 1
+        cur = v.next
+    return n
+
+fn main() -> I32:
+    when hub_strcmp(hub_platform(), "windows" as Ptr) == 0:
+        hub_println("SKIP: agent_task_loop 的 Windows 分支未实现/未验证" as Ptr)
+        return 0
+    hub_mkdir(GWS as Ptr, 493)
+    let argv: Ptr = ptr_calloc(3, 8 as U64)
+    *(argv as *Ptr) = "python3" as Ptr
+    *(hub_ptr_add(argv, 8) as *Ptr) = "tests/tools/mock_acp_server.py" as Ptr
+    *(hub_ptr_add(argv, 16) as *Ptr) = 0 as Ptr
+    let sc: Ptr = subcfg_new("python3" as Ptr, argv)
+    let tt: Ptr = task_table_new()
+    let budget: Ptr = tool_budget_default()
+    let ctx: Ptr = tool_ctx_create(GWS as Ptr, "s1" as Ptr, "t" as Ptr, budget)
+    tool_ctx_set_subcfg(ctx, sc)
+    tool_ctx_set_tasks(ctx, tt)
+    tool_registry_init()
+    # 默认 APPROVE_ALWAYS + 无审批通道 ⇒ 拒；本用例验的是「调用链」，不是审批
+    tool_guard_set_allow_always(1)
+    llm_transport_register("taskmock" as Ptr, tl_open, tl_exchange, tl_close, LLM_TLS_NO)
+    G_EP = llm_endpoint_new("127.0.0.1" as Ptr, 1, "/v1/chat/completions" as Ptr, 0 as Ptr)
+    let log: Ptr = msg_log_new()
+    msg_log_push(log, MSG_ROLE_SYSTEM, "TASKLOOP" as Ptr, 0 as Ptr)
+    msg_log_push(log, MSG_ROLE_USER, "去问子代理：hub_text 怎么用" as Ptr, 0 as Ptr)
+    let cfg: Ptr = orch_cfg_new(ctx, log, "m" as Ptr, "taskmock" as Ptr, G_EP, GOAL_READ)
+    let st: I32 = orch_run(cfg)
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    u("tl.run.ok", yes(st == TOOL_ERR_OK), 1)
+    u("tl.calls", G_CALLS, 2)
+    u("tl.saw42", G_SAW_42, 1)
+    u("tl.log42", yes(tl_count(log, "42" as Ptr) >= 1), 1)
+    u("tl.tools", v.tool_calls, 1)
+    u("tl.turns", yes(v.turns >= 2), 1)
+    let bb: LoopBudget = *(budget as *LoopBudget)
+    # 父账先扣子预算（subagent_budget_cut 取剩余 25%），所以父的 tool_calls_used
+    # 必然 > 本轮模型看到的 1 次；轮次必须与遥测同册。
+    u("tl.budget", yes(bb.turns_used >= v.turns && bb.tool_calls_used >= v.tool_calls), 1)
+    u("tl.cut", yes(bb.tool_calls_used > v.tool_calls), 1)
+    orch_cfg_free(cfg)
+    msg_log_free(log)
+    task_table_free(tt)
+    subcfg_free(sc)
+    tool_ctx_free(ctx)
+    tool_budget_free(budget)
+    when units != TL_UNITS:
+        hub_println(hub_format("!! 判线数 %d != %d" as Ptr, units, TL_UNITS) as Ptr)
+    hub_println(hub_format("== agent_task_loop 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0

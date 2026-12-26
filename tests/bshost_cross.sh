@@ -17,6 +17,7 @@ fi
 #   `tmp/head_wt/`）、`.temp/`（门禁自己的 mktemp 落点）、`out/`。同一句 glob 在
 #   sema_cross / codegen_cross 也各有一份；它们占掉全语料 57%，把差分门抬到超时被杀。
 FILES=$(find . -name '*.bs' \
+    -not -path './attic/*' \
     -not -path './bootcompiler/*' \
     -not -path './tests/fixtures/*' \
     -not -path './.git/*' \

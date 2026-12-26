@@ -11,14 +11,198 @@
 
 import "core.bs"
 import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/document/json.bs"
 import "L6-app/agent/tool_ctx.bs"
 import "L6-app/agent/tool_args.bs"
 import "L6-app/agent/subagent.bs"
+import "L6-app/agent/mcp/broker.bs"
+
+fn task_push(s: HubSlice, t: Ptr):
+    when t == 0 as Ptr:
+        return
+    let n: I32 = hub_strlen(t)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(t, i)) as I32)
+        i = i + 1
+    return
+
+# P3-05 结果契约：父代理拿到的是结构化摘要，不是原始 ACP 行。
+fn task_result_json(status: I32, text: Ptr, turns: I32, calls: I32, artifacts: Ptr) -> Ptr:
+    let s: HubSlice = slice_create(1, 1024)
+    task_push(s, "{\"status\":" as Ptr)
+    task_push(s, hub_format("%d" as Ptr, status))
+    task_push(s, ",\"text\":" as Ptr)
+    json_write_quoted(s, text)
+    task_push(s, ",\"turns\":" as Ptr)
+    task_push(s, hub_format("%d" as Ptr, turns))
+    task_push(s, ",\"calls\":" as Ptr)
+    task_push(s, hub_format("%d" as Ptr, calls))
+    task_push(s, ",\"artifacts\":" as Ptr)
+    when artifacts != 0 as Ptr && hub_strlen(artifacts) > 0:
+        task_push(s, artifacts)
+    else:
+        task_push(s, "[]" as Ptr)
+    task_push(s, "}" as Ptr)
+    slice_wbyte(s, 0)
+    let v: HubSlice = s
+    return v.data
+
+fn task_line_json(line: Ptr) -> Ptr:
+    let st: I32 = subagent_result_status(line)
+    let text: Ptr = subagent_result_text(line)
+    let turns: I32 = subagent_result_turns(line)
+    let calls: I32 = subagent_result_calls(line)
+    let arts: Ptr = subagent_result_artifacts(line)
+    let body: Ptr = text
+    when body == 0 as Ptr:
+        body = "子任务成功，但没有返回文本" as Ptr
+    let out: Ptr = task_result_json(st, body, turns, calls, arts)
+    when text != 0 as Ptr:
+        tool_heap_free(text)
+    return out
+
+fn task_action_run(ctx: Ptr, args: Ptr) -> Ptr:
+    let sc: Ptr = tool_ctx_subcfg(ctx)
+    when sc == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_ARG, "task: 宿主没有挂子会话配置（SubCfg）" as Ptr)
+    let ask: Ptr = tool_args_get(args, "task" as Ptr)
+    when ask == 0 as Ptr || hub_strlen(ask) == 0:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "task: 缺少参数 task" as Ptr)
+    let goal: Ptr = tool_args_get(args, "goal" as Ptr)
+    when goal == 0 as Ptr || hub_strlen(goal) == 0:
+        goal = "read" as Ptr
+    let prof: Ptr = tool_args_get(args, "profile" as Ptr)
+    when prof == 0 as Ptr || hub_strlen(prof) == 0:
+        prof = subcfg_profile(sc)
+    when prof == 0 as Ptr || hub_strlen(prof) == 0:
+        prof = "read-only" as Ptr
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let child_b: Ptr = 0 as Ptr
+    let spawn_argv: Ptr = subcfg_argv(sc)
+    when cx.budget != 0:
+        child_b = subagent_budget_cut(cx.budget, 25)
+        when child_b != 0 as Ptr:
+            spawn_argv = subagent_argv_budget(spawn_argv, child_b)
+    spawn_argv = subagent_argv_profile(spawn_argv, prof)
+    let profv: Ptr = subagent_profile_by_name(prof)
+    let wsp: U8 = subagent_profile_workspace(profv)
+    let apol: U8 = subagent_profile_approval(profv)
+    let mcps: Ptr = subagent_profile_allowed_mcp(profv)
+    subagent_profile_free(profv)
+    # 子代理的 MCP 能力（D-38）：只把 profile 白名单里的服务器转成 --mcp name=command
+    let mflags: Ptr = broker_launch_flags(cx.mcp, mcps)
+    when mflags != 0 as Ptr:
+        spawn_argv = subagent_argv_merge(spawn_argv, mflags)
+        broker_launch_free(mflags)
+    let iso: Ptr = 0 as Ptr
+    when wsp == 2 as U8:
+        iso = subagent_ws_isolate(cx.workspace, "async" as Ptr)
+        spawn_argv = subagent_argv_ws(spawn_argv, iso)
+    let sa: Ptr = subagent_open(subcfg_exe(sc), spawn_argv)
+    when sa == 0 as Ptr:
+        tool_heap_free(iso)
+        when child_b != 0 as Ptr:
+            tool_budget_free(child_b)
+        return tool_result_fail(TOOL_ERR_CALL, "task: 子进程起不来" as Ptr)
+    subagent_set_deadline(sa, 300000)
+    # 异步路径**不挂**审批中继：worker 线程可能活过本轮，而父 ToolCtx 在本轮结束时就
+    # 被 tool_ctx_free 释放（approve_fn/uctx/ctx 都是借用）。挂上去等于留一个悬空
+    # 回调；不挂则子代理的审批按「无通道即拒」，与宿主没有审批通道时同一条规矩。
+    subagent_set_approver(sa, 0, 0 as Ptr, 0 as Ptr, 0 as U8)
+    let r1: Ptr = subagent_init(sa)
+    when r1 == 0 as Ptr:
+        subagent_close(sa)
+        when child_b != 0 as Ptr:
+            tool_budget_free(child_b)
+        return tool_result_fail(TOOL_ERR_CALL, "task: initialize 失败" as Ptr)
+    tool_heap_free(r1)
+    let r2: Ptr = subagent_new(sa, "sub" as Ptr)
+    when r2 == 0 as Ptr:
+        subagent_close(sa)
+        when child_b != 0 as Ptr:
+            tool_budget_free(child_b)
+        return tool_result_fail(TOOL_ERR_CALL, "task: session/new 失败" as Ptr)
+    tool_heap_free(r2)
+    let lock: Ptr = 0 as Ptr
+    when wsp == 1 as U8:
+        lock = subagent_lock_acquire(cx.workspace, 30000)
+        when lock == 0 as Ptr:
+            subagent_close(sa)
+            when child_b != 0 as Ptr:
+                tool_budget_free(child_b)
+            return tool_result_fail(TOOL_ERR_CALL, "task: 工作区锁等待超时" as Ptr)
+    let id: I32 = task_table_run(tool_ctx_tasks(ctx), sa, "sub" as Ptr, ask, goal, lock, iso, cx.workspace, cx.session)
+    when child_b != 0 as Ptr:
+        tool_budget_free(child_b)
+    when id < 0:
+        subagent_lock_release(lock)
+        tool_heap_free(iso)
+        subagent_close(sa)
+        return tool_result_fail(TOOL_ERR_ROW, "task: 异步任务表分配失败" as Ptr)
+    return tool_result_text(hub_format("{\"task_id\":%d}" as Ptr, id))
+
+fn task_action_wait(ctx: Ptr, args: Ptr) -> Ptr:
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let cell: Ptr = ptr_calloc(1, 4 as U64)
+    let id: I32 = -1
+    when cell != 0 as Ptr:
+        when tool_args_int(args, "task_id" as Ptr, -1, cell) == TOOL_ERR_OK:
+            id = *(cell as *I32)
+        ptr_free(cell)
+    when id < 0:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "task: wait 需要 task_id" as Ptr)
+    let line: Ptr = task_table_wait(tool_ctx_tasks(ctx), id, 300000, cx.session)
+    when line == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_CALL, "task: wait 超时或 task 不存在" as Ptr)
+    return tool_result_text(task_line_json(line))
+
+fn task_action_collect(ctx: Ptr, args: Ptr) -> Ptr:
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let cell: Ptr = ptr_calloc(1, 4 as U64)
+    let id: I32 = -1
+    when cell != 0 as Ptr:
+        when tool_args_int(args, "task_id" as Ptr, -1, cell) == TOOL_ERR_OK:
+            id = *(cell as *I32)
+        ptr_free(cell)
+    when id < 0:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "task: collect 需要 task_id" as Ptr)
+    let line: Ptr = task_table_poll(tool_ctx_tasks(ctx), id, cx.session)
+    when line == 0 as Ptr:
+        return tool_result_text(hub_format("{\"task_id\":%d,\"state\":\"running\"}" as Ptr, id))
+    return tool_result_text(task_line_json(line))
+
+fn task_action_cancel(ctx: Ptr, args: Ptr) -> Ptr:
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let cell: Ptr = ptr_calloc(1, 4 as U64)
+    let id: I32 = -1
+    when cell != 0 as Ptr:
+        when tool_args_int(args, "task_id" as Ptr, -1, cell) == TOOL_ERR_OK:
+            id = *(cell as *I32)
+        ptr_free(cell)
+    when id < 0:
+        return tool_result_fail(TOOL_ERR_SCHEMA, "task: cancel 需要 task_id" as Ptr)
+    when task_table_cancel(tool_ctx_tasks(ctx), id, cx.session) != 0:
+        return tool_result_fail(TOOL_ERR_NOTFOUND, "task: task 不存在" as Ptr)
+    return tool_result_text(hub_format("{\"task_id\":%d,\"cancelled\":true}" as Ptr, id))
 
 # 入参：{ task: 必填, goal?: "read"(缺省)|"edit" }
 fn tool_task_call(ctx: Ptr, args: Ptr) -> Ptr:
     when ctx == 0 || args == 0:
         return tool_result_fail(TOOL_ERR_ARG, 0 as Ptr)
+    let act: Ptr = tool_args_get(args, "action" as Ptr)
+    when act != 0 as Ptr:
+        when hub_str_eq(act, "run" as Ptr) == true:
+            return task_action_run(ctx, args)
+        when hub_str_eq(act, "wait" as Ptr) == true:
+            return task_action_wait(ctx, args)
+        when hub_str_eq(act, "collect" as Ptr) == true:
+            return task_action_collect(ctx, args)
+        when hub_str_eq(act, "cancel" as Ptr) == true:
+            return task_action_cancel(ctx, args)
     let sc: Ptr = tool_ctx_subcfg(ctx)
     when sc == 0 as Ptr:
         return tool_result_fail(TOOL_ERR_ARG, "task: 宿主没有挂子会话配置（SubCfg）" as Ptr)
@@ -36,9 +220,44 @@ fn tool_task_call(ctx: Ptr, args: Ptr) -> Ptr:
         child_b = subagent_budget_cut(cx.budget, 25)
         when child_b != 0 as Ptr:
             spawn_argv = subagent_argv_budget(spawn_argv, child_b)
+    # 子任务超时：缺省 5 分钟，上限 30 分钟。超时后 subagent_read_line 置
+    # SUBAGENT_ERR_TIMEOUT，tool_task 关进程（subproc_close 有界组杀）并回失败。
+    let tcell: Ptr = ptr_calloc(1, 4 as U64)
+    let timeout_ms: I32 = 300000
+    when tcell != 0 as Ptr:
+        when tool_args_int(args, "timeout_ms" as Ptr, 300000, tcell) == TOOL_ERR_OK:
+            timeout_ms = *(tcell as *I32)
+        ptr_free(tcell)
+    when timeout_ms <= 0:
+        timeout_ms = 300000
+    when timeout_ms > 1800000:
+        timeout_ms = 1800000
+    # 子代理档案：调用方给 profile，否则用宿主默认（read-only）。
+    let prof: Ptr = tool_args_get(args, "profile" as Ptr)
+    when prof == 0 as Ptr || hub_strlen(prof) == 0:
+        prof = subcfg_profile(sc)
+    when prof == 0 as Ptr || hub_strlen(prof) == 0:
+        prof = "read-only" as Ptr
+    spawn_argv = subagent_argv_profile(spawn_argv, prof)
+    let profv: Ptr = subagent_profile_by_name(prof)
+    let wsp: U8 = subagent_profile_workspace(profv)
+    let apol: U8 = subagent_profile_approval(profv)
+    let mcps: Ptr = subagent_profile_allowed_mcp(profv)
+    subagent_profile_free(profv)
+    let mflags: Ptr = broker_launch_flags(cx.mcp, mcps)
+    when mflags != 0 as Ptr:
+        spawn_argv = subagent_argv_merge(spawn_argv, mflags)
+        broker_launch_free(mflags)
+    let iso: Ptr = 0 as Ptr
+    when wsp == 2 as U8:
+        iso = subagent_ws_isolate(cx.workspace, "sync" as Ptr)
+        spawn_argv = subagent_argv_ws(spawn_argv, iso)
     let sa: Ptr = subagent_open(subcfg_exe(sc), spawn_argv)
     when sa == 0 as Ptr:
+        tool_heap_free(iso)
         return tool_result_fail(TOOL_ERR_CALL, "task: 子进程起不来" as Ptr)
+    subagent_set_deadline(sa, timeout_ms)
+    subagent_set_approver(sa, (*(ctx as *ToolCtx)).approve_fn, cx.approve_uctx, ctx, apol)
     let r1: Ptr = subagent_init(sa)
     when r1 == 0 as Ptr:
         subagent_close(sa)
@@ -50,12 +269,48 @@ fn tool_task_call(ctx: Ptr, args: Ptr) -> Ptr:
         subagent_close(sa)
         return tool_result_fail(TOOL_ERR_CALL, "task: session/new 失败" as Ptr)
     tool_heap_free(r2)
+    let lock: Ptr = 0 as Ptr
+    when wsp == 1 as U8:
+        lock = subagent_lock_acquire(cx.workspace, 30000)
+        when lock == 0 as Ptr:
+            subagent_close(sa)
+            when child_b != 0 as Ptr:
+                tool_budget_free(child_b)
+            return tool_result_fail(TOOL_ERR_CALL, "task: 工作区锁等待超时" as Ptr)
     let r3: Ptr = subagent_prompt(sa, sid, ask, goal)
+    let serr: I32 = subagent_err(sa)
     subagent_close(sa)
+    when iso != 0 as Ptr:
+        subagent_ws_merge(iso, cx.workspace)
+        tool_heap_free(iso)
+    subagent_lock_release(lock)
     when child_b != 0 as Ptr:
         tool_budget_free(child_b)
     when r3 == 0 as Ptr:
+        when serr == SUBAGENT_ERR_TIMEOUT:
+            return tool_result_fail(TOOL_ERR_CALL, "task: 子任务超时，已终止子进程" as Ptr)
         return tool_result_fail(TOOL_ERR_CALL, "task: session/prompt 失败" as Ptr)
-    let out: Ptr = tool_result_text(r3)
+    # 拿回子代理的最终回答，而不是整条 ACP 响应行。以前这里直接
+    # tool_result_text(r3)，父模型看到的是 {"jsonrpc":...,"result":{...}}，
+    # 子任务真正说的话被包在 result.text 里没人取。
+    let st: I32 = subagent_result_status(r3)
+    let text: Ptr = subagent_result_text(r3)
+    let turns: I32 = subagent_result_turns(r3)
+    let calls: I32 = subagent_result_calls(r3)
+    let out: Ptr = 0 as Ptr
+    when st != 0:
+        let msg: Ptr = text
+        when msg == 0 as Ptr:
+            msg = "子任务失败，子代理没有给出文本" as Ptr
+        out = tool_result_fail(TOOL_ERR_CALL, msg)
+    else:
+        let body: Ptr = text
+        when body == 0 as Ptr:
+            body = "子任务成功，但没有返回文本" as Ptr
+        out = tool_result_text(task_result_json(0, body, turns, calls, subagent_result_artifacts(r3)))
+    when text != 0 as Ptr:
+        tool_heap_free(text)
     tool_heap_free(r3)
+    when out == 0 as Ptr:
+        out = tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
     return out

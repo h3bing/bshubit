@@ -76,8 +76,11 @@ view LlmWireResp:
     clen:   I64 @ 16    # Content-Length 声明值（仅 LEN 型有意义）
     ckoff:  I32 @ 24    # chunked 游标：分帧已走到体内的哪个字节
     ckout:  I32 @ 28    # chunked 游标：已解码出的字节数（= dst 写入位置）
+    sseoff: I32 @ 32    # 增量 SSE 游标：已交给钩子的体字节偏移
+    sse:    U8  @ 36    # 1 = 头部声明了 text/event-stream（扫描头部时定）
+    sse_done: U8 @ 37   # 1 = 已见 [DONE]，不再交帧
 
-const LLM_WIRE_RESP_SIZE = 32
+const LLM_WIRE_RESP_SIZE = 40
 
 # 收满判定的三种形状。`clen` 一格顶两事（>=0 是声明长度、-1 是「等 EOF」）不够用：
 # chunked 既没有定长也不该等 EOF —— 它的「收满」是「走完终止块」，那是另一台判决机。
@@ -117,6 +120,9 @@ fn llm_wire_resp_init(r: Ptr):
     v.clen = -1 as I64
     v.ckoff = 0
     v.ckout = 0
+    v.sseoff = 0
+    v.sse = 0 as U8
+    v.sse_done = 0 as U8
     *(r as *LlmWireResp) = v
     return
 
@@ -454,6 +460,182 @@ fn llm_wire_chunk_diag(w: I32, r: Ptr, out: Ptr) -> I32:
         return llm_wire_fail(LLM_ERR_PARSE, out, hub_format("上游在终止块之前断开：已解码 %d 字节，分帧未走完" as Ptr, v.ckout) as Ptr)
     return llm_wire_fail(LLM_ERR_PARSE, out, hub_format("chunked 分帧畸形：十六进制尺寸或块尾 CRLF 不符（推进到 %d 字节）" as Ptr, v.ckoff) as Ptr)
 
+# ----------------------------------------------------------------
+# 增量 SSE：读环每收一段就问一次，边收边把**完整**的 `data:` 帧交给钩子。
+# 为什么钩子放在报文层而不是 provider：报文层是唯一知道「哪几个字节已经到齐一帧」
+# 的地方；provider 只能拿到整段响应体（那是收完之后的事）。钩子只交字节，不解 JSON ——
+# 解码仍只有 llm_provider 一处（bug.md §62：同一条规则写两处就是两个答案）。
+#
+# 为什么需要 dec 缓冲：真实端点几乎都用 `Transfer-Encoding: chunked`，体字节在
+# 分帧里。`llm_wire_chunk_walk` 本来就能把解出的字节写到 dst（结算那一趟就是这么干的），
+# 于是增量与结算共用同一台分帧机；调用方给一段 `LLM_WIRE_RESP_MAX+1` 的落点即可。
+# ----------------------------------------------------------------
+view LlmSseFrameHook:
+    cb:   fn(Ptr, Ptr, I32) -> Void @ 0
+    uctx: Ptr @ 8
+
+const LLM_SSE_FRAME_HOOK_SIZE = 16
+let LLM_SSE_FRAME_HOOK: Ptr = 0 as Ptr
+
+fn llm_set_sse_frame_hook(cb: fn(Ptr, Ptr, I32) -> Void, uctx: Ptr):
+    when LLM_SSE_FRAME_HOOK == 0 as Ptr:
+        LLM_SSE_FRAME_HOOK = hub_heap_alloc(LLM_SSE_FRAME_HOOK_SIZE as U64)
+        when LLM_SSE_FRAME_HOOK == 0 as Ptr:
+            return
+        ptr_memset(LLM_SSE_FRAME_HOOK, 0, LLM_SSE_FRAME_HOOK_SIZE as U64)
+    let v: LlmSseFrameHook = *(LLM_SSE_FRAME_HOOK as *LlmSseFrameHook)
+    v.cb = cb
+    v.uctx = uctx
+    *(LLM_SSE_FRAME_HOOK as *LlmSseFrameHook) = v
+    return
+
+fn llm_clear_sse_frame_hook():
+    when LLM_SSE_FRAME_HOOK == 0 as Ptr:
+        return
+    let v: LlmSseFrameHook = *(LLM_SSE_FRAME_HOOK as *LlmSseFrameHook)
+    v.cb = 0
+    v.uctx = 0 as Ptr
+    *(LLM_SSE_FRAME_HOOK as *LlmSseFrameHook) = v
+    return
+
+fn llm_sse_frame_hook_on() -> Bool:
+    return LLM_SSE_FRAME_HOOK != 0 as Ptr
+
+# 取消钩子：每交完一帧问一次，回 1 = 调用方已取消本轮。
+# 为什么不在 provider 里判：只有报文层能停下读环（provider 此时正阻塞在 recv 里）。
+# 判据放在**帧边界**上：一个 SSE 帧就是上游的一次心跳，取消不必等整段响应。
+view LlmStreamAbort:
+    cb:   fn(Ptr) -> I32 @ 0
+    uctx: Ptr @ 8
+
+const LLM_STREAM_ABORT_SIZE = 16
+let LLM_STREAM_ABORT: Ptr = 0 as Ptr
+
+fn llm_set_stream_abort(cb: fn(Ptr) -> I32, uctx: Ptr):
+    when LLM_STREAM_ABORT == 0 as Ptr:
+        LLM_STREAM_ABORT = hub_heap_alloc(LLM_STREAM_ABORT_SIZE as U64)
+        when LLM_STREAM_ABORT == 0 as Ptr:
+            return
+        ptr_memset(LLM_STREAM_ABORT, 0, LLM_STREAM_ABORT_SIZE as U64)
+    let v: LlmStreamAbort = *(LLM_STREAM_ABORT as *LlmStreamAbort)
+    v.cb = cb
+    v.uctx = uctx
+    *(LLM_STREAM_ABORT as *LlmStreamAbort) = v
+    return
+
+fn llm_clear_stream_abort():
+    when LLM_STREAM_ABORT == 0 as Ptr:
+        return
+    let v: LlmStreamAbort = *(LLM_STREAM_ABORT as *LlmStreamAbort)
+    v.cb = 0
+    v.uctx = 0 as Ptr
+    *(LLM_STREAM_ABORT as *LlmStreamAbort) = v
+    return
+
+fn llm_wire_stream_abort_hit() -> Bool:
+    when LLM_STREAM_ABORT == 0 as Ptr:
+        return false
+    let v: LlmStreamAbort = *(LLM_STREAM_ABORT as *LlmStreamAbort)
+    when v.cb == 0:
+        return false
+    when v.cb(v.uctx) != 0:
+        return true
+    return false
+
+# 读环这一圈该不该走增量：钩子挂着 + 头部已定位 + 头部声明了 SSE。
+# 三者缺一（尤其是普通客户端的「非流式请求」）就走原来的「收满再解析」。
+fn llm_wire_stream_on(r: Ptr) -> Bool:
+    # 帧钩子或取消钩子任一挂着都算「有人在听」：只挂取消时也要逐帧轮询。
+    when r == 0:
+        return false
+    when LLM_SSE_FRAME_HOOK == 0 as Ptr && LLM_STREAM_ABORT == 0 as Ptr:
+        return false
+    let v: LlmWireResp = *(r as *LlmWireResp)
+    when v.hend < 0 || v.sse == 0:
+        return false
+    return true
+
+# 收满判定（增量档）：返回 1 = 可以提前 break；0 = 还要继续读；-1 = 分帧坏了（交 settle 出诊断）。
+# 注意：[DONE] 只停止交帧，**不**提前收手 —— chunked 的终止块还没走完，
+# 此刻 break 会让 settle 从头解一遍时撞上「终止块之前断开」。
+fn llm_wire_stream_drain(raw: HubSlice, r: Ptr, dec: Ptr) -> I32:
+    when r == 0 || raw.data == 0 || LLM_SSE_FRAME_HOOK == 0 as Ptr:
+        return 0
+    let v0: LlmWireResp = *(r as *LlmWireResp)
+    when v0.hend < 0 || v0.sse == 0:
+        return 0
+    when llm_wire_stream_abort_hit():
+        return 2
+    let rl: I32 = slice_len(raw)
+    let body: Ptr = 0 as Ptr
+    let blen: I32 = 0
+    let done: I32 = 0
+    when v0.mode == LLM_WIRE_MODE_CHUNK:
+        when dec == 0:
+            return 0
+        let w: I32 = llm_wire_chunk_walk(ptr_add(raw.data, v0.hend), rl - v0.hend, r, dec)
+        let v1: LlmWireResp = *(r as *LlmWireResp)
+        when w == LLM_WIRE_CHUNK_BAD || w == LLM_WIRE_CHUNK_TOOLONG || w == LLM_WIRE_CHUNK_OVERCAP:
+            return -1
+        body = dec
+        blen = v1.ckout
+        when w == LLM_WIRE_CHUNK_DONE:
+            done = 1
+    else:
+        body = ptr_add(raw.data, v0.hend)
+        blen = rl - v0.hend
+        when v0.mode == LLM_WIRE_MODE_LEN && v0.clen >= 0:
+            when (blen as I64) > v0.clen:
+                blen = v0.clen as I32
+            when (rl - v0.hend) as I64 >= v0.clen:
+                done = 1
+    # 逐行：只有完整行（见到换行）才交；半行留到下一圈。
+    let v: LlmWireResp = *(r as *LlmWireResp)
+    when v.sse_done == 0 && body != 0:
+        let i: I32 = v.sseoff
+        loop:
+            when i >= blen:
+                break
+            let eol: I32 = -1
+            let j: I32 = i
+            loop:
+                when j >= blen:
+                    break
+                when ptr_read_u8(ptr_add(body, j)) == 10:
+                    eol = j
+                    break
+                j = j + 1
+            when eol < 0:
+                break
+            let a: I32 = i
+            let b: I32 = eol
+            when b > a && ptr_read_u8(ptr_add(body, b - 1)) == 13:
+                b = b - 1
+            i = eol + 1
+            # SSE 的 event:/id:/注释行不进模型；只有 data: 行是内容。
+            when b - a >= 5 && llm_wire_here(body, a, b, "data:" as Ptr) == 1:
+                let p: I32 = a + 5
+                when p < b && ptr_read_u8(ptr_add(body, p)) == 32:
+                    p = p + 1
+                let plen: I32 = b - p
+                when plen == 6 && llm_wire_here(body, p, b, "[DONE]" as Ptr) == 1:
+                    v.sse_done = 1 as U8
+                else:
+                    when plen > 0:
+                        let hk: LlmSseFrameHook = *(LLM_SSE_FRAME_HOOK as *LlmSseFrameHook)
+                        when hk.cb != 0:
+                            hk.cb(hk.uctx, ptr_add(body, p), plen)
+                        # 交完这一帧就问取消：取消不必等上游把整段响应发完。
+                        when llm_wire_stream_abort_hit():
+                            return 2
+            when v.sse_done != 0:
+                break
+        v.sseoff = i
+        *(r as *LlmWireResp) = v
+    when done != 0:
+        return 1
+    return 0
+
 # 在累加器上找头部边界；找到则把 hend / status / mode / clen 落进响应状态。
 # 返回值：0 = 还没到头、继续读；1 = 已定位；-1 = 头部畸形（**细分记在 r.why，诊断由 head_diag 写**，
 #         这里只回判决，免得同一句话在两个函数里各拼一遍）
@@ -486,6 +668,13 @@ fn llm_wire_scan_head(raw: HubSlice, r: Ptr, slot: Ptr) -> I32:
     v.status = status
     v.ckoff = 0
     v.ckout = 0
+    # 增量流只对 SSE 生效：响应头里必须声明 text/event-stream。
+    # 这一格在**扫描头部时**一次定死，读环每圈只问它，不再重复扫头。
+    v.sse = 0 as U8
+    when llm_wire_find_ci(rp, hend, "text/event-stream" as Ptr) >= 0:
+        v.sse = 1 as U8
+    v.sseoff = 0
+    v.sse_done = 0 as U8
     when te == 1:
         # RFC 7230 §3.3.2：TE 与 Content-Length 同时出现时 **以 TE 为准**并忘掉长度 ——
         # 分帧自己说哪里是结尾，那个数字既不可能更可信，也不该被拿来提前收手。

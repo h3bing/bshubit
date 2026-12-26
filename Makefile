@@ -155,7 +155,7 @@ ifeq ($(OS),Windows_NT)
 else
   PLATFORM := linux-$(shell uname -m 2>/dev/null || echo unknown)
 endif
-.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp imagemcp audiomcp videomcp install
+.PHONY: all deps bootstrap bshost bslsp bsagent bsclientgui asan test gates ci hooks clean test-win quick impact mcp sdfmcp imagemcp audiomcp videomcp guimcp install
 
 all: deps $(BSCC) bootstrap
 
@@ -237,6 +237,7 @@ endif
 $(eval $(call BS_PROG_RULE,bin/bshost,L6-app/compiler/bs_host.bs))
 $(eval $(call BS_PROG_RULE,bin/bslsp,L6-app/compiler/bs_lsp.bs))
 $(eval $(call BS_PROG_RULE,bin/bsagent,L6-app/agent/bs_agent.bs))
+$(eval $(call BS_PROG_RULE,bin/bs,L6-app/agent/bs_cli.bs))
 $(eval $(call BS_PROG_RULE,bin/bsclientgui,L6-app/gui/bs_client.bs))
 $(eval $(call BS_PROG_RULE,bin/bsagentgui,L6-app/gui/bsagent_client.bs))
 # bsclient：统一客户端交付件（2026-12-01）——一个二进制两种落点：
@@ -264,20 +265,26 @@ $(eval $(call BS_MCP_RULE,bin/audiomcp,L6-app/agent/mcp/audiomcp.bs))
 #   make videomcp（或 make mcp）→ bin/videomcp
 #   协议与工具在 L6-app/agent/mcp/videomcp_lib.bs；剧本格式见 docs/videomcp.md。
 $(eval $(call BS_MCP_RULE,bin/videomcp,L6-app/agent/mcp/videomcp.bs))
+# MCP 交付件（GUI 侧）：大模型写 A2UI 帧 JSON，服务端渲染成 PNG 回给它，形成「写 → 看 → 改」闭环。
+#   make guimcp（或 make mcp）→ bin/guimcp
+#   协议与工具在 L6-app/agent/mcp/guimcp_lib.bs；交互设计见 docs/guimcp.md。
+$(eval $(call BS_MCP_RULE,bin/guimcp,L6-app/agent/mcp/guimcp.bs))
 
 # `make bootstrap`：一次造齐全部 .bs 侧交付物（等价于原 README 里没有的那一步）
-bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient
-	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient"
+bootstrap: bin/bshost bin/bslsp bin/bsagent bin/bs bin/bsclientgui bin/bsagentgui bin/bsclient
+	@echo "[bootstrap] 完成：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient"
 
 # ---- 单独重建的别名（对应 tests/bshost_only_rebuild.sh 的「交付物」口径）----
-mcp: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp
+mcp: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
 sdfmcp: bin/sdfmcp
 imagemcp: bin/imagemcp
 audiomcp: bin/audiomcp
 videomcp: bin/videomcp
+guimcp: bin/guimcp
 bshost: bin/bshost
 bslsp:  bin/bslsp
 bsagent: bin/bsagent
+bs: bin/bs
 bsclientgui: bin/bsclientgui
 bsagentgui: bin/bsagentgui
 bsclient: bin/bsclient
@@ -323,6 +330,7 @@ asan:
 bshost: bin/bshost
 bslsp:  bin/bslsp
 bsagent: bin/bsagent
+bs: bin/bs
 bsclientgui: bin/bsclientgui
 # `make test`：健壮性回归放在最后：它只花几秒，但前面的 scan/run 挂了就没必要
 # 再跑；反过来它抓的是「编译器崩了」——那类问题 scan 与金标都可能报成普通 FAIL。
@@ -371,27 +379,28 @@ hooks:
 
 # `make dist`：把产物打成可分发压缩包。
 # 只打 bin/ —— Windows 的 libtcc.dll 已在 make 阶段复制进去（见 NEED_DLL）。
-# dist 要打的是**全部**交付件：四个 MCP 服务端也是独立产品，不能只带 sdfmcp
+# dist 要打的是**全部**交付件：五个 MCP 服务端也是独立产品，不能只带 sdfmcp
 # 而让 tarball 里的其余三件是上一次构建的残留（或根本没建）。
-dist: bootstrap bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp
+dist: bootstrap bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
 	@mkdir -p dist
 	tar -czf dist/bshubit-$(VER)-$(PLATFORM).tar.gz bin/
 	@echo "[dist] dist/bshubit-$(VER)-$(PLATFORM).tar.gz"
 
 # 安装 MCP 交付件：make install [PREFIX=/usr/local] [DESTDIR=...]
 PREFIX ?= /usr/local
-install: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp
+install: bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
 	@mkdir -p $(DESTDIR)$(PREFIX)/bin
 	install -m 755 bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/sdfmcp
 	install -m 755 bin/imagemcp $(DESTDIR)$(PREFIX)/bin/imagemcp
 	install -m 755 bin/audiomcp $(DESTDIR)$(PREFIX)/bin/audiomcp
 	install -m 755 bin/videomcp $(DESTDIR)$(PREFIX)/bin/videomcp
-	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/imagemcp $(DESTDIR)$(PREFIX)/bin/audiomcp $(DESTDIR)$(PREFIX)/bin/videomcp"
+	install -m 755 bin/guimcp $(DESTDIR)$(PREFIX)/bin/guimcp
+	@echo "[install] $(DESTDIR)$(PREFIX)/bin/sdfmcp $(DESTDIR)$(PREFIX)/bin/imagemcp $(DESTDIR)$(PREFIX)/bin/audiomcp $(DESTDIR)$(PREFIX)/bin/videomcp $(DESTDIR)$(PREFIX)/bin/guimcp"
 
 clean:
 ifeq ($(OS),Windows_NT)
 	-@del /Q $(subst /,\,$(BSCC)) $(subst /,\,$(BSCC_EXE)) bin\bscc-asan.exe 2>NUL
-	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp bin\imagemcp.exe bin\imagemcp bin\audiomcp.exe bin\audiomcp bin\videomcp.exe bin\videomcp 2>NUL
+	-@del /Q bin\bshost.exe bin\bshost bin\bslsp.exe bin\bslsp bin\bsagent.exe bin\bsagent bin\bsclientgui.exe bin\bsclientgui bin\bsagentgui.exe bin\bsagentgui bin\bsclient.exe bin\bsclient bin\gui_demo_tabs.exe bin\gui_demo_tabs bin\sdfmcp.exe bin\sdfmcp bin\imagemcp.exe bin\imagemcp bin\audiomcp.exe bin\audiomcp bin\videomcp.exe bin\videomcp bin\guimcp.exe bin\guimcp 2>NUL
 else
-	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp
+	rm -f $(BSCC) bin/bscc-asan bin/bshost bin/bslsp bin/bsagent bin/bsclientgui bin/bsagentgui bin/bsclient bin/gui_demo_tabs bin/sdfmcp bin/imagemcp bin/audiomcp bin/videomcp bin/guimcp
 endif

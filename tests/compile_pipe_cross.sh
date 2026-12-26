@@ -26,7 +26,7 @@ PROGRESS_EVERY=${PROGRESS_EVERY:-25}
 # ★分片的解析/校验/取片抽成一份（§300：四道门各写一遍、校验还在循环**内**）
 SHARD_NAME="编译管道交叉"
 . "$(dirname "$0")/lib/cross_shard.sh"
-CORPUS=$(find . -name '*.bs' -not -path './bootcompiler/*' \
+CORPUS=$(find . -name '*.bs' -not -path './attic/*' -not -path './bootcompiler/*' \
         -not -path './tests/fixtures/*' -not -path './.git/*' | sed 's|^\./||' | sort)
 NALL=$(printf '%s\n' $CORPUS | grep -c .)
 _idx=0

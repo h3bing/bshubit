@@ -32,7 +32,7 @@ fi
 
 echo "[4/4] 语料复验: bscc2 ≡ C-bscc (--emit-c)"
 pass=0; fail=0
-for f in $(find . -name '*.bs' -not -path './bootcompiler/*' \
+for f in $(find . -name '*.bs' -not -path './attic/*' -not -path './bootcompiler/*' \
         -not -path './tests/fixtures/*' -not -path './.git/*' | sed 's|^\./||' | sort); do
     bin/bscc "$f" --emit-c "$GA" --quiet >/dev/null 2>&1 || continue
     BSCODEGEN_IN="$f" BSCODEGEN_ROOT="$(pwd)" BSCODEGEN_OUT="$GB" "$B2" >/dev/null 2>&1

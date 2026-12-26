@@ -1,0 +1,206 @@
+#!/bin/bash
+# ================================================================
+# bs CLI 门面门禁（2026-12-26）
+# ================================================================
+# 判五件事：
+#   ① 用户目录：project init 建出 user/<acct>/projects/<p>；config set 写出合法 profile.json
+#   ② 一次性问答：mock 端点回 "ok"，`bs ask --json` 必须 status:0 / text:"ok" / rc=0
+#   ③ 会话：sessions 列出 s1；show 里能看到 [assistant]
+#   ④ 退出码：未知命令=2；缺模型=2；会话不存在=6
+#   ⑤ 凭据不进 argv：mock 只认 Authorization 头（这里用 BSAGENT_AUTH 走环境变量通道）
+#   ⑥ 错误帧：上游 400 必须回「本轮失败」rc=3，而不是「连不上」rc=5
+# ================================================================
+cd "$(dirname "$0")/.." || exit 1
+
+ROOT=$(pwd)
+W=/tmp/bs_cli_gate
+rm -rf "$W"; mkdir -p "$W"
+export BS_USER_ROOT="$W"
+BS=./bin/bs
+fail=0
+
+say() { printf '%s\n' "$*"; }
+chk() { # $1 标签 $2 实际 $3 期望
+    if [ "$2" = "$3" ]; then say "PASS: $1"; else say "FAIL: $1 (got=[$2] want=[$3])"; fail=1; fi
+}
+
+[ -x "$BS" ] || { say "FAIL: 没有 bin/bs（先 make bs）"; echo "RESULT: FAIL"; exit 1; }
+
+# ---- ① 目录与配置 ----
+"$BS" project init demo >/dev/null 2>&1
+[ -d "$W/default/projects/demo" ] && say "PASS: project init" || { say "FAIL: project init 没建目录"; fail=1; }
+"$BS" config set model scripted >/dev/null 2>&1
+if python3 -c "import json,sys;d=json.load(open('$W/default/profile.json'));sys.exit(0 if d['model']['name']=='scripted' else 1)" 2>/dev/null; then
+    say "PASS: profile.json 合法且 model 已写"
+else
+    say "FAIL: profile.json 不是合法 JSON 或 model 未写"; fail=1
+fi
+chk "config get model" "$("$BS" config get model 2>/dev/null)" "scripted"
+chk "config get account" "$("$BS" config get account 2>/dev/null)" "default"
+
+# ---- mock 端点 ----
+PORT=$((20000 + RANDOM % 20000))
+cat > /tmp/bs_cli_gate_srv.py <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(n)
+        body = {"choices": [{"message": {"role": "assistant", "content": "ok"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+        raw = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+python3 /tmp/bs_cli_gate_srv.py "$PORT" >/dev/null 2>&1 &
+SRV=$!
+trap 'kill $SRV 2>/dev/null' EXIT
+for _ in $(seq 1 50); do
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/v1/chat/completions" && break
+    sleep 0.1
+done
+
+# ---- ② 一次性问答 ----
+OUT=$("$BS" ask "hello" --host 127.0.0.1 --port "$PORT" --transport http \
+        --path /v1/chat/completions --session s1 --json 2>/dev/null)
+RC=$?
+chk "ask rc" "$RC" "0"
+printf '%s' "$OUT" | grep -q '"status":0' && say "PASS: ask status:0" || { say "FAIL: ask 没有 status:0 (got=$OUT)"; fail=1; }
+printf '%s' "$OUT" | grep -q '"text":"ok"' && say "PASS: ask text" || { say "FAIL: ask 没拿到 text (got=$OUT)"; fail=1; }
+
+# ---- ③ 会话 ----
+"$BS" sessions 2>/dev/null | grep -q "s1" && say "PASS: sessions 列出 s1" || { say "FAIL: sessions 没有 s1"; fail=1; }
+"$BS" show s1 2>/dev/null | grep -q "\[assistant\]" && say "PASS: show 有 assistant" || { say "FAIL: show 没有 assistant"; fail=1; }
+
+# ---- ③之二 流式：SSE 分片经 ui/event 推到 stdout ----
+SPORT=$((PORT + 1))
+cat > /tmp/bs_cli_gate_sse.py <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(n)
+        frames = []
+        for ch in ("a", "b", "c"):
+            frames.append("data: " + json.dumps({"choices": [{"delta": {"content": ch}, "index": 0}]}) + "\n\n")
+        frames.append("data: " + json.dumps({"choices": [{"delta": {}, "finish_reason": "stop", "index": 0}],
+                                             "usage": {"prompt_tokens": 1, "completion_tokens": 3}}) + "\n\n")
+        frames.append("data: [DONE]\n\n")
+        raw = "".join(frames).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+python3 /tmp/bs_cli_gate_sse.py "$SPORT" >/dev/null 2>&1 &
+SSE=$!
+trap 'kill $SRV $SSE 2>/dev/null' EXIT
+for _ in $(seq 1 50); do
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$SPORT/v1/chat/completions" && break
+    sleep 0.1
+done
+SOUT=$("$BS" ask hi --host 127.0.0.1 --port "$SPORT" --transport http \
+         --path /v1/chat/completions --stream --session s2 2>/dev/null)
+printf '%s' "$SOUT" | grep -q "abc" && say "PASS: stream 收到 abc" || { say "FAIL: stream 输出不对 (got=$SOUT)"; fail=1; }
+
+# ---- ③之四 错误帧：上游失败是「本轮失败」rc=3，不是「连不上」rc=5 ----
+EPORT=$((PORT + 2))
+cat > /tmp/bs_cli_gate_err.py <<'PY'
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(n)
+        raw = json.dumps({"error": {"message": "quota exceeded", "type": "quota"}}).encode()
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+PY
+python3 /tmp/bs_cli_gate_err.py "$EPORT" >/dev/null 2>&1 &
+ERRSRV=$!
+trap 'kill $SRV $SSE $ERRSRV 2>/dev/null' EXIT
+for _ in $(seq 1 50); do
+    curl -s -m 1 -o /dev/null "http://127.0.0.1:$EPORT/v1/chat/completions" && break
+    sleep 0.1
+done
+EOUT=$("$BS" ask hi --host 127.0.0.1 --port "$EPORT" --transport http \
+         --path /v1/chat/completions --session s3 2>&1)
+ERC=$?
+chk "错误帧 rc" "$ERC" "3"
+printf '%s' "$EOUT" | grep -q "本轮失败" && say "PASS: 错误帧说「本轮失败」" || { say "FAIL: 错误帧没说话 (got=$EOUT)"; fail=1; }
+
+# ---- ③之三 服务端与 CLI 用同一套目录布局 ----
+LROOT="$W/layout"
+LAYOUT=$(timeout 30 ./bin/bsagent --user-root "$LROOT" --account alice --project p1 \
+          --model m --transport http --host 127.0.0.1 --port 1 --path /x < /dev/null 2>&1 | \
+         grep -E "^bsagent: 工作区=" | head -1)
+printf '%s' "$LAYOUT" | grep -q "$LROOT/alice/projects/p1" \
+  && say "PASS: bsagent --user-root/--project 与 CLI 同布局" \
+  || { say "FAIL: 布局不对 (got=$LAYOUT)"; fail=1; }
+
+# ---- ③之五 CLI 与 agent 参数对齐（--print-agent-args 逐行看真实 argv） ----
+ARGS=$("$BS" ask hi --model m --host h \
+        --max-turns 7 --max-compiles 2 --max-tools 3 --max-tokens 4 --max-wall 5 \
+        --ckb-scan /tmp/bs_ckb_scan --ckb-index /tmp/bs_ckb_index \
+        --mcp a=cmd1 --mcp b=cmd2 \
+        --allow-tool mcp,notify --allow-net --profile quick \
+        --agent-profile code-worker --worker \
+        --cc /x/cc --config /x/c.json --auth TOK --store /x/s --ws /x/w \
+        --print-agent-args 2>/dev/null)
+for f in --ckb-scan --ckb-index --allow-tool --allow-net --profile \
+         --max-compiles --max-tools --max-tokens --max-wall \
+         --agent-profile --worker --config --auth --store --ws; do
+    printf '%s\n' "$ARGS" | grep -qx -- "$f" \
+      && say "PASS: 透传 $f" || { say "FAIL: 没透传 $f"; fail=1; }
+done
+[ "$(printf '%s\n' "$ARGS" | grep -cx -- '--mcp')" = "2" ] \
+  && say "PASS: --mcp 可重复" || { say "FAIL: --mcp 没重复透传"; fail=1; }
+printf '%s\n' "$ARGS" | grep -qx -- '7' \
+  && say "PASS: --max-turns 真解析" || { say "FAIL: --max-turns 没进 argv"; fail=1; }
+"$BS" serve --acp --model m --host h --print-agent-args 2>/dev/null | grep -qx -- '--acp' \
+  && say "PASS: serve --acp 透传" || { say "FAIL: serve --acp 没透传"; fail=1; }
+RAW=$("$BS" show s1 --raw 2>/dev/null)
+printf '%s' "$RAW" | grep -q '"version"' \
+  && say "PASS: show --raw 出原档" || { say "FAIL: show --raw 不是原档"; fail=1; }
+
+# ---- ③之六 --ckb-scan 真的落索引（行为级，不只看 argv） ----
+CKBREPO="$W/ckbrepo"
+mkdir -p "$CKBREPO"
+printf 'fn a_one() -> I32:\n    return 1\n' > "$CKBREPO/a.bs"
+"$BS" ask hi --model m --host 127.0.0.1 --port "$PORT" --transport http \
+     --path /v1/chat/completions --store "$W/ckbstore" --account ckb \
+     --ckb-scan "$CKBREPO" >/dev/null 2>&1
+[ -f "$W/ckbstore/ckb/ckb_index.json" ] \
+  && say "PASS: --ckb-scan 落 ckb_index.json" || { say "FAIL: --ckb-scan 没落索引"; fail=1; }
+
+# ---- ③之七 config set temperature 真写值（曾是 hub_text_parse_int 误用，恒写 0） ----
+"$BS" config set temperature 80 --account temp --user-root "$W" >/dev/null 2>&1
+chk "config set temperature" "$("$BS" config get temperature --account temp --user-root "$W" 2>/dev/null)" "80"
+
+# ---- ④ 退出码 ----
+"$BS" nope >/dev/null 2>&1; chk "未知命令 rc" "$?" "2"
+"$BS" show nope >/dev/null 2>&1; chk "会话不存在 rc" "$?" "6"
+rm -f "$W/default/profile.json"
+"$BS" ask hi --host 127.0.0.1 --port "$PORT" --transport http >/dev/null 2>&1; chk "缺模型 rc" "$?" "2"
+
+if [ "$fail" -ne 0 ]; then
+    say "RESULT: FAIL"
+    exit 1
+fi
+say "RESULT: PASS"

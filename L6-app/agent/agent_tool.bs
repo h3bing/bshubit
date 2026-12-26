@@ -5,7 +5,7 @@
 # @description: 智能体能力单元的名称注册表（风险级 + 审批策略 + 类型化 call_fn），全库唯一查找点 agent_tool_find_ops，未命中回专属负码
 # @related: core.bs, L1-base/hub_header.bs, tool_ctx.bs, tool_args.bs, tool_guard.bs
 # @ai_keywords: hub, tool, 工具, 注册表, registry, 能力, 挂载, agent, find_ops
-# @usage: agent_tool_register("read", "读文件", schema, RISK_READ, APPROVE_NONE, tool_read_call) 挂载；tool_guard_invoke(ctx, "read", args) 调用
+# @usage: agent_tool_register("read", "读文件", schema, RISK_READ, APPROVE_NONE, TOOL_ORIGIN_BUILTIN, TOOL_EFFECT_READ, TOOL_EVIDENCE_FILE, TOOL_PROGRESS_READ, TOOL_PARALLEL_READ_ONLY, 1, tool_read_call) 挂载；tool_guard_invoke(ctx, "read", args) 调用
 # @complexity: low
 # ================================================================
 #
@@ -18,6 +18,7 @@
 
 import "core.bs"
 import "L1-base/hub_header.bs"
+import "L1-base/hub_ptr.bs"
 import "L6-app/agent/tool_ctx.bs"
 
 # ----------------------------------------------------------------
@@ -32,14 +33,61 @@ view AgentTool:
     risk:         U8   @ 56                   # RISK_*
     approval:     U8   @ 57                   # APPROVE_*
     enabled:      U8   @ 58                   # TOOL_OFF / TOOL_ON
-    reserved:     U8   @ 59
-    call_fn:      fn(Ptr, Ptr) -> Ptr @ 64    # (ctx, args) -> ToolResult*
-    next:         Ptr  @ 72                   # 注册链下一个
+    origin:       U8   @ 59                   # TOOL_ORIGIN_*
+    effects:      U8   @ 60                   # TOOL_EFFECT_* 位图
+    evidence:     U8   @ 61                   # TOOL_EVIDENCE_*
+    progress:     U8   @ 62                   # TOOL_PROGRESS_*
+    parallel:     U8   @ 63                   # TOOL_PARALLEL_*
+    idempotent:   U8   @ 64                   # 0/1
+    reserved2:    U8   @ 65
+    reserved3:    U8   @ 66
+    reserved4:    U8   @ 67
+    call_fn:      fn(Ptr, Ptr) -> Ptr @ 72    # (ctx, args) -> ToolResult*
+    invoke_fn:    fn(Ptr, Ptr, Ptr) -> Ptr @ 88  # (ctx, name, args) -> ToolResult*；非 0 时优先
+    bind:         Ptr  @ 96                   # 调用方绑定的上下文（MCP server/tool 等）；借用，不在此释放
+    next:         Ptr  @ 104                  # 注册链下一个
 
-const AGENT_TOOL_SIZE = 80
+const AGENT_TOOL_SIZE = 112
 
-# 注册上限：工具族是有限集合，给硬界防失控模块无限灌表
-const AGENT_TOOL_MAX = 64
+# 来源：编排器/目录按来源分组，MCP 与内置工具不再混成一锅
+const TOOL_ORIGIN_BUILTIN: U8 = 1
+const TOOL_ORIGIN_MCP: U8 = 2
+const TOOL_ORIGIN_DELEGATE: U8 = 3
+const TOOL_ORIGIN_SKILL: U8 = 4
+
+# 副作用位图：编排器不再按名字猜“这个工具算读、写、执行还是出网”
+const TOOL_EFFECT_READ: U8 = 1
+const TOOL_EFFECT_WRITE: U8 = 2
+const TOOL_EFFECT_EXEC: U8 = 4
+const TOOL_EFFECT_NETWORK: U8 = 8
+const TOOL_EFFECT_DELEGATE: U8 = 16
+const TOOL_EFFECT_ARTIFACT: U8 = 32
+
+# 证据类型：树/收尾门按证据类型对撞，不再只认 write/edit/bash
+const TOOL_EVIDENCE_NONE: U8 = 0
+const TOOL_EVIDENCE_FILE: U8 = 1
+const TOOL_EVIDENCE_COMMAND: U8 = 2
+const TOOL_EVIDENCE_ARTIFACT: U8 = 3
+const TOOL_EVIDENCE_DELEGATE: U8 = 4
+
+# 进展类型：只读探索、写盘、验证、委派分别计
+const TOOL_PROGRESS_NONE: U8 = 0
+const TOOL_PROGRESS_READ: U8 = 1
+const TOOL_PROGRESS_WRITE: U8 = 2
+const TOOL_PROGRESS_VERIFY: U8 = 3
+const TOOL_PROGRESS_DELEGATE: U8 = 4
+const TOOL_PROGRESS_ACTION: U8 = 5
+const TOOL_PROGRESS_PLAN: U8 = 6
+const TOOL_PROGRESS_RUN: U8 = 7
+
+# 并行：只读可成批；独立写可并行；其它按序
+const TOOL_PARALLEL_NO: U8 = 0
+const TOOL_PARALLEL_READ_ONLY: U8 = 1
+const TOOL_PARALLEL_INDEPENDENT: U8 = 2
+
+# 注册上限：工具族是有限集合，给硬界防失控模块无限灌表。
+# P1-05 从 64 提到 256：MCP 逐工具注册后，一个服务器十几件、几个服务器就超 64。
+const AGENT_TOOL_MAX = 256
 
 # ----------------------------------------------------------------
 # 二、注册表状态
@@ -54,8 +102,14 @@ let G_TOOL_COUNT: I32 = 0
 # 二者都可能在下一轮失效，注册表不接受借用。
 # ----------------------------------------------------------------
 
-fn agent_tool_register(name: Ptr, description: Ptr, input_schema: Ptr, risk: U8, approval: U8, call_fn: fn(Ptr, Ptr) -> Ptr) -> I32:
-    when name == 0 || hub_strlen(name) == 0 || call_fn == 0:
+# 兼容入口：不带 invoke_fn/bind 的注册。内置工具走这里。
+fn agent_tool_register(name: Ptr, description: Ptr, input_schema: Ptr, risk: U8, approval: U8, origin: U8, effects: U8, evidence: U8, progress: U8, parallel: U8, idempotent: U8, call_fn: fn(Ptr, Ptr) -> Ptr) -> I32:
+    return agent_tool_register_ex(name, description, input_schema, risk, approval, origin, effects, evidence, progress, parallel, idempotent, call_fn, 0, 0 as Ptr)
+
+# 完整入口：invoke_fn 非 0 时按 (ctx, name, args) 调用，bind 是借用上下文。
+# MCP 的每个工具行走这里，才能拥有独立名字/schema/risk，而不是一个 mcp 网关。
+fn agent_tool_register_ex(name: Ptr, description: Ptr, input_schema: Ptr, risk: U8, approval: U8, origin: U8, effects: U8, evidence: U8, progress: U8, parallel: U8, idempotent: U8, call_fn: fn(Ptr, Ptr) -> Ptr, invoke_fn: fn(Ptr, Ptr, Ptr) -> Ptr, bind: Ptr) -> I32:
+    when name == 0 || hub_strlen(name) == 0 || (call_fn == 0 && invoke_fn == 0):
         return TOOL_ERR_ROW
     when agent_tool_find_ops(name) != 0:
         return TOOL_ERR_DUP
@@ -72,14 +126,25 @@ fn agent_tool_register(name: Ptr, description: Ptr, input_schema: Ptr, risk: U8,
         risk: risk,
         approval: approval,
         enabled: TOOL_ON,
-        reserved: 0,
+        origin: origin,
+        effects: effects,
+        evidence: evidence,
+        progress: progress,
+        parallel: parallel,
+        idempotent: idempotent,
+        reserved2: 0,
+        reserved3: 0,
+        reserved4: 0,
         call_fn: 0,
+        invoke_fn: 0,
+        bind: bind,
         next: G_TOOL_HEAD
     }
-    # call_fn 只能走「整体拷贝→改字段→写回」：编译器在 brace-init 里把 fn 形参
+    # call_fn/invoke_fn 只能走「整体拷贝→改字段→写回」：编译器在 brace-init 里把 fn 形参
     # 记为 unknown 类型（实测），故与 approve_fn 同法赋值。
     let v: AgentTool = *(row as *AgentTool)
     v.call_fn = call_fn
+    v.invoke_fn = invoke_fn
     *(row as *AgentTool) = v
     G_TOOL_HEAD = row
     G_TOOL_COUNT = G_TOOL_COUNT + 1
@@ -192,8 +257,85 @@ fn agent_tool_row_enabled(row: Ptr) -> U8:
     let v: AgentTool = *(row as *AgentTool)
     return v.enabled
 
+fn agent_tool_row_origin(row: Ptr) -> U8:
+    when row == 0:
+        return TOOL_ORIGIN_BUILTIN
+    let v: AgentTool = *(row as *AgentTool)
+    return v.origin
+
+fn agent_tool_row_effects(row: Ptr) -> U8:
+    when row == 0:
+        return 0 as U8
+    let v: AgentTool = *(row as *AgentTool)
+    return v.effects
+
+fn agent_tool_row_evidence(row: Ptr) -> U8:
+    when row == 0:
+        return TOOL_EVIDENCE_NONE
+    let v: AgentTool = *(row as *AgentTool)
+    return v.evidence
+
+fn agent_tool_row_progress(row: Ptr) -> U8:
+    when row == 0:
+        return TOOL_PROGRESS_NONE
+    let v: AgentTool = *(row as *AgentTool)
+    return v.progress
+
+fn agent_tool_row_parallel(row: Ptr) -> U8:
+    when row == 0:
+        return TOOL_PARALLEL_NO
+    let v: AgentTool = *(row as *AgentTool)
+    return v.parallel
+
+fn agent_tool_row_idempotent(row: Ptr) -> U8:
+    when row == 0:
+        return 0 as U8
+    let v: AgentTool = *(row as *AgentTool)
+    return v.idempotent
+
+fn agent_tool_row_bind(row: Ptr) -> Ptr:
+    when row == 0:
+        return 0 as Ptr
+    return (*(row as *AgentTool)).bind
+
 fn agent_tool_count() -> I32:
     return G_TOOL_COUNT
+
+# 按名字前缀找第一行（MCP 的 mcp.<server>.<tool> 命名空间用）。
+fn agent_tool_find_prefix(prefix: Ptr) -> Ptr:
+    when prefix == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(prefix)
+    let cur: Ptr = G_TOOL_HEAD
+    loop:
+        when cur == 0:
+            return 0 as Ptr
+        let v: AgentTool = *(cur as *AgentTool)
+        when hub_strlen(v.name) >= n:
+            let i: I32 = 0
+            let hit: I32 = 1
+            loop:
+                when i >= n:
+                    break
+                when ptr_read_u8(ptr_add(v.name, i)) != ptr_read_u8(ptr_add(prefix, i)):
+                    hit = 0
+                    break
+                i = i + 1
+            when hit == 1:
+                return cur
+        cur = v.next
+    return 0 as Ptr
+
+fn agent_tool_count_by_origin(origin: U8) -> I32:
+    let n: I32 = 0
+    let cur: Ptr = G_TOOL_HEAD
+    loop:
+        when cur == 0:
+            break
+        when agent_tool_row_origin(cur) == origin:
+            n = n + 1
+        cur = agent_tool_row_next(cur)
+    return n
 
 # 调整审批档位（策略是运行期事实，不是编译期常量）
 fn agent_tool_set_approval(name: Ptr, mode: U8) -> I32:
@@ -226,6 +368,12 @@ fn agent_tool_invoke_row(row: Ptr, ctx: Ptr, args: Ptr) -> Ptr:
     when row == 0:
         return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
     let v: AgentTool = *(row as *AgentTool)
+    # invoke_fn 优先：它自带 name，MCP 的每个工具行靠它认识自己。
+    when v.invoke_fn != 0:
+        let r0: Ptr = v.invoke_fn(ctx, v.name, args)
+        when r0 == 0:
+            return tool_result_fail(TOOL_ERR_CALL, 0 as Ptr)
+        return r0
     when v.call_fn == 0:
         return tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
     let r: Ptr = v.call_fn(ctx, args)

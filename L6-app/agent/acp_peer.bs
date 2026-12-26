@@ -1,0 +1,125 @@
+# ================================================================
+# @title: AcpPeer — 跨进程 ACP 对端（stdio/pipe 上的行通道）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 起一个子进程并用「一行一帧」的 ACP 线格式（acp_wire.bs）与它通信：send 写一行、recv 按截止取一行（半行缓冲走 hub_linebuf）。这是 agent↔agent 的投递介质，`acp.bs` 负责语义、本模块负责传输
+# @related: L6-app/agent/acp_wire.bs, L4-domain/system/hub_process.bs, L4-domain/system/hub_linebuf.bs
+# @ai_keywords: acp, peer, subproc, line, agent, 通讯协议
+# @usage: p = acp_peer_open("bin/bsagent" as Ptr, argv); acp_peer_send(p, line); line = acp_peer_recv(p, 5000); acp_peer_close(p)
+# @complexity: low
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/system/hub_process.bs"
+import "L4-domain/system/hub_linebuf.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+view AcpPeer:
+    sub: Ptr @ 0
+    lb:  Ptr @ 8
+    cap: I32 @ 16
+    reserved: I32 @ 20
+
+const ACP_PEER_SIZE = 24
+const ACP_PEER_BUF = 262144
+const ACP_PEER_TRIES = 60000      # × 20ms ≈ 20 分钟（单次 recv 的总等待）
+
+fn acp_peer_open(exe: Ptr, argv: Ptr) -> Ptr:
+    when exe == 0 as Ptr || argv == 0 as Ptr:
+        return 0 as Ptr
+    let sub0: Ptr = subproc_spawn(exe, argv)
+    when sub0 == 0 as Ptr:
+        return 0 as Ptr
+    let p: Ptr = tool_heap_zero(ACP_PEER_SIZE)
+    when p == 0 as Ptr:
+        subproc_free(sub0)
+        return 0 as Ptr
+    let sub: Ptr = tool_heap_zero(HUB_SUBPROC_SIZE)
+    when sub == 0 as Ptr:
+        subproc_free(sub0)
+        tool_heap_free(p)
+        return 0 as Ptr
+    *(sub as *HubSubproc) = *(sub0 as *HubSubproc)
+    ptr_free(sub0)
+    let lb: Ptr = linebuf_new(ACP_PEER_BUF)
+    when lb == 0 as Ptr:
+        subproc_free(sub)
+        tool_heap_free(sub)
+        tool_heap_free(p)
+        return 0 as Ptr
+    let v: AcpPeer
+    v.sub = sub
+    v.lb = lb
+    v.cap = ACP_PEER_BUF
+    v.reserved = 0
+    *(p as *AcpPeer) = v
+    return p
+
+fn acp_peer_close(p: Ptr):
+    when p == 0 as Ptr:
+        return
+    let v: AcpPeer = *(p as *AcpPeer)
+    when v.lb != 0 as Ptr:
+        linebuf_free(v.lb)
+    when v.sub != 0 as Ptr:
+        subproc_close(v.sub)
+        tool_heap_free(v.sub)
+    tool_heap_free(p)
+    return
+
+# 写一帧（不含换行的行）；返回写入字节数，失败 -1
+fn acp_peer_send(p: Ptr, line: Ptr) -> I32:
+    when p == 0 as Ptr || line == 0 as Ptr:
+        return -1
+    let v: AcpPeer = *(p as *AcpPeer)
+    when v.sub == 0 as Ptr:
+        return -1
+    let s: HubSlice = slice_create(1, 256)
+    let n: I32 = hub_strlen(line)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        slice_wbyte(s, hub_ptr_read_u8(hub_ptr_add(line, i)) as I32)
+        i = i + 1
+    slice_wbyte(s, 10)
+    slice_wbyte(s, 0)
+    let out: HubSlice = s
+    return subproc_send(v.sub, out.data)
+
+# 取一行（不含换行，Tier-2 堆，调用方 tool_heap_free）；超时/EOF 回 0
+fn acp_peer_recv(p: Ptr, timeout_ms: I32) -> Ptr:
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let v: AcpPeer = *(p as *AcpPeer)
+    when v.sub == 0 as Ptr:
+        return 0 as Ptr
+    let deadline: I64 = 0 as I64
+    when timeout_ms > 0:
+        deadline = hub_time_millis() + timeout_ms as I64
+    let tries: I32 = 0
+    loop:
+        let line: Ptr = linebuf_pop(v.lb)
+        when line != 0 as Ptr:
+            return line
+        when timeout_ms > 0 && hub_time_millis() > deadline:
+            return 0 as Ptr
+        when tries >= ACP_PEER_TRIES:
+            return 0 as Ptr
+        let n: I32 = subproc_read(v.sub, linebuf_write_ptr(v.lb), linebuf_room(v.lb))
+        when n > 0:
+            linebuf_commit(v.lb, n)
+        else:
+            hub_sleep_ms(20 as U32)
+        tries = tries + 1
+    return 0 as Ptr
+
+# 子进程是否还在（取消/关闭判据）
+fn acp_peer_alive(p: Ptr) -> I32:
+    when p == 0 as Ptr:
+        return 0
+    when (*(p as *AcpPeer)).sub == 0 as Ptr:
+        return 0
+    return 1

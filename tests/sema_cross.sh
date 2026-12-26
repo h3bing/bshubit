@@ -45,6 +45,7 @@ fi
 #   让两侧诊断不一致而假红（残壳是 AST dump 文本，根本不是 BS 源）。
 #   同一句 glob 在 codegen_cross / bshost_cross 也各有一份（§62 的债）。
 FILES=$(find . -name '*.bs' \
+    -not -path './attic/*' \
     -not -path './bootcompiler/*' \
     -not -path './tests/fixtures/*' \
     -not -path './.git/*' \

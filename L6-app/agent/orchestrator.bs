@@ -36,11 +36,14 @@ import "L2-structure/hub_ir.bs"
 import "L4-domain/codec/document/json.bs"
 import "L6-app/agent/tool_ctx.bs"
 import "L6-app/agent/tool_args.bs"
+import "L6-app/agent/agent_tool.bs"
 import "L6-app/agent/tool_guard.bs"
 import "L6-app/agent/tools/tool_common.bs"
 import "L6-app/agent/msg_log.bs"
 import "L6-app/agent/task_tree.bs"
+import "L6-app/agent/verifier.bs"
 import "L6-app/agent/llm/llm_provider.bs"
+import "L6-app/agent/llm/llm_wire.bs"
 import "L6-app/agent/session.bs"
 
 # 外循环专属码：-71 起。LLM_ERR_*（-51..-58）与 BUDGET_ERR_*（-21/-22）在
@@ -75,6 +78,7 @@ const ORCH_DONE  = 2
 # 目标类型：门控的开关，由宿主/会话按任务判定，不由模型自报
 const GOAL_EDIT: U8 = 1      # 改动类：要落盘、要编译
 const GOAL_READ: U8 = 2      # 只读类：分析、审查、答疑
+const GOAL_GENERATE: U8 = 3  # 生成类：要产出工件（图片/视频/文档/音频/3D），按工件验证，不要求 compile/run
 
 const ORCH_GATE_RETRY = 2    # 收尾门最多提醒两次，第三次仍不改口即判失败
 const ORCH_PLAN_RETRY = 2    # 计划校验最多退回两次：第一次给 re-plan 的机会，第二次降级
@@ -167,11 +171,18 @@ view OrchCfg:
     # 为什么不塞进 fill：fill 是**请求前**的注入钩子（改链首 system 行），而进度是
     # **本轮跑完之后**的事实（turns/tool_calls/writes 已经是新值）。两件事的时机相反，
     # 共用一个槽就是把「改输入」与「报进展」混成一件事。
-    # 槽位与上一格 route_batches 尾部相接，不加 padding；大小 184→200 见 ORCH_CFG_SIZE。
+    # 槽位与上一格 route_batches 尾部相接，不加 padding；大小 184→208 见 ORCH_CFG_SIZE。
     progress_fn: fn(Ptr, Ptr, Ptr) -> I32 @ 184   # (uctx, cfg, out) -> 0 已推一帧
     progress_uctx: Ptr @ 192
+    artifacts: I32 @ 200         # 本轮工具产出的工件数（image/anim/doc/mcp 等）；与 writes 分开记
+    # P1-06 控制面：orch_run 期间每个工具调用前让宿主读一次取消/审批帧。
+    # 0 = 没开控制面（WS/测试/旧行为）；uctx 是宿主指针（借用）。
+    control_fn: fn(Ptr, Ptr) -> I32 @ 208
+    control_uctx: Ptr @ 216
+    plan_auto: U8 @ 224          # 1 = 每轮开头自动执行 delegate/wait/approve 节点
+    artifacts_txt: Ptr @ 232     # 本轮产物绝对路径，换行分隔（Tier-2；给 session/prompt 的 artifacts）
 
-const ORCH_CFG_SIZE = 200
+const ORCH_CFG_SIZE = 240
 
 # ----------------------------------------------------------------
 # 一、配置载体
@@ -182,7 +193,7 @@ const ORCH_CFG_SIZE = 200
 fn orch_cfg_new(ctx: Ptr, log: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr, goal: U8) -> Ptr:
     when ctx == 0 || log == 0 || model == 0 || transport == 0 || endpoint == 0:
         return 0 as Ptr
-    when goal != GOAL_EDIT && goal != GOAL_READ:
+    when goal != GOAL_EDIT && goal != GOAL_READ && goal != GOAL_GENERATE:
         return 0 as Ptr
     let p: Ptr = tool_heap_zero(ORCH_CFG_SIZE)
     when p == 0:
@@ -196,7 +207,8 @@ fn orch_cfg_new(ctx: Ptr, log: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr, g
         turns_no_progress: 0, np_warned: 0, turn_progress: 0,
         fail_kinds: tool_heap_zero(ORCH_FAIL_KINDS * 4), fail_hinted: 0,
         route_reads: 0, route_writes: 0, route_batches: 0,
-        progress_fn: 0, progress_uctx: 0 as Ptr
+        progress_fn: 0, progress_uctx: 0 as Ptr, artifacts: 0,
+        control_fn: 0, control_uctx: 0 as Ptr, plan_auto: 0 as U8, artifacts_txt: 0 as Ptr
     }
     return p
 
@@ -219,9 +231,76 @@ fn orch_cfg_free(cfg: Ptr):
     tool_heap_free(v.err_msg)
     tool_heap_free(v.last_name)
     tool_heap_free(v.last_key)
+    tool_heap_free(v.artifacts_txt)
     when v.fail_kinds != 0:
         tool_heap_free(v.fail_kinds)
     tool_heap_free(cfg)
+
+# 换行分隔的产物表里是否已有这条路径（整段比较，不做子串匹配）
+fn orch_artifacts_has(list: Ptr, path: Ptr) -> I32:
+    when list == 0 as Ptr || path == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(list)
+    let m: I32 = hub_strlen(path)
+    let i: I32 = 0
+    let start: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let c: I32 = ptr_read_u8(ptr_add(list, i)) as I32
+        when c == 10:
+            # ★逐段比：旧版拿 list[0..i] 比，于是只有第一段真的被比过，
+            #   第二段之后每一段都在跟「整段前缀」比 —— 永远不等，等于没有去重。
+            let len: I32 = i - start
+            when len == m:
+                let same: I32 = 1
+                let j: I32 = 0
+                loop:
+                    when j >= m:
+                        break
+                    when ptr_read_u8(ptr_add(list, start + j)) != ptr_read_u8(ptr_add(path, j)):
+                        same = 0
+                        break
+                    j = j + 1
+                when same == 1:
+                    return 1
+            start = i + 1
+        i = i + 1
+    # 最后一段没有尾随换行，也要比
+    let tail_len: I32 = n - start
+    when tail_len == m:
+        let same2: I32 = 1
+        let k: I32 = 0
+        loop:
+            when k >= m:
+                break
+            when ptr_read_u8(ptr_add(list, start + k)) != ptr_read_u8(ptr_add(path, k)):
+                same2 = 0
+                break
+            k = k + 1
+        when same2 == 1:
+            return 1
+    return 0
+
+fn orch_artifacts_count(list: Ptr) -> I32:
+    when list == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(list)
+    let i: I32 = 0
+    let cnt: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(list, i)) as I32 == 10:
+            cnt = cnt + 1
+        i = i + 1
+    return cnt + 1
+
+# 读口：轮末把产物路径交给宿主（借用，cfg 释放即失效）
+fn orch_cfg_artifacts(cfg: Ptr) -> Ptr:
+    when cfg == 0:
+        return 0 as Ptr
+    return (*(cfg as *OrchCfg)).artifacts_txt
 
 # ----------------------------------------------------------------
 # T14：结构化失败归因 —— 累计失败点与跨批次换词换目录提示
@@ -314,6 +393,39 @@ fn orch_cfg_set_fill(cfg: Ptr, cb: fn(Ptr, Ptr, Ptr) -> Void, uctx: Ptr):
     *(cfg as *OrchCfg) = v
     return
 
+# 控制面钩子：orch_run 期间每个工具调用前调一次，让宿主读取消/审批帧。
+# uctx 是宿主指针（借用）；0 = 不挂。
+fn orch_cfg_set_control(cfg: Ptr, cb: fn(Ptr, Ptr) -> I32, uctx: Ptr):
+    when cfg == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    v.control_fn = cb
+    v.control_uctx = uctx
+    *(cfg as *OrchCfg) = v
+    return
+
+# 本轮的流式开关（D-51）。与 ORCH_REQUIRE_RUN 同形：进程内一格，宿主在 orch_run 前设、
+# 轮末清。为什么不进 OrchCfg：它不改变编排语义（收尾门/预算/证据都不看它），只决定
+# 「请求发 stream:true，增量经钩子推出去」；进 cfg 会让所有 cfg 字面量再动一次。
+let ORCH_STREAM: I32 = 0
+
+fn orch_set_stream(on: I32):
+    ORCH_STREAM = on
+    return
+
+fn orch_cfg_plan_auto(cfg: Ptr) -> I32:
+    when cfg == 0:
+        return 0
+    return (*(cfg as *OrchCfg)).plan_auto as I32
+
+fn orch_cfg_set_plan_auto(cfg: Ptr, on: U8):
+    when cfg == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    v.plan_auto = on
+    *(cfg as *OrchCfg) = v
+    return
+
 # 遥测读数
 fn orch_turns(cfg: Ptr) -> I32:
     when cfg == 0:
@@ -357,6 +469,8 @@ fn orch_plan_degraded(cfg: Ptr) -> I32:
 fn orch_goal_to_tree(goal: U8) -> U8:
     when goal == GOAL_READ:
         return TREE_GOAL_READ
+    when goal == GOAL_GENERATE:
+        return TREE_GOAL_GENERATE
     return TREE_GOAL_CHANGE
 
 # ----------------------------------------------------------------
@@ -371,6 +485,18 @@ fn orch_goal_to_tree(goal: U8) -> U8:
 fn orch_cancelled(cfg: Ptr) -> I32:
     let v: OrchCfg = *(cfg as *OrchCfg)
     return session_cancelled(tool_ctx_session(v.ctx))
+
+# 流式读环的取消钩子（D-51 收口）：每收一帧由报文层问一次。
+# 为什么要在帧边界上问：`llm_chat` 是阻塞的，控制面帧（cancel/审批）只能躺在队列里；
+# 不在读环里问，取消就只能等整段响应回来（WS 下实测「cancel 等到 5 秒后」）。
+# 判据仍是同一条：先派发控制面，再问会话取消位 —— 与轮末那两行同一个顺序。
+fn orch_stream_abort(uctx: Ptr) -> I32:
+    when uctx == 0 as Ptr:
+        return 0
+    let v: OrchCfg = *(uctx as *OrchCfg)
+    when v.control_fn != 0:
+        v.control_fn(v.control_uctx, uctx)
+    return orch_cancelled(uctx)
 
 fn orch_run(cfg: Ptr) -> I32:
     when cfg == 0:
@@ -521,6 +647,11 @@ fn orch_loop(cfg: Ptr) -> I32:
     let chk: OrchCfg = *(cfg as *OrchCfg)
     let cx: ToolCtx = *(chk.ctx as *ToolCtx)
     loop:
+        # 控制面：先读取消/审批帧，再判取消位。否则客户端发来的 cancel
+        # 要等到这一轮结束才读得到，取消就成了「下一轮的事」。
+        let vc: OrchCfg = *(cfg as *OrchCfg)
+        when vc.control_fn != 0:
+            vc.control_fn(vc.control_uctx, cfg)
         # 取消排在额度前面：作废的一轮不该再花一次 turn 记账，否则预算读数会把
         # 「被人掐了」和「自己跑光」混成同一本账
         when orch_cancelled(cfg) != 0:
@@ -563,6 +694,8 @@ fn orch_loop(cfg: Ptr) -> I32:
             # 不经过进程级状态的来路（P7-5c 拆掉的就是那一份）
             v.fill(v.log, v.fill_uctx, v.ctx)
         *(cfg as *OrchCfg) = v
+        when v.plan_auto != 0:
+            orch_plan_dispatch(cfg)
         let rc: I32 = orch_ask(cfg, cx)
         # 被取消的一轮是作废的：既不记「无进展」也不推收敛提醒。
         # 给作废的轮次推提醒，就是让下一轮开头多读一句没人说的话（同收尾门的口径）。
@@ -623,13 +756,31 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
     when mt <= 0:
         mt = ORCH_DEF_MAX_TOKENS
     llm_request_set_limits(req, mt, v.temperature_centi, CHOICE_AUTO)
+    when ORCH_STREAM != 0:
+        llm_request_set_stream(req, true)
+    # 流式读环的取消钩子：每收一帧问一次控制面（`orch_stream_abort`）。
+    # 非流式请求不装帧钩子，这个取消钩子也就没人问 —— 装了无害。
+    llm_set_stream_abort(orch_stream_abort, cfg)
     let resp: Ptr = llm_chat(req)
+    llm_clear_stream_abort()
     llm_request_free(req)
+    # 读完响应后先让控制面跑一次：LLM 调用是阻塞的，期间到达的 cancel/审批帧只能
+    # 躺在 ctrl 队列里；若不在下一次判取消之前派发，`cancelled` 会永远是 false
+    # （实测：WS 下 0.5 秒发 cancel、5 秒后仍回 cancelled:false）。
+    when v.control_fn != 0:
+        v.control_fn(v.control_uctx, cfg)
     when resp == 0:
         orch_fail_add(cfg, ORCH_FAIL_LLM)
         return LLM_ERR_PARSE
     let err: I32 = llm_response_err(resp)
     when err != 0:
+        # 取消先于「LLM 报错」判：流式读环被取消时上游会回一个交换失败，
+        # 那不是上游的错，不该记进 LLM 失败档，也不该把 -51..-58 透给客户端。
+        # 其余取消（响应正常、只是轮末被叫停）仍走原路：先把 tool_call 回执写完，
+        # 再在收口处回 -76 —— 回执是「这一轮做过什么」的证据，不能因为取消就丢。
+        when orch_cancelled(cfg) != 0:
+            llm_response_free(resp)
+            return ORCH_ERR_CANCEL
         # 失败点累计（T14）：LLM_ERR_*（-51..-58）共用 ORCH_FAIL_LLM 档，连正常码也都算
         orch_fail_add(cfg, ORCH_FAIL_LLM)
         # 诊断必须在 free 之前抄走：resp 一没，那句"上游返回 HTTP 503"就再没人能读到。
@@ -700,6 +851,21 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
 # 给审查类任务加落盘门会把需求 12 堵死（判断 2）。
 fn orch_closing_gate(cfg: Ptr, fin: U8) -> I32:
     let v: OrchCfg = *(cfg as *OrchCfg)
+    # 生成类目标：硬证据是“至少一个工具产出了工件”，不是 write/edit 文本。
+    # 代码任务仍走下面的 compile/run 门；两者不能共用一套判据。
+    when v.goal == GOAL_GENERATE:
+        let gleft: I32 = tree_plan_left(tool_ctx_plan(v.ctx))
+        when v.artifacts > 0 && gleft == 0:
+            return TOOL_ERR_OK
+        when v.gate_used >= ORCH_GATE_RETRY:
+            orch_fail_add(cfg, ORCH_FAIL_GATE)
+            return ORCH_ERR_GATE
+        v.gate_used = v.gate_used + 1
+        *(cfg as *OrchCfg) = v
+        msg_log_push(v.log, MSG_ROLE_USER,
+                     hub_format("收尾被拒：本轮目标要求产出工件，但还没有可用的工件（当前工件 %d 个，计划剩余 %d 项）。请用 image/anim/doc/mcp 等生成工具落一个工件，或按 plan 完成剩余节点后再结束。" as Ptr, v.artifacts, gleft) as Ptr,
+                     0 as Ptr)
+        return ORCH_AGAIN
     when v.goal != GOAL_EDIT:
         return TOOL_ERR_OK
     # §331（T-TOOL-AGENT-GOAL，want 出路①）：**纯文本交付**不再被 edit 的
@@ -740,7 +906,9 @@ fn orch_closing_gate(cfg: Ptr, fin: U8) -> I32:
                      hub_format("收尾被拒：申报的任务树还有 %d 项没落地。写文件要用 write/edit 落在声明的那个 path 上，校验要用 bash 跑与声明一字不差的命令；做不完就用 plan 重报一份再收。" as Ptr,
                                 left) as Ptr, 0 as Ptr)
         return ORCH_AGAIN
-    # D-30 的可选收尾（默认关）：编译过了但没成功 run 过，不许收口。
+    # D-30 的可选收尾（**默认开**，`BS_ORCH_REQUIRE_RUN=0` 才关）：编译过了但没成功 run 过，
+    # 不许收口。注释里曾写「默认关」，与 `orch_require_run_of(0)=1` 相反 —— 门禁
+    # `agent_compact` 的 `ac.runreq.default` 钉的就是 1，这里以代码为准改注释。
     # 没有 main 的库文件由 run 回的「缺少入口 fn main」算确认（ORCH_RAN_AFTER_WRITE=2）。
     when orch_require_run() == 1 && ORCH_RAN_AFTER_WRITE == 0:
         v.gate_used = v.gate_used + 1
@@ -793,49 +961,52 @@ fn orch_substr_contains(haystack: Ptr, needle: Ptr) -> I32:
 fn orch_repeat_key(name: Ptr, args: Ptr) -> Ptr:
     when name == 0 || args == 0:
         return 0 as Ptr
-    when hub_str_eq(name, "read" as Ptr) == true || hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true:
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0:
+        return 0 as Ptr
+    let ev: U8 = agent_tool_row_evidence(row)
+    let ef: U8 = agent_tool_row_effects(row)
+    # 证据类型决定“同一操作”的键：文件看 path，命令看 command。
+    when ev == TOOL_EVIDENCE_FILE:
         return tool_args_get(args, TOOL_KEY_PATH as Ptr)
-    when hub_str_eq(name, "bash" as Ptr) == true:
+    when ev == TOOL_EVIDENCE_COMMAND:
         return tool_args_get(args, TOOL_KEY_COMMAND as Ptr)
-    when hub_str_eq(name, "api_lookup" as Ptr) == true:
-        return tool_args_get(args, "query" as Ptr)
-    when hub_str_eq(name, "api_detail" as Ptr) == true:
-        return tool_args_get(args, "name" as Ptr)
-    when hub_str_eq(name, "mail_send" as Ptr) == true:
-        let host: Ptr = tool_args_get(args, "host" as Ptr)
-        let to: Ptr = tool_args_get(args, "to" as Ptr)
-        let subject: Ptr = tool_args_get(args, "subject" as Ptr)
-        when host == 0 || to == 0:
-            return 0 as Ptr
-        when subject == 0:
-            subject = "" as Ptr
-        return hub_format("%s|%s|%s" as Ptr, host, to, subject) as Ptr
-    when hub_str_eq(name, "mail_read" as Ptr) == true:
-        let server: Ptr = tool_args_get(args, "server" as Ptr)
-        let user: Ptr = tool_args_get(args, "user" as Ptr)
-        let folder: Ptr = tool_args_get(args, "folder" as Ptr)
-        when server == 0 || user == 0:
-            return 0 as Ptr
-        when folder == 0 || hub_strlen(folder) == 0:
-            folder = "INBOX" as Ptr
-        return hub_format("%s|%s|%s" as Ptr, server, user, folder) as Ptr
-    when hub_str_eq(name, "notify" as Ptr) == true:
-        let url: Ptr = tool_args_get(args, "url" as Ptr)
-        let text: Ptr = tool_args_get(args, "text" as Ptr)
-        when url == 0 || text == 0:
-            return 0 as Ptr
-        return hub_format("%s|%s" as Ptr, url, text) as Ptr
+    # 只读检索：query/name/path 依次取；网络动作：url/host/server 依次取。
+    when (ef & TOOL_EFFECT_READ) != 0:
+        let q: Ptr = tool_args_get(args, "query" as Ptr)
+        when q != 0 as Ptr:
+            return q
+        let n: Ptr = tool_args_get(args, "name" as Ptr)
+        when n != 0 as Ptr:
+            return n
+        return tool_args_get(args, TOOL_KEY_PATH as Ptr)
+    when (ef & TOOL_EFFECT_NETWORK) != 0:
+        let u: Ptr = tool_args_get(args, "url" as Ptr)
+        when u != 0 as Ptr:
+            return u
+        let h: Ptr = tool_args_get(args, "host" as Ptr)
+        when h != 0 as Ptr:
+            return h
+        return tool_args_get(args, "server" as Ptr)
     return 0 as Ptr
 
 fn orch_repeat_watch(name: Ptr) -> I32:
     when name == 0:
         return 0
-    # compile/write/edit/plan 往往是必要重复或状态推进，不在此做同批次告警
-    when hub_str_eq(name, "compile" as Ptr) == true || hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true || hub_str_eq(name, "plan" as Ptr) == true:
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0:
+        return 1
+    # 写盘/验证/委派/计划往往是必要重复或状态推进，不在此做同批次告警；
+    # 只读检索、网络动作、上下文/记忆这类才看重复。
+    let p: U8 = agent_tool_row_progress(row)
+    when p == TOOL_PROGRESS_WRITE:
         return 0
-    # bash 的重复跟踪是全局的（不分 goal）：同一条命令连发三次在只读还是改动目标下
-    # 都是空转信号。而「成功的一次 bash 算不算进展」才按 goal 分流 —— 那一格在 orch_note
-    # （读目标下成功即推进；改动目标下要兑现验证模式），两处别混。
+    when p == TOOL_PROGRESS_VERIFY:
+        return 0
+    when p == TOOL_PROGRESS_DELEGATE:
+        return 0
+    when p == TOOL_PROGRESS_PLAN:
+        return 0
     return 1
 
 fn orch_result_append_hint(r: Ptr, hint: Ptr) -> Void:
@@ -879,13 +1050,10 @@ fn orch_track_reset(v: Ptr):
 fn orch_route_readonly(name: Ptr) -> I32:
     when name == 0:
         return 0
-    when hub_str_eq(name, "read" as Ptr) == true:
-        return 1
-    when hub_str_eq(name, "grep" as Ptr) == true:
-        return 1
-    when hub_str_eq(name, "api_lookup" as Ptr) == true:
-        return 1
-    when hub_str_eq(name, "api_detail" as Ptr) == true:
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0:
+        return 0
+    when agent_tool_row_parallel(row) == TOOL_PARALLEL_READ_ONLY:
         return 1
     return 0
 
@@ -944,6 +1112,11 @@ fn orch_do_calls(cfg: Ptr, calls: Ptr) -> I32:
     loop:
         when cur == 0:
             break
+        # 控制面：每个工具调用前读一次取消/审批帧；一轮里常有几个并行调用，
+        # 取消多半落在第一个调用跑完的间隙里。
+        let vcc: OrchCfg = *(cfg as *OrchCfg)
+        when vcc.control_fn != 0:
+            vcc.control_fn(vcc.control_uctx, cfg)
         # 每个调用前都看一眼，不是只在开头看一次：一轮里常有几个并行调用，而取消恰恰
         # 多半是在第一个调用跑完的间隙里到的
         when orch_cancelled(cfg) != 0:
@@ -1012,7 +1185,11 @@ fn orch_do_calls(cfg: Ptr, calls: Ptr) -> I32:
                     hub_format("计划节点强制：当前可做节点是 %s（produce %s）。先用 write/edit 落盘，或 plan 重报。" as Ptr,
                                (*(nx as *TaskNode)).id, (*(nx as *TaskNode)).produced) as Ptr)
             else:
+                # 原始 JSON 交给工具层：MCP 逐工具行要保留嵌套参数，
+                # ToolArgs 只保标量，不能拿它重建 MCP 的 arguments。
+                tool_ctx_set_raw_args(v.ctx, rawargs)
                 r = tool_guard_invoke(v.ctx, name, args)
+                tool_ctx_set_raw_args(v.ctx, 0 as Ptr)
             # guard 判非 OK = 工具调用没有执行，计入 T14 TOOL 档
             when r != 0 && ((*(r as *ToolResult)).ok == 0):
                 orch_fail_add(cfg, ORCH_FAIL_TOOL)
@@ -1103,6 +1280,14 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
     let v: OrchCfg = *(cfg as *OrchCfg)
     v.tool_calls = v.tool_calls + 1
     let res: ToolResult = *(r as *ToolResult)
+    let row: Ptr = agent_tool_find_ops(name)
+    let pg: U8 = TOOL_PROGRESS_NONE
+    let ef: U8 = 0 as U8
+    let ev: U8 = TOOL_EVIDENCE_NONE
+    when row != 0:
+        pg = agent_tool_row_progress(row)
+        ef = agent_tool_row_effects(row)
+        ev = agent_tool_row_evidence(row)
     let body: Ptr = res.data
     when body == 0:
         body = "" as Ptr
@@ -1119,7 +1304,7 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
         msg_log_push(v.log, MSG_ROLE_TOOL, body_use, id)
     when compacted != 0:
         tool_heap_free(compacted)
-    when hub_str_eq(name, "run" as Ptr) == true:
+    when pg == TOOL_PROGRESS_RUN:
         when res.ok == 1:
             ORCH_RAN_AFTER_WRITE = 1
         else:
@@ -1128,13 +1313,33 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
             when orch_substr_contains(body, "缺少入口 fn main" as Ptr) == 1 || orch_substr_contains(body, "undefined symbol 'main'" as Ptr) == 1:
                 ORCH_RAN_AFTER_WRITE = 2
     when res.ok == 1:
-        when hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true:
+        # 工件是“生成类”任务的硬证据：image/anim/doc/mcp 写的文件都算，
+        # 不再要求模型额外 write/edit 一个文本文件来满足收尾门。
+        when res.artifact != 0 as Ptr:
+            v.artifacts = v.artifacts + 1
+            v.turn_progress = 1
+            # 路径也留下（D-39）：父代理要的是「产物在哪」，不是一个计数。
+            # 去重 + 上限 64 条：同一路径被重复产出不该把数组撑爆。
+            when v.artifacts_txt == 0 as Ptr:
+                v.artifacts_txt = tool_heap_dup_text(res.artifact)
+            else:
+                let dup: I32 = orch_artifacts_has(v.artifacts_txt, res.artifact)
+                # 上限 64 条：产物表是要进 JSON 回执的，不设顶就等于让一轮工具调用
+                # 决定回执大小（预算只记次数，不记这条串的长度）
+                when dup == 0 && orch_artifacts_count(v.artifacts_txt) < 64:
+                    let joined: Ptr = hub_format("%s\n%s" as Ptr, v.artifacts_txt, res.artifact)
+                    tool_heap_free(v.artifacts_txt)
+                    v.artifacts_txt = tool_heap_dup_text(joined)
+        # 文本写盘：write/edit 这类 FILE 证据 + WRITE 副作用。
+        # doc/anim/image 的 artifact 不记 writes，否则 edit 档的“必须写文本”会被绕过。
+        when ev == TOOL_EVIDENCE_FILE && (ef & TOOL_EFFECT_WRITE) != 0:
             v.writes = v.writes + 1
             v.open_writes = v.open_writes + 1
             v.turn_progress = 1
             ORCH_RAN_AFTER_WRITE = 0
         else:
-            when hub_str_eq(name, "compile" as Ptr) == true:
+            # 编译器：READ 副作用 + VERIFY 进展；bash/run 不算编译。
+            when pg == TOOL_PROGRESS_VERIFY && (ef & TOOL_EFFECT_READ) != 0:
                 v.compiles_ok = v.compiles_ok + 1
                 v.open_writes = 0
                 v.turn_progress = 1
@@ -1143,18 +1348,13 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
                 when v.goal == GOAL_READ:
                     v.turn_progress = 1
                 else:
-                    # 改动目标下，成功的定位与检索（read/api_lookup/api_detail/grep）
-                    # 同样是实质推进：合法探索不应被误判为停滞而被过早催收敛；
-                    # mail_send/mail_read/notify 为远端合并引入的审批型网络动作，成功执行也应计为进展。
-                    when orch_read_tool(name) == 1 || hub_str_eq(name, "grep" as Ptr) == true || hub_str_eq(name, "run" as Ptr) == true || hub_str_eq(name, "mail_send" as Ptr) == true || hub_str_eq(name, "mail_read" as Ptr) == true || hub_str_eq(name, "notify" as Ptr) == true:
+                    # 改动目标下，成功的定位/检索/运行/网络动作/委派都算实质推进；
+                    # 成功退出的 bash（rc==0）通常是验证/检查/构建探查，也计为进展。
+                    when pg == TOOL_PROGRESS_READ || pg == TOOL_PROGRESS_RUN || pg == TOOL_PROGRESS_ACTION || pg == TOOL_PROGRESS_DELEGATE:
                         v.turn_progress = 1
                     else:
-                        # 成功退出的 bash（rc==0）通常是验证/检查/构建探查，计为进展
-                        let cmd: Ptr = orch_repeat_key(name, args)
-                        when hub_str_eq(name, "bash" as Ptr) == true && cmd != 0 && res.code == 0:
+                        when ev == TOOL_EVIDENCE_COMMAND && res.code == 0:
                             v.turn_progress = 1
-                # 只读目标下成功工具执行计为进展；改动目标下成功的 read/api_lookup/api_detail/grep
-                # 与成功退出的 bash 计为进展，降低合法定位/验证阶段的停滞误报
     *(cfg as *OrchCfg) = v
     # 顺序有讲究：证据要读 ToolResult 的 ok 与正文，`tool_result_free` 之后两者都没了；
     # 而 `orch_plan_note` 可能因降级把整棵树清掉，所以它必须排在证据之后 ——
@@ -1177,13 +1377,14 @@ fn orch_note(cfg: Ptr, name: Ptr, id: Ptr, args: Ptr, r: Ptr) -> Void:
 # 只读类：读文件与两件知识库检索。compile 不在其中 —— 它是裁判，不是「查一下」；
 # 它的功劳记在 open_writes/compiles_ok 那本账上，别在树里重复记一次。
 fn orch_read_tool(name: Ptr) -> I32:
-    when hub_str_eq(name, "read" as Ptr) == true:
-        return 1
-    when hub_str_eq(name, "api_lookup" as Ptr) == true:
-        return 1
-    when hub_str_eq(name, "api_detail" as Ptr) == true:
-        return 1
-    return 0
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0:
+        return 0
+    when agent_tool_row_progress(row) != TOOL_PROGRESS_READ:
+        return 0
+    when (agent_tool_row_effects(row) & TOOL_EFFECT_READ) == 0:
+        return 0
+    return 1
 
 const ORCH_FORCE_WRITE_PCT = 50   # 预算用掉超过这个百分比且零写入 ⇒ 强制先落盘
 
@@ -1234,15 +1435,20 @@ fn orch_force_write(cfg: Ptr) -> I32:
 # open = 有没有「写了还没编译」的改动。零写入阶段只放行落盘/编译/计划；
 # 已有待编译改动时额外放行 read（定点修复要看代码），但检索类与 bash 仍不放行。
 fn orch_force_allowed(name: Ptr, open: I32) -> I32:
-    when hub_str_eq(name, "write" as Ptr) == true:
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0:
+        return 0
+    let p: U8 = agent_tool_row_progress(row)
+    let ef: U8 = agent_tool_row_effects(row)
+    # 生成/写盘类（write/edit/doc/anim/image）都算“落一个最小产物”
+    when p == TOOL_PROGRESS_WRITE:
         return 1
-    when hub_str_eq(name, "edit" as Ptr) == true:
+    # 编译器是内循环的裁判；bash/run 不是，不能拿执行命令代替落盘
+    when p == TOOL_PROGRESS_VERIFY && (ef & TOOL_EFFECT_READ) != 0:
         return 1
-    when hub_str_eq(name, "compile" as Ptr) == true:
+    when p == TOOL_PROGRESS_PLAN:
         return 1
-    when hub_str_eq(name, "plan" as Ptr) == true:
-        return 1
-    when open > 0 && hub_str_eq(name, "read" as Ptr) == true:
+    when open > 0 && p == TOOL_PROGRESS_READ && (ef & TOOL_EFFECT_READ) != 0:
         return 1
     return 0
 
@@ -1261,9 +1467,76 @@ fn orch_plan_blocks(cfg: Ptr, name: Ptr) -> I32:
         return 0
     when (*(nx as *TaskNode)).kind != TREE_KIND_PRODUCE:
         return 0
-    when hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true || hub_str_eq(name, "plan" as Ptr) == true:
-        return 0
+    let row: Ptr = agent_tool_find_ops(name)
+    when row != 0:
+        let p: U8 = agent_tool_row_progress(row)
+        when p == TOOL_PROGRESS_WRITE:
+            return 0
+        when p == TOOL_PROGRESS_PLAN:
+            return 0
+        when p == TOOL_PROGRESS_DELEGATE:
+            return 0
     return 1
+
+# 计划自动调度（P3-07）：只处理 delegate/wait/approve；action/produce/verify 留给模型。
+# 默认关闭（OrchCfg.plan_auto=0），避免改变现有“模型自己调工具”的行为。
+fn orch_plan_dispatch(cfg: Ptr) -> I32:
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    let p: Ptr = tool_ctx_plan(v.ctx)
+    when p == 0 as Ptr:
+        return 0
+    let guard: I32 = 0
+    loop:
+        when guard >= 16:
+            break
+        let n: Ptr = tree_next_ready(p)
+        when n == 0 as Ptr:
+            break
+        let nv: TaskNode = *(n as *TaskNode)
+        when nv.kind == TREE_KIND_DELEGATE:
+            let a: Ptr = tool_args_new()
+            when a == 0 as Ptr:
+                return ORCH_ERR_ROW
+            tool_args_add(a, "task" as Ptr, nv.title)
+            let prof: Ptr = nv.agent
+            when prof == 0 as Ptr:
+                prof = nv.produced
+            when prof != 0 as Ptr:
+                tool_args_add(a, "profile" as Ptr, prof)
+            let r: Ptr = tool_guard_invoke(v.ctx, "task" as Ptr, a)
+            tool_args_free(a)
+            let ok: U8 = 0 as U8
+            let why: Ptr = "task 失败" as Ptr
+            when r != 0 as Ptr:
+                let rv: ToolResult = *(r as *ToolResult)
+                ok = rv.ok
+                when rv.data != 0 as Ptr:
+                    why = rv.data
+            tree_node_begin(p, nv.id)
+            tree_node_finish(p, nv.id, ok, why)
+            when r != 0 as Ptr:
+                tool_result_free(r)
+        else:
+            when nv.kind == TREE_KIND_WAIT:
+                tree_node_begin(p, nv.id)
+                tree_node_finish(p, nv.id, 1 as U8, 0 as Ptr)
+            else:
+                when nv.kind == TREE_KIND_APPROVE:
+                    let cx: ToolCtx = *(v.ctx as *ToolCtx)
+                    let allow: I32 = -1
+                    when (*(v.ctx as *ToolCtx)).approve_fn != 0:
+                        let demand: Ptr = hub_format("plan approve: %s" as Ptr, nv.title)
+                        allow = (*(v.ctx as *ToolCtx)).approve_fn((*(v.ctx as *ToolCtx)).approve_uctx, v.ctx, demand)
+                        tool_heap_free(demand)
+                    tree_node_begin(p, nv.id)
+                    when allow == 0:
+                        tree_node_finish(p, nv.id, 1 as U8, 0 as Ptr)
+                    else:
+                        tree_node_finish(p, nv.id, 0 as U8, "审批被拒" as Ptr)
+                else:
+                    break
+        guard = guard + 1
+    return 0
 
 # 失败落证据时带的那句话：工具正文的前 120 字节（`orch_head` 截的）。
 # 上限 120 而不是 TREE_ERRTEXT_MAX=512 —— 这条 err 会被 `tree_render` 整条排进提示词，
@@ -1280,16 +1553,31 @@ fn orch_tree_evidence(cfg: Ptr, name: Ptr, args: Ptr, res: Ptr) -> I32:
         return 0
     let kind: U8 = 0 as U8
     let text: Ptr = 0 as Ptr
-    when hub_str_eq(name, "write" as Ptr) == true || hub_str_eq(name, "edit" as Ptr) == true:
-        kind = TREE_KIND_PRODUCE as U8
-        text = tool_args_get(args, TOOL_KEY_PATH as Ptr)
-    else:
-        when hub_str_eq(name, "bash" as Ptr) == true:
-            kind = TREE_KIND_VERIFY as U8
-            text = tool_args_get(args, TOOL_KEY_COMMAND as Ptr)
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0:
+        return 0
+    let ev: U8 = agent_tool_row_evidence(row)
+    let ef: U8 = agent_tool_row_effects(row)
+    when ev == TOOL_EVIDENCE_FILE:
+        when (ef & TOOL_EFFECT_WRITE) != 0:
+            kind = TREE_KIND_PRODUCE as U8
+            text = tool_args_get(args, TOOL_KEY_PATH as Ptr)
         else:
             when orch_read_tool(name) == 1:
                 kind = TREE_KIND_ACTION as U8
+    else:
+        when ev == TOOL_EVIDENCE_COMMAND:
+            kind = TREE_KIND_VERIFY as U8
+            text = tool_args_get(args, TOOL_KEY_COMMAND as Ptr)
+        else:
+            when ev == TOOL_EVIDENCE_ARTIFACT:
+                let ap: Ptr = tool_result_artifact(res)
+                when ap != 0 as Ptr:
+                    kind = TREE_KIND_PRODUCE as U8
+                    text = ap
+            else:
+                when orch_read_tool(name) == 1:
+                    kind = TREE_KIND_ACTION as U8
     when kind == 0:
         return 0
     let r: ToolResult = *(res as *ToolResult)

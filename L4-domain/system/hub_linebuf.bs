@@ -1,0 +1,118 @@
+# ================================================================
+# @title: HubLineBuf — 子进程「半行缓冲」的唯一实现
+# @layer: L4-domain/system
+# @category: system
+# @description: 把「从管道里攒半行、取走一整行（不含换行）、留下半行」这一件事收成一份：new/append/pop/free。子代理（subagent.bs）与 MCP 客户端（mcp/client.bs）此前各写一份，行缓冲的边界（满/空/半行/结尾无换行）各错各的
+# @related: L6-app/agent/subagent.bs, L6-app/agent/mcp/client.bs, L4-domain/system/hub_process.bs
+# @ai_keywords: hub, line, buffer, 半行, 行缓冲, 子进程, L4
+# @usage: lb = linebuf_new(1048576); n = subproc_read(sub, linebuf_write_ptr(lb), linebuf_room(lb)); linebuf_commit(lb, n); line = linebuf_pop(lb); linebuf_free(lb)
+# @complexity: low
+# ================================================================
+#
+# 只做**缓冲**，不做策略：等多久、什么时候算超时、读到行之后要不要按 id 匹配，
+# 都在调用方（两边策略不同：MCP 每次调用一个截止；子代理是 30 分钟总上限 + 反向审批）。
+# 把策略也塞进来会得到一个「一个函数干三件事」的接口，比两份各 35 行更难读。
+# 行按 Tier-2 真堆分配（`hub_heap_alloc`）：调用方可能跨帧持有（子代理的会话会跨轮）。
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+
+view LineBuf:
+    buf: Ptr @ 0
+    len: I32 @ 8
+    cap: I32 @ 12
+const LINEBUF_SIZE = 16
+
+fn linebuf_new(cap: I32) -> Ptr:
+    when cap <= 1:
+        return 0 as Ptr
+    let p: Ptr = hub_heap_alloc(LINEBUF_SIZE as U64)
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let b: Ptr = hub_heap_alloc(cap as U64)
+    when b == 0 as Ptr:
+        hub_heap_free(p)
+        return 0 as Ptr
+    ptr_memset(b, 0, cap as U64)
+    let v: LineBuf
+    v.buf = b
+    v.len = 0
+    v.cap = cap
+    *(p as *LineBuf) = v
+    return p
+
+fn linebuf_free(lb: Ptr):
+    when lb == 0 as Ptr:
+        return
+    let v: LineBuf = *(lb as *LineBuf)
+    when v.buf != 0 as Ptr:
+        hub_heap_free(v.buf)
+    hub_heap_free(lb)
+    return
+
+fn linebuf_len(lb: Ptr) -> I32:
+    when lb == 0 as Ptr:
+        return 0
+    return (*(lb as *LineBuf)).len
+
+# 还能写多少字节（留一格给结尾 NUL）
+fn linebuf_room(lb: Ptr) -> I32:
+    when lb == 0 as Ptr:
+        return 0
+    let v: LineBuf = *(lb as *LineBuf)
+    return v.cap - v.len - 1
+
+# 可写起点（调用方直接 subproc_read 到这里）
+fn linebuf_write_ptr(lb: Ptr) -> Ptr:
+    when lb == 0 as Ptr:
+        return 0 as Ptr
+    let v: LineBuf = *(lb as *LineBuf)
+    return ptr_add(v.buf, v.len)
+
+# 把读到 n 字节记进缓冲；n<=0 忽略；超过 room 的部分**丢弃**（如实报 -1，不静默截断）
+fn linebuf_commit(lb: Ptr, n: I32) -> I32:
+    when lb == 0 as Ptr || n <= 0:
+        return 0
+    let v: LineBuf = *(lb as *LineBuf)
+    let room: I32 = v.cap - v.len - 1
+    when n > room:
+        return -1
+    v.len = v.len + n
+    ptr_write_u8(ptr_add(v.buf, v.len), 0 as U8)
+    *(lb as *LineBuf) = v
+    return 0
+
+# 取走一整行（不含 '\n'，Tier-2 真堆，调用方 hub_heap_free）；没有整行回 0。
+# 行尾 '\r' 保留给调用方判断（JSON 帧层自己会处理 CRLF）。
+fn linebuf_pop(lb: Ptr) -> Ptr:
+    when lb == 0 as Ptr:
+        return 0 as Ptr
+    let v: LineBuf = *(lb as *LineBuf)
+    let nl: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= v.len:
+            break
+        when ptr_read_u8(ptr_add(v.buf, i)) as I32 == 10:
+            nl = i
+            break
+        i = i + 1
+    when nl < 0:
+        return 0 as Ptr
+    let line: Ptr = hub_heap_alloc((nl + 1) as U64)
+    when line == 0 as Ptr:
+        return 0 as Ptr
+    ptr_memset(line, 0, (nl + 1) as U64)
+    ptr_memcpy(line, v.buf, nl as U64)
+    let rest: I32 = v.len - nl - 1
+    let k: I32 = 0
+    loop:
+        when k >= rest:
+            break
+        ptr_write_u8(ptr_add(v.buf, k), ptr_read_u8(ptr_add(v.buf, nl + 1 + k)))
+        k = k + 1
+    v.len = rest
+    when v.len < v.cap:
+        ptr_write_u8(ptr_add(v.buf, v.len), 0 as U8)
+    *(lb as *LineBuf) = v
+    return line

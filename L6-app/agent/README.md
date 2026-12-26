@@ -1,13 +1,13 @@
 # L6-app/agent —— 编程智能体子系统
 
-> **状态**：P0～P7 已落地（§一～§十二），P8 界面投影 G1～G5 已落地（§十三，**G6 的像素腿未落地**）
+> **状态**：P0～P7 已落地（§一～§十二），P8 界面投影 G1～G5 已落地（§十三，**G6 的像素腿未落地**）；§十四 是 Agent/Subagent/MCP/Tool 边界与迁移规划（**规划，未落地**）
 > **上游**：`README.md` 总纲 §六风格规范 / §八扩展指引；`hub.md` §7.3；`AI编程范式.md` §七（agent 是核心）
 > **对偶**：[`../gui/README.md`](../gui/README.md)（客户端侧形状权威）—— 接缝只在 §十三 A2UI 一处
 > **约束来源**：`bootcompiler/lang_spec.clean.md`（语言规范）、`bug.md`（已知能力边界）
 
 本目录把「四动词空骨架」升级为可长期在线的**编程智能体**。本文是形状的唯一权威来源：
 视图布局、注册表行、错误码家族、磁盘 schema、内存纪律。P1～P7 的函数体已按本文落地
-（各节标 **已落地** 者为现状，标 **待落地** 者为契约）；§十三 的 G1～G5 已落地；G6 的端到端案 `agent_ui_page_roundtrip` 已在（解帧 → 事件回灌，不含像素），**「headless 客户端 → 像素」那一段未落地**。
+（各节标 **已落地** 者为现状，标 **待落地** 者为契约）；§十三 的 G1～G5 已落地；G6 的端到端案 `agent_ui_page_roundtrip` 已在（解帧 → 事件回灌，不含像素），**「headless 客户端 → 像素」那一段未落地**。§十四 是架构演进规划：现状缺口、目标边界、任务类型到编排调用的映射、P0～P4 迁移阶段；逐项施工单见 [`../../plans/agent_arch_todo.md`](../../plans/agent_arch_todo.md)。
 
 ---
 
@@ -388,6 +388,24 @@ view OrchCfg:                                    # 载体视图，SIZE 112
 `goal` 只有两值（`GOAL_EDIT` / `GOAL_READ`），且**由宿主注入、绝不由模型自报**：
 收尾门的整条判据挂在它上。`open_writes` 是「自上次成功编译以来又写了几处」，
 不是失败计数。
+
+**CLI 门面（2026-12-26 落地）**：`bin/bs`（`L6-app/agent/bs_cli.bs`，`make bs`）把「起服务端 + 开一轮会话 + 打印答案」收成一条命令：
+
+```
+bs ask "<正文>" [--session ID] [--json] [--stream] [--goal read|edit|generate]
+bs sessions [--json]        bs show <ID> [--json] [--raw]
+bs project init <名> | ls   bs config get|set model|temperature
+bs serve [--listen PORT] [--acp]
+```
+
+公共参数 `--account/--project/--user-root/--model/--transport/--host/--port/--path/--max-turns`；**与 `bsagent` 对齐**：`--ckb-scan/--ckb-index/--mcp(可重复)/--allow-tool/--allow-net/--profile/--max-{compiles,tools,tokens,wall}/--agent-profile/--worker/--cc/--config/--auth/--store/--ws`，`serve --acp`；`--print-agent-args` 逐行打印将交给 bsagent 的 argv（支持/门禁用）。退出码 `0 成功 / 2 用法 / 3 失败 / 4 取消 / 5 连不上 / 6 不存在`。目录约定 `user/<acct>/{profile.json,projects/<p>/,store/}`（与 GUI 的 `user/` 对齐）；`profile.json` 由 `bs config set` 写成 canonical 形状。复用 `subagent.bs` 的 ACP 客户端，不新写协议。门禁 `cli_gate.sh`（`--stream` / 错误帧 rc=3 / 逐项透传 / `--ckb-scan` 落索引 / `--raw` / `--acp`）。
+
+**流式（2026-12-26 已通）**：`llm_resp_parse_sse` 的每片 content → `llm_set_delta_hook` → 宿主 `host_stream_delta` 推 `ui/event{text.delta}`（`session/prompt` 带 `stream:1` 才挂）→ `subagent_set_delta` → `bs ask --stream` 打到 stdout。**真增量**在报文层：`llm_wire_stream_drain` 每收一段就把完整 `data:` 帧交给 provider（chunked 与结算共用 `llm_wire_chunk_walk`），`LLM_SSE_STREAM_FED` 防重放。门禁 `stream_delta` + `stream_incremental_gate.sh`（首片 301ms vs 收满 1553ms）+ `cli_gate`。
+
+**ACP 的两半（2026-12-25 接线）**：
+- 进程内总线：`hub_agent.bs`（注册表/生命周期）+ `acp.bs`（7 型消息分派 + 渲染回调），门禁 `acp_bus`。
+- 跨进程线格式：`acp_wire.bs`（一行一帧 `{"t","c","a","b"}`）+ `acp_peer.bs`（`subproc` + `hub_linebuf` 的行通道），门禁 `acp_peer`。
+- 宿主对客户端仍走 JSON-RPC（`rpc_frame.bs` + `agent_host.bs`）；agent 对 agent 用 ACP。`bsagent` 目前没有 `--acp` 模式（见 DEBT D-49），所以 `acp_peer` 的对端需要是说 ACP 线格式的进程（`tests/tools/mock_acp_peer.py` 即样例）。
 
 **尚未落地的目标形状**（P4/P5 再立，不提前占位）：带头部的 `HubOrchState`（1229）
 与 `HubTurnResult`（1230）——回合裁决要进会话与 ACP 通知时才需要它们。
@@ -1053,6 +1071,7 @@ L6-app/agent/
   tools/tool_common.bs   # take_path / take_reason / sh_quote / replace_all
   tools/{tool_read,tool_write,tool_edit,tool_bash}.bs
   tools/tool_compile.bs  # 子进程编译裁判：check / emit-c，content 走一次性副本（CMP_ERR_* -61..-65）
+  tools/tool_run.bs      # 执行模型写的代码（D-30）：exit 码 + stdout/stderr；2026-12-25 从 tool_compile 拆出
   tools/registry.bs      # 挂载点：十八件（read/write/edit/bash/compile/run/api_lookup/api_detail/plan/context/mcp/task/anim/mail_send/mail_read/notify/remember/doc）
   llm/llm_transport.bs   # 传输注册表 + LlmEndpoint（auth 永不入消息）
   llm/transport_http.bs  # http 行：自写读环（hub_http_send 的 8192 缓冲会截半条 JSON）
@@ -1564,3 +1583,244 @@ G2～G5 已全部落地。**G6 分两半**：`agent_ui_page_roundtrip`（服务�
 「headless 客户端 → 像素」那一段仍未接成一条端到端案，`gui_render_headless` 属客户端侧（见 [`../gui/README.md`](../gui/README.md)）。
 已落地的是 `agent_gui_roundtrip`——它只到「解回同一棵 Widget 树」那一跳，不含像素，
 且它和 `agent_ui_stream` 一样为了躲开 `agent_verbs.bs` 的装载开销走 `ui_page_show` 这一层。
+
+---
+
+## 十四、架构演进：Agent / Subagent / MCP / Tool 的边界（规划，2026-12-24）
+
+> **本节是规划，不是现状。** 现状仍是 §一～§十三；目标形状与逐项 TODO 见
+> [`../../plans/agent_arch_todo.md`](../../plans/agent_arch_todo.md)。
+> 写作背景：agent 目前是“大杂烩”——任务分解、能力执行、MCP 网关、子进程、收尾门
+> 都压在一条 `orchestrator.bs` 里；MCP 只作为单个 `mcp` 工具存在；子代理是父代理的 clone。
+> 本节把边界写成可执行的契约，后续按 TODO 分阶段落地。
+
+### 14.1 一句话边界
+
+| 层 | 负责 | 不负责 |
+|---|---|---|
+| **Agent** | 为什么做、做什么、做到什么算完、谁来批、记什么 | 直接写领域算法；硬编码工具名；替 MCP 管协议 |
+| **Subagent** | 在给定边界内把一件事做完；隔离上下文；产出工件与证据 | 全局策略；用户谈判；写全局记忆；无限递归 |
+| **MCP** | 提供一种外部能力；协议、生命周期、隔离由提供者负责 | 任务分解；对话；记忆；审批决策 |
+| **Tool** | 一条确定性原语；单步、可测、副作用可见 | 多步工作流；模型调用；外部生命周期 |
+| **Orchestrator** | 按任务合同调度；预算/取消/审计；把结果交回 Agent | 认识具体领域工具名；替 skill 选能力 |
+
+一句话记法：**Agent 管“为什么”，Subagent 管“做完”，MCP 管“能力”，Tool 管“原语”，
+Orchestrator 管“调度”。**
+
+### 14.2 现状缺口（按严重度）
+
+1. **`task` 拿不回子代理的答案。** `subagent.bs` 的 `subagent_prompt` 返回整条 ACP 响应行；
+   `tool_task.bs` 直接把它当文本回给父模型；`agent_host.bs` 的 `session/prompt` result
+   只有 `session_id/turns/calls/status/plan_*`，没有子代理的最终回答。
+2. **收尾门和计划是“代码中心”。** `orch_closing_gate` 只认 `write/edit` 的 `writes` 与
+   `compile/run`；`tree_validate_plan` 要求 verify 节点带 `--check`。文生图/视频/文档
+   即使产出了工件，也会被要求“去 write/edit 一个文件”。
+3. **工具语义长在编排器里。** `orchestrator.bs` 至少有 8 处按名字写的表
+   （`orch_repeat_key` / `orch_repeat_watch` / `orch_route_readonly` / `orch_read_tool` /
+   `orch_force_allowed` / `orch_plan_blocks` / `orch_tree_evidence` / `orch_note`）。
+   新增一个工具，`registry.bs` 加一行不够，`orchestrator` 还要改。
+4. **MCP 只是网关，不是能力层。** `AgentTool.call_fn` 是 `fn(ctx,args)`，没有 `name`；
+   所以只注册一个 `mcp` 工具，模型先 `list` 再 `call`。每个 MCP 工具没有自己的
+   schema/risk/approval/预算/证据；`--allow-tool mcp` 是一放全放；`mcp_line_text`
+   只取 `content[0].text`，`isError` 不读，image content 会丢；`mcp_call` 的 tool 名
+   直接 `%s` 插进 JSON，没有转义。
+5. **子代理是 clone，不是 worker。** `host_build_subcfg` 不传 `--mcp`/`--ckb-scan`/
+   `--allow-tool`/`--config`；子代理没有 MCP、没有 CKB、没有审批通道；`--ws` 与父相同，
+   `goal=read` 只影响收尾门、不限制工具；不能取消、不能并行、没有结果契约。
+6. **生产 stdio 上审批/取消不可用。** `bs_agent.bs` 只挂 `pump_fn`，`ask_fn=0`；
+   `host_approve` 在 `ask_fn==0` 时直接 `DENY`。`host_serve_stdio` 单线程，
+   `orch_run` 期间读不到 `session/cancel`。
+
+### 14.3 目标形状
+
+```text
+用户/客户端
+   │ ACP / JSON-RPC
+   ▼
+Agent Core
+  ├─ Session / MsgLog / Memory / Skills
+  ├─ Router（任务类型 → SkillProfile）
+  ├─ Orchestrator（plan → dispatch → verify → synthesize）
+  ├─ Budget / Approval / Audit
+  └─ PromptBuilder（skill + 动态能力目录）
+        │
+        ├── Capability Registry（统一的 AgentTool 行）
+        │     ├─ Builtin tools（read/write/edit/bash/compile/run/...）
+        │     ├─ MCP tools（mcp.<server>.<tool>，逐工具 schema/risk）
+        │     └─ Delegate tools（task.<profile>）
+        │
+        ├── MCP Broker（per host / per session）
+        │     ├─ sculta / sdfmcp
+        │     ├─ imagemcp / videomcp / audiomcp
+        │     └─ lifecycle / health / restart / audit
+        │
+        └─ Subagent Runner
+              ├─ inline worker（只读、可重入）
+              ├─ process worker（隔离工作区、profile、预算）
+              └─ async handle（run / wait / collect / cancel）
+```
+
+模块上建议把 `orchestrator.bs` 拆成：`orch_loop.bs`（通用循环）、`orch_dispatch.bs`
+（能力解析/守卫/结果归一化）、`orch_plan.bs`（计划调度/证据）、`orch_gate.bs`
+（验证器/任务合同）、`orch_compact.bs`（上下文压缩）、`router.bs`（任务分类/skill）、
+`delegate.bs`（子 agent 生命周期）、`catalog.bs`（动态工具目录）。
+
+### 14.4 任务类型 → 编排调用
+
+| 任务 | 计划节点 | 编排器调用（目标名 / 现状） | 验证 |
+|---|---|---|---|
+| 聊天/答疑 | `action` | `read`/`api_lookup`（可选） | 回答非空；无落盘门 |
+| 文生代码（单文件） | `produce` + `verify` | `read` → `api_lookup` → `write/edit` → `compile` → `run`/`bash` | compile ok + run exit 0 |
+| 文生代码（多文件） | `produce×N` + `verify` | `task.run(code-worker)` → `task.wait` → `write/edit` 集成 → `compile`/`run` | 每个模块 + 集成测试 |
+| 文生文档 | `produce(doc)` + `verify` | `write` 源文 → `doc`（或 `mcp.hub-mcp.doc_convert`）→ `verify.artifact` | `doc_pipe` 解析/渲染 |
+| 文生图片（矢量） | `produce(image)` + `verify` | `mcp.imagemcp.build` → `inspect` → `render` → `export` | PNG 解码/尺寸 |
+| 文生图片（扩散） | `produce(image)` + `verify` | `image`（prompt/out/size/model） | PNG 解码/尺寸 |
+| 文生视频（时间轴） | `produce(video)` + `verify` | `anim`（script/out/format） | 帧数/时长/格式 |
+| 文生视频（MCP） | `produce(video)` + `verify` | `mcp.videomcp.build` → `render` → `export` | ffprobe/帧检查 |
+| 音频 | `produce(audio)` + `verify` | `mcp.audiomcp.build` → `render`/`export` | WAV/AIFF 解析 |
+| 3D | `produce(mesh)` + `verify` | `mcp.sculta.eval`/`export` 或 `mcp.sdfmcp.build`/`export` | mesh 解码 |
+| 研究/审查 | `research` + `verify` | 并行 `task.run(research-worker)` / `read` / `api_lookup` / `mcp.search` | 引用/证据 |
+| 混合多模态 | `delegate` + `wait` + `produce` | `task.run(image/video/doc-worker)` 并行 → `task.wait` → 集成 → `verify` | 每个工件 + 最终交付 |
+
+编排器的最小工具集：`plan`、`task.run/wait/cancel`、`read`、`api_lookup`、`api_detail`、
+`write`、`edit`、`compile`、`run`、`bash`、`verify.artifact`、`verify.command`、
+`context`、`remember`、`notify`、`mail_send`、`ui.show`；领域能力由 `skill.*`/`mcp.*`
+按 router/skill 绑定，不再由编排器硬编码。
+
+### 14.5 迁移阶段
+
+| 阶段 | 目标 | 主要内容 |
+|---|---|---|
+| **P0** | 先修功能硬伤 | `task` 真实结果；MCP 结果归一化（`isError`/image/structured）；工件门禁；`task` 超时/组杀 |
+| **P1** | 统一能力注册表与控制面 | `AgentTool` 元数据；`invoke_fn`/`bind`；删 8 处名字表；动态 catalog；stdio 取消/审批事件循环 |
+| **P2** | MCP broker | per-host/per-session 注册表；多服务器；逐工具 schema/risk/approval；生命周期/健康/超时 |
+| **P3** | 子代理 + router/skill | `SubagentProfile`；worker 模式；异步 task；工作区隔离；router/skill 热加载；plan 的 delegate/wait 节点 |
+| **P4** | 评估与灰度 | 每类任务 benchmark；flat vs router+worker；MCP vs builtin provider；安全审查 |
+
+### 14.6 不变量与非目标
+
+- **唯一调用路径不变**：一切工具调用仍经 `tool_guard_invoke`；MCP 工具也是“工具行”，
+  不是旁路。
+- **flat mode 保留**：简单任务仍可直接 `read/write/edit/compile/run`，不强制起子代理。
+- **不把 MCP 当子代理**：MCP 是能力协议；多步工作包用 Subagent（ACP/进程内/进程外）。
+- **不把子代理当函数**：子代理有独立上下文/预算/结果契约，不是同步 RPC。
+- **不一次性重写**：先加元数据/结果契约，再逐步删名字表；每步都要有能红的门禁。
+- **不做插件树**：不引入 Cordis 式的完整插件生命周期；注册表 + broker 足够当前规模。
+- **MCP resources/prompts 暂不做**：P0～P2 只收 tools；resources 可作为只读上下文，
+  prompts 可作为 skill 模板，留到 P3 之后再评估。
+
+### 14.7 逐项 TODO
+
+见 [`../../plans/agent_arch_todo.md`](../../plans/agent_arch_todo.md)。该文件按
+P0～P4 列出每项的 ID、现状、改动、验收门禁、突变靶、依赖与状态；完成定义是
+“代码 + 门禁 + 金标 + 文档 + 回归”，不是“函数写完了”。
+
+### 14.8 P0 落地记录（2026-12-24）
+
+P0 的四项功能硬伤已落地，门禁与金标同步：
+
+| 项 | 落点 | 门禁 |
+|---|---|---|
+| P0-01 `task` 真实结果 | `subagent_result_status/text`；`agent_host` 的 `session/prompt` result 增加 `text`；`tool_task` 回 `status=ok; text=...` | `agent_task` 的 `at.has.text` / `at.no.jsonrpc` / `at.fail.*` |
+| P0-02 MCP 结果归一化 | `McpCallResult` / `mcp_call_ex` / `mcp_result_parse`；`tool_mcp` 处理 `isError`、image 落盘、structured、tool 名转义 | `agent_mcp` 的 `am.fail.*` / `am.image.*` / `am.structured.*` / `am.quote.*` |
+| P0-03 工件门禁 | `ToolResult.artifact/mime`；`tool_image`/`tool_anim`/`tool_doc`/`tool_mcp` 挂工件；`OrchCfg.artifacts`；`GOAL_GENERATE`；`TREE_GOAL_GENERATE` | `agent_artifact_gate` |
+| P0-04 `task` 超时/组杀 | `SubAgent.deadline_ms`；`subagent_set_deadline`/`subagent_err`；`tool_task` 的 `timeout_ms` | `agent_task` 的 `at.timeout.*` |
+
+P0 之后，`task`、文生图/视频/文档/音频/3D 才真正可用；P1 的统一能力注册表与控制面
+（`AgentTool` 元数据、删 8 处名字表、动态 catalog、stdio 取消/审批）仍是下一阶段。
+
+### 14.9 P1 进展（2026-12-24）
+
+P1 的六项已落地：
+
+| 项 | 落点 | 门禁 |
+|---|---|---|
+| P1-01 `AgentTool` 元数据 | `origin/effects/evidence/progress/parallel/idempotent`；19 个工具逐行填 | `agent_tools` / `agent_artifact_gate` |
+| P1-02 `invoke_fn`/`bind` | `agent_tool_register_ex`；`agent_tool_invoke_row` 优先 `invoke_fn(ctx,name,args)` | `agent_tools` / `agent_artifact_gate` |
+| P1-03 删名字表 | `orchestrator` 的 repeat/route/read/force/plan/evidence/note 改为读元数据 | agent 全族回归 |
+| P1-04 动态 catalog | 新增 `catalog.bs`；`PB_SKEL_2` 只留纪律句，`pb_skel` 注入分组目录 | `prompt_build`（`t3.bytes` 3621 / floor 2906） |
+| P1-05 容量/前缀 | `AGENT_TOOL_MAX` 64→256；`agent_tool_find_prefix` / `agent_tool_count_by_origin` | `agent_registry_scale`（219 行） |
+| P1-06 控制面 | `AgentHost` ctrl 队列（上限 256）+ 读线程；`host_poll_control` 挂在 `orch_loop`/`orch_do_calls`；`ag_ask` 轮询审批 | `agent_control_plane`（真 `bin/bsagent`：cancel -76；审批 allow 后工具执行） |
+
+P1-03 之后，`image/anim/doc` 会被识别为 WRITE/ARTIFACT，`task` 为 DELEGATE，`mcp` 为
+ACTION；`orch_force_allowed` 不再把生成类工具拦在预算压力之外。P1-04 之后，新增工具
+或 MCP 工具不需要改 `PB_SKEL_2`，目录会从注册表自动出现。
+
+**WS 模式**：握手已支持标准客户端（`WebSocket-Key:` + 正确 accept）；控制面已接（读线程 + ctrl 队列 + `host_poll_control`）；取消已下沉到 SSE 读环的帧边界（`llm_set_stream_abort` + `orch_stream_abort`），`ws_control_gate.sh` 在真流式端点下 0.5 秒发 cancel、0.60 秒看到 `-76`（旧实现 5.05 秒）。原边界（已解）：`--listen` 走单槽 pump、审批按「无通道即拒」。
+
+回归读数（2026-12-24）：agent 全族 26 案（`agent_tools` / `agent_task` / `agent_mcp` /
+`agent_host` / `agent_plan` / `agent_sched` / `agent_budget` / `agent_cancel` /
+`agent_loop_min` / `agent_llm_min` / `agent_llm_error` / `agent_trunc` / `agent_session` /
+`agent_multi` / `agent_tree_prompt` / `prompt_build` / `agent_artifact_gate` /
+`agent_anim` / `doc_convert_tool` / `agent_compact` / `t13_router` / `t14_fail_stats` /
+`subagent` / `mcp_client` / `agent_registry_scale` / `agent_image_gen`）全部 PASS；
+`ToolResult` 的其他消费者 `tool_plan` / `ckb_tools` / `agent_run` / `symlink_fence` /
+`tc_tool_mail` 也全部 PASS；控制面 `agent_control_plane`（真 `bin/bsagent` + mock LLM）
+PASS；`tests/scan.sh`（357 文件 / 0 错误）、`tests/xref_ledger.sh`、
+`tests/doc_index_sync.sh` 全绿。
+
+### 14.10 P2 进展（2026-12-25）
+
+P2 的五项已落地：
+
+| 项 | 落点 | 门禁 |
+|---|---|---|
+| P2-01 per-host broker | `mcp/broker.bs`；`AgentHost.mcp_broker`；`ToolCtx.mcp`；`tool_mcp` 优先走 broker | `mcp_broker` |
+| P2-02 多服务器配置 | `--mcp name=command` 可重复；`bsagent.json` 的 `mcpServers`；`broker_start` | `mcp_config` |
+| P2-03 逐工具注册 | `ToolCtx.raw_args`；`broker_register_tools` → `mcp.<server>.<tool>`；`--allow-tool` 逐工具；`broker_result_to_tool` | `mcp_broker_tools` |
+| P2-04 生命周期 | `McpClient.deadline_ms`；`mcp_call_ex_timeout`；`broker_call` 失败清健康位；`broker_restart` | `mcp_broker_lifecycle` |
+| P2-05 会话隔离 | `McpServerEntry.sessions`；`broker_call_session` 按 session 选客户端 | `mcp_broker_session` |
+
+P2 之后，MCP 不再是“一个 `mcp` 网关 + 一段 raw tools/list”，而是
+**per-host 多服务器 + 逐工具 schema/risk/approval + 超时/重启 + 会话隔离**。
+`mcp` 网关仍保留 `list`/`call` 兼容入口；新代码应优先用 `mcp.<server>.<tool>` 行。
+
+**残**：MCP 服务器的 stderr 仍继承 agent stderr，没有 per-server 日志文件；P3 可补。
+
+### 14.11 P3 进展（2026-12-25）
+
+P3 的七项已全部落地（P3 完成，下一阶段 P4 评估与灰度）：
+
+| 项 | 落点 | 门禁 |
+|---|---|---|
+| P3-01 `SubagentProfile` | `subagent.bs` 内置 read-only/code-worker/image-worker/doc-worker/research-worker；`SubCfg.profile`；`subagent_argv_profile` | `subagent_profile` |
+| P3-02 worker 能力裁剪 | `bs_agent --agent-profile <name>` 按白名单停用工具；`--worker` 默认 read-only | `subagent_profile` 的 `sp.reg.*` |
+| P3-05 结果契约 | `subagent_result_turns/calls`；`tool_task` 回 `{"status","text","turns","calls","artifacts"}`（artifacts 为子会话产物路径数组，D-39 已消） | `agent_task` |
+| P3-08 子代理 MCP/审批/CKB | `broker_launch_flags` 传 `--mcp`；`subagent_set_approver` 中继反向审批；`--ckb-index` 复用父索引 | `subagent_relay` |
+| P3-06 router/skill | `router.bs` 规则分类；`skill.bs` 内置提示 + `<ws>/.agent/skills/*.md` 热加载（首行 `allowed_tools:` 白名单由 `tool_guard` 硬执行）；`ToolCtx.skill` / `ToolCtx.skill_tools`；`prompt_build` 注入 | `router_skill` |
+| P3-03 异步 task | `TaskTable`/`TaskHandle`（`owner` 按父会话隔离）；`task.run/wait/collect/cancel`；工作线程跑 `subagent_prompt` | `task_async` |
+| P3-03b `task` 全链 | 模型发 `task` 调用 → `orch_do_calls` → `tool_guard` → mock ACP 子代理 → 结果回填第二轮 | `agent_task_loop` |
+| 响应匹配 | `subagent_call` 跳过一切带 `method` 的帧（`ui/show` 用页 rev 当 id，会与请求 id 撞车） | `subagent_uishow` |
+| P3-04 工作区隔离 | read-only 裁剪注册表；shared 用 `.agent/locks/workspace.lock`；isolated 用 `.agent/worktrees/<tag>` 副本 + 合并 | `subagent_profile` / `task_lock` / `task_isolated` |
+| P3-07 verifier + plan 节点 | `verifier.bs`；`TaskNode` 增加 delegate/wait/approve 与 tool/agent/verifier；`tree_validate_plan` 校验；`orch_plan_dispatch` 自动执行 | `verifier` / `plan_delegate` / `plan_dispatch` |
+
+P3 之后，子代理不再只是“同一个 agent 的 clone”：它有 profile、能力白名单、结果契约；
+主 agent 会按任务类型选 skill，并把 skill 提示注入系统行。
+
+**残**：
+- 子代理已传 MCP / 审批 / CKB（`broker_launch_flags` + `subagent_set_approver` 反向审批中继 + `--ckb-index` 复用父索引，门禁 `subagent_relay`）；**异步 task 不挂审批中继**（worker 可能活过本轮，父 `ToolCtx` 届时已释放，挂上去就是悬空回调；按「无通道即拒」）。
+- `artifacts` 已回传（`OrchCfg.artifacts_txt` 去重、上限 64 → `session/prompt` 的 `artifacts` 数组 → `task` 原样回传；门禁 `agent_task` 的 `at.artifacts.*`）。
+- 异步 task 已落地；任务表按 host 持有，但按 `(owner,id)` 隔离（`TaskHandle.owner` = 父会话）。
+- read-only 硬约束、shared 锁、isolated 副本/合并均已落地。
+- `verifier.bs`、plan 的 delegate/wait/approve 节点校验与 `orch_plan_dispatch` 已落地；默认关闭（`OrchCfg.plan_auto=0`）。
+- skill 的 `allowed_tools` 已硬绑定到 `tool_guard`（`.agent/skills/*.md` 首行 `allowed_tools:` 白名单；越界回 `GUARD_ERR_NOT_ALLOWED`）。
+
+### 14.12 P4 进展（2026-12-25）
+
+P4 是评估与灰度，四项的落点与门禁：
+
+| 项 | 落点 | 门禁 |
+|---|---|---|
+| P4-01 每类任务 benchmark（已量） | `tests/agent_arch_bench.sh`：15 个任务类型门禁（chat/code/doc/image/anim/mcp/plan/subagent/relay/task/async/isolated），打印 PASS/FAIL + 墙钟；脚本门自己 `bash tests/<name>.sh`（交给 `run.sh` 会 `SCOPE=0` 假绿）。真模型档见 `docs/live_bench.md`（LongCat-2.6：write 3/3、change 2/3、review 3/3；`tests/bench/last_live.txt`） | `agent_arch_bench.sh` |
+| P4-03 MCP 安全审查 | `docs/agent_security.md`：威胁模型、唯一调用路径、MCP/子代理/控制面/提示注入的已落地控制与残 | `mcp_security.sh`（已进 `all_gates.sh`） |
+| P4-04 文档收口 | `docs/总纲.md` §4.2（19 件内置工具 + MCP 逐工具行）、`hub.md` §7.3、`plans/mcp_integration.md`（网关降为兼容入口）、`DEBT.md` D-38～D-44 | `xref_ledger.sh` / `doc_index_sync.sh` / `debt_ledger.sh` |
+
+**同时补掉两条 P3 欠账**（门禁已进对应案）：
+
+- D-40 任务表按会话隔离：`TaskHandle.owner` + `task_table_find(t,id,owner)`；`ta.owner.*` / `ta.cross.*`。
+- D-41 skill `allowed_tools` 硬绑定：`.agent/skills/*.md` 首行白名单 → `SkillEntry.tools` → `ToolCtx.skill_tools` → `tool_guard_invoke` 查 `tool_list_has`，越界 `GUARD_ERR_NOT_ALLOWED(-13)`；`rs.tools.*` / `rs.guard.*`。
+
+**残**：
+- P4-01 的 live 档（`BENCH_LLM_*`、每类 3 次重复、成功率/turns/tokens 分阶段归因）待做；离线基准不是成功率。
+- P4-02 flat vs router+worker A/B 需 live 模型，未开始。
+- `docs/agent_security.md` 列的 D-38 / D-39 / D-42 / D-43 四条欠账仍未还（D-40 / D-41 已消）。

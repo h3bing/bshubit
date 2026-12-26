@@ -28,6 +28,7 @@ import "L6-app/agent/tool_ctx.bs"
 import "L6-app/agent/agent_tool.bs"
 import "L6-app/agent/msg_log.bs"
 import "L6-app/agent/llm/llm_transport.bs"
+import "L6-app/agent/llm/llm_wire.bs"
 
 # ----------------------------------------------------------------
 # 一、形状
@@ -666,6 +667,72 @@ const LLM_SSE_DATA: Ptr = "data:" as Ptr
 const LLM_SSE_DONE: Ptr = "[DONE]" as Ptr
 const LLM_SSE_MAX_TOOLS = 64
 
+# SSE 的「边收边给」钩子：每个 content 分片到一次。
+# 为什么是模块级而不是塞进 LlmRequest：`llm_resp_parse_sse` 只拿到响应体，
+# 请求结构在更上层已经释放；而钩子的语义本来就是「本进程这一轮谁在听」。
+# 没挂（0）时行为与加它之前逐字节一致 —— 现有门禁全部走这条。
+# fn 只能住在 view 字段里（BS v0.3.0 的限制），所以钩子用一个 16 字节的堆视图承载。
+view LlmDeltaHook:
+    cb:   fn(Ptr, Ptr) -> Void @ 0
+    uctx: Ptr @ 8
+
+const LLM_DELTA_HOOK_SIZE = 16
+let LLM_DELTA_HOOK: Ptr = 0 as Ptr
+
+fn llm_set_delta_hook(cb: fn(Ptr, Ptr) -> Void, uctx: Ptr):
+    when LLM_DELTA_HOOK == 0 as Ptr:
+        LLM_DELTA_HOOK = hub_heap_alloc(LLM_DELTA_HOOK_SIZE as U64)
+        when LLM_DELTA_HOOK == 0 as Ptr:
+            return
+        ptr_memset(LLM_DELTA_HOOK, 0, LLM_DELTA_HOOK_SIZE as U64)
+    let v: LlmDeltaHook = *(LLM_DELTA_HOOK as *LlmDeltaHook)
+    v.cb = cb
+    v.uctx = uctx
+    *(LLM_DELTA_HOOK as *LlmDeltaHook) = v
+    return
+
+fn llm_clear_delta_hook():
+    when LLM_DELTA_HOOK == 0 as Ptr:
+        return
+    let v: LlmDeltaHook = *(LLM_DELTA_HOOK as *LlmDeltaHook)
+    v.cb = 0
+    v.uctx = 0 as Ptr
+    *(LLM_DELTA_HOOK as *LlmDeltaHook) = v
+    return
+
+# 增量流标志：读环已经把某些帧交给 `llm_sse_stream_frame` 了。
+# 有它时 `llm_resp_parse_sse` **不再**调 delta 钩子 —— 否则同一片会吐两遍
+# （一遍在收的时候，一遍在收完重放的时候）。
+let LLM_SSE_STREAM_FED: I32 = 0
+
+# 报文层交来的一整条 `data:` 帧（不含 "data:" 前缀与行尾）。
+# 只做两件事：解 JSON 取 content、调 delta 钩子。**不**在这里累积正文 ——
+# 累积仍只有 llm_resp_parse_sse 一处，终点判决不变。
+fn llm_sse_stream_frame(uctx: Ptr, payload: Ptr, plen: I32):
+    when payload == 0 as Ptr || plen <= 0:
+        return
+    LLM_SSE_STREAM_FED = 1
+    let m: Ptr = json_decode(payload, plen)
+    when m == 0:
+        return
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let choices: U64 = ir_map_find(a, root, "choices" as Ptr)
+    when choices != 0 && ir_kind(a, choices) == IR_KIND_SEQ && ir_child_count(a, choices) > 0:
+        let first: U64 = ir_child_at(a, choices, 0)
+        let delta: U64 = ir_map_find(a, first, "delta" as Ptr)
+        when delta == 0:
+            delta = ir_map_find(a, first, "message" as Ptr)
+        when delta != 0 && ir_kind(a, delta) == IR_KIND_MAP:
+            let chunk: Ptr = ir_text_of(a, ir_map_find(a, delta, "content" as Ptr))
+            when chunk != 0 && hub_strlen(chunk) > 0 && LLM_DELTA_HOOK != 0 as Ptr:
+                let hk: LlmDeltaHook = *(LLM_DELTA_HOOK as *LlmDeltaHook)
+                when hk.cb != 0:
+                    hk.cb(hk.uctx, chunk)
+    ir_model_free(m)
+    ptr_free(m)
+    return
+
 # 复制一段文本到 ptr_alloc 累加器家族（与 hub_text_cat2 同分配器，释放用 ptr_free）
 fn __llm_sse_dup(s: Ptr) -> Ptr:
     when s == 0:
@@ -797,7 +864,13 @@ fn llm_resp_parse_sse(body: Ptr) -> Ptr:
             when delta == 0:
                 delta = ir_map_find(a, first, "message" as Ptr)
             when delta != 0 && ir_kind(a, delta) == IR_KIND_MAP:
-                content = __llm_sse_cat(content, ir_text_of(a, ir_map_find(a, delta, "content" as Ptr)))
+                let chunk: Ptr = ir_text_of(a, ir_map_find(a, delta, "content" as Ptr))
+                content = __llm_sse_cat(content, chunk)
+                # 读环已经交过帧时不再重放（否则同一片吐两遍）。
+                when chunk != 0 && hub_strlen(chunk) > 0 && LLM_DELTA_HOOK != 0 as Ptr && LLM_SSE_STREAM_FED == 0:
+                    let hk: LlmDeltaHook = *(LLM_DELTA_HOOK as *LlmDeltaHook)
+                    when hk.cb != 0:
+                        hk.cb(hk.uctx, chunk)
                 let r: Ptr = ir_text_of(a, ir_map_find(a, delta, "reasoning_content" as Ptr))
                 when r != 0:
                     reasoning_n = reasoning_n + hub_strlen(r)
@@ -1052,7 +1125,14 @@ fn llm_chat(req: Ptr) -> Ptr:
             llm_transport_row_close(row, conn)
             llm_response_set_err(resp, LLM_ERR_EXCHANGE, "出参单元分配失败" as Ptr)
             return resp
+        # 真增量：流式请求一律让报文层边收边交帧 —— 即使没人听 delta，
+        # 取消钩子也要靠这条读环逐帧轮询（否则 WS 下取消仍要等整段响应）。
+        # 非流式请求一行都不加 —— 行为与加它之前逐字节一致。
+        when v.stream != 0:
+            LLM_SSE_STREAM_FED = 0
+            llm_set_sse_frame_hook(llm_sse_stream_frame, 0 as Ptr)
         let rc: I32 = llm_transport_row_exchange(row, conn, body, unit)
+        llm_clear_sse_frame_hook()
         llm_transport_row_close(row, conn)
         let reply: Ptr = *(unit as *Ptr)
         ptr_free(unit)

@@ -62,6 +62,91 @@ Definition of Done 为准。DoD 第 5 条要求「有 CHANGELOG、有 tag」—�
   `_unimplemented/` 已清空）、SSE、JSON-RPC
 
 
+### 2026-12-24 guimcp：A2UI GUI 渲染 MCP（写帧 → 出图 → 改帧）
+
+按「GUI 是独立应用、客户端/服务端经 A2UI 通讯、参考 sdfmcp 写一个 guimcp」的要求，
+把 GUI 渲染管线暴露成第五个 MCP 交付件：
+
+- **交付件**：`bin/guimcp`（`make guimcp` / `make mcp` / `make install`），stdio 一行一条
+  JSON-RPC；`--no-arena` 构建（长驻进程必须真还内存）。入口 `L6-app/agent/mcp/guimcp.bs`，
+  协议/渲染/工具在 `guimcp_lib.bs`。
+- **交互格式**：大模型写一帧 A2UI JSON（`page/rev/tpl/tree`，节点 `t/i/v/l/s/k/x`），
+  `render` 回 **MCP image content（PNG）+ JSON 回执**（`png_bytes`、`page/rev`、
+  `nodes/painted/skipped/clipped/frames`、`zero_rows{tall,short}`、可选 `boxes`）。
+  模型看图和回执改帧，形成「写 → 看 → 改」闭环。
+- **八个工具**：`help`（手册）、`render`（渲染）、`validate`（只解帧，报
+  ok/error/offset/nodes/depth）、`inspect`（回布局盒子与遥测，不要 PNG）、`themes`
+  （主题基线）、`icons`（图标门牌/尺寸/src）、`save`（帧落盘）、`hot`（落盘 + 回
+  `--src/--follow` 命令）。
+- **热加载**：`save`/`hot` 写一行 JSON 帧文件；`bin/gui_demo_tabs --window --src <file>
+  --follow`（或旧 `bin/bsclientgui`）跟随，`rev` 递增即重画。实测 `guimcp hot` 写出的
+  帧被 `gui_demo_tabs --src --follow` 读入并生效（帧=3 生效=2）。
+- **资源定位**：`GUIMCP_ROOT` / `--root` 指资源根；默认 `hub_exe_dir()/..`（仓库形态
+  `bin/../resource`）。字体/图标/主题都可按请求切换（`theme` 参数）。
+- **预检（precheck）**：`render`/`validate`/`inspect` 在 `gui_frame_parse` 之前逐节点检查
+  `l`/`s` 的键与值，回具体错误而不是 `rc=-204`。实测模型常见错误都能点名：
+  `node root: l.valign unknown layout key (valign belongs in s)`、
+  `node forgot: s.variant unknown style key`、`node: t=icon unknown kind`、
+  `node body: l.grow not a string (grow: "fix"|"fit"|"fill")`。
+- **门禁**：`tests/cases/guimcp.bs`（19 条判线）钉住协议握手/工具清单/help、themes/icons、
+  validate 正负路、render 的对象/JSON 串/文件路径三形态、PNG 魔数、inspect 盒子、
+  save/hot 落盘与 follow 命令、通知不回包；`tests/cases/guimcp_fuzz.bs`（22 条）喂
+  12 个畸形帧 + 10 条畸形协议行，要求每条请求都有响应、通知不回包、不崩。
+  `bash tests/run.sh =guimcp` / `=guimcp_fuzz` 均 PASS（`bshost` 与 `bscc` 两侧）。
+- **LongCat 真 API 实测**（`LongCat-2.6-Flash-Preview`，`api.longcat.chat/openai/v1`）：
+  模型写帧 → `guimcp render` 出图 → 回执/预检错误回灌 → 模型改帧，登录卡 4 轮收敛、
+  任务看板 6 轮收敛；最终帧经 `guimcp hot` 落盘后被 `gui_demo_tabs --src --follow`
+  读入并生效（帧=2 生效=1）。关键参数：`enable_thinking:false` —— 该模型默认先跑
+  reasoning，8000/16000 token 全烧在 reasoning 上、`content` 为空；关掉后才能稳定出 JSON。
+- **文档**：`docs/guimcp.md`（怎么跑、交互设计、八个工具、帧 schema、热加载、边界）；
+  `README.md` 的 MCP 清单与 `make mcp` 行同步。
+
+### 2026-12-24 GUI 外观现代化：四条静默哑路 + 演示/单页壳版式
+
+按「外观尽量现代、能不自绘的尽量不自绘（SVG/emoji）」复查控件陈列与 `bsclient` 单页壳，
+逐件填充内容后无头出图目视，修掉四条**屏上看不见但回码全绿**的绘制缺陷，并把两处版式
+从「能用」推到「现代」：
+
+- **占位提示与输入框底同色（真 bug）**：`gui_input_line_draw` / `gui_input_multi_draw`
+  的提示色写成 `hub_color_blend(bg, fg)`。`bg` 的 alpha 是 255，OVER 运算把 `fg` 整份
+  吃掉、回的就是 `bg` 自己 —— 占位提示与字段底同色，屏上一格墨都没有（账号页、模型页、
+  聊天输入框全部如此）。改为先把 `fg` 的 alpha 压到 110 再叠在 `bg` 上。
+- **禁用按钮/输入框的正文洗成脸同色**：旧式把 `fg` 向**原始底色**洗 140，而脸已经洗淡成
+  浅色，文字与脸同色 —— 禁用件是一块空脸。改为向**禁用后的脸**取相反端（浅脸深灰、
+  深脸浅灰）再压 96/255。
+- **盒高不足一行时正文静默消失**：`label` / `button` / `checkbox` 的可绘区高小于
+  `line_px` 时，`gui_text_layout` 的 `max_lines = ib.h / line_px` 取整成 0，正文一个字
+  都不画、也不出声。三处统一「撑到一行再排」（与 `input_line` 同一条口径）。实测
+  `gui_demo_tabs` 的 B7 按钮行 basis=40、checkbox basis=26，修前三只按钮与勾选标签
+  全是空的；`select` 的选项行（basis=22、pad 上下 2）修前也整行无字。
+- **展开的折叠件固有高少算标题行**：`gi_measure_collapse` 展开态只返回
+  `gi_measure_children`（子树 + pad），漏掉标题行本身；`grow:"fit"` 的折叠件因此比
+  实际内容矮一行，正文被自己的盒裁掉。补 `gi_line_px(sty)`，与布局侧 `inset_t` 同源。
+- **下拉箭头改成「收 ▼ / 开 ▲」**：旧版收起是 ▶、展开是 ▼（树形展开的语义），与
+  collapse 的 ▼/▶ 混用；select 是弹层开合，收起应向下、展开应向上。矢量腿同步换
+  `chevron-down` / `chevron-up`。
+- **演示版式**：`gui_demo_tabs` 根容器补 `grow:fill` + `margin:24`（旧版 960 宽窗口
+  只用左边 488），页签栏 `align:center` 居中，页体 `cross:-75` 收成 75% 内容列；
+  页签与页内按钮改用主题档位名（`accent` / `surface` / `surface_soft` / `text` /
+  `muted` / `border`），不再写死旧蓝 `#3366CC`。
+- **单页壳版式**：`pages/app.json` 加品牌行（logo + ByteStream + 版本徽标）与页脚，
+  工作区加标题行（对话 / 本地工作区 / 模型徽标），空态卡改白底 + 会话图标 + 明确文案，
+  输入区白底，模态详情留两行；侧栏 300→260、段标题行高 20→24（24px 矢量图标不再被
+  标题行裁掉）。手风琴仍保持「开局六段全收」的既有契约。
+- **`webadmin` 主题换 slate/indigo 调色板**：底色 `#E9EEF7`→`#F1F5F9`、边框
+  `#D6DEEA`→`#E2E8F0`、`surface_soft`→`#F8FAFC`，输入/下拉描边保留 `#CBD5E1`
+  以维持对比度；`modern` / `classic` / `light` 三套留档不动，换主题仍可对照。
+- **视频件居中 + 同宽进度条**：`gui_video_draw` 旧版把帧贴左上角、进度条横贯整盒，
+  盒比帧大时像「一条蓝线 + 一块红块」；改为帧在盒内居中、轨道与帧同宽（border 色
+  轨道 + accent 已播）。`gui_demo_tabs` 的合成素材从 64×18 纯红/青换成 160×36
+  深石板渐变，读起来才像播放器。
+- **金标同步**：`gui_interact_graded` 只动 dirty 计数（12→11 / 73→74）；`gui_render_headless`
+  动两处 —— select 选项行现在真有字（色合计变化）与下拉箭头换向。两案断言全过。
+- **回归**：`bash tests/run.sh gui_` 21/21；`gui_selfplay_gate` 43/43（含第 43 项零行
+  tall=0）；`bsclient_pages_gate` 四主题 × 三尺寸全渲染、零行计数为零；
+  `bsclient_user_fill_gate` 正/对照/灵敏度/负臂全过；`gui_hot_reload_gate`、
+  `gui_x11_key_gate`、`gui_x11_clip_gate` 全 PASS。
+
 ### 2026-12-10 / 12-11 增补（实测）
 
 - **PNG / APNG 写侧接真压缩**：`png_encode` 与 `apng_encode` 改走 `png_zlib_best`

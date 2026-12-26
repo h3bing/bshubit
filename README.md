@@ -24,6 +24,7 @@ bshubit 没有给现有语言挂一个 AI 插件，而是反过来问：如果�
 |---|---|---|---|
 | **bsAgentClient** | `bin/bsclientgui` | 无状态投影壳：只做「解树 → 算布局 → 画 → 回事件」四件事 | `L6-app/gui` 8 只 / 7,965 行 |
 | **bsAgent** | `bin/bsagent` | 体系核心：系统提示、会话、工具调用、记忆、任务树、审批、LLM 端点 | `L6-app/agent` 44 只 / 18,977 行 |
+| **bs CLI** | `bin/bs` | 命令行门面：`ask` / `sessions` / `show` / `project` / `config` / `serve`，复用 ACP 客户端，退出码固定 | `L6-app/agent` 1 只 |
 
 三条不可协商的接缝：
 
@@ -71,7 +72,7 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
 make bootstrap  # ② 自举出六个交付件：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
-make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp（同 make sdfmcp / make imagemcp / make audiomcp / make videomcp）
+make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp（同 make sdfmcp / make imagemcp / make audiomcp / make videomcp / make guimcp）
 ```
 
 `bin/` 下的可执行产物**不入库**（见 `.gitignore`），必须自己构建。
@@ -110,6 +111,17 @@ make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/aud
 ```
 
 剧本格式、工具目录与反馈闭环见 [`docs/videomcp.md`](docs/videomcp.md)。
+
+`bin/guimcp` 是 GUI 侧 MCP：大模型写一帧 A2UI JSON（控件树 + 布局 + 样式），服务端
+解帧、算布局、画成 PNG 回给模型，并附布局回执（盒子、`zero_rows`、painted/skipped）；
+模型看图改帧，形成「写 → 看 → 改」的视觉闭环。`save`/`hot` 把帧落盘，GUI 客户端用
+`--src/--follow` 热加载：
+
+```json
+{ "mcpServers": { "guimcp": { "command": "<repo>/bin/guimcp" } } }
+```
+
+帧 schema、工具目录与回执读法见 [`docs/guimcp.md`](docs/guimcp.md)。
 
 ### 3. 起一次智能体
 

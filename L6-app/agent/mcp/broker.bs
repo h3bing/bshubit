@@ -1,0 +1,604 @@
+# ================================================================
+# @title: McpBroker — per-host MCP 服务器登记表
+# @layer: L6-app/agent
+# @category: agent
+# @description: 每个 AgentHost 持有自己的 MCP 服务器链；服务器名 → McpClient，支持多服务器、超时/健康位（P2-04 用）、有状态标记（P2-05 用）。取代进程级 MCP_SERVERS 单例，避免多账户/多会话共享同一服务器状态。
+# @related: L6-app/agent/mcp/client.bs, L6-app/agent/agent_host.bs, L6-app/agent/tool_ctx.bs
+# @ai_keywords: mcp, broker, 多服务器, per-host, agent
+# @usage: b = broker_new(); broker_add(b, "sculta", client, 30000, 0); r = broker_call(b, "sculta", "eval", "{}")
+# @complexity: low
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_slice.bs"
+import "L4-domain/codec/data/base64.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+import "L6-app/agent/tool_path.bs"
+import "L6-app/agent/agent_tool.bs"
+import "L6-app/agent/session.bs"
+import "L6-app/agent/mcp/client.bs"
+
+view McpSessionClient:
+    next:   Ptr @ 0
+    sid:    Ptr @ 8
+    client: Ptr @ 16
+const MCP_SESSION_CLIENT_SIZE = 24
+
+view McpServerEntry:
+    next:       Ptr @ 0
+    name:       Ptr @ 8
+    client:     Ptr @ 16
+    timeout_ms: I32 @ 24
+    healthy:    U8  @ 28
+    stateful:   U8  @ 29
+    reserved:   U8  @ 30
+    reserved2:  U8  @ 31
+    command:    Ptr @ 32      # 重启用的 /bin/sh -c 命令；0 = 不能重启
+    sessions:   Ptr @ 40      # 有状态服务器：session id → client
+const MCP_SERVER_ENTRY_SIZE = 48
+
+view McpBroker:
+    head:  Ptr @ 0
+    count: I32 @ 8
+    binds: Ptr @ 16      # McpToolBind 链；broker_free 统一释放
+    log_dir: Ptr @ 24    # per-server stderr 日志目录（Tier-2）；0 = 不落文件
+const MCP_BROKER_SIZE = 32
+
+fn broker_new() -> Ptr:
+    return tool_heap_zero(MCP_BROKER_SIZE)
+
+fn broker_free(b: Ptr):
+    when b == 0 as Ptr:
+        return
+    let v: McpBroker = *(b as *McpBroker)
+    let cur: Ptr = v.head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let e: McpServerEntry = *(cur as *McpServerEntry)
+        when e.client != 0 as Ptr:
+            mcp_close(e.client)
+        when e.name != 0 as Ptr:
+            tool_heap_free(e.name)
+        when e.command != 0 as Ptr:
+            tool_heap_free(e.command)
+        let sc: Ptr = e.sessions
+        loop:
+            when sc == 0 as Ptr:
+                break
+            let sv: McpSessionClient = *(sc as *McpSessionClient)
+            when sv.client != 0 as Ptr:
+                mcp_close(sv.client)
+            when sv.sid != 0 as Ptr:
+                tool_heap_free(sv.sid)
+            tool_heap_free(sc)
+            sc = sv.next
+        tool_heap_free(cur)
+        cur = e.next
+    let bc: Ptr = v.binds
+    loop:
+        when bc == 0 as Ptr:
+            break
+        let bv: McpToolBind = *(bc as *McpToolBind)
+        when bv.server != 0 as Ptr:
+            tool_heap_free(bv.server)
+        when bv.tool != 0 as Ptr:
+            tool_heap_free(bv.tool)
+        tool_heap_free(bc)
+        bc = bv.next
+    tool_heap_free(b)
+    return
+
+fn broker_add(b: Ptr, name: Ptr, client: Ptr, timeout_ms: I32, stateful: U8) -> I32:
+    return broker_add_ex(b, name, client, 0 as Ptr, timeout_ms, stateful)
+
+fn broker_add_ex(b: Ptr, name: Ptr, client: Ptr, command: Ptr, timeout_ms: I32, stateful: U8) -> I32:
+    when b == 0 as Ptr || name == 0 as Ptr || client == 0 as Ptr:
+        return -1
+    when broker_find(b, name) != 0 as Ptr:
+        return -1
+    let e: Ptr = tool_heap_zero(MCP_SERVER_ENTRY_SIZE)
+    when e == 0 as Ptr:
+        return -1
+    let dup: Ptr = tool_heap_dup_text(name)
+    when dup == 0 as Ptr:
+        tool_heap_free(e)
+        return -1
+    let cmd: Ptr = 0 as Ptr
+    when command != 0 as Ptr:
+        cmd = tool_heap_dup_text(command)
+    let ev: McpServerEntry
+    ev.next = 0 as Ptr
+    ev.name = dup
+    ev.client = client
+    ev.timeout_ms = timeout_ms
+    ev.healthy = 1 as U8
+    ev.stateful = stateful
+    ev.reserved = 0 as U8
+    ev.reserved2 = 0 as U8
+    ev.command = cmd
+    *(e as *McpServerEntry) = ev
+    let v: McpBroker = *(b as *McpBroker)
+    # 头插；同 broker 内按名字查找，顺序不影响语义
+    ev.next = v.head
+    *(e as *McpServerEntry) = ev
+    v.head = e
+    v.count = v.count + 1
+    *(b as *McpBroker) = v
+    return 0
+
+fn broker_find(b: Ptr, name: Ptr) -> Ptr:
+    when b == 0 as Ptr || name == 0 as Ptr:
+        return 0 as Ptr
+    let v: McpBroker = *(b as *McpBroker)
+    let cur: Ptr = v.head
+    loop:
+        when cur == 0 as Ptr:
+            return 0 as Ptr
+        let e: McpServerEntry = *(cur as *McpServerEntry)
+        when hub_str_eq(e.name, name) == true:
+            return cur
+        cur = e.next
+    return 0 as Ptr
+
+fn broker_client(b: Ptr, name: Ptr) -> Ptr:
+    let e: Ptr = broker_find(b, name)
+    when e == 0 as Ptr:
+        return 0 as Ptr
+    return (*(e as *McpServerEntry)).client
+
+fn broker_count(b: Ptr) -> I32:
+    when b == 0 as Ptr:
+        return 0
+    return (*(b as *McpBroker)).count
+
+fn broker_head(b: Ptr) -> Ptr:
+    when b == 0 as Ptr:
+        return 0 as Ptr
+    return (*(b as *McpBroker)).head
+
+fn broker_entry_next(e: Ptr) -> Ptr:
+    when e == 0 as Ptr:
+        return 0 as Ptr
+    return (*(e as *McpServerEntry)).next
+
+fn broker_entry_name(e: Ptr) -> Ptr:
+    when e == 0 as Ptr:
+        return 0 as Ptr
+    return (*(e as *McpServerEntry)).name
+
+fn broker_entry_client(e: Ptr) -> Ptr:
+    when e == 0 as Ptr:
+        return 0 as Ptr
+    return (*(e as *McpServerEntry)).client
+
+fn broker_entry_timeout(e: Ptr) -> I32:
+    when e == 0 as Ptr:
+        return 30000
+    return (*(e as *McpServerEntry)).timeout_ms
+
+fn broker_entry_healthy(e: Ptr) -> U8:
+    when e == 0 as Ptr:
+        return 0 as U8
+    return (*(e as *McpServerEntry)).healthy
+
+fn broker_entry_stateful(e: Ptr) -> U8:
+    when e == 0 as Ptr:
+        return 0 as U8
+    return (*(e as *McpServerEntry)).stateful
+
+fn broker_set_healthy(e: Ptr, on: U8):
+    when e == 0 as Ptr:
+        return
+    let v: McpServerEntry = *(e as *McpServerEntry)
+    v.healthy = on
+    *(e as *McpServerEntry) = v
+    return
+
+# 起一个 /bin/sh -c 服务器；命令字符串与 --mcp / mcpServers 同口径。
+# per-server stderr 日志目录。`<store>/<account>/mcp`，由宿主在启动时给；
+# 0/空 = 不落文件（行为与加这条之前一致）。
+fn broker_set_log_dir(b: Ptr, dir: Ptr):
+    when b == 0 as Ptr:
+        return
+    let v: McpBroker = *(b as *McpBroker)
+    tool_heap_free(v.log_dir)
+    v.log_dir = tool_heap_dup_text(dir)
+    *(b as *McpBroker) = v
+    return
+
+fn broker_log_dir(b: Ptr) -> Ptr:
+    when b == 0 as Ptr:
+        return 0 as Ptr
+    return (*(b as *McpBroker)).log_dir
+
+fn broker_open_command_log(b: Ptr, command: Ptr, name: Ptr) -> Ptr:
+    when command == 0 as Ptr || name == 0 as Ptr:
+        return 0 as Ptr
+    let argv: Ptr = ptr_calloc(4, 8 as U64)
+    when argv == 0 as Ptr:
+        return 0 as Ptr
+    *(argv as *Ptr) = "/bin/sh" as Ptr
+    *(ptr_add(argv, 8) as *Ptr) = "-c" as Ptr
+    *(ptr_add(argv, 16) as *Ptr) = command
+    *(ptr_add(argv, 24) as *Ptr) = 0 as Ptr
+    let lp: Ptr = 0 as Ptr
+    let dir: Ptr = broker_log_dir(b)
+    when dir != 0 as Ptr:
+        lp = hub_format("%s/%s.log" as Ptr, dir, name)
+    let mc: Ptr = mcp_open_log("/bin/sh" as Ptr, argv, name, lp)
+    ptr_free(argv)
+    return mc
+
+fn broker_open_command(command: Ptr, name: Ptr) -> Ptr:
+    when command == 0 as Ptr || name == 0 as Ptr:
+        return 0 as Ptr
+    let argv: Ptr = ptr_calloc(4, 8 as U64)
+    when argv == 0 as Ptr:
+        return 0 as Ptr
+    *(argv as *Ptr) = "/bin/sh" as Ptr
+    *(ptr_add(argv, 8) as *Ptr) = "-c" as Ptr
+    *(ptr_add(argv, 16) as *Ptr) = command
+    *(ptr_add(argv, 24) as *Ptr) = 0 as Ptr
+    let mc: Ptr = mcp_open("/bin/sh" as Ptr, argv, name)
+    ptr_free(argv)
+    return mc
+
+# 起一个服务器并登记。失败回 -1；调用方可以继续起别的服务器（一个坏服务器不拖垮整组）。
+fn broker_start(b: Ptr, name: Ptr, command: Ptr, timeout_ms: I32, stateful: U8) -> I32:
+    when b == 0 as Ptr || name == 0 as Ptr || command == 0 as Ptr:
+        return -1
+    let mc: Ptr = broker_open_command_log(b, command, name)
+    when mc == 0 as Ptr:
+        return -1
+    when broker_add_ex(b, name, mc, command, timeout_ms, stateful) == 0:
+        return 0
+    mcp_close(mc)
+    return -1
+
+# 逐工具行的绑定：invoke_fn 拿到 name 后回注册表取这一格。
+view McpToolBind:
+    broker: Ptr @ 0
+    server: Ptr @ 8
+    tool:   Ptr @ 16
+    next:   Ptr @ 24
+const MCP_TOOL_BIND_SIZE = 32
+
+# 把 MCP 的 image content（base64）落成工作区工件，回绝对路径（调用方 tool_heap_free）。
+fn broker_launch_flags(b: Ptr, allowed_mcp: Ptr) -> Ptr:
+    # 白名单口径与 SubagentProfile 一致：**0/空 = 一个都不给**（不是「全都给」）。
+    # 反过来的话，任何没写 allowed_mcp 的 profile 都会把父进程的全部 MCP 服务器
+    # 连同它们的命令一起交给子代理 —— 那是把能力边界反过来开。
+    when b == 0 as Ptr || allowed_mcp == 0 as Ptr:
+        return 0 as Ptr
+    let v: McpBroker = *(b as *McpBroker)
+    let cur: Ptr = v.head
+    let n: I32 = 0
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let e: McpServerEntry = *(cur as *McpServerEntry)
+        # 没有 command 的服务器（测试里手工 add 的）没法在子进程里重启，跳过
+        when e.command != 0 as Ptr:
+            when tool_list_has(allowed_mcp, e.name) == 1:
+                n = n + 2
+        cur = e.next
+    when n == 0:
+        return 0 as Ptr
+    let av: Ptr = ptr_calloc((n + 1) as U64, 8 as U64)
+    when av == 0 as Ptr:
+        return 0 as Ptr
+    let k: I32 = 0
+    cur = v.head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let e: McpServerEntry = *(cur as *McpServerEntry)
+        when e.command != 0 as Ptr:
+            when tool_list_has(allowed_mcp, e.name) == 1:
+                # 子进程按 `name=command` 解析（同 --mcp 的 CLI 形状）
+                let pair: Ptr = hub_format("%s=%s" as Ptr, e.name, e.command)
+                *(ptr_add(av, k * 8) as *Ptr) = "--mcp" as Ptr
+                k = k + 1
+                *(ptr_add(av, k * 8) as *Ptr) = pair
+                k = k + 1
+        cur = e.next
+    return av
+
+# broker_launch_flags 的释放口：pair 串是 hub_format 建的 arena 串，这里只放数组，
+# 与 subagent_argv_merge 的口径一致（arena 串随本轮回收，数组才是本轮要放掉的）。
+fn broker_launch_free(av: Ptr):
+    when av == 0 as Ptr:
+        return
+    ptr_free(av)
+    return
+
+fn broker_write_image(ctx: Ptr, server: Ptr, tool: Ptr, b64: Ptr, mime: Ptr) -> Ptr:
+    when b64 == 0 as Ptr || hub_strlen(b64) == 0:
+        return 0 as Ptr
+    let sl: HubSlice = base64_decode(b64)
+    when sl.data == 0 as Ptr || slice_len(sl) <= 0:
+        slice_free(sl)
+        return 0 as Ptr
+    let cx: ToolCtx = *(ctx as *ToolCtx)
+    let dir1: Ptr = hub_format("%s/.agent" as Ptr, cx.workspace)
+    let dir2: Ptr = hub_format("%s/.agent/mcp" as Ptr, cx.workspace)
+    hub_mkdir(dir1, 493 as U32)
+    hub_mkdir(dir2, 493 as U32)
+    let ext: Ptr = "bin" as Ptr
+    when mime != 0 as Ptr:
+        when hub_str_eq(mime, "image/png" as Ptr) == true:
+            ext = "png" as Ptr
+        else:
+            when hub_str_eq(mime, "image/jpeg" as Ptr) == true:
+                ext = "jpg" as Ptr
+            else:
+                when hub_str_eq(mime, "image/webp" as Ptr) == true:
+                    ext = "webp" as Ptr
+    let seq: I32 = tool_ctx_next_seq(ctx)
+    let rel: Ptr = hub_format(".agent/mcp/%s_%s_%d.%s" as Ptr, server, tool, seq, ext)
+    let unit: Ptr = ptr_calloc(1, 8 as U64)
+    when unit == 0 as Ptr:
+        slice_free(sl)
+        return 0 as Ptr
+    let prc: I32 = tool_path_resolve_into(cx.workspace, rel, unit)
+    when prc != TOOL_ERR_OK:
+        ptr_free(unit)
+        slice_free(sl)
+        return 0 as Ptr
+    let abs: Ptr = *(unit as *Ptr)
+    ptr_free(unit)
+    let fh: Ptr = hub_fopen(hub_from_cstr(abs), "wb" as Ptr)
+    when fh == 0 as Ptr:
+        tool_heap_free(abs)
+        slice_free(sl)
+        return 0 as Ptr
+    let sv: HubSlice = sl
+    hub_fwrite(sv.data, 1 as U64, slice_len(sl) as U64, fh)
+    hub_fclose(fh)
+    slice_free(sl)
+    return abs
+
+# 把 McpCallResult 归一化成 ToolResult：isError、text、image 落盘、structured。
+# tool_mcp 网关和逐工具行共用这一条，避免两处结果语义漂移。
+fn broker_result_to_tool(ctx: Ptr, server: Ptr, tool: Ptr, got: Ptr) -> Ptr:
+    when got == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_CALL, "MCP 调用失败或无响应" as Ptr)
+    let mr: McpCallResult = *(got as *McpCallResult)
+    let out: Ptr = 0 as Ptr
+    when mr.is_error != 0:
+        let msg: Ptr = mr.text
+        when msg == 0 as Ptr:
+            msg = "MCP 工具返回错误，但没有错误文本" as Ptr
+        out = tool_result_fail(TOOL_ERR_CALL, msg)
+    else:
+        let body: Ptr = mr.text
+        let art: Ptr = 0 as Ptr
+        when mr.image != 0 as Ptr:
+            art = broker_write_image(ctx, server, tool, mr.image, mr.mime)
+            when art != 0 as Ptr:
+                let line: Ptr = hub_format("MCP 图片已保存：%s" as Ptr, art)
+                when body != 0 as Ptr:
+                    body = hub_format("%s\n%s" as Ptr, body, line)
+                else:
+                    body = line
+            else:
+                when body != 0 as Ptr:
+                    body = hub_format("%s\nMCP 图片解码/落盘失败" as Ptr, body)
+                else:
+                    body = "MCP 图片解码/落盘失败" as Ptr
+        when mr.structured != 0 as Ptr:
+            when body != 0 as Ptr:
+                body = hub_format("%s\n%s" as Ptr, body, mr.structured)
+            else:
+                body = mr.structured
+        when body == 0 as Ptr:
+            body = "(MCP 工具没有返回文本)" as Ptr
+        out = tool_result_text(body)
+        when art != 0 as Ptr:
+            tool_result_set_artifact(out, art, mr.mime)
+            tool_heap_free(art)
+    mcp_call_result_free(got)
+    when out == 0 as Ptr:
+        out = tool_result_fail(TOOL_ERR_ROW, 0 as Ptr)
+    return out
+
+# 重启一个 unhealthy 的服务器：关旧客户端，按 entry.command 重新起。
+fn broker_restart(b: Ptr, e: Ptr) -> I32:
+    when e == 0 as Ptr:
+        return -1
+    let ev: McpServerEntry = *(e as *McpServerEntry)
+    when ev.command == 0 as Ptr:
+        return -1
+    when ev.client != 0 as Ptr:
+        mcp_close(ev.client)
+        ev.client = 0 as Ptr
+    let mc: Ptr = broker_open_command(ev.command, ev.name)
+    when mc == 0 as Ptr:
+        ev.healthy = 0 as U8
+        *(e as *McpServerEntry) = ev
+        return -1
+    ev.client = mc
+    ev.healthy = 1 as U8
+    *(e as *McpServerEntry) = ev
+    return 0
+
+# 调一个服务器上的工具；返回 McpCallResult*（调用方 mcp_call_result_free）。
+# unhealthy 时先重启；调用失败把健康位清零，下一次调用再重启。
+fn broker_call(b: Ptr, server: Ptr, tool: Ptr, args_json: Ptr) -> Ptr:
+    let e: Ptr = broker_find(b, server)
+    when e == 0 as Ptr:
+        return 0 as Ptr
+    let ev: McpServerEntry = *(e as *McpServerEntry)
+    when ev.client == 0 as Ptr || ev.healthy == 0:
+        when broker_restart(b, e) != 0:
+            return 0 as Ptr
+        ev = *(e as *McpServerEntry)
+    let got: Ptr = mcp_call_ex_timeout(ev.client, tool, args_json, ev.timeout_ms)
+    when got == 0 as Ptr:
+        broker_set_healthy(e, 0 as U8)
+    return got
+
+# 有状态服务器按 session id 选客户端；无状态服务器直接走共享客户端。
+# 失败时把该 session 的客户端关掉并摘链，下一次调用重新起。
+fn broker_call_session(b: Ptr, server: Ptr, sid: Ptr, tool: Ptr, args_json: Ptr) -> Ptr:
+    let e: Ptr = broker_find(b, server)
+    when e == 0 as Ptr:
+        return 0 as Ptr
+    let ev: McpServerEntry = *(e as *McpServerEntry)
+    when ev.stateful == 0:
+        return broker_call(b, server, tool, args_json)
+    let key: Ptr = sid
+    when key == 0 as Ptr:
+        key = "default" as Ptr
+    let cur: Ptr = ev.sessions
+    let client: Ptr = 0 as Ptr
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let sv: McpSessionClient = *(cur as *McpSessionClient)
+        when hub_str_eq(sv.sid, key) == true:
+            client = sv.client
+            break
+        cur = sv.next
+    when client == 0 as Ptr:
+        let mc: Ptr = broker_open_command(ev.command, ev.name)
+        when mc == 0 as Ptr:
+            return 0 as Ptr
+        let n: Ptr = tool_heap_zero(MCP_SESSION_CLIENT_SIZE)
+        when n == 0 as Ptr:
+            mcp_close(mc)
+            return 0 as Ptr
+        let nv: McpSessionClient
+        nv.next = ev.sessions
+        nv.sid = tool_heap_dup_text(key)
+        nv.client = mc
+        *(n as *McpSessionClient) = nv
+        when nv.sid == 0 as Ptr:
+            mcp_close(mc)
+            tool_heap_free(n)
+            return 0 as Ptr
+        ev.sessions = n
+        *(e as *McpServerEntry) = ev
+        client = mc
+    let got: Ptr = mcp_call_ex_timeout(client, tool, args_json, ev.timeout_ms)
+    when got == 0 as Ptr:
+        # 摘掉坏掉的 session 客户端
+        let prev: Ptr = 0 as Ptr
+        let c2: Ptr = ev.sessions
+        loop:
+            when c2 == 0 as Ptr:
+                break
+            let sv2: McpSessionClient = *(c2 as *McpSessionClient)
+            when sv2.client == client:
+                when prev == 0 as Ptr:
+                    ev.sessions = sv2.next
+                else:
+                    let pv: McpSessionClient = *(prev as *McpSessionClient)
+                    pv.next = sv2.next
+                    *(prev as *McpSessionClient) = pv
+                *(e as *McpServerEntry) = ev
+                mcp_close(sv2.client)
+                when sv2.sid != 0 as Ptr:
+                    tool_heap_free(sv2.sid)
+                tool_heap_free(c2)
+                break
+            prev = c2
+            c2 = sv2.next
+    return got
+
+# 逐工具行的 invoke_fn：从注册表拿 bind，再用原始 JSON arguments 转发。
+fn mcp_tool_invoke(ctx: Ptr, name: Ptr, args: Ptr) -> Ptr:
+    let row: Ptr = agent_tool_find_ops(name)
+    when row == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_NOTFOUND, "MCP 工具行不存在" as Ptr)
+    let bind: Ptr = agent_tool_row_bind(row)
+    when bind == 0 as Ptr:
+        return tool_result_fail(TOOL_ERR_ROW, "MCP 工具行没有 bind" as Ptr)
+    let bv: McpToolBind = *(bind as *McpToolBind)
+    let raw: Ptr = tool_ctx_raw_args(ctx)
+    when raw == 0 as Ptr:
+        raw = "{}" as Ptr
+    let sid: Ptr = session_id(tool_ctx_session(ctx))
+    let got: Ptr = broker_call_session(bv.broker, bv.server, sid, bv.tool, raw)
+    return broker_result_to_tool(ctx, bv.server, bv.tool, got)
+
+# 把服务器的 tools/list 逐条注册成 mcp.<server>.<tool> 行。
+# 返回注册成功的条数；重复/超限的行跳过，不影响其它工具。
+fn broker_register_tools(b: Ptr, server: Ptr) -> I32:
+    let e: Ptr = broker_find(b, server)
+    when e == 0 as Ptr:
+        return 0
+    let c: Ptr = broker_entry_client(e)
+    let tl: Ptr = mcp_tools(c)
+    when tl == 0 as Ptr:
+        return 0
+    let m: Ptr = json_decode(tl, hub_strlen(tl))
+    when m == 0 as Ptr:
+        return 0
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    let resh: U64 = ir_map_find(a, root, "result" as Ptr)
+    let toolsh: U64 = ir_map_find(a, resh, "tools" as Ptr)
+    let n: I32 = ir_child_count(a, toolsh) as I32
+    let i: I32 = 0
+    let registered: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let item: U64 = ir_child_at(a, toolsh, i)
+        when ir_kind(a, item) == IR_KIND_MAP:
+            let nh: U64 = ir_map_find(a, item, "name" as Ptr)
+            let name: Ptr = ir_text_of(a, nh)
+            when name != 0 as Ptr && hub_strlen(name) > 0:
+                let dh: U64 = ir_map_find(a, item, "description" as Ptr)
+                let desc: Ptr = ir_text_of(a, dh)
+                let sh: U64 = ir_map_find(a, item, "inputSchema" as Ptr)
+                let schema: Ptr = 0 as Ptr
+                when sh != 0 as U64:
+                    schema = mcp_json_of(a, sh)
+                let full: Ptr = hub_format("mcp.%s.%s" as Ptr, server, name)
+                let bind: Ptr = tool_heap_zero(MCP_TOOL_BIND_SIZE)
+                when bind != 0 as Ptr:
+                    let bv: McpToolBind
+                    bv.broker = b
+                    bv.server = tool_heap_dup_text(server)
+                    bv.tool = tool_heap_dup_text(name)
+                    bv.next = 0 as Ptr
+                    *(bind as *McpToolBind) = bv
+                    when bv.server != 0 as Ptr && bv.tool != 0 as Ptr:
+                        let rc: I32 = agent_tool_register_ex(full, desc, schema,
+                            RISK_EXEC, APPROVE_ALWAYS, TOOL_ORIGIN_MCP,
+                            TOOL_EFFECT_EXEC, TOOL_EVIDENCE_NONE,
+                            TOOL_PROGRESS_ACTION, TOOL_PARALLEL_NO, 0,
+                            0, mcp_tool_invoke, bind)
+                        when rc == TOOL_ERR_OK:
+                            registered = registered + 1
+                            let bb: McpBroker = *(b as *McpBroker)
+                            let bvv: McpToolBind = *(bind as *McpToolBind)
+                            bvv.next = bb.binds
+                            *(bind as *McpToolBind) = bvv
+                            bb.binds = bind
+                            *(b as *McpBroker) = bb
+                        else:
+                            tool_heap_free(bv.server)
+                            tool_heap_free(bv.tool)
+                            tool_heap_free(bind)
+                            when schema != 0 as Ptr:
+                                tool_heap_free(schema)
+                    else:
+                        tool_heap_free(bv.server)
+                        tool_heap_free(bv.tool)
+                        tool_heap_free(bind)
+                        when schema != 0 as Ptr:
+                            tool_heap_free(schema)
+                else:
+                    when schema != 0 as Ptr:
+                        tool_heap_free(schema)
+        i = i + 1
+    ir_model_free(m)
+    ptr_free(m)
+    return registered
