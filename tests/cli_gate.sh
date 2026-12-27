@@ -32,7 +32,13 @@ ROOT=$(pwd)
 #               ★必须正斜杠：反斜杠一旦嵌进 python -c 的源码字符串，\b/\t
 #               会被当转义序列吃掉（E:\bshubit → E:+退格+shubit），open 必败。
 W="$BSH_TEMP/bs_cli_gate"
-W_PE="/tmp/bs_cli_gate"
+# W_PE 是传给 bin/bs / bin/bsagent 的「运行时路径」：Windows 上用 /tmp/... 让
+# bscc_w_path 映射到 %TEMP%（= $W）；Linux 原生没有这层映射，必须直接给 $W，
+# 否则 CLI 写 /tmp/bs_cli_gate 而门禁检查 $W，目录/索引/缺模型三档全假红。
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) W_PE="/tmp/bs_cli_gate" ;;
+    *) W_PE="$W" ;;
+esac
 W_WIN="${BSH_TEMP_WIN//\\//}/bs_cli_gate"
 mkdir -p "$W"
 case "$(uname -s)" in

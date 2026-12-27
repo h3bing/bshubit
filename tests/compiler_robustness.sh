@@ -141,7 +141,7 @@ fi
 # TEMP/TMP 指向一个**根本不存在**的目录也必须照跑。旧写法这里会回
 # 「无法建临时文件」——用户什么都没做错却用不了 --run，且 --backend gcc 会被
 # 静默换成 libtcc。★Linux 侧 --run 仍走 TMP_DIR（编译期常量），本条主要钉 Windows。
-BADTMP="$REPO_ROOT/.temp/rob_no_such_tmp"
+BADTMP="$BSH_ROOT/.temp/rob_no_such_tmp"
 rm -rf "$BADTMP"
 if command -v cygpath >/dev/null 2>&1; then BADTMPW=$(cygpath -w "$BADTMP"); else BADTMPW="$BADTMP"; fi
 printf 'fn main() -> I32:\n    return 0\n' > "$TMP/good.bs"

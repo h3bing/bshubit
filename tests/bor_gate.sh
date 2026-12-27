@@ -15,6 +15,15 @@ rc=$?
 got="$(printf '%s\n' "$out" | grep -E '^bor\.[a-z]+ (ok|fail)$')"
 want="$(cat "$EXPECT" 2>/dev/null)"
 
+# 金标自身不许有重复判线：重复行会让同一条判线重复匹配，掩盖「多一件漂移」
+#（2026-12-27 合并实测：本地与远端各补了 bor.bsclient / bor.guimcp 两行，
+#  金标出现两份同判线，逐行对表仍全绿 —— 正是 §118 那一族）。
+dup="$(printf '%s\n' "$want" | grep -v '^[[:space:]]*$' | sort | uniq -d)"
+if [ -n "$dup" ]; then
+    printf 'FAIL bor: 金标有重复判线：%s\n' "$dup"
+    exit 1
+fi
+
 if [ ! -f "$EXPECT" ]; then
     echo "FAIL bor_gate: 金标 $EXPECT 不存在（欠账）"
     exit 1
