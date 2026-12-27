@@ -38270,3 +38270,38 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   不是「跑挂了」；判活要看 `ps -W | grep bshost` 与日志mtime，不要看日志长度。
 - 教训二：calloc 零填充不是免费的正确性 —— 尾支漏写字节时它把
   「写出错值」降级成「写出 0」，日志零报错，靠长度无关性才露馅。
+
+## §434 批3.3 否决记录：dxf_to_svg 迁 dv_to_svg 非行为等价——金标把渲染器词汇表逐值钉死
+
+- 现象（2026-12-27 实施前分析）：按 `plans/vector_unify.md` 批3.3 准备把
+  `dxf_to_svg`（dxf.bs:3636）重写为 dv 图层次（dv_path_owned + dv_to_svg）。
+  动笔前通读 `tests/cases/dxf_codec.bs` 的 `dx.svg.*`/`dx.n.*` 断言
+  （163-203 行，约 25 条），发现该输出不是计划预判的「格式化差异」面，
+  而是被逐值钉死的**渲染器契约**——字面迁移会引入行为差异。
+- 证据（dxf_codec.bs 行号）：
+  - 画布：`viewBox='0 0 800 600'`（163）——`dv_to_svg` 硬编码 DV_CANVAS=256、
+    边距 4、无 y 翻转（doc_vector.bs `dv_svg_walk`/`dv_to_svg`）；
+  - 元素词汇：`<line>`==8、`<circle>`==7、`<path>`==7、`<text>`==3（164）——
+    dv 节点形状只有 g/p/tx/im 四类（doc_vector.bs 头注 18-28），无 line/circle；
+  - 渲染器专有属性：`data-layer='...'`（187/195/197/203）、
+    `stroke-dasharray='19.200 9.600'`（165/191）、
+    `text-anchor='middle'`/`dominant-baseline='middle'`/`rotate(-15.000`（168）——
+    dv 节点键 t/tf/d/fill/stroke/sw/rule/kids 一个都装不下；
+  - 路径语法：dxf 发射器在路径数据里发 `A` 弧命令（dxf.bs:2219、2363；
+    测试钉 ` A `==3，170）——dv 路径语法只认 M/L/C/Q/Z，
+    `dv_segments`/`dv_bounds` 解析会静默丢弃 A 段 ⇒ 包围盒错 ⇒ 视口错；
+  - 数格式：`%.3f` 定长三位（`dxf_sv_num` dxf.bs:1569，`stroke-width='2.400'`、
+    `x2='800.000'`、`108.828 444.208`（199/187））vs `dv_fmt` 两位去尾零——
+    这一条是格式化差异，可接受；但上面四条不是。
+- 处置：按批3 自身硬约束「格式化差异允许、行为差异禁止」与验收条款
+  「发现行为差异按 bug.md § 归档」，**批3.3 字面方案否决不实施**。
+  批3 落地的去重 = 矩阵内核（`dxf_mat_mul`→`dv_mat_mul`、
+  `dxf_det`/`dxf_uniform_scale`→`dv_mat_det`/`dv_mat_uniform_scale`，
+  dxf 侧留 DX_CURM 薄包装），dxf_codec 全绿、金标零字节变化。
+  dxf 的 SVG 文本生成器与 `dv_to_svg` 定性为「渲染器 vs 序列化器」的分工：
+  词汇表/画布/精度是渲染契约，不是重复实现；真要统一需把 dv 扩成富场景图
+  （dasharray/data-layer/文本变换/元素类型/画布参数化），属新计划。
+- 教训：计划写于静态源码阅读，未通读金标断言的逐值面；
+  「格式化 vs 行为」的边界要在金标断言里逐条数出来，
+  不能靠函数头注释推断（dxf.bs 头注只说「渲染 800×600 SVG」，
+  说不出词汇表与属性面）。

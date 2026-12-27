@@ -86,12 +86,17 @@
 2. `dxf_det`/`dxf_uniform_scale`/`dxf_abs` 的数学体上移 doc_vector
    （`dv_mat_det`/`dv_mat_uniform_scale`），dxf 侧保留读 `DX_CURM` 的薄包装
    （1795/2130/2192/2253/2349/2368 共 6 个读点）。
-3. `dxf_to_svg`(3676) 重写为 dv 图层次（`dv_path_owned` + `dv_to_svg`）：dxf 发射器
-   本就在拼 SVG 路径文本（"M "/"L "/"C "），迁移面 = 包成 dv 节点 + 组变换走
-   `dv_fig_walk` 式递归。**输出格式化差异**（dv_fmt 两位小数 vs dxf 现格式）⇒
-   金标需审查性更新，逐案过目，不允许盲目刷新。
+3. ~~`dxf_to_svg`(3676) 重写为 dv 图层次（`dv_path_owned` + `dv_to_svg`）~~
+   ——**已否决，不实施**。落地前通读 `tests/cases/dxf_codec.bs` 金标断言，发现
+   dxf 的 SVG 输出是**渲染器**（800×600 画布、line/circle/path/text 语义元素、
+   data-layer/dasharray/text-anchor/rotate 属性、A 弧命令、%.3f 格式），而
+   dv_to_svg 是**序列化器**（DV_CANVAS=256、无 y-flip、节点形状装不下上述属性、
+   dv_segments/dv_bounds 静默丢 A 弧段）。字面迁移会改变元素计数与坐标值——
+   属行为差异，违反本计划硬约束「格式化差异允许、行为差异禁止」。否决证据
+   五类已归档 bug.md §434。真正统一需把 dv 扩成富场景图（新计划，另立）。
 
-验证：`dxf_codec` 全绿 + 金标 diff 逐案审查记录。批 3 单独 commit。
+验证：`dxf_codec` 全绿 + 金标审查记录在案（本批落地 = 矩阵内核去重，零金标字节
+变化；金标 diff 为空，无需逐案审查）。批 3 单独 commit。
 
 ## 四、明确不做（写进计划防止再盘点）
 
@@ -113,8 +118,9 @@
 
 ## 六、验收清单
 
-- [ ] 批 1：pdf 相关子集全绿，输出字节 diff 为空
-- [ ] 批 2：svg/font 相关子集全绿，输出字节 diff 为空
-- [ ] 批 3：dxf_codec 绿，金标审查记录在案
+- [x] 批 1：pdf 相关子集全绿，输出字节 diff 为空（eb3d086）
+- [x] 批 2：svg/font 相关子集全绿，输出字节 diff 为空（deec733）
+- [x] 批 3：dxf_codec 绿（矩阵内核去重落地，金标 diff 为空；批3.3 图层次迁移
+      否决，证据 bug.md §434）
 - [ ] 全量 `tests/run.sh` 绿
-- [ ] 若批 3 发现行为差异（非格式化），按 bug.md § 编号归档证据
+- [x] 若批 3 发现行为差异（非格式化），按 bug.md § 编号归档证据（§434 已归档）
