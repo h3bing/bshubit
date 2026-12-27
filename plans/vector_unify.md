@@ -122,5 +122,6 @@
 - [x] 批 2：svg/font 相关子集全绿，输出字节 diff 为空（deec733）
 - [x] 批 3：dxf_codec 绿（矩阵内核去重落地，金标 diff 为空；批3.3 图层次迁移
       否决，证据 bug.md §434）
-- [ ] 全量 `tests/run.sh` 绿
+- [x] 全量 `tests/run.sh` 绿（2026-12-27：SCOPE=465，PASS 421 + FAIL 0 + SKIPPED 44，
+      与 §433 基线守恒）
 - [x] 若批 3 发现行为差异（非格式化），按 bug.md § 编号归档证据（§434 已归档）
