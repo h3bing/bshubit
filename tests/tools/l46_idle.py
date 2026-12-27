@@ -78,7 +78,10 @@ def main():
     defs = []  # (file_rel, name, lineno)
     for path in files:
         rel = os.path.relpath(path, REPO)
-        if not (rel.split(os.sep)[0] in LAYERS or rel in DEF_FILES_EXTRA):
+        # 基线键统一用正斜杠：Windows 下 relpath 出反斜杠，不归一会让基线里
+        # `L4-domain/...` 的条目全部失配成「基线外新增」假红（实测 366 条假 FAIL）。
+        rel_key = rel.replace(os.sep, '/')
+        if not (rel.split(os.sep)[0] in LAYERS or rel_key in DEF_FILES_EXTRA):
             continue
         with open(path, 'r', encoding='utf-8', errors='replace') as fh:
             for ln, line in enumerate(fh, 1):
@@ -86,7 +89,7 @@ def main():
                     continue
                 m = DEF_RE.match(line)
                 if m:
-                    defs.append((rel, m.group(1), ln))
+                    defs.append((rel_key, m.group(1), ln))
 
     # 先建「名字 → 出现次数（跳过注释行，含定义行）」
     counts = {}

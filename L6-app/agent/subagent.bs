@@ -292,11 +292,12 @@ fn subagent_close(sa: Ptr) -> Void:
 fn subagent_kill(sa: Ptr):
     when sa == 0 as Ptr:
         return
-    let v: SubAgent = *(sa as *SubAgent)
-    v.killed = 1 as U8
-    *(sa as *SubAgent) = v
-    when v.sub != 0 as Ptr:
-        subproc_kill(v.sub)
+    # 只定向写 killed 字节（@97），绝不整结构写回：
+    # 工作线程同时在写 err/next_id/approve_*，整结构覆盖会把对方字段盖回旧值。
+    ptr_write_u8(ptr_add(sa, 97 as I32), 1 as U8)
+    let sub: Ptr = (*(sa as *SubAgent)).sub
+    when sub != 0 as Ptr:
+        subproc_kill(sub)
     return
 
 # 设置绝对墙钟截止（毫秒）；<=0 表示不限。子任务超时后 subagent_read_line
@@ -304,9 +305,7 @@ fn subagent_kill(sa: Ptr):
 fn subagent_set_deadline(sa: Ptr, timeout_ms: I32):
     when sa == 0 as Ptr || timeout_ms <= 0:
         return
-    let v: SubAgent = *(sa as *SubAgent)
-    v.deadline_ms = hub_time_millis() + timeout_ms as I64
-    *(sa as *SubAgent) = v
+    ptr_write_i64(ptr_add(sa, 32 as I32), hub_time_millis() + timeout_ms as I64)
     return
 
 fn subagent_err(sa: Ptr) -> I32:
@@ -316,41 +315,26 @@ fn subagent_err(sa: Ptr) -> I32:
 
 # 取一整行（不含换行）；读不到回 0。调用方 tool_heap_free。
 fn subagent_read_line(sa: Ptr) -> Ptr:
-    let v: SubAgent = *(sa as *SubAgent)
     let tries: I32 = 0
     loop:
-        # 每次循环重读堆上的 sub：subagent_kill 可能在本函数阻塞期间把堆上的
-        # sub 置 0；本地副本 v.sub 还是旧指针，只查本地会一直转到 30 分钟。
+        # 每次循环重读堆上的字段：subagent_kill/set_deadline 可能在本函数等待期间更新它们；
+        # 只查本地副本会漏掉取消/新截止时间。错误码也只定向写 err（@28），不整结构回写。
         let cur: SubAgent = *(sa as *SubAgent)
-        when cur.sub == 0 as Ptr:
-            let w0: SubAgent = *(sa as *SubAgent)
-            w0.err = SUBAGENT_ERR_READ
-            *(sa as *SubAgent) = w0
+        when cur.sub == 0 as Ptr || cur.killed != 0:
+            ptr_write_i32(ptr_add(sa, 28 as I32), SUBAGENT_ERR_READ)
             return 0 as Ptr
-        # 取消位（D-40 收口）：主线程 `subagent_kill` 只置这一位并杀子进程，
-        # 绝不跨线程关 fd —— 读环在这里看到就退出。写回必须**重新读一份**，
-        # 否则会把刚置的 `killed` 用入口那份旧副本盖掉。
-        when cur.killed != 0:
-            let wk: SubAgent = *(sa as *SubAgent)
-            wk.err = SUBAGENT_ERR_READ
-            *(sa as *SubAgent) = wk
+        when cur.deadline_ms > 0 as I64 && hub_time_millis() > cur.deadline_ms:
+            ptr_write_i32(ptr_add(sa, 28 as I32), SUBAGENT_ERR_TIMEOUT)
             return 0 as Ptr
-        when v.deadline_ms > 0 as I64 && hub_time_millis() > v.deadline_ms:
-            let wd: SubAgent = *(sa as *SubAgent)
-            wd.err = SUBAGENT_ERR_TIMEOUT
-            *(sa as *SubAgent) = wd
-            return 0 as Ptr
-        let line: Ptr = linebuf_pop(v.lb)
+        let line: Ptr = linebuf_pop(cur.lb)
         when line != 0 as Ptr:
             return line
         when tries >= SA_READ_TRIES:
-            let wt: SubAgent = *(sa as *SubAgent)
-            wt.err = SUBAGENT_ERR_READ
-            *(sa as *SubAgent) = wt
+            ptr_write_i32(ptr_add(sa, 28 as I32), SUBAGENT_ERR_READ)
             return 0 as Ptr
-        let n: I32 = subproc_read(v.sub, linebuf_write_ptr(v.lb), linebuf_room(v.lb))
+        let n: I32 = subproc_read(cur.sub, linebuf_write_ptr(cur.lb), linebuf_room(cur.lb))
         when n > 0:
-            linebuf_commit(v.lb, n)
+            linebuf_commit(cur.lb, n)
         else:
             hub_sleep_ms(20 as U32)
         tries = tries + 1
@@ -363,22 +347,17 @@ fn subagent_ask(sa: Ptr, demand: Ptr) -> I32:
         return 0
     let v: SubAgent = *(sa as *SubAgent)
     when v.approve_policy == 0 as U8 || v.approve_fn == 0:
-        let d0: SubAgent = *(sa as *SubAgent)
-        d0.approve_denies = d0.approve_denies + 1
-        *(sa as *SubAgent) = d0
+        ptr_write_i32(ptr_add(sa, 72 as I32), v.approve_denies + 1)
         return 0
-    let a0: SubAgent = *(sa as *SubAgent)
-    a0.approve_asks = a0.approve_asks + 1
-    *(sa as *SubAgent) = a0
+    ptr_write_i32(ptr_add(sa, 68 as I32), v.approve_asks + 1)
     # 经**局部视图**的字段调用（tool_guard 的 cx.approve_fn 同一写法）：
     # 从指针解引用上直接调 fn 字段会跳到垃圾地址（实测 0xffffff00）
     let vv: SubAgent = *(sa as *SubAgent)
     let rc: I32 = vv.approve_fn(vv.approve_uctx, vv.approve_ctx, demand)
     when rc == 0:
         return 1
-    let d1: SubAgent = *(sa as *SubAgent)
-    d1.approve_denies = d1.approve_denies + 1
-    *(sa as *SubAgent) = d1
+    let vd: SubAgent = *(sa as *SubAgent)
+    ptr_write_i32(ptr_add(sa, 72 as I32), vd.approve_denies + 1)
     return 0
 
 # 发一条请求并等 id 对应的响应（通知跳过）。params_json=0 表示不带 params。
@@ -391,11 +370,9 @@ fn subagent_call(sa: Ptr, method: Ptr, params_json: Ptr) -> Ptr:
         return 0 as Ptr
     let v: SubAgent = *(sa as *SubAgent)
     let id: I32 = v.next_id
-    # 写回重新读一份：`subagent_kill` 可能在两行之间置了 `killed`，
-    # 用入口那份旧副本写回会把取消位盖掉。
-    let v1: SubAgent = *(sa as *SubAgent)
-    v1.next_id = id + 1
-    *(sa as *SubAgent) = v1
+    # 只定向写 next_id（@8）：`subagent_kill`/`set_deadline` 并发改别的字节，
+    # 整结构写回会把它们盖掉。
+    ptr_write_i32(ptr_add(sa, 8 as I32), id + 1)
     let req: Ptr = 0 as Ptr
     when params_json == 0 as Ptr:
         req = hub_format("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\"}\n" as Ptr, id, method) as Ptr
@@ -724,6 +701,12 @@ fn subagent_ws_copy(src: Ptr, dst: Ptr, depth: I32) -> I32:
     hub_closedir(d)
     return n
 
+let WS_ISO_SEQ: I32 = 0
+
+# 返回 **Tier-2 真堆** 的隔离目录路径，调用方负责 tool_heap_free（旧版返回 arena
+# 的 hub_format 串，跨帧后失效，交给 task_table_free 的 tool_heap_free 又被跨层拒收）。
+# 目录用原子 mkdir 抢占：首候选仍是 `<a2>/<tag>`（保留既有布局习惯），并发或重名占用时
+# 自动退到 `<tag>-<pid>-<seq>`，两个 isolated 任务不再写同一副本、互相覆盖/合并。
 fn subagent_ws_isolate(ws: Ptr, tag: Ptr) -> Ptr:
     when ws == 0 as Ptr || tag == 0 as Ptr:
         return 0 as Ptr
@@ -732,9 +715,19 @@ fn subagent_ws_isolate(ws: Ptr, tag: Ptr) -> Ptr:
     hub_mkdir(a1, 493 as U32)
     hub_mkdir(a2, 493 as U32)
     let iso: Ptr = hub_format("%s/%s" as Ptr, a2, tag)
-    hub_mkdir(iso, 493 as U32)
+    let made: I32 = hub_mkdir(iso, 493 as U32)
+    let tries: I32 = 0
+    loop:
+        when made == 0 || tries >= 64:
+            break
+        WS_ISO_SEQ = WS_ISO_SEQ + 1
+        iso = hub_format("%s/%s-%d-%d" as Ptr, a2, tag, hub_getpid(), WS_ISO_SEQ)
+        made = hub_mkdir(iso, 493 as U32)
+        tries = tries + 1
+    when made != 0:
+        return 0 as Ptr
     subagent_ws_copy(ws, iso, 0)
-    return iso
+    return tool_heap_dup_text(iso)
 
 fn subagent_ws_merge(iso: Ptr, ws: Ptr) -> I32:
     return subagent_ws_copy(iso, ws, 0)
@@ -839,20 +832,24 @@ fn task_worker(uctx: Ptr) -> Ptr:
     let r: Ptr = subagent_prompt(v.sa, v.sid, v.text, v.goal)
     when v.lock != 0 as Ptr:
         subagent_lock_release(v.lock)
-        v.lock = 0 as Ptr
-        v.lock_done = 1 as U8
     mutex_lock(v.mutex)
     let v2: TaskHandle = *(h as *TaskHandle)
     v2.result = r
     v2.done = 1 as U8
-    v2.state = 1 as U8
-    v2.lock = 0 as Ptr
+    # 取消可能先落了 state=2；晚到的工作线程不许把它改回 1（D-53）。
+    when v2.state != 2 as U8:
+        v2.state = 1 as U8
+    # lock 字符串由句柄持有、task_table_free 统一释放；这里只落 lock_done 位，
+    # 不把 v.lock 置 0（否则 free 时丢掉句柄唯一那份副本指针）。
     v2.lock_done = 1 as U8
     *(h as *TaskHandle) = v2
     cond_broadcast(v2.cond)
     mutex_unlock(v2.mutex)
     return 0 as Ptr
 
+# 句柄所有权约定：sa 由调用方持有（task_table_free 时随任务一并 close）；
+# lock/iso/parent 在句柄内做 Tier-2 深拷贝自有，调用方传入后仍拥有自己的原指针
+# （arena 的 lock 或调用方分配的 iso），跨帧使用与释放都不依赖调用方生命周期。
 fn task_table_run(t: Ptr, sa: Ptr, sid: Ptr, text: Ptr, goal: Ptr, lock: Ptr, iso: Ptr, parent: Ptr, owner: Ptr) -> I32:
     when t == 0 as Ptr || sa == 0 as Ptr:
         return -1
@@ -878,14 +875,15 @@ fn task_table_run(t: Ptr, sa: Ptr, sid: Ptr, text: Ptr, goal: Ptr, lock: Ptr, is
     v.sid = tool_heap_dup_text(sid)
     v.text = tool_heap_dup_text(text)
     v.goal = tool_heap_dup_text(goal)
-    v.lock = lock
+    v.lock = tool_heap_dup_text(lock)
     v.lock_done = 0 as U8
-    v.iso = iso
-    v.parent = parent
+    v.iso = tool_heap_dup_text(iso)
+    v.parent = tool_heap_dup_text(parent)
     v.merged = 0 as U8
     v.owner = tool_heap_dup_text(owner)
     *(h as *TaskHandle) = v
-    when v.mutex == 0 as Ptr || v.cond == 0 as Ptr || v.sid == 0 as Ptr || v.text == 0 as Ptr || v.goal == 0 as Ptr:
+    when v.mutex == 0 as Ptr || v.cond == 0 as Ptr || v.sid == 0 as Ptr || v.text == 0 as Ptr || v.goal == 0 as Ptr || (parent != 0 as Ptr && v.parent == 0 as Ptr) || (iso != 0 as Ptr && v.iso == 0 as Ptr) || (lock != 0 as Ptr && v.lock == 0 as Ptr):
+        subagent_lock_release(lock)
         when v.mutex != 0 as Ptr:
             mutex_free(v.mutex)
         when v.cond != 0 as Ptr:
@@ -893,29 +891,46 @@ fn task_table_run(t: Ptr, sa: Ptr, sid: Ptr, text: Ptr, goal: Ptr, lock: Ptr, is
         tool_heap_free(v.sid)
         tool_heap_free(v.text)
         tool_heap_free(v.goal)
-        subagent_lock_release(lock)
+        tool_heap_free(v.lock)
+        tool_heap_free(v.iso)
+        tool_heap_free(v.parent)
+        tool_heap_free(v.owner)
         tool_heap_free(h)
         return -1
     let tt: TaskTable = *(t as *TaskTable)
     tt.seq = tt.seq + 1
     let id: I32 = tt.seq
+    *(t as *TaskTable) = tt
+    # D-53 竞态根因：原先 thread_start 之后才无锁写回整个 TaskHandle（id/thread/next），
+    # 而工作线程完成时会**在 mutex 下**写回整个 136 字节结构。二者整体赋值交错，
+    # 工作线程那份旧副本会把 id/thread/next 盖成 0 ⇒ run 回 task_id=0、
+    # collect/wait 按 id 找不到、free 时 thread=0 漏 join。
+    # 因此：不可变格（id/next）在起线程前落定，thread 在起线程后持 mutex 写回。
+    v.id = id
+    v.next = tt.head
+    *(h as *TaskHandle) = v
     let th: Ptr = thread_start(task_worker as Ptr, h)
     when th == 0 as Ptr:
+        subagent_lock_release(lock)
         mutex_free(v.mutex)
         cond_free(v.cond)
         tool_heap_free(v.sid)
         tool_heap_free(v.text)
         tool_heap_free(v.goal)
-        subagent_lock_release(lock)
+        tool_heap_free(v.lock)
+        tool_heap_free(v.iso)
+        tool_heap_free(v.parent)
+        tool_heap_free(v.owner)
         tool_heap_free(h)
         return -1
+    mutex_lock(v.mutex)
     let hv: TaskHandle = *(h as *TaskHandle)
-    hv.id = id
     hv.thread = th
-    hv.next = tt.head
     *(h as *TaskHandle) = hv
-    tt.head = h
-    *(t as *TaskTable) = tt
+    mutex_unlock(v.mutex)
+    let tt2: TaskTable = *(t as *TaskTable)
+    tt2.head = h
+    *(t as *TaskTable) = tt2
     return id
 
 # 按 (owner,id) 查：owner 为 0 = 不限定（旧调用/宿主内部清理），否则必须同会话。
@@ -960,12 +975,13 @@ fn task_table_wait(t: Ptr, id: I32, timeout_ms: I32, owner: Ptr) -> Ptr:
         cond_wait(v2.cond, v2.mutex)
     let v3: TaskHandle = *(h as *TaskHandle)
     let r: Ptr = v3.result
-    mutex_unlock(v3.mutex)
+    # 合并回主工作区要在 mutex 下做并落 merged：poll 与 wait 都可能先看到完成，
+    # 若各自无锁改 merged，就会并发复制两次、或后读的覆盖先写的 merged 位。
     when v3.iso != 0 as Ptr && v3.merged == 0:
+        v3.merged = 1 as U8
+        *(h as *TaskHandle) = v3
         subagent_ws_merge(v3.iso, v3.parent)
-        let v4: TaskHandle = *(h as *TaskHandle)
-        v4.merged = 1 as U8
-        *(h as *TaskHandle) = v4
+    mutex_unlock(v3.mutex)
     return r
 
 fn task_table_poll(t: Ptr, id: I32, owner: Ptr) -> Ptr:
@@ -973,26 +989,40 @@ fn task_table_poll(t: Ptr, id: I32, owner: Ptr) -> Ptr:
     when h == 0 as Ptr:
         return 0 as Ptr
     let v: TaskHandle = *(h as *TaskHandle)
-    when v.done == 0:
-        return 0 as Ptr
-    when v.iso != 0 as Ptr && v.merged == 0:
-        subagent_ws_merge(v.iso, v.parent)
-        let v2: TaskHandle = *(h as *TaskHandle)
+    mutex_lock(v.mutex)
+    let v2: TaskHandle = *(h as *TaskHandle)
+    let r: Ptr = v2.result
+    when v2.done != 0 && v2.iso != 0 as Ptr && v2.merged == 0:
         v2.merged = 1 as U8
         *(h as *TaskHandle) = v2
-    return v.result
+        subagent_ws_merge(v2.iso, v2.parent)
+    mutex_unlock(v2.mutex)
+    when v2.done == 0:
+        return 0 as Ptr
+    return r
 
 fn task_table_state(t: Ptr, id: I32, owner: Ptr) -> I32:
     let h: Ptr = task_table_find(t, id, owner)
     when h == 0 as Ptr:
         return -1
-    return (*(h as *TaskHandle)).state as I32
+    let v: TaskHandle = *(h as *TaskHandle)
+    mutex_lock(v.mutex)
+    let st: I32 = (*(h as *TaskHandle)).state as I32
+    mutex_unlock(v.mutex)
+    return st
 
 fn task_table_cancel(t: Ptr, id: I32, owner: Ptr) -> I32:
     let h: Ptr = task_table_find(t, id, owner)
     when h == 0 as Ptr:
         return -1
     let v: TaskHandle = *(h as *TaskHandle)
+    # 先在 mutex 下落 state=2，再杀子进程：若等 join/wait 之后才置 2，worker
+    # 会先把 state 写成 1（done），取消语义反被完成覆盖。
+    mutex_lock(v.mutex)
+    let vc: TaskHandle = *(h as *TaskHandle)
+    vc.state = 2 as U8
+    *(h as *TaskHandle) = vc
+    mutex_unlock(v.mutex)
     subagent_kill(v.sa)
     let deadline: I64 = hub_time_millis() + 2000 as I64
     mutex_lock(v.mutex)
@@ -1003,15 +1033,25 @@ fn task_table_cancel(t: Ptr, id: I32, owner: Ptr) -> I32:
         when hub_time_millis() > deadline:
             break
         cond_wait(v2.cond, v2.mutex)
-    let v3: TaskHandle = *(h as *TaskHandle)
-    v3.state = 2 as U8
-    *(h as *TaskHandle) = v3
-    mutex_unlock(v3.mutex)
+    mutex_unlock(v.mutex)
     return 0
 
 fn task_table_free(t: Ptr):
     when t == 0 as Ptr:
         return
+    # 先对所有未完成任务的子进程发 kill，再统一 join：旧版直接 thread_join，
+    # 一个还在跑的子代理会让 free 挂到 deadline（最长 5~30 分钟）才退出。
+    let cur0: Ptr = (*(t as *TaskTable)).head
+    loop:
+        when cur0 == 0 as Ptr:
+            break
+        let v0: TaskHandle = *(cur0 as *TaskHandle)
+        mutex_lock(v0.mutex)
+        let vd: TaskHandle = *(cur0 as *TaskHandle)
+        mutex_unlock(v0.mutex)
+        when vd.done == 0 as U8 && vd.sa != 0 as Ptr:
+            subagent_kill(vd.sa)
+        cur0 = v0.next
     let cur: Ptr = (*(t as *TaskTable)).head
     loop:
         when cur == 0 as Ptr:
@@ -1023,8 +1063,9 @@ fn task_table_free(t: Ptr):
             subagent_close(v.sa)
         when v.lock != 0 as Ptr:
             subagent_lock_release(v.lock)
-        when v.iso != 0 as Ptr && v.merged == 0 && v.state == 1 as U8:
+        when v.iso != 0 as Ptr && v.merged == 0 as U8 && v.state == 1 as U8 && v.parent != 0 as Ptr:
             subagent_ws_merge(v.iso, v.parent)
+        tool_heap_free(v.lock)
         tool_heap_free(v.iso)
         tool_heap_free(v.parent)
         when v.result != 0 as Ptr:

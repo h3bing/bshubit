@@ -38245,3 +38245,28 @@ modal 由智能页出）；`--window --selfplay` 从 37 项扩到 **42** 项；
   逐字节一致），下游声明与引用自然同名；或在语义层给出带改法的明拒诊断。
   只在 `gen_let` 局部加前缀是半修，会把别的路径留成新的不一致。
 - 临时绕行：`tests/cases/long_lines.bs` 里变量改名 `lng`，缺陷本身未修。
+
+## §433 trust_b64 尾支不写字节：DER 尾部 00 掩盖整条 TLS 1.3 链，ptr_calloc 零填充让它静默
+
+- 现象（2026-12-27 复判）：`tls13_con_gate` 稳定红（26.6s，7 个正路单元全部 -9，
+  RSA verify rc=-85），而 `crypto_trust` 单测 PASS —— 单测绿、端到端红。
+- 根因：`L4-domain/crypto/hub_trust.bs` 的 `trust_b64`（base64 解码进 DER）
+  **两条尾支只算长度不写字节**：`qn==2 && pad==2` 与 `qn==3 && pad==1`
+  分支返回正确的输出长度（oi+1 / oi+2），却没有任何 `ptr_write_u8`。
+  DER 长度 mod 3 ≠ 0 时（签名末 1~2 字节），这些字节落在
+  `ptr_calloc` 的**零填充**里 —— 签名尾部变成 00，RSA 校验 -85。
+  零填充同时是掩盖者：长度对、前段字节对，只有尾字节悄悄为 0，
+  常规单测（短夹具、长度整除）照不出来。
+- 修法：两条尾支补上 `ptr_write_u8`（qn==2 写 1 字节、qn==3 写 2 字节），
+  其余（pad 位校验、dcap 上界）不动。
+- 验证链（全绿后原始日志已清，读数以此条为准）：
+  - dbg_chain 对拍：N/SIG/EM 三档全 YES，verify rc=0 chain OK；
+  - `crypto_trust` 单测 PASS；
+  - `tls13_con_gate` 9/9 PASS（30.1s，真开 openssl s_server 握手）；
+  - 全量 `tests/run.sh`：**SCOPE=465（PASS 421 + FAIL 0 + SKIPPED 44 = 465 ✓）**，
+    0 条 FAIL 行，欠金标 0，~47 分钟。
+- 教训一：**run.sh 绿跑时中途是静默的** —— 只有 `FAIL <name>` 行会在跑的过程中
+  打印，`PASS=n` 汇总与守恒行只在**最后**输出。跑动中 0 字节日志是预期形态，
+  不是「跑挂了」；判活要看 `ps -W | grep bshost` 与日志mtime，不要看日志长度。
+- 教训二：calloc 零填充不是免费的正确性 —— 尾支漏写字节时它把
+  「写出错值」降级成「写出 0」，日志零报错，靠长度无关性才露馅。

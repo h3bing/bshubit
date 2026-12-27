@@ -21,13 +21,32 @@ mqtt_read_server.py — MQTT 读侧门禁用例的「对面」（T-NET-12）。
 
 用法: python3 tests/mqtt_read_server.py <port>
 """
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import os
 import socket
 import sys
 import threading
 
 PORT = int(sys.argv[1])
-MARKER_DIR = sys.argv[2] if len(sys.argv) > 2 else "/tmp/bshu_mqtt_read"
+MARKER_DIR = sys.argv[2] if len(sys.argv) > 2 else str(_TEMP / "bshu_mqtt_read")
 
 # 主动推的 PUBLISH 内容（固定，便于门禁断言）
 PUB_TOPIC = b"bs/topic"

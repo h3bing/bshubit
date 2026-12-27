@@ -27,6 +27,7 @@
 #   stderr 出现 `selfplay 43 ok=0` ⇒ 断言有灵敏度；同一负档另经 **env 旋钮**
 #   `GUI_SP_EXPECT_FAIL` 接进 gatebite 的「注入—落档—还原」登记表（设 43 ⇒ 正常臂
 #   自己变红 ⇒ 门必须 FAIL）。默认不设 = 与接线前逐字节同一条命令。
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.."
 
@@ -45,7 +46,7 @@ if [ ! -x "$EXE" ]; then
     exit 1
 fi
 
-GOT=$(mktemp "${TEMP:-/tmp}/guisp.XXXXXX")
+GOT=$(mktemp "$BSH_TEMP/guisp.XXXXXX")
 trap 'rm -f "$GOT"' EXIT
 D=".temp/gui_self_gate"
 rm -rf "$D"; mkdir -p "$D"

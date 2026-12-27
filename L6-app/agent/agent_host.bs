@@ -247,6 +247,26 @@ fn host_text_or_empty(s: Ptr) -> Ptr:
         return "" as Ptr
     return s
 
+# 宿主结构字段锁：复用 ctrl_mutex（在 host_new 里随宿主一并创建，早于读线程启动）。
+# 读线程的 host_ctrl_push / host_ctrl_set_eof 本来就持这把锁并整结构写回；此前主线程的
+# m_initialize / m_session_new / host_approve / host_set_limits 等不带锁整结构写回，
+# 会把读线程刚推进的 ctrl_head/ctrl_count 用旧副本盖回去（丢取消/审批帧）。
+# 纪律：持锁区内**不得**再调用任何内部会 host_lock 的函数（POSIX 互斥锁非递归），
+# 也不得在持锁状态下 thread_join（读线程退出前可能要拿同一把锁推最后一帧/EOF）。
+fn host_lock(h: Ptr) -> Ptr:
+    when h == 0 as Ptr:
+        return 0 as Ptr
+    let m: Ptr = (*(h as *AgentHost)).ctrl_mutex
+    when m == 0 as Ptr:
+        return 0 as Ptr
+    mutex_lock(m)
+    return m
+
+fn host_unlock(m: Ptr):
+    when m != 0 as Ptr:
+        mutex_unlock(m)
+    return
+
 # ----------------------------------------------------------------
 # 三、会话查找与挂载
 # ----------------------------------------------------------------
@@ -270,18 +290,21 @@ fn host_mount(h: Ptr, s: Ptr) -> Ptr:
     let old: Ptr = host_find(h, session_id(s))
     when old != 0:
         return old
+    let hm: Ptr = host_lock(h)
     let v: Session = *(s as *Session)
     v.next = (*(h as *AgentHost)).sessions
     *(s as *Session) = v
     let hv: AgentHost = *(h as *AgentHost)
     hv.sessions = s
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     return s
 
 # 从宿主链上摘下一条会话（不释放：调用方可能还要拿它回话）
 fn host_unmount(h: Ptr, s: Ptr):
     when host_is_host(h) == 0 || s == 0:
         return
+    let hm: Ptr = host_lock(h)
     let prev: Ptr = 0 as Ptr
     let cur: Ptr = (*(h as *AgentHost)).sessions
     loop:
@@ -292,6 +315,7 @@ fn host_unmount(h: Ptr, s: Ptr):
         prev = cur
         cur = (*(cur as *Session)).next
     when cur == 0:
+        host_unlock(hm)
         return
     let hv: AgentHost = *(h as *AgentHost)
     when prev == 0:
@@ -304,6 +328,7 @@ fn host_unmount(h: Ptr, s: Ptr):
     cv.next = 0 as Ptr
     *(cur as *Session) = cv
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     return
 
 # ----------------------------------------------------------------
@@ -510,9 +535,11 @@ fn m_initialize(h: Ptr, req: Ptr, o: Ptr) -> I32:
     host_put_bool(o, r, "stream" as Ptr, false)
     host_put_text(o, r, "methods" as Ptr, HOST_METHODS as Ptr)
     rpc_out_set_result(o, r)
+    let hm: Ptr = host_lock(h)
     let hv: AgentHost = *(h as *AgentHost)
     hv.init_done = 1 as U8
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     return 0
 
 # 建会话：磁盘上有就挂上来（mounted=1），没有才新建（mounted=0）。
@@ -530,15 +557,24 @@ fn m_session_new(h: Ptr, req: Ptr, o: Ptr) -> I32:
     # 不给 project 时仍用宿主的 ws_root —— 老客户端行为不变。
     let prj: Ptr = host_param_text(req, "project" as Ptr)
     let ws: Ptr = hv.ws_root
-    when prj != 0 as Ptr && hub_strlen(prj) > 0 && hv.user_root != 0 as Ptr:
-        let pw: Ptr = hub_format("%s/%s/projects/%s" as Ptr, hv.user_root, hv.account, prj)
-        when pw != 0 as Ptr:
-            sess_mkpath(pw)
-            hub_mkdir(pw, 493 as U32)
-            ws = pw
+    when prj != 0 as Ptr && hub_strlen(prj) > 0:
+        # project 会拼进目录路径，必须先过与 id 同一套逐字节白名单（[a-z0-9_-]{1,32}），
+        # 否则 "../../x" 可越出 user_root 建目录并把会话工作区指到区外。
+        when sess_name_ok(prj) == 0:
+            return HOST_ERR_ARG
+        when hv.user_root != 0 as Ptr:
+            let pw: Ptr = hub_format("%s/%s/projects/%s" as Ptr, hv.user_root, hv.account, prj)
+            when pw != 0 as Ptr:
+                sess_mkpath(pw)
+                hub_mkdir(pw, 493 as U32)
+                ws = pw
     let s: Ptr = session_open(hv.store, hv.account, id)
     let mounted: I64 = 1
     when s == 0:
+        # 文件存在却打不开（坏 JSON / 坏版本 / 非 seq rows）时，绝不直接建同名空会话去盖盘；
+        # 先把坏档改名隔离备份（.corrupt），再建新会话，历史残骸留给人排查。
+        when sess_file_exists(hv.store, hv.account, id) != 0:
+            sess_quarantine_bad(hv.store, hv.account, id)
         s = session_new(hv.account, id, ws)
         mounted = 0 as I64
     when s == 0:
@@ -546,6 +582,9 @@ fn m_session_new(h: Ptr, req: Ptr, o: Ptr) -> I32:
     when host_mount(h, s) == 0:
         session_free(s)
         return HOST_ERR_NOMEM
+    # 工作区恢复：旧档有 ws 就用档里的；旧档没有（或本次显式传了 project）绑当前解析出的 ws
+    when sess_ws(s) == 0 as Ptr || (prj != 0 as Ptr && hub_strlen(prj) > 0):
+        session_set_ws(s, ws)
     # 多通道：给这份会话登记一条下行出口。今天端点层（bs_agent）只有一条 stdout，
     # 所以每条通道都指向宿主当前那一支泵；将来要按连接拆分时，只需在连接建立处
     # 再调一次 host_chan_bind 覆盖本条（同会话重复绑定 = 换出口，不新增行），
@@ -609,7 +648,6 @@ fn m_session_close(h: Ptr, req: Ptr, o: Ptr) -> I32:
 fn host_take_user_cfg(h: Ptr, req: Ptr) -> I32:
     when host_is_host(h) == 0 || req == 0 as Ptr:
         return 0
-    let v: AgentHost = *(h as *AgentHost)
     # 栈上 `I64` 的地址在 §7.6a 之后已无拼法：`&tp` 已废止，`tp as Ptr` 又会给成值 0
     # （§3.5.2 规则 4 禁止整数→指针，且 E1001 对 `I64` 不响 —— 编译零诊断、运行期往
     # 空地址写）。按 §17.4-4 传堆 out 单元，读回即放，与 m_session_permission 同一写法。
@@ -619,6 +657,9 @@ fn host_take_user_cfg(h: Ptr, req: Ptr) -> I32:
     let tp_ok: I32 = host_param_int(req, "temp" as Ptr, tp_cell)
     let tp: I64 = ptr_read_i64(tp_cell)
     ptr_free(tp_cell)
+    let pm: Ptr = host_param_text(req, "model" as Ptr)
+    let hm: Ptr = host_lock(h)
+    let v: AgentHost = *(h as *AgentHost)
     when tp_ok != 0:
         # 越界不采信：温度是本进程要拿去发请求的数，宁可当没给，
         # 也不能把 100000 这种值原样送到端点上去换一个 400。
@@ -626,7 +667,6 @@ fn host_take_user_cfg(h: Ptr, req: Ptr) -> I32:
             v.temperature_centi = tp as I32
     # 模型名换掉时要连 cfg 一起换，所以调用方必须在 orch_cfg_new **之前**调本函数。
     # 空串当没给：客户端没填模型时传的是空，不该把已有的抹掉。
-    let pm: Ptr = host_param_text(req, "model" as Ptr)
     when pm != 0 as Ptr && hub_strlen(pm) > 0:
         when v.model == 0 as Ptr || hub_strcmp(v.model, pm) != 0:
             v.model = tool_heap_dup_text(pm)
@@ -640,6 +680,7 @@ fn host_take_user_cfg(h: Ptr, req: Ptr) -> I32:
             v.stream = (ptr_read_i64(pa_cell) != 0) as U8
         ptr_free(pa_cell)
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return v.temperature_centi
 # 读口：让「用户配置到底收下了没」能被单独钉住。
 # 没有它，这条路只能靠「跑一轮真实对话看模型行为变没变」来验证 ——
@@ -1203,11 +1244,13 @@ fn host_perm_allow(p: Ptr) -> I32:
     return (*(p as *HostPerm)).allow as I32
 
 fn host_perm_new(h: Ptr, demand: Ptr, sess: Ptr) -> Ptr:
+    let hm: Ptr = host_lock(h)
     let hv: AgentHost = *(h as *AgentHost)
     hv.req_seq = hv.req_seq + 1
     *(h as *AgentHost) = hv
     let p: Ptr = tool_heap_zero(HOST_PERM_SIZE)
     when p == 0:
+        host_unlock(hm)
         return 0 as Ptr
     let v: HostPerm
     v.header = hub_header_create(HUB_HOST_PERM, HOST_PERM_SIZE as U32)
@@ -1218,16 +1261,19 @@ fn host_perm_new(h: Ptr, demand: Ptr, sess: Ptr) -> Ptr:
     *(p as *HostPerm) = v
     when v.demand == 0:
         tool_heap_free(p)
+        host_unlock(hm)
         return 0 as Ptr
     let hv2: AgentHost = *(h as *AgentHost)
     hv2.perms = p
     *(h as *AgentHost) = hv2
+    host_unlock(hm)
     return p
 
 # 从链上摘下并释放。approve 收尾时无论成败都要走这一次，否则一次审批一个永久节点。
 fn host_perm_drop(h: Ptr, p: Ptr):
     when host_is_host(h) == 0 || p == 0:
         return
+    let hm: Ptr = host_lock(h)
     let prev: Ptr = 0 as Ptr
     let cur: Ptr = (*(h as *AgentHost)).perms
     loop:
@@ -1238,6 +1284,7 @@ fn host_perm_drop(h: Ptr, p: Ptr):
         prev = cur
         cur = (*(cur as *HostPerm)).next
     when cur == 0:
+        host_unlock(hm)
         return
     let nv: HostPerm = *(cur as *HostPerm)
     when prev == 0:
@@ -1252,6 +1299,7 @@ fn host_perm_drop(h: Ptr, p: Ptr):
     # 同 host_free：旧指针必须失去宿主节点类型，避免二次 drop 二次释放（§385）
     *(ptr_add(cur, 0) as *U16) = 0 as U16
     tool_heap_free(cur)
+    host_unlock(hm)
     return
 
 # ----------------------------------------------------------------
@@ -1387,6 +1435,7 @@ fn host_chan_bind(h: Ptr, sess_id: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Pt
         return HOST_ERR_ARG
     when pump == 0:
         return HOST_ERR_ARG
+    let hm: Ptr = host_lock(h)
     let cur: Ptr = (*(h as *AgentHost)).channels
     loop:
         when cur == 0 as Ptr:
@@ -1396,14 +1445,17 @@ fn host_chan_bind(h: Ptr, sess_id: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Pt
             v.pump = pump
             v.pump_uctx = pump_uctx
             *(cur as *HostChan) = v
+            host_unlock(hm)
             return 0
         cur = v.next
     let p: Ptr = tool_heap_zero(HOST_CHAN_SIZE)
     when p == 0 as Ptr:
+        host_unlock(hm)
         return HOST_ERR_NOMEM
     let dup: Ptr = tool_heap_dup_text(sess_id)
     when dup == 0 as Ptr:
         tool_heap_free(p)
+        host_unlock(hm)
         return HOST_ERR_NOMEM
     let nv: HostChan
     nv.header = hub_header_create(HUB_HOST_CHANNEL, HOST_CHAN_SIZE as U32)
@@ -1415,6 +1467,7 @@ fn host_chan_bind(h: Ptr, sess_id: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Pt
     let hv: AgentHost = *(h as *AgentHost)
     hv.channels = p
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     return 0
 
 # 摘一条通道并释放。摘净之后 channels 归 0，host_show 自动回到单槽回落 ——
@@ -1424,6 +1477,7 @@ fn host_chan_unbind(h: Ptr, sess_id: Ptr) -> I32:
         return HOST_ERR_ARG
     when sess_id == 0 as Ptr:
         return HOST_ERR_ARG
+    let hm: Ptr = host_lock(h)
     let prev: Ptr = 0 as Ptr
     let cur: Ptr = (*(h as *AgentHost)).channels
     loop:
@@ -1435,6 +1489,7 @@ fn host_chan_unbind(h: Ptr, sess_id: Ptr) -> I32:
         prev = cur
         cur = v.next
     when cur == 0 as Ptr:
+        host_unlock(hm)
         return HOST_ERR_NOTFOUND
     let v2: HostChan = *(cur as *HostChan)
     when prev == 0 as Ptr:
@@ -1449,11 +1504,13 @@ fn host_chan_unbind(h: Ptr, sess_id: Ptr) -> I32:
     # 与 host_free 同一手法：释放前清类型标记，旧指针不会被认成真通道
     *(ptr_add(cur, 0) as *U16) = 0 as U16
     tool_heap_free(cur)
+    host_unlock(hm)
     return 0
 
 fn host_chan_free_all(h: Ptr):
     when host_is_host(h) == 0:
         return
+    let hm: Ptr = host_lock(h)
     let cur: Ptr = (*(h as *AgentHost)).channels
     loop:
         when cur == 0 as Ptr:
@@ -1466,6 +1523,7 @@ fn host_chan_free_all(h: Ptr):
     let hv: AgentHost = *(h as *AgentHost)
     hv.channels = 0 as Ptr
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     return
 
 # ----------------------------------------------------------------
@@ -1552,15 +1610,19 @@ fn host_ui_event_refresh(h: Ptr, s: Ptr, evt: Ptr, rc: I32) -> I32:
 # 计数器走视图读-改-写，不写死字节偏移：偏移和视图一旦不同步，遥测数出来是错的但不会崩，
 # 那种错最难查。字段名就在 AgentHost 里，编译器能替我对。
 fn host_bump_ask(h: Ptr):
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     v.ask_count = v.ask_count + 1
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 fn host_bump_deny(h: Ptr):
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     v.deny_count = v.deny_count + 1
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 # §一 之 3：每一条拒的出口都落进 deny_count
@@ -1600,8 +1662,11 @@ fn host_approve(uctx: Ptr, ctx: Ptr, what: Ptr) -> I32:
     when session_cancelled((*(ctx as *ToolCtx)).session) != 0:
         host_bump_deny(h)
         return GUARD_ERR_DENY
-    hv.approve_deadline_ms = hub_time_millis() + hv.approve_ms as I64
-    *(h as *AgentHost) = hv
+    let hm: Ptr = host_lock(h)
+    let hvd: AgentHost = *(h as *AgentHost)
+    hvd.approve_deadline_ms = hub_time_millis() + hv.approve_ms as I64
+    *(h as *AgentHost) = hvd
+    host_unlock(hm)
     let p: Ptr = host_perm_new(h, what, (*(ctx as *ToolCtx)).session)
     when p == 0:
         host_bump_deny(h)
@@ -1661,33 +1726,41 @@ fn host_rpc_msg(code: I32) -> Ptr:
 # 失败帧不再恒为 "method failed"。宿主自己分配/拷贝（截 256），不挂内部对象；
 # 每次派发前清空，读一次即取走。
 fn host_set_reason(h: Ptr, msg: Ptr):
+    let hm: Ptr = host_lock(h)
     let hv: AgentHost = *(h as *AgentHost)
     when hv.last_reason != 0:
-        ptr_free(hv.last_reason)
+        tool_heap_free(hv.last_reason)
         hv.last_reason = 0 as Ptr
     when msg == 0:
+        *(h as *AgentHost) = hv
+        host_unlock(hm)
         return
     let n: I32 = hub_strlen(msg)
     when n > 256:
         n = 256
     let p: Ptr = tool_heap_zero(n + 1 as U64)
     when p == 0:
+        *(h as *AgentHost) = hv
+        host_unlock(hm)
         return
     ptr_memcpy(p, msg, n as U64)
     hv.last_reason = p
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     return
 
 fn host_take_reason(h: Ptr) -> Ptr:
+    let hm: Ptr = host_lock(h)
     let hv: AgentHost = *(h as *AgentHost)
     let p: Ptr = hv.last_reason
     hv.last_reason = 0 as Ptr
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     return p
 
 fn host_reason_free(h: Ptr, p: Ptr):
     when p != 0:
-        ptr_free(p)
+        tool_heap_free(p)
     return
 
 fn host_fail_line(req: Ptr, wire: I32, msg: Ptr, domain: I32) -> Ptr:
@@ -1931,6 +2004,7 @@ fn host_pend_push(h: Ptr, line: Ptr):
         tool_heap_free(line)
         return
     *(n as *CtrlLine) = CtrlLine { line: line, next: 0 as Ptr }
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     when v.pend_tail == 0 as Ptr:
         v.pend_head = n
@@ -1940,20 +2014,24 @@ fn host_pend_push(h: Ptr, line: Ptr):
         *(v.pend_tail as *CtrlLine) = t
     v.pend_tail = n
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 fn host_pend_pop(h: Ptr) -> Ptr:
     when host_is_host(h) == 0:
         return 0 as Ptr
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     let n: Ptr = v.pend_head
     when n == 0 as Ptr:
+        host_unlock(hm)
         return 0 as Ptr
     let cv: CtrlLine = *(n as *CtrlLine)
     v.pend_head = cv.next
     when v.pend_head == 0 as Ptr:
         v.pend_tail = 0 as Ptr
     *(h as *AgentHost) = v
+    host_unlock(hm)
     tool_heap_free(n)
     return cv.line
 
@@ -1987,7 +2065,10 @@ fn host_ctrl_reader_ws(uctx: Ptr) -> Ptr:
         return 0 as Ptr
     let rc: HostWsReader = *(uctx as *HostWsReader)
     let fd: I32 = ptr_read_i32(ptr_add(rc.conn, 32 as I32))
-    let pk: Ptr = ptr_alloc(1)
+    # 读线程跨帧存活：所有缓冲必须落 Tier-2，不能走 ptr_alloc/ptr_calloc
+    # （主循环每帧 hub_arena_reset，会把 arena 里的 peek 格与队列行一起回收；
+    #  队列行最终由 tool_heap_free 释放，arena 指针交它释放也是跨层 free）。
+    let pk: Ptr = hub_heap_alloc(1 as U64)
     loop:
         let fr: Ptr = hub_wsserver_read_frame(rc.conn)
         when fr != 0 as Ptr:
@@ -1996,102 +2077,127 @@ fn host_ctrl_reader_ws(uctx: Ptr) -> Ptr:
             let pay: Ptr = ptr_read_ptr(ptr_add(fr, 40 as I32))
             let mk: Ptr = ptr_read_ptr(ptr_add(fr, 48 as I32))
             when op == WS_OPCODE_TEXT && plen > 0:
-                let lb: Ptr = ptr_calloc((plen + 1) as U64, 1 as U64)
+                let lb: Ptr = hub_heap_alloc((plen + 1) as U64)
                 when lb != 0 as Ptr:
+                    ptr_memset(lb, 0, (plen + 1) as U64)
                     hub_memcpy(lb, pay, plen as U64)
                     host_ctrl_push(rc.host, lb)
             when pay != 0 as Ptr:
-                ptr_free(pay)
+                hub_heap_free(pay)
             when mk != 0 as Ptr:
-                ptr_free(mk)
-            ptr_free(fr)
+                hub_heap_free(mk)
+            hub_heap_free(fr)
+            # 对端 CLOSE 帧：干净收尾退出，不再傻等 TCP FIN。
+            when op == WS_OPCODE_CLOSE:
+                break
             continue
-        # null：peek 一次区分关闭与「还没数据」
-        let pkv: I32 = hub_recv(fd, pk, 1 as U64, 2)
-        when pkv == 0:
+        # read_frame 判了协议致命错（超长/非法 127 长度/收帧中道断）：直接退出读环，
+        # 不能走下面「peek 到还有残留字节就继续睡」的分支，否则坏帧永远卡在队列里死循环。
+        when ptr_read_i32(ptr_add(rc.conn, 40 as I32)) == 3:
             break
-        hub_sleep_ms(20 as U32)
-    ptr_free(pk)
+        # null：peek 一次区分关闭与「还没数据/分片未齐」
+        when pk == 0 as Ptr:
+            hub_sleep_ms(20 as U32)
+        else:
+            let pkv: I32 = hub_recv(fd, pk, 1 as U64, 66)
+            when pkv == 0:
+                break
+            hub_sleep_ms(20 as U32)
+    when pk != 0 as Ptr:
+        hub_heap_free(pk)
     host_ctrl_set_eof(rc.host)
     return 0 as Ptr
 
 fn host_ctrl_start_ws(h: Ptr, conn: Ptr) -> I32:
     when host_is_host(h) == 0 || conn == 0 as Ptr:
         return HOST_ERR_ARG
-    let hv: AgentHost = *(h as *AgentHost)
-    when hv.ctrl_started != 0:
+    # ctrl_mutex/cond 已在 host_new 创建；防御性兜底给未走 host_new 的旧调用补齐。
+    when (*(h as *AgentHost)).ctrl_mutex == 0 as Ptr:
+        ptr_write_ptr(ptr_add(h, 248 as I32), mutex_new())
+    when (*(h as *AgentHost)).ctrl_cond == 0 as Ptr:
+        ptr_write_ptr(ptr_add(h, 256 as I32), cond_new())
+    let hm: Ptr = host_lock(h)
+    let hv0: AgentHost = *(h as *AgentHost)
+    when hv0.ctrl_started != 0:
+        host_unlock(hm)
         return 0
-    hv.ctrl_mutex = mutex_new()
-    hv.ctrl_cond = cond_new()
-    when hv.ctrl_mutex == 0 || hv.ctrl_cond == 0:
-        when hv.ctrl_mutex != 0:
-            mutex_free(hv.ctrl_mutex)
-        when hv.ctrl_cond != 0:
-            cond_free(hv.ctrl_cond)
-        hv.ctrl_mutex = 0 as Ptr
-        hv.ctrl_cond = 0 as Ptr
-        *(h as *AgentHost) = hv
+    when hv0.ctrl_mutex == 0 as Ptr || hv0.ctrl_cond == 0 as Ptr:
+        host_unlock(hm)
         return HOST_ERR_NOMEM
+    let hv: AgentHost = *(h as *AgentHost)
+    hv.ctrl_started = 1 as U8
+    *(h as *AgentHost) = hv
+    host_unlock(hm)
     let rc: Ptr = tool_heap_zero(HOST_WS_READER_SIZE)
     when rc == 0 as Ptr:
-        *(h as *AgentHost) = hv
+        let hm0: Ptr = host_lock(h)
+        let v0: AgentHost = *(h as *AgentHost)
+        v0.ctrl_started = 0 as U8
+        *(h as *AgentHost) = v0
+        host_unlock(hm0)
         return HOST_ERR_NOMEM
     let rv: HostWsReader = *(rc as *HostWsReader)
     rv.host = h
     rv.conn = conn
     *(rc as *HostWsReader) = rv
-    hv.ctrl_started = 1 as U8
-    *(h as *AgentHost) = hv
     let th: Ptr = thread_start(host_ctrl_reader_ws as Ptr, rc)
     when th == 0 as Ptr:
+        let hm2: Ptr = host_lock(h)
         let v2: AgentHost = *(h as *AgentHost)
         v2.ctrl_started = 0 as U8
         *(h as *AgentHost) = v2
+        host_unlock(hm2)
         tool_heap_free(rc)
         return HOST_ERR_NOMEM
+    let hm3: Ptr = host_lock(h)
     let v3: AgentHost = *(h as *AgentHost)
     v3.ctrl_thread = th
     *(h as *AgentHost) = v3
+    host_unlock(hm3)
     return 0
 
 fn host_ctrl_start(h: Ptr) -> I32:
     when host_is_host(h) == 0:
         return HOST_ERR_ARG
+    when (*(h as *AgentHost)).ctrl_mutex == 0 as Ptr:
+        ptr_write_ptr(ptr_add(h, 248 as I32), mutex_new())
+    when (*(h as *AgentHost)).ctrl_cond == 0 as Ptr:
+        ptr_write_ptr(ptr_add(h, 256 as I32), cond_new())
+    let hm: Ptr = host_lock(h)
     let hv: AgentHost = *(h as *AgentHost)
     when hv.ctrl_started != 0:
+        host_unlock(hm)
         return 0
-    hv.ctrl_mutex = mutex_new()
-    hv.ctrl_cond = cond_new()
-    when hv.ctrl_mutex == 0 || hv.ctrl_cond == 0:
-        when hv.ctrl_mutex != 0:
-            mutex_free(hv.ctrl_mutex)
-        when hv.ctrl_cond != 0:
-            cond_free(hv.ctrl_cond)
-        hv.ctrl_mutex = 0 as Ptr
-        hv.ctrl_cond = 0 as Ptr
-        *(h as *AgentHost) = hv
+    when hv.ctrl_mutex == 0 as Ptr || hv.ctrl_cond == 0 as Ptr:
+        host_unlock(hm)
         return HOST_ERR_NOMEM
     hv.ctrl_started = 1 as U8
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     let th: Ptr = thread_start(host_ctrl_reader as Ptr, h)
     when th == 0 as Ptr:
+        let hm2: Ptr = host_lock(h)
         let v2: AgentHost = *(h as *AgentHost)
         v2.ctrl_started = 0 as U8
         *(h as *AgentHost) = v2
+        host_unlock(hm2)
         return HOST_ERR_NOMEM
+    let hm3: Ptr = host_lock(h)
     let v3: AgentHost = *(h as *AgentHost)
     v3.ctrl_thread = th
     *(h as *AgentHost) = v3
+    host_unlock(hm3)
     return 0
 
 fn host_ctrl_free(h: Ptr):
     when host_is_host(h) == 0:
         return
     let hv: AgentHost = *(h as *AgentHost)
+    when hv.ctrl_mutex == 0 as Ptr:
+        return
+    # join 期间绝不持 ctrl_mutex：读线程退出前的最后一次 push/set_eof 需要它。
     when hv.ctrl_thread != 0 as Ptr:
         thread_join(hv.ctrl_thread)
-        hv.ctrl_thread = 0 as Ptr
-        *(h as *AgentHost) = hv
     loop:
         let line: Ptr = host_ctrl_try_pop(h)
         when line == 0 as Ptr:
@@ -2102,16 +2208,21 @@ fn host_ctrl_free(h: Ptr):
         when line == 0 as Ptr:
             break
         tool_heap_free(line)
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
-    when v.ctrl_mutex != 0 as Ptr:
-        mutex_free(v.ctrl_mutex)
-        v.ctrl_mutex = 0 as Ptr
-    when v.ctrl_cond != 0 as Ptr:
-        cond_free(v.ctrl_cond)
-        v.ctrl_cond = 0 as Ptr
+    let m: Ptr = v.ctrl_mutex
+    let c: Ptr = v.ctrl_cond
+    v.ctrl_thread = 0 as Ptr
+    v.ctrl_mutex = 0 as Ptr
+    v.ctrl_cond = 0 as Ptr
     v.ctrl_started = 0 as U8
     v.ctrl_count = 0
     *(h as *AgentHost) = v
+    host_unlock(hm)
+    when m != 0 as Ptr:
+        mutex_free(m)
+    when c != 0 as Ptr:
+        cond_free(c)
     return
 
 # 编排器在 orch_run 期间调它：只处理取消/审批，普通帧暂存给主循环。
@@ -2142,10 +2253,16 @@ fn host_poll_control(uctx: Ptr, cfg: Ptr) -> I32:
         when is_ctrl == 1:
             let out: Ptr = host_serve_line(h, line)
             when out != 0 as Ptr:
-                let o: Ptr = hub_stdout()
-                when o != 0 as Ptr:
-                    hub_writeline(o, hub_from_cstr(out))
-                    hub_fflush(o)
+                # 控制回执走宿主当前泵：stdio 下即 stdout（与旧行为一致），
+                # WS 模式下回写 WS 连接而不是混进服务端控制台 stdout。
+                let hv: AgentHost = *(h as *AgentHost)
+                when hv.pump_fn != 0:
+                    hv.pump_fn(hv.pump_uctx, out)
+                else:
+                    let o: Ptr = hub_stdout()
+                    when o != 0 as Ptr:
+                        hub_writeline(o, hub_from_cstr(out))
+                        hub_fflush(o)
                 tool_heap_free(out)
             processed = processed + 1
             tool_heap_free(line)
@@ -2162,10 +2279,12 @@ fn host_serve_stdio(h: Ptr) -> I32:
     let o: Ptr = hub_stdout()
     # 控制面：读线程把 stdin 行推进队列；orch_run 期间用 host_poll_control 取控制帧。
     # control_fn 挂在宿主上，m_session_prompt 每轮把它交给 OrchCfg。
+    let hm: Ptr = host_lock(h)
     let hv: AgentHost = *(h as *AgentHost)
     hv.control_fn = host_poll_control
     hv.control_uctx = h
     *(h as *AgentHost) = hv
+    host_unlock(hm)
     let src: I32 = host_ctrl_start(h)
     when src != 0:
         # 退路：没有控制面也能服务，只是取消/审批仍不可用（与旧行为一致）。
@@ -2225,7 +2344,8 @@ fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
     let p: Ptr = tool_heap_zero(AGENT_HOST_SIZE)
     when p == 0:
         return 0 as Ptr
-    let v: AgentHost
+    # 从清零后的 p 读基线：局部 `let v: AgentHost` 只赋部分字段会把未赋字段的栈上垃圾写进结构。
+    let v: AgentHost = *(p as *AgentHost)
     v.header = hub_header_create(HUB_AGENT_HOST, AGENT_HOST_SIZE as U32)
     v.store = tool_heap_dup_text(store)
     v.account = tool_heap_dup_text(account)
@@ -2235,6 +2355,8 @@ fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
     v.out_cap = TOOL_CTX_OUT_CAP
     v.cc = 0 as Ptr
     v.user_root = 0 as Ptr
+    v.ctrl_mutex = mutex_new()
+    v.ctrl_cond = cond_new()
     v.mcp_broker = broker_new()
     # per-server stderr 日志目录（D-42）：`<store>/<account>/mcp/<server>.log`。
     # 目录不存在也没关系 —— 子进程 fopen 失败就退回继承父 stderr（subproc_spawn_log）。
@@ -2250,9 +2372,17 @@ fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
         tool_heap_free(v.store)
         tool_heap_free(v.account)
         tool_heap_free(v.ws_root)
+        when v.ctrl_mutex != 0 as Ptr:
+            mutex_free(v.ctrl_mutex)
+        when v.ctrl_cond != 0 as Ptr:
+            cond_free(v.ctrl_cond)
+        when v.mcp_broker != 0 as Ptr:
+            broker_free(v.mcp_broker)
+        when v.tasks != 0 as Ptr:
+            task_table_free(v.tasks)
         tool_heap_free(p)
         return 0 as Ptr
-    when v.store == 0 || v.account == 0 || v.ws_root == 0:
+    when v.store == 0 || v.account == 0 || v.ws_root == 0 || v.ctrl_mutex == 0 as Ptr || v.ctrl_cond == 0 as Ptr:
         host_free(p)
         return 0 as Ptr
     return p
@@ -2263,25 +2393,30 @@ fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
 fn host_set_llm(h: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr):
     when host_is_host(h) == 0:
         return
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     v.model = model
     v.transport = transport
     v.endpoint = endpoint
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 fn host_set_user_root(h: Ptr, root: Ptr):
     when host_is_host(h) == 0:
         return
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     tool_heap_free(v.user_root)
     v.user_root = tool_heap_dup_text(root)
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 fn host_set_cc(h: Ptr, cc: Ptr):
     when host_is_host(h) == 0:
         return
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     let dup: Ptr = 0 as Ptr
     when cc != 0 && hub_strlen(cc) > 0:
@@ -2289,6 +2424,7 @@ fn host_set_cc(h: Ptr, cc: Ptr):
     tool_heap_free(v.cc)
     v.cc = dup
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 fn host_mcp_broker(h: Ptr) -> Ptr:
     when host_is_host(h) == 0:
@@ -2303,12 +2439,14 @@ fn host_tasks(h: Ptr) -> Ptr:
 fn host_set_approval(h: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Ptr, ask: fn(Ptr, Ptr) -> I32, ask_uctx: Ptr):
     when host_is_host(h) == 0:
         return
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     v.pump_fn = pump
     v.pump_uctx = pump_uctx
     v.ask_fn = ask
     v.ask_uctx = ask_uctx
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 # 需求 11 的接线：宿主把索引交给构建器，此后每一轮 `orch_run` 之前的 `fill` 都会把
@@ -2320,14 +2458,19 @@ fn host_set_approval(h: Ptr, pump: fn(Ptr, Ptr) -> I32, pump_uctx: Ptr, ask: fn(
 fn host_mount_prompt(h: Ptr, index: Ptr) -> I32:
     when host_is_host(h) == 0:
         return HOST_ERR_ARG
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     when v.prompt != 0:
+        host_unlock(hm)
         return HOST_ERR_DUP
     let pbx: Ptr = pb_new(index, v.account, v.ws_root)
     when pbx == 0:
+        host_unlock(hm)
         return HOST_ERR_NOMEM
-    v.prompt = pbx
-    *(h as *AgentHost) = v
+    let hv2: AgentHost = *(h as *AgentHost)
+    hv2.prompt = pbx
+    *(h as *AgentHost) = hv2
+    host_unlock(hm)
     return 0
 
 fn host_prompt_mounted(h: Ptr) -> I32:
@@ -2355,6 +2498,7 @@ fn host_sessions(h: Ptr) -> Ptr:
 fn host_set_limits(h: Ptr, approve_ms: I32, pump_budget: I32, out_cap: I32):
     when host_is_host(h) == 0:
         return
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     when approve_ms >= 0:
         v.approve_ms = approve_ms
@@ -2363,6 +2507,7 @@ fn host_set_limits(h: Ptr, approve_ms: I32, pump_budget: I32, out_cap: I32):
     when out_cap >= 0:
         v.out_cap = out_cap
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 # 预算覆盖：<=0 = 该格用默认额度。挂在宿主上，m_session_prompt 建预算时套用 ——
@@ -2370,6 +2515,7 @@ fn host_set_limits(h: Ptr, approve_ms: I32, pump_budget: I32, out_cap: I32):
 fn host_set_budget(h: Ptr, max_turns: I32, max_compiles: I32, max_tools: I32, max_tokens: I32, wall_s: I32):
     when host_is_host(h) == 0:
         return
+    let hm: Ptr = host_lock(h)
     let v: AgentHost = *(h as *AgentHost)
     when max_turns > 0:
         v.b_max_turns = max_turns
@@ -2382,6 +2528,7 @@ fn host_set_budget(h: Ptr, max_turns: I32, max_compiles: I32, max_tools: I32, ma
     when wall_s > 0:
         v.b_wall_s = wall_s
     *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 fn host_ask_count(h: Ptr) -> I32:
     when host_is_host(h) == 0:
@@ -2447,6 +2594,9 @@ fn host_free(h: Ptr):
     tool_heap_free(v.ws_root)
     tool_heap_free(v.user_root)
     tool_heap_free(v.cc)
+    when v.last_reason != 0:
+        tool_heap_free(v.last_reason)
+        v.last_reason = 0 as Ptr
     # 构建器由宿主自己持有，随宿主释放（P7-5c：它不再挂在进程上，所以这里没有
     # 「忘了 unmount 就把索引交出去」这一格 —— 少一份全局就少一处复位义务）
     when v.prompt != 0:

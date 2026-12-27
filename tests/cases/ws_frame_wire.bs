@@ -1,0 +1,276 @@
+# ================================================================
+# @title: ws_frame_wire 门禁 — RFC6455 64 位长度头 / 分片半包不丢字节 / 超长拒绝
+# @layer: tests
+# @category: test
+# @description: 在真实回环 TCP 上验证 send_frame 的 127 分支写满 8 字节长度头、read_frame 半包不消费、非法/超大 127 长度干净拒绝且不波及其他连接
+# @related: L4-domain/network/hub_ws_server.bs, tests/ws_control_gate.sh
+# @ai_keywords: websocket, rfc6455, frame, 127, 并发, agent
+# @usage: bash tests/run.sh =ws_frame_wire
+# @complexity: small
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/network/hub_ws_server.bs"
+import "L4-domain/system/hub_thread.bs"
+
+const WF_N: I32 = 70000
+const WF_UNITS: I32 = 7
+
+let fails: I32 = 0
+let units: I32 = 0
+let WF_CFD: I32 = -1
+
+fn chk(tag: Ptr, ok: I32):
+    units = units + 1
+    when ok == 0:
+        fails = fails + 1
+    hub_println(hub_format("%s ok=%d" as Ptr, tag, ok) as Ptr)
+    return
+
+fn yes(v: Bool) -> I32:
+    when v:
+        return 1
+    return 0
+
+fn wf_pat(i: I32) -> U8:
+    return ((i * 7 + 3) % 251) as U8
+
+# ctx 原始格子布局（40 字节，arena 分配，主线程 join 后才读）：
+# @0 cfd(I32) @4 ok(I32) @8 rbuf(Ptr)
+fn wf_reader_big(uctx: Ptr) -> Ptr:
+    let cfd: I32 = ptr_read_i32(uctx)
+    let hdr: Ptr = ptr_calloc(16, 1)
+    let rbuf: Ptr = ptr_calloc(WF_N as U64, 1)
+    let nh: I32 = net_recv_all(cfd, hdr, 10)
+    let np: I32 = net_recv_all(cfd, rbuf, WF_N)
+    ptr_write_ptr(ptr_add(uctx, 8), rbuf)
+    let ok: I32 = 0
+    when nh == 10 && np == WF_N:
+        when (ptr_read_u8(hdr) as I32) == 129 && (ptr_read_u8(ptr_add(hdr, 1)) as I32) == 127:
+            let l64: I64 = 0 as I64
+            let k: I32 = 0
+            loop:
+                when k >= 8:
+                    break
+                l64 = (l64 << 8) | (ptr_read_u8(ptr_add(hdr, 2 + k)) as I64)
+                k = k + 1
+            when l64 == WF_N as I64:
+                let i: I32 = 0
+                let same: I32 = 1
+                loop:
+                    when i >= WF_N:
+                        break
+                    when ptr_read_u8(ptr_add(rbuf, i)) != wf_pat(i):
+                        same = 0
+                        break
+                    i = i + 1
+                ok = same
+    ptr_write_i32(ptr_add(uctx, 4), ok)
+    return 0 as Ptr
+
+# 碎片发送上下文：@0 cfd(I32) @8 frame(Ptr) @16 len(I32)
+fn wf_writer_frag(uctx: Ptr) -> Ptr:
+    let cfd: I32 = ptr_read_i32(uctx)
+    let frame: Ptr = ptr_read_ptr(ptr_add(uctx, 8))
+    let flen: I32 = ptr_read_i32(ptr_add(uctx, 16))
+    let cuts: Ptr = ptr_calloc(6, 4)
+    *(ptr_add(cuts, 0) as *I32) = 0
+    *(ptr_add(cuts, 4) as *I32) = 1
+    *(ptr_add(cuts, 8) as *I32) = 2
+    *(ptr_add(cuts, 12) as *I32) = 7
+    *(ptr_add(cuts, 16) as *I32) = 15
+    *(ptr_add(cuts, 20) as *I32) = flen
+    let i: I32 = 0
+    loop:
+        when i >= 5:
+            break
+        let a: I32 = *(ptr_add(cuts, i * 4) as *I32)
+        let b: I32 = *(ptr_add(cuts, (i + 1) * 4) as *I32)
+        when b > a:
+            net_send_all(cfd, ptr_add(frame, a), b - a)
+        hub_sleep_ms(25 as U32)
+        i = i + 1
+    return 0 as Ptr
+
+fn wf_wrap_conn(s: I32) -> Ptr:
+    let c: Ptr = ptr_calloc(1, 72)
+    ptr_write_i32(ptr_add(c, 32 as I32), s)
+    ptr_write_i32(ptr_add(c, 40 as I32), 1)
+    return c
+
+fn main() -> I32:
+    let port: I32 = 23000 + (hub_getpid() % 20000)
+    let ls: I32 = -1
+    let tries: I32 = 0
+    loop:
+        when tries >= 40:
+            break
+        ls = net_listen_tcp(port)
+        when ls >= 0:
+            break
+        port = port + 1
+        tries = tries + 1
+    when ls < 0:
+        hub_println("!! ws_frame_wire 监听失败" as Ptr)
+        return 1
+
+    # 1) 出站 ≥64KiB：127 分支必须发 10 字节头（2+8）与完整负载。
+    let sc1: I32 = -1
+    let cc1: I32 = net_connect_tcp("127.0.0.1" as string, port)
+    sc1 = net_accept_client(ls)
+    let conn1: Ptr = wf_wrap_conn(sc1)
+    let big: Ptr = ptr_calloc(WF_N as U64, 1)
+    let bi: I32 = 0
+    loop:
+        when bi >= WF_N:
+            break
+        ptr_write_u8(ptr_add(big, bi), wf_pat(bi))
+        bi = bi + 1
+    let rctx: Ptr = ptr_calloc(1, 24)
+    ptr_write_i32(rctx, cc1)
+    let th1: Ptr = thread_start(wf_reader_big as Ptr, rctx)
+    let src: I32 = hub_wsserver_send_frame(conn1, WS_OPCODE_TEXT, big, WF_N)
+    thread_join(th1)
+    chk("wf.out127.rc", yes(src == WF_N))
+    chk("wf.out127.frame", yes(ptr_read_i32(ptr_add(rctx, 4)) == 1))
+    net_close(cc1)
+    net_close(sc1)
+
+    # 2) 入站 127 + 掩码，按 1/1/5/8/剩余 字节碎片发送：半包不得吞字节。
+    let cc2: I32 = net_connect_tcp("127.0.0.1" as string, port)
+    let sc2: I32 = net_accept_client(ls)
+    let conn2: Ptr = wf_wrap_conn(sc2)
+    let plen: I32 = 300
+    # 帧：b0=0x81, b1=0x80|127=0xFF, 8B len=300, mask(4B), masked payload(300B) → 总 314
+    let flen: I32 = 14 + plen
+    let frame: Ptr = ptr_calloc(flen as U64, 1)
+    ptr_write_u8(frame, 0x81 as U8)
+    ptr_write_u8(ptr_add(frame, 1), 0xFF as U8)
+    ptr_write_u8(ptr_add(frame, 8), 1 as U8)
+    ptr_write_u8(ptr_add(frame, 9), 0x2C as U8)
+    ptr_write_u8(ptr_add(frame, 10), 1 as U8)
+    ptr_write_u8(ptr_add(frame, 11), 2 as U8)
+    ptr_write_u8(ptr_add(frame, 12), 3 as U8)
+    ptr_write_u8(ptr_add(frame, 13), 4 as U8)
+    let pi: I32 = 0
+    loop:
+        when pi >= plen:
+            break
+        let pb: U8 = wf_pat(pi) ^ ptr_read_u8(ptr_add(frame, 10 + (pi % 4)))
+        ptr_write_u8(ptr_add(frame, 14 + pi), pb)
+        pi = pi + 1
+    let wctx: Ptr = ptr_calloc(1, 24)
+    ptr_write_i32(wctx, cc2)
+    ptr_write_ptr(ptr_add(wctx, 8), frame)
+    ptr_write_i32(ptr_add(wctx, 16), flen)
+    let th2: Ptr = thread_start(wf_writer_frag as Ptr, wctx)
+    let got: Ptr = 0 as Ptr
+    let deadline: I64 = hub_time_millis() + 5000 as I64
+    loop:
+        when hub_time_millis() > deadline:
+            break
+        got = hub_wsserver_read_frame(conn2)
+        when got != 0 as Ptr:
+            break
+        hub_sleep_ms(10 as U32)
+    thread_join(th2)
+    let len_ok: I32 = 0
+    let data_ok: I32 = 0
+    when got != 0 as Ptr:
+        when ptr_read_i32(ptr_add(got, 36 as I32)) == plen:
+            len_ok = 1
+            let gp: Ptr = ptr_read_ptr(ptr_add(got, 40 as I32))
+            let same: I32 = 1
+            let j: I32 = 0
+            loop:
+                when j >= plen:
+                    break
+                when ptr_read_u8(ptr_add(gp, j)) != wf_pat(j):
+                    same = 0
+                    break
+                j = j + 1
+            data_ok = same
+        let gpay: Ptr = ptr_read_ptr(ptr_add(got, 40 as I32))
+        let gmk: Ptr = ptr_read_ptr(ptr_add(got, 48 as I32))
+        hub_heap_free(gpay)
+        when gmk != 0 as Ptr:
+            hub_heap_free(gmk)
+        hub_heap_free(got)
+    chk("wf.in127.len", yes(len_ok == 1))
+    chk("wf.in127.data", yes(data_ok == 1))
+    net_close(cc2)
+    net_close(sc2)
+
+    # 3) 非法 127 长度：最高位为 1 → 返回 null 且 conn.state=3（不再等字节）。
+    let cc3: I32 = net_connect_tcp("127.0.0.1" as string, port)
+    let sc3: I32 = net_accept_client(ls)
+    let conn3: Ptr = wf_wrap_conn(sc3)
+    let bad1: Ptr = ptr_calloc(10, 1)
+    ptr_write_u8(bad1, 0x81 as U8)
+    ptr_write_u8(ptr_add(bad1, 1), 127 as U8)
+    ptr_write_u8(ptr_add(bad1, 2), 0x80 as U8)
+    net_send_all(cc3, bad1, 10)
+    let r3: Ptr = hub_wsserver_read_frame(conn3)
+    chk("wf.reject.msb", yes(r3 == 0 as Ptr && ptr_read_i32(ptr_add(conn3, 40 as I32)) == 3))
+    net_close(cc3)
+    net_close(sc3)
+
+    # 4) 超出 16 MiB 上限的 127 长度（1 GiB）：不得尝试分配，直接拒绝。
+    let cc4: I32 = net_connect_tcp("127.0.0.1" as string, port)
+    let sc4: I32 = net_accept_client(ls)
+    let conn4: Ptr = wf_wrap_conn(sc4)
+    let bad2: Ptr = ptr_calloc(10, 1)
+    ptr_write_u8(bad2, 0x81 as U8)
+    ptr_write_u8(ptr_add(bad2, 1), 127 as U8)
+    ptr_write_u8(ptr_add(bad2, 3), 0x40 as U8)
+    net_send_all(cc4, bad2, 10)
+    let r4: Ptr = hub_wsserver_read_frame(conn4)
+    chk("wf.reject.huge", yes(r4 == 0 as Ptr && ptr_read_i32(ptr_add(conn4, 40 as I32)) == 3))
+    net_close(cc4)
+    net_close(sc4)
+
+    # 5) 拒绝坏帧之后，新的正常连接仍能干净收发（代码无全局坏状态残留）。
+    let cc5: I32 = net_connect_tcp("127.0.0.1" as string, port)
+    let sc5: I32 = net_accept_client(ls)
+    let conn5: Ptr = wf_wrap_conn(sc5)
+    let f5: Ptr = ptr_calloc(32, 1)
+    ptr_write_u8(f5, 0x81 as U8)
+    ptr_write_u8(ptr_add(f5, 1), (0x80 | 7) as U8)
+    ptr_write_u8(ptr_add(f5, 2), 9 as U8)
+    ptr_write_u8(ptr_add(f5, 3), 8 as U8)
+    ptr_write_u8(ptr_add(f5, 4), 7 as U8)
+    ptr_write_u8(ptr_add(f5, 5), 6 as U8)
+    let want5: Ptr = "ping-ok" as Ptr
+    let k5: I32 = 0
+    loop:
+        when k5 >= 7:
+            break
+        let wb: U8 = ptr_read_u8(ptr_add(want5, k5))
+        let mb: U8 = ptr_read_u8(ptr_add(f5, 2 + (k5 % 4)))
+        ptr_write_u8(ptr_add(f5, 6 + k5), wb ^ mb)
+        k5 = k5 + 1
+    net_send_all(cc5, f5, 13)
+    let r5: Ptr = hub_wsserver_read_frame(conn5)
+    let ok5: I32 = 0
+    when r5 != 0 as Ptr:
+        when ptr_read_i32(ptr_add(r5, 36 as I32)) == 7:
+            let p5: Ptr = ptr_read_ptr(ptr_add(r5, 40 as I32))
+            when ptr_read_u8(p5) == ptr_read_u8(want5) && hub_strcmp(p5, want5) == 0:
+                ok5 = 1
+        hub_heap_free(ptr_read_ptr(ptr_add(r5, 40 as I32)))
+        when ptr_read_ptr(ptr_add(r5, 48 as I32)) != 0 as Ptr:
+            hub_heap_free(ptr_read_ptr(ptr_add(r5, 48 as I32)))
+        hub_heap_free(r5)
+    chk("wf.ok_after_reject", yes(ok5 == 1))
+    net_close(cc5)
+    net_close(sc5)
+
+    net_close(ls)
+    when units != WF_UNITS:
+        fails = fails + 1
+    hub_println(hub_format("== ws_frame_wire 完成，失败 %d 项 ==" as Ptr, fails) as Ptr)
+    when fails != 0:
+        return 1
+    return 0

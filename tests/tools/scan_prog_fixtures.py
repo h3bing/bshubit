@@ -11,11 +11,30 @@
 
 用法: python3 tests/tools/scan_prog_fixtures.py [--keep]
 """
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import os, subprocess, sys, tempfile
 from PIL import Image
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-TMP = '/tmp/opencode/progscan'
+TMP = str(_TEMP / "opencode/progscan")
 
 # ---- 图案：三种 AC 分布，用来逼出不同的 run 结构 ----
 def pat_flat(w, h):
@@ -250,7 +269,7 @@ fn main() -> I32:
 
 def bs_decodes(path):
     src = BS_MAIN % path
-    bsrc = '/tmp/opencode/progscan/one.bs'
+    bsrc = str(_TEMP / "opencode/progscan/one.bs")
     open(bsrc, 'w').write(src)
     r = subprocess.run(['./bin/bshost', bsrc, '--run'], cwd=ROOT,
                        capture_output=True, timeout=120)

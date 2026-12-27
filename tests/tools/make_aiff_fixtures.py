@@ -29,6 +29,25 @@
 @usage: python3 tests/tools/make_aiff_fixtures.py --check  # 只自检不落盘
 @related: tests/cases/aiff.bs, L4-domain/codec/audio/aiff.bs, plans/gap_todo.bs (T-AUD-AIFF)
 """
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import os
 import struct
 import sys
@@ -413,7 +432,7 @@ def build():
             raise AssertionError('%s: 样本回读不等于构造真值\n  got %r\n want %r'
                                  % (fx['name'], vals[:8], fx['vals'][:8]))
         # 第三方裁判腿：把字节交给 aifc，参数与样本都必须一致
-        path = os.path.join('/tmp', 'referee_%s.aif' % fx['name'])
+        path = str(_TEMP / 'referee_%s.aif' % fx['name'])
         open(path, 'wb').write(b)
         a = aifc.open(path, 'rb')
         p = a.getparams()
@@ -449,7 +468,7 @@ def build():
         items.append((rj['name'] + '.aif', b, None))
 
     # aifc 自己写的正例 + 它的缺省产物（AIFF-C）当拒档
-    tmp = '/tmp/aifc_%d' % os.getpid()
+    tmp = str(_TEMP / ('aifc_%d' % os.getpid()))
     os.makedirs(tmp, exist_ok=True)
     path, vals, nch, rate, frames, cpath = make_with_aifc(tmp)
     b = open(path, 'rb').read()

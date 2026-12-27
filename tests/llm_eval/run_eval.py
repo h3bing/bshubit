@@ -12,6 +12,25 @@
 ★ 没有端点时**明拒**（exit 2），不跳过且判通过（本仓 §289 的口径）。
 ★ 默认温度 0、每任务独立会话、单次输出上限 2048 token（LongCat 弱模型档）。
 """
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 
 import argparse
 import json
@@ -213,8 +232,8 @@ def main(argv):
         return 2
     # 每轮独立临时目录：两轮并发时共用 work.bs 会互相覆盖（实测过）
     import tempfile
-    tmp = tempfile.mkdtemp(prefix="bs_llm_eval_", dir=os.environ.get("TMPDIR", "/tmp"))
-    raw = a.save_dir or os.path.join(os.environ.get("TMPDIR", "/tmp"), "bs_llm_eval_raw")
+    tmp = tempfile.mkdtemp(prefix="bs_llm_eval_", dir=str(_TEMP))
+    raw = a.save_dir or str(_TEMP / "bs_llm_eval_raw")
     os.makedirs(raw, exist_ok=True)
     rows = []
     for t in tasks:

@@ -61,14 +61,22 @@ typedef enum {
 
 typedef struct {
     TokenType type;
-    char lexeme[MAX_TOKEN_LEN];
+    /* lexeme 指针化（2026-12-27）：定长 4KB 内嵌使 sizeof(Token)=4120、
+     * sizeof(ASTNode)=4176；204 文件导入闭包 → ~569K 节点 → 单进程
+     * `--check` 峰值 2.33GB，8 路并发超出 Windows 提交上限 → arena
+     * malloc 失败 → new_ast_node 返回 NULL 未检查 → SIGSEGV@0x1044。
+     * 改为堆分配共享指针后 sizeof(Token)≈32B、sizeof(ASTNode)≈120B。
+     * 词素在词法器出口经登记表统一回收（compiler.c lexeme_intern），
+     * Token 按值拷贝只复制 8B 指针，故各读点按只读使用。 */
+    const char *lexeme;
     union {
         long long int_val;
         double float_val;
         bool bool_val;
         /* TOK_STRING：**完整字面量**（堆分配，进程生命周期内不释放）。
-         * `lexeme` 仍是 MAX_TOKEN_LEN 定长副本，只服务诊断；语义/代码生成
-         * 必须用这里 —— 否则 >4095 字节的串会被静默截断（2026-10-26）。 */
+         * `lexeme` 是截断到 MAX_TOKEN_LEN-1 的诊断前缀，只服务诊断；
+         * 语义/代码生成必须用这里 —— 否则 >4095 字节的串会被静默截断
+         * （2026-10-26）。 */
         char *str_val;
     } value;
     int line, col;

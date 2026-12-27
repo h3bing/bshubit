@@ -9,20 +9,24 @@
 # ================================================================
 set -u
 cd "$(dirname "$0")/.."
+# 路径唯一真相：config/paths.conf（2026-12-27 裁定，见 tests/paths.sh 头部）
+source "$(dirname "$0")/paths.sh"
 EXPECTED=tests/expected/subtitle_aref.out
-GOT=$(mktemp /tmp/subaref.XXXXXX)
+GOT=$(mktemp "$BSH_TEMP/subaref.XXXXXX")
 trap 'rm -f "$GOT"' EXIT
 
 if [ -n "${SUB_REF_PY:-}" ]; then
     REF_PY="$SUB_REF_PY"
-elif [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import pysrt, webvtt' >/dev/null 2>&1; then
-    REF_PY=/usr/bin/python3
-elif [ -x /tmp/vv/bin/python3 ]; then
-    REF_PY=/tmp/vv/bin/python3
+elif python3 -c 'import pysrt, webvtt' >/dev/null 2>&1; then
+    REF_PY=python3
+elif python -c 'import pysrt, webvtt' >/dev/null 2>&1; then
+    REF_PY=python
 else
-    REF_PY=$(command -v python3 2>/dev/null || echo /usr/bin/python3)
+    # 本机 PATH 可能只有 python.exe（无 python3.exe）；两个都试过后仍没有带
+    # pysrt/webvtt 的解释器 ⇒ 交给下面统一的 FAIL 档（§297：裁判链断就是红）。
+    REF_PY=python3
 fi
-if [ ! -x "$REF_PY" ] || ! "$REF_PY" -c 'import pysrt, webvtt' >/dev/null 2>&1; then
+if ! command -v "$REF_PY" >/dev/null 2>&1 || ! "$REF_PY" -c 'import pysrt, webvtt' >/dev/null 2>&1; then
     # §297 的语义：SKIP 档不存在 —— 裁判链断就是红，但把原因说清（是环境缺
     # 裁判，不是实现漂移）。装好 pysrt + webvtt-py 即复绿。
     echo "FAIL: 字幕外部裁判 python 不在场或缺 pysrt/webvtt-py（$REF_PY）"

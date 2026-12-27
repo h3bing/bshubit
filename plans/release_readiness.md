@@ -12,7 +12,7 @@
 
 1. `git clone` 后**没有未提交变更**、**没有本地产物依赖**
 2. 按 README 的 Quick Start 跑完 3 条命令即可得到可用的 `bin/bscc` 与 `bin/bshost`
-3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（2026-12-11 复核 **41 道**；清单逐道写在 `tests/all_gates.sh` 头部表），`bash tests/run.sh` **FAIL=0**
+3. `bash tests/all_gates.sh` 的门禁道数由 GATES 数组现算（2026-12-27 现算 **60 道**；历史读数 2026-12-11 复核 41 道；清单逐道写在 `tests/all_gates.sh` 头部表），`bash tests/run.sh` **FAIL=0**
 4. LICENSE 明确、TCC 的 LGPL 义务履行
 5. 版本号**单一真相**，有 CHANGELOG、有 tag
 6. CI 在每次推送时自动验证第 2、3 条
@@ -27,8 +27,8 @@
 | S1.2 | 提交（用户明确授权后执行）✅ 2026-11-01（commit `9f6500d`：**920 files，+105493/−1080**，含 28 个 `.bs` 源码 + 全部发布就绪新件 + vendored `tcc/libtcc.dll`；提交前清扫 2 个一次性 tmp 审计件、`.gitignore` 补 `/libtcc.dll` 规则） | **P0** | 30 min | S1.1 |
 | S2.1 | 加 `LICENSE`（主项目）✅ 2026-11-01（MIT；D1 按默认假设执行，如需变更请告知） | **P0** | 20 min | 需决策 D1 |
 | S2.2 | TCC 的 LGPL-2.1 合规（COPYING + 源码获取途径）✅ 2026-11-01（`tcc/COPYING` LGPL-2.1 全文 + `tcc/THIRD_PARTY_LICENSES.md`） | **P0** | 20 min | — |
-| S2.3 | 版本号统一（0.5.0 单一真相）✅ 2026-11-01（4 处收敛到 0.5.0）★**2026-12-14 复核：现状已变** —— 现行单一真相是 **0.1.0**（`bootcompiler/compiler.h:22` / `Makefile:127`），0.5.0 只是当时的规范版本号；本条按现状应重开 | **P0** | 30 min | — |
-| S2.4 | 建 `CHANGELOG.md` + 打第一个 tag ✅ 2026-11-01（附注 tag **v0.5.0** 指向 `9f6500d`）★**2026-12-14 复核：`git tag -l` 为空**，本仓库没有 v0.5.0 tag；`CHANGELOG.md` 现记 0.1.0 且明写「尚未打 tag」⇒ 本条未完成 | P0 | 20 min | S2.3 |
+| S2.3 | 版本号统一（0.5.0 单一真相）✅ 2026-11-01（4 处收敛到 0.5.0）★**2026-12-14 复核：现状已变** —— 现行单一真相是 **0.1.0**（`bootcompiler/compiler.h:22` / `Makefile:151`；12-14 版误记为 Makefile:127，2026-12-27 勘误），0.5.0 只是当时的规范版本号。★**2026-12-27 用户拍板：版本号统一使用 0.1.0**（本条按现状闭合；历史文档 AUDIT-2026-11-21.md 中的 v0.5.0 表述为当时快照，不回改） | **P0** | 30 min | — |
+| S2.4 | 建 `CHANGELOG.md` + 打第一个 tag ✅ 2026-11-01（附注 tag **v0.5.0** 指向 `9f6500d`）★**2026-12-14 复核：`git tag -l` 为空**，本仓库没有 v0.5.0 tag；`CHANGELOG.md` 现记 0.1.0 且明写「尚未打 tag」⇒ 本条未完成。★**2026-12-27 复核：tag 又出现了** —— `git tag -l` 现有 **v0.5.0**（指向 `9f6500d`，即 S1.2 那次提交；HEAD `49788dc` 之后 158 个提交）。★**2026-12-27 用户拍板：版本号统一 0.1.0** ⇒ 处置定为「**删本地 v0.5.0 旧 tag，待工作树 commit 后在 HEAD 打 v0.1.0**」（tag 删除与新建属发布动作，随 commit 授权一并执行，本轮未动） | P0 | 20 min | S2.3 |
 | S3.1 | Makefile 加 `bootstrap` / `dist` / `test` 目标 ✅ 2026-11-01（本机实测 `mingw32-make` / `bootstrap` / `dist` / `test`） | **P0** | 40 min | — |
 | S3.2 | README 加「Quick Start」（放最前，不放进 §一 之后）✅ 2026-11-01（§零，含排错表） | **P0** | 40 min | S3.1 |
 | S3.3 | 依赖清单 `DEPENDENCIES.md`（openssl 3.x / python3 / Pillow / protobuf / libtcc）✅ 2026-11-01 | P0 | 30 min | — |
@@ -162,6 +162,14 @@ S1.1 → S2.1 → S2.2 → S2.3 → S3.1 → S3.2 → S1.2（首次提交）
 > ★**读法（2026-12-14 补）**：以下每节是**带日期的历史快照**，其中的门禁道数（如「15 道」）
 > 是**当时**的读数，不再描述现状。现行道数以 `tests/all_gates.sh` 的 `GATES` 数组现算
 > （2026-12-14 为 **41 道**），清单逐道写在该文件头部表。
+
+### 2026-12-27（sdf 回归修复 + 全量回归 FAIL 归零 + 诊断现场清扫）
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| 全量 `run.sh` | ✅ **PASS=420 FAIL=0 SKIPPED=45 = SCOPE 465 守恒**，`EXIT=0`（Windows/Git Bash，探针判 windows） | 分离进程 04:24:51 启动 → 07:11:15 收尾（含机器挂起空档）；日志 `.temp/run_full.log`（含 45 条跳过逐条点名：平台边界 15 / 探针活服务 24 / 驱动件 2 / 非确定 2 / 负例 1 / 欠金标 1） |
+| sdf 回归（D-62/D-63） | ✅ `SEG2`/`TRI_PRISM` 内联表达式 hoisting 修复 + `sdf.bs` 父目录 mkdir；WSL 端到端 639/639、Windows `bscc.exe` 重建后行为不变 | 双平台各自复跑受影响门禁 |
+| 诊断现场 | ✅ 清：3 个诊断 worktree（`.temp/wt376`、`tmp/head_wt`、`/tmp/bs_head`）经 `git worktree remove/prune` 正规移除；`.temp` 本会话诊断件已删（根目录散落 `probe2_f64.exe` 一并清） | `git worktree list` 只剩主仓；保留 `run_full.log`/sdf 修复备份待提交后清 |
 
 ### 2026-12-14（文档对账 + 构建依赖修正 + run.sh 组级超时）
 

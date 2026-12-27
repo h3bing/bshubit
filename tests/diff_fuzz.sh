@@ -19,6 +19,7 @@
 # 用法: bash tests/diff_fuzz.sh [N]      N = 种子数，缺省 50
 # 退出码: 0 = 全一致且比较器灵敏；1 = 有差异或比较器失灵
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -31,7 +32,7 @@ for b in "$CC" "$HOST" python3; do
     command -v "$b" >/dev/null 2>&1 || { echo "FAIL: 缺 $b"; echo "RESULT: FAIL"; exit 1; }
 done
 
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/bsh_diff_fuzz.XXXXXX") || { echo "FAIL: mktemp"; exit 1; }
+TMP=$(mktemp -d "$BSH_TEMP/bsh_diff_fuzz.XXXXXX") || { echo "FAIL: mktemp"; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 
 bad=0

@@ -9,11 +9,12 @@
 # 用法: bash tests/ml_serve_live.sh [port]
 # 退出码: 0 = 通过；1 = 失败
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
 PORT=${1:-18141}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/bsh_serve_live.XXXXXX") || { echo "FAIL: mktemp"; exit 1; }
+TMP=$(mktemp -d "$BSH_TEMP/bsh_serve_live.XXXXXX") || { echo "FAIL: mktemp"; exit 1; }
 PID=""
 cleanup() {
     [ -n "$PID" ] && kill "$PID" 2>/dev/null

@@ -107,7 +107,7 @@ fn __bs_ag_wall(v: Ptr) -> Void:      AG_B_WALL_S = cli_parse_int(v, AG_B_WALL_S
 # 不设档位 = 五格保持 0 = 用库默认（24 轮 / 12 编译 / 96 工具 / 64k / 10 分钟）。
 # 读数依据（2026-12-14 live，LongCat-2.5）：简单生成 103k、多文件 358k、
 # 复杂单文件约 400k、定点自修复 509k ⇒ 只有 quick 一档不够用。
-fn __bs_ag_allow_net(v: Ptr) -> Void: tool_guard_set_allow_always(1)
+fn __bs_ag_allow_net(v: Ptr) -> Void: tool_guard_set_allow_net(1)
 fn ag_mcp_add(name: Ptr, command: Ptr, timeout_ms: I32, stateful: U8):
     when name == 0 as Ptr || command == 0 as Ptr:
         return
@@ -276,7 +276,7 @@ let G_BSAG_FLAGS: [CliFlag; 28] = [
     CliFlag { name: "--max-tokens"   as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "最大 token 数" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--max-wall"     as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "最大墙钟秒数" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--profile"      as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "预算档位 quick|standard|long（后出现的 --max-* 覆盖它）" as Ptr, handler: 0 as Ptr },
-    CliFlag { name: "--allow-net"    as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "静默放行出网类工具（APPROVE_ALWAYS 一档）" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--allow-net"    as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "静默放行出网类工具（仅 RISK_NETWORK 的 APPROVE_ALWAYS，不放行 task/mcp/bash）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--mcp"          as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "启动一个 MCP 服务器（name=command，可重复；经 /bin/sh -c）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--allow-tool"   as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "按工具名放行 APPROVE_ALWAYS 一档（逗号分隔，如 mcp,notify）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--agent-profile" as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "子代理档案：read-only（缺省）| code-worker | image-worker | doc-worker | research-worker" as Ptr, handler: 0 as Ptr },
@@ -379,10 +379,12 @@ fn ag_serve_ws(h: Ptr, port: I32) -> I32:
     # 控制面：与 stdio 那条腿同一条缝（host_poll_control）。
     # 之前只有 host_serve_stdio 设过 control_fn，于是 WS 下 orch_cfg 永远拿不到控制面，
     # 取消/审批在 WS 模式形同虚设（D-42 的「WS 审批按无通道即拒」）。
+    let hml: Ptr = host_lock(h)
     let hv0: AgentHost = *(h as *AgentHost)
     hv0.control_fn = host_poll_control
     hv0.control_uctx = h
     *(h as *AgentHost) = hv0
+    host_unlock(hml)
     let srv: I32 = hub_wsserver_new(port)
     when srv < 0:
         ag_errln("bsagent: 监听失败（端口被占用或权限不足）" as Ptr)
@@ -593,15 +595,13 @@ fn ag_pump(uctx: Ptr, line: Ptr) -> I32:
     hub_fflush(o)
     return 1
 
-# 审批等待：host_approve 每转一圈叫一次 ask_fn。这里只负责把控制面队列里的
-# 取消/审批帧读进来；读到一帧就回 1，没读到就睡 20ms 回 0。
-# 真正判 allow/deny 的是 host_approve 自己对 HostPerm.answered 的检查。
+# 审批等待：host_approve 每转一圈叫一次 ask_fn。
+# 契约红线：ask_fn 返回 0 在 host_approve 里表示「退出等待、立即拒绝」，不是「这趟没读到」！
+# 旧版空闲睡 5*20ms 后返回 0，真人点 Allow 超过约 0.1s 就被静默拒掉（脚本毫秒级回才没暴露）。
+# 这里只要宿主还活着就返回 1 继续等；超时统一交给 host_approve 的 approve_ms 墙钟截止。
 fn ag_ask(uctx: Ptr, p: Ptr) -> I32:
     when uctx == 0 as Ptr:
         return 0
-    # 一次 ask_fn 内多转几圈：读线程可能刚把 permission 帧推进队列，
-    # 只 poll 一次就回 0 会让 host_approve 的 pump_budget 先耗尽，
-    # 于是 perm 被 drop，稍后到的 allow 只能拿到 -105。
     let i: I32 = 0
     loop:
         when i >= 5:
@@ -611,7 +611,7 @@ fn ag_ask(uctx: Ptr, p: Ptr) -> I32:
             return 1
         hub_sleep_ms(20 as U32)
         i = i + 1
-    return 0
+    return 1
 fn main() -> I32:
     G_FLAG_CFG = ptr_calloc(1 as U64, 8 as U64)
     __bs_ag_setup()
@@ -688,6 +688,9 @@ fn main() -> I32:
             let prj: Ptr = AG_PROJECT
             when prj == 0 as Ptr || hub_strlen(prj) == 0:
                 prj = "default" as Ptr
+            when sess_name_ok(prj) == 0:
+                ag_errln("bsagent: --project 不合规（须为 [a-z0-9_-]{1,32}）" as Ptr)
+                return 1
             AG_WS = hub_format("%s/%s/projects/%s" as Ptr, AG_USER_ROOT, AG_ACCOUNT, prj) as Ptr
             when AG_STORE == 0:
                 AG_STORE = hub_format("%s/%s/store" as Ptr, AG_USER_ROOT, AG_ACCOUNT) as Ptr
@@ -714,6 +717,9 @@ fn main() -> I32:
     when h == 0:
         ag_errln("bsagent: host_new 失败（store/account/ws 不合规）" as Ptr)
         return 1
+    # 交互审批等人点击：pump_budget 默认 64 次（每次 ask 仅 ~0.1s）会在几秒内耗尽；
+    # 放大到不会先于 approve_ms 墙钟（默认 120s）触发的量级，out_cap/approve_ms 保持原值。
+    host_set_limits(h, -1 as I32, 2000000 as I32, -1 as I32)
 
     # 挂下发泵：只挂 pump，不挂 ask —— 两者后果不同，不能顺手一起接。
     # pump 是「宿主往对端推一行」，推不动只影响画面刷新；
@@ -723,19 +729,8 @@ fn main() -> I32:
     let tools: I32 = tool_registry_init()
     when tools <= 0:
         ag_errln("bsagent: 工具挂载异常, 继续服务" as Ptr)
-    # 子代理档案：按白名单裁剪工具注册表。read-only 档从此不能 write/edit/bash。
-    when AG_PROFILE != 0 as Ptr:
-        let prof: Ptr = subagent_profile_by_name(AG_PROFILE)
-        let cur: Ptr = agent_tool_head()
-        loop:
-            when cur == 0 as Ptr:
-                break
-            when agent_tool_row_enabled(cur) != TOOL_OFF:
-                when subagent_profile_allows_tool(prof, agent_tool_row_name(cur)) == 0:
-                    agent_tool_set_enabled(agent_tool_row_name(cur), TOOL_OFF)
-            cur = agent_tool_row_next(cur)
-        subagent_profile_free(prof)
-        ag_errln(hub_format("bsagent: profile=%s（工具白名单已裁剪）\n" as Ptr, AG_PROFILE))
+    # 子代理档案裁剪移到 MCP broker 注册之后（见文件后部），否则动态注册的
+    # mcp.<server>.<tool> 默认 TOOL_ON，会把 read-only 白名单撕开口子。
 
     # 代码知识库：先装载、再挂提示构建器。
     # 顺序是硬的——`host_mount_prompt` 收下的是**那一刻**的索引指针，而
@@ -796,41 +791,47 @@ fn main() -> I32:
     # 换泵必须在这里做（而不是在 ag_serve_ws 里）：pump 是宿主那一格，
     # 谁后挂谁接管 —— 上面已经挂过 ag_pump，这里不覆盖就还在写 stdout。
     # MCP 服务器（--mcp name=command / bsagent.json 的 mcpServers）：
-    # 子进程随 agent 起、随 agent 灭；命令经 /bin/sh -c 解析。
-    # Windows 侧 execvp 未实现，如实提示。
+    # 子进程随 agent 起、随 agent 灭；命令经 /bin/sh -c（Windows 为 cmd.exe /c）解析。
     when AG_MCP_LAUNCH != 0 as Ptr:
-        when hub_strcmp(hub_platform(), "windows" as Ptr) == 0:
-            ag_errln("bsagent: --mcp 需要可用的 execvp，Windows 侧未实现" as Ptr)
-        else:
-            let br: Ptr = host_mcp_broker(h)
-            let cur: Ptr = AG_MCP_LAUNCH
-            loop:
-                when cur == 0 as Ptr:
-                    break
-                let lv: McpLaunch = *(cur as *McpLaunch)
-                when br != 0 as Ptr:
-                    when broker_start(br, lv.name, lv.command, lv.timeout_ms, lv.stateful) == 0:
-                        let nt: I32 = broker_register_tools(br, lv.name)
-                        hub_fprintf(hub_stderr(), "bsagent: MCP 服务器已登记 %s（%d 个服务器，%d 个工具）\n" as Ptr, lv.name, broker_count(br), nt)
-                    else:
-                        ag_errln(hub_format("bsagent: MCP 服务器启动失败：%s\n" as Ptr, lv.name))
+        let br: Ptr = host_mcp_broker(h)
+        let cur: Ptr = AG_MCP_LAUNCH
+        loop:
+            when cur == 0 as Ptr:
+                break
+            let lv: McpLaunch = *(cur as *McpLaunch)
+            when br != 0 as Ptr:
+                when broker_start(br, lv.name, lv.command, lv.timeout_ms, lv.stateful) == 0:
+                    let nt: I32 = broker_register_tools(br, lv.name)
+                    hub_fprintf(hub_stderr(), "bsagent: MCP 服务器已登记 %s（%d 个服务器，%d 个工具）\n" as Ptr, lv.name, broker_count(br), nt)
                 else:
-                    # 兼容旧路径：宿主没有 broker 时仍登记到进程级表
-                    let argv: Ptr = ptr_calloc(4, 8 as U64)
-                    *(argv as *Ptr) = "/bin/sh" as Ptr
-                    *(ptr_add(argv, 8) as *Ptr) = "-c" as Ptr
-                    *(ptr_add(argv, 16) as *Ptr) = lv.command
-                    *(ptr_add(argv, 24) as *Ptr) = 0 as Ptr
-                    let mc: Ptr = mcp_open("/bin/sh" as Ptr, argv, lv.name)
-                    ptr_free(argv)
-                    when mc != 0 as Ptr:
-                        when mcp_registry_add(lv.name, mc) == 0:
-                            hub_fprintf(hub_stderr(), "bsagent: MCP 服务器已登记 %s（%d 个服务器）\n" as Ptr, lv.name, mcp_registry_count())
-                        else:
-                            mcp_close(mc)
+                    ag_errln(hub_format("bsagent: MCP 服务器启动失败：%s\n" as Ptr, lv.name))
+            else:
+                # 兼容旧路径：宿主没有 broker 时仍登记到进程级表
+                let argv: Ptr = broker_cmd_argv(lv.command)
+                let mc: Ptr = mcp_open(broker_cmd_exe(), argv, lv.name)
+                ptr_free(argv)
+                when mc != 0 as Ptr:
+                    when mcp_registry_add(lv.name, mc) == 0:
+                        hub_fprintf(hub_stderr(), "bsagent: MCP 服务器已登记 %s（%d 个服务器）\n" as Ptr, lv.name, mcp_registry_count())
                     else:
-                        ag_errln(hub_format("bsagent: MCP 服务器启动失败：%s\n" as Ptr, lv.name))
-                cur = lv.next
+                        mcp_close(mc)
+                else:
+                    ag_errln(hub_format("bsagent: MCP 服务器启动失败：%s\n" as Ptr, lv.name))
+            cur = lv.next
+    # 子代理档案白名单：必须在 MCP 动态工具注册之后再裁，否则 mcp.* 行以默认
+    # TOOL_ON 绕过 profile（read-only 也能拿到 MCP 工具）。
+    when AG_PROFILE != 0 as Ptr:
+        let prof: Ptr = subagent_profile_by_name(AG_PROFILE)
+        let cur: Ptr = agent_tool_head()
+        loop:
+            when cur == 0 as Ptr:
+                break
+            when agent_tool_row_enabled(cur) != TOOL_OFF:
+                when subagent_profile_allows_tool(prof, agent_tool_row_name(cur)) == 0:
+                    agent_tool_set_enabled(agent_tool_row_name(cur), TOOL_OFF)
+            cur = agent_tool_row_next(cur)
+        subagent_profile_free(prof)
+        ag_errln(hub_format("bsagent: profile=%s（工具白名单已裁剪，含 MCP 动态工具）\n" as Ptr, AG_PROFILE))
     when AG_LISTEN > 0:
         host_set_approval(h, ag_ws_pump, 0 as Ptr, ag_ask, h)
         let wsn: I32 = ag_serve_ws(h, AG_LISTEN)

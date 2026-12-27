@@ -201,51 +201,124 @@ fn hub_wsserver_handshake(conn: Ptr) -> Bool:
 # --------------------------------------------------------
 # 读取 HubWebSocket frame
 # --------------------------------------------------------
+# 单帧负载上限：16 MiB。控制面 JSON 远小于此；无上限会让对端只发一个 64 位长度头
+# 就骗我们分配数 GB 内存（或被负 I32 截断后按负数分配）。
+const HUB_WS_MAX_PAYLOAD: I32 = 16777216
+
+# 读取一帧。所有临时缓冲都在 Tier-2（hub_heap_*），函数内自释放，返回的 frame /
+# payload / mask_key 也全部在 Tier-2，由调用方用 hub_heap_free 释放。
+# 关键一致性：旧版直接 net_recv_all 消费字节，且不查 ext/mask/payload 的返回值；
+# net_recv_all 遇到 EAGAIN/对端暂停只读回部分字节就返回，半包字节被吞掉后下一帧
+# 从帧中间开始解析，整条流永久错位。这里先用 MSG_PEEK（flags=66 = MSG_PEEK|MSG_DONTWAIT）**不消费地**确认
+# 整帧已齐再一次性收走；未齐返回 null 且不推进一个字节，保持 conn.state=1；
+# 只有对端关闭（peek 返 0）或帧本身非法（127 最高位非 0 / 超长）才置 state=3。
 fn hub_wsserver_read_frame(conn: Ptr) -> Ptr:
     when conn == null: return null
     let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    
-    # Read frame header (2 bytes minimum)
-    let hdr: Ptr = ptr_alloc(14 as U64)
-    let n: I32 = net_recv_all(sock, hdr, 2)
-    when n < 2:
-        ptr_free(hdr)
+    when sock < 0:
         return null
-    
-    let b0: U8 = ptr_read_u8(hdr)
-    let b1: U8 = ptr_read_u8(ptr_add(hdr, 1 as I32))
-    
+    let hb: Ptr = hub_heap_alloc(14 as U64)
+    when hb == 0 as Ptr:
+        return null
+    ptr_memset(hb, 0, 14 as U64)
+    let n0: I32 = hub_recv(sock, hb, 2 as U64, 66)
+    when n0 != 2:
+        hub_heap_free(hb)
+        when n0 == 0:
+            ptr_write_i32(ptr_add(conn, 40 as I32), 3)
+        return null
+
+    let b0: U8 = ptr_read_u8(hb)
+    let b1: U8 = ptr_read_u8(ptr_add(hb, 1 as I32))
     let fin: Bool = (b0 & 0x80) != 0
     let opcode: U8 = (b0 & 0x0F) as U8
     let masked: Bool = (b1 & 0x80) != 0
     let payload_len: I32 = (b1 & 0x7F) as I32
-    
+
+    let hbase: I32 = 2
+    when payload_len == 126:
+        hbase = 4
+    else when payload_len == 127:
+        hbase = 10
+    let hlen: I32 = hbase
+    when masked:
+        hlen = hlen + 4
+    # 先把完整扩展长度字段 peek 出来（不消费），解析出精确帧长。
+    when hbase > 2:
+        let nh: I32 = hub_recv(sock, hb, hbase as U64, 66)
+        when nh != hbase:
+            hub_heap_free(hb)
+            return null
+
     let actual_len: I32 = payload_len
     when payload_len == 126:
-        let ext: Ptr = ptr_alloc(2 as U64)
-        net_recv_all(sock, ext, 2)
-        actual_len = ((ptr_read_u8(ext) as I32) << 8) | (ptr_read_u8(ptr_add(ext, 1)) as I32)
-        ptr_free(ext)
+        actual_len = ((ptr_read_u8(ptr_add(hb, 2)) as I32) << 8) | (ptr_read_u8(ptr_add(hb, 3)) as I32)
     else when payload_len == 127:
-        let ext: Ptr = ptr_alloc(8 as U64)
-        net_recv_all(sock, ext, 8)
-        actual_len = (ptr_read_u8(ext) as I32) << 24
-        actual_len = actual_len | ((ptr_read_u8(ptr_add(ext, 1)) as I32) << 16)
-        actual_len = actual_len | ((ptr_read_u8(ptr_add(ext, 2)) as I32) << 8)
-        actual_len = actual_len | (ptr_read_u8(ptr_add(ext, 3)) as I32)
-        ptr_free(ext)
-    
-    # Read mask key
+        # RFC 6455：127 后是 8 字节无符号大端长度，最高位必须为 0。
+        let big: I64 = 0 as I64
+        let k: I32 = 0
+        loop:
+            when k >= 8:
+                break
+            big = (big << 8) | (ptr_read_u8(ptr_add(hb, 2 + k)) as I64)
+            k = k + 1
+        when big < 0 as I64 || big > HUB_WS_MAX_PAYLOAD as I64:
+            ptr_write_i32(ptr_add(conn, 40 as I32), 3)
+            hub_heap_free(hb)
+            return null
+        actual_len = big as I32
+    when actual_len < 0 || actual_len > HUB_WS_MAX_PAYLOAD:
+        ptr_write_i32(ptr_add(conn, 40 as I32), 3)
+        hub_heap_free(hb)
+        return null
+
+    # 不消费地 peek 整帧（头 + 可选掩码 + 负载）：少于 total 说明只是分片还没到齐，
+    # 原样返回 null，一个字节都不消费，下一次轮询接着等剩余字节。
+    let total: I32 = hlen + actual_len
+    let all: Ptr = hub_heap_alloc(total as U64 + 1 as U64)
+    when all == 0 as Ptr:
+        hub_heap_free(hb)
+        return null
+    let pk: I32 = hub_recv(sock, all, total as U64, 66)
+    when pk != total:
+        hub_heap_free(all)
+        hub_heap_free(hb)
+        return null
+    # 已确认队列里齐整 total 字节，正式读走；仍核对两次读取的确切字节数。
+    let got_h: I32 = net_recv_all(sock, hb, hlen)
+    when got_h != hlen:
+        hub_heap_free(all)
+        hub_heap_free(hb)
+        ptr_write_i32(ptr_add(conn, 40 as I32), 3)
+        return null
+    let got_p: I32 = 0
+    when actual_len > 0:
+        got_p = net_recv_all(sock, all, actual_len)
+        when got_p != actual_len:
+            hub_heap_free(all)
+            hub_heap_free(hb)
+            ptr_write_i32(ptr_add(conn, 40 as I32), 3)
+            return null
+
     let mask_key: Ptr = null
     when masked:
-        mask_key = ptr_alloc(4 as U64)
-        net_recv_all(sock, mask_key, 4)
-    
-    # Read payload
-    let payload: Ptr = ptr_alloc(actual_len as U64)
+        mask_key = hub_heap_alloc(4 as U64)
+        when mask_key == 0 as Ptr:
+            hub_heap_free(all)
+            hub_heap_free(hb)
+            return null
+        ptr_memcpy(mask_key, ptr_add(hb, hbase), 4 as U64)
+
+    let payload: Ptr = hub_heap_alloc(actual_len as U64 + 1 as U64)
+    when payload == 0 as Ptr:
+        hub_heap_free(all)
+        hub_heap_free(hb)
+        when mask_key != null:
+            hub_heap_free(mask_key)
+        return null
+    ptr_memset(payload, 0, actual_len as U64 + 1 as U64)
     when actual_len > 0:
-        net_recv_all(sock, payload, actual_len)
-        # Unmask if needed
+        hub_memcpy(payload, all, actual_len as U64)
         when masked && mask_key != null:
             let i: I32 = 0
             loop:
@@ -254,16 +327,21 @@ fn hub_wsserver_read_frame(conn: Ptr) -> Ptr:
                 let val: U8 = ptr_read_u8(ptr_add(payload, i as I32))
                 ptr_write_u8(ptr_add(payload, i as I32), val ^ m)
                 i = i + 1
-    
-    ptr_free(hdr)
-    
+    hub_heap_free(all)
+    hub_heap_free(hb)
+
     # Create frame object
     # ★这里原先 ptr_alloc(24)，而下面往 @36(actual_len)/@40(payload)/@48(mask_key) 写字段 ——
     #   最远的 mask_key 落在第 48 字节，**越界 24 字节**，每读一帧都踩一次相邻堆。
     #   按 view HubWsFrame 的真实跨度分配（mask_key @48 占 8 字节 ⇒ 56）。
     #   越界写不报错、不崩溃，只在下一次别的分配取到那块内存时表现为「数据莫名变了」，
     #   是最难查的一类。
-    let frame: Ptr = ptr_alloc(56 as U64)
+    let frame: Ptr = hub_heap_alloc(56 as U64)
+    when frame == 0 as Ptr:
+        hub_heap_free(payload)
+        when mask_key != 0 as Ptr:
+            hub_heap_free(mask_key)
+        return null
     ptr_write_bool(frame, fin)
     ptr_write_u8(ptr_add(frame, 33 as I32), opcode)
     ptr_write_bool(ptr_add(frame, 34 as I32), masked)
@@ -277,16 +355,24 @@ fn hub_wsserver_read_frame(conn: Ptr) -> Ptr:
 # --------------------------------------------------------
 fn hub_wsserver_send_frame(conn: Ptr, opcode: U8, payload: Ptr, len: I32) -> I32:
     when conn == null: return -1
+    when len < 0:
+        return -1
+    when len > 0 && payload == null:
+        return -1
     let sock: I32 = ptr_read_i32(ptr_add(conn, 32 as I32))
-    
-    # Build frame header
+    when sock < 0:
+        return -1
+
+    # Build frame header（发送只发生在主线程；buf 用 arena ptr_alloc 并立即 ptr_free）
     let hdr: Ptr = ptr_alloc(14 as U64)
+    when hdr == 0 as Ptr:
+        return -1
     let pos: I32 = 0
-    
+
     # FIN + opcode
     ptr_write_u8(hdr, (0x80 | opcode) as U8)
     pos = pos + 1
-    
+
     # Mask bit + payload length (server frames are unmasked)
     when len < 126:
         ptr_write_u8(ptr_add(hdr, pos as I32), len as U8)
@@ -298,22 +384,30 @@ fn hub_wsserver_send_frame(conn: Ptr, opcode: U8, payload: Ptr, len: I32) -> I32
         ptr_write_u8(ptr_add(hdr, (pos + 1) as I32), len as U8)
         pos = pos + 2
     else:
+        # RFC 6455 的 127 分支是 **8 字节** 64 位大端长度（头总长 10 字节）。
+        # 旧版只写了 4 字节（高 4 字节没写、pos 只加 4），对端把紧跟的负载前 4 字节
+        # 当成高 32 位长度，整帧解析必错。I64 循环逐字节写全 8 位。
         ptr_write_u8(ptr_add(hdr, pos as I32), 127)
         pos = pos + 1
-        ptr_write_u8(ptr_add(hdr, pos as I32), (len >> 24) as U8)
-        ptr_write_u8(ptr_add(hdr, (pos + 1) as I32), (len >> 16) as U8)
-        ptr_write_u8(ptr_add(hdr, (pos + 2) as I32), (len >> 8) as U8)
-        ptr_write_u8(ptr_add(hdr, (pos + 3) as I32), len as U8)
-        pos = pos + 4
-    
-    # Send header
-    hub_send(sock, hdr, pos as U64, 0)
+        let l64: I64 = len as I64
+        let bidx: I32 = 0
+        loop:
+            when bidx >= 8:
+                break
+            let sh: I32 = (7 - bidx) * 8
+            ptr_write_u8(ptr_add(hdr, pos + bidx), ((l64 >> sh) & 255) as U8)
+            bidx = bidx + 1
+        pos = pos + 8
+
+    # 用 net_send_all 循环处理部分写，并检查返回值；旧版裸 hub_send 忽略短写。
+    let ok_h: Bool = net_send_all(sock, hdr, pos)
     ptr_free(hdr)
-    
-    # Send payload
+    when ok_h == false:
+        return -1
     when len > 0 && payload != null:
-        hub_send(sock, payload, len as U64, 0)
-    
+        when net_send_all(sock, payload, len) == false:
+            return -1
+
     return len
 
 # --------------------------------------------------------

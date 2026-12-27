@@ -80,7 +80,7 @@
   差分门绿？定点绿？）。**长期档仍未消**：`.bs` 单实现 + 极小 C 启动器，
   把「两份实现」降为「一份实现 + 一份引导」——独立大工程，另立账本条目。
 
-## D-04 AST / token 没有 teardown，`make asan` 只能在 `detect_leaks=0` 下绿
+## D-04 AST / token 没有 teardown，`make asan` 只能在 `detect_leaks=0` 下绿 —— （已消 2026-11-19）
 
 - 登记: 2026-11-16
 - 严重度: P2
@@ -96,7 +96,7 @@
   印，属预期。
 - 消账: 已执行完毕——`make asan` 后 `LD_PRELOAD=$(gcc -print-file-name=libasan.so) ASAN_OPTIONS=detect_leaks=1 bin/bscc-asan L1-base/hub_text.bs --check` 实测 0 泄漏；本条改为历史记录。
 
-## D-05 `--full` 三道全语料门禁从未完整跑完过一次
+## D-05 `--full` 三道全语料门禁从未完整跑完过一次 —— （已消 2026-11-19）
 
 - 登记: 2026-11-16
 - 严重度: P2
@@ -111,7 +111,7 @@
 - 现状: `bug.md` / `README.md` 的字节·行数·节数**一律现算**（`wc -c`/`wc -l`/`grep -c '^## §' bug.md`）—— 写死读数本身就在腐烂（2026-12-14 实测 `wc -c -l bug.md` = **3,687,615 字节 / 38,219 行**、`grep -c '^## §' bug.md` = **383** 个条目 / **227** 个唯一节号（`tests/doc_index_sync.sh` 同一读数），`bug-index.md` 也是 227 个唯一节号；2026-11-26 的读数是 3,647,192 字节 / 37,423 行 / 359 个条目 / 212 个唯一节号，更早旧写「2.0 MB / 21,828 行 / 184 节 / 157 个唯一节号」是当时的读数，留作历史）。内容质量不低，但**单文件数 MB 的缺陷账本**既无法被新读者通读，也无法被 diff 审阅。信息密度高 ≠ 可读。
 - 消账: 已有 `bug-index.md`（生成器 `tests/tools/bug_index_hyphen_gen.py`，由 `tests/doc_index_sync.sh` 判它与 `bug.md` 的 `^## §` 集合逐条一致；§385 前该索引无生成器且停在 §300，门禁必然真红，现已闭合）。**本条要等 `bug.md` 真正按主题或按季度拆成多文件 + 一个索引**才算消账；索引只是让「现在能用」，不是拆分本身。
 
-## D-07 33 个跳过件长期无主
+## D-07 33 个跳过件长期无主 —— （已消 2026-11-19）
 
 - 登记: 2026-11-16
 - 严重度: P3
@@ -389,7 +389,7 @@
 - ★与 D-15 同族的诚实边界：本门在**本机是绿的**，缺的是「量具的量具」那一格；
   这与 §332/§334 把「天花板」「gatebite 登记表」立成正式欠账是同一种处理。
 
-## D-18 帧解析把「括号未闭合」回成 `-204`（形状不符），把语法错误指到语义层
+## D-18 帧解析把「括号未闭合」回成 `-204`（形状不符），把语法错误指到语义层 —— （已消 2026-12-07）
 
 - 登记: 2026-11-25
 - 严重度: P3
@@ -550,8 +550,9 @@
 - 消账: 分四步，各自可判：① 消息内容段支持 `image_url`（`MsgLog` / `LlmRequest` / wire / transport 四处 + 金标）；② 打开 `stream` 并实现 SSE 增量读环；③ 请求可选 `response_format`；④ 解析并记账 `reasoning_content`。判据：对着 LongCat-2.5 跑一条带图请求、一条 stream 请求、一条 `json_object` 请求，读数落 `tests/bench/last_live.txt` 或新金标。
 - 2026-12-20 进度（读码复核）：① 与 ④ **代码已落**（`LlmRequest`/MsgLog RAW 用户行按原样嵌入多模态 `content` 数组、`image_url` 原样透传；`llm_provider.bs` 解析并记账 `reasoning_content`，`agent_llm_min` t4b/响应解析有判线，Windows 全量通过）；③ 请求仍不设 `response_format`、② `stream` 仍恒 false 且传输只接定长响应 ⇒ 本条**未消**（余 ②③ 两格，需配 live 端点或剧本 mock 金标）。
 - 2026-12-20 第二轮（实测）：② 与 ③ **代码已落**。③ `LlmRequest` 新增 `fmt_raw`（RAW 对象文本，SIZE 80→88）与 `llm_request_set_response_format`，仅在调用方给了时才发 `'"response_format":{...}'`；② `stream` 不再恒 false（`llm_request_set_stream`），`llm_chat` 按 `req.stream` 分流到新的 `llm_resp_parse_sse`：逐 `data:` 帧解码，content 分片累加、tool_calls 按 `index` 归位（id/name 取首现、arguments 逐段拼接）、finish/usage 取末帧，**合成一条等价 chat.completion 后仍走同一个 `llm_resp_parse`**（读侧判决保持一处，不复制第二套语义）。门禁：`agent_llm_min` t7/t8（默认请求体逐字节不变 / `stream:true` / response_format 原样嵌入且不被再转义 / SSE 合成出 content+tool_calls+usage / 端点无视 stream 时回落定长解析）；联机 `tests/agent_http_roundtrip.sh` 新增 h9（mock 回 `text/event-stream`+chunked，读数 `h9 stream err=0 finish=1 content=[流式] tok=5`，门 9/9→10/10）。**边界（未做）**：EOF 型 SSE（无 Content-Length 且连接不断）仍会等满一次交换总时限才收手，故流式要求上游用 chunked 或发完即关；逐 token 推给界面需另立回调通道，本层没有，故不做半截。
+- 2026-12-27 复核: 账本现状滞后，残项需收窄 —— 流式增量读环（D-51）、`response_format`（`L6-app/agent/llm/llm_provider.bs:123` `llm_request_set_response_format`）、`reasoning_content` 解析（同文件 `:571`）均已落地；实测 `L6-app/agent` 内 `image_url` 0 命中，**真残项只剩多模态图像/视频输入 `image_url` 未接**。标题保留原题，消账范围以本复核为准。
 
-## D-28 `bshost --run` 对没有 `main` 的程序回 CLI 用法（rc=2），而不是代码诊断
+## D-28 `bshost --run` 对没有 `main` 的程序回 CLI 用法（rc=2），而不是代码诊断 —— （已消 2026-12-20）
 
 - 登记: 2026-12-14
 - 严重度: P2
@@ -639,6 +640,7 @@
 - 现状: 全量 `all_gates` 里 `gatebite_gate` 撞 1500 秒上限被 timeout 杀掉（rc=124）；它正在做的 `sema-missing-negfixture` 注入**没有还原**，`tests/errors/mutability.bs` 被删。下一次跑 gatebite 时基线 `sema_cross` 直接假红（「基线不绿」），真因只有 `git status` 看得出来。gatebite 正常退出时有还原核验，**被信号杀掉这条路径没有**。
 - 消账: 给 gatebite 的注入装信号处理（TERM/INT 时走 `finally` 还原），或 `all_gates` 对超时门用组级 TERM→KILL 并留宽限；再加一条「跑前跑后对注入目标做基线核对」。判据 = 人为 SIGTERM gatebite 后 `git status` 无残留、`sema_cross` 基线仍绿。
 - 2026-12-20 进展（待 Linux 实跑收口）：两条都已落代码 —— ① `tests/tools/inject_gate_bite.py:main` 装 SIGTERM/SIGINT/SIGHUP 处理转 `SystemExit`，走 finally 逐条 undo（逐字节还原+核验）；② `tests/all_gates.sh` 在 `setsid` 可用时用 `tests/lib/cross_timeouts.sh:cross_pg_timeout` 组级杀，宽限 1→3 秒（给 finally 留还原时间）。本机 Windows Git Bash 无 `setsid`，退回 plain `timeout`；「人为 SIGTERM gatebite 后 `git status` 无残留」尚未在 Linux 实跑，故本条不销。
+- 2026-12-27 复核: 信号保护**已写进代码** —— `tests/tools/inject_gate_bite.py` 把 SIGTERM/SIGINT/SIGHUP 转为 `SystemExit` 走 `try/finally` 逐字节还原并比对（`:362-372`、`:445`），`tests/all_gates.sh` 也已接组级 `cross_pg_timeout` 并把本门上限提至 5880s。消账判据里「人为 SIGTERM gatebite 后 `git status` 无残留」这一专项实测尚未在本轮执行，故暂留未消。
 
 ## D-35 生成 C 的形参名撞 Windows 头宏（`near`/`far`）⇒ Windows 构建 bsagent 失败（已消 2026-12-20）
 
@@ -656,7 +658,7 @@
 - 2026-12-20 复核（实测）：本机依赖已装齐。`powershell -File tests/run.ps1 =lz4_bzip2_roundtrip` ⇒ `PASS=1 FAIL=0`；`powershell -File tests/run.ps1 subtitle` ⇒ `PASS=2 FAIL=0`。⇒ 「唯一红是缺 lz4 包」这半边**已消**；`windows-smoke` 转硬性仍需 GitHub 上一次全绿日志，余下半边继续挂账。
 - 2026-12-20 续（X11 半边已落）：`tests/gui_x11_clip_gate.sh` / `gui_x11_key_gate.sh` 顶部加**平台边界**——非 Linux 且既无 `DISPLAY` 又无 `xvfb-run` 时印明原因 + `RESULT: SKIP` 并 exit 0，不再静默照跑（无 X 服务必然红在连接处，读起来像实现坏了）。本机实测：`uname=MINGW64_NT-10.0-19045` ⇒ 两道均 `RESULT: SKIP` rc=0；经聚合器 `bash tests/all_gates.sh --gate=gui_x11_clip_gate.sh --gate=gui_x11_key_gate.sh` 记成 SKIP 一档（「今天没看这一格」，不算绿也不算红），`2/2 道门禁失败`的口径即聚合器把 SKIP 计入 bad 的既有语义。Linux 侧行为一字未改（仍走 xvfb-run）。★残留：`windows-smoke` 转硬性仍需 GitHub 一次全绿日志。
 
-## D-37 GUI 真窗口路径缺自动门禁（bsclient 实测仅人工）
+## D-37 GUI 真窗口路径缺自动门禁（bsclient 实测仅人工） —— （已消 2026-12-27）
 
 - 登记: 2026-12-20
 - 严重度: P2
@@ -682,6 +684,7 @@
     非 Windows 上该门直接 FAIL 明说臂未落、不 SKIP；整图金标以「同盒前后裁剪 diffcrop」替代。
 
 > AI生成
+- 2026-12-27 复核: 消账判据**已满足**（补标已消）—— `tests/gui_real_click_gate.sh` 已在 `tests/all_gates.sh` 的 `GATES` 数组内；2026-12-27 在本机真实桌面跑 `bash tests/all_gates.sh --gate=gui_real_click_gate.sh`（补建 `bin/gui_demo_tabs` 后）`RESULT: PASS`，`gui_selfplay_gate.sh` 同 PASS。
 
 ## D-38 子代理仍未传 MCP / CKB / 审批通道（已消 2026-12-25）
 
@@ -739,6 +742,7 @@
 - 严重度: P2
 - 现状: 多次重复 + 传输层重试已落地（2026-12-26）：live 档每档最多试 3 次，遇到 `rc=-53`（`LLM_ERR_EXCHANGE`）整轮重跑，之后再做「3 次取多数」。：live 档每档 3 次、多数判定，`last_live.txt` 写 `reps=3`，`bench_live_owed.sh` 按「每档 ≥ ⌈reps/2⌉ 行 conv=1」判；第 6 次连跑 write 3/3、change 2/3、review 3/3，D-01 因此消账。**残**：传输层仍无重试 —— 第 6 次的 change 档有一次 `rc=-53`（`LLM_ERR_EXCHANGE`）直接终止该档，靠另两次补足 2/3。另：`bench.sh` 运行中编辑会被 bash 增量读截断（上一轮 `line 202: syntax error`），这条要写进维护纪律。
 - 消账: 已满足（每档最多 3 次重试 + 3 次多数判定 + `reps=3` + `bench_live_owed.sh` 多数判据）。
+- 2026-12-27 复核: 标题与消账行原先打架（标题写「传输层重试仍残」而消账写「已满足」），统一为已消 —— `tests/bench.sh:164-171` 已实现遇 `rc=-53`（`LLM_ERR_EXCHANGE`）整轮重跑至满 3 次 + 多数判定，满足消账判据；需知悉其粒度是「bench 档级重跑整轮」而非单次 HTTP 交换内部自动重连。
 
 ## D-46 工具执行没有进程级沙箱（bash/run 可任意执行、可出网）
 
@@ -795,7 +799,7 @@
 - 登记: 2026-12-26
 - 严重度: P3
 - 现状: **退出崩溃已修**（修前约 5/60）：`subagent_kill` 原先在主线程 `subproc_close(v.sub)`，而工作线程可能正在 `subagent_call` 里用同一个 `in_f`/`out_fd` —— 跨线程 `fclose` 是 use-after-free（core 里是 JIT 线程在 libc free/读野指针，另有 `free(): invalid pointer`）。改为 `subproc_kill`（只 `kill(-pid, SIGKILL)`，不碰 fd/FILE*）+ `SubAgent.killed` 位；工作线程在 20ms 一次的读环里自查退出，fd 由 join 之后的 `subagent_close` 统一关。修后连续 40+ 次 `bin/bshost tests/cases/task_async.bs --run` **0 崩溃**。**残**：仍偶发（约 1/25–1/40）一条功能判线失败（`ta.collect.running` / `ta.wait.text` / `ta.cancel.ok` / `ta.cross.cancel` / `ta.owner.wait` 之一）：某个 worker 的 `subagent_prompt` 回 0，`subagent_err` 偶见 `-1`（`SUBAGENT_ERR_TIMEOUT`，但 mock 只睡 2 秒、deadline 5 分钟，时序上不该发生），或 `run` 没回 task_id。未定位；`task_async` 的 import 闭包不含 LLM/编排代码，与本轮 D-51 改动无关。
-- 消账: ① 崩溃已满足（`subagent_kill` / `subproc_kill` / `killed`，压测 40+ 次 0 崩溃、`core` 文件 0 个）；② 剩余功能偶发：把 `task_table_poll` 对 `done`/`result` 的无锁读改成持 `v.mutex` 读（消除数据竞争）；在 `task_worker` 出口与 `task_action_run` 各失败分支落**带 task_id / err / killed 的可复现日志**，用 `for i in $(seq 1 60); do bin/bshost tests/cases/task_async.bs --run; done` 压到复现后按日志定位；判据：连续 60 次全绿且 `/tmp/bs_core/core.*` 为 0。
+- 消账: ① 崩溃已满足（`subagent_kill` / `subproc_kill` / `killed`，压测 40+ 次 0 崩溃、`core` 文件 0 个）；② **竞态根因已定位并修（2026-12-26 复查）**：`task_table_run` 原先在 `thread_start` 之后无锁写回整个 136 字节 `TaskHandle`（id/thread/next），而 `task_worker` 结束时持 `mutex` 写回整个结构；两者交错会用 worker 的旧副本盖掉 id/thread/next ⇒ `run` 回 `task_id=0`、`collect/wait` 找不到、free 漏 join。同时 `task_table_poll`/`state`/`wait` 对 `done`/`result`/`merged` 无锁读写，且 worker 可把取消态 `state=2` 盖回 1。已改为：不可变格（id/next）起线程前落定、thread 持 mutex 写回；`poll`/`state`/`wait` 全部持 mutex 读写并互斥做 `subagent_ws_merge`；worker 不覆盖已取消态。新增并行竞态门禁 `tests/cases/task_table_race.bs`（64 次高频起线程，不依赖外部进程，Windows/Linux 均可跑），连续 20 次全绿。**残**：`task_async` 真外部进程档在 Linux 上连跑 60 次确认（本机 Windows 缺 POSIX `sleep`/`python3` 别名，尚不能代跑）；若仍偶发，再在 `task_worker` 出口与 `task_action_run` 失败分支落带 task_id/err/killed 的日志。
 
 ## D-54 已消：bshost 重建 bsagent 因语义层字符串池 16MB 耗尽而 SIGSEGV（2026-12-26）
 
@@ -838,3 +842,49 @@
 - 严重度: P2
 - 现状: 已消（2026-12-26）。`guimcp` 只有 render/inspect/hot 的「看图改帧」闭环，模型无法在无头树里验证交互。新增 `simulate` 工具：`events` 数组，每项 `{"click":"id"}` / `{"type":"id","text":"..."}` / `{"toggle":"id"}`；按 node id 找到控件，走**真控件表** `widget_ops_row_for(...).on_event` 派发（与客户端同一份实现），但不做像素命中。回执含 `seen`/`applied` 与更新后的 `boxes`/`text`（输入件的 text 走 `gui_input_src`，编辑缓冲优先）。未知 id 不崩、只记 `applied` 不加。
 - 消账: 已满足 —— `bash tests/guimcp_simulate_gate.sh`（click/type/toggle + 输入回显 + switch 翻转 + 未知 id）；已进 `all_gates`。
+
+## D-60 已消：WS 控制面读线程与主循环共享全局 arena（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P1
+- 现状: 已消。`ag_serve_ws` 每帧 `hub_arena_reset()` 会整条释放全局 arena，而跨帧存活的 `host_ctrl_reader_ws` 与 `hub_wsserver_read_frame` 一直在用 `ptr_alloc`/`ptr_calloc` 分配帧头、负载、`frame`、peek 格与队列行 —— 主循环复位后读线程手里是指向已释放段的野指针，下一帧 `ptr_read_u8(hdr)` 直接 SIGSEGV（Windows 上 `ws_control_gate` 稳定复现：initialize 成功、session/new 即崩，gdb 回溯落在 `ptr_read_u8`）。队列行还以 arena 指针交给 `tool_heap_free`（跨层 free）。已改为：`hub_wsserver_read_frame` 全路径 `hub_heap_alloc`/`hub_heap_free` 并补 OOM 判空；`host_ctrl_reader_ws` 的 peek 格与行缓冲改 Tier-2，free 全部配对 `hub_heap_free`。
+- 消账: 已满足 —— `bash tests/ws_control_gate.sh`（PASS，帧边界取消 -76 / dt=0.62s）；`bash tests/agent_control_plane.sh`（PASS，cancel/approval 全绿）；`bash tests/mcp_security.sh`、`bash tests/acp_gate.sh` 全绿。
+
+## D-61 已消：Windows 侧子进程/控制面/CLI 与 MCP 平台缺口（2026-12-26）
+
+- 登记: 2026-12-26
+- 严重度: P2
+- 现状: 已消（本机 Windows 10 + MinGW/Git Bash 实测）。合并后复查发现 Windows 运行面多处断链：① CRT `main(argv)` 是 ANSI/GBK，中文 `--fill` 进 A2UI 帧成非法 UTF-8；② `hub_fork`/`hub_execvp` 恒 -1 使 MCP/CLI/子代理子进程全不可用；③ `hub_thread_create` Win64 把函数指针压进 `LPDWORD` 截断；④ 条件变量/信号量是空桩，控制面队列与 `task_table_run` 起不来；⑤ `hub_fd_read` 阻塞破坏管道读环截止时间；⑥ `subproc_spawn_log` 无 Windows 分支、`broker_open_command*` 硬编码 `/bin/sh -c`、`bs_agent` 直接拒绝 `--mcp`；⑦ `hub_spawn_io_err` 裸名 PATH 搜索命中 WindowsApps 0 字节 alias 桩。已逐项修：`_bscc_set_args` argv 转 UTF-8；`hub_spawn_io_err`（CreateProcessA + 匿名管道 + stderr 文件 + PATH 跳过 0 字节 alias）；`hub_thread_create` 用 `LPTHREAD_START_ROUTINE`；`SleepConditionVariableCS`/`WakeAllConditionVariable` 经 GetProcAddress 落地；`hub_fd_read` 与 POSIX 非阻塞对齐；`broker_cmd_argv` 在 Windows 走 `cmd.exe /c` + `proc_win_cmd`；`bs_agent` 删 Windows 拒绝分支；`tool_task` 补齐错误路径释放。门禁侧补 Windows TEMP/MSYS 路径转换适配与 stdlib WebSocket 客户端（免 `websockets` 依赖）。
+- 消账: 已满足 —— `bash tests/ws_control_gate.sh`、`bash tests/agent_control_plane.sh`、`bash tests/mcp_security.sh`、`bash tests/acp_gate.sh`、`bash tests/cli_gate.sh`、`bash tests/bsclient_template_gate.sh`、`bash tests/run.sh =task_table_race`、`bash tests/run.sh =acp_peer`、`bash tests/run.sh =mcp_broker_tools`、`bash tests/run.sh =mcp_broker_session` 全绿；`TEMP/TMP` 指进工作区后 `task_async_win2` 10 次压测 0 失败。**残**：`tests/run.sh =agent_tools` 金标里写死 `/tmp/bsh_agent_gate` 与 POSIX `bash` 输出，Windows 侧仍不符 —— 属测试夹具的平台口径，未改金标，待 Linux CI 复验。
+- 2026-12-27 复核: 本条「残」注中的 `agent_tools.windows.out` 未改金标一事已在工作树改动中落地（`task`/`anim`/`bash` 三处工具描述与 schema 同步），本轮 `tests/run.sh` 实测该案 PASS、全量 PASS=420 FAIL=0。
+
+## D-62 已消：sdf 金标 8 处判零 —— Windows tcc 0.9.27 错编内联 F64 表达式参数 + sdf.bs 缺父目录 mkdir（2026-12-27）
+
+- 登记: 2026-12-27
+- 严重度: P1
+- 现状: 已消（2026-12-27）。HEAD 上 `tests/cases/sdf.bs` 在金标回归里 Windows 侧 8 处判零（112/113/114/116/117/125/471/477）、Linux 侧在 141 处 SIGSEGV，两个独立根因：
+  ① **Windows tcc 0.9.27（仓库自带 tcc/tcc.exe + libtcc）错编正确 C**：内联作为调用参数的 `A - B*C`（如 `pax - bax*h`）与 `A - call(...)`（如 `qy - __sdf_f64(p,P1)`）被错编——前者算成 `(A-B)*C`，后者参数取值错误。触发条件是非恒定折叠的操作数（指针解引用读取）；同一表达式单独写是对的，放进大 eval 派发里才错，属寄存器分配/上下文相关。已用最小 C 复现钉死：`.temp/tcc_f64_bug2.c`（segment2：内联 `len2(pax-bax*h, ...)` 参数错、hoisting 后正确）、`.temp/tcc_f64_bug3.c`（tri_prism：内联 `dmax(qy-f64(p,48), e)` 参数错、hoisting 后正确）。Linux 侧 tcc 0.9.27+git20200814 **没有**这个 bug。修法：`L4-domain/media/hub_sdf.bs` 的 SDF_SEG2 / SDF_TRI_PRISM eval 把中间表达式全部落入显式临时变量（da/db、m1/m2/mx/pc/e/dq）再传参——已验证的规避手法，注释里写明原因防止回潮。检查 471/477（属性测试循环）与 125（path2，由 segment2+union 构成）同因，一并消除。
+  ② **sdf.bs 只建子目录不建父目录**：`hub_mkdir(SDF_WS, 493)` 前缺 `hub_mkdir("/tmp/opencode", 493)`（hub_mkdir 不递归，其他用例都先建父目录，唯独 sdf.bs 漏了）。干净 Linux 机器上 /tmp/opencode 不存在 ⇒ sdf_gate 建不出来 ⇒ `sdf_project_svg` 失败 ⇒ 141 处 NULL 解引用 SIGSEGV。修法：main 开头补父目录 mkdir。
+- 消账: 已满足 —— 修复后 `bin/bshost tests/cases/sdf.bs` Windows 639/639 全绿（此前 8 判零）；WSL Ubuntu 24.04 纯 HEAD 栈 639/639 全绿且 SIGSEGV 消失（此前 1-137 过后即崩）。金标 `tests/expected/sdf.out` 未动（值本来就对，错的是编译器后端的求值）。
+- 残: ① Windows tcc 的 F64 内联表达式错编是**工具链缺陷**，本仓只能在生成侧规避（显式临时变量）；若日后升级/替换 tcc 需复查此规避是否仍必要。② 仓库自带 tcc 与 Linux 发行版 tcc 版本同为 0.9.27 系但行为分叉，建议 CI 双平台都跑 sdf 案（现已在 run.sh 覆盖范围内）。
+
+## D-63 已消：Linux 侧 bscc/bshost 找不到 tcc 运行时（CONFIG_TCCDIR 缺口）（2026-12-27）
+
+- 登记: 2026-12-27
+- 严重度: P2
+- 现状: 已消（2026-12-27）。`bootcompiler/compiler.c` 的 `compile_with_tcc` 在 Linux 分支什么都不设置，指望 libtcc 编译期写死的 CONFIG_TCCDIR（`/usr/lib/tcc`）能找到系统头与 libtcc1.a —— 但 Ubuntu 24.04 的多架构安装实际在 `/usr/lib/x86_64-linux-gnu/tcc`，`/usr/lib/tcc` 不存在，症状是任何 `.bs` 编译死在 `include file 'stddef.h' not found`，只能手工 `ln -sfn /usr/lib/x86_64-linux-gnu/tcc /usr/lib/tcc` 绕过。文件里其实早有现成的 `tcc_set_runtime_path()`（BSCC_TCC_RUNTIME 环境变量 → BSCC_TCC_LIB 目录推导 → 发行版候选表，候选表含各多架构路径，探测不到则什么都不设、回落原行为），但从未被调用——旧注释声称「libtcc 没有这个 API」是误记：该函数是 compiler.c 自己的静态函数，内部只调 `tcc_set_lib_path`（发行版与自带 libtcc 都有此 API，实测无符号冲突）。修法：Linux 分支在 `tcc_set_output_type` **之前**调用 `tcc_set_runtime_path(s)`（顺序关键：后者按当时 lib path 展开系统头搜索表，与 Windows 段同一教训）。
+- 消账: 已满足 —— 重建 Linux bscc/bshost 后，删除手工 symlink `rm /usr/lib/tcc`，干净环境下 `bshost tests/cases/sdf.bs` 编译运行全绿（此前无 symlink 必死 stddef.h not found）；Windows 侧 `#ifdef _WIN32` 分支不受影响，`bin/bscc.exe` 重建后行为不变。
+
+## D-64 L4–L6 零引用门 `l46_consumers.sh` 未进 GATES 且当前有 22 个基线外新增零引用
+
+- 登记: 2026-12-27
+- 严重度: P2
+- 现状: 2026-12-27 审计实测 `bash tests/l46_consumers.sh` 独立跑 `RESULT: FAIL`：`定义=8208 零引用=366 基线=372 新增=22 已消=28`。它不在 `tests/all_gates.sh` 的 `GATES`（60 道）里，全量 `all_gates` 绿掩盖了这道红（同族先例 D-02 `bench_live_owed`）。另 `tests/tools/l46_idle.py` 原先用 `os.path.relpath` 产反斜杠 key 直接对正斜杠基线做集合差，在 Windows 上把 372 条基线条目全部误判成「新增」报 366 条假红 —— 该分隔符 bug 已于当日修掉（`rel_key` 统一正斜杠），上列 22 条是修后剩下的**真实新增零引用**（如 `verifier_name_ok`/`bs_mkpath`/`tool_result_mime` 等），另有 28 条基线已过期可摘（INFO 级不判红）。
+- 消账: 逐个处置 22 个基线外新增零引用（接线调用，或人工复核后登记进 `tests/tools/l46_idle.baseline` 并注明保留理由）使 `bash tests/l46_consumers.sh` 输出 `RESULT: PASS`；并把 `l46_consumers.sh` 接进 `tests/all_gates.sh` 的 `GATES` 数组（若决定不接，须在 Makefile `test` 目标注释写明人工触发入口与理由）。
+
+## D-65 README 交付形态与 Windows Quick Start 和实现脱节（客户端命名/make shell/道数）
+
+- 登记: 2026-12-27
+- 严重度: P1
+- 现状: 2026-12-27 实测三处 README 与代码/构建不符：① **客户端二进制错位** —— `README.md:17,25` 把 bsAgentClient 写成 `bin/bsclientgui`，但 `Makefile:241,247` 把它编为 `L6-app/gui/bs_client.bs`（头注自陈「旧的 bsclientgui（bs_client.bs，stdin 帧渲染）」无头工具，不开窗口）；真窗口统一客户端 `bin/bsclient`（`Makefile:249` ← `L6-app/gui/bsclient.bs`，`--window` 已实测开窗）在 README **0 次提及**，直接导致用户让「在真实窗口里跑 bsclientgui」时无窗可开。② **Windows `make` 跑不通** —— README:68-74 说「Windows 用 MinGW-w64 + Git Bash」后只给裸 `make`；实测 Git Bash 下 `mingw32-make` 默认 `/usr/bin/sh` 调 `Makefile:183` 的 cmd 内建 `copy` 报 `copy: command not found`，加 `SHELL=cmd.exe` 才成功；且本机 PATH 上裸 `make` 是 Embarcadero Studio 的 make 而非 GNU make。③ **计数漂移** —— `README.md:74` 说自举「六个交付件」漏列 `bin/bs`（`Makefile:274` bootstrap 实编 7 个），`README.md:199` 写「一键门禁 49 道」而 `GATES` 现算 **60 道**。本地 `bin/bsagent`（01:44）也曾落后于源码未重建（已由 `bor_gate` 抓红，`make SHELL=cmd.exe bootstrap` 后转绿）。
+- 消账: 更新 `README.md` 交付形态图/表指明真窗口客户端二进制（`bin/bsclient`）与 `bin/bsclientgui` 的无头定位（或按产品决策统一命名）、补齐 `bin/bs` 并把道数表述改为「以 GATES 现算为准（当前 60 道）」；在 `Makefile` 的 `OS=Windows_NT` 分支兜 `SHELL := cmd.exe`（或 README 明写）并在干净目录实测 `mingw32-make SHELL=cmd.exe bootstrap` 按 Quick Start 跑出 `bin/bscc` 与 `bin/bshost`。

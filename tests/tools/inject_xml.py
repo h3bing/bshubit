@@ -14,6 +14,25 @@ T-DOC-02 反向注入：把 xml.bs 的实现改坏，验证 tests/cases/xml_ns.b
 
 用法：python3 tests/tools/inject_xml.py
 """
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import os, re, subprocess, sys, shutil
 
 # 仓库根按**本脚本自身位置**反推（tests/tools/ 上两级），不写死绝对路径：
@@ -24,7 +43,7 @@ BASE = os.path.join(ROOT, 'tests/data/xml_inject_base.bs')
 GATE = os.path.join(ROOT, 'tests/cases/xml_ns.bs')
 GOLD = os.path.join(ROOT, 'tests/expected/xml_ns.out')
 GATE_BASE = os.path.join(ROOT, 'tests/data/xml_ns_gate_base.bs')
-TMP = '/tmp/opencode/xml_inject'
+TMP = str(_TEMP / "opencode/xml_inject")
 os.makedirs(TMP, exist_ok=True)
 
 # (名字, 旧串, 新串, 期望红集 tag 前缀)

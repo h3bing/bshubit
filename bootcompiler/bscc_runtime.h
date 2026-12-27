@@ -206,6 +206,36 @@ static inline string hub_from_cstr(char *s);
 static int _bscc_argc = 0;
 static char **_bscc_argv = NULL;
 
+#ifdef _WIN32
+static char **_bscc_utf8_argv = NULL;
+/* Windows CRT 的 main(argv) 走 ANSI 代码页（中文 Windows 上是 GBK），而 BS 的
+ * 源码 / JSON / A2UI 帧一律 UTF-8。直接把 argv 塞进帧会写出非法 UTF-8：
+ * 实测 `bsclient --template login --fill login.title=欢迎` 落进帧的是
+ * `\xbb\xb6\xd3\xad`（GBK），既过不了 UTF-8 裁判也烘不出字形。
+ * 在唯一入口 _bscc_set_args 里把 argv 统一转成 UTF-8，与 Linux 语义对齐。 */
+static char *hub_win_utf8_arg(const char *s) {
+    /* TCC 自带的 windows.h 没有 CP_ACP / CP_UTF8 宏；这两个码页号是 Win32 常量。 */
+    const unsigned int cp_acp = 0, cp_utf8 = 65001;
+    int wlen = (int)MultiByteToWideChar(cp_acp, 0, s, -1, NULL, 0);
+    if (wlen <= 0) return _strdup(s);
+    wchar_t *ws = (wchar_t *)malloc((size_t)wlen * sizeof(wchar_t));
+    if (!ws) return _strdup(s);
+    if ((int)MultiByteToWideChar(cp_acp, 0, s, -1, ws, wlen) <= 0) {
+        free(ws);
+        return _strdup(s);
+    }
+    int ulen = (int)WideCharToMultiByte(cp_utf8, 0, ws, -1, NULL, 0, NULL, NULL);
+    char *u = NULL;
+    if (ulen > 0) {
+        u = (char *)malloc((size_t)ulen);
+        if (u) WideCharToMultiByte(cp_utf8, 0, ws, -1, u, ulen, NULL, NULL);
+    }
+    free(ws);
+    if (!u) return _strdup(s);
+    return u;
+}
+#endif
+
 static inline void _bscc_set_args(int argc, char **argv) {
     _bscc_argc = argc;
     _bscc_argv = argv;
@@ -226,6 +256,16 @@ static inline void _bscc_set_args(int argc, char **argv) {
      * 模板都要动，且全部金标 C 文本改变（bshost_fixed_point.sh 直接红）。 */
     _setmode(_fileno(stdout), _O_BINARY);
     _setmode(_fileno(stderr), _O_BINARY);
+    if (argc > 0) {
+        _bscc_utf8_argv = (char **)calloc((size_t)argc + 1, sizeof(char *));
+        if (_bscc_utf8_argv) {
+            int i;
+            for (i = 0; i < argc; i++) {
+                _bscc_utf8_argv[i] = hub_win_utf8_arg(argv[i]);
+            }
+            _bscc_argv = _bscc_utf8_argv;
+        }
+    }
 #endif
 }
 
@@ -1271,6 +1311,26 @@ static inline FILE *bscc_w_fopen(const char *path, const char *mode) {
     if (wp) {
         wchar_t wm[16];
         bscc_w_lit(mode ? mode : "r", wm, 16);
+        /* msvcrt.dll 的 _wfopen 不支持 C11 'x'（独占新建）修饰符，会直接返回 NULL；
+         * 文件锁（subagent_lock_acquire 的 "wx"）因此永远拿不到锁。改走 Win32
+         * CreateFileW(CREATE_NEW) 原子抢占，再包成 CRT FILE*；传给 _wfdopen 的
+         * 模式串去掉 'x'（文件已建好，fdopen 只需普通写模式）。 */
+        int has_x = 0;
+        for (int i = 0; wm[i]; i++) if (wm[i] == L'x') has_x = 1;
+        if (has_x) {
+            HANDLE h = CreateFileW(wp, 0x40000000u /*GENERIC_WRITE*/, 0x1u /*FILE_SHARE_READ*/,
+                                   NULL, 1u /*CREATE_NEW*/, 0x80u /*FILE_ATTRIBUTE_NORMAL*/, NULL);
+            if (h == (HANDLE)(long long)-1 || h == NULL) return NULL;
+            wchar_t fdmode[16];
+            int j = 0;
+            for (int i = 0; wm[i] && j < 15; i++) if (wm[i] != L'x') fdmode[j++] = wm[i];
+            fdmode[j] = 0;
+            int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_BINARY);
+            if (fd < 0) { CloseHandle(h); return NULL; }
+            FILE *fp = _wfdopen(fd, fdmode);
+            if (!fp) { _close(fd); return NULL; }
+            return fp;
+        }
         return _wfopen(wp, wm);
     }
     return fopen(bscc_w_path(path), mode ? mode : "r");
@@ -1637,9 +1697,95 @@ static inline I32 hub_fork(void) {
  *   POSIX 用 pipe + fork + dup2 + execvp。返回子进程 pid（>0），失败 -1。
  * ================================================================ */
 #ifdef _WIN32
-#define HUB_SP_MAX 16
+#define HUB_SP_MAX 64
 static I32 hub_sp_pid[HUB_SP_MAX];
 static HANDLE hub_sp_handle[HUB_SP_MAX];
+static HANDLE hub_sp_job[HUB_SP_MAX];
+/* 进程槽表自旋锁：异步 task / MCP 可能跨线程 spawn/wait/kill，旧版无锁扫表+
+ * 先写 pid 后写 handle 会让另一线程读到半成品槽位；容量 16 也容易在长跑宿主里耗尽。 */
+static volatile LONG hub_sp_lock = 0;
+static inline void hub_sp_lock_enter(void) {
+    while (InterlockedCompareExchange(&hub_sp_lock, 1, 0) != 0) { Sleep(1); }
+}
+static inline void hub_sp_lock_leave(void) {
+    InterlockedExchange(&hub_sp_lock, 0);
+}
+
+/* Win64 布局与 JOBOBJECT_BASIC_LIMIT_INFORMATION / EXTENDED 逐字段一致
+ * （TCC 自带 windows 头不定义这两个结构体，故用 ABI 前缀类型自声明）。 */
+typedef struct hub_job_basic_limits {
+    long long PerProcessUserTimeLimit;
+    long long PerJobUserTimeLimit;
+    unsigned long LimitFlags;
+    size_t MinimumWorkingSetSize;
+    size_t MaximumWorkingSetSize;
+    unsigned long ActiveProcessLimit;
+    size_t Affinity;
+    unsigned long PriorityClass;
+    unsigned long SchedulingClass;
+} hub_job_basic_limits;
+typedef struct hub_job_ext_limits {
+    hub_job_basic_limits BasicLimitInformation;
+    unsigned long long IoInfo[6];
+    size_t ProcessMemoryLimit;
+    size_t JobMemoryLimit;
+    size_t PeakProcessMemoryUsed;
+    size_t PeakJobMemoryUsed;
+} hub_job_ext_limits;
+
+/* 给刚 CreateProcess 出来的进程建 Job Object 并挂入：
+ * - kill_on_close != 0 时设置 KILL_ON_JOB_CLOSE（最后句柄关闭即回收整棵遗留进程树）；
+ * - memlimit_kb > 0 时设置 JOB_MEMORY 内存上限（落实 Windows 侧 memlimit_kb）。
+ * Job 创建/挂载失败返回 NULL（调用方回退单进程 TerminateProcess）。 */
+/* kernel32.def 缺这四个 Job 导出符号，经 GetProcAddress 取址（kernel32 内建函数，地址进程内恒定）。 */
+typedef HANDLE (WINAPI *hub_fn_create_job)(LPSECURITY_ATTRIBUTES, LPCSTR);
+typedef BOOL (WINAPI *hub_fn_set_job)(HANDLE, int, LPVOID, DWORD);
+typedef BOOL (WINAPI *hub_fn_assign_job)(HANDLE, HANDLE);
+typedef BOOL (WINAPI *hub_fn_term_job)(HANDLE, UINT);
+static hub_fn_create_job hub_p_create_job = NULL;
+static hub_fn_set_job hub_p_set_job = NULL;
+static hub_fn_assign_job hub_p_assign_job = NULL;
+static hub_fn_term_job hub_p_term_job = NULL;
+static inline void hub_job_api_init(void) {
+    if (hub_p_create_job) return;
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    if (!k) return;
+    hub_p_create_job = (hub_fn_create_job)GetProcAddress(k, "CreateJobObjectA");
+    hub_p_set_job = (hub_fn_set_job)GetProcAddress(k, "SetInformationJobObject");
+    hub_p_assign_job = (hub_fn_assign_job)GetProcAddress(k, "AssignProcessToJobObject");
+    hub_p_term_job = (hub_fn_term_job)GetProcAddress(k, "TerminateJobObject");
+}
+static inline int hub_job_terminate(HANDLE job, UINT code) {
+    hub_job_api_init();
+    return (job && hub_p_term_job) ? (hub_p_term_job(job, code) ? 1 : 0) : 0;
+}
+static inline HANDLE hub_job_create_for_proc(HANDLE proc_h, I32 memlimit_kb, int kill_on_close) {
+    hub_job_api_init();
+    if (!hub_p_create_job || !hub_p_set_job || !hub_p_assign_job) return NULL;
+    HANDLE job = hub_p_create_job(NULL, NULL);
+    if (!job) return NULL;
+    hub_job_ext_limits lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.BasicLimitInformation.LimitFlags = (kill_on_close ? 0x2000u : 0u);
+    if (memlimit_kb > 0) {
+        lim.BasicLimitInformation.LimitFlags |= 0x0200u; /* JOB_OBJECT_LIMIT_JOB_MEMORY */
+        lim.JobMemoryLimit = (size_t)memlimit_kb * 1024u;
+    }
+    if (!hub_p_set_job(job, 9 /*JobObjectExtendedLimitInformation*/, &lim, (DWORD)sizeof(lim))) {
+        memset(&lim, 0, sizeof(lim));
+        lim.BasicLimitInformation.LimitFlags = (kill_on_close ? 0x2000u : 0u);
+        if (!hub_p_set_job(job, 9, &lim, (DWORD)sizeof(lim))) {
+            CloseHandle(job);
+            return NULL;
+        }
+    }
+    if (!hub_p_assign_job(job, proc_h)) {
+        /* 未挂载任何进程的空 Job，关闭不会杀任何进程。 */
+        CloseHandle(job);
+        return NULL;
+    }
+    return job;
+}
 static inline char *hub_win_append_arg(char *p, const char *s) {
     int needq = (*s == 0);
     const char *q;
@@ -1663,9 +1809,46 @@ static inline char *hub_win_append_arg(char *p, const char *s) {
     *p++ = '"';
     return p;
 }
-static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
+/* 裸命令名 → PATH 中的真实可执行文件绝对路径。
+ * Windows 上 CreateProcessA 的 PATH 搜索会命中 %LOCALAPPDATA%\Microsoft\WindowsApps
+ * 里 0 字节的 App Execution Alias（python.exe / python3.exe 等）并直接失败；
+ * 解析时跳过 0 字节桩，取第一个大小 > 0 的普通文件。带目录分隔符的路径不适用。 */
+static inline char *hub_win_resolve_exe(const char *exe) {
+    const char *path, *p;
+    if (!exe || !exe[0]) return NULL;
+    if (strchr(exe, '/') || strchr(exe, '\\') || strchr(exe, ':')) return NULL;
+    path = getenv("PATH");
+    if (!path) return NULL;
+    p = path;
+    while (*p) {
+        const char *end = strchr(p, ';');
+        size_t dlen = end ? (size_t)(end - p) : strlen(p);
+        if (dlen > 0) {
+            int k;
+            for (k = 0; k < 2; k++) {
+                char cand[1024];
+                struct stat st;
+                if (dlen + strlen(exe) + 8 >= sizeof(cand)) continue;
+                memcpy(cand, p, dlen);
+                cand[dlen] = '\\';
+                strcpy(cand + dlen + 1, exe);
+                if (k == 1) strcat(cand, ".exe");
+                if (stat(cand, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+                    char *out = (char *)malloc(strlen(cand) + 1);
+                    if (out) strcpy(out, cand);
+                    return out;
+                }
+            }
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return NULL;
+}
+static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, char *err_path) {
     if (!exe || !argv || !fds_out || !argv[0]) return -1;
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
+    HANDLE err_h = NULL;
     SECURITY_ATTRIBUTES sa;
     memset(&sa, 0, sizeof(sa));
     sa.nLength = sizeof(sa);
@@ -1676,18 +1859,26 @@ static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
     }
     SetHandleInformation(in_w, 0x1 /*HANDLE_FLAG_INHERIT*/, 0);
     SetHandleInformation(out_r, 0x1, 0);
-    /* 模块路径：正斜杠转反斜杠；无扩展名补 .exe（CreateProcessA 带 lpApplicationName 时更稳） */
+    if (err_path && err_path[0]) {
+        err_h = CreateFileA(err_path, 0x40000000u /*GENERIC_WRITE*/, 0x1u /*FILE_SHARE_READ*/,
+                            &sa, 2u /*CREATE_ALWAYS*/, 0x80u /*FILE_ATTRIBUTE_NORMAL*/, NULL);
+        if (err_h == INVALID_HANDLE_VALUE) err_h = NULL;
+    }
+    /* 模块路径：正斜杠转反斜杠；**带目录分隔符**且无扩展名时补 .exe。
+     * 裸名（cmd.exe / gcc 等）走 PATH 解析，跳过 WindowsApps 0 字节 alias 桩。 */
     size_t el = strlen(exe);
     char *exe_w = (char *)malloc(el + 8);
-    if (!exe_w) { CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); return -1; }
-    { size_t i; int dot = 0; for (i = 0; i < el; i++) { char c = exe[i]; exe_w[i] = (c == '/') ? '\\' : c; }
-      for (i = el; i > 0; i--) { if (exe_w[i-1] == '\\') break; if (exe_w[i-1] == '.') { dot = 1; break; } }
-      if (!dot) { exe_w[el++] = '.'; exe_w[el++] = 'e'; exe_w[el++] = 'x'; exe_w[el++] = 'e'; }
+    if (!exe_w) { CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); if (err_h) CloseHandle(err_h); return -1; }
+    { size_t i; int dot = 0, sep = 0; for (i = 0; i < el; i++) { char c = exe[i]; exe_w[i] = (c == '/') ? '\\' : c; }
+      for (i = el; i > 0; i--) { if (exe_w[i-1] == '\\' || exe_w[i-1] == ':') { sep = 1; break; } if (exe_w[i-1] == '.') { dot = 1; break; } }
+      if (sep && !dot) { exe_w[el++] = '.'; exe_w[el++] = 'e'; exe_w[el++] = 'x'; exe_w[el++] = 'e'; }
       exe_w[el] = 0; }
+    { char *resolved = hub_win_resolve_exe(exe_w);
+      if (resolved) { free(exe_w); exe_w = resolved; } }
     size_t total = strlen(exe_w) * 2 + 16;
     { int i; for (i = 1; argv[i]; i++) total += strlen(argv[i]) * 2 + 8; }
     char *cmd = (char *)malloc(total);
-    if (!cmd) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); return -1; }
+    if (!cmd) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); if (err_h) CloseHandle(err_h); return -1; }
     { char *p = hub_win_append_arg(cmd, exe_w);
       int i; for (i = 1; argv[i]; i++) { *p++ = ' '; p = hub_win_append_arg(p, argv[i]); }
       *p = 0; }
@@ -1699,12 +1890,18 @@ static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
     si.dwFlags = 0x100 /*STARTF_USESTDHANDLES*/;
     si.hStdInput = in_r;
     si.hStdOutput = out_w;
-    si.hStdError = GetStdHandle((DWORD)-12 /*STD_ERROR_HANDLE*/);
+    si.hStdError = err_h ? err_h : GetStdHandle((DWORD)-12 /*STD_ERROR_HANDLE*/);
     if (si.hStdError == NULL || si.hStdError == (HANDLE)(long long)-1) si.hStdError = out_w;
-    BOOL ok = CreateProcessA(exe_w, cmd, NULL, NULL, TRUE, 0x08000000u /*CREATE_NO_WINDOW*/, NULL, NULL, &si, &pi);
+    /* lpApplicationName 传无目录的裸名（如 "python3.exe"）时，Windows 不按预期
+     * 搜索 PATH（且 WindowsApps 符号链接 stat 受 ACL 限制，resolve 未必命中）；
+     * 裸名改传 NULL，让 CreateProcess 从 cmd 首参按标准 PATH/App Paths 规则解析。
+     * 带目录的 exe_w 仍显式传 lpApplicationName 保持精确指向。 */
+    int bare_name = (strchr(exe_w, '\\') == NULL && strchr(exe_w, '/') == NULL && strchr(exe_w, ':') == NULL);
+    BOOL ok = CreateProcessA(bare_name ? NULL : exe_w, cmd, NULL, NULL, TRUE, 0x08000000u /*CREATE_NO_WINDOW*/, NULL, NULL, &si, &pi);
     free(cmd);
-    if (!ok) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); return -1; }
+    if (!ok) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); if (err_h) CloseHandle(err_h); return -1; }
     free(exe_w);
+    if (err_h) CloseHandle(err_h);
     CloseHandle(pi.hThread);
     CloseHandle(in_r);
     CloseHandle(out_w);
@@ -1716,20 +1913,36 @@ static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
         TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess);
         return -1;
     }
+    HANDLE job_h = hub_job_create_for_proc(pi.hProcess, 0, 1);
     int slot = -1;
+    hub_sp_lock_enter();
     { int i; for (i = 0; i < HUB_SP_MAX; i++) if (hub_sp_handle[i] == NULL) { slot = i; break; } }
+    if (slot >= 0) {
+        hub_sp_pid[slot] = (I32)pi.dwProcessId;
+        hub_sp_handle[slot] = pi.hProcess;
+        hub_sp_job[slot] = job_h;
+    }
+    hub_sp_lock_leave();
     if (slot < 0) {
         _close(fd_in_w); _close(fd_out_r);
-        TerminateProcess(pi.hProcess, 1); CloseHandle(pi.hProcess);
+        hub_job_terminate(job_h, 1);
+        TerminateProcess(pi.hProcess, 1);
+        if (job_h) CloseHandle(job_h);
+        CloseHandle(pi.hProcess);
         return -1;
     }
-    hub_sp_pid[slot] = (I32)pi.dwProcessId;
-    hub_sp_handle[slot] = pi.hProcess;
     ((I32 *)fds_out)[0] = fd_in_w;
     ((I32 *)fds_out)[1] = fd_out_r;
     return (I32)pi.dwProcessId;
 }
+static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
+    return hub_spawn_io_err(exe, argv, fds_out, NULL);
+}
 #else
+static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, char *err_path) {
+    (void)err_path;
+    return hub_spawn_io(exe, argv, fds_out);
+}
 static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
     if (!exe || !argv || !fds_out || !argv[0]) return -1;
     int cpipe[2], ppipe[2];
@@ -1776,23 +1989,40 @@ static inline I32 hub_execvp(char *file, char *const argv[]) {
 static inline I32 hub_waitpid(I32 pid, int *status, int options) {
 #ifdef _WIN32
     if (pid <= 0) return -1;
-    int i;
+    int i, idx = -1;
+    HANDLE h = NULL, job = NULL;
+    hub_sp_lock_enter();
     for (i = 0; i < HUB_SP_MAX; i++) {
         if (hub_sp_pid[i] == pid && hub_sp_handle[i] != NULL) {
-            DWORD w = WaitForSingleObject(hub_sp_handle[i], (options & 1) ? 0u : 0xFFFFFFFFu);
-            if (w == 0x102u /*WAIT_TIMEOUT*/) return 0;
-            if (w != 0) return -1;
-            DWORD code = 0;
-            GetExitCodeProcess(hub_sp_handle[i], &code);
-            if (status) *status = (int)(((code & 0xFFu) << 8) | (code & 0xFF00u));
-            CloseHandle(hub_sp_handle[i]);
-            hub_sp_handle[i] = NULL;
-            hub_sp_pid[i] = 0;
-            return pid;
+            idx = i; h = hub_sp_handle[i]; job = hub_sp_job[i];
+            break;
         }
     }
-    (void)status; (void)options;
-    return -1;
+    hub_sp_lock_leave();
+    if (idx < 0) return -1;
+    /* 绝不持锁 WaitForSingleObject：等待期间别的线程必须能进来 hub_kill 同一 pid。 */
+    DWORD w = WaitForSingleObject(h, (options & 1) ? 0u : 0xFFFFFFFFu);
+    if (w == 0x102u /*WAIT_TIMEOUT*/) return 0;
+    if (w != 0) return -1;
+    DWORD code = 0;
+    GetExitCodeProcess(h, &code);
+    /* 认领式出槽：并发重复 wait 只有一个线程拿到 handle/job 去 CloseHandle。 */
+    int owner = 0;
+    hub_sp_lock_enter();
+    if (hub_sp_handle[idx] == h && hub_sp_pid[idx] == pid) {
+        hub_sp_handle[idx] = NULL;
+        hub_sp_job[idx] = NULL;
+        hub_sp_pid[idx] = 0;
+        owner = 1;
+    }
+    hub_sp_lock_leave();
+    if (owner) {
+        /* 子进程已退出后再关 job：KILL_ON_JOB_CLOSE 只会顺带收掉仍活着的孤儿孙进程。 */
+        if (job) CloseHandle(job);
+        CloseHandle(h);
+    }
+    if (status) *status = (int)(((code & 0xFFu) << 8) | (code & 0xFF00u));
+    return pid;
 #else
     pid_t ret = waitpid((pid_t)pid, status, options);
     return (I32)ret;
@@ -1818,12 +2048,29 @@ static inline I32 hub_kill(I32 pid, int sig) {
 #ifdef _WIN32
     int i;
     (void)sig;
+    HANDLE h = NULL, job = NULL;
+    hub_sp_lock_enter();
     for (i = 0; i < HUB_SP_MAX; i++) {
         if (hub_sp_pid[i] == pid && hub_sp_handle[i] != NULL) {
-            return TerminateProcess(hub_sp_handle[i], 1) ? 0 : -1;
+            h = hub_sp_handle[i]; job = hub_sp_job[i];
+            break;
         }
     }
-    return -1;
+    hub_sp_lock_leave();
+    if (h != NULL) {
+        int ok = 0;
+        /* 有 Job 先 TerminateJobObject 杀整棵进程树（cmd.exe → python/node → 孙进程），
+         * 同时补 TerminateProcess 兜底根进程。handle 所有权仍归 waitpid 关闭。 */
+        if (hub_job_terminate(job, 1)) ok = 1;
+        if (TerminateProcess(h, 1)) ok = 1;
+        return ok ? 0 : -1;
+    }
+    /* 非本表 spawn 的 pid：与 POSIX hub_kill 一样允许按 pid 杀（单进程）。 */
+    { HANDLE ph = OpenProcess(1u /*PROCESS_TERMINATE*/, 0, (DWORD)pid);
+      if (!ph) return -1;
+      int ok = TerminateProcess(ph, 1) ? 0 : -1;
+      CloseHandle(ph);
+      return ok; }
 #else
     return (I32)kill((pid_t)pid, sig);
 #endif
@@ -1855,8 +2102,10 @@ static inline I32 hub_run_wait(char *cmdline, I32 timeout_ms) {
         free(buf);
         return -1;
     }
+    HANDLE job_h = hub_job_create_for_proc(pi.hProcess, 0, 0);
     DWORD w = WaitForSingleObject(pi.hProcess, (timeout_ms > 0) ? (DWORD)timeout_ms : 0xFFFFFFFFu);
     if (w == 0x00000102u /* WAIT_TIMEOUT */) {
+        hub_job_terminate(job_h, 124);
         TerminateProcess(pi.hProcess, 124);
         WaitForSingleObject(pi.hProcess, 5000);
         rc = 124;
@@ -1865,6 +2114,7 @@ static inline I32 hub_run_wait(char *cmdline, I32 timeout_ms) {
         GetExitCodeProcess(pi.hProcess, &code);
         rc = (I32)code;
     }
+    if (job_h) CloseHandle(job_h);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     free(buf);
@@ -1895,7 +2145,11 @@ typedef Ptr            SemHandle;
 #ifdef _WIN32
 #include <windows.h>
 static I32 hub_thread_create(ThreadHandle th, Ptr func, Ptr arg) {
-    HANDLE h = CreateThread(NULL, 0, (LPDWORD)func, arg, 0, NULL);
+    /* 不能把 64 位函数指针强转成 LPDWORD（32 位）—— 那会截断高 32 位，
+     * Win64 上 CreateThread 必失败或跳到野地址（task_worker 线程起不来）。
+     * 用 LPTHREAD_START_ROUTINE 保住完整指针宽度。 */
+    LPTHREAD_START_ROUTINE entry = (LPTHREAD_START_ROUTINE)(uintptr_t)func;
+    HANDLE h = CreateThread(NULL, 0, entry, arg, 0, NULL);
     if (th) *(HANDLE*)th = h;
     return h ? 0 : -1;
 }
@@ -1920,13 +2174,47 @@ static I32 hub_mutex_unlock(MutexHandle m) {
     if (m) { LeaveCriticalSection((CRITICAL_SECTION*)m); return 0; }
     return -1;
 }
-static CondHandle hub_cond_new(void) { return NULL; }
-static void hub_cond_free(CondHandle c) { (void)c; }
-static I32 hub_cond_wait(CondHandle c, MutexHandle m) { (void)c; (void)m; return -1; }
-static I32 hub_cond_signal(CondHandle c) { (void)c; return -1; }
-static I32 hub_cond_broadcast(CondHandle c) { (void)c; return -1; }
-static I32 hub_sem_wait(SemHandle s) { (void)s; return -1; }
-static I32 hub_sem_post(SemHandle s) { (void)s; return -1; }
+/* Win32 条件变量（Vista+）：与上面的 CRITICAL_SECTION 配对。
+ * 此前是返回 NULL/-1 的空桩，导致 Windows 上所有 cond_new() 回 0：
+ * task_table_run（要 cond）、控制面读线程队列、异步 task 全都起不来。
+ * 内嵌 TCC 的 windows.h 没有 CONDITION_VARIABLE 声明；CONDITION_VARIABLE 的
+ * ABI 就是一个 0 初始化的指针格，入口按 kernel32 取址，避免与 MinGW 头文件撞声明。 */
+static CondHandle hub_cond_new(void) {
+    return (CondHandle)calloc(1, sizeof(void *));
+}
+static void hub_cond_free(CondHandle c) { free(c); }
+static I32 hub_cond_wait(CondHandle c, MutexHandle m) {
+    if (!c || !m) return -1;
+    HANDLE k = GetModuleHandleA("kernel32.dll");
+    if (!k) return -1;
+    BOOL (WINAPI *pSleep)(void *, void *, DWORD) =
+        (BOOL (WINAPI *)(void *, void *, DWORD))GetProcAddress(k, "SleepConditionVariableCS");
+    return (pSleep && pSleep(c, m, 0xFFFFFFFFu)) ? 0 : -1;
+}
+static I32 hub_cond_signal(CondHandle c) {
+    if (!c) return -1;
+    HANDLE k = GetModuleHandleA("kernel32.dll");
+    void (WINAPI *pWake)(void *) = (void (WINAPI *)(void *))GetProcAddress(k, "WakeConditionVariable");
+    if (!pWake) return -1;
+    pWake(c);
+    return 0;
+}
+static I32 hub_cond_broadcast(CondHandle c) {
+    if (!c) return -1;
+    HANDLE k = GetModuleHandleA("kernel32.dll");
+    void (WINAPI *pWake)(void *) = (void (WINAPI *)(void *))GetProcAddress(k, "WakeAllConditionVariable");
+    if (!pWake) return -1;
+    pWake(c);
+    return 0;
+}
+static I32 hub_sem_wait(SemHandle s) {
+    if (!s) return -1;
+    return WaitForSingleObject((HANDLE)s, INFINITE) == 0x80u /*WAIT_OBJECT_0*/ ? 0 : -1;
+}
+static I32 hub_sem_post(SemHandle s) {
+    if (!s) return -1;
+    return ReleaseSemaphore((HANDLE)s, 1, NULL) ? 0 : -1;
+}
 #else
 static I32 hub_thread_create(ThreadHandle th, Ptr func, Ptr arg) {
     typedef void *(*thread_fn)(void *);
@@ -2544,7 +2832,7 @@ static inline I32 hub_shutdown(int sockfd, int how) {
    于是「编译失败」会被读成 0（agent_loop_min 的 compiles_ok 因此多算一次）。
    两个坑都绕开：重定向交给 CreateProcess 的继承句柄，命令行只剩 `cmd /c "脚本"`。 */
 #ifdef _WIN32
-static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path) {
+static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path, I32 memlimit_kb) {
     if (!cmdline || !out_path) return -1;
     SECURITY_ATTRIBUTES sa;
     sa.nLength = (unsigned long)sizeof(sa);
@@ -2572,8 +2860,11 @@ static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path)
         free(buf); CloseHandle(hf);
         return -1;
     }
+    HANDLE job_h = hub_job_create_for_proc(pi.hProcess, memlimit_kb, 0);
     DWORD w = WaitForSingleObject(pi.hProcess, (timeout_ms > 0) ? (DWORD)timeout_ms : 0xFFFFFFFFu);
     if (w == 0x00000102u) {
+        /* 超时杀整棵 cmd 子树（含孙进程），不再只杀顶层 cmd.exe 让孙进程继续占着句柄跑。 */
+        hub_job_terminate(job_h, 124);
         TerminateProcess(pi.hProcess, 124);
         WaitForSingleObject(pi.hProcess, 5000);
         rc = 124;
@@ -2582,6 +2873,7 @@ static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path)
         GetExitCodeProcess(pi.hProcess, &code);
         rc = (I32)code;
     }
+    if (job_h) CloseHandle(job_h);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     CloseHandle(hf);
@@ -2589,8 +2881,8 @@ static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path)
     return rc;
 }
 #else
-static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path) {
-    (void)out_path;
+static inline I32 hub_run_wait_to(char *cmdline, I32 timeout_ms, char *out_path, I32 memlimit_kb) {
+    (void)out_path; (void)memlimit_kb;
     return hub_run_wait(cmdline, timeout_ms);
 }
 #endif
@@ -3296,9 +3588,12 @@ void hub_term_restore(void);
 static inline I32 hub_rename(const char* old_path, const char* new_path) {
 #ifdef _WIN32
     {
+        /* 先取两个独立槽位再调 Win32：连续调用共享同一槽的辅助函数会互相覆盖 */
         const wchar_t *wo = bscc_w_wpath(old_path);
         const wchar_t *wn = bscc_w_wpath(new_path);
-        if (wo && wn) return (I32)_wrename(wo, wn);
+        /* MOVEFILE_REPLACE_EXISTING(1) | MOVEFILE_WRITE_THROUGH(8)：与 POSIX rename
+           一致地原子覆盖目标；MSVCRT _wrename 在目标已存在时直接失败。 */
+        if (wo && wn) return MoveFileExW(wo, wn, 0x1 | 0x8) ? 0 : -1;
     }
 #endif
     return rename(bscc_w_path(old_path), bscc_w_path(new_path));
@@ -4525,6 +4820,9 @@ static inline I32 hub_fd_set_nonblock(I32 fd, I32 on) {
 static inline I32 hub_fd_read(I32 fd, Ptr buf, I32 cap) {
 #ifdef _WIN32
     if (fd < 0 || !buf || cap <= 0) return -1;
+    /* 与 POSIX O_NONBLOCK 对齐：匿名管道没有数据就立刻回 -1，
+     * 否则 _read 会一直阻塞，调用方（subagent/mcp 读环）的截止时间失效。 */
+    if (hub_pipe_ready(fd) == 0) return -1;
     return (I32)_read(fd, buf, (unsigned int)cap);
 #else
     if (fd < 0 || !buf || cap <= 0) return -1;

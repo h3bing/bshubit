@@ -1,12 +1,13 @@
 #!/bin/bash
 # 代码生成交叉验证门禁: bscc --emit-c (C 后端) vs L4-domain/compiler/codegen.bs (BS 后端)
 # 两侧对同一文件产出的 .c 逐字节比对, 并核对退出码/stdout/stderr
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 
-BSCG="$(mktemp /tmp/bscg.XXXXXX)"
-CA="$(mktemp /tmp/bscg.a.XXXXXX)"; CB="$(mktemp /tmp/bscg.b.XXXXXX)"
-OA="$(mktemp /tmp/bscg.o1.XXXXXX)"; OB="$(mktemp /tmp/bscg.o2.XXXXXX)"
-EA="$(mktemp /tmp/bscg.e1.XXXXXX)"; EB="$(mktemp /tmp/bscg.e2.XXXXXX)"
+BSCG="$(mktemp "$BSH_TEMP/bscg.XXXXXX")"
+CA="$(mktemp "$BSH_TEMP/bscg.a.XXXXXX")"; CB="$(mktemp "$BSH_TEMP/bscg.b.XXXXXX")"
+OA="$(mktemp "$BSH_TEMP/bscg.o1.XXXXXX")"; OB="$(mktemp "$BSH_TEMP/bscg.o2.XXXXXX")"
+EA="$(mktemp "$BSH_TEMP/bscg.e1.XXXXXX")"; EB="$(mktemp "$BSH_TEMP/bscg.e2.XXXXXX")"
 trap 'rm -f "$BSCG" "$CA" "$CB" "$OA" "$OB" "$EA" "$EB"' EXIT
 
 # ★两个天花板与 `bshost_cross` 共用一份（§299；取值理由写在 `tests/lib/cross_timeouts.sh` 里，

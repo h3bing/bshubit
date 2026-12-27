@@ -5,9 +5,10 @@
 # 与金标 tests/expected/gate_bite.out 逐行对表。自报秒数与 rc 是读数，
 # 不进对表；工具 rc!=0（档不落位 / 还原比对失败）直接红。
 # 金标语义 = 全部落位 + RESULT: PASS；对表缺席/多出/不符一律红。
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 EXPECT=tests/expected/gate_bite.out
-TMP="$(mktemp /tmp/gbite.XXXXXX)"; trap 'rm -f "$TMP" "$TMP.got"' EXIT
+TMP="$(mktemp "$BSH_TEMP/gbite.XXXXXX")"; trap 'rm -f "$TMP" "$TMP.got"' EXIT
 
 [ -f "$EXPECT" ] || { echo "FAIL gate_bite: 金标 $EXPECT 不存在（欠账）"; exit 1; }
 

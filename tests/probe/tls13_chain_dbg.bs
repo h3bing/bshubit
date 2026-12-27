@@ -1,0 +1,235 @@
+# ================================================================
+# @title: 证书链验证调试探针 —— 直接调 hub_chain_verify 复刻 tls13_con_gate 的链
+# @layer: tests
+# @category: probe
+# @description: 诊断 tls13_con_gate 稳定红用（诊断完即删，不是常驻探针）。
+#   复刻 gate 的三证链：根 CA（锚）→ 中间 CA → 叶子 localhost。
+#   读环境变量：DBG_LEAF（叶子 PEM）、DBG_INT（中间 PEM）、DBG_CA（根 PEM，缺省空锚表）、
+#   DBG_HOST（缺省 localhost）、DBG_MODE（full=整链 / int=链只装中间+锚根 /
+#   leaf=链只装叶子+锚中间，两腿分开测）。
+#   打出：锚表装载 rc/added、链装载 rc、每张证书有效期、每条验签腿的中间值
+#   （tbs 区间、父公钥位数、TBS 摘要 hex、单独 hub_rsa_verify rc）、verify 的 rc/why。
+#   why 码表见 hub_chain.bs CHAIN_WHY_*。
+#   退出码：0 = 链过；1 = 链挂（把 why 打出来给人看）。
+# @related: L4-domain/crypto/hub_chain.bs, tests/tls13_con_gate.sh
+# @ai_keywords: tls13, chain, debug, 验签, why, rsa
+# @usage: DBG_LEAF=srv.pem DBG_INT=int.pem DBG_CA=ca.pem DBG_MODE=int bin/bshost tests/probe/tls13_chain_dbg.bs --run
+# @complexity: low
+# ================================================================
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L4-domain/crypto/hub_trust.bs"
+import "L4-domain/crypto/hub_chain.bs"
+import "L4-domain/crypto/hub_rsa.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+
+# 链槽视图字段（hub_chain.bs CHAIN_SLOT 布局 + hub_x509.bs X509 视图布局）
+const DBG_CHAIN_HDR = 8
+const DBG_CHAIN_SLOT = 16 + 128
+const DBG_V_NB = 56
+const DBG_V_NA = 64
+
+fn dbg_env(name: Ptr) -> Ptr:
+    return hub_getenv(name)
+
+fn dbg_str(s: Ptr, dflt: Ptr) -> Ptr:
+    when s == 0 || hub_strlen(s) == 0:
+        return dflt
+    return s
+
+# PEM → DER：借 hub_trust 当解码器，交回 der 指针 @0 / 长度 @8（trust 表自己持有拷贝，
+# 链 add 时再拷一份，互不干扰）
+fn dbg_pem_der(pem_path: Ptr, t: Ptr, out_der: Ptr) -> I32:
+    let added: Ptr = ptr_calloc(1, 4 as U64)
+    let wh: Ptr = ptr_calloc(1, 4 as U64)
+    let rc: I32 = hub_trust_load_file(t, pem_path, added, wh)
+    let a: I32 = ptr_read_i32(added)
+    let w: I32 = ptr_read_i32(wh)
+    ptr_free(added)
+    ptr_free(wh)
+    when rc != 0 || a < 1:
+        hub_println(hub_format("DBG: pem load rc=%d added=%d why=%d path=%s" as Ptr, rc, a, w, pem_path) as Ptr)
+        return 1
+    let s0: Ptr = ptr_add(t, 8 as I32)
+    ptr_write_ptr(out_der, ptr_read_ptr(s0))
+    ptr_write_i32(ptr_add(out_der, 8 as I32), ptr_read_i32(ptr_add(s0, 8 as I32)))
+    return 0
+
+fn dbg_chain_slot(c: Ptr, i: I32) -> Ptr:
+    return ptr_add(c, (DBG_CHAIN_HDR + i * DBG_CHAIN_SLOT + 16) as I32)
+
+fn dbg_hex(p: Ptr, n: I32):
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        hub_print(hub_format("%02x" as Ptr, ptr_read_u8(ptr_add(p, i)) as I32) as Ptr)
+        i = i + 1
+    return
+
+# 单独复刻 chain_sig_ok 的四步（算法白名单除外 —— sha256WithRSA 由 gate 保证）：
+#   父公钥提取 → TBS 摘要 → hub_rsa_verify，每步打中间值。
+#   child/parent 都是 X509 视图指针。
+fn dbg_leg(tag: Ptr, child: Ptr, parent: Ptr) -> I32:
+    let cc: X509
+    ptr_memcpy(cc as Ptr, child, X509_SIZE as U64)
+    hub_println(hub_format("DBG[%s]: tbs_off=%d tbs_len=%d sig_off=%d sig_len=%d aalg_len=%d" as Ptr, tag, cc.tbs_off, cc.tbs_len, cc.sig_off, cc.sig_len, cc.aalg_len) as Ptr)
+    let key: Ptr = hub_x509_pubkey_rsa(parent)
+    when key == 0:
+        hub_println(hub_format("DBG[%s]: parent pubkey RSA extract FAILED (why=14 SPKI?)" as Ptr, tag) as Ptr)
+        return 1
+    hub_println(hub_format("DBG[%s]: parent key bits=%d k=%d" as Ptr, tag, hub_rsa_pub_bits(key), hub_rsa_pub_k(key)) as Ptr)
+    let dg: Ptr = ptr_calloc(1, 64 as U64)
+    let rc: I32 = hub_sha2_oneshot(SHA2_ALG_256, ptr_add(cc.der, cc.tbs_off), cc.tbs_len, dg)
+    when rc != 0:
+        hub_println(hub_format("DBG[%s]: sha256 oneshot rc=%d" as Ptr, tag, rc) as Ptr)
+        ptr_free(dg)
+        hub_rsa_pub_free(key)
+        return 1
+    hub_print(hub_format("DBG[%s]: tbs sha256=" as Ptr, tag) as Ptr)
+    dbg_hex(dg, 32)
+    hub_println("" as Ptr)
+    # 分判 -85 的两个来源：pubmod 本体 vs EM 比对
+    let em: Ptr = ptr_calloc(1, 257 as U64)
+    let prc: I32 = hub_rsa_pubmod(key, ptr_add(cc.der, cc.sig_off), em, 256)
+    hub_println(hub_format("DBG[%s]: pubmod rc=%d" as Ptr, tag, prc) as Ptr)
+    # n/e/sig 原样 dump，供 shell 侧与 openssl 对拍（RSA_HDR = 8：nlen@0 elen@4）
+    hub_print(hub_format("DBG[%s]: N=" as Ptr, tag) as Ptr)
+    dbg_hex(ptr_add(key, 8), hub_rsa_pub_k(key))
+    hub_println("" as Ptr)
+    hub_print(hub_format("DBG[%s]: E=" as Ptr, tag) as Ptr)
+    dbg_hex(ptr_add(key, 8 + hub_rsa_pub_k(key)), 3)
+    hub_println("" as Ptr)
+    hub_print(hub_format("DBG[%s]: SIG=" as Ptr, tag) as Ptr)
+    dbg_hex(ptr_add(cc.der, cc.sig_off), cc.sig_len)
+    hub_println("" as Ptr)
+    when prc == 0:
+        hub_print(hub_format("DBG[%s]: EM=" as Ptr, tag) as Ptr)
+        dbg_hex(em, 256)
+        hub_println("" as Ptr)
+        # FF 段结束位置（从 2 起找到第一个非 FF）
+        let j: I32 = 2
+        loop:
+            when j >= 256:
+                break
+            when ptr_read_u8(ptr_add(em, j)) != 255:
+                break
+            j = j + 1
+        hub_println(hub_format("DBG[%s]: FF run ends at %d (expect 203)" as Ptr, tag, j) as Ptr)
+    ptr_free(em)
+    rc = hub_rsa_verify(key, SHA2_ALG_256, dg, ptr_add(cc.der, cc.sig_off), cc.sig_len)
+    ptr_free(dg)
+    hub_rsa_pub_free(key)
+    hub_println(hub_format("DBG[%s]: manual hub_rsa_verify rc=%d" as Ptr, tag, rc) as Ptr)
+    when rc != 0:
+        return 1
+    return 0
+
+fn main() -> I32:
+    let leaf: Ptr = dbg_str(dbg_env("DBG_LEAF" as Ptr), 0 as Ptr)
+    let intm: Ptr = dbg_str(dbg_env("DBG_INT" as Ptr), 0 as Ptr)
+    let ca: Ptr = dbg_str(dbg_env("DBG_CA" as Ptr), 0 as Ptr)
+    let host: Ptr = dbg_str(dbg_env("DBG_HOST" as Ptr), "localhost" as Ptr)
+    let mode: Ptr = dbg_str(dbg_env("DBG_MODE" as Ptr), "full" as Ptr)
+    when leaf == 0 || intm == 0:
+        hub_println("DBG: need DBG_LEAF + DBG_INT" as Ptr)
+        return 1
+    hub_println(hub_format("DBG: mode=%s" as Ptr, mode) as Ptr)
+
+    # 锚表：full/int 装根（ca），leaf 装中间（intm —— 那是一条腿的「锚」）
+    let anchor_path: Ptr = ca
+    when hub_str_eq(mode, "leaf" as Ptr):
+        anchor_path = intm
+    let t: Ptr = hub_trust_new()
+    when anchor_path != 0:
+        let added: Ptr = ptr_calloc(1, 4 as U64)
+        let wh: Ptr = ptr_calloc(1, 4 as U64)
+        let rc: I32 = hub_trust_load_file(t, anchor_path, added, wh)
+        hub_println(hub_format("DBG: anchor rc=%d added=%d why=%d path=%s" as Ptr, rc, ptr_read_i32(added), ptr_read_i32(wh), anchor_path) as Ptr)
+        ptr_free(added)
+        ptr_free(wh)
+
+    # PEM → DER：借 hub_trust 当解码器，交回 der 指针 @0 / 长度 @8
+    let td: Ptr = hub_trust_new()
+    let ti: Ptr = hub_trust_new()
+    let tc: Ptr = hub_trust_new()
+    let ld: Ptr = ptr_calloc(1, 16 as U64)
+    let id: Ptr = ptr_calloc(1, 16 as U64)
+    let cd: Ptr = ptr_calloc(1, 16 as U64)
+    when dbg_pem_der(leaf, td, ld) != 0:
+        return 1
+    when dbg_pem_der(intm, ti, id) != 0:
+        return 1
+    when ca != 0:
+        when dbg_pem_der(ca, tc, cd) != 0:
+            return 1
+
+    # 建链：叶子在前、中间在后（与 TLS 层收到 Certificate 的顺序一致）
+    # int 腿：链只装中间；leaf 腿：链只装叶子；full：两张都装
+    let c: Ptr = hub_chain_new()
+    let r1: I32 = 0
+    let r2: I32 = 0
+    when hub_str_eq(mode, "int" as Ptr):
+        r1 = hub_chain_add(c, ptr_read_ptr(id), ptr_read_i32(ptr_add(id, 8 as I32)), 0 as Ptr)
+        hub_println(hub_format("DBG: chain add rc=%d n=%d (mode=int)" as Ptr, r1, ptr_read_i32(c)) as Ptr)
+    else when hub_str_eq(mode, "leaf" as Ptr):
+        r1 = hub_chain_add(c, ptr_read_ptr(ld), ptr_read_i32(ptr_add(ld, 8 as I32)), 0 as Ptr)
+        hub_println(hub_format("DBG: chain add rc=%d n=%d (mode=leaf)" as Ptr, r1, ptr_read_i32(c)) as Ptr)
+    else:
+        r1 = hub_chain_add(c, ptr_read_ptr(ld), ptr_read_i32(ptr_add(ld, 8 as I32)), 0 as Ptr)
+        r2 = hub_chain_add(c, ptr_read_ptr(id), ptr_read_i32(ptr_add(id, 8 as I32)), 0 as Ptr)
+        hub_println(hub_format("DBG: chain add rc=%d/%d n=%d" as Ptr, r1, r2, ptr_read_i32(c)) as Ptr)
+    when r1 != 0 || r2 != 0:
+        return 1
+
+    # 根单张链（做「int 被根验」那条腿的父视图）
+    let cr: Ptr = 0 as Ptr
+    when ca != 0:
+        cr = hub_chain_new()
+        let rr: I32 = hub_chain_add(cr, ptr_read_ptr(cd), ptr_read_i32(ptr_add(cd, 8 as I32)), 0 as Ptr)
+        when rr != 0:
+            hub_println(hub_format("DBG: root chain add rc=%d" as Ptr, rr) as Ptr)
+            return 1
+
+    # 每条腿的中间值（在判决之前打，不然 why=6 不知道死在哪一步）
+    let n: I32 = ptr_read_i32(c)
+    when n >= 2:
+        when dbg_leg("leaf<-int", dbg_chain_slot(c, 0), dbg_chain_slot(c, 1)) != 0:
+            hub_println("DBG: LEG leaf<-int BAD" as Ptr)
+    when n >= 2:
+        when cr != 0:
+            when dbg_leg("int<-root", dbg_chain_slot(c, 1), dbg_chain_slot(cr, 0)) != 0:
+                hub_println("DBG: LEG int<-root BAD" as Ptr)
+    when n == 1 && hub_str_eq(mode, "int" as Ptr):
+        when dbg_leg("int<-root", dbg_chain_slot(c, 0), dbg_chain_slot(cr, 0)) != 0:
+            hub_println("DBG: LEG int<-root BAD" as Ptr)
+    when n == 1 && hub_str_eq(mode, "leaf" as Ptr):
+        let ci: Ptr = hub_chain_new()
+        let ri: I32 = hub_chain_add(ci, ptr_read_ptr(id), ptr_read_i32(ptr_add(id, 8 as I32)), 0 as Ptr)
+        when ri == 0:
+            when dbg_leg("leaf<-int", dbg_chain_slot(c, 0), dbg_chain_slot(ci, 0)) != 0:
+                hub_println("DBG: LEG leaf<-int BAD" as Ptr)
+
+    # 每张的有效期 vs now
+    let now: I64 = ptr_time_now()
+    hub_println(hub_format("DBG: now=%lld" as Ptr, now) as Ptr)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let v: Ptr = dbg_chain_slot(c, i)
+        hub_println(hub_format("DBG: cert%d nb=%lld na=%lld nb_after_now=%d na_before_now=%d" as Ptr, i, ptr_read_i64(ptr_add(v, DBG_V_NB)), ptr_read_i64(ptr_add(v, DBG_V_NA)), (ptr_read_i64(ptr_add(v, DBG_V_NB)) > now) as I32, (ptr_read_i64(ptr_add(v, DBG_V_NA)) < now) as I32) as Ptr)
+        i = i + 1
+
+    # 判决（why 走出参单元，同 tls_handshake.bs 的口径）
+    let wh_cell: Ptr = cell_new_i32(0)
+    let rc: I32 = hub_chain_verify(c, t, now, host, hub_strlen(host), wh_cell)
+    let w: I32 = cell_get_i32(wh_cell)
+    cell_free(wh_cell)
+    hub_println(hub_format("DBG: verify rc=%d why=%d host=%s" as Ptr, rc, w, host) as Ptr)
+    hub_chain_free(c)
+    when rc == 0:
+        hub_println("DBG: chain OK" as Ptr)
+        return 0
+    hub_println("DBG: chain BAD" as Ptr)
+    return 1

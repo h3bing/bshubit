@@ -20,6 +20,25 @@
 #
 # 用法: python3 tests/agent_session_soak.py [轮数]
 # ================================================================
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import os
 import subprocess
 import sys
@@ -31,8 +50,8 @@ ROUNDS = int(sys.argv[1]) if len(sys.argv) > 1 else 200
 SAMPLE_EVERY = 25
 DRIFT_LIMIT_KB = 1024
 TAIL_LIMIT_KB = 256
-STORE = "/tmp/bsh_agent_sess_soak/store"
-WS = "/tmp/bsh_agent_sess_soak/ws"
+STORE = str(_TEMP / "bsh_agent_sess_soak/store")
+WS = str(_TEMP / "bsh_agent_sess_soak/ws")
 
 
 def rss_kb(pid: int) -> int:

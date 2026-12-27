@@ -524,18 +524,55 @@ static void skip_comment(CompilerContext *ctx) {
     while (peek(ctx) != '\n' && peek(ctx) != '\0') advance(ctx);
 }
 
+/* 前向声明：make_token 需要把无文本 token 的 lexeme 置为空串（见下） */
+static const char *lexeme_intern(const char *s);
+
 static Token make_token(CompilerContext *ctx, TokenType type) {
     Token tok;
     memset(&tok, 0, sizeof(Token));
     tok.type = type;
     tok.line = ctx->line;
     tok.col = ctx->col;
+    /* 指针化后无文本 token（换行/EOF/TOK_ERROR）的 lexeme 必须是指向空串的
+     * 有效指针而非 NULL：诊断走 `%s`，NULL 在 Windows 上打印 "(null)"，
+     * 与 BS 侧 bsema 的空串 '' 不一致（sema_cross 6 处失败即此）。 */
+    tok.lexeme = lexeme_intern("");
     return tok;
+}
+
+/* lexeme 指针化（2026-12-27）：Token.lexeme 改为 const char * 后的统一入口。
+ * 每次写点在此 strdup 一份并登记到 g_str_registry，atexit 由
+ * bscc_teardown_atexit 统一回收 —— Token 按值拷贝只复制指针，绝不逐点
+ * free。分配失败直接退出（编译器是一次性进程，宁可干净报错也不 SIGSEGV）。 */
+static void registry_add_str(void *p); /* 实现见 D-04 teardown 节 */
+static const char *lexeme_intern(const char *s) {
+    if (!s) return NULL;
+    /* 空串单例：make_token 给无文本 token 置 lexeme 时走这里，
+     * 避免百万级 token 各自 strdup("") + 登记一条（大文件下是可观的开销）。 */
+    static char *g_empty = NULL;
+    if (s[0] == '\0') {
+        if (!g_empty) {
+            g_empty = strdup("");
+            if (!g_empty) {
+                fprintf(stderr, "bscc: 内存不足：无法分配词素\n");
+                exit(1);
+            }
+            registry_add_str(g_empty);
+        }
+        return g_empty;
+    }
+    char *copy = strdup(s);
+    if (!copy) {
+        fprintf(stderr, "bscc: 内存不足：无法分配词素\n");
+        exit(1);
+    }
+    registry_add_str(copy);
+    return copy;
 }
 
 static Token make_token_lexeme(CompilerContext *ctx, TokenType type, const char *lexeme) {
     Token tok = make_token(ctx, type);
-    snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", lexeme);
+    tok.lexeme = lexeme_intern(lexeme);
     return tok;
 }
 
@@ -564,7 +601,7 @@ static Token read_ident(CompilerContext *ctx) {
                    MAX_IDENT_LEN - 1, MAX_IDENT_LEN, dropped, 40, buf);
     Token tok = make_token(ctx, lookup_keyword(buf));
     tok.col = sc;
-    snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", buf);
+    tok.lexeme = lexeme_intern(buf);
     return tok;
 }
 
@@ -619,14 +656,13 @@ static Token read_number(CompilerContext *ctx) {
     buf[i] = '\0';
     Token tok = make_token(ctx, is_float ? TOK_FLOAT : TOK_INTEGER);
     tok.col = sc;
-    snprintf(tok.lexeme, MAX_TOKEN_LEN, "%s", buf);
+    tok.lexeme = lexeme_intern(buf);
     if (is_float) tok.value.float_val = strtod(buf, NULL);
     else tok.value.int_val = (long long)strtoull(buf, NULL, 0);
     return tok;
 }
 
-/* D-04 teardown 前向声明 */
-static void registry_add_str(void *p);
+/* D-04 teardown 前向声明（registry_add_str 已在词法器节声明） */
 static void registry_add_ast(ASTNode *root);
 
 static Token read_string(CompilerContext *ctx) {
@@ -685,8 +721,12 @@ static Token read_string(CompilerContext *ctx) {
     size_t sl = i < MAX_TOKEN_LEN - 1 ? i : MAX_TOKEN_LEN - 1;
     /* 诊断前缀不得切在多字节字符中间：回退到完整 UTF-8 序列边界。 */
     while (sl > 0 && ((unsigned char)buf[sl] & 0xC0) == 0x80) sl--;
-    memcpy(tok.lexeme, buf, sl);
-    tok.lexeme[sl] = '\0';
+    {   /* 诊断前缀（≤4095 字节）需独立 NUL 结尾副本再入登记表 */
+        char lbuf[MAX_TOKEN_LEN];
+        memcpy(lbuf, buf, sl);
+        lbuf[sl] = '\0';
+        tok.lexeme = lexeme_intern(lbuf);
+    }
     return tok;
 }
 
@@ -906,9 +946,16 @@ static ASTNode* arena_alloc_node(void) {
     need = (need + 15) & ~(size_t)15;
 
     if (!ast_arena_head || ast_arena_head->used + need > ast_arena_head->capacity) {
-        size_t cap = 4096 * sizeof(ASTNode);  /* ~1.3 MB per chunk */
+        size_t cap = 4096 * sizeof(ASTNode);  /* ~480 KB per chunk（指针化后） */
         ASTArenaChunk *c = malloc(sizeof(ASTArenaChunk) + cap);
-        if (!c) return NULL;
+        /* OOM 优雅退出（2026-12-27）： historically 这里返回 NULL，而
+         * new_ast_node 的 70 个调用点多数未检查 NULL，最终在结构体偏移
+         * 0x1044 处 SIGSEGV。编译器是一次性进程，宁可 stderr 一行诊断 +
+         * exit(1)，把崩溃换成可判定的失败。 */
+        if (!c) {
+            fprintf(stderr, "bscc: 内存不足：无法为 AST 节点分配编译上下文\n");
+            exit(1);
+        }
         c->used = 0;
         c->capacity = cap;
         c->next = ast_arena_head;
@@ -1125,14 +1172,20 @@ static ASTNode* parse_type_expr(void) {
         return n;
     }
     if (check_token(TOK_IDENT)) {
-        char *tok_text = current_token.lexeme;
+        const char *tok_text = current_token.lexeme;
         if (tok_text && tok_text[0] >= 'a' && tok_text[0] <= 'z') {
             if (strcmp(tok_text, "string") != 0 && strcmp(tok_text, "bool") != 0 &&
                 strcmp(tok_text, "void") != 0) {
-                /* 先修正, 再用修正后的名字报错 (含正确写法) */
-                tok_text[0] = tok_text[0] - 32;
+                /* 先修正, 再用修正后的名字报错 (含正确写法)。
+                 * 指针化后 lexeme 是共享词素，诊断副本须另建（2026-12-27）。 */
+                char fixed[64];
+                size_t fl = strlen(tok_text);
+                if (fl >= sizeof fixed) fl = sizeof fixed - 1;
+                memcpy(fixed, tok_text, fl);
+                fixed[fl] = '\0';
+                fixed[0] = (char)(fixed[0] - 32);
                 bscc_error(parser_ctx, current_token.line, current_token.col,
-                    "[E0004] 类型名首字母须大写 → %s。改法: 使用大写形式", tok_text);
+                    "[E0004] 类型名首字母须大写 → %s。改法: 使用大写形式", fixed);
             }
         }
         ASTNode *n = new_ast_node(AST_TYPE_NAME, current_token);
@@ -2172,9 +2225,9 @@ static int merge_imports(ASTNode *prog, const char *base_dir) {
                             char prefixed[MAX_TOKEN_LEN * 2 + 1];
                             snprintf(prefixed, sizeof(prefixed), "%s_%s", alias, name_node->token.lexeme);
                             size_t plen = strlen(prefixed);
-                            if (plen >= MAX_TOKEN_LEN) plen = MAX_TOKEN_LEN - 1;
-                            memcpy(name_node->token.lexeme, prefixed, plen);
-                            name_node->token.lexeme[plen] = '\0';
+                            if (plen >= MAX_TOKEN_LEN) plen = MAX_TOKEN_LEN - 1; /* 诊断名截断语义保持不变 */
+                            prefixed[plen] = '\0';
+                            name_node->token.lexeme = lexeme_intern(prefixed);
                         }
                     }
                 }
@@ -6141,7 +6194,7 @@ static void constant_fold_expr(ASTNode *n) {
             n->type = AST_LITERAL_EXPR;
             n->token.type = TOK_INTEGER;
             n->token.value.int_val = res;
-            snprintf(n->token.lexeme, MAX_TOKEN_LEN, "%lld", res);
+            { char fbuf[32]; snprintf(fbuf, sizeof fbuf, "%lld", res); n->token.lexeme = lexeme_intern(fbuf); }
         }
     }
     if (n->type == AST_UNARY_EXPR && n->child_count >= 1) {
@@ -6149,7 +6202,7 @@ static void constant_fold_expr(ASTNode *n) {
         if (is_const_literal(c) && c->token.type == TOK_INTEGER && strcmp(n->token.lexeme, "-") == 0) {
             n->token.type = TOK_INTEGER;
             n->token.value.int_val = -c->token.value.int_val;
-            snprintf(n->token.lexeme, MAX_TOKEN_LEN, "%lld", n->token.value.int_val);
+            { char fbuf[32]; snprintf(fbuf, sizeof fbuf, "%lld", n->token.value.int_val); n->token.lexeme = lexeme_intern(fbuf); }
             n->type = AST_LITERAL_EXPR;
         }
     }
@@ -6528,11 +6581,19 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
         }
     }
 #else
-    /* Linux：libtcc 靠编译期 CONFIG_TCCDIR 找到系统头与 libtcc1.a，无需在此设置。
-     * ★远程版此处曾有 `tcc_set_runtime_path(s)` 一行 —— 仓库自带的 libtcc
-     *   （tcc/libtcc/libtcc.h）**没有这个 API**（实测只有 tcc_set_lib_path），
-     *   系统发行版 libtcc-dev 0.9.27 同样没有；带上它任何平台都编不过，故不保留。
-     *   本地版对应的 Windows 段（set_lib_path + 双保险 sysinclude）见 #ifdef _WIN32。
+    /* Linux：libtcc 默认靠编译期 CONFIG_TCCDIR（如 /usr/lib/tcc）找系统头与
+     * libtcc1.a，但该路径在 Ubuntu 24.04 等多架构发行版上并不存在（实际装在
+     * /usr/lib/x86_64-linux-gnu/tcc），症状是任何编译都死在
+     * `include file 'stddef.h' not found` / 链不到 libtcc1.a，只能靠手工
+     * `ln -sfn /usr/lib/x86_64-linux-gnu/tcc /usr/lib/tcc` 绕过。
+     * tcc_set_runtime_path()（下方定义）按 BSCC_TCC_RUNTIME → BSCC_TCC_LIB
+     * 所在目录 → 发行版候选表的顺序探测并 tcc_set_lib_path()，候选表含各
+     * 多架构路径，探测不到就什么都不设、回落到 CONFIG_TCCDIR 原行为。
+     * 它只调 tcc_set_lib_path（发行版/自带 libtcc 都有此 API，无符号冲突），
+     * 且必须在 tcc_set_output_type 之前调用（后者按当时 lib path 展开系统头
+     * 搜索表，见上方 Windows 段注释）。 */
+    tcc_set_runtime_path(s);
+    /* 本地版对应的 Windows 段（set_lib_path + 双保险 sysinclude）见 #ifdef _WIN32。
      *
      * ★自建 tcc（LIBTCC_DIR / BSCC_TCC_LIB）的 libtcc.h：bscc_runtime.h 的 JIT 封装
      *   （受 BSCC_NO_JIT 控制）要它，装在 <prefix>/include，不在任何默认搜索路径里 ——

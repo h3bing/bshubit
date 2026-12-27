@@ -41,6 +41,7 @@
 # ——本门禁在**未打 §289 补丁**的构建上必须红（实测 14:29 那份：rc=139、请求数 0）。
 #
 # 用法: bash tests/agent_llm_wired_stdio.sh
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 
 BSAGENT="${BSAGENT:-bin/bsagent}"
@@ -55,7 +56,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 0
 fi
 
-W=$(mktemp -d /tmp/agentwired.XXXXXX)
+W=$(mktemp -d "$BSH_TEMP/agentwired.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 M="$W/mock.py"
 

@@ -33,12 +33,13 @@
 # 用法: bash tests/reject_input_cross.sh
 #   BSCC_REJ=bin/bscc BSHOST_REJ=bin/bshost 可指定两侧
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
 BSCC=${BSCC_REJ:-bin/bscc}
 BSHOST=${BSHOST_REJ:-bin/bshost}
-W=$(mktemp -d /tmp/bsh_rej.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(mktemp -d "$BSH_TEMP/bsh_rej.XXXXXX"); trap 'rm -rf "$W"' EXIT
 
 pass=0; fail=0; FAILED=()
 

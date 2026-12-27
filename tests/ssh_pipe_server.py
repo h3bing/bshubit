@@ -15,13 +15,32 @@ ssh_pipe_server.py — `net_pipe_sendrecv` 门禁 ssh 段的「对面」（T-NET
 
 用法: python3 tests/ssh_pipe_server.py <port> <marker_dir>
 """
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import os
 import socket
 import struct
 import sys
 
 PORT = int(sys.argv[1])
-MARKER_DIR = sys.argv[2] if len(sys.argv) > 2 else "/tmp/bshu_ssh_pipe"
+MARKER_DIR = sys.argv[2] if len(sys.argv) > 2 else str(_TEMP / "bshu_ssh_pipe")
 
 SERVER_VERSION = b"SSH-2.0-bshu_pipe_fixture\r\n"
 

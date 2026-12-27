@@ -14,10 +14,11 @@
 #      要求数据落盘（writes==0 时 gate 提醒出现在日志/最终 gate 红）——
 #      「调过工具却没写文件」不享受纯文本豁免。
 # 需 bin/bsagent + python3；缺则红并明说（聚合器没有 SKIP 档）。
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 R="$(pwd)"
-W=$(mktemp -d /tmp/agentpt.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(mktemp -d "$BSH_TEMP/agentpt.XXXXXX"); trap 'rm -rf "$W"' EXIT
 
 [ -x bin/bsagent ] || { echo "FAIL: bin/bsagent 不存在（先 make）"; echo "RESULT: FAIL"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: 需要 python3 起本地 mock"; echo "RESULT: FAIL"; exit 1; }

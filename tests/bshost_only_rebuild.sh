@@ -10,9 +10,20 @@
 # bug.md §117: 本脚本头部写的是"全部交付物"，实际只 rebuild 了 bshost/bslsp ——
 # bsagent / bsclientgui 长期在承诺之外，bin/bsclientgui 与源码漂了 2416 字节而
 # 没有任何门禁会红。**声称全覆盖比明说"只覆盖两件"更危险**，下面补上。
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 R="$(pwd)"
-W=$(mktemp -d /tmp/bsonly.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(mktemp -d "$BSH_TEMP/bsonly.XXXXXX"); trap 'rm -rf "$W"' EXIT
+# Windows/MSYS：本机 bin/bshost 是原生 Windows PE，不认 bash 的 POSIX 路径
+# （`/e/...` / `/tmp/...` 喂给 `--root` 与 `-o` 会被映射到错误盘根或系统 Temp，
+# 触发 Permission denied 而全件判 fail）。cygpath -m 转成 E:/... 盘符路径；
+# bash 自身的 cmp/重定向同样认这种写法。Linux 原样不动。
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        R="$(cygpath -m "$R" 2>/dev/null || echo "$R")"
+        W="$(cygpath -m "$W" 2>/dev/null || echo "$W")"
+        ;;
+esac
 
 if [ ! -x bin/bshost ]; then echo "FAIL: bin/bshost 不存在"; exit 1; fi
 

@@ -1,13 +1,14 @@
 #!/bin/bash
 # L5 编译管道交叉验证门禁: bscc --emit-c (基准) vs L5-pipe/compile_pipe.bs 注册表管道
 # 语料级比对 .c 逐字节 + rc; 管道驱动自身附带同进程重编译稳定性校验 (rc=3 即失败)
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 
-CPD="$(mktemp /tmp/cpd.XXXXXX)"
-CA="$(mktemp /tmp/cpd.a.XXXXXX).c"
-CB="$(mktemp /tmp/cpd.b.XXXXXX).c"
-OA="$(mktemp /tmp/cpd.o1.XXXXXX)"; OB="$(mktemp /tmp/cpd.o2.XXXXXX)"
-EA="$(mktemp /tmp/cpd.e1.XXXXXX)"; EB="$(mktemp /tmp/cpd.e2.XXXXXX)"
+CPD="$(mktemp "$BSH_TEMP/cpd.XXXXXX")"
+CA="$(mktemp "$BSH_TEMP/cpd.a.XXXXXX").c"
+CB="$(mktemp "$BSH_TEMP/cpd.b.XXXXXX").c"
+OA="$(mktemp "$BSH_TEMP/cpd.o1.XXXXXX")"; OB="$(mktemp "$BSH_TEMP/cpd.o2.XXXXXX")"
+EA="$(mktemp "$BSH_TEMP/cpd.e1.XXXXXX")"; EB="$(mktemp "$BSH_TEMP/cpd.e2.XXXXXX")"
 trap 'rm -f "$CPD" "$CA" "$CB" "$OA" "$OB" "$EA" "$EB"' EXIT
 
 # ★两个天花板与 `bshost_cross` 共用一份（§299；取值理由写在 `tests/lib/cross_timeouts.sh` 里，

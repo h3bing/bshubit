@@ -1,6 +1,25 @@
 # Minimal manual bzip2 encoder - encode single character 'A'
 # Goal: produce a valid bzip2 stream that python bz2 can decompress
 # Using fixed Kraft-valid code lengths: [2,2,2,2] for alpha_size=4
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import bz2
 
 def bits_to_bytes(bits):
@@ -204,7 +223,7 @@ print("\nEncoded", len(data), "->", len(out), "bytes")
 print("Hex:", out.hex())
 
 # Verify
-open("/tmp/mini.bz2", "wb").write(out)
+open(str(_TEMP / "mini.bz2"), "wb").write(out)
 try:
     d = bz2.decompress(out)
     print("bz2.decompress OK:", d, "eq:", d == data)

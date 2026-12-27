@@ -11,12 +11,13 @@
 # ★本门判的是**能互通**，不是「TLS 实现完整」：0x1301 之外的套件、HRR、
 #   客户端证书都在模块头注明拒。
 # 用法: bash tests/tls13_con_gate.sh
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 [ -x bin/bshost ] || { echo "!! 交付件缺席（bin/bshost）"; echo "RESULT: FAIL"; exit 1; }
 command -v openssl >/dev/null 2>&1 || { echo "!! openssl 缺席：外部裁判不在场即红"; echo "RESULT: FAIL"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "!! python3 缺席"; echo "RESULT: FAIL"; exit 1; }
-W=$(mktemp -d "${TMPDIR:-/tmp}/bshub_tls13.XXXXXX") || { echo "RESULT: FAIL"; exit 1; }
+W=$(mktemp -d "$BSH_TEMP/bshub_tls13.XXXXXX") || { echo "RESULT: FAIL"; exit 1; }
 SPID=0
 SPID2=0
 SPID3=0

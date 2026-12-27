@@ -24,9 +24,10 @@
 #   （`mb_trail` 新增一档：语义错 1:1 排在词法错之后）。**一条规则写在三个出口里，
 #   就会漂成三个样**（§62），而这道门是唯一看见这件事的证人。
 #   ★它与 `tests/diag_utf8.sh` **共用**夹具单 `tests/diag_utf8_cases.sh`。
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 R="$(pwd)"
-W=$(mktemp -d /tmp/diagbsync.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(mktemp -d "$BSH_TEMP/diagbsync.XXXXXX"); trap 'rm -rf "$W"' EXIT
 
 if [ ! -x bin/bshost ] || [ ! -x bin/bscc ]; then echo "FAIL: bin/bshost 或 bin/bscc 不存在"; exit 1; fi
 . tests/diag_utf8_cases.sh || exit 1

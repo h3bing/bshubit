@@ -14,8 +14,9 @@
 #   ③ 片数恰为 4（增量与收满重放不重复）
 #   ④ 合成正文 == "abcd"
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
-W=/tmp/bs_stream_inc
+W="$BSH_TEMP/bs_stream_inc"
 rm -rf "$W"; mkdir -p "$W"
 PORT=$((20000 + RANDOM % 20000))
 

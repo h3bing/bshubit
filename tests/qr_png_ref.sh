@@ -23,6 +23,7 @@
 # 缺 `bin/bshost` / `python3` 时 SKIP（没有交付件/解释器是「还没构建」，不是红）。
 #
 # 用法: bash tests/qr_png_ref.sh
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 
 BSHOST="${BSHOST:-bin/bshost}"
@@ -37,7 +38,7 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 0
 fi
 
-W=$(mktemp -d /tmp/qrref.XXXXXX)
+W=$(mktemp -d "$BSH_TEMP/qrref.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 
 # ---------- ① 写侧：BS 自产 PNG/PGM 落盘 ----------

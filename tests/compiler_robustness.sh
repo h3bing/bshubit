@@ -15,6 +15,8 @@ set -u
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0}"
 BSCC=${BSCC:-bin/bscc}
 cd "$(dirname "$0")/.." || exit 1
+# 路径唯一真相：config/paths.conf（2026-12-27 裁定，见 tests/paths.sh 头部）
+source "$(dirname "$0")/paths.sh"
 [ -x "$BSCC" ] || { echo "!! 被测件不存在: $BSCC"; echo "RESULT: FAIL"; exit 1; }
 ABS_BSCC="$PWD/$BSCC"
 
@@ -24,17 +26,13 @@ ABS_BSCC="$PWD/$BSCC"
 # 要跑 `bscc <坏 C> --run`，bscc 得往 %TEMP% 落临时 exe / 临时 C，不绕行就是
 # 「假红得莫名」（报的是权限，不是我们要钉的崩溃）。故整档把临时夹落在
 # **仓库内** `.temp/`（已 gitignore，run.ps1 的绕行也是这儿），再把它作为
-# TEMP/TMP/TMPDIR 导出给原生子进程 —— 必须转成 Windows 路径（cygpath），
-# 否则原生 CRT 拿到 `/tmp/...` 直接 fopen 失败。真崩溃照样红，这只是不让杀软替它红。
-REPO_ROOT="$PWD"
-mkdir -p "$REPO_ROOT/.temp"
-TMP=$(mktemp -d "$REPO_ROOT/.temp/rob.XXXXXX") || { echo "!! 无法创建临时目录"; echo "RESULT: FAIL"; exit 1; }
+# TEMP/TMP/TMPDIR 导出给原生子进程 —— 必须转成 Windows 路径，否则原生 CRT
+# 拿到 `/tmp/...` 直接 fopen 失败。真崩溃照样红，这只是不让杀软替它红。
+# ★2026-12-27：临时夹改用 bsh_mktemp_d / bsh_pw（config/paths.conf 驱动），
+#   不再 pwd 拼接 + 手写 cygpath。
+TMP=$(bsh_mktemp_d "rob.XXXXXX") || { echo "!! 无法创建临时目录"; echo "RESULT: FAIL"; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
-if command -v cygpath >/dev/null 2>&1; then
-    BSHUB_ROB_TMP=$(cygpath -w "$TMP")
-else
-    BSHUB_ROB_TMP="$TMP"
-fi
+BSHUB_ROB_TMP=$(bsh_pw "$TMP")
 export TEMP="$BSHUB_ROB_TMP" TMP="$BSHUB_ROB_TMP" TMPDIR="$BSHUB_ROB_TMP"
 
 PASS=0; FAIL=0; SKIP=0

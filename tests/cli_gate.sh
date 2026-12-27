@@ -12,10 +12,38 @@
 # ================================================================
 cd "$(dirname "$0")/.." || exit 1
 
+# 路径唯一真相：config/paths.conf（2026-12-27 裁定，见 tests/paths.sh 头部）
+source "$(dirname "$0")/paths.sh"
 ROOT=$(pwd)
-W=/tmp/bs_cli_gate
+# Windows（Git Bash/MSYS）下：BS_USER_ROOT 与命令行里的 /v1/... 不能被 MSYS
+# 转成 POSIX 路径或 C:/Program Files/Git/...（MSYS_NO_PATHCONV 保留 —— 它是
+# MSYS 参数改写开关，不是路径垫片）；BS 运行时的临时目录也要可写。
+# ★2026-12-27：W 与 TEMP/TMP 的值一律来自 config/paths.conf（$BSH_TEMP /
+#   $BSH_TEMP_WIN），不再写死 /tmp，也不再依赖环境原值。
+# ★2026-12-27 实锤（cli_gate 8 红根因）：bin/bs 是 Windows PE，它按**盘根**
+#   解析 POSIX 绝对路径（/e/bshubit/... → E:\e\bshubit\...），而 bash 按 POSIX
+#   解析 —— 两边看的不是同一个物理目录。三类消费者三种形式，同指 $W 这个
+#   物理目录（= config/paths.conf 的 TEMP_DIR/bs_cli_gate）：
+#     W      —— bash 侧（[ -d ]/[ -f ]/heredoc 落盘），POSIX 形式；
+#     W_PE   —— 传给 bin/bs、bin/bsagent 的参数/环境变量，用运行时认的
+#               「/tmp/...」前缀（bscc_runtime.h bscc_w_path 把它映射到
+#               %TEMP%，即下面的 TEMP=$BSH_TEMP_WIN ⇒ 落点 = $W）；
+#     W_WIN  —— 传给 python.exe 的路径（原生进程不认 POSIX 盘根形式）。
+#               ★必须正斜杠：反斜杠一旦嵌进 python -c 的源码字符串，\b/\t
+#               会被当转义序列吃掉（E:\bshubit → E:+退格+shubit），open 必败。
+W="$BSH_TEMP/bs_cli_gate"
+W_PE="/tmp/bs_cli_gate"
+W_WIN="${BSH_TEMP_WIN//\\//}/bs_cli_gate"
+mkdir -p "$W"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        TEMP="$BSH_TEMP_WIN"; TMP="$TEMP"
+        mkdir -p "$TEMP"
+        export TEMP TMP MSYS_NO_PATHCONV=1
+        ;;
+esac
 rm -rf "$W"; mkdir -p "$W"
-export BS_USER_ROOT="$W"
+export BS_USER_ROOT="$W_PE"
 BS=./bin/bs
 fail=0
 
@@ -30,7 +58,7 @@ chk() { # $1 标签 $2 实际 $3 期望
 "$BS" project init demo >/dev/null 2>&1
 [ -d "$W/default/projects/demo" ] && say "PASS: project init" || { say "FAIL: project init 没建目录"; fail=1; }
 "$BS" config set model scripted >/dev/null 2>&1
-if python3 -c "import json,sys;d=json.load(open('$W/default/profile.json'));sys.exit(0 if d['model']['name']=='scripted' else 1)" 2>/dev/null; then
+if python3 -c "import json,sys;d=json.load(open('$W_WIN/default/profile.json'));sys.exit(0 if d['model']['name']=='scripted' else 1)" 2>/dev/null; then
     say "PASS: profile.json 合法且 model 已写"
 else
     say "FAIL: profile.json 不是合法 JSON 或 model 未写"; fail=1
@@ -40,7 +68,7 @@ chk "config get account" "$("$BS" config get account 2>/dev/null)" "default"
 
 # ---- mock 端点 ----
 PORT=$((20000 + RANDOM % 20000))
-cat > /tmp/bs_cli_gate_srv.py <<'PY'
+cat > "$W/bs_cli_gate_srv.py" <<'PY'
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
@@ -59,7 +87,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
-python3 /tmp/bs_cli_gate_srv.py "$PORT" >/dev/null 2>&1 &
+python3 "$W_WIN/bs_cli_gate_srv.py" "$PORT" >/dev/null 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
 for _ in $(seq 1 50); do
@@ -81,7 +109,7 @@ printf '%s' "$OUT" | grep -q '"text":"ok"' && say "PASS: ask text" || { say "FAI
 
 # ---- ③之二 流式：SSE 分片经 ui/event 推到 stdout ----
 SPORT=$((PORT + 1))
-cat > /tmp/bs_cli_gate_sse.py <<'PY'
+cat > "$W/bs_cli_gate_sse.py" <<'PY'
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
@@ -103,7 +131,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
-python3 /tmp/bs_cli_gate_sse.py "$SPORT" >/dev/null 2>&1 &
+python3 "$W_WIN/bs_cli_gate_sse.py" "$SPORT" >/dev/null 2>&1 &
 SSE=$!
 trap 'kill $SRV $SSE 2>/dev/null' EXIT
 for _ in $(seq 1 50); do
@@ -116,7 +144,7 @@ printf '%s' "$SOUT" | grep -q "abc" && say "PASS: stream 收到 abc" || { say "F
 
 # ---- ③之四 错误帧：上游失败是「本轮失败」rc=3，不是「连不上」rc=5 ----
 EPORT=$((PORT + 2))
-cat > /tmp/bs_cli_gate_err.py <<'PY'
+cat > "$W/bs_cli_gate_err.py" <<'PY'
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
@@ -132,7 +160,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
 HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
-python3 /tmp/bs_cli_gate_err.py "$EPORT" >/dev/null 2>&1 &
+python3 "$W_WIN/bs_cli_gate_err.py" "$EPORT" >/dev/null 2>&1 &
 ERRSRV=$!
 trap 'kill $SRV $SSE $ERRSRV 2>/dev/null' EXIT
 for _ in $(seq 1 50); do
@@ -146,7 +174,7 @@ chk "错误帧 rc" "$ERC" "3"
 printf '%s' "$EOUT" | grep -q "本轮失败" && say "PASS: 错误帧说「本轮失败」" || { say "FAIL: 错误帧没说话 (got=$EOUT)"; fail=1; }
 
 # ---- ③之三 服务端与 CLI 用同一套目录布局 ----
-LROOT="$W/layout"
+LROOT="$W_PE/layout"
 LAYOUT=$(timeout 30 ./bin/bsagent --user-root "$LROOT" --account alice --project p1 \
           --model m --transport http --host 127.0.0.1 --port 1 --path /x < /dev/null 2>&1 | \
          grep -E "^bsagent: 工作区=" | head -1)
@@ -157,7 +185,7 @@ printf '%s' "$LAYOUT" | grep -q "$LROOT/alice/projects/p1" \
 # ---- ③之五 CLI 与 agent 参数对齐（--print-agent-args 逐行看真实 argv） ----
 ARGS=$("$BS" ask hi --model m --host h \
         --max-turns 7 --max-compiles 2 --max-tools 3 --max-tokens 4 --max-wall 5 \
-        --ckb-scan /tmp/bs_ckb_scan --ckb-index /tmp/bs_ckb_index \
+        --ckb-scan "$BSH_TEMP/bs_ckb_scan" --ckb-index "$BSH_TEMP/bs_ckb_index" \
         --mcp a=cmd1 --mcp b=cmd2 \
         --allow-tool mcp,notify --allow-net --profile quick \
         --agent-profile code-worker --worker \
@@ -184,14 +212,14 @@ CKBREPO="$W/ckbrepo"
 mkdir -p "$CKBREPO"
 printf 'fn a_one() -> I32:\n    return 1\n' > "$CKBREPO/a.bs"
 "$BS" ask hi --model m --host 127.0.0.1 --port "$PORT" --transport http \
-     --path /v1/chat/completions --store "$W/ckbstore" --account ckb \
-     --ckb-scan "$CKBREPO" >/dev/null 2>&1
+     --path /v1/chat/completions --store "$W_PE/ckbstore" --account ckb \
+     --ckb-scan "$W_PE/ckbrepo" >/dev/null 2>&1
 [ -f "$W/ckbstore/ckb/ckb_index.json" ] \
   && say "PASS: --ckb-scan 落 ckb_index.json" || { say "FAIL: --ckb-scan 没落索引"; fail=1; }
 
 # ---- ③之七 config set temperature 真写值（曾是 hub_text_parse_int 误用，恒写 0） ----
-"$BS" config set temperature 80 --account temp --user-root "$W" >/dev/null 2>&1
-chk "config set temperature" "$("$BS" config get temperature --account temp --user-root "$W" 2>/dev/null)" "80"
+"$BS" config set temperature 80 --account temp --user-root "$W_PE" >/dev/null 2>&1
+chk "config set temperature" "$("$BS" config get temperature --account temp --user-root "$W_PE" 2>/dev/null)" "80"
 
 # ---- ④ 退出码 ----
 "$BS" nope >/dev/null 2>&1; chk "未知命令 rc" "$?" "2"

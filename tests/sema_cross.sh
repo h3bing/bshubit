@@ -6,6 +6,7 @@
 #   逐文件的判据彼此独立、输出逐字节比，**并行不改变判定**；聚合按文件序号排序，
 #   失败行顺序与串行一致。动机：默认集里它是最长的一道（§295 实测 512 秒、
 #   本机 774 份语料单线程要跑满 1470 秒天花板），慢机器上会假红。
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 
 # ★WSL→Windows 互操作三约束（2026-11-08 定，§291）：
@@ -25,10 +26,10 @@ cd "$(dirname "$0")/.." || exit 1
 #   未必跑得成，被杀那一遍留下的 `tests/.gates_tmp.*` 会被 `find . -name '*.bs'`
 #   当语料扫（实测 bshost_cross 语料里出现 `tests/.gates_tmp.JdWB46/bsema.bs`）。
 rm -rf tests/.gates_tmp.* 2>/dev/null || true
-BSEMA="$(mktemp /tmp/bsema.XXXXXX)"
+BSEMA="$(mktemp "$BSH_TEMP/bsema.XXXXXX")"
 # ★并行化：每份文件的两侧输出落到**自己的**目录，互不覆盖（此前四个共享的
 #   mktemp 文件在并行下会互相踩，读数就不可信）。文件名按 _idx 命名 ⇒ 聚合可排序。
-WORK="$(mktemp -d /tmp/bsema.work.XXXXXX)"
+WORK="$(mktemp -d "$BSH_TEMP/bsema.work.XXXXXX")"
 trap 'rm -rf "$WORK"; rm -f "$BSEMA"' EXIT
 
 if ! bin/bshost L4-domain/compiler/sema.bs -o "$BSEMA" >/dev/null 2>&1; then

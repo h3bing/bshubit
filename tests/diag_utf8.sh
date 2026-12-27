@@ -12,9 +12,10 @@
 # 会让 `bshost_cross` 红 —— 那一半由 `tests/diag_bytesync.sh` 单独把关。
 # ★静默通过保护：夹具数必须 > 0，且每份夹具必须**真的出错**（`rc != 0` 且诊断非空）；
 #   一份不再产诊断的夹具等于没有覆盖，那要报出来，不算绿（§292 同一族）。
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 R="$(pwd)"
-W=$(mktemp -d /tmp/diagutf8.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(mktemp -d "$BSH_TEMP/diagutf8.XXXXXX"); trap 'rm -rf "$W"' EXIT
 
 if [ ! -x bin/bshost ] || [ ! -x bin/bscc ]; then echo "FAIL: bin/bshost 或 bin/bscc 不存在"; exit 1; fi
 if ! command -v python3 >/dev/null 2>&1; then echo "FAIL: 需要 python3 做严格 UTF-8 解码"; exit 1; fi

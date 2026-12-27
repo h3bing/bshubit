@@ -3,7 +3,8 @@
 # 下载真实外部文档样本，生成探针清单，可选地直接跑解码。
 #
 # 用法: bash tests/tools/fetch_doc_samples.sh [--run]
-#   DOC_SAMPLES_DIR  样本落点（默认 ${TMPDIR:-/tmp}/doc_samples）
+#   样本落点：仓库内 .temp/doc_samples（config/paths.conf 驱动，见 tests/paths.sh；
+#   2026-12-27 裁定：不再支持 DOC_SAMPLES_DIR 环境覆盖）。
 #
 # 清单是 tests/tools/doc_samples.tsv（格式<TAB>URL<TAB>文件名）。
 # 网络不可达/超时的条目逐条报 MISS 并继续；已下载的文件不重复拉。
@@ -11,7 +12,9 @@
 # ================================================================
 set -u
 cd "$(dirname "$0")/../.." || exit 1
-DIR="${DOC_SAMPLES_DIR:-${TMPDIR:-/tmp}/doc_samples}"
+# 路径唯一真相：config/paths.conf（2026-12-27 裁定，见 tests/paths.sh 头部）
+source tests/paths.sh
+DIR="$BSH_TEMP/doc_samples"
 MAN="tests/tools/doc_samples.tsv"
 OUT="$DIR/probe.tsv"
 mkdir -p "$DIR"

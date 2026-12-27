@@ -10,9 +10,10 @@
 # 它不是门禁（语料随机器而变、且有已记名的拒档）：退出码 0 恒成立，
 # 读数是 ok/fail/skip 三档。真要把某个格式的边界钉死，用 tests/cases 的金标。
 # ================================================================
+source "$(dirname "$0")/../tests/paths.sh"
 set -u
 cd "$(dirname "$0")/../.." || exit 1
-MAN="${TMPDIR:-/tmp}/doc_real_files.tsv"
+MAN="$BSH_TEMP/doc_real_files.tsv"
 : > "$MAN"
 N="${DOC_PROBE_N:-3}"
 roots=("$@")

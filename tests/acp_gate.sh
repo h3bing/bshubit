@@ -7,6 +7,7 @@
 # 这里把三件 ACP 门禁串起来，给聚合器一个 `RESULT: PASS` 的出口
 # （§297：没有 RESULT 行的门等于没有门）。
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 fail=0
 say() { printf '%s\n' "$*"; }
@@ -24,7 +25,7 @@ done
 
 # ---- 交付件 `bsagent --acp` 真说 ACP 线格式 ----
 # 只验 CONNECT/DISCONNECT（不需要 LLM）：ACK 里必须带 acp-1 与 session_id。
-cat > /tmp/bs_acp_e2e.py <<'PY'
+cat > "$BSH_TEMP/bs_acp_e2e.py" <<'PY'
 import json, subprocess, sys, tempfile
 root = sys.argv[1]
 d = tempfile.mkdtemp(prefix="bs_acp_e2e_")
@@ -52,7 +53,7 @@ except Exception:
     p.kill()
 sys.exit(0 if ok else 1)
 PY
-if python3 /tmp/bs_acp_e2e.py "$(pwd)" >/dev/null 2>&1; then
+if python3 "$BSH_TEMP/bs_acp_e2e.py" "$(pwd)" >/dev/null 2>&1; then
   say "PASS: bsagent --acp 真说 ACP（CONNECT→ACK / DISCONNECT→bye）"
 else
   say "FAIL: bsagent --acp 的 CONNECT/DISCONNECT 没按 ACP 线格式回"

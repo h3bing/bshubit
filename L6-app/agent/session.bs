@@ -221,6 +221,21 @@ fn sess_ws(s: Ptr) -> Ptr:
     let v: Session = *(s as *Session)
     return v.ws
 
+# 重设会话工作区（深拷贝进 Tier-2）；ws 为空则清空。供宿主挂回旧会话时绑定/恢复 ws。
+fn session_set_ws(s: Ptr, ws: Ptr) -> I32:
+    when session_is_session(s) == 0:
+        return SESS_ERR_ARG
+    let nw: Ptr = 0 as Ptr
+    when ws != 0 as Ptr && hub_strlen(ws) > 0:
+        nw = tool_heap_dup_text(ws)
+        when nw == 0 as Ptr:
+            return TOOL_ERR_ROW
+    let v: Session = *(s as *Session)
+    tool_heap_free(v.ws)
+    v.ws = nw
+    *(s as *Session) = v
+    return 0
+
 # 记一次轮次：turn_seq 与 token 账只在这里加，别处改就是两处真相
 fn session_note_turn(s: Ptr, tokens: I32) -> I32:
     when session_is_session(s) == 0:
@@ -339,20 +354,25 @@ fn sess_save(s: Ptr, store: Ptr, force: U8) -> I32:
         return TOOL_ERR_ROW
     let pr: I32 = sess_path(path, store, v.account, v.id)
     when pr != 0:
+        ptr_free(path)
         return pr
     let disk_rows: I32 = sess_file_rows(path)
     let g: I32 = sess_guard_ok(disk_rows, session_count(s), v.trimmed, force)
     when g != 0:
+        ptr_free(path)
         return g
     sess_mkpath(path)
     let a: Ptr = ir_arena_create(64)
     when a == 0:
+        ptr_free(path)
         return TOOL_ERR_ROW
     let root: U64 = ir_map(a)
     ir_set_root(a, root)
     ir_append_child(a, root, ir_pair(a, "version" as Ptr, ir_int(a, SESS_FILE_VERSION as I64)))
     ir_append_child(a, root, ir_pair(a, "id" as Ptr, ir_text(a, sess_or_empty(v.id))))
     ir_append_child(a, root, ir_pair(a, "account" as Ptr, ir_text(a, sess_or_empty(v.account))))
+    # ws 为可选字段：旧档没有它读回空；新档写入后重开会话不丢项目工作区
+    ir_append_child(a, root, ir_pair(a, "ws" as Ptr, ir_text(a, sess_or_empty(v.ws))))
     ir_append_child(a, root, ir_pair(a, "turn" as Ptr, ir_int(a, v.turn_seq as I64)))
     ir_append_child(a, root, ir_pair(a, "created" as Ptr, ir_int(a, v.created_ms)))
     ir_append_child(a, root, ir_pair(a, "last" as Ptr, ir_int(a, v.last_ms)))
@@ -368,6 +388,7 @@ fn sess_save(s: Ptr, store: Ptr, force: U8) -> I32:
         cur = (*(cur as *MsgRecord)).next
     let m: Ptr = ir_model_create(a)
     when m == 0:
+        ptr_free(path)
         return TOOL_ERR_ROW
     let sl: HubSlice = json_encode(m)
     let n: I32 = slice_len(sl)
@@ -376,16 +397,29 @@ fn sess_save(s: Ptr, store: Ptr, force: U8) -> I32:
         slice_free(sl)
         ir_model_free(m)
         ptr_free(m)
+        ptr_free(path)
         return TOOL_ERR_ROW
     when n > 0:
         ptr_memcpy(out, sl.data, n as U64)
-    let ok: Bool = hub_writefile(hub_from_cstr(path), hub_from_cstr(out))
+    # 原子落盘：先写同目录 <path>.tmp.<pid>，再 rename 覆盖目标。直接写目标时进程
+    # 中途崩溃会留下半截 JSON（既读不回，又触发退化保护绕过）。hub_rename 在 Windows
+    # 走 MoveFileExW(REPLACE_EXISTING)，POSIX 走 rename，均为覆盖语义。
+    let tmp: Ptr = hub_format("%s.tmp.%d" as Ptr, path, hub_getpid()) as Ptr
+    let ok: Bool = hub_writefile(hub_from_cstr(tmp), hub_from_cstr(out))
     slice_free(sl)
     ir_model_free(m)
     ptr_free(m)
     tool_heap_free(out)
+    let rc: I32 = 0
     when ok == false:
-        return TOOL_ERR_CALL
+        rc = TOOL_ERR_CALL
+    else:
+        when hub_rename(tmp, path) != 0:
+            hub_unlink(hub_from_cstr(tmp))
+            rc = TOOL_ERR_CALL
+    ptr_free(path)
+    when rc != 0:
+        return rc
     let v2: Session = *(s as *Session)
     v2.dirty = 0 as U8
     v2.trimmed = 0 as U8
@@ -439,28 +473,34 @@ fn sess_load(store: Ptr, account: Ptr, id: Ptr) -> Ptr:
     when path == 0:
         return 0 as Ptr
     when sess_path(path, store, account, id) != 0:
+        ptr_free(path)
         return 0 as Ptr
     let body: string = hub_readfile(hub_from_cstr(path))
     when body == null:
+        ptr_free(path)
         return 0 as Ptr
     let m: Ptr = json_decode(body, hub_strlen(body as Ptr))
     when m == 0:
+        ptr_free(path)
         return 0 as Ptr
     let a: Ptr = ir_model_arena(m)
     let root: U64 = ir_model_root(m)
     when sess_int_of(a, root, "version" as Ptr, -1 as I64) as U32 != SESS_FILE_VERSION:
         ir_model_free(m)
         ptr_free(m)
+        ptr_free(path)
         return 0 as Ptr
     let rows: U64 = ir_map_find(a, root, "rows" as Ptr)
     when rows == 0 || ir_kind(a, rows) != IR_KIND_SEQ:
         ir_model_free(m)
         ptr_free(m)
+        ptr_free(path)
         return 0 as Ptr
     let s: Ptr = session_new(account, id, 0 as Ptr)
     when s == 0:
         ir_model_free(m)
         ptr_free(m)
+        ptr_free(path)
         return 0 as Ptr
     let lg: Ptr = (*(s as *Session)).log
     let cnt: I32 = ir_child_count(a, rows) as I32
@@ -500,9 +540,16 @@ fn sess_load(store: Ptr, account: Ptr, id: Ptr) -> Ptr:
     v.state = st as U8
     v.dirty = 0 as U8
     v.trimmed = 0 as U8
+    let sws: Ptr = sess_text_of(a, root, "ws" as Ptr)
+    when sws != 0 as Ptr:
+        when hub_strlen(sws) > 0:
+            tool_heap_free(v.ws)
+            v.ws = tool_heap_dup_text(sws)
+        tool_heap_free(sws)
     *(s as *Session) = v
     ir_model_free(m)
     ptr_free(m)
+    ptr_free(path)
     return s
 
 # ----------------------------------------------------------------
@@ -786,14 +833,31 @@ fn sess_file_exists(store: Ptr, account: Ptr, id: Ptr) -> I32:
     when path == 0:
         return 0
     when sess_path(path, store, account, id) != 0:
+        ptr_free(path)
         return 0
-    let body: string = hub_readfile(hub_from_cstr(path))
-    when body == null:
+    let ex: Bool = hub_file_exists(hub_from_cstr(path))
+    ptr_free(path)
+    when ex == false:
         return 0
     return 1
 
-# 不回一条新建的空会话。调用方要的就是「盘上有没有、读回几条」这一判，
-# 而顺手新建还把 ws_root 丢了（session_new 的第三参给的是 0），工作区就空了。
+# 把打不开的坏会话档改名为 <id>.json.corrupt.<pid> 留证，返回 0 表示已移走。
+# 由 m_session_new 在「文件存在但 session_open 回 0」时调用，杜绝新空档直接盖掉坏档。
+fn sess_quarantine_bad(store: Ptr, account: Ptr, id: Ptr) -> I32:
+    let path: Ptr = ptr_calloc(1, SESS_PATH_MAX as U64)
+    when path == 0:
+        return SESS_ERR_ARG
+    when sess_path(path, store, account, id) != 0:
+        ptr_free(path)
+        return SESS_ERR_ARG
+    let dst: Ptr = hub_format("%s.corrupt.%d" as Ptr, path, hub_getpid()) as Ptr
+    let rc: I32 = hub_rename(path, dst)
+    ptr_free(path)
+    when rc != 0:
+        return TOOL_ERR_CALL
+    return 0
+
+# 只打开盘上已存在且能解析的会话；不存在或坏档回 0（新建与否由调用方裁决）。
 fn session_open(store: Ptr, account: Ptr, id: Ptr) -> Ptr:
     when sess_file_exists(store, account, id) == 0:
         return 0 as Ptr

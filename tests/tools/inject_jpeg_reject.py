@@ -78,6 +78,25 @@ mk == J_SOF6 || mk == J_SOF7: rc = -1` 那一段 —— 删掉之后那个标记
 @related: tests/cases/jpeg_reject.bs, tests/tools/jpeg_rej_markers.py,
           L4-domain/codec/image/jpeg.bs
 """
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import os
 import subprocess
 import sys
@@ -249,7 +268,7 @@ fn main() -> I32:
 
 def run_scratch(fname):
     """在当前（已打补丁的）jpeg.bs 上喂一张流；返回 (rc, 输出)。"""
-    p = os.path.join('/tmp', 'rj_attr_%s.bs' % stem_of(fname))
+    p = str(_TEMP / 'rj_attr_%s.bs' % stem_of(fname))
     # §421：写盘必须 newline=''（Windows 文本模式否则会把 \n 翻成 \r\n）
     open(p, 'w', encoding='utf-8', newline='').write(
         SCRATCH_TMPL.replace('@PATH@', os.path.join(D, fname)))

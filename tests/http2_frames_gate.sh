@@ -4,10 +4,11 @@
 # 红格均红。§327：GOAWAY Last-Stream-ID 从载荷读（此前读帧头流号=语义错位）、
 # PRIORITY 帧忽略（RFC 9113 弃用优先级）、CONTINUATION 换流号 -2、
 # 声明长度越实拒 —— 各格均有反向注入（tests/tools/inject_http2.py 3/3 承重）。
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.."
 EXPECT=tests/expected/http2_frames.out
-TMP=$(mktemp /tmp/http2f_gate.XXXXXX)
+TMP=$(mktemp "$BSH_TEMP/http2f_gate.XXXXXX")
 trap 'rm -f "$TMP"' EXIT
 
 timeout 60 bin/bshost tests/cases/http2_frames.bs --run --quiet > "$TMP" 2>&1

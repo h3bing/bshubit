@@ -32,6 +32,8 @@
 #        「这道案红了吗」的读数被邻居污染（PASS=2 而不是 1）。
 #        不带 `=` 的历史用法一字未改。
 set -u
+# 路径唯一真相：config/paths.conf（2026-12-27 裁定，见 tests/paths.sh 头部）
+source "$(dirname "$0")/paths.sh"
 BSCC=${BSCC:-bin/bshost}   # 主力编译器 bshost；BSCC=bin/bscc 可切回 C 引导器做差分
 # 单案超时。
 #
@@ -76,7 +78,7 @@ CASE_TIMEOUT=${CASE_TIMEOUT:-400}
 PLATFORM=$(timeout 120 "$BSCC" tests/data/platform_probe.bs --run --quiet 2>/dev/null)
 [ "$PLATFORM" != "windows" ] && PLATFORM="unix"
 # 单案输出的临时文件（§161 的替代物，见下面 actual= 那段）
-RUN_TMP=$(mktemp "${TMPDIR:-/tmp}/bsrun_out.XXXXXX") || exit 1
+RUN_TMP=$(mktemp "$BSH_TEMP/bsrun_out.XXXXXX") || exit 1
 trap 'rm -f "$RUN_TMP"; exit 130' INT TERM
 trap 'rm -f "$RUN_TMP"' EXIT
 cd "$(dirname "$0")/.." || exit 1
@@ -92,12 +94,20 @@ cd "$(dirname "$0")/.." || exit 1
 # 实测：漏这一行时全量回归一次 **10 条假红**（forwhile_nocrash / proc_capture /
 # agent_* 的 `compiles=0` / doc_full_flow 与 ml_dense_sparse 的 exit 139 全是它），
 # 同一份代码补上后 SCOPE=313 PASS=265 FAIL=0。
-# ★写在这里，不在每个启动脚本各写一遍（§62「一条规则不许写三处」）；
-# ★只在**未设置**或指向 `/tmp` 时兜底 —— 显式设了别的目录（Windows 原生 / CI）不受影响。
-if [ -z "${TEMP:-}" ] || [ "${TEMP#/tmp}" != "$TEMP" ] || [ "${TEMP#/private/tmp}" != "$TEMP" ]; then
-  mkdir -p "$PWD/.temp"
-  export TEMP="$PWD/.temp" TMP="$PWD/.temp"
-fi
+# ★为什么 export 本身**不能删**（2026-12-27 裁定，§410 的补充）：
+# 原生 PE 子进程（bscc/bshost/MinGW gcc）在 Windows 上只能经环境变量拿临时目录
+#（GetTempPath 只读 TEMP/TMP/TMPDIR），而 bscc_runtime.h 又把 BS 程序的 `/tmp/...`
+# 写映射成 `%TEMP%\...`（§410）；本地安全策略只放行工作区写（§405）。
+# ⇒ export 必须留着，但**值**一律来自 config/paths.conf（tests/paths.sh 的
+# BSH_TEMP / BSH_TEMP_WIN），不再各入口自己 pwd 拼目录、不再看环境原值。
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    export TEMP="$BSH_TEMP_WIN" TMP="$BSH_TEMP_WIN" TMPDIR="$BSH_TEMP_WIN"
+    ;;
+  *)
+    export TEMP="$BSH_TEMP" TMP="$BSH_TEMP" TMPDIR="$BSH_TEMP"
+    ;;
+esac
 PASS=0; FAIL=0; FAILED=(); SKIPPED=(); SCOPE=0
 filter="${1:-}"
 exact=""

@@ -19,7 +19,7 @@
 #   bshost_fixed_point.sh   自举定点：产物 C ≡ bscc 产物 C、重建件冒烟 〔上限 210 秒〕
 #   lexer_cross.sh          词法交叉：BS 与 bscc 两侧 token 流逐字节相同 〔上限 60 秒〕
 #   parser_cross.sh         语法交叉：IR 序列化确定性 〔上限 60 秒〕
-#   diff_fuzz.sh            差分随机测试（2026-12-21 加，计划 VER-02）：固定种子生成合法 BS 子集程序，bscc / bshost 两侧比编译 rc、运行 stdout 与 rc，再比 bshost 的 JIT 与原生两条执行路径；开跑前先做灵敏度自检（一对必然不同的程序必须被抓到，否则本门自己判红） 〔上限 60 秒〕
+#   diff_fuzz.sh            差分随机测试（2026-12-21 加，计划 VER-02）：固定种子生成合法 BS 子集程序，bscc / bshost 两侧比编译 rc、运行 stdout 与 rc，再比 bshost 的 JIT 与原生两条执行路径；开跑前先做灵敏度自检（一对必然不同的程序必须被抓到，否则本门自己判红） 〔上限 180 秒〕
 #   gguf_fuzz.sh            GGUF 变异模糊（2026-12-21 加）：合法 GGUF 随机破坏（截断/翻字节/超大计数/清零/全 0xFF）后逐个打开，接受或拒绝都行但**绝不崩**；含灵敏度自检（原样必须接受、坏 magic 必须拒） 〔上限 120 秒〕
 #   normalize_selftest.sh   规范化器自检（2026-12-21 加）：编译前规范化会改模型输出，改错一次就可能把对的改坏；自检案的期望值是手写的 〔上限 60 秒〕
 #   sema_cross.sh           语义交叉：诊断文本差分 〔上限 5400 秒〕
@@ -148,31 +148,27 @@ if [ -f tests/lib/cross_timeouts.sh ]; then
   . tests/lib/cross_timeouts.sh
 fi
 
-# ---- 本机环境垫片（.gitignore，见 .gitignore:105）--------------------------
-# `.shim/mktemp` 把脚本里写死的 `/tmp/` 模板重写到仓库 `.temp/`。为什么必须
-# **在聚合器里**前置：本机安全策略只放行工作区写 —— 原生 Windows 程序
-# （`bscc` / `bshost` / mingw gcc）写 `C:\Users\...\Temp` 实测 `fopen:
-# Permission denied`，而 bash / cmd / powershell 能写 ⇒ 只有「把输出交给 PE
-# 进程」的门禁才栽（`bor_gate` 的 7 件全 fail 就是这么来的，上一轮 22:53 同红，
-# bug.md §405）。★此前这道垫片**只在本机手工导出 PATH 时才生效**，聚合器
-# 自己不设 ⇒ 以「恒红」的形态长期存在（§291 那一族）。
-# ★CI 上没有 `.shim/` ⇒ 条件化：缺席就什么都不做，不静默假装有。
-if [ -x "$PWD/.shim/mktemp" ]; then
-  PATH="$PWD/.shim:$PATH"
-  export PATH
-fi
-# ★2026-11-23（bug.md §410）：垫片只管**命令行**的 mktemp，管不到**运行时** ——
-# `bscc_w_path`（`bootcompiler/bscc_runtime.h`）把 BS 程序里的 `/tmp/...` 映射成
-# `%TEMP%\...`，而本机只放行工作区写。于是 `mktemp` 垫片修好了、门照样红：
-# 全量回归实测一次 10 条假红（forwhile_nocrash / proc_capture / agent_* 的
-# `compiles=0` / doc_full_flow 与 ml_dense_sparse 的 exit 139 全是它）。
-# ★与 `tests/run.sh` 同一条规则、同一种兜底口径（§62「一条规则不许写三处」——
-# 两处都是「入口各兜一次底」，不是把同一条规则抄两遍：它们兜的是不同的入口）。
-# ★只在**未设置**或指向 `/tmp` 时兜底；CI / Windows 原生设了别的目录不受影响。
-if [ -z "${TEMP:-}" ] || [ "${TEMP#/tmp}" != "$TEMP" ] || [ "${TEMP#/private/tmp}" != "$TEMP" ]; then
-  mkdir -p "$PWD/.temp"
-  export TEMP="$PWD/.temp" TMP="$PWD/.temp"
-fi
+# 路径唯一真相：config/paths.conf（2026-12-27 裁定，见 tests/paths.sh 头部）
+source "$(dirname "$0")/paths.sh"
+
+# ★2026-11-23（bug.md §410）：`bscc_w_path`（`bootcompiler/bscc_runtime.h`）把 BS
+# 程序里的 `/tmp/...` 映射成 `%TEMP%\...`，而本机只放行工作区写（§405）。
+# ★2026-12-27 裁定：旧 `.shim/mktemp` PATH 垫片**已删** —— 它只拦命令行 mktemp，
+#   且把「/tmp 重写」这件事藏进 PATH，属于环境垫片，违反路径唯一真相裁定；
+#   各脚本的 /tmp 已直接改为 `$BSH_TEMP`（config/paths.conf 驱动）。
+# ★为什么 export 本身**不能删**（同日裁定，§410 的补充）：
+# 原生 PE 子进程（bscc/bshost/MinGW gcc）在 Windows 上只能经环境变量拿临时目录
+#（GetTempPath 只读 TEMP/TMP/TMPDIR），且 `mktemp -d` 只认 TMPDIR。
+# ⇒ export 必须留着，但**值**一律来自 config/paths.conf（tests/paths.sh 的
+# BSH_TEMP / BSH_TEMP_WIN），不再各入口自己 pwd 拼目录、不再看环境原值。
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    export TEMP="$BSH_TEMP_WIN" TMP="$BSH_TEMP_WIN" TMPDIR="$BSH_TEMP_WIN"
+    ;;
+  *)
+    export TEMP="$BSH_TEMP" TMP="$BSH_TEMP" TMPDIR="$BSH_TEMP"
+    ;;
+esac
 
 # ★纳秒读数。优先用 bash 内建 `$EPOCHREALTIME`（形如 秒.微秒，**展开即得、零 fork**）；
 #   补成纳秒靠的是「微秒后面补三个 0」，★不是浮点 —— 浮点会在 1.79e18 这个量级丢精度。
@@ -284,7 +280,12 @@ GATES=(
   "bshost_fixed_point.sh:自举定点:210"
   "lexer_cross.sh:词法交叉:60"
   "parser_cross.sh:语法交叉:60"
-  "diff_fuzz.sh:差分随机测试:60"
+  # 60 → 180（2026-12-27）：60 秒是按旧 bin/bscc（词素指针化前、大文件内存尖峰版）
+  # 定的。实测该旧二进制单跑 68.266s 撞 60 秒上限被杀（rc=124），但那是外部超时杀，
+  # 不是实现红；bin/bscc 修复（词素空串 + 内存回落）后，两个独立计时样本
+  # 55.427s / 53.688s（极差 3.2%，稳定档），按 §302 口径 3 × 55.427 ≈ 166.3，
+  # 取整 180。60 秒的上限会被 55 秒级真实耗时贴着跑，噪声一冲就误杀。
+  "diff_fuzz.sh:差分随机测试:180"
   "gguf_fuzz.sh:GGUF 变异模糊:120"
   "normalize_selftest.sh:规范化器自检:60"
   # 3000 → 5400（2026-12-25）：语料从 774 份涨到 1200 份（+55%），而 3000 秒的上限是

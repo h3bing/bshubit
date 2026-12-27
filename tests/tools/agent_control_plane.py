@@ -48,6 +48,7 @@ class Handler(BaseHTTPRequestHandler):
     calls = 0
     first = None
     bodies = []
+    webhooks = []
 
     def log_message(self, *args):
         pass
@@ -55,6 +56,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(n)
+        # notify 等工具的 webhook 回调与本 LLM 端点分开计数，避免干扰剧本步数
+        if self.path != "/v1/chat/completions":
+            Handler.webhooks.append((self.path, raw.decode("utf-8", "replace")))
+            payload = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         try:
             Handler.bodies.append(json.loads(raw.decode("utf-8", "replace")))
         except Exception:
@@ -83,10 +95,15 @@ def send(proc, obj):
 
 
 def read_line(proc, timeout=20.0):
+    # 真超时：后台线程读阻塞管道，主线程按秒数从队列取，绝不卡在裸 readline() 上。
+    q = getattr(proc, "_bs_q", None)
     end = time.time() + timeout
     while time.time() < end:
-        line = proc.stdout.readline()
-        if not line:
+        try:
+            line = q.get(timeout=max(0.05, end - time.time())) if q is not None else None
+        except Exception:
+            return None
+        if line is None:
             return None
         line = line.strip()
         if not line:
@@ -99,6 +116,14 @@ def read_line(proc, timeout=20.0):
 
 
 def read_until(proc, want_id, timeout=20.0):
+    # 缓存非目标 RPC 响应（如权限回执与 prompt 响应乱序到达），避免读掉后永久等不到。
+    stash = getattr(proc, "_bs_stash", None)
+    if stash is None:
+        stash = []
+        proc._bs_stash = stash
+    for i, it in enumerate(stash):
+        if it.get("id") == want_id:
+            return stash.pop(i)
     end = time.time() + timeout
     while time.time() < end:
         obj = read_line(proc, timeout=max(0.1, end - time.time()))
@@ -106,6 +131,8 @@ def read_until(proc, want_id, timeout=20.0):
             return None
         if obj.get("id") == want_id:
             return obj
+        if obj.get("id") is not None and obj.get("method") is None:
+            stash.append(obj)
     return None
 
 
@@ -120,7 +147,7 @@ def read_permission(proc, timeout=20.0):
     return None
 
 
-def start_agent(port, w, tag):
+def start_agent(port, w, tag, extra=None):
     store = os.path.join(w, "store-" + tag)
     ws = os.path.join(w, "ws-" + tag)
     os.makedirs(store, exist_ok=True)
@@ -137,8 +164,26 @@ def start_agent(port, w, tag):
         "--port", str(port),
         "--path", "/v1/chat/completions",
     ]
-    return subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    if extra:
+        cmd.extend(extra)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, bufsize=1)
+    import queue
+    q = queue.Queue()
+    proc._bs_q = q
+
+    def _pump():
+        for ln in proc.stdout:
+            q.put(ln)
+        q.put(None)
+
+    def _err_drain():
+        for _ in proc.stderr:
+            pass
+
+    threading.Thread(target=_pump, daemon=True).start()
+    threading.Thread(target=_err_drain, daemon=True).start()
+    return proc
 
 
 def setup_session(proc, sid):
@@ -155,17 +200,21 @@ def stop_agent(proc):
         proc.terminate()
         proc.wait(timeout=3)
     except Exception:
-        proc.kill()
-    try:
-        proc.stderr.read()
-    except Exception:
-        pass
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except Exception:
+            pass
 
 
 def run_cancel(agent, port, w):
     Handler.calls = 0
-    Handler.first = tool_call("bash", "{\"command\":\"sleep 3\"}")
-    proc = start_agent(port, w, "cancel")
+    # Windows 的 tool_bash 走 cmd.exe /c .bat，没有 POSIX sleep；用 ping 造 3 秒延迟。
+    slow_cmd = "ping -n 4 127.0.0.1 >nul" if os.name == "nt" else "sleep 3"
+    Handler.first = tool_call("bash", json.dumps({"command": slow_cmd}))
+    # bash 默认已收紧为 APPROVE_ALWAYS：本场景测取消链路本身，显式放行 bash；
+    # 默认审批拦截由 run_bash_guard 单独断言。
+    proc = start_agent(port, w, "cancel", ["--allow-tool", "bash"])
     try:
         if not setup_session(proc, "s1"):
             return "cancel: initialize/session/new 失败"
@@ -238,6 +287,95 @@ def run_approval(agent, port, w):
         stop_agent(proc)
 
 
+def run_bash_guard(agent, port, w):
+    # bash 默认 APPROVE_ALWAYS：不开 --allow-tool bash 时必须发审批帧，deny 后不落文件。
+    Handler.calls = 0
+    Handler.bodies = []
+    marker = os.path.join(w, "ws-bashguard", "guard_marker.txt")
+    Handler.first = tool_call("bash", json.dumps({"command": "echo owned > guard_marker.txt"}))
+    proc = start_agent(port, w, "bashguard")
+    try:
+        if not setup_session(proc, "sg"):
+            return "bashguard: initialize/session/new 失败"
+        send(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                    "params": {"id": "sg", "text": "write marker", "goal": "read"}})
+        perm = read_permission(proc, timeout=15.0)
+        asked = perm is not None
+        pre_exists = os.path.exists(marker)
+        print("bashguard.asked=%s pre_exists=%s" % (asked, pre_exists))
+        if not asked:
+            return "bashguard: 默认 bash 未发审批帧（疑似静默执行）"
+        if pre_exists:
+            return "bashguard: 审批答复前 marker 已存在"
+        req = perm.get("id")
+        send(proc, {"jsonrpc": "2.0", "id": 100, "method": "session/permission",
+                    "params": {"request": req, "decision": "deny"}})
+        pr = read_until(proc, 100, timeout=10.0)
+        if pr is None or (pr.get("result") or {}).get("allow") is not False:
+            return "bashguard: deny 回执异常 raw=%s" % json.dumps(pr, ensure_ascii=False)
+        r = read_until(proc, 3, timeout=20.0)
+        blocked = (not os.path.exists(marker))
+        print("bashguard.blocked=%s prompt_done=%s" % (blocked, r is not None))
+        if r is None or not blocked:
+            return "bashguard: deny 后未收口或文件被写出 raw=%s" % json.dumps(r, ensure_ascii=False)
+        fed_back = any("未获授权" in json.dumps(b, ensure_ascii=False) for b in Handler.bodies[1:])
+        print("bashguard.feedback=%s" % fed_back)
+        if not fed_back:
+            return "bashguard: 第二轮 LLM 请求未见拒绝原因"
+        return None
+    finally:
+        stop_agent(proc)
+
+
+def run_allow_net(agent, port, w):
+    # --allow-net 只放行 RISK_NETWORK：mcp（RISK_EXEC）仍须审批，notify（RISK_NETWORK）免审直达。
+    Handler.webhooks = []
+    Handler.calls = 0
+    Handler.bodies = []
+    Handler.first = tool_call("mcp", "{\"action\":\"list\"}")
+    proc = start_agent(port, w, "allow-net", ["--allow-net"])
+    try:
+        if not setup_session(proc, "sa"):
+            return "allow_net: initialize/session/new 失败"
+        send(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                    "params": {"id": "sa", "text": "mcp list", "goal": "read"}})
+        perm = read_permission(proc, timeout=15.0)
+        print("allow_net.mcp_asks=%s" % (perm is not None))
+        if perm is None:
+            return "allow_net: mcp 被 --allow-net 静默放行了"
+        send(proc, {"jsonrpc": "2.0", "id": 101, "method": "session/permission",
+                    "params": {"request": perm.get("id"), "decision": "deny"}})
+        pr = read_until(proc, 101, timeout=10.0)
+        r3 = read_until(proc, 3, timeout=15.0)
+        if pr is None or r3 is None:
+            return "allow_net: mcp deny 后流程未收口"
+        # 同一 --allow-net 下 bash（RISK_EXEC）也必须仍弹审批、deny 后不执行；
+        # allow-net 放行 RISK_NETWORK 的正例由纯离线哑工具 guard_exec_policy 用例覆盖。
+        Handler.calls = 0
+        Handler.bodies = []
+        marker = os.path.join(w, "ws-allow-net", "allow_net_marker.txt")
+        Handler.first = tool_call("bash", json.dumps({"command": "echo x > allow_net_marker.txt"}))
+        send(proc, {"jsonrpc": "2.0", "id": 5, "method": "session/new", "params": {"id": "sa2"}})
+        if read_until(proc, 5, timeout=10.0) is None:
+            return "allow_net: 第二个 session/new 无响应"
+        send(proc, {"jsonrpc": "2.0", "id": 4, "method": "session/prompt",
+                    "params": {"id": "sa2", "text": "write marker", "goal": "read"}})
+        perm2 = read_permission(proc, timeout=15.0)
+        if perm2 is None:
+            return "allow_net: bash 被 --allow-net 静默放行了"
+        send(proc, {"jsonrpc": "2.0", "id": 102, "method": "session/permission",
+                    "params": {"request": perm2.get("id"), "decision": "deny"}})
+        pr2 = read_until(proc, 102, timeout=10.0)
+        r4 = read_until(proc, 4, timeout=20.0)
+        ok_b = (pr2 is not None and r4 is not None and not os.path.exists(marker))
+        print("allow_net.bash_asks=True bash_blocked=%s" % ok_b)
+        if not ok_b:
+            return "allow_net: bash deny 后流程异常 marker_exists=%s" % os.path.exists(marker)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -256,6 +394,14 @@ def main():
         e2 = run_approval(agent, port, w)
         if e2:
             print("FAIL: " + e2)
+            return 1
+        e3 = run_bash_guard(agent, port, w)
+        if e3:
+            print("FAIL: " + e3)
+            return 1
+        e4 = run_allow_net(agent, port, w)
+        if e4:
+            print("FAIL: " + e4)
             return 1
         print("RESULT: PASS")
         return 0

@@ -186,9 +186,9 @@ const PROC_ERR_EXEC  = -4   # system 调用自身失败
 fn proc_capture(cmd: Ptr, timeout_ms: I32, memlimit_kb: I32, out: Ptr) -> I32:
     when cmd == 0 || out == 0:
         return PROC_ERR_ARG
-    # Windows 分支：cmd.exe 无 ulimit/timeout/head/mv，走简化捕获
+    # Windows 分支：cmd.exe 无 ulimit/head，走 Job Object 限时 + 内存上限捕获
     when proc_is_windows():
-        return proc_capture_win(cmd, timeout_ms, out)
+        return proc_capture_win(cmd, timeout_ms, memlimit_kb, out)
     let script: string = hub_format("/tmp/bshcap_%d_%d.sh" as Ptr, hub_getpid(), hub_rand())
     let captured: string = hub_format("/tmp/bshcap_%d_%d.out" as Ptr, hub_getpid(), hub_rand())
     let trimmed: string = hub_format("%s.t" as Ptr, captured)
@@ -258,10 +258,10 @@ fn proc_capture(cmd: Ptr, timeout_ms: I32, memlimit_kb: I32, out: Ptr) -> I32:
     *(out as *Ptr) = hub_heap_dup(body)
     return proc_capture_exit(raw)
 
-# Windows 版捕获：用 _popen 直接捕获 stdout，命令内加 2>&1 合并 stderr
-# - 脚本写 .bat，由 _popen → cmd.exe /c 执行
-# - 限时/内存限额在 Windows 下无等价机制，忽略
-fn proc_capture_win(cmd: Ptr, timeout_ms: I32, out: Ptr) -> I32:
+# Windows 版捕获：.bat 由 cmd.exe /c 执行，hub_run_wait_to 用继承句柄接 stdout+stderr
+# - 限时：Job Object 超时 TerminateJobObject 杀整棵进程树（不再遗留孙进程）回 124
+# - memlimit_kb：Job Object 的 JOB_MEMORY 上限在 Windows 落地（<=0 表示不限）
+fn proc_capture_win(cmd: Ptr, timeout_ms: I32, memlimit_kb: I32, out: Ptr) -> I32:
     let tmp: Ptr = proc_tmpdir()
     let pid: I32 = hub_getpid()
     let rnd: I32 = hub_rand()
@@ -276,7 +276,7 @@ fn proc_capture_win(cmd: Ptr, timeout_ms: I32, out: Ptr) -> I32:
     when hub_writefile(script, hub_from_cstr(prefixed)) == false:
         return PROC_ERR_WRITE
     let popen_cmd: string = hub_format("cmd /c \"%s\"" as Ptr, script)
-    let rc: I32 = hub_run_wait_to(popen_cmd as Ptr, timeout_ms, cap)
+    let rc: I32 = hub_run_wait_to(popen_cmd as Ptr, timeout_ms, cap, memlimit_kb)
     hub_unlink(script)
     when rc < 0:
         hub_unlink(cap)
@@ -385,6 +385,38 @@ fn subproc_spawn(exe: Ptr, argv: Ptr) -> Ptr:
 fn subproc_spawn_log(exe: Ptr, argv: Ptr, err_path: Ptr) -> Ptr:
     when exe == 0 || argv == 0:
         return 0 as Ptr
+    # Windows 没有 fork/dup2/execvp（hub_fork 恒 -1），但 hub_spawn_io_err 已用
+    # CreateProcessA + 两条匿名管道落地了同一份子进程契约（stdin/stdout 管道、
+    # 可选 stderr 文件、pid 可 kill/waitpid）。此前 subproc_spawn 在 Windows 上
+    # 恒回 0，导致 MCP 服务器、异步 task 子代理、bs CLI 起 bsagent 全不可用。
+    when proc_is_windows():
+        let fds: Ptr = ptr_calloc(2, 4 as U64)
+        when fds == 0 as Ptr:
+            return 0 as Ptr
+        let pid: I32 = hub_spawn_io_err(exe, argv, fds, err_path)
+        when pid <= 0:
+            ptr_free(fds)
+            return 0 as Ptr
+        let fd_in_w: I32 = *(fds as *I32)
+        let fd_out_r: I32 = *(ptr_add(fds, 4) as *I32)
+        ptr_free(fds)
+        let f: Ptr = hub_fdopen(fd_in_w, "w" as Ptr)
+        let v: HubSubproc
+        v.pid = pid
+        v.in_f = f
+        v.out_fd = fd_out_r
+        v.err = 0 as U8
+        when f == 0 as Ptr:
+            v.err = 1 as U8
+        let p: Ptr = ptr_calloc(1, HUB_SUBPROC_SIZE as U64)
+        when p == 0 as Ptr:
+            hub_kill(pid, 9)
+            hub_close_fd(fd_out_r)
+            when f != 0 as Ptr:
+                hub_fclose(f)
+            return 0 as Ptr
+        *(p as *HubSubproc) = v
+        return p
     let p: Ptr = ptr_calloc(1, HUB_SUBPROC_SIZE as U64)
     when p == 0:
         return 0 as Ptr
@@ -471,7 +503,11 @@ fn subproc_kill(p: Ptr) -> I32:
     let v: HubSubproc = *(p as *HubSubproc)
     when v.pid <= 0:
         return -1
-    return hub_kill(0 - v.pid, 9)
+    # POSIX 杀的是 setsid 出去的整个负进程组；Windows 的 hub_kill 按正 pid 查句柄。
+    let kpid: I32 = v.pid
+    when proc_is_windows() == false:
+        kpid = 0 - v.pid
+    return hub_kill(kpid, 9)
 
 # 关 stdin、关读端、回收子进程（等它退出）。返回 waitpid 的读数。
 fn subproc_close(p: Ptr) -> I32:
@@ -497,7 +533,10 @@ fn subproc_close(p: Ptr) -> I32:
         when rc != 0:
             break
         when tries >= 100:
-            hub_kill(0 - v.pid, 9)
+            let kpid: I32 = v.pid
+            when proc_is_windows() == false:
+                kpid = 0 - v.pid
+            hub_kill(kpid, 9)
             rc = hub_waitpid(v.pid, st, 0)
             break
         hub_sleep_ms(20 as U32)

@@ -1,9 +1,10 @@
 #!/bin/bash
 # 语法交叉验证门禁: bscc --emit-ast (C 递归下降语法器) vs L4-domain/compiler/parser.bs
 # 两侧对同一文件逐字节比对 AST 导出树, 并核对退出码 (树在有错误时仍须一致打印)
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 
-BSPARSE="$(mktemp /tmp/bsparse.XXXXXX)"
+BSPARSE="$(mktemp "$BSH_TEMP/bsparse.XXXXXX")"
 # ★残壳清单要列**全**（2026-11-22）：下面每轮写出去的是 `$BSPARSE.c` 与 `$BSPARSE.bs`
 #   两份（AST 导出文本），而旧 trap 只删 `$BSPARSE` 本身 —— 两份残壳留在 `.temp/`
 #   里，被 `sema_cross` 的 `find . -name '*.bs'` 当语料扫，两份编译器的诊断还**不一样**
@@ -67,15 +68,15 @@ for f in "${IRFILES[@]}"; do
     #   即「一份没跑」被写成了「三份里过了零份但没人说」的形状。⇒ 缺件必红 + `files=` 改印处理数。
     [ -f "$f" ] || { echo "FAIL IR 清单里的夹具不存在: $f"; irfail=$((irfail + 1)); continue; }
     irrun=$((irrun + 1))
-    BSPARSE_IR=1 BSPARSE_IN="$f" "$BSPARSE" >/tmp/pzir1.$$ 2>/dev/null; r1=$?
-    BSPARSE_IR=1 BSPARSE_IN="$f" "$BSPARSE" >/tmp/pzir2.$$ 2>/dev/null; r2=$?
-    if [ "$r1" -ne "$r2" ] || ! cmp -s /tmp/pzir1.$$ /tmp/pzir2.$$ || [ ! -s /tmp/pzir1.$$ ]; then
+    BSPARSE_IR=1 BSPARSE_IN="$f" "$BSPARSE" >"$BSH_TEMP/pzir1.$$" 2>/dev/null; r1=$?
+    BSPARSE_IR=1 BSPARSE_IN="$f" "$BSPARSE" >"$BSH_TEMP/pzir2.$$" 2>/dev/null; r2=$?
+    if [ "$r1" -ne "$r2" ] || ! cmp -s "$BSH_TEMP/pzir1.$$" "$BSH_TEMP/pzir2.$$" || [ ! -s "$BSH_TEMP/pzir1.$$" ]; then
         echo "FAIL IR $f (序列化不确定)"
         irfail=$((irfail + 1))
     else
         irpass=$((irpass + 1))
     fi
-    rm -f /tmp/pzir1.$$ /tmp/pzir2.$$
+    rm -f "$BSH_TEMP/pzir1.$$" "$BSH_TEMP/pzir2.$$"
 done
 # ★原先这里先 `[ "$irfail" -eq 0 ] || exit 1` 再打印 —— 红的时候那句「IR 序列化确定性: …」
 #   根本不会出现，`all_gates` 只收到一个 rc=1（§277 同族：判据拒绝说出它看见了什么）。

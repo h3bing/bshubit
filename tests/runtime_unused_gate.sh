@@ -18,6 +18,7 @@
 # 用法: bash tests/runtime_unused_gate.sh
 # 退出码: 0 = 无未登记的强候选；1 = 发现未登记强候选；2 = 量具/环境缺失
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
@@ -28,7 +29,7 @@ BASE=tests/runtime_unused_baseline.txt
 [ -f "$WL" ] || { echo "!! 缺少白名单 $WL"; echo "RESULT: FAIL"; exit 2; }
 [ -f "$BASE" ] || { echo "!! 缺少技术债基线 $BASE"; echo "RESULT: FAIL"; exit 2; }
 
-OUT=$(mktemp "${TMPDIR:-/tmp}/runtime_unused_gate.XXXXXX.json") || {
+OUT=$(mktemp "$BSH_TEMP/runtime_unused_gate.XXXXXX.json") || {
   echo "!! mktemp 失败"; echo "RESULT: FAIL"; exit 2;
 }
 trap 'rm -f "$OUT"' EXIT

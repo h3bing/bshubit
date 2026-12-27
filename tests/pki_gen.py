@@ -34,6 +34,25 @@
 #            手术不改签名字节，所以这张**签名必然无效**：只给解析器用，别拿进链验证。
 # ----------------------------------------------------------------
 
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import ipaddress
 import os
 import re
@@ -638,9 +657,9 @@ def ossl_checkhost(buf, host):
     写 `does match` / `does NOT match`（实测：两个分支的 rc 都是 0）。所以这里只认这两句
     原文，认不出来就炸：openssl 改了措辞会把考卷生成卡住，而不是悄悄把基准翻成一边倒。
     """
-    open("/tmp/pki_hn.der", "wb").write(buf)
+    open(str(_TEMP / "pki_hn.der"), "wb").write(buf)
     r = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout",
-                        "-checkhost", host, "-in", "/tmp/pki_hn.der"],
+                        "-checkhost", host, "-in", str(_TEMP / "pki_hn.der")],
                        capture_output=True, text=True, encoding='utf-8', errors='replace')
     if r.returncode != 0:
         raise SystemExit("openssl -checkhost %s rc=%d: %s"
@@ -770,8 +789,8 @@ def report(tag, buf):
 
 def verify_with_openssl(tag, buf):
     """把 report() 依赖的同一套 walk 与 `openssl asn1parse` 逐节点对偏移（文件头判据 2）。"""
-    open("/tmp/pki_verify.der", "wb").write(buf)
-    r = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", "/tmp/pki_verify.der"],
+    open(str(_TEMP / "pki_verify.der"), "wb").write(buf)
+    r = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", str(_TEMP / "pki_verify.der")],
                        capture_output=True, text=True, encoding='utf-8', errors='replace')
     if r.returncode != 0:
         raise SystemExit("%s: openssl 拒收这张 fixture：%s" % (tag, r.stderr.strip()[:200]))
@@ -807,8 +826,8 @@ def patch(buf, off, byte):
 
 def ossl_verdict(buf):
     """openssl 收不收：accept / reject。只作证据标注，不参与判定。"""
-    open("/tmp/pki_mut.der", "wb").write(buf)
-    r = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", "/tmp/pki_mut.der"],
+    open(str(_TEMP / "pki_mut.der"), "wb").write(buf)
+    r = subprocess.run(["openssl", "asn1parse", "-inform", "DER", "-in", str(_TEMP / "pki_mut.der")],
                        capture_output=True, text=True, encoding='utf-8', errors='replace')
     return "accept" if r.returncode == 0 else "reject"
 
@@ -961,8 +980,8 @@ def pem_padded(fx):
 
 def ossl_pem_verdict(data):
     """openssl 收不收这段 PEM（`x509 -inform PEM` 读第一张）。只作证据标注。"""
-    open("/tmp/pki_trust.pem", "wb").write(data)
-    r = subprocess.run(["openssl", "x509", "-inform", "PEM", "-noout", "-in", "/tmp/pki_trust.pem"],
+    open(str(_TEMP / "pki_trust.pem"), "wb").write(data)
+    r = subprocess.run(["openssl", "x509", "-inform", "PEM", "-noout", "-in", str(_TEMP / "pki_trust.pem")],
                        capture_output=True, text=True, encoding='utf-8', errors='replace')
     return 1 if r.returncode == 0 else 0
 
@@ -1302,12 +1321,12 @@ def ch_names():
 def ossl_verify(fx, chain, trust, attime, host):
     """openssl 的判决：0 = 通过 / 1 = 不通过。**只认退出码 0 与 2**，其它码是用法错或文件
     读不进去 —— 那意味着这条考卷本身不成立，当场炸，不能把它当成「基准说不通过」。"""
-    open("/tmp/pki_ch_untr.pem", "wb").write(b"".join(pem_of(fx[t]) for t in chain))
-    open("/tmp/pki_ch_ca.pem", "wb").write(b"".join(pem_of(fx[t]) for t in trust))
-    tgt = "/tmp/pki_ch_target.pem"
+    open(str(_TEMP / "pki_ch_untr.pem"), "wb").write(b"".join(pem_of(fx[t]) for t in chain))
+    open(str(_TEMP / "pki_ch_ca.pem"), "wb").write(b"".join(pem_of(fx[t]) for t in trust))
+    tgt = str(_TEMP / "pki_ch_target.pem")
     open(tgt, "wb").write(pem_of(fx[chain[0]]))
-    r = subprocess.run(["openssl", "verify", "-CAfile", "/tmp/pki_ch_ca.pem",
-                        "-untrusted", "/tmp/pki_ch_untr.pem", "-attime", str(attime),
+    r = subprocess.run(["openssl", "verify", "-CAfile", str(_TEMP / "pki_ch_ca.pem"),
+                        "-untrusted", str(_TEMP / "pki_ch_untr.pem"), "-attime", str(attime),
                         "-partial_chain", "-auth_level", "0", "-check_ss_sig",
                         "-verify_hostname", host, tgt],
                        capture_output=True, text=True, encoding='utf-8', errors='replace')

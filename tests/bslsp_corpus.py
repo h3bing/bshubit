@@ -2,6 +2,25 @@
 # bslsp 全语料诊断交叉门禁: 单进程长会话, 对每个语料 .bs 文件 didOpen →
 # publishDiagnostics, 与 bscc --check 的诊断行(路径/行/列/消息)逐条比对;
 # 每文件 didClose; 每 40 文件采样 RSS, 断言全程平稳(无泄漏)。
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 import subprocess, json, re, sys, os, re as R
 from pathlib import Path
 
@@ -26,7 +45,7 @@ def frame(o):
     return b"Content-Length: " + str(len(b)).encode() + b"\r\n\r\n" + b
 
 proc = subprocess.Popen([EXE], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                        stderr=open("/tmp/bslsp_stderr.log", "wb"), bufsize=0)
+                        stderr=open(str(_TEMP / "bslsp_stderr.log"), "wb"), bufsize=0)
 out = proc.stdout
 
 def read_msg():
@@ -51,7 +70,7 @@ def read_msg():
     try:
         return json.loads(body)
     except Exception as e:
-        with open("/tmp/bslsp_bad.bin", "wb") as f:
+        with open(str(_TEMP / "bslsp_bad.bin"), "wb") as f:
             f.write(body)
         print(f"RAWDUMP file={CURRENT[0]} claim={h[b'content-length']} got={len(body)} err={e}")
         print(f"  tail={body[-160:]!r}")
@@ -131,7 +150,7 @@ first, last = samples[1][1], samples[-1][1]
 print("RSS 采样(前2/末1):", samples[:2], samples[-1:], "sweep_rss:", sweep_rss)
 
 # didChange 修正 → 诊断清空
-tmp = "/tmp/bslsp_chg.bs"
+tmp = str(_TEMP / "bslsp_chg.bs")
 open(tmp, "w", newline='').write('import "core.bs"\nfn main() -> I32:\n    return missing_ident\n')
 uri = Path(tmp).as_uri()
 proc.stdin.write(frame({"jsonrpc": "2.0", "method": "textDocument/didOpen",

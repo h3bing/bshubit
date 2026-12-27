@@ -21,6 +21,7 @@
 # 为什么用 shell 而不是金标 case：本案要「在子进程运行中改它正在读的文件」，
 # 还要掐进程 —— 这是进程级夹具，塞进 run.sh 的单进程 case 里反而更绕。
 # 裁判是外部可见物（PPM 产物名 + rev 计数），不引用实现内部状态。
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.."
 
@@ -32,7 +33,7 @@ if [ ! -x "$GUI_EXE" ]; then
     exit 1
 fi
 
-GOT=$(mktemp "${TEMP:-/tmp}/guihot.XXXXXX")
+GOT=$(mktemp "$BSH_TEMP/guihot.XXXXXX")
 trap 'rm -f "$GOT"' EXIT
 D=".temp/gui_hot_gate"
 rm -rf "$D"; mkdir -p "$D"

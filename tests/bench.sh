@@ -24,6 +24,7 @@
 #   「从来没量过」因此从一件**没人知道的事**变成一条**红着、且写着怎么消掉**的账。
 # 退出码：任一大于 0 的硬指标没满足即 1。改代码档收敛必须 > 0（计划 P7 的硬指标）。
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 BSCC=${BSCC:-bin/bshost}
@@ -130,7 +131,7 @@ say "## socket 档（agent_bench_live.bs → 127.0.0.1:$PORT 剧本服务）"
 if [ "$ready" != 1 ]; then
   say "FAIL 剧本服务没能起来："; cat "$LOGF"; RC=1
 else
-  SOCK=$(rm -rf /tmp/bsh_agent_bench_live; BENCH_LLM_HOST=127.0.0.1 BENCH_LLM_PORT="$PORT" BENCH_LLM_MODEL=scripted \
+  SOCK=$(rm -rf "$BSH_TEMP/bsh_agent_bench_live"; BENCH_LLM_HOST=127.0.0.1 BENCH_LLM_PORT="$PORT" BENCH_LLM_MODEL=scripted \
          timeout 600 "$BSCC" tests/cases/agent_bench_live.bs --run --quiet 2>&1)
   rc=$?
   printf '%s\n' "$SOCK"
@@ -153,7 +154,7 @@ if [ "$WITH_LIVE" = 1 ]; then
 # 为什么是 3 次：真模型单次方差很大（同一档一次 plan=0 left=1、重跑 plan=1 left=0；
     # 传输层还会偶发 rc=-53 直接终止一档）。单次读数不能当基线，也不能当「模型不行」的证据。
     # 判据：每档 3 次里至少 2 次 conv=1（多数），逐次读数全部打印，可复核。
-    rm -rf /tmp/bsh_agent_bench_live
+    rm -rf "$BSH_TEMP/bsh_agent_bench_live"
     LIVE_REPS=3
     LIVE=""
     LIVE_W=0

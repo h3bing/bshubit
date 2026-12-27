@@ -11,10 +11,11 @@
 # 帧里的 message 必须不同，且都不是 "method failed"。只坏返回值不换文本的
 # 假实现在这里活不过第一条。
 # 需 bin/bsagent + python3（mock 端点）；缺则红并明说（聚合器没有 SKIP 档）。
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 R="$(pwd)"
-W=$(mktemp -d /tmp/agentreason.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(mktemp -d "$BSH_TEMP/agentreason.XXXXXX"); trap 'rm -rf "$W"' EXIT
 
 [ -x bin/bsagent ] || { echo "FAIL: bin/bsagent 不存在（先 make）"; echo "RESULT: FAIL"; exit 1; }
 command -v python3 >/dev/null 2>&1 || { echo "FAIL: 需要 python3 起本地 mock"; echo "RESULT: FAIL"; exit 1; }

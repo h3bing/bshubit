@@ -11,12 +11,13 @@
 # 用法: bash tests/gguf_fuzz.sh [N]      N = 变异样例数，缺省 40
 # 退出码: 0 = 无崩溃且灵敏度自检通过；1 = 否则
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
 N=${1:-40}
 STEP_TIMEOUT=${STEP_TIMEOUT:-30}
-TMP=$(mktemp -d "${TMPDIR:-/tmp}/bsh_gguf_fuzz.XXXXXX") || { echo "FAIL: mktemp"; exit 1; }
+TMP=$(mktemp -d "$BSH_TEMP/bsh_gguf_fuzz.XXXXXX") || { echo "FAIL: mktemp"; exit 1; }
 trap 'rm -rf "$TMP"' EXIT
 
 for b in bin/bshost python3; do

@@ -1,13 +1,14 @@
 #!/bin/bash
 # 二阶段定点检验: C-bscc 编译出 bscc1 → bscc1 编译出 bscc2 → 两者输出逐字节相等
 # 语料级复验: bscc2 对全部可通过 --check 的 .bs 复现 C-bscc 的 --emit-c 输出
+source "$(dirname "$0")/paths.sh"
 cd "$(dirname "$0")/.." || exit 1
 
 SRC=L4-domain/compiler/codegen.bs
-B1="$(mktemp /tmp/fp.b1.XXXXXX)"; B2="$(mktemp /tmp/fp.b2.XXXXXX)"
-T1="$(mktemp /tmp/fp.t1.XXXXXX)"
-C1="$(mktemp /tmp/fp.c1.XXXXXX).c"; C2="$(mktemp /tmp/fp.c2.XXXXXX).c"
-GA="$(mktemp /tmp/fp.ga.XXXXXX).c"; GB="$(mktemp /tmp/fp.gb.XXXXXX).c"
+B1="$(mktemp "$BSH_TEMP/fp.b1.XXXXXX")"; B2="$(mktemp "$BSH_TEMP/fp.b2.XXXXXX")"
+T1="$(mktemp "$BSH_TEMP/fp.t1.XXXXXX")"
+C1="$(mktemp "$BSH_TEMP/fp.c1.XXXXXX").c"; C2="$(mktemp "$BSH_TEMP/fp.c2.XXXXXX").c"
+GA="$(mktemp "$BSH_TEMP/fp.ga.XXXXXX").c"; GB="$(mktemp "$BSH_TEMP/fp.gb.XXXXXX").c"
 trap 'rm -f "$B1" "$B2" "$T1" "$C1" "$C2" "$GA" "$GB"' EXIT
 
 echo "[1/4] C-bscc → bscc1"

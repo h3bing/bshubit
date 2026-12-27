@@ -1,3 +1,22 @@
+# —— 路径唯一真相：config/paths.conf（tests/paths.sh 的 py 侧镜像，2026-12-27 裁定）——
+def _bsh_temp():
+    from pathlib import Path
+    p = Path(__file__).resolve().parent
+    while not (p / "config" / "paths.conf").is_file():
+        if p.parent == p:
+            raise FileNotFoundError("bshubit root: config/paths.conf not found")
+        p = p.parent
+    d = ".temp"
+    for ln in (p / "config" / "paths.conf").read_text(encoding="utf-8").splitlines():
+        ln = ln.strip()
+        if ln and not ln.startswith("#") and "=" in ln:
+            k, _, v = ln.partition("=")
+            if k.strip() == "TEMP_DIR":
+                d = v.strip()
+    t = p / d
+    t.mkdir(parents=True, exist_ok=True)
+    return t
+_TEMP = _bsh_temp()
 class BR:
     def __init__(s,d):
         s.d=d; s.p=4; s.b=0; s.c=0
@@ -45,5 +64,5 @@ def parse(fn):
         print("  (skipped delta detail)")
     return r
 
-parse("/tmp/ref.bz2")
-parse("/tmp/bs_bz2_enc_gate/text.my.bz2")
+parse(str(_TEMP / "ref.bz2"))
+parse(str(_TEMP / "bs_bz2_enc_gate/text.my.bz2"))

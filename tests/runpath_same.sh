@@ -22,12 +22,13 @@
 # 用法: bash tests/runpath_same.sh [案名过滤]
 #   RUNPATH_BSH=bin/bshost 可指定编译器
 # ================================================================
+source "$(dirname "$0")/paths.sh"
 set -u
 cd "$(dirname "$0")/.." || exit 1
 
 BSH=${RUNPATH_BSH:-bin/bshost}
 filter="${1:-}"
-W=$(mktemp -d /tmp/bsh_runpath.XXXXXX); trap 'rm -rf "$W"' EXIT
+W=$(mktemp -d "$BSH_TEMP/bsh_runpath.XXXXXX"); trap 'rm -rf "$W"' EXIT
 
 pass=0; fail=0; FAILED=()
 
