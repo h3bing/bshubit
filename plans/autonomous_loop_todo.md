@@ -333,6 +333,9 @@
   同类修复；`fix_count`/`fix_last`；引号/换行走 JSON 转义。
   `fix_ledger` 案 13 条 PASS。**仍缺**：隔离 worktree/沙箱 Tier 2-3、
   自动复现→定位→最小 edit→复验闭环、自动回归测试、失败回滚。
+- **完成（2026-12-28，失败签名）**：`fix_sig` 把症状归一化（小写 ASCII、
+  数字→`#`、其它标点/空白→单空格、UTF-8 原样），`fix_append` 存 `sig`，
+  `fix_find_sig` 按签名回查最近同类修复。`fix_ledger` 案 13→18 条 PASS。
 - **关联**：D-31、`plans/self_repair.md`。
 
 ### [ ] AUTO-P2-03 自扩展流水线
@@ -353,13 +356,16 @@
   - [ ] 能力发现与 conformance 测试。
 - **验收**：新增一个 hub 模块不重启主进程即可挂载/卸载；插件崩溃不影响主 agent。
 
-### [ ] AUTO-P2-05 学习闭环
+### [~] AUTO-P2-05 学习闭环
 
 - **任务**：
   - [ ] 每次修复沉淀：regression test + memory/CKB/skill + 文档/DEBT。
-  - [ ] 失败模式聚类；重复问题自动命中已有 fix。
+  - [~] 失败模式聚类；重复问题自动命中已有 fix。
   - [ ] 画像/教训接线（`model_profile` 从 attic 取回或替代）。
 - **验收**：同一类 bug 第二次出现时，agent 直接命中 fix；门禁有判线。
+- **完成（2026-12-28，失败签名）**：`fix_sig` 归一化 + `fix_find_sig` 回查，
+  `fix_ledger` 案 18 条 PASS。仍缺自动沉淀 regression test、memory/CKB/skill
+  接线、画像/教训接线。
 
 ### [ ] AUTO-P2-06 自治等级与风险策略
 
@@ -484,6 +490,7 @@
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
 - [~] 空闲调度器队列/选题/7 天模拟（AUTO-P2-01；与 bs_agent 主循环接线仍缺）
 - [~] 修复账本（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
+- [~] 失败签名聚类/回查（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -563,5 +570,9 @@
   每账户 JSONL 修复账本（症状/根因/补丁/验证 + 毫秒时间戳），关键词从后往前
   回查最近一次同类修复；`fix_ledger` 案 13 条 PASS。隔离 worktree/沙箱、
   自动闭环、自动回归测试、回滚仍缺。
+- **2026-12-28**：完成 AUTO-P2-05 的失败签名聚类。`fix_sig` 归一化症状
+  （小写/数字→#/标点空白归一/UTF-8 保留），`fix_append` 存 `sig`，
+  `fix_find_sig` 按签名回查最近同类；`fix_ledger` 案 13→18 条 PASS。
+  自动沉淀 regression test、memory/CKB/skill 与画像接线仍缺。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
