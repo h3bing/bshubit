@@ -528,7 +528,7 @@
 - **任务**：问题/选项/超时/紧急度；pending 状态；回答后继续；超时升级/放弃。
 - **验收**：`tests/cases/ask_user.bs`；CLI/GUI/WS 三通道都能答。
 
-### [~] AUTO-P4-02 通知/摘要/审计
+### [x] AUTO-P4-02 通知/摘要/审计
 
 - **任务**：通知队列；分级（决策/授权/失败）；digest；审计（问了什么/谁答/何时）。
 - **验收**：通知不丢、不重复；摘要可读；审计可查。
@@ -572,7 +572,10 @@
 - **完成（2026-12-28，跨账户去重）**：`nq_dup_global` 扫描 `<store>/*/notify_queue.jsonl`，
   `nq_add_unique_global` 先查全局再写；`tool_notify` 改用全局版；
   `notify_queue` 案 27→34 条 PASS（alice 有、bob 窗口内补同一条回 1 不写；
-  不同标题可写）。**仍缺**：审计里「谁答」的 actor 字段。
+  不同标题可写）。
+- **完成（2026-12-28，审计 actor）**：`audit_append` 增加 actor 字段，host 传
+  账户名；`audit` 案 18→19 条 PASS（find "alice" 命中 ask）；approval 档
+  实测审计仍 ask+answer。P4-02 的「问了什么/谁答/何时」齐了。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
 
@@ -639,7 +642,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
-- [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级（AUTO-P4-02；D-66 已消；审计 actor 字段仍缺）
+- [x] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级/actor（AUTO-P4-02；D-66 已消）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once（AUTO-P3-01；僵尸回收/信号优雅退出仍缺）
 - [~] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练（AUTO-P3-06；权限保留仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
@@ -779,7 +782,9 @@
 - **2026-12-28**：`audit_find_kind` + `audit/find kind`；`audit` 案 16→18 条 PASS，
   approval 档实测 kind=answer 回 null。
 - **2026-12-28**：`nq_dup_global` / `nq_add_unique_global` 跨账户去重；
-  `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。审计 actor 字段仍缺。
+  `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。
+- **2026-12-28**：`audit_append` 加 actor；host 传账户名；`audit` 案 18→19 条
+  PASS。P4-02 的队列/分级/digest/审计（什么/谁/何时）齐了，标记完成。
 - **2026-12-28**：`nq_dup_within` 改为已 ack 也算，窗口内同通知不重复入队；
   `notify_queue` 案 25→27 条 PASS。跨队列/跨账户持久化去重仍缺。
 - **2026-12-28**：新增 `backup_enc.bs`（HKDF-SHA256 + AES-256-GCM）；`backup_enc`
