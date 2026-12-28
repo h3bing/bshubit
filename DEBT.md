@@ -888,9 +888,9 @@
 - 现状: 已消（2026-12-28）。`README.md` 交付形态图/表已把真窗口客户端改为 `bin/bsclient`，并单列 `bin/bsclientgui` 为旧无头 stdin 帧渲染；`make bootstrap` 改为七个交付件（含 `bin/bs`）；门禁道数改为「以 GATES 现算为准（当前 61 道）」；Windows Quick Start 补 `mingw32-make SHELL=cmd.exe bootstrap` 说明。历史：2026-12-27 实测三处不符（客户端命名、Windows make shell、六个交付件/49 道计数）。
 - 消账: 已满足 —— `grep -n 'bin/bsclientgui' README.md` 只剩旧无头定位一行；`bash tests/ci_entry_sync.sh` / `bash tests/doc_index_sync.sh` 保持绿。
 
-## D-66 未消：`hub_notify_post_json` 对已回 Content-Length 的本地响应仍挂住
+## D-66 已消：`hub_notify_post_json` 对已回 Content-Length 的本地响应仍挂住（2026-12-28）
 
 - 登记: 2026-12-28
 - 严重度: P1
-- 现状: `hub_notify_post_json` 只设了 `Content-Length`，没有把 body 放进 `req.payload`；`hub_http_build_request` 因此只发头部、不发 body。服务端等 body、客户端等响应，互等；`timeout 20` 实测 rc=124，strace 显示 `sendto` 只有 107 字节（头部）后 `recvfrom` 阻塞。`agent_control_plane` 的 notify-tool 端到端因此未进门禁；`tool_notify` 的本地 `notify_queue` 审计副本代码已就绪，但未跑过真推送。
-- 消账: 给 `hub_tcp_recv_full`（或 `hub_http_send_ex_addr`）加「Content-Length 收满即停 / socket 超时」判据，并在 `tests/tools/agent_control_plane.py` 恢复 notify-tool 档；`bash tests/agent_control_plane.sh` PASS 后消账。
+- 现状: 已消（2026-12-28）。根因两处：① `hub_notify_post_json` 只设 `Content-Length`、没设 `req.payload`，`hub_http_build_request` 只发头部不发 body；② `hub_notify_body_ok` 把 `json_decode` 的 IR model 强转成 `HubKV` 再 `hub_kv_free`，body 真发出去后即崩。修法：新增 `hub_http_send_raw_ex_addr` / `hub_http_send_raw_secure`，notify 自己拼 raw（含 body）发送；body_ok 改走 IR 取 status/errcode/retcode。`agent_control_plane` 第 9 档实测 webhook=True、本地 `notify_queue` unacked=1。
+- 消账: 已满足 —— `bash tests/agent_control_plane.sh` PASS（第 9 档 notify-tool）。

@@ -495,11 +495,13 @@
   （回 `digest`/`unacked`，可按 `since_ms` 过滤）与 `notify/ack`（标记已读并
   原子落盘，回 `acked`）；`agent_control_plane` 第 8 档实测 unacked=3 → ack →
   unacked=2 且摘要不再含该项。
-- **完成（2026-12-28，工具接线代码）**：`ToolCtx` 新增借用字段 `store`，
-  `tool_notify` 推送成功后写一条本地 `notify_queue`（decision/action/notify），
-  写失败不影响推送结果。**未跑通真推送**：`hub_notify_post_json` 对已回
-  `Content-Length` 的本地响应仍挂住（D-66），notify-tool 端到端档暂未进门禁。
-  **仍缺**：审计（问了什么/谁答/何时）、通知去重策略、D-66 修复后端到端。
+- **完成（2026-12-28，工具接线 + D-66 修复）**：`ToolCtx` 新增借用字段 `store`，
+  `tool_notify` 推送成功后写一条本地 `notify_queue`（decision/action/notify）。
+  D-66 已消：`hub_notify_post_json` 改为自拼 raw（真正带 body）走新增的
+  `hub_http_send_raw_secure`；`hub_notify_body_ok` 从错误的 HubKV 强转改为 IR
+  取 status/errcode/retcode。`agent_control_plane` 第 9 档实测
+  webhook=True、本地 `notify_queue` unacked=1。
+  **仍缺**：审计（问了什么/谁答/何时）、通知去重策略。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
 
@@ -566,7 +568,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
-- [~] 通知队列/摘要 + notify RPC + tool 接线代码（AUTO-P4-02；D-66/审计仍缺）
+- [~] 通知队列/摘要 + notify RPC + tool 接线（AUTO-P4-02；D-66 已消；审计/去重仍缺）
 - [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -663,8 +665,11 @@
   `agent_control_plane` 第 8 档实测 unacked=3 → ack → unacked=2 且摘要不再含
   该项。
 - **2026-12-28**：`ToolCtx` 加借用 `store`；`tool_notify` 推送成功后写本地
-  `notify_queue` 审计副本。真推送被 D-66（`hub_notify_post_json` 读响应挂住）
-  挡住，notify-tool 端到端档暂未进门禁。审计字段/去重仍缺。
+  `notify_queue` 审计副本。
+- **2026-12-28**：D-66 已消。`hub_notify_post_json` 自拼 raw（带 body）走
+  `hub_http_send_raw_secure`；`hub_notify_body_ok` 改走 IR（旧代码把 IR model
+  强转 HubKV 会崩）。`agent_control_plane` 第 9 档实测 webhook=True、
+  本地 notify_queue unacked=1。审计字段/去重仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。

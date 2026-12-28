@@ -533,6 +533,40 @@ def run_notify(agent, port, w):
         stop_agent(proc)
 
 
+def run_notify_tool(agent, port, w):
+    # notify 工具推送成功后，本地 notify_queue 也落一条（notify/digest 可见）。
+    Handler.calls = 0
+    Handler.bodies = []
+    Handler.webhooks = []
+    Handler.first = tool_call("notify", json.dumps({
+        "url": "http://127.0.0.1:%d/hook" % port,
+        "text": "hello-notify",
+    }))
+    proc = start_agent(port, w, "notify-tool", ["--allow-net"])
+    try:
+        if not setup_session(proc, "sn"):
+            return "notify-tool: initialize/session/new 失败"
+        send(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+                    "params": {"id": "sn", "text": "notify", "goal": "read"}})
+        r = read_until(proc, 3, timeout=25.0)
+        if r is None or ((r.get("result") or {}).get("status") != 0):
+            return "notify-tool: prompt 未收口 raw=%s" % json.dumps(r, ensure_ascii=False)
+        sent = any("hello-notify" in x[1] for x in Handler.webhooks)
+        print("notify_tool.webhook=%s" % sent)
+        if not sent:
+            return "notify-tool: webhook 未收到"
+        send(proc, {"jsonrpc": "2.0", "id": 30, "method": "notify/digest", "params": {}})
+        r2 = read_until(proc, 30, timeout=15.0)
+        res = (r2 or {}).get("result") or {}
+        d = res.get("digest") or ""
+        print("notify_tool.unacked=%s" % res.get("unacked"))
+        if res.get("unacked") != 1 or "hello-notify" not in d:
+            return "notify-tool: 本地队列未落账 raw=%s" % json.dumps(r2, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -575,6 +609,10 @@ def main():
         e8 = run_notify(agent, port, w)
         if e8:
             print("FAIL: " + e8)
+            return 1
+        e9 = run_notify_tool(agent, port, w)
+        if e9:
+            print("FAIL: " + e9)
             return 1
         print("RESULT: PASS")
         return 0
