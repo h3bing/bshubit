@@ -464,7 +464,10 @@
   未闭合 journal 会话跑一轮 `initialize` → `session/new` → `session/prompt`
   （host 会注入恢复提示），然后退出；第 13 档实测 mock 收到 1 次 prompt、
   journal 留 `resume` + `turn_end`。
-  **仍缺**：僵尸回收、信号优雅退出。
+- **完成（2026-12-28，僵尸回收）**：watchdog 的 TERM/INT trap 里 kill 后补
+  `wait`；`tests/bsagent_watchdog.sh` 增 `wd.no_zombie`（守护退出后子进程
+  不在），9→10 条 PASS。
+  **仍缺**：信号优雅退出（当前 trap 只收子进程，不刷 journal/落盘）。
 
 ### [ ] AUTO-P3-02 多会话/多连接
 
@@ -653,7 +656,7 @@
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同 + 能力发现（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [x] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级/actor（AUTO-P4-02；D-66 已消）
-- [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once（AUTO-P3-01；僵尸回收/信号优雅退出仍缺）
+- [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once + 僵尸回收（AUTO-P3-01；信号优雅退出仍缺）
 - [x] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练 + 权限保留（AUTO-P3-06）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -796,6 +799,8 @@
   最小 edit/自动回归/回滚仍缺。
 - **2026-12-28**：`hub_plugin_caps` 能力发现；`hub_plugin` 案 12→14 条 PASS。
   动态加载/卸载/热更新/回滚、沙箱/conformance 仍缺。
+- **2026-12-28**：watchdog TERM/INT trap 补 `wait`；`bsagent_watchdog` 增
+  `wd.no_zombie`，9→10 条 PASS。信号优雅退出仍缺。
 - **2026-12-28**：`nq_dup_global` / `nq_add_unique_global` 跨账户去重；
   `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。
 - **2026-12-28**：`audit_append` 加 actor；host 传账户名；`audit` 案 18→19 条

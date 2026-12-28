@@ -88,9 +88,14 @@ while [ "$i" -lt 50 ] && [ "$(wc -l < "$TMP/pids" | tr -d ' ')" -lt 2 ]; do
 done
 n=$(wc -l < "$TMP/pids" | tr -d ' ')
 u "wd.kill_restart" "$([ "$n" -ge 2 ] && echo 1 || echo 0)"
+second=$(sed -n '2p' "$TMP/pids" 2>/dev/null || true)
 kill "$WD_PID" 2>/dev/null || true
 wait "$WD_PID" 2>/dev/null || true
 WD_PID=""
+# 守护退出时 trap 里 kill + wait，子进程应已被回收（不是 defunct/存活）。
+alive=0
+if [ -n "$second" ] && ps -p "$second" >/dev/null 2>&1; then alive=1; fi
+u "wd.no_zombie" "$([ "$alive" -eq 0 ] && echo 1 || echo 0)"
 
 # 4) systemd 单元：Restart=always / RestartSec=1。
 u "wd.unit_restart" "$(grep -q '^Restart=always' deploy/bsagent.service && echo 1 || echo 0)"
