@@ -459,6 +459,45 @@ def run_idle_once(agent, port, w):
         stop_agent(proc)
 
 
+def run_idle_loop(agent, port, w):
+    # --idle-loop：反复取低风险项跑；两项都 done 后外部终止，高风险不动。
+    Handler.calls = 0
+    Handler.first = FINAL
+    store = os.path.join(w, "store-idle-loop")
+    qdir = os.path.join(store, "alice")
+    os.makedirs(qdir, exist_ok=True)
+    qpath = os.path.join(qdir, "idle_queue.jsonl")
+    with open(qpath, "w", encoding="utf-8") as f:
+        f.write('{"id":"t1","kind":"test","risk":"low","benefit":9,"budget":100,"status":"open","note":"loop one"}\n')
+        f.write('{"id":"t2","kind":"debt","risk":"low","benefit":8,"budget":100,"status":"open","note":"loop two"}\n')
+        f.write('{"id":"t3","kind":"crash","risk":"high","benefit":10,"budget":10,"status":"open","note":"blocked"}\n')
+    proc = start_agent(port, w, "idle-loop", ["--idle-loop", "--idle-interval", "1"])
+    try:
+        end = time.time() + 30.0
+        rows = {}
+        while time.time() < end:
+            try:
+                with open(qpath, encoding="utf-8") as f:
+                    rows = {r.get("id"): r for r in (json.loads(x) for x in f if x.strip())}
+            except Exception:
+                rows = {}
+            if rows.get("t1", {}).get("status") == "done" and rows.get("t2", {}).get("status") == "done":
+                break
+            time.sleep(0.5)
+        print("idle_loop.calls=%d t1=%s t2=%s t3=%s" % (
+            Handler.calls, rows.get("t1", {}).get("status"),
+            rows.get("t2", {}).get("status"), rows.get("t3", {}).get("status")))
+        if Handler.calls < 2:
+            return "idle-loop: mock LLM 调用次数不足（%d）" % Handler.calls
+        if rows.get("t1", {}).get("status") != "done" or rows.get("t2", {}).get("status") != "done":
+            return "idle-loop: 低风险项未全部 done raw=%s" % json.dumps(rows, ensure_ascii=False)
+        if rows.get("t3", {}).get("status") != "open":
+            return "idle-loop: 高风险 t3 被动了 raw=%s" % json.dumps(rows, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -493,6 +532,10 @@ def main():
         e6 = run_idle_once(agent, port, w)
         if e6:
             print("FAIL: " + e6)
+            return 1
+        e7 = run_idle_loop(agent, port, w)
+        if e7:
+            print("FAIL: " + e7)
             return 1
         print("RESULT: PASS")
         return 0
