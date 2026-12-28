@@ -1080,6 +1080,7 @@ L6-app/agent/
   msg_log.bs             # 消息链（assistant 的 tool_calls 以 RAW 逐字节回填）
   orchestrator.bs        # 外循环 + 收尾门（含「申报的树得跑完」那条）+ 参数回灌 + 工具结果落到树状态的 orch_tree_evidence + 轮末快照 plan_passed/plan_left + 额度跑光那句轮末收尾 + 遥测计数（ORCH_ERR_* -71..-76）
   journal.bs             # P1-06 断点续跑：每会话 JSONL 追加日志（turn_start/tool_start/tool_end/turn_end/resume）+ 幂等工具键（工具名 + crc32 参数）+ 未完成轮判据 + 崩溃轮已完成键清单
+  idle.bs                # P2-01 空闲调度器：JSONL 工作队列 + 风险/预算选题（低风险自动、中风险通知、高风险阻塞）+ 7 天模拟；原子落盘
   # P3 已落地（索引底座 + 整树扫描 + L0 地图 + L1 两件检索工具）
   ckb/index.bs           # 扫描 / 检索 / JSON 存取 / 退化覆盖保护 / 整树扫描 / L0 能力地图 / L2 import 图（CKB_ERR_* -91..-93）
   tools/api_lookup.bs    # query+top_k → 「种类 名字 (文件:行) + 签名」；未装载即 -91 说清宿主职责

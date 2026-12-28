@@ -1,0 +1,377 @@
+# ================================================================
+# @title: Idle — 空闲调度器的队列与选题判据
+# @layer: L6-app/agent
+# @category: agent
+# @description: 空闲模式的工作队列：JSONL 一行一项（id/kind/risk/benefit/budget/status/note），
+#   按「低风险自动、中风险通知、高风险阻塞」选题；用户活跃时一条都不取；预算不够的项
+#   跳过；同分按文件序（确定性）。队列原子落盘（同目录 tmp + rename）。本模块只管
+#   队列与判据，不跑任务、不碰进程/线程。
+# @related: L6-app/agent/journal.bs, L6-app/agent/subagent.bs, L6-app/agent/task_tree.bs
+# @ai_keywords: idle, 空闲, 调度, 队列, 风险, 预算, agent
+# @usage: q = idle_new(path); idle_add(q, "t1", "test", "low", 9, 100, "open", ""); idle_save(q); idle_free(q)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_path.bs"
+import "L2-structure/hub_fmt.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+# 状态：open / done / blocked。risk：low / mid / high。
+const IDLE_STATUS_OPEN: Ptr = "open" as Ptr
+const IDLE_STATUS_DONE: Ptr = "done" as Ptr
+const IDLE_STATUS_BLOCKED: Ptr = "blocked" as Ptr
+const IDLE_RISK_LOW: Ptr = "low" as Ptr
+const IDLE_RISK_MID: Ptr = "mid" as Ptr
+const IDLE_RISK_HIGH: Ptr = "high" as Ptr
+
+view IdleRow:
+    id: Ptr @ 0
+    kind: Ptr @ 8
+    risk: Ptr @ 16
+    benefit: I32 @ 24
+    budget: I32 @ 28
+    status: Ptr @ 32
+    note: Ptr @ 40
+    next: Ptr @ 48
+
+const IDLE_ROW_SIZE = 56
+
+view IdleQueue:
+    path: Ptr @ 0
+    head: Ptr @ 8
+    tail: Ptr @ 16
+    count: I32 @ 24
+
+const IDLE_QUEUE_SIZE = 32
+
+# ----------------------------------------------------------------
+# 一、行的读写
+# ----------------------------------------------------------------
+
+fn idle_dup(p: Ptr) -> Ptr:
+    when p == 0 as Ptr:
+        return tool_heap_dup_text("" as Ptr)
+    return tool_heap_dup_text(p)
+
+fn idle_row_free(r: Ptr):
+    when r == 0 as Ptr:
+        return
+    let v: IdleRow = *(r as *IdleRow)
+    tool_heap_free(v.id)
+    tool_heap_free(v.kind)
+    tool_heap_free(v.risk)
+    tool_heap_free(v.status)
+    tool_heap_free(v.note)
+    tool_heap_free(r)
+    return
+
+# 从 IR 映射里取一个文本字段（Tier-2 副本）；缺字段/类型不对回 0。
+fn idle_ir_text(a: Ptr, root: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0 as U64 || ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    let s: Ptr = ir_text_of(a, h)
+    when s == 0 as Ptr:
+        return 0 as Ptr
+    return tool_heap_dup_text(s)
+
+fn idle_ir_int(a: Ptr, root: U64, key: Ptr, def: I32) -> I32:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0 as U64 || ir_kind(a, h) != IR_KIND_INT:
+        return def
+    return ir_int_of(a, h) as I32
+
+# 解析一行 JSONL。坏行/缺 id 的行跳过（返回 -1），不让一条坏行毁掉整份队列。
+fn idle_parse_line(q: Ptr, line: Ptr, len: I32) -> I32:
+    when q == 0 as Ptr || line == 0 as Ptr || len <= 0:
+        return -1
+    let m: Ptr = json_decode(line, len)
+    when m == 0 as Ptr:
+        return -1
+    let a: Ptr = ir_model_arena(m)
+    let root: U64 = ir_model_root(m)
+    when ir_kind(a, root) != IR_KIND_MAP:
+        ir_model_free(m)
+        ptr_free(m)
+        return -1
+    let id: Ptr = idle_ir_text(a, root, "id" as Ptr)
+    when id == 0 as Ptr || hub_strlen(id) == 0:
+        when id != 0 as Ptr:
+            tool_heap_free(id)
+        ir_model_free(m)
+        ptr_free(m)
+        return -1
+    let r: Ptr = tool_heap_zero(IDLE_ROW_SIZE)
+    when r == 0 as Ptr:
+        tool_heap_free(id)
+        ir_model_free(m)
+        ptr_free(m)
+        return -1
+    let v: IdleRow = *(r as *IdleRow)
+    v.id = id
+    v.kind = idle_dup(idle_ir_text(a, root, "kind" as Ptr))
+    v.risk = idle_dup(idle_ir_text(a, root, "risk" as Ptr))
+    v.status = idle_dup(idle_ir_text(a, root, "status" as Ptr))
+    v.note = idle_dup(idle_ir_text(a, root, "note" as Ptr))
+    v.benefit = idle_ir_int(a, root, "benefit" as Ptr, 0)
+    v.budget = idle_ir_int(a, root, "budget" as Ptr, 0)
+    v.next = 0 as Ptr
+    *(r as *IdleRow) = v
+    ir_model_free(m)
+    ptr_free(m)
+    let qv: IdleQueue = *(q as *IdleQueue)
+    when qv.tail == 0 as Ptr:
+        qv.head = r
+    else:
+        let tv: IdleRow = *(qv.tail as *IdleRow)
+        tv.next = r
+        *(qv.tail as *IdleRow) = tv
+    qv.tail = r
+    qv.count = qv.count + 1
+    *(q as *IdleQueue) = qv
+    return 0
+
+# 逐行扫（行尾 \n；最后一行可无换行）。空行与 # 注释跳过。
+fn idle_load(q: Ptr) -> I32:
+    when q == 0 as Ptr:
+        return -1
+    let qv: IdleQueue = *(q as *IdleQueue)
+    let all: Ptr = hub_readfile(qv.path)
+    when all == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(all)
+    let pos: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let e: I32 = pos
+        loop:
+            when e >= n:
+                break
+            when ptr_read_u8(ptr_add(all, e)) as I32 == 10:
+                break
+            e = e + 1
+        let start: I32 = pos
+        # 去掉行尾 \r（Windows 编辑过的队列）
+        let end: I32 = e
+        when end > start && ptr_read_u8(ptr_add(all, end - 1)) as I32 == 13:
+            end = end - 1
+        # 跳过前导空白；# 开头是注释
+        loop:
+            when start >= end:
+                break
+            let c0: I32 = ptr_read_u8(ptr_add(all, start)) as I32
+            when c0 != 32 && c0 != 9:
+                break
+            start = start + 1
+        when start < end && ptr_read_u8(ptr_add(all, start)) as I32 != 35:
+            idle_parse_line(q, ptr_add(all, start), end - start)
+        pos = e + 1
+    # hub_readfile 回的是 SAL 托管串，禁止手动 free（与 journal_read 同一口径）
+    return 0
+
+# ----------------------------------------------------------------
+# 二、生命周期
+# ----------------------------------------------------------------
+
+fn idle_new(path: Ptr) -> Ptr:
+    when path == 0 as Ptr || hub_strlen(path) == 0:
+        return 0 as Ptr
+    let q: Ptr = tool_heap_zero(IDLE_QUEUE_SIZE)
+    when q == 0 as Ptr:
+        return 0 as Ptr
+    let v: IdleQueue = *(q as *IdleQueue)
+    v.path = tool_heap_dup_text(path)
+    v.head = 0 as Ptr
+    v.tail = 0 as Ptr
+    v.count = 0
+    *(q as *IdleQueue) = v
+    idle_load(q)
+    return q
+
+fn idle_free(q: Ptr):
+    when q == 0 as Ptr:
+        return
+    let v: IdleQueue = *(q as *IdleQueue)
+    let cur: Ptr = v.head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: IdleRow = *(cur as *IdleRow)
+        let nx: Ptr = r.next
+        idle_row_free(cur)
+        cur = nx
+    tool_heap_free(v.path)
+    tool_heap_free(q)
+    return
+
+fn idle_count(q: Ptr) -> I32:
+    when q == 0 as Ptr:
+        return 0
+    return (*(q as *IdleQueue)).count
+
+fn idle_find(q: Ptr, id: Ptr) -> Ptr:
+    when q == 0 as Ptr || id == 0 as Ptr:
+        return 0 as Ptr
+    let cur: Ptr = (*(q as *IdleQueue)).head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: IdleRow = *(cur as *IdleRow)
+        when hub_str_eq(r.id, id) == true:
+            return cur
+        cur = r.next
+    return 0 as Ptr
+
+# ----------------------------------------------------------------
+# 三、增删改
+# ----------------------------------------------------------------
+
+fn idle_add(q: Ptr, id: Ptr, kind: Ptr, risk: Ptr, benefit: I32, budget: I32, status: Ptr, note: Ptr) -> I32:
+    when q == 0 as Ptr || id == 0 as Ptr || hub_strlen(id) == 0:
+        return -1
+    when idle_find(q, id) != 0 as Ptr:
+        return -2
+    let r: Ptr = tool_heap_zero(IDLE_ROW_SIZE)
+    when r == 0 as Ptr:
+        return -3
+    let v: IdleRow = *(r as *IdleRow)
+    v.id = tool_heap_dup_text(id)
+    v.kind = idle_dup(kind)
+    v.risk = idle_dup(risk)
+    v.status = idle_dup(status)
+    v.note = idle_dup(note)
+    v.benefit = benefit
+    v.budget = budget
+    v.next = 0 as Ptr
+    *(r as *IdleRow) = v
+    let qv: IdleQueue = *(q as *IdleQueue)
+    when qv.tail == 0 as Ptr:
+        qv.head = r
+    else:
+        let tv: IdleRow = *(qv.tail as *IdleRow)
+        tv.next = r
+        *(qv.tail as *IdleRow) = tv
+    qv.tail = r
+    qv.count = qv.count + 1
+    *(q as *IdleQueue) = qv
+    return 0
+
+# status/note 的 0 表示「不改」；空串表示「清成空」。返回 0 成功。
+fn idle_mark(q: Ptr, id: Ptr, status: Ptr, note: Ptr) -> I32:
+    let r: Ptr = idle_find(q, id)
+    when r == 0 as Ptr:
+        return -1
+    let v: IdleRow = *(r as *IdleRow)
+    when status != 0 as Ptr:
+        tool_heap_free(v.status)
+        v.status = tool_heap_dup_text(status)
+    when note != 0 as Ptr:
+        tool_heap_free(v.note)
+        v.note = tool_heap_dup_text(note)
+    *(r as *IdleRow) = v
+    return 0
+
+# ----------------------------------------------------------------
+# 四、选题
+# ----------------------------------------------------------------
+
+# 空闲选题：用户活跃 ⇒ 不取；只取 open + low；预算不够 ⇒ 跳过；
+# 同分按文件序（用 > 而不是 >=，先到者优先）。budget_left < 0 = 不限。
+fn idle_pick(q: Ptr, user_active: I32, budget_left: I32) -> Ptr:
+    when q == 0 as Ptr:
+        return 0 as Ptr
+    when user_active != 0:
+        return 0 as Ptr
+    let cur: Ptr = (*(q as *IdleQueue)).head
+    let best: Ptr = 0 as Ptr
+    let best_score: I32 = -1
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: IdleRow = *(cur as *IdleRow)
+        when hub_str_eq(r.status, IDLE_STATUS_OPEN) == true && hub_str_eq(r.risk, IDLE_RISK_LOW) == true:
+            when budget_left < 0 || r.budget <= budget_left:
+                when r.benefit > best_score:
+                    best = cur
+                    best_score = r.benefit
+        cur = r.next
+    return best
+
+# 汇总：out 四格 = open_low / open_mid / open_high / done。out 需 >= 16 字节。
+fn idle_summary(q: Ptr, out: Ptr):
+    when q == 0 as Ptr || out == 0 as Ptr:
+        return
+    let low: I32 = 0
+    let mid: I32 = 0
+    let high: I32 = 0
+    let done: I32 = 0
+    let cur: Ptr = (*(q as *IdleQueue)).head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: IdleRow = *(cur as *IdleRow)
+        when hub_str_eq(r.status, IDLE_STATUS_DONE) == true:
+            done = done + 1
+        else when hub_str_eq(r.status, IDLE_STATUS_OPEN) == true:
+            when hub_str_eq(r.risk, IDLE_RISK_LOW) == true:
+                low = low + 1
+            else when hub_str_eq(r.risk, IDLE_RISK_MID) == true:
+                mid = mid + 1
+            else when hub_str_eq(r.risk, IDLE_RISK_HIGH) == true:
+                high = high + 1
+        cur = r.next
+    ptr_write_i32(out, low)
+    ptr_write_i32(ptr_add(out, 4), mid)
+    ptr_write_i32(ptr_add(out, 8), high)
+    ptr_write_i32(ptr_add(out, 12), done)
+    return
+
+# ----------------------------------------------------------------
+# 五、落盘（确定性 JSONL，原子替换）
+# ----------------------------------------------------------------
+
+fn idle_row_json(r: Ptr) -> Ptr:
+    let v: IdleRow = *(r as *IdleRow)
+    let id: Ptr = fmt_json_esc_alloc(v.id)
+    let kind: Ptr = fmt_json_esc_alloc(v.kind)
+    let risk: Ptr = fmt_json_esc_alloc(v.risk)
+    let status: Ptr = fmt_json_esc_alloc(v.status)
+    let note: Ptr = fmt_json_esc_alloc(v.note)
+    let line: Ptr = hub_format("{\"id\":\"%s\",\"kind\":\"%s\",\"risk\":\"%s\",\"benefit\":%d,\"budget\":%d,\"status\":\"%s\",\"note\":\"%s\"}" as Ptr,
+                               id, kind, risk, v.benefit, v.budget, status, note) as Ptr
+    ptr_free(id)
+    ptr_free(kind)
+    ptr_free(risk)
+    ptr_free(status)
+    ptr_free(note)
+    return line
+
+fn idle_save(q: Ptr) -> I32:
+    when q == 0 as Ptr:
+        return -1
+    let v: IdleQueue = *(q as *IdleQueue)
+    let out: Ptr = "" as Ptr
+    let cur: Ptr = v.head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: IdleRow = *(cur as *IdleRow)
+        out = hub_text_cat2(out, idle_row_json(cur))
+        out = hub_text_cat2(out, "\n" as Ptr)
+        cur = r.next
+    let tmp: Ptr = hub_format("%s.tmp.%d" as Ptr, v.path, hub_getpid()) as Ptr
+    # 文件路径的父层：hub_path_mkparents 只建到末段之前，正好是队列所在目录。
+    hub_path_mkparents(v.path, 493 as U32)
+    let ok: Bool = hub_writefile(tmp, out)
+    when ok == false:
+        return -2
+    when hub_rename(tmp, v.path) != 0:
+        hub_unlink(tmp)
+        return -3
+    return 0
