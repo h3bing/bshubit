@@ -76,7 +76,8 @@ const HOST_ERR_NOUI = -109
 
 const HOST_APPROVE_MS = 120000     # 一次审批最多等多久；到点即拒
 const HOST_PUMP_BUDGET = 64        # 一次审批最多泵几帧；泵满即拒（防坏 ask_fn 空转）
-const HOST_METHODS = "initialize,session/new,session/prompt,session/cancel,session/permission,session/close,ui/event"
+const HOST_METHODS = "initialize,session/new,session/prompt,session/cancel,session/permission,session/close,ui/event,system/health,system/metrics"
+const AGENT_VERSION = "0.1.0"
 const HOST_PROTOCOL = "acp-1"
 
 # ----------------------------------------------------------------
@@ -116,7 +117,7 @@ view CtrlLine:
 const CTRL_LINE_SIZE = 16
 const HOST_CTRL_MAX = 256
 
-view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 304
+view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE 408
     header: HubHeader @ 0
     store: Ptr @ 32                               # <store>/<account>/<id>.json 的 store
     account: Ptr @ 40                             # 建宿主时就用白名单判过
@@ -182,7 +183,19 @@ view AgentHost:                                   # HUB_AGENT_HOST = 1234，SIZE
     mcp_broker: Ptr @ 304                         # -> McpBroker（per-host MCP 服务器链）；0 = 没启用
     tasks: Ptr @ 312                              # -> TaskTable（异步 task 句柄链）；0 = 没启用
     user_root: Ptr @ 320                          # 用户根（`<root>/<account>/projects/<p>`）；0 = 未启用项目
-const AGENT_HOST_SIZE = 328
+    # 运行时遥测（2026-12-28，AUTO-P0-04）：只增不改语义；全部在 host_new 清零，
+    # started_ms 在 host_new 里落当前墙钟。system/health 与 system/metrics 读这一组。
+    started_ms: I64 @ 328                         # 宿主创建时间（hub_time_millis）
+    requests_total: I64 @ 336                     # host_serve_line 收到的帧数（含通知）
+    prompts_total: I64 @ 344                      # 真正进入 orch_run 的 prompt 数
+    prompts_ok: I64 @ 352
+    prompts_fail: I64 @ 360
+    turns_total: I64 @ 368
+    calls_total: I64 @ 376
+    tokens_total: I64 @ 384
+    errors_total: I64 @ 392
+    last_latency_ms: I64 @ 400                    # 最近一次 prompt 的墙钟（毫秒）
+const AGENT_HOST_SIZE = 408
 
 # 活宿主登记表（2026-12-14）：只存指针值，**在命中之前绝不读 h**。
 # 为什么要有：host_is_host 原先直接读 h 的头部，而 h 被 host_free 之后那块内存可能
@@ -265,6 +278,53 @@ fn host_lock(h: Ptr) -> Ptr:
 fn host_unlock(m: Ptr):
     when m != 0 as Ptr:
         mutex_unlock(m)
+    return
+
+# 当前挂着的会话数（health/metrics 用；持宿主锁读链）
+fn host_session_count(h: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return 0
+    let hm: Ptr = host_lock(h)
+    let n: I32 = 0
+    let cur: Ptr = (*(h as *AgentHost)).sessions
+    loop:
+        when cur == 0 as Ptr:
+            break
+        n = n + 1
+        cur = (*(cur as *Session)).next
+    host_unlock(hm)
+    return n
+
+# 每收到一帧就加一（含通知）；单独一个锁区，避免和 handler 里的锁嵌套。
+fn host_bump_requests(h: Ptr):
+    when host_is_host(h) == 0:
+        return
+    let hm: Ptr = host_lock(h)
+    let v: AgentHost = *(h as *AgentHost)
+    v.requests_total = v.requests_total + 1 as I64
+    *(h as *AgentHost) = v
+    host_unlock(hm)
+    return
+
+# 一轮 prompt 结束后的遥测落账：成功/失败、轮数、工具调用、token、墙钟。
+# 在 orch_cfg_free / tool_budget_free 之前调用，tokens 从 budget 现取。
+fn host_note_prompt(h: Ptr, st: I32, turns: I32, calls: I32, tokens: I32, latency_ms: I64):
+    when host_is_host(h) == 0:
+        return
+    let hm: Ptr = host_lock(h)
+    let v: AgentHost = *(h as *AgentHost)
+    v.prompts_total = v.prompts_total + 1 as I64
+    when st == 0:
+        v.prompts_ok = v.prompts_ok + 1 as I64
+    else:
+        v.prompts_fail = v.prompts_fail + 1 as I64
+        v.errors_total = v.errors_total + 1 as I64
+    v.turns_total = v.turns_total + turns as I64
+    v.calls_total = v.calls_total + calls as I64
+    v.tokens_total = v.tokens_total + tokens as I64
+    v.last_latency_ms = latency_ms
+    *(h as *AgentHost) = v
+    host_unlock(hm)
     return
 
 # ----------------------------------------------------------------
@@ -417,6 +477,8 @@ fn host_registry_init():
     host_method_add("session/permission" as Ptr, 1, m_session_permission)
     host_method_add("session/close" as Ptr, 0, m_session_close)
     host_method_add("ui/event" as Ptr, 1, m_ui_event)
+    host_method_add("system/health" as Ptr, 0, m_system_health)
+    host_method_add("system/metrics" as Ptr, 0, m_system_metrics)
     return
 
 # ----------------------------------------------------------------
@@ -540,6 +602,66 @@ fn m_initialize(h: Ptr, req: Ptr, o: Ptr) -> I32:
     hv.init_done = 1 as U8
     *(h as *AgentHost) = hv
     host_unlock(hm)
+    return 0
+
+# 健康检查：不要求 initialize（needs_init=0），供守护/负载均衡探活。
+fn m_system_health(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    let sessions: I32 = host_session_count(h)
+    let tasks: I32 = task_table_count(host_tasks(h))
+    let perms: I32 = host_perm_count(h)
+    let hm: Ptr = host_lock(h)
+    let v: AgentHost = *(h as *AgentHost)
+    let r: U64 = host_map(o)
+    host_put_text(o, r, "status" as Ptr, "ok" as Ptr)
+    host_put_int(o, r, "pid" as Ptr, hub_getpid() as I64)
+    host_put_text(o, r, "platform" as Ptr, hub_platform())
+    host_put_text(o, r, "version" as Ptr, AGENT_VERSION as Ptr)
+    host_put_int(o, r, "uptime_ms" as Ptr, hub_time_millis() - v.started_ms)
+    host_put_int(o, r, "sessions" as Ptr, sessions as I64)
+    host_put_int(o, r, "tasks" as Ptr, tasks as I64)
+    host_put_int(o, r, "perms" as Ptr, perms as I64)
+    host_put_int(o, r, "ctrl_queue" as Ptr, v.ctrl_count as I64)
+    host_put_bool(o, r, "initialized" as Ptr, v.init_done != 0)
+    host_unlock(hm)
+    rpc_out_set_result(o, r)
+    return 0
+
+# 运行指标：累计计数 + 最近一轮墙钟 + 当前配置。只读，不改状态。
+fn m_system_metrics(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    let sessions: I32 = host_session_count(h)
+    let tasks: I32 = task_table_count(host_tasks(h))
+    let perms: I32 = host_perm_count(h)
+    let hm: Ptr = host_lock(h)
+    let v: AgentHost = *(h as *AgentHost)
+    let r: U64 = host_map(o)
+    host_put_text(o, r, "status" as Ptr, "ok" as Ptr)
+    host_put_int(o, r, "uptime_ms" as Ptr, hub_time_millis() - v.started_ms)
+    host_put_int(o, r, "requests_total" as Ptr, v.requests_total)
+    host_put_int(o, r, "prompts_total" as Ptr, v.prompts_total)
+    host_put_int(o, r, "prompts_ok" as Ptr, v.prompts_ok)
+    host_put_int(o, r, "prompts_fail" as Ptr, v.prompts_fail)
+    host_put_int(o, r, "turns_total" as Ptr, v.turns_total)
+    host_put_int(o, r, "calls_total" as Ptr, v.calls_total)
+    host_put_int(o, r, "tokens_total" as Ptr, v.tokens_total)
+    host_put_int(o, r, "errors_total" as Ptr, v.errors_total)
+    host_put_int(o, r, "last_latency_ms" as Ptr, v.last_latency_ms)
+    host_put_int(o, r, "sessions" as Ptr, sessions as I64)
+    host_put_int(o, r, "tasks" as Ptr, tasks as I64)
+    host_put_int(o, r, "perms" as Ptr, perms as I64)
+    host_put_int(o, r, "ctrl_queue" as Ptr, v.ctrl_count as I64)
+    host_put_int(o, r, "ask_count" as Ptr, v.ask_count as I64)
+    host_put_int(o, r, "deny_count" as Ptr, v.deny_count as I64)
+    host_put_text(o, r, "model" as Ptr, v.model)
+    host_put_text(o, r, "transport" as Ptr, v.transport)
+    host_put_text(o, r, "endpoint" as Ptr, v.endpoint)
+    host_put_bool(o, r, "plan_auto" as Ptr, v.plan_auto != 0)
+    host_put_bool(o, r, "stream" as Ptr, v.stream != 0)
+    host_unlock(hm)
+    rpc_out_set_result(o, r)
     return 0
 
 # 建会话：磁盘上有就挂上来（mounted=1），没有才新建（mounted=0）。
@@ -865,6 +987,7 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
     let s: Ptr = host_find(h, id)
     when s == 0:
         return HOST_ERR_NOTFOUND
+    let t0: I64 = hub_time_millis()
     let goal: U8 = GOAL_EDIT
     let gv: Ptr = host_param_text(req, "goal" as Ptr)
     when gv != 0:
@@ -1004,6 +1127,9 @@ fn m_session_prompt(h: Ptr, req: Ptr, o: Ptr) -> I32:
         tool_heap_free(dctx)
     let turns: I32 = orch_turns(cfg)
     let calls: I32 = orch_calls(cfg)
+    # 遥测落账（AUTO-P0-04）：必须在 orch_cfg_free / tool_budget_free 之前，
+    # tokens 从 budget 现取；st 是这一轮的真实结果码。
+    host_note_prompt(h, st, turns, calls, (*(budget as *LoopBudget)).tokens_used, hub_time_millis() - t0)
     # 「哪一格先跑光」必须在轮末之后、预算释放之前取：-21 与 -22 只说「没了」，
     # 而处置方式全看这一格 —— 轮次跑光是加额度重跑，token 跑光是去裁提示词
     let bspent: I32 = budget_spent_kind(budget)
@@ -1779,6 +1905,7 @@ fn host_fail_line(req: Ptr, wire: I32, msg: Ptr, domain: I32) -> Ptr:
 fn host_serve_line(h: Ptr, line: Ptr) -> Ptr:
     when host_is_host(h) == 0:
         return 0 as Ptr
+    host_bump_requests(h)
     let req: Ptr = rpc_req_parse(line)
     when req == 0:
         return 0 as Ptr
@@ -2355,6 +2482,7 @@ fn host_new(store: Ptr, account: Ptr, ws_root: Ptr) -> Ptr:
     v.out_cap = TOOL_CTX_OUT_CAP
     v.cc = 0 as Ptr
     v.user_root = 0 as Ptr
+    v.started_ms = hub_time_millis()
     v.ctrl_mutex = mutex_new()
     v.ctrl_cond = cond_new()
     v.mcp_broker = broker_new()

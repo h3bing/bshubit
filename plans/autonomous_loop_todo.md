@@ -80,7 +80,7 @@
   头部清单同步；实测 `PASS 1.602s`。22 条基线补登已在上一轮完成。
 - **关联**：D-64。
 
-### [ ] AUTO-P0-04 运行时健康与指标
+### [x] AUTO-P0-04 运行时健康与指标
 
 - **现状**：agent 只有 stderr 日志；没有 `system/health` / `system/metrics`。
 - **任务**：
@@ -89,6 +89,13 @@
   - [ ] stdio/WS/ACP 三入口都能读到；`bs serve` 透传。
   - [ ] 指标计数点单点化，不散落。
 - **验收**：新增 `tests/cases/agent_health.bs` 或脚本门；JSON 形状稳定、可解析。
+- **完成（2026-12-28）**：`agent_host.bs` 新增 `system/health` / `system/metrics`
+  （`needs_init=0`，initialize 前可探活）；`AgentHost` 增加 started/requests/prompts/
+  turns/calls/tokens/errors/last_latency 遥测；`subagent.bs` 增加 `task_table_count`。
+  门禁：`tests/cases/agent_host.bs` 增 12 条判线（health 形状 + metrics 键），
+  `bash tests/run.sh =agent_host` PASS；`agent_ui_page_roundtrip` / `agent_multi` /
+  `subagent_relay` / `agent_project` / `agent_control_plane` / `cli_gate` 全 PASS。
+  端到端：`printf health/metrics | bin/bsagent` 两行 JSON 均 `status:ok`。
 - **关联**：P3 服务器模式的基础。
 
 ### [ ] AUTO-P0-05 行为验收门（D-30）
@@ -357,6 +364,7 @@
 - [x] 22 条 L4–L6 零引用已补登（D-64）
 - [x] `l46_consumers.sh` 接进 GATES（第 61 道，D-64）
 - [x] README 交付形态对齐（D-65）
+- [x] `system/health` / `system/metrics`（AUTO-P0-04）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -366,5 +374,10 @@
   `bash tests/all_gates.sh --gate=l46_consumers.sh` PASS（1.602s）；
   `bash tests/ci_entry_sync.sh` / `bash tests/doc_index_sync.sh` /
   `bash tests/debt_ledger.sh` 全 PASS。
+- **2026-12-28**：完成 AUTO-P0-04（health/metrics）。`agent_host.bs` 新增
+  `system/health` / `system/metrics` 与遥测字段；`agent_host` 案增 12 条判线；
+  `run.sh =agent_host` / `agent_ui_page_roundtrip` / `agent_multi` /
+  `subagent_relay` / `agent_project` / `agent_control_plane` / `cli_gate` 全 PASS；
+  `bin/bsagent` 端到端两行 JSON 均 `status:ok`。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
