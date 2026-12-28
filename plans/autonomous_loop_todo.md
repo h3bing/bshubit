@@ -199,7 +199,7 @@
   **仍缺**：分层 SVG 的图层数/包围盒验收（`hub_imagedoc`/`imagemcp inspect`），
   留 AUTO-P1-03b。
 
-### [ ] AUTO-P1-04 视频任务验收
+### [x] AUTO-P1-04 视频任务验收
 
 - **现状**：`videomcp` 脚本 → 帧 → MP4/MKV/APNG/GIF/PNG；字幕/音频/运镜/裁切；
   `anim` 工具。**编码是 MJPEG，不是 H.264/HEVC/AV1**；长视频受内存限制。
@@ -209,6 +209,11 @@
   - [ ] 长视频分段导出/内存上限。
   - [ ] 复杂剪辑/特效/转场/配音克隆能力矩阵。
 - **验收**：`tests/cases/video_task_accept.bs`；MP4/MKV 可被外部裁判读回。
+- **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_video_format` /
+  `verifier_video_decode` / `verifier_video_accept`：真解码 MP4/MKV/AVI/APNG/GIF，
+  按 `format/width/height/frames/min_frames/duration_ms/min_duration_ms/audio/subs`
+  验收；`video.accept:<path>?...` 可用。`verifier` 案增 6 条（28→34），PASS。
+  仍缺：H.264/HEVC/AV1 编码（当前 MP4/MKV/AVI 是 MJPEG），留视频编码专项。
 
 ### [ ] AUTO-P1-05 3D 任务验收
 
@@ -402,6 +407,7 @@
 - [x] Task Contract `accept`（AUTO-P1-01；D-30 消账）
 - [x] 文档任务验收（AUTO-P1-02，PDF 关键文本/图片/页数）
 - [~] 图片任务验收（AUTO-P1-03，raster 完成；SVG 图层/包围盒留 P1-03b）
+- [x] 视频任务验收（AUTO-P1-04，MP4/MKV/AVI/APNG/GIF 真解码 + 帧/时长/音视频）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -435,5 +441,8 @@
 - **2026-12-28**：完成 AUTO-P1-03 raster 部分。`verifier_image_accept` 真解码
   PNG/JPEG/GIF/BMP/TIFF/ICO/PNM，按 format/width/height/min_width/min_height/
   channels 验收；`verifier` 案 23→28 条，PASS。SVG 图层/包围盒留 P1-03b。
+- **2026-12-28**：完成 AUTO-P1-04（视频任务验收）。`verifier_video_accept` 真解码
+  MP4/MKV/AVI/APNG/GIF，按 format/width/height/frames/duration/audio/subs 验收；
+  `verifier` 案 28→34 条，PASS。H.264/HEVC/AV1 编码仍缺（当前 MJPEG）。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
