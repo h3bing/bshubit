@@ -20,7 +20,9 @@ import "core.bs"
 import "L1-base/hub_ptr.bs"
 import "L1-base/hub_text.bs"
 import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_fmt.bs"
 import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/idle.bs"
 import "L6-app/agent/agent_host.bs"
 import "L6-app/agent/agent_tool.bs"
 import "L6-app/agent/subagent.bs"
@@ -123,6 +125,10 @@ fn __bs_ag_autonomy(v: Ptr) -> Void:
         ptr_free(out)
     return
 fn __bs_ag_kill(v: Ptr) -> Void: AG_KILL = 1
+
+# --idle-once：取一个低风险空闲项，合成 session/prompt 跑一次，标记 done/blocked 后退出。
+let AG_IDLE_ONCE: I32 = 0
+fn __bs_ag_idle_once(v: Ptr) -> Void: AG_IDLE_ONCE = 1
 fn ag_mcp_add(name: Ptr, command: Ptr, timeout_ms: I32, stateful: U8):
     when name == 0 as Ptr || command == 0 as Ptr:
         return
@@ -270,7 +276,7 @@ fn __bs_ag_config(v: Ptr) -> Void:
 
 # 标志声明表：handler 写 0 as Ptr（常数，codegen 接受），运行时 __bs_ag_setup 填入。
 # codegen 不支持文件级静态数组里 fn 字段的 brace-init 与 as Ptr 函数转换。
-let G_BSAG_FLAGS: [CliFlag; 32] = [
+let G_BSAG_FLAGS: [CliFlag; 33] = [
     CliFlag { name: "--store"      as Ptr, shrt: "-s" as Ptr, has_value: 1, has_default: 0, description: "存储目录" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--account"    as Ptr, shrt: "-a" as Ptr, has_value: 1, has_default: 0, description: "账户名" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--ws"         as Ptr, shrt: "-w" as Ptr, has_value: 1, has_default: 0, description: "工作区根" as Ptr, handler: 0 as Ptr },
@@ -303,6 +309,7 @@ let G_BSAG_FLAGS: [CliFlag; 32] = [
     CliFlag { name: "--allow-run"    as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "显式放行 run（等价 --allow-tool run；默认需审批）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--autonomy"     as Ptr, shrt: 0 as Ptr, has_value: 1, has_default: 0, description: "自治等级 0..4（L0 只建议；L4 全自治，默认）" as Ptr, handler: 0 as Ptr },
     CliFlag { name: "--kill-switch"  as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "kill switch：除只读外全拒（与 --autonomy 可同用）" as Ptr, handler: 0 as Ptr },
+    CliFlag { name: "--idle-once"    as Ptr, shrt: 0 as Ptr, has_value: 0, has_default: 0, description: "取一个低风险空闲项跑一次（合成 session/prompt），标记 done/blocked 后退出" as Ptr, handler: 0 as Ptr },
 ]
 
 # 运行时逐项填入 handler：指针自增模式，增删 flag 无需重算偏移量。
@@ -344,6 +351,7 @@ fn __bs_ag_setup() -> Void:
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_allow_run as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_autonomy as Ptr; f = ptr_add(f, 40)
     *(ptr_add(f, 32) as *Ptr) = __bs_ag_kill as Ptr; f = ptr_add(f, 40)
+    *(ptr_add(f, 32) as *Ptr) = __bs_ag_idle_once as Ptr; f = ptr_add(f, 40)
 
 fn ag_cfg_str(a: Ptr, root: U64, key: Ptr) -> Ptr:
     let h: U64 = ir_map_find(a, root, key)
@@ -463,6 +471,65 @@ fn ag_serve_ws(h: Ptr, port: I32) -> I32:
     hub_wsserver_close_conn(conn)
     hub_wsserver_close(srv)
     return n
+
+# 从 session/prompt 的响应里取 result.status；不是正常结果回 -1。
+fn ag_json_status(resp: Ptr) -> I32:
+    when resp == 0 as Ptr:
+        return -1
+    let m: Ptr = json_decode(resp, hub_strlen(resp))
+    when m == 0 as Ptr:
+        return -1
+    let a: Ptr = ir_model_arena(m)
+    let rt: U64 = ir_model_root(m)
+    let r: U64 = ir_map_find(a, rt, "result" as Ptr)
+    let st: I32 = -1
+    when r != 0 as U64 && ir_kind(a, r) == IR_KIND_MAP:
+        let h: U64 = ir_map_find(a, r, "status" as Ptr)
+        when h != 0 as U64 && ir_kind(a, h) == IR_KIND_INT:
+            st = ir_int_of(a, h) as I32
+    ir_model_free(m)
+    ptr_free(m)
+    return st
+
+# --idle-once：取一个低风险项，合成 initialize/session-new/session-prompt 跑一次。
+# 结果 status=0 记 done；否则记 blocked 并带 status 文本。没有可选项时正常退出。
+fn ag_idle_once(h: Ptr) -> I32:
+    let hv: AgentHost = *(h as *AgentHost)
+    let qp: Ptr = hub_format("%s/%s/idle_queue.jsonl" as Ptr, hv.store, hv.account) as Ptr
+    let q: Ptr = idle_new(qp)
+    when q == 0 as Ptr:
+        ag_errln("bsagent: idle-once 队列打不开" as Ptr)
+        return 1
+    let r: Ptr = idle_pick(q, 0, 0 - 1)
+    when r == 0 as Ptr:
+        hub_fprintf(hub_stderr(), "bsagent: idle-once 没有可自动执行的项\n" as Ptr)
+        idle_free(q)
+        return 0
+    let v: IdleRow = *(r as *IdleRow)
+    let text: Ptr = hub_format("自动任务 [%s] %s" as Ptr, v.kind, v.note) as Ptr
+    let esc: Ptr = fmt_json_esc_alloc(text)
+    let initf: Ptr = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}" as Ptr
+    let o1: Ptr = host_serve_line(h, initf)
+    when o1 != 0 as Ptr:
+        tool_heap_free(o1)
+    let newf: Ptr = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"id\":\"idle\"}}" as Ptr
+    let o2: Ptr = host_serve_line(h, newf)
+    when o2 != 0 as Ptr:
+        tool_heap_free(o2)
+    let pf: Ptr = hub_format("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"id\":\"idle\",\"text\":\"%s\",\"goal\":\"read\"}}" as Ptr, esc) as Ptr
+    ptr_free(esc)
+    let o3: Ptr = host_serve_line(h, pf)
+    let st: I32 = ag_json_status(o3)
+    when o3 != 0 as Ptr:
+        tool_heap_free(o3)
+    when st == 0:
+        idle_mark(q, v.id, "done" as Ptr, "auto:ok" as Ptr)
+    else:
+        idle_mark(q, v.id, "blocked" as Ptr, hub_format("auto:%d" as Ptr, st) as Ptr)
+    idle_save(q)
+    hub_fprintf(hub_stderr(), "bsagent: idle-once %s status=%d\n" as Ptr, v.id, st)
+    idle_free(q)
+    return 0
 
 # 读配置并生效：文件缺失/解析失败 = 保留命令行/内置默认（提示到 stderr, 不致命）
 fn ag_load_config(override: Ptr) -> Void:
@@ -693,7 +760,7 @@ fn main() -> I32:
     spec.cmd_count = 0
     # 帮助尾注：`cli_usage` 原样打印这一格。两行凭据警告是 T-TOOL-AGENT-AUTHARG
     # 的 ① —— `--auth` 会进 /proc/<pid>/cmdline，必须在与 `--config` 并列之前说清。
-    spec.footer = "用法: bsagent [--store 存储目录] [--account 账户名] [--ws 工作区根] [--user-root 用户根 --project 项目] [--acp] [--config bsagent.json]\n      [--model 模型名] [--transport http|https] [--host 端点] [--port 端口] [--path 路径] [--auth 凭据]\n      [--cc BS 编译器路径] [--ckb-scan 仓库根] [--profile quick|standard|long] [--allow-tool a,b] [--autonomy 0..4] [--kill-switch]  盘上没有索引时现扫一棵库树建一份（api_lookup/api_detail 靠它）；--ckb-index 直接复用一份既有索引\nstdin/stdout 运行 ACP JSON-RPC 智能体（initialize/session/new/prompt/cancel/permission/close/ui-event）；\nLLM 接线也可走配置: {\"model\":\"...\",\"transport\":\"http|https\",\"host\":\"...\",\"port\":443,\"path\":\"/v1/chat/completions\",\"auth\":\"Bearer ...\"}\n★注意：`--auth 凭据` 会把凭据带进 /proc/<pid>/cmdline，同机任何进程用 ps 即可读到；\n      更安全的做法：`--config`（JSON 配置，auth 字段）或环境变量 `BSAGENT_AUTH=<凭据>`。" as Ptr
+    spec.footer = "用法: bsagent [--store 存储目录] [--account 账户名] [--ws 工作区根] [--user-root 用户根 --project 项目] [--acp] [--config bsagent.json]\n      [--model 模型名] [--transport http|https] [--host 端点] [--port 端口] [--path 路径] [--auth 凭据]\n      [--cc BS 编译器路径] [--ckb-scan 仓库根] [--profile quick|standard|long] [--allow-tool a,b] [--autonomy 0..4] [--kill-switch] [--idle-once]  盘上没有索引时现扫一棵库树建一份（api_lookup/api_detail 靠它）；--ckb-index 直接复用一份既有索引\nstdin/stdout 运行 ACP JSON-RPC 智能体（initialize/session/new/prompt/cancel/permission/close/ui-event）；\nLLM 接线也可走配置: {\"model\":\"...\",\"transport\":\"http|https\",\"host\":\"...\",\"port\":443,\"path\":\"/v1/chat/completions\",\"auth\":\"Bearer ...\"}\n★注意：`--auth 凭据` 会把凭据带进 /proc/<pid>/cmdline，同机任何进程用 ps 即可读到；\n      更安全的做法：`--config`（JSON 配置，auth 字段）或环境变量 `BSAGENT_AUTH=<凭据>`。" as Ptr
     let rc: I32 = cli_parse(spec as Ptr)
     when rc != 0:
         # hub_cli 的 0 = 继续；-2 = 已打印 --help（正常退出）；-1 = 解析错。
@@ -860,6 +927,14 @@ fn main() -> I32:
             cur = agent_tool_row_next(cur)
         subagent_profile_free(prof)
         ag_errln(hub_format("bsagent: profile=%s（工具白名单已裁剪，含 MCP 动态工具）\n" as Ptr, AG_PROFILE))
+    # --idle-once：不进入 serve，取一个低风险空闲项跑一次就退。
+    when AG_IDLE_ONCE != 0:
+        let iorc: I32 = ag_idle_once(h)
+        host_free(h)
+        mcp_registry_free_all()
+        ckb_default_reset()
+        skill_free_all()
+        return iorc
     when AG_LISTEN > 0:
         host_set_approval(h, ag_ws_pump, 0 as Ptr, ag_ask, h)
         let wsn: I32 = ag_serve_ws(h, AG_LISTEN)

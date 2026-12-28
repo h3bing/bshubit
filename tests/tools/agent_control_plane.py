@@ -426,6 +426,39 @@ def run_idle(agent, port, w):
         stop_agent(proc)
 
 
+def run_idle_once(agent, port, w):
+    # --idle-once：取一个低风险项跑一次，status=0 记 done；高风险项不动。
+    Handler.calls = 0
+    Handler.first = FINAL
+    store = os.path.join(w, "store-idle-once")
+    qdir = os.path.join(store, "alice")
+    os.makedirs(qdir, exist_ok=True)
+    qpath = os.path.join(qdir, "idle_queue.jsonl")
+    with open(qpath, "w", encoding="utf-8") as f:
+        f.write('{"id":"t1","kind":"test","risk":"low","benefit":9,"budget":100,"status":"open","note":"idle once"}\n')
+        f.write('{"id":"t2","kind":"crash","risk":"high","benefit":10,"budget":10,"status":"open","note":"blocked"}\n')
+    proc = start_agent(port, w, "idle-once", ["--idle-once"])
+    try:
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            return "idle-once: 进程未在 30 秒内退出"
+        with open(qpath, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        by_id = {r.get("id"): r for r in rows}
+        print("idle_once.calls=%d t1=%s t2=%s" % (
+            Handler.calls, by_id.get("t1", {}).get("status"), by_id.get("t2", {}).get("status")))
+        if Handler.calls < 1:
+            return "idle-once: mock LLM 没收到 prompt"
+        if by_id.get("t1", {}).get("status") != "done":
+            return "idle-once: t1 未记 done raw=%s" % json.dumps(by_id, ensure_ascii=False)
+        if by_id.get("t2", {}).get("status") != "open":
+            return "idle-once: 高风险 t2 被动了 raw=%s" % json.dumps(by_id, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -456,6 +489,10 @@ def main():
         e5 = run_idle(agent, port, w)
         if e5:
             print("FAIL: " + e5)
+            return 1
+        e6 = run_idle_once(agent, port, w)
+        if e6:
+            print("FAIL: " + e6)
             return 1
         print("RESULT: PASS")
         return 0
