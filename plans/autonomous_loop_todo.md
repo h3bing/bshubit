@@ -501,7 +501,12 @@
   `hub_http_send_raw_secure`；`hub_notify_body_ok` 从错误的 HubKV 强转改为 IR
   取 status/errcode/retcode。`agent_control_plane` 第 9 档实测
   webhook=True、本地 `notify_queue` unacked=1。
-  **仍缺**：审计（问了什么/谁答/何时）、通知去重策略。
+- **完成（2026-12-28，审批审计）**：新增 `L6-app/agent/audit.bs`：
+  每账户 `<store>/<account>/approval_audit.jsonl`；`host_approve` 发帧前记
+  `ask`（request 号 + 问句），`m_session_permission` 记 `answer`（allow/deny），
+  都带毫秒时间戳。`agent_control_plane` 的 approval 档实测审计恰好
+  `["ask","answer"]`，ask 含 `tool=mcp`、answer 为 `allow`。
+  **仍缺**：通知去重策略、审计检索/轮转。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
 
@@ -568,7 +573,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
-- [~] 通知队列/摘要 + notify RPC + tool 接线（AUTO-P4-02；D-66 已消；审计/去重仍缺）
+- [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计（AUTO-P4-02；D-66 已消；去重/检索仍缺）
 - [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -669,7 +674,10 @@
 - **2026-12-28**：D-66 已消。`hub_notify_post_json` 自拼 raw（带 body）走
   `hub_http_send_raw_secure`；`hub_notify_body_ok` 改走 IR（旧代码把 IR model
   强转 HubKV 会崩）。`agent_control_plane` 第 9 档实测 webhook=True、
-  本地 notify_queue unacked=1。审计字段/去重仍缺。
+  本地 notify_queue unacked=1。
+- **2026-12-28**：新增 `audit.bs` 审批审计：ask/answer 各一条（request 号 +
+  问句/allow-deny + 毫秒时间戳）；`agent_control_plane` approval 档实测
+  `["ask","answer"]`，ask 含 `tool=mcp`、answer 为 `allow`。通知去重/审计检索仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。

@@ -288,6 +288,16 @@ def run_approval(agent, port, w):
         print("approval.tool_ran=%s" % hit)
         if not hit:
             return "approval: 第二轮请求里看不到 mcp 工具结果"
+        # P4-02 审计：ask（问了什么）与 answer（allow/deny）各一条。
+        apath = os.path.join(w, "store-approval", "alice", "approval_audit.jsonl")
+        with open(apath, encoding="utf-8") as f:
+            rows = [json.loads(x) for x in f if x.strip()]
+        kinds = [r.get("kind") for r in rows]
+        print("approval.audit=%s" % kinds)
+        if kinds != ["ask", "answer"]:
+            return "approval: 审计应 ask+answer 各一条 raw=%s" % json.dumps(rows, ensure_ascii=False)
+        if "tool=mcp" not in (rows[0].get("detail") or "") or rows[1].get("detail") != "allow":
+            return "approval: 审计内容不对 raw=%s" % json.dumps(rows, ensure_ascii=False)
         return None
     finally:
         stop_agent(proc)
