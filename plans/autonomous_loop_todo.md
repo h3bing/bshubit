@@ -327,7 +327,11 @@
 - **完成（2026-12-28，--idle-loop）**：`bsagent --idle-loop` + `--idle-interval SEC`
   （缺省 30）：反复取低风险项跑，没有可选项时睡 interval 再试；
   `agent_control_plane` 第 7 档实测 2 次 prompt、t1/t2=done、高风险 t3=open。
-  **仍缺**：CPU/token 配额、每日摘要正文、优雅退出（当前外部终止）。
+- **完成（2026-12-28，--idle-max）**：`--idle-max N` 处理满 N 项后正常退出
+  （0/缺省=不限）；第 7 档改为 3 个低风险 + 1 个高风险，实测 2 次 prompt、
+  t1/t2=done、t3/t4=open，进程自行退出。
+  **仍缺**：跨项 token/CPU 配额（当前只有宿主每轮预算）、每日摘要正文、
+  信号优雅退出。
 
 ### [~] AUTO-P2-02 自修复闭环（D-31）
 
@@ -554,7 +558,7 @@
 - [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
-- [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop（AUTO-P2-01；配额/每日摘要仍缺）
+- [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop/--idle-max（AUTO-P2-01；跨项配额/每日摘要仍缺）
 - [~] 修复账本 + 四阶段状态机（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
 - [~] 失败签名聚类/回查（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
@@ -647,6 +651,9 @@
 - **2026-12-28**：`bsagent --idle-loop --idle-interval SEC`：反复取低风险项跑，
   无项时睡 interval 再试；`agent_control_plane` 第 7 档实测 2 次 prompt、
   t1/t2=done、高风险 t3=open。配额/每日摘要/优雅退出仍缺。
+- **2026-12-28**：`bsagent --idle-max N`：处理满 N 项后自行退出（0=不限）；
+  第 7 档改为 3 低 + 1 高，实测 2 次 prompt、t1/t2=done、t3/t4=open。
+  跨项 token/CPU 配额、每日摘要正文、信号优雅退出仍缺。
 - **2026-12-28**：新增 `repair_plan.bs` 四阶段状态机（reproduce→locate→patch→
   verify；复验失败回 locate、到上限 stopped；可挂 fix_ledger 先验）；
   `repair_plan` 案 15 条 PASS。真正跑命令/最小 edit/自动回归/回滚仍缺。

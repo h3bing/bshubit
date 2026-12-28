@@ -460,7 +460,7 @@ def run_idle_once(agent, port, w):
 
 
 def run_idle_loop(agent, port, w):
-    # --idle-loop：反复取低风险项跑；两项都 done 后外部终止，高风险不动。
+    # --idle-loop --idle-max 2：处理满 2 项后自行退出；第 3 个低风险与高风险都不动。
     Handler.calls = 0
     Handler.first = FINAL
     store = os.path.join(w, "store-idle-loop")
@@ -470,29 +470,25 @@ def run_idle_loop(agent, port, w):
     with open(qpath, "w", encoding="utf-8") as f:
         f.write('{"id":"t1","kind":"test","risk":"low","benefit":9,"budget":100,"status":"open","note":"loop one"}\n')
         f.write('{"id":"t2","kind":"debt","risk":"low","benefit":8,"budget":100,"status":"open","note":"loop two"}\n')
-        f.write('{"id":"t3","kind":"crash","risk":"high","benefit":10,"budget":10,"status":"open","note":"blocked"}\n')
-    proc = start_agent(port, w, "idle-loop", ["--idle-loop", "--idle-interval", "1"])
+        f.write('{"id":"t3","kind":"doc","risk":"low","benefit":7,"budget":100,"status":"open","note":"loop three"}\n')
+        f.write('{"id":"t4","kind":"crash","risk":"high","benefit":10,"budget":10,"status":"open","note":"blocked"}\n')
+    proc = start_agent(port, w, "idle-loop", ["--idle-loop", "--idle-interval", "1", "--idle-max", "2"])
     try:
-        end = time.time() + 30.0
-        rows = {}
-        while time.time() < end:
-            try:
-                with open(qpath, encoding="utf-8") as f:
-                    rows = {r.get("id"): r for r in (json.loads(x) for x in f if x.strip())}
-            except Exception:
-                rows = {}
-            if rows.get("t1", {}).get("status") == "done" and rows.get("t2", {}).get("status") == "done":
-                break
-            time.sleep(0.5)
-        print("idle_loop.calls=%d t1=%s t2=%s t3=%s" % (
-            Handler.calls, rows.get("t1", {}).get("status"),
-            rows.get("t2", {}).get("status"), rows.get("t3", {}).get("status")))
-        if Handler.calls < 2:
-            return "idle-loop: mock LLM 调用次数不足（%d）" % Handler.calls
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            return "idle-loop: 进程未在 30 秒内退出"
+        with open(qpath, encoding="utf-8") as f:
+            rows = {r.get("id"): r for r in (json.loads(x) for x in f if x.strip())}
+        print("idle_loop.calls=%d t1=%s t2=%s t3=%s t4=%s" % (
+            Handler.calls, rows.get("t1", {}).get("status"), rows.get("t2", {}).get("status"),
+            rows.get("t3", {}).get("status"), rows.get("t4", {}).get("status")))
+        if Handler.calls != 2:
+            return "idle-loop: 期望 2 次 prompt，实际 %d" % Handler.calls
         if rows.get("t1", {}).get("status") != "done" or rows.get("t2", {}).get("status") != "done":
-            return "idle-loop: 低风险项未全部 done raw=%s" % json.dumps(rows, ensure_ascii=False)
-        if rows.get("t3", {}).get("status") != "open":
-            return "idle-loop: 高风险 t3 被动了 raw=%s" % json.dumps(rows, ensure_ascii=False)
+            return "idle-loop: 前两项未 done raw=%s" % json.dumps(rows, ensure_ascii=False)
+        if rows.get("t3", {}).get("status") != "open" or rows.get("t4", {}).get("status") != "open":
+            return "idle-loop: 第三项/高风险项被动了 raw=%s" % json.dumps(rows, ensure_ascii=False)
         return None
     finally:
         stop_agent(proc)
