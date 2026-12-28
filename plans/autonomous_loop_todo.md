@@ -392,7 +392,9 @@
   降级时按 `AgentTool.risk` 映射动作：DENY 直接拒、ASK 强制走审批回调（不认
   `APPROVE_NONE`/区内免审捷径）。`autonomy_guard` 案 14 条 PASS（L0 写=拒且不落盘、
   L1 写=放行、L2 执行=放行、kill switch 写=拒/读=放行）。
-  **仍缺**：预算/回滚接线、`bsagent --autonomy` CLI 参数。
+  **仍缺**：预算/回滚接线。
+- **完成（2026-12-28，CLI）**：`bsagent --autonomy 0..4` / `--kill-switch` 已接；
+  都不给时保持 L4 默认（旧行为不变）。`--help` 已列出两旗。
 
 ---
 
@@ -477,8 +479,8 @@
 - **验收**：策略表 + 门禁；越权操作被拒；kill switch 生效。
 - **完成（2026-12-28，由 AUTO-P2-06 覆盖）**：`autonomy.bs` 策略表 +
   `tool_guard` 的 `GUARD_AUTONOMY_LEVEL/KILL`：越级动作 DENY、ASK 强制审批、
-  kill switch 只放只读。`autonomy` 31 条 + `autonomy_guard` 14 条 PASS。
-  **仍缺**：`bsagent --autonomy/--kill-switch` CLI 参数、预算/回滚接线。
+  kill switch 只放只读；`bsagent --autonomy/--kill-switch` 已接。
+  `autonomy` 31 条 + `autonomy_guard` 14 条 PASS。**仍缺**：预算/回滚接线。
 
 ---
 
@@ -520,7 +522,7 @@
 - [~] 失败签名聚类/回查（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
-- [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；CLI 仍缺）
+- [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
@@ -612,7 +614,7 @@
 - **2026-12-28**：自治等级接进 `tool_guard`：`GUARD_AUTONOMY_LEVEL/KILL` 默认 L4；
   DENY 直接拒、ASK 强制审批回调；新增 `autonomy_guard` 案 14 条 PASS
   （L0 写=拒且不落盘、L1 写=放行、L2 执行=放行、kill switch 写=拒/读=放行）。
-  预算/回滚/`bsagent --autonomy` CLI 仍缺。
+  `bsagent --autonomy 0..4` / `--kill-switch` 已接（默认 L4 不变）；预算/回滚仍缺。
 - **2026-12-28**：P3-05 标记部分完成（journal/工具事件/幂等键/心跳由 P1-06 覆盖，
   自动重放仍缺）；P4-05 标记完成（策略表/tool_guard/kill switch 由 P2-06 覆盖，
   CLI 参数仍缺）。
