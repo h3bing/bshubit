@@ -338,13 +338,18 @@
   `fix_find_sig` 按签名回查最近同类修复。`fix_ledger` 案 13→18 条 PASS。
 - **关联**：D-31、`plans/self_repair.md`。
 
-### [ ] AUTO-P2-03 自扩展流水线
+### [~] AUTO-P2-03 自扩展流水线
 
 - **任务**：
-  - [ ] 工具包格式：schema + risk + 实现 + 测试 + 沙箱 + 版本。
+  - [~] 工具包格式：schema + risk + 实现 + 测试 + 沙箱 + 版本（manifest/校验已做；沙箱仍缺）。
   - [ ] 生成 → 编译 → 测试 → 注册 → 灰度 → 回滚。
   - [ ] MCP/skill 同形。
 - **验收**：agent 自动生成一个只读工具并通过门禁；注册后可被模型调用；回滚干净。
+- **完成（2026-12-28，manifest 校验）**：新增 `L6-app/agent/tool_package.bs`：
+  `tool_package_validate(root, json, n)` 校验 name/version/description/entry/test/
+  risk/approval/effects/progress，路径必须相对、无 `..`/盘符/反斜杠且文件真实存在；
+  专属错误码 + `tp_err_text`。`tool_package` 案 13 条 PASS。
+  **仍缺**：编译/测试/注册/灰度/回滚流水线，MCP/skill 同形。
 
 ### [ ] AUTO-P2-04 hub 插件合同
 
@@ -510,6 +515,7 @@
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；CLI 仍缺）
+- [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -603,5 +609,9 @@
 - **2026-12-28**：P3-05 标记部分完成（journal/工具事件/幂等键/心跳由 P1-06 覆盖，
   自动重放仍缺）；P4-05 标记完成（策略表/tool_guard/kill switch 由 P2-06 覆盖，
   CLI 参数仍缺）。
+- **2026-12-28**：完成 AUTO-P2-03 的 manifest 校验。新增 `tool_package.bs`：
+  工具包格式（name/version/description/entry/test/risk/approval/effects/progress）
+  + 相对路径/文件存在性校验 + 专属错误码；`tool_package` 案 13 条 PASS。
+  编译/测试/注册/灰度/回滚与 MCP/skill 同形仍缺。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
