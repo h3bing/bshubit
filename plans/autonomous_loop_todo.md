@@ -233,6 +233,21 @@
   `verifier` 案增 5 条（34→39），PASS。仍缺：通用网格导入到 `HubMesh` 的完整
   解析（当前只做验收计数）、材质/UV 验收，留 P1-05b。
 
+### [x] AUTO-P1-05b 网格导入（OBJ/STL/PLY → HubMesh）
+
+- **现状**：`verifier.bs` 新增 `verifier_atof` / `verifier_scan_float` /
+  `verifier_scan_int` / `verifier_obj_import` / `verifier_stl_import` /
+  `verifier_ply_import` / `verifier_mesh_import`：OBJ/STL（ASCII+二进制）/PLY
+  （ASCII）真解析进 `HubMesh`，按 `min_verts/min_tris` 验收。
+- **任务**：
+  - [x] OBJ 顶点/面导入。
+  - [x] STL ASCII + 二进制导入。
+  - [x] PLY ASCII 导入。
+  - [ ] GLB 完整解析进 `HubMesh`（当前只做验收计数）。
+  - [ ] 材质/UV/法线验收。
+- **验收**：`mesh.import:<path>?format=obj&min_verts=3&min_tris=1` 可用；
+  `verifier` 案增 5 条（42→47），PASS。GLB/材质/UV 留 P1-05c。
+
 ### [ ] AUTO-P1-06 长任务断点续跑
 
 - **现状**：session 落盘、task tree 部分持久化；跨进程断点续跑未做。
@@ -420,6 +435,7 @@
 - [x] 图片任务验收（AUTO-P1-03，raster + SVG 图层/元素/包围盒）
 - [x] 视频任务验收（AUTO-P1-04，MP4/MKV/AVI/APNG/GIF 真解码 + 帧/时长/音视频）
 - [x] 3D 任务验收（AUTO-P1-05，OBJ/STL/PLY/GLB 解析 + 顶点/面/网格数）
+- [x] 网格导入（AUTO-P1-05b，OBJ/STL/PLY → HubMesh）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -466,5 +482,8 @@
 - **2026-12-28**：完成 AUTO-P1-07（多模态 `image_url`）。复核发现
   `tool_read.bs:tr_attach` 已实现图片 `USER_RAW` 回灌，`llm_provider` 原样嵌入；
   `agent_llm_min` t4b PASS。D-27 消账。
+- **2026-12-28**：完成 AUTO-P1-05b（网格导入）。`verifier_mesh_import` 真解析
+  OBJ/STL（ASCII+二进制）/PLY（ASCII）进 `HubMesh`，按 min_verts/min_tris 验收；
+  `verifier` 案 42→47 条，PASS。GLB 完整解析/材质/UV 留 P1-05c。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
