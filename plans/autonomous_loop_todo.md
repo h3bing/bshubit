@@ -445,8 +445,10 @@
 - **完成（2026-12-28，supervisord）**：新增 `deploy/bsagent.supervisord.conf`
   （autostart/autorestart/startretries/stopwaitsecs/killasgroup/日志轮转）；
   `tests/bsagent_watchdog.sh` 7→9 条 PASS（autostart/autorestart）。
-  **仍缺**：僵尸回收、优雅退出（当前 trap 只收子进程）、
-  会话/任务从 journal 自动继续（P1-06 只给恢复提示）。
+- **完成（2026-12-28，open turns 读数）**：`journal_open_path` / `journal_scan_open`
+  扫描 `<store>/<account>/journal_*.jsonl`，`system/health` 新增 `open_turns`；
+  `journal` 案 21→23 条 PASS，`agent_host` health 增判线。
+  **仍缺**：僵尸回收、优雅退出、按 open turns 自动重跑（当前只给恢复提示）。
 
 ### [ ] AUTO-P3-02 多会话/多连接
 
@@ -604,7 +606,7 @@
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重 + 审计检索/轮转（AUTO-P4-02；D-66 已消；持久化去重仍缺）
-- [~] watchdog + systemd/supervisord 单元（AUTO-P3-01；僵尸回收/优雅退出仍缺）
+- [~] watchdog + systemd/supervisord 单元 + open turns 读数（AUTO-P3-01；僵尸回收/优雅退出/自动续跑仍缺）
 - [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -728,6 +730,8 @@
   1 次 prompt 后退出、第二项不动。CPU 配额/每日摘要/信号优雅退出仍缺。
 - **2026-12-28**：`idle_summary_line` + `--idle-loop` 退出时打摘要行；
   `idle_scheduler` 案 32→33 条 PASS。「做了什么/改了什么」的每日摘要正文仍缺。
+- **2026-12-28**：`journal_scan_open` + `system/health open_turns`；`journal`
+  案 21→23 条 PASS。自动按 open turns 重跑仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。
