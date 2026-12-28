@@ -497,7 +497,10 @@
   的入参就是任意子目录，传 `<store>/<account>` 或 `<store>/<account>/<session>`
   即只备份该用户/会话；`backup` 案 7→11 条 PASS（只备份 sub/、恢复到另一根、
   a.txt 不出现）。
-  **仍缺**：权限保留、任务续跑演练。
+- **完成（2026-12-28，任务续跑演练）**：新增 `backup_drill` 案 11 条：
+  落一份 session + 一条未闭合 journal → 加密备份 → 删 store → 解密恢复 →
+  `session_open` 读回、`session_count>=1`、id=s1、`journal_scan_open=1`；
+  PASS。**仍缺**：权限保留。
 
 ### [ ] AUTO-P3-07 自更新/灰度/kill switch
 
@@ -622,7 +625,7 @@
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重 + 审计检索/轮转（AUTO-P4-02；D-66 已消；跨队列持久化去重仍缺）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume（AUTO-P3-01；僵尸回收/优雅退出/自动续跑仍缺）
-- [~] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择（AUTO-P3-06；权限/任务续跑演练仍缺）
+- [~] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练（AUTO-P3-06；权限保留仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -754,7 +757,9 @@
 - **2026-12-28**：新增 `backup_enc.bs`（HKDF-SHA256 + AES-256-GCM）；`backup_enc`
   案 7 条 PASS（roundtrip、错口令、改 tag）。
 - **2026-12-28**：`backup_store`/`restore_store` 传子目录即按用户/会话选择；
-  `backup` 案 7→11 条 PASS（只备份 sub/、a.txt 不出现）。权限/任务续跑仍缺。
+  `backup` 案 7→11 条 PASS（只备份 sub/、a.txt 不出现）。
+- **2026-12-28**：`backup_drill` 案 11 条 PASS：加密备份→删 store→解密恢复→
+  `session_open` 读回、`journal_scan_open=1`。权限保留仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。
