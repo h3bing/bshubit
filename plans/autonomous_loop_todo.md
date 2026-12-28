@@ -493,7 +493,11 @@
   文件格式 magic `BSENC001` + salt16 + iv12 + tag16 + ciphertext。
   `backup_enc` 案 7 条 PASS（备份→删源→解密恢复内容一致；错口令失败；
   改 tag 一个字节失败）。
-  **仍缺**：user/session 级选择、权限保留、任务续跑演练。
+- **完成（2026-12-28，user/session 级选择）**：`backup_store`/`restore_store`
+  的入参就是任意子目录，传 `<store>/<account>` 或 `<store>/<account>/<session>`
+  即只备份该用户/会话；`backup` 案 7→11 条 PASS（只备份 sub/、恢复到另一根、
+  a.txt 不出现）。
+  **仍缺**：权限保留、任务续跑演练。
 
 ### [ ] AUTO-P3-07 自更新/灰度/kill switch
 
@@ -618,7 +622,7 @@
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重 + 审计检索/轮转（AUTO-P4-02；D-66 已消；跨队列持久化去重仍缺）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume（AUTO-P3-01；僵尸回收/优雅退出/自动续跑仍缺）
-- [~] store zip 备份/恢复 + AES-GCM 加密（AUTO-P3-06；权限/任务续跑演练仍缺）
+- [~] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择（AUTO-P3-06；权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -748,7 +752,9 @@
 - **2026-12-28**：`nq_dup_within` 改为已 ack 也算，窗口内同通知不重复入队；
   `notify_queue` 案 25→27 条 PASS。跨队列/跨账户持久化去重仍缺。
 - **2026-12-28**：新增 `backup_enc.bs`（HKDF-SHA256 + AES-256-GCM）；`backup_enc`
-  案 7 条 PASS（roundtrip、错口令、改 tag）。权限/任务续跑演练仍缺。
+  案 7 条 PASS（roundtrip、错口令、改 tag）。
+- **2026-12-28**：`backup_store`/`restore_store` 传子目录即按用户/会话选择；
+  `backup` 案 7→11 条 PASS（只备份 sub/、a.txt 不出现）。权限/任务续跑仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。
