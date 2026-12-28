@@ -3,17 +3,20 @@
 # @layer: L6-app/agent
 # @category: agent
 # @description: 每个会话一条 JSONL 追加日志（<store>/<account>/journal_<session>.jsonl），
-#   记录 turn_start / tool / turn_end / resume 事件；只追加、不重写，崩溃后可直接
-#   读回最后一条事件判断「上一次跑到哪」。P1-06 的 journal 底座，先不接编排器。
+#   记录 turn_start / tool_start / tool_end / turn_end / resume 事件；只追加、不重写，
+#   崩溃后按「最后一个 turn_start 是否已被 turn_end 闭合」判断上一次跑到哪，并按
+#   tool 键列出那一轮已经完成的调用，供恢复提示避免重复副作用。
 # @related: L6-app/agent/session.bs, L6-app/agent/orchestrator.bs
-# @ai_keywords: journal, 断点, 续跑, 长任务, session, agent
-# @usage: j = journal_new(store, account, sid); journal_append(j, "{\"t\":\"turn_start\"}"); journal_free(j)
+# @ai_keywords: journal, 断点, 续跑, 长任务, session, agent, 幂等, idempotent
+# @usage: j = journal_new(store, account, sid); journal_append_turn_start(j, 1); journal_free(j)
 # @complexity: small
 # ================================================================
 
 import "core.bs"
 import "L1-base/hub_ptr.bs"
 import "L1-base/hub_text.bs"
+import "L1-base/hub_crc32.bs"
+import "L2-structure/hub_fmt.bs"
 import "L6-app/agent/session.bs"
 
 view Journal:
@@ -72,16 +75,38 @@ fn journal_read(j: Ptr) -> Ptr:
         return 0 as Ptr
     return tool_heap_dup_text(raw)
 
-# 上一轮是否未闭合：最后一条事件是 turn_start ⇒ 1（崩溃/中断），否则 0。
+# 最后一次出现的位置（相对 all 的偏移）；未出现回 -1。
+fn journal_last_of(all: Ptr, n: I32, needle: Ptr) -> I32:
+    when all == 0 as Ptr || needle == 0 as Ptr:
+        return -1
+    let last: I32 = -1
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        let f: I32 = hub_text_find(ptr_add(all, i), needle)
+        when f < 0:
+            break
+        last = i + f
+        i = i + f + 1
+    return last
+
+# 上一轮是否未闭合：最后一个 turn_start 出现在最后一个 turn_end 之后 ⇒ 1。
+# 不能只看「最后一条事件」：崩溃可能发生在某个 tool_start 之后，那时最后一条是
+# tool_start 而不是 turn_start，旧判据会把它当成已闭合而漏掉恢复。
 fn journal_open_turn(j: Ptr) -> I32:
-    let last: Ptr = journal_last_line(j)
-    when last == 0 as Ptr:
+    let all: Ptr = journal_read(j)
+    when all == 0 as Ptr:
         return 0
-    let open: I32 = 0
-    when hub_text_find(last, "{\"t\":\"turn_start\"" as Ptr) >= 0:
-        open = 1
-    tool_heap_free(last)
-    return open
+    let n: I32 = hub_strlen(all)
+    let ts: I32 = journal_last_of(all, n, "{\"t\":\"turn_start\"" as Ptr)
+    let te: I32 = journal_last_of(all, n, "{\"t\":\"turn_end\"" as Ptr)
+    tool_heap_free(all)
+    when ts < 0:
+        return 0
+    when ts > te:
+        return 1
+    return 0
 
 fn journal_append_turn_start(j: Ptr, turn: I32) -> I32:
     return journal_append(j, hub_format("{\"t\":\"turn_start\",\"turn\":%d}" as Ptr, turn) as Ptr)
@@ -91,6 +116,151 @@ fn journal_append_turn_end(j: Ptr, status: I32) -> I32:
 
 fn journal_append_resume(j: Ptr, from: Ptr) -> I32:
     return journal_append(j, hub_format("{\"t\":\"resume\",\"from\":\"%s\"}" as Ptr, from) as Ptr)
+
+# ----------------------------------------------------------------
+# 工具调用键与事件（AUTO-P1-06）
+# 键 = <tool>:<crc32(tool 0x1f args) 的 8 位十六进制>。工具名不含 ':'，参数
+# 只参与哈希，所以键本身是纯 ASCII，写进 JSONL 不需要转义。同一个工具 +
+# 逐字节相同的参数 ⇒ 同一个键；崩溃恢复时按它核对「哪些调用已经落地」，
+# 避免把有副作用的调用再跑一遍。
+# ----------------------------------------------------------------
+
+fn journal_tool_key(name: Ptr, args: Ptr) -> Ptr:
+    when name == 0 as Ptr:
+        return 0 as Ptr
+    let a: Ptr = args
+    when a == 0 as Ptr:
+        a = "" as Ptr
+    let nlen: I32 = hub_strlen(name)
+    let alen: I32 = hub_strlen(a)
+    let buf: Ptr = tool_heap_zero(nlen + 1 + alen + 1 as U64)
+    when buf == 0 as Ptr:
+        return 0 as Ptr
+    ptr_memcpy(buf, name, nlen as U64)
+    ptr_write_u8(ptr_add(buf, nlen), 31 as U8)
+    ptr_memcpy(ptr_add(buf, nlen + 1), a, alen as U64)
+    let h: U32 = hub_crc32(buf, nlen + 1 + alen)
+    tool_heap_free(buf)
+    let hex: Ptr = ptr_calloc(9 as U64, 1 as U64)
+    when hex == 0 as Ptr:
+        return 0 as Ptr
+    fmt_write_hex(hex, 8, h as U64, 8)
+    let key: Ptr = hub_format("%s:%s" as Ptr, name, hex) as Ptr
+    ptr_free(hex)
+    return key
+
+fn journal_append_tool_start(j: Ptr, key: Ptr) -> I32:
+    when j == 0 as Ptr || key == 0 as Ptr:
+        return -1
+    let k: Ptr = fmt_json_esc_alloc(key)
+    let line: Ptr = hub_format("{\"t\":\"tool_start\",\"k\":\"%s\"}" as Ptr, k) as Ptr
+    ptr_free(k)
+    return journal_append(j, line)
+
+fn journal_append_tool_end(j: Ptr, key: Ptr, ok: I32) -> I32:
+    when j == 0 as Ptr || key == 0 as Ptr:
+        return -1
+    let k: Ptr = fmt_json_esc_alloc(key)
+    let line: Ptr = hub_format("{\"t\":\"tool_end\",\"k\":\"%s\",\"ok\":%d}" as Ptr, k, ok) as Ptr
+    ptr_free(k)
+    return journal_append(j, line)
+
+# 行内是否含 needle（按行边界判，不越过 \n）。
+fn journal_line_has(p: Ptr, len: I32, needle: Ptr) -> I32:
+    when p == 0 as Ptr || needle == 0 as Ptr:
+        return 0
+    let off: I32 = hub_text_find(p, needle)
+    when off < 0:
+        return 0
+    when off + hub_strlen(needle) > len:
+        return 0
+    return 1
+
+# 取行内 "k":"..." 的值（Tier-2 堆，调用方 tool_heap_free）；没有回 0。
+fn journal_line_key(p: Ptr, len: I32) -> Ptr:
+    let off: I32 = hub_text_find(p, "\"k\":\"" as Ptr)
+    when off < 0 || off + 5 > len:
+        return 0 as Ptr
+    let s: I32 = off + 5
+    let e: I32 = s
+    loop:
+        when e >= len:
+            break
+        when ptr_read_u8(ptr_add(p, e)) as I32 == 34:
+            break
+        e = e + 1
+    when e >= len || e <= s:
+        return 0 as Ptr
+    let out: Ptr = tool_heap_zero(e - s + 1 as U64)
+    when out == 0 as Ptr:
+        return 0 as Ptr
+    ptr_memcpy(out, ptr_add(p, s), (e - s) as U64)
+    return out
+
+# 最近一轮里**成功完成**（tool_end 且 ok=1）的工具键，换行分隔；没有回 0。
+# 只扫最后一个 turn_start 之后：那正是崩溃/中断那一轮已经落地的调用。
+# 调用方 tool_heap_free。
+fn journal_last_turn_keys(j: Ptr) -> Ptr:
+    let all: Ptr = journal_read(j)
+    when all == 0 as Ptr:
+        return 0 as Ptr
+    let n: I32 = hub_strlen(all)
+    let last: I32 = journal_last_of(all, n, "{\"t\":\"turn_start\"" as Ptr)
+    when last < 0:
+        tool_heap_free(all)
+        return 0 as Ptr
+    let total: I32 = 0
+    let pos: I32 = last
+    loop:
+        when pos >= n:
+            break
+        let e: I32 = pos
+        loop:
+            when e >= n:
+                break
+            when ptr_read_u8(ptr_add(all, e)) as I32 == 10:
+                break
+            e = e + 1
+        when journal_line_has(ptr_add(all, pos), e - pos, "{\"t\":\"tool_end\"" as Ptr) == 1 && journal_line_has(ptr_add(all, pos), e - pos, "\"ok\":1" as Ptr) == 1:
+            let k: Ptr = journal_line_key(ptr_add(all, pos), e - pos)
+            when k != 0 as Ptr:
+                total = total + hub_strlen(k) + 1
+                tool_heap_free(k)
+        pos = e + 1
+    when total <= 0:
+        tool_heap_free(all)
+        return 0 as Ptr
+    let out: Ptr = tool_heap_zero(total)
+    when out == 0 as Ptr:
+        tool_heap_free(all)
+        return 0 as Ptr
+    let w: I32 = 0
+    pos = last
+    loop:
+        when pos >= n:
+            break
+        let e2: I32 = pos
+        loop:
+            when e2 >= n:
+                break
+            when ptr_read_u8(ptr_add(all, e2)) as I32 == 10:
+                break
+            e2 = e2 + 1
+        when journal_line_has(ptr_add(all, pos), e2 - pos, "{\"t\":\"tool_end\"" as Ptr) == 1 && journal_line_has(ptr_add(all, pos), e2 - pos, "\"ok\":1" as Ptr) == 1:
+            let k2: Ptr = journal_line_key(ptr_add(all, pos), e2 - pos)
+            when k2 != 0 as Ptr:
+                let kl: I32 = hub_strlen(k2)
+                ptr_memcpy(ptr_add(out, w), k2, kl as U64)
+                w = w + kl
+                ptr_write_u8(ptr_add(out, w), 10 as U8)
+                w = w + 1
+                tool_heap_free(k2)
+        pos = e2 + 1
+    when w > 0:
+        w = w - 1
+    ptr_write_u8(ptr_add(out, w), 0 as U8)
+    tool_heap_free(all)
+    return out
 
 # 最后一行（不含换行）；空文件回 0。调用方 tool_heap_free。
 fn journal_last_line(j: Ptr) -> Ptr:
@@ -119,3 +289,49 @@ fn journal_last_line(j: Ptr) -> Ptr:
     ptr_memcpy(out, ptr_add(all, start), len as U64)
     tool_heap_free(all)
     return out
+
+# 心跳：长任务每个工具批次写一条，带墙钟毫秒。进程崩溃后心跳停在最后一刻，
+# 外部看门狗可用 journal_last_heartbeat_ms 判断「这条任务多久没动了」。
+fn journal_append_heartbeat(j: Ptr, turn: I32) -> I32:
+    return journal_append(j, hub_format("{\"t\":\"heartbeat\",\"turn\":%d,\"ms\":%lld}" as Ptr, turn, hub_time_millis()) as Ptr)
+
+# 最后一次心跳的毫秒时间戳；没有心跳回 -1。
+fn journal_last_heartbeat_ms(j: Ptr) -> I64:
+    let all: Ptr = journal_read(j)
+    when all == 0 as Ptr:
+        return -1 as I64
+    let n: I32 = hub_strlen(all)
+    let last: I64 = -1 as I64
+    let pos: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let e: I32 = pos
+        loop:
+            when e >= n:
+                break
+            when ptr_read_u8(ptr_add(all, e)) as I32 == 10:
+                break
+            e = e + 1
+        let line: Ptr = ptr_add(all, pos)
+        let len: I32 = e - pos
+        when journal_line_has(line, len, "{\"t\":\"heartbeat\"" as Ptr) == 1:
+            let off: I32 = hub_text_find(line, "\"ms\":" as Ptr)
+            when off >= 0 && off + 5 <= len:
+                let out: Ptr = ptr_calloc(1 as U64, 8 as U64)
+                when out != 0 as Ptr:
+                    hub_text_parse_i64(ptr_add(line, off + 5), out)
+                    last = *(out as *I64)
+                    ptr_free(out)
+        pos = e + 1
+    tool_heap_free(all)
+    return last
+
+# 距最后一次心跳过了多少毫秒；没有心跳/空日志回 -1。看门狗与恢复提示共用。
+fn journal_stale_ms(j: Ptr, now_ms: I64) -> I64:
+    let hb: I64 = journal_last_heartbeat_ms(j)
+    when hb < 0 as I64:
+        return -1 as I64
+    when now_ms <= hb:
+        return 0 as I64
+    return now_ms - hb

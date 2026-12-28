@@ -45,6 +45,7 @@ import "L6-app/agent/verifier.bs"
 import "L6-app/agent/llm/llm_provider.bs"
 import "L6-app/agent/llm/llm_wire.bs"
 import "L6-app/agent/session.bs"
+import "L6-app/agent/journal.bs"
 
 # 外循环专属码：-71 起。LLM_ERR_*（-51..-58）与 BUDGET_ERR_*（-21/-22）在
 # 本函数返回值里原样透传：编排层的判定与上游的判定混在一起，比多两个码更糟
@@ -182,8 +183,12 @@ view OrchCfg:
     plan_auto: U8 @ 224          # 1 = 每轮开头自动执行 delegate/wait/approve 节点
     artifacts_txt: Ptr @ 232     # 本轮产物绝对路径，换行分隔（Tier-2；给 session/prompt 的 artifacts）
     accept:    Ptr @ 240         # 任务声明的验收：<verifier>:<target>，无冒号按 command 处理（Tier-2）
+    # P1-06 工具事件：每次真正执行工具前后各推一条 journal 事件（tool_start/tool_end）。
+    # 0 = 没开（测试/旧行为）；uctx 是宿主指针（借用）。
+    journal_fn: fn(Ptr, Ptr) -> I32 @ 248
+    journal_uctx: Ptr @ 256
 
-const ORCH_CFG_SIZE = 248
+const ORCH_CFG_SIZE = 264
 
 # ----------------------------------------------------------------
 # 一、配置载体
@@ -210,7 +215,7 @@ fn orch_cfg_new(ctx: Ptr, log: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr, g
         route_reads: 0, route_writes: 0, route_batches: 0,
         progress_fn: 0, progress_uctx: 0 as Ptr, artifacts: 0,
         control_fn: 0, control_uctx: 0 as Ptr, plan_auto: 0 as U8, artifacts_txt: 0 as Ptr,
-        accept: 0 as Ptr
+        accept: 0 as Ptr, journal_fn: 0, journal_uctx: 0 as Ptr
     }
     return p
 
@@ -475,6 +480,16 @@ fn orch_cfg_set_control(cfg: Ptr, cb: fn(Ptr, Ptr) -> I32, uctx: Ptr):
     let v: OrchCfg = *(cfg as *OrchCfg)
     v.control_fn = cb
     v.control_uctx = uctx
+    *(cfg as *OrchCfg) = v
+    return
+
+# 挂工具事件钩子（P1-06 journal）。与 set_control 同形：读视图 → 改 → 写回。
+fn orch_cfg_set_journal(cfg: Ptr, cb: fn(Ptr, Ptr) -> I32, uctx: Ptr):
+    when cfg == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    v.journal_fn = cb
+    v.journal_uctx = uctx
     *(cfg as *OrchCfg) = v
     return
 
@@ -1208,6 +1223,11 @@ fn orch_route_stats(cfg: Ptr, out: Ptr):
 
 fn orch_do_calls(cfg: Ptr, calls: Ptr) -> I32:
     let v: OrchCfg = *(cfg as *OrchCfg)
+    # P1-06 心跳：每个工具批次一条，带墙钟毫秒。任务卡在某次工具里时，
+    # 最后一条心跳的时间就是「还活着」的最后一个证据。
+    when v.journal_fn != 0:
+        v.journal_fn(v.journal_uctx,
+            hub_format("{\"t\":\"heartbeat\",\"turn\":%d,\"ms\":%lld}" as Ptr, v.turns, hub_time_millis()) as Ptr)
     # T13 路由雏形：扫一遍分类，执行仍按序等结果（并行化是将来）
     orch_route_scan(cfg, calls)
     let cur: Ptr = calls
@@ -1290,11 +1310,25 @@ fn orch_do_calls(cfg: Ptr, calls: Ptr) -> I32:
                     hub_format("计划节点强制：当前可做节点是 %s（produce %s）。先用 write/edit 落盘，或 plan 重报。" as Ptr,
                                (*(nx as *TaskNode)).id, (*(nx as *TaskNode)).produced) as Ptr)
             else:
+                # P1-06 journal：只记**真的执行**的调用（收敛守卫/计划强制拦下的不算），
+                # 键 = 工具名 + 参数哈希；崩溃恢复时按已完成的键避免重复副作用。
+                let jkey: Ptr = 0 as Ptr
+                when v.journal_fn != 0:
+                    jkey = journal_tool_key(name, rawargs)
+                    when jkey != 0 as Ptr:
+                        v.journal_fn(v.journal_uctx,
+                            hub_format("{\"t\":\"tool_start\",\"k\":\"%s\",\"n\":\"%s\"}" as Ptr, jkey, name) as Ptr)
                 # 原始 JSON 交给工具层：MCP 逐工具行要保留嵌套参数，
                 # ToolArgs 只保标量，不能拿它重建 MCP 的 arguments。
                 tool_ctx_set_raw_args(v.ctx, rawargs)
                 r = tool_guard_invoke(v.ctx, name, args)
                 tool_ctx_set_raw_args(v.ctx, 0 as Ptr)
+                when jkey != 0 as Ptr:
+                    let jok: I32 = 0
+                    when r != 0 as Ptr && (*(r as *ToolResult)).ok != 0:
+                        jok = 1
+                    v.journal_fn(v.journal_uctx,
+                        hub_format("{\"t\":\"tool_end\",\"k\":\"%s\",\"ok\":%d}" as Ptr, jkey, jok) as Ptr)
             # guard 判非 OK = 工具调用没有执行，计入 T14 TOOL 档
             when r != 0 && ((*(r as *ToolResult)).ok == 0):
                 orch_fail_add(cfg, ORCH_FAIL_TOOL)

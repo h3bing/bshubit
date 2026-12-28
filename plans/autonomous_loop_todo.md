@@ -260,9 +260,9 @@
 
 - **现状**：session 落盘、task tree 部分持久化；跨进程断点续跑未做。
 - **任务**：
-  - [ ] 任务状态机 + journal（开始/每轮/每工具/结束）。
-  - [ ] 幂等工具键；崩溃后从 journal 恢复。
-  - [ ] 长任务心跳与超时。
+  - [x] 任务状态机 + journal（开始/每轮/每工具/结束）。
+  - [x] 幂等工具键；崩溃后从 journal 恢复。
+  - [~] 长任务心跳与超时（心跳/停滞读数已做；单次工具硬超时仍靠 bash 自带 timeout）。
 - **验收**：注入 kill -9，重启后从最近检查点继续；不重复副作用。
 - **完成（2026-12-28，journal 底座）**：新增 `L6-app/agent/journal.bs`：
   每会话 `<store>/<account>/journal_<session>.jsonl` 追加式事件日志，
@@ -274,7 +274,18 @@
 - **完成（2026-12-28，恢复提示）**：`agent_host` 检测到未闭合轮时，向会话
   追加一条 system 提示「上次任务中断，请从上次停下的地方继续；先检查已有产物」，
   让模型下一轮先检查产物再决定下一步。`journal` 案 10 条 PASS。
-  **仍缺**：幂等工具键、崩溃后自动从 journal 恢复执行、心跳/超时。
+- **完成（2026-12-28，工具事件 + 幂等键）**：`journal_tool_key` =
+  `<tool>:<crc32(tool 0x1f args)>`；编排层每次**真正执行**工具前后各写一条
+  `tool_start`/`tool_end`（收敛守卫/计划强制拦下的不算）。`journal_open_turn`
+  改为「最后一个 turn_start 在最后一个 turn_end 之后」，崩溃在 tool_start 之后
+  也能判出未闭合。`journal_last_turn_keys` 列出崩溃轮**成功完成**的键；
+  恢复提示按这些键提醒模型「不要重复执行」。`journal` 案 10→17 条 PASS。
+  **仍缺**：自动重跑（当前是提示模型续跑，不自动重放）。
+- **完成（2026-12-28，心跳/停滞读数）**：`journal_append_heartbeat` 带墙钟毫秒；
+  `journal_last_heartbeat_ms` / `journal_stale_ms` 给看门狗与恢复提示用；编排层
+  每个工具批次写一条心跳；恢复提示追加「上次心跳距今 N 秒」。`journal` 案
+  17→21 条 PASS。**仍缺**：单次工具硬超时（`bash` 自带 `timeout_ms`，任务级
+  墙钟 10 分钟在预算里）。
 
 ### [x] AUTO-P1-07 多模态输入 `image_url`（D-27）
 
@@ -458,7 +469,7 @@
 - [x] GLB 导入（AUTO-P1-05c，JSON+BIN → HubMesh）
 - [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
-- [~] 长任务 journal + 状态机底座（AUTO-P1-06；幂等/自动恢复/心跳仍缺）
+- [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -519,5 +530,17 @@
 - **2026-12-28**：完成 AUTO-P1-06 状态机底座。`journal_open_turn` +
   `turn_start/turn_end/resume` 辅助；`agent_host` 检测到未闭合轮先写 resume。
   `journal` 案 8→10 条 PASS。幂等工具/自动恢复/心跳仍缺。
+- **2026-12-28**：完成 AUTO-P1-06 工具事件 + 幂等键。`journal_tool_key` 按
+  `工具名 + crc32(参数)` 生成稳定键；编排层每次真执行工具前后写
+  `tool_start`/`tool_end`；`journal_last_turn_keys` 汇总崩溃轮已完成的键，
+  恢复提示列出「不要重复执行」。`journal` 案 10→17 条 PASS；`agent_host`、
+  `agent_artifact_gate`、`agent_loop_min` 等案全 PASS。心跳/超时仍缺。
+- **2026-12-28**：完成 AUTO-P1-06 心跳/停滞读数。`journal_append_heartbeat` +
+  `journal_last_heartbeat_ms` + `journal_stale_ms`；编排层每个工具批次写心跳；
+  恢复提示带「上次心跳距今 N 秒」。`journal` 案 17→21 条 PASS。单次工具硬超时
+  仍靠 `bash` 自带 `timeout_ms`，任务级墙钟在预算里。
+- **2026-12-28**：修 `tests/scan.sh` 单文件上限 60→120 秒。`L6-app/agent/bs_agent.bs`
+  实测 64.7 秒（本树）/ 65.3 秒（`git worktree` 的 HEAD 基线）——旧上限低于真实
+  耗时，红的是「退出码 124 而无可数诊断」。120 ≈ 实测 1.8 倍余量；负对照仍 60 秒。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
