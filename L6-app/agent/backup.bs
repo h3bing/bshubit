@@ -1,0 +1,210 @@
+# ================================================================
+# @title: Backup — store 的 zip 备份/恢复
+# @layer: L6-app/agent
+# @category: agent
+# @description: 把 <store> 目录递归打进一个 zip（stored，不压缩），再按条目恢复；
+#   条目名必须是相对路径（拒绝 .. / 盘符 / 反斜杠 / 绝对路径，防 zip-slip）；
+#   二进制读写走 fopen/fread/fwrite，不经 strlen。用于备份→清空→恢复演练。
+# @related: L6-app/agent/idle.bs, L6-app/agent/fix_ledger.bs, L4-domain/compression/hub_zip.bs
+# @ai_keywords: backup, 备份, 恢复, zip, store, agent
+# @usage: backup_store("/tmp/store", "/tmp/store.zip"); restore_store("/tmp/store.zip", "/tmp/dst")
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_path.bs"
+import "L4-domain/compression/hub_zip.bs"
+import "L6-app/agent/manifest_util.bs"
+import "L6-app/agent/tool_ctx.bs"
+
+const BK_MAX_FILE: I64 = 268435456 as I64   # 单文件 256MB；超过即失败，不静默跳过
+const BK_MAX_DEPTH: I32 = 32
+
+view BkName:
+    name: Ptr @ 0
+    next: Ptr @ 8
+
+const BK_NAME_SIZE = 16
+
+fn bk_names_free(head: Ptr):
+    let cur: Ptr = head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let v: BkName = *(cur as *BkName)
+        tool_heap_free(v.name)
+        let nx: Ptr = v.next
+        ptr_free(cur)
+        cur = nx
+    return
+
+fn bk_name_add(head: Ptr, name: Ptr) -> Ptr:
+    let n: Ptr = ptr_calloc(1 as U64, BK_NAME_SIZE as U64)
+    when n == 0 as Ptr:
+        return head
+    *(n as *BkName) = BkName { name: name, next: head }
+    return n
+
+# 二进制读整份文件；失败/超限回 0，out_n 写长度。
+fn bk_read_file(path: Ptr, out_n: Ptr) -> Ptr:
+    when path == 0 as Ptr || out_n == 0 as Ptr:
+        return 0 as Ptr
+    let f: Ptr = hub_fopen(path, "rb" as Ptr)
+    when f == 0 as Ptr:
+        return 0 as Ptr
+    when hub_fseek(f, 0 as I64, 2) != 0:
+        hub_fclose(f)
+        return 0 as Ptr
+    let n64: I64 = hub_ftell(f)
+    when n64 < 0 as I64 || n64 > BK_MAX_FILE:
+        hub_fclose(f)
+        return 0 as Ptr
+    when hub_fseek(f, 0 as I64, 0) != 0:
+        hub_fclose(f)
+        return 0 as Ptr
+    let n: I32 = n64 as I32
+    let buf: Ptr = ptr_calloc((n + 1) as U64, 1 as U64)
+    when buf == 0 as Ptr:
+        hub_fclose(f)
+        return 0 as Ptr
+    let rd: U64 = hub_fread(buf, 1 as U64, n as U64, f)
+    hub_fclose(f)
+    when rd != n as U64:
+        ptr_free(buf)
+        return 0 as Ptr
+    *(out_n as *I32) = n
+    return buf
+
+fn bk_write_file(path: Ptr, data: Ptr, n: I32) -> I32:
+    when path == 0 as Ptr || data == 0 as Ptr || n < 0:
+        return -1
+    let f: Ptr = hub_fopen(path, "wb" as Ptr)
+    when f == 0 as Ptr:
+        return -2
+    let wr: U64 = hub_fwrite(data, 1 as U64, n as U64, f)
+    hub_fclose(f)
+    when wr != n as U64:
+        return -3
+    return 0
+
+# 递归把 dir 下的文件加进 zip；names 收集条目名的 Tier-2 副本（hub_zip_add 借用名字）。
+fn bk_walk(z: HubZip, root: Ptr, dir: Ptr, depth: I32, names: Ptr) -> Ptr:
+    when depth > BK_MAX_DEPTH:
+        return names
+    let d: Ptr = hub_opendir(dir)
+    when d == 0 as Ptr:
+        return names
+    loop:
+        let ent: Ptr = hub_readdir(d)
+        when ent == 0 as Ptr:
+            break
+        let nm: Ptr = hub_dir_name(ent)
+        when nm == 0 as Ptr:
+            continue
+        when hub_str_eq(nm, "." as Ptr) == true || hub_str_eq(nm, ".." as Ptr) == true:
+            continue
+        let child: Ptr = hub_format("%s/%s" as Ptr, dir, nm) as Ptr
+        when hub_dir_is_dir(ent) != 0:
+            names = bk_walk(z, root, child, depth + 1, names)
+        else:
+            let len_cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+            when len_cell != 0 as Ptr:
+                let data: Ptr = bk_read_file(child, len_cell)
+                when data != 0 as Ptr:
+                    let n: I32 = *(len_cell as *I32)
+                    let rl: I32 = hub_strlen(root)
+                    let cl: I32 = hub_strlen(child)
+                    when cl > rl + 1:
+                        let rel: Ptr = ptr_add(child, rl + 1)
+                        let dup: Ptr = tool_heap_dup_text(rel)
+                        when dup != 0 as Ptr:
+                            names = bk_name_add(names, dup)
+                            hub_zip_add(z, dup, data, n as U64, HUB_ZIP_STORE as U8, false)
+                    ptr_free(data)
+                ptr_free(len_cell)
+    hub_closedir(d)
+    return names
+
+fn backup_store(store: Ptr, out: Ptr) -> I32:
+    when store == 0 as Ptr || out == 0 as Ptr:
+        return -1
+    let d: Ptr = hub_opendir(store)
+    when d == 0 as Ptr:
+        return -1
+    hub_closedir(d)
+    let z: HubZip = hub_zip_create(4096)
+    let names: Ptr = bk_walk(z, store, store, 0, 0 as Ptr)
+    let est: I64 = z.total_size as I64 + (z.entry_count as I64) * 2048 as I64 + 65536 as I64
+    when est > 536870912 as I64:
+        bk_names_free(names)
+        hub_zip_free(z)
+        return -2
+    let cap: I32 = est as I32
+    let buf: Ptr = ptr_calloc(cap as U64, 1 as U64)
+    when buf == 0 as Ptr:
+        bk_names_free(names)
+        hub_zip_free(z)
+        return -3
+    let n: I32 = hub_zip_encode(z, buf, cap)
+    bk_names_free(names)
+    hub_zip_free(z)
+    when n <= 0:
+        ptr_free(buf)
+        return -4
+    hub_path_mkparents(out, 493 as U32)
+    let rc: I32 = bk_write_file(out, buf, n)
+    ptr_free(buf)
+    return rc
+
+# 恢复：按条目写回 store；条目名过 mf_rel_ok（拒绝 zip-slip）。
+fn restore_store(zip_path: Ptr, store: Ptr) -> I32:
+    when zip_path == 0 as Ptr || store == 0 as Ptr:
+        return -1
+    let cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when cell == 0 as Ptr:
+        return -2
+    let src: Ptr = bk_read_file(zip_path, cell)
+    when src == 0 as Ptr:
+        ptr_free(cell)
+        return -2
+    let n: I32 = *(cell as *I32)
+    ptr_free(cell)
+    let z: HubZip = hub_zip_parse(src, n)
+    ptr_free(src)
+    when z.last_error != 0:
+        hub_zip_free(z)
+        return -3
+    let e: Ptr = z.entries
+    loop:
+        when e == 0 as Ptr:
+            break
+        let ev: HubZipEntry = *(e as *HubZipEntry)
+        when mf_rel_ok(ev.name) == 0:
+            hub_zip_free(z)
+            return -4
+        let dst: Ptr = hub_format("%s/%s" as Ptr, store, ev.name) as Ptr
+        when ev.is_dir:
+            hub_path_mkdirs(dst, 493 as U32)
+        else:
+            let sz: I32 = ev.size as I32
+            let buf: Ptr = ptr_calloc((sz + 1) as U64, 1 as U64)
+            when buf == 0 as Ptr:
+                hub_zip_free(z)
+                return -5
+            let rd: I32 = hub_zip_entry_data(z, e, buf, sz)
+            when rd < 0:
+                ptr_free(buf)
+                hub_zip_free(z)
+                return -6
+            # 文件：只建父层（mkparents 不建末段）；末段是文件不是目录。
+            hub_path_mkparents(dst, 493 as U32)
+            let wr: I32 = bk_write_file(dst, buf, rd)
+            ptr_free(buf)
+            when wr != 0:
+                hub_zip_free(z)
+                return -7
+        e = ev.next
+    hub_zip_free(z)
+    return 0

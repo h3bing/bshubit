@@ -445,10 +445,16 @@
   `journal_last_turn_keys` 已完成清单、心跳/停滞读数。**仍缺**：崩溃后自动重放
   （当前是提示模型续跑，不自动重放）。
 
-### [ ] AUTO-P3-06 备份/恢复
+### [~] AUTO-P3-06 备份/恢复
 
 - **任务**：store/user/session 备份；恢复演练；加密/权限。
 - **验收**：备份 → 清空 → 恢复 → 会话可读、任务可续。
+- **完成（2026-12-28，zip 备份/恢复）**：新增 `L6-app/agent/backup.bs`：
+  `backup_store(store, out)` 递归把 store 打进 stored zip（二进制读写，
+  单文件上限 256MB）；`restore_store(zip, store)` 按条目恢复，条目名过
+  `mf_rel_ok` 拒绝 `..`/绝对路径/盘符/反斜杠（防 zip-slip）。
+  `backup` 案 7 条 PASS（备份→删源→恢复内容一致；坏 zip/不存在源报错）。
+  **仍缺**：user/session 级选择、加密、权限保留、任务续跑演练。
 
 ### [ ] AUTO-P3-07 自更新/灰度/kill switch
 
@@ -546,6 +552,7 @@
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [~] 通知队列/摘要（AUTO-P4-02；宿主/工具接线与审计仍缺）
+- [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -633,6 +640,9 @@
 - **2026-12-28**：新增 `notify_queue.bs` 通知队列/摘要（decision/approval/failure；
   add/ack/count/digest/since；原子落盘、坏行跳过）；`notify_queue` 案 18 条 PASS。
   与宿主/工具的通知接线、审计仍缺。
+- **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
+  `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
+  加密/权限/任务续跑演练仍缺。
 - **2026-12-28**：完成 AUTO-P2-02 的 fix ledger 底座。新增 `fix_ledger.bs`：
   每账户 JSONL 修复账本（症状/根因/补丁/验证 + 毫秒时间戳），关键词从后往前
   回查最近一次同类修复；`fix_ledger` 案 13 条 PASS。隔离 worktree/沙箱、
