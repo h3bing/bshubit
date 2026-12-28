@@ -626,5 +626,9 @@
   （name/version/abi/entry/capabilities/risk）+ 共用 `manifest_util.bs`；
   `hub_plugin` 案 12 条 PASS。动态加载/卸载/热更新/回滚、沙箱/配额、
   能力发现与 conformance 仍缺。
+- **2026-12-28**：修 `agent_ui_stream` 的 `OrchCfg` 字面量（补 `accept`/
+  `journal_fn`/`journal_uctx`）——P1-01/P1-06 加字段后该栈上视图构造没跟上，
+  全量 `run.sh` 唯一一红；单案复跑 PASS。全量套件在本机 30 分钟未跑完
+  （超时被杀），agent 子集另跑。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
