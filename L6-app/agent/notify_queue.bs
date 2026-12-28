@@ -1,0 +1,316 @@
+# ================================================================
+# @title: NotifyQueue — 通知队列与摘要（决策/授权/失败三级）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 每账户一条 JSONL 通知队列（<store>/<account>/notify_queue.jsonl）：
+#   add / ack / count / digest；digest 只列未确认项，按 decision→approval→failure
+#   分组，供每日摘要与审计。原子落盘；坏行跳过；本模块不发网络请求。
+# @related: L6-app/agent/idle.bs, L6-app/agent/fix_ledger.bs, L6-app/agent/tools/tool_notify.bs
+# @ai_keywords: notify, 通知, 队列, 摘要, digest, 审计, agent
+# @usage: q = nq_new(store, account); nq_add(q, "n1", "failure", "test", "t", "b", 0); nq_save(q); nq_free(q)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L2-structure/hub_ir.bs"
+import "L2-structure/hub_fmt.bs"
+import "L4-domain/codec/document/json.bs"
+import "L6-app/agent/session.bs"
+
+view NotifyRow:
+    id: Ptr @ 0
+    ts: I64 @ 8
+    level: Ptr @ 16
+    kind: Ptr @ 24
+    title: Ptr @ 32
+    body: Ptr @ 40
+    ack: I32 @ 48
+    next: Ptr @ 56
+
+const NOTIFY_ROW_SIZE = 64
+
+view NotifyQueue:
+    path: Ptr @ 0
+    head: Ptr @ 8
+    tail: Ptr @ 16
+    count: I32 @ 24
+
+const NOTIFY_QUEUE_SIZE = 32
+
+fn nq_dup(s: Ptr) -> Ptr:
+    when s == 0 as Ptr:
+        return tool_heap_dup_text("" as Ptr)
+    return tool_heap_dup_text(s)
+
+fn nq_text(a: Ptr, root: U64, key: Ptr) -> Ptr:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0 as U64 || ir_kind(a, h) != IR_KIND_TEXT:
+        return 0 as Ptr
+    return ir_text_of(a, h)
+
+fn nq_int(a: Ptr, root: U64, key: Ptr, def: I64) -> I64:
+    let h: U64 = ir_map_find(a, root, key)
+    when h == 0 as U64 || ir_kind(a, h) != IR_KIND_INT:
+        return def
+    return ir_int_of(a, h)
+
+fn nq_row_free(r: Ptr):
+    when r == 0 as Ptr:
+        return
+    let v: NotifyRow = *(r as *NotifyRow)
+    tool_heap_free(v.id)
+    tool_heap_free(v.level)
+    tool_heap_free(v.kind)
+    tool_heap_free(v.title)
+    tool_heap_free(v.body)
+    tool_heap_free(r)
+    return
+
+fn nq_append_row(q: Ptr, r: Ptr):
+    let qv: NotifyQueue = *(q as *NotifyQueue)
+    when qv.tail == 0 as Ptr:
+        qv.head = r
+    else:
+        let tv: NotifyRow = *(qv.tail as *NotifyRow)
+        tv.next = r
+        *(qv.tail as *NotifyRow) = tv
+    qv.tail = r
+    qv.count = qv.count + 1
+    *(q as *NotifyQueue) = qv
+    return
+
+fn nq_parse_line(q: Ptr, line: Ptr, len: I32) -> I32:
+    when q == 0 as Ptr || line == 0 as Ptr || len <= 0:
+        return -1
+    let m: Ptr = json_decode(line, len)
+    when m == 0 as Ptr:
+        return -1
+    let a: Ptr = ir_model_arena(m)
+    let rt: U64 = ir_model_root(m)
+    when ir_kind(a, rt) != IR_KIND_MAP:
+        ir_model_free(m)
+        ptr_free(m)
+        return -1
+    let id: Ptr = nq_text(a, rt, "id" as Ptr)
+    when id == 0 as Ptr || hub_strlen(id) == 0:
+        ir_model_free(m)
+        ptr_free(m)
+        return -1
+    let r: Ptr = tool_heap_zero(NOTIFY_ROW_SIZE)
+    when r == 0 as Ptr:
+        ir_model_free(m)
+        ptr_free(m)
+        return -1
+    let v: NotifyRow = *(r as *NotifyRow)
+    v.id = tool_heap_dup_text(id)
+    v.ts = nq_int(a, rt, "ts" as Ptr, 0 as I64)
+    v.level = nq_dup(nq_text(a, rt, "level" as Ptr))
+    v.kind = nq_dup(nq_text(a, rt, "kind" as Ptr))
+    v.title = nq_dup(nq_text(a, rt, "title" as Ptr))
+    v.body = nq_dup(nq_text(a, rt, "body" as Ptr))
+    v.ack = nq_int(a, rt, "ack" as Ptr, 0 as I64) as I32
+    v.next = 0 as Ptr
+    *(r as *NotifyRow) = v
+    ir_model_free(m)
+    ptr_free(m)
+    nq_append_row(q, r)
+    return 0
+
+fn nq_load(q: Ptr) -> I32:
+    let qv: NotifyQueue = *(q as *NotifyQueue)
+    let all: Ptr = hub_readfile(qv.path)
+    when all == 0 as Ptr:
+        return 0
+    let n: I32 = hub_strlen(all)
+    let pos: I32 = 0
+    loop:
+        when pos >= n:
+            break
+        let e: I32 = pos
+        loop:
+            when e >= n:
+                break
+            when ptr_read_u8(ptr_add(all, e)) as I32 == 10:
+                break
+            e = e + 1
+        let start: I32 = pos
+        let end: I32 = e
+        when end > start && ptr_read_u8(ptr_add(all, end - 1)) as I32 == 13:
+            end = end - 1
+        loop:
+            when start >= end:
+                break
+            let c0: I32 = ptr_read_u8(ptr_add(all, start)) as I32
+            when c0 != 32 && c0 != 9:
+                break
+            start = start + 1
+        when start < end && ptr_read_u8(ptr_add(all, start)) as I32 != 35:
+            nq_parse_line(q, ptr_add(all, start), end - start)
+        pos = e + 1
+    return 0
+
+fn nq_new(store: Ptr, account: Ptr) -> Ptr:
+    when store == 0 as Ptr || account == 0 as Ptr:
+        return 0 as Ptr
+    let dir: Ptr = hub_format("%s/%s" as Ptr, store, account) as Ptr
+    when dir == 0 as Ptr:
+        return 0 as Ptr
+    sess_mkpath(dir)
+    hub_mkdir(dir, 493 as U32)
+    let p: Ptr = hub_format("%s/notify_queue.jsonl" as Ptr, dir) as Ptr
+    when p == 0 as Ptr:
+        return 0 as Ptr
+    let q: Ptr = tool_heap_zero(NOTIFY_QUEUE_SIZE)
+    when q == 0 as Ptr:
+        return 0 as Ptr
+    let v: NotifyQueue = *(q as *NotifyQueue)
+    v.path = tool_heap_dup_text(p)
+    v.head = 0 as Ptr
+    v.tail = 0 as Ptr
+    v.count = 0
+    *(q as *NotifyQueue) = v
+    nq_load(q)
+    return q
+
+fn nq_free(q: Ptr):
+    when q == 0 as Ptr:
+        return
+    let v: NotifyQueue = *(q as *NotifyQueue)
+    let cur: Ptr = v.head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: NotifyRow = *(cur as *NotifyRow)
+        let nx: Ptr = r.next
+        nq_row_free(cur)
+        cur = nx
+    tool_heap_free(v.path)
+    tool_heap_free(q)
+    return
+
+fn nq_count(q: Ptr) -> I32:
+    when q == 0 as Ptr:
+        return 0
+    return (*(q as *NotifyQueue)).count
+
+fn nq_find(q: Ptr, id: Ptr) -> Ptr:
+    when q == 0 as Ptr || id == 0 as Ptr:
+        return 0 as Ptr
+    let cur: Ptr = (*(q as *NotifyQueue)).head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: NotifyRow = *(cur as *NotifyRow)
+        when hub_str_eq(r.id, id) == true:
+            return cur
+        cur = r.next
+    return 0 as Ptr
+
+fn nq_add(q: Ptr, id: Ptr, level: Ptr, kind: Ptr, title: Ptr, body: Ptr, ts: I64) -> I32:
+    when q == 0 as Ptr || id == 0 as Ptr || hub_strlen(id) == 0:
+        return -1
+    when nq_find(q, id) != 0 as Ptr:
+        return -2
+    let r: Ptr = tool_heap_zero(NOTIFY_ROW_SIZE)
+    when r == 0 as Ptr:
+        return -3
+    let v: NotifyRow = *(r as *NotifyRow)
+    v.id = tool_heap_dup_text(id)
+    v.ts = ts
+    when v.ts <= 0 as I64:
+        v.ts = hub_time_millis()
+    v.level = nq_dup(level)
+    v.kind = nq_dup(kind)
+    v.title = nq_dup(title)
+    v.body = nq_dup(body)
+    v.ack = 0
+    v.next = 0 as Ptr
+    *(r as *NotifyRow) = v
+    nq_append_row(q, r)
+    return 0
+
+fn nq_ack(q: Ptr, id: Ptr) -> I32:
+    let r: Ptr = nq_find(q, id)
+    when r == 0 as Ptr:
+        return -1
+    let v: NotifyRow = *(r as *NotifyRow)
+    v.ack = 1
+    *(r as *NotifyRow) = v
+    return 0
+
+# ack<0 = 全部；0 = 未确认；1 = 已确认。
+fn nq_count_ack(q: Ptr, ack: I32) -> I32:
+    when q == 0 as Ptr:
+        return 0
+    let n: I32 = 0
+    let cur: Ptr = (*(q as *NotifyQueue)).head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: NotifyRow = *(cur as *NotifyRow)
+        when ack < 0 || r.ack == ack:
+            n = n + 1
+        cur = r.next
+    return n
+
+# 把某一 level 的未确认项追加到 out（SAL 串）；返回新的 out。
+fn nq_digest_level(q: Ptr, level: Ptr, since_ms: I64, out: Ptr) -> Ptr:
+    let cur: Ptr = (*(q as *NotifyQueue)).head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: NotifyRow = *(cur as *NotifyRow)
+        when r.ack == 0 && r.ts >= since_ms && hub_str_eq(r.level, level) == true:
+            out = hub_format("%s[%s] %s: %s\n" as Ptr, out, r.level, r.title, r.body) as Ptr
+        cur = r.next
+    return out
+
+# 未确认且 ts >= since 的项，按 decision→approval→failure 分组；返回 SAL 串。
+fn nq_digest(q: Ptr, since_ms: I64) -> Ptr:
+    when q == 0 as Ptr:
+        return "" as Ptr
+    let out: Ptr = "" as Ptr
+    out = nq_digest_level(q, "decision" as Ptr, since_ms, out)
+    out = nq_digest_level(q, "approval" as Ptr, since_ms, out)
+    out = nq_digest_level(q, "failure" as Ptr, since_ms, out)
+    return out
+
+fn nq_row_json(r: Ptr) -> Ptr:
+    let v: NotifyRow = *(r as *NotifyRow)
+    let id: Ptr = fmt_json_esc_alloc(v.id)
+    let level: Ptr = fmt_json_esc_alloc(v.level)
+    let kind: Ptr = fmt_json_esc_alloc(v.kind)
+    let title: Ptr = fmt_json_esc_alloc(v.title)
+    let body: Ptr = fmt_json_esc_alloc(v.body)
+    let line: Ptr = hub_format("{\"id\":\"%s\",\"ts\":%lld,\"level\":\"%s\",\"kind\":\"%s\",\"title\":\"%s\",\"body\":\"%s\",\"ack\":%d}" as Ptr,
+                               id, v.ts, level, kind, title, body, v.ack) as Ptr
+    ptr_free(id)
+    ptr_free(level)
+    ptr_free(kind)
+    ptr_free(title)
+    ptr_free(body)
+    return line
+
+fn nq_save(q: Ptr) -> I32:
+    when q == 0 as Ptr:
+        return -1
+    let v: NotifyQueue = *(q as *NotifyQueue)
+    let out: Ptr = "" as Ptr
+    let cur: Ptr = v.head
+    loop:
+        when cur == 0 as Ptr:
+            break
+        let r: NotifyRow = *(cur as *NotifyRow)
+        out = hub_text_cat2(out, nq_row_json(cur))
+        out = hub_text_cat2(out, "\n" as Ptr)
+        cur = r.next
+    let tmp: Ptr = hub_format("%s.tmp.%d" as Ptr, v.path, hub_getpid()) as Ptr
+    let ok: Bool = hub_writefile(tmp, out)
+    when ok == false:
+        return -2
+    when hub_rename(tmp, v.path) != 0:
+        hub_unlink(tmp)
+        return -3
+    return 0

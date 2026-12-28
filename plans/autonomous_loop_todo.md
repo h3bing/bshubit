@@ -469,10 +469,16 @@
 - **任务**：问题/选项/超时/紧急度；pending 状态；回答后继续；超时升级/放弃。
 - **验收**：`tests/cases/ask_user.bs`；CLI/GUI/WS 三通道都能答。
 
-### [ ] AUTO-P4-02 通知/摘要/审计
+### [~] AUTO-P4-02 通知/摘要/审计
 
 - **任务**：通知队列；分级（决策/授权/失败）；digest；审计（问了什么/谁答/何时）。
 - **验收**：通知不丢、不重复；摘要可读；审计可查。
+- **完成（2026-12-28，队列/摘要底座）**：新增 `L6-app/agent/notify_queue.bs`：
+  每账户 `<store>/<account>/notify_queue.jsonl`；`nq_add`（id 去重）、
+  `nq_ack`、`nq_count_ack`、`nq_digest(since)`（只列未确认，按
+  decision→approval→failure 分组，支持 since）、原子落盘、坏行跳过。
+  `notify_queue` 案 18 条 PASS。**仍缺**：与宿主/工具的通知接线、审计
+  （问了什么/谁答/何时）、通知去重策略。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
 
@@ -539,6 +545,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
+- [~] 通知队列/摘要（AUTO-P4-02；宿主/工具接线与审计仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -623,6 +630,9 @@
 - **2026-12-28**：新增 `repair_plan.bs` 四阶段状态机（reproduce→locate→patch→
   verify；复验失败回 locate、到上限 stopped；可挂 fix_ledger 先验）；
   `repair_plan` 案 15 条 PASS。真正跑命令/最小 edit/自动回归/回滚仍缺。
+- **2026-12-28**：新增 `notify_queue.bs` 通知队列/摘要（decision/approval/failure；
+  add/ack/count/digest/since；原子落盘、坏行跳过）；`notify_queue` 案 18 条 PASS。
+  与宿主/工具的通知接线、审计仍缺。
 - **2026-12-28**：完成 AUTO-P2-02 的 fix ledger 底座。新增 `fix_ledger.bs`：
   每账户 JSONL 修复账本（症状/根因/补丁/验证 + 毫秒时间戳），关键词从后往前
   回查最近一次同类修复；`fix_ledger` 案 13 条 PASS。隔离 worktree/沙箱、

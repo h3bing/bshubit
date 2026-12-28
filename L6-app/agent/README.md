@@ -1083,6 +1083,7 @@ L6-app/agent/
   idle.bs                # P2-01 空闲调度器：JSONL 工作队列 + 风险/预算选题（低风险自动、中风险通知、高风险阻塞）+ 7 天模拟；原子落盘；agent_host idle/pick、idle/done RPC；bsagent --idle-once 自动跑一项
   fix_ledger.bs          # P2-02/P2-05 修复账本：每账户 JSONL 追加（症状/根因/补丁/验证）+ 关键词回查最近一次同类修复；只追加不重写
   repair_plan.bs         # P2-02 自修复四阶段状态机：reproduce→locate→patch→verify；复验失败回 locate，到上限 stopped；可挂 fix_ledger 先验
+  notify_queue.bs        # P4-02 通知队列：每账户 JSONL（decision/approval/failure），add/ack/count/digest（只列未确认，按级分组），原子落盘；不发网络请求
   autonomy.bs            # P2-06 自治等级：L0–L4 策略表（读/写/执行/出网/合并/部署 → allow/ask/deny）+ kill switch；越级一律 deny；tool_guard 已接（DENY 直接拒、ASK 强制审批）；bsagent --autonomy/--kill-switch
   tool_package.bs        # P2-03 自扩展工具包：manifest 格式与静态校验（name/version/entry/test/risk/approval/effects/progress + 路径越界）；不编译/不注册
   manifest_util.bs       # 工具包/插件共用的 manifest 判据：名字/语义版本/相对路径/文件存在性/枚举
