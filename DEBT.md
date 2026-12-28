@@ -577,13 +577,12 @@
   ★2026-12-14 收尾门 opt-in 复测（65k，`BS_ORCH_REQUIRE_RUN=1`）：9 轮 / 14 工具 / 0 写 / 0 编译 / 67,370 token 用尽 ⇒ 收尾门管不到「从未走到收尾」的轨迹，预算与探索效率才是主约束。
   ★同日又落：② 的收敛守卫（预算过半 + 零写入时只放行 write/edit/compile/plan）与「write 自建父目录 + 路径围栏逐层上退」；128k 预算下同一任务**完成**（15 轮 / 16 调用 / 2 写 / 1 编译，`status=0`）。⇒ 默认 64k 对这类模型偏小；产物行为正确性另见 D-30。
 
-## D-30 「完成」只判编译，不判行为：agent 交付的 `work.bs` 编译通过但运行结果错
+## D-30 部分消：收尾门已要求 run + 工件魔数验收，仍缺按任务声明断言具体输出
 
 - 登记: 2026-12-14
 - 严重度: P1
-- 现状: 128k live 任务（写 `work.bs` 读 `data.txt` 打印字节数，`compile` 通过）agent 回 `status=0`、`plan_left=0`、编译成功，但产物**没有 import**、用的是 `hub_file_size`，在仓库根运行输出 `bytes=-1`（文件不在那里）；在工作区目录运行则因 import 根不是仓库而整份编译失败。也就是说 finish gate 只认「compile 过了」，不认「程序行为对」。
-- 消账: 给 `compile` 工具加 `run` 阶段（或新 `run` 工具）并纳入收尾门：produce 类任务必须在**工作区**跑一次、断言输出；安全上按 RISK_EXEC + 审批。判据：同一 live 任务的产物在工作区 `--run` 输出 `bytes=24`，且 agent 的完成条件包含这一次运行。
-- 2026-12-14 进展：**路线 1 已落**（新 `run` 工具 · `RISK_EXEC` + 审批 · `agent_run` 门禁 9 判线 · 工具数 14）；前置 **D-28 已修**（无 `main` 的 `--run` 现在回「缺少入口 fn main」而不是宿主 CLI 用法，`bshost_failmodes` 第 4 节钉住）。**路线 2 未做**：把 `ran_after_write` 加进收尾门会让所有只写+编译的既有 agent 用例变红，需先定策略（默认强制 / 计划申报 run 节点才强制 / 客户端开关）并批量更新金标。
+- 现状: 部分消（2026-12-28）。`ORCH_REQUIRE_RUN` 默认 1，`orch_closing_gate` 对 GOAL_EDIT 要求「写后成功 run 过」（`ORCH_RAN_AFTER_WRITE`）；GOAL_GENERATE 从「工件数 > 0」升级为「至少一个工件通过 `verifier_run_auto` 魔数验收」（PNG/JPEG/GIF/BMP/TIFF/ICO/PNM、MP4/MKV/AVI/GIF/APNG、PDF/ZIP/HTML/XML/JSON/文本、WAV/AIFF、PLY/GLB/STL/OBJ）。门禁：`verifier` 案 7→19 条、`agent_artifact_gate` 10→11 条（坏工件 ORCH_AGAIN / 好工件 OK），两案 `run.sh` PASS。历史：128k live 任务曾编译通过但产物运行 `bytes=-1`，finish gate 只认 compile。
+- 消账: 仍差「按任务声明断言具体输出」（如 `bytes=24`）：需要 Task Contract 的 `accept` 字段 + verifier 按声明跑命令/比对输出（AUTO-P1-01）。当前已做到「必须 run 过 + 工件魔数对」，不再只认 compile。
 
 ## D-31 自修复实验：agent 在 200k 内找到失败断言却没有做出修复
 

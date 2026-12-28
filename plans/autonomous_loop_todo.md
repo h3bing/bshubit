@@ -98,7 +98,7 @@
   端到端：`printf health/metrics | bin/bsagent` 两行 JSON 均 `status:ok`。
 - **关联**：P3 服务器模式的基础。
 
-### [ ] AUTO-P0-05 行为验收门（D-30）
+### [x] AUTO-P0-05 行为验收门（D-30）
 
 - **现状**：收尾门只认“编译过”，不认“产物运行结果对”；live 任务曾出现编译通过但
   `bytes=-1`。
@@ -109,6 +109,15 @@
         （`ORCH_REQUIRE_RUN` 已有雏形）。
   - [ ] 迁移既有 mock 用例，补 run/verify 档。
 - **验收**：同一 live 任务产物在工作区 `--run` 输出 `bytes=24`；缺工件/运行错必须判负。
+- **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_probe` / `verifier_run_auto`：
+  图片/视频/文档/音频/网格按魔数做最小验收（PNG/JPEG/GIF/BMP/TIFF/ICO/PNM、
+  MP4/MKV/AVI/GIF/APNG、PDF/ZIP/HTML/XML/JSON/文本、WAV/AIFF、PLY/GLB/STL/OBJ），
+  不再只判“存在且非空”；`artifact.probe` 作为按扩展名自动分派的 verifier。
+  `orch_closing_gate` 的 GOAL_GENERATE 从“工件数 > 0”改为“至少一个工件通过
+  `verifier_run_auto`”，失败时提示“工件没有通过验收”。
+  门禁：`verifier` 案从 7 条扩到 19 条（含坏魔数负例）；`agent_artifact_gate`
+  从 10 条扩到 11 条（坏工件 ORCH_AGAIN / 好工件 OK）；两案 `run.sh` PASS。
+  仍缺：按任务声明断言具体输出（如 `bytes=24`），留 AUTO-P1-01 Task Contract。
 - **关联**：D-30、`plans/self_repair.md`。
 
 ### [ ] AUTO-P0-06 沙箱 Tier 1（D-46 第一档）
@@ -365,6 +374,7 @@
 - [x] `l46_consumers.sh` 接进 GATES（第 61 道，D-64）
 - [x] README 交付形态对齐（D-65）
 - [x] `system/health` / `system/metrics`（AUTO-P0-04）
+- [x] 行为验收门（AUTO-P0-05，魔数级；具体输出断言留 P1-01）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -379,5 +389,9 @@
   `run.sh =agent_host` / `agent_ui_page_roundtrip` / `agent_multi` /
   `subagent_relay` / `agent_project` / `agent_control_plane` / `cli_gate` 全 PASS；
   `bin/bsagent` 端到端两行 JSON 均 `status:ok`。
+- **2026-12-28**：完成 AUTO-P0-05（行为验收门，魔数级）。`verifier.bs` 新增
+  `verifier_probe` / `verifier_run_auto`，`artifact.probe` 按扩展名分派；
+  `orch_closing_gate` 的 GOAL_GENERATE 要求至少一个工件过魔数验收。
+  `verifier` 案 7→19 条、`agent_artifact_gate` 10→11 条，两案 `run.sh` PASS。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
