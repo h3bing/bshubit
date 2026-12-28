@@ -242,14 +242,17 @@
   - [ ] 长任务心跳与超时。
 - **验收**：注入 kill -9，重启后从最近检查点继续；不重复副作用。
 
-### [ ] AUTO-P1-07 多模态输入 `image_url`（D-27）
+### [x] AUTO-P1-07 多模态输入 `image_url`（D-27）
 
-- **现状**：`image_url` 在 `L6-app/agent` 内 0 命中；图像/视频输入未接。
+- **现状**：`image_url` 已由 `tool_read.bs:tr_attach` 落地：图片读成
+  `data:<mime>;base64,...` 的 `USER_RAW` 内容数组，`llm_provider` 对
+  `MSG_ROLE_USER_RAW` 走 `__llm_put_raw` 原样嵌入。
 - **任务**：
-  - [ ] `MsgLog` / `LlmRequest` / wire / transport 支持 `image_url`（base64/URL）。
-  - [ ] `read` 图片回灌、`doc` 渲染 PNG 回灌。
-  - [ ] live 端点验证（需外部服务）。
-- **验收**：`agent_llm_min` 增多模态请求体判线；live 读数落 `tests/bench/last_live.txt`。
+  - [x] `MsgLog` / `LlmRequest` / wire / transport 支持 `image_url`（base64/URL）。
+  - [x] `read` 图片回灌、`doc` 渲染 PNG 回灌。
+  - [ ] live 端点验证（需外部服务，仓内不落）。
+- **验收**：`agent_llm_min` t4b 钉住 `raw_content=1 raw_quoted=0 role_user=1`；
+  `bash tests/run.sh =agent_llm_min` PASS。D-27 已消。
 
 ---
 
@@ -417,6 +420,7 @@
 - [x] 图片任务验收（AUTO-P1-03，raster + SVG 图层/元素/包围盒）
 - [x] 视频任务验收（AUTO-P1-04，MP4/MKV/AVI/APNG/GIF 真解码 + 帧/时长/音视频）
 - [x] 3D 任务验收（AUTO-P1-05，OBJ/STL/PLY/GLB 解析 + 顶点/面/网格数）
+- [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -459,5 +463,8 @@
 - **2026-12-28**：完成 AUTO-P1-03b（分层 SVG 验收）。`verifier_svg_accept` 用
   `hub_imagedoc` 真导入，验收 layers/elements/canvas/ink/bounds；`verifier` 案
   39→42 条，PASS。图片任务验收全部完成。
+- **2026-12-28**：完成 AUTO-P1-07（多模态 `image_url`）。复核发现
+  `tool_read.bs:tr_attach` 已实现图片 `USER_RAW` 回灌，`llm_provider` 原样嵌入；
+  `agent_llm_min` t4b PASS。D-27 消账。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。

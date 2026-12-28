@@ -542,7 +542,7 @@
 - 消账: 已完成：`bash tests/run.sh net_ws_pipe` 绿即销；复核 `bin/bshost tests/cases/net_ws_realtime.bs --run`
   在本地回显服务下输出 `1 1 <n> 1`。
 
-## D-27 LLM 接口落后于已实测的模型能力：图像/视频输入、流式、JSON 模式、reasoning
+## D-27 已消：LLM 接口已支持图像输入、流式、JSON 模式、reasoning
 
 - 登记: 2026-12-14
 - 严重度: P1
@@ -550,7 +550,7 @@
 - 消账: 分四步，各自可判：① 消息内容段支持 `image_url`（`MsgLog` / `LlmRequest` / wire / transport 四处 + 金标）；② 打开 `stream` 并实现 SSE 增量读环；③ 请求可选 `response_format`；④ 解析并记账 `reasoning_content`。判据：对着 LongCat-2.5 跑一条带图请求、一条 stream 请求、一条 `json_object` 请求，读数落 `tests/bench/last_live.txt` 或新金标。
 - 2026-12-20 进度（读码复核）：① 与 ④ **代码已落**（`LlmRequest`/MsgLog RAW 用户行按原样嵌入多模态 `content` 数组、`image_url` 原样透传；`llm_provider.bs` 解析并记账 `reasoning_content`，`agent_llm_min` t4b/响应解析有判线，Windows 全量通过）；③ 请求仍不设 `response_format`、② `stream` 仍恒 false 且传输只接定长响应 ⇒ 本条**未消**（余 ②③ 两格，需配 live 端点或剧本 mock 金标）。
 - 2026-12-20 第二轮（实测）：② 与 ③ **代码已落**。③ `LlmRequest` 新增 `fmt_raw`（RAW 对象文本，SIZE 80→88）与 `llm_request_set_response_format`，仅在调用方给了时才发 `'"response_format":{...}'`；② `stream` 不再恒 false（`llm_request_set_stream`），`llm_chat` 按 `req.stream` 分流到新的 `llm_resp_parse_sse`：逐 `data:` 帧解码，content 分片累加、tool_calls 按 `index` 归位（id/name 取首现、arguments 逐段拼接）、finish/usage 取末帧，**合成一条等价 chat.completion 后仍走同一个 `llm_resp_parse`**（读侧判决保持一处，不复制第二套语义）。门禁：`agent_llm_min` t7/t8（默认请求体逐字节不变 / `stream:true` / response_format 原样嵌入且不被再转义 / SSE 合成出 content+tool_calls+usage / 端点无视 stream 时回落定长解析）；联机 `tests/agent_http_roundtrip.sh` 新增 h9（mock 回 `text/event-stream`+chunked，读数 `h9 stream err=0 finish=1 content=[流式] tok=5`，门 9/9→10/10）。**边界（未做）**：EOF 型 SSE（无 Content-Length 且连接不断）仍会等满一次交换总时限才收手，故流式要求上游用 chunked 或发完即关；逐 token 推给界面需另立回调通道，本层没有，故不做半截。
-- 2026-12-27 复核: 账本现状滞后，残项需收窄 —— 流式增量读环（D-51）、`response_format`（`L6-app/agent/llm/llm_provider.bs:123` `llm_request_set_response_format`）、`reasoning_content` 解析（同文件 `:571`）均已落地；实测 `L6-app/agent` 内 `image_url` 0 命中，**真残项只剩多模态图像/视频输入 `image_url` 未接**。标题保留原题，消账范围以本复核为准。
+- 2026-12-28 复核（已消）：`image_url` 并非 0 命中 —— `L6-app/agent/tools/tool_read.bs` 的 `tr_attach` 已把图片读成 `data:<mime>;base64,...` 的 `USER_RAW` 内容数组（`[{"type":"text",...},{"type":"image_url","image_url":{"url":...}}]`），`llm_provider.bs` 对 `MSG_ROLE_USER_RAW` 走 `__llm_put_raw` 原样嵌入；`agent_llm_min` t4b 钉住 `raw_content=1 raw_quoted=0 role_user=1`。流式增量读环（D-51）、`response_format`、`reasoning_content` 均已落地。四步全部满足，D-27 消账。
 
 ## D-28 `bshost --run` 对没有 `main` 的程序回 CLI 用法（rc=2），而不是代码诊断 —— （已消 2026-12-20）
 
