@@ -167,6 +167,10 @@ scripts/bsagent_watchdog.sh --max-restarts 0 --restart-delay 1 -- \
 # systemd
 sudo install -m 0644 deploy/bsagent.service /etc/systemd/system/bsagent.service
 sudo systemctl daemon-reload && sudo systemctl enable --now bsagent
+
+# 或 supervisord
+sudo cp deploy/bsagent.supervisord.conf /etc/supervisor/conf.d/bsagent.conf
+sudo supervisorctl reread && sudo supervisorctl update
 ```
 
 门禁：`bash tests/bsagent_watchdog.sh`（非 0 重启上限、正常退出不重启、

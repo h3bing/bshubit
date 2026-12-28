@@ -95,6 +95,9 @@ WD_PID=""
 # 4) systemd 单元：Restart=always / RestartSec=1。
 u "wd.unit_restart" "$(grep -q '^Restart=always' deploy/bsagent.service && echo 1 || echo 0)"
 u "wd.unit_sec" "$(grep -q '^RestartSec=1' deploy/bsagent.service && echo 1 || echo 0)"
+# 5) supervisord 配置：autostart/autorestart。
+u "wd.supervisord_auto" "$(grep -q '^autostart=true' deploy/bsagent.supervisord.conf && echo 1 || echo 0)"
+u "wd.supervisord_restart" "$(grep -q '^autorestart=true' deploy/bsagent.supervisord.conf && echo 1 || echo 0)"
 
 echo "== bsagent_watchdog 完成，失败 $fails 项 =="
 if [ "$fails" -ne 0 ]; then
