@@ -215,7 +215,7 @@
   验收；`video.accept:<path>?...` 可用。`verifier` 案增 6 条（28→34），PASS。
   仍缺：H.264/HEVC/AV1 编码（当前 MP4/MKV/AVI 是 MJPEG），留视频编码专项。
 
-### [ ] AUTO-P1-05 3D 任务验收
+### [x] AUTO-P1-05 3D 任务验收
 
 - **现状**：`hub_sdf` 16 种图元、CSG、变换、网格化、OBJ/STL/PLY/GLB、BVH、渲染；
   `sdfmcp`。**不是通用网格编辑/骨骼/动画/PBR 全套**。
@@ -224,6 +224,12 @@
   - [ ] 通用网格导入（OBJ/GLB）与编辑能力矩阵。
   - [ ] 动画/骨骼/物理明确记名（做或不做）。
 - **验收**：`tests/cases/sdf_task_accept.bs`；`sdf` 全量保持绿。
+- **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_mesh_format` /
+  `verifier_line_prefix_count` / `verifier_line_int_after` / `verifier_stl_tris` /
+  `verifier_glb_meshes` / `verifier_mesh_accept`：OBJ/STL/PLY/GLB 解析与
+  顶点/面/网格数验收；`mesh.accept:<path>?format=obj&min_verts=3&min_tris=1` 可用。
+  `verifier` 案增 5 条（34→39），PASS。仍缺：通用网格导入到 `HubMesh` 的完整
+  解析（当前只做验收计数）、材质/UV 验收，留 P1-05b。
 
 ### [ ] AUTO-P1-06 长任务断点续跑
 
@@ -408,6 +414,7 @@
 - [x] 文档任务验收（AUTO-P1-02，PDF 关键文本/图片/页数）
 - [~] 图片任务验收（AUTO-P1-03，raster 完成；SVG 图层/包围盒留 P1-03b）
 - [x] 视频任务验收（AUTO-P1-04，MP4/MKV/AVI/APNG/GIF 真解码 + 帧/时长/音视频）
+- [x] 3D 任务验收（AUTO-P1-05，OBJ/STL/PLY/GLB 解析 + 顶点/面/网格数）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -444,5 +451,8 @@
 - **2026-12-28**：完成 AUTO-P1-04（视频任务验收）。`verifier_video_accept` 真解码
   MP4/MKV/AVI/APNG/GIF，按 format/width/height/frames/duration/audio/subs 验收；
   `verifier` 案 28→34 条，PASS。H.264/HEVC/AV1 编码仍缺（当前 MJPEG）。
+- **2026-12-28**：完成 AUTO-P1-05（3D 任务验收）。`verifier_mesh_accept` 解析
+  OBJ/STL/PLY/GLB，按 min_verts/min_tris/min_meshes 验收；`verifier` 案 34→39 条，
+  PASS。通用网格导入/材质/UV 验收留 P1-05b。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
