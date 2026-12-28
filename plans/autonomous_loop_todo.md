@@ -268,7 +268,10 @@
   每会话 `<store>/<account>/journal_<session>.jsonl` 追加式事件日志，
   `journal_new/append/read/last_line/free`；`agent_host.m_session_prompt`
   每轮追加 `turn_start`/`turn_end`。`journal` 案 8 条 PASS。
-  **仍缺**：任务状态机、幂等工具键、崩溃后自动从 journal 恢复、心跳/超时。
+- **完成（2026-12-28，状态机底座）**：`journal_open_turn` 判断上一轮是否未闭合；
+  `journal_append_turn_start/turn_end/resume` 辅助；`agent_host` 在
+  `journal_open_turn != 0` 时先写 `resume` 再开新轮。`journal` 案 8→10 条 PASS。
+  **仍缺**：幂等工具键、崩溃后自动从 journal 恢复执行、心跳/超时。
 
 ### [x] AUTO-P1-07 多模态输入 `image_url`（D-27）
 
@@ -452,7 +455,7 @@
 - [x] GLB 导入（AUTO-P1-05c，JSON+BIN → HubMesh）
 - [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
-- [~] 长任务 journal 底座（AUTO-P1-06；状态机/幂等/自动恢复仍缺）
+- [~] 长任务 journal + 状态机底座（AUTO-P1-06；幂等/自动恢复/心跳仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -510,5 +513,8 @@
 - **2026-12-28**：完成 AUTO-P1-06 journal 底座。新增 `journal.bs`（每会话
   JSONL 追加日志）+ `agent_host` 每轮 turn_start/turn_end；`journal` 案 8 条
   PASS。状态机/幂等/自动恢复仍缺。
+- **2026-12-28**：完成 AUTO-P1-06 状态机底座。`journal_open_turn` +
+  `turn_start/turn_end/resume` 辅助；`agent_host` 检测到未闭合轮先写 resume。
+  `journal` 案 8→10 条 PASS。幂等工具/自动恢复/心跳仍缺。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
