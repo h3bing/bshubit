@@ -312,6 +312,13 @@ def run_approval(agent, port, w):
         print("approval.audit_since=%s" % future)
         if future is not None:
             return "approval: since_ms 未来仍命中 raw=%s" % json.dumps(r7, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 203, "method": "audit/find",
+                    "params": {"keyword": "tool=mcp", "kind": "answer"}})
+        r8 = read_until(proc, 203, timeout=15.0)
+        kindmiss = ((r8 or {}).get("result") or {}).get("line")
+        print("approval.audit_kind=%s" % kindmiss)
+        if kindmiss is not None:
+            return "approval: kind=answer 仍命中 ask raw=%s" % json.dumps(r8, ensure_ascii=False)
         send(proc, {"jsonrpc": "2.0", "id": 201, "method": "audit/find",
                     "params": {"keyword": "nope"}})
         r6 = read_until(proc, 201, timeout=15.0)
