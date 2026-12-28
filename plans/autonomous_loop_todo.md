@@ -256,7 +256,7 @@
   `mesh.import:cube.glb?format=glb&min_materials=1` 通过，`uv=1`/`normal=1`
   在无 UV/法线的 cube 上正确回 -2。`verifier` 案 47→50 条，PASS。
 
-### [ ] AUTO-P1-06 长任务断点续跑
+### [~] AUTO-P1-06 长任务断点续跑
 
 - **现状**：session 落盘、task tree 部分持久化；跨进程断点续跑未做。
 - **任务**：
@@ -264,6 +264,11 @@
   - [ ] 幂等工具键；崩溃后从 journal 恢复。
   - [ ] 长任务心跳与超时。
 - **验收**：注入 kill -9，重启后从最近检查点继续；不重复副作用。
+- **完成（2026-12-28，journal 底座）**：新增 `L6-app/agent/journal.bs`：
+  每会话 `<store>/<account>/journal_<session>.jsonl` 追加式事件日志，
+  `journal_new/append/read/last_line/free`；`agent_host.m_session_prompt`
+  每轮追加 `turn_start`/`turn_end`。`journal` 案 8 条 PASS。
+  **仍缺**：任务状态机、幂等工具键、崩溃后自动从 journal 恢复、心跳/超时。
 
 ### [x] AUTO-P1-07 多模态输入 `image_url`（D-27）
 
@@ -447,6 +452,7 @@
 - [x] GLB 导入（AUTO-P1-05c，JSON+BIN → HubMesh）
 - [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
+- [~] 长任务 journal 底座（AUTO-P1-06；状态机/幂等/自动恢复仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -501,5 +507,8 @@
 - **2026-12-28**：完成 AUTO-P1-05d（材质/UV/法线验收）。`verifier_glb_import`
   统计 materials 数量并检查 TEXCOORD_0/NORMAL 的 count 与 POSITION 一致；
   `verifier` 案 47→50 条，PASS。
+- **2026-12-28**：完成 AUTO-P1-06 journal 底座。新增 `journal.bs`（每会话
+  JSONL 追加日志）+ `agent_host` 每轮 turn_start/turn_end；`journal` 案 8 条
+  PASS。状态机/幂等/自动恢复仍缺。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
