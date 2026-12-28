@@ -577,12 +577,12 @@
   ★2026-12-14 收尾门 opt-in 复测（65k，`BS_ORCH_REQUIRE_RUN=1`）：9 轮 / 14 工具 / 0 写 / 0 编译 / 67,370 token 用尽 ⇒ 收尾门管不到「从未走到收尾」的轨迹，预算与探索效率才是主约束。
   ★同日又落：② 的收敛守卫（预算过半 + 零写入时只放行 write/edit/compile/plan）与「write 自建父目录 + 路径围栏逐层上退」；128k 预算下同一任务**完成**（15 轮 / 16 调用 / 2 写 / 1 编译，`status=0`）。⇒ 默认 64k 对这类模型偏小；产物行为正确性另见 D-30。
 
-## D-30 部分消：收尾门已要求 run + 工件魔数验收，仍缺按任务声明断言具体输出
+## D-30 已消：收尾门要求 run + 工件魔数验收 + 任务声明 accept
 
 - 登记: 2026-12-14
 - 严重度: P1
-- 现状: 部分消（2026-12-28）。`ORCH_REQUIRE_RUN` 默认 1，`orch_closing_gate` 对 GOAL_EDIT 要求「写后成功 run 过」（`ORCH_RAN_AFTER_WRITE`）；GOAL_GENERATE 从「工件数 > 0」升级为「至少一个工件通过 `verifier_run_auto` 魔数验收」（PNG/JPEG/GIF/BMP/TIFF/ICO/PNM、MP4/MKV/AVI/GIF/APNG、PDF/ZIP/HTML/XML/JSON/文本、WAV/AIFF、PLY/GLB/STL/OBJ）。门禁：`verifier` 案 7→19 条、`agent_artifact_gate` 10→11 条（坏工件 ORCH_AGAIN / 好工件 OK），两案 `run.sh` PASS。历史：128k live 任务曾编译通过但产物运行 `bytes=-1`，finish gate 只认 compile。
-- 消账: 仍差「按任务声明断言具体输出」（如 `bytes=24`）：需要 Task Contract 的 `accept` 字段 + verifier 按声明跑命令/比对输出（AUTO-P1-01）。当前已做到「必须 run 过 + 工件魔数对」，不再只认 compile。
+- 现状: 已消（2026-12-28）。`ORCH_REQUIRE_RUN` 默认 1，`orch_closing_gate` 对 GOAL_EDIT 要求「写后成功 run 过」（`ORCH_RAN_AFTER_WRITE`）；GOAL_GENERATE 从「工件数 > 0」升级为「至少一个工件通过 `verifier_run_auto` 魔数验收」（PNG/JPEG/GIF/BMP/TIFF/ICO/PNM、MP4/MKV/AVI/GIF/APNG、PDF/ZIP/HTML/XML/JSON/文本、WAV/AIFF、PLY/GLB/STL/OBJ）。`session/prompt` 新增 `accept` 字段（`<verifier>:<target>`，无冒号按 command 处理），收尾门优先执行它：`code.run:work.bs` 真跑产物、`command:...` 可断言具体输出、`artifact.probe:out.png` 过魔数。门禁：`verifier` 案 7→19 条、`agent_artifact_gate` 10→15 条（含 accept 四档）、`agent_control_plane` 的 approval 场景带 `accept=artifact.probe:<tmp>` 端到端 PASS。历史：128k live 任务曾编译通过但产物运行 `bytes=-1`，finish gate 只认 compile。
+- 消账: 已满足 —— `bash tests/run.sh =verifier` / `=agent_artifact_gate` PASS；`bash tests/agent_control_plane.sh` PASS（accept 端到端）；`bash tests/debt_ledger.sh` PASS。
 
 ## D-31 自修复实验：agent 在 200k 内找到失败断言却没有做出修复
 

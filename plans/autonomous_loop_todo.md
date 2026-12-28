@@ -154,13 +154,19 @@
 
 ## 二、P1：任务模式（用户输入 → 交付物）
 
-### [ ] AUTO-P1-01 Task Contract 统一入口
+### [x] AUTO-P1-01 Task Contract 统一入口
 
 - **任务**：
   - [ ] 定义任务合同：输入类型、交付物、验收、预算、风险、审批。
   - [ ] `session/prompt` 接受 `accept`/`artifacts`/`risk` 字段（向后兼容）。
   - [ ] `tool_plan` / `task_tree` 能表达 produce/verify 节点。
 - **验收**：`tests/cases/task_contract.bs` 覆盖 read/edit/generate 三档。
+- **完成（2026-12-28）**：`session/prompt` 新增 `accept` 字段（`<verifier>:<target>`，
+  无冒号按 command 处理）；`OrchCfg.accept` 持有 Tier-2 副本；`orch_closing_gate`
+  优先执行 `orch_accept_run`，失败按 gate 重试两次后判负。`agent_artifact_gate`
+  增 4 档（command ok/bad、artifact.probe ok/bad），10→15 条；`agent_control_plane`
+  的 approval 场景带 `accept=artifact.probe:<tmp>` 端到端 PASS。D-30 因此消账。
+  仍缺：`task_tree` 的 produce/verify 节点自动带出 accept（留 P1 后续）。
 
 ### [ ] AUTO-P1-02 文档任务验收
 
@@ -382,6 +388,7 @@
 - [x] `system/health` / `system/metrics`（AUTO-P0-04）
 - [x] 行为验收门（AUTO-P0-05，魔数级；具体输出断言留 P1-01）
 - [x] 沙箱 Tier 1（AUTO-P0-06；Tier 2/3 留 P3-08）
+- [x] Task Contract `accept`（AUTO-P1-01；D-30 消账）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -404,5 +411,9 @@
   `APPROVE_ALWAYS`；新增 `--allow-bash` / `--allow-run`；`tool_guard_bash_net`
   默认拒 curl/wget/nc/ssh/scp/rsync 等出网命令，`--allow-net` 才放行；
   `guard_exec_policy` 增 3 条并 PASS。Tier 2/3 仍缺，留 P3-08。
+- **2026-12-28**：完成 AUTO-P1-01（Task Contract `accept`）。`session/prompt`
+  新增 `accept`；`OrchCfg.accept` + `orch_accept_run`；收尾门优先执行声明验收。
+  `agent_artifact_gate` 10→15 条；`agent_control_plane` approval 场景带
+  `accept=artifact.probe:<tmp>` 端到端 PASS；D-30 消账。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。

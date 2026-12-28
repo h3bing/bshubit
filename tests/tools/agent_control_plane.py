@@ -246,12 +246,18 @@ def run_approval(agent, port, w):
     Handler.calls = 0
     Handler.bodies = []
     Handler.first = tool_call("mcp", "{\"action\":\"list\"}")
+    # AUTO-P1-01：任务声明的验收（artifact.probe）随 session/prompt 下发；
+    # 收尾门必须真跑一次，通过才 status=0。
+    accept_path = os.path.join(w, "accept.txt")
+    with open(accept_path, "w", encoding="utf-8") as f:
+        f.write("ok")
     proc = start_agent(port, w, "approval")
     try:
         if not setup_session(proc, "s2"):
             return "approval: initialize/session/new 失败"
         send(proc, {"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
-                    "params": {"id": "s2", "text": "list mcp", "goal": "read"}})
+                    "params": {"id": "s2", "text": "list mcp", "goal": "read",
+                               "accept": "artifact.probe:" + accept_path}})
         perm = read_permission(proc, timeout=20.0)
         if perm is None:
             return "approval: 没收到 session/request_permission"

@@ -181,8 +181,9 @@ view OrchCfg:
     control_uctx: Ptr @ 216
     plan_auto: U8 @ 224          # 1 = 每轮开头自动执行 delegate/wait/approve 节点
     artifacts_txt: Ptr @ 232     # 本轮产物绝对路径，换行分隔（Tier-2；给 session/prompt 的 artifacts）
+    accept:    Ptr @ 240         # 任务声明的验收：<verifier>:<target>，无冒号按 command 处理（Tier-2）
 
-const ORCH_CFG_SIZE = 240
+const ORCH_CFG_SIZE = 248
 
 # ----------------------------------------------------------------
 # 一、配置载体
@@ -208,7 +209,8 @@ fn orch_cfg_new(ctx: Ptr, log: Ptr, model: Ptr, transport: Ptr, endpoint: Ptr, g
         fail_kinds: tool_heap_zero(ORCH_FAIL_KINDS * 4), fail_hinted: 0,
         route_reads: 0, route_writes: 0, route_batches: 0,
         progress_fn: 0, progress_uctx: 0 as Ptr, artifacts: 0,
-        control_fn: 0, control_uctx: 0 as Ptr, plan_auto: 0 as U8, artifacts_txt: 0 as Ptr
+        control_fn: 0, control_uctx: 0 as Ptr, plan_auto: 0 as U8, artifacts_txt: 0 as Ptr,
+        accept: 0 as Ptr
     }
     return p
 
@@ -232,6 +234,7 @@ fn orch_cfg_free(cfg: Ptr):
     tool_heap_free(v.last_name)
     tool_heap_free(v.last_key)
     tool_heap_free(v.artifacts_txt)
+    tool_heap_free(v.accept)
     when v.fail_kinds != 0:
         tool_heap_free(v.fail_kinds)
     tool_heap_free(cfg)
@@ -335,6 +338,37 @@ fn orch_artifacts_any_ok(cfg: Ptr) -> I32:
             when rc2 == 0:
                 return 1
     return 0
+
+# 执行任务声明的验收（AUTO-P1-01）。
+# accept 形状：<verifier>:<target>；没有冒号时按 command:<accept> 处理。
+# 0 = 通过；负 = 失败；0 且 accept 为空 = 没声明，交给原有 goal 判据。
+fn orch_accept_run(cfg: Ptr) -> I32:
+    when cfg == 0 as Ptr:
+        return 0
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    let s: Ptr = v.accept
+    when s == 0 as Ptr || hub_strlen(s) == 0:
+        return 0
+    let n: I32 = hub_strlen(s)
+    let i: I32 = 0
+    loop:
+        when i >= n:
+            break
+        when ptr_read_u8(ptr_add(s, i)) as I32 == 58:
+            break
+        i = i + 1
+    when i >= n:
+        # 没有冒号：整段当命令
+        return verifier_run(v.ctx, "command" as Ptr, s)
+    let name: Ptr = hub_heap_alloc((i + 1) as U64)
+    when name == 0 as Ptr:
+        return -1
+    ptr_memcpy(name, s, i as U64)
+    ptr_write_u8(ptr_add(name, i), 0 as U8)
+    let target: Ptr = ptr_add(s, i + 1)
+    let rc: I32 = verifier_run(v.ctx, name, target)
+    hub_heap_free(name)
+    return rc
 
 # 读口：轮末把产物路径交给宿主（借用，cfg 释放即失效）
 fn orch_cfg_artifacts(cfg: Ptr) -> Ptr:
@@ -463,6 +497,19 @@ fn orch_cfg_set_plan_auto(cfg: Ptr, on: U8):
         return
     let v: OrchCfg = *(cfg as *OrchCfg)
     v.plan_auto = on
+    *(cfg as *OrchCfg) = v
+    return
+
+# 任务声明的验收（AUTO-P1-01）：<verifier>:<target>；无冒号按 command 处理。
+# 空串/0 = 不设，收尾门回落到原有 goal 判据。
+fn orch_cfg_set_accept(cfg: Ptr, accept: Ptr):
+    when cfg == 0:
+        return
+    let v: OrchCfg = *(cfg as *OrchCfg)
+    tool_heap_free(v.accept)
+    v.accept = 0 as Ptr
+    when accept != 0 as Ptr && hub_strlen(accept) > 0:
+        v.accept = tool_heap_dup_text(accept)
     *(cfg as *OrchCfg) = v
     return
 
@@ -891,6 +938,21 @@ fn orch_ask(cfg: Ptr, cx: ToolCtx) -> I32:
 # 给审查类任务加落盘门会把需求 12 堵死（判断 2）。
 fn orch_closing_gate(cfg: Ptr, fin: U8) -> I32:
     let v: OrchCfg = *(cfg as *OrchCfg)
+    # 任务声明的验收（AUTO-P1-01）：优先于 goal 的通用判据。
+    # accept 为空 = 没声明，回落到下面的 goal 逻辑。
+    when v.accept != 0 as Ptr && hub_strlen(v.accept) > 0:
+        let arc: I32 = orch_accept_run(cfg)
+        when arc == 0:
+            return TOOL_ERR_OK
+        when v.gate_used >= ORCH_GATE_RETRY:
+            orch_fail_add(cfg, ORCH_FAIL_GATE)
+            return ORCH_ERR_GATE
+        v.gate_used = v.gate_used + 1
+        *(cfg as *OrchCfg) = v
+        msg_log_push(v.log, MSG_ROLE_USER,
+                     hub_format("收尾被拒：任务声明的验收未通过（accept=%s，rc=%d）。请先修到验收通过再结束。" as Ptr, v.accept, arc) as Ptr,
+                     0 as Ptr)
+        return ORCH_AGAIN
     # 生成类目标：硬证据是“至少一个工具产出了工件”，不是 write/edit 文本。
     # 代码任务仍走下面的 compile/run 门；两者不能共用一套判据。
     when v.goal == GOAL_GENERATE:
