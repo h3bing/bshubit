@@ -1079,7 +1079,7 @@ L6-app/agent/
   llm/llm_provider.bs    # IR 装配请求 + 解析响应 + llm_chat 一轮
   msg_log.bs             # 消息链（assistant 的 tool_calls 以 RAW 逐字节回填）
   orchestrator.bs        # 外循环 + 收尾门（含「申报的树得跑完」那条）+ 参数回灌 + 工具结果落到树状态的 orch_tree_evidence + 轮末快照 plan_passed/plan_left + 额度跑光那句轮末收尾 + 遥测计数（ORCH_ERR_* -71..-76）
-  journal.bs             # P1-06 断点续跑：每会话 JSONL 追加日志（turn_start/tool_start/tool_end/turn_end/resume）+ 幂等工具键（工具名 + crc32 参数）+ 未完成轮判据 + 崩溃轮已完成键清单 + journal_scan_open/system/health open_turns
+  journal.bs             # P1-06 断点续跑：每会话 JSONL 追加日志（turn_start/tool_start/tool_end/turn_end/resume）+ 幂等工具键（工具名 + crc32 参数）+ 未完成轮判据 + 崩溃轮已完成键清单 + journal_scan_open/system/health open_turns + session/resume
   idle.bs                # P2-01 空闲调度器：JSONL 工作队列 + 风险/预算选题（低风险自动、中风险通知、高风险阻塞）+ 7 天模拟；原子落盘；agent_host idle/pick、idle/done RPC；bsagent --idle-once / --idle-loop / --idle-max / --idle-max-tokens 自动跑；退出打 idle 摘要行
   fix_ledger.bs          # P2-02/P2-05 修复账本：每账户 JSONL 追加（症状/根因/补丁/验证）+ 关键词/签名回查最近同类；agent_host fix/record、fix/find RPC
   repair_plan.bs         # P2-02 自修复四阶段状态机：reproduce→locate→patch→verify；复验失败回 locate，到上限 stopped；可挂 fix_ledger 先验

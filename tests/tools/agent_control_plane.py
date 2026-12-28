@@ -661,6 +661,29 @@ def run_idle_tokens(agent, port, w):
         stop_agent(proc)
 
 
+def run_resume(agent, port, w):
+    # session/resume 只列 journal 里未闭合的会话（s1 open，s2 closed）。
+    store = os.path.join(w, "store-resume")
+    qdir = os.path.join(store, "alice")
+    os.makedirs(qdir, exist_ok=True)
+    with open(os.path.join(qdir, "journal_s1.jsonl"), "w", encoding="utf-8") as f:
+        f.write('{"t":"turn_start","turn":1}\n')
+    with open(os.path.join(qdir, "journal_s2.jsonl"), "w", encoding="utf-8") as f:
+        f.write('{"t":"turn_start","turn":1}\n{"t":"turn_end","status":0}\n')
+    proc = start_agent(port, w, "resume")
+    try:
+        send(proc, {"jsonrpc": "2.0", "id": 50, "method": "session/resume", "params": {}})
+        r = read_until(proc, 50, timeout=15.0)
+        res = (r or {}).get("result") or {}
+        sessions = res.get("sessions") or []
+        print("resume.count=%s sessions=%s" % (res.get("count"), sessions))
+        if res.get("count") != 1 or sessions != ["s1"]:
+            return "resume: 期望 count=1 sessions=[s1] raw=%s" % json.dumps(r, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -715,6 +738,10 @@ def main():
         e11 = run_idle_tokens(agent, port, w)
         if e11:
             print("FAIL: " + e11)
+            return 1
+        e12 = run_resume(agent, port, w)
+        if e12:
+            print("FAIL: " + e12)
             return 1
         print("RESULT: PASS")
         return 0
