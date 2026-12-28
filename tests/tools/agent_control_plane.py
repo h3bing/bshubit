@@ -631,6 +631,36 @@ def run_fix(agent, port, w):
         stop_agent(proc)
 
 
+def run_idle_tokens(agent, port, w):
+    # --idle-max-tokens 1：跑完第一项累计 token 达标即退出，第二项不动。
+    Handler.calls = 0
+    Handler.first = FINAL
+    store = os.path.join(w, "store-idle-tokens")
+    qdir = os.path.join(store, "alice")
+    os.makedirs(qdir, exist_ok=True)
+    qpath = os.path.join(qdir, "idle_queue.jsonl")
+    with open(qpath, "w", encoding="utf-8") as f:
+        f.write('{"id":"t1","kind":"test","risk":"low","benefit":9,"budget":100,"status":"open","note":"tok one"}\n')
+        f.write('{"id":"t2","kind":"debt","risk":"low","benefit":8,"budget":100,"status":"open","note":"tok two"}\n')
+    proc = start_agent(port, w, "idle-tokens", ["--idle-loop", "--idle-interval", "1", "--idle-max-tokens", "1"])
+    try:
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            return "idle-tokens: 进程未在 30 秒内退出"
+        with open(qpath, encoding="utf-8") as f:
+            rows = {r.get("id"): r for r in (json.loads(x) for x in f if x.strip())}
+        print("idle_tokens.calls=%d t1=%s t2=%s" % (
+            Handler.calls, rows.get("t1", {}).get("status"), rows.get("t2", {}).get("status")))
+        if Handler.calls != 1:
+            return "idle-tokens: 期望 1 次 prompt，实际 %d" % Handler.calls
+        if rows.get("t1", {}).get("status") != "done" or rows.get("t2", {}).get("status") != "open":
+            return "idle-tokens: 配额后仍继续 raw=%s" % json.dumps(rows, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -681,6 +711,10 @@ def main():
         e10 = run_fix(agent, port, w)
         if e10:
             print("FAIL: " + e10)
+            return 1
+        e11 = run_idle_tokens(agent, port, w)
+        if e11:
+            print("FAIL: " + e11)
             return 1
         print("RESULT: PASS")
         return 0
