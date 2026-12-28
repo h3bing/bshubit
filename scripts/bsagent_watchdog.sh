@@ -26,7 +26,7 @@ if [ $# -eq 0 ]; then
 fi
 
 child=0
-trap 'if [ "$child" -ne 0 ]; then kill "$child" 2>/dev/null || true; fi; exit 0' INT TERM
+trap 'if [ "$child" -ne 0 ]; then kill "$child" 2>/dev/null || true; wait "$child" 2>/dev/null || true; fi; exit 0' INT TERM
 
 restarts=0
 while true; do
