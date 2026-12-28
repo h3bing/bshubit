@@ -486,7 +486,7 @@
   `journal_last_turn_keys` 已完成清单、心跳/停滞读数。**仍缺**：崩溃后自动重放
   （当前是提示模型续跑，不自动重放）。
 
-### [~] AUTO-P3-06 备份/恢复
+### [x] AUTO-P3-06 备份/恢复
 
 - **任务**：store/user/session 备份；恢复演练；加密/权限。
 - **验收**：备份 → 清空 → 恢复 → 会话可读、任务可续。
@@ -507,7 +507,11 @@
 - **完成（2026-12-28，任务续跑演练）**：新增 `backup_drill` 案 11 条：
   落一份 session + 一条未闭合 journal → 加密备份 → 删 store → 解密恢复 →
   `session_open` 读回、`session_count>=1`、id=s1、`journal_scan_open=1`；
-  PASS。**仍缺**：权限保留。
+  PASS。
+- **完成（2026-12-28，权限保留）**：备份时 stat 每个文件，mode & 0777 写进
+  zip 内的 `MODES` 条目（`rel\tmode\n`）；恢复时逐条 `hub_chmod`（best-effort）。
+  `backup` 案 11→12 条 PASS（0600 恢复后仍是 0600）。P3-06 的备份/恢复/
+  加密/子目录选择/续跑演练/权限齐了。
 
 ### [ ] AUTO-P3-07 自更新/灰度/kill switch
 
@@ -644,7 +648,7 @@
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [x] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级/actor（AUTO-P4-02；D-66 已消）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once（AUTO-P3-01；僵尸回收/信号优雅退出仍缺）
-- [~] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练（AUTO-P3-06；权限保留仍缺）
+- [x] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练 + 权限保留（AUTO-P3-06）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -792,7 +796,9 @@
 - **2026-12-28**：`backup_store`/`restore_store` 传子目录即按用户/会话选择；
   `backup` 案 7→11 条 PASS（只备份 sub/、a.txt 不出现）。
 - **2026-12-28**：`backup_drill` 案 11 条 PASS：加密备份→删 store→解密恢复→
-  `session_open` 读回、`journal_scan_open=1`。权限保留仍缺。
+  `session_open` 读回、`journal_scan_open=1`。
+- **2026-12-28**：备份保留权限：zip 内 `MODES`（`rel\tmode`）+ 恢复 `hub_chmod`；
+  `backup` 案 11→12 条 PASS（0600 仍是 0600）。P3-06 标记完成。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。

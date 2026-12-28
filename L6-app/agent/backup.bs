@@ -28,6 +28,13 @@ view BkName:
 
 const BK_NAME_SIZE = 16
 
+# 遍历过程中累积的两样东西：条目名副本（zip 借用）与 "rel\tmode\n" 文本。
+view BkWalk:
+    names: Ptr @ 0
+    modes: Ptr @ 8
+
+const BK_WALK_SIZE = 16
+
 fn bk_names_free(head: Ptr):
     let cur: Ptr = head
     loop:
@@ -89,13 +96,15 @@ fn bk_write_file(path: Ptr, data: Ptr, n: I32) -> I32:
         return -3
     return 0
 
-# 递归把 dir 下的文件加进 zip；names 收集条目名的 Tier-2 副本（hub_zip_add 借用名字）。
-fn bk_walk(z: HubZip, root: Ptr, dir: Ptr, depth: I32, names: Ptr) -> Ptr:
+# 递归把 dir 下的文件加进 zip；w.names 收集条目名副本（hub_zip_add 借用），
+# w.modes 累积 "rel\tmode\n"（恢复时 chmod）。
+fn bk_walk(z: HubZip, root: Ptr, dir: Ptr, depth: I32, w: Ptr):
     when depth > BK_MAX_DEPTH:
-        return names
+        return
     let d: Ptr = hub_opendir(dir)
     when d == 0 as Ptr:
-        return names
+        return
+    let wv: BkWalk = *(w as *BkWalk)
     loop:
         let ent: Ptr = hub_readdir(d)
         when ent == 0 as Ptr:
@@ -107,7 +116,8 @@ fn bk_walk(z: HubZip, root: Ptr, dir: Ptr, depth: I32, names: Ptr) -> Ptr:
             continue
         let child: Ptr = hub_format("%s/%s" as Ptr, dir, nm) as Ptr
         when hub_dir_is_dir(ent) != 0:
-            names = bk_walk(z, root, child, depth + 1, names)
+            bk_walk(z, root, child, depth + 1, w)
+            wv = *(w as *BkWalk)
         else:
             let len_cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
             when len_cell != 0 as Ptr:
@@ -120,12 +130,20 @@ fn bk_walk(z: HubZip, root: Ptr, dir: Ptr, depth: I32, names: Ptr) -> Ptr:
                         let rel: Ptr = ptr_add(child, rl + 1)
                         let dup: Ptr = tool_heap_dup_text(rel)
                         when dup != 0 as Ptr:
-                            names = bk_name_add(names, dup)
+                            wv.names = bk_name_add(wv.names, dup)
                             hub_zip_add(z, dup, data, n as U64, HUB_ZIP_STORE as U8, false)
+                            # 权限：stat 取 mode & 0777，写进 MODES 文本。
+                            let st: Ptr = ptr_calloc(1 as U64, 256 as U64)
+                            when st != 0 as Ptr:
+                                when hub_stat(child, st) == 0:
+                                    let mode: U32 = hub_stat_get_mode(st) & 0777 as U32
+                                    wv.modes = hub_text_cat2(wv.modes, hub_format("%s\t%d\n" as Ptr, rel, mode))
+                                ptr_free(st)
                     ptr_free(data)
                 ptr_free(len_cell)
     hub_closedir(d)
-    return names
+    *(w as *BkWalk) = wv
+    return
 
 fn backup_store(store: Ptr, out: Ptr) -> I32:
     when store == 0 as Ptr || out == 0 as Ptr:
@@ -135,20 +153,31 @@ fn backup_store(store: Ptr, out: Ptr) -> I32:
         return -1
     hub_closedir(d)
     let z: HubZip = hub_zip_create(4096)
-    let names: Ptr = bk_walk(z, store, store, 0, 0 as Ptr)
+    let w: Ptr = ptr_calloc(1 as U64, BK_WALK_SIZE as U64)
+    when w == 0 as Ptr:
+        hub_zip_free(z)
+        return -2
+    *(w as *BkWalk) = BkWalk { names: 0 as Ptr, modes: "" as Ptr }
+    bk_walk(z, store, store, 0, w)
+    let wv: BkWalk = *(w as *BkWalk)
+    when hub_strlen(wv.modes) > 0:
+        hub_zip_add(z, "MODES" as Ptr, wv.modes, hub_strlen(wv.modes) as U64, HUB_ZIP_STORE as U8, false)
     let est: I64 = z.total_size as I64 + (z.entry_count as I64) * 2048 as I64 + 65536 as I64
     when est > 536870912 as I64:
-        bk_names_free(names)
+        bk_names_free(wv.names)
+        ptr_free(w)
         hub_zip_free(z)
         return -2
     let cap: I32 = est as I32
     let buf: Ptr = ptr_calloc(cap as U64, 1 as U64)
     when buf == 0 as Ptr:
-        bk_names_free(names)
+        bk_names_free(wv.names)
+        ptr_free(w)
         hub_zip_free(z)
         return -3
     let n: I32 = hub_zip_encode(z, buf, cap)
-    bk_names_free(names)
+    bk_names_free(wv.names)
+    ptr_free(w)
     hub_zip_free(z)
     when n <= 0:
         ptr_free(buf)
@@ -181,6 +210,9 @@ fn restore_store(zip_path: Ptr, store: Ptr) -> I32:
         when e == 0 as Ptr:
             break
         let ev: HubZipEntry = *(e as *HubZipEntry)
+        when hub_str_eq(ev.name, "MODES" as Ptr) == true:
+            e = ev.next
+            continue
         when mf_rel_ok(ev.name) == 0:
             hub_zip_free(z)
             return -4
@@ -206,5 +238,49 @@ fn restore_store(zip_path: Ptr, store: Ptr) -> I32:
                 hub_zip_free(z)
                 return -7
         e = ev.next
+    # 恢复权限：MODES 里每行 "rel\tmode"，逐条 chmod（best-effort）。
+    let me: Ptr = hub_zip_find(z, "MODES" as Ptr)
+    when me != 0 as Ptr:
+        let mev: HubZipEntry = *(me as *HubZipEntry)
+        let msz: I32 = mev.size as I32
+        let mbuf: Ptr = ptr_calloc((msz + 1) as U64, 1 as U64)
+        when mbuf != 0 as Ptr:
+            let mrd: I32 = hub_zip_entry_data(z, me, mbuf, msz)
+            when mrd > 0:
+                let mp: I32 = 0
+                loop:
+                    when mp >= mrd:
+                        break
+                    let me2: I32 = mp
+                    loop:
+                        when me2 >= mrd:
+                            break
+                        when ptr_read_u8(ptr_add(mbuf, me2)) as I32 == 10:
+                            break
+                        me2 = me2 + 1
+                    let tab: I32 = -1
+                    let ti: I32 = mp
+                    loop:
+                        when ti >= me2:
+                            break
+                        when ptr_read_u8(ptr_add(mbuf, ti)) as I32 == 9:
+                            tab = ti
+                            break
+                        ti = ti + 1
+                    when tab > mp:
+                        let rl: I32 = tab - mp
+                        let rel: Ptr = tool_heap_zero(rl + 1)
+                        when rel != 0 as Ptr:
+                            ptr_memcpy(rel, ptr_add(mbuf, mp), rl as U64)
+                            let mcell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+                            when mcell != 0 as Ptr:
+                                hub_text_parse_int(ptr_add(mbuf, tab + 1), mcell)
+                                let mode: U32 = *(mcell as *I32) as U32
+                                let dst: Ptr = hub_format("%s/%s" as Ptr, store, rel) as Ptr
+                                hub_chmod(dst, mode)
+                                ptr_free(mcell)
+                            tool_heap_free(rel)
+                    mp = me2 + 1
+            ptr_free(mbuf)
     hub_zip_free(z)
     return 0
