@@ -401,8 +401,10 @@
   `hub_plugin_validate(root, json, n)` 校验 name/version/abi（"1.0" 或整数 1）/
   entry（相对、真实存在）/capabilities（doc/image/video/mesh/codec/net/agent
   的非空数组）/risk；与 `tool_package` 共用 `manifest_util.bs` 的名字/版本/
-  路径判据。`hub_plugin` 案 12 条 PASS。**仍缺**：动态加载/卸载/热更新/回滚、
-  插件沙箱/配额、能力发现与 conformance 测试。
+  路径判据。`hub_plugin` 案 12 条 PASS。
+- **完成（2026-12-28，能力发现）**：`hub_plugin_caps(data, n)` 从 manifest 取
+  capabilities，换行分隔返回；坏 JSON/缺字段回 0。`hub_plugin` 案 12→14 条 PASS。
+  **仍缺**：动态加载/卸载/热更新/回滚、插件沙箱/配额、conformance 测试。
 
 ### [~] AUTO-P2-05 学习闭环
 
@@ -649,7 +651,7 @@
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
-- [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
+- [~] hub 插件 manifest 合同 + 能力发现（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [x] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级/actor（AUTO-P4-02；D-66 已消）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once（AUTO-P3-01；僵尸回收/信号优雅退出仍缺）
 - [x] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练 + 权限保留（AUTO-P3-06）
@@ -792,6 +794,8 @@
 - **2026-12-28**：`agent_host repair/start`（symptom+gate → 四阶段计划 + fix_ledger
   先验）；第 14 档实测 stage=reproduce、计划含四段推进与历史修复。真正跑命令/
   最小 edit/自动回归/回滚仍缺。
+- **2026-12-28**：`hub_plugin_caps` 能力发现；`hub_plugin` 案 12→14 条 PASS。
+  动态加载/卸载/热更新/回滚、沙箱/conformance 仍缺。
 - **2026-12-28**：`nq_dup_global` / `nq_add_unique_global` 跨账户去重；
   `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。
 - **2026-12-28**：`audit_append` 加 actor；host 传账户名；`audit` 案 18→19 条
