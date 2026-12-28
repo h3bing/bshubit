@@ -498,6 +498,45 @@ def run_idle_loop(agent, port, w):
         stop_agent(proc)
 
 
+def run_notify(agent, port, w):
+    # notify/digest 只列未确认、按级分组；notify/ack 后从摘要里消失。
+    store = os.path.join(w, "store-notify")
+    qdir = os.path.join(store, "alice")
+    os.makedirs(qdir, exist_ok=True)
+    qpath = os.path.join(qdir, "notify_queue.jsonl")
+    with open(qpath, "w", encoding="utf-8") as f:
+        f.write('{"id":"n1","ts":1000,"level":"decision","kind":"info","title":"计划完成","body":"b1","ack":0}\n')
+        f.write('{"id":"n2","ts":2000,"level":"approval","kind":"action","title":"要审批","body":"b2","ack":0}\n')
+        f.write('{"id":"n3","ts":3000,"level":"failure","kind":"error","title":"测试红","body":"b3","ack":0}\n')
+    proc = start_agent(port, w, "notify")
+    try:
+        send(proc, {"jsonrpc": "2.0", "id": 20, "method": "notify/digest", "params": {}})
+        r1 = read_until(proc, 20, timeout=15.0)
+        res1 = (r1 or {}).get("result") or {}
+        d1 = res1.get("digest") or ""
+        print("notify.unacked=%s digest_len=%d" % (res1.get("unacked"), len(d1)))
+        if res1.get("unacked") != 3:
+            return "notify: 期望 unacked=3 raw=%s" % json.dumps(r1, ensure_ascii=False)
+        if "计划完成" not in d1 or "要审批" not in d1 or "测试红" not in d1:
+            return "notify: 摘要缺项 raw=%s" % json.dumps(r1, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 21, "method": "notify/ack", "params": {"id": "n2"}})
+        r2 = read_until(proc, 21, timeout=15.0)
+        acked = ((r2 or {}).get("result") or {}).get("acked")
+        print("notify.acked=%s" % acked)
+        if acked != 1:
+            return "notify: ack 未落盘 raw=%s" % json.dumps(r2, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 22, "method": "notify/digest", "params": {}})
+        r3 = read_until(proc, 22, timeout=15.0)
+        res3 = (r3 or {}).get("result") or {}
+        d3 = res3.get("digest") or ""
+        print("notify.after_unacked=%s" % res3.get("unacked"))
+        if res3.get("unacked") != 2 or "要审批" in d3:
+            return "notify: ack 后摘要仍含该项 raw=%s" % json.dumps(r3, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -536,6 +575,10 @@ def main():
         e7 = run_idle_loop(agent, port, w)
         if e7:
             print("FAIL: " + e7)
+            return 1
+        e8 = run_notify(agent, port, w)
+        if e8:
+            print("FAIL: " + e8)
             return 1
         print("RESULT: PASS")
         return 0

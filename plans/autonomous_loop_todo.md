@@ -486,7 +486,11 @@
   每账户 `<store>/<account>/notify_queue.jsonl`；`nq_add`（id 去重）、
   `nq_ack`、`nq_count_ack`、`nq_digest(since)`（只列未确认，按
   decision→approval→failure 分组，支持 since）、原子落盘、坏行跳过。
-  `notify_queue` 案 18 条 PASS。**仍缺**：与宿主/工具的通知接线、审计
+  `notify_queue` 案 18 条 PASS。
+- **完成（2026-12-28，RPC 接线）**：`agent_host` 新增 `notify/digest`
+  （回 `digest`/`unacked`，可按 `since_ms` 过滤）与 `notify/ack`（标记已读并
+  原子落盘，回 `acked`）；`agent_control_plane` 第 8 档实测 unacked=3 → ack →
+  unacked=2 且摘要不再含该项。**仍缺**：与工具的通知接线、审计
   （问了什么/谁答/何时）、通知去重策略。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
@@ -554,7 +558,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
-- [~] 通知队列/摘要（AUTO-P4-02；宿主/工具接线与审计仍缺）
+- [~] 通知队列/摘要 + notify RPC（AUTO-P4-02；工具接线/审计仍缺）
 - [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -644,7 +648,9 @@
   `repair_plan` 案 15 条 PASS。真正跑命令/最小 edit/自动回归/回滚仍缺。
 - **2026-12-28**：新增 `notify_queue.bs` 通知队列/摘要（decision/approval/failure；
   add/ack/count/digest/since；原子落盘、坏行跳过）；`notify_queue` 案 18 条 PASS。
-  与宿主/工具的通知接线、审计仍缺。
+- **2026-12-28**：`agent_host` 新增 `notify/digest` / `notify/ack` RPC；
+  `agent_control_plane` 第 8 档实测 unacked=3 → ack → unacked=2 且摘要不再含
+  该项。与工具的通知接线、审计仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。
