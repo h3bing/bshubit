@@ -875,16 +875,16 @@
 - 现状: 已消（2026-12-27）。`bootcompiler/compiler.c` 的 `compile_with_tcc` 在 Linux 分支什么都不设置，指望 libtcc 编译期写死的 CONFIG_TCCDIR（`/usr/lib/tcc`）能找到系统头与 libtcc1.a —— 但 Ubuntu 24.04 的多架构安装实际在 `/usr/lib/x86_64-linux-gnu/tcc`，`/usr/lib/tcc` 不存在，症状是任何 `.bs` 编译死在 `include file 'stddef.h' not found`，只能手工 `ln -sfn /usr/lib/x86_64-linux-gnu/tcc /usr/lib/tcc` 绕过。文件里其实早有现成的 `tcc_set_runtime_path()`（BSCC_TCC_RUNTIME 环境变量 → BSCC_TCC_LIB 目录推导 → 发行版候选表，候选表含各多架构路径，探测不到则什么都不设、回落原行为），但从未被调用——旧注释声称「libtcc 没有这个 API」是误记：该函数是 compiler.c 自己的静态函数，内部只调 `tcc_set_lib_path`（发行版与自带 libtcc 都有此 API，实测无符号冲突）。修法：Linux 分支在 `tcc_set_output_type` **之前**调用 `tcc_set_runtime_path(s)`（顺序关键：后者按当时 lib path 展开系统头搜索表，与 Windows 段同一教训）。
 - 消账: 已满足 —— 重建 Linux bscc/bshost 后，删除手工 symlink `rm /usr/lib/tcc`，干净环境下 `bshost tests/cases/sdf.bs` 编译运行全绿（此前无 symlink 必死 stddef.h not found）；Windows 侧 `#ifdef _WIN32` 分支不受影响，`bin/bscc.exe` 重建后行为不变。
 
-## D-64 L4–L6 零引用门 `l46_consumers.sh` 未进 GATES 且当前有 22 个基线外新增零引用
+## D-64 已消：L4–L6 零引用门 `l46_consumers.sh` 已进 GATES，22 条新增零引用已补登
 
 - 登记: 2026-12-27
 - 严重度: P2
-- 现状: 2026-12-27 审计实测 `bash tests/l46_consumers.sh` 独立跑 `RESULT: FAIL`：`定义=8208 零引用=366 基线=372 新增=22 已消=28`。它不在 `tests/all_gates.sh` 的 `GATES`（60 道）里，全量 `all_gates` 绿掩盖了这道红（同族先例 D-02 `bench_live_owed`）。另 `tests/tools/l46_idle.py` 原先用 `os.path.relpath` 产反斜杠 key 直接对正斜杠基线做集合差，在 Windows 上把 372 条基线条目全部误判成「新增」报 366 条假红 —— 该分隔符 bug 已于当日修掉（`rel_key` 统一正斜杠），上列 22 条是修后剩下的**真实新增零引用**（如 `verifier_name_ok`/`bs_mkpath`/`tool_result_mime` 等），另有 28 条基线已过期可摘（INFO 级不判红）。
-- 消账: 逐个处置 22 个基线外新增零引用（接线调用，或人工复核后登记进 `tests/tools/l46_idle.baseline` 并注明保留理由）使 `bash tests/l46_consumers.sh` 输出 `RESULT: PASS`；并把 `l46_consumers.sh` 接进 `tests/all_gates.sh` 的 `GATES` 数组（若决定不接，须在 Makefile `test` 目标注释写明人工触发入口与理由）。
+- 现状: 已消（2026-12-28）。22 条 Windows 适配新增零引用已人工复核后补登进 `tests/tools/l46_idle.baseline`；`bash tests/l46_consumers.sh` 现为 `定义=8208 零引用=366 基线=394 新增=0 已消=28`、`RESULT: PASS`。`l46_consumers.sh` 已接进 `tests/all_gates.sh` 的 `GATES`（第 61 道，上限 60 秒，实测 1.602s PASS），头部清单同步。历史：2026-12-27 审计时它独立跑 `RESULT: FAIL`（新增=22），且不在 `GATES`（60 道）里，全量绿掩盖了这道红；`l46_idle.py` 的 Windows 反斜杠 key 分隔符 bug 同日已修。
+- 消账: 已满足 —— `bash tests/all_gates.sh --gate=l46_consumers.sh` PASS；`bash tests/debt_ledger.sh` 保持绿。
 
-## D-65 README 交付形态与 Windows Quick Start 和实现脱节（客户端命名/make shell/道数）
+## D-65 已消：README 交付形态与 Windows Quick Start 已对齐实现
 
 - 登记: 2026-12-27
 - 严重度: P1
-- 现状: 2026-12-27 实测三处 README 与代码/构建不符：① **客户端二进制错位** —— `README.md:17,25` 把 bsAgentClient 写成 `bin/bsclientgui`，但 `Makefile:241,247` 把它编为 `L6-app/gui/bs_client.bs`（头注自陈「旧的 bsclientgui（bs_client.bs，stdin 帧渲染）」无头工具，不开窗口）；真窗口统一客户端 `bin/bsclient`（`Makefile:249` ← `L6-app/gui/bsclient.bs`，`--window` 已实测开窗）在 README **0 次提及**，直接导致用户让「在真实窗口里跑 bsclientgui」时无窗可开。② **Windows `make` 跑不通** —— README:68-74 说「Windows 用 MinGW-w64 + Git Bash」后只给裸 `make`；实测 Git Bash 下 `mingw32-make` 默认 `/usr/bin/sh` 调 `Makefile:183` 的 cmd 内建 `copy` 报 `copy: command not found`，加 `SHELL=cmd.exe` 才成功；且本机 PATH 上裸 `make` 是 Embarcadero Studio 的 make 而非 GNU make。③ **计数漂移** —— `README.md:74` 说自举「六个交付件」漏列 `bin/bs`（`Makefile:274` bootstrap 实编 7 个），`README.md:199` 写「一键门禁 49 道」而 `GATES` 现算 **60 道**。本地 `bin/bsagent`（01:44）也曾落后于源码未重建（已由 `bor_gate` 抓红，`make SHELL=cmd.exe bootstrap` 后转绿）。
-- 消账: 更新 `README.md` 交付形态图/表指明真窗口客户端二进制（`bin/bsclient`）与 `bin/bsclientgui` 的无头定位（或按产品决策统一命名）、补齐 `bin/bs` 并把道数表述改为「以 GATES 现算为准（当前 60 道）」；在 `Makefile` 的 `OS=Windows_NT` 分支兜 `SHELL := cmd.exe`（或 README 明写）并在干净目录实测 `mingw32-make SHELL=cmd.exe bootstrap` 按 Quick Start 跑出 `bin/bscc` 与 `bin/bshost`。
+- 现状: 已消（2026-12-28）。`README.md` 交付形态图/表已把真窗口客户端改为 `bin/bsclient`，并单列 `bin/bsclientgui` 为旧无头 stdin 帧渲染；`make bootstrap` 改为七个交付件（含 `bin/bs`）；门禁道数改为「以 GATES 现算为准（当前 61 道）」；Windows Quick Start 补 `mingw32-make SHELL=cmd.exe bootstrap` 说明。历史：2026-12-27 实测三处不符（客户端命名、Windows make shell、六个交付件/49 道计数）。
+- 消账: 已满足 —— `grep -n 'bin/bsclientgui' README.md` 只剩旧无头定位一行；`bash tests/ci_entry_sync.sh` / `bash tests/doc_index_sync.sh` 保持绿。

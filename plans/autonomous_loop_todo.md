@@ -1,0 +1,370 @@
+# 自治闭环 TODO：任务模式 / 空闲模式 / 部署模式
+
+> 目标（用户 2026-12-28 口径）：
+> 1. **任务模式**：用户给输入，agent 交付文档 / 代码 / 图片 / 视频 / 3D 等常规工作任务。
+> 2. **空闲模式**：没人用时，自己完善、自己扩展；hub 作为可挂载一切的内核。
+> 3. **部署模式**：本地单机、服务器、长期运行都能落地。
+>
+> 本文是施工图，不是完成声明。状态口径：
+> `[ ]` 未开始 · `[~]` 进行中/部分 · `[x]` 完成且有门禁 · `[!]` 被阻塞（写明原因）。
+>
+> 基线（2026-12-28）：
+> - `tests/run.sh`：`PASS=436 FAIL=0 SKIP=29 SCOPE=465`（Linux）。
+> - agent 门禁：`agent_control_plane` / `mcp_*` / `ws_control_gate` / `stream_incremental_gate` /
+>   `acp_gate` / `cli_gate` / `agent_llm_wired_stdio` / `agent_reason_frame` / `agent_pure_text` 全 PASS。
+> - 已知开放：D-27 / D-30 / D-31 / D-36 / D-44 / D-46 / D-48 / D-50 / D-53 / D-64 / D-65。
+>
+> 完成定义（整项目标）：
+> - **任务模式**：五类任务各有一条“输入 → 交付物 → verifier”的端到端门禁。
+> - **空闲模式**：调度器连续运行 7 天，能自动修复低风险问题、沉淀回归测试与知识，且不新增回归。
+> - **部署模式**：本地与服务器各有一套可复现部署；服务器具备守护、健康、多会话、授权、沙箱、备份。
+
+---
+
+## 0. 使用规则
+
+1. 每项必须有**可判验收**（命令、读数、门禁），不许写“感觉好了”。
+2. 每项改动必须跑受影响门禁；跨层改动跑 `tests/run.sh`。
+3. 新增能力必须同时补：实现 + 门禁 + 金标 + 文档 + DEBT 状态。
+4. 高风险项（改编译器/测试/安全边界）必须走隔离 worktree + 人工审批 + 可回滚。
+5. 优先级：P0（交付阻断）→ P1（任务模式）→ P2（空闲模式）→ P3（服务器）→ P4（人机/自治）。
+
+---
+
+## 一、P0：交付前必须修（阻断级）
+
+### [ ] AUTO-P0-01 `bs serve` 在 Windows 上可用
+
+- **现状**：`L6-app/agent/bs_cli.bs:1013` 用 `hub_execvp`；`bootcompiler/bscc_runtime.h:1980` 的
+  `_WIN32` 分支恒回 `-1`。Windows 上 `bs serve` 必回 5；`bs ask` 不受影响（走
+  `subagent_open` → `hub_spawn_io_err`）。
+- **任务**：
+  - [ ] 给 Windows 增加“起子进程 + 继承 stdio + 等待退出”的 `hub_execvp` 等价实现
+        （或新增 `hub_spawn_wait_inherit`，不改 POSIX 语义）。
+  - [ ] `bs_cmd_serve` 区分“起不来”（5）与“子进程正常退出”（透传/0）。
+  - [ ] 补 `tests/cli_gate.sh` 的 `serve` 真起进程档（Linux 先落，Windows 在
+        `run.ps1`/CI 补）。
+- **验收**：
+  - Linux：`bs serve --acp` 真起 `bsagent --acp`，CONNECT→ACK 通过。
+  - Windows：`bs serve --acp` 同上；`bs serve --listen` 能起 WS 并接受一次连接。
+- **依赖**：Windows 实机或 CI。
+- **关联**：D-61 的 Windows 子进程修复未覆盖 `hub_execvp`。
+
+### [x] AUTO-P0-02 README 交付形态与实现对齐（D-65）
+
+- **现状**：`README.md:17,25` 仍把真窗口客户端写成 `bin/bsclientgui`；真窗口是
+  `bin/bsclient`。`README.md:74` 写“六个交付件”漏 `bin/bs`；`README.md:199` 写
+  “49 道门禁”，现算 61 道。Windows Quick Start 未写 `SHELL=cmd.exe`。
+- **任务**：
+  - [ ] 交付形态图/表：`bin/bsclient` = 真窗口统一客户端；`bin/bsclientgui` = 无头
+        stdin 帧渲染；`bin/bs` = CLI 门面。
+  - [ ] `make bootstrap` 列 7 件（含 `bin/bs`）。
+  - [ ] 门禁道数改为“以 `GATES` 现算为准（当前 61 道）”。
+  - [ ] Windows Quick Start 补 `mingw32-make SHELL=cmd.exe bootstrap`。
+- **验收**：`grep` 不再出现旧说法；`ci_entry_sync` / `doc_index_sync` 仍绿。
+- **完成（2026-12-28）**：README 图/表改为 `bin/bsclient`，`bin/bsclientgui` 单列旧无头；
+  bootstrap 七件；门禁 61 道；Windows `SHELL=cmd.exe` 说明已补。
+  `bash tests/ci_entry_sync.sh` / `bash tests/doc_index_sync.sh` / `bash tests/debt_ledger.sh` 全 PASS。
+- **关联**：D-65。
+
+### [x] AUTO-P0-03 `l46_consumers.sh` 接进 `all_gates`（D-64）
+
+- **现状**：22 条基线外零引用已补登，`bash tests/l46_consumers.sh` 现在 PASS；
+  但它仍不在 `tests/all_gates.sh` 的 `GATES` 数组里，全量绿可能掩盖它。
+- **任务**：
+  - [ ] 把 `l46_consumers.sh` 加进 `GATES`（上限 60 秒）。
+  - [ ] 头部清单/道数同步；`Makefile test` 注释同步。
+  - [ ] 若决定不接，必须在 `Makefile test` 写明人工触发入口与理由。
+- **验收**：`bash tests/all_gates.sh --gate=l46_consumers.sh` PASS；道数自检通过。
+- **完成（2026-12-28）**：`l46_consumers.sh` 已进 `GATES`（第 61 道，上限 60 秒），
+  头部清单同步；实测 `PASS 1.602s`。22 条基线补登已在上一轮完成。
+- **关联**：D-64。
+
+### [ ] AUTO-P0-04 运行时健康与指标
+
+- **现状**：agent 只有 stderr 日志；没有 `system/health` / `system/metrics`。
+- **任务**：
+  - [ ] `agent_host` 增加 `system/health`（pid/uptime/version/commit/会话数/队列深度）。
+  - [ ] 增加 `system/metrics`（turns/tokens/tools/errors/latency/memory/fd/连接数）。
+  - [ ] stdio/WS/ACP 三入口都能读到；`bs serve` 透传。
+  - [ ] 指标计数点单点化，不散落。
+- **验收**：新增 `tests/cases/agent_health.bs` 或脚本门；JSON 形状稳定、可解析。
+- **关联**：P3 服务器模式的基础。
+
+### [ ] AUTO-P0-05 行为验收门（D-30）
+
+- **现状**：收尾门只认“编译过”，不认“产物运行结果对”；live 任务曾出现编译通过但
+  `bytes=-1`。
+- **任务**：
+  - [ ] 定义 `Task Contract` 的 `accept` 字段：文件可解码/尺寸/时长/页数/代码运行输出。
+  - [ ] `verifier.bs` 增加按 mime/类型的验收（doc/image/video/3d/code）。
+  - [ ] `orch_closing_gate` 在 produce 类任务上要求 `verifier` 通过；默认策略可配
+        （`ORCH_REQUIRE_RUN` 已有雏形）。
+  - [ ] 迁移既有 mock 用例，补 run/verify 档。
+- **验收**：同一 live 任务产物在工作区 `--run` 输出 `bytes=24`；缺工件/运行错必须判负。
+- **关联**：D-30、`plans/self_repair.md`。
+
+### [ ] AUTO-P0-06 沙箱 Tier 1（D-46 第一档）
+
+- **现状**：`tool_guard` 只挡路径越界/红线/审批/预算；`bash` 能读区外、起任意进程、
+  出网；`run` 区内免审即可执行任意代码。
+- **任务**：
+  - [ ] `bash` 默认 `APPROVE_ALWAYS` + 只读白名单免审。
+  - [ ] `run` 提 `APPROVE_ALWAYS`。
+  - [ ] 出网命令（curl/wget/nc/ssh/scp/rsync）默认拒，除非 `--allow-net`。
+  - [ ] `--allow-bash` / `--allow-run` 显式开关（缺省关）。
+  - [ ] 负例门禁：读区外/写区外/出网/unshare。
+- **验收**：`tests/cases/sandbox_exec.bs` + `tests/sandbox_probe.sh`；正常 compile/run
+  不回归。
+- **关联**：D-46、`docs/agent_sandbox.md`。
+
+### [ ] AUTO-P0-07 Windows CI 转硬 + 外部依赖
+
+- **现状**：`windows-smoke` 仍 `continue-on-error`；`lz4` 等外部依赖缺失会红。
+- **任务**：
+  - [ ] CI 安装 `lz4` / `cryptography` 等测试依赖。
+  - [ ] Windows smoke 跑 `run.ps1 -TempRedirect` + 关键门禁。
+  - [ ] 出现一次全绿后转硬性。
+- **验收**：GitHub Actions 一次全绿日志；`ci_entry_sync` 绿。
+- **关联**：D-36。
+
+---
+
+## 二、P1：任务模式（用户输入 → 交付物）
+
+### [ ] AUTO-P1-01 Task Contract 统一入口
+
+- **任务**：
+  - [ ] 定义任务合同：输入类型、交付物、验收、预算、风险、审批。
+  - [ ] `session/prompt` 接受 `accept`/`artifacts`/`risk` 字段（向后兼容）。
+  - [ ] `tool_plan` / `task_tree` 能表达 produce/verify 节点。
+- **验收**：`tests/cases/task_contract.bs` 覆盖 read/edit/generate 三档。
+
+### [ ] AUTO-P1-02 文档任务验收
+
+- **现状**：`doc_pipe` 支持 PDF/DOCX/XLSX/PPTX/EPUB/HTML/Markdown/LaTeX/RST/RTF 等；
+  `doc` 工具与 `verifier` 已有。
+- **任务**：
+  - [ ] 文档验收：页数/可解码/关键文本/表格/图片数量。
+  - [ ] 复杂版式（页眉页脚、修订、公式、图表）单列能力矩阵，不假装全保真。
+  - [ ] 模板化批量生成（输入数据 → N 份文档）。
+- **验收**：`tests/cases/doc_task_accept.bs`；至少 PDF/DOCX/Markdown 三向。
+
+### [ ] AUTO-P1-03 图片任务验收
+
+- **现状**：`imagemcp` 分层 SVG + PNG/JPEG/GIF/TIFF/BMP/ICO；`image` 文生图；
+  `guimcp`；字体渲染。
+- **任务**：
+  - [ ] 图片验收：尺寸/格式/可解码/图层数/包围盒。
+  - [ ] 真实文生图端点 live 往返（需外部服务与密钥，仓内不落）。
+  - [ ] 位图编辑能力矩阵：抠图/蒙版/滤镜/超分（缺的明确记名）。
+- **验收**：`tests/cases/image_task_accept.bs`；`agent_image_roundtrip` 保持绿。
+
+### [ ] AUTO-P1-04 视频任务验收
+
+- **现状**：`videomcp` 脚本 → 帧 → MP4/MKV/APNG/GIF/PNG；字幕/音频/运镜/裁切；
+  `anim` 工具。**编码是 MJPEG，不是 H.264/HEVC/AV1**；长视频受内存限制。
+- **任务**：
+  - [ ] 视频验收：时长/帧数/可解码/字幕轨/音轨。
+  - [ ] 明确 H.264/HEVC/AV1 缺口；决定“自研编码器”还是“MCP 外挂 ffmpeg”。
+  - [ ] 长视频分段导出/内存上限。
+  - [ ] 复杂剪辑/特效/转场/配音克隆能力矩阵。
+- **验收**：`tests/cases/video_task_accept.bs`；MP4/MKV 可被外部裁判读回。
+
+### [ ] AUTO-P1-05 3D 任务验收
+
+- **现状**：`hub_sdf` 16 种图元、CSG、变换、网格化、OBJ/STL/PLY/GLB、BVH、渲染；
+  `sdfmcp`。**不是通用网格编辑/骨骼/动画/PBR 全套**。
+- **任务**：
+  - [ ] 3D 验收：网格可解析/顶点面数/GLB 可加载/材质。
+  - [ ] 通用网格导入（OBJ/GLB）与编辑能力矩阵。
+  - [ ] 动画/骨骼/物理明确记名（做或不做）。
+- **验收**：`tests/cases/sdf_task_accept.bs`；`sdf` 全量保持绿。
+
+### [ ] AUTO-P1-06 长任务断点续跑
+
+- **现状**：session 落盘、task tree 部分持久化；跨进程断点续跑未做。
+- **任务**：
+  - [ ] 任务状态机 + journal（开始/每轮/每工具/结束）。
+  - [ ] 幂等工具键；崩溃后从 journal 恢复。
+  - [ ] 长任务心跳与超时。
+- **验收**：注入 kill -9，重启后从最近检查点继续；不重复副作用。
+
+### [ ] AUTO-P1-07 多模态输入 `image_url`（D-27）
+
+- **现状**：`image_url` 在 `L6-app/agent` 内 0 命中；图像/视频输入未接。
+- **任务**：
+  - [ ] `MsgLog` / `LlmRequest` / wire / transport 支持 `image_url`（base64/URL）。
+  - [ ] `read` 图片回灌、`doc` 渲染 PNG 回灌。
+  - [ ] live 端点验证（需外部服务）。
+- **验收**：`agent_llm_min` 增多模态请求体判线；live 读数落 `tests/bench/last_live.txt`。
+
+---
+
+## 三、P2：空闲模式（自我完善 / 自我扩展）
+
+### [ ] AUTO-P2-01 空闲调度器
+
+- **任务**：
+  - [ ] 工作队列：测试红、崩溃、DEBT、性能回归、文档漂移、用户反馈。
+  - [ ] 选题评分：风险 × 收益 × 预算；低风险自动，中风险通知，高风险阻塞。
+  - [ ] 空闲检测：用户活跃时暂停；预算/CPU/token 配额。
+  - [ ] 每日摘要：做了什么、改了什么、哪些要人看。
+- **验收**：`tests/cases/idle_scheduler.bs`；模拟 7 天队列，低风险项自动完成、高风险项挂起。
+
+### [ ] AUTO-P2-02 自修复闭环（D-31）
+
+- **任务**：
+  - [ ] 隔离 worktree + 沙箱 + 超时。
+  - [ ] 复现 → 最小失败点 → 定位 → 最小 edit → 复验。
+  - [ ] 自动生成回归测试；写 fix ledger（症状/根因/补丁/验证）。
+  - [ ] 失败回滚，带证据收手；最多两轮。
+- **验收**：连续 10 个不同注入，200k 内成功率/ token/ MTTR 有读数；`tests/` 零改动
+  （除非新增回归测试）；全量 `run.sh` 不新增 FAIL。
+- **关联**：D-31、`plans/self_repair.md`。
+
+### [ ] AUTO-P2-03 自扩展流水线
+
+- **任务**：
+  - [ ] 工具包格式：schema + risk + 实现 + 测试 + 沙箱 + 版本。
+  - [ ] 生成 → 编译 → 测试 → 注册 → 灰度 → 回滚。
+  - [ ] MCP/skill 同形。
+- **验收**：agent 自动生成一个只读工具并通过门禁；注册后可被模型调用；回滚干净。
+
+### [ ] AUTO-P2-04 hub 插件合同
+
+- **现状**：hub 是编译期模块；没有动态插件 ABI/版本/沙箱/热加载。
+- **任务**：
+  - [ ] 定义插件 manifest：能力、数据契约、版本、风险、入口。
+  - [ ] 动态加载/卸载/热更新/回滚（BS 模块或 MCP 子进程）。
+  - [ ] 插件沙箱与资源配额。
+  - [ ] 能力发现与 conformance 测试。
+- **验收**：新增一个 hub 模块不重启主进程即可挂载/卸载；插件崩溃不影响主 agent。
+
+### [ ] AUTO-P2-05 学习闭环
+
+- **任务**：
+  - [ ] 每次修复沉淀：regression test + memory/CKB/skill + 文档/DEBT。
+  - [ ] 失败模式聚类；重复问题自动命中已有 fix。
+  - [ ] 画像/教训接线（`model_profile` 从 attic 取回或替代）。
+- **验收**：同一类 bug 第二次出现时，agent 直接命中 fix；门禁有判线。
+
+### [ ] AUTO-P2-06 自治等级与风险策略
+
+- **任务**：
+  - [ ] L0 只建议 / L1 低风险自动+人审 / L2 自动合并隔离分支 / L3 自动部署 canary /
+        L4 全自治 + kill switch。
+  - [ ] 风险分级、预算、审批、回滚。
+- **验收**：每级有策略表 + 门禁；越级操作必须被拒。
+
+---
+
+## 四、P3：服务器模式（长期运行）
+
+### [ ] AUTO-P3-01 守护与恢复
+
+- **任务**：systemd/supervisord、崩溃重启、优雅退出、看门狗、僵尸回收。
+- **验收**：kill -9 后 5 秒内恢复；会话/任务从 journal 继续。
+
+### [ ] AUTO-P3-02 多会话/多连接
+
+- **现状**：WS 单连接；全局 arena 每帧 reset。
+- **任务**：per-session/per-connection arena；连接池；并发调度；背压。
+- **验收**：两个客户端同时 prompt，互不串会话；`ws_control_gate` 扩多连接档。
+
+### [ ] AUTO-P3-03 多账户与授权（D-50）
+
+- **任务**：token→account 路由；session 隔离；B 账户读不到 A 的 session；
+  `bs sessions --project p` 只列该项目。
+- **验收**：`agent_multi` 扩跨账户读 session 被拒；`cli_gate` 扩 project 过滤。
+
+### [ ] AUTO-P3-04 资源配额与可观测
+
+- **任务**：每会话 token/轮次/墙钟/内存/连接数；结构化日志/轮转；metrics/告警。
+- **验收**：超配额被拒且不崩；指标可读；日志可轮转。
+
+### [ ] AUTO-P3-05 状态 journal 与幂等
+
+- **任务**：任务/工具/副作用 journal；幂等键；崩溃恢复；重放。
+- **验收**：kill -9 后重放不重复副作用；任务状态可回放。
+
+### [ ] AUTO-P3-06 备份/恢复
+
+- **任务**：store/user/session 备份；恢复演练；加密/权限。
+- **验收**：备份 → 清空 → 恢复 → 会话可读、任务可续。
+
+### [ ] AUTO-P3-07 自更新/灰度/kill switch
+
+- **任务**：自更新、canary、回滚、kill switch、版本签名。
+- **验收**：坏版本自动回滚；kill switch 一键停任务。
+
+### [ ] AUTO-P3-08 沙箱 Tier 2/3（D-46）
+
+- **任务**：Landlock/seccomp/容器；网络 deny；写限制；MCP/子代理 spawn 口。
+- **验收**：`sandbox_exec` 四条负例；正常 compile/run/MCP 不回归。
+
+---
+
+## 五、P4：人机回路（必要时互通）
+
+### [ ] AUTO-P4-01 `ask_user` 工具
+
+- **任务**：问题/选项/超时/紧急度；pending 状态；回答后继续；超时升级/放弃。
+- **验收**：`tests/cases/ask_user.bs`；CLI/GUI/WS 三通道都能答。
+
+### [ ] AUTO-P4-02 通知/摘要/审计
+
+- **任务**：通知队列；分级（决策/授权/失败）；digest；审计（问了什么/谁答/何时）。
+- **验收**：通知不丢、不重复；摘要可读；审计可查。
+
+### [ ] AUTO-P4-03 CLI 交互审批/多轮
+
+- **现状**：`bs ask` 一锤子买卖；无 `approve_fn`；需审批工具默认拒。
+- **任务**：交互式审批；多轮 REPL；`--json`/`--stream` 保持。
+- **验收**：`cli_gate` 扩审批 allow/deny 两档。
+
+### [ ] AUTO-P4-04 GUI agent 通道门禁
+
+- **现状**：`gui_real_click_gate` 测 UI，不测 `bsclient --agent` 的 agent 通道；
+  Linux 真窗口臂未落。
+- **任务**：Windows 补 `bsclient --agent` 端到端；Linux Xvfb 对照臂。
+- **验收**：发送 prompt → agent 回执 → UI 更新；断线重连。
+
+### [ ] AUTO-P4-05 自治策略与 kill switch
+
+- **任务**：何时自动、何时问人、何时停；预算/风险/审批；一键停。
+- **验收**：策略表 + 门禁；越权操作被拒；kill switch 生效。
+
+---
+
+## 六、建议执行顺序（第一轮）
+
+1. **AUTO-P0-02**（README 交付形态）—— 低成本、用户可见。
+2. **AUTO-P0-03**（l46 进 GATES）—— 低成本、防回归。
+3. **AUTO-P0-04**（health/metrics）—— 服务器与空闲调度的地基。
+4. **AUTO-P0-05**（行为验收）—— 任务模式与自修复的裁判。
+5. **AUTO-P0-06**（沙箱 Tier 1）—— 安全边界。
+6. **AUTO-P0-01**（Windows `bs serve`）—— 需要 Windows 实机/CI。
+7. **AUTO-P1-01**（Task Contract）—— 五类任务的统一入口。
+8. **AUTO-P2-01/02**（空闲调度 + 自修复）—— 真正的闭环起点。
+
+---
+
+## 七、当前状态
+
+- [x] 基线全量：`PASS=436 FAIL=0 SKIP=29 SCOPE=465`
+- [x] agent 门禁全绿（见头部）
+- [x] 22 条 L4–L6 零引用已补登（D-64）
+- [x] `l46_consumers.sh` 接进 GATES（第 61 道，D-64）
+- [x] README 交付形态对齐（D-65）
+- [ ] 本文剩余 P0/P1/P2/P3/P4 项
+
+## 八、进度记录
+
+- **2026-12-28**：建立本 TODO；完成 AUTO-P0-02（README 交付形态，D-65）与
+  AUTO-P0-03（`l46_consumers.sh` 进 GATES，D-64）。验证：
+  `bash tests/all_gates.sh --gate=l46_consumers.sh` PASS（1.602s）；
+  `bash tests/ci_entry_sync.sh` / `bash tests/doc_index_sync.sh` /
+  `bash tests/debt_ledger.sh` 全 PASS。
+
+> 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。

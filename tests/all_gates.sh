@@ -27,6 +27,7 @@
 #     样本有保鲜期，语料与机器都在变，按 3 × 993 ≈ 2979 取整 3000。
 #   bshost_failmodes.sh     失败路径：崩溃 vs 拒绝 〔上限 90 秒〕
 #   l123_consumers.sh       L1-L3 消费者：收敛计划逐条给结论 〔上限 60 秒〕
+#   l46_consumers.sh        L4-L6 零引用台账（2026-12-28 接进 GATES，D-64）：基线之外新增的零引用函数判红；22 条 Windows 适配新增读口已补登 〔上限 60 秒〕
 #   runtime_sync.sh         运行时声明同步：runtime.bs 的每个 extern fn 都要有 C 定义 〔上限 60 秒〕
 #   runtime_unused_gate.sh  运行时反向门禁：未登记的新增 unused extern 判红、基线漂移判红 〔上限 60 秒〕
 #   trust_boundaries.sh     信任边界表读数同步（2026-12-21 加，VER-04）：docs/trust_boundaries.md 的 extern 清点必须与 runtime.bs 现算值一致，否则文档在「看起来仍然是对的」状态下腐烂 〔上限 60 秒〕
@@ -296,6 +297,7 @@ GATES=(
   "sema_cross.sh:语义交叉:5400"
   "bshost_failmodes.sh:失败路径:90"
   "l123_consumers.sh:L1-L3 消费者:60"
+  "l46_consumers.sh:L4-L6 零引用台账:60"
   "runtime_sync.sh:运行时声明同步:60"
   "runtime_unused_gate.sh:运行时反向门禁:60"
   "trust_boundaries.sh:信任边界表同步:60"

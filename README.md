@@ -14,7 +14,7 @@ bshubit 没有给现有语言挂一个 AI 插件，而是反过来问：如果�
 ┌────────────────────────────┐   ACP / JSON-RPC（stdio，一行进一行出）   ┌─────────────────────────────┐
 │       bsAgentClient         │  ←───── A2UI 帧（下发界面）─────         │           bsAgent            │
 │       完整而简单的 GUI       │  ──────→ 事件 / 审批（上行）─────        │  文档解析 · 网络通讯 · 机器学习 │
-│       bin/bsclientgui        │                                        │        bin/bsagent           │
+│        bin/bsclient          │                                        │        bin/bsagent           │
 └────────────────────────────┘                                        └─────────────────────────────┘
 ```
 
@@ -22,7 +22,8 @@ bshubit 没有给现有语言挂一个 AI 插件，而是反过来问：如果�
 
 | 主体 | 产物 | 职责 | 代码规模（实测） |
 |---|---|---|---|
-| **bsAgentClient** | `bin/bsclientgui` | 无状态投影壳：只做「解树 → 算布局 → 画 → 回事件」四件事 | `L6-app/gui` 8 只 / 7,965 行 |
+| **bsAgentClient** | `bin/bsclient` | 真窗口/无头统一客户端：只做「解树 → 算布局 → 画 → 回事件」四件事；`--window` 开真窗口，缺省无头出 PNG | `L6-app/gui` 8 只 / 7,965 行 |
+| **bsAgentClient（旧无头）** | `bin/bsclientgui` | 旧的无头 stdin 帧渲染工具，不开真窗口；保留给既有脚本 | `L6-app/gui` 1 只 |
 | **bsAgent** | `bin/bsagent` | 体系核心：系统提示、会话、工具调用、记忆、任务树、审批、LLM 端点 | `L6-app/agent` 44 只 / 18,977 行 |
 | **bs CLI** | `bin/bs` | 命令行门面：`ask` / `sessions` / `show` / `project` / `config` / `serve`，复用 ACP 客户端，退出码固定 | `L6-app/agent` 1 只 |
 
@@ -64,6 +65,8 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 - 装了 `libtcc-dev` 却没装 `tcc`，构建时会报 `include file 'stddef.h' not found`。
 - 自建 tcc 装在**非标准前缀**（`~/.local`、`/opt`、conda、nix）时，用 `make LIBTCC_DIR=<prefix>`（约定 `include/libtcc.h`、`lib/libtcc.a`）。
 - Windows 用 MinGW-w64 + Git Bash；内嵌 TCC 运行时随仓库提供（`tcc/`），不必单独装。
+- Windows 下若 `mingw32-make` 默认走 `/usr/bin/sh` 导致 `copy: command not found`，用
+  `mingw32-make SHELL=cmd.exe bootstrap`（Makefile 的 Windows 配方是 cmd 语法）。
 
 完整依赖与平台矩阵见 [`DEPENDENCIES.md`](DEPENDENCIES.md)。
 
@@ -71,7 +74,7 @@ sudo apt install libtcc-dev tcc zlib1g-dev
 
 ```bash
 make            # ① 编译引导器 → bin/bscc（默认用 tcc；实测约 3 秒）
-make bootstrap  # ② 自举出六个交付件：bshost / bslsp / bsagent / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
+make bootstrap  # ② 自举出七个交付件：bshost / bslsp / bsagent / bs / bsclientgui / bsagentgui / bsclient（实测约 4.5 秒）
 make mcp        # ③ 可选：MCP 交付件 bin/sdfmcp + bin/imagemcp + bin/audiomcp + bin/videomcp + bin/guimcp（同 make sdfmcp / make imagemcp / make audiomcp / make videomcp / make guimcp）
 ```
 
@@ -196,7 +199,7 @@ $ bin/bscc tests/errors/mutability.bs --check
 
 ```bash
 make test   # 卫生扫描 + 静态扫描 + 金标回归 + 健壮性（含全量金标，长跑）
-make gates  # 一键门禁 49 道（bash tests/all_gates.sh，道数以 GATES 数组现算；历史读数：2026-12-14 41 道 66 分 59.1 秒、2026-12-20 D-37 起 42 道；2026-12-24 现算 49 道）
+make gates  # 一键门禁 61 道（bash tests/all_gates.sh，道数以 GATES 数组现算；历史读数：2026-12-14 41 道 66 分 59.1 秒、2026-12-20 D-37 起 42 道；2026-12-28 现算 61 道）
 make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 # Windows 原生驱动器（GitHub 的 windows job 同一条）：
 powershell -File tests\run.ps1 -TempRedirect
