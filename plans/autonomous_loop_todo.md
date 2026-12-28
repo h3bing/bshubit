@@ -372,12 +372,16 @@
 - **任务**：
   - [x] L0 只建议 / L1 低风险自动+人审 / L2 自动合并隔离分支 / L3 自动部署 canary /
         L4 全自治 + kill switch。
-  - [~] 风险分级、预算、审批、回滚（策略表/风险参数已做；预算/审批/回滚接线仍缺）。
+  - [~] 风险分级、预算、审批、回滚（策略表/风险参数/审批接线已做；预算/回滚仍缺）。
 - **验收**：每级有策略表 + 门禁；越级操作必须被拒。
 - **完成（2026-12-28，策略表）**：新增 `L6-app/agent/autonomy.bs`：L0–L4 对
   读/写/执行/出网/合并/部署给出 allow/ask/deny；越级一律 deny；kill switch
   打开时除只读外全 deny；非法等级/动作/风险回 deny。`autonomy` 案 31 条 PASS。
-  **仍缺**：与宿主审批/预算/回滚的接线。
+- **完成（2026-12-28，接进 tool_guard）**：`GUARD_AUTONOMY_LEVEL/KILL` 默认 L4；
+  降级时按 `AgentTool.risk` 映射动作：DENY 直接拒、ASK 强制走审批回调（不认
+  `APPROVE_NONE`/区内免审捷径）。`autonomy_guard` 案 14 条 PASS（L0 写=拒且不落盘、
+  L1 写=放行、L2 执行=放行、kill switch 写=拒/读=放行）。
+  **仍缺**：预算/回滚接线、`bsagent --autonomy` CLI 参数。
 
 ---
 
@@ -405,10 +409,14 @@
 - **任务**：每会话 token/轮次/墙钟/内存/连接数；结构化日志/轮转；metrics/告警。
 - **验收**：超配额被拒且不崩；指标可读；日志可轮转。
 
-### [ ] AUTO-P3-05 状态 journal 与幂等
+### [~] AUTO-P3-05 状态 journal 与幂等
 
 - **任务**：任务/工具/副作用 journal；幂等键；崩溃恢复；重放。
 - **验收**：kill -9 后重放不重复副作用；任务状态可回放。
+- **完成（2026-12-28，由 AUTO-P1-06 覆盖）**：`journal.bs` 已有
+  turn/tool 事件、`journal_tool_key` 幂等键、`journal_open_turn` 未闭合判据、
+  `journal_last_turn_keys` 已完成清单、心跳/停滞读数。**仍缺**：崩溃后自动重放
+  （当前是提示模型续跑，不自动重放）。
 
 ### [ ] AUTO-P3-06 备份/恢复
 
@@ -452,10 +460,14 @@
 - **任务**：Windows 补 `bsclient --agent` 端到端；Linux Xvfb 对照臂。
 - **验收**：发送 prompt → agent 回执 → UI 更新；断线重连。
 
-### [ ] AUTO-P4-05 自治策略与 kill switch
+### [x] AUTO-P4-05 自治策略与 kill switch
 
 - **任务**：何时自动、何时问人、何时停；预算/风险/审批；一键停。
 - **验收**：策略表 + 门禁；越权操作被拒；kill switch 生效。
+- **完成（2026-12-28，由 AUTO-P2-06 覆盖）**：`autonomy.bs` 策略表 +
+  `tool_guard` 的 `GUARD_AUTONOMY_LEVEL/KILL`：越级动作 DENY、ASK 强制审批、
+  kill switch 只放只读。`autonomy` 31 条 + `autonomy_guard` 14 条 PASS。
+  **仍缺**：`bsagent --autonomy/--kill-switch` CLI 参数、预算/回滚接线。
 
 ---
 
@@ -495,7 +507,9 @@
 - [~] 空闲调度器队列/选题/7 天模拟（AUTO-P2-01；与 bs_agent 主循环接线仍缺）
 - [~] 修复账本（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
 - [~] 失败签名聚类/回查（AUTO-P2-05；自动沉淀/画像接线仍缺）
-- [~] 自治等级策略表（AUTO-P2-06；宿主审批/预算/回滚接线仍缺）
+- [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
+- [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
+- [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；CLI 仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -582,5 +596,12 @@
 - **2026-12-28**：完成 AUTO-P2-06 的自治等级策略表。新增 `autonomy.bs`：
   L0–L4 对读/写/执行/出网/合并/部署给 allow/ask/deny；越级一律 deny；
   kill switch 只放只读；`autonomy` 案 31 条 PASS。宿主审批/预算/回滚接线仍缺。
+- **2026-12-28**：自治等级接进 `tool_guard`：`GUARD_AUTONOMY_LEVEL/KILL` 默认 L4；
+  DENY 直接拒、ASK 强制审批回调；新增 `autonomy_guard` 案 14 条 PASS
+  （L0 写=拒且不落盘、L1 写=放行、L2 执行=放行、kill switch 写=拒/读=放行）。
+  预算/回滚/`bsagent --autonomy` CLI 仍缺。
+- **2026-12-28**：P3-05 标记部分完成（journal/工具事件/幂等键/心跳由 P1-06 覆盖，
+  自动重放仍缺）；P4-05 标记完成（策略表/tool_guard/kill switch 由 P2-06 覆盖，
+  CLI 参数仍缺）。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
