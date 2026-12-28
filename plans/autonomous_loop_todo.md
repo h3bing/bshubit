@@ -244,13 +244,17 @@
   - [x] STL ASCII + 二进制导入。
   - [x] PLY ASCII 导入。
   - [x] GLB 完整解析进 `HubMesh`（JSON chunk + BIN chunk，POSITION/indices）。
-  - [ ] 材质/UV/法线验收。
+  - [x] 材质/UV/法线验收（GLB `materials`/`TEXCOORD_0`/`NORMAL` 存在性与计数）。
 - **验收**：`mesh.import:<path>?format=obj&min_verts=3&min_tris=1` 可用；
   `verifier` 案增 5 条（42→47），PASS。GLB/材质/UV 留 P1-05c。
 - **完成（2026-12-28，GLB 部分）**：`verifier_glb_import` 解析 GLB JSON chunk +
   BIN chunk，支持 POSITION(FLOAT VEC3) + indices(U16/U32) + 多 mesh/primitive；
   `mesh.import:cube.glb?format=glb&min_verts=1&min_tris=1` 通过。仍缺材质/UV/
   法线验收，留 P1-05d。
+- **完成（2026-12-28，材质/UV/法线）**：`verifier_glb_import` 统计 `materials`
+  数量，并检查 `TEXCOORD_0`/`NORMAL` accessor 的 count 是否与 POSITION 一致；
+  `mesh.import:cube.glb?format=glb&min_materials=1` 通过，`uv=1`/`normal=1`
+  在无 UV/法线的 cube 上正确回 -2。`verifier` 案 47→50 条，PASS。
 
 ### [ ] AUTO-P1-06 长任务断点续跑
 
@@ -441,6 +445,7 @@
 - [x] 3D 任务验收（AUTO-P1-05，OBJ/STL/PLY/GLB 解析 + 顶点/面/网格数）
 - [x] 网格导入（AUTO-P1-05b，OBJ/STL/PLY → HubMesh）
 - [x] GLB 导入（AUTO-P1-05c，JSON+BIN → HubMesh）
+- [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -493,5 +498,8 @@
 - **2026-12-28**：完成 AUTO-P1-05c（GLB 导入）。`verifier_glb_import` 解析
   JSON+BIN chunk，支持 POSITION/indices/多 mesh；`mesh.import:cube.glb` 通过。
   材质/UV/法线验收留 P1-05d。
+- **2026-12-28**：完成 AUTO-P1-05d（材质/UV/法线验收）。`verifier_glb_import`
+  统计 materials 数量并检查 TEXCOORD_0/NORMAL 的 count 与 POSITION 一致；
+  `verifier` 案 47→50 条，PASS。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
