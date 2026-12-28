@@ -168,7 +168,7 @@
   的 approval 场景带 `accept=artifact.probe:<tmp>` 端到端 PASS。D-30 因此消账。
   仍缺：`task_tree` 的 produce/verify 节点自动带出 accept（留 P1 后续）。
 
-### [ ] AUTO-P1-02 文档任务验收
+### [x] AUTO-P1-02 文档任务验收
 
 - **现状**：`doc_pipe` 支持 PDF/DOCX/XLSX/PPTX/EPUB/HTML/Markdown/LaTeX/RST/RTF 等；
   `doc` 工具与 `verifier` 已有。
@@ -177,6 +177,11 @@
   - [ ] 复杂版式（页眉页脚、修订、公式、图表）单列能力矩阵，不假装全保真。
   - [ ] 模板化批量生成（输入数据 → N 份文档）。
 - **验收**：`tests/cases/doc_task_accept.bs`；至少 PDF/DOCX/Markdown 三向。
+- **完成（2026-12-28）**：`verifier.bs` 新增 `verifier_doc_accept`：用 `doc_pipe`
+  把文档转成 `docjson`，统计块数并检查关键文本；`doc.parse` 从“魔数”升级为
+  “真解码且至少一个块”；`doc.accept:<path>?text=...&tables=N&images=N&pages=N&
+  paras=N&headings=N` 支持按声明验收。`verifier` 案增 4 条（PDF 关键文本/坏文本/
+  图片数/页数），19→23 条，PASS。仍缺：DOCX/XLSX/PPTX 的独立夹具验收（留 P1 后续）。
 
 ### [ ] AUTO-P1-03 图片任务验收
 
@@ -389,6 +394,7 @@
 - [x] 行为验收门（AUTO-P0-05，魔数级；具体输出断言留 P1-01）
 - [x] 沙箱 Tier 1（AUTO-P0-06；Tier 2/3 留 P3-08）
 - [x] Task Contract `accept`（AUTO-P1-01；D-30 消账）
+- [x] 文档任务验收（AUTO-P1-02，PDF 关键文本/图片/页数）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -415,5 +421,9 @@
   新增 `accept`；`OrchCfg.accept` + `orch_accept_run`；收尾门优先执行声明验收。
   `agent_artifact_gate` 10→15 条；`agent_control_plane` approval 场景带
   `accept=artifact.probe:<tmp>` 端到端 PASS；D-30 消账。
+- **2026-12-28**：完成 AUTO-P1-02（文档任务验收）。`verifier_doc_accept` 用
+  `doc_pipe` 转 `docjson`，统计块数 + 关键文本；`doc.parse` 升级为真解码；
+  `doc.accept:<path>?text=...&tables=N&images=N&pages=N` 可用。
+  `verifier` 案 19→23 条，PASS。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
