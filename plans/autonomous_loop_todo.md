@@ -271,6 +271,9 @@
 - **完成（2026-12-28，状态机底座）**：`journal_open_turn` 判断上一轮是否未闭合；
   `journal_append_turn_start/turn_end/resume` 辅助；`agent_host` 在
   `journal_open_turn != 0` 时先写 `resume` 再开新轮。`journal` 案 8→10 条 PASS。
+- **完成（2026-12-28，恢复提示）**：`agent_host` 检测到未闭合轮时，向会话
+  追加一条 system 提示「上次任务中断，请从上次停下的地方继续；先检查已有产物」，
+  让模型下一轮先检查产物再决定下一步。`journal` 案 10 条 PASS。
   **仍缺**：幂等工具键、崩溃后自动从 journal 恢复执行、心跳/超时。
 
 ### [x] AUTO-P1-07 多模态输入 `image_url`（D-27）
