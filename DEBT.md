@@ -887,3 +887,10 @@
 - 严重度: P1
 - 现状: 已消（2026-12-28）。`README.md` 交付形态图/表已把真窗口客户端改为 `bin/bsclient`，并单列 `bin/bsclientgui` 为旧无头 stdin 帧渲染；`make bootstrap` 改为七个交付件（含 `bin/bs`）；门禁道数改为「以 GATES 现算为准（当前 61 道）」；Windows Quick Start 补 `mingw32-make SHELL=cmd.exe bootstrap` 说明。历史：2026-12-27 实测三处不符（客户端命名、Windows make shell、六个交付件/49 道计数）。
 - 消账: 已满足 —— `grep -n 'bin/bsclientgui' README.md` 只剩旧无头定位一行；`bash tests/ci_entry_sync.sh` / `bash tests/doc_index_sync.sh` 保持绿。
+
+## D-66 未消：`hub_notify_post_json` 对已回 Content-Length 的本地响应仍挂住
+
+- 登记: 2026-12-28
+- 严重度: P1
+- 现状: `tool_notify` 调 `hub_notify_post_json` 向 `http://127.0.0.1:<port>/` POST 时，`hub_http_send_ex_addr` 的 `hub_tcp_recv_full` 在服务端已回 `Content-Length` + `Connection: close` 后仍不返回；`timeout 20` 实测 rc=124，Python 侧 BrokenPipe。`agent_control_plane` 的 notify-tool 端到端因此未进门禁；`tool_notify` 的本地 `notify_queue` 审计副本代码已就绪，但未跑过真推送。
+- 消账: 给 `hub_tcp_recv_full`（或 `hub_http_send_ex_addr`）加「Content-Length 收满即停 / socket 超时」判据，并在 `tests/tools/agent_control_plane.py` 恢复 notify-tool 档；`bash tests/agent_control_plane.sh` PASS 后消账。

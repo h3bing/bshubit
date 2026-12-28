@@ -490,8 +490,12 @@
 - **完成（2026-12-28，RPC 接线）**：`agent_host` 新增 `notify/digest`
   （回 `digest`/`unacked`，可按 `since_ms` 过滤）与 `notify/ack`（标记已读并
   原子落盘，回 `acked`）；`agent_control_plane` 第 8 档实测 unacked=3 → ack →
-  unacked=2 且摘要不再含该项。**仍缺**：与工具的通知接线、审计
-  （问了什么/谁答/何时）、通知去重策略。
+  unacked=2 且摘要不再含该项。
+- **完成（2026-12-28，工具接线代码）**：`ToolCtx` 新增借用字段 `store`，
+  `tool_notify` 推送成功后写一条本地 `notify_queue`（decision/action/notify），
+  写失败不影响推送结果。**未跑通真推送**：`hub_notify_post_json` 对已回
+  `Content-Length` 的本地响应仍挂住（D-66），notify-tool 端到端档暂未进门禁。
+  **仍缺**：审计（问了什么/谁答/何时）、通知去重策略、D-66 修复后端到端。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
 
@@ -558,7 +562,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
-- [~] 通知队列/摘要 + notify RPC（AUTO-P4-02；工具接线/审计仍缺）
+- [~] 通知队列/摘要 + notify RPC + tool 接线代码（AUTO-P4-02；D-66/审计仍缺）
 - [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -650,7 +654,10 @@
   add/ack/count/digest/since；原子落盘、坏行跳过）；`notify_queue` 案 18 条 PASS。
 - **2026-12-28**：`agent_host` 新增 `notify/digest` / `notify/ack` RPC；
   `agent_control_plane` 第 8 档实测 unacked=3 → ack → unacked=2 且摘要不再含
-  该项。与工具的通知接线、审计仍缺。
+  该项。
+- **2026-12-28**：`ToolCtx` 加借用 `store`；`tool_notify` 推送成功后写本地
+  `notify_queue` 审计副本。真推送被 D-66（`hub_notify_post_json` 读响应挂住）
+  挡住，notify-tool 端到端档暂未进门禁。审计字段/去重仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。
