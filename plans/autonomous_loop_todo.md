@@ -557,10 +557,13 @@
   `audit_trim`（只留最后 N 行，原子替换）；`agent_host` 新增 `audit/find` RPC；
   新增 `audit` 案 14 条 PASS；`agent_control_plane` approval 档实测
   `audit/find` 命中 ask、未命中 null。
-  **仍缺**：跨队列/跨账户的持久化去重、审计按时间/等级检索。
 - **完成（2026-12-28，持久化去重）**：`nq_dup_within` 改为**已 ack 也算**，
   窗口内同 level/title/body 仍视为重复；`notify_queue` 案 25→27 条 PASS
   （ack 后窗口内再补仍回 1、计数不变；超窗才允许新一条）。
+- **完成（2026-12-28，审计按时间检索）**：`audit_find_since` 按行内 `ts` 过滤；
+  `audit/find` RPC 收 `since_ms`（数字/字符串）；`audit` 案 14→16 条 PASS
+  （未来时间不命中、0 命中）；approval 档实测未来 since 回 null。
+  **仍缺**：审计按等级检索、跨队列/跨账户去重。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
 
@@ -627,7 +630,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
-- [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重 + 审计检索/轮转（AUTO-P4-02；D-66 已消；跨队列持久化去重仍缺）
+- [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重 + 审计检索/轮转/按时间（AUTO-P4-02；D-66 已消；跨队列去重/按等级检索仍缺）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once（AUTO-P3-01；僵尸回收/信号优雅退出仍缺）
 - [~] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练（AUTO-P3-06；权限保留仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
@@ -759,6 +762,8 @@
 - **2026-12-28**：`bsagent --resume-once` 对未闭合 journal 跑一轮续跑提示；
   第 13 档实测 mock 收到 1 次 prompt、journal 留 `resume` + `turn_end`。
   僵尸回收/信号优雅退出仍缺。
+- **2026-12-28**：`audit_find_since` + `audit/find since_ms`；`audit` 案
+  14→16 条 PASS，approval 档实测未来 since 回 null。按等级检索/跨队列去重仍缺。
 - **2026-12-28**：`nq_dup_within` 改为已 ack 也算，窗口内同通知不重复入队；
   `notify_queue` 案 25→27 条 PASS。跨队列/跨账户持久化去重仍缺。
 - **2026-12-28**：新增 `backup_enc.bs`（HKDF-SHA256 + AES-256-GCM）；`backup_enc`
