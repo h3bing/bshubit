@@ -577,6 +577,46 @@ def run_notify_tool(agent, port, w):
         stop_agent(proc)
 
 
+def run_fix(agent, port, w):
+    # fix/record 记两条修复，fix/find 按关键词回查；没有命中回 null。
+    proc = start_agent(port, w, "fix")
+    try:
+        send(proc, {"jsonrpc": "2.0", "id": 40, "method": "fix/record",
+                    "params": {"symptom": "hub_text 1110", "root": "长度判据",
+                               "patch": "逐字节比较", "verify": "run.sh hub_text"}})
+        r1 = read_until(proc, 40, timeout=15.0)
+        rec1 = ((r1 or {}).get("result") or {}).get("recorded")
+        send(proc, {"jsonrpc": "2.0", "id": 41, "method": "fix/record",
+                    "params": {"symptom": "scan timeout", "root": "60<65",
+                               "patch": "timeout 120", "verify": "scan.sh"}})
+        r2 = read_until(proc, 41, timeout=15.0)
+        rec2 = ((r2 or {}).get("result") or {}).get("recorded")
+        print("fix.recorded=%s,%s" % (rec1, rec2))
+        if rec1 != 1 or rec2 != 1:
+            return "fix: 两条记录未落盘 raw=%s / %s" % (
+                json.dumps(r1, ensure_ascii=False), json.dumps(r2, ensure_ascii=False))
+        send(proc, {"jsonrpc": "2.0", "id": 42, "method": "fix/find",
+                    "params": {"keyword": "hub_text"}})
+        r3 = read_until(proc, 42, timeout=15.0)
+        line = ((r3 or {}).get("result") or {}).get("line")
+        print("fix.find_hit=%s" % (line is not None))
+        if not line or "长度判据" not in line:
+            return "fix: 关键词回查未命中 raw=%s" % json.dumps(r3, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 43, "method": "fix/find",
+                    "params": {"keyword": "nope"}})
+        r4 = read_until(proc, 43, timeout=15.0)
+        miss = ((r4 or {}).get("result") or {}).get("line")
+        print("fix.find_miss=%s" % miss)
+        if miss is not None:
+            return "fix: 未命中应回 null raw=%s" % json.dumps(r4, ensure_ascii=False)
+        path = os.path.join(w, "store-fix", "alice", "fix_ledger.jsonl")
+        if not os.path.exists(path):
+            return "fix: fix_ledger.jsonl 不存在"
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -623,6 +663,10 @@ def main():
         e9 = run_notify_tool(agent, port, w)
         if e9:
             print("FAIL: " + e9)
+            return 1
+        e10 = run_fix(agent, port, w)
+        if e10:
+            print("FAIL: " + e10)
             return 1
         print("RESULT: PASS")
         return 0

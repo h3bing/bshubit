@@ -356,7 +356,11 @@
   patch→verify）→ `rp_verify(rc)`（0=done；非 0 回 locate 并累计轮次，
   到上限 stopped）；`rp_set_prior` 挂 fix_ledger 历史修复；`rp_render` 输出
   可直接进系统提示的阶段序。`repair_plan` 案 15 条 PASS。
-  **仍缺**：真正跑命令/最小 edit/自动回归测试/回滚。
+- **完成（2026-12-28，fix RPC）**：`agent_host` 新增 `fix/record`
+  （symptom/root/patch/verify 四段必填，落 `<store>/<account>/fix_ledger.jsonl`）
+  与 `fix/find`（关键词回查，未命中回 null）；`agent_control_plane` 第 10 档
+  实测两条记录落盘、`hub_text` 命中、`nope` 回 null。
+  **仍缺**：自动回归测试、memory/CKB/skill 沉淀、画像接线、失败回滚。
 - **关联**：D-31、`plans/self_repair.md`。
 
 ### [~] AUTO-P2-03 自扩展流水线
@@ -396,8 +400,10 @@
   - [ ] 画像/教训接线（`model_profile` 从 attic 取回或替代）。
 - **验收**：同一类 bug 第二次出现时，agent 直接命中 fix；门禁有判线。
 - **完成（2026-12-28，失败签名）**：`fix_sig` 归一化 + `fix_find_sig` 回查，
-  `fix_ledger` 案 18 条 PASS。仍缺自动沉淀 regression test、memory/CKB/skill
-  接线、画像/教训接线。
+  `fix_ledger` 案 18 条 PASS。
+- **完成（2026-12-28，fix RPC）**：`agent_host` 新增 `fix/record` / `fix/find`；
+  `agent_control_plane` 第 10 档实测记录/回查/未命中 null。仍缺自动沉淀
+  regression test、memory/CKB/skill 接线、画像/教训接线。
 
 ### [~] AUTO-P2-06 自治等级与风险策略
 
@@ -582,7 +588,7 @@
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
 - [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop/--idle-max（AUTO-P2-01；跨项配额/每日摘要仍缺）
 - [~] 修复账本 + 四阶段状态机（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
-- [~] 失败签名聚类/回查（AUTO-P2-05；自动沉淀/画像接线仍缺）
+- [~] 失败签名聚类/回查 + fix RPC（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
@@ -694,6 +700,8 @@
 - **2026-12-28**：新增 `audit.bs` 审批审计：ask/answer 各一条（request 号 +
   问句/allow-deny + 毫秒时间戳）；`agent_control_plane` approval 档实测
   `["ask","answer"]`，ask 含 `tool=mcp`、answer 为 `allow`。通知去重/审计检索仍缺。
+- **2026-12-28**：`agent_host` 新增 `fix/record` / `fix/find` RPC；`agent_control_plane`
+  第 10 档实测两条修复落盘、关键词命中、未命中 null。自动回归/记忆沉淀仍缺。
 - **2026-12-28**：新增 `scripts/bsagent_watchdog.sh` + `deploy/bsagent.service`；
   `tests/bsagent_watchdog.sh` 7 条 PASS（非 0 重启上限、正常退出不重启、
   kill -9 后重新拉起、单元 Restart=always/RestartSec=1），已接进 `ci.sh --fast`。
