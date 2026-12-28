@@ -340,6 +340,12 @@
 - **完成（2026-12-28，失败签名）**：`fix_sig` 把症状归一化（小写 ASCII、
   数字→`#`、其它标点/空白→单空格、UTF-8 原样），`fix_append` 存 `sig`，
   `fix_find_sig` 按签名回查最近同类修复。`fix_ledger` 案 13→18 条 PASS。
+- **完成（2026-12-28，四阶段状态机）**：新增 `L6-app/agent/repair_plan.bs`：
+  `rp_new(sig, symptom, gate, max_rounds)` → `rp_advance`（reproduce→locate→
+  patch→verify）→ `rp_verify(rc)`（0=done；非 0 回 locate 并累计轮次，
+  到上限 stopped）；`rp_set_prior` 挂 fix_ledger 历史修复；`rp_render` 输出
+  可直接进系统提示的阶段序。`repair_plan` 案 15 条 PASS。
+  **仍缺**：真正跑命令/最小 edit/自动回归测试/回滚。
 - **关联**：D-31、`plans/self_repair.md`。
 
 ### [~] AUTO-P2-03 自扩展流水线
@@ -522,7 +528,7 @@
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
 - [~] 空闲调度器队列/选题/7 天模拟 + idle RPC（AUTO-P2-01；bs_agent 自动执行仍缺）
-- [~] 修复账本（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
+- [~] 修复账本 + 四阶段状态机（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
 - [~] 失败签名聚类/回查（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
@@ -607,6 +613,9 @@
 - **2026-12-28**：`agent_host` 新增 `idle/pick` / `idle/done` RPC；`agent_control_plane`
   增第 5 档端到端（pick→t1、user_active 不取、done 后不再取），PASS。
   `bs_agent` 自动执行空闲项仍缺。
+- **2026-12-28**：新增 `repair_plan.bs` 四阶段状态机（reproduce→locate→patch→
+  verify；复验失败回 locate、到上限 stopped；可挂 fix_ledger 先验）；
+  `repair_plan` 案 15 条 PASS。真正跑命令/最小 edit/自动回归/回滚仍缺。
 - **2026-12-28**：完成 AUTO-P2-02 的 fix ledger 底座。新增 `fix_ledger.bs`：
   每账户 JSONL 修复账本（症状/根因/补丁/验证 + 毫秒时间戳），关键词从后往前
   回查最近一次同类修复；`fix_ledger` 案 13 条 PASS。隔离 worktree/沙箱、
