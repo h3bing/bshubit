@@ -1084,7 +1084,7 @@ L6-app/agent/
   fix_ledger.bs          # P2-02/P2-05 修复账本：每账户 JSONL 追加（症状/根因/补丁/验证）+ 关键词/签名回查最近同类；agent_host fix/record、fix/find RPC
   repair_plan.bs         # P2-02 自修复四阶段状态机：reproduce→locate→patch→verify；复验失败回 locate，到上限 stopped；可挂 fix_ledger 先验
   notify_queue.bs        # P4-02 通知队列：每账户 JSONL（decision/approval/failure），add/add_unique/ack/count/digest（只列未确认，按级分组；add_unique 带时间去重），原子落盘；agent_host notify/digest、notify/ack RPC
-  audit.bs               # P4-02 审批审计：每账户 JSONL（ask/answer + request 号 + 问句/allow-deny + 毫秒时间戳），只追加不重写
+  audit.bs               # P4-02 审批审计：每账户 JSONL（ask/answer + request 号 + 问句/allow-deny + 毫秒时间戳），只追加不重写；audit_find/audit_trim + agent_host audit/find RPC
   backup.bs              # P3-06 备份/恢复：store 递归打 zip（stored）+ 按条目恢复；条目名过 mf_rel_ok 防 zip-slip；二进制读写不经 strlen
   autonomy.bs            # P2-06 自治等级：L0–L4 策略表（读/写/执行/出网/合并/部署 → allow/ask/deny）+ kill switch；越级一律 deny；tool_guard 已接（DENY 直接拒、ASK 强制审批）；bsagent --autonomy/--kill-switch
   tool_package.bs        # P2-03 自扩展工具包：manifest 格式与静态校验（name/version/entry/test/risk/approval/effects/progress + 路径越界）；不编译/不注册

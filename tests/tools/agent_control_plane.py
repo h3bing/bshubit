@@ -298,6 +298,20 @@ def run_approval(agent, port, w):
             return "approval: 审计应 ask+answer 各一条 raw=%s" % json.dumps(rows, ensure_ascii=False)
         if "tool=mcp" not in (rows[0].get("detail") or "") or rows[1].get("detail") != "allow":
             return "approval: 审计内容不对 raw=%s" % json.dumps(rows, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 200, "method": "audit/find",
+                    "params": {"keyword": "tool=mcp"}})
+        r5 = read_until(proc, 200, timeout=15.0)
+        line5 = ((r5 or {}).get("result") or {}).get("line")
+        print("approval.audit_find=%s" % (line5 is not None))
+        if not line5 or '"kind":"ask"' not in line5:
+            return "approval: audit/find 未命中 raw=%s" % json.dumps(r5, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 201, "method": "audit/find",
+                    "params": {"keyword": "nope"}})
+        r6 = read_until(proc, 201, timeout=15.0)
+        miss = ((r6 or {}).get("result") or {}).get("line")
+        print("approval.audit_miss=%s" % miss)
+        if miss is not None:
+            return "approval: audit/find 未命中应回 null raw=%s" % json.dumps(r6, ensure_ascii=False)
         return None
     finally:
         stop_agent(proc)
