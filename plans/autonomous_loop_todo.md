@@ -451,7 +451,11 @@
 - **完成（2026-12-28，session/resume）**：`journal_open_list` 回换行分隔的
   未闭合会话 id；`agent_host` 新增 `session/resume`（count + sessions 数组）；
   `agent_control_plane` 第 12 档实测 s1 open / s2 closed → count=1、sessions=[s1]。
-  **仍缺**：按 open turns 自动重跑（当前只列出）、僵尸回收、优雅退出。
+- **完成（2026-12-28，--resume-once）**：`bsagent --resume-once` 启动时对每个
+  未闭合 journal 会话跑一轮 `initialize` → `session/new` → `session/prompt`
+  （host 会注入恢复提示），然后退出；第 13 档实测 mock 收到 1 次 prompt、
+  journal 留 `resume` + `turn_end`。
+  **仍缺**：僵尸回收、信号优雅退出。
 
 ### [ ] AUTO-P3-02 多会话/多连接
 
@@ -624,7 +628,7 @@
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重 + 审计检索/轮转（AUTO-P4-02；D-66 已消；跨队列持久化去重仍缺）
-- [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume（AUTO-P3-01；僵尸回收/优雅退出/自动续跑仍缺）
+- [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once（AUTO-P3-01；僵尸回收/信号优雅退出仍缺）
 - [~] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练（AUTO-P3-06；权限保留仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -751,7 +755,10 @@
 - **2026-12-28**：`journal_scan_open` + `system/health open_turns`；`journal`
   案 21→23 条 PASS。
 - **2026-12-28**：`journal_open_list` + `agent_host session/resume`；第 12 档
-  实测 s1 open / s2 closed → count=1、sessions=[s1]。自动重跑仍缺。
+  实测 s1 open / s2 closed → count=1、sessions=[s1]。
+- **2026-12-28**：`bsagent --resume-once` 对未闭合 journal 跑一轮续跑提示；
+  第 13 档实测 mock 收到 1 次 prompt、journal 留 `resume` + `turn_end`。
+  僵尸回收/信号优雅退出仍缺。
 - **2026-12-28**：`nq_dup_within` 改为已 ack 也算，窗口内同通知不重复入队；
   `notify_queue` 案 25→27 条 PASS。跨队列/跨账户持久化去重仍缺。
 - **2026-12-28**：新增 `backup_enc.bs`（HKDF-SHA256 + AES-256-GCM）；`backup_enc`

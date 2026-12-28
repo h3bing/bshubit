@@ -684,6 +684,35 @@ def run_resume(agent, port, w):
         stop_agent(proc)
 
 
+def run_resume_once(agent, port, w):
+    # --resume-once：对未闭合 journal 跑一轮续跑提示，然后退出；journal 收 turn_end。
+    Handler.calls = 0
+    Handler.first = FINAL
+    store = os.path.join(w, "store-resume-once")
+    qdir = os.path.join(store, "alice")
+    os.makedirs(qdir, exist_ok=True)
+    jpath = os.path.join(qdir, "journal_s1.jsonl")
+    with open(jpath, "w", encoding="utf-8") as f:
+        f.write('{"t":"turn_start","turn":1}\n')
+    proc = start_agent(port, w, "resume-once", ["--resume-once"])
+    try:
+        try:
+            proc.wait(timeout=30)
+        except Exception:
+            return "resume-once: 进程未在 30 秒内退出"
+        with open(jpath, encoding="utf-8") as f:
+            text = f.read()
+        print("resume_once.calls=%d resume=%s turn_end=%s" % (
+            Handler.calls, '"t":"resume"' in text, '"t":"turn_end"' in text))
+        if Handler.calls < 1:
+            return "resume-once: mock LLM 没收到 prompt"
+        if '"t":"resume"' not in text or '"t":"turn_end"' not in text:
+            return "resume-once: journal 未留 resume/turn_end raw=%s" % text
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -742,6 +771,10 @@ def main():
         e12 = run_resume(agent, port, w)
         if e12:
             print("FAIL: " + e12)
+            return 1
+        e13 = run_resume_once(agent, port, w)
+        if e13:
+            print("FAIL: " + e13)
             return 1
         print("RESULT: PASS")
         return 0
