@@ -332,7 +332,11 @@
   t1/t2=done、t3/t4=open，进程自行退出。
 - **完成（2026-12-28，--idle-max-tokens）**：`--idle-max-tokens N` 累计
   `tokens_total` 达到 N 即退出；第 11 档实测 1 次 prompt、t1=done、t2=open。
-  **仍缺**：CPU 配额、每日摘要正文、信号优雅退出。
+- **完成（2026-12-28，空闲摘要行）**：`idle_summary_line` 输出
+  `idle: open_low=.. open_mid=.. open_high=.. done=..`；`--idle-loop` 在
+  `--idle-max`/`--idle-max-tokens` 退出时打一行到 stderr；`idle_scheduler`
+  案 32→33 条 PASS。
+  **仍缺**：CPU 配额、「做了什么/改了什么」的每日摘要正文、信号优雅退出。
 
 ### [~] AUTO-P2-02 自修复闭环（D-31）
 
@@ -591,7 +595,7 @@
 - [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
-- [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop/--idle-max/--idle-max-tokens（AUTO-P2-01；CPU 配额/每日摘要仍缺）
+- [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop/--idle-max/--idle-max-tokens + 摘要行（AUTO-P2-01；CPU 配额/每日摘要正文仍缺）
 - [~] 修复账本 + 四阶段状态机（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
 - [~] 失败签名聚类/回查 + fix RPC（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
@@ -722,6 +726,8 @@
   未命中。持久化去重仍缺。
 - **2026-12-28**：`bsagent --idle-max-tokens N` 累计 token 配额；第 11 档实测
   1 次 prompt 后退出、第二项不动。CPU 配额/每日摘要/信号优雅退出仍缺。
+- **2026-12-28**：`idle_summary_line` + `--idle-loop` 退出时打摘要行；
+  `idle_scheduler` 案 32→33 条 PASS。「做了什么/改了什么」的每日摘要正文仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。
