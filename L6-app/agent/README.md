@@ -1084,6 +1084,8 @@ L6-app/agent/
   fix_ledger.bs          # P2-02/P2-05 修复账本：每账户 JSONL 追加（症状/根因/补丁/验证）+ 关键词回查最近一次同类修复；只追加不重写
   autonomy.bs            # P2-06 自治等级：L0–L4 策略表（读/写/执行/出网/合并/部署 → allow/ask/deny）+ kill switch；越级一律 deny；tool_guard 已接（DENY 直接拒、ASK 强制审批）
   tool_package.bs        # P2-03 自扩展工具包：manifest 格式与静态校验（name/version/entry/test/risk/approval/effects/progress + 路径越界）；不编译/不注册
+  manifest_util.bs       # 工具包/插件共用的 manifest 判据：名字/语义版本/相对路径/文件存在性/枚举
+  hub_plugin.bs          # P2-04 hub 插件合同：manifest（name/version/abi/entry/capabilities/risk）静态校验；不加载/不执行
   # P3 已落地（索引底座 + 整树扫描 + L0 地图 + L1 两件检索工具）
   ckb/index.bs           # 扫描 / 检索 / JSON 存取 / 退化覆盖保护 / 整树扫描 / L0 能力地图 / L2 import 图（CKB_ERR_* -91..-93）
   tools/api_lookup.bs    # query+top_k → 「种类 名字 (文件:行) + 签名」；未装载即 -91 说清宿主职责

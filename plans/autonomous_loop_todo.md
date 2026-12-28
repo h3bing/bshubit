@@ -351,15 +351,21 @@
   专属错误码 + `tp_err_text`。`tool_package` 案 13 条 PASS。
   **仍缺**：编译/测试/注册/灰度/回滚流水线，MCP/skill 同形。
 
-### [ ] AUTO-P2-04 hub 插件合同
+### [~] AUTO-P2-04 hub 插件合同
 
 - **现状**：hub 是编译期模块；没有动态插件 ABI/版本/沙箱/热加载。
 - **任务**：
-  - [ ] 定义插件 manifest：能力、数据契约、版本、风险、入口。
+  - [x] 定义插件 manifest：能力、数据契约、版本、风险、入口。
   - [ ] 动态加载/卸载/热更新/回滚（BS 模块或 MCP 子进程）。
   - [ ] 插件沙箱与资源配额。
   - [ ] 能力发现与 conformance 测试。
 - **验收**：新增一个 hub 模块不重启主进程即可挂载/卸载；插件崩溃不影响主 agent。
+- **完成（2026-12-28，manifest 合同）**：新增 `L6-app/agent/hub_plugin.bs`：
+  `hub_plugin_validate(root, json, n)` 校验 name/version/abi（"1.0" 或整数 1）/
+  entry（相对、真实存在）/capabilities（doc/image/video/mesh/codec/net/agent
+  的非空数组）/risk；与 `tool_package` 共用 `manifest_util.bs` 的名字/版本/
+  路径判据。`hub_plugin` 案 12 条 PASS。**仍缺**：动态加载/卸载/热更新/回滚、
+  插件沙箱/配额、能力发现与 conformance 测试。
 
 ### [~] AUTO-P2-05 学习闭环
 
@@ -516,6 +522,7 @@
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；CLI 仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
+- [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -613,5 +620,9 @@
   工具包格式（name/version/description/entry/test/risk/approval/effects/progress）
   + 相对路径/文件存在性校验 + 专属错误码；`tool_package` 案 13 条 PASS。
   编译/测试/注册/灰度/回滚与 MCP/skill 同形仍缺。
+- **2026-12-28**：完成 AUTO-P2-04 的插件 manifest 合同。新增 `hub_plugin.bs`
+  （name/version/abi/entry/capabilities/risk）+ 共用 `manifest_util.bs`；
+  `hub_plugin` 案 12 条 PASS。动态加载/卸载/热更新/回滚、沙箱/配额、
+  能力发现与 conformance 仍缺。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
