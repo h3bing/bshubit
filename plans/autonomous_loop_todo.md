@@ -120,7 +120,7 @@
   仍缺：按任务声明断言具体输出（如 `bytes=24`），留 AUTO-P1-01 Task Contract。
 - **关联**：D-30、`plans/self_repair.md`。
 
-### [ ] AUTO-P0-06 沙箱 Tier 1（D-46 第一档）
+### [x] AUTO-P0-06 沙箱 Tier 1（D-46 第一档）
 
 - **现状**：`tool_guard` 只挡路径越界/红线/审批/预算；`bash` 能读区外、起任意进程、
   出网；`run` 区内免审即可执行任意代码。
@@ -132,6 +132,12 @@
   - [ ] 负例门禁：读区外/写区外/出网/unshare。
 - **验收**：`tests/cases/sandbox_exec.bs` + `tests/sandbox_probe.sh`；正常 compile/run
   不回归。
+- **完成（2026-12-28，Tier 1）**：`bash`/`run` 均 `APPROVE_ALWAYS`；新增
+  `--allow-bash` / `--allow-run`；`tool_guard_bash_net` 对命令段首词命中
+  curl/wget/nc/ncat/netcat/ssh/scp/sftp/rsync/socat/telnet/ftp 时默认拒，
+  `--allow-net` 才放行；`echo curl` 不误伤。`guard_exec_policy` 增 3 条
+  （`bash.echo_curl.ok` / `bash.net.deny` / `bash.net.allow`），PASS。
+  **Tier 2/3 仍缺**：读区外/写区外/任意进程/MCP/子代理权限未收，留 P3-08。
 - **关联**：D-46、`docs/agent_sandbox.md`。
 
 ### [ ] AUTO-P0-07 Windows CI 转硬 + 外部依赖
@@ -375,6 +381,7 @@
 - [x] README 交付形态对齐（D-65）
 - [x] `system/health` / `system/metrics`（AUTO-P0-04）
 - [x] 行为验收门（AUTO-P0-05，魔数级；具体输出断言留 P1-01）
+- [x] 沙箱 Tier 1（AUTO-P0-06；Tier 2/3 留 P3-08）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
 ## 八、进度记录
@@ -393,5 +400,9 @@
   `verifier_probe` / `verifier_run_auto`，`artifact.probe` 按扩展名分派；
   `orch_closing_gate` 的 GOAL_GENERATE 要求至少一个工件过魔数验收。
   `verifier` 案 7→19 条、`agent_artifact_gate` 10→11 条，两案 `run.sh` PASS。
+- **2026-12-28**：完成 AUTO-P0-06（沙箱 Tier 1）。`bash`/`run` 均
+  `APPROVE_ALWAYS`；新增 `--allow-bash` / `--allow-run`；`tool_guard_bash_net`
+  默认拒 curl/wget/nc/ssh/scp/rsync 等出网命令，`--allow-net` 才放行；
+  `guard_exec_policy` 增 3 条并 PASS。Tier 2/3 仍缺，留 P3-08。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。

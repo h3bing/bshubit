@@ -743,12 +743,12 @@
 - 消账: 已满足（每档最多 3 次重试 + 3 次多数判定 + `reps=3` + `bench_live_owed.sh` 多数判据）。
 - 2026-12-27 复核: 标题与消账行原先打架（标题写「传输层重试仍残」而消账写「已满足」），统一为已消 —— `tests/bench.sh:164-171` 已实现遇 `rc=-53`（`LLM_ERR_EXCHANGE`）整轮重跑至满 3 次 + 多数判定，满足消账判据；需知悉其粒度是「bench 档级重跑整轮」而非单次 HTTP 交换内部自动重连。
 
-## D-46 工具执行没有进程级沙箱（bash/run 可任意执行、可出网）
+## D-46 部分消：Tier 1 策略已落（审批 + 出网命令默认拒），Tier 2/3 进程沙箱仍缺
 
 - 登记: 2026-12-25
 - 严重度: P2
-- 现状: `tool_guard` 只挡「路径越界 + 三条红线 + 审批 + 预算」；`bash` 能读区外、能起任意进程、能出网（`tool_guard_bash_targets` 的注释自己写明「不是沙箱」），`run` 区内免审即可执行任意代码，MCP 服务器与子代理继承父进程全部权限。提示注入 → 模型调 `bash` 这条链没有第二道。设计稿见 `docs/agent_sandbox.md`（Tier 1 策略 / Tier 2 Landlock+spawn 口 / Tier 3 容器）。
-- 消账: 按 `docs/agent_sandbox.md` §七 落地：① `bash` 默认 `APPROVE_ALWAYS` + 只读白名单、`run` 提 `APPROVE_ALWAYS`、出网命令默认拒（改 `tools/registry.bs` 与 `tool_guard`）；② Linux Landlock 套 `hub_process.bs:subproc_spawn`/`proc_capture`（写限 `<ws>`/`<tmp>`、网络 deny），`--sandbox auto|strict|off` 且 strict 探测不到就拒；③ 补 `mcp_open` / `subagent_open` 两个 spawn 口；④ 门禁 `tests/cases/sandbox_exec.bs`（读区外/写区外/出网/unshare 四条负例）+ `tests/sandbox_probe.sh`（fail-closed）+ `tool_symlink`/`subagent_relay` 各加一条沙箱档。
+- 现状: 部分消（2026-12-28）。Tier 1 已落：`bash`/`run` 均 `APPROVE_ALWAYS`（无审批通道即拒）；新增 `--allow-bash` / `--allow-run` 显式开关（等价 `--allow-tool bash|run`）；`tool_guard_bash_net` 对命令段首词命中 curl/wget/nc/ncat/netcat/ssh/scp/sftp/rsync/socat/telnet/ftp 时默认拒，`--allow-net` 才放行；`echo curl` 这类参数不误伤。门禁 `guard_exec_policy` 增 3 条（`bash.echo_curl.ok` / `bash.net.deny` / `bash.net.allow`）。**仍缺 Tier 2/3**：`bash` 仍能读区外、起任意进程；`run`/MCP/子代理仍继承父进程权限；Landlock/seccomp/容器未落。设计稿见 `docs/agent_sandbox.md`。
+- 消账: Tier 1 已满足（`guard_exec_policy` PASS）；Tier 2/3 仍按 `docs/agent_sandbox.md` §七：Linux Landlock 套 `hub_process.bs:subproc_spawn`/`proc_capture`（写限 `<ws>`/`<tmp>`、网络 deny），`--sandbox auto|strict|off` 且 strict 探测不到就拒；补 `mcp_open` / `subagent_open` 两个 spawn 口；门禁 `tests/cases/sandbox_exec.bs`（读区外/写区外/出网/unshare 四条负例）+ `tests/sandbox_probe.sh`（fail-closed）。
 
 ## D-47 Agent 侧有 1.6k 行死代码/仅测试模块，容易被读成「已接线」
 
