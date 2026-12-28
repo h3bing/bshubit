@@ -1083,7 +1083,7 @@ L6-app/agent/
   idle.bs                # P2-01 空闲调度器：JSONL 工作队列 + 风险/预算选题（低风险自动、中风险通知、高风险阻塞）+ 7 天模拟；原子落盘；agent_host idle/pick、idle/done RPC；bsagent --idle-once / --idle-loop / --idle-max / --idle-max-tokens 自动跑；退出打 idle 摘要行
   fix_ledger.bs          # P2-02/P2-05 修复账本：每账户 JSONL 追加（症状/根因/补丁/验证）+ 关键词/签名回查最近同类；agent_host fix/record、fix/find RPC
   repair_plan.bs         # P2-02 自修复四阶段状态机：reproduce→locate→patch→verify；复验失败回 locate，到上限 stopped；可挂 fix_ledger 先验
-  notify_queue.bs        # P4-02 通知队列：每账户 JSONL（decision/approval/failure），add/add_unique/ack/count/digest（只列未确认，按级分组；add_unique 带时间去重（已确认也算，窗口内不重复入队）），原子落盘；agent_host notify/digest、notify/ack RPC
+  notify_queue.bs        # P4-02 通知队列：每账户 JSONL（decision/approval/failure），add/add_unique/ack/count/digest（只列未确认，按级分组；add_unique 带时间去重（已确认也算，窗口内不重复入队）；add_unique_global 跨账户去重），原子落盘；agent_host notify/digest、notify/ack RPC
   audit.bs               # P4-02 审批审计：每账户 JSONL（ask/answer + request 号 + 问句/allow-deny + 毫秒时间戳），只追加不重写；audit_find/audit_find_since/audit_find_kind/audit_trim + agent_host audit/find RPC（since_ms/kind）
   backup.bs              # P3-06 备份/恢复：store 递归打 zip（stored）+ 按条目恢复；传子目录即按用户/会话选择；条目名过 mf_rel_ok 防 zip-slip；二进制读写不经 strlen
   backup_enc.bs          # P3-06 备份加密：HKDF-SHA256(随机 salt, 口令) → AES-256-GCM（随机 IV）；magic+salt+iv+tag+ct；错口令/改 tag 均失败
