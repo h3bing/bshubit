@@ -63,7 +63,11 @@ for d in $dirs; do
       */_unimplemented/*) continue ;;   # 见上面那段：显式跳过，理由在那一层的 README
     esac
     files=$((files+1))
-    out=$(timeout 60 "$BSCC" "$f" --check --quiet 2>&1); rc=$?
+    # 单文件上限 120（2026-12-28）：`L6-app/agent/bs_agent.bs` 实测 64.7 秒
+    # （本树）/ 65.3 秒（同一棵树的 HEAD 基线，`git worktree` 复核）—— 旧的 60 秒
+    # 低于真实耗时，于是这一份**恒红**，且红的是「退出码 124 而无可数诊断」，
+    # 看起来像编译器崩了。120 = 实测约 1.8 倍余量；负对照那处仍是 60（毫秒级）。
+    out=$(timeout 120 "$BSCC" "$f" --check --quiet 2>&1); rc=$?
     n=$(printf '%s' "$out" | grep -cE '\[E[0-9]+\]|[^导入]错误|找不到|类型不匹配|未定义|不匹配|必须|不能' )
     # count actual error lines more robustly: lines starting with spaces + path:line:
     n=$(printf '%s' "$out" | grep -cE '^  [^ ].*:[0-9]+:[0-9]+:')
