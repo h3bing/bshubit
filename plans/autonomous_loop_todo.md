@@ -421,10 +421,18 @@
 
 ## 四、P3：服务器模式（长期运行）
 
-### [ ] AUTO-P3-01 守护与恢复
+### [~] AUTO-P3-01 守护与恢复
 
 - **任务**：systemd/supervisord、崩溃重启、优雅退出、看门狗、僵尸回收。
 - **验收**：kill -9 后 5 秒内恢复；会话/任务从 journal 继续。
+- **完成（2026-12-28，watchdog + systemd 单元）**：新增
+  `scripts/bsagent_watchdog.sh`（非 0/信号退出后按 `--restart-delay` 重启，
+  `--max-restarts` 上限，正常退出 0 收手）与 `deploy/bsagent.service`
+  （`Restart=always` + `RestartSec=1` + `KillMode=control-group`）。
+  `tests/bsagent_watchdog.sh` 7 条 PASS：非 0 重启 4 次后放弃、正常退出不重启、
+  `kill -9` 子进程后重新拉起、单元两行。已接进 `tests/ci.sh --fast`。
+  **仍缺**：supervisord 配置、僵尸回收、优雅退出（当前 trap 只收子进程）、
+  会话/任务从 journal 自动继续（P1-06 只给恢复提示）。
 
 ### [ ] AUTO-P3-02 多会话/多连接
 
@@ -574,6 +582,7 @@
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计（AUTO-P4-02；D-66 已消；去重/检索仍缺）
+- [~] watchdog + systemd 单元（AUTO-P3-01；supervisord/僵尸回收/优雅退出仍缺）
 - [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
@@ -678,6 +687,10 @@
 - **2026-12-28**：新增 `audit.bs` 审批审计：ask/answer 各一条（request 号 +
   问句/allow-deny + 毫秒时间戳）；`agent_control_plane` approval 档实测
   `["ask","answer"]`，ask 含 `tool=mcp`、answer 为 `allow`。通知去重/审计检索仍缺。
+- **2026-12-28**：新增 `scripts/bsagent_watchdog.sh` + `deploy/bsagent.service`；
+  `tests/bsagent_watchdog.sh` 7 条 PASS（非 0 重启上限、正常退出不重启、
+  kill -9 后重新拉起、单元 Restart=always/RestartSec=1），已接进 `ci.sh --fast`。
+  supervisord/僵尸回收/优雅退出仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。

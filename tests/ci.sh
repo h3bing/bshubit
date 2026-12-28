@@ -87,6 +87,10 @@ python3 -c 'import cryptography' 2>/dev/null || echo "   ⚠ python3 缺 cryptog
 # 这道 0.2 秒的自检钉住「yml 真的调 ci.sh、ci.sh 不写死道数与产物清单」。
 step "CI 入口不漂移（tests/ci_entry_sync.sh）" bash tests/ci_entry_sync.sh
 
+# P3-01 守护：kill -9 后 1 秒内重启、--max-restarts 上限、正常退出不重启；
+# 另钉住 deploy/bsagent.service 的 Restart=always/RestartSec=1。
+step "bsagent 守护（tests/bsagent_watchdog.sh）" bash tests/bsagent_watchdog.sh
+
 # ---- 1. 干净构建 -------------------------------------------------
 # ★ 从零构建，不用增量：CI 要验的正是「干净 clone 能不能起来」。
 step "干净构建（make clean && make）" bash -c 'make clean >/dev/null 2>&1; make -s all'
