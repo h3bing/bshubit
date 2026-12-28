@@ -1,0 +1,166 @@
+# ================================================================
+# @title: BackupEnc — store 备份的密码加密/解密（AES-256-GCM）
+# @layer: L6-app/agent
+# @category: agent
+# @description: 在 backup.bs 的 zip 外面加一层口令加密：
+#   HKDF-SHA256(随机 salt, 口令) → 32B key；AES-256-GCM（随机 12B IV）密封。
+#   文件格式：magic "BSENC001" + salt16 + iv12 + tag16 + ciphertext。
+#   解密先验 GCM tag，错口令/被改一个字节都回错；成功后才落临时 zip 交给
+#   restore_store。用于 P3-06 的「备份加密」。
+# @related: L6-app/agent/backup.bs, L4-domain/crypto/hub_gcm.bs, hub_hkdf.bs, tls_entropy.bs
+# @ai_keywords: backup, 备份, 加密, AES, GCM, HKDF, agent
+# @usage: backup_store_enc("/tmp/store", "/tmp/store.enc", "pw"); restore_store_enc(...)
+# @complexity: medium
+# ================================================================
+
+import "core.bs"
+import "L1-base/hub_ptr.bs"
+import "L1-base/hub_text.bs"
+import "L4-domain/crypto/hub_gcm.bs"
+import "L4-domain/crypto/hub_hkdf.bs"
+import "L4-domain/crypto/hub_sha2.bs"
+import "L4-domain/crypto/tls_entropy.bs"
+import "L6-app/agent/backup.bs"
+
+const BE_MAGIC: Ptr = "BSENC001" as Ptr
+const BE_HDR = 52
+const BE_SALT = 16
+const BE_IV = 12
+const BE_TAG = 16
+const BE_KEY = 32
+
+fn be_magic_ok(p: Ptr) -> I32:
+    when p == 0 as Ptr:
+        return 0
+    let i: I32 = 0
+    loop:
+        when i >= 8:
+            break
+        when ptr_read_u8(ptr_add(p, i)) != ptr_read_u8(ptr_add(BE_MAGIC, i)):
+            return 0
+        i = i + 1
+    return 1
+
+# HKDF-SHA256(salt, pass) → 32B key；返回 0 成功。
+fn be_derive(pass: Ptr, salt: Ptr, key: Ptr) -> I32:
+    when pass == 0 as Ptr || salt == 0 as Ptr || key == 0 as Ptr:
+        return -1
+    let prk: Ptr = ptr_calloc(1 as U64, 32 as U64)
+    when prk == 0 as Ptr:
+        return -2
+    let rc: I32 = hub_hkdf_extract(SHA2_ALG_256, salt, BE_SALT, pass, hub_strlen(pass), prk)
+    when rc == 0:
+        let info: Ptr = "bshubit-backup-v1" as Ptr
+        rc = hub_hkdf_expand(SHA2_ALG_256, prk, info, 17, key, BE_KEY, BE_KEY)
+    ptr_free(prk)
+    return rc
+
+fn backup_store_enc(store: Ptr, out: Ptr, pass: Ptr) -> I32:
+    when store == 0 as Ptr || out == 0 as Ptr || pass == 0 as Ptr || hub_strlen(pass) == 0:
+        return -1
+    let tmp: Ptr = hub_format("%s.zip.%d" as Ptr, out, hub_getpid()) as Ptr
+    let brc: I32 = backup_store(store, tmp)
+    when brc != 0:
+        return -2
+    let cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when cell == 0 as Ptr:
+        hub_unlink(tmp)
+        return -3
+    let pt: Ptr = bk_read_file(tmp, cell)
+    hub_unlink(tmp)
+    when pt == 0 as Ptr:
+        ptr_free(cell)
+        return -3
+    let n: I32 = *(cell as *I32)
+    ptr_free(cell)
+    let salt: Ptr = ptr_calloc(1 as U64, BE_SALT as U64)
+    let iv: Ptr = ptr_calloc(1 as U64, BE_IV as U64)
+    let tag: Ptr = ptr_calloc(1 as U64, BE_TAG as U64)
+    let key: Ptr = ptr_calloc(1 as U64, BE_KEY as U64)
+    when salt == 0 as Ptr || iv == 0 as Ptr || tag == 0 as Ptr || key == 0 as Ptr:
+        ptr_free(pt)
+        ptr_free(salt)
+        ptr_free(iv)
+        ptr_free(tag)
+        ptr_free(key)
+        return -4
+    let rc: I32 = 0
+    when hub_tls_rand(salt, BE_SALT) != 0 || hub_tls_rand(iv, BE_IV) != 0:
+        rc = -5
+    else when be_derive(pass, salt, key) != 0:
+        rc = -6
+    else:
+        let ct: Ptr = ptr_calloc((n + 1) as U64, 1 as U64)
+        when ct == 0 as Ptr:
+            rc = -7
+        else:
+            rc = hub_gcm_seal_bits(key, 256, iv, BE_IV, 0 as Ptr, 0, pt, n, ct, tag)
+            when rc == 0:
+                let total: I32 = BE_HDR + n
+                let buf: Ptr = ptr_calloc(total as U64, 1 as U64)
+                when buf == 0 as Ptr:
+                    rc = -8
+                else:
+                    ptr_memcpy(buf, BE_MAGIC, 8 as U64)
+                    ptr_memcpy(ptr_add(buf, 8), salt, BE_SALT as U64)
+                    ptr_memcpy(ptr_add(buf, 24), iv, BE_IV as U64)
+                    ptr_memcpy(ptr_add(buf, 36), tag, BE_TAG as U64)
+                    ptr_memcpy(ptr_add(buf, BE_HDR), ct, n as U64)
+                    rc = bk_write_file(out, buf, total)
+                    ptr_free(buf)
+            ptr_free(ct)
+    ptr_free(pt)
+    ptr_free(salt)
+    ptr_free(iv)
+    ptr_free(tag)
+    ptr_free(key)
+    return rc
+
+fn restore_store_enc(zip_path: Ptr, store: Ptr, pass: Ptr) -> I32:
+    when zip_path == 0 as Ptr || store == 0 as Ptr || pass == 0 as Ptr || hub_strlen(pass) == 0:
+        return -1
+    let cell: Ptr = ptr_calloc(1 as U64, 4 as U64)
+    when cell == 0 as Ptr:
+        return -2
+    let buf: Ptr = bk_read_file(zip_path, cell)
+    when buf == 0 as Ptr:
+        ptr_free(cell)
+        return -2
+    let n: I32 = *(cell as *I32)
+    ptr_free(cell)
+    when n < BE_HDR || be_magic_ok(buf) == 0:
+        ptr_free(buf)
+        return -3
+    let salt: Ptr = ptr_add(buf, 8)
+    let iv: Ptr = ptr_add(buf, 24)
+    let tag: Ptr = ptr_add(buf, 36)
+    let ct: Ptr = ptr_add(buf, BE_HDR)
+    let clen: I32 = n - BE_HDR
+    let key: Ptr = ptr_calloc(1 as U64, BE_KEY as U64)
+    when key == 0 as Ptr:
+        ptr_free(buf)
+        return -4
+    let rc: I32 = be_derive(pass, salt, key)
+    when rc != 0:
+        ptr_free(buf)
+        ptr_free(key)
+        return -5
+    let pt: Ptr = ptr_calloc((clen + 1) as U64, 1 as U64)
+    when pt == 0 as Ptr:
+        ptr_free(buf)
+        ptr_free(key)
+        return -6
+    rc = hub_gcm_open_bits(key, 256, iv, BE_IV, 0 as Ptr, 0, ct, clen, pt, tag)
+    ptr_free(buf)
+    ptr_free(key)
+    when rc != 0:
+        ptr_free(pt)
+        return -7
+    let tmp: Ptr = hub_format("%s.zip.%d" as Ptr, store, hub_getpid()) as Ptr
+    rc = bk_write_file(tmp, pt, clen)
+    ptr_free(pt)
+    when rc != 0:
+        return -8
+    rc = restore_store(tmp, store)
+    hub_unlink(tmp)
+    return rc
