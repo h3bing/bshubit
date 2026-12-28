@@ -45,6 +45,7 @@ import "L6-app/agent/rpc_frame.bs"
 import "L6-app/agent/msg_log.bs"
 import "L6-app/agent/session.bs"
 import "L6-app/agent/journal.bs"
+import "L6-app/agent/idle.bs"
 import "L6-app/agent/memory/wire.bs"
 import "L6-app/agent/orchestrator.bs"
 import "L6-app/agent/prompt_build.bs"
@@ -77,7 +78,7 @@ const HOST_ERR_NOUI = -109
 
 const HOST_APPROVE_MS = 120000     # 一次审批最多等多久；到点即拒
 const HOST_PUMP_BUDGET = 64        # 一次审批最多泵几帧；泵满即拒（防坏 ask_fn 空转）
-const HOST_METHODS = "initialize,session/new,session/prompt,session/cancel,session/permission,session/close,ui/event,system/health,system/metrics"
+const HOST_METHODS = "initialize,session/new,session/prompt,session/cancel,session/permission,session/close,ui/event,system/health,system/metrics,idle/pick,idle/done"
 const AGENT_VERSION = "0.1.0"
 const HOST_PROTOCOL = "acp-1"
 
@@ -480,6 +481,9 @@ fn host_registry_init():
     host_method_add("ui/event" as Ptr, 1, m_ui_event)
     host_method_add("system/health" as Ptr, 0, m_system_health)
     host_method_add("system/metrics" as Ptr, 0, m_system_metrics)
+    # P2-01 空闲队列：pick 取下一项（不执行），done 标记状态。执行仍由上层决定。
+    host_method_add("idle/pick" as Ptr, 0, m_idle_pick)
+    host_method_add("idle/done" as Ptr, 0, m_idle_done)
     return
 
 # ----------------------------------------------------------------
@@ -663,6 +667,86 @@ fn m_system_metrics(h: Ptr, req: Ptr, o: Ptr) -> I32:
     host_put_bool(o, r, "stream" as Ptr, v.stream != 0)
     host_unlock(hm)
     rpc_out_set_result(o, r)
+    return 0
+
+# P2-01 空闲队列：取下一项（不执行）。budget 缺省 -1 = 不限；user_active=1 时不取。
+# 回执：{"status":"ok","item":null | {id,kind,risk,benefit,budget,status,note}}
+fn m_idle_pick(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    let hv: AgentHost = *(h as *AgentHost)
+    let qp: Ptr = hub_format("%s/%s/idle_queue.jsonl" as Ptr, hv.store, hv.account) as Ptr
+    let q: Ptr = idle_new(qp)
+    when q == 0 as Ptr:
+        return HOST_ERR_NOMEM
+    let budget: I32 = -1
+    # 数字与字符串都收：JSON 客户端常发 number，CLI/旧客户端可能发字符串。
+    let cell: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    when cell != 0 as Ptr:
+        when host_param_int(req, "budget" as Ptr, cell) != 0:
+            budget = *(cell as *I64) as I32
+        else:
+            let bp: Ptr = host_param_text(req, "budget" as Ptr)
+            when bp != 0 as Ptr && hub_strlen(bp) > 0:
+                hub_text_parse_int(bp, cell)
+                budget = *(cell as *I64) as I32
+        ptr_free(cell)
+    let ua: I32 = 0
+    let ucell: Ptr = ptr_calloc(1 as U64, 8 as U64)
+    when ucell != 0 as Ptr:
+        when host_param_int(req, "user_active" as Ptr, ucell) != 0:
+            when *(ucell as *I64) != 0 as I64:
+                ua = 1
+        else:
+            let up: Ptr = host_param_text(req, "user_active" as Ptr)
+            when up != 0 as Ptr && hub_strcmp(up, "1" as Ptr) == 0:
+                ua = 1
+        ptr_free(ucell)
+    let r: Ptr = idle_pick(q, ua, budget)
+    let root: U64 = host_map(o)
+    host_put_text(o, root, "status" as Ptr, "ok" as Ptr)
+    when r == 0 as Ptr:
+        host_put(o, root, "item" as Ptr, ir_null(rpc_out_arena(o)))
+    else:
+        let v: IdleRow = *(r as *IdleRow)
+        let item: U64 = host_map(o)
+        host_put_text(o, item, "id" as Ptr, v.id)
+        host_put_text(o, item, "kind" as Ptr, v.kind)
+        host_put_text(o, item, "risk" as Ptr, v.risk)
+        host_put_int(o, item, "benefit" as Ptr, v.benefit as I64)
+        host_put_int(o, item, "budget" as Ptr, v.budget as I64)
+        host_put_text(o, item, "status" as Ptr, v.status)
+        host_put_text(o, item, "note" as Ptr, v.note)
+        host_put(o, root, "item" as Ptr, item)
+    idle_free(q)
+    rpc_out_set_result(o, root)
+    return 0
+
+# P2-01 空闲队列：标记一项（默认 done）。marked=1 表示已落盘；0 = id 不存在或写盘失败。
+fn m_idle_done(h: Ptr, req: Ptr, o: Ptr) -> I32:
+    when host_is_host(h) == 0:
+        return HOST_ERR_ARG
+    let id: Ptr = host_param_text(req, "id" as Ptr)
+    when id == 0 as Ptr || hub_strlen(id) == 0:
+        return HOST_ERR_ARG
+    let status: Ptr = host_param_text(req, "status" as Ptr)
+    when status == 0 as Ptr || hub_strlen(status) == 0:
+        status = "done" as Ptr
+    let note: Ptr = host_param_text(req, "note" as Ptr)
+    let hv: AgentHost = *(h as *AgentHost)
+    let qp: Ptr = hub_format("%s/%s/idle_queue.jsonl" as Ptr, hv.store, hv.account) as Ptr
+    let q: Ptr = idle_new(qp)
+    when q == 0 as Ptr:
+        return HOST_ERR_NOMEM
+    let marked: I32 = 0
+    when idle_mark(q, id, status, note) == 0:
+        when idle_save(q) == 0:
+            marked = 1
+    idle_free(q)
+    let root: U64 = host_map(o)
+    host_put_text(o, root, "status" as Ptr, "ok" as Ptr)
+    host_put_int(o, root, "marked" as Ptr, marked as I64)
+    rpc_out_set_result(o, root)
     return 0
 
 # 建会话：磁盘上有就挂上来（mounted=1），没有才新建（mounted=0）。

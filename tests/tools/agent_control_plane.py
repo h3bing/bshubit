@@ -382,6 +382,50 @@ def run_allow_net(agent, port, w):
         stop_agent(proc)
 
 
+def run_idle(agent, port, w):
+    # P2-01 空闲队列 RPC：pick 只取低风险、user_active 不取、done 落盘后不再取。
+    store = os.path.join(w, "store-idle")
+    qdir = os.path.join(store, "alice")
+    os.makedirs(qdir, exist_ok=True)
+    qpath = os.path.join(qdir, "idle_queue.jsonl")
+    with open(qpath, "w", encoding="utf-8") as f:
+        f.write('{"id":"t1","kind":"test","risk":"low","benefit":9,"budget":100,"status":"open","note":"idle pick"}\n')
+        f.write('{"id":"t2","kind":"crash","risk":"high","benefit":10,"budget":10,"status":"open","note":"blocked"}\n')
+    proc = start_agent(port, w, "idle")
+    try:
+        send(proc, {"jsonrpc": "2.0", "id": 10, "method": "idle/pick",
+                    "params": {"budget": 500}})
+        r1 = read_until(proc, 10, timeout=15.0)
+        item1 = ((r1 or {}).get("result") or {}).get("item") or {}
+        print("idle.pick1=%s" % item1.get("id"))
+        if item1.get("id") != "t1":
+            return "idle: 第一次 pick 期望 t1，raw=%s" % json.dumps(r1, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 11, "method": "idle/pick",
+                    "params": {"budget": 500, "user_active": 1}})
+        r2 = read_until(proc, 11, timeout=15.0)
+        item2 = ((r2 or {}).get("result") or {}).get("item")
+        print("idle.active_item=%s" % item2)
+        if item2 is not None:
+            return "idle: user_active=1 仍取到项 raw=%s" % json.dumps(r2, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 12, "method": "idle/done",
+                    "params": {"id": "t1"}})
+        r3 = read_until(proc, 12, timeout=15.0)
+        marked = ((r3 or {}).get("result") or {}).get("marked")
+        print("idle.marked=%s" % marked)
+        if marked != 1:
+            return "idle: done 未落盘 raw=%s" % json.dumps(r3, ensure_ascii=False)
+        send(proc, {"jsonrpc": "2.0", "id": 13, "method": "idle/pick",
+                    "params": {"budget": 1000}})
+        r4 = read_until(proc, 13, timeout=15.0)
+        item4 = ((r4 or {}).get("result") or {}).get("item")
+        print("idle.pick_after_done=%s" % item4)
+        if item4 is not None:
+            return "idle: done 后仍取到项 raw=%s" % json.dumps(r4, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -408,6 +452,10 @@ def main():
         e4 = run_allow_net(agent, port, w)
         if e4:
             print("FAIL: " + e4)
+            return 1
+        e5 = run_idle(agent, port, w)
+        if e5:
+            print("FAIL: " + e5)
             return 1
         print("RESULT: PASS")
         return 0

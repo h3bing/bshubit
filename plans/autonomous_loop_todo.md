@@ -316,7 +316,11 @@
   low、预算不够跳过、同分按文件序）、`idle_summary`（open_low/open_mid/open_high/done）、
   `idle_mark`/`idle_save`（原子 tmp+rename）。`idle_scheduler` 案 32 条 PASS，
   含 7 天模拟：5 个低风险项逐日完成，中/高风险始终挂起。
-  **仍缺**：与 `bs_agent` 空闲主循环接线（当前是独立队列/判据底座）。
+- **完成（2026-12-28，RPC 接线）**：`agent_host` 新增 `idle/pick` / `idle/done`
+  （pick 回 `item` 或 null；budget 收数字/字符串；done 原子落盘并回 `marked`）。
+  `agent_control_plane` 端到端增第 5 档：pick→t1、user_active 不取、done 后不再取；
+  `RESULT: PASS`。
+  **仍缺**：`bs_agent` 空闲主循环自动执行（当前 RPC 由上层调用）。
 
 ### [~] AUTO-P2-02 自修复闭环（D-31）
 
@@ -517,7 +521,7 @@
 - [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
-- [~] 空闲调度器队列/选题/7 天模拟（AUTO-P2-01；与 bs_agent 主循环接线仍缺）
+- [~] 空闲调度器队列/选题/7 天模拟 + idle RPC（AUTO-P2-01；bs_agent 自动执行仍缺）
 - [~] 修复账本（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
 - [~] 失败签名聚类/回查（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
@@ -600,6 +604,9 @@
 - **2026-12-28**：完成 AUTO-P2-01（空闲调度器）。新增 `idle.bs`：JSONL 队列、
   风险/预算选题（低风险自动、中风险通知、高风险阻塞）、7 天模拟、原子落盘；
   `idle_scheduler` 案 32 条 PASS。与 `bs_agent` 空闲主循环的接线仍缺。
+- **2026-12-28**：`agent_host` 新增 `idle/pick` / `idle/done` RPC；`agent_control_plane`
+  增第 5 档端到端（pick→t1、user_active 不取、done 后不再取），PASS。
+  `bs_agent` 自动执行空闲项仍缺。
 - **2026-12-28**：完成 AUTO-P2-02 的 fix ledger 底座。新增 `fix_ledger.bs`：
   每账户 JSONL 修复账本（症状/根因/补丁/验证 + 毫秒时间戳），关键词从后往前
   回查最近一次同类修复；`fix_ledger` 案 13 条 PASS。隔离 worktree/沙箱、

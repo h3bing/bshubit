@@ -1080,7 +1080,7 @@ L6-app/agent/
   msg_log.bs             # 消息链（assistant 的 tool_calls 以 RAW 逐字节回填）
   orchestrator.bs        # 外循环 + 收尾门（含「申报的树得跑完」那条）+ 参数回灌 + 工具结果落到树状态的 orch_tree_evidence + 轮末快照 plan_passed/plan_left + 额度跑光那句轮末收尾 + 遥测计数（ORCH_ERR_* -71..-76）
   journal.bs             # P1-06 断点续跑：每会话 JSONL 追加日志（turn_start/tool_start/tool_end/turn_end/resume）+ 幂等工具键（工具名 + crc32 参数）+ 未完成轮判据 + 崩溃轮已完成键清单
-  idle.bs                # P2-01 空闲调度器：JSONL 工作队列 + 风险/预算选题（低风险自动、中风险通知、高风险阻塞）+ 7 天模拟；原子落盘
+  idle.bs                # P2-01 空闲调度器：JSONL 工作队列 + 风险/预算选题（低风险自动、中风险通知、高风险阻塞）+ 7 天模拟；原子落盘；agent_host idle/pick、idle/done RPC
   fix_ledger.bs          # P2-02/P2-05 修复账本：每账户 JSONL 追加（症状/根因/补丁/验证）+ 关键词回查最近一次同类修复；只追加不重写
   autonomy.bs            # P2-06 自治等级：L0–L4 策略表（读/写/执行/出网/合并/部署 → allow/ask/deny）+ kill switch；越级一律 deny；tool_guard 已接（DENY 直接拒、ASK 强制审批）；bsagent --autonomy/--kill-switch
   tool_package.bs        # P2-03 自扩展工具包：manifest 格式与静态校验（name/version/entry/test/risk/approval/effects/progress + 路径越界）；不编译/不注册
