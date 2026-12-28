@@ -892,5 +892,5 @@
 
 - 登记: 2026-12-28
 - 严重度: P1
-- 现状: `tool_notify` 调 `hub_notify_post_json` 向 `http://127.0.0.1:<port>/` POST 时，`hub_http_send_ex_addr` 的 `hub_tcp_recv_full` 在服务端已回 `Content-Length` + `Connection: close` 后仍不返回；`timeout 20` 实测 rc=124，Python 侧 BrokenPipe。`agent_control_plane` 的 notify-tool 端到端因此未进门禁；`tool_notify` 的本地 `notify_queue` 审计副本代码已就绪，但未跑过真推送。
+- 现状: `hub_notify_post_json` 只设了 `Content-Length`，没有把 body 放进 `req.payload`；`hub_http_build_request` 因此只发头部、不发 body。服务端等 body、客户端等响应，互等；`timeout 20` 实测 rc=124，strace 显示 `sendto` 只有 107 字节（头部）后 `recvfrom` 阻塞。`agent_control_plane` 的 notify-tool 端到端因此未进门禁；`tool_notify` 的本地 `notify_queue` 审计副本代码已就绪，但未跑过真推送。
 - 消账: 给 `hub_tcp_recv_full`（或 `hub_http_send_ex_addr`）加「Content-Length 收满即停 / socket 超时」判据，并在 `tests/tools/agent_control_plane.py` 恢复 notify-tool 档；`bash tests/agent_control_plane.sh` PASS 后消账。
