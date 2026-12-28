@@ -368,7 +368,11 @@
   （symptom/root/patch/verify 四段必填，落 `<store>/<account>/fix_ledger.jsonl`）
   与 `fix/find`（关键词回查，未命中回 null）；`agent_control_plane` 第 10 档
   实测两条记录落盘、`hub_text` 命中、`nope` 回 null。
-  **仍缺**：自动回归测试、memory/CKB/skill 沉淀、画像接线、失败回滚。
+- **完成（2026-12-28，repair/start RPC）**：`agent_host` 新增 `repair/start`
+  （symptom + gate，可选 sig/max_rounds）：`fix_sig` 归一化症状 → `fix_find_sig`
+  取同签名先验 → `rp_new` + `rp_set_prior` + `rp_render`，回 plan/stage/rounds；
+  `agent_control_plane` 第 14 档实测 stage=reproduce、计划含四段推进与「历史修复」。
+  **仍缺**：真正跑命令/最小 edit/自动回归/回滚。
 - **关联**：D-31、`plans/self_repair.md`。
 
 ### [~] AUTO-P2-03 自扩展流水线
@@ -639,7 +643,7 @@
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
 - [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop/--idle-max/--idle-max-tokens + 摘要行/工具计数（AUTO-P2-01；CPU 配额/详细摘要正文仍缺）
-- [~] 修复账本 + 四阶段状态机（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
+- [~] 修复账本 + 四阶段状态机 + repair/start RPC（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
 - [~] 失败签名聚类/回查 + fix RPC（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
@@ -785,6 +789,9 @@
   更细的「改了什么」正文/CPU 配额仍缺。
 - **2026-12-28**：`audit_find_kind` + `audit/find kind`；`audit` 案 16→18 条 PASS，
   approval 档实测 kind=answer 回 null。
+- **2026-12-28**：`agent_host repair/start`（symptom+gate → 四阶段计划 + fix_ledger
+  先验）；第 14 档实测 stage=reproduce、计划含四段推进与历史修复。真正跑命令/
+  最小 edit/自动回归/回滚仍缺。
 - **2026-12-28**：`nq_dup_global` / `nq_add_unique_global` 跨账户去重；
   `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。
 - **2026-12-28**：`audit_append` 加 actor；host 传账户名；`audit` 案 18→19 条

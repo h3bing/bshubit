@@ -727,6 +727,33 @@ def run_resume_once(agent, port, w):
         stop_agent(proc)
 
 
+def run_repair(agent, port, w):
+    # repair/start：按症状+门禁生成四阶段计划，并挂 fix_ledger 同签名先验。
+    proc = start_agent(port, w, "repair")
+    try:
+        send(proc, {"jsonrpc": "2.0", "id": 60, "method": "fix/record",
+                    "params": {"symptom": "hub_text 1110", "root": "长度判据",
+                               "patch": "逐字节比较", "verify": "run.sh hub_text"}})
+        r0 = read_until(proc, 60, timeout=15.0)
+        rec = ((r0 or {}).get("result") or {}).get("recorded")
+        send(proc, {"jsonrpc": "2.0", "id": 61, "method": "repair/start",
+                    "params": {"symptom": "hub_text 1110", "gate": "run.sh hub_text"}})
+        r1 = read_until(proc, 61, timeout=15.0)
+        res = (r1 or {}).get("result") or {}
+        plan = res.get("plan") or ""
+        print("repair.recorded=%s stage=%s prior=%s" % (
+            rec, res.get("stage"), "历史修复" in plan))
+        if rec != 1:
+            return "repair: fix/record 未落盘 raw=%s" % json.dumps(r0, ensure_ascii=False)
+        if res.get("stage") != "reproduce" or "四段推进" not in plan or "hub_text 1110" not in plan:
+            return "repair: 计划不完整 raw=%s" % json.dumps(r1, ensure_ascii=False)
+        if "历史修复" not in plan:
+            return "repair: 未挂 fix_ledger 先验 raw=%s" % json.dumps(r1, ensure_ascii=False)
+        return None
+    finally:
+        stop_agent(proc)
+
+
 def main():
     agent = os.environ.get("BSAGENT", "bin/bsagent")
     if not os.path.isfile(agent) or not os.access(agent, os.X_OK):
@@ -789,6 +816,10 @@ def main():
         e13 = run_resume_once(agent, port, w)
         if e13:
             print("FAIL: " + e13)
+            return 1
+        e14 = run_repair(agent, port, w)
+        if e14:
+            print("FAIL: " + e14)
             return 1
         print("RESULT: PASS")
         return 0
