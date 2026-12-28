@@ -154,6 +154,24 @@ $ bin/bscc tests/errors/mutability.bs --check
   tests/errors/mutability.bs:10:7: [E1010] 不能赋值给常量 'b' (const 不可变)
 ```
 
+### 6. 部署为常驻服务（Linux）
+
+`deploy/bsagent.service` 是 systemd 单元（`Restart=always` + `RestartSec=1`）；
+`scripts/bsagent_watchdog.sh` 是不依赖 systemd 的兜底：
+
+```bash
+# 兜底：非 0/信号退出后 1 秒重启；--max-restarts 0 = 不限
+scripts/bsagent_watchdog.sh --max-restarts 0 --restart-delay 1 -- \
+  bin/bsagent --store /var/lib/bshubit/store --account alice --ws /var/lib/bshubit/ws
+
+# systemd
+sudo install -m 0644 deploy/bsagent.service /etc/systemd/system/bsagent.service
+sudo systemctl daemon-reload && sudo systemctl enable --now bsagent
+```
+
+门禁：`bash tests/bsagent_watchdog.sh`（非 0 重启上限、正常退出不重启、
+`kill -9` 后重新拉起、单元两行），已接进 `tests/ci.sh --fast`。
+
 ---
 
 ## 四、三条能力线的现状
