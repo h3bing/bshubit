@@ -514,7 +514,11 @@
   `ask`（request 号 + 问句），`m_session_permission` 记 `answer`（allow/deny），
   都带毫秒时间戳。`agent_control_plane` 的 approval 档实测审计恰好
   `["ask","answer"]`，ask 含 `tool=mcp`、answer 为 `allow`。
-  **仍缺**：通知去重策略、审计检索/轮转。
+- **完成（2026-12-28，通知去重）**：`nq_add_unique(q, ..., window_ms)`：
+  同 level/title/body 且未确认、时间在 now-window 内的项视为重复，回 1 不写；
+  `tool_notify` 用 60 秒窗口避免重试刷屏。`notify_queue` 案 18→25 条 PASS
+  （窗口内重复、超窗新增、不同标题新增）。
+  **仍缺**：审计检索/轮转、通知的持久化去重（当前只在本队列内）。
 
 ### [ ] AUTO-P4-03 CLI 交互审批/多轮
 
@@ -581,7 +585,7 @@
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
-- [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计（AUTO-P4-02；D-66 已消；去重/检索仍缺）
+- [~] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（AUTO-P4-02；D-66 已消；审计检索/轮转仍缺）
 - [~] watchdog + systemd 单元（AUTO-P3-01；supervisord/僵尸回收/优雅退出仍缺）
 - [~] store zip 备份/恢复（AUTO-P3-06；加密/权限/任务续跑演练仍缺）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
@@ -691,6 +695,9 @@
   `tests/bsagent_watchdog.sh` 7 条 PASS（非 0 重启上限、正常退出不重启、
   kill -9 后重新拉起、单元 Restart=always/RestartSec=1），已接进 `ci.sh --fast`。
   supervisord/僵尸回收/优雅退出仍缺。
+- **2026-12-28**：通知去重 `nq_add_unique`（level/title/body + 时间窗口），
+  `tool_notify` 用 60 秒窗口；`notify_queue` 案 18→25 条 PASS。
+  审计检索/轮转、持久化去重仍缺。
 - **2026-12-28**：新增 `backup.bs` store zip 备份/恢复（stored；二进制读写；
   `mf_rel_ok` 防 zip-slip）；`backup` 案 7 条 PASS（备份→删源→恢复内容一致）。
   加密/权限/任务续跑演练仍缺。

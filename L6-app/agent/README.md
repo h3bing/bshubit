@@ -1083,7 +1083,7 @@ L6-app/agent/
   idle.bs                # P2-01 空闲调度器：JSONL 工作队列 + 风险/预算选题（低风险自动、中风险通知、高风险阻塞）+ 7 天模拟；原子落盘；agent_host idle/pick、idle/done RPC；bsagent --idle-once / --idle-loop / --idle-max 自动跑
   fix_ledger.bs          # P2-02/P2-05 修复账本：每账户 JSONL 追加（症状/根因/补丁/验证）+ 关键词回查最近一次同类修复；只追加不重写
   repair_plan.bs         # P2-02 自修复四阶段状态机：reproduce→locate→patch→verify；复验失败回 locate，到上限 stopped；可挂 fix_ledger 先验
-  notify_queue.bs        # P4-02 通知队列：每账户 JSONL（decision/approval/failure），add/ack/count/digest（只列未确认，按级分组），原子落盘；agent_host notify/digest、notify/ack RPC
+  notify_queue.bs        # P4-02 通知队列：每账户 JSONL（decision/approval/failure），add/add_unique/ack/count/digest（只列未确认，按级分组；add_unique 带时间去重），原子落盘；agent_host notify/digest、notify/ack RPC
   audit.bs               # P4-02 审批审计：每账户 JSONL（ask/answer + request 号 + 问句/allow-deny + 毫秒时间戳），只追加不重写
   backup.bs              # P3-06 备份/恢复：store 递归打 zip（stored）+ 按条目恢复；条目名过 mf_rel_ok 防 zip-slip；二进制读写不经 strlen
   autonomy.bs            # P2-06 自治等级：L0–L4 策略表（读/写/执行/出网/合并/部署 → allow/ask/deny）+ kill switch；越级一律 deny；tool_guard 已接（DENY 直接拒、ASK 强制审批）；bsagent --autonomy/--kill-switch
