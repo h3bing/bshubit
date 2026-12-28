@@ -183,7 +183,7 @@
   paras=N&headings=N` 支持按声明验收。`verifier` 案增 4 条（PDF 关键文本/坏文本/
   图片数/页数），19→23 条，PASS。仍缺：DOCX/XLSX/PPTX 的独立夹具验收（留 P1 后续）。
 
-### [~] AUTO-P1-03 图片任务验收
+### [x] AUTO-P1-03 图片任务验收
 
 - **现状**：`imagemcp` 分层 SVG + PNG/JPEG/GIF/TIFF/BMP/ICO；`image` 文生图；
   `guimcp`；字体渲染。
@@ -196,8 +196,10 @@
   真解码 PNG/JPEG/GIF/BMP/TIFF/ICO/PNM，按 `format/width/height/min_width/
   min_height/channels` 验收；`image.accept:<path>?...` 可用。`verifier` 案增 5 条
   （格式/尺寸/最小尺寸/坏宽度/坏格式/缺失），23→28 条，PASS。
-  **仍缺**：分层 SVG 的图层数/包围盒验收（`hub_imagedoc`/`imagemcp inspect`），
-  留 AUTO-P1-03b。
+- **完成（2026-12-28，SVG 部分）**：`verifier_svg_accept` 用 `hub_imagedoc`
+  真导入 SVG，验收 `layers/elements/min_layers/min_elements/canvas_w/canvas_h/
+  ink/bounds`；`svg.accept:<path>?min_layers=1&min_elements=2&canvas_w=32&
+  canvas_h=24&ink=1&bounds=1` 可用。`verifier` 案增 3 条（39→42），PASS。
 
 ### [x] AUTO-P1-04 视频任务验收
 
@@ -412,7 +414,7 @@
 - [x] 沙箱 Tier 1（AUTO-P0-06；Tier 2/3 留 P3-08）
 - [x] Task Contract `accept`（AUTO-P1-01；D-30 消账）
 - [x] 文档任务验收（AUTO-P1-02，PDF 关键文本/图片/页数）
-- [~] 图片任务验收（AUTO-P1-03，raster 完成；SVG 图层/包围盒留 P1-03b）
+- [x] 图片任务验收（AUTO-P1-03，raster + SVG 图层/元素/包围盒）
 - [x] 视频任务验收（AUTO-P1-04，MP4/MKV/AVI/APNG/GIF 真解码 + 帧/时长/音视频）
 - [x] 3D 任务验收（AUTO-P1-05，OBJ/STL/PLY/GLB 解析 + 顶点/面/网格数）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
@@ -454,5 +456,8 @@
 - **2026-12-28**：完成 AUTO-P1-05（3D 任务验收）。`verifier_mesh_accept` 解析
   OBJ/STL/PLY/GLB，按 min_verts/min_tris/min_meshes 验收；`verifier` 案 34→39 条，
   PASS。通用网格导入/材质/UV 验收留 P1-05b。
+- **2026-12-28**：完成 AUTO-P1-03b（分层 SVG 验收）。`verifier_svg_accept` 用
+  `hub_imagedoc` 真导入，验收 layers/elements/canvas/ink/bounds；`verifier` 案
+  39→42 条，PASS。图片任务验收全部完成。
 
 > 每完成一项，把 `[ ]` 改 `[x]`，并在项下补“完成读数 + 门禁命令 + 日期”。
