@@ -182,3 +182,19 @@ bash tests/bench_live_owed.sh  # 判 last_live.txt 在不在（live 档是否量
   stderr）；传输层 `rc=-53`（`LLM_ERR_EXCHANGE`）仍会直接终止该轮（D-45 残）。
 - **未量**：Windows 客户端路径、并发多会话、插件动态加载（见
   `plans/autonomous_loop_todo.md` 的剩余项表）。
+
+### 5.5 CLI ↔ agent 能力对表
+
+| agent 能力 | CLI 入口 | 状态 |
+|---|---|---|
+| 一轮问答 | `bs ask` | ✅ |
+| 多轮（跨调用） | `bs ask --session ID` | ✅（实测 1 轮答出上一轮文件名） |
+| 审批 | `--approve all\|run,bash` / `--ask` | ✅（静态白名单 + 本机一问一答） |
+| 任意 JSON-RPC 方法 | `bs rpc <method> [params]` | ✅（health/idle/session.resume 实测） |
+| 新 agent flag | `bs ... -- <agent 参数>` | ✅（`--autonomy`/`--kill-switch`/`--idle-max` 实测） |
+| 会话列表/详情 | `bs sessions` / `bs show` | ✅ |
+| 代码索引 | `--ckb-scan` / `--ckb-index` | ✅（cli_gate 行为级） |
+| MCP 服务器 | `--mcp name=cmd`（可重复） | ✅ |
+| 预算/工具档 | `--profile` / `--max-*` / `--allow-tool` | ✅ |
+| 空闲/续跑 | `bs serve -- --idle-loop` / `--resume-once` | ✅（参数透传） |
+| 单进程交互 REPL | — | ❌（P4-03 残：当前每次 `bs ask` 起一个 bsagent） |
