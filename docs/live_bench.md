@@ -117,6 +117,7 @@ bash tests/bench_live_owed.sh  # 判 last_live.txt 在不在（live 档是否量
 | 纯文本问答 | `bs ask "只回答两个字：可用" --goal read` | `status:0 turns:1 text:"可用"` | 通 |
 | 工具调用（read） | `bs ask "读取工作区 note.txt，只回复数字"` | 相对 `--ws` 时工具报「工作区未配置（需绝对路径）」，模型 3 轮后放弃；改绝对路径后 `turns:2 calls:1 text:"42"` | **发现 bug 并修**（见 5.2） |
 | 写码→编译→运行 | `bs ask "写 hello.bs…编译…运行…只回复运行输出" --goal edit --approve all` | `rc=0 turns:7 calls:9 text:"hello"`；write/compile/run 全 `ok=1` | 通（修前 15 轮 29 工具撞 `-21`，见 5.3） |
+| 会话续接 | 上一条之后 `bs ask --session s1 "刚才写的文件名？"` | `rc=0 turns:1 calls:0 text:"hello.bs"` | 通（CLI 的 `--session` 与 agent 落盘一致） |
 | 额度耗尽 | 同一端点、`--max-tokens 2000` | `rc=3`，`code=-21`，stderr 说「额度已尽（tokens）」 | 通（错误帧不再误报「连不上」） |
 | 任意 agent 方法 | `bs rpc system/health` | `{"result":{"status":"ok",...}}` | 通（新增命令） |
 | 带 params 的方法 | `bs rpc idle/pick '{"budget":100}'` | `{"result":{"status":"ok","item":null}}` | 通 |
