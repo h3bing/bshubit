@@ -2870,6 +2870,31 @@ static inline I32 hub_recv(int sockfd, char *buf, U64 len, int flags) {
     return (I32)recv(sockfd, buf, (unsigned long long)len, flags);
 }
 
+/* 带超时的 recv（DNS/UDP 等需要「等不到就放弃」的场景）。
+ * POSIX 用 select 等可读；Windows 用 winsock 的 select（第一个参数忽略）。
+ * 返回 -1 = 超时或错误；>=0 = recv 的返回值（0 = 对端关闭）。
+ * timeout_ms <= 0 退化为阻塞 recv。 */
+static inline I32 hub_recv_timeout(int sockfd, char *buf, U64 len, int flags, I32 timeout_ms) {
+    if (timeout_ms <= 0) return hub_recv(sockfd, buf, len, flags);
+    fd_set rfds;
+    FD_ZERO(&rfds);
+#ifdef _WIN32
+    FD_SET((SOCKET)sockfd, &rfds);
+#else
+    FD_SET(sockfd, &rfds);
+#endif
+    struct timeval tv;
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+#ifdef _WIN32
+    int pr = select(0, &rfds, NULL, NULL, &tv);
+#else
+    int pr = select(sockfd + 1, &rfds, NULL, NULL, &tv);
+#endif
+    if (pr <= 0) return -1;
+    return hub_recv(sockfd, buf, len, flags);
+}
+
 /* 关闭套接字 */
 static inline I32 hub_shutdown(int sockfd, int how) {
     return (I32)shutdown(sockfd, how);

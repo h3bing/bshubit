@@ -36,7 +36,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 HOST = os.environ.get("BSCC", str(ROOT / "bin" / "bshost"))
 
-COLOR_SRC = ROOT / "L4-domain/font/hub_font_color.bs"
+COLOR_SRC = ROOT / "L4-domain/gui/hub_font_color.bs"
 FSET_SRC = ROOT / "L4-domain/gui/gui_fontset.bs"
 
 # 门禁名 → (被改的那份源码, 考卷, 期望)。同一份 gui_fontset.bs 对两张考卷：

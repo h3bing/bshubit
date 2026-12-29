@@ -11,10 +11,10 @@
 
 | 项 | 读数 | 命令 |
 |---|---:|---|
-| `runtime.bs` extern | **221** | `grep -c '^extern fn' bootcompiler/runtime.bs` |
-| `bscc_runtime.h` 行数 | **5599** | `wc -l bootcompiler/bscc_runtime.h` |
+| `runtime.bs` extern | **222** | `grep -c '^extern fn' bootcompiler/runtime.bs` |
+| `bscc_runtime.h` 行数 | **5624** | `wc -l bootcompiler/bscc_runtime.h` |
 | 平台分支（`#ifdef _WIN32` 等） | **93** | `grep -cE '#ifdef _WIN32\|#if defined\(_WIN32\)'` |
-| `return -1` 桩 | **134** | `grep -c 'return -1;'` |
+| `return -1` 桩 | **135** | `grep -c 'return -1;'` |
 | 直接调用 > 0 | **205** | `runtime_usage_report.py` |
 | 只在字符串/注释出现 | 2（`hub_run_wait`/`hub_tcc_call_main`） | 同上 |
 | 完全无出现（白名单） | **14** | 同上 |
@@ -22,7 +22,7 @@
 
 ---
 
-## 二、分类（221）
+## 二、分类（222）
 
 | 类 | 数量 | 判定 | 代表 |
 |---|---:|---|---|
@@ -83,7 +83,7 @@
 
 ### 5.1 统一名字 + C 分支
 
-- 93 处 `#ifdef _WIN32` 分支把平台差异收在 C 运行时；
+- 95 处 `#ifdef _WIN32` 分支把平台差异收在 C 运行时；
 - BS 侧只调统一名字（`hub_*`），不出现平台条件；
 - `gui_backend.bs` 集中声明 `hub_x11_*` FFI，`gui_window.bs` 走 Win32 行。
 
@@ -101,7 +101,7 @@
 - 只剩 `hub_fork` / `hub_setsid` 返回 `-1`，两者都是 **Windows 无此能力**（不是忘了实现），
   且 `fork` 有 `hub_spawn_io` 替代路径。
 
-> 134 个 `return -1` 里也包含正常错误路径；**134 是代理指标，不是"134 个桩"**。
+> 135 个 `return -1` 里也包含正常错误路径；**135 是代理指标，不是"135 个桩"**。
 > 逐条见 `docs/platform_stubs.md`。
 
 ### 5.3 BS 侧平台分支（D-68，已修）
@@ -111,7 +111,7 @@
 - Linux/macOS：返回 0，`out` 是 `/etc/ssl/certs/ca-certificates.crt`；
 - Windows：返回 1，`out` 是 ROOT 店导出的临时 PEM（调用方用完删）。
 
-BS 侧不再出现 `hub_platform()` / `TEMP` / `/tmp`；`crypto_trust` PASS。这是**新增 1 个 OS 边界 extern**（220→221）换来的跨平台收敛。
+BS 侧不再出现 `hub_platform()` / `TEMP` / `/tmp`；`crypto_trust` PASS。这是**新增 1 个 OS 边界 extern**（220→221）换来的跨平台收敛；2026-12-29 又加 `hub_recv_timeout`（221→222，socket 收包超时，给 `hub_dns` 用）。
 
 ---
 
@@ -119,14 +119,14 @@ BS 侧不再出现 `hub_platform()` / `TEMP` / `/tmp`；`crypto_trust` PASS。�
 
 | 审查标准 | 结论 | 证据 |
 |---|---|---|
-| **运行时最小化** | ⚠️ 221，未再缩小 | 22 个 BS 可化候选已**逐条处置**，0 个可安全迁移（codegen 生成 / 需全局可变态 / Windows 编码语义）；D-68 新增 1 个 OS 边界（220→221） |
-| **只有 OS/硬件边界留 C** | ✅ 达标 | 199/221 是 OS/libtcc/ABI/平台；22 个纯算法已识别 |
-| **新增 extern 先回答"为什么 BS 做不到"** | ✅ 达标 | `runtime_deps.sh` 判红；基线 221；0 未登记 |
+| **运行时最小化** | ⚠️ 222，未再缩小 | 22 个 BS 可化候选已**逐条处置**，0 个可安全迁移（codegen 生成 / 需全局可变态 / Windows 编码语义）；D-68 与 `hub_recv_timeout` 各加 1 个 OS 边界（220→222） |
+| **只有 OS/硬件边界留 C** | ✅ 达标 | 200/222 是 OS/libtcc/ABI/平台；22 个纯算法已识别 |
+| **新增 extern 先回答"为什么 BS 做不到"** | ✅ 达标 | `runtime_deps.sh` 判红；基线 222；0 未登记 |
 | **未使用 extern 不滞留** | ✅ 达标 | 14 个全在白名单（有理由）；0 个未登记 |
 | **平台差异进运行时** | ✅ 达标 | 93 分支、统一名字；`hub_trust.bs` 的 BS 侧分支已收进 C（D-68） |
 | **跨平台真实可用** | ⚠️ 仅剩不可实现原语 | 只剩 `fork`/`setsid`（Windows 无此能力，`fork` 有 `hub_spawn_io` 替代）；`execvp` 已用 spawn+wait 模拟；`cond/mutex/waitpid`/`dir_is_dir` 是真实现；`epoll`/`mmap`/`shm`/`termios` BS 侧不可达 |
 | **运行时声明与 C 定义同步** | ✅ 达标 | `runtime_sync.sh` PASS |
-| **运行时依赖台账** | ✅ 达标 | `runtime_deps.sh` PASS（221/221） |
+| **运行时依赖台账** | ✅ 达标 | `runtime_deps.sh` PASS（222/222） |
 
 ---
 

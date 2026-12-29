@@ -55,7 +55,7 @@ extern 域粗分（2026-12-21，取数命令见 §五）：`ptr` 34 · `tcc` 15 
 下面的机器可读块由 `tests/tools/trust_inventory.py` 重算比对（`tests/trust_boundaries.sh` 是它的门）：
 
 <!-- trust-inventory:begin -->
-extern_total=221
+extern_total=222
 accept=1
 alloc=1
 arena=3
@@ -128,7 +128,7 @@ readfile=1
 readline=1
 realloc=1
 realpath=1
-recv=1
+recv=2
 rename=1
 rmdir=1
 run=2
@@ -204,8 +204,8 @@ x11=9
 ```bash
 wc -l bootcompiler/compiler.c bootcompiler/bscc_runtime.h
 # 7769 bootcompiler/compiler.c
-# 5599 bootcompiler/bscc_runtime.h
-grep -c '^extern fn' bootcompiler/runtime.bs          # 221
+# 5624 bootcompiler/bscc_runtime.h
+grep -c '^extern fn' bootcompiler/runtime.bs          # 222
 sed -n '/^GATES=(/,/^)/p' tests/all_gates.sh | grep -c '^  "'
 # 66
 bash tests/run.sh                                    # 未跑全量（本轮只做单案复跑）

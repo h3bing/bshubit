@@ -1,10 +1,10 @@
 # runtime 瘦身记录（2026-11-28）
 
 > ★**2026-12-29 复核（现状与本文不一致，以此段为准）**：
-> `grep -c '^extern fn' bootcompiler/runtime.bs` 现读 **221**（本文 209 + 瘦身提交 `dbc2d5b` 之后新增 12、删除 0）。
-> 新增的 12 个：`hub_chmod`、`hub_rename`、`hub_stat_get_mode`、`hub_clip_get_text`、`hub_clip_set_text`、
+> `grep -c '^extern fn' bootcompiler/runtime.bs` 现读 **222**（本文 209 + 瘦身提交 `dbc2d5b` 之后新增 13、删除 0）。
+> 新增的 13 个：`hub_chmod`、`hub_rename`、`hub_stat_get_mode`、`hub_clip_get_text`、`hub_clip_set_text`、
 > `hub_cursor_set`、`hub_setsid`、`hub_spawn_io`、`hub_spawn_io_err`、`hub_fileno`、`hub_print_byte`、
-> `hub_trust_system_ca_path`（D-68，OS 边界：Windows 无 CA 文件）。
+> `hub_trust_system_ca_path`（D-68，OS 边界：Windows 无 CA 文件）、`hub_recv_timeout`（socket 收包超时，给 `hub_dns` 用）。
 > 多数是 OS 边界（GUI 剪贴板/光标、进程 spawn、文件元数据），符合「只有 OS/硬件边界留 C」；
 > 但下面「平台原语保留清单」里写的「以下从默认 `runtime.bs` 面移除」**已不再成立** —— `hub_chmod` /
 > `hub_rename` / `hub_stat_get_*` / `hub_clip_*` 都又在默认面里。**当前数字与分类以 `docs/RUNTIME_DEPS.md`

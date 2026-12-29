@@ -1052,13 +1052,13 @@ L4-domain/gui/                       # 领域能力（复用 media/font 底座�
   gui_theme.bs         # ✅ 已落地：themes/*.json 装载（解全成才收）+ 基线样式现铺 + 档位名/`#RRGGBBAA` → 裸值（只在此处解）+ 在册十五键里 `icon` 那一格**存门牌不存矩形**（问的是当前库：没素材 -218、库里没这张 -206）（§八、§8.1）
   gui_icon.bs          # ✅ 已落地：icons.json 装载（解全成才收，负路不吞图集）+ 「id/门牌 → 图集矩形」两条腿一个解析点（未命中 -206，不画占位）+ 素材不在 -218 + 当前库这一格（`set_current` 只收已装载的壳，`free` 连它一起抹）（§八、§七）
   gui_fontset.bs       # ✅ 已落地：多字体回退链（同尺度收档 / 首中即止 / 占位不算覆盖 / settle 发 -252）（§十之3）
+  hub_font_color.bs    # ✅ 已落地：彩色位图数据腿（CBDT/CBLC 白名单解析，format 17 → PNG → RGBA）（§313）
   gui_backend.bs       # ✅ 已落地：X11 薄封装（hub_x11_* FFI）+ BackendOps 两行（win32/headless）（§4.3）
   gui_frame.bs         # ✅ 已落地：A2UI 帧 → 树 → Widget（解全成才建）+ GUI/A2UI 错误码 + 帧里的 `l` → 前序规格表（§六、§十之2g）
 L4-domain/font/                        # 换行地基（已落地；本层调用它，不在这里重做）
   hub_text_wrap.bs     # ✅ 已落地：断点求解：逐字断/按词断/禁则/悬挂 → 行盒数组    （§十之2）
   hub_font_bake.bs     # ✅ 已落地：真 TTF 覆盖度 → HubFont.atlas + HubGlyphInfo 登记（§十之2d）
   hub_font_draw.bs     # ✅ 已落地：图集覆盖度 × 前景色 → 目标像素，回前进量（§十之2e）
-  hub_font_color.bs    # ✅ 已落地：彩色位图数据腿（CBDT/CBLC 白名单解析，format 17 → PNG → RGBA）（§313）
   hub_font_colr.bs     # ✅ 已落地：彩色矢量分层（COLRv0/CPALv0 白名单解析 + 层栅格化：TT 轮廓展平→非零环绕填充→前景/调色板色落墨）（§319/§320）
 L6-app/gui/                          # 展示壳（三行职责）
   gui_app.bs           # app 层：字体/主题/图标/配置/后端窗口/消息总派发          （§四）
@@ -1425,7 +1425,7 @@ select 与 input 同为字段件故同尺。
 
 - 选择组/多选组的标记**优先走 `GuiIconStore` 的矢量图标**（`radio`/`radio-checked`/`checkbox`/`checkbox-checked`，2026-12-07），没有图标库时退回字体字形 ○●□✓；箭头 ▼/▶ 仍走字形（§298 按 WenKai cmap 实测在册选定）。颜色产地不变（未选中=border、选中=accent）。
 - 彩色 emoji 在当前 8-bit 灰度管线之外，是独立的一刀（§298 记账）：**§313 CBDT 位图数据腿已落地**
-  （`L4-domain/font/hub_font_color.bs`，门禁 `hub_font_color` 一案 17 格；白名单 = CBLC 只收
+  （`L4-domain/gui/hub_font_color.bs`，门禁 `hub_font_color` 一案 17 格；白名单 = CBLC 只收
   version 0x00030000、indexSubTable 只收 format 1、图像只收 format 17；素材程序内构造不落盘）；
   **§314 链层挂链已落地**（gui_fontset §八彩色腿：灰度全链不覆盖才问、同尺度 ppem == 链标称字号
   才收——Noto 的 ppem 128 对 16px 链如实拒收，缩放是另一刀；门禁 gui_fontset 案 17）；

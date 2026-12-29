@@ -28,7 +28,7 @@
 | `hub_jsonrpc.bs` | JSON-RPC | JSON-RPC 2.0 |
 | `hub_notify.bs` | 通知 | 企微/QQ/微信推送 |
 | `hub_url.bs` | URL | URL 解析/构建 |
-| `hub_scraper.bs` | 网页抓取 | HTML 标签树提取（链接/标题/元信息/图片/标签计数） |
+| （已归档）`hub_scraper.bs` | 网页抓取 | 2026-12-29 归档到 `attic/L4-domain/network/` |
 | `net_common.bs` | 公共层 | TCP/行协议公共逻辑 |
 
 ---
@@ -107,11 +107,11 @@ cd /root/bshubit
 - **场景**：服务端事件推送、实时通知
 - **注意**：空行（\n\n）为事件边界，末尾换行需正确处理
 
-### 网页抓取 (hub_scraper.bs)
-- **场景**：网页内容提取、链接收集、元信息分析
-- **注意**：纯算法实现（HTML 标签树提取），不含网络请求，需配合 TCP/HTTP 模块获取页面
+### 网页抓取（已归档）
 
-### TLS (hub_tls_session.bs / tls_session_ops.bs，位于 L4-domain/crypto/)
+2026-12-29 归档到 `attic/L4-domain/network/hub_scraper.bs`（0 测试 / 0 生产）。
+
+### TLS (hub_tls_session.bs，位于 L4-domain/crypto/；tls_session_ops.bs 在本目录)
 - **场景**：加密通信、安全连接
 - **注意**：连接需正确构造 sockaddr_in；证书验证需额外配置
 

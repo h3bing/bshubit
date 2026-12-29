@@ -43,10 +43,10 @@ REPO = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 LAYERS = (('L1-base', 1), ('L2-structure', 2), ('L3-interaction', 3))
 
-# 已知的闲置模块（实测于 2026-10-14，**17 个 / 2,805 行 / 32%**）。
-#   `hub_value` **不在其中**：它被 `L2-structure/hub_array.bs` import，而 `hub_array`
-#   从 L4 可达 —— 第一版台账漏了这一跳（只跟「L1-L3 文件自身」没跟「同层模块的
-#   文件」），得出 18 个 / 3,025 行 / 34% 这个**看起来合理但错误**的数字。
+# 已知的闲置模块（2026-12-29 复核：`hub_array`/`hub_value` 补登）。
+#   `hub_value` 曾被 `L2-structure/hub_array.bs` import，而 `hub_array` 从 L4 可达；
+#   2026-12-29 归档 `L4-domain/database/hub_result_set.bs`（hub_array 唯一生产 importer）
+#   后，`hub_array` 与 `hub_value` 都转闲置，按 infra 容器登记为「保留预览」。
 # **每一个都有独立测试**（tests/L1/test_handle.bs 之类），所以「上层没人用」
 # **不等于**「可以删」——按 1.2/1.4 的三分类逐个给结论，不要批量处理。
 # 新增闲置时它**必须出现在这个列表里**才能让门禁转绿，这就是本工具的全部作用。
@@ -71,6 +71,8 @@ KNOWN_IDLE_KIND = {
     'hub_stack':        ('infra',       '2026-10-14', '保留：栈，等需求'),
     'hub_tree':         ('infra',       '2026-10-14', '保留：树，等需求'),
     'hub_handle':       ('infra',       '2026-10-14', '保留：句柄表，等需求'),
+    'hub_array':        ('infra',       '2026-12-29', '保留：通用数组；原唯一生产 importer hub_result_set 已归档，转预览'),
+    'hub_value':        ('infra',       '2026-12-29', '保留：通用值容器；随 hub_array 一起转预览（hub_array import 它）'),
     'hub_meta':         ('infra',       '2026-10-14', '保留：元信息，等需求'),
     # 更正归类（2026-11-13）：hub_config 是 KV 容器不是协议件。此前按名字归 integration 是错的；
     # bs_agent.bs:ag_load_config 直接用 json.bs 解析到局部变量，不需要通用 KV 容器 —— 无消费者的
@@ -82,7 +84,6 @@ KNOWN_IDLE_KIND = {
     'hub_rpc':          ('integration', '2026-11-13', '接 acp.bs：ACP 有 REQUEST/RESPONSE/CANCEL 三态却无待决调用表（acp.bs:168 只设 correlation_id，无人配对）；hub_jsonrpc 是 HTTP 帧编解码，不是重复实现'),
     'hub_command':      ('integration', '2026-11-13', '保留且不并入 agent_tool：AgentTool 带 risk/approval/input_schema 属模型工具目录，hub_command 是纯名分发；接入目标上层待定'),
     'hub_pipeline':     ('integration', '2026-11-13', '建议删除或并入 hub_command：职能与 hub_command_pipe（hub_command.bs:166）自带的中间件链重叠，本件仅 84 行'),
-    'hub_protocol':     ('integration', '2026-11-13', '建议删除：97 行、0 个测试文件、上层无等价需求 —— 是这批里唯一连独立测试都没有的一件'),
 }
 KNOWN_IDLE = set(KNOWN_IDLE_KIND)
 

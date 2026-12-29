@@ -194,7 +194,7 @@ L3 把结构层数据组织为可通信、可调度的交互语义单元。
 | HubPipeline | `hub_pipeline.bs` | 处理管道 |
 | HubScheduler | `hub_scheduler.bs` | 调度器 |
 | HubStateMachine | `hub_statemachine.bs` | 状态机 |
-| HubProtocol | `hub_protocol.bs` | 协议帧语义的抽象接口（供 L5 协议适配实现） |
+| HubProtocol（已归档） | `attic/L3-interaction/hub_protocol.bs` | 2026-12-29 归档；协议帧语义的抽象接口（供 L5 协议适配实现） |
 
 **类型段位**：50 ～ 61（61 = `HUB_TIMER`，`core.bs:69`，实现并在册于 `L3-interaction/hub_scheduler.bs`）。
 

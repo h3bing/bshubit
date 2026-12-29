@@ -23,10 +23,9 @@ L3 是 ByteStream 项目的交互层，提供模块间通信和系统交互的�
 | HubConfig | `hub_config.bs` | 14 | 130 | 配置：键值存取/遍历/批量操作/热更新/校验 |
 | HubScheduler | `hub_scheduler.bs` | 9 | 170 | 调度器：定时任务/周期任务/任务取消 + 定时器（原 L4 system 的 HubTimer 并入）：启动/到期检测/重置/剩余时间 |
 | HubStateMachine | `hub_statemachine.bs` | 6 | 98 | 状态机：状态转移/守卫条件/动作回调/历史状态 |
-| HubProtocol | `hub_protocol.bs` | 5 | 97 | 协议适配：协议注册/协商/编解码 |
 | HubPipeline | `hub_pipeline.bs` | 4 | 84 | 中间件管道：链式处理/短路终止/动态组装 |
 
-**总计：11 个模块，130 个函数，1972 行代码**
+**总计：10 个模块，125 个函数，1876 行代码**
 
 ## 依赖关系
 
@@ -58,9 +57,7 @@ L1-base (hub_header.bs, hub_ptr.bs, hub_meta.bs, hub_ref.bs)
   │                                                          │
   ├── hub_statemachine.bs (状态机：仅依赖 L1)                │
   │                                                          │
-  ├── hub_pipeline.bs (管道：仅依赖 L1)                      │
-  │                                                          │
-  └── hub_protocol.bs (协议：仅依赖 L1)                   │
+  └── hub_pipeline.bs (管道：仅依赖 L1)                      │
 ```
 
 ## 各模块说明
@@ -224,15 +221,9 @@ count:  U32 @ 40          # 配置项数量
 - 事件驱动：`hub_sm_fire`
 - 状态查询：`hub_sm_current` / `hub_sm_previous`
 
-### 10. HubProtocol — 协议适配
+### 10. HubProtocol — 协议适配（已归档）
 
-协议适配层，支持协议注册、版本协商和编解码。
-
-**主要 API**：
-- 生命周期：`hub_protocol_create`
-- 注册：`hub_protocol_register`
-- 协商：`hub_protocol_negotiate`
-- 编解码：`hub_protocol_encode` / `hub_protocol_decode`
+2026-12-29 归档到 `attic/L3-interaction/hub_protocol.bs`（0 测试 / 0 生产）。
 
 ### 11. HubPipeline — 中间件管道
 
