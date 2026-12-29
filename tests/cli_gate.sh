@@ -288,6 +288,10 @@ EOF
     A5=$($AP --approve runner 2>/dev/null)
     printf '%s' "$A5" | grep -q 'decision=deny' \
       && say "PASS: --approve runner 不误命中 run" || { say "FAIL: runner 误命中 run (got=$A5)"; fail=1; }
+    # --approve 是 CLI 本地策略，不能进 bsagent argv（agent 不认识这个 flag）
+    "$BS" ask hi --model m --host h --approve all --print-agent-args 2>/dev/null | grep -qx -- '--approve' \
+      && { say "FAIL: --approve 被下发了 bsagent"; fail=1; } \
+      || say "PASS: --approve 不下发 bsagent"
     ;;
 esac
 
