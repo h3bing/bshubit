@@ -45,7 +45,7 @@
 #   bsclient_src_gate.sh  统一客户端热加载（2026-12-26 加）：bsclient --src/--follow 单次/跟随/对照/无源 〔上限 120 秒〕
 #   ws_control_gate.sh     WS 控制面（2026-12-26 加）：--listen + 真流式端点，prompt 跑起来后 0.5 秒发 session/cancel，必须在 3 秒内看到取消（-76 或 cancelled:true） 〔上限 180 秒〕
 #   stream_incremental_gate.sh  真增量流式（2026-12-26 加）：mock 每 250ms 一帧，首片必须早于收满（判据 first_ms < total_ms - 250 且 < 900） 〔上限 120 秒〕
-#   cli_gate.sh            bs CLI 门面（2026-12-26 加）：project init / config set-get、mock 端点 ask、sessions/show、流式、错误帧 rc=3、四类退出码 〔上限 180 秒〕
+#   cli_gate.sh            bs CLI 门面（2026-12-26 加）：project init / config set-get、mock 端点 ask、sessions/show、流式、错误帧 rc=3、四类退出码、bs rpc 直调 agent 方法、`--` 原样转交 agent 参数 〔上限 180 秒〕
 #   acp_gate.sh            ACP 总线与线格式（2026-12-26 加）：进程内 acp_bus（注册两个 agent → ACK 发现 → REQUEST→RESPONSE → EVENT 分发 render）+ 跨进程 acp_peer（CONNECT→ACK、REQUEST→EVENT+RESPONSE、坏行不崩） 〔上限 180 秒〕
 #   bench_live_owed.sh     live 档读数门禁（2026-12-25 由红转绿后进门禁集）：判 last_live.txt 在不在、三档是否多数收敛 〔上限 60 秒〕
 #   no_line_continuation.sh 全树跨行续行（2026-11-03 加，bug.md §291）：它此前**一直红着**——红的却是自己的夹具目录，修完才第一次能绿 〔上限 60 秒〕
