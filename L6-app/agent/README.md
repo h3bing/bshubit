@@ -504,7 +504,7 @@ view HostPerm:                                    # HUB_HOST_PERM = 1235，SIZE 
 
 ## 四、注册表契约（每个注册表只有一个查找点）
 
-本目录共 2 个注册表：**工具**、**transport**。二者同形：
+本目录的**链表式**注册表有 2 个：**工具**、**transport**。二者同形：
 
 ```
 G_<族>_HEAD: Ptr                    # 单例链头，仅 __register/__unregister 可改
@@ -516,6 +516,22 @@ G_<族>_HEAD: Ptr                    # 单例链头，仅 __register/__unregiste
 不可编译），禁止在多处复制同一条 `when` 字符串级联。
 新增工具 = 表加一行；未命中回专属负码（`TOOL_ERR_NOTFOUND` / `LLM_ERR_TRANSPORT`），
 **不落兜底实现**。
+
+**其余登记/查找型表（2026-12-29 现算；形状不同，但同样只有一个查找点）**：
+
+| 表 | 文件 | 唯一查找点 | 挂载语义 |
+|---|---|---|---|
+| UI 模板 | `ui_template.bs` | `ui_tpl_find` | 模板 → `build_fn` |
+| 技能 | `skill.bs` | `skill_find` | `.agent/skills/*.md` + 内置 |
+| 工具包（**只登记**） | `tool_package_registry.bs` | `tpr_find` | 只写 manifest，**不加载/不编译** |
+| 插件（**只登记**） | `hub_plugin_registry.bs` | `hpr_find` / `hpr_find_cap` | 只写 manifest，**不执行** |
+| MCP 服务器 | `mcp/broker.bs` | `broker_find` | per-host 链；工具动态写进工具表 |
+| Agent（ACP） | `hub_agent.bs` | `agent_find` | 进程内 Agent 注册表 |
+| ACP 行为层（**设计存档**） | `acp.bs` | `acp_register_renderer` | 常量/类型被产线用；行为函数仅 `acp_bus` 测试调用 |
+
+**扩展登记 ≠ 挂载**：`tool_package_registry` / `hub_plugin_registry` 目前是**台账**，登记后不会自动变成可调用的工具/插件；要真正挂载仍需各自接线（见 §十四）。不要把「已登记」读成「已挂载」。
+
+**闭集不是注册表**：子代理 profile（`subagent_profile_by_name` 的 7 条 `when/else`）与任务分类（`router_classify` 的关键词级联）是**闭集**，新增 = 改函数 + 改 schema enum，不走注册表。这是有意的（闭集少一层间接），但新增 profile 时不要以为「表加一行」。
 
 注册表行必须**全字段 brace-init**（缺字段即 E1008），运行期注册用 `hub_heap_alloc` 堆表
 （**不是 `ptr_calloc`** —— 注册表跨轮存活，arena 每轮复位即失效）；
@@ -530,11 +546,14 @@ G_<族>_HEAD: Ptr                    # 单例链头，仅 __register/__unregiste
 注册上限 `AGENT_TOOL_MAX = 64`，超限回 `TOOL_ERR_FULL`；重名回 `TOOL_ERR_DUP`
 （`tools/registry.bs` 把 DUP 当幂等成功，使 `tool_registry_init` 可重入）。
 
-**当前注册者**：`tools/registry.bs` → `tool_registry_init()` 一次挂载 read / write /
-edit / bash / compile / api_lookup / api_detail / plan / mail_send / mail_read /
-notify / remember / doc **十三行**（含 JSON schema 文本、`risk`、`approval`）。
-它是**挂载点**，
-不再有第二份注册表。目录自描述经 `tool_registry_catalog(out_cap)` 输出。
+**当前注册者（两条写入路径，同一张表）**：
+1. **静态**：`tools/registry.bs` → `tool_registry_init()` 一次挂载 **19 行** —— read / write /
+   edit / bash / compile / run / api_lookup / api_detail / plan / mail_send / mail_read /
+   notify / doc / anim / image / task / mcp / context / remember（含 JSON schema 文本、`risk`、`approval`）。
+2. **动态**：`mcp/broker.bs:broker_register_tools` 把 MCP 服务器暴露的工具经 `agent_tool_register_ex`
+   追加进**同一张表**（`mcp.<server>.<tool>`）。
+
+不是「第二份注册表」，是同一张表的第二个写入者。目录自描述经 `tool_registry_catalog(out_cap)` 输出。
 
 ---
 
@@ -1072,7 +1091,7 @@ L6-app/agent/
   tools/{tool_read,tool_write,tool_edit,tool_bash}.bs
   tools/tool_compile.bs  # 子进程编译裁判：check / emit-c，content 走一次性副本（CMP_ERR_* -61..-65）
   tools/tool_run.bs      # 执行模型写的代码（D-30）：exit 码 + stdout/stderr；2026-12-25 从 tool_compile 拆出
-  tools/registry.bs      # 挂载点：十八件（read/write/edit/bash/compile/run/api_lookup/api_detail/plan/context/mcp/task/anim/mail_send/mail_read/notify/remember/doc）
+  tools/registry.bs      # 挂载点：十九件（read/write/edit/bash/compile/run/api_lookup/api_detail/plan/context/mcp/task/anim/image/mail_send/mail_read/notify/remember/doc）；MCP 工具由 mcp/broker.bs 动态追加进同一张表
   llm/llm_transport.bs   # 传输注册表 + LlmEndpoint（auth 永不入消息）
   llm/transport_http.bs  # http 行：自写读环（hub_http_send 的 8192 缓冲会截半条 JSON）
   llm/llm_wire.bs        # 报文层唯一一份：拼请求 / 定边界 / 三型收满判定（CL·chunked·EOF）/ 结算与诊断回灌
@@ -1625,6 +1644,14 @@ G2～G5 已全部落地。**G6 分两半**：`agent_ui_page_roundtrip`（服务�
 Orchestrator 管“调度”。**
 
 ### 14.2 现状缺口（按严重度）
+
+> **2026-12-29 复核（本节写于 2026-12-24，部分条目已过期）**：
+> - **第 3 条已解决**：`orchestrator.bs` 的 8 个函数现在都走 `agent_tool_find_ops` + `agent_tool_row_*` 元数据（`progress/effects/evidence/parallel`），不再按名字写表；唯一残留的名字耦合是 `orch_plan_dispatch` 里内部委派 `"task"`（第 1645 行），不是逐工具表。
+> - **第 4 条已解决**：`mcp/broker.bs:broker_register_tools` 现在把每个 MCP 工具经 `agent_tool_register_ex(full, desc, schema, RISK_EXEC, APPROVE_ALWAYS, ...)` 注册成独立行，有自己的 schema/risk/approval。
+> - **第 5 条已解决**（DEBT D-38/D-39/D-40/D-41，2026-12-25）：`host_build_subcfg` 现在传 MCP / CKB / 审批通道，子代理有 `--mcp`/`--ckb-index`/`--allow-tool`，异步 task 按 session 隔离。
+> - **第 6 条已解决**（DEBT D-42/D-51/D-60，2026-12-26）：WS 控制面 + 增量 SSE 读环，取消/审批在 `agent_control_plane` / `ws_control_gate` 有门禁。
+> - **第 1 条部分解决**：`tool_task.bs:task_result_json` 已回传 `"text": subagent_result_text(...)`（子代理最终回答），`artifacts` 也已回填（D-39）；但 `session/prompt` 的 result 是否还需要单独暴露子代理回答，未在本轮逐条验证。
+> - **第 2 条仍需逐项复核**：D-30 已把 GOAL_GENERATE 升级为「至少一个工件过 `verifier_run_auto` 魔数验收」，但计划 verify 节点仍要求 `--check`；收尾门对非 write/edit 产物的接受面未在本轮全量验证。
 
 1. **`task` 拿不回子代理的答案。** `subagent.bs` 的 `subagent_prompt` 返回整条 ACP 响应行；
    `tool_task.bs` 直接把它当文本回给父模型；`agent_host.bs` 的 `session/prompt` result

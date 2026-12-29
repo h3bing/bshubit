@@ -30,12 +30,16 @@
 #   l46_consumers.sh        L4-L6 零引用台账（2026-12-28 接进 GATES，D-64）：基线之外新增的零引用函数判红；22 条 Windows 适配新增读口已补登 〔上限 60 秒〕
 #   runtime_sync.sh         运行时声明同步：runtime.bs 的每个 extern fn 都要有 C 定义 〔上限 60 秒〕
 #   runtime_unused_gate.sh  运行时反向门禁：未登记的新增 unused extern 判红、基线漂移判红 〔上限 60 秒〕
+#   runtime_deps.sh         运行时依赖台账（2026-12-29 接线）：新增 extern 判红（要求先回答「为什么 BS 做不到」），此前只在 ci.sh 里 〔上限 60 秒〕
 #   trust_boundaries.sh     信任边界表读数同步（2026-12-21 加，VER-04）：docs/trust_boundaries.md 的 extern 清点必须与 runtime.bs 现算值一致，否则文档在「看起来仍然是对的」状态下腐烂 〔上限 60 秒〕
 #   inject_base_sync.sh     注入基线同步：tests/data/*_inject_base.bs ≡ 被验对象 〔上限 60 秒〕
 #   utf8_out.sh             金标输出编码：每份 tests/expected/*.out 必须能按 UTF-8 解码 〔上限 60 秒〕
 #   compression_gates.sh    压缩族金标五道（deflate/gzip/zip/lz4+bzip2/bzip2 闭环，约 2 分） 〔上限 390 秒〕
 #   name_uniq.sh            顶层函数重名（2026-10-31 加，bug.md §282）：同闭包内两个同名声明，遮蔽的那一对 〔上限 60 秒〕
 #   bscc_ident.sh           引导器标识符上限（2026-11-02 加，bug.md §286）：>127 字节必须报错，不许静默截断成同一个符号 〔上限 60 秒〕
+#   syntax_surface.sh       语法面基线（2026-12-29 加）：关键字表三方对表（C compiler.c / BS lexcore.bs / tests/data/syntax_keywords.txt），并钉住规范「关键字（N 个）」与上下文关键字 union 不占保留字名额 〔上限 60 秒〕
+#   skill_docs_gate.sh      技能文档基线（2026-12-29 加）：`.agent/skills/*.md` 与基线/索引/注册表工具名对表；首行 allowed_tools 合法、正文非空、无孤儿 〔上限 60 秒〕
+#   module_score_gate.sh    模块评分门禁（2026-12-29 加）：@score 四维格式/范围/证据一致性 + 试点覆盖；rubric 见 docs/module_score.md 〔上限 60 秒〕
 #   agent_llm_wired_stdio.sh 已接端点的 prompt 腿（2026-11-03 加，bug.md §289）：本地 mock 记请求体里的 model，钉住 argv 接线在 arena 复位后不发歪、不段错误 〔上限 330 秒〕
 #   agent_control_plane.sh 控制面端到端（2026-12-25 加）：真 bin/bsagent + 本地 mock LLM；prompt 跑 bash sleep 时发 session/cancel 必须回 -76；mcp 审批发 session/request_permission，客户端 allow 后工具执行、status=0 〔上限 120 秒〕
 #   mcp_config.sh          MCP 多服务器配置（2026-12-25 加）：bsagent.json 的 mcpServers 起两个 mock 服务器，stderr 必须出现两个名字与“2 个服务器” 〔上限 120 秒〕
@@ -68,6 +72,7 @@
 #   agent_pure_text.sh      纯文本交付收口（账本 T-TOOL-AGENT-GOAL）：默认 goal 下零工具调用 + finish=stop 按 read 口径收口，同题两种 goal 轮末读数一致；调过工具零写文件不豁免 〔上限 240 秒〕
 #   subtitle_aref_gate.sh    字幕外部裁判（账本 T-SUB-JUDGE）：pysrt + webvtt-py 复验正档口径，15 夹具读数与金标逐行一致；裁判 python 不在场红并明说（SKIP 档不存在，装回即复绿） 〔上限 60 秒〕
 #   errors.sh                诊断族负例：tests/errors/*.bs 的预期错误码逐案核对；此前**只在 spec.sh 里被提到过**，从未接进门禁网（2026-11-22 接线） 〔上限 60 秒〕
+#   spec.sh                  规范一致性（2026-12-29 接线）：21 案，两侧实现**各自**对上 lang_spec.md 明文 —— 这是唯一能抓「两侧一起错」的套件（差分门对它永远绿，ARCH_REVIEW §3.1/§5.2）；此前只能手跑 〔上限 300 秒〕
 #   parser_diag_gate.sh      语法/语义诊断差分 26 案（2026-11-22 接线：脚本早已在册却不在 GATES，release_readiness 误称"第十四道"） 〔上限 60 秒〕
 #   view_layout_gate.sh      视图布局/尺寸对表（2026-11-22 接线：同上，"第十五道"实际缺席） 〔上限 60 秒〕
 #   heapguard_gate.sh        HEAPGUARD 探针灵敏度与读数（2026-11-23 加，bug.md §404 / DEBT D-11 ②）：确定性越界写必须命中且程序跑完（钉住「不再故意 AV」），干净档必须 hits=0，另抽 hub_path/vtt 两案读当前命中数。★抽检档**布局敏感**，0 不等于「无越界写」（③未完成）〔上限 240 秒〕
@@ -300,12 +305,16 @@ GATES=(
   "l46_consumers.sh:L4-L6 零引用台账:60"
   "runtime_sync.sh:运行时声明同步:60"
   "runtime_unused_gate.sh:运行时反向门禁:60"
+  "runtime_deps.sh:运行时依赖台账:60"
   "trust_boundaries.sh:信任边界表同步:60"
   "inject_base_sync.sh:注入基线同步:60"
   "utf8_out.sh:金标输出编码:60"
   "compression_gates.sh:压缩族门禁:390"
   "name_uniq.sh:顶层函数重名:60"
   "bscc_ident.sh:引导器标识符上限:60"
+  "syntax_surface.sh:语法面基线:60"
+  "skill_docs_gate.sh:技能文档基线:60"
+  "module_score_gate.sh:模块评分门禁:60"
   "agent_llm_wired_stdio.sh:已接端点的 prompt 腿:330"
   "agent_control_plane.sh:控制面取消与审批:120"
   "mcp_config.sh:MCP 多服务器配置:120"
@@ -333,6 +342,7 @@ GATES=(
   "agent_pure_text.sh:纯文本交付收口:240"
   "subtitle_aref_gate.sh:字幕外部裁判对表:60"
   "errors.sh:诊断族负例:60"
+  "spec.sh:规范一致性:300"
   "parser_diag_gate.sh:语法语义诊断差分:60"
   "view_layout_gate.sh:视图布局对表:60"
   "heapguard_gate.sh:HEAPGUARD 探针灵敏度与读数:240"

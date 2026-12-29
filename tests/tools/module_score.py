@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+# ================================================================
+# @title: module_score — 模块四维评分（@score）扫描/复算/校验
+# @layer: tests
+# @category: test
+# @description:
+#   扫描 .bs 模块头部的 `# @score: doc=.. fn=.. perf=.. test=.. avg=.. grade=.. trust=..`，
+#   复算四维的证据（doc=头注字段数；test=tests/cases + tests/*.sh 引用；perf=基准脚本引用；
+#   fn=TODO/未实现/stub 反向校验），并做格式/范围/一致性校验。
+#   用法：
+#     python3 tests/tools/module_score.py --report
+#     python3 tests/tools/module_score.py --module L1-base/hub_text.bs
+#     python3 tests/tools/module_score.py --check
+# @related: docs/module_score.md, tests/module_score_gate.sh
+# @ai_keywords: module, score, quality, audit, 评分
+# @usage: python3 tests/tools/module_score.py --report
+# @complexity: medium
+# ================================================================
+import glob
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+SCAN_DIRS = ("core.bs", "L1-base", "L2-structure", "L3-interaction", "L4-domain", "L5-pipe", "L6-app")
+HEADER_FIELDS = ("title", "layer", "category", "description", "related", "ai_keywords", "usage", "complexity")
+GRADES = ("S", "A", "B", "C", "D")
+TRUST = ("yes", "touch", "fix", "experimental")
+TODO_RE = re.compile(r"\bTODO\b|未实现|待实现|\bstub\b|not implemented", re.IGNORECASE)
+SCORE_RE = re.compile(r"^\s*#\s*@score:\s*(.+)$")
+KV_RE = re.compile(r"(\w+)=([0-9.]+|[A-Za-z]+)")
+
+
+def sh(cmd):
+    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True).stdout
+
+
+def modules():
+    out = sh(["git", "ls-files", "*.bs"]).split()
+    keep = []
+    for p in out:
+        if p.startswith(("tests/", "attic/", "bootcompiler/", "plans/", "tmp/", ".temp/")):
+            continue
+        if p == "core.bs" or p.startswith(SCAN_DIRS):
+            keep.append(p)
+    return sorted(keep)
+
+
+def read(p):
+    with open(os.path.join(ROOT, p), encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def header_fields(text):
+    fields = {}
+    for line in text.splitlines()[:40]:
+        m = re.match(r"^\s*#\s*@([a-z_]+):\s*(.*)$", line)
+        if m:
+            fields[m.group(1)] = m.group(2).strip()
+    return fields
+
+
+def parse_score(text):
+    for line in text.splitlines()[:40]:
+        m = SCORE_RE.match(line)
+        if not m:
+            continue
+        kv = dict(KV_RE.findall(m.group(1)))
+        return kv
+    return None
+
+
+def refs(path):
+    """tests/cases/*.bs 与 tests/*.sh 里引用该模块的文件（相对路径）。"""
+    hits = []
+    for pattern in ("tests/cases/*.bs", "tests/*.sh"):
+        for f in glob.glob(os.path.join(ROOT, pattern)):
+            try:
+                with open(f, encoding="utf-8", errors="replace") as fh:
+                    if path in fh.read():
+                        hits.append(os.path.relpath(f, ROOT))
+            except OSError:
+                pass
+    return sorted(set(hits))
+
+
+def neg_refs(files):
+    for f in files:
+        txt = read(f) if os.path.isfile(os.path.join(ROOT, f)) else ""
+        if re.search(r"neg|reject|inject|mutate", txt, re.IGNORECASE):
+            return True
+    return False
+
+
+def bench_refs(path):
+    hit = []
+    for f in glob.glob(os.path.join(ROOT, "tests/*.sh")):
+        base = os.path.basename(f)
+        if "bench" not in base and base not in ("sdf_bench.sh", "ml_serve_live.sh"):
+            continue
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                if path in fh.read():
+                    hit.append(os.path.relpath(f, ROOT))
+        except OSError:
+            pass
+    return sorted(hit)
+
+
+def compute(path, text):
+    fields = header_fields(text)
+    doc = 0
+    if len(fields) >= 4:
+        doc = 4 if len(fields) >= 8 else (3 if len(fields) >= 7 else (2 if len(fields) >= 6 else 1))
+    # test：专属案 > 间接引用 > 只有 scan
+    r = refs(path)
+    base = os.path.basename(path)[:-3] if path.endswith(".bs") else os.path.basename(path)
+    dedicated = [f for f in r if os.path.basename(f) == base + ".bs" or base in os.path.basename(f)]
+    test = 0
+    if dedicated:
+        test = 4 if neg_refs(dedicated) else 3
+    elif r:
+        test = 2
+    elif any(path in read(f) for f in ("tests/scan.sh", "tests/name_uniq.sh")):
+        test = 1
+    # perf
+    b = bench_refs(path)
+    if b:
+        perf = 3
+    elif "complexity" in fields:
+        perf = 2
+    else:
+        perf = 1
+    # fn (hint; self-declared in @score)
+    if TODO_RE.search(text):
+        fn = 2
+    elif r:
+        fn = 4
+    else:
+        fn = 3
+    avg = round((doc + fn + perf + test) / 4.0, 2)
+    if avg >= 3.75:
+        grade = "S"
+    elif avg >= 3.0:
+        grade = "A"
+    elif avg >= 2.0:
+        grade = "B"
+    elif avg >= 1.0:
+        grade = "C"
+    else:
+        grade = "D"
+    trust = {"S": "yes", "A": "yes", "B": "touch", "C": "fix", "D": "experimental"}[grade]
+    return {
+        "doc": doc, "fn": fn, "perf": perf, "test": test,
+        "avg": avg, "grade": grade, "trust": trust,
+        "refs": r, "bench": b, "fields": len(fields),
+    }
+
+
+def fmt_declared(kv):
+    if not kv:
+        return "-"
+    return f"D{kv.get('doc','?')} F{kv.get('fn','?')} P{kv.get('perf','?')} T{kv.get('test','?')} {kv.get('avg','?')} {kv.get('grade','?')}"
+
+
+def cmd_report():
+    mods = modules()
+    declared_n = 0
+    rows = []
+    for p in mods:
+        text = read(p)
+        kv = parse_score(text)
+        c = compute(p, text)
+        if kv:
+            declared_n += 1
+            rows.append((p, fmt_declared(kv), c, "ok"))
+        else:
+            rows.append((p, "-", c, "unscored"))
+    print(f"模块总数：{len(mods)}；已评分：{declared_n}；未评分：{len(mods) - declared_n}")
+    print(f"{'module':48} {'declared':30} {'computed(D F P T avg grade)':30} refs")
+    for p, d, c, st in rows:
+        comp = f"{c['doc']} {c['fn']} {c['perf']} {c['test']} {c['avg']:.2f} {c['grade']}"
+        print(f"{p:48} {d:30} {comp:30} {len(c['refs'])}")
+    print("\n未评分（按 C 处理，待办队列）：")
+    for p, d, c, st in rows:
+        if st == "unscored":
+            print("  " + p)
+
+
+def cmd_module(path):
+    if not os.path.isfile(os.path.join(ROOT, path)):
+        print(f"!! 没有 {path}")
+        return 2
+    text = read(path)
+    kv = parse_score(text)
+    c = compute(path, text)
+    print(f"{path}")
+    print(f"  声明：{fmt_declared(kv)}")
+    print(f"  复算：doc={c['doc']} fn={c['fn']} perf={c['perf']} test={c['test']} avg={c['avg']:.2f} grade={c['grade']} trust={c['trust']}")
+    print(f"  头注字段：{c['fields']}/8；test 引用：{len(c['refs'])} 份（{', '.join(c['refs'][:3])}{'…' if len(c['refs']) > 3 else ''}）；bench：{c['bench'] or '无'}")
+    return 0
+
+
+def cmd_check():
+    mods = modules()
+    errs = []
+    declared = 0
+    for p in mods:
+        text = read(p)
+        kv = parse_score(text)
+        if not kv:
+            continue
+        declared += 1
+        try:
+            doc = int(kv.get("doc", "-1"))
+            fn = int(kv.get("fn", "-1"))
+            perf = int(kv.get("perf", "-1"))
+            test = int(kv.get("test", "-1"))
+        except ValueError:
+            errs.append(f"{p}: @score 含非整数维度")
+            continue
+        for name, v in (("doc", doc), ("fn", fn), ("perf", perf), ("test", test)):
+            if not (0 <= v <= 4):
+                errs.append(f"{p}: {name}={v} 越界（0..4）")
+        avg = round((doc + fn + perf + test) / 4.0, 2)
+        grade = "S" if avg >= 3.75 else "A" if avg >= 3.0 else "B" if avg >= 2.0 else "C" if avg >= 1.0 else "D"
+        trust = {"S": "yes", "A": "yes", "B": "touch", "C": "fix", "D": "experimental"}[grade]
+        if kv.get("avg") and abs(float(kv["avg"]) - avg) > 0.011:
+            errs.append(f"{p}: avg 声明 {kv['avg']} != 复算 {avg:.2f}")
+        if kv.get("grade") not in GRADES or kv.get("grade") != grade:
+            errs.append(f"{p}: grade 声明 {kv.get('grade')} != 复算 {grade}")
+        if kv.get("trust") not in TRUST or kv.get("trust") != trust:
+            errs.append(f"{p}: trust 声明 {kv.get('trust')} != 复算 {trust}")
+        c = compute(p, text)
+        if doc >= 4 and c["fields"] < 8:
+            errs.append(f"{p}: doc={doc} 但头注只有 {c['fields']}/8 字段")
+        if test >= 3 and not c["refs"]:
+            errs.append(f"{p}: test={test} 但 tests/ 里没有专属引用")
+        if perf >= 3 and not c["bench"]:
+            errs.append(f"{p}: perf={perf} 但基准脚本里没有该模块")
+        if fn >= 3 and TODO_RE.search(text):
+            errs.append(f"{p}: fn={fn} 但文件里有 TODO/未实现/stub")
+    print(f"已评分模块：{declared}")
+    if errs:
+        print("!! 评分校验失败：")
+        for e in errs:
+            print("   " + e)
+        return 1
+    print("评分格式/范围/证据一致性：OK")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    if args[0] == "--report":
+        cmd_report()
+        return 0
+    if args[0] == "--module" and len(args) >= 2:
+        return cmd_module(args[1])
+    if args[0] == "--check":
+        return cmd_check()
+    print(f"未知参数: {args[0]}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

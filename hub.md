@@ -98,7 +98,7 @@ Hub 库文件位于项目根目录，按层组织：
 每一层目录都有一份 `README.md`（层索引），L6 另有两份**形状权威**：
 `L6-app/agent/README.md` 与 `L6-app/gui/README.md`。
 
-每个 `.bs` 文件必须带 AI 友好注释头（`@title` / `@layer` / `@category` / `@description`），说明本文件的层级、职责与依赖关系。
+每个 `.bs` 文件必须带 AI 友好注释头（`@title` / `@layer` / `@category` / `@description` / `@related` / `@ai_keywords` / `@usage` / `@complexity` / `@score`），说明本文件的层级、职责、依赖关系与质量评分。`@score` 的四维 rubric 与信任档见 [`docs/module_score.md`](docs/module_score.md)；未评分的模块按 C 处理。
 
 ### 2.4 视图读写与裸对象（Ptr-only）约定
 
@@ -247,6 +247,10 @@ L4 按领域组织专用的 Hub 类型与操作。每个领域子目录内含该
 - `data/`：**16 支 `.bs` 文件**（2026-12-14 实测；2026-11-02 为 10 支），含 bson / cbor / msgpack / protobuf / proto_schema / avro / parquet / arrow_stream / arrow_encode / arrow_encode2 / gltf / hub_feather2 / hub_orc / mesh_formats / base64 / table_csv；其中原列的八支（bson / cbor / msgpack / protobuf / proto_schema / avro / parquet / arrow_stream）全部 **IR 原生**——decode 统一返回 HubIrModel 信封（根 = MAP；二进制载荷 = RAW），encode 自校验信封，与 `document/` 同一契约（门禁 `tests/cases/data_ir_roundtrip.bs`）。**裁决豁免**：base64 是字节转换工具（transport transform，ssh/ws/smtp 直调，不是格式↔Hub 编解码器）；png 是图像域编解码（像素不进树，载荷不是树的载体）——两支均不落信封契约，理由记于此。
 - `image/`、`audio/`：媒体载荷编解码（同上豁免理据：媒体像素/采样不进树）。
 - `codec_registry.bs`：发现层（`Codec` 视图 + `codec_create()`/`codec_find()`）；各 codec 的 `<fmt>_codec()` 经 `codec_create()` 登记，文档管线的运行时分派只走 `DocFormatOps`，不经此注册表。
+- **新增格式挂哪张表（唯一判定，2026-12-29）**：
+  - 文档/数据格式要能被 `doc_pipe` 读写 ⇒ 挂 **L5 `DocFormatOps`**（`decode/encode/free_model/model_type` 四槽）。**只登记 `codec_registry` 而不挂 `DocFormatOps`，`doc_pipe` 看不到它。**
+  - `codec_registry` 只服务 `codec_find()` 发现与 `table_csv`/`base64` 这类**非 IR 信封**的直转；它不是文档管线的分派点。
+  - 命名：`<fmt>.bs` + `<fmt>_codec()` 为统一形态；`arrow_encode2` 的 `2` 是「多列通用二期」、`hub_feather2` 的 `V2` 是 Feather 格式版本，**都不是「被淘汰的第一版」**（文件头 `@related` 已写明）；新代码不要用 `2` 后缀表达「新版」。
 
 Codec 只管载荷，不管帧（帧由协议/管道层负责），二者正交。
 
@@ -277,8 +281,7 @@ L6 是整个 Hub 体系的**最上层**，面向应用与扩展生态。凡是�
 **目录**：`L6-app/agent/`
 
 - `agent_tool.bs`：AgentTool，工具的 Hub 化封装（类型段位 1200 ～ 1220：HUB_AGENT / HUB_TOOL / HUB_ACP）；`call_fn` 同为类型化 fn 字段。
-- `hub_agent.bs` + `acp.bs`：**ACP（Agent 通信协议）的两半**（2026-12-25 接线并修好编译）。`hub_agent.bs` 是 Agent 注册表与生命周期（`on_start`/`on_message`/`on_stop` 为类型化 `fn` 字段）；`acp.bs` 是**进程内**的 7 型消息分派（CONNECT/ACK/REQUEST/RESPONSE/EVENT/CANCEL/DISCONNECT）与 GUI 渲染回调挂载点。门禁 `acp_bus`（注册两个 agent → ACK 发现 → REQUEST 回 RESPONSE → EVENT 分发 render）。
-- `acp_wire.bs` + `acp_peer.bs`：ACP 的**线格式**（一行一帧 `{"t","c","a","b"}`）与跨进程对端（`subproc` + `hub_linebuf`）。于是 ACP 能过 stdio/pipe/TCP/WS。门禁 `acp_peer`（与 mock 对端跑完 CONNECT→ACK、REQUEST→EVENT+RESPONSE）。
+- `hub_agent.bs` + `acp_wire.bs` + `acp_peer.bs` + `acp_agent.bs`：**产线 ACP 的四层**（2026-12-25/26 接线）。`hub_agent.bs` 是 Agent 注册表与生命周期（`on_start`/`on_message`/`on_stop` 为类型化 `fn` 字段）；`acp_wire.bs` 是线格式（一行一帧 `{"t","c","a","b"}`）；`acp_peer.bs` 是跨进程对端（`subproc` + `hub_linebuf`，于是 ACP 能过 stdio/pipe/TCP/WS）；`acp_agent.bs` 是宿主适配器。门禁 `acp_peer`（与 mock 对端跑完 CONNECT→ACK、REQUEST→EVENT+RESPONSE）。`acp.bs` 只提供常量/类型（`ACP_*`、`HubACPData`），其行为层（`acp_connect`/`acp_request`/`acp_serve`）是**设计存档**，仅 `tests/cases/acp_bus.bs` 调用 —— 不要把 `acp.bs` 读成「产线 in-process 总线」。
 - `agent_verbs.bs` 已移入 `attic/agent/`（2026-12-25）：它的四个动词（read/edit/render/send）已被 doc_pipe / render_pipe / net_pipe 的工具形态取代；`agent_show` 并入 `ui_page.bs`。
 - `tool_ctx.bs` / `tool_path.bs` / `tool_guard.bs` / `tool_args.bs`：工具层的上下文与预算、工作区围栏、**唯一调用路径**（红线 / 审批 / 预算 / 截断都在这一条路上）、入参载体。
 - `tools/registry.bs` + `tools/tool_*.bs`：19 件内置工具的挂载点（read/write/edit/bash/compile/run/api_lookup/api_detail/plan/mail_send/mail_read/notify/doc/anim/image/task/mcp/context/remember）。`compile` 是内循环的裁判——子进程跑 `bin/bscc`，`--json-errors` 的诊断原文回灌给模型。
@@ -430,6 +433,10 @@ let len: I32 = lo + hi * 256
 
 ## 第九章 包管理规划
 
+> **状态：规划，未实现（2026-12-29 标注）。** 仓库当前**没有包管理器、没有独立发布物**；
+> `make dist` 只把 `bin/` + `tcc/libtcc.dll` 打成 zip，不产出下列任何 `bshub-*` 包。
+> 下表是**目标形态**，不是现状；读的时候不要把它当成「已经能 `import bshub-core`」。
+
 | 包 | 内容 |
 |----|------|
 | bshub-core | L1 + L2 |
@@ -477,4 +484,6 @@ let len: I32 = lo + hi * 256
 | HUB_BIN_EXPORT | 1405 | HubBinExport | `hub_binary.bs` 导出结构 |
 
 这些常量已在 `core.bs` 中注册，并同步更新 `hub_type_is_valid` 与 `hub_type_name` 的 1400 段区间。参见 `L4-domain/binary/hub_binary.bs` 中的 `view HubBinary` 定义与 `hub_header_create` 初始化流程。
+
+> **占位段位（常量已登记、承载者未落地，2026-12-29）**：`HUB_GUI_EVENTQ=1303`（事件队列未单独成模块，路由在 `gui_app_route`/`gui_interact`）、`HUB_SSH_CRYPTO=412`（`L4-domain/network/hub_ssh_crypto.bs` 有结构面，密码学面未搬；`L4-domain/README.md` 自认「常量真、模块假」）。这两行**不是可挂载点** —— 扩展时不要按「段位已登记 = 有模块」去 import；要么先补承载者，要么在段位表里继续标「未落地」。
 

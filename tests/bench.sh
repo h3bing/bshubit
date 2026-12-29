@@ -124,7 +124,7 @@ python3 "$SRV" "$PORT" > "$LOGF" 2>&1 &
 SRVPID=$!
 ready=0
 for _ in $(seq 1 50); do
-  if curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/v1/chat/completions" 2>/dev/null; then ready=1; break; fi
+  if python3 tests/tools/http_ready.py "http://127.0.0.1:$PORT/v1/chat/completions"; then ready=1; break; fi
   sleep 0.1
 done
 say "## socket 档（agent_bench_live.bs → 127.0.0.1:$PORT 剧本服务）"

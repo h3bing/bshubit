@@ -27,7 +27,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
-#include <zlib.h>
 #include <assert.h>
 #include <math.h>
 
@@ -1845,6 +1844,35 @@ static inline char *hub_win_resolve_exe(const char *exe) {
     }
     return NULL;
 }
+
+/* 命令行组装：hub_spawn_io_err 与 hub_spawn_wait_inherit 共用同一套
+ * 「exe 规范化 + Windows 引号转义」。Windows 的参数解析对反斜杠/引号极敏感，
+ * 两处各写一遍必然漂移，所以收成一处。返回 malloc 的 cmd；*exe_out 收
+ * malloc 的规范化 exe（调用方 free）；失败回 NULL（不分配）。 */
+static inline char *hub_win_build_cmdline(char *exe, char *const argv[], char **exe_out) {
+    *exe_out = NULL;
+    if (!exe || !argv || !argv[0]) return NULL;
+    /* 模块路径：正斜杠转反斜杠；**带目录分隔符**且无扩展名时补 .exe。
+     * 裸名（cmd.exe / gcc 等）走 PATH 解析，跳过 WindowsApps 0 字节 alias 桩。 */
+    size_t el = strlen(exe);
+    char *exe_w = (char *)malloc(el + 8);
+    if (!exe_w) return NULL;
+    { size_t i; int dot = 0, sep = 0; for (i = 0; i < el; i++) { char c = exe[i]; exe_w[i] = (c == '/') ? '\\' : c; }
+      for (i = el; i > 0; i--) { if (exe_w[i-1] == '\\' || exe_w[i-1] == ':') { sep = 1; break; } if (exe_w[i-1] == '.') { dot = 1; break; } }
+      if (sep && !dot) { exe_w[el++] = '.'; exe_w[el++] = 'e'; exe_w[el++] = 'x'; exe_w[el++] = 'e'; }
+      exe_w[el] = 0; }
+    { char *resolved = hub_win_resolve_exe(exe_w);
+      if (resolved) { free(exe_w); exe_w = resolved; } }
+    size_t total = strlen(exe_w) * 2 + 16;
+    { int i; for (i = 1; argv[i]; i++) total += strlen(argv[i]) * 2 + 8; }
+    char *cmd = (char *)malloc(total);
+    if (!cmd) { free(exe_w); return NULL; }
+    { char *p = hub_win_append_arg(cmd, exe_w);
+      int i; for (i = 1; argv[i]; i++) { *p++ = ' '; p = hub_win_append_arg(p, argv[i]); }
+      *p = 0; }
+    *exe_out = exe_w;
+    return cmd;
+}
 static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, char *err_path) {
     if (!exe || !argv || !fds_out || !argv[0]) return -1;
     HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
@@ -1864,24 +1892,11 @@ static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, c
                             &sa, 2u /*CREATE_ALWAYS*/, 0x80u /*FILE_ATTRIBUTE_NORMAL*/, NULL);
         if (err_h == INVALID_HANDLE_VALUE) err_h = NULL;
     }
-    /* 模块路径：正斜杠转反斜杠；**带目录分隔符**且无扩展名时补 .exe。
-     * 裸名（cmd.exe / gcc 等）走 PATH 解析，跳过 WindowsApps 0 字节 alias 桩。 */
-    size_t el = strlen(exe);
-    char *exe_w = (char *)malloc(el + 8);
-    if (!exe_w) { CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); if (err_h) CloseHandle(err_h); return -1; }
-    { size_t i; int dot = 0, sep = 0; for (i = 0; i < el; i++) { char c = exe[i]; exe_w[i] = (c == '/') ? '\\' : c; }
-      for (i = el; i > 0; i--) { if (exe_w[i-1] == '\\' || exe_w[i-1] == ':') { sep = 1; break; } if (exe_w[i-1] == '.') { dot = 1; break; } }
-      if (sep && !dot) { exe_w[el++] = '.'; exe_w[el++] = 'e'; exe_w[el++] = 'x'; exe_w[el++] = 'e'; }
-      exe_w[el] = 0; }
-    { char *resolved = hub_win_resolve_exe(exe_w);
-      if (resolved) { free(exe_w); exe_w = resolved; } }
-    size_t total = strlen(exe_w) * 2 + 16;
-    { int i; for (i = 1; argv[i]; i++) total += strlen(argv[i]) * 2 + 8; }
-    char *cmd = (char *)malloc(total);
-    if (!cmd) { free(exe_w); CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); if (err_h) CloseHandle(err_h); return -1; }
-    { char *p = hub_win_append_arg(cmd, exe_w);
-      int i; for (i = 1; argv[i]; i++) { *p++ = ' '; p = hub_win_append_arg(p, argv[i]); }
-      *p = 0; }
+    /* 命令行组装抽成 hub_win_build_cmdline：hub_spawn_io_err 与
+       hub_spawn_wait_inherit 共用同一套「exe 规范化 + 引号转义」，避免规则漂移。 */
+    char *exe_w = NULL;
+    char *cmd = hub_win_build_cmdline(exe, argv, &exe_w);
+    if (!cmd) { CloseHandle(in_r); CloseHandle(in_w); CloseHandle(out_r); CloseHandle(out_w); if (err_h) CloseHandle(err_h); return -1; }
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si));
@@ -1938,6 +1953,37 @@ static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, c
 static inline I32 hub_spawn_io(char *exe, char *const argv[], Ptr fds_out) {
     return hub_spawn_io_err(exe, argv, fds_out, NULL);
 }
+
+/* Windows 没有 exec：CreateProcess + 继承当前 std 句柄 + 等待，模拟 execvp 的
+ * 「跑完这个程序再返回」语义。返回子进程退出码；创建失败回 -1。
+ * 用途：`bs serve` 在 POSIX 上 exec 掉自己，Windows 上只能起子进程再等。
+ * 注意：不建管道、不代理 stdio —— 子进程直接继承父进程的 console/重定向句柄。 */
+static inline I32 hub_spawn_wait_inherit(char *exe, char *const argv[]) {
+    char *exe_w = NULL;
+    char *cmd = hub_win_build_cmdline(exe, argv, &exe_w);
+    if (!cmd) return -1;
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    si.dwFlags = 0x100 /*STARTF_USESTDHANDLES*/;
+    si.hStdInput = GetStdHandle((DWORD)-10 /*STD_INPUT_HANDLE*/);
+    si.hStdOutput = GetStdHandle((DWORD)-11 /*STD_OUTPUT_HANDLE*/);
+    si.hStdError = GetStdHandle((DWORD)-12 /*STD_ERROR_HANDLE*/);
+    int bare_name = (strchr(exe_w, '\\') == NULL && strchr(exe_w, '/') == NULL && strchr(exe_w, ':') == NULL);
+    BOOL ok = CreateProcessA(bare_name ? NULL : exe_w, cmd, NULL, NULL, TRUE,
+                             0x08000000u /*CREATE_NO_WINDOW*/, NULL, NULL, &si, &pi);
+    free(cmd);
+    free(exe_w);
+    if (!ok) return -1;
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 0;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    return (I32)code;
+}
 #else
 static inline I32 hub_spawn_io_err(char *exe, char *const argv[], Ptr fds_out, char *err_path) {
     (void)err_path;
@@ -1976,10 +2022,14 @@ static inline I32 hub_setsid(void) {
 #endif
 }
 
-/* execvp — 在 PATH 中搜索并执行 */
+/* execvp — 在 PATH 中搜索并执行。
+ * POSIX：替换当前进程（成功不返回）。
+ * Windows：没有 exec，用 CreateProcess + 继承 std 句柄 + 等待来模拟；
+ *          返回子进程退出码（0 表示成功），创建失败回 -1。
+ *          这样 `bs serve` 在两个平台上都是「把 agent 跑完再退出」。 */
 static inline I32 hub_execvp(char *file, char *const argv[]) {
 #ifdef _WIN32
-    (void)file; (void)argv; return -1;
+    return hub_spawn_wait_inherit(file, argv);
 #else
     return (I32)execvp(file, argv);
 #endif
@@ -2984,6 +3034,31 @@ static inline I32 hub_win_root_pem_write(char *path) {
 #else
 static inline I32 hub_win_root_pem_write(char *path) { (void)path; return -1; }
 #endif
+
+/* 统一取系统 CA 包路径（2026-12-29，D-68）：
+ *   Linux/macOS：直接给系统 bundle 路径，返回 0（调用方直接用）。
+ *   Windows：把 ROOT 店导出成临时 PEM，out 收路径，返回 1（调用方用完删）。
+ *   失败回 -1。cap 是 out 的字节数（含结尾 NUL）。
+ * 为什么放在 C：这是平台差异（Windows 没有 CA 文件），BS 侧不该出现 hub_platform() 分支。 */
+static inline I32 hub_trust_system_ca_path(char *out, I32 cap) {
+    if (!out || cap <= 0) return -1;
+#ifdef _WIN32
+    char tmp[1024];
+    DWORD n = GetTempPathA((DWORD)sizeof(tmp), tmp);
+    if (n == 0 || n >= sizeof(tmp)) return -1;
+    char path[1200];
+    snprintf(path, sizeof(path), "%sbsh_roots_%lu.pem", tmp, (unsigned long)GetCurrentProcessId());
+    if (hub_win_root_pem_write(path) <= 0) return -1;
+    if ((I32)strlen(path) + 1 > cap) { remove(path); return -1; }
+    strcpy(out, path);
+    return 1;
+#else
+    const char *p = "/etc/ssl/certs/ca-certificates.crt";
+    if ((I32)strlen(p) + 1 > cap) return -1;
+    strcpy(out, p);
+    return 0;
+#endif
+}
 
 /* ================================================================
  * 网络多路复用 (Linux epoll / macOS kqueue / Windows stub)

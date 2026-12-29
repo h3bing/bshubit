@@ -57,7 +57,7 @@ bsAgent 需要文档解析、网络通讯、机器学习三块能力。按常规
 Debian / Ubuntu：
 
 ```bash
-sudo apt install libtcc-dev tcc zlib1g-dev
+sudo apt install libtcc-dev tcc
 ```
 
 - 引导编译器**默认用 `tcc` 编译**（整条构建链只需 tcc + python，不再依赖 gcc）；要换回 gcc：`make CC=gcc`，此时再装 `build-essential`。
@@ -197,7 +197,7 @@ sudo supervisorctl reread && sudo supervisorctl update
 产品之下是三层地基，也是全仓代码量最大的部分：
 
 - **BS 语言**：为「生成成功率」而非「程序员体验」设计——语法唯一、特性最少、无隐式转换。**有浮点**（`F32` / `F64`，IEEE 754，见 `bootcompiler/lang_spec.md:164-165,182`），但浮点与整数/布尔之间**必须显式 `as`**，且浮点→整数溢出是 UB —— 收窄的是「隐式」，不是「浮点本身」。规范见 `bootcompiler/lang_spec.md`。
-- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（`compiler.c` 7,701 行 + `bscc_runtime.h` 5,209 行，2026-12-20 现算）+ BS 自举版（`L4-domain/compiler/` 10,515 行）——产物**逐字节一致**，这是「真自举」的判据，不是口号。
+- **编译器**：把自己定位成模型产出的**校验器与执行器**。两套实现互相差分验证：C 引导器 `bootcompiler/`（`compiler.c` 7,769 行 + `bscc_runtime.h` 5,599 行，2026-12-29 现算）+ BS 自举版（`L4-domain/compiler/` 10,515 行）——产物**逐字节一致**，这是「真自举」的判据，不是口号。
 - **hub 六层**：`L1-base` → `L6-app` 的支持库，统一 IR，格式即插件。
 
 ---
@@ -295,6 +295,13 @@ powershell -File tests\run.ps1 -TempRedirect
 | 缺口清单（可编译的 TODO 表） | `plans/gap_todo.bs` |
 | 已知欠账（有登记、消账路径与门禁） | [`DEBT.md`](DEBT.md) |
 | 已发现的缺陷与修法 | `bug.md` |
+| 量化审计目标与全项目现状 | [`docs/audit_target.md`](docs/audit_target.md) |
+| 模块四维评分（`@score`） | [`docs/module_score.md`](docs/module_score.md) |
+| 外部依赖盘点与消除清单 | [`docs/external_deps_audit.md`](docs/external_deps_audit.md) |
+| BS 语法特性使用审计 | [`docs/bs_syntax_audit.md`](docs/bs_syntax_audit.md) |
+| 运行时全量审计 | [`docs/runtime_audit.md`](docs/runtime_audit.md) |
+| 跨平台桩清单（Windows） | [`docs/platform_stubs.md`](docs/platform_stubs.md) |
+| agent 技能索引（审计/扩展/进化） | [`docs/agent_skills.md`](docs/agent_skills.md) |
 
 ---
 

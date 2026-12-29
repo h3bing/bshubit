@@ -20,7 +20,7 @@
 #   make clean
 #
 # 依赖（Debian/Ubuntu）：
-#   sudo apt-get install -y build-essential libtcc-dev tcc zlib1g-dev
+#   sudo apt-get install -y build-essential libtcc-dev tcc
 #   ★libtcc-dev 只给 libtcc.a 与 libtcc.h；<stddef.h> 等 TCC 自带头文件在
 #     tcc 包里 —— 两个都要装，否则 libtcc 编译任何程序都报
 #     "include file 'stddef.h' not found"。
@@ -29,12 +29,12 @@
 #     而是「API 代次在不在」：libtcc.h 必须含 TCC_RELOCATE_AUTO（本仓适配
 #     tinycc 0.9.27；master 已改单参签名，见 tests/deps_preflight.sh）。
 # 测试侧另需（缺了对应门禁会红，不会静默跳过）：
-#   sudo apt-get install -y python3-cryptography python3-lz4
-#   （tls_net_con 生成 PKI 夹具、lz4_bzip2_roundtrip 解压中间产物）
+#   sudo apt-get install -y python3-cryptography
+#   （tls_net_con 生成 PKI 夹具；lz4 仅在重生成 LZ4 夹具时需要，
+#     跑 lz4_bzip2_roundtrip 已改用纯 Python tests/tools/lz4_ref.py）
 #   ★PATH 里若有别的 python3（venv/conda/uv）遮住 /usr/bin/python3，
-#     apt 装的这两个包（C 扩展，ABI 绑定系统 3.12）会 import 失败，
-#     lz4_bzip2_roundtrip 会红。判据：python3 -c 'import lz4.frame' 必须通。
-#     venv 场景用 uv pip install lz4 cryptography 装进当前解释器。
+#     apt 装的 cryptography（C 扩展，ABI 绑定系统 3.12）会 import 失败。
+#     venv 场景用 uv pip install cryptography 装进当前解释器。
 #
 #   make asan       # 另建 bin/bscc-asan（ASan/LSan），用于复查内存安全
 #
@@ -96,10 +96,10 @@ ifeq ($(OS),Windows_NT)
   #   存在则静态链接（不再需要 dll），不存在则用导入库 + 随产物分发 dll。
   TCC_STATIC := tcc/libtcc/libtcc_static.a
   ifeq ($(wildcard $(TCC_STATIC)),)
-    TCC_LIBS := tcc/libtcc/libtcc.a -lz -lm
+    TCC_LIBS := tcc/libtcc/libtcc.a -lm
     NEED_DLL := 1
   else
-    TCC_LIBS := $(TCC_STATIC) -lz -lm
+    TCC_LIBS := $(TCC_STATIC) -lm
     NEED_DLL :=
   endif
 
@@ -137,7 +137,7 @@ else
     TCC_CPPFLAGS := $(if $(TCC_INC),-I$(TCC_INC))
     TCC_LDFLAGS  :=
   endif
-  TCC_LIBS := -ltcc -ldl -lm -lz -lpthread
+  TCC_LIBS := -ltcc -ldl -lm -lpthread
 
 endif
 

@@ -75,7 +75,7 @@
 
 ### 阶段 1：法律与版本（S2）
 - `LICENSE`（MIT 全文 + 版权行）
-- `tcc/THIRD_PARTY_LICENSES.md`：TCC = LGPL-2.1（**必须写源码获取途径**，否则分发违规）、zlib、OFL 三项
+- `tcc/THIRD_PARTY_LICENSES.md`：TCC = LGPL-2.1（**必须写源码获取途径**，否则分发违规）、OFL 两项
 - 版本统一三处：`compiler.h` 的 `BSCC_VERSION`、`bs_host.bs` 的 `--version`、`lang_spec.clean.md:3`；`hub.md:3,6` 标注为「文档版本」而非产品版本
 - `CHANGELOG.md` 记 0.1.0 首个条目（2026-12-14 现状；0.5.0 是历史假设）
 

@@ -79,7 +79,7 @@ step "依赖预检（tests/deps_preflight.sh）" bash tests/deps_preflight.sh
 # 所以既在 pre-push 拦，也在 CI 里留一道（有人 --no-verify 时就靠这里兜底）。
 step "入仓卫生（tests/hygiene_scan.sh）" bash tests/hygiene_scan.sh
 # 测试侧依赖：缺了对应门禁会红，这里提前说清楚是缺依赖而不是实现坏了
-python3 -c 'import lz4' 2>/dev/null || echo "   ⚠ python3 缺 lz4 —— lz4_bzip2_roundtrip 会红（apt: python3-lz4）"
+python3 -c 'import lz4' 2>/dev/null || echo "   ⚠ python3 缺 lz4 —— 仅夹具再生成需要；跑 lz4_bzip2_roundtrip 不需要（已换纯 Python lz4_ref.py）"
 python3 -c 'import cryptography' 2>/dev/null || echo "   ⚠ python3 缺 cryptography —— tls_net_con 会红（apt: python3-cryptography）"
 
 # ---- 0.5 入口不漂移 -------------------------------------------------

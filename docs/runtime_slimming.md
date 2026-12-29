@@ -1,5 +1,16 @@
 # runtime 瘦身记录（2026-11-28）
 
+> ★**2026-12-29 复核（现状与本文不一致，以此段为准）**：
+> `grep -c '^extern fn' bootcompiler/runtime.bs` 现读 **221**（本文 209 + 瘦身提交 `dbc2d5b` 之后新增 12、删除 0）。
+> 新增的 12 个：`hub_chmod`、`hub_rename`、`hub_stat_get_mode`、`hub_clip_get_text`、`hub_clip_set_text`、
+> `hub_cursor_set`、`hub_setsid`、`hub_spawn_io`、`hub_spawn_io_err`、`hub_fileno`、`hub_print_byte`、
+> `hub_trust_system_ca_path`（D-68，OS 边界：Windows 无 CA 文件）。
+> 多数是 OS 边界（GUI 剪贴板/光标、进程 spawn、文件元数据），符合「只有 OS/硬件边界留 C」；
+> 但下面「平台原语保留清单」里写的「以下从默认 `runtime.bs` 面移除」**已不再成立** —— `hub_chmod` /
+> `hub_rename` / `hub_stat_get_*` / `hub_clip_*` 都又在默认面里。**当前数字与分类以 `docs/RUNTIME_DEPS.md`
+> 与 `tests/data/runtime_externs.txt` 为准；本文保留为瘦身那一轮的历史记录。**
+> 新增的 `runtime_deps.sh` 已于 2026-12-29 接进 `tests/all_gates.sh`（此前只在 `tests/ci.sh`）。
+
 ## 结论
 
 `bootcompiler/runtime.bs` 是编译器自动注入到所有 BS 编译单元的默认符号面。它不该承载所有 C runtime 实现：平台长尾、旧 ABI、无调用封装都应从默认面移出。
@@ -32,7 +43,8 @@
 
 ## 平台原语保留清单（C 实现不删）
 
-以下从默认 `runtime.bs` 面移除，但 C 实现保留，将来通过显式模块调用：
+> ★2026-12-29：以下是**瘦身提交 `dbc2d5b` 当时**的移除清单，不是现状；其中
+> `hub_chmod/hub_rename/hub_stat_get_*` 与 `hub_clip_*` 后来因 GUI/代理需要又回到了默认面（见上方复核）。
 
 - raw syscall / signal：`hub_sys_*`、`hub_bsd_signal`、`hub_bsd_sigprocmask`
 - 平台信息 / 文件元数据：`hub_cpu_count`、`hub_mem_rss`、`hub_mem_total`、`hub_page_size`、`hub_isatty`、`hub_chmod`、`hub_chown`、`hub_rename`、`hub_stat_get_*`

@@ -861,6 +861,7 @@
 - 现状: 已消（本机 Windows 10 + MinGW/Git Bash 实测）。合并后复查发现 Windows 运行面多处断链：① CRT `main(argv)` 是 ANSI/GBK，中文 `--fill` 进 A2UI 帧成非法 UTF-8；② `hub_fork`/`hub_execvp` 恒 -1 使 MCP/CLI/子代理子进程全不可用；③ `hub_thread_create` Win64 把函数指针压进 `LPDWORD` 截断；④ 条件变量/信号量是空桩，控制面队列与 `task_table_run` 起不来；⑤ `hub_fd_read` 阻塞破坏管道读环截止时间；⑥ `subproc_spawn_log` 无 Windows 分支、`broker_open_command*` 硬编码 `/bin/sh -c`、`bs_agent` 直接拒绝 `--mcp`；⑦ `hub_spawn_io_err` 裸名 PATH 搜索命中 WindowsApps 0 字节 alias 桩。已逐项修：`_bscc_set_args` argv 转 UTF-8；`hub_spawn_io_err`（CreateProcessA + 匿名管道 + stderr 文件 + PATH 跳过 0 字节 alias）；`hub_thread_create` 用 `LPTHREAD_START_ROUTINE`；`SleepConditionVariableCS`/`WakeAllConditionVariable` 经 GetProcAddress 落地；`hub_fd_read` 与 POSIX 非阻塞对齐；`broker_cmd_argv` 在 Windows 走 `cmd.exe /c` + `proc_win_cmd`；`bs_agent` 删 Windows 拒绝分支；`tool_task` 补齐错误路径释放。门禁侧补 Windows TEMP/MSYS 路径转换适配与 stdlib WebSocket 客户端（免 `websockets` 依赖）。
 - 消账: 已满足 —— `bash tests/ws_control_gate.sh`、`bash tests/agent_control_plane.sh`、`bash tests/mcp_security.sh`、`bash tests/acp_gate.sh`、`bash tests/cli_gate.sh`、`bash tests/bsclient_template_gate.sh`、`bash tests/run.sh =task_table_race`、`bash tests/run.sh =acp_peer`、`bash tests/run.sh =mcp_broker_tools`、`bash tests/run.sh =mcp_broker_session` 全绿；`TEMP/TMP` 指进工作区后 `task_async_win2` 10 次压测 0 失败。**残**：`tests/run.sh =agent_tools` 金标里写死 `/tmp/bsh_agent_gate` 与 POSIX `bash` 输出，Windows 侧仍不符 —— 属测试夹具的平台口径，未改金标，待 Linux CI 复验。
 - 2026-12-27 复核: 本条「残」注中的 `agent_tools.windows.out` 未改金标一事已在工作树改动中落地（`task`/`anim`/`bash` 三处工具描述与 schema 同步），本轮 `tests/run.sh` 实测该案 PASS、全量 PASS=420 FAIL=0。
+- 2026-12-29 复核: `bs serve` 仍直接调 `hub_execvp`，在 Windows 上会返回 `-1`（此前只覆盖了 `subproc_spawn_log` 的路径）。已把 `hub_execvp` 的 Windows 分支改为 `CreateProcess + 继承 std 句柄 + 等待`（`hub_spawn_wait_inherit`），`bs_cmd_serve` 仅在 `rc < 0` 时报「起不了」，否则原样交回子进程退出码。Linux 分支仍是 `execvp`（成功不返回），行为不变。**未在 Windows 实测**（本机只有 Linux）；接口与 `hub_spawn_io_err` 共用同一套命令行组装。
 
 ## D-62 已消：sdf 金标 8 处判零 —— Windows tcc 0.9.27 错编内联 F64 表达式参数 + sdf.bs 缺父目录 mkdir（2026-12-27）
 
@@ -906,3 +907,10 @@
 - 严重度: P1
 - 现状: 已消（2026-12-29）。真 LongCat 端点（`api.longcat.chat`，`LongCat-2.6-Flash-Preview`）逐条打 CLI 实测出四处：① `--ws`/`--store` 给相对路径时 `read`/`write` 报「工作区未配置（需绝对路径）」，模型 3 轮后放弃 ⇒ `bsagent` 启动时 `hub_path_abs` 归一化；② `idle/pick`、`session/resume`、`system/health` 等 JSON-RPC 方法只能手写 stdio 帧 ⇒ 新增 `bs rpc <method> [params_json]`（缺方法 2、方法失败 3）；③ 每加一个 agent flag 都要在 `bs_cli.bs` 抄一遍，漏了静默 ⇒ 新增 `bs <cmd> ... -- <bsagent 参数>` 原样转交；④ `run`/`bash` 是 `APPROVE_ALWAYS` 而 CLI 没审批回调 ⇒ 一律拒（实测 `run` 连失 3 次、15 轮撞 `-21`）⇒ 新增 `bs ask --approve all|run,bash` + 纯判定 `approve_list.bs`。读数与边界见 `docs/live_bench.md` §五。
 - 消账: 已满足 —— `bash tests/cli_gate.sh` ③之八/③之九/③之十（rpc 三例 + 缺方法/错误帧 rc + `--` 透传四项 + `--approve` 五例）PASS；`bash tests/run.sh approve_list` 18 条 PASS；`bash tests/run.sh =agent_host` PASS。
+
+## D-68 已消：`hub_trust.bs` 在 BS 侧判平台并写项目外临时路径（2026-12-29）
+
+- 登记: 2026-12-29
+- 严重度: P3
+- 现状: 已消（2026-12-29）。新增 C 统一 API `hub_trust_system_ca_path(out, cap)`：Linux/macOS 返回 0（`/etc/ssl/certs/ca-certificates.crt`），Windows 返回 1（ROOT 店导出的临时 PEM，用完删）。`hub_trust.bs` 不再出现 `hub_platform()`/`TEMP`/`/tmp`；`crypto_trust` PASS；`runtime_sync`/`runtime_deps`/`runtime_unused_gate`/`trust_boundaries` PASS；`bor_gate` PASS。
+- 消账: 已满足 —— `grep -n 'hub_platform' L4-domain/crypto/hub_trust.bs` 为 0；`bash tests/run.sh crypto_trust` PASS；`bash tests/bor_gate.sh` PASS。

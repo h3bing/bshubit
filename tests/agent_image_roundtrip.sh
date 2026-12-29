@@ -89,7 +89,7 @@ PY
 python3 "$MOCK" "$PORT" "$REQ" > "$LOG" 2>&1 &
 SRV=$!
 for _ in $(seq 1 50); do
-    if curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/v1/images/generations" 2>/dev/null; then break; fi
+    if python3 tests/tools/http_ready.py "http://127.0.0.1:$PORT/v1/images/generations"; then break; fi
     sleep 0.1
 done
 if ! kill -0 "$SRV" 2>/dev/null; then

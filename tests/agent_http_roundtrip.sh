@@ -134,14 +134,17 @@ PY
 python3 "$MOCK" 18781 > "$LOG" 2>&1 &
 SRV=$!
 for _ in $(seq 1 50); do
-    if curl -s -m 1 -o /dev/null "http://127.0.0.1:18781/v1/chat/completions" 2>/dev/null; then break; fi
+    if python3 tests/tools/http_ready.py "http://127.0.0.1:18781/v1/chat/completions"; then break; fi
     sleep 0.1
 done
 if ! kill -0 "$SRV" 2>/dev/null; then
     echo "FAIL mock 未能启动:"; cat "$LOG"; exit 1
 fi
 
-timeout 60 bin/bshost tests/fixtures/agent_http_driver.bs --run --quiet > "$GOT" 2>&1
+# 2026-12-29 实测：该驱动的 JIT 闭包（19 件工具 + llm/*）单次 --run 约 61 秒；
+# 60 秒贴着跑会假红（本次实测 61.12s，输出 10/10 正确）。按 3× 取 180 秒，
+# 与 all_gates「上限是实测的推论，不是常量」同一条口径。
+timeout 180 bin/bshost tests/fixtures/agent_http_driver.bs --run --quiet > "$GOT" 2>&1
 RC=$?
 kill "$SRV" 2>/dev/null; wait "$SRV" 2>/dev/null
 

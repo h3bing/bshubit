@@ -1,0 +1,106 @@
+# 模块评分体系（`@score`）
+
+> 目的：给每个 `.bs` 模块一个**可复算**的四维评分，写进头部注释，供 agent 在审计 / 修复 / 扩展 / 进化时判断：
+> - **S/A**：可信任，非必要不动；
+> - **B**：可用，碰它时才补短板；
+> - **C**：优先修复 / 补测 / 补基准；
+> - **D**：实验或死代码，不要依赖；
+> - **未评分**：未知，**不能默认信任**（按 C 处理）。
+
+---
+
+## 一、四维（每维 0–4）
+
+| 维 | 含义 | 0 | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|---|---|
+| **doc** | 文档格式与命名 | 无头注 / <4 字段 | 4–5 字段 | 6–7 字段或有陈旧断言 | 8 字段齐全，个别 `@usage` 偏薄 | 8 字段齐全、`@layer`/`@category` 正确、命名合规范、无陈旧断言 |
+| **fn** | 功能完备程度 | 未实现 / 死模块 | 只有骨架 | 部分实现，有 `_unimplemented` / TODO / stub | 核心实现，边界在文档里明说未做 | 文档承诺的全部实现，无 TODO/stub，且有正例 |
+| **perf** | 性能基准 | 已知 O(N³)/热点 | 无复杂度说明或有已知慢路径 | 有 `@complexity`，无测量 | 有实测记录（一次性或 bench），无上限 | 有 benchmark 门禁 + 记录数 + 上限，无已知热点 |
+| **test** | 测试覆盖度 | 零覆盖 | 只有 `--check` / `scan.sh` | 只被别的案间接 import | 有专属案/门禁，含部分负例 | 专属案 + 负例/注入 +（适用时）外部裁判 |
+
+**doc 的 8 个字段**：`@title` `@layer` `@category` `@description` `@related` `@ai_keywords` `@usage` `@complexity`。
+
+**证据口径**（门禁可复算）：
+- **doc**：头注字段数、`@layer`/`@category` 是否合法。
+- **test**：`tests/cases/*.bs` 与 `tests/*.sh` 里是否出现该模块路径；`test>=3` 必须有专属引用，`test>=4` 还要有负例/注入/外部裁判的痕迹（`neg`/`reject`/`inject`/`ref` 关键字）。
+- **perf**：`perf>=3` 必须能在 `tests/*bench*` / `tests/sdf_bench.sh` / `tests/ml_serve_live.sh` 等基准脚本里找到该模块；`perf>=4` 还要有上限（`ceiling`/`timeout`/上限字样）。
+- **fn**：`fn>=3` 不许出现 `TODO`/`未实现`/`stub`（头注里声明的边界除外）；`fn>=4` 还要有正例（被 `test` 引用）。
+
+> `fn` 是四维里唯一**不能完全自动**的：门禁只做"不许虚高"的反向校验（声明 4 但文件里有 TODO 就红），不做"必须 4"的正向要求。
+
+---
+
+## 二、合成分与信任档
+
+```
+avg   = (doc + fn + perf + test) / 4          # 保留两位小数
+grade = S (avg >= 3.75) | A (>= 3.0) | B (>= 2.0) | C (>= 1.0) | D (< 1.0)
+trust = S/A → yes（可信任，非必要不动）
+        B   → touch（可用，碰它时才补短板）
+        C   → fix（优先修复/补测）
+        D   → experimental（实验/死代码，勿依赖）
+```
+
+**为什么用平均而不是总分**：四维量的是不同东西，相加会让"文档好"掩盖"没测试"。平均 + 分档，让任何一维塌到 0 都拉得动等级（例如 doc=4 fn=4 perf=4 test=0 → avg=3.0，仍是 A，但 `test=0` 会在门禁里单独点名）。
+
+---
+
+## 三、头部格式（机器可读）
+
+在文件头 `@complexity` 之后加一行：
+
+```
+# @score: doc=4 fn=4 perf=2 test=4 avg=3.50 grade=A trust=yes
+```
+
+字段固定顺序 `doc fn perf test`，`avg` 两位小数，`grade` ∈ `S/A/B/C/D`，`trust` ∈ `yes/touch/fix/experimental`。
+可选的**证据尾巴**写在行末括号里（人读，门禁不解析）：
+
+```
+# @score: doc=4 fn=3 perf=1 test=4 avg=3.00 grade=A trust=yes  # 证据：tests/cases/hub_text.bs；perf 未测
+```
+
+**未评分的模块不写这一行**。门禁只校验"写了的是否自洽"，并在报告里把未评分的列出来。
+
+---
+
+## 四、评分纪律（给 agent）
+
+1. **先证据后分数**：每一维都要能指到一条命令/文件/读数；指不出来就写低分，不写"应该"。
+2. **改行为就重评**：修完一个模块、补完测试或基准，重跑 `module_score.py --module <path>`，更新 `@score`。
+3. **高分不等于免检**：`trust=yes` 只表示"没有已知短板"，不表示"可以跳过回归"；改了它仍要跑相邻域。
+4. **不要为了分数改分**：把 `test` 从 2 抬到 4 的唯一方式是**真的补上专属案 + 负例**，不是改数字。
+5. **未评分按 C 处理**：新模块在第一次被审计时补 `@score`；没有评分的模块不进入"可信任"名单。
+
+---
+
+## 五、工具与门禁
+
+```bash
+# 全树评分表（声明值 + 证据复算 + 未评分清单）
+python3 tests/tools/module_score.py --report
+
+# 单模块复算（改完代码/测试后重评）
+python3 tests/tools/module_score.py --module L1-base/hub_text.bs
+
+# 门禁：格式/范围/证据一致性 + 试点覆盖
+bash tests/module_score_gate.sh
+```
+
+- `tests/module_score_gate.sh` 已进 `tests/all_gates.sh`。
+- 试点名单：`tests/data/module_score_pilot.txt`（必须已评分的模块）。
+- 全量覆盖是渐进目标：`--report` 的 `unscored` 行就是待办队列。
+
+---
+
+## 六、与本仓其他机制的关系
+
+| 机制 | 关系 |
+|---|---|
+| `tests/scan.sh` | 依赖铁律/幻影 API；是 `doc`/`test` 的底噪，不是评分本身 |
+| `tests/spec.sh` | 规范一致性；`test=4` 的加分项 |
+| `tests/*_cross.sh` | 差分；`test=4` 的加分项 |
+| `DEBT.md` | 欠账；评分低的模块应在这里有条目或明确"暂不处理" |
+| `l46_consumers.sh` | 零引用台账；`fn=0` 的候选 |
+| `module-style` skill | 头注/命名规范；`doc` 维度的判据来源 |
+| `audit` / `evolve` skill | 用 `trust` 决定"要不要修/进化" |

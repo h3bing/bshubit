@@ -151,7 +151,7 @@ fn main() -> I32:
 - 关键字（20 个，保留，不可用作标识符）：
   `as break const continue else extern false fn import let loop null return static_assert sizeof offset_of trap true when view`
 
-> 变更（统一可变性标准）：`match` 与 `mut` 已从关键字中移除。`match` 由 `when/else` 取代；`mut` 取消，可变性统一由 `const` 表示（见 §4）。迁移期内编译器仍接受 `mut` 与 `let mut` 作为无操作别名，便于旧代码逐步规范化。
+> 变更（统一可变性标准）：`match` 与 `mut` 已从关键字中移除。`match` 由 `when/else` 取代；`mut` 取消，可变性统一由 `const` 表示（见 §4）。迁移期内编译器仍接受 `mut` 与 `let mut` 作为无操作别名，便于旧代码逐步规范化。**计划 v0.2.0 移除该别名**（`tests/syntax_surface.sh` 已钉住生产源零使用）。
 
 ### 3.2 基本类型（15 种）
 
@@ -172,7 +172,7 @@ fn main() -> I32:
 
 `sizeof(T)` 可用于所有类型，编译期常量。
 
-> `Ptr32` 为历史遗留的函数指针兼容形态：C 层 `typedef char *(*Ptr32)()`，存储宽度 8 字节（名称中的 `32` 是历史命名，与宽度无关）。仅允许存量代码直调过渡使用（§6.5/§6.6.4），**新代码必须用 §6.6 类型化 `fn` 字段**。它不计入上述 15 种基本类型。
+> `Ptr32` 为历史遗留的函数指针兼容形态：C 层 `typedef char *(*Ptr32)()`，存储宽度 8 字节（名称中的 `32` 是历史命名，与宽度无关）。仅保留为存量代码的**存储 / ABI 兼容类型**（**不是调用路径**，§20.4）；**新代码必须用 §6.6 类型化 `fn` 字段**。它不计入上述 15 种基本类型。
 
 ### 3.3 字面量
 
@@ -180,13 +180,11 @@ fn main() -> I32:
 |--------|------|------|
 | 整数（十进制/十六进制） | `I32`（缺省；赋值/实参/返回位置按目标类型适配，见 §3.5.7） | `42`, `0xFF` |
 | 浮点数（小数，可选 `f` 后缀） | `F64` / `F32` | `3.14`, `1.0f` |
-| 字符串 | `string` | `"hello
-"` |
+| 字符串 | `string` | `"hello\n"` |
 | 布尔 | `Bool` | `true`, `false` |
 | 空指针 | `Ptr` | `null` |
 
-转义序列：`
-`, `\t`, `\r`, `\\`, `\"`, `\0`。禁止 `\xHH`、`\uXXXX` 等。
+转义序列：`\n`, `\t`, `\r`, `\\`, `\"`, `\0`。禁止 `\xHH`、`\uXXXX` 等。
 
 ### 3.4 运算符优先级（从高到低）
 
@@ -306,7 +304,7 @@ let y: F64 = x as I32 as F64   # 先截断为 I32（-1），再转 F64（-1.0）
 |------|------|------|------|
 | `hub_text_parse_int(s, out)` | `string` | `I32` | 解析十进制字符串到 `out` 指针，返回状态码（纯 BS 层 `hub_text.bs`） |
 | `hub_string(v)` | `I32` | `string` | 整数→十进制字符串（SAL 管理） |
-| `xstring(fmt, ...)` | 格式化字符串 | `string` | 类似 `sprintf`，返回堆分配 string（SAL） |
+| `hub_format(fmt, ...)` | 格式化字符串 | `string` | 类似 `sprintf`，返回堆分配 string（SAL） |
 
 #### 3.5.7 整数字面量的类型适配
 
@@ -346,7 +344,7 @@ let big: U8 = 300               # ❌ 编译错误：300 超出 U8 值域
 - **`let` 变量一律可变**，直接赋值即可修改：`x = x + 1`。
 - **`const` 一律不可变**，任何写入都是编译错误。
 - 表示可变性只用 `const` 一个修饰符；不再有 `mut`。
-- 迁移期：`let mut` 与参数后缀 `mut` 仍被接受，等价于去掉 `mut`（无操作别名），待源码规范化后再移除。
+- 迁移期：`let mut` 与参数后缀 `mut` 仍被接受，等价于去掉 `mut`（无操作别名）。**计划 v0.2.0 移除**（`tests/syntax_surface.sh` 已钉住生产源零使用）。
 
 ### 4.1 变量声明（`let`，可变）
 
@@ -408,8 +406,7 @@ else:
 ```
 
 - `when` 是**语句**，不是表达式。分支体可为空。
-- 支持单行：`when x > 0: print("ok
-")`。
+- 支持单行：`when x > 0: print("ok\n")`。
 - 单行内可用分号分隔多条语句：`when x: print("a"); return 1`。
 
 ### 5.2 循环（`loop`）
@@ -677,7 +674,7 @@ fn main() -> I32:
 | 字段必须是类型化契约（新写代码/接口）? | 用 §6.6 类型化字段 | ↓ |
 | 只要为既有回调 API / C 边界取址？ | `函数名 as Ptr` + `hub_ptr_call*` / `extern "C"` 桥接 | 常规直接调用（不加 `as`） |
 
-- 例外：`let f: Ptr32 = p.connect_fn as Ptr32; f(...)` 的 Ptr32 直调**仅允许出现在存量代码的迁移过渡期**——⚠️ 注意它需要**两次显式转换**（`Ptr`→`Ptr32` 不隐式），而 §20.4 已规定 `Ptr` 形态**不可作为调用路径**；故这条「例外」实际上**与 §20.4 冲突**，待一并处理
+- **`Ptr32` 直调已裁决（2026-12-29）：不是合法路径，删除本条「例外」。** §20.4 的结构性结论是「`Ptr` 形态不可调用」—— 编译器手里只有 8 字节地址，签名不匹配**不可诊断**（实测 SIGSEGV 且零诊断）。§20.3 第 3 条另记：`Ptr32`↔`Ptr` 在语义层报 [E1008]，而 `compiler.c:2040` 又当它是别名，两处不一致使这条直调**实际不可达**。⇒ `Ptr32` 只保留为**存量存储 / ABI 兼容类型**（存与传、C 边界），新代码与改动代码一律用类型化 `fn` 字段（§6.6）；要桥接 C 回调走 `hub_ptr_call*`，并自知其无签名校验（§20.4）。**裁决：删「例外」，`Ptr32` 直调不是语言能力。**
 - 除上述路径外，禁止引入 class/interface/trait/closure 或新函数指针语法（与附录 G 结论一致）。
 
 #### 6.6.5 大模型生成友好性
@@ -1095,14 +1092,12 @@ fn bscc_compile_bs(ctx: CompilerContext, filename: string) -> I32:
 
 ```bs
 # ❌ 错误写法：concatenation 后旧串与被释放的中间量同源 → double-free
-ctx.c_output = ctx.c_output + "
-" + prelude_src
+ctx.c_output = ctx.c_output + "\n" + prelude_src
 hub_free(sep as Ptr)     # ❌ sep 可能是 SAL 中间量
 hub_free(ctx.c_output as Ptr)   # ❌ 新值引用旧值内存 → double-free
 
 # ✅ 规范写法：SAL 自动管理拼接结果，不做任何手动释放
-ctx.c_output = ctx.c_output + "
-" + prelude_src
+ctx.c_output = ctx.c_output + "\n" + prelude_src
 ```
 
 **判别口诀**：`+`、`hub_concat` 的**中间结果和最终结果**都是 SAL 对象，一个都不要手动 `free`。
@@ -1214,6 +1209,7 @@ Arena 模式下，SAL（字符串自动生命周期）仍然正常工作：
 | `hub_bscc_str_sub(s, start, len)` | 子串（堆分配，SAL） | `string` |
 | `hub_text_parse_int(s, out)` | 解析整数（纯 BS 层 `hub_text.bs`，经 out 指针写出，返回状态码） | `I32` |
 | `hub_string(v)` / `hub_string64(v)` / `hub_string_u32(v)` / `hub_string_u64(v)` / `hub_string_bool(v)` / `hub_stringf(f)` | 整数/布尔/浮点转字符串（堆分配，SAL） | `string` |
+| `hub_format(fmt, ...)` | 格式化（类似 `sprintf`，堆分配，SAL） | `string` |
 | `hub_text_*`（`hub_text.bs`） | 高级文本操作（split/join/replace/trim/大小写等），纯 BS 实现，运行时库保持最小化 | 见 `L1-base/hub_text.bs` |
 
 > 另：`+` 运算符等价于 `hub_concat`；`==` 对 `string` 执行内容比较（编译为 `hub_str_eq`）。
@@ -1277,14 +1273,12 @@ fn parse_config(path: string) -> Result:
 fn main() -> I32:
     let r: Result = parse_config("config.bs")
     when r.ok:
-        print("ok
-")
+        print("ok\n")
     else:
         let code: I32 = r.err_code
         print("error: ")
         print_int(code)
-        print("
-")
+        print("\n")
         return 1
     return 0
 ```
@@ -1513,7 +1507,7 @@ import  let     loop     null     return  static_assert
 sizeof  offset_of trap   true     when    view
 ```
 
-> 迁移期说明：编译器仍识别 `mut` 作为无操作别名（`let mut` ≡ `let`，参数后缀 `mut` 忽略），源码规范化完成后移除。
+> 迁移期说明：编译器仍识别 `mut` 作为无操作别名（`let mut` ≡ `let`，参数后缀 `mut` 忽略）。**计划 v0.2.0 移除**（`tests/syntax_surface.sh` 已钉住生产源零使用）。
 
 > 上下文关键字：`union` 仅在 view 体内的成员位置识别（§7.6），不占用保留字名额，不计入上述 20 个。
 
@@ -1876,59 +1870,67 @@ ByteStream 坚定走 **"L0 极简 + `Ptr` 即泛型"** 路线。`Ptr` 是 ByteSt
 
 ## 15. 跨平台一致性
 
-ByteStream 通过以下方式确保跨平台行为一致：
+> **现状核对（2026-12-29）**：本节此前引用的 `path_normalize` / `xreadfile` / `detect_newline` /
+> `utf8_has_bom` / `hub_bswap16` / `xget_u16_le` / `runtime_is_little_endian` 等 **27 个名字在全仓无定义**
+> （只有本文件在写）。它们与 L1/L2 的真实 API 命名不一致（真实 API 带 `hub_` 前缀，且部分能力并不存在）。
+> 下面按 `L1-base/hub_text.bs`、`L2-structure/hub_path.bs` 与 `bootcompiler/runtime.bs` 的**真实声明**重写；
+> 找不到承载者的能力（通用编码探测/转换、`bswap64`、`runtime_is_little_endian`）如实标为「未提供」。
 
 ### 15.1 路径
 
-- **内部表示**：始终使用 `/` 作为分隔符
-- **输入接受**：`path_normalize()` 同时接受 `/` 和 `\`
-- **平台原生**：通过 `path_to_native()` 转换为平台格式（Windows: `\`, Unix: `/`）
-- **统一 API**：
+- **内部表示**：始终使用 `/` 作为分隔符。
+- **真实 API**（`L2-structure/hub_path.bs`）：
+
   ```bs
-  fn path_normalize(path: Ptr) -> Ptr      # 统一分隔符
-  fn path_to_native(path: Ptr) -> Ptr      # 内部 → 平台原生
-  fn path_from_native(path: Ptr) -> Ptr    # 平台原生 → 内部
-  fn path_join(a: Ptr, b: Ptr) -> Ptr      # 两段拼接
-  fn path_dirname(path: Ptr) -> Ptr        # 目录部分
-  fn path_basename(path: Ptr) -> Ptr       # 文件名部分
-  fn path_extname(path: Ptr) -> Ptr        # 扩展名部分
-  fn path_is_absolute(path: Ptr) -> Bool   # 是否绝对路径
+  fn hub_path_normalize_sep(p: Ptr) -> Ptr   # 统一分隔符
+  fn hub_path_to_unix(p: Ptr) -> Ptr         # 转 Unix 风格
+  fn hub_path_to_win(p: Ptr) -> Ptr          # 转 Windows 风格
+  fn hub_path_normalize(p: HubPath) -> HubPath
+  fn hub_path_join(base: Ptr, rel: Ptr) -> Ptr
+  fn hub_path_dir(p: HubPath) -> HubPath     # 目录部分
+  fn hub_path_name(p: HubPath) -> HubPath    # 文件名部分
+  fn hub_path_ext(p: HubPath) -> HubPath     # 扩展名部分
+  fn hub_path_abs(p: Ptr) -> Ptr             # 绝对路径
+  fn hub_path_cwd() -> Ptr
+  fn hub_path_resolve(p: Ptr) -> Ptr
   ```
+
+- **注意**：`hub_path_join` / `hub_path_to_unix` / `hub_path_to_win` / `hub_path_abs` / `hub_path_resolve`
+  的入参是**裸 `Ptr`（C 字符串）**，不是 `HubPath`；`hub_path_dir/name/ext/normalize` 的入参是 `HubPath`。
+  用前先看签名，别把两种形态混用。
 
 ### 15.2 换行符
 
-- **内部表示**：始终使用 LF (`
-`, 0x0A)
-- **检测**：`detect_newline(data, size)` 返回 0=LF, 1=CRLF, 2=CR, 3=无
-- **归一化**：`normalize_newline(data, size)` 将所有变体转为 LF
-- **平台转换**：`to_native_newline(data, size)` 转为平台原生（Windows: CRLF）
-- **文件 I/O**：
-  - `xreadfile()` — 二进制读取，保留原始换行符
-  - `xreadline()` — 读取一行，自动剥离 `\r
-`/`\r`/`
-`
-  - `xwritefile()` — 二进制写入，不自动转换
-  - `read_text_file()` / `write_text_file()` — 文本模式，自动处理换行符
+- **内部表示**：始终使用 LF (`\n`, 0x0A)。
+- **真实 API**（`L1-base/hub_text.bs`）：
+
+  ```bs
+  fn hub_text_detect_eol(t: Ptr) -> U8   # HUB_EOL_LF / HUB_EOL_CRLF / HUB_EOL_CR
+  fn hub_text_to_lf(t: Ptr) -> Ptr       # 全部变体 → LF（新分配）
+  fn hub_text_to_crlf(t: Ptr) -> Ptr     # LF → CRLF（新分配）
+  fn hub_text_to_cr(t: Ptr) -> Ptr       # → CR（新分配）
+  ```
+
+- **文件 I/O**（`bootcompiler/runtime.bs`）：`hub_readfile(path)` / `hub_writefile(path, data)` /
+  `hub_readline(f)` / `hub_writeline(f, line)`。**没有** `xreadfile/xwritefile/xreadline/read_text_file` 这些名字。
 
 ### 15.3 字符编码
 
-- **内部表示**：UTF-8
-- **BOM 检测**：`utf8_has_bom(data)` 检测 UTF-8/16/32 BOM
-- **BOM 跳过**：`utf8_skip_bom(data)` 返回跳过 BOM 后的指针
-- **编码转换**：
-  ```bs
-  fn detect_encoding(data: Ptr, len: I32) -> I32   # 检测编码
-  fn convert_to_utf8(data: Ptr, len: I32, src: I32) -> Ptr  # 转换到 UTF-8
-  fn is_utf8_string(data: Ptr) -> Bool               # 验证 UTF-8
-  ```
-- **支持编码**：UTF-8, UTF-16BE, UTF-16LE, UTF-32BE, UTF-32LE, Latin1, CP1252
+- **内部表示**：UTF-8。字符串/文本 API 一律按 UTF-8 处理。
+- **核心不提供**通用的编码探测/转换 API（`detect_encoding` / `convert_to_utf8` / `is_utf8_string` /
+  `utf8_has_bom` / `utf8_skip_bom` **均未实现**）。编码相关的分支只在各 codec 内部做，例如：
+  - `L4-domain/codec/document/json.bs:json_put_utf8`（码点 → UTF-8 写入）
+  - `L4-domain/codec/document/pdf.bs:pdf_utf16be`（PDF 字符串的 UTF-16BE）
+  - `L4-domain/codec/video/timed_text.bs:tt_bom`（字幕 BOM 处理）
+- 需要通用转换时，应新增一个 L1/L2 文本模块并在 `core.bs` 登记，**不要**在调用点各写一份。
 
 ### 15.4 字节序
 
-- **多字节数值**：使用 `hub_bswap16/32()` 显式转换
-- **网络序（大端）**：`hub_htons()`
-- **小端读取**：`xget_u16_le/xget_u32_le()`
-- **运行时检测**：`runtime_is_little_endian()` 返回系统字节序
+- **默认运行时提供**：`hub_htons(v: U16) -> U16`（网络序，`runtime.bs`）；`hub_inet_addr(cp: string) -> U32`。
+- **C 运行时有、默认符号面未导出**：`hub_bswap16` / `hub_bswap32`（`bootcompiler/bscc_runtime.h`）。
+  要在 BS 里用，需自行声明 `extern "C": fn hub_bswap16(v: U16) -> U16`。
+- **未提供**：`hub_bswap64`、`xget_u16_le/xget_u32_le`、`runtime_is_little_endian`。需要小端读取时，
+  用 `hub_ptr_read_u16/u32`（主机端序）配合显式字节拼装，或按协议要求自行实现。
 
 ### 15.5 平台无关保证
 

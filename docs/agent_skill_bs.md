@@ -80,3 +80,16 @@
 - [ ] 新增/改动行为有金标或门禁在看（没有门禁的改动 = 休眠证人）
 - [ ] 新门禁自己带**灵敏度**（改坏必须红，还原必须绿）
 - [ ] 文档里的数字带日期和取数命令，不写行号
+
+## 相关技能
+
+审计 / 扩展 / 进化类过程规范见 `.agent/skills/`（索引 [`docs/agent_skills.md`](agent_skills.md)）：
+
+- `audit`：六条不变式 + 证据格式 + 红线
+- `runtime-ext`：BS vs C 的判据与新增 extern 流程
+- `cross-platform`：BS 侧一致、平台差异进 C `#ifdef`、统一名字
+- `closed-system`：数据不出项目目录、env 不做状态、配置用 JSON
+- `lang-ext`：新增语法特性的默认答案与流程
+- `hub-mount`：六层挂载点、通用化、不用裸指针
+- `module-style`：头注、一行一条、命名、确定性
+- `evolve`：复现 → 定位 → 最小改 → 复验 → 记账

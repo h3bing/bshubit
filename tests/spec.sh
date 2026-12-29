@@ -144,5 +144,18 @@ done
 echo "============================="
 echo "规范一致性: pass=$pass fail=$fail total=$total （两侧：$BSCC / $BSHOST）"
 if [ ${#FAILED[@]} -gt 0 ]; then printf 'FAILED: %s\n' "${FAILED[@]}"; fi
-[ $fail -eq 0 ] || exit 1
-exit 0
+# ★判决行（接进 all_gates.sh 的硬要求）：聚合器只认 `RESULT: PASS` 行，
+#   「只印 pass=/fail= 然后 exit」会被读成「这道门没说自己绿」= 不通过（§297）。
+# ★空集不是通过：total=0（cases 目录空、或过滤名拼错）必须判红 ——
+#   「没处理任何案」与「所有案都过」在旧判据下读数相同（§207 那一族）。
+if [ "$total" -le 0 ]; then
+    echo "!! 没有可跑的规范一致性命案（cases 目录空，或过滤名未命中）"
+    echo "RESULT: FAIL"
+    exit 1
+fi
+if [ "$fail" -eq 0 ]; then
+    echo "RESULT: PASS"
+    exit 0
+fi
+echo "RESULT: FAIL"
+exit 1

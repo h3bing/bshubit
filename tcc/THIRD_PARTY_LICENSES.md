@@ -1,6 +1,6 @@
 # 第三方组件许可证与义务
 
-本目录（`tcc/`）及其被主项目引用的方式涉及三个第三方组件。
+本目录（`tcc/`）及其被主项目引用的方式涉及两个第三方组件。
 主项目自身为 MIT（见仓库根 `LICENSE`）；**以下组件不受 MIT 覆盖**。
 
 ---
@@ -38,18 +38,7 @@
 
 ---
 
-## 2. zlib — zlib License ✅
-
-| 项 | 内容 |
-|---|---|
-| 版本 | 1.2.13 |
-| 文件 | `tcc/include/zlib.h`、`tcc/include/zconf.h` |
-| 许可证 | zlib License（**全文完整保留在 `zlib.h` 第 4–24 行**） |
-| 来源说明 | 这两个头文件是为了让内嵌 libtcc 能找到 `#include <zlib.h>` 而补入的（见 `zconf.h` 中 configure 写死的 `#if 1 → Z_HAVE_UNISTD_H`）。zlib 许可证宽松、与本项目 MIT 兼容 |
-
----
-
-## 3. LXGW WenKai 字体 — SIL OFL 1.1 ✅
+## 2. LXGW WenKai 字体 — SIL OFL 1.1 ✅
 
 | 项 | 内容 |
 |---|---|
@@ -59,7 +48,7 @@
 
 ---
 
-## 4. 其它
+## 3. 其它
 
 - 本仓**不含** stb 系列、FreeType 或其它单头库。GUI 的字体解析与光栅化
   （`L4-domain/font/`）是自研实现，见 `L6-app/gui/README.md` 的「不引入

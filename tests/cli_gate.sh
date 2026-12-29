@@ -97,7 +97,7 @@ python3 "$W_WIN/bs_cli_gate_srv.py" "$PORT" >/dev/null 2>&1 &
 SRV=$!
 trap 'kill $SRV 2>/dev/null' EXIT
 for _ in $(seq 1 50); do
-    curl -s -m 1 -o /dev/null "http://127.0.0.1:$PORT/v1/chat/completions" && break
+    python3 tests/tools/http_ready.py "http://127.0.0.1:$PORT/v1/chat/completions" && break
     sleep 0.1
 done
 
@@ -141,7 +141,7 @@ python3 "$W_WIN/bs_cli_gate_sse.py" "$SPORT" >/dev/null 2>&1 &
 SSE=$!
 trap 'kill $SRV $SSE 2>/dev/null' EXIT
 for _ in $(seq 1 50); do
-    curl -s -m 1 -o /dev/null "http://127.0.0.1:$SPORT/v1/chat/completions" && break
+    python3 tests/tools/http_ready.py "http://127.0.0.1:$SPORT/v1/chat/completions" && break
     sleep 0.1
 done
 SOUT=$("$BS" ask hi --host 127.0.0.1 --port "$SPORT" --transport http \
@@ -170,7 +170,7 @@ python3 "$W_WIN/bs_cli_gate_err.py" "$EPORT" >/dev/null 2>&1 &
 ERRSRV=$!
 trap 'kill $SRV $SSE $ERRSRV 2>/dev/null' EXIT
 for _ in $(seq 1 50); do
-    curl -s -m 1 -o /dev/null "http://127.0.0.1:$EPORT/v1/chat/completions" && break
+    python3 tests/tools/http_ready.py "http://127.0.0.1:$EPORT/v1/chat/completions" && break
     sleep 0.1
 done
 EOUT=$("$BS" ask hi --host 127.0.0.1 --port "$EPORT" --transport http \

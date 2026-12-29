@@ -6405,12 +6405,13 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
         return -1;
     }
 #ifdef _WIN32
-    /* Linux 那串 `-lm -lz -ltcc -ldl` 在 Windows 上**两条都不成立**：
+    /* Linux 那串 `-lm -ltcc -ldl` 在 Windows 上**两条都不成立**：
        - `-ldl` 不存在（Windows 没有 libdl，动态加载走 LoadLibrary）；
        - `-ltcc` 要求 libtcc 装在链接器默认搜索路径里，而仓库自带的是
          tcc/libtcc/libtcc.a —— 直接给**全路径**（TCC_LIB）最省事，也顺带
-         绕开 MinGW 的 `-l` 搜索顺序问题。zlib 同理：MinGW 一般不带 -lz，
-         缺了就链接失败；本仓 C 产物用到 zlib 的部分走 TCC 内建，不在这里加。 */
+         绕开 MinGW 的 `-l` 搜索顺序问题。
+       ★zlib 已从构建链移除（2026-12-29）：本仓 C 运行时/生成 C 无任何
+       zlib API 或类型引用，`-lz` 与 `#include <zlib.h>` 都是历史残留。 */
      /* 生成的 C 代码 `#include "bscc_runtime.h"`，该头在 **bootcompiler/** 下。
         原来这里写 `-Icompiler`：**目录名少了个 boot，而且是相对 cwd 的** ——
         只要在不在项目根调用、或目录名不叫 compiler，这条后端必然失败。
@@ -6443,11 +6444,11 @@ static int exec_compiler(const char *cf, const char *of, BackendType backend, co
         snprintf(inc_dir, sizeof(inc_dir), "%s/bootcompiler", bscc_bin_dir);
         if (backend == BACKEND_GCC) {
             char *a[] = {(char*)compiler, "-O2", "-w", "-Wno-error=incompatible-pointer-types", "-I", inc_dir,
-                         "-o", (char*)of, (char*)cf, "-lm", "-lz", "-ltcc", "-ldl", "-lpthread", NULL};
+                         "-o", (char*)of, (char*)cf, "-lm", "-ltcc", "-ldl", "-lpthread", NULL};
             execvp(compiler, a);
         } else {
             char *a[] = {(char*)compiler, "-I", inc_dir, "-o", (char*)of, (char*)cf,
-                         "-lm", "-lz", "-ltcc", "-ldl", "-lpthread", NULL};
+                         "-lm", "-ltcc", "-ldl", "-lpthread", NULL};
             execvp(compiler, a);
         }
         fprintf(stderr, "无法执行编译器\n"); exit(127);
@@ -6669,9 +6670,9 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
      * 路径可由 bin/<name>.json 的 libtcc_static 覆盖（空 = 用本机默认）；
      * 那个字段此前**从未被读过**，而路径是写死的（§78.2）。 */
 #ifdef _WIN32
-    /* Windows 的 TCC 链接需要的是**系统导入库**，不是 -lm/-lz/-ldl/-lpthread
-     * —— 后四个在 Windows 上根本不存在（libm 并入 CRT、zlib 不随系统、
-     * 没有 libdl、线程在 kernel32）。仓库 tcc/lib/ 下正好备了四个 .def：
+    /* Windows 的 TCC 链接需要的是**系统导入库**，不是 -lm/-ldl/-lpthread
+     * —— 后三个在 Windows 上根本不存在（libm 并入 CRT、没有 libdl、
+     * 线程在 kernel32）。仓库 tcc/lib/ 下正好备了四个 .def：
      * kernel32 / msvcrt / user32 / gdi32。前两个是 CRT 与内核，
      * 后两个是 bscc_runtime.h 的 GUI 段（BeginPaint / CreateWindowExA …）
      * 要的 —— 少任何一个，链接期就报一串
@@ -6689,7 +6690,6 @@ static int compile_with_tcc(CompilerContext *ctx, const char *c_code, const char
     tcc_add_library(s, "ws2_32");
 #else
     tcc_add_library(s, "m");
-    tcc_add_library(s, "z");
     tcc_add_library(s, "dl");
     tcc_add_library(s, "pthread");
 #endif

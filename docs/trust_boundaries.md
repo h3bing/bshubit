@@ -55,7 +55,7 @@ extern 域粗分（2026-12-21，取数命令见 §五）：`ptr` 34 · `tcc` 15 
 下面的机器可读块由 `tests/tools/trust_inventory.py` 重算比对（`tests/trust_boundaries.sh` 是它的门）：
 
 <!-- trust-inventory:begin -->
-extern_total=218
+extern_total=221
 accept=1
 alloc=1
 arena=3
@@ -66,6 +66,7 @@ bind=1
 bytes=1
 calloc=1
 chdir=1
+chmod=1
 clip=2
 close=1
 closedir=1
@@ -145,7 +146,7 @@ socket=1
 spawn=2
 sqrt=1
 srand=1
-stat=2
+stat=3
 stderr=1
 stdin=1
 stdout=1
@@ -161,6 +162,7 @@ system=1
 tcc=15
 thread=2
 time=5
+trust=1
 unlink=1
 waitpid=1
 win=13
@@ -197,7 +199,21 @@ x11=9
 4. 等级只能按**整条链最弱一环**记；想升到 X，必须指出具体门禁与它覆盖的输入面。
 5. 本表暂不进门禁（`plans/` 与 `docs/` 都不在 `scan.sh` 白名单）；后续接 `tests/trust_sync.sh` 后再改这条。
 
-## 五、最近一次读数（2026-12-21）
+## 五、最近一次读数（2026-12-29）
+
+```bash
+wc -l bootcompiler/compiler.c bootcompiler/bscc_runtime.h
+# 7769 bootcompiler/compiler.c
+# 5599 bootcompiler/bscc_runtime.h
+grep -c '^extern fn' bootcompiler/runtime.bs          # 221
+sed -n '/^GATES=(/,/^)/p' tests/all_gates.sh | grep -c '^  "'
+# 66
+bash tests/run.sh                                    # 未跑全量（本轮只做单案复跑）
+```
+
+> 2026-12-21 的读数见下方；两段并存是为了让「数字随日期变」可见，不覆盖历史。
+
+### 2026-12-21（历史）
 
 ```bash
 wc -l bootcompiler/compiler.c bootcompiler/bscc_runtime.h

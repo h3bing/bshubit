@@ -13,17 +13,16 @@
 | C 编译器 | **tcc**（默认）/ GCC ≥ 9 / MinGW-w64 GCC ≥ 12 | 编译 `bootcompiler/compiler.c`（`make` 默认用 tcc；`make CC=gcc` 换回 GCC） | `make` 直接失败 |
 | GNU Make | 3.81+（Windows 用 `mingw32-make`） | 构建驱动 | — |
 | **libtcc** | **0.9.27**（行为锚定此版本） | 内嵌 C 后端（JIT / EXE 输出） | `fatal error: libtcc.h: No such file` |
-| zlib | 1.2.11+ | 压缩域与 `-lz` 链接 | `cannot find -lz` |
 | bash | 4.x+ | **仅测试**需要（`tests/*.sh`） | `make test` 失败 |
 
 ### Linux
 
 ```bash
-sudo apt install tcc libtcc-dev zlib1g-dev   # 默认构建链（tcc）
+sudo apt install tcc libtcc-dev   # 默认构建链（tcc）
 sudo apt install build-essential            # 仅当 make CC=gcc 时需要
 ```
 
-`Makefile` 默认 `TCC_INC=/usr/include/tcc`、`TCC_LIBS=-ltcc -ldl -lm -lz`。
+`Makefile` 默认 `TCC_INC=/usr/include/tcc`、`TCC_LIBS=-ltcc -ldl -lm -lpthread`。
 若发行版路径不同，用环境变量覆盖：`BSCC_TCC_LIB` / `BSCC_TCC` / `BSCC_GCC`。
 
 ### Windows
@@ -56,10 +55,10 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 | **Pillow** | 9.x+ | `make_*_fixtures.py`、`jpeg_*_ref.py`（夹具与外部裁判） | 图像族夹具无法重生成（**金标已入库，跑门禁本身不需要**） |
 | **google.protobuf** | 4.x+ | `make_proto_fixtures.py` | 同上 |
 | **cryptography** | 3.x+ | `tests/pki_gen.py` | TLS 证书链夹具 |
-| **python 包 lz4** | 任意（提供 `lz4.frame`） | `lz4_bzip2_roundtrip` 的 B 段（本仓 LZ4 帧 encode 产物交 `lz4.frame.decompress` 解开——**活体外部裁判**，金标替代不了） | 该案 B 段红（2026-11-14 实测 `ModuleNotFoundError`；Windows 侧 `pip install lz4` 即修） |
-| gzip 二进制 | 任意 | `gzip_roundtrip` A 段（unix 侧外部裁判） | **仅 unix 需要系统 gzip**；Windows 侧该案已改用 python3 stdlib gzip 当裁判（README §2.4b「python3 zlib」同族，bug.md §291） |
+| **python 包 lz4** | 任意（提供 `lz4.frame`） | **仅** `make_lz4_bzip2_fixtures.py` 重生成夹具时需要；跑 `lz4_bzip2_roundtrip` **不需要**（B 段已换纯 Python `tests/tools/lz4_ref.py`，2026-12-29） | 夹具无法重生成（金标已入库，跑门禁不受影响） |
+| gzip 二进制 | — | **已消除**：`gzip_roundtrip` 统一用 `tests/tools/gzip_ref.py`（Python stdlib gzip），2026-12-29 | — |
 | libjpeg-turbo | **3.2**，且需 `-DWITH_12BIT=1` 另编一份 | 12-bit / 算术 / 无损 JPEG 的**独立裁判** | 那些档位无法与外部裁判对拍 |
-| curl | 任意 | `bench.sh`、`agent_*_roundtrip.sh` | 基准/联机门禁跳过 |
+| curl | — | **已消除**：测试的就绪轮询/ POST 改用 `tests/tools/http_ready.py` / `http_post.py`（Python stdlib urllib），2026-12-29 | — |
 | **libX11**（`.so.6`） | 任意 | GUI 真窗口门禁（`gui_selfplay` / `gui_x11_key` / `gui_x11_clip` / `bsclient_pages` 的窗口路径）——运行期 `dlopen`，构建不需要 | 这些门禁无法开窗（无头出图仍可跑） |
 | xvfb-run / Xvfb | 任意 | 同上：没有 `DISPLAY` 时 GUI 门禁自己借 `xvfb-run -a` 起真 X 服务 | 同上（有真显示时可不用） |
 
@@ -78,9 +77,11 @@ TCC 运行时**随仓库提供**（`tcc/`），不需要单独安装：
 | macOS | ⚠️ 源码有 `__APPLE__` 分支（`_NSGetExecutablePath`） | ❌ | **未验证** |
 | Android / 鸿蒙 | ❌ | ❌ | 仅「设计上可扩展」，无任何实测 |
 
-平台差异的已知桩（`bscc_runtime.h`）：Windows 侧 `fork/exec/waitpid`、`cond/sem`、
-`epoll`、`mmap`、`shm`、`termios raw` 均返回 `-1`；`hub_dir_is_dir` 恒 `0`
-（**导致 agent 的代码索引只看得见顶层目录**）。逐条见 `plans/release_readiness.md`。
+平台差异（`bscc_runtime.h`）：Windows 侧 `fork`/`setsid` 返回 `-1`（Windows 无
+fork/会话，`fork` 有 `hub_spawn_io` 替代路径）；`execvp` 已用 `CreateProcess` +
+继承 std 句柄 + 等待模拟（2026-12-29，`bs serve` 可用）；`cond/mutex/waitpid`/
+`dir_is_dir` 均为真实现。`epoll`/`mmap`/`shm`/`termios` **不在 `runtime.bs`**
+（BS 侧不可达），`sem` 是无创建入口的待接线 API。逐条见 `docs/platform_stubs.md`。
 
 ---
 
