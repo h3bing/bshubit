@@ -652,6 +652,22 @@
   kill switch 只放只读；`bsagent --autonomy/--kill-switch` 已接。
   `autonomy` 31 条 + `autonomy_guard` 14 条 PASS。**仍缺**：预算/回滚接线。
 
+### [x] AUTO-P4-06 CLI 与 agent 功能对齐
+
+- **任务**：CLI 不能把 agent 已有能力挡在门外；新 agent flag / JSON-RPC 方法
+  必须能从 CLI 走到。
+- **完成（2026-12-29，live 实测）**：
+  - `bs rpc <method> [params_json]`：真起 `bsagent`、走同一条 ACP 通道、
+    原样打印响应；缺方法回 2，方法失败（如 `-32601`）回 3。覆盖 `idle/pick`、
+    `session/resume`、`system/health` 等此前只能手写 stdio 帧的方法。
+  - `bs <cmd> ... -- <bsagent 参数>`：`--` 之后原样进 argv，新 flag 不必再在
+    `bs_cli.bs` 抄一遍（`--autonomy`/`--kill-switch`/`--idle-max` 已验）。
+  - 修 `--ws`/`--store` 相对路径：`bsagent` 启动时 `hub_path_abs` 归一化，
+    否则 `read`/`write` 报「工作区未配置（需绝对路径）」（live 实测模型烧 3 轮后放弃）。
+- **验收**：`tests/cli_gate.sh` ③之八（rpc 三例 + 缺方法 rc）、③之九（`--` 透传
+  三项 + 带值参数）全 PASS；真 LongCat 读数见 `docs/live_bench.md` §五。
+- **关联**：`docs/live_bench.md`。
+
 ---
 
 ## 六、建议执行顺序（第一轮）
@@ -676,6 +692,7 @@
 - [x] README 交付形态对齐（D-65）
 - [x] `system/health` / `system/metrics`（AUTO-P0-04）
 - [x] 运行时依赖台账（AUTO-P0-08；220 extern 基线，新增判红）
+- [x] CLI 与 agent 功能对齐（AUTO-P4-06；`bs rpc` + `--` 透传 + 相对 ws 归一化）
 - [x] 行为验收门（AUTO-P0-05，魔数级；具体输出断言留 P1-01）
 - [x] 沙箱 Tier 1（AUTO-P0-06；Tier 2/3 留 P3-08）
 - [x] Task Contract `accept`（AUTO-P1-01；D-30 消账）
@@ -878,6 +895,12 @@
   案 14→15 条 PASS。实际切流/回滚执行仍缺。
 - **2026-12-29**：运行时依赖台账：220 个 extern 基线 + `runtime_deps.sh` 门禁
   （新增判红/移除 INFO/分类计数）+ `docs/RUNTIME_DEPS.md`；接进 `ci.sh --fast`。
+- **2026-12-29**：CLI 与 agent 对齐（AUTO-P4-06）。真 LongCat 实测发现：
+  相对 `--ws/--store` 会让 `read`/`write` 报「工作区未配置（需绝对路径）」，
+  模型烧 3 轮后放弃 ⇒ `bsagent` 启动时 `hub_path_abs` 归一化；agent 的
+  JSON-RPC 方法（idle/fix/audit/repair/session.resume）CLI 打不到 ⇒ 新增
+  `bs rpc <method> [params]`；新 flag 逐个抄 CLI 必漏 ⇒ 新增 `--` 原样转交。
+  `cli_gate.sh` ③之八/③之九 共 8 条 PASS；读数见 `docs/live_bench.md` §五。
 - **2026-12-29**：`hub_plugin_conformance` 能力包含检查；案 5 条 PASS。
 - **2026-12-29**：`hpr_remove` 卸载；`hub_plugin_registry` 案 9→11 条 PASS。
   实际动态加载/沙箱仍缺。

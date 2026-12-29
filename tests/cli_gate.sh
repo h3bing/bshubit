@@ -227,6 +227,34 @@ printf 'fn a_one() -> I32:\n    return 1\n' > "$CKBREPO/a.bs"
 "$BS" config set temperature 80 --account temp --user-root "$W_PE" >/dev/null 2>&1
 chk "config set temperature" "$("$BS" config get temperature --account temp --user-root "$W_PE" 2>/dev/null)" "80"
 
+# ---- ③之八 CLI 与 agent 方法表对齐：bs rpc 真起 bsagent、真发 JSON-RPC ----
+# 为什么要有它：CLI 以前只能 ask/sessions/show/...；idle/fix/audit/repair/
+# session/resume 这些 agent 能力只能手搓 JSON 打到 stdio。现在 `bs rpc <method>`
+# 走同一条 ACP 通道，门禁就判「方法真的到了 agent 并回了结果」，而不是只看 argv。
+RPCROOT="$W_PE/rpcroot"
+RPC=$("$BS" rpc system/health --account rpc --user-root "$RPCROOT" 2>/dev/null)
+printf '%s' "$RPC" | grep -q '"status":"ok"' \
+  && say "PASS: bs rpc system/health 回 ok" || { say "FAIL: bs rpc 没回 ok (got=$RPC)"; fail=1; }
+RPC2=$("$BS" rpc idle/pick '{"budget":100}' --account rpc --user-root "$RPCROOT" 2>/dev/null)
+printf '%s' "$RPC2" | grep -q '"item":null' \
+  && say "PASS: bs rpc idle/pick 带 params" || { say "FAIL: bs rpc params 没过去 (got=$RPC2)"; fail=1; }
+RPC3=$("$BS" rpc session/resume '{}' --account rpc --user-root "$RPCROOT" 2>/dev/null)
+printf '%s' "$RPC3" | grep -q '"count":0' \
+  && say "PASS: bs rpc session/resume 回 count" || { say "FAIL: session/resume 没回 count (got=$RPC3)"; fail=1; }
+"$BS" rpc >/dev/null 2>&1; chk "bs rpc 缺方法 rc" "$?" "2"
+"$BS" rpc no/such/method --account rpc --user-root "$RPCROOT" >/dev/null 2>&1; chk "bs rpc 错误帧 rc" "$?" "3"
+
+# ---- ③之九 `--` 之后原样转交 bsagent（新 flag 不必改 CLI） ----
+# 为什么要有它：agent 的 flag 会越来越多（--autonomy/--kill-switch/--idle-*/
+# --resume-once/...）。每加一个都在 CLI 里抄一遍必然漏；`--` 一次转交就能对齐。
+PASSARGS=$("$BS" serve --model m --host h --print-agent-args -- --autonomy 2 --kill-switch --idle-max 3 2>/dev/null)
+for f in --autonomy --kill-switch --idle-max; do
+    printf '%s\n' "$PASSARGS" | grep -qx -- "$f" \
+      && say "PASS: -- 透传 $f" || { say "FAIL: -- 没透传 $f"; fail=1; }
+done
+printf '%s\n' "$PASSARGS" | grep -qx -- '2' \
+  && say "PASS: -- 透传带值参数" || { say "FAIL: -- 没透传带值参数"; fail=1; }
+
 # ---- ④ 退出码 ----
 "$BS" nope >/dev/null 2>&1; chk "未知命令 rc" "$?" "2"
 "$BS" show nope >/dev/null 2>&1; chk "会话不存在 rc" "$?" "6"

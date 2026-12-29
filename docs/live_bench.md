@@ -103,3 +103,49 @@ live 档 review: 3/3 次收敛
 bash tests/bench.sh            # mock + socket 两档（离线，进 all_gates）
 bash tests/bench_live_owed.sh  # 判 last_live.txt 在不在（live 档是否量过且三档收敛）
 ```
+
+## 五、CLI ↔ agent 对齐的 live 实测（2026-12-29）
+
+用真 LongCat 端点（`api.longcat.chat/openai/v1/chat/completions`，模型
+`LongCat-2.6-Flash-Preview`）逐条打 CLI，量的是「CLI 这层会不会把 agent 的能力
+挡在门外」，读数如下。
+
+### 5.1 实测结果
+
+| 场景 | 命令形状 | 读数 | 结论 |
+|---|---|---|---|
+| 纯文本问答 | `bs ask "只回答两个字：可用" --goal read` | `status:0 turns:1 text:"可用"` | 通 |
+| 工具调用（read） | `bs ask "读取工作区 note.txt，只回复数字"` | 相对 `--ws` 时工具报「工作区未配置（需绝对路径）」，模型 3 轮后放弃；改绝对路径后 `turns:2 calls:1 text:"42"` | **发现 bug 并修**（见 5.2） |
+| 额度耗尽 | 同一端点、`--max-tokens 2000` | `rc=3`，`code=-21`，stderr 说「额度已尽（tokens）」 | 通（错误帧不再误报「连不上」） |
+| 任意 agent 方法 | `bs rpc system/health` | `{"result":{"status":"ok",...}}` | 通（新增命令） |
+| 带 params 的方法 | `bs rpc idle/pick '{"budget":100}'` | `{"result":{"status":"ok","item":null}}` | 通 |
+| 方法不存在 | `bs rpc no/such/method` | `error.code=-32601`，`rc=3` | 通（错误帧不再当成功） |
+| 新 agent flag | `bs serve ... -- --autonomy 2 --kill-switch` | argv 里原样出现 | 通（新增 `--` 转交） |
+
+### 5.2 真模型测出的三处不对齐（已修）
+
+1. **`--ws` / `--store` 给相对路径，工具链直接失效（已修）**
+   CLI 允许 `--ws .temp/live/ws`，但 `read`/`write` 的工作区围栏要求绝对路径，
+   于是模型拿到「工作区未配置（需绝对路径）」，烧 3 轮后放弃。修法：`bsagent`
+   启动时对 `AG_WS` / `AG_STORE` 做一次 `hub_path_abs` 归一化；CLI 与 agent 两侧
+   从此看同一个物理目录。门禁：`tests/cli_gate.sh` 的 `--store` 用例继续绿。
+
+2. **agent 的方法表 CLI 打不到（已修）**
+   `idle/pick`、`fix/lookup`、`audit/search`、`repair/start`、`session/resume` 这些
+   JSON-RPC 方法只能手写 stdio 帧。新增 `bs rpc <method> [params_json]`：走同一条
+   ACP 通道、真起 `bsagent`、真发方法、原样打印响应；缺方法回 `2`。
+   门禁：`cli_gate.sh` ③之八（health / idle/pick / session/resume / 缺方法 rc）。
+
+3. **新 flag 必须同时改 CLI（已缓解）**
+   每加一个 agent flag 都要在 `bs_cli.bs` 抄一遍，漏一个是静默的。新增
+   `bs <cmd> ... -- <bsagent 参数>`：`--` 之后的参数原样进 argv，不再逐个抄。
+   门禁：`cli_gate.sh` ③之九（`--autonomy` / `--kill-switch` / `--idle-max` / 带值参数）。
+
+### 5.3 能力边界（截至本次实测）
+
+- **能做**：单轮问答、带工具的多轮（read/write/bash/compile/run）、错误帧与额度
+  归因、任意 JSON-RPC 方法透出、新 flag 透传。
+- **仍受控**：工具需绝对工作区；`bash` 默认要审批（live 里被拒后模型会绕路）；
+  传输层 `rc=-53`（`LLM_ERR_EXCHANGE`）仍会直接终止该轮（D-45 残）。
+- **未量**：Windows 客户端路径、并发多会话、插件动态加载（见
+  `plans/autonomous_loop_todo.md` 的剩余项表）。

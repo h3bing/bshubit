@@ -894,3 +894,10 @@
 - 严重度: P1
 - 现状: 已消（2026-12-28）。根因两处：① `hub_notify_post_json` 只设 `Content-Length`、没设 `req.payload`，`hub_http_build_request` 只发头部不发 body；② `hub_notify_body_ok` 把 `json_decode` 的 IR model 强转成 `HubKV` 再 `hub_kv_free`，body 真发出去后即崩。修法：新增 `hub_http_send_raw_ex_addr` / `hub_http_send_raw_secure`，notify 自己拼 raw（含 body）发送；body_ok 改走 IR 取 status/errcode/retcode。`agent_control_plane` 第 9 档实测 webhook=True、本地 `notify_queue` unacked=1。
 - 消账: 已满足 —— `bash tests/agent_control_plane.sh` PASS（第 9 档 notify-tool）。
+
+## D-67 已消：CLI 与 agent 功能不对齐（相对 ws / 方法打不到 / 新 flag 要抄）（2026-12-29）
+
+- 登记: 2026-12-29
+- 严重度: P1
+- 现状: 已消（2026-12-29）。真 LongCat 端点（`api.longcat.chat`，`LongCat-2.6-Flash-Preview`）逐条打 CLI 实测出三处：① `--ws`/`--store` 给相对路径时 `read`/`write` 报「工作区未配置（需绝对路径）」，模型 3 轮后放弃 ⇒ `bsagent` 启动时 `hub_path_abs` 归一化；② `idle/pick`、`session/resume`、`system/health` 等 JSON-RPC 方法只能手写 stdio 帧 ⇒ 新增 `bs rpc <method> [params_json]`（缺方法 2、方法失败 3）；③ 每加一个 agent flag 都要在 `bs_cli.bs` 抄一遍，漏了静默 ⇒ 新增 `bs <cmd> ... -- <bsagent 参数>` 原样转交。读数与边界见 `docs/live_bench.md` §五。
+- 消账: 已满足 —— `bash tests/cli_gate.sh` ③之八/③之九（rpc 三例 + 缺方法/错误帧 rc + `--` 透传四项）PASS；`bash tests/run.sh =agent_host` PASS。
