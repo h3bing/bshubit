@@ -13,7 +13,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 143 | 28 | used | 8/8 | N | 0 | 27 | 0/0 | 7 | 无@score |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 132 | 12 | used | 8/8 | N | 8 | 12 | 0/3 | 17 | 无@score 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 38 | 6 | used | 8/8 | N | 6 | 6 | 0/4 | 3 | 无@score 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 916 | 45 | used | 8/8 | Y | 20 | 28 | 2/5 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 930 | 47 | used | 8/8 | Y | 20 | 29 | 2/6 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 220 | 19 | used | 8/8 | N | 15 | 3 | 0/0 | 22 | 无@score 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 177 | 16 | test-only | 8/8 | N | 12 | 2 | 0/0 | 15 | 无@score 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 105 | 8 | used | 8/8 | N | 4 | 3 | 0/1 | 15 | 无@score 零引用50% |
@@ -128,20 +128,20 @@
 | 126 | `L4-domain/codec/image/tiff.bs` | L4-domain/codec | 777 | 22 | used | 8/8 | N | 1 | 16 | 2/5 | 198 | 无@score |
 | 127 | `L4-domain/codec/video/anim_gif.bs` | L4-domain/codec | 620 | 11 | used | 7/8 | N | 1 | 9 | 2/3 | 162 | 头注-ai_keywords 无@score |
 | 128 | `L4-domain/codec/video/apng.bs` | L4-domain/codec | 774 | 12 | used | 7/8 | N | 1 | 9 | 2/3 | 160 | 头注-ai_keywords 无@score |
-| 129 | `L4-domain/codec/video/ass.bs` | L4-domain/codec | 518 | 13 | used | 8/8 | N | 1 | 11 | 1/2 | 97 | 无@score |
+| 129 | `L4-domain/codec/video/ass.bs` | L4-domain/codec | 513 | 12 | used | 8/8 | N | 1 | 10 | 0/1 | 97 | 无@score |
 | 130 | `L4-domain/codec/video/avi.bs` | L4-domain/codec | 1132 | 41 | used | 8/8 | N | 2 | 36 | 6/9 | 295 | 无@score |
 | 131 | `L4-domain/codec/video/mkv.bs` | L4-domain/codec | 2138 | 74 | used | 8/8 | N | 3 | 65 | 5/13 | 368 | 无@score TODO2 大文件 长函数368 |
 | 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2203 | 71 | used | 8/8 | N | 6 | 68 | 7/11 | 403 | 无@score 大文件 长函数403 |
 | 133 | `L4-domain/codec/video/srt.bs` | L4-domain/codec | 313 | 8 | used | 8/8 | N | 1 | 6 | 0/2 | 89 | 无@score |
 | 134 | `L4-domain/codec/video/timed_text.bs` | L4-domain/codec | 557 | 17 | used | 8/8 | N | 0 | 16 | 0/0 | 99 | 无@score |
-| 135 | `L4-domain/codec/video/ttml.bs` | L4-domain/codec | 644 | 18 | used | 8/8 | N | 1 | 15 | 1/2 | 94 | 无@score |
+| 135 | `L4-domain/codec/video/ttml.bs` | L4-domain/codec | 639 | 17 | used | 8/8 | N | 1 | 14 | 0/1 | 94 | 无@score |
 | 136 | `L4-domain/codec/video/vtt.bs` | L4-domain/codec | 347 | 8 | used | 8/8 | N | 1 | 6 | 0/2 | 84 | 无@score |
 | 137 | `L4-domain/compiler/codegen.bs` | L4-domain/compiler | 21 | 1 | entry | 7/8 | N | 1 | 0 | 0/0 | 2 | 头注-complexity 无@score 零引用100% |
 | 138 | `L4-domain/compiler/codegencore.bs` | L4-domain/compiler | 2651 | 82 | used | 6/8 | N | 0 | 29 | 0/1 | 240 | 头注-usage,complexity 无@score 大文件 |
 | 139 | `L4-domain/compiler/lexcore.bs` | L4-domain/compiler | 853 | 34 | used | 8/8 | N | 0 | 4 | 1/2 | 201 | 无@score |
 | 140 | `L4-domain/compiler/lexer.bs` | L4-domain/compiler | 182 | 3 | entry | 8/8 | N | 1 | 2 | 0/0 | 121 | 无@score |
-| 141 | `L4-domain/compiler/parser.bs` | L4-domain/compiler | 78 | 4 | entry | 7/8 | N | 1 | 2 | 1/1 | 34 | 头注-complexity 无@score |
-| 142 | `L4-domain/compiler/parsercore.bs` | L4-domain/compiler | 2277 | 113 | used | 7/8 | N | 4 | 55 | 1/3 | 122 | 头注-complexity 无@score TODO2 大文件 |
+| 141 | `L4-domain/compiler/parser.bs` | L4-domain/compiler | 74 | 3 | entry | 7/8 | N | 1 | 2 | 0/0 | 34 | 头注-complexity 无@score |
+| 142 | `L4-domain/compiler/parsercore.bs` | L4-domain/compiler | 2272 | 112 | used | 7/8 | N | 4 | 55 | 0/2 | 122 | 头注-complexity 无@score TODO2 大文件 |
 | 143 | `L4-domain/compiler/sema.bs` | L4-domain/compiler | 14 | 1 | entry | 7/8 | N | 1 | 0 | 0/0 | 2 | 头注-complexity 无@score 零引用100% |
 | 144 | `L4-domain/compiler/semacore.bs` | L4-domain/compiler | 4449 | 126 | used | 6/8 | N | 8 | 76 | 0/7 | 900 | 头注-usage,complexity 无@score 大文件 长函数900 |
 | 145 | `L4-domain/compression/hub_bzip2.bs` | L4-domain/compression | 639 | 5 | used | 8/8 | N | 2 | 4 | 0/0 | 507 | 无@score 长函数507 |
@@ -152,8 +152,8 @@
 | 150 | `L4-domain/crypto/hub_aes.bs` | L4-domain/crypto | 374 | 19 | used | 8/8 | N | 1 | 17 | 0/0 | 45 | 无@score TODO1 |
 | 151 | `L4-domain/crypto/hub_asn1.bs` | L4-domain/crypto | 439 | 21 | used | 8/8 | N | 5 | 19 | 0/0 | 77 | 无@score |
 | 152 | `L4-domain/crypto/hub_bn.bs` | L4-domain/crypto | 644 | 33 | used | 8/8 | N | 0 | 31 | 0/1 | 67 | 无@score |
-| 153 | `L4-domain/crypto/hub_chain.bs` | L4-domain/crypto | 555 | 17 | used | 8/8 | N | 1 | 17 | 2/3 | 121 | 无@score |
-| 154 | `L4-domain/crypto/hub_crerr.bs` | L4-domain/crypto | 46 | 0 | used | 8/8 | N | 0 | 0 | 0/0 | 0 | 无@score |
+| 153 | `L4-domain/crypto/hub_chain.bs` | L4-domain/crypto | 550 | 16 | used | 8/8 | N | 1 | 16 | 1/2 | 121 | 无@score |
+| 154 | `L4-domain/crypto/hub_crerr.bs` | L4-domain/crypto | 52 | 1 | used | 8/8 | N | 0 | 1 | 0/0 | 4 | 无@score |
 | 155 | `L4-domain/crypto/hub_gcm.bs` | L4-domain/crypto | 488 | 26 | used | 8/8 | N | 0 | 26 | 0/0 | 52 | 无@score |
 | 156 | `L4-domain/crypto/hub_hash.bs` | L4-domain/crypto | 185 | 10 | used | 8/8 | N | 7 | 5 | 0/0 | 22 | 无@score 零引用70% |
 | 157 | `L4-domain/crypto/hub_hkdf.bs` | L4-domain/crypto | 102 | 2 | used | 8/8 | N | 0 | 2 | 0/0 | 56 | 无@score |
@@ -166,7 +166,7 @@
 | 164 | `L4-domain/crypto/hub_rsapss.bs` | L4-domain/crypto | 160 | 3 | used | 8/8 | N | 0 | 3 | 0/0 | 94 | 无@score |
 | 165 | `L4-domain/crypto/hub_sha2.bs` | L4-domain/crypto | 538 | 23 | used | 8/8 | N | 0 | 19 | 0/1 | 54 | 无@score |
 | 166 | `L4-domain/crypto/hub_tls_session.bs` | L4-domain/crypto | 62 | 2 | used | 8/8 | N | 2 | 1 | 0/0 | 13 | 无@score 零引用100% |
-| 167 | `L4-domain/crypto/hub_trust.bs` | L4-domain/crypto | 574 | 26 | used | 8/8 | N | 2 | 24 | 2/4 | 84 | 无@score |
+| 167 | `L4-domain/crypto/hub_trust.bs` | L4-domain/crypto | 569 | 25 | used | 8/8 | N | 2 | 23 | 1/3 | 84 | 无@score |
 | 168 | `L4-domain/crypto/hub_x509.bs` | L4-domain/crypto | 603 | 11 | used | 8/8 | N | 1 | 10 | 1/1 | 207 | 无@score |
 | 169 | `L4-domain/crypto/sha1.bs` | L4-domain/crypto | 133 | 1 | used | 8/8 | N | 0 | 1 | 0/0 | 120 | 无@score |
 | 170 | `L4-domain/crypto/tls13_certverify.bs` | L4-domain/crypto | 294 | 9 | used | 8/8 | N | 1 | 9 | 0/0 | 52 | 无@score |
