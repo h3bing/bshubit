@@ -339,6 +339,8 @@
 - **完成（2026-12-28，工具计数摘要）**：`journal_tool_count` 按 key 前缀统计
   journal 里某工具的 tool_start 次数；`--idle-loop` 退出时另打一行
   `tools: write=.. edit=.. compile=.. run=.. bash=..`；`journal` 案 23→26 条 PASS。
+- **完成（2026-12-29，摘要正文）**：`journal_summary` 汇总五个工具的计数为
+  一行；`--idle-loop` 改用它；`journal` 案 26→27 条 PASS。
   **仍缺**：CPU 配额、更细的「改了什么」正文、信号优雅退出。
 
 ### [~] AUTO-P2-02 自修复闭环（D-31）
@@ -675,7 +677,7 @@
 - [x] 材质/UV/法线验收（AUTO-P1-05d）
 - [x] 多模态 `image_url`（AUTO-P1-07，D-27 消账）
 - [~] 长任务 journal + 状态机 + 幂等键 + 心跳（AUTO-P1-06；硬超时/自动重放仍缺）
-- [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop/--idle-max/--idle-max-tokens + 摘要行/工具计数（AUTO-P2-01；CPU 配额/详细摘要正文仍缺）
+- [~] 空闲调度器队列/选题/7 天模拟 + idle RPC + --idle-once/--idle-loop/--idle-max/--idle-max-tokens + 摘要行/工具计数/摘要正文（AUTO-P2-01；CPU 配额/更细摘要仍缺）
 - [~] 修复账本 + 四阶段状态机 + repair/start RPC（AUTO-P2-02；worktree/沙箱/自动闭环/回滚仍缺）
 - [~] 失败签名聚类/回查 + fix RPC（AUTO-P2-05；自动沉淀/画像接线仍缺）
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
