@@ -13,7 +13,7 @@
 | 11 | `L1-base/hub_ptr.bs` | L1-base | 143 | 28 | used | 8/8 | N | 0 | 27 | 0/0 | 7 | 无@score |
 | 12 | `L1-base/hub_ref.bs` | L1-base | 132 | 12 | used | 8/8 | N | 8 | 12 | 0/3 | 17 | 无@score 零引用67% |
 | 13 | `L1-base/hub_slot.bs` | L1-base | 38 | 6 | used | 8/8 | N | 6 | 6 | 0/4 | 3 | 无@score 零引用100% |
-| 14 | `L1-base/hub_text.bs` | L1-base | 888 | 43 | used | 8/8 | Y | 20 | 27 | 2/4 | 68 |  |
+| 14 | `L1-base/hub_text.bs` | L1-base | 916 | 45 | used | 8/8 | Y | 20 | 28 | 2/5 | 68 |  |
 | 15 | `L1-base/hub_value.bs` | L1-base | 220 | 19 | used | 8/8 | N | 15 | 3 | 0/0 | 22 | 无@score 零引用79% |
 | 16 | `L2-structure/hub_array.bs` | L2-structure | 177 | 16 | test-only | 8/8 | N | 12 | 2 | 0/0 | 15 | 无@score 零引用75% |
 | 17 | `L2-structure/hub_buffer.bs` | L2-structure | 105 | 8 | used | 8/8 | N | 4 | 3 | 0/1 | 15 | 无@score 零引用50% |
@@ -81,7 +81,7 @@
 | 79 | `L4-domain/codec/data/gltf.bs` | L4-domain/codec | 416 | 13 | used | 8/8 | N | 0 | 12 | 0/2 | 117 | 无@score |
 | 80 | `L4-domain/codec/data/hub_feather2.bs` | L4-domain/codec | 497 | 26 | test-only | 8/8 | N | 5 | 26 | 1/1 | 112 | 无@score TODO2 |
 | 81 | `L4-domain/codec/data/hub_orc.bs` | L4-domain/codec | 941 | 20 | test-only | 0/8 | N | 1 | 18 | 0/0 | 306 | 头注-title,layer,category,description,related,ai_keywords,usage,complexity 无@score 长函数306 |
-| 82 | `L4-domain/codec/data/mesh_formats.bs` | L4-domain/codec | 468 | 15 | used | 8/8 | N | 0 | 14 | 3/3 | 139 | 无@score |
+| 82 | `L4-domain/codec/data/mesh_formats.bs` | L4-domain/codec | 465 | 14 | used | 8/8 | N | 0 | 14 | 2/2 | 139 | 无@score |
 | 83 | `L4-domain/codec/data/msgpack.bs` | L4-domain/codec | 410 | 24 | test-only | 8/8 | N | 1 | 12 | 1/9 | 94 | 无@score |
 | 84 | `L4-domain/codec/data/parquet.bs` | L4-domain/codec | 131 | 5 | test-only | 8/8 | N | 1 | 3 | 0/1 | 43 | 无@score TODO2 |
 | 85 | `L4-domain/codec/data/proto_schema.bs` | L4-domain/codec | 1121 | 61 | test-only | 8/8 | N | 12 | 40 | 0/8 | 83 | 无@score |
@@ -102,9 +102,9 @@
 | 100 | `L4-domain/codec/document/lightweight_markup.bs` | L4-domain/codec | 385 | 12 | used | 8/8 | N | 0 | 10 | 2/5 | 70 | 无@score |
 | 101 | `L4-domain/codec/document/markdown.bs` | L4-domain/codec | 702 | 18 | used | 8/8 | N | 0 | 14 | 2/4 | 169 | 无@score |
 | 102 | `L4-domain/codec/document/md_variants.bs` | L4-domain/codec | 430 | 17 | used | 8/8 | N | 1 | 14 | 2/5 | 112 | 无@score |
-| 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 1003 | 56 | used | 8/8 | N | 0 | 24 | 4/8 | 54 | 无@score |
-| 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1687 | 70 | used | 8/8 | N | 9 | 54 | 4/15 | 153 | 无@score |
-| 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3978 | 113 | used | 8/8 | N | 6 | 102 | 4/9 | 220 | 无@score TODO1 大文件 |
+| 103 | `L4-domain/codec/document/mermaid.bs` | L4-domain/codec | 1001 | 55 | used | 8/8 | N | 0 | 24 | 3/7 | 54 | 无@score |
+| 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1665 | 69 | used | 8/8 | N | 9 | 53 | 3/14 | 153 | 无@score |
+| 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3956 | 112 | used | 8/8 | N | 6 | 101 | 3/8 | 220 | 无@score TODO1 大文件 |
 | 106 | `L4-domain/codec/document/ooxml_util.bs` | L4-domain/codec | 287 | 15 | used | 8/8 | N | 1 | 12 | 2/3 | 65 | 无@score |
 | 107 | `L4-domain/codec/document/pdf.bs` | L4-domain/codec | 5785 | 161 | used | 8/8 | N | 2 | 137 | 4/8 | 388 | 无@score TODO2 大文件 长函数388 |
 | 108 | `L4-domain/codec/document/roff.bs` | L4-domain/codec | 365 | 14 | used | 8/8 | N | 2 | 11 | 1/6 | 107 | 无@score TODO3 |
@@ -134,7 +134,7 @@
 | 132 | `L4-domain/codec/video/mp4.bs` | L4-domain/codec | 2203 | 71 | used | 8/8 | N | 6 | 68 | 7/11 | 403 | 无@score 大文件 长函数403 |
 | 133 | `L4-domain/codec/video/srt.bs` | L4-domain/codec | 313 | 8 | used | 8/8 | N | 1 | 6 | 0/2 | 89 | 无@score |
 | 134 | `L4-domain/codec/video/timed_text.bs` | L4-domain/codec | 557 | 17 | used | 8/8 | N | 0 | 16 | 0/0 | 99 | 无@score |
-| 135 | `L4-domain/codec/video/ttml.bs` | L4-domain/codec | 646 | 19 | used | 8/8 | N | 1 | 15 | 2/3 | 94 | 无@score |
+| 135 | `L4-domain/codec/video/ttml.bs` | L4-domain/codec | 644 | 18 | used | 8/8 | N | 1 | 15 | 1/2 | 94 | 无@score |
 | 136 | `L4-domain/codec/video/vtt.bs` | L4-domain/codec | 347 | 8 | used | 8/8 | N | 1 | 6 | 0/2 | 84 | 无@score |
 | 137 | `L4-domain/compiler/codegen.bs` | L4-domain/compiler | 21 | 1 | entry | 7/8 | N | 1 | 0 | 0/0 | 2 | 头注-complexity 无@score 零引用100% |
 | 138 | `L4-domain/compiler/codegencore.bs` | L4-domain/compiler | 2651 | 82 | used | 6/8 | N | 0 | 29 | 0/1 | 240 | 头注-usage,complexity 无@score 大文件 |
