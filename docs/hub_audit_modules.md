@@ -290,7 +290,7 @@
 | 288 | `L6-app/agent/bs_agent.bs` | L6-app/agent | 1117 | 55 | entry | 8/8 | N | 1 | 52 | 2/2 | 293 | 无@score |
 | 289 | `L6-app/agent/bs_cli.bs` | L6-app/agent | 1266 | 41 | entry | 8/8 | N | 2 | 39 | 3/4 | 132 | 无@score |
 | 290 | `L6-app/agent/catalog.bs` | L6-app/agent | 111 | 4 | used | 8/8 | N | 0 | 4 | 1/1 | 37 | 无@score |
-| 291 | `L6-app/agent/ckb/index.bs` | L6-app/agent | 2075 | 100 | used | 8/8 | N | 2 | 92 | 1/13 | 126 | 无@score 大文件 |
+| 291 | `L6-app/agent/ckb/index.bs` | L6-app/agent | 2075 | 100 | used | 8/8 | N | 2 | 92 | 1/12 | 126 | 无@score 大文件 |
 | 292 | `L6-app/agent/fix_ledger.bs` | L6-app/agent | 244 | 10 | used | 8/8 | N | 2 | 10 | 0/5 | 40 | 无@score |
 | 293 | `L6-app/agent/hub_agent.bs` | L6-app/agent | 176 | 9 | used | 8/8 | N | 6 | 6 | 0/0 | 22 | 无@score 零引用67% |
 | 294 | `L6-app/agent/hub_plugin.bs` | L6-app/agent | 170 | 7 | used | 8/8 | N | 1 | 7 | 1/1 | 32 | 无@score |
@@ -323,7 +323,7 @@
 | 321 | `L6-app/agent/mcp/videomcp_render.bs` | L6-app/agent | 1147 | 38 | used | 8/8 | N | 1 | 30 | 1/4 | 111 | 无@score |
 | 322 | `L6-app/agent/mcp/videomcp_tools.bs` | L6-app/agent | 973 | 17 | used | 8/8 | N | 0 | 15 | 0/1 | 248 | 无@score |
 | 323 | `L6-app/agent/media/image_gen.bs` | L6-app/agent | 184 | 8 | used | 8/8 | N | 0 | 8 | 2/2 | 54 | 无@score |
-| 324 | `L6-app/agent/memory/store.bs` | L6-app/agent | 950 | 51 | used | 8/8 | N | 9 | 47 | 3/16 | 72 | 无@score |
+| 324 | `L6-app/agent/memory/store.bs` | L6-app/agent | 944 | 50 | used | 8/8 | N | 9 | 46 | 2/15 | 72 | 无@score |
 | 325 | `L6-app/agent/memory/wire.bs` | L6-app/agent | 93 | 2 | used | 8/8 | N | 1 | 2 | 0/0 | 40 | 无@score 零引用50% |
 | 326 | `L6-app/agent/msg_log.bs` | L6-app/agent | 264 | 19 | used | 8/8 | N | 1 | 19 | 0/10 | 23 | 无@score |
 | 327 | `L6-app/agent/notify_queue.bs` | L6-app/agent | 387 | 22 | used | 8/8 | N | 2 | 22 | 2/6 | 37 | 无@score |
@@ -335,7 +335,7 @@
 | 333 | `L6-app/agent/session.bs` | L6-app/agent | 860 | 35 | used | 8/8 | N | 4 | 34 | 2/12 | 143 | 无@score TODO1 |
 | 334 | `L6-app/agent/skill.bs` | L6-app/agent | 259 | 11 | used | 8/8 | Y | 1 | 10 | 1/1 | 78 |  |
 | 335 | `L6-app/agent/subagent.bs` | L6-app/agent | 1210 | 60 | used | 8/8 | N | 5 | 60 | 2/15 | 93 | 无@score |
-| 336 | `L6-app/agent/task_tree.bs` | L6-app/agent | 1416 | 81 | used | 8/8 | N | 13 | 77 | 1/10 | 75 | 无@score |
+| 336 | `L6-app/agent/task_tree.bs` | L6-app/agent | 1412 | 80 | used | 8/8 | N | 13 | 76 | 0/9 | 75 | 无@score |
 | 337 | `L6-app/agent/tool_args.bs` | L6-app/agent | 141 | 7 | used | 8/8 | N | 1 | 7 | 0/1 | 27 | 无@score |
 | 338 | `L6-app/agent/tool_ctx.bs` | L6-app/agent | 597 | 43 | used | 8/8 | N | 2 | 43 | 0/23 | 31 | 无@score |
 | 339 | `L6-app/agent/tool_guard.bs` | L6-app/agent | 655 | 22 | used | 8/8 | N | 3 | 17 | 0/0 | 148 | 无@score |
@@ -376,8 +376,8 @@
 | 374 | `L6-app/gui/bs_client.bs` | L6-app/gui | 617 | 8 | entry | 8/8 | N | 1 | 7 | 1/2 | 288 | 无@score |
 | 375 | `L6-app/gui/bsagent_client.bs` | L6-app/gui | 482 | 21 | entry | 7/8 | N | 2 | 16 | 0/1 | 124 | 头注-ai_keywords 无@score |
 | 376 | `L6-app/gui/bsclient.bs` | L6-app/gui | 2499 | 87 | entry | 8/8 | N | 1 | 64 | 1/5 | 211 | 无@score 大文件 |
-| 377 | `L6-app/gui/gui_app.bs` | L6-app/gui | 2068 | 101 | used | 8/8 | N | 5 | 45 | 1/3 | 322 | 无@score 大文件 长函数322 |
-| 378 | `L6-app/gui/gui_demo_tabs.bs` | L6-app/gui | 2123 | 41 | entry | 8/8 | N | 1 | 28 | 3/4 | 755 | 无@score 大文件 长函数755 |
+| 377 | `L6-app/gui/gui_app.bs` | L6-app/gui | 2063 | 100 | used | 8/8 | N | 5 | 44 | 0/2 | 322 | 无@score 大文件 长函数322 |
+| 378 | `L6-app/gui/gui_demo_tabs.bs` | L6-app/gui | 2117 | 40 | entry | 8/8 | N | 1 | 27 | 2/3 | 755 | 无@score 大文件 长函数755 |
 | 379 | `L6-app/gui/gui_window.bs` | L6-app/gui | 309 | 19 | used | 8/8 | N | 9 | 15 | 0/8 | 80 | 无@score |
 | 380 | `L6-app/gui/ui_event.bs` | L6-app/gui | 130 | 5 | used | 7/8 | N | 1 | 4 | 0/1 | 26 | 头注-ai_keywords 无@score |
 | 381 | `core.bs` | core | 426 | 4 | used | 8/8 | N | 2 | 1 | 0/0 | 132 | 无@score TODO1 零引用50% |
