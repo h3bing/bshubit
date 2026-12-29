@@ -1090,6 +1090,7 @@ L6-app/agent/
   autonomy.bs            # P2-06 自治等级：L0–L4 策略表（读/写/执行/出网/合并/部署 → allow/ask/deny）+ kill switch；越级一律 deny；tool_guard 已接（DENY 直接拒、ASK 强制审批）；bsagent --autonomy/--kill-switch
   tool_package.bs        # P2-03 自扩展工具包：manifest 格式与静态校验（name/version/entry/test/risk/approval/effects/progress + 路径越界）+ tool_package_name/risk 注册前取字段；不编译/不注册
   tool_package_registry.bs # P2-03 工具包登记：先过 validate 再写 <store>/<account>/tool_packages.jsonl；按 name 查最近一条；重名拒绝
+  tool_package_check.bs  # P2-03 工具包编译/测试：validate 后对 entry/test 各跑一次 --check（proc_capture + timeout/mem）
   manifest_util.bs       # 工具包/插件共用的 manifest 判据：名字/语义版本/相对路径/文件存在性/枚举
   hub_plugin.bs          # P2-04 hub 插件合同：manifest（name/version/abi/entry/capabilities/risk）静态校验 + hub_plugin_caps 能力发现；不加载/不执行
   # P3 已落地（索引底座 + 整树扫描 + L0 地图 + L1 两件检索工具）
