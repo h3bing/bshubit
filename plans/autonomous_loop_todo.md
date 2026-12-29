@@ -396,7 +396,11 @@
   validate 后对 entry/test 各跑一次 `--check --quiet`（`proc_capture` +
   timeout/mem），两步都 0 才过；`tool_package_check` 案 5 条 PASS（好包、
   坏 entry、坏 test、坏 manifest、无 cc）。
-  **仍缺**：灰度/回滚、MCP/skill 同形。
+- **完成（2026-12-29，灰度/回滚状态）**：新增 `tool_package_canary.bs`：
+  每账户 `<store>/<account>/tool_canary.jsonl`，记录 name→canary/stable/
+  rolled_back 的最近状态；`tpc_set` 追加、`tpc_get` 从后往前取、`tpc_count`；
+  `tool_package_canary` 案 10 条 PASS。
+  **仍缺**：真正切流量/回滚执行、MCP/skill 同形。
 
 ### [~] AUTO-P2-04 hub 插件合同
 
@@ -663,7 +667,7 @@
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
-- [~] 自扩展工具包 manifest 校验 + 注册前取字段 + 登记 + 编译/测试（AUTO-P2-03；灰度/回滚仍缺）
+- [~] 自扩展工具包 manifest 校验 + 注册前取字段 + 登记 + 编译/测试 + 灰度/回滚状态（AUTO-P2-03；实际切流/回滚执行仍缺）
 - [~] hub 插件 manifest 合同 + 能力发现（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [x] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级/actor（AUTO-P4-02；D-66 已消）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once + 僵尸回收（AUTO-P3-01；信号优雅退出仍缺）
@@ -816,7 +820,9 @@
 - **2026-12-29**：`tool_package_registry` 登记/按 name 查找/重名拒绝；
   `tool_package_registry` 案 8 条 PASS。
 - **2026-12-29**：`tool_package_check` 对 entry/test 各跑一次 `--check`；
-  `tool_package_check` 案 5 条 PASS。灰度/回滚仍缺。
+  `tool_package_check` 案 5 条 PASS。
+- **2026-12-29**：`tool_package_canary` 灰度/回滚状态；案 10 条 PASS。
+  实际切流/回滚执行仍缺。
 - **2026-12-28**：`nq_dup_global` / `nq_add_unique_global` 跨账户去重；
   `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。
 - **2026-12-28**：`audit_append` 加 actor；host 传账户名；`audit` 案 18→19 条
