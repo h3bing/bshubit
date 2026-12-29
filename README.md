@@ -221,7 +221,7 @@ sudo supervisorctl reread && sudo supervisorctl update
 
 ```bash
 make test   # 卫生扫描 + 静态扫描 + 金标回归 + 健壮性（含全量金标，长跑）
-make gates  # 一键门禁 61 道（bash tests/all_gates.sh，道数以 GATES 数组现算；历史读数：2026-12-14 41 道 66 分 59.1 秒、2026-12-20 D-37 起 42 道；2026-12-28 现算 61 道）
+make gates  # 一键门禁 67 道（bash tests/all_gates.sh，道数以 GATES 数组现算；历史读数：2026-12-14 41 道 66 分 59.1 秒、2026-12-20 D-37 起 42 道；2026-12-28 现算 61 道、2026-12-29 现算 67 道）
 make ci     # CI 入口，默认快档约 1 分钟；CI_MODE=--full 切全量
 # Windows 原生驱动器（GitHub 的 windows job 同一条）：
 powershell -File tests\run.ps1 -TempRedirect

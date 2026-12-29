@@ -167,7 +167,7 @@ python3 tests/tools/l46_idle.py --report
 bash tests/module_score_gate.sh
 ```
 
-> 硬门禁（`scan.sh` / `syntax_surface.sh` / `runtime_*` / `module_score_gate.sh`）已在 `tests/all_gates.sh` 的 66 道里；
+> 硬门禁（`scan.sh` / `syntax_surface.sh` / `runtime_*` / `module_score_gate.sh`）已在 `tests/all_gates.sh` 的 67 道里；
 > 本文件的 A/B/C/D 指标是**目标层**，硬门禁是**判据层**，两者不重复。
 
 ---

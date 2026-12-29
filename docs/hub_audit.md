@@ -435,13 +435,14 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 8. **风格统一**：`//`→`#`（2 文件 35 行）；`@layer` 统一为 `L4-domain/<sub>` / `L5-pipe` / `L6-app/<sub>`（67 个）；容器前缀统一（`deque_*`/`heap_*` 是否加 `hub_`）；`hub_heap` 改名或加头注说明"不是 allocator"。
 9. **TODO 清理**：99 处 / 40 模块，至少把"未实现/占位"与"已知限制"分开标注；`gui_fontset`(22)、`arrow_encode2`(10) 优先。
-10. **加 `hub_audit` 门禁**（基线化，不追溯）：`reach` 的 test-only/orphan 数、精确重复簇数、头注 8/8、`@score` 覆盖率、used-only 子域 SCC、`//` 行数，任一恶化判红。
+10. ~~**加 `hub_audit` 门禁**~~：**已加**（`tests/hub_audit_gate.sh`，2026-12-29）：子域 SCC 空、反向边 0、orphan 0、test-only ≤59、头注 ≥356、@score ≥10、精确/结构重复 ≤92/292、近重复 ≤15、块 ≤198；只许变好。
 
 ---
 
 ## 7. 复算
 
 ```bash
+bash tests/hub_audit_gate.sh                      # 基线门禁（只许变好）
 python3 tests/tools/hub_audit.py                  # 摘要（层/子域/可达/重复/风格）
 python3 tests/tools/hub_audit.py --json /tmp/hub.json
 python3 tests/tools/hub_audit.py --modules docs/hub_audit_modules.md

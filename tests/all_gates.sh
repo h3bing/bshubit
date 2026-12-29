@@ -40,6 +40,7 @@
 #   syntax_surface.sh       语法面基线（2026-12-29 加）：关键字表三方对表（C compiler.c / BS lexcore.bs / tests/data/syntax_keywords.txt），并钉住规范「关键字（N 个）」与上下文关键字 union 不占保留字名额 〔上限 60 秒〕
 #   skill_docs_gate.sh      技能文档基线（2026-12-29 加）：`.agent/skills/*.md` 与基线/索引/注册表工具名对表；首行 allowed_tools 合法、正文非空、无孤儿 〔上限 60 秒〕
 #   module_score_gate.sh    模块评分门禁（2026-12-29 加）：@score 四维格式/范围/证据一致性 + 试点覆盖；rubric 见 docs/module_score.md 〔上限 60 秒〕
+#   hub_audit_gate.sh       Hub 分层审计基线（2026-12-29 加）：子域 SCC 空 / 反向边 0 / orphan 0 / test-only ≤59 / 头注 ≥356 / @score ≥10 / 重复簇 ≤92·292 / 近重复 ≤15 / 块 ≤198；只许变好 〔上限 120 秒〕
 #   agent_llm_wired_stdio.sh 已接端点的 prompt 腿（2026-11-03 加，bug.md §289）：本地 mock 记请求体里的 model，钉住 argv 接线在 arena 复位后不发歪、不段错误 〔上限 330 秒〕
 #   agent_control_plane.sh 控制面端到端（2026-12-25 加）：真 bin/bsagent + 本地 mock LLM；prompt 跑 bash sleep 时发 session/cancel 必须回 -76；mcp 审批发 session/request_permission，客户端 allow 后工具执行、status=0 〔上限 120 秒〕
 #   mcp_config.sh          MCP 多服务器配置（2026-12-25 加）：bsagent.json 的 mcpServers 起两个 mock 服务器，stderr 必须出现两个名字与“2 个服务器” 〔上限 120 秒〕
@@ -315,6 +316,7 @@ GATES=(
   "syntax_surface.sh:语法面基线:60"
   "skill_docs_gate.sh:技能文档基线:60"
   "module_score_gate.sh:模块评分门禁:60"
+  "hub_audit_gate.sh:Hub 分层审计:120"
   "agent_llm_wired_stdio.sh:已接端点的 prompt 腿:330"
   "agent_control_plane.sh:控制面取消与审批:120"
   "mcp_config.sh:MCP 多服务器配置:120"

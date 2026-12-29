@@ -538,6 +538,46 @@ def write_modules(mods, out):
         f.write("\n".join(rows) + "\n")
 
 
+def check(mods, graph, ex, st, pairs, blocks, sub_all, sub_used):
+    """基线门禁：只许变好，不许变坏（2026-12-29 读数）。"""
+    upward = sum(1 for p, m in mods.items() for q in graph[p]
+                 if LAYER_NO.get(layer_of(q), 0) > LAYER_NO.get(m["layer"], 0))
+    orphan = sum(1 for m in mods.values() if m["reach"] == "orphan")
+    test_only = sum(1 for m in mods.values() if m["reach"] == "test-only")
+    header8 = sum(1 for m in mods.values() if m["header8"])
+    score = sum(1 for m in mods.values() if m["score_ok"])
+    failures = []
+
+    def expect(ok, msg):
+        if not ok:
+            failures.append(msg)
+
+    expect(not sub_all, f"全量子域 SCC 非空: {sub_all}")
+    expect(not sub_used, f"used-only 子域 SCC 非空: {sub_used}")
+    expect(upward == 0, f"上层→下层反向边 {upward} 条")
+    expect(orphan == 0, f"orphan 模块 {orphan} 个（基线 0）")
+    expect(test_only <= 59, f"test-only 模块 {test_only} 个（基线 ≤59）")
+    expect(header8 >= 356, f"头注 8/8 模块 {header8} 个（基线 ≥356）")
+    expect(score >= 10, f"@score 模块 {score} 个（基线 ≥10）")
+    expect(len(ex) <= 92, f"精确重复簇 {len(ex)} 个（基线 ≤92）")
+    expect(len(st) <= 292, f"结构重复簇 {len(st)} 个（基线 ≤292）")
+    expect(len(pairs) <= 15, f"近重复对 {len(pairs)} 对（基线 ≤15）")
+    expect(len(blocks) <= 198, f"跨文件 6 行块 {len(blocks)} 个（基线 ≤198）")
+
+    print(f"modules={len(mods)} orphan={orphan} test-only={test_only} "
+          f"header8={header8} score={score}")
+    print(f"exact={len(ex)} struct={len(st)} near={len(pairs)} blocks={len(blocks)} "
+          f"upward={upward}")
+    print(f"subdomain SCC all={sub_all} used={sub_used}")
+    if failures:
+        for msg in failures:
+            print(f"!! {msg}")
+        print("RESULT: FAIL")
+        return 1
+    print("RESULT: PASS")
+    return 0
+
+
 def main():
     mods, graph, fanin, sccs = build()
     ex, st = clusters(mods)
@@ -547,6 +587,8 @@ def main():
     sub_all = subdomain_sccs(mods, graph, False)
     sub_used = subdomain_sccs(mods, graph, True)
     args = sys.argv[1:]
+    if "--check" in args:
+        sys.exit(check(mods, graph, ex, st, pairs, blocks, sub_all, sub_used))
     if "--json" in args:
         out = args[args.index("--json") + 1]
         data = {
