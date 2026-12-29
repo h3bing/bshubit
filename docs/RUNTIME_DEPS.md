@@ -15,7 +15,7 @@
 
 ## 当前读数
 
-`bootcompiler/runtime.bs` 共 **222** 个 `extern fn`，基线清单在
+`bootcompiler/runtime.bs` 共 **223** 个 `extern fn`，基线清单在
 `tests/data/runtime_externs.txt`，由 `tests/runtime_deps.sh` 对表：
 
 - **新增 extern 判红**（要求先给「为什么不能 BS 实现」，且名字必须出现在本文件里）；
@@ -26,6 +26,8 @@
 > 它不是「可 BS 化」对象，见下表「OS 边界」一节。
 >
 > 221 → 222 的新增是 `hub_recv_timeout`（OS 边界：socket 收包超时；`hub_dns` 用它把 2 秒超时收进 C，避免 UDP 黑洞把调用方拖死）。
+>
+> 222 → 223 的新增是 `hub_is_windows`（OS 边界：平台判定；把 `proc_is_windows` / `tool_is_windows` 的 BS 侧字符串比较收进 C，D-68 同一口径）。
 
 按前缀的粗分类：
 
@@ -38,7 +40,7 @@
 | `hub_gdi_*` | 3 | GDI 绘制 | 否，OS |
 | `hub_clip_*` | 2 | 剪贴板 | 否，OS |
 | `hub_mutex_*` / `hub_cond_*` / `hub_sem_*` / `hub_thread_*` | 13 | 线程同步 | 否，OS |
-| 其余 | 133 | 内存/字符串/文件/socket/时间/数学/进程 | 多数否；少数纯算法可 BS 化 |
+| 其余 | 134 | 内存/字符串/文件/socket/时间/数学/进程 | 多数否；少数纯算法可 BS 化 |
 
 ## 一、已评估：OS 边界，保留（2026-12-29）
 
@@ -81,7 +83,7 @@
 **结论**：22/22 已逐条处置，**当前 0 个可安全迁移**。这不是「遗漏」，是三条硬约束的交集：
 ① codegen 会生成其中一部分调用（`string*`/`str_eq`）；② 需要全局可变态（`rand`）；
 ③ Windows 编码语义（`file_*`，见上一节）。因此 **C5 的「递减」目标本轮不成立**，
-运行时维持 222；后续若要再减，先解决这三条（改 codegen → 重新 bootstrap，或给 BS 加受控状态原语）。
+运行时维持 223；后续若要再减，先解决这三条（改 codegen → 重新 bootstrap，或给 BS 加受控状态原语）。
 
 ## 怎么用
 

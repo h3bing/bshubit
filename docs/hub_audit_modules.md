@@ -268,7 +268,7 @@
 | 266 | `L4-domain/system/hub_datetime.bs` | L4-domain/system | 69 | 10 | used | 8/8 | N | 9 | 2 | 0/0 | 9 | 无@score 零引用90% |
 | 267 | `L4-domain/system/hub_file.bs` | L4-domain/system | 235 | 15 | used | 8/8 | N | 6 | 12 | 0/1 | 35 | 无@score |
 | 268 | `L4-domain/system/hub_linebuf.bs` | L4-domain/system | 118 | 7 | used | 8/8 | N | 1 | 7 | 0/1 | 32 | 无@score |
-| 269 | `L4-domain/system/hub_process.bs` | L4-domain/system | 552 | 21 | used | 8/8 | N | 7 | 15 | 2/2 | 91 | 无@score |
+| 269 | `L4-domain/system/hub_process.bs` | L4-domain/system | 546 | 20 | used | 8/8 | N | 7 | 15 | 1/1 | 91 | 无@score |
 | 270 | `L4-domain/system/hub_thread.bs` | L4-domain/system | 102 | 13 | used | 8/8 | N | 2 | 13 | 0/0 | 21 | 无@score |
 | 271 | `L5-pipe/compile_pipe.bs` | L5-pipe | 534 | 25 | used | 8/8 | N | 1 | 20 | 0/1 | 38 | 无@score |
 | 272 | `L5-pipe/doc_pipe.bs` | L5-pipe | 446 | 18 | used | 8/8 | Y | 9 | 12 | 0/1 | 52 | 零引用50% |
@@ -349,7 +349,7 @@
 | 347 | `L6-app/agent/tools/registry.bs` | L6-app/agent | 194 | 3 | used | 8/8 | Y | 1 | 2 | 0/0 | 80 |  |
 | 348 | `L6-app/agent/tools/tool_anim.bs` | L6-app/agent | 122 | 2 | used | 8/8 | N | 0 | 2 | 0/0 | 91 | 无@score |
 | 349 | `L6-app/agent/tools/tool_bash.bs` | L6-app/agent | 89 | 1 | used | 8/8 | N | 0 | 1 | 0/0 | 59 | 无@score |
-| 350 | `L6-app/agent/tools/tool_common.bs` | L6-app/agent | 232 | 8 | used | 8/8 | N | 1 | 7 | 1/1 | 46 | 无@score |
+| 350 | `L6-app/agent/tools/tool_common.bs` | L6-app/agent | 229 | 7 | used | 8/8 | N | 1 | 7 | 0/0 | 46 | 无@score |
 | 351 | `L6-app/agent/tools/tool_compile.bs` | L6-app/agent | 421 | 11 | used | 8/8 | N | 0 | 11 | 0/0 | 74 | 无@score |
 | 352 | `L6-app/agent/tools/tool_context.bs` | L6-app/agent | 126 | 5 | used | 8/8 | N | 0 | 5 | 0/0 | 30 | 无@score |
 | 353 | `L6-app/agent/tools/tool_doc.bs` | L6-app/agent | 170 | 3 | used | 8/8 | N | 0 | 3 | 0/0 | 66 | 无@score |

@@ -1184,6 +1184,16 @@ static inline Ptr hub_platform(void) {
 #endif
 }
 
+/* 平台判定：C 侧唯一出处。BS 侧不比较 "windows" 字符串（D-68 同一口径）。
+ * 只回答「是不是 Windows」，不暴露平台名；其他平台差异仍由各 API 的 #ifdef 收口。 */
+static inline Bool hub_is_windows(void) {
+#ifdef _WIN32
+    return true;
+#else
+    return false;
+#endif
+}
+
 /* ================================================================
  * 字节操作 / 位操作
  * ================================================================ */

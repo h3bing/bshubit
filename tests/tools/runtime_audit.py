@@ -33,7 +33,7 @@ RULES = [
     ("文件/目录", r"^hub_(f(open|close|read|write|seek|tell|flush|getc|ileno|dopen)|read|write|open|dir|stat|chmod|chown|rename|unlink|rmdir|mkdir|chdir|realpath|file_|pipe_|close_fd|closedir|dup2|fd_|getc)"),
     ("进程/线程/同步", r"^hub_(fork|execvp|waitpid|kill|getpid|setsid|system|run_wait|spawn|exit|thread_|mutex_|cond_|sem_)"),
     ("网络", r"^hub_(socket|bind|listen|accept|connect|send|recv|shutdown|setsockopt|gethostbyname|htons|inet_addr|sys_)"),
-    ("时间/环境/ABI", r"^hub_(time_|sleep_|getenv|setenv|getcwd|platform|exe_|secure_random|argc|argv|args_|trust_)"),
+    ("时间/环境/ABI", r"^hub_(time_|sleep_|getenv|setenv|getcwd|platform|is_windows|exe_|secure_random|argc|argv|args_|trust_)"),
     ("标准 I/O", r"^hub_(print|println|print_int|print_char|print_byte|print_newline|stdin|stdout|stderr)"),
 ]
 
