@@ -85,8 +85,8 @@
 | ID | 指标 | 目标 | 现状 | 状态 | 复算命令 |
 |---|---|---|---|---|---|
 | D1 | 依赖违规 | 0 | **0**（`scan.sh` 383/383 干净） | ✅ | `bash tests/scan.sh` |
-| D2 | 头注 8/8 完整率 | ≥ 95% | **356/380 = 93.7%** | ⚠️ | 见 §7 片段 |
-| D3 | `@score` 覆盖率 | 100%（下一里程碑 ≥ 50%） | **10/380 = 2.6%** | ⚠️ | `python3 tests/tools/module_score.py --report` |
+| D2 | 头注 8/8 完整率 | ≥ 95% | **357/381 = 93.7%** | ⚠️ | 见 §7 片段 |
+| D3 | `@score` 覆盖率 | 100%（下一里程碑 ≥ 50%） | **10/381 = 2.6%** | ⚠️ | `python3 tests/tools/module_score.py --report` |
 | D4 | 零引用函数 | ≤ 基线 372（不增长） | **343 / 基线 372** | ✅ | `python3 tests/tools/l46_idle.py --report` |
 | D5 | N 变体分派注册表 | 全部走表，不写级联 | **7 个 Ops 视图 / 7 个 `find_ops`**（Backend/CompileStage/DocFormat/LlmTransport/NetProtocol/RenderTarget/Widget） | ✅ | `grep -rhoE 'view [A-Za-z]+Ops' L4-domain L5-pipe L6-app --include='*.bs' \| sort -u` |
 | D6 | 占位段位（有常量无承载者） | 0 或显式标注 | **2 个占位段位**（6 行引用：`HUB_GUI_EVENTQ=1303`、`HUB_SSH_CRYPTO=412`） | ⚠️ | `grep -oE 'HUB_GUI_EVENTQ\|HUB_SSH_CRYPTO' core.bs \| sort -u` |
@@ -96,7 +96,7 @@
 **结论**：D 面 5/8，是四面里最弱的，但**弱在覆盖与标注，不在正确性**：
 - `D1=0` 说明六层依赖铁律是机器检查的，不是约定；
 - `D2=93.7%` 差 1.3 个百分点到 95%（24 个模块缺字段）；
-- `D3=2.6%` 是最大的待办队列（370 个模块未评分）；
+- `D3=2.6%` 是最大的待办队列（371 个模块未评分）；
 - `D6=2 个占位段位` 需要"补承载者或显式标注"。
 
 > **2026-12-29 逐层/逐模块复核**：上述 8 条是高层指标，未覆盖"L4 子域环 / 62 个 test-only 模块 / 精确重复 / 风格方言"。
@@ -131,7 +131,7 @@ grep -rhoE 'fn [a-z_0-9]+\([^)]*\bHub(Slice|Map|Text|Array|Table|IrModel|Buffer|
 
 | 优先级 | 发现 | 证据 | 建议 |
 |---|---|---|---|
-| **P1** | `@score` 覆盖仅 2.6%（370 个模块未评分） | `module_score.py --report` | 用复算值批量落 `doc/test/fn`，`perf` 先给 2；让 `unscored` 归零 |
+| **P1** | `@score` 覆盖仅 2.6%（371 个模块未评分） | `module_score.py --report` | 用复算值批量落 `doc/test/fn`，`perf` 先给 2；让 `unscored` 归零 |
 | ~~**P1**~~ | ~~**BS 侧平台分支 + 项目外临时路径**~~ | **已修（D-68）**：`hub_trust_system_ca_path` | `crypto_trust` PASS |
 | **P2** | Windows 只剩 `fork`/`setsid` 两个不可实现原语（`exec` 已补，`cond/mutex/waitpid` 是真实现） | `docs/platform_stubs.md` | `fork` 走 `hub_spawn_io`；`setsid` 在 Windows 不适用 |
 | **P1** | 无按模块性能基准，`perf` 全员 2 | 试点 10 个模块 `perf=2` | 给热点模块（`bscc --check`、压缩族、codec）加 bench + 上限 |
