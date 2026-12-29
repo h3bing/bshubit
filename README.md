@@ -25,7 +25,7 @@ bshubit 没有给现有语言挂一个 AI 插件，而是反过来问：如果�
 | **bsAgentClient** | `bin/bsclient` | 真窗口/无头统一客户端：只做「解树 → 算布局 → 画 → 回事件」四件事；`--window` 开真窗口，缺省无头出 PNG | `L6-app/gui` 8 只 / 7,965 行 |
 | **bsAgentClient（旧无头）** | `bin/bsclientgui` | 旧的无头 stdin 帧渲染工具，不开真窗口；保留给既有脚本 | `L6-app/gui` 1 只 |
 | **bsAgent** | `bin/bsagent` | 体系核心：系统提示、会话、工具调用、记忆、任务树、审批、LLM 端点 | `L6-app/agent` 44 只 / 18,977 行 |
-| **bs CLI** | `bin/bs` | 命令行门面：`ask` / `sessions` / `show` / `project` / `config` / `serve` / `rpc`（直调任意 agent JSON-RPC 方法）/ `-- <agent 参数>`（原样转交）/ `--approve all\|run,bash`（非交互审批白名单），复用 ACP 客户端，退出码固定 | `L6-app/agent` 1 只 |
+| **bs CLI** | `bin/bs` | 命令行门面：`ask` / `sessions` / `show` / `project` / `config` / `serve` / `rpc`（直调任意 agent JSON-RPC 方法）/ `-- <agent 参数>`（原样转交）/ `--approve all\|run,bash`（非交互审批白名单）/ `--ask`（本机交互审批），复用 ACP 客户端，退出码固定 | `L6-app/agent` 1 只 |
 
 三条不可协商的接缝：
 

@@ -2,7 +2,7 @@
 # @title: bs — Agent 命令行门面
 # @layer: L6-app/agent
 # @category: agent
-# @description: 把「起一个 bsagent、开一轮会话、把答案打出来」收成一条命令：ask / sessions / show / project / config / serve / rpc（直调任意 agent JSON-RPC 方法）/ `--`（原样转交 agent 参数）/ `--approve`（非交互审批白名单）。复用 subagent.bs 的 ACP 客户端（initialize / session-new / prompt / 任意 call）与 session.bs 的落盘格式，不新写协议。退出码固定，便于进脚本与 CI
+# @description: 把「起一个 bsagent、开一轮会话、把答案打出来」收成一条命令：ask / sessions / show / project / config / serve / rpc（直调任意 agent JSON-RPC 方法）/ `--`（原样转交 agent 参数）/ `--approve`（非交互审批白名单）/ `--ask`（本机交互审批）。复用 subagent.bs 的 ACP 客户端（initialize / session-new / prompt / 任意 call）与 session.bs 的落盘格式，不新写协议。退出码固定，便于进脚本与 CI
 # @related: L6-app/agent/subagent.bs, L6-app/agent/session.bs, L6-app/agent/bs_agent.bs
 # @ai_keywords: cli, 门面, agent, ask, session, project, config, rpc
 # @usage: bin/bs ask "解释这段代码"；bin/bs sessions；bin/bs project init demo；bin/bs config get model；bin/bs rpc system/health
@@ -123,6 +123,8 @@ view BsOpt:
     listen:   Ptr @ 120
     as_json:  U8  @ 128
     raw:      U8  @ 129
+    # `--ask`：审批时在本机 stdin 上问一句（y/N/a）；不给就一律拒。
+    ask_approval: U8 @ 130
     max_turns: I32 @ 132
     timeout_ms: I32 @ 136
     sub:      Ptr @ 140
@@ -197,6 +199,7 @@ fn bs_opt_default() -> Ptr:
     v.listen = 0 as Ptr
     v.as_json = 0 as U8
     v.raw = 0 as U8
+    v.ask_approval = 0 as U8
     v.max_turns = 0
     v.timeout_ms = 0
     v.sub = 0 as Ptr
@@ -365,6 +368,11 @@ fn bs_parse_args() -> Ptr:
             continue
         when bs_arg_eq(a, "--worker" as Ptr) == true:
             v.worker = 1 as U8
+            *(o as *BsOpt) = v
+            i = i + 1
+            continue
+        when bs_arg_eq(a, "--ask" as Ptr) == true:
+            v.ask_approval = 1 as U8
             *(o as *BsOpt) = v
             i = i + 1
             continue
@@ -787,24 +795,42 @@ fn bs_frame_error_code(r: Ptr) -> I32:
     ptr_free(m)
     return code
 
-# 非交互审批回调：`bs ask --approve all|run,bash`。回 0 放行 / 1 拒。
+# 非交互审批回调：`bs ask --approve all|run,bash` 静态白名单；`bs ask --ask`
+# 在本机 stdin 上问一句（y/N/a=本次会话全部）。两者都没给 ⇒ 一律拒。
 # 为什么要有：run/bash 注册为 APPROVE_ALWAYS，CLI 以前没挂回调 ⇒ 一律拒，
 # 真模型实测 run 连失 3 次、15 轮撞额度上限；D-30 的「行为验证」在 CLI 这一侧
-# 根本走不到。挂上回调后，放不放由用户显式给的白名单决定，且每次问都打一行到
-# stderr（谁、什么工具、什么目标），不做静默放行。
+# 根本走不到。回 0 放行 / 非 0 拒（与 tool_guard 约定一致）。
+# 每次问都在 stderr 打一行（谁、什么工具、什么目标），stdout 只留给结果。
 fn bs_approve_cb(uctx: Ptr, ctx: Ptr, demand: Ptr) -> I32:
     when demand == 0 as Ptr:
         return 1
     let v: BsOpt = *(uctx as *BsOpt)
-    when v.approve == 0 as Ptr || hub_strlen(v.approve) == 0:
-        hub_fprintf(hub_stderr(), "bs: 拒绝审批（未给 --approve）：%s\n" as Ptr, demand)
+    when v.approve != 0 as Ptr && hub_strlen(v.approve) > 0:
+        let rc: I32 = al_decide(v.approve, demand)
+        when rc == 0:
+            hub_fprintf(hub_stderr(), "bs: 批准 %s（--approve %s）\n" as Ptr, demand, v.approve)
+        else:
+            hub_fprintf(hub_stderr(), "bs: 拒绝 %s（--approve %s 不含它）\n" as Ptr, demand, v.approve)
+        return rc
+    when v.ask_approval == 0 as U8:
+        hub_fprintf(hub_stderr(), "bs: 拒绝审批（未给 --approve/--ask）：%s\n" as Ptr, demand)
         return 1
-    let rc: I32 = al_decide(v.approve, demand)
-    when rc == 0:
-        hub_fprintf(hub_stderr(), "bs: 批准 %s（--approve %s）\n" as Ptr, demand, v.approve)
-    else:
-        hub_fprintf(hub_stderr(), "bs: 拒绝 %s（--approve %s 不含它）\n" as Ptr, demand, v.approve)
-    return rc
+    hub_fprintf(hub_stderr(), "bs: 审批请求：%s\n  允许？[y/N/a=本次会话全部] " as Ptr, demand)
+    let line: Ptr = hub_readline(hub_stdin())
+    when line == 0 as Ptr:
+        hub_fprintf(hub_stderr(), "（EOF，拒）\n" as Ptr)
+        return 1
+    let ans: Ptr = hub_text_trim(line)
+    when hub_str_eq(ans, "y" as Ptr) == true || hub_str_eq(ans, "Y" as Ptr) == true:
+        hub_fprintf(hub_stderr(), "批准\n" as Ptr)
+        return 0
+    when hub_str_eq(ans, "a" as Ptr) == true || hub_str_eq(ans, "A" as Ptr) == true:
+        v.approve = hub_heap_dup("all" as Ptr)
+        *(uctx as *BsOpt) = v
+        hub_fprintf(hub_stderr(), "本次会话全部批准\n" as Ptr)
+        return 0
+    hub_fprintf(hub_stderr(), "拒绝\n" as Ptr)
+    return 1
 
 fn bs_cmd_ask(o: Ptr) -> I32:
     let v: BsOpt = *(o as *BsOpt)
@@ -1179,6 +1205,7 @@ fn bs_usage() -> Void:
     hub_print("  bs serve [--listen PORT] [--acp]    起 bsagent（默认 stdio；--acp 切 ACP 线格式）\n" as Ptr)
     hub_print("  bs rpc <method> [params_json]       调任意 agent JSON-RPC 方法（idle/notify/fix/audit/repair/session/resume 等）\n" as Ptr)
     hub_print("  bs ask \"...\" --approve all|run,bash 非交互审批白名单（run/bash 等需审批的工具；不给=全拒）\n" as Ptr)
+    hub_print("  bs ask \"...\" --ask               审批时在本机 stdin 问一句（y/N/a=本次会话全部）\n" as Ptr)
     hub_print("  bs serve ... -- <bsagent 参数>       -- 之后的参数原样转交 bsagent（新 flag 不必改 CLI）\n" as Ptr)
     hub_print("公共参数: --account A --project P --user-root DIR --model M\n" as Ptr)
     hub_print("          --transport http|https --host H --port P --path PATH --max-turns N\n" as Ptr)

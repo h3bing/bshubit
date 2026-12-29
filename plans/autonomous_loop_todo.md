@@ -630,11 +630,14 @@
   账户名；`audit` 案 18→19 条 PASS（find "alice" 命中 ask）；approval 档
   实测审计仍 ask+answer。P4-02 的「问了什么/谁答/何时」齐了。
 
-### [ ] AUTO-P4-03 CLI 交互审批/多轮
+### [~] AUTO-P4-03 CLI 交互审批/多轮
 
-- **现状**：`bs ask` 一锤子买卖；无 `approve_fn`；需审批工具默认拒。
-- **任务**：交互式审批；多轮 REPL；`--json`/`--stream` 保持。
-- **验收**：`cli_gate` 扩审批 allow/deny 两档。
+- **现状（2026-12-29）**：`bs ask --ask` 在本机 stdin 上一问一答
+  （`y`/`n`/`a`=本次会话全部）；`--approve all|run,bash` 静态白名单；
+  两者都不给仍默认拒。多轮靠 `--session ID` 跨调用续接。
+- **完成**：`cli_gate` ③之十 扩了 allow/deny/EOF/a 四档；`approve_list` 18 条。
+  真模型实测 `--approve all` 下 write→compile→run 7 轮收敛（见 `docs/live_bench.md` §5.3）。
+- **仍缺**：单进程内多轮 REPL（当前每次 `bs ask` 起一个 bsagent，靠 `--session` 续）。
 
 ### [ ] AUTO-P4-04 GUI agent 通道门禁
 
@@ -697,7 +700,7 @@
 - [x] README 交付形态对齐（D-65）
 - [x] `system/health` / `system/metrics`（AUTO-P0-04）
 - [x] 运行时依赖台账（AUTO-P0-08；220 extern 基线，新增判红）
-- [x] CLI 与 agent 功能对齐（AUTO-P4-06；`bs rpc` + `--` 透传 + 相对 ws 归一化）
+- [x] CLI 与 agent 功能对齐（AUTO-P4-06；`bs rpc` + `--` 透传 + 相对 ws 归一化 + `--approve`/`--ask`）
 - [x] 行为验收门（AUTO-P0-05，魔数级；具体输出断言留 P1-01）
 - [x] 沙箱 Tier 1（AUTO-P0-06；Tier 2/3 留 P3-08）
 - [x] Task Contract `accept`（AUTO-P1-01；D-30 消账）
@@ -740,7 +743,7 @@
 | P3-07 | 自更新/签名/灰度需要发布通道与签名密钥 |
 | P3-08 | Landlock/seccomp/容器需要内核与 root 权限 |
 | P4-01 | `ask_user` 需要新的反向问答协议/待答表（现有审批只有 allow/deny） |
-| P4-03 | CLI 交互审批需要 REPL 与审批回调接线 |
+| P4-03 | 交互审批/`--session` 多轮已通；单进程 REPL 仍缺 |
 | P4-04 | GUI agent 通道需要 Windows 客户端或 Xvfb 真窗口 |
 
 ## 八、进度记录
@@ -900,6 +903,9 @@
   案 14→15 条 PASS。实际切流/回滚执行仍缺。
 - **2026-12-29**：运行时依赖台账：220 个 extern 基线 + `runtime_deps.sh` 门禁
   （新增判红/移除 INFO/分类计数）+ `docs/RUNTIME_DEPS.md`；接进 `ci.sh --fast`。
+- **2026-12-29**：`bs ask --ask` 本机交互审批（y/N/a=本次会话全部）；
+  不给 `--approve`/`--ask` 仍默认拒。`cli_gate` ③之十 扩到 10 条（含 EOF）。
+  P4-03 标 `[~]`：交互审批/`--session` 多轮已通，单进程 REPL 仍缺。
 - **2026-12-29**：CLI 与 agent 对齐（AUTO-P4-06）。真 LongCat 实测发现：
   相对 `--ws/--store` 会让 `read`/`write` 报「工作区未配置（需绝对路径）」，
   模型烧 3 轮后放弃 ⇒ `bsagent` 启动时 `hub_path_abs` 归一化；agent 的

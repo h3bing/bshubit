@@ -146,7 +146,8 @@ bash tests/bench_live_owed.sh  # 判 last_live.txt 在不在（live 档是否量
 4. **`run`/`bash` 是 `APPROVE_ALWAYS`，CLI 没有审批回调（已修）**
    `run` 注册为「执行模型写的代码，每次都要审批」。CLI 以前不挂回调 ⇒ 一律拒：
    实测模型 `write` 成功、`compile` 通过，`run` 连失 3 次，最后 15 轮撞 `-21`。
-   新增 `bs ask --approve all|run,bash`：挂 `subagent_set_approver`，判定逻辑在
+   新增 `bs ask --approve all|run,bash`（静态白名单）与 `bs ask --ask`（本机 stdin
+   一问一答 y/N/a=本次会话全部）：挂 `subagent_set_approver`，判定逻辑在
    纯函数模块 `approve_list.bs`（`al_decide`：`all` 全放；否则按 demand 里的
    `tool=` 查逗号白名单；空/无 tool= 一律拒），每次问都在 stderr 打一行
    「批准/拒绝 + demand」。门禁：`cli_gate.sh` ③之十 五例 + `approve_list` 18 条。

@@ -292,6 +292,20 @@ EOF
     "$BS" ask hi --model m --host h --approve all --print-agent-args 2>/dev/null | grep -qx -- '--approve' \
       && { say "FAIL: --approve 被下发了 bsagent"; fail=1; } \
       || say "PASS: --approve 不下发 bsagent"
+
+    # --ask：本机 stdin 上一问一答（y/N/a/EOF）
+    AY=$(printf 'y\n' | "$FAKEBIN/bs" ask approve-run --model m --host h --user-root "$W_PE/approot" --ask 2>/dev/null)
+    printf '%s' "$AY" | grep -q 'decision=allow' \
+      && say "PASS: --ask 输 y 放行" || { say "FAIL: --ask y 没放行 (got=$AY)"; fail=1; }
+    AN=$(printf 'n\n' | "$FAKEBIN/bs" ask approve-run --model m --host h --user-root "$W_PE/approot" --ask 2>/dev/null)
+    printf '%s' "$AN" | grep -q 'decision=deny' \
+      && say "PASS: --ask 输 n 拒绝" || { say "FAIL: --ask n 没拒 (got=$AN)"; fail=1; }
+    AA=$(printf 'a\n' | "$FAKEBIN/bs" ask approve-run --model m --host h --user-root "$W_PE/approot" --ask 2>/dev/null)
+    printf '%s' "$AA" | grep -q 'decision=allow' \
+      && say "PASS: --ask 输 a 本次全放" || { say "FAIL: --ask a 没放行 (got=$AA)"; fail=1; }
+    AE=$(printf '' | "$FAKEBIN/bs" ask approve-run --model m --host h --user-root "$W_PE/approot" --ask 2>/dev/null)
+    printf '%s' "$AE" | grep -q 'decision=deny' \
+      && say "PASS: --ask EOF 拒绝" || { say "FAIL: --ask EOF 没拒 (got=$AE)"; fail=1; }
     ;;
 esac
 
