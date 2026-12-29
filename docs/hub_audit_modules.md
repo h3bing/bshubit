@@ -28,7 +28,7 @@
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 329 | 20 | used | 8/8 | N | 3 | 19 | 0/1 | 29 | 无@score TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | Y | 6 | 16 | 1/2 | 74 |  |
 | 28 | `L2-structure/hub_set.bs` | L2-structure | 113 | 14 | test-only | 8/8 | N | 7 | 4 | 0/1 | 13 | 无@score TODO1 零引用50% |
-| 29 | `L2-structure/hub_slice.bs` | L2-structure | 574 | 34 | used | 8/8 | Y | 13 | 12 | 0/1 | 47 |  |
+| 29 | `L2-structure/hub_slice.bs` | L2-structure | 579 | 35 | used | 8/8 | Y | 13 | 13 | 0/2 | 47 |  |
 | 30 | `L2-structure/hub_stack.bs` | L2-structure | 68 | 8 | test-only | 8/8 | N | 7 | 3 | 0/0 | 8 | 无@score 零引用88% |
 | 31 | `L2-structure/hub_table.bs` | L2-structure | 163 | 15 | used | 8/8 | N | 3 | 6 | 0/1 | 16 | 无@score |
 | 32 | `L2-structure/hub_tree.bs` | L2-structure | 205 | 15 | test-only | 8/8 | N | 10 | 11 | 0/0 | 34 | 无@score 零引用67% |
@@ -81,7 +81,7 @@
 | 79 | `L4-domain/codec/data/gltf.bs` | L4-domain/codec | 416 | 13 | used | 8/8 | N | 0 | 12 | 0/2 | 117 | 无@score |
 | 80 | `L4-domain/codec/data/hub_feather2.bs` | L4-domain/codec | 497 | 26 | test-only | 8/8 | N | 5 | 26 | 1/1 | 112 | 无@score TODO2 |
 | 81 | `L4-domain/codec/data/hub_orc.bs` | L4-domain/codec | 941 | 20 | test-only | 0/8 | N | 1 | 18 | 0/0 | 306 | 头注-title,layer,category,description,related,ai_keywords,usage,complexity 无@score 长函数306 |
-| 82 | `L4-domain/codec/data/mesh_formats.bs` | L4-domain/codec | 465 | 14 | used | 8/8 | N | 0 | 14 | 2/2 | 139 | 无@score |
+| 82 | `L4-domain/codec/data/mesh_formats.bs` | L4-domain/codec | 459 | 12 | used | 8/8 | N | 0 | 12 | 0/0 | 139 | 无@score |
 | 83 | `L4-domain/codec/data/msgpack.bs` | L4-domain/codec | 410 | 24 | test-only | 8/8 | N | 1 | 12 | 1/9 | 94 | 无@score |
 | 84 | `L4-domain/codec/data/parquet.bs` | L4-domain/codec | 131 | 5 | test-only | 8/8 | N | 1 | 3 | 0/1 | 43 | 无@score TODO2 |
 | 85 | `L4-domain/codec/data/proto_schema.bs` | L4-domain/codec | 1121 | 61 | test-only | 8/8 | N | 12 | 40 | 0/8 | 83 | 无@score |
@@ -106,7 +106,7 @@
 | 104 | `L4-domain/codec/document/odf_formats.bs` | L4-domain/codec | 1665 | 69 | used | 8/8 | N | 9 | 53 | 3/14 | 153 | 无@score |
 | 105 | `L4-domain/codec/document/office_formats.bs` | L4-domain/codec | 3956 | 112 | used | 8/8 | N | 6 | 101 | 3/8 | 220 | 无@score TODO1 大文件 |
 | 106 | `L4-domain/codec/document/ooxml_util.bs` | L4-domain/codec | 287 | 15 | used | 8/8 | N | 1 | 12 | 2/3 | 65 | 无@score |
-| 107 | `L4-domain/codec/document/pdf.bs` | L4-domain/codec | 5785 | 161 | used | 8/8 | N | 2 | 137 | 4/8 | 388 | 无@score TODO2 大文件 长函数388 |
+| 107 | `L4-domain/codec/document/pdf.bs` | L4-domain/codec | 5782 | 160 | used | 8/8 | N | 2 | 136 | 3/7 | 388 | 无@score TODO2 大文件 长函数388 |
 | 108 | `L4-domain/codec/document/roff.bs` | L4-domain/codec | 365 | 14 | used | 8/8 | N | 2 | 11 | 1/6 | 107 | 无@score TODO3 |
 | 109 | `L4-domain/codec/document/rst.bs` | L4-domain/codec | 877 | 26 | used | 8/8 | N | 0 | 19 | 3/7 | 245 | 无@score |
 | 110 | `L4-domain/codec/document/rst_inline.bs` | L4-domain/codec | 215 | 5 | used | 8/8 | N | 1 | 5 | 0/0 | 123 | 无@score |
