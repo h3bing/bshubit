@@ -386,6 +386,9 @@
   `tool_package_validate(root, json, n)` 校验 name/version/description/entry/test/
   risk/approval/effects/progress，路径必须相对、无 `..`/盘符/反斜杠且文件真实存在；
   专属错误码 + `tp_err_text`。`tool_package` 案 13 条 PASS。
+- **完成（2026-12-29，注册前取字段）**：`tool_package_name` / `tool_package_risk`
+  从 manifest 取名字/风险级（Tier-2，调用方 free），坏 JSON 回 0；`tool_package`
+  案 13→16 条 PASS。
   **仍缺**：编译/测试/注册/灰度/回滚流水线，MCP/skill 同形。
 
 ### [~] AUTO-P2-04 hub 插件合同
@@ -653,7 +656,7 @@
 - [~] 自治等级策略表 + tool_guard 接线（AUTO-P2-06；预算/回滚/CLI 仍缺）
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
-- [~] 自扩展工具包 manifest 校验（AUTO-P2-03；编译/注册/回滚仍缺）
+- [~] 自扩展工具包 manifest 校验 + 注册前取字段（AUTO-P2-03；编译/注册/回滚仍缺）
 - [~] hub 插件 manifest 合同 + 能力发现（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
 - [x] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级/actor（AUTO-P4-02；D-66 已消）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once + 僵尸回收（AUTO-P3-01；信号优雅退出仍缺）
@@ -801,6 +804,8 @@
   动态加载/卸载/热更新/回滚、沙箱/conformance 仍缺。
 - **2026-12-28**：watchdog TERM/INT trap 补 `wait`；`bsagent_watchdog` 增
   `wd.no_zombie`，9→10 条 PASS。信号优雅退出仍缺。
+- **2026-12-29**：`tool_package_name` / `tool_package_risk` 注册前取字段；
+  `tool_package` 案 13→16 条 PASS。编译/注册/灰度/回滚仍缺。
 - **2026-12-28**：`nq_dup_global` / `nq_add_unique_global` 跨账户去重；
   `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。
 - **2026-12-28**：`audit_append` 加 actor；host 传账户名；`audit` 案 18→19 条
