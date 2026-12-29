@@ -690,6 +690,26 @@
 - [x] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练 + 权限保留（AUTO-P3-06）
 - [ ] 本文剩余 P0/P1/P2/P3/P4 项
 
+### 剩余项与阻塞原因（2026-12-29）
+
+| 项 | 为什么现在不能标完成 |
+|---|---|
+| P0-01 / P0-07 | 需要 Windows 实机或 Windows CI；本机只有 Linux，`hub_execvp` 的 `_WIN32` 分支无法验证 |
+| P1-06 | 自动重放需要编排器按 journal 重放工具调用；当前只做恢复提示 + 已完成键清单 |
+| P2-01 | CPU 配额需要 OS 级采样；「改了什么」需要 diff 采集；信号优雅退出需要 runtime signal API |
+| P2-02 | 实际复现→定位→最小 edit→复验需要在隔离 worktree 里跑模型并回滚；当前有 plan/ledger/repair-start |
+| P2-03 | 实际切流/回滚需要包管理器/加载器；当前有状态与报告 |
+| P2-04 | 动态加载/热更新需要插件 ABI 与沙箱；当前只做 manifest/登记/conformance/卸载 |
+| P3-01 | 信号优雅退出需要 runtime signal API（当前只有 watchdog trap） |
+| P3-02 | per-session arena/多连接是宿主架构改动 |
+| P3-03 | token→account 路由与授权需要新的认证层 |
+| P3-04 | 资源配额需要 OS 级 CPU/内存采样 |
+| P3-07 | 自更新/签名/灰度需要发布通道与签名密钥 |
+| P3-08 | Landlock/seccomp/容器需要内核与 root 权限 |
+| P4-01 | `ask_user` 需要新的反向问答协议/待答表（现有审批只有 allow/deny） |
+| P4-03 | CLI 交互审批需要 REPL 与审批回调接线 |
+| P4-04 | GUI agent 通道需要 Windows 客户端或 Xvfb 真窗口 |
+
 ## 八、进度记录
 
 - **2026-12-28**：建立本 TODO；完成 AUTO-P0-02（README 交付形态，D-65）与
