@@ -34,8 +34,13 @@ for line in sys.stdin:
         if "approve" in text:
             # 反向审批：先发 session/request_permission，再等父侧回 session/permission
             # （父侧是**通知**，没有 id，所以这里按 method+request 号认，不按 id 认）
+            # demand 形状与真 agent 的 tool_guard_demand 一致（actor/tool/target），
+            # 这样 cli_gate 的 `bs ask --approve` 白名单判定跑的是同一句话。
+            demand = "mock-ask"
+            if "approve-run" in text:
+                demand = "actor=mock tool=run target=/tmp/mock.bs"
             req = {"jsonrpc": "2.0", "id": 777, "method": "session/request_permission",
-                   "params": {"session": prm.get("id", "s1"), "demand": "mock-ask"}}
+                   "params": {"session": prm.get("id", "s1"), "demand": demand}}
             sys.stdout.write(json.dumps(req, separators=(",", ":")) + "\n")
             sys.stdout.flush()
             decision = "deny"

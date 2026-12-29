@@ -2,7 +2,7 @@
 # @title: bs — Agent 命令行门面
 # @layer: L6-app/agent
 # @category: agent
-# @description: 把「起一个 bsagent、开一轮会话、把答案打出来」收成一条命令：ask / sessions / show / project / config / serve / rpc（直调任意 agent JSON-RPC 方法）/ `--`（原样转交 agent 参数）。复用 subagent.bs 的 ACP 客户端（initialize / session-new / prompt / 任意 call）与 session.bs 的落盘格式，不新写协议。退出码固定，便于进脚本与 CI
+# @description: 把「起一个 bsagent、开一轮会话、把答案打出来」收成一条命令：ask / sessions / show / project / config / serve / rpc（直调任意 agent JSON-RPC 方法）/ `--`（原样转交 agent 参数）/ `--approve`（非交互审批白名单）。复用 subagent.bs 的 ACP 客户端（initialize / session-new / prompt / 任意 call）与 session.bs 的落盘格式，不新写协议。退出码固定，便于进脚本与 CI
 # @related: L6-app/agent/subagent.bs, L6-app/agent/session.bs, L6-app/agent/bs_agent.bs
 # @ai_keywords: cli, 门面, agent, ask, session, project, config, rpc
 # @usage: bin/bs ask "解释这段代码"；bin/bs sessions；bin/bs project init demo；bin/bs config get model；bin/bs rpc system/health
@@ -29,6 +29,7 @@ import "L2-structure/hub_slice.bs"
 import "L4-domain/codec/document/json.bs"
 import "L4-domain/system/hub_process.bs"
 import "L6-app/agent/subagent.bs"
+import "L6-app/agent/approve_list.bs"
 
 # ----------------------------------------------------------------
 # 一、常量与小工具
@@ -149,12 +150,14 @@ view BsOpt:
     # `--` 之后的参数原样转交 bsagent（新 flag 不必每个都在 CLI 里抄一遍）。
     pass_head:     Ptr @ 280
     pass_tail:     Ptr @ 288
+    # `bs ask --approve all|run,bash`：非交互审批白名单（CLI 本地，不下发）。
+    approve:       Ptr @ 296
     allow_net:     U8  @ 264
     worker:        U8  @ 265
     print_args:    U8  @ 266
     acp:           U8  @ 267
 
-const BS_OPT_SIZE = 296
+const BS_OPT_SIZE = 304
 
 # `--mcp name=command` 可重复；用链表保住顺序与原文（命令里可能有空格/引号）。
 view BsMcp:
@@ -217,6 +220,7 @@ fn bs_opt_default() -> Ptr:
     v.method = 0 as Ptr
     v.pass_head = 0 as Ptr
     v.pass_tail = 0 as Ptr
+    v.approve = 0 as Ptr
     v.allow_net = 0 as U8
     v.worker = 0 as U8
     v.print_args = 0 as U8
@@ -302,6 +306,8 @@ fn bs_opt_set(p: Ptr, key: Ptr, val: Ptr):
         v.max_tokens = bs_num(val)
     else when bs_arg_eq(key, "--max-wall" as Ptr) == true:
         v.max_wall = bs_num(val)
+    else when bs_arg_eq(key, "--approve" as Ptr) == true:
+        v.approve = hub_heap_dup(val)
     else when bs_arg_eq(key, "--mcp" as Ptr) == true:
         let m: Ptr = hub_heap_alloc(BS_MCP_SIZE as U64)
         when m != 0 as Ptr:
@@ -781,6 +787,25 @@ fn bs_frame_error_code(r: Ptr) -> I32:
     ptr_free(m)
     return code
 
+# 非交互审批回调：`bs ask --approve all|run,bash`。回 0 放行 / 1 拒。
+# 为什么要有：run/bash 注册为 APPROVE_ALWAYS，CLI 以前没挂回调 ⇒ 一律拒，
+# 真模型实测 run 连失 3 次、15 轮撞额度上限；D-30 的「行为验证」在 CLI 这一侧
+# 根本走不到。挂上回调后，放不放由用户显式给的白名单决定，且每次问都打一行到
+# stderr（谁、什么工具、什么目标），不做静默放行。
+fn bs_approve_cb(uctx: Ptr, ctx: Ptr, demand: Ptr) -> I32:
+    when demand == 0 as Ptr:
+        return 1
+    let v: BsOpt = *(uctx as *BsOpt)
+    when v.approve == 0 as Ptr || hub_strlen(v.approve) == 0:
+        hub_fprintf(hub_stderr(), "bs: 拒绝审批（未给 --approve）：%s\n" as Ptr, demand)
+        return 1
+    let rc: I32 = al_decide(v.approve, demand)
+    when rc == 0:
+        hub_fprintf(hub_stderr(), "bs: 批准 %s（--approve %s）\n" as Ptr, demand, v.approve)
+    else:
+        hub_fprintf(hub_stderr(), "bs: 拒绝 %s（--approve %s 不含它）\n" as Ptr, demand, v.approve)
+    return rc
+
 fn bs_cmd_ask(o: Ptr) -> I32:
     let v: BsOpt = *(o as *BsOpt)
     when v.text == 0 as Ptr || hub_strlen(v.text) == 0:
@@ -801,6 +826,8 @@ fn bs_cmd_ask(o: Ptr) -> I32:
     when sa == 0 as Ptr:
         bs_err("bs ask: 起不了 bsagent（检查 bin/bsagent 是否存在）" as Ptr)
         return BS_EXIT_CONN
+    # 审批通道：policy=2（每次都问），实际放不放由 --approve 白名单决定。
+    subagent_set_approver(sa, bs_approve_cb, o, 0 as Ptr, 2 as U8)
     let sid: Ptr = v.session
     when sid == 0 as Ptr:
         sid = "s1" as Ptr
@@ -1151,6 +1178,7 @@ fn bs_usage() -> Void:
     hub_print("  bs config get|set model|temperature 用户配置（profile.json）\n" as Ptr)
     hub_print("  bs serve [--listen PORT] [--acp]    起 bsagent（默认 stdio；--acp 切 ACP 线格式）\n" as Ptr)
     hub_print("  bs rpc <method> [params_json]       调任意 agent JSON-RPC 方法（idle/notify/fix/audit/repair/session/resume 等）\n" as Ptr)
+    hub_print("  bs ask \"...\" --approve all|run,bash 非交互审批白名单（run/bash 等需审批的工具；不给=全拒）\n" as Ptr)
     hub_print("  bs serve ... -- <bsagent 参数>       -- 之后的参数原样转交 bsagent（新 flag 不必改 CLI）\n" as Ptr)
     hub_print("公共参数: --account A --project P --user-root DIR --model M\n" as Ptr)
     hub_print("          --transport http|https --host H --port P --path PATH --max-turns N\n" as Ptr)

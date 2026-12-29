@@ -255,6 +255,42 @@ done
 printf '%s\n' "$PASSARGS" | grep -qx -- '2' \
   && say "PASS: -- 透传带值参数" || { say "FAIL: -- 没透传带值参数"; fail=1; }
 
+# ---- ③之十 --approve 非交互审批白名单（真起 mock ACP 代理） ----
+# run/bash 注册为 APPROVE_ALWAYS；CLI 以前没挂审批回调 ⇒ 一律拒（真模型实测
+# run 连失 3 次、15 轮撞额度上限）。这里用 tests/tools/mock_acp_server.py 当
+# bsagent，判「放/拒」是否真的到了 agent，而不是只看 argv。
+case "$(uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*)
+    say "SKIP: --approve e2e（Windows 分支未验证）"
+    ;;
+  *)
+    FAKEBIN="$W/fakebin"
+    mkdir -p "$FAKEBIN"
+    cp "$BS" "$FAKEBIN/bs"
+    cat > "$FAKEBIN/bsagent" <<EOF
+#!/bin/sh
+exec python3 "$ROOT/tests/tools/mock_acp_server.py"
+EOF
+    chmod +x "$FAKEBIN/bsagent"
+    AP="$FAKEBIN/bs ask approve-run --model m --host h --user-root $W_PE/approot"
+    A1=$($AP --approve all 2>/dev/null); RC1=$?
+    printf '%s' "$A1" | grep -q 'decision=allow' && [ "$RC1" = "0" ] \
+      && say "PASS: --approve all 放行" || { say "FAIL: --approve all 没放行 (got=$A1 rc=$RC1)"; fail=1; }
+    A2=$($AP 2>/dev/null)
+    printf '%s' "$A2" | grep -q 'decision=deny' \
+      && say "PASS: 未给 --approve 拒绝" || { say "FAIL: 未给 --approve 没拒 (got=$A2)"; fail=1; }
+    A3=$($AP --approve bash 2>/dev/null)
+    printf '%s' "$A3" | grep -q 'decision=deny' \
+      && say "PASS: --approve bash 不含 run 时拒绝" || { say "FAIL: --approve bash 放行了 run (got=$A3)"; fail=1; }
+    A4=$($AP --approve run 2>/dev/null)
+    printf '%s' "$A4" | grep -q 'decision=allow' \
+      && say "PASS: --approve run 放行" || { say "FAIL: --approve run 没放行 (got=$A4)"; fail=1; }
+    A5=$($AP --approve runner 2>/dev/null)
+    printf '%s' "$A5" | grep -q 'decision=deny' \
+      && say "PASS: --approve runner 不误命中 run" || { say "FAIL: runner 误命中 run (got=$A5)"; fail=1; }
+    ;;
+esac
+
 # ---- ④ 退出码 ----
 "$BS" nope >/dev/null 2>&1; chk "未知命令 rc" "$?" "2"
 "$BS" show nope >/dev/null 2>&1; chk "会话不存在 rc" "$?" "6"

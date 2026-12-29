@@ -141,11 +141,40 @@ bash tests/bench_live_owed.sh  # 判 last_live.txt 在不在（live 档是否量
    `bs <cmd> ... -- <bsagent 参数>`：`--` 之后的参数原样进 argv，不再逐个抄。
    门禁：`cli_gate.sh` ③之九（`--autonomy` / `--kill-switch` / `--idle-max` / 带值参数）。
 
-### 5.3 能力边界（截至本次实测）
+4. **`run`/`bash` 是 `APPROVE_ALWAYS`，CLI 没有审批回调（已修）**
+   `run` 注册为「执行模型写的代码，每次都要审批」。CLI 以前不挂回调 ⇒ 一律拒：
+   实测模型 `write` 成功、`compile` 通过，`run` 连失 3 次，最后 15 轮撞 `-21`。
+   新增 `bs ask --approve all|run,bash`：挂 `subagent_set_approver`，判定逻辑在
+   纯函数模块 `approve_list.bs`（`al_decide`：`all` 全放；否则按 demand 里的
+   `tool=` 查逗号白名单；空/无 tool= 一律拒），每次问都在 stderr 打一行
+   「批准/拒绝 + demand」。门禁：`cli_gate.sh` ③之十 五例 + `approve_list` 18 条。
+
+5. **模型会写顶层语句，compile 连失（已缓解：系统提示给骨架）**
+   实测第一版 `hello.bs` 写成 `hub_println("hello")`（BS 要求语句缩进在 `fn` 内），
+   compile 连失 6 次、29 次工具调用、99,637 token。`prompt_build` 新增
+   `PB_SKEL_3B` 最小骨架（`fn main() -> I32:` + `return 0` + 显式 `as`），
+   复测 compile 一次通过（6 次→2 次，工具 29→13，token 99,637→78,659）。
+
+### 5.3 同一条题面的三次复测（write → compile → run）
+
+题面：`在工作区写一个 hello.bs：用 println 输出 hello；然后编译它、运行它，最后只回复运行输出`
+（`--goal edit`，`--max-turns 14`，`--max-tokens 300000`）。
+
+| 版本 | turns | tools | compiles | tokens | 结果 |
+|---|---:|---:|---:|---:|---|
+| 修前 | 15/14 | 29 | 6 | 99,637 | `rc=3` `-21` 撞轮次上限；`hello.bs` 写成顶层语句 |
+| +`PB_SKEL_3B` | 15/14 | 13 | 2 | 78,659 | `rc=3` `-21`；文件已对，但 `run` 连失 3 次（无审批回调） |
+| +`--approve all` | **7** | **9** | **1** | — | **`rc=0`，`text="hello"`**；write/compile/run 全部 `ok=1` |
+
+审批日志（stderr）逐条可查：4 次 `bash` + 1 次 `run`，均打印
+`bs: 批准 actor=live8 tool=run target=.../hello.bs（--approve all）`。
+
+### 5.4 能力边界（截至本次实测）
 
 - **能做**：单轮问答、带工具的多轮（read/write/bash/compile/run）、错误帧与额度
-  归因、任意 JSON-RPC 方法透出、新 flag 透传。
-- **仍受控**：工具需绝对工作区；`bash` 默认要审批（live 里被拒后模型会绕路）；
-  传输层 `rc=-53`（`LLM_ERR_EXCHANGE`）仍会直接终止该轮（D-45 残）。
+  归因、任意 JSON-RPC 方法透出、新 flag 透传、`--approve` 显式放行 `run`/`bash`
+  并取回行为证据。
+- **仍受控**：工具需绝对工作区；审批默认全拒（必须显式 `--approve`，每次问都打
+  stderr）；传输层 `rc=-53`（`LLM_ERR_EXCHANGE`）仍会直接终止该轮（D-45 残）。
 - **未量**：Windows 客户端路径、并发多会话、插件动态加载（见
   `plans/autonomous_loop_todo.md` 的剩余项表）。

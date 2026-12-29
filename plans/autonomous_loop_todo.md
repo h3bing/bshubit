@@ -664,8 +664,13 @@
     `bs_cli.bs` 抄一遍（`--autonomy`/`--kill-switch`/`--idle-max` 已验）。
   - 修 `--ws`/`--store` 相对路径：`bsagent` 启动时 `hub_path_abs` 归一化，
     否则 `read`/`write` 报「工作区未配置（需绝对路径）」（live 实测模型烧 3 轮后放弃）。
+  - `bs ask --approve all|run,bash`：给非交互会话挂审批回调（新增
+    `approve_list.bs` 纯判定 + `bs_cli` 接线）。此前 `run`/`bash` 是
+    APPROVE_ALWAYS，CLI 没回调 ⇒ 一律拒，live 实测 `run` 连失 3 次、15 轮撞顶。
 - **验收**：`tests/cli_gate.sh` ③之八（rpc 三例 + 缺方法 rc）、③之九（`--` 透传
-  三项 + 带值参数）全 PASS；真 LongCat 读数见 `docs/live_bench.md` §五。
+  三项 + 带值参数）、③之十（`--approve` 五例：all/未给/bash/run/runner 边界）
+  全 PASS；`tests/cases/approve_list.bs` 18 条 PASS；真 LongCat 读数见
+  `docs/live_bench.md` §五。
 - **关联**：`docs/live_bench.md`。
 
 ---
@@ -899,8 +904,12 @@
   相对 `--ws/--store` 会让 `read`/`write` 报「工作区未配置（需绝对路径）」，
   模型烧 3 轮后放弃 ⇒ `bsagent` 启动时 `hub_path_abs` 归一化；agent 的
   JSON-RPC 方法（idle/fix/audit/repair/session.resume）CLI 打不到 ⇒ 新增
-  `bs rpc <method> [params]`；新 flag 逐个抄 CLI 必漏 ⇒ 新增 `--` 原样转交。
-  `cli_gate.sh` ③之八/③之九 共 8 条 PASS；读数见 `docs/live_bench.md` §五。
+  `bs rpc <method> [params]`；新 flag 逐个抄 CLI 必漏 ⇒ 新增 `--` 原样转交；
+  `run`/`bash` 是 APPROVE_ALWAYS 而 CLI 没审批回调 ⇒ 一律拒（`run` 连失 3 次、
+  15 轮撞顶）⇒ 新增 `--approve all|run,bash` + `approve_list.bs` 纯判定。
+  系统提示补 `PB_SKEL_3B` 最小 BS 骨架（顶层语句曾让 compile 连失 6 次）。
+  `cli_gate.sh` ③之八/③之九/③之十 共 14 条 + `approve_list` 18 条 PASS；
+  读数见 `docs/live_bench.md` §五。
 - **2026-12-29**：`hub_plugin_conformance` 能力包含检查；案 5 条 PASS。
 - **2026-12-29**：`hpr_remove` 卸载；`hub_plugin_registry` 案 9→11 条 PASS。
   实际动态加载/沙箱仍缺。
