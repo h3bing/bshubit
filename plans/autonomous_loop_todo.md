@@ -422,11 +422,15 @@
   路径判据。`hub_plugin` 案 12 条 PASS。
 - **完成（2026-12-28，能力发现）**：`hub_plugin_caps(data, n)` 从 manifest 取
   capabilities，换行分隔返回；坏 JSON/缺字段回 0。`hub_plugin` 案 12→14 条 PASS。
-- **完成（2026-12-29，登记/按能力发现）**：新增 `hub_plugin_registry.bs`：
+- **完成（2026-12-28，登记/按能力发现）**：新增 `hub_plugin_registry.bs`：
   `hpr_add` 先过 `hub_plugin_validate` 再写 `<store>/<account>/hub_plugins.jsonl`；
   重名回 -2；`hpr_find` 按 name、`hpr_find_cap` 按 capability 查最近一条；
   `hub_plugin_registry` 案 9 条 PASS。
-  **仍缺**：动态加载/卸载/热更新/回滚、插件沙箱/配额、conformance 测试。
+- **完成（2026-12-29，conformance）**：新增 `hub_plugin_conformance.bs`：
+  `hub_plugin_conformance(json, n, "doc,codec")` 检查 capabilities 是否逐项
+  包含必需能力；`hub_plugin_conformance` 案 5 条 PASS（全含/单项/缺项/坏
+  manifest/空需求）。
+  **仍缺**：动态加载/卸载/热更新/回滚、插件沙箱/配额。
 
 ### [~] AUTO-P2-05 学习闭环
 
@@ -676,7 +680,7 @@
 - [~] 状态 journal 与幂等（AUTO-P3-05，由 P1-06 覆盖；自动重放仍缺）
 - [x] 自治策略与 kill switch（AUTO-P4-05，由 P2-06 覆盖；预算/回滚仍缺）
 - [~] 自扩展工具包 manifest 校验 + 注册前取字段 + 登记 + 编译/测试 + 灰度/回滚状态/回滚晋级/报告（AUTO-P2-03；实际切流/回滚执行仍缺）
-- [~] hub 插件 manifest 合同 + 能力发现 + 登记（AUTO-P2-04；动态加载/沙箱/conformance 仍缺）
+- [~] hub 插件 manifest 合同 + 能力发现 + 登记 + conformance（AUTO-P2-04；动态加载/沙箱仍缺）
 - [x] 通知队列/摘要 + notify RPC + tool 接线 + 审批审计 + 去重（含跨账户）+ 审计检索/轮转/按时间/按等级/actor（AUTO-P4-02；D-66 已消）
 - [~] watchdog + systemd/supervisord 单元 + open turns 读数 + session/resume + --resume-once + 僵尸回收（AUTO-P3-01；信号优雅退出仍缺）
 - [x] store zip 备份/恢复 + AES-GCM 加密 + 子目录选择 + 续跑演练 + 权限保留（AUTO-P3-06）
@@ -837,6 +841,8 @@
   案 10→14 条 PASS。
 - **2026-12-29**：`tpc_report` 全量 `name=state` 报告；`tool_package_canary`
   案 14→15 条 PASS。实际切流/回滚执行仍缺。
+- **2026-12-29**：`hub_plugin_conformance` 能力包含检查；案 5 条 PASS。
+  动态加载/沙箱仍缺。
 - **2026-12-28**：`nq_dup_global` / `nq_add_unique_global` 跨账户去重；
   `tool_notify` 改用全局版；`notify_queue` 案 27→34 条 PASS。
 - **2026-12-28**：`audit_append` 加 actor；host 传账户名；`audit` 案 18→19 条
