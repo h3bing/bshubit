@@ -28,7 +28,7 @@
 | 26 | `L2-structure/hub_map.bs` | L2-structure | 329 | 20 | used | 8/8 | N | 3 | 19 | 0/1 | 29 | 无@score TODO1 |
 | 27 | `L2-structure/hub_path.bs` | L2-structure | 453 | 21 | used | 8/8 | Y | 6 | 16 | 1/2 | 74 |  |
 | 28 | `L2-structure/hub_set.bs` | L2-structure | 113 | 14 | test-only | 8/8 | N | 7 | 4 | 0/1 | 13 | 无@score TODO1 零引用50% |
-| 29 | `L2-structure/hub_slice.bs` | L2-structure | 579 | 35 | used | 8/8 | Y | 13 | 13 | 0/2 | 47 |  |
+| 29 | `L2-structure/hub_slice.bs` | L2-structure | 586 | 36 | used | 8/8 | Y | 13 | 14 | 0/2 | 47 |  |
 | 30 | `L2-structure/hub_stack.bs` | L2-structure | 68 | 8 | test-only | 8/8 | N | 7 | 3 | 0/0 | 8 | 无@score 零引用88% |
 | 31 | `L2-structure/hub_table.bs` | L2-structure | 163 | 15 | used | 8/8 | N | 3 | 6 | 0/1 | 16 | 无@score |
 | 32 | `L2-structure/hub_tree.bs` | L2-structure | 205 | 15 | test-only | 8/8 | N | 10 | 11 | 0/0 | 34 | 无@score 零引用67% |
@@ -309,7 +309,7 @@
 | 307 | `L6-app/agent/mcp/broker.bs` | L6-app/agent | 621 | 31 | used | 8/8 | N | 4 | 31 | 0/12 | 74 | 无@score |
 | 308 | `L6-app/agent/mcp/client.bs` | L6-app/agent | 495 | 27 | used | 8/8 | N | 2 | 25 | 0/2 | 69 | 无@score |
 | 309 | `L6-app/agent/mcp/guimcp.bs` | L6-app/agent | 112 | 3 | entry | 8/8 | N | 1 | 2 | 0/0 | 43 | 无@score |
-| 310 | `L6-app/agent/mcp/guimcp_lib.bs` | L6-app/agent | 1760 | 65 | used | 8/8 | N | 1 | 63 | 2/12 | 100 | 无@score |
+| 310 | `L6-app/agent/mcp/guimcp_lib.bs` | L6-app/agent | 1755 | 64 | used | 8/8 | N | 1 | 62 | 1/11 | 100 | 无@score |
 | 311 | `L6-app/agent/mcp/imagemcp.bs` | L6-app/agent | 53 | 1 | entry | 8/8 | N | 1 | 0 | 0/0 | 40 | 无@score 零引用100% |
 | 312 | `L6-app/agent/mcp/imagemcp_lib.bs` | L6-app/agent | 3096 | 115 | used | 8/8 | N | 1 | 80 | 2/23 | 96 | 无@score 大文件 |
 | 313 | `L6-app/agent/mcp/sdfmcp.bs` | L6-app/agent | 56 | 1 | entry | 8/8 | N | 1 | 0 | 0/0 | 43 | 无@score 零引用100% |
@@ -317,7 +317,7 @@
 | 315 | `L6-app/agent/mcp/server_lib.bs` | L6-app/agent | 369 | 16 | used | 8/8 | N | 0 | 15 | 2/8 | 56 | 无@score TODO1 |
 | 316 | `L6-app/agent/mcp/server_main.bs` | L6-app/agent | 29 | 1 | entry | 8/8 | N | 1 | 0 | 0/0 | 16 | 无@score 零引用100% |
 | 317 | `L6-app/agent/mcp/videomcp.bs` | L6-app/agent | 51 | 1 | entry | 8/8 | N | 1 | 0 | 0/0 | 40 | 无@score 零引用100% |
-| 318 | `L6-app/agent/mcp/videomcp_core.bs` | L6-app/agent | 349 | 28 | used | 8/8 | N | 1 | 23 | 2/11 | 33 | 无@score |
+| 318 | `L6-app/agent/mcp/videomcp_core.bs` | L6-app/agent | 344 | 27 | used | 8/8 | N | 1 | 22 | 1/10 | 33 | 无@score |
 | 319 | `L6-app/agent/mcp/videomcp_lib.bs` | L6-app/agent | 94 | 2 | used | 8/8 | N | 0 | 2 | 0/0 | 44 | 无@score |
 | 320 | `L6-app/agent/mcp/videomcp_plan.bs` | L6-app/agent | 904 | 39 | used | 8/8 | N | 0 | 38 | 0/4 | 94 | 无@score |
 | 321 | `L6-app/agent/mcp/videomcp_render.bs` | L6-app/agent | 1147 | 38 | used | 8/8 | N | 1 | 30 | 1/4 | 111 | 无@score |
