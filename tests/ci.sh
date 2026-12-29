@@ -87,6 +87,9 @@ python3 -c 'import cryptography' 2>/dev/null || echo "   ⚠ python3 缺 cryptog
 # 这道 0.2 秒的自检钉住「yml 真的调 ci.sh、ci.sh 不写死道数与产物清单」。
 step "CI 入口不漂移（tests/ci_entry_sync.sh）" bash tests/ci_entry_sync.sh
 
+# 封闭系统/运行时最小化：新增 C 运行时 extern 判红，优先用 BS 实现。
+step "运行时依赖台账（tests/runtime_deps.sh）" bash tests/runtime_deps.sh
+
 # P3-01 守护：kill -9 后 1 秒内重启、--max-restarts 上限、正常退出不重启；
 # 另钉住 deploy/bsagent.service 的 Restart=always/RestartSec=1。
 step "bsagent 守护（tests/bsagent_watchdog.sh）" bash tests/bsagent_watchdog.sh

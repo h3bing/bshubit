@@ -150,6 +150,16 @@
 - **验收**：GitHub Actions 一次全绿日志；`ci_entry_sync` 绿。
 - **关联**：D-36。
 
+### [x] AUTO-P0-08 运行时依赖台账（封闭系统/最小运行时）
+
+- **原则**：项目是封闭系统；能 BS 实现就不加 C 运行时；新增 extern 必须先回答
+  「为什么 BS 做不到」。
+- **完成（2026-12-29）**：新增 `docs/RUNTIME_DEPS.md`（220 个 extern 的分类/
+  可 BS 化候选/使用方式）、`tests/data/runtime_externs.txt` 基线、
+  `tests/runtime_deps.sh`（新增 extern 判红、移除 INFO、分类计数）；已接进
+  `tests/ci.sh --fast`。
+- **验收**：`bash tests/runtime_deps.sh` PASS；`ci_entry_sync` PASS。
+
 ---
 
 ## 二、P1：任务模式（用户输入 → 交付物）
@@ -665,6 +675,7 @@
 - [x] `l46_consumers.sh` 接进 GATES（第 61 道，D-64）
 - [x] README 交付形态对齐（D-65）
 - [x] `system/health` / `system/metrics`（AUTO-P0-04）
+- [x] 运行时依赖台账（AUTO-P0-08；220 extern 基线，新增判红）
 - [x] 行为验收门（AUTO-P0-05，魔数级；具体输出断言留 P1-01）
 - [x] 沙箱 Tier 1（AUTO-P0-06；Tier 2/3 留 P3-08）
 - [x] Task Contract `accept`（AUTO-P1-01；D-30 消账）
@@ -865,6 +876,8 @@
   案 10→14 条 PASS。
 - **2026-12-29**：`tpc_report` 全量 `name=state` 报告；`tool_package_canary`
   案 14→15 条 PASS。实际切流/回滚执行仍缺。
+- **2026-12-29**：运行时依赖台账：220 个 extern 基线 + `runtime_deps.sh` 门禁
+  （新增判红/移除 INFO/分类计数）+ `docs/RUNTIME_DEPS.md`；接进 `ci.sh --fast`。
 - **2026-12-29**：`hub_plugin_conformance` 能力包含检查；案 5 条 PASS。
 - **2026-12-29**：`hpr_remove` 卸载；`hub_plugin_registry` 案 9→11 条 PASS。
   实际动态加载/沙箱仍缺。
