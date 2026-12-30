@@ -1,6 +1,6 @@
 # Hub 库分层与逐模块审计（2026-12-29）
 
-> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、236,040 行、9,013 个顶层 `fn`**。
+> 范围：`core.bs` + `L1-base` / `L2-structure` / `L3-interaction` / `L4-domain` / `L5-pipe` / `L6-app`，共 **381 个 `.bs`、236,078 行、9,013 个顶层 `fn`**。
 > 目的：回答三个问题 —— ① 分层架构是否合理；② 模块之间重复多少、通用性如何；③ 完整度与风格差在哪。
 > 复算：`python3 tests/tools/hub_audit.py`（摘要）、`--modules docs/hub_audit_modules.md`（381 行逐模块表）、`--json`（机器可读）。
 > 口径：模块 = 一个 `.bs`；函数 = 顶层 `fn`（`extern fn` 不计）；可达性 = 生产 `.bs` 的 import 图（入口件单列）；重复 = 归一化 token 指纹 + 5-gram Jaccard + 6 行窗口；零引用 = 全仓标识符计数减定义数。**词法近似，不替代语义分析**。
@@ -18,7 +18,7 @@
 | H3 可达性 | 303 used / 59 test-only / 18 entry / 0 orphan / 1 draft；test-only 18,671 行（7.9%），draft 1,034 行 | ⚠️ |
 | H4 精确重复 | 43 簇 / 92 函数 / 423 行；57 个模块涉及 | ⚠️ |
 | H5 结构重复 | 254 簇 / 992 函数 / 5,282 行（getter/注册样板为主） | ⚠️ |
-| H6 头注 8/8 | 358/381 = **94.0%**；3 个模块完全没有头注 | ⚠️ |
+| H6 头注 8/8 | 362/381 = **95.0%** | ✅ |
 | H7 `@score` | **381/381 = 100%** | ✅ |
 | H8 规模 | 24 个模块 >2000 行；109 个函数 >150 行；最长 900 行 | ⚠️ |
 | H9 风格 | 67 个 `@layer` 非规范；2 个文件用 `//`；5 个模块前缀族 ≥6 | ⚠️ |
@@ -292,13 +292,13 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 
 ## 4. 完整度与风格
 
-### 4.1 头注：94.0%
+### 4.1 头注：95.0%
 
-按**8 个必需字段**逐个查：**358/381 = 94.0%**。旧读数 94.5% 偏高，因为它数的是"任意 8 个 `@` 字段"，`@support` 可以顶替一个必需字段。
+按**8 个必需字段**逐个查：**362/381 = 95.0%**。旧读数 94.5% 偏高，因为它数的是"任意 8 个 `@` 字段"，`@support` 可以顶替一个必需字段。
 
-- **3 个模块完全没有头注**：`L4-domain/codec/data/hub_orc.bs`、`L4-domain/network/hub_ssh_auth.bs`、`L4-domain/network/hub_ssh_cipher.bs`。
-- **另 20 个模块缺 1–7 个必需字段**（完整列表见附录的"备注"列）：
-  - compiler 6 个：`codegen`/`codegencore`/`parser`/`parsercore`/`sema`/`semacore` 缺 `usage`/`complexity`；
+- **没有模块完全缺头注**（`hub_orc`/`hub_ssh_auth`/`hub_ssh_cipher` 已补）。
+- **19 个模块缺 1–2 个必需字段**（完整列表见附录的"备注"列）：
+  - compiler 5 个：`codegen`/`codegencore`/`parser`/`parsercore`/`sema` 缺 `usage`/`complexity`；
   - codec 2 个：`anim_gif`、`apng` 缺 `ai_keywords`；
   - crypto 3 个：`hub_p256`、`tls13_clientauth`、`tls13_ticket`；
   - network 2 个：`hub_ssh_kex`、`ssh_crypto_adapt`；
@@ -318,8 +318,8 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 | L6 | 104/104 |
 | **合计** | **381/381 = 100%** |
 
-分布（2026-12-30 批量初始化）：**A 325、B 52、C 4、S/D 0**，S/A = **85.3%**。
-四维分布：`doc` 4/3/2/0 = 359/14/5/3；`fn` 4/3/2 = 337/36/8；`perf` 2/1 = 369/12；`test` 4/3/2/0 = 42/102/200/37。
+分布（2026-12-30 批量初始化 + 头注/专属案修正）：**A 329、B 52、C 0、S/D 0**，S/A = **86.4%**。
+四维分布：`doc` 4/3/2/0 = 363/14/4/0；`fn` 4/3/2 = 337/36/8；`perf` 2/1 = 373/8；`test` 4/3/2/0 = 52/121/171/37。
 
 初始分是 `module_score.py` 的复算值（`doc` 头注字段、`test` 测试引用、`perf` 基准/`@complexity`），不是质量结论；`perf` 仍缺按模块基准，`fn` 仍需人工复核。
 
@@ -398,7 +398,7 @@ L4-domain/network/hub_ssh_proto.bs         1034 行
 **判定**：⚠️ 体量最大、问题最集中。
 - 子域环已断（§2.2）；
 - 36 个 test-only（13,972 行）+ 0 个 orphan + 1 个 draft（1,034 行）；4 个真孤儿已归档；
-- 头注 209/228（91.7%），228 个 `@score`；
+- 头注 213/228（93.4%），228 个 `@score`；
 - 838/5,598（15%）零引用；4,206/5,598（75%）裸 `Ptr`；
 - 24 个 >2000 行模块里 13 个在 L4；最长函数 900 行（`semacore`）。
 

@@ -11,6 +11,7 @@
 #     python3 tests/tools/module_score.py --report
 #     python3 tests/tools/module_score.py --module L1-base/hub_text.bs
 #     python3 tests/tools/module_score.py --init      # 给未评分模块批量落复算值
+#     python3 tests/tools/module_score.py --refresh   # 按复算值重写非试点评分
 #     python3 tests/tools/module_score.py --check     # 格式/证据 + 100% 覆盖
 # @related: docs/module_score.md, tests/module_score_gate.sh
 # @ai_keywords: module, score, quality, audit, 评分
@@ -142,7 +143,14 @@ def compute(path, text):
     # test：专属案 > 间接引用 > 只有 scan
     r = refs(path)
     base = os.path.basename(path)[:-3] if path.endswith(".bs") else os.path.basename(path)
-    dedicated = [f for f in r if os.path.basename(f) == base + ".bs" or base in os.path.basename(f)]
+    # 专属案：文件名等于模块名，或模块名是测试名的一部分（hub_ir_flow.bs）；
+    # `hub_` 前缀模块另有不带前缀的专属案（orc.bs / ssh_auth.bs）。
+    def is_dedicated(f):
+        b = os.path.basename(f)
+        if b == base + ".bs" or base in b:
+            return True
+        return base.startswith("hub_") and b == base[4:] + ".bs"
+    dedicated = [f for f in r if is_dedicated(f)]
     test = 0
     if dedicated:
         test = 4 if neg_refs(dedicated) else 3
@@ -233,6 +241,42 @@ def cmd_init():
         write(p, insert_score(text, score_line(c)))
         added += 1
     print(f"@score 初始化：新增 {added}，已有 {len(mods) - added}/{len(mods)}")
+    return 0
+
+
+def replace_score(text, line):
+    lines = text.splitlines()
+    for i, l in enumerate(lines):
+        if SCORE_RE.match(l):
+            lines[i] = line
+            return "\n".join(lines) + "\n"
+    return insert_score(text, line)
+
+
+def pilot_paths():
+    p = os.path.join(ROOT, "tests/data/module_score_pilot.txt")
+    out = set()
+    if not os.path.exists(p):
+        return out
+    for line in open(p, encoding="utf-8"):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            out.add(line)
+    return out
+
+
+def cmd_refresh():
+    mods = modules()
+    keep = pilot_paths()
+    updated = 0
+    for p in mods:
+        if p in keep:
+            continue
+        text = read(p)
+        c = compute(p, text)
+        write(p, replace_score(text, score_line(c)))
+        updated += 1
+    print(f"@score 刷新：更新 {updated}，保留试点 {len(mods) - updated}/{len(mods)}")
     return 0
 
 
@@ -348,6 +392,8 @@ def main():
         return cmd_module(args[1])
     if args[0] == "--init":
         return cmd_init()
+    if args[0] == "--refresh":
+        return cmd_refresh()
     if args[0] == "--check":
         return cmd_check()
     print(f"未知参数: {args[0]}")

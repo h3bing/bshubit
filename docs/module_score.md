@@ -86,6 +86,9 @@ python3 tests/tools/module_score.py --module L1-base/hub_text.bs
 # 给未评分模块批量落复算值（新模块首次初始化用）
 python3 tests/tools/module_score.py --init
 
+# 按复算值重写非试点评分（改评分口径/补测试后重评用）
+python3 tests/tools/module_score.py --refresh
+
 # 门禁：格式/范围/证据一致性 + 100% 覆盖
 bash tests/module_score_gate.sh
 ```
@@ -93,6 +96,8 @@ bash tests/module_score_gate.sh
 - `tests/module_score_gate.sh` 已进 `tests/all_gates.sh`。
 - 试点名单：`tests/data/module_score_pilot.txt`（全量覆盖的子集，保留作回归样本）。
 - 覆盖基线：`--check` 要求未评分模块数为 0；`--report` 的 `unscored` 行是新增模块的待办队列。
+- 专属案识别：测试文件名等于模块名、包含模块名，或 `hub_` 前缀模块的不带前缀同名案（`orc.bs` / `ssh_auth.bs`）都算专属案；`test>=4` 还要求该案含 `neg/reject/inject/mutate` 痕迹。
+- 试点 10 个保留人工评分，`--refresh` 不覆盖；其余模块是复算值，`--report` 会同时列声明值与复算值。
 
 ---
 
