@@ -46,8 +46,9 @@ TOKEN_RE = re.compile(r"[A-Za-z_]\w*|\d+(?:\.\d+)?|==|!=|<=|>=|&&|\|\||->|::|.",
 RAW_PTR_RE = re.compile(r"\bPtr\b")
 HUB_STRUCT_RE = re.compile(
     r"\bHub(?:Slice|Map|Text|Array|Table|IrModel|Buffer|List|Deque|Set|Tree|Heap|Path|IntMap|Cell|Ref|Value)\b")
-TODO_RE = re.compile(r"\bTODO\b|\bFIXME\b|未实现|待实现|占位|设计存档|\bstub\b|not implemented",
+TODO_RE = re.compile(r"\bTODO\b|\bFIXME\b|未实现|待实现|\bstub\b|not implemented",
                      re.IGNORECASE)
+PLACEHOLDER_RE = re.compile(r"占位|设计存档")
 ENTRY_RE = re.compile(r"BS_PROG_RULE,[^,]+,([^)]+)\)")
 # 不是 import 入口、但被门禁/文档直接 `bin/bshost <file>.bs --run` 的模块。
 # 它们不是 orphan：lexer/parser/sema/codegen 由 *_cross.sh 当可执行件跑；
@@ -501,6 +502,7 @@ def enrich(mods, graph, fanin, ex, st):
         m["avg_flen"] = round(sum(f["flen"] for f in fs) / len(fs), 1) if fs else 0
         m["gt150"] = sum(1 for f in fs if f["flen"] > 150)
         m["todo"] = len(TODO_RE.findall(m["text"]))
+        m["placeholder"] = len(PLACEHOLDER_RE.findall(m["text"]))
         m["hub_format"] = m["text"].count("hub_format(")
         m["fmt"] = len(re.findall(r"\bfmt_[a-z_]+\(", m["text"]))
         m["importers"] = fanin[p]
